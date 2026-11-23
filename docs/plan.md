@@ -2368,7 +2368,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         `llmp.mlp_gelu_f16`, `llmp.copy3d_f16`, `llmp.transpose_add_transpose`, `llmp.add_vec4`);
         `0.0000` WER vs HF `transformers` and D-085 pass (`0.517x–1.050x` HF latency across all 6
         clips, exclusive `--gpu` `wh-fp16-speed9`, ticket `3806`;
-        [report](experiments/m35-wh/README.md)).
+        [report](experiments/m35-wh/README.md)); approved in `SpeechApprovals()` as
+        `whisper-large-v3-turbo` (`APPR-WH`, `795c93a1…`).
       - [ ] **IMG2 FLUX.2-klein-9B and ideogram-4-fp8** (`black-forest-labs/FLUX.2-klein-9B@92196c8e`
         (partial in the archive), `ideogram-ai/ideogram-4-fp8@ee79a723`) on the image routes:
         diffusers truth for quality, Qwen-Image's route for serving; after P7a.

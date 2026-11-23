@@ -3753,12 +3753,14 @@ constexpr std::array kEncoderApprovals{
              .spec = "deaafa2dedd073f0593e1cea2d5f6f3e33f4cdfb4625231cc9485967da1f6119",
              .policy = ApprovedPolicy::kNone},
 };
-// Approved kSpeech compositions (slice APPR-TTS): Breeze-TTS-2 (P6b: 0.0% WER vs
+// Approved kSpeech compositions (slices APPR-TTS, APPR-WH): Breeze-TTS-2 (P6b: 0.0% WER vs
 // upstream, exclusive --gpu speed gate appr-tts-speed2 on spark: 2.853x wall / 1.581x RTF
-// faster than upstream) and Qwen3-TTS 12Hz 0.6B CustomVoice (P6a-2g/2h: quality gated,
-// exclusive --gpu speed gate p6a2h-speed on spark-b: RTF 0.66-1.03x upstream BF16 across
-// C1/C2/C4). Kokoro-82M (P6c) is intentionally held out until its 7.06x warmed latency gap
-// against kokoro 0.9.4 is closed (appr-tts-speed2: 287.8 ms vs 40.7 ms).
+// faster than upstream), Qwen3-TTS 12Hz 0.6B CustomVoice (P6a-2g/2h: quality gated, exclusive
+// --gpu speed gate p6a2h-speed on spark-b: RTF 0.66-1.03x upstream BF16 across C1/C2/C4), and
+// Whisper-large-v3-turbo (WH / WH-KV-SPEED / WH-FP16-SPEED: 0.0000 WER vs HF transformers across
+// 6 real speech clips, exclusive --gpu speed gate wh-fp16-speed9 on spark-b: 0.517x-1.050x HF
+// latency). Kokoro-82M (P6c) is intentionally held out until its warmed latency gap against
+// kokoro 0.9.4 is closed (p6c-sp-speed5: 46.36 ms vs 40.00 ms, 1.159x).
 constexpr std::array kQwen3TtsCodec12HzSources{
     SourceReceipt{"config.json", "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167",
                   2336ULL},
@@ -3805,6 +3807,28 @@ constexpr std::array kQwen3Tts06bCustomVoiceSources{
                   "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670", 7344ULL},
     SourceReceipt{"vocab.json", "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
                   2776833ULL},
+};
+
+constexpr std::array kWhisperLargeV3TurboSources{
+    SourceReceipt{"added_tokens.json",
+                  "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0", 34648ULL},
+    SourceReceipt{"config.json", "c5b526b3e3cd64cd8940dabb45e8ba726629e22d8ed389c29b552f9140daf04a",
+                  1256ULL},
+    SourceReceipt{"generation_config.json",
+                  "cce11bfe3aaa6ae9e072ea2637caaec8795e68d9b67e655a5af16ee509681a4c", 3772ULL},
+    SourceReceipt{"model.safetensors",
+                  "542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1",
+                  1617824864ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711", 340ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "baea4ea09372eb4fca86b4e4346139fd73cb807d5087e9de0948e971739c3e74", 2186ULL},
+    SourceReceipt{"tokenizer.json",
+                  "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd",
+                  2710337ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "844b642c73a91359722f47b35705f7174686df33d252695d8572cf9ac03a6389",
+                  282843ULL},
 };
 
 constexpr std::array kBreezeTts2Components{
@@ -3904,6 +3928,48 @@ constexpr std::array kQwen3Tts06bCustomVoiceComponents{
                      .policy = ApprovedPolicy::kNone}},
 };
 
+constexpr std::array kWhisperLargeV3TurboComponents{
+    SpeechComponentApproval{
+        .role = "cross_kv",
+        .artifact =
+            Approval{.name = "whisper-large-v3-turbo-cross-kv",
+                     .label = "WhisperLargeV3Turbo",
+                     .architecture = "whisper",
+                     .container = "safetensors",
+                     .sources = kWhisperLargeV3TurboSources,
+                     .tensors = 12,
+                     .inventory =
+                         "e0f109b8a1939146cdd70f1007cebe6133ccd97d70ca1fcc34b65e72df4a91aa",
+                     .spec = "9ae37bd45ecd9be032e02e8fb4b6c3cd2eede3de2342468b61dc8b3aeb9b9cda",
+                     .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "decoder",
+        .artifact =
+            Approval{.name = "whisper-large-v3-turbo-decoder",
+                     .label = "WhisperLargeV3Turbo",
+                     .architecture = "whisper",
+                     .container = "safetensors",
+                     .sources = kWhisperLargeV3TurboSources,
+                     .tensors = 88,
+                     .inventory =
+                         "ad01e7379748181414eaf2459ae200e0eef645d9b25f7380e1117a157da79634",
+                     .spec = "042a216b087b51f909461f7b3a3e2bc3b95ff8c1c8667670f6a1adcdfca22fbb",
+                     .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "encoder",
+        .artifact =
+            Approval{.name = "whisper-large-v3-turbo-encoder",
+                     .label = "WhisperLargeV3Turbo",
+                     .architecture = "whisper",
+                     .container = "safetensors",
+                     .sources = kWhisperLargeV3TurboSources,
+                     .tensors = 487,
+                     .inventory =
+                         "1519e44820b400e7f6f904356ae2040132abf7f06a2a96f0278632da54a4acc4",
+                     .spec = "c19a97722e90ffefb6ea3ed0d28126a9ffedaf47d7b4b90b776ae3e4dc1c72ee",
+                     .policy = ApprovedPolicy::kNone}},
+};
+
 constexpr std::array kSpeechApprovals{
     SpeechApproval{.name = "breeze-tts-2",
                    .label = "BreezeTTS2",
@@ -3917,6 +3983,12 @@ constexpr std::array kSpeechApprovals{
                    .sources = {},
                    .spec = "13601afb6ba8ea47e7ee04401cd8544a4e24c4ba695c7bd3623c587a35037165",
                    .components = kQwen3Tts06bCustomVoiceComponents},
+    SpeechApproval{.name = "whisper-large-v3-turbo",
+                   .label = "WhisperLargeV3Turbo",
+                   .architecture = "WhisperForConditionalGeneration",
+                   .sources = {},
+                   .spec = "811bd98d0e9873310466ae9556d7495f24e728e69b9b54fd5c7e912dc56b12dd",
+                   .components = kWhisperLargeV3TurboComponents},
 };
 }  // namespace
 
