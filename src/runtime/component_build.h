@@ -131,6 +131,9 @@ struct ComponentBuildOptions {
   // encoder's image.input span_layers "windowed": Gemma 4's gemma4v;
   // engine::ComponentStepSource's windowed_spans).
   bool windowed_spans = false;
+  // With injected_prompts: whether injected media spans attend bidirectionally
+  // (false for causal-only encoders such as Pixtral, Qwen3-VL, Llama 4 Scout).
+  bool bidirectional_spans = true;
 };
 
 // The parts of `entry`'s model (its artifact and drafter in `store`), made

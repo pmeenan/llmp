@@ -68,6 +68,10 @@ std::expected<chat::ImageInputSpec, std::string> VisionInputOf(const spec::Stage
   out.align = static_cast<std::uint32_t>(*align);
   out.min_pixels = static_cast<std::uint64_t>(*min_pixels);
   out.max_pixels = static_cast<std::uint64_t>(*max_pixels);
+  auto max_tiles = Int(c, "max_tiles_per_side", 0, false);
+  if (!max_tiles || *max_tiles < 0 || *max_tiles > 16)
+    return std::unexpected("image.input's max_tiles_per_side is out of range");
+  out.max_tiles_per_side = static_cast<std::uint32_t>(*max_tiles);
   if (out.align != 0 &&
       (out.width % out.align != 0 || out.height % out.align != 0 ||
        (out.max_pixels != 0 && std::uint64_t{out.width} * out.height > out.max_pixels)))

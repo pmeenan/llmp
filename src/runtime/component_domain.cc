@@ -38,7 +38,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain,
     std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens, bool hidden_prompts,
-    bool injected_prompts, bool device_sampling, bool side_steps, bool all_outputs) {
+    bool injected_prompts, bool device_sampling, bool side_steps, bool all_outputs,
+    bool bidirectional_spans) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -116,7 +117,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
            .hidden = hidden,
            .hidden_logits = hidden_logits,
            .embeds = injected,
-           .spans = injected});
+           .spans = injected && bidirectional_spans});
     auto composed = composer->Compose(work);
     if (!composed.refused.empty()) return Error(composed.refused.front().second);
     for (auto& step : composed.steps) {

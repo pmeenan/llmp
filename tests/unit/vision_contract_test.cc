@@ -168,4 +168,67 @@ TEST(VisionContract, VideoQualificationIsBoundToRecipeAndArtifact) {
   EXPECT_FALSE(g_wrong->video.qualified);
 }
 
+TEST(VisionContract, PixtralContractHasEmptyBeginAndRowBreakRows) {
+  auto contract = ContractOf(
+      "/mnt/llm/checkpoints/hf/unsloth/Mistral-Small-4-119B-2603-GGUF@"
+      "bd93c721735aa32c035c0f19e738cb3371fd56ff/mmproj-BF16.gguf",
+      2047, 4096);
+  ASSERT_TRUE(contract) << contract.error();
+  EXPECT_TRUE(contract->begin.empty());
+  EXPECT_EQ(contract->end, "[IMG_END]");
+  EXPECT_EQ(contract->spans, rt::VisionSpans::kNone);
+  // 448x336 -> 16x12 cells + 11 IMG_BREAK = 203 rows.
+  auto rows = rt::EncoderRowsOf(*contract, 448, 336);
+  ASSERT_TRUE(rows) << rows.error();
+  EXPECT_EQ(*rows, 203U);
+  // 280x560 -> 10x20 cells + 19 IMG_BREAK = 219 rows.
+  auto tall = rt::EncoderRowsOf(*contract, 280, 560);
+  ASSERT_TRUE(tall) << tall.error();
+  EXPECT_EQ(*tall, 219U);
+}
+
+TEST(VisionContract, Llama4ContractTilesImagesWithLlavaUhd) {
+  auto contract = ContractOf(
+      "/mnt/llm/checkpoints/hf/unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF@"
+      "72a6853f56a66dc13a3a4b6bdc9cf7ee4c364b47/mmproj-BF16.gguf",
+      144, 5120);
+  ASSERT_TRUE(contract) << contract.error();
+  EXPECT_EQ(contract->begin, "<|image_start|>");
+  EXPECT_EQ(contract->end, "<|image_end|>");
+  EXPECT_EQ(contract->spans, rt::VisionSpans::kNone);
+  EXPECT_EQ(contract->input.max_tiles_per_side, 3U);
+  // <= 336x336: 1 tile (144 rows).
+  auto small = rt::EncoderRowsOf(*contract, 300, 300);
+  ASSERT_TRUE(small) << small.error();
+  EXPECT_EQ(*small, 144U);
+  // 672x336: 2x1 tiles + overview = 3 tiles (432 rows).
+  auto wide = rt::EncoderRowsOf(*contract, 672, 336);
+  ASSERT_TRUE(wide) << wide.error();
+  EXPECT_EQ(*wide, 432U);
+  // 1000x1000: 3x3 tiles + overview = 10 tiles (1440 rows).
+  auto big = rt::EncoderRowsOf(*contract, 1000, 1000);
+  ASSERT_TRUE(big) << big.error();
+  EXPECT_EQ(*big, 1440U);
+
+  // DecodeOptionsOf disables reduced JPEG decode for tiled towers so
+  // PlanChatImages and FitTiles agree on full-resolution decode bounds.
+  rt::VisionContract reduced_tiled = *contract;
+  reduced_tiled.reduced_decode = true;
+  const auto opts = rt::DecodeOptionsOf(reduced_tiled, 900, 500, 0);
+  EXPECT_EQ(opts.least_width, 0U);
+  EXPECT_EQ(opts.least_height, 0U);
+
+  // PlanTiles edge cases: max_tiles_per_side <= 1 is single-tile; sides past
+  // 65536 are refused cleanly without overflow.
+  llmp::chat::ImageInputSpec one_tile = contract->input;
+  one_tile.max_tiles_per_side = 1;
+  auto single = llmp::chat::PlanTiles(900, 500, one_tile);
+  ASSERT_TRUE(single) << single.error();
+  EXPECT_EQ(single->tile_count, 1U);
+  EXPECT_EQ(single->grid_x, 0U);
+  EXPECT_EQ(single->grid_y, 0U);
+  EXPECT_FALSE(llmp::chat::PlanTiles(70000, 500, contract->input).has_value());
+  EXPECT_FALSE(llmp::chat::PlanTiles(500, 70000, contract->input).has_value());
+}
+
 }  // namespace

@@ -237,6 +237,7 @@ using VisionEncoderBuild = std::function<std::expected<VisionEncoderParts, std::
 struct VisionLayout {
   std::uint32_t media_rows = 0;
   bool windowed_spans = false;
+  bool bidirectional_spans = true;
 };
 
 // One model may have several typed encoders (AUDIO-3), each its own media
@@ -311,6 +312,12 @@ class VisionLlm final : public Llm {
   std::expected<VisionImage, std::string> Fit(
       std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
       std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr) const;
+  // Multi-tile image fit (llava_uhd, max_tiles_per_side > 0): returns 1 tile
+  // for small images or grid_x * grid_y cropped tiles + 1 overview tile,
+  // each keyed distinctly for prefix caching.
+  std::expected<std::vector<VisionImage>, std::string> FitTiles(
+      std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
+      const std::function<bool()>* cancelled = nullptr) const;
   // Its fit memo (fit_memo.h): shared with a completion that remembers its
   // images' fits once its reply is known.
   const std::shared_ptr<FitMemo>& fit_memo() const { return fit_memo_; }

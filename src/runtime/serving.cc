@@ -290,6 +290,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             auto options = build_options;
             options.media_rows = layout->media_rows;
             options.windowed_spans = layout->windowed_spans;
+            options.bidirectional_spans = layout->bidirectional_spans;
             return ComponentLlmBuild(node_, roles_.installed, entry, index,
                                      std::move(options))(resolved);
           };

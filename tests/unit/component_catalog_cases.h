@@ -1317,6 +1317,29 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                       {"shift", ir::Dense(Encoding::kF32, ir::ShapeOf({2}))}},
       }},
   });
+  recipes.push_back({
+      .kind = "token.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+                    .label = "append",
+                    .ref = MakeRef("token.spatial", 1, {P("channels", I(2)), P("mode", N("append"))},
+                                   {{.role = "token", .tensor = "tok"}}),
+                    .owner = SpatialOwner{0, {2, 2, 2, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {{"tok", ir::Dense(Encoding::kF32, ir::ShapeOf({2}))}},
+                },
+                CatalogSpatialCase{
+                    .label = "row_break",
+                    .ref =
+                        MakeRef("token.spatial", 1, {P("channels", I(2)), P("mode", N("row_break"))},
+                                {{.role = "token", .tensor = "tok"}}),
+                    .owner = SpatialOwner{0, {2, 3, 2, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {{"tok", ir::Dense(Encoding::kF32, ir::ShapeOf({2}))}},
+                }},
+  });
 
   // Gemma 4's gemma4a audio tower (components/audio_blocks.cc, slice P4),
   // and the shared blocks' additions it uses.

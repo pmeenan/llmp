@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <limits>
 #include <numbers>
 #include <string>
 #include <string_view>
@@ -422,6 +423,98 @@ std::expected<std::vector<float>, std::string> PreprocessImage(const RgbImage& i
   auto fit = FitImage(image, spec);
   if (!fit) return std::unexpected(fit.error());
   return PlanarUnit(*fit);
+}
+
+std::expected<TilePlan, std::string> PlanTiles(std::uint32_t width, std::uint32_t height,
+                                               const ImageInputSpec& spec) {
+  if (width == 0 || height == 0) return std::unexpected("an empty image cannot be tiled");
+  if (width > 65536 || height > 65536) return std::unexpected("an image side past 65536");
+  if (spec.max_tiles_per_side <= 1 || spec.width == 0 || spec.width != spec.height)
+    return TilePlan{.grid_x = 0, .grid_y = 0, .tile_count = 1, .refined = {spec.width, spec.height}};
+  const std::uint32_t tile = spec.width;
+  if (static_cast<std::uint64_t>(spec.max_tiles_per_side) * tile > 65536)
+    return std::unexpected("the tiled canvas side is past 65536");
+  if (width <= tile && height <= tile)
+    return TilePlan{.grid_x = 0, .grid_y = 0, .tile_count = 1, .refined = {0, 0}};
+  // llama.cpp select_best_resolution over candidates (x*tile, y*tile) for
+  // x, y in 1..max_tiles_per_side excluding (1, 1).
+  std::uint32_t best_w = tile;
+  std::uint32_t best_h = tile;
+  std::int64_t min_wasted = std::numeric_limits<std::int64_t>::max();
+  std::int64_t max_effective = 0;
+  const std::int64_t orig_area = static_cast<std::int64_t>(width) * height;
+  for (std::uint32_t gx = 1; gx <= spec.max_tiles_per_side; ++gx) {
+    for (std::uint32_t gy = 1; gy <= spec.max_tiles_per_side; ++gy) {
+      if (gx == 1 && gy == 1) continue;
+      const std::uint32_t cw = gx * tile;
+      const std::uint32_t ch = gy * tile;
+      const float sw = static_cast<float>(cw) / static_cast<float>(width);
+      const float sh = static_cast<float>(ch) / static_cast<float>(height);
+      const float scale = std::min(sw, sh);
+      const auto tw = static_cast<std::int64_t>(std::ceil(static_cast<float>(width) * scale));
+      const auto th = static_cast<std::int64_t>(std::ceil(static_cast<float>(height) * scale));
+      const std::int64_t effective = std::min(tw * th, orig_area);
+      const std::int64_t wasted = (static_cast<std::int64_t>(cw) * ch) - effective;
+      if (effective > max_effective || (effective == max_effective && wasted < min_wasted)) {
+        max_effective = effective;
+        min_wasted = wasted;
+        best_w = cw;
+        best_h = ch;
+      }
+    }
+  }
+  const std::uint32_t gx = best_w / tile;
+  const std::uint32_t gy = best_h / tile;
+  return TilePlan{.grid_x = gx,
+                  .grid_y = gy,
+                  .tile_count = (gx * gy) + 1,
+                  .refined = {.width = best_w, .height = best_h}};
+}
+
+std::expected<std::vector<RgbImage>, std::string> TileImage(const RgbImage& image,
+                                                            const ImageInputSpec& spec,
+                                                            std::uint32_t source_width,
+                                                            std::uint32_t source_height) {
+  if (image.width == 0 || image.height == 0)
+    return std::unexpected("an empty image cannot be tiled");
+  const bool reduced = source_width != 0 || source_height != 0;
+  const std::uint32_t src_w = reduced ? source_width : image.width;
+  const std::uint32_t src_h = reduced ? source_height : image.height;
+  auto plan = PlanTiles(src_w, src_h, spec);
+  if (!plan) return std::unexpected(plan.error());
+  // llama.cpp clip-model.h: overview tile uses PAD_NONE (stretched), while
+  // refined grid uses spec.pad (PAD_CEIL).
+  ImageInputSpec ov_spec = spec;
+  ov_spec.pad = ResizePad::kNone;
+  auto overview = FitImage(image, ov_spec, source_width, source_height);
+  if (!overview) return std::unexpected(overview.error());
+  std::vector<RgbImage> out;
+  out.reserve(plan->tile_count);
+  if (plan->grid_x > 0 && plan->grid_y > 0) {
+    ImageInputSpec refined_spec = spec;
+    refined_spec.width = plan->refined.width;
+    refined_spec.height = plan->refined.height;
+    refined_spec.align = 0;
+    auto refined = FitImage(image, refined_spec, source_width, source_height);
+    if (!refined) return std::unexpected(refined.error());
+    const std::uint32_t tile = spec.width;
+    for (std::uint32_t ty = 0; ty < plan->grid_y; ++ty) {
+      for (std::uint32_t tx = 0; tx < plan->grid_x; ++tx) {
+        RgbImage crop{.width = tile, .height = tile};
+        crop.rgb.resize(std::size_t{tile} * tile * 3);
+        for (std::uint32_t y = 0; y < tile; ++y) {
+          const std::uint8_t* src =
+              refined->rgb.data() +
+              (((std::size_t{(ty * tile) + y} * refined->width) + (tx * tile)) * 3);
+          std::uint8_t* dst = crop.rgb.data() + (std::size_t{y} * tile * 3);
+          std::copy_n(src, std::size_t{tile} * 3, dst);
+        }
+        out.push_back(std::move(crop));
+      }
+    }
+  }
+  out.push_back(std::move(*overview));
+  return out;
 }
 
 }  // namespace llmp::chat

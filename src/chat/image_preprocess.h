@@ -47,6 +47,9 @@ struct ImageInputSpec {
   std::array<std::uint8_t, 3> pad_color{};
   std::uint32_t align = 0;
   std::uint64_t min_pixels = 0, max_pixels = 0;
+  // Multi-tile slicing (llama.cpp mtmd_image_preprocessor_llava_uhd, e.g.
+  // Llama 4's 336x336 tiles up to 3x3 + overview; 0: single image).
+  std::uint32_t max_tiles_per_side = 0;
 };
 
 // The size an image of `width` x `height` is fitted to: the fixed
@@ -131,6 +134,23 @@ std::vector<float> PlanarUnit(const RgbImage& image);
 // size (FitSizeOf of the image's).
 std::expected<std::vector<float>, std::string> PreprocessImage(const RgbImage& image,
                                                                const ImageInputSpec& spec);
+
+// Multi-tile plan (llama.cpp mtmd_image_preprocessor_llava_uhd with
+// set_llava_uhd_res_candidates(max_tiles_per_side) and ov_img_first=false):
+// images <= tile_size on both sides yield 1 overview tile; larger images
+// yield grid_x * grid_y cropped tiles of tile_size x tile_size in raster
+// order followed by 1 overview tile.
+struct TilePlan {
+  std::uint32_t grid_x = 0, grid_y = 0;
+  std::uint32_t tile_count = 1;
+  FittedSize refined{};
+};
+std::expected<TilePlan, std::string> PlanTiles(std::uint32_t width, std::uint32_t height,
+                                               const ImageInputSpec& spec);
+std::expected<std::vector<RgbImage>, std::string> TileImage(const RgbImage& image,
+                                                            const ImageInputSpec& spec,
+                                                            std::uint32_t source_width = 0,
+                                                            std::uint32_t source_height = 0);
 
 }  // namespace llmp::chat
 

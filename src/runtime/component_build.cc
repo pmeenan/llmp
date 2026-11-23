@@ -1189,7 +1189,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
         options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,
         options.injected_prompts, serving_policy->device_sampling(), options.side_steps,
-        pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding);
+        pre_admitted->model.pipeline == spec::PipelineKind::kEmbedding,
+        options.bidirectional_spans);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
     auto placed =

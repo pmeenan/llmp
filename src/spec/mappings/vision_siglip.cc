@@ -104,12 +104,13 @@ constexpr auto kFour = I(4);
 constexpr auto kMerge = ex::First(kMergeKey, kFour);
 constexpr auto kMerged = E(K::kDivideExact, kSide, kMerge);
 // The projector type (the vision tower's own key, else the file's), of
-// which gemma3's and gemma4v's topologies are mapped: another value is
-// refused (kMatchText).
+// which gemma3, gemma4v, qwen3vl_merger, pixtral and llama4 are mapped:
+// another value is refused (kMatchText).
 constexpr auto kVisionProjectorKey = Key("clip.vision.projector_type");
 constexpr auto kFileProjectorKey = Key("clip.projector_type");
 constexpr auto kProjector = ex::First(kVisionProjectorKey, kFileProjectorKey);
-constexpr std::array<std::string_view, 2> kOtherProjectors{"gemma4v", "qwen3vl_merger"};
+constexpr std::array<std::string_view, 4> kOtherProjectors{"gemma4v", "qwen3vl_merger", "pixtral",
+                                                           "llama4"};
 constexpr Expr kMatchGemma3{.kind = K::kMatchText,
                             .literal = true,
                             .name = "gemma3",
@@ -117,13 +118,29 @@ constexpr Expr kMatchGemma3{.kind = K::kMatchText,
                             .names = kOtherProjectors};
 constexpr auto kFalse = B(false);
 constexpr auto kIsGemma3 = ex::First(kMatchGemma3, kFalse);
-constexpr std::array<std::string_view, 2> kNotQwen3vl{"gemma3", "gemma4v"};
+constexpr std::array<std::string_view, 4> kNotQwen3vl{"gemma3", "gemma4v", "pixtral", "llama4"};
 constexpr Expr kMatchQwen3vl{.kind = K::kMatchText,
                              .literal = true,
                              .name = "qwen3vl_merger",
                              .left = &kProjector,
                              .names = kNotQwen3vl};
 constexpr auto kIsQwen3vl = ex::First(kMatchQwen3vl, kFalse);
+constexpr std::array<std::string_view, 4> kNotPixtral{"gemma3", "gemma4v", "qwen3vl_merger",
+                                                      "llama4"};
+constexpr Expr kMatchPixtral{.kind = K::kMatchText,
+                             .literal = true,
+                             .name = "pixtral",
+                             .left = &kProjector,
+                             .names = kNotPixtral};
+constexpr auto kIsPixtral = ex::First(kMatchPixtral, kFalse);
+constexpr std::array<std::string_view, 4> kNotLlama4{"gemma3", "gemma4v", "qwen3vl_merger",
+                                                     "pixtral"};
+constexpr Expr kMatchLlama4{.kind = K::kMatchText,
+                            .literal = true,
+                            .name = "llama4",
+                            .left = &kProjector,
+                            .names = kNotLlama4};
+constexpr auto kIsLlama4 = ex::First(kMatchLlama4, kFalse);
 constexpr auto kThree = I(3);
 constexpr auto kOne = I(1);
 
@@ -681,14 +698,324 @@ const std::array kQwen3vlSteps{
     Node(kQPosition), RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kQBlocksRepeat},
     Node(kPost),      Node(kQMerged),
     Node(kQFc1),      Node(kQFc2)};
+
+// ------------------------------------------------------------ pixtral
+// Pixtral / Mistral Small 3.1 & 4 vision tower (llama.cpp
+// tools/mtmd/models/pixtral.cpp): dynamic geometry (each side a multiple of
+// patch_size * spatial_merge_size, 8 to 1024 merged cells, bicubic, aspect
+// kept on black; warmup 16 x 16 cells = 448 x 448), bias-free 14x14 patch
+// conv, pre-RMSNorm, 24 pre-RMSNorm blocks with interleaved normal 2-D RoPE
+// (row first half, column second half with freq_scale = base^(-2/d)) and
+// SwiGLU FFN, mm.input_norm RMSNorm, 2x2 unfold patch merger + linear,
+// 2-layer GELU projector, and [IMG_BREAK] row separator tokens (causal in
+// LLM, closed by [IMG_END] with no opening token).
+constexpr auto kPixMerge = ex::First(kSpatialMergeKey, kOne);
+constexpr auto kPixCell = E(K::kMultiply, kPatch, kPixMerge);
+constexpr auto kPixCellPixels = E(K::kMultiply, kPixCell, kPixCell);
+constexpr auto kPixLeastCells = I(8);
+constexpr auto kPixMostCells = I(1024);
+constexpr auto kPixMinPixels = E(K::kMultiply, kPixLeastCells, kPixCellPixels);
+constexpr auto kPixMaxPixels = E(K::kMultiply, kPixMostCells, kPixCellPixels);
+constexpr auto kPixSixteen = I(16);
+constexpr auto kPixSide = E(K::kMultiply, kPixSixteen, kPixCell);
+constexpr auto kPixCells = E(K::kDivideExact, kPixSide, kPixCell);
+constexpr auto kPixCellGrid = E(K::kMultiply, kPixCells, kPixCells);
+constexpr auto kPixOutRowsPlus = E(K::kAdd, kPixCellGrid, kPixCells);
+constexpr auto kPixOutRows = E(K::kSubtract, kPixOutRowsPlus, kOne);
+const RecipeValue kPixEndText{.literal = Utf8("[IMG_END]")};
+const std::array kPixInputP{P("width", kPixSide),
+                            P("height", kPixSide),
+                            P("mean_r", ex::At(kMean, 0)),
+                            P("mean_g", ex::At(kMean, 1)),
+                            P("mean_b", ex::At(kMean, 2)),
+                            P("std_r", ex::At(kStd, 0)),
+                            P("std_g", ex::At(kStd, 1)),
+                            P("std_b", ex::At(kStd, 2)),
+                            P("filter", S("bicubic")),
+                            P("pad", S("ceil")),
+                            P("pad_r", I(0)),
+                            P("pad_g", I(0)),
+                            P("pad_b", I(0)),
+                            P("media_end", kPixEndText),
+                            P("align", kPixCell),
+                            P("min_pixels", kPixMinPixels),
+                            P("max_pixels", kPixMaxPixels),
+                            P("span_layers", S("none"))};
+const RecipeNode kPixInput{
+    .name = "input", .component_kind = "image.input", .params = kPixInputP, .input = Input()};
+const RecipeNode kPixPatches{.name = "patches",
+                             .component_kind = "conv.spatial",
+                             .params = kPatchP,
+                             .weights = kG4PatchW,
+                             .input = Link("input")};
+const std::array kPixPreLnW{W("weight", "v.pre_ln.weight")};
+const RecipeNode kPixPreLn{.name = "pre_ln",
+                           .component_kind = "norm.rms",
+                           .params = kG4NormP,
+                           .weights = kPixPreLnW,
+                           .input = Link("patches")};
+const std::array kPixSquareP{P("in_channels", kWidth), P("out_channels", kWidth)};
+const std::array kPixUpP{P("in_channels", kWidth), P("out_channels", kHidden)};
+const std::array kPixDownP{P("in_channels", kHidden), P("out_channels", kWidth)};
+const std::array kPixRopeP{P("heads", kHeads), P("base", R(10000.0)),
+                           P("layout", S("axes_normal_yx")), P("interleave_freq", B(true))};
+const std::array kPixGluP{P("activation", S("silu"))};
+const RecipeNode kPixLn1 =
+    LayerNode("ln1.{block}", "norm.rms", kG4NormP, kG4Ln1W, Link("stream.{block}"));
+const RecipeNode kPixQ =
+    LayerNode("q.{block}", "projection.spatial", kPixSquareP, kG4QW, Link("ln1.{block}"));
+const RecipeNode kPixQRope =
+    LayerNode("qr.{block}", "rope.spatial", kPixRopeP, kNoWeights, Link("q.{block}"));
+const RecipeNode kPixK =
+    LayerNode("k.{block}", "projection.spatial", kPixSquareP, kG4KW, Link("ln1.{block}"));
+const RecipeNode kPixKRope =
+    LayerNode("kr.{block}", "rope.spatial", kPixRopeP, kNoWeights, Link("k.{block}"));
+const RecipeNode kPixV =
+    LayerNode("v.{block}", "projection.spatial", kPixSquareP, kG4VW, Link("ln1.{block}"));
+const RecipeNode kPixQkv{.name = "qkv.{block}",
+                         .component_kind = "concat.spatial",
+                         .params = kChannelsP,
+                         .input = Link("qk.{block}"),
+                         .auxiliary = Link("v.{block}"),
+                         .has_auxiliary = true};
+const RecipeNode kPixAttend{.name = "attended.{block}",
+                            .component_kind = "attention.spatial",
+                            .params = kHeadsP,
+                            .input = Link("qkv.{block}")};
+const RecipeNode kPixO =
+    LayerNode("o.{block}", "projection.spatial", kPixSquareP, kG4OW, Link("attended.{block}"));
+const RecipeNode kPixLn2 =
+    LayerNode("ln2.{block}", "norm.rms", kG4NormP, kG4Ln2W, Link("res1.{block}"));
+const RecipeNode kPixGate =
+    LayerNode("gate.{block}", "projection.spatial", kPixUpP, kG4GateW, Link("ln2.{block}"));
+const RecipeNode kPixUp =
+    LayerNode("up.{block}", "projection.spatial", kPixUpP, kG4UpW, Link("ln2.{block}"));
+const RecipeNode kPixGlu{.name = "glu.{block}",
+                         .component_kind = "glu.spatial",
+                         .params = kPixGluP,
+                         .input = Link("gate.{block}"),
+                         .auxiliary = Link("up.{block}"),
+                         .has_auxiliary = true};
+const RecipeNode kPixDown =
+    LayerNode("down.{block}", "projection.spatial", kPixDownP, kG4DownW, Link("glu.{block}"));
+const std::array kPixBlockSteps{Node(kPixLn1),    Node(kPixQ),    Node(kPixQRope), Node(kPixK),
+                                Node(kPixKRope),  Node(kPixV),    Node(kG4Qk),     Node(kPixQkv),
+                                Node(kPixAttend), Node(kPixO),    Node(kRes1),     Node(kPixLn2),
+                                Node(kPixGate),   Node(kPixUp),   Node(kPixGlu),   Node(kPixDown),
+                                Node(kRes2)};
+const RecipeRepeat kPixBlocksRepeat{.index = "block",
+                                    .count = kBlocks,
+                                    .body = kPixBlockSteps,
+                                    .input = Link("pre_ln"),
+                                    .input_name = "stream.{block}",
+                                    .body_yield = "next.{block}",
+                                    .yield = "blocks"};
+const std::array kPixMmNormW{W("weight", "mm.input_norm.weight")};
+const RecipeNode kPixMmNorm{.name = "mm_norm",
+                            .component_kind = "norm.rms",
+                            .params = kG4NormP,
+                            .weights = kPixMmNormW,
+                            .input = Link("blocks")};
+const std::array kPixMergeP{P("kernel", kPixMerge), P("order", S("unfold"))};
+const RecipeNode kPixMerged{.name = "merged",
+                            .component_kind = "merge.spatial",
+                            .params = kPixMergeP,
+                            .input = Link("mm_norm")};
+constexpr auto kPixMergeArea = E(K::kMultiply, kPixMerge, kPixMerge);
+constexpr auto kPixMergedWidth = E(K::kMultiply, kPixMergeArea, kWidth);
+const std::array kPixMergerP{P("in_channels", kPixMergedWidth), P("out_channels", kWidth)};
+const std::array kPixMergerW{W("weight", "mm.patch_merger.weight")};
+const RecipeNode kPixMerger{.name = "patch_merger",
+                            .component_kind = "projection.spatial",
+                            .params = kPixMergerP,
+                            .weights = kPixMergerW,
+                            .input = Link("merged")};
+const std::array kPixFc1P{P("in_channels", kWidth), P("out_channels", kOutWidth),
+                          P("gelu", B(true))};
+const std::array kPixFc1W{W("weight", "mm.1.weight")};
+const RecipeNode kPixFc1{.name = "fc1",
+                         .component_kind = "projection.spatial",
+                         .params = kPixFc1P,
+                         .weights = kPixFc1W,
+                         .input = Link("patch_merger")};
+const std::array kPixFc2P{P("in_channels", kOutWidth), P("out_channels", kOutWidth)};
+const std::array kPixFc2W{W("weight", "mm.2.weight")};
+const RecipeNode kPixFc2{.name = "fc2",
+                         .component_kind = "projection.spatial",
+                         .params = kPixFc2P,
+                         .weights = kPixFc2W,
+                         .input = Link("fc1")};
+const std::array kPixBreakP{P("channels", kOutWidth), P("mode", S("row_break"))};
+const std::array kPixBreakW{W("token", "v.token_embd.img_break")};
+const RecipeNode kPixBreak{.name = "embeddings",
+                           .component_kind = "token.spatial",
+                           .params = kPixBreakP,
+                           .weights = kPixBreakW,
+                           .input = Link("fc2")};
+const std::array kPixtralSteps{
+    Node(kPixInput), Node(kPixPatches), Node(kPixPreLn),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kPixBlocksRepeat},
+    Node(kPixMmNorm), Node(kPixMerged), Node(kPixMerger), Node(kPixFc1), Node(kPixFc2),
+    Node(kPixBreak)};
+
+// ------------------------------------------------------------ llama4
+// Llama 4 Scout vision tower (llama.cpp tools/mtmd/models/llama4.cpp):
+// fixed 336x336 tiles (up to 3x3 tiles + overview via llava_uhd, bicubic,
+// aspect kept on black), flat-kernel 14x14 patch conv, trailing CLS token
+// (v.class_embd), learned 577-position table, pre-LayerNorm, 34 pre-LayerNorm
+// blocks with normal 2-D RoPE (1-based (x+1, y+1) for patches, (0, 0) for
+// CLS, base 10000) and biased GELU MLP, post-LayerNorm, CLS dropped, 2x2
+// row-transposed pixel shuffle, 2-layer GELU adapter MLP and linear projector
+// (causal in LLM, wrapped by <|image_start|> ... <|image_end|>).
+constexpr auto kL4Merge = ex::First(kMergeKey, kTwo);
+constexpr auto kL4MergedSide = E(K::kDivideExact, kSide, kL4Merge);
+constexpr auto kL4Positions = E(K::kAdd, kPositions, kOne);
+constexpr auto kL4MergeArea = E(K::kMultiply, kL4Merge, kL4Merge);
+constexpr auto kL4MergedWidth = E(K::kMultiply, kL4MergeArea, kWidth);
+constexpr auto kL4MlpHidden = ex::TensorDim("mm.model.mlp.1.weight", 0);
+const RecipeValue kL4BeginText{.literal = Utf8("<|image_start|>")};
+const RecipeValue kL4EndText{.literal = Utf8("<|image_end|>")};
+const std::array kL4InputP{P("width", kImageSize),
+                           P("height", kImageSize),
+                           P("mean_r", ex::At(kMean, 0)),
+                           P("mean_g", ex::At(kMean, 1)),
+                           P("mean_b", ex::At(kMean, 2)),
+                           P("std_r", ex::At(kStd, 0)),
+                           P("std_g", ex::At(kStd, 1)),
+                           P("std_b", ex::At(kStd, 2)),
+                           P("filter", S("bicubic")),
+                           P("pad", S("ceil")),
+                           P("pad_r", I(0)),
+                           P("pad_g", I(0)),
+                           P("pad_b", I(0)),
+                           P("media_begin", kL4BeginText),
+                           P("media_end", kL4EndText),
+                           P("span_layers", S("none")),
+                           P("max_tiles_per_side", kThree)};
+const RecipeNode kL4Input{
+    .name = "input", .component_kind = "image.input", .params = kL4InputP, .input = Input()};
+const std::array kL4PatchP{P("in_channels", kThree), P("out_channels", kWidth),
+                           P("kernel", kPatch),      P("stride", kPatch),
+                           P("padding", I(0)),       P("flat_kernel", B(true))};
+const RecipeNode kL4Patches{.name = "patches",
+                            .component_kind = "conv.spatial",
+                            .params = kL4PatchP,
+                            .weights = kG4PatchW,
+                            .input = Link("input")};
+const std::array kL4ClsP{P("channels", kWidth), P("mode", S("append"))};
+const std::array kL4ClsW{W("token", "v.class_embd")};
+const RecipeNode kL4Cls{.name = "with_cls",
+                        .component_kind = "token.spatial",
+                        .params = kL4ClsP,
+                        .weights = kL4ClsW,
+                        .input = Link("patches")};
+const std::array kL4PositionP{P("channels", kWidth), P("positions", kL4Positions)};
+const RecipeNode kL4Position{.name = "positioned",
+                             .component_kind = "embedding.position",
+                             .params = kL4PositionP,
+                             .weights = kPositionW,
+                             .input = Link("with_cls")};
+const std::array kL4PreLnW{W("weight", "v.pre_ln.weight"), W("bias", "v.pre_ln.bias")};
+const RecipeNode kL4PreLn{.name = "pre_ln",
+                          .component_kind = "norm.layer",
+                          .params = kLayerNormP,
+                          .weights = kL4PreLnW,
+                          .input = Link("positioned")};
+const std::array kL4RopeP{P("heads", kHeads), P("base", R(10000.0)),
+                          P("layout", S("axes_normal")), P("cls_grid", kSide)};
+const RecipeNode kL4QRope =
+    LayerNode("qr.{block}", "rope.spatial", kL4RopeP, kNoWeights, Link("q.{block}"));
+const RecipeNode kL4KRope =
+    LayerNode("kr.{block}", "rope.spatial", kL4RopeP, kNoWeights, Link("k.{block}"));
+const RecipeNode kL4Qkv{.name = "qkv.{block}",
+                        .component_kind = "concat.spatial",
+                        .params = kChannelsP,
+                        .input = Link("qk.{block}"),
+                        .auxiliary = Link("v.{block}"),
+                        .has_auxiliary = true};
+const std::array kL4BlockSteps{Node(kLn1),  Node(kQ),       Node(kL4QRope), Node(kK),
+                               Node(kL4KRope), Node(kV),    Node(kG4Qk),    Node(kL4Qkv),
+                               Node(kAttend),  Node(kO),    Node(kRes1),    Node(kLn2),
+                               Node(kUp),   Node(kDown),    Node(kRes2)};
+const RecipeRepeat kL4BlocksRepeat{.index = "block",
+                                   .count = kBlocks,
+                                   .body = kL4BlockSteps,
+                                   .input = Link("pre_ln"),
+                                   .input_name = "stream.{block}",
+                                   .body_yield = "next.{block}",
+                                   .yield = "blocks"};
+const std::array kL4DropClsP{P("axis", kOne), P("start", I(0)), P("rows", kPositions)};
+const RecipeNode kL4DropCls{.name = "no_cls",
+                            .component_kind = "slice.spatial",
+                            .params = kL4DropClsP,
+                            .input = Link("post")};
+const std::array kL4GridP{P("width", kSide), P("height", kSide)};
+const RecipeNode kL4Grid{.name = "grid",
+                         .component_kind = "reshape.spatial",
+                         .params = kL4GridP,
+                         .input = Link("no_cls")};
+const std::array kL4ShuffleP{P("kernel", kL4Merge), P("order", S("row_transposed"))};
+const RecipeNode kL4Shuffle{.name = "shuffled",
+                            .component_kind = "merge.spatial",
+                            .params = kL4ShuffleP,
+                            .input = Link("grid")};
+const std::array kL4Mlp1P{P("in_channels", kL4MergedWidth), P("out_channels", kL4MlpHidden),
+                          P("gelu", B(true))};
+const std::array kL4Mlp1W{W("weight", "mm.model.mlp.1.weight")};
+const RecipeNode kL4Mlp1{.name = "mlp1",
+                         .component_kind = "projection.spatial",
+                         .params = kL4Mlp1P,
+                         .weights = kL4Mlp1W,
+                         .input = Link("shuffled")};
+const std::array kL4Mlp2P{P("in_channels", kL4MlpHidden), P("out_channels", kL4MlpHidden),
+                          P("gelu", B(true))};
+const std::array kL4Mlp2W{W("weight", "mm.model.mlp.2.weight")};
+const RecipeNode kL4Mlp2{.name = "mlp2",
+                         .component_kind = "projection.spatial",
+                         .params = kL4Mlp2P,
+                         .weights = kL4Mlp2W,
+                         .input = Link("mlp1")};
+const std::array kL4ProjP{P("in_channels", kL4MlpHidden), P("out_channels", kOutWidth)};
+const std::array kL4ProjW{W("weight", "mm.model.fc.weight")};
+const RecipeNode kL4Proj{.name = "embeddings",
+                         .component_kind = "projection.spatial",
+                         .params = kL4ProjP,
+                         .weights = kL4ProjW,
+                         .input = Link("mlp2")};
+const std::array kLlama4Steps{
+    Node(kL4Input),    Node(kL4Patches), Node(kL4Cls),
+    Node(kL4Position), Node(kL4PreLn),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kL4BlocksRepeat},
+    Node(kPost),       Node(kL4DropCls), Node(kL4Grid),
+    Node(kL4Shuffle),  Node(kL4Mlp1),    Node(kL4Mlp2),
+    Node(kL4Proj)};
+
+const RecipeIf kByLlama4{.condition = kIsLlama4,
+                         .then_steps = kLlama4Steps,
+                         .else_steps = kGemma4Steps,
+                         .input = Input(),
+                         .then_yield = "embeddings",
+                         .else_yield = "embeddings",
+                         .yield = "llama4_or_g4",
+                         .input_name = "l4_g4_image"};
+const std::array kLlama4OrG4Steps{
+    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByLlama4}};
+const RecipeIf kByPixtral{.condition = kIsPixtral,
+                          .then_steps = kPixtralSteps,
+                          .else_steps = kLlama4OrG4Steps,
+                          .input = Input(),
+                          .then_yield = "embeddings",
+                          .else_yield = "llama4_or_g4",
+                          .yield = "pix_or_rest",
+                          .input_name = "pix_image"};
+const std::array kPixOrRestSteps{
+    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByPixtral}};
 const RecipeIf kByOtherProjector{.condition = kIsQwen3vl,
                                  .then_steps = kQwen3vlSteps,
-                                 // gemma4v: the projector type's only other
-                                 // mapped value.
-                                 .else_steps = kGemma4Steps,
+                                 .else_steps = kPixOrRestSteps,
                                  .input = Input(),
                                  .then_yield = "embeddings",
-                                 .else_yield = "embeddings",
+                                 .else_yield = "pix_or_rest",
                                  .yield = "other",
                                  // (The outer branch names "image".)
                                  .input_name = "other_image"};
@@ -697,8 +1024,8 @@ const std::array kOtherSteps{
 
 const RecipeIf kByProjector{.condition = kIsGemma3,
                             .then_steps = kGemma3Steps,
-                            // gemma4v or qwen3vl_merger (kMatchGemma3 refuses
-                            // the rest).
+                            // gemma4v, qwen3vl_merger, pixtral or llama4
+                            // (kMatchGemma3 refuses the rest).
                             .else_steps = kOtherSteps,
                             .input = Input(),
                             .then_yield = "embeddings",
@@ -708,20 +1035,26 @@ const RecipeIf kByProjector{.condition = kIsGemma3,
 const std::array kSteps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByProjector}};
 // The image's pixels as rows (image.input), the stage's stream three
 // channels wide (a request edge's input takes the stream's width); a
-// dynamic geometry's (gemma4v) are its planes, the first geometry's here.
+// dynamic geometry's (gemma4v, qwen3vl_merger, pixtral) are its planes,
+// the first geometry's here.
 constexpr auto kPixels = E(K::kMultiply, kImageSize, kImageSize);
+constexpr auto kIsFixed = E(K::kOr, kIsGemma3, kIsLlama4);
 constexpr auto kG4Cells = E(K::kDivideExact, kG4Side, kG4Cell);
 constexpr auto kQCells = E(K::kDivideExact, kQSide, kQCell);
-constexpr auto kDynamicSide = ex::Select(kIsQwen3vl, kQSide, kG4Side);
+constexpr auto kDynamicSideNonPix = ex::Select(kIsQwen3vl, kQSide, kG4Side);
+constexpr auto kDynamicSide = ex::Select(kIsPixtral, kPixSide, kDynamicSideNonPix);
 constexpr auto kDynamicCells = ex::Select(kIsQwen3vl, kQCells, kG4Cells);
-constexpr auto kPrimaryWidth = ex::Select(kIsGemma3, kOne, kDynamicSide);
-constexpr auto kPrimaryHeight = ex::Select(kIsGemma3, kPixels, kDynamicSide);
-constexpr auto kOutputSide = ex::Select(kIsGemma3, kMerged, kDynamicCells);
+constexpr auto kPrimaryWidth = ex::Select(kIsFixed, kOne, kDynamicSide);
+constexpr auto kPrimaryHeight = ex::Select(kIsFixed, kPixels, kDynamicSide);
+constexpr auto kFixedOutputSide = ex::Select(kIsLlama4, kL4MergedSide, kMerged);
+constexpr auto kNonPixOutputSide = ex::Select(kIsFixed, kFixedOutputSide, kDynamicCells);
+constexpr auto kOutputWidth = ex::Select(kIsPixtral, kOne, kNonPixOutputSide);
+constexpr auto kOutputHeight = ex::Select(kIsPixtral, kPixOutRows, kNonPixOutputSide);
 const RecipeSpatialOperand kPrimary{
     .shape = {
         .width = kPrimaryWidth, .height = kPrimaryHeight, .channels = kThree, .images = kOne}};
 const std::array kOutputs{RecipeSpatialShape{
-    .width = kOutputSide, .height = kOutputSide, .channels = kOutWidth, .images = kOne}};
+    .width = kOutputWidth, .height = kOutputHeight, .channels = kOutWidth, .images = kOne}};
 const StageRecipe kRecipe{.name = "vision",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
@@ -735,9 +1068,10 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"clip.has_vision_encoder", "the mmproj's modality flag (vision only here)"},
     AuxiliaryNamespace{"clip.use_gelu",
                        "the MLP's activation, fixed to GELU-tanh by the projector's topology"},
+    AuxiliaryNamespace{"clip.use_silu",
+                       "the MLP's activation, fixed to SwiGLU by the projector's topology"},
     AuxiliaryNamespace{"clip.vision.image_size",
-                       "gemma4v: its converter's placeholder (224); the geometry is each image's "
-                       "own"},
+                       "gemma4v/pixtral: converter placeholder; the geometry is each image's own"},
     AuxiliaryNamespace{"clip.has_audio_encoder", "the audio tower is another component"},
     AuxiliaryNamespace{"clip.audio.", "the audio tower is another component"},
     AuxiliaryNamespace{"clip.vision.is_deepstack_layers",

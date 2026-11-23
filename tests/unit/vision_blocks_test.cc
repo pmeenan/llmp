@@ -411,5 +411,76 @@ TEST(VisionBlocks, GatedActivationOfTwoValues) {
   }
 }
 
+// Slice P3b-2 (Pixtral and Llama 4 Scout vision towers).
+
+TEST(VisionBlocks, SpatialMergeUnfoldAndRowTransposed) {
+  RunCase({.name = "merge.spatial unfold",
+           .component = {.kind = "merge.spatial",
+                         .params = {{"kernel", std::int64_t{2}}, {"order", std::string("unfold")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{4, 2, 3, 1}, {6, 4, 5, 1}}});
+  RunCase({.name = "merge.spatial row_transposed",
+           .component = {.kind = "merge.spatial",
+                         .params = {{"kernel", std::int64_t{2}},
+                                    {"order", std::string("row_transposed")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{4, 4, 3, 1}, {6, 4, 5, 1}}});
+}
+
+TEST(VisionBlocks, AxesNormalAndInterleavedRotation) {
+  RunCase({.name = "rope.spatial pixtral",
+           .component = {.kind = "rope.spatial",
+                         .params = {{"base", 10000.0},
+                                    {"heads", std::int64_t{2}},
+                                    {"interleave_freq", true},
+                                    {"layout", std::string("axes_normal_yx")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 2, 16, 1}, {5, 3, 16, 1}}});
+  RunCase({.name = "rope.spatial llama4 cls",
+           .component = {.kind = "rope.spatial",
+                         .params = {{"base", 10000.0},
+                                    {"cls_grid", std::int64_t{2}},
+                                    {"heads", std::int64_t{2}},
+                                    {"layout", std::string("axes_normal")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{1, 5, 16, 1}}});
+}
+
+TEST(VisionBlocks, SpatialTokenAppendAndRowBreak) {
+  RunCase({.name = "token.spatial append",
+           .component = {.kind = "token.spatial",
+                         .params = {{"channels", std::int64_t{4}}, {"mode", std::string("append")}},
+                         .weights = {{.role = "token", .tensor = "tok"}}},
+           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+           .values = {Values(4, 15)},
+           .owners = {{3, 2, 4, 1}, {2, 2, 4, 1}}});
+  RunCase({.name = "token.spatial row_break",
+           .component = {.kind = "token.spatial",
+                         .params = {{"channels", std::int64_t{4}},
+                                    {"mode", std::string("row_break")}},
+                         .weights = {{.role = "token", .tensor = "tok"}}},
+           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+           .values = {Values(4, 16)},
+           .owners = {{3, 2, 4, 1}, {2, 4, 4, 1}}});
+}
+
+TEST(VisionBlocks, FlatKernelPatchConvolutionMatchesReference) {
+  RunCase({.name = "conv.spatial flat_kernel",
+           .component = {.kind = "conv.spatial",
+                         .params = {{"flat_kernel", true},
+                                    {"in_channels", std::int64_t{3}},
+                                    {"kernel", std::int64_t{2}},
+                                    {"out_channels", std::int64_t{4}},
+                                    {"stride", std::int64_t{2}}},
+                         .weights = {{.role = "kernel", .tensor = "k"}}},
+           .tensors = {{"k", ir::Dense(format::Encoding::kF32, ir::ShapeOf({12, 4}))}},
+           .values = {Values(48, 19)},
+           .owners = {{4, 6, 3, 1}}});
+}
+
 }  // namespace
 }  // namespace llmp::components

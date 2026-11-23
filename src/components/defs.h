@@ -104,6 +104,7 @@ const ComponentDef& MergeSpatial();
 const ComponentDef& RopeSpatial();
 const ComponentDef& GluSpatial();
 const ComponentDef& StandardizeChannel();
+const ComponentDef& TokenSpatial();
 // Audio encoders (audio_blocks.cc).
 const ComponentDef& AudioInput();
 const ComponentDef& FoldChannels();

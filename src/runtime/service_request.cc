@@ -522,6 +522,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         // A dynamic geometry's images are fitted to the context after the
         // rendering (P3a-3c), not refused for it here.
         bounds.context_tokens = 0;
+      } else if (input.max_tiles_per_side != 0) {
+        bounds.image_rows = [vision](std::uint32_t w, std::uint32_t h, chat::ImageDetail) {
+          return vision->RowsOf(w, h, 0);
+        };
       }
       // A video's frames: as large as a decode of them fits the request
       // memory now (VideoDecodePeakBytes grows with the pixels), its
@@ -617,7 +621,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     media_render.end = wrap.end;
     media_render.audio = clips;
     media_render.mixed = mixed;
-    if (!images) media_render.wrap_clip = audio_contract->audio_input.wrap_clip;
+    if (!images) {
+      media_render.wrap_clip = audio_contract->audio_input.wrap_clip;
+    } else if (image_contract->input.max_tiles_per_side != 0) {
+      media_render.wrap_clip = true;
+    }
     for (auto& item : *validated) {
       if (item.kind == chat::MediaKind::kAudio) {
         const auto& mel = audio_contract->audio_input.mel;
@@ -656,6 +664,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         media_render.part_wraps.push_back(
             {.begin = image_contract->begin,
              .end = image_contract->end,
+             .wrap_clip = input.max_tiles_per_side != 0,
              .wrap_outer = item.kind == chat::MediaKind::kVideo &&
                            image_contract->video.wrap_outer});
       media_render.spans.push_back(1);
@@ -703,6 +712,18 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         item.fit_scale = kept->scale;
       }
       fit_kept.push_back(kept.has_value());
+      if (input.max_tiles_per_side != 0) {
+        auto tiles = chat::PlanTiles(item.width, item.height, input);
+        if (!tiles) return std::unexpected(Failure(400, tiles.error(), "invalid_media", "messages"));
+        media_render.spans.back() = tiles->tile_count;
+        for (std::uint32_t t = 0; t < tiles->tile_count; ++t) {
+          media_render.rows.push_back(image_contract->rows);
+          if (t > 0) media_render.span_text.emplace_back();
+        }
+        item.token_count = 0;
+        item.estimated_tokens = 0;
+        continue;
+      }
       auto rows = vision->RowsOf(item.width, item.height, item.fit_pixels);
       if (!rows) return std::unexpected(Failure(400, rows.error(), "invalid_media", "messages"));
       item.token_count = 0;
@@ -936,10 +957,17 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         const bool own = !media_render.part_wraps.empty();
         const auto& w =
             own ? media_render.part_wraps[part] : chat::Conversation::MediaRender::Wrap{};
-        const SpanWrap wrap{.begin = model.tokenizer().Find(own ? w.begin : media_render.begin),
-                            .end = model.tokenizer().Find(own ? w.end : media_render.end),
-                            .wrap_clip = own ? w.wrap_clip : media_render.wrap_clip,
-                            .part = part};
+        const std::string& begin_str = own ? w.begin : media_render.begin;
+        const std::string& end_str = own ? w.end : media_render.end;
+        const SpanWrap wrap{
+            .begin = begin_str.empty() ? std::optional<std::int32_t>{}
+                                       : model.tokenizer().Find(begin_str),
+            .end = model.tokenizer().Find(end_str),
+            .wrap_clip = own ? w.wrap_clip : media_render.wrap_clip,
+            .part = part};
+        if (!begin_str.empty() && !wrap.begin)
+          return std::unexpected(
+              Failure(500, "the vision model's image wrap tokens are not its vocabulary's"));
         const std::size_t count = [&]() -> std::size_t {
           if (media_render.spans.empty()) {
             return media_render.part_wraps.empty() ? media_render.rows.size() : 1;
@@ -951,7 +979,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     }
     if (media_first.size() != media_render.rows.size() ||
         span_wraps.size() != media_render.rows.size() ||
-        std::ranges::any_of(span_wraps, [](const SpanWrap& w) { return !w.begin || !w.end; }))
+        std::ranges::any_of(span_wraps, [](const SpanWrap& w) { return !w.end; }))
       return std::unexpected(
           Failure(500, "the vision model's image wrap tokens are not its vocabulary's"));
     for (std::size_t i = 0; i < media_first.size(); ++i) {
@@ -959,17 +987,22 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       const std::uint64_t rows = media_render.rows[i];
       const auto& begin = span_wraps[i].begin;
       const auto& end = span_wraps[i].end;
+      const std::int32_t placeholder = begin.value_or(*end);
       // In one wrap around a clip (MediaRender::wrap_clip), a window's rows
       // may run straight into the next window's (a placeholder before it,
       // the next span's first row after it).
+      const bool prev_adjoins = span_wraps[i].wrap_clip && i > 0 &&
+                                span_wraps[i - 1].part == span_wraps[i].part &&
+                                media_first[i - 1] + media_render.rows[i - 1] == first;
       const bool next_adjoins = span_wraps[i].wrap_clip && i + 1 < media_first.size() &&
                                 span_wraps[i + 1].part == span_wraps[i].part &&
                                 media_first[i + 1] == first + rows;
-      if (first == 0 || first + rows >= rendered->size() || (*rendered)[first - 1] != *begin ||
+      const bool begin_ok = !begin || prev_adjoins || (first > 0 && (*rendered)[first - 1] == *begin);
+      if (first + rows >= rendered->size() || !begin_ok ||
           ((*rendered)[first + rows] != *end && !next_adjoins) ||
           !std::all_of(rendered->begin() + static_cast<std::ptrdiff_t>(first),
                        rendered->begin() + static_cast<std::ptrdiff_t>(first + rows),
-                       [&](std::int32_t id) { return id == *begin; }))
+                       [&](std::int32_t id) { return id == placeholder; }))
         return std::unexpected(
             Failure(500, "an image's rows did not render between its wrap tokens"));
       // A turn boundary inside an image's rows would split them.
@@ -1068,15 +1101,19 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
                                       chat::WithMostPixels(image_contract->input, item.fit_pixels));
         if (!fitted)
           return std::unexpected(Failure(400, fitted.error(), "invalid_media", "messages"));
+        const std::uint32_t item_spans =
+            i < media_render.spans.size() && media_render.spans[i] > 0 ? media_render.spans[i] : 1U;
+        std::uint64_t item_rows = 0;
+        for (std::uint32_t t = 0; t < item_spans && span + t < media_render.rows.size(); ++t)
+          item_rows += media_render.rows[span + t];
         constexpr std::array<std::string_view, 3> kDetail{"auto", "low", "high"};
         result.media_fit += std::format(
             R"({}{{"source":[{},{}],"fitted":[{},{}],"rows":{},"detail":"{}","scale":{:.6g},)"
             R"("kept":{}}})",
             image++ == 0 ? "" : ",", item.width, item.height, fitted->width, fitted->height,
-            span < media_render.rows.size() ? media_render.rows[span] : 0U,
-            kDetail[static_cast<std::size_t>(item.detail)], item.fit_scale,
+            item_rows, kDetail[static_cast<std::size_t>(item.detail)], item.fit_scale,
             i < fit_kept.size() && fit_kept[i] ? "true" : "false");
-        ++span;
+        span += item_spans;
       }
       result.media_fit += "]";
       if (!videos.empty()) result.media_fit += ",\"videos\":[" + videos + "]";
@@ -1680,15 +1717,45 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
       ++plan.videos;
       continue;
     }
-    auto fitted = chat::FitSizeOf(item.width, item.height,
-                                  chat::WithMostPixels(contract.input, item.fit_pixels));
-    auto image_rows = model.RowsOf(item.width, item.height, item.fit_pixels);
-    if (!fitted || !image_rows)
-      return std::unexpected(
-          Failure(400, !fitted ? fitted.error() : image_rows.error(), "invalid_media", "messages"));
-    const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
-    const std::uint64_t each =
-        ((pixels * 3) + (std::uint64_t{*image_rows} * contract.width)) * sizeof(float);
+    std::uint32_t item_spans = 1;
+    std::uint64_t each = 0;
+    std::uint64_t tile_rgb_peak = 0;
+    if (contract.input.max_tiles_per_side != 0) {
+      auto tiles = chat::PlanTiles(item.width, item.height, contract.input);
+      if (!tiles) return std::unexpected(Failure(400, tiles.error(), "invalid_media", "messages"));
+      item_spans = tiles->tile_count;
+      const std::uint64_t pixels = std::uint64_t{contract.input.width} * contract.input.height;
+      const std::uint64_t per_tile =
+          ((pixels * 3) + (std::uint64_t{contract.rows} * contract.width)) * sizeof(float);
+      if (__builtin_mul_overflow(per_tile, item_spans, &each))
+        return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
+      // Transient RGB buffers live during TileImage: tile_count crops plus the
+      // refined canvas when sliced (overview is moved into the crops vector).
+      std::uint64_t tile_rgb = 0;
+      std::uint64_t crops_rgb = 0;
+      std::uint64_t refined_rgb = 0;
+      if (__builtin_mul_overflow(pixels, std::uint64_t{3}, &tile_rgb) ||
+          __builtin_mul_overflow(tile_rgb, item_spans, &crops_rgb))
+        return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
+      if (tiles->grid_x > 0 && tiles->grid_y > 0) {
+        std::uint64_t refined_px = 0;
+        if (__builtin_mul_overflow(std::uint64_t{tiles->refined.width},
+                                   std::uint64_t{tiles->refined.height}, &refined_px) ||
+            __builtin_mul_overflow(refined_px, std::uint64_t{3}, &refined_rgb))
+          return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
+      }
+      if (__builtin_add_overflow(crops_rgb, refined_rgb, &tile_rgb_peak))
+        return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
+    } else {
+      auto fitted = chat::FitSizeOf(item.width, item.height,
+                                    chat::WithMostPixels(contract.input, item.fit_pixels));
+      auto image_rows = model.RowsOf(item.width, item.height, item.fit_pixels);
+      if (!fitted || !image_rows)
+        return std::unexpected(Failure(400, !fitted ? fitted.error() : image_rows.error(),
+                                       "invalid_media", "messages"));
+      const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
+      each = ((pixels * 3) + (std::uint64_t{*image_rows} * contract.width)) * sizeof(float);
+    }
     if (__builtin_add_overflow(plan.held, each, &plan.held))
       return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
     // Its decode planned from the header (chat/image_decode.h), and its
@@ -1705,10 +1772,13 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
       return std::unexpected(Failure(400,
                                      std::format("image {}: {}", plan.items.size(), decode.error()),
                                      "invalid_media", "messages"));
-    plan.decodes[plan.items.size()] = {.peak = decode->peak_bytes,
+    std::uint64_t decode_peak = decode->peak_bytes;
+    if (__builtin_add_overflow(decode_peak, tile_rgb_peak, &decode_peak))
+      return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
+    plan.decodes[plan.items.size()] = {.peak = decode_peak,
                                        .pixels = std::uint64_t{decode->width} * decode->height};
-    plan.peak = std::max(plan.peak, decode->peak_bytes);
-    ++spans;
+    plan.peak = std::max(plan.peak, decode_peak);
+    spans += item_spans;
     plan.items.push_back(&item);
   }
   plan.samplings.resize(plan.items.size());
@@ -1757,6 +1827,21 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
       for (auto& frame : *frames) {
         rows.emplace_back(std::size_t{frame.rows} * model.contract(frame.encoder).width, 0.0F);
         images.push_back(std::move(frame));
+      }
+      continue;
+    }
+    if (model.image() != nullptr && model.image()->input.max_tiles_per_side != 0) {
+      auto tiles = model.FitTiles(items[i]->bytes,
+                                  {.max_bytes = items[i]->bytes.size(),
+                                   .max_pixels = plan.decodes[i].pixels,
+                                   .max_decode_bytes = plan.decodes[i].peak},
+                                  cancelled ? &cancelled : nullptr);
+      if (!tiles)
+        return Failure(400, std::format("image {}: {}", i, tiles.error()), "invalid_media",
+                       "messages");
+      for (auto& tile : *tiles) {
+        rows.emplace_back(std::size_t{tile.rows} * model.contract(tile.encoder).width, 0.0F);
+        images.push_back(std::move(tile));
       }
       continue;
     }

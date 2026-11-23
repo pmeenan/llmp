@@ -102,6 +102,10 @@ constexpr std::array kConvParams{
     // [W, H, ci, 2], concatenated along channels and convolved with
     // Concat(kernel, kernel2, axis=2) into [out_w, out_h, co, 1] (slice P5c).
     ParamSpec{.name = "paired", .type = ParamType::kBool, .required = false, .fallback = 0},
+    // A bias-free patch embedding whose source weight is stored flat as 2-D
+    // [k * k * in_channels, out_channels] (Llama 4's Llama4UnfoldConvolution)
+    // rather than 4-D [k, k, in_channels, out_channels]; same element order.
+    ParamSpec{.name = "flat_kernel", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
 // kConv's node budget: a biased convolution is one node; a bias-free
 // patch embedding 8 a channel and 4 (ConvEmit). Every spatial builder's
@@ -147,6 +151,13 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     if (!bias) return std::unexpected("a paired convolution needs its bias");
     return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(1, {co}),
                        defs::Role(2, {k, k, ci, co})};
+  }
+  if (in.params.Flag("flat_kernel")) {
+    if (bias || taps != 0 || in.params.Flag("paired") ||
+        in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
+        (ci * 8) + 4 > kConvMaxNodes)
+      return std::unexpected("a flat-kernel convolution must be a bias-free patch embedding");
+    return std::vector{defs::Role(0, {k * k * ci, co})};
   }
   if (!bias) {
     if (in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0)

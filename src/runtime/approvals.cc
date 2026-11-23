@@ -2557,6 +2557,18 @@ constexpr std::array kClefVisionSources{SourceReceipt{
 constexpr std::array kClefFlashVisionSources{SourceReceipt{
     "mmproj-Clef-Flash-BF16.gguf",
     "a98ed89767816b8505e126904c4f9102976d35c88321d9deb97ac67d1626d143", 921704928ULL}};
+// Mistral Small 4 119B's Pixtral vision tower (M3.5 slice P3b-2-VISION,
+// unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721/mmproj-BF16.gguf,
+// docs/experiments/m35-p3b2-vision).
+constexpr std::array kMistral4VisionSources{SourceReceipt{
+    "mmproj-BF16.gguf", "2f1f27544c4b4074b28edb8413af92a9111d7166bbc0944fd27db56adc054d0b",
+    866671328ULL}};
+// Llama 4 Scout 17B-16E's vision tower (M3.5 slice P3b-2-VISION,
+// unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f/mmproj-BF16.gguf,
+// docs/experiments/m35-p3b2-vision).
+constexpr std::array kLlama4ScoutVisionSources{SourceReceipt{
+    "mmproj-BF16.gguf", "6590e9ef3baa7e476d57faaad44481bbc487165a5f314fedf9e449f086c162b1",
+    1746780928ULL}};
 // Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
 // gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
 constexpr std::array kEncoderApprovals{
@@ -2649,6 +2661,24 @@ constexpr std::array kEncoderApprovals{
              .tensors = 272,
              .inventory = "d01dbdf8d6242fcffac0adef8de5cf646e5b579901c6e6e2a6ef900853d639a1",
              .spec = "ea040fe91748976faf72d702478398cedd6a4b42770752197e793f80697aa424",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "mistral-small-4-119b-vision-bf16",
+             .label = "PixtralVision",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kMistral4VisionSources,
+             .tensors = 223,
+             .inventory = "bdcd9056d0b07f31cc420d832e4fd1d6d2c061462046abb100415517badc760a",
+             .spec = "f5be0997019dfdbbbc75b6d2216dc64e851f8ead718151bde11c37ac39ef4a16",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "llama-4-scout-17b-16e-vision-bf16",
+             .label = "Llama4Vision",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kLlama4ScoutVisionSources,
+             .tensors = 554,
+             .inventory = "834caf8b3cf1967a665ac61594cb29ebcbfffde0ac69363f2dcd2524098607ac",
+             .spec = "deaafa2dedd073f0593e1cea2d5f6f3e33f4cdfb4625231cc9485967da1f6119",
              .policy = ApprovedPolicy::kNone},
 };
 }  // namespace

@@ -112,13 +112,21 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
   auto input = VisionInputOf(stage);
   if (!input) return Error(input.error());
   const auto& first = stage.layers.front().components.front();
-  auto begin = Text(first, "media_begin");
-  if (!begin) return Error(begin.error());
+  std::string begin;
+  if (first.Find("media_begin") != nullptr) {
+    auto b = Text(first, "media_begin");
+    if (!b) return Error(b.error());
+    begin = std::move(*b);
+  }
   auto end = Text(first, "media_end");
   if (!end) return Error(end.error());
   if (rows == 0 || width == 0) return Error("the encoder outputs no rows");
-  VisionContract out{
-      .input = *input, .begin = *begin, .end = *end, .rows = rows, .width = width, .identity = {}};
+  VisionContract out{.input = *input,
+                     .begin = std::move(begin),
+                     .end = *end,
+                     .rows = rows,
+                     .width = width,
+                     .identity = {}};
   // How its rows attend in the LLM (absent: every layer, as before).
   if (const spec::Param* p = first.Find("span_layers"); p != nullptr) {
     const auto* name = std::get_if<std::string>(&p->value);
@@ -215,11 +223,13 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                                             out.input.pad_color[2],
                                             (std::uint64_t{rows} << 32U) | width};
   identity.Update(std::as_bytes(std::span(fields)));
-  if (out.input.align != 0 || out.spans != VisionSpans::kAll) {
-    // A dynamic geometry's fit and the rows' layers (P3a-3).
-    const std::array<std::uint64_t, 4> dynamic{out.input.align, out.input.min_pixels,
+  if (out.input.align != 0 || out.spans != VisionSpans::kAll ||
+      out.input.max_tiles_per_side != 0) {
+    // A dynamic geometry's fit, tiling, and the rows' layers (P3a-3, P3b-2).
+    const std::array<std::uint64_t, 5> dynamic{out.input.align, out.input.min_pixels,
                                                out.input.max_pixels,
-                                               static_cast<std::uint64_t>(out.spans)};
+                                               static_cast<std::uint64_t>(out.spans),
+                                               out.input.max_tiles_per_side};
     identity.Update("dynamic");
     identity.Update(std::as_bytes(std::span(dynamic)));
   }
@@ -272,6 +282,11 @@ std::optional<std::string> MediaChunkRefusal(VisionSpans spans, std::uint32_t ch
 std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
                                                         std::uint32_t width, std::uint32_t height,
                                                         std::uint64_t most) {
+  if (contract.input.max_tiles_per_side != 0) {
+    auto tiles = chat::PlanTiles(width, height, contract.input);
+    if (!tiles) return Error(tiles.error());
+    return tiles->tile_count * contract.rows;
+  }
   if (contract.input.align == 0) return contract.rows;
   auto grid = EncoderGridOf(contract, width, height, most);
   if (!grid) return Error(grid.error());
@@ -364,7 +379,7 @@ std::string AudioReport(const VisionContract& contract, const AudioPlan& plan) {
 
 chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
                                          std::uint32_t height, std::uint64_t most) {
-  if (!contract.reduced_decode) return {};
+  if (!contract.reduced_decode || contract.input.max_tiles_per_side != 0) return {};
   auto plan = chat::PlanFit(width, height, chat::WithMostPixels(contract.input, most));
   if (!plan) return {};
   return {.least_width = plan->resized.width, .least_height = plan->resized.height};
@@ -527,7 +542,7 @@ Status VisionLlm::Setup() {
       if (built[j].contract.audio == contract.audio)
         return Error(std::format("model {}: two encoders take {}", name(),
                                  contract.audio ? "audio" : "images"));
-    most_rows = std::max(most_rows, contract.rows);
+    if (contract.spans != VisionSpans::kNone) most_rows = std::max(most_rows, contract.rows);
     windowed = windowed || contract.spans == VisionSpans::kWindowed;
     all = all || contract.spans == VisionSpans::kAll;
   }
@@ -536,6 +551,7 @@ Status VisionLlm::Setup() {
         "model {}: its encoders' rows attend on different layers (windowed and all)", name()));
   layout_ptr_->media_rows = most_rows;
   layout_ptr_->windowed_spans = windowed;
+  layout_ptr_->bidirectional_spans = all || windowed;
   if (auto set = Llm::Setup(); !set) return set;
   // A media prompt runs on a target without drafters (its drafters read the
   // placeholder tokens): a vision LLM with one is refused rather than
@@ -883,6 +899,68 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
                      .grid_h = grid->height,
                      .digest = MediaDigest(own, bytes, own.spans != VisionSpans::kNone, *fitted),
                      .encoder = HalfOf(own)};
+}
+
+std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitTiles(
+    std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
+    const std::function<bool()>* cancelled) const {
+  if (!set_up()) return Error("a vision LLM before its setup");
+  const VisionContract* taken = image();
+  if (taken == nullptr) return Error("this model takes no images");
+  const VisionContract& own = *taken;
+  if (own.input.max_tiles_per_side == 0) {
+    auto single = Fit(bytes, bounds, 0, cancelled);
+    if (!single) return Error(single.error());
+    std::vector<VisionImage> out;
+    out.push_back(std::move(*single));
+    return out;
+  }
+  auto plan = chat::InspectImage(bytes, bounds.max_bytes, bounds.max_pixels);
+  if (!plan) return Error(plan.error());
+  chat::ImageDecodeOptions options{};
+  options.cancelled = cancelled;
+  const auto decode_start = std::chrono::steady_clock::now();
+  auto decoded = chat::DecodeImage(bytes, bounds, options);
+  if (!decoded) return Error(decoded.error());
+  const auto resize_start = std::chrono::steady_clock::now();
+  auto tiles = chat::TileImage(*decoded, own.input, plan->width, plan->height);
+  if (!tiles) return Error(tiles.error());
+  const std::uint32_t half = HalfOf(own);
+  const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
+  std::vector<VisionImage> out;
+  out.reserve(tiles->size());
+  for (std::size_t i = 0; i < tiles->size(); ++i) {
+    const auto& tile = (*tiles)[i];
+    auto planes = chat::PlanarUnit(tile);
+    const std::uint64_t pixels = std::uint64_t{tile.width} * tile.height;
+    if (pixels > UINT32_MAX || planes.size() != pixels * 3)
+      return Error("a tiled image differs from the encoder's input");
+    base::Sha256 key;
+    key.Update("llmp-media-image-tile-v1");
+    key.Update(chat::kImagePixelsIdentity);
+    key.Update(chat::media::Identity());
+    key.Update(std::as_bytes(std::span(own.identity)));
+    key.Update(std::as_bytes(std::span(content)));
+    const std::array<std::uint64_t, 4> place{i, tiles->size(), tile.width, tile.height};
+    key.Update(std::as_bytes(std::span(place)));
+    out.push_back(VisionImage{.planes = std::move(planes),
+                              .pixels = static_cast<std::uint32_t>(pixels),
+                              .width = tile.width,
+                              .height = tile.height,
+                              .rows = own.rows,
+                              .grid_w = 0,
+                              .grid_h = 0,
+                              .digest = key.Finish(),
+                              .encoder = half});
+  }
+  const auto resize_end = std::chrono::steady_clock::now();
+  const auto decode = Nanoseconds(resize_start - decode_start);
+  const auto resize = Nanoseconds(resize_end - resize_start);
+  decode_ns_ += decode;
+  resize_ns_ += resize;
+  last_decode_ns_ = decode;
+  last_resize_ns_ = resize;
+  return out;
 }
 
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(

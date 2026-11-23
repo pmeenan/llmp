@@ -304,11 +304,101 @@ TEST(VisionMapping, AQwen3vlTowerWithDeepStackIsRefused) {
               plan.error().reason.data());
 }
 
+TEST(VisionMapping, PixtralMmprojPlansADynamicEncoderStage) {
+  const std::filesystem::path mmproj =
+      "/mnt/llm/checkpoints/hf/unsloth/Mistral-Small-4-119B-2603-GGUF@"
+      "bd93c721735aa32c035c0f19e738cb3371fd56ff/mmproj-BF16.gguf";
+  auto source = im::ReadCheckpoint(mmproj);
+  ASSERT_TRUE(source) << source.error().reason;
+  EXPECT_EQ(source->architecture, "clip");
+  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+  ASSERT_NE(mapping, nullptr);
+  auto expanded = im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,
+                                        source->tensors, source->container);
+  ASSERT_TRUE(expanded) << expanded.error();
+  EXPECT_EQ(source->tensors.size(), 223U);
+  EXPECT_EQ(expanded->tensors.size(), source->tensors.size());
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  ASSERT_EQ(plan->spec.stages.size(), 1U);
+  const auto& stage = plan->spec.stages.front();
+  const auto& input = stage.layers.front().components.front();
+  ASSERT_EQ(input.kind, "image.input");
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("align")->value), 28);
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 8 * 28 * 28);
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("max_pixels")->value), 1024 * 28 * 28);
+  EXPECT_EQ(std::get<std::string>(input.Find("filter")->value), "bicubic");
+  EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+  EXPECT_EQ(input.Find("media_begin"), nullptr);
+  ASSERT_NE(input.Find("media_end"), nullptr);
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {448, 336, 3, 1}},
+                          llmp::components::SpatialOwner{1, {280, 560, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  // 448x336 -> 16x12 cells + 11 IMG_BREAK = 203 rows; 280x560 -> 10x20 + 19 = 219 rows.
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{1, 203, 4096, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{1, 219, 4096, 1}));
+  EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {440, 336, 3, 1}));
+}
+
+TEST(VisionMapping, Llama4MmprojPlansAFixedTiledEncoderStage) {
+  const std::filesystem::path mmproj =
+      "/mnt/llm/checkpoints/hf/unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF@"
+      "72a6853f56a66dc13a3a4b6bdc9cf7ee4c364b47/mmproj-BF16.gguf";
+  auto source = im::ReadCheckpoint(mmproj);
+  ASSERT_TRUE(source) << source.error().reason;
+  EXPECT_EQ(source->architecture, "clip");
+  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+  ASSERT_NE(mapping, nullptr);
+  auto expanded = im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,
+                                        source->tensors, source->container);
+  ASSERT_TRUE(expanded) << expanded.error();
+  EXPECT_EQ(source->tensors.size(), 554U);
+  EXPECT_EQ(expanded->tensors.size(), source->tensors.size());
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  ASSERT_EQ(plan->spec.stages.size(), 1U);
+  const auto& stage = plan->spec.stages.front();
+  const auto& input = stage.layers.front().components.front();
+  ASSERT_EQ(input.kind, "image.input");
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("width")->value), 336);
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("height")->value), 336);
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("max_tiles_per_side")->value), 3);
+  EXPECT_EQ(std::get<std::string>(input.Find("filter")->value), "bicubic");
+  EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {1, 336ULL * 336ULL, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 1U);
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{12, 12, 5120, 1}));
+}
+
 TEST(VisionMapping, AnUnmappedProjectorIsRefused) {
   auto source = im::ReadCheckpoint(kMmproj);
   ASSERT_TRUE(source) << source.error().reason;
   for (auto& entry : source->metadata)
-    if (entry.key == "clip.projector_type") entry.value = std::string("pixtral");
+    if (entry.key == "clip.projector_type") entry.value = std::string("unknown_projector");
   const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
   ASSERT_NE(mapping, nullptr);
   EXPECT_FALSE(im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,
