@@ -119,6 +119,39 @@ constexpr std::array kAttentionParams{ParamSpec{.name = "blocks",
                                                 .required = false,
                                                 .least = 0.0,
                                                 .most = 1.0e6,
+                                                .fallback = 0.0},
+                                      // Optional multi-axis normal RoPE on Q and K (positions on
+                                      // I32 carry [pixels, axes, 1, 1], axes = count of non-zero
+                                      // rope_axis* up to 4).
+                                      ParamSpec{.name = "rope_axis0",
+                                                .type = ParamType::kInt,
+                                                .required = false,
+                                                .least = 0,
+                                                .most = 512,
+                                                .fallback = 0},
+                                      ParamSpec{.name = "rope_axis1",
+                                                .type = ParamType::kInt,
+                                                .required = false,
+                                                .least = 0,
+                                                .most = 512,
+                                                .fallback = 0},
+                                      ParamSpec{.name = "rope_axis2",
+                                                .type = ParamType::kInt,
+                                                .required = false,
+                                                .least = 0,
+                                                .most = 512,
+                                                .fallback = 0},
+                                      ParamSpec{.name = "rope_axis3",
+                                                .type = ParamType::kInt,
+                                                .required = false,
+                                                .least = 0,
+                                                .most = 512,
+                                                .fallback = 0},
+                                      ParamSpec{.name = "rope_base",
+                                                .type = ParamType::kReal,
+                                                .required = false,
+                                                .least = 0.0,
+                                                .most = 1.0e12,
                                                 .fallback = 0.0}};
 // The scores' scale of a head `dim` values wide.
 float AttentionScale(const Instance& in, std::uint64_t dim) {
@@ -130,36 +163,76 @@ std::uint64_t KvHeads(const Instance& in) {
   const auto kv = in.params.Int("kv_heads");
   return static_cast<std::uint64_t>(kv == 0 ? in.params.Int("heads") : kv);
 }
-std::expected<SpatialShape, std::string> AttentionShape(const Instance& in, SpatialShape x,
-                                                        std::optional<SpatialShape> auxiliary) {
+std::array<std::uint64_t, 4> AttentionRopeAxes(const Instance& in) {
+  return {static_cast<std::uint64_t>(in.params.Int("rope_axis0")),
+          static_cast<std::uint64_t>(in.params.Int("rope_axis1")),
+          static_cast<std::uint64_t>(in.params.Int("rope_axis2")),
+          static_cast<std::uint64_t>(in.params.Int("rope_axis3"))};
+}
+std::uint32_t AttentionRopeAxisCount(const std::array<std::uint64_t, 4>& axes) {
+  std::uint32_t count = 0;
+  for (std::uint32_t i = 0; i < 4; ++i)
+    if (axes[i] != 0) count = i + 1;
+  return count;
+}
+std::expected<SpatialShape, std::string> AttentionThree(const Instance& in, SpatialShape x,
+                                                        std::optional<SpatialShape> auxiliary,
+                                                        std::optional<SpatialShape> carry) {
   const auto pixels = x.width * x.height;
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   const auto kv = KvHeads(in);
   const auto total_heads = heads + (2 * kv);
   const auto blocks = static_cast<std::uint64_t>(in.params.Int("blocks"));
   const auto keys = blocks == 0 ? pixels : blocks;
-  if (!Count(x) || x.images != 1 || heads % kv || x.channels % total_heads ||
+  const auto rope_axes = AttentionRopeAxes(in);
+  const auto rope_count = AttentionRopeAxisCount(rope_axes);
+  const bool has_rope = rope_count > 0 || in.params.Real("rope_base") > 0.0;
+  if (!Count(x) || x.images == 0 || (blocks != 0 && x.images != 1) || heads % kv ||
+      x.channels % total_heads ||
       (blocks != 0 && (pixels % blocks != 0 || (x.width != 1 && x.height != 1))) ||
-      !SpatialElements({keys, pixels, heads, 1}) ||
-      (auxiliary && *auxiliary != SpatialShape{keys, keys, 1, 1}))
+      !SpatialElements({keys, pixels, heads, x.images}) ||
+      (auxiliary && (*auxiliary != SpatialShape{keys, keys, 1, 1} &&
+                     *auxiliary != SpatialShape{keys, keys, 1, x.images})))
     return std::unexpected("spatial attention QKV, heads, blocks or mask geometry differs");
-  x.channels = x.channels / total_heads * heads;
+  const auto dim = x.channels / total_heads;
+  if (has_rope) {
+    if (blocks != 0 || rope_count == 0 || in.params.Real("rope_base") <= 0.0)
+      return std::unexpected("spatial attention RoPE requires blocks == 0, axes, and rope_base");
+    std::uint64_t sum = 0;
+    for (const auto a : rope_axes) {
+      if ((a % 2) != 0) return std::unexpected("spatial attention rope_axes must be even");
+      sum += a;
+    }
+    if (sum > dim) return std::unexpected("spatial attention rope_axes sum exceeds head_dim");
+    if (!carry || *carry != SpatialShape{pixels * x.images, rope_count, 1, 1})
+      return std::unexpected(
+          "spatial attention RoPE requires I32 carry [pixels * images, axes, 1, 1]");
+  } else if (carry) {
+    return std::unexpected("spatial attention carry requires RoPE parameters");
+  }
+  x.channels = dim * heads;
   return x;
 }
+std::expected<SpatialShape, std::string> AttentionShape(const Instance& in, SpatialShape x,
+                                                        std::optional<SpatialShape> auxiliary) {
+  return AttentionThree(in, x, auxiliary, std::nullopt);
+}
 std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
-  auto shape = AttentionShape(f.instance, f.shape,
-                              f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!shape || !f.weights.empty() || f.carry)
-    return std::unexpected("spatial attention operands differ");
+  auto shape = AttentionThree(f.instance, f.shape,
+                              f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt,
+                              f.carry ? std::optional(f.carry->shape) : std::nullopt);
+  if (!shape || !f.weights.empty()) return std::unexpected("spatial attention operands differ");
   const auto pixels = shape->width * shape->height;
   const auto channels = shape->channels;
   const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
   const auto dim = channels / heads;
   const auto kv = KvHeads(f.instance);
   const auto kv_channels = kv * dim;
-  const auto src = f.builder.Reshape(f.input, ir::ShapeOf({pixels, channels + (2 * kv_channels)}));
-  const std::array<std::uint64_t, 4> strides{4, pixels * 4, pixels * dim * 4,
-                                             pixels * (channels + (2 * kv_channels)) * 4};
+  const auto total_c = channels + (2 * kv_channels);
+  const auto images = shape->images;
+  const auto src =
+      f.builder.Reshape(f.builder.Cont(f.input), ir::ShapeOf({pixels, total_c, images}));
+  const std::array<std::uint64_t, 4> strides{4, pixels * 4, pixels * dim * 4, pixels * total_c * 4};
   if (const auto steps = static_cast<std::uint64_t>(f.instance.params.Int("blocks")); steps != 0) {
     // F sequences of `steps` rows, row f + F j: each operand viewed
     // [F, steps, dim, heads] and permuted to [dim, steps, heads, F] (its
@@ -183,32 +256,73 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
                                ir::ShapeOf({shape->width, shape->height, channels, 1})),
                         *shape};
   }
-  const auto q_plane = ir::ShapeOf({pixels, dim, heads});
-  const auto kv_plane = ir::ShapeOf({pixels, dim, kv});
-  const auto q = f.builder.Cont(f.builder.Transpose(f.builder.View(src, q_plane, strides, 0)));
-  const auto k = f.builder.Cont(
+  const auto q_plane = ir::ShapeOf({pixels, dim, heads, images});
+  const auto kv_plane = ir::ShapeOf({pixels, dim, kv, images});
+  auto q = f.builder.Cont(f.builder.Transpose(f.builder.View(src, q_plane, strides, 0)));
+  auto k = f.builder.Cont(
       f.builder.Transpose(f.builder.View(src, kv_plane, strides, pixels * channels * 4)));
   const auto v = f.builder.Transpose(
       f.builder.View(src, kv_plane, strides, pixels * (channels + kv_channels) * 4));
+  const auto rope_axes = AttentionRopeAxes(f.instance);
+  const auto rope_count = AttentionRopeAxisCount(rope_axes);
+  if (rope_count > 0 && f.carry) {
+    auto& b = f.builder;
+    const auto pos_all = b.Cont(f.carry->tensor);
+    const auto base = static_cast<float>(f.instance.params.Real("rope_base"));
+    const auto total_tokens = pixels * images;
+    // kRope expects [D, H, T, 1] with pos [T]; flatten images into T so each
+    // batch member rotates with its own [img * pixels .. (img + 1) * pixels)
+    // slice of the [pixels * images, axes] position table.
+    auto qr = b.Cont(b.Permute(q, {0, 2, 1, 3}));
+    auto kr = b.Cont(b.Permute(k, {0, 2, 1, 3}));
+    if (images > 1) {
+      qr = b.Reshape(qr, ir::ShapeOf({dim, heads, total_tokens, 1}));
+      kr = b.Reshape(kr, ir::ShapeOf({dim, kv, total_tokens, 1}));
+    }
+    std::uint32_t offset = 0;
+    for (std::uint32_t a = 0; a < rope_count; ++a) {
+      const auto adims = static_cast<std::uint32_t>(rope_axes[a]);
+      if (adims == 0) continue;
+      const auto pos = b.Cont(b.View(pos_all, ir::ShapeOf({total_tokens}),
+                                     {4, total_tokens * 4, total_tokens * 4, total_tokens * 4},
+                                     static_cast<std::uint64_t>(a) * total_tokens * 4));
+      const ir::RopeParams rp{.mode = ir::RopeMode::kNormal,
+                              .dims = adims,
+                              .offset = offset,
+                              .base = base,
+                              .scale = 1.0F};
+      qr = b.Rope(qr, pos, {}, rp);
+      kr = b.Rope(kr, pos, {}, rp);
+      offset += adims;
+    }
+    if (images > 1) {
+      qr = b.Reshape(qr, ir::ShapeOf({dim, heads, pixels, images}));
+      kr = b.Reshape(kr, ir::ShapeOf({dim, kv, pixels, images}));
+    }
+    q = b.Cont(b.Permute(qr, {0, 2, 1, 3}));
+    k = b.Cont(b.Permute(kr, {0, 2, 1, 3}));
+  }
   const ir::AttnParams params{.scale = AttentionScale(f.instance, dim)};
   // Keep original F32 inputs and masks in the shared math contract. A selected
   // implementation owns any transient operand conversion; absent one, the
   // primitive decomposition retains the ordinary products and softmax.
   const auto result =
       f.builder.Attention(q, k, v, f.auxiliary ? f.auxiliary->tensor : ir::TensorId{}, {}, params);
-  const auto channels_rows = f.builder.Reshape(result, ir::ShapeOf({channels, pixels}));
+  const auto channels_rows = f.builder.Reshape(result, ir::ShapeOf({channels, pixels, images}));
   return SpatialValue{f.builder.Cont(f.builder.Transpose(channels_rows),
-                                     ir::ShapeOf({shape->width, shape->height, channels, 1})),
+                                     ir::ShapeOf({shape->width, shape->height, channels, images})),
                       *shape};
 }
 std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
-  auto shape = AttentionShape(io.instance, io.shape, io.auxiliary_shape);
+  auto shape = AttentionThree(io.instance, io.shape, io.auxiliary_shape, io.carry_shape);
   const auto in_elems = Count(io.shape);
   const auto aux_elems =
       io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::optional<std::uint64_t>{0};
-  if (!shape || !in_elems || !aux_elems || io.input.size() != *in_elems ||
-      io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty() ||
-      !io.carry.empty())
+  const auto carry_elems =
+      io.carry_shape ? Count(*io.carry_shape) : std::optional<std::uint64_t>{0};
+  if (!shape || !in_elems || !aux_elems || !carry_elems || io.input.size() != *in_elems ||
+      io.auxiliary.size() != *aux_elems || io.carry.size() != *carry_elems || !io.kernel.empty() ||
+      !io.bias.empty())
     return std::unexpected("spatial attention reference sizes differ");
   const auto pixels = shape->width * shape->height;
   const auto channels = shape->channels;
@@ -216,44 +330,100 @@ std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
   const auto dim = channels / heads;
   const auto kv = KvHeads(io.instance);
   const auto kv_channels = kv * dim;
+  const auto total_c = channels + (2 * kv_channels);
+  const auto images = shape->images;
   const double scale = AttentionScale(io.instance, dim);
+  const auto rope_axes = AttentionRopeAxes(io.instance);
+  const auto rope_count = AttentionRopeAxisCount(rope_axes);
+  const auto base = static_cast<float>(io.instance.params.Real("rope_base"));
+  // Optionally rotate Q and K in a working copy of input.
+  std::vector<double> rotated;
+  std::span<const double> in = io.input;
+  if (rope_count > 0 && !io.carry.empty()) {
+    rotated.assign(io.input.begin(), io.input.end());
+    const auto total_tokens = pixels * images;
+    const auto apply_rope = [&](std::uint64_t img, std::uint64_t ch_offset, std::uint64_t h_count) {
+      const auto img_base = img * pixels * total_c;
+      std::uint64_t dim_off = 0;
+      for (std::uint32_t a = 0; a < rope_count; ++a) {
+        const auto adims = rope_axes[a];
+        if (adims == 0) continue;
+        const float step = std::pow(base, -2.0F / static_cast<float>(adims));
+        const auto pairs = adims / 2;
+        for (std::uint64_t t = 0; t < pixels; ++t) {
+          const auto p =
+              static_cast<float>(static_cast<std::int64_t>(io.carry[static_cast<std::size_t>(
+                  (static_cast<std::uint64_t>(a) * total_tokens) + (img * pixels) + t)]));
+          for (std::uint64_t h = 0; h < h_count; ++h) {
+            float freq = 1.0F;
+            for (std::uint64_t i = 0; i < pairs; ++i, freq *= step) {
+              const float theta = p * freq;
+              const double c = std::cos(static_cast<double>(theta));
+              const double s = std::sin(static_cast<double>(theta));
+              const auto i0 = img_base + t + (pixels * (ch_offset + (h * dim) + dim_off + (2 * i)));
+              const auto i1 = i0 + pixels;
+              const double x0 = rotated[static_cast<std::size_t>(i0)];
+              const double x1 = rotated[static_cast<std::size_t>(i1)];
+              rotated[static_cast<std::size_t>(i0)] = (x0 * c) - (x1 * s);
+              rotated[static_cast<std::size_t>(i1)] = (x0 * s) + (x1 * c);
+            }
+          }
+        }
+        dim_off += adims;
+      }
+    };
+    for (std::uint64_t img = 0; img < images; ++img) {
+      apply_rope(img, 0, heads);
+      apply_rope(img, channels, kv);
+    }
+    in = rotated;
+  }
   // With `blocks`, a query sees only its own sequence's keys (key % F ==
   // query % F), its mask entry [key step, query step].
   const auto steps = static_cast<std::uint64_t>(io.instance.params.Int("blocks"));
   const auto frames = steps == 0 ? 1 : pixels / steps;
   constexpr double kUnseen = -std::numeric_limits<double>::infinity();
-  std::vector<double> out(static_cast<std::size_t>(pixels * channels));
+  std::vector<double> out(static_cast<std::size_t>(pixels * channels * images));
   std::vector<double> row(static_cast<std::size_t>(pixels));
-  for (std::uint64_t head = 0; head < heads; ++head)
-    for (std::uint64_t query = 0; query < pixels; ++query) {
-      for (std::uint64_t key = 0; key < pixels; ++key) {
-        double dot = 0;
-        for (std::uint64_t channel = 0; channel < dim; ++channel)
-          dot += io.input[query + (pixels * ((head * dim) + channel))] *
-                 io.input[key + (pixels * (channels + ((head / (heads / kv)) * dim) + channel))];
-        const auto mask_at =
-            steps == 0 ? key + (pixels * query) : (key / frames) + (steps * (query / frames));
-        row[key] = steps != 0 && key % frames != query % frames
-                       ? kUnseen
-                       : (dot * scale) + (io.auxiliary.empty() ? 0 : io.auxiliary[mask_at]);
+  const bool per_img_mask =
+      io.auxiliary_shape && io.auxiliary_shape->images == images && images > 1;
+  for (std::uint64_t img = 0; img < images; ++img) {
+    const auto in_base = img * pixels * total_c;
+    const auto out_base = img * pixels * channels;
+    const auto mask_base = per_img_mask ? img * pixels * pixels : 0ULL;
+    for (std::uint64_t head = 0; head < heads; ++head)
+      for (std::uint64_t query = 0; query < pixels; ++query) {
+        for (std::uint64_t key = 0; key < pixels; ++key) {
+          double dot = 0;
+          for (std::uint64_t channel = 0; channel < dim; ++channel)
+            dot +=
+                in[in_base + query + (pixels * ((head * dim) + channel))] *
+                in[in_base + key + (pixels * (channels + ((head / (heads / kv)) * dim) + channel))];
+          const auto mask_at = steps == 0 ? (mask_base + key + (pixels * query))
+                                          : ((key / frames) + (steps * (query / frames)));
+          row[key] = steps != 0 && key % frames != query % frames
+                         ? kUnseen
+                         : (dot * scale) + (io.auxiliary.empty() ? 0 : io.auxiliary[mask_at]);
+        }
+        const double max = *std::ranges::max_element(row);
+        if (!std::isfinite(max))
+          return std::unexpected("attention reference has no finite visible key");
+        double sum = 0;
+        for (auto& value : row) {
+          value = std::exp(value - max);
+          sum += value;
+        }
+        for (std::uint64_t channel = 0; channel < dim; ++channel) {
+          double value = 0;
+          for (std::uint64_t key = 0; key < pixels; ++key)
+            value +=
+                (row[key] / sum) *
+                in[in_base + key +
+                   (pixels * (channels + kv_channels + ((head / (heads / kv)) * dim) + channel))];
+          out[out_base + query + (pixels * ((head * dim) + channel))] = value;
+        }
       }
-      const double max = *std::ranges::max_element(row);
-      if (!std::isfinite(max))
-        return std::unexpected("attention reference has no finite visible key");
-      double sum = 0;
-      for (auto& value : row) {
-        value = std::exp(value - max);
-        sum += value;
-      }
-      for (std::uint64_t channel = 0; channel < dim; ++channel) {
-        double value = 0;
-        for (std::uint64_t key = 0; key < pixels; ++key)
-          value += (row[key] / sum) *
-                   io.input[key + (pixels * (channels + kv_channels +
-                                             ((head / (heads / kv)) * dim) + channel))];
-        out[query + (pixels * ((head * dim) + channel))] = value;
-      }
-    }
+  }
   io.output = std::move(out);
   return {};
 }
@@ -357,8 +527,7 @@ std::expected<std::vector<RoleShape>, std::string> ProjectionRoles(const Instanc
     roles.push_back(in.params.Flag("transposed") ? Role(0, {out_c, in_c, slices})
                                                  : Role(0, {in_c, out_c, slices}));
   } else {
-    roles.push_back(in.params.Flag("transposed") ? Role(0, {out_c, in_c})
-                                                 : Role(0, {in_c, out_c}));
+    roles.push_back(in.params.Flag("transposed") ? Role(0, {out_c, in_c}) : Role(0, {in_c, out_c}));
   }
   if (ProjectionHasBias(in))
     roles.push_back(Role(1, {static_cast<std::uint64_t>(in.params.Int("out_channels"))}));
@@ -465,19 +634,18 @@ const SpatialOps kDup{DupShape, DupEmit, DupReference, 24};
 // averages 2x2 spatial tiles (when factor_s == 2) and, when factor_t == 2
 // (T=1 padded with one leading zero frame), interleaves zeros on even output
 // channels and the spatial average on odd output channels, then adds `input`.
-constexpr std::array kDownParams{
-    ParamSpec{.name = "factor_s",
-              .type = ParamType::kInt,
-              .required = false,
-              .least = 1,
-              .most = 2,
-              .fallback = 2},
-    ParamSpec{.name = "factor_t",
-              .type = ParamType::kInt,
-              .required = false,
-              .least = 1,
-              .most = 2,
-              .fallback = 1}};
+constexpr std::array kDownParams{ParamSpec{.name = "factor_s",
+                                           .type = ParamType::kInt,
+                                           .required = false,
+                                           .least = 1,
+                                           .most = 2,
+                                           .fallback = 2},
+                                 ParamSpec{.name = "factor_t",
+                                           .type = ParamType::kInt,
+                                           .required = false,
+                                           .least = 1,
+                                           .most = 2,
+                                           .fallback = 1}};
 std::expected<SpatialShape, std::string> DownShape(const Instance& in, SpatialShape x,
                                                    std::optional<SpatialShape> auxiliary) {
   const auto fs = static_cast<std::uint64_t>(in.params.Int("factor_s"));
@@ -486,10 +654,9 @@ std::expected<SpatialShape, std::string> DownShape(const Instance& in, SpatialSh
       auxiliary->width != x.width * fs || auxiliary->height != x.height * fs ||
       (auxiliary->channels * ft * fs * fs) % x.channels != 0)
     return std::unexpected("average-down residual requires matching downsampled geometry");
-  const bool supported =
-      (fs == 1 && ft == 1 && x.channels == auxiliary->channels) ||
-      (fs == 2 && ft == 1 && x.channels == auxiliary->channels) ||
-      (fs == 2 && ft == 2 && x.channels == 2 * auxiliary->channels);
+  const bool supported = (fs == 1 && ft == 1 && x.channels == auxiliary->channels) ||
+                         (fs == 2 && ft == 1 && x.channels == auxiliary->channels) ||
+                         (fs == 2 && ft == 2 && x.channels == 2 * auxiliary->channels);
   if (!supported)
     return std::unexpected("average-down residual supports (1,1,1x), (2,1,1x), or (2,2,2x)");
   return x;
@@ -575,12 +742,21 @@ std::uint64_t AttentionTemporaries(const Instance& in, SpatialShape shape) {
   const auto blocks = static_cast<std::uint64_t>(in.params.Int("blocks"));
   const auto keys = blocks == 0 ? pixels : blocks;
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
-  if (keys != 0 && pixels > std::numeric_limits<std::uint64_t>::max() / keys / heads)
+  const auto images = std::max<std::uint64_t>(shape.images, 1U);
+  if (keys != 0 && pixels > std::numeric_limits<std::uint64_t>::max() / keys / heads / images)
     return std::numeric_limits<std::uint64_t>::max();
-  return keys * pixels * heads;
+  return keys * pixels * heads * images;
 }
-const SpatialOps kAttention{AttentionShape, AttentionEmit, AttentionReference, 24,
-                            AttentionTemporaries};
+const SpatialOps kAttention{
+    .infer_shape = AttentionShape,
+    .emit = AttentionEmit,
+    .reference = AttentionReference,
+    .max_nodes = 56,
+    .temporary_values = AttentionTemporaries,
+    .optional_carry = true,
+    .infer_three = AttentionThree,
+    .carry_encoding = format::Encoding::kI32,
+};
 
 // ------------------------------------------------------------ attention.cross
 
@@ -622,9 +798,9 @@ constexpr std::array kCrossAttentionParams{
               .most = 1023,
               .fallback = 0},
 };
-std::expected<SpatialShape, std::string> CrossAttentionThree(
-    const Instance& in, SpatialShape q, std::optional<SpatialShape> kv_opt,
-    std::optional<SpatialShape> mask_opt) {
+std::expected<SpatialShape, std::string> CrossAttentionThree(const Instance& in, SpatialShape q,
+                                                             std::optional<SpatialShape> kv_opt,
+                                                             std::optional<SpatialShape> mask_opt) {
   if (!Count(q) || !kv_opt || !Count(*kv_opt) || q.images != 1 || kv_opt->images != 1)
     return std::unexpected("cross attention requires Q and KV spatial operands");
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
@@ -643,7 +819,8 @@ std::expected<SpatialShape, std::string> CrossAttentionThree(
     nk = kv_opt->height / layers;
   } else {
     if (kv_opt->channels != layers * 2 * kv * dim)
-      return std::unexpected("cross attention KV channels must be layers * 2 * kv_heads * head_dim");
+      return std::unexpected(
+          "cross attention KV channels must be layers * 2 * kv_heads * head_dim");
     nk = kv_opt->width * kv_opt->height;
   }
   const auto nq = q.width * q.height;
@@ -765,7 +942,8 @@ std::expected<void, std::string> CrossAttentionReference(SpatialRefIO& io) {
       }
       for (std::uint64_t d = 0; d < dim; ++d) {
         double acc = 0.0;
-        for (std::uint64_t ki = 0; ki < nk; ++ki) acc += (row[ki] / sum) * kv_at(true, kv_head, ki, d);
+        for (std::uint64_t ki = 0; ki < nk; ++ki)
+          acc += (row[ki] / sum) * kv_at(true, kv_head, ki, d);
         out[qi + (nq * ((head * dim) + d))] = acc;
       }
     }
@@ -865,7 +1043,8 @@ std::expected<SpatialValue, std::string> KvUpdateEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> KvUpdateReference(SpatialRefIO& io) {
   auto shape = KvUpdateThree(io.instance, io.shape, io.auxiliary_shape, io.carry_shape);
-  if (!shape || !io.auxiliary_shape || !io.weights.empty() || !io.kernel.empty() || !io.bias.empty())
+  if (!shape || !io.auxiliary_shape || !io.weights.empty() || !io.kernel.empty() ||
+      !io.bias.empty())
     return std::unexpected("cache.kv_update reference operands differ");
   const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
   const auto layer = static_cast<std::uint64_t>(io.instance.params.Int("layer"));

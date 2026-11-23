@@ -251,6 +251,7 @@ new pin or source change.
 | [Qwen3.8 Flash Next GGUF](#qwen38-flash-next-gguf) UD-IQ3_XXS | target | `approved` | `unresolved` (stale OS; C2/C4 unmeasured) | Served (runtime registers it; not in the swap table) | resident-correct against llama.cpp on the same GGUF; paged through the runtime |
 | [Qwen3.8 Flash Next MLX 4-bit & Q4_1 MTP](#qwen38-flash-next-mlx-4-bit-and-selected-q41-mtp-drafter) | target, with MTP drafter | `approved` | `unmeasured` (no speed gate vs TensorFold) | Served (M3.5, on the shared engine) | paged-correct; 32/32 Teacher32 argmax match with TensorFold (below) |
 | [Qwen-Image-2.1](#qwen-image-21) BF16 | composition of 3 components | `approved` | `unresolved` (cross-host, non-interleaved) | Served (M3), one prompt a process | paged-correct |
+| [FLUX.2-klein-9B](#flux2-klein-9b) BF16 | composition of 3 components | `open` | `slower` (`0.208×` diffusers) | Brought up on `/v1/images/generations` (`IMG2-Flux`, `c7d8739e…`) | Q-gated (`25.90 dB` PSNR, `0.9970` cos vs `diffusers 0.42.1`); speed parity open ([report](experiments/m35-img2-flux/README.md)) |
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | `approved` | `unmeasured` | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
 | [Gemma 2 27B-it BF16](#gemma-2-27b-it-bf16) | target | `approved` | `slower` (8K/1K pf `0.971/0.951×`, C2/C4 `0.998/0.990×`) | Served (M3.5, on the shared engine): context 8,192, 4 slots (`gemma-2-27b-it-bf16`, `APPR-F9d-GEMMA27B`) | 4-slot contamination 0.0; speed against `vLLM v0.33.0` BF16 passes D-085 (8K prefill 0.971×, 1K prefill 0.951×, 8K decode 1.230×, C1/C2/C4 1.229×/0.998×/0.990×); Q-gate vs `transformers` BF16 `sdpa` records mean \|ΔNLL\| 0.04852 (short) / 0.05577 (depth, 3 hard) ([report](experiments/m35-f9d/README.md)) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | `approved` | `slower` (C2 `0.985×`; stale OS); encoder `unmeasured` | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2; PDF pages as images since DocIn-2c, 5 of 5 picture-only questions): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
@@ -754,6 +755,7 @@ hashes the model files on a Spark).
 | Gemma 3 4B QAT | `7de1c58e208eda46e9c7f86397df37ec49883aeece39fb961e0a6b24088dd3c4` | The approved GGUF's stored template ([HTTP controls](experiments/gemma3-execution/README.md#http-lifecycle-and-retained-conversations)); the same bytes as `unsloth/gemma-3-4b-it@bf46152c`'s ([tokenizer.md](tokenizer.md#chat-templates)) | `gemma-3`; `<end_of_turn>` |
 | Gemma 4 26B-A4B and 31B | `845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b` (no pinned renderer hash) | Both approved Unsloth GGUFs' `tokenizer.chat_template` (18,924 bytes), kept in the artifacts ([gemma31-serving](experiments/gemma31-serving/README.md#identities-and-memory)) | `gemma-4-unsloth` by probe equivalence; `<turn\|>`, `<\|tool_response>` |
 | Qwen-Image-2.1 | none: the prompt is diffusers `8b3c707e`'s fixed text-to-image string, not a chat template | — | `RenderQwenImagePrompt`; drops the 14 system-turn tokens |
+| FLUX.2-klein-9B | none: fixed Qwen3 user/assistant empty-think wrapper (`enable_thinking=False`) | — | `RenderFlux2KleinPrompt` (`"flux2_klein"`); right-pads to `max_sequence_length = 512` |
 
 Templates with no native renderer, which render through the interpreter
 where it accepts them: the older DeepSeek `e3aa0d6a` GGUF's (`d05566eb…`,
@@ -1384,6 +1386,58 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
 - **Verified (spark GB10, 2026-11-23, against upstream PyTorch/diffusers in `llmp-hf-reference:20261103`, [P7b-Ming report](experiments/m35-p7b-ming/README.md)):**
   - Exact noise-injected quality (`p7b-ming-qgate15`, 12 steps, CFG 1.0, `"A small red cube on a white table"`): native `1024×1024` `20.87 dB` RGB / `22.12 dB` RGBA PSNR, `0.96510` SSIM, `0.995272` cosine, alpha `[253, 255]` vs `[253, 255]`; `512×512` `13.96 dB` RGB / `15.21 dB` RGBA PSNR, `0.88929` SSIM, `0.976282` cosine; `/v1/images/generations` (`NodeBackend::GenerateImages`) passes and unsupported edits/dimensions return HTTP `400`.
   - Exclusive `--gpu` speed (`p7b-ming-speed2`): `6.213–6.240 s` vs `5.029–5.037 s` at `512×512` (`1.237×`) and `24.551–24.567 s` vs `19.794–19.803 s` at `1024×1024` (`1.240×`), `46.82 GiB` resident. Held out of `approvals.cc` pending numerical qualification of the 28 fast-path fallbacks (`max_missing_numerical_qualifications: 38`) and multi-request batching (`n > 1`).
+
+## FLUX.2-klein-9B
+
+- **Architecture:** composition `Flux2KleinPipeline` of a `qwen3` text
+  encoder (27 active layers tapping `[9, 18, 27]` concatenated to width
+  `12,288`), the `Flux2Transformer2DModel` DiT (8 double-stream + 24
+  single-stream blocks, 32 heads × 128 dim, 4-axis RoPE `(32,32,32,32)` base
+  `2000`), and the `AutoencoderKLFlux2` VAE decoder (32-ch latent, 2×2 patch,
+  batch-norm denormalization); 4-step distilled flow-matching Euler loop with
+  empirical mu scheduling. Declarative mappings in
+  `src/spec/mappings/flux2_klein.cc` and `src/spec/mappings/flux2_vae.cc`.
+- **Checkpoint:** `black-forest-labs/FLUX.2-klein-9B@92196c8e11f7b6cf2b7493e037d8c5345c559216`,
+  BF16 (component shards complete in the NAS archive; unreferenced root-level
+  single-file mirror absent).
+- **Artifacts:** v1 composition `c7d8739ee6bb0c354ab41ab6fc9f92e1f4eddc4ef88f3e30717c99b52347d441`
+  (family spec `d669a2b7…`), naming text encoder `9256caf6…` (`qwen3`, 11 GB),
+  denoiser `f7b6c603…` (`Flux2Transformer2DModel`, 17 GB), and VAE `ab5d6fac…`
+  (`AutoencoderKLFlux2`, 95 MB).
+- **Verification (2026-11-23, GB10 `spark`, [report](experiments/m35-img2-flux/README.md)):**
+  - Matched-noise `1024×1024`, 4 steps against upstream `diffusers 0.42.1`
+    (`llmp-hf-reference:20261103`): `26.15 dB` PSNR / `5.957` MAE / `0.997129`
+    cosine (exact F32 attention, `img2-flux-gpu5`) and `25.90 dB` PSNR /
+    `6.002` MAE / `0.996964` cosine with `kF16AttentionIntermediates` D128
+    (`ggml.flash_attn_ext.mma_common`, `img2-flux-gpu7`).
+  - `/v1/images/generations` (`NodeBackend::GenerateImages`): byte-identical
+    repeat PNG on `seed = 42`; `1025×1024` refused cleanly (`400`).
+  - Exclusive `--gpu` speed (`1024×1024`, 4 steps, 3 warm runs): median
+    `32.063s` (`img2-flux-speed1`, `31.11 GiB` resident) vs `diffusers 0.42.1`
+    `6.660s` (`img2-flux-speed2`, `35.58 GiB` peak alloc) — `0.208×`
+    diffusers. Speed parity remains open (VAE F32 `norm.group`/`conv_2d`,
+    unfused 4-axis RoPE/copies, 27 GQA text-encoder attention fallbacks).
+
+## Ming-Image-0.1-Design — import evidence only
+
+This pinned checkpoint has bounded native component-import evidence, not a
+served image pipeline. The transformer mapping published 519 BF16 source
+weights in 35 groups (component `1d3baa79…`); the first-frame RGBA VAE mapping
+published 104 of 194 BF16 tensors in five groups (component `6c5b1603…`). The
+remaining VAE tensors are explicitly classified as encoder, quant-convolution
+or inactive time-convolution omissions. The VAE retains the original causal
+3-D kernel bytes and validates their raw axes while storing rank-four physical
+weights. Both imports use checkpoint
+`inclusionAI/Ming-Image-0.1-Design@208087ada1486931692c1896f38d4cd16ff3df82`;
+the companion implementation is separately pinned at
+`3515cd7b1e3049fc517eed7d35020251cd06519a`. There is no combined pipeline
+artifact or model-execution, numerical-quality, padding, or performance claim.
+The declarative Ming mappings use shared importer, graph compiler, and
+runtime primitives; this is bounded native component import and stored-topology
+evidence only, not a composed pipeline or serving qualification. See the
+[U8 evidence report](experiments/m35-image-pipeline-data/RESULTS.md) for
+configuration, artifact, source and validation details. Final integrated U8
+checks passed, with the coverage accounting described there.
 
 ## Qwen3.8-27B MTP drafter (Q4_0)
 

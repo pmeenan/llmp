@@ -124,13 +124,13 @@ std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {
   return std::vector<RoleShape>{};
 }
 constexpr std::array kSelectParams{
-    ParamSpec{.name = "quarter", .type = ParamType::kInt, .least = 0, .most = 3},
+    ParamSpec{.name = "quarter", .type = ParamType::kInt, .least = 0, .most = 5},
     ParamSpec{.name = "prefix_rows", .type = ParamType::kInt, .least = 0, .most = 4294967295.0},
     ParamSpec{.name = "quarters",
               .type = ParamType::kInt,
               .required = false,
               .least = 1,
-              .most = 4,
+              .most = 6,
               .fallback = 4}};
 std::expected<FragmentOut, std::string> SelectTokenEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};

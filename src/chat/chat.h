@@ -645,6 +645,7 @@ std::uint64_t ImageEditPromptBytesBound(std::size_t prompt_bytes, std::size_t im
 std::expected<ImagePrompt, Error> RenderQwenImagePrompt(std::string_view prompt);
 std::expected<ImagePrompt, Error> RenderQwenImageEditPrompt(std::string_view prompt,
                                                             std::size_t image_count);
+std::expected<ImagePrompt, Error> RenderFlux2KleinPrompt(std::string_view prompt);
 
 using ImagePromptRenderer = std::expected<ImagePrompt, Error> (*)(std::string_view prompt);
 using ImageEditPromptRenderer = std::expected<ImagePrompt, Error> (*)(std::string_view prompt,

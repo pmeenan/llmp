@@ -221,7 +221,8 @@ std::vector<ImageTensor> TextEncoderTensors(const ImageTextProfile& p,
       Shape({w}),        Shape({q, w}),       Shape({kv, w}),      Shape({kv, w}),
       Shape({w, q}),     Shape({p.head_dim}), Shape({p.head_dim}), Shape({w}),
       Shape({p.ffn, w}), Shape({p.ffn, w}),   Shape({w, p.ffn})};
-  for (std::uint32_t l = 0; l < p.layers; ++l)
+  const std::uint32_t active_layers = p.ActiveLayers();
+  for (std::uint32_t l = 0; l < active_layers; ++l)
     for (std::size_t t = 0; t < shapes.size(); ++t)
       out.push_back({Named(names.layer[t], l), "BF16", shapes[t]});
   return out;
@@ -502,16 +503,34 @@ std::expected<ImageSchedule, std::string> ImageSchedulerSigmas(const ImageSchedu
                                                                std::uint32_t steps,
                                                                std::uint32_t image_tokens) {
   if (!steps || !image_tokens || !std::isfinite(p.base_shift) || !std::isfinite(p.max_shift) ||
-      p.max_image_seq_len <= p.base_image_seq_len || !std::isfinite(p.shift_terminal) ||
-      p.shift_terminal <= 0 || p.shift_terminal >= 1 || !p.train_timesteps ||
-      std::uint64_t{steps} + 1 > std::vector<float>().max_size())
+      (!p.empirical_mu && p.max_image_seq_len <= p.base_image_seq_len) ||
+      !std::isfinite(p.shift_terminal) || p.shift_terminal < 0 || p.shift_terminal >= 1 ||
+      !p.train_timesteps || std::uint64_t{steps} + 1 > std::vector<float>().max_size())
     return Refused("scheduler geometry or source parameters are not representable");
   ImageSchedule s;
-  // calculate_shift, in Python floats.
-  const double m = (p.max_shift - p.base_shift) /
-                   (static_cast<double>(p.max_image_seq_len) - p.base_image_seq_len);
-  const double b = p.base_shift - (m * p.base_image_seq_len);
-  s.mu = (image_tokens * m) + b;
+  if (p.empirical_mu) {
+    // diffusers.pipelines.flux2.pipeline_flux2.compute_empirical_mu
+    constexpr double kA1 = 8.73809524e-05;
+    constexpr double kB1 = 1.89833333;
+    constexpr double kA2 = 0.00016927;
+    constexpr double kB2 = 0.45666666;
+    const double seq = static_cast<double>(image_tokens);
+    if (image_tokens > 4300) {
+      s.mu = (kA2 * seq) + kB2;
+    } else {
+      const double m_200 = (kA2 * seq) + kB2;
+      const double m_10 = (kA1 * seq) + kB1;
+      const double a = (m_200 - m_10) / 190.0;
+      const double b = m_200 - (200.0 * a);
+      s.mu = (a * static_cast<double>(steps)) + b;
+    }
+  } else {
+    // calculate_shift, in Python floats.
+    const double m = (p.max_shift - p.base_shift) /
+                     (static_cast<double>(p.max_image_seq_len) - p.base_image_seq_len);
+    const double b = p.base_shift - (m * p.base_image_seq_len);
+    s.mu = (image_tokens * m) + b;
+  }
   const float e = Round32(std::exp(s.mu));
   if (!std::isfinite(e) || e <= 0)
     return Refused("scheduler source time shift is not finite at this geometry");
@@ -538,12 +557,14 @@ std::expected<ImageSchedule, std::string> ImageSchedulerSigmas(const ImageSchedu
     const float x = inv - 1.0f;
     v = e / (e + x);  // (1 / t - 1) ** 1.0 is x
   }
-  // stretch_shift_to_terminal, in F32.
-  const float scale = (1.0f - t.back()) / Round32(1.0 - p.shift_terminal);
-  if (!std::isfinite(scale) || scale <= 0)
-    return Refused("scheduler source terminal stretch is not finite");
-  for (float& v : t) {
-    v = 1.0f - ((1.0f - v) / scale);
+  // stretch_shift_to_terminal, in F32, when shift_terminal > 0.
+  if (p.shift_terminal > 0.0) {
+    const float scale = (1.0f - t.back()) / Round32(1.0 - p.shift_terminal);
+    if (!std::isfinite(scale) || scale <= 0)
+      return Refused("scheduler source terminal stretch is not finite");
+    for (float& v : t) {
+      v = 1.0f - ((1.0f - v) / scale);
+    }
   }
   s.sigmas = t;
   s.sigmas.push_back(0.0f);
@@ -680,6 +701,15 @@ std::array<std::int32_t, 3> ImageDenoiserPosition(std::uint32_t text_rows, std::
       static_cast<std::int32_t>(text_rows),
       static_cast<std::int32_t>(image / width) - static_cast<std::int32_t>(height - (height / 2)),
       static_cast<std::int32_t>(image % width) - static_cast<std::int32_t>(width - (width / 2))};
+}
+
+std::array<std::int32_t, 4> ImageDenoiserPosition4D(std::uint32_t text_rows, std::uint32_t /*h*/,
+                                                    std::uint32_t width, std::uint32_t row) {
+  if (row < text_rows) {
+    return {0, 0, 0, static_cast<std::int32_t>(row)};
+  }
+  const auto image = row - text_rows;
+  return {0, static_cast<std::int32_t>(image / width), static_cast<std::int32_t>(image % width), 0};
 }
 
 std::pair<std::uint32_t, std::uint32_t> CalculateQwenImageDimensions(std::uint64_t target_area,

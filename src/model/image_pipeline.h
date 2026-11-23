@@ -54,12 +54,31 @@ struct ImageTextProfile {
   std::uint32_t vocab = 0;
   float rms_eps = 0.0f;
   float rope_theta = 0.0f;
+  // Optional fixed-length right-padding (0 = unpadded; Flux2Klein = 512).
+  std::uint32_t max_sequence_length = 0;
+  std::uint32_t pad_token_id = 0;
+  // Optional 1-based intermediate hidden-state layers to concatenate along channels
+  // (empty = final layer only; Flux2Klein = {9, 18, 27}).
+  std::vector<std::uint32_t> hidden_layers{};
+
+  std::uint32_t ActiveLayers() const {
+    if (hidden_layers.empty()) return layers;
+    std::uint32_t top = 0;
+    for (const auto k : hidden_layers)
+      if (k > top) top = k;
+    return top;
+  }
+  std::uint32_t OutputWidth() const {
+    return hidden_layers.empty() ? width
+                                 : width * static_cast<std::uint32_t>(hidden_layers.size());
+  }
 };
 
 // The flow transformer (the denoiser).
 struct ImageDenoiserProfile {
   std::uint32_t blocks = 0;
-  std::uint32_t width = 0;  // heads x head_dim
+  std::uint32_t single_blocks = 0;  // Flux2 single-stream blocks (0 for unified DiTs)
+  std::uint32_t width = 0;          // heads x head_dim
   std::uint32_t heads = 0;
   std::uint32_t head_dim = 0;
   std::uint32_t mlp = 0;
@@ -67,7 +86,8 @@ struct ImageDenoiserProfile {
   std::uint32_t out_channels = 0;
   std::uint32_t context = 0;  // the text features' width
   std::uint32_t timestep_dim = 0;
-  std::array<std::uint32_t, 3> rope_axes{};
+  std::array<std::uint32_t, 4> rope_axes{};
+  std::uint32_t rope_axis_count = 3;
   float rope_theta = 0.0f;
   float eps = 0.0f;
   // The timestep's sinusoid: the pipeline divides the scheduler's timestep
@@ -92,9 +112,12 @@ struct ImageVaeProfile {
   std::vector<bool> temporal_upsample{};
   std::uint32_t out_channels = 0;
   std::uint32_t spatial_factor = 0;
-  std::vector<float> latents_mean{};  // z_dim each
+  std::uint32_t patch_size = 1;  // 2 for AutoencoderKLFlux2 (128 packed = 32 * 2 * 2)
+  std::vector<float> latents_mean{};  // z_dim each (empty when weight-backed BN denorm)
   std::vector<float> latents_std{};
   float scaling_factor = 1.0f;
+
+  std::uint32_t PackedChannels() const { return z_dim * patch_size * patch_size; }
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -106,7 +129,8 @@ struct ImageSchedulerProfile {
   // Python floats in the pipeline, so F64 here.
   double base_shift = 0.0;
   double max_shift = 0.0;
-  double shift_terminal = 0.0;
+  double shift_terminal = 0.0;  // 0.0 = no terminal stretch
+  bool empirical_mu = false;    // true = Flux2 compute_empirical_mu
 };
 
 struct ImageConnectorProfile {
@@ -418,6 +442,11 @@ RotaryTables ImageTextRotary(const ImageTextProfile& p, std::uint32_t rows);
 // Odd axes use -ceil(extent/2), independently for height and width.
 std::array<std::int32_t, 3> ImageDenoiserPosition(std::uint32_t text_rows, std::uint32_t height,
                                                   std::uint32_t width, std::uint32_t row);
+
+// 4-axis [T, H, W, L] coordinates for Flux2 joint sequences:
+// text row r < text_rows -> (0, 0, 0, r); image row i -> (0, i / width, i % width, 0).
+std::array<std::int32_t, 4> ImageDenoiserPosition4D(std::uint32_t text_rows, std::uint32_t height,
+                                                    std::uint32_t width, std::uint32_t row);
 
 // One condition image's placement in an edit prompt (QwenImage21Pipeline):
 // `text_slot_start` is the first <|image_pad|> token index (post-drop for

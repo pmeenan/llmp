@@ -51,6 +51,8 @@ struct ConditionImageInput {
 struct ImageGenerationRequest {
   std::vector<std::int32_t> prompt;
   std::uint32_t drop = 0;
+  // Unpadded prompt rows before right-padding (0 = all rows valid).
+  std::uint32_t valid_prompt_rows = 0;
   // Both zero: settings.image_size; otherwise both output dimensions.
   std::uint32_t width = 0, height = 0;
   std::vector<std::uint16_t> noise;  // source BF16 [row,channel] boundary

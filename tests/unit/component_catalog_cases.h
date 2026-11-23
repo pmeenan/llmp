@@ -815,6 +815,66 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       }},
   });
 
+  // IMG2-Flux spatial primitives: denorm.batch, norm.group, norm.head, unpatchify.spatial.
+  recipes.push_back({
+      .kind = "denorm.batch",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("denorm.batch", 1, {P("channels", I(4)), P("eps", R(1e-4))},
+                         {{.role = "mean", .tensor = "bn.mean"},
+                          {.role = "var", .tensor = "bn.var"}}),
+          .owner = SpatialOwner{0, {2, 3, 4, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {BoundTensor{"bn.mean", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))},
+                      BoundTensor{"bn.var", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))}},
+      }},
+  });
+  recipes.push_back({
+      .kind = "norm.group",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32-silu",
+          .ref = MakeRef("norm.group", 1,
+                         {P("channels", I(6)), P("eps", R(1e-6)), P("groups", I(2)),
+                          P("silu", B(true))},
+                         {{.role = "bias", .tensor = "gn.bias"},
+                          {.role = "weight", .tensor = "gn.weight"}}),
+          .owner = SpatialOwner{0, {2, 3, 6, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {BoundTensor{"gn.weight", ir::Dense(Encoding::kF32, ir::ShapeOf({6}))},
+                      BoundTensor{"gn.bias", ir::Dense(Encoding::kF32, ir::ShapeOf({6}))}},
+      }},
+  });
+  recipes.push_back({
+      .kind = "norm.head",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("norm.head", 1,
+                         {P("eps", R(1e-6)), P("head_dim", I(4)), P("heads", I(2))},
+                         {{.role = "weight", .tensor = "hn.weight"}}),
+          .owner = SpatialOwner{0, {1, 3, 8, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {BoundTensor{"hn.weight", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))}},
+      }},
+  });
+  recipes.push_back({
+      .kind = "unpatchify.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32-p2",
+          .ref = MakeRef("unpatchify.spatial", 1, {P("patch_size", I(2))}),
+          .owner = SpatialOwner{0, {2, 3, 8, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
+
   // 33. conv.spatial v1: a causal 3-D kernel's first frame (its
   // temporal_kernel's last tap, a folded view of the source bytes), and 2-D.
   recipes.push_back({
@@ -2153,7 +2213,10 @@ inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
     const auto& w = graph->weights()[i];
     const auto count = ir::Elements(graph->graph().tensor(w.tensor).shape());
     weights[i].resize(static_cast<std::size_t>(count));
-    for (float& x : weights[i]) x = u(rng);
+    for (float& x : weights[i]) {
+      x = u(rng);
+      if (sc.ref.kind == "denorm.batch" && w.ref.role == 1) x = std::fabs(x) + 0.05F;
+    }
     ASSERT_TRUE(exec->BindValues(w.tensor, weights[i]));
     auto decoded_weights = exec->Values(w.tensor);
     ASSERT_TRUE(decoded_weights.has_value());

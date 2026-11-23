@@ -17,11 +17,13 @@
 #include <sys/stat.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -278,8 +280,7 @@ TEST_F(ImageGenerationServing, EditRequestRunsOnRealWeightsAndHonorsRefusals) {
   EXPECT_EQ(px1->width, 256U);
   EXPECT_EQ(px1->height, 256U);
 
-  if (const char* out_path =
-          std::getenv("LLMP_TEST_EDIT_OUT");  // NOLINT(concurrency-mt-unsafe)
+  if (const char* out_path = std::getenv("LLMP_TEST_EDIT_OUT");  // NOLINT(concurrency-mt-unsafe)
       out_path != nullptr && out_path[0] != '\0') {
     std::FILE* f = std::fopen(out_path, "wb");
     ASSERT_NE(f, nullptr);
@@ -307,7 +308,8 @@ TEST_F(ImageGenerationServing, EditRequestRunsOnRealWeightsAndHonorsRefusals) {
     EXPECT_NE(batch_res->b64_images[0], batch_res->b64_images[1]);
     EXPECT_NE(batch_res->b64_images[1], batch_res->b64_images[2]);
 
-    // Compare each batched image against its solo n=1 edit image (seed 42 already computed in res1).
+    // Compare each batched image against its solo n=1 edit image (seed 42 already computed in
+    // res1).
     for (std::uint32_t i = 0; i < 3; ++i) {
       std::string solo_b64;
       if (i == 0) {
@@ -329,8 +331,7 @@ TEST_F(ImageGenerationServing, EditRequestRunsOnRealWeightsAndHonorsRefusals) {
     CountingExchange ex_repeat;
     auto repeat_res = backend.GenerateImages(edit_n3, ex_repeat);
     ASSERT_TRUE(repeat_res) << repeat_res.error().message;
-    EXPECT_EQ(repeat_res->b64_images, batch_res->b64_images)
-        << "batched edit wave is reproducible";
+    EXPECT_EQ(repeat_res->b64_images, batch_res->b64_images) << "batched edit wave is reproducible";
 
     // Concurrent identical edit requests with one cancelled peer: active peers run in one wave.
     auto peer_a = edit_req;
@@ -355,4 +356,255 @@ TEST_F(ImageGenerationServing, EditRequestRunsOnRealWeightsAndHonorsRefusals) {
     EXPECT_EQ(ex_c.prefills, 1U);
     EXPECT_NE(conc[0]->b64_images[0], conc[2]->b64_images[0]);
   }
+}
+
+TEST(Flux2KleinServing, MatchedNoiseMatchesDiffusersReference) {
+  const char* comp_env =
+      std::getenv("LLMP_TEST_FLUX2_KLEIN_COMPOSITION");  // NOLINT(concurrency-mt-unsafe)
+  if (comp_env == nullptr || comp_env[0] == '\0') {
+    GTEST_SKIP() << "LLMP_TEST_FLUX2_KLEIN_COMPOSITION not set";
+  }
+  const fs::path installed = llmp::test_support::V1Store();
+  const std::string comp_id(comp_env);
+  std::error_code error;
+  ASSERT_TRUE(fs::is_directory(installed / comp_id, error))
+      << "no Flux2-klein composition " << comp_id << " in " << installed;
+
+  const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const fs::path root = base != nullptr ? base : ::testing::TempDir();
+  fs::create_directories(root, error);
+  std::string name = (root / "flux2-serving-XXXXXX").string();
+  ASSERT_NE(mkdtemp(name.data()), nullptr);
+  const fs::path scratch = name;
+  cfg::RuntimeRoles roles;
+  roles.installed = installed;
+  roles.spill = scratch / "spill";
+  roles.state = scratch / "state";
+  for (const auto& path : {roles.spill, roles.state}) {
+    ASSERT_TRUE(fs::create_directory(path));
+    ASSERT_EQ(chmod(path.c_str(), 0700), 0);
+  }
+  cfg::NodeConfig config;
+  config.storage.spill = roles.spill;
+  cfg::ModelEntry entry;
+  entry.name = "flux2-klein";
+  entry.composition = comp_id;
+  config.models.push_back(entry);
+
+  rt::ServingOptions options;
+  options.debug_plans =
+      std::getenv("LLMP_TEST_FLUX2_DEBUG_PLANS") != nullptr;  // NOLINT(concurrency-mt-unsafe)
+  if (const char* noise_env =
+          std::getenv("LLMP_TEST_FLUX2_NOISE");  // NOLINT(concurrency-mt-unsafe)
+      noise_env != nullptr && noise_env[0] != '\0') {
+    options.image_noise = noise_env;
+  }
+  auto server = std::make_unique<rt::Server>(config, roles, options, stderr);
+  const auto started = server->Start(true);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+
+  // 1. Exact matched-noise comparison against upstream diffusers image_ref.rgba8.
+  if (const char* ref_rgba_env =
+          std::getenv("LLMP_TEST_FLUX2_REF_RGBA");  // NOLINT(concurrency-mt-unsafe)
+      ref_rgba_env != nullptr && ref_rgba_env[0] != '\0') {
+    auto* m = server->Find("flux2-klein");
+    ASSERT_NE(m, nullptr);
+    auto* img = dynamic_cast<rt::Image*>(m);
+    ASSERT_NE(img, nullptr);
+    const fs::path out_dir = scratch / "matched_out";
+    ASSERT_TRUE(fs::create_directory(out_dir));
+    ASSERT_EQ(chmod(out_dir.c_str(), 0700), 0);
+    auto prep = img->PrepareRequest({.prompt = "A cat holding a sign that says hello world",
+                                     .width = 1024,
+                                     .height = 1024,
+                                     .steps = 4,
+                                     .noise = options.image_noise,
+                                     .output = out_dir});
+    ASSERT_TRUE(prep) << prep.error();
+    rt::SwapParts swap_parts;
+    auto act = server->Activate(*m, swap_parts);
+    ASSERT_TRUE(act) << act.error();
+    const auto tm0 = std::chrono::steady_clock::now();
+    std::string step_out, pixels_sha;
+    auto ran = server->InRequest(*m, [&]() -> llmp::engine::Status {
+      if (auto r = img->FirstOutput(step_out); !r) return r;
+      return img->Finish(pixels_sha);
+    });
+    const auto tm1 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(ran) << ran.error();
+    const double matched_s = std::chrono::duration<double>(tm1 - tm0).count();
+
+    std::ifstream got_f(out_dir / "image.rgba8", std::ios::binary);
+    std::ifstream ref_f(ref_rgba_env, std::ios::binary);
+    ASSERT_TRUE(got_f) << "cannot open matched image.rgba8";
+    ASSERT_TRUE(ref_f) << "cannot open " << ref_rgba_env;
+    std::vector<std::uint8_t> got_rgba((std::istreambuf_iterator<char>(got_f)),
+                                       std::istreambuf_iterator<char>());
+    std::vector<std::uint8_t> ref_rgba((std::istreambuf_iterator<char>(ref_f)),
+                                       std::istreambuf_iterator<char>());
+    ASSERT_EQ(got_rgba.size(), 1024U * 1024U * 4U);
+    ASSERT_EQ(ref_rgba.size(), got_rgba.size());
+    if (const char* out_rgba_env =
+            std::getenv("LLMP_TEST_FLUX2_OUT_RGBA");  // NOLINT(concurrency-mt-unsafe)
+        out_rgba_env != nullptr && out_rgba_env[0] != '\0') {
+      std::ofstream out(out_rgba_env, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(got_rgba.data()),
+                static_cast<std::streamsize>(got_rgba.size()));
+    }
+    double sum_sq = 0.0, sum_abs = 0.0, dot = 0.0, n_got = 0.0, n_ref = 0.0;
+    int max_abs = 0;
+    const std::size_t n_pixels = 1024U * 1024U;
+    for (std::size_t p = 0; p < n_pixels; ++p) {
+      for (std::size_t c = 0; c < 3; ++c) {
+        const double g = got_rgba[(p * 4) + c];
+        const double r = ref_rgba[(p * 4) + c];
+        const int d = std::abs(static_cast<int>(g) - static_cast<int>(r));
+        sum_sq += static_cast<double>(d) * static_cast<double>(d);
+        sum_abs += static_cast<double>(d);
+        if (d > max_abs) max_abs = d;
+        dot += g * r;
+        n_got += g * g;
+        n_ref += r * r;
+      }
+    }
+    const double mse = sum_sq / static_cast<double>(n_pixels * 3);
+    const double mae = sum_abs / static_cast<double>(n_pixels * 3);
+    const double psnr = mse == 0.0 ? INFINITY : 10.0 * std::log10(255.0 * 255.0 / mse);
+    const double cos = dot / (std::sqrt(n_got) * std::sqrt(n_ref) + 1e-12);
+    std::fprintf(stderr,
+                 "Flux2-klein matched-noise vs diffusers ref: PSNR=%.2f dB MAE=%.3f/255 "
+                 "MAX=%d/255 cos=%.6f time=%.3fs sha=%s\n",
+                 psnr, mae, max_abs, cos, matched_s, pixels_sha.c_str());
+    EXPECT_GE(psnr, 25.0);
+    EXPECT_GE(cos, 0.995);
+  }
+
+  // 2. /v1/images/generations production backend (fixed seed determinism + 400 refusal).
+  auto memory = std::make_shared<rt::RequestMemory>(1ULL << 30U, 1ULL << 30U);
+  rt::service_detail::NodeBackend backend(*server, config, memory, stderr);
+
+  rt::api::ImageGenerationRequest req;
+  req.model = "flux2-klein";
+  req.prompt = "A cat holding a sign that says hello world";
+  req.n = 1;
+  req.seed = 42;
+  req.adjusted_width = 1024;
+  req.adjusted_height = 1024;
+  req.num_inference_steps = 4;
+
+  CountingExchange ex1;
+  const auto t0 = std::chrono::steady_clock::now();
+  auto res1 = backend.GenerateImages(req, ex1);
+  const auto t1 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(res1) << res1.error().message;
+  ASSERT_EQ(res1->b64_images.size(), 1U);
+  const double warm1_s = std::chrono::duration<double>(t1 - t0).count();
+
+  CountingExchange ex2;
+  const auto t2 = std::chrono::steady_clock::now();
+  auto res2 = backend.GenerateImages(req, ex2);
+  const auto t3 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(res2) << res2.error().message;
+  const double warm2_s = std::chrono::duration<double>(t3 - t2).count();
+  EXPECT_EQ(res1->b64_images[0], res2->b64_images[0]) << "repeat with same seed must match";
+  std::fprintf(stderr, "Flux2-klein /v1/images/generations seed=42: warm1=%.3fs warm2=%.3fs\n",
+               warm1_s, warm2_s);
+
+  // Unsupported dimensions (not multiple of 16) refused honestly.
+  auto bad = req;
+  bad.adjusted_width = 1025;
+  CountingExchange ex_bad;
+  auto bad_res = backend.GenerateImages(bad, ex_bad);
+  EXPECT_FALSE(bad_res);
+
+  server.reset();
+  fs::remove_all(scratch, error);
+}
+
+TEST(Flux2KleinServing, WarmSpeedBench) {
+  const char* comp_env =
+      std::getenv("LLMP_TEST_FLUX2_KLEIN_COMPOSITION");  // NOLINT(concurrency-mt-unsafe)
+  const char* runs_env =
+      std::getenv("LLMP_TEST_FLUX2_BENCH_RUNS");  // NOLINT(concurrency-mt-unsafe)
+  if (comp_env == nullptr || comp_env[0] == '\0' || runs_env == nullptr || runs_env[0] == '\0') {
+    GTEST_SKIP() << "LLMP_TEST_FLUX2_KLEIN_COMPOSITION or LLMP_TEST_FLUX2_BENCH_RUNS not set";
+  }
+  const int runs = std::atoi(runs_env);
+  ASSERT_GT(runs, 0);
+  const fs::path installed = llmp::test_support::V1Store();
+  const std::string comp_id(comp_env);
+  std::error_code error;
+  ASSERT_TRUE(fs::is_directory(installed / comp_id, error));
+
+  const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const fs::path root = base != nullptr ? base : ::testing::TempDir();
+  fs::create_directories(root, error);
+  std::string name = (root / "flux2-bench-XXXXXX").string();
+  ASSERT_NE(mkdtemp(name.data()), nullptr);
+  const fs::path scratch = name;
+  cfg::RuntimeRoles roles;
+  roles.installed = installed;
+  roles.spill = scratch / "spill";
+  roles.state = scratch / "state";
+  for (const auto& path : {roles.spill, roles.state}) {
+    ASSERT_TRUE(fs::create_directory(path));
+    ASSERT_EQ(chmod(path.c_str(), 0700), 0);
+  }
+  cfg::NodeConfig config;
+  config.storage.spill = roles.spill;
+  cfg::ModelEntry entry;
+  entry.name = "flux2-klein";
+  entry.composition = comp_id;
+  config.models.push_back(entry);
+
+  rt::ServingOptions options;
+  auto server = std::make_unique<rt::Server>(config, roles, options, stderr);
+  const auto t_load0 = std::chrono::steady_clock::now();
+  const auto started = server->Start(true);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const double start_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+
+  auto memory = std::make_shared<rt::RequestMemory>(1ULL << 30U, 1ULL << 30U);
+  rt::service_detail::NodeBackend backend(*server, config, memory, stderr);
+
+  rt::api::ImageGenerationRequest req;
+  req.model = "flux2-klein";
+  req.prompt = "A cat holding a sign that says hello world";
+  req.n = 1;
+  req.adjusted_width = 1024;
+  req.adjusted_height = 1024;
+  req.num_inference_steps = 4;
+
+  // 1 warmup run (loads model & compiles/captures plans).
+  req.seed = 100;
+  CountingExchange ex_warm;
+  const auto tw0 = std::chrono::steady_clock::now();
+  auto warm = backend.GenerateImages(req, ex_warm);
+  const double warm_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+  ASSERT_TRUE(warm) << warm.error().message;
+  std::fprintf(stderr, "native_start_s=%.3f native_warmup_0_s=%.3f\n", start_s, warm_s);
+
+  std::vector<double> times;
+  times.reserve(static_cast<std::size_t>(runs));
+  for (int i = 0; i < runs; ++i) {
+    req.seed = 42 + i;
+    CountingExchange ex;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = backend.GenerateImages(req, ex);
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ASSERT_TRUE(res) << res.error().message;
+    ASSERT_EQ(res->b64_images.size(), 1U);
+    times.push_back(dt);
+    std::fprintf(stderr, "native_run_%d_s=%.3f\n", i, dt);
+  }
+  std::vector<double> sorted = times;
+  std::sort(sorted.begin(), sorted.end());
+  const double median = sorted[sorted.size() / 2];
+  std::fprintf(stderr, "NATIVE_SUMMARY={\"median_s\":%.3f,\"min_s\":%.3f,\"max_s\":%.3f}\n", median,
+               sorted.front(), sorted.back());
+
+  server.reset();
+  fs::remove_all(scratch, error);
 }

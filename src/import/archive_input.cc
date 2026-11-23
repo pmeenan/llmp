@@ -219,6 +219,9 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
   if (archive.variants.empty() && weights.size() == 1 && weights.begin()->ends_with(".pth")) {
     return *weights.begin();
   }
+  const bool diffusers_pipeline =
+      archive.files.contains("model_index.json") &&
+      std::ranges::all_of(weights, [](const std::string& w) { return !Directory(w).empty(); });
   std::optional<std::string> selected;
   std::set<std::string> union_members;
   std::size_t complete_variants = 0;
@@ -229,6 +232,7 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
       if (!name.ends_with(".gguf") && !name.ends_with(".safetensors")) continue;
       intersects |= weights.contains(name);
       const auto dir = Directory(name);
+      if (diffusers_pipeline && dir.empty() && name.ends_with(".safetensors")) continue;
       auto index = indexed.find(dir);
       if (index == indexed.end() && dir == "tensors") {
         index = indexed.find("");

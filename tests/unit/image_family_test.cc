@@ -33,6 +33,7 @@
 #include "artifact/composition.h"
 #include "artifact_writer.h"
 #include "base/sha256.h"
+#include "chat/chat.h"
 #include "image_family.h"
 #include "image_published.h"
 #include "image_recipes.h"
@@ -42,6 +43,7 @@
 #include "planner/policy.h"
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
+#include "spec/mappings/flux2_klein.h"
 #include "spec/mappings/qwen_image.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
@@ -620,7 +622,8 @@ TEST(ImageFamily, ASynthesizedFamilyReadsBackAsItsSourceSaid) {
   EXPECT_EQ(p->text.rope_theta, 5000000.0F);
   EXPECT_EQ(p->denoiser.width, 64U);
   EXPECT_EQ(p->denoiser.mlp, 192U);
-  EXPECT_EQ(p->denoiser.rope_axes, (std::array<std::uint32_t, 3>{8, 12, 12}));
+  EXPECT_EQ(p->denoiser.rope_axis_count, 3U);
+  EXPECT_EQ(p->denoiser.rope_axes, (std::array<std::uint32_t, 4>{8, 12, 12, 0}));
   EXPECT_EQ(p->denoiser.eps, 1e-06F);
   // The source library's constants.
   EXPECT_EQ(p->denoiser.timestep_dim, 256U);
@@ -938,6 +941,99 @@ TEST(ImageFamily, ThePublishedPipelineIsAdmitted) {
   ASSERT_TRUE(altered_admission) << altered_admission.error();
   EXPECT_EQ(altered_admission->family, changed_family);
   EXPECT_EQ(altered_admission->approval, nullptr);
+}
+
+TEST(ImageFamily, Flux2KleinMappingSynthesizesAndExpandsStages) {
+  const auto& mapping = sp::mappings::Flux2KleinMapping();
+  ASSERT_TRUE(sp::ValidateImageMapping(mapping)) << sp::ValidateImageMapping(mapping).error();
+  EXPECT_EQ(sp::FindImageMapping("Flux2KleinPipeline"), &mapping);
+
+  // Small Flux2-klein-shaped configs (1 double block, 1 single block, 27 text layers).
+  const Values text{{"num_hidden_layers", std::int64_t{27}},
+                    {"hidden_size", std::int64_t{64}},
+                    {"num_attention_heads", std::int64_t{4}},
+                    {"num_key_value_heads", std::int64_t{2}},
+                    {"head_dim", std::int64_t{16}},
+                    {"intermediate_size", std::int64_t{128}},
+                    {"vocab_size", std::int64_t{1000}},
+                    {"rms_norm_eps", 1e-06},
+                    {"rope_theta", std::int64_t{1000000}},
+                    {"hidden_act", std::string("silu")},
+                    {"attention_bias", false},
+                    {"use_sliding_window", false}};
+  const Values flow{{"num_layers", std::int64_t{1}},
+                    {"num_single_layers", std::int64_t{1}},
+                    {"num_attention_heads", std::int64_t{2}},
+                    {"attention_head_dim", std::int64_t{32}},
+                    {"mlp_ratio", 3.0},
+                    {"in_channels", std::int64_t{16}},
+                    {"joint_attention_dim", std::int64_t{192}},
+                    {"timestep_guidance_channels", std::int64_t{16}},
+                    {"axes_dims_rope", std::vector<std::int64_t>{8, 8, 8, 8}},
+                    {"rope_theta", std::int64_t{2000}},
+                    {"eps", 1e-06},
+                    {"guidance_embeds", false},
+                    {"patch_size", std::int64_t{1}}};
+  const Values vae{{"latent_channels", std::int64_t{4}},
+                   {"block_out_channels", std::vector<std::int64_t>{32, 64}},
+                   {"layers_per_block", std::int64_t{1}},
+                   {"out_channels", std::int64_t{3}},
+                   {"norm_num_groups", std::int64_t{32}},
+                   {"batch_norm_eps", 1e-4},
+                   {"patch_size", std::vector<std::int64_t>{2, 2}},
+                   {"act_fn", std::string("silu")},
+                   {"mid_block_add_attention", true},
+                   {"use_post_quant_conv", true}};
+  const Values scheduler{{"num_train_timesteps", std::int64_t{1000}},
+                         {"base_image_seq_len", std::int64_t{256}},
+                         {"max_image_seq_len", std::int64_t{4096}},
+                         {"base_shift", 0.5},
+                         {"max_shift", 1.15},
+                         {"time_shift_type", std::string("exponential")},
+                         {"use_dynamic_shifting", true},
+                         {"invert_sigmas", false},
+                         {"stochastic_sampling", false}};
+  const std::vector<sp::ImageComponentSource> components{
+      {.role = "text_encoder", .architecture = "Qwen3ForCausalLM", .values = text},
+      {.role = "transformer", .architecture = "Flux2Transformer2DModel", .values = flow},
+      {.role = "vae", .architecture = "AutoencoderKLFlux2", .values = vae}};
+  const std::vector<sp::ImageSource> files{
+      {.name = "scheduler/scheduler_config.json", .values = scheduler}};
+  auto family = sp::SynthesizeImageFamily(mapping, components, files);
+  ASSERT_TRUE(family) << family.error();
+  auto profile = sp::ImageProfileOf(*family, mapping);
+  ASSERT_TRUE(profile) << profile.error();
+  EXPECT_EQ(profile->text.max_sequence_length, 512U);
+  EXPECT_EQ(profile->text.pad_token_id, 151643U);
+  EXPECT_EQ(profile->text.hidden_layers, (std::vector<std::uint32_t>{9, 18, 27}));
+  EXPECT_EQ(profile->text.OutputWidth(), 192U);
+  EXPECT_EQ(profile->denoiser.single_blocks, 1U);
+  EXPECT_EQ(profile->denoiser.rope_axis_count, 4U);
+  EXPECT_EQ(profile->denoiser.rope_axes, (std::array<std::uint32_t, 4>{8, 8, 8, 8}));
+  EXPECT_TRUE(profile->scheduler.empirical_mu);
+  EXPECT_EQ(profile->scheduler.shift_terminal, 0.0);
+  EXPECT_EQ(profile->vae.patch_size, 2U);
+  EXPECT_EQ(profile->vae.PackedChannels(), 16U);
+
+  // Empirical-mu scheduler produces 5 sigmas (1.0 -> 0.0) and 4 timesteps.
+  auto sigmas = md::ImageSchedulerSigmas(profile->scheduler, 4, 4096);
+  ASSERT_TRUE(sigmas) << sigmas.error();
+  ASSERT_EQ(sigmas->sigmas.size(), 5U);
+  ASSERT_EQ(sigmas->timesteps.size(), 4U);
+  EXPECT_FLOAT_EQ(sigmas->sigmas.front(), 1.0F);
+  EXPECT_FLOAT_EQ(sigmas->sigmas.back(), 0.0F);
+  EXPECT_GT(sigmas->sigmas[1], 0.75F);
+
+  // 4D RoPE positions: text = (0,0,0,idx), image = (0,y,x,0).
+  EXPECT_EQ(md::ImageDenoiserPosition4D(4, 2, 3, 2), (std::array<std::int32_t, 4>{0, 0, 0, 2}));
+  EXPECT_EQ(md::ImageDenoiserPosition4D(4, 2, 3, 4 + 4), (std::array<std::int32_t, 4>{0, 1, 1, 0}));
+
+  // Prompt renderer matches Qwen3 apply_chat_template(enable_thinking=False).
+  auto rendered = llmp::chat::RenderFlux2KleinPrompt("a cat");
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  EXPECT_EQ(rendered->rendered.text,
+            "<|im_start|>user\na cat<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+  EXPECT_EQ(rendered->drop_span, 0U);
 }
 
 }  // namespace

@@ -31,16 +31,18 @@ const model::ImageTensor& TextGlobalOf(std::span<const model::ImageTensor> tenso
 }
 std::expected<std::uint64_t, std::string> TextBound(const model::ImageTextProfile& p,
                                                     std::uint64_t tensors) {
-  const auto components = (std::uint64_t{p.layers} * 2) + 2;
-  if (!p.layers || components > kMaxComponents || tensors > 4096 ||
-      (std::uint64_t{p.layers} * kTextTensors) + 1 > tensors)
+  const auto active = p.ActiveLayers();
+  const auto extra = p.hidden_layers.size() > 1 ? p.hidden_layers.size() - 1 : 0;
+  const auto components = (std::uint64_t{active} * 2) + 2 + extra;
+  if (!active || active > p.layers || components > kMaxComponents || tensors > 4096 ||
+      (std::uint64_t{active} * kTextTensors) + 1 > tensors)
     return std::unexpected("text mapping exceeds component/source representation");
   return (4096 * components) + (1024 * tensors) + 65536;
 }
 }  // namespace
 
 std::expected<std::uint64_t, std::string> ImageTextSpecBound(const model::ImageTextProfile& p) {
-  return TextBound(p, (std::uint64_t{p.layers} * kTextTensors) +
+  return TextBound(p, (std::uint64_t{p.ActiveLayers()} * kTextTensors) +
                           static_cast<std::size_t>(model::TextGlobal::kCount));
 }
 std::expected<std::uint64_t, std::string> ImageTextSpecBound(
@@ -58,6 +60,7 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
     std::span<const model::ImageTensor> tensors) {
   auto bound = ImageTextSpecBound(p, tensors);
   if (!bound) return std::unexpected(bound.error());
+  const auto active = p.ActiveLayers();
   if (!rows || drop >= rows || !p.width || p.width > 65536 || !p.heads || !p.kv_heads ||
       p.heads % p.kv_heads || !p.head_dim || p.head_dim > 512 || p.head_dim % 2 ||
       std::uint64_t{p.heads} * p.head_dim != p.width || !p.ffn || p.ffn > 65536 || !p.vocab ||
@@ -67,7 +70,7 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
   // Every required source is validated before any generated component
   // copies: the list's roles in order, their encodings and shapes.
   const auto required = model::TextEncoderTensors(p, {});
-  if (required.size() != (std::uint64_t{p.layers} * kTextTensors) + 1 ||
+  if (required.size() != (std::uint64_t{active} * kTextTensors) + 1 ||
       tensors.size() != required.size())
     return std::unexpected("text source role inventory differs");
   for (std::size_t i = 0; i < required.size(); ++i)
@@ -91,7 +94,9 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
            .weights = {{.role = "table",
                         .tensor = TextGlobalOf(tensors, model::TextGlobal::kEmbedding).name}}},
           {0, {}});
-  for (std::uint32_t layer = 0; layer < p.layers; ++layer) {
+  std::vector<std::uint16_t> taps;
+  taps.reserve(p.hidden_layers.size());
+  for (std::uint32_t layer = 0; layer < active; ++layer) {
     using enum model::TextTensor;
     const auto name = [&](model::TextTensor role) { return TextOf(tensors, layer, role).name; };
     current = add({.kind = "attention.dense",
@@ -130,13 +135,25 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
                                {.role = "norm", .tensor = name(kPostNorm)},
                                {.role = "up", .tensor = name(kUp)}}},
                   {current, {}});
+    if (std::ranges::contains(p.hidden_layers, layer + 1)) taps.push_back(current);
   }
-  current = add({.kind = "slice.spatial",
-                 .version = 1,
-                 .params = {{"start", std::int64_t{drop}},
-                            {"rows", std::int64_t{rows - drop}},
-                            {"input_rows", std::int64_t{rows}}}},
-                {current, {}});
+  if (!taps.empty()) {
+    if (taps.size() != p.hidden_layers.size())
+      return std::unexpected("text hidden_layers taps did not match active layers");
+    current = taps[0];
+    for (std::size_t t = 1; t < taps.size(); ++t) {
+      current = add({.kind = "concat.spatial", .version = 1, .params = {{"axis", std::int64_t{2}}}},
+                    {.input = current, .auxiliary = taps[t]});
+    }
+  }
+  if (drop > 0 || p.hidden_layers.empty()) {
+    current = add({.kind = "slice.spatial",
+                   .version = 1,
+                   .params = {{"start", std::int64_t{drop}},
+                              {"rows", std::int64_t{rows - drop}},
+                              {"input_rows", std::int64_t{rows}}}},
+                  {current, {}});
+  }
   out.exports = {current};
   out.spec.stages[0].links = out.links;
   out.spec.stages[0].exports = out.exports;

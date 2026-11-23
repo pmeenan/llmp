@@ -81,10 +81,10 @@ std::expected<RequestGeometry, std::string> RequestOf(const ImageGenerationReque
   r.grid_height = stage_geometry->height;
   r.text_rows = stage_geometry->text_rows;
   r.rows = stage_geometry->rows;
-  r.latent_elements = std::uint64_t{r.rows} * profile.vae.z_dim;
+  const auto channels = profile.vae.PackedChannels();
+  r.latent_elements = std::uint64_t{r.rows} * channels;
   r.pixels = std::uint64_t{r.width} * r.height;
-  if (profile.denoiser.in_channels != profile.vae.z_dim ||
-      source.noise.size() != r.latent_elements ||
+  if (profile.denoiser.in_channels != channels || source.noise.size() != r.latent_elements ||
       r.pixels > std::uint64_t{PTRDIFF_MAX} / (4 * sizeof(float)))
     return Error("image noise or output extent differs from request geometry");
   // Initial F32 port, output RGBA8, sequence (text + steps*flow + decoder),
@@ -109,9 +109,9 @@ struct ImageRequestOwner {
 constexpr std::uint64_t kRequestOwnerBytes =
     2 * sizeof(ImageRequestOwner) + 2 * sizeof(ImageRequest) + 4 * sizeof(ImagePort) + 4096;
 
-base::Sha256Digest RequestLayoutDigest(
-    const spec::ImageMapping& mapping, const RequestGeometry& geometry, std::uint32_t drop,
-    std::span<const ConditionImageInput> conds = {}) {
+base::Sha256Digest RequestLayoutDigest(const spec::ImageMapping& mapping,
+                                       const RequestGeometry& geometry, std::uint32_t drop,
+                                       std::span<const ConditionImageInput> conds = {}) {
   base::Sha256 layout;
   layout.Update(conds.empty() ? "llmp-image-request-layout-v2" : "llmp-image-edit-layout-v1");
   layout.Update(mapping.architecture);
@@ -376,9 +376,10 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
       break;
     case Value::kTextCausalMask:
       if (exact(std::uint64_t{rows} * rows)) {
+        const auto valid = held.source.valid_prompt_rows ? held.source.valid_prompt_rows : rows;
         for (std::uint32_t q = 0; q < rows; ++q)
           for (std::uint32_t k = 0; k < rows; ++k)
-            put(k + std::size_t{rows} * q, k <= q ? 0.F : -INFINITY);
+            put(k + std::size_t{rows} * q, (k <= q && k < valid) ? 0.F : -INFINITY);
         return {};
       }
       break;
@@ -392,29 +393,66 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
         return {};
       }
       break;
-    case Value::kJointPositions:
-      if (exact(3ULL * joint)) {
+    case Value::kJointPositions: {
+      const std::uint32_t axes = profile.denoiser.rope_axis_count;
+      if ((axes == 3 || axes == 4) && exact(std::uint64_t{axes} * joint)) {
         if (invocation.iteration > 0 && joint >= 2) {
-          const auto pos0 =
-              md::ImageDenoiserPosition(text, held.request.grid_height, held.request.grid_width, 0);
-          const auto pos_last = md::ImageDenoiserPosition(text, held.request.grid_height,
-                                                          held.request.grid_width, joint - 1);
-          std::int32_t cur0 = -1, cur_last = -1;
-          std::memcpy(&cur0, bytes.data(), sizeof(std::int32_t));
-          std::memcpy(&cur_last, bytes.data() + (3ULL * joint - 1) * sizeof(std::int32_t),
-                      sizeof(std::int32_t));
-          if (cur0 == pos0[0] && cur_last == pos_last[2]) return {};
+          if (axes == 4) {
+            const std::uint32_t text_idx = text > 0 ? text - 1 : 0;
+            const std::int32_t want_t = md::ImageDenoiserPosition4D(
+                text, held.request.grid_height, held.request.grid_width, text_idx)[3];
+            const auto last_pos = md::ImageDenoiserPosition4D(text, held.request.grid_height,
+                                                              held.request.grid_width, joint - 1);
+            const std::int32_t want_h = last_pos[1];
+            const std::int32_t want_w = last_pos[2];
+            if (want_t != 0 || want_h != 0 || want_w != 0) {
+              std::int32_t cur_t = -1, cur_h = -1, cur_w = -1;
+              std::memcpy(
+                  &cur_t,
+                  bytes.data() + (text_idx + std::uint64_t{3} * joint) * sizeof(std::int32_t),
+                  sizeof(std::int32_t));
+              std::memcpy(
+                  &cur_h,
+                  bytes.data() + ((joint - 1) + std::uint64_t{1} * joint) * sizeof(std::int32_t),
+                  sizeof(std::int32_t));
+              std::memcpy(
+                  &cur_w,
+                  bytes.data() + ((joint - 1) + std::uint64_t{2} * joint) * sizeof(std::int32_t),
+                  sizeof(std::int32_t));
+              if (cur_t == want_t && cur_h == want_h && cur_w == want_w) return {};
+            }
+          } else {
+            const std::int32_t want0 = md::ImageDenoiserPosition(text, held.request.grid_height,
+                                                                 held.request.grid_width, 0)[0];
+            const std::int32_t want_last = md::ImageDenoiserPosition(
+                text, held.request.grid_height, held.request.grid_width, joint - 1)[2];
+            std::int32_t cur0 = -1, cur_last = -1;
+            std::memcpy(&cur0, bytes.data(), sizeof(std::int32_t));
+            std::memcpy(&cur_last,
+                        bytes.data() + (std::uint64_t{axes} * joint - 1) * sizeof(std::int32_t),
+                        sizeof(std::int32_t));
+            if (cur0 == want0 && cur_last == want_last) return {};
+          }
         }
         for (std::uint32_t row = 0; row < joint; ++row) {
-          const auto positions = md::ImageDenoiserPosition(text, held.request.grid_height,
-                                                           held.request.grid_width, row);
-          for (std::uint32_t axis = 0; axis < 3; ++axis) {
-            put(row + std::size_t{joint} * axis, positions[axis]);
+          if (axes == 4) {
+            const auto positions = md::ImageDenoiserPosition4D(text, held.request.grid_height,
+                                                               held.request.grid_width, row);
+            for (std::uint32_t axis = 0; axis < 4; ++axis) {
+              put(row + std::size_t{joint} * axis, positions[axis]);
+            }
+          } else {
+            const auto positions = md::ImageDenoiserPosition(text, held.request.grid_height,
+                                                             held.request.grid_width, row);
+            for (std::uint32_t axis = 0; axis < 3; ++axis) {
+              put(row + std::size_t{joint} * axis, positions[axis]);
+            }
           }
         }
         return {};
       }
       break;
+    }
     case Value::kJointMask:
       if (exact(std::uint64_t{joint} * joint)) {
         if (invocation.iteration > 0 && joint >= 2 && text >= 1) {
@@ -509,17 +547,26 @@ Status FillBatchJoint(const ImageBatchOwner& batch, spec::ImageInputValue value,
   };
   const auto& request = batch.members.front()->request;
   if (value == spec::ImageInputValue::kJointPositions) {
+    const std::uint32_t axes = batch.members.front()->family->profile.denoiser.rope_axis_count;
     const std::uint64_t total = images * joint;
-    if (bytes.size() != 3 * total * 4) return Error("image batch positions extent differs");
+    if ((axes != 3 && axes != 4) || bytes.size() != std::uint64_t{axes} * total * 4)
+      return Error("image batch positions extent differs");
     for (std::uint64_t n = 0; n < images; ++n) {
       const auto own = batch.members[n]->request.text_rows;
       for (std::uint64_t r = 0; r < joint; ++r) {
         // A padding row takes its member's last text row's place.
         const auto row = r < own ? r : r < text ? own - 1 : own + (r - text);
-        const auto positions = md::ImageDenoiserPosition(
-            own, request.grid_height, request.grid_width, static_cast<std::uint32_t>(row));
-        for (std::uint32_t axis = 0; axis < 3; ++axis)
-          put(n * joint + r + total * axis, positions[axis]);
+        if (axes == 4) {
+          const auto positions = md::ImageDenoiserPosition4D(
+              own, request.grid_height, request.grid_width, static_cast<std::uint32_t>(row));
+          for (std::uint32_t axis = 0; axis < 4; ++axis)
+            put(n * joint + r + total * axis, positions[axis]);
+        } else {
+          const auto positions = md::ImageDenoiserPosition(
+              own, request.grid_height, request.grid_width, static_cast<std::uint32_t>(row));
+          for (std::uint32_t axis = 0; axis < 3; ++axis)
+            put(n * joint + r + total * axis, positions[axis]);
+        }
       }
     }
     return {};
@@ -622,9 +669,8 @@ std::expected<std::vector<RequestGeometry>, std::string> ValidateEditBatchCompat
 }
 
 std::expected<ImageRequest, std::string> ComponentImageEditRequest(
-    const std::shared_ptr<const ImageFamily>& family,
-    std::vector<ImageGenerationRequest>&& sources, const ModelSettings& settings,
-    std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
+    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   const auto& p = family->profile;
   auto geoms = ValidateEditBatchCompatibility(sources, settings, p);
@@ -676,14 +722,12 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
   // 2 + K + 4*k + 0..3: vis_embeds[k], ds0[k], ds1[k], ds2[k] [1, merged_k, text.width, 1]
   // If images > 1:
   // 2 + 5*K + n: latent view for decoder owner n into port 1 [1, image_rows, z_dim, 1]
-  out.ports.push_back(
-      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, first.request.text_rows, p.text.width, 1})),
-       0,
-       {}});
-  auto& latent = out.ports.emplace_back(
-      ImagePort{ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, images})),
-                0,
-                {}});
+  out.ports.push_back({ir::Dense(format::Encoding::kF32,
+                                 ir::ShapeOf({1, first.request.text_rows, p.text.width, 1})),
+                       0,
+                       {}});
+  auto& latent = out.ports.emplace_back(ImagePort{
+      ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, images})), 0, {}});
   const std::uint64_t latent_elements = std::uint64_t{image_rows} * channels;
   latent.initial.resize(latent_elements * images * sizeof(float));
   for (std::uint32_t n = 0; n < images; ++n) {
@@ -803,9 +847,9 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
         return {};
       }
       if (slot == 3) {
-        const auto pos = md::ImageDenoiserEditPositions(
-            held.request.text_rows, post_drop_conds, held.request.grid_height,
-            held.request.grid_width);
+        const auto pos =
+            md::ImageDenoiserEditPositions(held.request.text_rows, post_drop_conds,
+                                           held.request.grid_height, held.request.grid_width);
         const std::size_t joint = pos.size();
         const std::uint64_t total = std::uint64_t{images} * joint;
         if (!exact(3ULL * total)) return Error("denoiser edit positions extent differs");
@@ -816,12 +860,11 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
         return {};
       }
       if (slot == 4) {
-        const auto mask = md::ImageDenoiserEditMask(held.request.text_rows, post_drop_conds,
-                                                    held.request.grid_height,
-                                                    held.request.grid_width);
+        const auto mask =
+            md::ImageDenoiserEditMask(held.request.text_rows, post_drop_conds,
+                                      held.request.grid_height, held.request.grid_width);
         const std::size_t plane_bytes = mask.size() * sizeof(float);
-        if (bytes.size() != plane_bytes * images)
-          return Error("denoiser edit mask extent differs");
+        if (bytes.size() != plane_bytes * images) return Error("denoiser edit mask extent differs");
         for (std::uint32_t n = 0; n < images; ++n) {
           std::memcpy(bytes.data() + (n * plane_bytes), mask.data(), plane_bytes);
         }
@@ -1212,8 +1255,8 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   const bool any_edit = std::ranges::any_of(
       sources, [](const ImageGenerationRequest& r) { return !r.condition_images.empty(); });
   if (any_edit) {
-    return ComponentImageEditRequest(family, std::move(sources), settings,
-                                     std::move(construction), construction_node, construction_cap);
+    return ComponentImageEditRequest(family, std::move(sources), settings, std::move(construction),
+                                     construction_node, construction_cap);
   }
   auto checked = BatchOf(sources, settings, p);
   if (!checked) return Error(checked.error());
@@ -1245,7 +1288,12 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   }
   const auto& first = *batch->members.front();
   const auto image_rows = g.members.front().rows;
-  const auto channels = p.vae.z_dim;
+  const auto channels = p.vae.PackedChannels();
+  const auto text_width = p.text.OutputWidth();
+  const bool has_vae_affine =
+      std::ranges::any_of(family->mapping->host_inputs, [](const spec::ImageHostInput& in) {
+        return in.stage == 2 && in.value == spec::ImageInputValue::kLatentAffine;
+      });
   ImageRequest out;
   out.keep = batch;
   out.layout = BatchLayoutDigest(*family->mapping, g);
@@ -1263,7 +1311,7 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   // A batch's members write and read their own parts through views: ports
   // 2.. the members' text rows, then their latents.
   out.ports.push_back(
-      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, p.text.width, images})),
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, text_width, images})),
        0,
        {}});
   auto& latent = out.ports.emplace_back(ImagePort{
@@ -1291,12 +1339,12 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
           owner = static_cast<std::uint8_t>(at - group.members.begin());
       }
       out.ports.push_back(
-          {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, p.text.width, 1})),
+          {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, text_width, 1})),
            owner,
            {},
            false,
            0U,
-           std::uint64_t{n} * g.text_rows * p.text.width * sizeof(float)});
+           std::uint64_t{n} * g.text_rows * text_width * sizeof(float)});
     }
     for (std::uint32_t n = 0; n < images; ++n)
       out.ports.push_back(
@@ -1315,8 +1363,9 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   out.sequence.push_back({groups + 1, 0});
   out.first_output = groups;
   // A staged stage's slot as its pipeline stage's: the text stages' owners
-  // take three ports each, the decoder's two; the denoiser has one owner.
-  const auto slot_of = [batch](std::uint32_t stage, std::size_t slot) -> BatchSlot {
+  // take three ports each, the decoder's one or two; the denoiser has one owner.
+  const std::size_t dec_per_owner = has_vae_affine ? 2 : 1;
+  const auto slot_of = [batch, dec_per_owner](std::uint32_t stage, std::size_t slot) -> BatchSlot {
     const auto groups = static_cast<std::uint32_t>(batch->geometry.groups.size());
     if (stage < groups) {
       const auto owner = static_cast<std::uint32_t>(slot / 3);
@@ -1324,7 +1373,8 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
               static_cast<std::uint32_t>(slot % 3)};
     }
     if (stage == groups) return {1, 0, static_cast<std::uint32_t>(slot)};
-    return {2, static_cast<std::uint32_t>(slot / 2), static_cast<std::uint32_t>(slot % 2)};
+    return {2, static_cast<std::uint32_t>(slot / dec_per_owner),
+            static_cast<std::uint32_t>(slot % dec_per_owner)};
   };
   out.fill = [batch, slot_of](const ImageInvocation& invocation, std::size_t slot,
                               std::span<std::byte> bytes) -> Status {
@@ -1348,7 +1398,8 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   out.finish =
       [batch](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
     const auto images = batch->geometry.images();
-    const auto decoded = batch->members.front()->pixels.size() * sizeof(float);
+    const std::size_t out_ch = batch->members.front()->family->profile.vae.out_channels;
+    const auto decoded = batch->members.front()->request.pixels * out_ch * sizeof(float);
     const auto stride = (decoded + 255) / 256 * 256;
     if (images == 1 ? bytes.size() != decoded : bytes.size() < stride * (images - 1) + decoded)
       return Error("image final output extent differs");
@@ -1358,7 +1409,7 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
         [&](ImageRequestOwner& held,
             std::span<const std::byte> image) -> std::expected<std::string, std::string> {
       const auto pixels = static_cast<std::size_t>(held.request.pixels);
-      for (std::size_t c = 0; c < 4; ++c)
+      for (std::size_t c = 0; c < out_ch; ++c)
         for (std::size_t i = 0; i < pixels; ++i) {
           float value = 0;
           std::memcpy(&value, image.data() + (c * pixels + i) * 4, 4);
@@ -1370,6 +1421,9 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
                                          (scaled - static_cast<float>(lo) == .5F && lo % 2));
           held.pixels[i * 4 + c] = static_cast<std::byte>(rounded);
         }
+      if (out_ch == 3) {
+        for (std::size_t i = 0; i < pixels; ++i) held.pixels[i * 4 + 3] = std::byte{0xFF};
+      }
       if (!held.source.output.empty()) {
         auto directory = platform::OpenPrivateDirectory(-1, held.source.output.c_str());
         if (!directory)
@@ -1520,9 +1574,9 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
   cond_pixel_dims.reserve(k_count);
   for (const auto& c : first_src.condition_images) cond_pixel_dims.emplace_back(c.width, c.height);
 
-  auto prepared_request = ComponentImageEditRequest(
-      model->family, std::move(request_sources), settings, construction, source->construction_node,
-      source->construction_cap);
+  auto prepared_request =
+      ComponentImageEditRequest(model->family, std::move(request_sources), settings, construction,
+                                source->construction_node, source->construction_cap);
   if (!prepared_request) return Error(prepared_request.error());
 
   std::uint64_t joint_rows = target_rows;
@@ -1554,17 +1608,19 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
   for (std::size_t k = 0; k < k_count; ++k) {
     auto enc = spec::ImageVaeEncoderSpec(model->vae_enc_profile, post_drop_conds[k].latent_height,
                                          post_drop_conds[k].latent_width);
-    PlannedEditStage s{.role = 2,
-                       .tensors = &model->vae_enc_source_tensors,
-                       .table = &model->vae_enc_table,
-                       .resource_ids = &model->vae_enc_resource_ids,
-                       .compiler_limit = &model->vae_enc_compiler_limit,
-                       .input_encoding = format::Encoding::kF32,
-                       .mapping = enc ? std::expected<spec::ModelSpec, std::string>(std::move(enc->spec))
-                                      : std::unexpected(enc.error()),
-                       .owners = {{0, {cond_pixel_dims[k].first, cond_pixel_dims[k].second,
-                                       model->vae_enc_profile.in_channels, 1}}},
-                       .inputs = {{0, 0, {1, 2, channels, 1}}}};
+    PlannedEditStage s{
+        .role = 2,
+        .tensors = &model->vae_enc_source_tensors,
+        .table = &model->vae_enc_table,
+        .resource_ids = &model->vae_enc_resource_ids,
+        .compiler_limit = &model->vae_enc_compiler_limit,
+        .input_encoding = format::Encoding::kF32,
+        .mapping = enc ? std::expected<spec::ModelSpec, std::string>(std::move(enc->spec))
+                       : std::unexpected(enc.error()),
+        .owners = {{0,
+                    {cond_pixel_dims[k].first, cond_pixel_dims[k].second,
+                     model->vae_enc_profile.in_channels, 1}}},
+        .inputs = {{0, 0, {1, 2, channels, 1}}}};
     planned.push_back(std::move(s));
   }
   // K .. 2K-1: Qwen3-VL Vision Towers
@@ -1572,39 +1628,42 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
     const auto gh = cond_pixel_dims[k].second / model->vision_profile.patch_size;
     const auto gw = cond_pixel_dims[k].first / model->vision_profile.patch_size;
     auto vis = spec::ImageVisionTowerSpec(model->vision_profile, gh, gw);
-    PlannedEditStage s{.role = 0,
-                       .tensors = &model->vision_source_tensors,
-                       .table = &model->vision_table,
-                       .resource_ids = &model->vision_resource_ids,
-                       .compiler_limit = &model->vision_compiler_limit,
-                       .input_encoding = format::Encoding::kF32,
-                       .mapping = vis ? std::expected<spec::ModelSpec, std::string>(std::move(vis->spec))
-                                      : std::unexpected(vis.error()),
-                       .owners = {{0, {cond_pixel_dims[k].first, cond_pixel_dims[k].second,
-                                       model->vision_profile.in_channels, 1}}},
-                       .inputs = {}};
+    PlannedEditStage s{
+        .role = 0,
+        .tensors = &model->vision_source_tensors,
+        .table = &model->vision_table,
+        .resource_ids = &model->vision_resource_ids,
+        .compiler_limit = &model->vision_compiler_limit,
+        .input_encoding = format::Encoding::kF32,
+        .mapping = vis ? std::expected<spec::ModelSpec, std::string>(std::move(vis->spec))
+                       : std::unexpected(vis.error()),
+        .owners = {{0,
+                    {cond_pixel_dims[k].first, cond_pixel_dims[k].second,
+                     model->vision_profile.in_channels, 1}}},
+        .inputs = {}};
     planned.push_back(std::move(s));
   }
   // 2K: Text Encoder Edit
   {
     auto text = spec::ImageTextEditSpec(p.text, prompt_rows, drop, model->source_tensors[0],
                                         pre_drop_conds);
-    PlannedEditStage s{.role = 0,
-                       .tensors = &model->source_tensors[0],
-                       .table = &model->tables[0],
-                       .resource_ids = &model->resource_ids[0],
-                       .compiler_limit = &model->compiler_limits[0],
-                       .input_encoding = format::Encoding::kI32,
-                       .mapping = text ? std::expected<spec::ModelSpec, std::string>(std::move(text->spec))
-                                       : std::unexpected(text.error()),
-                       .owners = {{0, {1, prompt_rows, 1, 1}}},
-                       .inputs = {{0, 0, {prompt_rows, 4, 1, 1}, format::Encoding::kI32},
-                                  {0, 1, {prompt_rows, prompt_rows, 1, 1}}}};
+    PlannedEditStage s{
+        .role = 0,
+        .tensors = &model->source_tensors[0],
+        .table = &model->tables[0],
+        .resource_ids = &model->resource_ids[0],
+        .compiler_limit = &model->compiler_limits[0],
+        .input_encoding = format::Encoding::kI32,
+        .mapping = text ? std::expected<spec::ModelSpec, std::string>(std::move(text->spec))
+                        : std::unexpected(text.error()),
+        .owners = {{0, {1, prompt_rows, 1, 1}}},
+        .inputs = {{0, 0, {prompt_rows, 4, 1, 1}, format::Encoding::kI32},
+                   {0, 1, {prompt_rows, prompt_rows, 1, 1}}}};
     for (std::size_t k = 0; k < k_count; ++k) {
       for (std::size_t d = 0; d < 4; ++d) {
-        s.inputs.push_back(
-            {0, static_cast<std::uint16_t>(2 + (4 * k) + d),
-             {1, pre_drop_conds[k].merged_tokens, p.text.width, 1}});
+        s.inputs.push_back({0,
+                            static_cast<std::uint16_t>(2 + (4 * k) + d),
+                            {1, pre_drop_conds[k].merged_tokens, p.text.width, 1}});
       }
     }
     planned.push_back(std::move(s));
@@ -1696,8 +1755,7 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
       if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
         return Error("image edit source part contract changed");
       auto found = std::ranges::find(*s.tensors, weight.parts[0].first, &md::ImageTensor::name);
-      if (found == s.tensors->end())
-        return Error("image edit graph names an unbound source role");
+      if (found == s.tensors->end()) return Error("image edit graph names an unbound source role");
       const auto index = static_cast<std::size_t>(found - s.tensors->begin());
       held->resources[i].emplace(weight.ref, (*s.resource_ids)[index]);
     }
@@ -1758,7 +1816,8 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
       stage.outputs = {{}, 1};
     } else if (i == decoder_stage) {
       for (std::uint32_t n = 0; n < images; ++n) {
-        stage.inputs.push_back(images == 1 ? 1U : static_cast<std::uint32_t>(2 + (5 * k_count) + n));
+        stage.inputs.push_back(images == 1 ? 1U
+                                           : static_cast<std::uint32_t>(2 + (5 * k_count) + n));
         stage.inputs.push_back(std::nullopt);
         stage.outputs.push_back(std::nullopt);
       }
@@ -2197,7 +2256,16 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
   const auto groups = static_cast<std::uint32_t>(batch.groups.size());
   const auto stage_count = groups + 2;
   const auto image_rows = batch.members.front().rows;
-  const auto channels = p.vae.z_dim;
+  const auto channels = p.vae.PackedChannels();
+  const auto text_width = p.text.OutputWidth();
+  const bool has_joint_mask =
+      std::ranges::any_of(model->family->mapping->host_inputs, [](const spec::ImageHostInput& in) {
+        return in.stage == 1 && in.value == spec::ImageInputValue::kJointMask;
+      });
+  const bool has_vae_affine =
+      std::ranges::any_of(model->family->mapping->host_inputs, [](const spec::ImageHostInput& in) {
+        return in.stage == 2 && in.value == spec::ImageInputValue::kLatentAffine;
+      });
   const auto width = batch.members.front().width, height = batch.members.front().height;
   // Each text stage's mapping and every stage's retained descriptors.
   std::uint64_t geometry_bytes = 0;
@@ -2253,12 +2321,20 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
                  .mapping = BindImageStage(model->stored_specs[1], p, stage_geometry),
                  .owners = {},
                  .inputs = {}};
-    flow.owners.push_back({0, {1, batch.text_rows, p.text.width, images}});
+    flow.owners.push_back({0, {1, batch.text_rows, text_width, images}});
     flow.inputs = {
         co::SpatialInput{0, 0, {1, image_rows, channels, images}},
         co::SpatialInput{0, 1, {1, 2, p.denoiser.timestep_dim, 1}},
-        co::SpatialInput{0, 2, {std::uint64_t{joint} * images, 3, 1, 1}, format::Encoding::kI32},
-        co::SpatialInput{0, 3, {joint, joint, 1, images}}, co::SpatialInput{0, 4, {1, 1, 1, 1}}};
+        co::SpatialInput{0,
+                         2,
+                         {std::uint64_t{joint} * images, p.denoiser.rope_axis_count, 1, 1},
+                         format::Encoding::kI32}};
+    if (has_joint_mask) {
+      flow.inputs.push_back(co::SpatialInput{0, 3, {joint, joint, 1, images}});
+      flow.inputs.push_back(co::SpatialInput{0, 4, {1, 1, 1, 1}});
+    } else {
+      flow.inputs.push_back(co::SpatialInput{0, 3, {1, 1, 1, 1}});
+    }
     planned.push_back(std::move(flow));
     Planned vae{.role = 2,
                 .mapping = BindImageStage(model->stored_specs[2], p, stage_geometry),
@@ -2267,7 +2343,7 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     for (std::uint32_t n = 0; n < images; ++n) {
       const auto owner = static_cast<std::uint8_t>(n);
       vae.owners.push_back({owner, {1, image_rows, channels, 1}});
-      vae.inputs.push_back({owner, 0, {1, 2, channels, 1}});
+      if (has_vae_affine) vae.inputs.push_back({owner, 0, {1, 2, channels, 1}});
     }
     planned.push_back(std::move(vae));
   }
@@ -2372,20 +2448,26 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
       }
     }
     if (role == 1) {
-      per_owner = 6;
       stage.observation = 1;
-      stage.inputs = {0, 1, {}, {}, {}, {}};
       stage.outputs = {{}, 1};
-      // The text rows (the encoder's, written once a generation) and the
-      // joint rows' positions and mask (Fill) stay the same over a
-      // generation's steps.
-      stage.invariant = {0, 3, 4};
+      if (has_joint_mask) {
+        per_owner = 6;
+        stage.inputs = {0, 1, {}, {}, {}, {}};
+        // The text rows (the encoder's, written once a generation) and the
+        // joint rows' positions and mask (Fill) stay the same over a
+        // generation's steps.
+        stage.invariant = {0, 3, 4};
+      } else {
+        per_owner = 5;
+        stage.inputs = {0, 1, {}, {}, {}};
+        stage.invariant = {0, 3};
+      }
     }
     if (role == 2) {
-      per_owner = 2;
+      per_owner = has_vae_affine ? 2 : 1;
       for (std::uint32_t n = 0; n < images; ++n) {
         stage.inputs.push_back(latent_view(n));
-        stage.inputs.push_back(std::nullopt);
+        if (has_vae_affine) stage.inputs.push_back(std::nullopt);
         stage.outputs.push_back(std::nullopt);
       }
       // A batch's decoder: each member's image, observed in order.
@@ -2516,15 +2598,15 @@ EngineImageBuild ComponentImageGenerationBuild(
     if (legacy_text) {
       const auto& text_art = source->weights[0]->artifact();
       const bool has_vis = std::ranges::any_of(text_art.resources(), [](const auto& r) {
-        return std::ranges::contains(r.roles, std::string_view("model.visual.patch_embed.proj.weight"));
+        return std::ranges::contains(r.roles,
+                                     std::string_view("model.visual.patch_embed.proj.weight"));
       });
       if (has_vis) {
         held->vision_profile = md::ImageVisionTowerProfile{};
         held->vision_source_tensors = md::VisionTowerTensors(held->vision_profile);
-        auto vb = md::BindImageComponent(held->vision_source_tensors,
-                                         text_art.model().architecture, text_art);
-        auto vt = vb ? Table(held->vision_source_tensors, text_art)
-                     : std::unexpected(vb.error());
+        auto vb = md::BindImageComponent(held->vision_source_tensors, text_art.model().architecture,
+                                         text_art);
+        auto vt = vb ? Table(held->vision_source_tensors, text_art) : std::unexpected(vb.error());
         if (vb && vt) {
           held->vision_resource_ids = std::move(*vb);
           held->vision_table = std::move(*vt);
@@ -2541,10 +2623,9 @@ EngineImageBuild ComponentImageGenerationBuild(
         held->vae_enc_profile.dim_mult = p.vae.dim_mult;
         held->vae_enc_profile.res_blocks = p.vae.res_blocks;
         held->vae_enc_source_tensors = md::VaeEncoderTensors(held->vae_enc_profile);
-        auto eb = md::BindImageComponent(held->vae_enc_source_tensors,
-                                         vae_art.model().architecture, vae_art);
-        auto et = eb ? Table(held->vae_enc_source_tensors, vae_art)
-                     : std::unexpected(eb.error());
+        auto eb = md::BindImageComponent(held->vae_enc_source_tensors, vae_art.model().architecture,
+                                         vae_art);
+        auto et = eb ? Table(held->vae_enc_source_tensors, vae_art) : std::unexpected(eb.error());
         if (eb && et) {
           held->vae_enc_resource_ids = std::move(*eb);
           held->vae_enc_table = std::move(*et);
@@ -2594,15 +2675,17 @@ EngineImageBuild ComponentImageGenerationBuild(
         [construction](std::uint64_t bytes) { construction->Release(bytes); });
     if (!funded) return Error(funded.error());
     source->prepared = held;
-    auto geometry_parts = ComponentImageGenerationGeometry(source,
-                                                           {.prompt = std::move(source->prompt),
-                                                            .drop = source->drop,
-                                                            .width = source->width,
-                                                            .height = source->height,
-                                                            .noise = std::move(source->noise),
-                                                            .keep = source->keep,
-                                                            .output = source->output},
-                                                           settings, construction);
+    auto geometry_parts =
+        ComponentImageGenerationGeometry(source,
+                                         {.prompt = std::move(source->prompt),
+                                          .drop = source->drop,
+                                          .valid_prompt_rows = source->valid_prompt_rows,
+                                          .width = source->width,
+                                          .height = source->height,
+                                          .noise = std::move(source->noise),
+                                          .keep = source->keep,
+                                          .output = source->output},
+                                         settings, construction);
     if (!geometry_parts) return Error(geometry_parts.error());
     EngineImageParts out;
     out.supports_edits = held->has_vision_tower && held->has_vae_encoder;
@@ -2649,9 +2732,9 @@ namespace {
 struct InstalledImageOwner {
   Paid paid;
   std::shared_ptr<const ImageFamily> family;
-  chat::ImagePromptRenderer render = nullptr;          // its mapping's prompt renderer
-  chat::ImageEditPromptRenderer edit_render = nullptr; // edit prompt renderer
-  std::optional<std::int32_t> image_pad_id;            // <|image_pad|> token ID
+  chat::ImagePromptRenderer render = nullptr;           // its mapping's prompt renderer
+  chat::ImageEditPromptRenderer edit_render = nullptr;  // edit prompt renderer
+  std::optional<std::int32_t> image_pad_id;             // <|image_pad|> token ID
   std::filesystem::path noise;
   ModelSettings settings;
   std::optional<tokenizer::Tokenizer> tokenizer;
@@ -2672,11 +2755,12 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   if (!width || !height || width % profile.vae.spatial_factor ||
       height % profile.vae.spatial_factor || !settings.image_steps.value)
     return Error("image dimensions or schedule do not match the source geometry");
+  const auto channels = profile.vae.PackedChannels();
   const auto rows =
       std::uint64_t{width / profile.vae.spatial_factor} * (height / profile.vae.spatial_factor);
-  if (rows > UINT32_MAX || rows > std::uint64_t{PTRDIFF_MAX} / (4 * profile.vae.z_dim))
+  if (rows > UINT32_MAX || rows > std::uint64_t{PTRDIFF_MAX} / (4 * channels))
     return Error("image noise extent overflows its representation");
-  const auto elements = rows * profile.vae.z_dim;
+  const auto elements = rows * channels;
   std::span<const std::byte> noise_buffer;
   if (input.noise_buffer) {
     if (!input.noise.empty()) return Error("image request names both a noise buffer and a file");
@@ -2749,6 +2833,16 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   const auto drop = span_tokens[rendered->drop_span];
   if (drop > UINT32_MAX) return Error("image dropped prefix is unrepresentable");
   request.drop = static_cast<std::uint32_t>(drop);
+  if (profile.text.max_sequence_length > 0 && !is_edit) {
+    const auto max_len = static_cast<std::size_t>(profile.text.max_sequence_length);
+    if (request.prompt.size() > max_len) request.prompt.resize(max_len);
+    request.valid_prompt_rows = static_cast<std::uint32_t>(request.prompt.size());
+    if (request.prompt.size() < max_len) {
+      if (!keep->paid.Add(2 * (max_len - request.prompt.size()) * sizeof(std::int32_t)))
+        return Error("image prompt padding exceeds available memory");
+      request.prompt.resize(max_len, static_cast<std::int32_t>(profile.text.pad_token_id));
+    }
+  }
 
   if (is_edit) {
     const std::uint64_t target_area = std::uint64_t{width} * height;

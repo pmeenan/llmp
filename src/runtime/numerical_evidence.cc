@@ -245,7 +245,15 @@ constexpr std::array kImageProductScope{Scope{"attention.dense", Roles(kDensePro
                                         Scope{"projection.spatial", Roles(kProjection)}};
 constexpr std::array kImageGluScope{Scope{"ffn.glu"}};
 constexpr std::array kImageAttentionScope{Scope{"attention.dense"}};
+constexpr std::array kImageSpatialAttentionScope{Scope{"attention.spatial"}};
 constexpr std::array kImageCarryScope{Scope{"norm.adaptive"}};
+// IMG2-Flux: D128 bidirectional DiT attention in image pipelines
+// (attention.spatial, F16 K/V Tensor Core flash with F32 query/accumulation),
+// verified against upstream diffusers Flux2KleinPipeline on GB10
+// (docs/experiments/m35-img2-flux/README.md).
+constexpr std::string_view kFlux2Report = "docs/experiments/m35-img2-flux/README.md";
+constexpr std::string_view kFlux2Digest =
+    "f8051fc6c307a5c4823b5e3cc2798adffc1cbcf243d96069aa22fb8bc2e60d39";
 // WH-FP16-SPEED: D64 bidirectional encoder attention in speech pipelines
 // (attention.spatial, F16 Q/K/V/P Tensor Core flash with F32 accumulation),
 // verified at 0.0000 WER parity against HF transformers float16 on all 6 clips
@@ -588,6 +596,18 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kF32,
                                .scope = kImageAttentionScope,
+                               .pipeline = NumericalPipeline::kImage,
+                               .attention_head_dim = 128},
+    ComponentNumericalEvidence{.change = NumericalChange::kF16AttentionIntermediates,
+                               .semantic = "attention.f16_intermediates",
+                               .report = kFlux2Report,
+                               .digest = kFlux2Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kImageSpatialAttentionScope,
                                .pipeline = NumericalPipeline::kImage,
                                .attention_head_dim = 128},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ResidualCarry,

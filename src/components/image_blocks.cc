@@ -199,7 +199,13 @@ constexpr std::array kAdaptiveParams{
               .most = 1.0,
               .fallback = 1e-6},
 };
-constexpr std::array kGatedParams{ParamSpec{.name = "side", .type = ParamType::kName}};
+constexpr std::array kGatedParams{ParamSpec{.name = "side", .type = ParamType::kName},
+                                  ParamSpec{.name = "tanh",
+                                            .type = ParamType::kBool,
+                                            .required = false,
+                                            .least = 0,
+                                            .most = 1,
+                                            .fallback = 1}};
 
 std::string_view Conditioning(const Instance& in) { return in.params.Name("side"); }
 
@@ -232,8 +238,9 @@ bool MatchingElementwise(const Fragment& f, ir::TensorId a, ir::TensorId b) {
 ir::TensorId AdaptiveMath(ir::Builder& b, ir::TensorId x, ir::TensorId side, float eps) {
   return b.Mul(b.LayerNorm(x, eps), b.Scale(side, 1.0F, 1.0F));
 }
-ir::TensorId GatedMath(ir::Builder& b, ir::TensorId x, ir::TensorId gate, ir::TensorId carry) {
-  return b.Add(carry, b.Mul(x, b.Unary(gate, ir::UnaryFn::kTanh)));
+ir::TensorId GatedMath(ir::Builder& b, ir::TensorId x, ir::TensorId gate, ir::TensorId carry,
+                       bool use_tanh) {
+  return b.Add(carry, b.Mul(x, use_tanh ? b.Unary(gate, ir::UnaryFn::kTanh) : gate));
 }
 std::expected<FragmentOut, std::string> AdaptiveEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};
@@ -252,7 +259,8 @@ std::expected<FragmentOut, std::string> GatedEmit(Fragment& f) {
   if (!MatchingElementwise(f, f.stream, gate) || !MatchingElementwise(f, f.stream, f.carry))
     return std::unexpected(
         "gated residual requires matching F32 branch, gate and saved owner rows");
-  return FragmentOut{.stream = GatedMath(f.b, f.stream, gate, f.carry)};
+  return FragmentOut{.stream =
+                         GatedMath(f.b, f.stream, gate, f.carry, f.instance.params.Flag("tanh"))};
 }
 
 bool RefRows(const RefIO& io) {
@@ -289,8 +297,9 @@ std::expected<void, std::string> AdaptiveReference(RefIO& io) {
 std::expected<void, std::string> GatedReference(RefIO& io) {
   if (!RefRows(io) || io.carry.size() != io.stream.size())
     return std::unexpected("gated residual reference: branch, gate or saved shape");
+  const bool use_tanh = io.instance->params.Flag("tanh");
   for (std::size_t i = 0; i < io.stream.size(); ++i)
-    io.stream[i] = io.carry[i] + (std::tanh(io.side[i]) * io.stream[i]);
+    io.stream[i] = io.carry[i] + ((use_tanh ? std::tanh(io.side[i]) : io.side[i]) * io.stream[i]);
   return {};
 }
 
@@ -347,76 +356,428 @@ const SpatialOps kResidualGatedSpatial{.infer_shape = GatedSpatialShape,
                                        .max_nodes = 3,
                                        .needs_carry = true};
 
-constexpr std::array kUnpatchifyParams{
-    ParamSpec{.name = "patch_h", .type = ParamType::kInt, .required = true, .least = 1, .most = 64},
-    ParamSpec{.name = "patch_w", .type = ParamType::kInt, .required = true, .least = 1, .most = 64},
-    ParamSpec{
-        .name = "grid_h", .type = ParamType::kInt, .required = true, .least = 1, .most = 4096},
-    ParamSpec{
-        .name = "grid_w", .type = ParamType::kInt, .required = true, .least = 1, .most = 4096},
-    ParamSpec{
-        .name = "channels", .type = ParamType::kInt, .required = true, .least = 1, .most = 65536},
+// ------------------------------------------------------------------ norm.group
+// Spatial GroupNorm over [W, H, C, N]: divides C into `groups` groups, normalizes
+// each (group, image) over W * H * (C / groups) elements with LayerNorm, applies
+// learned per-channel weight and bias, and optionally SiLU.
+constexpr std::array kGroupNormParams{
+    ParamSpec{.name = "channels", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "groups",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 4096,
+              .fallback = 32},
+    ParamSpec{.name = "eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1e-30,
+              .most = 1.0,
+              .fallback = 1e-6},
+    ParamSpec{.name = "silu",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
 };
-
-std::expected<SpatialShape, std::string> UnpatchifyShape(const Instance& in, SpatialShape input,
-                                                         std::optional<SpatialShape> aux) {
-  if (aux) return std::unexpected("unpatchify.spatial takes no side inputs");
-  const auto ph = static_cast<std::uint64_t>(in.params.Int("patch_h"));
-  const auto pw = static_cast<std::uint64_t>(in.params.Int("patch_w"));
-  const auto gh = static_cast<std::uint64_t>(in.params.Int("grid_h"));
-  const auto gw = static_cast<std::uint64_t>(in.params.Int("grid_w"));
-  const auto ch = static_cast<std::uint64_t>(in.params.Int("channels"));
-  if (input.width != 1 || input.images != 1 || input.height != gh * gw ||
-      input.channels != ph * pw * ch)
-    return std::unexpected("unpatchify.spatial input shape differs from patch grid");
-  return SpatialShape{
-      .width = 1, .height = (gh * ph) * (gw * pw), .channels = ch, .images = input.images};
+constexpr std::array kGroupNormRoles{
+    WeightRole{.name = "weight", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "bias", .encodings = kNormEncodings, .f32_read = true},
+};
+std::expected<std::vector<RoleShape>, std::string> GroupNormRoles(const Instance& in) {
+  const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
+  const auto g = static_cast<std::uint64_t>(in.params.Int("groups"));
+  if (in.site != Site::kLayer || c == 0 || g == 0 || c % g != 0)
+    return std::unexpected("group norm requires positive channels divisible by groups");
+  return std::vector{Role(0, {c}), Role(1, {c})};
 }
-
-std::expected<SpatialValue, std::string> UnpatchifyEmit(SpatialFragment& f) {
-  auto out_shape = UnpatchifyShape(f.instance, f.shape, std::nullopt);
-  if (!out_shape) return std::unexpected(out_shape.error());
-  const auto ph = static_cast<std::uint64_t>(f.instance.params.Int("patch_h"));
-  const auto pw = static_cast<std::uint64_t>(f.instance.params.Int("patch_w"));
-  const auto gh = static_cast<std::uint64_t>(f.instance.params.Int("grid_h"));
-  const auto gw = static_cast<std::uint64_t>(f.instance.params.Int("grid_w"));
-  const auto ch = static_cast<std::uint64_t>(f.instance.params.Int("channels"));
-  const ir::TensorId a = f.builder.Reshape(f.input, Shape({gw, gh, pw * ch, ph}));
-  const ir::TensorId b = f.builder.Cont(f.builder.Permute(a, {0, 2, 3, 1}));
-  const ir::TensorId c = f.builder.Reshape(b, Shape({gw, gh * ph, ch, pw}));
-  const ir::TensorId d = f.builder.Cont(f.builder.Permute(c, {1, 2, 3, 0}));
-  const ir::TensorId out = f.builder.Reshape(d, Shape({1, (gh * ph) * (gw * pw), ch, 1}));
-  return SpatialValue{.tensor = out, .shape = *out_shape};
+std::expected<SpatialShape, std::string> GroupNormSpatialShape(
+    const Instance& in, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
+  const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
+  const auto g = static_cast<std::uint64_t>(in.params.Int("groups"));
+  if (auxiliary || !SpatialElements(shape) || shape.channels != c || c % g != 0 ||
+      shape.images == 0)
+    return std::unexpected("group norm input geometry or groups differ");
+  return shape;
 }
-
-std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
-  const auto ph = static_cast<std::size_t>(io.instance.params.Int("patch_h"));
-  const auto pw = static_cast<std::size_t>(io.instance.params.Int("patch_w"));
-  const auto gh = static_cast<std::size_t>(io.instance.params.Int("grid_h"));
-  const auto gw = static_cast<std::size_t>(io.instance.params.Int("grid_w"));
-  const auto ch = static_cast<std::size_t>(io.instance.params.Int("channels"));
-  const std::size_t in_rows = gh * gw;
-  const std::size_t out_w = gw * pw;
-  const std::size_t out_rows = (gh * ph) * out_w;
-  if (io.input.size() != in_rows * ph * pw * ch)
-    return std::unexpected("unpatchify.spatial reference input extent differs");
-  io.output.assign(out_rows * ch, 0.0);
-  for (std::size_t ht = 0; ht < gh; ++ht)
-    for (std::size_t wt = 0; wt < gw; ++wt)
-      for (std::size_t p_y = 0; p_y < ph; ++p_y)
-        for (std::size_t p_x = 0; p_x < pw; ++p_x)
-          for (std::size_t c = 0; c < ch; ++c) {
-            const std::size_t src = (ht * gw + wt) + in_rows * (((p_y * pw + p_x) * ch) + c);
-            const std::size_t dst = ((ht * ph + p_y) * out_w + (wt * pw + p_x)) + out_rows * c;
-            io.output[dst] = io.input[src];
-          }
+std::expected<SpatialValue, std::string> GroupNormSpatialEmit(SpatialFragment& f) {
+  auto out = GroupNormSpatialShape(f.instance, f.shape,
+                                   f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || f.weights.size() != 2 || f.carry)
+    return std::unexpected("group norm spatial operands differ");
+  auto& b = f.builder;
+  const auto c = out->channels;
+  const auto g = static_cast<std::uint64_t>(f.instance.params.Int("groups"));
+  const auto cpg = c / g;
+  const auto group_elems = out->width * out->height * cpg;
+  const auto x = b.Cont(f.input);
+  const auto grouped = b.Reshape(x, ir::ShapeOf({group_elems, g, out->images, 1}));
+  const auto normed = b.LayerNorm(grouped, F32(f.instance.params.Real("eps")));
+  auto y = b.Reshape(normed, ir::ShapeOf({out->width, out->height, c, out->images}));
+  const auto w = b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({1, 1, c, 1}));
+  const auto bias = b.Reshape(NormScale(b, f.weights[1]), ir::ShapeOf({1, 1, c, 1}));
+  y = b.Add(b.Mul(y, w), bias);
+  if (f.instance.params.Flag("silu")) y = b.Unary(y, ir::UnaryFn::kSilu);
+  return SpatialValue{y, *out};
+}
+std::expected<void, std::string> GroupNormSpatialReference(SpatialRefIO& io) {
+  auto out = GroupNormSpatialShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  const auto w_span = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  const auto b_span = io.weights.size() >= 2 ? io.weights[1] : io.bias;
+  if (!out || !elems || io.input.size() != *elems || w_span.size() != out->channels ||
+      b_span.size() != out->channels || !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("group norm reference operands differ");
+  const auto g = static_cast<std::uint64_t>(io.instance.params.Int("groups"));
+  const auto cpg = out->channels / g;
+  const auto plane = static_cast<std::size_t>(out->width * out->height);
+  const auto group_elems = static_cast<std::size_t>(plane * cpg);
+  const auto img_elems = static_cast<std::size_t>(plane * out->channels);
+  const double eps = F32(io.instance.params.Real("eps"));
+  const bool silu = io.instance.params.Flag("silu");
+  io.output.resize(io.input.size());
+  for (std::uint64_t n = 0; n < out->images; ++n) {
+    for (std::uint64_t gi = 0; gi < g; ++gi) {
+      const std::size_t base =
+          (static_cast<std::size_t>(n) * img_elems) + (static_cast<std::size_t>(gi) * group_elems);
+      double mean = 0.0;
+      for (std::size_t i = 0; i < group_elems; ++i) mean += io.input[base + i];
+      mean /= static_cast<double>(group_elems);
+      double var = 0.0;
+      for (std::size_t i = 0; i < group_elems; ++i) {
+        const double d = io.input[base + i] - mean;
+        var += d * d;
+      }
+      const double denom = std::sqrt((var / static_cast<double>(group_elems)) + eps);
+      for (std::uint64_t ci = 0; ci < cpg; ++ci) {
+        const auto c = static_cast<std::size_t>((gi * cpg) + ci);
+        const double w = w_span[c];
+        const double bias = b_span[c];
+        for (std::size_t p = 0; p < plane; ++p) {
+          const std::size_t idx = base + (static_cast<std::size_t>(ci) * plane) + p;
+          double v = ((io.input[idx] - mean) / denom) * w + bias;
+          if (silu) v /= 1.0 + std::exp(-v);
+          io.output[idx] = v;
+        }
+      }
+    }
+  }
   return {};
 }
+const SpatialOps kNormGroupSpatial{GroupNormSpatialShape, GroupNormSpatialEmit,
+                                   GroupNormSpatialReference, 14};
 
-const SpatialOps kUnpatchifySpatial{.infer_shape = UnpatchifyShape,
-                                    .emit = UnpatchifyEmit,
-                                    .reference = UnpatchifyReference,
-                                    .max_nodes = 8};
+// ------------------------------------------------------------------- norm.head
+// Per-head RMSNorm over spatial [W, H, heads * head_dim, images] with weight [head_dim].
+constexpr std::array kHeadNormParams{
+    ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 4096},
+    ParamSpec{.name = "head_dim", .type = ParamType::kInt, .least = 2, .most = 4096},
+    ParamSpec{.name = "eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1e-30,
+              .most = 1.0,
+              .fallback = 1e-6},
+};
+constexpr std::array kHeadNormRoles{
+    WeightRole{.name = "weight", .encodings = kNormEncodings, .f32_read = true},
+};
+std::expected<std::vector<RoleShape>, std::string> HeadNormRoles(const Instance& in) {
+  const auto d = static_cast<std::uint64_t>(in.params.Int("head_dim"));
+  if (in.site != Site::kLayer || d == 0)
+    return std::unexpected("head norm requires a layer and positive head_dim");
+  return std::vector{Role(0, {d})};
+}
+std::expected<SpatialShape, std::string> HeadNormSpatialShape(
+    const Instance& in, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
+  const auto h = static_cast<std::uint64_t>(in.params.Int("heads"));
+  const auto d = static_cast<std::uint64_t>(in.params.Int("head_dim"));
+  if (auxiliary || !SpatialElements(shape) || shape.channels != h * d || shape.images == 0)
+    return std::unexpected("head norm input geometry differs from heads * head_dim");
+  return shape;
+}
+std::expected<SpatialValue, std::string> HeadNormSpatialEmit(SpatialFragment& f) {
+  auto out = HeadNormSpatialShape(f.instance, f.shape,
+                                  f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || f.weights.size() != 1 || f.carry)
+    return std::unexpected("head norm spatial operands differ");
+  auto& b = f.builder;
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const auto d = static_cast<std::uint64_t>(f.instance.params.Int("head_dim"));
+  const auto n = out->width * out->height;
+  const auto c = out->channels;
+  const auto imgs = out->images;
+  const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({n, c, imgs}));
+  const auto rows = b.Cont(b.Transpose(x));  // [c, n, imgs]
+  const auto per_head = b.Reshape(rows, ir::ShapeOf({d, heads, n, imgs}));
+  const auto normed =
+      b.Mul(b.RmsNorm(per_head, F32(f.instance.params.Real("eps"))), NormScale(b, f.weights[0]));
+  const auto back = b.Reshape(normed, ir::ShapeOf({c, n, imgs}));
+  const auto planes = b.Cont(b.Transpose(back), ir::ShapeOf({out->width, out->height, c, imgs}));
+  return SpatialValue{planes, *out};
+}
+std::expected<void, std::string> HeadNormSpatialReference(SpatialRefIO& io) {
+  auto out = HeadNormSpatialShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
+  const auto d = static_cast<std::uint64_t>(io.instance.params.Int("head_dim"));
+  const auto w_span = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  if (!out || !elems || io.input.size() != *elems || w_span.size() != d || !io.auxiliary.empty() ||
+      !io.carry.empty())
+    return std::unexpected("head norm reference operands differ");
+  const auto n = static_cast<std::size_t>(out->width * out->height);
+  const auto c = static_cast<std::size_t>(out->channels);
+  const double eps = F32(io.instance.params.Real("eps"));
+  io.output.resize(io.input.size());
+  for (std::uint64_t img = 0; img < out->images; ++img) {
+    const auto img_base = static_cast<std::size_t>(img) * n * c;
+    for (std::size_t row = 0; row < n; ++row) {
+      for (std::uint64_t hi = 0; hi < heads; ++hi) {
+        double sq = 0.0;
+        for (std::uint64_t k = 0; k < d; ++k) {
+          const double v = io.input[img_base + row + (n * static_cast<std::size_t>((hi * d) + k))];
+          sq += v * v;
+        }
+        const double inv = 1.0 / std::sqrt((sq / static_cast<double>(d)) + eps);
+        for (std::uint64_t k = 0; k < d; ++k) {
+          const std::size_t idx = img_base + row + (n * static_cast<std::size_t>((hi * d) + k));
+          io.output[idx] = io.input[idx] * inv * w_span[static_cast<std::size_t>(k)];
+        }
+      }
+    }
+  }
+  return {};
+}
+const SpatialOps kNormHeadSpatial{HeadNormSpatialShape, HeadNormSpatialEmit,
+                                  HeadNormSpatialReference, 12};
+
+// ---------------------------------------------------------------- denorm.batch
+// BatchNorm denormalization: x * sqrt(var + eps) + mean, with weight-backed
+// running_mean [channels] and running_var [channels] (e.g. AutoencoderKLFlux2).
+constexpr std::array kDenormBatchParams{
+    ParamSpec{.name = "channels", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 1e-4},
+};
+constexpr std::array kDenormBatchRoles{
+    WeightRole{.name = "mean", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "var", .encodings = kNormEncodings, .f32_read = true},
+};
+std::expected<std::vector<RoleShape>, std::string> DenormBatchRoles(const Instance& in) {
+  const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
+  if (in.site != Site::kLayer || c == 0)
+    return std::unexpected("batch denorm requires a layer and positive channels");
+  return std::vector{Role(0, {c}), Role(1, {c})};
+}
+std::expected<SpatialShape, std::string> DenormBatchShape(const Instance& in, SpatialShape shape,
+                                                          std::optional<SpatialShape> auxiliary) {
+  const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
+  if (auxiliary || !SpatialElements(shape) || shape.channels != c || shape.images == 0)
+    return std::unexpected("batch denorm input geometry differs from channels");
+  return shape;
+}
+std::expected<SpatialValue, std::string> DenormBatchEmit(SpatialFragment& f) {
+  auto out = DenormBatchShape(f.instance, f.shape,
+                              f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || f.weights.size() != 2 || f.carry)
+    return std::unexpected("batch denorm operands differ");
+  auto& b = f.builder;
+  const auto c = out->channels;
+  const auto mean = b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({1, 1, c, 1}));
+  const auto var = NormScale(b, f.weights[1]);
+  const auto std_dev =
+      b.Reshape(b.Unary(b.Scale(var, 1.0F, F32(f.instance.params.Real("eps"))), ir::UnaryFn::kSqrt),
+                ir::ShapeOf({1, 1, c, 1}));
+  return SpatialValue{b.Add(b.Mul(f.input, std_dev), mean), *out};
+}
+std::expected<void, std::string> DenormBatchReference(SpatialRefIO& io) {
+  auto out = DenormBatchShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  const auto mean_span = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  const auto var_span = io.weights.size() >= 2 ? io.weights[1] : io.bias;
+  if (!out || !elems || io.input.size() != *elems || mean_span.size() != out->channels ||
+      var_span.size() != out->channels || !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("batch denorm reference operands differ");
+  const auto plane = static_cast<std::size_t>(out->width * out->height);
+  const double eps = F32(io.instance.params.Real("eps"));
+  io.output.resize(io.input.size());
+  for (std::size_t i = 0; i < io.input.size(); ++i) {
+    const auto c = (i / plane) % static_cast<std::size_t>(out->channels);
+    const double s = std::sqrt(static_cast<double>(var_span[c]) + eps);
+    io.output[i] = (io.input[i] * s) + static_cast<double>(mean_span[c]);
+  }
+  return {};
+}
+const SpatialOps kDenormBatchSpatial{DenormBatchShape, DenormBatchEmit, DenormBatchReference, 10};
+
+// ---------------------------------------------------------- unpatchify.spatial
+// Supports two modes:
+//   1. 2D spatial pixel-shuffle (patch_size > 0): [W, H, C*p*p, N] -> [W*p, H*p, C, N].
+//   2. Flat-grid sequence unpatchify (patch_h/patch_w/grid_h/grid_w/channels > 0):
+//      [1, gh*gw, ph*pw*ch, 1] -> [1, (gh*ph)*(gw*pw), ch, 1].
+constexpr std::array kUnpatchifyParams{
+    ParamSpec{.name = "patch_size",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 16,
+              .fallback = 0},
+    ParamSpec{.name = "patch_h",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 64,
+              .fallback = 0},
+    ParamSpec{.name = "patch_w",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 64,
+              .fallback = 0},
+    ParamSpec{.name = "grid_h",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4096,
+              .fallback = 0},
+    ParamSpec{.name = "grid_w",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4096,
+              .fallback = 0},
+    ParamSpec{.name = "channels",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 65536,
+              .fallback = 0},
+};
+bool UnpatchifyIsFlatGrid(const Instance& in) {
+  return in.params.Int("patch_h") > 0 || in.params.Int("patch_w") > 0 ||
+         in.params.Int("grid_h") > 0 || in.params.Int("grid_w") > 0 ||
+         in.params.Int("channels") > 0;
+}
+std::expected<std::vector<RoleShape>, std::string> UnpatchifyRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("unpatchify requires a layer");
+  return std::vector<RoleShape>{};
+}
+std::expected<SpatialShape, std::string> UnpatchifyShape(const Instance& in, SpatialShape shape,
+                                                         std::optional<SpatialShape> auxiliary) {
+  if (auxiliary) return std::unexpected("unpatchify.spatial takes no side inputs");
+  if (UnpatchifyIsFlatGrid(in)) {
+    const auto ph = static_cast<std::uint64_t>(in.params.Int("patch_h"));
+    const auto pw = static_cast<std::uint64_t>(in.params.Int("patch_w"));
+    const auto gh = static_cast<std::uint64_t>(in.params.Int("grid_h"));
+    const auto gw = static_cast<std::uint64_t>(in.params.Int("grid_w"));
+    const auto ch = static_cast<std::uint64_t>(in.params.Int("channels"));
+    if (in.params.Int("patch_size") != 0 || ph == 0 || pw == 0 || gh == 0 || gw == 0 || ch == 0)
+      return std::unexpected("unpatchify.spatial flat-grid parameters incomplete or conflicting");
+    if (shape.width != 1 || shape.images != 1 || shape.height != gh * gw ||
+        shape.channels != ph * pw * ch)
+      return std::unexpected("unpatchify.spatial input shape differs from patch grid");
+    return SpatialShape{
+        .width = 1, .height = (gh * ph) * (gw * pw), .channels = ch, .images = shape.images};
+  }
+  const auto p = static_cast<std::uint64_t>(
+      in.params.Int("patch_size") > 0 ? in.params.Int("patch_size") : 2);
+  const auto pp = p * p;
+  if (!SpatialElements(shape) || shape.images == 0 || shape.channels % pp != 0)
+    return std::unexpected("unpatchify input channels must be divisible by patch_size^2");
+  const SpatialShape out{shape.width * p, shape.height * p, shape.channels / pp, shape.images};
+  if (!SpatialElements(out)) return std::unexpected("unpatchify output exceeds spatial bounds");
+  return out;
+}
+std::expected<SpatialValue, std::string> UnpatchifyEmit(SpatialFragment& f) {
+  auto out = UnpatchifyShape(f.instance, f.shape,
+                             f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty() || f.carry)
+    return std::unexpected("unpatchify spatial operands differ");
+  auto& b = f.builder;
+  if (UnpatchifyIsFlatGrid(f.instance)) {
+    const auto ph = static_cast<std::uint64_t>(f.instance.params.Int("patch_h"));
+    const auto pw = static_cast<std::uint64_t>(f.instance.params.Int("patch_w"));
+    const auto gh = static_cast<std::uint64_t>(f.instance.params.Int("grid_h"));
+    const auto gw = static_cast<std::uint64_t>(f.instance.params.Int("grid_w"));
+    const auto ch = static_cast<std::uint64_t>(f.instance.params.Int("channels"));
+    const ir::TensorId a = b.Reshape(f.input, Shape({gw, gh, pw * ch, ph}));
+    const ir::TensorId b1 = b.Cont(b.Permute(a, {0, 2, 3, 1}));
+    const ir::TensorId c = b.Reshape(b1, Shape({gw, gh * ph, ch, pw}));
+    const ir::TensorId d = b.Cont(b.Permute(c, {1, 2, 3, 0}));
+    const ir::TensorId res = b.Reshape(d, Shape({1, (gh * ph) * (gw * pw), ch, 1}));
+    return SpatialValue{.tensor = res, .shape = *out};
+  }
+  const auto p = static_cast<std::uint64_t>(
+      f.instance.params.Int("patch_size") > 0 ? f.instance.params.Int("patch_size") : 2);
+  const auto w = f.shape.width;
+  const auto h = f.shape.height;
+  const auto c_out = out->channels;
+  const auto n = out->images;
+  // [W, H, p_w, p_h * C_out * N] -> [p_w, W, H, p_h * C_out * N] -> [W*p, H, p_h, C_out*N]
+  // -> [W*p, p_h, H, C_out*N] -> [W*p, H*p, C_out, N]
+  const auto a = b.Reshape(b.Cont(f.input), ir::ShapeOf({w, h, p, p * c_out * n}));
+  const auto b1 = b.Cont(b.Permute(a, {1, 2, 0, 3}));
+  const auto c1 = b.Reshape(b1, ir::ShapeOf({w * p, h, p, c_out * n}));
+  const auto d1 = b.Cont(b.Permute(c1, {0, 2, 1, 3}));
+  return SpatialValue{b.Reshape(d1, ir::ShapeOf({w * p, h * p, c_out, n})), *out};
+}
+std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
+  auto out = UnpatchifyShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("unpatchify reference operands differ");
+  if (UnpatchifyIsFlatGrid(io.instance)) {
+    const auto ph = static_cast<std::size_t>(io.instance.params.Int("patch_h"));
+    const auto pw = static_cast<std::size_t>(io.instance.params.Int("patch_w"));
+    const auto gh = static_cast<std::size_t>(io.instance.params.Int("grid_h"));
+    const auto gw = static_cast<std::size_t>(io.instance.params.Int("grid_w"));
+    const auto ch = static_cast<std::size_t>(io.instance.params.Int("channels"));
+    const std::size_t in_rows = gh * gw;
+    const std::size_t out_w = gw * pw;
+    const std::size_t out_rows = (gh * ph) * out_w;
+    io.output.assign(out_rows * ch, 0.0);
+    for (std::size_t ht = 0; ht < gh; ++ht)
+      for (std::size_t wt = 0; wt < gw; ++wt)
+        for (std::size_t p_y = 0; p_y < ph; ++p_y)
+          for (std::size_t p_x = 0; p_x < pw; ++p_x)
+            for (std::size_t c = 0; c < ch; ++c) {
+              const std::size_t src = (ht * gw + wt) + in_rows * (((p_y * pw + p_x) * ch) + c);
+              const std::size_t dst = ((ht * ph + p_y) * out_w + (wt * pw + p_x)) + out_rows * c;
+              io.output[dst] = io.input[src];
+            }
+    return {};
+  }
+  const auto p = static_cast<std::uint64_t>(
+      io.instance.params.Int("patch_size") > 0 ? io.instance.params.Int("patch_size") : 2);
+  const auto w = io.shape.width;
+  const auto h = io.shape.height;
+  const auto c_in = io.shape.channels;
+  const auto c_out = out->channels;
+  const auto ow = out->width;
+  const auto oh = out->height;
+  io.output.resize(io.input.size());
+  for (std::uint64_t n = 0; n < out->images; ++n)
+    for (std::uint64_t c = 0; c < c_out; ++c)
+      for (std::uint64_t y = 0; y < h; ++y)
+        for (std::uint64_t ph = 0; ph < p; ++ph)
+          for (std::uint64_t x = 0; x < w; ++x)
+            for (std::uint64_t pw = 0; pw < p; ++pw) {
+              const auto ci = (c * p * p) + (ph * p) + pw;
+              const auto in_idx = x + (w * (y + (h * (ci + (c_in * n)))));
+              const auto out_idx =
+                  ((x * p) + pw) + (ow * (((y * p) + ph) + (oh * (c + (c_out * n)))));
+              io.output[static_cast<std::size_t>(out_idx)] =
+                  io.input[static_cast<std::size_t>(in_idx)];
+            }
+  return {};
+}
+const SpatialOps kUnpatchifySpatial{UnpatchifyShape, UnpatchifyEmit, UnpatchifyReference, 8};
 
 }  // namespace
 
@@ -487,8 +848,40 @@ const ComponentDef& ResidualGated() {
   return def;
 }
 
-std::expected<std::vector<RoleShape>, std::string> UnpatchifyRoleShapes(const Instance&) {
-  return std::vector<RoleShape>{};
+const ComponentDef& NormGroup() {
+  static const ComponentDef def{
+      .kind = "norm.group",
+      .version = 1,
+      .params = kGroupNormParams,
+      .roles = kGroupNormRoles,
+      .shapes = GroupNormRoles,
+      .spatial = &kNormGroupSpatial,
+  };
+  return def;
+}
+
+const ComponentDef& NormHead() {
+  static const ComponentDef def{
+      .kind = "norm.head",
+      .version = 1,
+      .params = kHeadNormParams,
+      .roles = kHeadNormRoles,
+      .shapes = HeadNormRoles,
+      .spatial = &kNormHeadSpatial,
+  };
+  return def;
+}
+
+const ComponentDef& DenormBatch() {
+  static const ComponentDef def{
+      .kind = "denorm.batch",
+      .version = 1,
+      .params = kDenormBatchParams,
+      .roles = kDenormBatchRoles,
+      .shapes = DenormBatchRoles,
+      .spatial = &kDenormBatchSpatial,
+  };
+  return def;
 }
 
 const ComponentDef& UnpatchifySpatial() {
@@ -496,7 +889,7 @@ const ComponentDef& UnpatchifySpatial() {
       .kind = "unpatchify.spatial",
       .version = 1,
       .params = kUnpatchifyParams,
-      .shapes = UnpatchifyRoleShapes,
+      .shapes = UnpatchifyRoles,
       .spatial = &kUnpatchifySpatial,
   };
   return def;

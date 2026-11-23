@@ -2422,6 +2422,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - [ ] **IMG2 FLUX.2-klein-9B and ideogram-4-fp8** (`black-forest-labs/FLUX.2-klein-9B@92196c8e`
         (partial in the archive), `ideogram-ai/ideogram-4-fp8@ee79a723`) on the image routes:
         diffusers truth for quality, Qwen-Image's route for serving; after P7a.
+        *`IMG2-Flux` bring-up (2026-11-23):* declarative `flux2_klein` & `flux2_vae` mappings,
+        shared spatial components (`denorm.batch`, `norm.group`, `norm.head`, `unpatchify.spatial`,
+        4-axis RoPE in `attention.spatial`, `swiglu` in `glu.halves`, linear gate in `residual.gated`),
+        native import (`c7d8739e…`: `9256caf6…` / `f7b6c603…` / `ab5d6fac…`), and real-weight GB10
+        verification vs `diffusers 0.42.1` (`25.90 dB` PSNR, `6.002/255` MAE, `0.9970` cos,
+        `img2-flux-gpu8`; `/v1/images/generations` fixed-seed determinism and `400` refusal pass;
+        [report](experiments/m35-img2-flux/README.md)). Exclusive `--gpu` warm speed is `32.063s`
+        vs `6.660s` diffusers (`0.208×`, `img2-flux-speed1` / `img2-flux-speed2`); stays open for
+        `FLUX.2-klein-9B` speed parity (VAE `norm.group`/`conv_2d`, 4-axis RoPE/copies) and
+        `ideogram-4-fp8`.
       - [ ] **EMB EmbeddingGemma-2 and the embeddings route** (`google/embeddinggemma-2@914f7f89`): `[reopened 2026-11-23 under D-142: non-interleaved single block, HF-only comparator; needs interleaved ABBA rerun and faster serving comparator if applicable]`
         bidirectional encoder component, pooled output, `/v1/embeddings` against transformers
         (earlier fragments were removed in slice 0g); M10's pooled-output item then covers reranking only.

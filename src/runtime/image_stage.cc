@@ -53,7 +53,7 @@ std::expected<void, std::string> ValidateImageStageOutputs(
   const bool denoiser = role == spec::StageRole::kDenoiser;
   const auto expected =
       denoiser
-          ? components::SpatialShape{1, dimensions->rows, profile.vae.z_dim, images}
+          ? components::SpatialShape{1, dimensions->rows, profile.vae.PackedChannels(), images}
           : components::SpatialShape{geometry.width, geometry.height, profile.vae.out_channels, 1};
   const auto ports = denoiser ? 2U : images;
   std::uint32_t at = 0;

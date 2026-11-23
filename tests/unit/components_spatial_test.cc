@@ -2274,7 +2274,7 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
   // kv_streams, and EMB's bidirectional (off by default): attention.dense
   // declares more than a spec may give (spec::kMaxParams).
   ASSERT_LE(rotate.params.size(), spec::kMaxParams);
-  ASSERT_EQ(rotate.params.size(), definition->params.size() - 17);
+  ASSERT_EQ(rotate.params.size(), definition->params.size() - 19);
   for (const auto& given : rotate.params)
     EXPECT_TRUE(std::ranges::any_of(definition->params, [&](const auto& declared) {
       return declared.name == given.name;
@@ -2689,8 +2689,7 @@ TEST(SpatialComponentsTest, FullFlowPays563ComponentsAndRefusesDecodedReferenceB
   // slice P6b each projection budgets its 3-D slice (three nodes) and
   // norm.rms budgets its zero-centered scale (one node); since slice P7b
   // concat.spatial budgets its image-axis broadcast (one node).
-  EXPECT_EQ(primitive_count,
-            32U * 122U + 137U + 16U + 8U * 2U + 4U + 8U * 2U + 8U * 3U + 1U + 1U);
+  EXPECT_EQ(primitive_count, 32U * 122U + 137U + 16U + 8U * 2U + 4U + 8U * 2U + 8U * 3U + 1U + 1U);
   const auto metadata_nodes =
       owners.size() * (primitive_count + 1) + ports.size() + 2 * mapping->links.size();
   const auto metadata_bytes =
@@ -3142,6 +3141,174 @@ TEST(SpatialComponentsTest, TokenRowsEnterTheChannelLayoutBeforeTheFirstComponen
   // Token rows are F32 rows of one image only.
   const std::array images{SpatialOwner{0, {1, 2, kChannels, 2}}};
   EXPECT_FALSE(BuildSpatialStep(model, tables, images, budget.Payment(), {.token_rows = true}));
+}
+
+TEST(SpatialComponentsTest, Flux2SpatialAttention4DRoPESwiGLUAndLinearGateMatchReference) {
+  // 1. attention.spatial with 4-axis normal RoPE (I32 carry [pixels, 4, 1, 1]).
+  {
+    spec::Stage stage{.name = "attn4d", .role = spec::StageRole::kDenoiser, .artifact = 0};
+    stage.stream.width = 96;
+    stage.layers.push_back({.components = {{.kind = "attention.spatial",
+                                            .version = 1,
+                                            .params = {{"heads", std::int64_t{2}},
+                                                       {"kv_heads", std::int64_t{2}},
+                                                       {"rope_axis0", std::int64_t{4}},
+                                                       {"rope_axis1", std::int64_t{4}},
+                                                       {"rope_axis2", std::int64_t{4}},
+                                                       {"rope_axis3", std::int64_t{4}},
+                                                       {"rope_base", 2000.0}}}}});
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::array<std::span<const BoundTensor>, 1> tables{};
+    const std::array owners{SpatialOwner{0, {1, 4, 96, 1}}};
+    const std::array inputs{SpatialInput{0, 0, {4, 4, 1, 1}, format::Encoding::kI32}};
+    const std::array links{SpatialLink{.input = 0, .carry_port = 0}};
+    Budget budget;
+    auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(),
+                                  {.links = links, .inputs = inputs});
+    ASSERT_TRUE(graph) << Failed(graph).value_or("");
+    auto exec = ref::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec) << Failed(exec, &ref::ExecFailure::detail).value_or("");
+    std::vector<float> x(4 * 96);
+    for (std::size_t i = 0; i < x.size(); ++i)
+      x[i] = static_cast<float>(std::sin(0.17 * static_cast<double>(i)));
+    // Positions [pixels=4, axes=4] column-major: axis a, token t at a*4 + t.
+    const std::array<std::int64_t, 16> pos{0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0};
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], x));
+    ASSERT_TRUE(exec->BindInts(graph->graph().inputs()[1], pos));
+    ASSERT_TRUE(exec->Run());
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual);
+    auto instances = InstancesOf(model, 0);
+    ASSERT_TRUE(instances);
+    std::vector<double> x_d(x.begin(), x.end());
+    std::vector<double> pos_d(pos.begin(), pos.end());
+    SpatialRefIO oracle{.instance = instances->layers[0][0],
+                        .shape = {1, 4, 96, 1},
+                        .input = x_d,
+                        .carry = pos_d,
+                        .carry_shape = SpatialShape{4, 4, 1, 1}};
+    ASSERT_TRUE(RunSpatialReference(oracle));
+    ASSERT_EQ(actual->size(), oracle.output.size());
+    for (std::size_t i = 0; i < actual->size(); ++i)
+      EXPECT_NEAR((*actual)[i], oracle.output[i], 1e-4);
+  }
+  // 1b. Batched (images = 2) attention.spatial with 4-axis RoPE carry [pixels * images, 4, 1, 1].
+  {
+    spec::Stage stage{.name = "attn4d_batch", .role = spec::StageRole::kDenoiser, .artifact = 0};
+    stage.stream.width = 96;
+    stage.layers.push_back({.components = {{.kind = "attention.spatial",
+                                            .version = 1,
+                                            .params = {{"heads", std::int64_t{2}},
+                                                       {"rope_axis0", std::int64_t{4}},
+                                                       {"rope_axis1", std::int64_t{4}},
+                                                       {"rope_axis2", std::int64_t{4}},
+                                                       {"rope_axis3", std::int64_t{4}},
+                                                       {"rope_base", 2000.0}}}}});
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::array<std::span<const BoundTensor>, 1> tables{};
+    const std::array owners{SpatialOwner{0, {1, 4, 96, 2}}};
+    const std::array inputs{SpatialInput{0, 0, {8, 4, 1, 1}, format::Encoding::kI32}};
+    const std::array links{SpatialLink{.input = 0, .carry_port = 0}};
+    Budget budget;
+    auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(),
+                                  {.links = links, .inputs = inputs});
+    ASSERT_TRUE(graph) << Failed(graph).value_or("");
+    auto exec = ref::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec) << Failed(exec, &ref::ExecFailure::detail).value_or("");
+    std::vector<float> x(2 * 4 * 96);
+    for (std::size_t i = 0; i < x.size(); ++i)
+      x[i] = static_cast<float>(std::sin(0.13 * static_cast<double>(i) + 0.5));
+    // Distinct per-image 4-axis positions [pixels*images=8, axes=4] column-major.
+    const std::array<std::int64_t, 32> pos{// axis 0 (img 0: 4 tokens, img 1: 4 tokens)
+                                           0, 0, 0, 0, 0, 0, 0, 0,
+                                           // axis 1
+                                           0, 0, 1, 1, 0, 1, 2, 2,
+                                           // axis 2
+                                           0, 0, 0, 1, 0, 0, 1, 2,
+                                           // axis 3
+                                           0, 1, 0, 0, 0, 1, 2, 0};
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], x));
+    ASSERT_TRUE(exec->BindInts(graph->graph().inputs()[1], pos));
+    ASSERT_TRUE(exec->Run());
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual);
+    auto instances = InstancesOf(model, 0);
+    ASSERT_TRUE(instances);
+    std::vector<double> x_d(x.begin(), x.end());
+    std::vector<double> pos_d(pos.begin(), pos.end());
+    SpatialRefIO oracle{.instance = instances->layers[0][0],
+                        .shape = {1, 4, 96, 2},
+                        .input = x_d,
+                        .carry = pos_d,
+                        .carry_shape = SpatialShape{8, 4, 1, 1}};
+    ASSERT_TRUE(RunSpatialReference(oracle));
+    ASSERT_EQ(actual->size(), oracle.output.size());
+    for (std::size_t i = 0; i < actual->size(); ++i)
+      EXPECT_NEAR((*actual)[i], oracle.output[i], 1e-4);
+  }
+  // 2. glu.halves with swiglu (silu(first_half) * second_half).
+  {
+    spec::Stage stage{.name = "swiglu", .role = spec::StageRole::kDenoiser, .artifact = 0};
+    stage.stream.width = 8;
+    stage.layers.push_back({.components = {{.kind = "glu.halves",
+                                            .version = 1,
+                                            .params = {{"activation", std::string("swiglu")}}}}});
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::array<std::span<const BoundTensor>, 1> tables{};
+    const std::array owners{SpatialOwner{0, {1, 3, 8, 1}}};
+    Budget budget;
+    auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(), {});
+    ASSERT_TRUE(graph) << Failed(graph).value_or("");
+    auto exec = ref::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec);
+    std::vector<float> x(24);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i) * 0.25F - 2.5F;
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], x));
+    ASSERT_TRUE(exec->Run());
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual);
+    ASSERT_EQ(actual->size(), 12U);
+    for (std::size_t i = 0; i < 12; ++i) {
+      const double a = x[i];
+      const double b = x[i + 12];
+      const double expected = (a / (1.0 + std::exp(-a))) * b;
+      EXPECT_NEAR((*actual)[i], expected, 1e-5);
+    }
+  }
+  // 3. residual.gated with tanh=false (carry + gate * x).
+  {
+    spec::Stage stage{.name = "gate", .role = spec::StageRole::kDenoiser, .artifact = 0};
+    stage.stream.width = 4;
+    stage.layers.push_back(
+        {.components = {{.kind = "residual.gated",
+                         .version = 1,
+                         .params = {{"side", std::string("gate")}, {"tanh", false}}}}});
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::array<std::span<const BoundTensor>, 1> tables{};
+    const std::array owners{SpatialOwner{0, {1, 2, 4, 1}}};
+    const std::array inputs{SpatialInput{0, 0, {1, 2, 4, 1}}, SpatialInput{0, 1, {1, 2, 4, 1}}};
+    const std::array links{SpatialLink{.input = 0, .auxiliary_port = 0, .carry_port = 1}};
+    Budget budget;
+    auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(),
+                                  {.links = links, .inputs = inputs});
+    ASSERT_TRUE(graph) << Failed(graph).value_or("");
+    auto exec = ref::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec);
+    const std::array<float, 8> x{1, 2, 3, 4, -1, -2, -3, -4};
+    const std::array<float, 8> g{0.5F, -0.5F, 2.0F, 0.25F, 1.5F, 0.0F, -1.0F, 3.0F};
+    const std::array<float, 8> c{10, 20, 30, 40, 50, 60, 70, 80};
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], x));
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[1], g));
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[2], c));
+    ASSERT_TRUE(exec->Run());
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual);
+    for (std::size_t i = 0; i < 8; ++i) EXPECT_NEAR((*actual)[i], c[i] + g[i] * x[i], 1e-5);
+  }
 }
 
 }  // namespace

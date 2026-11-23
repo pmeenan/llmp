@@ -190,12 +190,12 @@ const SpatialOps kFold{FoldShape, FoldEmit, FoldReference, 6};
 
 // ----------------------------------------------------------------- glu.halves
 
-constexpr std::array<std::string_view, 1> kHalvesActivations{"sigmoid"};
+constexpr std::array<std::string_view, 2> kHalvesActivations{"sigmoid", "swiglu"};
 constexpr std::array kHalvesParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kHalvesActivations}};
 std::expected<SpatialShape, std::string> HalvesShape(const Instance& /*in*/, SpatialShape s,
                                                      std::optional<SpatialShape> auxiliary) {
-  if (auxiliary || !SpatialElements(s) || s.images != 1 || s.channels % 2 != 0)
+  if (auxiliary || !SpatialElements(s) || s.images == 0 || s.channels % 2 != 0)
     return std::unexpected("a halves GLU takes one value of an even channel count");
   s.channels /= 2;
   return s;
@@ -207,12 +207,15 @@ std::expected<SpatialValue, std::string> HalvesEmit(SpatialFragment& f) {
   auto& b = f.builder;
   const std::uint64_t plane = out->width * out->height;
   const std::uint64_t half = plane * out->channels;
+  const std::uint64_t full = half * 2;
   const auto x = b.Cont(f.input);
-  const auto shape = ir::ShapeOf({out->width, out->height, out->channels, 1});
-  const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, half * 4};
-  const auto value = b.Cont(b.View(x, shape, strides, 0));
-  const auto gate = b.Cont(b.View(x, shape, strides, half * 4));
-  return SpatialValue{b.Mul(value, b.Unary(gate, ir::UnaryFn::kSigmoid)), *out};
+  const auto shape = ir::ShapeOf({out->width, out->height, out->channels, out->images});
+  const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, full * 4};
+  const auto first = b.Cont(b.View(x, shape, strides, 0));
+  const auto second = b.Cont(b.View(x, shape, strides, half * 4));
+  if (f.instance.params.Name("activation") == "swiglu")
+    return SpatialValue{b.Mul(b.Unary(first, ir::UnaryFn::kSilu), second), *out};
+  return SpatialValue{b.Mul(first, b.Unary(second, ir::UnaryFn::kSigmoid)), *out};
 }
 std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
   auto out = HalvesShape(io.instance, io.shape, io.auxiliary_shape);
@@ -220,13 +223,23 @@ std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
   if (!out || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.auxiliary.empty() ||
       !io.carry.empty())
     return std::unexpected("a halves GLU reference's operands differ");
-  const std::size_t half = io.input.size() / 2;
-  io.output.resize(half);
-  for (std::size_t i = 0; i < half; ++i)
-    io.output[i] = io.input[i] / (1 + std::exp(-io.input[half + i]));
+  const auto half = static_cast<std::size_t>(out->width * out->height * out->channels);
+  const auto full = half * 2;
+  const bool swiglu = io.instance.params.Name("activation") == "swiglu";
+  io.output.resize(half * static_cast<std::size_t>(out->images));
+  for (std::uint64_t n = 0; n < out->images; ++n) {
+    const auto in_base = static_cast<std::size_t>(n) * full;
+    const auto out_base = static_cast<std::size_t>(n) * half;
+    for (std::size_t i = 0; i < half; ++i) {
+      const double a = io.input[in_base + i];
+      const double bb = io.input[in_base + half + i];
+      io.output[out_base + i] =
+          swiglu ? (a / (1.0 + std::exp(-a))) * bb : a / (1.0 + std::exp(-bb));
+    }
+  }
   return {};
 }
-// Cont, two (view, cont), sigmoid, mul.
+// Cont, two (view, cont), silu/sigmoid, mul.
 const SpatialOps kHalves{HalvesShape, HalvesEmit, HalvesReference, 8};
 
 // ------------------------------------------------------------- conv.depthwise

@@ -71,7 +71,7 @@ inline spec::ModelSpec QwenImageFamilyOf(const model::ImageProfile& p) {
           {"in_channels", std::int64_t{d.in_channels}},
           {"mlp_ratio", std::int64_t{d.width != 0 && d.mlp >= d.width ? d.mlp / d.width : 1}},
           {"out_channels", std::int64_t{d.out_channels}},
-          {"rope_axes", ints(d.rope_axes)},
+          {"rope_axes", ints(std::span<const std::uint32_t>(d.rope_axes.data(), d.rope_axis_count))},
           {"rope_theta", double{d.rope_theta}},
           {"timestep_dim", std::int64_t{d.timestep_dim}},
           {"timestep_divisor", double{d.timestep_divisor}},
