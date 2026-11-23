@@ -67,3 +67,27 @@ Matryoshka truncation (`dimensions` = `512`, `256`, `128`) and a mixed-`dimensio
 - Supports single string or array of strings (`input`), `encoding_format` `"float"` (default) and `"base64"` (little-endian IEEE 754 float32), and optional `dimensions` (Matryoshka truncation before L2 normalization).
 - Batches both multi-input requests and concurrent HTTP requests onto the shared `ModelRunner` wave via `EmbedBatch` / `EmbeddingBatchCapacity`.
 - Refuses non-embedding models on `/v1/embeddings` (`400 invalid_model_type`), refuses embedding models on chat routes (`400 model_not_supported`), and returns `404` for unknown models.
+
+## Speed Gate vs HF `transformers` (`spark-b`, 2026-11-23)
+
+- **Host & jobs (`spark-b`, GB10):**
+  - Build: `emb-sp-build3` (ticket 3528, `--shared`, `rc 0`, `llmp` + `llmp-runtime` at `9461a2347209`)
+  - Import: `emb-sp-import` (ticket 3538, `--shared`, `rc 0`, published `8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb` to `~/.local/share/llmp/artifacts/`)
+  - Exclusive speed gate: `emb-sp-gate3` (ticket 3550, `--gpu`, `rc 0`)
+- **Matched arms:**
+  - **llmpalooza:** `llmp-runtime` serving `/v1/embeddings` over loopback HTTP (`context = 2048`, `max_slots = 16`, `0.54 GB` resident weights, `3.11 GiB` activation workspace), 3 warmup + 5 timed requests per batch size.
+  - **HF `transformers` (`llmp-hf-reference:20261103`):** `AutoTokenizer` + `AutoModel` (`EmbeddingGemma2Model`, `torch.bfloat16` on CUDA) + masked mean pooling + L2 normalize (`eps = 1e-12`) + `.cpu()` with `torch.cuda.synchronize()`, 3 warmup + 5 timed calls per batch size on the same prompts.
+
+| Batch | Tokens | `llmp-runtime` median (min–max) ms | `llmp-runtime` seq/s (tok/s) | `transformers` median (min–max) ms | `transformers` seq/s (tok/s) | Speed ratio (`hf / llmp`) | D-085 (`>= 0.909x`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `B=1` | 35 | `4.432` (`4.408–4.860`) | `225.61` (`7,896.5`) | `11.860` (`11.851–12.092`) | `84.32` (`2,951.1`) | **`2.68x`** | PASS |
+| `B=8` | 253 | `11.820` (`11.468–12.956`) | `676.84` (`21,405.0`) | `14.887` (`14.507–17.527`) | `537.38` (`16,994.7`) | **`1.26x`** | PASS |
+| `B=16` | 393 | `20.078` (`19.673–20.284`) | `796.88` (`19,573.4`) | `18.099` (`16.681–22.633`) | `884.01` (`21,713.5`) | **`0.901x`** | **MISS** |
+| `B=32` | 812 | `41.242` (`40.959–46.966`) | `775.92` (`19,688.9`) | `25.512` (`24.533–25.984`) | `1,254.32` (`31,828.4`) | **`0.619x`** | **MISS** |
+
+**Outcome:** Held out of `src/runtime/approvals.cc` per rule 11 (`B=16` at `0.901x` and `B=32` at `0.619x` miss the D-085 `0.909x` floor).
+
+### Hotspot Diagnosis
+
+1. **16-slot wave cap (`B=32`):** `engine::kMaxRequestSlots = 16` (`src/engine/request_cohort.h:50`) caps `EmbeddingModel::batch_capacity()` at 16 segments per `ModelRunner::RunStep` wave (`src/runtime/engine_embedding.cc:157-172`). `B=32` (812 tokens, fitting well inside `context = 2048`) is therefore split into two sequential 16-sequence waves (`20.08 ms -> 41.24 ms`), whereas `transformers` processes all 32 sequences in one batched forward pass (`25.51 ms`). Because embedding models are stateless (no KV cache), packing `> 16` sequences into a single wave does not require 32 KV slots.
+2. **Per-wave scaling (`B=8 -> B=16`):** From `B=8` (253 tokens) to `B=16` (393 tokens, +140 tokens), `llmp-runtime` adds `+8.26 ms` (`59.0 us/tok`) while `transformers` adds `+3.21 ms` (`22.9 us/tok`). `llmp-runtime` logs `0 graphs` captured (prefill waves launch ungraphed) and `max_primitive_fallbacks: 384`, `max_available_fast_fallbacks: 384`, `max_missing_numerical_qualifications: 24`.
