@@ -451,6 +451,40 @@ constexpr std::array kGemma31TrellisMcgBpw300Sources{
                   "97af7f9a43d9c26b4ae9558b39c2d6ffed60b9869f2cf2b9a5282b05c6dac67c", 2068ULL},
 };
 
+// Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md;
+// nvidia/Gemma-4-31B-IT-NVFP4@4135a98a9b728a548947683219633b25682223ac, text-only mapping).
+constexpr std::array kGemma31Nvfp4Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413", 16934ULL},
+    SourceReceipt{"config.json",
+                  "aa03a6a490fb743b8186f09c60ec39a30fdbaf7c3a18dfef8e52a62c2beb9ae4", 9464ULL},
+    SourceReceipt{"generation_config.json",
+                  "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de", 208ULL},
+    SourceReceipt{"hf_quant_config.json",
+                  "7295b239347a50abc3888c4a8208b8644eb0bd3d92810117bdea1768e5f21129", 3748ULL},
+    SourceReceipt{"model-00001-of-00004.safetensors",
+                  "4d955de1f740f16dcf3e9206a42082102cbf2d1b0c42adf1fc39190e186e3ae8",
+                  9954637578ULL},
+    SourceReceipt{"model-00002-of-00004.safetensors",
+                  "f8418783fa27ab2a3a92baaebe6c65c762bfe236fe0f7ec1e3c05b5617a1e6e4",
+                  9977124474ULL},
+    SourceReceipt{"model-00003-of-00004.safetensors",
+                  "5cfe8ee0f73c48536a21680d87257e5d7d93fc6706a236dc6a909f86e0ec578a",
+                  9999145338ULL},
+    SourceReceipt{"model-00004-of-00004.safetensors",
+                  "4dbb1ed31e5954cd9722a4789087f797417de40fc66a90ed5b46bfecfb7d3091",
+                  2702570418ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "aff5569bed013db014afe23db3986434729bb33d9f817017cc0617cd479212b9", 174516ULL},
+    SourceReceipt{"processor_config.json",
+                  "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c", 1689ULL},
+    SourceReceipt{"tokenizer.json",
+                  "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+                  32169626ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "e467669cfe172dfb0c4e7de7bfbe7553c42bfa5de95acd71f423f58a434d80de", 2094ULL},
+};
+
 // Llama 4 Scout 17B-16E UD-Q4_K_XL (F7a, docs/experiments/m35-f7-llama4-scout;
 // unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f, two shards).
 constexpr std::array kLlama4ScoutUdQ4kxlSources{
@@ -1560,6 +1594,10 @@ constexpr std::array kGemma26Nvfp4Relayouts{
     ApprovedTransform{"split", 120,
                       "996cc07a100d35c70ca444c48724066817b9fe4beba547558d9262e1ac885a95"},
 };
+constexpr std::array kGemma31Nvfp4Relayouts{
+    ApprovedTransform{"split", 540,
+                      "eb6609739c5dcfc2ea1ede2ff40a7311ca9d153477f62b787c6cc368cb240a7a"},
+};
 // Its routed experts' input scales: the W4A4 grouped GEMM's policy rule.
 constexpr std::array<std::string_view, 1> kModelOptGates{"llmp.qwen4exp.expert_activation_scales"};
 // The drafter's: its nine norms folded, its one MoE's two tables relaid.
@@ -1599,6 +1637,9 @@ constexpr std::uint32_t kGemma426bNvfp4Owners = 4;
 // Gemma 4 31B EXL3's measured envelope (C4 decode, 8,192-token prefill; G4-31).
 constexpr std::uint32_t kGemma431TrellisContext = 8192;
 constexpr std::uint32_t kGemma431TrellisOwners = 4;
+// Gemma 4 31B NVFP4's measured envelope (C4 decode, 8,192-token prefill; G4-31B-NVFP4).
+constexpr std::uint32_t kGemma431bNvfp4Context = 8192;
+constexpr std::uint32_t kGemma431bNvfp4Owners = 4;
 // Qwen3.8-27B EXL3's measured envelope (C4 decode, 8,192-token prefill; F10a, REGATE-2).
 constexpr std::uint32_t kQwen38DenseTrellisContext = 8192;
 constexpr std::uint32_t kQwen38DenseTrellisOwners = 4;
@@ -1890,6 +1931,23 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners},
+    // Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md):
+    // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
+    // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
+    // speed against vLLM v0.33.0 passes every D-085 cell (8K prefill 0.931x, 8K decode 1.010x,
+    // C1/C2/C4 1.024x/0.979x/0.930x); envelope C4 at 8,192 context as measured.
+    Approval{.name = "gemma-4-31b-it-nvfp4",
+             .label = "Gemma31 NVFP4",
+             .architecture = "gemma4",
+             .container = "safetensors",
+             .sources = kGemma31Nvfp4Sources,
+             .relayouts = kGemma31Nvfp4Relayouts,
+             .tensors = 1192,
+             .inventory = "59d47ccd1243f05472bf6d98c763878e9ac45b93f5baa066c86d21742d2d7e75",
+             .spec = "c9e97caa32cd0b28fe254b5a092cd361c787ec9e4baa5a75316b5bcd2d02c373",
+             .tied_output = true,
+             .max_context = kGemma431bNvfp4Context,
+             .max_slots = kGemma431bNvfp4Owners},
     // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
