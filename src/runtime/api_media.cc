@@ -180,7 +180,7 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
     } else if (key == "seed") {
       if (v.is_integer()) {
         if (auto val = v.uint64()) {
-          request.seed = *val;
+          request.seed = val;
         }
       }
     } else if (key == "response_format") {
@@ -440,7 +440,7 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
     } else if (key == "seed") {
       if (v.is_integer()) {
         if (auto uval = v.uint64()) {
-          request.seed = *uval;
+          request.seed = uval;
         } else if (auto ival = v.int64(); ival && *ival == -1) {
           request.seed = std::nullopt;
         }
@@ -862,7 +862,7 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
       if (!val) {
         return Bad("seed must be a non-negative integer", "seed");
       }
-      request.seed = *val;
+      request.seed = val;
     } else if (key == "temperature" || key == "top_p" || key == "repetition_penalty") {
       if (v.is_null()) continue;
       auto val = v.float64();
@@ -1521,7 +1521,7 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
     } else if (key == "seed") {
       if (v.is_integer()) {
         if (auto val = v.uint64()) {
-          request.seed = *val;
+          request.seed = val;
         }
       }
     } else {

@@ -13,6 +13,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/json.h"
@@ -35,7 +36,7 @@ std::string EncodeBase64Float32(std::span<const float> values) {
   std::string out;
   out.reserve(((nbytes + 2) / 3) * 4);
   const auto byte_at = [&](std::size_t idx) -> std::uint8_t {
-    const std::uint32_t bits = std::bit_cast<std::uint32_t>(values[idx / 4]);
+    const auto bits = std::bit_cast<std::uint32_t>(values[idx / 4]);
     return static_cast<std::uint8_t>((bits >> ((idx % 4) * 8U)) & 0xFFU);
   };
   for (std::size_t i = 0; i < nbytes; i += 3) {
@@ -131,19 +132,19 @@ std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view bo
     } else if (key == "encoding_format") {
       if (v.is_null()) continue;
       if (!v.is_string()) {
-        return Bad("encoding_format must be \"float\" or \"base64\"", "encoding_format");
+        return Bad(R"(encoding_format must be "float" or "base64")", "encoding_format");
       }
       if (v.string() == "float") {
         request.encoding_format = EmbeddingFormat::kFloat;
       } else if (v.string() == "base64") {
         request.encoding_format = EmbeddingFormat::kBase64;
       } else {
-        return Bad("encoding_format must be \"float\" or \"base64\"", "encoding_format");
+        return Bad(R"(encoding_format must be "float" or "base64")", "encoding_format");
       }
     } else if (key == "dimensions") {
       if (v.is_null()) continue;
       const auto n = v.int64();
-      if (!n || *n < 1 || *n > std::numeric_limits<std::uint32_t>::max()) {
+      if (!n || *n < 1 || std::cmp_greater(*n, std::numeric_limits<std::uint32_t>::max())) {
         return Bad("dimensions must be a positive integer", "dimensions");
       }
       request.dimensions = static_cast<std::uint32_t>(*n);
@@ -178,10 +179,10 @@ std::string EmbeddingJson(std::string_view model, const EmbeddingRequest& reques
                           const EmbeddingResult& result) {
   std::string out;
   out.reserve(128 + (result.embeddings.size() * 256));
-  out += "{\"object\":\"list\",\"data\":[";
+  out += R"({"object":"list","data":[)";
   for (std::size_t i = 0; i < result.embeddings.size(); ++i) {
     if (i > 0) out += ',';
-    out += "{\"object\":\"embedding\",\"index\":";
+    out += R"({"object":"embedding","index":)";
     out += std::to_string(i);
     out += ",\"embedding\":";
     if (request.encoding_format == EmbeddingFormat::kBase64) {
@@ -199,7 +200,7 @@ std::string EmbeddingJson(std::string_view model, const EmbeddingRequest& reques
   }
   out += "],\"model\":";
   out += Quoted(model);
-  out += ",\"usage\":{\"prompt_tokens\":";
+  out += R"(,"usage":{"prompt_tokens":)";
   out += std::to_string(result.prompt_tokens);
   out += ",\"total_tokens\":";
   out += std::to_string(result.prompt_tokens);

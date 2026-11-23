@@ -216,9 +216,10 @@ Status EngineSpeech::Setup() {
     std::uint32_t enc_dim = 0;
     if (auto doc = base::json::Parse(token_config_); doc && doc->root().is_object()) {
       if (const auto spk = doc->root().find("speaker_encoder_config"); spk && spk->is_object()) {
-        if (const auto d = spk->find("enc_dim"); d && d->int64() && *d->int64() > 0 &&
-                                                 *d->int64() <= 65536) {
-          enc_dim = static_cast<std::uint32_t>(*d->int64());
+        if (const auto d = spk->find("enc_dim")) {
+          if (const auto v = d->int64(); v && *v > 0 && *v <= 65536) {
+            enc_dim = static_cast<std::uint32_t>(*v);
+          }
         }
       }
     }
@@ -261,6 +262,7 @@ std::expected<std::vector<float>, std::string> EngineSpeech::RunTextEncoder(
   if (!breeze_ || stages().typed.size() < 3)
     return std::unexpected("the speech pipeline has no text encoder stage");
   if (token_ids.empty()) return std::unexpected("text encoder requires at least one token");
+  const std::size_t width = breeze_->hidden_size;
   const auto t = static_cast<std::uint32_t>(token_ids.size());
   const PipelineOwner owner{
       .rows = t,
@@ -274,7 +276,6 @@ std::expected<std::vector<float>, std::string> EngineSpeech::RunTextEncoder(
   // Output is WHCN [T, 1, hidden_size, 1] (channel-major: val[pos + T * c]);
   // transpose to row-major [T, hidden_size] for PromptMedia injection.
   const auto& vals = out->front().values;
-  const std::size_t width = breeze_->hidden_size;
   if (vals.size() != std::size_t{t} * width)
     return std::unexpected(std::format("text encoder output size {} does not match {} x {}",
                                        vals.size(), t, width));
@@ -372,9 +373,14 @@ Status EngineSpeech::SetupBreeze() {
     return refuse("the breeze talker head does not match audio_vocab_size + 1");
 
   // Parse Breeze generation_config.json (depth_decoder_* keys).
-  bool do_sample = true, dd_sample = true;
-  float temperature = 0.9F, top_p = 1.0F, dd_temperature = 0.9F, dd_top_p = 1.0F;
-  std::uint32_t top_k = 50, dd_top_k = 50;
+  bool do_sample = true;
+  bool dd_sample = true;
+  float temperature = 0.9F;
+  float top_p = 1.0F;
+  float dd_temperature = 0.9F;
+  float dd_top_p = 1.0F;
+  std::uint32_t top_k = 50;
+  std::uint32_t dd_top_k = 50;
   float repetition_penalty = 1.1F;
   std::uint32_t max_new_tokens = 750;
   if (!token_generation_.empty()) {
@@ -975,8 +981,11 @@ Status EngineSpeech::SetupWhisper() {
     i32("no_timestamps_token_id", ctrl.no_timestamps_token_id);
     i32("prev_sot_token_id", ctrl.prev_sot_token_id);
     if (const auto tasks = root.find("task_to_id"); tasks && tasks->is_object()) {
-      if (const auto tr = tasks->find("transcribe"); tr && tr->int64() && *tr->int64() >= 0)
-        ctrl.transcribe_token_id = static_cast<std::int32_t>(*tr->int64());
+      if (const auto tr = tasks->find("transcribe")) {
+        if (const auto v = tr->int64(); v && *v >= 0) {
+          ctrl.transcribe_token_id = static_cast<std::int32_t>(*v);
+        }
+      }
     }
     if (const auto langs = root.find("lang_to_id"); langs && langs->is_object()) {
       for (std::size_t i = 0; i < langs->size(); ++i) {
@@ -1079,7 +1088,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
     const auto err =
         Refusal(std::format("model '{}' does not serve audio transcription: {}", name(), why_not_),
                 "model", "invalid_model_type");
-    for (std::size_t r = 0; r < requests.size(); ++r) out.push_back(std::unexpected(err));
+    for (std::size_t r = 0; r < requests.size(); ++r) out.emplace_back(std::unexpected(err));
     return out;
   }
   const auto& ctrl = *whisper_;
@@ -1095,10 +1104,10 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
 
   struct RequestState {
     bool active = false;
-    std::vector<float> resampled{};
-    MemoryCharge charge{};
-    std::optional<std::int32_t> forced_lang{};
-    std::vector<std::int32_t> prompt_tokens{};
+    std::vector<float> resampled;
+    MemoryCharge charge;
+    std::optional<std::int32_t> forced_lang;
+    std::vector<std::int32_t> prompt_tokens;
     float temperature = 0.0F;
     std::uint64_t seed = 0;
     std::size_t remaining_windows = 0;
@@ -1128,7 +1137,10 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
     std::string normalized_lang;
     if (req.language && !req.language->empty()) {
       std::string key = Lower(*req.language);
-      if (!key.starts_with("<|")) key = "<|" + key + "|>";
+      if (!key.starts_with("<|")) {
+        key.insert(0, "<|");
+        key += "|>";
+      }
       const auto it = ctrl.lang_to_id.find(key);
       if (it == ctrl.lang_to_id.end()) {
         out[r] = std::unexpected(
@@ -1286,10 +1298,10 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       //   5: self_mask F32 [max_tgt, 1, 1, 1] (uploaded each step)
       //   6: self_kv F32 [head_dim, total_self_pos, 2*dec_heads, 1] (zeroed step 0, D2D writeback)
       std::array<std::vector<std::byte>, 7> port_bytes{};
-      std::optional<std::int32_t> forced_lang{};
+      std::optional<std::int32_t> forced_lang;
       bool needs_lang_detect = false;
-      std::vector<std::int32_t> pending_prefix{};
-      std::vector<std::int32_t> generated{};
+      std::vector<std::int32_t> pending_prefix;
+      std::vector<std::int32_t> generated;
       std::int32_t next_token = 0;
       std::uint32_t pos = 0;
       bool done = false;
@@ -1329,10 +1341,13 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       cw.port_bytes[6].assign(static_cast<std::size_t>(self_kv_bytes_per_win), std::byte{0});
       cw.forced_lang = reqs[r].forced_lang;
       chunk.push_back(std::move(cw));
-      if (reqs[r].remaining_windows > 0 && --reqs[r].remaining_windows == 0) {
-        reqs[r].resampled.clear();
-        reqs[r].resampled.shrink_to_fit();
-        reqs[r].charge = {};
+      if (reqs[r].remaining_windows > 0) {
+        --reqs[r].remaining_windows;
+        if (reqs[r].remaining_windows == 0) {
+          reqs[r].resampled.clear();
+          reqs[r].resampled.shrink_to_fit();
+          reqs[r].charge = {};
+        }
       }
     }
     if (chunk.empty()) continue;
@@ -1431,7 +1446,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       std::memcpy(cw.port_bytes[4].data(), layer_pos_buf.data(),
                   layer_pos_buf.size() * sizeof(std::int32_t));
       std::fill_n(mask_buf.begin(), cur_pos + 1, 0.0F);
-      std::fill(mask_buf.begin() + static_cast<std::ptrdiff_t>(cur_pos + 1), mask_buf.end(),
+      std::fill(mask_buf.begin() + static_cast<std::ptrdiff_t>(cur_pos) + 1, mask_buf.end(),
                 -std::numeric_limits<float>::infinity());
       std::memcpy(cw.port_bytes[5].data(), mask_buf.data(), mask_buf.size() * sizeof(float));
     };
@@ -1680,7 +1695,7 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
         break;
       }
       const auto& chunk = item.kokoro_chunks[ci];
-      const std::uint32_t t_len = static_cast<std::uint32_t>(chunk.input_ids.size());
+      const auto t_len = static_cast<std::uint32_t>(chunk.input_ids.size());
       if (t_len < 3 || chunk.phoneme_count == 0 ||
           chunk.phoneme_count > chat::kKokoroVoiceRows) {
         item_error = make_err(400, "invalid Kokoro phoneme chunk length", "invalid_request_error");
@@ -1689,7 +1704,8 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
 
       const std::size_t row_off =
           static_cast<std::size_t>(chunk.phoneme_count - 1) * chat::kKokoroStyleDim;
-      std::array<float, 128> s_dec{}, s_style{};
+      std::array<float, 128> s_dec{};
+      std::array<float, 128> s_style{};
       std::copy_n(pack->data() + row_off, 128, s_dec.begin());
       std::copy_n(pack->data() + row_off + 128, 128, s_style.begin());
 
@@ -1731,7 +1747,7 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
       for (std::uint32_t t = 0; t < t_len; ++t) {
         double dur = 0.0;
         for (std::uint32_t k = 0; k < 50; ++k) {
-          const double logit =
+          const auto logit =
               static_cast<double>(pred_out[(std::size_t{1152 + k} * t_len) + t]);
           dur += 1.0 / (1.0 + std::exp(-logit));
         }

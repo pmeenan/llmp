@@ -775,9 +775,9 @@ class EngineSpeech final : public EnginePipeline {
     std::uint32_t decoder_layers = 4;
     std::uint32_t decoder_heads = 20;
     std::uint32_t vocab_size = 51866;
-    std::map<std::string, std::int32_t, std::less<>> lang_to_id{};
-    std::vector<std::int32_t> suppress_tokens{};
-    std::vector<std::int32_t> begin_suppress_tokens{};
+    std::map<std::string, std::int32_t, std::less<>> lang_to_id;
+    std::vector<std::int32_t> suppress_tokens;
+    std::vector<std::int32_t> begin_suppress_tokens;
   };
   struct BreezeControls {
     std::uint32_t groups = 16;
@@ -789,7 +789,7 @@ class EngineSpeech final : public EnginePipeline {
     std::int32_t eoi_token_index = 256000;
     std::string ins_bos = "<ins_bos>";
     std::string ins_eos = "<ins_eos>";
-    std::vector<std::string> speakers{};  // lowercase ("s0".."s9")
+    std::vector<std::string> speakers;  // lowercase ("s0".."s9")
   };
   Status SetupBreeze();
   Status SetupWhisper();

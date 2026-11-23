@@ -134,8 +134,8 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
   }
   const std::uint32_t max_wave_rows = std::max<std::uint32_t>(max_input_tokens(), 1U);
   for (std::size_t i = 0; i < sequences.size(); ++i) {
-    if (per_sequence_dimensions[i] &&
-        (*per_sequence_dimensions[i] == 0 || *per_sequence_dimensions[i] > dim)) {
+    if (const auto req_dim = per_sequence_dimensions[i];
+        req_dim && (*req_dim == 0 || *req_dim > dim)) {
       return std::unexpected(EmbeddingError(400,
                                             std::format("dimensions must be between 1 and {}", dim),
                                             "invalid_dimensions", "dimensions"));
@@ -177,12 +177,17 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
       engine::PagedNode* node = nullptr;
       std::uint32_t stream = 0;
       bool opened = false;
+      RequestGuard(engine::PagedNode* n, std::uint32_t s) : node(n), stream(s) {}
+      RequestGuard(const RequestGuard&) = delete;
+      RequestGuard& operator=(const RequestGuard&) = delete;
+      RequestGuard(RequestGuard&&) = delete;
+      RequestGuard& operator=(RequestGuard&&) = delete;
       ~RequestGuard() {
         if (opened && node != nullptr && node->InRequest(stream)) {
           std::ignore = node->EndRequest(stream);
         }
       }
-    } guard{node, stream, false};
+    } guard{node, stream};
 
     const std::array<std::uint32_t, 1> active_slots{0U};
     if (auto selected = runner().slots().SelectSlots(active_slots); !selected) {
