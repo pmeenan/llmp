@@ -582,13 +582,14 @@ TEST(SpatialComponentsTest, ExpandedSpatialFragmentsFitTheirBuildSpatialStepNode
             {SpatialLink{.input = 0, .auxiliary_port = 0}});
   ASSERT_TRUE(modulation) << Failed(modulation).value_or("");
   const auto projection_nodes = MaxSpatialNodes(*Find("projection.spatial", 1));
-  EXPECT_EQ(projection_nodes, 14);
+  EXPECT_EQ(projection_nodes, 17);
   ASSERT_EQ(projection->graph().nodes().size(), 13U);
-  // The budget's two transposed-weight nodes (P3a) and its input and output
-  // clamps (P4's clipped linears) are unused here.
+  // The budget's two transposed-weight nodes (P3a), its input and output
+  // clamps (P4's clipped linears), and its three 3-D slice nodes (P6b) are
+  // unused here.
   EXPECT_EQ(
       projection->graph().nodes().size(),
-      projection_nodes - 4 + projection->graph().inputs().size() + projection->weights().size());
+      projection_nodes - 7 + projection->graph().inputs().size() + projection->weights().size());
   EXPECT_EQ(MaxSpatialNodes(*Find("norm.channel", 1)), 18);
   EXPECT_EQ(MaxSpatialNodes(*Find("modulate.scale", 1)), 11);
 }
@@ -2684,14 +2685,17 @@ TEST(SpatialComponentsTest, FullFlowPays563ComponentsAndRefusesDecodedReferenceB
   // low-precision bias-conversion node; since slice P3a each also budgets
   // its transposed weight read (two nodes); since slice P3a-3 the one
   // norm.rms budgets its per-head path (four more nodes); since slice P4
-  // each projection budgets its input and output clamps (two nodes).
-  EXPECT_EQ(primitive_count, 32U * 122U + 137U + 16U + 8U * 2U + 4U + 8U * 2U);
+  // each projection budgets its input and output clamps (two nodes); since
+  // slice P6b each projection budgets its 3-D slice (three nodes) and
+  // norm.rms budgets its zero-centered scale (one node).
+  EXPECT_EQ(primitive_count,
+            32U * 122U + 137U + 16U + 8U * 2U + 4U + 8U * 2U + 8U * 3U + 1U);
   const auto metadata_nodes =
       owners.size() * (primitive_count + 1) + ports.size() + 2 * mapping->links.size();
   const auto metadata_bytes =
       4096ULL * (2 * metadata_nodes + source.size() + 4 * mapping->links.size() + 16 +
                  owners.size() * mapping->exports.size() + 2 * ports.size());
-  EXPECT_EQ(metadata_bytes, 41824256U);                // P4: the projections' clamps above
+  EXPECT_EQ(metadata_bytes, 42029056U);                // P6b: 3-D slice + norm.rms scale above
   EXPECT_GT(graph->metadata_bytes(), metadata_bytes);  // normalized schema parameters are extra
   RecordProperty("full_flow_primitive_ceiling", std::to_string(primitive_count));
   RecordProperty("full_flow_metadata_bytes", std::to_string(graph->metadata_bytes()));

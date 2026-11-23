@@ -8077,6 +8077,8 @@ TEST_F(ServerTest, EmbeddingsRouteServesFloatBase64DimensionsBatchesAndRefusesWr
   }
   backend_.embed_calls.store(0);
   backend_.embedding_capacity.store(4);
+  backend_.embed_entered.store(false);
+  backend_.release_embed.store(false);
   backend_.hold_embed.store(true);
   const std::array<std::string, 4> bodies = {
       R"({"model":"emb-gemma2","input":"concurrent","dimensions":2})",
