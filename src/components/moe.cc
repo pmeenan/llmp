@@ -810,6 +810,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (!hashed.valid()) return std::unexpected("a hash router without its side input");
   }
   const ir::TensorId in = d.pre ? norm(x, kNorm) : x;
+  // In parallel placement, emit the dense branch's pre-norm right beside the
+  // router's norm on the same stream x so lowering can fuse both norms with
+  // the preceding post-attention residual add in one pass.
+  const ir::TensorId dense_in =
+      (d.parallel && d.hidden > 0 && !d.relu2) ? norm(x, kNorm) : ir::TensorId{};
   // The router fusion is anchored before the shared expert. Materialize its
   // immutable gate parameter here so that the replacement never reads a
   // later Convert, including for source-native F16/BF16 gate rows.
@@ -827,8 +832,6 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) ? w(kRouterBias)
                                                                      : ir::TensorId{},
       hashed);
-  const ir::TensorId routed_in = d.parallel ? norm(x, kRoutedNorm) : in;
-  const ir::TensorId expert_in = d.latent_dim > 0 ? b.MatMul(w(kLatentIn), routed_in) : routed_in;
   ir::TensorId expert_gate;
   if (d.stacked) {
     expert_gate = w(kGateUpExperts);
@@ -844,6 +847,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   } else if (d.down_scale) {
     expert_scale = w(kDownScale);
   }
+  const ir::TensorId routed_in = d.parallel ? norm(x, kRoutedNorm) : in;
+  const ir::TensorId expert_in = d.latent_dim > 0 ? b.MatMul(w(kLatentIn), routed_in) : routed_in;
   const ir::TensorId reduced_raw = moe::EmitExperts(
       b, expert_in, routed, expert_gate, expert_up, w(kDownExperts), expert_scale,
       {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
@@ -910,8 +915,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       dense = norm(defs::Linear(b, w(kDown), b.Mul(b.Mul(r, r), u), d.width), kDensePostNorm);
     }
   } else {
-    dense = norm(moe::EmitGlu(b, norm(x, kNorm), w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit,
-                              d.hidden),
+    dense = norm(moe::EmitGlu(b, dense_in.valid() ? dense_in : norm(x, kNorm), w(kGate), w(kUp),
+                              w(kDown), d.kind, d.shared_limit, d.hidden),
                  kDensePostNorm);
   }
   ir::TensorId shared = dense;
@@ -1213,6 +1218,10 @@ const ComponentDef& FfnMoe() {
   // (docs/experiments/m35-g5-tf32); the evidence names the roles and shapes.
   static constexpr std::array<std::string_view, 1> kTf32ProductRoles{"router"};
   static constexpr std::array<std::string_view, 3> kI16ProductRoles{"gate", "up", "down"};
+  static constexpr std::array<std::string_view, 2> kBf16GluRoles{"gate", "up"};
+  static constexpr std::array kBf16ResultEncodings{format::Encoding::kF32, format::Encoding::kF16,
+                                                   format::Encoding::kBF16,
+                                                   format::Encoding::kNvfp4};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -1254,6 +1263,11 @@ const ComponentDef& FfnMoe() {
                     .anchors = numerics::kExpertAnchors,
                     .roles = kNumericalReduceRoles,
                     .encodings = numerics::kAffineEncoding},
+      NumericalSite{.semantic = "product.bf16_input_and_result",
+                    .change = ir::NumericalChange::kBf16ProductInputAndResult,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kBf16GluRoles,
+                    .encodings = kBf16ResultEncodings},
   };
   static const ComponentDef def{
       .kind = "ffn.moe",

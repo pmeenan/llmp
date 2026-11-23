@@ -11338,4 +11338,343 @@ TEST_F(GgmlExtOpsTest, FlashAttnFa2SoftcapMatchesFp64) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, FlashAttnFa2SplitD512MatchesFp64) {
+  constexpr std::size_t d = 512;
+  constexpr std::size_t hq = 8;
+  constexpr std::size_t hkv = 2;
+  constexpr std::size_t rows = 130;
+  constexpr std::size_t cells = 256;
+  constexpr float scale = 1.0f / 22.627417f;  // 1 / sqrt(512)
+
+  std::vector<float> q_host(d * rows * hq);
+  std::vector<ggml_fp16_t> k_host(d * cells * hkv);
+  std::vector<ggml_fp16_t> v_host(d * cells * hkv);
+  for (std::size_t i = 0; i < q_host.size(); ++i)
+    q_host[i] = static_cast<float>((i * 17) % 23 - 11) * 0.08f;
+  for (std::size_t i = 0; i < k_host.size(); ++i)
+    k_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 13) % 19 - 9) * 0.08f);
+  for (std::size_t i = 0; i < v_host.size(); ++i)
+    v_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 11) % 17 - 8) * 0.10f);
+
+  const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+  const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+  std::vector<ggml_fp16_t> mask_host(cells * rows, neg_inf);
+  for (std::size_t r = 0; r < rows; ++r) {
+    for (std::size_t col = 0; col <= r + 64 && col < cells; ++col) {
+      mask_host[r * cells + col] = zero;
+    }
+  }
+
+  auto* q_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, rows, hq, 1), q_host);
+  auto* k_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), k_host);
+  auto* v_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), v_host);
+  auto* m_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, rows, 1, 1), mask_host);
+  auto* out = Place(ggml_flash_attn_ext(c(), q_dev, k_dev, v_dev, m_dev, scale, 0.0f, 0.0f));
+  ggml_prec_set_acc(out, GGML_PREC_F32);
+  ASSERT_TRUE(kg::CheckFlashAttnFa2(out).has_value());
+  ASSERT_TRUE(kg::FlashAttnFa2(launch(), out).has_value());
+  const auto got = Download<float>(out);
+
+  for (const std::size_t row : {std::size_t{0}, std::size_t{63}, std::size_t{64}, rows - 1}) {
+    for (const std::size_t head : {std::size_t{0}, std::size_t{3}, hq - 1}) {
+      const std::size_t kv_head = head / (hq / hkv);
+      std::vector<double> scores(cells, -std::numeric_limits<double>::infinity());
+      double mx = -std::numeric_limits<double>::infinity();
+      for (std::size_t col = 0; col < cells; ++col) {
+        const double mval = ggml_fp16_to_fp32(mask_host[row * cells + col]);
+        if (!std::isfinite(mval)) continue;
+        double dot = 0.0;
+        for (std::size_t i = 0; i < d; ++i) {
+          dot += static_cast<double>(q_host[(head * rows + row) * d + i]) *
+                 static_cast<double>(ggml_fp16_to_fp32(k_host[(kv_head * cells + col) * d + i]));
+        }
+        const double s = dot * static_cast<double>(scale) + mval;
+        scores[col] = s;
+        mx = std::max(mx, s);
+      }
+      double sum = 0.0;
+      for (double& s : scores) {
+        s = std::isfinite(s) ? std::exp(s - mx) : 0.0;
+        sum += s;
+      }
+      double max_err = 0.0;
+      for (std::size_t i = 0; i < d; ++i) {
+        double acc = 0.0;
+        for (std::size_t col = 0; col < cells; ++col) {
+          acc += (scores[col] / sum) * ggml_fp16_to_fp32(v_host[(kv_head * cells + col) * d + i]);
+        }
+        const float gv = got[(row * hq + head) * d + i];
+        max_err = std::max(max_err, std::abs(static_cast<double>(gv) - acc));
+      }
+      EXPECT_LT(max_err, 5e-3) << "row=" << row << " head=" << head;
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, ConcatRowsAndConcatBf16MatchReference) {
+  constexpr std::int64_t width = 256;
+  constexpr std::array<std::int64_t, 4> seg_rows{16, 24, 12, 20};
+  std::vector<std::vector<float>> seg_host(4);
+  std::vector<ggml_tensor*> segs(4);
+  std::vector<float> expected;
+  for (std::size_t s = 0; s < 4; ++s) {
+    seg_host[s].resize(static_cast<std::size_t>(width * seg_rows[s]));
+    for (std::size_t i = 0; i < seg_host[s].size(); ++i) {
+      seg_host[s][i] = static_cast<float>((i * 7 + s * 31) % 29 - 14) * 0.25f;
+    }
+    expected.insert(expected.end(), seg_host[s].begin(), seg_host[s].end());
+    segs[s] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, seg_rows[s]), seg_host[s]);
+  }
+  auto* c0 = Place(ggml_concat(c(), segs[0], segs[1], 1));
+  auto* c1 = Place(ggml_concat(c(), c0, segs[2], 1));
+  auto* c2 = Place(ggml_concat(c(), c1, segs[3], 1));
+  auto* bf16 = Place(kg::ToBf16(c(), c2));
+
+  const std::array<ggml_tensor*, 3> f32_nodes{c0, c1, c2};
+  ASSERT_TRUE(kg::RunConcatRows(launch(), f32_nodes, false).has_value());
+  const auto got_f32 = Download<float>(c2);
+  ASSERT_EQ(got_f32.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_FLOAT_EQ(got_f32[i], expected[i]) << "f32 i=" << i;
+  }
+
+  const std::array<ggml_tensor*, 4> bf16_nodes{c0, c1, c2, bf16};
+  ASSERT_TRUE(kg::RunConcatRows(launch(), bf16_nodes, true).has_value());
+  const auto got_bf16 = Download<ggml_bf16_t>(bf16);
+  ASSERT_EQ(got_bf16.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(got_bf16[i].bits, ggml_fp32_to_bf16(expected[i]).bits) << "bf16 i=" << i;
+  }
+}
+
+TEST_F(GgmlExtOpsTest, NormAddNormBf16MatchesSeparateOps) {
+  constexpr std::size_t width = 2816;
+  constexpr std::size_t rows = 16;
+  constexpr float eps = 1e-6f;
+  std::vector<float> x1_h(width * rows), res_h(width * rows), w1_h(width), w2_h(width);
+  for (std::size_t i = 0; i < x1_h.size(); ++i) {
+    x1_h[i] = static_cast<float>(static_cast<int>((i * 19) % 37) - 18) * 0.125f;
+    res_h[i] = static_cast<float>(static_cast<int>((i * 11) % 31) - 15) * 0.1f;
+  }
+  for (std::size_t i = 0; i < w1_h.size(); ++i) {
+    w1_h[i] = 0.5f + static_cast<float>((i * 7) % 17) * 0.05f;
+    w2_h[i] = 0.4f + static_cast<float>((i * 13) % 19) * 0.05f;
+  }
+  auto* x1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(width),
+                                      static_cast<std::int64_t>(rows)),
+                   x1_h);
+  auto* res = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(width),
+                                       static_cast<std::int64_t>(rows)),
+                    res_h);
+  auto* w1 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(width)), w1_h);
+  auto* w2 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(width)), w2_h);
+
+  auto* norm1 = Place(ggml_rms_norm(c(), x1, eps));
+  auto* mul1 = Place(ggml_mul(c(), norm1, w1));
+  auto* add1 = Place(ggml_add(c(), res, mul1));
+  auto* norm2 = Place(ggml_rms_norm(c(), add1, eps));
+  auto* mul2 = Place(ggml_mul(c(), norm2, w2));
+  auto* bf16 = Place(kg::ToBf16(c(), mul2));
+  ASSERT_TRUE(kg::RunNormAddNormBf16(launch(), norm1, mul1, add1, norm2, mul2, bf16).has_value());
+  const auto got_h = Download<float>(add1);
+  const auto got_b = Download<ggml_bf16_t>(bf16);
+
+  for (std::size_t r = 0; r < rows; ++r) {
+    double s1 = 0.0;
+    for (std::size_t j = 0; j < width; ++j) {
+      const double v = x1_h[r * width + j];
+      s1 += v * v;
+    }
+    const double sc1 = 1.0 / std::sqrt(s1 / static_cast<double>(width) + eps);
+    std::vector<double> h_ref(width);
+    double s2 = 0.0;
+    for (std::size_t j = 0; j < width; ++j) {
+      h_ref[j] = res_h[r * width + j] + sc1 * x1_h[r * width + j] * w1_h[j];
+      EXPECT_NEAR(got_h[r * width + j], static_cast<float>(h_ref[j]), 1e-5f);
+      s2 += h_ref[j] * h_ref[j];
+    }
+    const double sc2 = 1.0 / std::sqrt(s2 / static_cast<double>(width) + eps);
+    for (std::size_t j = 0; j < width; ++j) {
+      const float want = static_cast<float>(sc2 * h_ref[j] * w2_h[j]);
+      EXPECT_NEAR(ggml_bf16_to_fp32(got_b[r * width + j]), want, 2e-2f);
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, ParallelPostNormMatchesReference) {
+  constexpr std::size_t width = 2816;
+  constexpr std::size_t rows = 8;
+  constexpr float eps = 1e-6f;
+  constexpr float layer_sc = 0.75f;
+  std::vector<float> dn_h(width * rows), rt_h(width * rows), res_h(width * rows);
+  std::vector<float> wdn_h(width), wrt_h(width), wp_h(width), wnx_h(width), sc_h(1, layer_sc);
+  for (std::size_t i = 0; i < dn_h.size(); ++i) {
+    dn_h[i] = static_cast<float>(static_cast<int>((i * 17) % 31) - 15) * 0.1f;
+    rt_h[i] = static_cast<float>(static_cast<int>((i * 13) % 29) - 14) * 0.1f;
+    res_h[i] = static_cast<float>(static_cast<int>((i * 7) % 23) - 11) * 0.1f;
+  }
+  for (std::size_t i = 0; i < width; ++i) {
+    wdn_h[i] = 0.5f + static_cast<float>((i * 5) % 13) * 0.04f;
+    wrt_h[i] = 0.6f + static_cast<float>((i * 9) % 17) * 0.04f;
+    wp_h[i] = 0.7f + static_cast<float>((i * 11) % 19) * 0.03f;
+    wnx_h[i] = 0.4f + static_cast<float>((i * 3) % 11) * 0.05f;
+  }
+  const auto w_i = static_cast<std::int64_t>(width);
+  const auto r_i = static_cast<std::int64_t>(rows);
+  auto* x_dn = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, w_i, r_i), dn_h);
+  auto* x_rt = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, w_i, r_i), rt_h);
+  auto* res = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, w_i, r_i), res_h);
+  auto* w_dn = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, w_i), wdn_h);
+  auto* w_rt = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, w_i), wrt_h);
+  auto* w_p = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, w_i), wp_h);
+  auto* w_nx = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, w_i), wnx_h);
+  auto* sc = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 1), sc_h);
+
+  auto* dn_norm = Place(ggml_rms_norm(c(), x_dn, eps));
+  auto* dn_mul = Place(ggml_mul(c(), dn_norm, w_dn));
+  auto* rt_norm = Place(ggml_rms_norm(c(), x_rt, eps));
+  auto* rt_mul = Place(ggml_mul(c(), rt_norm, w_rt));
+  auto* rt_add = Place(ggml_add(c(), dn_mul, rt_mul));
+  auto* p_norm = Place(ggml_rms_norm(c(), rt_add, eps));
+  auto* p_mul = Place(ggml_mul(c(), p_norm, w_p));
+  auto* p_add = Place(ggml_add(c(), res, p_mul));
+  auto* sc_mul = Place(ggml_mul(c(), p_add, sc));
+  auto* nx_norm = Place(ggml_rms_norm(c(), sc_mul, eps));
+  auto* nx_mul = Place(ggml_mul(c(), nx_norm, w_nx));
+  auto* nx_bf16 = Place(kg::ToBf16(c(), nx_mul));
+
+  const std::array<ggml_tensor*, 12> nodes{dn_norm, dn_mul, rt_norm, rt_mul, rt_add, p_norm,
+                                           p_mul,   p_add,  sc_mul,  nx_norm, nx_mul, nx_bf16};
+  ASSERT_TRUE(kg::RunParallelPostNorm(launch(), nodes).has_value());
+  const auto got_h = Download<float>(sc_mul);
+  const auto got_b = Download<ggml_bf16_t>(nx_bf16);
+
+  const auto rms_scale = [&](const std::vector<double>& v) {
+    double s = 0.0;
+    for (double x : v) s += x * x;
+    return 1.0 / std::sqrt(s / static_cast<double>(width) + eps);
+  };
+  for (std::size_t r = 0; r < rows; ++r) {
+    std::vector<double> vd(width), vr(width), vs(width), vh(width);
+    for (std::size_t j = 0; j < width; ++j) {
+      vd[j] = dn_h[r * width + j];
+      vr[j] = rt_h[r * width + j];
+    }
+    const double sd = rms_scale(vd);
+    const double sr = rms_scale(vr);
+    for (std::size_t j = 0; j < width; ++j) vs[j] = sd * vd[j] * wdn_h[j] + sr * vr[j] * wrt_h[j];
+    const double sp = rms_scale(vs);
+    for (std::size_t j = 0; j < width; ++j) {
+      vh[j] = (res_h[r * width + j] + sp * vs[j] * wp_h[j]) * layer_sc;
+      EXPECT_NEAR(got_h[r * width + j], static_cast<float>(vh[j]), 1e-5f);
+    }
+    const double sn = rms_scale(vh);
+    for (std::size_t j = 0; j < width; ++j) {
+      EXPECT_NEAR(ggml_bf16_to_fp32(got_b[r * width + j]), static_cast<float>(sn * vh[j] * wnx_h[j]),
+                  2e-2f);
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, NormAddDualNormBf16MatchesReference) {
+  constexpr std::size_t width = 2816;
+  constexpr std::size_t rows = 8;
+  constexpr float eps = 1e-6f;
+  const float factor = 1.0f / std::sqrt(static_cast<float>(width));
+  std::vector<float> x1_h(width * rows), res_h(width * rows);
+  std::vector<float> w1_h(width), wd_h(width), wr_h(width);
+  for (std::size_t i = 0; i < x1_h.size(); ++i) {
+    x1_h[i] = static_cast<float>(static_cast<int>((i * 19) % 37) - 18) * 0.1f;
+    res_h[i] = static_cast<float>(static_cast<int>((i * 11) % 29) - 14) * 0.1f;
+  }
+  for (std::size_t i = 0; i < width; ++i) {
+    w1_h[i] = 0.5f + static_cast<float>((i * 7) % 13) * 0.05f;
+    wd_h[i] = 0.6f + static_cast<float>((i * 5) % 17) * 0.04f;
+    wr_h[i] = 0.4f + static_cast<float>((i * 3) % 11) * 0.06f;
+  }
+  const auto w_i = static_cast<std::int64_t>(width);
+  const auto r_i = static_cast<std::int64_t>(rows);
+  auto* x1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, w_i, r_i), x1_h);
+  auto* res = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, w_i, r_i), res_h);
+  auto* w1 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, w_i), w1_h);
+  auto* wd = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, w_i), wd_h);
+  auto* wr = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, w_i), wr_h);
+
+  auto* n1 = Place(ggml_rms_norm(c(), x1, eps));
+  auto* m1 = Place(ggml_mul(c(), n1, w1));
+  auto* a1 = Place(ggml_add(c(), res, m1));
+  auto* dn = Place(ggml_rms_norm(c(), a1, eps));
+  auto* dm = Place(ggml_mul(c(), dn, wd));
+  auto* db = Place(kg::ToBf16(c(), dm));
+  auto* rn = Place(ggml_rms_norm(c(), a1, eps));
+  auto* rs = Place(ggml_scale(c(), rn, factor));
+  auto* rm = Place(ggml_mul(c(), rs, wr));
+  auto* rb = Place(kg::ToBf16(c(), rm));
+
+  const std::array<ggml_tensor*, 10> nodes{n1, m1, a1, dn, dm, db, rn, rs, rm, rb};
+  ASSERT_TRUE(kg::RunNormAddDualNormBf16(launch(), nodes).has_value());
+  const auto got_h = Download<float>(a1);
+  const auto got_d = Download<ggml_bf16_t>(db);
+  const auto got_r = Download<ggml_bf16_t>(rb);
+
+  for (std::size_t r = 0; r < rows; ++r) {
+    double s1 = 0.0;
+    for (std::size_t j = 0; j < width; ++j) s1 += static_cast<double>(x1_h[r * width + j]) * x1_h[r * width + j];
+    const double sc1 = 1.0 / std::sqrt(s1 / static_cast<double>(width) + eps);
+    std::vector<double> h_ref(width);
+    double s2 = 0.0;
+    for (std::size_t j = 0; j < width; ++j) {
+      h_ref[j] = res_h[r * width + j] + sc1 * x1_h[r * width + j] * w1_h[j];
+      EXPECT_NEAR(got_h[r * width + j], static_cast<float>(h_ref[j]), 1e-5f);
+      s2 += h_ref[j] * h_ref[j];
+    }
+    const double sc2 = 1.0 / std::sqrt(s2 / static_cast<double>(width) + eps);
+    for (std::size_t j = 0; j < width; ++j) {
+      EXPECT_NEAR(ggml_bf16_to_fp32(got_d[r * width + j]), static_cast<float>(sc2 * h_ref[j] * wd_h[j]), 2e-2f);
+      EXPECT_NEAR(ggml_bf16_to_fp32(got_r[r * width + j]), static_cast<float>(sc2 * h_ref[j] * factor * wr_h[j]), 2e-2f);
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, RmsNormMulRopeScaledMatchesUnfused) {
+  constexpr std::int64_t d = 512;
+  constexpr std::int64_t heads = 4;
+  constexpr std::int64_t tokens = 6;
+  constexpr float eps = 1e-6f;
+  std::vector<float> x_h(static_cast<std::size_t>(d * heads * tokens));
+  std::vector<float> w_h(static_cast<std::size_t>(d));
+  for (std::size_t i = 0; i < x_h.size(); ++i)
+    x_h[i] = static_cast<float>(static_cast<int>((i * 13) % 31) - 15) * 0.1f;
+  for (std::size_t i = 0; i < w_h.size(); ++i)
+    w_h[i] = 0.5f + static_cast<float>((i * 7) % 13) * 0.04f;
+  const std::vector<std::int32_t> pos_h{0, 1, 7, 128, 1024, 4095};
+
+  auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, tokens), x_h);
+  auto* w = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), w_h);
+  auto* pos = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, tokens), pos_h);
+
+  auto* n_ref = Place(ggml_rms_norm(c(), x, eps));
+  auto* m_ref = Place(ggml_mul(c(), n_ref, w));
+  auto* r_ref = Place(ggml_rope_ext(c(), m_ref, pos, nullptr, static_cast<int>(d),
+                                    GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+  r_ref->op_params[11] = 128 + 1;  // proportional rotation of 128 dims
+
+  Launched(kg::RmsNorm(launch(), n_ref), "rms_norm ref");
+  Launched(kg::Mul(launch(), m_ref), "mul ref");
+  Launched(kg::Rope(launch(), r_ref), "rope ref");
+
+  auto* n_fus = Place(ggml_rms_norm(c(), x, eps));
+  auto* m_fus = Place(ggml_mul(c(), n_fus, w));
+  auto* r_fus = Place(ggml_rope_ext(c(), m_fus, pos, nullptr, static_cast<int>(d),
+                                    GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+  r_fus->op_params[11] = 128 + 1;
+
+  ASSERT_TRUE(kg::RmsNormMulRopeScaled(launch(), n_fus, m_fus, r_fus).has_value());
+  const auto want = Download<float>(r_ref);
+  const auto got = Download<float>(r_fus);
+  ASSERT_EQ(got.size(), want.size());
+  std::vector<double> want_d(want.begin(), want.end());
+  ExpectNmse(got, want_d, kDefaultNmse, "rms_norm_mul_rope_scaled");
+}
+
 }  // namespace

@@ -24,6 +24,12 @@ void LaunchPlannedMulMatCublas(ggml_backend_cuda_context& context, const CublasM
 bool TryPinnedBf16Gemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
                        std::size_t ws_bytes, int m, int n, int k, const void* weights,
                        const void* x, void* out, bool bf16_out);
+// Packed BF16 weights [k, m] times packed BF16 activations [k, n] into packed
+// [m, n] (BF16 or F32) via cuBLASLt heuristic (preferring sm_121 TMA kernels
+// over sm_80 fallbacks on GB10 for prefill shapes). False launches nothing.
+bool TryHeuristicBf16Gemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                          std::size_t ws_bytes, int m, int n, int k, const void* weights,
+                          const void* x, void* out, bool bf16_out);
 // The GB10's pinned shapes (kGb10LtPins): `columns` activation rows,
 // `outputs` weight rows, `inputs` the shared dimension.
 struct PinnedBf16Shape {

@@ -331,6 +331,11 @@ void LaunchUnroundedYarnRope(cudaStream_t stream, const ggml_tensor* rope, ggml_
   LaunchScaledRope(stream, rope, set_rows);
 }
 
+void LaunchScaledNormRopeExact(cudaStream_t stream, const ggml_tensor* norm, const ggml_tensor* mul,
+                               ggml_tensor* rope) {
+  LaunchScaledNormRope(stream, norm, mul, rope);
+}
+
 std::expected<void, KernelFailure> RopeSetRows(LaunchContext& launch, ggml_tensor* rope,
                                                ggml_tensor* set_rows) {
   if (auto checked = CheckRopeSetRows(rope, set_rows); !checked) {

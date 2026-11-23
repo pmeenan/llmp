@@ -1115,6 +1115,8 @@ std::expected<void, KernelFailure> SwiGluOai(LaunchContext& launch, ggml_tensor*
 // ops.cu's (compiled without -use_fast_math): the unrounded-YaRN rotation
 // every rope node and rope-store share.
 void LaunchUnroundedYarnRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor* set_rows);
+void LaunchScaledNormRopeExact(cudaStream_t stream, const ggml_tensor* norm, const ggml_tensor* mul,
+                               ggml_tensor* rope);
 
 std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* node) {
   auto checked = CheckRopeExt(node);
@@ -1133,6 +1135,15 @@ std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* n
   return RunChecked(
       launch, node, checked,
       checked && node->op == GGML_OP_ROPE_BACK ? &ggml_cuda_op_rope_back : &ggml_cuda_op_rope);
+}
+
+std::expected<void, KernelFailure> RmsNormMulRopeScaled(LaunchContext& launch, ggml_tensor* norm,
+                                                        ggml_tensor* mul, ggml_tensor* rope) {
+  if (auto checked = CheckRmsNormMulRopeScaled(norm, mul, rope); !checked) return checked;
+  return launch.Run(base::Bytes(0), [norm, mul, rope](ggml_backend_cuda_context& context) {
+    LaunchScaledNormRopeExact(context.stream(), norm, mul, rope);
+    CUDA_CHECK(cudaGetLastError());
+  });
 }
 
 std::expected<void, KernelFailure> GetRowsExt(LaunchContext& launch, ggml_tensor* node) {

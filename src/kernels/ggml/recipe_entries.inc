@@ -135,6 +135,60 @@ LLMP_GGML_RECIPE(kRmsNormScaleMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kCo
                    return RunRmsNormScaleMulBf16(launch, n[0], n[1], n[2], n[3]);
                  }))
 
+LLMP_GGML_RECIPE(kConcatRowsName, llmp::ir::Primitive(llmp::ir::Op::kConcat),
+                 "ConcatRowsKernel<false>: multi-way contiguous dim-1 F32 concat in one "
+                 "vectorized pass; paired by lowering only",
+                 0, ([](ConstNodes n) { return CheckConcatRows(n, false); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunConcatRows(launch, n, false); }))
+
+LLMP_GGML_RECIPE(kConcatBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "ConcatRowsKernel<true>: multi-way contiguous dim-1 F32 concat directly into "
+                 "RN BF16 when F32 concat intermediates are dead; paired by lowering only",
+                 0, ([](ConstNodes n) { return CheckConcatRows(n, true); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunConcatRows(launch, n, true); }))
+
+LLMP_GGML_RECIPE(kNormAddNormBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "NormAddNormBf16Kernel: ggml.rms_norm_mul_add.fused + ggml.rms_norm_mul.fused + "
+                 "llmp.bf16 in one launch, keeping residual sum in registers; paired by lowering",
+                 6,
+                 ([](ConstNodes n) {
+                   return CheckNormAddNormBf16(n[0], n[1], n[2], n[3], n[4], n[5]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunNormAddNormBf16(launch, n[0], n[1], n[2], n[3], n[4], n[5]);
+                 }))
+
+LLMP_GGML_RECIPE(kNormAddNormScaleBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "NormAddNormScaleBf16Kernel: ggml.rms_norm_mul_add.fused + ggml.rms_norm + "
+                 "ggml.scale + ggml.mul + llmp.bf16 in one launch; paired by lowering",
+                 7,
+                 ([](ConstNodes n) {
+                   return CheckNormAddNormScaleBf16(n[0], n[1], n[2], n[3], n[4], n[5], n[6]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunNormAddNormScaleBf16(launch, n[0], n[1], n[2], n[3], n[4], n[5], n[6]);
+                 }))
+
+LLMP_GGML_RECIPE(kParallelPostNormName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "ParallelPostNormVecKernel: parallel dense+routed post-norms, residual add, "
+                 "optional scalar mul and next-layer pre-norm+bf16 in one pass; paired by lowering",
+                 0, ([](ConstNodes n) { return CheckParallelPostNorm(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunParallelPostNorm(launch, n); }))
+
+LLMP_GGML_RECIPE(kNormAddDualNormBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "NormAddDualNormBf16VecKernel: post-norm residual add + pre-norm bf16 + "
+                 "scaled-norm bf16 on the same residual sum in one pass; paired by lowering",
+                 10, ([](ConstNodes n) { return CheckNormAddDualNormBf16(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunNormAddDualNormBf16(launch, n); }))
+
+LLMP_GGML_RECIPE(kRmsNormMulMoeQuantizeName, llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+                 "QuantizeRowsNorm: ggml.rms_norm_mul.fused + llmp.moe.quantize in one launch "
+                 "via shared memory when normed F32 rows are dead; paired by lowering",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulMoeQuantize(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulMoeQuantize(launch, n[0], n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE(kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "F16CopyKernel: RN F32-to-F16 copy shared by F16-weight cuBLAS products "
                  "(experimental)",
@@ -1409,6 +1463,14 @@ LLMP_GGML_RECIPE(kKvDecodeF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "block, no scratch",
                  1, ([](ConstNodes n) { return CheckKvDecodeF16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return KvDecodeF16(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kRmsNormMulRopeScaledName, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),
+                 "ScaledNormRopeKernel: F32 RMS norm times 1-D weight fused with scaled/proportional "
+                 "RoPE in one shared-memory pass per head row",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulRopeScaled(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RmsNormMulRopeScaled(launch, n[0], n[1], n[2]);
+                 }))
 
 LLMP_GGML_RECIPE("llmp.select", llmp::ir::Primitive(llmp::ir::Op::kSelect),
                  "I32 nonzero predicate; literal byte copy from chosen dense scalar branch; "

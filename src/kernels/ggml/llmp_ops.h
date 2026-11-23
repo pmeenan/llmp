@@ -803,6 +803,85 @@ std::expected<void, KernelFailure> RunRmsNormScaleMulBf16(LaunchContext& launch,
                                                           ggml_tensor* bf16);
 inline constexpr std::string_view kRmsNormScaleMulBf16Name = "llmp.rms_norm_scale_mul_bf16";
 
+// G4-NV-26B-PF2: multi-way contiguous dim-1 F32 concat (+ optional dead-F32
+// llmp.bf16) in one vectorized pass, avoiding quadratic binary concat copies
+// across sliding-window attention segments.
+bool ConcatRowsPairs(std::span<const ggml_tensor* const> nodes, bool bf16);
+std::expected<void, KernelFailure> CheckConcatRows(std::span<const ggml_tensor* const> nodes,
+                                                   bool bf16);
+std::expected<void, KernelFailure> RunConcatRows(LaunchContext& launch,
+                                                 std::span<ggml_tensor* const> nodes, bool bf16);
+inline constexpr std::string_view kConcatRowsName = "llmp.concat_rows";
+inline constexpr std::string_view kConcatBf16Name = "llmp.concat_bf16";
+
+// G4-NV-26B-PF2: fuse post-norm residual add (ggml.rms_norm_mul_add.fused) with
+// the following pre-norm + BF16 conversion (ggml.rms_norm_mul.fused + llmp.bf16,
+// dead F32 mul) so the residual sum is normed in registers without re-reading it.
+bool NormAddNormBf16Pairs(const ggml_tensor* norm1, const ggml_tensor* mul1,
+                          const ggml_tensor* add1, const ggml_tensor* norm2,
+                          const ggml_tensor* mul2, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckNormAddNormBf16(const ggml_tensor* norm1,
+                                                        const ggml_tensor* mul1,
+                                                        const ggml_tensor* add1,
+                                                        const ggml_tensor* norm2,
+                                                        const ggml_tensor* mul2,
+                                                        const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggml_tensor* norm1,
+                                                      ggml_tensor* mul1, ggml_tensor* add1,
+                                                      ggml_tensor* norm2, ggml_tensor* mul2,
+                                                      ggml_tensor* bf16);
+inline constexpr std::string_view kNormAddNormBf16Name = "llmp.norm_add_norm_bf16";
+
+// G4-NV-26B-PF2: fuse post-norm residual add (ggml.rms_norm_mul_add.fused) with
+// the following router norm+scale+mul+bf16 (ggml.rms_norm + ggml.scale + ggml.mul +
+// llmp.bf16) so the residual sum is normed in registers without re-reading it.
+bool NormAddNormScaleBf16Pairs(const ggml_tensor* norm1, const ggml_tensor* mul1,
+                               const ggml_tensor* add1, const ggml_tensor* norm2,
+                               const ggml_tensor* scale2, const ggml_tensor* mul2,
+                               const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckNormAddNormScaleBf16(
+    const ggml_tensor* norm1, const ggml_tensor* mul1, const ggml_tensor* add1,
+    const ggml_tensor* norm2, const ggml_tensor* scale2, const ggml_tensor* mul2,
+    const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunNormAddNormScaleBf16(LaunchContext& launch,
+                                                           ggml_tensor* norm1, ggml_tensor* mul1,
+                                                           ggml_tensor* add1, ggml_tensor* norm2,
+                                                           ggml_tensor* scale2, ggml_tensor* mul2,
+                                                           ggml_tensor* bf16);
+inline constexpr std::string_view kNormAddNormScaleBf16Name = "llmp.norm_add_norm_scale_bf16";
+
+// G4-NV-26B-PF2: fuse parallel-branch post-norms + residual add (+ optional
+// scalar mul + optional next-layer pre-norm+bf16) into one register-resident pass.
+// Nodes: [dn_norm, dn_mul, rt_norm, rt_mul, rt_add, p_norm, p_mul, p_add] (8),
+// + [sc_mul] (9), + [nx_norm, nx_mul, nx_bf16] (12).
+bool ParallelPostNormPairs(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckParallelPostNorm(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunParallelPostNorm(LaunchContext& launch,
+                                                       std::span<ggml_tensor* const> nodes);
+inline constexpr std::string_view kParallelPostNormName = "llmp.parallel_post_norm";
+
+// G4-NV-26B-PF2: fuse post-norm residual add with both the following pre-norm+bf16
+// (dense branch) and scaled-norm+bf16 (router) on the same residual sum in one pass.
+// Nodes (10): [norm1, mul1, add1, d_norm, d_mul, d_bf16, r_norm, r_scale, r_mul, r_bf16].
+bool NormAddDualNormBf16Pairs(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckNormAddDualNormBf16(
+    std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunNormAddDualNormBf16(LaunchContext& launch,
+                                                          std::span<ggml_tensor* const> nodes);
+inline constexpr std::string_view kNormAddDualNormBf16Name = "llmp.norm_add_dual_norm_bf16";
+
+// G4-NV-26B-PF2: fuse pre-MoE ggml.rms_norm_mul.fused into llmp.moe.quantize so
+// the normed F32 rows are quantized to NVFP4 in shared memory without a DRAM round-trip.
+bool RmsNormMulMoeQuantizePairs(const ggml_tensor* norm, const ggml_tensor* mul,
+                                const ggml_tensor* quantize);
+std::expected<void, KernelFailure> CheckRmsNormMulMoeQuantize(const ggml_tensor* norm,
+                                                              const ggml_tensor* mul,
+                                                              const ggml_tensor* quantize);
+std::expected<void, KernelFailure> RunRmsNormMulMoeQuantize(LaunchContext& launch,
+                                                            ggml_tensor* norm, ggml_tensor* mul,
+                                                            ggml_tensor* quantize);
+inline constexpr std::string_view kRmsNormMulMoeQuantizeName = "llmp.rms_norm_mul_moe_quantize";
+
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state);
 std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node);

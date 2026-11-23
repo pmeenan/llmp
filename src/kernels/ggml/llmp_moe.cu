@@ -1042,6 +1042,97 @@ std::expected<void, KernelFailure> RunMoeQuantize(LaunchContext& launch, ggml_te
   });
 }
 
+__global__ void __launch_bounds__(128)
+    QuantizeRowsNorm(const float* __restrict__ x, const float* __restrict__ weight,
+                     std::int64_t x_row, float eps, Route r, Quantized out) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+  extern __shared__ float s_row[];
+  __shared__ float warp_tmp[4];
+  const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int n4 = out.k >> 2;
+  const auto* x4 = reinterpret_cast<const float4*>(x + (static_cast<std::int64_t>(t) * x_row));
+  const auto* w4 = reinterpret_cast<const float4*>(weight);
+  auto* s4 = reinterpret_cast<float4*>(s_row);
+
+  float sum = 0.0f;
+  for (int i = tid; i < n4; i += 128) {
+    const float4 v = x4[i];
+    sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+  if (lane == 0) warp_tmp[warp] = sum;
+  __syncthreads();
+  const float total = warp_tmp[0] + warp_tmp[1] + warp_tmp[2] + warp_tmp[3];
+  __syncthreads();
+  const float norm_scale = rsqrtf((total / static_cast<float>(out.k)) + eps);
+
+  float amax = 0.0f;
+  for (int i = tid; i < n4; i += 128) {
+    const float4 xv = x4[i];
+    const float4 wv = w4[i];
+    const float4 y = make_float4(norm_scale * xv.x * wv.x, norm_scale * xv.y * wv.y,
+                                 norm_scale * xv.z * wv.z, norm_scale * xv.w * wv.w);
+    s4[i] = y;
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  if (lane == 0) warp_tmp[warp] = amax;
+  __syncthreads();
+  const float bmax = fmaxf(fmaxf(warp_tmp[0], warp_tmp[1]), fmaxf(warp_tmp[2], warp_tmp[3]));
+  const float row_scale = bmax / (6.0f * 448.0f);
+  const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  for (int j = tid; j < r.used; j += 128) {
+    const int p = r.position[(t * r.used) + j];
+    if (p >= 0) out.row_scales[p] = row_scale;
+  }
+  for (int b = tid; b < out.k / kSub; b += 128) {
+    float vals[kSub];
+#pragma unroll
+    for (int i = 0; i < kSub; i += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(s_row + (b * kSub) + i);
+      vals[i] = v.x;
+      vals[i + 1] = v.y;
+      vals[i + 2] = v.z;
+      vals[i + 3] = v.w;
+    }
+    uint2 codes;
+    const std::uint8_t scale = QuantizeBlock(vals, inv, codes);
+    for (int j = 0; j < r.used; ++j) {
+      const int p = r.position[(t * r.used) + j];
+      if (p >= 0) PutBlock(out, r, p, r.expert[p], b, codes, scale);
+    }
+  }
+#endif
+}
+
+std::expected<void, KernelFailure> RunRmsNormMulMoeQuantize(LaunchContext& launch,
+                                                            ggml_tensor* norm, ggml_tensor* mul,
+                                                            ggml_tensor* quantize) {
+  if (auto checked = CheckRmsNormMulMoeQuantize(norm, mul, quantize); !checked) return checked;
+  return launch.Run(base::Bytes(0), [norm, mul, quantize](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = norm->src[0];
+    const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    float eps = 0.0f;
+    std::memcpy(&eps, norm->op_params, sizeof(float));
+    const Route r = RouteOf(quantize->src[1]);
+    const moe::QuantLayout q{
+        .k = static_cast<std::uint64_t>(LlmpOpInt(quantize, 3)),
+        .slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens),
+        .experts = static_cast<std::uint64_t>(r.experts)};
+    const Quantized out = QuantizedOf(quantize->data, q);
+    (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
+    QuantizeRowsNorm<<<static_cast<unsigned>(r.tokens), 128, q.k * sizeof(float),
+                       context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<const float*>(w->data),
+        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), eps, r, out);
+  });
+}
+
 std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& launch,
                                                         const ggml_tensor* node) {
   if (auto checked = CheckMoeGemm(node); !checked) {

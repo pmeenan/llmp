@@ -8,7 +8,7 @@ Slice G4-NV-26B staged, imported, and gated `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe
 
 | Format | Import | Greedy smoke | Quality (5,115 turn rows) | Speed vs vLLM v0.33.0 | Status |
 | --- | --- | --- | --- | --- | --- |
-| ModelOpt NVFP4 | **ok** (`de8e5b24…`) | **pass** ("The capital of France is Paris.") | **PASS** (n512, n8, n1 all inside truth-spread bounds; closer to BF16 truth than vLLM) | **8K decode 1.099x, C1 decode 1.115x**; 8K prefill **0.276x**, C2 **0.841x**, C4 **0.772x** | quality-qualified; **8K prefill and C2/C4 fail D-085** |
+| ModelOpt NVFP4 | **ok** (`de8e5b24…`) | **pass** ("The capital of France is Paris.") | **PASS** (n512, n8, n1 all inside truth-spread bounds; closer to BF16 truth than vLLM; 4-slot contamination PASS) | **PF2 (`g4nv26-pf2-spd6`, `spark`):** 8K prefill **7,574 tok/s (0.912x)**, 8K decode **36.8**, C1 **38.0**, C2 **62.4**, C4 **103.4** | **PASS** (all D-085 & Q-gate cells) |
 
 ## 1. Staging, build, and import
 
@@ -59,4 +59,32 @@ vLLM v0.33.0: `--max-model-len 16384 --gpu-memory-utilization 0.6 --max-num-seqs
 | C4 decode (1K prompt, 128 tok) | 84.50 / 84.69 (84.60) | 109.65 / 109.56 (109.60) | **0.772x** (-22.8%) | **FAIL** |
 
 Peak `MemAvailable` drop: native `37.6–38.4 GiB` (8K C1) / `44.2 GiB` (1K C1/C2/C4); vLLM `77.8–78.6 GiB`.
-Note on greedy consistency in `batch`: native `C1` `greedy_ok=true`; native `C2`/`C4` `greedy_ok=false` with `near_tie=false` (C2 req 0: `parts_at=91`, `solo_margin=1.4365`, `first_delta=0.00210`; C4 req 0: `parts_at=91`, `solo_margin=1.4365`, `first_delta=0.00210`; C4 req 2: `parts_at=16`, `solo_margin=0.8342`, `first_delta=0.00065`; reqs 1 and 3 matched solo); vLLM `C1`/`C2`/`C4` all `greedy_ok=false` (`first_delta=0.066–4.90` nats). A dedicated 4-slot cross-request contamination check remains open alongside the 8K prefill and C2/C4 speed follow-up.
+Note on greedy consistency in `batch`: native `C1` `greedy_ok=true`; native `C2`/`C4` `greedy_ok=false` with `near_tie=false` (C2 req 0: `parts_at=91`, `solo_margin=1.4365`, `first_delta=0.00210`; C4 req 0: `parts_at=91`, `solo_margin=1.4365`, `first_delta=0.00210`; C4 req 2: `parts_at=16`, `solo_margin=0.8342`, `first_delta=0.00065`; reqs 1 and 3 matched solo); vLLM `C1`/`C2`/`C4` all `greedy_ok=false` (`first_delta=0.066–4.90` nats).
+
+## 4. Prefill & concurrency follow-up (G4-NV-26B-PF2, 2026-11-22, `spark`)
+
+Slice G4-NV-26B-PF2 closed the remaining 8K prefill gap on `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00` (artifact `de8e5b24c4e01cc9b8a1c6bc1e9ac443bbeaf66791ce123d5e93762654a19a52`, NVIDIA GB10 `sm_121`, 48 SMs) via generic shared-kernel optimizations: D=512 Warp-Split-D FA2 prefill (`ForwardSplitD`), GB10 cuBLASLt heuristic for BF16 GEMMs, `ffn.moe` shared dense GLU `gate`/`up` BF16-in/BF16-out (`product.bf16_input_and_result`, `rows_per_owner = 4096`, `owners = 4`), and fused elementwise/norm/quantize/RoPE passes (`llmp.concat_bf16`, `llmp.norm_add_dual_norm_bf16`, `llmp.parallel_post_norm`, `llmp.rms_norm_mul_moe_quantize`, `llmp.rms_norm_mul_rope_scaled`).
+
+### Speed (`g4nv26-pf2-spd6`, `--gpu` exclusive, 2 arms, `spark`)
+
+| Cell | Arm A (`pf2w6-a`) | Arm B (`pf2w6-b`) | Median | vLLM ref | Ratio | D-085 (`>= 0.909x`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8K prefill (tok/s) | 7,566.4 / 7,596.3 | 7,542.1 / 7,581.7 | **7,574.0** (`1,081.6 ms`) | 8,303.4 | **0.912x** | **PASS** |
+| 8K decode (tok/s) | 36.69 / 36.82 | 36.86 / 36.70 | **36.76** | 28.66 | **1.283x** | **PASS** |
+| C1 decode (tok/s) | 37.99 | 37.94 | **37.96** | 29.02 | **1.308x** | **PASS** |
+| C2 decode (tok/s) | 62.56 | 62.30 | **62.43** | 63.35 | **0.985x** | **PASS** |
+| C4 decode (tok/s) | 103.28 | 103.48 | **103.38** | 109.60 | **0.943x** | **PASS** |
+
+Peak `MemAvailable` drop: `19.97–20.56 GiB` (8K C1), `25.77–25.91 GiB` (C4 batch).
+
+### Quality & 4-slot contamination (`g4nv26-pf2-qual`, `--gpu-functional --mem 48G`, `spark`)
+
+Evaluated with `ffn.moe` shared dense GLU `gate`/`up` BF16-in/BF16-out (`format::Encoding::kBF16`) enabled against the pre-registered bounds ([bounds-nvfp4-truthspread-turn-text.json](bounds-nvfp4-truthspread-turn-text.json)):
+
+| Native chunk (sha256) | vs BF16 `sdpa` truth (`43.7915` PPL) | vs `vllm-b2560` | vs `vllm-b3072` | vs `vllm-b4096` | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| `n512` (`16db80b9…`) | **0.2817 / 205 / +0.3352%** (PPL 43.9383) | 0.2806 / 231 / +0.164% | 0.2887 / 209 / -0.504% | 0.2833 / 232 / -0.708% | **PASS** |
+| `n8` (`128e3a2a…`) | **0.2159 / 108 / +1.0222%** (PPL 44.2391) | 0.2563 / 191 / +0.850% | 0.2599 / 182 / +0.177% | 0.2543 / 187 / -0.028% | **PASS** |
+| `n1` (`38820fa4…`) | **0.2165 / 112 / +1.1325%** (PPL 44.2874) | 0.2527 / 183 / +0.960% | 0.2618 / 193 / +0.287% | 0.2569 / 185 / +0.081% | **PASS** |
+
+- **4-slot contamination (`--slots 4 --context 16384 --chunk 0`):** `order` 4/4 `identical=true`, `same_prompt_identical=true`, `teacher_forced_solo_vs_batched` 4/4 `mean_abs_nll_diff=0.0`, `max_abs_nll_diff=0.0`, `identical=true` (**PASS**).

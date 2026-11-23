@@ -95,6 +95,11 @@ std::int64_t Fa2BandMinRows(int cc, std::int64_t head, std::int64_t ratio) {
       {256, 3, 256, 256},
       {256, 4, 256, 0},
       {256, 6, 256, 256},
+      // D512: warp-split-D 64x32 tile (4 M-warps x 2 D-warps) on GB10.
+      {512, 1, 128, 0},
+      {512, 2, 128, 0},
+      {512, 4, 128, 0},
+      {512, 8, 128, 0},
   };
   const bool gb10 = cc == 121;
   if (!gb10 && cc != 86) return 0;  // unmeasured devices keep GGML's kernels
@@ -151,11 +156,11 @@ std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext
                                                              const ggml_tensor* node) {
   auto tile = TileOf(launch.device(), node);
   if (!tile) return std::unexpected(tile.error());
-  // One opt-in per device and head size's kernel (64, 96, 128, 256).
-  static PerDeviceOnce raised[4];
+  // One opt-in per device and head size's kernel (64, 96, 128, 256, 512).
+  static PerDeviceOnce raised[5];
   const int head = static_cast<int>(node->src[0]->ne[0]);
   const int cc = Capability(launch.device());
-  const int slot = head == 64 ? 0 : head == 96 ? 1 : head == 128 ? 2 : 3;
+  const int slot = head == 64 ? 0 : head == 96 ? 1 : head == 128 ? 2 : head == 256 ? 3 : 4;
   if (!raised[slot].Ensure(launch.device(), [&] { return fa2::Prepare(head, cc); })) {
     return detail::Rejected("FA2 prefill shared memory limit");
   }

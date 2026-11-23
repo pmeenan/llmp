@@ -759,6 +759,394 @@ using K128s = Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::hal
 using K256 = Flash_fwd_kernel_traits<256, 64, 64, 4, false, false, cutlass::half_t>;
 using K256w = Flash_fwd_kernel_traits<256, 64, 32, 4, true, true, cutlass::half_t>;
 
+// Warp-split-D traits for D=512 (8 warps = 4 M-warps x 2 D-warps, 64x32 tile):
+// Q stays in registers after loading through a shared staging buffer
+// (Share_Q_K_smem), leaving 72 KiB smem <= 99 KiB per SM: sK (32 KiB) +
+// sV (32 KiB) + sS (8 KiB). Each D-half holds 256 columns of acc_o (128 F32
+// regs/thread, 255 regs total, 0 spills), computes its D-half of QK^T, and
+// reduces the two halves through sS with two barriers while double-buffered
+// cp.async overlaps K and V loads with MMA and softmax.
+struct SplitD512Traits : public Flash_kernel_traits<512, 64, 32, 8, cutlass::half_t> {
+  using Base = Flash_kernel_traits<512, 64, 32, 8, cutlass::half_t>;
+  using Element = typename Base::Element;
+  using ElementAccum = typename Base::ElementAccum;
+  static constexpr bool Has_cp_async = Base::Has_cp_async;
+  using MMA_Atom_Arch = typename Base::MMA_Atom_Arch;
+  using SmemCopyAtom = typename Base::SmemCopyAtom;
+  using SmemCopyAtomTransposed = typename Base::SmemCopyAtomTransposed;
+  static constexpr int kHeadDim = 512;
+  static constexpr int kHalfDim = 256;
+  static constexpr int kBlockM = 64;
+  static constexpr int kBlockN = 32;
+  static constexpr int kNWarpsM = 4;
+  static constexpr int kNWarps = 8;
+  static constexpr int kNThreads = kNWarps * 32;
+  static constexpr int kBlockKSmem = 64;
+  static constexpr int kSwizzle = 3;
+
+  using TiledMma = TiledMMA<MMA_Atom_Arch, Layout<Shape<_4, _1, _1>>, Tile<_64, _16, _16>>;
+  using SmemLayoutAtomQ = decltype(composition(
+      Swizzle<kSwizzle, 3, 3>{}, Layout<Shape<_8, Int<kBlockKSmem>>, Stride<Int<kBlockKSmem>, _1>>{}));
+  using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockM>, Int<kHeadDim>>{}));
+  using SmemLayoutQHalf =
+      decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockM>, Int<kHalfDim>>{}));
+  using SmemLayoutKV = decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockN>, Int<kHeadDim>>{}));
+  using SmemLayoutKVHalf =
+      decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockN>, Int<kHalfDim>>{}));
+  using SmemLayoutVHalfTransposed = decltype(composition(
+      SmemLayoutKVHalf{}, make_layout(Shape<Int<kHalfDim>, Int<kBlockN>>{}, GenRowMajor{})));
+  using SmemLayoutVHalfTransposedNoSwizzle =
+      decltype(get_nonswizzle_portion(SmemLayoutVHalfTransposed{}));
+
+  static constexpr int kSmemQSize = size(SmemLayoutQ{}) * static_cast<int>(sizeof(Element));
+  static constexpr int kSmemKSize = size(SmemLayoutKV{}) * static_cast<int>(sizeof(Element));
+  static constexpr int kSmemSSize = kBlockM * kBlockN * static_cast<int>(sizeof(float));
+  // Share_Q_K_smem: Q moves to registers in prologue (64 regs/thread), then sK
+  // (32 KiB) + sV (32 KiB) + sS (8 KiB) = 72 KiB <= 99 KiB for full double-buffering.
+  static constexpr int kSmemSize =
+      kSmemQSize > (2 * kSmemKSize + kSmemSSize) ? kSmemQSize : (2 * kSmemKSize + kSmemSSize);
+
+  static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);
+  static constexpr int kGmemThreadsPerRow = kBlockKSmem / kGmemElemsPerLoad;  // 8
+  using GmemLayoutAtom =
+      Layout<Shape<Int<kNThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
+             Stride<Int<kGmemThreadsPerRow>, _1>>;
+  using Gmem_copy_struct =
+      std::conditional_t<Has_cp_async, SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>,
+                         AutoVectorizingCopyWithAssumedAlignment<128>>;
+  using GmemTiledCopyQKV = decltype(make_tiled_copy(
+      Copy_Atom<Gmem_copy_struct, Element>{}, GmemLayoutAtom{}, Layout<Shape<_1, _8>>{}));
+};
+
+template <typename KT, bool kMasked>
+__global__ void __launch_bounds__(KT::kNThreads, 1)
+    ForwardSplitD(const __grid_constant__ Args p) {
+  using Element = typename KT::Element;
+  constexpr int kBlockM = KT::kBlockM;
+  constexpr int kBlockN = KT::kBlockN;
+  constexpr int kHeadDim = KT::kHeadDim;
+  constexpr int kHalfDim = KT::kHalfDim;
+  constexpr int kNThreads = KT::kNThreads;
+
+  extern __shared__ char smem_[];
+  const int tidx = threadIdx.x;
+  const int warp_d = tidx >> 7;   // 0 for warps 0..3 (cols 0..255), 1 for warps 4..7 (cols 256..511)
+  const int tidx_m = tidx & 127;  // 0..127 within each 4-warp M-group
+  const int m_block = gridDim.x - 1 - blockIdx.x;
+  const int bidh = blockIdx.y;
+  const int n_blocks = p.cells / kBlockN;
+  const auto image = static_cast<std::int64_t>(blockIdx.z);
+  const std::uint32_t* cls =
+      kMasked && p.classes != nullptr
+          ? p.classes + ((p.mask_image != 0 ? image : 0) * gridDim.x + m_block) *
+                            static_cast<std::int64_t>(n_blocks)
+          : nullptr;
+  const auto klass = [&](int n) { return cls != nullptr ? cls[n] & 0xFFU : kOpen; };
+  const auto hidden = [&](int n) { return klass(n) == kHidden; };
+
+  int n = n_blocks - 1;
+  int n_min = 0;
+  if (cls != nullptr) {
+    const int2 range = VisibleRange(cls, n_blocks);
+    n = range.y;
+    n_min = range.x;
+  }
+
+  float* o = p.o + image * p.o_image + bidh * p.o_head;
+  const int row0 = m_block * kBlockM;
+  const int col_off = warp_d * kHalfDim;
+
+  typename KT::TiledMma tiled_mma;
+  auto thr_mma = tiled_mma.get_thread_slice(tidx_m);
+  Tensor acc_o = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kHalfDim>>{});
+  Tensor caccO = make_identity_tensor(Shape<Int<kBlockM>, Int<kHalfDim>>{});
+  Tensor taccOcO = thr_mma.partition_C(caccO);
+  clear(acc_o);
+
+  if (n < 0) {
+#pragma unroll
+    for (int i = 0; i < size(acc_o); ++i) {
+      const int row = row0 + get<0>(taccOcO(i));
+      if (row < p.rows) o[row * p.o_row + col_off + get<1>(taccOcO(i))] = 0.0f;
+    }
+    return;
+  }
+
+  auto* smem_elems = reinterpret_cast<Element*>(smem_);
+  Tensor sQ = make_tensor(make_smem_ptr(smem_elems), typename KT::SmemLayoutQ{});
+  Tensor sQ_half = make_tensor(make_smem_ptr(smem_elems + warp_d * (kBlockM * kHalfDim)),
+                               typename KT::SmemLayoutQHalf{});
+  // After Q moves to registers, sK (32 KiB), sV (32 KiB), and sS (8 KiB) share smem_.
+  auto* sK_ptr = smem_elems;
+  auto* sV_ptr = sK_ptr + size(typename KT::SmemLayoutKV{});
+  auto* sS = reinterpret_cast<float4*>(sV_ptr + size(typename KT::SmemLayoutKV{}));
+  Tensor sK = make_tensor(make_smem_ptr(sK_ptr), typename KT::SmemLayoutKV{});
+  Tensor sK_half = make_tensor(make_smem_ptr(sK_ptr + warp_d * (kBlockN * kHalfDim)),
+                               typename KT::SmemLayoutKVHalf{});
+  Tensor sV = make_tensor(make_smem_ptr(sV_ptr), typename KT::SmemLayoutKV{});
+  Tensor sV_half = make_tensor(make_smem_ptr(sV_ptr + warp_d * (kBlockN * kHalfDim)),
+                               typename KT::SmemLayoutKVHalf{});
+  Tensor sVt = make_tensor(sV_half.data(), typename KT::SmemLayoutVHalfTransposed{});
+  Tensor sVtNoSwizzle =
+      make_tensor(sV_half.data().get(), typename KT::SmemLayoutVHalfTransposedNoSwizzle{});
+
+  const int kv_head = bidh / (p.heads / p.kv_heads);
+  Tensor mK = make_tensor(make_gmem_ptr(const_cast<Element*>(static_cast<const Element*>(p.k)) +
+                                        image * p.k_image + kv_head * p.k_head),
+                          make_shape(p.cells, Int<kHeadDim>{}), make_stride(p.k_row, _1{}));
+  Tensor gK = local_tile(mK, Shape<Int<kBlockN>, Int<kHeadDim>>{}, make_coord(_, 0));
+  Tensor mV = make_tensor(make_gmem_ptr(const_cast<Element*>(static_cast<const Element*>(p.v)) +
+                                        image * p.v_image + kv_head * p.v_head),
+                          make_shape(p.cells, Int<kHeadDim>{}), make_stride(p.v_row, _1{}));
+  Tensor gV = local_tile(mV, Shape<Int<kBlockN>, Int<kHeadDim>>{}, make_coord(_, 0));
+
+  typename KT::GmemTiledCopyQKV gmem_tiled_copy_QKV;
+  auto gmem_thr_copy_QKV = gmem_tiled_copy_QKV.get_thread_slice(tidx);
+  Tensor tKgK = gmem_thr_copy_QKV.partition_S(gK);
+  Tensor tKsK = gmem_thr_copy_QKV.partition_D(sK);
+  Tensor tVgV = gmem_thr_copy_QKV.partition_S(gV);
+  Tensor tVsV = gmem_thr_copy_QKV.partition_D(sV);
+
+  Tensor tSrQ = thr_mma.partition_fragment_A(sQ_half);
+  Tensor tSrK = thr_mma.partition_fragment_B(sK_half);
+  Tensor tOrVt = thr_mma.partition_fragment_B(sVtNoSwizzle);
+
+  auto smem_tiled_copy_Q = make_tiled_copy_A(typename KT::SmemCopyAtom{}, tiled_mma);
+  auto smem_thr_copy_Q = smem_tiled_copy_Q.get_thread_slice(tidx_m);
+  Tensor tSsQ = smem_thr_copy_Q.partition_S(sQ_half);
+  auto smem_tiled_copy_K = make_tiled_copy_B(typename KT::SmemCopyAtom{}, tiled_mma);
+  auto smem_thr_copy_K = smem_tiled_copy_K.get_thread_slice(tidx_m);
+  Tensor tSsK = smem_thr_copy_K.partition_S(sK_half);
+  auto smem_tiled_copy_V = make_tiled_copy_B(typename KT::SmemCopyAtomTransposed{}, tiled_mma);
+  auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(tidx_m);
+  Tensor tOsVt = smem_thr_copy_V.partition_S(sVt);
+
+  Tensor cKV = make_identity_tensor(make_shape(size<0>(sK), size<1>(sK)));
+  Tensor tKVcKV = gmem_thr_copy_QKV.partition_S(cKV);
+  Tensor tKVpKV = make_tensor<bool>(make_shape(size<2>(tKsK)));
+
+  Tensor caccS = make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{});
+  Tensor taccScS = thr_mma.partition_C(caccS);
+
+  const half* mask =
+      static_cast<const half*>(p.mask) + (p.mask != nullptr ? image * p.mask_image : 0);
+
+  // Convert F32 Q -> F16 sQ, move each D-half into registers tSrQ, then start first sK copy.
+  {
+    const float* q = p.q + image * p.q_image + bidh * p.q_head;
+#pragma unroll 4
+    for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
+      const int m = i / (kHeadDim / 8);
+      const int d = 8 * (i % (kHeadDim / 8));
+      const int row = row0 + m;
+      float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 hi = lo;
+      if (row < p.rows) {
+        const auto* src = reinterpret_cast<const float4*>(q + row * p.q_row + d);
+        lo = src[0];
+        hi = src[1];
+      }
+      const half2 packed[4] = {__floats2half2_rn(lo.x, lo.y), __floats2half2_rn(lo.z, lo.w),
+                               __floats2half2_rn(hi.x, hi.y), __floats2half2_rn(hi.z, hi.w)};
+      *reinterpret_cast<uint4*>(&sQ(m, d)) = *reinterpret_cast<const uint4*>(packed);
+    }
+  }
+  __syncthreads();
+  {
+    Tensor tSrQ_copy_view = smem_thr_copy_Q.retile_D(tSrQ);
+    cute::copy(smem_tiled_copy_Q, tSsQ, tSrQ_copy_view);
+  }
+  __syncthreads();
+  FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+      gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
+  cute::cp_async_fence();
+
+  FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
+  const bool has_softcap = p.softcap > 0.0f;
+  const float softcap_inv = has_softcap ? (p.scale / p.softcap) : 0.0f;
+  const float post_scale = has_softcap ? p.softcap : p.scale;
+  const float inv_scale = 1.0f / post_scale;
+  const float scale_log2 = post_scale * static_cast<float>(M_LOG2E);
+
+  bool first = true;
+  const auto step = [&](auto edge) __attribute__((always_inline)) -> int {
+    constexpr bool kEdge = decltype(edge)::value;
+    Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
+    clear(acc_s);
+    FLASH_NAMESPACE::cp_async_wait<0>();
+    __syncthreads();
+    // Overlap sV(n) cp.async with QK^T(n) + Split-K reduction + masking.
+    FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+        gmem_tiled_copy_QKV, tVgV(_, _, _, n), tVsV, tKVcKV, tKVpKV);
+    cute::cp_async_fence();
+
+    int next = n - 1;
+    while (next >= n_min && hidden(next)) --next;
+    const std::uint32_t entry = kEdge && cls != nullptr ? cls[n] : kOpen;
+    const bool mixed = kEdge && (entry & 0xFFU) == kMixed;
+    const bool band = kEdge && (entry & 0xFFU) == kBand;
+
+    half2 bias[decltype(size(acc_s))::value / 2];
+    if constexpr (kEdge) {
+      if (mixed) {
+        const half* tile = mask + n * kBlockN;
+#pragma unroll
+        for (int i = 0; i < size(acc_s); i += 2) {
+          const int r = get<0>(taccScS(i));
+          const int c = get<1>(taccScS(i));
+          bias[i / 2] = row0 + r < p.rows
+                            ? *reinterpret_cast<const half2*>(tile + (row0 + r) * p.mask_row + c)
+                            : __float2half2_rn(0.0f);
+        }
+      }
+    }
+
+    FLASH_NAMESPACE::gemm</*A_in_regs=*/true>(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma,
+                                              smem_tiled_copy_Q, smem_tiled_copy_K,
+                                              smem_thr_copy_Q, smem_thr_copy_K);
+    // Split-K reduction across the two D-halves via dedicated sS (8 KiB).
+    constexpr int kAccS4 = decltype(size(acc_s))::value / 4;  // 4 float4s per thread
+    auto* acc_s4 = reinterpret_cast<float4*>(acc_s.data());
+    if (warp_d == 1) {
+#pragma unroll
+      for (int i = 0; i < kAccS4; ++i) sS[tidx_m * kAccS4 + i] = acc_s4[i];
+    }
+    __syncthreads();
+    if (warp_d == 0) {
+#pragma unroll
+      for (int i = 0; i < kAccS4; ++i) {
+        const float4 other = sS[tidx_m * kAccS4 + i];
+        acc_s4[i] = make_float4(acc_s4[i].x + other.x, acc_s4[i].y + other.y,
+                                acc_s4[i].z + other.z, acc_s4[i].w + other.w);
+        sS[tidx_m * kAccS4 + i] = acc_s4[i];
+      }
+    }
+    __syncthreads();
+    if (warp_d == 1) {
+#pragma unroll
+      for (int i = 0; i < kAccS4; ++i) acc_s4[i] = sS[tidx_m * kAccS4 + i];
+    }
+
+    if (has_softcap) {
+      FLASH_NAMESPACE::apply_softcap(acc_s, softcap_inv);
+    }
+    if (band) {
+      Tensor scores =
+          make_tensor(acc_s.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_s.layout()));
+      FLASH_NAMESPACE::apply_mask_local</*HasWSLeft=*/true>(
+          scores, 0, kBlockN, (tidx_m / 32) * 16 + (tidx_m % 32) / 4, kBlockN, KT::kNWarpsM * 16,
+          -static_cast<int>(static_cast<std::int8_t>((entry >> 8U) & 0xFFU)),
+          static_cast<int>(static_cast<std::int8_t>((entry >> 16U) & 0xFFU)));
+    }
+    if constexpr (kEdge) {
+      if (mixed) {
+#pragma unroll
+        for (int i = 0; i < size(acc_s); i += 2) {
+          const float2 m = __half22float2(bias[i / 2]);
+          acc_s(i) += m.x * inv_scale;
+          acc_s(i + 1) += m.y * inv_scale;
+        }
+      }
+    }
+
+    // sV(n) is ready and sK(n) is no longer needed: overlap sK(next) with softmax + PV.
+    FLASH_NAMESPACE::cp_async_wait<0>();
+    __syncthreads();
+    if (next >= n_min) {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+          gmem_tiled_copy_QKV, tKgK(_, _, _, next), tKsK, tKVcKV, tKVpKV);
+      cute::cp_async_fence();
+    }
+
+    if constexpr (kEdge) {
+      if (first) {
+        softmax.template softmax_rescale_o</*Is_first=*/true, /*Check_inf=*/true>(acc_s, acc_o,
+                                                                                  scale_log2);
+      } else {
+        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(acc_s, acc_o,
+                                                                                   scale_log2);
+      }
+      first = false;
+    } else {
+      softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/false>(acc_s, acc_o,
+                                                                                  scale_log2);
+    }
+
+    Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
+    Tensor tOrP = make_tensor(
+        rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename KT::TiledMma>(rP.layout()));
+    FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V,
+                             smem_thr_copy_V);
+    return next;
+  };
+  n = step(cute::true_type{});
+  while (n >= n_min) {
+    n = klass(n) == kOpen ? step(cute::false_type{}) : step(cute::true_type{});
+  }
+
+  FLASH_NAMESPACE::SumOp<float> sum_op;
+  FLASH_NAMESPACE::quad_allreduce_(softmax.row_sum, softmax.row_sum, sum_op);
+  Tensor acc_o_rowcol =
+      make_tensor(acc_o.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_o.layout()));
+  const float head_sink = p.sinks != nullptr ? p.sinks[bidh] * inv_scale : -INFINITY;
+#pragma unroll
+  for (int mi = 0; mi < size<0>(acc_o_rowcol); ++mi) {
+    const float max = softmax.row_max(mi);
+    float sum = softmax.row_sum(mi);
+    float factor = 1.0f;
+    if (p.sinks != nullptr) {
+      const float joined = max == -INFINITY ? head_sink : fmaxf(max, head_sink);
+      factor = max == -INFINITY ? 0.0f : exp2f((max - joined) * scale_log2);
+      sum = sum * factor + exp2f((head_sink - joined) * scale_log2);
+    }
+    const float scale = (sum == 0.0f || sum != sum) ? factor : factor / sum;
+#pragma unroll
+    for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) acc_o_rowcol(mi, ni) *= scale;
+  }
+  static_assert(decltype(size<0>(taccOcO))::value == 4);
+#pragma unroll
+  for (int i = 0; i < size(acc_o); i += 2) {
+    const int row = row0 + get<0>(taccOcO(i));
+    if (row < p.rows) {
+      *reinterpret_cast<float2*>(o + row * p.o_row + col_off + get<1>(taccOcO(i))) =
+          make_float2(acc_o(i), acc_o(i + 1));
+    }
+  }
+}
+
+bool RaiseSplitD512() {
+  constexpr int kSmem = SplitD512Traits::kSmemSize;
+  const bool ok =
+      cudaFuncSetAttribute(ForwardSplitD<SplitD512Traits, true>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+      cudaFuncSetAttribute(ForwardSplitD<SplitD512Traits, false>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess;
+  if (ok) return true;
+  (void)cudaGetLastError();
+  return false;
+}
+
+void QueueSplitD512(const Args& args, cudaStream_t stream) {
+  const int m_blocks = (args.rows + SplitD512Traits::kBlockM - 1) / SplitD512Traits::kBlockM;
+  if (args.classes != nullptr && !args.classes_ready) {
+    ClassifyTiles<SplitD512Traits::kBlockM, SplitD512Traits::kBlockN>
+        <<<dim3(static_cast<unsigned>(args.cells / SplitD512Traits::kBlockN),
+                static_cast<unsigned>(m_blocks),
+                static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
+           256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
+                             args.rows, args.cells / SplitD512Traits::kBlockN, args.classes);
+  }
+  const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
+                  static_cast<unsigned>(args.images));
+  if (args.classes != nullptr) {
+    ForwardSplitD<SplitD512Traits, true>
+        <<<grid, SplitD512Traits::kNThreads, SplitD512Traits::kSmemSize, stream>>>(args);
+  } else {
+    ForwardSplitD<SplitD512Traits, false>
+        <<<grid, SplitD512Traits::kNThreads, SplitD512Traits::kSmemSize, stream>>>(args);
+  }
+}
+
 bool Sm8x(int cc) { return cc > 80 && cc < 90; }
 
 template <typename KT>
@@ -889,6 +1277,13 @@ namespace llmp::kernels::ggml::fa2 {
 Tile TileFor(int d, int cc, int sms, int rows, int heads, bool masked) {
   Tile tile;
   if (cc < 80) return tile;
+  if (d == 512) {
+    tile.block_m = llmp_fa2::SplitD512Traits::kBlockM;
+    tile.block_n = llmp_fa2::SplitD512Traits::kBlockN;
+    tile.threads = llmp_fa2::SplitD512Traits::kNThreads;
+    tile.shared_bytes = static_cast<std::size_t>(llmp_fa2::SplitD512Traits::kSmemSize);
+    return tile;
+  }
   llmp_fa2::Dispatch(d, cc, llmp_fa2::Wide(d, sms, rows, heads, masked),
                      [&]<typename KT>() { tile = llmp_fa2::TileOf<KT>(); });
   return tile;
@@ -904,6 +1299,7 @@ std::size_t TileClassBytes(const Tile& tile, int rows, int cells, int images) {
 bool Prepare(int d, int cc) {
   bool ok = false;
   if (cc < 80) return false;
+  if (d == 512) return llmp_fa2::RaiseSplitD512();
   ok = true;  // both of D256's tiles (the others dispatch one tile twice)
   for (const bool wide : {false, true}) {
     bool raised = false;
@@ -927,6 +1323,10 @@ bool PrepareBiased(int d, int cc) {
 
 bool Launch(const Args& args, int d, int cc, int sms, cudaStream_t stream) {
   if (cc < 80) return false;
+  if (d == 512) {
+    llmp_fa2::QueueSplitD512(args, stream);
+    return true;
+  }
   return llmp_fa2::Dispatch(d, cc,
                             llmp_fa2::Wide(d, sms, args.rows, args.heads, args.mask != nullptr),
                             [&]<typename KT>() { llmp_fa2::Queue<KT, false>(args, stream); });

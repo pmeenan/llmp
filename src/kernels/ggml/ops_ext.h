@@ -264,6 +264,14 @@ std::expected<void, KernelFailure> SwiGluOai(LaunchContext& launch, ggml_tensor*
 // ggml_add_id (CheckAddId): GGML's add_id_kernel, its launch configuration.
 std::expected<void, KernelFailure> AddId(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* node);
+inline constexpr std::string_view kRmsNormMulRopeScaledName = "llmp.rms_norm_mul_rope_scaled";
+bool RmsNormMulRopeScaledPairs(const ggml_tensor* norm, const ggml_tensor* mul,
+                               const ggml_tensor* rope);
+std::expected<void, KernelFailure> CheckRmsNormMulRopeScaled(const ggml_tensor* norm,
+                                                             const ggml_tensor* mul,
+                                                             const ggml_tensor* rope);
+std::expected<void, KernelFailure> RmsNormMulRopeScaled(LaunchContext& launch, ggml_tensor* norm,
+                                                        ggml_tensor* mul, ggml_tensor* rope);
 std::expected<void, KernelFailure> GetRowsExt(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> SetRowsExt(LaunchContext& launch, ggml_tensor* node);
 

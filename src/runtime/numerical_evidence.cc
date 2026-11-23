@@ -225,6 +225,10 @@ constexpr std::array kHcNormScope{Scope{"hc.mix", Roles(kHcNorm)}};
 constexpr std::array kGdnBf16Scope{Scope{"attention.gdn", Roles(kGdnI16)}};
 constexpr std::array<std::string_view, 2> kGluGateUp{"gate", "up"};
 constexpr std::array kGluBf16Scope{Scope{"ffn.glu", Roles(kGluGateUp)}};
+constexpr std::array kMoeGluBf16Scope{Scope{"ffn.moe", Roles(kGluGateUp)}};
+constexpr std::string_view kG4Nv26Pf2Report = "docs/experiments/m35-g4nv26/README.md";
+constexpr std::string_view kG4Nv26Pf2Digest =
+    "0c3d15c3e2997fb188460c41e90209e074eb72561f4819d6b0d7b3f6216e16dc";
 constexpr std::array<std::string_view, 1> kProjection{"weight"};
 constexpr std::array kImageProductScope{Scope{"attention.dense", Roles(kDenseProducts)},
                                         Scope{"ffn.glu", Roles(kGlu)},
@@ -377,6 +381,18 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kBf16,
                                .scope = kGluBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.bf16_input_and_result",
+                               .report = kG4Nv26Pf2Report,
+                               .digest = kG4Nv26Pf2Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kBf16,
+                               .scope = kMoeGluBf16Scope,
                                .rows_per_owner = 4096,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kMxfp8ProductInput,

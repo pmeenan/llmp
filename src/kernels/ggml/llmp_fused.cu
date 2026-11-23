@@ -2341,6 +2341,762 @@ std::expected<void, KernelFailure> RunRmsNormScaleMulBf16(LaunchContext& launch,
   });
 }
 
+struct ConcatSegs {
+  const float* src[8];
+  std::int64_t row_off[8];
+  std::int64_t row_end[8];
+  int count;
+};
+
+template <bool kBf16>
+__global__ void __launch_bounds__(256)
+    ConcatRowsVec4Kernel(ConcatSegs segs, void* __restrict__ dst, int n4) {
+  const std::int64_t row = blockIdx.x;
+  int s = 0;
+  while (s + 1 < segs.count && row >= segs.row_end[s]) ++s;
+  const std::int64_t local_row = row - segs.row_off[s];
+  const auto* in4 = reinterpret_cast<const float4*>(segs.src[s]) + local_row * n4;
+  if constexpr (kBf16) {
+    auto* out4 = reinterpret_cast<uint2*>(dst) + row * n4;
+    for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
+      out4[i] = ToBf16x4(in4[i]);
+    }
+  } else {
+    auto* out4 = reinterpret_cast<float4*>(dst) + row * n4;
+    for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
+      out4[i] = in4[i];
+    }
+  }
+}
+
+template <bool kBf16>
+__global__ void __launch_bounds__(256)
+    ConcatRowsScalarKernel(ConcatSegs segs, void* __restrict__ dst, int width) {
+  const std::int64_t row = blockIdx.x;
+  int s = 0;
+  while (s + 1 < segs.count && row >= segs.row_end[s]) ++s;
+  const std::int64_t local_row = row - segs.row_off[s];
+  const float* in = segs.src[s] + local_row * width;
+  if constexpr (kBf16) {
+    auto* out = static_cast<nv_bfloat16*>(dst) + row * width;
+    for (int i = static_cast<int>(threadIdx.x); i < width; i += 256) {
+      out[i] = __float2bfloat16(in[i]);
+    }
+  } else {
+    auto* out = static_cast<float*>(dst) + row * width;
+    for (int i = static_cast<int>(threadIdx.x); i < width; i += 256) {
+      out[i] = in[i];
+    }
+  }
+}
+
+std::expected<void, KernelFailure> RunConcatRows(LaunchContext& launch,
+                                                 std::span<ggml_tensor* const> nodes, bool bf16) {
+  if (auto checked = CheckConcatRows(nodes, bf16); !checked) return checked;
+  const std::size_t concats = bf16 ? nodes.size() - 1 : nodes.size();
+  ConcatSegs segs{};
+  segs.count = static_cast<int>(concats + 1);
+  std::int64_t off = 0;
+  bool vec4 = (nodes[0]->ne[0] % 4 == 0);
+  const auto add_seg = [&](int idx, const ggml_tensor* t) {
+    segs.src[idx] = static_cast<const float*>(t->data);
+    segs.row_off[idx] = off;
+    off += t->ne[1];
+    segs.row_end[idx] = off;
+    vec4 = vec4 && ((reinterpret_cast<std::uintptr_t>(t->data) & 15U) == 0);
+  };
+  add_seg(0, nodes[0]->src[0]);
+  for (std::size_t k = 0; k < concats; ++k) add_seg(static_cast<int>(k + 1), nodes[k]->src[1]);
+  ggml_tensor* dst = nodes.back();
+  const std::uintptr_t dst_align = bf16 ? 7U : 15U;
+  vec4 = vec4 && ((reinterpret_cast<std::uintptr_t>(dst->data) & dst_align) == 0);
+  const int width = static_cast<int>(dst->ne[0]);
+  const unsigned rows = static_cast<unsigned>(dst->ne[1]);
+  return launch.Run(base::Bytes(0), [segs, dst, bf16, vec4, width, rows](
+                                        ggml_backend_cuda_context& ctx) {
+    if (vec4) {
+      if (bf16) {
+        ConcatRowsVec4Kernel<true><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width >> 2);
+      } else {
+        ConcatRowsVec4Kernel<false><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width >> 2);
+      }
+    } else {
+      if (bf16) {
+        ConcatRowsScalarKernel<true><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
+      } else {
+        ConcatRowsScalarKernel<false><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
+      }
+    }
+  });
+}
+
+template <int kThreads>
+__global__ void __launch_bounds__(kThreads)
+    NormAddNormBf16VecKernel(const float* __restrict__ x1, const float* __restrict__ w1,
+                             const float* __restrict__ res, const float* __restrict__ w2,
+                             float* __restrict__ add_dst, nv_bfloat16* __restrict__ bf16, int width,
+                             std::int64_t x1_row, std::int64_t res_row, float eps1, float eps2,
+                             RmsNormOrder order1, RmsNormOrder order2) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const auto* x4 = reinterpret_cast<const float4*>(x1 + (row * x1_row));
+  const auto* w14 = reinterpret_cast<const float4*>(w1);
+  const auto* r4 = reinterpret_cast<const float4*>(res + (row * res_row));
+  const auto* w24 = reinterpret_cast<const float4*>(w2);
+  auto* h4 = reinterpret_cast<float4*>(add_dst + (row * width));
+  auto* bf4 = reinterpret_cast<uint2*>(bf16 + (row * width));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = width >> 2;
+  float4 xv[4];
+  float tmp1 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order1.vpt && i < n4) {
+      xv[k] = x4[i];
+      tmp1 = RmsNormAdd4(tmp1, xv[k]);
+    }
+  }
+  tmp1 = WarpSum(tmp1);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp1;
+  __syncthreads();
+  const float sum1 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale1 = RmsNormScale(sum1, width, eps1, order1);
+
+  float4 hv[4];
+  float tmp2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order2.vpt && i < n4) {
+      const float4 wt1 = w14[i];
+      const float4 rv = r4[i];
+      hv[k] = make_float4(rv.x + (scale1 * xv[k].x * wt1.x), rv.y + (scale1 * xv[k].y * wt1.y),
+                          rv.z + (scale1 * xv[k].z * wt1.z), rv.w + (scale1 * xv[k].w * wt1.w));
+      h4[i] = hv[k];
+      tmp2 = RmsNormAdd4(tmp2, hv[k]);
+    }
+  }
+  __syncthreads();
+  tmp2 = WarpSum(tmp2);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp2;
+  __syncthreads();
+  const float sum2 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale2 = RmsNormScale(sum2, width, eps2, order2);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order2.vpt && i < n4) {
+      const float4 wt2 = w24[i];
+      bf4[i] = ToBf16x4(make_float4(scale2 * hv[k].x * wt2.x, scale2 * hv[k].y * wt2.y,
+                                    scale2 * hv[k].z * wt2.z, scale2 * hv[k].w * wt2.w));
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kNormThreads)
+    NormAddNormBf16ScalarKernel(const float* __restrict__ x1, const float* __restrict__ w1,
+                                const float* __restrict__ res, const float* __restrict__ w2,
+                                float* __restrict__ add_dst, nv_bfloat16* __restrict__ bf16,
+                                int width, std::int64_t x1_row, std::int64_t res_row, float eps1,
+                                float eps2, RmsNormOrder order1, RmsNormOrder order2) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const float* xr = x1 + (row * x1_row);
+  const float* rr = res + (row * res_row);
+  float* hr = add_dst + (row * width);
+  nv_bfloat16* br = bf16 + (row * width);
+  const float scale1 = RowScale(xr, width, eps1, shared, order1);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    hr[c] = rr[c] + (scale1 * xr[c] * w1[c]);
+  }
+  __syncthreads();
+  const float scale2 = RowScale(hr, width, eps2, shared, order2);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    br[c] = __float2bfloat16(scale2 * hr[c] * w2[c]);
+  }
+}
+
+std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggml_tensor* norm1,
+                                                      ggml_tensor* mul1, ggml_tensor* add1,
+                                                      ggml_tensor* norm2, ggml_tensor* mul2,
+                                                      ggml_tensor* bf16) {
+  if (auto checked = CheckNormAddNormBf16(norm1, mul1, add1, norm2, mul2, bf16); !checked)
+    return checked;
+  return launch.Run(base::Bytes(0), [norm1, mul1, add1, norm2, mul2,
+                                     bf16](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* x1 = norm1->src[0];
+    const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+    const ggml_tensor* w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+    const int width = static_cast<int>(add1->ne[0]);
+    const unsigned grid = static_cast<unsigned>(add1->ne[1]);
+    const std::int64_t x1_row = static_cast<std::int64_t>(x1->nb[1] / sizeof(float));
+    const std::int64_t res_row = static_cast<std::int64_t>(res->nb[1] / sizeof(float));
+    const float eps1 = NormEps(norm1);
+    const float eps2 = NormEps(norm2);
+    const bool aligned1 = detail::AlignedEverywhere(x1, 16) &&
+                          (reinterpret_cast<std::uintptr_t>(norm1->data) & 15U) == 0;
+    const bool aligned2 = detail::AlignedEverywhere(add1, 16) &&
+                          (reinterpret_cast<std::uintptr_t>(norm2->data) & 15U) == 0;
+    const RmsNormOrder order1 = RmsNormOrderOf(width, aligned1);
+    const RmsNormOrder order2 = RmsNormOrderOf(width, aligned2);
+    const bool vec = order1.vec && order2.vec && order1.block == order2.block &&
+                     order1.vpt <= 4 && order2.vpt <= 4 && (width & 3) == 0 &&
+                     detail::AlignedEverywhere(x1, 16) && detail::AlignedEverywhere(res, 16) &&
+                     (reinterpret_cast<std::uintptr_t>(w1->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(w2->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(add1->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(bf16->data) & 7U) == 0;
+    if (vec) {
+      if (order1.block == 32) {
+        NormAddNormBf16VecKernel<32><<<grid, 32, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+            static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      if (order1.block == 128) {
+        NormAddNormBf16VecKernel<128><<<grid, 128, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+            static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      if (order1.block == 256) {
+        NormAddNormBf16VecKernel<256><<<grid, 256, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+            static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      if (order1.block == 512) {
+        NormAddNormBf16VecKernel<512><<<grid, 512, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+            static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      NormAddNormBf16VecKernel<kNormThreads><<<grid, kNormThreads, 0, ctx.stream()>>>(
+          static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+          static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+          static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+          res_row, eps1, eps2, order1, order2);
+      return;
+    }
+    NormAddNormBf16ScalarKernel<<<grid, kNormThreads, 0, ctx.stream()>>>(
+        static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+        static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+        static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+        res_row, eps1, eps2, order1, order2);
+  });
+}
+
+template <int kThreads>
+__global__ void __launch_bounds__(kThreads)
+    NormAddNormScaleBf16VecKernel(const float* __restrict__ x1, const float* __restrict__ w1,
+                                  const float* __restrict__ res, const float* __restrict__ w2,
+                                  float* __restrict__ add_dst, nv_bfloat16* __restrict__ bf16,
+                                  int width, std::int64_t x1_row, std::int64_t res_row, float eps1,
+                                  float eps2, float factor, RmsNormOrder order1,
+                                  RmsNormOrder order2) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const auto* x4 = reinterpret_cast<const float4*>(x1 + (row * x1_row));
+  const auto* w14 = reinterpret_cast<const float4*>(w1);
+  const auto* r4 = reinterpret_cast<const float4*>(res + (row * res_row));
+  const auto* w24 = reinterpret_cast<const float4*>(w2);
+  auto* h4 = reinterpret_cast<float4*>(add_dst + (row * width));
+  auto* bf4 = reinterpret_cast<uint2*>(bf16 + (row * width));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = width >> 2;
+  float4 xv[4];
+  float tmp1 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order1.vpt && i < n4) {
+      xv[k] = x4[i];
+      tmp1 = RmsNormAdd4(tmp1, xv[k]);
+    }
+  }
+  tmp1 = WarpSum(tmp1);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp1;
+  __syncthreads();
+  const float sum1 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale1 = RmsNormScale(sum1, width, eps1, order1);
+
+  float4 hv[4];
+  float tmp2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order2.vpt && i < n4) {
+      const float4 wt1 = w14[i];
+      const float4 rv = r4[i];
+      hv[k] = make_float4(rv.x + (scale1 * xv[k].x * wt1.x), rv.y + (scale1 * xv[k].y * wt1.y),
+                          rv.z + (scale1 * xv[k].z * wt1.z), rv.w + (scale1 * xv[k].w * wt1.w));
+      h4[i] = hv[k];
+      tmp2 = RmsNormAdd4(tmp2, hv[k]);
+    }
+  }
+  __syncthreads();
+  tmp2 = WarpSum(tmp2);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp2;
+  __syncthreads();
+  const float sum2 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale2 = RmsNormScale(sum2, width, eps2, order2);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order2.vpt && i < n4) {
+      const float4 wt2 = w24[i];
+      bf4[i] = ToBf16x4(make_float4((scale2 * hv[k].x) * factor * wt2.x,
+                                    (scale2 * hv[k].y) * factor * wt2.y,
+                                    (scale2 * hv[k].z) * factor * wt2.z,
+                                    (scale2 * hv[k].w) * factor * wt2.w));
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kNormThreads)
+    NormAddNormScaleBf16ScalarKernel(const float* __restrict__ x1, const float* __restrict__ w1,
+                                     const float* __restrict__ res, const float* __restrict__ w2,
+                                     float* __restrict__ add_dst, nv_bfloat16* __restrict__ bf16,
+                                     int width, std::int64_t x1_row, std::int64_t res_row,
+                                     float eps1, float eps2, float factor, RmsNormOrder order1,
+                                     RmsNormOrder order2) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const float* xr = x1 + (row * x1_row);
+  const float* rr = res + (row * res_row);
+  float* hr = add_dst + (row * width);
+  nv_bfloat16* br = bf16 + (row * width);
+  const float scale1 = RowScale(xr, width, eps1, shared, order1);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    hr[c] = rr[c] + (scale1 * xr[c] * w1[c]);
+  }
+  __syncthreads();
+  const float scale2 = RowScale(hr, width, eps2, shared, order2);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    br[c] = __float2bfloat16((scale2 * hr[c]) * factor * w2[c]);
+  }
+}
+
+std::expected<void, KernelFailure> RunNormAddNormScaleBf16(LaunchContext& launch,
+                                                           ggml_tensor* norm1, ggml_tensor* mul1,
+                                                           ggml_tensor* add1, ggml_tensor* norm2,
+                                                           ggml_tensor* scale2, ggml_tensor* mul2,
+                                                           ggml_tensor* bf16) {
+  if (auto checked = CheckNormAddNormScaleBf16(norm1, mul1, add1, norm2, scale2, mul2, bf16);
+      !checked)
+    return checked;
+  return launch.Run(base::Bytes(0), [norm1, mul1, add1, norm2, scale2, mul2,
+                                     bf16](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* x1 = norm1->src[0];
+    const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+    const ggml_tensor* w2 = mul2->src[0] == scale2 ? mul2->src[1] : mul2->src[0];
+    float factor = 1.0f;
+    std::memcpy(&factor, scale2->op_params, sizeof(float));
+    const int width = static_cast<int>(add1->ne[0]);
+    const unsigned grid = static_cast<unsigned>(add1->ne[1]);
+    const std::int64_t x1_row = static_cast<std::int64_t>(x1->nb[1] / sizeof(float));
+    const std::int64_t res_row = static_cast<std::int64_t>(res->nb[1] / sizeof(float));
+    const float eps1 = NormEps(norm1);
+    const float eps2 = NormEps(norm2);
+    const bool aligned1 = detail::AlignedEverywhere(x1, 16) &&
+                          (reinterpret_cast<std::uintptr_t>(norm1->data) & 15U) == 0;
+    const bool aligned2 = detail::AlignedEverywhere(add1, 16) &&
+                          (reinterpret_cast<std::uintptr_t>(norm2->data) & 15U) == 0;
+    const RmsNormOrder order1 = RmsNormOrderOf(width, aligned1);
+    const RmsNormOrder order2 = RmsNormOrderOf(width, aligned2);
+    const bool vec = order1.vec && order2.vec && order1.block == order2.block &&
+                     order1.vpt <= 4 && order2.vpt <= 4 && (width & 3) == 0 &&
+                     detail::AlignedEverywhere(x1, 16) && detail::AlignedEverywhere(res, 16) &&
+                     (reinterpret_cast<std::uintptr_t>(w1->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(w2->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(add1->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(bf16->data) & 7U) == 0;
+    if (vec) {
+      auto launch_v = [&]<int kT>() {
+        NormAddNormScaleBf16VecKernel<kT><<<grid, kT, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+            static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+            res_row, eps1, eps2, factor, order1, order2);
+      };
+      if (order1.block == 32) { launch_v.template operator()<32>(); return; }
+      if (order1.block == 128) { launch_v.template operator()<128>(); return; }
+      if (order1.block == 256) { launch_v.template operator()<256>(); return; }
+      if (order1.block == 512) { launch_v.template operator()<512>(); return; }
+      launch_v.template operator()<kNormThreads>();
+      return;
+    }
+    NormAddNormScaleBf16ScalarKernel<<<grid, kNormThreads, 0, ctx.stream()>>>(
+        static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+        static_cast<const float*>(res->data), static_cast<const float*>(w2->data),
+        static_cast<float*>(add1->data), static_cast<nv_bfloat16*>(bf16->data), width, x1_row,
+        res_row, eps1, eps2, factor, order1, order2);
+  });
+}
+
+struct ParallelPostNormArgs {
+  const float* x_dn;
+  const float* w_dn;
+  const float* x_rt;
+  const float* w_rt;
+  const float* w_p;
+  const float* res;
+  const float* scalar;
+  const float* w_nx;
+  float* out_h;
+  nv_bfloat16* out_b;
+  int width;
+  std::int64_t dn_row;
+  std::int64_t rt_row;
+  std::int64_t res_row;
+  float eps_dn;
+  float eps_rt;
+  float eps_p;
+  float eps_nx;
+  RmsNormOrder order;
+};
+
+template <int kThreads, bool kHasScalar, bool kHasNextBf16>
+__global__ void __launch_bounds__(kThreads)
+    ParallelPostNormVecKernel(const __grid_constant__ ParallelPostNormArgs a) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = a.width >> 2;
+  const auto reduce_scale = [&](float tmp, float eps) __attribute__((always_inline)) {
+    tmp = WarpSum(tmp);
+    if ((tid & 31) == 0) shared[tid >> 5] = tmp;
+    __syncthreads();
+    const float sum = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+    __syncthreads();
+    return RmsNormScale(sum, a.width, eps, a.order);
+  };
+
+  const auto* dn4 = reinterpret_cast<const float4*>(a.x_dn + row * a.dn_row);
+  const auto* rt4 = reinterpret_cast<const float4*>(a.x_rt + row * a.rt_row);
+  float4 av[4], bv[4];
+  float td = 0.0f, tr = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < a.order.vpt && i < n4) {
+      av[k] = dn4[i];
+      bv[k] = rt4[i];
+      td = RmsNormAdd4(td, av[k]);
+      tr = RmsNormAdd4(tr, bv[k]);
+    }
+  }
+  const float sc_dn = reduce_scale(td, a.eps_dn);
+  const float sc_rt = reduce_scale(tr, a.eps_rt);
+
+  const auto* wdn4 = reinterpret_cast<const float4*>(a.w_dn);
+  const auto* wrt4 = reinterpret_cast<const float4*>(a.w_rt);
+  float tp = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < a.order.vpt && i < n4) {
+      const float4 wd = wdn4[i];
+      const float4 wr = wrt4[i];
+      av[k] = make_float4((sc_dn * av[k].x * wd.x) + (sc_rt * bv[k].x * wr.x),
+                          (sc_dn * av[k].y * wd.y) + (sc_rt * bv[k].y * wr.y),
+                          (sc_dn * av[k].z * wd.z) + (sc_rt * bv[k].z * wr.z),
+                          (sc_dn * av[k].w * wd.w) + (sc_rt * bv[k].w * wr.w));
+      tp = RmsNormAdd4(tp, av[k]);
+    }
+  }
+  const float sc_p = reduce_scale(tp, a.eps_p);
+
+  const auto* wp4 = reinterpret_cast<const float4*>(a.w_p);
+  const auto* r4 = reinterpret_cast<const float4*>(a.res + row * a.res_row);
+  auto* h4 = reinterpret_cast<float4*>(a.out_h + row * a.width);
+  const float sc_val = kHasScalar ? a.scalar[0] : 1.0f;
+  float tn = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < a.order.vpt && i < n4) {
+      const float4 wp = wp4[i];
+      const float4 rv = r4[i];
+      float4 h = make_float4(rv.x + (sc_p * av[k].x * wp.x), rv.y + (sc_p * av[k].y * wp.y),
+                             rv.z + (sc_p * av[k].z * wp.z), rv.w + (sc_p * av[k].w * wp.w));
+      if constexpr (kHasScalar) {
+        h = make_float4(h.x * sc_val, h.y * sc_val, h.z * sc_val, h.w * sc_val);
+      }
+      h4[i] = h;
+      if constexpr (kHasNextBf16) {
+        av[k] = h;
+        tn = RmsNormAdd4(tn, h);
+      }
+    }
+  }
+  if constexpr (kHasNextBf16) {
+    const float sc_nx = reduce_scale(tn, a.eps_nx);
+    const auto* wnx4 = reinterpret_cast<const float4*>(a.w_nx);
+    auto* bf4 = reinterpret_cast<uint2*>(a.out_b + row * a.width);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int i = tid + (k * kThreads);
+      if (k < a.order.vpt && i < n4) {
+        const float4 wn = wnx4[i];
+        bf4[i] = ToBf16x4(make_float4(sc_nx * av[k].x * wn.x, sc_nx * av[k].y * wn.y,
+                                      sc_nx * av[k].z * wn.z, sc_nx * av[k].w * wn.w));
+      }
+    }
+  }
+}
+
+std::expected<void, KernelFailure> RunParallelPostNorm(LaunchContext& launch,
+                                                       std::span<ggml_tensor* const> nodes) {
+  if (auto checked = CheckParallelPostNorm(nodes); !checked) return checked;
+  const bool has_scalar = nodes.size() >= 9;
+  const bool has_next = nodes.size() == 12;
+  const ggml_tensor* x_dn = nodes[0]->src[0];
+  const ggml_tensor* w_dn = nodes[1]->src[0] == nodes[0] ? nodes[1]->src[1] : nodes[1]->src[0];
+  const ggml_tensor* x_rt = nodes[2]->src[0];
+  const ggml_tensor* w_rt = nodes[3]->src[0] == nodes[2] ? nodes[3]->src[1] : nodes[3]->src[0];
+  const ggml_tensor* w_p = nodes[6]->src[0] == nodes[5] ? nodes[6]->src[1] : nodes[6]->src[0];
+  const ggml_tensor* res = nodes[7]->src[0] == nodes[6] ? nodes[7]->src[1] : nodes[7]->src[0];
+  const ggml_tensor* sc =
+      has_scalar ? (nodes[8]->src[0] == nodes[7] ? nodes[8]->src[1] : nodes[8]->src[0]) : nullptr;
+  const ggml_tensor* w_nx =
+      has_next ? (nodes[10]->src[0] == nodes[9] ? nodes[10]->src[1] : nodes[10]->src[0]) : nullptr;
+  ggml_tensor* out_h = has_scalar ? nodes[8] : nodes[7];
+  ggml_tensor* out_b = has_next ? nodes[11] : nullptr;
+  const int width = static_cast<int>(out_h->ne[0]);
+  const unsigned grid = static_cast<unsigned>(out_h->ne[1]);
+  const bool aligned = (width & 3) == 0 && detail::AlignedEverywhere(x_dn, 16) &&
+                       detail::AlignedEverywhere(x_rt, 16) && detail::AlignedEverywhere(res, 16) &&
+                       (reinterpret_cast<std::uintptr_t>(w_dn->data) & 15U) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(w_rt->data) & 15U) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(w_p->data) & 15U) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(out_h->data) & 15U) == 0 &&
+                       (!has_next || ((reinterpret_cast<std::uintptr_t>(w_nx->data) & 15U) == 0 &&
+                                      (reinterpret_cast<std::uintptr_t>(out_b->data) & 7U) == 0));
+  const RmsNormOrder order = RmsNormOrderOf(width, aligned);
+  if (!order.vec || order.vpt > 4) {
+    return Refused("llmp.parallel_post_norm requires vectorized 16-byte aligned width");
+  }
+  ParallelPostNormArgs args{
+      .x_dn = static_cast<const float*>(x_dn->data),
+      .w_dn = static_cast<const float*>(w_dn->data),
+      .x_rt = static_cast<const float*>(x_rt->data),
+      .w_rt = static_cast<const float*>(w_rt->data),
+      .w_p = static_cast<const float*>(w_p->data),
+      .res = static_cast<const float*>(res->data),
+      .scalar = sc != nullptr ? static_cast<const float*>(sc->data) : nullptr,
+      .w_nx = w_nx != nullptr ? static_cast<const float*>(w_nx->data) : nullptr,
+      .out_h = static_cast<float*>(out_h->data),
+      .out_b = out_b != nullptr ? static_cast<nv_bfloat16*>(out_b->data) : nullptr,
+      .width = width,
+      .dn_row = static_cast<std::int64_t>(x_dn->nb[1] / sizeof(float)),
+      .rt_row = static_cast<std::int64_t>(x_rt->nb[1] / sizeof(float)),
+      .res_row = static_cast<std::int64_t>(res->nb[1] / sizeof(float)),
+      .eps_dn = NormEps(nodes[0]),
+      .eps_rt = NormEps(nodes[2]),
+      .eps_p = NormEps(nodes[5]),
+      .eps_nx = has_next ? NormEps(nodes[9]) : 0.0f,
+      .order = order,
+  };
+  return launch.Run(base::Bytes(0), [args, grid, has_scalar, has_next](
+                                        ggml_backend_cuda_context& ctx) {
+    auto dispatch_t = [&]<bool kSc, bool kNx>() {
+      if (args.order.block == 32) {
+        ParallelPostNormVecKernel<32, kSc, kNx><<<grid, 32, 0, ctx.stream()>>>(args);
+      } else if (args.order.block == 128) {
+        ParallelPostNormVecKernel<128, kSc, kNx><<<grid, 128, 0, ctx.stream()>>>(args);
+      } else if (args.order.block == 256) {
+        ParallelPostNormVecKernel<256, kSc, kNx><<<grid, 256, 0, ctx.stream()>>>(args);
+      } else if (args.order.block == 512) {
+        ParallelPostNormVecKernel<512, kSc, kNx><<<grid, 512, 0, ctx.stream()>>>(args);
+      } else {
+        ParallelPostNormVecKernel<kNormThreads, kSc, kNx>
+            <<<grid, kNormThreads, 0, ctx.stream()>>>(args);
+      }
+    };
+    if (has_scalar && has_next) {
+      dispatch_t.template operator()<true, true>();
+    } else if (has_scalar) {
+      dispatch_t.template operator()<true, false>();
+    } else {
+      dispatch_t.template operator()<false, false>();
+    }
+  });
+}
+
+struct NormAddDualNormBf16Args {
+  const float* x1;
+  const float* w1;
+  const float* res;
+  const float* wd;
+  const float* wr;
+  float* add_dst;
+  nv_bfloat16* d_bf16;
+  nv_bfloat16* r_bf16;
+  int width;
+  std::int64_t x1_row;
+  std::int64_t res_row;
+  float eps1;
+  float eps_d;
+  float eps_r;
+  float factor;
+  RmsNormOrder order1;
+  RmsNormOrder order2;
+};
+
+template <int kThreads>
+__global__ void __launch_bounds__(kThreads)
+    NormAddDualNormBf16VecKernel(const __grid_constant__ NormAddDualNormBf16Args a) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const auto* x4 = reinterpret_cast<const float4*>(a.x1 + (row * a.x1_row));
+  const auto* w14 = reinterpret_cast<const float4*>(a.w1);
+  const auto* r4 = reinterpret_cast<const float4*>(a.res + (row * a.res_row));
+  const auto* wd4 = reinterpret_cast<const float4*>(a.wd);
+  const auto* wr4 = reinterpret_cast<const float4*>(a.wr);
+  auto* h4 = reinterpret_cast<float4*>(a.add_dst + (row * a.width));
+  auto* dbf4 = reinterpret_cast<uint2*>(a.d_bf16 + (row * a.width));
+  auto* rbf4 = reinterpret_cast<uint2*>(a.r_bf16 + (row * a.width));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = a.width >> 2;
+  float4 xv[4];
+  float tmp1 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < a.order1.vpt && i < n4) {
+      xv[k] = x4[i];
+      tmp1 = RmsNormAdd4(tmp1, xv[k]);
+    }
+  }
+  tmp1 = WarpSum(tmp1);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp1;
+  __syncthreads();
+  const float sum1 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale1 = RmsNormScale(sum1, a.width, a.eps1, a.order1);
+
+  float4 hv[4];
+  float tmp2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < a.order2.vpt && i < n4) {
+      const float4 wt1 = w14[i];
+      const float4 rv = r4[i];
+      hv[k] = make_float4(rv.x + (scale1 * xv[k].x * wt1.x), rv.y + (scale1 * xv[k].y * wt1.y),
+                          rv.z + (scale1 * xv[k].z * wt1.z), rv.w + (scale1 * xv[k].w * wt1.w));
+      h4[i] = hv[k];
+      tmp2 = RmsNormAdd4(tmp2, hv[k]);
+    }
+  }
+  __syncthreads();
+  tmp2 = WarpSum(tmp2);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp2;
+  __syncthreads();
+  const float sum2 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale_d = RmsNormScale(sum2, a.width, a.eps_d, a.order2);
+  const float scale_r = a.eps_r == a.eps_d ? scale_d : RmsNormScale(sum2, a.width, a.eps_r, a.order2);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < a.order2.vpt && i < n4) {
+      const float4 wd = wd4[i];
+      const float4 wr = wr4[i];
+      dbf4[i] = ToBf16x4(make_float4(scale_d * hv[k].x * wd.x, scale_d * hv[k].y * wd.y,
+                                     scale_d * hv[k].z * wd.z, scale_d * hv[k].w * wd.w));
+      rbf4[i] = ToBf16x4(make_float4((scale_r * hv[k].x) * a.factor * wr.x,
+                                     (scale_r * hv[k].y) * a.factor * wr.y,
+                                     (scale_r * hv[k].z) * a.factor * wr.z,
+                                     (scale_r * hv[k].w) * a.factor * wr.w));
+    }
+  }
+}
+
+std::expected<void, KernelFailure> RunNormAddDualNormBf16(LaunchContext& launch,
+                                                          std::span<ggml_tensor* const> nodes) {
+  if (auto checked = CheckNormAddDualNormBf16(nodes); !checked) return checked;
+  const ggml_tensor* norm1 = nodes[0];
+  const ggml_tensor* mul1 = nodes[1];
+  ggml_tensor* add1 = nodes[2];
+  const ggml_tensor* d_norm = nodes[3];
+  const ggml_tensor* d_mul = nodes[4];
+  ggml_tensor* d_bf16 = nodes[5];
+  const ggml_tensor* r_norm = nodes[6];
+  const ggml_tensor* r_scale = nodes[7];
+  const ggml_tensor* r_mul = nodes[8];
+  ggml_tensor* r_bf16 = nodes[9];
+  const ggml_tensor* x1 = norm1->src[0];
+  const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+  const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+  const ggml_tensor* wd = d_mul->src[0] == d_norm ? d_mul->src[1] : d_mul->src[0];
+  const ggml_tensor* wr = r_mul->src[0] == r_scale ? r_mul->src[1] : r_mul->src[0];
+  float factor = 1.0f;
+  std::memcpy(&factor, r_scale->op_params, sizeof(float));
+  const int width = static_cast<int>(add1->ne[0]);
+  const unsigned grid = static_cast<unsigned>(add1->ne[1]);
+  const bool aligned1 = detail::AlignedEverywhere(x1, 16) &&
+                        (reinterpret_cast<std::uintptr_t>(norm1->data) & 15U) == 0;
+  const bool aligned2 = detail::AlignedEverywhere(add1, 16) &&
+                        (reinterpret_cast<std::uintptr_t>(d_norm->data) & 15U) == 0 &&
+                        (reinterpret_cast<std::uintptr_t>(r_norm->data) & 15U) == 0;
+  const RmsNormOrder order1 = RmsNormOrderOf(width, aligned1);
+  const RmsNormOrder order2 = RmsNormOrderOf(width, aligned2);
+  if (!order1.vec || !order2.vec || order1.block != order2.block || order1.vpt > 4 ||
+      order2.vpt > 4 || (width & 3) != 0 || !detail::AlignedEverywhere(x1, 16) ||
+      !detail::AlignedEverywhere(res, 16) ||
+      (reinterpret_cast<std::uintptr_t>(w1->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(wd->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(wr->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(add1->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(d_bf16->data) & 7U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(r_bf16->data) & 7U) != 0) {
+    return Refused("llmp.norm_add_dual_norm_bf16 requires vectorized 16-byte aligned width");
+  }
+  NormAddDualNormBf16Args args{
+      .x1 = static_cast<const float*>(x1->data),
+      .w1 = static_cast<const float*>(w1->data),
+      .res = static_cast<const float*>(res->data),
+      .wd = static_cast<const float*>(wd->data),
+      .wr = static_cast<const float*>(wr->data),
+      .add_dst = static_cast<float*>(add1->data),
+      .d_bf16 = static_cast<nv_bfloat16*>(d_bf16->data),
+      .r_bf16 = static_cast<nv_bfloat16*>(r_bf16->data),
+      .width = width,
+      .x1_row = static_cast<std::int64_t>(x1->nb[1] / sizeof(float)),
+      .res_row = static_cast<std::int64_t>(res->nb[1] / sizeof(float)),
+      .eps1 = NormEps(norm1),
+      .eps_d = NormEps(d_norm),
+      .eps_r = NormEps(r_norm),
+      .factor = factor,
+      .order1 = order1,
+      .order2 = order2,
+  };
+  return launch.Run(base::Bytes(0), [args, grid](ggml_backend_cuda_context& ctx) {
+    if (args.order1.block == 32) {
+      NormAddDualNormBf16VecKernel<32><<<grid, 32, 0, ctx.stream()>>>(args);
+    } else if (args.order1.block == 128) {
+      NormAddDualNormBf16VecKernel<128><<<grid, 128, 0, ctx.stream()>>>(args);
+    } else if (args.order1.block == 256) {
+      NormAddDualNormBf16VecKernel<256><<<grid, 256, 0, ctx.stream()>>>(args);
+    } else if (args.order1.block == 512) {
+      NormAddDualNormBf16VecKernel<512><<<grid, 512, 0, ctx.stream()>>>(args);
+    } else {
+      NormAddDualNormBf16VecKernel<kNormThreads><<<grid, kNormThreads, 0, ctx.stream()>>>(args);
+    }
+  });
+}
+
 std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckHcNorm(node); !checked) {
     return checked;
@@ -3097,6 +3853,9 @@ std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tenso
     if (GemmBf16Pinned(node) &&
         internal::TryPinnedBf16Gemm(context, lt.base, lt.size.value(), n, t, k, weights->data,
                                     x->data, node->data, node->type == GGML_TYPE_BF16))
+      return;
+    if (internal::TryHeuristicBf16Gemm(context, lt.base, lt.size.value(), n, t, k, weights->data,
+                                       x->data, node->data, node->type == GGML_TYPE_BF16))
       return;
     const float alpha = 1.0f;
     const float beta = 0.0f;

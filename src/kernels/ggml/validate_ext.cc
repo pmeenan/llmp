@@ -1732,9 +1732,9 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
     return Rejected("no ALiBi, finite non-negative softcap, and no sparse bound");
   }
   const auto head = q->ne[0];
-  if ((head != 64 && head != 96 && head != 128 && head != 256) || k->ne[0] != head ||
-      v->ne[0] != head) {
-    return Rejected("FA2 prefill head sizes 64, 96, 128 and 256, V as wide as K");
+  if ((head != 64 && head != 96 && head != 128 && head != 256 && head != 512) ||
+      k->ne[0] != head || v->ne[0] != head) {
+    return Rejected("FA2 prefill head sizes 64, 96, 128, 256 and 512, V as wide as K");
   }
   std::initializer_list<const ggml_tensor*> operands = {node, q, k, v};
   if (AnyEmpty(operands) || !AllSane(operands)) {
@@ -2054,6 +2054,390 @@ std::expected<void, KernelFailure> CheckRmsNormScaleMulBf16(const ggml_tensor* n
   const ggml_tensor* weight = mul->src[0] == scale ? mul->src[1] : mul->src[0];
   if (detail::Overlap(bf16, norm->src[0]) || detail::Overlap(bf16, weight))
     return Rejected("llmp.rms_norm_scale_mul_bf16's BF16 rows overlap an operand");
+  return {};
+}
+
+bool ConcatRowsPairs(std::span<const ggml_tensor* const> nodes, bool bf16) {
+  const std::size_t min_nodes = 2;
+  const std::size_t max_nodes = bf16 ? 8 : 7;
+  if (nodes.size() < min_nodes || nodes.size() > max_nodes) return false;
+  const std::size_t concats = bf16 ? nodes.size() - 1 : nodes.size();
+  const ggml_tensor* first = nodes[0];
+  if (first == nullptr || first->op != GGML_OP_CONCAT || first->op_params[0] != 1 ||
+      first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first) || first->ne[2] != 1 ||
+      first->ne[3] != 1)
+    return false;
+  const std::int64_t width = first->ne[0];
+  if (width < 1 || width > INT32_MAX) return false;
+  const auto leaf_ok = [&](const ggml_tensor* t) {
+    return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+           t->ne[0] == width && t->ne[1] >= 1 && t->ne[2] == 1 && t->ne[3] == 1;
+  };
+  if (!leaf_ok(first->src[0]) || !leaf_ok(first->src[1])) return false;
+  std::int64_t total_rows = first->src[0]->ne[1] + first->src[1]->ne[1];
+  for (std::size_t k = 1; k < concats; ++k) {
+    const ggml_tensor* c = nodes[k];
+    if (c == nullptr || c->op != GGML_OP_CONCAT || c->op_params[0] != 1 ||
+        c->type != GGML_TYPE_F32 || !ggml_is_contiguous(c) || c->ne[0] != width ||
+        c->ne[2] != 1 || c->ne[3] != 1 || c->src[0] != nodes[k - 1] || !leaf_ok(c->src[1]))
+      return false;
+    total_rows += c->src[1]->ne[1];
+  }
+  const ggml_tensor* last_concat = nodes[concats - 1];
+  if (total_rows != last_concat->ne[1] || total_rows > INT32_MAX) return false;
+  if (bf16) {
+    const ggml_tensor* b = nodes.back();
+    if (b == nullptr || LlmpOpOf(b) != LlmpOp::kBf16 || b->src[0] != last_concat ||
+        b->type != GGML_TYPE_BF16 || !ggml_is_contiguous(b) ||
+        !ggml_are_same_shape(b, last_concat))
+      return false;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckConcatRows(std::span<const ggml_tensor* const> nodes,
+                                                   bool bf16) {
+  if (!ConcatRowsPairs(nodes, bf16))
+    return Rejected("llmp.concat_rows/bf16 requires a contiguous 2-D dim-1 F32 concat chain");
+  const std::size_t concats = bf16 ? nodes.size() - 1 : nodes.size();
+  for (std::size_t k = 0; k < concats; ++k) {
+    if (auto checked = CheckConcat(nodes[k]); !checked) return checked;
+  }
+  if (bf16) {
+    if (auto checked = CheckBf16(nodes.back()); !checked) return checked;
+  }
+  const ggml_tensor* dst = nodes.back();
+  if (detail::Overlap(dst, nodes[0]->src[0]))
+    return Rejected("llmp.concat_rows/bf16 output overlaps a source segment");
+  for (std::size_t k = 0; k < concats; ++k) {
+    if (detail::Overlap(dst, nodes[k]->src[1]))
+      return Rejected("llmp.concat_rows/bf16 output overlaps a source segment");
+  }
+  return {};
+}
+
+bool NormAddNormBf16Pairs(const ggml_tensor* norm1, const ggml_tensor* mul1,
+                          const ggml_tensor* add1, const ggml_tensor* norm2,
+                          const ggml_tensor* mul2, const ggml_tensor* bf16) {
+  if (norm1 == nullptr || mul1 == nullptr || add1 == nullptr || norm2 == nullptr ||
+      norm1->op != GGML_OP_RMS_NORM || mul1->op != GGML_OP_MUL || add1->op != GGML_OP_ADD ||
+      (mul1->src[0] != norm1 && mul1->src[1] != norm1) ||
+      (add1->src[0] != mul1 && add1->src[1] != mul1) || norm2->src[0] != add1 ||
+      !RmsNormMulBf16Pairs(norm2, mul2, bf16))
+    return false;
+  const ggml_tensor* x1 = norm1->src[0];
+  const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+  const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+  return x1 != nullptr && w1 != nullptr && res != nullptr && x1->type == GGML_TYPE_F32 &&
+         w1->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && add1->type == GGML_TYPE_F32 &&
+         ggml_is_contiguous(add1) && ggml_are_same_shape(x1, add1) &&
+         ggml_are_same_shape(res, add1) && x1->nb[0] == sizeof(float) &&
+         x1->nb[1] % sizeof(float) == 0 && res->nb[0] == sizeof(float) &&
+         res->nb[1] % sizeof(float) == 0 && w1->ne[0] == x1->ne[0] &&
+         ggml_nelements(w1) == w1->ne[0] && w1->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckNormAddNormBf16(const ggml_tensor* norm1,
+                                                        const ggml_tensor* mul1,
+                                                        const ggml_tensor* add1,
+                                                        const ggml_tensor* norm2,
+                                                        const ggml_tensor* mul2,
+                                                        const ggml_tensor* bf16) {
+  if (auto checked = CheckRmsNorm(norm1); !checked) return checked;
+  if (auto checked = CheckBinary(mul1, GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckBinary(add1, GGML_OP_ADD); !checked) return checked;
+  if (auto checked = CheckRmsNormMulBf16(norm2, mul2, bf16); !checked) return checked;
+  if (!NormAddNormBf16Pairs(norm1, mul1, add1, norm2, mul2, bf16))
+    return Rejected("llmp.norm_add_norm_bf16 requires packed 2-D F32 post-norm add into pre-norm");
+  const ggml_tensor* x1 = norm1->src[0];
+  const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+  const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+  const ggml_tensor* w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+  if (detail::Overlap(add1, x1) || detail::Overlap(add1, w1) || detail::Overlap(add1, res) ||
+      detail::Overlap(add1, w2) || detail::Overlap(add1, bf16) || detail::Overlap(bf16, x1) ||
+      detail::Overlap(bf16, w1) || detail::Overlap(bf16, res) || detail::Overlap(bf16, w2))
+    return Rejected("llmp.norm_add_norm_bf16 outputs overlap an operand");
+  return {};
+}
+
+bool NormAddNormScaleBf16Pairs(const ggml_tensor* norm1, const ggml_tensor* mul1,
+                               const ggml_tensor* add1, const ggml_tensor* norm2,
+                               const ggml_tensor* scale2, const ggml_tensor* mul2,
+                               const ggml_tensor* bf16) {
+  if (norm1 == nullptr || mul1 == nullptr || add1 == nullptr || norm2 == nullptr ||
+      norm1->op != GGML_OP_RMS_NORM || mul1->op != GGML_OP_MUL || add1->op != GGML_OP_ADD ||
+      (mul1->src[0] != norm1 && mul1->src[1] != norm1) ||
+      (add1->src[0] != mul1 && add1->src[1] != mul1) || norm2->src[0] != add1 ||
+      !RmsNormScaleMulBf16Pairs(norm2, scale2, mul2, bf16))
+    return false;
+  const ggml_tensor* x1 = norm1->src[0];
+  const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+  const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+  return x1 != nullptr && w1 != nullptr && res != nullptr && x1->type == GGML_TYPE_F32 &&
+         w1->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && add1->type == GGML_TYPE_F32 &&
+         ggml_is_contiguous(add1) && ggml_are_same_shape(x1, add1) &&
+         ggml_are_same_shape(res, add1) && x1->nb[0] == sizeof(float) &&
+         x1->nb[1] % sizeof(float) == 0 && res->nb[0] == sizeof(float) &&
+         res->nb[1] % sizeof(float) == 0 && w1->ne[0] == x1->ne[0] &&
+         ggml_nelements(w1) == w1->ne[0] && w1->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckNormAddNormScaleBf16(
+    const ggml_tensor* norm1, const ggml_tensor* mul1, const ggml_tensor* add1,
+    const ggml_tensor* norm2, const ggml_tensor* scale2, const ggml_tensor* mul2,
+    const ggml_tensor* bf16) {
+  if (auto checked = CheckRmsNorm(norm1); !checked) return checked;
+  if (auto checked = CheckBinary(mul1, GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckBinary(add1, GGML_OP_ADD); !checked) return checked;
+  if (auto checked = CheckRmsNormScaleMulBf16(norm2, scale2, mul2, bf16); !checked) return checked;
+  if (!NormAddNormScaleBf16Pairs(norm1, mul1, add1, norm2, scale2, mul2, bf16))
+    return Rejected("llmp.norm_add_norm_scale_bf16 requires packed 2-D F32 post-norm add");
+  const ggml_tensor* x1 = norm1->src[0];
+  const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+  const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+  const ggml_tensor* w2 = mul2->src[0] == scale2 ? mul2->src[1] : mul2->src[0];
+  if (detail::Overlap(add1, x1) || detail::Overlap(add1, w1) || detail::Overlap(add1, res) ||
+      detail::Overlap(add1, w2) || detail::Overlap(add1, bf16) || detail::Overlap(bf16, x1) ||
+      detail::Overlap(bf16, w1) || detail::Overlap(bf16, res) || detail::Overlap(bf16, w2))
+    return Rejected("llmp.norm_add_norm_scale_bf16 outputs overlap an operand");
+  return {};
+}
+
+bool ParallelPostNormPairs(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() != 8 && nodes.size() != 9 && nodes.size() != 12) return false;
+  const ggml_tensor* dn_norm = nodes[0];
+  const ggml_tensor* dn_mul = nodes[1];
+  const ggml_tensor* rt_norm = nodes[2];
+  const ggml_tensor* rt_mul = nodes[3];
+  const ggml_tensor* rt_add = nodes[4];
+  const ggml_tensor* p_norm = nodes[5];
+  const ggml_tensor* p_mul = nodes[6];
+  const ggml_tensor* p_add = nodes[7];
+  if (dn_norm == nullptr || dn_mul == nullptr || rt_norm == nullptr || rt_mul == nullptr ||
+      rt_add == nullptr || p_norm == nullptr || p_mul == nullptr || p_add == nullptr)
+    return false;
+  if (dn_norm->op != GGML_OP_RMS_NORM || dn_mul->op != GGML_OP_MUL ||
+      (dn_mul->src[0] != dn_norm && dn_mul->src[1] != dn_norm) ||
+      rt_norm->op != GGML_OP_RMS_NORM || rt_mul->op != GGML_OP_MUL ||
+      (rt_mul->src[0] != rt_norm && rt_mul->src[1] != rt_norm) || rt_add->op != GGML_OP_ADD ||
+      !((rt_add->src[0] == dn_mul && rt_add->src[1] == rt_mul) ||
+        (rt_add->src[0] == rt_mul && rt_add->src[1] == dn_mul)) ||
+      p_norm->op != GGML_OP_RMS_NORM || p_norm->src[0] != rt_add || p_mul->op != GGML_OP_MUL ||
+      (p_mul->src[0] != p_norm && p_mul->src[1] != p_norm) || p_add->op != GGML_OP_ADD ||
+      (p_add->src[0] != p_mul && p_add->src[1] != p_mul))
+    return false;
+  const ggml_tensor* x_dn = dn_norm->src[0];
+  const ggml_tensor* w_dn = dn_mul->src[0] == dn_norm ? dn_mul->src[1] : dn_mul->src[0];
+  const ggml_tensor* x_rt = rt_norm->src[0];
+  const ggml_tensor* w_rt = rt_mul->src[0] == rt_norm ? rt_mul->src[1] : rt_mul->src[0];
+  const ggml_tensor* w_p = p_mul->src[0] == p_norm ? p_mul->src[1] : p_mul->src[0];
+  const ggml_tensor* res = p_add->src[0] == p_mul ? p_add->src[1] : p_add->src[0];
+  const auto mat_ok = [&](const ggml_tensor* t) {
+    return t != nullptr && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, p_add) &&
+           t->nb[0] == sizeof(float) && t->nb[1] % 16 == 0;
+  };
+  const auto wt_ok = [&](const ggml_tensor* w) {
+    return w != nullptr && w->type == GGML_TYPE_F32 && w->ne[0] == p_add->ne[0] &&
+           ggml_nelements(w) == w->ne[0] && w->nb[0] == sizeof(float);
+  };
+  if (p_add->type != GGML_TYPE_F32 || !ggml_is_contiguous(p_add) || p_add->ne[2] != 1 ||
+      p_add->ne[3] != 1 || p_add->ne[1] < 1 || p_add->ne[1] > INT32_MAX || p_add->ne[0] < 1 ||
+      (p_add->ne[0] & 3) != 0 || p_add->ne[0] > 16384 || !mat_ok(x_dn) || !mat_ok(x_rt) ||
+      !mat_ok(res) || !wt_ok(w_dn) || !wt_ok(w_rt) || !wt_ok(w_p))
+    return false;
+  if (nodes.size() >= 9) {
+    const ggml_tensor* sc_mul = nodes[8];
+    if (sc_mul == nullptr || sc_mul->op != GGML_OP_MUL ||
+        (sc_mul->src[0] != p_add && sc_mul->src[1] != p_add) || sc_mul->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(sc_mul) || !ggml_are_same_shape(sc_mul, p_add))
+      return false;
+    const ggml_tensor* sc = sc_mul->src[0] == p_add ? sc_mul->src[1] : sc_mul->src[0];
+    if (sc == nullptr || sc->type != GGML_TYPE_F32 || ggml_nelements(sc) != 1 ||
+        !ggml_is_contiguous(sc))
+      return false;
+    if (nodes.size() == 12) {
+      if (nodes[9] == nullptr || nodes[9]->src[0] != sc_mul ||
+          !RmsNormMulBf16Pairs(nodes[9], nodes[10], nodes[11]))
+        return false;
+    }
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckParallelPostNorm(
+    std::span<const ggml_tensor* const> nodes) {
+  if (!ParallelPostNormPairs(nodes))
+    return Rejected("llmp.parallel_post_norm requires packed 2-D F32 parallel post-norm chain");
+  if (auto checked = CheckRmsNorm(nodes[0]); !checked) return checked;
+  if (auto checked = CheckBinary(nodes[1], GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckRmsNorm(nodes[2]); !checked) return checked;
+  if (auto checked = CheckBinary(nodes[3], GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckBinary(nodes[4], GGML_OP_ADD); !checked) return checked;
+  if (auto checked = CheckRmsNorm(nodes[5]); !checked) return checked;
+  if (auto checked = CheckBinary(nodes[6], GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckBinary(nodes[7], GGML_OP_ADD); !checked) return checked;
+  if (nodes.size() >= 9) {
+    if (auto checked = CheckBinary(nodes[8], GGML_OP_MUL); !checked) return checked;
+  }
+  if (nodes.size() == 12) {
+    if (auto checked = CheckRmsNormMulBf16(nodes[9], nodes[10], nodes[11]); !checked)
+      return checked;
+  }
+  const ggml_tensor* out_h = nodes.size() >= 9 ? nodes[8] : nodes[7];
+  const ggml_tensor* out_b = nodes.size() == 12 ? nodes[11] : nullptr;
+  const ggml_tensor* x_dn = nodes[0]->src[0];
+  const ggml_tensor* w_dn = nodes[1]->src[0] == nodes[0] ? nodes[1]->src[1] : nodes[1]->src[0];
+  const ggml_tensor* x_rt = nodes[2]->src[0];
+  const ggml_tensor* w_rt = nodes[3]->src[0] == nodes[2] ? nodes[3]->src[1] : nodes[3]->src[0];
+  const ggml_tensor* w_p = nodes[6]->src[0] == nodes[5] ? nodes[6]->src[1] : nodes[6]->src[0];
+  const ggml_tensor* res = nodes[7]->src[0] == nodes[6] ? nodes[7]->src[1] : nodes[7]->src[0];
+  const ggml_tensor* sc =
+      nodes.size() >= 9 ? (nodes[8]->src[0] == nodes[7] ? nodes[8]->src[1] : nodes[8]->src[0])
+                        : nullptr;
+  const ggml_tensor* w_nx =
+      nodes.size() == 12 ? (nodes[10]->src[0] == nodes[9] ? nodes[10]->src[1] : nodes[10]->src[0])
+                         : nullptr;
+  const auto bad_dst = [&](const ggml_tensor* dst) {
+    return detail::Overlap(dst, x_dn) || detail::Overlap(dst, w_dn) ||
+           detail::Overlap(dst, x_rt) || detail::Overlap(dst, w_rt) ||
+           detail::Overlap(dst, w_p) || detail::Overlap(dst, res) ||
+           (sc != nullptr && detail::Overlap(dst, sc)) ||
+           (w_nx != nullptr && detail::Overlap(dst, w_nx));
+  };
+  if (bad_dst(out_h) || (out_b != nullptr && (bad_dst(out_b) || detail::Overlap(out_h, out_b))))
+    return Rejected("llmp.parallel_post_norm outputs overlap an operand");
+  const auto aligned16 = [](const ggml_tensor* t) {
+    return (reinterpret_cast<std::uintptr_t>(t->data) & 15U) == 0;
+  };
+  if (!detail::AlignedEverywhere(x_dn, 16) || !detail::AlignedEverywhere(x_rt, 16) ||
+      !detail::AlignedEverywhere(res, 16) || !aligned16(w_dn) || !aligned16(w_rt) ||
+      !aligned16(w_p) || !aligned16(out_h) ||
+      (w_nx != nullptr && !aligned16(w_nx)) ||
+      (out_b != nullptr && (reinterpret_cast<std::uintptr_t>(out_b->data) & 7U) != 0))
+    return Rejected("llmp.parallel_post_norm requires 16-byte aligned operands");
+  return {};
+}
+
+bool NormAddDualNormBf16Pairs(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() != 10) return false;
+  if (!NormAddNormBf16Pairs(nodes[0], nodes[1], nodes[2], nodes[3], nodes[4], nodes[5]) ||
+      !NormAddNormScaleBf16Pairs(nodes[0], nodes[1], nodes[2], nodes[6], nodes[7], nodes[8],
+                                 nodes[9]))
+    return false;
+  const ggml_tensor* x1 = nodes[0]->src[0];
+  const ggml_tensor* add1 = nodes[2];
+  const ggml_tensor* res = add1->src[0] == nodes[1] ? add1->src[1] : add1->src[0];
+  return (add1->ne[0] & 3) == 0 && add1->ne[0] <= 16384 && x1->nb[1] % 16 == 0 &&
+         res->nb[1] % 16 == 0;
+}
+
+std::expected<void, KernelFailure> CheckNormAddDualNormBf16(
+    std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() != 10) return Rejected("llmp.norm_add_dual_norm_bf16 requires 10 nodes");
+  if (auto checked =
+          CheckNormAddNormBf16(nodes[0], nodes[1], nodes[2], nodes[3], nodes[4], nodes[5]);
+      !checked)
+    return checked;
+  if (auto checked = CheckNormAddNormScaleBf16(nodes[0], nodes[1], nodes[2], nodes[6], nodes[7],
+                                               nodes[8], nodes[9]);
+      !checked)
+    return checked;
+  if (!NormAddDualNormBf16Pairs(nodes))
+    return Rejected("llmp.norm_add_dual_norm_bf16 requires aligned vectorized 2-D F32 operands");
+  const ggml_tensor* x1 = nodes[0]->src[0];
+  const ggml_tensor* w1 = nodes[1]->src[0] == nodes[0] ? nodes[1]->src[1] : nodes[1]->src[0];
+  const ggml_tensor* add1 = nodes[2];
+  const ggml_tensor* res = add1->src[0] == nodes[1] ? add1->src[1] : add1->src[0];
+  const ggml_tensor* wd = nodes[4]->src[0] == nodes[3] ? nodes[4]->src[1] : nodes[4]->src[0];
+  const ggml_tensor* wr = nodes[8]->src[0] == nodes[7] ? nodes[8]->src[1] : nodes[8]->src[0];
+  if (detail::Overlap(nodes[5], nodes[9]) || detail::Overlap(nodes[5], wr) ||
+      detail::Overlap(nodes[9], wd))
+    return Rejected("llmp.norm_add_dual_norm_bf16 outputs overlap");
+  const auto aligned16 = [](const ggml_tensor* t) {
+    return (reinterpret_cast<std::uintptr_t>(t->data) & 15U) == 0;
+  };
+  if (!detail::AlignedEverywhere(x1, 16) || !detail::AlignedEverywhere(res, 16) ||
+      !aligned16(w1) || !aligned16(wd) || !aligned16(wr) || !aligned16(add1) ||
+      (reinterpret_cast<std::uintptr_t>(nodes[5]->data) & 7U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(nodes[9]->data) & 7U) != 0)
+    return Rejected("llmp.norm_add_dual_norm_bf16 requires 16-byte aligned operands");
+  return {};
+}
+
+bool RmsNormMulMoeQuantizePairs(const ggml_tensor* norm, const ggml_tensor* mul,
+                                const ggml_tensor* quantize) {
+  if (norm == nullptr || mul == nullptr || quantize == nullptr || norm->op != GGML_OP_RMS_NORM ||
+      mul->op != GGML_OP_MUL || (mul->src[0] != norm && mul->src[1] != norm) ||
+      LlmpOpOf(quantize) != LlmpOp::kMoeQuantize || quantize->src[0] != mul)
+    return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  const auto k = x != nullptr ? x->ne[0] : 0;
+  return x != nullptr && w != nullptr && x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+         mul->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1 &&
+         x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 && (k % 16 == 0) && k > 0 && k <= 8192 &&
+         w->ne[0] == k && ggml_nelements(w) == k && w->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckRmsNormMulMoeQuantize(const ggml_tensor* norm,
+                                                              const ggml_tensor* mul,
+                                                              const ggml_tensor* quantize) {
+  if (auto checked = CheckRmsNorm(norm); !checked) return checked;
+  if (auto checked = CheckBinary(mul, GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckMoeQuantize(quantize); !checked) return checked;
+  if (!RmsNormMulMoeQuantizePairs(norm, mul, quantize))
+    return Rejected("llmp.rms_norm_mul_moe_quantize requires packed 2-D F32 norm into quantize");
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (!detail::AlignedEverywhere(x, 16) || (reinterpret_cast<std::uintptr_t>(w->data) & 15U) != 0)
+    return Rejected("llmp.rms_norm_mul_moe_quantize requires 16-byte aligned operands");
+  if (detail::Overlap(quantize, x) || detail::Overlap(quantize, w))
+    return Rejected("llmp.rms_norm_mul_moe_quantize output overlaps an operand");
+  return {};
+}
+
+bool RmsNormMulRopeScaledPairs(const ggml_tensor* norm, const ggml_tensor* mul,
+                               const ggml_tensor* rope) {
+  if (norm == nullptr || mul == nullptr || rope == nullptr || norm->op != GGML_OP_RMS_NORM ||
+      mul->op != GGML_OP_MUL || (mul->src[0] != norm && mul->src[1] != norm) ||
+      rope->op != GGML_OP_ROPE || rope->src[0] != mul)
+    return false;
+  const int mode = rope->op_params[2];
+  if (mode != 0 && mode != GGML_ROPE_TYPE_NEOX) return false;
+  float ext_factor = 0.0f;
+  std::memcpy(&ext_factor, rope->op_params + 7, sizeof(float));
+  const bool llama3 = ext_factor < 0.0f && rope->op_params[4] > 0;
+  const bool proportional = rope->op_params[11] != 0;
+  const bool unrounded_yarn = rope->op_params[12] != 0;
+  if ((!llama3 && !proportional) || unrounded_yarn) return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (x == nullptr || w == nullptr || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+      mul->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32)
+    return false;
+  const auto d = x->ne[0];
+  return d > 0 && (d & 3) == 0 && d <= 4096 && x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 &&
+         x->nb[2] % 16 == 0 && x->nb[3] % 16 == 0 && w->ne[0] == d && ggml_nelements(w) == d &&
+         w->nb[0] == sizeof(float) && x->ne[0] == rope->ne[0] && x->ne[1] == rope->ne[1] &&
+         x->ne[2] == rope->ne[2] && x->ne[3] == rope->ne[3];
+}
+
+std::expected<void, KernelFailure> CheckRmsNormMulRopeScaled(const ggml_tensor* norm,
+                                                             const ggml_tensor* mul,
+                                                             const ggml_tensor* rope) {
+  if (auto checked = CheckRmsNorm(norm); !checked) return checked;
+  if (auto checked = CheckBinary(mul, GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckRopeExt(rope); !checked) return checked;
+  if (!RmsNormMulRopeScaledPairs(norm, mul, rope))
+    return Rejected("llmp.rms_norm_mul_rope_scaled requires F32 scaled rope over norm*weight");
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (!detail::AlignedEverywhere(x, 16) || (reinterpret_cast<std::uintptr_t>(w->data) & 15U) != 0)
+    return Rejected("llmp.rms_norm_mul_rope_scaled requires 16-byte aligned operands");
+  const bool exact_inplace = rope->data == x->data && rope->nb[1] == x->nb[1] &&
+                             rope->nb[2] == x->nb[2] && rope->nb[3] == x->nb[3];
+  if (detail::Overlap(rope, w) || (detail::Overlap(rope, x) && !exact_inplace))
+    return Rejected("llmp.rms_norm_mul_rope_scaled output overlaps an operand");
   return {};
 }
 
