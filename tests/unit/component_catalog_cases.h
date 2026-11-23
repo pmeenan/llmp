@@ -559,6 +559,10 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {P("projection_hidden", I(24)), P("stack", I(3)), P("stack_rows", I(40)),
        P("table_rows", I(40)), P("text_rows", I(40)), P("text_width", I(32))},
       {}, {}, Seg(0, 3, 0, 256, 3), {}, {}, false, planner::Phase::kPrefill, 40);
+  // 11c. embedding.sum v1 with packed table_groups (P6b: Breeze-TTS-2).
+  add("embedding.sum", 1, Site::kEmbedding, {.width = 64, .context = 4096},
+      {P("table_groups", I(4)), P("table_rows", I(40))}, {}, {}, Seg(0, 3, 0, 256, 3), {}, {},
+      false, planner::Phase::kPrefill, 40);
 
   // 12. embedding.token v1
   add("embedding.token", 1, Site::kEmbedding, {.width = 64, .context = 4096}, {P("scale", R(8.0))},
@@ -1721,6 +1725,106 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
           .tensors = {},
           .general = true,
           .port_values = {{1.0, 3.0}},
+      }},
+  });
+  // P6b shared component option coverage:
+  // - norm.rms per-head zero-centered (T5Gemma2 q_norm/k_norm)
+  recipes.push_back({
+      .kind = "norm.rms",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "per-head-zero-centered",
+          .ref = MakeRef("norm.rms", 1,
+                         {P("channels", I(16)), P("heads", I(2)), P("eps", R(1.0e-6)),
+                          P("norm_zero_centered", B(true))},
+                         {{"weight", "n.w"}}),
+          .owner = SpatialOwner{0, {4, 1, 16, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {BoundTensor{"n.w", ir::Dense(Encoding::kF32, ir::ShapeOf({8}))}},
+      }},
+  });
+  // - rope.spatial sequence layout with linear scale and Llama-3 scaling
+  recipes.push_back({
+      .kind = "rope.spatial",
+      .version = 1,
+      .cases =
+          {CatalogSpatialCase{
+               .label = "sequence-linear-scale",
+               .ref = MakeRef("rope.spatial", 1,
+                              {P("heads", I(2)), P("base", R(1000000.0)), P("layout", N("sequence")),
+                               P("scale", R(0.125))}),
+               .owner = SpatialOwner{0, {5, 1, 16, 1}},
+           },
+           CatalogSpatialCase{
+               .label = "sequence-llama3-blocked",
+               .ref = MakeRef("rope.spatial", 1,
+                              {P("heads", I(2)), P("base", R(500000.0)), P("layout", N("sequence")),
+                               P("blocks", I(3)), P("llama3", B(true)), P("scale", R(0.03125)),
+                               P("original_context", I(16)), P("low_freq_factor", R(0.001953125)),
+                               P("high_freq_factor", R(0.0078125))}),
+               .owner = SpatialOwner{0, {1, 6, 16, 1}},
+           }},
+  });
+  // - lookup.codebook with scale (T5Gemma2 scaled word embedding)
+  recipes.push_back({
+      .kind = "lookup.codebook",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "scaled",
+          .ref = MakeRef("lookup.codebook", 1,
+                         {P("codebooks", I(1)), P("index", I(0)), P("entries", I(12)),
+                          P("dim", I(8)), P("scale", R(3.5))},
+                         {{"table", "cb.t"}}),
+          .owner = SpatialOwner{0, {1, 1, 1, 1}},
+          .inputs = {SpatialInput{0, 0, {1, 4, 1, 1}, Encoding::kI32}},
+          .links = {SpatialLink{.input = 0, .input_port = 0}},
+          .tensors = {BoundTensor{"cb.t", ir::Dense(Encoding::kF32, ir::ShapeOf({8, 12}))}},
+          .general = true,
+          .port_values = {{0.0, 3.0, 7.0, 11.0}},
+      }},
+  });
+  // - lookup.chosen with offset (Breeze packed codebook embedding table)
+  recipes.push_back({
+      .kind = "lookup.chosen",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "offset",
+          .ref = MakeRef("lookup.chosen", 1,
+                         {P("channel", I(6)), P("entries", I(18)), P("dim", I(4)),
+                          P("offset", I(6))},
+                         {{"table", "ch.t"}}),
+          .owner = SpatialOwner{0, {1, 1, 1, 1}},
+          .inputs = {SpatialInput{0, 0, {1, 2, 8, 1}}},
+          .links = {SpatialLink{.input = 0, .input_port = 0}},
+          .tensors = {BoundTensor{"ch.t", ir::Dense(Encoding::kF32, ir::ShapeOf({4, 18}))}},
+          .general = true,
+          .port_values = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 5.0,
+                           0.0, 0.0}},
+      }},
+  });
+  // - mask.causal bidirectional sliding window (T5Gemma2)
+  recipes.push_back({
+      .kind = "mask.causal",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "bidirectional-window",
+          .ref = MakeRef("mask.causal", 1, {P("window", I(4)), P("bidirectional", B(true))}),
+          .owner = SpatialOwner{0, {7, 1, 4, 1}},
+      }},
+  });
+  // - projection.spatial 3-D sliced transposed weight (Breeze codebooks_head)
+  recipes.push_back({
+      .kind = "projection.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "sliced-transposed",
+          .ref = MakeRef("projection.spatial", 1,
+                         {P("in_channels", I(6)), P("out_channels", I(5)), P("transposed", B(true)),
+                          P("slices", I(3)), P("slice", I(1))},
+                         {{"weight", "p.w"}}),
+          .owner = SpatialOwner{0, {1, 3, 6, 1}},
+          .tensors = {BoundTensor{"p.w", ir::Dense(Encoding::kF32, ir::ShapeOf({5, 6, 3}))}},
       }},
   });
 

@@ -159,6 +159,7 @@ Status EngineSpeech::Setup() {
     if (audio_input_ && audio_input_->mel.style == chat::MelStyle::kWhisper) return SetupWhisper();
     return refuse("the composition has no talker (token stage)");
   }
+  if (architecture() == "BreezeTTSSpeechPipeline") return SetupBreeze();
   if (!decodes_frames())
     return refuse("the composition has no code predictor and codec after its talker");
   if (token_config_.empty()) return refuse("the talker's artifact keeps no config.json");
@@ -255,8 +256,189 @@ std::expected<std::vector<float>, std::string> EngineSpeech::RunSpeakerEncoder(
   return std::move(out->front().values);
 }
 
+std::expected<std::vector<float>, std::string> EngineSpeech::RunTextEncoder(
+    std::span<const std::int32_t> token_ids, const std::function<bool()>& go_on) {
+  if (!breeze_ || stages().typed.size() < 3)
+    return std::unexpected("the speech pipeline has no text encoder stage");
+  if (token_ids.empty()) return std::unexpected("text encoder requires at least one token");
+  const auto t = static_cast<std::uint32_t>(token_ids.size());
+  const PipelineOwner owner{
+      .rows = t,
+      .staged = std::as_bytes(token_ids),
+      .shape = components::SpatialShape{1, t, 1, 1},
+      .segment = 2,
+  };
+  auto out = RunSegment(std::span(&owner, 1), go_on);
+  if (!out) return std::unexpected(out.error());
+  if (out->empty()) return std::unexpected("the text encoder returned no output");
+  // Output is WHCN [T, 1, hidden_size, 1] (channel-major: val[pos + T * c]);
+  // transpose to row-major [T, hidden_size] for PromptMedia injection.
+  const auto& vals = out->front().values;
+  const std::size_t width = breeze_->hidden_size;
+  if (vals.size() != std::size_t{t} * width)
+    return std::unexpected(std::format("text encoder output size {} does not match {} x {}",
+                                       vals.size(), t, width));
+  std::vector<float> rows(vals.size());
+  for (std::size_t pos = 0; pos < t; ++pos) {
+    for (std::size_t c = 0; c < width; ++c) {
+      rows[(pos * width) + c] = vals[pos + (c * t)];
+    }
+  }
+  return rows;
+}
+
+Status EngineSpeech::SetupBreeze() {
+  const auto refuse = [this](std::string why) -> Status {
+    why_not_ = std::move(why);
+    return {};
+  };
+  if (!decodes_frames() || stages().typed.size() < 3)
+    return refuse("the breeze composition requires talker, predictor, codec, and text_encoder");
+  if (token_config_.empty()) return refuse("the breeze talker keeps no config.json");
+  if (codec_config_.empty()) return refuse("the breeze codec keeps no config.json");
+
+  BreezeControls ctrl;
+  {
+    auto doc = base::json::Parse(token_config_);
+    if (!doc || !doc->root().is_object())
+      return refuse("the breeze config.json is not a JSON object");
+    const auto root = doc->root();
+    const auto u32 = [&](const base::json::Value& obj, std::string_view key,
+                         std::uint32_t& into) -> bool {
+      const auto v = obj.find(key);
+      if (!v || !v->int64() || *v->int64() <= 0 ||
+          std::cmp_greater(*v->int64(), std::numeric_limits<std::uint32_t>::max()))
+        return false;
+      into = static_cast<std::uint32_t>(*v->int64());
+      return true;
+    };
+    if (!u32(root, "audio_num_codebooks", ctrl.groups) ||
+        !u32(root, "audio_vocab_size", ctrl.audio_vocab_size) ||
+        !u32(root, "hidden_size", ctrl.hidden_size) ||
+        !u32(root, "text_vocab_size", ctrl.text_vocab_size))
+      return refuse("the breeze config.json lacks required geometry keys");
+    if (const auto bos = root.find("bos_token_id"); bos) {
+      if (!bos->int64() || *bos->int64() < 0 ||
+          std::cmp_greater(*bos->int64(), std::numeric_limits<std::int32_t>::max()) ||
+          std::cmp_greater_equal(*bos->int64(), ctrl.text_vocab_size))
+        return refuse("the breeze config.json bos_token_id is out of range");
+      ctrl.bos_token_id = static_cast<std::int32_t>(*bos->int64());
+    }
+    if (const auto cc = root.find("codec_config"); cc && cc->is_object()) {
+      if (!u32(*cc, "codebook_size", ctrl.codec_size))
+        return refuse("the breeze config.json lacks codec_config.codebook_size");
+    }
+    if (const auto te = root.find("text_encoder_config"); te && te->is_object()) {
+      if (const auto eoi = te->find("eoi_token_index"); eoi) {
+        if (!eoi->int64() || *eoi->int64() < 0 ||
+            std::cmp_greater(*eoi->int64(), std::numeric_limits<std::int32_t>::max()))
+          return refuse("the breeze config.json text_encoder_config.eoi_token_index is invalid");
+        ctrl.eoi_token_index = static_cast<std::int32_t>(*eoi->int64());
+      }
+    }
+    if (const auto st = root.find("text_encoder_special_tokens_config"); st && st->is_object()) {
+      if (const auto spks = st->find("speaker_tokens"); spks && spks->is_array()) {
+        for (std::size_t i = 0; i < spks->size(); ++i) {
+          const auto v = spks->at(i);
+          if (!v.is_string()) continue;
+          std::string_view sv = v.string();
+          if (sv.size() >= 3 && sv.front() == '[' && sv.back() == ']')
+            sv = sv.substr(1, sv.size() - 2);
+          ctrl.speakers.push_back(Lower(sv));
+        }
+      }
+      if (const auto ins = st->find("instruction_tokens"); ins && ins->is_object()) {
+        if (const auto b = ins->find("bos"); b && b->is_string())
+          ctrl.ins_bos = std::string(b->string());
+        if (const auto e = ins->find("eos"); e && e->is_string())
+          ctrl.ins_eos = std::string(e->string());
+      }
+    }
+    if (ctrl.speakers.empty()) ctrl.speakers.emplace_back("s0");
+    std::ranges::sort(ctrl.speakers);
+  }
+  {
+    auto codec = base::json::Parse(codec_config_);
+    if (!codec || !codec->root().is_object())
+      return refuse("the breeze codec config.json is not a JSON object");
+    const auto rate = codec->root().find("output_sample_rate");
+    const auto hz = rate ? rate->int64() : std::nullopt;
+    if (!hz || *hz < 1 || *hz > 384000)
+      return refuse("the breeze codec config.json states no output_sample_rate in (0, 384000]");
+    sample_rate_ = static_cast<std::uint32_t>(*hz);
+  }
+  if (ctrl.codec_size > ctrl.audio_vocab_size ||
+      token()->logit_width() != ctrl.audio_vocab_size + 1)
+    return refuse("the breeze talker head does not match audio_vocab_size + 1");
+
+  // Parse Breeze generation_config.json (depth_decoder_* keys).
+  bool do_sample = true, dd_sample = true;
+  float temperature = 0.9F, top_p = 1.0F, dd_temperature = 0.9F, dd_top_p = 1.0F;
+  std::uint32_t top_k = 50, dd_top_k = 50;
+  float repetition_penalty = 1.1F;
+  std::uint32_t max_new_tokens = 750;
+  if (!token_generation_.empty()) {
+    auto doc = base::json::Parse(token_generation_);
+    if (!doc || !doc->root().is_object())
+      return refuse("the breeze generation_config.json is not a JSON object");
+    const auto root = doc->root();
+    const auto flag = [&](std::string_view key, bool& into) {
+      if (const auto v = root.find(key); v && v->is_bool()) into = v->boolean();
+    };
+    const auto real = [&](std::string_view key, float& into, double lo, double hi) {
+      if (const auto v = root.find(key); v && v->float64() && *v->float64() > lo &&
+                                         *v->float64() <= hi)
+        into = static_cast<float>(*v->float64());
+    };
+    const auto count = [&](std::string_view key, std::uint32_t& into, bool pos) {
+      if (const auto v = root.find(key);
+          v && v->int64() && *v->int64() >= (pos ? 1 : 0) &&
+          std::cmp_less_equal(*v->int64(), std::numeric_limits<std::uint32_t>::max()))
+        into = static_cast<std::uint32_t>(*v->int64());
+    };
+    flag("do_sample", do_sample);
+    flag("depth_decoder_do_sample", dd_sample);
+    real("temperature", temperature, 0, 100);
+    real("depth_decoder_temperature", dd_temperature, 0, 100);
+    real("top_p", top_p, 0, 1);
+    real("depth_decoder_top_p", dd_top_p, 0, 1);
+    count("top_k", top_k, false);
+    count("depth_decoder_top_k", dd_top_k, false);
+    real("repetition_penalty", repetition_penalty, 0, 100);
+    count("max_new_tokens", max_new_tokens, true);
+  }
+
+  breeze_ = std::move(ctrl);
+  rules_ = {};
+  rules_.groups = breeze_->groups;
+  rules_.eos = static_cast<std::int32_t>(breeze_->audio_vocab_size);  // 2051
+  rules_.min_frames = 1;
+  rules_.suppress_first = static_cast<std::int32_t>(breeze_->codec_size);  // 2048
+  rules_.suppress_end = static_cast<std::int32_t>(breeze_->audio_vocab_size);  // 2051
+  rules_.row = [groups = breeze_->groups](std::span<const std::int32_t> codes,
+                                          std::span<const std::int32_t>, std::size_t) {
+    std::vector<std::int32_t> out(groups, 0);
+    for (std::size_t g = 0; g < groups && g < codes.size(); ++g) out[g] = codes[g];
+    return out;
+  };
+  defaults_ = {};
+  stated_code0_ = execution::SamplingParams{
+      .temperature = temperature, .top_k = top_k, .top_p = top_p};
+  stated_codes_ = execution::SamplingParams{
+      .temperature = dd_temperature, .top_k = dd_top_k, .top_p = dd_top_p};
+  if (do_sample) defaults_.code0 = stated_code0_;
+  if (dd_sample) defaults_.codes = stated_codes_;
+  defaults_.repetition_penalty = repetition_penalty;
+  max_new_tokens_ = max_new_tokens;
+  voices_.SetEncoders({});
+  serves_ = true;
+  why_not_.clear();
+  return {};
+}
+
 std::vector<std::string> EngineSpeech::speakers() const {
   if (kokoro_) return kokoro_voices_;
+  if (breeze_) return breeze_->speakers;
   std::vector<std::string> out;
   if (controls_)
     for (const auto& s : controls_->speakers) out.push_back(s.name);
@@ -319,6 +501,97 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     in.kokoro_chunks = std::move(*chunks);
     in.kokoro_voice = std::move(voice);
     in.speed = request.speed;
+    in.choice.seed = request.seed.value_or(service_detail::RandomSeed());
+    return in;
+  }
+  if (breeze_) {
+    const auto& b = *breeze_;
+    if (request.speed != 1.0F)
+      return std::unexpected(
+          Refusal(std::format("model '{}' synthesizes at its own rate only (speed 1)", name()),
+                  "speed", "unsupported_parameter"));
+    if (request.stream)
+      return std::unexpected(
+          Refusal(std::format("model '{}' returns its waveform whole (stream false)", name()),
+                  "stream", "unsupported_parameter"));
+    if (auto refused = RefuseCloning(request, name(), &voices_))
+      return std::unexpected(std::move(*refused));
+    if (request.language && !request.language->empty() && Lower(*request.language) != "auto")
+      return std::unexpected(Refusal(
+          std::format("model '{}' does not take an explicit language parameter (use auto or omit)",
+                      name()),
+          "language", "unsupported_parameter"));
+    std::string spk = Lower(request.voice);
+    if (spk.size() >= 3 && spk.front() == '[' && spk.back() == ']')
+      spk = spk.substr(1, spk.size() - 2);
+    if (spk.empty()) spk = b.speakers.front();
+    if (!std::ranges::binary_search(b.speakers, spk)) {
+      std::string names;
+      for (const auto& s : b.speakers) names += (names.empty() ? "" : ", ") + s;
+      return std::unexpected(
+          Refusal(std::format("voice '{}' is not one of model '{}''s speakers ({})", request.voice,
+                              name(), names),
+                  "voice"));
+    }
+    // Format as uppercase speaker tag `[S0]` + optional `<ins_bos>instruction<ins_eos>` + text.
+    std::string spk_tag = "[";
+    for (char ch : spk) spk_tag.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+    spk_tag.push_back(']');
+    std::string rendered;
+    std::vector<tokenizer::SpecialSpan> spans;
+    spans.push_back({0, spk_tag.size()});
+    rendered.append(spk_tag);
+    if (request.instructions && !request.instructions->empty()) {
+      spans.push_back({rendered.size(), b.ins_bos.size()});
+      rendered.append(b.ins_bos);
+      rendered.append(*request.instructions);
+      spans.push_back({rendered.size(), b.ins_eos.size()});
+      rendered.append(b.ins_eos);
+    }
+    rendered.append(request.input);
+    const auto* talker = token();
+    std::vector<tokenizer::TokenId> encoded;
+    if (auto ok = talker->tokenizer().EncodeMarked(rendered, spans, {}, encoded); !ok)
+      return std::unexpected(
+          Refusal(std::format("the text does not tokenize: {}", ok.error().ToString()), "input"));
+    std::vector<std::int32_t> text_ids;
+    text_ids.reserve(encoded.size() + 1);
+    text_ids.push_back(b.bos_token_id);
+    for (const auto id : encoded) {
+      if (id == static_cast<tokenizer::TokenId>(b.eoi_token_index))
+        return std::unexpected(Refusal("input contains unsupported EOI token", "input"));
+      if (id < 0 || std::cmp_greater_equal(id, b.text_vocab_size))
+        return std::unexpected(Refusal("input token ID exceeds text encoder vocabulary", "input"));
+      text_ids.push_back(static_cast<std::int32_t>(id));
+    }
+    const std::uint64_t context = talker->usable_context();
+    if (text_ids.size() + 1 > context)
+      return std::unexpected(
+          Refusal(std::format("the text's prompt is {} rows, past the talker's context of {}",
+                              text_ids.size(), context),
+                  "input", "context_length_exceeded"));
+    FrameInput in;
+    in.breeze_text_ids = std::move(text_ids);
+    in.tokens.assign(in.breeze_text_ids.size(), 0);
+    in.side.assign(in.breeze_text_ids.size() * b.groups, -1);
+    in.max_frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        max_new_tokens_ > 0 ? max_new_tokens_ : 750, context - in.tokens.size()));
+    in.choice = defaults_;
+    const auto adjust = [&](std::optional<execution::SamplingParams>& p,
+                            const execution::SamplingParams& stated) {
+      if (request.temperature && *request.temperature == 0.0F) {
+        p.reset();
+        return;
+      }
+      if (!p && !request.temperature && !request.top_k && !request.top_p) return;
+      if (!p) p = stated;
+      if (request.temperature) p->temperature = *request.temperature;
+      if (request.top_k) p->top_k = *request.top_k;
+      if (request.top_p) p->top_p = *request.top_p;
+    };
+    adjust(in.choice.code0, stated_code0_);
+    adjust(in.choice.codes, stated_codes_);
+    if (request.repetition_penalty) in.choice.repetition_penalty = *request.repetition_penalty;
     in.choice.seed = request.seed.value_or(service_detail::RandomSeed());
     return in;
   }
@@ -524,6 +797,55 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
 std::expected<void, api::Error> EngineSpeech::ResolveVoice(FrameInput& input,
                                                            const std::function<bool()>& go_on,
                                                            RequestMemory* memory) {
+  if (breeze_ && !input.breeze_text_ids.empty() && input.prompt_embeddings.empty()) {
+    if (go_on && !go_on()) {
+      return std::unexpected(api::Error{.status = 499,
+                                        .type = "cancelled",
+                                        .message = "speech cancelled before text encoding",
+                                        .param = {},
+                                        .code = "cancelled"});
+    }
+    const std::uint64_t embed_bytes =
+        static_cast<std::uint64_t>(input.breeze_text_ids.size()) * breeze_->hidden_size *
+        sizeof(float);
+    std::shared_ptr<MemoryCharge> charge;
+    MemoryCharge transpose_charge;
+    if (memory != nullptr && embed_bytes > 0) {
+      charge = std::make_shared<MemoryCharge>();
+      if (!charge->Add(*memory, embed_bytes))
+        return std::unexpected(api::MemoryRefusal(*memory, embed_bytes, "breeze text embeddings"));
+      // Account for the transient 2 * embed_bytes peak while RunTextEncoder
+      // transposes WHCN output into row-major prompt_embeddings; released on return.
+      if (!transpose_charge.Add(*memory, embed_bytes))
+        return std::unexpected(
+            api::MemoryRefusal(*memory, embed_bytes, "breeze text encoder transpose buffer"));
+    }
+    auto embeds = RunTextEncoder(input.breeze_text_ids, go_on);
+    if (!embeds) {
+      if (go_on && !go_on()) {
+        return std::unexpected(api::Error{.status = 499,
+                                          .type = "cancelled",
+                                          .message = "speech cancelled during text encoding",
+                                          .param = {},
+                                          .code = "cancelled"});
+      }
+      return std::unexpected(api::Error{.status = 500,
+                                        .type = "server_error",
+                                        .message = "text encoder failed: " + embeds.error(),
+                                        .param = {},
+                                        .code = "server_error"});
+    }
+    if (go_on && !go_on()) {
+      return std::unexpected(api::Error{.status = 499,
+                                        .type = "cancelled",
+                                        .message = "speech cancelled during text encoding",
+                                        .param = {},
+                                        .code = "cancelled"});
+    }
+    input.prompt_embeddings = std::move(*embeds);
+    input.prompt_charge = std::move(charge);
+    return {};
+  }
   if (input.reference_pcm.empty() || !input.speaker_embedding.empty()) return {};
   if (go_on && !go_on()) {
     return std::unexpected(api::Error{.status = 499,
@@ -590,7 +912,10 @@ std::expected<std::vector<std::vector<float>>, std::string> EngineSpeech::Synthe
   batch.reserve(inputs.size());
   for (const auto* input : inputs) batch.push_back(*input);
   for (auto& item : batch) {
-    if (item.reference_pcm.empty() || !item.speaker_embedding.empty()) continue;
+    const bool needs_breeze =
+        breeze_ && !item.breeze_text_ids.empty() && item.prompt_embeddings.empty();
+    const bool needs_voice = !item.reference_pcm.empty() && item.speaker_embedding.empty();
+    if (!needs_breeze && !needs_voice) continue;
     auto resolved = ResolveVoice(item, item.go_on ? item.go_on : go_on, memory);
     if (!resolved) return std::unexpected(resolved.error().message);
   }

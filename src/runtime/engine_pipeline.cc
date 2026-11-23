@@ -1418,7 +1418,15 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
       std::vector<std::int32_t> side;
       std::vector<std::int32_t> token;
       std::span<const Llm::PromptMedia> media;
-      if (first && inputs[i].speaker_row && !inputs[i].speaker_embedding.empty()) {
+      if (first && !inputs[i].prompt_embeddings.empty()) {
+        media_storage[i][0] = Llm::PromptMedia{
+            .first = 0,
+            .rows = static_cast<std::uint32_t>(inputs[i].tokens.size()),
+            .values = inputs[i].prompt_embeddings,
+            .bidirectional = false,
+        };
+        media = media_storage[i];
+      } else if (first && inputs[i].speaker_row && !inputs[i].speaker_embedding.empty()) {
         media_storage[i][0] = Llm::PromptMedia{
             .first = *inputs[i].speaker_row,
             .rows = 1,

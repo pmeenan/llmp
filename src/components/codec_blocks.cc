@@ -145,6 +145,12 @@ constexpr std::array kCodebookParams{
               .least = 0.0,
               .most = 1.0,
               .fallback = 0.0},
+    ParamSpec{.name = "scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1.0e-6,
+              .most = 1.0e6,
+              .fallback = 1.0},
 };
 constexpr std::array kCodebookRoles{
     WeightRole{.name = "table", .encodings = kNormEncodings},
@@ -190,6 +196,8 @@ std::expected<SpatialValue, std::string> CodebookEmit(SpatialFragment& f) {
                                 std::numeric_limits<float>::max());
     rows = b.Div(rows, counts);
   }
+  if (const double scale = f.instance.params.Real("scale"); scale != 1.0)
+    rows = b.Scale(rows, static_cast<float>(scale), 0.0F);
   return SpatialValue{
       b.Reshape(b.Cont(b.Transpose(rows)), ir::ShapeOf({out->width, out->height, d, 1})), *out};
 }
@@ -210,6 +218,7 @@ std::expected<void, std::string> CodebookReference(SpatialRefIO& io) {
   if (table.size() != d * n || usage.size() != (normalized ? n : 0))
     return std::unexpected("a codebook lookup reference's tables differ");
   const double eps = static_cast<float>(io.instance.params.Real("eps"));
+  const double scale = static_cast<float>(io.instance.params.Real("scale"));
   io.output.assign(t * d, 0.0);
   for (std::uint64_t p = 0; p < t; ++p) {
     const double code = io.input[q + (k * p)];
@@ -217,16 +226,17 @@ std::expected<void, std::string> CodebookReference(SpatialRefIO& io) {
       return std::unexpected("a codebook lookup reference's code is outside its codebook");
     const auto row = static_cast<std::uint64_t>(code);
     const double count = normalized ? std::max<double>(usage[row], eps) : 1.0;
-    for (std::uint64_t c = 0; c < d; ++c) io.output[p + (t * c)] = table[c + (d * row)] / count;
+    for (std::uint64_t c = 0; c < d; ++c)
+      io.output[p + (t * c)] = (table[c + (d * row)] / count) * scale;
   }
   return {};
 }
 // Cont, view, cont, reshape, rows (and their widening), the usage's reshape, rows,
-// widening, clamp and quotient, transpose, cont, reshape.
+// widening, clamp and quotient, optional scale, transpose, cont, reshape.
 const SpatialOps kCodebook{.infer_shape = CodebookShape,
                            .emit = CodebookEmit,
                            .reference = CodebookReference,
-                           .max_nodes = 16,
+                           .max_nodes = 17,
                            .input_encoding = format::Encoding::kI32};
 
 // ------------------------------------------------------------ sample.rows
@@ -323,10 +333,11 @@ constexpr std::array kChosenParams{
     Int("channel", 1, 1 << 24),
     Int("entries", 1, 1 << 24),
     Int("dim", 1, 65536),
+    OptionalInt("offset", 0, 1 << 24, 0),
 };
 constexpr std::array kChosenRoles{WeightRole{.name = "table", .encodings = kNormEncodings}};
 std::expected<std::vector<RoleShape>, std::string> ChosenRoles(const Instance& in) {
-  if (in.site != Site::kLayer || U(in, "channel") > U(in, "entries"))
+  if (in.site != Site::kLayer || U(in, "offset") + U(in, "channel") > U(in, "entries"))
     return std::unexpected("a chosen row's lookup needs a layer and a table of every token");
   return std::vector{Role(0, {U(in, "dim"), U(in, "entries")})};
 }
@@ -334,7 +345,8 @@ std::expected<SpatialShape, std::string> ChosenShape(const Instance& in, Spatial
                                                      std::optional<SpatialShape> auxiliary) {
   if (auxiliary || !SpatialElements(s) || s.width != 1 || s.images != 1 || s.height == 0 ||
       s.height > std::uint64_t{INT32_MAX} || s.channels != U(in, "channel") + 2 ||
-      U(in, "channel") > U(in, "entries") || !SpatialElements({1, s.height, U(in, "dim"), 1}))
+      U(in, "offset") + U(in, "channel") > U(in, "entries") ||
+      !SpatialElements({1, s.height, U(in, "dim"), 1}))
     return std::unexpected("a chosen row's lookup reads a row sample [1, rows, vocabulary + 2]");
   return SpatialShape{1, s.height, U(in, "dim"), 1};
 }
@@ -347,7 +359,10 @@ std::expected<SpatialValue, std::string> ChosenEmit(SpatialFragment& f) {
   // The token channel: rows contiguous in [1, rows, C] WHCN.
   const auto tokens = b.View(b.Cont(f.input), ir::ShapeOf({t}), {4, t * 4, t * 4, t * 4},
                              U(f.instance, "channel") * t * 4);
-  const auto ids = b.Convert(b.Cont(tokens), format::Encoding::kI32);
+  auto shifted = b.Cont(tokens);
+  if (const std::uint64_t offset = U(f.instance, "offset"); offset != 0)
+    shifted = b.Scale(shifted, 1.0F, static_cast<float>(offset));
+  const auto ids = b.Convert(shifted, format::Encoding::kI32);
   const auto rows = F32(b, b.GetRows(f.weights[0], ids));  // [dim, T]
   return SpatialValue{b.Reshape(b.Cont(b.Transpose(rows)), ir::ShapeOf({1, t, out->channels, 1})),
                       *out};
@@ -361,21 +376,23 @@ std::expected<void, std::string> ChosenReference(SpatialRefIO& io) {
   const std::uint64_t t = io.shape.height;
   const std::uint64_t d = out->channels;
   const std::uint64_t n = U(io.instance, "entries");
+  const std::uint64_t offset = U(io.instance, "offset");
   const auto& table = (*w)[0];
   if (table.size() != d * n) return std::unexpected("a chosen row's lookup table differs");
   io.output.assign(t * d, 0.0);
   for (std::uint64_t p = 0; p < t; ++p) {
     const double code = io.input[p + (t * U(io.instance, "channel"))];
-    if (!(code >= 0) || code >= static_cast<double>(n) || code != std::floor(code))
+    if (!(code >= 0) || code + static_cast<double>(offset) >= static_cast<double>(n) ||
+        code != std::floor(code))
       return std::unexpected("a chosen row's token is outside its table");
-    const auto row = static_cast<std::uint64_t>(code);
+    const auto row = static_cast<std::uint64_t>(code) + offset;
     for (std::uint64_t c = 0; c < d; ++c) io.output[p + (t * c)] = table[c + (d * row)];
   }
   return {};
 }
-// Cont, view, cont, convert, rows (and widening), transpose, cont, reshape.
+// Cont, view, cont, optional scale, convert, rows (and widening), transpose, cont, reshape.
 const SpatialOps kChosen{
-    .infer_shape = ChosenShape, .emit = ChosenEmit, .reference = ChosenReference, .max_nodes = 10};
+    .infer_shape = ChosenShape, .emit = ChosenEmit, .reference = ChosenReference, .max_nodes = 11};
 
 // ---------------------------------------------------------------- conv.causal
 
@@ -755,11 +772,15 @@ const SpatialOps kScale{ScaleShape, ScaleEmit, ScaleReference, 4};
 // later step, within `window` steps. attention.spatial's `blocks` applies
 // it to every sequence alone, so neither grows with F (slice P6a-2e).
 constexpr std::array kMaskParams{OptionalInt("window", 0, 1 << 30, 0),
-                                 OptionalInt("blocks", 0, 1 << 16, 0)};
+                                 OptionalInt("blocks", 0, 1 << 16, 0),
+                                 OptionalFlag("bidirectional")};
 constexpr float kHidden = -1.0e30F;
 std::expected<SpatialShape, std::string> MaskShape(const Instance& in, SpatialShape s,
                                                    std::optional<SpatialShape> auxiliary) {
   const std::uint64_t blocks = U(in, "blocks");
+  const bool bidirectional = in.params.Flag("bidirectional");
+  if (bidirectional && blocks != 0)
+    return std::unexpected("a bidirectional mask does not take blocks");
   const bool fits = blocks == 0 ? Sequence(s, 0)
                                 : (s.width == 1 || s.height == 1) && s.images == 1 &&
                                       SpatialElements(s) && s.width * s.height % blocks == 0;
@@ -786,14 +807,33 @@ ir::TensorId CausalRows(ir::Builder& b, std::uint64_t t, std::uint64_t seen) {
   return b.Cont(b.View(rows, ir::ShapeOf({t, t}),
                        {4, ((2 * t) - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
 }
+// Symmetric bidirectional local window (T5Gemma2): key c of query p visible iff
+// (p >= c && p - c < left) || (c > p && c - p < right), where
+// left = (window + 1) / 2, right = window / 2 + 1.
+ir::TensorId BidirectionalRows(ir::Builder& b, std::uint64_t t, std::uint64_t window) {
+  if (window == 0) return b.Fill(ir::ShapeOf({t, t}), 0.0F);
+  const std::uint64_t left = std::min<std::uint64_t>((window + 1) / 2, t);
+  const std::uint64_t right = std::min<std::uint64_t>((window / 2) + 1, t);
+  const std::uint64_t pre_hidden = t - left;
+  const std::uint64_t visible = left + right - 1;
+  const std::uint64_t post_hidden = (2 * t) - pre_hidden - visible;
+  auto u = b.Fill(ir::ShapeOf({visible}), 0.0F);
+  if (pre_hidden > 0) u = b.Concat(b.Fill(ir::ShapeOf({pre_hidden}), kHidden), u, 0);
+  if (post_hidden > 0) u = b.Concat(u, b.Fill(ir::ShapeOf({post_hidden}), kHidden), 0);
+  const auto rows = b.Repeat(b.Reshape(u, ir::ShapeOf({2 * t, 1})), ir::ShapeOf({2 * t, t}));
+  return b.Cont(b.View(rows, ir::ShapeOf({t, t}),
+                       {4, ((2 * t) - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
+}
 std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
   auto out = MaskShape(f.instance, f.shape, std::nullopt);
   if (!out || !f.weights.empty() || f.auxiliary || f.carry)
     return std::unexpected("a causal mask's operands differ");
   auto& b = f.builder;
   const std::uint64_t t = out->width;
-  return SpatialValue{b.Reshape(CausalRows(b, t, Seen(f.instance, t)), ir::ShapeOf({t, t, 1, 1})),
-                      *out};
+  const ir::TensorId mat = f.instance.params.Flag("bidirectional")
+                               ? BidirectionalRows(b, t, U(f.instance, "window"))
+                               : CausalRows(b, t, Seen(f.instance, t));
+  return SpatialValue{b.Reshape(mat, ir::ShapeOf({t, t, 1, 1})), *out};
 }
 std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
   auto out = MaskShape(io.instance, io.shape, io.auxiliary_shape);
@@ -801,8 +841,21 @@ std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a causal mask reference's operands differ");
   const std::uint64_t t = out->width;
-  const std::uint64_t seen = Seen(io.instance, t);
   io.output.assign(t * t, kHidden);
+  if (io.instance.params.Flag("bidirectional")) {
+    const std::uint64_t window = U(io.instance, "window");
+    if (window == 0) {
+      std::ranges::fill(io.output, 0.0);
+    } else {
+      const std::uint64_t left = (window + 1) / 2;
+      const std::uint64_t right = (window / 2) + 1;
+      for (std::uint64_t p = 0; p < t; ++p)
+        for (std::uint64_t c = 0; c < t; ++c)
+          if ((p >= c && p - c < left) || (c > p && c - p < right)) io.output[c + (t * p)] = 0.0;
+    }
+    return {};
+  }
+  const std::uint64_t seen = Seen(io.instance, t);
   for (std::uint64_t p = 0; p < t; ++p)
     for (std::uint64_t c = 0; c <= p && c < t; ++c)
       if (c + seen > p) io.output[c + (t * p)] = 0.0;

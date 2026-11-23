@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "components/defs.h"
+#include "components/rotation_reference.h"
 #include "components/spatial.h"
 #include "components/spatial_stream.h"
 #include "ir/op.h"
@@ -800,6 +801,32 @@ constexpr std::array kRopeParams{
               .least = 0,
               .most = 65536,
               .fallback = 0},
+    // Frequency scale (1.0 / factor for linear or Llama-3 RoPE scaling).
+    ParamSpec{.name = "scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1.0e-6,
+              .most = 1.0e6,
+              .fallback = 1.0},
+    ParamSpec{.name = "llama3", .type = ParamType::kBool, .required = false, .fallback = 0},
+    ParamSpec{.name = "original_context",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1 << 24,
+              .fallback = 0},
+    ParamSpec{.name = "low_freq_factor",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1.0e-6,
+              .most = 1.0e6,
+              .fallback = 1.0},
+    ParamSpec{.name = "high_freq_factor",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1.0e-6,
+              .most = 1.0e6,
+              .fallback = 4.0},
 };
 bool VisionLayout(const Instance& in) { return in.params.Name("layout") == "vision"; }
 bool SequenceLayout(const Instance& in) { return in.params.Name("layout") == "sequence"; }
@@ -820,7 +847,12 @@ std::expected<SpatialShape, std::string> RopeShape(const Instance& in, SpatialSh
       (SequenceLayout(in) && in.params.Int("blocks") == 0 && shape.height != 1) ||
       (in.params.Int("blocks") != 0 &&
        (!SequenceLayout(in) || (shape.width != 1 && shape.height != 1) ||
-        shape.width * shape.height % static_cast<std::uint64_t>(in.params.Int("blocks")) != 0)))
+        shape.width * shape.height % static_cast<std::uint64_t>(in.params.Int("blocks")) != 0)) ||
+      (!SequenceLayout(in) && in.params.Real("scale") != 1.0) ||
+      (in.params.Flag("llama3") &&
+       (!SequenceLayout(in) || in.params.Int("original_context") <= 0 ||
+        in.params.Real("low_freq_factor") <= 0.0 ||
+        in.params.Real("high_freq_factor") < in.params.Real("low_freq_factor"))))
     return std::unexpected("an axial rotation's heads or grid do not fit its value");
   return shape;
 }
@@ -877,9 +909,15 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
     const auto steps = blocks == 0 ? px : GridPositions(b, iota, n / blocks, blocks, false);
     x = b.Rope(x, steps, {},
                {.mode = ir::RopeMode::kNeox,
+                .llama3 = f.instance.params.Flag("llama3"),
                 .dims = static_cast<std::uint32_t>(d),
                 .offset = 0,
-                .base = base});
+                .original_context =
+                    static_cast<std::uint32_t>(f.instance.params.Int("original_context")),
+                .base = base,
+                .scale = static_cast<float>(f.instance.params.Real("scale")),
+                .beta_fast = static_cast<float>(f.instance.params.Real("high_freq_factor")),
+                .beta_slow = static_cast<float>(f.instance.params.Real("low_freq_factor"))});
   } else if (VisionLayout(f.instance)) {
     // GGML's VISION over d / 2 pairs: positions (row, column, row, column).
     const auto quarter = static_cast<std::uint32_t>(d / 4);
@@ -925,23 +963,29 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
   io.output.assign(io.input.begin(), io.input.end());
   if (SequenceLayout(io.instance)) {
     // Pairs (i, i + d / 2) of the whole head at the frame's index.
-    const std::uint64_t half = d / 2;
-    const float step = std::pow(base, -2.0F / static_cast<float>(d));
     const auto blocks = static_cast<std::uint64_t>(io.instance.params.Int("blocks"));
-    for (std::uint64_t t = 0; t < n; ++t)
-      for (std::uint64_t head = 0; head < heads; ++head) {
-        auto theta = static_cast<float>(blocks == 0 ? t : t / (n / blocks));
-        for (std::uint64_t i = 0; i < half; ++i, theta *= step) {
-          const double c = std::cos(static_cast<double>(theta));
-          const double s = std::sin(static_cast<double>(theta));
-          const auto a = t + (n * ((head * d) + i));
-          const auto bb = t + (n * ((head * d) + i + half));
-          const double x0 = io.input[a];
-          const double x1 = io.input[bb];
-          io.output[a] = (x0 * c) - (x1 * s);
-          io.output[bb] = (x0 * s) + (x1 * c);
-        }
-      }
+    const ir::RopeParams rp{
+        .mode = ir::RopeMode::kNeox,
+        .llama3 = io.instance.params.Flag("llama3"),
+        .dims = static_cast<std::uint32_t>(d),
+        .offset = 0,
+        .original_context =
+            static_cast<std::uint32_t>(io.instance.params.Int("original_context")),
+        .base = base,
+        .scale = static_cast<float>(io.instance.params.Real("scale")),
+        .beta_fast = static_cast<float>(io.instance.params.Real("high_freq_factor")),
+        .beta_slow = static_cast<float>(io.instance.params.Real("low_freq_factor"))};
+    std::vector<double> row(static_cast<std::size_t>(heads * d));
+    for (std::uint64_t t = 0; t < n; ++t) {
+      for (std::uint64_t h = 0; h < heads; ++h)
+        for (std::uint64_t c = 0; c < d; ++c)
+          row[(h * d) + c] = io.input[t + (n * ((h * d) + c))];
+      const auto pos = static_cast<std::int64_t>(blocks == 0 ? t : t / (n / blocks));
+      RotateHeads(row, heads, d, rp, pos);
+      for (std::uint64_t h = 0; h < heads; ++h)
+        for (std::uint64_t c = 0; c < d; ++c)
+          io.output[t + (n * ((h * d) + c))] = row[(h * d) + c];
+    }
     return {};
   }
   if (VisionLayout(io.instance)) {

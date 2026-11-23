@@ -129,7 +129,7 @@ std::expected<std::vector<RoleShape>, std::string> NormShapes(const Instance& in
     return std::unexpected("norm channels exceed stream width bound");
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   if (width % heads != 0) return std::unexpected("norm channels are not whole heads");
-  if (heads != 1 && (in.params.Name("norm") == "layer" || in.params.Flag("norm_zero_centered")))
+  if (heads != 1 && in.params.Name("norm") == "layer")
     return std::unexpected("a per-head norm is an RMS norm of its own weight");
   if (!in.params.Flag("scaled")) {
     if (in.params.Flag("norm_zero_centered"))
@@ -156,7 +156,11 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
     const auto group = NormChannels(f.instance) / heads;
     auto out =
         f.b.RmsNorm(f.b.Reshape(f.b.Cont(f.stream), ir::ShapeOf({group, heads * rows})), eps);
-    if (f.instance.params.Flag("scaled")) out = f.b.Mul(out, NormScale(f.b, f.Weight(0)));
+    if (f.instance.params.Flag("scaled")) {
+      ir::TensorId weight = NormScale(f.b, f.Weight(0));
+      if (f.instance.params.Flag("norm_zero_centered")) weight = f.b.Scale(weight, 1.0F, 1.0F);
+      out = f.b.Mul(out, weight);
+    }
     FragmentOut result{.stream = f.b.Reshape(out, shape)};
     if (emit_features) result.features = pre_norm ? f.stream : result.stream;
     return result;
@@ -192,7 +196,17 @@ std::expected<void, std::string> NormReference(RefIO& io) {
     // Per head (rows of width / heads) or unweighted (RmsRows' empty w).
     if (in.params.Name("norm") == "layer" && heads != 1)
       return std::unexpected("norm reference: a per-head layer norm");
-    const auto w = scaled ? std::span<const float>(io.weights.at(0)) : std::span<const float>{};
+    std::vector<float> shifted;
+    std::span<const float> w;
+    if (scaled) {
+      if (in.params.Flag("norm_zero_centered")) {
+        shifted = io.weights.at(0);
+        for (float& value : shifted) value += 1.0F;
+        w = shifted;
+      } else {
+        w = io.weights.at(0);
+      }
+    }
     if (in.params.Name("norm") == "layer") {
       LayerRows(io.stream, width, F32(in.params.Real("eps")), w);
     } else {
@@ -1029,8 +1043,8 @@ const SpatialOps kNormRmsSpatial{.infer_shape = RmsSpatialShape,
                                  .reference = RunSpatialStreamReference<>,
                                  // The channel-rows adapter's nodes and a
                                  // per-head norm's cont, two reshapes, norm,
-                                 // convert and mul.
-                                 .max_nodes = 14};
+                                 // convert, optional scale and mul.
+                                 .max_nodes = 15};
 const SpatialOps kEmbeddingTokenSpatial{
     .infer_shape = EmbeddingSpatialShape,
     .emit = EmitSpatialStream<SpatialStreamLayout::kWhcn, SpatialStreamLayout::kChannelRows>,

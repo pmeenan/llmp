@@ -646,6 +646,13 @@ if(LLMP_CUDA)
                                                 llmp_test_golden)
   llmp_gpu_gtest(kokoro_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Breeze-TTS-2 end to end on /v1/audio/speech (slice P6b).
+  add_executable(breeze_tts_gpu_test breeze_tts_gpu_test.cc)
+  target_include_directories(breeze_tts_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(breeze_tts_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_chat
+                                                    llmp_test_golden)
+  llmp_gpu_gtest(breeze_tts_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
   add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)
   target_include_directories(vision_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")

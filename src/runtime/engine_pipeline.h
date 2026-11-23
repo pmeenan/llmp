@@ -186,6 +186,11 @@ struct FrameInput {
   // set, speaker_embedding is added to that prompt row via PromptMedia.
   std::optional<std::uint32_t> speaker_row{};
   std::vector<float> speaker_embedding{};
+  // Optional pre-encoded prompt embeddings (P6b Breeze-TTS-2): when non-empty,
+  // injected onto prompt rows [0, tokens.size()) via PromptMedia.
+  std::vector<std::int32_t> breeze_text_ids{};
+  std::vector<float> prompt_embeddings{};
+  std::shared_ptr<MemoryCharge> prompt_charge{};
   // Decoded reference audio awaiting voice resolution on the active device
   // (populated by EngineSpeech::Prepare, resolved by Synthesize via VoiceCache).
   std::vector<float> reference_pcm{};
@@ -675,6 +680,10 @@ class EngineSpeech final : public EnginePipeline {
   // [frames, 1, bins, 1] and return the [enc_dim] speaker embedding.
   std::expected<std::vector<float>, std::string> RunSpeakerEncoder(
       std::span<const float> mel_features, std::uint32_t frames, std::uint32_t bins);
+  // Run the Breeze-TTS-2 text encoder (typed segment 2) on I32 token IDs
+  // [1, T, 1, 1] and return row-major [T, hidden_size] projected embeddings.
+  std::expected<std::vector<float>, std::string> RunTextEncoder(
+      std::span<const std::int32_t> token_ids, const std::function<bool()>& go_on = {});
   // Whisper transcription over a batch of /v1/audio/transcriptions requests
   // (slice WH): batched encoder + autoregressive decoder over 30 s windows,
   // with per-request error/cancel isolation and RequestMemory accounting.
@@ -702,6 +711,19 @@ class EngineSpeech final : public EnginePipeline {
     std::vector<std::int32_t> suppress_tokens{};
     std::vector<std::int32_t> begin_suppress_tokens{};
   };
+  struct BreezeControls {
+    std::uint32_t groups = 16;
+    std::uint32_t audio_vocab_size = 2051;
+    std::uint32_t codec_size = 2048;
+    std::uint32_t hidden_size = 2048;
+    std::uint32_t text_vocab_size = 262158;
+    std::int32_t bos_token_id = 2;
+    std::int32_t eoi_token_index = 256000;
+    std::string ins_bos = "<ins_bos>";
+    std::string ins_eos = "<ins_eos>";
+    std::vector<std::string> speakers{};  // lowercase ("s0".."s9")
+  };
+  Status SetupBreeze();
   Status SetupWhisper();
   Status SetupKokoro();
   std::expected<std::vector<std::vector<float>>, std::string> SynthesizeKokoro(
@@ -712,6 +734,7 @@ class EngineSpeech final : public EnginePipeline {
   bool serves_transcription_ = false;
   std::string why_not_ = "the model is not set up";
   std::optional<chat::Qwen3TtsControls> controls_;
+  std::optional<BreezeControls> breeze_;
   std::optional<WhisperControls> whisper_;
   std::unique_ptr<tokenizer::Tokenizer> whisper_tokenizer_;
   std::optional<chat::KokoroVocab> kokoro_;

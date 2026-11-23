@@ -304,6 +304,20 @@ constexpr std::array kProjectionParams{
     ClampBound("input_max"),
     ClampBound("output_min"),
     ClampBound("output_max"),
+    // A 3-D stacked weight [in_c, out_c, slices] (or [out_c, in_c, slices] when
+    // transposed): when slices > 0, selects 2-D slice `slice` before projection.
+    ParamSpec{.name = "slices",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1024,
+              .fallback = 0},
+    ParamSpec{.name = "slice",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1023,
+              .fallback = 0},
 };
 // [min, max] of a clamp whose absent bounds are the F32 range's.
 std::pair<float, float> ClampOf(const Instance& in, std::string_view lo, std::string_view hi) {
@@ -334,8 +348,18 @@ std::expected<std::vector<RoleShape>, std::string> ProjectionRoles(const Instanc
     return std::unexpected("spatial projection requires a layer and at most one activation");
   const auto in_c = static_cast<std::uint64_t>(in.params.Int("in_channels"));
   const auto out_c = static_cast<std::uint64_t>(in.params.Int("out_channels"));
-  std::vector<RoleShape> roles{in.params.Flag("transposed") ? Role(0, {out_c, in_c})
-                                                            : Role(0, {in_c, out_c})};
+  const auto slices = static_cast<std::uint64_t>(in.params.Int("slices"));
+  const auto slice_idx = static_cast<std::uint64_t>(in.params.Int("slice"));
+  if ((slices == 0 && slice_idx > 0) || (slices > 0 && slice_idx >= slices))
+    return std::unexpected("spatial projection slice index exceeds slices");
+  std::vector<RoleShape> roles;
+  if (slices > 0) {
+    roles.push_back(in.params.Flag("transposed") ? Role(0, {out_c, in_c, slices})
+                                                 : Role(0, {in_c, out_c, slices}));
+  } else {
+    roles.push_back(in.params.Flag("transposed") ? Role(0, {out_c, in_c})
+                                                 : Role(0, {in_c, out_c}));
+  }
   if (ProjectionHasBias(in))
     roles.push_back(Role(1, {static_cast<std::uint64_t>(in.params.Int("out_channels"))}));
   return roles;
@@ -347,6 +371,19 @@ std::expected<FragmentOut, std::string> ProjectionTokenEmit(Fragment& f) {
       f.b.tensor(f.stream).ne(0) != in_channels)
     return std::unexpected("spatial projection input channels or activation flags differ");
   auto weight = f.Weight(0);
+  if (const auto slices = static_cast<std::uint64_t>(f.instance.params.Int("slices")); slices > 0) {
+    const auto encoding = f.b.tensor(weight).format.encoding;
+    if (encoding != format::Encoding::kF32 && encoding != format::Encoding::kF16 &&
+        encoding != format::Encoding::kBF16)
+      return std::unexpected("a sliced projection's weight is not element-wise");
+    const std::uint64_t eb = encoding == format::Encoding::kF32 ? 4ULL : 2ULL;
+    const std::uint64_t ne0 = f.b.tensor(weight).ne(0);
+    const std::uint64_t ne1 = f.b.tensor(weight).ne(1);
+    const std::uint64_t slice_idx = static_cast<std::uint64_t>(f.instance.params.Int("slice"));
+    const std::uint64_t plane_bytes = ne0 * ne1 * eb;
+    weight = f.b.View(weight, ir::ShapeOf({ne0, ne1}), {eb, ne0 * eb, plane_bytes, plane_bytes},
+                      slice_idx * plane_bytes);
+  }
   if (f.instance.params.Flag("transposed")) {
     // An element-wise encoding only (a block-quantized weight cannot be
     // transposed across its blocks). The read is a copy of the weight each
@@ -356,6 +393,7 @@ std::expected<FragmentOut, std::string> ProjectionTokenEmit(Fragment& f) {
     if (encoding != format::Encoding::kF32 && encoding != format::Encoding::kF16 &&
         encoding != format::Encoding::kBF16)
       return std::unexpected("a transposed projection's weight is not element-wise");
+    if (encoding == format::Encoding::kBF16) weight = f.b.Convert(weight, format::Encoding::kF32);
     weight = f.b.Cont(f.b.Transpose(weight));
   }
   auto input = f.stream;
@@ -384,10 +422,15 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
   const auto& in = *io.instance;
   const auto in_c = static_cast<std::uint64_t>(in.params.Int("in_channels"));
   const auto out_c = static_cast<std::uint64_t>(in.params.Int("out_channels"));
+  const auto slices = static_cast<std::uint64_t>(in.params.Int("slices"));
+  const auto slice_idx = static_cast<std::uint64_t>(in.params.Int("slice"));
+  const std::uint64_t expected_w = slices > 0 ? in_c * out_c * slices : in_c * out_c;
   if ((in.params.Flag("silu") && in.params.Flag("gelu")) || io.rows() == 0 ||
       io.stream.size() != in_c * io.rows() || io.weights.empty() || io.weights.size() > 2 ||
-      io.weights[0].size() != in_c * out_c)
+      (slices == 0 && slice_idx > 0) || (slices > 0 && slice_idx >= slices) ||
+      io.weights[0].size() != expected_w)
     return std::unexpected("spatial projection reference source extents differ");
+  const std::uint64_t w_base = slices > 0 ? slice_idx * in_c * out_c : 0;
   if (ProjectionHasBias(in) && (io.weights.size() != 2 || io.weights[1].size() != out_c))
     return std::unexpected("spatial projection reference bias extent differs");
   if (!ProjectionHasBias(in) && io.weights.size() > 1 && !io.weights[1].empty())
@@ -400,7 +443,8 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
       double value = 0;
       for (std::uint64_t k = 0; k < in_c; ++k)
         value += std::clamp<double>(io.stream[(r * in_c) + k], in_lo, in_hi) *
-                 io.weights[0][in.params.Flag("transposed") ? c + (out_c * k) : k + (in_c * c)];
+                 io.weights[0][w_base +
+                               (in.params.Flag("transposed") ? c + (out_c * k) : k + (in_c * c))];
       if (ProjectionHasBias(in)) value += io.weights[1][c];
       value = std::clamp<double>(value, out_lo, out_hi);
       if (in.params.Flag("silu")) value /= 1 + std::exp(-value);
@@ -691,7 +735,7 @@ std::expected<SpatialShape, std::string> ResidualSpatialShape(
 const SpatialOps kProjectionSpatial{.infer_shape = ProjectionSpatialShape,
                                     .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,
                                     .reference = RunSpatialStreamReference<>,
-                                    .max_nodes = 14};
+                                    .max_nodes = 17};
 const SpatialOps kResidualSpatial{.infer_shape = ResidualSpatialShape,
                                   .emit = EmitSpatialStream<>,
                                   .reference = RunSpatialStreamReference<false>,

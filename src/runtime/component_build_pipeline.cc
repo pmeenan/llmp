@@ -238,6 +238,9 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
           parts.speaker_identity = composition->id();
           token_options.injected_prompts = true;
           token_options.media_rows = std::max<std::uint32_t>(token_options.media_rows, 1U);
+        } else if (composition->architecture() == "BreezeTTSSpeechPipeline") {
+          token_options.injected_prompts = true;
+          token_options.media_rows = std::max<std::uint32_t>(token_options.media_rows, 1U);
         }
       }
       if (!entry.encoders.empty()) {

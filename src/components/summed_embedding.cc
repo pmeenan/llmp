@@ -57,6 +57,14 @@ constexpr std::array kSumParams{
     // Each table's rows (its vocabulary): the IDs' bounds, which the engine
     // checks before a step (side_check) and the roles' shapes pin.
     ParamSpec{.name = "table_rows", .type = ParamType::kInt, .least = 1, .most = 1 << 24},
+    // Contiguous groups packed into `table` (1: one table; >1: `table` holds
+    // table_groups * table_rows rows, group g at offset g * table_rows).
+    ParamSpec{.name = "table_groups",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 64,
+              .fallback = 1.0},
     ParamSpec{.name = "stack_rows",
               .type = ParamType::kInt,
               .required = false,
@@ -108,6 +116,9 @@ constexpr std::array kSumRoles{
     WeightRole{.name = "fc2_bias", .encodings = kBiasEncodings, .small_parameter = true},
 };
 
+std::uint64_t TableGroups(const Instance& in) {
+  return static_cast<std::uint64_t>(in.params.Int("table_groups"));
+}
 std::uint64_t Stack(const Instance& in) {
   return static_cast<std::uint64_t>(in.params.Int("stack"));
 }
@@ -121,7 +132,9 @@ std::uint64_t Rows(const Instance& in, std::string_view name) {
   return static_cast<std::uint64_t>(in.params.Int(name));
 }
 bool Projected(const Instance& in) { return TextWidth(in) > 0; }
-std::uint64_t IdCount(const Instance& in) { return 1 + Stack(in) + (Projected(in) ? 1 : 0); }
+std::uint64_t IdCount(const Instance& in) {
+  return TableGroups(in) + Stack(in) + (Projected(in) ? 1 : 0);
+}
 
 std::expected<std::vector<RoleShape>, std::string> SumShapes(const Instance& in) {
   if (in.site != Site::kEmbedding) return std::unexpected("embedding.sum is a stage's embedding");
@@ -132,11 +145,14 @@ std::expected<std::vector<RoleShape>, std::string> SumShapes(const Instance& in)
       Projected(in) != (Rows(in, "text_rows") > 0)) {
     return std::unexpected("stacked and projected tables name their rows, and only they do");
   }
+  if (Rows(in, "table_rows") * TableGroups(in) >= kMaxExactId) {
+    return std::unexpected("embedding.sum: grouped table too long");
+  }
   if (Rows(in, "stack_rows") * Stack(in) >= kMaxExactId) {
     return std::unexpected("embedding.sum: stacked tables too long");
   }
   const std::uint64_t w = in.stage.width;
-  std::vector<RoleShape> roles{Role(kTable, {w, Rows(in, "table_rows")})};
+  std::vector<RoleShape> roles{Role(kTable, {w, Rows(in, "table_rows") * TableGroups(in)})};
   if (Stack(in) > 0) roles.push_back(Role(kStack, {w, Rows(in, "stack_rows"), Stack(in)}));
   if (Projected(in)) {
     roles.push_back(Role(kText, {TextWidth(in), Rows(in, "text_rows")}));
@@ -180,14 +196,17 @@ std::expected<FragmentOut, std::string> SumEmit(Fragment& f) {
   const ir::TensorId table = f.Weight(kTable);
   if (Desc(b, table).ne(1) >= kMaxExactId)
     return std::unexpected("embedding.sum: a table too long");
+  const std::uint64_t groups = TableGroups(in);
+  const std::uint64_t table_rows = Rows(in, "table_rows");
   ir::TensorId sum = lookup(table, 0, 0);
+  for (std::uint64_t g = 1; g < groups; ++g) sum = b.Add(sum, lookup(table, g, g * table_rows));
   if (const std::uint64_t stack = Stack(in); stack > 0) {
     const ir::TensorId stacked = f.Weight(kStack);
     const std::uint64_t vocab = Desc(b, stacked).ne(1);
     if (vocab * stack >= kMaxExactId)
       return std::unexpected("embedding.sum: stacked tables too long");
     const ir::TensorId flat = b.Reshape(stacked, Shape({width, vocab * stack}));
-    for (std::uint64_t k = 0; k < stack; ++k) sum = b.Add(sum, lookup(flat, 1 + k, k * vocab));
+    for (std::uint64_t k = 0; k < stack; ++k) sum = b.Add(sum, lookup(flat, groups + k, k * vocab));
   }
   if (Projected(in)) {
     const ir::TensorId text = f.Weight(kText);
@@ -231,11 +250,24 @@ std::expected<void, std::string> SumReference(RefIO& io) {
     for (std::uint64_t i = 0; i < row_width; ++i) into[i] += table[(u * row_width) + i];
     return true;
   };
+  const std::uint64_t groups = TableGroups(in);
+  const std::uint64_t table_rows = Rows(in, "table_rows");
+  const auto& full_table = io.weights.at(kTable);
+  if (full_table.size() != width * table_rows * groups) {
+    return std::unexpected("embedding.sum reference: table size mismatch");
+  }
   for (std::uint64_t r = 0; r < rows; ++r) {
     const std::span<double> row(out.data() + (r * width), width);
     const std::int64_t* id = io.side_rows.data() + (r * n);
-    if (!add(io.weights.at(kTable), width, id[0], row)) {
-      return std::unexpected("embedding.sum reference: an id past its table");
+    for (std::uint64_t g = 0; g < groups; ++g) {
+      if (id[g] >= 0 && std::cmp_greater_equal(id[g], table_rows)) {
+        return std::unexpected("embedding.sum reference: an id past its table");
+      }
+      const std::span<const float> slice(full_table.data() + (g * table_rows * width),
+                                         table_rows * width);
+      if (!add(slice, width, id[g], row)) {
+        return std::unexpected("embedding.sum reference: an id past its table");
+      }
     }
     const std::uint64_t stack = Stack(in);
     if (stack > 0) {
@@ -243,11 +275,11 @@ std::expected<void, std::string> SumReference(RefIO& io) {
       const auto& w = io.weights.at(kStack);
       const std::uint64_t vocab = w.size() / (width * stack);
       for (std::uint64_t k = 0; k < stack; ++k) {
-        if (std::cmp_greater_equal(id[1 + k], vocab)) {
+        if (std::cmp_greater_equal(id[groups + k], vocab)) {
           return std::unexpected("embedding.sum reference: an id past its stacked table");
         }
         const std::span<const float> table(w.data() + (k * vocab * width), vocab * width);
-        if (!add(table, width, id[1 + k], row)) {
+        if (!add(table, width, id[groups + k], row)) {
           return std::unexpected("embedding.sum reference: an id past its stacked table");
         }
       }
@@ -287,11 +319,12 @@ std::uint64_t SumCount(const Instance& in) { return IdCount(in); }
 // the next table's row; past the others, outside the table).
 std::expected<void, std::string> SumCheck(const Instance& in, std::span<const std::int32_t> ids) {
   const std::uint64_t n = IdCount(in);
+  const std::uint64_t groups = TableGroups(in);
   if (ids.size() % n != 0) return std::unexpected("embedding.sum: ids of another count");
   for (std::size_t i = 0; i < ids.size(); ++i) {
     const std::uint64_t j = i % n;
     std::uint64_t bound = Rows(in, "stack_rows");
-    if (j == 0) {
+    if (j < groups) {
       bound = Rows(in, "table_rows");
     } else if (Projected(in) && j == n - 1) {
       bound = Rows(in, "text_rows");

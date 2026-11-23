@@ -36,6 +36,8 @@
 #include "spec/stored.h"
 
 namespace llmp::cli {
+int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE* err,
+               bool allow_auto_compose);
 namespace {
 bool Print(std::FILE* stream, std::string_view text) {
   return std::fwrite(text.data(), 1, text.size(), stream) == text.size() &&
@@ -93,30 +95,45 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
     const std::string* from;
     std::string id;
   };
-  // Detect an optional speaker encoder (Qwen3-TTS Base checkpoints carry
-  // speaker_encoder_config in config.json), bounded by --metadata-mib.
+  // Detect checkpoint variant from config.json (Qwen3-TTS optional speaker
+  // encoder or Breeze-TTS-2 text encoder), bounded by --metadata-mib and
+  // confined to `source`.
   bool has_speaker_encoder = false;
-  if (const auto cfg_path = source / "config.json"; std::filesystem::is_regular_file(cfg_path)) {
+  bool is_breeze = false;
+  if (const auto cfg_path = source / "config.json";
+      import::ResolvesInside(source, cfg_path)) {
     std::error_code ec;
-    const auto cfg_size = std::filesystem::file_size(cfg_path, ec);
-    if (!ec && cfg_size > metadata)
-      return Failure(err, {.rule = import::Rule::kUnsupported,
-                           .reason = std::format("config.json ({} bytes) exceeds --metadata-mib ({})",
-                                                 cfg_size, metadata)});
-    if (!ec) {
-      std::ifstream cfg_in(cfg_path, std::ios::binary);
-      std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
-                           std::istreambuf_iterator<char>());
-      if (auto doc = base::json::Parse(cfg_text); doc && doc->root().is_object()) {
-        if (const auto spk = doc->root().find("speaker_encoder_config"); spk && spk->is_object())
-          has_speaker_encoder = true;
+    const bool is_file = std::filesystem::is_regular_file(cfg_path, ec);
+    if (!ec && is_file) {
+      const auto cfg_size = std::filesystem::file_size(cfg_path, ec);
+      if (!ec && cfg_size > metadata)
+        return Failure(err, {.rule = import::Rule::kUnsupported,
+                             .reason = std::format("config.json ({} bytes) exceeds --metadata-mib ({})",
+                                                   cfg_size, metadata)});
+      if (!ec) {
+        std::ifstream cfg_in(cfg_path, std::ios::binary);
+        std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                             std::istreambuf_iterator<char>());
+        if (auto doc = base::json::Parse(cfg_text); doc && doc->root().is_object()) {
+          if (const auto mt = doc->root().find("model_type");
+              mt && mt->is_string() && mt->string() == "breeze") {
+            is_breeze = true;
+          } else if (const auto spk = doc->root().find("speaker_encoder_config");
+                     spk && spk->is_object()) {
+            has_speaker_encoder = true;
+          }
+        }
       }
     }
   }
   std::vector<Part> parts{Part{"talker", "", &source_text, {}},
                           Part{"predictor", "predictor", &source_text, {}},
                           Part{"codec", "codec", &codec_text, {}}};
-  if (has_speaker_encoder) parts.push_back(Part{"speaker_encoder", "speaker_encoder", &source_text, {}});
+  if (is_breeze) {
+    parts.push_back(Part{"text_encoder", "text_encoder", &source_text, {}});
+  } else if (has_speaker_encoder) {
+    parts.push_back(Part{"speaker_encoder", "speaker_encoder", &source_text, {}});
+  }
   for (auto& part : parts) {
     std::vector<std::string_view> args{*part.from, "--store", store_text, "--metadata-mib", mib};
     if (!variant.empty()) {
@@ -129,7 +146,7 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
     }
     std::unique_ptr<std::FILE, CloseFile> printed(std::tmpfile());
     if (!printed) return Failure(err, {.rule = import::Rule::kIo, .reason = "no temporary file"});
-    if (const int code = Import(args, printed.get(), err); code != 0) return code;
+    if (const int code = ImportImpl(args, printed.get(), err, false); code != 0) return code;
     const std::string text = ReadBack(printed.get());
     const auto space = text.rfind(' ');
     if (space == std::string::npos || text.size() < space + 65)
@@ -154,8 +171,9 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
     architectures.push_back(opened->model().architecture);
   }
   // Components in sorted role order:
-  //   3-part: codec (0), predictor (1), talker (2)
-  //   4-part: codec (0), predictor (1), speaker_encoder (2), talker (3)
+  //   3-part Qwen3-TTS: codec (0), predictor (1), talker (2)
+  //   4-part Qwen3-TTS Base: codec (0), predictor (1), speaker_encoder (2), talker (3)
+  //   4-part Breeze-TTS-2: codec (0), predictor (1), talker (2), text_encoder (3)
   spec::ModelSpec composed{.pipeline = spec::PipelineKind::kSpeech, .stages = {}};
   auto& talker = stages[0];
   talker.name = "talker";
@@ -169,7 +187,11 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
   auto& codec_stage = stages[2];
   codec_stage.name = "codec";
   codec_stage.artifact = 0;
-  if (has_speaker_encoder) {
+  if (is_breeze) {
+    auto& text_enc_stage = stages[3];
+    text_enc_stage.name = "text_encoder";
+    text_enc_stage.artifact = 3;
+  } else if (has_speaker_encoder) {
     auto& speaker_stage = stages[3];
     speaker_stage.name = "speaker_encoder";
     speaker_stage.artifact = 2;
@@ -193,11 +215,15 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
         {.role = "speaker_encoder", .artifact = parts[3].id, .architecture = architectures[3]});
   }
   components.push_back({.role = "talker", .artifact = parts[0].id, .architecture = architectures[0]});
+  if (is_breeze) {
+    components.push_back(
+        {.role = "text_encoder", .artifact = parts[3].id, .architecture = architectures[3]});
+  }
   auto composition = import::WriteComposition({
       .store = store,
       .lock = nullptr,
       .build = build,
-      .architecture = "Qwen3TTSSpeechPipeline",
+      .architecture = is_breeze ? "BreezeTTSSpeechPipeline" : "Qwen3TTSSpeechPipeline",
       .components = std::move(components),
       .files = {},
       .expected = {},
@@ -231,7 +257,7 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
     }
     std::unique_ptr<std::FILE, CloseFile> printed(std::tmpfile());
     if (!printed) return Failure(err, {.rule = import::Rule::kIo, .reason = "no temporary file"});
-    if (const int code = Import(args, printed.get(), err); code != 0) return code;
+    if (const int code = ImportImpl(args, printed.get(), err, false); code != 0) return code;
     const std::string text = ReadBack(printed.get());
     const auto space = text.rfind(' ');
     if (space == std::string::npos || text.size() < space + 65)
@@ -316,7 +342,7 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
     }
     std::unique_ptr<std::FILE, CloseFile> printed(std::tmpfile());
     if (!printed) return Failure(err, {.rule = import::Rule::kIo, .reason = "no temporary file"});
-    if (const int code = Import(args, printed.get(), err); code != 0) return code;
+    if (const int code = ImportImpl(args, printed.get(), err, false); code != 0) return code;
     const std::string text = ReadBack(printed.get());
     const auto space = text.rfind(' ');
     if (space == std::string::npos || text.size() < space + 65)
@@ -435,6 +461,11 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
 }
 }  // namespace
 int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) {
+  return ImportImpl(args, out, err, true);
+}
+
+int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE* err,
+               bool allow_auto_compose) {
   const auto usage = [&]() {
     Print(err,
           "Usage: llmp import SOURCE --store DIRECTORY [--metadata-mib N] [--variant TAG]\n"
@@ -858,6 +889,22 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   if (input->container == "pytorch_zip" && input->architecture == "kokoro") {
     if (target || !reuse.empty()) return usage();
     return ImportKokoro(source, store, metadata, variant, out, err);
+  }
+  if (allow_auto_compose && input->container == "safetensors" && input->architecture == "breeze") {
+    if (target || !reuse.empty()) return usage();
+    const std::filesystem::path codec_dir =
+        speech_codec.empty() ? (source / "audio_tokenizer") : speech_codec;
+    if (speech_codec.empty() && !import::ResolvesInside(source, codec_dir)) {
+      return Failure(err, {.rule = import::Rule::kEscape,
+                           .reason = "breeze audio_tokenizer resolves outside source directory"});
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(codec_dir, ec) || ec) {
+      return Failure(
+          err, {.rule = import::Rule::kConfig,
+                .reason = "breeze checkpoint requires bundled audio_tokenizer/ or --speech-codec"});
+    }
+    return ImportSpeech(source, store, codec_dir, metadata, variant, out, err);
   }
   if (import::IsImagePipeline(*input)) {
     if (target) return usage();

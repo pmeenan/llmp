@@ -26,6 +26,7 @@
 #include "format/encoding.h"
 #include "format/tensor_format.h"
 #include "spec/mappings/audio_conformer.h"
+#include "spec/mappings/breeze_tts.h"
 #include "spec/mappings/dense.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/dsv4.h"
@@ -1817,6 +1818,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Qwen35MtpMapping(),       &mappings::Qwen35MoeMtpMapping(),
       &mappings::Qwen3TtsCodecMapping(),   &mappings::Qwen3TtsTalkerMapping(),
       &mappings::Qwen3TtsPredictorMapping(), &mappings::Qwen3TtsSpeakerMapping(),
+      &mappings::BreezeTtsBackboneMapping(), &mappings::BreezeTtsPredictorMapping(),
+      &mappings::BreezeTtsTextEncoderMapping(),
       &mappings::InklingMapping(),
       &mappings::KokoroPredictorMapping(), &mappings::KokoroAcousticMapping(),
       &mappings::KokoroSourceMapping(),    &mappings::KokoroGeneratorMapping(),
