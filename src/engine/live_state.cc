@@ -1137,7 +1137,7 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
   }
   struct stat st{};
   const bool clean_sparse = spill_fd_ >= 0 && ::fstat(spill_fd_, &st) == 0 && st.st_blocks == 0 &&
-                            static_cast<std::uint64_t>(st.st_size) == file_bytes;
+                            std::cmp_equal(st.st_size, file_bytes);
   if (!clean_sparse && (::ftruncate(spill_fd_, 0) != 0 ||
                         ::ftruncate(spill_fd_, static_cast<off_t>(file_bytes)) != 0)) {
     return Error("clearing the sparse conversation spill file");
