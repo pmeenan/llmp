@@ -1851,6 +1851,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       same-input projection fusion + NVFP4 decode GEMV; (d) slot-write op (~90 ms prefill) and
       MXFP8 w13 scale atoms; (e) DSpark drafter (`mtp.safetensors`), vision tower, GGUF/MLX formats,
       Unsloth llama.cpp fork reference, per-visit expert acquisition and loop-aware partition cut (M4).
+      *INK-10 & APPR-INK (2026-11-23, [report](experiments/m35-ink10/README.md)):* `kShortConv`,
+      BF16 norm/sigmoid fusion, 2-row MMVF, and FA2 launch-bounds fix pass all D-085 speed cells
+      vs vLLM (`8K prefill` 0.925x, `C1` 0.931x, `C2` 0.910x, `C4` 1.452x; `greedy_ok: true` at
+      C1/C2/C4) and short 7/7 Q-gate vs PyTorch PR BF16 truth (depth vs vLLM 8192: 3/6 PASS on
+      PPL `+0.3136%`, mean |dNLL| `0.12234`, hard `97`, with top-1/top-20/max |dNLL| narrowly
+      outside INK-4b vLLM bounds; INK-4b depth 6/6 PASS). Served (M3.5, `APPR-INK`) in
+      `approvals.cc` as `inkling-2-mini` (`f447ea0a…`, context 10,240, 4 slots), synced to both
+      `spark` and `spark-b`; DSpark drafter, vision tower, GGUF, and MLX remain open.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

@@ -31,6 +31,7 @@
 #include "spec/mapping.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/frontier.h"
+#include "spec/mappings/inkling.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
@@ -2081,6 +2082,41 @@ constexpr std::array kNemotron35Bolt74bSources{
 constexpr std::uint32_t kNemotron35Bolt74bContext = 8192;
 constexpr std::uint32_t kNemotron35Bolt74bOwners = 4;
 
+// Inkling 2 Mini official NVFP4 + MXFP8 ModelOpt (INK-4b + INK-10 + APPR-INK,
+// docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
+// thinkingmachines/Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7 (text only).
+constexpr std::array kInkling2MiniNvfp4Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc", 6868ULL},
+    SourceReceipt{"config.json",
+                  "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2", 2722ULL},
+    SourceReceipt{"generation_config.json",
+                  "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7", 98ULL},
+    SourceReceipt{"hf_quant_config.json",
+                  "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143", 67924ULL},
+    SourceReceipt{"model-00001-of-00001.safetensors",
+                  "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+                  19526019168ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838",
+                  109300ULL},
+    SourceReceipt{"processor_config.json",
+                  "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d", 461ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0", 529ULL},
+    SourceReceipt{"tokenizer.json",
+                  "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+                  26178678ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636", 13235ULL},
+};
+constexpr std::array kInkling2MiniRelayouts{
+    ApprovedTransform{"split", 88,
+                      "91081f12d31d377c2a46e29a141646cfd6463935d9b3bbdf0db097fc6d6d60f1"},
+};
+constexpr std::uint32_t kInkling2MiniContext = 10240;
+constexpr std::uint32_t kInkling2MiniOwners = 4;
+
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
 constexpr std::array kApprovals{
@@ -2831,6 +2867,27 @@ constexpr std::array kApprovals{
              .max_context = kNemotron35Bolt74bContext,
              .max_slots = kNemotron35Bolt74bOwners,
              .mapping = &spec::mappings::NemotronHMapping},
+    // Inkling 2 Mini NVFP4 + MXFP8 (INK-4b + INK-10 + APPR-INK,
+    // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
+    // INK-4b depth 6/6 PASS vs vLLM 8192 & short closer to F32 truth than vLLM;
+    // INK-10 short 7/7 PASS vs PyTorch PR BF16 truth (depth vs vLLM 8192: 3/6 PASS
+    // on PPL +0.3136%, mean |dNLL| 0.12234, hard 97; top-1/top-20/max |dNLL| narrowly
+    // outside INK-4b bounds); all D-085 speed cells PASS vs vLLM (8K prefill c4096
+    // 2,619.8 tok/s = 0.925x, 1K C1 33.44 = 0.931x, C2 49.51 = 0.910x, C4 66.66 =
+    // 1.452x; greedy_ok=true at C1/C2/C4); envelope C4 at 10,240 context.
+    Approval{.name = "inkling-2-mini",
+             .label = "Inkling 2 Mini",
+             .architecture = "inkling2_loop",
+             .container = "safetensors",
+             .sources = kInkling2MiniNvfp4Sources,
+             .relayouts = kInkling2MiniRelayouts,
+             .tensors = 782,
+             .arrays = 96,
+             .inventory = "a941d9d86be2ff8571ed0e8fd86c90bf68a33e01188edc72ebf6ff8bdb1d29c4",
+             .spec = "0e3890e02ba48a5443bf2eaae54a7c978369748ebe121f3da457a75538456292",
+             .max_context = kInkling2MiniContext,
+             .max_slots = kInkling2MiniOwners,
+             .mapping = &spec::mappings::InklingMapping},
     // gpt-oss-20b MXFP4 (GO-20B, docs/experiments/m35-go20b/README.md): quality
     // against llama.cpp v0.6.0 (d8123504) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds;
