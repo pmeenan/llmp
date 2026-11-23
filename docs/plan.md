@@ -441,11 +441,17 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
 D1, D2 and T9 landed; details in the audit above):
 
 - [x] **D3a** ggml v0.9.0: original-arithmetic shared I16 Q8 products, qualified-product GLU preference and history consensus pass their current targeted controls. [Record](m35-record.md#plan-entry-d3a).
-- [ ] **SelfArt** (owner, 2026-11-16): self-contained artifacts. The importer keeps
-      processor configs and `added_tokens.json`; config `tokenizer`/`chat_template`
-      paths are overrides; the Qwen3.8 ModelOpt and MLX targets are re-imported;
-      tools and tests read artifacts' kept metadata; reference harnesses stage
-      on demand as their own shared job (`tools/require-staged`).
+- [x] **SelfArt** (owner, 2026-11-16; `e6717772`, `011a5bd1`, plus follow-up):
+      self-contained artifacts ([record](experiments/m35-selfart/README.md), D-137).
+      The importer keeps processor configs (`preprocessor_config.json`,
+      `processor_config.json`, `image_processor_config.json`,
+      `video_preprocessor_config.json`, `feature_extractor_config.json`) and
+      `added_tokens.json`; config `tokenizer`/`chat_template` paths are overrides;
+      the Qwen3.8 ModelOpt (`64c47e5e…` → StableID `3d39c092…`) and MLX
+      (`a1cfd64e…` → StableID `ca723508…`) targets are re-imported and
+      self-contained on both Sparks; tools and tests read artifacts' kept
+      metadata; reference harnesses stage on demand as their own shared job
+      (`tools/require-staged`, tested in `tools/tests/test_require_staged.py`).
 - [x] **SelfArt-2** (follow-up of SelfArt, 2026-11-16): `models` tests read
       published artifacts or skip with the stage command. One resolver,
       `tests/support/staged_source.h` (`LLMP_SKIP_UNLESS_STAGED`, the text of

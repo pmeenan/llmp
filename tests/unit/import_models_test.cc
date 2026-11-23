@@ -932,13 +932,20 @@ TEST_P(ImportExl3ModelsTest, FixturesAreTheirV1Imports) {
     const auto s = std::ranges::find(a->sources(), f.name, &artifact::Source::name);
     if (s == a->sources().end()) {
       // Old v1 imports predate preservation of optional tokenizer documents.
-      constexpr std::array<std::string_view, 12> documents{
-          "tokenizer.json",          "tokenizer_config.json",
-          "special_tokens_map.json", "generation_config.json",
-          "chat_template.jinja",     "chat_template.json",
-          "tokenizer.model",         "README.md",
-          "added_tokens.json",       "preprocessor_config.json",
-          "processor_config.json",   "video_preprocessor_config.json"};
+      constexpr std::array<std::string_view, 14> documents{"tokenizer.json",
+                                                           "tokenizer_config.json",
+                                                           "special_tokens_map.json",
+                                                           "generation_config.json",
+                                                           "chat_template.jinja",
+                                                           "chat_template.json",
+                                                           "tokenizer.model",
+                                                           "README.md",
+                                                           "added_tokens.json",
+                                                           "preprocessor_config.json",
+                                                           "processor_config.json",
+                                                           "image_processor_config.json",
+                                                           "video_preprocessor_config.json",
+                                                           "feature_extractor_config.json"};
       EXPECT_TRUE(std::ranges::contains(documents, f.name)) << f.name;
       EXPECT_EQ(f.parsed.bytes, f.bytes) << f.name;
       continue;
@@ -1859,14 +1866,8 @@ TEST(ImportModelsTest, NemotronSuper120BNvfp4NormalizesCleanly) {
       "/mnt/llm/checkpoints/hf/nvidia/"
       "NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f5493e25d631c9f12b5d55c674229923d02";
   if (!Exists(dir / "config.json")) {
-    const char* home = std::getenv("HOME");
-    if (home != nullptr) {
-      dir = std::filesystem::path(home) /
-            ".local/share/llmp/models/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54";
-    }
-    if (!Exists(dir / "config.json")) {
-      GTEST_SKIP() << "Nemotron 3 Super 120B NVFP4 checkpoint not present";
-    }
+    dir = Models() / "models/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54";
+    LLMP_SKIP_UNLESS_STAGED(dir / "config.json");
   }
   auto checkpoint = ReadCheckpoint(dir);
   ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();

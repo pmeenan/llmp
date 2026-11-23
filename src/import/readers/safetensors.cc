@@ -897,7 +897,8 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   for (const auto* const name :
        {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
         "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model",
-        "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
+        "preprocessor_config.json", "processor_config.json", "image_processor_config.json",
+        "video_preprocessor_config.json", "feature_extractor_config.json",
         // A slow tokenizer's files, kept only where the checkpoint has no
         // tokenizer.json (runtime ReadChatAssets reads them then).
         "vocab.json", "merges.txt"}) {

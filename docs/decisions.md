@@ -329,7 +329,8 @@ role and never by model, the tokenizer files and maps (`tokenizer.json`,
 `tokenizer.json`), `generation_config.json`, the chat templates
 (`chat_template.jinja`, `chat_template.json`) and the processor and media
 configurations (`preprocessor_config.json`, `processor_config.json`,
-`video_preprocessor_config.json`); GGUF keeps its `meta/<stem>.kv.gguf` and a
+`image_processor_config.json`, `video_preprocessor_config.json`,
+`feature_extractor_config.json`); GGUF keeps its `meta/<stem>.kv.gguf` and a
 composition its `meta/<role>/<name>` as before. They are ordinary kept files
 (`source-metadata`, verbatim, size and digest in the manifest, covered by the
 source identity), so neither the format nor its version changes; a new import

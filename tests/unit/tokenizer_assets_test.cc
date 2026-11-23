@@ -192,4 +192,57 @@ TEST_F(TokenizerAssets, ConfiguredPathsOverrideTheKeptFiles) {
   EXPECT_EQ(*assets->chat_template, "override {{ messages }}");
 }
 
+// Config overrides win over valid kept metadata too, and a broken override
+// path fails cleanly rather than falling back to the kept files.
+TEST_F(TokenizerAssets, ValidKeptAssetsAreOverriddenAndMissingOverrideDoesNotFallBack) {
+  const auto artifact = llmp::artifact::Artifact::Open(
+      PublishWith(path_ / "store",
+                  {{"tokenizer.model", Model()}, {"chat_template.jinja", "kept {{ messages }}"}}));
+  ASSERT_TRUE(artifact)
+      << llmp::test_support::Failed(artifact, &llmp::artifact::Error::ToString).value_or("");
+  const auto write = [&](const std::filesystem::path& file, const std::string& text) {
+    std::FILE* out = std::fopen(file.c_str(), "wb");
+    ASSERT_NE(out, nullptr);
+    ASSERT_EQ(std::fwrite(text.data(), 1, text.size(), out), text.size());
+    std::fclose(out);
+  };
+  const std::string hf_tokenizer =
+      R"({"added_tokens":[],"decoder":{"type":"ByteLevel"},"model":{"type":"BPE",)"
+      R"("vocab":{"a":0,"b":1},"merges":[]},"pre_tokenizer":{"type":"ByteLevel",)"
+      R"("add_prefix_space":false,"use_regex":false}})";
+  write(path_ / "override.json", hf_tokenizer);
+  write(path_ / "override.jinja", "override {{ messages }}");
+
+  // Chat template override alone keeps the artifact's own tokenizer.
+  llmp::config::ModelEntry template_only;
+  template_only.name = "m";
+  template_only.chat_template = path_ / "override.jinja";
+  auto assets = llmp::runtime::ReadChatAssets(*artifact, template_only);
+  ASSERT_TRUE(assets) << llmp::test_support::Failed(assets).value_or("");
+  EXPECT_EQ(assets->from, "tokenizer.model");
+  ASSERT_TRUE(assets->chat_template);
+  EXPECT_EQ(*assets->chat_template, "override {{ messages }}");
+
+  // Tokenizer override (.json) wins over the valid kept tokenizer.model.
+  llmp::config::ModelEntry tokenizer_only;
+  tokenizer_only.name = "m";
+  tokenizer_only.tokenizer = path_ / "override.json";
+  assets = llmp::runtime::ReadChatAssets(*artifact, tokenizer_only);
+  ASSERT_TRUE(assets) << llmp::test_support::Failed(assets).value_or("");
+  EXPECT_EQ(assets->from, (path_ / "override.json").string());
+  ASSERT_TRUE(assets->chat_template);
+  EXPECT_EQ(*assets->chat_template, "kept {{ messages }}");
+
+  // A missing override path fails cleanly and does not fall back.
+  llmp::config::ModelEntry missing_tokenizer;
+  missing_tokenizer.name = "m";
+  missing_tokenizer.tokenizer = path_ / "does-not-exist.json";
+  EXPECT_FALSE(llmp::runtime::ReadChatAssets(*artifact, missing_tokenizer));
+
+  llmp::config::ModelEntry missing_template;
+  missing_template.name = "m";
+  missing_template.chat_template = path_ / "does-not-exist.jinja";
+  EXPECT_FALSE(llmp::runtime::ReadChatAssets(*artifact, missing_template));
+}
+
 }  // namespace

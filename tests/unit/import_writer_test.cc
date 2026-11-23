@@ -1063,7 +1063,9 @@ TEST_F(ImportWriterTest, HfPublicationKeepsTokenizerDocumentsAndUsesTheirChatTem
   Write(source / "added_tokens.json", R"({"<extra>":1})");
   Write(source / "preprocessor_config.json", R"({"patch_size":16})");
   Write(source / "processor_config.json", R"({"processor_class":"P"})");
+  Write(source / "image_processor_config.json", R"({"size":{"height":224,"width":224}})");
   Write(source / "video_preprocessor_config.json", R"({"fps":2})");
+  Write(source / "feature_extractor_config.json", R"({"sampling_rate":16000})");
   for (const auto expected : {"Jinja template", "JSON template", "config template"}) {
     auto checkpoint = ReadSafetensors(source);
     ASSERT_TRUE(checkpoint) << test_support::Failed(checkpoint, &Error::ToString).value_or("");
@@ -1079,7 +1081,11 @@ TEST_F(ImportWriterTest, HfPublicationKeepsTokenizerDocumentsAndUsesTheirChatTem
     EXPECT_EQ(artifact->ReadMetadata("added_tokens.json"), R"({"<extra>":1})");
     EXPECT_EQ(artifact->ReadMetadata("preprocessor_config.json"), R"({"patch_size":16})");
     EXPECT_EQ(artifact->ReadMetadata("processor_config.json"), R"({"processor_class":"P"})");
+    EXPECT_EQ(artifact->ReadMetadata("image_processor_config.json"),
+              R"({"size":{"height":224,"width":224}})");
     EXPECT_EQ(artifact->ReadMetadata("video_preprocessor_config.json"), R"({"fps":2})");
+    EXPECT_EQ(artifact->ReadMetadata("feature_extractor_config.json"),
+              R"({"sampling_rate":16000})");
     auto assets = runtime::ReadChatAssets(*artifact, {});
     ASSERT_TRUE(assets) << test_support::Failed(assets).value_or("");
     EXPECT_EQ(assets->from, "tokenizer.json");

@@ -330,7 +330,8 @@ deleted. Kept by role, whatever the model: tokenizer files and maps
 `special_tokens_map.json`, `added_tokens.json`; `vocab.json` and `merges.txt`
 when there is no `tokenizer.json`), generation defaults, chat templates and
 processor or media configs (`preprocessor_config.json`,
-`processor_config.json`, `video_preprocessor_config.json`). GGUF keeps
+`processor_config.json`, `image_processor_config.json`,
+`video_preprocessor_config.json`, `feature_extractor_config.json`). GGUF keeps
 `meta/<stem>.kv.gguf` (tokenizer and template inside); a composition keeps
 `meta/<role>/<name>` per role (v2).
 
