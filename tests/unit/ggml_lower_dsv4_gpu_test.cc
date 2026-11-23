@@ -4886,4 +4886,101 @@ TEST_F(GgmlLowerDsv4Gpu, MoeCombineFollowedByHcPostNormOnNonReferenceShapeExecut
   }
 }
 
+TEST_F(GgmlLowerDsv4Gpu, SigmoidRoute512ExpertsAccuracyTieBreakAndRefuses1025) {
+  constexpr std::uint32_t kExperts = 512;
+  constexpr std::uint32_t kUsed = 22;
+  constexpr std::uint32_t kRows = 3;
+  constexpr float kScale = 5.0F;
+
+  ir::Builder b;
+  const auto input = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kExperts, kRows})));
+  const auto bias_id = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kExperts})));
+  const auto result = b.Route(input, bias_id, {}, {},
+                              {.kind = ir::RouteKind::kSigmoidTopK,
+                               .normalize = true,
+                               .experts = kExperts,
+                               .used = kUsed,
+                               .scale = kScale});
+  b.Output(result[0]);
+  b.Output(result[1]);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph);
+
+  const pl::StepShape shape{.segments = {{.rows = kRows, .outputs = 0, .want_head = false}}};
+  auto* step =
+      Lower(std::move(*graph),
+            {{.tensor = input, .kind = co::InputKind::kFeatures},
+             {.tensor = bias_id, .kind = co::InputKind::kFeatures}},
+            shape, nullptr, false, {}, 65536);
+  ASSERT_NE(step, nullptr);
+  ASSERT_EQ(std::ranges::count_if(
+                step->plan.steps,
+                [](const auto& s) { return s.implementation == kg::kDsv4RouteName; }),
+            1);
+
+  std::vector<float> logits(static_cast<std::size_t>(kExperts) * kRows);
+  std::vector<float> bias(kExperts);
+  for (std::size_t e = 0; e < kExperts; ++e) {
+    bias[e] = static_cast<float>(static_cast<int>((e * 17) % 31) - 15) / 64.0F;
+  }
+  for (std::size_t r = 0; r < kRows; ++r) {
+    for (std::size_t e = 0; e < kExperts; ++e) {
+      logits[(r * kExperts) + e] =
+          static_cast<float>(static_cast<int>(((r * 131) + (e * 73)) % 199) - 99) / 16.0F;
+    }
+  }
+  // Row 2: exact tie between high-index experts 300 and 450 above all others -> lower index wins.
+  std::fill_n(logits.begin() + (2 * kExperts), kExperts, -8.0F);
+  bias[300] = 0.0F;
+  bias[450] = 0.0F;
+  logits[(2 * kExperts) + 300] = 4.0F;
+  logits[(2 * kExperts) + 450] = 4.0F;
+
+  Upload(Leaf(*step, input), logits);
+  Upload(Leaf(*step, bias_id), bias);
+  ASSERT_FALSE(HasFatalFailure());
+  auto bound = kg::BoundGraph::Bind(*registry, step->plan);
+  ASSERT_TRUE(bound) << (bound ? "" : bound.error().detail);
+  ASSERT_TRUE(bound->Run(*launch));
+  ASSERT_TRUE(Finish());
+  ASSERT_EQ(step->keep.size(), 2U);
+
+  const auto got_ids = ReadTyped<std::int32_t>(step->keep[0]);
+  const auto got_weights = Read(step->keep[1]);
+  ASSERT_EQ(got_ids.size(), static_cast<std::size_t>(kUsed) * kRows);
+  ASSERT_EQ(got_weights.size(), static_cast<std::size_t>(kUsed) * kRows);
+
+  for (std::size_t r = 0; r < kRows; ++r) {
+    std::vector<std::uint32_t> order(kExperts);
+    std::vector<float> prob(kExperts), sel(kExperts);
+    for (std::uint32_t e = 0; e < kExperts; ++e) {
+      order[e] = e;
+      prob[e] = 1.0F / (1.0F + std::exp(-logits[(r * kExperts) + e]));
+      sel[e] = prob[e] + bias[e];
+    }
+    std::ranges::stable_sort(order, [&](std::uint32_t a, std::uint32_t b_idx) {
+      return sel[a] > sel[b_idx] || (sel[a] == sel[b_idx] && a < b_idx);
+    });
+    float sum = 0.0F;
+    for (std::uint32_t k = 0; k < kUsed; ++k) sum += prob[order[k]];
+    const float denom = std::max(sum, 0x1p-14F);
+    for (std::uint32_t k = 0; k < kUsed; ++k) {
+      EXPECT_EQ(got_ids[(r * kUsed) + k], static_cast<std::int32_t>(order[k]))
+          << "row=" << r << " k=" << k;
+      EXPECT_NEAR(got_weights[(r * kUsed) + k], (prob[order[k]] / denom) * kScale, 1e-5F)
+          << "row=" << r << " k=" << k;
+    }
+  }
+  EXPECT_EQ(got_ids[2 * kUsed], 300);
+  EXPECT_EQ(got_ids[(2 * kUsed) + 1], 450);
+
+  // 1025 experts exceeds RouteKernel<1024>'s bound and must be refused.
+  auto* c = Context();
+  ASSERT_NE(c, nullptr);
+  auto* big_logits = Place(ggml_new_tensor_2d(c, GGML_TYPE_F32, 1025, 1));
+  auto* big_bias = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 1025));
+  auto* big_route = Place(kg::RouteSigmoidTopK(c, big_logits, big_bias, 22, true, 5.0F));
+  EXPECT_FALSE(kg::CheckDsv4Route(big_route).has_value());
+}
+
 }  // namespace

@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F11-Nemotron short phase, from vLLM v0.33.0's own spread over 3 geometries (6 ordered pairs) before any native run (prereg.json): worst hard 26, worst mean |dNLL| 0.18289, worst |PPL change| 2.0822%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 33,
+  "max_abs_ppl_delta_pct": 2.6027,
+  "max_mean_abs_nll_diff": 0.229
+ }
+}

@@ -325,7 +325,7 @@ std::uint64_t SelectedRoutePlane(const ir::Graph& graph, const ir::Node& node) {
   const bool sigmoid = p.kind == ir::RouteKind::kSigmoidTopK;
   const bool biased = p.kind == ir::RouteKind::kSqrtSoftplusBias;
   if ((!sigmoid && !biased && p.kind != ir::RouteKind::kHash) ||
-      (p.experts < 1 || p.experts > 256) || p.used < 1 || p.used > std::min(32U, p.experts) ||
+      (p.experts < 1 || p.experts > 1024) || p.used < 1 || p.used > std::min(32U, p.experts) ||
       !std::isfinite(p.scale) || ((biased || sigmoid) && p.scale <= 0.0F))
     return 0;
   if (sigmoid) {

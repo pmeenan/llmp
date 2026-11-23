@@ -1853,5 +1853,35 @@ TEST_F(ImportAudioModelsTest, Gemma4SafetensorsTowerStoresTheCheckpointsValues) 
   std::filesystem::remove_all(root, error);
 }
 
+TEST(ImportModelsTest, NemotronSuper120BNvfp4NormalizesCleanly) {
+  std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f5493e25d631c9f12b5d55c674229923d02";
+  if (!Exists(dir / "config.json")) {
+    const char* home = std::getenv("HOME");
+    if (home != nullptr) {
+      dir = std::filesystem::path(home) /
+            ".local/share/llmp/models/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54";
+    }
+    if (!Exists(dir / "config.json")) {
+      GTEST_SKIP() << "Nemotron 3 Super 120B NVFP4 checkpoint not present";
+    }
+  }
+  auto checkpoint = ReadCheckpoint(dir);
+  ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->container, "safetensors");
+  EXPECT_EQ(checkpoint->architecture, "nemotron_h");
+
+  auto plan = Normalize(*checkpoint, {4ULL << 30U, 1ULL << 48U});
+  if (!plan.has_value() && plan.error().item < checkpoint->tensors.size()) {
+    ADD_FAILURE() << "failed item[" << plan.error().item
+                  << "]: " << checkpoint->tensors[plan.error().item].name;
+  }
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  EXPECT_EQ(plan->canonical().architecture, "nemotron_h");
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  EXPECT_EQ(plan->spec().stages[0].layers.size(), 88U);
+}
+
 }  // namespace
 }  // namespace llmp::import

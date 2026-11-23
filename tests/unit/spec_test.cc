@@ -2886,6 +2886,43 @@ TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
   EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.mamba2");
   EXPECT_EQ(spec->stages[0].layers[1].components[0].kind, "attention.dense");
   EXPECT_EQ(spec->stages[0].layers[2].components[0].kind, "ffn.moe");
+
+  // Also verify single-char hybrid_override_pattern symbols ("M*E").
+  std::vector<SourceValue> pattern_values = values;
+  pattern_values[3] = {.key = "nemotron_h.layer_types", .value = std::string("M*E")};
+  const auto pattern_spec = Synthesize(mappings::NemotronHMapping(), source, pattern_values);
+  ASSERT_TRUE(pattern_spec.has_value()) << pattern_spec.error();
+  ASSERT_EQ(pattern_spec->stages[0].layers.size(), 3U);
+  EXPECT_EQ(pattern_spec->stages[0].layers[0].components[0].kind, "attention.mamba2");
+  EXPECT_EQ(pattern_spec->stages[0].layers[1].components[0].kind, "attention.dense");
+  EXPECT_EQ(pattern_spec->stages[0].layers[2].components[0].kind, "ffn.moe");
+
+  // Negative cases for LayerTypeCode::symbol: unknown char, short/empty, non-string.
+  for (const std::string bad : {"M?E", "M*", ""}) {
+    pattern_values[3] = {.key = "nemotron_h.layer_types", .value = bad};
+    EXPECT_FALSE(Synthesize(mappings::NemotronHMapping(), source, pattern_values).has_value())
+        << "pattern: " << bad;
+  }
+  pattern_values[3] = {.key = "nemotron_h.layer_types", .value = std::int64_t{0}};
+  EXPECT_FALSE(Synthesize(mappings::NemotronHMapping(), source, pattern_values).has_value());
+
+  // ValidateMapping rejects duplicate or colliding LayerTypeCode::symbol values.
+  {
+    Mapping dup = mappings::NemotronHMapping();
+    constexpr std::array kDupSymbols{
+        LayerTypeCode{.value = 0, .type = 'm', .label = "mamba", .symbol = 'M'},
+        LayerTypeCode{.value = 1, .type = 'a', .label = "attention", .symbol = 'M'},
+    };
+    dup.layer_type_codes = kDupSymbols;
+    EXPECT_FALSE(ValidateMapping(dup).has_value());
+
+    Mapping collide = mappings::NemotronHMapping();
+    constexpr std::array kCollideSymbols{
+        LayerTypeCode{.value = 0, .type = 'm', .label = "mamba", .symbol = 'a'},
+    };
+    collide.layer_type_codes = kCollideSymbols;
+    EXPECT_FALSE(ValidateMapping(collide).has_value());
+  }
 }
 
 TEST(MappingTest, SynthesizeAndValidateKimiLinearDeepSeek2AndMistral4) {

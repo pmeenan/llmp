@@ -37,7 +37,7 @@ namespace {
 // ---------------------------------------------------------------- routing
 
 constexpr int kExperts = 256;
-constexpr int kPerLane = kExperts / 32;
+constexpr int kMaxExperts = 1024;
 constexpr int kRouteWarps = 4;
 
 struct RouteArgs {
@@ -59,8 +59,10 @@ struct RouteArgs {
   float scale = 1.0f;
 };
 
-// One warp a token: each lane holds 8 experts' scores.
+// One warp a token: each lane holds kMaxE / 32 experts' scores.
+template <int kMaxE>
 __global__ void __launch_bounds__(32 * kRouteWarps) RouteKernel(const RouteArgs a) {
+  constexpr int kPerLane = kMaxE / 32;
   ggml_cuda_pdl_sync();
   const int t = (static_cast<int>(blockIdx.x) * kRouteWarps) + static_cast<int>(threadIdx.y);
   if (t >= a.n_tokens) {
@@ -627,9 +629,15 @@ std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tens
     a.clamp = LlmpOpFloat(node, 2);
     a.scale = LlmpOpFloat(node, 3);
     const dim3 grid(static_cast<unsigned>((a.n_tokens + kRouteWarps - 1) / kRouteWarps));
-    ggml_cuda_kernel_launch(
-        RouteKernel,
-        ggml_cuda_kernel_launch_params(grid, dim3(32, kRouteWarps), 0, context.stream()), a);
+    if (a.experts <= kExperts) {
+      ggml_cuda_kernel_launch(
+          RouteKernel<kExperts>,
+          ggml_cuda_kernel_launch_params(grid, dim3(32, kRouteWarps), 0, context.stream()), a);
+    } else {
+      ggml_cuda_kernel_launch(
+          RouteKernel<kMaxExperts>,
+          ggml_cuda_kernel_launch_params(grid, dim3(32, kRouteWarps), 0, context.stream()), a);
+    }
   });
 }
 

@@ -563,6 +563,7 @@ struct LayerTypeCode {
   std::int64_t value = 0;
   char type = 0;
   std::string_view label{};
+  char symbol = 0;  // optional single-char pattern symbol (e.g. 'M', '*', 'E', '-')
 };
 
 // A per-layer list a source states beside its layer types (Muse Glimmer's

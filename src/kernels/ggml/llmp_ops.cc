@@ -4480,11 +4480,11 @@ std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {
   const bool hashed = node->src[2] != nullptr;
   const std::int64_t used = LlmpOpInt(node, 0);
   const std::int64_t tokens = logits == nullptr ? 0 : logits->ne[1];
-  if (!IsF32(logits) || !Bound(logits) || (experts < 1 || experts > 256) || logits->ne[2] != 1 ||
+  if (!IsF32(logits) || !Bound(logits) || (experts < 1 || experts > 1024) || logits->ne[2] != 1 ||
       logits->ne[3] != 1 || !Packed(logits) || tokens < 1 || tokens > 65535 || used < 1 ||
       used > std::min<std::int64_t>(32, experts) || node->type != GGML_TYPE_I32 ||
       !Shaped(node, 2 * used, tokens, 1) || !Packed(node)) {
-    return Rejected("F32 logits [256, tokens] into I32 [2 · used, tokens], at most 32 used");
+    return Rejected("F32 logits [1..1024, tokens] into I32 [2 · used, tokens], at most 32 used");
   }
   const auto mode = LlmpOpInt(node, 4);
   if (mode != 0 && mode != 1 && mode != 2 && mode != 3)

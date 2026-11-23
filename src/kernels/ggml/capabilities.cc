@@ -3792,7 +3792,7 @@ bool AcceptsSelectedRoute(const ex::CapabilityQuery& q) {
   const auto* logits = Operand(q, 0);
   const auto* out_ids = Operand(q, kOut);
   const auto* weights = Operand(q, kOut + 1);
-  if (!Built(q) || !p || (p->experts < 1 || p->experts > 256) || p->used < 1 ||
+  if (!Built(q) || !p || (p->experts < 1 || p->experts > 1024) || p->used < 1 ||
       p->used > std::min(32U, p->experts) || !std::isfinite(p->scale) || !logits || !out_ids ||
       !weights)
     return false;

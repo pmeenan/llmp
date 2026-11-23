@@ -1284,14 +1284,25 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Value
       if (str->size() < layers) {
         return Refuse(m.layer_type_key, std::format("not a value for each of {} layers", layers));
       }
+      std::string mapped;
+      mapped.reserve(static_cast<std::size_t>(layers));
       for (std::uint64_t il = 0; il < layers; ++il) {
-        if (!HasLayerType(m, (*str)[il])) {
+        const char ch = (*str)[il];
+        if (HasLayerType(m, ch)) {
+          mapped.push_back(ch);
+          continue;
+        }
+        const auto code = std::ranges::find_if(m.layer_type_codes, [&](const LayerTypeCode& c) {
+          return c.symbol != 0 && c.symbol == ch;
+        });
+        if (code == m.layer_type_codes.end()) {
           return Refuse(
               m.layer_type_key,
-              std::format("layer {}'s '{}' is none of the mapping's layer types", il, (*str)[il]));
+              std::format("layer {}'s '{}' is none of the mapping's layer types", il, ch));
         }
+        mapped.push_back(code->type);
       }
-      return finish(str->substr(0, layers), true);
+      return finish(std::move(mapped), true);
     }
   }
   if (found == nullptr && (interval || (!m.layer_type_codes.empty() && m.layer_types.size() > 1))) {
@@ -2512,7 +2523,10 @@ Status ValidateMapping(const Mapping& m) {
        (!IsText(m.layer_type_key) ||
         !std::ranges::all_of(m.layer_type_codes, [&](const LayerTypeCode& c) {
           return HasLayerType(m, c.type) && (c.label.empty() || IsName(c.label)) &&
-                 std::ranges::count(m.layer_type_codes, c.value, &LayerTypeCode::value) == 1;
+                 std::ranges::count(m.layer_type_codes, c.value, &LayerTypeCode::value) == 1 &&
+                 (c.symbol == 0 ||
+                  (!HasLayerType(m, c.symbol) &&
+                   std::ranges::count(m.layer_type_codes, c.symbol, &LayerTypeCode::symbol) == 1));
         })))) {
     return Refuse(where, "a layer type key without codes of the mapping's types (each value once)");
   }

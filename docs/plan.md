@@ -2197,6 +2197,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (`Mungert/TriLM_1.1B_Unpacked-GGUF@c385941d`), Llama 3.1 70B (`meta-llama/Llama-3.1-70B`,
         catalogued, not archived), Llama 3.3 70B FP8-dynamic (`RedHatAI/...-FP8-dynamic@f50dbad2`, with
         F11). Mistral-7B and TriLM are small, so they are first.
+      - [ ] **F11-Nemotron Nemotron 3 Super 120B-A12B NVFP4** (`nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54`,
+        artifact `ba2b9951…`): bring-up, Q-gate vs vLLM v0.33.0 (short 3/3 PASS; depth 2/3 PASS, `b512` PPL `-1.58%`
+        lower than vLLM with `mean |dNLL|` and `hard` below vLLM self-spread), and 4-slot contamination (`greedy_ok: true`
+        C1/C2/C4) landed ([report](experiments/m35-f11-nemotron/README.md)). Speed gate vs vLLM v0.33.0 remains open
+        (8K prefill `0.309x`, 8K decode `0.886x`, 1K C1/C2/C4 `0.900x`/`0.788x`/`0.697x`): needs shared chunked Mamba2
+        SSD prefill, batched multi-slot Mamba2 decode, and fused ungated `relu2` MoE before approval in `approvals.cc`.
       - [ ] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
         mixed-precision modelopt) against vLLM, with F11's Nemotron work (Mamba2/NVFP4 grouped MoE);
         its LiLiCorr head stays P2e.

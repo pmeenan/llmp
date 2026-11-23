@@ -1364,7 +1364,12 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       if (count < layers) return Bad("explicit layer schedule does not cover its layers");
       for (std::uint64_t layer = 0; layer < layers; ++layer) {
         char actual = text ? (*text)[layer] : '\0';
-        if (!text) {
+        if (text) {
+          const auto found = std::ranges::find_if(m.layer_type_codes, [&](const auto& code) {
+            return code.symbol != 0 && code.symbol == actual;
+          });
+          if (found != m.layer_type_codes.end()) actual = found->type;
+        } else {
           const auto found = std::ranges::find_if(m.layer_type_codes, [&](const auto& code) {
             return codes ? code.value == (*codes)[layer] : code.label == (*labels)[layer];
           });

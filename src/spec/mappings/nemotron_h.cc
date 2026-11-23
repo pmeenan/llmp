@@ -19,10 +19,10 @@ constexpr std::array<std::string_view, 2> kNemotronHSourceArchitectures{"nemotro
 constexpr std::array<std::string_view, 3> kNemotronHContainers{"gguf", "safetensors", "mlx"};
 
 constexpr std::array kNemotronHLayerTypeCodes{
-    LayerTypeCode{.value = 0, .type = 'm', .label = "mamba"},
-    LayerTypeCode{.value = 1, .type = 'a', .label = "attention"},
-    LayerTypeCode{.value = 2, .type = 'e', .label = "moe"},
-    LayerTypeCode{.value = 3, .type = 'd', .label = "mlp"},
+    LayerTypeCode{.value = 0, .type = 'm', .label = "mamba", .symbol = 'M'},
+    LayerTypeCode{.value = 1, .type = 'a', .label = "attention", .symbol = '*'},
+    LayerTypeCode{.value = 2, .type = 'e', .label = "moe", .symbol = 'E'},
+    LayerTypeCode{.value = 3, .type = 'd', .label = "mlp", .symbol = '-'},
 };
 
 constexpr std::array kNemotronHSlots = {
@@ -306,6 +306,7 @@ constexpr std::array kNemotronHKeyAliases = {
     KeyAlias{"n_shared_experts", "expert_shared_count"},
     KeyAlias{"topk_group", "expert_group_used_count"},
     KeyAlias{"layers_block_type", "layer_types"},
+    KeyAlias{"hybrid_override_pattern", "layer_types"},
     keys::kLayerTypes,
     KeyAlias{"conv_kernel", "ssm.conv_kernel"},
     KeyAlias{"time_step_limit.0", "ssm.time_step_limit_min"},
@@ -356,12 +357,20 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.shared_experts.down_proj.weight",
                 names::kFfnDownShexp.gguf},
     names::kFfnUpExps,
+    TensorAlias{"backbone.layers.{layer}.mixer.experts.{expert}.up_proj.weight",
+                names::kFfnUpExps.gguf},
     TensorAlias{"backbone.layers.{layer}.mixer.switch_mlp.fc1.weight", names::kFfnUpExps.gguf},
     names::kFfnDownExps,
+    TensorAlias{"backbone.layers.{layer}.mixer.experts.{expert}.down_proj.weight",
+                names::kFfnDownExps.gguf},
     TensorAlias{"backbone.layers.{layer}.mixer.switch_mlp.fc2.weight", names::kFfnDownExps.gguf},
+    TensorAlias{"backbone.layers.{layer}.mixer.fc1_latent_proj.weight",
+                "blk.{layer}.ffn_latent_in.weight"},
     TensorAlias{"backbone.layers.{layer}.mixer.latent_in.weight",
                 "blk.{layer}.ffn_latent_in.weight"},
     TensorAlias{"model.layers.{layer}.mlp.latent_in.weight", "blk.{layer}.ffn_latent_in.weight"},
+    TensorAlias{"backbone.layers.{layer}.mixer.fc2_latent_proj.weight",
+                "blk.{layer}.ffn_latent_out.weight"},
     TensorAlias{"backbone.layers.{layer}.mixer.latent_out.weight",
                 "blk.{layer}.ffn_latent_out.weight"},
     TensorAlias{"model.layers.{layer}.mlp.latent_out.weight", "blk.{layer}.ffn_latent_out.weight"},
@@ -370,13 +379,15 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.down_proj.weight", names::kFfnDown.gguf});
 
 constexpr auto kNemotronHAuxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 20> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 22> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
+  out[next++] = AuxiliaryNamespace{"auto_map.", "transformers custom modeling class provenance"};
   out[next++] = AuxiliaryNamespace{"chunk_size", "chunked linear attention configuration"};
   out[next++] = AuxiliaryNamespace{"expand", "ssm expansion factor"};
   out[next++] = AuxiliaryNamespace{"hidden_dropout", "training dropout"};
   out[next++] = AuxiliaryNamespace{"moe_shared_expert_overlap", "shared expert parallel execution"};
+  out[next++] = AuxiliaryNamespace{"mtp_hybrid_override_pattern", "MTP drafter hybrid pattern"};
   out[next++] = AuxiliaryNamespace{"mtp_layers_block_type", "MTP drafter schedule"};
   out[next++] = AuxiliaryNamespace{"num_logits_to_keep", "generation output option"};
   out[next++] = AuxiliaryNamespace{"num_nextn_predict_layers", "MTP next-n prediction layer count"};
@@ -417,6 +428,23 @@ constexpr auto kNemotronHSemantic = [] {
 constexpr std::array<std::string_view, 3> kNemotronHIgnoredPrefixes{"mtp.", "model.mtp.",
                                                                     "backbone.mtp."};
 
+constexpr std::array<std::string_view, 14> kNemotronHIgnoredTensors{
+    "backbone.layers.{layer}.mixer.in_proj.input_scale",
+    "backbone.layers.{layer}.mixer.out_proj.input_scale",
+    "backbone.layers.{layer}.mixer.q_proj.input_scale",
+    "backbone.layers.{layer}.mixer.k_proj.input_scale",
+    "backbone.layers.{layer}.mixer.v_proj.input_scale",
+    "backbone.layers.{layer}.mixer.o_proj.input_scale",
+    "backbone.layers.{layer}.mixer.k_proj.k_scale",
+    "backbone.layers.{layer}.mixer.v_proj.v_scale",
+    "backbone.layers.{layer}.mixer.fc1_latent_proj.input_scale",
+    "backbone.layers.{layer}.mixer.fc2_latent_proj.input_scale",
+    "backbone.layers.{layer}.mixer.shared_experts.up_proj.input_scale",
+    "backbone.layers.{layer}.mixer.shared_experts.down_proj.input_scale",
+    "backbone.layers.{layer}.mixer.experts.{expert}.up_proj.input_scale",
+    "backbone.layers.{layer}.mixer.experts.{expert}.down_proj.input_scale",
+};
+
 constexpr Mapping kNemotronHMapping{
     .architecture = "nemotron_h",
     .source_architectures = kNemotronHSourceArchitectures,
@@ -438,6 +466,7 @@ constexpr Mapping kNemotronHMapping{
     .auxiliary = kNemotronHAuxiliary,
     .extended_components = true,
     .semantic = kNemotronHSemantic,
+    .ignored_tensors = kNemotronHIgnoredTensors,
     .null_semantics = kNemotronHNulls,
     .ignored_tensor_prefixes = kNemotronHIgnoredPrefixes,
 };
