@@ -1878,6 +1878,22 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       truth (`rel_rms 0.0053–0.0105`, `min_cos >= 0.9993`, `mean_cos >= 0.99994`) and BF16 SDPA
       (`rel_rms 0.019–0.046`, `min_cos >= 0.9772`). Open: multimodal VLM composition/chat gate,
       DSpark drafter, GGUF, and MLX.
+      *INK-DSPARK (2026-11-23, [report](experiments/m35-ink-dspark/README.md)):* DSpark drafter
+      (`mtp.safetensors`) brought up via `Inkling2DsparkMapping` (`spec/mappings/drafters.cc`,
+      taps 5/23/41/48, 3 drafter layers `lgl`, `MarkovRnn` head with import-time `lm_head @ hidden_out` fold in
+      `src/cli/import.cc` matching upstream `dspark.py:353`, folded artifact `e08a45c7…` on
+      `f447ea0a…`). Quality-verified: folded vs unfolded teacher-forced D-gate (`ink-dsp-fold-func3`)
+      65/65 exact walks and 455/455 (100%) top-1 agreement (`mean |Δ target logprob| 0.0023`);
+      3-prompt chat acceptance 2.66 tok/verify (`dr=7`) and 2.46 (`dr=4`) vs official `vllm-ink`
+      2.50 tok/verify (`ink-dsp-vllm2`); C1/C2/C4 `greedy_ok: true`. Exclusive `--gpu` speed gate
+      (`spark`, `ink-dsp-speed1`): folded `draft_rows=4`, `wave_form="auto"` beats plain by
+      **1.107×** on 3-prompt chat (`36.46` vs `32.93 tok/s`, up to `+21.6%` on code) with
+      `kept > cost` at w=1/2/4 (`2.194/2.566/2.559` vs `2.167/2.485/2.233`), but 128-token C2/C4
+      batch windows (`40.4/52.7` vs plain `50.1/67.4` and `vllm-ink` `57.9/73.4`) remain below
+      comparator due to multi-row verify MoE dispatch (`GemvExperts` 33.0 ms + MXFP8 `TileKernel`
+      9.2 ms per verify, `ink-dsp-prof1`); held out of `approvals.cc` until multi-row verify MoE
+      speed follow-up closes C1/C2/C4 batching. Open: verify MoE speed for DSpark approval, VLM
+      composition/chat gate, GGUF, and MLX.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

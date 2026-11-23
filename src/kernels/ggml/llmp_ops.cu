@@ -502,7 +502,7 @@ __global__ void CausalMaskKernel(const std::int32_t* positions, Bits* mask, std:
       const std::int64_t end = start + rows;
       if (start >= 0 && end <= limit && position == start + row && cell < end) {
         const std::int64_t held = cell + ((end - 1 - cell) / capacity) * capacity;
-        visible = held > position || std::int64_t{position} - held < window;
+        visible = held > position || window == 0 || std::int64_t{position} - held < window;
       }
     } else if (policy == static_cast<int>(MaskPolicy::kFrozen)) {
       // The latest position before the segment's first the cell holds.

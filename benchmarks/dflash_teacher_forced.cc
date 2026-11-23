@@ -29,9 +29,9 @@
 int main(int argc, char** argv) {
   namespace dflash = llmp::test_support::dflash;
   umask(0077);
-  if (argc != 13) {
+  if (argc != 13 && argc != 15) {
     std::cerr << "usage: llmp_dflash_teacher_forced STORE TARGET DRAFTER IDS.i32 ROWS.jsonl "
-                 "WALK.jsonl FIRST LAST MASK BLOCK CHUNK CONTEXT\n";
+                 "WALK.jsonl FIRST LAST MASK BLOCK CHUNK CONTEXT [ARCH CONTAINER]\n";
     return 2;
   }
   std::vector<std::int32_t> ids;
@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
   const dflash::Options options{.store = argv[1],
                                 .target = argv[2],
                                 .drafter = argv[3],
+                                .architecture = argc == 15 ? argv[13] : "qwen35",
+                                .container = argc == 15 ? argv[14] : "gguf",
                                 .chunk = static_cast<std::uint32_t>(std::stoul(argv[11])),
                                 .context = static_cast<std::uint32_t>(std::stoul(argv[12])),
                                 .block = static_cast<std::uint32_t>(std::stoul(argv[10])),

@@ -672,10 +672,259 @@ constexpr Mapping kDflash2HfMapping = [] {
   return m;
 }();
 
+// -------------------------------------------------------- inkling2_dspark
+//
+// Inkling 2 Mini DSpark drafter (`mtp.safetensors` + `config.json` `mtp_config`,
+// vLLM's `vllm/models/inkling2/nvidia/dspark.py`): 3 dense layers (layers 0, 2
+// local sliding window 1,024; layer 1 global full context), each mixing 4 raw
+// target feature taps (visits 5, 23, 41 entering + visit 48 post-final-norm)
+// with per-layer softmax(fuse_weight) + dflare_norm into separate context K/V
+// projections (k_proj_ctx, v_proj_ctx, k_norm_ctx); anchor row uses target's
+// embed.weight + embed_norm.weight, mask rows use learned mask_embed; recurrent
+// `rnn_hidden` Markov head over the 7 mask rows using target's unembed.weight
+// (sliced to unpadded_vocab_size, softcap 30). Composed onto `inkling2_loop`
+// via `llmp import <dir> --component dspark --target <id>`.
+
+constexpr std::array kInklingDsparkSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.inject"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kInklingDsparkTensors = {
+    TensorRule{.pattern = "embed.weight", .slot = "embedding", .role = "table", .target = true},
+    TensorRule{
+        .pattern = "embed_norm.weight", .slot = "embedding", .role = "embed_norm", .target = true},
+    TensorRule{.pattern = "mask_embed", .slot = "embedding", .role = "mask_embed"},
+    TensorRule{.pattern = "fuse_weight", .slot = "embedding", .role = "fuse_weight"},
+    TensorRule{
+        .pattern = "markov_head.dflare_norm.weight", .slot = "embedding", .role = "rnn_norm"},
+    TensorRule{.pattern = "layers.{layer}.input_layernorm.weight",
+               .slot = "attention",
+               .role = "norm"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.q_proj.weight",
+               .slot = "attention",
+               .role = "q"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.k_proj.weight",
+               .slot = "attention",
+               .role = "k"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.v_proj.weight",
+               .slot = "attention",
+               .role = "v"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.o_proj.weight",
+               .slot = "attention",
+               .role = "output"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.q_norm.weight",
+               .slot = "attention",
+               .role = "q_norm"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.k_norm.weight",
+               .slot = "attention",
+               .role = "k_norm"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.k_proj_ctx.weight",
+               .slot = "attention",
+               .role = "k_ctx"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.v_proj_ctx.weight",
+               .slot = "attention",
+               .role = "v_ctx"},
+    TensorRule{.pattern = "layers.{layer}.self_attn.k_norm_ctx.weight",
+               .slot = "attention",
+               .role = "k_norm_ctx"},
+    TensorRule{.pattern = "layers.{layer}.dflare_norm.weight",
+               .slot = "attention",
+               .role = "ctx_norm"},
+    TensorRule{.pattern = "fuse_weight", .slot = "attention", .role = "ctx_fuse"},
+    TensorRule{.pattern = "layers.{layer}.post_attention_layernorm.weight",
+               .slot = "ffn",
+               .role = "norm"},
+    TensorRule{.pattern = "layers.{layer}.mlp.gate_proj.weight", .slot = "ffn", .role = "gate"},
+    TensorRule{.pattern = "layers.{layer}.mlp.up_proj.weight", .slot = "ffn", .role = "up"},
+    TensorRule{.pattern = "layers.{layer}.mlp.down_proj.weight", .slot = "ffn", .role = "down"},
+    TensorRule{.pattern = "norm.weight", .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = "unembed.weight", .slot = "output", .role = "weight", .target = true},
+    TensorRule{
+        .pattern = "markov_head.markov_w1.weight", .slot = "output", .role = "markov_w1"},
+    TensorRule{.pattern = "markov_head.rnn_proj.weight", .slot = "output", .role = "rnn_proj"},
+    TensorRule{.pattern = "markov_head.rnn_proj.bias", .slot = "output", .role = "rnn_bias"},
+    TensorRule{.pattern = "markov_head.hidden_out.weight",
+               .slot = "output",
+               .role = "hidden_out",
+               .optional = true},
+    TensorRule{.pattern = "markov_head.hidden_out.bias",
+               .slot = "output",
+               .role = "hidden_out_bias",
+               .optional = true},
+    TensorRule{.pattern = "markov_head.fold_weight",
+               .slot = "output",
+               .role = "markov_fold_weight",
+               .optional = true},
+    TensorRule{.pattern = "markov_head.fold_bias",
+               .slot = "output",
+               .role = "markov_fold_bias",
+               .optional = true},
+};
+
+constexpr ParamRule InklingDsparkRing() {
+  return {.slot = "attention",
+          .param = "cells",
+          .layer_types = "l",
+          .key = "attention.sliding_window",
+          .type = ValueType::kInt,
+          .transform = Transform::kPlus,
+          .value = {.integer = kDflash2BlockCells}};
+}
+
+constexpr std::array kInklingDsparkParams = {
+    FromKey(kStageSlot, "context", kContext, kInt),
+    FromKey(kStreamSlot, "width", kWidth, kInt),
+    FromKey(kHeadsSlot, "softcap", "llmp.target.softcap", kReal),
+    FromKey("embedding", "eps", kEps, kReal),
+    Name("embedding", "tap", "features"),
+    Int("embedding", "taps", 4),
+    Int("embedding", "cells", 0),
+    Flag("embedding", "raw_taps", true),
+    Flag("embedding", "norm_weight", true),
+    Flag("embedding", "mask_embed", true),
+    Flag("embedding", "rnn_features", true),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", kEps, kReal),
+    FromKey("attention", "heads", kHeads, kInt),
+    FromKey("attention", "kv_heads", kKvHeads, kInt),
+    FromKey("attention", "key_dim", kKeyDim, kInt),
+    FromKey("attention", "value_dim", kKeyDim, kInt),
+    FromKey("attention", "scale", kKeyDim, kReal, Transform::kRsqrt),
+    FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "l"),
+    Int("attention", "window", 0, "g"),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", kKeyDim, kInt),
+    FromKey("attention", "rope_base", kRopeBase, kReal),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Name("attention", "cache", "injected"),
+    InklingDsparkRing(),
+    Int("attention", "cells", 0, "g"),
+    Flag("attention", "ctx_proj", true),
+    Int("attention", "ctx_taps", 4),
+    Name("ffn", "placement", "pre"),
+    FromKey("ffn", "eps", kEps, kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", kFfn, kInt),
+    FromKey("final_norm", "eps", kEps, kReal),
+    Flag("output", "gather", true),
+    Flag("output", "markov_rnn", true),
+    FromTensor("output", "markov_folded", "markov_head.fold_weight"),
+    FromKey("output", "rows", "llmp.target.vocab_rows", kInt),
+    RequireInt("block_count", 3, false),
+    Require("markov_head_type", "rnn_hidden", false),
+    ParamRule{.key = "q_bias", .type = kBool, .value = {.flag = false}},
+    ParamRule{.key = "o_bias", .type = kBool, .value = {.flag = false}},
+};
+
+constexpr std::array kInklingDsparkKeys = {
+    KeyAlias{"mtp_config.num_hidden_layers", "block_count"},
+    KeyAlias{"mtp_config.max_position_embeddings", kContext},
+    KeyAlias{"mtp_config.hidden_size", kWidth},
+    KeyAlias{"mtp_config.intermediate_size", kFfn},
+    KeyAlias{"mtp_config.rms_norm_eps", kEps},
+    KeyAlias{"mtp_config.num_attention_heads", kHeads},
+    KeyAlias{"mtp_config.num_key_value_heads", kKvHeads},
+    KeyAlias{"mtp_config.head_dim", kKeyDim},
+    KeyAlias{"mtp_config.rope_theta", kRopeBase},
+    KeyAlias{"mtp_config.sliding_window_size", "attention.sliding_window"},
+    KeyAlias{"mtp_config.local_layer_ids", "local_layer_ids"},
+    KeyAlias{"mtp_config.block_size", "dspark.block_size"},
+    KeyAlias{"mtp_config.target_layer_ids", "target_layers"},
+    KeyAlias{"mtp_config.markov_head_type", "markov_head_type"},
+    KeyAlias{"mtp_config.q_bias", "q_bias"},
+    KeyAlias{"mtp_config.o_bias", "o_bias"},
+};
+
+constexpr std::array kInklingDsparkReads = {
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features_0",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .index = 0,
+             .entering = true},
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features_1",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .index = 1,
+             .entering = true},
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features_2",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .index = 2,
+             .entering = true},
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features_3",
+             .point = TapPoint::kPostFinalNorm,
+             .layers_key = "target_layers",
+             .index = 3,
+             .entering = true},
+};
+
+constexpr DraftRecipe kInklingDsparkDraft{.shape = DraftRecipe::Shape::kBlock,
+                                          .depth_key = "dspark.block_size",
+                                          .fill_key = {},
+                                          .anchor_row = true,
+                                          .target_architecture = "inkling2_loop"};
+
+constexpr std::array<std::int64_t, 2> kInklingDsparkLocalLayers{0, 2};
+constexpr std::array kInklingDsparkLists = {
+    ListRequirement{.key = "target_layers", .size = 4},
+    ListRequirement{
+        .key = "local_layer_ids", .size = 2, .exact = kInklingDsparkLocalLayers},
+};
+constexpr std::array kInklingDsparkRequirements{
+    ScalarRequirement{.key = "dspark.block_size", .positive = true},
+};
+constexpr std::array kInklingDsparkAuxiliary{
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"eos_token_id", "tokenizer eos token id"},
+    AuxiliaryNamespace{"text_config.", "target text configuration beside mtp_config"},
+    AuxiliaryNamespace{"vision_config.", "vision tower configuration beside mtp_config"},
+    AuxiliaryNamespace{"quantization_config.", "target quantization configuration"},
+    AuxiliaryNamespace{"quantization.", "target quantization configuration"},
+    AuxiliaryNamespace{"mtp_config.torch_dtype", "drafter nominal dtype"},
+    AuxiliaryNamespace{"mtp_config.markov_rank", "markov rank, stated by markov_w1/hidden_out",
+                       "markov_head.markov_w1.weight", 0},
+};
+constexpr std::array<std::string_view, 1> kInklingDsparkSourceArchitectures{"inkling2_loop"};
+
+constexpr Mapping kInkling2DsparkMapping{
+    .architecture = "inkling2_dspark",
+    .source_architectures = kInklingDsparkSourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "lgl",
+    .slots = kInklingDsparkSlots,
+    .tensors = kInklingDsparkTensors,
+    .params = kInklingDsparkParams,
+    .role = StageRole::kDrafter,
+    .stage = "dspark",
+    .reads = kInklingDsparkReads,
+    .policies = kDensePolicies,
+    .draft = &kInklingDsparkDraft,
+    .containers = kDrafterContainers,
+    .key_aliases = kInklingDsparkKeys,
+    .auxiliary = kInklingDsparkAuxiliary,
+    .requirements = kInklingDsparkRequirements,
+    .lists = kInklingDsparkLists,
+    .extended_components = true,
+};
+
 }  // namespace
 
 const Mapping& Eagle3Mapping() { return kEagle3Mapping; }
 const Mapping& Dflash2GgufMapping() { return kDflash2GgufMapping; }
 const Mapping& Dflash2HfMapping() { return kDflash2HfMapping; }
+const Mapping& Inkling2DsparkMapping() { return kInkling2DsparkMapping; }
 
 }  // namespace llmp::spec::mappings

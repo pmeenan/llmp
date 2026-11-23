@@ -28,7 +28,9 @@
 #include "expected_error.h"
 #include "import/normalize.h"
 #include "import/reader.h"
+#include "import/readers/safetensors.h"
 #include "spec/mapping.h"
+#include "spec/mappings/drafters.h"
 #include "spec/mappings/inkling.h"
 #include "spec/spec.h"
 
@@ -514,6 +516,123 @@ TEST_F(InklingMappingTest, SpecValidatesAgainstItsTensors) {
   EXPECT_TRUE(std::ranges::none_of(plan_->canonical().tensors, [](const spec::SourceTensor& t) {
     return t.name.contains("visual");
   }));
+}
+
+// The DSpark drafter (`mtp.safetensors` + `config.json` `mtp_config`) reads via
+// ReadSafetensorsSidecar, composes onto the 48-visit Inkling 2 target with taps
+// at visits 5, 23, 41 (entering -> layers 4, 22, 40) and 48 (post-final-norm),
+// validates against the component catalog, and refuses altered metadata.
+TEST_F(InklingMappingTest, DsparkDrafterComposesAndValidates) {
+  std::vector<Entry> mtp;
+  const auto add = [&](std::string name, std::vector<std::uint64_t> shape) {
+    mtp.push_back({std::move(name), "BF16", std::move(shape), -1});
+  };
+  add("fuse_weight", {4, 4});
+  add("mask_embed", {2304});
+  add("norm.weight", {2304});
+  for (int l = 0; l < 3; ++l) {
+    const auto at = [&](std::string_view rest, std::vector<std::uint64_t> shape) {
+      add(std::format("layers.{}.{}", l, rest), std::move(shape));
+    };
+    at("dflare_norm.weight", {2304});
+    at("input_layernorm.weight", {2304});
+    at("post_attention_layernorm.weight", {2304});
+    at("self_attn.q_proj.weight", {3072, 2304});
+    at("self_attn.k_proj.weight", {1024, 2304});
+    at("self_attn.v_proj.weight", {1024, 2304});
+    at("self_attn.o_proj.weight", {2304, 3072});
+    at("self_attn.q_norm.weight", {128});
+    at("self_attn.k_norm.weight", {128});
+    at("self_attn.k_proj_ctx.weight", {1024, 2304});
+    at("self_attn.v_proj_ctx.weight", {1024, 2304});
+    at("self_attn.k_norm_ctx.weight", {128});
+    at("mlp.gate_proj.weight", {9216, 2304});
+    at("mlp.up_proj.weight", {9216, 2304});
+    at("mlp.down_proj.weight", {2304, 9216});
+  }
+  add("markov_head.dflare_norm.weight", {2304});
+  add("markov_head.markov_w1.weight", {201024, 256});
+  add("markov_head.rnn_proj.weight", {768, 5120});
+  add("markov_head.rnn_proj.bias", {768});
+  add("markov_head.hidden_out.weight", {2304, 256});
+  add("markov_head.hidden_out.bias", {2304});
+
+  std::string header = R"({"__metadata__":{"format":"pt"})";
+  std::uint64_t at = 0;
+  for (const auto& e : mtp) {
+    std::string shape;
+    for (const auto d : e.shape) shape += std::format("{}{}", shape.empty() ? "" : ",", d);
+    header += std::format(R"(,"{}":{{"dtype":"{}","shape":[{}],"data_offsets":[{},{}]}})", e.name,
+                          e.dtype, shape, at, at + Bytes(e));
+    at += Bytes(e);
+  }
+  header += "}";
+  {
+    std::ofstream out(*dir_ / "mtp.safetensors", std::ios::binary);
+    const std::uint64_t n = header.size();
+    for (int i = 0; i < 8; ++i) out.put(static_cast<char>((n >> (8 * i)) & 0xFFU));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.seekp(static_cast<std::streamoff>(8 + n + at - 1));
+    out.put(0);
+  }
+
+  auto sidecar = ReadSafetensorsSidecar(*dir_, "mtp.safetensors", "config.json", "inkling2_loop");
+  ASSERT_TRUE(sidecar) << sidecar.error().reason << ": " << sidecar.error().detail.view();
+
+  const NormalizationTarget target{
+      .mapping = &spec::mappings::InklingMapping(),
+      .model = plan_->spec(),
+      .source = plan_->canonical(),
+  };
+  const NormalizeOptions opts{.component = "dspark"};
+  auto bound = NormalizationBound(*sidecar, {opts.component});
+  ASSERT_TRUE(bound) << bound.error().reason << ": " << bound.error().detail.view();
+  auto draft_plan = Normalize(*sidecar, {bound->metadata_bytes, bound->work_units}, &target, opts);
+  ASSERT_TRUE(draft_plan) << draft_plan.error().reason << ": " << draft_plan.error().detail.view();
+
+  const spec::ModelSpec& composed = draft_plan->spec();
+  ASSERT_EQ(composed.stages.size(), 2U);
+  const spec::Stage& tgt = composed.stages[0];
+  const spec::Stage& drf = composed.stages[1];
+  EXPECT_EQ(drf.name, "dspark");
+  EXPECT_EQ(drf.role, spec::StageRole::kDrafter);
+  EXPECT_EQ(drf.layers.size(), 3U);
+  ASSERT_TRUE(drf.drafting.has_value());
+  const auto* block = std::get_if<spec::BlockDraft>(&*drf.drafting);
+  ASSERT_NE(block, nullptr);
+  EXPECT_EQ(block->max_proposals, 7U);
+  EXPECT_TRUE(block->anchor_row);
+
+  // Target taps: visits 5, 23, 41 entering (layers 4, 22, 40) + visit 48 post-final-norm.
+  ASSERT_EQ(tgt.taps.size(), 4U);
+  EXPECT_EQ(tgt.taps[0].name, "features_0");
+  EXPECT_EQ(tgt.taps[0].layer, 4U);
+  EXPECT_EQ(tgt.taps[0].point, spec::TapPoint::kLayerOut);
+  EXPECT_EQ(tgt.taps[1].name, "features_1");
+  EXPECT_EQ(tgt.taps[1].layer, 22U);
+  EXPECT_EQ(tgt.taps[1].point, spec::TapPoint::kLayerOut);
+  EXPECT_EQ(tgt.taps[2].name, "features_2");
+  EXPECT_EQ(tgt.taps[2].layer, 40U);
+  EXPECT_EQ(tgt.taps[2].point, spec::TapPoint::kLayerOut);
+  EXPECT_EQ(tgt.taps[3].name, "features_3");
+  EXPECT_EQ(tgt.taps[3].layer, 0U);
+  EXPECT_EQ(tgt.taps[3].point, spec::TapPoint::kPostFinalNorm);
+
+  // Validate composed spec against both stages' tensor tables.
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{
+      plan_->canonical().tensors, draft_plan->canonical().tensors};
+  auto valid = components::ValidateSpec(composed, tables, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(valid) << valid.error();
+
+  // Refusal: wrong target_layer_ids last entry (47 != 48) must be refused.
+  auto bad = *sidecar;
+  for (auto& m : bad.metadata) {
+    if (m.key == "mtp_config.target_layer_ids") {
+      m.value = std::vector<std::int64_t>{5, 23, 41, 47};
+    }
+  }
+  auto bad_plan = Normalize(bad, {bound->metadata_bytes, bound->work_units}, &target, opts);
+  EXPECT_FALSE(bad_plan.has_value());
 }
 
 }  // namespace

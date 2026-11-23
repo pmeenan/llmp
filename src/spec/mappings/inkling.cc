@@ -424,7 +424,7 @@ constexpr std::array kLists{
 // 1,024 distances x 4 bytes = 96 KiB/row, 96 MiB at 1,024 rows, independent of
 // context length).
 constexpr ServingRecipe kServing{
-    .family = "Inkling", .name = "Inkling2Loop", .prefill_rows = 1024, .drafters = false};
+    .family = "Inkling", .name = "Inkling2Loop", .prefill_rows = 1024, .drafters = true};
 
 constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"architectures", "transformers class provenance"},

@@ -360,6 +360,10 @@ constexpr auto kParams = WithCommon(std::array{
     // A per-row sink logit a head (role sink_proj of the normed input): one
     // more softmax column of zero value; explicit scores only.
     Flag("row_sinks"),
+    // Separate context K/V projections and per-layer tap mixing for an injected
+    // cache (Inkling 2 DSpark: k_ctx, v_ctx, k_norm_ctx, ctx_norm, ctx_fuse).
+    Flag("ctx_proj"),
+    OptionalInt("ctx_taps", 16),
 });
 
 constexpr auto kBorrowedParams = WithCommon(std::array{
@@ -404,6 +408,11 @@ enum : std::uint16_t {
   kRelScale,
   kRelProj,
   kSinkProj,
+  kKCtx,
+  kVCtx,
+  kKNormCtx,
+  kCtxNorm,
+  kCtxFuse,
 };
 constexpr std::array kRoles{
     WeightRole{.name = "norm",
@@ -467,6 +476,14 @@ constexpr std::array kRoles{
     WeightRole{.name = "rel_scale", .encodings = kF32Only, .small_parameter = true},
     WeightRole{.name = "rel_proj", .encodings = kF32Only, .small_parameter = true},
     WeightRole{.name = "sink_proj"},
+    WeightRole{.name = "k_ctx"},
+    WeightRole{.name = "v_ctx"},
+    WeightRole{.name = "k_norm_ctx",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
+    WeightRole{.name = "ctx_norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "ctx_fuse", .encodings = kNormEncodings, .f32_read = true},
 };
 
 // The largest power of two, 64 to 512, dividing `dim` (0 if none):
@@ -489,13 +506,14 @@ struct Dims {
        output_gate = false, yarn_enabled = false, llama3_rope = false;
   bool parallel = false, longrope = false, qkv_fused = false, layer_norm = false,
        output_bias = false, separate_output_gate = false, padded_v = false;
-  bool chunked_attention = false, attn_temp_tuning = false, hidden_norm = false, injected = false;
+  bool chunked_attention = false, attn_temp_tuning = false, hidden_norm = false, injected = false,
+       ctx_proj = false;
   // Inkling 2's extras (the dense kind's parameters q_scale to row_sinks).
   bool q_scale = false, kv_input_norms = false, normed = false, kv_streams = false,
        kv_conv_dynamic = false, kv_conv_residual = false, relative_bias = false, row_sinks = false;
   float q_clip = 0.0F, k_clip = 0.0F, log_floor = 0.0F, log_alpha = 0.0F, kv_conv_scale = 0.0F,
         rel_clip = 0.0F;
-  std::uint32_t kv_conv = 0, rel_dim = 0, rel_extent = 0;
+  std::uint32_t kv_conv = 0, rel_dim = 0, rel_extent = 0, ctx_taps = 0;
   [[nodiscard]] bool log_scaling() const { return log_floor > 0.0F; }
   // A block-quantized cache of 16 levels (Q4_0) stores Hadamard-rotated keys
   // and values (attention_core.h EmitHadamardRows): rot_k values of each
@@ -603,6 +621,7 @@ Dims DimsOf(const Instance& in) {
           .attn_temp_tuning = p.Flag("attn_temp_tuning"),
           .hidden_norm = !borrowed && p.Flag("hidden_norm"),
           .injected = !borrowed && p.Name("cache") == "injected",
+          .ctx_proj = dense && !borrowed && p.Flag("ctx_proj"),
           .q_scale = dense && p.Flag("q_scale"),
           .kv_input_norms = dense && p.Flag("kv_input_norms"),
           .normed = p.Name("placement") == "normed",
@@ -620,6 +639,7 @@ Dims DimsOf(const Instance& in) {
           .kv_conv = dense ? static_cast<std::uint32_t>(p.Int("kv_conv")) : 0U,
           .rel_dim = dense ? static_cast<std::uint32_t>(p.Int("rel_dim")) : 0U,
           .rel_extent = dense ? static_cast<std::uint32_t>(p.Int("rel_extent")) : 0U,
+          .ctx_taps = dense ? static_cast<std::uint32_t>(p.Int("ctx_taps")) : 0U,
           .kv_rotate = kv_enc == Encoding::kQ4_0,
           .rot_k = RotationBlock(static_cast<std::uint64_t>(p.Int("key_dim"))),
           .rot_v = 64,
@@ -788,17 +808,20 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("hidden_norm requires owned separate Q/K/V dense attention");
   }
   if (auto conv = CheckDynamicConv(d.conv); !conv) return std::unexpected(conv.error());
-  if (!d.borrowed && ((d.cells != 0) != d.injected)) {
-    return std::unexpected("an injected cache and its cells come together");
+  if (!d.borrowed && d.cells != 0 && !d.injected) {
+    return std::unexpected("cells requires an injected cache");
   }
   if (d.injected &&
-      (d.window == 0 || d.cells <= d.window || d.stateless || d.qkv_fused || d.kv_tie ||
-       d.padded_v || d.v_norm || d.hidden_norm || d.parallel || d.longrope || d.sinks ||
-       d.chunked_attention || d.attn_temp_tuning || d.qkv_bias || d.output_gate ||
+      ((d.window == 0 ? d.cells != 0 : d.cells <= d.window) || d.stateless || d.qkv_fused ||
+       d.kv_tie || d.padded_v || d.v_norm || d.hidden_norm || d.parallel || d.longrope ||
+       d.sinks || d.chunked_attention || d.attn_temp_tuning || d.qkv_bias || d.output_gate ||
        d.separate_output_gate || d.kv_encoding != Encoding::kF16)) {
     return std::unexpected(
-        "an injected cache is a windowed F16 ring of more cells than its window, of plain "
-        "separate Q/K/V attention");
+        "an injected cache is a full F16 cache (window=0, cells=0) or a windowed F16 ring of more "
+        "cells than its window, of plain separate Q/K/V attention");
+  }
+  if (d.ctx_proj != (d.ctx_taps != 0) || (d.ctx_proj && !d.injected)) {
+    return std::unexpected("ctx_proj requires an injected cache and positive ctx_taps");
   }
   if (d.conv.enabled() &&
       (d.borrowed || d.stateless || d.parallel || d.hidden_norm || d.bare || d.qkv_fused)) {
@@ -887,6 +910,13 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (d.sinks) out.push_back(Role(kSinks, {d.heads}));
   if (d.output_bias) out.push_back(Role(kOutputBias, {d.width}));
+  if (d.ctx_proj) {
+    out.push_back(Role(kKCtx, {d.width, d.kv_heads * d.kd}));
+    out.push_back(Role(kVCtx, {d.width, d.kv_heads * d.vd}));
+    if (d.qk_norm) out.push_back(Role(kKNormCtx, {d.kd}));
+    out.push_back(Role(kCtxNorm, {d.width}));
+    out.push_back(Role(kCtxFuse, {d.ctx_taps, 0}));
+  }
   return out;
 }
 
@@ -930,15 +960,26 @@ model::StateContract State(const Instance& in) {
          {std::pair{"k", d.kv_heads * d.kd}, std::pair{"v", d.kv_heads * d.vd}}) {
       const auto cell = model::CellBytes(d.kv_encoding, width);
       base::Check(cell.has_value(), "validated dense attention cell geometry");
-      c.tensors.push_back({.name = name,
-                           .kind = model::StateKind::kDrafterRing,
-                           .encoding = d.kv_encoding,
-                           .cell_bytes = *cell,
-                           .cells = model::CellRule::kPositionRing,
-                           .fixed_cells = static_cast<std::uint32_t>(d.cells),
-                           .ring_reads_whole = true,
-                           .rollback = model::Rollback::kSnapshot,
-                           .target_writes = true});
+      if (d.cells == 0) {
+        c.tensors.push_back({.name = name,
+                             .kind = model::StateKind::kKv,
+                             .encoding = d.kv_encoding,
+                             .cell_bytes = *cell,
+                             .cells = model::CellRule::kPerPosition,
+                             .cell_pad = 256,
+                             .rollback = model::Rollback::kTruncate,
+                             .target_writes = true});
+      } else {
+        c.tensors.push_back({.name = name,
+                             .kind = model::StateKind::kDrafterRing,
+                             .encoding = d.kv_encoding,
+                             .cell_bytes = *cell,
+                             .cells = model::CellRule::kPositionRing,
+                             .fixed_cells = static_cast<std::uint32_t>(d.cells),
+                             .ring_reads_whole = true,
+                             .rollback = model::Rollback::kSnapshot,
+                             .target_writes = true});
+      }
     }
     return c;
   }
@@ -1071,6 +1112,9 @@ CellKey CellsOf(const Fragment& f, std::size_t tensor) {
   const Dims d = DimsOf(f.instance);
   if (d.stateless) return {};
   if (d.injected) {
+    if (d.cells == 0) {
+      return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1)};
+    }
     return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1),
             .ring = true,
             .recent = true,
@@ -1866,8 +1910,8 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
   if (!d.injected) return std::unexpected("an injection into no injected cache");
   F32Parameters<kRoles.size()> parameters(f);
   const auto segments = f.step.segments();
-  const ir::TensorId input = f.stream;
-  const std::uint64_t injected = Desc(b, input).ne(1);
+  ir::TensorId input = f.stream;
+  const std::uint64_t in_rows = Desc(b, input).ne(1);
   const CellKey ring = CellsOf(f, 0);
   ir::TensorId positions = f.step.Positions();
   std::uint64_t total = 0;
@@ -1876,7 +1920,22 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     kept[s] = std::min<std::uint64_t>(segments[s].rows, ring.capacity);
     total += kept[s];
   }
-  if (total != injected) return std::unexpected("an injected input of other rows than its ring's");
+  if (total != in_rows) {
+    if (in_rows != f.step.rows()) {
+      return std::unexpected("an injected input of other rows than its ring's");
+    }
+    const ir::TensorDesc id = Desc(b, input);
+    ir::TensorId sliced{};
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+      const SegmentRows& seg = segments[s];
+      const format::Shape shape = Shape({id.ne(0), kept[s]});
+      const ir::TensorId one = b.View(input, shape, ViewStrides(id.nb[0], id.nb[1], 0, shape),
+                                      (std::uint64_t{seg.first_row} + seg.rows - kept[s]) * id.nb[1]);
+      sliced = sliced.valid() ? b.Concat(sliced, one, 1) : one;
+    }
+    input = sliced;
+  }
+  const std::uint64_t injected = total;
   if (total != f.step.rows()) {
     ir::TensorId joined{};
     for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -1888,11 +1947,45 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     }
     positions = joined;
   }
+  ir::TensorId ctx = input;
+  if (d.ctx_proj) {
+    // Per-layer DFlare mix of the raw concatenated taps [width * ctx_taps, injected]
+    // using softmax(ctx_fuse)[layer], then RMSNorm with ctx_norm.
+    const ir::TensorDesc cd = Desc(b, input);
+    if (cd.ne(0) != d.width * d.ctx_taps) {
+      return std::unexpected("ctx_proj input width does not match width * ctx_taps");
+    }
+    const ir::TensorId fuse = parameters.Norm(kCtxFuse);
+    const ir::TensorDesc fsd = Desc(b, fuse);
+    if (f.instance.layer >= fsd.ne(1)) {
+      return std::unexpected("ctx_fuse has fewer rows than layer index");
+    }
+    const ir::TensorId alpha = b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+    const ir::TensorDesc ad = Desc(b, alpha);
+    const ir::TensorId taps_3d = b.Reshape(input, Shape({d.width, d.ctx_taps, injected}));
+    const ir::TensorDesc t3d = Desc(b, taps_3d);
+    ir::TensorId mixed{};
+    for (std::uint32_t t = 0; t < d.ctx_taps; ++t) {
+      const format::Shape slice_shape = Shape({d.width, 1, injected});
+      const ir::TensorId tap_t = b.Reshape(
+          b.Cont(b.View(taps_3d, slice_shape, ViewStrides(t3d.nb[0], t3d.nb[1], t3d.nb[2], slice_shape),
+                        std::uint64_t{t} * t3d.nb[1])),
+          Shape({d.width, injected}));
+      const ir::TensorId a_t =
+          b.View(alpha, Shape({1, 1}), {4, 4, 4, 4}, (std::uint64_t{f.instance.layer} * ad.nb[1]) + (t * 4));
+      const ir::TensorId term = b.Mul(tap_t, a_t);
+      mixed = mixed.valid() ? b.Add(mixed, term) : term;
+    }
+    ctx = b.Mul(b.RmsNorm(mixed, d.eps), parameters.Norm(kCtxNorm));
+  }
   const ir::RopeParams rope = Rotation(f.instance, d);
-  ir::TensorId k = b.Reshape(b.MatMul(f.Weight(kK), input), Shape({d.kd, d.kv_heads, injected}));
-  k = EmitHeadNormRope(b, k, d.eps, d.qk_norm ? parameters.Norm(kKNorm) : ir::TensorId{}, positions,
-                       {}, rope, d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
-  ir::TensorId v = b.MatMul(f.Weight(kV), input);
+  const std::uint16_t k_role = d.ctx_proj ? kKCtx : kK;
+  const std::uint16_t v_role = d.ctx_proj ? kVCtx : kV;
+  const std::uint16_t k_norm_role = d.ctx_proj ? kKNormCtx : kKNorm;
+  ir::TensorId k = b.Reshape(b.MatMul(f.Weight(k_role), ctx), Shape({d.kd, d.kv_heads, injected}));
+  k = EmitHeadNormRope(b, k, d.eps, d.qk_norm ? parameters.Norm(k_norm_role) : ir::TensorId{},
+                       positions, {}, rope, d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
+  ir::TensorId v = b.MatMul(f.Weight(v_role), ctx);
   if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
   if (d.kv_rotate) {
     k = EmitHadamardRows(b, f.step, k, d.rot_k);
@@ -1902,7 +1995,9 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
   std::uint64_t first = 0;
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
-    const ir::TensorId cells = f.step.HostInput({.def = &CompressorKeptCellsInput()}, s, ring);
+    const ir::TensorId cells = ring.ring
+                                   ? f.step.HostInput({.def = &CompressorKeptCellsInput()}, s, ring)
+                                   : f.step.StoreCells(s, ring);
     for (const auto& [state, values, width] :
          {std::tuple{0U, k_rows, d.kd * d.kv_heads}, std::tuple{1U, v, d.vd * d.kv_heads}}) {
       const auto nb = b.tensor(values).nb;
@@ -1914,7 +2009,7 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     b.SetJoined();
     first += kept[s];
   }
-  return FragmentOut{.stream = input};
+  return FragmentOut{.stream = f.stream};
 }
 
 // ------------------------------------------------------------- reference

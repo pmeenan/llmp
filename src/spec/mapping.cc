@@ -931,7 +931,8 @@ class Synthesis {
       std::vector<std::size_t> also;
       const auto shared_table = [&](std::size_t i) {
         const TensorRule& rule = m_.tensors[i];
-        return !Layered(rule.pattern) && FindSlot(m_, rule.slot)->site == Site::kLayer;
+        const Site s = FindSlot(m_, rule.slot)->site;
+        return !Layered(rule.pattern) && (s == Site::kLayer || s == Site::kEmbedding);
       };
       for (std::size_t i = 0; i < m_.tensors.size(); ++i) {
         const TensorRule& rule = m_.tensors[i];
@@ -961,9 +962,10 @@ class Synthesis {
         const TensorRule& rule = m_.tensors[i];
         const SlotRule& slot = *FindSlot(m_, rule.slot);
         if ((!rule.any_part && t.part != rule.part) || t.experts != rule.experts ||
-            !std::ranges::any_of(std::views::iota(std::uint32_t{0}, layers_), [&](auto layer) {
-              return At(slot, layer) && Applies(rule.layer_types, Type(layer));
-            })) {
+            (slot.site == Site::kLayer &&
+             !std::ranges::any_of(std::views::iota(std::uint32_t{0}, layers_), [&](auto layer) {
+               return At(slot, layer) && Applies(rule.layer_types, Type(layer));
+             }))) {
           continue;  // a slot with no layer that binds it here
         }
         if (!bound_.emplace(std::pair(i, kShared), t.name).second) {
@@ -1842,6 +1844,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Mimo2Mapping(),           &mappings::Llama4Mapping(),
       &mappings::MuseGlimmerMapping(),     &mappings::Eagle3Mapping(),
       &mappings::Dflash2GgufMapping(),     &mappings::Dflash2HfMapping(),
+      &mappings::Inkling2DsparkMapping(),
       &mappings::Qwen35MtpMapping(),       &mappings::Qwen35MoeMtpMapping(),
       &mappings::Qwen3TtsCodecMapping(),   &mappings::Qwen3TtsTalkerMapping(),
       &mappings::Qwen3TtsPredictorMapping(), &mappings::Qwen3TtsSpeakerMapping(),
@@ -2577,7 +2580,7 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(std::format("{} read {}", where, r.name), "an invalid name, kind or point");
     }
     if (!r.layers_key.empty() && (!IsText(r.layers_key) || r.kind != ReadKind::kTap ||
-                                  r.point == TapPoint::kPostFinalNorm)) {
+                                  (r.point == TapPoint::kPostFinalNorm && !r.entering))) {
       return Refuse(std::format("{} read {}", where, r.name),
                     "a layers key of a read other than a layer's tap");
     }
@@ -2712,10 +2715,11 @@ Status ValidateMapping(const Mapping& m) {
       if (prior == slot && Layered(t.pattern) && !prior_types.empty() && !t.layer_types.empty() &&
           std::ranges::none_of(prior_types, [&](char c) { return t.layer_types.contains(c); }))
         return true;
-      // One stage-level table two layer slots of every layer type read (a
-      // looped layer's message queries, which its Q and MLP gates index by
-      // row): each slot binds it (Synthesis's shared tables, `also`).
-      if (prior != slot && prior->site == Site::kLayer && slot->site == Site::kLayer &&
+      // One stage-level table two slots read (a looped layer's message queries,
+      // or a drafter's tap-mixing fuse_weight read by embedding and attention):
+      // each slot binds it (Synthesis's shared tables, `also`).
+      const auto shared_site = [](Site s) { return s == Site::kLayer || s == Site::kEmbedding; };
+      if (prior != slot && shared_site(prior->site) && shared_site(slot->site) &&
           prior->layer_types.empty() && slot->layer_types.empty() && !Layered(t.pattern) &&
           !t.target && t.fallback.empty() && !t.unbound)
         return true;
@@ -3083,6 +3087,19 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
       }
     }
   }
+  if (head.heads.softcap.has_value()) {
+    facts.push_back({.key = "llmp.target.softcap", .value = ParamValue(*head.heads.softcap)});
+  }
+  if (head.heads.output.has_value()) {
+    for (const Param& p : head.heads.output->params) {
+      if (p.name == "rows") {
+        if (const auto* rows = std::get_if<std::int64_t>(&p.value)) {
+          facts.push_back({.key = "llmp.target.vocab_rows", .value = ParamValue(*rows)});
+        }
+        break;
+      }
+    }
+  }
   auto made = MakeStage(drafter, source, values, facts, head.name);
   if (!made) {
     return std::unexpected(made.error());
@@ -3155,12 +3172,16 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         break;
       case DraftRecipe::Shape::kBlock: {
         auto depth = integer(recipe.depth_key, recipe.anchor_row ? 2 : 1, UINT32_MAX - 1);
-        auto fill = integer(recipe.fill_key, 0, INT32_MAX);
         if (!depth) return std::unexpected(depth.error());
-        if (!fill) return std::unexpected(fill.error());
+        std::int32_t fill_token = 0;
+        if (!recipe.fill_key.empty()) {
+          auto fill = integer(recipe.fill_key, 0, INT32_MAX);
+          if (!fill) return std::unexpected(fill.error());
+          fill_token = static_cast<std::int32_t>(*fill);
+        }
         stage.drafting =
-            BlockDraft{static_cast<std::uint32_t>(*depth - (recipe.anchor_row ? 1 : 0)),
-                       static_cast<std::int32_t>(*fill), recipe.anchor_row};
+            BlockDraft{static_cast<std::uint32_t>(*depth - (recipe.anchor_row ? 1 : 0)), fill_token,
+                       recipe.anchor_row};
         break;
       }
       case DraftRecipe::Shape::kMtp: {
@@ -3203,8 +3224,17 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         return Refuse(where, std::format("read {}: {} does not name ascending distinct layers",
                                          r.name, r.layers_key));
       }
-      const std::int64_t layer = r.entering ? entry - 1 : entry;
-      tap_layer = static_cast<std::uint32_t>(layer);
+      if (r.point == TapPoint::kPostFinalNorm) {
+        if (entry != count) {
+          return Refuse(where,
+                        std::format("read {}: {} post-final-norm entry {} != target layers {}",
+                                    r.name, r.layers_key, entry, count));
+        }
+        tap_layer = 0;
+      } else {
+        const std::int64_t layer = r.entering ? entry - 1 : entry;
+        tap_layer = static_cast<std::uint32_t>(layer);
+      }
     }
     const auto tap = std::ranges::find(target_stage.taps, r.name, &FeatureTap::name);
     if (tap == target_stage.taps.end()) {

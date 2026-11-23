@@ -810,7 +810,7 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
             held->cells.frozen || ((held->cells.block == 0) == block) ||
             (block && (held->cells.ring || held->cells.recent || mp.kind != ir::MaskKind::kCausal ||
                        mp.window != 0)) ||
-            (!block && !held->cells.ring) || mp.block != 0 || mp.exact_rows ||
+            (!block && !held->cells.ring && mp.window != 0) || mp.block != 0 || mp.exact_rows ||
             mp.window > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
             p_.tensor(n.src[1]).format.encoding != Encoding::kI32 ||
             p_.tensor(n.src[1]).shape().ne != ir::ShapeOf({out.ne(0)}).ne ||

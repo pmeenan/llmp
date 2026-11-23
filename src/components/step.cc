@@ -666,7 +666,11 @@ std::uint64_t TapCellBytes(const spec::Stage& source, spec::TapPoint point) {
 // target_writes kFeatures state tensor (e.g. embedding.eagle3), rather than
 // feeding layer-level injections (embedding.inject).
 bool EmbeddingProjectsTap(const Instance& e) {
-  return e.def->inject != nullptr && e.def->state != nullptr;
+  return e.def->inject != nullptr && e.def->state != nullptr && e.def->inject_rows == nullptr;
+}
+
+bool EmbeddingFeedsLayers(const Instance& e) {
+  return e.def->inject != nullptr && e.def->inject_rows != nullptr;
 }
 
 // The reads of a stage linked to its state contracts (ValidateSpec's rule).
@@ -682,12 +686,19 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
     const bool borrowed = std::ranges::any_of(
         mine, [](const ContractTensor& t) { return t.contract.borrowed_from_target; });
     const bool features = std::ranges::any_of(mine, [](const ContractTensor& t) {
-      return t.contract.target_writes &&
-             (t.instance == nullptr || t.instance->site != Site::kLayer ||
-              t.instance->def->inject == nullptr);
+      if (!t.contract.target_writes) return false;
+      if (t.instance != nullptr && t.instance->site == Site::kLayer &&
+          t.instance->def->inject != nullptr) {
+        return false;
+      }
+      if (t.instance != nullptr && t.instance->site == Site::kEmbedding &&
+          EmbeddingFeedsLayers(*t.instance)) {
+        return false;
+      }
+      return true;
     });
     const auto& emb = stages[si].embedding;
-    const bool injected = emb && emb->def->inject != nullptr && !EmbeddingProjectsTap(*emb);
+    const bool injected = emb && EmbeddingFeedsLayers(*emb);
     const bool anchored = std::holds_alternative<spec::AnchoredDraft>(*s.drafting);
     const bool block = std::holds_alternative<spec::BlockDraft>(*s.drafting);
     bool mismatch = borrowed || !features || injected;
@@ -750,16 +761,19 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
     if (c.target_writes && t.instance != nullptr && t.instance->def->inject != nullptr &&
         t.instance->site == Site::kLayer) {
       const auto& emb = stages[si].embedding;
-      if (!emb || emb->def->inject == nullptr || EmbeddingProjectsTap(*emb)) {
+      if (!emb || !EmbeddingFeedsLayers(*emb)) {
         return Refused(at + ": injected state of a drafter whose embedding injects nothing");
       }
       continue;
     }
     if (c.target_writes && t.instance != nullptr && t.instance->site == Site::kEmbedding &&
-        EmbeddingProjectsTap(*t.instance)) {
+        t.instance->def->inject != nullptr) {
+      const bool ok_cells = EmbeddingProjectsTap(*t.instance)
+                                ? c.cells == model::CellRule::kPerRow
+                                : c.cells == model::CellRule::kPositionRing;
       if (c.kind != model::StateKind::kFeatures || c.encoding != format::Encoding::kF32 ||
-          c.cells != model::CellRule::kPerRow || c.cell_bytes != s.stream.width * 4) {
-        return Refused(at + ": projected tap state must be per-row F32 of the stage's width");
+          !ok_cells || c.cell_bytes != s.stream.width * 4) {
+        return Refused(at + ": projected tap state must be F32 of the stage's width");
       }
       continue;
     }
@@ -800,9 +814,9 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
       }
       from = target.name;
       const auto tap = std::ranges::find(target.taps, name, &spec::FeatureTap::name);
-      if (tap == target.taps.end() || tap->point == spec::TapPoint::kPostFinalNorm) {
-        return Refused(std::format("stage {} injects from tap {}, no layer's tap of stage {}",
-                                   s.name, name, target.name));
+      if (tap == target.taps.end()) {
+        return Refused(std::format("stage {} injects from tap {}, no tap of stage {}", s.name, name,
+                                   target.name));
       }
     }
     const bool writes =
@@ -1954,9 +1968,9 @@ std::expected<std::vector<Injection>, std::string> Injections(const spec::ModelS
       });
       if (!mine) continue;  // another stage's (CheckReads refuses two)
       const auto tap = std::ranges::find(source.taps, name, &spec::FeatureTap::name);
-      if (tap == source.taps.end() || tap->point == spec::TapPoint::kPostFinalNorm) {
-        return Refused(std::format("stage {} injects from tap {}, no layer's tap of stage {}",
-                                   s.name, name, source.name));
+      if (tap == source.taps.end()) {
+        return Refused(std::format("stage {} injects from tap {}, no tap of stage {}", s.name, name,
+                                   source.name));
       }
       made.taps.push_back(*tap);
     }
@@ -2381,9 +2395,34 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   std::map<std::string, ir::TensorId, std::less<>> captured;
 
   Flow flow;
-  auto embedded = emit(*instances->embedding, flow, {}, 0, true);
+  std::vector<ir::TensorId> emb_state;
+  std::size_t emb_state_tensors = 0;
+  if (instances->embedding->def->state != nullptr && EmbeddingFeedsLayers(*instances->embedding)) {
+    const model::StateContract ec = instances->embedding->def->state(*instances->embedding);
+    if (!ec.tensors.empty()) {
+      const model::StateLayoutDerived* own_layout = LayoutOf(bindings, stage);
+      if (own_layout == nullptr) {
+        return Refused("an embedding with state without its layout");
+      }
+      emb_state_tensors = ec.tensors.size();
+      emb_state.resize(ctx.segments().size() * emb_state_tensors);
+      for (std::size_t t = 0; t < emb_state_tensors; ++t) {
+        const auto item = ItemOf(*own_layout, 0, static_cast<std::uint16_t>(t));
+        if (!item || own_layout->items[*item].contract != ec.tensors[t]) {
+          return Refused("embedding state layout is not this spec's");
+        }
+        const std::uint64_t cap = own_layout->items[*item].cells;
+        for (std::size_t sg = 0; sg < ctx.segments().size(); ++sg) {
+          emb_state[(sg * emb_state_tensors) + t] = sb.StateLeaf(
+              stage, 0, static_cast<std::uint16_t>(t), ec.tensors[t], sg, cap, *item, false);
+        }
+      }
+    }
+  }
+  auto embedded = emit(*instances->embedding, flow, emb_state, emb_state_tensors, true);
   if (!embedded) return Refused(std::format("embedding: {}", embedded.error()));
   follow(flow, *embedded);
+  if (embedded->features.valid()) sides.emplace("f_rnn", embedded->features);
   // Injected rows (planner::Segment::embeds; docs/engine.md, "Injected
   // rows"): an encoder's rows replace the embedding's rows of the rows the
   // segment's work names, as they are (llama.cpp's and transformers' raw
@@ -2448,17 +2487,27 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                                         t.tap.layer == l;
                                }) ||
            std::ranges::any_of(*injections, [&](const Injection& i) {
-             return std::ranges::contains(i.taps, l, &spec::FeatureTap::layer);
+             return std::ranges::any_of(i.taps, [&](const spec::FeatureTap& t) {
+               return t.point != spec::TapPoint::kPostFinalNorm && t.layer == l;
+             });
            });
   };
   // A final norm's tap of every row (a reader's cells by row, not its
-  // output rows': an MTP drafter's feature, llama.cpp's unmasked h_nextn):
-  // the final norm runs over every row of every step, with or without a
-  // head, and nothing before it narrows the rows.
-  const bool row_final_tap = std::ranges::any_of(*taps, [](const TapWrite& t) {
-    return t.tap.point == spec::TapPoint::kPostFinalNorm &&
-           t.tensor.contract.cells == model::CellRule::kPerRow;
-  });
+  // output rows': an MTP drafter's feature, llama.cpp's unmasked h_nextn,
+  // or an injection's kPostFinalNorm tap): the final norm runs over every
+  // row of every step, with or without a head, and nothing before it narrows
+  // the rows.
+  const bool row_final_tap =
+      std::ranges::any_of(*taps,
+                          [](const TapWrite& t) {
+                            return t.tap.point == spec::TapPoint::kPostFinalNorm &&
+                                   t.tensor.contract.cells == model::CellRule::kPerRow;
+                          }) ||
+      std::ranges::any_of(*injections, [](const Injection& i) {
+        return std::ranges::any_of(i.taps, [](const spec::FeatureTap& t) {
+          return t.point == spec::TapPoint::kPostFinalNorm;
+        });
+      });
   // Which components' output streams something reads: from the head back.
   std::vector<std::vector<bool>> needed(instances->layers.size());
   bool need = head || row_final_tap;
@@ -2591,7 +2640,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     // The layer's taps an injection reads, kept for it.
     for (const Injection& inj : *injections) {
       for (const spec::FeatureTap& tap : inj.taps) {
-        if (tap.layer != l || captured.contains(tap.name)) continue;
+        if (tap.point == spec::TapPoint::kPostFinalNorm || tap.layer != l ||
+            captured.contains(tap.name))
+          continue;
         if (narrowed) return Refused("an injection's tap after the step narrowed its rows");
         const bool streams = tap.point != spec::TapPoint::kLayerOut;
         if (streams && !flow.residual.valid()) {
@@ -2628,6 +2679,12 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
           tap.tensor.contract.cells != model::CellRule::kPerRow)
         continue;
       if (auto ok = write_tap(tap, flow.stream, false); !ok) return std::unexpected(ok.error());
+    }
+    for (const Injection& inj : *injections) {
+      for (const spec::FeatureTap& tap : inj.taps) {
+        if (tap.point != spec::TapPoint::kPostFinalNorm || captured.contains(tap.name)) continue;
+        captured.emplace(tap.name, flow.stream);
+      }
     }
   }
   if (head) {
@@ -2742,9 +2799,10 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       ir::Builder& b = sb.b();
       const ir::Builder::Context caller = b.context();
       b.SetComponent(kFrameworkComponent);
-      const ir::TensorId value = tap->point == spec::TapPoint::kLayerOut
-                                     ? kept->second
-                                     : TapOfStreams(b, kept->second, tap->point);
+      const ir::TensorId value =
+          tap->point == spec::TapPoint::kLayerOut || tap->point == spec::TapPoint::kPostFinalNorm
+              ? kept->second
+              : TapOfStreams(b, kept->second, tap->point);
       b.SetContext(caller);
       values.emplace(std::string(name), value);
       return value;
@@ -2776,6 +2834,45 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       }
       continue;
     }
+    if (e.def->state != nullptr && input->features.valid()) {
+      const model::StateContract contract = e.def->state(e);
+      for (std::size_t t = 0; t < contract.tensors.size(); ++t) {
+        const model::StateTensorContract& c = contract.tensors[t];
+        if (!c.target_writes) continue;
+        const auto item = ItemOf(*layout, 0, static_cast<std::uint16_t>(t));
+        if (!item || layout->items[*item].contract != c) {
+          return Refused(std::format("stage {} embedding: its injected state is not this spec's",
+                                     drafter.name));
+        }
+        const CellKey key = KeyOf(c, layout->items[*item].cells);
+        ir::Builder& b = sb.b();
+        b.SetComponent(kFrameworkComponent);
+        ctx.SetComponent(kFrameworkComponent);
+        const std::uint64_t width = b.tensor(input->features).ne(0);
+        if (width * 4 != c.cell_bytes) {
+          return Refused(std::format("stage {} embedding: injected feature width mismatch",
+                                     drafter.name));
+        }
+        const auto nb = b.tensor(input->features).nb;
+        std::uint64_t first = 0;
+        for (std::size_t sg = 0; sg < ctx.segments().size(); ++sg) {
+          const std::uint64_t kept =
+              std::min<std::uint64_t>(ctx.segments()[sg].rows, key.capacity);
+          const ir::TensorId leaf =
+              sb.StateLeaf(d, 0, static_cast<std::uint16_t>(t), c, sg, key.capacity, *item, true);
+          const ir::TensorId mine =
+              b.View(input->features, ir::ShapeOf({width, kept}),
+                     {nb[0], nb[1], nb[1] * kept, nb[1] * kept}, first * nb[1]);
+          b.SetOwner(static_cast<std::uint8_t>(sg));
+          const ir::TensorId cells =
+              key.ring ? ctx.HostInput({.def = &CompressorKeptCellsInput()}, sg, key)
+                       : ctx.StoreCells(sg, key);
+          b.CacheStore(leaf, mine, cells);
+          b.SetJoined();
+          first += kept;
+        }
+      }
+    }
     const std::uint32_t kept_rows = e.def->inject_rows(e);
     for (std::size_t l = 0; l < inj.instances.layers.size(); ++l) {
       std::uint16_t first = 0;
@@ -2801,7 +2898,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                                          drafter.name, in.layer));
             }
             const std::uint64_t cells = layout->items[*item].cells;
-            if (c.cells == model::CellRule::kPositionRing && cells < kept_rows) {
+            if (c.cells == model::CellRule::kPositionRing && kept_rows != 0 && cells < kept_rows) {
               return Refused(std::format("stage {} layer {}: a ring of {} cells for {} rows",
                                          drafter.name, in.layer, cells, kept_rows));
             }
@@ -3710,6 +3807,46 @@ std::expected<void, std::string> ValidateFoldReceipts(const spec::ModelSpec& mod
       return Refused("preprocessing receipt does not cover the complete component tensor roles");
   }
   return {};
+}
+
+namespace {
+
+std::uint64_t CountAnchorCell(const HostInputSpec&, std::span<const SegmentRows>, std::uint8_t,
+                              const CellKey&) {
+  return 1;
+}
+
+std::expected<void, std::string> ValidateAnchorCell(const StepInput& input,
+                                                    const planner::StepShape& shape) {
+  constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  if (input.read != 0 || input.sections != 1 || input.segment >= shape.segments.size() ||
+      !input.cells.ring || input.cells.capacity == 0 || input.cells.capacity > max) {
+    return std::unexpected<std::string>("anchor cell input has invalid typed metadata");
+  }
+  return {};
+}
+
+std::expected<void, std::string> EmitAnchorCell(const StepInput& input,
+                                                const planner::StepShape& shape,
+                                                InputValueSink& out) {
+  if (input.segment >= shape.segments.size()) return std::unexpected("anchor cell: no segment");
+  const std::uint64_t past = shape.segments[input.segment].past;
+  const std::uint64_t cell = past == 0 ? 0 : (past - 1) % input.cells.capacity;
+  out.push_back(static_cast<std::int64_t>(cell));
+  return out.Finish();
+}
+
+}  // namespace
+
+const HostInputDef& AnchorCellInput() {
+  static constexpr HostInputDef kDef{
+      .name = "anchor_cell",
+      .encoding = format::Encoding::kI32,
+      .count = CountAnchorCell,
+      .validate = ValidateAnchorCell,
+      .emit = EmitAnchorCell,
+  };
+  return kDef;
 }
 
 }  // namespace llmp::components

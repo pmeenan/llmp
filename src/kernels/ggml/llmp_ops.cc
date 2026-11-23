@@ -5363,7 +5363,9 @@ bool CausalMaskFits(const ggml_tensor* node) {
     return false;
   const std::int64_t output_rows = layout == 1 ? rows : (rows + 31) / 32 * 32;
   const bool block = LlmpOpInt(node, 6) == static_cast<std::int32_t>(MaskPolicy::kBlock);
-  if (block && (window == 0 || node->ne[0] != capacity || capacity < window + rows)) return false;
+  if (block && ((window != 0 && (node->ne[0] != capacity || capacity < window + rows)) ||
+                (window == 0 && capacity < rows)))
+    return false;
   const std::int64_t retained = std::min(limit, window + rows);
   if ((window != 0 && capacity < retained) || positions->type != GGML_TYPE_I32 ||
       !Shaped(node, node->ne[0], output_rows, 1) || AnyEmpty({node, positions}) ||

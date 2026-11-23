@@ -38,6 +38,8 @@
 namespace llmp::components::defs {
 namespace {
 
+constexpr std::uint32_t kRnnFeatureCells = 32;
+
 constexpr std::array kParams{
     ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
     ParamSpec{.name = "scale",
@@ -49,13 +51,49 @@ constexpr std::array kParams{
     // The taps its injection reads: "<tap>_0" to "<tap>_<taps - 1>".
     ParamSpec{.name = "tap", .type = ParamType::kName},
     ParamSpec{.name = "taps", .type = ParamType::kInt, .least = 1, .most = 16},
-    // The rows of each segment it injects: its rings' cells.
-    ParamSpec{.name = "cells", .type = ParamType::kInt, .least = 1, .most = 1 << 24},
+    // The rows of each segment it injects: its rings' cells (0: all rows,
+    // when layers have global injected caches and slice their own rings).
+    ParamSpec{.name = "cells", .type = ParamType::kInt, .least = 0, .most = 1 << 24},
+    // Pass raw concatenated taps to layers instead of projecting via fc + norm.
+    ParamSpec{.name = "raw_taps",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
+    // RMS-normalize the looked-up anchor token embedding (role embed_norm).
+    ParamSpec{.name = "norm_weight",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
+    // Replace non-anchor block rows (rows 1..seg.rows-1) with a learned
+    // mask_embed vector instead of looking up a mask token in the table.
+    ParamSpec{.name = "mask_embed",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
+    // Compute and store per-anchor mixed+normed target features for a recurrent
+    // Markov head (roles fuse_weight, rnn_norm; requires raw_taps).
+    ParamSpec{.name = "rnn_features",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
-enum : std::uint16_t { kTable, kFc, kNorm };
+enum : std::uint16_t { kTable, kFc, kNorm, kEmbedNorm, kMaskEmbed, kFuseWeight, kRnnNorm };
 constexpr std::array kRoles{
-    WeightRole{.name = "table", .import_transform = {.row_table = true}}, WeightRole{.name = "fc"},
-    WeightRole{.name = "norm", .encodings = kNormEncodings, .f32_read = true}};
+    WeightRole{.name = "table", .import_transform = {.row_table = true}},
+    WeightRole{.name = "fc"},
+    WeightRole{.name = "norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "embed_norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "mask_embed", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "fuse_weight", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "rnn_norm", .encodings = kNormEncodings, .f32_read = true}};
 
 std::uint64_t Taps(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("taps")); }
 
@@ -73,34 +111,107 @@ std::uint32_t Rows(const Instance& in) {
   return static_cast<std::uint32_t>(in.params.Int("cells"));
 }
 
+model::StateContract InjectState(const Instance& in) {
+  if (!in.params.Flag("rnn_features")) return {};
+  return {.tensors = {{.name = "f_rnn",
+                       .kind = model::StateKind::kFeatures,
+                       .encoding = format::Encoding::kF32,
+                       .cell_bytes = in.stage.width * 4,
+                       .cells = model::CellRule::kPositionRing,
+                       .fixed_cells = kRnnFeatureCells,
+                       .rollback = model::Rollback::kTruncate,
+                       .target_writes = true}}};
+}
+
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const std::uint64_t w = in.stage.width;
-  return std::vector<RoleShape>{Role(kTable, {w, 0}), Role(kFc, {w * Taps(in), w}),
-                                Role(kNorm, {w})};
+  const bool raw = in.params.Flag("raw_taps");
+  const bool rnn = in.params.Flag("rnn_features");
+  if (!raw && Rows(in) == 0) {
+    return std::unexpected("embedding.inject requires positive cells unless raw_taps is set");
+  }
+  if (rnn && !raw) {
+    return std::unexpected("embedding.inject rnn_features requires raw_taps");
+  }
+  std::vector<RoleShape> out{Role(kTable, {w, 0})};
+  if (!raw) {
+    out.push_back(Role(kFc, {w * Taps(in), w}));
+    out.push_back(Role(kNorm, {w}));
+  }
+  if (in.params.Flag("norm_weight")) out.push_back(Role(kEmbedNorm, {w}));
+  if (in.params.Flag("mask_embed")) out.push_back(Role(kMaskEmbed, {w}));
+  if (rnn) {
+    out.push_back(Role(kFuseWeight, {Taps(in), 0}));
+    out.push_back(Role(kRnnNorm, {w}));
+  }
+  return out;
 }
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
-  const ir::TensorId rows = f.b.GetRows(f.Weight(kTable), f.step.Tokens());
-  const float scale = F32(f.instance.params.Real("scale"));
-  return FragmentOut{.stream = scale == 1.0F ? rows : f.b.Scale(rows, scale)};
+  ir::Builder& b = f.b;
+  const Instance& in = f.instance;
+  const std::uint64_t w = in.stage.width;
+  const float eps = F32(in.params.Real("eps"));
+  const float scale = F32(in.params.Real("scale"));
+  const bool norm_w = in.params.Flag("norm_weight");
+  const bool use_mask = in.params.Flag("mask_embed");
+  ir::TensorId stream{};
+  if (!use_mask) {
+    stream = b.GetRows(f.Weight(kTable), f.step.Tokens());
+    if (norm_w) stream = b.Mul(b.RmsNorm(stream, eps), NormScale(b, f.Weight(kEmbedNorm)));
+    if (scale != 1.0F) stream = b.Scale(stream, scale);
+  } else {
+    const ir::TensorId mask_col = b.Reshape(NormScale(b, f.Weight(kMaskEmbed)), Shape({w, 1}));
+    const ir::TensorId embed_norm = norm_w ? NormScale(b, f.Weight(kEmbedNorm)) : ir::TensorId{};
+    for (const SegmentRows& seg : f.step.segments()) {
+      const ir::TensorId tok0 = b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4},
+                                       std::uint64_t{seg.first_row} * 4);
+      ir::TensorId anchor = b.GetRows(f.Weight(kTable), tok0);
+      if (norm_w) anchor = b.Mul(b.RmsNorm(anchor, eps), embed_norm);
+      if (scale != 1.0F) anchor = b.Scale(anchor, scale);
+      ir::TensorId seg_rows = anchor;
+      if (seg.rows > 1) {
+        const ir::TensorId masks =
+            b.Add(b.Fill(Shape({w, static_cast<std::uint64_t>(seg.rows - 1)}), 0.0F), mask_col);
+        seg_rows = b.Concat(anchor, masks, 1);
+      }
+      stream = stream.valid() ? b.Concat(stream, seg_rows, 1) : seg_rows;
+    }
+  }
+  ir::TensorId features{};
+  if (in.params.Flag("rnn_features")) {
+    const CellKey ring{.capacity = kRnnFeatureCells, .ring = true, .recent = true};
+    for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+      b.SetOwner(static_cast<std::uint8_t>(s));
+      const ir::TensorId cell = f.step.HostInput({.def = &AnchorCellInput()}, s, ring);
+      const ir::TensorId row = b.GetRows(f.State(s, 0), cell);
+      b.SetJoined();
+      features = features.valid() ? b.Concat(features, row, 1) : row;
+    }
+  }
+  return FragmentOut{.stream = stream, .features = features};
 }
 
 std::expected<FragmentOut, std::string> Inject(Fragment& f) {
   ir::Builder& b = f.b;
-  const std::vector<std::string> taps = Reads(f.instance);
+  const Instance& in = f.instance;
+  const std::vector<std::string> taps = Reads(in);
+  const auto segments = f.step.segments();
   // The features: each tap as it is made, joined per row.
+  std::vector<ir::TensorId> tap_tensors;
+  tap_tensors.reserve(taps.size());
   ir::TensorId features{};
   for (const std::string& name : taps) {
     const ir::TensorId tap = f.Side(name);
     if (!tap.valid())
       return std::unexpected(std::format("the injection's tap {} is not made", name));
+    tap_tensors.push_back(tap);
     features = features.valid() ? b.Concat(features, tap, 0) : tap;
   }
-  // Each segment's last rows, joined (all of one segment's: the features).
-  const auto segments = f.step.segments();
-  const std::uint64_t cells = Rows(f.instance);
+  const std::uint64_t cells = Rows(in);
   ir::TensorId x{};
-  if (std::ranges::all_of(segments, [&](const SegmentRows& seg) { return seg.rows <= cells; })) {
+  if (cells == 0 ||
+      std::ranges::all_of(segments, [&](const SegmentRows& seg) { return seg.rows <= cells; })) {
     x = features;
   } else {
     const ir::TensorDesc fd = Desc(b, features);
@@ -112,10 +223,48 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
       x = x.valid() ? b.Concat(x, one, 1) : one;
     }
   }
-  const float eps = F32(f.instance.params.Real("eps"));
-  // The norm's weight as F32 (a transformers checkpoint's is BF16).
-  return FragmentOut{
-      .stream = b.Mul(b.RmsNorm(b.MatMul(f.Weight(kFc), x), eps), NormScale(b, f.Weight(kNorm)))};
+  const float eps = F32(in.params.Real("eps"));
+  if (!in.params.Flag("raw_taps")) {
+    // The norm's weight as F32 (a transformers checkpoint's is BF16).
+    return FragmentOut{
+        .stream = b.Mul(b.RmsNorm(b.MatMul(f.Weight(kFc), x), eps), NormScale(b, f.Weight(kNorm)))};
+  }
+  ir::TensorId rnn_out{};
+  if (in.params.Flag("rnn_features")) {
+    // Mix the last row of softmax(fuse_weight) across the raw taps, sliced to
+    // the last min(seg.rows, kRnnFeatureCells) rows per segment, then RMSNorm.
+    const ir::TensorId fuse = NormScale(b, f.Weight(kFuseWeight));
+    const ir::TensorDesc fsd = Desc(b, fuse);
+    const std::uint64_t n_taps = taps.size();
+    const ir::TensorId alpha = b.SoftMax(fuse, {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+    const ir::TensorDesc ad = Desc(b, alpha);
+    const std::uint64_t last_row = fsd.ne(1) - 1;
+    ir::TensorId mixed{};
+    for (std::uint64_t t = 0; t < n_taps; ++t) {
+      ir::TensorId tap_kept{};
+      if (std::ranges::all_of(segments, [](const SegmentRows& seg) {
+            return seg.rows <= kRnnFeatureCells;
+          })) {
+        tap_kept = tap_tensors[t];
+      } else {
+        const ir::TensorDesc td = Desc(b, tap_tensors[t]);
+        for (const SegmentRows& seg : segments) {
+          const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, kRnnFeatureCells);
+          const format::Shape shape = Shape({td.ne(0), kept});
+          const ir::TensorId one =
+              b.View(tap_tensors[t], shape, ViewStrides(td.nb[0], td.nb[1], 0, shape),
+                     (std::uint64_t{seg.first_row} + seg.rows - kept) * td.nb[1]);
+          tap_kept = tap_kept.valid() ? b.Concat(tap_kept, one, 1) : one;
+        }
+      }
+      const ir::TensorId a_t =
+          b.View(alpha, Shape({1, 1}), {4, 4, 4, 4}, (last_row * ad.nb[1]) + (t * 4));
+      const ir::TensorId term = b.Mul(tap_kept, a_t);
+      mixed = mixed.valid() ? b.Add(mixed, term) : term;
+    }
+    rnn_out = b.Mul(b.RmsNorm(mixed, eps), NormScale(b, f.Weight(kRnnNorm)));
+  }
+  return FragmentOut{.stream = x, .features = rnn_out};
 }
 
 std::expected<void, std::string> Reference(RefIO& io) {
@@ -367,6 +516,8 @@ const ComponentDef& EmbeddingInject() {
       .roles = kRoles,
       .numerical = kNumericalSites,
       .shapes = Shapes,
+      .state = InjectState,
+      .max_state_tensors = 1,
 
       .emit = Emit,
       .reference = Reference,

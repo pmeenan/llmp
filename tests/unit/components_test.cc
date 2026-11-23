@@ -6291,5 +6291,268 @@ TEST(Components, ConcatSpatialBroadcastsSingleImagePrefixAcrossBatch) {
   }
 }
 
+TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
+  // Verify head.linear with markov_rnn = true matches the scalar FP64 reference
+  // for both single-segment (C1) and multi-segment (C2) batched draft blocks.
+  const std::uint64_t width = 16;
+  const std::uint64_t vocab = 32;
+  const std::uint64_t rank = 8;
+  StageFacts facts{.width = width, .context = 256, .softcap = 30.0};
+  auto head = MakeInstance(
+      C("head.linear", {P("gather", ParamValue(true)), P("markov_rnn", ParamValue(true)),
+                        P("rows", I(static_cast<std::int64_t>(vocab)))}),
+      facts, Site::kOutput, 0, 1);
+  ASSERT_TRUE(head.has_value()) << head.error();
+
+  // Populate deterministic weights (padded lm_head > vocab to exercise rows slicing).
+  const std::uint64_t padded_vocab = vocab + 4;
+  const std::uint16_t r_weight = *RoleIndex(*head->def, "weight");
+  const std::uint16_t r_w1 = *RoleIndex(*head->def, "markov_w1");
+  const std::uint16_t r_rproj = *RoleIndex(*head->def, "rnn_proj");
+  const std::uint16_t r_rbias = *RoleIndex(*head->def, "rnn_bias");
+  const std::uint16_t r_hout = *RoleIndex(*head->def, "hidden_out");
+  const std::uint16_t r_hbias = *RoleIndex(*head->def, "hidden_out_bias");
+  std::vector<format::TensorFormat> formats(head->def->roles.size(), Vector(1));
+  formats[r_weight] = Matrix(Encoding::kF32, width, padded_vocab);
+  formats[r_w1] = Matrix(Encoding::kF32, rank, padded_vocab);
+  formats[r_rproj] = Matrix(Encoding::kF32, (2 * rank) + (2 * width), 3 * rank);
+  formats[r_rbias] = Vector(3 * rank);
+  formats[r_hout] = Matrix(Encoding::kF32, rank, width);
+  formats[r_hbias] = Vector(width);
+
+  std::vector<std::vector<float>> weights(formats.size());
+  for (std::size_t r = 0; r < formats.size(); ++r) {
+    const std::size_t n = formats[r].shape.ne[0] * formats[r].shape.ne[1];
+    weights[r].resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      weights[r][i] =
+          0.1F * std::sin(static_cast<float>((r + 1) * 131 + (i * 17)) * 0.037F);
+    }
+  }
+
+  for (const std::size_t segs : {std::size_t{1}, std::size_t{2}}) {
+    planner::StepShape shape{};
+    std::vector<SegmentRows> seg_rows;
+    std::vector<std::int32_t> tokens;
+    std::vector<RefSegment> ref_segs;
+    for (std::size_t s = 0; s < segs; ++s) {
+      const auto past = static_cast<std::uint32_t>(10 + (s * 5));
+      shape.segments.push_back(Seg(static_cast<std::uint8_t>(s), 4, past, 256, 3, true));
+      seg_rows.push_back({.first_row = static_cast<std::uint32_t>(s * 4),
+                          .rows = 4,
+                          .past = past,
+                          .read_cells = 256,
+                          .outputs = 3});
+      ref_segs.push_back({.rows = 4, .outputs = 3});
+      tokens.push_back(static_cast<std::int32_t>(3 + (s * 7)));
+      tokens.push_back(0);
+      tokens.push_back(0);
+      tokens.push_back(0);
+    }
+    const std::size_t total_rows = segs * 4;
+    std::vector<float> stream_f32(width * total_rows);
+    std::vector<double> stream_f64(width * total_rows);
+    for (std::size_t i = 0; i < stream_f32.size(); ++i) {
+      stream_f32[i] = 0.25F * std::cos(static_cast<float>(i * 23 + 5) * 0.071F);
+      stream_f64[i] = stream_f32[i];
+    }
+    std::vector<float> frnn_f32(width * segs);
+    std::vector<double> frnn_f64(width * segs);
+    for (std::size_t i = 0; i < frnn_f32.size(); ++i) {
+      frnn_f32[i] = 0.2F * std::sin(static_cast<float>(i * 19 + 11) * 0.053F);
+      frnn_f64[i] = frnn_f32[i];
+    }
+
+    // Scalar FP64 reference.
+    RefIO ref_io{.instance = &*head,
+                 .segments = ref_segs,
+                 .tokens = tokens,
+                 .stream = stream_f64,
+                 .side = frnn_f64,
+                 .weights = weights,
+                 .greedy = true};
+    ASSERT_TRUE(head->def->reference(ref_io).has_value());
+    ASSERT_EQ(ref_io.logits.size(), segs * 3 * vocab);
+    ASSERT_EQ(ref_io.tokens_out.size(), segs * 3);
+
+    // Emit IR via StepContext + Fragment and execute on CPU reference executor.
+    ir::Builder b;
+    StepContext ctx(b, seg_rows, true);
+    std::vector<ir::TensorId> w_ids(formats.size());
+    for (const std::uint16_t r : {r_weight, r_w1, r_rproj, r_rbias, r_hout, r_hbias}) {
+      w_ids[r] = b.Weight(
+          formats[r],
+          ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
+          head->def->roles[r].name);
+    }
+    const ir::TensorId stream_id =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, total_rows})), "stream");
+    const ir::TensorId frnn_id =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, segs})), "f_rnn");
+    Fragment frag{.b = b,
+                  .instance = *head,
+                  .step = ctx,
+                  .stream = stream_id,
+                  .weight = [&](std::uint16_t role) { return w_ids.at(role); },
+                  .side = [&](std::string_view name) {
+                    return name == "f_rnn" ? frnn_id : ir::TensorId{};
+                  }};
+    auto emitted = head->def->emit(frag);
+    ASSERT_TRUE(emitted.has_value()) << emitted.error();
+    ASSERT_TRUE(emitted->logits.valid());
+    ASSERT_TRUE(emitted->greedy.valid());
+    b.Output(emitted->logits);
+    b.Output(emitted->greedy);
+    const std::vector<StepInput> step_inputs = ctx.TakeInputs();
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    auto exec = ref::Executor::Create(*graph);
+    ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+    for (std::size_t r = 0; r < formats.size(); ++r) {
+      if (w_ids[r].valid()) ASSERT_TRUE(exec->BindValues(w_ids[r], weights[r]));
+    }
+    ASSERT_TRUE(exec->BindValues(stream_id, stream_f32));
+    ASSERT_TRUE(exec->BindValues(frnn_id, frnn_f32));
+    for (const StepInput& input : step_inputs) {
+      auto values = InputValues(input, shape, tokens);
+      ASSERT_TRUE(values.has_value()) << values.error();
+      ASSERT_TRUE(exec->BindInts(input.tensor, *values));
+    }
+    auto ran = exec->Run();
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+
+    auto got_logits = exec->Values(emitted->logits);
+    ASSERT_TRUE(got_logits.has_value());
+    EXPECT_LE(Gap(*got_logits, ref_io.logits), 1e-5);
+    auto got_tokens = exec->Ints(emitted->greedy);
+    ASSERT_TRUE(got_tokens.has_value());
+    ASSERT_EQ(got_tokens->size(), ref_io.tokens_out.size());
+    for (std::size_t i = 0; i < got_tokens->size(); ++i) {
+      EXPECT_EQ((*got_tokens)[i], ref_io.tokens_out[i]) << "segs=" << segs << " i=" << i;
+    }
+
+    // Folded path: fold_weight = lm_head[:vocab] @ hidden_out, fold_bias = lm_head[:vocab] @ bias.
+    // Must match the unfolded logits and tokens identically.
+    auto folded_head = MakeInstance(
+        C("head.linear", {P("gather", ParamValue(true)), P("markov_rnn", ParamValue(true)),
+                          P("markov_folded", ParamValue(true)),
+                          P("rows", I(static_cast<std::int64_t>(vocab)))}),
+        facts, Site::kOutput, 0, 1);
+    ASSERT_TRUE(folded_head.has_value()) << folded_head.error();
+    const std::uint16_t r_fw = *RoleIndex(*folded_head->def, "markov_fold_weight");
+    const std::uint16_t r_fb = *RoleIndex(*folded_head->def, "markov_fold_bias");
+    std::vector<format::TensorFormat> f_formats = formats;
+    f_formats[r_fw] = Matrix(Encoding::kF32, rank, vocab);
+    f_formats[r_fb] = Vector(vocab);
+    std::vector<std::vector<float>> f_weights = weights;
+    f_weights[r_fw].assign(vocab * rank, 0.0F);
+    f_weights[r_fb].assign(vocab, 0.0F);
+    for (std::uint64_t v = 0; v < vocab; ++v) {
+      double b_acc = 0.0;
+      for (std::uint64_t k = 0; k < width; ++k) {
+        const double lm = weights[r_weight][(v * width) + k];
+        b_acc += lm * weights[r_hbias][k];
+        for (std::uint64_t r = 0; r < rank; ++r) {
+          f_weights[r_fw][(v * rank) + r] += static_cast<float>(lm * weights[r_hout][(k * rank) + r]);
+        }
+      }
+      f_weights[r_fb][v] = static_cast<float>(b_acc);
+    }
+
+    RefIO f_ref_io{.instance = &*folded_head,
+                   .segments = ref_segs,
+                   .tokens = tokens,
+                   .stream = stream_f64,
+                   .side = frnn_f64,
+                   .weights = f_weights,
+                   .greedy = true};
+    ASSERT_TRUE(folded_head->def->reference(f_ref_io).has_value());
+    ASSERT_EQ(f_ref_io.logits.size(), ref_io.logits.size());
+    for (std::size_t i = 0; i < ref_io.logits.size(); ++i) {
+      EXPECT_NEAR(f_ref_io.logits[i], ref_io.logits[i], 1e-5);
+    }
+
+    ir::Builder fb;
+    StepContext fctx(fb, seg_rows, true);
+    std::vector<ir::TensorId> fw_ids(f_formats.size());
+    for (const std::uint16_t r : {r_weight, r_w1, r_rproj, r_rbias, r_fw, r_fb}) {
+      fw_ids[r] = fb.Weight(
+          f_formats[r],
+          ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
+          folded_head->def->roles[r].name);
+    }
+    const ir::TensorId fstream_id =
+        fb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, total_rows})), "stream");
+    const ir::TensorId ffrnn_id =
+        fb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, segs})), "f_rnn");
+    Fragment ffrag{.b = fb,
+                   .instance = *folded_head,
+                   .step = fctx,
+                   .stream = fstream_id,
+                   .weight = [&](std::uint16_t role) { return fw_ids.at(role); },
+                   .side = [&](std::string_view name) {
+                     return name == "f_rnn" ? ffrnn_id : ir::TensorId{};
+                   }};
+    auto femitted = folded_head->def->emit(ffrag);
+    ASSERT_TRUE(femitted.has_value()) << femitted.error();
+    fb.Output(femitted->logits);
+    fb.Output(femitted->greedy);
+    const std::vector<StepInput> fstep_inputs = fctx.TakeInputs();
+    auto fgraph = std::move(fb).Finish();
+    ASSERT_TRUE(fgraph.has_value()) << fgraph.error().detail;
+
+    auto fexec = ref::Executor::Create(*fgraph);
+    ASSERT_TRUE(fexec.has_value()) << fexec.error().detail;
+    for (std::size_t r = 0; r < f_formats.size(); ++r) {
+      if (fw_ids[r].valid()) ASSERT_TRUE(fexec->BindValues(fw_ids[r], f_weights[r]));
+    }
+    ASSERT_TRUE(fexec->BindValues(fstream_id, stream_f32));
+    ASSERT_TRUE(fexec->BindValues(ffrnn_id, frnn_f32));
+    for (const StepInput& input : fstep_inputs) {
+      auto values = InputValues(input, shape, tokens);
+      ASSERT_TRUE(values.has_value()) << values.error();
+      ASSERT_TRUE(fexec->BindInts(input.tensor, *values));
+    }
+    ASSERT_TRUE(fexec->Run().has_value());
+    auto fgot_logits = fexec->Values(femitted->logits);
+    ASSERT_TRUE(fgot_logits.has_value());
+    EXPECT_LE(Gap(*fgot_logits, ref_io.logits), 1e-5);
+    auto fgot_tokens = fexec->Ints(femitted->greedy);
+    ASSERT_TRUE(fgot_tokens.has_value());
+    ASSERT_EQ(fgot_tokens->size(), ref_io.tokens_out.size());
+    for (std::size_t i = 0; i < fgot_tokens->size(); ++i) {
+      EXPECT_EQ((*fgot_tokens)[i], ref_io.tokens_out[i]) << "folded segs=" << segs << " i=" << i;
+    }
+  }
+
+  // Negative check: markov_w1 with fewer rows than output vocabulary must be refused at emit time.
+  {
+    ir::Builder bad_b;
+    StepContext bad_ctx(
+        bad_b, {{.first_row = 0, .rows = 4, .past = 10, .read_cells = 256, .outputs = 3}}, true);
+    std::vector<ir::TensorId> bad_w(formats.size());
+    for (const std::uint16_t r : {r_weight, r_w1, r_rproj, r_rbias, r_hout, r_hbias}) {
+      const auto fmt = (r == r_w1) ? Matrix(Encoding::kF32, rank, vocab - 1) : formats[r];
+      bad_w[r] = bad_b.Weight(
+          fmt, ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
+          head->def->roles[r].name);
+    }
+    const ir::TensorId bad_stream =
+        bad_b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, 4})), "stream");
+    const ir::TensorId bad_frnn =
+        bad_b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, 1})), "f_rnn");
+    Fragment bad_frag{.b = bad_b,
+                      .instance = *head,
+                      .step = bad_ctx,
+                      .stream = bad_stream,
+                      .weight = [&](std::uint16_t role) { return bad_w.at(role); },
+                      .side = [&](std::string_view name) {
+                        return name == "f_rnn" ? bad_frnn : ir::TensorId{};
+                      }};
+    EXPECT_FALSE(head->def->emit(bad_frag).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components

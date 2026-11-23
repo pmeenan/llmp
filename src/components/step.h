@@ -335,6 +335,9 @@ const HostInputDef& CompressorKeptCellsInput();
 const HostInputDef& CompressorPoolReadsInput();
 const HostInputDef& CompressorBlockCellsInput();
 const HostInputDef& CompressorBlockStartsInput();
+// A segment's last committed position in a position ring: `(past - 1) % capacity`
+// (0 when past == 0), one I32 element per segment.
+const HostInputDef& AnchorCellInput();
 
 // The step's interface: an input leaf and what it holds.
 enum class InputKind : std::uint8_t {

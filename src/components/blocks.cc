@@ -489,6 +489,21 @@ constexpr std::array kHeadParams{
               .least = 0,
               .most = 64,
               .fallback = 0},
+    // A block drafter's recurrent Markov head (Inkling 2 DSpark `rnn_hidden`:
+    // roles markov_w1, rnn_proj, rnn_bias, and either hidden_out +
+    // hidden_out_bias or folded markov_fold_weight + markov_fold_bias).
+    ParamSpec{.name = "markov_rnn",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
+    ParamSpec{.name = "markov_folded",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
 enum : std::uint16_t {
   kHeadWeight,
@@ -499,7 +514,13 @@ enum : std::uint16_t {
   kConfProj,
   kSelectorHidden,
   kSelectorPrev,
-  kSelectorNext
+  kSelectorNext,
+  kRnnProj,
+  kRnnBias,
+  kHiddenOut,
+  kHiddenOutBias,
+  kMarkovFoldWeight,
+  kMarkovFoldBias
 };
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
 constexpr std::array kHeadRoles{
@@ -511,7 +532,13 @@ constexpr std::array kHeadRoles{
     WeightRole{.name = "conf_proj"},
     WeightRole{.name = "selector_hidden"},
     WeightRole{.name = "selector_prev", .import_transform = {.row_table = true}},
-    WeightRole{.name = "selector_next", .import_transform = {.row_table = true}}};
+    WeightRole{.name = "selector_next", .import_transform = {.row_table = true}},
+    WeightRole{.name = "rnn_proj"},
+    WeightRole{.name = "rnn_bias", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "hidden_out"},
+    WeightRole{.name = "hidden_out_bias", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "markov_fold_weight"},
+    WeightRole{.name = "markov_fold_bias", .encodings = kNormEncodings, .f32_read = true}};
 
 // By the vocabulary: the output matrix by its rows, the logits gathered
 // (each output row's logits, F32) where something needs them whole.
@@ -556,14 +583,33 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
     out.push_back(Role(kConfProj, {0, 1}));
   }
   if (in.params.Int("selector_top_k") != 0) {
-    if (in.params.Flag("markov") || in.params.Flag("selected") || in.params.Int("rows") != 0 ||
-        !in.params.Flag("gather") || HeadFeatures(in) != 0) {
+    if (in.params.Flag("markov") || in.params.Flag("markov_rnn") || in.params.Flag("selected") ||
+        in.params.Int("rows") != 0 || !in.params.Flag("gather") || HeadFeatures(in) != 0) {
       return std::unexpected(
           "a candidate selector gathers its output rows of its full, unselected vocabulary");
     }
     out.push_back(Role(kSelectorHidden, {in.stage.width, 0}));
     out.push_back(Role(kSelectorPrev, {0, 0}));
     out.push_back(Role(kSelectorNext, {0, 0}));
+  }
+  if (in.params.Flag("markov_rnn")) {
+    if (in.params.Flag("markov") || in.params.Flag("selected") || !in.params.Flag("gather") ||
+        HeadFeatures(in) != 0) {
+      return std::unexpected(
+          "a recurrent Markov head gathers its output rows without markov/selected/features");
+    }
+    out.push_back(Role(kMarkovW1, {0, 0}));
+    out.push_back(Role(kRnnProj, {0, 0}));
+    out.push_back(Role(kRnnBias, {0}));
+    if (in.params.Flag("markov_folded")) {
+      out.push_back(Role(kMarkovFoldWeight, {0, 0}));
+      out.push_back(Role(kMarkovFoldBias, {0}));
+    } else {
+      out.push_back(Role(kHiddenOut, {0, in.stage.width}));
+      out.push_back(Role(kHiddenOutBias, {in.stage.width}));
+    }
+  } else if (in.params.Flag("markov_folded")) {
+    return std::unexpected("markov_folded requires markov_rnn");
   }
   return out;
 }
@@ -706,6 +752,222 @@ std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, i
   return MarkovOut{.logits = joined, .confidence = joined_conf};
 }
 
+// The recurrent Markov head (Inkling 2 DSpark `rnn_hidden`): for each draft
+// step i in 0..outputs-1 across active segments in parallel, updates a rank-r
+// gated state from [state, markov_w1[prev], hidden_i, f_rnn], maps tanh(out)
+// through hidden_out (+ bias) into the hidden stream, projects by the target's
+// LM head, applies optional scale and softcap, and feeds argmax to step i+1.
+std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId weight,
+                                                   ir::TensorId rows, float scale) {
+  ir::Builder& b = f.b;
+  const std::uint64_t width = f.instance.stage.width;
+  const ir::TensorId f_rnn = f.Side("f_rnn");
+  if (!f_rnn.valid()) {
+    return std::unexpected("markov_rnn requires f_rnn features from embedding.inject");
+  }
+  const bool folded = f.instance.params.Flag("markov_folded");
+  const ir::TensorDesc wd = Desc(b, weight);
+  const std::uint64_t vocab = wd.ne(1);
+  const ir::TensorDesc w1d = Desc(b, f.Weight(kMarkovW1));
+  const ir::TensorDesc rpd = Desc(b, f.Weight(kRnnProj));
+  const ir::TensorDesc rbd = Desc(b, f.Weight(kRnnBias));
+  const std::uint64_t rank = w1d.ne(0);
+  if (rank == 0 || rpd.ne(0) != (2 * rank) + (2 * width) || rpd.ne(1) != 3 * rank ||
+      rbd.ne(0) != 3 * rank) {
+    return std::unexpected("markov_rnn weight shapes are inconsistent with stage width and rank");
+  }
+  if (w1d.ne(1) < vocab) {
+    return std::unexpected("markov_rnn markov_w1 vocabulary rows are smaller than output vocabulary");
+  }
+  ir::TensorId hout_bias{};
+  ir::TensorId fold_bias{};
+  ir::TensorId base_logits{};
+  ir::TensorDesc bld{};
+  if (folded) {
+    const ir::TensorDesc fwd = Desc(b, f.Weight(kMarkovFoldWeight));
+    const ir::TensorDesc fbd = Desc(b, f.Weight(kMarkovFoldBias));
+    if (fwd.ne(0) != rank || fwd.ne(1) != vocab || fbd.ne(0) != vocab) {
+      return std::unexpected("markov_folded weight/bias shapes do not match rank and vocabulary");
+    }
+    fold_bias = b.Reshape(NormScale(b, f.Weight(kMarkovFoldBias)), Shape({vocab, 1}));
+    // One batched LM-head projection for all output rows (reads unembed.weight once).
+    base_logits = Linear(b, weight, rows);
+    bld = Desc(b, base_logits);
+  } else {
+    const ir::TensorDesc hod = Desc(b, f.Weight(kHiddenOut));
+    const ir::TensorDesc hbd = Desc(b, f.Weight(kHiddenOutBias));
+    if (hod.ne(0) != rank || hod.ne(1) != width || hbd.ne(0) != width) {
+      return std::unexpected("markov_rnn hidden_out shapes are inconsistent with width and rank");
+    }
+    hout_bias = b.Reshape(NormScale(b, f.Weight(kHiddenOutBias)), Shape({width, 1}));
+  }
+  const ir::TensorId rnn_bias = b.Reshape(NormScale(b, f.Weight(kRnnBias)), Shape({3 * rank, 1}));
+  const ir::TensorDesc rd = Desc(b, rows);
+  const ir::TensorDesc fd = Desc(b, f_rnn);
+  const auto segments = f.step.segments();
+
+  struct ActiveSeg {
+    std::size_t seg_idx = 0;
+    std::uint64_t col0 = 0;
+    std::uint32_t first_row = 0;
+    std::uint32_t outputs = 0;
+  };
+  std::vector<ActiveSeg> active;
+  std::uint64_t col_off = 0;
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    const SegmentRows& seg = segments[s];
+    if (seg.outputs > 0) {
+      if (seg.outputs >= seg.rows) {
+        return std::unexpected("markov_rnn outputs must follow their block's anchor row");
+      }
+      active.push_back({s, col_off, seg.first_row, seg.outputs});
+      col_off += seg.outputs;
+    }
+  }
+  if (active.empty()) return std::unexpected("markov_rnn requires at least one output row");
+
+  const bool equal_steps = std::ranges::all_of(
+      active, [&](const ActiveSeg& a) { return a.outputs == active.front().outputs; });
+  const auto apply_scale_softcap = [&](ir::TensorId logits) {
+    if (scale != 1.0F) logits = b.Scale(logits, scale);
+    if (f.instance.stage.softcap.has_value()) {
+      const float cap = F32(*f.instance.stage.softcap);
+      logits = b.Scale(logits, 1.0F / cap);
+      logits = b.Unary(logits, ir::UnaryFn::kTanh);
+      logits = b.Scale(logits, cap);
+    }
+    return logits;
+  };
+  const auto apply_head = [&](ir::TensorId h_eff) {
+    return apply_scale_softcap(Linear(b, weight, h_eff));
+  };
+  const auto slice_band = [&](ir::TensorId raw, std::uint64_t band, std::uint64_t cols) {
+    const ir::TensorDesc rawd = Desc(b, raw);
+    const format::Shape sh = Shape({rank, cols});
+    if (cols == 1) {
+      return b.View(raw, sh, ViewStrides(rawd.nb[0], rank * rawd.nb[0], 0, sh),
+                    band * rank * rawd.nb[0]);
+    }
+    return b.Cont(
+        b.View(raw, sh, ViewStrides(rawd.nb[0], rawd.nb[1], 0, sh), band * rank * rawd.nb[0]));
+  };
+
+  if (equal_steps) {
+    const std::uint64_t s_count = active.size();
+    const std::uint32_t steps = active.front().outputs;
+    ir::TensorId prev{};
+    ir::TensorId frnn_batch{};
+    for (const ActiveSeg& a : active) {
+      const ir::TensorId p = b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4},
+                                    std::uint64_t{a.first_row} * 4);
+      prev = prev.valid() ? b.Concat(prev, p, 0) : p;
+      const format::Shape fsh = Shape({width, 1});
+      const ir::TensorId fr = b.View(f_rnn, fsh, ViewStrides(fd.nb[0], fd.nb[1], 0, fsh),
+                                     std::uint64_t{a.seg_idx} * fd.nb[1]);
+      frnn_batch = frnn_batch.valid() ? b.Concat(frnn_batch, fr, 1) : fr;
+    }
+    ir::TensorId state = b.Fill(Shape({rank, s_count}), 0.0F);
+    const ir::TensorId ones = b.Fill(Shape({rank, s_count}), 1.0F);
+    std::vector<ir::TensorId> step_logits;
+    step_logits.reserve(steps);
+    for (std::uint32_t i = 0; i < steps; ++i) {
+      ir::TensorId h_i{};
+      for (const ActiveSeg& a : active) {
+        const format::Shape hsh = Shape({width, 1});
+        const ir::TensorId h = b.View(rows, hsh, ViewStrides(rd.nb[0], rd.nb[1], 0, hsh),
+                                      (a.col0 + i) * rd.nb[1]);
+        h_i = h_i.valid() ? b.Concat(h_i, h, 1) : h;
+      }
+      const ir::TensorId tok_emb = b.GetRows(f.Weight(kMarkovW1), prev);
+      const ir::TensorId rnn_in =
+          b.Concat(b.Concat(b.Concat(state, tok_emb, 0), h_i, 0), frnn_batch, 0);
+      const ir::TensorId raw = b.Add(b.MatMul(f.Weight(kRnnProj), rnn_in), rnn_bias);
+      const ir::TensorId gate = b.Unary(slice_band(raw, 0, s_count), ir::UnaryFn::kSigmoid);
+      const ir::TensorId cand = b.Unary(slice_band(raw, 1, s_count), ir::UnaryFn::kTanh);
+      const ir::TensorId latent = b.Unary(slice_band(raw, 2, s_count), ir::UnaryFn::kTanh);
+      state = b.Add(b.Mul(gate, state), b.Mul(b.Sub(ones, gate), cand));
+      ir::TensorId logits_i{};
+      if (folded) {
+        ir::TensorId base_i{};
+        const format::Shape bsh = Shape({vocab, 1});
+        for (const ActiveSeg& a : active) {
+          const ir::TensorId col = b.View(base_logits, bsh, ViewStrides(bld.nb[0], bld.nb[1], 0, bsh),
+                                          (a.col0 + i) * bld.nb[1]);
+          base_i = base_i.valid() ? b.Concat(base_i, col, 1) : col;
+        }
+        const ir::TensorId bias_i =
+            b.Add(b.MatMul(f.Weight(kMarkovFoldWeight), latent), fold_bias);
+        logits_i = apply_scale_softcap(b.Add(base_i, bias_i));
+      } else {
+        const ir::TensorId delta_h = b.Add(b.MatMul(f.Weight(kHiddenOut), latent), hout_bias);
+        logits_i = apply_head(b.Add(h_i, delta_h));
+      }
+      step_logits.push_back(logits_i);
+      if (i + 1 < steps) prev = b.Argmax(logits_i, ir::ArgmaxNan::kIgnore);
+    }
+    if (s_count == 1) {
+      ir::TensorId joined{};
+      for (const ir::TensorId& l : step_logits) {
+        joined = joined.valid() ? b.Concat(joined, l, 1) : l;
+      }
+      return joined;
+    }
+    const format::Shape lsh = Shape({vocab, 1});
+    ir::TensorId joined{};
+    for (std::uint64_t si = 0; si < s_count; ++si) {
+      for (std::uint32_t i = 0; i < steps; ++i) {
+        const ir::TensorDesc ld = Desc(b, step_logits[i]);
+        const ir::TensorId col =
+            b.View(step_logits[i], lsh, ViewStrides(ld.nb[0], ld.nb[1], 0, lsh), si * ld.nb[1]);
+        joined = joined.valid() ? b.Concat(joined, col, 1) : col;
+      }
+    }
+    return joined;
+  }
+
+  ir::TensorId joined{};
+  for (const ActiveSeg& a : active) {
+    b.SetOwner(static_cast<std::uint8_t>(a.seg_idx));
+    ir::TensorId prev = b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4},
+                               std::uint64_t{a.first_row} * 4);
+    const format::Shape fsh = Shape({width, 1});
+    const ir::TensorId fr = b.View(f_rnn, fsh, ViewStrides(fd.nb[0], fd.nb[1], 0, fsh),
+                                   std::uint64_t{a.seg_idx} * fd.nb[1]);
+    ir::TensorId state = b.Fill(Shape({rank, 1}), 0.0F);
+    const ir::TensorId ones = b.Fill(Shape({rank, 1}), 1.0F);
+    ir::TensorId seg_logits{};
+    for (std::uint32_t i = 0; i < a.outputs; ++i) {
+      const format::Shape hsh = Shape({width, 1});
+      const ir::TensorId h_i = b.View(rows, hsh, ViewStrides(rd.nb[0], rd.nb[1], 0, hsh),
+                                      (a.col0 + i) * rd.nb[1]);
+      const ir::TensorId tok_emb = b.GetRows(f.Weight(kMarkovW1), prev);
+      const ir::TensorId rnn_in = b.Concat(b.Concat(b.Concat(state, tok_emb, 0), h_i, 0), fr, 0);
+      const ir::TensorId raw = b.Add(b.MatMul(f.Weight(kRnnProj), rnn_in), rnn_bias);
+      const ir::TensorId gate = b.Unary(slice_band(raw, 0, 1), ir::UnaryFn::kSigmoid);
+      const ir::TensorId cand = b.Unary(slice_band(raw, 1, 1), ir::UnaryFn::kTanh);
+      const ir::TensorId latent = b.Unary(slice_band(raw, 2, 1), ir::UnaryFn::kTanh);
+      state = b.Add(b.Mul(gate, state), b.Mul(b.Sub(ones, gate), cand));
+      ir::TensorId logits_i{};
+      if (folded) {
+        const format::Shape bsh = Shape({vocab, 1});
+        const ir::TensorId base_i = b.View(base_logits, bsh, ViewStrides(bld.nb[0], bld.nb[1], 0, bsh),
+                                           (a.col0 + i) * bld.nb[1]);
+        const ir::TensorId bias_i =
+            b.Add(b.MatMul(f.Weight(kMarkovFoldWeight), latent), fold_bias);
+        logits_i = apply_scale_softcap(b.Add(base_i, bias_i));
+      } else {
+        const ir::TensorId delta_h = b.Add(b.MatMul(f.Weight(kHiddenOut), latent), hout_bias);
+        logits_i = apply_head(b.Add(h_i, delta_h));
+      }
+      seg_logits = seg_logits.valid() ? b.Concat(seg_logits, logits_i, 1) : logits_i;
+      if (i + 1 < a.outputs) prev = b.Argmax(logits_i, ir::ArgmaxNan::kIgnore);
+    }
+    b.SetJoined();
+    joined = joined.valid() ? b.Concat(joined, seg_logits, 1) : seg_logits;
+  }
+  return joined;
+}
+
 bool HeadGathers(const Instance& in) { return in.params.Flag("gather"); }
 
 std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
@@ -733,13 +995,20 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
   // drafter's Markov head proposes over its whole vocabulary (its target
   // verifies every proposal).
   const std::uint64_t kept = prefix != 0 ? prefix : wd.ne(1);
+  const float scale = F32(f.instance.params.Real("scale"));
+  if (f.instance.params.Flag("markov_rnn")) {
+    auto logits = MarkovRnn(f, weight, rows, scale);
+    if (!logits) return std::unexpected(logits.error());
+    FragmentOut out{.stream = f.stream, .logits = *logits};
+    if (f.step.greedy()) out.greedy = b.Argmax(*logits, ir::ArgmaxNan::kIgnore);
+    return out;
+  }
   const std::uint64_t bound = f.vocabulary != 0 && f.vocabulary < kept &&
                                       !f.instance.params.Flag("selected") &&
                                       !f.instance.params.Flag("markov")
                                   ? f.vocabulary
                                   : 0;
   ir::TensorId logits = Linear(b, weight, rows);
-  const float scale = F32(f.instance.params.Real("scale"));
   if (scale != 1.0F) logits = b.Scale(logits, scale);
   if (f.instance.stage.softcap.has_value()) {
     const float cap = F32(*f.instance.stage.softcap);
@@ -835,15 +1104,6 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     }
     first += s.rows;
   }
-  io.logits = Product(w, width, vocab, selected);
-  const double scale = in.params.Real("scale");
-  if (scale != 1.0) {
-    for (double& l : io.logits) l *= scale;
-  }
-  if (in.stage.softcap.has_value()) {
-    const double cap = *in.stage.softcap;
-    for (double& l : io.logits) l = cap * std::tanh(l / cap);
-  }
   const auto pick = [](std::span<const double> row, ir::ArgmaxNan nan) {
     std::size_t best = 0;
     bool found = false;
@@ -859,6 +1119,108 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     }
     return best;
   };
+  if (in.params.Flag("markov_rnn")) {
+    const bool folded = in.params.Flag("markov_folded");
+    const std::span<const float> w1 = io.weights.at(kMarkovW1);
+    const std::span<const float> rproj = io.weights.at(kRnnProj);
+    const std::span<const float> rbias = io.weights.at(kRnnBias);
+    const std::uint64_t rank = rbias.size() / 3;
+    if (rank == 0 || rbias.size() != 3 * rank ||
+        rproj.size() != (2 * rank + 2 * width) * (3 * rank) ||
+        io.side.size() != width * io.segments.size()) {
+      return std::unexpected("head reference: markov_rnn weight or side shapes");
+    }
+    if (folded) {
+      if (io.weights.at(kMarkovFoldWeight).size() != rank * vocab ||
+          io.weights.at(kMarkovFoldBias).size() != vocab) {
+        return std::unexpected("head reference: markov_folded weight or bias shapes");
+      }
+    } else if (io.weights.at(kHiddenOut).size() != rank * width ||
+               io.weights.at(kHiddenOutBias).size() != width) {
+      return std::unexpected("head reference: markov_rnn hidden_out shapes");
+    }
+    const double scale_val = in.params.Real("scale");
+    io.logits.clear();
+    io.tokens_out.clear();
+    io.features_out.clear();
+    std::uint64_t row0 = 0;
+    std::uint64_t col = 0;
+    for (std::size_t s = 0; s < io.segments.size(); ++s) {
+      const RefSegment& seg = io.segments[s];
+      if (seg.outputs == 0) {
+        row0 += seg.rows;
+        continue;
+      }
+      if (seg.outputs >= seg.rows) {
+        return std::unexpected("head reference: markov_rnn outputs must follow anchor row");
+      }
+      std::vector<double> state(rank, 0.0);
+      std::int64_t prev = io.tokens.at(row0);
+      const std::span<const double> frnn = std::span(io.side).subspan(s * width, width);
+      for (std::uint32_t i = 0; i < seg.outputs; ++i, ++col) {
+        const std::span<const double> hi = std::span(selected).subspan(col * width, width);
+        std::vector<double> rnn_in;
+        rnn_in.reserve(2 * rank + 2 * width);
+        rnn_in.insert(rnn_in.end(), state.begin(), state.end());
+        if (prev < 0 || static_cast<std::uint64_t>(prev) * rank + rank > w1.size()) {
+          return std::unexpected("head reference: markov_rnn prev token out of range");
+        }
+        for (std::uint64_t j = 0; j < rank; ++j)
+          rnn_in.push_back(static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + j]));
+        rnn_in.insert(rnn_in.end(), hi.begin(), hi.end());
+        rnn_in.insert(rnn_in.end(), frnn.begin(), frnn.end());
+        std::vector<double> raw = Product(rproj, 2 * rank + 2 * width, 3 * rank, rnn_in);
+        for (std::uint64_t j = 0; j < 3 * rank; ++j) raw[j] += static_cast<double>(rbias[j]);
+        std::vector<double> latent(rank);
+        for (std::uint64_t j = 0; j < rank; ++j) {
+          const double g = 1.0 / (1.0 + std::exp(-raw[j]));
+          const double c = std::tanh(raw[rank + j]);
+          state[j] = (g * state[j]) + ((1.0 - g) * c);
+          latent[j] = std::tanh(raw[(2 * rank) + j]);
+        }
+        std::vector<double> logits;
+        if (folded) {
+          logits = Product(w, width, vocab, hi);
+          const std::vector<double> bias =
+              Product(io.weights.at(kMarkovFoldWeight), rank, vocab, latent);
+          const std::span<const float> fb = io.weights.at(kMarkovFoldBias);
+          for (std::uint64_t j = 0; j < vocab; ++j) {
+            logits[j] += bias[j] + static_cast<double>(fb[j]);
+          }
+        } else {
+          const std::span<const float> hout = io.weights.at(kHiddenOut);
+          const std::span<const float> hbias = io.weights.at(kHiddenOutBias);
+          std::vector<double> delta_h = Product(hout, rank, width, latent);
+          std::vector<double> h_eff(width);
+          for (std::uint64_t j = 0; j < width; ++j)
+            h_eff[j] = hi[j] + delta_h[j] + static_cast<double>(hbias[j]);
+          logits = Product(w, width, vocab, h_eff);
+        }
+        if (scale_val != 1.0) {
+          for (double& l : logits) l *= scale_val;
+        }
+        if (in.stage.softcap.has_value()) {
+          const double cap = *in.stage.softcap;
+          for (double& l : logits) l = cap * std::tanh(l / cap);
+        }
+        const std::size_t best = pick(logits, ir::ArgmaxNan::kIgnore);
+        prev = static_cast<std::int64_t>(best);
+        io.logits.insert(io.logits.end(), logits.begin(), logits.end());
+        if (io.greedy) io.tokens_out.push_back(static_cast<std::int32_t>(best));
+      }
+      row0 += seg.rows;
+    }
+    return {};
+  }
+  io.logits = Product(w, width, vocab, selected);
+  const double scale = in.params.Real("scale");
+  if (scale != 1.0) {
+    for (double& l : io.logits) l *= scale;
+  }
+  if (in.stage.softcap.has_value()) {
+    const double cap = *in.stage.softcap;
+    for (double& l : io.logits) l = cap * std::tanh(l / cap);
+  }
   if (const auto k = static_cast<std::uint64_t>(in.params.Int("selector_top_k")); k != 0) {
     // Each segment's walk: its anchor (its first row's token), then each
     // output row's best-scored candidate.

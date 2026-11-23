@@ -17,6 +17,7 @@ namespace llmp::spec::mappings {
 const Mapping& Eagle3Mapping();
 const Mapping& Dflash2GgufMapping();
 const Mapping& Dflash2HfMapping();
+const Mapping& Inkling2DsparkMapping();
 
 }  // namespace llmp::spec::mappings
 

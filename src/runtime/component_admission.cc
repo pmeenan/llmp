@@ -458,8 +458,9 @@ PreparedDrafterComposition::Make(const artifact::Artifact& target,
         return t.name == binding.tensor && t.part == binding.part && !t.experts;
       });
       if (tensor == source.tensors.end() || tensor->format.shape.rank != 2 ||
-          tensor->format.shape.ne[1] == 0 || tensor->format.shape.ne[1] > vocabulary)
-        return Refused("draft output weight rows exceed the actual target vocabulary");
+          tensor->format.shape.ne[1] == 0 ||
+          std::cmp_greater(tensor->format.shape.ne[1], std::numeric_limits<std::uint32_t>::max()))
+        return Refused("draft output weight has an invalid shape");
       const auto rows = static_cast<std::uint32_t>(tensor->format.shape.ne[1]);
       if (weight_rows && *weight_rows != rows)
         return Refused("draft output weight parts disagree on rows");
@@ -474,7 +475,9 @@ PreparedDrafterComposition::Make(const artifact::Artifact& target,
         return Refused("stored draft output rows exceed its actual weight");
       declared_rows = static_cast<std::uint32_t>(*rows);
     }
-    const auto available = out->narrowable_ || declared_rows == 0 ? *weight_rows : declared_rows;
+    if (declared_rows == 0 && *weight_rows > vocabulary)
+      return Refused("draft output weight rows exceed the actual target vocabulary");
+    const auto available = declared_rows == 0 ? *weight_rows : declared_rows;
     const auto width = !out->narrowable_ || requested_vocabulary == 0
                            ? available
                            : std::min(requested_vocabulary, available);
