@@ -1,0 +1,13 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F12-MLX-38 short same-format bounds: llmpalooza vs TensorFold cb2ebf05 on TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac (1,023 targets, near_tie=0.5; scaled from BF16 truth eager-vs-sdpa variance 0.0204/0/0.083%)",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 3,
+  "max_abs_ppl_delta_pct": 0.5,
+  "max_mean_abs_nll_diff": 0.035,
+  "min_top1_agreement": 0.96,
+  "min_topk_overlap": 0.96
+ }
+}

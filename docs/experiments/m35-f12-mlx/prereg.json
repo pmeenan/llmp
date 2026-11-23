@@ -1,0 +1,18 @@
+{
+ "format": "llmp-gate-prereg/1",
+ "slice": "F12-MLX-38",
+ "date": "2026-11-22",
+ "host": "spark-b",
+ "checkpoint": "TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f",
+ "reference_engine": "tensorfold (llmp-tensorfold:cb2ebf0-m35-reference, TensorFold cb2ebf0540f42604e2759b2ddef497861e928248, v0.6.6)",
+ "truth": "transformers BF16 (llmp-hf-reference:20261103) on Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 (sdpa governing, eager variance)",
+ "prompts": {
+  "short_sha256": "e563211f54151852903addd4812ff6054fab8845e95ba1b0e47c41f14fa33479",
+  "depth_sha256": "b718d77cba36c52e27d24e022b2325e91ac0ec461f4678fd140607fe305dfe37"
+ },
+ "reference_dumps": {
+  "short_c512_sha256": "9140bed17bf1f3ac69940f3b998453e0cf913ee35d0759d7bee5d335a03f0a83",
+  "depth_c512_sha256": "a2810da3cd16247b9acbc590a7d9a09e2560900a88d2720a922845f46e0aea37"
+ },
+ "rule": "Pre-registered before any native dump of slice F12-MLX-38. Primary same-format gate compares native (chunk 512 and chunk 64, F16 K/V, slots 1) directly against TensorFold cb2ebf05 (batch-invariant, zero cross-chunk spread), bounded using BF16 truth eager-vs-sdpa variance (0.0204/0/-0.083% short, 0.0248/1/+0.025% depth) as scale. Secondary BF16 truth gate compares native vs BF16 truth (sdpa) with TensorFold distance + truth eager-vs-sdpa variance + binomial hard-row allowance (also reporting F10a's unmargined truth-spread bounds for transparency). 4-slot contamination requires 0.0 max_abs_nll_diff across 4 concurrent 256-token slots vs solo. Speed gate follows D-085 (native / TensorFold >= 0.909 across 8K prefill, 8K decode, 1K C1/C2/C4, 3 alternated rounds in one exclusive --gpu job on spark-b)."
+}

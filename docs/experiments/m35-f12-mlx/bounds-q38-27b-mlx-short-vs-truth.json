@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F12-MLX-38 short truth-plus-variance bounds: llmpalooza vs Qwen/Qwen3.8-27B BF16 sdpa truth (TensorFold cb2ebf05 distance 0.1952/26/+3.433% + truth eager-vs-sdpa variance 0.0204/0/0.083% + binomial hard-row allowance)",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 35,
+  "max_abs_ppl_delta_pct": 3.516,
+  "max_mean_abs_nll_diff": 0.216
+ }
+}

@@ -1889,6 +1889,18 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         prefill 0.14, C4 0.81; NVFP4 prefill 0.25, C4 0.63; MLX prefill 0.67, C2/C4 0.83. Open: the
         shared qwen35 C4 decode gap, block-FP8 / W4A4 NVFP4 / MLX-affine prefill, MLX quality. Not
         approved until those pass.
+        *F12-MLX-38 (2026-11-23, `spark-b`, main `83718397`, [report](experiments/m35-f12-mlx/README.md)):*
+        `TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac` (`7a8d3e67…`) re-gated against pinned TensorFold `cb2ebf05`
+        (v0.6.6) and BF16 truth (`Qwen/Qwen3.8-27B@37561816`). **Quality PASS:** 0 hard mismatches vs TensorFold
+        on both short (1,023 targets: mean |dNLL| 0.0210, PPL +0.0595%, top-1 98.24%) and depth (9,215 targets:
+        mean |dNLL| 0.0249, PPL +0.0289%, top-1 97.76%) at chunk 512 and chunk 64; passes truth-plus-variance
+        bounds (closer to BF16 truth on mean |dNLL| than TensorFold: 0.1942 vs 0.1952 short, 0.2332 vs 0.2341
+        depth); 4-slot contamination `max_abs_nll_diff = 0.0`. **Speed FAIL (D-085, 3 alternated rounds):**
+        8K prefill 1,086.33 vs 1,459.19 tok/s (0.744x; 27B MLP `5120x17408` exceeds `AffineDensePipeKernel`'s
+        `K*N <= 2^26` crossover and falls back to `DequantRows + cuBLAS`), 1K C1/C2/C4 decode 13.37/24.67/45.65
+        vs 15.62/29.12/55.40 tok/s (0.856x/0.847x/0.824x; `greedy_ok: true` on all 9 runs). Not approved in
+        `approvals.cc` until dense affine prefill and vector decode clear D-085. `Qwen3.8-Flash-Next-MLX-4bit-MTP`
+        (106 GiB) remains open.
         *Q35-C4 (2026-11-17, [report](experiments/m35-q35c4/README.md)):* the C4 gap had two
         causes. The first is the decode module's vector products, which re-read F32 inputs for
         every output row: they now compute 2-4 output rows a warp where the screen measured >= 1.05x,
