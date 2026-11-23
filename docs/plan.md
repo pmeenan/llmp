@@ -2312,14 +2312,17 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         C1/C2/C4) landed ([report](experiments/m35-f11-nemotron/README.md)). Speed gate vs vLLM v0.33.0 remains open
         (8K prefill `0.309x`, 8K decode `0.886x`, 1K C1/C2/C4 `0.900x`/`0.788x`/`0.697x`): needs shared chunked Mamba2
         SSD prefill, batched multi-slot Mamba2 decode, and fused ungated `relu2` MoE before approval in `approvals.cc`.
-      - [ ] **NB-Lightning Nemotron 3.5 Lightning 30B-A3B NVFP4** (`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962`,
+      - [x] **NB-Lightning Nemotron 3.5 Lightning 30B-A3B NVFP4** (`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962`,
         artifact `e8ffa1da…`): **D-085 speed passes 5/5** (`nb-light-sp-speed-final` vs vLLM v0.33.0: 8K prefill `6,191.38` vs
         `6,783.53` = `0.913x`, 8K decode `80.20` vs `79.20` = `1.013x`, 1K C1/C2/C4 decode `82.47`/`120.29`/`166.05` =
         `1.051x`/`0.961x`/`0.928x`, `greedy_ok: true` C1/C2/C4, peak memory `20.51/21.58 GiB` vs `107.09/106.58 GiB`;
-        [report](experiments/m35-nb-lightning/README.md)). Q-gate vs vLLM v0.33.0 remains open even with matched
-        `--kv-cache-dtype bfloat16` (native strictly lower/better PPL on 6/6 pairs: `13.77` vs `14.14–14.27` short,
-        `20.00` vs `20.22–20.28` depth, `max |dNLL| 9.2–9.3` at `pos=21`, `hard` `43–54`/`22` short and `287–316`/`187`
-        depth); stays out of `approvals.cc` pending an independent FP32/BF16-truth comparison.
+        [report](experiments/m35-nb-lightning/README.md)). Matched-KV Q-gate discrepancy resolved via independent
+        PyTorch/HF BF16-dequant truth (`nb-truth-hf2`, `NemotronHForCausalLM`, `truth_ppl 13.9365`): native beats
+        vLLM v0.33.0 (`--kv-cache-dtype bfloat16`, `b512`/`b1024`/`b2048`) on every metric (`PPL 13.7724`, `-1.1777%`
+        vs vLLM `+1.4953%` to `+2.4200%`; `mean |dNLL| 0.28829` vs `0.32960–0.34602`; `hard 75` vs `99–112`;
+        `max |dNLL| 3.2399` vs `7.0191–7.1497` at `pos=21`, where native matches truth's top-3 while vLLM diverges;
+        `top1 0.8729` vs `0.8397–0.8475`), passing 5/5 truth-referenced bounds (`bounds-short-truth.json`). Approved in
+        `approvals.cc` as `nemotron-3.5-lightning-30b-a3b-nvfp4` (`NB-Lightning-Truth`).
       - [ ] **F13-Nemotron-VL Nemotron 3.5 Super VL 120B-A12B NVFP4** (`nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650`,
         vision artifact `2ef2a940…`): declarative `radio_vision` C-RADIOv4-H mapping, `nemotron_h_omni` text-backbone
         mapping, ModelOpt 0.37 `modelopt_mixed` importer support, shared spatial component extensions (`crop_square` CPE,

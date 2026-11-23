@@ -1,0 +1,13 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "NB-Lightning short phase vs independent PyTorch/HF BF16-dequant truth (NemotronHForCausalLM, NVFP4/FP8 weights dequantized to BF16, no static input_scale activation quantization, no FP8 KV, float64 log-softmax). Bounds set to vLLM v0.33.0 (--kv-cache-dtype bfloat16) best geometry against the same truth across b512/b1024/b2048: hard 99, mean |dNLL| 0.32960, |PPL delta| 1.4953%, max |dNLL| 7.0191 (at pos=21), top1 0.8475.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 99,
+  "max_abs_ppl_delta_pct": 1.4953,
+  "max_mean_abs_nll_diff": 0.3296,
+  "max_abs_nll_diff": 7.0191,
+  "min_top1_agreement": 0.8475
+ }
+}

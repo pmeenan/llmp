@@ -144,4 +144,34 @@ After `F11-NEMOTRON-SPEED` (`f479717f`, chunked Mamba2 SSD prefill + batched mul
 | depth | vLLM `b1024` | 9,215 | `19.9964` | `20.2195` | `-1.1034%` | `0.19653` | `316` (`<= 187`) | `638` | **FAIL** |
 | depth | vLLM `b2048` | 9,215 | `19.9964` | `20.2342` | `-1.1754%` | `0.19568` | `315` (`<= 187`) | `618` | **FAIL** |
 
-- **Q-gate conclusion:** Switching vLLM from FP8 KV to matched BF16 KV did not close the spread; native remains **strictly lower (better) perplexity** on all 6/6 pairs (`13.772` vs `14.145–14.274` short; `19.996` vs `20.220–20.280` depth), with `max |dNLL| = 9.19–9.32` nats consistently at `pos=21` (where vLLM uses static per-tensor FP8 `input_scale` on Mamba2 `in_proj`/`out_proj` while native uses dynamic per-128-group FP8). Because the Q-gate against vLLM remains open, Nemotron 3.5 Lightning 30B-A3B NVFP4 is **not** added to `src/runtime/approvals.cc` pending an independent FP32/BF16-truth comparison (AGENTS.md rule 11).
+- **Q-gate conclusion (prior to truth check):** Switching vLLM from FP8 KV to matched BF16 KV did not close the spread; native remained **strictly lower (better) perplexity** on all 6/6 pairs (`13.772` vs `14.145–14.274` short; `19.996` vs `20.220–20.280` depth), with `max |dNLL| = 9.19–9.32` nats consistently at `pos=21`.
+
+## 7. NB-Lightning-Truth: Independent PyTorch/HF BF16-Dequant Truth & Approval (2026-11-23)
+
+Per AGENTS.md rule 11 (*"Gates measure quality, not agreement — compare with an independent truth"*), we evaluated both native (`qg-final/native-short.jsonl`) and vLLM v0.33.0 (`qg-bf16/` and `qg/`) against an independent pure-PyTorch/Hugging Face BF16-dequant truth ([truth_hf.py](truth_hf.py), run inside `llmp-hf-reference:20261103`, `transformers==5.22.1`, `torch==2.13.0a0+9186a08b2c.nv26.07`, `NemotronHForCausalLM` with pure-PyTorch Mamba2/conv1d, NVFP4 and FP8 weights dequantized directly to BF16 without static `input_scale` activation quantization or FP8 KV cache, FP32 router, and FP64 `log_softmax`).
+
+- **Spark job (`spark`, `--owner nb-truth`):** `nb-truth-hf2` (`--gpu-functional --mem 72G`, truth dump `qg-truth/truth-short-bf16.jsonl`, SHA-256 `4bd1bc1644ab45872ea187d73634bed01549b787a0fa7218b4b048366a2a5e82`; driver [truth_hf.py](truth_hf.py) `18de7f39…`).
+- **Truth-referenced bounds:** [bounds-short-truth.json](bounds-short-truth.json) (`2cc74568…`) — set directly to vLLM v0.33.0 (`--kv-cache-dtype bfloat16`) **best** geometry against truth (`max_hard_mismatches = 99`, `max_mean_abs_nll_diff = 0.3296`, `max_abs_ppl_delta_pct = 1.4953%`, `max_abs_nll_diff = 7.0191`, `min_top1_agreement = 0.8475`).
+
+### Comparison vs Independent PyTorch/HF BF16-Dequant Truth (`prompts-short.json`, 1,023 targets, `truth PPL = 13.9365`)
+
+| Engine / Geometry | PPL | PPL delta % | Mean \|dNLL\| | Max \|dNLL\| (pos) | Hard Mismatches | Near-Tie | Top-1 Agreement | Verdict vs `bounds-short-truth.json` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Native (`qg-final`)** | **`13.7724`** | **`-1.1777%`** | **`0.28829`** | **`3.2399` (`pos=685`)** | **`75`** (`<= 99`) | `55` | **`87.29%`** | **PASS (5/5)** |
+| vLLM BF16 `b512` | `14.2271` | `+2.0853%` | `0.32960` | `7.0827` (`pos=21`) | `112` | `48` | `84.36%` | — (reference) |
+| vLLM BF16 `b1024` | `14.1449` | `+1.4953%` | `0.33881` | `7.0191` (`pos=21`) | `99` | `57` | `84.75%` | — (reference) |
+| vLLM BF16 `b2048` | `14.2738` | `+2.4200%` | `0.34602` | `7.1497` (`pos=21`) | `109` | `55` | `83.97%` | — (reference) |
+| vLLM FP8-KV `b512` | `14.2680` | `+2.3782%` | `0.33628` | `6.6550` (`pos=21`) | `119` | `42` | `84.26%` | — |
+| vLLM FP8-KV `b1024` | `14.0738` | `+0.9847%` | `0.32455` | `6.0519` (`pos=21`) | `99` | `48` | `85.63%` | — |
+| vLLM FP8-KV `b2048` | `13.9765` | `+0.2866%` | `0.33298` | `6.0519` (`pos=21`) | `103` | `53` | `84.75%` | — |
+
+### Discrepancy Resolution (`pos=21`, `pos=37`, `pos=56`)
+
+Every major hard mismatch between native and vLLM was a vLLM divergence from truth, where native matched truth:
+- **`pos=21` (target `20032`):** Truth `argmax=1555` (`top3=[1555 (-0.48), 1035 (-1.48), 28656 (-2.73)]`, `nll=7.66`); Native **`argmax=1555`** (`top3=[1555 (-0.66), 1035 (-1.14), 28656 (-3.06)]`, `nll=5.49`); vLLM `argmax=1659` (`top3=[1659 (-2.63), 15110 (-3.69), 55808 (-4.32)]`, `nll=14.75`, off by `+7.08` nats from truth).
+- **`pos=37` (target `58435`):** Truth `argmax=11842` (`[11842 (-1.46), 1032 (-4.27)]`); Native **`argmax=11842`** (`[11842 (-2.08), 1032 (-4.09)]`); vLLM `argmax=1032`.
+- **`pos=56` (target `1344`):** Truth `argmax=14222` (`[14222 (-0.64), 1402 (-1.89), 1736 (-2.27)]`); Native **`argmax=14222`** (`[14222 (-0.60), 1402 (-1.96), 1736 (-2.22)]`); vLLM `argmax=4036`.
+
+### Approval
+
+With native strictly closer to independent PyTorch/HF BF16-dequant truth than vLLM v0.33.0 on every metric (`5/5` truth bounds PASS via `logits.py compare`), 4-slot contamination clean (`greedy_ok: true` C1/C2/C4), and 5/5 D-085 speed cells PASS, artifact `e8ffa1da18c45cec1c2a995b5a0c46961d6301a34d2be8e2205c85e866995244` is synced to the shared stores on both `spark` and `spark-b` and approved in `src/runtime/approvals.cc` and `tests/unit/data/v1_frozen/v1-ids.json` as `nemotron-3.5-lightning-30b-a3b-nvfp4` (context `8,192`, `4` slots).

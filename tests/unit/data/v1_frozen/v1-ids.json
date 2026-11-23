@@ -96,7 +96,8 @@
   "8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb": "8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb",
   "34b5d1ed6d869ebff66d404d86402c006b1bc80b3617e02f05f39f0af1f7fd0a": "34b5d1ed6d869ebff66d404d86402c006b1bc80b3617e02f05f39f0af1f7fd0a",
   "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257": "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257",
-  "d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519": "d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519"
+  "d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519": "d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519",
+  "e8ffa1da18c45cec1c2a995b5a0c46961d6301a34d2be8e2205c85e866995244": "e8ffa1da18c45cec1c2a995b5a0c46961d6301a34d2be8e2205c85e866995244"
  },
  "composition_note": "a target and its drafter are two artifacts paired by the model entry's artifact and drafter keys; no llmp-composition document is written for them",
  "compositions": {
