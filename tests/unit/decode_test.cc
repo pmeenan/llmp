@@ -856,6 +856,48 @@ TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCe
     EXPECT_FALSE(
         decode::AffinePreparedRule(121, 48, 4, true, AffineTilesKind::kPlain, 169 * 1024 * sm, 4));
   }
+  // F16e-E4B-CT-SPEED: groups = 4, offset = false (symmetric group-32 W4A16) on
+  // sm_121 (48 SMs) and sm_86 (80 SMs), including the long-K (K >= 8192) plain rule.
+  {
+    const std::uint64_t sm = 48;
+    // GLU: F32 at 1 row, tiles from 533 KiB/SM at 2 rows and 85 KiB/SM at 4-16 rows.
+    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 224 * kMiB, 1,
+                                         true));
+    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 533 * 1024 * sm,
+                                        2, true));
+    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 532 * 1024 * sm,
+                                         2, true));
+    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 85 * 1024 * sm, 4,
+                                        true));
+    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 84 * 1024 * sm,
+                                         4, true));
+    // Short-K plain: 682 KiB/SM at 1-2 rows, 21 KiB/SM at 4-8 rows, 32 at 16 rows.
+    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 21 * 1024 * sm,
+                                        4, true, 2560));
+    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 20 * 1024 * sm,
+                                         4, true, 2560));
+    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain,
+                                         266 * 1024 * sm, 2, true, 2560));
+    // Long-K plain (K >= 8192): 85 KiB/SM at 1-2 rows (row-blind and by-rows agree at 1 row).
+    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 85 * 1024 * sm,
+                                        1, true, 10240));
+    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 85 * 1024 * sm,
+                                        1, false, 10240));
+    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 85 * 1024 * sm,
+                                        2, true, 10240));
+    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 84 * 1024 * sm,
+                                         2, true, 10240));
+    // sm_86 (80 SMs): plain 409/256/160/160/25, GLU never/76/51/51/51.
+    const std::uint64_t sm86 = 80;
+    EXPECT_TRUE(decode::AffineTilesRule(86, 80, 4, false, AffineTilesKind::kPlain,
+                                        160 * 1024 * sm86, 4, true));
+    EXPECT_FALSE(decode::AffineTilesRule(86, 80, 4, false, AffineTilesKind::kPlain,
+                                         159 * 1024 * sm86, 4, true));
+    EXPECT_TRUE(decode::AffineTilesRule(86, 80, 4, false, AffineTilesKind::kGlu, 76 * 1024 * sm86,
+                                        2, true));
+    EXPECT_FALSE(decode::AffineTilesRule(86, 80, 4, false, AffineTilesKind::kGlu, 75 * 1024 * sm86,
+                                         2, true));
+  }
   // An unmeasured form keeps F32 and each block's own input: zero points at
   // groups of 64, MLX's offset form at groups of 128.
   EXPECT_FALSE(

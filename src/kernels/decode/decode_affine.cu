@@ -80,7 +80,6 @@ template <>
 struct Element2<__half> {
   using Type = __half2;
   static constexpr std::uint32_t kMagic = 0x64006400U;  // 1024 in each half
-  static constexpr float kMagicValue = 1024.0f;
   static constexpr int kParts = 2;
 };
 
@@ -154,18 +153,20 @@ __device__ __forceinline__ AffineGroupBits AffineGroupLoad(const Operand& p, std
 template <class T>
 __device__ __forceinline__ AffineGroupValues AffineGroupOf(const Operand& p, AffineGroupBits b,
                                                            std::uint32_t g) {
+  static_assert(std::is_same_v<T, __half>, "the vector tiles are F16 (F11-2d)");
   const std::uint8_t elem = p.scale_type & kAffineScaleElement;
   AffineGroupValues v;
   v.s = AffineScalar(b.scale, elem);
-  float centre = 0.0f;
+  std::uint32_t centre_int = 0U;
   if ((p.scale_type & kAffineZeroPoint) != 0) {
-    centre = static_cast<float>((g & 1U) != 0 ? (b.extra >> 4U) & 15U : b.extra & 15U);
+    centre_int = (g & 1U) != 0 ? (b.extra >> 4U) & 15U : b.extra & 15U;
   } else if (p.biases != nullptr) {
-    centre = 8.0f;
+    centre_int = 8U;
     v.o = fmaf(8.0f, v.s, AffineScalar(b.extra, elem));
   }
-  const T c = FromFloat<T>(Element2<T>::kMagicValue + centre);  // exact
-  v.centre = PackPair(c, c);
+  // Exact in F16: 1024.0f is 0x6400 (ULP = 1.0f), so 1024 + c for c in [0, 15]
+  // is 0x6400 | c in each lane.
+  v.centre = Element2<T>::kMagic | centre_int | (centre_int << 16U);
   return v;
 }
 
@@ -1502,7 +1503,8 @@ Status LaunchAffineVectorElement(const Args& a, std::uint32_t groups, bool offse
 template <bool kGlu>
 bool AffineTilesPay(const Args& a, std::uint32_t groups, const AffineDevice& device) {
   return AffineTilesRule(device.arch, device.sms, groups, AffineOffset(a.w), AffineKindOf<kGlu>(a),
-                         AffineCodes<kGlu>(a), a.rows, a.vector_path == VectorPath::kAutoRows);
+                         AffineCodes<kGlu>(a), a.rows, a.vector_path == VectorPath::kAutoRows,
+                         a.w.k);
 }
 
 template <bool kGlu>

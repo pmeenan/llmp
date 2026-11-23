@@ -2129,6 +2129,156 @@ TEST_F(DecodeGpuTest, AffineVectorGluOnTensorCores) {
   }
 }
 
+// F16e-E4B-CT-SPEED: groups = 4 (group = 32), offset = false (zero_point = true,
+// BF16 scales) across C1/C2/C4 (rows = 1, 2, 4) for plain vector and GeGluTanh/SwiGlu
+// vector_glu products under kAutoRows, kAuto and kTiles, verifying numerical parity
+// against the F32 reference and bit-exact row-invariance at fixed path.
+TEST_F(DecodeGpuTest, AffineGroup32ZeroPointBatchedParityAndRowInvariance) {
+  if (arch_ < 80) GTEST_SKIP() << "no tensor-core form below sm_80";
+  constexpr std::uint64_t kK = 2560;
+  constexpr std::uint64_t kVecOutputs = 2048;
+  constexpr std::uint64_t kVecN = kVecOutputs + kFirst;
+  constexpr std::uint64_t kGluN = 2048;
+  const HostWeight plain_host =
+      MakeWeight(DecoderId::kAffineSplit, kK, kVecN, 1, rng_, true, 2, 128, 128, true, 32);
+  const HostWeight gate_host =
+      MakeWeight(DecoderId::kAffineSplit, kK, kGluN, 1, rng_, true, 2, 128, 128, true, 32);
+  const HostWeight up_host =
+      MakeWeight(DecoderId::kAffineSplit, kK, kGluN, 1, rng_, true, 2, 128, 128, true, 32);
+  const auto plain = Upload(plain_host);
+  const auto gate = Upload(gate_host);
+  const auto up = Upload(up_host);
+
+  for (const std::uint64_t rows : {1U, 2U, 4U}) {
+    const Inputs x = MakeInputs(rows, kK, rng_);
+    const std::uint64_t plain_scratch_bytes =
+        decode::AffineVectorScratch(plain->format, kK, rows, false);
+    const Buffer plain_scratch(std::max<std::uint64_t>(plain_scratch_bytes, 16));
+    for (const auto path :
+         {decode::VectorPath::kAutoRows, decode::VectorPath::kAuto, decode::VectorPath::kTiles}) {
+      const std::string what =
+          std::format("ct32 plain rows {} path {}", rows, static_cast<int>(path));
+      SCOPED_TRACE(what);
+      const std::uint64_t y_stride = kVecOutputs;
+      const Buffer y(rows * y_stride * sizeof(float));
+      const auto ran = decode::RunVector({.weight = plain->weight(),
+                                          .first = kFirst,
+                                          .outputs = kVecOutputs,
+                                          .x = x.device->as<float>(),
+                                          .rows = rows,
+                                          .x_stride = x.stride,
+                                          .y = y.as<float>(),
+                                          .y_stride = y_stride,
+                                          .scratch = plain_scratch.as<void>(),
+                                          .scratch_bytes = plain_scratch_bytes,
+                                          .vector_path = path},
+                                         nullptr);
+      ASSERT_TRUE(ran.has_value()) << ran.error();
+      const std::vector<float> got = y.Get<float>();
+      ExpectProduct(got, y_stride, x, *plain, 0, Tolerance(DecoderId::kAffineSplit, false, kK), what);
+      if (path != decode::VectorPath::kAutoRows) {
+        const std::uint64_t r = rows - 1;
+        Inputs one;
+        one.rows = 1;
+        one.stride = x.stride;
+        one.host.assign(x.row(r), x.row(r) + x.stride);
+        one.device = std::make_unique<Buffer>(one.host);
+        const Buffer alone(y_stride * sizeof(float));
+        const std::uint64_t one_scratch_bytes =
+            decode::AffineVectorScratch(plain->format, kK, 1, false);
+        const Buffer one_scratch(std::max<std::uint64_t>(one_scratch_bytes, 16));
+        ASSERT_TRUE(decode::RunVector({.weight = plain->weight(),
+                                       .first = kFirst,
+                                       .outputs = kVecOutputs,
+                                       .x = one.device->as<float>(),
+                                       .rows = 1,
+                                       .x_stride = one.stride,
+                                       .y = alone.as<float>(),
+                                       .y_stride = y_stride,
+                                       .scratch = one_scratch.as<void>(),
+                                       .scratch_bytes = one_scratch_bytes,
+                                       .vector_path = path},
+                                      nullptr)
+                        .has_value());
+        const std::vector<float> single = alone.Get<float>();
+        for (std::uint64_t j = 0; j < kVecOutputs; ++j) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(single[j]),
+                    std::bit_cast<std::uint32_t>(got[(r * y_stride) + j]))
+              << "output " << j;
+        }
+      }
+    }
+
+    const std::uint64_t glu_scratch_bytes =
+        decode::AffineVectorScratch(gate->format, kK, rows, true);
+    const Buffer glu_scratch(std::max<std::uint64_t>(glu_scratch_bytes, 16));
+    for (const ir::GluKind kind : {ir::GluKind::kGeGluTanh, ir::GluKind::kSwiGlu}) {
+      for (const auto path :
+           {decode::VectorPath::kAutoRows, decode::VectorPath::kAuto, decode::VectorPath::kTiles}) {
+        const std::string what = std::format("ct32 glu kind {} rows {} path {}",
+                                             static_cast<int>(kind), rows, static_cast<int>(path));
+        SCOPED_TRACE(what);
+        const std::uint64_t y_stride = kGluN;
+        const Buffer y(rows * y_stride * sizeof(float));
+        const ir::GluParams glu{.kind = kind};
+        const auto ran = decode::RunVectorGlu({.gate = gate->weight(),
+                                               .gate_first = 0,
+                                               .up = up->weight(),
+                                               .up_first = 0,
+                                               .outputs = kGluN,
+                                               .glu = glu,
+                                               .x = x.device->as<float>(),
+                                               .rows = rows,
+                                               .x_stride = x.stride,
+                                               .y = y.as<float>(),
+                                               .y_stride = y_stride,
+                                               .scratch = glu_scratch.as<void>(),
+                                               .scratch_bytes = glu_scratch_bytes,
+                                               .vector_path = path},
+                                              nullptr);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        const std::vector<float> got = y.Get<float>();
+        ExpectGlu(got, y_stride, x, *gate, 0, DecoderId::kAffineSplit, *up, 0,
+                  DecoderId::kAffineSplit, kGluN, glu, what);
+        if (path != decode::VectorPath::kAutoRows) {
+          const std::uint64_t r = rows - 1;
+          Inputs one;
+          one.rows = 1;
+          one.stride = x.stride;
+          one.host.assign(x.row(r), x.row(r) + x.stride);
+          one.device = std::make_unique<Buffer>(one.host);
+          const Buffer alone(y_stride * sizeof(float));
+          const std::uint64_t one_scratch_bytes =
+              decode::AffineVectorScratch(gate->format, kK, 1, true);
+          const Buffer one_scratch(std::max<std::uint64_t>(one_scratch_bytes, 16));
+          ASSERT_TRUE(decode::RunVectorGlu({.gate = gate->weight(),
+                                            .gate_first = 0,
+                                            .up = up->weight(),
+                                            .up_first = 0,
+                                            .outputs = kGluN,
+                                            .glu = glu,
+                                            .x = one.device->as<float>(),
+                                            .rows = 1,
+                                            .x_stride = one.stride,
+                                            .y = alone.as<float>(),
+                                            .y_stride = y_stride,
+                                            .scratch = one_scratch.as<void>(),
+                                            .scratch_bytes = one_scratch_bytes,
+                                            .vector_path = path},
+                                           nullptr)
+                          .has_value());
+          const std::vector<float> single = alone.Get<float>();
+          for (std::uint64_t j = 0; j < kGluN; ++j) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(single[j]),
+                      std::bit_cast<std::uint32_t>(got[(r * y_stride) + j]))
+                << "output " << j;
+          }
+        }
+      }
+    }
+  }
+}
+
 // The tensor-core form over inputs of any F32 range (F11-2b): F16 tiles
 // scale each input row by a power of two, so values at and past F16's
 // largest (65504; 65520 rounds to inf) and far below its smallest normal

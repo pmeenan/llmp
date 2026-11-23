@@ -9532,6 +9532,10 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
   cases.push_back({128, 1, 32, 2, 2, 0});
   cases.push_back({128, 1, 16, 2, 3, 0});
   cases.push_back({128, 2, 32, 2, 3, 0});
+  // Head sizes 256 and 512, GQA ratio 4, one row an owner: four query heads a tile
+  // (Columns = 2, Group = 4; F16e-E4B-CT-SPEED).
+  cases.push_back({256, 1, 8, 2, 4, 0});
+  cases.push_back({512, 1, 8, 2, 4, 0});
   if (extreme_caps) {
     cases.clear();
     for (const auto d : {128U, 256U, 512U})
@@ -9607,7 +9611,16 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
     auto geometry = kg::PlanFlashAttnOwnersCommon(launch(), *inputs);
     ASSERT_TRUE(geometry) << geometry.error().detail;
     EXPECT_EQ(geometry->gqa, heads / kv);
-    EXPECT_EQ(geometry->group, d == 128 && rows == 1 && cap == 0 && (heads / kv) % 8 == 0 ? 8 : 1);
+    const auto sd = static_cast<std::int64_t>(d);
+    const auto srows = static_cast<std::int64_t>(rows);
+    const auto sheads = static_cast<std::int64_t>(heads);
+    const auto skv = static_cast<std::int64_t>(kv);
+    const int expected_group =
+        kg::OwnerCommonGroupedDecode(sd, sd, srows, sheads, skv, cap)    ? 8
+        : kg::OwnerCommonGrouped4Decode(sd, sd, srows, sheads, skv, cap) ? 4
+                                                                         : 1;
+    EXPECT_EQ(geometry->group, expected_group);
+    if (expected_group == 4) EXPECT_EQ(geometry->columns, 2);
     auto scratch = kg::PlanScratch(launch(), lowered->plan);
     ASSERT_TRUE(scratch) << scratch.error().detail;
     if (!qualified) EXPECT_EQ(*scratch, geometry->scratch);
@@ -10656,6 +10669,12 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 5));
   EXPECT_TRUE(kg::OwnerCommonGroupedDecode(256, 256, 1, 24, 4, 0.0F));
   EXPECT_FALSE(kg::OwnerCommonGroupedDecode(256, 256, 1, 8, 1, 0.0F));  // E2B keeps group-one
+  EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(256, 256, 1, 8, 2, 0.0F));
+  EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(512, 512, 1, 8, 2, 0.0F));
+  EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 1, 8, 1, 0.0F));
+  EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 2, 8, 2, 0.0F));
+  EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 1, 8, 2, 30.0F));
+  EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(128, 128, 1, 8, 2, 0.0F));
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4096, 4));
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4352, 4));  // long reads
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 8));

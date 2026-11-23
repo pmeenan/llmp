@@ -92,6 +92,22 @@ inline constexpr std::array kAffineTilesData{
                     AffineTilesKind::kPlain,
                     {682, 682, 85, 32, 5},
                     {kAffineTilesNever, 2389, 170, 426, 5}},
+    // sm_121 (GB10, 48 SMs), groups of 32, zero points (offset = false; F16e-E4B-CT-SPEED,
+    // 3 passes of llmp_decode_templates --case affine_decode --only ct32).
+    AffineTilesData{121,
+                    4,
+                    false,
+                    AffineTilesKind::kGlu,
+                    {kAffineTilesNever, 533, 85, 85, 85},
+                    {kAffineTilesNever, kAffineTilesNever, 4778, kAffineTilesNever,
+                     kAffineTilesNever}},
+    AffineTilesData{121,
+                    4,
+                    false,
+                    AffineTilesKind::kPlain,
+                    {682, 682, 21, 21, 32},
+                    {kAffineTilesNever, kAffineTilesNever, 682, kAffineTilesNever,
+                     kAffineTilesNever}},
     // sm_86 (RTX 3080 Ti, 80 SMs; F11-2d, 3 passes, one format a pass).
     AffineTilesData{
         86, 1, false, AffineTilesKind::kGlu, {1088, 51, 51, 51, 51}, {51, 51, 51, 51, 51}},
@@ -118,6 +134,44 @@ inline constexpr std::array kAffineTilesData{
                     AffineTilesKind::kPlain,
                     {409, 409, 102, 192, 6},
                     {1433, 544, 6, kAffineTilesNever, 3}},
+    // sm_86 (RTX 3080 Ti, 80 SMs), groups of 32, zero points (offset = false; F16e-E4B-CT-SPEED,
+    // 3 passes of llmp_decode_templates --case affine_decode --only ct32 / ct32.ao).
+    AffineTilesData{86,
+                    4,
+                    false,
+                    AffineTilesKind::kGlu,
+                    {kAffineTilesNever, 76, 51, 51, 51},
+                    {kAffineTilesNever, kAffineTilesNever, 320, 51, 51}},
+    AffineTilesData{86,
+                    4,
+                    false,
+                    AffineTilesKind::kGlu2,
+                    {kAffineTilesNever, 2867, 51, 51, 51},
+                    {1088, 320, 51, 51, 51}},
+    AffineTilesData{86,
+                    4,
+                    false,
+                    AffineTilesKind::kPlain,
+                    {409, 256, 160, 160, 25},
+                    {1433, 32, 3, kAffineTilesNever, 3}},
+};
+
+// Long-K plain products (k >= min_k, matching templates.cuh's kPipelinedVectorK = 8192):
+// where the F32 pipelined VectorKernel loses to tensor-core tiles at every measured
+// K >= 8192 shape from 85 KiB/SM (1.23x-1.52x at 1 row, 1.63x-1.89x at 2 rows,
+// 2.17x-2.43x at 4 rows on sm_121 for groups = 4, offset = false), even below the
+// short-K crossover set by wide-N/short-K shapes.
+struct AffineTilesLongKData {
+  int arch;
+  std::uint32_t groups;
+  bool offset;
+  AffineTilesKind kind;
+  std::uint64_t min_k;
+  std::array<std::uint32_t, 5> kib_per_sm;
+};
+inline constexpr std::array kAffineTilesLongKData{
+    AffineTilesLongKData{
+        121, 4, false, AffineTilesKind::kPlain, 8192, {85, 85, 21, 21, 32}},
 };
 
 // The threshold (KiB an SM) a product of `rows` rows takes. By rows
@@ -126,14 +180,18 @@ inline constexpr std::array kAffineTilesData{
 // neighbours passed. Row-blind (kAuto, every D-092 verify plan's): the
 // largest at any row, so the weight's kernel is the same at every batch
 // (F11-2b's rule).
-constexpr std::uint32_t AffineTilesKiBPerSm(const AffineTilesData& d, std::uint32_t rows,
-                                            bool by_rows) {
-  if (!by_rows) return std::ranges::max(d.kib_per_sm);
+constexpr std::uint32_t AffineTilesKiBPerSm(const std::array<std::uint32_t, 5>& kib_per_sm,
+                                            std::uint32_t rows, bool by_rows) {
+  if (!by_rows) return std::ranges::max(kib_per_sm);
   if (rows < 1 || rows > kAffineTilesRows.back()) return kAffineTilesNever;
   const auto at = [&](std::uint32_t r) {
-    return d.kib_per_sm[static_cast<std::size_t>(std::countr_zero(r))];
+    return kib_per_sm[static_cast<std::size_t>(std::countr_zero(r))];
   };
   return std::max(at(std::bit_floor(rows)), at(std::bit_ceil(rows)));
+}
+constexpr std::uint32_t AffineTilesKiBPerSm(const AffineTilesData& d, std::uint32_t rows,
+                                            bool by_rows) {
+  return AffineTilesKiBPerSm(d.kib_per_sm, rows, by_rows);
 }
 
 // A one-row step takes the same path under either rule: a D-092 verify plan
@@ -141,8 +199,12 @@ constexpr std::uint32_t AffineTilesKiBPerSm(const AffineTilesData& d, std::uint3
 // checks (by rows) does.
 constexpr bool AffineTilesOneRowAgrees() {
   return std::ranges::all_of(kAffineTilesData, [](const AffineTilesData& d) {
-    return AffineTilesKiBPerSm(d, 1, true) == AffineTilesKiBPerSm(d, 1, false);
-  });
+           return AffineTilesKiBPerSm(d, 1, true) == AffineTilesKiBPerSm(d, 1, false);
+         }) &&
+         std::ranges::all_of(kAffineTilesLongKData, [](const AffineTilesLongKData& d) {
+           return AffineTilesKiBPerSm(d.kib_per_sm, 1, true) ==
+                  AffineTilesKiBPerSm(d.kib_per_sm, 1, false);
+         });
 }
 static_assert(AffineTilesOneRowAgrees());
 
@@ -151,8 +213,18 @@ static_assert(AffineTilesOneRowAgrees());
 // kernel.
 constexpr bool AffineTilesRule(int arch, int sms, std::uint32_t groups, bool offset,
                                AffineTilesKind kind, std::uint64_t codes, std::uint32_t rows,
-                               bool by_rows) {
+                               bool by_rows, std::uint64_t k = 0) {
   if (sms < 1) return false;
+  if (k != 0) {
+    for (const AffineTilesLongKData& d : kAffineTilesLongKData) {
+      if (d.arch != arch || d.groups != groups || d.offset != offset || d.kind != kind ||
+          k < d.min_k)
+        continue;
+      const std::uint32_t kib = AffineTilesKiBPerSm(d.kib_per_sm, rows, by_rows);
+      return kib != kAffineTilesNever &&
+             codes >= std::uint64_t{kib} * 1024U * static_cast<std::uint64_t>(sms);
+    }
+  }
   for (const AffineTilesData& d : kAffineTilesData) {
     if (d.arch != arch || d.groups != groups || d.offset != offset || d.kind != kind) continue;
     const std::uint32_t kib = AffineTilesKiBPerSm(d, rows, by_rows);

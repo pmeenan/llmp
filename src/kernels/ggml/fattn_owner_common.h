@@ -102,6 +102,18 @@ inline bool OwnerCommonGroupedWhole(std::int64_t q_heads, std::int64_t kv_heads)
   return kv_heads > 0 && q_heads % kv_heads == 0 && (q_heads / kv_heads) % 8 == 0;
 }
 
+// Group-4 decode tile (Columns = 2, Group = 4; ncols = 8) for head sizes 256
+// and 512 at GQA ratio 4 (one query row, no softcap): reads each KV head's
+// cells once for its four query heads instead of four times over in the
+// group-one tile (matching fattn_mma_group4.cu's DECL_FATTN_MMA_F16_CASE(D, D, 2, 4)).
+inline bool OwnerCommonGrouped4Decode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                      std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
+  if (vd != kd || rows != 1 || softcap != 0.0F || kv_heads <= 0 || q_heads % kv_heads != 0)
+    return false;
+  const std::int64_t ratio = q_heads / kv_heads;
+  return (kd == 256 || kd == 512) && ratio == 4;
+}
+
 // Where owner attention with a score scale other than 1 pays (slice AttnSeg,
 // docs/experiments/m35-attnseg): the dense decoders' decode joins every
 // request's attention into owner-root nodes only on the grouped MMA tile and

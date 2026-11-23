@@ -3028,9 +3028,11 @@ void AffineDecode(Bench& b, std::string_view only, bool splits, bool inputs) {
   // small.*: below the tensor-core form's default size (README).
   // sweep.*: the size rule's crossover zone on 48 to 80 SMs (DevThresh), codes
   // from 1.5 to 8 MiB at N 1,024 and 2,048, and two GLUs.
-  constexpr std::array<Shape, 29> kShapes = {{{"small.k512", 512, 1024, false},
+  constexpr std::array<Shape, 34> kShapes = {{{"small.k512", 512, 1024, false},
                                               {"small.k1024", 1024, 1024, false},
                                               {"small.k2048", 2048, 1024, false},
+                                              {"small.k2560n256", 2560, 256, false},
+                                              {"small.k2560n512", 2560, 512, false},
                                               {"small.k5120n512", 5120, 512, false},
                                               {"llama.q_proj", 8192, 8192, false},
                                               {"llama.v_proj", 8192, 1024, false},
@@ -3046,10 +3048,12 @@ void AffineDecode(Bench& b, std::string_view only, bool splits, bool inputs) {
                                               {"q38.q_proj", 2560, 12288, false},
                                               {"q38.in_proj_qkvz", 2560, 16384, false},
                                               {"q38.o_proj", 6144, 2560, false},
+                                              {"sweep.k2560n2048", 2560, 2048, false},
                                               {"sweep.k3072n1024", 3072, 1024, false},
                                               {"sweep.k4096n1024", 4096, 1024, false},
                                               {"sweep.k6144n1024", 6144, 1024, false},
                                               {"sweep.k10240n1024", 10240, 1024, false},
+                                              {"sweep.k10240n2560", 10240, 2560, false},
                                               {"sweep.k12288n1024", 12288, 1024, false},
                                               {"sweep.k16384n1024", 16384, 1024, false},
                                               {"sweep.k2048n2048", 2048, 2048, false},
@@ -3058,15 +3062,16 @@ void AffineDecode(Bench& b, std::string_view only, bool splits, bool inputs) {
                                               {"sweep.k5120n2048", 5120, 2048, false},
                                               {"sweep.k6144n2048", 6144, 2048, false},
                                               {"sweep.glu.k2048n2048", 2048, 2048, true},
-                                              {"sweep.glu.k2048n3072", 2048, 3072, true}}};
+                                              {"sweep.glu.k2048n3072", 2048, 3072, true},
+                                              {"sweep.glu.k2560n10240", 2560, 10240, true}}};
   struct Fmt {
     std::string_view name;
     format::EncodingParams params;
     Layout layout = Layout::kSplit;
   };
-  // gptq.ao: GPTQ's act-order form (D-133's permuted_split, a random input
+  // gptq.ao / ct32.ao: act-order forms (D-133's permuted_split, a random input
   // order a weight), whose GLU reads two gathered inputs (F11-2d).
-  const std::array<Fmt, 5> formats = {
+  const std::array<Fmt, 7> formats = {
       {{"awq",
         {.bits = 4,
          .group = 128,
@@ -3078,6 +3083,10 @@ void AffineDecode(Bench& b, std::string_view only, bool splits, bool inputs) {
        {"mlx32", {.bits = 4, .group = 32, .scale = format::AffineScale::kBF16}},
        {"gptq.ao",
         {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true},
+        Layout::kPermutedSplit},
+       {"ct32", {.bits = 4, .group = 32, .scale = format::AffineScale::kBF16, .zero_point = true}},
+       {"ct32.ao",
+        {.bits = 4, .group = 32, .scale = format::AffineScale::kBF16, .zero_point = true},
         Layout::kPermutedSplit}}};
   std::mt19937 rng(17);
   for (const Fmt& fm : formats) {
