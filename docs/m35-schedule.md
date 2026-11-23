@@ -245,12 +245,12 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | GLM-5.3 Flash, DSv4.1 Flash EXL3, DSv4 Vision-Exp | need two Sparks | M4 | none | M4 |
 | Vision towers: Qwen3-VL for Ornith, Bonsai; Llama 4, Pixtral, Muse, MiMo, DSv4 | Qwen3.8-27B tower landed (3e539765); others missing | P3b-2 | none | each LLM |
 | Video input | Gemma 4 26B-A4B only; 31B count clip blind | P5 | none | P3b-1 |
-| Audio input, `/v1/audio/transcriptions` | Gemma 4 E4B only; Whisper-large-v3-turbo unserved | AudioG, WH (new) | none | PIPE |
+| Audio input, `/v1/audio/transcriptions` | Gemma 4 E4B & Whisper-large-v3-turbo Q-gated (0.0000 WER vs HF, WH); Whisper exclusive D-085 speed gate open (needs decoder KV cache) | AudioG, WH (Q-gate done; speed open) | none | decoder KV cache |
 | Clef-Omni; Clef BF16 big images, Clef-Flash Q8_0 text; Clef-Flash image time | refused; fail; image records 1.3-1.6x references | P1b, P1c | none | Qwen3-Omni encoders |
-| Qwen3-TTS 1.7B (3 variants), 0.6B Base, Breeze-TTS-2, Kokoro | 0.6B CustomVoice only; cloning refused | P6a, P6b, P6c | none | speaker encoder |
+| Qwen3-TTS 1.7B (3 variants), 0.6B Base, Breeze-TTS-2, Kokoro | 0.6B CustomVoice (P6a-2g/2h), Breeze-TTS-2 (P6b: 0.0% WER, 2.30x functional), Kokoro-82M (P6c: 0.0% WER, 2.36x functional) Q-gated; `kSpeech` approval schema & exclusive `--gpu` timing open | P6a, P6b (Q-gate done), P6c (Q-gate done) | none | speaker encoder / `kSpeech` approvals |
 | Image edits, `n>1`, Ming-Image; FLUX.2-klein-9B, ideogram-4-fp8 | refused 400 / import only | P7a, P7b, IMG2 (new) | none | P7a |
 | Video generation (MiniMax-H3, LTX-2.5) | `/v1/videos` refuses all | P8 | none | P5/P7 |
-| EmbeddingGemma-2, embeddings route | no component | EMB (new) | none | none |
+| EmbeddingGemma-2, embeddings route | `/v1/embeddings` Q-gated (0.999994–0.999998 cos vs HF FP32, EMB); speed gate vs HF open | EMB (Q-gate done; speed open) | none | speed gate |
 | Q4_0 KV mode | not a setting | KVQ4 | KVQ4 | none |
 | Gemma mixed-ring long prefill, verify plans | ring/joint gaps; Gemma 4/3 verify not row-invariant | D2f-2d, VQ | RingW | FA group |
 | DSpark confidence head, drafter calibration, HDraft | open items | C9-rest, S1b, HDraft | SpeedPolicy-1 | SPEC |

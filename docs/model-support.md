@@ -272,9 +272,9 @@ new pin or source change.
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Llama 4 Scout GGUF UD-Q4_K_XL approved (text; F7a, APPR); gpt-oss-120b (GGUF, EXL3), gpt-oss-20b (GGUF), MiMo-V2.6-Flash-RL (EXL3) and Muse Glimmer 30B (GGUF) served; the rest (Qwen3-Next, LFM2, MiniMax, Tiny-Aya, other Scout/gpt-oss/MiMo-2 formats) spec and importer only (M3.5; reference comparison open) | Scout: quality against llama.cpp, speed above or within D-085 (section below); others import-only (swiglu_oai, separate output gate, expert/router bias) |
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Llama 3.3 70B AWQ, GPTQ and compressed-tensors served (M3.5, F11-4, 2026-11-18) | Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors served (approved in `approvals.cc` since F11-4: 10,240 context, four owners; [F11-4](experiments/m35-f11-4/README.md)): teacher-forced against vLLM and an FP32 forward of the same weights, GPTQ and compressed-tensors pass and are quality-qualified (native 3–4× closer to the truth than BF16 vLLM); AWQ passes since F11-2a's F16 tiles for F16 models (0.00106 short, 0.00141 depth against vLLM's 0.0027/0.0030); 8K prefill now beats vLLM (AWQ 404 against 393, GPTQ 402 against 384 tok/s, F11-2a's prefill GEMM), and since F11-3 (2026-11-17, the affine decode products' K split over thread-block clusters) every speed cell passes D-085 against vLLM: C4 0.939 (AWQ), 0.921 (GPTQ), 0.923 (compressed-tensors), since F11-4's shared act-order gather 0.943 (GPTQ) and 0.941 (compressed-tensors), C1/C2/8K decode 0.93–0.95, [report](experiments/m35-f11-llama33-70b/README.md), [F11-3](experiments/m35-f11-3/README.md), [F11-2a](experiments/m35-f11-2a/README.md), [F11-2d](experiments/m35-f11-2d/README.md) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
-| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Vision towers (P3a, P3b-1b, P1c), E4B's audio tower (P4b: chat `input_audio` and `/v1/audio/transcriptions`), E4B's vision tower beside it in one model (AUDIO-3) and P5b video are served; EmbeddingGemma-2 and the other encoders are not implemented and their chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / embedding | Vision towers (P3a, P3b-1b, P1c), E4B's audio tower (P4b: chat `input_audio` and `/v1/audio/transcriptions`), E4B's vision tower beside it in one model (AUDIO-3) and P5b video are served; `EmbeddingGemma-2` (`embedding_gemma2`) is implemented and Q-gated on `/v1/embeddings` (`0.999994–0.999998` cos vs HF FP32; speed gate open, not in `approvals.cc`, [EMB](experiments/m35-emb/README.md)); other encoders are not implemented and refuse with `400` (`C8` open) | `EmbeddingGemma-2`: batched `/v1/embeddings` + Matryoshka verified vs `transformers 5.22.1` FP32/BF16 |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md); images (P1c, BF16 mmproj encoder): records equal upstream's; Clef-Flash BF16/Q4_K_M and Clef Q4_K_M/Q8_0 pass, Clef BF16 (two largest images) and Clef-Flash Q8_0 (its text-only control) fail, Clef-Flash image records 1.3–1.6× slower, [P1c report](experiments/m35-p1c-clef-images/README.md) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | `/v1/audio/speech` runs Qwen3-TTS 12 Hz 0.6B CustomVoice (P6a-2g, P6a-2h: quality gated against qwen-tts; speed at parity, RTF 0.67 to 1.03x upstream's); the rest is not implemented: `/v1/audio/transcriptions`, `/v1/videos` and other speech models refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Whisper-large-v3-turbo`, `Qwen3-TTS`) | generation / speech / MCP | `/v1/audio/speech` runs Qwen3-TTS 12 Hz 0.6B CustomVoice (P6a-2g/2h: quality gated, RTF 0.67–1.03×), `Breeze-TTS-2` (P6b: 0.0% WER vs upstream, 2.30× faster in functional run), and `Kokoro-82M` (P6c: 0.0% WER vs `kokoro 0.9.4`, 2.36× faster in functional run); `/v1/audio/transcriptions` runs `Whisper-large-v3-turbo` (WH: 0.0000 WER vs HF; speed gate open, needs decoder KV cache); `kSpeech` composition approval schema open (none in `approvals.cc`); `/v1/videos` and `Ming-Image` generation refuse with `400` (`C8` open) | `Breeze-TTS-2` ([P6b](experiments/m35-p6b-breeze/README.md)), `Kokoro-82M` ([P6c](experiments/m35-p6c-kokoro/README.md)), `Whisper-large-v3-turbo` ([WH](experiments/m35-wh/README.md)) real-weight Q-gates |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -284,11 +284,11 @@ Nothing is distributed-correct: two-node execution is M4's.
 
 **EmbeddingGemma 2** (`google/embeddinggemma-2`) was added to the
 [model-family research list](m35-families.md#owner-requested-research-addition-embeddinggemma-2)
-at the owner's request on 2026-10-06. Google's release describes multimodal
-embeddings. Spike 47 audited the archived checkpoint's configuration and tensor headers
-([assessment](experiments/m35-embeddinggemma2-assessment/README.md)); its prefix, pooling,
-projection and Matryoshka code and tests were deleted in slice 0g (no reference generator),
-so nothing is implemented or qualified.
+at the owner's request on 2026-10-06. Slice EMB implemented the bidirectional
+stateless encoder mapping (`embedding_gemma2`), `EmbeddingModel`, and batched
+`/v1/embeddings` with Matryoshka truncation, passing real-weight Q-gate vs
+`transformers 5.22.1` FP32 (`0.999994–0.999998` cosine; [EMB report](experiments/m35-emb/README.md)).
+Speed-gate timing vs HF remains open (not yet approved in `approvals.cc`).
 
 ## Architecture foundations
 
@@ -309,8 +309,19 @@ Ming-Image have declarative mappings in `src/spec/mappings/`, artifact
 normalization in `src/import/`, and isolated component execution / GGML lowering
 checked in unit tests that compare each component with its own scalar reference (`components_catalog_gpu_test.cc`,
 `m35_format_and_kernel_qualification_test.cc`: internal consistency, not an independent reference), while the media/decision/drafter/embedding
-breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`,
-`Breeze-TTS-2`, `Kokoro`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open; each is a scheduled plan item, see the unserved inventory in [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16)); DFlash2 is the exception, served for Qwen3.8-27B (slice P2b), and so is Qwen3-TTS 12 Hz 0.6B CustomVoice on `/v1/audio/speech` (slice P6a-2g, below). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (LiLiCorr is refused: its math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); Clef's and Clef-Flash's decision pipelines are served (P1, below):
+breadth families (`EAGLE-3`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`) have no
+production code: their routes refuse with `400`, and `Server::Make` registers no
+runner for them (`C8` open; each is a scheduled plan item, see the unserved
+inventory in [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16));
+DFlash2 is served for Qwen3.8-27B (slice P2b), `EmbeddingGemma-2` on
+`/v1/embeddings` (slice EMB), `Whisper-large-v3-turbo` on
+`/v1/audio/transcriptions` (slice WH), and `Qwen3-TTS` 12 Hz 0.6B CustomVoice
+(P6a-2g), `Breeze-TTS-2` (P6b), and `Kokoro-82M` (P6c) on `/v1/audio/speech`. An
+EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (LiLiCorr
+is refused: its math is not implemented; the drafter helpers in
+`tests/support/drafter_pipeline.*` are config and header inspection and plain
+CPU helpers, with no PyTorch golden); Clef's and Clef-Flash's decision
+pipelines are served (P1, below):
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`; the chat image route stays `n = 1`):** `NodeBackend::GenerateImages`
   executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (non-edit, `n` up to 16: image i is the single image of seed base + i, a full denoising run each, so it equals an `n = 1` request with that seed; `all_seeds` in the SD WebUI info) via `temp_output_dir` and
@@ -2756,8 +2767,11 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     wired; `NodeBackend::GenerateVideo` refuses every model with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`: `not implemented; C8 open`;
-    `Qwen3-TTS`: 12 Hz 0.6B CustomVoice runs, the 1.7B, VoiceDesign and Base checkpoints are owed):
+  - Text-to-Speech & Transcriptions (`Qwen3-TTS`: 12 Hz 0.6B CustomVoice runs,
+    the 1.7B, VoiceDesign and Base checkpoints are owed; `Breeze-TTS-2` (P6b),
+    `Kokoro-82M` (P6c), and `Whisper-large-v3-turbo` (WH) are implemented and
+    Q-gated, with `kSpeech` composition approval schema / exclusive `--gpu`
+    speed gates open):
     `llmp import <checkpoint> --speech-codec <checkpoint>/speech_tokenizer` publishes the talker,
     code predictor and codec (code2wav of `Qwen/Qwen3-TTS-Tokenizer-12Hz@7dd38ad4`, P6a-1) as one
     speech composition, and `/v1/audio/speech` synthesizes from it, batching requests (P6a-2g).
