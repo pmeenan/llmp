@@ -301,6 +301,12 @@ std::expected<void, KernelFailure> SwiGluToBf16(LaunchContext& launch, const ggm
 // BF16.
 std::expected<void, KernelFailure> GeGluToBf16(LaunchContext& launch, const ggml_tensor* gate,
                                                const ggml_tensor* up, bool bf16_inputs, void* dst);
+// silu(gate) · up into F16 at `dst`, the operands F32 or (f16_inputs) F16.
+std::expected<void, KernelFailure> SwiGluToF16(LaunchContext& launch, const ggml_tensor* gate,
+                                               const ggml_tensor* up, bool f16_inputs, void* dst);
+// gelu_tanh(gate) · up into F16 at `dst`, the operands F32 or (f16_inputs) F16.
+std::expected<void, KernelFailure> GeGluToF16(LaunchContext& launch, const ggml_tensor* gate,
+                                              const ggml_tensor* up, bool f16_inputs, void* dst);
 
 // MoE routing and the indexer's selection, in llmpalooza's build without CUB
 // (third_party/patches/ggml/0001). Argsort takes the bitonic kernel only,

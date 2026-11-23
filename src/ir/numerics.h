@@ -34,6 +34,9 @@ enum class NumericalChange : std::uint8_t {
   // 4-bit bias-mode BF16 affine vector decode with single-part BF16 input
   // rounding instead of 2-part F16 prescale (F12-MLX-SPEED).
   kBf16VectorProductInput,
+  // Decode-shaped EXL3 trellis gate/up product result narrowed from F32 to F16
+  // before F16-output GLU (Track 2 EXL3 decode).
+  kF16ProductResult,
 };
 std::string_view NumericalChangeName(NumericalChange change);
 

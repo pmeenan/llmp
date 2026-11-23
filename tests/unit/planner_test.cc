@@ -403,6 +403,8 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_glu", kElidesNothing},
     {"glu_bf16_out", kElidesNothing},
     {"bf16_dense_glu", kElidesNothing},
+    {"glu_f16_out", kElidesNothing},
+    {"f16_trellis_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"bf16_moe_down", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
@@ -4003,6 +4005,97 @@ TEST(PlannerPatternTest, Bf16DenseGluRecordsGateAndUpInBf16WhenQualified) {
   }
 }
 
+TEST(PlannerPatternTest, GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp) {
+  static constexpr std::array kF32OrF16 = {Encoding::kF32, Encoding::kF16};
+  static constexpr std::array kF16Only = {Encoding::kF16};
+  static constexpr std::array kTrellisOnly = {Encoding::kExl3Trellis};
+  static constexpr std::array kTilesOnly = {format::Layout::kExl3Tiles};
+  static constexpr std::array kGluF16Rules = {
+      ex::OperandRule{.operand = 0, .encodings = kF32OrF16},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrF16},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kF16Only}};
+  static constexpr std::array kTrellisMatMulRules = {
+      ex::OperandRule{.operand = 0, .encodings = kTrellisOnly, .layouts = kTilesOnly},
+      ex::OperandRule{.operand = 1, .encodings = kF16Only},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kF32OrF16}};
+  std::vector<ex::Implementation> impls = Everything();
+  impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
+  impls.push_back(Fake("exl3.linear.gemm", ex::Capability{.op = ir::Primitive(Op::kMatMul),
+                                                          .operands = kTrellisMatMulRules}));
+  impls.push_back(
+      Fake("llmp.geglu_f16", ex::Capability{.op = ir::Primitive(Op::kGlu),
+                                            .operands = kGluF16Rules,
+                                            .accepts = [](const ex::CapabilityQuery& q) {
+                                              if (q.params.size() != sizeof(ir::GluParams))
+                                                return false;
+                                              ir::GluParams p{};
+                                              std::memcpy(&p, q.params.data(), sizeof(p));
+                                              return p.kind == ir::GluKind::kGeGluTanh;
+                                            }}));
+  const ex::Registry r = Registry(std::move(impls));
+  auto build_graph = [](std::uint64_t rows) {
+    ir::Builder b;
+    format::TensorFormat w_fmt{.encoding = Encoding::kExl3Trellis,
+                               .layout = format::Layout::kExl3Tiles,
+                               .shape = ir::ShapeOf({128, 256})};
+    w_fmt.params.k_bits = 4;
+    w_fmt.params.codebook = format::Codebook::kMul1;
+    const TensorId wg = b.Weight(w_fmt, W(0));
+    const TensorId wu = b.Weight(w_fmt, W(1));
+    const TensorId x = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({128, rows})));
+    const TensorId g = b.MatMul(wg, x);
+    const TensorId u = b.MatMul(wu, x);
+    const TensorId glu = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kGeGluTanh});
+    b.Output(b.Convert(glu, Encoding::kF16));
+    return Finish(b);
+  };
+  Policy candidate;
+  candidate.numerical_candidates = {NumericalChange::kF16ProductResult};
+  // Without D-126 qualification: bit-identical glu_f16_out fires, f16_trellis_glu does not.
+  {
+    const StepPlan p = PlanOf(build_graph(4), r);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "glu_f16_out"), 1);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "f16_trellis_glu"), 0);
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Primitive(Op::kMatMul)) {
+        EXPECT_EQ(p.graph.tensor(n.out[0]).format.encoding, Encoding::kF32);
+      } else if (n.key == ir::Primitive(Op::kGlu)) {
+        EXPECT_EQ(p.graph.tensor(n.out[0]).format.encoding, Encoding::kF16);
+      }
+      EXPECT_NE(n.key, ir::Primitive(Op::kConvert));
+    }
+  }
+  // Positive control at decode rows (<= 16) with D-126 candidate: both patterns fire.
+  {
+    const StepPlan p = PlanOf(build_graph(4), r, candidate);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "glu_f16_out"), 1);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "f16_trellis_glu"), 1);
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Primitive(Op::kMatMul) || n.key == ir::Primitive(Op::kGlu)) {
+        EXPECT_EQ(p.graph.tensor(n.out[0]).format.encoding, Encoding::kF16);
+      }
+      EXPECT_NE(n.key, ir::Primitive(Op::kConvert));
+    }
+  }
+  // Refusal at prefill rows (> 16): glu_f16_out fires, f16_trellis_glu does not.
+  {
+    const StepPlan p = PlanOf(build_graph(32), r, candidate);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "glu_f16_out"), 1);
+    EXPECT_EQ(std::ranges::count(Patterns(p), "f16_trellis_glu"), 0);
+  }
+  // Refusal for glu_f16_out: second reader of F32 GLU prevents elision.
+  {
+    ir::Builder b;
+    const TensorId g = b.Input(F32({64, 4}));
+    const TensorId u = b.Input(F32({64, 4}));
+    const TensorId glu = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kGeGluTanh});
+    b.Output(b.Convert(glu, Encoding::kF16));
+    b.Output(b.Scale(glu, 2.0F));
+    const StepPlan p = PlanOf(Finish(b), r);
+    EXPECT_TRUE(Patterns(p).empty());
+  }
+}
+
 TEST(PlannerPatternTest, SplitModulationAndGatedResidualFuseTheirConditioning) {
   static constexpr std::array kBf16 = {Encoding::kBF16};
   static constexpr std::array kBf16Products = {ex::OperandRule{.operand = 0, .encodings = kBf16},
@@ -6976,6 +7069,85 @@ TEST(PlannerPatternTest, OwnerAttentionMultiCarrierCohortRewritesIntoGroups) {
   CheckRegisteredRewrite("owner_attention", graph, registry, true, &shape);
 }
 
+TEST(PlannerPatternTest, OwnerAttentionHybridSwaAndGlobalLayersIsolatePerLayerParams) {
+  std::vector<ex::Implementation> impls = Everything();
+  impls.push_back(Fake("t.mask", Any(ir::Primitive(Op::kMaskBuild))));
+  impls.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
+  impls.push_back(Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention))));
+  const auto registry = Registry(std::move(impls));
+  ir::Builder b;
+  b.SetJoined();
+  const auto joined0 = b.Input(F32({4, 2, 2}));
+  const auto joined1 = b.Input(F32({4, 2, 2}));
+  const auto sink0 = b.Weight(F32({2}), W(0));
+  std::array<TensorId, 2> masks0{}, masks1{}, out0{}, out1{};
+  for (std::uint8_t owner = 0; owner != 2; ++owner) {
+    b.SetOwner(owner);
+    const auto qpos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+    const auto cells0 = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4})));
+    const auto cells1 = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4})));
+    masks0[owner] = b.MaskBuild(qpos, cells0, 1,
+                                {.kind = ir::MaskKind::kWindow, .exact_rows = true, .window = 128});
+    masks1[owner] = b.MaskBuild(qpos, cells1, 1, {.exact_rows = true});
+  }
+  // Layer 0: SWA (window = 128) with attention sinks.
+  for (std::uint8_t owner = 0; owner != 2; ++owner) {
+    b.SetOwner(owner);
+    const auto cache_format = ir::Dense(Encoding::kF16, ir::ShapeOf({4, 2, 4}));
+    const auto k = b.State(cache_format, {.tensor = 0, .segment = owner});
+    const auto v = b.State(cache_format, {.tensor = 1, .segment = owner});
+    const auto qview = b.View(joined0, ir::ShapeOf({4, 2, 1}), b.tensor(joined0).nb, owner * 32);
+    const auto key = b.View(k, ir::ShapeOf({4, 2, 4}), b.tensor(k).nb, 0);
+    const auto value = b.View(v, ir::ShapeOf({4, 2, 4}), b.tensor(v).nb, 0);
+    const auto attention = b.Attention(b.Permute(qview, {0, 2, 1, 3}), b.Permute(key, {0, 2, 1, 3}),
+                                       b.Permute(value, {0, 2, 1, 3}), masks0[owner], sink0,
+                                       {.scale = 0.5F, .window = 128, .sinks = true});
+    out0[owner] = b.Reshape(attention, ir::ShapeOf({8, 1}));
+  }
+  b.SetJoined();
+  b.Output(b.Concat(out0[0], out0[1], 1));
+  // Layer 1: global attention (window = 0) with no sinks.
+  for (std::uint8_t owner = 0; owner != 2; ++owner) {
+    b.SetOwner(owner);
+    const auto cache_format = ir::Dense(Encoding::kF16, ir::ShapeOf({4, 2, 4}));
+    const auto k = b.State(cache_format, {.tensor = 2, .segment = owner});
+    const auto v = b.State(cache_format, {.tensor = 3, .segment = owner});
+    const auto qview = b.View(joined1, ir::ShapeOf({4, 2, 1}), b.tensor(joined1).nb, owner * 32);
+    const auto key = b.View(k, ir::ShapeOf({4, 2, 4}), b.tensor(k).nb, 0);
+    const auto value = b.View(v, ir::ShapeOf({4, 2, 4}), b.tensor(v).nb, 0);
+    const auto attention =
+        b.Attention(b.Permute(qview, {0, 2, 1, 3}), b.Permute(key, {0, 2, 1, 3}),
+                    b.Permute(value, {0, 2, 1, 3}), masks1[owner], {}, {.scale = 0.25F});
+    out1[owner] = b.Reshape(attention, ir::ShapeOf({8, 1}));
+  }
+  b.SetJoined();
+  b.Output(b.Concat(out1[0], out1[1], 1));
+  auto graph = Finish(b);
+  StepShape shape;
+  shape.phase = Phase::kDecode;
+  shape.segments.push_back({.slot = 0, .rows = 1, .outputs = 1});
+  shape.segments.push_back({.slot = 1, .rows = 1, .outputs = 1});
+  const StepPlan planned = PlanOf(graph.Clone(), registry, {}, PlanOptions{.shape = &shape});
+  EXPECT_EQ(std::ranges::count(Patterns(planned), "owner_attention"), 1);
+  std::vector<const ir::Node*> fused_nodes;
+  for (const ir::Node& n : planned.graph.nodes()) {
+    if (n.key == ir::Fused(FusedKind::kOwnerAttention)) {
+      fused_nodes.push_back(&n);
+    }
+  }
+  ASSERT_EQ(fused_nodes.size(), 2U);
+  const auto p0 = fused_nodes[0]->Params<ir::OwnerAttnParams>();
+  const auto p1 = fused_nodes[1]->Params<ir::OwnerAttnParams>();
+  EXPECT_EQ(p0.attn.window, 128U);
+  EXPECT_FLOAT_EQ(p0.attn.scale, 0.5F);
+  EXPECT_TRUE(p0.attn.sinks);
+  EXPECT_EQ(fused_nodes[0]->nsrc, 7U);  // q, mask, 2*k, 2*v, sink
+  EXPECT_EQ(p1.attn.window, 0U);
+  EXPECT_FLOAT_EQ(p1.attn.scale, 0.25F);
+  EXPECT_FALSE(p1.attn.sinks);
+  EXPECT_EQ(fused_nodes[1]->nsrc, 6U);  // q, mask, 2*k, 2*v (no sink)
+}
+
 TEST(PlannerPatternCoverageTest, OwnerAttentionRequiresCompatibleOwnersAndPrivateQueries) {
   const auto registry = Registry({Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {
@@ -8203,6 +8375,10 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"bf16_dense_glu",
        "PlannerPatternTest.Bf16DenseGluRecordsGateAndUpInBf16WhenQualified",
        "PlannerPatternTest.Bf16DenseGluRecordsGateAndUpInBf16WhenQualified"},
+      {"glu_f16_out", "PlannerPatternTest.GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp",
+       "PlannerPatternTest.GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp"},
+      {"f16_trellis_glu", "PlannerPatternTest.GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp",
+       "PlannerPatternTest.GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp"},
       {"bf16_fp8_rows",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},
@@ -8384,8 +8560,10 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraReader",
        "PlannerPatternTest.CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraReader"},
       {"f16_attention_intermediates",
-       "PlannerPatternCoverageTest.F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate",
-       "PlannerPatternCoverageTest.F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate"},
+       "PlannerPatternCoverageTest."
+       "F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate",
+       "PlannerPatternCoverageTest."
+       "F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate"},
       {"gelu_tanh_approx", "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant",
        "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant"},
   };
@@ -8405,7 +8583,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"cancel_qkv_concat",
        "PlannerPatternTest.CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraReader"},
       {"f16_attention_intermediates",
-       "PlannerPatternCoverageTest.F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate"},
+       "PlannerPatternCoverageTest."
+       "F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate"},
       {"gelu_tanh_approx", "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant"},
       {"float_mul_mat_add",
        "PlannerPatternCoverageTest.FloatProductAddPreservesExplicitArithmeticAndShape"},

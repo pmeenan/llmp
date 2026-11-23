@@ -37,6 +37,10 @@ bool AllKvCellsAligned(const FlashAttnOwners& in) {
 // read from its first head, so sinks need whole groups (OwnerCommonGroupedWhole); a partial last
 // group masks its missing heads.
 constexpr int kOwnerGroup = 8;
+bool OwnerGrouped16(const FlashAttnOwners& in) {
+  return OwnerCommonGrouped16Decode(in.q->ne[0], in.v[0]->ne[0], in.q->ne[1], in.q->ne[2],
+                                    in.k[0]->ne[2], in.logit_softcap);
+}
 bool OwnerGrouped(const FlashAttnOwners& in) {
   static_assert(kOwnerGroup == 8);  // OwnerCommonGroupedDecode's ratio
   return OwnerCommonGroupedDecode(in.q->ne[0], in.v[0]->ne[0], in.q->ne[1], in.q->ne[2],
@@ -47,36 +51,36 @@ bool OwnerGrouped4(const FlashAttnOwners& in) {
                                    in.k[0]->ne[2], in.logit_softcap);
 }
 
-template <int D, int Columns, int Group, bool Softcap, bool Bounded = false>
+template <int DKQ, int DV, int Columns, int Group, bool Softcap, bool Bounded = false>
 std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) {
   constexpr int cols = Columns * Group;
   const int cc = ggml_cuda_info().devices[device].cc;
-  const int threads = ggml_cuda_fattn_mma_get_nthreads(D, D, cols, cc);
-  const int batch = ggml_cuda_fattn_mma_get_nbatch_fa(D, D, cols, cc);
-  const int k2 = ggml_cuda_fattn_mma_get_nbatch_K2(D, D, cols, cc);
-  const int v2 = ggml_cuda_fattn_mma_get_nbatch_V2(D, D, cols, cc);
-  const int combine = ggml_cuda_fattn_mma_get_nbatch_combine(D, D, cols, cc);
-  const bool q_in_reg = ggml_cuda_fattn_mma_get_Q_in_reg(D, D, cols, cc);
-  const int stages = ggml_cuda_fattn_mma_get_nstages(D, D, Columns, Group, cc);
+  const int threads = ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, cols, cc);
+  const int batch = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, cols, cc);
+  const int k2 = ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, cols, cc);
+  const int v2 = ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, cols, cc);
+  const int combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, cols, cc);
+  const bool q_in_reg = ggml_cuda_fattn_mma_get_Q_in_reg(DKQ, DV, cols, cc);
+  const int stages = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, Columns, Group, cc);
   const int warp = ggml_cuda_info().devices[device].warp_size;
   if (warp != 32 || threads % warp != 0) return Rejected("owner MMA requires a 32-lane warp");
   const int warps = threads / warp;
-  const bool swizzled = ggml_cuda_fattn_mma_get_swizzled(D, D, cols, cc);
+  const bool swizzled = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, cols, cc);
   const int tile_k = swizzled ? k2 : k2 + 4;
   const int tile_v = swizzled ? v2 : v2 + 4;
   const auto size = [](int value) { return static_cast<std::size_t>(value); };
   const std::size_t kv1 = size(batch) * size(std::max(tile_k, tile_v)) * sizeof(half2);
   const std::size_t kv2 = size(batch) * size(tile_k + tile_v) * sizeof(half2);
-  const std::size_t q = std::size_t(cols) * (D / 2 + 4) * sizeof(half2);
+  const std::size_t q = std::size_t(cols) * (DKQ / 2 + 4) * sizeof(half2);
   const std::size_t mask = size(Columns) * size(batch / 2 + 4) * sizeof(half2);
   // The combine buffer, sized by GGML patch 0022's helper (F32 partials, thin tiles).
   const std::size_t join = llmp_fattn_mma_combine_bytes(
-      warps, std::min(cols, llmp_fattn_thin_f32(D) ? 8 : get_cols_per_warp(cc)), combine, cc);
+      warps, std::min(cols, llmp_fattn_thin_f32(DKQ) ? 8 : get_cols_per_warp(cc)), combine, cc);
   const auto kv = stages <= 1 ? kv1 : kv2;
   plan.shared_bytes = std::max(join, q_in_reg ? std::max(q, kv + mask) : q + kv + mask);
   plan.threads = threads;
   const auto kernel =
-      flash_attn_owner_f16<D, D, Columns, Group, Softcap, false, false, Bounded, true>;
+      flash_attn_owner_f16<DKQ, DV, Columns, Group, Softcap, false, false, Bounded, true>;
   auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      static_cast<int>(plan.shared_bytes));
   if (status == cudaSuccess)
@@ -88,7 +92,7 @@ std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) 
   return {};
 }
 
-template <int D, int Columns, int Group, bool Softcap, bool Bounded = false>
+template <int DKQ, int DV, int Columns, int Group, bool Softcap, bool Bounded = false>
 void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const OwnerCommonPlan& plan) {
   auto stream = ctx.stream();
   ggml_cuda_pool_alloc<int> maximum(ctx.pool());
@@ -102,7 +106,7 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
   const int query_tiles = (query_rows + Columns - 1) / Columns;
   const int cells = static_cast<int>(in.mask->ne[0]);
   const int tiles = query_tiles * gqa_tiles * kvheads * owners;
-  const int batch = ggml_cuda_fattn_mma_get_nbatch_fa(D, D, Columns * Group,
+  const int batch = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, Columns * Group,
                                                       ggml_cuda_info().devices[ctx.device].cc);
   const int kvtiles = (cells + batch - 1) / batch;
   const auto blocks = static_cast<unsigned>(plan.blocks);
@@ -117,7 +121,8 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
                           static_cast<std::int64_t>(in.mask->nb[1] / sizeof(half2)),
                           static_cast<std::int64_t>(in.mask->nb[3] / sizeof(half2)));
   CUDA_CHECK(cudaGetLastError());
-  if (tiles % plan.blocks != 0) metadata.alloc(std::size_t(blocks) * Columns * Group * (2 + D / 2));
+  if (tiles % plan.blocks != 0)
+    metadata.alloc(std::size_t(blocks) * Columns * Group * (2 + DV / 2));
   llmp_fattn_owner::OwnerRootBases<Bounded> bases{};
   for (std::size_t owner = 0; owner < in.owner_count; ++owner) {
     bases.k[owner] = static_cast<const char*>(in.k[owner]->data);
@@ -134,14 +139,15 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
   // Match the original case's constants and dimensions exactly. ne13 is a
   // logical stream count only; no contiguous K/V sequence span is accessed.
   ggml_cuda_kernel_launch(
-      flash_attn_owner_f16<D, D, Columns, Group, Softcap, false, false, Bounded, true>, main_launch,
-      static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
+      flash_attn_owner_f16<DKQ, DV, Columns, Group, Softcap, false, false, Bounded, true>,
+      main_launch, static_cast<const char*>(in.q->data), bases,
+      static_cast<const char*>(in.mask->data),
       in.sinks != nullptr ? static_cast<const char*>(in.sinks->data) : nullptr, maximum.ptr,
       static_cast<float*>(in.output->data), metadata.ptr, in.scale, 0.0f, 1.0f, 1.0f,
-      static_cast<std::uint32_t>(heads), static_cast<float>(in.logit_softcap), D,
+      static_cast<std::uint32_t>(heads), static_cast<float>(in.logit_softcap), DKQ,
       init_fastdiv_values(static_cast<std::uint64_t>(query_rows)), heads, owners,
       static_cast<std::int32_t>(in.q->nb[1]), static_cast<std::int32_t>(in.q->nb[2]),
-      static_cast<std::int32_t>(in.q->nb[3]), D, cells, kvheads, owners,
+      static_cast<std::int32_t>(in.q->nb[3]), DKQ, cells, kvheads, owners,
       static_cast<std::int32_t>(k->nb[1]), static_cast<std::int32_t>(k->nb[2]),
       static_cast<std::int64_t>(k->nb[3]), static_cast<std::int32_t>(v->nb[1]),
       static_cast<std::int32_t>(v->nb[2]), static_cast<std::int64_t>(v->nb[3]),
@@ -151,19 +157,19 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
   CUDA_CHECK(cudaGetLastError());
   if (plan.blocks % tiles == 0 && plan.blocks > tiles) {
     const ggml_cuda_kernel_launch_params fixup(dim3(static_cast<unsigned>(tiles), Columns, Group),
-                                               dim3(D, 1, 1), 0, stream);
+                                               dim3(DV, 1, 1), 0, stream);
     ggml_cuda_kernel_launch(
-        flash_attn_stream_k_fixup_uniform<D, Columns, Group>, fixup,
+        flash_attn_stream_k_fixup_uniform<DV, Columns, Group>, fixup,
         static_cast<float*>(in.output->data), metadata.ptr, query_rows, heads, kvheads, plan.blocks,
         gqa, plan.blocks / tiles,
         init_fastdiv_values(static_cast<std::uint64_t>(query_tiles * gqa_tiles * kvheads)),
         init_fastdiv_values(static_cast<std::uint64_t>(query_tiles * gqa_tiles)),
         init_fastdiv_values(static_cast<std::uint64_t>(query_tiles)));
   } else if (tiles % plan.blocks != 0) {
-    const ggml_cuda_kernel_launch_params fixup(dim3(blocks, Columns, Group), dim3(D, 1, 1), 0,
+    const ggml_cuda_kernel_launch_params fixup(dim3(blocks, Columns, Group), dim3(DV, 1, 1), 0,
                                                stream);
     ggml_cuda_kernel_launch(
-        flash_attn_stream_k_fixup_general<D, Columns, Group>, fixup,
+        flash_attn_stream_k_fixup_general<DV, Columns, Group>, fixup,
         static_cast<float*>(in.output->data), metadata.ptr, query_rows, heads, gqa, kvtiles * tiles,
         init_fastdiv_values(
             static_cast<std::uint64_t>(kvtiles * query_tiles * gqa_tiles * kvheads)),
@@ -178,21 +184,27 @@ template <int D, bool Bounded, class Call>
 std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Call&& call) {
   const auto column = [&]<int Columns>() -> std::expected<void, KernelFailure> {
     if constexpr (D == 128 || D == 256 || D == 512) {
-      if (in.logit_softcap != 0) return call.template operator()<D, Columns, 1, true, Bounded>();
+      if (in.logit_softcap != 0) return call.template operator()<D, D, Columns, 1, true, Bounded>();
     }
-    return call.template operator()<D, Columns, 1, false, Bounded>();
+    return call.template operator()<D, D, Columns, 1, false, Bounded>();
   };
   if constexpr (D == 128 || D == 64 || D == 256) {
-    if (OwnerGrouped(in)) return call.template operator()<D, 1, kOwnerGroup, false, Bounded>();
+    if (OwnerGrouped(in)) return call.template operator()<D, D, 1, kOwnerGroup, false, Bounded>();
   }
   if constexpr (D == 256 || D == 512) {
-    if (OwnerGrouped4(in)) return call.template operator()<D, 2, 4, false, Bounded>();
+    if (OwnerGrouped4(in)) return call.template operator()<D, D, 2, 4, false, Bounded>();
   }
   return in.q->ne[1] <= 8 ? column.template operator()<8>() : column.template operator()<32>();
 }
 
 template <bool Bounded, class Call>
 std::expected<void, KernelFailure> Dispatch(const FlashAttnOwners& in, Call&& call) {
+  if (in.q->ne[0] == 192 && in.v[0]->ne[0] == 128) {
+    if (OwnerGrouped16(in)) return call.template operator()<192, 128, 1, 16, false, Bounded>();
+    if (OwnerGrouped(in)) return call.template operator()<192, 128, 1, 8, false, Bounded>();
+    return in.q->ne[1] <= 8 ? call.template operator()<192, 128, 8, 1, false, Bounded>()
+                            : call.template operator()<192, 128, 32, 1, false, Bounded>();
+  }
   switch (in.q->ne[0]) {
     case 64:
       return DispatchColumns<64, Bounded>(in, call);
@@ -416,7 +428,10 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || !turing_mma_available(device.cc) || device.nsm <= 0)
     return Rejected("owner common MMA requires Turing+ tensor cores");
   OwnerCommonPlan plan;
-  if (OwnerGrouped(in)) {
+  if (OwnerGrouped16(in)) {
+    plan.group = 16;
+    plan.columns = 1;
+  } else if (OwnerGrouped(in)) {
     plan.group = kOwnerGroup;
     plan.columns = 1;
   } else if (OwnerGrouped4(in)) {
@@ -433,22 +448,24 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
     return Rejected("owner common MMA sinks need whole query-head groups");
   const auto dispatch_res =
       in.bounded_roots
-          ? Dispatch<true>(in,
-                           [&]<int D, int Columns, int Group, bool Softcap, bool Bounded>()
-                               -> std::expected<void, KernelFailure> {
-                             return Resources<D, Columns, Group, Softcap, Bounded>(launch.device(),
-                                                                                   plan);
-                           })
-          : Dispatch<false>(in,
-                            [&]<int D, int Columns, int Group, bool Softcap, bool Bounded>()
-                                -> std::expected<void, KernelFailure> {
-                              return Resources<D, Columns, Group, Softcap, Bounded>(launch.device(),
-                                                                                    plan);
-                            });
+          ? Dispatch<true>(
+                in,
+                [&]<int DKQ, int DV, int Columns, int Group, bool Softcap, bool Bounded>()
+                    -> std::expected<void, KernelFailure> {
+                  return Resources<DKQ, DV, Columns, Group, Softcap, Bounded>(launch.device(),
+                                                                              plan);
+                })
+          : Dispatch<false>(
+                in,
+                [&]<int DKQ, int DV, int Columns, int Group, bool Softcap, bool Bounded>()
+                    -> std::expected<void, KernelFailure> {
+                  return Resources<DKQ, DV, Columns, Group, Softcap, Bounded>(launch.device(),
+                                                                              plan);
+                });
   if (!dispatch_res) return std::unexpected(dispatch_res.error());
 
   const auto batch = ggml_cuda_fattn_mma_get_nbatch_fa(static_cast<int>(in.q->ne[0]),
-                                                       static_cast<int>(in.q->ne[0]),
+                                                       static_cast<int>(in.v[0]->ne[0]),
                                                        plan.columns * plan.group, device.cc);
   if (batch <= 0 || in.mask->ne[0] % batch != 0)
     return Rejected("owner common MMA needs complete compiled KV tiles");
@@ -485,7 +502,7 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   if (tiles % blocks != 0) {
     const auto metadata = std::uint64_t(blocks) * static_cast<std::uint64_t>(plan.columns) *
                           static_cast<std::uint64_t>(plan.group) *
-                          static_cast<std::uint64_t>(2 + in.q->ne[0] / 2) * sizeof(float2);
+                          static_cast<std::uint64_t>(2 + in.v[0]->ne[0] / 2) * sizeof(float2);
     if (metadata / sizeof(float2) > INT_MAX)
       return Rejected("owner common MMA exceeds fixup metadata indexing");
     plan.scratch += round(metadata);
@@ -510,19 +527,21 @@ std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& laun
       return;
     }
     if (in.bounded_roots) {
-      (void)Dispatch<true>(in,
-                           [&]<int D, int Columns, int Group, bool Softcap, bool Bounded>()
-                               -> std::expected<void, KernelFailure> {
-                             Queue<D, Columns, Group, Softcap, true>(context, in, *plan);
-                             return {};
-                           });
+      (void)Dispatch<true>(
+          in,
+          [&]<int DKQ, int DV, int Columns, int Group, bool Softcap, bool Bounded>()
+              -> std::expected<void, KernelFailure> {
+            Queue<DKQ, DV, Columns, Group, Softcap, true>(context, in, *plan);
+            return {};
+          });
     } else {
-      (void)Dispatch<false>(in,
-                            [&]<int D, int Columns, int Group, bool Softcap, bool Bounded>()
-                                -> std::expected<void, KernelFailure> {
-                              Queue<D, Columns, Group, Softcap, false>(context, in, *plan);
-                              return {};
-                            });
+      (void)Dispatch<false>(
+          in,
+          [&]<int DKQ, int DV, int Columns, int Group, bool Softcap, bool Bounded>()
+              -> std::expected<void, KernelFailure> {
+            Queue<DKQ, DV, Columns, Group, Softcap, false>(context, in, *plan);
+            return {};
+          });
     }
   });
 }

@@ -2106,6 +2106,23 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
         }
         return Refused("a BF16 GLU other than SwiGLU or GeGLU-tanh");
       }
+      // Recorded in F16: the plan's selected llmp.swiglu_f16 or llmp.geglu_f16 (D-053).
+      if (out.format.encoding == Encoding::kF16) {
+        const auto selected =
+            &graph == &p_ ? Selected(NodeId{static_cast<std::uint32_t>(&n - p_.nodes().data())})
+                          : std::string_view{};
+        if (p.kind == ir::GluKind::kSwiGlu) {
+          if (selected != kSwiGluF16Name)
+            return Refused("an F16 SwiGLU needs its selected llmp.swiglu_f16");
+          return SwiGluF16(c_, s[0], s[1]);
+        }
+        if (p.kind == ir::GluKind::kGeGluTanh) {
+          if (selected != kGeGluF16Name)
+            return Refused("an F16 GeGLU needs its selected llmp.geglu_f16");
+          return GeGluF16(c_, s[0], s[1]);
+        }
+        return Refused("an F16 GLU other than SwiGLU or GeGLU-tanh");
+      }
       switch (p.kind) {
         case ir::GluKind::kGeGluTanh:
           return ggml_geglu_split(c_, s[0], s[1]);

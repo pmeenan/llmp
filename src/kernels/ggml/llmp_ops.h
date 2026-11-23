@@ -174,6 +174,8 @@ enum class LlmpOp : std::uint8_t {
   kNormRopeSections,
   kSwiGluBf16,
   kGeGluBf16,
+  kSwiGluF16,
+  kGeGluF16,
   kAttentionMaskPack,
   kRopeTable,
   kQkAttention,
@@ -1351,6 +1353,21 @@ std::expected<void, KernelFailure> RunSwiGluBf16(LaunchContext& launch, ggml_ten
 ggml_tensor* GeGluBf16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up);
 std::expected<void, KernelFailure> CheckGeGluBf16(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunGeGluBf16(LaunchContext& launch, ggml_tensor* node);
+
+// SwiGLU into F16 (ir Op::kGlu kSwiGlu recorded in F16), as llmp.swiglu_f16:
+// silu(gate) · up of packed `gate` and `up` of one shape and float type (F32
+// or F16), into packed F16 of their shape, disjoint from them.
+ggml_tensor* SwiGluF16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up);
+std::expected<void, KernelFailure> CheckSwiGluF16(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSwiGluF16(LaunchContext& launch, ggml_tensor* node);
+
+// GeGLU (GELU-tanh) into F16 (ir Op::kGlu kGeGluTanh recorded in F16), as
+// llmp.geglu_f16: gelu_tanh(gate) · up of packed `gate` and `up` of one shape
+// and float type (F32 or F16), into packed F16 of their shape, disjoint from
+// them.
+ggml_tensor* GeGluF16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up);
+std::expected<void, KernelFailure> CheckGeGluF16(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGeGluF16(LaunchContext& launch, ggml_tensor* node);
 
 // An attention mask packed once for a step's attentions (ir FusedKind::
 // kAttentionMaskPack), as llmp.image.attention_mask_pack: `mask` F32 [C, R,

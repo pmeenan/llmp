@@ -2444,6 +2444,136 @@ void Bf16DenseGluRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   }
 }
 
+// glu_f16_out (round 2): a split F32 SwiGLU or GeGLU-tanh whose only reader is
+// Convert(F32 -> F16) (typically inserted by round-1 trellis_products before an
+// EXL3 down projection) fuses into a direct F16-output GLU, avoiding the F32
+// intermediate write and read while preserving exact RNE F16 bits.
+std::optional<Match> GluF16OutMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& glu = c.node(anchor);
+  if (glu.key != Prim(Op::kGlu) || c.taken(anchor) || glu.nsrc != 2 || !glu.src[1].valid() ||
+      c.external(glu.out[0]))
+    return std::nullopt;
+  const auto gp = glu.Params<ir::GluParams>();
+  if ((gp.kind != ir::GluKind::kSwiGlu && gp.kind != ir::GluKind::kGeGluTanh) || gp.swapped)
+    return std::nullopt;
+  const ir::TensorDesc& go = c.tensor(glu.out[0]);
+  const ir::TensorDesc& g0 = c.tensor(glu.src[0]);
+  const ir::TensorDesc& g1 = c.tensor(glu.src[1]);
+  if (go.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(go) ||
+      g0.format.encoding != format::Encoding::kF32 ||
+      g1.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(g0) ||
+      !ir::IsContiguous(g1))
+    return std::nullopt;
+  const auto conv_opt = c.OnlyReader(glu.out[0]);
+  if (!conv_opt || !conv_opt->valid() || c.taken(*conv_opt)) return std::nullopt;
+  const NodeId conv_id = *conv_opt;
+  const ir::Node& conv = c.node(conv_id);
+  if (conv.key != Prim(Op::kConvert) || conv.nsrc != 1 || conv.src[0] != glu.out[0])
+    return std::nullopt;
+  const ir::TensorDesc& co = c.tensor(conv.out[0]);
+  if (co.format.encoding != format::Encoding::kF16 || !ir::IsContiguous(co)) return std::nullopt;
+  const std::array<const ir::TensorDesc*, 2> src{&g0, &g1};
+  const std::array<const ir::TensorDesc*, 1> out{&co};
+  if (!HasCandidateNoAllocation(c, glu.key, src, out, glu.params)) return std::nullopt;
+  auto detail = std::make_shared<GluBf16OutDetail>();
+  detail->glu_id = anchor;
+  detail->conv_id = conv_id;
+  Match m;
+  m.nodes = {anchor, conv_id};
+  std::ranges::sort(m.nodes);
+  m.detail = std::move(detail);
+  if (!KeepsOrder(c, m)) return std::nullopt;
+  return m;
+}
+
+// f16_trellis_glu (round 3): when an F16-output split SwiGLU/GeGLU-tanh (from
+// round-2 glu_f16_out) reads F32 dense outputs of decode-shaped EXL3-trellis
+// MatMuls (rows <= 16) that only it reads, record gate and up directly in F16
+// (matching ExLlamaV3's F16 gate/up -> act_mul_kernel_h -> F16 down path).
+std::optional<Match> F16TrellisGluMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& glu = c.node(anchor);
+  if (glu.key != Prim(Op::kGlu) || c.taken(anchor) || glu.nsrc != 2 || !glu.src[1].valid())
+    return std::nullopt;
+  const auto gp = glu.Params<ir::GluParams>();
+  if ((gp.kind != ir::GluKind::kSwiGlu && gp.kind != ir::GluKind::kGeGluTanh) || gp.swapped ||
+      c.tensor(glu.out[0]).format.encoding != format::Encoding::kF16)
+    return std::nullopt;
+  const TensorId gate = glu.src[0];
+  const TensorId up = glu.src[1];
+  if (gate == up || c.external(gate) || c.external(up) || c.OnlyReader(gate) != anchor ||
+      c.OnlyReader(up) != anchor)
+    return std::nullopt;
+  const auto& gd = c.tensor(gate);
+  const auto& ud = c.tensor(up);
+  if (gd.format.encoding != format::Encoding::kF32 ||
+      ud.format.encoding != format::Encoding::kF32 || gd.format.layout != format::Layout::kDense ||
+      ud.format.layout != format::Layout::kDense || !ir::IsContiguous(gd) ||
+      !ir::IsContiguous(ud) || gd.shape().ne != ud.shape().ne)
+    return std::nullopt;
+  const NodeId gate_id = c.graph().producer(gate);
+  const NodeId up_id = c.graph().producer(up);
+  if (!gate_id.valid() || !up_id.valid() || gate_id == up_id || c.taken(gate_id) || c.taken(up_id))
+    return std::nullopt;
+  const auto is_trellis_decode_prod = [&](const ir::Node& n, TensorId out) {
+    if (n.key != Prim(Op::kMatMul) || n.nout != 1 || n.out[0] != out) return false;
+    return c.tensor(n.src[0]).format.encoding == format::Encoding::kExl3Trellis &&
+           c.tensor(n.src[0]).format.layout == format::Layout::kExl3Tiles &&
+           c.tensor(n.src[1]).format.encoding == format::Encoding::kF16 &&
+           c.tensor(n.src[1]).ne(1) <= 16;
+  };
+  const ir::Node& gn = c.node(gate_id);
+  const ir::Node& un = c.node(up_id);
+  if (!is_trellis_decode_prod(gn, gate) || !is_trellis_decode_prod(un, up)) return std::nullopt;
+  const auto as_f16 = [](const ir::TensorDesc& d) {
+    ir::TensorDesc r = d;
+    r.format.encoding = format::Encoding::kF16;
+    r.nb = ir::NaturalStrides(r.format);
+    r.view_of = {};
+    r.view_offset = 0;
+    return r;
+  };
+  const ir::TensorDesc g_f16 = as_f16(gd);
+  const ir::TensorDesc u_f16 = as_f16(ud);
+  const auto prod_ok = [&](const ir::Node& n, const ir::TensorDesc& out_f16) {
+    const std::array<const ir::TensorDesc*, 2> src{&c.tensor(n.src[0]), &c.tensor(n.src[1])};
+    const std::array<const ir::TensorDesc*, 1> out{&out_f16};
+    return HasCandidateNoAllocation(c, n.key, src, out, n.params);
+  };
+  if (!prod_ok(gn, g_f16) || !prod_ok(un, u_f16)) return std::nullopt;
+  const std::array<const ir::TensorDesc*, 2> gsrc{&g_f16, &u_f16};
+  const std::array<const ir::TensorDesc*, 1> gout{&c.tensor(glu.out[0])};
+  if (!HasCandidateNoAllocation(c, glu.key, gsrc, gout, glu.params)) return std::nullopt;
+  auto detail = std::make_shared<Bf16DenseGluDetail>();
+  detail->gate_id = gate_id;
+  detail->up_id = up_id;
+  detail->anchor = anchor;
+  Match m;
+  m.nodes = {gate_id, up_id, anchor};
+  std::ranges::sort(m.nodes);
+  m.numerical_sites = {gate_id, up_id};
+  m.detail = std::move(detail);
+  if (!KeepsOrder(c, m)) return std::nullopt;
+  return m;
+}
+
+void F16TrellisGluRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  const auto& detail = static_cast<const Bf16DenseGluDetail&>(*m.detail);
+  const NodeId id = m.nodes.at(index);
+  const ir::Node& n = c.original().node(id);
+  ContextOf(c, n);
+  const std::array<TensorId, 2> src{c.Map(n.src[0]), c.Map(n.src[1])};
+  if (id == detail.gate_id || id == detail.up_id) {
+    ir::TensorDesc out = c.original().tensor(n.out[0]);
+    out.format.encoding = format::Encoding::kF16;
+    out.nb = ir::NaturalStrides(out.format);
+    const std::array<ir::TensorDesc, 1> req{out};
+    c.Set(n.out[0], c.builder().Emit(n.key, n.params, src, req)[0]);
+  } else {
+    const std::array<ir::TensorDesc, 1> req{c.original().tensor(n.out[0])};
+    c.Set(n.out[0], c.builder().Emit(n.key, n.params, src, req)[0]);
+  }
+}
+
 // bf16_glu_inputs (round 3): when a fused.glu_mul_mat's gate and up are F32
 // dense outputs of products (MatMul or prepared_fp4_product) read only by it,
 // and both producers accept BF16 output while glu_mul_mat accepts BF16 gate
@@ -3299,6 +3429,7 @@ struct OwnerPlan final : MatchDetail {
     std::vector<TensorId> k, v;       // each owner's cache view [D, Hk, C_o]
     std::vector<int> k_tail, v_tail;  // into tails, or -1
     TensorId sinks{};                 // the layer's per-head sinks [H] (F4a), or none
+    ir::AttnParams attn{};  // the layer's attention params (layers may differ in window/sinks)
     std::uint16_t component = 0;
   };
   std::vector<Kind> kinds;
@@ -3314,7 +3445,6 @@ struct OwnerPlan final : MatchDetail {
   std::uint32_t owners = 0;
   std::uint64_t rows = 0;  // each owner's
   std::uint64_t heads = 0;
-  ir::AttnParams attn{};
   // The masks joined one after another (owner_chained_masks), else in
   // pairs (at most four owners).
   bool chained = true;
@@ -3454,7 +3584,7 @@ bool OwnerNodesImplemented(const MatchContext& c, const OwnerPlan& plan, bool bo
           DescOf(format::Encoding::kF32, {layer.vd, plan.heads, plan.rows, active});
       const std::array<const ir::TensorDesc*, 1> outputs = {&out};
       const ir::ParamBytes params = ir::ToBytes(
-          ir::OwnerAttnParams{.attn = plan.attn, .owners = active, .cohort = n, .offset = first});
+          ir::OwnerAttnParams{.attn = layer.attn, .owners = active, .cohort = n, .offset = first});
       if (descriptor_count > sources.size() ||
           !c.view().HasCandidate(ir::Fused(FusedKind::kOwnerAttention),
                                  std::span(sources).first(descriptor_count), outputs, params)) {
@@ -3540,8 +3670,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
       plan->owners = n;
       plan->rows = first->query_rows;
       plan->heads = q.ne(1);
-      plan->attn = attn;
-    } else if (plan->owners != n || plan->heads != q.ne(1) || !same_attn(plan->attn, attn)) {
+    } else if (plan->owners != n || plan->heads != q.ne(1)) {
       return std::nullopt;
     }
     OwnerPlan::Layer layer;
@@ -3552,6 +3681,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
     layer.vd = c.tensor(first->v).ne(0);
     layer.kv_heads = c.tensor(first->k).ne(1);
     layer.sinks = first->sinks;
+    layer.attn = attn;
     std::vector<TensorId> masks;
     std::vector<NodeId> group;
     for (const OwnerAttention& o : owners) {
@@ -3561,7 +3691,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
       if (o.query_rows != plan->rows || k.ne(0) != layer.kd || v.ne(0) != layer.vd ||
           k.ne(1) != layer.kv_heads || v.ne(1) != layer.kv_heads || k.ne(2) != mask.ne(0) ||
           v.ne(2) != mask.ne(0) ||
-          !same_attn(plan->attn, c.node(o.attention).Params<ir::AttnParams>())) {
+          !same_attn(layer.attn, c.node(o.attention).Params<ir::AttnParams>())) {
         return std::nullopt;
       }
       layer.k.push_back(o.k);
@@ -3903,7 +4033,7 @@ void OwnerRewrite(RewriteContext& c, const Match& m, std::size_t index) {
     if (layer.sinks.valid()) sources.at(source_count++) = c.Map(layer.sinks);
     const TensorId attention = b.Fused(
         FusedKind::kOwnerAttention, std::span(sources).first(source_count),
-        ir::OwnerAttnParams{.attn = plan.attn, .owners = active, .cohort = n, .offset = first})[0];
+        ir::OwnerAttnParams{.attn = layer.attn, .owners = active, .cohort = n, .offset = first})[0];
     const TensorId rows =
         b.Reshape(attention, ir::ShapeOf({layer.vd * plan.heads, active * plan.rows}));
     joined = joined.valid() ? b.Concat(joined, rows, 1) : rows;
@@ -4379,6 +4509,21 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &GluBf16OutRewrite,
             .round = 2},
+    Pattern{.name = "glu_f16_out",
+            .result = ir::Primitive(Op::kGlu),
+            .anchors = kGluAnchors,
+            .match = &GluF16OutMatch,
+            .own_checks = true,
+            .rewrite = &GluBf16OutRewrite,
+            .round = 2},
+    Pattern{.name = "f16_trellis_glu",
+            .result = ir::Primitive(Op::kGlu),
+            .anchors = kGluAnchors,
+            .match = &F16TrellisGluMatch,
+            .own_checks = true,
+            .rewrite = &F16TrellisGluRewrite,
+            .numerical_change = NumericalChange::kF16ProductResult,
+            .round = 3},
     Pattern{.name = "bf16_moe_down",
             .result = ir::Fused(FusedKind::kMoeCombine),
             .anchors = kFusedAnchors,

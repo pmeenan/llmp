@@ -121,6 +121,8 @@ constinit std::array kTagSpatialChannelNorm = std::to_array("llmp.image.spatial_
 constinit std::array kTagNormRopeSections = std::to_array("llmp.image.rms_norm_mul_rope_sections");
 constinit std::array kTagSwiGluBf16 = std::to_array("llmp.image.swiglu_bf16");
 constinit std::array kTagGeGluBf16 = std::to_array("llmp.geglu_bf16");
+constinit std::array kTagSwiGluF16 = std::to_array("llmp.swiglu_f16");
+constinit std::array kTagGeGluF16 = std::to_array("llmp.geglu_f16");
 constinit std::array kTagAttentionMaskPack = std::to_array("llmp.image.attention_mask_pack");
 constinit std::array kTagRopeTable = std::to_array("llmp.image.rope_table");
 constinit std::array kTagQkAttention = std::to_array("llmp.image.qk_attention");
@@ -310,6 +312,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagNormRopeSections.data(), LlmpOp::kNormRopeSections},
       {kTagSwiGluBf16.data(), LlmpOp::kSwiGluBf16},
       {kTagGeGluBf16.data(), LlmpOp::kGeGluBf16},
+      {kTagSwiGluF16.data(), LlmpOp::kSwiGluF16},
+      {kTagGeGluF16.data(), LlmpOp::kGeGluF16},
       {kTagDsv4F16Copy.data(), LlmpOp::kDsv4F16Copy},
       {kTagDsv4HcNormF16.data(), LlmpOp::kDsv4HcNormF16},
       {kTagDsv4WeightedReduce.data(), LlmpOp::kDsv4WeightedReduce},
@@ -2288,6 +2292,43 @@ ggml_tensor* GeGluBf16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up
 
 std::expected<void, KernelFailure> CheckGeGluBf16(const ggml_tensor* node) {
   return CheckGluBf16Operands(node, LlmpOp::kGeGluBf16);
+}
+
+namespace {
+std::expected<void, KernelFailure> CheckGluF16Operands(const ggml_tensor* node, LlmpOp op) {
+  if (auto checked = CheckCustom(node, op, 2); !checked) {
+    return checked;
+  }
+  const ggml_tensor* gate = node->src[0];
+  const ggml_tensor* up = node->src[1];
+  if ((gate->type != GGML_TYPE_F32 && gate->type != GGML_TYPE_F16) || up->type != gate->type ||
+      node->type != GGML_TYPE_F16 || !ggml_are_same_shape(gate, up) ||
+      !ggml_are_same_shape(node, gate) || ggml_nelements(node) <= 0 ||
+      std::cmp_greater((ggml_nelements(node) + 511) / 512, kInt32Max) ||
+      !Aligned(gate, ggml_type_size(gate->type)) || !Aligned(up, ggml_type_size(up->type)) ||
+      !Aligned(node, 2)) {
+    return Rejected("F32 or F16 gate and up of one shape into F16 of it");
+  }
+  return CheckDense(node, {gate, up});
+}
+}  // namespace
+
+ggml_tensor* SwiGluF16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up) {
+  return Custom(context, GGML_TYPE_F16, {gate->ne[0], gate->ne[1], gate->ne[2], gate->ne[3]},
+                {gate, up}, kTagSwiGluF16.data());
+}
+
+std::expected<void, KernelFailure> CheckSwiGluF16(const ggml_tensor* node) {
+  return CheckGluF16Operands(node, LlmpOp::kSwiGluF16);
+}
+
+ggml_tensor* GeGluF16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up) {
+  return Custom(context, GGML_TYPE_F16, {gate->ne[0], gate->ne[1], gate->ne[2], gate->ne[3]},
+                {gate, up}, kTagGeGluF16.data());
+}
+
+std::expected<void, KernelFailure> CheckGeGluF16(const ggml_tensor* node) {
+  return CheckGluF16Operands(node, LlmpOp::kGeGluF16);
 }
 
 std::expected<void, KernelFailure> CheckSpatialChannelNorm(const ggml_tensor* node) {

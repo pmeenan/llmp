@@ -60,7 +60,10 @@ inline bool OwnerCommonHeadSupported(std::int64_t kd, std::int64_t vd) {
 
 inline bool OwnerCommonMmaCompiled(std::int64_t kd, std::int64_t vd, std::int64_t cells,
                                    float softcap = 0.0F) {
-  if (kd != vd || cells <= 0 || (cells % 256 != 0)) return false;
+  if (cells <= 0 || (cells % 256 != 0)) return false;
+  if (!std::isfinite(softcap) || softcap < 0.0F) return false;
+  if (kd == 192 && vd == 128) return softcap == 0.0F;
+  if (kd != vd) return false;
   switch (kd) {
     case 64:
     case 80:
@@ -74,9 +77,18 @@ inline bool OwnerCommonMmaCompiled(std::int64_t kd, std::int64_t vd, std::int64_
     default:
       return false;
   }
-  if (!std::isfinite(softcap) || softcap < 0.0F) return false;
   if (softcap != 0.0F && kd != 128 && kd != 256 && kd != 512) return false;
   return true;
+}
+
+// Group-16 decode tile (Columns = 1, Group = 16) for asymmetric DKQ=192,
+// DV=128 at GQA ratios divisible by 16 (e.g., 64 Q / 4 KV).
+inline bool OwnerCommonGrouped16Decode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                       std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
+  if (kd != 192 || vd != 128 || rows != 1 || softcap != 0.0F || kv_heads <= 0 ||
+      q_heads % kv_heads != 0)
+    return false;
+  return (q_heads / kv_heads) % 16 == 0;
 }
 
 // The decode tile of eight query heads of one KV head (one query row, no
@@ -89,9 +101,10 @@ inline bool OwnerCommonMmaCompiled(std::int64_t kd, std::int64_t vd, std::int64_
 // groups (OwnerCommonGroupedWhole).
 inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                      std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
-  if (vd != kd || rows != 1 || softcap != 0.0F || kv_heads <= 0 || q_heads % kv_heads != 0)
-    return false;
+  if (rows != 1 || softcap != 0.0F || kv_heads <= 0 || q_heads % kv_heads != 0) return false;
   const std::int64_t ratio = q_heads / kv_heads;
+  if (kd == 192 && vd == 128) return ratio % 8 == 0 && ratio % 16 != 0;
+  if (vd != kd) return false;
   // Head size 256 at a multiple of 8 (Gemma 4 E2B's 8 over 1) keeps the
   // group-one tile it ran before: not measured grouped (Q35-C5).
   return ((kd == 128 || kd == 64) && ratio % 8 == 0) || (kd == 256 && ratio > 4 && ratio % 8 != 0);
@@ -163,10 +176,12 @@ inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t
   // 4, llmp_attention_precision owners): 1.18x to 1.84x at 2 and 4 owners up
   // to 4,096 cells, 1.02x/1.09x at 8,192, 0.86x with one owner at 8,192
   // among short ones; measured to 4 owners.
-  const bool head = kd == 128 || (kd == 256 && cohort <= kOwnerScaledMaxCohortD256);
+  const bool head =
+      kd == 128 || ((kd == 256 || (kd == 192 && vd == 128)) && cohort <= kOwnerScaledMaxCohortD256);
   return mma_compiled && head && cells > 0 && cells <= kOwnerScaledMaxCells && cohort >= 2 &&
          cohort <= kOwnerScaledMaxCohort &&
-         OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap);
+         (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap) ||
+          OwnerCommonGrouped16Decode(kd, vd, rows, q_heads, kv_heads, softcap));
 }
 
 std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape& shape);

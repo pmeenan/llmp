@@ -865,7 +865,8 @@ LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention
 LLMP_GGML_RECIPE(
     "ggml.flash_attn_ext.mma_common", llmp::ir::Primitive(llmp::ir::Op::kAttention),
     "upstream group-one MMA at D64/72/80/96/112/128/192, F16 KV, mask or none, arbitrary GQA; "
-    "D256 at one query head a KV head (query tiles 32/64); query tiles8/32 (D128 retains8/16/32/64), "
+    "D256 at one query head a KV head (query tiles 32/64); query tiles8/32 (D128 "
+    "retains8/16/32/64), "
     "original stream-k fixup",
     1, ([](ConstNodes n) { return CheckFlashAttnMmaCommon(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return FlashAttnMmaCommon(launch, n[0]); }))
@@ -1059,6 +1060,18 @@ LLMP_GGML_RECIPE(kGeGluBf16Name, llmp::ir::Primitive(llmp::ir::Op::kGlu),
                  "eight values a thread where aligned",
                  1, ([](ConstNodes n) { return CheckGeGluBf16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGeGluBf16(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kSwiGluF16Name, llmp::ir::Primitive(llmp::ir::Op::kGlu),
+                 "SwiGluToF16Kernel: silu(gate) * up of F32 or F16 operands into F16, eight "
+                 "values a thread where aligned",
+                 1, ([](ConstNodes n) { return CheckSwiGluF16(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSwiGluF16(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kGeGluF16Name, llmp::ir::Primitive(llmp::ir::Op::kGlu),
+                 "GeGluToF16Kernel: gelu_tanh(gate) * up of F32 or F16 operands into F16, eight "
+                 "values a thread where aligned",
+                 1, ([](ConstNodes n) { return CheckGeGluF16(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGeGluF16(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gated_delta_net.columns", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
                  "GdnColumnsKernel<4>: gated_delta_net_cuda<128>'s per-column arithmetic, four "

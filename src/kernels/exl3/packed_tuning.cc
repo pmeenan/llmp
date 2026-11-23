@@ -185,7 +185,7 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   if (capacity.arch == 121) {
     constexpr int kMinColumnTiles = 16;
     constexpr int kWideTieColumnTiles = 24;
-    const bool wider_on_tie = !half_bit && (bits == 2 || bits == 3);  // the screened rates
+    const bool wider_on_tie = !half_bit && bits >= 2 && bits <= 4;  // the screened rates
     const auto better = [&](int a, int b) {  // is shape a preferred to shape b
       if (b == 0) return true;
       const auto ia = static_cast<std::size_t>(a);
@@ -265,7 +265,7 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
 bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan) {
   if (arch != 121) return false;
   if (plan.config == 0) return plan.blocks < n / GemvColumns(0);
-  return bits == 2 && k >= 5120;
+  return (bits == 2 && k >= 5120) || (bits == 4 && k >= 4096 && n >= 12288);
 }
 
 std::expected<GemmPlan, std::string> FrozenGemmPlan(format::Codebook codebook, FrozenCache cache,

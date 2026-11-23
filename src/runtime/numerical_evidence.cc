@@ -25,6 +25,13 @@ constexpr std::array kPrepared{Encoding::kNvfp4, Encoding::kMxfp8};
 constexpr std::array kNvfp4{Encoding::kNvfp4};
 constexpr std::array kAffine{Encoding::kAffine};
 constexpr std::array kFp8Scaled{Encoding::kFp8Scaled};
+// Track 2 trellis decode: decode-shaped trellis gate/up product results
+// narrowed from F32 to F16 before F16-output GLU on sm_121
+// (docs/experiments/m35-perf-audit/track2-exl3-decode.md).
+constexpr std::string_view kTrack2TrellisReport =
+    "docs/experiments/m35-perf-audit/track2-exl3-decode.md";
+constexpr std::string_view kTrack2TrellisDigest =
+    "6e61aad4081b17684e76d14e76a4428c27860625540222ba4d66c0cc05cb1025";
 // Q35-MLX-PF3: BF16 expert down outputs into MoeCombineKernel on sm_121
 // (docs/experiments/m35-q35mlx3/README.md).
 constexpr std::string_view kQ35Mlx3Report = "docs/experiments/m35-q35mlx3/README.md";
@@ -444,6 +451,18 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kAffine,
                                .scope = kBf16VectorInputScope,
+                               .rows_per_owner = 16,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kF16ProductResult,
+                               .semantic = "product.f16_result",
+                               .report = kTrack2TrellisReport,
+                               .digest = kTrack2TrellisDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = components::numerics::kTrellisEncoding,
+                               .scope = kGluBf16Scope,
                                .rows_per_owner = 16,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,

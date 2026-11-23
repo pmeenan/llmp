@@ -231,10 +231,11 @@ TEST(Exl3ValidateTest, DefaultPlanTakesTheLargestTileWithSixteenColumnTiles) {
     EXPECT_TRUE(p.has_value()) << k << " " << n;
     return p ? p->shape : 0;
   };
-  EXPECT_EQ(shape(6656, 4096), 3);   // 16x32x256 (16 columns) over 16x16x512 (8)
-  EXPECT_EQ(shape(6656, 19968), 3);  // equal area at 4 bpw: more columns
+  EXPECT_EQ(shape(6656, 4096), 3);                // 16x32x256 (16 columns) over 16x16x512 (8)
+  EXPECT_EQ(shape(6656, 19968), 4);               // 4 bpw wide tie (n >= 12,288): 16x16x512
+  EXPECT_EQ(shape(6656, 19968, false, 1, 5), 3);  // 5 bpw keeps more columns
   EXPECT_EQ(shape(19968, 6656), 3);
-  // At 2-3 bpw the wider tile on the tie (X3K2), where it keeps 24 column tiles.
+  // At 2-4 bpw the wider tile on the tie, where it keeps 24 column tiles.
   EXPECT_EQ(shape(6656, 19968, false, 1, 3), 4);
   EXPECT_EQ(shape(5120, 12288, false, 1, 2), 4);  // 24 column tiles of 512
   EXPECT_EQ(shape(5120, 12288, false, 16, 2), 4);
@@ -279,6 +280,8 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 5120, 17408, wide));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 4096, 17408, wide));  // below the screened k
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 151936, wide));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 4096, 12288, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 4096, 8192, wide));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 3, 5120, 17408, wide));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 2, 17408, 5120, narrow_waves));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(120, 2, 5120, 17408, wide));

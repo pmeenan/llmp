@@ -35,6 +35,8 @@ std::string_view NumericalChangeName(NumericalChange change) {
       return "gelu_tanh_approx";
     case NumericalChange::kBf16VectorProductInput:
       return "bf16_vector_product_input";
+    case NumericalChange::kF16ProductResult:
+      return "f16_product_result";
   }
   return {};
 }

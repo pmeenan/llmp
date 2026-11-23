@@ -238,6 +238,12 @@ constexpr std::array<Rule, 3> kSwiGluBf16Rules = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 1, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kBf16, .layouts = kDense}}};
+constexpr std::array<format::Encoding, 2> kF32OrF16Glu = {format::Encoding::kF32,
+                                                          format::Encoding::kF16};
+constexpr std::array<Rule, 3> kSwiGluF16Rules = {
+    {{.operand = 0, .encodings = kF32OrF16Glu, .layouts = kDense},
+     {.operand = 1, .encodings = kF32OrF16Glu, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array<Rule, 1> kFloatTable = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kRope = {{{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -5857,6 +5863,12 @@ const std::array kEntries = {
     Entry{kGeGluBf16Name, Cap(P(Op::kGlu), kSwiGluBf16Rules, &AcceptsGeGluBf16, true),
           "; selectable for the build's SASS architectures: a split GeGLU (GELU-tanh) of F32 or "
           "BF16 operands of one shape into BF16"},
+    Entry{kSwiGluF16Name, Cap(P(Op::kGlu), kSwiGluF16Rules, &AcceptsSwiGluBf16, true),
+          "; selectable for the build's SASS architectures: a split SwiGLU of F32 or F16 "
+          "operands of one shape into F16"},
+    Entry{kGeGluF16Name, Cap(P(Op::kGlu), kSwiGluF16Rules, &AcceptsGeGluBf16, true),
+          "; selectable for the build's SASS architectures: a split GeGLU (GELU-tanh) of F32 or "
+          "F16 operands of one shape into F16"},
     Entry{"ggml.swiglu", Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGlu, true),
           "; selectable for the build's SASS architectures: split SwiGLU, not swapped"},
     Entry{"ggml.swiglu_clamp", Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGluClamp, true),
