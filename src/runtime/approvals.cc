@@ -31,6 +31,7 @@
 #include "spec/mapping.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/frontier.h"
+#include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/stored.h"
@@ -1629,6 +1630,93 @@ constexpr std::uint32_t kGlm47FlashQuantOwners = 4;
 constexpr std::uint32_t kMimoV26FlashRlTrellisContext = 8192;
 constexpr std::uint32_t kMimoV26FlashRlTrellisOwners = 4;
 
+// Nemotron 3 Super 120B-A12B NVFP4 (F11-Nemotron + F11-NEMOTRON-SPEED + APPR-F11-NEMOTRON,
+// docs/experiments/m35-f11-nemotron/README.md):
+// nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f5493e25d631c9f12b5d55c674229923d02.
+constexpr std::array kNemotron3SuperNvfp4Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "575fb74f54ed264df9047d0ecce3c98938aae953fb4f50356675706264cbb68a", 10771ULL},
+    SourceReceipt{"config.json",
+                  "14a1ad3ab6ec49e09e9c30f8686c8e3ca5b5338ee0eb0c79dff4f285fc29778d", 7411248ULL},
+    SourceReceipt{"generation_config.json",
+                  "27d520b2df55efe6b978d06fbfe8213ae93288d063d462f40b4ed94637c019bf", 210ULL},
+    SourceReceipt{"hf_quant_config.json",
+                  "dbabb3970ad65a6cca51488db15d66d976c2486ff5448c4aee906389a02df316",
+                  6146797ULL},
+    SourceReceipt{"model-00001-of-00017.safetensors",
+                  "3d31c241fb777f44342ac3c298147bb82ddcaa64214c555494d8fab397218d0e",
+                  5000122600ULL},
+    SourceReceipt{"model-00002-of-00017.safetensors",
+                  "78d4a5ad26841e04ea92ae3d6b6b29ab9069b4ea27155b93213a5bfbeef85081",
+                  4977660672ULL},
+    SourceReceipt{"model-00003-of-00017.safetensors",
+                  "ecb72debb5d274b4beb74fb993a44e4f8ac27d640ecadaf656ed7de178942429",
+                  5001219144ULL},
+    SourceReceipt{"model-00004-of-00017.safetensors",
+                  "a7d1c68e827296ee4bfc0ca4fe2c6a545c48b7a7f5148d9ebf4872c6fb123106",
+                  5000841128ULL},
+    SourceReceipt{"model-00005-of-00017.safetensors",
+                  "1d432c9c783453c6efa69d01228023b407be77e7bfea2909b2023c03df07df6a",
+                  5000389560ULL},
+    SourceReceipt{"model-00006-of-00017.safetensors",
+                  "037ea60b87cb2b8ce12beb7164c5382f4d97723c24cdbacc9fc188ae5a28f47b",
+                  4995800552ULL},
+    SourceReceipt{"model-00007-of-00017.safetensors",
+                  "3c0527dac96fd91874427f04e92c1df43585503608a487a4c8ffcf9d5f925bd4",
+                  5000688960ULL},
+    SourceReceipt{"model-00008-of-00017.safetensors",
+                  "ef6e73f64c3d7242a50230a288811eaa56aa2d9c6da9040b90361e6b9245bc26",
+                  5000478392ULL},
+    SourceReceipt{"model-00009-of-00017.safetensors",
+                  "b4f598068350b93d42c486e537239dabc4661545ea2d39c8f0bb7ca23223c4f5",
+                  5000199288ULL},
+    SourceReceipt{"model-00010-of-00017.safetensors",
+                  "bf8bf1f4e2e01591c3d91f4b51f4f00252e14715132278177cab6ecc76511884",
+                  4997005048ULL},
+    SourceReceipt{"model-00011-of-00017.safetensors",
+                  "ac436f2e1af8185dc3b093e1527f3297b93fd639ab84ad208376bd82d5e94e94",
+                  5000780360ULL},
+    SourceReceipt{"model-00012-of-00017.safetensors",
+                  "7814c9ae0dc394beb4709ebf0c7e976214e2770b322fa2422bc467446dd97023",
+                  5000527232ULL},
+    SourceReceipt{"model-00013-of-00017.safetensors",
+                  "b13aa79c0879539c4a514489497bccd21e23ec597d8112ba91808767fcbd4d92",
+                  5001126000ULL},
+    SourceReceipt{"model-00014-of-00017.safetensors",
+                  "1d8781b2643ca6566e7bdae77c275b62785de3502c5337b8cb53558df2477eed",
+                  5000330504ULL},
+    SourceReceipt{"model-00015-of-00017.safetensors",
+                  "5f6c3c0f842055418b0420dbeeba6b737d892d9d849725d956603a714f44745e",
+                  4996320352ULL},
+    SourceReceipt{"model-00016-of-00017.safetensors",
+                  "a5f795056a1ac69546ce8f5bccdcab3b6cb7142426024a81f23c15d3d45aa51e",
+                  4998674800ULL},
+    SourceReceipt{"model-00017-of-00017.safetensors",
+                  "218355cf69f1f9d3efa1b5c8b5f531e28e1aa50a3d869ee768ba9835d936e182",
+                  345784264ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "e0ca77ceed3a9511db61dc0ae6dbed2f71e6f6ee9f345fe3352f5cfe50cd094f",
+                  16634043ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "e9435fefd6d838fd9fcbbc44b97a8e3ff322be7f6dfb7e4fd2468586574bb52b", 563ULL},
+    SourceReceipt{"tokenizer.json",
+                  "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+                  17077484ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "10f93eabcb9b1602fbb991d6308e787ce1df28ee9cd7a1c6d1e8c3f338b957bc", 177209ULL},
+};
+constexpr std::array<std::string_view, 1> kNemotronHFolds{"ssm.a_neg_exp"};
+constexpr std::array kNemotronHFoldTensors{
+    ApprovedTransform{"ssm.a_neg_exp", 40,
+                      "ee258301b82d7481c801ee4321b64b6cd51093e1b09daff8cbda2665848be418"},
+};
+constexpr std::array kNemotronHRelayouts{
+    ApprovedTransform{"split", 163,
+                      "c9988e775f4c75ad63320e35995369c7a530390500db7c00f346a846d5ca2121"},
+};
+constexpr std::uint32_t kNemotron3SuperNvfp4Context = 8192;
+constexpr std::uint32_t kNemotron3SuperNvfp4Owners = 4;
+
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
 constexpr std::array kApprovals{
@@ -2321,6 +2409,27 @@ constexpr std::array kApprovals{
              .max_context = kMimoV26FlashRlTrellisContext,
              .max_slots = kMimoV26FlashRlTrellisOwners,
              .mapping = &spec::mappings::Mimo2Mapping},
+    // Nemotron 3 Super 120B-A12B NVFP4 (F11-Nemotron + F11-NEMOTRON-SPEED + APPR-F11-NEMOTRON,
+    // docs/experiments/m35-f11-nemotron/README.md): quality against vLLM v0.33.0
+    // (b512/b1024/b2048) passes short 3/3 and depth 2/3 (b512 PPL -1.4027% lower/better than
+    // vLLM; mean |dNLL| and hard mismatches strictly below vLLM self-spread on all 6/6 pairs),
+    // 4-slot contamination clean (greedy_ok: true C1/C2/C4), and every D-085 speed cell passes
+    // (8K prefill 1.011x, 8K decode 1.038x, 1K C1/C2/C4 decode 1.052x/0.969x/0.934x, wall
+    // 1.038x/0.952x/0.949x, peak 75.26 GiB vs 108.60 GiB); envelope C4 at 8,192 context.
+    Approval{.name = "nemotron-3-super-120b-a12b-nvfp4",
+             .label = "Nemotron 3 Super 120B NVFP4",
+             .architecture = "nemotron_h",
+             .container = "safetensors",
+             .folds = kNemotronHFolds,
+             .sources = kNemotron3SuperNvfp4Sources,
+             .fold_tensors = kNemotronHFoldTensors,
+             .relayouts = kNemotronHRelayouts,
+             .tensors = 904,
+             .inventory = "c9a64dcbd4cef5ac755b3e0c1e2521053778e9fbaedc8e331583f900cee60e37",
+             .spec = "cb2096a5923b4116df7f87ed2a19492dd1b3e4296f04ef2e7bd7b1465813117a",
+             .max_context = kNemotron3SuperNvfp4Context,
+             .max_slots = kNemotron3SuperNvfp4Owners,
+             .mapping = &spec::mappings::NemotronHMapping},
     // gpt-oss-20b MXFP4 (GO-20B, docs/experiments/m35-go20b/README.md): quality
     // against llama.cpp v0.6.0 (d8123504) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds;

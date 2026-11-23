@@ -183,7 +183,7 @@ plan routes to the owner although rule 3 would not.
 | F6 | Kimi-Linear-48B-A3B Q8_0 (KDA + MLA NoPE) | L | F, X | mapping exists (Spike 44); KDA kernel; archived | no | frontier |
 | F7 (F7a f731dcb7, F7b 8480340f, F7c 987ef692, F7d c7db71b5 landed; F7e open) | Llama 4 Scout GGUF UD-Q4_K_XL (+NVFP4): chunked attention, top-1 sigmoid routing | L | F, X | archived both | no | frontier |
 | F8 (GGUF + EXL3 2.03/3.03/4.03 done; APPR-MISTRAL4-EXL3) | Mistral Small 4 119B GGUF/EXL3 + EAGLE on MLA | L | F, X | EXL3 2.03/3.03/4.03 approved (Q-gates + 0.979x–1.069x D-085 speed vs ExLlamaV3 v1.6.6 PASS); EAGLE after EAGLE3-f/P2c | no | frontier |
-| F11 | Llama 3.3 70B AWQ (+GPTQ after F11b) vs vLLM; Nemotron 3 Super 120B NVFP4 vs vLLM (Mamba2 SSD from C3) | L (2×M-L) | F, X | F11b for GPTQ; vLLM reference containers | no | frontier |
+| F11 (done; `APPR-F11-NEMOTRON`) | Llama 3.3 70B AWQ (+GPTQ/ct, F11-4) vs vLLM; Nemotron 3 Super 120B NVFP4 vs vLLM (`nemotron-3-super-120b-a12b-nvfp4`, `ba2b9951…`, Q-gate + 8/8 D-085 speed cells PASS) | L (2×M-L) | F, X | F11b for GPTQ; vLLM reference containers | no | frontier |
 | F12 | MLX affine: serve-qualify Qwen3.8 Flash Next MLX (and 27B MLX) against TensorFold, same format | M | F, X | TensorFold pin stays until exit re-pin | no | worker runs, frontier |
 | F13 | Nemotron 3.5 Super VL NVFP4 (+P2e LiLiCorr) | L | F, X | after F11's Nemotron and P3b tower work | no | frontier |
 | F14 | Qwen3.8 Flash Next FP4-Local (CSF importer done) | M | F, X | Qwen3.8 baselines (spark-b) | no | frontier |
@@ -234,7 +234,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | Gemma 4 E2B/E4B rest, Gemma 2/3 full weights | w4a16-ct gate vs vLLM; E2B others; Gemma 2/3 27B BF16 approved (`06a4ca76…`, `208ef050…`, `APPR-F9d-GEMMA27B`) | F16e-rest, F9d (done) | none | F11-2b |
 | Gemma/Qwen drafters, MTP (Ornith, Muse, Gemma 4, Qwen3.8-27B Q8_0/BF16) | not imported or short gate only | P2a-d, P2d | SpeedPolicy-1 (policy) | SPEC |
 | Bonsai Q1_0, Ternary; Bonsai-2 Hadamard | no real-weight comparison; Hadamard refused | F9b, F9c | none | PrismML container (Phi-3.5 and Command-R 7B Q8_0 served: F9a) |
-| Nemotron 3 Super NVFP4, 3.5 Lightning; Bolt-74B; Super-VL | import only; Bolt no item before INV | F11, NB (new), F13 | none | vLLM containers |
+| Nemotron 3 Super NVFP4 (done; `APPR-F11-NEMOTRON`), 3.5 Lightning; Bolt-74B; Super-VL | 3 Super approved (`ba2b9951…`); Lightning/Super-VL import only; Bolt no item before INV | F11 (done for 3 Super), NB (new), F13 | none | vLLM containers |
 | Llama 3.3 70B AWQ, GPTQ, ct, NVFP4 | C4 0.87-0.91 of vLLM (AWQ 20.62 vs 22.70 = 0.908; GPTQ 19.93 = 0.883); Appr. | F11 | none | C4 step GPU span |
 | Llama 3.3 FP8-dynamic, Llama 3.1 70B | no gate; 3.1 not archived | FAM-OPT (new) | none | download |
 | GLM-4.7-Flash MXFP4_MOE, Q4_K_M; q8_0 KV | quants unmeasured; q8_0 KV refused at planning | GLM/F5, KVQ4 | KVQ4 (Q4_0 only) | MLA latent q8_0 |
