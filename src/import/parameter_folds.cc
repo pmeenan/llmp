@@ -35,6 +35,11 @@ bool FlagSet(const spec::ComponentRef& ref, std::string_view flag) {
   return p != nullptr && std::holds_alternative<bool>(p->value) && std::get<bool>(p->value);
 }
 
+bool FlagExplicitlyFalse(const spec::ComponentRef& ref, std::string_view flag) {
+  const spec::Param* p = ref.Find(flag);
+  return p != nullptr && std::holds_alternative<bool>(p->value) && !std::get<bool>(p->value);
+}
+
 // A folded tensor's F32 bytes at most: a per-channel vector, never a bulk
 // weight (the header's "bulk weights never widen").
 constexpr std::uint64_t kMaxFoldedBytes = std::uint64_t{1} << 20U;
@@ -205,10 +210,12 @@ std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
                            (allowed.empty() || std::ranges::contains(allowed, derived.fold));
       bound.emplace_back(w.tensor, derives ? derived.fold : std::string_view{});
       if (!derived.fold.empty() && !derives) {
-        // A role that could derive the fold but whose flag is off (a model whose block norms
-        // are zero-centered and whose final norm is not): the stage's fold would clear every
-        // governing flag at once, so the fold is not applied and the flags stay run-time.
-        folds[derived.fold].whole = false;
+        // A role that could derive the fold may stay unfolded when its component
+        // explicitly opts out with flag == false (e.g. Muse Glimmer's final norm);
+        // once the stage carries the fold, components::FoldTensors treats an
+        // absent flag as folded (cleared by unless_fold), so an omitted flag
+        // keeps the fold unapplied.
+        if (!FlagExplicitlyFalse(ref, derived.flag)) folds[derived.fold].whole = false;
       }
       if (!derives) continue;
       if (!ScalarOf(derived.fold)) return Bad("a derived role's fold has no importer transform");

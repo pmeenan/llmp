@@ -126,11 +126,26 @@ TEST(ImportParameterFoldsTest, AFoldCoversAllItsTensorsOrNone) {
     EXPECT_TRUE(applied->empty());
     EXPECT_FALSE(c.outputs[0].fold);
   }
-  {  // a role that could derive the fold but whose flag is off (Muse Glimmer's final norm):
-     // the fold would clear every flag of the stage at once, so no norm fold at all
+  {  // a role that could derive the fold and explicitly opts out with flag == false
+     // (Muse Glimmer's final norm): only the flagged norm folds; the opted-out norm stays raw
     auto c = Make(false, true);
     for (auto& p : c.stage.heads.final_norm->params)
       if (p.name == "norm_zero_centered") p.value = false;
+    auto applied = FoldDerivedParameters(c.stage, c.outputs);
+    ASSERT_TRUE(applied) << applied.error().ToString();
+    ASSERT_EQ(applied->size(), 1U);
+    EXPECT_EQ(applied->front().fold, "norm.plus_one");
+    EXPECT_EQ(applied->front().outputs, (std::vector<std::uint32_t>{2}));
+    EXPECT_EQ(c.outputs[2].fold, ScalarFold::kNormPlusOne);
+    EXPECT_EQ(c.outputs[2].format.encoding, Encoding::kF32);
+    EXPECT_FALSE(c.outputs[3].fold);
+    EXPECT_EQ(c.outputs[3].format.encoding, Encoding::kBF16);
+  }
+  {  // a role that could derive the fold but omits the flag (neither true nor false):
+     // once the stage carries the fold, FoldTensors treats an absent flag as folded, so
+     // an unflagged role must opt out explicitly; omitting it leaves the fold unapplied
+    auto c = Make(false, true);
+    c.stage.heads.final_norm->params.clear();
     auto applied = FoldDerivedParameters(c.stage, c.outputs);
     ASSERT_TRUE(applied);
     EXPECT_TRUE(applied->empty());

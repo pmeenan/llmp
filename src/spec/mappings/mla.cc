@@ -164,7 +164,6 @@ constexpr std::array kKimiLinearParams = {
     Int("kda_attn", "f_rank", 128, "k"),
     FromTensorDim("kda_attn", "g_rank", "blk.{layer}.ssm_g_a.weight", 0, "k"),
     Int("kda_attn", "g_rank", 128, "k"),
-    Flag("kda_attn", "a_log", false, "k"),
     // mla_attn
     Name("mla_attn", "placement", "pre", "m"),
     FromKey("mla_attn", "eps", "attention.layer_norm_rms_epsilon", kReal, Transform::kNone, "m"),

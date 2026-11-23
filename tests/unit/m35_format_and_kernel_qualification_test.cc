@@ -2955,6 +2955,105 @@ TEST(M35SyntheticFp64ConsistencyTest,
     if (std::abs(gguf_res.logits[i] - hf_res.logits[i]) > 1e-6f) differs = true;
   }
   EXPECT_TRUE(differs) << "Normal vs NEOX RoPE should produce distinct attention scores";
+
+  // Verify NormFold: with norm.plus_one applied at import, Muse folds only the 4 block norms
+  // (excluding final_norm, which explicitly opts out with norm_zero_centered = false), validates
+  // the selective fold receipt, eliminates all per-step 1 + w Scale nodes, and preserves logits.
+  const auto count_plus_one_nodes = [](const ir::Graph& g) {
+    std::size_t n = 0;
+    for (const ir::Node& node : g.nodes()) {
+      if (node.key == ir::Primitive(ir::Op::kScale)) {
+        const auto p = node.Params<ir::ScaleParams>();
+        if (p.scale == 1.0F && p.bias == 1.0F) ++n;
+      }
+    }
+    return n;
+  };
+  const auto* muse_mapping = spec::FindMapping("muse-glimmer", "safetensors");
+  ASSERT_NE(muse_mapping, nullptr);
+  // Unfolded Muse graph still emits 4 per-step 1 + w nodes (block norms only).
+  {
+    auto unfolded_layout = cp::StageLayout(hf_res.model, 0, hf_res.model.stages[0].context, 16);
+    ASSERT_TRUE(unfolded_layout) << unfolded_layout.error();
+    const cp::Bindings bindings{.tensors = hf_tensors, .state = &*unfolded_layout};
+    auto unfolded_step = cp::BuildStep(hf_res.model, 0, shape, bindings);
+    ASSERT_TRUE(unfolded_step) << unfolded_step.error();
+    EXPECT_EQ(count_plus_one_nodes(unfolded_step->graph), 4U);
+  }
+  // Folded Muse graph drops all per-step 1 + w nodes and matches unfolded logits.
+  {
+    spec::Source folded_src{
+        .architecture = "muse-glimmer",
+        .container = "safetensors",
+        .tensors = hf_tensors,
+        .folds = {"norm.plus_one"},
+    };
+    auto folded_model = spec::Synthesize(*muse_mapping, folded_src, hf_values);
+    ASSERT_TRUE(folded_model) << folded_model.error();
+    ASSERT_TRUE(cp::ValidateSpec(*folded_model, hf_tensors));
+    EXPECT_EQ(folded_model->stages[0].folds, std::vector<std::string>{"norm.plus_one"});
+    EXPECT_EQ(folded_model->stages[0].layers[0].components[0].Find("norm_zero_centered"), nullptr);
+    EXPECT_EQ(folded_model->stages[0].layers[0].components[1].Find("norm_zero_centered"), nullptr);
+    ASSERT_NE(folded_model->stages[0].heads.final_norm->Find("norm_zero_centered"), nullptr);
+    EXPECT_FALSE(std::get<bool>(
+        folded_model->stages[0].heads.final_norm->Find("norm_zero_centered")->value));
+
+    auto fold_names = cp::FoldTensors(*folded_model, 0, "norm.plus_one");
+    ASSERT_TRUE(fold_names) << fold_names.error();
+    EXPECT_EQ(*fold_names, (std::vector<std::string>{
+                               "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight",
+                               "blk.0.post_attention_norm.weight", "blk.0.post_ffw_norm.weight"}));
+    folded_src.preprocessing = {
+        spec::FoldReceipt{.name = "norm.plus_one", .tensors = *fold_names, .source = false}};
+    EXPECT_TRUE(cp::ValidateFoldReceipts(*folded_model, 0, folded_src));
+
+    // Tampered receipt including the opted-out final norm is rejected.
+    auto bad_src = folded_src;
+    bad_src.preprocessing[0].tensors.push_back("output_norm.weight");
+    std::ranges::sort(bad_src.preprocessing[0].tensors);
+    EXPECT_FALSE(cp::ValidateFoldReceipts(*folded_model, 0, bad_src));
+
+    auto folded_layout = cp::StageLayout(*folded_model, 0, folded_model->stages[0].context, 16);
+    ASSERT_TRUE(folded_layout) << folded_layout.error();
+    const cp::Bindings bindings{.tensors = hf_tensors, .state = &*folded_layout};
+    auto folded_step = cp::BuildStep(*folded_model, 0, shape, bindings);
+    ASSERT_TRUE(folded_step) << folded_step.error();
+    EXPECT_EQ(count_plus_one_nodes(folded_step->graph), 0U);
+
+    // Pre-fold 1 + w into the 4 block norms only; output_norm.weight stays untouched.
+    auto folded_raw = gguf_raw;
+    for (const std::string& name : *fold_names) {
+      std::vector<float> vals = w_map.at(name);
+      for (float& v : vals) v += 1.0F;
+      std::vector<std::byte> bytes(vals.size() * sizeof(float));
+      std::memcpy(bytes.data(), vals.data(), bytes.size());
+      folded_raw[name] = std::move(bytes);
+    }
+    auto exec = ref::Executor::Create(folded_step->graph);
+    ASSERT_TRUE(exec) << exec.error().detail;
+    for (const cp::StepWeight& sw : folded_step->weights) {
+      ASSERT_EQ(sw.parts.size(), 1U);
+      const auto& bytes = folded_raw.at(sw.parts[0].first);
+      const ref::PartView pv{.role = PartRole::kData, .bytes = bytes};
+      ASSERT_TRUE(exec->Bind(sw.tensor, std::span(&pv, 1)));
+    }
+    for (const cp::StepState& st : folded_step->state) {
+      std::vector<float> zero(ir::Elements(folded_step->graph.tensor(st.tensor).shape()), 0.0F);
+      ASSERT_TRUE(exec->BindValues(st.tensor, zero));
+    }
+    for (const cp::StepInput& input : folded_step->inputs) {
+      auto vals = cp::InputValues(input, shape, toks);
+      ASSERT_TRUE(vals) << vals.error();
+      ASSERT_TRUE(exec->BindInts(input.tensor, *vals));
+    }
+    ASSERT_TRUE(exec->Run());
+    auto folded_logits = exec->Values(folded_step->logits);
+    ASSERT_TRUE(folded_logits);
+    ASSERT_EQ(folded_logits->size(), hf_res.logits.size());
+    for (std::size_t i = 0; i < kVocab; ++i) {
+      EXPECT_NEAR((*folded_logits)[i], hf_res.logits[i], 1e-6F) << "logit=" << i;
+    }
+  }
 }
 
 // Real archived GGUF tensors decoded by our CPU decoder and by ggml's own to_float (label

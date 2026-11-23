@@ -1273,6 +1273,94 @@ TEST_F(ComponentAdmissionTest, FoldReceiptsCoverEveryBoundRoleAndKeepTheirOrigin
   EXPECT_FALSE(rt::CheckComponentAdmission(model, source, origins));
 }
 
+TEST_F(ComponentAdmissionTest, SelectiveNormFoldRespectsPerComponentFlagsAndRejectsTampering) {
+  namespace co = llmp::components;
+  // Opt final_norm out of norm.plus_one explicitly (as Muse Glimmer does).
+  ASSERT_TRUE(model.stages[0].heads.final_norm.has_value());
+  model.stages[0].heads.final_norm->params.push_back(
+      sp::Param{.name = "norm_zero_centered", .value = false});
+  std::ranges::sort(model.stages[0].heads.final_norm->params, {}, &sp::Param::name);
+
+  auto selective = co::FoldTensors(model, 0, "norm.plus_one");
+  ASSERT_TRUE(selective) << selective.error();
+  EXPECT_FALSE(selective->empty());
+  EXPECT_FALSE(std::ranges::contains(*selective, "output_norm.weight"));
+  EXPECT_TRUE(std::ranges::contains(*selective, "blk.0.attn_norm.weight"));
+
+  // Receipt covering only the non-opted-out block norms passes admission.
+  source.folds = {"norm.plus_one"};
+  source.preprocessing = {
+      sp::FoldReceipt{.name = "norm.plus_one", .tensors = *selective, .source = false}};
+  EXPECT_TRUE(co::ValidateFoldReceipts(model, 0, source));
+  EXPECT_TRUE(rt::CheckComponentAdmission(model, source, origins));
+
+  // Tampering: adding the opted-out final norm to the receipt is refused.
+  {
+    auto tampered = source;
+    tampered.preprocessing[0].tensors.push_back("output_norm.weight");
+    std::ranges::sort(tampered.preprocessing[0].tensors);
+    EXPECT_FALSE(co::ValidateFoldReceipts(model, 0, tampered));
+    EXPECT_FALSE(rt::CheckComponentAdmission(model, tampered, origins));
+  }
+
+  // Tampering: dropping a folded block norm from the receipt is refused.
+  {
+    auto tampered = source;
+    tampered.preprocessing[0].tensors.pop_back();
+    EXPECT_FALSE(co::ValidateFoldReceipts(model, 0, tampered));
+    EXPECT_FALSE(rt::CheckComponentAdmission(model, tampered, origins));
+  }
+
+  // Tampering: setting norm_zero_centered = true on a component in a stage that
+  // already carries norm.plus_one contradicts the fold and is refused.
+  {
+    auto bad_model = model;
+    auto& attn = bad_model.stages[0].layers[0].components[0];
+    attn.params.push_back(sp::Param{.name = "norm_zero_centered", .value = true});
+    std::ranges::sort(attn.params, {}, &sp::Param::name);
+    EXPECT_FALSE(co::FoldTensors(bad_model, 0, "norm.plus_one"));
+    EXPECT_FALSE(co::ValidateFoldReceipts(bad_model, 0, source));
+  }
+
+  // Tampering: all norm components opted out while the stage still claims norm.plus_one.
+  {
+    auto all_off = model;
+    for (auto& layer : all_off.stages[0].layers) {
+      for (auto& c : layer.components) {
+        c.params.push_back(sp::Param{.name = "norm_zero_centered", .value = false});
+        std::ranges::sort(c.params, {}, &sp::Param::name);
+      }
+    }
+    auto empty_closure = co::FoldTensors(all_off, 0, "norm.plus_one");
+    ASSERT_TRUE(empty_closure) << empty_closure.error();
+    EXPECT_TRUE(empty_closure->empty());
+    EXPECT_FALSE(co::ValidateFoldReceipts(all_off, 0, source));
+  }
+
+  // Tampering: tied alias where an opted-out role shares canonical storage with a folded role.
+  {
+    auto aliased = source;
+    auto it = std::ranges::find(aliased.tensors, "output_norm.weight", &sp::SourceTensor::name);
+    ASSERT_NE(it, aliased.tensors.end());
+    it->storage = "blk.0.attn_norm.weight";
+    EXPECT_FALSE(co::ValidateFoldReceipts(model, 0, aliased));
+  }
+
+  // Unfolded stage: FoldTensors includes only roles whose derived flag is explicitly true.
+  {
+    auto unfolded = model;
+    unfolded.stages[0].folds.clear();
+    unfolded.stages[0].layers[0].components[0].params.push_back(
+        sp::Param{.name = "norm_zero_centered", .value = true});
+    std::ranges::sort(unfolded.stages[0].layers[0].components[0].params, {}, &sp::Param::name);
+    auto pre_fold = co::FoldTensors(unfolded, 0, "norm.plus_one");
+    ASSERT_TRUE(pre_fold) << pre_fold.error();
+    EXPECT_TRUE(std::ranges::contains(*pre_fold, "blk.0.attn_norm.weight"));
+    EXPECT_FALSE(std::ranges::contains(*pre_fold, "blk.0.ffn_norm.weight"));
+    EXPECT_FALSE(std::ranges::contains(*pre_fold, "output_norm.weight"));
+  }
+}
+
 TEST_F(ComponentAdmissionTest, NativeDialectRequiresItsImporterFoldReceipt) {
   source.container = "safetensors";
   source.preprocessing.clear();

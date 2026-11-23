@@ -180,11 +180,17 @@ std::expected<void, std::string> ValidateSpec(
     ValidationPurpose purpose = ValidationPurpose::kExecution);
 
 // Complete bound tensor names whose component roles carry a catalog fold.
+// For derived folds, per-component flags are respected: on a stage carrying
+// the fold, roles whose component explicitly sets the derived flag to false
+// are excluded (and true contradicts the stage fold); on an unfolded stage,
+// only roles whose component sets the derived flag to true are included.
 // The caller resolves tied aliases to storage identities before receipt comparison.
 std::expected<std::vector<std::string>, std::string> FoldTensors(const spec::ModelSpec& model,
                                                                  std::uint32_t artifact,
                                                                  std::string_view fold);
-// Authenticated source/importer records exactly cover each declared fold's roles.
+// Authenticated source/importer records exactly cover each declared fold's
+// active component roles (respecting per-component derived flags and checking
+// that folded and opted-out bindings do not alias the same canonical storage).
 std::expected<void, std::string> ValidateFoldReceipts(const spec::ModelSpec& model,
                                                       std::uint32_t artifact,
                                                       const spec::Source& source);

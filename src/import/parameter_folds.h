@@ -42,12 +42,15 @@ struct AppliedParameterFold {
 // from these outputs unfolded, a dense output's data part named as it)
 // that a component's role derives because its instance's flag is set:
 // each such output becomes F32 with its fold (under its head permutation,
-// if it has one). A fold covers all the tensors it governs or none (the
-// stage then carries it, which clears every governing flag at once): when
-// one of them is not a whole dense BF16 vector within the size bound above
-// of one copied source, lives in another stage's artifact, or is bound to a
-// role that does not derive it too, that fold is not applied. The caller
-// records the applied folds in its source's folds (which the mapping's
+// if it has one). A fold covers all the flagged tensors it governs or none:
+// a non-derived role of the same fold may stay unfolded when its component
+// explicitly sets the derived flag to false (so components::FoldTensors and
+// ValidateFoldReceipts exclude it once the stage carries the fold); if any
+// unflagged role omits the flag, or if any flagged tensor is not a whole
+// dense BF16/F16/F32 vector within the size bound above of one copied
+// source, lives in another stage's artifact, or is bound to a role that does
+// not derive it too, that fold is not applied. The caller records the
+// applied folds in its source's folds (which the mapping's
 // ParamRule::unless_fold reads) and in the artifact. Refused for a derived
 // role whose fold this importer cannot compute.
 // `allowed`, when not empty, limits it to those folds (a spatial mapping's

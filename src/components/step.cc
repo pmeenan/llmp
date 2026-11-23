@@ -3529,11 +3529,18 @@ std::expected<void, std::string> VisitWeightBindings(
   return {};
 }
 
-std::expected<std::vector<std::string>, std::string> FoldTensors(const spec::ModelSpec& model,
-                                                                 std::uint32_t artifact,
-                                                                 std::string_view fold) {
+namespace {
+
+struct FoldClosure {
+  std::set<std::string_view> included;
+  std::set<std::string_view> excluded;
+};
+
+std::expected<FoldClosure, std::string> FoldTensorClosure(const spec::ModelSpec& model,
+                                                          std::uint32_t artifact,
+                                                          std::string_view fold) {
   if (!spec::FindFold(fold)) return Refused("preprocessing fold is absent from the catalog");
-  std::set<std::string_view> names;
+  FoldClosure closure;
   std::string error;
   for (const auto& stage : model.stages)
     spec::EachComponent(stage, [&](const spec::ComponentRef& component, const std::string&) {
@@ -3551,14 +3558,54 @@ std::expected<std::vector<std::string>, std::string> FoldTensors(const spec::Mod
         }
         if (holder->artifact != artifact) continue;
         const auto& declaration = def->roles[*role];
-        if (declaration.derived.fold == fold || declaration.ordering_fold == fold)
-          names.insert(binding.tensor);
+        if (declaration.ordering_fold == fold) {
+          closure.included.insert(binding.tensor);
+          continue;
+        }
+        if (declaration.derived.fold != fold) continue;
+        const spec::Param* flag = component.Find(declaration.derived.flag);
+        if (flag != nullptr && !std::holds_alternative<bool>(flag->value)) {
+          error = "preprocessing derived flag is not a boolean";
+          continue;
+        }
+        const bool stage_folded = std::ranges::contains(holder->folds, fold);
+        if (stage_folded) {
+          if (flag != nullptr) {
+            if (std::get<bool>(flag->value)) {
+              error = "preprocessing fold contradicts a component's derived flag";
+            } else {
+              closure.excluded.insert(binding.tensor);
+            }
+            continue;
+          }
+          closure.included.insert(binding.tensor);
+        } else {
+          if (flag != nullptr && std::get<bool>(flag->value)) {
+            closure.included.insert(binding.tensor);
+          } else {
+            closure.excluded.insert(binding.tensor);
+          }
+        }
       }
     });
   if (!error.empty()) return Refused(std::move(error));
+  for (const std::string_view name : closure.included) {
+    if (closure.excluded.contains(name))
+      return Refused("preprocessing fold conflicts across bindings of one tensor");
+  }
+  return closure;
+}
+
+}  // namespace
+
+std::expected<std::vector<std::string>, std::string> FoldTensors(const spec::ModelSpec& model,
+                                                                 std::uint32_t artifact,
+                                                                 std::string_view fold) {
+  auto closure = FoldTensorClosure(model, artifact, fold);
+  if (!closure) return std::unexpected(closure.error());
   std::vector<std::string> out;
-  out.reserve(names.size());
-  for (auto name : names) out.emplace_back(name);
+  out.reserve(closure->included.size());
+  for (auto name : closure->included) out.emplace_back(name);
   return out;
 }
 
@@ -3612,14 +3659,23 @@ std::expected<void, std::string> ValidateFoldReceipts(const spec::ModelSpec& mod
       return Refused("stored stage folds disagree with preprocessing receipts");
   }
   for (const auto& [fold, actual] : recorded) {
-    auto bound = FoldTensors(model, artifact, fold);
-    if (!bound) return std::unexpected(bound.error());
+    auto closure = FoldTensorClosure(model, artifact, fold);
+    if (!closure) return std::unexpected(closure.error());
     std::set<std::string_view> expected;
-    for (const auto& name : *bound) {
+    for (const auto& name : closure->included) {
       const auto at = tensors.find(name);
       if (at == tensors.end()) return Refused("preprocessing role names an absent tensor");
       expected.insert(at->second->storage.empty() ? std::string_view(at->second->name)
                                                   : std::string_view(at->second->storage));
+    }
+    for (const auto& name : closure->excluded) {
+      const auto at = tensors.find(name);
+      if (at == tensors.end()) return Refused("preprocessing role names an absent tensor");
+      const std::string_view storage = at->second->storage.empty()
+                                           ? std::string_view(at->second->name)
+                                           : std::string_view(at->second->storage);
+      if (expected.contains(storage))
+        return Refused("preprocessing fold conflicts across aliased tensor storage");
     }
     if (expected.empty() || expected != actual)
       return Refused("preprocessing receipt does not cover the complete component tensor roles");

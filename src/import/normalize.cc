@@ -2874,14 +2874,43 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   });
   if (has_imported_folds || assembled) {
     std::vector<TensorAssembly> outputs;
-    if (assembled) outputs = std::move(assembled->outputs);
-    outputs.reserve(plan.canonical_.tensors.size());
-    for (std::size_t ci = 0; !assembled && ci < plan.canonical_.tensors.size(); ++ci) {
-      outputs.push_back({.name = plan.canonical_.tensors[ci].name,
-                         .format = plan.canonical_.tensors[ci].format,
-                         .parts = {{.part = plan.canonical_.tensors[ci].part,
-                                    .kind = PartAssemblyKind::kCopy,
-                                    .sources = {plan.routes_[ci].source_tensor}}}});
+    // When `!assembled`, multi-part tensors (e.g. non-indexed EXL3 trellis matrices)
+    // share one TensorAssembly grouped by WeightName while single-part kData tensors
+    // map 1:1 to their canonical tensor index.
+    std::vector<std::size_t> canonical_of_output;
+    std::vector<NormalizedPartBinding> output_of_canonical;
+    if (assembled) {
+      outputs = std::move(assembled->outputs);
+    } else {
+      outputs.reserve(plan.canonical_.tensors.size());
+      canonical_of_output.reserve(plan.canonical_.tensors.size());
+      output_of_canonical.reserve(plan.canonical_.tensors.size());
+      std::map<std::string, std::uint32_t, std::less<>> grouped_output;
+      for (std::size_t ci = 0; ci < plan.canonical_.tensors.size(); ++ci) {
+        const auto& t = plan.canonical_.tensors[ci];
+        if (t.part == format::PartRole::kData) {
+          const auto oi = static_cast<std::uint32_t>(outputs.size());
+          outputs.push_back({.name = t.name,
+                             .format = t.format,
+                             .parts = {{.part = t.part,
+                                        .kind = PartAssemblyKind::kCopy,
+                                        .sources = {plan.routes_[ci].source_tensor}}}});
+          canonical_of_output.push_back(ci);
+          output_of_canonical.push_back({oi, t.part});
+        } else {
+          const std::string weight_name = WeightName(t.name, t.part);
+          auto [it, inserted] =
+              grouped_output.emplace(weight_name, static_cast<std::uint32_t>(outputs.size()));
+          if (inserted) {
+            outputs.push_back({.name = weight_name, .format = t.format});
+            canonical_of_output.push_back(std::numeric_limits<std::size_t>::max());
+          }
+          outputs[it->second].parts.push_back({.part = t.part,
+                                               .kind = PartAssemblyKind::kCopy,
+                                               .sources = {plan.routes_[ci].source_tensor}});
+          output_of_canonical.push_back({it->second, t.part});
+        }
+      }
     }
     // The imported folds a component's head ordering realizes (the others
     // are derived parameters, below).
@@ -2936,17 +2965,25 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     }
     if (!assembled)
       for (const std::uint32_t oi : *widened) {
-        plan.canonical_.tensors[oi].format = outputs[oi].format;
+        if (oi >= canonical_of_output.size() ||
+            canonical_of_output[oi] >= plan.canonical_.tensors.size())
+          return Bad("widened output has no canonical tensor", Rule::kConfig);
+        const std::size_t ci = canonical_of_output[oi];
+        plan.canonical_.tensors[ci].format = outputs[oi].format;
         const auto parts = format::PartsOf(outputs[oi].format);
-        plan.routes_[oi].readable = parts->Find(plan.canonical_.tensors[oi].part)->readable;
+        plan.routes_[ci].readable = parts->Find(plan.canonical_.tensors[ci].part)->readable;
       }
     if (!applied->empty() || !widened->empty() || assembled) {
       for (auto& a : *applied) {
         if (!assembled)
           for (const std::uint32_t oi : a.outputs) {
-            plan.canonical_.tensors[oi].format = outputs[oi].format;
+            if (oi >= canonical_of_output.size() ||
+                canonical_of_output[oi] >= plan.canonical_.tensors.size())
+              return Bad("folded output has no canonical tensor", Rule::kConfig);
+            const std::size_t ci = canonical_of_output[oi];
+            plan.canonical_.tensors[ci].format = outputs[oi].format;
             const auto parts = format::PartsOf(outputs[oi].format);
-            plan.routes_[oi].readable = parts->Find(plan.canonical_.tensors[oi].part)->readable;
+            plan.routes_[ci].readable = parts->Find(plan.canonical_.tensors[ci].part)->readable;
           }
         plan.canonical_.folds.push_back(a.fold);
         plan.planned_folds_.push_back({std::move(a.fold), std::move(a.outputs)});
@@ -2975,9 +3012,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
           IndexedPartPlan::Make(std::move(plan.source_), outputs, dispositions, *indexed_cost);
       if (!parts) return std::unexpected(parts.error());
       plan.parts_.emplace(std::move(*parts));
-      if (!assembled) plan.bindings_.reserve(outputs.size());
-      for (std::uint32_t oi = 0; !assembled && oi < outputs.size(); ++oi)
-        plan.bindings_.push_back({oi, plan.canonical_.tensors[oi].part});
+      if (!assembled) plan.bindings_ = std::move(output_of_canonical);
     }
   }
   for (auto& g :

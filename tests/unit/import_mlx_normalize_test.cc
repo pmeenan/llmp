@@ -1010,7 +1010,7 @@ TEST(MuseGlimmerGgufModelsTest, TheDenseGatedNopeHybridImports) {
 // final norm is not zero-centered and a stage's fold covers all its norm roles or none. The
 // layers hold the schedule the config's `layer_types` states (read by the dialect; the archived
 // ones are the mapping's "sssg"): another schedule is followed, an unknown label refused.
-TEST(MuseGlimmerHfModelsTest, BothCheckpointsImportWithRuntimeZeroCenteredBlockNorms) {
+TEST(MuseGlimmerHfModelsTest, BothCheckpointsFoldOnlyBlockNormsViaNormPlusOne) {
   const std::array<std::filesystem::path, 2> paths = {
       "/mnt/llm/checkpoints/hf/nvidia/"
       "Muse-Glimmer-30B-NVFP4@47818374517751c48c55cde2621594926b1888b6",
@@ -1152,8 +1152,16 @@ TEST(MuseGlimmerHfModelsTest, BothCheckpointsImportWithRuntimeZeroCenteredBlockN
     ASSERT_EQ(plan->spec().stages.size(), 1U);
     const auto& stage = plan->spec().stages[0];
     ASSERT_EQ(stage.layers.size(), 52U);
-    EXPECT_TRUE(stage.folds.empty());
-    EXPECT_TRUE(plan->planned_folds().empty());
+    EXPECT_EQ(stage.folds, std::vector<std::string>{"norm.plus_one"});
+    ASSERT_EQ(plan->planned_folds().size(), 1U);
+    EXPECT_EQ(plan->planned_folds()[0].fold, "norm.plus_one");
+    EXPECT_EQ(plan->planned_folds()[0].outputs.size(), 52U * 4U);
+    ASSERT_TRUE(plan->is_indexed());
+    for (const std::uint32_t oi : plan->planned_folds()[0].outputs) {
+      const auto& name = plan->parts().outputs()[oi].name;
+      EXPECT_NE(name, "output_norm.weight");
+      EXPECT_NE(name, "model.norm.weight");
+    }
     const auto integer = [](const spec::ComponentRef& c, std::string_view name) {
       const auto* p = c.Find(name);
       return p == nullptr ? std::int64_t{-1} : std::get<std::int64_t>(p->value);
@@ -1202,13 +1210,14 @@ TEST(MuseGlimmerHfModelsTest, BothCheckpointsImportWithRuntimeZeroCenteredBlockN
       EXPECT_EQ(integer(attention, "rope_dims"), global ? 0 : 128) << i;
       EXPECT_NEAR(real(attention, "post_eps"), 1e-8, 1e-15) << i;
       EXPECT_NEAR(real(ffn, "post_eps"), 1e-8, 1e-15) << i;
-      EXPECT_TRUE(flag(attention, "norm_zero_centered")) << i;
-      EXPECT_TRUE(flag(ffn, "norm_zero_centered")) << i;
+      EXPECT_EQ(attention.Find("norm_zero_centered"), nullptr) << i;
+      EXPECT_EQ(ffn.Find("norm_zero_centered"), nullptr) << i;
       EXPECT_TRUE(flag(attention, "qk_norm_unweighted")) << i;
       EXPECT_FALSE(flag(attention, "qk_norm")) << i;
       EXPECT_NEAR(real(attention, "scale"), 3.87 / std::sqrt(128.0), 1e-6) << i;
     }
     ASSERT_TRUE(stage.heads.final_norm.has_value());
+    ASSERT_NE(stage.heads.final_norm->Find("norm_zero_centered"), nullptr);
     EXPECT_FALSE(flag(*stage.heads.final_norm, "norm_zero_centered"));
     ASSERT_TRUE(stage.heads.output.has_value());
     EXPECT_NEAR(real(*stage.heads.output, "scale"), 0.19611613513818404, 1e-9);

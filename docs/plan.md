@@ -1109,9 +1109,16 @@ D1, D2 and T9 landed; details in the audit above):
       transformers' text and token IDs
       ([report](experiments/m35-ctk/README.md)). Gpt-oss/GLM templates ride the
       same fields (their own goldens); the Messages route takes no kwargs.
-- [ ] **Norm fold per role**: make `components::FoldTensors` /
+- [x] **Norm fold per role**: make `components::FoldTensors` /
       `ValidateFoldReceipts` flag-aware so Muse folds only flagged norms and
-      drops the per-step `1 + w` nodes.
+      drops the per-step `1 + w` nodes. *Slice NormFold:* `FoldTensors` /
+      `ValidateFoldReceipts` respect per-component derived flags (explicit
+      `false` opts out on folded stages; `true` contradicts a stage fold;
+      aliased storage conflicts refuse), `FoldDerivedParameters` folds flagged
+      roles when unflagged ones opt out explicitly, `image_pipeline.cc` erases
+      folded `true` flags across all components, `mla.cc` drops the redundant
+      `a_log = false` beside `ssm.a_neg_exp`, and Muse HF/EXL3 folds its 208
+      block norms at import while leaving `final_norm` unfolded.
 - [ ] **GLM/F5**: *GLM-F5 (2026-11-20, [report](experiments/m35-glm-f5/README.md)):* q8_0 KV
       now serves on MLA's latent cache (Q8_0 cells decode to F16 beside `ggml.flash_attn_ext.mma_mla`,
       upstream's `need_f16_K` path); gated on quality against llama.cpp's F16-KV truth within

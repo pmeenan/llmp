@@ -498,22 +498,31 @@ std::expected<ComponentPlan, Error> PlanComponent(
       folded_spec = spec;
       folded = true;
       for (auto& stage : folded_spec.stages) {
-        for (auto& layer : stage.layers)
-          for (auto& ref : layer.components) {
-            const auto* def = components::Find(ref.kind, ref.version);
-            if (def == nullptr) return Bad("a folded component is absent from the catalog");
-            for (const auto& w : ref.weights) {
-              const auto role = components::RoleIndex(*def, w.role);
-              if (!role) continue;
-              const auto& derived = def->roles[*role].derived;
-              if (derived.fold.empty() || std::ranges::none_of(applied, [&](const auto& a) {
-                    return a.fold == derived.fold;
-                  }))
-                continue;
-              for (auto& p : ref.params)
-                if (p.name == derived.flag) p.value = false;
-            }
+        std::string_view missing;
+        spec::EachComponent(stage, [&](spec::ComponentRef& ref, const std::string&) {
+          if (!missing.empty()) return;
+          const auto* def = components::Find(ref.kind, ref.version);
+          if (def == nullptr) {
+            missing = "a folded component is absent from the catalog";
+            return;
           }
+          for (const auto& w : ref.weights) {
+            const auto role = components::RoleIndex(*def, w.role);
+            if (!role) continue;
+            const auto& derived = def->roles[*role].derived;
+            if (derived.fold.empty() || std::ranges::none_of(applied, [&](const auto& a) {
+                  return a.fold == derived.fold;
+                }))
+              continue;
+            // Erase only a true flag (folded); an explicit false opt-out stays so
+            // FoldTensors / ValidateFoldReceipts continue to exclude that role.
+            std::erase_if(ref.params, [&](const spec::Param& p) {
+              return p.name == derived.flag && std::holds_alternative<bool>(p.value) &&
+                     std::get<bool>(p.value);
+            });
+          }
+        });
+        if (!missing.empty()) return Bad(missing);
         for (const auto& a : applied) stage.folds.push_back(a.fold);
         std::ranges::sort(stage.folds);
         const auto [first, last] = std::ranges::unique(stage.folds);

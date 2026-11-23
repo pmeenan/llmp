@@ -2366,7 +2366,7 @@ constexpr std::array kApprovals{
              .tensors = 532,
              .arrays = 78,
              .inventory = "357665d2912665b6bf8c376d43ff44f16815df8ea818be35af6f7e12ca496e81",
-             .spec = "5e1eb72ed6a1340249b308c67103dd0f3af747cff3f820a3a55709bacdc404ca",
+             .spec = "402355efc0249fd3aa27f254004a25ace3c0bd59465bdcbea11cbf3d26a85d34",
              .max_context = kKimiLinearQ8Context,
              .max_slots = kKimiLinearQ8Owners},
     // Mistral Small 4 119B (slice F8, docs/experiments/m35-f8-mistral-small-4): every
@@ -2884,7 +2884,7 @@ constexpr std::array kEncoderApprovals{
              .fold_tensors = kGemma4AudioFoldTensors,
              .tensors = 272,
              .inventory = "d01dbdf8d6242fcffac0adef8de5cf646e5b579901c6e6e2a6ef900853d639a1",
-             .spec = "ea040fe91748976faf72d702478398cedd6a4b42770752197e793f80697aa424",
+             .spec = "c1262c4d13d15a25a9c699691c29bfb5221378585b1c10064945d7769505e27f",
              .policy = ApprovedPolicy::kNone},
     Approval{.name = "mistral-small-4-119b-vision-bf16",
              .label = "PixtralVision",

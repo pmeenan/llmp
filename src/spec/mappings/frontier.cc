@@ -1163,10 +1163,15 @@ constexpr std::array kMuseGlimmerHfKeyAliases{
 // The transformers form: queries are RMS-normed without a weight, then scaled
 // by `qk_scale_factor` (which, rotation being linear, folds into the score
 // scale: qk_scale_factor / sqrt(head_dim)); the keys are normed alone. The
-// block norms are stored as w and applied as 1 + w (the components'
-// zero-centered flag, the weights as the checkpoint has them: the
-// norm.plus_one fold covers every norm role of a stage, and this model's final
-// norm, `MuseGlimmerRMSNorm`, is not zero-centered); the final norm is not.
+// block norms are stored as w and folded to 1 + w in F32 at import by
+// norm.plus_one (clearing the components' zero-centered flag); the final norm
+// (`MuseGlimmerRMSNorm`) is not zero-centered and explicitly opts out with
+// `norm_zero_centered = false` so FoldTensors / ValidateFoldReceipts cover
+// only the block norms.
+constexpr std::array kMuseGlimmerHfFolds{
+    FoldRule{.fold = "norm.plus_one", .container = "safetensors", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+};
 constexpr std::array kMuseGlimmerHfOverrides{
     ParamOverride{.slot = "attention",
                   .param = "qk_norm",
@@ -1185,6 +1190,7 @@ constexpr std::array kMuseGlimmerHfParams = {
     Flag("attention", "qk_norm_unweighted", true),
     ZeroCenteredNorm("attention"),
     ZeroCenteredNorm("ffn"),
+    Flag("final_norm", "norm_zero_centered", false),
     FromKey("attention", "post_eps", "post_norm_eps", kReal, Transform::kNone, {}, true),
     FromKey("ffn", "post_eps", "post_norm_eps", kReal, Transform::kNone, {}, true),
     // The checkpoint's own statements this mapping implements or the importer must refuse.
@@ -1286,6 +1292,7 @@ constexpr SourceDialect MuseGlimmerDialect(std::string_view container,
       .params = kMuseGlimmerHfParams,
       .tensors = trellis ? std::span<const TensorRule>(kMuseTrellisTensors)
                          : std::span<const TensorRule>(kMuseHfTensors),
+      .folds = kMuseGlimmerHfFolds,
       .tensor_aliases = trellis ? std::span<const TensorAlias>(kMuseTrellisMarkers)
                                 : std::span<const TensorAlias>(kMuseHfTensorAliases),
       .key_aliases = kMuseGlimmerHfKeyAliases,
