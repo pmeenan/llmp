@@ -297,9 +297,11 @@ class DecisionServingGpu : public ::testing::Test {
                           << llmp::test_support::V1IdsPath();
       entry.encoders = {*vision};
     }
-    // No context: a decision composition's token stage defaults to twice
-    // its record's max_length (the trained 262,144 refuses at setup in the
-    // D256 vector attention, README).
+    // Default: no context override (a decision composition's token stage
+    // defaults to twice its record's max_length). An explicit `context_`
+    // override exercises configured contexts up to the backbone's trained
+    // 262,144.
+    if (context_) entry.overrides["context"] = *context_;
     config_.models = {entry};
     if (twin_) {
       // A second model over the same composition, to make the first
@@ -448,12 +450,40 @@ class DecisionServingGpu : public ::testing::Test {
     if (log_ != nullptr) (void)std::fclose(log_);
     if (!scratch_.empty()) fs::remove_all(scratch_);
   }
+  // Live (non-discarded) state bytes: cleared slots keep zeroed backing in
+  // kept_state() as discarded, unheld, priority-0 reclaimable cache, never as
+  // live conversation state.
   std::uint64_t Live() {
     auto& node = server_->node();
-    return node.catalog()
-        .OccupancyOf(node.domain())
-        .by_class[static_cast<std::size_t>(llmp::catalog::MemoryClass::kLiveState)]
-        .value();
+    const auto state = decision_->state();
+    const auto kept = decision_->kept_state();
+    std::uint64_t live_bytes = 0;
+    const auto checked = node.Call(
+        [&]() -> llmp::engine::Status {
+          const auto total =
+              node.catalog()
+                  .OccupancyOf(node.domain())
+                  .by_class[static_cast<std::size_t>(llmp::catalog::MemoryClass::kLiveState)]
+                  .value();
+          std::uint64_t verified_kept = 0;
+          std::vector<llmp::catalog::ExtentId> seen;
+          seen.reserve(kept.size());
+          for (const auto id : kept) {
+            if (std::ranges::find(seen, id) != seen.end()) continue;
+            seen.push_back(id);
+            const auto view = node.catalog().Describe(id);
+            if (view && view->state == llmp::catalog::ExtentState::kResident && view->discarded &&
+                view->leases == 0 && view->registrations == 0) {
+              verified_kept += view->descriptor.size.value();
+            }
+          }
+          live_bytes = total > verified_kept ? total - verified_kept : 0;
+          return {};
+        },
+        "checking live decision state");
+    EXPECT_TRUE(checked) << (checked ? "" : checked.error());
+    EXPECT_TRUE(state.empty()) << "decision request left live state extents";
+    return live_bytes;
   }
   std::expected<std::vector<rt::api::SystemOneResult>, std::string> Decide(
       std::span<const std::size_t> which, const std::function<bool()>& go_on = {}) {
@@ -1300,6 +1330,7 @@ class DecisionServingGpu : public ::testing::Test {
   // RunImages's bounds-f32.json (PassesQuality's F32-truth arm).
   std::string f32_experiment_, f32_key_;
   std::string encoder_;  // P1c: the token stage's encoder (a v1 name)
+  std::optional<std::int64_t> context_;  // explicit context override when set
   fs::path scratch_;
   cfg::NodeConfig config_;
   cfg::RuntimeRoles roles_;
@@ -1585,6 +1616,24 @@ TEST_F(DecisionServingGpu, ClefFlashQ80TextRecordEqualWithAndWithoutEncoder) {
     ll_ = std::unexpected("none");
   }
   EXPECT_TRUE(BitEqual(runs[0], runs[1])) << "the encoder's token stage changes text numerics";
+}
+
+// Explicit 262,144 context (the backbone's trained length) sets up cleanly and
+// serves decisions within bounds with zero retained live state.
+TEST_F(DecisionServingGpu, ClefFlashQ4KmExplicit262144Context) {
+  context_ = 262144;
+  Open(kP1cFlashQ4, kExperiment, "fp32", "m35-p1-clef-decision-gguf-q4-k-m", kGgufCompared);
+  if (HasFatalFailure()) return;
+  auto bounds = LoadBounds("m35-p1-clef-decision-gguf-q4-k-m", "clef-flash-gguf", "bounds-v4.json");
+  ASSERT_TRUE(bounds) << bounds.error();
+  for (const std::size_t c : {std::size_t{0}, std::size_t{5}}) {
+    const auto live = Live();
+    auto out = Decide(std::array{c});
+    ASSERT_TRUE(out) << "case " << c << ": " << out.error();
+    EXPECT_EQ(Live(), live) << "case " << c << " left live state";
+    const double d = WorstOf(out->front(), cases_[c].truth);
+    EXPECT_LE(d, bounds->ProbabilityOf(c)) << "case " << c << " diff " << d;
+  }
 }
 
 }  // namespace

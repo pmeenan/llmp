@@ -887,6 +887,9 @@ std::vector<catalog::ExtentId> EnginePipeline::weights() const {
 std::vector<catalog::ExtentId> EnginePipeline::state() const {
   return token_ ? token_->state() : std::vector<catalog::ExtentId>{};
 }
+std::vector<catalog::ExtentId> EnginePipeline::kept_state() const {
+  return token_ ? token_->kept_state() : std::vector<catalog::ExtentId>{};
+}
 const catalog::Closure& EnginePipeline::everything() const { return everything_; }
 const catalog::Closure& EnginePipeline::request_closure() const { return request_closure_; }
 std::uint64_t EnginePipeline::weight_read_bytes() const {
@@ -1011,19 +1014,16 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
   // executor's ports its jobs write (a tap edge's hidden export).
   if (auto begun = node_.BeginRequest(stream, request_closure_, "a pipeline's token stage"); !begun)
     return begun;
-  // Every request's branch keeps nothing past its token work (no retained
-  // state): cleared while the request still holds the stream (a cohort of
-  // several active slots needs it), then the lease ends.
+  // Every request's branch keeps no live state past its token work: cleared
+  // while the request still holds the stream (a cohort of several active slots
+  // needs it), which zeroes and invalidates its extents into reclaimable kept
+  // backing (kept_state(), priority-0 free victims) so the next request reuses
+  // the backing without VMM churn, then the lease ends.
   const auto settle = [&](Status result) -> Status {
     for (auto* branch : branches)
       if (auto cleared = branch->Clear(); !cleared && result) result = cleared;
     if (node_.InRequest(stream))
       if (auto ended = node_.EndRequest(stream); !ended && result) result = ended;
-    // Then its slots' state backing is discarded too (outside the lease):
-    // the node's live state returns to its value before the request.
-    if (!node_.InRequest(stream))
-      for (auto* branch : branches)
-        if (auto released = branch->ReleaseIdleState(); !released && result) result = released;
     return result;
   };
   if (edge.kind == spec::PipelineEdgeKind::kTap) {

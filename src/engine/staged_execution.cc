@@ -831,6 +831,7 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
       s.flight.Retain(hold);
       return admitted;
     }
+    en::Copies folded_initial;
     if (s.next == 0) {
       en::Copies initial;
       std::uint64_t at = 0;
@@ -841,24 +842,33 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
         initial.push_back({s.ports[i]->base, bytes.size(), at});
         at += Round(bytes.size(), 256);
       }
-      s.flight.Retain(hold);
-      const auto uploaded = node_.Job(
-          *closure,
-          [hold,
-           initial = std::move(initial)](providers::NativeStream native) -> scheduler::JobResult {
-            for (const auto& copy : initial)
-              if (!providers::CopyAsync(native, Pointer(copy[0]), hold->input + copy[2], copy[1],
-                                        providers::CopyKind::kHostToDevice)
-                       .ok())
-                return scheduler::JobResult::kUnknown;
-            return scheduler::JobResult::kQueued;
-          },
-          "image initial ports", stream());
-      if (!uploaded) {
-        s.unproven.Mark();
-        return uploaded;
+      // When the first stage reads only device ports (no host inputs staged
+      // into s.input), fold the initial-port uploads into the stage's own job
+      // so they share one scheduler round-trip and stream fence.
+      const bool all_port_inputs =
+          std::ranges::all_of(stage.inputs, [](const auto& p) { return p.has_value(); });
+      if (!initial.empty() && all_port_inputs) {
+        folded_initial = std::move(initial);
+      } else if (!initial.empty()) {
+        s.flight.Retain(hold);
+        const auto uploaded = node_.Job(
+            *closure,
+            [hold,
+             initial = std::move(initial)](providers::NativeStream native) -> scheduler::JobResult {
+              for (const auto& copy : initial)
+                if (!providers::CopyAsync(native, Pointer(copy[0]), hold->input + copy[2], copy[1],
+                                          providers::CopyKind::kHostToDevice)
+                         .ok())
+                  return scheduler::JobResult::kUnknown;
+              return scheduler::JobResult::kQueued;
+            },
+            "image initial ports", stream());
+        if (!uploaded) {
+          s.unproven.Mark();
+          return uploaded;
+        }
+        s.flight.ReleaseRetired();
       }
-      s.flight.ReleaseRetired();
     }
     auto planned = s.Plan(invocation.stage, plan_report_sink_);
     Status checked = planned ? Status{} : Error(planned.error());
@@ -910,10 +920,19 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
                          s.plans.ChargeGraph(*entry, variant);
     s.flight.Retain(hold);
     auto queued = std::make_shared<en::StepQueued>();
-    auto job = [hold, entry, invocation, inputs = std::move(inputs), outputs = std::move(outputs),
-                capture, queued, warm,
+    auto job = [hold, entry, invocation, folded_initial = std::move(folded_initial),
+                inputs = std::move(inputs), outputs = std::move(outputs), capture, queued, warm,
                 variant](providers::NativeStream native) -> scheduler::JobResult {
       auto& live = *hold;
+      for (const auto& copy : folded_initial) {
+        if (!providers::CopyAsync(native, Pointer(copy[0]), live.input + copy[2], copy[1],
+                                  providers::CopyKind::kHostToDevice)
+                 .ok()) {
+          queued->result =
+              std::unexpected(kn::StepFailure{kn::StepError::kUnknown, "image initial ports"});
+          return scheduler::JobResult::kUnknown;
+        }
+      }
       const auto& descriptor = live.parts.stages[invocation.stage];
       const auto& actual = *entry->planned->program;
       const auto between = [&](providers::NativeStream stream) {

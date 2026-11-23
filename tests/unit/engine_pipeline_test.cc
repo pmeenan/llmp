@@ -704,6 +704,31 @@ TEST_F(EnginePipelineTest, OneModelToTheNodeBothHalvesWeightsClosuresReclaimAndF
   auto replanned = pipeline_->Run(inputs);
   ASSERT_TRUE(replanned) << Failed(replanned).value_or("");
   EXPECT_GT(typed_trace_->built, built);
+  // No live conversation state outlives a pipeline run; the cleared slot's
+  // zeroed backing is exposed via kept_state() as reclaimable discarded extents
+  // and reused on the next run without evicting/remapping it.
+  EXPECT_TRUE(pipeline_->state().empty());
+  const auto kept = pipeline_->kept_state();
+  EXPECT_FALSE(kept.empty());
+  ASSERT_TRUE(node_->Call(
+      [&]() -> llmp::engine::Status {
+        for (const auto id : kept) {
+          const auto view = node_->catalog().Describe(id);
+          if (!view || view->state != llmp::catalog::ExtentState::kResident || !view->discarded ||
+              view->leases != 0 || view->registrations != 0)
+            return std::unexpected("kept_state extent is not resident discarded unheld");
+        }
+        return {};
+      },
+      "checking kept_state after pipeline run"));
+  ASSERT_TRUE(pipeline_->Run(inputs));
+  EXPECT_TRUE(pipeline_->state().empty());
+  EXPECT_EQ(pipeline_->kept_state(), kept);
+  // Under memory pressure, kept_state() is evictable for free, and a subsequent
+  // run still succeeds cleanly.
+  ASSERT_TRUE(node_->Evict(kept));
+  ASSERT_TRUE(pipeline_->Run(inputs));
+  EXPECT_TRUE(pipeline_->state().empty());
   // The stream's fence: both halves acknowledge it (the typed executor as
   // the stream's other model root), and the pipeline serves again.
   auto fenced = node_->RecoverAfterFence(pipeline_->paged());

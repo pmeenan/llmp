@@ -417,6 +417,7 @@ class EnginePipeline : public Served {
   std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id) override;
   std::vector<catalog::ExtentId> weights() const override;
   std::vector<catalog::ExtentId> state() const override;
+  std::vector<catalog::ExtentId> kept_state() const override;
   const catalog::Closure& everything() const override;
   const catalog::Closure& request_closure() const override;
   std::uint64_t weight_read_bytes() const override;

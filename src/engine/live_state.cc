@@ -1049,6 +1049,7 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
   all.insert(all.end(), kept.begin(), kept.end());
   std::vector<ExtentId> release = keep ? used : all;
   std::vector<std::uint8_t> resident(used.size(), 0);
+  bool fast_kept = false;
   auto discarded = node.Call(
       [&]() -> Status {
         for (const ExtentId id : all) {
@@ -1070,48 +1071,75 @@ LiveState::Status LiveState::DiscardGrowingState(PagedNode& node, bool keep_zero
             }
           }
         }
+        // When keeping zeroed backing and every used extent stayed resident,
+        // nothing needs eviction or ForgetPreserved: reset only the sources
+        // that were switched to write-back in this same scheduler call.
+        if (keep && std::ranges::all_of(resident, [](std::uint8_t r) { return r != 0; })) {
+          for (Region& r : regions_) {
+            for (std::size_t i = 0; i < r.sources.size(); ++i) {
+              if (!r.sources[i].write_back) continue;
+              auto initial = r.sources[i];
+              initial.write_back = false;
+              if (!node.scheduler().SetSource(r.mapped.extents[i], initial)) {
+                return Error("restoring a growing state's initial source");
+              }
+              r.sources[i].write_back = false;
+            }
+          }
+          fast_kept = true;
+        }
         return {};
       },
       "discarding conversation state");
   if (!discarded) {
     return discarded;
   }
-  if (keep) {
-    std::erase_if(release, [&](ExtentId id) {
-      const auto at = std::ranges::find(used, id);
-      return at != used.end() && resident[static_cast<std::size_t>(at - used.begin())] != 0;
-    });
-  }
-  if (auto evicted = node.Evict(release); !evicted) {
-    return evicted;
-  }
-  auto forgotten = node.Call(
-      [&]() -> Status {
-        for (std::size_t k = 0; k < used.size(); ++k) {
-          if ((!keep || resident[k] == 0) && !node.catalog().ForgetPreserved(used[k])) {
-            return Error("forgetting a conversation state's saved contents");
-          }
-        }
-        for (Region& r : regions_) {
-          for (std::size_t i = 0; i < r.sources.size(); ++i) {
-            r.sources[i].write_back = false;
-            if (!node.scheduler().SetSource(r.mapped.extents[i], r.sources[i])) {
-              return Error("restoring a growing state's initial source");
+  if (!fast_kept) {
+    if (keep) {
+      std::erase_if(release, [&](ExtentId id) {
+        const auto at = std::ranges::find(used, id);
+        return at != used.end() && resident[static_cast<std::size_t>(at - used.begin())] != 0;
+      });
+    }
+    if (!release.empty()) {
+      if (auto evicted = node.Evict(release); !evicted) {
+        return evicted;
+      }
+    }
+    auto forgotten = node.Call(
+        [&]() -> Status {
+          for (std::size_t k = 0; k < used.size(); ++k) {
+            if ((!keep || resident[k] == 0) && !node.catalog().ForgetPreserved(used[k])) {
+              return Error("forgetting a conversation state's saved contents");
             }
           }
-        }
-        return {};
-      },
-      "forgetting conversation state");
-  if (!forgotten) {
-    return forgotten;
+          for (Region& r : regions_) {
+            for (std::size_t i = 0; i < r.sources.size(); ++i) {
+              if (!r.sources[i].write_back) continue;
+              auto initial = r.sources[i];
+              initial.write_back = false;
+              if (!node.scheduler().SetSource(r.mapped.extents[i], initial)) {
+                return Error("restoring a growing state's initial source");
+              }
+              r.sources[i].write_back = false;
+            }
+          }
+          return {};
+        },
+        "forgetting conversation state");
+    if (!forgotten) {
+      return forgotten;
+    }
   }
   std::uint64_t file_bytes = 0;
   for (const Region& r : regions_) {
     file_bytes += r.mapped.bytes;
   }
-  if (::ftruncate(spill_fd_, 0) != 0 ||
-      ::ftruncate(spill_fd_, static_cast<off_t>(file_bytes)) != 0) {
+  struct stat st{};
+  const bool clean_sparse = spill_fd_ >= 0 && ::fstat(spill_fd_, &st) == 0 && st.st_blocks == 0 &&
+                            static_cast<std::uint64_t>(st.st_size) == file_bytes;
+  if (!clean_sparse && (::ftruncate(spill_fd_, 0) != 0 ||
+                        ::ftruncate(spill_fd_, static_cast<off_t>(file_bytes)) != 0)) {
     return Error("clearing the sparse conversation spill file");
   }
   for (Region& r : regions_) {
