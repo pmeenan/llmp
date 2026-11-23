@@ -2249,6 +2249,7 @@ std::optional<std::pair<std::size_t, std::size_t>> NarrowPoint(const StageInstan
   return std::nullopt;
 }
 
+// NOLINTNEXTLINE(readability-function-size) -- sequential step-graph assembly
 std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std::uint16_t stage,
                                                 const planner::StepShape& shape,
                                                 const Bindings& bindings,
@@ -3811,8 +3812,9 @@ std::expected<void, std::string> ValidateFoldReceipts(const spec::ModelSpec& mod
 
 namespace {
 
-std::uint64_t CountAnchorCell(const HostInputSpec&, std::span<const SegmentRows>, std::uint8_t,
-                              const CellKey&) {
+std::uint64_t CountAnchorCell(const HostInputSpec& /*spec*/,
+                              std::span<const SegmentRows> /*segments*/, std::uint8_t /*stage*/,
+                              const CellKey& /*key*/) {
   return 1;
 }
 

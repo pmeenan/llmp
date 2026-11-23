@@ -439,10 +439,12 @@ std::expected<SpatialShape, std::string> PositionShape(const Instance& in, Spati
       return std::unexpected("an indexed position table's geometry is not the value's");
     return shape;
   }
-  const bool length_ok = ConstantFirst(in)
-                             ? (pixels > 0 && positions >= 1)
-                             : (SliceTable(in) ? (pixels > 0 && pixels <= positions)
-                                               : (pixels == positions));
+  bool length_ok = (pixels == positions);
+  if (ConstantFirst(in)) {
+    length_ok = pixels > 0 && positions >= 1;
+  } else if (SliceTable(in)) {
+    length_ok = pixels > 0 && pixels <= positions;
+  }
   if (!SpatialElements(shape) ||
       std::cmp_not_equal(shape.channels, in.params.Int("channels")) || !length_ok)
     return std::unexpected("a position table's geometry is not the value's");
@@ -1059,13 +1061,22 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
   const std::uint64_t all_heads = rotated / d;
   const auto cls_grid = static_cast<std::uint64_t>(f.instance.params.Int("cls_grid"));
   const auto prefix_tokens = static_cast<std::uint64_t>(f.instance.params.Int("prefix_tokens"));
-  const std::uint64_t iota_len =
-      prefix_tokens != 0 ? std::max(f.auxiliary->shape.width, f.auxiliary->shape.height)
-                         : (cls_grid != 0 ? cls_grid : std::max(w, h));
+  std::uint64_t iota_len = std::max(w, h);
+  if (prefix_tokens != 0) {
+    if (!f.auxiliary) {
+      return std::unexpected("an axial rotation's operands differ");
+    }
+    iota_len = std::max(f.auxiliary->shape.width, f.auxiliary->shape.height);
+  } else if (cls_grid != 0) {
+    iota_len = cls_grid;
+  }
   const auto iota = IotaF32(b, iota_len);
   ir::TensorId px{};
   ir::TensorId py{};
   if (prefix_tokens != 0) {
+    if (!f.auxiliary) {
+      return std::unexpected("an axial rotation's operands differ");
+    }
     const std::uint64_t gw = f.auxiliary->shape.width;
     const std::uint64_t gh = f.auxiliary->shape.height;
     const auto zeros = b.Fill(ir::ShapeOf({prefix_tokens}), 0.0F);
@@ -1225,23 +1236,31 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
       float py_t = 0.0F;
       if (prefix_tokens != 0) {
         if (t >= prefix_tokens) {
+          if (!io.auxiliary_shape) {
+            return std::unexpected("an axial rotation's operands differ");
+          }
           const std::uint64_t idx = t - prefix_tokens;
           const std::uint64_t gw = io.auxiliary_shape->width;
           px_t = static_cast<float>((idx % gw) + 1);
-          py_t = static_cast<float>((idx / gw) + 1);
+          const std::uint64_t py_u = (idx / gw) + 1;
+          py_t = static_cast<float>(py_u);
         }
       } else if (cls_grid != 0) {
         if (t < cls_grid * cls_grid) {
           px_t = static_cast<float>((t % cls_grid) + 1);
-          py_t = static_cast<float>((t / cls_grid) + 1);
+          const std::uint64_t py_u = (t / cls_grid) + 1;
+          py_t = static_cast<float>(py_u);
         }
       } else {
         px_t = static_cast<float>(t % w);
-        py_t = static_cast<float>(t / w);
+        const std::uint64_t py_u = t / w;
+        py_t = static_cast<float>(py_u);
       }
       for (std::uint64_t head = 0; head < heads; ++head)
         for (std::uint64_t axis = 0; axis < 2; ++axis) {
-          const float p = (axis == 0) ? (yx ? py_t : px_t) : (yx ? px_t : py_t);
+          const float first = yx ? py_t : px_t;
+          const float second = yx ? px_t : py_t;
+          const float p = (axis == 0) ? first : second;
           const float sc = (axis == 0) ? 1.0F : scale_b;
           float freq = 1.0F;
           for (std::uint64_t i = 0; i < pairs; ++i, freq *= step) {
@@ -1514,8 +1533,9 @@ std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
     for (std::size_t i = 0; i < combined.size(); ++i) combined[i] = w[0][i] + w[1][i];
     tok = combined;
   } else {
-    tok = !io.kernel.empty() ? io.kernel
-                             : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
+    const std::span<const float> fallback =
+        io.weights.size() == 1 ? io.weights[0] : std::span<const float>{};
+    tok = !io.kernel.empty() ? io.kernel : fallback;
     if (tok.size() != io.shape.channels * count)
       return std::unexpected("a spatial token reference's weight differs");
   }

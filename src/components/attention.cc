@@ -1266,8 +1266,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
        d.rope_axes[2] != 0 || MultiSection(d) || f.instance.stage.context == 0)) {
     const ir::TensorId mask = f.Side("mask");
     const bool multi_section = MultiSection(d);
-    const std::uint8_t axes =
-        multi_section ? 4U : ((d.rope_axes[1] != 0 || d.rope_axes[2] != 0) ? 3U : 1U);
+    std::uint8_t axes = 1U;
+    if (multi_section) {
+      axes = 4U;
+    } else if (d.rope_axes[1] != 0 || d.rope_axes[2] != 0) {
+      axes = 3U;
+    }
     const ir::TensorId pos_src =
         f.Side("positions").valid() ? f.Side("positions") : f.step.Positions(axes);
     // A spatial stream of several images (an image batch, slice IMGB): its
@@ -1407,10 +1411,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId v_src = d.kv_streams ? f.carry2 : x;
     k_input = (!d.kv_input_norms && k_src == norm_src) ? normalized
                                                        : input_norm(kKInputNorm, k_src);
-    v_input = (!d.kv_input_norms && v_src == norm_src)
-                  ? normalized
-                  : ((!d.kv_input_norms && v_src == k_src) ? k_input
-                                                           : input_norm(kVInputNorm, v_src));
+    if (!d.kv_input_norms && v_src == norm_src) {
+      v_input = normalized;
+    } else if (!d.kv_input_norms && v_src == k_src) {
+      v_input = k_input;
+    } else {
+      v_input = input_norm(kVInputNorm, v_src);
+    }
   }
   // conv.dynamic's coefficients from the normed input, and its side 0 of it
   // (what Q, K and V read).
@@ -1533,7 +1540,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId k_product{};
   ir::TensorId v_product{};
   if (d.qkv_fused) {
-    const std::uint64_t qkv_dim = d.heads * q_stride + d.kv_heads * d.kd + d.kv_heads * d.vd;
+    const std::uint64_t qkv_dim = (d.heads * q_stride) + (d.kv_heads * d.kd) + (d.kv_heads * d.vd);
     const ir::TensorId qkv = Linear(b, w(kQkv), normalized, qkv_dim);
     const ir::TensorDesc qkvd = Desc(b, qkv);
     const format::Shape shape_q = Shape({d.heads * q_stride, rows});
@@ -1675,10 +1682,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (d.stateless && f.stream_needed && !d.explicit_scores && !d.sinks && !d.chunked_attention &&
       !biased_scores) {
     const float scale = d.scale_scores ? d.scale : 1.0F;
+    const std::uint32_t bidi_window = d.window != 0 ? d.window + 1 : 0U;
     const ir::StatelessAttnParams sp{
         .scale = scale,
         .softcap = d.softcap,
-        .window = d.bidirectional ? (d.window != 0 ? d.window + 1 : 0U) : d.window,
+        .window = d.bidirectional ? bidi_window : d.window,
         .bidirectional = static_cast<std::uint8_t>(d.bidirectional ? 1U : 0U)};
     const std::array<ir::TensorId, 4> srcs{q, k, v, f.step.SequenceBounds()};
     const ir::TensorId att = b.Fused(ir::FusedKind::kStatelessAttention, srcs, sp)[0];
@@ -1971,8 +1979,9 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
           b.Cont(b.View(taps_3d, slice_shape, ViewStrides(t3d.nb[0], t3d.nb[1], t3d.nb[2], slice_shape),
                         std::uint64_t{t} * t3d.nb[1])),
           Shape({d.width, injected}));
-      const ir::TensorId a_t =
-          b.View(alpha, Shape({1, 1}), {4, 4, 4, 4}, (std::uint64_t{f.instance.layer} * ad.nb[1]) + (t * 4));
+      const ir::TensorId a_t = b.View(alpha, Shape({1, 1}), {4, 4, 4, 4},
+                                      (std::uint64_t{f.instance.layer} * ad.nb[1]) +
+                                          (std::uint64_t{t} * 4));
       const ir::TensorId term = b.Mul(tap_t, a_t);
       mixed = mixed.valid() ? b.Add(mixed, term) : term;
     }
@@ -2605,12 +2614,12 @@ std::expected<SpatialShape, std::string> DenseSpatialShape(const Instance& insta
                                                            std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
-  const auto axes = !instance.params.Ints("rope_sections").empty()
-                        ? 4U
-                        : ((instance.params.Int("rope_axis1") != 0 ||
-                            instance.params.Int("rope_axis2") != 0)
-                               ? 3U
-                               : 1U);
+  std::uint32_t axes = 1U;
+  if (!instance.params.Ints("rope_sections").empty()) {
+    axes = 4U;
+  } else if (instance.params.Int("rope_axis1") != 0 || instance.params.Int("rope_axis2") != 0) {
+    axes = 3U;
+  }
   // Several images (an image batch): each image's rows attend among
   // themselves; positions are every image's rows', image after image.
   std::uint64_t position_rows = 0;

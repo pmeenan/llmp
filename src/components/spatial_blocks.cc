@@ -379,7 +379,7 @@ std::expected<FragmentOut, std::string> ProjectionTokenEmit(Fragment& f) {
     const std::uint64_t eb = encoding == format::Encoding::kF32 ? 4ULL : 2ULL;
     const std::uint64_t ne0 = f.b.tensor(weight).ne(0);
     const std::uint64_t ne1 = f.b.tensor(weight).ne(1);
-    const std::uint64_t slice_idx = static_cast<std::uint64_t>(f.instance.params.Int("slice"));
+    const auto slice_idx = static_cast<std::uint64_t>(f.instance.params.Int("slice"));
     const std::uint64_t plane_bytes = ne0 * ne1 * eb;
     weight = f.b.View(weight, ir::ShapeOf({ne0, ne1}), {eb, ne0 * eb, plane_bytes, plane_bytes},
                       slice_idx * plane_bytes);
@@ -559,7 +559,8 @@ std::expected<void, std::string> DownReference(SpatialRefIO& io) {
           const auto src_c = ft == 2 ? (c / 2) : c;
           for (std::uint64_t dy = 0; dy < fs; ++dy)
             for (std::uint64_t dx = 0; dx < fs; ++dx)
-              s += io.auxiliary[(x * fs + dx) + (sc.width * ((y * fs + dy) + (sc.height * src_c)))];
+              s += io.auxiliary[((x * fs) + dx) +
+                                (sc.width * (((y * fs) + dy) + (sc.height * src_c)))];
           s /= static_cast<double>(fs * fs);
         }
         out[index] = io.input[index] + s;
@@ -777,9 +778,9 @@ std::uint64_t CrossAttentionTemporaries(const Instance& in, SpatialShape q,
   if (!kv_opt) return 0;
   const auto nq = q.width * q.height;
   const auto layers = static_cast<std::uint64_t>(in.params.Int("layers"));
-  const auto nk = in.params.Flag("kv_head_major")
-                      ? (layers != 0 ? kv_opt->height / layers : 0)
-                      : (kv_opt->width * kv_opt->height);
+  const auto head_major_nk = layers != 0 ? kv_opt->height / layers : 0;
+  const auto nk =
+      in.params.Flag("kv_head_major") ? head_major_nk : (kv_opt->width * kv_opt->height);
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   if (nk != 0 && nq > std::numeric_limits<std::uint64_t>::max() / nk / heads)
     return std::numeric_limits<std::uint64_t>::max();
@@ -833,8 +834,9 @@ std::expected<SpatialShape, std::string> KvUpdateThree(const Instance& in, Spati
     return std::unexpected("cache.kv_update pos shape must be [T_new, layers, 1, 1]");
   return cache;
 }
-std::expected<SpatialShape, std::string> KvUpdateShape(const Instance&, SpatialShape,
-                                                       std::optional<SpatialShape>) {
+std::expected<SpatialShape, std::string> KvUpdateShape(const Instance& /*in*/,
+                                                       SpatialShape /*shape*/,
+                                                       std::optional<SpatialShape> /*aux*/) {
   return std::unexpected("cache.kv_update requires pos carry operand");
 }
 std::expected<SpatialValue, std::string> KvUpdateEmit(SpatialFragment& f) {
@@ -863,7 +865,7 @@ std::expected<SpatialValue, std::string> KvUpdateEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> KvUpdateReference(SpatialRefIO& io) {
   auto shape = KvUpdateThree(io.instance, io.shape, io.auxiliary_shape, io.carry_shape);
-  if (!shape || !io.weights.empty() || !io.kernel.empty() || !io.bias.empty())
+  if (!shape || !io.auxiliary_shape || !io.weights.empty() || !io.kernel.empty() || !io.bias.empty())
     return std::unexpected("cache.kv_update reference operands differ");
   const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
   const auto layer = static_cast<std::uint64_t>(io.instance.params.Int("layer"));

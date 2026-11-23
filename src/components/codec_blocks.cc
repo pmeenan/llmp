@@ -424,9 +424,9 @@ std::vector<float> ApplyWeightNormRef(std::span<const float> wv, std::span<const
   std::vector<float> out(wv.size());
   for (std::uint64_t o = 0; o < outer; ++o) {
     double sum_sq = 0.0;
-    const std::size_t base = static_cast<std::size_t>(o * inner);
+    const auto base = static_cast<std::size_t>(o * inner);
     for (std::uint64_t i = 0; i < inner; ++i) {
-      const double v = static_cast<double>(wv[base + i]);
+      const auto v = static_cast<double>(wv[base + i]);
       sum_sq += v * v;
     }
     const double s = static_cast<double>(wg[o]) / std::sqrt(sum_sq);
@@ -1136,6 +1136,7 @@ std::expected<SpatialValue, std::string> PoolSeqEmit(SpatialFragment& f) {
     const auto sd_rep = b.Repeat(sd, rep_shape);
     return SpatialValue{b.Concat(b.Concat(x, mean_rep, 2), sd_rep, 2), *out};
   }
+  if (!f.auxiliary) return std::unexpected("pool.sequence operands differ");
   const auto w =
       b.SoftMax(b.Cont(f.auxiliary->tensor), {}, {}, ir::SoftMaxParams{.scale = 1.0F});
   const auto mean = b.SumRows(b.Mul(w, x));
@@ -1246,9 +1247,9 @@ std::expected<void, std::string> MulSpatialReference(SpatialRefIO& io) {
     for (std::uint64_t c = 0; c < a.channels; ++c)
       for (std::uint64_t h = 0; h < a.height; ++h)
         for (std::uint64_t w = 0; w < a.width; ++w) {
-          const std::size_t ia =
+          const auto ia =
               static_cast<std::size_t>(w + (a.width * (h + (a.height * (c + (a.channels * n))))));
-          const std::size_t ib = static_cast<std::size_t>(
+          const auto ib = static_cast<std::size_t>(
               (w % b.width) +
               (b.width * ((h % b.height) +
                           (b.height * ((c % b.channels) + (b.channels * (n % b.images)))))));
@@ -1350,7 +1351,9 @@ std::expected<void, std::string> LstmSeqReference(SpatialRefIO& io) {
     const auto& w_hh = (*w)[base + 1];
     const auto& b_ih = (*w)[base + 2];
     const auto& b_hh = (*w)[base + 3];
-    std::vector<double> hs(h, 0.0), cs(h, 0.0), z(4 * h, 0.0);
+    std::vector<double> hs(h, 0.0);
+    std::vector<double> cs(h, 0.0);
+    std::vector<double> z(4 * h, 0.0);
     for (std::uint64_t step = 0; step < t; ++step) {
       const std::uint64_t pos = reverse ? (t - 1 - step) : step;
       for (std::uint64_t r = 0; r < 4 * h; ++r) {
@@ -1457,9 +1460,11 @@ std::expected<void, std::string> AdainReference(SpatialRefIO& io) {
   const double eps = static_cast<float>(io.instance.params.Real("eps"));
   const auto& weight = (*w)[0];
   const auto& bias = (*w)[1];
-  std::vector<double> gamma(c, 0.0), beta(c, 0.0);
+  std::vector<double> gamma(c, 0.0);
+  std::vector<double> beta(c, 0.0);
   for (std::uint64_t ch = 0; ch < c; ++ch) {
-    double g = bias[ch], be = bias[c + ch];
+    double g = bias[ch];
+    double be = bias[c + ch];
     for (std::uint64_t j = 0; j < sd; ++j) {
       g += static_cast<double>(weight[j + (sd * ch)]) * io.auxiliary[j];
       be += static_cast<double>(weight[j + (sd * (c + ch))]) * io.auxiliary[j];
@@ -1541,7 +1546,7 @@ std::expected<void, std::string> SnakeAlphaReference(SpatialRefIO& io) {
   io.output.resize(io.input.size());
   for (std::uint64_t n = 0; n < io.shape.images; ++n)
     for (std::uint64_t ch = 0; ch < c; ++ch) {
-      const double a = static_cast<double>(alpha[ch]);
+      const auto a = static_cast<double>(alpha[ch]);
       for (std::uint64_t i = 0; i < plane; ++i) {
         const auto at = i + (plane * (ch + (c * n)));
         const double s = std::sin(io.input[at] * a);
@@ -1723,7 +1728,9 @@ std::expected<SpatialValue, std::string> IstftEmit(SpatialFragment& f) {
   const auto length = out->width;
   const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, 2 * bins}));
   const auto xt = b.Cont(b.Transpose(x));  // [2*bins, t]
-  const std::array<std::uint64_t, 4> xst{4, 4 * 2 * bins, 4 * 2 * bins * t, 4 * 2 * bins * t};
+  const std::array<std::uint64_t, 4> xst{4, std::uint64_t{4} * 2 * bins,
+                                         std::uint64_t{4} * 2 * bins * t,
+                                         std::uint64_t{4} * 2 * bins * t};
   const auto a = b.Cont(b.View(xt, ir::ShapeOf({bins, t}), xst, 0));
   const auto c = b.Cont(b.View(xt, ir::ShapeOf({bins, t}), xst, 4 * bins));
   ir::TensorId re = a;

@@ -96,7 +96,7 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
       io.output[i] = static_cast<float>(0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)));
     } else if (activation == "gelu_tanh") {
       constexpr double kSqrt2OverPi = 0.7978845608028654;
-      const double xd = static_cast<double>(x);
+      const auto xd = static_cast<double>(x);
       io.output[i] =
           0.5 * xd * (1.0 + std::tanh(kSqrt2OverPi * (xd + (0.044715 * xd * xd * xd))));
     } else if (activation == "tanh") {
@@ -611,7 +611,7 @@ std::expected<void, std::string> SliceSpatialReference(SpatialRefIO& io) {
     const auto sliced = SliceRows(io.instance, io.shape.channels);
     if (!sliced) return std::unexpected("spatial channel slice reference blocks");
     const auto [start, count] = *sliced;
-    const std::size_t plane = static_cast<std::size_t>(io.shape.width * io.shape.height);
+    const auto plane = static_cast<std::size_t>(io.shape.width * io.shape.height);
     const std::size_t in_img = plane * static_cast<std::size_t>(io.shape.channels);
     const std::size_t out_img = plane * static_cast<std::size_t>(count);
     io.output.resize(out_img * static_cast<std::size_t>(io.shape.images));
@@ -646,7 +646,8 @@ std::expected<void, std::string> ConcatSpatialReference(SpatialRefIO& io) {
     if (io.shape.images == io.auxiliary_shape->images)
       return RunSpatialStreamReference<true, true>(io);
     SpatialRefIO expanded = io;
-    std::vector<double> in_buf, aux_buf;
+    std::vector<double> in_buf;
+    std::vector<double> aux_buf;
     if (expanded.shape.images == 1) {
       in_buf = repeat_images(io.input, out->images);
       expanded.input = in_buf;
@@ -662,7 +663,8 @@ std::expected<void, std::string> ConcatSpatialReference(SpatialRefIO& io) {
     return r;
   }
   RefIO ref{.instance = &io.instance};
-  std::vector<double> in_buf, aux_buf;
+  std::vector<double> in_buf;
+  std::vector<double> aux_buf;
   std::span<const double> in_span = io.input;
   std::span<const double> aux_span = io.auxiliary;
   if (io.shape.images != out->images) {

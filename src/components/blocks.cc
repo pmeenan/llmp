@@ -1126,7 +1126,7 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     const std::span<const float> rbias = io.weights.at(kRnnBias);
     const std::uint64_t rank = rbias.size() / 3;
     if (rank == 0 || rbias.size() != 3 * rank ||
-        rproj.size() != (2 * rank + 2 * width) * (3 * rank) ||
+        rproj.size() != ((2 * rank) + (2 * width)) * (3 * rank) ||
         io.side.size() != width * io.segments.size()) {
       return std::unexpected("head reference: markov_rnn weight or side shapes");
     }
@@ -1160,16 +1160,16 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
       for (std::uint32_t i = 0; i < seg.outputs; ++i, ++col) {
         const std::span<const double> hi = std::span(selected).subspan(col * width, width);
         std::vector<double> rnn_in;
-        rnn_in.reserve(2 * rank + 2 * width);
+        rnn_in.reserve((2 * rank) + (2 * width));
         rnn_in.insert(rnn_in.end(), state.begin(), state.end());
-        if (prev < 0 || static_cast<std::uint64_t>(prev) * rank + rank > w1.size()) {
+        if (prev < 0 || (static_cast<std::uint64_t>(prev) * rank) + rank > w1.size()) {
           return std::unexpected("head reference: markov_rnn prev token out of range");
         }
         for (std::uint64_t j = 0; j < rank; ++j)
           rnn_in.push_back(static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + j]));
         rnn_in.insert(rnn_in.end(), hi.begin(), hi.end());
         rnn_in.insert(rnn_in.end(), frnn.begin(), frnn.end());
-        std::vector<double> raw = Product(rproj, 2 * rank + 2 * width, 3 * rank, rnn_in);
+        std::vector<double> raw = Product(rproj, (2 * rank) + (2 * width), 3 * rank, rnn_in);
         for (std::uint64_t j = 0; j < 3 * rank; ++j) raw[j] += static_cast<double>(rbias[j]);
         std::vector<double> latent(rank);
         for (std::uint64_t j = 0; j < rank; ++j) {

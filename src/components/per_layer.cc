@@ -100,7 +100,9 @@ constexpr std::array kSideRoles{
 };
 
 struct SideDims {
-  std::uint64_t width, row, layers;
+  std::uint64_t width = 0;
+  std::uint64_t row = 0;
+  std::uint64_t layers = 0;
   bool projection_only = false;
   std::uint64_t values() const { return row * layers; }
 };
