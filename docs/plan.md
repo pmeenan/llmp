@@ -2247,6 +2247,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         C1/C2/C4) landed ([report](experiments/m35-f11-nemotron/README.md)). Speed gate vs vLLM v0.33.0 remains open
         (8K prefill `0.309x`, 8K decode `0.886x`, 1K C1/C2/C4 `0.900x`/`0.788x`/`0.697x`): needs shared chunked Mamba2
         SSD prefill, batched multi-slot Mamba2 decode, and fused ungated `relu2` MoE before approval in `approvals.cc`.
+      - [ ] **NB-Lightning Nemotron 3.5 Lightning 30B-A3B NVFP4** (`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962`,
+        artifact `e8ffa1da…`): bring-up, smoke, 4-slot contamination (`greedy_ok: true` C1/C2/C4), Q-gate baseline, and
+        D-085 speed baseline vs vLLM v0.33.0 recorded ([report](experiments/m35-nb-lightning/README.md)). Q-gate vs vLLM
+        `--kv-cache-dtype auto` (`float8_e4m3fn` KV in vLLM vs F16 KV in native; native lower PPL on 6/6 pairs, `hard`
+        `52–56`/`35` short and `338–358`/`337` depth) and D-085 speed (8K prefill `0.338x`, 8K decode `0.771x`, 1K
+        C1/C2/C4 `0.793x`/`0.663x`/`0.600x`) remain open pending shared Mamba2/MoE optimizations and Q-gate follow-up
+        before approval in `approvals.cc`.
       - [ ] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
         mixed-precision modelopt) against vLLM, with F11's Nemotron work (Mamba2/NVFP4 grouped MoE);
         its LiLiCorr head stays P2e.

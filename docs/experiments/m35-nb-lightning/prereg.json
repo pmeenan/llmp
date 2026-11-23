@@ -1,0 +1,31 @@
+{
+ "format": "llmp-nb-lightning-prereg/1",
+ "name": "Nemotron 3.5 Lightning 30B-A3B NVFP4: bring-up, quality gate, 4-slot contamination, and speed gate against vLLM",
+ "written": "2026-11-22, before any reference or native model run of this slice",
+ "checkpoint": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee7596271d1495f6992ae224aefde4410e816b8 (ModelOpt MIXED_PRECISION: 23 Mamba2 with FP8 in_proj/out_proj, 6 NoPE Attention in BF16, 23 MoE with 128 NVFP4 experts, 6 active, 1 NVFP4 shared expert, routed_scaling_factor 2.5, NVFP4 lm_head; mtp.* excluded)",
+ "reference": "vLLM v0.33.0 (llmp-vllm-reference:20261103, sha256:f2720b385c1f3ad2e7ea16edba811a6936115a9ed6c977f8fba0f2cd9d4b34b8)",
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "ids": "checkpoint tokenizer.json via transformers in llmp-vllm-reference:20261103: BOS 1 then corpus IDs without special tokens; every engine scores the same IDs",
+ "phases": {
+  "short": {
+   "ids": 1024,
+   "targets": 1023
+  },
+  "depth": {
+   "ids": 9216,
+   "targets": 9215
+  }
+ },
+ "quality": {
+  "native_geometry": "llmp-runtime, one slot, prefill chunk 512, F16 K/V, production defaults otherwise",
+  "reference_geometry": "vLLM v0.33.0, max-num-seqs 1, --enforce-eager, --kv-cache-dtype auto, raw_logprobs, at three max-num-batched-tokens geometries: 512, 1024, and 2048",
+  "bounds_rule": "per phase, from vLLM's own spread over all six ordered pairs of its three geometries (logits.py compare, 0.5-nat two-way near-tie rule): max_hard_mismatches = max(1, ceil(1.25 * worst_hard)); max_mean_abs_nll_diff = ceil(worst_mean * 1.25 * 1000) / 1000; max_abs_ppl_delta_pct = max(1.0, round(worst_ppl * 1.25, 4)); near_tie 0.5. Written by gate.sh vllm-bounds before any native run, never edited.",
+  "contamination": "4 concurrent slots on llmp-runtime (1,024-token prompts, 64 generated tokens, greedy temperature=0): every batched slot must match its solo greedy output token-for-token (or diverge only at a solo near-tie < 0.5 nats) with 0 cross-slot contamination."
+ },
+ "speed": {
+  "comparator": "vLLM v0.33.0 on the same checkpoint and Spark, --max-model-len 16384, --gpu-memory-utilization 0.85, CUDA graphs on, no prefix cache, --kv-cache-dtype auto; native: production defaults, F16 K/V, context 16384",
+  "c1": "bench.py speed --depths 8192 --gen 128 --repeats 3 --warmup, max-num-seqs 1 / one slot: prefill tok/s and decode tok/s, medians of repeats",
+  "batch": "bench.py batch --cells 1,2,4 --prompt 1024 --gen 128, max-num-seqs 4 / four slots: aggregate decode tok/s and wall tok/s per cell; greedy_ok recorded",
+  "rule": "D-085: native tok/s >= comparator tok/s / 1.10 (>= 0.909x) per cell (whole-run wall throughput may judge a concurrency cell per AGENTS.md rule 11)"
+ }
+}

@@ -1884,5 +1884,28 @@ TEST(ImportModelsTest, NemotronSuper120BNvfp4NormalizesCleanly) {
   EXPECT_EQ(plan->spec().stages[0].layers.size(), 88U);
 }
 
+TEST(ImportModelsTest, NemotronLightning30BNvfp4NormalizesCleanly) {
+  std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee7596271d1495f6992ae224aefde4410e816b8";
+  if (!Exists(dir / "config.json")) {
+    GTEST_SKIP() << "Nemotron 3.5 Lightning 30B NVFP4 checkpoint not present";
+  }
+  auto checkpoint = ReadCheckpoint(dir);
+  ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->container, "safetensors");
+  EXPECT_EQ(checkpoint->architecture, "nemotron_h");
+
+  auto plan = Normalize(*checkpoint, {4ULL << 30U, 1ULL << 48U});
+  if (!plan.has_value() && plan.error().item < checkpoint->tensors.size()) {
+    ADD_FAILURE() << "failed item[" << plan.error().item
+                  << "]: " << checkpoint->tensors[plan.error().item].name;
+  }
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  EXPECT_EQ(plan->canonical().architecture, "nemotron_h");
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  EXPECT_EQ(plan->spec().stages[0].layers.size(), 52U);
+}
+
 }  // namespace
 }  // namespace llmp::import

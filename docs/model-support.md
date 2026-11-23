@@ -2196,10 +2196,12 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   `activation = "relu2"` and `ungated = true`, and LatentMoE projection `latent_dim = 1024`).
 - **Checkpoints:** `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54` (artifact
   `ba2b9951…`, 88 layers: 40 Mamba2, 8 NoPE Attention, 40 LatentMoE with 512 NVFP4 experts, 22
-  active), `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`, and
-  `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B` across GGUF, NVFP4, MLX 4-bit
-  (`8bbcb5b6...`), and EXL3 formats.
-- **Status (`Nemotron 3 Super 120B NVFP4`: Q-gated / contamination clean, speed open, not approved; others `Spec & Importer Only`):**
+  active), `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962` (artifact `e8ffa1da…`,
+  52 layers: 23 Mamba2, 6 NoPE Attention, 23 MoE with 128 weight-only NVFP4 experts, 6 active,
+  NVFP4 `lm_head`), `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`, and
+  `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B` across GGUF, MLX 4-bit (`8bbcb5b6...`), and EXL3
+  formats.
+- **Status (`Nemotron 3 Super 120B NVFP4`: Q-gated / contamination clean, speed open, not approved; `Nemotron 3.5 Lightning 30B NVFP4`: brought up / contamination clean, Q-gate & speed open, not approved; others `Spec & Importer Only`):**
   - `F11-Nemotron` ([report](experiments/m35-f11-nemotron/README.md)): real-weight Q-gate against
     vLLM v0.33.0 (`b512`/`b1024`/`b2048`) passes short 3/3 (`mean |dNLL| 0.141-0.146 <= 0.229`,
     `hard 13-18 <= 33`, `PPL -1.53% to +0.52%`) and depth 2/3 (`b1024`/`b2048` PASS; `b512`
@@ -2210,6 +2212,17 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     (`0.309x`), 8K decode `14.04 vs 15.85` (`0.886x`), 1K C1/C2/C4 decode `14.18/21.28/29.51` vs
     `15.76/27.01/42.34` (`0.900x`/`0.788x`/`0.697x`); speed parity stays open (chunked Mamba2 SSD
     prefill, batched multi-slot Mamba2 decode, fused ungated `relu2` MoE).
+  - `NB-Lightning` ([report](experiments/m35-nb-lightning/README.md)): `Nemotron-3.5-Lightning-30B-A3B-NVFP4`
+    imports cleanly (`e8ffa1da…`, 18 GiB, 0 primitive fallbacks), passes smoke and 4-slot
+    contamination (`bench.py batch` C1/C2/C4 `greedy_ok: true`). Q-gate vs vLLM v0.33.0
+    (`--kv-cache-dtype auto` -> `float8_e4m3fn` KV in vLLM vs F16 KV in native) shows lower PPL
+    for native on all 6/6 pairs (`13.73` vs `13.98–14.27` short; `20.00` vs `20.12–20.26` depth),
+    with depth `mean |dNLL| 0.204–0.207 <= 0.226` but `hard` (`52–56` vs `35` short; `338–358` vs
+    `337` depth) and short `mean |dNLL|` (`0.227–0.232` vs `0.197`) above vLLM's self-spread
+    (open for matched-KV/truth follow-up). Speed vs vLLM v0.33.0 on `spark` (`nb-light-speed3`):
+    8K prefill `2,291.5 vs 6,783.5 tok/s` (`0.338x`), 8K decode `61.03 vs 79.20` (`0.771x`), 1K
+    C1/C2/C4 decode `62.20/83.05/107.25` vs `78.47/125.18/178.88` (`0.793x`/`0.663x`/`0.600x`);
+    stays open for shared Mamba2/MoE speed parity.
   - Mapping/component history:
     ([Mamba2 report](experiments/m35-mla-kda-and-mamba2-components/README.md),
     [Nemotron-H report](experiments/m35-nemotron-h-mapping/README.md),

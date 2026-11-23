@@ -2897,6 +2897,22 @@ TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
   EXPECT_EQ(pattern_spec->stages[0].layers[1].components[0].kind, "attention.dense");
   EXPECT_EQ(pattern_spec->stages[0].layers[2].components[0].kind, "ffn.moe");
 
+  // Also verify non-latent MoE with routed_scaling_factor = 2.5 (e.g., Nemotron 3.5 Lightning).
+  std::vector<SourceValue> lightning_values = values;
+  for (auto& kv : lightning_values) {
+    if (kv.key == "nemotron_h.expert_weights_scale") {
+      kv.value = 2.5;
+    }
+  }
+  const auto lightning_spec = Synthesize(mappings::NemotronHMapping(), source, lightning_values);
+  ASSERT_TRUE(lightning_spec.has_value()) << lightning_spec.error();
+  const ComponentRef& moe_comp = lightning_spec->stages[0].layers[2].components[0];
+  EXPECT_EQ(moe_comp.kind, "ffn.moe");
+  const Param* route_scale = moe_comp.Find("route_scale");
+  ASSERT_NE(route_scale, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(route_scale->value), 2.5);
+  EXPECT_EQ(moe_comp.Find("latent_dim"), nullptr);
+
   // Negative cases for LayerTypeCode::symbol: unknown char, short/empty, non-string.
   for (const std::string bad : {"M?E", "M*", ""}) {
     pattern_values[3] = {.key = "nemotron_h.layer_types", .value = bad};
