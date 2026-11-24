@@ -48,7 +48,7 @@ std::expected<std::filesystem::path, std::string> WriteSpillAtomic(
         std::format("cannot create video spill dir {}: {}", spill_dir.string(), ec.message()));
   }
   (void)::chmod(spill_dir.c_str(), 0700);
-  const std::filesystem::path final_path = spill_dir / std::format("{}.mp4", job_id);
+  std::filesystem::path final_path = spill_dir / std::format("{}.mp4", job_id);
   const std::uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
   const std::filesystem::path tmp_path =
       spill_dir / std::format(".{}.{}.{}.tmp", job_id, static_cast<long>(::getpid()), seq);
@@ -56,7 +56,7 @@ std::expected<std::filesystem::path, std::string> WriteSpillAtomic(
       ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0) {
     return std::unexpected(std::format("cannot open video spill file {}: {}", tmp_path.string(),
-                                       std::strerror(errno)));
+                                       std::error_code(errno, std::generic_category()).message()));
   }
   const auto* ptr = reinterpret_cast<const char*>(bytes.data());
   std::size_t remaining = bytes.size();
@@ -67,7 +67,8 @@ std::expected<std::filesystem::path, std::string> WriteSpillAtomic(
       const int err = errno;
       ::close(fd);
       ::unlink(tmp_path.c_str());
-      return std::unexpected(std::format("video spill write failed: {}", std::strerror(err)));
+      return std::unexpected(std::format("video spill write failed: {}",
+                                         std::error_code(err, std::generic_category()).message()));
     }
     ptr += n;
     remaining -= static_cast<std::size_t>(n);
@@ -75,12 +76,14 @@ std::expected<std::filesystem::path, std::string> WriteSpillAtomic(
   if (::close(fd) != 0) {
     const int err = errno;
     ::unlink(tmp_path.c_str());
-    return std::unexpected(std::format("video spill close failed: {}", std::strerror(err)));
+    return std::unexpected(std::format("video spill close failed: {}",
+                                       std::error_code(err, std::generic_category()).message()));
   }
   if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
     const int err = errno;
     ::unlink(tmp_path.c_str());
-    return std::unexpected(std::format("video spill rename failed: {}", std::strerror(err)));
+    return std::unexpected(std::format("video spill rename failed: {}",
+                                       std::error_code(err, std::generic_category()).message()));
   }
   return final_path;
 }
@@ -89,8 +92,8 @@ std::expected<std::vector<std::byte>, std::string> ReadSpillFile(const std::file
                                                                  std::uint64_t expected_size) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) {
-    return std::unexpected(
-        std::format("cannot open video spill file {}: {}", path.string(), std::strerror(errno)));
+    return std::unexpected(std::format("cannot open video spill file {}: {}", path.string(),
+                                       std::error_code(errno, std::generic_category()).message()));
   }
   struct stat st{};
   if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {

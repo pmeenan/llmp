@@ -58,7 +58,7 @@ std::uint32_t MiniMaxH3AlignNumFrames(std::uint32_t num_frames, std::uint32_t cl
 std::uint32_t MiniMaxH3VideoLatentFrames(std::uint32_t aligned_num_frames,
                                          std::uint32_t clip_length,
                                          std::uint32_t tokens_chunk_size) {
-  return ((aligned_num_frames - tokens_chunk_size) / clip_length) * tokens_chunk_size + 2;
+  return (((aligned_num_frames - tokens_chunk_size) / clip_length) * tokens_chunk_size) + 2;
 }
 
 std::uint32_t MiniMaxH3AudioLatentFrames(std::uint32_t num_frames, std::uint32_t fps,
@@ -81,7 +81,7 @@ MiniMaxH3Schedule BuildMiniMaxH3Schedule(std::uint32_t num_inference_steps, floa
     }
   }
   out.sigmas = std::move(sigmas);
-  out.timesteps.reserve(out.sigmas.size() > 0 ? out.sigmas.size() - 1 : 0);
+  out.timesteps.reserve(!out.sigmas.empty() ? out.sigmas.size() - 1 : 0);
   for (std::size_t i = 0; i + 1 < out.sigmas.size(); ++i) {
     out.timesteps.push_back(1.0f - out.sigmas[i]);
   }
@@ -106,7 +106,7 @@ std::vector<float> MiniMaxH3TimestepSinusoid(std::span<const float> timesteps,
   std::vector<float> out(n_t * freq_dim, 0.0f);
   const double log_max = std::log(10000.0);
   for (std::uint32_t k = 0; k < half; ++k) {
-    const float freq =
+    const auto freq =
         static_cast<float>(std::exp(-log_max * static_cast<double>(k) / static_cast<double>(half)));
     for (std::size_t i = 0; i < n_t; ++i) {
       const float arg = timesteps[i] * freq;
@@ -177,7 +177,7 @@ std::vector<float> MiniMaxH3DitRopeCosSin(std::uint32_t num_text, std::uint32_t 
   std::vector<float> table(static_cast<std::size_t>(seq_len) * 2 * rotary_dim, 0.0f);
   for (std::uint32_t r = 0; r < seq_len; ++r) {
     for (std::uint32_t axis = 0; axis < 3; ++axis) {
-      const float p = static_cast<float>(pos[r][axis]);
+      const auto p = static_cast<float>(pos[r][axis]);
       for (std::uint32_t k = 0; k < rope_freq_dim; ++k) {
         const float angle = p * inv_freq[k];
         const float c = std::cos(angle);
@@ -210,7 +210,7 @@ std::vector<float> MiniMaxH3VaeRopeCosSin(std::uint32_t num_frames, std::uint32_
   }
 
   std::vector<float> table(static_cast<std::size_t>(seq_len) * 2 * rotary_dim, 0.0f);
-  const float two_pi = static_cast<float>(2.0 * std::numbers::pi);
+  const auto two_pi = static_cast<float>(2.0 * std::numbers::pi);
 
   const auto write_row = [&](std::uint32_t r, float pt, float ph, float pw) {
     const std::array<float, 3> coords{pt, ph, pw};
@@ -265,10 +265,10 @@ std::vector<float> MiniMaxH3PatchifyVideoLatents(std::span<const float> latents_
             for (std::uint32_t px = 0; px < patch_w; ++px) {
               const std::uint32_t ch_out = (c * patch_h * patch_w) + (py * patch_w) + px;
               const std::size_t src_idx =
-                  ((((static_cast<std::size_t>(c) * num_frames) + t) * height +
-                    (gy * patch_h + py)) *
-                   width) +
-                  (gx * patch_w + px);
+                  ((((((static_cast<std::size_t>(c) * num_frames) + t) * height) +
+                     ((gy * patch_h) + py)) *
+                    width) +
+                   ((gx * patch_w) + px));
               out[row + (static_cast<std::size_t>(num_rows) * ch_out)] = latents_cthw[src_idx];
             }
           }
@@ -296,10 +296,10 @@ std::vector<float> MiniMaxH3UnpatchifyVideoLatents(std::span<const float> rows_p
             for (std::uint32_t px = 0; px < patch_w; ++px) {
               const std::uint32_t ch_in = (c * patch_h * patch_w) + (py * patch_w) + px;
               const std::size_t dst_idx =
-                  ((((static_cast<std::size_t>(c) * num_frames) + t) * height +
-                    (gy * patch_h + py)) *
-                   width) +
-                  (gx * patch_w + px);
+                  ((((((static_cast<std::size_t>(c) * num_frames) + t) * height) +
+                     ((gy * patch_h) + py)) *
+                    width) +
+                   ((gx * patch_w) + px));
               out[dst_idx] = rows_planar[row + (static_cast<std::size_t>(num_rows) * ch_in)];
             }
           }
@@ -327,12 +327,12 @@ std::vector<float> MiniMaxH3UnpackVaeClip(std::span<const float> proj_out_planar
           for (std::uint32_t pt = 0; pt < patch_t; ++pt) {
             for (std::uint32_t py = 0; py < patch_s; ++py) {
               for (std::uint32_t px = 0; px < patch_s; ++px) {
-                const std::uint32_t ch = ((((c * patch_t) + pt) * patch_s) + py) * patch_s + px;
+                const std::uint32_t ch = (((((c * patch_t) + pt) * patch_s) + py) * patch_s) + px;
                 const std::size_t dst =
-                    ((((static_cast<std::size_t>(c) * out_t) + (lt * patch_t + pt)) * out_h +
-                      (lh * patch_s + py)) *
-                     out_w) +
-                    (lw * patch_s + px);
+                    ((((((static_cast<std::size_t>(c) * out_t) + ((lt * patch_t) + pt)) * out_h) +
+                       ((lh * patch_s) + py)) *
+                      out_w) +
+                     ((lw * patch_s) + px));
                 out[dst] = proj_out_planar[row + (static_cast<std::size_t>(total_rows) * ch)];
               }
             }
@@ -353,8 +353,8 @@ MiniMaxH3TilePlan MiniMaxH3SplitTiles(std::uint32_t length, std::uint32_t tile_s
     return plan;
   }
   std::uint32_t num_tiles = (length + tile_size - 1) / tile_size;
-  while (static_cast<std::int64_t>(tile_size) * num_tiles -
-             static_cast<std::int64_t>(min_overlap) * (num_tiles - 1) -
+  while ((static_cast<std::int64_t>(tile_size) * num_tiles) -
+             (static_cast<std::int64_t>(min_overlap) * (num_tiles - 1)) -
              static_cast<std::int64_t>(length) <
          0) {
     ++num_tiles;
@@ -384,24 +384,28 @@ std::vector<float> MiniMaxH3BlendCTHW(std::span<const float> a, std::uint32_t c,
   const std::size_t need_a = static_cast<std::size_t>(c) * ta * ha * wa;
   const std::size_t need_b = static_cast<std::size_t>(c) * tb * hb * wb;
   if (a.size() < need_a || b.size() < need_b) return out;
-  const std::uint32_t dim_a = dim == 1 ? ta : (dim == 2 ? ha : wa);
-  const std::uint32_t dim_b = dim == 1 ? tb : (dim == 2 ? hb : wb);
+  const auto pick_dim = [dim](std::uint32_t t, std::uint32_t h, std::uint32_t w) {
+    if (dim == 1) return t;
+    return dim == 2 ? h : w;
+  };
+  const std::uint32_t dim_a = pick_dim(ta, ha, wa);
+  const std::uint32_t dim_b = pick_dim(tb, hb, wb);
   const std::uint32_t ext = std::min({dim_a, dim_b, blend_extent});
   if (ext == 0) return out;
   for (std::uint32_t ci = 0; ci < c; ++ci) {
     for (std::uint32_t ti = 0; ti < (dim == 1 ? ext : tb); ++ti) {
       for (std::uint32_t hi = 0; hi < (dim == 2 ? ext : hb); ++hi) {
         for (std::uint32_t wi = 0; wi < (dim == 3 ? ext : wb); ++wi) {
-          const std::uint32_t pos = dim == 1 ? ti : (dim == 2 ? hi : wi);
+          const std::uint32_t pos = pick_dim(ti, hi, wi);
           const float wb_val = static_cast<float>(pos) / static_cast<float>(ext);
           const float wa_val = 1.0f - wb_val;
           const std::uint32_t ta_i = dim == 1 ? (ta - ext + pos) : ti;
           const std::uint32_t ha_i = dim == 2 ? (ha - ext + pos) : hi;
           const std::uint32_t wa_i = dim == 3 ? (wa - ext + pos) : wi;
           const std::size_t idx_a =
-              ((((static_cast<std::size_t>(ci) * ta) + ta_i) * ha) + ha_i) * wa + wa_i;
+              ((((((static_cast<std::size_t>(ci) * ta) + ta_i) * ha) + ha_i) * wa) + wa_i);
           const std::size_t idx_b =
-              ((((static_cast<std::size_t>(ci) * tb) + ti) * hb) + hi) * wb + wi;
+              ((((((static_cast<std::size_t>(ci) * tb) + ti) * hb) + hi) * wb) + wi);
           out[idx_b] = (a[idx_a] * wa_val) + (b[idx_b] * wb_val);
         }
       }
@@ -418,7 +422,7 @@ std::vector<std::uint8_t> MiniMaxH3PostprocessRgb24(std::span<const float> video
   for (std::uint32_t t = 0; t < num_frames; ++t) {
     for (std::uint32_t y = 0; y < height; ++y) {
       for (std::uint32_t x = 0; x < width; ++x) {
-        const std::size_t pix = ((static_cast<std::size_t>(t) * height) + y) * width + x;
+        const std::size_t pix = (((static_cast<std::size_t>(t) * height) + y) * width) + x;
         for (std::uint32_t ch = 0; ch < 3; ++ch) {
           const float v = (video_cthw[(ch * plane) + pix] * kImagenetStd[ch]) + kImagenetMean[ch];
           const float clamped = std::clamp(v, 0.0f, 1.0f);

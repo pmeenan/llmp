@@ -133,7 +133,9 @@ std::expected<std::vector<co::BoundTensor>, std::string> BuildTensorTable(
     });
     if (found == artifact.resources().end())
       return Err(std::format("video artifact lacks tensor {}", t.name));
-    table.push_back({.name = t.name, .format = *found->format});
+    const auto& fmt = found->format;
+    if (!fmt.has_value()) return Err(std::format("video artifact lacks tensor {}", t.name));
+    table.push_back({.name = t.name, .format = *fmt});
   }
   return table;
 }
@@ -190,7 +192,7 @@ std::vector<float> StitchSpatialTiles(const std::vector<std::vector<std::vector<
           for (std::uint32_t y = 0; y < keep_h; ++y) {
             const std::size_t src_off = ((((std::size_t{c} * frames) + f) * th) + y) * tw;
             const std::size_t dst_off =
-                ((((std::size_t{c} * frames) + f) * full_h) + (dst_y + y)) * full_w + dst_x;
+                (((((std::size_t{c} * frames) + f) * full_h) + (dst_y + y)) * full_w) + dst_x;
             std::memcpy(out.data() + dst_off, cur.data() + src_off, keep_w * sizeof(float));
           }
         }
@@ -297,7 +299,9 @@ StagedVideo::StagedVideo(en::PagedNode& node, const config::ModelEntry& entry,
 
 StagedVideo::~StagedVideo() {
   if (execution_) {
-    (void)execution_->Release();
+    if (auto r = execution_->Release(); !r && log_) {
+      log_(std::format("video release failed: {}", r.error()));
+    }
   }
 }
 
@@ -627,7 +631,9 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
                        elapsed_s()));
     }
     if (auto prev = execution_->weights(); !prev.empty()) {
-      (void)node_.Evict(std::move(prev));
+      if (auto ev = node_.Evict(std::move(prev)); !ev && log_) {
+        log_(std::format("video stage eviction skipped: {}", ev.error()));
+      }
     }
     const std::size_t want_bytes = std::size_t{n_text} * p.text.OutputWidth() * sizeof(float);
     if (prompt_embeds_bytes.size() != want_bytes)
@@ -714,7 +720,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
         co::SpatialInput{0, 2, {1, 2, p.denoiser.timestep_dim, 1}},
         co::SpatialInput{0, 3, {1, seq_len, 1, 1}, format::Encoding::kI32},
         co::SpatialInput{0, 4, {1, seq_len, 1, 1}, format::Encoding::kI32},
-        co::SpatialInput{0, 5, {1, seq_len, 2 * rotary_dim, 1}},
+        co::SpatialInput{0, 5, {1, seq_len, std::uint64_t{2} * rotary_dim, 1}},
     };
     struct Keep {
       std::shared_ptr<std::map<ir::WeightRef, std::uint32_t>> res;
@@ -753,7 +759,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
         en::StagedPort{.format = DenseI32({1, seq_len, 1, 1}),
                        .initial = BytesOfInts(timestep_indices),
                        .persistent = true},
-        en::StagedPort{.format = DenseF32({1, seq_len, 2 * rotary_dim, 1}),
+        en::StagedPort{.format = DenseF32({1, seq_len, std::uint64_t{2} * rotary_dim, 1}),
                        .initial = BytesOfFloats(dit_rope),
                        .persistent = true},
     };
@@ -815,7 +821,9 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
                        elapsed_s()));
     }
     if (auto prev = execution_->weights(); !prev.empty()) {
-      (void)node_.Evict(std::move(prev));
+      if (auto ev = node_.Evict(std::move(prev)); !ev && log_) {
+        log_(std::format("video stage eviction skipped: {}", ev.error()));
+      }
     }
   }
 
@@ -843,8 +851,8 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   const std::uint32_t tokens_chunk_size = (clip_length + temporal_ratio - 1) / temporal_ratio;  // 5
   const std::uint32_t token_overlap =
       (tokens_chunk_size - (token_drop % tokens_chunk_size)) % tokens_chunk_size;  // 2
-  const std::uint32_t frame_overlap = (token_overlap * temporal_ratio > frame_pre_padding)
-                                          ? (token_overlap * temporal_ratio - frame_pre_padding)
+  const std::uint32_t frame_overlap = ((token_overlap * temporal_ratio) > frame_pre_padding)
+                                          ? ((token_overlap * temporal_ratio) - frame_pre_padding)
                                           : 0U;                               // 5
   const std::uint32_t chunk_num_frames = tokens_chunk_size * temporal_ratio;  // 20
   const std::uint32_t clip_lat_frames = tokens_chunk_size + token_overlap;    // 7
@@ -861,8 +869,8 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   for (std::uint32_t c = 0; c < p.vae.z_dim; ++c) {
     for (std::uint32_t t = 0; t < t_lat_padded; ++t) {
       const std::uint32_t src_t = std::min(t, t_lat - 1);
-      const float* src = z_cthw.data() + ((std::size_t{c} * t_lat + src_t) * hw_lat);
-      float* dst = z_pad.data() + ((std::size_t{c} * t_lat_padded + t) * hw_lat);
+      const float* src = z_cthw.data() + (((std::size_t{c} * t_lat) + src_t) * hw_lat);
+      float* dst = z_pad.data() + (((std::size_t{c} * t_lat_padded) + t) * hw_lat);
       std::memcpy(dst, src, hw_lat * sizeof(float));
     }
   }
@@ -919,7 +927,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     const std::array owners{co::SpatialOwner{0, {1, n_patches, p.vae.z_dim, 1}}};
     const std::array inputs{
         co::SpatialInput{0, 0, {1, 1, vae_dim, 1}},
-        co::SpatialInput{0, 1, {1, vae_seq, 2 * vae_rotary, 1}},
+        co::SpatialInput{0, 1, {1, vae_seq, std::uint64_t{2} * vae_rotary, 1}},
     };
     struct Keep {
       std::shared_ptr<std::map<ir::WeightRef, std::uint32_t>> res;
@@ -947,7 +955,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
         en::StagedPort{.format = DenseF32({1, 1, vae_dim, 1}),
                        .initial = BytesOfFloats(cls_zero),
                        .persistent = true},
-        en::StagedPort{.format = DenseF32({1, vae_seq, 2 * vae_rotary, 1}),
+        en::StagedPort{.format = DenseF32({1, vae_seq, std::uint64_t{2} * vae_rotary, 1}),
                        .initial = BytesOfFloats(vae_rope),
                        .persistent = true},
     };
@@ -985,7 +993,9 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
       log_(std::format("[{:.1f}s] video stage 2 (vae) complete; evicting weights", elapsed_s()));
     }
     if (auto prev = execution_->weights(); !prev.empty()) {
-      (void)node_.Evict(std::move(prev));
+      if (auto ev = node_.Evict(std::move(prev)); !ev && log_) {
+        log_(std::format("video stage eviction skipped: {}", ev.error()));
+      }
     }
   }
 
@@ -1001,7 +1011,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
                           std::uint32_t count) {
     std::vector<float> sub(std::size_t{p.vae.out_channels} * count * hw_pix, 0.0f);
     for (std::uint32_t c = 0; c < p.vae.out_channels; ++c) {
-      const float* src = cthw.data() + ((std::size_t{c} * total_f + f0) * hw_pix);
+      const float* src = cthw.data() + (((std::size_t{c} * total_f) + f0) * hw_pix);
       float* dst = sub.data() + (std::size_t{c} * count * hw_pix);
       std::memcpy(dst, src, std::size_t{count} * hw_pix * sizeof(float));
     }
@@ -1055,7 +1065,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     for (std::uint32_t c = 0; c < p.vae.out_channels; ++c) {
       const float* src =
           temporal_chunks[ci].data() + (std::size_t{c} * temporal_chunk_lens[ci] * hw_pix);
-      float* dst = video_cthw.data() + ((std::size_t{c} * total_frames + f_cursor) * hw_pix);
+      float* dst = video_cthw.data() + (((std::size_t{c} * total_frames) + f_cursor) * hw_pix);
       std::memcpy(dst, src, std::size_t{copy_f} * hw_pix * sizeof(float));
     }
     f_cursor += copy_f;

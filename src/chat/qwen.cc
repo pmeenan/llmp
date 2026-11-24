@@ -360,6 +360,8 @@ std::expected<ImagePrompt, Error> RenderQwenImageEditPrompt(std::string_view pro
   return ImagePrompt{std::move(*rendered), 2};
 }
 
+namespace {
+
 std::expected<ImagePrompt, Error> RenderMingImagePrompt(std::string_view prompt) {
   constexpr std::string_view kRoleOpen = "<role>";
   constexpr std::string_view kRoleClose = "</role>";
@@ -390,6 +392,8 @@ std::expected<ImagePrompt, Error> RenderMingImagePrompt(std::string_view prompt)
   if (!rendered) return std::unexpected(rendered.error());
   return ImagePrompt{std::move(*rendered), 0};
 }
+
+}  // namespace
 
 std::expected<ImagePrompt, Error> RenderFlux2KleinPrompt(std::string_view prompt) {
   const auto bound = ImagePromptBytesBound(prompt.size());
@@ -448,6 +452,8 @@ std::expected<ImagePrompt, Error> RenderLtx25Prompt(std::string_view prompt) {
   return ImagePrompt{std::move(*rendered), 0};
 }
 
+namespace {
+
 std::expected<ImagePrompt, Error> RenderMiniMaxH3Prompt(std::string_view prompt) {
   const auto bound = ImagePromptBytesBound(prompt.size());
   if (bound == UINT64_MAX || bound > SIZE_MAX)
@@ -458,6 +464,8 @@ std::expected<ImagePrompt, Error> RenderMiniMaxH3Prompt(std::string_view prompt)
   if (!rendered) return std::unexpected(rendered.error());
   return ImagePrompt{std::move(*rendered), 0};
 }
+
+}  // namespace
 
 ImagePromptRenderer FindImagePromptRenderer(std::string_view name) {
   struct Entry {

@@ -31,20 +31,20 @@ namespace llmp::runtime {
 
 // One video generation request for EngineVideo::Generate.
 struct VideoGenerationInput {
-  std::string_view prompt{};
+  std::string_view prompt;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   std::uint32_t num_frames = 0;
   std::uint32_t fps = 24;
   std::uint32_t num_inference_steps = 30;
-  std::optional<std::uint64_t> seed{};
+  std::optional<std::uint64_t> seed;
   // Optional reference image for I2V (currently refused honestly until wired).
   bool has_reference_image = false;
   // Optional deterministic noise overrides for matched-noise verification:
   // init_video_noise: CTHW [24, T_lat, H_lat, W_lat] F32.
   // init_audio_noise: [N_audio, 32] row-major F32.
-  std::span<const float> init_video_noise{};
-  std::span<const float> init_audio_noise{};
+  std::span<const float> init_video_noise;
+  std::span<const float> init_audio_noise;
   // Optional diagnostic output sinks (non-null only in verification tests).
   std::vector<std::uint8_t>* out_rgb24 = nullptr;
   std::vector<float>* out_prompt_embeds = nullptr;
