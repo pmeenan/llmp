@@ -107,7 +107,7 @@ std::expected<void, KernelFailure> ResourcesPartial(int device, FlashAttnOwnersP
 
 template <int D, int Columns, int Group, bool Softcap = false, bool Bounded = false>
 void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
-           const FlashAttnOwnersPlan& plan) {
+           const FlashAttnOwnersPlan& plan, LaunchContext::Scoped scoped) {
   auto stream = ctx.stream();
   ggml_cuda_pool_alloc<int> maximum(ctx.pool());
   ggml_cuda_pool_alloc<float2> metadata(ctx.pool());
@@ -123,16 +123,26 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
   const int kvtiles = (cells + batch - 1) / batch;
   const auto blocks = static_cast<unsigned>(plan.original.blocks);
   // The visible range of each (owner, query tile) in KV batches, packed in
-  // the original case's one int a tile (fattn_owner_range.cuh).
-  maximum.alloc(static_cast<std::size_t>(query_tiles * owners));
-  const ggml_cuda_kernel_launch_params mask_launch(
-      dim3(static_cast<unsigned>(query_tiles), static_cast<unsigned>(owners), 1), dim3(32, 1, 1), 0,
-      stream);
-  ggml_cuda_kernel_launch(llmp_fattn_owner::owner_mask_range<Columns>, mask_launch,
-                          static_cast<const half2*>(in.mask->data), maximum.ptr, cells, batch,
-                          static_cast<std::int64_t>(in.mask->nb[1] / sizeof(half2)),
-                          static_cast<std::int64_t>(in.mask->nb[3] / sizeof(half2)));
-  CUDA_CHECK(cudaGetLastError());
+  // the original case's one int a tile (fattn_owner_range.cuh). When a
+  // step-scoped buffer is attached, only the first step on this mask runs the
+  // pre-pass; subsequent layers read the precomputed range directly.
+  int* range_ptr = nullptr;
+  if (scoped.bytes != 0) {
+    range_ptr = reinterpret_cast<int*>(static_cast<std::uintptr_t>(scoped.address));
+  } else {
+    maximum.alloc(static_cast<std::size_t>(query_tiles * owners));
+    range_ptr = maximum.ptr;
+  }
+  if (scoped.bytes == 0 || !scoped.ready) {
+    const ggml_cuda_kernel_launch_params mask_launch(
+        dim3(static_cast<unsigned>(query_tiles), static_cast<unsigned>(owners), 1), dim3(32, 1, 1),
+        0, stream);
+    ggml_cuda_kernel_launch(llmp_fattn_owner::owner_mask_range<Columns>, mask_launch,
+                            static_cast<const half2*>(in.mask->data), range_ptr, cells, batch,
+                            static_cast<std::int64_t>(in.mask->nb[1] / sizeof(half2)),
+                            static_cast<std::int64_t>(in.mask->nb[3] / sizeof(half2)));
+    CUDA_CHECK(cudaGetLastError());
+  }
   if (tiles % plan.original.blocks != 0)
     metadata.alloc(std::size_t(blocks) * Columns * Group * (2 + D / 2));
   llmp_fattn_owner::OwnerRootBases<Bounded> bases{};
@@ -151,7 +161,7 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
   ggml_cuda_kernel_launch(
       flash_attn_owner_f16<D, D, Columns, Group, Softcap, false, false, Bounded>, main_launch,
       static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
-      static_cast<const char*>(nullptr), maximum.ptr, static_cast<float*>(in.output->data),
+      static_cast<const char*>(nullptr), range_ptr, static_cast<float*>(in.output->data),
       metadata.ptr, Softcap ? 1.0f / static_cast<float>(in.logit_softcap) : 1.0f, 0.0f, 1.0f, 1.0f,
       static_cast<std::uint32_t>(heads), static_cast<float>(in.logit_softcap), D,
       init_fastdiv_values(static_cast<std::uint64_t>(query_rows)), heads, owners,
@@ -189,7 +199,7 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
 }
 template <int D, int Columns, int Group>
 void QueuePartial(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
-                  const FlashAttnOwnersPlan& plan) {
+                  const FlashAttnOwnersPlan& plan, LaunchContext::Scoped scoped) {
   auto stream = ctx.stream();
   ggml_cuda_pool_alloc<int> maximum(ctx.pool());
   ggml_cuda_pool_alloc<float2> metadata(ctx.pool());
@@ -204,14 +214,22 @@ void QueuePartial(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
                                                       ggml_cuda_info().devices[ctx.device].cc);
   const int kvtiles = (cells + batch - 1) / batch;
   const auto blocks = static_cast<unsigned>(plan.original.blocks);
-  maximum.alloc(static_cast<std::size_t>(owners));
-  const ggml_cuda_kernel_launch_params mask_launch(dim3(1, static_cast<unsigned>(owners), 1),
-                                                   dim3(FATTN_KQ_STRIDE / 2, 1, 1), 0, stream);
-  ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<Columns>, mask_launch,
-                          static_cast<const half2*>(in.mask->data), maximum.ptr,
-                          cells / FATTN_KQ_STRIDE, in.mask->nb[1] / sizeof(half2),
-                          in.mask->nb[3] / sizeof(half2));
-  CUDA_CHECK(cudaGetLastError());
+  int* range_ptr = nullptr;
+  if (scoped.bytes != 0) {
+    range_ptr = reinterpret_cast<int*>(static_cast<std::uintptr_t>(scoped.address));
+  } else {
+    maximum.alloc(static_cast<std::size_t>(owners));
+    range_ptr = maximum.ptr;
+  }
+  if (scoped.bytes == 0 || !scoped.ready) {
+    const ggml_cuda_kernel_launch_params mask_launch(dim3(1, static_cast<unsigned>(owners), 1),
+                                                     dim3(FATTN_KQ_STRIDE / 2, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<Columns>, mask_launch,
+                            static_cast<const half2*>(in.mask->data), range_ptr,
+                            cells / FATTN_KQ_STRIDE, in.mask->nb[1] / sizeof(half2),
+                            in.mask->nb[3] / sizeof(half2));
+    CUDA_CHECK(cudaGetLastError());
+  }
   if (tiles % plan.original.blocks != 0)
     metadata.alloc(std::size_t(blocks) * Columns * Group * (2 + D / 2));
   OwnerBases bases{};
@@ -229,7 +247,7 @@ void QueuePartial(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
   ggml_cuda_kernel_launch(
       flash_attn_owner_partial_f16<D, D, Columns, Group, false, false, false>, main_launch,
       static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
-      static_cast<const char*>(nullptr), maximum.ptr, static_cast<float*>(in.output->data),
+      static_cast<const char*>(nullptr), range_ptr, static_cast<float*>(in.output->data),
       metadata.ptr, 1.0f, 0.0f, 1.0f, 1.0f, static_cast<std::uint32_t>(heads), 0.0f, D,
       init_fastdiv_values(query_rows), heads, cohort, static_cast<std::int32_t>(in.q->nb[1]),
       static_cast<std::int32_t>(in.q->nb[2]), static_cast<std::int32_t>(in.q->nb[3]), D, cells,
@@ -335,17 +353,56 @@ std::expected<FlashAttnOwnersPlan, KernelFailure> PlanFlashAttnOwners(const Laun
   return plan;
 }
 
+std::optional<ScopedKey> FlashAttnOwnersScoped(const LaunchContext& launch,
+                                               const ggml_tensor* node) {
+  auto in = FlashAttnOwnersFromNode(const_cast<ggml_tensor*>(node));
+  if (!in) return std::nullopt;
+  auto plan = PlanFlashAttnOwners(launch, *in);
+  if (!plan) return std::nullopt;
+  const bool partial = in->q->ne[1] == 1 && detail::PartialOwnerCohort(in->logical_cohort);
+  const int columns = plan->original.columns;
+  const int query_tiles = partial ? 1 : (static_cast<int>(in->q->ne[1]) + columns - 1) / columns;
+  const int owners = static_cast<int>(in->owner_count);
+  const int cells = static_cast<int>(in->mask->ne[0]);
+  const int batch = ggml_cuda_fattn_mma_get_nbatch_fa(plan->original.head, plan->original.head,
+                                                      columns * plan->original.group,
+                                                      ggml_cuda_info().devices[launch.device()].cc);
+  const int granule = partial ? FATTN_KQ_STRIDE : batch;
+  const ggml_tensor* mask = in->mask;
+  const std::uint64_t bytes =
+      static_cast<std::uint64_t>(query_tiles) * static_cast<std::uint64_t>(owners) * sizeof(int);
+  return ScopedKey{
+      .source = mask->view_src != nullptr ? mask->view_src : mask,
+      .shape = {static_cast<std::int64_t>(mask->view_src != nullptr ? mask->view_offs : 0),
+                static_cast<std::int64_t>(mask->nb[1]), static_cast<std::int64_t>(mask->nb[3]),
+                cells, query_tiles, owners, columns,
+                (static_cast<std::int64_t>(granule) << 1) | (partial ? 1 : 0)},
+      .bytes = bytes};
+}
+
 std::expected<void, KernelFailure> FlashAttnOwnerRoots(LaunchContext& launch,
                                                        const FlashAttnOwners& in) {
   auto plan = PlanFlashAttnOwners(launch, in);
   if (!plan) return std::unexpected(plan.error());
+  const LaunchContext::Scoped scoped = launch.scoped();
+  if (scoped.bytes != 0) {
+    const bool partial = in.q->ne[1] == 1 && detail::PartialOwnerCohort(in.logical_cohort);
+    const int query_tiles = partial ? 1
+                                    : (static_cast<int>(in.q->ne[1]) + plan->original.columns - 1) /
+                                          plan->original.columns;
+    const std::uint64_t expected =
+        static_cast<std::uint64_t>(query_tiles) * in.owner_count * sizeof(int);
+    if (scoped.bytes != expected) {
+      return Rejected("the step-scoped owner mask range is not this node's");
+    }
+  }
   return launch.Run(base::Bytes(plan->original.scratch), [&](ggml_backend_cuda_context& context) {
     if (in.q->ne[1] > 1) {
       const auto queue = [&]<int Columns>() {
         if (in.logit_softcap != 0)
-          Queue<256, Columns, 2, true>(context, in, *plan);
+          Queue<256, Columns, 2, true>(context, in, *plan, scoped);
         else
-          Queue<256, Columns, 2, false>(context, in, *plan);
+          Queue<256, Columns, 2, false>(context, in, *plan, scoped);
       };
       if (plan->original.columns == 4)
         queue.template operator()<4>();
@@ -357,22 +414,22 @@ std::expected<void, KernelFailure> FlashAttnOwnerRoots(LaunchContext& launch,
         queue.template operator()<32>();
     } else if (detail::PartialOwnerCohort(in.logical_cohort)) {
       if (plan->original.head == 256)
-        QueuePartial<256, 4, 2>(context, in, *plan);
+        QueuePartial<256, 4, 2>(context, in, *plan, scoped);
       else
-        QueuePartial<512, 1, 8>(context, in, *plan);
+        QueuePartial<512, 1, 8>(context, in, *plan, scoped);
     } else if (in.bounded_roots) {
       if (in.logit_softcap != 0)
-        Queue<256, 4, 2, true, true>(context, in, *plan);
+        Queue<256, 4, 2, true, true>(context, in, *plan, scoped);
       else if (plan->original.head == 256)
-        Queue<256, 4, 2, false, true>(context, in, *plan);
+        Queue<256, 4, 2, false, true>(context, in, *plan, scoped);
       else
-        Queue<512, 1, 8, false, true>(context, in, *plan);
+        Queue<512, 1, 8, false, true>(context, in, *plan, scoped);
     } else if (in.logit_softcap != 0)
-      Queue<256, 4, 2, true>(context, in, *plan);
+      Queue<256, 4, 2, true>(context, in, *plan, scoped);
     else if (plan->original.head == 256)
-      Queue<256, 4, 2>(context, in, *plan);
+      Queue<256, 4, 2>(context, in, *plan, scoped);
     else
-      Queue<512, 1, 8>(context, in, *plan);
+      Queue<512, 1, 8>(context, in, *plan, scoped);
   });
 }
 }  // namespace llmp::kernels::ggml

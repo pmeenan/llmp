@@ -9674,10 +9674,9 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
     const auto srows = static_cast<std::int64_t>(rows);
     const auto sheads = static_cast<std::int64_t>(heads);
     const auto skv = static_cast<std::int64_t>(kv);
-    const int expected_group =
-        kg::OwnerCommonGroupedDecode(sd, sd, srows, sheads, skv, cap)    ? 8
-        : kg::OwnerCommonGrouped4Decode(sd, sd, srows, sheads, skv, cap) ? 4
-                                                                         : 1;
+    const int expected_group = kg::OwnerCommonGroupedDecode(sd, sd, srows, sheads, skv, cap)    ? 8
+                               : kg::OwnerCommonGrouped4Decode(sd, sd, srows, sheads, skv, cap) ? 4
+                                                                                                : 1;
     EXPECT_EQ(geometry->group, expected_group);
     if (expected_group == 4) EXPECT_EQ(geometry->columns, 2);
     auto scratch = kg::PlanScratch(launch(), lowered->plan);
@@ -11315,8 +11314,7 @@ TEST_F(GgmlExtOpsTest, GeGluBf16MatchesFp64AndGeGluThenBf16) {
       const float sv = ggml_bf16_to_fp32(got_sep[i]);
       const double want = gelu_tanh_f64(g_f32[i]) * u_f32[i];
       EXPECT_LE(std::abs(fv - sv), std::max(1e-5f, std::abs(sv) * 1e-2f)) << "i=" << i;
-      EXPECT_LE(std::abs(static_cast<double>(fv) - want),
-                std::max(5e-3, std::abs(want) * 1e-2))
+      EXPECT_LE(std::abs(static_cast<double>(fv) - want), std::max(5e-3, std::abs(want) * 1e-2))
           << "i=" << i;
     }
     // BF16 inputs (Vec8 when n % 8 == 0, scalar tail when odd).
@@ -11329,8 +11327,7 @@ TEST_F(GgmlExtOpsTest, GeGluBf16MatchesFp64AndGeGluThenBf16) {
       const float fv = ggml_bf16_to_fp32(got_bf16[i]);
       const double want =
           gelu_tanh_f64(ggml_bf16_to_fp32(g_bf16[i])) * ggml_bf16_to_fp32(u_bf16[i]);
-      EXPECT_LE(std::abs(static_cast<double>(fv) - want),
-                std::max(5e-3, std::abs(want) * 1e-2))
+      EXPECT_LE(std::abs(static_cast<double>(fv) - want), std::max(5e-3, std::abs(want) * 1e-2))
           << "i=" << i;
     }
   }
@@ -11618,9 +11615,9 @@ TEST_F(GgmlExtOpsTest, FlashAttnFa2SoftcapMatchesFp64) {
           const double kv = ggml_fp16_to_fp32(k_host[(kv_head * cells + col) * d + i]);
           dot += qv * kv;
         }
-        const double s = static_cast<double>(softcap) *
-                             std::tanh(dot * static_cast<double>(scale) / softcap) +
-                         mval;
+        const double s =
+            static_cast<double>(softcap) * std::tanh(dot * static_cast<double>(scale) / softcap) +
+            mval;
         scores[col] = s;
         mx = std::max(mx, s);
       }
@@ -11848,7 +11845,7 @@ TEST_F(GgmlExtOpsTest, ParallelPostNormMatchesReference) {
   auto* nx_mul = Place(ggml_mul(c(), nx_norm, w_nx));
   auto* nx_bf16 = Place(kg::ToBf16(c(), nx_mul));
 
-  const std::array<ggml_tensor*, 12> nodes{dn_norm, dn_mul, rt_norm, rt_mul, rt_add, p_norm,
+  const std::array<ggml_tensor*, 12> nodes{dn_norm, dn_mul, rt_norm, rt_mul,  rt_add, p_norm,
                                            p_mul,   p_add,  sc_mul,  nx_norm, nx_mul, nx_bf16};
   ASSERT_TRUE(kg::RunParallelPostNorm(launch(), nodes).has_value());
   const auto got_h = Download<float>(sc_mul);
@@ -11875,8 +11872,8 @@ TEST_F(GgmlExtOpsTest, ParallelPostNormMatchesReference) {
     }
     const double sn = rms_scale(vh);
     for (std::size_t j = 0; j < width; ++j) {
-      EXPECT_NEAR(ggml_bf16_to_fp32(got_b[r * width + j]), static_cast<float>(sn * vh[j] * wnx_h[j]),
-                  2e-2f);
+      EXPECT_NEAR(ggml_bf16_to_fp32(got_b[r * width + j]),
+                  static_cast<float>(sn * vh[j] * wnx_h[j]), 2e-2f);
     }
   }
 }
@@ -11924,7 +11921,8 @@ TEST_F(GgmlExtOpsTest, NormAddDualNormBf16MatchesReference) {
 
   for (std::size_t r = 0; r < rows; ++r) {
     double s1 = 0.0;
-    for (std::size_t j = 0; j < width; ++j) s1 += static_cast<double>(x1_h[r * width + j]) * x1_h[r * width + j];
+    for (std::size_t j = 0; j < width; ++j)
+      s1 += static_cast<double>(x1_h[r * width + j]) * x1_h[r * width + j];
     const double sc1 = 1.0 / std::sqrt(s1 / static_cast<double>(width) + eps);
     std::vector<double> h_ref(width);
     double s2 = 0.0;
@@ -11935,8 +11933,10 @@ TEST_F(GgmlExtOpsTest, NormAddDualNormBf16MatchesReference) {
     }
     const double sc2 = 1.0 / std::sqrt(s2 / static_cast<double>(width) + eps);
     for (std::size_t j = 0; j < width; ++j) {
-      EXPECT_NEAR(ggml_bf16_to_fp32(got_d[r * width + j]), static_cast<float>(sc2 * h_ref[j] * wd_h[j]), 2e-2f);
-      EXPECT_NEAR(ggml_bf16_to_fp32(got_r[r * width + j]), static_cast<float>(sc2 * h_ref[j] * factor * wr_h[j]), 2e-2f);
+      EXPECT_NEAR(ggml_bf16_to_fp32(got_d[r * width + j]),
+                  static_cast<float>(sc2 * h_ref[j] * wd_h[j]), 2e-2f);
+      EXPECT_NEAR(ggml_bf16_to_fp32(got_r[r * width + j]),
+                  static_cast<float>(sc2 * h_ref[j] * factor * wr_h[j]), 2e-2f);
     }
   }
 }
@@ -11960,8 +11960,9 @@ TEST_F(GgmlExtOpsTest, RmsNormMulRopeScaledMatchesUnfused) {
 
   auto* n_ref = Place(ggml_rms_norm(c(), x, eps));
   auto* m_ref = Place(ggml_mul(c(), n_ref, w));
-  auto* r_ref = Place(ggml_rope_ext(c(), m_ref, pos, nullptr, static_cast<int>(d),
-                                    GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+  auto* r_ref =
+      Place(ggml_rope_ext(c(), m_ref, pos, nullptr, static_cast<int>(d), GGML_ROPE_TYPE_NEOX, 0,
+                          1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
   r_ref->op_params[11] = 128 + 1;  // proportional rotation of 128 dims
 
   Launched(kg::RmsNorm(launch(), n_ref), "rms_norm ref");
@@ -11970,8 +11971,9 @@ TEST_F(GgmlExtOpsTest, RmsNormMulRopeScaledMatchesUnfused) {
 
   auto* n_fus = Place(ggml_rms_norm(c(), x, eps));
   auto* m_fus = Place(ggml_mul(c(), n_fus, w));
-  auto* r_fus = Place(ggml_rope_ext(c(), m_fus, pos, nullptr, static_cast<int>(d),
-                                    GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+  auto* r_fus =
+      Place(ggml_rope_ext(c(), m_fus, pos, nullptr, static_cast<int>(d), GGML_ROPE_TYPE_NEOX, 0,
+                          1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
   r_fus->op_params[11] = 128 + 1;
 
   ASSERT_TRUE(kg::RmsNormMulRopeScaled(launch(), n_fus, m_fus, r_fus).has_value());
@@ -11988,8 +11990,8 @@ TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchRefere
     const int total = n * owners;
     const int hist_len = kernel - 1;
     const auto sz = [](int v) { return static_cast<std::size_t>(v); };
-    const std::vector<float> x = Normal(static_cast<std::uint64_t>(1201 + n + owners),
-                                        sz(width) * sz(total), 1.0f);
+    const std::vector<float> x =
+        Normal(static_cast<std::uint64_t>(1201 + n + owners), sz(width) * sz(total), 1.0f);
     const std::vector<float> taps =
         Normal(static_cast<std::uint64_t>(1202 + n), sz(kernel) * sz(width), 0.5f);
     std::vector<std::vector<float>> hists_host(sz(owners));
@@ -12005,14 +12007,14 @@ TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchRefere
     ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kernel, width), taps);
     std::vector<ggml_tensor*> th(sz(owners));
     for (int o = 0; o < owners; ++o) {
-      th[sz(o)] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist_len * width, 1),
-                        hists_host[sz(o)]);
+      th[sz(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist_len * width, 1), hists_host[sz(o)]);
     }
-    ggml_tensor* tc = dynamic_heads > 0
-                          ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kernel, dynamic_heads,
-                                                     total),
-                                  coeffs_host)
-                          : nullptr;
+    ggml_tensor* tc =
+        dynamic_heads > 0
+            ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kernel, dynamic_heads, total),
+                    coeffs_host)
+            : nullptr;
     ggml_tensor* out = Place(kg::ShortConv(c(), tx, tw, th, tc, scale,
                                            static_cast<std::uint32_t>(dynamic_heads), residual));
     ASSERT_TRUE(kg::CheckShortConv(out));
@@ -12094,19 +12096,19 @@ TEST_F(GgmlExtOpsTest, Relu2CoversVec4ScalarTailViewsSpecialValuesAndRefusesOver
   };
 
   // 1. Aligned vec4 path (n % 4 == 0) including negative, -0.0f, +0.0f, positive, NaN.
-  std::vector<float> v4 = {-3.5f, -0.0f, 0.0f, 2.25f, std::numeric_limits<float>::quiet_NaN(),
-                           1.5f, -1e-6f, 4.0f};
+  std::vector<float> v4 = {-3.5f, -0.0f,  0.0f, 2.25f, std::numeric_limits<float>::quiet_NaN(),
+                           1.5f,  -1e-6f, 4.0f};
   for (int i = 0; i < 64; ++i) v4.push_back(static_cast<float>(i - 32) * 0.25f);
-  ggml_tensor* tx4 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<int64_t>(v4.size())),
-                           v4);
+  ggml_tensor* tx4 =
+      Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<int64_t>(v4.size())), v4);
   ggml_tensor* ty4 = Place(kg::Relu2(c(), tx4));
   ASSERT_TRUE(kg::CheckRelu2(ty4));
   Launched(kg::RunRelu2(launch(), ty4), "relu2 vec4");
   check_relu2(v4, Download(ty4));
 
   // 2. Scalar tail path (n % 4 != 0).
-  const std::vector<float> vtail = {-2.0f, 0.0f, 3.0f, -0.5f, 1.25f,
-                                    std::numeric_limits<float>::quiet_NaN(), 2.5f};
+  const std::vector<float> vtail = {
+      -2.0f, 0.0f, 3.0f, -0.5f, 1.25f, std::numeric_limits<float>::quiet_NaN(), 2.5f};
   ggml_tensor* txt =
       Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<int64_t>(vtail.size())), vtail);
   ggml_tensor* tyt = Place(kg::Relu2(c(), txt));
@@ -12171,7 +12173,8 @@ TEST_F(GgmlExtOpsTest, AddRmsNormMulMatchesReferenceAndRejectsInvalid) {
         const double scale = 1.0 / std::sqrt((ss / static_cast<double>(width)) + kEps);
         for (std::int64_t j = 0; j < width; ++j) {
           const auto idx = static_cast<std::size_t>((r * width) + j);
-          want_mul[idx] = want_add[idx] * scale * static_cast<double>(wv[static_cast<std::size_t>(j)]);
+          want_mul[idx] =
+              want_add[idx] * scale * static_cast<double>(wv[static_cast<std::size_t>(j)]);
         }
       }
       ExpectNmse(Download(add), want_add, kDefaultNmse, "add_rms_norm_mul add");
@@ -12259,6 +12262,262 @@ TEST_F(GgmlExtOpsTest, AddSoftplusMulMatchesReferenceAndRejectsInvalid) {
   ggml_tensor* mul_overlap_c = ggml_mul(c(), sp, tc);
   mul_overlap_c->data = tc->data;
   EXPECT_EQ(FailedCode(kg::CheckAddSoftplusMul(add, sp, mul_overlap_c)), KernelError::kRejected);
+}
+
+TEST_F(GgmlExtOpsTest, OwnerAttentionLayersShareMaskRange) {
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  if (arch < 80) GTEST_SKIP() << "owner common requires sm_80+";
+  constexpr std::int64_t d = 128, heads = 16, kv_heads = 2, rows = 1, cells = 512, owners = 4;
+  constexpr std::int64_t mask_rows = 32;
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  const auto mask_of = [&](int kind) {
+    std::vector<float> m(n(cells * mask_rows * owners), -std::numeric_limits<float>::infinity());
+    for (std::int64_t o = 0; o < owners; ++o) {
+      const std::int64_t end = kind == 0   ? 120 + (o * 80)
+                               : kind == 1 ? 64 + (o * 48)
+                               : kind == 2 ? 200 + (o * 64)
+                                           : 96 + (o * 32);
+      const std::int64_t start = kind == 1 ? std::max<std::int64_t>(0, end - 96) : 0;
+      for (std::int64_t c = start; c < std::min(end, cells); ++c) {
+        m[n((o * mask_rows * cells) + c)] = 0.0F;
+      }
+    }
+    return Halves(m);
+  };
+  ggml_tensor* masks[3];
+  for (int i = 0; i < 3; ++i) {
+    masks[i] =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, mask_rows, 1, owners), mask_of(i));
+  }
+  std::array<ggml_tensor*, 4> ks{}, vs{};
+  for (std::int64_t o = 0; o < owners; ++o) {
+    ggml_tensor* tk0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, cells),
+                             Halves(Normal(n(1400 + o), n(d * kv_heads * cells))));
+    ggml_tensor* tv0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, cells),
+                             Halves(Normal(n(1410 + o), n(d * kv_heads * cells))));
+    ks[n(o)] = ggml_permute(c(), tk0, 0, 2, 1, 3);
+    vs[n(o)] = ggml_permute(c(), tv0, 0, 2, 1, 3);
+    ks[n(o)]->data = tk0->data;
+    vs[n(o)]->data = tv0->data;
+  }
+  // Six layers interleaved across 2 shared masks (like Gemma local/global) + 1 unshared mask.
+  constexpr std::array<int, 6> kLayerMask = {0, 1, 0, 1, 0, 2};
+  kg::GraphPlan plan;
+  std::vector<ggml_tensor*> nodes;
+  for (std::size_t layer = 0; layer < kLayerMask.size(); ++layer) {
+    ggml_tensor* tq0 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, heads, rows, owners),
+                             Normal(1420 + layer, n(d * heads * rows * owners)));
+    ggml_tensor* tq = ggml_permute(c(), tq0, 0, 2, 1, 3);
+    tq->data = tq0->data;
+    ggml_tensor* node = Place(kg::FlashAttnOwnersNode(
+        c(), tq, masks[kLayerMask[layer]], ks, vs, static_cast<std::uint32_t>(owners),
+        static_cast<std::uint32_t>(owners), 0, 0.0F, false, nullptr,
+        1.0F / std::sqrt(static_cast<float>(d))));
+    ASSERT_TRUE(kg::CheckFlashAttnOwnersCommonNode(node).has_value());
+    nodes.push_back(node);
+    plan.steps.push_back({.operation = llmp::ir::Fused(llmp::ir::FusedKind::kOwnerAttention),
+                          .implementation = kg::kFlashAttnOwnersCommonName,
+                          .nodes = {node}});
+  }
+  const auto scoped = kg::PlanStepScoped(launch(), plan);
+  ASSERT_TRUE(scoped.has_value()) << scoped.error().detail;
+  EXPECT_EQ(scoped->buffers, 2U);
+  ASSERT_EQ(scoped->entries.size(), 5U);
+  const std::array<bool, 5> ready = {false, false, true, true, true};
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(scoped->entries[i].step, i);
+    EXPECT_EQ(scoped->entries[i].ready, ready[i]) << i;
+  }
+  EXPECT_EQ(scoped->entries[0].offset, scoped->entries[2].offset);
+  EXPECT_NE(scoped->entries[0].offset, scoped->entries[1].offset);
+
+  auto registry = llmp::execution::Registry::Create(kg::Implementations());
+  ASSERT_TRUE(registry.has_value());
+  auto bound = kg::BoundGraph::Bind(*registry, plan);
+  ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+  const auto scratch = kg::PlanScratch(launch(), plan);
+  ASSERT_TRUE(scratch.has_value());
+  const std::uint64_t base = kg::StepScopedBase(*scratch);
+  ASSERT_LE(base + scoped->bytes, launch().scratch_size(0).value());
+  ASSERT_TRUE(bound->Scope(*scoped, launch().workspace().base + base, base).has_value());
+
+  const auto alone = [&] {
+    std::vector<std::vector<float>> out;
+    for (ggml_tensor* node : nodes) {
+      auto in = kg::FlashAttnOwnersCommonFromNode(node);
+      EXPECT_TRUE(in.has_value());
+      Launched(kg::FlashAttnOwnerRootsCommon(launch(), *in), "owner alone");
+      out.push_back(Download(node));
+    }
+    return out;
+  };
+  const auto clear = [&] {
+    for (ggml_tensor* node : nodes)
+      ASSERT_EQ(cudaMemset(node->data, 0xff, ggml_nbytes(node)), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+  };
+  const auto want = alone();
+  clear();
+  ASSERT_TRUE(bound->Run(launch()).has_value());
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    ExpectSameBytes(Download(nodes[i]), want[i], std::format("scoped owner layer {}", i));
+  }
+
+  // Capture & replay after changing both shared masks.
+  auto captured = launch().Capture([&](auto& context) { return bound->Run(context); });
+  ASSERT_TRUE(captured.has_value()) << captured.error().detail;
+  const auto upload = [&](ggml_tensor* mask, const std::vector<ggml_fp16_t>& values) {
+    ASSERT_EQ(cudaMemcpy(mask->data, values.data(), ggml_nbytes(mask), cudaMemcpyHostToDevice),
+              cudaSuccess);
+  };
+  upload(masks[0], mask_of(3));
+  upload(masks[1], mask_of(2));
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const auto changed = alone();
+  clear();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_TRUE(launch().Launch(*captured).has_value());
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    ExpectSameBytes(Download(nodes[i]), changed[i], std::format("replayed owner layer {}", i));
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
+TEST_F(GgmlExtOpsTest, OwnerCommonD128SplitKDecodeMatchesFp64) {
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  if (arch < 80) GTEST_SKIP() << "owner common requires sm_80+";
+  struct Case {
+    std::int64_t heads;
+    std::int64_t kv_heads;
+    std::int64_t owners;
+    std::int64_t cells;
+    int expected_group;
+  };
+  for (const Case tc : {Case{64, 8, 4, 512, 8}, Case{32, 16, 4, 512, 2}, Case{32, 8, 2, 256, 4}}) {
+    SCOPED_TRACE(std::format("H{} KV{} O{} C{} G{}", tc.heads, tc.kv_heads, tc.owners, tc.cells,
+                             tc.expected_group));
+    constexpr std::int64_t d = 128;
+    constexpr std::int64_t mask_rows = 32;
+    const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+
+    const auto q_vals = Normal(n(1500 + tc.heads), n(d * tc.heads * tc.owners));
+    ggml_tensor* tq0 =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, tc.heads, 1, tc.owners), q_vals);
+    ggml_tensor* tq = ggml_permute(c(), tq0, 0, 2, 1, 3);
+    tq->data = tq0->data;
+
+    std::vector<float> mask_vals(n(tc.cells * mask_rows * tc.owners),
+                                 -std::numeric_limits<float>::infinity());
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      const std::int64_t start = (o % 2 == 1) ? 40 : 0;
+      const std::int64_t end = std::min(tc.cells, 130 + (o * 73));
+      for (std::int64_t c_idx = start; c_idx < end; ++c_idx) {
+        mask_vals[n((o * mask_rows * tc.cells) + c_idx)] = 0.0F;
+      }
+    }
+    const auto mask_h = Halves(mask_vals);
+    ggml_tensor* mask =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, tc.cells, mask_rows, 1, tc.owners), mask_h);
+
+    std::array<ggml_tensor*, 4> ks{}, vs{};
+    std::vector<std::vector<ggml_fp16_t>> k_host(n(tc.owners)), v_host(n(tc.owners));
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      k_host[n(o)] = Halves(Normal(n(1510 + o), n(d * tc.kv_heads * tc.cells)));
+      v_host[n(o)] = Halves(Normal(n(1520 + o), n(d * tc.kv_heads * tc.cells)));
+      ggml_tensor* tk0 =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, tc.kv_heads, tc.cells), k_host[n(o)]);
+      ggml_tensor* tv0 =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, tc.kv_heads, tc.cells), v_host[n(o)]);
+      ks[n(o)] = ggml_permute(c(), tk0, 0, 2, 1, 3);
+      vs[n(o)] = ggml_permute(c(), tv0, 0, 2, 1, 3);
+      ks[n(o)]->data = tk0->data;
+      vs[n(o)]->data = tv0->data;
+    }
+    ggml_tensor* node = Place(kg::FlashAttnOwnersNode(
+        c(), tq, mask, ks, vs, static_cast<std::uint32_t>(tc.owners),
+        static_cast<std::uint32_t>(tc.owners), 0, 0.0F, false, nullptr, scale));
+    auto in = kg::FlashAttnOwnersCommonFromNode(node);
+    ASSERT_TRUE(in.has_value()) << in.error().detail;
+    auto plan = kg::PlanFlashAttnOwnersCommon(launch(), *in);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    EXPECT_EQ(plan->group, tc.expected_group);
+    Launched(kg::FlashAttnOwnerRootsCommon(launch(), *in), "d128 splitk");
+
+    // FP64 oracle.
+    std::vector<double> want(n(d * tc.heads * tc.owners), 0.0);
+    const std::int64_t gqa = tc.heads / tc.kv_heads;
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      for (std::int64_t h = 0; h < tc.heads; ++h) {
+        const std::int64_t kvh = h / gqa;
+        std::vector<double> scores(n(tc.cells), -std::numeric_limits<double>::infinity());
+        double max_s = -std::numeric_limits<double>::infinity();
+        for (std::int64_t c_idx = 0; c_idx < tc.cells; ++c_idx) {
+          const double mv = ggml_fp16_to_fp32(mask_h[n((o * mask_rows * tc.cells) + c_idx)]);
+          if (!std::isfinite(mv)) continue;
+          double dot = 0.0;
+          for (std::int64_t i = 0; i < d; ++i) {
+            const double qv = q_vals[n(((o * tc.heads) + h) * d + i)];
+            const double kv =
+                ggml_fp16_to_fp32(k_host[n(o)][n(((c_idx * tc.kv_heads) + kvh) * d + i)]);
+            dot += qv * kv;
+          }
+          scores[n(c_idx)] = dot * static_cast<double>(scale) + mv;
+          max_s = std::max(max_s, scores[n(c_idx)]);
+        }
+        double denom = 0.0;
+        for (std::int64_t c_idx = 0; c_idx < tc.cells; ++c_idx) {
+          if (!std::isfinite(scores[n(c_idx)])) continue;
+          const double p = std::exp(scores[n(c_idx)] - max_s);
+          denom += p;
+          for (std::int64_t i = 0; i < d; ++i) {
+            const double vv =
+                ggml_fp16_to_fp32(v_host[n(o)][n(((c_idx * tc.kv_heads) + kvh) * d + i)]);
+            want[n(((o * tc.heads) + h) * d + i)] += p * vv;
+          }
+        }
+        for (std::int64_t i = 0; i < d; ++i) {
+          want[n(((o * tc.heads) + h) * d + i)] /= denom;
+        }
+      }
+    }
+    ExpectNmse(Download(node), want, 1e-6, "d128 splitk vs fp64");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, MulMatBf16VecF16MatchesReference) {
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t rows;
+  };
+  for (const Case tc :
+       {Case{512, 256, 1}, Case{512, 256, 2}, Case{512, 256, 4}, Case{4608, 64, 4}}) {
+    SCOPED_TRACE(std::format("F16 K{} N{} M{}", tc.k, tc.n, tc.rows));
+    const auto w_f32 =
+        Normal(static_cast<std::uint64_t>(1600 + tc.rows), static_cast<std::size_t>(tc.k * tc.n));
+    const auto w_f16 = Halves(w_f32);
+    const auto x_f32 = Normal(static_cast<std::uint64_t>(1610 + tc.rows),
+                              static_cast<std::size_t>(tc.k * tc.rows));
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.k, tc.n), w_f16);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.rows), x_f32);
+    ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
+    ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst).has_value());
+    Launched(kg::MulMatBf16Vec(launch(), dst), "f16 vec128");
+    std::vector<double> want(static_cast<std::size_t>(tc.n * tc.rows), 0.0);
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      for (std::int64_t col = 0; col < tc.n; ++col) {
+        double acc = 0.0;
+        for (std::int64_t i = 0; i < tc.k; ++i) {
+          acc += static_cast<double>(
+                     ggml_fp16_to_fp32(w_f16[static_cast<std::size_t>(col * tc.k + i)])) *
+                 static_cast<double>(x_f32[static_cast<std::size_t>(r * tc.k + i)]);
+        }
+        want[static_cast<std::size_t>(r * tc.n + col)] = acc;
+      }
+    }
+    ExpectNmse(Download(dst), want, 1e-10, "f16 vec128 vs fp64");
+  }
 }
 
 }  // namespace

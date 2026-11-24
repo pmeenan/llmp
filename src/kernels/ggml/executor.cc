@@ -359,6 +359,8 @@ using ScopedKeyOf = std::optional<ScopedKey> (*)(const LaunchContext&, const ggm
 ScopedKeyOf ScopedKeyFor(std::string_view implementation) {
   if (implementation == kFlashAttnFa2Name) return &FlashAttnFa2Scoped;
   if (implementation == kBiasedAttnName) return &BiasedAttnScoped;
+  if (implementation == kFlashAttnOwnersName) return &FlashAttnOwnersScoped;
+  if (implementation == kFlashAttnOwnersCommonName) return &FlashAttnOwnersCommonScoped;
   return nullptr;
 }
 

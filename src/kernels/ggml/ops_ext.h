@@ -428,6 +428,10 @@ struct ScopedKey {
 // (fa2_prefill.h TileFor). None for a node without a mask.
 std::optional<ScopedKey> FlashAttnFa2Scoped(const LaunchContext& launch, const ggml_tensor* node);
 std::optional<ScopedKey> BiasedAttnScoped(const LaunchContext& launch, const ggml_tensor* node);
+std::optional<ScopedKey> FlashAttnOwnersScoped(const LaunchContext& launch,
+                                               const ggml_tensor* node);
+std::optional<ScopedKey> FlashAttnOwnersCommonScoped(const LaunchContext& launch,
+                                                     const ggml_tensor* node);
 // Prompt rows below this keep GGML's kernels: the shortest chunk the measured
 // bands cover (XM2b's screen; FA2's query tiles are 64 or 128 rows).
 inline constexpr std::int64_t kFlashAttnFa2MinRows = 128;

@@ -330,6 +330,11 @@ constexpr std::array<Rule, 3> kBf16VectorProduct = {
     {{.operand = 0, .encodings = kBf16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array kBf16OrF16 = {Encoding::kBF16, Encoding::kF16};
+constexpr std::array<Rule, 3> kFloat16VectorProduct = {
+    {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kQ8Prepare = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kQ8_1, .layouts = kGgml}}};
@@ -995,7 +1000,9 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
     return m.nb == std::array<std::uint64_t, 4>{element, pitch, bytes, bytes} &&
            m.root_alignment >= align && m.root_alignment % align == 0 && m.view_offset % align == 0;
   };
-  return packed64(0, Encoding::kBF16, q.k, q.n, 2, 16) &&
+  const auto* w = Operand(q, 0);
+  if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16)) return false;
+  return packed64(0, w->encoding, q.k, q.n, 2, 16) &&
          packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
          packed64(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4, 4);
 }
@@ -5596,8 +5603,8 @@ constexpr ex::Capability Bf16VectorProduct() {
 }
 
 constexpr ex::Capability Bf16Vec128Product() {
-  auto cap = Cap(ir::Primitive(Op::kMatMul), kBf16VectorProduct, &AcceptsBf16Vec128, false, {}, 4,
-                 {.min_rows = 2, .max_rows = 4, .k_multiple = 8, .n_multiple = 1});
+  auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, false, {},
+                 4, {.min_rows = 2, .max_rows = 4, .k_multiple = 8, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }

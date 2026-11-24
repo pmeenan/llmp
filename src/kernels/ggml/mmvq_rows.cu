@@ -913,10 +913,23 @@ std::expected<void, KernelFailure> MulMatVecFRows(LaunchContext& launch, ggml_te
 
 namespace {
 
-template <int kRows, int kBlockSize>
-__global__ void Bf16Vec128OneRowKernel(const nv_bfloat16* __restrict__ weights,
-                                       const float* __restrict__ input, float* __restrict__ dst,
-                                       int k, int n) {
+template <typename WeightT>
+__device__ __forceinline__ float2 UnpackFloat16Pair(uint32_t bits);
+
+template <>
+__device__ __forceinline__ float2 UnpackFloat16Pair<nv_bfloat16>(uint32_t bits) {
+  return __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&bits));
+}
+
+template <>
+__device__ __forceinline__ float2 UnpackFloat16Pair<half>(uint32_t bits) {
+  return __half22float2(*reinterpret_cast<const half2*>(&bits));
+}
+
+template <typename WeightT, int kRows, int kBlockSize>
+__global__ void Float16Vec128OneRowKernel(const WeightT* __restrict__ weights,
+                                          const float* __restrict__ input, float* __restrict__ dst,
+                                          int k, int n) {
   const int row = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int ncols8 = k >> 3;
@@ -927,15 +940,15 @@ __global__ void Bf16Vec128OneRowKernel(const nv_bfloat16* __restrict__ weights,
 #pragma unroll
   for (int j = 0; j < kRows; ++j) sum[j] = 0.0F;
   for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
-    const uint4 ux = x8[col8];
-    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.x));
-    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.y));
-    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.z));
-    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.w));
+    const uint4 ux = __ldg(x8 + col8);
+    const float2 f0 = UnpackFloat16Pair<WeightT>(ux.x);
+    const float2 f1 = UnpackFloat16Pair<WeightT>(ux.y);
+    const float2 f2 = UnpackFloat16Pair<WeightT>(ux.z);
+    const float2 f3 = UnpackFloat16Pair<WeightT>(ux.w);
 #pragma unroll
     for (int j = 0; j < kRows; ++j) {
-      const float4 ya = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2];
-      const float4 yb = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1];
+      const float4 ya = __ldg(y4 + static_cast<std::int64_t>(j) * stride_y4 + col8 * 2);
+      const float4 yb = __ldg(y4 + static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1);
       sum[j] = fmaf(f0.x, ya.x, sum[j]);
       sum[j] = fmaf(f0.y, ya.y, sum[j]);
       sum[j] = fmaf(f1.x, ya.z, sum[j]);
@@ -970,10 +983,10 @@ __global__ void Bf16Vec128OneRowKernel(const nv_bfloat16* __restrict__ weights,
   }
 }
 
-template <int kRows, int kBlockSize>
-__global__ void Bf16Vec128TwoRowKernel(const nv_bfloat16* __restrict__ weights,
-                                       const float* __restrict__ input, float* __restrict__ dst,
-                                       int k, int n) {
+template <typename WeightT, int kRows, int kBlockSize>
+__global__ void Float16Vec128TwoRowKernel(const WeightT* __restrict__ weights,
+                                          const float* __restrict__ input, float* __restrict__ dst,
+                                          int k, int n) {
   const int row0 = static_cast<int>(blockIdx.x) * 2;
   const int tid = static_cast<int>(threadIdx.x);
   const int ncols8 = k >> 3;
@@ -990,20 +1003,20 @@ __global__ void Bf16Vec128TwoRowKernel(const nv_bfloat16* __restrict__ weights,
     sum1[j] = 0.0F;
   }
   for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
-    const uint4 u0 = x8_0[col8];
-    const uint4 u1 = x8_1[col8];
-    const float2 a0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.x));
-    const float2 a1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.y));
-    const float2 a2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.z));
-    const float2 a3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.w));
-    const float2 b0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.x));
-    const float2 b1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.y));
-    const float2 b2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.z));
-    const float2 b3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.w));
+    const uint4 u0 = __ldg(x8_0 + col8);
+    const uint4 u1 = __ldg(x8_1 + col8);
+    const float2 a0 = UnpackFloat16Pair<WeightT>(u0.x);
+    const float2 a1 = UnpackFloat16Pair<WeightT>(u0.y);
+    const float2 a2 = UnpackFloat16Pair<WeightT>(u0.z);
+    const float2 a3 = UnpackFloat16Pair<WeightT>(u0.w);
+    const float2 b0 = UnpackFloat16Pair<WeightT>(u1.x);
+    const float2 b1 = UnpackFloat16Pair<WeightT>(u1.y);
+    const float2 b2 = UnpackFloat16Pair<WeightT>(u1.z);
+    const float2 b3 = UnpackFloat16Pair<WeightT>(u1.w);
 #pragma unroll
     for (int j = 0; j < kRows; ++j) {
-      const float4 ya = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2];
-      const float4 yb = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1];
+      const float4 ya = __ldg(y4 + static_cast<std::int64_t>(j) * stride_y4 + col8 * 2);
+      const float4 yb = __ldg(y4 + static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1);
       sum0[j] = fmaf(a0.x, ya.x, sum0[j]);
       sum1[j] = fmaf(b0.x, ya.x, sum1[j]);
       sum0[j] = fmaf(a0.y, ya.y, sum0[j]);
@@ -1059,18 +1072,51 @@ __global__ void Bf16Vec128TwoRowKernel(const nv_bfloat16* __restrict__ weights,
   }
 }
 
-template <int kRows>
-void LaunchBf16Vec128(const nv_bfloat16* weights, const float* input, float* dst, int k, int n,
-                      cudaStream_t stream) {
+template <typename WeightT, int kRows>
+void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
+                         cudaStream_t stream) {
   constexpr int kBlockSize = 256;
   // Two rows/block halves activation L2 traffic on moderate-N / wide-K shapes
   // while one row/block preserves full occupancy on large-N projections.
   if ((n & 1) == 0 && k > 4096 && n <= 16384) {
-    Bf16Vec128TwoRowKernel<kRows, kBlockSize>
+    Float16Vec128TwoRowKernel<WeightT, kRows, kBlockSize>
         <<<static_cast<unsigned int>(n / 2), kBlockSize, 0, stream>>>(weights, input, dst, k, n);
   } else {
-    Bf16Vec128OneRowKernel<kRows, kBlockSize>
+    Float16Vec128OneRowKernel<WeightT, kRows, kBlockSize>
         <<<static_cast<unsigned int>(n), kBlockSize, 0, stream>>>(weights, input, dst, k, n);
+  }
+}
+
+template <typename WeightT>
+void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
+                           int rows, cudaStream_t stream) {
+  switch (rows) {
+    case 1:
+      LaunchFloat16Vec128<WeightT, 1>(weights, input, dst, k, n, stream);
+      break;
+    case 2:
+      LaunchFloat16Vec128<WeightT, 2>(weights, input, dst, k, n, stream);
+      break;
+    case 3:
+      LaunchFloat16Vec128<WeightT, 3>(weights, input, dst, k, n, stream);
+      break;
+    case 4:
+      LaunchFloat16Vec128<WeightT, 4>(weights, input, dst, k, n, stream);
+      break;
+    case 5:
+      LaunchFloat16Vec128<WeightT, 5>(weights, input, dst, k, n, stream);
+      break;
+    case 6:
+      LaunchFloat16Vec128<WeightT, 6>(weights, input, dst, k, n, stream);
+      break;
+    case 7:
+      LaunchFloat16Vec128<WeightT, 7>(weights, input, dst, k, n, stream);
+      break;
+    case 8:
+      LaunchFloat16Vec128<WeightT, 8>(weights, input, dst, k, n, stream);
+      break;
+    default:
+      break;
   }
 }
 
@@ -1079,40 +1125,18 @@ void LaunchBf16Vec128(const nv_bfloat16* weights, const float* input, float* dst
 std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckMulMatBf16Vec(node); !checked) return checked;
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-    const auto* weights = static_cast<const nv_bfloat16*>(node->src[0]->data);
     const auto* input = static_cast<const float*>(node->src[1]->data);
     auto* dst = static_cast<float*>(node->data);
     const int k = static_cast<int>(node->src[0]->ne[0]);
     const int n = static_cast<int>(node->src[0]->ne[1]);
     const int rows = static_cast<int>(node->src[1]->ne[1]);
     cudaStream_t stream = context.stream();
-    switch (rows) {
-      case 1:
-        LaunchBf16Vec128<1>(weights, input, dst, k, n, stream);
-        break;
-      case 2:
-        LaunchBf16Vec128<2>(weights, input, dst, k, n, stream);
-        break;
-      case 3:
-        LaunchBf16Vec128<3>(weights, input, dst, k, n, stream);
-        break;
-      case 4:
-        LaunchBf16Vec128<4>(weights, input, dst, k, n, stream);
-        break;
-      case 5:
-        LaunchBf16Vec128<5>(weights, input, dst, k, n, stream);
-        break;
-      case 6:
-        LaunchBf16Vec128<6>(weights, input, dst, k, n, stream);
-        break;
-      case 7:
-        LaunchBf16Vec128<7>(weights, input, dst, k, n, stream);
-        break;
-      case 8:
-        LaunchBf16Vec128<8>(weights, input, dst, k, n, stream);
-        break;
-      default:
-        break;
+    if (node->src[0]->type == GGML_TYPE_F16) {
+      DispatchFloat16Vec128(static_cast<const half*>(node->src[0]->data), input, dst, k, n, rows,
+                            stream);
+    } else {
+      DispatchFloat16Vec128(static_cast<const nv_bfloat16*>(node->src[0]->data), input, dst, k, n,
+                            rows, stream);
     }
   });
 }
