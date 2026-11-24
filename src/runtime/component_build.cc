@@ -126,9 +126,8 @@ std::expected<ServingConstruction, std::string> ServingConstructionBytes(
         !add(artifact.resources().size(), 256) || !add(artifact.layout().groups.size(), 256) ||
         !add(artifact.files().size() + artifact.sources().size(), 4096))
       return false;
-    for (const auto& group : artifact.layout().groups)
-      if (!add(group.chunks, 128)) return false;
-    return true;
+    return std::ranges::all_of(artifact.layout().groups,
+                               [&](const auto& group) { return add(group.chunks, 128); });
   };
   if (!source(target) || (draft && !source(*draft)) ||
       !add(model.stages.size(), sizeof(model::Batching)) || !add(1, 64))
@@ -200,7 +199,7 @@ Status PrepareComponentState(ComponentHold& hold, std::uint32_t context, std::ui
   hold.layouts.reserve(hold.spec.stages.size());
   hold.batching.reserve(hold.spec.stages.size());
   hold.stages.reserve(hold.spec.stages.size());
-  for (std::uint16_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
+  for (std::size_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
     auto layout = components::StageLayout(hold.spec, stage, context, max_rows,
                                           stage == 0 ? std::min(span_rows, max_rows) : 0U);
     if (!layout) return Error(layout.error());
@@ -248,7 +247,9 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
       std::uint64_t owner_bytes = 0;
       for (const auto& res : owner.resources()) owner_bytes += res.bytes.value();
       if (node_budget > 0 && owner_bytes <= node_budget / 4U) continue;
-      std::uint64_t lookups = 0, table = 0, row_bytes = 0;
+      std::uint64_t lookups = 0;
+      std::uint64_t table = 0;
+      std::uint64_t row_bytes = 0;
       for (const planner::StepShape& s : setup)
         if (s.stage == row.weight.stage)
           lookups = std::max(lookups, std::uint64_t{s.rows()} * row.rows_per_token);
@@ -383,12 +384,13 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
   // weights, so the target's programs also carry the drafter's own facts for
   // them (planner::Policy::injected_numerical), never the target's.
   std::vector<std::shared_ptr<const planner::NumericalQualifications>> stage_numerics;
-  for (std::uint16_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
+  for (std::size_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
     const auto artifact_index = hold.spec.stages[stage].artifact;
     const auto& admitted_artifact = artifact_index == 0 ? artifact : *drafter;
-    auto numerical = AdmittedNumerics(hold.spec, hold.sources.at(artifact_index),
-                                      admitted_artifact.sources(), hold.numerical_semantics[stage],
-                                      {.context = context, .slots = slots}, stage, backend);
+    auto numerical =
+        AdmittedNumerics(hold.spec, hold.sources.at(artifact_index), admitted_artifact.sources(),
+                         hold.numerical_semantics[stage], {.context = context, .slots = slots},
+                         static_cast<std::uint16_t>(stage), backend);
     if (!numerical) return Error(numerical.error());
     stage_numerics.push_back(std::move(*numerical));
   }
@@ -397,20 +399,22 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
   // recipe, as an unqualified foreign-stage weight always does.
   std::uint16_t injecting = UINT16_MAX;
   unsigned injectors = 0;
-  for (std::uint16_t stage = 1; stage < hold.spec.stages.size(); ++stage) {
-    auto instances = components::InstancesOf(hold.spec, stage);
+  for (std::size_t stage = 1; stage < hold.spec.stages.size(); ++stage) {
+    auto instances = components::InstancesOf(hold.spec, static_cast<std::uint16_t>(stage));
     if (instances && instances->embedding && instances->embedding->def->inject != nullptr) {
-      injecting = stage;
+      injecting = static_cast<std::uint16_t>(stage);
       ++injectors;
     }
   }
   if (injectors != 1) injecting = UINT16_MAX;
   std::vector<std::unique_ptr<engine::ComponentStepSource>> sources;
-  for (std::uint16_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
-    auto stage_policy = stage == 0       ? std::optional(target_policy)
-                        : drafter_policy ? drafter_policy
-                        : forced         ? std::optional(target_policy)
-                                         : std::nullopt;
+  for (std::size_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
+    std::optional<planner::Policy> stage_policy;
+    if (stage == 0 || forced) {
+      stage_policy = target_policy;
+    } else if (drafter_policy) {
+      stage_policy = drafter_policy;
+    }
     if (!stage_policy) {
       auto text =
           drafter_mapping
@@ -456,7 +460,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     }
     auto made = engine::ComponentStepSource::Create(
         {.spec = &hold.spec,
-         .stage = stage,
+         .stage = static_cast<std::uint16_t>(stage),
          .bindings = {.tensors = hold.tables.at(hold.spec.stages.at(stage).artifact),
                       .state = &hold.layouts.at(stage),
                       .stages = hold.stages,
@@ -506,7 +510,7 @@ struct PreparedServing {
   LlmServingPolicy policy;
   base::Sha256Digest bound;
   std::uint32_t logit_width = 0, verify_rows = 0, branch_depth = 0;
-  std::shared_ptr<const ja::Artifact> target_artifact{};
+  std::shared_ptr<const ja::Artifact> target_artifact;
 };
 
 std::expected<LlmBuildParts, std::string> AssembleComponentParts(
@@ -558,6 +562,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   if (speculate) {
     parts.config.slots.stages.push_back(
         {.name = built.hold->spec.stages.at(1).name, .layout = built.hold->layouts.at(1)});
+    if (!held->prepared->drafter) return Error("missing prepared drafter artifact");
     auto dweights = std::make_unique<engine::PagedWeights>();
     if (auto opened = dweights->Open(
             std::shared_ptr<const ja::Artifact>(held->prepared, &*held->prepared->drafter),
@@ -579,11 +584,12 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
     execution::AdaptiveWaveMode::Costs costs{};
     for (std::size_t i = 0; i < settings.wave_costs.value.size() && i + 1 < costs.size(); ++i)
       costs[i + 1] = settings.wave_costs.value[i];
-    const auto force = settings.wave_form.value == config::WaveForm::kPlain
-                           ? execution::AdaptiveWaveMode::Force::kPlain
-                       : settings.wave_form.value == config::WaveForm::kSpeculative
-                           ? execution::AdaptiveWaveMode::Force::kSpeculative
-                           : execution::AdaptiveWaveMode::Force::kNone;
+    auto force = execution::AdaptiveWaveMode::Force::kNone;
+    if (settings.wave_form.value == config::WaveForm::kPlain) {
+      force = execution::AdaptiveWaveMode::Force::kPlain;
+    } else if (settings.wave_form.value == config::WaveForm::kSpeculative) {
+      force = execution::AdaptiveWaveMode::Force::kSpeculative;
+    }
     // The shared composer admits full per-owner verifies or separates them;
     // it has no legacy fixed sixteen-row lane that truncates each owner.
     parts.wave_mode.emplace(costs, force);
@@ -663,7 +669,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
           id = entry.artifact.value_or(""), drafter_id = entry.drafter.value_or(""), index,
           options = std::move(options)](
              const ModelSettings& settings) mutable -> std::expected<LlmBuildParts, std::string> {
-    std::lock_guard construction_lock(preparation->mutex);
+    std::scoped_lock construction_lock(preparation->mutex);
     auto& metadata = preparation->metadata;
     auto& stored_metadata = preparation->stored_metadata;
     // The architecture's serving recipe (its mapping's data or the default
@@ -1027,11 +1033,13 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     const bool mtp = contract && std::holds_alternative<spec::MtpDraft>(*contract);
     const auto small_rows = draft != nullptr ? draft->small_chunk_rows : 4U;
     const auto small_depth = draft != nullptr ? draft->small_chunk_max_depth : 2U;
-    const auto depth =
-        mtp ? (configured_chunk >= small_rows ? settings.draft_rows.value
-                                              : std::min(settings.draft_rows.value, small_depth))
-        : contract ? settings.draft_rows.value
-                   : 0U;
+    std::uint32_t depth = 0U;
+    if (mtp) {
+      depth = configured_chunk >= small_rows ? settings.draft_rows.value
+                                             : std::min(settings.draft_rows.value, small_depth);
+    } else if (contract) {
+      depth = settings.draft_rows.value;
+    }
     const std::int32_t block_fill = block_contract ? block_contract->fill_token : 0;
     // A candidate selector's head (DFlash2's) proposes its walk's tokens,
     // which only its device tokens carry.
@@ -1090,9 +1098,13 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // Without a drafter, history copies may speculate (history_rows).
     const std::uint32_t history_rows =
         drafter_id.empty() && !speculate ? settings.history_rows.value : 0U;
-    const std::uint32_t verify_rows = speculate           ? depth + 1
-                                      : history_rows != 0 ? history_rows + 1
-                                                          : 0;
+    std::uint32_t verify_rows = 0;
+    const double non_mtp_cost = draft != nullptr ? draft->default_depth_cost : 1.16;
+    if (speculate) {
+      verify_rows = depth + 1;
+    } else if (history_rows != 0) {
+      verify_rows = history_rows + 1;
+    }
     if ((speculate || history_rows != 0) &&
         std::ranges::any_of(hold->layouts, [verify_rows](const auto& layout) {
           return verify_rows > layout.max_rows;
@@ -1129,8 +1141,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .anchored = !mtp && !block,
                   .features = !block,
                   .adaptive = mtp && depth >= 3 && depth <= 7,
-                  .depth_cost = mtp ? settings.depth_cost_ratio.value
-                                    : (draft != nullptr ? draft->default_depth_cost : 1.16),
+                  .depth_cost = mtp ? settings.depth_cost_ratio.value : non_mtp_cost,
                   .device_tokens = serving_policy->device_tokens(),
                   .draft_before_limit = true,
                   .head_ids = hold->draft_head_ids,
@@ -1172,12 +1183,14 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       }
       // Source/build owner, immutable retained shape copies and their vectors.
       // Standard allocator/control overhead is named separately from payload.
-      std::uint64_t bytes = sizeof(ConstructionCharge) + 2 * 64;
+      std::uint64_t bytes = sizeof(ConstructionCharge) + (std::size_t{2} * 64);
       for (const auto& shape : options.diagnostic_setup_shapes) {
-        std::uint64_t segments = 0, item = 0;
+        std::uint64_t segments = 0;
+        std::uint64_t item = 0;
         if (__builtin_mul_overflow(static_cast<std::uint64_t>(shape.segments.size()),
                                    sizeof(planner::Segment), &segments) ||
-            __builtin_add_overflow(segments, sizeof(planner::StepShape) + 2 * 64, &item) ||
+            __builtin_add_overflow(segments, sizeof(planner::StepShape) + (std::size_t{2} * 64),
+                                   &item) ||
             __builtin_add_overflow(bytes, item, &bytes))
           return Error("diagnostic setup inventory overflows");
       }
@@ -1197,11 +1210,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         options.bidirectional_spans);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
-    const std::uint64_t resident_budget =
-        node.budget().value() != 0
-            ? node.budget().value()
-            : (options.automatic_startup_cap != 0 ? options.automatic_startup_cap
-                                                  : platform::AvailableMemoryBytes().value_or(0));
+    std::uint64_t resident_budget = node.budget().value();
+    if (resident_budget == 0) {
+      resident_budget = options.automatic_startup_cap != 0
+                            ? options.automatic_startup_cap
+                            : platform::AvailableMemoryBytes().value_or(0);
+    }
     auto placed =
         PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr, *stored_bindings,
                                   setup, serving_policy->indexed_masks(), resident_budget);

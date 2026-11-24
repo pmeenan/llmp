@@ -38,7 +38,7 @@ scheduler::BatchCandidate MakeCohortCandidate(const WorkFrame& frame, std::uint6
 
 bool NodeBackend::Supports(const api::CooperativeBackend::Request& request) const {
   Served* model = server_.Find(request.options.model);
-  return model != nullptr && model->llm() && static_cast<Llm&>(*model).supports_generation_waves();
+  return model != nullptr && model->llm() && Llm::supports_generation_waves();
 }
 
 std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBackend::Start(
@@ -227,7 +227,9 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     frame->reused = resume->reused;
     if (!frame->FundTokens(false)) {
       frame->retired = true;  // no session or native work borrowed it
-      return std::unexpected(*frame->error);
+      return std::unexpected(frame->error
+                                 ? *frame->error
+                                 : api::Error{.status = 500, .message = "token funding failed"});
     }
   }
   // A vision LLM's images: fitted on the host (its rows' storage charged),
@@ -422,11 +424,12 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       candidates.push_back(
           MakeCohortCandidate(*frame, static_cast<std::uint64_t>(i), 0x10U, mem_bytes));
     }
-    const std::uint64_t raw_budget =
-        server_.dynamic_budget() > 0
-            ? server_.dynamic_budget()
-            : (memory_ != nullptr ? memory_->capacity()
-                                  : std::numeric_limits<std::uint64_t>::max());
+    std::uint64_t raw_budget = std::numeric_limits<std::uint64_t>::max();
+    if (server_.dynamic_budget() > 0) {
+      raw_budget = server_.dynamic_budget();
+    } else if (memory_ != nullptr) {
+      raw_budget = memory_->capacity();
+    }
     // The budget only bounds sums of these candidates' resident bytes: when
     // all of them fit the raw budget, every group fits whatever the node's
     // free bytes (free + resident >= resident), so the free-byte read, a
@@ -486,7 +489,9 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   }
   const auto ready = Llm::PromptSession::SelectForWave(
       choice.decode, choice.prompt, std::span(prompt_sessions).first(frames.size()));
-  base::Check(ready.has_value(), "a selected prompt has no readiness unit");
+  if (!ready) {
+    return std::unexpected("a selected prompt has no readiness unit");
+  }
   prompt = frames[*ready];
   auto unit = prompt->prompt_session->NextUnit();
   if (!unit) {
@@ -501,7 +506,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   std::vector<ChatWork*> joinable_peers;
   std::vector<std::uint32_t> joinable_rows;
   std::vector<scheduler::BatchCandidate> prefill_candidates;
-  const std::uint8_t prompt_stage_tag =
+  const auto prompt_stage_tag =
       static_cast<std::uint8_t>(0x20U | static_cast<std::uint8_t>(unit->phase));
   const std::uint64_t lead_mem =
       PromptStateToCome(prompt->model, prompt->branch, prompt->rendered.tokens().size())
@@ -519,7 +524,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       continue;
     const auto other = peer->prompt_session->NextUnit();
     base::Check(other.has_value(), "a compatible prompt has no declared unit");
-    const std::uint8_t peer_tag =
+    const auto peer_tag =
         static_cast<std::uint8_t>(0x20U | static_cast<std::uint8_t>(other->phase));
     const std::uint64_t peer_mem =
         PromptStateToCome(peer->model, peer->branch, peer->rendered.tokens().size())
@@ -532,11 +537,12 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     joinable_rows.push_back(other->rows);
   }
   if (prefill_candidates.size() > 1) {
-    const std::uint64_t raw_budget =
-        server_.dynamic_budget() > 0
-            ? server_.dynamic_budget()
-            : (memory_ != nullptr ? memory_->capacity()
-                                  : std::numeric_limits<std::uint64_t>::max());
+    std::uint64_t raw_budget = std::numeric_limits<std::uint64_t>::max();
+    if (server_.dynamic_budget() > 0) {
+      raw_budget = server_.dynamic_budget();
+    } else if (memory_ != nullptr) {
+      raw_budget = memory_->capacity();
+    }
     const std::uint64_t free_headroom = server_.node().FreeBytes().value_or(raw_budget);
     const std::uint64_t mem_budget = std::max(std::min(raw_budget, free_headroom), max_prefill_mem);
     const auto p_group = scheduler::SelectCompatibleCohortGroup(
@@ -694,6 +700,11 @@ std::expected<void, std::string> NodeBackend::Advance(
     // A scoring batch's room comes from idle state before it shrinks
     // (Llm::RoomReclaim, D3a-j), for this unit only.
     struct RoomScope {
+      explicit RoomScope(Llm& m) : model(m) {}
+      RoomScope(const RoomScope&) = delete;
+      RoomScope& operator=(const RoomScope&) = delete;
+      RoomScope(RoomScope&&) = delete;
+      RoomScope& operator=(RoomScope&&) = delete;
       Llm& model;
       ~RoomScope() { model.set_room_reclaim({}); }
     };
@@ -1202,18 +1213,18 @@ Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
   if (frame.literal != nullptr) {
     frame.literal->EndPrompt();
     if (frame.literal->error()) {
-      (void)frame.prompt_session->Finish();
+      [[maybe_unused]] const auto finished = frame.prompt_session->Finish();
       frame.error = *frame.literal->error();
       return {};
     }
   }
   if (frame.rendered.max_tokens == 0) {
-    (void)frame.prompt_session->Finish();
+    [[maybe_unused]] const auto finished = frame.prompt_session->Finish();
     frame.stage = ChatWork::Stage::kDone;
     return {};
   }
   if (stopped || frame.cancelled || !frame.exchange.Next(Phase::kDecode, 0)) {
-    (void)frame.prompt_session->Finish();
+    [[maybe_unused]] const auto finished = frame.prompt_session->Finish();
     frame.stage = ChatWork::Stage::kDone;
     return {};
   }
@@ -1457,7 +1468,7 @@ std::optional<api::Error> NodeBackend::SubmitMedia(ChatWork& frame, const Vision
   return std::nullopt;
 }
 
-bool NodeBackend::DecodingMedia(const api::CooperativeBackend::Work& work) const {
+bool NodeBackend::DecodingMedia(const api::CooperativeBackend::Work& work) {
   const auto* frame = dynamic_cast<const ChatWork*>(&work);
   return frame != nullptr && frame->stage == ChatWork::Stage::kMedia &&
          frame->media_job != nullptr && !frame->media_job->done();

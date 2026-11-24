@@ -402,7 +402,7 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveFile
           file.bytes > entry->second.bytes - file.subrange_offset) {
         return Bad("a source file subrange exceeds its archive manifest file size");
       }
-      expected.push_back(std::nullopt);
+      expected.emplace_back(std::nullopt);
     } else {
       if (entry->second.bytes != file.bytes)
         return Bad("a source file is not present with matching size in the archive manifest");

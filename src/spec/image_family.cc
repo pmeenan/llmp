@@ -362,7 +362,8 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
         m.components, [&](const auto& c) { return std::ranges::contains(c.kinds, s.kind); });
     const auto rules = std::ranges::count_if(
         m.params, [&](const auto& r) { return r.kind == s.kind && r.param == s.param; });
-    const bool ok = used ? (s.optional ? (rules == 0 || rules == 1) : (rules == 1)) : (rules == 0);
+    bool ok = (rules == 0);
+    if (used) ok = s.optional ? (rules == 0 || rules == 1) : (rules == 1);
     if (!ok)
       return Refused(
           std::format("{}.{}: one rule exactly where its kind is used", s.kind, s.param));
@@ -724,9 +725,14 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         const bool has_ffn_dim = ref.Find("ffn_dim") != nullptr;
         if (!has_ratio && !has_mlp_w && !has_ffn_dim)
           return Refused("the flow transformer requires one of mlp_ratio, mlp_width, or ffn_dim");
-        const std::uint64_t mlp = has_ffn_dim ? std::uint64_t{integer(ref, "ffn_dim")}
-                                  : has_mlp_w ? std::uint64_t{integer(ref, "mlp_width")}
-                                              : width * integer(ref, "mlp_ratio");
+        std::uint64_t mlp = 0;
+        if (has_ffn_dim) {
+          mlp = std::uint64_t{integer(ref, "ffn_dim")};
+        } else if (has_mlp_w) {
+          mlp = std::uint64_t{integer(ref, "mlp_width")};
+        } else {
+          mlp = width * integer(ref, "mlp_ratio");
+        }
         constexpr std::uint64_t kMostWidth = std::uint64_t{1} << 24U;
         if (width > kMostWidth || mlp > kMostWidth)
           return Refused("the flow transformer's width overflows");

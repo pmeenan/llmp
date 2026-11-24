@@ -89,30 +89,31 @@ struct PreparedImageGeneration {
 // Pays generated request data before allocation. EngineImage verifies its layout
 // against the retained graphs/ports before accepting a completed-boundary change.
 std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
-    const std::shared_ptr<const ImageFamily>& family, ImageGenerationRequest&& request,
-    const ModelSettings& settings, std::shared_ptr<engine::ExecutionMetadataAllowance> construction,
+    const std::shared_ptr<const ImageFamily>& family, ImageGenerationRequest&& source,
+    const ModelSettings& settings,
+    const std::shared_ptr<engine::ExecutionMetadataAllowance>& construction,
     engine::PagedNode* construction_node = nullptr, std::uint64_t construction_cap = 0);
 // A batch of requests denoised as one (slice IMGB): one output size and step
 // count, at most components::kMaxSpatialOwners; one request is the single
 // image's request above.
 std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
-    const std::shared_ptr<const ImageFamily>& family,
-    std::vector<ImageGenerationRequest>&& requests, const ModelSettings& settings,
-    std::shared_ptr<engine::ExecutionMetadataAllowance> construction,
+    const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
+    const ModelSettings& settings,
+    const std::shared_ptr<engine::ExecutionMetadataAllowance>& construction,
     engine::PagedNode* construction_node = nullptr, std::uint64_t construction_cap = 0);
 // Builds only paid geometry/request owners against the existing bound source.
 // EngineImage publishes this at a completed boundary after measured admission.
 std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
-    const std::shared_ptr<ImageGenerationSource>& source, ImageGenerationRequest&& request,
+    const std::shared_ptr<ImageGenerationSource>& source, ImageGenerationRequest&& request_source,
     const ModelSettings& settings,
-    std::shared_ptr<engine::ExecutionMetadataAllowance> construction);
+    const std::shared_ptr<engine::ExecutionMetadataAllowance>& construction);
 // A batch's geometry: its text stages (one each distinct prompt length and
 // drop, its members the owners), the denoiser over every member's latents
 // as one owner's images and the decoder with a member an owner.
 std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     const std::shared_ptr<ImageGenerationSource>& source,
-    std::vector<ImageGenerationRequest>&& requests, const ModelSettings& settings,
-    std::shared_ptr<engine::ExecutionMetadataAllowance> construction);
+    std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
+    const std::shared_ptr<engine::ExecutionMetadataAllowance>& construction);
 // One request-shaped generation using settings.image_steps and source geometry.
 // Takes already-open, paid artifact owners; no checkpoint payload copies or
 // residency admission happen here. EngineImage measures all stage envelopes

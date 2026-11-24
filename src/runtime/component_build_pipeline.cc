@@ -160,10 +160,12 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
           }
         }
         std::ranges::sort(parts.kokoro_voices);
-        parts.kokoro_voice_loader = [composition](std::string_view voice)
-            -> std::expected<std::vector<float>, std::string> {
+        parts.kokoro_voice_loader =
+            [composition](
+                std::string_view voice) -> std::expected<std::vector<float>, std::string> {
           const auto bytes = composition->Metadata(std::format("voices/{}.pt", voice));
-          if (!bytes) return std::unexpected(std::format("voice '{}' not found in composition", voice));
+          if (!bytes)
+            return std::unexpected(std::format("voice '{}' not found in composition", voice));
           return chat::KokoroParseVoicePt(*bytes);
         };
       } else {
@@ -236,8 +238,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       // An optional speaker encoder stage (segment 2, P6a-Base): read its
       // audio.input contract and enable injected rows on side-step prompts so
       // cloned speaker embeddings can be injected onto the prompt's speaker row.
-      if (admission->stages.kind == spec::PipelineKind::kSpeech &&
-          admission->typed.size() >= 3) {
+      if (admission->stages.kind == spec::PipelineKind::kSpeech && admission->typed.size() >= 3) {
         if (auto spk_audio = AudioInputOf(admission->typed[2].stages.front())) {
           parts.speaker_audio_input = std::move(*spk_audio);
           parts.speaker_identity = composition->id();
@@ -335,7 +336,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
                    ? 0
                    : held->weights[slot]->resource_address(at->second);
       };
-      const auto allowance_ptr = *allowance;
+      const auto& allowance_ptr = *allowance;
       source->charge = [allowance_ptr, &node, cap](std::uint64_t bytes) {
         return ChargeExecutionMetadata(allowance_ptr, bytes, &node, cap);
       };
@@ -410,10 +411,8 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         for (const auto& port : ports)
           port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
       } else if (composition->architecture() == "KokoroModel" && takes_ports) {
-        ports = {components::SpatialInput{.owner = 0,
-                                          .slot = 0,
-                                          .shape = {1, 1, 128, 1},
-                                          .encoding = format::Encoding::kF32}};
+        ports = {components::SpatialInput{
+            .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32}};
         port_bytes.emplace_back(128 * 4);
       } else if (takes_ports) {
         // A tap stage whose port 0 is frame codes and port 1 their

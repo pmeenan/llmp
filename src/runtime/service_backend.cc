@@ -89,10 +89,10 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
 namespace {
 class DummyExchange final : public api::Exchange {
  public:
-  bool Admit(const Admission&) override { return true; }
-  bool Next(Phase, std::uint64_t) override { return true; }
-  bool Reasoning(std::string_view) override { return true; }
-  bool Content(std::string_view) override { return true; }
+  bool Admit(const Admission& /*admission*/) override { return true; }
+  bool Next(Phase /*phase*/, std::uint64_t /*size*/) override { return true; }
+  bool Reasoning(std::string_view /*piece*/) override { return true; }
+  bool Content(std::string_view /*piece*/) override { return true; }
   bool Continue() override { return true; }
 };
 
@@ -103,7 +103,7 @@ class TranscriptExchange final : public api::Exchange {
   explicit TranscriptExchange(api::Exchange& inner) : inner_(inner) {}
   bool Admit(const Admission& admission) override { return inner_.Admit(admission); }
   bool Next(Phase phase, std::uint64_t size) override { return inner_.Next(phase, size); }
-  bool Reasoning(std::string_view) override { return inner_.Continue(); }
+  bool Reasoning(std::string_view /*piece*/) override { return inner_.Continue(); }
   bool Content(std::string_view piece) override {
     text.append(piece);
     return inner_.Continue();
@@ -293,6 +293,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
             FitMedia(*vision, rendered, media_images, media_rows, media, media_charge, cancelled))
       return std::unexpected(std::move(*refused));
     std::vector<const VisionImage*> images;
+    images.reserve(media_images.size());
     for (const auto& image : media_images) images.push_back(&image);
     const auto encode_on = [&exchange] { return base::Pulse() && exchange.Continue(); };
     auto encoded = vision->Encode(images, encode_on);
@@ -364,7 +365,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
                   "tool_output_invalid");
       return {};  // EndRequest still authenticates retirement before this is returned.
     }
-    return capacity(std::move(generated), "the generation failed: ");
+    return capacity(generated, "the generation failed: ");
   };
   bool opening_refused = false;
   auto ran = needs_model ? InRequestRelieving(l, run, exchange, opening_refused) : Status{};
@@ -791,8 +792,10 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
   std::vector<const api::SystemOneRequest*> batch;
   std::vector<const EngineDecision::Prepared*> records;
   for (const auto i : live) {
+    const auto& prep = prepared[i];
+    if (!prep) continue;
     batch.push_back(requests[i]);
-    records.push_back(&*prepared[i]);
+    records.push_back(&*prep);
   }
   const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
@@ -884,8 +887,7 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
       out[i] = std::unexpected(Failure(500, "an embedding batch spans two models"));
       continue;
     }
-    if (requests[i]->dimensions &&
-        (*requests[i]->dimensions == 0 || *requests[i]->dimensions > dim)) {
+    if (const auto dims = requests[i]->dimensions; dims && (*dims == 0 || *dims > dim)) {
       out[i] = std::unexpected(Failure(400, std::format("dimensions must be between 1 and {}", dim),
                                        "invalid_dimensions", "dimensions"));
       continue;
@@ -950,8 +952,10 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
   std::vector<std::pair<std::size_t, std::size_t>> slices;
   slices.reserve(live.size());
   for (const auto i : live) {
+    auto& prep = prepared[i];
+    if (!prep) continue;
     const std::size_t start = all_seqs.size();
-    for (auto& seq : prepared[i]->sequences) {
+    for (auto& seq : prep->sequences) {
       all_seqs.push_back(std::move(seq));
       all_dims.push_back(requests[i]->dimensions);
     }
@@ -976,7 +980,8 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     }
     api::EmbeddingResult res;
     res.model = model;
-    res.prompt_tokens = prepared[i]->prompt_tokens;
+    const auto& prep = prepared[i];
+    res.prompt_tokens = prep ? prep->prompt_tokens : 0;
     const auto [start, count] = slices[k];
     res.embeddings.reserve(count);
     for (std::size_t j = 0; j < count; ++j) {
@@ -989,6 +994,11 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
 
 namespace {
 struct TempDirRemover {
+  explicit TempDirRemover(std::filesystem::path p) : path(std::move(p)) {}
+  TempDirRemover(const TempDirRemover&) = delete;
+  TempDirRemover& operator=(const TempDirRemover&) = delete;
+  TempDirRemover(TempDirRemover&&) = delete;
+  TempDirRemover& operator=(TempDirRemover&&) = delete;
   std::filesystem::path path;
   ~TempDirRemover() {
     std::error_code ec;
@@ -1130,7 +1140,7 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
     const std::uint32_t count = std::max<std::uint32_t>(requests[i]->n, 1U);
     for (std::uint32_t index = 0; index < count; ++index) {
       auto output = temp_dir / std::format("{}-{}", temp_base, jobs.size());
-      removers.push_back({.path = output});
+      removers.emplace_back(output);
       jobs.push_back(
           {.member = i, .index = index, .seed = base_seeds[i] + index, .output = output});
     }
@@ -1188,14 +1198,19 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
   std::vector<bool> ran_any(members, false);
   // The prepared batch is abandoned unless its Finish completed.
   struct AbandonPreparedImage {
+    explicit AbandonPreparedImage(Image& img) : image(img) {}
+    AbandonPreparedImage(const AbandonPreparedImage&) = delete;
+    AbandonPreparedImage& operator=(const AbandonPreparedImage&) = delete;
+    AbandonPreparedImage(AbandonPreparedImage&&) = delete;
+    AbandonPreparedImage& operator=(AbandonPreparedImage&&) = delete;
     Image& image;
     bool prepared = false;
     ~AbandonPreparedImage() {
       if (prepared) {
-        (void)image.Abandon();
+        [[maybe_unused]] const auto abandoned = image.Abandon();
       }
     }
-  } abandon_image{.image = image};
+  } abandon_image{image};
   // Prepares `wave` (outside the lease): its refusal for room halves the
   // waves; any other refusal of a several-image wave tries its images one
   // at a time, and a refused single image is its member's: 400 before any
@@ -1260,7 +1275,8 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
   };
   // Each member is admitted with the batch's whole work: its images finish
   // with their wave, the waves one after another.
-  std::uint64_t prompt_total = 0, step_total = 0;
+  std::uint64_t prompt_total = 0;
+  std::uint64_t step_total = 0;
   for (const auto& job : jobs) {
     if (!live[job.member]) continue;
     prompt_total += prompt_work_of(job.member);
@@ -1365,7 +1381,7 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
       }
       // The stopped wave's generation ends here, so the next wave prepares
       // from an idle boundary.
-      (void)image.Abandon();
+      [[maybe_unused]] const auto abandoned = image.Abandon();
       abandon_image.prepared = false;
       // A several-image wave refused room while it ran: its images go again
       // in halves.
@@ -1441,7 +1457,7 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
         fail(encoded_png.error());
         continue;
       }
-      const std::uint64_t resp_json_bytes = 256 + encoded_png->size() * 2;
+      const std::uint64_t resp_json_bytes = 256 + (encoded_png->size() * 2);
       if (!charges[i].Add(*memory_, resp_json_bytes)) {
         fail(api::MemoryRefusal(*memory_, charges[i].bytes() + resp_json_bytes, "image response"));
         continue;
@@ -1523,7 +1539,8 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   }
   std::vector<std::optional<FrameInput>> prepared(requests.size());
   std::vector<std::size_t> live;
-  std::uint64_t rows = 0, frames = 0;
+  std::uint64_t rows = 0;
+  std::uint64_t frames = 0;
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (requests[i]->model != model) {
       out[i] = std::unexpected(Failure(500, "a speech batch spans two models"));
@@ -1591,9 +1608,11 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   if (live.empty()) return out;
   std::vector<const FrameInput*> batch;
   for (const auto i : live) {
+    auto& prep = prepared[i];
+    if (!prep) continue;
     // A member its client left stops generating between frames.
-    prepared[i]->go_on = [exchange = exchanges[i]] { return exchange->Continue(); };
-    batch.push_back(&*prepared[i]);
+    prep->go_on = [exchange = exchanges[i]] { return exchange->Continue(); };
+    batch.push_back(&*prep);
   }
   const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
@@ -1638,14 +1657,18 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
       if (server_.node().TakeHangCancelled())
         hung = RecoverFromHang(*m, std::format("{}'s request", m->name()));
       const bool room = speech->frames_refused_bytes() > 0;
-      for (const auto i : live)
-        out[i] = std::unexpected(
-            hung ? *hung
-            : !exchanges[i]->Continue()
-                ? Failure(499, "speech cancelled during execution", "cancelled")
-            : room ? Failure(503, "the speech batch was refused for room: " + audio.error(),
-                             "capacity_refused")
-                   : Failure(500, audio.error(), "server_error"));
+      for (const auto i : live) {
+        if (hung) {
+          out[i] = std::unexpected(*hung);
+        } else if (!exchanges[i]->Continue()) {
+          out[i] = std::unexpected(Failure(499, "speech cancelled during execution", "cancelled"));
+        } else if (room) {
+          out[i] = std::unexpected(Failure(
+              503, "the speech batch was refused for room: " + audio.error(), "capacity_refused"));
+        } else {
+          out[i] = std::unexpected(Failure(500, audio.error(), "server_error"));
+        }
+      }
       return out;
     }
     per_audio.reserve(audio->size());
@@ -1754,7 +1777,7 @@ NodeBackend::TranscribeAudioBatch(std::span<const api::AudioTranscriptionRequest
     go_ons.reserve(live.size());
     for (const auto i : live) {
       batch_reqs.push_back(requests[i]);
-      go_ons.push_back([ex = exchanges[i]] { return base::Pulse() && ex->Continue(); });
+      go_ons.emplace_back([ex = exchanges[i]] { return base::Pulse() && ex->Continue(); });
     }
     auto res = speech->TranscribeBatch(batch_reqs, go_ons, memory_.get());
     std::optional<api::Error> hung;
@@ -1962,15 +1985,22 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
   std::random_device rd;
   std::mt19937_64 gen(rd());
   const auto output_dir = temp_dir / std::format("llmp-video-{:016x}", gen());
-  TempDirRemover remover{.path = output_dir};
+  TempDirRemover remover{output_dir};
 
   struct AbandonPreparedVideo {
+    explicit AbandonPreparedVideo(Image& v) : video(v) {}
+    AbandonPreparedVideo(const AbandonPreparedVideo&) = delete;
+    AbandonPreparedVideo& operator=(const AbandonPreparedVideo&) = delete;
+    AbandonPreparedVideo(AbandonPreparedVideo&&) = delete;
+    AbandonPreparedVideo& operator=(AbandonPreparedVideo&&) = delete;
     Image& video;
     bool prepared = false;
     ~AbandonPreparedVideo() {
-      if (prepared) (void)video.Abandon();
+      if (prepared) {
+        [[maybe_unused]] const auto abandoned = video.Abandon();
+      }
     }
-  } abandon{.video = *video};
+  } abandon{*video};
 
   ImageInput input{.prompt = request.prompt,
                    .width = request.adjusted_width,
@@ -2044,7 +2074,7 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     if (server_.node().TakeHangCancelled()) {
       return std::unexpected(RecoverFromHang(*m, std::format("{}'s video request", m->name())));
     }
-    (void)video->Abandon();
+    [[maybe_unused]] const auto abandoned = video->Abandon();
     abandon.prepared = false;
     if (cancelled_in_flight) {
       return std::unexpected(
@@ -2061,7 +2091,7 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
   if (!in) return std::unexpected(Failure(500, "cannot read generated video frame buffer"));
   std::vector<std::uint8_t> rgb8(expected_rgb);
   in.read(reinterpret_cast<char*>(rgb8.data()), static_cast<std::streamsize>(expected_rgb));
-  if (static_cast<std::uint64_t>(in.gcount()) != expected_rgb) {
+  if (std::cmp_not_equal(in.gcount(), expected_rgb)) {
     return std::unexpected(Failure(500, "generated video frame buffer is truncated"));
   }
   auto mp4 = chat::EncodeMp4Rgb8(rgb8, request.adjusted_width, request.adjusted_height,

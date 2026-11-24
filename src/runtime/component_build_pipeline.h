@@ -31,7 +31,7 @@ struct PipelineBuildOptions {
   // The typed stages' construction metadata: paid under the node's startup
   // execution cap (the Server's), grown within it.
   std::uint64_t startup_cap = 0;
-  StartupReaderLoan reader{};
+  StartupReaderLoan reader;
 };
 
 // `entry`'s composite pipeline (entry.composition in `roles.installed`),

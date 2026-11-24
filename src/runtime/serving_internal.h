@@ -13,6 +13,8 @@ class SwapPhaseTimer {
       : total_(total), begin_(total != nullptr ? Clock::now() : Clock::time_point{}) {}
   SwapPhaseTimer(const SwapPhaseTimer&) = delete;
   SwapPhaseTimer& operator=(const SwapPhaseTimer&) = delete;
+  SwapPhaseTimer(SwapPhaseTimer&&) = delete;
+  SwapPhaseTimer& operator=(SwapPhaseTimer&&) = delete;
   ~SwapPhaseTimer() {
     if (total_ != nullptr) *total_ += serving_support::Seconds(Clock::now() - begin_);
   }

@@ -337,14 +337,14 @@ struct Server::Reclamation {
     std::uint32_t owner;
     std::uint64_t slot;
   };
-  std::vector<HistoryVictim> histories{};
-  std::vector<TokenReclaimGroup> history_groups{};
+  std::vector<HistoryVictim> histories;
+  std::vector<TokenReclaimGroup> history_groups;
   struct WeightView {
     std::uint32_t owner = 0;
     std::uint64_t generation = 0;
     std::uint64_t bytes = 0;
   };
-  std::map<catalog::ExtentId, WeightView> weight_views{};
+  std::map<catalog::ExtentId, WeightView> weight_views;
 
   static std::size_t KindIndex(memory::ReclaimKind kind) { return static_cast<std::size_t>(kind); }
 
@@ -539,7 +539,7 @@ struct Server::Reclamation {
       std::size_t first = 0;
       const auto prospective = [&]() {
         const auto target = server.token_memory_.used() + token_incoming;
-        return (target / kExtent + (target % kExtent != 0 ? 1U : 0U)) * kExtent;
+        return ((target / kExtent) + (target % kExtent != 0 ? 1U : 0U)) * kExtent;
       };
       const auto before = prospective();
       const auto charged_before = server.node_.token_charged();
@@ -774,6 +774,11 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
   }
   reclaiming_ = true;
   struct ReclaimGuard {
+    explicit ReclaimGuard(bool& a) : active(a) {}
+    ReclaimGuard(const ReclaimGuard&) = delete;
+    ReclaimGuard& operator=(const ReclaimGuard&) = delete;
+    ReclaimGuard(ReclaimGuard&&) = delete;
+    ReclaimGuard& operator=(ReclaimGuard&&) = delete;
     bool& active;
     ~ReclaimGuard() { active = false; }
   } guard{reclaiming_};
@@ -1026,6 +1031,11 @@ std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
   }
   reclaiming_ = true;
   struct Guard {
+    explicit Guard(bool& a) : active(a) {}
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    Guard(Guard&&) = delete;
+    Guard& operator=(Guard&&) = delete;
     bool& active;
     ~Guard() { active = false; }
   } guard{reclaiming_};
@@ -1100,6 +1110,11 @@ std::expected<api::ReleaseReport, std::string> Server::ReleaseWorkingSet(std::st
   // whatever fails below (the next activation loads one whole), and the
   // idle models' files close on every return.
   struct Settle {
+    explicit Settle(Server& s) : server(s) {}
+    Settle(const Settle&) = delete;
+    Settle& operator=(const Settle&) = delete;
+    Settle(Settle&&) = delete;
+    Settle& operator=(Settle&&) = delete;
     Server& server;
     ~Settle() { server.DeactivateIdleModels(); }
   } settle{*this};

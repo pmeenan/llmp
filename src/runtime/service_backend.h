@@ -42,8 +42,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
           output(model, exchange, this->rendered.reasoning, this->rendered.tools,
                  this->rendered.output_charge),
           literal(std::move(literal)) {
-      const std::size_t p_bound = std::min<std::size_t>(this->rendered.prefix_boundary,
-                                                        this->rendered.tokens().size());
+      const std::size_t p_bound =
+          std::min<std::size_t>(this->rendered.prefix_boundary, this->rendered.tokens().size());
       if (p_bound > 0) {
         base::Xxh3 p_hasher;
         p_hasher.Update(std::as_bytes(std::span(this->rendered.tokens().data(), p_bound)));
@@ -314,7 +314,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::string failure() const override;
   // Whether `work`'s video is still on the media worker (its job not yet
   // done), for tests and diagnostics; false for any other work.
-  bool DecodingMedia(const api::CooperativeBackend::Work& work) const;
+  static bool DecodingMedia(const api::CooperativeBackend::Work& work);
   std::expected<api::ReleaseReport, std::string> ReleaseWorkingSet(
       std::string_view reason = "manual") override;
 
@@ -351,7 +351,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   void CollectFittedMedia();
   // The rest of Start once a member's media are fitted: its prompt session
   // (or its output alone, for a continuation with nothing left to generate).
-  std::optional<api::Error> BeginWork(ChatWork& frame);
+  static std::optional<api::Error> BeginWork(ChatWork& frame);
 
   static Status BeginChatGeneration(ChatWork& frame);
 

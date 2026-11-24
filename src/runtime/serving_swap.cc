@@ -32,7 +32,6 @@ namespace llmp::runtime {
 namespace {
 using serving_detail::SwapPhaseTimer;
 using serving_support::Error;
-using serving_support::kExtent;
 using serving_support::Seconds;
 }  // namespace
 std::expected<SwapParts, std::string> SwapParts::Create(engine::PagedNode& node,
@@ -42,7 +41,7 @@ std::expected<SwapParts, std::string> SwapParts::Create(engine::PagedNode& node,
   std::uint64_t observer_bytes = 0;
   // One observer/list entry and one exact-size character allocation. Unlike
   // growing strings, this payload cannot acquire an unpaid spare capacity.
-  constexpr std::uint64_t kMetadata = sizeof(SwapParts) + 2 * sizeof(void*) + 64;
+  constexpr std::uint64_t kMetadata = sizeof(SwapParts) + (2 * sizeof(void*)) + 64;
   if (__builtin_add_overflow(from.size(), to.size(), &names_bytes) ||
       __builtin_add_overflow(static_cast<std::uint64_t>(names_bytes), kMetadata, &observer_bytes))
     return Error("swap observer names overflow their host payment");
@@ -347,6 +346,8 @@ struct Server::Activation {
         evicted(measurement.requested) {}
   Activation(const Activation&) = delete;
   Activation& operator=(const Activation&) = delete;
+  Activation(Activation&&) = delete;
+  Activation& operator=(Activation&&) = delete;
   ~Activation() { server.activation_protect_.resize(protected_before); }
 
   Status SnapshotIncoming() {
@@ -371,7 +372,7 @@ struct Server::Activation {
               for (const auto extent : m.state()) {
                 const auto view = server.node_.catalog().Describe(extent);
                 if (!view) return Error("the incoming state extent is absent");
-                saved_state.extents.push_back({extent, view->content_generation});
+                saved_state.extents.emplace_back(extent, view->content_generation);
                 state_was_spilled =
                     state_was_spilled && view->state == catalog::ExtentState::kNonresident;
               }
@@ -579,7 +580,7 @@ struct Server::Activation {
   catalog::Closure SelectedWeights() {
     catalog::Closure closure;
     for (const auto& selected : pending.selected)
-      closure.extents.push_back({selected.extent, selected.generation});
+      closure.extents.emplace_back(selected.extent, selected.generation);
     return closure;
   }
 
@@ -602,9 +603,9 @@ struct Server::Activation {
   // full activation evicts the incoming model and preserves its saved state.
   Status UnloadInvalidIncoming(std::string error) {
     if (server.options_.partial_weight_eviction && outgoing_model != nullptr) {
-      if (auto undone = server.UndoSwap(*outgoing_model, m, preexisting); undone)
+      if (auto undone = server.UndoSwap(*outgoing_model, m, preexisting); undone) {
         server.resident_ = outgoing_model;
-      else {
+      } else {
         error += std::format("; undoing it: {}", undone.error());
         server.resident_ = nullptr;
         KeepOutgoingAfterFailedUndo();
@@ -684,6 +685,7 @@ struct Server::Activation {
     Status loaded_result;
     if (server.options_.partial_weight_eviction) {
       std::vector<catalog::ExtentId> victims;
+      victims.reserve(pending.selected.size());
       for (const auto& selected : pending.selected) victims.push_back(selected.extent);
       std::vector<catalog::ExtentId> release;
       if (auto partition = PartitionBacking(victims, release); !partition) return partition;
@@ -754,7 +756,7 @@ struct Server::Activation {
                 for (const auto extent : out.state()) {
                   const auto view = server.node_.catalog().Describe(extent);
                   if (!view) return Error("the settled outgoing state extent is absent");
-                  saved_outgoing.extents.push_back({extent, view->content_generation});
+                  saved_outgoing.extents.emplace_back(extent, view->content_generation);
                 }
                 return {};
               },
@@ -993,6 +995,12 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
   parts = std::move(*observer);
   parts.requested = Clock::now();
   struct Measurement {
+    Measurement(Server& s, SwapParts& p, std::shared_ptr<scheduler::EvictionReceipt> prev)
+        : server(s), parts(p), previous(std::move(prev)) {}
+    Measurement(const Measurement&) = delete;
+    Measurement& operator=(const Measurement&) = delete;
+    Measurement(Measurement&&) = delete;
+    Measurement& operator=(Measurement&&) = delete;
     Server& server;
     SwapParts& parts;
     std::shared_ptr<scheduler::EvictionReceipt> previous;
@@ -1029,6 +1037,11 @@ Status Server::Activate(Served& m, SwapParts& parts, std::optional<bool> spill_s
     return files;
   }
   struct IdleFiles {
+    explicit IdleFiles(Server& s) : server(s) {}
+    IdleFiles(const IdleFiles&) = delete;
+    IdleFiles& operator=(const IdleFiles&) = delete;
+    IdleFiles(IdleFiles&&) = delete;
+    IdleFiles& operator=(IdleFiles&&) = delete;
     Server& server;
     ~IdleFiles() { server.DeactivateIdleModels(); }
   } idle_files{*this};

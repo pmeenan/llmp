@@ -661,12 +661,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       }
       const auto& input = image_contract->input;
       if (per_part_wraps)
-        media_render.part_wraps.push_back(
-            {.begin = image_contract->begin,
-             .end = image_contract->end,
-             .wrap_clip = input.max_tiles_per_side != 0,
-             .wrap_outer = item.kind == chat::MediaKind::kVideo &&
-                           image_contract->video.wrap_outer});
+        media_render.part_wraps.push_back({.begin = image_contract->begin,
+                                           .end = image_contract->end,
+                                           .wrap_clip = input.max_tiles_per_side != 0,
+                                           .wrap_outer = item.kind == chat::MediaKind::kVideo &&
+                                                         image_contract->video.wrap_outer});
       media_render.spans.push_back(1);
       if (item.kind == chat::MediaKind::kVideo) {
         // A video's sampled frames (slice P5), each one span of its
@@ -714,7 +713,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       fit_kept.push_back(kept.has_value());
       if (input.max_tiles_per_side != 0) {
         auto tiles = chat::PlanTiles(item.width, item.height, input);
-        if (!tiles) return std::unexpected(Failure(400, tiles.error(), "invalid_media", "messages"));
+        if (!tiles)
+          return std::unexpected(Failure(400, tiles.error(), "invalid_media", "messages"));
         media_render.spans.back() = tiles->tile_count;
         for (std::uint32_t t = 0; t < tiles->tile_count; ++t) {
           media_render.rows.push_back(image_contract->rows);
@@ -959,12 +959,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
             own ? media_render.part_wraps[part] : chat::Conversation::MediaRender::Wrap{};
         const std::string& begin_str = own ? w.begin : media_render.begin;
         const std::string& end_str = own ? w.end : media_render.end;
-        const SpanWrap wrap{
-            .begin = begin_str.empty() ? std::optional<std::int32_t>{}
-                                       : model.tokenizer().Find(begin_str),
-            .end = model.tokenizer().Find(end_str),
-            .wrap_clip = own ? w.wrap_clip : media_render.wrap_clip,
-            .part = part};
+        const SpanWrap wrap{.begin = begin_str.empty() ? std::optional<std::int32_t>{}
+                                                       : model.tokenizer().Find(begin_str),
+                            .end = model.tokenizer().Find(end_str),
+                            .wrap_clip = own ? w.wrap_clip : media_render.wrap_clip,
+                            .part = part};
         if (!begin_str.empty() && !wrap.begin)
           return std::unexpected(
               Failure(500, "the vision model's image wrap tokens are not its vocabulary's"));
@@ -997,7 +996,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       const bool next_adjoins = span_wraps[i].wrap_clip && i + 1 < media_first.size() &&
                                 span_wraps[i + 1].part == span_wraps[i].part &&
                                 media_first[i + 1] == first + rows;
-      const bool begin_ok = !begin || prev_adjoins || (first > 0 && (*rendered)[first - 1] == *begin);
+      const bool begin_ok =
+          !begin || prev_adjoins || (first > 0 && (*rendered)[first - 1] == *begin);
       if (first + rows >= rendered->size() || !begin_ok ||
           ((*rendered)[first + rows] != *end && !next_adjoins) ||
           !std::all_of(rendered->begin() + static_cast<std::ptrdiff_t>(first),
@@ -1081,10 +1081,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
           std::string indices;
           for (std::size_t k = 0; k < sampled && k < sampling->indices.size(); ++k)
             indices += std::format("{}{}", indices.empty() ? "" : ",", sampling->indices[k]);
-          const double applied =
-              item.duration_seconds > 0
-                  ? static_cast<double>(sampled) / item.duration_seconds
-                  : 0.0;
+          const double applied = item.duration_seconds > 0
+                                     ? static_cast<double>(sampled) / item.duration_seconds
+                                     : 0.0;
           videos += std::format(
               R"({}{{"source":[{},{}],"frames":{},"fps":{:.6g},"seconds":{:.6g},"sampled":{},)"
               R"("applied_fps":{:.6g},"indices":[{}],"fitted":[{},{}],"rows":{},"kept":{},)"

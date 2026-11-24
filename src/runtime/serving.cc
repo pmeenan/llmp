@@ -75,7 +75,6 @@ namespace {
 
 using serving_support::Errno;
 using serving_support::Error;
-using serving_support::KeptRegionsOf;
 using serving_support::kExtent;
 using serving_support::NowUnixMs;
 using serving_support::Seconds;
@@ -91,9 +90,6 @@ std::expected<Llm::BudgetCosts, std::string> ParseBudgetCosts(std::string_view t
     costs[w] = std::move((*table)[w]);
   return costs;
 }
-
-namespace fs = std::filesystem;
-namespace ja = llmp::artifact;
 
 // Extents the page-in observer tracks (the M3 models use about 100,000).
 constexpr std::size_t kObservedExtents = std::size_t{1} << 18U;
@@ -315,10 +311,15 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             return Error(
                 std::format("model {}: sampled speculation {} is not auto, device, host or plain",
                             entry.name, mode));
-          llm->set_sampled_speculation(mode == "auto"     ? Mode::kAuto
-                                       : mode == "device" ? Mode::kDevice
-                                       : mode == "host"   ? Mode::kHost
-                                                          : Mode::kPlain);
+          Mode sampled = Mode::kPlain;
+          if (mode == "auto") {
+            sampled = Mode::kAuto;
+          } else if (mode == "device") {
+            sampled = Mode::kDevice;
+          } else if (mode == "host") {
+            sampled = Mode::kHost;
+          }
+          llm->set_sampled_speculation(sampled);
           Log(std::format("model {}: sampled speculation {} (a diagnostic)", entry.name, mode));
         }
         if (options_.diagnostic_skip_turn_checkpoints) {
@@ -340,7 +341,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
           std::FILE* file = std::fopen(path.c_str(), "a");
           if (file == nullptr) return Error(std::format("cannot open {}", path.string()));
           // Line-buffered: the service ends without closing the log.
-          std::setvbuf(file, nullptr, _IOLBF, 0);
+          [[maybe_unused]] const int buffered = std::setvbuf(file, nullptr, _IOLBF, 0);
           llm->set_history_probe_log(file);
           Log(std::format("model {}: records history probes to {} (a diagnostic)", entry.name,
                           path.string()));
@@ -571,9 +572,10 @@ Status Server::Start(bool snapshot) {
     const auto ceiling = MeasuredStartupCeiling(available);
     if (AutomaticStartup() && ceiling == 0)
       return Error("startup needs known physical memory past the uncounted margin");
-    const auto cap = options_.diagnostic_budget_cap_bytes
-                         ? std::min(*options_.diagnostic_budget_cap_bytes, ceiling)
-                         : (AutomaticStartup() ? ceiling : 0);
+    std::uint64_t cap = AutomaticStartup() ? ceiling : 0;
+    if (options_.diagnostic_budget_cap_bytes) {
+      cap = std::min(*options_.diagnostic_budget_cap_bytes, ceiling);
+    }
     if (auto check = CheckStartupHostAllowance(bytes, cap, available); !check) return check;
     startup_parser_loan_ = bytes;
     startup_cap_ = cap;
@@ -740,40 +742,40 @@ Status Server::Start(bool snapshot) {
                             name));
         });
     if (options_.debug_plans)
-      m->set_plan_report_sink(
-          [this, model = m.get()](kernels::PlanReportEvent event, std::string_view record) {
-            // Records are compiler-produced JSON; stream the paid typed inventory.
-            // Escape the user-controlled model label without copying the record
-            // through Log/Printable/format or allocating a prefix string.
-            if (event == kernels::PlanReportEvent::kBegin) {
-              (void)std::fputs("llmp-runtime: debug plan model \"", log_);
-              constexpr char hex[] = "0123456789abcdef";
-              for (const char byte : model->name()) {
-                const auto c = static_cast<unsigned char>(byte);
-                if (c == '\\' || c == '\"') {
-                  (void)std::fputc('\\', log_);
-                  (void)std::fputc(c, log_);
-                } else if (c < 0x20 || c == 0x7f) {
-                  const char escaped[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
-                  (void)std::fwrite(escaped, 1, sizeof(escaped), log_);
-                } else {
-                  (void)std::fputc(c, log_);
-                }
-              }
-              (void)std::fputs("\": ", log_);
-              return;
+      m->set_plan_report_sink([this, model = m.get()](kernels::PlanReportEvent event,
+                                                      std::string_view record) {
+        // Records are compiler-produced JSON; stream the paid typed inventory.
+        // Escape the user-controlled model label without copying the record
+        // through Log/Printable/format or allocating a prefix string.
+        if (event == kernels::PlanReportEvent::kBegin) {
+          (void)std::fputs("llmp-runtime: debug plan model \"", log_);
+          constexpr std::string_view hex = "0123456789abcdef";
+          for (const char byte : model->name()) {
+            const auto c = static_cast<unsigned char>(byte);
+            if (c == '\\' || c == '\"') {
+              (void)std::fputc('\\', log_);
+              (void)std::fputc(c, log_);
+            } else if (c < 0x20 || c == 0x7f) {
+              const std::array<char, 6> escaped = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+              (void)std::fwrite(escaped.data(), 1, escaped.size(), log_);
+            } else {
+              (void)std::fputc(c, log_);
             }
-            if (event == kernels::PlanReportEvent::kFragment) {
-              while (!record.empty()) {
-                const auto count = std::min<std::size_t>(record.size(), 4096);
-                (void)std::fwrite(record.data(), 1, count, log_);
-                record.remove_prefix(count);
-              }
-              return;
-            }
-            (void)std::fputc('\n', log_);
-            (void)std::fflush(log_);
-          });
+          }
+          (void)std::fputs("\": ", log_);
+          return;
+        }
+        if (event == kernels::PlanReportEvent::kFragment) {
+          while (!record.empty()) {
+            const auto count = std::min<std::size_t>(record.size(), 4096);
+            (void)std::fwrite(record.data(), 1, count, log_);
+            record.remove_prefix(count);
+          }
+          return;
+        }
+        (void)std::fputc('\n', log_);
+        (void)std::fflush(log_);
+      });
     const auto started = Clock::now();
     StartProgress();
     if (auto r = m->Setup(); !r) {
@@ -894,10 +896,12 @@ Status Server::Start(bool snapshot) {
   const auto startup_reserve = GuardReserve(startup_guard) + largest;
   // Unknown availability (0) bounds nothing here, as the guard skips it;
   // the execution budget bounds what is adopted once it is set (Start).
-  startup_token_capacity_ = startup_available == 0 ? std::numeric_limits<std::uint64_t>::max()
-                            : startup_available > startup_reserve
-                                ? startup_available - startup_reserve
-                                : 0;
+  if (startup_available == 0) {
+    startup_token_capacity_ = std::numeric_limits<std::uint64_t>::max();
+  } else {
+    startup_token_capacity_ =
+        startup_available > startup_reserve ? startup_available - startup_reserve : 0;
+  }
   token_memory_.SetDriver(
       std::this_thread::get_id(),
       [this](std::uint64_t incoming) { return SetTokenMemory(incoming); }, 0,
@@ -1284,7 +1288,7 @@ Status Server::PrepareKept() {
         .artifact = artifact,
         .drafter = l.speculative() && entry->drafter ? *entry->drafter : std::string(),
         .layout = layout};
-    kept::Expected expected{.version = l.KeptVersion(),
+    kept::Expected expected{.version = Llm::KeptVersion(),
                             .identity = identity,
                             .slot = 0,
                             .regions = l.KeptRegions(),
@@ -1740,7 +1744,7 @@ Status Server::TearDown() {
     const auto c = node_.backing_create_stats();
     const auto h = node_.retired_harvest_stats();
     const auto harvest =
-        h ? std::format("{{\"indices\":{},\"pop_locks\":{}}}", h->indices, h->pop_locks) : "null";
+        h ? std::format(R"({{"indices":{},"pop_locks":{}}})", h->indices, h->pop_locks) : "null";
     Log(std::format(
         "diagnostic final backing creates: {{\"retired\":{},\"reserve_attempts\":{},"
         "\"reserve_failures\":{},\"ordinary_attempts\":{},\"ordinary_failures\":{},"
@@ -1928,7 +1932,7 @@ void Server::Maintain() {
   if (policy_.idle_release && !HasActiveTurnWork()) {
     const auto idle_limit = std::chrono::seconds(config_.memory.idle_release_seconds.value);
     if (now >= last_activity_ + idle_limit && (resident_ != nullptr || AnyResidentState())) {
-      (void)ReleaseWorkingSet("idle timeout");
+      [[maybe_unused]] const auto released = ReleaseWorkingSet("idle timeout");
     }
   }
   // Pressure from outside the runtime: other processes share the node's
@@ -1985,7 +1989,7 @@ void Server::Maintain() {
     const bool pressed = trim.now || pressure_.pressed();
     std::uint64_t current_occupancy = 0;
     if (pressed && avail.has_value() && *avail < pressure_.target_bytes()) {
-      (void)node_.Call(
+      [[maybe_unused]] const auto called = node_.Call(
           [&]() -> Status {
             current_occupancy = node_.catalog().OccupancyOf(node_.domain()).Total().value();
             return {};

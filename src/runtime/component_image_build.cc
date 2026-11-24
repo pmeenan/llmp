@@ -52,9 +52,9 @@ using en::support::Error;
 // and schedules are separately paid below.
 std::uint64_t SourceTextMappingBytes(const md::ImageProfile& p) {
   const std::uint64_t roles =
-      1 + std::uint64_t{p.text.layers} * static_cast<std::uint64_t>(md::TextTensor::kCount);
-  const std::uint64_t components = std::uint64_t{p.text.layers} * 17 + 2;
-  return roles * 4096 + components * 8192;
+      1 + (std::uint64_t{p.text.layers} * static_cast<std::uint64_t>(md::TextTensor::kCount));
+  const std::uint64_t components = (std::uint64_t{p.text.layers} * 17) + 2;
+  return (roles * 4096) + (components * 8192);
 }
 using serving_support::ChargeExecutionMetadata;
 using serving_support::Paid;
@@ -91,10 +91,10 @@ std::expected<RequestGeometry, std::string> RequestOf(const ImageGenerationReque
   // Initial F32 port, output RGBA8, sequence (text + steps*flow + decoder),
   // and scheduler's t/sigmas/timesteps. Double capacities cover each vector;
   // scheduler's push_back can retain twice its step count while t is live.
-  const std::uint64_t schedule = (5 * std::uint64_t{r.steps} + 2) * sizeof(float);
+  const std::uint64_t schedule = ((5 * std::uint64_t{r.steps}) + 2) * sizeof(float);
   r.variable_bytes = 2 * r.latent_elements * sizeof(float);
-  for (const auto term :
-       {2 * r.pixels * 4, schedule, 2 * (2 * std::uint64_t{r.steps} + 3) * sizeof(ImageInvocation)})
+  for (const auto term : {2 * r.pixels * 4, schedule,
+                          2 * ((2 * std::uint64_t{r.steps}) + 3) * sizeof(ImageInvocation)})
     if (__builtin_add_overflow(r.variable_bytes, term, &r.variable_bytes))
       return Error("image request construction bound overflows");
   return r;
@@ -108,7 +108,7 @@ struct ImageRequestOwner {
   std::vector<std::byte> pixels;
 };
 constexpr std::uint64_t kRequestOwnerBytes =
-    2 * sizeof(ImageRequestOwner) + 2 * sizeof(ImageRequest) + 4 * sizeof(ImagePort) + 4096;
+    (2 * sizeof(ImageRequestOwner)) + (2 * sizeof(ImageRequest)) + (4 * sizeof(ImagePort)) + 4096;
 
 base::Sha256Digest RequestLayoutDigest(const spec::ImageMapping& mapping,
                                        const RequestGeometry& geometry, std::uint32_t drop,
@@ -226,8 +226,8 @@ struct ImageGenerationModel {
   std::vector<std::vector<std::uint32_t>> resource_ids;
   std::vector<std::vector<std::uint64_t>> role_expert_pitches;
   std::map<ir::WeightRef, std::uint64_t> expert_pitch;
-  std::vector<en::PagedWeights*> weights{};
-  std::vector<std::uint64_t> compiler_limits{};
+  std::vector<en::PagedWeights*> weights;
+  std::vector<std::uint64_t> compiler_limits;
   // Optional Qwen-Image-2.1 edit weights (present when artifact was imported with them).
   bool has_vision_tower = false;
   bool has_vae_encoder = false;
@@ -268,10 +268,10 @@ struct ImageGeometryOwner {
 // coverage counters and report callback. The bounded registration summary has
 // its own temporary category; detailed reports charge their exact counted size.
 std::uint64_t SourceOwnerBytes(const md::ImageProfile& p) {
-  return SourceTextMappingBytes(p) + 2 * sizeof(ImageGenerationModel) +
-         2 * sizeof(EngineImageParts) + 6 * sizeof(ImageStage) +
-         22 * sizeof(std::optional<std::uint32_t>) + 4096 +
-         2 * EngineImage::ControlMetadataBytes() + kernels::kRegistrationPlanReportMetadataBytes;
+  return SourceTextMappingBytes(p) + (2 * sizeof(ImageGenerationModel)) +
+         (2 * sizeof(EngineImageParts)) + (6 * sizeof(ImageStage)) +
+         (22 * sizeof(std::optional<std::uint32_t>)) + 4096 +
+         (2 * EngineImage::ControlMetadataBytes()) + kernels::kRegistrationPlanReportMetadataBytes;
 }
 
 // Graph/rewrite/workset and reader inventories before graph emission. Native
@@ -285,7 +285,8 @@ struct CompilerConstruction {
 std::expected<CompilerConstruction, std::string> CompilerBound(const spec::ModelSpec& mapping,
                                                                std::size_t roles,
                                                                std::size_t ports) {
-  std::uint64_t primitives = 0, components = 0;
+  std::uint64_t primitives = 0;
+  std::uint64_t components = 0;
   const auto add = [](std::uint64_t a, std::uint64_t b, std::uint64_t& out) {
     return !__builtin_add_overflow(a, b, &out);
   };
@@ -301,7 +302,12 @@ std::expected<CompilerConstruction, std::string> CompilerBound(const spec::Model
       if (!add(primitives, max_nodes, primitives) || !add(components, 1, components))
         return Error("image component inventory overflows");
     }
-  std::uint64_t nodes = 0, tensors = 0, graph = 0, tensor_bytes = 0, work = 0, result = 0;
+  std::uint64_t nodes = 0;
+  std::uint64_t tensors = 0;
+  std::uint64_t graph = 0;
+  std::uint64_t tensor_bytes = 0;
+  std::uint64_t work = 0;
+  std::uint64_t result = 0;
   if (!mul(components, 2, nodes) || !add(nodes, primitives, nodes) || !add(nodes, 1, nodes) ||
       !add(nodes, ports, nodes) || !mul(nodes, 2, tensors) || !add(tensors, roles, tensors) ||
       !mul(nodes, planner::kConstructionGraphNodeBytes, graph) ||
@@ -345,22 +351,21 @@ std::expected<std::vector<co::BoundTensor>, std::string> Table(
       out.push_back({.name = tensor.name, .format = full, .part = arr.part, .experts = true});
       continue;
     }
-    if (tensor.shape.empty() || tensor.shape.size() > 4 || !resource->format ||
-        resource->format->shape.rank == 0 ||
-        resource->format->shape.rank > resource->format->shape.ne.size() ||
-        !format::Validate(*resource->format))
+    if (tensor.shape.empty() || tensor.shape.size() > 4 || !resource->format)
+      return Error(std::format("image source tensor {} is missing", tensor.name));
+    const auto& fmt = *resource->format;
+    if (fmt.shape.rank == 0 || fmt.shape.rank > fmt.shape.ne.size() || !format::Validate(fmt))
       return Error(std::format("image source tensor {} is missing", tensor.name));
     std::vector<std::uint64_t> shape;
-    shape.reserve(resource->format->shape.rank);
-    for (std::size_t d = 0; d < resource->format->shape.rank; ++d)
-      shape.push_back(resource->format->shape.ne[resource->format->shape.rank - 1 - d]);
-    const bool layout_ok = format::IsSinglePartBlockOrDense(resource->format->layout) ||
-                           resource->format->layout == format::Layout::kSplit;
-    if (shape != tensor.shape || !layout_ok || resource->format->stacked < 1 ||
-        !format::PartsOf(*resource->format))
+    shape.reserve(fmt.shape.rank);
+    for (std::size_t d = 0; d < fmt.shape.rank; ++d)
+      shape.push_back(fmt.shape.ne[fmt.shape.rank - 1 - d]);
+    const bool layout_ok =
+        format::IsSinglePartBlockOrDense(fmt.layout) || fmt.layout == format::Layout::kSplit;
+    if (shape != tensor.shape || !layout_ok || fmt.stacked < 1 || !format::PartsOf(fmt))
       return Error(std::format("image source tensor {} format differs from its stored binding",
                                tensor.name));
-    out.push_back({tensor.name, *resource->format, resource->part});
+    out.push_back({tensor.name, fmt, resource->part});
   }
   return out;
 }
@@ -370,7 +375,7 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
   const auto text = rows - held.source.drop;
   const auto& profile = held.family->profile;
   const auto put = [&]<typename T>(std::size_t at, T value) {
-    std::memcpy(bytes.data() + at * sizeof(T), &value, sizeof(T));
+    std::memcpy(bytes.data() + (at * sizeof(T)), &value, sizeof(T));
   };
   const auto exact = [&](std::uint64_t count) {
     return count <= SIZE_MAX / 4 && bytes.size() == count * 4;
@@ -397,7 +402,7 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
         const auto valid = held.source.valid_prompt_rows ? held.source.valid_prompt_rows : rows;
         for (std::uint32_t q = 0; q < rows; ++q)
           for (std::uint32_t k = 0; k < rows; ++k)
-            put(k + std::size_t{rows} * q, (k <= q && k < valid) ? 0.F : -INFINITY);
+            put(k + (std::size_t{rows} * q), (k <= q && k < valid) ? 0.F : -INFINITY);
         return {};
       }
       break;
@@ -411,12 +416,13 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
         }
         break;
       }
-      if (invocation.iteration < held.request.steps && exact(2 * profile.denoiser.timestep_dim)) {
+      if (invocation.iteration < held.request.steps &&
+          exact(std::uint64_t{2} * profile.denoiser.timestep_dim)) {
         const auto sinusoid =
             md::ImageTimestepSinusoid(profile.denoiser, held.timesteps[invocation.iteration]);
         for (std::uint32_t c = 0; c < profile.denoiser.timestep_dim; ++c)
           for (std::uint32_t row = 0; row < 2; ++row)
-            put(2 * c + row, md::FromBf16(sinusoid[row * profile.denoiser.timestep_dim + c]));
+            put((2 * c) + row, md::FromBf16(sinusoid[(row * profile.denoiser.timestep_dim) + c]));
         return {};
       }
       break;
@@ -428,7 +434,7 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
           const auto pos = md::Ideogram4Positions(text, held.request.grid_height,
                                                   held.request.grid_width, include_text);
           for (std::uint32_t r = 0; r < tok_count; ++r)
-            for (std::uint32_t a = 0; a < 4; ++a) put(r + std::size_t{tok_count} * a, pos[r][a]);
+            for (std::uint32_t a = 0; a < 4; ++a) put(r + (std::size_t{tok_count} * a), pos[r][a]);
           return {};
         }
         break;
@@ -445,19 +451,21 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
             const std::int32_t want_h = last_pos[1];
             const std::int32_t want_w = last_pos[2];
             if (want_t != 0 || want_h != 0 || want_w != 0) {
-              std::int32_t cur_t = -1, cur_h = -1, cur_w = -1;
+              std::int32_t cur_t = -1;
+              std::int32_t cur_h = -1;
+              std::int32_t cur_w = -1;
               std::memcpy(
                   &cur_t,
-                  bytes.data() + (text_idx + std::uint64_t{3} * joint) * sizeof(std::int32_t),
+                  bytes.data() + ((text_idx + (std::uint64_t{3} * joint)) * sizeof(std::int32_t)),
                   sizeof(std::int32_t));
-              std::memcpy(
-                  &cur_h,
-                  bytes.data() + ((joint - 1) + std::uint64_t{1} * joint) * sizeof(std::int32_t),
-                  sizeof(std::int32_t));
-              std::memcpy(
-                  &cur_w,
-                  bytes.data() + ((joint - 1) + std::uint64_t{2} * joint) * sizeof(std::int32_t),
-                  sizeof(std::int32_t));
+              std::memcpy(&cur_h,
+                          bytes.data() +
+                              (((joint - 1) + (std::uint64_t{1} * joint)) * sizeof(std::int32_t)),
+                          sizeof(std::int32_t));
+              std::memcpy(&cur_w,
+                          bytes.data() +
+                              (((joint - 1) + (std::uint64_t{2} * joint)) * sizeof(std::int32_t)),
+                          sizeof(std::int32_t));
               if (cur_t == want_t && cur_h == want_h && cur_w == want_w) return {};
             }
           } else {
@@ -465,10 +473,11 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
                                                                  held.request.grid_width, 0)[0];
             const std::int32_t want_last = md::ImageDenoiserPosition(
                 text, held.request.grid_height, held.request.grid_width, joint - 1)[2];
-            std::int32_t cur0 = -1, cur_last = -1;
+            std::int32_t cur0 = -1;
+            std::int32_t cur_last = -1;
             std::memcpy(&cur0, bytes.data(), sizeof(std::int32_t));
             std::memcpy(&cur_last,
-                        bytes.data() + (std::uint64_t{axes} * joint - 1) * sizeof(std::int32_t),
+                        bytes.data() + (((std::uint64_t{axes} * joint) - 1) * sizeof(std::int32_t)),
                         sizeof(std::int32_t));
             if (cur0 == want0 && cur_last == want_last) return {};
           }
@@ -478,13 +487,13 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
             const auto positions = md::ImageDenoiserPosition4D(text, held.request.grid_height,
                                                                held.request.grid_width, row);
             for (std::uint32_t axis = 0; axis < 4; ++axis) {
-              put(row + std::size_t{joint} * axis, positions[axis]);
+              put(row + (std::size_t{joint} * axis), positions[axis]);
             }
           } else {
             const auto positions = md::ImageDenoiserPosition(text, held.request.grid_height,
                                                              held.request.grid_width, row);
             for (std::uint32_t axis = 0; axis < 3; ++axis) {
-              put(row + std::size_t{joint} * axis, positions[axis]);
+              put(row + (std::size_t{joint} * axis), positions[axis]);
             }
           }
         }
@@ -495,10 +504,12 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
     case Value::kJointMask:
       if (exact(std::uint64_t{joint} * joint)) {
         if (invocation.iteration > 0 && joint >= 2 && text >= 1) {
-          float v0 = 1.0f, v1 = 0.0f, vlast = 1.0f;
+          float v0 = 1.0f;
+          float v1 = 0.0f;
+          float vlast = 1.0f;
           std::memcpy(&v0, bytes.data(), sizeof(float));
           std::memcpy(&v1, bytes.data() + sizeof(float), sizeof(float));
-          std::memcpy(&vlast, bytes.data() + (std::size_t{joint} * joint - 1) * sizeof(float),
+          std::memcpy(&vlast, bytes.data() + (((std::size_t{joint} * joint) - 1) * sizeof(float)),
                       sizeof(float));
           if (v0 == 0.0f && std::isinf(v1) && v1 < 0.0f && vlast == 0.0f) return {};
         }
@@ -506,7 +517,7 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
         const std::uint32_t masked_rows = std::min(text, joint);
         for (std::uint32_t q = 0; q < masked_rows; ++q) {
           for (std::uint32_t k = q + 1; k < joint; ++k) {
-            put(k + std::size_t{joint} * q, -INFINITY);
+            put(k + (std::size_t{joint} * q), -INFINITY);
           }
         }
         return {};
@@ -550,16 +561,16 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
         if (exact(2 * shift.size())) {
           for (std::size_t c = 0; c < shift.size(); ++c) {
             put(2 * c, scale[c]);
-            put(2 * c + 1, shift[c]);
+            put((2 * c) + 1, shift[c]);
           }
           return {};
         }
         break;
       }
-      if (exact(2 * profile.vae.z_dim)) {
+      if (exact(std::uint64_t{2} * profile.vae.z_dim)) {
         for (std::size_t c = 0; c < profile.vae.z_dim; ++c) {
           put(2 * c, profile.vae.latents_std[c]);
-          put(2 * c + 1, profile.vae.latents_mean[c]);
+          put((2 * c) + 1, profile.vae.latents_mean[c]);
         }
         return {};
       }
@@ -574,12 +585,13 @@ namespace {
 // single image's request owner, as before batching).
 std::expected<std::shared_ptr<ImageRequestOwner>, std::string> MemberOwner(
     const std::shared_ptr<const ImageFamily>& family, ImageGenerationRequest&& source,
-    const RequestGeometry& geometry, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const RequestGeometry& geometry,
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   const auto& p = family->profile;
   if (!source.keep) return Error("image request lacks its paid caller owner");
   for (auto id : source.prompt)
-    if (id < 0 || static_cast<std::uint32_t>(id) >= p.text.vocab)
+    if (id < 0 || std::cmp_greater_equal(id, p.text.vocab))
       return Error("image text input ID lies outside the actual source vocabulary");
   if (!ChargeExecutionMetadata(construction, kRequestOwnerBytes, construction_node,
                                construction_cap))
@@ -617,7 +629,7 @@ struct ImageBatchOwner {
   BatchGeometry geometry;
   std::vector<std::shared_ptr<ImageRequestOwner>> members;
 };
-constexpr std::uint64_t kBatchOwnerBytes = 2 * sizeof(ImageBatchOwner) + 4096;
+constexpr std::uint64_t kBatchOwnerBytes = (2 * sizeof(ImageBatchOwner)) + 4096;
 // The batch's joint positions (I32 [images · joint, 3], each axis every
 // image's rows) and masks (F32 [joint, joint, 1, images]): a member's text
 // rows attend their earlier text rows, its padding rows only themselves,
@@ -626,9 +638,11 @@ constexpr std::uint64_t kBatchOwnerBytes = 2 * sizeof(ImageBatchOwner) + 4096;
 Status FillBatchJoint(const ImageBatchOwner& batch, std::uint32_t role, spec::ImageInputValue value,
                       std::uint32_t iteration, std::span<std::byte> bytes) {
   const auto& g = batch.geometry;
-  const std::uint64_t images = g.images(), joint = g.joint, text = g.text_rows;
+  const std::uint64_t images = g.images();
+  const std::uint64_t joint = g.joint;
+  const std::uint64_t text = g.text_rows;
   const auto put = [&]<typename T>(std::size_t at, T v) {
-    std::memcpy(bytes.data() + at * sizeof(T), &v, sizeof(T));
+    std::memcpy(bytes.data() + (at * sizeof(T)), &v, sizeof(T));
   };
   const auto& request = batch.members.front()->request;
   const bool is_ideogram4 =
@@ -670,17 +684,18 @@ Status FillBatchJoint(const ImageBatchOwner& batch, std::uint32_t role, spec::Im
       const auto own = batch.members[n]->request.text_rows;
       for (std::uint64_t r = 0; r < joint; ++r) {
         // A padding row takes its member's last text row's place.
-        const auto row = r < own ? r : r < text ? own - 1 : own + (r - text);
+        std::uint64_t row = r;
+        if (r >= own) row = r < text ? own - 1 : own + (r - text);
         if (axes == 4) {
           const auto positions = md::ImageDenoiserPosition4D(
               own, request.grid_height, request.grid_width, static_cast<std::uint32_t>(row));
           for (std::uint32_t axis = 0; axis < 4; ++axis)
-            put(n * joint + r + total * axis, positions[axis]);
+            put((n * joint) + r + (total * axis), positions[axis]);
         } else {
           const auto positions = md::ImageDenoiserPosition(
               own, request.grid_height, request.grid_width, static_cast<std::uint32_t>(row));
           for (std::uint32_t axis = 0; axis < 3; ++axis)
-            put(n * joint + r + total * axis, positions[axis]);
+            put((n * joint) + r + (total * axis), positions[axis]);
         }
       }
     }
@@ -690,7 +705,9 @@ Status FillBatchJoint(const ImageBatchOwner& batch, std::uint32_t role, spec::Im
   // The masks hold for the generation (invariant): a later step's run that
   // finds them in place keeps them.
   if (iteration > 0 && text >= 1 && joint >= 2) {
-    float v0 = 1.0F, v1 = 0.0F, vlast = 1.0F;
+    float v0 = 1.0F;
+    float v1 = 0.0F;
+    float vlast = 1.0F;
     std::memcpy(&v0, bytes.data(), sizeof(float));
     std::memcpy(&v1, bytes.data() + sizeof(float), sizeof(float));
     std::memcpy(&vlast, bytes.data() + bytes.size() - sizeof(float), sizeof(float));
@@ -702,8 +719,15 @@ Status FillBatchJoint(const ImageBatchOwner& batch, std::uint32_t role, spec::Im
     const std::size_t plane = joint * joint * n;
     for (std::uint64_t q = 0; q < joint; ++q)
       for (std::uint64_t k = 0; k < joint; ++k) {
-        const bool hidden = q < own ? k > q : q < text ? k != q : (k >= own && k < text);
-        if (hidden) put(plane + k + joint * q, -INFINITY);
+        bool hidden = false;
+        if (q < own) {
+          hidden = k > q;
+        } else if (q < text) {
+          hidden = k != q;
+        } else {
+          hidden = (k >= own && k < text);
+        }
+        if (hidden) put(plane + k + (joint * q), -INFINITY);
       }
   }
   return {};
@@ -717,7 +741,8 @@ struct BatchSlot {
 // Build condition image layouts (pre-drop for text encoder, post-drop for denoiser).
 std::pair<std::vector<md::ConditionImageLayout>, std::vector<md::ConditionImageLayout>>
 ConditionLayoutsOf(const ImageGenerationRequest& src, std::uint32_t spatial_factor) {
-  std::vector<md::ConditionImageLayout> pre_drop, post_drop;
+  std::vector<md::ConditionImageLayout> pre_drop;
+  std::vector<md::ConditionImageLayout> post_drop;
   pre_drop.reserve(src.condition_images.size());
   post_drop.reserve(src.condition_images.size());
   for (const auto& c : src.condition_images) {
@@ -785,7 +810,8 @@ std::expected<std::vector<RequestGeometry>, std::string> ValidateEditBatchCompat
 
 std::expected<ImageRequest, std::string> ComponentImageEditRequest(
     const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const ModelSettings& settings,
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   const auto& p = family->profile;
   auto geoms = ValidateEditBatchCompatibility(sources, settings, p);
@@ -849,11 +875,11 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
     const auto& noise = batch->members[n]->source.noise;
     for (std::size_t row = 0; row < image_rows; ++row)
       for (std::size_t c = 0; c < channels; ++c) {
-        const auto value = md::FromBf16(noise[row * channels + c]);
+        const auto value = md::FromBf16(noise[(row * channels) + c]);
         if (!std::isfinite(value)) return Error("image source noise is not finite");
-        std::memcpy(
-            latent.initial.data() + (n * latent_elements + row + std::size_t{image_rows} * c) * 4,
-            &value, 4);
+        std::memcpy(latent.initial.data() +
+                        (((n * latent_elements) + row + (std::size_t{image_rows} * c)) * 4),
+                    &value, 4);
       }
   }
   for (std::size_t k = 0; k < k_count; ++k) {
@@ -878,7 +904,7 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
            static_cast<std::uint8_t>(n),
            {},
            false,
-           1U,
+           true,
            n * latent_elements * sizeof(float)});
     }
   }
@@ -899,7 +925,7 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
     const auto& held = *batch->members.front();
     const auto& profile = held.family->profile;
     const auto put = [&]<typename T>(std::size_t at, T value) {
-      std::memcpy(bytes.data() + at * sizeof(T), &value, sizeof(T));
+      std::memcpy(bytes.data() + (at * sizeof(T)), &value, sizeof(T));
     };
     const auto exact = [&](std::uint64_t count) {
       return count <= SIZE_MAX / 4 && bytes.size() == count * 4;
@@ -912,11 +938,11 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
         std::memcpy(bytes.data(), cond.vae_rgba.data(), bytes.size());
         return {};
       }
-      if (slot == 1 && exact(2 * profile.vae.z_dim)) {
+      if (slot == 1 && exact(std::uint64_t{2} * profile.vae.z_dim)) {
         for (std::size_t c = 0; c < profile.vae.z_dim; ++c) {
           const float inv_std = 1.0f / profile.vae.latents_std[c];
           put(2 * c, inv_std);
-          put(2 * c + 1, -profile.vae.latents_mean[c] * inv_std);
+          put((2 * c) + 1, -profile.vae.latents_mean[c] * inv_std);
         }
         return {};
       }
@@ -940,25 +966,25 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
         const auto pos = md::ImageTextEditMRoPEPositions(rows, pre_drop_conds);
         for (std::uint32_t row = 0; row < rows; ++row)
           for (std::uint32_t axis = 0; axis < 4; ++axis)
-            put(row + std::size_t{rows} * axis, pos[row][axis]);
+            put(row + (std::size_t{rows} * axis), pos[row][axis]);
         return {};
       }
       if (slot == 2 && exact(std::uint64_t{rows} * rows)) {
         for (std::uint32_t q = 0; q < rows; ++q)
           for (std::uint32_t k = 0; k < rows; ++k)
-            put(k + std::size_t{rows} * q, k <= q ? 0.F : -INFINITY);
+            put(k + (std::size_t{rows} * q), k <= q ? 0.F : -INFINITY);
         return {};
       }
       return Error("text edit host input slot differs");
     }
     if (invocation.stage == denoiser_stage) {
       if (slot == 2 && invocation.iteration < held.request.steps &&
-          exact(2 * profile.denoiser.timestep_dim)) {
+          exact(std::uint64_t{2} * profile.denoiser.timestep_dim)) {
         const auto sinusoid =
             md::ImageTimestepSinusoid(profile.denoiser, held.timesteps[invocation.iteration]);
         for (std::uint32_t c = 0; c < profile.denoiser.timestep_dim; ++c)
           for (std::uint32_t row = 0; row < 2; ++row)
-            put(2 * c + row, md::FromBf16(sinusoid[row * profile.denoiser.timestep_dim + c]));
+            put((2 * c) + row, md::FromBf16(sinusoid[(row * profile.denoiser.timestep_dim) + c]));
         return {};
       }
       if (slot == 3) {
@@ -971,7 +997,7 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
         for (std::uint64_t n = 0; n < images; ++n)
           for (std::size_t row = 0; row < joint; ++row)
             for (std::uint32_t axis = 0; axis < 3; ++axis)
-              put(n * joint + row + total * axis, pos[row][axis]);
+              put((n * joint) + row + (total * axis), pos[row][axis]);
         return {};
       }
       if (slot == 4) {
@@ -991,10 +1017,11 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
       }
       return Error("denoiser edit host input slot differs");
     }
-    if (invocation.stage == decoder_stage && (slot % 2 == 1) && exact(2 * profile.vae.z_dim)) {
+    if (invocation.stage == decoder_stage && (slot % 2 == 1) &&
+        exact(std::uint64_t{2} * profile.vae.z_dim)) {
       for (std::size_t c = 0; c < profile.vae.z_dim; ++c) {
         put(2 * c, profile.vae.latents_std[c]);
-        put(2 * c + 1, profile.vae.latents_mean[c]);
+        put((2 * c) + 1, profile.vae.latents_mean[c]);
       }
       return {};
     }
@@ -1005,7 +1032,7 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
       [batch, images](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
     const auto decoded = batch->members.front()->pixels.size() * sizeof(float);
     const auto stride = (decoded + 255) / 256 * 256;
-    if (images == 1 ? bytes.size() != decoded : bytes.size() < stride * (images - 1) + decoded)
+    if (images == 1 ? bytes.size() != decoded : bytes.size() < (stride * (images - 1)) + decoded)
       return Error("image edit final output extent differs");
     const auto deliver =
         [&](ImageRequestOwner& held,
@@ -1014,14 +1041,14 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
       for (std::size_t c = 0; c < 4; ++c)
         for (std::size_t i = 0; i < pixels; ++i) {
           float value = 0;
-          std::memcpy(&value, image.data() + (c * pixels + i) * 4, 4);
+          std::memcpy(&value, image.data() + (((c * pixels) + i) * 4), 4);
           if (!std::isfinite(value)) return Error("image decoded output is not finite");
-          const float scaled = (std::clamp(value, -1.F, 1.F) * .5F + .5F) * 255.F;
+          const float scaled = ((std::clamp(value, -1.F, 1.F) * .5F) + .5F) * 255.F;
           const auto lo = static_cast<unsigned>(std::floor(scaled));
           const auto rounded =
               lo + static_cast<unsigned>(scaled - static_cast<float>(lo) > .5F ||
                                          (scaled - static_cast<float>(lo) == .5F && lo % 2));
-          held.pixels[i * 4 + c] = static_cast<std::byte>(rounded);
+          held.pixels[(i * 4) + c] = static_cast<std::byte>(rounded);
         }
       if (!held.source.output.empty()) {
         auto directory = platform::OpenPrivateDirectory(-1, held.source.output.c_str());
@@ -1037,7 +1064,8 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
       }
       return base::ToHex(base::Sha256().Update(held.pixels).Finish());
     };
-    std::string shas, failure;
+    std::string shas;
+    std::string failure;
     std::uint32_t delivered = 0;
     for (std::uint32_t n = 0; n < images; ++n) {
       auto sha = deliver(*batch->members[n], bytes.subspan(n * stride, decoded));
@@ -1058,7 +1086,8 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
 
 std::expected<ImageRequest, std::string> ComponentMingImageRequest(
     const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const ModelSettings& settings,
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   if (sources.size() != 1) return Error("Ming-Image runs one image per staged generation");
   if (!sources.front().condition_images.empty() || sources.front().drop != 0)
@@ -1118,8 +1147,10 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
   // 8: latents_unpatched [1, latent_rows, 16, 1]
   out.ports.push_back(
       {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, query_tokens, p.text.width, 1})), 0, {}});
-  out.ports.push_back(
-      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, text_rows, p.text.width * 3, 1})), 0, {}});
+  out.ports.push_back({ir::Dense(format::Encoding::kF32,
+                                 ir::ShapeOf({1, text_rows, std::uint64_t{p.text.width} * 3, 1})),
+                       0,
+                       {}});
   out.ports.push_back(
       {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, query_tokens, p.text.width, 1})), 0, {}});
   out.ports.push_back({ir::Dense(format::Encoding::kF32,
@@ -1145,15 +1176,16 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
   const std::uint32_t lat_w = first.request.grid_width;
   for (std::uint32_t ht = 0; ht < patch_h; ++ht)
     for (std::uint32_t wt = 0; wt < patch_w; ++wt) {
-      const std::size_t dst_row = std::size_t{ht} * patch_w + wt;
+      const std::size_t dst_row = (std::size_t{ht} * patch_w) + wt;
       for (std::uint32_t py = 0; py < patch; ++py)
         for (std::uint32_t px = 0; px < patch; ++px) {
-          const std::size_t src_row = std::size_t{(ht * patch) + py} * lat_w + ((wt * patch) + px);
+          const std::size_t src_row =
+              (std::size_t{(ht * patch) + py} * lat_w) + ((wt * patch) + px);
           for (std::uint32_t c = 0; c < z_dim; ++c) {
-            const float val = md::FromBf16(first.source.noise[src_row * z_dim + c]);
+            const float val = md::FromBf16(first.source.noise[(src_row * z_dim) + c]);
             if (!std::isfinite(val)) return Error("image source noise is not finite");
-            const std::size_t dst_c = std::size_t{((py * patch) + px) * z_dim} + c;
-            std::memcpy(latent.initial.data() + ((dst_row + patch_rows * dst_c) * sizeof(float)),
+            const std::size_t dst_c = (((std::size_t{py} * patch) + px) * z_dim) + c;
+            std::memcpy(latent.initial.data() + ((dst_row + (patch_rows * dst_c)) * sizeof(float)),
                         &val, sizeof(float));
           }
         }
@@ -1175,7 +1207,7 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
                            std::span<std::byte> bytes) -> Status {
     const auto& profile = held->family->profile;
     const auto put = [&]<typename T>(std::size_t at, T value) {
-      std::memcpy(bytes.data() + at * sizeof(T), &value, sizeof(T));
+      std::memcpy(bytes.data() + (at * sizeof(T)), &value, sizeof(T));
     };
     const auto exact = [&](std::uint64_t count) {
       return count <= SIZE_MAX / 4 && bytes.size() == count * 4;
@@ -1202,13 +1234,13 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
       if (slot == 2 && exact(4ULL * mllm_total)) {
         const auto pos = md::MingMllmPositions(text_rows, query_tokens);
         for (std::uint32_t r = 0; r < mllm_total; ++r)
-          for (std::uint32_t a = 0; a < 4; ++a) put(r + std::size_t{mllm_total} * a, pos[r][a]);
+          for (std::uint32_t a = 0; a < 4; ++a) put(r + (std::size_t{mllm_total} * a), pos[r][a]);
         return {};
       }
       if (slot == 3 && exact(std::uint64_t{mllm_total} * mllm_total)) {
         for (std::uint32_t q = 0; q < mllm_total; ++q)
           for (std::uint32_t k = 0; k < mllm_total; ++k)
-            put(k + std::size_t{mllm_total} * q, k <= q ? 0.0f : -INFINITY);
+            put(k + (std::size_t{mllm_total} * q), k <= q ? 0.0f : -INFINITY);
         return {};
       }
       if (slot == 4 && exact(mllm_total)) {
@@ -1257,7 +1289,7 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
         const auto t_img = static_cast<std::int32_t>(cap_total + 1);
         for (std::uint32_t ht = 0; ht < patch_h; ++ht)
           for (std::uint32_t wt = 0; wt < patch_w; ++wt) {
-            const std::size_t r = std::size_t{ht} * patch_w + wt;
+            const std::size_t r = (std::size_t{ht} * patch_w) + wt;
             put(r, t_img);
             put(r + patch_rows, static_cast<std::int32_t>(ht));
             put(r + (2 * std::size_t{patch_rows}), static_cast<std::int32_t>(wt));
@@ -1281,7 +1313,7 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
         if (cap_pad > 0) {
           for (std::uint32_t q = 0; q < cap_total; ++q)
             for (std::uint32_t k = cap_ori; k < cap_total; ++k)
-              put(k + std::size_t{cap_total} * q, -INFINITY);
+              put(k + (std::size_t{cap_total} * q), -INFINITY);
         }
         return {};
       }
@@ -1289,7 +1321,7 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
         const auto t_img = static_cast<std::int32_t>(cap_total + 1);
         for (std::uint32_t ht = 0; ht < patch_h; ++ht)
           for (std::uint32_t wt = 0; wt < patch_w; ++wt) {
-            const std::size_t r = std::size_t{ht} * patch_w + wt;
+            const std::size_t r = (std::size_t{ht} * patch_w) + wt;
             put(r, t_img);
             put(r + joint_total, static_cast<std::int32_t>(ht));
             put(r + (2 * std::size_t{joint_total}), static_cast<std::int32_t>(wt));
@@ -1307,7 +1339,7 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
         if (cap_pad > 0) {
           for (std::uint32_t q = 0; q < joint_total; ++q)
             for (std::uint32_t k = patch_rows + cap_ori; k < joint_total; ++k)
-              put(k + std::size_t{joint_total} * q, -INFINITY);
+              put(k + (std::size_t{joint_total} * q), -INFINITY);
         }
         return {};
       }
@@ -1331,14 +1363,14 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
     for (std::size_t c = 0; c < 4; ++c)
       for (std::size_t i = 0; i < pixels; ++i) {
         float value = 0;
-        std::memcpy(&value, bytes.data() + ((c * pixels + i) * 4), 4);
+        std::memcpy(&value, bytes.data() + (((c * pixels) + i) * 4), 4);
         if (!std::isfinite(value)) return Error("image decoded output is not finite");
-        const float scaled = (std::clamp(value, -1.F, 1.F) * .5F + .5F) * 255.F;
+        const float scaled = ((std::clamp(value, -1.F, 1.F) * .5F) + .5F) * 255.F;
         const auto lo = static_cast<unsigned>(std::floor(scaled));
         const auto rounded =
             lo + static_cast<unsigned>(scaled - static_cast<float>(lo) > .5F ||
                                        (scaled - static_cast<float>(lo) == .5F && lo % 2));
-        held->pixels[i * 4 + c] = static_cast<std::byte>(rounded);
+        held->pixels[(i * 4) + c] = static_cast<std::byte>(rounded);
       }
     if (!held->source.output.empty()) {
       auto directory = platform::OpenPrivateDirectory(-1, held->source.output.c_str());
@@ -1415,7 +1447,8 @@ struct Ltx25RequestOwner {
 
 std::expected<ImageRequest, std::string> ComponentLtx25VideoRequest(
     const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const ModelSettings& settings,
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   if (sources.size() != 1) return Error("LTX-2.5 generates one video per staged request");
   if (!sources.front().condition_images.empty() || sources.front().drop != 0)
@@ -1460,12 +1493,12 @@ std::expected<ImageRequest, std::string> ComponentLtx25VideoRequest(
     for (std::uint32_t c = 0; c < 128U; ++c) {
       const float val = md::FromBf16(held->source.noise[(std::size_t{r} * 128U) + c]);
       if (!std::isfinite(val)) return Error("LTX-2.5 source noise is not finite");
-      std::memcpy(latent.initial.data() + ((std::size_t{c} * geom->lat_rows + r) * sizeof(float)),
+      std::memcpy(latent.initial.data() + (((std::size_t{c} * geom->lat_rows) + r) * sizeof(float)),
                   &val, sizeof(float));
     }
   }
 
-  constexpr std::uint32_t kSteps = static_cast<std::uint32_t>(md::kLtx25DistilledSigmas.size());
+  constexpr auto kSteps = static_cast<std::uint32_t>(md::kLtx25DistilledSigmas.size());
   out.sequence.reserve(kSteps + 3U);
   out.sequence.push_back({0, 0});  // text_encoder
   out.sequence.push_back({1, 0});  // connector
@@ -1666,23 +1699,24 @@ std::expected<std::pair<spec::ModelSpec, spec::ModelSpec>, std::string> SplitLtx
 
 std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const ModelSettings& settings,
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   if (!family || !family->mapping) return Error("image request has no admitted family");
   if (!construction) return Error("image request lacks its paid caller owner");
   if (family->mapping->architecture == "LTX25Pipeline") {
-    return ComponentLtx25VideoRequest(family, std::move(sources), settings, std::move(construction),
+    return ComponentLtx25VideoRequest(family, std::move(sources), settings, construction,
                                       construction_node, construction_cap);
   }
   if (family->mapping->architecture == "MingImagePipeline") {
-    return ComponentMingImageRequest(family, std::move(sources), settings, std::move(construction),
+    return ComponentMingImageRequest(family, std::move(sources), settings, construction,
                                      construction_node, construction_cap);
   }
   const auto& p = family->profile;
   const bool any_edit = std::ranges::any_of(
       sources, [](const ImageGenerationRequest& r) { return !r.condition_images.empty(); });
   if (any_edit) {
-    return ComponentImageEditRequest(family, std::move(sources), settings, std::move(construction),
+    return ComponentImageEditRequest(family, std::move(sources), settings, construction,
                                      construction_node, construction_cap);
   }
   auto checked = BatchOf(sources, settings, p, HasJointMask(*family->mapping));
@@ -1750,11 +1784,11 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     const auto& noise = batch->members[n]->source.noise;
     for (std::size_t row = 0; row < image_rows; ++row)
       for (std::size_t c = 0; c < channels; ++c) {
-        const auto value = md::FromBf16(noise[row * channels + c]);
+        const auto value = md::FromBf16(noise[(row * channels) + c]);
         if (!std::isfinite(value)) return Error("image source noise is not finite");
-        std::memcpy(
-            latent.initial.data() + (n * latent_elements + row + std::size_t{image_rows} * c) * 4,
-            &value, 4);
+        std::memcpy(latent.initial.data() +
+                        (((n * latent_elements) + row + (std::size_t{image_rows} * c)) * 4),
+                    &value, 4);
       }
   }
   if (is_ideogram4) {
@@ -1775,7 +1809,7 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
            owner,
            {},
            false,
-           0U,
+           false,
            std::uint64_t{n} * g.text_rows * text_width * sizeof(float)});
     }
     for (std::uint32_t n = 0; n < images; ++n)
@@ -1784,7 +1818,7 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
            static_cast<std::uint8_t>(n),
            {},
            false,
-           1U,
+           true,
            n * latent_elements * sizeof(float)});
   }
   const auto steps = g.members.front().steps;
@@ -1836,7 +1870,7 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     const std::size_t out_ch = batch->members.front()->family->profile.vae.out_channels;
     const auto decoded = batch->members.front()->request.pixels * out_ch * sizeof(float);
     const auto stride = (decoded + 255) / 256 * 256;
-    if (images == 1 ? bytes.size() != decoded : bytes.size() < stride * (images - 1) + decoded)
+    if (images == 1 ? bytes.size() != decoded : bytes.size() < (stride * (images - 1)) + decoded)
       return Error("image final output extent differs");
     // One member's pixels and its output file; a member that fails here
     // writes no file (its request answers so), its peers go on.
@@ -1847,17 +1881,17 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
       for (std::size_t c = 0; c < out_ch; ++c)
         for (std::size_t i = 0; i < pixels; ++i) {
           float value = 0;
-          std::memcpy(&value, image.data() + (c * pixels + i) * 4, 4);
+          std::memcpy(&value, image.data() + (((c * pixels) + i) * 4), 4);
           if (!std::isfinite(value)) return Error("image decoded output is not finite");
-          const float scaled = (std::clamp(value, -1.F, 1.F) * .5F + .5F) * 255.F;
+          const float scaled = ((std::clamp(value, -1.F, 1.F) * .5F) + .5F) * 255.F;
           const auto lo = static_cast<unsigned>(std::floor(scaled));
           const auto rounded =
               lo + static_cast<unsigned>(scaled - static_cast<float>(lo) > .5F ||
                                          (scaled - static_cast<float>(lo) == .5F && lo % 2));
-          held.pixels[i * 4 + c] = static_cast<std::byte>(rounded);
+          held.pixels[(i * 4) + c] = static_cast<std::byte>(rounded);
         }
       if (out_ch == 3) {
-        for (std::size_t i = 0; i < pixels; ++i) held.pixels[i * 4 + 3] = std::byte{0xFF};
+        for (std::size_t i = 0; i < pixels; ++i) held.pixels[(i * 4) + 3] = std::byte{0xFF};
       }
       if (!held.source.output.empty()) {
         auto directory = platform::OpenPrivateDirectory(-1, held.source.output.c_str());
@@ -1875,7 +1909,8 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     };
     // One image's hash; a batch's, each member's in order ("-" for a member
     // that failed). The batch fails only when every member did.
-    std::string shas, failure;
+    std::string shas;
+    std::string failure;
     std::uint32_t delivered = 0;
     for (std::uint32_t n = 0; n < images; ++n) {
       auto sha = deliver(*batch->members[n], bytes.subspan(n * stride, decoded));
@@ -1896,11 +1931,12 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
 
 std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     const std::shared_ptr<const ImageFamily>& family, ImageGenerationRequest&& source,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const ModelSettings& settings,
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   std::vector<ImageGenerationRequest> one;
   one.push_back(std::move(source));
-  return ComponentImageGenerationRequest(family, std::move(one), settings, std::move(construction),
+  return ComponentImageGenerationRequest(family, std::move(one), settings, construction,
                                          construction_node, construction_cap);
 }
 
@@ -1961,7 +1997,7 @@ namespace {
 std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
     const std::shared_ptr<ImageGenerationSource>& source,
     std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
-    std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction) {
   auto model = source ? source->prepared.lock() : nullptr;
   if (!model || !construction || !model->family)
     return Error("image edit geometry requires the retained model source");
@@ -1985,8 +2021,8 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
   if (__builtin_mul_overflow(SourceTextMappingBytes(p), std::uint64_t{k_count + 2},
                              &geometry_bytes) ||
       __builtin_add_overflow(geometry_bytes,
-                             2 * sizeof(ImageGeometryOwner) + 2 * sizeof(ImageGeometry) +
-                                 2 * stage_count * (sizeof(ImageStage) + 256) + 8192,
+                             (2 * sizeof(ImageGeometryOwner)) + (2 * sizeof(ImageGeometry)) +
+                                 (2 * stage_count * (sizeof(ImageStage) + 256)) + 8192,
                              &geometry_bytes) ||
       __builtin_add_overflow(geometry_bytes, model->stored_spec_bytes, &geometry_bytes))
     return Error("image edit geometry allowance overflows");
@@ -2087,10 +2123,10 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
                                         pre_drop_conds);
     PlannedEditStage s{
         .role = 0,
-        .tensors = &model->source_tensors[0],
-        .table = &model->tables[0],
-        .resource_ids = &model->resource_ids[0],
-        .compiler_limit = &model->compiler_limits[0],
+        .tensors = model->source_tensors.data(),
+        .table = model->tables.data(),
+        .resource_ids = model->resource_ids.data(),
+        .compiler_limit = model->compiler_limits.data(),
         .input_encoding = format::Encoding::kI32,
         .mapping = text ? std::expected<spec::ModelSpec, std::string>(std::move(text->spec))
                         : std::unexpected(text.error()),
@@ -2235,13 +2271,13 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
       const auto k = i - k_count;
       stage.inputs = {{}};
       for (std::uint32_t d = 0; d < 4; ++d) {
-        stage.outputs.push_back(static_cast<std::uint32_t>(2 + k_count + (4 * k) + d));
+        stage.outputs.emplace_back(static_cast<std::uint32_t>(2 + k_count + (4 * k) + d));
       }
     } else if (i == text_stage) {
       stage.inputs = {{}, {}, {}};
       for (std::size_t k = 0; k < k_count; ++k) {
         for (std::uint32_t d = 0; d < 4; ++d) {
-          stage.inputs.push_back(static_cast<std::uint32_t>(2 + k_count + (4 * k) + d));
+          stage.inputs.emplace_back(static_cast<std::uint32_t>(2 + k_count + (4 * k) + d));
         }
       }
       stage.outputs = {0};
@@ -2250,16 +2286,16 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
       stage.inputs = {0, 1, {}, {}, {}, {}};
       stage.invariant = {0, 3, 4};
       for (std::size_t k = 0; k < k_count; ++k) {
-        stage.inputs.push_back(static_cast<std::uint32_t>(2 + k));
+        stage.inputs.emplace_back(static_cast<std::uint32_t>(2 + k));
         stage.invariant.push_back(static_cast<std::uint32_t>(6 + k));
       }
       stage.outputs = {{}, 1};
     } else if (i == decoder_stage) {
       for (std::uint32_t n = 0; n < images; ++n) {
-        stage.inputs.push_back(images == 1 ? 1U
-                                           : static_cast<std::uint32_t>(2 + (5 * k_count) + n));
-        stage.inputs.push_back(std::nullopt);
-        stage.outputs.push_back(std::nullopt);
+        stage.inputs.emplace_back(images == 1 ? 1U
+                                              : static_cast<std::uint32_t>(2 + (5 * k_count) + n));
+        stage.inputs.emplace_back(std::nullopt);
+        stage.outputs.emplace_back(std::nullopt);
       }
       stage.observe_all = images > 1;
     }
@@ -2273,7 +2309,7 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
 std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
     const std::shared_ptr<ImageGenerationSource>& source,
     std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
-    std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction) {
   auto model = source ? source->prepared.lock() : nullptr;
   if (!model || !construction || !model->family)
     return Error("Ming image geometry requires the retained model source");
@@ -2311,8 +2347,8 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
   constexpr std::size_t kStageCount = 8;
 
   std::uint64_t geometry_bytes = 0;
-  if (__builtin_add_overflow(2 * sizeof(ImageGeometryOwner) + 2 * sizeof(ImageGeometry) +
-                                 2 * kStageCount * (sizeof(ImageStage) + 256) + 16384,
+  if (__builtin_add_overflow((2 * sizeof(ImageGeometryOwner)) + (2 * sizeof(ImageGeometry)) +
+                                 (2 * kStageCount * (sizeof(ImageStage) + 256)) + 16384,
                              model->stored_spec_bytes, &geometry_bytes))
     return Error("Ming image geometry allowance overflows");
   if (!ChargeExecutionMetadata(construction, geometry_bytes, source->construction_node,
@@ -2358,7 +2394,7 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
     layer.components.push_back(
         {.kind = "norm.rms",
          .version = 1,
-         .params = {{.name = "channels", .value = std::int64_t{p.text.width * 3}},
+         .params = {{.name = "channels", .value = std::int64_t{p.text.width} * 3},
                     {.name = "eps", .value = 1.0e-5},
                     {.name = "norm_zero_centered", .value = false}},
          .weights = {{.role = "weight", .tensor = "proj_directvlm.0.weight"}}});
@@ -2368,7 +2404,7 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
          .version = 1,
          .params = {{.name = "bias", .value = true},
                     {.name = "gelu", .value = false},
-                    {.name = "in_channels", .value = std::int64_t{p.text.width * 3}},
+                    {.name = "in_channels", .value = std::int64_t{p.text.width} * 3},
                     {.name = "out_channels", .value = std::int64_t{p.mlp.diffusion_inner_dim}},
                     {.name = "silu", .value = false}},
          .weights = {{.role = "bias", .tensor = "proj_directvlm.1.bias"},
@@ -2484,7 +2520,7 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
     planned.push_back({.role = 2,
                        .input_encoding = format::Encoding::kF32,
                        .mapping = make_mlp_pre_spec(),
-                       .owners = {{0, {1, text_rows, p.text.width * 3, 1}}},
+                       .owners = {{0, {1, text_rows, std::uint64_t{p.text.width} * 3, 1}}},
                        .inputs = std::move(pre_inputs)});
   }
   // Stage 3: connector (role 0)
@@ -2665,6 +2701,8 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
         stage.inputs = {8};
         stage.outputs = {{}};
         break;
+      default:
+        break;
     }
     if (stage.numerical) identity.Update(std::as_bytes(std::span(stage.numerical->digest())));
     out.stages.push_back(std::move(stage));
@@ -2676,7 +2714,7 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
 std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
     const std::shared_ptr<ImageGenerationSource>& source,
     std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
-    std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction) {
   auto model = source ? source->prepared.lock() : nullptr;
   if (!model || !construction || !model->family)
     return Error("LTX-2.5 video geometry requires the retained model source");
@@ -2687,8 +2725,8 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
   constexpr std::size_t kStageCount = 4;
 
   std::uint64_t geometry_bytes = 0;
-  if (__builtin_add_overflow(2 * sizeof(ImageGeometryOwner) + 2 * sizeof(ImageGeometry) +
-                                 2 * kStageCount * (sizeof(ImageStage) + 256) + 16384,
+  if (__builtin_add_overflow((2 * sizeof(ImageGeometryOwner)) + (2 * sizeof(ImageGeometry)) +
+                                 (2 * kStageCount * (sizeof(ImageStage) + 256)) + 16384,
                              model->stored_spec_bytes, &geometry_bytes))
     return Error("LTX-2.5 video geometry allowance overflows");
   if (!ChargeExecutionMetadata(construction, geometry_bytes, source->construction_node,
@@ -2863,6 +2901,8 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
         stage.inputs = {2};
         stage.outputs = {{}};
         break;
+      default:
+        break;
     }
     if (stage.numerical) identity.Update(std::as_bytes(std::span(stage.numerical->digest())));
     out.stages.push_back(std::move(stage));
@@ -2875,23 +2915,20 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
 std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     const std::shared_ptr<ImageGenerationSource>& source,
     std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
-    std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction) {
   auto model = source ? source->prepared.lock() : nullptr;
   if (!model || !construction || !model->family)
     return Error("image geometry requires the retained model source");
   if (model->family->mapping->architecture == "LTX25Pipeline") {
-    return ComponentLtx25VideoGeometry(source, std::move(request_sources), settings,
-                                       std::move(construction));
+    return ComponentLtx25VideoGeometry(source, std::move(request_sources), settings, construction);
   }
   if (model->family->mapping->architecture == "MingImagePipeline") {
-    return ComponentMingImageGeometry(source, std::move(request_sources), settings,
-                                      std::move(construction));
+    return ComponentMingImageGeometry(source, std::move(request_sources), settings, construction);
   }
   const bool any_edit = std::ranges::any_of(
       request_sources, [](const ImageGenerationRequest& r) { return !r.condition_images.empty(); });
   if (any_edit) {
-    return ComponentImageEditGeometry(source, std::move(request_sources), settings,
-                                      std::move(construction));
+    return ComponentImageEditGeometry(source, std::move(request_sources), settings, construction);
   }
   const auto& p = model->family->profile;
   const bool has_joint_mask = HasJointMask(*model->family->mapping);
@@ -2910,13 +2947,14 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
       model->family->mapping->host_inputs, [vae_role](const spec::ImageHostInput& in) {
         return in.stage == vae_role && in.value == spec::ImageInputValue::kLatentAffine;
       });
-  const auto width = batch.members.front().width, height = batch.members.front().height;
+  const auto width = batch.members.front().width;
+  const auto height = batch.members.front().height;
   // Each text stage's mapping and every stage's retained descriptors.
   std::uint64_t geometry_bytes = 0;
   if (__builtin_mul_overflow(SourceTextMappingBytes(p), std::uint64_t{groups}, &geometry_bytes) ||
       __builtin_add_overflow(geometry_bytes,
-                             2 * sizeof(ImageGeometryOwner) + 2 * sizeof(ImageGeometry) +
-                                 2 * stage_count * (sizeof(ImageStage) + 256) + 4096,
+                             (2 * sizeof(ImageGeometryOwner)) + (2 * sizeof(ImageGeometry)) +
+                                 (std::size_t{2} * stage_count * (sizeof(ImageStage) + 256)) + 4096,
                              &geometry_bytes) ||
       __builtin_add_overflow(geometry_bytes, model->stored_spec_bytes, &geometry_bytes))
     return Error("stored image geometry copy allowance overflows");
@@ -3138,9 +3176,9 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     if (role == 0) {
       const auto& members = batch.groups[i].members;
       per_owner = 3;
-      for (std::size_t o = 0; o < members.size(); ++o) {
+      for (unsigned int member : members) {
         stage.inputs.insert(stage.inputs.end(), {{}, {}, {}});
-        stage.outputs.push_back(text_view(members[o]));
+        stage.outputs.emplace_back(text_view(member));
       }
     }
     if (role == 1) {
@@ -3174,9 +3212,9 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     if (role == vae_role) {
       per_owner = has_vae_affine ? 2 : 1;
       for (std::uint32_t n = 0; n < images; ++n) {
-        stage.inputs.push_back(latent_view(n));
-        if (has_vae_affine) stage.inputs.push_back(std::nullopt);
-        stage.outputs.push_back(std::nullopt);
+        stage.inputs.emplace_back(latent_view(n));
+        if (has_vae_affine) stage.inputs.emplace_back(std::nullopt);
+        stage.outputs.emplace_back(std::nullopt);
       }
       // A batch's decoder: each member's image, observed in order.
       stage.observe_all = images > 1;
@@ -3201,11 +3239,11 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
 
 std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     const std::shared_ptr<ImageGenerationSource>& source, ImageGenerationRequest&& request_source,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+    const ModelSettings& settings,
+    const std::shared_ptr<en::ExecutionMetadataAllowance>& construction) {
   std::vector<ImageGenerationRequest> one;
   one.push_back(std::move(request_source));
-  return ComponentImageGenerationGeometry(source, std::move(one), settings,
-                                          std::move(construction));
+  return ComponentImageGenerationGeometry(source, std::move(one), settings, construction);
 }
 
 EngineImageBuild ComponentImageGenerationBuild(
@@ -3241,7 +3279,7 @@ EngineImageBuild ComponentImageGenerationBuild(
       if (!request) return Error(request.error());
     }
     for (auto id : source->prompt)
-      if (id < 0 || static_cast<std::uint32_t>(id) >= p.text.vocab)
+      if (id < 0 || std::cmp_greater_equal(id, p.text.vocab))
         return Error("image text input ID lies outside the actual source vocabulary");
     const auto owner_bytes = SourceOwnerBytes(p);
     if (!ChargeExecutionMetadata(construction, owner_bytes, source->construction_node,
@@ -3314,7 +3352,7 @@ EngineImageBuild ComponentImageGenerationBuild(
       if (!component || component->artifact != artifact.id() ||
           !std::ranges::contains(rule.architectures, component->architecture))
         return Error("image composition/source artifact identity differs");
-      if (!(legacy_text && i == 0)) {
+      if (!legacy_text || i != 0) {
         // The artifact's actual JSON/object inventory pays parsing, retained
         // topology and separately each request copy, including scalar binding
         // strings. Profile block counts cannot bound an arbitrary stored DAG.
@@ -3512,8 +3550,8 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   const auto width = input.width ? input.width : settings.image_size.value;
   const auto height = input.height ? input.height : settings.image_size.value;
   const bool is_video = owner->family->mapping->video;
-  const std::uint32_t num_frames = is_video ? (input.num_frames ? input.num_frames : 1U) : 1U;
-  const std::uint32_t fps = is_video ? (input.fps ? input.fps : 24U) : 24U;
+  const std::uint32_t num_frames = (is_video && input.num_frames != 0) ? input.num_frames : 1U;
+  const std::uint32_t fps = (is_video && input.fps != 0) ? input.fps : 24U;
   if (!width || !height || width % profile.vae.spatial_factor ||
       height % profile.vae.spatial_factor || !settings.image_steps.value)
     return Error("image dimensions or schedule do not match the source geometry");
@@ -3523,7 +3561,7 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   const auto lat_t = is_video ? (((num_frames - 1U) / 8U) + 1U) : 1U;
   const auto rows = std::uint64_t{lat_t} * (width / profile.vae.spatial_factor) *
                     (height / profile.vae.spatial_factor);
-  if (rows > UINT32_MAX || rows > std::uint64_t{PTRDIFF_MAX} / (4 * channels))
+  if (rows > UINT32_MAX || rows > std::uint64_t{PTRDIFF_MAX} / (std::uint64_t{4} * channels))
     return Error("image noise extent overflows its representation");
   const auto elements = rows * channels;
   std::span<const std::byte> noise_buffer;
@@ -3543,12 +3581,13 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
       is_edit ? chat::ImageEditPromptBytesBound(input.prompt.size(), input.reference_images.size())
               : chat::ImagePromptBytesBound(input.prompt.size());
   if (rendered_bound > SIZE_MAX) return Error("image rendering bound overflows");
-  const auto token_bound =
-      owner->tokenizer->OutputTokensBound(static_cast<std::size_t>(rendered_bound));
-  const auto work = owner->tokenizer->WorkingBytes(static_cast<std::size_t>(rendered_bound));
+  if (!owner->tokenizer) return Error("image pipeline lacks a tokenizer");
+  const auto& tokenizer = *owner->tokenizer;
+  const auto token_bound = tokenizer.OutputTokensBound(static_cast<std::size_t>(rendered_bound));
+  const auto work = tokenizer.WorkingBytes(static_cast<std::size_t>(rendered_bound));
   // Fund rendering, its complete tokenization and the marked-span token
   // indexes before the renderer or encoder allocates any of them.
-  std::uint64_t initial = 16 * input.prompt.size() + 65536;
+  std::uint64_t initial = (16 * input.prompt.size()) + 65536;
   for (const auto& [count, unit] :
        {std::pair{work, std::uint64_t{1}},
         std::pair{token_bound, std::uint64_t{2} * sizeof(tokenizer::TokenId)},
@@ -3586,13 +3625,12 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   request.output = input.output;
   std::vector<std::size_t> span_tokens;
   span_tokens.reserve(rendered->rendered.specials.size());
-  if (auto encoded =
-          owner->tokenizer->EncodeMarked(rendered->rendered.text, rendered->rendered.specials,
-                                         {.special = tokenizer::SpecialTokens::kUserDefinedOnly,
-                                          .add_bos_eos = false,
-                                          .max_bytes = static_cast<std::size_t>(rendered_bound),
-                                          .max_tokens = static_cast<std::size_t>(token_bound)},
-                                         request.prompt, &span_tokens);
+  if (auto encoded = tokenizer.EncodeMarked(rendered->rendered.text, rendered->rendered.specials,
+                                            {.special = tokenizer::SpecialTokens::kUserDefinedOnly,
+                                             .add_bos_eos = false,
+                                             .max_bytes = static_cast<std::size_t>(rendered_bound),
+                                             .max_tokens = static_cast<std::size_t>(token_bound)},
+                                            request.prompt, &span_tokens);
       !encoded)
     return Error(encoded.error().ToString());
   if (rendered->rendered.specials.empty() && rendered->drop_span == 0) {
@@ -3665,9 +3703,9 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
       cond.vae_rgba.resize(c_pixels * 4ULL);
       cond.vision_rgb.resize(c_pixels * 3ULL);
       for (std::uint64_t i = 0; i < c_pixels; ++i) {
-        const float r = (static_cast<float>(resized->rgb[i * 3 + 0]) / 127.5f) - 1.0f;
-        const float g = (static_cast<float>(resized->rgb[i * 3 + 1]) / 127.5f) - 1.0f;
-        const float b = (static_cast<float>(resized->rgb[i * 3 + 2]) / 127.5f) - 1.0f;
+        const float r = (static_cast<float>(resized->rgb[(i * 3) + 0]) / 127.5f) - 1.0f;
+        const float g = (static_cast<float>(resized->rgb[(i * 3) + 1]) / 127.5f) - 1.0f;
+        const float b = (static_cast<float>(resized->rgb[(i * 3) + 2]) / 127.5f) - 1.0f;
         cond.vae_rgba[i] = r;
         cond.vae_rgba[c_pixels + i] = g;
         cond.vae_rgba[(2 * c_pixels) + i] = b;
@@ -3791,7 +3829,7 @@ EngineImageBuild ComponentImageServingBuild(en::PagedNode& node, std::filesystem
     const auto* mapping = spec::FindImageMapping(composition->architecture());
     if (mapping == nullptr || mapping->components.empty())
       return Error("installed composition has no qualified shared image mapping");
-    if (!retained->paid.Add(2 * artifact::kMaxMetadataTotal + 8 * artifact::kMaxManifestBytes))
+    if (!retained->paid.Add((2 * artifact::kMaxMetadataTotal) + (8 * artifact::kMaxManifestBytes)))
       return Error("retained image composition metadata is unpaid");
     source->composition = std::make_shared<const artifact::Composition>(std::move(*composition));
     source->weights.resize(mapping->components.size());
@@ -3827,7 +3865,7 @@ EngineImageBuild ComponentImageServingBuild(en::PagedNode& node, std::filesystem
     const auto json = source->composition->Metadata(tokenizer_file);
     if (!json) return Error("image composition has no native tokenizer metadata");
     const auto parsing = base::json::ParseWorkingBytes(*json);
-    const auto expanded = 32 * std::uint64_t{json->size()} + parsing;
+    const auto expanded = (32 * std::uint64_t{json->size()}) + parsing;
     if (expanded > parser_loan) return Error("image tokenizer exceeds the held parser loan");
     auto spec = tokenizer::ReadHfTokenizer(*json);
     if (!spec) return Error(spec.error().ToString());
