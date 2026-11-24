@@ -396,6 +396,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_i16_inputs", kElidesNothing},
     {"shared_fp8_inputs", kElidesNothing},
     {"shared_fp4_inputs", kElidesNothing},
+    {"affine_sibling_products", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
     {"rms_norm_prepare_fp4", kNotWired},
     {"bf16_glu_inputs", kElidesNothing},
@@ -3891,24 +3892,26 @@ TEST(PlannerPatternTest, GluBf16OutFusesSplitGluAndBf16Convert) {
       ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kBf16Only}};
   std::vector<ex::Implementation> impls = Everything();
   impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
-  impls.push_back(Fake("llmp.image.swiglu_bf16",
-                       ex::Capability{.op = ir::Primitive(Op::kGlu),
-                                      .operands = kGluBf16Rules,
-                                      .accepts = [](const ex::CapabilityQuery& q) {
-                                        if (q.params.size() != sizeof(ir::GluParams)) return false;
-                                        ir::GluParams p{};
-                                        std::memcpy(&p, q.params.data(), sizeof(p));
-                                        return p.kind == ir::GluKind::kSwiGlu;
-                                      }}));
-  impls.push_back(Fake("llmp.geglu_bf16",
-                       ex::Capability{.op = ir::Primitive(Op::kGlu),
-                                      .operands = kGluBf16Rules,
-                                      .accepts = [](const ex::CapabilityQuery& q) {
-                                        if (q.params.size() != sizeof(ir::GluParams)) return false;
-                                        ir::GluParams p{};
-                                        std::memcpy(&p, q.params.data(), sizeof(p));
-                                        return p.kind == ir::GluKind::kGeGluTanh;
-                                      }}));
+  impls.push_back(
+      Fake("llmp.image.swiglu_bf16", ex::Capability{.op = ir::Primitive(Op::kGlu),
+                                                    .operands = kGluBf16Rules,
+                                                    .accepts = [](const ex::CapabilityQuery& q) {
+                                                      if (q.params.size() != sizeof(ir::GluParams))
+                                                        return false;
+                                                      ir::GluParams p{};
+                                                      std::memcpy(&p, q.params.data(), sizeof(p));
+                                                      return p.kind == ir::GluKind::kSwiGlu;
+                                                    }}));
+  impls.push_back(
+      Fake("llmp.geglu_bf16", ex::Capability{.op = ir::Primitive(Op::kGlu),
+                                             .operands = kGluBf16Rules,
+                                             .accepts = [](const ex::CapabilityQuery& q) {
+                                               if (q.params.size() != sizeof(ir::GluParams))
+                                                 return false;
+                                               ir::GluParams p{};
+                                               std::memcpy(&p, q.params.data(), sizeof(p));
+                                               return p.kind == ir::GluKind::kGeGluTanh;
+                                             }}));
   const ex::Registry r = Registry(std::move(impls));
   for (const ir::GluKind kind : {ir::GluKind::kSwiGlu, ir::GluKind::kGeGluTanh}) {
     SCOPED_TRACE(kind == ir::GluKind::kSwiGlu ? "swiglu" : "geglu");
@@ -3957,18 +3960,18 @@ TEST(PlannerPatternTest, Bf16DenseGluRecordsGateAndUpInBf16WhenQualified) {
       ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kF32OrBf16}};
   std::vector<ex::Implementation> impls = Everything();
   impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
-  impls.push_back(Fake("llmp.gemm.bf16",
-                       ex::Capability{.op = ir::Primitive(Op::kMatMul),
-                                      .operands = kBf16MatMulRules}));
-  impls.push_back(Fake("llmp.geglu_bf16",
-                       ex::Capability{.op = ir::Primitive(Op::kGlu),
-                                      .operands = kGluBf16Rules,
-                                      .accepts = [](const ex::CapabilityQuery& q) {
-                                        if (q.params.size() != sizeof(ir::GluParams)) return false;
-                                        ir::GluParams p{};
-                                        std::memcpy(&p, q.params.data(), sizeof(p));
-                                        return p.kind == ir::GluKind::kGeGluTanh;
-                                      }}));
+  impls.push_back(Fake("llmp.gemm.bf16", ex::Capability{.op = ir::Primitive(Op::kMatMul),
+                                                        .operands = kBf16MatMulRules}));
+  impls.push_back(
+      Fake("llmp.geglu_bf16", ex::Capability{.op = ir::Primitive(Op::kGlu),
+                                             .operands = kGluBf16Rules,
+                                             .accepts = [](const ex::CapabilityQuery& q) {
+                                               if (q.params.size() != sizeof(ir::GluParams))
+                                                 return false;
+                                               ir::GluParams p{};
+                                               std::memcpy(&p, q.params.data(), sizeof(p));
+                                               return p.kind == ir::GluKind::kGeGluTanh;
+                                             }}));
   const ex::Registry r = Registry(std::move(impls));
   auto build_graph = [](std::uint64_t rows) {
     ir::Builder b;
@@ -6802,8 +6805,8 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeComputedDownScaleAndGeGlu) {
   const auto rewritten =
       ApplyPatternTable(std::span(FindPattern("moe_experts"), 1), graph, view, nullptr);
   ASSERT_TRUE(rewritten) << rewritten.error().detail;
-  const auto fused = std::ranges::find(rewritten->graph.nodes(),
-                                       ir::Fused(FusedKind::kMoeExperts), &ir::Node::key);
+  const auto fused = std::ranges::find(rewritten->graph.nodes(), ir::Fused(FusedKind::kMoeExperts),
+                                       &ir::Node::key);
   ASSERT_NE(fused, rewritten->graph.nodes().end());
   const auto params = fused->Params<ir::MoeExpertsParams>();
   EXPECT_EQ(params.glu.kind, ir::GluKind::kGeGluTanh);
@@ -6843,8 +6846,8 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeUngatedRelu2) {
   const auto rewritten =
       ApplyPatternTable(std::span(FindPattern("moe_experts"), 1), graph, view, nullptr);
   ASSERT_TRUE(rewritten) << rewritten.error().detail;
-  const auto fused = std::ranges::find(rewritten->graph.nodes(),
-                                       ir::Fused(FusedKind::kMoeExperts), &ir::Node::key);
+  const auto fused = std::ranges::find(rewritten->graph.nodes(), ir::Fused(FusedKind::kMoeExperts),
+                                       &ir::Node::key);
   ASSERT_NE(fused, rewritten->graph.nodes().end());
   const auto params = fused->Params<ir::MoeExpertsParams>();
   EXPECT_TRUE(params.ungated_relu2);
@@ -7362,8 +7365,8 @@ TEST(PlannerPatternCoverageTest, SelectedMxfp8InputsRequireAuthorityAndDeclaredF
   const auto pattern = FindPattern("selected_mxfp8_inputs");
   ASSERT_NE(pattern, nullptr);
   const SelectionView view(registry, kDevice, granted, false, false);
-  for (const auto& bad : std::array{make_graph(Encoding::kMxfp8, false),
-                                    make_graph(Encoding::kNvfp4, true)}) {
+  for (const auto& bad :
+       std::array{make_graph(Encoding::kMxfp8, false), make_graph(Encoding::kNvfp4, true)}) {
     const MatchContext context(bad, view);
     for (std::uint32_t i = 0; i < bad.nodes().size(); ++i) {
       if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMulId)) {
@@ -7567,8 +7570,8 @@ TEST(PlannerPatternCoverageTest, F16AttentionIntermediatesRequiresMultiRowQualif
     return Finish(b);
   };
   const auto multi = graph(64);
-  const auto planned = NumericalPlanOf(CloneOf(multi), registry, {},
-                                       {NumericalChange::kF16AttentionIntermediates});
+  const auto planned =
+      NumericalPlanOf(CloneOf(multi), registry, {}, {NumericalChange::kF16AttentionIntermediates});
   ASSERT_EQ(planned.applied.size(), 1U);
   EXPECT_EQ(planned.applied[0].pattern, "f16_attention_intermediates");
   EXPECT_EQ(Names(planned, registry),
@@ -7576,8 +7579,8 @@ TEST(PlannerPatternCoverageTest, F16AttentionIntermediatesRequiresMultiRowQualif
 
   // Single-row decode (q_rows < 16) stays on exact attention (avoids per-step KV conversion).
   const auto decode = graph(1);
-  const auto planned_dec = NumericalPlanOf(CloneOf(decode), registry, {},
-                                           {NumericalChange::kF16AttentionIntermediates});
+  const auto planned_dec =
+      NumericalPlanOf(CloneOf(decode), registry, {}, {NumericalChange::kF16AttentionIntermediates});
   EXPECT_TRUE(planned_dec.applied.empty());
   EXPECT_EQ(Names(planned_dec, registry), (std::vector<std::string>{"t.attention"}));
 }
@@ -8248,28 +8251,25 @@ TEST(PlannerPatternCoverageTest, SsmChunkFoldsMamba2PrefillAndRefusesObservedCon
     const auto rec_s = b.State(F32({kSk * kHd * kHeads, 1}), ir::StateRef{.tensor = 1});
     const auto h3 = b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1}));
     const auto inp = b.Concat(h3, b.Cont(b.Transpose(xbc)), 0);
-    const auto tail =
-        b.View(inp, ir::ShapeOf({3, kCh, 1}), {kEl, (3 + kRows) * kEl, (3 + kRows) * kCh * kEl,
-                                               (3 + kRows) * kCh * kEl},
-               kRows * kEl);
+    const auto tail = b.View(
+        inp, ir::ShapeOf({3, kCh, 1}),
+        {kEl, (3 + kRows) * kEl, (3 + kRows) * kCh * kEl, (3 + kRows) * kCh * kEl}, kRows * kEl);
     b.CacheStore(hist_s, b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
     const auto raw = b.Add(b.SsmConv(inp, cw), b.Reshape(cb, ir::ShapeOf({kCh, 1, 1})));
     const auto conv = b.Unary(raw, ir::UnaryFn::kSilu);
-    const auto x_ssm =
-        b.View(conv, ir::ShapeOf({kHd, kHeads, kRows, 1}),
-               {kEl, kHd * kEl, kCh * kEl, kCh * kRows * kEl}, 0);
-    const auto b_ssm =
-        b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
-               {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, kInner * kEl);
+    const auto x_ssm = b.View(conv, ir::ShapeOf({kHd, kHeads, kRows, 1}),
+                              {kEl, kHd * kEl, kCh * kEl, kCh * kRows * kEl}, 0);
+    const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
+                              {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, kInner * kEl);
     const auto c_ssm =
         b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
                {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
     const auto state = b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1}));
-    const auto ran =
-        b.Fused(FusedKind::kSsmScan,
-                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt, state});
+    const auto ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                             b.Cont(x_ssm), gate, dt, state});
     b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
-    const auto with_skip = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
+    const auto with_skip =
+        b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
     b.Output(with_skip);
     if (observed_conv) b.Output(conv);
     auto graph = Finish(b);
@@ -8309,12 +8309,11 @@ TEST(PlannerPatternCoverageTest, SsmOwnersJoinClosedMamba2DecodeChains) {
                      : b.State(F32({kSk * kHd * kHeads, 1}),
                                ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * o) + 1)});
       const auto h3 = b.Reshape(hist_s[o], ir::ShapeOf({3, kCh, 1}));
-      const auto x_o = b.View(xbc, ir::ShapeOf({kCh, 1, 1}),
-                              {kEl, kCh * kEl, kCh * kEl, kCh * kEl}, o * kCh * kEl);
+      const auto x_o = b.View(xbc, ir::ShapeOf({kCh, 1, 1}), {kEl, kCh * kEl, kCh * kEl, kCh * kEl},
+                              o * kCh * kEl);
       inps[o] = b.Concat(h3, b.Cont(b.Transpose(x_o)), 0);
-      const auto tail =
-          b.View(inps[o], ir::ShapeOf({3, kCh, 1}),
-                 {kEl, 4 * kEl, 4 * kCh * kEl, 4 * kCh * kEl}, kEl);
+      const auto tail = b.View(inps[o], ir::ShapeOf({3, kCh, 1}),
+                               {kEl, 4 * kEl, 4 * kCh * kEl, 4 * kCh * kEl}, kEl);
       b.CacheStore(hist_s[o], b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
     }
     for (std::uint64_t o = 0; o < kOwners; ++o) {
@@ -8323,17 +8322,16 @@ TEST(PlannerPatternCoverageTest, SsmOwnersJoinClosedMamba2DecodeChains) {
           b.View(conv, ir::ShapeOf({kHd, kHeads, 1, 1}), {kEl, kHd * kEl, kCh * kEl, kCh * kEl}, 0);
       const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}),
                                 {kEl, kSk * kEl, kCh * kEl, kCh * kEl}, kInner * kEl);
-      const auto c_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}),
-                                {kEl, kSk * kEl, kCh * kEl, kCh * kEl},
-                                (kInner + (kGroups * kSk)) * kEl);
+      const auto c_ssm =
+          b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}), {kEl, kSk * kEl, kCh * kEl, kCh * kEl},
+                 (kInner + (kGroups * kSk)) * kEl);
       const auto g_o = b.View(gate, ir::ShapeOf({1, kHeads, 1, 1}),
                               {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
       const auto dt_o = b.View(dt, ir::ShapeOf({1, kHeads, 1, 1}),
                                {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
       const auto state = b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1}));
-      const auto ran =
-          b.Fused(FusedKind::kSsmScan,
-                  std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state});
+      const auto ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                               b.Cont(x_ssm), g_o, dt_o, state});
       b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
       outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
     }
@@ -8369,11 +8367,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"bf16_glu_inputs",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
-      {"glu_bf16_out",
-       "PlannerPatternTest.GluBf16OutFusesSplitGluAndBf16Convert",
+      {"glu_bf16_out", "PlannerPatternTest.GluBf16OutFusesSplitGluAndBf16Convert",
        "PlannerPatternTest.GluBf16OutFusesSplitGluAndBf16Convert"},
-      {"bf16_dense_glu",
-       "PlannerPatternTest.Bf16DenseGluRecordsGateAndUpInBf16WhenQualified",
+      {"bf16_dense_glu", "PlannerPatternTest.Bf16DenseGluRecordsGateAndUpInBf16WhenQualified",
        "PlannerPatternTest.Bf16DenseGluRecordsGateAndUpInBf16WhenQualified"},
       {"glu_f16_out", "PlannerPatternTest.GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp",
        "PlannerPatternTest.GluF16OutAndF16TrellisGluFuseDecodeTrellisMlp"},
@@ -8394,6 +8390,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"bf16_vector_glu",
        "PlannerPatternCoverageTest.Bf16VectorProductAndGluRequireAffineSplitAndExplicitAuthority",
        "PlannerPatternCoverageTest.Bf16VectorProductAndGluRequireAffineSplitAndExplicitAuthority"},
+      {"affine_sibling_products",
+       "PlannerPatternCoverageTest.AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs",
+       "PlannerPatternCoverageTest.AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs"},
       {"f16_attention_operands",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate"},
@@ -8711,9 +8710,8 @@ TEST(PlannerPatternCoverageTest, CancelTransposeCancelsRoundTripAndRefusesMismat
     ASSERT_TRUE(graph.has_value());
     auto plan = Plan(std::move(*graph), *reg, {}, {});
     ASSERT_TRUE(plan.has_value()) << plan.error().detail;
-    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
-      return n.key == ir::Primitive(Op::kCont);
-    });
+    const auto cont_count = std::ranges::count_if(
+        plan->graph.nodes(), [](const ir::Node& n) { return n.key == ir::Primitive(Op::kCont); });
     EXPECT_EQ(cont_count, 0);
   }
 
@@ -8730,9 +8728,8 @@ TEST(PlannerPatternCoverageTest, CancelTransposeCancelsRoundTripAndRefusesMismat
     ASSERT_TRUE(graph.has_value());
     auto plan = Plan(std::move(*graph), *reg, {}, {});
     ASSERT_TRUE(plan.has_value()) << plan.error().detail;
-    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
-      return n.key == ir::Primitive(Op::kCont);
-    });
+    const auto cont_count = std::ranges::count_if(
+        plan->graph.nodes(), [](const ir::Node& n) { return n.key == ir::Primitive(Op::kCont); });
     EXPECT_EQ(cont_count, 2);
   }
 
@@ -8753,9 +8750,8 @@ TEST(PlannerPatternCoverageTest, CancelTransposeCancelsRoundTripAndRefusesMismat
     ASSERT_TRUE(graph.has_value());
     auto plan = Plan(std::move(*graph), *reg, {}, {});
     ASSERT_TRUE(plan.has_value()) << plan.error().detail;
-    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
-      return n.key == ir::Primitive(Op::kCont);
-    });
+    const auto cont_count = std::ranges::count_if(
+        plan->graph.nodes(), [](const ir::Node& n) { return n.key == ir::Primitive(Op::kCont); });
     EXPECT_EQ(cont_count, 2);
   }
 
@@ -8786,9 +8782,8 @@ TEST(PlannerPatternCoverageTest, CancelTransposeCancelsRoundTripAndRefusesMismat
     ASSERT_TRUE(graph.has_value());
     auto plan = Plan(std::move(*graph), *store_reg, {}, {});
     ASSERT_TRUE(plan.has_value()) << plan.error().detail;
-    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
-      return n.key == ir::Primitive(Op::kCont);
-    });
+    const auto cont_count = std::ranges::count_if(
+        plan->graph.nodes(), [](const ir::Node& n) { return n.key == ir::Primitive(Op::kCont); });
     EXPECT_EQ(cont_count, 2);
   }
 }
@@ -8813,10 +8808,12 @@ TEST(PlannerPatternCoverageTest, MulMatIdGluAndAddFuseRoutedExpertsWithOptionalB
                             bool extra_reader = false) {
     ir::Builder b;
     constexpr std::uint64_t kK = 256, kN = 256, kE = 8, kU = 2;
-    const format::TensorFormat w_fmt{
-        .encoding = Encoding::kMxfp4, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({kK, kN, kE})};
-    const format::TensorFormat d_fmt{
-        .encoding = Encoding::kMxfp4, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({kN, kK, kE})};
+    const format::TensorFormat w_fmt{.encoding = Encoding::kMxfp4,
+                                     .layout = Layout::kGgmlBlocks,
+                                     .shape = ir::ShapeOf({kK, kN, kE})};
+    const format::TensorFormat d_fmt{.encoding = Encoding::kMxfp4,
+                                     .layout = Layout::kGgmlBlocks,
+                                     .shape = ir::ShapeOf({kN, kK, kE})};
     const auto gate_w = b.Weight(w_fmt, {.role = 0, .layer = 0});
     const auto up_w = b.Weight(w_fmt, {.role = 1, .layer = 0});
     const auto down_w = b.Weight(d_fmt, {.role = 2, .layer = 0});
@@ -8870,8 +8867,7 @@ TEST(PlannerPatternCoverageTest, MulMatIdGluAndAddFuseRoutedExpertsWithOptionalB
   }
   // Positive: unbiased SwiGLU / GeGLU / SwiGLU-clamp fuse gate+up+GLU via mul_mat_id_glu.
   for (const ir::GluParams glu :
-       {ir::GluParams{.kind = ir::GluKind::kSwiGlu},
-        ir::GluParams{.kind = ir::GluKind::kGeGluTanh},
+       {ir::GluParams{.kind = ir::GluKind::kSwiGlu}, ir::GluParams{.kind = ir::GluKind::kGeGluTanh},
         ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F}}) {
     auto g = build_moe(4, glu, false);
     ASSERT_TRUE(g) << g.error().detail;
@@ -8929,8 +8925,8 @@ TEST(PlannerPatternTest, CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraR
     const std::array<std::uint64_t, 4> nb{4, kPixels * 4, kPixels * kDim * 4,
                                           kPixels * 3 * kCh * 4};
     const auto qv = b.View(src, ir::ShapeOf({kPixels, kDim, kHeads}), nb, 0);
-    const auto kv = b.View(src, ir::ShapeOf({kPixels, kDim, kHeads}), nb,
-                           bad_offset ? 0 : kPixels * kCh * 4);
+    const auto kv =
+        b.View(src, ir::ShapeOf({kPixels, kDim, kHeads}), nb, bad_offset ? 0 : kPixels * kCh * 4);
     const auto vv = b.View(src, ir::ShapeOf({kPixels, kDim, kHeads}), nb, kPixels * 2 * kCh * 4);
     const auto q = b.Cont(b.Transpose(qv));
     const auto k = b.Cont(b.Transpose(kv));
@@ -9079,8 +9075,8 @@ TEST(PlannerPatternCoverageTest, Bf16VectorProductAndGluRequireAffineSplitAndExp
       if (g.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
         EXPECT_FALSE(pat_prod->match(ctx, ir::NodeId{i}));
   }
-  for (const auto& bad : std::array{make_glu(4, true, false), make_glu(4, false, true),
-                                    make_glu(32)}) {
+  for (const auto& bad :
+       std::array{make_glu(4, true, false), make_glu(4, false, true), make_glu(32)}) {
     const MatchContext ctx(bad, view);
     for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
       if (bad.node(ir::NodeId{i}).key == ir::Fused(FusedKind::kMatMulGlu))
@@ -9092,6 +9088,92 @@ TEST(PlannerPatternCoverageTest, Bf16VectorProductAndGluRequireAffineSplitAndExp
     for (std::uint32_t i = 0; i < g.nodes().size(); ++i)
       if (g.node(ir::NodeId{i}).key == ir::Fused(FusedKind::kMatMulGlu))
         EXPECT_FALSE(pat_glu->match(ctx, ir::NodeId{i}));
+  }
+}
+
+TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs) {
+  std::vector implementations{
+      Fake("t.product", Any(ir::Primitive(Op::kMatMul))),
+      Fake("t.multi", Any(ir::Fused(FusedKind::kPreparedProducts))),
+  };
+  const auto registry = Registry(std::move(implementations));
+  const auto affine_desc = [](std::uint64_t k, std::uint64_t n, std::uint8_t bits = 4) {
+    format::TensorFormat f{};
+    f.encoding = Encoding::kAffine;
+    f.layout = Layout::kSplit;
+    f.params.bits = bits;
+    f.params.group = 128;
+    f.params.zero_point = true;
+    f.params.scale = format::AffineScale::kF16;
+    f.shape = ir::ShapeOf({k, n});
+    return f;
+  };
+  const auto make_qkv = [&](std::uint64_t rows, std::uint8_t bits = 4,
+                            ir::ProductParams params = {}, std::uint64_t k = 512) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto wq = b.Weight(affine_desc(k, 256, bits), W(0));
+    const auto wk = b.Weight(affine_desc(k, 64, bits), W(1));
+    const auto wv = b.Weight(affine_desc(k, 64, bits), W(2));
+    const auto x = b.Input(F32({k, rows}));
+    b.Output(b.MatMul(wq, x, params));
+    b.Output(b.MatMul(wk, x, params));
+    b.Output(b.MatMul(wv, x, params));
+    return Finish(b);
+  };
+  {
+    const auto g = make_qkv(1);
+    const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "affine_sibling_products", &Applied::pattern), 1);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+  {
+    const ir::ProductParams bf16_f32{.accumulate = ir::Accumulate::kF32,
+                                     .arithmetic = ir::ProductArithmetic::kBf16F32};
+    const auto g = make_qkv(2, 4, bf16_f32);
+    const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "affine_sibling_products", &Applied::pattern), 1);
+    ASSERT_TRUE(ir::Verify(planned.graph).has_value());
+    bool saw_fused = false;
+    for (const auto& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kPreparedProducts)) {
+        saw_fused = true;
+        const auto p = n.Params<ir::ProductParams>();
+        EXPECT_EQ(p.arithmetic, ir::ProductArithmetic::kBf16F32);
+        EXPECT_EQ(p.accumulate, ir::Accumulate::kF32);
+      }
+    }
+    EXPECT_TRUE(saw_fused);
+    const auto expanded = ir::Expand(planned.graph, false);
+    ASSERT_TRUE(expanded.has_value());
+    int matmuls = 0;
+    for (const auto& n : expanded->nodes()) {
+      if (n.key == ir::Primitive(Op::kMatMul)) {
+        ++matmuls;
+        const auto p = n.Params<ir::ProductParams>();
+        EXPECT_EQ(p.arithmetic, ir::ProductArithmetic::kBf16F32);
+        EXPECT_EQ(p.accumulate, ir::Accumulate::kF32);
+      }
+    }
+    EXPECT_EQ(matmuls, 3);
+  }
+  const auto pat = FindPattern("affine_sibling_products");
+  ASSERT_NE(pat, nullptr);
+  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  const SelectionView verify_view(registry, kDevice, Policy{}, true, false);
+  // Refusals: row_invariant verify plans, rows > 4, 8-bit weights, K not multiple of 512.
+  for (const auto& bad : std::array{make_qkv(8), make_qkv(1, 8), make_qkv(1, 4, {}, 256)}) {
+    const MatchContext ctx(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
+  }
+  {
+    const auto g = make_qkv(1);
+    const MatchContext ctx(g, verify_view);
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i)
+      if (g.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
   }
 }
 

@@ -434,6 +434,52 @@ Status RunVector(const Product& p, Stream stream) {
   return LauncherFor(id, Template::kVector)(a, stream);
 }
 
+Status RunVectorMulti(const MultiProduct& p, Stream stream) {
+  if (p.num_projs < 2U || p.num_projs > kMaxMultiVectorProjs) {
+    return Refused("vector_multi: requires 2 or 3 projections");
+  }
+  if (p.rows == 0 || p.rows > kMaxVectorRows) {
+    return Refused(std::format("vector_multi: rows {} (1 to 16)", p.rows));
+  }
+  MultiArgs a;
+  a.num_projs = p.num_projs;
+  a.rows = static_cast<std::uint32_t>(p.rows);
+  a.x = p.x;
+  a.x_stride = p.x_stride;
+  a.bf16_input_truncation = p.bf16_input_truncation;
+  std::uint64_t k = 0;
+  for (std::uint32_t i = 0U; i < p.num_projs; ++i) {
+    const auto op = OperandOf(p.weights[i]);
+    if (!op) return std::unexpected(op.error());
+    if (DecoderOf(p.weights[i].format) != DecoderId::kAffineSplit) {
+      return Refused("vector_multi: requires split affine weights");
+    }
+    if (i == 0U) {
+      k = op->k;
+    } else if (op->k != k) {
+      return Refused("vector_multi: all projections must share K");
+    }
+    if (p.outputs[i] == 0 || p.first[i] > op->rows || p.outputs[i] > op->rows - p.first[i]) {
+      return Refused("vector_multi: output range out of bounds");
+    }
+    if (auto ok = CheckRows(p.x, p.rows, p.x_stride, k, p.y[i], p.y_stride[i], p.outputs[i]); !ok) {
+      return ok;
+    }
+    a.w[i] = *op;
+    a.first[i] = static_cast<std::uint32_t>(p.first[i]);
+    a.outputs[i] = static_cast<std::uint32_t>(p.outputs[i]);
+    a.y[i] = p.y[i];
+    a.y_stride[i] = p.y_stride[i];
+  }
+  const std::uint64_t need = AffinePreparedBytes(k, p.rows, 1U);
+  if (p.scratch != nullptr && p.scratch_bytes >= need &&
+      reinterpret_cast<std::uintptr_t>(p.scratch) % 16U == 0) {
+    a.prepared = p.scratch;
+    a.prepared_bytes = need;
+  }
+  return LaunchAffineVectorMulti(a, stream);
+}
+
 std::uint64_t VectorQ8Scratch(std::uint64_t k, std::uint64_t rows) {
   if (k == 0 || (k % 32U) != 0U || rows == 0) return 0;
   const std::uint64_t qs = ((rows * k) + 255U) / 256U * 256U;
@@ -709,12 +755,11 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
         !ok)
       return ok;
   }
-  const DecoderId dequant_id =
-      (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kNvfp4Split ||
-       id == DecoderId::kNvfp4Atoms || id == DecoderId::kQ1_0Blocks ||
-       id == DecoderId::kPq2_0Blocks)
-          ? id
-          : DecoderId::kAffineSplit;
+  const DecoderId dequant_id = (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kNvfp4Split ||
+                                id == DecoderId::kNvfp4Atoms || id == DecoderId::kQ1_0Blocks ||
+                                id == DecoderId::kPq2_0Blocks)
+                                   ? id
+                                   : DecoderId::kAffineSplit;
   for (std::uint64_t j = 0; j < p.outputs; j += slice) {
     const std::uint64_t n = std::min(slice, p.outputs - j);
     if (auto ok = LaunchDequantRows({.decoder = dequant_id,
@@ -1049,12 +1094,13 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   const std::uint64_t n_main = (p.outputs / fp8::kGroup) * fp8::kGroup;
   const std::uint64_t n_tail = p.outputs - n_main;
   if (n_main == 0 || (n_tail != 0 && (bf16_out || p.c != nullptr || p.up != nullptr)))
-    return Refused("fp8 gemm: non-128-multiple outputs require plain F32 output with outputs >= 128");
+    return Refused(
+        "fp8 gemm: non-128-multiple outputs require plain F32 output with outputs >= 128");
   // A tensor-scaled weight's grid, filled per call at the scratch's end.
   const std::uint64_t grid_rows = n_main / fp8::kGroup;
-  float* grid = tensor_scaled ? reinterpret_cast<float*>(base + need -
-                                                         Round256(grid_rows * grid_cols * 4))
-                              : nullptr;
+  float* grid = tensor_scaled
+                    ? reinterpret_cast<float*>(base + need - Round256(grid_rows * grid_cols * 4))
+                    : nullptr;
   const fp8::Gemm gemm{
       .m = static_cast<int>(p.rows),
       .n = static_cast<int>(n_main),
@@ -1578,8 +1624,8 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
     return Refused(std::format("grouped glu: {}", format::FormatErrorName(valid.error())));
   if (!(p.format == p.up_format)) return Refused("grouped glu: the gate and up formats differ");
   const bool vector_rows = (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= 4;
-  if (p.glu != 0 || (!vector_rows && p.rows_hint < kGroupedGluMinRows) ||
-      p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)))
+  if (p.glu != 0 || (!vector_rows && p.rows_hint < kGroupedGluMinRows) || p.up_experts == nullptr ||
+      !Aligned(p.up_experts, alignof(Operand)))
     return Refused(
         std::format("grouped glu: SwiGLU from {} rows (or 1-4 vector rows) with an up table",
                     kGroupedGluMinRows));

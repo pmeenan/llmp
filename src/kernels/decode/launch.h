@@ -48,9 +48,11 @@ enum class Template : std::uint8_t {
   kPrepareFp4Rows,     // kFp4Gemm's input quantization alone, shared by sibling products (NV4P)
   kPreparedFp4Gemm,    // kFp4Gemm's GEMM over prepared rows (NV4P)
   kRmsNormPrepareFp4,  // rms_norm_mul + prepare_fp4_rows in one launch (Q27-NV4-BF16)
-  kGroupedGlu,  // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
-  kVectorQ8,    // decode-shaped (rows <= 16): block-32 INT8 dp4a over Q1_0 / PQ2_0 weights (F9b-SPEED)
-  kVectorGluQ8, // fused GLU form of kVectorQ8 (F9b-SPEED)
+  kGroupedGlu,   // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
+  kVectorQ8,     // decode-shaped (rows <= 16): block-32 INT8 dp4a over Q1_0 / PQ2_0 weights
+                 // (F9b-SPEED)
+  kVectorGluQ8,  // fused GLU form of kVectorQ8 (F9b-SPEED)
+  kVectorMulti,  // decode-shaped: 2-3 sibling 4-bit affine projections sharing one input (e.g. QKV)
   kCount
 };
 
@@ -204,11 +206,14 @@ struct Args {
   bool bf16_input_truncation = false;
 };
 
-// The affine tensor-core form's prepared input (F11-2d): for each input,
+// The affine tensor-core form's prepared input (F11-2d) plus the persistent
+// stream-K workspace (partials and per-CTA ready flags): for each input,
 // its rows' parts in fragment order (two F16 parts a value),
 // then every input's group sums (at most k / 32 a row), then every input's
-// row scales (one F32 a row), each region 256-byte aligned. 0 when k is not
-// a multiple of 128 (no tensor-core form).
+// row scales (one F32 a row), then persistent partial sums (up to
+// kAffinePersistMaxCtas CTAs x 128 floats x rows) and ready flags, each region
+// 256-byte aligned. 0 when k is not a multiple of 128 (no tensor-core form).
+inline constexpr std::uint32_t kAffinePersistMaxCtas = 128;
 constexpr std::uint64_t AffinePreparedAlign(std::uint64_t bytes) {
   return (bytes + 255U) / 256U * 256U;
 }
@@ -220,7 +225,9 @@ constexpr std::uint64_t AffinePreparedBytes(std::uint64_t k, std::uint64_t rows,
   if (k == 0 || k % 128U != 0 || rows == 0 || inputs == 0) return 0;
   return AffinePreparedAlign(inputs * AffinePreparedPartsBytes(k, rows)) +
          AffinePreparedAlign(inputs * rows * (k / 32U) * 4U) +
-         AffinePreparedAlign(inputs * rows * 4U);
+         AffinePreparedAlign(inputs * rows * 4U) +
+         AffinePreparedAlign(static_cast<std::uint64_t>(kAffinePersistMaxCtas) * 128U * rows * 4U) +
+         AffinePreparedAlign(static_cast<std::uint64_t>(kAffinePersistMaxCtas) * 4U);
 }
 
 // Stream-K partial-sum scratch for AffineVectorKernel: at most
@@ -313,6 +320,24 @@ struct GemmArgs {
 Status LaunchGemm(const GemmArgs& args, Stream stream);
 // LaunchGemm's checks, queueing nothing.
 Status CheckGemm(const GemmArgs& args, Stream stream);
+
+// Merged sibling 4-bit affine projections sharing one input x (e.g. Q/K/V or QKV/Z).
+inline constexpr std::uint32_t kMaxMultiProjs = 3;
+struct MultiArgs {
+  Operand w[kMaxMultiProjs];
+  std::uint32_t first[kMaxMultiProjs] = {};
+  std::uint32_t outputs[kMaxMultiProjs] = {};
+  float* y[kMaxMultiProjs] = {};
+  std::uint64_t y_stride[kMaxMultiProjs] = {};
+  std::uint32_t num_projs = 0;
+  std::uint32_t rows = 0;
+  const float* x = nullptr;
+  std::uint64_t x_stride = 0;
+  void* prepared = nullptr;
+  std::uint64_t prepared_bytes = 0;
+  bool bf16_input_truncation = false;
+};
+Status LaunchAffineVectorMulti(const MultiArgs& args, Stream stream);
 
 // Q35-MLX-PF4: fused 4-bit bias-mode BF16 affine dense prefill MMA kernel
 // (128x128x64 tiles, cp.async raw codes and optional BF16 input).

@@ -119,7 +119,8 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "rms_norm_prepare_fp4",
      "grouped_glu",
      "vector_q8",
-     "vector_glu_q8"};
+     "vector_glu_q8",
+     "vector_multi"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -776,6 +777,63 @@ bool AcceptsPreparedI16(const execution::CapabilityQuery& q) {
                              std::uint64_t{1}};
 }
 
+bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch) || q.arch != 121 || q.row_invariant || q.rows == 0 || q.rows > 4 ||
+      (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows) || q.k == 0 ||
+      q.k >= (1ULL << 30) || (q.k % 512U) != 0U)
+    return false;
+  // Operands: w0..w_{m-1}, x, then outputs y0..y_{m-1} (operand >= kOutputOperand).
+  std::uint8_t num_projs = 0;
+  std::uint8_t num_inputs = 0;
+  for (const auto& o : q.operands) {
+    if (o.operand >= execution::kOutputOperand) continue;
+    ++num_inputs;
+    if (o.encoding == Encoding::kAffine) ++num_projs;
+  }
+  if (num_projs < 2 || num_projs > kMaxMultiProjs || num_inputs != num_projs + 1) return false;
+  const auto* x = Operand(q, num_projs);
+  const auto* w0 = Operand(q, 0);
+  if (!w0 || !x || !w0->memory || !x->memory) return false;
+  if (x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !ProductRows(*x) ||
+      x->ne[0] != q.k || x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1)
+    return false;
+  const auto ok_group = [](std::uint32_t g) { return g >= 128U && (g % 128U) == 0U; };
+  if (w0->encoding != Encoding::kAffine || w0->layout != Layout::kSplit || w0->params.bits != 4 ||
+      !ok_group(w0->params.group) || (q.k % w0->params.group) != 0U || w0->ne[0] != q.k ||
+      w0->ne[1] == 0 || w0->ne[1] >= (1ULL << 31) || w0->ne[2] != 1 || w0->ne[3] != 1)
+    return false;
+  if (q.params.size() >= sizeof(ir::ProductParams)) {
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    if (p.hint != ir::ProductHint::kNone) return false;
+    if (p.arithmetic == ir::ProductArithmetic::kBf16F32) {
+      if (w0->params.f16_activations || w0->params.zero_point) return false;
+    } else if (p.arithmetic != ir::ProductArithmetic::kImplementation) {
+      return false;
+    }
+  }
+  for (std::uint8_t i = 1; i < num_projs; ++i) {
+    const auto* wi = Operand(q, i);
+    if (!wi || !wi->memory || wi->encoding != Encoding::kAffine || wi->layout != Layout::kSplit ||
+        wi->params.bits != 4 || wi->params.group != w0->params.group ||
+        wi->params.zero_point != w0->params.zero_point ||
+        wi->params.f16_activations != w0->params.f16_activations ||
+        wi->params.scale != w0->params.scale || wi->ne[0] != q.k || wi->ne[1] == 0 ||
+        wi->ne[1] >= (1ULL << 31) || wi->ne[2] != 1 || wi->ne[3] != 1)
+      return false;
+  }
+  for (std::uint8_t i = 0; i < num_projs; ++i) {
+    const auto* yi = Operand(q, static_cast<std::uint8_t>(execution::kOutputOperand + i));
+    const auto* wi = Operand(q, i);
+    if (yi != nullptr &&
+        (yi->encoding != Encoding::kF32 || yi->layout != Layout::kDense ||
+         (yi->ne[0] != 0 &&
+          yi->ne != std::array{wi->ne[1], q.rows, std::uint64_t{1}, std::uint64_t{1}})))
+      return false;
+  }
+  return true;
+}
+
 bool AcceptsRows(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
   const auto* w = Operand(q, 0);
@@ -943,6 +1001,9 @@ std::string TemplateText(Template t, std::string_view mma) {
       return "QuantizeQ8_1Kernel + VectorGluQ8Kernel<cols 1|2|4|8|16>: fused gate+up "
              "VectorQ8Kernel sharing one quantized INT8 activation scratch buffer, then "
              "ir::GluKind's GLU in F32, row-invariant";
+    case Template::kVectorMulti:
+      return "AffinePrepareKernel + AffinePersistentMultiKernel: 2-3 sibling 4-bit affine "
+             "projections sharing one prepared input and one persistent stream-K grid (2 CTAs/SM)";
     case Template::kMatrix:
       return std::format(
           "TileKernel<D, 16|64 rows, mma>: 64 outputs by 16 or 64 rows a block of 128 threads, "
@@ -1187,14 +1248,17 @@ Declared Declare(const Bound& b) {
         d.rules[1] = {.operand = 1};
       }
       break;
+    case Template::kVectorMulti:
+      d.rules = {WeightRule(0, b.gate), WeightRule(1, b.gate), {}};
+      d.rule_count = 2;
+      break;
     case Template::kGrouped:
-      d.rules = {
-          WeightRule(0, b.gate),
-          DenseRule(1, (b.gate == DecoderId::kAffineSplit || b.gate == DecoderId::kNvfp4Split ||
-                        b.gate == DecoderId::kNvfp4Atoms)
-                           ? std::span<const Encoding>(kF32OrBf16)
-                           : std::span<const Encoding>(kF32)),
-          DenseRule(2, kI32)};
+      d.rules = {WeightRule(0, b.gate),
+                 DenseRule(1, (b.gate == DecoderId::kAffineSplit ||
+                               b.gate == DecoderId::kNvfp4Split || b.gate == DecoderId::kNvfp4Atoms)
+                                  ? std::span<const Encoding>(kF32OrBf16)
+                                  : std::span<const Encoding>(kF32)),
+                 DenseRule(2, kI32)};
       d.rule_count = 3;
       break;
     case Template::kRows:
@@ -1262,6 +1326,13 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kVectorGluQ8) &&
             id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
+        if (static_cast<Template>(j) == Template::kVectorMulti) {
+          if (id == DecoderId::kAffineSplit) {
+            t.push_back(
+                Declare({.tmpl = Template::kVectorMulti, .gate = id, .up = id, .by_rows = true}));
+          }
+          continue;
+        }
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
         // An affine vector's tensor-core form by rows (DevThresh), and a
         // grouped product's vector form at few tokens (Q35-C9).
@@ -1313,6 +1384,14 @@ Implementation Declaration(const Declared& d) {
       c.op = ir::Primitive(ir::Op::kMatMul);
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVectorQ8;
+      c.priority = 4;
+      break;
+    case Template::kVectorMulti:
+      c.op = operation = ir::Fused(ir::FusedKind::kPreparedProducts);
+      c.row_invariant = false;
+      c.shape.max_rows = 4;
+      c.shape.k_multiple = 512;
+      c.accepts = &AcceptsVectorMulti;
       c.priority = 4;
       break;
     case Template::kVectorI16:
@@ -1551,7 +1630,8 @@ Implementation Declaration(const Declared& d) {
         c.shape.min_rows = 1;
         c.shape.max_rows = 4;
       } else {
-        if (d.bound.gate == DecoderId::kAffineSplit) c.product_arithmetic = &AffineGroupedArithmetic;
+        if (d.bound.gate == DecoderId::kAffineSplit)
+          c.product_arithmetic = &AffineGroupedArithmetic;
         c.shape.min_rows = kGroupedGluMinRows;
       }
       c.device.min_arch = 80;

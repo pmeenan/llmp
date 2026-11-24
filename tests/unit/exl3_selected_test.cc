@@ -917,7 +917,8 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
     const auto x = b.Input(
         ir::Dense(decode_glu ? Encoding::kF32 : Encoding::kF16, ir::ShapeOf({width, rows})));
     if (direct) {
-      const auto output = b.Fused(ir::FusedKind::kPreparedProducts, std::array{wg, wu, x});
+      const auto output =
+          b.Fused(ir::FusedKind::kPreparedProducts, std::array{wg, wu, x}, ir::ProductParams{});
       b.Output(output[0]);
       b.Output(output[1]);
     } else {

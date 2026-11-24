@@ -1036,7 +1036,7 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
   for (const DecoderId id :
        {DecoderId::kAffineSplit, DecoderId::kAffinePermuted, DecoderId::kNvfp4GgmlBlocks,
         DecoderId::kNvfp4Split, DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
-    const bool ggml = id == DecoderId::kNvfp4GgmlBlocks;  // Q35PF: BF16 only, no tensor scale
+    const bool ggml = id == DecoderId::kNvfp4GgmlBlocks;    // Q35PF: BF16 only, no tensor scale
     const bool split_nvfp4 = id == DecoderId::kNvfp4Split;  // BF16 only, supports tensor scale
     // F9b-SPEED: Q1_0 / PQ2_0 have no tensor scale and f16_activations is affine-only (BF16 only).
     const bool iq1 = id == DecoderId::kQ1_0Blocks || id == DecoderId::kPq2_0Blocks;
@@ -1363,10 +1363,10 @@ TEST_F(DecodeGpuTest, AffineFastVectorMatchesF32ReferenceAndIsRowInvariant) {
     constexpr std::uint64_t kNTotal = 149;
     constexpr std::uint64_t kFirstRow = 7;
     constexpr std::uint64_t kOut = 135;
-    const auto wg =
-        Upload(MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
-    const auto wu =
-        Upload(MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+    const auto wg = Upload(
+        MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+    const auto wu = Upload(
+        MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
     const Inputs x_raw = MakeInputs(4, kK, rng_);
     // Round x to BF16 (round-to-nearest-even) so comparing BF16-MMA kAutoRows
     // against kF32 tests kernel arithmetic to tight F32-accumulation tolerance
@@ -2466,7 +2466,8 @@ TEST_F(DecodeGpuTest, AffineGroup32ZeroPointBatchedParityAndRowInvariance) {
                                          nullptr);
       ASSERT_TRUE(ran.has_value()) << ran.error();
       const std::vector<float> got = y.Get<float>();
-      ExpectProduct(got, y_stride, x, *plain, 0, Tolerance(DecoderId::kAffineSplit, false, kK), what);
+      ExpectProduct(got, y_stride, x, *plain, 0, Tolerance(DecoderId::kAffineSplit, false, kK),
+                    what);
       if (path != decode::VectorPath::kAutoRows) {
         const std::uint64_t r = rows - 1;
         Inputs one;
@@ -5634,7 +5635,11 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
     std::vector<std::uint64_t> rows_list;
   };
   const std::vector<ShapeCase> cases = {
-      {.k = 256, .n = kN, .first = kFirst, .outputs = kOutputs, .rows_list = {1, 2, 3, 4, 5, 8, 9, 16}},
+      {.k = 256,
+       .n = kN,
+       .first = kFirst,
+       .outputs = kOutputs,
+       .rows_list = {1, 2, 3, 4, 5, 8, 9, 16}},
       {.k = 1280, .n = kN, .first = kFirst, .outputs = kOutputs, .rows_list = {1, 2, 3, 4, 8, 16}},
       // Exercise outputs in (128, 2048] and > 2048, plus k >= 4096 for the coalesced uint4 smem
       // path + tail chunks in Cols == 1.
@@ -5644,7 +5649,8 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
   };
   for (const DecoderId id : {DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
     for (const auto& sc : cases) {
-      SCOPED_TRACE(std::format("{} K{} N{} out{}", decode::DecoderName(id), sc.k, sc.n, sc.outputs));
+      SCOPED_TRACE(
+          std::format("{} K{} N{} out{}", decode::DecoderName(id), sc.k, sc.n, sc.outputs));
       const auto w = Upload(MakeWeight(id, sc.k, sc.n, 1, rng_));
       const auto up = Upload(MakeWeight(id, sc.k, sc.n, 1, rng_));
       const Inputs x16 = MakeInputs(16, sc.k, rng_);
@@ -5726,9 +5732,9 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
                       (1e-4 * mag_g) + 1e-5);
             const double silu_g = want_g / (1.0 + std::exp(-want_g));
             const double want_glu = silu_g * want_u;
-            const double glu_bound =
-                (2e-4 * (mag_g * std::abs(want_u) + std::abs(silu_g) * mag_u + std::abs(want_glu))) +
-                1e-4;
+            const double glu_bound = (2e-4 * (mag_g * std::abs(want_u) + std::abs(silu_g) * mag_u +
+                                              std::abs(want_glu))) +
+                                     1e-4;
             ASSERT_LE(std::abs(static_cast<double>(gotg[(t * sc.outputs) + j]) - want_glu),
                       glu_bound)
                 << "glu accuracy rows=" << rows << " t=" << t << " j=" << j;
@@ -5849,14 +5855,13 @@ TEST_F(DecodeGpuTest, AffineGroupedVectorHalfWarpOddOutputs) {
               want_u += static_cast<double>(ur[i]) * xr[i];
               mag_u += std::abs(static_cast<double>(ur[i]) * xr[i]);
             }
-            ASSERT_LE(std::abs(static_cast<double>(got_plain[idx]) - want_g),
-                      (1e-5 * mag_g) + 1e-5)
+            ASSERT_LE(std::abs(static_cast<double>(got_plain[idx]) - want_g), (1e-5 * mag_g) + 1e-5)
                 << "plain outputs=" << outputs << " tokens=" << tokens << " j=" << j;
             const double silu_g = want_g / (1.0 + std::exp(-want_g));
             const double want_glu = silu_g * want_u;
-            const double glu_bound =
-                (1e-4 * (mag_g * std::abs(want_u) + std::abs(silu_g) * mag_u + std::abs(want_glu))) +
-                1e-5;
+            const double glu_bound = (1e-4 * (mag_g * std::abs(want_u) + std::abs(silu_g) * mag_u +
+                                              std::abs(want_glu))) +
+                                     1e-5;
             ASSERT_LE(std::abs(static_cast<double>(got_glu[idx]) - want_glu), glu_bound)
                 << "glu outputs=" << outputs << " tokens=" << tokens << " j=" << j;
           }
@@ -5864,6 +5869,74 @@ TEST_F(DecodeGpuTest, AffineGroupedVectorHalfWarpOddOutputs) {
       }
     }
   }
+}
+
+TEST_F(DecodeGpuTest, AffineVectorMultiMatchesSeparate) {
+  constexpr std::uint64_t kK = 1024;
+  const std::uint64_t scratch_bytes =
+      std::max<std::uint64_t>(decode::AffinePreparedBytes(kK, 4, 1), 4096);
+  const Buffer scratch(scratch_bytes);
+  const auto run_case = [&](std::uint32_t num_projs, std::array<std::uint64_t, 3> full_ns,
+                            std::array<std::uint64_t, 3> firsts, std::array<std::uint64_t, 3> outs,
+                            bool bias_mode, std::initializer_list<std::uint64_t> row_counts) {
+    std::array<std::unique_ptr<DeviceWeight>, 3> ws;
+    for (std::uint32_t i = 0; i < num_projs; ++i)
+      ws[i] = Upload(MakeWeight(DecoderId::kAffineSplit, kK, full_ns[i], 1, rng_, true, 2, 128, 128,
+                                !bias_mode, 128));
+    for (const std::uint64_t rows : row_counts) {
+      const Inputs x = MakeInputs(rows, kK, rng_);
+      std::array<std::unique_ptr<Buffer>, 3> y_sep;
+      std::array<std::unique_ptr<Buffer>, 3> y_multi;
+      decode::MultiProduct mp;
+      mp.num_projs = num_projs;
+      mp.x = x.device->as<float>();
+      mp.rows = rows;
+      mp.x_stride = x.stride;
+      mp.scratch = scratch.as<void>();
+      mp.scratch_bytes = scratch_bytes;
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        y_sep[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+        y_multi[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+        decode::Product sp{};
+        sp.weight = ws[i]->weight();
+        sp.first = firsts[i];
+        sp.outputs = outs[i];
+        sp.x = x.device->as<float>();
+        sp.rows = rows;
+        sp.x_stride = x.stride;
+        sp.y = y_sep[i]->as<float>();
+        sp.y_stride = outs[i];
+        sp.scratch = scratch.as<void>();
+        sp.scratch_bytes = scratch_bytes;
+        sp.vector_path = decode::VectorPath::kAutoRows;
+        auto s = decode::RunVector(sp, nullptr);
+        ASSERT_TRUE(s.has_value()) << s.error();
+        mp.weights[i] = ws[i]->weight();
+        mp.first[i] = firsts[i];
+        mp.outputs[i] = outs[i];
+        mp.y[i] = y_multi[i]->as<float>();
+        mp.y_stride[i] = outs[i];
+      }
+      auto ms = decode::RunVectorMulti(mp, nullptr);
+      ASSERT_TRUE(ms.has_value()) << ms.error();
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        const auto a = y_sep[i]->Get<float>();
+        const auto b = y_multi[i]->Get<float>();
+        double max_diff = 0.0;
+        double max_mag = 1.0;
+        for (std::size_t j = 0; j < a.size(); ++j) {
+          max_diff = std::max(max_diff, std::abs(static_cast<double>(a[j]) - b[j]));
+          max_mag = std::max(max_mag, std::abs(static_cast<double>(a[j])));
+        }
+        ASSERT_LE(max_diff, 1e-3 * max_mag + 1e-4)
+            << "projs=" << num_projs << " bias=" << bias_mode << " proj=" << i << " rows=" << rows;
+      }
+    }
+  };
+  // 3 projections (Q/K/V), aligned & unaligned N tail (135), non-zero first, rows 1..4, zero-point.
+  run_case(3, {1024, 256, 256}, {0, 64, 0}, {1024, 135, 256}, false, {1, 2, 3, 4});
+  // 2 projections (GDN QKV/Z), unaligned N tail (135), non-zero first, rows 3, bias-mode (kOffset).
+  run_case(2, {512, 256, 0}, {32, 64, 0}, {384, 135, 0}, true, {1, 3, 4});
 }
 
 }  // namespace

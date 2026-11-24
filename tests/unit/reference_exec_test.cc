@@ -2567,7 +2567,8 @@ TEST(ReferenceDecompositionTest, FusedKindsRunAsThePrimitivesTheyName) {
   const TensorId bias = in({5, 3});
   pair(b.Fused(ir::FusedKind::kMatMulAdd, std::array{wg, x, bias})[0],
        b.Add(b.MatMul(wg, x), bias));
-  const ir::Outputs prods = b.Fused(ir::FusedKind::kPreparedProducts, std::array{wg, wu, x});
+  const ir::Outputs prods =
+      b.Fused(ir::FusedKind::kPreparedProducts, std::array{wg, wu, x}, ir::ProductParams{});
   pair(prods[0], b.MatMul(wg, x));
   pair(prods[1], b.MatMul(wu, x));
   const TensorId z = in({8, 3});

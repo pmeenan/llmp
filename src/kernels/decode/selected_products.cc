@@ -99,6 +99,14 @@ struct GluGeometry : ActivationGeometry {
   ir::GluParams glu{};
   bool bf16_input_truncation = false;
 };
+struct MultiGeometry : ActivationGeometry {
+  Template tmpl = Template::kVectorMulti;
+  std::uint32_t num_projs = 0;
+  std::array<WeightGeometry, kMaxMultiVectorProjs> weights;
+  std::array<std::uint64_t, kMaxMultiVectorProjs> proj_outputs{};
+  std::array<ExtraActivation, kMaxMultiVectorProjs - 1> extra_y{};
+  bool bf16_input_truncation = false;
+};
 bool InputRows(const ir::TensorDesc& desc) {
   return ProductRowsExtent(desc.shape().ne, desc.nb).has_value();
 }
@@ -175,7 +183,7 @@ std::expected<void, Failure> Disjoint(std::span<const TensorRef> all) {
   return {};
 }
 
-using ProductGeometry = std::variant<SingleGeometry, GluGeometry>;
+using ProductGeometry = std::variant<SingleGeometry, GluGeometry, MultiGeometry>;
 
 std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node& node,
                                                    std::span<const SelectedOperand> inputs,
@@ -245,10 +253,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     if (g.rows < 1 || g.rows > kMaxMatrixRows) return Reject("matrix product rows out of range");
   }
 
-  const bool bf16_y_cutlass =
-      (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
-       tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
-      y.desc.format.encoding == format::Encoding::kBF16;
+  const bool bf16_y_cutlass = (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
+                               tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
+                              y.desc.format.encoding == format::Encoding::kBF16;
   const bool bf16_y_dequant =
       tmpl == Template::kDequantGemm && y.desc.format.encoding == format::Encoding::kBF16 &&
       DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
@@ -280,11 +287,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     if (arithmetic != ir::ProductArithmetic::kImplementation &&
         arithmetic != ir::ProductArithmetic::kBf16F32)
       return Reject("dequant GEMM supports only implementation or BF16-F32 arithmetic");
-  } else if (tmpl == Template::kVector &&
-             DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
+  } else if (tmpl == Template::kVector && DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
              !g.weight.format.params.f16_activations && !g.weight.format.params.zero_point &&
-             g.weight.format.params.bits == 4 &&
-             arithmetic == ir::ProductArithmetic::kBf16F32) {
+             g.weight.format.params.bits == 4 && arithmetic == ir::ProductArithmetic::kBf16F32) {
     g.bf16_input_truncation = true;
   } else if (arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("ordinary decode product does not implement explicit I16 arithmetic");
@@ -419,10 +424,10 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
 
   if (g.glu.arithmetic == ir::ProductArithmetic::kBf16F32) {
     if (tmpl != Template::kVectorGlu || DecoderOf(g.gate.format) != DecoderId::kAffineSplit ||
-        DecoderOf(g.up.format) != DecoderId::kAffineSplit ||
-        g.gate.format.params.f16_activations || g.up.format.params.f16_activations ||
-        g.gate.format.params.zero_point || g.up.format.params.zero_point ||
-        g.gate.format.params.bits != 4 || g.up.format.params.bits != 4)
+        DecoderOf(g.up.format) != DecoderId::kAffineSplit || g.gate.format.params.f16_activations ||
+        g.up.format.params.f16_activations || g.gate.format.params.zero_point ||
+        g.up.format.params.zero_point || g.gate.format.params.bits != 4 ||
+        g.up.format.params.bits != 4)
       return Reject("vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine weights");
     g.bf16_input_truncation = true;
   } else if (g.glu.arithmetic != ir::ProductArithmetic::kImplementation) {
@@ -446,8 +451,7 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
   g.batches3 = x.desc.ne(3);
 
   const std::uint64_t max_rows = dense_glu ? kMaxMatrixRows : kMaxVectorRows;
-  if (g.rows < 1 || g.rows > max_rows)
-    return Reject("selected vector_glu rows out of range");
+  if (g.rows < 1 || g.rows > max_rows) return Reject("selected vector_glu rows out of range");
 
   if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
       y.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(y.desc) ||
@@ -472,6 +476,88 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
     return Reject("selected GLU activation dimensions or strides differ");
   if (x.desc.ne(2) % g.gate.format.shape.ne[2] || x.desc.ne(3) % g.gate.format.shape.ne[3])
     return Reject("selected GLU weight batches do not broadcast to input");
+  return g;
+}
+
+std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
+                                                 std::span<const SelectedOperand> inputs,
+                                                 std::span<const SelectedOperand> outputs) {
+  if (node.key != ir::Fused(ir::FusedKind::kPreparedProducts) || inputs.size() < 3 ||
+      inputs.size() > kMaxMultiVectorProjs + 1 || outputs.size() + 1 != inputs.size())
+    return Reject("selected vector_multi requires 2-3 weights plus shared input x");
+  const auto num_projs = static_cast<std::uint32_t>(outputs.size());
+  const auto& x = inputs[num_projs];
+  MultiGeometry g;
+  g.num_projs = num_projs;
+  ir::ProductParams product_params{};
+  if (node.params.size() >= sizeof(ir::ProductParams)) {
+    product_params = node.Params<ir::ProductParams>();
+    if (product_params.hint != ir::ProductHint::kNone)
+      return Reject("selected vector_multi requires ProductHint::kNone");
+    if (product_params.arithmetic == ir::ProductArithmetic::kBf16F32) {
+      g.bf16_input_truncation = true;
+    } else if (product_params.arithmetic != ir::ProductArithmetic::kImplementation) {
+      return Reject("selected vector_multi unsupported product arithmetic");
+    }
+  }
+  for (std::uint32_t i = 0; i < num_projs; ++i) {
+    if (auto ok = CheckWeight(inputs[i], g.weights[i]); !ok) return std::unexpected(ok.error());
+    if (DecoderOf(g.weights[i].format) != DecoderId::kAffineSplit)
+      return Reject("selected vector_multi requires split affine weights");
+    const auto& wp = g.weights[i].format.params;
+    if (wp.bits != 4 || wp.group < 128 || (wp.group % 128) != 0)
+      return Reject("selected vector_multi requires 4-bit affine weights with group >= 128");
+    if (g.weights[i].format.shape.ne[2] != 1 || g.weights[i].format.shape.ne[3] != 1)
+      return Reject("selected vector_multi requires 2D weights");
+    g.proj_outputs[i] = g.weights[i].format.shape.ne[1];
+    if (i == 0) {
+      g.k = g.weights[0].format.shape.ne[0];
+      if (g.k == 0 || (g.k % 512U) != 0U || (g.k % wp.group) != 0U)
+        return Reject("selected vector_multi requires K divisible by 512 and group");
+      if (g.bf16_input_truncation && (wp.f16_activations || wp.zero_point))
+        return Reject("selected vector_multi kBf16F32 requires BF16 bias-mode affine weights");
+    } else {
+      const auto& w0p = g.weights[0].format.params;
+      if (g.weights[i].format.shape.ne[0] != g.k)
+        return Reject("selected vector_multi weights must share K");
+      if (wp.group != w0p.group || wp.zero_point != w0p.zero_point ||
+          wp.f16_activations != w0p.f16_activations || wp.scale != w0p.scale)
+        return Reject("selected vector_multi weights must share affine parameters");
+    }
+  }
+  g.outputs = g.proj_outputs[0];
+  if (x.desc.format.encoding != format::Encoding::kF32 ||
+      x.desc.format.layout != format::Layout::kDense || !InputRows(x.desc) || !x.parts.empty() ||
+      x.desc.ne(0) != g.k || x.desc.ne(2) != 1 || x.desc.ne(3) != 1)
+    return Reject("selected vector_multi input x must be 2D F32 matching K");
+  g.rows = x.desc.ne(1);
+  if (g.rows < 1 || g.rows > 4) return Reject("selected vector_multi rows out of range");
+  g.x = x.tensor;
+  g.y = outputs[0].tensor;
+  if (!g.x || !g.y) return Reject("selected vector_multi activation physical geometry differs");
+  const auto xf = g.x.facts(), y0f = g.y.facts();
+  if (xf.type != StorageType::kF32 || y0f.type != StorageType::kF32 || !y0f.contiguous ||
+      !Matches(x.desc, xf) || !Matches(outputs[0].desc, y0f) ||
+      outputs[0].desc.shape().ne != ir::ShapeOf({g.proj_outputs[0], g.rows, 1, 1}).ne)
+    return Reject("selected vector_multi activation geometry mismatch");
+  Remember(g, xf, y0f);
+  for (std::uint32_t i = 1; i < num_projs; ++i) {
+    const auto& yo = outputs[i];
+    if (yo.desc.format.encoding != format::Encoding::kF32 ||
+        yo.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(yo.desc) ||
+        !yo.parts.empty() || !yo.tensor ||
+        yo.desc.shape().ne != ir::ShapeOf({g.proj_outputs[i], g.rows, 1, 1}).ne)
+      return Reject("selected vector_multi output y geometry mismatch");
+    const auto yf = yo.tensor.facts();
+    if (yf.type != StorageType::kF32 || !yf.contiguous || !Matches(yo.desc, yf))
+      return Reject("selected vector_multi output y physical geometry mismatch");
+    auto& e = g.extra_y[i - 1];
+    e.ref = yo.tensor;
+    e.type = StorageType::kF32;
+    e.ne = yf.ne;
+    e.nb = yf.nb;
+    e.bytes = g.proj_outputs[i] * g.rows * sizeof(float);
+  }
   return g;
 }
 
@@ -629,6 +715,42 @@ class BoundCall final : public BoundSelectedCall {
           }
         }
       }
+    } else if (std::holds_alternative<MultiGeometry>(geometry_)) {
+      const auto& g = std::get<MultiGeometry>(geometry_);
+      std::array<std::array<DevicePart, format::PartList::kMax>, kMaxMultiVectorProjs> all_parts{};
+      MultiProduct p;
+      p.num_projs = g.num_projs;
+      p.x = static_cast<const float*>(x_data);
+      p.rows = g.rows;
+      p.x_stride = g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float);
+      p.scratch = reinterpret_cast<void*>(workspace_.base);
+      p.scratch_bytes = workspace_.bytes;
+      p.bf16_input_truncation = g.bf16_input_truncation;
+      for (std::uint32_t i = 0; i < g.num_projs; ++i) {
+        const auto parts = BindWeightParts(g.weights[i]);
+        if (!parts) return std::unexpected(parts.error());
+        all_parts[i] = *parts;
+        const auto range = g.weights[i].Range(0);
+        p.weights[i] = {g.weights[i].stored_format,
+                        std::span(all_parts[i]).first(g.weights[i].count), range.matrix};
+        p.first[i] = range.first;
+        p.outputs[i] = range.rows;
+        p.y_stride[i] = g.proj_outputs[i];
+        if (i == 0) {
+          p.y[0] = static_cast<float*>(y_data);
+        } else {
+          const auto& e = g.extra_y[i - 1];
+          const auto f = e.ref.facts();
+          if (!f.current || !f.extent || f.type != e.type || f.ne != e.ne || f.nb != e.nb ||
+              f.bytes < e.bytes || *f.extent < e.bytes || AddressOf(f) % 4 != 0)
+            return Reject("selected vector_multi output geometry changed");
+          p.y[i] = static_cast<float*>(f.data);
+        }
+      }
+      if (auto status = RunVectorMulti(p, stream.handle); !status) {
+        runtime_.failed = true;
+        return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = status.error()});
+      }
     } else {
       const auto& g = std::get<GluGeometry>(geometry_);
       const auto gate_parts = BindWeightParts(g.gate);
@@ -642,8 +764,8 @@ class BoundCall final : public BoundSelectedCall {
           const auto up_range = g.up.Range(MatrixAt(g.up, b2, b3, g.batches2, g.batches3));
           const bool bf16_x = g.x_type == StorageType::kBF16;
           const bool bf16_y = g.y_type == StorageType::kBF16;
-          const std::byte* x_ptr = static_cast<const std::byte*>(x_data) + b2 * g.x_nb[2] +
-                                   b3 * g.x_nb[3];
+          const std::byte* x_ptr =
+              static_cast<const std::byte*>(x_data) + b2 * g.x_nb[2] + b3 * g.x_nb[3];
           GluProduct p{
               .gate = {g.gate.stored_format, std::span(*gate_parts).first(g.gate.count),
                        gate_range.matrix},
@@ -666,11 +788,11 @@ class BoundCall final : public BoundSelectedCall {
               .vector_path = vector_path_,
               .bf16_input_truncation = g.bf16_input_truncation,
           };
-          auto status =
-              w4a8_ ? RunNvfp4W4A8Glu(p, *w4a8_, p.scratch, p.scratch_bytes, stream.handle)
-              : g.tmpl == Template::kDequantGemmGlu ? RunDequantGemmGlu(p, stream.handle)
-              : g.tmpl == Template::kVectorGluQ8    ? RunVectorGluQ8(p, stream.handle)
-                                                    : RunVectorGlu(p, stream.handle);
+          auto status = w4a8_
+                            ? RunNvfp4W4A8Glu(p, *w4a8_, p.scratch, p.scratch_bytes, stream.handle)
+                        : g.tmpl == Template::kDequantGemmGlu ? RunDequantGemmGlu(p, stream.handle)
+                        : g.tmpl == Template::kVectorGluQ8    ? RunVectorGluQ8(p, stream.handle)
+                                                              : RunVectorGlu(p, stream.handle);
           if (!status) {
             runtime_.failed = true;
             return std::unexpected(
@@ -735,6 +857,8 @@ class Call final : public SelectedCall {
       return AffineVectorScratch(g->weight.format, g->k, g->rows, false);
     if (const auto* g = std::get_if<GluGeometry>(&geometry_); g && g->tmpl == Template::kVectorGlu)
       return AffineVectorScratch(g->gate.format, g->k, g->rows, true);
+    if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
+      return AffineVectorScratch(g->weights[0].format, g->k, g->rows, false);
     // Act-order weights' other templates (D-133): the gathered input.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && DecoderOf(g->weight.format) == DecoderId::kAffinePermuted)
@@ -749,6 +873,8 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
       return g->tmpl == Template::kVector &&
              AffineVectorScratch(g->weight.format, g->k, g->rows, false) != 0;
+    if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
+      return AffineVectorScratch(g->weights[0].format, g->k, g->rows, false) != 0;
     const auto& g = std::get<GluGeometry>(geometry_);
     return g.tmpl == Template::kVectorGlu &&
            AffineVectorScratch(g.gate.format, g.k, g.rows, true) != 0;
@@ -756,6 +882,7 @@ class Call final : public SelectedCall {
   bool permuted() const {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
       return DecoderOf(g->weight.format) == DecoderId::kAffinePermuted;
+    if (std::holds_alternative<MultiGeometry>(geometry_)) return false;
     const auto& g = std::get<GluGeometry>(geometry_);
     return DecoderOf(g.gate.format) == DecoderId::kAffinePermuted;
   }
@@ -776,6 +903,7 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return 2;
+    if (std::holds_alternative<MultiGeometry>(geometry_)) return 2;
     // The input's conversion (skipped for BF16 input), then a decode and a GEMM per slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm) {
@@ -852,16 +980,15 @@ class Call final : public SelectedCall {
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
-            return Reject(w4a8_ ? "NVFP4 integer product workspace overlaps operands"
-                          : g.tmpl == Template::kVectorQ8
-                              ? "Q8 vector product workspace overlaps operands"
-                          : g.tmpl == Template::kDequantGemm
-                              ? "affine prefill GEMM workspace overlaps operands"
-                          : GemmTemplate(g.tmpl)
-                              ? "FP8/FP4 prefill GEMM workspace overlaps operands"
-                          : permuted()      ? "act-order product workspace overlaps operands"
-                          : affine_vector() ? "affine decode product workspace overlaps operands"
-                                            : "I16 product workspace overlaps operands");
+            return Reject(
+                w4a8_ ? "NVFP4 integer product workspace overlaps operands"
+                : g.tmpl == Template::kVectorQ8 ? "Q8 vector product workspace overlaps operands"
+                : g.tmpl == Template::kDequantGemm
+                    ? "affine prefill GEMM workspace overlaps operands"
+                : GemmTemplate(g.tmpl) ? "FP8/FP4 prefill GEMM workspace overlaps operands"
+                : permuted()           ? "act-order product workspace overlaps operands"
+                : affine_vector()      ? "affine decode product workspace overlaps operands"
+                                       : "I16 product workspace overlaps operands");
         }
       }
       if (GemmTemplate(g.tmpl)) {
@@ -878,6 +1005,57 @@ class Call final : public SelectedCall {
         return Reject("NVFP4 integer product weight geometry unsupported");
       if (g.tmpl == Template::kDequantGemm && static_cast<Runtime&>(launch).blas == nullptr)
         return Reject("the affine prefill GEMM needs the step program's cuBLAS handle");
+    } else if (std::holds_alternative<MultiGeometry>(geometry_)) {
+      const auto& g = std::get<MultiGeometry>(geometry_);
+      if (bound->tmpl != Template::kVectorMulti)
+        return Reject("selected vector_multi implementation template mismatch");
+      std::array<TensorRef,
+                 (kMaxMultiVectorProjs * format::PartList::kMax) + 1 + kMaxMultiVectorProjs>
+          all{};
+      std::size_t in_count = 0;
+      for (std::uint32_t i = 0; i < g.num_projs; ++i) {
+        auto parts = BindWeightParts(g.weights[i]);
+        if (!parts) return std::unexpected(parts.error());
+        for (std::size_t j = 0; j < g.weights[i].count; ++j)
+          all[in_count++] = g.weights[i].parts[j];
+      }
+      all[in_count++] = g.x;
+      if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
+        return Reject("selected vector_multi input or output is misaligned");
+      std::array<TensorRef, kMaxMultiVectorProjs> ys{};
+      ys[0] = g.y;
+      for (std::uint32_t i = 1; i < g.num_projs; ++i) {
+        ys[i] = g.extra_y[i - 1].ref;
+        if (AddressOf(ys[i].facts()) % 4 != 0)
+          return Reject("selected vector_multi output is misaligned");
+      }
+      for (std::uint32_t i = 0; i < g.num_projs; ++i) {
+        all[in_count] = ys[i];
+        if (auto disjoint = Disjoint(std::span(all).first(in_count + 1)); !disjoint)
+          return std::unexpected(disjoint.error());
+      }
+      for (std::uint32_t i = 0; i < g.num_projs; ++i) {
+        const auto fi = ys[i].facts();
+        for (std::uint32_t j = 0; j < i; ++j) {
+          const auto fj = ys[j].facts();
+          if (AddressOf(fi) < AddressOf(fj) + fj.bytes && AddressOf(fj) < AddressOf(fi) + fi.bytes)
+            return Reject("selected vector_multi outputs overlap");
+        }
+      }
+      const auto bytes = scratch_bytes();
+      if (workspace.base == 0 || workspace.base % 16U != 0 || workspace.bytes < bytes ||
+          bytes > UINT64_MAX - workspace.base)
+        return Reject("affine vector_multi workspace is absent, misaligned, short or overflows");
+      for (std::size_t i = 0; i < in_count; ++i) {
+        const auto f = all[i].facts();
+        if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
+          return Reject("affine vector_multi workspace overlaps inputs");
+      }
+      for (std::uint32_t i = 0; i < g.num_projs; ++i) {
+        const auto f = ys[i].facts();
+        if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
+          return Reject("affine vector_multi workspace overlaps outputs");
+      }
     } else {
       const auto& g = std::get<GluGeometry>(geometry_);
       if (bound->tmpl != g.tmpl || DecoderOf(g.gate.format) != bound->gate ||
@@ -999,6 +1177,10 @@ class Source final : public SelectedSource {
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
+    } else if (bound->tmpl == Template::kVectorMulti) {
+      auto geom = ShapeMulti(node, inputs, outputs);
+      if (!geom) return std::unexpected(geom.error());
+      return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
     } else if (bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
                bound->tmpl == Template::kDequantGemmGlu) {
       auto geom = ShapeGlu(bound->tmpl, node, inputs, outputs);
@@ -1043,9 +1225,9 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
         (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
          bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kVectorI16 ||
          bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
-         bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma ||
-         bound->tmpl == Template::kDequantGemm || bound->tmpl == Template::kDequantGemmGlu ||
-         GemmTemplate(bound->tmpl)) &&
+         bound->tmpl == Template::kVectorMulti || bound->tmpl == Template::kMatrix ||
+         bound->tmpl == Template::kMatrixFma || bound->tmpl == Template::kDequantGemm ||
+         bound->tmpl == Template::kDequantGemmGlu || GemmTemplate(bound->tmpl)) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);
     }

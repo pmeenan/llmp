@@ -305,10 +305,11 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
   // FP4 input); + 4 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
   // prepared; nv4bias: the GLU form); + 1 the affine split fused prefill
-  // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED).
-  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 +
-                                        4 + 4 + 8 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) +
-                                        (de::fp4::Available() ? 4 : 0));
+  // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED); + 1 the affine split merged
+  // sibling projections (kVectorMulti).
+  ASSERT_EQ(implementations.size(),
+            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 1 + 1 -
+                no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"), de::fp4::Available());
@@ -343,8 +344,8 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // affine.split's six templates (with the prefill GEMM, F11-2a, and fused
   // prefill SwiGLU, F12-MLX-SPEED) and its mixed GLU, and
   // affine.permuted_split's five (D-133), and each one's vector and vector_glu tiles by rows
-  // (DevThresh).
-  EXPECT_EQ((*affine_source)->Implementations().size(), 16U);
+  // (DevThresh), plus affine.split's merged sibling projections (kVectorMulti).
+  EXPECT_EQ((*affine_source)->Implementations().size(), 17U);
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.permuted_split"));
@@ -577,14 +578,14 @@ TEST(DecodeSelectedProducts, AffineDequantGemmSharesBf16InputAcrossSiblingProduc
   // Lone affine product converts in its own scratch (no bf16_inputs rewrite).
   const auto lone = run_plan(de::kDequantGemmMinRows, 1, false);
   ASSERT_TRUE(lone) << lone.error().detail;
-  EXPECT_FALSE(std::ranges::any_of(lone->applied,
-                                   [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+  EXPECT_FALSE(
+      std::ranges::any_of(lone->applied, [](const auto& a) { return a.pattern == "bf16_inputs"; }));
 
   // F16-activation affine weights never take bf16_inputs.
   const auto f16 = run_plan(de::kDequantGemmMinRows, 2, true);
   ASSERT_TRUE(f16) << f16.error().detail;
-  EXPECT_FALSE(std::ranges::any_of(f16->applied,
-                                   [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+  EXPECT_FALSE(
+      std::ranges::any_of(f16->applied, [](const auto& a) { return a.pattern == "bf16_inputs"; }));
 
   // Below kDequantGemmMinRows, tiles are incumbent so bf16_inputs does not fire.
   const auto small = run_plan(64, 2, false);
@@ -664,10 +665,9 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
             layout == fmt::Layout::kScaleAtoms && de::fp4::Available()
                 ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
                 : gemm;
-        const std::string expect_declared =
-            rows >= llmp::kernels::Nvfp4GemmMinRows(n, layout, 5120)
-                ? declared_gemm
-                : (rows <= band ? vector : tiles);
+        const std::string expect_declared = rows >= llmp::kernels::Nvfp4GemmMinRows(n, layout, 5120)
+                                                ? declared_gemm
+                                                : (rows <= band ? vector : tiles);
         EXPECT_EQ(declared.name, expect_declared) << declared.refusal;
         // A D-092 verify of a declared weight keeps the vector kernels (the
         // GEMM is not row-invariant): each row the one-row step's kernel.

@@ -1672,8 +1672,7 @@ std::optional<Match> GeluTanhApproxMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   const auto& in = c.tensor(n.src[0]);
   const auto& out = c.tensor(n.out[0]);
-  if (in.format.encoding != format::Encoding::kF32 ||
-      out.format.encoding != format::Encoding::kF32)
+  if (in.format.encoding != format::Encoding::kF32 || out.format.encoding != format::Encoding::kF32)
     return std::nullopt;
   return Match{.nodes = {anchor}};
 }
@@ -1732,7 +1731,8 @@ std::optional<TensorId> UnwrapFromChannelRows(const MatchContext& c, TensorId sp
   const NodeId r0_id = c.graph().producer(y);
   if (c.node(r0_id).key == Prim(Op::kReshape) && c.node(r0_id).nsrc == 1) {
     const TensorId base = c.node(r0_id).src[0];
-    if (ir::IsContiguous(c.tensor(base)) && c.tensor(base).format.encoding == format::Encoding::kF32 &&
+    if (ir::IsContiguous(c.tensor(base)) &&
+        c.tensor(base).format.encoding == format::Encoding::kF32 &&
         c.tensor(base).ne(0) * c.tensor(base).ne(1) * c.tensor(base).ne(2) * c.tensor(base).ne(3) ==
             channels * pixels)
       y = base;
@@ -1747,7 +1747,8 @@ std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) 
   const auto& qd = c.tensor(a.src[0]);
   const auto& kd = c.tensor(a.src[1]);
   const auto& vd = c.tensor(a.src[2]);
-  if (qd.format.encoding != format::Encoding::kF32 || kd.format.encoding != format::Encoding::kF32 ||
+  if (qd.format.encoding != format::Encoding::kF32 ||
+      kd.format.encoding != format::Encoding::kF32 ||
       vd.format.encoding != format::Encoding::kF32 || qd.ne(3) != 1 || kd.ne(3) != 1 ||
       vd.ne(3) != 1)
     return std::nullopt;
@@ -1777,8 +1778,8 @@ std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) 
     const auto& vd_t = c.tensor(vw.out[0]);
     if (vd_t.shape() != ir::ShapeOf({pixels, dim, h, 1}) ||
         vd_t.view_offset != c.tensor(vw.src[0]).view_offset + expected_off ||
-        vd_t.nb != std::array<std::uint64_t, 4>{4, pixels * 4, pixels * dim * 4,
-                                                pixels * total_ch * 4})
+        vd_t.nb !=
+            std::array<std::uint64_t, 4>{4, pixels * 4, pixels * dim * 4, pixels * total_ch * 4})
       return std::nullopt;
     return vw.src[0];
   };
@@ -1897,9 +1898,7 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
   const auto& p1 = c.node(p1_id);
   if (p1.key != Prim(Op::kPermute) || c.taken(p1_id) || p1.nsrc != 1) return std::nullopt;
 
-  const auto elems = [](const format::Shape& s) {
-    return s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3];
-  };
+  const auto elems = [](const format::Shape& s) { return s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3]; };
   const auto axes1 = p1.Params<ir::PermuteParams>().axes;
   TensorId y{};
   if (axes1 == std::array<std::uint8_t, 4>{2, 0, 1, 3}) {
@@ -2120,6 +2119,84 @@ void SharedRowsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   c.Set(product.out[0], c.builder().FusedBytes(K.prepared, source, product.params, {})[0]);
 }
 
+// Two or three 4-bit split affine sibling decode projections sharing one F32
+// input (e.g. Q/K/V or GDN QKV/Z) merged into one FusedKind::kPreparedProducts
+// launch (shares input preparation and eliminates per-projection wave tails).
+std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId anchor) {
+  const auto& first = c.node(anchor);
+  if (first.key != Prim(Op::kMatMul) || c.taken(anchor) || c.view().row_invariant())
+    return std::nullopt;
+  const auto p0 = first.Params<ir::ProductParams>();
+  if (p0.hint != ir::ProductHint::kNone ||
+      (p0.arithmetic != ir::ProductArithmetic::kImplementation &&
+       p0.arithmetic != ir::ProductArithmetic::kBf16F32))
+    return std::nullopt;
+  const auto x = first.src[1];
+  const auto& xd = c.tensor(x);
+  if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
+      xd.ne(0) == 0 || (xd.ne(0) % 512U) != 0U || xd.ne(1) < 1 || xd.ne(1) > 4 || xd.ne(2) != 1 ||
+      xd.ne(3) != 1)
+    return std::nullopt;
+  const auto& w0 = c.tensor(first.src[0]);
+  if (w0.format.encoding != format::Encoding::kAffine ||
+      w0.format.layout != format::Layout::kSplit || w0.format.params.bits != 4 ||
+      w0.format.params.group < 128 || (w0.format.params.group % 128) != 0 || w0.ne(2) != 1 ||
+      w0.ne(3) != 1 || c.tensor(first.out[0]).format.encoding != format::Encoding::kF32)
+    return std::nullopt;
+  Match match;
+  match.nodes.push_back(anchor);
+  match.sources.push_back(first.src[0]);
+  match.params = ir::ToBytes(p0);
+  std::vector<TensorId> outs{first.out[0]};
+  for (const auto reader : c.readers(x)) {
+    if (reader <= anchor || std::ranges::contains(match.nodes, reader)) continue;
+    if (match.nodes.size() >= 3) break;
+    const auto& prod = c.node(reader);
+    if (c.taken(reader) || prod.key != Prim(Op::kMatMul) || prod.src[1] != x ||
+        c.tensor(prod.out[0]).format.encoding != format::Encoding::kF32)
+      continue;
+    const auto pi = prod.Params<ir::ProductParams>();
+    if (pi.hint != p0.hint || pi.arithmetic != p0.arithmetic || pi.accumulate != p0.accumulate)
+      continue;
+    const auto& wi = c.tensor(prod.src[0]);
+    if (wi.format.encoding != format::Encoding::kAffine ||
+        wi.format.layout != format::Layout::kSplit || wi.format.params.bits != 4 ||
+        wi.format.params.group != w0.format.params.group ||
+        wi.format.params.zero_point != w0.format.params.zero_point ||
+        wi.format.params.f16_activations != w0.format.params.f16_activations ||
+        wi.format.params.scale != w0.format.params.scale || wi.ne(0) != w0.ne(0) || wi.ne(2) != 1 ||
+        wi.ne(3) != 1)
+      continue;
+    bool unwritten = true;
+    for (std::uint32_t i = anchor.v + 1; i < reader.v; ++i)
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}),
+                       [&](TensorId root) { unwritten = unwritten && root != c.graph().root(x); });
+    if (!unwritten) continue;
+    match.nodes.push_back(reader);
+    match.sources.push_back(prod.src[0]);
+    outs.push_back(prod.out[0]);
+  }
+  if (match.nodes.size() < 2) return std::nullopt;
+  match.sources.push_back(x);
+  if (!KeepsOrder(c, match) ||
+      !Implemented(c, ir::Fused(FusedKind::kPreparedProducts), match.sources, outs, match.params))
+    return std::nullopt;
+  return match;
+}
+void AffineSiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  if (index + 1 != m.nodes.size()) return;
+  ContextOf(c, c.original().node(m.nodes.back()));
+  std::array<TensorId, ir::kMaxSources> sources{};
+  for (std::size_t i = 0; i < m.sources.size(); ++i) sources[i] = c.Map(m.sources[i]);
+  std::array<format::Encoding, 3> encodings{format::Encoding::kF32, format::Encoding::kF32,
+                                            format::Encoding::kF32};
+  const auto outputs = c.builder().FusedBytes(FusedKind::kPreparedProducts,
+                                              std::span(sources).first(m.sources.size()), m.params,
+                                              std::span(encodings).first(m.nodes.size()));
+  for (std::size_t i = 0; i < m.nodes.size(); ++i)
+    c.Set(c.original().node(m.nodes[i]).out[0], outputs[i]);
+}
+
 // rms_norm_prepare_fp8 / rms_norm_prepare_fp4 (round 3): fuse
 // fused.rms_norm_mul(x, w) + fused.prepare_fp{8,4}_rows(y) into one launch.
 // When y has no reader besides prepare and prepared products (and is not a
@@ -2286,8 +2363,8 @@ struct GluBf16OutDetail final : MatchDetail {
 
 std::optional<Match> GluBf16OutMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& glu = c.node(anchor);
-  const bool fused_glu = glu.key == ir::Fused(FusedKind::kMatMulGlu) && glu.nsrc == 3 &&
-                         glu.src[2].valid();
+  const bool fused_glu =
+      glu.key == ir::Fused(FusedKind::kMatMulGlu) && glu.nsrc == 3 && glu.src[2].valid();
   if ((glu.key != Prim(Op::kGlu) && !fused_glu) || c.taken(anchor) ||
       (!fused_glu && (glu.nsrc != 2 || !glu.src[1].valid())) || c.external(glu.out[0]))
     return std::nullopt;
@@ -3268,6 +3345,7 @@ std::optional<Match> PairedGluProductsMatch(const MatchContext& c, NodeId anchor
   Match match;
   match.nodes = {anchor, second_id};
   match.sources = {first.src[0], second.src[0], first.src[1]};
+  match.params = ir::ToBytes(ir::ProductParams{});
   const std::array outputs{first.out[0], second.out[0]};
   if (!Implemented(c, ir::Fused(FusedKind::kPreparedProducts), match.sources, outputs,
                    match.params))
@@ -4368,6 +4446,13 @@ constexpr std::array kPatterns = {
             .match = &SharedRowsMatch<kSharedFp4>,
             .own_checks = true,
             .rewrite = &SharedRowsRewrite<kSharedFp4>,
+            .round = 2},
+    Pattern{.name = "affine_sibling_products",
+            .result = ir::Fused(FusedKind::kPreparedProducts),
+            .anchors = kProductAnchors,
+            .match = &AffineSiblingProductsMatch,
+            .own_checks = true,
+            .rewrite = &AffineSiblingProductsRewrite,
             .round = 2},
     Pattern{.name = "rms_norm_prepare_fp8",
             .result = ir::Fused(FusedKind::kRmsNormPrepareFp8),

@@ -170,8 +170,7 @@ struct AffineTilesLongKData {
   std::array<std::uint32_t, 5> kib_per_sm;
 };
 inline constexpr std::array kAffineTilesLongKData{
-    AffineTilesLongKData{
-        121, 4, false, AffineTilesKind::kPlain, 8192, {85, 85, 21, 21, 32}},
+    AffineTilesLongKData{121, 4, false, AffineTilesKind::kPlain, 8192, {85, 85, 21, 21, 32}},
 };
 
 // The threshold (KiB an SM) a product of `rows` rows takes. By rows
@@ -198,9 +197,11 @@ constexpr std::uint32_t AffineTilesKiBPerSm(const AffineTilesData& d, std::uint3
 // (row-blind, k rows) then computes each row as the one-row decode it
 // checks (by rows) does.
 constexpr bool AffineTilesOneRowAgrees() {
-  return std::ranges::all_of(kAffineTilesData, [](const AffineTilesData& d) {
-           return AffineTilesKiBPerSm(d, 1, true) == AffineTilesKiBPerSm(d, 1, false);
-         }) &&
+  return std::ranges::all_of(kAffineTilesData,
+                             [](const AffineTilesData& d) {
+                               return AffineTilesKiBPerSm(d, 1, true) ==
+                                      AffineTilesKiBPerSm(d, 1, false);
+                             }) &&
          std::ranges::all_of(kAffineTilesLongKData, [](const AffineTilesLongKData& d) {
            return AffineTilesKiBPerSm(d.kib_per_sm, 1, true) ==
                   AffineTilesKiBPerSm(d.kib_per_sm, 1, false);
@@ -248,12 +249,8 @@ struct AffinePreparedRowsData {
   std::array<std::uint32_t, 8> prepared_kib_per_sm;  // rows 1 to 8
 };
 inline constexpr std::array kAffinePreparedRowsData{
-    AffinePreparedRowsData{121,
-                           1,
-                           false,
-                           AffineTilesKind::kGlu,
-                           {kAffineTilesNever, kAffineTilesNever, kAffineTilesNever,
-                            kAffineTilesNever, kAffineTilesNever, kAffineTilesNever, 85, 85}},
+    AffinePreparedRowsData{
+        121, 1, false, AffineTilesKind::kGlu, {kAffineTilesNever, 85, 85, 85, 85, 85, 85, 85}},
     AffinePreparedRowsData{
         121,
         1,

@@ -3276,6 +3276,112 @@ void AffineDecode(Bench& b, std::string_view only, bool splits, bool inputs) {
         }
       }
     }
+    // Merged sibling projections (RunVectorMulti vs separate RunVector).
+    if (!splits && !inputs && fm.layout == Layout::kSplit) {
+      struct MultiShape {
+        std::string_view name;
+        std::int64_t k;
+        std::uint32_t count;
+        std::array<std::int64_t, 3> ns;
+      };
+      for (const MultiShape ms : {
+               MultiShape{"llama.qkv", 8192, 3, {8192, 1024, 1024}},
+               MultiShape{"qwen27.qkv", 5120, 3, {12288, 1024, 1024}},
+               MultiShape{"qwen27.gdn_qkvz", 5120, 2, {10240, 6144, 0}},
+           }) {
+        if (!only.empty() && !ms.name.starts_with(only) && fm.name != only) continue;
+        const auto k = static_cast<std::uint64_t>(ms.k);
+        std::uint64_t total_n = 0;
+        for (std::uint32_t i = 0; i < ms.count; ++i)
+          total_n += static_cast<std::uint64_t>(ms.ns[i]);
+        constexpr std::size_t kMultiCopies = 4;
+        struct MultiCopy {
+          std::array<format::TensorFormat, 3> formats;
+          std::array<std::vector<decode::DevicePart>, 3> parts;
+        };
+        std::vector<MultiCopy> copies(kMultiCopies);
+        for (std::size_t c = 0; c < kMultiCopies; ++c) {
+          for (std::uint32_t i = 0; i < ms.count; ++i) {
+            format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, ms.k, ms.ns[i]);
+            f.params = fm.params;
+            copies[c].formats[i] = f;
+            for (const auto& part : format::PartsOf(f).value().parts()) {
+              std::vector<std::uint8_t> bytes(part.bytes);
+              if (part.role == PartRole::kBlockScales ||
+                  (part.role == PartRole::kBiases && !fm.params.zero_point)) {
+                const bool bf16 = fm.params.scale == format::AffineScale::kBF16;
+                for (std::size_t off = 0; off + 1 < bytes.size(); off += 2) {
+                  auto h =
+                      static_cast<std::uint16_t>((bf16 ? 0x3A00U : 0x2000U) + (rng() % 0x0100U));
+                  if (part.role == PartRole::kBiases) h |= 0x8000U;
+                  bytes[off] = static_cast<std::uint8_t>(h & 0xFFU);
+                  bytes[off + 1] = static_cast<std::uint8_t>(h >> 8U);
+                }
+              } else {
+                for (auto& byte : bytes) byte = static_cast<std::uint8_t>(rng());
+              }
+              copies[c].parts[i].push_back({part.role, b.Upload(bytes), part.bytes});
+            }
+          }
+        }
+        const std::uint64_t scratch_bytes =
+            std::max<std::uint64_t>(decode::AffinePreparedBytes(k, 4, 1), 4096);
+        void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+        for (const std::int64_t rows : {1, 2, 4}) {
+          if (!b.RowsEnabled(rows)) continue;
+          const auto r64 = static_cast<std::uint64_t>(rows);
+          float* x = b.Upload(Normal(static_cast<std::size_t>(k * r64), 7));
+          float* y_sep = Pointer<float>(b.Allocate(total_n * r64 * sizeof(float)));
+          float* y_multi = Pointer<float>(b.Allocate(total_n * r64 * sizeof(float)));
+          const auto run_sep = b.Ours([&, y_sep](void* stream, std::size_t r) -> Status {
+            const auto& cp = copies[r % copies.size()];
+            std::uint64_t off = 0;
+            for (std::uint32_t i = 0; i < ms.count; ++i) {
+              const auto ni = static_cast<std::uint64_t>(ms.ns[i]);
+              decode::Product p{.weight = {.format = cp.formats[i], .parts = cp.parts[i]},
+                                .first = 0,
+                                .outputs = ni,
+                                .x = x,
+                                .rows = r64,
+                                .x_stride = k,
+                                .y = y_sep + off * r64,
+                                .y_stride = ni,
+                                .scratch = scratch,
+                                .scratch_bytes = scratch_bytes,
+                                .vector_path = decode::VectorPath::kAutoRows};
+              if (auto s = decode::RunVector(p, stream); !s) return s;
+              off += ni;
+            }
+            return {};
+          });
+          const auto run_multi = b.Ours([&, y_multi](void* stream, std::size_t r) -> Status {
+            const auto& cp = copies[r % copies.size()];
+            decode::MultiProduct mp;
+            mp.num_projs = ms.count;
+            mp.x = x;
+            mp.rows = r64;
+            mp.x_stride = k;
+            mp.scratch = scratch;
+            mp.scratch_bytes = scratch_bytes;
+            std::uint64_t off = 0;
+            for (std::uint32_t i = 0; i < ms.count; ++i) {
+              const auto ni = static_cast<std::uint64_t>(ms.ns[i]);
+              mp.weights[i] = {.format = cp.formats[i], .parts = cp.parts[i]};
+              mp.first[i] = 0;
+              mp.outputs[i] = ni;
+              mp.y[i] = y_multi + off * r64;
+              mp.y_stride[i] = ni;
+              off += ni;
+            }
+            return decode::RunVectorMulti(mp, stream);
+          });
+          b.Report(std::format("affine_decode.{}", fm.name),
+                   std::format("{} K{} N{}", ms.name, k, total_n), rows,
+                   {"separate.rows", "vector_multi.rows"}, {run_sep, run_multi}, y_sep, y_multi,
+                   static_cast<std::size_t>(total_n * r64), 1e-3);
+        }
+      }
+    }
   }
 }
 

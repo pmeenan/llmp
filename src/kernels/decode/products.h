@@ -61,6 +61,7 @@
 #ifndef LLMP_KERNELS_DECODE_PRODUCTS_H_
 #define LLMP_KERNELS_DECODE_PRODUCTS_H_
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -174,6 +175,23 @@ std::uint64_t AffineVectorScratch(const format::TensorFormat& format, std::uint6
 
 // Decode-shaped: 1 to 16 rows, each weight byte read once.
 Status RunVector(const Product& product, Stream stream);
+// Decode-shaped: 2 to 3 sibling 4-bit affine projections sharing one input x (e.g. Q/K/V).
+inline constexpr std::uint32_t kMaxMultiVectorProjs = 3;
+struct MultiProduct {
+  std::array<Weight, kMaxMultiVectorProjs> weights;
+  std::array<std::uint64_t, kMaxMultiVectorProjs> first{};
+  std::array<std::uint64_t, kMaxMultiVectorProjs> outputs{};
+  std::array<float*, kMaxMultiVectorProjs> y{};
+  std::array<std::uint64_t, kMaxMultiVectorProjs> y_stride{};
+  std::uint32_t num_projs = 0;
+  const float* x = nullptr;
+  std::uint64_t rows = 0;
+  std::uint64_t x_stride = 0;
+  void* scratch = nullptr;
+  std::uint64_t scratch_bytes = 0;
+  bool bf16_input_truncation = false;
+};
+Status RunVectorMulti(const MultiProduct& product, Stream stream);
 // Decode-shaped (1 to 16 rows) with block-32 INT8 activation quantization into
 // caller scratch + dp4a (Q1_0 and PQ2_0; F9b-SPEED).
 struct GluProduct;

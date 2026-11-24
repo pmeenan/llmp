@@ -331,8 +331,8 @@ LLMP_FUSED(kHcNormPost, "hc_norm_post", sizeof(HcNormPostParams), 3, 4, InferFus
            kFixed, kWhole, true, DecomposeHcNormPost, kDecomposition, 0, -1, -1)
 // (w0, w1, ..., x): an output per product wi · x, up to four; the
 // weights first, as kMatMulGlu's and kMatMulAdd's.
-LLMP_FUSED(kPreparedProducts, "prepared_products", 0, 2, 5, InferFused, ValidateNone, kFixed,
-           kWhole, true, DecomposePreparedProducts, kDecomposition, 0, -1, -1)
+LLMP_FUSED(kPreparedProducts, "prepared_products", sizeof(ProductParams), 2, 5, InferFused,
+           ValidateNone, kFixed, kWhole, true, DecomposePreparedProducts, kDecomposition, 0, -1, -1)
 
 // (x, w, z): NormGateParams: rms_norm(x) · w · sigmoid(z) or SiLU(z)
 LLMP_FUSED(kNormGate, "norm_gate", sizeof(NormGateParams), 3, 3, InferFused, ValidateNone, kFixed,

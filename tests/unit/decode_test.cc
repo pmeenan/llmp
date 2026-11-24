@@ -782,9 +782,12 @@ TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCe
     EXPECT_TRUE(decode::AffineTilesRule(121, 48, 1, false, kind, 4 * kMiB, 2, true));
     EXPECT_FALSE(decode::AffineTilesRule(121, 48, 1, false, kind, 3 * kMiB, 2, true));
     EXPECT_FALSE(decode::AffineTilesRule(121, 48, 1, false, kind, 224 * kMiB, 2, false));
-    // Each block prepares its own input at 2 rows; prepared once at 8 and 16
-    // (XM8b: from 7 rows a one-input GLU, from 4 an act-order one).
-    EXPECT_FALSE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 2));
+    // Groups-1 one-input GLU prepares from 2 rows; act-order GLU (kGlu2) prepares from 4 rows.
+    if (kind == AffineTilesKind::kGlu) {
+      EXPECT_TRUE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 2));
+    } else {
+      EXPECT_FALSE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 2));
+    }
     EXPECT_TRUE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 8));
     EXPECT_TRUE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 16));
     // Rows 9-15 keep F11-2d's values (not measured end to end): own input.
@@ -861,8 +864,8 @@ TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCe
   {
     const std::uint64_t sm = 48;
     // GLU: F32 at 1 row, tiles from 533 KiB/SM at 2 rows and 85 KiB/SM at 4-16 rows.
-    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 224 * kMiB, 1,
-                                         true));
+    EXPECT_FALSE(
+        decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 224 * kMiB, 1, true));
     EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 533 * 1024 * sm,
                                         2, true));
     EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 532 * 1024 * sm,

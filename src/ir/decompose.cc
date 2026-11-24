@@ -887,8 +887,7 @@ Outputs DecomposeInstanceNormAffine(D& d, const ParamBytes& params) {
   const std::uint64_t c = xd.ne(2);
   if (!d.check(xd.ne(1) == 1 && t > 0 && c > 0 && gbd.ne(0) == 2 * c && gbd.ne(1) == 1 &&
                    gbd.ne(2) == 1 && gbd.ne(3) == 1,
-               GraphError::kShape,
-               "instance_norm_affine expects x [T, 1, C, N] and gb [2C, 1]")) {
+               GraphError::kShape, "instance_norm_affine expects x [T, 1, C, N] and gb [2C, 1]")) {
     return {};
   }
   const float inv_t = 1.0f / static_cast<float>(t);
@@ -1042,9 +1041,7 @@ Outputs DecomposeWriteSlots(D& d, const ParamBytes& params) {
     return v;
   };
   TensorId out{};
-  const auto append = [&](TensorId piece) {
-    out = out.valid() ? b.Concat(out, piece, 1) : piece;
-  };
+  const auto append = [&](TensorId piece) { out = out.valid() ? b.Concat(out, piece, 1) : piece; };
   for (std::uint64_t s = 0; s < streams;) {
     if (const TensorId v = written(s); v.valid()) {
       append(b.Reshape(d.Packed(v), S(w, 1, rows)));
@@ -1131,8 +1128,9 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
     const TensorId input = b.Concat(histories[o], b.Cont(b.Transpose(mine)), 0);
     if (!b.ok()) return {};
     const TensorDesc it = d.t(input);
-    const TensorId tail = b.View(input, S(hist, width, 1), Nb{it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
-                                 (it.ne(0) - hist) * it.nb[0]);
+    const TensorId tail =
+        b.View(input, S(hist, width, 1), Nb{it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+               (it.ne(0) - hist) * it.nb[0]);
     b.CacheStore(d.s(4 + o), b.Reshape(b.Cont(tail), S(hist * width, 1)), d.s(2));
     TensorId y = b.SsmConv(input, d.s(1));
     if (dynamic) {
@@ -1141,10 +1139,9 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
       if (!b.ok()) return {};
       const TensorDesc bt = d.t(by_time);
       const TensorId mine_c =
-          owners == 1
-              ? coeffs_packed
-              : b.View(coeffs_packed, S(kernel, p.dynamic_heads, n),
-                       Nb{cd.nb[0], cd.nb[1], cd.nb[2], cd.nb[2] * n}, o * n * cd.nb[2]);
+          owners == 1 ? coeffs_packed
+                      : b.View(coeffs_packed, S(kernel, p.dynamic_heads, n),
+                               Nb{cd.nb[0], cd.nb[1], cd.nb[2], cd.nb[2] * n}, o * n * cd.nb[2]);
       const TensorDesc mcd = d.t(mine_c);
       TensorId acc = b.Reshape(y, S(dim, p.dynamic_heads, n));
       for (std::uint64_t lag = 0; lag < kernel; ++lag) {
@@ -1510,19 +1507,17 @@ Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
   }
   const TensorId conv = b.Unary(conv_raw, UnaryFn::kSilu);
   constexpr std::uint64_t el = 4;
-  const TensorId x_ssm =
-      b.View(conv, S(p.head_dim, p.heads, rows, 1),
-             Nb{el, p.head_dim * el, conv_ch * el, conv_ch * rows * el}, 0);
+  const TensorId x_ssm = b.View(conv, S(p.head_dim, p.heads, rows, 1),
+                                Nb{el, p.head_dim * el, conv_ch * el, conv_ch * rows * el}, 0);
   const TensorId b_ssm =
       b.View(conv, S(p.state_size, p.groups, rows, 1),
              Nb{el, p.state_size * el, conv_ch * el, conv_ch * rows * el}, d_inner * el);
-  const TensorId c_ssm =
-      b.View(conv, S(p.state_size, p.groups, rows, 1),
-             Nb{el, p.state_size * el, conv_ch * el, conv_ch * rows * el},
-             (d_inner + (std::uint64_t{p.groups} * p.state_size)) * el);
-  const Outputs ran = b.Fused(
-      FusedKind::kSsmScan,
-      std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), d.s(3), d.s(4), d.s(5)});
+  const TensorId c_ssm = b.View(conv, S(p.state_size, p.groups, rows, 1),
+                                Nb{el, p.state_size * el, conv_ch * el, conv_ch * rows * el},
+                                (d_inner + (std::uint64_t{p.groups} * p.state_size)) * el);
+  const Outputs ran =
+      b.Fused(FusedKind::kSsmScan,
+              std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), d.s(3), d.s(4), d.s(5)});
   if (!b.ok()) {
     return {};
   }
@@ -1615,22 +1610,20 @@ Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
   TensorId joined{};
   for (std::uint32_t o = 0; o < p.owners; ++o) {
     const std::uint64_t base = o * n * conv_ch * el;
-    const TensorId x_ssm =
-        b.View(conv, S(p.head_dim, p.heads, n, 1),
-               Nb{el, p.head_dim * el, conv_ch * el, conv_ch * n * el}, base);
+    const TensorId x_ssm = b.View(conv, S(p.head_dim, p.heads, n, 1),
+                                  Nb{el, p.head_dim * el, conv_ch * el, conv_ch * n * el}, base);
     const TensorId b_ssm =
         b.View(conv, S(p.state_size, p.groups, n, 1),
                Nb{el, p.state_size * el, conv_ch * el, conv_ch * n * el}, base + (d_inner * el));
-    const TensorId c_ssm = b.View(
-        conv, S(p.state_size, p.groups, n, 1),
-        Nb{el, p.state_size * el, conv_ch * el, conv_ch * n * el},
-        base + ((d_inner + (std::uint64_t{p.groups} * p.state_size)) * el));
+    const TensorId c_ssm =
+        b.View(conv, S(p.state_size, p.groups, n, 1),
+               Nb{el, p.state_size * el, conv_ch * el, conv_ch * n * el},
+               base + ((d_inner + (std::uint64_t{p.groups} * p.state_size)) * el));
     const TensorId state_leaf = d.s(5 + o);
     const TensorId state = b.Reshape(state_leaf, S(p.state_size, p.head_dim, p.heads, 1));
-    const Outputs ran =
-        b.Fused(FusedKind::kSsmScan,
-                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), slice_gate(d.s(1), o),
-                           slice_gate(d.s(2), o), state});
+    const Outputs ran = b.Fused(FusedKind::kSsmScan,
+                                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
+                                           slice_gate(d.s(1), o), slice_gate(d.s(2), o), state});
     if (!b.ok()) {
       return {};
     }
@@ -2144,11 +2137,12 @@ Outputs DecomposeInverseRopeGroupedMatMul(D& d, const ParamBytes& params) {
   return One(b.Cont(low, S(o_rank * groups, rows)));
 }
 
-Outputs DecomposePreparedProducts(D& d, const ParamBytes& /*params*/) {
+Outputs DecomposePreparedProducts(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(2, 5)) {
     return {};
   }
+  const ProductParams p = Get<ProductParams>(params);
   const std::size_t products = d.count() - 1;
   const TensorId x = d.s(products);
   Outputs o;
@@ -2157,7 +2151,7 @@ Outputs DecomposePreparedProducts(D& d, const ParamBytes& /*params*/) {
                  "every product's weight, and the input")) {
       return {};
     }
-    o.ids.at(i) = b.MatMul(d.s(i), x);
+    o.ids.at(i) = b.MatMul(d.s(i), x, p);
   }
   o.n = static_cast<std::uint8_t>(products);
   return o;
@@ -3052,10 +3046,9 @@ std::expected<Graph, VerifyError> ExpandOnce(const Graph& graph, bool composites
     }
     Outputs outs;
     const auto* traits = Traits(node.key);
-    const bool split =
-        (node.key.op == Op::kFused &&
-         (traits == nullptr || traits->reference != ReferencePath::kDirect)) ||
-        (composites && Composite(node.key.op));
+    const bool split = (node.key.op == Op::kFused &&
+                        (traits == nullptr || traits->reference != ReferencePath::kDirect)) ||
+                       (composites && Composite(node.key.op));
     if (split) {
       encodings.clear();
       for (const TensorId o : node.outputs()) {
@@ -3096,9 +3089,10 @@ std::expected<Graph, VerifyError> ExpandOnce(const Graph& graph, bool composites
   if (g) {
     for (const Node& node : g->nodes()) {
       const auto* t = Traits(node.key);
-      more = more ||
-             (node.key.op == Op::kFused && (t == nullptr || t->reference != ReferencePath::kDirect)) ||
-             (composites && Composite(node.key.op));
+      more =
+          more ||
+          (node.key.op == Op::kFused && (t == nullptr || t->reference != ReferencePath::kDirect)) ||
+          (composites && Composite(node.key.op));
     }
   }
   return g;
