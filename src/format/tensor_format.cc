@@ -93,10 +93,13 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   const bool affine = f.encoding == Encoding::kAffine;
   if (!affine) {
     if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point ||
-        p.f16_activations) {
+        p.symmetric || p.f16_activations) {
       return std::unexpected(FormatError::kParams);
     }
     return {};
+  }
+  if (p.symmetric && !p.zero_point) {
+    return std::unexpected(FormatError::kParams);
   }
   // Groups of whole bytes of codes at every width, and whole groups a row.
   if (p.bits == 0 || p.bits > 8 || p.group == 0 || p.group % 8 != 0 ||
@@ -214,7 +217,7 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
         if (ok) {
           ok = add(PartRole::kBlockScales, Mul(row.scales, n));
         }
-        if (ok) {
+        if (ok && !(f.params.zero_point && f.params.symmetric)) {
           ok = f.params.zero_point ? add(PartRole::kZeros, Mul(row.zeros, n))
                                    : add(PartRole::kBiases, Mul(row.scales, n));
         }

@@ -3216,15 +3216,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           ([section 8](experiments/m35-f16-gemma4-e4b/README.md#8-f16e-rest-qat-ud-q2_k_xl-2026-11-14)).
         - **Still open (F16e-rest):**
           - **E4B w4a16 ct (`google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa`, artifact `0cf9d0bd…`,
-            F16e-E4B-CT, 2026-11-23):** Q-gated vs `vLLM v0.33.0` (`0` hard mismatches, `0.0406`
-            mean |dNLL|) and same-checkpoint `transformers` FP32 (`0` hard, `0.00892`/`0.00157`/`0.00093`
-            vs vLLM `0.04066`, 4.5×–44× closer to FP32 truth), 4-slot contamination clean (`0.0`
-            `max_abs_nll_diff` at `--slots 4 --context 8192`). D-085 speed on `spark-b` passes 8K
-            prefill (`1.028×`), 8K decode (`0.945×`), and C1 (`0.915×`), but **FAILS** C2 (`0.651×`,
-            `71.3` vs `109.6 tok/s`) and C4 (`0.484×`, `101.7` vs `210.2 tok/s`): `affine_tiles.h`
-            `kAffineTilesData` lacks a `groups = 4, offset = false` (`g32` symmetric) entry, so
-            batched decode falls back to the scalar F32 kernel (plus K2 group-4 attention). Open for
-            C2/C4 speed; not approved ([report](experiments/m35-f16e-e4b-ct/README.md)).
+            F16e-E4B-CT / F16e-E4B-CT-SPEED2, 2026-11-23):** Q-gated vs `vLLM v0.33.0` (`0` hard
+            mismatches, `0.0407` mean |dNLL| across `n512`/`n8`/`n1`) and same-checkpoint
+            `transformers` FP32 (`0` hard), 4-slot contamination clean (`0.0` `max_abs_nll_diff` at
+            `--slots 4 --context 8192`). F16e-E4B-CT-SPEED2 (`f16e-ct-sp2-abba2`, ticket 4106,
+            interleaved ABBA on `spark-b`) beats vLLM on 8K prefill (`5,988.1` vs `5,848.3` =
+            `1.024×`) and 8K decode (`47.82` vs `47.39` = `1.009×`) and lifted C1 (`49.65` vs
+            `50.45` = `0.984×`, `+7.8%`), C2 (`96.08` vs `109.44` = `0.878×`, `+34.8%`), and C4
+            (`169.51` vs `209.24` = `0.810×`, `+66.7%`), but remains open / not approved under the
+            `>= 1.000×` policy pending Marlin-style 16×64 tile-packed 4-bit layout and fused QKV
+            projection ([report](experiments/m35-f16e-e4b-ct/README.md)).
           - E2B's other formats are ungated (Q8_0 is approved, F16f-a). The
             E2B BF16, Q4_K_M, qat GGUFs, safetensors and w4a16 follow, by the
             same recipe as E4B's (`gate.sh`, `F16_QUANT`).

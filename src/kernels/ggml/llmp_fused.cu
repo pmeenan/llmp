@@ -2805,6 +2805,188 @@ std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggm
 
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
+    NormAddNormF32VecKernel(const float* x1, const float* w1, const float* res, const float* sc_ptr,
+                            const float* w2, float* out1_dst, float* out2_dst, int width,
+                            std::int64_t x1_row, std::int64_t res_row, float eps1, float eps2,
+                            RmsNormOrder order1, RmsNormOrder order2) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const auto* x4 = reinterpret_cast<const float4*>(x1 + (row * x1_row));
+  const auto* w14 = reinterpret_cast<const float4*>(w1);
+  const auto* r4 = reinterpret_cast<const float4*>(res + (row * res_row));
+  const auto* w24 = reinterpret_cast<const float4*>(w2);
+  auto* h4 = reinterpret_cast<float4*>(out1_dst + (row * width));
+  auto* y4 = reinterpret_cast<float4*>(out2_dst + (row * width));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = width >> 2;
+  float4 xv[4];
+  float tmp1 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order1.vpt && i < n4) {
+      xv[k] = x4[i];
+      tmp1 = RmsNormAdd4(tmp1, xv[k]);
+    }
+  }
+  tmp1 = WarpSum(tmp1);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp1;
+  __syncthreads();
+  const float sum1 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale1 = RmsNormScale(sum1, width, eps1, order1);
+  const float sc = sc_ptr != nullptr ? *sc_ptr : 1.0f;
+
+  float4 hv[4];
+  float tmp2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order2.vpt && i < n4) {
+      const float4 wt1 = w14[i];
+      const float4 rv = r4[i];
+      float4 h = make_float4(rv.x + (scale1 * xv[k].x * wt1.x), rv.y + (scale1 * xv[k].y * wt1.y),
+                             rv.z + (scale1 * xv[k].z * wt1.z), rv.w + (scale1 * xv[k].w * wt1.w));
+      if (sc_ptr != nullptr) {
+        h = make_float4(h.x * sc, h.y * sc, h.z * sc, h.w * sc);
+      }
+      hv[k] = h;
+      h4[i] = h;
+      tmp2 = RmsNormAdd4(tmp2, h);
+    }
+  }
+  __syncthreads();
+  tmp2 = WarpSum(tmp2);
+  if ((tid & 31) == 0) shared[tid >> 5] = tmp2;
+  __syncthreads();
+  const float sum2 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
+  const float scale2 = RmsNormScale(sum2, width, eps2, order2);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = tid + (k * kThreads);
+    if (k < order2.vpt && i < n4) {
+      const float4 wt2 = w24[i];
+      y4[i] = make_float4(scale2 * hv[k].x * wt2.x, scale2 * hv[k].y * wt2.y,
+                          scale2 * hv[k].z * wt2.z, scale2 * hv[k].w * wt2.w);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kNormThreads)
+    NormAddNormF32ScalarKernel(const float* x1, const float* w1, const float* res,
+                               const float* sc_ptr, const float* w2, float* out1_dst,
+                               float* out2_dst, int width, std::int64_t x1_row,
+                               std::int64_t res_row, float eps1, float eps2, RmsNormOrder order1,
+                               RmsNormOrder order2) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const float* xr = x1 + (row * x1_row);
+  const float* rr = res + (row * res_row);
+  float* hr = out1_dst + (row * width);
+  float* yr = out2_dst + (row * width);
+  const float scale1 = RowScale(xr, width, eps1, shared, order1);
+  const float sc = sc_ptr != nullptr ? *sc_ptr : 1.0f;
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    float h = rr[c] + (scale1 * xr[c] * w1[c]);
+    if (sc_ptr != nullptr) h *= sc;
+    hr[c] = h;
+  }
+  __syncthreads();
+  const float scale2 = RowScale(hr, width, eps2, shared, order2);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    yr[c] = scale2 * hr[c] * w2[c];
+  }
+}
+
+std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
+                                                     std::span<ggml_tensor* const> nodes) {
+  std::vector<const ggml_tensor*> cnodes(nodes.begin(), nodes.end());
+  if (auto checked = CheckNormAddNormF32(cnodes); !checked) return checked;
+  const bool scaled = nodes.size() == 6;
+  ggml_tensor* norm1 = nodes[0];
+  ggml_tensor* mul1 = nodes[1];
+  ggml_tensor* add1 = nodes[2];
+  ggml_tensor* scale_mul = scaled ? nodes[3] : nullptr;
+  ggml_tensor* norm2 = nodes[scaled ? 4 : 3];
+  ggml_tensor* mul2 = nodes[scaled ? 5 : 4];
+  return launch.Run(base::Bytes(0), [norm1, mul1, add1, scale_mul, norm2, mul2,
+                                     scaled](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* x1 = norm1->src[0];
+    const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+    const ggml_tensor* sc =
+        scaled ? (scale_mul->src[0] == add1 ? scale_mul->src[1] : scale_mul->src[0]) : nullptr;
+    ggml_tensor* out1 = scaled ? scale_mul : add1;
+    const ggml_tensor* w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+    const int width = static_cast<int>(out1->ne[0]);
+    const unsigned grid = static_cast<unsigned>(out1->ne[1]);
+    const std::int64_t x1_row = static_cast<std::int64_t>(x1->nb[1] / sizeof(float));
+    const std::int64_t res_row = static_cast<std::int64_t>(res->nb[1] / sizeof(float));
+    const float eps1 = NormEps(norm1);
+    const float eps2 = NormEps(norm2);
+    const bool aligned1 = detail::AlignedEverywhere(x1, 16) &&
+                          (reinterpret_cast<std::uintptr_t>(norm1->data) & 15U) == 0;
+    const bool aligned2 = detail::AlignedEverywhere(out1, 16) &&
+                          (reinterpret_cast<std::uintptr_t>(norm2->data) & 15U) == 0;
+    const RmsNormOrder order1 = RmsNormOrderOf(width, aligned1);
+    const RmsNormOrder order2 = RmsNormOrderOf(width, aligned2);
+    const float* sc_data = sc != nullptr ? static_cast<const float*>(sc->data) : nullptr;
+    const bool vec = order1.vec && order2.vec && order1.block == order2.block && order1.vpt <= 4 &&
+                     order2.vpt <= 4 && (width & 3) == 0 && detail::AlignedEverywhere(x1, 16) &&
+                     detail::AlignedEverywhere(res, 16) &&
+                     (reinterpret_cast<std::uintptr_t>(w1->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(w2->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(out1->data) & 15U) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(mul2->data) & 15U) == 0;
+    if (vec) {
+      if (order1.block == 32) {
+        NormAddNormF32VecKernel<32><<<grid, 32, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      if (order1.block == 128) {
+        NormAddNormF32VecKernel<128><<<grid, 128, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      if (order1.block == 256) {
+        NormAddNormF32VecKernel<256><<<grid, 256, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      if (order1.block == 512) {
+        NormAddNormF32VecKernel<512><<<grid, 512, 0, ctx.stream()>>>(
+            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
+            res_row, eps1, eps2, order1, order2);
+        return;
+      }
+      NormAddNormF32VecKernel<kNormThreads><<<grid, kNormThreads, 0, ctx.stream()>>>(
+          static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+          static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
+          static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row, res_row,
+          eps1, eps2, order1, order2);
+      return;
+    }
+    NormAddNormF32ScalarKernel<<<grid, kNormThreads, 0, ctx.stream()>>>(
+        static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
+        static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
+        static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row, res_row,
+        eps1, eps2, order1, order2);
+  });
+}
+
+template <int kThreads>
+__global__ void __launch_bounds__(kThreads)
     NormAddNormScaleBf16VecKernel(const float* __restrict__ x1, const float* __restrict__ w1,
                                   const float* __restrict__ res, const float* __restrict__ w2,
                                   float* __restrict__ add_dst, nv_bfloat16* __restrict__ bf16,

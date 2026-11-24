@@ -216,9 +216,12 @@ void AffineRow(const TensorFormat& f, const Parts& p, std::uint64_t r, float* y)
     const float b = a.zero_point
                         ? 0.0f
                         : AffineScaleValue(a.scale, p.biases.subspan(r * scale_row, scale_row), g);
-    const auto z = a.zero_point ? static_cast<std::int32_t>(Bits(
-                                      p.zeros.subspan(r * zero_row, zero_row), g * a.bits, a.bits))
-                                : 0;
+    const auto z =
+        a.zero_point
+            ? (a.symmetric ? static_cast<std::int32_t>(1U << (a.bits - 1U))
+                           : static_cast<std::int32_t>(
+                                 Bits(p.zeros.subspan(r * zero_row, zero_row), g * a.bits, a.bits)))
+            : 0;
     for (std::uint64_t j = g * a.group; j < (g + 1) * a.group; ++j) {
       const auto q = static_cast<std::int32_t>(Bits(codes, j * a.bits, a.bits));
       y[j] = a.zero_point ? s * static_cast<float>(q - z) : std::fma(s, static_cast<float>(q), b);

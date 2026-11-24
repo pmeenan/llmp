@@ -350,8 +350,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
     if (info.k % p != 0) {
       return Bad("Row-packed codes require K multiple of 32 / bits");
     }
-  } else if (info.kind == AffinePackKind::kTransposeScales ||
-             info.kind == AffinePackKind::kSymmetricMidpointZeros) {
+  } else if (info.kind == AffinePackKind::kTransposeScales) {
     if (info.scale_bytes != 2 && info.scale_bytes != 4) {
       return Bad("scale_bytes must be 2 or 4");
     }
@@ -407,12 +406,6 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
       out.output_bytes_ = N * out.row_bytes_;
       role = format::PartRole::kBlockScales;
       break;
-    case AffinePackKind::kSymmetricMidpointZeros:
-      out.input_bytes_ = G * N * info.scale_bytes;
-      out.row_bytes_ = ((G * info.bits) + 7) / 8;
-      out.output_bytes_ = N * out.row_bytes_;
-      role = format::PartRole::kZeros;
-      break;
     case AffinePackKind::kDeinterleaveRows:
     case AffinePackKind::kDeinterleavePlanes:
     case AffinePackKind::kInputOrder:
@@ -445,8 +438,7 @@ std::uint64_t PartRouteExecution::held_bytes() const {
 }
 std::uint64_t PartRoutePlan::workspace_bytes() const {
   if (affine_pack_) {
-    if (affine_pack_->kind == AffinePackKind::kSymmetricMidpointZeros ||
-        affine_pack_->kind == AffinePackKind::kDeinterleaveRows ||
+    if (affine_pack_->kind == AffinePackKind::kDeinterleaveRows ||
         affine_pack_->kind == AffinePackKind::kDeinterleavePlanes ||
         affine_pack_->kind == AffinePackKind::kTransposePlanes)
       return 0;
@@ -775,42 +767,6 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       guard.Complete();
       return {};
     }
-    if (affine_unpack_->info.kind == AffinePackKind::kSymmetricMidpointZeros) {
-      const auto take =
-          std::min<std::size_t>(input.size(), static_cast<std::size_t>(input_bytes_ - received_));
-      received_ += take;
-      input = input.subspan(take);
-      if (received_ < input_bytes_) {
-        guard.Complete();
-        return {};
-      }
-      const auto& pack = affine_unpack_->info;
-      const std::byte fill_val = (pack.bits == 4) ? std::byte{0x88} : std::byte{0x80};
-      std::vector<std::byte> row_buf(static_cast<std::size_t>(row_bytes_), fill_val);
-      if (permutation_) {
-        for (std::uint64_t at = 0; at < output_bytes_;) {
-          auto next = permutation_->Next(std::min(output_bytes_ - at, row_bytes_));
-          if (!next) return std::unexpected(next.error());
-          if (!*next || (**next).source != at || (**next).bytes == 0 ||
-              (**next).bytes > std::min(output_bytes_ - at, row_bytes_))
-            return Bad("permutation cursor lost source coverage");
-          const auto& run = **next;
-          if (auto ok = emit(run.destination,
-                             std::span(row_buf).first(static_cast<std::size_t>(run.bytes)));
-              !ok)
-            return ok;
-          at += run.bytes;
-        }
-        acknowledged_ = output_bytes_;
-      } else {
-        for (std::uint64_t n = 0; n < pack.n; ++n) {
-          if (auto ok = emit(n * row_bytes_, row_buf); !ok) return ok;
-          acknowledged_ += row_bytes_;
-        }
-      }
-      guard.Complete();
-      return {};
-    }
     const auto take =
         std::min<std::size_t>(input.size(), static_cast<std::size_t>(input_bytes_ - received_));
     std::memcpy(workspace_.data() + received_, input.data(), take);
@@ -960,11 +916,6 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
               out_scales[g] = in_scales[(g * N) + n];
             }
           }
-          break;
-        }
-        case AffinePackKind::kSymmetricMidpointZeros: {
-          const std::byte fill_val = (pack.bits == 4) ? std::byte{0x88} : std::byte{0x80};
-          std::ranges::fill(out_row, fill_val);
           break;
         }
         case AffinePackKind::kDeinterleaveRows:

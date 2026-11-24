@@ -43,12 +43,6 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
 std::expected<void, Error> FoldBf16(ScalarFold fold, std::span<const std::byte> input,
                                     std::span<std::byte> output);
 
-struct AffinePackInfo;
-
-std::expected<void, Error> RepackAffinePart(const AffinePackInfo& spec,
-                                            std::span<const std::byte> src,
-                                            std::span<std::byte> dst);
-
 enum class HeadAxis : std::uint8_t { kRows, kColumns };
 
 struct CopyRun {

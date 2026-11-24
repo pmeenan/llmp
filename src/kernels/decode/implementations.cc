@@ -876,7 +876,8 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
     return false;
   if ((bf16_x || bf16_out) &&
       (ids->ne[1] < kGroupedGluMinRows || up->params.bits != gate->params.bits ||
-       up->params.group != gate->params.group || up->params.zero_point != gate->params.zero_point))
+       up->params.group != gate->params.group || up->params.zero_point != gate->params.zero_point ||
+       up->params.symmetric != gate->params.symmetric))
     return false;
   if (ids->ne[1] < kGroupedGluMinRows &&
       GroupedVectorRows(DecoderId::kAffineSplit, static_cast<std::uint32_t>(gate->ne[0])) == 0)

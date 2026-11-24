@@ -182,6 +182,12 @@ LLMP_GGML_RECIPE(kNormAddNormBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConver
                    return RunNormAddNormBf16(launch, n[0], n[1], n[2], n[3], n[4], n[5]);
                  }))
 
+LLMP_GGML_RECIPE(kNormAddNormF32Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "NormAddNormF32Kernel: ggml.rms_norm_mul_add.fused + optional 1-element scalar "
+                 "mul + ggml.rms_norm_mul.fused with F32 outputs; paired by lowering",
+                 0, ([](ConstNodes n) { return CheckNormAddNormF32(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunNormAddNormF32(launch, n); }))
+
 LLMP_GGML_RECIPE(kNormAddNormScaleBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "NormAddNormScaleBf16Kernel: ggml.rms_norm_mul_add.fused + ggml.rms_norm + "
                  "ggml.scale + ggml.mul + llmp.bf16 in one launch; paired by lowering",

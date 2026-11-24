@@ -4740,6 +4740,34 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kNormAddNormBf16Name, std::move(want), origins); !e) return e;
       continue;
     }
+    if (impl.name == kGemmaNormAddName && want.size() == 3 && i + 2 < plan_.steps.size() &&
+        !consumed[i + 1] && !consumed[i + 2] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == kMulName &&
+        registry_.at(plan_.steps[i + 2].implementation).name == kRmsNormMulFused &&
+        same_context(i, i + 1) && same_context(i, i + 2) && wanted[i + 1].size() == 1 &&
+        wanted[i + 2].size() == 2 && mul_dead(i, want[2], wanted[i + 1][0])) {
+      std::vector<ggml_tensor*> chain{want[0],          want[1],          want[2],
+                                      wanted[i + 1][0], wanted[i + 2][0], wanted[i + 2][1]};
+      std::vector<const ggml_tensor*> cnodes(chain.begin(), chain.end());
+      if (NormAddNormF32Pairs(cnodes)) {
+        const std::array origins{i, i + 1, i + 2};
+        if (auto e = emit(kNormAddNormF32Name, std::move(chain), origins); !e) return e;
+        continue;
+      }
+    }
+    if (impl.name == kGemmaNormAddName && want.size() == 3 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused &&
+        same_context(i, i + 1) && wanted[i + 1].size() == 2) {
+      std::vector<ggml_tensor*> chain{want[0], want[1], want[2], wanted[i + 1][0],
+                                      wanted[i + 1][1]};
+      std::vector<const ggml_tensor*> cnodes(chain.begin(), chain.end());
+      if (NormAddNormF32Pairs(cnodes)) {
+        const std::array origins{i, i + 1};
+        if (auto e = emit(kNormAddNormF32Name, std::move(chain), origins); !e) return e;
+        continue;
+      }
+    }
     if (impl.name == kConcatName && want.size() == 1) {
       // Collect a chain of consecutive dim-1 F32 concats whose intermediates are dead,
       // plus an optional trailing llmp.bf16 whose F32 concat input is dead.
@@ -7680,6 +7708,11 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (!measuring)
         valid = CheckNormAddNormBf16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3],
                                      step.nodes[4], step.nodes[5]);
+    } else if (step.implementation == kNormAddNormF32Name) {
+      if (!measuring) {
+        std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+        valid = CheckNormAddNormF32(cnodes);
+      }
     } else if (step.implementation == kNormAddNormScaleBf16Name) {
       if (step.nodes.size() != 7)
         return Refused("a post-norm-add/scaled-norm-BF16 step without its seven nodes");

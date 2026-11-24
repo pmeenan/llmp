@@ -113,7 +113,6 @@ enum class AffinePackKind : std::uint8_t {
   kGptqZeros,
   kTransposeScales,
   kRowPackedCodes,
-  kSymmetricMidpointZeros,
   kDeinterleaveRows,
   // A stacked table of `planes` planes of 2k rows of `n` elements (each
   // `scale_bytes` wide) whose rows interleave two halves (row 2i of the
@@ -203,12 +202,11 @@ struct Tensor {
 std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor);
 
 // Whether two tensors of one identical source extent may overlap: either is
-// a pack whose halves read the same bytes (a deinterleave, midpoint zeros),
-// or both transpose planes of one source (columns of one stacked run).
+// a pack whose halves read the same bytes (a deinterleave), or both transpose
+// planes of one source (columns of one stacked run).
 inline bool MaySharePayload(const Tensor& a, const Tensor& b) {
   const auto halves = [](const Tensor& t) {
-    return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
-                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
+    return t.affine_pack && t.affine_pack->kind == AffinePackKind::kDeinterleaveRows;
   };
   const auto planes = [](const Tensor& t) {
     return t.affine_pack && t.affine_pack->kind == AffinePackKind::kTransposePlanes;

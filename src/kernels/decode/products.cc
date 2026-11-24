@@ -337,12 +337,20 @@ Status GatherInput(const Operand& op, const float* x, std::uint64_t rows, std::u
 // prepares the input itself, to the same values).
 void* PreparedInput(const void* scratch, std::uint64_t have, std::uint64_t at, std::uint64_t k,
                     std::uint64_t rows, std::uint64_t inputs, const float* x, std::uint64_t x_bytes,
-                    const float* y, std::uint64_t y_bytes) {
+                    const float* y, std::uint64_t y_bytes, std::uint64_t* bytes_out) {
+  *bytes_out = 0;
   const std::uint64_t need = AffinePreparedBytes(k, rows, inputs);
   if (scratch == nullptr || need == 0 || at > have || have - at < need) return nullptr;
+  const std::uint64_t want = std::min(have - at, std::max(need, AffineStreamKBytes(rows)));
   auto* base = static_cast<std::byte*>(const_cast<void*>(scratch)) + at;
-  if (!Aligned(base, 16) || !Apart(base, need, x, x_bytes) || !Apart(base, need, y, y_bytes))
-    return nullptr;
+  if (!Aligned(base, 16) || !Apart(base, want, x, x_bytes) || !Apart(base, want, y, y_bytes)) {
+    if (want == need || !Aligned(base, 16) || !Apart(base, need, x, x_bytes) ||
+        !Apart(base, need, y, y_bytes))
+      return nullptr;
+    *bytes_out = need;
+    return base;
+  }
+  *bytes_out = want;
   return base;
 }
 constexpr std::uint64_t Align256(std::uint64_t bytes) { return (bytes + 255U) / 256U * 256U; }
@@ -356,7 +364,9 @@ std::uint64_t AffineVectorScratch(const format::TensorFormat& format, std::uint6
   const bool permuted = *id == DecoderId::kAffinePermuted;
   const std::uint64_t gather =
       !permuted ? 0 : Align256(glu ? PermutedGluScratch(k, rows) : PermutedProductScratch(k, rows));
-  return gather + AffinePreparedBytes(k, rows, permuted && glu ? 2 : 1);
+  const std::uint64_t prepared = AffinePreparedBytes(k, rows, permuted && glu ? 2 : 1);
+  if (prepared == 0) return gather;
+  return gather + std::max(prepared, AffineStreamKBytes(rows));
 }
 
 std::uint64_t PermutedProductScratch(std::uint64_t k, std::uint64_t rows) {
@@ -402,10 +412,10 @@ Status RunVector(const Product& p, Stream stream) {
   Args a;
   if (id == DecoderId::kAffineSplit) {
     const bool permuted = x != p.x;
-    a.prepared = PreparedInput(
-        p.scratch, p.scratch_bytes, permuted ? Align256(PermutedProductScratch(op->k, p.rows)) : 0,
-        op->k, p.rows, 1, p.x, p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
-    a.prepared_bytes = a.prepared != nullptr ? AffinePreparedBytes(op->k, p.rows, 1) : 0;
+    a.prepared = PreparedInput(p.scratch, p.scratch_bytes,
+                               permuted ? Align256(PermutedProductScratch(op->k, p.rows)) : 0,
+                               op->k, p.rows, 1, p.x, p.rows * p.x_stride * 4, p.y,
+                               p.rows * p.y_stride * 4, &a.prepared_bytes);
   }
   a.w = *op;
   a.first = static_cast<std::uint32_t>(p.first);
@@ -1407,11 +1417,10 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   Args a;
   if (g == DecoderId::kAffineSplit && u == DecoderId::kAffineSplit) {
     const std::uint64_t inputs = ux != gx ? 2 : 1;
-    a.prepared =
-        PreparedInput(p.scratch, p.scratch_bytes,
-                      gate_permuted ? Align256(PermutedGluScratch(gate->k, p.rows)) : 0, gate->k,
-                      p.rows, inputs, p.x, p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
-    a.prepared_bytes = a.prepared != nullptr ? AffinePreparedBytes(gate->k, p.rows, inputs) : 0;
+    a.prepared = PreparedInput(p.scratch, p.scratch_bytes,
+                               gate_permuted ? Align256(PermutedGluScratch(gate->k, p.rows)) : 0,
+                               gate->k, p.rows, inputs, p.x, p.rows * p.x_stride * 4, p.y,
+                               p.rows * p.y_stride * 4, &a.prepared_bytes);
   }
   a.w = *gate;
   a.w2 = *up;

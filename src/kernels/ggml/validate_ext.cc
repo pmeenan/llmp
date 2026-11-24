@@ -2266,6 +2266,90 @@ std::expected<void, KernelFailure> CheckNormAddNormBf16(const ggml_tensor* norm1
   return {};
 }
 
+bool NormAddNormF32Pairs(std::span<const ggml_tensor* const> nodes) {
+  const bool scaled = nodes.size() == 6;
+  if (nodes.size() != 5 && !scaled) return false;
+  const ggml_tensor* norm1 = nodes[0];
+  const ggml_tensor* mul1 = nodes[1];
+  const ggml_tensor* add1 = nodes[2];
+  const ggml_tensor* scale_mul = scaled ? nodes[3] : nullptr;
+  const ggml_tensor* norm2 = nodes[scaled ? 4 : 3];
+  const ggml_tensor* mul2 = nodes[scaled ? 5 : 4];
+  if (norm1 == nullptr || mul1 == nullptr || add1 == nullptr || norm2 == nullptr ||
+      mul2 == nullptr || norm1->op != GGML_OP_RMS_NORM || mul1->op != GGML_OP_MUL ||
+      add1->op != GGML_OP_ADD || (mul1->src[0] != norm1 && mul1->src[1] != norm1) ||
+      (add1->src[0] != mul1 && add1->src[1] != mul1) || norm2->op != GGML_OP_RMS_NORM ||
+      mul2->op != GGML_OP_MUL || (mul2->src[0] != norm2 && mul2->src[1] != norm2))
+    return false;
+  const ggml_tensor* out1 = add1;
+  if (scaled) {
+    if (scale_mul == nullptr || scale_mul->op != GGML_OP_MUL ||
+        (scale_mul->src[0] != add1 && scale_mul->src[1] != add1))
+      return false;
+    const ggml_tensor* sc = scale_mul->src[0] == add1 ? scale_mul->src[1] : scale_mul->src[0];
+    if (sc == nullptr || sc->type != GGML_TYPE_F32 || ggml_nelements(sc) != 1 ||
+        scale_mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale_mul) ||
+        !ggml_are_same_shape(scale_mul, add1))
+      return false;
+    out1 = scale_mul;
+  }
+  if (norm2->src[0] != out1) return false;
+  const ggml_tensor* x1 = norm1->src[0];
+  const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+  const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+  const ggml_tensor* w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+  return x1 != nullptr && w1 != nullptr && res != nullptr && w2 != nullptr &&
+         x1->type == GGML_TYPE_F32 && w1->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 &&
+         add1->type == GGML_TYPE_F32 && w2->type == GGML_TYPE_F32 && mul2->type == GGML_TYPE_F32 &&
+         x1->ne[2] == 1 && x1->ne[3] == 1 && ggml_is_contiguous(add1) && ggml_is_contiguous(mul2) &&
+         ggml_are_same_shape(x1, add1) && ggml_are_same_shape(res, add1) &&
+         ggml_are_same_shape(mul2, add1) && x1->nb[0] == sizeof(float) &&
+         x1->nb[1] % sizeof(float) == 0 && res->nb[0] == sizeof(float) &&
+         res->nb[1] % sizeof(float) == 0 && w1->ne[0] == x1->ne[0] &&
+         ggml_nelements(w1) == w1->ne[0] && w1->nb[0] == sizeof(float) && w2->ne[0] == x1->ne[0] &&
+         ggml_nelements(w2) == w2->ne[0] && w2->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tensor* const> nodes) {
+  if (!NormAddNormF32Pairs(nodes))
+    return Rejected("llmp.norm_add_norm_f32 requires packed 2-D F32 post-norm add into pre-norm");
+  const bool scaled = nodes.size() == 6;
+  const ggml_tensor* norm1 = nodes[0];
+  const ggml_tensor* mul1 = nodes[1];
+  const ggml_tensor* add1 = nodes[2];
+  const ggml_tensor* scale_mul = scaled ? nodes[3] : nullptr;
+  const ggml_tensor* norm2 = nodes[scaled ? 4 : 3];
+  const ggml_tensor* mul2 = nodes[scaled ? 5 : 4];
+  if (auto checked = CheckRmsNorm(norm1); !checked) return checked;
+  if (auto checked = CheckBinary(mul1, GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckBinary(add1, GGML_OP_ADD); !checked) return checked;
+  if (scaled) {
+    if (auto checked = CheckBinary(scale_mul, GGML_OP_MUL); !checked) return checked;
+  }
+  if (auto checked = CheckRmsNormMul(norm2, mul2); !checked) return checked;
+  const ggml_tensor* x1 = norm1->src[0];
+  const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+  const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
+  const ggml_tensor* sc =
+      scaled ? (scale_mul->src[0] == add1 ? scale_mul->src[1] : scale_mul->src[0]) : nullptr;
+  const ggml_tensor* out1 = scaled ? scale_mul : add1;
+  const ggml_tensor* w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+  // In-place exact aliasing (out1 == res or out1 == x1; mul2 == x1 or mul2 == res)
+  // is safe because x1 and res are read before out1/mul2 are written and never
+  // re-read after; reject partial overlaps and any overlap with weights/scale/each other.
+  const auto safe_alias = [](const ggml_tensor* dst, const ggml_tensor* src) {
+    return !detail::Overlap(dst, src) ||
+           (dst->data == src->data && ggml_is_contiguous(src) && ggml_are_same_shape(dst, src));
+  };
+  if (!safe_alias(out1, x1) || !safe_alias(out1, res) || detail::Overlap(out1, w1) ||
+      detail::Overlap(out1, w2) || (sc != nullptr && detail::Overlap(out1, sc)) ||
+      detail::Overlap(out1, mul2) || !safe_alias(mul2, x1) || !safe_alias(mul2, res) ||
+      detail::Overlap(mul2, w1) || detail::Overlap(mul2, w2) ||
+      (sc != nullptr && detail::Overlap(mul2, sc)))
+    return Rejected("llmp.norm_add_norm_f32 outputs overlap an operand");
+  return {};
+}
+
 bool NormAddNormScaleBf16Pairs(const ggml_tensor* norm1, const ggml_tensor* mul1,
                                const ggml_tensor* add1, const ggml_tensor* norm2,
                                const ggml_tensor* scale2, const ggml_tensor* mul2,

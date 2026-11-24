@@ -1770,7 +1770,6 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
   if (q.scheme == QuantScheme::kAwq || q.scheme == QuantScheme::kGptq ||
       q.scheme == QuantScheme::kCompressedPack) {
     std::uint64_t budget = kMatchBudget;
-    std::vector<Tensor> synthesized_zeros;
     for (std::size_t i = 0; i < tensors.size(); ++i) {
       const std::string_view name = tensors[i].name;
       std::string module;
@@ -2024,6 +2023,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
                   .group = group,
                   .scale = scale_type,
                   .zero_point = true,
+                  .symmetric = !zero_idx.has_value(),
               },
           .layout = format::Layout::kSplit,
           .shape = {.ne = {K, N, 1, 1}, .rank = 2},
@@ -2086,29 +2086,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
             .gptq_v1_offset = gptq_v1_offset,
             .row_packed_zeros = z_row_packed,
         };
-      } else {
-        Tensor z;
-        z.name = module + ".weight_zero";
-        z.extent = s.extent;
-        z.dims = {N, ((G * bits) + 7) / 8};
-        z.dtype = "U8";
-        z.format = f;
-        z.part = format::PartRole::kZeros;
-        z.experts = false;
-        z.affine_pack = AffinePackInfo{
-            .kind = AffinePackKind::kSymmetricMidpointZeros,
-            .k = K,
-            .n = N,
-            .group = group,
-            .bits = bits,
-            .scale_bytes = scale_bytes,
-            .gptq_v1_offset = false,
-        };
-        synthesized_zeros.push_back(std::move(z));
       }
     }
-    tensors.insert(tensors.end(), std::make_move_iterator(synthesized_zeros.begin()),
-                   std::make_move_iterator(synthesized_zeros.end()));
     return {};
   }
   // An NVFP4 weight without a tensor scale of its own takes its nearest

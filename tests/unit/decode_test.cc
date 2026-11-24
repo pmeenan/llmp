@@ -871,11 +871,11 @@ TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCe
                                         true));
     EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kGlu, 84 * 1024 * sm,
                                          4, true));
-    // Short-K plain: 682 KiB/SM at 1-2 rows, 21 KiB/SM at 4-8 rows, 32 at 16 rows.
-    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 21 * 1024 * sm,
+    // Short-K plain: 682 KiB/SM at 1-2 rows, 128 KiB/SM at 4 rows, 21 at 8 rows, 32 at 16 rows.
+    EXPECT_TRUE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 128 * 1024 * sm,
                                         4, true, 2560));
-    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain, 20 * 1024 * sm,
-                                         4, true, 2560));
+    EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain,
+                                         127 * 1024 * sm, 4, true, 2560));
     EXPECT_FALSE(decode::AffineTilesRule(121, 48, 4, false, AffineTilesKind::kPlain,
                                          266 * 1024 * sm, 2, true, 2560));
     // Long-K plain (K >= 8192): 85 KiB/SM at 1-2 rows (row-blind and by-rows agree at 1 row).

@@ -266,8 +266,8 @@ std::expected<FragmentOut, std::string> BlockEmit(Fragment& f) {
                                      in.layer * row * sd.nb[0]));
   if (f.narrowed) slice = b.GetRows(slice, f.step.OutputRows());
   const ir::TensorId x = f.stream;
-  ir::TensorId g = b.Unary(b.MatMul(f.Weight(kGate), x), ir::UnaryFn::kGeluTanh);
-  g = b.Mul(g, slice);
+  const ir::TensorId g =
+      b.Glu(b.MatMul(f.Weight(kGate), x), slice, {.kind = ir::GluKind::kGeGluTanh});
   ir::TensorId p = b.MatMul(f.Weight(kBlockProjection), g);
   p = b.Mul(b.RmsNorm(p, F32(in.params.Real("eps"))), NormScale(b, f.Weight(kPostNorm)));
   return FragmentOut{.stream = b.Add(x, p)};

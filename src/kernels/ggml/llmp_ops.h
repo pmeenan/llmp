@@ -918,6 +918,15 @@ std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggm
                                                       ggml_tensor* bf16);
 inline constexpr std::string_view kNormAddNormBf16Name = "llmp.norm_add_norm_bf16";
 
+// Fuse post-norm residual add (ggml.rms_norm_mul_add.fused) + optional 1-element
+// F32 scalar mul (layer_scalar) + following pre-norm (ggml.rms_norm_mul.fused)
+// with F32 outputs, keeping the residual sum in registers.
+bool NormAddNormF32Pairs(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
+                                                     std::span<ggml_tensor* const> nodes);
+inline constexpr std::string_view kNormAddNormF32Name = "llmp.norm_add_norm_f32";
+
 // G4-NV-26B-PF2: fuse post-norm residual add (ggml.rms_norm_mul_add.fused) with
 // the following router norm+scale+mul+bf16 (ggml.rms_norm + ggml.scale + ggml.mul +
 // llmp.bf16) so the residual sum is normed in registers without re-reading it.

@@ -366,10 +366,13 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
         !parts->Find(PartRole::kBlockScales))) ||
       (single_block_fp8 && (parts->size() != 2 || !parts->Find(PartRole::kCodes) ||
                             !parts->Find(PartRole::kBlockScales))) ||
-      (affine && (parts->size() != 3 || !parts->Find(PartRole::kCodes) ||
-                  !parts->Find(PartRole::kBlockScales) ||
-                  !(format.params.zero_point ? parts->Find(PartRole::kZeros)
-                                             : parts->Find(PartRole::kBiases))))) {
+      (affine && ((format.params.zero_point && format.params.symmetric)
+                      ? (parts->size() != 2 || !parts->Find(PartRole::kCodes) ||
+                         !parts->Find(PartRole::kBlockScales))
+                      : (parts->size() != 3 || !parts->Find(PartRole::kCodes) ||
+                         !parts->Find(PartRole::kBlockScales) ||
+                         !(format.params.zero_point ? parts->Find(PartRole::kZeros)
+                                                    : parts->Find(PartRole::kBiases)))))) {
     return Refuse("head permutation lacks complete format parts");
   }
   if (key_heads == 0 || value_heads == 0 || value_heads % key_heads != 0 || head_elements == 0 ||
@@ -387,7 +390,7 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
         (format.encoding == Encoding::kMxfp8 && head_elements % 32 != 0) ||
         (affine && (head_elements % format.params.group != 0 ||
                     head_elements % (8 / format.params.bits) != 0 ||
-                    (format.params.zero_point &&
+                    (format.params.zero_point && !format.params.symmetric &&
                      (head_elements / format.params.group) % (8 / format.params.bits) != 0)))) {
       return Refuse("column heads must cover the row and whole scale blocks");
     }
@@ -460,31 +463,6 @@ std::expected<std::optional<CopyRun>, Error> HeadPermutationCursor::Next(
   run.bytes = std::min(run.bytes, maximum_bytes);
   next_ += run.bytes;
   return std::optional(run);
-}
-
-std::expected<void, Error> RepackAffinePart(const AffinePackInfo& spec,
-                                            std::span<const std::byte> src,
-                                            std::span<std::byte> dst) {
-  if (spec.group == 0 || spec.k % spec.group != 0) {
-    return Refuse("invalid affine group geometry");
-  }
-  const std::uint64_t G = spec.k / spec.group;
-  if (spec.kind == AffinePackKind::kSymmetricMidpointZeros) {
-    if (spec.bits != 4 && spec.bits != 8) {
-      return std::unexpected(Error{.rule = Rule::kUnsupported,
-                                   .reason = "symmetric midpoint zeros only supports 4 or 8 bits"});
-    }
-    const std::uint64_t expected_src = spec.n * G * spec.scale_bytes;
-    const std::uint64_t expected_dst = spec.n * (((G * spec.bits) + 7) / 8);
-    if (src.size() != expected_src || dst.size() != expected_dst) {
-      return Refuse("invalid buffer sizes for symmetric midpoint zeros");
-    }
-    const std::byte fill_val = (spec.bits == 4) ? std::byte{0x88} : std::byte{0x80};
-    std::ranges::fill(dst, fill_val);
-    return {};
-  }
-  return std::unexpected(Error{.rule = Rule::kUnsupported,
-                               .reason = "unsupported affine pack kind in RepackAffinePart"});
 }
 
 }  // namespace llmp::import

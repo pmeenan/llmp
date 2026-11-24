@@ -414,14 +414,18 @@ struct AffineSplit {
     std::int32_t z = 0;
     float b = 0.0f;
     if (zero_point) {
-      const std::uint64_t groups = p.k / p.group;
-      const std::uint64_t zero_row = ((groups * p.bits) + 7) / 8;
-      const std::uint8_t* z_base = p.biases + (row * zero_row);
-      if (p.bits == 4) {
-        const std::uint32_t zb = Byte(z_base + (g / 2U));
-        z = static_cast<std::int32_t>((g & 1U) != 0 ? (zb >> 4U) & 15U : (zb & 15U));
+      if (p.biases == nullptr) {
+        z = static_cast<std::int32_t>(1U << (p.bits - 1U));
       } else {
-        z = static_cast<std::int32_t>(Byte(z_base + g));
+        const std::uint64_t groups = p.k / p.group;
+        const std::uint64_t zero_row = ((groups * p.bits) + 7) / 8;
+        const std::uint8_t* z_base = p.biases + (row * zero_row);
+        if (p.bits == 4) {
+          const std::uint32_t zb = Byte(z_base + (g / 2U));
+          z = static_cast<std::int32_t>((g & 1U) != 0 ? (zb >> 4U) & 15U : (zb & 15U));
+        } else {
+          z = static_cast<std::int32_t>(Byte(z_base + g));
+        }
       }
     } else if (p.biases != nullptr) {
       if (scale_elem == 3U) {

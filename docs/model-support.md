@@ -1872,19 +1872,20 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   byte-identical beside another peer and a repeat is byte-identical. Its image rows
   attend causally (mtmd's rule for the 1536/2560-wide LLMs). Speed is not gated
   (the towers run as their single-encoder stages do).
-- **Quality-gated, speed open (F16e-E4B-CT, 2026-11-23):** E4B qat w4a16 compressed-tensors
-  (`google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa`, artifact `0cf9d0bd…`, symmetric 4-bit `g32`)
-  passes quality against `vLLM v0.33.0` (`0` hard mismatches, mean |dNLL| `0.04062–0.04067`, PPL
-  `+0.041%` to `+0.123%` across `n512`/`n8`/`n1`, 5,115 turn rows) and exact-weights `transformers`
-  FP32 on the same checkpoint (`0` hard mismatches, mean |dNLL| `0.00892` / `0.00157` / `0.00093`
-  vs vLLM `0.04066`, **4.5×–44× closer** to FP32 truth than BF16 vLLM), and passes 4-slot
-  contamination (`--slots 4 --context 8192`: 4/4 `order`, `same_prompt_identical=true`, 4/4
-  `max_abs_nll_diff=0.0`). Matched D-085 speed vs `vLLM v0.33.0` on `spark-b` passes 8K prefill
-  (`6,019.6` vs `5,857.7` = `1.028×`), 8K decode (`44.70` vs `47.29` = `0.945×`), and C1 (`46.06`
-  vs `50.33` = `0.915×`), and **FAILS** C2 (`71.30` vs `109.58` = `0.651×`) and C4 (`101.66` vs
-  `210.24` = `0.484×`) because `src/kernels/decode/affine_tiles.h` (`kAffineTilesData`) has no
-  `groups = 4, offset = false` (`g32` symmetric) tile entry and falls back to the scalar F32
-  decode kernel (plus K2 group-4 attention). **Not approved** in `approvals.cc`
+- **Quality-gated, speed open (F16e-E4B-CT / F16e-E4B-CT-SPEED2, 2026-11-23):** E4B qat w4a16
+  compressed-tensors (`google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa`, re-imported without synthesized
+  zeros as `0cf9d0bd…`, symmetric 4-bit `g32`) passes quality against `vLLM v0.33.0` (`0` hard
+  mismatches, mean |dNLL| `0.04066–0.04072`, PPL `+0.041%` to `+0.067%` across `n512`/`n8`/`n1`,
+  5,115 turn rows; `f16e-ct-sp2-qgate2`/`qgate3`) and exact-weights `transformers` FP32 on the same
+  checkpoint (`0` hard mismatches), and passes 4-slot contamination (`--slots 4 --context 8192`:
+  4/4 `order`, `same_prompt_identical=true`, 4/4 `max_abs_nll_diff=0.0`). Folded interleaved ABBA
+  speed vs `vLLM v0.33.0` on `spark-b` (`f16e-ct-sp2-abba2`, ticket 4106) beats vLLM on 8K prefill
+  (`5,988.1` vs `5,848.3` = `1.024×`) and 8K decode (`47.82` vs `47.39` = `1.009×`), and improved
+  C1 (`49.65` vs `50.45` = `0.984×`, `+7.8%`), C2 (`96.08` vs `109.44` = `0.878×`, `+34.8%`), and
+  C4 (`169.51` vs `209.24` = `0.810×`, `+66.7%`) via symmetric midpoint zeros, Stream-K
+  with `CodePairScaledF16`, pipelined group-4 split-K FlashDecoding, `llmp.norm_add_norm_f32`, and
+  resident PLE placement; remains **open / not approved** in `approvals.cc` under the `>= 1.000×`
+  policy pending Marlin-style 16×64 tile-packed 4-bit layout and fused QKV projection
   ([report](experiments/m35-f16e-e4b-ct/README.md)).
 - **Not gated:** E2B w4a16 compressed-tensors and the other archived E2B and E4B formats
   normalize (`Gemma4SmallModelsTest`) but are not gated.

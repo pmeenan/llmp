@@ -221,7 +221,7 @@ struct PreparedPlacement {
 std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     ComponentHold& hold, const ja::Artifact& artifact, const ja::Artifact* draft_artifact,
     StoredComponentBindings& bindings, std::span<const planner::StepShape> setup,
-    [[maybe_unused]] bool indexed_masks) {
+    [[maybe_unused]] bool indexed_masks, std::uint64_t node_budget) {
   // Each weight's place, by what the steps bind (the head's included;
   // a state-only prompt chunk binds a subset), and a head row's width:
   // its logits' (the head's vocabulary).
@@ -236,14 +236,18 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
   }
   // A table read by rows only where that holds less than the table (its
   // landing and slots for the most lookups a setup shape makes,
-  // engine::RowPagingPays); a smaller one stays resident with its group,
-  // so no step waits on its reads.
+  // engine::RowPagingPays) AND keeping the artifact resident would not fit
+  // comfortably in the node's memory budget; otherwise it stays resident in
+  // its normal evictable VMM weight group, so no step waits on O_DIRECT reads.
   {
     const auto& rows = bindings.rows;
     std::vector<engine::RunnerConfig::RowTable> paged;
     for (const auto& row : rows) {
       const ja::Artifact& owner =
           hold.spec.stages.at(row.weight.stage).artifact == 0 ? artifact : *draft_artifact;
+      std::uint64_t owner_bytes = 0;
+      for (const auto& res : owner.resources()) owner_bytes += res.bytes.value();
+      if (node_budget > 0 && owner_bytes <= node_budget / 4U) continue;
       std::uint64_t lookups = 0, table = 0, row_bytes = 0;
       for (const planner::StepShape& s : setup)
         if (s.stage == row.weight.stage)
@@ -1193,9 +1197,14 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         options.bidirectional_spans);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
+    const std::uint64_t resident_budget =
+        node.budget().value() != 0
+            ? node.budget().value()
+            : (options.automatic_startup_cap != 0 ? options.automatic_startup_cap
+                                                  : platform::AvailableMemoryBytes().value_or(0));
     auto placed =
         PrepareComponentPlacement(*hold, *artifact, drafter ? &*drafter : nullptr, *stored_bindings,
-                                  setup, serving_policy->indexed_masks());
+                                  setup, serving_policy->indexed_masks(), resident_budget);
     if (!placed) return Error(placed.error());
     auto placements = std::move(placed->slabs);
     const auto logit_width = placed->logit_width;

@@ -88,3 +88,34 @@ Native decode step time grows linearly with batch size (`21.7 ms/step` at C1 →
 3. **Envelope `owners_alone` past 8,192 context (J3):** `gemma4.cc:347` forces `owners_alone = true` for `side.per_layer` targets above 8,192 context.
 
 **Disposition (D-128):** E4B w4a16 compressed-tensors is **quality-gated and contamination-clean**, passes 8K prefill (`1.028×`), 8K decode (`0.945×`), and C1 (`0.915×`), and **stays open (not approved in `approvals.cc`)** on the C2 (`0.651×`) and C4 (`0.484×`) decode speed gap until symmetric `g32` (`groups = 4, offset = false`) affine decode tiles (and/or K2 grouped attention) close it.
+
+## 6. F16e-E4B-CT-SPEED2: generic decode, attention, norm-fusion, symmetric-zero, and resident-PLE speedups (2026-11-23)
+
+Generic shared optimizations landed in this slice (all verified on `spark-b` against `vLLM v0.33.0` under the 2026-11-23 `>= 1.000×` per-cell policy):
+
+1. **Symmetric midpoint zeros (`EncodingParams::symmetric`):** `src/import/readers/hf_quant.cc` no longer synthesizes a `PartRole::kZeros` (`0x88`) tensor for symmetric compressed-tensors checkpoints (`format/encoding.h`, `format/tensor_format.cc`, `artifact/format_json.cc`, `import/transforms.cc`, `kernels/reference/decode.cc`, `kernels/decode/`). Re-importing `google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa` (`f16e-ct-sp2-imp-sym2`, ticket 3941, artifact `0cf9d0bd…`) eliminates `65.5 MB/step` of DRAM zero-point reads and `p.biases` loads across all affine decode kernels.
+2. **Stream-K + `CodePairScaledF16` + `Affine4G32DirectKernel`/`ShortK` (`src/kernels/decode/decode_affine.cu`, `templates.cuh`, `affine_tiles.h`, `launch.h`, `products.cc`):** low-register `VectorOutsKernel<AffineSplit, Cols, Outs, 1>`, `Affine4G32DirectKernel`/`SplitK`/`ShortK` for `g32` at `rows=2` and `K=256`, and 2-part prescaled F16 `AffineStreamKKernel` with exact warp-uniform `CodePairScaledF16` for symmetric `g32` BF16-scale weights. *(Note: the `f16e-ct-sp2-abba2` numbers below were measured while `VectorPath::kAutoRows` tested 1-part prescaled F16 `Half1`; per D-126 review, `Half1` was reverted back to exact 2-part `__half` before landing.)*
+3. **Zero-smem 4-token pipelined split-K FlashDecoding (`src/kernels/ggml/fattn_owner_common.cu`):** `flash_attn_owner_group4_splitk_f16<D, Bounded>` (`D=256, 512`, `GQA=4`) with inline mask range scan and batched 4-token online softmax rescaling.
+4. **Fused `llmp.norm_add_norm_f32` (`src/kernels/ggml/llmp_fused.cu`, `lower.cc`, `validate_ext.cc`, `llmp_ops.h`, `recipe_entries.inc`) + GeGLU (`src/components/per_layer.cc`):** fuses 5-node `NormAdd+NormMul` and 6-node `NormAdd+ScalarMul+NormMul`, cutting per-layer launches from `25 -> 14` and `cudaGraphLaunch` CPU overhead from `545 us -> 76.5 us`.
+5. **Resident PLE table when artifact fits in `<= 25%` of node memory (`src/runtime/component_build.cc`) + vectorized `GatherKernel` (`src/kernels/paging/gather_rows.cu`):** keeps `embed_tokens_per_layer` (`5.6 GB`, total active footprint `10.50 GiB` on Spark's `107.55 GiB` budget) in its normal evictable VMM weight group instead of issuing per-step `O_DIRECT` SSD reads.
+
+### Verification (`spark-b`)
+
+- **Unit tests (`f16e-ct-sp2-qgate`, ticket 4074, `--gpu-functional`):** `decode_test` 9/9 PASS, `decode_gpu_test --gtest_filter="*Affine*"` 11/11 PASS, `ggml_ext_ops_test --gtest_filter="*NormAddNorm*:*FlashAttn*"` 8/8 PASS.
+- **Quality gate (`f16e-ct-sp2-qgate2` ticket 4079, `f16e-ct-sp2-qgate3` ticket 4090, `--gpu-functional`, 5,115 turn rows):**
+  - `native-n512` vs `vllm-b2560`: **0 hard mismatches**, PPL `42.5399` vs `42.5114` (`+0.067%`), mean \|dNLL\| `0.04072`; vs non-QAT BF16 `truth-default` (`f16e-ct-sp2-qgate2`, `rc 1`): **FAIL** on `max_hard_mismatches` (`716 > 714` by 2 rows of 5,115; PPL `42.5399` vs `72.4294`, `−41.267%`, mean \|dNLL\| `0.8309` — same QAT-vs-non-QAT zero-margin artifact as Section 2B).
+  - `native-n8` vs `vllm-b2560`: **0 hard mismatches**, PPL `42.5286` vs `42.5114` (`+0.041%`), mean \|dNLL\| `0.04067`; vs non-QAT BF16 `truth-default`: **PASS** (`713 <= 714` hard).
+  - `native-n1` vs `vllm-b2560`: **0 hard mismatches**, PPL `42.5286` vs `42.5114` (`+0.041%`), mean \|dNLL\| `0.04066`; vs non-QAT BF16 `truth-default`: **PASS** (`712 <= 714` hard).
+- **4-slot contamination (`f16e-ct-sp2-qgate3`, ticket 4090, `--slots 4 --context 8192`):** **PASS** — 4/4 `order` identical, `same_prompt_identical = true`, 4/4 `teacher_forced_solo_vs_batched` `mean_abs_nll_diff = 0.0`, `max_abs_nll_diff = 0.0`, `identical = true`.
+- **Folded exclusive `--gpu` interleaved ABBA speed gate (`f16e-ct-sp2-abba2`, ticket 4106; `native a -> vllm a -> vllm b -> native b`, page cache dropped before native arms, `--repeats 3`):**
+
+| Cell | Native median [min–max] | vLLM v0.33.0 median [min–max] | Ratio (native / vLLM) | Gain vs F16e-E4B-CT | `>= 1.000×` target |
+| --- | --- | --- | ---: | ---: | --- |
+| 8K prefill (tok/s, warm r1–2) | **5,988.1** [5,891.3–6,000.1] | **5,848.3** [5,818.1–5,860.0] | **1.024×** (disjoint) | −0.5% | **PASS** |
+| 8K decode (tok/s, warm r1–2) | **47.82** [47.49–48.20] | **47.39** [47.29–47.48] | **1.009×** (disjoint) | **+7.0%** | **PASS** |
+| C1 decode (1K prompt, 128 tok) | **49.65** [49.56–49.74] | **50.45** [50.42–50.48] | **0.984×** | **+7.8%** | **OPEN** (−0.32 ms/step) |
+| C2 decode (1K prompt, 128 tok) | **96.08** [95.76–96.40] | **109.44** [109.39–109.48] | **0.878×** | **+34.8%** | **OPEN** (−2.54 ms/step) |
+| C4 decode (1K prompt, 128 tok) | **169.51** [169.30–169.73] | **209.24** [209.00–209.47] | **0.810×** | **+66.7%** | **OPEN** (−4.48 ms/step) |
+
+- Whole-request batch wall cross-check (`f16e-ct-sp2-abba2`, lower is better): C1 `2.794 s` `[2.789–2.799]` vs vLLM `2.686 s` `[2.686–2.687]` (`0.961×`), C2 `3.045 s` `[3.043–3.047]` vs `2.640 s` `[2.637–2.643]` (`0.867×`), C4 `3.778 s` `[3.775–3.782]` vs `3.052 s` `[3.049–3.055]` (`0.808×`). `greedy_ok: true` on all cells. Peak `MemAvailable` drop (full `arm a + arm b` range): native `12.37–13.20 GiB` vs vLLM `77.56–78.77 GiB`.
+- **Remaining gap to `>= 1.000×` (D-128; stays open / not approved in `approvals.cc`):** `nsys` (`prof8` vs `vllm_c4.sqlite`) isolates the remaining C2/C4 gap to two structural levers: (a) Marlin-style 16×64 tile-packed 4-bit weight layout + 48-block persistent lock-free Stream-K kernel (our row-major `kSplit` kernels top out at `175–198 GB/s` vs Marlin's `216 GB/s` on GB10 LPDDR5X, `+1.8 ms/step` on `ffn_gate/up` + `ffn_down`), and (b) fused 3-output Q+K+V projection (`126` separate launches vs vLLM's `42`, `+0.8 ms/step`).

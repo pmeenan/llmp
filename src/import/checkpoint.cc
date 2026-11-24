@@ -65,7 +65,6 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
                4;
       }
       case AffinePackKind::kTransposeScales:
-      case AffinePackKind::kSymmetricMidpointZeros:
         return (tensor.affine_pack->k / tensor.affine_pack->group) * tensor.affine_pack->n *
                tensor.affine_pack->scale_bytes;
       case AffinePackKind::kDeinterleaveRows:

@@ -212,6 +212,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/decode/templates.cuh": {
         2560: "shared-memory stage of 64 rows of kTileK + 8 elements (Q35PF)",
         5120: "shared-memory stage of 128 rows of kTileK + 8 elements (Q35PF)",
+        0x64006400: "IEEE-754 F16x2 1024.0 magic constant for 4-bit nibble-to-F16 decode",
     },
     "src/kernels/ggml/fa2_prefill_kernels.cu": {102400: "100 KiB of shared memory a multiprocessor on sm_86 and sm_121 (the bands' devices), for the mask stage's occupancy check"},
     # Bit patterns: IEEE-754 / bfloat16 / FP8 / E8M0 masks, signs, NaNs and
@@ -278,6 +279,10 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x64006400: "F16 pair of 1024.0 (the magic exponent a 4-bit code is ORed into)",
         0x43004300: "BF16 pair of 128.0 (the magic exponent a 4-bit code is ORed into)",
         0x000F000F: "4-bit code mask in each half of a pair",
+        0x7FFF: "IEEE-754 BF16 magnitude mask (clears sign bit)",
+        0x3880: "IEEE-754 BF16 normal lower bound for exact F16 conversion (2^-14)",
+        0x4580: "IEEE-754 BF16 upper bound so 8 * scale stays within finite F16",
+        0x8888: "packed 4-bit symmetric zero-point nibble pattern (four 8s)",
         254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
         0x7F800000: "F32 infinity bit pattern: the bound of the finite test on the magnitude bits",
         4608: "AffineGroupedPipeKernel shared-memory A stage: 64 rows of kAfPipeBK + 8 BF16 elements (Q35-MLX-PF2)",

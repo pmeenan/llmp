@@ -30,7 +30,19 @@ __global__ void GatherKernel(const unsigned char* landing, const std::uint64_t* 
   const std::uint64_t source = sources[slot];
   const unsigned char* from = landing + source;
   unsigned char* to = slots + (static_cast<std::uint64_t>(slot) * row_bytes);
-  for (std::uint32_t i = threadIdx.x; i < row_bytes; i += blockDim.x) {
+  const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(from) & 15U) == 0U) &&
+                         ((reinterpret_cast<std::uintptr_t>(to) & 15U) == 0U);
+  std::uint32_t offset = 0;
+  if (aligned16) {
+    const std::uint32_t n16 = row_bytes >> 4U;
+    const auto* src16 = reinterpret_cast<const uint4*>(from);
+    auto* dst16 = reinterpret_cast<uint4*>(to);
+    for (std::uint32_t i = threadIdx.x; i < n16; i += blockDim.x) {
+      dst16[i] = src16[i];
+    }
+    offset = n16 << 4U;
+  }
+  for (std::uint32_t i = offset + threadIdx.x; i < row_bytes; i += blockDim.x) {
     to[i] = from[i];
   }
 }

@@ -1193,8 +1193,9 @@ std::expected<void, Error> PermuteActOrder(Checkpoint& c, std::size_t codes, std
     t.format = permuted;
     ++moved;
   }
-  // Codes, scales and zero points (read or synthesized), or biases.
-  if (moved != 3) {
+  // Codes, scales, and (unless symmetric) zero points or biases.
+  const std::size_t expected_parts = split.params.symmetric ? 2U : 3U;
+  if (moved != expected_parts) {
     // NOLINTNEXTLINE(readability-suspicious-call-argument)
     return Fail(Rule::kQuantization, "act-order weight lacks its scale or zero-point part", kNoItem,
                 ItemKind::kTensor, codes);

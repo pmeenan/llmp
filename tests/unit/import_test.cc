@@ -2562,14 +2562,12 @@ TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
     EXPECT_EQ(ps.format.encoding, Encoding::kAffine);
     EXPECT_FALSE(ps.affine_pack.has_value());
 
-    // Synthesized symmetric midpoint zeros
-    const Tensor& pz = Named(*c_row, "m.weight_zero");
-    EXPECT_EQ(pz.format.encoding, Encoding::kAffine);
-    ASSERT_TRUE(pz.affine_pack.has_value());
-    EXPECT_EQ(pz.affine_pack->kind, AffinePackKind::kSymmetricMidpointZeros);
-    EXPECT_EQ(pz.affine_pack->n, 2U);
-    EXPECT_EQ(pz.affine_pack->k, 64U);
-    EXPECT_EQ(pz.extent, ps.extent);
+    // Symmetric midpoint zeros are encoded via EncodingParams::symmetric without
+    // synthesizing a physical zero-point tensor.
+    EXPECT_TRUE(pw.format.params.symmetric);
+    EXPECT_EQ(std::ranges::find_if(c_row->tensors,
+                                   [](const Tensor& t) { return t.name == "m.weight_zero"; }),
+              c_row->tensors.end());
 
     // Column packed codes (kGptqCodes): weight_packed is [K / pack, N] = [8, 2]
     // weight_scale is [G, N] = [2, 2]
@@ -2608,11 +2606,10 @@ TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
     EXPECT_EQ(lw.affine_pack->n, 16U);
     EXPECT_EQ(lw.affine_pack->k, 64U);
 
-    const Tensor& lz = Named(*c_large, "m.weight_zero");
-    ASSERT_TRUE(lz.affine_pack.has_value());
-    EXPECT_EQ(lz.affine_pack->kind, AffinePackKind::kSymmetricMidpointZeros);
-    EXPECT_EQ(lz.affine_pack->n, 16U);
-    EXPECT_EQ(lz.affine_pack->k, 64U);
+    EXPECT_TRUE(lw.format.params.symmetric);
+    EXPECT_EQ(std::ranges::find_if(c_large->tensors,
+                                   [](const Tensor& t) { return t.name == "m.weight_zero"; }),
+              c_large->tensors.end());
   }
 }
 

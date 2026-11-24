@@ -141,11 +141,14 @@ struct EncodingParams {
   bool tensor_scale = false;            // NVFP4: an F32 scale per matrix
   // Affine: bits a code (1 to 8), values a group (a multiple of 8, which
   // ne[0] is a multiple of), the scales' (and biases') element type, and
-  // zero points (kZeros) rather than biases (kBiases).
+  // zero points (kZeros) rather than biases (kBiases); when `symmetric` is
+  // true alongside `zero_point`, the zero point is implicitly 1 << (bits - 1)
+  // and no kZeros part is stored.
   std::uint8_t bits = 0;
   std::uint32_t group = 0;
   AffineScale scale = AffineScale::kNone;
   bool zero_point = false;
+  bool symmetric = false;
   // Affine: the model computes in F16 (its config's `torch_dtype` or
   // `dtype` is float16, recorded at import), so the tile products round
   // their inputs and decoded weights to F16, not BF16 (F11-2a). The

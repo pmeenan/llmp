@@ -223,6 +223,18 @@ constexpr std::uint64_t AffinePreparedBytes(std::uint64_t k, std::uint64_t rows,
          AffinePreparedAlign(inputs * rows * 4U);
 }
 
+// Stream-K partial-sum scratch for AffineVectorKernel: at most
+// 2 * kAffineMaxStreamKBlocks partial tile-group slots (64 floats per batch row
+// each) plus row scales (at most 2 inputs * rows floats), 256-byte aligned.
+inline constexpr std::uint32_t kAffineMaxStreamKBlocks = 256;
+constexpr std::uint64_t AffineStreamKPartialsBytes(std::uint64_t rows) {
+  return AffinePreparedAlign(2U * std::uint64_t{kAffineMaxStreamKBlocks} * 64U * rows * 4U);
+}
+constexpr std::uint64_t AffineStreamKBytes(std::uint64_t rows) {
+  if (rows == 0) return 0;
+  return AffineStreamKPartialsBytes(rows) + AffinePreparedAlign(2U * rows * 4U);
+}
+
 // An act-order product's input (D-133): out[t, i] = x[t, order[i]] for i < k,
 // t < rows (0 where order[i] >= k), row t of out at out + t * k.
 struct GatherColumnsArgs {

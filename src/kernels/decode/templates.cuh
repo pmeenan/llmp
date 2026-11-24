@@ -551,7 +551,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
 // segments' weights are loaded before any is summed (VectorOutsOf picks it).
 template <class D, int Cols, int Outs, int Depth>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args a) {
-  static_assert(Outs > 1 && Cols > 1 && Depth >= 1);
+  static_assert(Outs >= 1 && Cols > 1 && Depth >= 1);
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warps = blockDim.x >> 5U;
   const std::uint32_t n0 = ((blockIdx.x * warps) + (threadIdx.x >> 5U)) * Outs;
@@ -786,6 +786,137 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       }
     }
     seg = segs;
+  } else if constexpr (std::is_same_v<D, AffineSplit> && Depth == 1) {
+    // Low-register 4-bit affine path: keep packed uint2 codes (8 regs for
+    // Outs=4 instead of 64 floats), hoist format metadata out of the k loop,
+    // and share each x float4 load across all Outs output rows. Exact same
+    // fmaf sequence per (o, t), bit for bit.
+    if (a.w.bits == 4U) {
+      const std::uint8_t scale_elem = a.w.scale_type & kAffineScaleElement;
+      const bool zero_point = (a.w.scale_type & kAffineZeroPoint) != 0;
+      const bool has_bias = !zero_point && a.w.biases != nullptr;
+      const std::uint64_t zero_row = (((a.w.k / a.w.group) * 4U) + 7U) / 8U;
+      const bool pow2_group = (a.w.group & (a.w.group - 1U)) == 0U;
+      const std::uint32_t gshift =
+          pow2_group ? (static_cast<std::uint32_t>(__ffs(a.w.group) - 1) - 4U) : 0U;
+      constexpr std::uint32_t kMagic = 0x64006400U;
+      for (; seg < segs; seg += 32U) {
+        const std::uint32_t g = pow2_group ? (seg >> gshift) : ((seg * kSegment) / a.w.group);
+        uint2 raw[Outs];
+        float sc[Outs];
+        float bi[Outs];
+        __half2 ctr[Outs];
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) {
+          raw[o] = __ldg(reinterpret_cast<const uint2*>(
+              a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes) + (seg * 8U)));
+          const std::uint64_t srow =
+              static_cast<std::uint64_t>(row[o]) * static_cast<std::uint64_t>(a.w.scale_row_bytes);
+          if (scale_elem == 3U) {
+            sc[o] = __ldg(reinterpret_cast<const float*>(a.w.scales + srow + (g * 4U)));
+          } else if (scale_elem == 2U) {
+            const auto u =
+                __ldg(reinterpret_cast<const unsigned short*>(a.w.scales + srow + (g * 2U)));
+            sc[o] = __uint_as_float(static_cast<std::uint32_t>(u) << 16U);
+          } else {
+            const auto u =
+                __ldg(reinterpret_cast<const unsigned short*>(a.w.scales + srow + (g * 2U)));
+            sc[o] = __half2float(__ushort_as_half(u));
+          }
+          if (zero_point) {
+            std::uint32_t z = 8U;
+            if (a.w.biases != nullptr) {
+              const std::uint32_t zb =
+                  Byte(a.w.biases + (static_cast<std::uint64_t>(row[o]) * zero_row) + (g / 2U));
+              z = (g & 1U) != 0 ? (zb >> 4U) & 15U : (zb & 15U);
+            }
+            const std::uint32_t cb = kMagic | z | (z << 16U);
+            memcpy(&ctr[o], &cb, 4);
+            bi[o] = 0.0f;
+          } else if (has_bias) {
+            const std::uint32_t cb = kMagic;
+            memcpy(&ctr[o], &cb, 4);
+            if (scale_elem == 3U) {
+              bi[o] = __ldg(reinterpret_cast<const float*>(a.w.biases + srow + (g * 4U)));
+            } else if (scale_elem == 2U) {
+              const auto u =
+                  __ldg(reinterpret_cast<const unsigned short*>(a.w.biases + srow + (g * 2U)));
+              bi[o] = __uint_as_float(static_cast<std::uint32_t>(u) << 16U);
+            } else {
+              const auto u =
+                  __ldg(reinterpret_cast<const unsigned short*>(a.w.biases + srow + (g * 2U)));
+              bi[o] = __half2float(__ushort_as_half(u));
+            }
+          } else {
+            const std::uint32_t cb = kMagic;
+            memcpy(&ctr[o], &cb, 4);
+            bi[o] = 0.0f;
+          }
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          float4 xv[Cols];
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              const auto* xp = reinterpret_cast<const float4*>(
+                  a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
+              xv[t] = __ldg(xp + q);
+            }
+          }
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            const std::uint32_t w16 = ((q < 2 ? raw[o].x : raw[o].y) >> ((q & 1) * 16)) & 0xFFFFU;
+            float w0, w1, w2, w3;
+            if (zero_point) {
+              const std::uint32_t m0 = (w16 & 0xFU) | (((w16 >> 4U) & 0xFU) << 16U) | kMagic;
+              const std::uint32_t m1 =
+                  ((w16 >> 8U) & 0xFU) | (((w16 >> 12U) & 0xFU) << 16U) | kMagic;
+              __half2 h0, h1;
+              memcpy(&h0, &m0, 4);
+              memcpy(&h1, &m1, 4);
+              const float2 f0 = __half22float2(__hsub2(h0, ctr[o]));
+              const float2 f1 = __half22float2(__hsub2(h1, ctr[o]));
+              const float s = sc[o];
+              w0 = s * f0.x;
+              w1 = s * f0.y;
+              w2 = s * f1.x;
+              w3 = s * f1.y;
+            } else {
+              const std::uint32_t c0 = w16 & 15U;
+              const std::uint32_t c1 = (w16 >> 4U) & 15U;
+              const std::uint32_t c2 = (w16 >> 8U) & 15U;
+              const std::uint32_t c3 = (w16 >> 12U) & 15U;
+              const float s = sc[o];
+              const float b = bi[o];
+              w0 = fmaf(s, static_cast<float>(c0), b);
+              w1 = fmaf(s, static_cast<float>(c1), b);
+              w2 = fmaf(s, static_cast<float>(c2), b);
+              w3 = fmaf(s, static_cast<float>(c3), b);
+            }
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (static_cast<std::uint32_t>(t) < a.rows) {
+                float acc_s = acc[o][t];
+                acc_s = fmaf(w0, xv[t].x, acc_s);
+                acc_s = fmaf(w1, xv[t].y, acc_s);
+                acc_s = fmaf(w2, xv[t].z, acc_s);
+                acc_s = fmaf(w3, xv[t].w, acc_s);
+                acc[o][t] = acc_s;
+              }
+            }
+          }
+        }
+      }
+      seg = segs;
+    } else {
+      for (; seg < segs; seg += 32U) {
+        Values w[Outs];
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], seg, w[o]);
+        accumulate(seg, w);
+      }
+    }
   } else {
     // Depth: a lane's next segments' weights loaded before any is summed (the
     // pipelined form's), each row's sums still in k order.
@@ -1688,6 +1819,8 @@ constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
     // Q35-C9 (GGUF NVFP4, Qwen3.5-4B's and Qwen3.8 27B's shapes): 4 rows
     // 1.36-1.61x short, 1.47-1.79x long; 2 rows had no 1.05x form.
     if (cols == 4) return long_k ? VectorOutsForm{4, 2} : VectorOutsForm{4, 1};
+  } else if constexpr (std::is_same_v<D, AffineSplit>) {
+    if ((cols == 2 || cols == 4) && !long_k) return {4, 1};
   }
   return {};
 }
@@ -1710,12 +1843,12 @@ inline bool VectorOutsDevice() {
   return arch[device] == kVectorOutsArch;
 }
 
-template <int Cols>
+template <class D, int Cols>
 constexpr std::uint32_t VectorOutsWarps(std::uint32_t outputs) {
-  if constexpr (Cols == 4) {
-    // Narrow matrices (e.g. N=512..2048 at Outs=4) underfill 48 SMs at 8
+  if constexpr (Cols == 4 || std::is_same_v<D, AffineSplit>) {
+    // Narrow matrices (e.g. N=256..2048 at Outs=4) underfill 48 SMs at 8
     // warps/block (16..64 blocks -> wave-tail imbalance). 2 warps/block for
-    // N <= 2048 and 4 warps/block above keep 64..512+ blocks with full
+    // N <= 2048 and 4 warps/block above keep 32..512+ blocks with full
     // warp-level occupancy.
     return outputs <= 2048U ? 2U : 4U;
   }
@@ -1724,7 +1857,7 @@ constexpr std::uint32_t VectorOutsWarps(std::uint32_t outputs) {
 
 template <class D, int Cols, int Outs, int Depth>
 Status LaunchVectorOuts(const Args& a, Stream stream) {
-  const std::uint32_t warps = VectorOutsWarps<Cols>(a.outputs);
+  const std::uint32_t warps = VectorOutsWarps<D, Cols>(a.outputs);
   VectorOutsKernel<D, Cols, Outs, Depth>
       <<<Blocks(a.outputs, warps * Outs), warps * 32U, 0, static_cast<cudaStream_t>(stream)>>>(a);
   return Launched("llmp.decode.vector_outs");
@@ -1929,10 +2062,14 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
   if constexpr (!Schedule::kProgrammatic && (Cols == 2 || Cols == 4)) {
     constexpr VectorOutsForm kShort = VectorOutsOf<D>(Cols, false);
     constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
-    constexpr std::uint32_t kMinBlocks =
-        Cols == 4 ? kVectorOutsMinBlocksCols4 : kVectorOutsMinBlocks;
+    constexpr std::uint32_t kMinBlocks = std::is_same_v<D, AffineSplit> ? 32U
+                                         : Cols == 4                    ? kVectorOutsMinBlocksCols4
+                                                                        : kVectorOutsMinBlocks;
     const auto wide = [&](int outs) {
-      const std::uint32_t warps = VectorOutsWarps<Cols>(a.outputs);
+      if constexpr (std::is_same_v<D, AffineSplit>) {
+        if (a.w.bits != 4U) return false;
+      }
+      const std::uint32_t warps = VectorOutsWarps<D, Cols>(a.outputs);
       return a.rows == static_cast<std::uint32_t>(Cols) &&
              Blocks(a.outputs, warps * static_cast<std::uint32_t>(outs)) >= kMinBlocks &&
              VectorOutsDevice();
@@ -1942,6 +2079,14 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
         if (wide(kLong.outs)) return LaunchVectorOuts<D, Cols, kLong.outs, kLong.depth>(a, stream);
       }
     } else {
+      if constexpr (std::is_same_v<D, AffineSplit>) {
+        if (a.w.bits == 4U && a.rows == static_cast<std::uint32_t>(Cols) && VectorOutsDevice()) {
+          if (a.outputs <= 256U && a.outputs >= 64U)
+            return LaunchVectorOuts<D, Cols, 1, 1>(a, stream);
+          if (a.outputs <= 512U && a.outputs > 256U)
+            return LaunchVectorOuts<D, Cols, 2, 1>(a, stream);
+        }
+      }
       if constexpr (kShort.outs > 1) {
         if (wide(kShort.outs))
           return LaunchVectorOuts<D, Cols, kShort.outs, kShort.depth>(a, stream);
