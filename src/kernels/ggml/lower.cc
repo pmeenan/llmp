@@ -8122,8 +8122,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kMatMulGlu)) {
         const auto selected = planned_implementation(graph, n);
         return selected == kMulMatGluFused || selected == kMulMatGeGluFused ||
-               selected == "ggml.mul_mat_glu.mmvq_fused" ||
-               selected == "ggml.mul_mat_geglu.mmvq_fused";
+               selected == kMulMatGluQFused || selected == kMulMatGeGluQFused ||
+               selected == kMulMatGluMmqFused || selected == kMulMatGeGluMmqFused;
       }
       if (n.key == ir::Fused(FusedKind::kMatMulIdGlu)) {
         const auto selected = planned_implementation(graph, n);

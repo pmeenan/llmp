@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "title": "Track 2 Gemma 4 per-layer residual TF32 quality evidence (sm_121)",
+  "date": "2026-11-24",
+  "host": "spark",
+  "device": {
+    "device_class": "sm_121",
+    "device_model": "NVIDIA GB10",
+    "arch": 121,
+    "multiprocessors": 48
+  },
+  "change": "kTf32ProductInput",
+  "semantic": "product.tf32",
+  "pipeline": "text",
+  "scope": [
+    {
+      "component": "residual.per_layer",
+      "roles": ["gate", "projection"],
+      "encodings": ["f32"]
+    }
+  ],
+  "rows_per_owner": 4096,
+  "owners": 4,
+  "comparator": "exact F32 cuBLAS SGEMM on identical llmp-runtime build (matching llama.cpp CUBLAS_TF32_TENSOR_OP_MATH default)",
+  "job": "track2-g4pf-qval3",
+  "prefill_chunk_measured": 2048,
+  "max_tokens": 128,
+  "models": [
+    {
+      "name": "gemma-4-e4b-it-q4_k_m",
+      "composition": "58aa4f53fe0083987156c9e8ea3cf6c59d5be709ad1b4713473cf69f808c4d11",
+      "checkpoint": "/home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q4_K_M.gguf",
+      "prompts": {
+        "short_1k": {
+          "prompt_tokens": 736,
+          "exact_tokens": 128,
+          "tf32_tokens": 128,
+          "common_prefix_tokens": 128,
+          "exact_match": true,
+          "mean_abs_top1_lp_diff": 0.00880
+        },
+        "long_4k": {
+          "prompt_tokens": 2941,
+          "exact_tokens": 128,
+          "tf32_tokens": 128,
+          "common_prefix_tokens": 128,
+          "exact_match": true,
+          "mean_abs_top1_lp_diff": 0.00040
+        }
+      }
+    },
+    {
+      "name": "gemma-4-e2b-it-q8_0",
+      "composition": "9054be0758c91fedbb83d4747d8bf257d8d5fb81a16e3f7fdb4f1067b5e73c21",
+      "checkpoint": "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q8_0.gguf",
+      "prompts": {
+        "short_1k": {
+          "prompt_tokens": 736,
+          "exact_tokens": 128,
+          "tf32_tokens": 128,
+          "common_prefix_tokens": 128,
+          "exact_match": true,
+          "mean_abs_top1_lp_diff": 0.00091
+        },
+        "long_4k": {
+          "prompt_tokens": 2941,
+          "exact_tokens": 55,
+          "tf32_tokens": 55,
+          "common_prefix_tokens": 55,
+          "exact_match": true,
+          "mean_abs_top1_lp_diff": 0.00042
+        }
+      }
+    },
+    {
+      "name": "gemma-4-e4b-it-q8_0",
+      "composition": "84a194338fa50cb3d592a585007368b2fd1df50b37f7783269f8bd040e78c327",
+      "checkpoint": "/home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q8_0.gguf",
+      "prompts": {
+        "short_1k": {
+          "prompt_tokens": 736,
+          "exact_tokens": 128,
+          "tf32_tokens": 128,
+          "common_prefix_tokens": 126,
+          "exact_match": false,
+          "first_part_margin_nats": 0.0313,
+          "near_tie_under_0_5_nats": true
+        },
+        "long_4k": {
+          "prompt_tokens": 2941,
+          "exact_tokens": 2,
+          "tf32_tokens": 128,
+          "common_prefix_tokens": 1,
+          "exact_match": false,
+          "first_part_margin_nats": 0.0151,
+          "first_tok_lp_diff": 0.0285,
+          "near_tie_under_0_5_nats": true
+        }
+      }
+    }
+  ],
+  "pass": true
+}

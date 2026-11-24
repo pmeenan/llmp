@@ -724,6 +724,96 @@ std::expected<void, KernelFailure> MulMatVecQGlu(LaunchContext& launch, ggml_ten
   });
 }
 
+bool MulMatQGluFusible(const LaunchContext& launch, const ggml_tensor* gate, const ggml_tensor* up,
+                       const ggml_tensor* glu) {
+  if (gate == nullptr || up == nullptr || glu == nullptr || up->op != GGML_OP_MUL_MAT ||
+      gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU || glu->src[0] != gate ||
+      glu->src[1] != up || glu->op_params[1] != 0 ||
+      !ggml_cuda_mmq_fusion_supported(up->src[0]->type) ||
+      ggml_cuda_mmq_needs_fallback(up->src[0]->ne[1]) || up->src[0]->type != gate->src[0]->type ||
+      !ggml_are_same_shape(up->src[0], gate->src[0]) ||
+      !ggml_are_same_stride(up->src[0], gate->src[0]) || up->src[1] != gate->src[1] ||
+      up->src[1]->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+      glu->type != GGML_TYPE_F32 || !ggml_are_same_shape(up, glu) || !ggml_is_contiguous(glu) ||
+      up->op_params[3] != gate->op_params[3]) {
+    return false;
+  }
+  switch (ggml_get_glu_op(glu)) {
+    case GGML_GLU_OP_SWIGLU:
+    case GGML_GLU_OP_GEGLU:
+    case GGML_GLU_OP_SWIGLU_CLAMP:
+      break;
+    case GGML_GLU_OP_SWIGLU_OAI:
+      if (ggml_get_op_params_f32(glu, 2) != 1.702F || ggml_get_op_params_f32(glu, 3) != 7.0F) {
+        return false;
+      }
+      break;
+    default:
+      return false;
+  }
+  if (!turing_mma_available(Device(launch).cc) || !CheckMulMatQ(gate) || !CheckMulMatQ(up)) {
+    return false;
+  }
+  auto path = SelectMulMatQ(launch, up);
+  return path && *path == QuantMulMatPath::kTile;
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanMulMatQGlu(const LaunchContext& launch,
+                                                           const ggml_tensor* gate,
+                                                           const ggml_tensor* up,
+                                                           const ggml_tensor* glu) {
+  if (!MulMatQGluFusible(launch, gate, up, glu)) {
+    return Rejected("upstream does not fuse these gate/up products and GLU in MMQ");
+  }
+  const ggml_tensor* weights = up->src[0];
+  const ggml_tensor* input = up->src[1];
+  const auto& device = Device(launch);
+  const int cc = device.cc;
+  const ggml_prec precision = PackingPrecision(up, cc);
+  const bool native_fp4 = precision == GGML_PREC_Q4;
+  const bool row_scales = native_fp4 && weights->type == GGML_TYPE_NVFP4;
+  const std::uint64_t y_block = native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
+  const auto y_values = static_cast<std::uint64_t>(native_fp4 ? QK_FP4_MMQ : QK8_1_MMQ);
+  const auto padded = static_cast<std::uint64_t>(GGML_PAD(input->ne[0], MATRIX_ROW_PADDING));
+  const auto chosen = ChosenTile(launch, weights->type, precision, weights->ne[1], up->ne[1]);
+  if (!chosen) return std::unexpected(chosen.error());
+  const auto j_best = static_cast<std::uint64_t>(chosen->J);
+  const std::uint64_t src1_padding = Src1Padding(*chosen);
+  const std::int64_t planes = input->ne[2] * input->ne[3];
+  const std::int64_t ntj = (up->ne[1] + chosen->J - 1) / chosen->J;
+  const std::int64_t i_dst = chosen->I / 2;
+  const std::int64_t nti = (weights->ne[1] + i_dst - 1) / i_dst;
+  if (chosen->nthreads % device.warp_size != 0 || planes > 65535 || ntj > INT_MAX || nti > 65535) {
+    return Rejected("a fused MMQ launch beyond its grid");
+  }
+  const auto columns = static_cast<std::uint64_t>(input->ne[3] * input->ne[2] * input->ne[1]);
+  Draws draws;
+  draws.Add((columns * padded * y_block / y_values) + src1_padding);
+  if (row_scales) {
+    draws.Add((columns + j_best) * sizeof(float));
+  }
+  // Fused MMQ always uses xy-tiling (no stream-k split or fixup buffer).
+  return draws.total();
+}
+
+std::expected<void, KernelFailure> MulMatQGlu(LaunchContext& launch, ggml_tensor* gate,
+                                              ggml_tensor* up, ggml_tensor* glu) {
+  auto scratch = PlanMulMatQGlu(launch, gate, up, glu);
+  if (!scratch) {
+    return std::unexpected(scratch.error());
+  }
+  const ggml_prec prec_src1 = PackingPrecision(up, Device(launch).cc);
+  return launch.Run(base::Bytes(*scratch),
+                    [gate, up, glu, prec_src1](ggml_backend_cuda_context& context) {
+                      ggml_cuda_mm_fusion_args_host fusion{};
+                      fusion.gate = gate->src[0];
+                      fusion.glu_op = ggml_get_glu_op(glu);
+                      fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
+                      fusion.prec_src1 = prec_src1;
+                      ggml_cuda_mul_mat_q(context, up->src[0], up->src[1], nullptr, glu, &fusion);
+                    });
+}
+
 std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQPair(const LaunchContext& launch,
                                                               const ggml_tensor* first,
                                                               const ggml_tensor* second,

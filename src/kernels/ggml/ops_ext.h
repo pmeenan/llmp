@@ -160,6 +160,18 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatVecQGlu(const LaunchContex
                                                               const ggml_tensor* glu);
 std::expected<void, KernelFailure> MulMatVecQGlu(LaunchContext& launch, ggml_tensor* gate,
                                                  ggml_tensor* up, ggml_tensor* glu);
+// Upstream's fused quantized gate/up MMQ tile product (mmq.cu, mmq.cuh):
+// one ggml_cuda_mul_mat_q over the up product's weights and activations,
+// with the gate's weights and the GLU fused, writing the GLU without
+// materializing the gate/up intermediates or a stream-k fixup buffer.
+bool MulMatQGluFusible(const LaunchContext& launch, const ggml_tensor* gate, const ggml_tensor* up,
+                       const ggml_tensor* glu);
+std::expected<std::uint64_t, KernelFailure> PlanMulMatQGlu(const LaunchContext& launch,
+                                                           const ggml_tensor* gate,
+                                                           const ggml_tensor* up,
+                                                           const ggml_tensor* glu);
+std::expected<void, KernelFailure> MulMatQGlu(LaunchContext& launch, ggml_tensor* gate,
+                                              ggml_tensor* up, ggml_tensor* glu);
 
 // The same raw MMQ inner product and preparation, with device-built
 // expert-major tiles for sufficiently large non-FP4 expert products.

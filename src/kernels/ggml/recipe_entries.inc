@@ -493,6 +493,30 @@ LLMP_GGML_RECIPE("ggml.mul_mat_geglu.mmvq_fused", llmp::ir::Fused(llmp::ir::Fuse
                    return MulMatVecQGlu(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE("ggml.mul_mat_glu.mmq_fused", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+                 "ggml_cuda_mul_mat_q with gate and SwiGLU, writing the GLU: one activation "
+                 "preparation, mul_mat_q<type, J, false, prec, true>; upstream launch "
+                 "configuration",
+                 3, ([](ConstNodes n) {
+                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+                   return CheckMulMatQ(n[1]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatQGlu(launch, n[0], n[1], n[2]);
+                 }))
+
+LLMP_GGML_RECIPE("ggml.mul_mat_geglu.mmq_fused", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+                 "ggml_cuda_mul_mat_q with gate and GELU-tanh GLU, writing the GLU: one "
+                 "activation preparation, mul_mat_q<type, J, false, prec, true>; upstream launch "
+                 "configuration",
+                 3, ([](ConstNodes n) {
+                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+                   return CheckMulMatQ(n[1]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatQGlu(launch, n[0], n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE("ggml.mul_mat.mmvq", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "ggml_cuda_mul_mat_vec_q: quantize_row_q8_1_cuda, then mul_mat_vec_q<type, "
                  "ncols_dst> as upstream selects; upstream launch configuration",

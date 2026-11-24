@@ -184,6 +184,16 @@ constexpr std::string_view kTrack2KokoroTf32Report =
     "docs/experiments/m35-perf-audit/kokoro-tf32-quality-evidence.json";
 constexpr std::string_view kTrack2KokoroTf32Digest =
     "63136265d449ab429f11d8384d565dee22ab69592738f68965601e540ddf2054";
+// Track 2 Gemma 4 dense GGUF prefill: F32 per-layer residual gate/projection
+// products with TF32 multiplicands (cuBLAS CUBLAS_COMPUTE_32F_FAST_TF32) on
+// sm_121, matching llama.cpp CUBLAS_TF32_TENSOR_OP_MATH default and verified
+// against exact F32 on Gemma 4 E4B Q4_K_M, E2B Q8_0, and E4B Q8_0.
+constexpr std::array<std::string_view, 2> kTf32PerLayer{"gate", "projection"};
+constexpr std::array kTf32PerLayerScope{Scope{"residual.per_layer", Roles(kTf32PerLayer)}};
+constexpr std::string_view kTrack2Gemma4PleTf32Report =
+    "docs/experiments/m35-perf-audit/gemma4-ple-tf32-quality-evidence.json";
+constexpr std::string_view kTrack2Gemma4PleTf32Digest =
+    "bdbe9abf51d4bda7eb778354161c9bb086456a00987216cc618db435ac63b996";
 // Every schedule's row is Dot<1>'s bits (D3a-g round 2), so the per-row
 // arithmetic measured at one and four rows (and DSpark's draft/verify rows)
 // is the arithmetic of each listed row.
@@ -376,6 +386,20 @@ constexpr std::array kEvidence{
                                .encodings = kF32,
                                .scope = kTf32SpatialScope,
                                .pipeline = NumericalPipeline::kSpeech},
+    // Track 2 Gemma 4 dense GGUF prefill: F32 per-layer residual gate and
+    // projection products with TF32 multiplicands on sm_121.
+    ComponentNumericalEvidence{.change = NumericalChange::kTf32ProductInput,
+                               .semantic = "product.tf32",
+                               .report = kTrack2Gemma4PleTf32Report,
+                               .digest = kTrack2Gemma4PleTf32Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kTf32PerLayerScope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16HyperConnectionIntermediates,
                                .semantic = "hc.sigmoid_per_stream_norm",
                                .report = kNativeReport,

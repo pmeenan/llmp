@@ -341,6 +341,14 @@ constexpr std::array<Rule, 3> kQuantGlu = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 2, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Encoding, 6> kQuantMmqGluWeights = {Encoding::kQ4_K,   Encoding::kQ5_K,
+                                                         Encoding::kQ6_K,   Encoding::kQ8_0,
+                                                         Encoding::kIQ4_XS, Encoding::kNvfp4};
+constexpr std::array<Rule, 4> kQuantMmqGlu = {
+    {{.operand = 0, .encodings = kQuantMmqGluWeights, .layouts = kGgml},
+     {.operand = 1, .encodings = kQuantMmqGluWeights, .layouts = kGgml},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kF16ProductAdd = {
     {{.operand = 0, .encodings = kF16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -1020,6 +1028,23 @@ bool AcceptsQuantGeGlu(const ex::CapabilityQuery& q) {
   return QuantGlu(q, ir::GluKind::kGeGluTanh);
 }
 bool AcceptsQuantSwiGlu(const ex::CapabilityQuery& q) { return QuantGlu(q, ir::GluKind::kSwiGlu); }
+// MulMatQGluFusible (mul_mat_q.cu): Turing+ MMA, whole-tile output rows
+// (n % 128 == 0), MMQ selected (!Routed), gate and up weights of one
+// MMQ-fusion-supported type, and the GLU it fuses.
+bool QuantMmqGlu(const ex::CapabilityQuery& q, ir::GluKind kind) {
+  const auto g = ParamsOf<ir::GluParams>(q);
+  const ex::OperandFormat* gate = Operand(q, 0);
+  const ex::OperandFormat* up = Operand(q, 1);
+  return Built(q) && !q.row_invariant && g && g->kind == kind && !g->swapped && q.rows > 1 &&
+         q.n > 0 && q.n % 128 == 0 && q.arch >= 75 && gate != nullptr && up != nullptr &&
+         gate->encoding == up->encoding && !Routed(q);
+}
+bool AcceptsQuantMmqGeGlu(const ex::CapabilityQuery& q) {
+  return QuantMmqGlu(q, ir::GluKind::kGeGluTanh);
+}
+bool AcceptsQuantMmqSwiGlu(const ex::CapabilityQuery& q) {
+  return QuantMmqGlu(q, ir::GluKind::kSwiGlu);
+}
 
 bool ExpertBiasValid(const ex::OperandFormat* bias, std::uint64_t n, std::uint64_t experts) {
   if (bias == nullptr) return true;
@@ -5883,6 +5908,14 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures past Pascal: SwiGLU of one column "
           "over gate and up weights of one type, which upstream's ggml_cuda_should_use_mmvq "
           "takes"},
+    Entry{"ggml.mul_mat_geglu.mmq_fused",
+          Cap(F(FusedKind::kMatMulGlu), kQuantMmqGlu, &AcceptsQuantMmqGeGlu, false),
+          "; selectable from compute capability 7.5: GELU-tanh fused into MMQ over gate and up "
+          "weights of one supported quantized type with whole-tile rows (n % 128 == 0)"},
+    Entry{"ggml.mul_mat_glu.mmq_fused",
+          Cap(F(FusedKind::kMatMulGlu), kQuantMmqGlu, &AcceptsQuantMmqSwiGlu, false),
+          "; selectable from compute capability 7.5: SwiGLU fused into MMQ over gate and up "
+          "weights of one supported quantized type with whole-tile rows (n % 128 == 0)"},
     Entry{"ggml.geglu", Cap(P(Op::kGlu), kF32Glu, &AcceptsGeGlu, true),
           "; selectable for the build's SASS architectures: split GELU-tanh, not swapped"},
     Entry{kAttentionMaskPackName,

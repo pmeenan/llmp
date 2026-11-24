@@ -1772,6 +1772,65 @@ TEST_F(GgmlExtOpsTest, FusedQuantizedGluEqualsItsProductsAndGlu) {
   EXPECT_FALSE(launch().faulted());
 }
 
+TEST_F(GgmlExtOpsTest, FusedMulMatQGluMatchesSeparateMmqAndGlu) {
+  if (ComputeCapability() < 750) {
+    GTEST_SKIP() << "fused MMQ GLU requires Turing+ MMA";
+  }
+  constexpr std::int64_t kK = 512;
+  constexpr std::int64_t kOut = 512;
+  constexpr std::int64_t kCols = 64;
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+    const Quantized gate_w = Quantize(type, kK, kOut, 31);
+    const Quantized up_w = Quantize(type, kK, kOut, 32);
+    for (const bool geglu : {true, false}) {
+      const std::string what =
+          std::string(ggml_type_name(type)) + (geglu ? " MMQ GeGLU" : " MMQ SwiGLU");
+      ggml_tensor* wg = Place(ggml_new_tensor_2d(c(), type, kK, kOut), gate_w.bytes);
+      ggml_tensor* wu = Place(ggml_new_tensor_2d(c(), type, kK, kOut), up_w.bytes);
+      ggml_tensor* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kCols),
+                             Normal(33, static_cast<std::size_t>(kK * kCols)));
+      ggml_tensor* gate = Place(ggml_mul_mat(c(), wg, x));
+      ggml_tensor* up = Place(ggml_mul_mat(c(), wu, x));
+      ggml_tensor* glu =
+          Place(geglu ? ggml_geglu_split(c(), gate, up) : ggml_swiglu_split(c(), gate, up));
+      ASSERT_TRUE(kg::MulMatQGluFusible(launch(), gate, up, glu)) << what;
+      Launched(kg::MulMatQ(launch(), gate), what + " gate");
+      Launched(kg::MulMatQ(launch(), up), what + " up");
+      Launched(geglu ? kg::GeGlu(launch(), glu) : kg::SwiGlu(launch(), glu), what + " GLU");
+      const auto separate = Download(glu);
+      Launched(kg::MulMatQGlu(launch(), gate, up, glu), what + " fused");
+      const auto fused = Download(glu);
+      ASSERT_EQ(fused.size(), separate.size());
+      float max_abs = 0.0F;
+      for (std::size_t i = 0; i < fused.size(); ++i) {
+        max_abs = std::max(max_abs, std::abs(fused[i] - separate[i]));
+      }
+      EXPECT_LE(max_abs, 1e-4F) << what;
+      // One column routes to MMVQ, not MMQ.
+      ggml_tensor* x1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, 1),
+                              Normal(34, static_cast<std::size_t>(kK)));
+      ggml_tensor* gate1 = Place(ggml_mul_mat(c(), wg, x1));
+      ggml_tensor* up1 = Place(ggml_mul_mat(c(), wu, x1));
+      ggml_tensor* glu1 = Place(ggml_geglu_split(c(), gate1, up1));
+      EXPECT_FALSE(kg::MulMatQGluFusible(launch(), gate1, up1, glu1)) << what;
+    }
+  }
+  // Rows not divisible by 128 need fallback, which fused MMQ refuses.
+  constexpr std::int64_t kOddOut = 192;
+  const Quantized odd_g = Quantize(GGML_TYPE_Q8_0, kK, kOddOut, 35);
+  const Quantized odd_u = Quantize(GGML_TYPE_Q8_0, kK, kOddOut, 36);
+  ggml_tensor* wg = Place(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, kK, kOddOut), odd_g.bytes);
+  ggml_tensor* wu = Place(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, kK, kOddOut), odd_u.bytes);
+  ggml_tensor* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kCols),
+                         Normal(37, static_cast<std::size_t>(kK * kCols)));
+  ggml_tensor* gate = Place(ggml_mul_mat(c(), wg, x));
+  ggml_tensor* up = Place(ggml_mul_mat(c(), wu, x));
+  ggml_tensor* glu = Place(ggml_geglu_split(c(), gate, up));
+  EXPECT_FALSE(kg::MulMatQGluFusible(launch(), gate, up, glu));
+  EXPECT_EQ(FailedCode(kg::MulMatQGlu(launch(), gate, up, glu)), KernelError::kRejected);
+  EXPECT_FALSE(launch().faulted());
+}
+
 TEST_F(GgmlExtOpsTest, ExpertProductsMatchTheReferenceAsUpstreamRoutesThem) {
   const int cc = ComputeCapability();
   // DeepSeek V4's MoE at small scale: 16 experts of 64 rows, 6 selected per

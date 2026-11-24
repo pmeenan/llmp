@@ -95,6 +95,7 @@ std::int64_t Fa2BandMinRows(int cc, std::int64_t head, std::int64_t ratio) {
       {256, 3, 256, 256},
       {256, 4, 256, 0},
       {256, 6, 256, 256},
+      {256, 8, 256, 0},
       // D512: warp-split-D 64x32 tile (4 M-warps x 2 D-warps) on GB10.
       {512, 1, 128, 0},
       {512, 2, 128, 0},

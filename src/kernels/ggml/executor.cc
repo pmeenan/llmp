@@ -204,6 +204,14 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      [](const LaunchContext& launch, const PlanStep& step) {
        return PlanMulMatVecQGlu(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
      }},
+    {kMulMatGluMmqFused,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQGlu(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
+     }},
+    {kMulMatGeGluMmqFused,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQGlu(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
+     }},
     {kMulMatVecQRows, &First<&PlanMulMatVecQRows>},
     {kMulMatIdVecQRows, &First<&PlanMulMatVecQRows>},
     {kMulMatQ, &First<&PlanMulMatQ>},

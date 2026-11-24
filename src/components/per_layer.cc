@@ -42,6 +42,7 @@
 
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/numerics.h"
 #include "components/step.h"
 #include "ir/graph.h"
 #include "ir/op.h"
@@ -259,11 +260,13 @@ std::expected<FragmentOut, std::string> BlockEmit(Fragment& f) {
   if (!side.valid() || Desc(b, side).ne(0) != row * layers || Desc(b, side).ne(1) != rows) {
     return std::unexpected("a per-layer block without its side input");
   }
-  // The layer's slice of every row (its output rows after a narrowing).
+  // The layer's slice of every row (its output rows after a narrowing). Both
+  // ggml.geglu (ggml_is_contiguous_1) and ggml.get_rows read uniform-row
+  // strided views directly, avoiding a per-layer contiguous copy.
   const ir::TensorDesc sd = Desc(b, side);
-  ir::TensorId slice = b.Cont(b.View(side, Shape({row, rows}),
-                                     {sd.nb[0], sd.nb[1], sd.nb[1] * rows, sd.nb[1] * rows},
-                                     in.layer * row * sd.nb[0]));
+  ir::TensorId slice =
+      b.View(side, Shape({row, rows}), {sd.nb[0], sd.nb[1], sd.nb[1] * rows, sd.nb[1] * rows},
+             in.layer * row * sd.nb[0]);
   if (f.narrowed) slice = b.GetRows(slice, f.step.OutputRows());
   const ir::TensorId x = f.stream;
   const ir::TensorId g =
@@ -319,6 +322,14 @@ const ComponentDef& SidePerLayer() {
 }
 
 const ComponentDef& ResidualPerLayer() {
+  static constexpr std::array<std::string_view, 2> kTf32ProductRoles{"gate", "projection"};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "product.tf32",
+                    .change = ir::NumericalChange::kTf32ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kTf32ProductRoles,
+                    .encodings = numerics::kFloatEncodings},
+  };
   static const ComponentDef def{
       .kind = "residual.per_layer",
       .version = 1,
@@ -326,6 +337,7 @@ const ComponentDef& ResidualPerLayer() {
       .side_input = BlockInput,
       .params = kBlockParams,
       .roles = kBlockRoles,
+      .numerical = kNumericalSites,
       .shapes = BlockShapes,
 
       .emit = BlockEmit,

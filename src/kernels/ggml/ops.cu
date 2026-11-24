@@ -472,11 +472,64 @@ std::expected<void, KernelFailure> Convert(LaunchContext& launch, ggml_tensor* n
   });
 }
 
+namespace {
+
+template <bool kGeGlu>
+__global__ void GluF32Vec4Kernel(const float* gate, const float* up, float* dst,
+                                 std::int64_t width4, std::int64_t gate_stride4,
+                                 std::int64_t up_stride4, std::int64_t rows) {
+  const std::int64_t col4 = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  const std::int64_t row = blockIdx.y;
+  if (col4 >= width4 || row >= rows) return;
+  const float4 x = reinterpret_cast<const float4*>(gate)[(row * gate_stride4) + col4];
+  const float4 g = reinterpret_cast<const float4*>(up)[(row * up_stride4) + col4];
+  auto act = [](float v) {
+    if constexpr (kGeGlu) {
+      return ggml_cuda_op_gelu_single(v);
+    } else {
+      return ggml_cuda_op_silu_single(v);
+    }
+  };
+  const float4 out{act(x.x) * g.x, act(x.y) * g.y, act(x.z) * g.z, act(x.w) * g.w};
+  reinterpret_cast<float4*>(dst)[(row * width4) + col4] = out;
+}
+
+template <bool kGeGlu>
+bool TryLaunchGluF32Vec4(ggml_backend_cuda_context& context, const ggml_tensor* gate,
+                         const ggml_tensor* up, ggml_tensor* dst) {
+  const std::int64_t width = dst->ne[0];
+  const std::int64_t rows = ggml_nrows(dst);
+  if (width <= 0 || (width & 3) != 0 || rows < 16 || rows > 65535 || gate->ne[2] != 1 ||
+      gate->ne[3] != 1 || up->ne[2] != 1 || up->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+      (gate->nb[1] & 15U) != 0 || (up->nb[1] & 15U) != 0) {
+    return false;
+  }
+  const auto gate_addr = reinterpret_cast<std::uintptr_t>(gate->data);
+  const auto up_addr = reinterpret_cast<std::uintptr_t>(up->data);
+  const auto dst_addr = reinterpret_cast<std::uintptr_t>(dst->data);
+  if ((gate_addr & 15U) != 0 || (up_addr & 15U) != 0 || (dst_addr & 15U) != 0) {
+    return false;
+  }
+  const std::int64_t width4 = width >> 2;
+  const std::int64_t gate_stride4 = static_cast<std::int64_t>(gate->nb[1] >> 4);
+  const std::int64_t up_stride4 = static_cast<std::int64_t>(up->nb[1] >> 4);
+  constexpr int kThreads = 256;
+  const dim3 grid(static_cast<unsigned>((width4 + kThreads - 1) / kThreads),
+                  static_cast<unsigned>(rows));
+  GluF32Vec4Kernel<kGeGlu><<<grid, kThreads, 0, context.stream()>>>(
+      static_cast<const float*>(gate->data), static_cast<const float*>(up->data),
+      static_cast<float*>(dst->data), width4, gate_stride4, up_stride4, rows);
+  return true;
+}
+
+}  // namespace
+
 std::expected<void, KernelFailure> SwiGlu(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckSwiGlu(node); !checked) {
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    if (TryLaunchGluF32Vec4<false>(context, node->src[0], node->src[1], node)) return;
     ggml_tensor dst = *node;
     ggml_tensor s0 = *node->src[0];
     ggml_tensor s1 = *node->src[1];
@@ -490,6 +543,7 @@ std::expected<void, KernelFailure> GeGlu(LaunchContext& launch, ggml_tensor* nod
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    if (TryLaunchGluF32Vec4<true>(context, node->src[0], node->src[1], node)) return;
     ggml_tensor dst = *node;
     ggml_tensor s0 = *node->src[0];
     ggml_tensor s1 = *node->src[1];
