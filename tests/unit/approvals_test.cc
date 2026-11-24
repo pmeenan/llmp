@@ -292,7 +292,7 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   ASSERT_EQ(rt::ImageApprovals().size(), 1U);
   EXPECT_EQ(rt::ImageApprovals()[0].name, "qwen-image-2.1");
-  EXPECT_EQ(rt::ImageApprovals()[0].performance, rt::PerformanceStatus::kUnresolved);
+  EXPECT_EQ(rt::ImageApprovals()[0].performance, rt::PerformanceStatus::kQualified);
 }
 
 }  // namespace
