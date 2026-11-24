@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -34,17 +35,20 @@
 #include "artifact_writer.h"
 #include "base/sha256.h"
 #include "chat/chat.h"
+#include "chat/mp4_encode.h"
 #include "image_family.h"
 #include "image_published.h"
 #include "image_recipes.h"
 #include "import/image_pipeline.h"
 #include "import/stage_recipe.h"
 #include "ir/graph.h"
+#include "model/video_ltx25.h"
 #include "planner/policy.h"
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
 #include "spec/mappings/flux2_klein.h"
 #include "spec/mappings/ideogram4.h"
+#include "spec/mappings/ltx25.h"
 #include "spec/mappings/qwen_image.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
@@ -1130,6 +1134,73 @@ TEST(ImageFamily, Ideogram4MappingSynthesizesAndExpandsStages) {
   ASSERT_TRUE(rendered) << rendered.error().ToString();
   EXPECT_EQ(rendered->rendered.text, "<|im_start|>user\na cat<|im_end|>\n<|im_start|>assistant\n");
   EXPECT_EQ(rendered->drop_span, 0U);
+}
+
+TEST(ImageFamily, Ltx25MappingHostMathAndMp4RoundTrip) {
+  const auto& mapping = sp::mappings::Ltx25Mapping();
+  ASSERT_TRUE(sp::ValidateImageMapping(mapping)) << sp::ValidateImageMapping(mapping).error();
+  EXPECT_EQ(sp::FindImageMapping("LTX25Pipeline"), &mapping);
+  EXPECT_TRUE(mapping.video);
+
+  // Prompt renderer trims whitespace without injecting extra BOS.
+  auto rendered = llmp::chat::RenderLtx25Prompt("  a golden retriever  ");
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  EXPECT_EQ(rendered->rendered.text, "a golden retriever");
+  EXPECT_EQ(rendered->drop_span, 0U);
+
+  // Distilled 8-step sigma schedule.
+  EXPECT_FLOAT_EQ(md::kLtx25DistilledSigmas.front(), 1.0F);
+  EXPECT_FLOAT_EQ(md::kLtx25DistilledSigmas.back(), 0.421875F);
+
+  // Timestep sinusoid: at t=0, cos(0)=1 for first half, sin(0)=0 for second half.
+  const auto sin0 = md::Ltx25TimestepSinusoid(256, 0.0F);
+  ASSERT_EQ(sin0.size(), 256U);
+  for (std::size_t i = 0; i < 128; ++i) EXPECT_FLOAT_EQ(sin0[i], 1.0F);
+  for (std::size_t i = 128; i < 256; ++i) EXPECT_FLOAT_EQ(sin0[i], 0.0F);
+
+  // Gemma 4 proportional RoPE (25% rotary -> first 64 pairs rotate, last 192 are identity).
+  const auto full_rope = md::Ltx25Gemma4RopeTable(4, 1, 512, 1000000.0, 0.25);
+  ASSERT_EQ(full_rope.size(), 4U * 512U);
+  EXPECT_FLOAT_EQ(full_rope[64U * 4U + 3U], 1.0F);
+  EXPECT_FLOAT_EQ(full_rope[(256U + 64U) * 4U + 3U], 0.0F);
+
+  // Connector 1D & Video 3D split RoPE tables produce finite cos/sin with unit norm.
+  const auto conn_rope = md::Ltx25ConnectorSplitRope(16, 2, 128);
+  ASSERT_EQ(conn_rope.size(), 16U * 256U);
+  for (std::uint32_t p = 0; p < 16; ++p) {
+    const float c = conn_rope[p];
+    const float s = conn_rope[(64U * 16U) + p];
+    EXPECT_NEAR((c * c) + (s * s), 1.0F, 1e-5F);
+  }
+  const auto vid_rope = md::Ltx25VideoSplitRope(2, 2, 2, 24.0F, 2, 128);
+  ASSERT_EQ(vid_rope.size(), 8U * 256U);
+  for (float v : vid_rope) EXPECT_TRUE(std::isfinite(v));
+
+  // WHCN F32 [-1, 1] -> RGB8 conversion.
+  std::vector<float> whcn(2 * 2 * 3 * 2, -1.0F);
+  whcn[0] = 1.0F;  // frame 0, pixel 0, R = 255
+  const auto rgb8 = md::Ltx25WhcnToRgb8(whcn, 2, 2, 2);
+  ASSERT_EQ(rgb8.size(), 2U * 2U * 3U * 2U);
+  EXPECT_EQ(rgb8[0], 255U);
+  EXPECT_EQ(rgb8[1], 0U);
+  EXPECT_EQ(rgb8[2], 0U);
+
+  // Real ISO-BMFF MP4 encoder produces valid ftyp + moov + mdat container.
+  std::vector<std::uint8_t> frames(9U * 64U * 64U * 3U);
+  for (std::size_t f = 0; f < 9; ++f)
+    for (std::size_t p = 0; p < 64U * 64U; ++p) {
+      frames[(f * 64U * 64U + p) * 3U + 0U] = static_cast<std::uint8_t>((f * 28U) & 0xFFU);
+      frames[(f * 64U * 64U + p) * 3U + 1U] = static_cast<std::uint8_t>((p * 3U) & 0xFFU);
+      frames[(f * 64U * 64U + p) * 3U + 2U] = 128U;
+    }
+  auto mp4 = llmp::chat::EncodeMp4Rgb8(frames, 64, 64, 9, 24);
+  ASSERT_TRUE(mp4.has_value()) << mp4.error();
+  ASSERT_GT(mp4->size(), 256U);
+  const std::string_view sv(reinterpret_cast<const char*>(mp4->data()), mp4->size());
+  EXPECT_EQ(sv.substr(4, 4), "ftyp");
+  EXPECT_NE(sv.find("moov"), std::string_view::npos);
+  EXPECT_NE(sv.find("mdat"), std::string_view::npos);
+  EXPECT_NE(sv.find("mp4v"), std::string_view::npos);
 }
 
 }  // namespace

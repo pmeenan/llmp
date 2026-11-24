@@ -647,6 +647,7 @@ std::expected<ImagePrompt, Error> RenderQwenImageEditPrompt(std::string_view pro
                                                             std::size_t image_count);
 std::expected<ImagePrompt, Error> RenderFlux2KleinPrompt(std::string_view prompt);
 std::expected<ImagePrompt, Error> RenderIdeogram4Prompt(std::string_view prompt);
+std::expected<ImagePrompt, Error> RenderLtx25Prompt(std::string_view prompt);
 
 using ImagePromptRenderer = std::expected<ImagePrompt, Error> (*)(std::string_view prompt);
 using ImageEditPromptRenderer = std::expected<ImagePrompt, Error> (*)(std::string_view prompt,

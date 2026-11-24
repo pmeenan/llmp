@@ -479,6 +479,7 @@ constexpr std::array kHeadNormParams{
               .least = 1e-30,
               .most = 1.0,
               .fallback = 1e-6},
+    ParamSpec{.name = "weightless", .type = ParamType::kBool, .required = false, .fallback = false},
 };
 constexpr std::array kHeadNormRoles{
     WeightRole{.name = "weight", .encodings = kNormEncodings, .f32_read = true},
@@ -487,6 +488,7 @@ std::expected<std::vector<RoleShape>, std::string> HeadNormRoles(const Instance&
   const auto d = static_cast<std::uint64_t>(in.params.Int("head_dim"));
   if (in.site != Site::kLayer || d == 0)
     return std::unexpected("head norm requires a layer and positive head_dim");
+  if (in.params.Flag("weightless")) return std::vector<RoleShape>{};
   return std::vector{Role(0, {d})};
 }
 std::expected<SpatialShape, std::string> HeadNormSpatialShape(
@@ -500,7 +502,9 @@ std::expected<SpatialShape, std::string> HeadNormSpatialShape(
 std::expected<SpatialValue, std::string> HeadNormSpatialEmit(SpatialFragment& f) {
   auto out = HeadNormSpatialShape(f.instance, f.shape,
                                   f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!out || f.weights.size() != 1 || f.carry)
+  const bool weightless = f.instance.params.Flag("weightless");
+  const bool has_weight = !f.weights.empty() && f.weights[0].valid();
+  if (!out || has_weight == weightless || f.carry)
     return std::unexpected("head norm spatial operands differ");
   auto& b = f.builder;
   const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
@@ -511,8 +515,8 @@ std::expected<SpatialValue, std::string> HeadNormSpatialEmit(SpatialFragment& f)
   const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({n, c, imgs}));
   const auto rows = b.Cont(b.Transpose(x));  // [c, n, imgs]
   const auto per_head = b.Reshape(rows, ir::ShapeOf({d, heads, n, imgs}));
-  const auto normed =
-      b.Mul(b.RmsNorm(per_head, F32(f.instance.params.Real("eps"))), NormScale(b, f.weights[0]));
+  ir::TensorId normed = b.RmsNorm(per_head, F32(f.instance.params.Real("eps")));
+  if (!weightless) normed = b.Mul(normed, NormScale(b, f.weights[0]));
   const auto back = b.Reshape(normed, ir::ShapeOf({c, n, imgs}));
   const auto planes = b.Cont(b.Transpose(back), ir::ShapeOf({out->width, out->height, c, imgs}));
   return SpatialValue{planes, *out};
@@ -522,9 +526,10 @@ std::expected<void, std::string> HeadNormSpatialReference(SpatialRefIO& io) {
   const auto elems = out ? SpatialElements(*out) : std::nullopt;
   const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
   const auto d = static_cast<std::uint64_t>(io.instance.params.Int("head_dim"));
+  const bool weightless = io.instance.params.Flag("weightless");
   const auto w_span = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
-  if (!out || !elems || io.input.size() != *elems || w_span.size() != d || !io.auxiliary.empty() ||
-      !io.carry.empty())
+  if (!out || !elems || io.input.size() != *elems || (!weightless && w_span.size() != d) ||
+      (weightless && !w_span.empty()) || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("head norm reference operands differ");
   const auto n = static_cast<std::size_t>(out->width * out->height);
   const auto c = static_cast<std::size_t>(out->channels);
@@ -542,7 +547,8 @@ std::expected<void, std::string> HeadNormSpatialReference(SpatialRefIO& io) {
         const double inv = 1.0 / std::sqrt((sq / static_cast<double>(d)) + eps);
         for (std::uint64_t k = 0; k < d; ++k) {
           const std::size_t idx = img_base + row + (n * static_cast<std::size_t>((hi * d) + k));
-          io.output[idx] = io.input[idx] * inv * w_span[static_cast<std::size_t>(k)];
+          const double scale = weightless ? 1.0 : w_span[static_cast<std::size_t>(k)];
+          io.output[idx] = io.input[idx] * inv * scale;
         }
       }
     }
@@ -690,8 +696,8 @@ std::expected<SpatialShape, std::string> UnpatchifyShape(const Instance& in, Spa
     return SpatialShape{
         .width = 1, .height = (gh * ph) * (gw * pw), .channels = ch, .images = shape.images};
   }
-  const auto p = static_cast<std::uint64_t>(
-      in.params.Int("patch_size") > 0 ? in.params.Int("patch_size") : 2);
+  const auto p =
+      static_cast<std::uint64_t>(in.params.Int("patch_size") > 0 ? in.params.Int("patch_size") : 2);
   const auto pp = p * p;
   if (!SpatialElements(shape) || shape.images == 0 || shape.channels % pp != 0)
     return std::unexpected("unpatchify input channels must be divisible by patch_size^2");
@@ -792,6 +798,338 @@ std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
   return {};
 }
 const SpatialOps kUnpatchifySpatial{UnpatchifyShape, UnpatchifyEmit, UnpatchifyReference, 11};
+
+// ------------------------------------------------------------ norm.pixel
+// Weightless per-pixel RMSNorm along channels: x / sqrt(mean(x^2, dim=C) + eps),
+// with optional SiLU activation (LTX-2.5 CausalVideoAutoencoder PerChannelRMSNorm).
+constexpr std::array kPixelNormParams{
+    ParamSpec{.name = "eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1e-30,
+              .most = 1.0,
+              .fallback = 1e-8},
+    ParamSpec{.name = "silu",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
+};
+std::expected<std::vector<RoleShape>, std::string> PixelNormRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("pixel norm requires a layer");
+  return std::vector<RoleShape>{};
+}
+std::expected<SpatialShape, std::string> PixelNormShape(const Instance& /*in*/, SpatialShape shape,
+                                                        std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(shape))
+    return std::unexpected("pixel norm takes one bounded spatial tensor");
+  return shape;
+}
+std::expected<SpatialValue, std::string> PixelNormEmit(SpatialFragment& f) {
+  auto out = PixelNormShape(f.instance, f.shape,
+                            f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty()) return std::unexpected("pixel norm roles or shape differ");
+  auto& b = f.builder;
+  const auto eps = F32(f.instance.params.Real("eps"));
+  // WHCN [W, H, C, N] -> [C, W, H, N] -> RmsNorm(dim=0) -> [W, H, C, N]
+  ir::TensorId t = b.Cont(b.Permute(f.input, {1, 2, 0, 3}));
+  t = b.RmsNorm(t, eps);
+  if (f.instance.params.Flag("silu")) t = b.Unary(t, ir::UnaryFn::kSilu);
+  t = b.Cont(b.Permute(t, {2, 0, 1, 3}));
+  return SpatialValue{t, *out};
+}
+std::expected<void, std::string> PixelNormReference(SpatialRefIO& io) {
+  auto out = PixelNormShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !elems || io.input.size() != *elems)
+    return std::unexpected("pixel norm reference sizes differ");
+  const double eps = F32(io.instance.params.Real("eps"));
+  const bool silu = io.instance.params.Flag("silu");
+  const auto w = out->width, h = out->height, c = out->channels, n = out->images;
+  io.output.assign(io.input.size(), 0.0);
+  for (std::uint64_t ni = 0; ni < n; ++ni)
+    for (std::uint64_t y = 0; y < h; ++y)
+      for (std::uint64_t x = 0; x < w; ++x) {
+        double mean_sq = 0.0;
+        for (std::uint64_t ci = 0; ci < c; ++ci) {
+          const double v = io.input[x + (w * (y + (h * (ci + (c * ni)))))];
+          mean_sq += v * v;
+        }
+        mean_sq /= static_cast<double>(c);
+        const double inv = 1.0 / std::sqrt(mean_sq + eps);
+        for (std::uint64_t ci = 0; ci < c; ++ci) {
+          const auto idx = x + (w * (y + (h * (ci + (c * ni)))));
+          double v = io.input[idx] * inv;
+          if (silu) v /= 1.0 + std::exp(-v);
+          io.output[idx] = v;
+        }
+      }
+  return {};
+}
+const SpatialOps kNormPixelSpatial{PixelNormShape, PixelNormEmit, PixelNormReference, 6};
+
+// ------------------------------------------------ upsample.depth_to_space_3d
+// 3D spatiotemporal depth-to-space (pixel shuffle) over WHCN [W, H, C_in, T]:
+// C_in = C_out * stride_t * stride_h * stride_w -> [W*sw, H*sh, C_out, T*st - trim_t].
+// When swap_hw is true, the innermost spatial sub-indices are (sh, sw) instead of (sw, sh)
+// (matching LTX2VideoDecoder3d conv_out unpatchify permute(0, 1, 5, 2, 6, 4, 7, 3)).
+constexpr std::array kD2s3dParams{
+    ParamSpec{.name = "stride_t",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 4,
+              .fallback = 1},
+    ParamSpec{.name = "stride_h",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 8,
+              .fallback = 1},
+    ParamSpec{.name = "stride_w",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 8,
+              .fallback = 1},
+    ParamSpec{.name = "trim_t",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 3,
+              .fallback = 0},
+    ParamSpec{.name = "swap_hw",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
+};
+std::expected<std::vector<RoleShape>, std::string> D2s3dRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("depth_to_space_3d requires a layer");
+  return std::vector<RoleShape>{};
+}
+std::expected<SpatialShape, std::string> D2s3dShape(const Instance& in, SpatialShape shape,
+                                                    std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(shape))
+    return std::unexpected("depth_to_space_3d takes one bounded spatial tensor");
+  const auto st = static_cast<std::uint64_t>(in.params.Int("stride_t"));
+  const auto sh = static_cast<std::uint64_t>(in.params.Int("stride_h"));
+  const auto sw = static_cast<std::uint64_t>(in.params.Int("stride_w"));
+  const auto trim_t = static_cast<std::uint64_t>(in.params.Int("trim_t"));
+  const auto factor = st * sh * sw;
+  if (shape.channels % factor != 0 || shape.images * st <= trim_t)
+    return std::unexpected("depth_to_space_3d channels or frames incompatible with strides");
+  SpatialShape out{shape.width * sw, shape.height * sh, shape.channels / factor,
+                   (shape.images * st) - trim_t};
+  if (!SpatialElements(out)) return std::unexpected("depth_to_space_3d output exceeds bound");
+  return out;
+}
+std::expected<SpatialValue, std::string> D2s3dEmit(SpatialFragment& f) {
+  auto out = D2s3dShape(f.instance, f.shape,
+                        f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty()) return std::unexpected("depth_to_space_3d roles or shape differ");
+  auto& b = f.builder;
+  const auto st = static_cast<std::uint64_t>(f.instance.params.Int("stride_t"));
+  const auto sh = static_cast<std::uint64_t>(f.instance.params.Int("stride_h"));
+  const auto sw = static_cast<std::uint64_t>(f.instance.params.Int("stride_w"));
+  const auto trim_t = static_cast<std::uint64_t>(f.instance.params.Int("trim_t"));
+  const bool swap_hw = f.instance.params.Flag("swap_hw");
+  const auto w = f.shape.width, h = f.shape.height, t = f.shape.images;
+  const auto c_out = out->channels;
+  ir::TensorId x = b.Cont(f.input);
+  if (swap_hw && sh > 1 && sw > 1) {
+    // Channel order is (sh fastest, then sw, then st*c_out) -> swap sh and sw.
+    x = b.Reshape(x, ir::ShapeOf({w * h, sh, sw, st * c_out * t}));
+    x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w, h, sw * sh * st * c_out, t}));
+  }
+  const auto c1 = sh * st * c_out;
+  // 1. Expand W -> W * sw: [W, H, sw*c1, T] -> [W*sw, c1, H, T]
+  if (sw > 1) {
+    x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w, sw, c1, h * t}));
+    x = b.Cont(b.Permute(x, {1, 0, 2, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w * sw, c1, h, t}));
+  } else {
+    x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+  }
+  const auto w2 = w * sw;
+  const auto c2 = st * c_out;
+  // 2. Expand H -> H * sh: [W2, sh*c2, H, T] -> [W2, T, H*sh, c2]
+  if (sh > 1) {
+    x = b.Cont(b.Permute(x, {0, 2, 3, 1}));
+    x = b.Reshape(x, ir::ShapeOf({w2 * t, sh, c2, h}));
+    x = b.Cont(b.Permute(x, {0, 1, 3, 2}));
+    x = b.Reshape(x, ir::ShapeOf({w2, t, h * sh, c2}));
+  } else {
+    x = b.Cont(b.Permute(x, {0, 3, 2, 1}));
+  }
+  const auto h2 = h * sh;
+  // 3. Expand T -> T * st: [W2, T, H2, st*c_out] -> [W2, H2, c_out, T*st]
+  x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+  if (st > 1) {
+    x = b.Reshape(x, ir::ShapeOf({w2 * h2, t, st, c_out}));
+    x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w2, h2, st * t, c_out}));
+  }
+  x = b.Cont(b.Permute(x, {0, 1, 3, 2}));
+  // 4. Optional temporal trim
+  if (trim_t > 0) {
+    const std::uint64_t t2 = t * st;
+    const std::uint64_t frame_bytes = w2 * h2 * c_out * 4;
+    const std::array<std::uint64_t, format::kMaxDims> strides{4, w2 * 4, w2 * h2 * 4, frame_bytes};
+    x = b.Cont(b.View(x, ir::ShapeOf({w2, h2, c_out, t2 - trim_t}), strides, trim_t * frame_bytes));
+  }
+  return SpatialValue{x, *out};
+}
+std::expected<void, std::string> D2s3dReference(SpatialRefIO& io) {
+  auto out = D2s3dShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !elems || io.input.size() != *SpatialElements(io.shape))
+    return std::unexpected("depth_to_space_3d reference sizes differ");
+  const auto st = static_cast<std::uint64_t>(io.instance.params.Int("stride_t"));
+  const auto sh = static_cast<std::uint64_t>(io.instance.params.Int("stride_h"));
+  const auto sw = static_cast<std::uint64_t>(io.instance.params.Int("stride_w"));
+  const auto trim_t = static_cast<std::uint64_t>(io.instance.params.Int("trim_t"));
+  const bool swap_hw = io.instance.params.Flag("swap_hw");
+  const auto w = io.shape.width, h = io.shape.height, c_in = io.shape.channels, t = io.shape.images;
+  const auto ow = out->width, oh = out->height, c_out = out->channels;
+  io.output.assign(static_cast<std::size_t>(*elems), 0.0);
+  for (std::uint64_t ti = 0; ti < t; ++ti)
+    for (std::uint64_t dt = 0; dt < st; ++dt) {
+      const std::uint64_t ot = (ti * st) + dt;
+      if (ot < trim_t) continue;
+      const std::uint64_t ot_trimmed = ot - trim_t;
+      for (std::uint64_t co = 0; co < c_out; ++co)
+        for (std::uint64_t y = 0; y < h; ++y)
+          for (std::uint64_t dy = 0; dy < sh; ++dy)
+            for (std::uint64_t x = 0; x < w; ++x)
+              for (std::uint64_t dx = 0; dx < sw; ++dx) {
+                const auto ci = swap_hw ? dy + (sh * (dx + (sw * (dt + (st * co)))))
+                                        : dx + (sw * (dy + (sh * (dt + (st * co)))));
+                const auto in_idx = x + (w * (y + (h * (ci + (c_in * ti)))));
+                const auto out_idx =
+                    ((x * sw) + dx) + (ow * (((y * sh) + dy) + (oh * (co + (c_out * ot_trimmed)))));
+                io.output[static_cast<std::size_t>(out_idx)] =
+                    io.input[static_cast<std::size_t>(in_idx)];
+              }
+    }
+  return {};
+}
+const SpatialOps kD2s3dSpatial{D2s3dShape, D2s3dEmit, D2s3dReference, 28};
+
+// ---------------------------------------------------------------- bias.add
+// Adds a learned 1D or 2D table weight [cols, rows] (rows * cols == channels)
+// along the channel axis of [W, H, C, N] (e.g. LTX-2.5 AdaLN scale_shift_table).
+constexpr std::array kBiasAddParams{
+    ParamSpec{.name = "cols", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "rows",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 64,
+              .fallback = 1},
+};
+constexpr std::array kBiasAddRoles{
+    WeightRole{.name = "bias", .encodings = kNormEncodings, .f32_read = true},
+};
+std::expected<std::vector<RoleShape>, std::string> BiasAddRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("bias.add requires a layer");
+  const auto cols = static_cast<std::uint64_t>(in.params.Int("cols"));
+  const auto rows = static_cast<std::uint64_t>(in.params.Int("rows"));
+  if (rows == 1) return std::vector{Role(0, {cols})};
+  return std::vector{Role(0, {cols, rows})};
+}
+std::expected<SpatialShape, std::string> BiasAddShape(const Instance& in, SpatialShape shape,
+                                                      std::optional<SpatialShape> auxiliary) {
+  const auto cols = static_cast<std::uint64_t>(in.params.Int("cols"));
+  const auto rows = static_cast<std::uint64_t>(in.params.Int("rows"));
+  if (auxiliary || !SpatialElements(shape) || shape.channels != cols * rows)
+    return std::unexpected("bias.add channels must equal cols * rows");
+  return shape;
+}
+std::expected<SpatialValue, std::string> BiasAddEmit(SpatialFragment& f) {
+  auto out = BiasAddShape(f.instance, f.shape,
+                          f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || f.weights.size() != 1) return std::unexpected("bias.add roles or shape differ");
+  auto& b = f.builder;
+  ir::TensorId bias = NormScale(b, f.weights[0]);
+  bias = b.Reshape(b.Cont(bias), ir::ShapeOf({1, 1, out->channels, 1}));
+  return SpatialValue{b.Add(f.input, bias), *out};
+}
+std::expected<void, std::string> BiasAddReference(SpatialRefIO& io) {
+  auto out = BiasAddShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  const auto w = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  if (!out || !elems || io.input.size() != *elems || w.size() != out->channels)
+    return std::unexpected("bias.add reference sizes differ");
+  const auto plane = out->width * out->height;
+  io.output.resize(io.input.size());
+  for (std::uint64_t n = 0; n < out->images; ++n)
+    for (std::uint64_t c = 0; c < out->channels; ++c)
+      for (std::uint64_t p = 0; p < plane; ++p) {
+        const auto idx = p + (plane * (c + (out->channels * n)));
+        io.output[idx] = io.input[idx] + w[static_cast<std::size_t>(c)];
+      }
+  return {};
+}
+const SpatialOps kBiasAddSpatial{BiasAddShape, BiasAddEmit, BiasAddReference, 5};
+
+// ------------------------------------------------------------- denorm.stats
+// Weight-backed per-channel affine denormalization: x * std + mean on [W, H, C, N]
+// (e.g. LTX-2.5 CausalVideoAutoencoder per_channel_statistics).
+constexpr std::array kDenormStatsParams{
+    ParamSpec{.name = "channels", .type = ParamType::kInt, .least = 1, .most = 65536},
+};
+constexpr std::array kDenormStatsRoles{
+    WeightRole{.name = "mean", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "std", .encodings = kNormEncodings, .f32_read = true},
+};
+std::expected<std::vector<RoleShape>, std::string> DenormStatsRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("denorm.stats requires a layer");
+  const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
+  return std::vector{Role(0, {c}), Role(1, {c})};
+}
+std::expected<SpatialShape, std::string> DenormStatsShape(const Instance& in, SpatialShape shape,
+                                                          std::optional<SpatialShape> auxiliary) {
+  const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
+  if (auxiliary || !SpatialElements(shape) || shape.channels != c)
+    return std::unexpected("denorm.stats channels differ");
+  return shape;
+}
+std::expected<SpatialValue, std::string> DenormStatsEmit(SpatialFragment& f) {
+  auto out = DenormStatsShape(f.instance, f.shape,
+                              f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || f.weights.size() != 2) return std::unexpected("denorm.stats roles or shape differ");
+  auto& b = f.builder;
+  const ir::TensorId mean =
+      b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({1, 1, out->channels, 1}));
+  const ir::TensorId st =
+      b.Reshape(NormScale(b, f.weights[1]), ir::ShapeOf({1, 1, out->channels, 1}));
+  return SpatialValue{b.Add(b.Mul(f.input, st), mean), *out};
+}
+std::expected<void, std::string> DenormStatsReference(SpatialRefIO& io) {
+  auto out = DenormStatsShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  const auto mean_span = io.weights.size() >= 2 ? io.weights[0] : io.kernel;
+  const auto std_span = io.weights.size() >= 2 ? io.weights[1] : io.bias;
+  if (!out || !elems || io.input.size() != *elems || mean_span.size() != out->channels ||
+      std_span.size() != out->channels)
+    return std::unexpected("denorm.stats reference sizes differ");
+  const auto plane = out->width * out->height;
+  io.output.resize(io.input.size());
+  for (std::uint64_t n = 0; n < out->images; ++n)
+    for (std::uint64_t c = 0; c < out->channels; ++c)
+      for (std::uint64_t p = 0; p < plane; ++p) {
+        const auto idx = p + (plane * (c + (out->channels * n)));
+        io.output[idx] = (io.input[idx] * std_span[static_cast<std::size_t>(c)]) +
+                         mean_span[static_cast<std::size_t>(c)];
+      }
+  return {};
+}
+const SpatialOps kDenormStatsSpatial{DenormStatsShape, DenormStatsEmit, DenormStatsReference, 8};
 
 }  // namespace
 
@@ -905,6 +1243,52 @@ const ComponentDef& UnpatchifySpatial() {
       .params = kUnpatchifyParams,
       .shapes = UnpatchifyRoles,
       .spatial = &kUnpatchifySpatial,
+  };
+  return def;
+}
+
+const ComponentDef& NormPixel() {
+  static const ComponentDef def{
+      .kind = "norm.pixel",
+      .version = 1,
+      .params = kPixelNormParams,
+      .shapes = PixelNormRoles,
+      .spatial = &kNormPixelSpatial,
+  };
+  return def;
+}
+
+const ComponentDef& UpsampleDepthToSpace3d() {
+  static const ComponentDef def{
+      .kind = "upsample.depth_to_space_3d",
+      .version = 1,
+      .params = kD2s3dParams,
+      .shapes = D2s3dRoles,
+      .spatial = &kD2s3dSpatial,
+  };
+  return def;
+}
+
+const ComponentDef& BiasAdd() {
+  static const ComponentDef def{
+      .kind = "bias.add",
+      .version = 1,
+      .params = kBiasAddParams,
+      .roles = kBiasAddRoles,
+      .shapes = BiasAddRoles,
+      .spatial = &kBiasAddSpatial,
+  };
+  return def;
+}
+
+const ComponentDef& DenormStats() {
+  static const ComponentDef def{
+      .kind = "denorm.stats",
+      .version = 1,
+      .params = kDenormStatsParams,
+      .roles = kDenormStatsRoles,
+      .shapes = DenormStatsRoles,
+      .spatial = &kDenormStatsSpatial,
   };
   return def;
 }

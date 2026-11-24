@@ -80,6 +80,10 @@ struct SourceFile {
   std::uint64_t device = 0;
   std::uint64_t inode = 0;
   ParsedPrefix parsed{};
+  // When true, this kept document is a byte slice [subrange_offset, subrange_offset + bytes)
+  // inside `path` (e.g. an asset tensor embedded in a split-pack safetensors file).
+  std::uint64_t subrange_offset = 0;
+  bool is_subrange = false;
 };
 
 // A file a reader would have kept verbatim but left out because it

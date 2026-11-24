@@ -93,6 +93,12 @@ inline constexpr std::size_t kMaxConfigDepth = 32;
 
 std::expected<Checkpoint, Error> ReadSafetensors(const std::filesystem::path& directory);
 
+// Reads a single self-contained `.safetensors` file whose JSON configuration
+// lives inside `__metadata__[metadata_key]` (and optionally nested under `subkey`).
+std::expected<Checkpoint, Error> ReadSingleSafetensorsFile(const std::filesystem::path& file_path,
+                                                           std::string_view metadata_key,
+                                                           std::string_view subkey = {});
+
 // One shard's bytes with its config.json (and hf_quant_config.json, when
 // not empty), as ReadSafetensors reads a checkpoint of one shard: for
 // tests and fuzzing. The checkpoint's file is named "memory" and has no

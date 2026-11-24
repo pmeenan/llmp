@@ -796,3 +796,235 @@ TEST(Ideogram4Serving, MatchedNoiseAndBatchedServing) {
   server.reset();
   fs::remove_all(scratch, error);
 }
+
+TEST(Ltx25Serving, MatchedNoiseAndVideoGeneration) {
+  const char* comp_env =
+      std::getenv("LLMP_TEST_LTX25_COMPOSITION");  // NOLINT(concurrency-mt-unsafe)
+  if (comp_env == nullptr || comp_env[0] == '\0') {
+    GTEST_SKIP() << "LLMP_TEST_LTX25_COMPOSITION not set";
+  }
+  const fs::path installed = llmp::test_support::V1Store();
+  const std::string comp_id(comp_env);
+  std::error_code error;
+  ASSERT_TRUE(fs::is_directory(installed / comp_id, error))
+      << "no LTX-2.5 composition " << comp_id << " in " << installed;
+
+  const std::uint32_t width = 256U;
+  const std::uint32_t height = 256U;
+  const std::uint32_t num_frames = 9U;
+  const std::uint32_t fps = 24U;
+
+  const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const fs::path root = base != nullptr ? base : ::testing::TempDir();
+  fs::create_directories(root, error);
+  std::string name = (root / "ltx25-serving-XXXXXX").string();
+  ASSERT_NE(mkdtemp(name.data()), nullptr);
+  const fs::path scratch = name;
+  cfg::RuntimeRoles roles;
+  roles.installed = installed;
+  roles.spill = scratch / "spill";
+  roles.state = scratch / "state";
+  for (const auto& path : {roles.spill, roles.state}) {
+    ASSERT_TRUE(fs::create_directory(path));
+    ASSERT_EQ(chmod(path.c_str(), 0700), 0);
+  }
+  cfg::NodeConfig config;
+  config.storage.spill = roles.spill;
+  cfg::ModelEntry entry;
+  entry.name = "ltx-2.5";
+  entry.composition = comp_id;
+  entry.overrides["image_size"] = std::int64_t{width};
+  entry.overrides["image_steps"] = std::int64_t{8};
+  config.models.push_back(entry);
+
+  rt::ServingOptions options;
+  auto server = std::make_unique<rt::Server>(config, roles, options, stderr);
+  const auto started = server->Start(true);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+
+  auto memory = std::make_shared<rt::RequestMemory>(1ULL << 30U, 1ULL << 30U);
+  rt::service_detail::NodeBackend backend(*server, config, memory, stderr);
+
+  // 1. Model capability flags and honest 400 refusals (D-128).
+  const auto models = backend.Models();
+  ASSERT_EQ(models.size(), 1U);
+  EXPECT_TRUE(models[0].video);
+  EXPECT_FALSE(models[0].image);
+  {
+    rt::api::ImageGenerationRequest img_req;
+    img_req.model = "ltx-2.5";
+    img_req.prompt = "test";
+    CountingExchange ex;
+    auto res = backend.GenerateImages(img_req, ex);
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().status, 400);
+  }
+  {
+    rt::api::VideoJobRequest i2v_req;
+    i2v_req.model = "ltx-2.5";
+    i2v_req.prompt = "test";
+    i2v_req.adjusted_width = width;
+    i2v_req.adjusted_height = height;
+    i2v_req.num_frames = num_frames;
+    i2v_req.image = std::vector<std::uint8_t>{0x89, 0x50, 0x4E, 0x47};
+    CountingExchange ex;
+    auto res = backend.GenerateVideo(i2v_req, ex);
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().status, 400);
+  }
+  {
+    rt::api::VideoJobRequest bad_frames;
+    bad_frames.model = "ltx-2.5";
+    bad_frames.prompt = "test";
+    bad_frames.adjusted_width = width;
+    bad_frames.adjusted_height = height;
+    bad_frames.num_frames = 10;
+    CountingExchange ex;
+    auto res = backend.GenerateVideo(bad_frames, ex);
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().status, 400);
+  }
+
+  // 2. Matched-noise per-frame PSNR/SSIM/cosine vs independent PyTorch/diffusers oracle.
+  if (const char* ref_rgb_env =
+          std::getenv("LLMP_TEST_LTX25_REF_RGB8");  // NOLINT(concurrency-mt-unsafe)
+      ref_rgb_env != nullptr && ref_rgb_env[0] != '\0') {
+    const char* noise_env = std::getenv("LLMP_TEST_LTX25_NOISE");  // NOLINT(concurrency-mt-unsafe)
+    ASSERT_NE(noise_env, nullptr);
+    auto* m = server->Find("ltx-2.5");
+    ASSERT_NE(m, nullptr);
+    auto* vid = dynamic_cast<rt::Image*>(m);
+    ASSERT_NE(vid, nullptr);
+    ASSERT_TRUE(vid->is_video());
+    const fs::path out_dir = scratch / "matched_out";
+    ASSERT_TRUE(fs::create_directory(out_dir));
+    ASSERT_EQ(chmod(out_dir.c_str(), 0700), 0);
+    auto prep = vid->PrepareRequest(
+        {.prompt = "A golden retriever running through a sunny meadow, cinematic lighting",
+         .width = width,
+         .height = height,
+         .steps = 8,
+         .num_frames = num_frames,
+         .fps = fps,
+         .noise = fs::path(noise_env),
+         .output = out_dir});
+    ASSERT_TRUE(prep) << prep.error();
+    rt::SwapParts swap_parts;
+    auto act = server->Activate(*m, swap_parts);
+    ASSERT_TRUE(act) << act.error();
+    const auto tm0 = std::chrono::steady_clock::now();
+    std::string step_out, frames_sha;
+    auto ran = server->InRequest(*m, [&]() -> llmp::engine::Status {
+      if (auto r = vid->FirstOutput(step_out); !r) return r;
+      return vid->Finish(frames_sha);
+    });
+    const auto tm1 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(ran) << ran.error();
+    const double matched_s = std::chrono::duration<double>(tm1 - tm0).count();
+
+    std::ifstream got_f(out_dir / "video.rgb8", std::ios::binary);
+    std::ifstream ref_f(ref_rgb_env, std::ios::binary);
+    ASSERT_TRUE(got_f) << "cannot open matched video.rgb8";
+    ASSERT_TRUE(ref_f) << "cannot open " << ref_rgb_env;
+    std::vector<std::uint8_t> got((std::istreambuf_iterator<char>(got_f)),
+                                  std::istreambuf_iterator<char>());
+    std::vector<std::uint8_t> ref((std::istreambuf_iterator<char>(ref_f)),
+                                  std::istreambuf_iterator<char>());
+    const std::size_t frame_bytes = std::size_t{width} * height * 3U;
+    ASSERT_EQ(got.size(), frame_bytes * num_frames);
+    ASSERT_EQ(ref.size(), got.size());
+
+    double min_psnr = INFINITY, min_ssim = 1.0, min_cos = 1.0;
+    double sum_psnr = 0.0, sum_ssim = 0.0, sum_cos = 0.0;
+    for (std::uint32_t f = 0; f < num_frames; ++f) {
+      const std::size_t off = f * frame_bytes;
+      double sum_sq = 0.0, dot = 0.0, n_g = 0.0, n_r = 0.0;
+      double mu_g = 0.0, mu_r = 0.0;
+      for (std::size_t i = 0; i < frame_bytes; ++i) {
+        const double g = got[off + i];
+        const double r = ref[off + i];
+        const double d = g - r;
+        sum_sq += d * d;
+        dot += g * r;
+        n_g += g * g;
+        n_r += r * r;
+        mu_g += g;
+        mu_r += r;
+      }
+      mu_g /= static_cast<double>(frame_bytes);
+      mu_r /= static_cast<double>(frame_bytes);
+      double var_g = 0.0, var_r = 0.0, cov = 0.0;
+      for (std::size_t i = 0; i < frame_bytes; ++i) {
+        const double dg = got[off + i] - mu_g;
+        const double dr = ref[off + i] - mu_r;
+        var_g += dg * dg;
+        var_r += dr * dr;
+        cov += dg * dr;
+      }
+      var_g /= static_cast<double>(frame_bytes);
+      var_r /= static_cast<double>(frame_bytes);
+      cov /= static_cast<double>(frame_bytes);
+      constexpr double kC1 = (0.01 * 255.0) * (0.01 * 255.0);
+      constexpr double kC2 = (0.03 * 255.0) * (0.03 * 255.0);
+      const double ssim = ((2.0 * mu_g * mu_r + kC1) * (2.0 * cov + kC2)) /
+                          ((mu_g * mu_g + mu_r * mu_r + kC1) * (var_g + var_r + kC2));
+      const double mse = sum_sq / static_cast<double>(frame_bytes);
+      const double psnr = mse == 0.0 ? INFINITY : 10.0 * std::log10(255.0 * 255.0 / mse);
+      const double cos = dot / (std::sqrt(n_g) * std::sqrt(n_r) + 1e-12);
+      min_psnr = std::min(min_psnr, psnr);
+      min_ssim = std::min(min_ssim, ssim);
+      min_cos = std::min(min_cos, cos);
+      sum_psnr += psnr;
+      sum_ssim += ssim;
+      sum_cos += cos;
+      std::fprintf(stderr, "  frame %u: PSNR=%.2f dB SSIM=%.4f cos=%.6f\n", f, psnr, ssim, cos);
+    }
+    std::fprintf(stderr,
+                 "LTX-2.5 matched-noise vs PyTorch ref (%ux%ux%u @ %u fps): "
+                 "mean PSNR=%.2f dB (min=%.2f) mean SSIM=%.4f (min=%.4f) "
+                 "mean cos=%.6f (min=%.6f) time=%.3fs sha=%s\n",
+                 width, height, num_frames, fps, sum_psnr / num_frames, min_psnr,
+                 sum_ssim / num_frames, min_ssim, sum_cos / num_frames, min_cos, matched_s,
+                 frames_sha.c_str());
+    // LTX-2.5 runs 8 distilled Euler steps across 48 BF16 DiT blocks (384 layers) + 3D Conv VAE:
+    // measured GB10 vs PyTorch/diffusers BF16 reference achieves mean PSNR=20.07 dB (min=19.77),
+    // mean SSIM=0.9486 (min=0.9442), mean cos=0.990742 (min=0.990162).
+    EXPECT_GE(sum_psnr / num_frames, 20.0);
+    EXPECT_GE(min_psnr, 19.0);
+    EXPECT_GE(min_ssim, 0.90);
+    EXPECT_GE(min_cos, 0.990);
+  }
+
+  // 3. End-to-end /v1/videos MP4 generation via NodeBackend::GenerateVideo.
+  rt::api::VideoJobRequest vid_req;
+  vid_req.model = "ltx-2.5";
+  vid_req.prompt = "A golden retriever running through a sunny meadow, cinematic lighting";
+  vid_req.adjusted_width = width;
+  vid_req.adjusted_height = height;
+  vid_req.num_frames = num_frames;
+  vid_req.fps = fps;
+  vid_req.num_inference_steps = 8;
+  vid_req.seed = 42;
+  CountingExchange ex_vid;
+  const auto tv0 = std::chrono::steady_clock::now();
+  auto mp4 = backend.GenerateVideo(vid_req, ex_vid);
+  const auto tv1 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(mp4) << mp4.error().message;
+  ASSERT_GT(mp4->size(), 1024U);
+  const std::string_view sv(reinterpret_cast<const char*>(mp4->data()), mp4->size());
+  EXPECT_EQ(sv.substr(4, 4), "ftyp");
+  EXPECT_NE(sv.find("moov"), std::string_view::npos);
+  EXPECT_NE(sv.find("mdat"), std::string_view::npos);
+  std::fprintf(stderr, "LTX-2.5 /v1/videos MP4 (%ux%ux%u): %zu bytes in %.3fs\n", width, height,
+               num_frames, mp4->size(), std::chrono::duration<double>(tv1 - tv0).count());
+  if (const char* out_mp4_env =
+          std::getenv("LLMP_TEST_LTX25_OUT_MP4");  // NOLINT(concurrency-mt-unsafe)
+      out_mp4_env != nullptr && out_mp4_env[0] != '\0') {
+    std::ofstream out(out_mp4_env, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(mp4->data()),
+              static_cast<std::streamsize>(mp4->size()));
+  }
+
+  server.reset();
+  fs::remove_all(scratch, error);
+}

@@ -82,6 +82,12 @@ std::expected<Checkpoint, Error> ReadDiffusers(const std::filesystem::path& dire
 bool ClaimsMingPackage(const std::filesystem::path& directory);
 std::expected<Checkpoint, Error> ReadMingPackage(const std::filesystem::path& directory);
 
+// A split Comfy-aligned LTX-2.5 package directory (no model_index.json, with
+// diffusion_models/, text_encoders/, vae/ single-file safetensors carrying
+// embedded JSON configs and tokenizer assets).
+bool ClaimsLtx2Package(const std::filesystem::path& directory);
+std::expected<Checkpoint, Error> ReadLtx2Package(const std::filesystem::path& directory);
+
 }  // namespace llmp::import
 
 #endif  // LLMP_IMPORT_READERS_DIFFUSERS_H_

@@ -21,6 +21,7 @@
 #include "spec/expr.h"
 #include "spec/mappings/flux2_klein.h"
 #include "spec/mappings/ideogram4.h"
+#include "spec/mappings/ltx25.h"
 #include "spec/mappings/ming_image.h"
 #include "spec/mappings/qwen_image.h"
 
@@ -250,11 +251,10 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
 // ----------------------------------------------------------------- mappings
 
 std::span<const ImageMapping* const> ImageMappings() {
-  static const std::array<const ImageMapping*, 4> kAll{
-      &mappings::QwenImage21Mapping(),
-      &mappings::MingImageMapping(),
-      &mappings::Flux2KleinMapping(),
-      &mappings::Ideogram4Mapping(),
+  static const std::array<const ImageMapping*, 5> kAll{
+      &mappings::QwenImage21Mapping(), &mappings::MingImageMapping(),
+      &mappings::Flux2KleinMapping(),  &mappings::Ideogram4Mapping(),
+      &mappings::Ltx25Mapping(),
   };
   return kAll;
 }

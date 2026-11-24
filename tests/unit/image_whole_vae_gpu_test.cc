@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -35,6 +36,7 @@
 #include "image_family.h"
 #include "image_published.h"
 #include "image_recipes.h"
+#include "model/video_ltx25.h"
 #include "platform/host_probe.h"
 #include "providers/device_runtime.h"
 #include "runner_kernels.h"
@@ -196,9 +198,8 @@ en::Status CheckProgram(const SpanCase& item, const kn::StepProgram& program, st
     softmax += bound.at(i).name == "ggml.soft_max";
   }
   if (products != (index == 0 ? 0U : 2U) || (index == 0 && tiled != 0) ||
-      conv + tiled != (index == 0 ? 1U : 40U) ||
-      pointwise != (index == 0 ? 1U : 6U) || norm != (index == 0 ? 0U : 36U) ||
-      softmax != (index == 0 ? 0U : 1U))
+      conv + tiled != (index == 0 ? 1U : 40U) || pointwise != (index == 0 ? 1U : 6U) ||
+      norm != (index == 0 ? 0U : 36U) || softmax != (index == 0 ? 0U : 1U))
     return Error("complete actual decoder primitive selection");
 
   return {};
@@ -626,6 +627,184 @@ TEST(ImageWholeVaeGpuTest, CompleteFirstFrameUsesSharedProgramsAndCompletedRepla
       RecordProperty("span" + std::to_string(i) + "_step" + std::to_string(j) + "_ns",
                      std::to_string(life->cases[i].elapsed_ns[j]));
   }
+  auto retired = life->Retire();
+  ASSERT_TRUE(retired) << Failed(retired).value_or("");
+}
+
+TEST(Ltx25VaeGpuTest, MatchesDiffusersOracle) {
+  const char* vae_env =
+      std::getenv("LLMP_TEST_LTX25_VAE_ARTIFACT");                // NOLINT(concurrency-mt-unsafe)
+  const char* lat_env = std::getenv("LLMP_TEST_LTX25_LATENTS");   // NOLINT(concurrency-mt-unsafe)
+  const char* ref_env = std::getenv("LLMP_TEST_LTX25_REF_RGB8");  // NOLINT(concurrency-mt-unsafe)
+  if (!vae_env || !vae_env[0] || !lat_env || !lat_env[0] || !ref_env || !ref_env[0]) {
+    GTEST_SKIP() << "LTX-2.5 VAE oracle env vars not set";
+  }
+  const std::filesystem::path art_path(vae_env);
+  std::ifstream lat_f(lat_env, std::ios::binary);
+  std::ifstream ref_f(ref_env, std::ios::binary);
+  ASSERT_TRUE(lat_f) << "cannot open " << lat_env;
+  ASSERT_TRUE(ref_f) << "cannot open " << ref_env;
+  std::string lat_str((std::istreambuf_iterator<char>(lat_f)), std::istreambuf_iterator<char>());
+  std::vector<std::uint8_t> ref_rgb((std::istreambuf_iterator<char>(ref_f)),
+                                    std::istreambuf_iterator<char>());
+  ASSERT_EQ(lat_str.size(), 128U * 128U * 4U);
+  ASSERT_EQ(ref_rgb.size(), 9U * 256U * 256U * 3U);
+
+  std::unique_ptr<Lifetime, Retire> life(new Lifetime);
+  ASSERT_TRUE(life->node.Open());
+  life->opened = true;
+  life->node.SetHostFloor(0);
+  auto avail = llmp::platform::AvailableMemoryBytes();
+  ASSERT_TRUE(avail);
+  auto paid = en::ExecutionMetadataAllowance::Admit(life->node.catalog(), life->node.domain(),
+                                                    512 * kMiB, *avail, 1ULL << 30U);
+  ASSERT_TRUE(paid) << paid.error();
+  life->paid = *paid;
+  ASSERT_TRUE(life->weights.Open(art_path, {}));
+  const auto& artifact = life->weights.artifact();
+  auto stored = sp::StoredSpec(artifact);
+  ASSERT_TRUE(stored) << stored.error();
+  const std::array<sp::StageScalar, 2> scalars{{{"latent_height", 8}, {"latent_width", 8}}};
+  auto bound_spec = sp::BindStageScalars(*stored, scalars);
+  ASSERT_TRUE(bound_spec) << bound_spec.error();
+  auto source = sp::SourceOf(artifact);
+  ASSERT_TRUE(source) << source.error();
+  const std::array<std::span<const co::BoundTensor>, 1> tables{source->tensors};
+  const std::array<co::SpatialOwner, 1> owners{{{0, {1, 128, 128, 1}}}};
+  auto graph = co::BuildSpatialStep(*bound_spec, tables, owners,
+                                    {[p = life->paid](std::uint64_t n) { return p->Charge(n); },
+                                     [p = life->paid](std::uint64_t n) { p->Release(n); }},
+                                    {.links = bound_spec->stages[0].links,
+                                     .reference_buffers = false,
+                                     .input_encoding = fm::Encoding::kF32,
+                                     .exports = bound_spec->stages[0].exports});
+  ASSERT_TRUE(graph) << graph.error();
+  life->cases[0].graph.emplace(std::move(*graph));
+
+  std::vector<en::GroupPlace> groups(artifact.groups().size(), en::GroupPlace::kDevice);
+  ASSERT_TRUE(life->weights.Reserve(life->node, groups, {}));
+  for (const auto& w : life->cases[0].graph->weights()) {
+    for (const auto& [pname, ppart] : w.parts) {
+      auto id = artifact.FindResource(pname);
+      ASSERT_TRUE(id) << "missing resource " << pname;
+      life->cases[0].bindings[{w.ref, ppart}] = *id;
+    }
+  }
+  ASSERT_TRUE(life->kernels.Create());
+  ASSERT_TRUE(
+      life->kernels->FundConstruction([p = life->paid](std::uint64_t n) { return p->Charge(n); },
+                                      [p = life->paid](std::uint64_t n) { p->Release(n); }));
+  ASSERT_TRUE(life->kernels->Declare(
+      {}, [p = life->paid](std::uint64_t n) { return p->Charge(n); },
+      [p = life->paid](std::uint64_t n) { p->Release(n); }));
+  ASSERT_TRUE(life->kernels.Bind("ltx25 vae"));
+  const auto owned = life->kernels->Backend();
+  ASSERT_TRUE(owned.owner && owned.owner->Ready());
+  const auto& table = owned.owner->backend();
+  constexpr std::uint64_t kLtxAct = 512 * kMiB;
+  constexpr std::uint64_t kLtxPool = 128 * kMiB;
+  ASSERT_TRUE(life->node.MapWorkspace(kLtxAct, kLtxPool));
+  auto launch = life->kernels->Launch({life->node.pool().base, Bytes(life->node.pool().bytes)},
+                                      /*allow_lanes=*/false);
+  ASSERT_TRUE(launch) << launch.error();
+  life->launch = std::move(*launch);
+  auto host = life->kernels.Pinned(16 * kMiB);
+  ASSERT_TRUE(host) << host.error();
+  life->host = static_cast<std::byte*>(*host);
+  life->step_runs.SetStaging(life->host, 4 * kMiB);
+  life->step_runs.SetLaunch(life->launch.get());
+
+  auto& item = life->cases[0];
+  en::GraphBuildIO io{item.graph->graph(), item.graph->graph().inputs(),
+                      item.graph->graph().outputs(), item.graph->weights()};
+  kn::Addresses addresses = Addresses(*life, item, false);
+  addresses.activation_bytes = kLtxAct;
+  auto program = en::BuildComponentProgram(
+      io, table, {}, addresses,
+      {.staged = std::vector(io.inputs.begin(), io.inputs.end()),
+       .written = table.written,
+       .within = table.within,
+       .alignment_staged = std::vector(io.inputs.begin(), io.inputs.end())});
+  ASSERT_TRUE(program) << program.error();
+  (*program)->ConstructionPaid();
+  item.program = std::move(*program);
+  ASSERT_TRUE(item.program->Bind(*life->launch));
+  ASSERT_TRUE(life->node.Start(Bytes(4ULL << 30U)));
+  ASSERT_TRUE(life->weights.Register(life->node, 0));
+
+  std::vector<ca::ExtentId> extents = life->kernels.extents();
+  extents.insert(extents.end(), life->node.activations().extents.begin(),
+                 life->node.activations().extents.end());
+  extents.insert(extents.end(), life->node.pool().extents.begin(), life->node.pool().extents.end());
+  const auto wext = life->weights.extents();
+  extents.insert(extents.end(), wext.begin(), wext.end());
+  std::ranges::sort(extents);
+  extents.erase(std::unique(extents.begin(), extents.end()), extents.end());
+  auto closure = life->node.catalog().ClosureOfExtents(extents);
+  ASSERT_TRUE(closure);
+  life->closure = std::move(*closure);
+  life->node.Run();
+
+  const std::uint64_t out_off = 4 * kMiB;
+  auto ran = life->node.WithRequest(0, life->closure, "ltx25 vae", [&]() -> en::Status {
+    auto copies = life->step_runs.Stage(
+        item.program->inputs(),
+        [&](std::size_t slot, std::span<std::byte> out) -> en::Status {
+          if (slot != 0 || out.size() != lat_str.size()) return Error("slot mismatch");
+          std::memcpy(out.data(), lat_str.data(), out.size());
+          return {};
+        },
+        0);
+    if (!copies) return Error(copies.error());
+    const auto& output = item.program->outputs()[0];
+    const std::array<en::RunCopy, 1> outputs{
+        {{en::support::Address(life->host + out_off), output.device_address, output.bytes}}};
+    en::StepQueued queued;
+    auto j = life->node.Job(
+        life->closure,
+        [&](llmp::providers::NativeStream native) {
+          queued = life->step_runs.Queue(item.runs, *copies, {}, *item.program, outputs, false,
+                                         life->stats, native);
+          return queued.result ? sc::JobResult::kQueued : sc::JobResult::kNotStarted;
+        },
+        "ltx25 vae run", 0);
+    if (!j) return j;
+    if (!queued.result) return Error(queued.result.error().detail);
+    return {};
+  });
+  ASSERT_TRUE(ran) << ran.error();
+
+  const auto& output = item.program->outputs()[0];
+  ASSERT_EQ(output.bytes, 9U * 256U * 256U * 3U * 4U);
+  const auto actual =
+      std::span(reinterpret_cast<const float*>(life->host + out_off), output.bytes / 4);
+  const auto got_rgb = mo::Ltx25WhcnToRgb8(actual, 256, 256, 9);
+  const std::size_t frame_bytes = 256U * 256U * 3U;
+  double min_psnr = INFINITY, sum_psnr = 0.0, min_cos = 1.0;
+  for (std::uint32_t f = 0; f < 9; ++f) {
+    const std::size_t off = f * frame_bytes;
+    double sq = 0.0, dot = 0.0, ng = 0.0, nr = 0.0;
+    for (std::size_t i = 0; i < frame_bytes; ++i) {
+      const double g = got_rgb[off + i];
+      const double r = ref_rgb[off + i];
+      const double d = g - r;
+      sq += d * d;
+      dot += g * r;
+      ng += g * g;
+      nr += r * r;
+    }
+    const double mse = sq / static_cast<double>(frame_bytes);
+    const double psnr = mse == 0.0 ? INFINITY : 10.0 * std::log10(255.0 * 255.0 / mse);
+    const double cos = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-12);
+    min_psnr = std::min(min_psnr, psnr);
+    min_cos = std::min(min_cos, cos);
+    sum_psnr += psnr;
+    std::fprintf(stderr, "  VAE frame %u: PSNR=%.2f dB cos=%.6f\n", f, psnr, cos);
+  }
+  std::fprintf(stderr, "LTX-2.5 VAE-only vs diffusers: mean PSNR=%.2f dB (min=%.2f) min_cos=%.6f\n",
+               sum_psnr / 9.0, min_psnr, min_cos);
+  EXPECT_GE(min_psnr, 25.0);
+  EXPECT_GE(min_cos, 0.995);
   auto retired = life->Retire();
   ASSERT_TRUE(retired) << Failed(retired).value_or("");
 }

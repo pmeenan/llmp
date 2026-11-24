@@ -55,6 +55,7 @@ struct ImageGenerationRequest {
   std::uint32_t valid_prompt_rows = 0;
   // Both zero: settings.image_size; otherwise both output dimensions.
   std::uint32_t width = 0, height = 0;
+  std::uint32_t num_frames = 1, fps = 24;
   std::vector<std::uint16_t> noise;  // source BF16 [row,channel] boundary
   std::shared_ptr<void> keep;        // caller's paid prompt/noise owner
   std::filesystem::path output{};    // explicit completed RGBA8 export, empty normally

@@ -777,7 +777,8 @@ std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId wei
     return std::unexpected("markov_rnn weight shapes are inconsistent with stage width and rank");
   }
   if (w1d.ne(1) < vocab) {
-    return std::unexpected("markov_rnn markov_w1 vocabulary rows are smaller than output vocabulary");
+    return std::unexpected(
+        "markov_rnn markov_w1 vocabulary rows are smaller than output vocabulary");
   }
   ir::TensorId hout_bias{};
   ir::TensorId fold_bias{};
@@ -858,8 +859,8 @@ std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId wei
     ir::TensorId prev{};
     ir::TensorId frnn_batch{};
     for (const ActiveSeg& a : active) {
-      const ir::TensorId p = b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4},
-                                    std::uint64_t{a.first_row} * 4);
+      const ir::TensorId p =
+          b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{a.first_row} * 4);
       prev = prev.valid() ? b.Concat(prev, p, 0) : p;
       const format::Shape fsh = Shape({width, 1});
       const ir::TensorId fr = b.View(f_rnn, fsh, ViewStrides(fd.nb[0], fd.nb[1], 0, fsh),
@@ -874,8 +875,8 @@ std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId wei
       ir::TensorId h_i{};
       for (const ActiveSeg& a : active) {
         const format::Shape hsh = Shape({width, 1});
-        const ir::TensorId h = b.View(rows, hsh, ViewStrides(rd.nb[0], rd.nb[1], 0, hsh),
-                                      (a.col0 + i) * rd.nb[1]);
+        const ir::TensorId h =
+            b.View(rows, hsh, ViewStrides(rd.nb[0], rd.nb[1], 0, hsh), (a.col0 + i) * rd.nb[1]);
         h_i = h_i.valid() ? b.Concat(h_i, h, 1) : h;
       }
       const ir::TensorId tok_emb = b.GetRows(f.Weight(kMarkovW1), prev);
@@ -891,12 +892,12 @@ std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId wei
         ir::TensorId base_i{};
         const format::Shape bsh = Shape({vocab, 1});
         for (const ActiveSeg& a : active) {
-          const ir::TensorId col = b.View(base_logits, bsh, ViewStrides(bld.nb[0], bld.nb[1], 0, bsh),
-                                          (a.col0 + i) * bld.nb[1]);
+          const ir::TensorId col =
+              b.View(base_logits, bsh, ViewStrides(bld.nb[0], bld.nb[1], 0, bsh),
+                     (a.col0 + i) * bld.nb[1]);
           base_i = base_i.valid() ? b.Concat(base_i, col, 1) : col;
         }
-        const ir::TensorId bias_i =
-            b.Add(b.MatMul(f.Weight(kMarkovFoldWeight), latent), fold_bias);
+        const ir::TensorId bias_i = b.Add(b.MatMul(f.Weight(kMarkovFoldWeight), latent), fold_bias);
         logits_i = apply_scale_softcap(b.Add(base_i, bias_i));
       } else {
         const ir::TensorId delta_h = b.Add(b.MatMul(f.Weight(kHiddenOut), latent), hout_bias);
@@ -928,8 +929,8 @@ std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId wei
   ir::TensorId joined{};
   for (const ActiveSeg& a : active) {
     b.SetOwner(static_cast<std::uint8_t>(a.seg_idx));
-    ir::TensorId prev = b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4},
-                               std::uint64_t{a.first_row} * 4);
+    ir::TensorId prev =
+        b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{a.first_row} * 4);
     const format::Shape fsh = Shape({width, 1});
     const ir::TensorId fr = b.View(f_rnn, fsh, ViewStrides(fd.nb[0], fd.nb[1], 0, fsh),
                                    std::uint64_t{a.seg_idx} * fd.nb[1]);
@@ -938,8 +939,8 @@ std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId wei
     ir::TensorId seg_logits{};
     for (std::uint32_t i = 0; i < a.outputs; ++i) {
       const format::Shape hsh = Shape({width, 1});
-      const ir::TensorId h_i = b.View(rows, hsh, ViewStrides(rd.nb[0], rd.nb[1], 0, hsh),
-                                      (a.col0 + i) * rd.nb[1]);
+      const ir::TensorId h_i =
+          b.View(rows, hsh, ViewStrides(rd.nb[0], rd.nb[1], 0, hsh), (a.col0 + i) * rd.nb[1]);
       const ir::TensorId tok_emb = b.GetRows(f.Weight(kMarkovW1), prev);
       const ir::TensorId rnn_in = b.Concat(b.Concat(b.Concat(state, tok_emb, 0), h_i, 0), fr, 0);
       const ir::TensorId raw = b.Add(b.MatMul(f.Weight(kRnnProj), rnn_in), rnn_bias);
@@ -950,10 +951,9 @@ std::expected<ir::TensorId, std::string> MarkovRnn(Fragment& f, ir::TensorId wei
       ir::TensorId logits_i{};
       if (folded) {
         const format::Shape bsh = Shape({vocab, 1});
-        const ir::TensorId base_i = b.View(base_logits, bsh, ViewStrides(bld.nb[0], bld.nb[1], 0, bsh),
-                                           (a.col0 + i) * bld.nb[1]);
-        const ir::TensorId bias_i =
-            b.Add(b.MatMul(f.Weight(kMarkovFoldWeight), latent), fold_bias);
+        const ir::TensorId base_i = b.View(
+            base_logits, bsh, ViewStrides(bld.nb[0], bld.nb[1], 0, bsh), (a.col0 + i) * bld.nb[1]);
+        const ir::TensorId bias_i = b.Add(b.MatMul(f.Weight(kMarkovFoldWeight), latent), fold_bias);
         logits_i = apply_scale_softcap(b.Add(base_i, bias_i));
       } else {
         const ir::TensorId delta_h = b.Add(b.MatMul(f.Weight(kHiddenOut), latent), hout_bias);
@@ -1432,6 +1432,18 @@ const ComponentDef& NormRms() {
   return def;
 }
 
+std::expected<SpatialShape, std::string> ScaleSpatialShape(const Instance& /*in*/,
+                                                           SpatialShape shape,
+                                                           std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(shape))
+    return std::unexpected("scale.learned takes one bounded spatial tensor");
+  return shape;
+}
+const SpatialOps kScaleSpatial{.infer_shape = ScaleSpatialShape,
+                               .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,
+                               .reference = RunSpatialStreamReference<>,
+                               .max_nodes = 4};
+
 const ComponentDef& ScaleLearned() {
   static const ComponentDef def{
       .kind = "scale.learned",
@@ -1439,7 +1451,7 @@ const ComponentDef& ScaleLearned() {
       .row_local = true,
       .roles = kScaleRoles,
       .shapes = ScaleShapes,
-
+      .spatial = &kScaleSpatial,
       .emit = ScaleEmit,
       .reference = ScaleReference,
   };

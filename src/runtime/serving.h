@@ -2331,6 +2331,7 @@ struct ImageNoise {
 struct ImageInput {
   std::string_view prompt;
   std::uint32_t width = 0, height = 0, steps = 0;
+  std::uint32_t num_frames = 1, fps = 24;
   std::optional<std::uint64_t> seed{};
   std::filesystem::path noise{};
   std::optional<ImageNoise> noise_buffer{};
@@ -2371,6 +2372,8 @@ class Image : public Served {
   // Whether this pipeline runs a built-in guidance schedule rather than
   // unguided CFG=1.0 (refuses explicit guidance_scale overrides).
   virtual bool uses_preset_guidance() const { return false; }
+  // Whether this pipeline generates video (/v1/videos) rather than still images.
+  virtual bool is_video() const { return false; }
   // Encode and the first denoising step (the swap table's endpoint); its
   // noise prediction's SHA-256.
   virtual Status FirstOutput(std::string& sha) = 0;

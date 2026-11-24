@@ -68,6 +68,7 @@ Status EngineImage::Setup() {
   supports_edits_ = parts->supports_edits;
   supports_mixed_prompt_batch_ = parts->supports_mixed_prompt_batch;
   uses_preset_guidance_ = parts->uses_preset_guidance;
+  is_video_ = parts->is_video;
   layout_ = parts->request.layout;
   // The node's executor outlives this frontend. Copy the observer, never this.
   parts->log = log_observer();

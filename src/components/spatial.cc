@@ -28,7 +28,7 @@ std::optional<std::uint64_t> SpatialElements(SpatialShape shape) {
 namespace {
 
 constexpr std::size_t kComponents = spec::kMaxComponents, kOwners = kMaxSpatialOwners,
-                      kTensors = 1024;
+                      kTensors = 4096;
 constexpr std::size_t kParameterChars = 64;
 // An integer list's most entries: text a model states as UTF-8 bytes (its
 // wrap tokens, audio.input's transcription instruction, slice P4b), charged
@@ -96,6 +96,12 @@ constexpr std::array kConvParams{
     // tap (HF Qwen3-VL safetensors patch_embed.proj: temporal_patch_size = 2
     // over a duplicated single image frame).
     ParamSpec{.name = "temporal_sum", .type = ParamType::kBool, .required = false, .fallback = 0},
+    // Multi-frame 3D spatial-temporal convolution over the images axis (T frames)
+    // with replicate temporal padding (symmetric by default, causal when
+    // temporal_causal is true).
+    ParamSpec{.name = "temporal_conv", .type = ParamType::kBool, .required = false, .fallback = 0},
+    ParamSpec{
+        .name = "temporal_causal", .type = ParamType::kBool, .required = false, .fallback = 0},
     // Qwen-VL's temporal-patch-2 patch embedding (Conv3d split by llama.cpp's
     // converter into `kernel` and `kernel2`): for 1 image (duplicated frame),
     // one convolution by kernel + kernel2 in F32; for 2 distinct video frames
@@ -114,7 +120,7 @@ constexpr std::array kConvParams{
 // patch embedding 8 (or 9 with channel_last) a channel and 4 (ConvEmit).
 // Every spatial builder's arena is capped by Graph::kMaxNodes whatever a
 // definition declares.
-constexpr std::uint16_t kConvMaxNodes = 36;
+constexpr std::uint16_t kConvMaxNodes = 40;
 constexpr std::array kConvRoles{
     WeightRole{.name = "kernel", .encodings = defs::kSpatialEncodings},
     WeightRole{.name = "bias", .encodings = defs::kSpatialEncodings},
@@ -158,10 +164,19 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     if (!bias) return std::unexpected("a temporal convolution needs its bias");
     if (in.params.Flag("paired"))
       return std::unexpected("a temporal convolution has no second kernel");
+    if (in.params.Flag("temporal_conv")) {
+      if (in.params.Flag("temporal_sum"))
+        return std::unexpected("temporal_conv and temporal_sum are mutually exclusive");
+      if (!in.params.Flag("temporal_causal") && (taps % 2) == 0)
+        return std::unexpected("symmetric temporal_conv requires an odd temporal_kernel");
+      if (taps > 5) return std::unexpected("temporal_conv exceeds spatial node budget");
+    }
     if (in.params.Flag("temporal_sum") && (3 * taps) + 2 > kConvMaxNodes)
       return std::unexpected("temporal_sum convolution exceeds spatial node budget");
     return std::vector{defs::Role(0, {k, k, taps, ci * co}), defs::Role(1, {co})};
   }
+  if (in.params.Flag("temporal_conv") || in.params.Flag("temporal_causal"))
+    return std::unexpected("temporal_conv requires temporal_kernel > 0");
   if (in.params.Flag("paired")) {
     if (!bias) return std::unexpected("a paired convolution needs its bias");
     return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(1, {co}),
@@ -263,8 +278,9 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     };
     if (f.shape.images == 2) {
       kernel = f.builder.Concat(f32(f.weights[0]), f32(f.weights[2]), 2);
-      input = f.builder.Reshape(f.builder.Cont(f.input),
-                                ir::ShapeOf({f.shape.width, f.shape.height, 2 * f.shape.channels, 1}));
+      input =
+          f.builder.Reshape(f.builder.Cont(f.input),
+                            ir::ShapeOf({f.shape.width, f.shape.height, 2 * f.shape.channels, 1}));
     } else {
       kernel = f.builder.Add(f32(f.weights[0]), f32(f.weights[2]));
     }
@@ -289,13 +305,77 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
         __builtin_mul_overflow(frame, ci, &kernel_stride))
       return std::unexpected("a temporal convolution kernel's view strides overflow");
     const std::array<std::uint64_t, format::kMaxDims> strides{elem, k * elem, frame, kernel_stride};
+    if (f.instance.params.Flag("temporal_conv")) {
+      auto& b = f.builder;
+      const auto frames = f.shape.images;
+      const auto pad_right = static_cast<std::uint32_t>(f.instance.params.Int("pad_right"));
+      const auto pad_bottom = static_cast<std::uint32_t>(f.instance.params.Int("pad_bottom"));
+      ir::TensorId base_in = b.Cont(input);
+      if (pad_right != 0 || pad_bottom != 0) {
+        ir::PadParams p{};
+        p.hi = {pad_right, pad_bottom, 0, 0};
+        base_in = b.Cont(b.Pad(base_in, p));
+      }
+      const auto in_w = f.shape.width + pad_right;
+      const auto in_h = f.shape.height + pad_bottom;
+      const std::uint64_t frame_bytes = in_w * in_h * ci * 4;
+      const std::array<std::uint64_t, format::kMaxDims> in_strides{4, in_w * 4, in_w * in_h * 4,
+                                                                   frame_bytes};
+      const std::int64_t left_pad = f.instance.params.Flag("temporal_causal")
+                                        ? static_cast<std::int64_t>(taps - 1)
+                                        : static_cast<std::int64_t>((taps - 1) / 2);
+      const ir::TensorId zero_bias = taps > 1 ? b.Fill(ir::ShapeOf({co}), 0.0f) : ir::TensorId{};
+      ir::TensorId acc{};
+      for (std::uint64_t dt = 0; dt < taps; ++dt) {
+        std::uint64_t offset = 0;
+        if (__builtin_mul_overflow(plane, dt, &offset) ||
+            __builtin_mul_overflow(offset, elem, &offset))
+          return std::unexpected("a temporal convolution kernel's view offset overflows");
+        const ir::TensorId k_dt =
+            b.View(f.weights[0], ir::ShapeOf({k, k, ci, co}), strides, offset);
+        const std::int64_t delta = static_cast<std::int64_t>(dt) - left_pad;
+        ir::TensorId x_dt = base_in;
+        if (frames > 1 && delta != 0) {
+          if (delta < 0) {
+            const auto p = std::min<std::uint64_t>(frames, static_cast<std::uint64_t>(-delta));
+            const ir::TensorId first =
+                b.View(base_in, ir::ShapeOf({in_w, in_h, ci, 1}), in_strides, 0);
+            ir::TensorId left = first;
+            for (std::uint64_t i = 1; i < p; ++i) left = b.Concat(left, first, 3);
+            if (p < frames) {
+              const ir::TensorId rest =
+                  b.View(base_in, ir::ShapeOf({in_w, in_h, ci, frames - p}), in_strides, 0);
+              x_dt = b.Concat(left, rest, 3);
+            } else {
+              x_dt = left;
+            }
+          } else {
+            const auto p = std::min<std::uint64_t>(frames, static_cast<std::uint64_t>(delta));
+            const ir::TensorId last = b.View(base_in, ir::ShapeOf({in_w, in_h, ci, 1}), in_strides,
+                                             (frames - 1) * frame_bytes);
+            ir::TensorId right = last;
+            for (std::uint64_t i = 1; i < p; ++i) right = b.Concat(right, last, 3);
+            if (p < frames) {
+              const ir::TensorId head = b.View(base_in, ir::ShapeOf({in_w, in_h, ci, frames - p}),
+                                               in_strides, p * frame_bytes);
+              x_dt = b.Concat(head, right, 3);
+            } else {
+              x_dt = right;
+            }
+          }
+          x_dt = b.Cont(x_dt);
+        }
+        const ir::TensorId y_dt = b.Conv2d(k_dt, x_dt, dt == 0 ? f.weights[1] : zero_bias, params);
+        acc = dt == 0 ? y_dt : b.Add(acc, y_dt);
+      }
+      return SpatialValue{acc, *out};
+    }
     if (f.instance.params.Flag("temporal_sum")) {
       if ((3 * taps) + 2 > kConvMaxNodes)
         return std::unexpected("temporal_sum convolution exceeds spatial node budget");
-      const ir::TensorId wf32 =
-          encoding == format::Encoding::kF32
-              ? f.weights[0]
-              : f.builder.Convert(f.weights[0], format::Encoding::kF32);
+      const ir::TensorId wf32 = encoding == format::Encoding::kF32
+                                    ? f.weights[0]
+                                    : f.builder.Convert(f.weights[0], format::Encoding::kF32);
       const std::uint64_t f32_elem = 4;
       std::uint64_t f32_frame = 0;
       std::uint64_t f32_kernel_stride = 0;
@@ -303,8 +383,8 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
           __builtin_mul_overflow(f32_frame, f32_elem, &f32_frame) ||
           __builtin_mul_overflow(f32_frame, ci, &f32_kernel_stride))
         return std::unexpected("a temporal convolution kernel's view strides overflow");
-      const std::array<std::uint64_t, format::kMaxDims> f32_strides{
-          f32_elem, k * f32_elem, f32_frame, f32_kernel_stride};
+      const std::array<std::uint64_t, format::kMaxDims> f32_strides{f32_elem, k * f32_elem,
+                                                                    f32_frame, f32_kernel_stride};
       ir::TensorId acc{};
       for (std::uint64_t t = 0; t < taps; ++t) {
         std::uint64_t offset = 0;
@@ -448,7 +528,8 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
       if (paired_pair) {
         bound_kernel2 = std::move(bound->weights[2]);
       } else {
-        for (std::size_t i = 0; i < bound_kernel.size(); ++i) bound_kernel[i] += bound->weights[2][i];
+        for (std::size_t i = 0; i < bound_kernel.size(); ++i)
+          bound_kernel[i] += bound->weights[2][i];
       }
     }
     io.kernel = bound_kernel;
@@ -474,7 +555,11 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
   const auto pad = io.instance.params.Int("padding");
   const auto stride = static_cast<std::uint64_t>(io.instance.params.Int("stride"));
   const bool temporal_sum = io.instance.params.Flag("temporal_sum");
+  const bool temporal_conv = io.instance.params.Flag("temporal_conv");
+  const bool temporal_causal = io.instance.params.Flag("temporal_causal");
   const bool channel_last = io.instance.params.Flag("channel_last");
+  const std::int64_t left_pad = temporal_causal ? static_cast<std::int64_t>(taps - 1)
+                                                : static_cast<std::int64_t>((taps - 1) / 2);
   // Independent scalar cross-correlation in WHCN order; no forced legacy casts.
   for (std::uint64_t n = 0; n < out->images; ++n)
     for (std::uint64_t c = 0; c < co; ++c)
@@ -489,6 +574,20 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
                 if (ix < 0 || iy < 0 || std::cmp_greater_equal(ix, io.shape.width) ||
                     std::cmp_greater_equal(iy, io.shape.height))
                   continue;
+                if (temporal_conv) {
+                  for (std::uint64_t t = 0; t < taps; ++t) {
+                    const std::int64_t raw_n =
+                        static_cast<std::int64_t>(n) + static_cast<std::int64_t>(t) - left_pad;
+                    const auto src_n = static_cast<std::uint64_t>(std::clamp<std::int64_t>(
+                        raw_n, 0, static_cast<std::int64_t>(io.shape.images) - 1));
+                    const auto weight =
+                        kx + (k * (ky + (k * (t + (taps * (ci + (io.shape.channels * c)))))));
+                    value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
+                                            static_cast<std::uint64_t>(iy), ci, src_n)] *
+                             io.kernel[weight];
+                  }
+                  continue;
+                }
                 double w_val = 0.0;
                 if (temporal_sum) {
                   for (std::uint64_t t = 0; t < taps; ++t) {
@@ -497,20 +596,19 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
                     w_val += io.kernel[weight];
                   }
                 } else if (channel_last) {
-                  const auto weight =
-                      ci + (io.shape.channels * (kx + (k * (ky + (k * c)))));
+                  const auto weight = ci + (io.shape.channels * (kx + (k * (ky + (k * c)))));
                   w_val = io.kernel[weight];
                 } else {
                   const auto weight =
-                      kx + (k * (ky + (k * ((taps - 1) + (taps * (ci + (io.shape.channels * c)))))));
+                      kx +
+                      (k * (ky + (k * ((taps - 1) + (taps * (ci + (io.shape.channels * c)))))));
                   w_val = io.kernel[weight];
                 }
                 value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
                                         static_cast<std::uint64_t>(iy), ci, n)] *
                          w_val;
                 if (paired_pair) {
-                  const auto weight =
-                      kx + (k * (ky + (k * (ci + (io.shape.channels * c)))));
+                  const auto weight = kx + (k * (ky + (k * (ci + (io.shape.channels * c)))));
                   value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
                                           static_cast<std::uint64_t>(iy), ci, 1)] *
                            bound_kernel2[weight];
@@ -920,10 +1018,9 @@ std::expected<SpatialOperand, std::string> InferSpatialOutput(
       (!Values(auxiliary->shape) || auxiliary->encoding != AuxiliarySpatialEncoding(*instance.def)))
     return std::unexpected("spatial auxiliary shape or encoding differs from component contract");
   const auto three = instance.def->spatial->infer_three;
-  const bool carry_ok =
-      carry.has_value()
-          ? (NeedsSpatialCarry(*instance.def) || instance.def->spatial->optional_carry)
-          : !NeedsSpatialCarry(*instance.def);
+  const bool carry_ok = carry.has_value() ? (NeedsSpatialCarry(*instance.def) ||
+                                             instance.def->spatial->optional_carry)
+                                          : !NeedsSpatialCarry(*instance.def);
   if (!carry_ok ||
       (carry &&
        (!Values(carry->shape) || carry->encoding != instance.def->spatial->carry_encoding ||
@@ -956,13 +1053,13 @@ std::expected<SpatialShape, std::string> ValidateSpatialReference(SpatialRefIO& 
   const auto three = io.instance.def->spatial->infer_three;
   auto out = three != nullptr ? three(io.instance, io.shape, io.auxiliary_shape, io.carry_shape)
                               : InferSpatialShape(io.instance, io.shape, io.auxiliary_shape);
-  const bool carry_ok =
-      io.carry_shape.has_value()
-          ? (NeedsSpatialCarry(*io.instance.def) || io.instance.def->spatial->optional_carry)
-          : !NeedsSpatialCarry(*io.instance.def);
+  const bool carry_ok = io.carry_shape.has_value() ? (NeedsSpatialCarry(*io.instance.def) ||
+                                                      io.instance.def->spatial->optional_carry)
+                                                   : !NeedsSpatialCarry(*io.instance.def);
   if (!out || io.input.size() != *Values(io.shape) || !io.bias.empty() ||
       (!io.weights.empty() && !io.kernel.empty()) ||
-      io.auxiliary.size() != (io.auxiliary_shape ? *Values(*io.auxiliary_shape) : 0U) || !carry_ok ||
+      io.auxiliary.size() != (io.auxiliary_shape ? *Values(*io.auxiliary_shape) : 0U) ||
+      !carry_ok ||
       (io.carry_shape &&
        ((three == nullptr && *io.carry_shape != CarrySpatialShape(*io.instance.def, io.shape)) ||
         io.carry.size() != *Values(*io.carry_shape))) ||

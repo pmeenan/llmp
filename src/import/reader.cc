@@ -70,7 +70,7 @@ bool ClaimsKokoroDirectory(const std::filesystem::path& path) {
 // Any other directory: a Hugging Face checkpoint (config.json, safetensors).
 bool ClaimsSafetensors(const std::filesystem::path& path) { return IsDirectory(path); }
 
-constexpr std::array<ContainerReader, 9> kReaders = {{
+constexpr std::array<ContainerReader, 10> kReaders = {{
     {.container = "gguf", .claims = ClaimsGguf, .read = ReadGguf},
     {.container = "gguf",
      .claims = ClaimsConfiguredGgufDirectory,
@@ -79,6 +79,7 @@ constexpr std::array<ContainerReader, 9> kReaders = {{
     {.container = "pytorch_zip", .claims = ClaimsKokoroDirectory, .read = ReadKokoroDirectory},
     {.container = "diffusers", .claims = ClaimsDiffusers, .read = ReadDiffusers},
     {.container = "diffusers", .claims = ClaimsMingPackage, .read = ReadMingPackage},
+    {.container = "diffusers", .claims = ClaimsLtx2Package, .read = ReadLtx2Package},
     {.container = "exl3", .claims = ClaimsExl3, .read = ReadExl3},
     {.container = "mlx", .claims = ClaimsMlx, .read = ReadMlx},
     {.container = "safetensors", .claims = ClaimsSafetensors, .read = ReadSafetensors},

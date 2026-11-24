@@ -160,6 +160,8 @@ struct ImageMapping {
   std::string_view tokenizer{};
   std::string_view prompt{};
   std::span<const ImageHostInput> host_inputs{};
+  // True for video generation pipelines (/v1/videos, e.g. LTX-2.5).
+  bool video = false;
 };
 
 // What importing a component reads: its stage recipe (null: the text

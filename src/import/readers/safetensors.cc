@@ -262,7 +262,8 @@ std::expected<void, Error> Flatten(json::Value v, const std::string& key, bool a
               numbers =
                   numbers && fv->is_number() && fv->float64() && std::isfinite(*fv->float64());
               strings = strings && fv->is_string();
-              flags = flags && (fv->kind() == json::Kind::kTrue || fv->kind() == json::Kind::kFalse);
+              flags =
+                  flags && (fv->kind() == json::Kind::kTrue || fv->kind() == json::Kind::kFalse);
             }
             if (!any_present) continue;
             if (!flags && !integers && !numbers && !strings) {
@@ -1474,6 +1475,91 @@ std::expected<Checkpoint, Error> ParseSafetensors(std::span<const std::byte> sha
     return MlxCheckpoint(std::move(*dir));
   }
   return Quantized(std::move(*dir), shard);
+}
+
+std::expected<Checkpoint, Error> ReadSingleSafetensorsFile(const std::filesystem::path& file_path,
+                                                           std::string_view metadata_key,
+                                                           std::string_view subkey) {
+  auto opened = OpenCheckpointFile(file_path, 0);
+  if (!opened) return std::unexpected(opened.error());
+  std::array<std::byte, 8> length{};
+  if (opened->bytes < length.size()) {
+    return Fail(Rule::kContainer, "a safetensors file shorter than its header length", 0);
+  }
+  if (auto ok = ReadExactly(opened->fd.get(), 0, length, 0); !ok) {
+    return std::unexpected(ok.error());
+  }
+  const std::uint64_t n = HeaderLength(length);
+  if (n > kMaxHeaderBytes) {
+    return Fail(Rule::kBounds, "a safetensors header beyond its cap", 0);
+  }
+  if (n > opened->bytes - 8) {
+    return Fail(Rule::kContainer, "a safetensors header past the end of its file", 0);
+  }
+  std::string header(static_cast<std::size_t>(n), '\0');
+  if (auto ok = ReadExactly(opened->fd.get(), 8, std::as_writable_bytes(std::span(header)), 0);
+      !ok) {
+    return std::unexpected(ok.error());
+  }
+  opened->parsed = {8 + n, base::Sha256().Update(length).Update(header).Finish()};
+
+  ShardFormat format = ShardFormat::kNone;
+  std::vector<SkippedTensor> skipped;
+  auto tensors = ParseHeader(header, 8 + n, opened->bytes, 0, format, skipped);
+  if (!tensors) return std::unexpected(tensors.error());
+
+  // Extract embedded JSON config from __metadata__[metadata_key].
+  const auto hdr_doc =
+      json::Parse(header, DocumentLimits(kMaxHeaderBytes, kMaxConfigDepth, std::size_t{1} << 22U));
+  if (!hdr_doc || !hdr_doc->root().is_object()) {
+    return Fail(Rule::kContainer, "safetensors header is not a valid JSON object", 0);
+  }
+  const auto meta_obj = hdr_doc->root().find("__metadata__");
+  if (!meta_obj || !meta_obj->is_object()) {
+    return Fail(Rule::kConfig, "single-file safetensors lacks __metadata__", 0);
+  }
+  const auto cfg_str = meta_obj->find(metadata_key);
+  if (!cfg_str || !cfg_str->is_string() || cfg_str->string().size() > kMaxConfigBytes) {
+    return Fail(Rule::kConfig, "single-file safetensors lacks its embedded JSON config", 0);
+  }
+  const auto cfg_doc = json::Parse(
+      cfg_str->string(), DocumentLimits(kMaxConfigBytes, kMaxConfigDepth, std::size_t{1} << 20U));
+  if (!cfg_doc || !cfg_doc->root().is_object()) {
+    return Fail(Rule::kConfig, "embedded JSON config is not a valid object", 0);
+  }
+  json::Value cfg_root = cfg_doc->root();
+  if (!subkey.empty()) {
+    const auto sub = cfg_root.find(subkey);
+    if (!sub || !sub->is_object()) {
+      return Fail(Rule::kConfig, "embedded JSON config lacks its expected subkey object", 0);
+    }
+    cfg_root = *sub;
+  }
+  std::string arch;
+  if (const auto mt = cfg_root.find("model_type");
+      mt && mt->is_string() && !mt->string().empty() && mt->string().size() <= kMaxArchitecture) {
+    arch = std::string(mt->string());
+  } else if (const auto cn = cfg_root.find("_class_name");
+             cn && cn->is_string() && !cn->string().empty() &&
+             cn->string().size() <= kMaxArchitecture) {
+    arch = std::string(cn->string());
+  } else {
+    return Fail(Rule::kConfig, "embedded JSON config has neither model_type nor _class_name", 0);
+  }
+  auto flat_meta = FlattenMetadata(cfg_root);
+  if (!flat_meta) return std::unexpected(flat_meta.error());
+
+  Checkpoint c{.container = "safetensors", .architecture = std::move(arch)};
+  c.metadata = std::move(*flat_meta);
+  c.files.push_back({.name = file_path.filename().string(),
+                     .path = opened->path,
+                     .bytes = opened->bytes,
+                     .device = opened->device,
+                     .inode = opened->inode,
+                     .parsed = opened->parsed});
+  c.tensors = std::move(*tensors);
+  c.skipped_tensors = std::move(skipped);
+  return c;
 }
 
 }  // namespace llmp::import

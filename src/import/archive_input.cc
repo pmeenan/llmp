@@ -222,6 +222,13 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
   const bool diffusers_pipeline =
       archive.files.contains("model_index.json") &&
       std::ranges::all_of(weights, [](const std::string& w) { return !Directory(w).empty(); });
+  if (ClaimsLtx2Package(archive.revision) && !weights.empty() &&
+      std::ranges::all_of(weights, [&](const std::string& w) {
+        return std::ranges::any_of(
+            archive.variants, [&](const auto& v) { return std::ranges::contains(v.files, w); });
+      })) {
+    return std::string("pipeline");
+  }
   std::optional<std::string> selected;
   std::set<std::string> union_members;
   std::size_t complete_variants = 0;
@@ -357,7 +364,7 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
     }
     if (pth_count == 1) return path;
   }
-  if (ClaimsMingPackage(path)) return path;
+  if (ClaimsMingPackage(path) || ClaimsLtx2Package(path)) return path;
   if (candidates.size() != 1)
     return Bad("selected archive directory has zero or multiple variants");
   std::vector<std::string_view> weights;
@@ -384,10 +391,19 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveFile
     auto path = Relative(archive, file);
     if (!path) return std::unexpected(path.error());
     const auto entry = archive.files.find(*path);
-    if (entry == archive.files.end() || !entry->second.present || !entry->second.sha256 ||
-        entry->second.bytes != file.bytes)
+    if (entry == archive.files.end() || !entry->second.present || !entry->second.sha256)
       return Bad("a source file is not present with matching size in the archive manifest");
-    expected.push_back(entry->second.sha256);
+    if (file.is_subrange) {
+      if (file.subrange_offset > entry->second.bytes ||
+          file.bytes > entry->second.bytes - file.subrange_offset) {
+        return Bad("a source file subrange exceeds its archive manifest file size");
+      }
+      expected.push_back(std::nullopt);
+    } else {
+      if (entry->second.bytes != file.bytes)
+        return Bad("a source file is not present with matching size in the archive manifest");
+      expected.push_back(entry->second.sha256);
+    }
   }
   return expected;
 }
@@ -517,6 +533,7 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     return Bad("published artifact source list disagrees with the archive input");
   std::set<std::string> source_names;
   for (const auto& file : source.files) {
+    if (file.is_subrange) continue;
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
     const auto expected = archive.files.find(*relative);
@@ -583,6 +600,7 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
   if (composition.sources().size() != source.files.size())
     return Bad("published composition source list disagrees with the archive input");
   for (const auto& file : source.files) {
+    if (file.is_subrange) continue;
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
     const auto expected = archive.files.find(*relative);

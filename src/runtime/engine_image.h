@@ -43,6 +43,7 @@ struct EngineImageParts : engine::StagedExecutionParts {
   bool supports_edits = false;
   bool supports_mixed_prompt_batch = true;
   bool uses_preset_guidance = false;
+  bool is_video = false;
   std::function<std::expected<std::variant<ImageRequest, ImageGeometry>, std::string>(
       const ImageInput&, const base::Sha256Digest&)>
       prepare_request;
@@ -108,6 +109,7 @@ class EngineImage final : public Image {
   bool supports_edits() const override { return supports_edits_; }
   bool supports_mixed_prompt_batch() const override { return supports_mixed_prompt_batch_; }
   bool uses_preset_guidance() const override { return uses_preset_guidance_; }
+  bool is_video() const override { return is_video_; }
   Status ReplaceRequest(ImageRequest request);
   Status ReplaceGeometry(ImageGeometry geometry);
   // Whether the last ReplaceGeometry (or run) was refused for room, and a
@@ -140,6 +142,7 @@ class EngineImage final : public Image {
   bool supports_edits_ = false;
   bool supports_mixed_prompt_batch_ = true;
   bool uses_preset_guidance_ = false;
+  bool is_video_ = false;
 };
 
 }  // namespace llmp::runtime

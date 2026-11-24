@@ -503,7 +503,7 @@ constexpr ParamSpec ClampBound(std::string_view name) {
 }
 // A pointwise source-typed projection; channels contract, WHN are rows.
 constexpr std::array kProjectionParams{
-    ParamSpec{.name = "in_channels", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "in_channels", .type = ParamType::kInt, .least = 1, .most = 262144},
     ParamSpec{.name = "out_channels", .type = ParamType::kInt, .least = 1, .most = 65536},
     ParamSpec{.name = "bias",
               .type = ParamType::kBool,
@@ -1172,6 +1172,147 @@ const SpatialOps kResidualSpatial{.infer_shape = ResidualSpatialShape,
                                   .reference = RunSpatialStreamReference<false>,
                                   .max_nodes = 1};
 
+// --------------------------------------------------------- rope.split_table
+// Split-half rotary positional embedding from a precomputed (cos, sin) table.
+// Input x: [W, H, heads * head_dim, N]; auxiliary cos_sin: [W, H, heads * head_dim, N]
+// where each head's head_dim channels hold [cos_0..cos_{r-1}, sin_0..sin_{r-1}] (r = head_dim/2).
+constexpr std::array kRopeSplitTableParams{
+    ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 65536},
+};
+std::expected<SpatialShape, std::string> RopeSplitTableShape(
+    const Instance& in, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  if (!Count(shape) || !auxiliary || *auxiliary != shape || shape.channels % (heads * 2) != 0)
+    return std::unexpected("rope.split_table requires matching x and cos_sin with even head_dim");
+  return shape;
+}
+std::expected<SpatialValue, std::string> RopeSplitTableEmit(SpatialFragment& f) {
+  auto shape = RopeSplitTableShape(f.instance, f.shape,
+                                   f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!shape || !f.auxiliary || !f.weights.empty())
+    return std::unexpected("rope.split_table operands differ");
+  auto& b = f.builder;
+  const auto pixels = shape->width * shape->height;
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const auto r = shape->channels / (heads * 2);
+  const auto hn = heads * shape->images;
+  const ir::TensorId xr = b.Reshape(b.Cont(f.input), ir::ShapeOf({pixels, r, 2, hn}));
+  const ir::TensorId cs = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({pixels, r, 2, hn}));
+  const std::uint64_t half_bytes = pixels * r * 4;
+  const std::array<std::uint64_t, 4> st{4, pixels * 4, half_bytes, 2 * half_bytes};
+  const auto half_shape = ir::ShapeOf({pixels, r, 1, hn});
+  const ir::TensorId x0 = b.Cont(b.View(xr, half_shape, st, 0));
+  const ir::TensorId x1 = b.Cont(b.View(xr, half_shape, st, half_bytes));
+  const ir::TensorId cos_t = b.Cont(b.View(cs, half_shape, st, 0));
+  const ir::TensorId sin_t = b.Cont(b.View(cs, half_shape, st, half_bytes));
+  const ir::TensorId y0 = b.Sub(b.Mul(x0, cos_t), b.Mul(x1, sin_t));
+  const ir::TensorId y1 = b.Add(b.Mul(x1, cos_t), b.Mul(x0, sin_t));
+  const ir::TensorId y =
+      b.Reshape(b.Concat(y0, y1, 2),
+                ir::ShapeOf({shape->width, shape->height, shape->channels, shape->images}));
+  return SpatialValue{y, *shape};
+}
+std::expected<void, std::string> RopeSplitTableReference(SpatialRefIO& io) {
+  auto shape = RopeSplitTableShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = shape ? Count(*shape) : std::nullopt;
+  if (!shape || !elems || io.input.size() != *elems || io.auxiliary.size() != *elems)
+    return std::unexpected("rope.split_table reference sizes differ");
+  const auto pixels = shape->width * shape->height;
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
+  const auto d = shape->channels / heads;
+  const auto r = d / 2;
+  io.output.assign(io.input.size(), 0.0);
+  for (std::uint64_t n = 0; n < shape->images; ++n)
+    for (std::uint64_t h = 0; h < heads; ++h)
+      for (std::uint64_t i = 0; i < r; ++i)
+        for (std::uint64_t p = 0; p < pixels; ++p) {
+          const auto c0 = (h * d) + i;
+          const auto c1 = c0 + r;
+          const auto i0 = p + (pixels * (c0 + (shape->channels * n)));
+          const auto i1 = p + (pixels * (c1 + (shape->channels * n)));
+          const double x0 = io.input[i0];
+          const double x1 = io.input[i1];
+          const double c = io.auxiliary[i0];
+          const double s = io.auxiliary[i1];
+          io.output[i0] = (x0 * c) - (x1 * s);
+          io.output[i1] = (x1 * c) + (x0 * s);
+        }
+  return {};
+}
+const SpatialOps kRopeSplitTable{.infer_shape = RopeSplitTableShape,
+                                 .emit = RopeSplitTableEmit,
+                                 .reference = RopeSplitTableReference,
+                                 .max_nodes = 22};
+
+// --------------------------------------------------------------- gate.heads
+// Per-head gated attention output scaling: y = x * (scale * sigmoid(logits)).
+// Input x: [W, H, heads * head_dim, N]; auxiliary logits: [W, H, heads, N].
+constexpr std::array kGateHeadsParams{
+    ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 100.0,
+              .fallback = 2.0},
+};
+std::expected<SpatialShape, std::string> GateHeadsShape(const Instance& in, SpatialShape shape,
+                                                        std::optional<SpatialShape> auxiliary) {
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  if (!Count(shape) || !auxiliary || !Count(*auxiliary) || shape.channels % heads != 0 ||
+      auxiliary->width != shape.width || auxiliary->height != shape.height ||
+      auxiliary->channels != heads || auxiliary->images != shape.images)
+    return std::unexpected("gate.heads requires [W, H, heads*D, N] and [W, H, heads, N] logits");
+  return shape;
+}
+std::expected<SpatialValue, std::string> GateHeadsEmit(SpatialFragment& f) {
+  auto shape = GateHeadsShape(f.instance, f.shape,
+                              f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!shape || !f.auxiliary || !f.weights.empty())
+    return std::unexpected("gate.heads operands differ");
+  auto& b = f.builder;
+  const auto pixels = shape->width * shape->height;
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const auto d = shape->channels / heads;
+  const auto scale = F32(f.instance.params.Real("scale"));
+  ir::TensorId g = b.Unary(b.Cont(f.auxiliary->tensor), ir::UnaryFn::kSigmoid);
+  if (scale != 1.0f) g = b.Scale(g, scale);
+  g = b.Reshape(g, ir::ShapeOf({pixels, 1, heads, shape->images}));
+  const ir::TensorId xr =
+      b.Reshape(b.Cont(f.input), ir::ShapeOf({pixels, d, heads, shape->images}));
+  const ir::TensorId y = b.Reshape(
+      b.Mul(xr, g), ir::ShapeOf({shape->width, shape->height, shape->channels, shape->images}));
+  return SpatialValue{y, *shape};
+}
+std::expected<void, std::string> GateHeadsReference(SpatialRefIO& io) {
+  auto shape = GateHeadsShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = shape ? Count(*shape) : std::nullopt;
+  const auto aux_elems = io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::nullopt;
+  if (!shape || !elems || !aux_elems || io.input.size() != *elems ||
+      io.auxiliary.size() != *aux_elems)
+    return std::unexpected("gate.heads reference sizes differ");
+  const auto pixels = shape->width * shape->height;
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
+  const auto d = shape->channels / heads;
+  const double scale = F32(io.instance.params.Real("scale"));
+  io.output.assign(io.input.size(), 0.0);
+  for (std::uint64_t n = 0; n < shape->images; ++n)
+    for (std::uint64_t h = 0; h < heads; ++h)
+      for (std::uint64_t p = 0; p < pixels; ++p) {
+        const double logit = io.auxiliary[p + (pixels * (h + (heads * n)))];
+        const double gate = scale / (1.0 + std::exp(-logit));
+        for (std::uint64_t i = 0; i < d; ++i) {
+          const auto idx = p + (pixels * (((h * d) + i) + (shape->channels * n)));
+          io.output[idx] = io.input[idx] * gate;
+        }
+      }
+  return {};
+}
+const SpatialOps kGateHeads{.infer_shape = GateHeadsShape,
+                            .emit = GateHeadsEmit,
+                            .reference = GateHeadsReference,
+                            .max_nodes = 8};
+
 }  // namespace
 
 const ComponentDef& ProjectionSpatial() {
@@ -1252,6 +1393,18 @@ const ComponentDef& AttentionCross() {
                                 .numerical = kNumericalSites,
                                 .shapes = NoRoles,
                                 .spatial = &kCrossAttention};
+  return def;
+}
+const ComponentDef& RopeSplitTable() {
+  static const ComponentDef def{.kind = "rope.split_table",
+                                .params = kRopeSplitTableParams,
+                                .shapes = NoRoles,
+                                .spatial = &kRopeSplitTable};
+  return def;
+}
+const ComponentDef& GateHeads() {
+  static const ComponentDef def{
+      .kind = "gate.heads", .params = kGateHeadsParams, .shapes = NoRoles, .spatial = &kGateHeads};
   return def;
 }
 const ComponentDef& CacheKvUpdate() {

@@ -21,8 +21,8 @@ namespace {
 // silu, relu (Gemma 4's audio subsampling, slice P4) and gelu_erf (a codec's
 // ConvNeXt blocks, nn.GELU(), slice P6a-1).
 constexpr std::array<std::string_view, 11> kElementwiseActivations{
-    "hardtanh", "silu", "relu", "relu2", "gelu_erf", "gelu_tanh", "tanh", "sigmoid", "leaky_relu",
-    "exp", "sin"};
+    "hardtanh", "silu",    "relu",       "relu2", "gelu_erf", "gelu_tanh",
+    "tanh",     "sigmoid", "leaky_relu", "exp",   "sin"};
 constexpr std::array kElementwiseActivationParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kElementwiseActivations},
     ParamSpec{.name = "negative_slope",
@@ -97,8 +97,7 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
     } else if (activation == "gelu_tanh") {
       constexpr double kSqrt2OverPi = 0.7978845608028654;
       const auto xd = static_cast<double>(x);
-      io.output[i] =
-          0.5 * xd * (1.0 + std::tanh(kSqrt2OverPi * (xd + (0.044715 * xd * xd * xd))));
+      io.output[i] = 0.5 * xd * (1.0 + std::tanh(kSqrt2OverPi * (xd + (0.044715 * xd * xd * xd))));
     } else if (activation == "tanh") {
       io.output[i] = std::tanh(x);
     } else if (activation == "sigmoid") {
@@ -124,13 +123,13 @@ std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {
   return std::vector<RoleShape>{};
 }
 constexpr std::array kSelectParams{
-    ParamSpec{.name = "quarter", .type = ParamType::kInt, .least = 0, .most = 5},
+    ParamSpec{.name = "quarter", .type = ParamType::kInt, .least = 0, .most = 15},
     ParamSpec{.name = "prefix_rows", .type = ParamType::kInt, .least = 0, .most = 4294967295.0},
     ParamSpec{.name = "quarters",
               .type = ParamType::kInt,
               .required = false,
               .least = 1,
-              .most = 6,
+              .most = 16,
               .fallback = 4}};
 std::expected<FragmentOut, std::string> SelectTokenEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};
@@ -219,8 +218,7 @@ std::expected<FragmentOut, std::string> ConcatTokenEmit(Fragment& f) {
   const auto& a = f.b.tensor(aux);
   const auto axis = f.instance.params.Int("axis");
   if (spatial) {
-    if (x.ne(0) != a.ne(0) ||
-        (x.ne(3) != a.ne(3) && x.ne(3) != 1 && a.ne(3) != 1) ||
+    if (x.ne(0) != a.ne(0) || (x.ne(3) != a.ne(3) && x.ne(3) != 1 && a.ne(3) != 1) ||
         (axis == 1 && x.ne(2) != a.ne(2)) || (axis == 2 && x.ne(1) != a.ne(1)))
       return std::unexpected("spatial concatenation geometry differs");
     ir::TensorId lhs = f.stream;
@@ -400,30 +398,41 @@ std::expected<void, std::string> ScaledTokenReference(RefIO& io) {
 // Explicit (width, height), or both 0 with an auxiliary shape-template input
 // whose (width, height) are copied dynamically (e.g. restoring a 2-D patch
 // grid after a sequence-flattened prefix-token ViT stage).
-constexpr std::array kReshapeParams{ParamSpec{.name = "width",
-                                              .type = ParamType::kInt,
-                                              .required = false,
-                                              .least = 0,
-                                              .most = 4294967295.0,
-                                              .fallback = 0},
-                                    ParamSpec{.name = "height",
-                                              .type = ParamType::kInt,
-                                              .required = false,
-                                              .least = 0,
-                                              .most = 4294967295.0,
-                                              .fallback = 0},
-                                    ParamSpec{.name = "interleave_groups",
-                                              .type = ParamType::kInt,
-                                              .required = false,
-                                              .least = 0,
-                                              .most = 64,
-                                              .fallback = 0}};
+constexpr std::array kReshapeParams{
+    ParamSpec{.name = "width",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4294967295.0,
+              .fallback = 0},
+    ParamSpec{.name = "height",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4294967295.0,
+              .fallback = 0},
+    ParamSpec{.name = "interleave_groups",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 64,
+              .fallback = 0},
+    ParamSpec{
+        .name = "unpack_temporal", .type = ParamType::kBool, .required = false, .fallback = false}};
 std::expected<SpatialShape, std::string> ReshapeShape(const Instance& in, SpatialShape x,
                                                       std::optional<SpatialShape> auxiliary) {
   auto w = static_cast<std::uint64_t>(in.params.Int("width"));
   auto h = static_cast<std::uint64_t>(in.params.Int("height"));
   const auto groups = static_cast<std::uint64_t>(in.params.Int("interleave_groups"));
-  if (groups > 0) {
+  const bool unpack_t = in.params.Flag("unpack_temporal");
+  std::uint64_t images = x.images;
+  if (unpack_t) {
+    if (auxiliary || groups != 0 || w == 0 || h == 0 || x.width != 1 || x.images != 1 ||
+        w > UINT64_MAX / h || x.height % (w * h) != 0)
+      return std::unexpected(
+          "temporal unpack reshape requires [1, T*H*W, C, 1] and positive width/height");
+    images = x.height / (w * h);
+  } else if (groups > 0) {
     if (auxiliary || w != 0 || h != 0 || x.channels % groups != 0)
       return std::unexpected(
           "interleaved spatial reshape requires zero width/height and channels divisible by "
@@ -436,9 +445,10 @@ std::expected<SpatialShape, std::string> ReshapeShape(const Instance& in, Spatia
     w = auxiliary->width;
     h = auxiliary->height;
   } else if (auxiliary || w == 0 || h == 0) {
-    return std::unexpected("spatial reshape must specify positive width and height without auxiliary");
+    return std::unexpected(
+        "spatial reshape must specify positive width and height without auxiliary");
   }
-  const SpatialShape out{w, h, x.channels, x.images};
+  const SpatialShape out{w, h, x.channels, images};
   const auto x_elems = Count(x);
   const auto out_elems = Count(out);
   if (!x_elems || !out_elems || *x_elems != *out_elems)
@@ -450,6 +460,15 @@ std::expected<SpatialValue, std::string> ReshapeEmit(SpatialFragment& f) {
                           f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
   if (!out || !f.weights.empty() || f.carry)
     return std::unexpected("spatial reshape operands differ");
+  if (f.instance.params.Flag("unpack_temporal") && out->images > 1) {
+    const auto hw = out->width * out->height;
+    const auto split = f.builder.Reshape(f.builder.Cont(f.input),
+                                         ir::ShapeOf({hw, out->images, out->channels, 1}));
+    const auto permuted = f.builder.Cont(f.builder.Permute(split, {0, 3, 2, 1}));
+    return SpatialValue{f.builder.Reshape(permuted, ir::ShapeOf({out->width, out->height,
+                                                                 out->channels, out->images})),
+                        *out};
+  }
   const auto groups = static_cast<std::uint64_t>(f.instance.params.Int("interleave_groups"));
   if (groups > 1) {
     const auto pixels = out->width * out->height;
@@ -468,11 +487,24 @@ std::expected<SpatialValue, std::string> ReshapeEmit(SpatialFragment& f) {
 std::expected<void, std::string> ReshapeReference(SpatialRefIO& io) {
   auto out = ReshapeShape(io.instance, io.shape, io.auxiliary_shape);
   const auto out_elems = out ? Count(*out) : std::nullopt;
-  const auto aux_elems = io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::optional<std::uint64_t>{0};
+  const auto aux_elems =
+      io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::optional<std::uint64_t>{0};
   if (!out || !out_elems || !aux_elems || io.input.size() != *out_elems ||
       io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty() ||
       !io.carry.empty())
     return std::unexpected("spatial reshape reference operands differ");
+  if (io.instance.params.Flag("unpack_temporal") && out->images > 1) {
+    const auto hw = static_cast<std::size_t>(out->width * out->height);
+    const auto t_count = static_cast<std::size_t>(out->images);
+    const auto c_count = static_cast<std::size_t>(out->channels);
+    const auto l_total = t_count * hw;
+    io.output.resize(io.input.size());
+    for (std::size_t t = 0; t < t_count; ++t)
+      for (std::size_t c = 0; c < c_count; ++c)
+        std::copy_n(io.input.begin() + static_cast<std::ptrdiff_t>((c * l_total) + (t * hw)), hw,
+                    io.output.begin() + static_cast<std::ptrdiff_t>(((t * c_count) + c) * hw));
+    return {};
+  }
   const auto groups = static_cast<std::uint64_t>(io.instance.params.Int("interleave_groups"));
   if (groups > 1) {
     const auto pixels = static_cast<std::size_t>(out->width * out->height);

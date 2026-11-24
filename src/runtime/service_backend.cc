@@ -18,6 +18,7 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "base/work_pulse.h"
+#include "chat/mp4_encode.h"
 #include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
@@ -60,11 +61,14 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       models.back().transcription = audio != nullptr && !audio->audio_input.transcribe.empty();
       continue;
     }
-    const bool is_image = m != nullptr ? (dynamic_cast<const Image*>(m) != nullptr)
-                                       : static_cast<bool>(entry.composition);
+    const auto* img_served = m != nullptr ? dynamic_cast<const Image*>(m) : nullptr;
+    const bool is_video = img_served != nullptr && img_served->is_video();
+    const bool is_image =
+        m != nullptr ? (img_served != nullptr && !is_video) : static_cast<bool>(entry.composition);
     if (m != nullptr || entry.composition) {
       models.push_back(
           {.name = entry.name, .chat = false, .context = 0, .render_bytes = 0, .image = is_image});
+      models.back().video = is_video;
       models.back().decision = m != nullptr && dynamic_cast<const EngineDecision*>(m) != nullptr;
       const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
       models.back().speech = speech != nullptr && speech->serves();
@@ -1001,7 +1005,7 @@ std::optional<api::Error> ImageRequestRefusal(const api::ImageGenerationRequest&
   // A composite pipeline (decision, speech, video, embedding) is no image
   // generation pipeline either.
   auto* img = dynamic_cast<Image*>(m);
-  if (img == nullptr) {
+  if (img == nullptr || img->is_video()) {
     return Failure(400, "The requested model is not an image generation pipeline",
                    "invalid_model_type", "model");
   }
@@ -1139,9 +1143,7 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
   // Without the measurement diagnostic's cap, a wave takes as many images as
   // its size's measured costs say win (ImageWavePolicy).
   const bool measured_waves = server_.serving_options().diagnostic_image_batch == 0;
-  const auto is_edit_req = [](const auto& r) {
-    return r.is_edit || !r.reference_images.empty();
-  };
+  const auto is_edit_req = [](const auto& r) { return r.is_edit || !r.reference_images.empty(); };
   const auto wave_key = [&](const auto& r) {
     return ImageWavePolicy::Key{.model = std::string(m->name()),
                                 .width = r.adjusted_width,
@@ -1613,8 +1615,8 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
               reached[k] > (*last_reached)[k])
             further = true;
         if (!further) {
-          Say(log_,
-              std::format("{}'s speech batch was refused again no further: no progress", m->name()));
+          Say(log_, std::format("{}'s speech batch was refused again no further: no progress",
+                                m->name()));
           break;
         }
       }
@@ -1825,15 +1827,152 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
 
 std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     const api::VideoJobRequest& request, api::Exchange& exchange) {
-  (void)exchange;
   server_.TouchActivity();
-  if (server_.Find(request.model) == nullptr) {
+  Served* m = server_.Find(request.model);
+  if (m == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
-  // No video pipeline is served yet (docs/plan.md, M3.5): the route refuses.
-  return std::unexpected(
-      Failure(400, std::format("model '{}' does not support video generation", request.model),
-              "invalid_model_type", "model"));
+  auto* video = dynamic_cast<Image*>(m);
+  if (video == nullptr || !video->is_video()) {
+    return std::unexpected(
+        Failure(400, std::format("model '{}' does not support video generation", request.model),
+                "invalid_model_type", "model"));
+  }
+  if (request.image.has_value() && !request.image->empty()) {
+    return std::unexpected(
+        Failure(400, "image-to-video conditioning is not supported by this text-to-video pipeline",
+                "unsupported_image_conditioning", "image"));
+  }
+  if (request.adjusted_width == 0 || request.adjusted_height == 0 ||
+      request.adjusted_width % 32U != 0 || request.adjusted_height % 32U != 0) {
+    return std::unexpected(Failure(400, "video width and height must be positive multiples of 32",
+                                   "invalid_size", "size"));
+  }
+  if (request.num_frames == 0 || (request.num_frames - 1U) % 8U != 0) {
+    return std::unexpected(Failure(400, "video num_frames must satisfy (num_frames - 1) % 8 == 0",
+                                   "invalid_num_frames", "num_frames"));
+  }
+  const std::uint32_t fps = request.fps ? request.fps : 24U;
+  const std::uint64_t seed = request.seed.has_value() ? *request.seed : RandomSeed();
+
+  std::filesystem::path temp_dir = config_.storage.spill;
+  if (temp_dir.empty()) {
+    std::error_code ec;
+    temp_dir = std::filesystem::temp_directory_path(ec);
+    if (ec)
+      return std::unexpected(Failure(500, "cannot locate temporary directory for video export"));
+  }
+  std::random_device rd;
+  std::mt19937_64 gen(rd());
+  const auto output_dir = temp_dir / std::format("llmp-video-{:016x}", gen());
+  TempDirRemover remover{.path = output_dir};
+
+  struct AbandonPreparedVideo {
+    Image& video;
+    bool prepared = false;
+    ~AbandonPreparedVideo() {
+      if (prepared) (void)video.Abandon();
+    }
+  } abandon{.video = *video};
+
+  ImageInput input{.prompt = request.prompt,
+                   .width = request.adjusted_width,
+                   .height = request.adjusted_height,
+                   .steps = request.num_inference_steps,
+                   .num_frames = request.num_frames,
+                   .fps = fps,
+                   .seed = seed,
+                   .output = output_dir};
+  if (auto prepared = video->PrepareRequest(input); !prepared) {
+    return std::unexpected(Failure(400, "video request preparation failed: " + prepared.error(),
+                                   "invalid_video_request"));
+  }
+  abandon.prepared = true;
+
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (auto* resident = server_.resident(); resident != nullptr && resident->llm()) {
+      swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
+    }
+  }
+  const auto prompt_work =
+      std::max<std::uint32_t>(1U, static_cast<std::uint32_t>((request.prompt.size() / 4U) + 1U));
+  const std::uint64_t video_pixels = std::uint64_t{request.adjusted_width} *
+                                     std::uint64_t{request.adjusted_height} *
+                                     std::uint64_t{request.num_frames};
+  const auto step_scale = static_cast<std::uint32_t>(
+      std::clamp<std::uint64_t>(video_pixels / (256ULL * 256ULL), 1ULL, UINT32_MAX));
+  const auto step_total = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+      std::uint64_t{std::max<std::uint32_t>(1U, request.num_inference_steps)} * step_scale,
+      UINT32_MAX));
+  if (!exchange.Admit({.prompt_tokens = prompt_work,
+                       .max_tokens = step_total,
+                       .swap_bytes = swap_bytes,
+                       .floors = {}})) {
+    return std::unexpected(Failure(499, "video generation cancelled at admission", "cancelled"));
+  }
+  if (server_.resident() != m) {
+    if (!exchange.Next(Phase::kSwap, swap_bytes)) {
+      return std::unexpected(
+          Failure(499, "video generation cancelled before model swap", "cancelled"));
+    }
+  }
+  if (auto refused = ActivateFor(*video, "the video model"); refused) {
+    return std::unexpected(*refused);
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(
+        Failure(499, "video generation cancelled after model swap", "cancelled"));
+  }
+
+  std::string step_sha;
+  std::string frames_sha;
+  bool cancelled_in_flight = false;
+  auto ran = server_.InRequest(*video, [&]() -> Status {
+    if (!exchange.Next(Phase::kPrefill, prompt_work) || !exchange.Continue()) {
+      cancelled_in_flight = true;
+      return std::unexpected("cancelled");
+    }
+    if (auto r = video->FirstOutput(step_sha); !r) return r;
+    return video->Finish(frames_sha, [&]() -> bool {
+      if (!exchange.Next(Phase::kDecode, step_scale) || !exchange.Continue()) {
+        cancelled_in_flight = true;
+        return false;
+      }
+      return true;
+    });
+  });
+  if (!ran) {
+    if (server_.node().TakeHangCancelled()) {
+      return std::unexpected(RecoverFromHang(*m, std::format("{}'s video request", m->name())));
+    }
+    (void)video->Abandon();
+    abandon.prepared = false;
+    if (cancelled_in_flight) {
+      return std::unexpected(
+          Failure(499, "video generation cancelled during execution", "cancelled"));
+    }
+    return std::unexpected(Failure(500, "video generation failed: " + ran.error()));
+  }
+  abandon.prepared = false;
+
+  const auto rgb_path = output_dir / "video.rgb8";
+  const std::uint64_t expected_rgb =
+      std::uint64_t{request.adjusted_width} * request.adjusted_height * request.num_frames * 3ULL;
+  std::ifstream in(rgb_path, std::ios::binary);
+  if (!in) return std::unexpected(Failure(500, "cannot read generated video frame buffer"));
+  std::vector<std::uint8_t> rgb8(expected_rgb);
+  in.read(reinterpret_cast<char*>(rgb8.data()), static_cast<std::streamsize>(expected_rgb));
+  if (static_cast<std::uint64_t>(in.gcount()) != expected_rgb) {
+    return std::unexpected(Failure(500, "generated video frame buffer is truncated"));
+  }
+  auto mp4 = chat::EncodeMp4Rgb8(rgb8, request.adjusted_width, request.adjusted_height,
+                                 request.num_frames, fps);
+  if (!mp4) {
+    return std::unexpected(Failure(500, "MP4 encoding failed: " + mp4.error()));
+  }
+  return std::move(*mp4);
 }
 
 void NodeBackend::CollectSwaps() {

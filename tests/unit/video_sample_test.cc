@@ -7,21 +7,24 @@
 // default_sample_indices_fn and Gemma4Processor.replace_video_token's
 // timestamp format from that release's sources.
 
+#include "chat/video_sample.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <limits>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
-#include "chat/video_sample.h"
+#include "chat/mp4_encode.h"
 
 namespace chat = llmp::chat;
 
 TEST(VideoSample, FrameSizesAreGemma4ProcessorsAtSeventyCells) {
   // (width, height) -> (fitted width, height, cells), 16 px patches pooled 3.
-  const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-                               std::uint32_t>>
+  const std::vector<
+      std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>>
       cases{{1920, 1080, 528, 288, 66}, {1280, 720, 528, 288, 66}, {320, 240, 432, 336, 63},
             {3840, 2160, 528, 288, 66}, {100, 2000, 48, 1776, 37}, {4000, 30, 3360, 48, 70},
             {48, 48, 384, 384, 64},     {77, 51, 480, 288, 60}};
@@ -137,4 +140,27 @@ TEST(VideoSample, Qwen3VlSamplingAndTimestampsMatchProcessor) {
   EXPECT_LE(hd->rows, 768U);
   EXPECT_EQ(hd->frame.width % 32U, 0U);
   EXPECT_EQ(hd->frame.height % 32U, 0U);
+}
+
+TEST(Mp4Encode, RejectsDimensionRateAndExtentOverflows) {
+  const std::vector<std::uint8_t> dummy(64, 128);
+  // 16-bit ISO-BMFF dimension limit (width/height > 65535)
+  EXPECT_FALSE(chat::EncodeMp4Rgb8(dummy, 65536, 1, 1, 24).has_value());
+  EXPECT_FALSE(chat::EncodeMp4Rgb8(dummy, 1, 65536, 1, 24).has_value());
+  // 32-bit timescale / duration overflow (fps * 1000 or num_frames * 1000)
+  constexpr std::uint32_t kOver = (std::numeric_limits<std::uint32_t>::max() / 1000U) + 1U;
+  EXPECT_FALSE(chat::EncodeMp4Rgb8(dummy, 2, 2, 1, kOver).has_value());
+  EXPECT_FALSE(chat::EncodeMp4Rgb8(dummy, 2, 2, kOver, 24).has_value());
+  // Extent mismatch / zero parameters
+  EXPECT_FALSE(chat::EncodeMp4Rgb8(dummy, 0, 8, 1, 24).has_value());
+  EXPECT_FALSE(chat::EncodeMp4Rgb8(dummy, 8, 8, 1, 24).has_value());
+  // Valid small 8x8x2 MP4 produces fast-start ftyp + moov + mdat
+  const std::vector<std::uint8_t> rgb(8U * 8U * 3U * 2U, 96);
+  auto mp4 = chat::EncodeMp4Rgb8(rgb, 8, 8, 2, 24);
+  ASSERT_TRUE(mp4.has_value()) << mp4.error();
+  ASSERT_GT(mp4->size(), 64U);
+  const std::string_view sv(reinterpret_cast<const char*>(mp4->data()), mp4->size());
+  EXPECT_EQ(sv.substr(4, 4), "ftyp");
+  EXPECT_NE(sv.find("moov"), std::string_view::npos);
+  EXPECT_NE(sv.find("mdat"), std::string_view::npos);
 }

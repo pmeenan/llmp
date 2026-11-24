@@ -329,4 +329,91 @@ std::expected<Checkpoint, Error> ReadMingPackage(const std::filesystem::path& di
   return c;
 }
 
+namespace {
+constexpr std::string_view kLtx25TransformerRel =
+    "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors";
+constexpr std::string_view kLtx25TextEncoderRel =
+    "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors";
+constexpr std::string_view kLtx25VideoVaeRel = "vae/ltx-2.5-video-vae-conv-bf16.safetensors";
+}  // namespace
+
+bool ClaimsLtx2Package(const std::filesystem::path& directory) {
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory, error)) return false;
+  if (std::filesystem::exists(directory / kModelIndexName, error) ||
+      std::filesystem::exists(directory / kConfigName, error)) {
+    return false;
+  }
+  return std::filesystem::is_regular_file(directory / kLtx25TransformerRel, error) &&
+         std::filesystem::is_regular_file(directory / kLtx25TextEncoderRel, error) &&
+         std::filesystem::is_regular_file(directory / kLtx25VideoVaeRel, error);
+}
+
+std::expected<Checkpoint, Error> ReadLtx2Package(const std::filesystem::path& directory) {
+  auto root = CheckpointDirectory(directory);
+  if (!root) return std::unexpected(root.error());
+  Checkpoint c{.container = "diffusers", .architecture = "LTX25Pipeline"};
+
+  struct Spec {
+    std::string_view role;
+    std::string_view rel_path;
+    std::string_view meta_key;
+    std::string_view subkey;
+  };
+  // Roles in sorted order: text_encoder, transformer, vae.
+  constexpr std::array<Spec, 3> kParts{{
+      {"text_encoder", kLtx25TextEncoderRel, "gemma_config", ""},
+      {"transformer", kLtx25TransformerRel, "config", "transformer"},
+      {"vae", kLtx25VideoVaeRel, "config", "vae"},
+  }};
+
+  std::uint64_t kept = 0;
+  for (std::size_t r = 0; r < kParts.size(); ++r) {
+    const auto& part = kParts[r];
+    const auto in_component = [r](Error e) {
+      e.component = r;
+      return std::unexpected(e);
+    };
+    const auto full_path = *root / part.rel_path;
+    if (!ResolvesInside(*root, full_path)) {
+      return in_component(
+          Error{.rule = Rule::kEscape,
+                .reason = "an LTX-2.5 component file resolves outside the package"});
+    }
+    auto comp = ReadSingleSafetensorsFile(full_path, part.meta_key, part.subkey);
+    if (!comp) return in_component(comp.error());
+    comp->role = std::string(part.role);
+
+    // Extract embedded tokenizer assets from the text_encoder safetensors file
+    // as kept composition files (zero temp files; StreamSource reads the byte slice).
+    if (part.role == "text_encoder" && !comp->files.empty()) {
+      const auto& sf = comp->files[0];
+      constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kAssets{{
+          {"tokenizer_json", "tokenizer/tokenizer.json"},
+          {"hf_asset__tokenizer_config.json", "tokenizer/tokenizer_config.json"},
+      }};
+      for (const auto& [tensor_name, out_name] : kAssets) {
+        const auto it = std::ranges::find(comp->tensors, tensor_name, &Tensor::name);
+        if (it == comp->tensors.end()) continue;
+        if (it->extent.bytes > kMaxPipelineFileBytes ||
+            it->extent.bytes > kMaxPipelineFilesBytes - kept) {
+          return in_component(Error{.rule = Rule::kBounds,
+                                    .reason = "embedded tokenizer asset exceeds composition cap"});
+        }
+        kept += it->extent.bytes;
+        c.files.push_back({.name = std::string(out_name),
+                           .path = sf.path,
+                           .bytes = it->extent.bytes,
+                           .device = sf.device,
+                           .inode = sf.inode,
+                           .parsed = {},
+                           .subrange_offset = it->extent.offset,
+                           .is_subrange = true});
+      }
+    }
+    c.components.push_back(std::move(*comp));
+  }
+  return c;
+}
+
 }  // namespace llmp::import

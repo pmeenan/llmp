@@ -20,21 +20,26 @@ std::expected<base::Sha256Digest, Error> StreamSource(const SourceFile& source, 
   }
   auto input = OpenCheckpointFile(source.path, file);
   if (!input) return std::unexpected(input.error());
-  if (input->bytes != source.bytes || input->device != source.device ||
-      input->inode != source.inode) {
+  if ((!source.is_subrange && input->bytes != source.bytes) ||
+      (source.is_subrange && (source.subrange_offset > input->bytes ||
+                              source.bytes > input->bytes - source.subrange_offset)) ||
+      input->device != source.device || input->inode != source.inode) {
     return fail("a source changed identity or size after parsing");
   }
   struct stat before{};
   if (::fstat(input->fd.get(), &before) != 0) return fail("cannot examine source before streaming");
-  if (before.st_size < 0 || std::cmp_not_equal(before.st_size, source.bytes))
+  if (before.st_size < 0 ||
+      (!source.is_subrange && std::cmp_not_equal(before.st_size, source.bytes)) ||
+      (source.is_subrange && std::cmp_not_equal(before.st_size, input->bytes)))
     return fail("a source changed size before streaming");
   std::vector<std::byte> buffer(1U << 20U);
   base::Sha256 full;
   base::Sha256 prefix;
+  const std::uint64_t base_offset = source.is_subrange ? source.subrange_offset : 0;
   for (std::uint64_t offset = 0; offset < source.bytes;) {
     auto bytes = std::span(buffer).first(
         static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), source.bytes - offset)));
-    if (auto read = ReadExactly(input->fd.get(), offset, bytes, file); !read)
+    if (auto read = ReadExactly(input->fd.get(), base_offset + offset, bytes, file); !read)
       return std::unexpected(read.error());
     full.Update(bytes);
     if (offset < source.parsed.bytes)
