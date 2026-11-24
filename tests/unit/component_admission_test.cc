@@ -1124,7 +1124,9 @@ TEST(ComponentAdmissionImageTest, NumericalContractsRequireDeclaredSiteStageDevi
 TEST(ComponentAdmissionTypedTest, NoTowerRecordIsAccepted) {
   for (const auto& record : rt::ComponentNumericalEvidenceTable()) {
     EXPECT_NE(record.pipeline, rt::NumericalPipeline::kEncoder);
-    EXPECT_NE(record.change, pl::NumericalChange::kF16AttentionOperands);
+    if (record.pipeline == rt::NumericalPipeline::kImage) {
+      EXPECT_NE(record.change, pl::NumericalChange::kF16AttentionOperands);
+    }
   }
 }
 

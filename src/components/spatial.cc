@@ -1591,7 +1591,141 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       owners.size() > 1 && std::ranges::all_of(owners, [](const SpatialOwner& o) {
         return o.shape.width == 1 && o.shape.height == 1 && o.shape.images == 1;
       });
-  if (!join_single_row_owners) {
+  // For multi-owner multi-pixel stages with identical owner shapes and no
+  // per-owner host ports, test whether every component supports batching along
+  // the `images` axis (images = owners.size()). When valid, concatenating owners
+  // along axis 3 runs the entire stage once — sharing weight reads across all
+  // owners and preserving contiguous post-plan fusions (layer_norm_affine,
+  // bias_gelu_mul_mat_bias, transpose_add_transpose, flash_attn_ext).
+  bool batch_identical_owners =
+      owners.size() > 1 && !join_single_row_owners && !options.token_rows &&
+      options.inputs.empty() && owners[0].shape.images == 1 &&
+      (options.input_encoding == format::Encoding::kF32 ||
+       options.input_encoding == format::Encoding::kF16 ||
+       options.input_encoding == format::Encoding::kBF16 ||
+       options.input_encoding == format::Encoding::kI32) &&
+      std::ranges::all_of(owners,
+                          [&](const SpatialOwner& o) { return o.shape == owners[0].shape; });
+  if (batch_identical_owners) {
+    SpatialShape batched = owners[0].shape;
+    batched.images = owners.size();
+    std::vector<SpatialShape> batched_inferred{batched};
+    batched_inferred.reserve(chain.size() + 1);
+    for (std::size_t j = 0; j < chain.size(); ++j) {
+      const auto link =
+          options.links.empty() ? SpatialLink{static_cast<std::uint16_t>(j), {}} : options.links[j];
+      if (link.input_port || link.auxiliary_port || link.carry_port) {
+        batch_identical_owners = false;
+        break;
+      }
+      const auto enc_of = [&](std::uint16_t v) {
+        return v == 0 ? options.input_encoding : format::Encoding::kF32;
+      };
+      auto typed = InferSpatialOutput(
+          *chain[j], {.shape = batched_inferred[link.input], .encoding = enc_of(link.input)},
+          link.auxiliary ? std::optional(SpatialOperand{.shape = batched_inferred[*link.auxiliary],
+                                                        .encoding = enc_of(*link.auxiliary)})
+                         : std::nullopt,
+          link.carry ? std::optional(SpatialOperand{.shape = batched_inferred[*link.carry],
+                                                    .encoding = enc_of(*link.carry)})
+                     : std::nullopt);
+      if (!typed) {
+        batch_identical_owners = false;
+        break;
+      }
+      batched_inferred.push_back(typed->shape);
+    }
+    if (batch_identical_owners) {
+      const auto check_end = [&](const SpatialShape& s, const SpatialShape& want) {
+        return s.width == want.width && s.height == want.height && s.channels == want.channels &&
+               s.images == owners.size() && want.images == 1;
+      };
+      if (options.exports.empty()) {
+        batch_identical_owners = check_end(batched_inferred.back(), ends[0].shape);
+      } else {
+        for (std::size_t e = 0; batch_identical_owners && e < options.exports.size(); ++e) {
+          batch_identical_owners = check_end(batched_inferred[options.exports[e]], ends[e].shape);
+        }
+      }
+    }
+  }
+  if (batch_identical_owners) {
+    const std::size_t n_owners = owners.size();
+    std::vector<ir::TensorId> owner_inputs;
+    owner_inputs.reserve(n_owners);
+    for (std::size_t i = 0; i < n_owners; ++i) {
+      const auto& owner = owners[i];
+      builder.SetOwner(owner.owner);
+      owner_inputs.push_back(builder.Input(Format(owner.shape, options.input_encoding)));
+      input_ports.push_back(owner);
+    }
+    builder.SetJoined();
+    ir::TensorId batched_in = owner_inputs[0];
+    for (std::size_t i = 1; i < n_owners; ++i)
+      batched_in = builder.Concat(batched_in, owner_inputs[i], 3);
+    SpatialShape batched_shape = owners[0].shape;
+    batched_shape.images = n_owners;
+    std::vector<SpatialValue> produced{{batched_in, batched_shape}};
+    produced.reserve(chain.size() + 1);
+    for (std::size_t j = 0; j < chain.size(); ++j) {
+      const auto* instance = chain[j];
+      const auto link =
+          options.links.empty() ? SpatialLink{static_cast<std::uint16_t>(j), {}} : options.links[j];
+      builder.SetComponent(instance->index);
+      std::array<ir::TensorId, 64> selected{};
+      for (const auto& role : roles)
+        if (role.component == instance->index) selected.at(role.role) = role.tensor;
+      const auto& source = produced[link.input];
+      const std::optional<SpatialValue> aux_val =
+          link.auxiliary ? std::optional(produced[*link.auxiliary]) : std::nullopt;
+      const std::optional<SpatialValue> carry_val =
+          link.carry ? std::optional(produced[*link.carry]) : std::nullopt;
+      SpatialFragment fragment{builder,
+                               *instance,
+                               source.tensor,
+                               source.shape,
+                               std::span(selected).first(instance->def->roles.size()),
+                               aux_val,
+                               carry_val};
+      auto emitted = EmitSpatialFragment(fragment);
+      if (!emitted) return std::unexpected(emitted.error());
+      produced.push_back(*emitted);
+    }
+    const auto slice_owner = [&](const SpatialValue& val, std::size_t i) -> ir::TensorId {
+      const ir::TensorId cont =
+          ir::IsContiguous(builder.tensor(val.tensor)) ? val.tensor : builder.Cont(val.tensor);
+      const std::uint64_t elem =
+          format::Info(builder.tensor(cont).format.encoding).element_bits / 8;
+      const std::uint64_t w = val.shape.width;
+      const std::uint64_t h = val.shape.height;
+      const std::uint64_t c = val.shape.channels;
+      const std::uint64_t img_bytes = w * h * c * elem;
+      const std::array<std::uint64_t, 4> strides{elem, w * elem, w * h * elem, img_bytes};
+      return builder.Cont(builder.View(cont, ir::ShapeOf({w, h, c, 1}), strides, i * img_bytes));
+    };
+    for (std::size_t i = 0; i < n_owners; ++i) {
+      const auto& owner = owners[i];
+      builder.SetOwner(owner.owner);
+      if (options.exports.empty()) {
+        builder.Output(slice_owner(produced.back(), i));
+        parameters.push_back(owner.owner);
+        for (auto s : {owner.shape, ends[i].shape})
+          for (auto n : {s.width, s.height, s.channels, s.images}) parameters.push_back(n);
+      } else {
+        parameters.push_back(owner.owner);
+        for (auto n :
+             {owner.shape.width, owner.shape.height, owner.shape.channels, owner.shape.images})
+          parameters.push_back(n);
+        for (const auto value : options.exports) {
+          const auto& exported = produced[value];
+          builder.Output(slice_owner(exported, i));
+          for (auto n : {exported.shape.width, exported.shape.height, exported.shape.channels,
+                         std::uint64_t{1}})
+            parameters.push_back(n);
+        }
+      }
+    }
+  } else if (!join_single_row_owners) {
     for (std::size_t i = 0; i < owners.size(); ++i) {
       const auto& owner = owners[i];
       builder.SetOwner(owner.owner);
@@ -1668,12 +1802,15 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       }
     }
   } else {
-    // Multi-owner spatial batch: emit inputs in owner order, then step component
-    // by component so identical-shape `projection.spatial` layers join into a
-    // single shared-weight MatMul across all owners (reading weights once).
+    // Multi-owner single-row spatial batch: emit inputs in owner order, then step
+    // component by component so identical-shape single-row `projection.spatial`,
+    // `norm.layer` (planes), `activation.elementwise`, and `residual.spatial` stay
+    // joined as `[C, n_owners]` across owners — reading weights once and avoiding
+    // per-op Concat/View/Cont round-trips between consecutive joined ops.
     const std::size_t n_owners = owners.size();
     std::vector<std::vector<SpatialValue>> all_produced(n_owners);
     std::vector<std::vector<SpatialValue>> all_ports(n_owners);
+    std::vector<std::optional<ir::TensorId>> joined_values(chain.size() + 1);
     for (std::size_t i = 0; i < n_owners; ++i) {
       const auto& owner = owners[i];
       builder.SetOwner(owner.owner);
@@ -1694,6 +1831,55 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
           input_ports.push_back({owner.owner, port.shape});
         }
     }
+    const auto uniform_single_row = [&](std::optional<std::uint16_t> port, std::uint16_t val_idx,
+                                        SpatialShape& out_shape) -> bool {
+      const auto& s0 = port ? all_ports[0][*port] : all_produced[0][val_idx];
+      if (s0.shape.images != 1 || s0.shape.width != 1 || s0.shape.height != 1 ||
+          builder.tensor(s0.tensor).format.encoding != format::Encoding::kF32)
+        return false;
+      for (std::size_t i = 1; i < n_owners; ++i) {
+        const auto& si = port ? all_ports[i][*port] : all_produced[i][val_idx];
+        if (si.shape != s0.shape ||
+            builder.tensor(si.tensor).format.encoding != format::Encoding::kF32)
+          return false;
+      }
+      out_shape = s0.shape;
+      return true;
+    };
+    const auto get_joined = [&](std::optional<std::uint16_t> port, std::uint16_t val_idx,
+                                SpatialShape common_shape) -> ir::TensorId {
+      if (!port && joined_values[val_idx].has_value()) return *joined_values[val_idx];
+      std::vector<ir::TensorId> rows_per_owner;
+      rows_per_owner.reserve(n_owners);
+      for (std::size_t i = 0; i < n_owners; ++i) {
+        builder.SetOwner(owners[i].owner);
+        const auto& src = port ? all_ports[i][*port] : all_produced[i][val_idx];
+        rows_per_owner.push_back(ChannelRows(builder, src.tensor, common_shape));
+      }
+      builder.SetJoined();
+      ir::TensorId joined = rows_per_owner[0];
+      for (std::size_t i = 1; i < n_owners; ++i)
+        joined = builder.Concat(joined, rows_per_owner[i], 1);
+      if (!port) joined_values[val_idx] = joined;
+      return joined;
+    };
+    const auto publish_joined = [&](std::size_t out_idx, ir::TensorId y_2d,
+                                    SpatialShape out_shape) {
+      builder.SetJoined();
+      const ir::TensorId y_cont =
+          ir::IsContiguous(builder.tensor(y_2d)) ? y_2d : builder.Cont(y_2d);
+      joined_values[out_idx] = y_cont;
+      const std::uint64_t out_c = out_shape.channels;
+      const std::uint64_t slice_bytes = out_c * sizeof(float);
+      const std::array<std::uint64_t, 4> slice_strides{sizeof(float), slice_bytes, slice_bytes,
+                                                       slice_bytes};
+      const auto slice_shape = ir::ShapeOf({out_c, 1});
+      for (std::size_t i = 0; i < n_owners; ++i) {
+        builder.SetOwner(owners[i].owner);
+        const auto yi = builder.View(y_cont, slice_shape, slice_strides, i * slice_bytes);
+        all_produced[i].push_back({FromChannelRows(builder, yi, out_shape), out_shape});
+      }
+    };
     for (std::size_t j = 0; j < chain.size(); ++j) {
       const auto* instance = chain[j];
       const auto link =
@@ -1703,47 +1889,15 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       for (const auto& role : roles)
         if (role.component == instance->index) selected.at(role.role) = role.tensor;
 
-      // Join identical-shape single-row (`pixels == 1`) `projection.spatial` across
-      // owners into one MatMul so memory-bandwidth-bound decode projections (e.g.
-      // lm_head and decoder layers) read weights once instead of N times, without
-      // disrupting compute-bound multi-row encoder fusions (cancel_transpose / MLP).
-      bool can_join_proj = instance->def->kind == "projection.spatial" &&
-                           instance->def->emit != nullptr && !link.auxiliary &&
-                           !link.auxiliary_port && !link.carry && !link.carry_port;
       SpatialShape common_shape{};
-      if (can_join_proj) {
-        const auto& s0 =
-            link.input_port ? all_ports[0][*link.input_port] : all_produced[0][link.input];
-        common_shape = s0.shape;
-        if (common_shape.images != 1 || common_shape.width * common_shape.height != 1 ||
-            builder.tensor(s0.tensor).format.encoding != format::Encoding::kF32) {
-          can_join_proj = false;
-        }
-        for (std::size_t i = 1; can_join_proj && i < n_owners; ++i) {
-          const auto& si =
-              link.input_port ? all_ports[i][*link.input_port] : all_produced[i][link.input];
-          if (si.shape != common_shape ||
-              builder.tensor(si.tensor).format.encoding != format::Encoding::kF32)
-            can_join_proj = false;
-        }
-      }
-      if (can_join_proj) {
+      if (instance->def->kind == "projection.spatial" && instance->def->emit != nullptr &&
+          !link.auxiliary && !link.auxiliary_port && !link.carry && !link.carry_port &&
+          uniform_single_row(link.input_port, link.input, common_shape)) {
         auto out_shape = InferSpatialShape(*instance, common_shape, std::nullopt);
         if (!out_shape) return std::unexpected(out_shape.error());
-        const auto pixels = common_shape.width * common_shape.height;
-        const auto total_rows = static_cast<std::uint32_t>(n_owners * pixels);
-        std::vector<ir::TensorId> rows_per_owner;
-        rows_per_owner.reserve(n_owners);
-        for (std::size_t i = 0; i < n_owners; ++i) {
-          builder.SetOwner(owners[i].owner);
-          const auto& src =
-              link.input_port ? all_ports[i][*link.input_port] : all_produced[i][link.input];
-          rows_per_owner.push_back(ChannelRows(builder, src.tensor, common_shape));
-        }
+        const auto joined = get_joined(link.input_port, link.input, common_shape);
         builder.SetJoined();
-        ir::TensorId joined = rows_per_owner[0];
-        for (std::size_t i = 1; i < n_owners; ++i)
-          joined = builder.Concat(joined, rows_per_owner[i], 1);
+        const auto total_rows = static_cast<std::uint32_t>(n_owners);
         StepContext ctx(builder, {SegmentRows{.rows = total_rows, .outputs = total_rows}}, false);
         const auto weight_span = std::span(selected).first(instance->def->roles.size());
         Fragment frag{.b = builder,
@@ -1757,20 +1911,54 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
                       .side = [](std::string_view) { return ir::TensorId{}; }};
         auto emitted = instance->def->emit(frag);
         if (!emitted) return std::unexpected(emitted.error());
-        const ir::TensorId y_cont = ir::IsContiguous(builder.tensor(emitted->stream))
-                                        ? emitted->stream
-                                        : builder.Cont(emitted->stream);
-        const std::uint64_t out_c = out_shape->channels;
-        const std::uint64_t slice_bytes = pixels * out_c * sizeof(float);
-        const std::array<std::uint64_t, 4> slice_strides{sizeof(float), out_c * sizeof(float),
-                                                         slice_bytes, slice_bytes};
-        const auto slice_shape = ir::ShapeOf({out_c, pixels});
-        for (std::size_t i = 0; i < n_owners; ++i) {
-          builder.SetOwner(owners[i].owner);
-          const auto yi = builder.View(y_cont, slice_shape, slice_strides, i * slice_bytes);
-          all_produced[i].push_back({FromChannelRows(builder, yi, *out_shape), *out_shape});
-        }
+        publish_joined(j + 1, emitted->stream, *out_shape);
         continue;
+      }
+      if (instance->def->kind == "norm.layer" && instance->params.Flag("planes") &&
+          !instance->params.Flag("from_channels") && !link.auxiliary && !link.auxiliary_port &&
+          !link.carry && !link.carry_port && selected[1].valid() &&
+          uniform_single_row(link.input_port, link.input, common_shape)) {
+        const auto joined = get_joined(link.input_port, link.input, common_shape);
+        builder.SetJoined();
+        const auto as_f32 = [&](ir::TensorId t) {
+          return builder.tensor(t).format.encoding == format::Encoding::kF32
+                     ? t
+                     : builder.Convert(t, format::Encoding::kF32);
+        };
+        const ir::TensorId w_f32 = as_f32(selected[1]);
+        const ir::TensorId b_f32 = selected[0].valid() ? as_f32(selected[0]) : ir::TensorId{};
+        auto y = builder.LayerNorm(joined, static_cast<float>(instance->params.Real("eps")));
+        y = builder.Mul(y, w_f32);
+        if (b_f32.valid()) y = builder.Add(y, b_f32);
+        publish_joined(j + 1, y, common_shape);
+        continue;
+      }
+      if (instance->def->kind == "activation.elementwise" && !link.auxiliary &&
+          !link.auxiliary_port && !link.carry && !link.carry_port &&
+          uniform_single_row(link.input_port, link.input, common_shape)) {
+        const auto joined = get_joined(link.input_port, link.input, common_shape);
+        builder.SetJoined();
+        const SpatialShape joined_shape{common_shape.channels, n_owners, 1, 1};
+        SpatialFragment frag{builder, *instance,    joined,      joined_shape,
+                             {},      std::nullopt, std::nullopt};
+        auto emitted = EmitSpatialFragment(frag);
+        if (!emitted) return std::unexpected(emitted.error());
+        publish_joined(j + 1, emitted->tensor, common_shape);
+        continue;
+      }
+      if (instance->def->kind == "residual.spatial" && !link.carry && !link.carry_port &&
+          (link.auxiliary || link.auxiliary_port) &&
+          uniform_single_row(link.input_port, link.input, common_shape)) {
+        SpatialShape aux_shape{};
+        if (uniform_single_row(link.auxiliary_port, link.auxiliary.value_or(0), aux_shape) &&
+            aux_shape == common_shape) {
+          const auto lhs = get_joined(link.input_port, link.input, common_shape);
+          const auto rhs =
+              get_joined(link.auxiliary_port, link.auxiliary.value_or(0), common_shape);
+          builder.SetJoined();
+          publish_joined(j + 1, builder.Add(lhs, rhs), common_shape);
+          continue;
+        }
       }
 
       for (std::size_t i = 0; i < n_owners; ++i) {

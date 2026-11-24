@@ -65,16 +65,19 @@ CollapsedCont CollapseF32Cont(const ggml_tensor* src) {
 }
 
 __global__ void Transpose2dKernel(const char* __restrict__ src, float* __restrict__ dst,
-                                  std::int64_t ne0, std::int64_t ne1, std::size_t nb0,
-                                  std::size_t nb2) {
+                                  std::int64_t ne0, std::int64_t ne1, std::int64_t ne2,
+                                  std::size_t nb0, std::size_t nb2, std::size_t nb3) {
   __shared__ float tile[32][33];
   const int tx = threadIdx.x;
   const int ty = threadIdx.y;
   const std::int64_t base1 = static_cast<std::int64_t>(blockIdx.x) * 32;
   const std::int64_t base0 = static_cast<std::int64_t>(blockIdx.y) * 32;
-  const std::int64_t i2 = blockIdx.z;
-  const char* batch_src = src + static_cast<std::size_t>(i2) * nb2;
-  float* batch_dst = dst + i2 * ne0 * ne1;
+  const std::int64_t i23 = blockIdx.z;
+  const std::int64_t i2 = i23 % ne2;
+  const std::int64_t i3 = i23 / ne2;
+  const char* batch_src =
+      src + static_cast<std::size_t>(i2) * nb2 + static_cast<std::size_t>(i3) * nb3;
+  float* batch_dst = dst + i23 * ne0 * ne1;
   for (int j = 0; j < 32; j += 8) {
     const std::int64_t i0 = base0 + ty + j;
     const std::int64_t i1 = base1 + tx;
@@ -94,16 +97,110 @@ __global__ void Transpose2dKernel(const char* __restrict__ src, float* __restric
   }
 }
 
-__global__ void Copy3dContigDim0Kernel(const char* __restrict__ src, float* __restrict__ dst,
-                                       std::int64_t ne0, std::int64_t ne1, std::size_t nb1,
-                                       std::size_t nb2) {
+__global__ void Transpose2dToF16Kernel(const char* __restrict__ src, half* __restrict__ dst,
+                                       std::int64_t ne0, std::int64_t ne1, std::int64_t ne2,
+                                       std::size_t nb0, std::size_t nb2, std::size_t nb3) {
+  __shared__ float tile[32][33];
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  const std::int64_t base1 = static_cast<std::int64_t>(blockIdx.x) * 32;
+  const std::int64_t base0 = static_cast<std::int64_t>(blockIdx.y) * 32;
+  const std::int64_t i23 = blockIdx.z;
+  const std::int64_t i2 = i23 % ne2;
+  const std::int64_t i3 = i23 / ne2;
+  const char* batch_src =
+      src + static_cast<std::size_t>(i2) * nb2 + static_cast<std::size_t>(i3) * nb3;
+  half* batch_dst = dst + i23 * ne0 * ne1;
+  for (int j = 0; j < 32; j += 8) {
+    const std::int64_t i0 = base0 + ty + j;
+    const std::int64_t i1 = base1 + tx;
+    if (i0 < ne0 && i1 < ne1) {
+      const auto* row =
+          reinterpret_cast<const float*>(batch_src + static_cast<std::size_t>(i0) * nb0);
+      tile[ty + j][tx] = row[i1];
+    }
+  }
+  __syncthreads();
+  for (int j = 0; j < 32; j += 8) {
+    const std::int64_t i1 = base1 + ty + j;
+    const std::int64_t i0 = base0 + tx;
+    if (i1 < ne1 && i0 < ne0) {
+      batch_dst[i0 + ne0 * i1] = __float2half_rn(tile[tx][ty + j]);
+    }
+  }
+}
+
+__global__ void Copy4dContigDim0Kernel(const char* __restrict__ src, float* __restrict__ dst,
+                                       std::int64_t ne0, std::int64_t ne1, std::int64_t ne2,
+                                       std::size_t nb1, std::size_t nb2, std::size_t nb3) {
   const std::int64_t i0 = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::int64_t i1 = blockIdx.y;
-  const std::int64_t i2 = blockIdx.z;
+  const std::int64_t i23 = blockIdx.z;
+  const std::int64_t i2 = i23 % ne2;
+  const std::int64_t i3 = i23 / ne2;
   if (i0 < ne0) {
     const auto* row = reinterpret_cast<const float*>(src + static_cast<std::size_t>(i1) * nb1 +
-                                                     static_cast<std::size_t>(i2) * nb2);
-    dst[i0 + ne0 * (i1 + ne1 * i2)] = row[i0];
+                                                     static_cast<std::size_t>(i2) * nb2 +
+                                                     static_cast<std::size_t>(i3) * nb3);
+    dst[i0 + ne0 * (i1 + ne1 * i23)] = row[i0];
+  }
+}
+
+__global__ void Copy4dContigDim0Vec4Kernel(const char* __restrict__ src, float4* __restrict__ dst,
+                                           std::int64_t ne0_vec, std::int64_t ne1, std::int64_t ne2,
+                                           std::size_t nb1, std::size_t nb2, std::size_t nb3) {
+  const std::int64_t i1 = static_cast<std::int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+  if (i1 >= ne1) return;
+  const std::int64_t i23 = blockIdx.z;
+  const std::int64_t i2 = i23 % ne2;
+  const std::int64_t i3 = i23 / ne2;
+  const auto* row = reinterpret_cast<const float4*>(src + static_cast<std::size_t>(i1) * nb1 +
+                                                    static_cast<std::size_t>(i2) * nb2 +
+                                                    static_cast<std::size_t>(i3) * nb3);
+  float4* out = dst + ne0_vec * (i1 + ne1 * i23);
+  for (std::int64_t i0 = threadIdx.x; i0 < ne0_vec; i0 += blockDim.x) {
+    out[i0] = row[i0];
+  }
+}
+
+__global__ void Copy4dDim0ToF16Vec4Kernel(const char* __restrict__ src, half2* __restrict__ dst,
+                                          std::int64_t ne0_vec, std::int64_t ne1, std::int64_t ne2,
+                                          std::size_t nb1, std::size_t nb2, std::size_t nb3) {
+  const std::int64_t i1 = static_cast<std::int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+  if (i1 >= ne1) return;
+  const std::int64_t i23 = blockIdx.z;
+  const std::int64_t i2 = i23 % ne2;
+  const std::int64_t i3 = i23 / ne2;
+  const auto* row = reinterpret_cast<const float4*>(src + static_cast<std::size_t>(i1) * nb1 +
+                                                    static_cast<std::size_t>(i2) * nb2 +
+                                                    static_cast<std::size_t>(i3) * nb3);
+  half2* out = dst + (ne0_vec * 2) * (i1 + ne1 * i23);
+  for (std::int64_t i0 = threadIdx.x; i0 < ne0_vec; i0 += blockDim.x) {
+    const float4 v = row[i0];
+    out[i0 * 2 + 0] = __float22half2_rn(make_float2(v.x, v.y));
+    out[i0 * 2 + 1] = __float22half2_rn(make_float2(v.z, v.w));
+  }
+}
+
+__global__ void F32ToF16ContigVec4Kernel(const float4* __restrict__ src, half2* __restrict__ dst,
+                                         std::int64_t n4) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
+       i += stride) {
+    const float4 v = src[i];
+    dst[i * 2 + 0] = __float22half2_rn(make_float2(v.x, v.y));
+    dst[i * 2 + 1] = __float22half2_rn(make_float2(v.z, v.w));
+  }
+}
+
+__global__ void F16ToF32Vec4Kernel(const half2* __restrict__ src, float4* __restrict__ dst,
+                                   std::int64_t n4) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
+       i += stride) {
+    const float2 a = __half22float2(src[i * 2 + 0]);
+    const float2 b = __half22float2(src[i * 2 + 1]);
+    dst[i] = float4{a.x, a.y, b.x, b.y};
   }
 }
 
@@ -438,25 +535,56 @@ std::expected<void, KernelFailure> Cont(LaunchContext& launch, ggml_tensor* node
                                      stream));
         return;
       }
-      if ((c.dims == 2 || (c.dims == 3 && c.ne[2] <= 65535)) && c.nb[1] == sizeof(float) &&
-          ((c.ne[0] + 31) / 32) <= 65535 && ((c.ne[1] + 31) / 32) <= 65535) {
-        const dim3 grid(static_cast<unsigned>((c.ne[1] + 31) / 32),
-                        static_cast<unsigned>((c.ne[0] + 31) / 32),
-                        static_cast<unsigned>(c.dims == 3 ? c.ne[2] : 1));
-        Transpose2dKernel<<<grid, dim3(32, 8), 0, stream>>>(
-            static_cast<const char*>(src->data), static_cast<float*>(node->data), c.ne[0], c.ne[1],
-            c.nb[0], c.dims == 3 ? c.nb[2] : 0);
-        CUDA_CHECK(cudaGetLastError());
-        return;
+      if ((c.dims == 2 || c.dims == 3 || c.dims == 4) && c.nb[1] == sizeof(float)) {
+        const std::int64_t ne2 = c.dims >= 3 ? c.ne[2] : 1;
+        const std::int64_t ne3 = c.dims == 4 ? c.ne[3] : 1;
+        const std::int64_t n23 = ne2 * ne3;
+        if (n23 <= 65535 && ((c.ne[0] + 31) / 32) <= 65535 && ((c.ne[1] + 31) / 32) <= 65535) {
+          const dim3 grid(static_cast<unsigned>((c.ne[1] + 31) / 32),
+                          static_cast<unsigned>((c.ne[0] + 31) / 32), static_cast<unsigned>(n23));
+          Transpose2dKernel<<<grid, dim3(32, 8), 0, stream>>>(
+              static_cast<const char*>(src->data), static_cast<float*>(node->data), c.ne[0],
+              c.ne[1], ne2, c.nb[0], c.dims >= 3 ? c.nb[2] : 0, c.dims == 4 ? c.nb[3] : 0);
+          CUDA_CHECK(cudaGetLastError());
+          return;
+        }
       }
-      if (c.dims == 3 && c.nb[0] == sizeof(float) && c.ne[1] <= 65535 && c.ne[2] <= 65535) {
-        const dim3 grid(static_cast<unsigned>((c.ne[0] + 255) / 256),
-                        static_cast<unsigned>(c.ne[1]), static_cast<unsigned>(c.ne[2]));
-        Copy3dContigDim0Kernel<<<grid, 256, 0, stream>>>(static_cast<const char*>(src->data),
-                                                         static_cast<float*>(node->data), c.ne[0],
-                                                         c.ne[1], c.nb[1], c.nb[2]);
-        CUDA_CHECK(cudaGetLastError());
-        return;
+      if ((c.dims == 3 || c.dims == 4) && c.nb[0] == sizeof(float)) {
+        const std::int64_t ne2 = c.ne[2];
+        const std::int64_t ne3 = c.dims == 4 ? c.ne[3] : 1;
+        const std::size_t nb3 = c.dims == 4 ? c.nb[3] : 0;
+        const std::int64_t n23 = ne2 * ne3;
+        if (n23 <= 65535) {
+          const bool vec4 = (c.ne[0] & 3) == 0 &&
+                            (reinterpret_cast<std::uintptr_t>(src->data) & 15U) == 0 &&
+                            (reinterpret_cast<std::uintptr_t>(node->data) & 15U) == 0 &&
+                            (c.nb[1] & 15U) == 0 && (c.nb[2] & 15U) == 0 && (nb3 & 15U) == 0;
+          if (vec4) {
+            const unsigned bx = (c.ne[0] >> 2) <= 16 ? 16U : 32U;
+            const unsigned by = 256U / bx;
+            if (((c.ne[1] + static_cast<std::int64_t>(by) - 1) / static_cast<std::int64_t>(by)) <=
+                65535) {
+              const dim3 grid(1U,
+                              static_cast<unsigned>((c.ne[1] + static_cast<std::int64_t>(by) - 1) /
+                                                    static_cast<std::int64_t>(by)),
+                              static_cast<unsigned>(n23));
+              Copy4dContigDim0Vec4Kernel<<<grid, dim3(bx, by), 0, stream>>>(
+                  static_cast<const char*>(src->data), static_cast<float4*>(node->data),
+                  c.ne[0] >> 2, c.ne[1], ne2, c.nb[1], c.nb[2], nb3);
+              CUDA_CHECK(cudaGetLastError());
+              return;
+            }
+          }
+          if (c.ne[1] <= 65535) {
+            const dim3 grid(static_cast<unsigned>((c.ne[0] + 255) / 256),
+                            static_cast<unsigned>(c.ne[1]), static_cast<unsigned>(n23));
+            Copy4dContigDim0Kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const char*>(src->data), static_cast<float*>(node->data), c.ne[0],
+                c.ne[1], ne2, c.nb[1], c.nb[2], nb3);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+          }
+        }
       }
     }
     ggml_cuda_dup(context, node);
@@ -468,7 +596,79 @@ std::expected<void, KernelFailure> Convert(LaunchContext& launch, ggml_tensor* n
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-    ggml_cuda_cpy(context, node->src[0], node->src[1]);
+    const ggml_tensor* src = node->src[0];
+    ggml_tensor* dst = node->src[1];
+    if (src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16 && ggml_is_contiguous(dst)) {
+      if (ggml_is_contiguous(src)) {
+        const std::int64_t n = ggml_nelements(src);
+        if ((n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(src->data) & 15U) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(dst->data) & 7U) == 0) {
+          const std::int64_t n4 = n >> 2;
+          const unsigned blocks =
+              static_cast<unsigned>(std::min<std::int64_t>((n4 + 255) / 256, 65535));
+          F32ToF16ContigVec4Kernel<<<blocks, 256U, 0, context.stream()>>>(
+              static_cast<const float4*>(src->data), static_cast<half2*>(dst->data), n4);
+          CUDA_CHECK(cudaGetLastError());
+          return;
+        }
+      }
+      const CollapsedCont c = CollapseF32Cont(src);
+      if ((c.dims == 2 || c.dims == 3 || c.dims == 4) && c.nb[1] == sizeof(float)) {
+        const std::int64_t ne2 = c.dims >= 3 ? c.ne[2] : 1;
+        const std::int64_t ne3 = c.dims == 4 ? c.ne[3] : 1;
+        const std::int64_t n23 = ne2 * ne3;
+        if (n23 <= 65535 && ((c.ne[0] + 31) / 32) <= 65535 && ((c.ne[1] + 31) / 32) <= 65535) {
+          const dim3 grid(static_cast<unsigned>((c.ne[1] + 31) / 32),
+                          static_cast<unsigned>((c.ne[0] + 31) / 32), static_cast<unsigned>(n23));
+          Transpose2dToF16Kernel<<<grid, dim3(32, 8), 0, context.stream()>>>(
+              static_cast<const char*>(src->data), static_cast<half*>(dst->data), c.ne[0], c.ne[1],
+              ne2, c.nb[0], c.dims >= 3 ? c.nb[2] : 0, c.dims == 4 ? c.nb[3] : 0);
+          CUDA_CHECK(cudaGetLastError());
+          return;
+        }
+      }
+      if ((c.dims == 3 || c.dims == 4) && c.nb[0] == sizeof(float)) {
+        const std::int64_t ne2 = c.ne[2];
+        const std::int64_t ne3 = c.dims == 4 ? c.ne[3] : 1;
+        const std::size_t nb3 = c.dims == 4 ? c.nb[3] : 0;
+        const std::int64_t n23 = ne2 * ne3;
+        const bool vec4 = (c.ne[0] & 3) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(src->data) & 15U) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(dst->data) & 7U) == 0 &&
+                          (c.nb[1] & 15U) == 0 && (c.nb[2] & 15U) == 0 && (nb3 & 15U) == 0;
+        if (vec4 && n23 <= 65535) {
+          const unsigned bx = (c.ne[0] >> 2) <= 16 ? 16U : 32U;
+          const unsigned by = 256U / bx;
+          if (((c.ne[1] + static_cast<std::int64_t>(by) - 1) / static_cast<std::int64_t>(by)) <=
+              65535) {
+            const dim3 grid(1U,
+                            static_cast<unsigned>((c.ne[1] + static_cast<std::int64_t>(by) - 1) /
+                                                  static_cast<std::int64_t>(by)),
+                            static_cast<unsigned>(n23));
+            Copy4dDim0ToF16Vec4Kernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+                static_cast<const char*>(src->data), static_cast<half2*>(dst->data), c.ne[0] >> 2,
+                c.ne[1], ne2, c.nb[1], c.nb[2], nb3);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+          }
+        }
+      }
+    }
+    if (src->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src) &&
+        ggml_is_contiguous(dst)) {
+      const std::int64_t n = ggml_nelements(src);
+      if ((n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(src->data) & 7U) == 0 &&
+          (reinterpret_cast<std::uintptr_t>(dst->data) & 15U) == 0) {
+        const std::int64_t n4 = n >> 2;
+        const unsigned blocks =
+            static_cast<unsigned>(std::min<std::int64_t>((n4 + 255) / 256, 65535));
+        F16ToF32Vec4Kernel<<<blocks, 256U, 0, context.stream()>>>(
+            static_cast<const half2*>(src->data), static_cast<float4*>(dst->data), n4);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+    ggml_cuda_cpy(context, src, dst);
   });
 }
 

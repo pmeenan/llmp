@@ -47,7 +47,8 @@ std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* no
       fa2::TileFor(static_cast<int>(node->src[0]->ne[0]), cc, ggml_cuda_info().devices[device].nsm,
                    static_cast<int>(node->src[0]->ne[1]), static_cast<int>(node->src[0]->ne[2]),
                    node->src[3] != nullptr);
-  if (tile.block_m == 0 || node->src[1]->ne[1] % tile.block_n != 0) {
+  const bool need_even_cells = node->src[3] != nullptr || node->src[0]->ne[0] == 512;
+  if (tile.block_m == 0 || (need_even_cells && node->src[1]->ne[1] % tile.block_n != 0)) {
     return detail::Rejected("no FA2 prefill tile for this head size and device");
   }
   return tile;

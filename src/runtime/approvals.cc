@@ -4419,7 +4419,7 @@ constexpr std::array kSpeechApprovals{
                    .sources = {},
                    .spec = "811bd98d0e9873310466ae9556d7495f24e728e69b9b54fd5c7e912dc56b12dd",
                    .components = kWhisperLargeV3TurboComponents,
-                   .performance = PerformanceStatus::kSlower},
+                   .performance = PerformanceStatus::kQualified},
     SpeechApproval{.name = "kokoro-82m",
                    .label = "Kokoro82M",
                    .architecture = "KokoroModel",

@@ -894,8 +894,9 @@ std::expected<std::vector<RoleShape>, std::string> Conv1dRoles(const Instance& i
 }
 std::expected<SpatialShape, std::string> Conv1dShape(const Instance& in, SpatialShape s,
                                                      std::optional<SpatialShape> auxiliary) {
-  if (auxiliary || !Sequence(s, U(in, "in_channels")) || !Conv1dGeometry(in))
-    return std::unexpected("conv.1d reads a sequence [T, 1, in_channels]");
+  if (auxiliary || !SpatialElements(s) || s.height != 1 || s.images == 0 ||
+      s.channels != U(in, "in_channels") || !Conv1dGeometry(in))
+    return std::unexpected("conv.1d reads a sequence [T, 1, in_channels, N]");
   const auto k = U(in, "kernel");
   const auto stride = U(in, "stride");
   const auto pad = U(in, "padding");
@@ -908,9 +909,9 @@ std::expected<SpatialShape, std::string> Conv1dShape(const Instance& in, Spatial
     return std::unexpected("conv.1d input is shorter than its effective kernel");
   const auto out_t = ((s.width + (2 * pad) - eff_k) / stride) + 1;
   const auto oc = U(in, "out_channels");
-  if (!SpatialElements({out_t, 1, oc, 1}))
+  if (!SpatialElements({out_t, 1, oc, s.images}))
     return std::unexpected("conv.1d output exceeds spatial bounds");
-  return SpatialShape{out_t, 1, oc, 1};
+  return SpatialShape{out_t, 1, oc, s.images};
 }
 std::expected<SpatialValue, std::string> Conv1dEmit(SpatialFragment& f) {
   auto out = Conv1dShape(f.instance, f.shape, std::nullopt);
@@ -927,30 +928,37 @@ std::expected<SpatialValue, std::string> Conv1dEmit(SpatialFragment& f) {
   const bool reflect = f.instance.params.Flag("reflect");
   const auto ic = f.shape.channels;
   const auto oc = out->channels;
+  const auto images = f.shape.images;
   ir::TensorId kernel = f.weights[0];
   if (wn) {
     kernel = ApplyWeightNorm(b, kernel, f.weights[2], k * (ic / groups), oc,
                              ir::ShapeOf({k, ic / groups, oc}));
   }
-  // Pointwise k=1, stride=1, pad=0, groups=1: direct MatMul(w [IC, OC], x [IC, T])
+  // Pointwise k=1, stride=1, pad=0, groups=1: direct MatMul(w [IC, OC], x [IC, T*N])
   // keeps weights in their source encoding and avoids transposed-vector GEMV at T=1.
   if (k == 1 && stride == 1 && pad == 0 && groups == 1) {
     const auto t = f.shape.width;
     const auto w = b.Reshape(kernel, ir::ShapeOf({ic, oc}));
     auto x = b.Cont(f.input);
-    if (t == 1) {
+    if (t == 1 && images == 1) {
       x = b.Reshape(x, ir::ShapeOf({ic, 1}));
-    } else {
+    } else if (images == 1) {
       x = b.Cont(b.Transpose(b.Reshape(x, ir::ShapeOf({t, ic}))));
+    } else {
+      x = b.Reshape(b.Cont(b.Permute(x, {1, 2, 0, 3})), ir::ShapeOf({ic, t * images}));
     }
     auto y = b.MatMul(w, x);
     if (bias) y = b.Add(y, b.Reshape(F32(b, f.weights[1]), ir::ShapeOf({oc, 1})));
-    if (t == 1) {
+    if (t == 1 && images == 1) {
       return SpatialValue{b.Reshape(y, ir::ShapeOf({1, 1, oc, 1})), *out};
     }
-    return SpatialValue{b.Reshape(b.Cont(b.Transpose(y)), ir::ShapeOf({t, 1, oc, 1})), *out};
+    if (images == 1) {
+      return SpatialValue{b.Reshape(b.Cont(b.Transpose(y)), ir::ShapeOf({t, 1, oc, 1})), *out};
+    }
+    return SpatialValue{
+        b.Cont(b.Permute(b.Reshape(y, ir::ShapeOf({oc, t, 1, images})), {2, 0, 1, 3})), *out};
   }
-  auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({f.shape.width, ic, 1}));
+  auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({f.shape.width, ic, images}));
   std::uint32_t conv_pad = pad;
   if (reflect && pad > 0) {
     ir::PadParams p{};
@@ -965,9 +973,10 @@ std::expected<SpatialValue, std::string> Conv1dEmit(SpatialFragment& f) {
                            .padding = conv_pad,
                            .dilation = static_cast<std::uint32_t>(U(f.instance, "dilation")),
                            .groups = groups});
-  return SpatialValue{b.Reshape(y, ir::ShapeOf({out->width, 1, oc, 1})), *out};
+  return SpatialValue{b.Reshape(y, ir::ShapeOf({out->width, 1, oc, images})), *out};
 }
 std::expected<void, std::string> Conv1dReference(SpatialRefIO& io) {
+  if (io.shape.images > 1) return RunPerImageReference(io, Conv1dReference);
   auto out = Conv1dShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
   const bool has_bias = io.instance.params.Flag("bias");

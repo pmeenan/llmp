@@ -1529,6 +1529,28 @@ constexpr std::array<Rule, 4> kF32D64Attention = {
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 
+bool AcceptsAttentionF16KvD64(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::AttnParams>(q);
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  const auto* value = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  if (!Built(q) || q.k != 64 || q.n != 64 || !p || !query || !key || !value || mask || Has(q, 4) ||
+      p->max_bias != 0 || p->softcap != 0 || p->sparse_any || p->n_kv_max != 0 ||
+      !std::isfinite(p->scale) || p->scale <= 0.0F)
+    return false;
+  return query->ne[0] == 64 && query->ne[1] == 1 && key->ne[0] == 64 && value->ne[0] == 64 &&
+         key->ne[1] >= 512 && value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] &&
+         query->ne[2] > 0 && query->ne[2] <= 32 && key->ne[2] > 0 &&
+         query->ne[2] % key->ne[2] == 0 && query->ne[3] == 1 && key->ne[3] == 1 &&
+         value->ne[3] == 1;
+}
+constexpr std::array<Rule, 4> kF16KvD64Attention = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF16, .layouts = kDense},
+     {.operand = 2, .encodings = kF16, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+
 // The F16 flash-attention family (graph_plan.cc): D 256 (the GQA-2 pair,
 // vector or tensor-core, by device) or 512, K's head size V's.
 bool AcceptsAttention(const ex::CapabilityQuery& q) {
@@ -1640,13 +1662,19 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
     const std::uint64_t columns = vector ? 2 : 32;
     if (mask->ne[1] / columns < ((query->ne[1] - 1) / columns) + 1) return false;
   }
+  const bool fa2_batched =
+      !vector && q.arch >= 80 && query->ne[3] > 1 && query->ne[3] <= 65535 &&
+      key->ne[3] == query->ne[3] && query->ne[1] >= 128 &&
+      (q.k == 64 || q.k == 96 || q.k == 128 || q.k == 256) && q.n == q.k &&
+      (!mask || (key->ne[1] % 128 == 0 && (mask->ne[3] == 1 || mask->ne[3] == query->ne[3])));
   return query->ne[0] == q.k && key->ne[0] == q.k && value->ne[0] == q.n &&
          value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] && value->ne[3] == key->ne[3] &&
          query->ne[1] > 0 && query->ne[2] > 0 && key->ne[2] > 0 && key->ne[1] > 0 &&
-         query->ne[2] % key->ne[2] == 0 && query->ne[3] == 1 && key->ne[3] == 1 &&
+         query->ne[2] % key->ne[2] == 0 &&
+         ((query->ne[3] == 1 && key->ne[3] == 1) || fa2_batched) &&
          (!mask || (mask->encoding == Encoding::kF16 && mask->layout == Layout::kDense &&
                     mask->ne[0] >= key->ne[1] && mask->ne[1] >= query->ne[1] && mask->ne[2] == 1 &&
-                    mask->ne[3] == 1));
+                    (mask->ne[3] == 1 || (fa2_batched && mask->ne[3] == query->ne[3]))));
 }
 // Upstream's choice of the vector kernel over the tensor-core one at head
 // size 128 for F16 K/V on an Ada-or-later device (ggml_cuda_get_best_fattn_kernel,
@@ -5131,6 +5159,12 @@ bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
   const std::uint64_t ocg = w->ne[2] / p->groups;
   const std::uint64_t tiles = ((o->ne[0] + 127) / 128) * ((ocg + 63) / 64) * x->ne[2] * p->groups;
   const std::uint64_t field = w->ne[1] * w->ne[0];
+  // Large F16/BF16 dense 1D convolutions are faster via the im2col + Tensor
+  // Core GEMM decomposition than the SIMT F32 ConvGemmKernel on Blackwell.
+  if (q.arch >= 80 && (w->encoding == Encoding::kF16 || w->encoding == Encoding::kBF16) &&
+      p->groups == 1 && ocg >= 512 && field >= 256 && o->ne[0] * x->ne[2] >= 1024) {
+    return false;
+  }
   bool admitted = false;
   for (const auto& gate : kConvGemmGates) {
     if (gate.arch != q.arch) continue;
@@ -6089,6 +6123,11 @@ const std::array kEntries = {
     Entry{kAttentionF32D64,
           Cap(P(Op::kAttention), kF32D64Attention, &AcceptsAttentionF32D64, false, kAttentionGroup),
           "; exact F32 online-softmax flash attention at D64, optional F32 mask, MHA/GQA"},
+    Entry{kAttentionF16KvD64,
+          Cap(P(Op::kAttention), kF16KvD64Attention, &AcceptsAttentionF16KvD64, false,
+              kAttentionGroup, 2),
+          "; split-K 128-bit vectorized F16-KV decode flash attention at D64 (unmasked, nk>=512, "
+          "heads<=32; planner hoists invariant F32->F16 KV converts into prologue)"},
     Entry{"ggml.state_bank_attention",
           Cap(F(FusedKind::kStateBankAttention), kStateBankAttention, &AcceptsStateBankAttention,
               false, kAttentionGroup, 0, {}, 0, {}, true),

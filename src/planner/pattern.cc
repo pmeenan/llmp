@@ -1692,9 +1692,40 @@ void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t 
   auto params = a.Params<ir::AttnParams>();
   params.accumulate = ir::Accumulate::kF32;
   auto& b = c.builder();
-  const auto k = b.Convert(c.Map(a.src[1]), format::Encoding::kF16);
-  const auto v = b.Convert(c.Map(a.src[2]), format::Encoding::kF16);
-  c.Set(a.out[0], b.Attention(c.Map(a.src[0]), k, v, TensorId{}, TensorId{}, params));
+  const auto& qd = c.original().tensor(a.src[0]);
+  const bool allow_strided_fa2 =
+      qd.ne(1) >= 128 && (qd.ne(0) == 64 || qd.ne(0) == 96 || qd.ne(0) == 128 || qd.ne(0) == 256);
+  // When FA2 prefill handles arbitrary 16-byte-aligned head/row strides
+  // natively, unwrap Cont(Permute(src, {0, 2, 1, 3})) on Q (eliminating the
+  // F32 permute copy) and hoist Convert(F32 -> F16) before Permute on K/V
+  // (turning strided 4D scatter-gather converts into flat contiguous F32->F16).
+  const auto unwrap_head_permute = [&](TensorId t, std::uint64_t min_dim_mult) -> TensorId {
+    if (!allow_strided_fa2) return TensorId{};
+    const auto& cn = c.original().node(c.original().producer(t));
+    if (cn.key != Prim(Op::kCont) || cn.nsrc != 1) return TensorId{};
+    const auto& pn = c.original().node(c.original().producer(cn.src[0]));
+    if (pn.key != Prim(Op::kPermute) || pn.nsrc != 1 ||
+        pn.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{0, 2, 1, 3})
+      return TensorId{};
+    const auto& sd = c.original().tensor(pn.src[0]);
+    if (!ir::IsContiguous(sd) || sd.format.encoding != format::Encoding::kF32 ||
+        (sd.ne(0) % min_dim_mult) != 0)
+      return TensorId{};
+    return pn.src[0];
+  };
+  TensorId q = c.Map(a.src[0]);
+  if (const TensorId q_src = unwrap_head_permute(a.src[0], 4); q_src.valid()) {
+    q = b.Permute(c.Map(q_src), {0, 2, 1, 3});
+  }
+  const auto convert_kv = [&](TensorId t) -> TensorId {
+    if (const TensorId src = unwrap_head_permute(t, 8); src.valid()) {
+      return b.Permute(b.Convert(c.Map(src), format::Encoding::kF16), {0, 2, 1, 3});
+    }
+    return b.Convert(c.Map(t), format::Encoding::kF16);
+  };
+  const auto k = convert_kv(a.src[1]);
+  const auto v = convert_kv(a.src[2]);
+  c.Set(a.out[0], b.Attention(q, k, v, TensorId{}, TensorId{}, params));
 }
 
 // Eliminate redundant spatial Q/K/V transposes and channel concats feeding
@@ -1716,12 +1747,14 @@ struct CancelQkvConcatDetail final : MatchDetail {
   std::uint64_t pixels = 0;
   std::uint64_t heads = 0;
   std::uint64_t kv_heads = 0;
+  std::uint64_t images = 1;
 };
 std::optional<TensorId> UnwrapFromChannelRows(const MatchContext& c, TensorId spatial,
-                                              std::uint64_t pixels, std::uint64_t channels) {
+                                              std::uint64_t pixels, std::uint64_t channels,
+                                              std::uint64_t images) {
   const auto& sd = c.tensor(spatial);
   if (sd.format.encoding != format::Encoding::kF32 || sd.format.layout != format::Layout::kDense ||
-      sd.shape() != ir::ShapeOf({pixels, 1, channels, 1}))
+      sd.shape() != ir::ShapeOf({pixels, 1, channels, images}))
     return std::nullopt;
   const NodeId c1_id = c.graph().producer(spatial);
   const auto& c1 = c.node(c1_id);
@@ -1732,14 +1765,14 @@ std::optional<TensorId> UnwrapFromChannelRows(const MatchContext& c, TensorId sp
       p1.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{2, 0, 1, 3})
     return std::nullopt;
   TensorId y = p1.src[0];
-  if (c.tensor(y).shape() != ir::ShapeOf({channels, pixels, 1, 1})) return std::nullopt;
+  if (c.tensor(y).shape() != ir::ShapeOf({channels, pixels, 1, images})) return std::nullopt;
   const NodeId r0_id = c.graph().producer(y);
   if (c.node(r0_id).key == Prim(Op::kReshape) && c.node(r0_id).nsrc == 1) {
     const TensorId base = c.node(r0_id).src[0];
     if (ir::IsContiguous(c.tensor(base)) &&
         c.tensor(base).format.encoding == format::Encoding::kF32 &&
         c.tensor(base).ne(0) * c.tensor(base).ne(1) * c.tensor(base).ne(2) * c.tensor(base).ne(3) ==
-            channels * pixels)
+            channels * pixels * images)
       y = base;
   }
   if (!ir::IsContiguous(c.tensor(y)) || c.tensor(y).format.encoding != format::Encoding::kF32)
@@ -1752,10 +1785,11 @@ std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) 
   const auto& qd = c.tensor(a.src[0]);
   const auto& kd = c.tensor(a.src[1]);
   const auto& vd = c.tensor(a.src[2]);
+  const std::uint64_t images = qd.ne(3);
   if (qd.format.encoding != format::Encoding::kF32 ||
       kd.format.encoding != format::Encoding::kF32 ||
-      vd.format.encoding != format::Encoding::kF32 || qd.ne(3) != 1 || kd.ne(3) != 1 ||
-      vd.ne(3) != 1)
+      vd.format.encoding != format::Encoding::kF32 || images == 0 || kd.ne(3) != images ||
+      vd.ne(3) != images)
     return std::nullopt;
   const std::uint64_t dim = qd.ne(0);
   const std::uint64_t pixels = qd.ne(1);
@@ -1768,7 +1802,7 @@ std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) 
   const std::uint64_t kv_ch = kv_heads * dim;
   const std::uint64_t total_ch = q_ch + (2 * kv_ch);
 
-  // Unwrap Cont?(Permute({1,0,2,3}, View(src, [pixels, dim, H], strides, offset))).
+  // Unwrap Cont?(Permute({1,0,2,3}, View(src, [pixels, dim, H, images], strides, offset))).
   const auto unwrap_view = [&](TensorId t, bool allow_cont, std::uint64_t h,
                                std::uint64_t expected_off) -> std::optional<TensorId> {
     TensorId cur = t;
@@ -1781,7 +1815,7 @@ std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) 
     const auto& vw = c.node(c.graph().producer(tr.src[0]));
     if (vw.key != Prim(Op::kView) || vw.nsrc != 1) return std::nullopt;
     const auto& vd_t = c.tensor(vw.out[0]);
-    if (vd_t.shape() != ir::ShapeOf({pixels, dim, h, 1}) ||
+    if (vd_t.shape() != ir::ShapeOf({pixels, dim, h, images}) ||
         vd_t.view_offset != c.tensor(vw.src[0]).view_offset + expected_off ||
         vd_t.nb !=
             std::array<std::uint64_t, 4>{4, pixels * 4, pixels * dim * 4, pixels * total_ch * 4})
@@ -1806,9 +1840,9 @@ std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) 
   if (cat1.key != Prim(Op::kConcat) || cat1.nsrc != 2 || cat1.Params<ir::ConcatParams>().dim != 2)
     return std::nullopt;
 
-  const auto q_rows = UnwrapFromChannelRows(c, cat1.src[0], pixels, q_ch);
-  const auto k_rows = UnwrapFromChannelRows(c, cat1.src[1], pixels, kv_ch);
-  const auto v_rows = UnwrapFromChannelRows(c, cat2.src[1], pixels, kv_ch);
+  const auto q_rows = UnwrapFromChannelRows(c, cat1.src[0], pixels, q_ch, images);
+  const auto k_rows = UnwrapFromChannelRows(c, cat1.src[1], pixels, kv_ch, images);
+  const auto v_rows = UnwrapFromChannelRows(c, cat2.src[1], pixels, kv_ch, images);
   if (!q_rows || !k_rows || !v_rows) return std::nullopt;
 
   // Reject if any in-place write mutates q_rows, k_rows, or v_rows before anchor.
@@ -1832,6 +1866,7 @@ std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) 
   detail->pixels = pixels;
   detail->heads = heads;
   detail->kv_heads = kv_heads;
+  detail->images = images;
   Match match;
   match.nodes.push_back(anchor);
   match.detail = std::move(detail);
@@ -1843,7 +1878,7 @@ void CancelQkvConcatRewrite(RewriteContext& c, const Match& m, std::size_t /*ind
   ContextOf(c, a);
   auto& b = c.builder();
   const auto to_head_major = [&](TensorId rows, std::uint64_t h) {
-    const auto r = b.Reshape(c.Map(rows), ir::ShapeOf({d.dim, h, d.pixels, 1}));
+    const auto r = b.Reshape(c.Map(rows), ir::ShapeOf({d.dim, h, d.pixels, d.images}));
     return b.Cont(b.Permute(r, {0, 2, 1, 3}));
   };
   const auto q = to_head_major(d.q_rows, d.heads);
@@ -1916,11 +1951,11 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
       if (ir::IsContiguous(c.tensor(base)) && elems(c.tensor(base).shape()) == elems(od.shape()))
         y = base;
     }
-  } else if (axes1 == std::array<std::uint8_t, 4>{1, 0, 2, 3} && cur_d.ne(1) == 1 &&
-             cur_d.ne(3) == 1) {
-    // AttentionEmit: Cont(Transpose(y [C, W]), [W, 1, C, 1]).
+  } else if (axes1 == std::array<std::uint8_t, 4>{1, 0, 2, 3} && cur_d.ne(1) == 1) {
+    // AttentionEmit: Cont(Transpose(y [C, W, images]), [W, 1, C, images]).
     y = p1.src[0];
-    if (c.tensor(y).shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0)})) return std::nullopt;
+    if (c.tensor(y).shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0), cur_d.ne(3)}))
+      return std::nullopt;
   } else {
     return std::nullopt;
   }

@@ -291,6 +291,8 @@ void BuildHeuristic(cublasLtHandle_t lt_h, cudaStream_t stream, int m, int n, in
       const float alpha = 1.0f;
       const float beta = 0.0f;
       float best_ms = 1e30f;
+      bool gpu_warmed = false;
+      bool has_tma = false;
       for (std::size_t i = 0; i < count; ++i) {
         if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) {
           continue;
@@ -299,23 +301,53 @@ void BuildHeuristic(cublasLtHandle_t lt_h, cudaStream_t stream, int m, int n, in
         std::size_t sz = 0;
         if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID,
                                                  &algo_id, sizeof(algo_id),
-                                                 &sz) != CUBLAS_STATUS_SUCCESS ||
-            algo_id != 67) {
+                                                 &sz) == CUBLAS_STATUS_SUCCESS &&
+            algo_id == 67) {
+          has_tma = true;
+          break;
+        }
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) {
           continue;
+        }
+        if (has_tma) {
+          int algo_id = 0;
+          std::size_t sz = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID,
+                                                   &algo_id, sizeof(algo_id),
+                                                   &sz) != CUBLAS_STATUS_SUCCESS ||
+              algo_id != 67) {
+            continue;
+          }
         }
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         void* ws_ptr = results[i].workspaceSize > 0 ? reinterpret_cast<void*>(ws_base) : nullptr;
-        if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
-                           entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
-                           results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
-          continue;
+        // Ramp GPU clocks to boost once before timing any candidate, then run
+        // 1 warmup + 6 timed launches per candidate for deterministic TMA selection.
+        const int warm_reps = gpu_warmed ? 1 : 8;
+        bool warm_ok = true;
+        for (int w = 0; w < warm_reps; ++w) {
+          if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
+                             entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
+                             results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+            warm_ok = false;
+            break;
+          }
         }
+        if (!warm_ok) continue;
+        gpu_warmed = true;
         if (cudaEventRecord(e0, stream) != cudaSuccess) continue;
-        if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
-                           entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
-                           results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
-          continue;
+        bool ok = true;
+        for (int rep = 0; rep < 6; ++rep) {
+          if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
+                             entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
+                             results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+            ok = false;
+            break;
+          }
         }
+        if (!ok) continue;
         if (cudaEventRecord(e1, stream) != cudaSuccess || cudaEventSynchronize(e1) != cudaSuccess) {
           continue;
         }
@@ -836,6 +868,7 @@ struct LtCachedF16 {
   int k = 0;
   bool with_bias = false;
   bool gelu_f16_out = false;
+  bool f16_out = false;
   std::size_t max_ws = 0;
   cublasLtMatmulDesc_t op = nullptr;
   cublasLtMatrixLayout_t a = nullptr;
@@ -853,8 +886,10 @@ struct LtCachedF16 {
   }
 };
 
-void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, bool with_bias,
-                       bool gelu_f16_out, std::size_t max_ws, LtCachedF16& entry) {
+void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, cudaStream_t stream, int m, int n, int k,
+                       bool with_bias, bool gelu_f16_out, bool f16_out, const void* a_ptr,
+                       const void* b_ptr, const void* bias_ptr, void* d_ptr, std::uintptr_t ws_base,
+                       std::size_t max_ws, LtCachedF16& entry) {
   entry.device = device;
   entry.lt_h = lt_h;
   entry.m = m;
@@ -862,6 +897,7 @@ void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, b
   entry.k = k;
   entry.with_bias = with_bias;
   entry.gelu_f16_out = gelu_f16_out;
+  entry.f16_out = f16_out;
   entry.max_ws = max_ws;
   const cublasOperation_t transa = CUBLAS_OP_T;
   cublasStatus_t s = cublasLtMatmulDescCreate(&entry.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
@@ -872,7 +908,7 @@ void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, b
   if (s == CUBLAS_STATUS_SUCCESS && (with_bias || gelu_f16_out)) {
     const cublasLtEpilogue_t ep =
         gelu_f16_out ? CUBLASLT_EPILOGUE_GELU_BIAS : CUBLASLT_EPILOGUE_BIAS;
-    const cudaDataType_t bias_type = gelu_f16_out ? CUDA_R_16F : CUDA_R_32F;
+    const cudaDataType_t bias_type = (gelu_f16_out || f16_out) ? CUDA_R_16F : CUDA_R_32F;
     s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
     if (s == CUBLAS_STATUS_SUCCESS) {
       s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type,
@@ -888,7 +924,7 @@ void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, b
                                    static_cast<std::uint64_t>(n), k);
   }
   if (s == CUBLAS_STATUS_SUCCESS) {
-    s = cublasLtMatrixLayoutCreate(&entry.d, gelu_f16_out ? CUDA_R_16F : CUDA_R_32F,
+    s = cublasLtMatrixLayoutCreate(&entry.d, (gelu_f16_out || f16_out) ? CUDA_R_16F : CUDA_R_32F,
                                    static_cast<std::uint64_t>(m), static_cast<std::uint64_t>(n), m);
   }
   if (s != CUBLAS_STATUS_SUCCESS) return;
@@ -896,25 +932,116 @@ void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, b
   if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
   (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                              &max_ws, sizeof(max_ws));
-  std::array<cublasLtMatmulHeuristicResult_t, 8> results{};
+  std::array<cublasLtMatmulHeuristicResult_t, 16> results{};
   int found = 0;
   s = cublasLtMatmulAlgoGetHeuristic(lt_h, entry.op, entry.a, entry.b, entry.d, entry.d, pref,
                                      static_cast<int>(results.size()), results.data(), &found);
   (void)cublasLtMatmulPreferenceDestroy(pref);
   if (s != CUBLAS_STATUS_SUCCESS || found <= 0) return;
+
+  const auto count = std::min(static_cast<std::size_t>(found), results.size());
   std::size_t pick = results.size();
-  const auto count = static_cast<std::size_t>(found);
-  for (std::size_t i = 0; i < count && i < results.size(); ++i) {
-    if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) continue;
-    int algo_id = 0;
-    std::size_t sz = 0;
-    if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
-                                             sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
-        algo_id == 67) {
-      pick = i;
-      break;
+
+  // Outside CUDA graph capture, autotune Blackwell TMA (algo ID 67) candidates
+  // once per unique (m, n, k, with_bias, gelu_f16_out, max_ws) shape.
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusActive;
+  const bool bias_ok = !with_bias || (bias_ptr != nullptr &&
+                                      cublasLtMatmulDescSetAttribute(
+                                          entry.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr,
+                                          sizeof(bias_ptr)) == CUBLAS_STATUS_SUCCESS);
+  if (bias_ok && a_ptr != nullptr && b_ptr != nullptr && d_ptr != nullptr &&
+      cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+      capture == cudaStreamCaptureStatusNone) {
+    cudaEvent_t e0 = nullptr;
+    cudaEvent_t e1 = nullptr;
+    if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+      const float alpha = 1.0f;
+      const float beta = 0.0f;
+      float best_ms = 1e30f;
+      bool gpu_warmed = false;
+      bool has_tma = false;
+      for (std::size_t i = 0; i < count; ++i) {
+        if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) {
+          continue;
+        }
+        int algo_id = 0;
+        std::size_t sz = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID,
+                                                 &algo_id, sizeof(algo_id),
+                                                 &sz) == CUBLAS_STATUS_SUCCESS &&
+            algo_id == 67) {
+          has_tma = true;
+          break;
+        }
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) {
+          continue;
+        }
+        if (has_tma) {
+          int algo_id = 0;
+          std::size_t sz = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID,
+                                                   &algo_id, sizeof(algo_id),
+                                                   &sz) != CUBLAS_STATUS_SUCCESS ||
+              algo_id != 67) {
+            continue;
+          }
+        }
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        void* ws_ptr = results[i].workspaceSize > 0 ? reinterpret_cast<void*>(ws_base) : nullptr;
+        // Ramp GPU clocks to boost once before timing any candidate, then run
+        // 1 warmup + 6 timed launches per candidate for deterministic TMA selection.
+        const int warm_reps = gpu_warmed ? 1 : 8;
+        bool warm_ok = true;
+        for (int w = 0; w < warm_reps; ++w) {
+          if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
+                             entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
+                             results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+            warm_ok = false;
+            break;
+          }
+        }
+        if (!warm_ok) continue;
+        gpu_warmed = true;
+        if (cudaEventRecord(e0, stream) != cudaSuccess) continue;
+        bool ok = true;
+        for (int rep = 0; rep < 6; ++rep) {
+          if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
+                             entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
+                             results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) continue;
+        if (cudaEventRecord(e1, stream) != cudaSuccess || cudaEventSynchronize(e1) != cudaSuccess) {
+          continue;
+        }
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0.0f && ms < best_ms) {
+          best_ms = ms;
+          pick = i;
+        }
+      }
     }
-    if (pick == results.size()) pick = i;
+    if (e1 != nullptr) (void)cudaEventDestroy(e1);
+    if (e0 != nullptr) (void)cudaEventDestroy(e0);
+  }
+
+  if (pick == results.size()) {
+    for (std::size_t i = 0; i < count; ++i) {
+      if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) continue;
+      int algo_id = 0;
+      std::size_t sz = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
+                                               sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
+          algo_id == 67) {
+        pick = i;
+        break;
+      }
+      if (pick == results.size()) pick = i;
+    }
   }
   if (pick == results.size()) return;
   entry.algo = results[pick].algo;
@@ -924,7 +1051,8 @@ void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, b
 
 bool LaunchHeuristicF16(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
                         std::size_t ws_bytes, int m, int n, int k, const void* weights,
-                        const void* x, const void* bias_ptr, void* out, bool gelu_f16_out) {
+                        const void* x, const void* bias_ptr, void* out, bool gelu_f16_out,
+                        bool f16_out) {
   const auto& device = ggml_cuda_info().devices[context.device];
   if (device.cc != 1210 || n < 64) return false;
   if (gelu_f16_out && bias_ptr == nullptr) return false;
@@ -943,7 +1071,7 @@ bool LaunchHeuristicF16(ggml_backend_cuda_context& context, std::uintptr_t ws_ba
   for (const auto& item : cache) {
     if (item->device == context.device && item->lt_h == lt_h && item->m == m && item->n == n &&
         item->k == k && item->with_bias == with_bias && item->gelu_f16_out == gelu_f16_out &&
-        item->max_ws == ws_bytes) {
+        item->f16_out == f16_out && item->max_ws == ws_bytes) {
       entry = item.get();
       break;
     }
@@ -951,7 +1079,8 @@ bool LaunchHeuristicF16(ggml_backend_cuda_context& context, std::uintptr_t ws_ba
   if (entry == nullptr) {
     if (cache.size() >= 256) cache.clear();
     auto created = std::make_unique<LtCachedF16>();
-    BuildF16Heuristic(context.device, lt_h, m, n, k, with_bias, gelu_f16_out, ws_bytes, *created);
+    BuildF16Heuristic(context.device, lt_h, context.stream(), m, n, k, with_bias, gelu_f16_out,
+                      f16_out, weights, x, bias_ptr, out, ws_base, ws_bytes, *created);
     cache.push_back(std::move(created));
     entry = cache.back().get();
   }
@@ -977,7 +1106,15 @@ bool internal::TryHeuristicF16Gemm(ggml_backend_cuda_context& context, std::uint
                                    std::size_t ws_bytes, int m, int n, int k, const void* weights,
                                    const void* x, const void* bias_f32, void* out) {
   return LaunchHeuristicF16(context, ws_base, ws_bytes, m, n, k, weights, x, bias_f32, out,
-                            /*gelu_f16_out=*/false);
+                            /*gelu_f16_out=*/false, /*f16_out=*/false);
+}
+
+bool internal::TryHeuristicF16GemmOutF16(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                                         std::size_t ws_bytes, int m, int n, int k,
+                                         const void* weights, const void* x, const void* bias_f16,
+                                         void* out_f16) {
+  return LaunchHeuristicF16(context, ws_base, ws_bytes, m, n, k, weights, x, bias_f16, out_f16,
+                            /*gelu_f16_out=*/false, /*f16_out=*/true);
 }
 
 bool internal::TryHeuristicF16GeluGemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
@@ -985,7 +1122,7 @@ bool internal::TryHeuristicF16GeluGemm(ggml_backend_cuda_context& context, std::
                                        const void* weights, const void* x, const void* bias_f16,
                                        void* out_f16) {
   return LaunchHeuristicF16(context, ws_base, ws_bytes, m, n, k, weights, x, bias_f16, out_f16,
-                            /*gelu_f16_out=*/true);
+                            /*gelu_f16_out=*/true, /*f16_out=*/true);
 }
 
 std::vector<internal::PinnedBf16Shape> internal::PinnedBf16GemmShapes() {

@@ -36,6 +36,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
@@ -902,12 +903,253 @@ std::expected<void, KernelFailure> MulMatVecQRows(LaunchContext& launch, ggml_te
   });
 }
 
+namespace {
+
+template <int kRows, int kBlockSize>
+__global__ void F16Vec128OneRowKernel(const half* __restrict__ weights,
+                                      const float* __restrict__ input,
+                                      const float* __restrict__ bias, float* __restrict__ dst,
+                                      int k, int n) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ncols8 = k >> 3;
+  const int stride_y4 = k >> 2;
+  const auto* x8 = reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row) * k);
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum[kRows];
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) sum[j] = 0.0F;
+  for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
+    const uint4 ux = x8[col8];
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&ux.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&ux.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&ux.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&ux.w));
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const float4 ya = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2];
+      const float4 yb = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1];
+      sum[j] = fmaf(f0.x, ya.x, sum[j]);
+      sum[j] = fmaf(f0.y, ya.y, sum[j]);
+      sum[j] = fmaf(f1.x, ya.z, sum[j]);
+      sum[j] = fmaf(f1.y, ya.w, sum[j]);
+      sum[j] = fmaf(f2.x, yb.x, sum[j]);
+      sum[j] = fmaf(f2.y, yb.y, sum[j]);
+      sum[j] = fmaf(f3.x, yb.z, sum[j]);
+      sum[j] = fmaf(f3.y, yb.w, sum[j]);
+    }
+  }
+  __shared__ float smem[kRows][kBlockSize / 32];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    float v = sum[j];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffU, v, off);
+    if (lane == 0) smem[j][warp] = v;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const float b_val = bias != nullptr ? bias[row] : 0.0F;
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      float v = (lane < kBlockSize / 32) ? smem[j][lane] : 0.0F;
+#pragma unroll
+      for (int off = kBlockSize / 64; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffU, v, off);
+      }
+      if (lane == 0) dst[static_cast<std::int64_t>(j) * n + row] = v + b_val;
+    }
+  }
+}
+
+template <int kRows, int kBlockSize>
+__global__ void F16Vec128TwoRowKernel(const half* __restrict__ weights,
+                                      const float* __restrict__ input,
+                                      const float* __restrict__ bias, float* __restrict__ dst,
+                                      int k, int n) {
+  const int row0 = static_cast<int>(blockIdx.x) * 2;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ncols8 = k >> 3;
+  const int stride_y4 = k >> 2;
+  const auto* x8_0 = reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row0) * k);
+  const auto* x8_1 =
+      reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row0 + 1) * k);
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum0[kRows];
+  float sum1[kRows];
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    sum0[j] = 0.0F;
+    sum1[j] = 0.0F;
+  }
+  for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
+    const uint4 u0 = x8_0[col8];
+    const uint4 u1 = x8_1[col8];
+    const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&u0.x));
+    const float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&u0.y));
+    const float2 a2 = __half22float2(*reinterpret_cast<const half2*>(&u0.z));
+    const float2 a3 = __half22float2(*reinterpret_cast<const half2*>(&u0.w));
+    const float2 b0 = __half22float2(*reinterpret_cast<const half2*>(&u1.x));
+    const float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&u1.y));
+    const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(&u1.z));
+    const float2 b3 = __half22float2(*reinterpret_cast<const half2*>(&u1.w));
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const float4 ya = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2];
+      const float4 yb = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1];
+      sum0[j] = fmaf(a0.x, ya.x, sum0[j]);
+      sum1[j] = fmaf(b0.x, ya.x, sum1[j]);
+      sum0[j] = fmaf(a0.y, ya.y, sum0[j]);
+      sum1[j] = fmaf(b0.y, ya.y, sum1[j]);
+      sum0[j] = fmaf(a1.x, ya.z, sum0[j]);
+      sum1[j] = fmaf(b1.x, ya.z, sum1[j]);
+      sum0[j] = fmaf(a1.y, ya.w, sum0[j]);
+      sum1[j] = fmaf(b1.y, ya.w, sum1[j]);
+      sum0[j] = fmaf(a2.x, yb.x, sum0[j]);
+      sum1[j] = fmaf(b2.x, yb.x, sum1[j]);
+      sum0[j] = fmaf(a2.y, yb.y, sum0[j]);
+      sum1[j] = fmaf(b2.y, yb.y, sum1[j]);
+      sum0[j] = fmaf(a3.x, yb.z, sum0[j]);
+      sum1[j] = fmaf(b3.x, yb.z, sum1[j]);
+      sum0[j] = fmaf(a3.y, yb.w, sum0[j]);
+      sum1[j] = fmaf(b3.y, yb.w, sum1[j]);
+    }
+  }
+  __shared__ float smem0[kRows][kBlockSize / 32];
+  __shared__ float smem1[kRows][kBlockSize / 32];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    float v0 = sum0[j];
+    float v1 = sum1[j];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      v0 += __shfl_xor_sync(0xffffffffU, v0, off);
+      v1 += __shfl_xor_sync(0xffffffffU, v1, off);
+    }
+    if (lane == 0) {
+      smem0[j][warp] = v0;
+      smem1[j][warp] = v1;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const float bv0 = bias != nullptr ? bias[row0] : 0.0F;
+    const float bv1 = bias != nullptr ? bias[row0 + 1] : 0.0F;
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      float v0 = (lane < kBlockSize / 32) ? smem0[j][lane] : 0.0F;
+      float v1 = (lane < kBlockSize / 32) ? smem1[j][lane] : 0.0F;
+#pragma unroll
+      for (int off = kBlockSize / 64; off > 0; off >>= 1) {
+        v0 += __shfl_xor_sync(0xffffffffU, v0, off);
+        v1 += __shfl_xor_sync(0xffffffffU, v1, off);
+      }
+      if (lane == 0) {
+        dst[static_cast<std::int64_t>(j) * n + row0] = v0 + bv0;
+        dst[static_cast<std::int64_t>(j) * n + row0 + 1] = v1 + bv1;
+      }
+    }
+  }
+}
+
+template <int kRows>
+void LaunchF16Vec128(const half* weights, const float* input, const float* bias, float* dst, int k,
+                     int n, cudaStream_t stream) {
+  if ((n & 1) == 0 && n <= 16384) {
+    if (k <= 2048) {
+      F16Vec128TwoRowKernel<kRows, 128>
+          <<<static_cast<unsigned int>(n / 2), 128, 0, stream>>>(weights, input, bias, dst, k, n);
+    } else {
+      F16Vec128TwoRowKernel<kRows, 256>
+          <<<static_cast<unsigned int>(n / 2), 256, 0, stream>>>(weights, input, bias, dst, k, n);
+    }
+  } else {
+    if (k <= 2048) {
+      F16Vec128OneRowKernel<kRows, 128>
+          <<<static_cast<unsigned int>(n), 128, 0, stream>>>(weights, input, bias, dst, k, n);
+    } else {
+      F16Vec128OneRowKernel<kRows, 256>
+          <<<static_cast<unsigned int>(n), 256, 0, stream>>>(weights, input, bias, dst, k, n);
+    }
+  }
+}
+
+void DispatchF16Vec128(const half* weights, const float* input, const float* bias, float* dst,
+                       int k, int n, int rows, cudaStream_t stream) {
+  switch (rows) {
+    case 1:
+      LaunchF16Vec128<1>(weights, input, bias, dst, k, n, stream);
+      break;
+    case 2:
+      LaunchF16Vec128<2>(weights, input, bias, dst, k, n, stream);
+      break;
+    case 3:
+      LaunchF16Vec128<3>(weights, input, bias, dst, k, n, stream);
+      break;
+    case 4:
+      LaunchF16Vec128<4>(weights, input, bias, dst, k, n, stream);
+      break;
+    case 5:
+      LaunchF16Vec128<5>(weights, input, bias, dst, k, n, stream);
+      break;
+    case 6:
+      LaunchF16Vec128<6>(weights, input, bias, dst, k, n, stream);
+      break;
+    case 7:
+      LaunchF16Vec128<7>(weights, input, bias, dst, k, n, stream);
+      break;
+    case 8:
+      LaunchF16Vec128<8>(weights, input, bias, dst, k, n, stream);
+      break;
+    default:
+      break;
+  }
+}
+
+}  // namespace
+
 std::expected<void, KernelFailure> MulMatVecFRows(LaunchContext& launch, ggml_tensor* node) {
   static_assert(kRowsMaxColumns == kFloatVectorMaxColumns);
   if (auto checked = CheckMulMatVecFRows(node); !checked) return checked;
   (void)launch;
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* w = node->src[0];
+    const ggml_tensor* x = node->src[1];
+    if (w->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+        w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && (w->ne[0] % 8) == 0 &&
+        ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(node) &&
+        (reinterpret_cast<std::uintptr_t>(w->data) % 16) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(x->data) % 16) == 0) {
+      DispatchF16Vec128(static_cast<const half*>(w->data), static_cast<const float*>(x->data),
+                        nullptr, static_cast<float*>(node->data), static_cast<int>(w->ne[0]),
+                        static_cast<int>(w->ne[1]), static_cast<int>(x->ne[1]), context.stream());
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
     ggml_cuda_mul_mat_vec_f(context, node->src[0], node->src[1], nullptr, node);
+  });
+}
+
+std::expected<void, KernelFailure> RunMulMatF16VecBias(LaunchContext& launch, ggml_tensor* mm,
+                                                       ggml_tensor* add) {
+  if (auto checked = CheckMulMatF16VecBias(mm, add); !checked) return checked;
+  const auto unwrap = [](const ggml_tensor* p) {
+    while (p != nullptr && p->op == GGML_OP_RESHAPE && p->view_src != nullptr) p = p->view_src;
+    return p;
+  };
+  const ggml_tensor* bias = unwrap(add->src[0]) == mm ? add->src[1] : add->src[0];
+  return launch.Run(base::Bytes(0), [mm, add, bias](ggml_backend_cuda_context& context) {
+    const ggml_tensor* w = mm->src[0];
+    const ggml_tensor* x = mm->src[1];
+    DispatchF16Vec128(static_cast<const half*>(w->data), static_cast<const float*>(x->data),
+                      static_cast<const float*>(bias->data), static_cast<float*>(add->data),
+                      static_cast<int>(w->ne[0]), static_cast<int>(w->ne[1]),
+                      static_cast<int>(x->ne[1]), context.stream());
+    CUDA_CHECK(cudaGetLastError());
   });
 }
 

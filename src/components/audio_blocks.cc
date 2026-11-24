@@ -120,7 +120,7 @@ std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialS
   const auto style = in.params.Name("style");
   if (style == "whisper" || style == "slaney_magnitude") {
     if (auxiliary || !SpatialElements(shape) || shape.channels != U(in, "bins") ||
-        shape.height != 1 || shape.images != 1 || shape.width == 0 ||
+        shape.height != 1 || shape.images == 0 || shape.width == 0 ||
         shape.width > U(in, "max_frames"))
       return std::unexpected(
           "a sequence audio input is one window's log-mel features, F32 [frames, 1, bins], at most "
@@ -128,7 +128,7 @@ std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialS
     return shape;
   }
   if (auxiliary || !SpatialElements(shape) || shape.width != U(in, "bins") || shape.channels != 1 ||
-      shape.images != 1 || shape.height == 0 || shape.height > U(in, "max_frames"))
+      shape.images == 0 || shape.height == 0 || shape.height > U(in, "max_frames"))
     return std::unexpected(
         "an audio input is one window's log-mel features, F32 [bins, frames, 1], at most its "
         "window's frames");

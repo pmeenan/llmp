@@ -439,7 +439,7 @@ std::expected<SpatialShape, std::string> PositionShape(const Instance& in, Spati
       return std::unexpected("an indexed position table's geometry is not the value's");
     return shape;
   }
-  bool length_ok = (pixels == positions);
+  bool length_ok = (shape.width * shape.height == positions);
   if (ConstantFirst(in)) {
     length_ok = pixels > 0 && positions >= 1;
   } else if (SliceTable(in)) {
@@ -519,8 +519,17 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
     const auto planes = b.Reshape(row0, ir::ShapeOf({1, 1, c, 1}));
     return SpatialValue{b.Add(b.Cont(f.input), planes), *shape};
   }
-  if (!TwoAxes(f.instance) && !SliceTable(f.instance))
-    return EmitSpatialStream<SpatialStreamLayout::kChannelRows>(f);
+  if (!TwoAxes(f.instance) && !SliceTable(f.instance)) {
+    if (f.shape.images == 1) return EmitSpatialStream<SpatialStreamLayout::kChannelRows>(f);
+    auto shape = PositionShape(f.instance, f.shape, std::nullopt);
+    if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
+      return std::unexpected("a position table's operands differ");
+    auto& b = f.builder;
+    const auto table = NormScale(b, f.weights[0]);
+    const auto planes = b.Reshape(b.Cont(b.Transpose(table)),
+                                  ir::ShapeOf({shape->width, shape->height, shape->channels, 1}));
+    return SpatialValue{b.Add(b.Cont(f.input), planes), *shape};
+  }
   if (!TwoAxes(f.instance) && SliceTable(f.instance)) {
     auto shape = PositionShape(f.instance, f.shape, std::nullopt);
     if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
@@ -640,7 +649,10 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
         io.output[p + (pixels * ch)] = io.input[p + (pixels * ch)] + table[ch];
     return {};
   }
-  if (!TwoAxes(io.instance) && !SliceTable(io.instance)) return RunSpatialStreamReference<>(io);
+  if (!TwoAxes(io.instance) && !SliceTable(io.instance)) {
+    if (io.shape.images > 1) return RunPerImageReference(io, PositionSpatialReference);
+    return RunSpatialStreamReference<>(io);
+  }
   if (!TwoAxes(io.instance) && SliceTable(io.instance)) {
     auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
     const auto table = table_of();

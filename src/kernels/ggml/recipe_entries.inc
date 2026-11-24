@@ -241,6 +241,14 @@ LLMP_GGML_RECIPE(kLayerNormAffineName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                    return RunLayerNormAffine(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE(kAddLayerNormAffineName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "AddLayerNormAffineVec4Kernel: residual ggml.add + ggml.norm + ggml.mul + "
+                 "ggml.add in one pass (keeps residual add live); paired by lowering",
+                 4, ([](ConstNodes n) { return CheckAddLayerNormAffine(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddLayerNormAffine(launch, n[0], n[1], n[2], n[3]);
+                 }))
+
 LLMP_GGML_RECIPE(kAddBiasGeluErfName, llmp::ir::Primitive(llmp::ir::Op::kUnary),
                  "AddBiasGeluErfVec4Kernel: ggml.add(1D bias) + ggml.gelu_erf in one pass; "
                  "paired by lowering",
@@ -251,11 +259,44 @@ LLMP_GGML_RECIPE(kAddBiasGeluErfName, llmp::ir::Primitive(llmp::ir::Op::kUnary),
 
 LLMP_GGML_RECIPE(kMulMatCublasBiasName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                  "MulMatCublasBias: F16-weight cuBLASLt GEMM with fused F32 bias epilogue "
-                 "(or cublasGemmEx + float4 bias fallback); paired by lowering",
-                 2, ([](ConstNodes n) { return CheckMulMatCublasBias(n[0], n[1]); }),
+                 "(optionally fusing a preceding 4D dim0-contiguous F32 cont -> F16 input copy); "
+                 "paired by lowering",
+                 0,
+                 ([](ConstNodes n) {
+                   if (n.size() != 2 && n.size() != 3)
+                     return CheckMulMatCublasBias(nullptr, nullptr);
+                   return CheckMulMatCublasBias(n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                 }),
                  ([](LaunchContext& launch, Nodes n) {
-                   return RunMulMatCublasBias(launch, n[0], n[1]);
+                   return RunMulMatCublasBias(launch, n[0], n[1], n.size() == 3 ? n[2] : nullptr);
                  }))
+
+LLMP_GGML_RECIPE(
+    kQkvCublasF16Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+    "QkvCublasF16: shared-input F32->F16 conversion (or fused Add+LayerNormAffine->F16) once "
+    "for Q(+bias), K, V(+bias) F16-weight cuBLASLt GEMMs, optionally writing F16 K/V directly; "
+    "paired by lowering",
+    0,
+    ([](ConstNodes n) {
+      if (n.size() != 5 && n.size() != 7 && n.size() != 9 && n.size() != 11)
+        return CheckQkvCublasF16(nullptr, nullptr, nullptr, nullptr, nullptr);
+      const bool has_kv = n.size() == 7 || n.size() == 11;
+      const bool has_ln = n.size() == 9 || n.size() == 11;
+      const std::size_t ln_off = has_kv ? 7 : 5;
+      return CheckQkvCublasF16(
+          n[0], n[1], n[2], n[3], n[4], has_kv ? n[5] : nullptr, has_kv ? n[6] : nullptr,
+          has_ln ? n[ln_off] : nullptr, has_ln ? n[ln_off + 1] : nullptr,
+          has_ln ? n[ln_off + 2] : nullptr, has_ln ? n[ln_off + 3] : nullptr);
+    }),
+    ([](LaunchContext& launch, Nodes n) {
+      const bool has_kv = n.size() == 7 || n.size() == 11;
+      const bool has_ln = n.size() == 9 || n.size() == 11;
+      const std::size_t ln_off = has_kv ? 7 : 5;
+      return RunQkvCublasF16(
+          launch, n[0], n[1], n[2], n[3], n[4], has_kv ? n[5] : nullptr, has_kv ? n[6] : nullptr,
+          has_ln ? n[ln_off] : nullptr, has_ln ? n[ln_off + 1] : nullptr,
+          has_ln ? n[ln_off + 2] : nullptr, has_ln ? n[ln_off + 3] : nullptr);
+    }))
 
 LLMP_GGML_RECIPE(kAddVec4Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                  "AddVec4Kernel: vectorized float4 elementwise add for packed F32 tensors; "
@@ -288,13 +329,33 @@ LLMP_GGML_RECIPE(kTransposeAddTransposeName, llmp::ir::Primitive(llmp::ir::Op::k
                    return RunTransposeAddTranspose(launch, n[0], n[1], n[2]);
                  }))
 
-LLMP_GGML_RECIPE(kMlpGeluF16Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
-                 "MlpGeluF16: fused F16 fc1+bias+GELU (CUBLASLT_EPILOGUE_GELU_BIAS -> F16) + "
-                 "F16 fc2+bias (CUBLASLT_EPILOGUE_BIAS -> F32); paired by lowering",
-                 5,
-                 ([](ConstNodes n) { return CheckMlpGeluF16(n[0], n[1], n[2], n[3], n[4]); }),
+LLMP_GGML_RECIPE(
+    kMlpGeluF16Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+    "MlpGeluF16: optional fused Add+LayerNormAffine->F16 + F16 fc1+bias+GELU "
+    "(CUBLASLT_EPILOGUE_GELU_BIAS -> F16) + F16 fc2+bias (CUBLASLT_EPILOGUE_BIAS -> F32); "
+    "paired by lowering",
+    0,
+    ([](ConstNodes n) {
+      if (n.size() != 5 && n.size() != 9)
+        return CheckMlpGeluF16(nullptr, nullptr, nullptr, nullptr, nullptr);
+      const bool has_ln = n.size() == 9;
+      return CheckMlpGeluF16(n[0], n[1], n[2], n[3], n[4], has_ln ? n[5] : nullptr,
+                             has_ln ? n[6] : nullptr, has_ln ? n[7] : nullptr,
+                             has_ln ? n[8] : nullptr);
+    }),
+    ([](LaunchContext& launch, Nodes n) {
+      const bool has_ln = n.size() == 9;
+      return RunMlpGeluF16(launch, n[0], n[1], n[2], n[3], n[4], has_ln ? n[5] : nullptr,
+                           has_ln ? n[6] : nullptr, has_ln ? n[7] : nullptr,
+                           has_ln ? n[8] : nullptr);
+    }))
+
+LLMP_GGML_RECIPE(kMulMatF16VecBiasName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "MulMatF16VecBias: 128-bit vectorized F16-weight GEMV (1..8 rows) with fused "
+                 "1D F32 bias add; paired by lowering",
+                 2, ([](ConstNodes n) { return CheckMulMatF16VecBias(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) {
-                   return RunMlpGeluF16(launch, n[0], n[1], n[2], n[3], n[4]);
+                   return RunMulMatF16VecBias(launch, n[0], n[1]);
                  }))
 
 LLMP_GGML_RECIPE(kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
@@ -898,6 +959,11 @@ LLMP_GGML_RECIPE(kAttentionF32D64, llmp::ir::Primitive(llmp::ir::Op::kAttention)
                  "exact F32 online-softmax flash attention at D64, optional F32 mask, MHA/GQA",
                  1, ([](ConstNodes n) { return CheckAttentionF32D64(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return AttentionF32D64(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kAttentionF16KvD64, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "split-K 128-bit vectorized F16-KV D=64 single-query decode attention", 1,
+                 ([](ConstNodes n) { return CheckAttentionF16KvD64(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return AttentionF16KvD64(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "FlashAttention-2's forward (vLLM's build) at D64/96/128/256, any GQA, F32 Q "

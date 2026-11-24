@@ -284,7 +284,12 @@ constexpr std::string_view kFlux2Digest =
 constexpr std::string_view kWhisperReport = "docs/experiments/m35-wh/README.md";
 constexpr std::string_view kWhisperDigest =
     "84f1a4b829f340e479ae13ab9e761241e75c7223671159310f1d4131dfc0237c";
+constexpr std::string_view kWhisperC2Report =
+    "docs/experiments/m35-perf-audit/track2-whisper-c2.md";
+constexpr std::string_view kWhisperC2Digest =
+    "ec168b8c708713bf43dfda7eca3715b46eb80ef2a6e731c3caa191ab6806900e";
 constexpr std::array kSpeechAttentionScope{Scope{"attention.spatial"}};
+constexpr std::array kSpeechCrossAttentionScope{Scope{"attention.cross"}};
 constexpr std::array kSpeechActivationScope{Scope{"activation.elementwise"}};
 // Device facts are explicit in every record. Nothing derives evidence from
 // an architecture number or treats a missing device as the historical Spark.
@@ -694,6 +699,18 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kF32,
                                .scope = kSpeechAttentionScope,
+                               .pipeline = NumericalPipeline::kSpeech,
+                               .attention_head_dim = 64},
+    ComponentNumericalEvidence{.change = NumericalChange::kF16AttentionOperands,
+                               .semantic = "attention.f16_operands",
+                               .report = kWhisperC2Report,
+                               .digest = kWhisperC2Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kSpeechCrossAttentionScope,
                                .pipeline = NumericalPipeline::kSpeech,
                                .attention_head_dim = 64},
     ComponentNumericalEvidence{.change = NumericalChange::kGeluTanhApprox,

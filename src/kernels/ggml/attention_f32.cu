@@ -1750,7 +1750,309 @@ __global__ void FlashDecodeF32D64TransposedKernel(const float* __restrict__ q_al
     out_ptr[lane + 32] = out1 * inv_l;
   }
 }
+
+constexpr int kD64DecodeSplits = 4;
+constexpr int kD64PartialStride = kD64 + 2;  // [m, l, o[0..63]]
+
+// Split-K coalesced single-query decode attention for D=64 when K and V are
+// transposed: grid(heads, kD64DecodeSplits) keeps all SMs busy even when
+// heads < SM count (e.g. 20 heads * 4 splits = 80 blocks on 48 SMs).
+__global__ void FlashDecodeF32D64TransposedSplitKernel(
+    const float* __restrict__ q_all, const char* __restrict__ k_all, const char* __restrict__ v_all,
+    const char* __restrict__ mask_all, float* __restrict__ partials, int nk, int heads,
+    int kv_heads, float scale, std::size_t k_nb0, std::size_t k_nb2, std::size_t v_nb0,
+    std::size_t v_nb2, std::size_t m_nb0) {
+  constexpr int kWarps = 8;
+  __shared__ float s_q[kD64];
+  __shared__ float s_m[kWarps];
+  __shared__ float s_l[kWarps];
+  __shared__ float s_o[kWarps][kD64];
+
+  const int head = static_cast<int>(blockIdx.x);
+  const int split = static_cast<int>(blockIdx.y);
+  const int kv_head = head / (heads / kv_heads);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  if (tid < kD64) {
+    s_q[tid] = q_all[static_cast<std::size_t>(head) * kD64 + tid] * scale;
+  }
+  __syncthreads();
+
+  const int chunk = (((nk + kD64DecodeSplits - 1) / kD64DecodeSplits) + 31) & ~31;
+  const int kv_start = split * chunk;
+  const int kv_end = min(nk, kv_start + chunk);
+
+  const char* k_head = k_all + static_cast<std::size_t>(kv_head) * k_nb2;
+  const char* v_head = v_all + static_cast<std::size_t>(kv_head) * v_nb2;
+
+  float m_w = -INFINITY;
+  float l_w = 0.0f;
+  float o_acc[2] = {0.0f, 0.0f};
+
+  for (int kv_base = kv_start + warp * 32; kv_base < kv_end; kv_base += kWarps * 32) {
+    const int kv = kv_base + lane;
+    const bool valid = kv < kv_end;
+    float dot = 0.0f;
+    if (valid) {
+#pragma unroll 4
+      for (int d = 0; d < kD64; ++d) {
+        const float* kp =
+            reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(d) * k_nb0);
+        dot = fmaf(s_q[d], kp[kv], dot);
+      }
+      if (mask_all) {
+        dot += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(kv) * m_nb0);
+      }
+    } else {
+      dot = -INFINITY;
+    }
+
+    float tile_max = dot;
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 16));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 8));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 4));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 2));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 1));
+
+    const float m_new = fmaxf(m_w, tile_max);
+    const float alpha = (m_w == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_w - m_new);
+    const float p = (valid && m_new != -INFINITY) ? expf(dot - m_new) : 0.0f;
+
+    float tile_sum = p;
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 16);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 8);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 4);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 2);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 1);
+
+    l_w = l_w * alpha + tile_sum;
+    o_acc[0] *= alpha;
+    o_acc[1] *= alpha;
+    m_w = m_new;
+
+#pragma unroll 4
+    for (int d = 0; d < kD64; d += 4) {
+      float pv0 = 0.0f, pv1 = 0.0f, pv2 = 0.0f, pv3 = 0.0f;
+      if (valid) {
+        pv0 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 0) * v_nb0)[kv];
+        pv1 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 1) * v_nb0)[kv];
+        pv2 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 2) * v_nb0)[kv];
+        pv3 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 3) * v_nb0)[kv];
+      }
+#pragma unroll
+      for (int off = 16; off >= 1; off >>= 1) {
+        pv0 += __shfl_xor_sync(0xffffffffU, pv0, off);
+        pv1 += __shfl_xor_sync(0xffffffffU, pv1, off);
+        pv2 += __shfl_xor_sync(0xffffffffU, pv2, off);
+        pv3 += __shfl_xor_sync(0xffffffffU, pv3, off);
+      }
+      const int base_lane = d & 31;
+      const int hi = d >> 5;
+      if (lane == base_lane + 0) o_acc[hi] += pv0;
+      if (lane == base_lane + 1) o_acc[hi] += pv1;
+      if (lane == base_lane + 2) o_acc[hi] += pv2;
+      if (lane == base_lane + 3) o_acc[hi] += pv3;
+    }
+  }
+
+  if (lane == 0) {
+    s_m[warp] = m_w;
+    s_l[warp] = l_w;
+  }
+  s_o[warp][lane] = o_acc[0];
+  s_o[warp][lane + 32] = o_acc[1];
+  __syncthreads();
+
+  if (warp == 0) {
+    float m_tot = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) m_tot = fmaxf(m_tot, s_m[w]);
+    float l_tot = 0.0f;
+    float out0 = 0.0f;
+    float out1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      const float scale_w =
+          (s_m[w] == -INFINITY || m_tot == -INFINITY) ? 0.0f : expf(s_m[w] - m_tot);
+      l_tot += s_l[w] * scale_w;
+      out0 = fmaf(s_o[w][lane], scale_w, out0);
+      out1 = fmaf(s_o[w][lane + 32], scale_w, out1);
+    }
+    float* p_out =
+        partials + static_cast<std::size_t>(head * kD64DecodeSplits + split) * kD64PartialStride;
+    if (lane == 0) {
+      p_out[0] = m_tot;
+      p_out[1] = l_tot;
+    }
+    p_out[2 + lane] = out0;
+    p_out[2 + lane + 32] = out1;
+  }
+}
+
+__global__ void FlashDecodeF32D64CombineKernel(const float* __restrict__ partials,
+                                               float* __restrict__ dst_all) {
+  const int head = static_cast<int>(blockIdx.x);
+  const int d = static_cast<int>(threadIdx.x);
+  const float* base =
+      partials + static_cast<std::size_t>(head * kD64DecodeSplits) * kD64PartialStride;
+  float m_tot = -INFINITY;
+#pragma unroll
+  for (int s = 0; s < kD64DecodeSplits; ++s) {
+    m_tot = fmaxf(m_tot, base[s * kD64PartialStride + 0]);
+  }
+  float l_tot = 0.0f;
+  float out = 0.0f;
+#pragma unroll
+  for (int s = 0; s < kD64DecodeSplits; ++s) {
+    const float ms = base[s * kD64PartialStride + 0];
+    const float ls = base[s * kD64PartialStride + 1];
+    const float scale_s = (ms == -INFINITY || m_tot == -INFINITY) ? 0.0f : expf(ms - m_tot);
+    l_tot += ls * scale_s;
+    out = fmaf(base[s * kD64PartialStride + 2 + d], scale_s, out);
+  }
+  const float inv_l = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
+  dst_all[static_cast<std::size_t>(head) * kD64 + d] = out * inv_l;
+}
+
+// 128-bit vectorized split-K single-query decode attention for D=64 with packed
+// F16 K and V ([64, nk, kv_heads]): 32 groups of 8 threads per block (256
+// threads), each thread holding 8 elements of Q and O in registers, loading K
+// and V as 128-bit uint4 (8 halfs), 3-step butterfly dot-product, zero shuffles
+// for V.
+__global__ void FlashDecodeF16KvD64SplitKernel(const float* __restrict__ q_all,
+                                               const half* __restrict__ k_all,
+                                               const half* __restrict__ v_all,
+                                               float* __restrict__ partials, int nk, int heads,
+                                               int kv_heads, float scale) {
+  constexpr int kGroups = 32;  // 256 threads / 8 threads per key
+  __shared__ float s_m[kGroups];
+  __shared__ float s_l[kGroups];
+  __shared__ float s_o[kGroups][kD64];
+
+  const int head = static_cast<int>(blockIdx.x);
+  const int split = static_cast<int>(blockIdx.y);
+  const int kv_head = head / (heads / kv_heads);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int group = tid >> 3;  // 0..31
+  const int t8 = tid & 7;      // 0..7 (each holds 8 dims)
+  const int d8 = t8 * 8;
+  const unsigned group_mask = 0xffU << (tid & 24);
+
+  const float* q_ptr = q_all + static_cast<std::size_t>(head) * kD64 + d8;
+  const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
+  const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4);
+  const float qr[8] = {q0.x * scale, q0.y * scale, q0.z * scale, q0.w * scale,
+                       q1.x * scale, q1.y * scale, q1.z * scale, q1.w * scale};
+
+  const int chunk = (nk + kD64DecodeSplits - 1) / kD64DecodeSplits;
+  const int kv_start = split * chunk;
+  const int kv_end = min(nk, kv_start + chunk);
+
+  const auto* k_head =
+      reinterpret_cast<const uint4*>(k_all + static_cast<std::size_t>(kv_head) * nk * kD64);
+  const auto* v_head =
+      reinterpret_cast<const uint4*>(v_all + static_cast<std::size_t>(kv_head) * nk * kD64);
+
+  float m_g = -INFINITY;
+  float l_g = 0.0f;
+  float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int kv = kv_start + group; kv < kv_end; kv += kGroups) {
+    const uint4 uk = k_head[static_cast<std::size_t>(kv) * 8 + t8];
+    const float2 k0 = __half22float2(*reinterpret_cast<const half2*>(&uk.x));
+    const float2 k1 = __half22float2(*reinterpret_cast<const half2*>(&uk.y));
+    const float2 k2 = __half22float2(*reinterpret_cast<const half2*>(&uk.z));
+    const float2 k3 = __half22float2(*reinterpret_cast<const half2*>(&uk.w));
+    float dot = fmaf(qr[0], k0.x, 0.0f);
+    dot = fmaf(qr[1], k0.y, dot);
+    dot = fmaf(qr[2], k1.x, dot);
+    dot = fmaf(qr[3], k1.y, dot);
+    dot = fmaf(qr[4], k2.x, dot);
+    dot = fmaf(qr[5], k2.y, dot);
+    dot = fmaf(qr[6], k3.x, dot);
+    dot = fmaf(qr[7], k3.y, dot);
+    dot += __shfl_xor_sync(group_mask, dot, 4);
+    dot += __shfl_xor_sync(group_mask, dot, 2);
+    dot += __shfl_xor_sync(group_mask, dot, 1);
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    const float m_new = fmaxf(m_g, dot);
+    const float alpha = (m_g == -INFINITY) ? 0.0f : exp2f((m_g - m_new) * kLog2e);
+    const float p = exp2f((dot - m_new) * kLog2e);
+    l_g = l_g * alpha + p;
+    m_g = m_new;
+
+    const uint4 uv = v_head[static_cast<std::size_t>(kv) * 8 + t8];
+    const float2 v0 = __half22float2(*reinterpret_cast<const half2*>(&uv.x));
+    const float2 v1 = __half22float2(*reinterpret_cast<const half2*>(&uv.y));
+    const float2 v2 = __half22float2(*reinterpret_cast<const half2*>(&uv.z));
+    const float2 v3 = __half22float2(*reinterpret_cast<const half2*>(&uv.w));
+    o_reg[0] = fmaf(p, v0.x, o_reg[0] * alpha);
+    o_reg[1] = fmaf(p, v0.y, o_reg[1] * alpha);
+    o_reg[2] = fmaf(p, v1.x, o_reg[2] * alpha);
+    o_reg[3] = fmaf(p, v1.y, o_reg[3] * alpha);
+    o_reg[4] = fmaf(p, v2.x, o_reg[4] * alpha);
+    o_reg[5] = fmaf(p, v2.y, o_reg[5] * alpha);
+    o_reg[6] = fmaf(p, v3.x, o_reg[6] * alpha);
+    o_reg[7] = fmaf(p, v3.y, o_reg[7] * alpha);
+  }
+
+  if (t8 == 0) {
+    s_m[group] = m_g;
+    s_l[group] = l_g;
+  }
+  *reinterpret_cast<float4*>(&s_o[group][d8]) = float4{o_reg[0], o_reg[1], o_reg[2], o_reg[3]};
+  *reinterpret_cast<float4*>(&s_o[group][d8 + 4]) = float4{o_reg[4], o_reg[5], o_reg[6], o_reg[7]};
+  __syncthreads();
+
+  if (tid < kD64) {
+    float m_tot = -INFINITY;
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) m_tot = fmaxf(m_tot, s_m[g]);
+    float l_tot = 0.0f;
+    float out = 0.0f;
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+      const float mg = s_m[g];
+      const float scale_g = (mg == -INFINITY || m_tot == -INFINITY) ? 0.0f : expf(mg - m_tot);
+      l_tot += s_l[g] * scale_g;
+      out = fmaf(s_o[g][tid], scale_g, out);
+    }
+    float* p_out =
+        partials + static_cast<std::size_t>(head * kD64DecodeSplits + split) * kD64PartialStride;
+    if (tid == 0) {
+      p_out[0] = m_tot;
+      p_out[1] = l_tot;
+    }
+    p_out[2 + tid] = out;
+  }
+}
+
+std::uint64_t DecodeSplitScratchBytes(const ggml_tensor* node) {
+  const auto* q = node->src[0];
+  const auto* k = node->src[1];
+  const auto* v = node->src[2];
+  const bool kv_transposed = k->nb[1] == sizeof(float) && v->nb[1] == sizeof(float);
+  if (q->ne[1] == 1 && kv_transposed && k->ne[1] >= 512 && q->ne[2] <= 32) {
+    const std::uint64_t raw =
+        static_cast<std::uint64_t>(q->ne[2]) * kD64DecodeSplits * kD64PartialStride * sizeof(float);
+    return (raw + 255ULL) & ~255ULL;
+  }
+  return 0;
+}
 }  // namespace
+
+std::expected<std::uint64_t, KernelFailure> PlanAttentionF32D64(const LaunchContext& /*launch*/,
+                                                                const ggml_tensor* node) {
+  if (auto checked = CheckAttentionF32D64(node); !checked) return std::unexpected(checked.error());
+  return DecodeSplitScratchBytes(node);
+}
 
 std::expected<void, KernelFailure> AttentionF32D64(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckAttentionF32D64(node); !checked) return std::unexpected(checked.error());
@@ -1776,10 +2078,22 @@ std::expected<void, KernelFailure> AttentionF32D64(LaunchContext& launch, ggml_t
                       (reinterpret_cast<std::uintptr_t>(v->data) % 16) == 0;
   const bool kv_transposed = k->nb[1] == sizeof(float) && v->nb[1] == sizeof(float);
   const bool v_transposed = v->nb[1] == sizeof(float);
-  return launch.Run(base::Bytes(0), [&](ggml_backend_cuda_context& context) {
+  const std::uint64_t split_scratch = DecodeSplitScratchBytes(node);
+  const bool use_split = split_scratch > 0 && split_scratch <= launch.workspace().size.value();
+  const std::uint64_t run_scratch = use_split ? split_scratch : 0;
+  return launch.Run(base::Bytes(run_scratch), [&](ggml_backend_cuda_context& context) {
     cudaStream_t stream = context.stream();
     if (nq == 1) {
-      if (kv_transposed) {
+      if (use_split) {
+        ggml_cuda_pool_alloc<float> partials(
+            context.pool(), static_cast<std::size_t>(heads) * kD64DecodeSplits * kD64PartialStride);
+        const dim3 grid(static_cast<unsigned>(heads), kD64DecodeSplits);
+        FlashDecodeF32D64TransposedSplitKernel<<<grid, 256, 0, stream>>>(
+            q_ptr, k_ptr, v_ptr, m_ptr, partials.get(), nk, heads, kv_heads, scale, k->nb[0],
+            k->nb[2], v->nb[0], v->nb[2], m_nb0);
+        FlashDecodeF32D64CombineKernel<<<static_cast<unsigned>(heads), kD64, 0, stream>>>(
+            partials.get(), dst_ptr);
+      } else if (kv_transposed) {
         FlashDecodeF32D64TransposedKernel<<<static_cast<unsigned>(heads), 512, 0, stream>>>(
             q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nk, heads, kv_heads, scale, k->nb[0], k->nb[2],
             v->nb[0], v->nb[2], m_nb0);
@@ -1800,6 +2114,44 @@ std::expected<void, KernelFailure> AttentionF32D64(LaunchContext& launch, ggml_t
           q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, scale, k->nb[0], k->nb[1],
           k->nb[2], v->nb[0], v->nb[1], v->nb[2], m_nb0, m_nb1, k_vec4, v_vec4);
     }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanAttentionF16KvD64(const LaunchContext& /*launch*/,
+                                                                  const ggml_tensor* node) {
+  if (auto checked = CheckAttentionF16KvD64(node); !checked)
+    return std::unexpected(checked.error());
+  const std::uint64_t raw = static_cast<std::uint64_t>(node->src[0]->ne[2]) * kD64DecodeSplits *
+                            kD64PartialStride * sizeof(float);
+  return (raw + 255ULL) & ~255ULL;
+}
+
+std::expected<void, KernelFailure> AttentionF16KvD64(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckAttentionF16KvD64(node); !checked)
+    return std::unexpected(checked.error());
+  const auto* q = node->src[0];
+  const auto* k = node->src[1];
+  const auto* v = node->src[2];
+  const int nk = static_cast<int>(k->ne[1]);
+  const int heads = static_cast<int>(q->ne[2]);
+  const int kv_heads = static_cast<int>(k->ne[2]);
+  const float scale = detail::ParamF32(node, 0);
+  const std::uint64_t raw =
+      static_cast<std::uint64_t>(heads) * kD64DecodeSplits * kD64PartialStride * sizeof(float);
+  const std::uint64_t scratch = (raw + 255ULL) & ~255ULL;
+  if (scratch > launch.workspace().size.value())
+    return detail::Rejected("F16-KV D64 attention exceeds lent scratch");
+  return launch.Run(base::Bytes(scratch), [=](ggml_backend_cuda_context& context) {
+    cudaStream_t stream = context.stream();
+    ggml_cuda_pool_alloc<float> partials(
+        context.pool(), static_cast<std::size_t>(heads) * kD64DecodeSplits * kD64PartialStride);
+    const dim3 grid(static_cast<unsigned>(heads), kD64DecodeSplits);
+    FlashDecodeF16KvD64SplitKernel<<<grid, 256, 0, stream>>>(
+        static_cast<const float*>(q->data), static_cast<const half*>(k->data),
+        static_cast<const half*>(v->data), partials.get(), nk, heads, kv_heads, scale);
+    FlashDecodeF32D64CombineKernel<<<static_cast<unsigned>(heads), kD64, 0, stream>>>(
+        partials.get(), static_cast<float*>(node->data));
     CUDA_CHECK(cudaGetLastError());
   });
 }

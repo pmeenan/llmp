@@ -225,7 +225,7 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
   // Heaviest query tiles first: under a causal mask the last tiles read the most keys.
   const int m_block = gridDim.x - 1 - blockIdx.x;
   const int bidh = blockIdx.y;
-  const int n_blocks = p.cells / kBlockN;
+  const int n_blocks = (p.cells + kBlockN - 1) / kBlockN;
   // Grid z: the images, each its own queries, keys, values, mask plane,
   // classes and output at the images' strides.
   const auto image = static_cast<std::int64_t>(blockIdx.z);
@@ -384,9 +384,16 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
       }
     }
   };
+  const int tail_n = p.cells - n * kBlockN;
+  const bool partial_first = (!kMasked) && (tail_n < kBlockN);
   const auto copy_first_k = [&] {
-    FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
-        gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
+    if (partial_first) {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/true>(
+          gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV, tail_n);
+    } else {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+          gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
+    }
     stage_mask(n);
     cute::cp_async_fence();
   };
@@ -457,8 +464,13 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
     }
     FLASH_NAMESPACE::cp_async_wait<0>();
     __syncthreads();
-    FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
-        gmem_tiled_copy_QKV, tVgV(_, _, _, n), tVsV, tKVcKV, tKVpKV);
+    if (kEdge && partial_first && first) {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/true>(
+          gmem_tiled_copy_QKV, tVgV(_, _, _, n), tVsV, tKVcKV, tKVpKV, tail_n);
+    } else {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+          gmem_tiled_copy_QKV, tVgV(_, _, _, n), tVsV, tKVcKV, tKVpKV);
+    }
     cute::cp_async_fence();
     // The next visible tile and this one's class, read before the product so the
     // loads' latency hides behind it rather than stalling the next K copy.
@@ -498,6 +510,14 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
                                                           smem_thr_copy_Q, smem_thr_copy_K);
     if (has_softcap) {
       FLASH_NAMESPACE::apply_softcap(acc_s, softcap_inv);
+    }
+    if constexpr (kEdge && !kMasked) {
+      if (partial_first && first) {
+#pragma unroll
+        for (int i = 0; i < size(acc_s); ++i) {
+          if (get<1>(taccScS(i)) >= tail_n) acc_s(i) = -INFINITY;
+        }
+      }
     }
     if (band) {  // visible exactly where lo <= column - row <= hi (the mask's zeros)
       // FA2's local mask over the tile's own coordinates: as many key as query

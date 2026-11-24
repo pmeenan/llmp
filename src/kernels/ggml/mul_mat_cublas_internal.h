@@ -36,6 +36,11 @@ bool TryHeuristicBf16Gemm(ggml_backend_cuda_context& context, std::uintptr_t ws_
 bool TryHeuristicF16Gemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
                          std::size_t ws_bytes, int m, int n, int k, const void* weights,
                          const void* x, const void* bias_f32, void* out);
+// Packed F16 weights [k, m] times packed F16 activations [k, n] into packed
+// F16 [m, n] with optional F16 bias [m] via cuBLASLt heuristic (F32 compute).
+bool TryHeuristicF16GemmOutF16(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                               std::size_t ws_bytes, int m, int n, int k, const void* weights,
+                               const void* x, const void* bias_f16, void* out_f16);
 // Packed F16 weights [k, m] times packed F16 activations [k, n] + F16 bias [m]
 // -> GELU -> packed F16 [m, n] via cuBLASLt CUBLASLT_EPILOGUE_GELU_BIAS.
 bool TryHeuristicF16GeluGemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,

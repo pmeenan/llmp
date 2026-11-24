@@ -156,6 +156,24 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
        if (!cublas) return std::unexpected(cublas.error());
        return cublas->scratch;
      }},
+    {kQkvCublasF16Name,
+     [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       auto cublas = PlanMulMatCublas(launch, step.nodes.front());
+       if (!cublas) return std::unexpected(cublas.error());
+       if (step.nodes.size() == 7 || step.nodes.size() == 11) {
+         const ggml_tensor* q_mm = step.nodes[0];
+         const ggml_tensor* v_mm = step.nodes[3];
+         const std::uint64_t x_bytes =
+             (((static_cast<std::uint64_t>(ggml_nelements(q_mm->src[1])) * 2ULL) + 255ULL) /
+              256ULL) *
+             256ULL;
+         const std::uint64_t vb_bytes =
+             (((static_cast<std::uint64_t>(v_mm->src[0]->ne[1]) * 2ULL) + 255ULL) / 256ULL) *
+             256ULL;
+         return std::max(cublas->scratch, x_bytes + vb_bytes);
+       }
+       return cublas->scratch;
+     }},
     {kBiasGeluMulMatBiasName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto cublas = PlanMulMatCublas(launch, step.nodes[2]);
@@ -276,6 +294,8 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kFlashAttnVecQ8Name, &Attention<&PlanFlashAttnVecQuant>},
     {kFlashAttnVecQ4Name, &Attention<&PlanFlashAttnVecQuant>},
     {kAttentionF32, &First<&PlanAttentionF32>},
+    {kAttentionF32D64, &First<&PlanAttentionF32D64>},
+    {kAttentionF16KvD64, &First<&PlanAttentionF16KvD64>},
     {kFlashAttnMmaGqa2Name, &Attention<&PlanFlashAttnMmaGqa2>},
     {kFlashAttnFa2Name, &First<&PlanFlashAttnFa2>},
     {kBiasedAttnName, &First<&PlanBiasedAttn>},

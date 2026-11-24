@@ -339,6 +339,29 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
   // Keep original F32 inputs and masks in the shared math contract. A selected
   // implementation owns any transient operand conversion; absent one, the
   // primitive decomposition retains the ordinary products and softmax.
+  // When images > 1 with MHA and a broadcast (or absent) mask, fold images into
+  // the head axis [dim, pixels, heads * images, 1] only when FA2 prefill won't
+  // handle ne[3] = images natively (FA2 natively supports ne[3] > 1 via grid.z
+  // for dim in {64, 96, 128, 256} and pixels >= 128 without a partial masked tail).
+  const bool fa2_native_batch = pixels >= 128 &&
+                                (dim == 64 || dim == 96 || dim == 128 || dim == 256) &&
+                                (!f.auxiliary || (pixels % 128) == 0);
+  if (images > 1 && heads == kv && !fa2_native_batch &&
+      (!f.auxiliary || f.auxiliary->shape.images == 1)) {
+    const auto q_flat = f.builder.Reshape(q, ir::ShapeOf({dim, pixels, heads * images, 1}));
+    const auto k_flat = f.builder.Reshape(k, ir::ShapeOf({dim, pixels, kv * images, 1}));
+    const auto v_flat =
+        f.builder.Reshape(f.builder.Cont(v), ir::ShapeOf({dim, pixels, kv * images, 1}));
+    const auto result = f.builder.Attention(
+        q_flat, k_flat, v_flat, f.auxiliary ? f.auxiliary->tensor : ir::TensorId{}, {}, params);
+    const auto channels_rows = f.builder.Cont(f.builder.Permute(
+        f.builder.Reshape(result, ir::ShapeOf({channels, images, pixels, 1})), {0, 2, 1, 3}));
+    return SpatialValue{
+        f.builder.Cont(f.builder.Transpose(f.builder.Reshape(
+                           channels_rows, ir::ShapeOf({channels, pixels, images}))),
+                       ir::ShapeOf({shape->width, shape->height, channels, images})),
+        *shape};
+  }
   const auto result =
       f.builder.Attention(q, k, v, f.auxiliary ? f.auxiliary->tensor : ir::TensorId{}, {}, params);
   const auto channels_rows = f.builder.Reshape(result, ir::ShapeOf({channels, pixels, images}));
@@ -916,9 +939,14 @@ std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) 
   const auto kv = KvHeads(f.instance);
   const auto kv_channels = kv * dim;
 
-  const auto q_src = b.Reshape(b.Cont(f.input), ir::ShapeOf({nq, channels}));
-  const std::array<std::uint64_t, 4> q_strides{4, nq * 4, nq * dim * 4, nq * channels * 4};
-  const auto q = b.Cont(b.Transpose(b.View(q_src, ir::ShapeOf({nq, dim, heads}), q_strides, 0)));
+  ir::TensorId q{};
+  if (nq == 1 && (channels % 4) == 0 && ir::IsContiguous(b.tensor(f.input))) {
+    q = b.Reshape(f.input, ir::ShapeOf({dim, 1, heads}));
+  } else {
+    const auto q_src = b.Reshape(b.Cont(f.input), ir::ShapeOf({nq, channels}));
+    const std::array<std::uint64_t, 4> q_strides{4, nq * 4, nq * dim * 4, nq * channels * 4};
+    q = b.Cont(b.Transpose(b.View(q_src, ir::ShapeOf({nq, dim, heads}), q_strides, 0)));
+  }
 
   ir::TensorId k{};
   ir::TensorId v{};
@@ -952,6 +980,10 @@ std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) 
   const ir::TensorId mask = f.carry ? f.carry->tensor : ir::TensorId{};
   const ir::AttnParams params{.scale = AttentionScale(f.instance, dim)};
   const auto result = b.Attention(q, k, v, mask, {}, params);
+  if (nq == 1) {
+    return SpatialValue{b.Reshape(result, ir::ShapeOf({shape->width, shape->height, channels, 1})),
+                        *shape};
+  }
   const auto channels_rows = b.Reshape(result, ir::ShapeOf({channels, nq}));
   return SpatialValue{
       b.Cont(b.Transpose(channels_rows), ir::ShapeOf({shape->width, shape->height, channels, 1})),
@@ -1096,15 +1128,22 @@ std::expected<SpatialValue, std::string> KvUpdateEmit(SpatialFragment& f) {
   const auto dim = shape->width;
   const auto t_new = f.auxiliary->shape.width * f.auxiliary->shape.height;
 
-  const auto kv_2d = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({t_new, 2 * heads * dim}));
-  const std::array<std::uint64_t, 4> kv_strides{4, t_new * 4, t_new * dim * 4,
-                                                t_new * 2 * heads * dim * 4};
-  const auto kv_3d = b.View(kv_2d, ir::ShapeOf({t_new, dim, 2 * heads}), kv_strides, 0);
-  const auto kv_t = b.Cont(b.Transpose(kv_3d));  // [dim, t_new, 2 * heads, 1]
+  ir::TensorId kv_t{};
+  if (t_new == 1 && ir::IsContiguous(b.tensor(f.auxiliary->tensor))) {
+    kv_t = b.Reshape(f.auxiliary->tensor, ir::ShapeOf({dim, 1, 2 * heads}));
+  } else {
+    const auto kv_2d =
+        b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({t_new, 2 * heads * dim}));
+    const std::array<std::uint64_t, 4> kv_strides{4, t_new * 4, t_new * dim * 4,
+                                                  t_new * 2 * heads * dim * 4};
+    const auto kv_3d = b.View(kv_2d, ir::ShapeOf({t_new, dim, 2 * heads}), kv_strides, 0);
+    kv_t = b.Cont(b.Transpose(kv_3d));  // [dim, t_new, 2 * heads, 1]
+  }
 
-  const auto pos_cont = b.Cont(f.carry->tensor);
-  const auto idx = b.Cont(b.View(pos_cont, ir::ShapeOf({t_new}),
-                                 {4, t_new * 4, t_new * 4, t_new * 4}, layer * t_new * 4));
+  const auto pos_cont =
+      ir::IsContiguous(b.tensor(f.carry->tensor)) ? f.carry->tensor : b.Cont(f.carry->tensor);
+  const auto idx = b.View(pos_cont, ir::ShapeOf({t_new}), {4, t_new * 4, t_new * 4, t_new * 4},
+                          layer * t_new * 4);
   const auto updated = b.CacheStore(f.input, kv_t, idx);
   return SpatialValue{updated, *shape};
 }

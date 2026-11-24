@@ -480,8 +480,7 @@ Status StagedExecution::AcknowledgeFence(const FenceProof& proof) {
     if (auto retired = cached->memory.Retire(); !retired) {
       s.unproven.Mark();
       s.flight.Retain(state_);
-      return Error(
-          std::format("a cached image geometry still cannot retire: {}", retired.error()));
+      return Error(std::format("a cached image geometry still cannot retire: {}", retired.error()));
     }
     cached->released = true;
   }
@@ -895,8 +894,8 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
       s.flight.Retain(hold);
       const auto uploaded = node_.Job(
           *closure,
-          [hold,
-           initial = std::move(pending_initial)](providers::NativeStream native) -> scheduler::JobResult {
+          [hold, initial = std::move(pending_initial)](
+              providers::NativeStream native) -> scheduler::JobResult {
             for (const auto& copy : initial)
               if (!providers::CopyAsync(native, Pointer(copy[0]), hold->input + copy[2], copy[1],
                                         providers::CopyKind::kHostToDevice)
@@ -1246,8 +1245,8 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
     if (*evicted) {
       candidate->plans.Clear();
       if (auto retired = candidate->memory.Retire(); !retired) {
-        return refuse(Error(std::format("{}; retry candidate retirement: {}", prepared.error(),
-                                        retired.error())));
+        return refuse(Error(
+            std::format("{}; retry candidate retirement: {}", prepared.error(), retired.error())));
       }
       candidate->released = true;
       candidate = std::make_shared<State>(previous->model, std::move(candidate->parts));
@@ -1257,7 +1256,8 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
     }
   }
   if (!prepared) return refuse_room(prepared, over_budget);
-  auto grown = node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
+  auto grown =
+      node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
   if (!grown && over_budget) {
     auto evicted = evict_cached();
     if (!evicted) return refuse(Error(evicted.error()));
@@ -1286,7 +1286,8 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
       if (!evicted) return refuse(Error(evicted.error()));
       if (*evicted) {
         over_budget = false;
-        paged = node_.Acquire(candidate->fence, report, "the image's grown workspace", &over_budget);
+        paged =
+            node_.Acquire(candidate->fence, report, "the image's grown workspace", &over_budget);
       }
     }
     if (!paged) return refuse_room(paged, over_budget);
@@ -1300,8 +1301,7 @@ Status StagedExecution::InstallGeometry(const std::shared_ptr<State>& previous,
   // shared model/launch and node-wide workspace remain alive throughout.
   const std::size_t retain_limit = previous->model->parts.retained_geometries;
   const bool keep_previous = retain_limit > 0 && !previous->unproven.active() &&
-                             !previous->flight.held() && !previous->retiring &&
-                             !previous->released;
+                             !previous->flight.held() && !previous->retiring && !previous->released;
   if (keep_previous) {
     while (cached_states_.size() >= retain_limit) {
       auto& oldest = cached_states_.front();
@@ -1463,6 +1463,7 @@ Status StagedExecution::RunLoop(
   const std::size_t end = s.parts.request.sequence.size();
   catalog::Closure loop_closure;
   std::uint64_t loop_observed_bytes = 0;
+  const State::Plans::Entry* last_initial_entry = nullptr;
 
   // Phase 1: run the initial sequence (e.g. {encoder, cross_kv, decoder step 0})
   // while keeping the lease held on exit from the last stage (`loop_stage`).
@@ -1617,6 +1618,7 @@ Status StagedExecution::RunLoop(
     if (is_last_initial) {
       loop_closure = std::move(*closure);
       loop_observed_bytes = State::ObservedBytes(stage, program);
+      last_initial_entry = entry;
     }
   }
 
@@ -1637,42 +1639,87 @@ Status StagedExecution::RunLoop(
   const en::Copies loop_outputs = s.Observed(loop_stage, loop_program);
   // Precompute persistent input D2D copies and output D2D writebacks.
   // Invariant persistent inputs are preserved by PlacePhysical() across warm
-  // loop steps; outputs that alias an invariant input in-place (kCacheStore)
-  // need no writeback while the loop holds its lease.
+  // loop steps. In-place persistent inputs (where the loop stage writes the
+  // same persistent port back to the exact same input device address with no
+  // overlapping inputs, e.g. kCacheStore on KV caches) are also live across
+  // [0, end] of `loop_program` and already populated by Phase 1 when
+  // `last_initial_entry == loop_entry`; they stay resident in place for the
+  // duration of the held lease and are written back once on loop exit.
+  const auto overlaps_other_input = [&](std::size_t idx) {
+    const auto base = loop_program.inputs()[idx].device_address;
+    const auto end_addr = base + loop_program.inputs()[idx].bytes;
+    for (std::size_t k = 0; k < loop_program.inputs().size(); ++k) {
+      if (k == idx) continue;
+      const auto obase = loop_program.inputs()[k].device_address;
+      const auto oend = obase + loop_program.inputs()[k].bytes;
+      if (base < oend && obase < end_addr) return true;
+    }
+    return false;
+  };
+  const auto in_place_resident = [&](std::size_t i) {
+    if (last_initial_entry != loop_entry) return false;
+    const auto input_port = loop_desc.inputs[i];
+    if (!input_port || !s.parts.request.ports[*input_port].persistent) return false;
+    if (overlaps_other_input(i)) return false;
+    for (std::size_t j = 0; j < loop_desc.outputs.size(); ++j) {
+      if (loop_desc.outputs[j] == input_port &&
+          loop_program.outputs()[j].device_address == loop_program.inputs()[i].device_address &&
+          loop_program.outputs()[j].bytes == loop_program.inputs()[i].bytes) {
+        return true;
+      }
+    }
+    return false;
+  };
   std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> persistent_in;
   for (std::size_t i = 0; i < loop_desc.inputs.size(); ++i) {
     const auto input_port = loop_desc.inputs[i];
     if (!input_port || !s.parts.request.ports[*input_port].persistent) continue;
-    if (loop_program.inputs()[i].invariant) continue;
-    persistent_in.push_back(
-        {loop_program.inputs()[i].device_address,
-         {s.PortBase(*input_port), loop_program.inputs()[i].bytes}});
+    if (loop_program.inputs()[i].invariant || in_place_resident(i)) continue;
+    persistent_in.push_back({loop_program.inputs()[i].device_address,
+                             {s.PortBase(*input_port), loop_program.inputs()[i].bytes}});
   }
   std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> writebacks;
+  std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> final_writebacks;
   for (std::size_t j = 0; j < loop_desc.outputs.size(); ++j) {
     if (!loop_desc.outputs[j]) continue;
     const auto port_id = *loop_desc.outputs[j];
     bool aliases_invariant = false;
+    bool aliases_in_place = false;
     for (std::size_t i = 0; i < loop_desc.inputs.size(); ++i) {
-      if (loop_desc.inputs[i] == port_id && loop_program.inputs()[i].invariant &&
-          loop_program.outputs()[j].device_address == loop_program.inputs()[i].device_address) {
-        aliases_invariant = true;
-        break;
+      if (loop_desc.inputs[i] == port_id &&
+          loop_program.outputs()[j].device_address == loop_program.inputs()[i].device_address &&
+          loop_program.outputs()[j].bytes == loop_program.inputs()[i].bytes) {
+        if (loop_program.inputs()[i].invariant) {
+          aliases_invariant = true;
+          break;
+        }
+        if (in_place_resident(i)) {
+          aliases_in_place = true;
+          break;
+        }
       }
     }
     if (aliases_invariant) continue;
+    if (aliases_in_place) {
+      final_writebacks.push_back(
+          {s.PortBase(port_id),
+           {loop_program.outputs()[j].device_address, loop_program.outputs()[j].bytes}});
+      continue;
+    }
     writebacks.push_back(
         {s.PortBase(port_id),
          {loop_program.outputs()[j].device_address, loop_program.outputs()[j].bytes}});
   }
 
   std::vector<LoopPortUpdate> next_ports;
+  bool ran_loop_step = false;
   for (;;) {
     next_ports.clear();
     const std::span<const std::byte> observed(s.output,
                                               static_cast<std::size_t>(loop_observed_bytes));
     if (!on_step(observed, next_ports)) break;
     if (should_continue && !should_continue()) return Error("cancelled");
+    ran_loop_step = true;
 
     // Stage updated non-persistent ports directly into `s.input` in slot order.
     en::Copies step_inputs;
@@ -1692,12 +1739,14 @@ Status StagedExecution::RunLoop(
       cursor += Round(slot.bytes, 256);
     }
 
-    const bool capture =
-        loop_entry->runs[2].CaptureDue(s.model->parts.graphs) && s.plans.ChargeGraph(*loop_entry, 2);
+    const bool use_loop_graph = last_initial_entry == loop_entry;
+    const bool warm = loop_program.warm() && use_loop_graph;
+    const bool capture = use_loop_graph && loop_entry->runs[2].CaptureDue(s.model->parts.graphs) &&
+                         s.plans.ChargeGraph(*loop_entry, 2);
     s.flight.Retain(hold);
     auto queued = std::make_shared<en::StepQueued>();
     auto job = [hold, loop_entry, inputs = std::move(step_inputs), outputs = loop_outputs,
-                persistent_in, writebacks, capture,
+                persistent_in, writebacks, use_loop_graph, capture, warm,
                 queued](providers::NativeStream native) -> scheduler::JobResult {
       auto& live = *hold;
       const auto& actual = *loop_entry->planned->program;
@@ -1708,8 +1757,14 @@ Status StagedExecution::RunLoop(
               .ok();
         });
       };
-      *queued = live.programs.runs().Queue(loop_entry->runs[2], inputs, copy_persistent, actual,
-                                           outputs, capture, live.stats, native, false);
+      if (use_loop_graph) {
+        *queued = live.programs.runs().Queue(loop_entry->runs[2], inputs, copy_persistent, actual,
+                                             outputs, capture, live.stats, native, warm);
+      } else {
+        std::remove_cvref_t<decltype(loop_entry->runs[2])> eager{};
+        *queued = live.programs.runs().Queue(eager, inputs, copy_persistent, actual, outputs, false,
+                                             live.stats, native, false);
+      }
       if (!queued->result) return scheduler::JobResult::kUnknown;
       for (const auto& [dst, src_bytes] : writebacks) {
         if (!providers::CopyAsync(native, Pointer(dst), Pointer(src_bytes.first), src_bytes.second,
@@ -1732,6 +1787,29 @@ Status StagedExecution::RunLoop(
     }
     s.flight.ReleaseRetired();
     en::Count(s.stats, queued->path);
+  }
+
+  if (ran_loop_step && !final_writebacks.empty()) {
+    s.flight.Retain(hold);
+    const auto flushed = node_.Job(
+        loop_closure,
+        [hold, copies = std::move(final_writebacks)](
+            providers::NativeStream native) -> scheduler::JobResult {
+          for (const auto& [dst, src_bytes] : copies) {
+            if (!providers::CopyAsync(native, Pointer(dst), Pointer(src_bytes.first),
+                                      src_bytes.second, providers::CopyKind::kDeviceToDevice)
+                     .ok()) {
+              return scheduler::JobResult::kUnknown;
+            }
+          }
+          return scheduler::JobResult::kQueued;
+        },
+        "image loop final writeback", stream());
+    if (!flushed) {
+      s.unproven.Mark();
+      return Error(flushed.error());
+    }
+    s.flight.ReleaseRetired();
   }
 
   auto ended = settle();

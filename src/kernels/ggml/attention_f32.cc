@@ -88,4 +88,33 @@ std::expected<void, KernelFailure> CheckAttentionF32D64(const ggml_tensor* node)
     if (t && !Disjoint(node, t, false)) return Rejected("attention output overlaps an input");
   return {};
 }
+
+std::expected<void, KernelFailure> CheckAttentionF16KvD64(const ggml_tensor* node) {
+  using namespace detail;
+  if (!Bound(node) || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node->src[0]) ||
+      !Bound(node->src[1]) || !Bound(node->src[2]) || node->src[3] || node->src[4])
+    return Rejected("F16-KV D64 attention requires F32 Q, F16 K/V, without mask or sinks");
+  const auto* q = node->src[0];
+  const auto* k = node->src[1];
+  const auto* v = node->src[2];
+  if (!IsF32(node) || !IsF32(q) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16)
+    return Rejected("F16-KV D64 attention requires F32 Q/output and F16 K/V");
+  for (const auto* t : {node, q, k, v}) {
+    if (!AllSane({t}) || !AllCurrent({t}) || !Packed(t) || !Aligned(t, 16) || Span(t) > kInt32Max)
+      return Rejected("F16-KV D64 attention requires packed 16-byte aligned bounded operands");
+  }
+  if (q->ne[0] != 64 || q->ne[1] != 1 || k->ne[0] != 64 || v->ne[0] != 64 || k->ne[1] <= 0 ||
+      v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] || q->ne[2] <= 0 || q->ne[2] > 32 ||
+      k->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 ||
+      v->ne[3] != 1 || node->ne[0] != 64 || node->ne[1] != q->ne[2] || node->ne[2] != 1 ||
+      node->ne[3] != 1)
+    return Rejected("F16-KV D64 attention requires single-query D=64 Q/K/V with <=32 heads");
+  const float scale = ParamF32(node, 0);
+  if (!std::isfinite(scale) || scale <= 0.0F || ParamF32(node, 1) != 0 || ParamF32(node, 2) != 0 ||
+      node->op_params[4] != 0)
+    return Rejected("F16-KV D64 attention has no ALiBi, softcap or sparse bound");
+  for (const auto* t : {q, k, v})
+    if (!Disjoint(node, t, false)) return Rejected("attention output overlaps an input");
+  return {};
+}
 }  // namespace llmp::kernels::ggml

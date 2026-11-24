@@ -4486,10 +4486,26 @@ __global__ void LayerNormAffineVec4Kernel(const float* __restrict__ x, const flo
 
   float sum = 0.0f;
   float sum_sq = 0.0f;
-  for (int i = tid; i < cols4; i += kThreads) {
-    const float4 v = xr[i];
-    sum += v.x + v.y + v.z + v.w;
-    sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 r1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const bool cached = cols4 <= 2 * kThreads;
+  if (cached) {
+    if (tid < cols4) {
+      r0 = xr[tid];
+      sum += r0.x + r0.y + r0.z + r0.w;
+      sum_sq += r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+    }
+    if (tid + kThreads < cols4) {
+      r1 = xr[tid + kThreads];
+      sum += r1.x + r1.y + r1.z + r1.w;
+      sum_sq += r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
+    }
+  } else {
+    for (int i = tid; i < cols4; i += kThreads) {
+      const float4 v = xr[i];
+      sum += v.x + v.y + v.z + v.w;
+      sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
   }
   sum = WarpSum(sum);
   sum_sq = WarpSum(sum_sq);
@@ -4517,12 +4533,131 @@ __global__ void LayerNormAffineVec4Kernel(const float* __restrict__ x, const flo
   __syncthreads();
   const float mean = s_sum[0];
   const float inv_std = s_sq[0];
-  for (int i = tid; i < cols4; i += kThreads) {
-    const float4 v = xr[i];
-    const float4 wv = w4[i];
-    const float4 bv = b4[i];
-    yr[i] = make_float4((v.x - mean) * inv_std * wv.x + bv.x, (v.y - mean) * inv_std * wv.y + bv.y,
-                        (v.z - mean) * inv_std * wv.z + bv.z, (v.w - mean) * inv_std * wv.w + bv.w);
+  if (cached) {
+    if (tid < cols4) {
+      const float4 wv = w4[tid];
+      const float4 bv = b4[tid];
+      yr[tid] =
+          make_float4((r0.x - mean) * inv_std * wv.x + bv.x, (r0.y - mean) * inv_std * wv.y + bv.y,
+                      (r0.z - mean) * inv_std * wv.z + bv.z, (r0.w - mean) * inv_std * wv.w + bv.w);
+    }
+    if (tid + kThreads < cols4) {
+      const int idx = tid + kThreads;
+      const float4 wv = w4[idx];
+      const float4 bv = b4[idx];
+      yr[idx] =
+          make_float4((r1.x - mean) * inv_std * wv.x + bv.x, (r1.y - mean) * inv_std * wv.y + bv.y,
+                      (r1.z - mean) * inv_std * wv.z + bv.z, (r1.w - mean) * inv_std * wv.w + bv.w);
+    }
+  } else {
+    for (int i = tid; i < cols4; i += kThreads) {
+      const float4 v = xr[i];
+      const float4 wv = w4[i];
+      const float4 bv = b4[i];
+      yr[i] =
+          make_float4((v.x - mean) * inv_std * wv.x + bv.x, (v.y - mean) * inv_std * wv.y + bv.y,
+                      (v.z - mean) * inv_std * wv.z + bv.z, (v.w - mean) * inv_std * wv.w + bv.w);
+    }
+  }
+}
+
+template <bool kOutF16>
+__global__ void AddLayerNormAffineVec4Kernel(const float* __restrict__ a,
+                                             const float* __restrict__ b,
+                                             const float* __restrict__ w,
+                                             const float* __restrict__ bias,
+                                             float* __restrict__ res, void* __restrict__ y,
+                                             int cols, float eps) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int cols4 = cols >> 2;
+  const std::int64_t row_off = static_cast<std::int64_t>(row) * cols;
+  const auto* ar = reinterpret_cast<const float4*>(a + row_off);
+  const auto* br = reinterpret_cast<const float4*>(b + row_off);
+  auto* rr = reinterpret_cast<float4*>(res + row_off);
+  const auto* w4 = reinterpret_cast<const float4*>(w);
+  const auto* b4 = reinterpret_cast<const float4*>(bias);
+
+  float sum = 0.0f;
+  float sum_sq = 0.0f;
+  float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 r1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const bool cached = cols4 <= 2 * kThreads;
+  if (cached) {
+    if (tid < cols4) {
+      const float4 av = ar[tid];
+      const float4 bv = br[tid];
+      r0 = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+      rr[tid] = r0;
+      sum += r0.x + r0.y + r0.z + r0.w;
+      sum_sq += r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+    }
+    if (tid + kThreads < cols4) {
+      const int idx = tid + kThreads;
+      const float4 av = ar[idx];
+      const float4 bv = br[idx];
+      r1 = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+      rr[idx] = r1;
+      sum += r1.x + r1.y + r1.z + r1.w;
+      sum_sq += r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
+    }
+  } else {
+    for (int i = tid; i < cols4; i += kThreads) {
+      const float4 av = ar[i];
+      const float4 bv = br[i];
+      const float4 v = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+      rr[i] = v;
+      sum += v.x + v.y + v.z + v.w;
+      sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+  }
+  sum = WarpSum(sum);
+  sum_sq = WarpSum(sum_sq);
+  __shared__ float s_sum[kThreads / 32];
+  __shared__ float s_sq[kThreads / 32];
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (lane == 0) {
+    s_sum[warp] = sum;
+    s_sq[warp] = sum_sq;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float ts = lane < (kThreads / 32) ? s_sum[lane] : 0.0f;
+    float tq = lane < (kThreads / 32) ? s_sq[lane] : 0.0f;
+    ts = WarpSum(ts);
+    tq = WarpSum(tq);
+    if (lane == 0) {
+      const float mean = ts / static_cast<float>(cols);
+      const float var = fmaxf(0.0f, tq / static_cast<float>(cols) - mean * mean);
+      s_sum[0] = mean;
+      s_sq[0] = rsqrtf(var + eps);
+    }
+  }
+  __syncthreads();
+  const float mean = s_sum[0];
+  const float inv_std = s_sq[0];
+  const auto store = [&](int idx, float4 rv) {
+    const float4 wv = w4[idx];
+    const float4 bv = b4[idx];
+    const float y0 = (rv.x - mean) * inv_std * wv.x + bv.x;
+    const float y1 = (rv.y - mean) * inv_std * wv.y + bv.y;
+    const float y2 = (rv.z - mean) * inv_std * wv.z + bv.z;
+    const float y3 = (rv.w - mean) * inv_std * wv.w + bv.w;
+    if constexpr (kOutF16) {
+      auto* yh = reinterpret_cast<half2*>(y) + (row_off >> 1);
+      yh[idx * 2 + 0] = __float22half2_rn(make_float2(y0, y1));
+      yh[idx * 2 + 1] = __float22half2_rn(make_float2(y2, y3));
+    } else {
+      auto* yr = reinterpret_cast<float4*>(y) + (row_off >> 2);
+      yr[idx] = make_float4(y0, y1, y2, y3);
+    }
+  };
+  if (cached) {
+    if (tid < cols4) store(tid, r0);
+    if (tid + kThreads < cols4) store(tid + kThreads, r1);
+  } else {
+    for (int i = tid; i < cols4; i += kThreads) store(i, rr[i]);
   }
 }
 
@@ -4619,17 +4754,39 @@ __global__ void AddBiasGeluErfToF16Vec4Kernel(const float4* __restrict__ x,
   }
 }
 
+__global__ void Copy4dDim0ToF16GridKernel(const float4* __restrict__ src, half2* __restrict__ dst,
+                                          int ne0_4, int ne1, int ne2, std::int64_t sb1_4,
+                                          std::int64_t sb2_4, std::int64_t sb3_4) {
+  const int i1 = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) + threadIdx.y;
+  if (i1 >= ne1) return;
+  const int i23 = static_cast<int>(blockIdx.z);
+  const int i2 = i23 % ne2;
+  const int i3 = i23 / ne2;
+  const float4* row = src + static_cast<std::int64_t>(i3) * sb3_4 +
+                      static_cast<std::int64_t>(i2) * sb2_4 + static_cast<std::int64_t>(i1) * sb1_4;
+  half2* out =
+      dst + static_cast<std::int64_t>(ne0_4 * 2) * (i1 + static_cast<std::int64_t>(ne1) * i23);
+  for (int i0 = threadIdx.x; i0 < ne0_4; i0 += static_cast<int>(blockDim.x)) {
+    const float4 v = row[i0];
+    out[i0 * 2 + 0] = __float22half2_rn(make_float2(v.x, v.y));
+    out[i0 * 2 + 1] = __float22half2_rn(make_float2(v.z, v.w));
+  }
+}
+
 __global__ void Copy3dDim0ToF16Vec4Kernel(const float4* __restrict__ src, half2* __restrict__ dst,
-                                          int ne0_4, int ne1, std::int64_t sb1_4,
-                                          std::int64_t sb2_4, std::int64_t n4) {
+                                          int ne0_4, int ne1, int ne2, std::int64_t sb1_4,
+                                          std::int64_t sb2_4, std::int64_t sb3_4, std::int64_t n4) {
   const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
   for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < n4; idx += stride) {
     const int i0 = static_cast<int>(idx % ne0_4);
-    const std::int64_t rem = idx / ne0_4;
-    const int i1 = static_cast<int>(rem % ne1);
-    const std::int64_t i2 = rem / ne1;
-    const float4 v = src[i2 * sb2_4 + static_cast<std::int64_t>(i1) * sb1_4 + i0];
+    const std::int64_t rem1 = idx / ne0_4;
+    const int i1 = static_cast<int>(rem1 % ne1);
+    const std::int64_t rem2 = rem1 / ne1;
+    const int i2 = static_cast<int>(rem2 % ne2);
+    const std::int64_t i3 = rem2 / ne2;
+    const float4 v = src[i3 * sb3_4 + static_cast<std::int64_t>(i2) * sb2_4 +
+                         static_cast<std::int64_t>(i1) * sb1_4 + i0];
     dst[idx * 2 + 0] = __float22half2_rn(make_float2(v.x, v.y));
     dst[idx * 2 + 1] = __float22half2_rn(make_float2(v.z, v.w));
   }
@@ -4640,6 +4797,12 @@ __global__ void TransposeAddTransposeKernel(const float* __restrict__ src,
                                             float* __restrict__ add_out, float* __restrict__ t2_out,
                                             int r_dim, int c_dim) {
   __shared__ float tile[32][33];
+  const std::int64_t batch_off =
+      static_cast<std::int64_t>(blockIdx.z) * static_cast<std::int64_t>(r_dim) * c_dim;
+  src += batch_off;
+  res += batch_off;
+  add_out += batch_off;
+  t2_out += batch_off;
   const int tile_r = static_cast<int>(blockIdx.x) * 32;
   const int tile_c = static_cast<int>(blockIdx.y) * 32;
   const int tx = static_cast<int>(threadIdx.x);
@@ -4697,6 +4860,28 @@ std::expected<void, KernelFailure> RunLayerNormAffine(LaunchContext& launch, ggm
   });
 }
 
+std::expected<void, KernelFailure> RunAddLayerNormAffine(LaunchContext& launch,
+                                                         ggml_tensor* res_add, ggml_tensor* norm,
+                                                         ggml_tensor* mul, ggml_tensor* add) {
+  if (auto checked = CheckAddLayerNormAffine(res_add, norm, mul, add); !checked) return checked;
+  return launch.Run(base::Bytes(0), [res_add, norm, mul, add](ggml_backend_cuda_context& context) {
+    const ggml_tensor* a = res_add->src[0];
+    const ggml_tensor* b = res_add->src[1];
+    const ggml_tensor* x = norm->src[0];
+    const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor* bias = add->src[0] == mul ? add->src[1] : add->src[0];
+    float eps = 0.0f;
+    std::memcpy(&eps, norm->op_params, sizeof(float));
+    const int cols = static_cast<int>(x->ne[0]);
+    const unsigned rows = static_cast<unsigned>(x->ne[1]);
+    AddLayerNormAffineVec4Kernel<false><<<rows, kThreads, 0, context.stream()>>>(
+        static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+        static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+        static_cast<float*>(res_add->data), add->data, cols, eps);
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
 std::expected<void, KernelFailure> RunAddBiasGeluErf(LaunchContext& launch, ggml_tensor* add,
                                                      ggml_tensor* gelu) {
   if (auto checked = CheckAddBiasGeluErf(add, gelu); !checked) return checked;
@@ -4715,20 +4900,24 @@ std::expected<void, KernelFailure> RunAddBiasGeluErf(LaunchContext& launch, ggml
 }
 
 std::expected<void, KernelFailure> RunMulMatCublasBias(LaunchContext& launch, ggml_tensor* mm,
-                                                       ggml_tensor* add) {
-  if (auto checked = CheckMulMatCublasBias(mm, add); !checked) return checked;
+                                                       ggml_tensor* add, ggml_tensor* cont) {
+  if (auto checked = CheckMulMatCublasBias(mm, add, cont); !checked) return checked;
   if (launch.cublas() == nullptr) return Refused("the launch context lends no cuBLAS handle");
   for (const LaunchContext::Workspace workspace :
        {launch.workspace(), launch.cublas()->workspace()}) {
     if (auto clear = CheckClearOf(mm, workspace.base, workspace.size.value()); !clear) return clear;
     if (auto clear = CheckClearOf(add, workspace.base, workspace.size.value()); !clear)
       return clear;
+    if (cont != nullptr) {
+      if (auto clear = CheckClearOf(cont, workspace.base, workspace.size.value()); !clear)
+        return clear;
+    }
   }
   const std::uint64_t x_bytes =
       static_cast<std::uint64_t>(ggml_nelements(mm->src[1])) * sizeof(half);
   const std::uint64_t scratch = ((x_bytes + 255ULL) / 256ULL) * 256ULL;
   const auto lt = launch.cublas()->workspace();
-  return launch.Run(base::Bytes(scratch), [mm, add, lt](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(scratch), [mm, add, cont, lt](ggml_backend_cuda_context& context) {
     const ggml_tensor* w = mm->src[0];
     const ggml_tensor* x = mm->src[1];
     const ggml_tensor* b = add->src[0] == mm ? add->src[1] : add->src[0];
@@ -4737,7 +4926,33 @@ std::expected<void, KernelFailure> RunMulMatCublasBias(LaunchContext& launch, gg
     const int k = static_cast<int>(w->ne[0]);
     const std::int64_t x_elems = ggml_nelements(x);
     ggml_cuda_pool_alloc<half> x_f16(context.pool(), static_cast<std::size_t>(x_elems));
-    if ((x_elems & 3) == 0) {
+    if (cont != nullptr) {
+      const ggml_tensor* cx = cont->src[0];
+      const int ne0_4 = static_cast<int>(cx->ne[0] / 4);
+      const int ne1 = static_cast<int>(cx->ne[1]);
+      const int ne2 = static_cast<int>(cx->ne[2]);
+      const std::int64_t sb1_4 = static_cast<std::int64_t>(cx->nb[1] / 16);
+      const std::int64_t sb2_4 = static_cast<std::int64_t>(cx->nb[2] / 16);
+      const std::int64_t sb3_4 = static_cast<std::int64_t>(cx->nb[3] / 16);
+      const std::int64_t n23 = static_cast<std::int64_t>(ne2) * cx->ne[3];
+      const unsigned bx = ne0_4 <= 16 ? 16U : 32U;
+      const unsigned by = 256U / bx;
+      if (n23 <= 65535 && ((ne1 + static_cast<int>(by) - 1) / static_cast<int>(by)) <= 65535) {
+        const dim3 grid(
+            1U, static_cast<unsigned>((ne1 + static_cast<int>(by) - 1) / static_cast<int>(by)),
+            static_cast<unsigned>(n23));
+        Copy4dDim0ToF16GridKernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+            reinterpret_cast<const float4*>(cx->data), reinterpret_cast<half2*>(x_f16.get()), ne0_4,
+            ne1, ne2, sb1_4, sb2_4, sb3_4);
+      } else {
+        const std::int64_t n4 = x_elems / 4;
+        const auto blocks =
+            static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
+        Copy3dDim0ToF16Vec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
+            reinterpret_cast<const float4*>(cx->data), reinterpret_cast<half2*>(x_f16.get()), ne0_4,
+            ne1, ne2, sb1_4, sb2_4, sb3_4, n4);
+      }
+    } else if ((x_elems & 3) == 0) {
       const std::int64_t n4 = x_elems / 4;
       const auto blocks =
           static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
@@ -4767,6 +4982,146 @@ std::expected<void, KernelFailure> RunMulMatCublasBias(LaunchContext& launch, gg
         reinterpret_cast<const float4*>(add->data), reinterpret_cast<const float4*>(b->data),
         reinterpret_cast<float4*>(add->data), n4, cols4);
     CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunQkvCublasF16(
+    LaunchContext& launch, ggml_tensor* q_mm, ggml_tensor* q_add, ggml_tensor* k_mm,
+    ggml_tensor* v_mm, ggml_tensor* v_add, ggml_tensor* k_cpy, ggml_tensor* v_cpy,
+    ggml_tensor* ln_res, ggml_tensor* ln_norm, ggml_tensor* ln_mul, ggml_tensor* ln_add) {
+  if (auto checked = CheckQkvCublasF16(q_mm, q_add, k_mm, v_mm, v_add, k_cpy, v_cpy, ln_res,
+                                       ln_norm, ln_mul, ln_add);
+      !checked)
+    return checked;
+  if (launch.cublas() == nullptr) return Refused("the launch context lends no cuBLAS handle");
+  for (const LaunchContext::Workspace workspace :
+       {launch.workspace(), launch.cublas()->workspace()}) {
+    for (const ggml_tensor* t :
+         {q_mm, q_add, k_mm, v_mm, v_add, k_cpy, v_cpy, ln_res, ln_norm, ln_mul, ln_add}) {
+      if (t == nullptr) continue;
+      if (auto clear = CheckClearOf(t, workspace.base, workspace.size.value()); !clear)
+        return clear;
+    }
+  }
+  const std::uint64_t x_bytes =
+      ((static_cast<std::uint64_t>(ggml_nelements(q_mm->src[1])) * sizeof(half) + 255ULL) /
+       256ULL) *
+      256ULL;
+  const std::uint64_t vb_bytes =
+      v_cpy != nullptr
+          ? ((static_cast<std::uint64_t>(v_mm->src[0]->ne[1]) * sizeof(half) + 255ULL) / 256ULL) *
+                256ULL
+          : 0ULL;
+  const std::uint64_t scratch = x_bytes + vb_bytes;
+  const auto lt = launch.cublas()->workspace();
+  return launch.Run(base::Bytes(scratch), [q_mm, q_add, k_mm, v_mm, v_add, k_cpy, v_cpy, ln_res,
+                                           ln_norm, ln_mul, ln_add,
+                                           lt](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = q_mm->src[1];
+    const std::int64_t x_elems = ggml_nelements(x);
+    ggml_cuda_pool_alloc<half> x_f16(context.pool(), static_cast<std::size_t>(x_elems));
+    if (ln_res != nullptr) {
+      const ggml_tensor* a = ln_res->src[0];
+      const ggml_tensor* b = ln_res->src[1];
+      const ggml_tensor* ln_x = ln_norm->src[0];
+      const ggml_tensor* w = ln_mul->src[0] == ln_norm ? ln_mul->src[1] : ln_mul->src[0];
+      const ggml_tensor* bias = ln_add->src[0] == ln_mul ? ln_add->src[1] : ln_add->src[0];
+      float eps = 0.0f;
+      std::memcpy(&eps, ln_norm->op_params, sizeof(float));
+      const int cols = static_cast<int>(ln_x->ne[0]);
+      const unsigned rows = static_cast<unsigned>(ln_x->ne[1]);
+      AddLayerNormAffineVec4Kernel<true><<<rows, kThreads, 0, context.stream()>>>(
+          static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+          static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+          static_cast<float*>(ln_res->data), x_f16.get(), cols, eps);
+    } else if ((x_elems & 3) == 0) {
+      const std::int64_t n4 = x_elems / 4;
+      const auto blocks =
+          static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
+      F32ToF16Vec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
+          reinterpret_cast<const float4*>(x->data), reinterpret_cast<half2*>(x_f16.get()), n4);
+    } else {
+      const auto blocks =
+          static_cast<unsigned>(std::min<std::int64_t>((x_elems + kThreads - 1) / kThreads, 65535));
+      F32ToF16ScalarKernel<<<blocks, kThreads, 0, context.stream()>>>(
+          static_cast<const float*>(x->data), x_f16.get(), x_elems);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    const auto run_one = [&](const ggml_tensor* mm, ggml_tensor* out, const ggml_tensor* bias,
+                             ggml_tensor* out_f16, const void* bias_f16) {
+      const ggml_tensor* w = mm->src[0];
+      const int m = static_cast<int>(w->ne[1]);
+      const int n = static_cast<int>(x->ne[1]);
+      const int k = static_cast<int>(w->ne[0]);
+      const void* b_ptr = bias != nullptr ? bias->data : nullptr;
+      if (out_f16 != nullptr &&
+          internal::TryHeuristicF16GemmOutF16(context, lt.base, lt.size.value(), m, n, k, w->data,
+                                              x_f16.get(), bias_f16, out_f16->data)) {
+        return;
+      }
+      if (!internal::TryHeuristicF16Gemm(context, lt.base, lt.size.value(), m, n, k, w->data,
+                                         x_f16.get(), b_ptr, out->data)) {
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        CUBLAS_CHECK(cublasGemmEx(context.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k,
+                                  &alpha, w->data, CUDA_R_16F, k, x_f16.get(), CUDA_R_16F, k, &beta,
+                                  out->data, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (bias != nullptr) {
+          const std::int64_t n4 = ggml_nelements(out) / 4;
+          const int cols4 = m / 4;
+          const auto blocks =
+              static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
+          AddBiasVec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
+              reinterpret_cast<const float4*>(out->data),
+              reinterpret_cast<const float4*>(bias->data), reinterpret_cast<float4*>(out->data), n4,
+              cols4);
+          CUDA_CHECK(cudaGetLastError());
+        }
+      }
+      if (out_f16 != nullptr) {
+        const std::int64_t elems = ggml_nelements(out);
+        if ((elems & 3) == 0) {
+          const std::int64_t n4 = elems / 4;
+          const auto blocks =
+              static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
+          F32ToF16Vec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
+              reinterpret_cast<const float4*>(out->data), reinterpret_cast<half2*>(out_f16->data),
+              n4);
+        } else {
+          const auto blocks = static_cast<unsigned>(
+              std::min<std::int64_t>((elems + kThreads - 1) / kThreads, 65535));
+          F32ToF16ScalarKernel<<<blocks, kThreads, 0, context.stream()>>>(
+              static_cast<const float*>(out->data), static_cast<half*>(out_f16->data), elems);
+        }
+        CUDA_CHECK(cudaGetLastError());
+      }
+    };
+
+    const ggml_tensor* qb = q_add->src[0] == q_mm ? q_add->src[1] : q_add->src[0];
+    const ggml_tensor* vb = v_add->src[0] == v_mm ? v_add->src[1] : v_add->src[0];
+    ggml_cuda_pool_alloc<half> vb_f16(context.pool());
+    if (v_cpy != nullptr && vb != nullptr) {
+      const std::int64_t vb_elems = v_mm->src[0]->ne[1];
+      vb_f16.alloc(static_cast<std::size_t>(vb_elems));
+      if ((vb_elems & 3) == 0) {
+        const std::int64_t b4 = vb_elems / 4;
+        const auto bblocks =
+            static_cast<unsigned>(std::min<std::int64_t>((b4 + kThreads - 1) / kThreads, 65535));
+        F32ToF16Vec4Kernel<<<bblocks, kThreads, 0, context.stream()>>>(
+            reinterpret_cast<const float4*>(vb->data), reinterpret_cast<half2*>(vb_f16.get()), b4);
+      } else {
+        const auto bblocks = static_cast<unsigned>(
+            std::min<std::int64_t>((vb_elems + kThreads - 1) / kThreads, 65535));
+        F32ToF16ScalarKernel<<<bblocks, kThreads, 0, context.stream()>>>(
+            static_cast<const float*>(vb->data), vb_f16.get(), vb_elems);
+      }
+      CUDA_CHECK(cudaGetLastError());
+    }
+    run_one(q_mm, q_add, qb, nullptr, nullptr);
+    run_one(k_mm, k_mm, nullptr, k_cpy, nullptr);
+    run_one(v_mm, v_add, vb, v_cpy, v_cpy != nullptr ? vb_f16.get() : nullptr);
   });
 }
 
@@ -4848,14 +5203,28 @@ std::expected<void, KernelFailure> RunCopy3dF16(LaunchContext& launch, ggml_tens
     const ggml_tensor* x = cont->src[0];
     const int ne0_4 = static_cast<int>(x->ne[0] / 4);
     const int ne1 = static_cast<int>(x->ne[1]);
+    const int ne2 = static_cast<int>(x->ne[2]);
     const std::int64_t sb1_4 = static_cast<std::int64_t>(x->nb[1] / 16);
     const std::int64_t sb2_4 = static_cast<std::int64_t>(x->nb[2] / 16);
-    const std::int64_t n4 = ggml_nelements(cpy) / 4;
-    const auto blocks =
-        static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
-    Copy3dDim0ToF16Vec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
-        reinterpret_cast<const float4*>(x->data), reinterpret_cast<half2*>(cpy->data), ne0_4, ne1,
-        sb1_4, sb2_4, n4);
+    const std::int64_t sb3_4 = static_cast<std::int64_t>(x->nb[3] / 16);
+    const std::int64_t n23 = static_cast<std::int64_t>(ne2) * x->ne[3];
+    const unsigned bx = ne0_4 <= 16 ? 16U : 32U;
+    const unsigned by = 256U / bx;
+    if (n23 <= 65535 && ((ne1 + static_cast<int>(by) - 1) / static_cast<int>(by)) <= 65535) {
+      const dim3 grid(
+          1U, static_cast<unsigned>((ne1 + static_cast<int>(by) - 1) / static_cast<int>(by)),
+          static_cast<unsigned>(n23));
+      Copy4dDim0ToF16GridKernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+          reinterpret_cast<const float4*>(x->data), reinterpret_cast<half2*>(cpy->data), ne0_4, ne1,
+          ne2, sb1_4, sb2_4, sb3_4);
+    } else {
+      const std::int64_t n4 = ggml_nelements(cpy) / 4;
+      const auto blocks =
+          static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
+      Copy3dDim0ToF16Vec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
+          reinterpret_cast<const float4*>(x->data), reinterpret_cast<half2*>(cpy->data), ne0_4, ne1,
+          ne2, sb1_4, sb2_4, sb3_4, n4);
+    }
     CUDA_CHECK(cudaGetLastError());
   });
 }
@@ -4872,8 +5241,9 @@ std::expected<void, KernelFailure> RunTransposeAddTranspose(LaunchContext& launc
     const ggml_tensor* res = unwrap(add->src[0]) == t1 ? add->src[1] : add->src[0];
     const int c_dim = static_cast<int>(x->ne[0]);
     const int r_dim = static_cast<int>(x->ne[2] == 1 ? x->ne[1] : x->ne[2]);
+    const auto batch = static_cast<unsigned>(x->ne[3]);
     const dim3 grid(static_cast<unsigned>((r_dim + 31) / 32),
-                    static_cast<unsigned>((c_dim + 31) / 32));
+                    static_cast<unsigned>((c_dim + 31) / 32), batch);
     const dim3 block(32, 8);
     TransposeAddTransposeKernel<<<grid, block, 0, context.stream()>>>(
         static_cast<const float*>(x->data), static_cast<const float*>(res->data),
@@ -4882,19 +5252,22 @@ std::expected<void, KernelFailure> RunTransposeAddTranspose(LaunchContext& launc
   });
 }
 
-std::expected<void, KernelFailure> RunMlpGeluF16(LaunchContext& launch, ggml_tensor* fc1,
-                                                 ggml_tensor* add1, ggml_tensor* gelu,
-                                                 ggml_tensor* fc2, ggml_tensor* add2) {
-  if (auto checked = CheckMlpGeluF16(fc1, add1, gelu, fc2, add2); !checked) return checked;
+std::expected<void, KernelFailure> RunMlpGeluF16(
+    LaunchContext& launch, ggml_tensor* fc1, ggml_tensor* add1, ggml_tensor* gelu, ggml_tensor* fc2,
+    ggml_tensor* add2, ggml_tensor* ln_res, ggml_tensor* ln_norm, ggml_tensor* ln_mul,
+    ggml_tensor* ln_add) {
+  if (auto checked =
+          CheckMlpGeluF16(fc1, add1, gelu, fc2, add2, ln_res, ln_norm, ln_mul, ln_add);
+      !checked)
+    return checked;
   if (launch.cublas() == nullptr) return Refused("the launch context lends no cuBLAS handle");
   for (const LaunchContext::Workspace workspace :
        {launch.workspace(), launch.cublas()->workspace()}) {
-    if (auto clear = CheckClearOf(fc1, workspace.base, workspace.size.value()); !clear) return clear;
-    if (auto clear = CheckClearOf(add1, workspace.base, workspace.size.value()); !clear)
-      return clear;
-    if (auto clear = CheckClearOf(fc2, workspace.base, workspace.size.value()); !clear) return clear;
-    if (auto clear = CheckClearOf(add2, workspace.base, workspace.size.value()); !clear)
-      return clear;
+    for (const ggml_tensor* t : {fc1, add1, fc2, add2, ln_res, ln_norm, ln_mul, ln_add}) {
+      if (t == nullptr) continue;
+      if (auto clear = CheckClearOf(t, workspace.base, workspace.size.value()); !clear)
+        return clear;
+    }
   }
   const std::uint64_t x_bytes =
       ((static_cast<std::uint64_t>(ggml_nelements(fc1->src[1])) * sizeof(half) + 255ULL) / 256ULL) *
@@ -4908,7 +5281,9 @@ std::expected<void, KernelFailure> RunMlpGeluF16(LaunchContext& launch, ggml_ten
   const std::uint64_t scratch = x_bytes + b1_bytes + h_bytes;
   const auto lt = launch.cublas()->workspace();
   return launch.Run(
-      base::Bytes(scratch), [fc1, add1, fc2, add2, lt](ggml_backend_cuda_context& context) {
+      base::Bytes(scratch),
+      [fc1, add1, fc2, add2, ln_res, ln_norm, ln_mul, ln_add,
+       lt](ggml_backend_cuda_context& context) {
         const ggml_tensor* w1 = fc1->src[0];
         const ggml_tensor* x = fc1->src[1];
         const ggml_tensor* b1 = add1->src[1];
@@ -4923,7 +5298,21 @@ std::expected<void, KernelFailure> RunMlpGeluF16(LaunchContext& launch, ggml_ten
         ggml_cuda_pool_alloc<half> x_f16(context.pool(), static_cast<std::size_t>(x_elems));
         ggml_cuda_pool_alloc<half> b1_f16(context.pool(), static_cast<std::size_t>(m1));
         ggml_cuda_pool_alloc<half> h_f16(context.pool(), static_cast<std::size_t>(h_elems));
-        if ((x_elems & 3) == 0) {
+        if (ln_res != nullptr) {
+          const ggml_tensor* a = ln_res->src[0];
+          const ggml_tensor* b = ln_res->src[1];
+          const ggml_tensor* ln_x = ln_norm->src[0];
+          const ggml_tensor* w = ln_mul->src[0] == ln_norm ? ln_mul->src[1] : ln_mul->src[0];
+          const ggml_tensor* bias = ln_add->src[0] == ln_mul ? ln_add->src[1] : ln_add->src[0];
+          float eps = 0.0f;
+          std::memcpy(&eps, ln_norm->op_params, sizeof(float));
+          const int cols = static_cast<int>(ln_x->ne[0]);
+          const unsigned rows = static_cast<unsigned>(ln_x->ne[1]);
+          AddLayerNormAffineVec4Kernel<true><<<rows, kThreads, 0, context.stream()>>>(
+              static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+              static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+              static_cast<float*>(ln_res->data), x_f16.get(), cols, eps);
+        } else if ((x_elems & 3) == 0) {
           const std::int64_t n4 = x_elems / 4;
           const auto blocks =
               static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));

@@ -102,6 +102,7 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
     return on_stream ? on_stream(implementation)
                      : implementation == kMulMatCublas || implementation == kMulMatCublasQ ||
                            implementation == kMulMatCublasBiasName ||
+                           implementation == kQkvCublasF16Name ||
                            implementation == kBiasGeluMulMatBiasName ||
                            implementation == kMlpGeluF16Name || implementation == kGemmBf16Name ||
                            implementation == kGemmBf16LtName;
@@ -4047,8 +4048,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       return products.compact_experts && CheckMulMatIdQCompact(node) ? kMulMatIdQCompact
                                                                      : kMulMatIdQ;
     }
-    if ((products.vector_floats || device_.vector_floats ||
-         (device_.vector_float_node && device_.vector_float_node(node))) &&
+    if (((products.vector_floats || device_.vector_floats ||
+          (device_.vector_float_node && device_.vector_float_node(node))) ||
+         (node->src[0]->type == GGML_TYPE_F16 && node->src[1] && node->src[1]->ne[1] >= 2)) &&
         node->src[1] && node->src[1]->ne[1] <= kRowInvariantColumns && CheckMulMatVecFRows(node))
       return kMulMatVecFRows;
     if (!device_.mul_mat) return Refused("a selected float product group lacks device routing");
@@ -4077,6 +4079,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     const auto selected_name = registry_.at(selected.implementation).name;
     if (head == 128 && node->src[1]->type == GGML_TYPE_F32) return kAttentionF32;
     if (selected_name == kAttentionF32D64) return kAttentionF32D64;
+    if (selected_name == kAttentionF16KvD64) return kAttentionF16KvD64;
     // XM2: a prompt's plain attention takes the FA2-class prefill where its
     // measured band (or the diagnostic arm) selects it on this device.
     if ((selected_name == "ggml.flash_attn_ext.vec" ||
@@ -4528,6 +4531,62 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           continue;
         }
       }
+      // 2d. ggml.cont (4D dim0-contiguous F32) [+ independent converts] +
+      //     ggml.mul_mat.cublas(F16 W, F32 X) + ggml.add(1D bias) -> 3-node
+      //     llmp.mul_mat_cublas_bias (copies strided F32 directly to F16 scratch, eliding
+      //     intermediate F32 cont + F32ToF16).
+      if (want[0]->op == GGML_OP_CONT && want[0]->src[0] != nullptr &&
+          want[0]->type == GGML_TYPE_F32 && want[0]->src[0]->type == GGML_TYPE_F32 &&
+          want[0]->src[0]->ne[0] > 0 && (want[0]->src[0]->ne[0] & 3) == 0 &&
+          want[0]->src[0]->nb[0] == sizeof(float) && (want[0]->src[0]->nb[1] % 16) == 0 &&
+          (want[0]->src[0]->nb[2] % 16) == 0 && (want[0]->src[0]->nb[3] % 16) == 0 &&
+          want[0]->src[0]->ne[0] == want[0]->ne[0] && want[0]->src[0]->ne[1] == want[0]->ne[1] &&
+          want[0]->src[0]->ne[2] == want[0]->ne[2] && want[0]->src[0]->ne[3] == want[0]->ne[3] &&
+          ggml_is_contiguous(want[0])) {
+        std::vector<std::size_t> cont_convs;
+        auto m_idx = next_real(i);
+        while (m_idx && cont_convs.size() < 2 &&
+               registry_.at(plan_.steps[*m_idx].implementation).name == "ggml.convert" &&
+               wanted[*m_idx].size() == 1 && wanted[*m_idx][0]->op == GGML_OP_CPY &&
+               wanted[*m_idx][0]->src[0] != nullptr) {
+          const ggml_tensor* c_src = storage(wanted[*m_idx][0]->src[0]);
+          const ggml_tensor* c_dst = storage(wanted[*m_idx][0]);
+          if (c_src == storage(want[0]) || c_dst == storage(want[0]) ||
+              c_dst == storage(want[0]->src[0]))
+            break;
+          cont_convs.push_back(*m_idx);
+          m_idx = next_real(*m_idx);
+        }
+        if (m_idx && is_cublas_mm(*m_idx) &&
+            storage(wanted[*m_idx][0]->src[1]) == storage(want[0]) &&
+            ggml_nelements(wanted[*m_idx][0]->src[1]) == ggml_nelements(want[0]) &&
+            dead_tensor(want[0], wanted[*m_idx][0])) {
+          if (const auto a_idx = next_real(*m_idx);
+              a_idx && registry_.at(plan_.steps[*a_idx].implementation).name == kAddName &&
+              wanted[*a_idx].size() == 1 && dead_tensor(wanted[*m_idx][0], wanted[*a_idx][0]) &&
+              MulMatCublasBiasPairs(wanted[*m_idx][0], wanted[*a_idx][0])) {
+            const auto g_idx = next_real(*a_idx);
+            const bool is_gelu_next =
+                g_idx && registry_.at(plan_.steps[*g_idx].implementation).name == "ggml.unary" &&
+                wanted[*g_idx].size() == 1 && dead_tensor(wanted[*a_idx][0], wanted[*g_idx][0]) &&
+                (AddBiasGeluErfPairs(wanted[*a_idx][0], wanted[*g_idx][0]) ||
+                 (wanted[*g_idx][0]->op == GGML_OP_UNARY &&
+                  ggml_get_unary_op(wanted[*g_idx][0]) == GGML_UNARY_OP_GELU));
+            if (!is_gelu_next) {
+              for (const std::size_t ci : cont_convs) {
+                const std::array c_one{ci};
+                if (auto e = emit("ggml.convert", wanted[ci], c_one); !e) return e;
+              }
+              const std::array origins{i, *m_idx, *a_idx};
+              if (auto e = emit(kMulMatCublasBiasName,
+                                {wanted[*m_idx][0], wanted[*a_idx][0], want[0]}, origins);
+                  !e)
+                return e;
+              continue;
+            }
+          }
+        }
+      }
     }
     // 3. ggml.mul_mat.cublas(F16 W, F32 X) + ggml.add(1D bias)
     //    [+ ggml.unary(gelu_tanh) + ggml.mul_mat.cublas(F16 W2) + ggml.add(1D bias)
@@ -4590,6 +4649,102 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           }
         }
         if (!followed_by_gelu_erf) {
+          // 3a. Shared-input Q(+bias), K, V(+bias) -> llmp.qkv_cublas_f16 (converts X once).
+          std::vector<std::size_t> qkv_convs;
+          const auto skip_convs = [&](std::size_t from) -> std::optional<std::size_t> {
+            auto p = next_real(from);
+            while (p && qkv_convs.size() < 4 &&
+                   registry_.at(plan_.steps[*p].implementation).name == "ggml.convert" &&
+                   wanted[*p].size() == 1 && wanted[*p][0]->op == GGML_OP_CPY &&
+                   wanted[*p][0]->src[0] != nullptr) {
+              const ggml_tensor* c_src = storage(wanted[*p][0]->src[0]);
+              const ggml_tensor* c_dst = storage(wanted[*p][0]);
+              if (c_src == storage(want[0]) || c_src == storage(wanted[*a_idx][0]) ||
+                  c_dst == storage(want[0]) || c_dst == storage(wanted[*a_idx][0]) ||
+                  c_dst == storage(want[0]->src[0]) || c_dst == storage(want[0]->src[1]))
+                break;
+              qkv_convs.push_back(*p);
+              p = next_real(*p);
+            }
+            return p;
+          };
+          const auto k_idx = skip_convs(*a_idx);
+          const auto v_idx = (k_idx && is_cublas_mm(*k_idx)) ? skip_convs(*k_idx) : std::nullopt;
+          const auto va_idx = (v_idx && is_cublas_mm(*v_idx)) ? skip_convs(*v_idx) : std::nullopt;
+          if (k_idx && v_idx && va_idx &&
+              registry_.at(plan_.steps[*va_idx].implementation).name == kAddName &&
+              wanted[*va_idx].size() == 1 && dead_tensor(wanted[*v_idx][0], wanted[*va_idx][0]) &&
+              QkvCublasF16Pairs(want[0], wanted[*a_idx][0], wanted[*k_idx][0], wanted[*v_idx][0],
+                                wanted[*va_idx][0])) {
+            bool safe_convs = true;
+            for (const std::size_t ci : qkv_convs) {
+              const ggml_tensor* c_src = storage(wanted[ci][0]->src[0]);
+              const ggml_tensor* c_dst = storage(wanted[ci][0]);
+              if (c_src == storage(wanted[*k_idx][0]) || c_src == storage(wanted[*v_idx][0]) ||
+                  c_src == storage(wanted[*va_idx][0]) || c_dst == storage(wanted[*k_idx][0]) ||
+                  c_dst == storage(wanted[*v_idx][0]) || c_dst == storage(wanted[*va_idx][0])) {
+                safe_convs = false;
+                break;
+              }
+            }
+            if (safe_convs) {
+              for (const std::size_t ci : qkv_convs) {
+                const std::array c_one{ci};
+                if (auto e = emit("ggml.convert", wanted[ci], c_one); !e) return e;
+              }
+              // Optionally absorb immediately-following F32->F16 converts of K and V
+              // so cuBLASLt writes F16 K/V directly without F32 round-trip.
+              const auto c1 = next_real(*va_idx);
+              const auto c2 = c1 ? next_real(*c1) : std::nullopt;
+              if (c1 && c2 &&
+                  registry_.at(plan_.steps[*c1].implementation).name == "ggml.convert" &&
+                  registry_.at(plan_.steps[*c2].implementation).name == "ggml.convert" &&
+                  wanted[*c1].size() == 1 && wanted[*c2].size() == 1 &&
+                  wanted[*c1][0]->op == GGML_OP_CPY && wanted[*c2][0]->op == GGML_OP_CPY &&
+                  wanted[*c1][0]->type == GGML_TYPE_F16 && wanted[*c2][0]->type == GGML_TYPE_F16 &&
+                  wanted[*c1][0]->src[0] != nullptr && wanted[*c2][0]->src[0] != nullptr &&
+                  ggml_is_contiguous(wanted[*c1][0]) && ggml_is_contiguous(wanted[*c2][0]) &&
+                  ggml_is_contiguous(wanted[*c1][0]->src[0]) &&
+                  ggml_is_contiguous(wanted[*c2][0]->src[0])) {
+                std::size_t kc_idx = 0;
+                std::size_t vc_idx = 0;
+                bool matched_kv = false;
+                if (storage(wanted[*c1][0]->src[0]) == storage(wanted[*k_idx][0]) &&
+                    storage(wanted[*c2][0]->src[0]) == storage(wanted[*va_idx][0])) {
+                  kc_idx = *c1;
+                  vc_idx = *c2;
+                  matched_kv = true;
+                } else if (storage(wanted[*c2][0]->src[0]) == storage(wanted[*k_idx][0]) &&
+                           storage(wanted[*c1][0]->src[0]) == storage(wanted[*va_idx][0])) {
+                  kc_idx = *c2;
+                  vc_idx = *c1;
+                  matched_kv = true;
+                }
+                if (matched_kv && dead_tensor(wanted[*k_idx][0], wanted[kc_idx][0]) &&
+                    dead_tensor(wanted[*va_idx][0], wanted[vc_idx][0]) &&
+                    ggml_nelements(wanted[kc_idx][0]) == ggml_nelements(wanted[*k_idx][0]) &&
+                    ggml_nelements(wanted[vc_idx][0]) == ggml_nelements(wanted[*va_idx][0])) {
+                  const std::array origins{i, *a_idx, *k_idx, *v_idx, *va_idx, kc_idx, vc_idx};
+                  if (auto e =
+                          emit(kQkvCublasF16Name,
+                               {want[0], wanted[*a_idx][0], wanted[*k_idx][0], wanted[*v_idx][0],
+                                wanted[*va_idx][0], wanted[kc_idx][0], wanted[vc_idx][0]},
+                               origins);
+                      !e)
+                    return e;
+                  continue;
+                }
+              }
+              const std::array origins{i, *a_idx, *k_idx, *v_idx, *va_idx};
+              if (auto e = emit(kQkvCublasF16Name,
+                                {want[0], wanted[*a_idx][0], wanted[*k_idx][0], wanted[*v_idx][0],
+                                 wanted[*va_idx][0]},
+                                origins);
+                  !e)
+                return e;
+              continue;
+            }
+          }
           const std::array origins{i, *a_idx};
           if (auto e = emit(kMulMatCublasBiasName, {want[0], wanted[*a_idx][0]}, origins); !e)
             return e;
@@ -4597,8 +4752,311 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
     }
-    // 4. Packed same-shape F32 ggml.add -> llmp.add_vec4.
+    // 3b. llmp.mul_mat.mmvf_rows (F16, N in 1..8) [+ independent bias convert] + ggml.add (1D bias)
+    //     -> llmp.mul_mat_f16_vec_bias.
+    if ((impl.name == kMulMatVecFRows || plan_.steps[i].group == kMulMatGroupName) &&
+        want.size() == 1) {
+      bool is_mmvf_rows = impl.name == kMulMatVecFRows;
+      if (!is_mmvf_rows) {
+        const auto resolved = product(want[0]);
+        is_mmvf_rows = resolved.has_value() && *resolved == kMulMatVecFRows;
+      }
+      if (is_mmvf_rows) {
+        std::optional<std::size_t> bias_conv;
+        auto a_idx = next_real(i);
+        if (a_idx && registry_.at(plan_.steps[*a_idx].implementation).name == "ggml.convert" &&
+            wanted[*a_idx].size() == 1 && wanted[*a_idx][0]->op == GGML_OP_CPY &&
+            wanted[*a_idx][0]->src[0] != nullptr) {
+          const ggml_tensor* c_src = storage(wanted[*a_idx][0]->src[0]);
+          const ggml_tensor* c_dst = storage(wanted[*a_idx][0]);
+          if (c_src != storage(want[0]) && c_dst != storage(want[0]) &&
+              c_dst != storage(want[0]->src[0]) && c_dst != storage(want[0]->src[1])) {
+            bias_conv = a_idx;
+            a_idx = next_real(*bias_conv);
+          }
+        }
+        if (a_idx && registry_.at(plan_.steps[*a_idx].implementation).name == kAddName &&
+            wanted[*a_idx].size() == 1 && dead_tensor(want[0], wanted[*a_idx][0]) &&
+            MulMatF16VecBiasPairs(want[0], wanted[*a_idx][0])) {
+          if (bias_conv) {
+            const std::array c_one{*bias_conv};
+            if (auto e = emit("ggml.convert", wanted[*bias_conv], c_one); !e) return e;
+          }
+          const std::array origins{i, *a_idx};
+          if (auto e = emit(kMulMatF16VecBiasName, {want[0], wanted[*a_idx][0]}, origins); !e)
+            return e;
+          continue;
+        }
+      }
+    }
+    // 4. Packed same-shape F32 ggml.add [+ independent converts] + ggml.norm + ggml.mul + ggml.add
+    //    -> llmp.add_layer_norm_affine (keeps residual add live), else -> llmp.add_vec4.
     if (impl.name == kAddName && want.size() == 1 && AddVec4Pairs(want[0])) {
+      std::vector<std::size_t> hoisted_convs;
+      auto probe = next_real(i);
+      while (probe && hoisted_convs.size() < 2 &&
+             registry_.at(plan_.steps[*probe].implementation).name == "ggml.convert" &&
+             wanted[*probe].size() == 1 && wanted[*probe][0]->op == GGML_OP_CPY &&
+             wanted[*probe][0]->src[0] != nullptr) {
+        const ggml_tensor* c_src = storage(wanted[*probe][0]->src[0]);
+        const ggml_tensor* c_dst = storage(wanted[*probe][0]);
+        if (c_src == storage(want[0]) || c_dst == storage(want[0]) ||
+            c_dst == storage(want[0]->src[0]) || c_dst == storage(want[0]->src[1])) {
+          break;
+        }
+        hoisted_convs.push_back(*probe);
+        probe = next_real(*probe);
+      }
+      if (probe && registry_.at(plan_.steps[*probe].implementation).name == "ggml.norm" &&
+          wanted[*probe].size() == 1) {
+        const auto m_idx = next_real(*probe);
+        const auto a_idx = m_idx ? next_real(*m_idx) : std::nullopt;
+        if (m_idx && a_idx && registry_.at(plan_.steps[*m_idx].implementation).name == kMulName &&
+            registry_.at(plan_.steps[*a_idx].implementation).name == kAddName &&
+            wanted[*m_idx].size() == 1 && wanted[*a_idx].size() == 1 &&
+            mul_dead(*probe, wanted[*probe][0], wanted[*m_idx][0]) &&
+            mul_dead(*m_idx, wanted[*m_idx][0], wanted[*a_idx][0]) &&
+            AddLayerNormAffinePairs(want[0], wanted[*probe][0], wanted[*m_idx][0],
+                                    wanted[*a_idx][0])) {
+          for (const std::size_t ci : hoisted_convs) {
+            const std::array c_one{ci};
+            if (auto e = emit("ggml.convert", wanted[ci], c_one); !e) return e;
+          }
+          ggml_tensor* ln_res = want[0];
+          ggml_tensor* ln_norm = wanted[*probe][0];
+          ggml_tensor* ln_mul = wanted[*m_idx][0];
+          ggml_tensor* ln_add = wanted[*a_idx][0];
+          const ggml_tensor* ln_add_s = storage(ln_add);
+          const ggml_tensor* ln_res_s = storage(ln_res);
+          const ggml_tensor* ln_w_s =
+              storage(ln_mul->src[0] == ln_norm ? ln_mul->src[1] : ln_mul->src[0]);
+          const ggml_tensor* ln_b_s =
+              storage(ln_add->src[0] == ln_mul ? ln_add->src[1] : ln_add->src[0]);
+          std::vector<std::size_t> post_ln_convs;
+          auto after_ln = next_real(*a_idx);
+          while (after_ln && post_ln_convs.size() < 4 &&
+                 registry_.at(plan_.steps[*after_ln].implementation).name == "ggml.convert" &&
+                 wanted[*after_ln].size() == 1 && wanted[*after_ln][0]->op == GGML_OP_CPY &&
+                 wanted[*after_ln][0]->src[0] != nullptr) {
+            const ggml_tensor* c_src = storage(wanted[*after_ln][0]->src[0]);
+            const ggml_tensor* c_dst = storage(wanted[*after_ln][0]);
+            if (c_src == ln_add_s || c_src == ln_res_s || c_dst == ln_add_s || c_dst == ln_res_s ||
+                c_dst == storage(ln_res->src[0]) || c_dst == storage(ln_res->src[1]) ||
+                c_dst == ln_w_s || c_dst == ln_b_s)
+              break;
+            post_ln_convs.push_back(*after_ln);
+            after_ln = next_real(*after_ln);
+          }
+          const auto ln_dead_for = [&](std::initializer_list<const ggml_tensor*> consumers) {
+            for (const TensorId o : p_.outputs())
+              if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == ln_add_s) return false;
+            for (const TensorId k : p_.keep())
+              if (made_.at(k.v) != nullptr && storage(made_.at(k.v)) == ln_add_s) return false;
+            for (const auto& step_nodes : wanted) {
+              for (const ggml_tensor* n : step_nodes) {
+                if (n == nullptr) continue;
+                bool is_consumer = false;
+                for (const ggml_tensor* c : consumers) {
+                  if (n == c) {
+                    is_consumer = true;
+                    break;
+                  }
+                }
+                if (is_consumer) continue;
+                for (const auto* s_node : n->src) {
+                  if (storage(s_node) == ln_add_s) return false;
+                }
+                if (storage(n->view_src) == ln_add_s) return false;
+              }
+            }
+            return true;
+          };
+          if (after_ln && is_cublas_mm(*after_ln) &&
+              storage(wanted[*after_ln][0]->src[1]) == ln_add_s &&
+              ggml_nelements(wanted[*after_ln][0]->src[1]) == ggml_nelements(ln_add)) {
+            const std::size_t mm_i = *after_ln;
+            if (const auto mm_a = next_real(mm_i);
+                mm_a && registry_.at(plan_.steps[*mm_a].implementation).name == kAddName &&
+                wanted[*mm_a].size() == 1 && dead_tensor(wanted[mm_i][0], wanted[*mm_a][0]) &&
+                MulMatCublasBiasPairs(wanted[mm_i][0], wanted[*mm_a][0])) {
+              // 1. AddLayerNormAffine + MlpGeluF16 -> 9-node llmp.mlp_gelu_f16.
+              if (const auto g_idx = next_real(*mm_a);
+                  g_idx && registry_.at(plan_.steps[*g_idx].implementation).name == "ggml.unary" &&
+                  wanted[*g_idx].size() == 1 && wanted[*g_idx][0]->op == GGML_OP_UNARY &&
+                  ggml_get_unary_op(wanted[*g_idx][0]) == GGML_UNARY_OP_GELU &&
+                  dead_tensor(wanted[*mm_a][0], wanted[*g_idx][0]) &&
+                  ln_dead_for({wanted[mm_i][0]})) {
+                auto m2_idx = next_real(*g_idx);
+                std::optional<std::size_t> bias2_conv;
+                if (m2_idx &&
+                    registry_.at(plan_.steps[*m2_idx].implementation).name == "ggml.convert" &&
+                    wanted[*m2_idx].size() == 1 && wanted[*m2_idx][0]->op == GGML_OP_CPY &&
+                    wanted[*m2_idx][0]->src[0] != nullptr) {
+                  const ggml_tensor* c_src = storage(wanted[*m2_idx][0]->src[0]);
+                  const ggml_tensor* c_dst = storage(wanted[*m2_idx][0]);
+                  if (c_src != ln_add_s && c_src != ln_res_s && c_src != storage(wanted[mm_i][0]) &&
+                      c_src != storage(wanted[*mm_a][0]) && c_src != storage(wanted[*g_idx][0]) &&
+                      c_dst != ln_add_s && c_dst != ln_res_s && c_dst != storage(ln_res->src[0]) &&
+                      c_dst != storage(ln_res->src[1]) && c_dst != ln_w_s && c_dst != ln_b_s &&
+                      c_dst != storage(wanted[mm_i][0]) && c_dst != storage(wanted[*mm_a][0]) &&
+                      c_dst != storage(wanted[*g_idx][0]) &&
+                      c_dst != storage(wanted[mm_i][0]->src[0]) &&
+                      c_dst != storage(wanted[*mm_a][0]->src[1])) {
+                    bias2_conv = m2_idx;
+                    m2_idx = next_real(*bias2_conv);
+                  }
+                }
+                if (m2_idx && is_cublas_mm(*m2_idx)) {
+                  if (const auto a2_idx = next_real(*m2_idx);
+                      a2_idx &&
+                      registry_.at(plan_.steps[*a2_idx].implementation).name == kAddName &&
+                      wanted[*a2_idx].size() == 1 &&
+                      dead_tensor(wanted[*g_idx][0], wanted[*m2_idx][0]) &&
+                      dead_tensor(wanted[*m2_idx][0], wanted[*a2_idx][0]) &&
+                      MlpGeluF16Pairs(wanted[mm_i][0], wanted[*mm_a][0], wanted[*g_idx][0],
+                                      wanted[*m2_idx][0], wanted[*a2_idx][0])) {
+                    for (const std::size_t ci : post_ln_convs) {
+                      const std::array c_one{ci};
+                      if (auto e = emit("ggml.convert", wanted[ci], c_one); !e) return e;
+                    }
+                    if (bias2_conv) {
+                      const std::array c_one{*bias2_conv};
+                      if (auto e = emit("ggml.convert", wanted[*bias2_conv], c_one); !e) return e;
+                    }
+                    const std::array origins{i,     *probe, *m_idx,  *a_idx, mm_i,
+                                             *mm_a, *g_idx, *m2_idx, *a2_idx};
+                    if (auto e = emit(kMlpGeluF16Name,
+                                      {wanted[mm_i][0], wanted[*mm_a][0], wanted[*g_idx][0],
+                                       wanted[*m2_idx][0], wanted[*a2_idx][0], ln_res, ln_norm,
+                                       ln_mul, ln_add},
+                                      origins);
+                        !e)
+                      return e;
+                    continue;
+                  }
+                }
+              }
+              // 2. AddLayerNormAffine + QkvCublasF16 -> 9- or 11-node llmp.qkv_cublas_f16.
+              std::vector<std::size_t> qkv_convs;
+              const auto skip_qkv_convs = [&](std::size_t from) -> std::optional<std::size_t> {
+                auto p = next_real(from);
+                while (p && qkv_convs.size() < 4 &&
+                       registry_.at(plan_.steps[*p].implementation).name == "ggml.convert" &&
+                       wanted[*p].size() == 1 && wanted[*p][0]->op == GGML_OP_CPY &&
+                       wanted[*p][0]->src[0] != nullptr) {
+                  const ggml_tensor* c_src = storage(wanted[*p][0]->src[0]);
+                  const ggml_tensor* c_dst = storage(wanted[*p][0]);
+                  const ggml_tensor* q_bias_s = storage(wanted[*mm_a][0]->src[0] == wanted[mm_i][0]
+                                                            ? wanted[*mm_a][0]->src[1]
+                                                            : wanted[*mm_a][0]->src[0]);
+                  if (c_src == ln_add_s || c_src == ln_res_s || c_src == storage(wanted[mm_i][0]) ||
+                      c_src == storage(wanted[*mm_a][0]) || c_dst == ln_add_s ||
+                      c_dst == ln_res_s || c_dst == storage(ln_res->src[0]) ||
+                      c_dst == storage(ln_res->src[1]) || c_dst == ln_w_s || c_dst == ln_b_s ||
+                      c_dst == storage(wanted[mm_i][0]) || c_dst == storage(wanted[*mm_a][0]) ||
+                      c_dst == storage(wanted[mm_i][0]->src[0]) || c_dst == q_bias_s)
+                    break;
+                  qkv_convs.push_back(*p);
+                  p = next_real(*p);
+                }
+                return p;
+              };
+              const auto k_idx = skip_qkv_convs(*mm_a);
+              const auto v_idx =
+                  (k_idx && is_cublas_mm(*k_idx)) ? skip_qkv_convs(*k_idx) : std::nullopt;
+              const auto va_idx =
+                  (v_idx && is_cublas_mm(*v_idx)) ? skip_qkv_convs(*v_idx) : std::nullopt;
+              if (k_idx && v_idx && va_idx &&
+                  registry_.at(plan_.steps[*va_idx].implementation).name == kAddName &&
+                  wanted[*va_idx].size() == 1 &&
+                  dead_tensor(wanted[*v_idx][0], wanted[*va_idx][0]) &&
+                  QkvCublasF16Pairs(wanted[mm_i][0], wanted[*mm_a][0], wanted[*k_idx][0],
+                                    wanted[*v_idx][0], wanted[*va_idx][0]) &&
+                  ln_dead_for({wanted[mm_i][0], wanted[*k_idx][0], wanted[*v_idx][0]})) {
+                bool safe_convs = true;
+                for (const std::size_t ci : qkv_convs) {
+                  const ggml_tensor* c_src = storage(wanted[ci][0]->src[0]);
+                  const ggml_tensor* c_dst = storage(wanted[ci][0]);
+                  if (c_src == storage(wanted[*k_idx][0]) || c_src == storage(wanted[*v_idx][0]) ||
+                      c_src == storage(wanted[*va_idx][0]) || c_dst == storage(wanted[*k_idx][0]) ||
+                      c_dst == storage(wanted[*v_idx][0]) || c_dst == storage(wanted[*va_idx][0])) {
+                    safe_convs = false;
+                    break;
+                  }
+                }
+                if (safe_convs) {
+                  for (const std::size_t ci : post_ln_convs) {
+                    const std::array c_one{ci};
+                    if (auto e = emit("ggml.convert", wanted[ci], c_one); !e) return e;
+                  }
+                  for (const std::size_t ci : qkv_convs) {
+                    const std::array c_one{ci};
+                    if (auto e = emit("ggml.convert", wanted[ci], c_one); !e) return e;
+                  }
+                  const auto c1 = next_real(*va_idx);
+                  const auto c2 = c1 ? next_real(*c1) : std::nullopt;
+                  if (c1 && c2 &&
+                      registry_.at(plan_.steps[*c1].implementation).name == "ggml.convert" &&
+                      registry_.at(plan_.steps[*c2].implementation).name == "ggml.convert" &&
+                      wanted[*c1].size() == 1 && wanted[*c2].size() == 1 &&
+                      wanted[*c1][0]->op == GGML_OP_CPY && wanted[*c2][0]->op == GGML_OP_CPY &&
+                      wanted[*c1][0]->type == GGML_TYPE_F16 &&
+                      wanted[*c2][0]->type == GGML_TYPE_F16 && wanted[*c1][0]->src[0] != nullptr &&
+                      wanted[*c2][0]->src[0] != nullptr && ggml_is_contiguous(wanted[*c1][0]) &&
+                      ggml_is_contiguous(wanted[*c2][0]) &&
+                      ggml_is_contiguous(wanted[*c1][0]->src[0]) &&
+                      ggml_is_contiguous(wanted[*c2][0]->src[0])) {
+                    std::size_t kc_idx = 0;
+                    std::size_t vc_idx = 0;
+                    bool matched_kv = false;
+                    if (storage(wanted[*c1][0]->src[0]) == storage(wanted[*k_idx][0]) &&
+                        storage(wanted[*c2][0]->src[0]) == storage(wanted[*va_idx][0])) {
+                      kc_idx = *c1;
+                      vc_idx = *c2;
+                      matched_kv = true;
+                    } else if (storage(wanted[*c2][0]->src[0]) == storage(wanted[*k_idx][0]) &&
+                               storage(wanted[*c1][0]->src[0]) == storage(wanted[*va_idx][0])) {
+                      kc_idx = *c2;
+                      vc_idx = *c1;
+                      matched_kv = true;
+                    }
+                    if (matched_kv && dead_tensor(wanted[*k_idx][0], wanted[kc_idx][0]) &&
+                        dead_tensor(wanted[*va_idx][0], wanted[vc_idx][0]) &&
+                        ggml_nelements(wanted[kc_idx][0]) == ggml_nelements(wanted[*k_idx][0]) &&
+                        ggml_nelements(wanted[vc_idx][0]) == ggml_nelements(wanted[*va_idx][0])) {
+                      const std::array origins{i,      *probe, *m_idx,  *a_idx, mm_i,  *mm_a,
+                                               *k_idx, *v_idx, *va_idx, kc_idx, vc_idx};
+                      if (auto e = emit(kQkvCublasF16Name,
+                                        {wanted[mm_i][0], wanted[*mm_a][0], wanted[*k_idx][0],
+                                         wanted[*v_idx][0], wanted[*va_idx][0], wanted[kc_idx][0],
+                                         wanted[vc_idx][0], ln_res, ln_norm, ln_mul, ln_add},
+                                        origins);
+                          !e)
+                        return e;
+                      continue;
+                    }
+                  }
+                  const std::array origins{i,     *probe, *m_idx, *a_idx, mm_i,
+                                           *mm_a, *k_idx, *v_idx, *va_idx};
+                  if (auto e = emit(
+                          kQkvCublasF16Name,
+                          {wanted[mm_i][0], wanted[*mm_a][0], wanted[*k_idx][0], wanted[*v_idx][0],
+                           wanted[*va_idx][0], ln_res, ln_norm, ln_mul, ln_add},
+                          origins);
+                      !e)
+                    return e;
+                  continue;
+                }
+              }
+            }
+          }
+          const std::array origins{i, *probe, *m_idx, *a_idx};
+          if (auto e = emit(kAddLayerNormAffineName, {ln_res, ln_norm, ln_mul, ln_add}, origins);
+              !e)
+            return e;
+          continue;
+        }
+      }
       const bool paired_ahead =
           i + 1 < plan_.steps.size() && !consumed[i + 1] &&
           (registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused ||
@@ -7833,13 +8291,34 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 3)
         return Refused("a layer-norm-affine step without its three nodes");
       if (!measuring) valid = CheckLayerNormAffine(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kAddLayerNormAffineName) {
+      if (step.nodes.size() != 4)
+        return Refused("an add-layer-norm-affine step without its four nodes");
+      if (!measuring)
+        valid = CheckAddLayerNormAffine(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
     } else if (step.implementation == kAddBiasGeluErfName) {
       if (step.nodes.size() != 2) return Refused("an add-bias-gelu-erf step without its two nodes");
       if (!measuring) valid = CheckAddBiasGeluErf(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kMulMatCublasBiasName) {
-      if (step.nodes.size() != 2)
-        return Refused("a mul-mat-cublas-bias step without its two nodes");
-      if (!measuring) valid = CheckMulMatCublasBias(step.nodes[0], step.nodes[1]);
+      if (step.nodes.size() != 2 && step.nodes.size() != 3)
+        return Refused("a mul-mat-cublas-bias step without its two or three nodes");
+      if (!measuring)
+        valid = CheckMulMatCublasBias(step.nodes[0], step.nodes[1],
+                                      step.nodes.size() == 3 ? step.nodes[2] : nullptr);
+    } else if (step.implementation == kQkvCublasF16Name) {
+      if (step.nodes.size() != 5 && step.nodes.size() != 7 && step.nodes.size() != 9 &&
+          step.nodes.size() != 11)
+        return Refused("a qkv-cublas-f16 step without its five, seven, nine, or eleven nodes");
+      if (!measuring) {
+        const bool has_kv = step.nodes.size() == 7 || step.nodes.size() == 11;
+        const bool has_ln = step.nodes.size() == 9 || step.nodes.size() == 11;
+        const std::size_t ln_off = has_kv ? 7 : 5;
+        valid = CheckQkvCublasF16(
+            step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3], step.nodes[4],
+            has_kv ? step.nodes[5] : nullptr, has_kv ? step.nodes[6] : nullptr,
+            has_ln ? step.nodes[ln_off] : nullptr, has_ln ? step.nodes[ln_off + 1] : nullptr,
+            has_ln ? step.nodes[ln_off + 2] : nullptr, has_ln ? step.nodes[ln_off + 3] : nullptr);
+      }
     } else if (step.implementation == kAddVec4Name) {
       if (step.nodes.size() != 1) return Refused("an add-vec4 step without its node");
       if (!measuring) valid = CheckAddVec4(step.nodes[0]);
@@ -7856,11 +8335,20 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         return Refused("a transpose-add-transpose step without its three nodes");
       if (!measuring)
         valid = CheckTransposeAddTranspose(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kMulMatF16VecBiasName) {
+      if (step.nodes.size() != 2)
+        return Refused("a mul-mat-f16-vec-bias step without its two nodes");
+      if (!measuring) valid = CheckMulMatF16VecBias(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kMlpGeluF16Name) {
-      if (step.nodes.size() != 5) return Refused("an mlp-gelu-f16 step without its five nodes");
-      if (!measuring)
+      if (step.nodes.size() != 5 && step.nodes.size() != 9)
+        return Refused("an mlp-gelu-f16 step without its five or nine nodes");
+      if (!measuring) {
+        const bool has_ln = step.nodes.size() == 9;
         valid = CheckMlpGeluF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3],
-                                step.nodes[4]);
+                                step.nodes[4], has_ln ? step.nodes[5] : nullptr,
+                                has_ln ? step.nodes[6] : nullptr, has_ln ? step.nodes[7] : nullptr,
+                                has_ln ? step.nodes[8] : nullptr);
+      }
     } else if (step.implementation == kAddRmsNormMulName) {
       if (step.nodes.size() != 3) return Refused("an add/norm fusion without its three nodes");
       if (!measuring) valid = CheckAddRmsNormMul(step.nodes[0], step.nodes[1], step.nodes[2]);

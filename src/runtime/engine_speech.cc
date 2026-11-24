@@ -25,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1308,6 +1309,14 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
     chunk.reserve(end - first);
     MemoryCharge chunk_charge;
 
+    struct PendingMel {
+      std::size_t wi = 0;
+      std::size_t req_index = 0;
+      std::span<const float> slice;
+      std::expected<std::vector<float>, std::string> result = std::unexpected(std::string{});
+    };
+    std::vector<PendingMel> pending_mels;
+    pending_mels.reserve(end - first);
     for (std::size_t wi = first; wi < end; ++wi) {
       const auto& wd = window_descs[wi];
       const std::size_t r = wd.req_index;
@@ -1323,14 +1332,28 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       const auto slice = std::span<const float>(reqs[r].resampled)
                              .subspan(static_cast<std::size_t>(wd.start),
                                       static_cast<std::size_t>(wd.end - wd.start));
-      auto feats = chat::LogMelFeatures(slice, mel);
-      if (!feats) {
-        fail_request(r, Refusal(feats.error(), "file", "invalid_media"));
+      pending_mels.push_back({.wi = wi, .req_index = r, .slice = slice});
+    }
+    if (pending_mels.size() > 1) {
+      std::vector<std::jthread> workers;
+      workers.reserve(pending_mels.size() - 1);
+      for (std::size_t k = 1; k < pending_mels.size(); ++k) {
+        workers.emplace_back(
+            [&, k] { pending_mels[k].result = chat::LogMelFeatures(pending_mels[k].slice, mel); });
+      }
+      pending_mels[0].result = chat::LogMelFeatures(pending_mels[0].slice, mel);
+    } else if (pending_mels.size() == 1) {
+      pending_mels[0].result = chat::LogMelFeatures(pending_mels[0].slice, mel);
+    }
+    for (auto& pm : pending_mels) {
+      const std::size_t r = pm.req_index;
+      if (!pm.result) {
+        fail_request(r, Refusal(pm.result.error(), "file", "invalid_media"));
         continue;
       }
       ChunkWindow cw;
       cw.req_index = r;
-      const auto mel_raw = std::as_bytes(std::span<const float>(*feats));
+      const auto mel_raw = std::as_bytes(std::span<const float>(*pm.result));
       cw.port_bytes[0].assign(mel_raw.begin(), mel_raw.end());
       cw.port_bytes[3].resize(sizeof(std::int32_t));
       cw.port_bytes[4].resize(std::size_t{dec_layers} * sizeof(std::int32_t));
@@ -1547,9 +1570,9 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
               } else {
                 float best_val = -std::numeric_limits<float>::infinity();
                 for (std::size_t id = 0; id < max_id; ++id) {
-                  if (suppress[id] || (is_first && begin_suppress[id])) continue;
-                  if (raw[id] > best_val) {
-                    best_val = raw[id];
+                  const float v = raw[id];
+                  if (v > best_val && !suppress[id] && !(is_first && begin_suppress[id])) {
+                    best_val = v;
                     next = static_cast<std::int32_t>(id);
                   }
                 }

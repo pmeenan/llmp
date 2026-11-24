@@ -1197,8 +1197,17 @@ std::expected<Sunk, ir::VerifyError> Sinker::Run() {
   // The step's outputs and kept tensors, packed: the new graph's own, which
   // the map names (a lowering finds its ports through it).
   for (const TensorId o : g_.outputs()) {
-    const auto made = Materialize(o, true);
+    const auto orig_seg = g_.tensor(o).segment;
+    if (orig_seg != ir::kJoinedSegment) {
+      b_.SetOwner(orig_seg);
+    } else {
+      b_.SetJoined();
+    }
+    auto made = Materialize(o, true);
     if (!made) return std::unexpected(ir::VerifyError{.detail = "an output was not made"});
+    if (orig_seg != ir::kJoinedSegment && b_.tensor(*made).segment == ir::kJoinedSegment) {
+      made = b_.Cont(*made);
+    }
     vals_.at(o.v).mapped = *made;
     b_.Output(*made);
   }
