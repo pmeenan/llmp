@@ -1043,6 +1043,32 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     }
     return f;
   }
+  if (scheme == QuantScheme::kFp8Row) {
+    if (w.dims.size() != 2 || w.dtype != "F8_E4M3" || s.dtype != "F32" || p.tensor_scale ||
+        !((s.dims.size() == 1 && s.dims[0] == w.dims[0]) ||
+          (s.dims.size() == 2 && s.dims[0] == w.dims[0] && s.dims[1] == 1)) ||
+        w.dims[0] > std::numeric_limits<std::uint32_t>::max() ||
+        w.dims[1] > std::numeric_limits<std::uint32_t>::max()) {
+      return refuse("a per-row FP8 weight that is not E4M3 codes [N, K] with F32 [N] scales");
+    }
+    format::TensorFormat f{.layout = format::Layout::kSplit};
+    f.encoding = Encoding::kFp8Scaled;
+    f.params.fp8_inputs = false;
+    f.shape = {.ne = {w.dims[1], w.dims[0], 1, 1}, .rank = 2};
+    f.params.block_rows = 1;
+    f.params.block_cols = static_cast<std::uint32_t>(w.dims[1]);
+    const auto grid = format::Fp8ScaleShapeOf(f);
+    const auto parts = format::PartsOf(f);
+    const auto codes_part = parts ? parts->Find(PartRole::kCodes) : std::nullopt;
+    const auto scales_part = parts ? parts->Find(PartRole::kBlockScales) : std::nullopt;
+    if (!grid || grid->ne[0] != 1 || grid->ne[1] != w.dims[0] || !codes_part || !scales_part) {
+      return refuse("a per-row FP8 weight whose scale grid is not [1, N]");
+    }
+    if (codes_part->bytes != w.extent.bytes || scales_part->bytes != s.extent.bytes) {
+      return refuse("a per-row FP8 weight whose part sizes disagree with its source");
+    }
+    return f;
+  }
   if (w.dims.size() != 2 || s.dims.size() != 2) {
     return refuse("a scaled weight or its scales of other than two dimensions");
   }
@@ -1149,6 +1175,10 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
       return std::unexpected(q.error());
     }
     from_config = std::move(*q);
+  } else if (const auto fp8_wo = config.find("ideogram_fp8_weight_only");
+             fp8_wo && fp8_wo->is_bool() && fp8_wo->boolean()) {
+    from_config =
+        Quantization{.method = "fp8", .algorithm = "row_fp8", .scheme = QuantScheme::kFp8Row};
   }
   if (hf == nullptr) {
     return from_config;
@@ -2288,6 +2318,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     // One scalar scale is the 1 x 1 grid of the matrix's single block: the same
     // four bytes, described with the grid's two dimensions.
     if (*scheme == QuantScheme::kFp8Tensor) tensors[i].dims = {1, 1};
+    // Per-row F32 scale [N] is the [N, 1] grid of 1 x K blocks.
+    if (*scheme == QuantScheme::kFp8Row) tensors[i].dims = {tensors[*weight].dims[0], 1};
     if (pair.tensor_scale) {
       const std::size_t s2 = *pair.tensor_scale;
       if (described[s2] && tensors[s2].format != *f) {

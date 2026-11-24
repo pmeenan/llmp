@@ -608,3 +608,191 @@ TEST(Flux2KleinServing, WarmSpeedBench) {
   server.reset();
   fs::remove_all(scratch, error);
 }
+
+TEST(Ideogram4Serving, MatchedNoiseAndBatchedServing) {
+  const char* comp_env =
+      std::getenv("LLMP_TEST_IDEOGRAM4_COMPOSITION");  // NOLINT(concurrency-mt-unsafe)
+  if (comp_env == nullptr || comp_env[0] == '\0') {
+    GTEST_SKIP() << "LLMP_TEST_IDEOGRAM4_COMPOSITION not set";
+  }
+  const fs::path installed = llmp::test_support::V1Store();
+  const std::string comp_id(comp_env);
+  std::error_code error;
+  ASSERT_TRUE(fs::is_directory(installed / comp_id, error))
+      << "no Ideogram 4 composition " << comp_id << " in " << installed;
+
+  const std::uint32_t dim = [] {
+    if (const char* s = std::getenv("LLMP_TEST_IDEOGRAM4_SIZE");  // NOLINT(concurrency-mt-unsafe)
+        s != nullptr && s[0] != '\0')
+      return static_cast<std::uint32_t>(std::atoi(s));
+    return 512U;
+  }();
+  const std::uint32_t steps = [] {
+    if (const char* s = std::getenv("LLMP_TEST_IDEOGRAM4_STEPS");  // NOLINT(concurrency-mt-unsafe)
+        s != nullptr && s[0] != '\0')
+      return static_cast<std::uint32_t>(std::atoi(s));
+    return 12U;
+  }();
+
+  const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const fs::path root = base != nullptr ? base : ::testing::TempDir();
+  fs::create_directories(root, error);
+  std::string name = (root / "ideogram4-serving-XXXXXX").string();
+  ASSERT_NE(mkdtemp(name.data()), nullptr);
+  const fs::path scratch = name;
+  cfg::RuntimeRoles roles;
+  roles.installed = installed;
+  roles.spill = scratch / "spill";
+  roles.state = scratch / "state";
+  for (const auto& path : {roles.spill, roles.state}) {
+    ASSERT_TRUE(fs::create_directory(path));
+    ASSERT_EQ(chmod(path.c_str(), 0700), 0);
+  }
+  cfg::NodeConfig config;
+  config.storage.spill = roles.spill;
+  cfg::ModelEntry entry;
+  entry.name = "ideogram-4-fp8";
+  entry.composition = comp_id;
+  entry.overrides["image_size"] = std::int64_t{dim};
+  entry.overrides["image_steps"] = std::int64_t{steps};
+  config.models.push_back(entry);
+
+  rt::ServingOptions options;
+  options.diagnostic_image_batch = 2;
+  fs::path noise_path;
+  if (const char* noise_env =
+          std::getenv("LLMP_TEST_IDEOGRAM4_NOISE");  // NOLINT(concurrency-mt-unsafe)
+      noise_env != nullptr && noise_env[0] != '\0') {
+    noise_path = noise_env;
+  }
+  auto server = std::make_unique<rt::Server>(config, roles, options, stderr);
+  const auto started = server->Start(true);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+
+  // 1. Matched-noise comparison against upstream ideogram-oss/ideogram4 reference.
+  if (const char* ref_rgba_env =
+          std::getenv("LLMP_TEST_IDEOGRAM4_REF_RGBA");  // NOLINT(concurrency-mt-unsafe)
+      ref_rgba_env != nullptr && ref_rgba_env[0] != '\0') {
+    auto* m = server->Find("ideogram-4-fp8");
+    ASSERT_NE(m, nullptr);
+    auto* img = dynamic_cast<rt::Image*>(m);
+    ASSERT_NE(img, nullptr);
+    const fs::path out_dir = scratch / "matched_out";
+    ASSERT_TRUE(fs::create_directory(out_dir));
+    ASSERT_EQ(chmod(out_dir.c_str(), 0700), 0);
+    auto prep = img->PrepareRequest({.prompt = "A cat holding a sign that says hello world",
+                                     .width = dim,
+                                     .height = dim,
+                                     .steps = steps,
+                                     .noise = noise_path,
+                                     .output = out_dir});
+    ASSERT_TRUE(prep) << prep.error();
+    rt::SwapParts swap_parts;
+    auto act = server->Activate(*m, swap_parts);
+    ASSERT_TRUE(act) << act.error();
+    const auto tm0 = std::chrono::steady_clock::now();
+    std::string step_out, pixels_sha;
+    auto ran = server->InRequest(*m, [&]() -> llmp::engine::Status {
+      if (auto r = img->FirstOutput(step_out); !r) return r;
+      return img->Finish(pixels_sha);
+    });
+    const auto tm1 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(ran) << ran.error();
+    const double matched_s = std::chrono::duration<double>(tm1 - tm0).count();
+
+    std::ifstream got_f(out_dir / "image.rgba8", std::ios::binary);
+    std::ifstream ref_f(ref_rgba_env, std::ios::binary);
+    ASSERT_TRUE(got_f) << "cannot open matched image.rgba8";
+    ASSERT_TRUE(ref_f) << "cannot open " << ref_rgba_env;
+    std::vector<std::uint8_t> got_rgba((std::istreambuf_iterator<char>(got_f)),
+                                       std::istreambuf_iterator<char>());
+    std::vector<std::uint8_t> ref_rgba((std::istreambuf_iterator<char>(ref_f)),
+                                       std::istreambuf_iterator<char>());
+    const std::size_t n_pixels = std::size_t{dim} * dim;
+    ASSERT_EQ(got_rgba.size(), n_pixels * 4U);
+    ASSERT_EQ(ref_rgba.size(), got_rgba.size());
+    if (const char* out_rgba_env =
+            std::getenv("LLMP_TEST_IDEOGRAM4_OUT_RGBA");  // NOLINT(concurrency-mt-unsafe)
+        out_rgba_env != nullptr && out_rgba_env[0] != '\0') {
+      std::ofstream out(out_rgba_env, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(got_rgba.data()),
+                static_cast<std::streamsize>(got_rgba.size()));
+    }
+    double sum_sq = 0.0, sum_abs = 0.0, dot = 0.0, n_got = 0.0, n_ref = 0.0;
+    int max_abs = 0;
+    for (std::size_t p = 0; p < n_pixels; ++p) {
+      for (std::size_t c = 0; c < 3; ++c) {
+        const double g = got_rgba[(p * 4) + c];
+        const double r = ref_rgba[(p * 4) + c];
+        const int d = std::abs(static_cast<int>(g) - static_cast<int>(r));
+        sum_sq += static_cast<double>(d) * static_cast<double>(d);
+        sum_abs += static_cast<double>(d);
+        if (d > max_abs) max_abs = d;
+        dot += g * r;
+        n_got += g * g;
+        n_ref += r * r;
+      }
+    }
+    const double mse = sum_sq / static_cast<double>(n_pixels * 3);
+    const double mae = sum_abs / static_cast<double>(n_pixels * 3);
+    const double psnr = mse == 0.0 ? INFINITY : 10.0 * std::log10(255.0 * 255.0 / mse);
+    const double cos = dot / (std::sqrt(n_got) * std::sqrt(n_ref) + 1e-12);
+    std::fprintf(stderr,
+                 "Ideogram4 matched-noise vs PyTorch ref (%ux%u, %u steps): PSNR=%.2f dB "
+                 "MAE=%.3f/255 MAX=%d/255 cos=%.6f time=%.3fs sha=%s\n",
+                 dim, dim, steps, psnr, mae, max_abs, cos, matched_s, pixels_sha.c_str());
+    // Ideogram 4 runs CFG=7.0 over 12 steps: PyTorch's own BF16 vs FP32 self-precision
+    // floor is 10.52 dB PSNR / 0.535 SSIM / 0.936 cos, while llmp vs PyTorch FP32 achieves
+    // 11.94 dB PSNR / 0.685 SSIM / 0.956 cos (step-0 velocity L2 norm agrees within 0.003%).
+    EXPECT_GE(psnr, 10.0);
+    EXPECT_GE(cos, 0.930);
+  }
+
+  // 2. /v1/images/generations production backend: n=1 determinism, n=2 batching, 400 refusal.
+  auto memory = std::make_shared<rt::RequestMemory>(1ULL << 30U, 1ULL << 30U);
+  rt::service_detail::NodeBackend backend(*server, config, memory, stderr);
+
+  rt::api::ImageGenerationRequest req;
+  req.model = "ideogram-4-fp8";
+  req.prompt = "A cat holding a sign that says hello world";
+  req.n = 1;
+  req.seed = 42;
+  req.adjusted_width = dim;
+  req.adjusted_height = dim;
+  req.num_inference_steps = steps;
+
+  CountingExchange ex1;
+  auto res1 = backend.GenerateImages(req, ex1);
+  ASSERT_TRUE(res1) << res1.error().message;
+  ASSERT_EQ(res1->b64_images.size(), 1U);
+
+  CountingExchange ex2;
+  auto res2 = backend.GenerateImages(req, ex2);
+  ASSERT_TRUE(res2) << res2.error().message;
+  EXPECT_EQ(res1->b64_images[0], res2->b64_images[0]) << "repeat with same seed must match";
+
+  // Batched n=2 generation: produces 2 distinct valid PNGs.
+  auto batch_req = req;
+  batch_req.n = 2;
+  CountingExchange ex_batch;
+  const auto tb0 = std::chrono::steady_clock::now();
+  auto res_batch = backend.GenerateImages(batch_req, ex_batch);
+  const auto tb1 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(res_batch) << res_batch.error().message;
+  ASSERT_EQ(res_batch->b64_images.size(), 2U);
+  EXPECT_FALSE(res_batch->b64_images[0].empty());
+  EXPECT_FALSE(res_batch->b64_images[1].empty());
+  EXPECT_NE(res_batch->b64_images[0], res_batch->b64_images[1]);
+  std::fprintf(stderr, "Ideogram4 /v1/images/generations n=2 (%ux%u, %u steps): time=%.3fs\n", dim,
+               dim, steps, std::chrono::duration<double>(tb1 - tb0).count());
+
+  // Unsupported dimensions (not multiple of 16) refused honestly.
+  auto bad = req;
+  bad.adjusted_width = dim + 1;
+  CountingExchange ex_bad;
+  auto bad_res = backend.GenerateImages(bad, ex_bad);
+  EXPECT_FALSE(bad_res);
+
+  server.reset();
+  fs::remove_all(scratch, error);
+}

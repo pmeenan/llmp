@@ -20,6 +20,7 @@
 
 #include "spec/expr.h"
 #include "spec/mappings/flux2_klein.h"
+#include "spec/mappings/ideogram4.h"
 #include "spec/mappings/ming_image.h"
 #include "spec/mappings/qwen_image.h"
 
@@ -70,6 +71,9 @@ constexpr std::array kSchema{
     Schema{kImageTextKind, "pad_token_id", Type::kInt, 0, kWide, 0, 0, false, true},
     Schema{kImageTextKind, "hidden_layer_stride", Type::kInt, 1, 4096, 0, 0, false, true},
     Schema{kImageTextKind, "hidden_layer_count", Type::kInt, 1, 64, 0, 0, false, true},
+    Schema{kImageTextKind, "hidden_layer_first", Type::kInt, 1, 4096, 0, 0, false, true},
+    Schema{kImageTextKind, "hidden_layer_last", Type::kInt, 1, 4096, 0, 0, false, true},
+    Schema{kImageTextKind, "hidden_layer_interleave", Type::kInt, 0, 1, 0, 0, false, true},
     // Optional connector transformer (e.g., Ming-Image's Qwen2 connector).
     Schema{kImageConnectorKind, "layers", Type::kInt, 1, 4096},
     Schema{kImageConnectorKind, "width", Type::kInt, 1, kWide},
@@ -88,7 +92,9 @@ constexpr std::array kSchema{
     Schema{kImageFlowKind, "single_blocks", Type::kInt, 0, 4096, 0, 0, false, true},
     Schema{kImageFlowKind, "heads", Type::kInt, 1, 4096},
     Schema{kImageFlowKind, "head_dim", Type::kInt, 2, 4096},
-    Schema{kImageFlowKind, "mlp_ratio", Type::kInt, 1, 64},
+    Schema{kImageFlowKind, "mlp_ratio", Type::kInt, 1, 64, 0, 0, false, true},
+    Schema{kImageFlowKind, "mlp_width", Type::kInt, 1, kWide, 0, 0, false, true},
+    Schema{kImageFlowKind, "adaln_dim", Type::kInt, 1, 65536, 0, 0, false, true},
     Schema{kImageFlowKind, "in_channels", Type::kInt, 1, 65536},
     Schema{kImageFlowKind, "out_channels", Type::kInt, 1, 65536},
     Schema{kImageFlowKind, "context", Type::kInt, 1, kWide},
@@ -100,6 +106,8 @@ constexpr std::array kSchema{
     Schema{kImageFlowKind, "timestep_scale", Type::kReal, 1, kBig},
     Schema{kImageFlowKind, "timestep_period", Type::kReal, 2, kBig},
     Schema{kImageFlowKind, "patch_size", Type::kInt, 1, 64, 0, 0, false, true},
+    // Optional unconditional flow transformer (asymmetric CFG, e.g. Ideogram 4).
+    Schema{kImageUncondFlowKind, "blocks", Type::kInt, 1, 4096},
     // The flow-matching schedule.
     Schema{kImageScheduleKind, "train_timesteps", Type::kInt, 1, kWide},
     Schema{kImageScheduleKind, "base_image_seq_len", Type::kInt, 1, kWide},
@@ -205,7 +213,7 @@ std::uint64_t WidthOf(const Stage& stage, const model::ImageProfile& p) {
   if (kind == kImageTextKind) return p.text.width;
   if (kind == kImageConnectorKind) return p.connector.width;
   if (kind == kImageMlpKind) return p.text.width;
-  if (kind == kImageFlowKind) return p.denoiser.width;
+  if (kind == kImageFlowKind || kind == kImageUncondFlowKind) return p.denoiser.width;
   return p.vae.PackedChannels();
 }
 
@@ -242,10 +250,11 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
 // ----------------------------------------------------------------- mappings
 
 std::span<const ImageMapping* const> ImageMappings() {
-  static const std::array<const ImageMapping*, 3> kAll{
+  static const std::array<const ImageMapping*, 4> kAll{
       &mappings::QwenImage21Mapping(),
       &mappings::MingImageMapping(),
       &mappings::Flux2KleinMapping(),
+      &mappings::Ideogram4Mapping(),
   };
   return kAll;
 }
@@ -322,7 +331,8 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
   for (std::size_t i = 0; i < m.host_inputs.size(); ++i) {
     const auto& input = m.host_inputs[i];
     if (input.stage >= m.components.size() ||
-        static_cast<unsigned>(input.value) > static_cast<unsigned>(ImageInputValue::kLatentAffine))
+        static_cast<unsigned>(input.value) >
+            static_cast<unsigned>(ImageInputValue::kEulerDeltaUncond))
       return Refused("an image host input's stage or semantic value");
     for (std::size_t j = 0; j < i; ++j)
       if (m.host_inputs[j].stage == input.stage && m.host_inputs[j].slot == input.slot)
@@ -656,10 +666,20 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         if (has_stride) {
           const auto stride = integer(ref, "hidden_layer_stride");
           const auto count = integer(ref, "hidden_layer_count");
-          if (std::uint64_t{stride} * count > p.text.layers)
-            return Refused("text hidden_layer taps exceed layer count");
-          for (std::uint32_t t = 1; t <= count; ++t) p.text.hidden_layers.push_back(t * stride);
+          const auto first =
+              ref.Find("hidden_layer_first") ? integer(ref, "hidden_layer_first") : stride;
+          const bool has_last = ref.Find("hidden_layer_last") != nullptr;
+          const auto last = has_last ? integer(ref, "hidden_layer_last") : 0U;
+          for (std::uint32_t t = 0; t < count; ++t) {
+            const std::uint32_t layer_id =
+                (has_last && t + 1 == count) ? last : first + (t * stride);
+            if (layer_id == 0 || layer_id > p.text.layers)
+              return Refused("text hidden_layer taps exceed layer count");
+            p.text.hidden_layers.push_back(layer_id);
+          }
         }
+        if (ref.Find("hidden_layer_interleave"))
+          p.text.hidden_layer_interleave = integer(ref, "hidden_layer_interleave") != 0;
       } else if (ref.kind == kImageConnectorKind) {
         p.connector = {.layers = integer(ref, "layers"),
                        .width = integer(ref, "width"),
@@ -681,12 +701,18 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         d.heads = integer(ref, "heads");
         d.head_dim = integer(ref, "head_dim");
         const std::uint64_t width = std::uint64_t{d.heads} * d.head_dim;
-        const std::uint64_t mlp = width * integer(ref, "mlp_ratio");
+        const bool has_ratio = ref.Find("mlp_ratio") != nullptr;
+        const bool has_mlp_w = ref.Find("mlp_width") != nullptr;
+        if (has_ratio == has_mlp_w)
+          return Refused("the flow transformer requires exactly one of mlp_ratio or mlp_width");
+        const std::uint64_t mlp = has_mlp_w ? std::uint64_t{integer(ref, "mlp_width")}
+                                            : width * integer(ref, "mlp_ratio");
         constexpr std::uint64_t kMostWidth = std::uint64_t{1} << 24U;
         if (width > kMostWidth || mlp > kMostWidth)
           return Refused("the flow transformer's width overflows");
         d.width = static_cast<std::uint32_t>(width);
         d.mlp = static_cast<std::uint32_t>(mlp);
+        if (ref.Find("adaln_dim")) d.adaln_dim = integer(ref, "adaln_dim");
         d.in_channels = integer(ref, "in_channels");
         d.out_channels = integer(ref, "out_channels");
         d.context = integer(ref, "context");
@@ -701,6 +727,9 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         d.timestep_scale = ToFloat(real(ref, "timestep_scale"));
         d.timestep_period = real(ref, "timestep_period");
         if (ref.Find("patch_size") != nullptr) d.patch_size = integer(ref, "patch_size");
+      } else if (ref.kind == kImageUncondFlowKind) {
+        if (flow && integer(ref, "blocks") != p.denoiser.blocks)
+          return Refused("unconditional flow transformer blocks differ from conditional");
       } else if (ref.kind == kImageScheduleKind) {
         schedule = true;
         p.scheduler = {

@@ -1028,10 +1028,14 @@ std::optional<api::Error> ImageRequestRefusal(const api::ImageGenerationRequest&
                    "unsupported_negative_prompt", "negative_prompt");
   }
   if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f ||
-      (request.has_guidance_scale && request.guidance_scale != 1.0f)) {
-    return Failure(400,
-                   "guidance_scale is not supported by this unguided image generation pipeline",
-                   "unsupported_guidance_scale", "guidance_scale");
+      (request.has_guidance_scale &&
+       (img->uses_preset_guidance() || request.guidance_scale != 1.0f))) {
+    return Failure(
+        400,
+        img->uses_preset_guidance()
+            ? "guidance_scale is not supported; this pipeline uses a preset guidance schedule"
+            : "guidance_scale is not supported by this unguided image generation pipeline",
+        "unsupported_guidance_scale", "guidance_scale");
   }
   return std::nullopt;
 }
@@ -1159,6 +1163,10 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
         if (first_edit && jobs[j].member != jobs[wave.front()].member &&
             (cur_req.prompt != first_req.prompt ||
              cur_req.reference_images != first_req.reference_images)) {
+          continue;
+        }
+        if (!first_edit && !image.supports_mixed_prompt_batch() &&
+            jobs[j].member != jobs[wave.front()].member && cur_req.prompt != first_req.prompt) {
           continue;
         }
       }

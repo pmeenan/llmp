@@ -58,8 +58,11 @@ struct ImageTextProfile {
   std::uint32_t max_sequence_length = 0;
   std::uint32_t pad_token_id = 0;
   // Optional 1-based intermediate hidden-state layers to concatenate along channels
-  // (empty = final layer only; Flux2Klein = {9, 18, 27}).
+  // (empty = final layer only; Flux2Klein = {9, 18, 27}; Ideogram 4 = {1,4,...,36}).
   std::vector<std::uint32_t> hidden_layers{};
+  // When true, interleave tapped layers inside each channel (channel h*T + t),
+  // matching torch.stack(taps, 0).permute(1, 2, 3, 0).reshape(B, L, H*T).
+  bool hidden_layer_interleave = false;
 
   std::uint32_t ActiveLayers() const {
     if (hidden_layers.empty()) return layers;
@@ -97,6 +100,7 @@ struct ImageDenoiserProfile {
   float timestep_scale = 0.0f;
   double timestep_period = 0.0;
   std::uint32_t patch_size = 1;
+  std::uint32_t adaln_dim = 0;  // Optional AdaLN bottleneck width (512 for Ideogram 4)
 };
 
 // The VAE's decoder.
@@ -427,6 +431,35 @@ std::vector<float> MingTimestepSinusoid(const ImageDenoiserProfile& p, float sig
 // L_text prompt tokens + [image_start, Q query tokens, image_end].
 std::vector<std::array<std::int32_t, 4>> MingMllmPositions(std::uint32_t text_rows,
                                                            std::uint32_t query_tokens);
+
+// Ideogram 4 resolution-aware logit-normal schedule:
+// sigmas[k] = t_k (k = 0..steps) descending from ~1 to ~0, with
+// mean = mu + 0.5 * log((H * W) / (512 * 512)), logsnr in [-15, 18].
+std::expected<ImageSchedule, std::string> Ideogram4SchedulerSigmas(std::uint32_t height,
+                                                                   std::uint32_t width,
+                                                                   std::uint32_t steps,
+                                                                   double mu = 0.0,
+                                                                   double std_dev = 1.75);
+
+// Ideogram 4 per-step guidance weights (in execution order, step 0 = first step):
+// V4_QUALITY_48 (45x7 + 3x3), V4_DEFAULT_20 (18x7 + 2x3), V4_TURBO_12 (11x7 + 1x3),
+// or constant guidance_scale for other step counts.
+std::vector<float> Ideogram4GuidanceSchedule(std::uint32_t steps, float guidance_scale = 7.0f);
+
+// Ideogram 4 scalar timestep sinusoid: scaled = 1e4 * t, half = dim / 2,
+// freq[i] = exp(-i * log(1e4) / (half - 1)), [sin, cos], BF16-rounded to F32.
+std::vector<float> Ideogram4TimestepSinusoid(std::uint32_t dim, float t);
+
+// Ideogram 4 interleaved M-RoPE 4-plane positions [t, h, w, t]:
+// text tokens 0..text_rows-1 at (i, i, i, i); image tokens at (65536, 65536+h, 65536+w, 65536).
+std::vector<std::array<std::int32_t, 4>> Ideogram4Positions(std::uint32_t text_rows,
+                                                            std::uint32_t grid_h,
+                                                            std::uint32_t grid_w,
+                                                            bool include_text);
+
+// Ideogram 4 128-channel packed latent denormalization constants (z * scale + shift).
+std::span<const float, 128> Ideogram4LatentShift();
+std::span<const float, 128> Ideogram4LatentScale();
 
 // The text encoder's rotary tables for positions 0..rows-1 (all three
 // M-RoPE sections equal for text): BF16 bits [rows, head_dim] of cos and of

@@ -55,10 +55,10 @@ std::expected<void, std::string> ValidateImageStageOutputs(
       denoiser
           ? components::SpatialShape{1, dimensions->rows, profile.vae.PackedChannels(), images}
           : components::SpatialShape{geometry.width, geometry.height, profile.vae.out_channels, 1};
-  const auto ports = denoiser ? 2U : images;
+  const bool valid_count =
+      denoiser ? (outputs.size() == 1U || outputs.size() == 2U) : (outputs.size() == images);
   std::uint32_t at = 0;
-  if (images == 0 || outputs.size() != ports ||
-      std::ranges::any_of(outputs, [&](const auto& output) {
+  if (images == 0 || !valid_count || std::ranges::any_of(outputs, [&](const auto& output) {
         return output.owner != (denoiser ? 0U : at++) || output.shape != expected;
       }))
     return std::unexpected(

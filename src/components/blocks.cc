@@ -1366,12 +1366,12 @@ std::expected<SpatialShape, std::string> EmbeddingSpatialShape(
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
   if (instance.site != Site::kLayer || instance.params.Real("scale") != 1.0 || auxiliary ||
-      shape != SpatialShape{1, shape.height, 1, 1} ||
-      !SpatialElements({1, shape.height, instance.stage.width, 1}))
+      shape.width != 1 || shape.channels != 1 || shape.images == 0 ||
+      !SpatialElements({1, shape.height, instance.stage.width, shape.images}))
     return std::unexpected("spatial token embedding requires unit-scale row IDs");
   if (instance.params.Flag("norm_weight"))
     return std::unexpected("spatial token embedding has no weighted norm");
-  return SpatialShape{1, shape.height, instance.stage.width, 1};
+  return SpatialShape{1, shape.height, instance.stage.width, shape.images};
 }
 
 std::expected<void, std::string> EmbeddingSpatialReference(SpatialRefIO& io) {
@@ -1388,7 +1388,7 @@ std::expected<void, std::string> EmbeddingSpatialReference(SpatialRefIO& io) {
   if (table.size() < out->channels || table.size() % out->channels != 0)
     return std::unexpected("spatial embedding reference table differs");
   const auto vocab = table.size() / out->channels;
-  ref.segments = {{.rows = static_cast<std::uint32_t>(io.shape.height)}};
+  ref.segments = {{.rows = static_cast<std::uint32_t>(io.shape.height * io.shape.images)}};
   ref.tokens.reserve(io.input.size());
   for (double v : io.input) {
     if (!std::isfinite(v) || v < 0 || v != std::trunc(v) || static_cast<std::uint64_t>(v) >= vocab)

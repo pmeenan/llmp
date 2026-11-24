@@ -3309,6 +3309,122 @@ TEST(SpatialComponentsTest, Flux2SpatialAttention4DRoPESwiGLUAndLinearGateMatchR
     ASSERT_TRUE(actual);
     for (std::size_t i = 0; i < 8; ++i) EXPECT_NEAR((*actual)[i], c[i] + g[i] * x[i], 1e-5);
   }
+  // 4. attention.spatial with rope_mode="imrope" (interleaved M-RoPE, batched images=2).
+  {
+    spec::Stage stage{.name = "imrope", .role = spec::StageRole::kDenoiser, .artifact = 0};
+    stage.stream.width = 64;  // 2 heads * 32 head_dim (16 pairs: sections {4, 4, 4, 4})
+    stage.layers.push_back({.components = {{.kind = "attention.spatial",
+                                            .version = 1,
+                                            .params = {{"heads", std::int64_t{2}},
+                                                       {"rope_axis0", std::int64_t{4}},
+                                                       {"rope_axis1", std::int64_t{4}},
+                                                       {"rope_axis2", std::int64_t{4}},
+                                                       {"rope_axis3", std::int64_t{4}},
+                                                       {"rope_base", 5000000.0},
+                                                       {"rope_mode", std::string("imrope")}}}}});
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::array<std::span<const BoundTensor>, 1> tables{};
+    const std::array owners{SpatialOwner{0, {1, 4, 192, 2}}};
+    const std::array inputs{SpatialInput{0, 0, {8, 4, 1, 1}, format::Encoding::kI32}};
+    const std::array links{SpatialLink{.input = 0, .carry_port = 0}};
+    Budget budget;
+    auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(),
+                                  {.links = links, .inputs = inputs});
+    ASSERT_TRUE(graph) << Failed(graph).value_or("");
+    auto exec = ref::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec) << Failed(exec, &ref::ExecFailure::detail).value_or("");
+    std::vector<float> x(2 * 4 * 192);
+    for (std::size_t i = 0; i < x.size(); ++i)
+      x[i] = static_cast<float>(std::sin(0.07 * static_cast<double>(i) + 0.3));
+    const std::array<std::int64_t, 32> pos{
+        0, 1, 65536, 65536, 0, 1, 65536, 65536,  // t
+        0, 1, 65536, 65537, 0, 1, 65536, 65537,  // h
+        0, 1, 65536, 65536, 0, 1, 65537, 65537,  // w
+        0, 1, 65536, 65536, 0, 1, 65536, 65536,  // tail = t
+    };
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], x));
+    ASSERT_TRUE(exec->BindInts(graph->graph().inputs()[1], pos));
+    ASSERT_TRUE(exec->Run());
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual);
+    auto instances = InstancesOf(model, 0);
+    ASSERT_TRUE(instances);
+    std::vector<double> x_d(x.begin(), x.end());
+    std::vector<double> pos_d(pos.begin(), pos.end());
+    SpatialRefIO oracle{.instance = instances->layers[0][0],
+                        .shape = {1, 4, 192, 2},
+                        .input = x_d,
+                        .carry = pos_d,
+                        .carry_shape = SpatialShape{8, 4, 1, 1}};
+    ASSERT_TRUE(RunSpatialReference(oracle));
+    ASSERT_EQ(actual->size(), oracle.output.size());
+    for (std::size_t i = 0; i < actual->size(); ++i)
+      EXPECT_NEAR((*actual)[i], oracle.output[i], 1e-4);
+  }
+  // 5. unpatchify.spatial with patch_first=true ((ph, pw, C) -> (C, H*2, W*2), images=2).
+  {
+    spec::Stage stage{.name = "unpatch", .role = spec::StageRole::kVae, .artifact = 0};
+    stage.stream.width = 12;
+    stage.layers.push_back(
+        {.components = {{.kind = "unpatchify.spatial",
+                         .version = 1,
+                         .params = {{"patch_size", std::int64_t{2}}, {"patch_first", true}}}}});
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::array<std::span<const BoundTensor>, 1> tables{};
+    const std::array owners{SpatialOwner{0, {2, 3, 12, 2}}};
+    Budget budget;
+    auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(), {});
+    ASSERT_TRUE(graph) << Failed(graph).value_or("");
+    auto exec = ref::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec);
+    std::vector<float> x(2 * 3 * 12 * 2);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i + 1);
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], x));
+    ASSERT_TRUE(exec->Run());
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual);
+    auto instances = InstancesOf(model, 0);
+    ASSERT_TRUE(instances);
+    std::vector<double> x_d(x.begin(), x.end());
+    SpatialRefIO oracle{.instance = instances->layers[0][0], .shape = {2, 3, 12, 2}, .input = x_d};
+    ASSERT_TRUE(RunSpatialReference(oracle));
+    ASSERT_EQ(actual->size(), oracle.output.size());
+    for (std::size_t i = 0; i < actual->size(); ++i)
+      EXPECT_NEAR((*actual)[i], oracle.output[i], 1e-6);
+  }
+  // 6. reshape.spatial with interleave_groups=3 (interleaves 3 tapped layers per channel).
+  {
+    spec::Stage stage{.name = "interleave", .role = spec::StageRole::kTextEncoder, .artifact = 0};
+    stage.stream.width = 12;
+    stage.layers.push_back({.components = {{.kind = "reshape.spatial",
+                                            .version = 1,
+                                            .params = {{"interleave_groups", std::int64_t{3}}}}}});
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::array<std::span<const BoundTensor>, 1> tables{};
+    const std::array owners{SpatialOwner{0, {1, 2, 12, 2}}};
+    Budget budget;
+    auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(), {});
+    ASSERT_TRUE(graph) << Failed(graph).value_or("");
+    auto exec = ref::Executor::Create(graph->graph());
+    ASSERT_TRUE(exec);
+    std::vector<float> x(2 * 12 * 2);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i + 1);
+    ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], x));
+    ASSERT_TRUE(exec->Run());
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual);
+    auto instances = InstancesOf(model, 0);
+    ASSERT_TRUE(instances);
+    std::vector<double> x_d(x.begin(), x.end());
+    SpatialRefIO oracle{.instance = instances->layers[0][0], .shape = {1, 2, 12, 2}, .input = x_d};
+    ASSERT_TRUE(RunSpatialReference(oracle));
+    ASSERT_EQ(actual->size(), oracle.output.size());
+    for (std::size_t i = 0; i < actual->size(); ++i)
+      EXPECT_NEAR((*actual)[i], oracle.output[i], 1e-6);
+  }
 }
 
 }  // namespace

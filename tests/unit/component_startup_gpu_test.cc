@@ -407,12 +407,32 @@ class StubImage final : public rt::Image {
   const llmp::catalog::Closure& everything() const override { return paged_.fence_closure(); }
   std::uint64_t weight_read_bytes() const override { return 4096; }
 
+  std::size_t batch_capacity() const override { return capacity; }
+  bool supports_mixed_prompt_batch() const override { return allow_mixed_prompt_batch; }
+  bool uses_preset_guidance() const override { return preset_guidance; }
+
   rt::Status PrepareRequest(const rt::ImageInput& input) override {
+    prepared_wave_sizes.push_back(1);
+    prepared_outputs = {input.output};
     last_seed = input.seed;
     last_width = input.width;
     last_height = input.height;
     last_steps = input.steps;
     last_output = input.output;
+    return {};
+  }
+  rt::Status PrepareBatch(std::span<const rt::ImageInput> inputs) override {
+    if (inputs.size() == 1) return PrepareRequest(inputs.front());
+    prepared_wave_sizes.push_back(inputs.size());
+    prepared_outputs.clear();
+    for (const auto& in : inputs) {
+      prepared_outputs.push_back(in.output);
+      last_seed = in.seed;
+      last_width = in.width;
+      last_height = in.height;
+      last_steps = in.steps;
+      last_output = in.output;
+    }
     return {};
   }
   rt::Status FirstOutput(std::string& sha) override {
@@ -431,13 +451,15 @@ class StubImage final : public rt::Image {
     }
     ++finish_calls;
     sha = "finish-output-sha";
-    std::error_code ec;
-    fs::create_directories(last_output, ec);
     const std::size_t bytes = static_cast<std::size_t>(last_width ? last_width : 16) *
                               (last_height ? last_height : 16) * 4;
     std::vector<char> rgba(bytes, '\x7f');
-    std::ofstream out(last_output / "image.rgba8", std::ios::binary);
-    out.write(rgba.data(), static_cast<std::streamsize>(rgba.size()));
+    for (const auto& dir : prepared_outputs) {
+      std::error_code ec;
+      fs::create_directories(dir, ec);
+      std::ofstream out(dir / "image.rgba8", std::ios::binary);
+      out.write(rgba.data(), static_cast<std::streamsize>(rgba.size()));
+    }
     return {};
   }
   rt::Status Abandon() override {
@@ -445,6 +467,11 @@ class StubImage final : public rt::Image {
     return {};
   }
 
+  std::size_t capacity = 1;
+  bool allow_mixed_prompt_batch = true;
+  bool preset_guidance = false;
+  std::vector<std::size_t> prepared_wave_sizes;
+  std::vector<fs::path> prepared_outputs;
   std::optional<std::uint64_t> last_seed{};
   std::uint32_t last_width = 0;
   std::uint32_t last_height = 0;
@@ -649,6 +676,72 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
     EXPECT_EQ(image_ptr->first_output_calls - first_before, 3U);
     EXPECT_EQ(image_ptr->finish_calls - finish_before, 3U);
     EXPECT_EQ(image_ptr->abandon_calls, abandon_before);
+  }
+
+  // 6. Preset-guidance pipeline refuses even explicit guidance_scale == 1.0f.
+  {
+    image_ptr->preset_guidance = true;
+    rt::api::ImageGenerationRequest req;
+    req.model = "test-image";
+    req.prompt = "a mountain";
+    req.guidance_scale = 1.0f;
+    req.has_guidance_scale = true;
+    req.adjusted_width = 16;
+    req.adjusted_height = 16;
+    req.num_inference_steps = 4;
+    RecordingImageExchange ex;
+    auto res = backend.GenerateImages(req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 400);
+    EXPECT_EQ(res.error().code, "unsupported_guidance_scale");
+    image_ptr->preset_guidance = false;
+  }
+
+  // 7. Pipeline without mixed-prompt batching partitions differing concurrent prompts into
+  // separate waves while still batching equal prompts together.
+  {
+    image_ptr->capacity = 4;
+    image_ptr->allow_mixed_prompt_batch = false;
+    image_ptr->prepared_wave_sizes.clear();
+
+    rt::api::ImageGenerationRequest req_short;
+    req_short.model = "test-image";
+    req_short.prompt = "short";
+    req_short.seed = 10ULL;
+    req_short.adjusted_width = 16;
+    req_short.adjusted_height = 16;
+    req_short.num_inference_steps = 4;
+
+    rt::api::ImageGenerationRequest req_long = req_short;
+    req_long.prompt = "a much longer second prompt with different token count";
+    req_long.seed = 20ULL;
+
+    RecordingImageExchange ex_a;
+    RecordingImageExchange ex_b;
+    const std::array<const rt::api::ImageGenerationRequest*, 2> diff_reqs{&req_short, &req_long};
+    const std::array<rt::api::Exchange*, 2> diff_exs{&ex_a, &ex_b};
+    auto diff_res = backend.GenerateImagesBatch(diff_reqs, diff_exs);
+    ASSERT_EQ(diff_res.size(), 2U);
+    ASSERT_TRUE(diff_res[0].has_value()) << diff_res[0].error().message;
+    ASSERT_TRUE(diff_res[1].has_value()) << diff_res[1].error().message;
+    EXPECT_EQ(image_ptr->prepared_wave_sizes, (std::vector<std::size_t>{1U, 1U}));
+
+    // Equal prompts still batch into one wave of 2.
+    image_ptr->prepared_wave_sizes.clear();
+    rt::api::ImageGenerationRequest req_same = req_short;
+    req_same.seed = 30ULL;
+    RecordingImageExchange ex_c;
+    RecordingImageExchange ex_d;
+    const std::array<const rt::api::ImageGenerationRequest*, 2> same_reqs{&req_short, &req_same};
+    const std::array<rt::api::Exchange*, 2> same_exs{&ex_c, &ex_d};
+    auto same_res = backend.GenerateImagesBatch(same_reqs, same_exs);
+    ASSERT_EQ(same_res.size(), 2U);
+    ASSERT_TRUE(same_res[0].has_value()) << same_res[0].error().message;
+    ASSERT_TRUE(same_res[1].has_value()) << same_res[1].error().message;
+    EXPECT_EQ(image_ptr->prepared_wave_sizes, (std::vector<std::size_t>{2U}));
+
+    image_ptr->capacity = 1;
+    image_ptr->allow_mixed_prompt_batch = true;
   }
 
   rt::ServerTestAccess::models(server).clear();

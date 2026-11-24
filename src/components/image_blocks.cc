@@ -657,6 +657,12 @@ constexpr std::array kUnpatchifyParams{
               .least = 0,
               .most = 65536,
               .fallback = 0},
+    ParamSpec{.name = "patch_first",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
 };
 bool UnpatchifyIsFlatGrid(const Instance& in) {
   return in.params.Int("patch_h") > 0 || in.params.Int("patch_w") > 0 ||
@@ -718,9 +724,15 @@ std::expected<SpatialValue, std::string> UnpatchifyEmit(SpatialFragment& f) {
   const auto h = f.shape.height;
   const auto c_out = out->channels;
   const auto n = out->images;
+  auto src = b.Cont(f.input);
+  if (f.instance.params.Flag("patch_first")) {
+    // Channel layout [ph, pw, C_out] (C_out fastest) -> [C_out, ph, pw] (pw fastest).
+    const auto split = b.Reshape(src, ir::ShapeOf({w * h, c_out, p * p, n}));
+    src = b.Cont(b.Permute(split, {0, 2, 1, 3}));
+  }
   // [W, H, p_w, p_h * C_out * N] -> [p_w, W, H, p_h * C_out * N] -> [W*p, H, p_h, C_out*N]
   // -> [W*p, p_h, H, C_out*N] -> [W*p, H*p, C_out, N]
-  const auto a = b.Reshape(b.Cont(f.input), ir::ShapeOf({w, h, p, p * c_out * n}));
+  const auto a = b.Reshape(src, ir::ShapeOf({w, h, p, p * c_out * n}));
   const auto b1 = b.Cont(b.Permute(a, {1, 2, 0, 3}));
   const auto c1 = b.Reshape(b1, ir::ShapeOf({w * p, h, p, c_out * n}));
   const auto d1 = b.Cont(b.Permute(c1, {0, 2, 1, 3}));
@@ -761,6 +773,7 @@ std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
   const auto c_out = out->channels;
   const auto ow = out->width;
   const auto oh = out->height;
+  const bool patch_first = io.instance.params.Flag("patch_first");
   io.output.resize(io.input.size());
   for (std::uint64_t n = 0; n < out->images; ++n)
     for (std::uint64_t c = 0; c < c_out; ++c)
@@ -768,7 +781,8 @@ std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
         for (std::uint64_t ph = 0; ph < p; ++ph)
           for (std::uint64_t x = 0; x < w; ++x)
             for (std::uint64_t pw = 0; pw < p; ++pw) {
-              const auto ci = (c * p * p) + (ph * p) + pw;
+              const auto ci =
+                  patch_first ? (((ph * p) + pw) * c_out) + c : (c * p * p) + (ph * p) + pw;
               const auto in_idx = x + (w * (y + (h * (ci + (c_in * n)))));
               const auto out_idx =
                   ((x * p) + pw) + (ow * (((y * p) + ph) + (oh * (c + (c_out * n)))));
@@ -777,7 +791,7 @@ std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
             }
   return {};
 }
-const SpatialOps kUnpatchifySpatial{UnpatchifyShape, UnpatchifyEmit, UnpatchifyReference, 8};
+const SpatialOps kUnpatchifySpatial{UnpatchifyShape, UnpatchifyEmit, UnpatchifyReference, 11};
 
 }  // namespace
 

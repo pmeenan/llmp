@@ -50,6 +50,7 @@ inline constexpr std::string_view kImageTextKind = "image.text_transformer";
 inline constexpr std::string_view kImageConnectorKind = "image.connector";
 inline constexpr std::string_view kImageMlpKind = "image.condition_mlp";
 inline constexpr std::string_view kImageFlowKind = "image.flow_transformer";
+inline constexpr std::string_view kImageUncondFlowKind = "image.unconditional_flow_transformer";
 inline constexpr std::string_view kImageScheduleKind = "image.flow_schedule";
 inline constexpr std::string_view kImageVaeKind = "image.vae_decoder";
 
@@ -134,7 +135,9 @@ enum class ImageInputValue : std::uint8_t {
   kJointPositions,
   kJointMask,
   kEulerDelta,
-  kLatentAffine
+  kLatentAffine,
+  kTokenIndicator,
+  kEulerDeltaUncond
 };
 struct ImageHostInput {
   std::uint16_t stage = 0, slot = 0;

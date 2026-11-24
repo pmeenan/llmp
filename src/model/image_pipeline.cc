@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <limits>
+#include <numbers>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -369,7 +371,8 @@ std::expected<std::vector<std::uint32_t>, std::string> BindImageComponent(
   for (const ImageTensor& t : tensors) {
     std::optional<std::uint32_t> found;
     for (std::uint32_t r = 0; r < resources.size() && !found; ++r) {
-      if (std::ranges::find(resources[r].roles, t.name) != resources[r].roles.end()) {
+      if (resources[r].part == t.part &&
+          std::ranges::find(resources[r].roles, t.name) != resources[r].roles.end()) {
         found = r;
       }
     }
@@ -377,11 +380,12 @@ std::expected<std::vector<std::uint32_t>, std::string> BindImageComponent(
       return Refused(std::format("{}: no resource of that role", t.name));
     }
     const ImageResource& r = resources[*found];
-    const bool actual_supported =
-        r.actual_format && r.part == t.part && r.part == format::PartRole::kData &&
-        (r.actual_format->layout == format::Layout::kDense ||
-         r.actual_format->layout == format::Layout::kGgmlBlocks) &&
-        r.actual_format->stacked >= 1 && format::Validate(*r.actual_format).has_value();
+    const bool actual_supported = r.actual_format && r.part == t.part &&
+                                  (r.actual_format->layout == format::Layout::kDense ||
+                                   r.actual_format->layout == format::Layout::kGgmlBlocks ||
+                                   r.actual_format->layout == format::Layout::kSplit) &&
+                                  r.actual_format->stacked >= 1 &&
+                                  format::Validate(*r.actual_format).has_value();
     if (r.actual_format) {
       if (!actual_supported) {
         return Refused(std::format("{}: source format or shape is not admitted", t.name));
@@ -663,6 +667,198 @@ std::vector<std::array<std::int32_t, 4>> MingMllmPositions(std::uint32_t text_ro
   const auto end_v = static_cast<std::int32_t>(text_rows + 2);
   pos[text_rows + 1 + query_tokens] = {end_v, end_v, end_v, 0};
   return pos;
+}
+
+namespace {
+// Inverse standard normal CDF (Acklam's rational approximation + 1 Halley
+// refinement step, matching torch.special.ndtri to full F64 precision).
+double NormalInvCdf(double p) {
+  if (p <= 0.0) return -std::numeric_limits<double>::infinity();
+  if (p >= 1.0) return std::numeric_limits<double>::infinity();
+  constexpr double a1 = -3.969683028665376e+01;
+  constexpr double a2 = 2.209460984245205e+02;
+  constexpr double a3 = -2.759285104469687e+02;
+  constexpr double a4 = 1.383577518672690e+02;
+  constexpr double a5 = -3.066479806614716e+01;
+  constexpr double a6 = 2.506628277459239e+00;
+  constexpr double b1 = -5.447609879822406e+01;
+  constexpr double b2 = 1.615858368580409e+02;
+  constexpr double b3 = -1.556989798598866e+02;
+  constexpr double b4 = 6.680131188771972e+01;
+  constexpr double b5 = -1.328068155288572e+01;
+  constexpr double c1 = -7.784894002430293e-03;
+  constexpr double c2 = -3.223964580411365e-01;
+  constexpr double c3 = -2.400758277161838e+00;
+  constexpr double c4 = -2.549732539343734e+00;
+  constexpr double c5 = 4.374664141464968e+00;
+  constexpr double c6 = 2.938163982698783e+00;
+  constexpr double d1 = 7.784695709041462e-03;
+  constexpr double d2 = 3.224671290700398e-01;
+  constexpr double d3 = 2.445134137142996e+00;
+  constexpr double d4 = 3.754408661907416e+00;
+  constexpr double p_low = 0.02425;
+  constexpr double p_high = 1.0 - p_low;
+  double x = 0.0;
+  if (p < p_low) {
+    const double q = std::sqrt(-2.0 * std::log(p));
+    x = (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+        ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+  } else if (p <= p_high) {
+    const double q = p - 0.5;
+    const double r = q * q;
+    x = (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q /
+        (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0);
+  } else {
+    const double q = std::sqrt(-2.0 * std::log(1.0 - p));
+    x = -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+        ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+  }
+  const double err = 0.5 * std::erfc(-x / std::numbers::sqrt2) - p;
+  const double u = err * std::sqrt(2.0 * std::numbers::pi) * std::exp(0.5 * x * x);
+  x -= u / (1.0 + 0.5 * x * u);
+  return x;
+}
+}  // namespace
+
+std::expected<ImageSchedule, std::string> Ideogram4SchedulerSigmas(std::uint32_t height,
+                                                                   std::uint32_t width,
+                                                                   std::uint32_t steps, double mu,
+                                                                   double std_dev) {
+  if (steps == 0 || height == 0 || width == 0)
+    return Refused("Ideogram 4 scheduler requires positive steps and resolution");
+  const double num_pixels = static_cast<double>(height) * static_cast<double>(width);
+  const double mean = mu + 0.5 * std::log(num_pixels / (512.0 * 512.0));
+  constexpr double kLogsnrMin = -15.0;
+  constexpr double kLogsnrMax = 18.0;
+  const double t_min = 1.0 / (1.0 + std::exp(0.5 * kLogsnrMax));
+  const double t_max = 1.0 / (1.0 + std::exp(0.5 * kLogsnrMin));
+  const auto eval = [&](double u) -> float {
+    const double z = NormalInvCdf(u);
+    const double y = mean + std_dev * z;
+    const double sig = 1.0 / (1.0 + std::exp(-y));
+    const double t = std::clamp(1.0 - sig, t_min, t_max);
+    return static_cast<float>(t);
+  };
+  ImageSchedule out;
+  out.mu = mean;
+  out.sigmas.resize(std::size_t{steps} + 1);
+  out.timesteps.resize(steps);
+  // Upstream loops i = num_steps - 1 down to 0 with t = schedule(u[i+1]), s = schedule(u[i]).
+  // Store in execution order k = 0..steps: sigmas[k] = schedule(1 - k / steps).
+  for (std::uint32_t k = 0; k <= steps; ++k) {
+    const std::uint32_t idx = steps - k;
+    const float u_f32 = static_cast<float>(static_cast<double>(idx) / static_cast<double>(steps));
+    out.sigmas[k] = eval(static_cast<double>(u_f32));
+  }
+  for (std::uint32_t k = 0; k < steps; ++k) out.timesteps[k] = out.sigmas[k];
+  return out;
+}
+
+std::vector<float> Ideogram4GuidanceSchedule(std::uint32_t steps, float guidance_scale) {
+  std::vector<float> gw(steps, guidance_scale);
+  if (steps == 48) {
+    std::fill(gw.begin(), gw.begin() + 45, 7.0f);
+    std::fill(gw.begin() + 45, gw.end(), 3.0f);
+  } else if (steps == 20) {
+    std::fill(gw.begin(), gw.begin() + 18, 7.0f);
+    std::fill(gw.begin() + 18, gw.end(), 3.0f);
+  } else if (steps == 12) {
+    std::fill(gw.begin(), gw.begin() + 11, 7.0f);
+    gw[11] = 3.0f;
+  }
+  return gw;
+}
+
+std::vector<float> Ideogram4TimestepSinusoid(std::uint32_t dim, float t) {
+  if (dim < 4) return std::vector<float>(dim, 0.0f);
+  const std::uint32_t half = dim / 2;
+  const float scaled = 1.0e4f * FromBf16(ToBf16(t));
+  const double log_scale = std::log(1.0e4) / static_cast<double>(half - 1);
+  std::vector<float> out(dim, 0.0f);
+  for (std::uint32_t i = 0; i < half; ++i) {
+    const float freq = static_cast<float>(std::exp(static_cast<double>(i) * -log_scale));
+    const float arg = scaled * freq;
+    out[i] = FromBf16(ToBf16(std::sin(arg)));
+    out[half + i] = FromBf16(ToBf16(std::cos(arg)));
+  }
+  return out;
+}
+
+std::vector<std::array<std::int32_t, 4>> Ideogram4Positions(std::uint32_t text_rows,
+                                                            std::uint32_t grid_h,
+                                                            std::uint32_t grid_w,
+                                                            bool include_text) {
+  constexpr std::int32_t kImageOffset = 65536;
+  const std::uint32_t img_rows = grid_h * grid_w;
+  const std::uint32_t total = (include_text ? text_rows : 0U) + img_rows;
+  std::vector<std::array<std::int32_t, 4>> pos;
+  pos.reserve(total);
+  if (include_text) {
+    for (std::uint32_t i = 0; i < text_rows; ++i) {
+      const auto v = static_cast<std::int32_t>(i);
+      pos.push_back({v, v, v, v});
+    }
+  }
+  for (std::uint32_t h = 0; h < grid_h; ++h) {
+    for (std::uint32_t w = 0; w < grid_w; ++w) {
+      pos.push_back({kImageOffset, kImageOffset + static_cast<std::int32_t>(h),
+                     kImageOffset + static_cast<std::int32_t>(w), kImageOffset});
+    }
+  }
+  return pos;
+}
+
+std::span<const float, 128> Ideogram4LatentShift() {
+  static constexpr std::array<float, 128> kShift = {
+      0.01984364f,  0.10149707f,  0.29689495f,  0.27188619f,  -0.21445648f, -0.15979549f,
+      0.05021099f,  -0.15083604f, -0.15360136f, -0.20131799f, 0.01922352f,  0.0622626f,
+      0.10140969f,  -0.06739428f, 0.3758261f,   -0.233712f,   0.35164491f,  -0.02590912f,
+      -0.0271935f,  -0.10833897f, -0.1476848f,  -0.01130957f, -0.2298372f,  0.23526423f,
+      -0.10893522f, 0.11957631f,  0.04047799f,  0.3134589f,   -0.17225064f, -0.18646109f,
+      -0.34691978f, -0.03571246f, 0.02583857f,  0.10190072f,  0.28402294f,  0.26952152f,
+      -0.21634675f, -0.17938656f, 0.04358909f,  -0.15007621f, -0.1548502f,  -0.18971131f,
+      0.02710861f,  0.05609494f,  0.10697846f,  -0.06854968f, 0.38167698f,  -0.24269937f,
+      0.35705471f,  -0.03063305f, -0.02946109f, -0.11244286f, -0.14336038f, -0.01362137f,
+      -0.21863696f, 0.23228983f,  -0.11739769f, 0.11693044f,  0.02563311f,  0.31356594f,
+      -0.17420591f, -0.19006285f, -0.34905377f, -0.04025005f, 0.01924137f,  0.07652984f,
+      0.2995608f,   0.2628057f,   -0.22011674f, -0.12715361f, 0.04879879f,  -0.14075719f,
+      -0.15935895f, -0.2123584f,  0.01974813f,  0.05523547f,  0.10011992f,  -0.06428964f,
+      0.37781868f,  -0.21491644f, 0.34254215f,  -0.03153528f, -0.0310082f,  -0.10761415f,
+      -0.14730405f, -0.02475182f, -0.2285588f,  0.2515081f,   -0.10445128f, 0.12446f,
+      0.07062869f,  0.30880162f,  -0.18016875f, -0.18869164f, -0.34533499f, -0.0129177f,
+      0.02578168f,  0.07993659f,  0.28642181f,  0.26038408f,  -0.22459419f, -0.14820155f,
+      0.04059549f,  -0.14043529f, -0.16111187f, -0.2020305f,  0.02602069f,  0.04852717f,
+      0.10432153f,  -0.06309942f, 0.38402443f,  -0.22397003f, 0.34814481f,  -0.03774432f,
+      -0.03381438f, -0.11245691f, -0.14128767f, -0.02853208f, -0.21752016f, 0.24872463f,
+      -0.11399775f, 0.1222687f,   0.05620835f,  0.309178f,    -0.18065738f, -0.19401479f,
+      -0.34495114f, -0.01760592f,
+  };
+  return kShift;
+}
+
+std::span<const float, 128> Ideogram4LatentScale() {
+  static constexpr std::array<float, 128> kScale = {
+      1.63933691f, 1.70204478f, 1.73642566f, 1.90004803f, 1.6675316f,  1.69059584f, 1.56853198f,
+      1.62314944f, 1.89106626f, 1.58086668f, 1.60822129f, 1.60962993f, 1.63322129f, 1.56074359f,
+      1.73419528f, 1.7919265f,  1.64040632f, 1.66802808f, 1.60390303f, 1.75480492f, 1.63187587f,
+      1.64334594f, 1.61722884f, 1.60146046f, 1.63459219f, 1.55291476f, 1.68771497f, 1.68415657f,
+      1.78966054f, 1.66631641f, 1.65626686f, 1.65976433f, 1.63487607f, 1.69513249f, 1.72933756f,
+      1.91310663f, 1.67035057f, 1.72286863f, 1.56719251f, 1.61934825f, 1.88628859f, 1.56911539f,
+      1.59455129f, 1.60829869f, 1.62470611f, 1.56052853f, 1.73677003f, 1.77563606f, 1.63732541f,
+      1.66370527f, 1.59508952f, 1.75153949f, 1.63029275f, 1.64517667f, 1.61659342f, 1.59722044f,
+      1.64103121f, 1.5408531f,  1.68610394f, 1.67772755f, 1.78998563f, 1.66621713f, 1.65458955f,
+      1.66041308f, 1.64710857f, 1.68163503f, 1.74000294f, 1.92784786f, 1.67411194f, 1.67395548f,
+      1.57406532f, 1.62199356f, 1.87618195f, 1.5584375f,  1.57438785f, 1.61711053f, 1.63094305f,
+      1.55644029f, 1.73124302f, 1.80666627f, 1.6463621f,  1.65932006f, 1.60816188f, 1.75682671f,
+      1.64695873f, 1.63121722f, 1.61380832f, 1.60478651f, 1.63396035f, 1.53505068f, 1.65534289f,
+      1.67132281f, 1.80317197f, 1.6767314f,  1.65700938f, 1.68426259f, 1.65339716f, 1.67540638f,
+      1.73298504f, 1.94067348f, 1.67893609f, 1.70635117f, 1.5730906f,  1.61928553f, 1.87148809f,
+      1.56244866f, 1.56697152f, 1.61584394f, 1.62759496f, 1.55480378f, 1.73484107f, 1.79055143f,
+      1.64688773f, 1.66121492f, 1.60135887f, 1.75254572f, 1.64798332f, 1.62989921f, 1.61381592f,
+      1.60792883f, 1.63939668f, 1.53075757f, 1.65371318f, 1.66801185f, 1.80029087f, 1.67591476f,
+      1.65655173f, 1.68533454f,
+  };
+  return kScale;
 }
 
 RotaryTables ImageTextRotary(const ImageTextProfile& p, std::uint32_t rows) {

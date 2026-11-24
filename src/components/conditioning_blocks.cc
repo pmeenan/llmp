@@ -400,24 +400,37 @@ std::expected<void, std::string> ScaledTokenReference(RefIO& io) {
 // Explicit (width, height), or both 0 with an auxiliary shape-template input
 // whose (width, height) are copied dynamically (e.g. restoring a 2-D patch
 // grid after a sequence-flattened prefix-token ViT stage).
-constexpr std::array kReshapeParams{
-    ParamSpec{.name = "width",
-              .type = ParamType::kInt,
-              .required = false,
-              .least = 0,
-              .most = 4294967295.0,
-              .fallback = 0},
-    ParamSpec{.name = "height",
-              .type = ParamType::kInt,
-              .required = false,
-              .least = 0,
-              .most = 4294967295.0,
-              .fallback = 0}};
+constexpr std::array kReshapeParams{ParamSpec{.name = "width",
+                                              .type = ParamType::kInt,
+                                              .required = false,
+                                              .least = 0,
+                                              .most = 4294967295.0,
+                                              .fallback = 0},
+                                    ParamSpec{.name = "height",
+                                              .type = ParamType::kInt,
+                                              .required = false,
+                                              .least = 0,
+                                              .most = 4294967295.0,
+                                              .fallback = 0},
+                                    ParamSpec{.name = "interleave_groups",
+                                              .type = ParamType::kInt,
+                                              .required = false,
+                                              .least = 0,
+                                              .most = 64,
+                                              .fallback = 0}};
 std::expected<SpatialShape, std::string> ReshapeShape(const Instance& in, SpatialShape x,
                                                       std::optional<SpatialShape> auxiliary) {
   auto w = static_cast<std::uint64_t>(in.params.Int("width"));
   auto h = static_cast<std::uint64_t>(in.params.Int("height"));
-  if (w == 0 && h == 0) {
+  const auto groups = static_cast<std::uint64_t>(in.params.Int("interleave_groups"));
+  if (groups > 0) {
+    if (auxiliary || w != 0 || h != 0 || x.channels % groups != 0)
+      return std::unexpected(
+          "interleaved spatial reshape requires zero width/height and channels divisible by "
+          "groups");
+    w = x.width;
+    h = x.height;
+  } else if (w == 0 && h == 0) {
     if (!auxiliary || !Count(*auxiliary) || auxiliary->images != x.images)
       return std::unexpected("dynamic spatial reshape requires a matching auxiliary shape");
     w = auxiliary->width;
@@ -437,6 +450,17 @@ std::expected<SpatialValue, std::string> ReshapeEmit(SpatialFragment& f) {
                           f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
   if (!out || !f.weights.empty() || f.carry)
     return std::unexpected("spatial reshape operands differ");
+  const auto groups = static_cast<std::uint64_t>(f.instance.params.Int("interleave_groups"));
+  if (groups > 1) {
+    const auto pixels = out->width * out->height;
+    const auto per_group = out->channels / groups;
+    const auto split = f.builder.Reshape(f.builder.Cont(f.input),
+                                         ir::ShapeOf({pixels, per_group, groups, out->images}));
+    const auto interleaved = f.builder.Cont(f.builder.Permute(split, {0, 2, 1, 3}));
+    return SpatialValue{f.builder.Reshape(interleaved, ir::ShapeOf({out->width, out->height,
+                                                                    out->channels, out->images})),
+                        *out};
+  }
   return SpatialValue{f.builder.Reshape(f.input, ir::ShapeOf({out->width, out->height,
                                                               out->channels, out->images})),
                       *out};
@@ -449,6 +473,24 @@ std::expected<void, std::string> ReshapeReference(SpatialRefIO& io) {
       io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty() ||
       !io.carry.empty())
     return std::unexpected("spatial reshape reference operands differ");
+  const auto groups = static_cast<std::uint64_t>(io.instance.params.Int("interleave_groups"));
+  if (groups > 1) {
+    const auto pixels = static_cast<std::size_t>(out->width * out->height);
+    const auto per_group = static_cast<std::size_t>(out->channels / groups);
+    const auto c_total = static_cast<std::size_t>(out->channels);
+    io.output.resize(io.input.size());
+    for (std::size_t n = 0; n < out->images; ++n)
+      for (std::size_t h = 0; h < per_group; ++h)
+        for (std::size_t g = 0; g < groups; ++g) {
+          const std::size_t src_c = (g * per_group) + h;
+          const std::size_t dst_c = (h * groups) + g;
+          std::copy_n(
+              io.input.begin() + static_cast<std::ptrdiff_t>(((n * c_total) + src_c) * pixels),
+              pixels,
+              io.output.begin() + static_cast<std::ptrdiff_t>(((n * c_total) + dst_c) * pixels));
+        }
+    return {};
+  }
   io.output.assign(io.input.begin(), io.input.end());
   return {};
 }
@@ -524,7 +566,7 @@ std::expected<void, std::string> AffineScalarReference(SpatialRefIO& io) {
     io.output[i] = static_cast<float>((static_cast<float>(io.input[i]) * scale) + bias);
   return {};
 }
-const SpatialOps kReshape{ReshapeShape, ReshapeEmit, ReshapeReference, 1};
+const SpatialOps kReshape{ReshapeShape, ReshapeEmit, ReshapeReference, 5};
 const SpatialOps kAffine{AffineShape, AffineEmit, AffineReference, 4};
 const SpatialOps kAffineScalar{AffineScalarShape, AffineScalarEmit, AffineScalarReference, 1};
 

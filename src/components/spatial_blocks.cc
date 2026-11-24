@@ -92,6 +92,7 @@ std::expected<void, std::string> DupReference(SpatialRefIO& io) {
 // scores are [blocks, blocks] a sequence, never [F · blocks]^2. It runs as
 // plain F32 products and a softmax (no Attention op: the F16-operand site
 // applies to the unblocked form only).
+constexpr std::array<std::string_view, 2> kRopeModeChoices{"normal", "imrope"};
 constexpr std::array kAttentionParams{ParamSpec{.name = "blocks",
                                                 .type = ParamType::kInt,
                                                 .required = false,
@@ -152,7 +153,11 @@ constexpr std::array kAttentionParams{ParamSpec{.name = "blocks",
                                                 .required = false,
                                                 .least = 0.0,
                                                 .most = 1.0e12,
-                                                .fallback = 0.0}};
+                                                .fallback = 0.0},
+                                      ParamSpec{.name = "rope_mode",
+                                                .type = ParamType::kName,
+                                                .required = false,
+                                                .choices = kRopeModeChoices}};
 // The scores' scale of a head `dim` values wide.
 float AttentionScale(const Instance& in, std::uint64_t dim) {
   const double scale = in.params.Real("scale");
@@ -195,18 +200,30 @@ std::expected<SpatialShape, std::string> AttentionThree(const Instance& in, Spat
                      *auxiliary != SpatialShape{keys, keys, 1, x.images})))
     return std::unexpected("spatial attention QKV, heads, blocks or mask geometry differs");
   const auto dim = x.channels / total_heads;
+  const auto rope_mode = in.params.Name("rope_mode");
+  if (rope_mode != "normal" && rope_mode != "imrope")
+    return std::unexpected("spatial attention rope_mode must be normal or imrope");
   if (has_rope) {
     if (blocks != 0 || rope_count == 0 || in.params.Real("rope_base") <= 0.0)
       return std::unexpected("spatial attention RoPE requires blocks == 0, axes, and rope_base");
     std::uint64_t sum = 0;
-    for (const auto a : rope_axes) {
-      if ((a % 2) != 0) return std::unexpected("spatial attention rope_axes must be even");
-      sum += a;
+    if (rope_mode == "imrope") {
+      for (const auto a : rope_axes) sum += a;
+      if (sum != dim / 2 || (dim % 2) != 0)
+        return std::unexpected("spatial attention imrope sections must sum to head_dim / 2");
+      if (!carry || *carry != SpatialShape{pixels * x.images, 4, 1, 1})
+        return std::unexpected(
+            "spatial attention imrope requires I32 carry [pixels * images, 4, 1, 1]");
+    } else {
+      for (const auto a : rope_axes) {
+        if ((a % 2) != 0) return std::unexpected("spatial attention rope_axes must be even");
+        sum += a;
+      }
+      if (sum > dim) return std::unexpected("spatial attention rope_axes sum exceeds head_dim");
+      if (!carry || *carry != SpatialShape{pixels * x.images, rope_count, 1, 1})
+        return std::unexpected(
+            "spatial attention RoPE requires I32 carry [pixels * images, axes, 1, 1]");
     }
-    if (sum > dim) return std::unexpected("spatial attention rope_axes sum exceeds head_dim");
-    if (!carry || *carry != SpatialShape{pixels * x.images, rope_count, 1, 1})
-      return std::unexpected(
-          "spatial attention RoPE requires I32 carry [pixels * images, axes, 1, 1]");
   } else if (carry) {
     return std::unexpected("spatial attention carry requires RoPE parameters");
   }
@@ -279,21 +296,36 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
       qr = b.Reshape(qr, ir::ShapeOf({dim, heads, total_tokens, 1}));
       kr = b.Reshape(kr, ir::ShapeOf({dim, kv, total_tokens, 1}));
     }
-    std::uint32_t offset = 0;
-    for (std::uint32_t a = 0; a < rope_count; ++a) {
-      const auto adims = static_cast<std::uint32_t>(rope_axes[a]);
-      if (adims == 0) continue;
-      const auto pos = b.Cont(b.View(pos_all, ir::ShapeOf({total_tokens}),
-                                     {4, total_tokens * 4, total_tokens * 4, total_tokens * 4},
-                                     static_cast<std::uint64_t>(a) * total_tokens * 4));
-      const ir::RopeParams rp{.mode = ir::RopeMode::kNormal,
-                              .dims = adims,
-                              .offset = offset,
+    if (f.instance.params.Name("rope_mode") == "imrope") {
+      const auto pos_flat = b.Reshape(pos_all, ir::ShapeOf({4 * total_tokens}));
+      const ir::RopeParams rp{.mode = ir::RopeMode::kInterleavedMulti,
+                              .dims = static_cast<std::uint32_t>(dim),
+                              .offset = 0,
                               .base = base,
-                              .scale = 1.0F};
-      qr = b.Rope(qr, pos, {}, rp);
-      kr = b.Rope(kr, pos, {}, rp);
-      offset += adims;
+                              .scale = 1.0F,
+                              .sections = {static_cast<std::uint32_t>(rope_axes[0]),
+                                           static_cast<std::uint32_t>(rope_axes[1]),
+                                           static_cast<std::uint32_t>(rope_axes[2]),
+                                           static_cast<std::uint32_t>(rope_axes[3])}};
+      qr = b.Rope(qr, pos_flat, {}, rp);
+      kr = b.Rope(kr, pos_flat, {}, rp);
+    } else {
+      std::uint32_t offset = 0;
+      for (std::uint32_t a = 0; a < rope_count; ++a) {
+        const auto adims = static_cast<std::uint32_t>(rope_axes[a]);
+        if (adims == 0) continue;
+        const auto pos = b.Cont(b.View(pos_all, ir::ShapeOf({total_tokens}),
+                                       {4, total_tokens * 4, total_tokens * 4, total_tokens * 4},
+                                       static_cast<std::uint64_t>(a) * total_tokens * 4));
+        const ir::RopeParams rp{.mode = ir::RopeMode::kNormal,
+                                .dims = adims,
+                                .offset = offset,
+                                .base = base,
+                                .scale = 1.0F};
+        qr = b.Rope(qr, pos, {}, rp);
+        kr = b.Rope(kr, pos, {}, rp);
+        offset += adims;
+      }
     }
     if (images > 1) {
       qr = b.Reshape(qr, ir::ShapeOf({dim, heads, pixels, images}));
@@ -342,8 +374,42 @@ std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
   if (rope_count > 0 && !io.carry.empty()) {
     rotated.assign(io.input.begin(), io.input.end());
     const auto total_tokens = pixels * images;
+    const bool imrope = io.instance.params.Name("rope_mode") == "imrope";
     const auto apply_rope = [&](std::uint64_t img, std::uint64_t ch_offset, std::uint64_t h_count) {
       const auto img_base = img * pixels * total_c;
+      if (imrope) {
+        const auto pairs = dim / 2;
+        const auto sect_dims = rope_axes[0] + rope_axes[1] + rope_axes[2] + rope_axes[3];
+        const float step = std::pow(base, -2.0F / static_cast<float>(dim));
+        for (std::uint64_t t = 0; t < pixels; ++t) {
+          for (std::uint64_t h = 0; h < h_count; ++h) {
+            float freq = 1.0F;
+            for (std::uint64_t pr = 0; pr < pairs; ++pr, freq *= step) {
+              const auto sector = pr % sect_dims;
+              std::uint64_t section = 3;
+              if (sector % 3 == 1 && sector < 3ULL * rope_axes[1])
+                section = 1;
+              else if (sector % 3 == 2 && sector < 3ULL * rope_axes[2])
+                section = 2;
+              else if (sector % 3 == 0 && sector < 3ULL * rope_axes[0])
+                section = 0;
+              const auto p =
+                  static_cast<float>(static_cast<std::int64_t>(io.carry[static_cast<std::size_t>(
+                      (section * total_tokens) + (img * pixels) + t)]));
+              const float theta = p * freq;
+              const double c = std::cos(static_cast<double>(theta));
+              const double s = std::sin(static_cast<double>(theta));
+              const auto i0 = img_base + t + (pixels * (ch_offset + (h * dim) + pr));
+              const auto i1 = img_base + t + (pixels * (ch_offset + (h * dim) + pr + pairs));
+              const double x0 = rotated[static_cast<std::size_t>(i0)];
+              const double x1 = rotated[static_cast<std::size_t>(i1)];
+              rotated[static_cast<std::size_t>(i0)] = (x0 * c) - (x1 * s);
+              rotated[static_cast<std::size_t>(i1)] = (x0 * s) + (x1 * c);
+            }
+          }
+        }
+        return;
+      }
       std::uint64_t dim_off = 0;
       for (std::uint32_t a = 0; a < rope_count; ++a) {
         const auto adims = rope_axes[a];

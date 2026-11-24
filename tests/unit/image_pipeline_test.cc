@@ -491,5 +491,21 @@ TEST(InspectImageHeaderTest, RefusesTruncatedOrCorruptHeaders) {
   EXPECT_FALSE(InspectImageHeader(trunc_webp).has_value());
 }
 
+TEST(Ideogram4HostMathTest, TimestepSinusoidHandlesSmallDimSafely) {
+  for (const std::uint32_t dim : {0U, 1U, 2U, 3U}) {
+    const auto emb = Ideogram4TimestepSinusoid(dim, 0.5f);
+    ASSERT_EQ(emb.size(), dim);
+    for (const float v : emb) {
+      EXPECT_TRUE(std::isfinite(v));
+      EXPECT_FLOAT_EQ(v, 0.0f);
+    }
+  }
+  const auto full = Ideogram4TimestepSinusoid(256U, 0.5f);
+  ASSERT_EQ(full.size(), 256U);
+  for (const float v : full) {
+    EXPECT_TRUE(std::isfinite(v));
+  }
+}
+
 }  // namespace
 }  // namespace llmp::model

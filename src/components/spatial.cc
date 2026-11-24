@@ -1400,11 +1400,11 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       *used_spec, used_tensors,
       [&](const WeightBindingView& role) -> std::expected<void, std::string> {
         const auto parts = format::PartsOf(role.format);
-        if (role.use_stage != 0 || role.rows_per_token || role.head_rows || !parts ||
-            parts->size() != 1 || role.parts.size() != 1 ||
-            (*parts)[0].role != format::PartRole::kData ||
-            role.parts[0].second != format::PartRole::kData)
-          return std::unexpected("spatial roles need one complete encoded source data part");
+        bool parts_match = parts && parts->size() == role.parts.size();
+        for (std::size_t pi = 0; parts_match && pi < parts->size(); ++pi)
+          if ((*parts)[pi].role != role.parts[pi].second) parts_match = false;
+        if (role.use_stage != 0 || role.rows_per_token || role.head_rows || !parts_match)
+          return std::unexpected("spatial roles need complete encoded source parts");
         std::uint64_t count = 1;
         for (auto n : role.format.shape.ne)
           if (__builtin_mul_overflow(count, n, &count))

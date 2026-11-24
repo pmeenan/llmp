@@ -2365,6 +2365,12 @@ class Image : public Served {
   virtual std::size_t batch_capacity() const { return 1; }
   // Whether this pipeline can execute image-conditioned edit requests.
   virtual bool supports_edits() const { return false; }
+  // Whether one denoising wave may mix prompts of different token lengths
+  // (joint attention mask or fixed-length prompt padding).
+  virtual bool supports_mixed_prompt_batch() const { return true; }
+  // Whether this pipeline runs a built-in guidance schedule rather than
+  // unguided CFG=1.0 (refuses explicit guidance_scale overrides).
+  virtual bool uses_preset_guidance() const { return false; }
   // Encode and the first denoising step (the swap table's endpoint); its
   // noise prediction's SHA-256.
   virtual Status FirstOutput(std::string& sha) = 0;

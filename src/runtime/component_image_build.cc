@@ -90,10 +90,10 @@ std::expected<RequestGeometry, std::string> RequestOf(const ImageGenerationReque
   // Initial F32 port, output RGBA8, sequence (text + steps*flow + decoder),
   // and scheduler's t/sigmas/timesteps. Double capacities cover each vector;
   // scheduler's push_back can retain twice its step count while t is live.
-  const std::uint64_t schedule = (4 * std::uint64_t{r.steps} + 2) * sizeof(float);
+  const std::uint64_t schedule = (5 * std::uint64_t{r.steps} + 2) * sizeof(float);
   r.variable_bytes = 2 * r.latent_elements * sizeof(float);
   for (const auto term :
-       {2 * r.pixels * 4, schedule, 2 * (std::uint64_t{r.steps} + 2) * sizeof(ImageInvocation)})
+       {2 * r.pixels * 4, schedule, 2 * (2 * std::uint64_t{r.steps} + 3) * sizeof(ImageInvocation)})
     if (__builtin_add_overflow(r.variable_bytes, term, &r.variable_bytes))
       return Error("image request construction bound overflows");
   return r;
@@ -103,7 +103,7 @@ struct ImageRequestOwner {
   std::shared_ptr<const ImageFamily> family;
   ImageGenerationRequest source;
   RequestGeometry request;
-  std::vector<float> sigmas, timesteps;
+  std::vector<float> sigmas, timesteps, guidance;
   std::vector<std::byte> pixels;
 };
 constexpr std::uint64_t kRequestOwnerBytes =
@@ -151,9 +151,15 @@ struct BatchGeometry {
   std::uint32_t text_rows = 0, joint = 0;
   std::uint32_t images() const { return static_cast<std::uint32_t>(members.size()); }
 };
+bool HasJointMask(const spec::ImageMapping& mapping) {
+  return std::ranges::any_of(mapping.host_inputs, [](const spec::ImageHostInput& in) {
+    return in.stage == 1 && in.value == spec::ImageInputValue::kJointMask;
+  });
+}
 std::expected<BatchGeometry, std::string> BatchOf(std::span<const ImageGenerationRequest> sources,
                                                   const ModelSettings& settings,
-                                                  const md::ImageProfile& profile) {
+                                                  const md::ImageProfile& profile,
+                                                  bool has_joint_mask) {
   if (sources.empty() || sources.size() > co::kMaxSpatialOwners)
     return Error("an image batch takes one to sixteen images");
   BatchGeometry b;
@@ -164,6 +170,8 @@ std::expected<BatchGeometry, std::string> BatchOf(std::span<const ImageGeneratio
         (r->width != b.members.front().width || r->height != b.members.front().height ||
          r->steps != b.members.front().steps || r->rows != b.members.front().rows))
       return Error("an image batch's images differ in size or steps");
+    if (!b.members.empty() && !has_joint_mask && r->text_rows != b.members.front().text_rows)
+      return Error("an image batch without a joint mask requires equal prompt lengths");
     b.text_rows = std::max(b.text_rows, r->text_rows);
     b.drops.push_back(source.drop);
     b.members.push_back(*r);
@@ -209,6 +217,8 @@ struct ImageGenerationModel {
   std::shared_ptr<const ImageFamily> family;
   planner::Policy policy;
   std::vector<std::vector<md::ImageTensor>> source_tensors;
+  std::map<std::string, std::vector<std::pair<std::string, format::PartRole>>, std::less<>>
+      text_split_parts;
   std::vector<spec::ModelSpec> stored_specs;
   std::uint64_t stored_spec_bytes = 0;
   std::vector<std::vector<co::BoundTensor>> tables;
@@ -236,11 +246,16 @@ namespace {
 // A geometry's staged stages: an image batch's text stages (one each
 // distinct prompt length), then the denoiser and the decoder; `roles` each
 // one's pipeline stage (0 text, 1 denoiser, 2 decoder), whose weights it reads.
+struct WeightPartKey {
+  ir::WeightRef ref;
+  format::PartRole part = format::PartRole::kData;
+  auto operator<=>(const WeightPartKey&) const = default;
+};
 struct ImageGeometryOwner {
   Paid paid;
   std::shared_ptr<ImageGenerationModel> model;
   std::vector<std::uint16_t> roles;
-  std::vector<std::map<ir::WeightRef, std::uint32_t>> resources;
+  std::vector<std::map<WeightPartKey, std::uint32_t>> resources;
   std::vector<std::shared_ptr<const co::SpatialGraph>> graphs;
   std::vector<std::uint64_t> compiler_memo_bytes;
 };
@@ -306,7 +321,7 @@ std::expected<std::vector<co::BoundTensor>, std::string> Table(
   std::vector<co::BoundTensor> out;
   for (const auto& tensor : tensors) {
     const auto resource = std::ranges::find_if(artifact.resources(), [&](const auto& candidate) {
-      return candidate.format && candidate.part == format::PartRole::kData &&
+      return candidate.format && candidate.part == tensor.part &&
              std::ranges::find(candidate.roles, tensor.name) != candidate.roles.end();
     });
     if (resource == artifact.resources().end()) {
@@ -338,8 +353,10 @@ std::expected<std::vector<co::BoundTensor>, std::string> Table(
     shape.reserve(resource->format->shape.rank);
     for (std::size_t d = 0; d < resource->format->shape.rank; ++d)
       shape.push_back(resource->format->shape.ne[resource->format->shape.rank - 1 - d]);
-    if (shape != tensor.shape || !format::IsSinglePartBlockOrDense(resource->format->layout) ||
-        resource->format->stacked < 1 || !format::PartsOf(*resource->format))
+    const bool layout_ok = format::IsSinglePartBlockOrDense(resource->format->layout) ||
+                           resource->format->layout == format::Layout::kSplit;
+    if (shape != tensor.shape || !layout_ok || resource->format->stacked < 1 ||
+        !format::PartsOf(*resource->format))
       return Error(std::format("image source tensor {} format differs from its stored binding",
                                tensor.name));
     out.push_back({tensor.name, *resource->format, resource->part});
@@ -384,6 +401,15 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
       }
       break;
     case Value::kTimestepSinusoid:
+      if (held.family->mapping->architecture == "Ideogram4Pipeline") {
+        if (invocation.iteration < held.request.steps && exact(profile.denoiser.timestep_dim)) {
+          const auto sinusoid = md::Ideogram4TimestepSinusoid(profile.denoiser.timestep_dim,
+                                                              held.timesteps[invocation.iteration]);
+          for (std::uint32_t c = 0; c < profile.denoiser.timestep_dim; ++c) put(c, sinusoid[c]);
+          return {};
+        }
+        break;
+      }
       if (invocation.iteration < held.request.steps && exact(2 * profile.denoiser.timestep_dim)) {
         const auto sinusoid =
             md::ImageTimestepSinusoid(profile.denoiser, held.timesteps[invocation.iteration]);
@@ -394,6 +420,18 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
       }
       break;
     case Value::kJointPositions: {
+      if (held.family->mapping->architecture == "Ideogram4Pipeline") {
+        const bool include_text = (invocation.stage == 1);
+        const std::uint32_t tok_count = include_text ? joint : held.request.rows;
+        if (exact(std::uint64_t{4} * tok_count)) {
+          const auto pos = md::Ideogram4Positions(text, held.request.grid_height,
+                                                  held.request.grid_width, include_text);
+          for (std::uint32_t r = 0; r < tok_count; ++r)
+            for (std::uint32_t a = 0; a < 4; ++a) put(r + std::size_t{tok_count} * a, pos[r][a]);
+          return {};
+        }
+        break;
+      }
       const std::uint32_t axes = profile.denoiser.rope_axis_count;
       if ((axes == 3 || axes == 4) && exact(std::uint64_t{axes} * joint)) {
         if (invocation.iteration > 0 && joint >= 2) {
@@ -475,11 +513,48 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
       break;
     case Value::kEulerDelta:
       if (invocation.iteration < held.request.steps && exact(1)) {
-        put(0, held.sigmas[invocation.iteration + 1] - held.sigmas[invocation.iteration]);
+        const float delta =
+            held.sigmas[invocation.iteration + 1] - held.sigmas[invocation.iteration];
+        const float scale = (held.family->mapping->architecture == "Ideogram4Pipeline" &&
+                             invocation.iteration < held.guidance.size())
+                                ? held.guidance[invocation.iteration]
+                                : 1.0f;
+        put(0, scale * delta);
         return {};
       }
       break;
+    case Value::kEulerDeltaUncond:
+      if (invocation.iteration < held.request.steps && exact(1) &&
+          invocation.iteration < held.guidance.size()) {
+        const float delta =
+            held.sigmas[invocation.iteration + 1] - held.sigmas[invocation.iteration];
+        put(0, (1.0f - held.guidance[invocation.iteration]) * delta);
+        return {};
+      }
+      break;
+    case Value::kTokenIndicator: {
+      const bool include_text = (invocation.stage == 1);
+      const std::uint32_t tok_count = include_text ? joint : held.request.rows;
+      if (exact(tok_count)) {
+        for (std::uint32_t r = 0; r < tok_count; ++r)
+          put(r, static_cast<std::int32_t>((include_text && r < text) ? 0 : 1));
+        return {};
+      }
+      break;
+    }
     case Value::kLatentAffine:
+      if (held.family->mapping->architecture == "Ideogram4Pipeline") {
+        const auto shift = md::Ideogram4LatentShift();
+        const auto scale = md::Ideogram4LatentScale();
+        if (exact(2 * shift.size())) {
+          for (std::size_t c = 0; c < shift.size(); ++c) {
+            put(2 * c, scale[c]);
+            put(2 * c + 1, shift[c]);
+          }
+          return {};
+        }
+        break;
+      }
       if (exact(2 * profile.vae.z_dim)) {
         for (std::size_t c = 0; c < profile.vae.z_dim; ++c) {
           put(2 * c, profile.vae.latents_std[c]);
@@ -517,9 +592,18 @@ std::expected<std::shared_ptr<ImageRequestOwner>, std::string> MemberOwner(
   held->family = family;
   held->source = std::move(source);
   held->request = geometry;
-  auto schedule = family->mapping->architecture == "MingImagePipeline"
-                      ? md::MingSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows)
-                      : md::ImageSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows);
+  std::expected<md::ImageSchedule, std::string> schedule;
+  if (family->mapping->architecture == "MingImagePipeline") {
+    schedule = md::MingSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows);
+  } else if (family->mapping->architecture == "Ideogram4Pipeline") {
+    const double mu = (geometry.steps == 12) ? 0.5 : 0.0;
+    const double std_dev = (geometry.steps == 48) ? 1.5 : 1.75;
+    schedule =
+        md::Ideogram4SchedulerSigmas(geometry.height, geometry.width, geometry.steps, mu, std_dev);
+    held->guidance = md::Ideogram4GuidanceSchedule(geometry.steps);
+  } else {
+    schedule = md::ImageSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows);
+  }
   if (!schedule) return Error(schedule.error());
   held->sigmas = std::move(schedule->sigmas);
   held->timesteps = std::move(schedule->timesteps);
@@ -538,7 +622,7 @@ constexpr std::uint64_t kBatchOwnerBytes = 2 * sizeof(ImageBatchOwner) + 4096;
 // rows attend their earlier text rows, its padding rows only themselves,
 // its latent rows every text and latent row but the padding. One image is
 // the single image's (Fill).
-Status FillBatchJoint(const ImageBatchOwner& batch, spec::ImageInputValue value,
+Status FillBatchJoint(const ImageBatchOwner& batch, std::uint32_t role, spec::ImageInputValue value,
                       std::uint32_t iteration, std::span<std::byte> bytes) {
   const auto& g = batch.geometry;
   const std::uint64_t images = g.images(), joint = g.joint, text = g.text_rows;
@@ -546,6 +630,36 @@ Status FillBatchJoint(const ImageBatchOwner& batch, spec::ImageInputValue value,
     std::memcpy(bytes.data() + at * sizeof(T), &v, sizeof(T));
   };
   const auto& request = batch.members.front()->request;
+  const bool is_ideogram4 =
+      batch.members.front()->family->mapping->architecture == "Ideogram4Pipeline";
+  if (is_ideogram4 && value == spec::ImageInputValue::kTokenIndicator) {
+    const bool include_text = (role == 1);
+    const std::uint64_t tok_count = include_text ? joint : request.rows;
+    if (bytes.size() != images * tok_count * sizeof(std::int32_t))
+      return Error("image batch indicator extent differs");
+    for (std::uint64_t n = 0; n < images; ++n) {
+      for (std::uint64_t r = 0; r < tok_count; ++r) {
+        put((n * tok_count) + r, static_cast<std::int32_t>((include_text && r < text) ? 0 : 1));
+      }
+    }
+    return {};
+  }
+  if (is_ideogram4 && value == spec::ImageInputValue::kJointPositions) {
+    const bool include_text = (role == 1);
+    const std::uint64_t tok_count = include_text ? joint : request.rows;
+    const std::uint64_t total = images * tok_count;
+    if (bytes.size() != std::uint64_t{4} * total * sizeof(std::int32_t))
+      return Error("image batch Ideogram 4 positions extent differs");
+    const auto pos = md::Ideogram4Positions(static_cast<std::uint32_t>(text), request.grid_height,
+                                            request.grid_width, include_text);
+    for (std::uint64_t n = 0; n < images; ++n) {
+      for (std::uint64_t r = 0; r < tok_count; ++r) {
+        for (std::uint32_t a = 0; a < 4; ++a)
+          put((n * tok_count) + r + (total * a), pos[static_cast<std::size_t>(r)][a]);
+      }
+    }
+    return {};
+  }
   if (value == spec::ImageInputValue::kJointPositions) {
     const std::uint32_t axes = batch.members.front()->family->profile.denoiser.rope_axis_count;
     const std::uint64_t total = images * joint;
@@ -1258,7 +1372,7 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     return ComponentImageEditRequest(family, std::move(sources), settings, std::move(construction),
                                      construction_node, construction_cap);
   }
-  auto checked = BatchOf(sources, settings, p);
+  auto checked = BatchOf(sources, settings, p, HasJointMask(*family->mapping));
   if (!checked) return Error(checked.error());
   if (!ChargeExecutionMetadata(construction, kBatchOwnerBytes, construction_node, construction_cap))
     return Error("image batch owner is unpaid");
@@ -1290,9 +1404,11 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   const auto image_rows = g.members.front().rows;
   const auto channels = p.vae.PackedChannels();
   const auto text_width = p.text.OutputWidth();
+  const bool is_ideogram4 = family->mapping->architecture == "Ideogram4Pipeline";
+  const std::uint32_t vae_role = is_ideogram4 ? 3U : 2U;
   const bool has_vae_affine =
-      std::ranges::any_of(family->mapping->host_inputs, [](const spec::ImageHostInput& in) {
-        return in.stage == 2 && in.value == spec::ImageInputValue::kLatentAffine;
+      std::ranges::any_of(family->mapping->host_inputs, [vae_role](const spec::ImageHostInput& in) {
+        return in.stage == vae_role && in.value == spec::ImageInputValue::kLatentAffine;
       });
   ImageRequest out;
   out.keep = batch;
@@ -1307,9 +1423,8 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   identity.Update(std::as_bytes(std::span(first.timesteps)));
   out.identity = identity.Finish();
   // Port 0: the text rows (a batch's every member's, each its text rows);
-  // port 1: the latents, member after member.
-  // A batch's members write and read their own parts through views: ports
-  // 2.. the members' text rows, then their latents.
+  // port 1: the latents, member after member;
+  // port 2 (Ideogram 4 only): pos_v conditional velocity.
   out.ports.push_back(
       {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, text_width, images})),
        0,
@@ -1328,6 +1443,10 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
             latent.initial.data() + (n * latent_elements + row + std::size_t{image_rows} * c) * 4,
             &value, 4);
       }
+  }
+  if (is_ideogram4) {
+    out.ports.push_back(
+        {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, images})), 0, {}});
   }
   if (images > 1) {
     // A member's text view is the owner of its text stage it is.
@@ -1356,16 +1475,17 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
            n * latent_elements * sizeof(float)});
   }
   const auto steps = g.members.front().steps;
-  out.sequence.reserve(std::size_t{steps} + groups + 1);
+  out.sequence.reserve((is_ideogram4 ? 2 * std::size_t{steps} : std::size_t{steps}) + groups + 1);
   for (std::uint32_t t = 0; t < groups; ++t) out.sequence.push_back({t, 0});
-  for (std::uint32_t iteration = 0; iteration < steps; ++iteration)
+  for (std::uint32_t iteration = 0; iteration < steps; ++iteration) {
     out.sequence.push_back({groups, iteration});
-  out.sequence.push_back({groups + 1, 0});
+    if (is_ideogram4) out.sequence.push_back({groups + 1, iteration});
+  }
+  out.sequence.push_back({groups + (is_ideogram4 ? 2U : 1U), 0});
   out.first_output = groups;
-  // A staged stage's slot as its pipeline stage's: the text stages' owners
-  // take three ports each, the decoder's one or two; the denoiser has one owner.
   const std::size_t dec_per_owner = has_vae_affine ? 2 : 1;
-  const auto slot_of = [batch, dec_per_owner](std::uint32_t stage, std::size_t slot) -> BatchSlot {
+  const auto slot_of = [batch, dec_per_owner, is_ideogram4](std::uint32_t stage,
+                                                            std::size_t slot) -> BatchSlot {
     const auto groups = static_cast<std::uint32_t>(batch->geometry.groups.size());
     if (stage < groups) {
       const auto owner = static_cast<std::uint32_t>(slot / 3);
@@ -1373,7 +1493,8 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
               static_cast<std::uint32_t>(slot % 3)};
     }
     if (stage == groups) return {1, 0, static_cast<std::uint32_t>(slot)};
-    return {2, static_cast<std::uint32_t>(slot / dec_per_owner),
+    if (is_ideogram4 && stage == groups + 1) return {2, 0, static_cast<std::uint32_t>(slot)};
+    return {is_ideogram4 ? 3U : 2U, static_cast<std::uint32_t>(slot / dec_per_owner),
             static_cast<std::uint32_t>(slot % dec_per_owner)};
   };
   out.fill = [batch, slot_of](const ImageInvocation& invocation, std::size_t slot,
@@ -1381,14 +1502,15 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     const auto at = slot_of(invocation.stage, slot);
     if (at.owner >= batch->members.size()) return Error("image batch slot names no member");
     const auto& member = *batch->members[at.owner];
-    if (batch->geometry.images() > 1 && at.role == 1) {
+    if (batch->geometry.images() > 1 && (at.role == 1 || at.role == 2)) {
       const auto& inputs = member.family->mapping->host_inputs;
       const auto source = std::ranges::find_if(inputs, [&](const spec::ImageHostInput& input) {
-        return input.stage == 1 && input.slot == at.slot;
+        return input.stage == at.role && input.slot == at.slot;
       });
       if (source != inputs.end() && (source->value == spec::ImageInputValue::kJointPositions ||
-                                     source->value == spec::ImageInputValue::kJointMask))
-        return FillBatchJoint(*batch, source->value, invocation.iteration, bytes);
+                                     source->value == spec::ImageInputValue::kJointMask ||
+                                     source->value == spec::ImageInputValue::kTokenIndicator))
+        return FillBatchJoint(*batch, at.role, source->value, invocation.iteration, bytes);
     }
     return Fill(member, {at.role, invocation.iteration}, at.slot, bytes);
   };
@@ -1487,20 +1609,23 @@ std::expected<std::vector<md::ImageTensor>, std::string> StoredImageTensors(
   std::vector<md::ImageTensor> tensors;
   tensors.reserve(names.size());
   for (const auto& name : names) {
-    const auto found = std::ranges::find_if(source.tensors, [&](const spec::SourceTensor& tensor) {
-      return tensor.name == name && tensor.part == format::PartRole::kData;
-    });
-    if (found == source.tensors.end() || found->format.shape.rank == 0 ||
-        found->format.shape.rank > 4)
+    bool found_any = false;
+    for (const auto& tensor : source.tensors) {
+      if (tensor.name != name) continue;
+      if (tensor.format.shape.rank == 0 || tensor.format.shape.rank > 4)
+        return Error(std::format("stored image role {} has no supported source tensor", name));
+      std::vector<std::uint64_t> shape;
+      shape.reserve(tensor.format.shape.rank);
+      for (std::size_t d = 0; d < tensor.format.shape.rank; ++d)
+        shape.push_back(tensor.format.shape.ne[tensor.format.shape.rank - 1 - d]);
+      tensors.push_back({.name = name,
+                         .dtype = format::Info(tensor.format.encoding).name,
+                         .shape = std::move(shape),
+                         .part = tensor.part});
+      found_any = true;
+    }
+    if (!found_any)
       return Error(std::format("stored image role {} has no supported source tensor", name));
-    std::vector<std::uint64_t> shape;
-    shape.reserve(found->format.shape.rank);
-    for (std::size_t d = 0; d < found->format.shape.rank; ++d)
-      shape.push_back(found->format.shape.ne[found->format.shape.rank - 1 - d]);
-    tensors.push_back({.name = name,
-                       .dtype = format::Info(found->format.encoding).name,
-                       .shape = std::move(shape),
-                       .part = found->part});
   }
   return tensors;
 }
@@ -1752,12 +1877,15 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
          .stage = s.role});
     if (!graph) return Error(std::format("image edit stage {}: {}", i, graph.error()));
     for (const auto& weight : graph->weights()) {
-      if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
-        return Error("image edit source part contract changed");
-      auto found = std::ranges::find(*s.tensors, weight.parts[0].first, &md::ImageTensor::name);
-      if (found == s.tensors->end()) return Error("image edit graph names an unbound source role");
-      const auto index = static_cast<std::size_t>(found - s.tensors->begin());
-      held->resources[i].emplace(weight.ref, (*s.resource_ids)[index]);
+      for (const auto& [pname, ppart] : weight.parts) {
+        auto found = std::ranges::find_if(*s.tensors, [&](const md::ImageTensor& t) {
+          return t.name == pname && t.part == ppart;
+        });
+        if (found == s.tensors->end())
+          return Error("image edit graph names an unbound source role");
+        const auto index = static_cast<std::size_t>(found - s.tensors->begin());
+        held->resources[i].emplace(WeightPartKey{weight.ref, ppart}, (*s.resource_ids)[index]);
+      }
     }
     held->graphs[i] = std::make_shared<co::SpatialGraph>(std::move(*graph));
   }
@@ -1781,9 +1909,8 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
     stage.weights = role;
     stage.pipeline_stage = role;
     stage.addresses.weight = [held, i, role](const ir::WeightRef& ref, format::PartRole part) {
-      const auto at = held->resources[i].find(ref);
-      if (part != format::PartRole::kData || at == held->resources[i].end())
-        return std::uint64_t{0};
+      const auto at = held->resources[i].find(WeightPartKey{ref, part});
+      if (at == held->resources[i].end()) return std::uint64_t{0};
       return ref.expert_array ? held->model->weights[role]->array_address(at->second)
                               : held->model->weights[role]->resource_address(at->second);
     };
@@ -2136,24 +2263,28 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
     if (!graph) return Error(std::format("Ming stage {}: {}", i, graph.error()));
     const auto& role_artifact = model->weights[role]->artifact();
     for (const auto& weight : graph->weights()) {
-      if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
-        return Error("Ming source part contract changed");
       if (weight.ref.expert_array) {
+        if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
+          return Error("Ming source part contract changed");
         const auto arr_idx = role_artifact.FindExpertArray(weight.parts[0].first);
         if (!arr_idx) return Error("Ming graph names an unbound expert array");
-        held->resources[i].emplace(weight.ref, *arr_idx);
+        held->resources[i].emplace(WeightPartKey{weight.ref, format::PartRole::kData}, *arr_idx);
         if (role < model->role_expert_pitches.size() &&
             *arr_idx < model->role_expert_pitches[role].size()) {
           model->expert_pitch[weight.ref] = model->role_expert_pitches[role][*arr_idx];
         }
         continue;
       }
-      auto found = std::ranges::find(model->source_tensors[role], weight.parts[0].first,
-                                     &md::ImageTensor::name);
-      if (found == model->source_tensors[role].end())
-        return Error("Ming graph names an unbound source role");
-      const auto index = static_cast<std::size_t>(found - model->source_tensors[role].begin());
-      held->resources[i].emplace(weight.ref, model->resource_ids[role][index]);
+      for (const auto& [pname, ppart] : weight.parts) {
+        auto found = std::ranges::find_if(
+            model->source_tensors[role],
+            [&](const md::ImageTensor& t) { return t.name == pname && t.part == ppart; });
+        if (found == model->source_tensors[role].end())
+          return Error("Ming graph names an unbound source role");
+        const auto index = static_cast<std::size_t>(found - model->source_tensors[role].begin());
+        held->resources[i].emplace(WeightPartKey{weight.ref, ppart},
+                                   model->resource_ids[role][index]);
+      }
     }
     held->graphs[i] = std::make_shared<co::SpatialGraph>(std::move(*graph));
   }
@@ -2177,9 +2308,8 @@ std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
     stage.weights = role;
     stage.pipeline_stage = role;
     stage.addresses.weight = [held, i, role](const ir::WeightRef& ref, format::PartRole part) {
-      const auto at = held->resources[i].find(ref);
-      if (part != format::PartRole::kData || at == held->resources[i].end())
-        return std::uint64_t{0};
+      const auto at = held->resources[i].find(WeightPartKey{ref, part});
+      if (at == held->resources[i].end()) return std::uint64_t{0};
       return ref.expert_array ? held->model->weights[role]->array_address(at->second)
                               : held->model->weights[role]->resource_address(at->second);
     };
@@ -2249,22 +2379,21 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
                                       std::move(construction));
   }
   const auto& p = model->family->profile;
-  auto checked = BatchOf(request_sources, settings, p);
+  const bool has_joint_mask = HasJointMask(*model->family->mapping);
+  auto checked = BatchOf(request_sources, settings, p, has_joint_mask);
   if (!checked) return Error(checked.error());
   const auto batch = std::move(*checked);
   const auto images = batch.images();
   const auto groups = static_cast<std::uint32_t>(batch.groups.size());
-  const auto stage_count = groups + 2;
+  const bool is_ideogram4 = model->family->mapping->architecture == "Ideogram4Pipeline";
+  const std::uint32_t vae_role = is_ideogram4 ? 3U : 2U;
+  const auto stage_count = groups + (is_ideogram4 ? 3U : 2U);
   const auto image_rows = batch.members.front().rows;
   const auto channels = p.vae.PackedChannels();
   const auto text_width = p.text.OutputWidth();
-  const bool has_joint_mask =
-      std::ranges::any_of(model->family->mapping->host_inputs, [](const spec::ImageHostInput& in) {
-        return in.stage == 1 && in.value == spec::ImageInputValue::kJointMask;
-      });
-  const bool has_vae_affine =
-      std::ranges::any_of(model->family->mapping->host_inputs, [](const spec::ImageHostInput& in) {
-        return in.stage == 2 && in.value == spec::ImageInputValue::kLatentAffine;
+  const bool has_vae_affine = std::ranges::any_of(
+      model->family->mapping->host_inputs, [vae_role](const spec::ImageHostInput& in) {
+        return in.stage == vae_role && in.value == spec::ImageInputValue::kLatentAffine;
       });
   const auto width = batch.members.front().width, height = batch.members.front().height;
   // Each text stage's mapping and every stage's retained descriptors.
@@ -2305,8 +2434,35 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
   planned.reserve(stage_count);
   for (const auto& group : batch.groups) {
     const auto prompt_rows = group.prompt_rows;
-    auto text_mapping = spec::ImageTextSpec(p.text, prompt_rows, group.drop, source_tensors[0]);
+    auto text_mapping =
+        spec::ImageTextSpec(p.text, prompt_rows, group.drop,
+                            md::TextEncoderTensors(p.text, model->family->mapping->names.text));
     if (!text_mapping) return Error(text_mapping.error());
+    if (!model->text_split_parts.empty()) {
+      for (auto& st : text_mapping->spec.stages) {
+        spec::EachComponent(st, [&](spec::ComponentRef& ref, const std::string&) {
+          std::vector<spec::WeightBinding> expanded;
+          expanded.reserve(ref.weights.size() * 2);
+          for (const auto& w : ref.weights) {
+            const auto it = w.part == format::PartRole::kData
+                                ? model->text_split_parts.find(w.tensor)
+                                : model->text_split_parts.end();
+            if (it == model->text_split_parts.end()) {
+              expanded.push_back(w);
+              continue;
+            }
+            for (const auto& [part_name, part_role] : it->second) {
+              spec::WeightBinding wb = w;
+              wb.tensor = part_name;
+              wb.part = part_role;
+              expanded.push_back(std::move(wb));
+            }
+          }
+          ref.weights = std::move(expanded);
+        });
+      }
+      spec::Canonicalize(text_mapping->spec);
+    }
     Planned text{.role = 0, .mapping = std::move(text_mapping->spec), .owners = {}, .inputs = {}};
     for (std::size_t o = 0; o < group.members.size(); ++o) {
       const auto owner = static_cast<std::uint8_t>(o);
@@ -2322,22 +2478,47 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
                  .owners = {},
                  .inputs = {}};
     flow.owners.push_back({0, {1, batch.text_rows, text_width, images}});
-    flow.inputs = {
-        co::SpatialInput{0, 0, {1, image_rows, channels, images}},
-        co::SpatialInput{0, 1, {1, 2, p.denoiser.timestep_dim, 1}},
-        co::SpatialInput{0,
-                         2,
-                         {std::uint64_t{joint} * images, p.denoiser.rope_axis_count, 1, 1},
-                         format::Encoding::kI32}};
-    if (has_joint_mask) {
-      flow.inputs.push_back(co::SpatialInput{0, 3, {joint, joint, 1, images}});
-      flow.inputs.push_back(co::SpatialInput{0, 4, {1, 1, 1, 1}});
+    if (is_ideogram4) {
+      flow.inputs = {
+          co::SpatialInput{0, 0, {1, image_rows, channels, images}},
+          co::SpatialInput{0, 1, {1, 1, p.denoiser.timestep_dim, 1}},
+          co::SpatialInput{0, 2, {std::uint64_t{joint} * images, 4, 1, 1}, format::Encoding::kI32},
+          co::SpatialInput{0, 3, {1, joint, 1, images}, format::Encoding::kI32},
+      };
+      planned.push_back(std::move(flow));
+      Planned uncond{.role = 2,
+                     .mapping = BindImageStage(model->stored_specs[2], p, stage_geometry),
+                     .owners = {},
+                     .inputs = {}};
+      uncond.owners.push_back({0, {1, image_rows, channels, images}});
+      uncond.inputs = {
+          co::SpatialInput{0, 0, {1, image_rows, channels, images}},
+          co::SpatialInput{0, 1, {1, 1, p.denoiser.timestep_dim, 1}},
+          co::SpatialInput{
+              0, 2, {std::uint64_t{image_rows} * images, 4, 1, 1}, format::Encoding::kI32},
+          co::SpatialInput{0, 3, {1, image_rows, 1, images}, format::Encoding::kI32},
+          co::SpatialInput{0, 4, {1, 1, 1, 1}},
+          co::SpatialInput{0, 5, {1, 1, 1, 1}},
+      };
+      planned.push_back(std::move(uncond));
     } else {
-      flow.inputs.push_back(co::SpatialInput{0, 3, {1, 1, 1, 1}});
+      flow.inputs = {
+          co::SpatialInput{0, 0, {1, image_rows, channels, images}},
+          co::SpatialInput{0, 1, {1, 2, p.denoiser.timestep_dim, 1}},
+          co::SpatialInput{0,
+                           2,
+                           {std::uint64_t{joint} * images, p.denoiser.rope_axis_count, 1, 1},
+                           format::Encoding::kI32}};
+      if (has_joint_mask) {
+        flow.inputs.push_back(co::SpatialInput{0, 3, {joint, joint, 1, images}});
+        flow.inputs.push_back(co::SpatialInput{0, 4, {1, 1, 1, 1}});
+      } else {
+        flow.inputs.push_back(co::SpatialInput{0, 3, {1, 1, 1, 1}});
+      }
+      planned.push_back(std::move(flow));
     }
-    planned.push_back(std::move(flow));
-    Planned vae{.role = 2,
-                .mapping = BindImageStage(model->stored_specs[2], p, stage_geometry),
+    Planned vae{.role = static_cast<std::uint16_t>(vae_role),
+                .mapping = BindImageStage(model->stored_specs[vae_role], p, stage_geometry),
                 .owners = {},
                 .inputs = {}};
     for (std::uint32_t n = 0; n < images; ++n) {
@@ -2393,14 +2574,16 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
       if (!valid) return Error(valid.error());
     }
     for (const auto& weight : graph->weights()) {
-      if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
-        return Error("image source part contract changed");
-      auto found =
-          std::ranges::find(source_tensors[role], weight.parts[0].first, &md::ImageTensor::name);
-      if (found == source_tensors[role].end())
-        return Error("image graph names an unbound source role");
-      const auto index = static_cast<std::size_t>(found - source_tensors[role].begin());
-      held->resources[i].emplace(weight.ref, model->resource_ids[role][index]);
+      for (const auto& [pname, ppart] : weight.parts) {
+        auto found = std::ranges::find_if(source_tensors[role], [&](const md::ImageTensor& t) {
+          return t.name == pname && t.part == ppart;
+        });
+        if (found == source_tensors[role].end())
+          return Error("image graph names an unbound source role");
+        const auto index = static_cast<std::size_t>(found - source_tensors[role].begin());
+        held->resources[i].emplace(WeightPartKey{weight.ref, ppart},
+                                   model->resource_ids[role][index]);
+      }
     }
     held->graphs[i] = std::make_shared<co::SpatialGraph>(std::move(*graph));
   }
@@ -2410,13 +2593,12 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
   identity.Update(source->composition->id());
   for (const auto& graph : held->graphs) identity.Update(base::ToHex(graph->graph().Digest()));
   out.request = std::move(*prepared_request);
-  // Ports (ComponentImageGenerationRequest): 0 the text rows, 1 the
-  // latents, then a batch's members' text views and latent views.
+  const std::uint32_t view_base = is_ideogram4 ? 3U : 2U;
   const auto text_view = [&](std::uint32_t member) -> std::uint32_t {
-    return images == 1 ? 0U : 2U + member;
+    return images == 1 ? 0U : view_base + member;
   };
   const auto latent_view = [&](std::uint32_t member) -> std::uint32_t {
-    return images == 1 ? 1U : 2U + images + member;
+    return images == 1 ? 1U : view_base + images + member;
   };
   for (std::size_t i = 0; i < stage_count; ++i) {
     const auto role = held->roles[i];
@@ -2431,9 +2613,8 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     stage.weights = role;
     if (i != role) stage.pipeline_stage = role;
     stage.addresses.weight = [held, i, role](const ir::WeightRef& ref, format::PartRole part) {
-      const auto at = held->resources[i].find(ref);
-      if (part != format::PartRole::kData || at == held->resources[i].end())
-        return std::uint64_t{0};
+      const auto at = held->resources[i].find(WeightPartKey{ref, part});
+      if (at == held->resources[i].end()) return std::uint64_t{0};
       return ref.expert_array ? held->model->weights[role]->array_address(at->second)
                               : held->model->weights[role]->resource_address(at->second);
     };
@@ -2448,22 +2629,34 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
       }
     }
     if (role == 1) {
-      stage.observation = 1;
-      stage.outputs = {{}, 1};
-      if (has_joint_mask) {
-        per_owner = 6;
-        stage.inputs = {0, 1, {}, {}, {}, {}};
-        // The text rows (the encoder's, written once a generation) and the
-        // joint rows' positions and mask (Fill) stay the same over a
-        // generation's steps.
-        stage.invariant = {0, 3, 4};
-      } else {
+      if (is_ideogram4) {
+        stage.observation = 0;
+        stage.outputs = {2};
         per_owner = 5;
         stage.inputs = {0, 1, {}, {}, {}};
-        stage.invariant = {0, 3};
+        stage.invariant = {0, 3, 4};
+      } else {
+        stage.observation = 1;
+        stage.outputs = {{}, 1};
+        if (has_joint_mask) {
+          per_owner = 6;
+          stage.inputs = {0, 1, {}, {}, {}, {}};
+          stage.invariant = {0, 3, 4};
+        } else {
+          per_owner = 5;
+          stage.inputs = {0, 1, {}, {}, {}};
+          stage.invariant = {0, 3};
+        }
       }
     }
-    if (role == 2) {
+    if (is_ideogram4 && role == 2) {
+      stage.observation = 0;
+      stage.outputs = {1};
+      per_owner = 7;
+      stage.inputs = {2, 1, {}, {}, {}, {}, {}};
+      stage.invariant = {3, 4};
+    }
+    if (role == vae_role) {
       per_owner = has_vae_affine ? 2 : 1;
       for (std::uint32_t n = 0; n < images; ++n) {
         stage.inputs.push_back(latent_view(n));
@@ -2522,7 +2715,8 @@ EngineImageBuild ComponentImageGenerationBuild(
     const auto& p = family.profile;
     const std::size_t comp_count = family.mapping->components.size();
     if (source->composition->architecture() != family.mapping->architecture ||
-        source->weights.size() != comp_count || (comp_count != 3 && comp_count != 5))
+        source->weights.size() != comp_count ||
+        (comp_count != 3 && comp_count != 4 && comp_count != 5))
       return Error("image generation requires the complete paid source envelope");
     auto request = RequestOf(*source, settings, p);
     if (!request) return Error(request.error());
@@ -2549,10 +2743,48 @@ EngineImageBuild ComponentImageGenerationBuild(
     auto policy = planner::ParsePolicy(family.mapping->serving->serving_rule->text);
     if (!policy) return Error(std::format("the image planning policy: {}", policy.error()));
     held->policy = std::move(*policy);
-    const bool legacy_text =
-        comp_count == 3 && spec::ImportOf(family.mapping->components[0]).recipe == nullptr;
-    if (legacy_text)
-      held->source_tensors[0] = TextEncoderTensors(p.text, family.mapping->names.text);
+    const bool legacy_text = spec::ImportOf(family.mapping->components[0]).recipe == nullptr;
+    if (legacy_text) {
+      const auto base_tensors = TextEncoderTensors(p.text, family.mapping->names.text);
+      const auto& text_art = source->weights[0]->artifact();
+      held->source_tensors[0].reserve(base_tensors.size() * 2);
+      for (const auto& t : base_tensors) {
+        const artifact::Resource* codes = nullptr;
+        for (const auto& r : text_art.resources()) {
+          if (std::ranges::find(r.roles, t.name) != r.roles.end()) {
+            codes = &r;
+            break;
+          }
+        }
+        if (codes != nullptr && codes->part == format::PartRole::kCodes &&
+            t.name.ends_with(".weight")) {
+          md::ImageTensor code_entry = t;
+          code_entry.part = format::PartRole::kCodes;
+          held->source_tensors[0].push_back(std::move(code_entry));
+          held->text_split_parts[t.name].emplace_back(t.name, format::PartRole::kCodes);
+          const std::string_view stem(t.name.data(), t.name.size() - 7);
+          for (const auto& [suf, prole] :
+               std::array<std::pair<std::string_view, format::PartRole>, 3>{
+                   {{".weight_scale", format::PartRole::kBlockScales},
+                    {".weight_scale_inv", format::PartRole::kBlockScales},
+                    {".weight_scale_2", format::PartRole::kTensorScale}}}) {
+            const std::string cand = std::string(stem) + std::string(suf);
+            const bool found = std::ranges::any_of(text_art.resources(), [&](const auto& r) {
+              return r.part == prole && std::ranges::find(r.roles, cand) != r.roles.end();
+            });
+            if (found) {
+              md::ImageTensor part_entry = t;
+              part_entry.name = cand;
+              part_entry.part = prole;
+              held->source_tensors[0].push_back(std::move(part_entry));
+              held->text_split_parts[t.name].emplace_back(cand, prole);
+            }
+          }
+        } else {
+          held->source_tensors[0].push_back(t);
+        }
+      }
+    }
     const auto& source_tensors = held->source_tensors;
 
     for (std::size_t i = 0; i < comp_count; ++i) {
@@ -2595,7 +2827,7 @@ EngineImageBuild ComponentImageGenerationBuild(
     }
     // Optional edit weights: Qwen3-VL vision tower in text_encoder (0) and VAE
     // encoder in vae (2). Present whenever the pipeline was imported with them.
-    if (legacy_text) {
+    if (legacy_text && comp_count == 3) {
       const auto& text_art = source->weights[0]->artifact();
       const bool has_vis = std::ranges::any_of(text_art.resources(), [](const auto& r) {
         return std::ranges::contains(r.roles,
@@ -2689,6 +2921,9 @@ EngineImageBuild ComponentImageGenerationBuild(
     if (!geometry_parts) return Error(geometry_parts.error());
     EngineImageParts out;
     out.supports_edits = held->has_vision_tower && held->has_vae_encoder;
+    out.supports_mixed_prompt_batch =
+        HasJointMask(*family.mapping) || family.profile.text.max_sequence_length > 0;
+    out.uses_preset_guidance = family.mapping->architecture == "Ideogram4Pipeline";
     out.policy = held->policy;
     out.keep = held;
     out.construction = construction;
@@ -3137,7 +3372,8 @@ EngineImageBuild ComponentImageServingBuild(en::PagedNode& node, std::filesystem
               *retained->family->mapping, geoms->front(), requests.front().drop,
               requests.front().condition_images, static_cast<std::uint32_t>(requests.size()));
         } else {
-          auto checked = BatchOf(requests, batch_settings, retained->family->profile);
+          auto checked = BatchOf(requests, batch_settings, retained->family->profile,
+                                 HasJointMask(*retained->family->mapping));
           if (!checked) return Error(checked.error());
           next_layout = BatchLayoutDigest(*retained->family->mapping, *checked);
         }

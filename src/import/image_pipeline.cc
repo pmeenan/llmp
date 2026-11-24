@@ -392,9 +392,20 @@ std::expected<ComponentPlan, Error> PlanComponent(
       return Bad("an image stage binds one physical source tensor more than once");
     }
   }
+  const auto logical_weight_name = [](std::string_view name, format::PartRole part) -> std::string {
+    if (part == format::PartRole::kData || part == format::PartRole::kCodes)
+      return std::string(name);
+    for (std::string_view suffix : {".weight_scale_2", ".weight_scale_inv", ".weight_scale"}) {
+      if (name.ends_with(suffix) && name.size() > suffix.size())
+        return std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
+    }
+    return std::string(name);
+  };
   for (std::size_t i = 0; i < comp.tensors.size(); ++i) {
     const std::string_view name = comp.tensors[i].name;
-    const bool consumed = read.contains(name);
+    const bool consumed =
+        read.contains(name) || (comp.tensors[i].part != format::PartRole::kData &&
+                                read.contains(logical_weight_name(name, comp.tensors[i].part)));
     const bool omitted = IgnoredTensor(ignored, ignored_prefixes, name);
     if (consumed && omitted)
       return std::unexpected(
@@ -415,6 +426,10 @@ std::expected<ComponentPlan, Error> PlanComponent(
   canonical.tensors.reserve(expected_tensors.size());
   std::vector<CopyRoute> routes;
   routes.reserve(expected_tensors.size());
+  std::vector<ComponentGroup> out_groups;
+  out_groups.reserve(expected_tensors.size());
+  std::map<std::string, std::vector<std::pair<std::string, format::PartRole>>, std::less<>>
+      split_parts;
   std::uint64_t payload = 0;
 
   // The roles' declared squeezes, by the tensors they bind.
@@ -480,6 +495,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
                                    .part = format::PartRole::kData,
                                    .experts = true});
       routes.push_back(std::move(route));
+      out_groups.push_back(groups[idx]);
       continue;
     }
     const auto source = source_names.find(need.name);
@@ -510,6 +526,50 @@ std::expected<ComponentPlan, Error> PlanComponent(
         return Bad("a component tensor's shape is not its family's");
     }
     const auto parts = format::PartsOf(found->format);
+    if (parts && parts->size() > 1 && found->format.layout == format::Layout::kSplit &&
+        found->part == format::PartRole::kCodes && found->format.stacked == 1 &&
+        need.name.ends_with(".weight")) {
+      const std::string_view stem(need.name.data(), need.name.size() - 7);
+      for (std::size_t pi = 0; pi < parts->size(); ++pi) {
+        const auto& part_info = (*parts)[pi];
+        const Tensor* part_tensor = nullptr;
+        if (part_info.role == format::PartRole::kCodes) {
+          part_tensor = found;
+        } else if (part_info.role == format::PartRole::kBlockScales) {
+          for (std::string_view suf : {".weight_scale", ".weight_scale_inv"}) {
+            const auto it = source_names.find(std::string(stem) + std::string(suf));
+            if (it != source_names.end()) {
+              part_tensor = it->second;
+              break;
+            }
+          }
+        } else if (part_info.role == format::PartRole::kTensorScale) {
+          const auto it = source_names.find(std::string(stem) + ".weight_scale_2");
+          if (it != source_names.end()) part_tensor = it->second;
+        }
+        if (!part_tensor || part_tensor->part != part_info.role ||
+            part_tensor->format != found->format || part_tensor->extent.bytes != part_info.bytes)
+          return Bad("a quantized component tensor's split parts are inconsistent");
+        const std::string canonical_name =
+            part_info.role == format::PartRole::kCodes ? need.name : part_tensor->name;
+        canonical.tensors.push_back({.name = canonical_name,
+                                     .format = found->format,
+                                     .part = part_info.role,
+                                     .experts = false});
+        split_parts[need.name].emplace_back(canonical_name, part_info.role);
+        const auto si = static_cast<std::uint32_t>(part_tensor - comp.tensors.data());
+        routes.push_back({
+            .source_tensor = si,
+            .extent = part_tensor->extent,
+            .readable = 0,
+        });
+        out_groups.push_back(groups[idx]);
+        if (__builtin_add_overflow(payload, part_tensor->extent.bytes, &payload)) {
+          return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
+        }
+      }
+      continue;
+    }
     if (!parts || parts->size() != 1 || found->part != format::PartRole::kData ||
         found->format.params != format::EncodingParams{} || found->format.stacked != 1 ||
         found->extent.bytes != (*parts)[0].bytes)
@@ -524,6 +584,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
         .extent = found->extent,
         .readable = 0,
     });
+    out_groups.push_back(groups[idx]);
     if (__builtin_add_overflow(payload, found->extent.bytes, &payload)) {
       return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
     }
@@ -549,7 +610,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
       outputs.push_back(
           {.name = canonical.tensors[i].name,
            .format = canonical.tensors[i].format,
-           .parts = {{.part = format::PartRole::kData,
+           .parts = {{.part = canonical.tensors[i].part,
                       .kind = PartAssemblyKind::kCopy,
                       .sources = {routes[i].stacked.empty() ? routes[i].source_tensor
                                                             : routes[i].stacked.front().first}}}});
@@ -620,6 +681,37 @@ std::expected<ComponentPlan, Error> PlanComponent(
       spec::Canonicalize(folded_spec);
     }
   }
+  // Expand single-part kData weight bindings in the stage spec to match
+  // multi-part split quantized tensors (e.g. weight-only per-row FP8 codes +
+  // block_scales) admitted into canonical.tensors.
+  if (!split_parts.empty()) {
+    if (!folded) {
+      folded_spec = spec;
+      folded = true;
+    }
+    for (auto& stage : folded_spec.stages) {
+      spec::EachComponent(stage, [&](spec::ComponentRef& ref, const std::string&) {
+        std::vector<spec::WeightBinding> expanded;
+        expanded.reserve(ref.weights.size() * 2);
+        for (const auto& w : ref.weights) {
+          const auto it =
+              w.part == format::PartRole::kData ? split_parts.find(w.tensor) : split_parts.end();
+          if (it == split_parts.end()) {
+            expanded.push_back(w);
+            continue;
+          }
+          for (const auto& [part_name, part_role] : it->second) {
+            spec::WeightBinding wb = w;
+            wb.tensor = part_name;
+            wb.part = part_role;
+            expanded.push_back(std::move(wb));
+          }
+        }
+        ref.weights = std::move(expanded);
+      });
+    }
+    spec::Canonicalize(folded_spec);
+  }
   const spec::ModelSpec& effective = folded ? folded_spec : spec;
   // The squeezed tensors' canonical shapes, after any widening (which
   // compares the source's own).
@@ -665,7 +757,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
       .spec = effective,
       .routes = std::move(routes),
       .payload_bytes = payload,
-      .groups = std::move(groups),
+      .groups = std::move(out_groups),
       .folds = std::move(planned_folds),
   };
 }

@@ -99,6 +99,10 @@ enum class QuantScheme : std::uint8_t {
   // (a scalar), described as kFp8Scaled with one block, N x K. The module's
   // static activation scale (M.input_scale) stays a separate dense tensor.
   kFp8Tensor,
+  // Weight-only per-row FP8 (e.g. Ideogram 4 FP8): M.weight F8_E4M3 [N, K]
+  // and F32 M.weight_scale [N], described as kFp8Scaled with block 1 x K and
+  // fp8_inputs = false.
+  kFp8Row,
   // ModelOpt's GGML-packed weights (quant_algo Q8_0 or IQ2_XXS with
   // packing "ggml", per module of a MIXED_PRECISION export): M.weight U8
   // [N, K / block_elements, block_bytes] holding raw GGML block bytes.

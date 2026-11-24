@@ -112,6 +112,22 @@ const RecipeNode kUnpatchify{.name = "vae.unpatchify",
                              .params = kUnpatchifyParams,
                              .input = Link("vae.bn_denorm")};
 
+// Ideogram 4 head: host-supplied 128-channel affine (LATENT_SCALE, LATENT_SHIFT) +
+// patch-first unpatchify ((ph, pw, C) -> (C, H*2, W*2)).
+constexpr RecipeRef H(std::uint16_t port) {
+  return {.kind = RecipeRefKind::kHostPort, .port = port};
+}
+const RecipeNode kIdeogramAffine{.name = "vae.affine",
+                                 .component_kind = "affine.channel",
+                                 .input = Link("vae.reshape"),
+                                 .auxiliary = H(0),
+                                 .has_auxiliary = true};
+const std::array kIdeogramUnpatchifyParams{P("patch_size", kPatch), P("patch_first", kTrue)};
+const RecipeNode kIdeogramUnpatchify{.name = "vae.unpatchify",
+                                     .component_kind = "unpatchify.spatial",
+                                     .params = kIdeogramUnpatchifyParams,
+                                     .input = Link("vae.affine")};
+
 const std::array kPostQuantParams{P("in_channels", kZ), P("out_channels", kZ), P("kernel", kOne),
                                   P("padding", kZero)};
 const std::array kPostQuantWeights{W("kernel", "post_quant_conv.weight"),
@@ -474,6 +490,61 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"sample_size", "default tiling threshold; non-tiled full decode"},
 };
 
+const std::array kIdeogramSteps{
+    Node(kReshape),
+    Node(kIdeogramAffine),
+    Node(kIdeogramUnpatchify),
+    Node(kPostQuant),
+    Node(kConvIn),
+    Node(kMid0Norm1),
+    Node(kMid0Conv1),
+    Node(kMid0Norm2),
+    Node(kMid0Conv2),
+    Node(kMid0Add),
+    Node(kAttnNorm),
+    Node(kAttnQ),
+    Node(kAttnK),
+    Node(kAttnV),
+    Node(kAttnQK),
+    Node(kAttnQKV),
+    Node(kAttn),
+    Node(kAttnOut),
+    Node(kAttnAdd),
+    Node(kMid1Norm1),
+    Node(kMid1Conv1),
+    Node(kMid1Norm2),
+    Node(kMid1Conv2),
+    Node(kMid1Add),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kUpLevelsRepeat},
+    Node(kNormOut),
+    Node(kConvOut),
+};
+const std::array kIdeogramHostPorts{RecipeSpatialOperand{
+    .shape = {.width = kOne, .height = kTwo, .channels = kPackedZ, .images = kOne}}};
+const StageRecipe kIdeogramVaeRecipe{.name = "decoder",
+                                     .role = StageRole::kVae,
+                                     .stream_width = kPackedZ,
+                                     .primary_input = kPrimary,
+                                     .host_ports = kIdeogramHostPorts,
+                                     .steps = kIdeogramSteps,
+                                     .exports = kExports,
+                                     .expected_outputs = kExpectedOutputs};
+constexpr std::array<std::string_view, 5> kIdeogramIgnoredTensors{
+    "bn.num_batches_tracked", "bn.running_mean", "bn.running_var",
+    "quant_conv.weight",      "quant_conv.bias",
+};
+constexpr std::array kIdeogramAuxiliary{
+    AuxiliaryNamespace{"in_channels", "encoder input channels; decoder-only import"},
+    AuxiliaryNamespace{"down_block_types", "encoder down blocks; decoder-only import"},
+    AuxiliaryNamespace{"up_block_types", "standard UpDecoderBlock2D blocks"},
+    AuxiliaryNamespace{"use_quant_conv", "encoder quant_conv; decoder-only import"},
+    AuxiliaryNamespace{"batch_norm_eps", "Ideogram 4 uses explicit 128-ch latent affine"},
+    AuxiliaryNamespace{"batch_norm_momentum", "Ideogram 4 uses explicit 128-ch latent affine"},
+    AuxiliaryNamespace{"force_upcast", "diffusers upcast hint; llmp runs VAE activations in F32"},
+    AuxiliaryNamespace{"sample_size", "default tiling threshold; non-tiled full decode"},
+};
+constexpr std::array<std::string_view, 1> kIdeogramNullKeys{"decoder_block_out_channels"};
+
 }  // namespace
 
 const Mapping& Flux2VaeMapping() {
@@ -488,6 +559,24 @@ const Mapping& Flux2VaeMapping() {
       .containers = kContainers,
       .auxiliary = kAuxiliary,
       .ignored_tensors = kIgnoredTensors,
+      .ignored_tensor_prefixes = kIgnoredPrefixes,
+  };
+  return kMapping;
+}
+
+const Mapping& Ideogram4VaeMapping() {
+  static const Mapping kMapping{
+      .architecture = "ideogram4_vae",
+      .source_architectures = kArchitectures,
+      .version = 1,
+      .pipeline = PipelineKind::kImage,
+      .role = StageRole::kVae,
+      .stage = "decoder",
+      .stage_recipe = &kIdeogramVaeRecipe,
+      .containers = kContainers,
+      .auxiliary = kIdeogramAuxiliary,
+      .ignored_tensors = kIdeogramIgnoredTensors,
+      .null_semantics = kIdeogramNullKeys,
       .ignored_tensor_prefixes = kIgnoredPrefixes,
   };
   return kMapping;

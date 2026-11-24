@@ -32,7 +32,8 @@ const model::ImageTensor& TextGlobalOf(std::span<const model::ImageTensor> tenso
 std::expected<std::uint64_t, std::string> TextBound(const model::ImageTextProfile& p,
                                                     std::uint64_t tensors) {
   const auto active = p.ActiveLayers();
-  const auto extra = p.hidden_layers.size() > 1 ? p.hidden_layers.size() - 1 : 0;
+  const auto extra = (p.hidden_layers.size() > 1 ? p.hidden_layers.size() - 1 : 0) +
+                     (p.hidden_layer_interleave && p.hidden_layers.size() > 1 ? 1 : 0);
   const auto components = (std::uint64_t{active} * 2) + 2 + extra;
   if (!active || active > p.layers || components > kMaxComponents || tensors > 4096 ||
       (std::uint64_t{active} * kTextTensors) + 1 > tensors)
@@ -144,6 +145,12 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
     for (std::size_t t = 1; t < taps.size(); ++t) {
       current = add({.kind = "concat.spatial", .version = 1, .params = {{"axis", std::int64_t{2}}}},
                     {.input = current, .auxiliary = taps[t]});
+    }
+    if (p.hidden_layer_interleave && taps.size() > 1) {
+      current = add({.kind = "reshape.spatial",
+                     .version = 1,
+                     .params = {{"interleave_groups", static_cast<std::int64_t>(taps.size())}}},
+                    {.input = current});
     }
   }
   if (drop > 0 || p.hidden_layers.empty()) {

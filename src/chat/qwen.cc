@@ -412,14 +412,32 @@ std::expected<ImagePrompt, Error> RenderFlux2KleinPrompt(std::string_view prompt
   return ImagePrompt{std::move(*rendered), 0};
 }
 
+std::expected<ImagePrompt, Error> RenderIdeogram4Prompt(std::string_view prompt) {
+  const auto bound = ImagePromptBytesBound(prompt.size());
+  if (bound == UINT64_MAX || bound > SIZE_MAX)
+    return Fail(Rule::kInvalid, "the image prompt's framing bound overflows");
+  Writer w(static_cast<std::size_t>(bound));
+  w.Special(kImStart);
+  w.Text(kImageUserRole);
+  w.Text(prompt);
+  w.Special(kImEnd);
+  w.Text("\n");
+  w.Special(kImStart);
+  w.Text(kImageAssistantRole);
+  auto rendered = w.Finish();
+  if (!rendered) return std::unexpected(rendered.error());
+  return ImagePrompt{std::move(*rendered), 0};
+}
+
 ImagePromptRenderer FindImagePromptRenderer(std::string_view name) {
   struct Entry {
     std::string_view name;
     ImagePromptRenderer render;
   };
-  static constexpr std::array<Entry, 3> kRenderers{{{"qwen_image_2_1", &RenderQwenImagePrompt},
+  static constexpr std::array<Entry, 4> kRenderers{{{"qwen_image_2_1", &RenderQwenImagePrompt},
                                                     {"ming_image_0_1", &RenderMingImagePrompt},
-                                                    {"flux2_klein", &RenderFlux2KleinPrompt}}};
+                                                    {"flux2_klein", &RenderFlux2KleinPrompt},
+                                                    {"ideogram_4", &RenderIdeogram4Prompt}}};
   for (const auto& e : kRenderers)
     if (e.name == name) return e.render;
   return nullptr;

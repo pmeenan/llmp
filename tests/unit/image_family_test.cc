@@ -44,6 +44,7 @@
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
 #include "spec/mappings/flux2_klein.h"
+#include "spec/mappings/ideogram4.h"
 #include "spec/mappings/qwen_image.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
@@ -1033,6 +1034,101 @@ TEST(ImageFamily, Flux2KleinMappingSynthesizesAndExpandsStages) {
   ASSERT_TRUE(rendered) << rendered.error().ToString();
   EXPECT_EQ(rendered->rendered.text,
             "<|im_start|>user\na cat<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+  EXPECT_EQ(rendered->drop_span, 0U);
+}
+
+TEST(ImageFamily, Ideogram4MappingSynthesizesAndExpandsStages) {
+  const auto& mapping = sp::mappings::Ideogram4Mapping();
+  ASSERT_TRUE(sp::ValidateImageMapping(mapping)) << sp::ValidateImageMapping(mapping).error();
+  EXPECT_EQ(sp::FindImageMapping("Ideogram4Pipeline"), &mapping);
+
+  const Values text{{"text_config.num_hidden_layers", std::int64_t{36}},
+                    {"text_config.hidden_size", std::int64_t{64}},
+                    {"text_config.num_attention_heads", std::int64_t{4}},
+                    {"text_config.num_key_value_heads", std::int64_t{2}},
+                    {"text_config.head_dim", std::int64_t{16}},
+                    {"text_config.intermediate_size", std::int64_t{128}},
+                    {"text_config.vocab_size", std::int64_t{1000}},
+                    {"text_config.rms_norm_eps", 1e-06},
+                    {"text_config.rope_parameters.rope_theta", std::int64_t{5000000}},
+                    {"text_config.hidden_act", std::string("silu")},
+                    {"text_config.attention_bias", false}};
+  const Values flow{{"num_layers", std::int64_t{2}},
+                    {"num_attention_heads", std::int64_t{2}},
+                    {"attention_head_dim", std::int64_t{128}},
+                    {"intermediate_size", std::int64_t{512}},
+                    {"adaln_dim", std::int64_t{64}},
+                    {"in_channels", std::int64_t{16}},
+                    {"llm_features_dim", std::int64_t{64 * 13}},
+                    {"mrope_section", std::vector<std::int64_t>{24, 20, 20}},
+                    {"rope_theta", std::int64_t{5000000}},
+                    {"norm_eps", 1e-05}};
+  const Values uncond{{"num_layers", std::int64_t{2}}};
+  const Values vae{{"latent_channels", std::int64_t{4}},
+                   {"block_out_channels", std::vector<std::int64_t>{32, 64}},
+                   {"layers_per_block", std::int64_t{1}},
+                   {"out_channels", std::int64_t{3}},
+                   {"norm_num_groups", std::int64_t{32}},
+                   {"patch_size", std::vector<std::int64_t>{2, 2}},
+                   {"act_fn", std::string("silu")},
+                   {"mid_block_add_attention", true},
+                   {"use_post_quant_conv", true}};
+  const Values scheduler{{"num_train_timesteps", std::int64_t{1000}},
+                         {"base_image_seq_len", std::int64_t{256}},
+                         {"max_image_seq_len", std::int64_t{4096}},
+                         {"base_shift", 0.5},
+                         {"max_shift", 1.15}};
+  const std::vector<sp::ImageComponentSource> components{
+      {.role = "text_encoder", .architecture = "qwen3_vl", .values = text},
+      {.role = "transformer", .architecture = "Ideogram4Transformer2DModel", .values = flow},
+      {.role = "unconditional_transformer",
+       .architecture = "Ideogram4Transformer2DModel",
+       .values = uncond},
+      {.role = "vae", .architecture = "AutoencoderKLFlux2", .values = vae}};
+  const std::vector<sp::ImageSource> files{
+      {.name = "scheduler/scheduler_config.json", .values = scheduler}};
+  auto family = sp::SynthesizeImageFamily(mapping, components, files);
+  ASSERT_TRUE(family) << family.error();
+  auto profile = sp::ImageProfileOf(*family, mapping);
+  ASSERT_TRUE(profile) << profile.error();
+  EXPECT_EQ(profile->text.hidden_layers,
+            (std::vector<std::uint32_t>{1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36}));
+  EXPECT_TRUE(profile->text.hidden_layer_interleave);
+  EXPECT_EQ(profile->text.OutputWidth(), 64U * 13U);
+  EXPECT_EQ(profile->denoiser.adaln_dim, 64U);
+  EXPECT_EQ(profile->denoiser.mlp, 512U);
+  EXPECT_EQ(profile->vae.patch_size, 2U);
+  EXPECT_EQ(profile->vae.PackedChannels(), 16U);
+
+  // Resolution-aware logit-normal schedule (ascending from t_min ~0 to t_max ~1).
+  auto sched = md::Ideogram4SchedulerSigmas(1024, 1024, 12, 0.5, 1.75);
+  ASSERT_TRUE(sched) << sched.error();
+  ASSERT_EQ(sched->sigmas.size(), 13U);
+  EXPECT_LT(sched->sigmas.front(), 0.001F);
+  EXPECT_GT(sched->sigmas.back(), 0.99F);
+  for (std::size_t k = 0; k + 1 < sched->sigmas.size(); ++k)
+    EXPECT_LT(sched->sigmas[k], sched->sigmas[k + 1]);
+
+  // Preset guidance schedules: 12 steps = 11x7 + 1x3; 20 steps = 18x7 + 2x3; 48 steps = 45x7 + 3x3.
+  const auto gw12 = md::Ideogram4GuidanceSchedule(12);
+  ASSERT_EQ(gw12.size(), 12U);
+  EXPECT_FLOAT_EQ(gw12[0], 7.0F);
+  EXPECT_FLOAT_EQ(gw12[10], 7.0F);
+  EXPECT_FLOAT_EQ(gw12[11], 3.0F);
+
+  // Interleaved M-RoPE positions: text at (i,i,i,i), image at (65536, 65536+h, 65536+w, 65536).
+  const auto cond_pos = md::Ideogram4Positions(3, 2, 2, true);
+  ASSERT_EQ(cond_pos.size(), 7U);
+  EXPECT_EQ(cond_pos[2], (std::array<std::int32_t, 4>{2, 2, 2, 2}));
+  EXPECT_EQ(cond_pos[3 + 3], (std::array<std::int32_t, 4>{65536, 65537, 65537, 65536}));
+  const auto uncond_pos = md::Ideogram4Positions(3, 2, 2, false);
+  ASSERT_EQ(uncond_pos.size(), 4U);
+  EXPECT_EQ(uncond_pos[0], (std::array<std::int32_t, 4>{65536, 65536, 65536, 65536}));
+
+  // Prompt renderer matches Qwen3-VL apply_chat_template(add_generation_prompt=True).
+  auto rendered = llmp::chat::RenderIdeogram4Prompt("a cat");
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  EXPECT_EQ(rendered->rendered.text, "<|im_start|>user\na cat<|im_end|>\n<|im_start|>assistant\n");
   EXPECT_EQ(rendered->drop_span, 0U);
 }
 

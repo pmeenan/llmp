@@ -12,5 +12,6 @@
 
 namespace llmp::spec::mappings {
 const Mapping& Flux2VaeMapping();
+const Mapping& Ideogram4VaeMapping();
 }  // namespace llmp::spec::mappings
 #endif  // LLMP_SPEC_MAPPINGS_FLUX2_VAE_H_

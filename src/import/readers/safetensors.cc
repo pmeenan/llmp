@@ -1325,6 +1325,28 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
     return std::unexpected(quantization.error());
   }
   Checkpoint& c = dir.checkpoint;
+  // Weight-only per-row FP8 checkpoints (e.g. diffusers Ideogram 4 FP8
+  // transformers) omit quantization_config and store E4M3 [N, K] `.weight`
+  // tensors alongside F32 [N] `.weight_scale` siblings.
+  if (!*quantization) {
+    bool has_row_fp8 = false;
+    for (const Tensor& t : c.tensors) {
+      if (t.dtype == "F8_E4M3" && t.dims.size() == 2 && t.name.ends_with(".weight") &&
+          t.name.size() > 7) {
+        const std::string scale_name = t.name.substr(0, t.name.size() - 7) + ".weight_scale";
+        const auto s = std::ranges::find(c.tensors, scale_name, &Tensor::name);
+        if (s != c.tensors.end() && s->dtype == "F32" && s->dims.size() == 1 &&
+            s->dims[0] == t.dims[0] && t.dims[0] > 1) {
+          has_row_fp8 = true;
+          break;
+        }
+      }
+    }
+    if (has_row_fp8) {
+      *quantization =
+          Quantization{.method = "fp8", .algorithm = "row_fp8", .scheme = QuantScheme::kFp8Row};
+    }
+  }
   if (auto ok = ApplyQuantization(*quantization, c.tensors, c.skipped_tensors); !ok) {
     return std::unexpected(ok.error());
   }
