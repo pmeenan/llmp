@@ -3342,7 +3342,7 @@ constexpr std::array kApprovals{
              .spec = "bd98481157f6a01244bac7e815ce1f0ac8cd9f0bdce7cd834287ad1b87c76a2c",
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "mistral-small-4-119b-ud-q4_k_xl",
              .label = "Mistral Small 4 GGUF",
              .architecture = "mistral4",
@@ -3556,7 +3556,7 @@ constexpr std::array kApprovals{
              .spec = "16de729af5f6b735c5ac7eacf37cf9af1430e4a605938414b9ef5fd553b66e17",
              .max_context = 2048,
              .max_slots = 16,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
 };
 
 // Qwen-Image-2.1 (Qwen/Qwen-Image-2.1@790c9263): the pipeline's kept files
@@ -3668,7 +3668,7 @@ constexpr std::array kImageApprovals{
                   .sources = kQwenImageSources,
                   .spec = "ef266ac1b35803f731982a027d31e3656eb31ddd7fde94f4d549bc70ef70a88a",
                   .components = kQwenImageComponents,
-                  .performance = PerformanceStatus::kUnresolved},
+                  .performance = PerformanceStatus::kQualified},
 };
 
 }  // namespace
