@@ -333,7 +333,7 @@ std::expected<void, KernelFailure> CheckL2Norm(const ggml_tensor* norm) {
   // The locked kernel computes rsqrt(max(sum(x*x), eps*eps)). This domain
   // keeps the squared epsilon normal and finite, including an all-zero row.
   const float eps = Epsilon(norm);
-  if (!(eps >= 1e-18F && eps <= 1e18F) || !ggml_are_same_shape(norm, norm->src[0]) ||
+  if (std::isnan(eps) || eps < 1e-18F || eps > 1e18F || !ggml_are_same_shape(norm, norm->src[0]) ||
       !Packed(norm) || !Packed(norm->src[0]) || !FitsRowGrid(norm) ||
       ggml_nelements(norm) > std::numeric_limits<std::int32_t>::max() - 1024 ||
       !Aligned(norm, sizeof(float)) || !Aligned(norm->src[0], sizeof(float)) ||
@@ -512,7 +512,8 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
   // launcher's order: weights, input, output, then the pointer arrays.
   bool scratch_fits = true;
   const auto draw = [&plan, &scratch_fits](std::uint64_t bytes) {
-    std::uint64_t aligned = 0, next = 0;
+    std::uint64_t aligned = 0;
+    std::uint64_t next = 0;
     if (__builtin_add_overflow(plan.scratch, std::uint64_t{255}, &aligned) ||
         __builtin_add_overflow(aligned / 256 * 256, bytes, &next) ||
         next > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
@@ -647,7 +648,8 @@ struct ScratchReservation {
 
   void Draw(std::uint64_t bytes) {
     if (overflowed_) return;
-    std::uint64_t aligned = 0, next = 0;
+    std::uint64_t aligned = 0;
+    std::uint64_t next = 0;
     if (__builtin_add_overflow(bytes_, std::uint64_t{255}, &aligned) ||
         __builtin_add_overflow(aligned / 256 * 256, bytes, &next) ||
         next > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
@@ -729,7 +731,7 @@ std::expected<void, KernelFailure> CheckMulMatCublasQOperands(const ggml_tensor*
     return Rejected("cuBLAS writes a packed output");
   }
 
-  if (node->ne[2] > 65535LL * 16 - 15 || node->ne[3] > 65535LL * 16 - 15) {
+  if (node->ne[2] > (65535LL * 16) - 15 || node->ne[3] > (65535LL * 16) - 15) {
     return Rejected("batch grid dimensions exceed 65535 blocks");
   }
 
@@ -794,19 +796,19 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor*
   plan.input = (compute == GGML_TYPE_F32) ? CublasOperand::kDirect : CublasOperand::kConverted;
 
   const std::size_t ts0 = ggml_type_size(src0->type);
-  const std::size_t bs0 = static_cast<std::size_t>(ggml_blck_size(src0->type));
+  const auto bs0 = static_cast<std::size_t>(ggml_blck_size(src0->type));
   plan.s01 = static_cast<std::int64_t>((src0->nb[1] / ts0) * bs0);
   plan.s02 = static_cast<std::int64_t>((src0->nb[2] / ts0) * bs0);
   plan.s03 = static_cast<std::int64_t>((src0->nb[3] / ts0) * bs0);
 
-  if (plan.s01 > static_cast<std::int64_t>(kInt32Max)) {
+  if (std::cmp_greater(plan.s01, kInt32Max)) {
     return Rejected("weights leading dimension exceeds int32");
   }
   if (src0_elements > 0) {
     const std::size_t last_elem_offset =
-        static_cast<std::size_t>(src0->ne[3] - 1) * static_cast<std::size_t>(plan.s03) +
-        static_cast<std::size_t>(src0->ne[2] - 1) * static_cast<std::size_t>(plan.s02);
-    if (last_elem_offset >= static_cast<std::size_t>(src0_elements)) {
+        (static_cast<std::size_t>(src0->ne[3] - 1) * static_cast<std::size_t>(plan.s03)) +
+        (static_cast<std::size_t>(src0->ne[2] - 1) * static_cast<std::size_t>(plan.s02));
+    if (std::cmp_greater_equal(last_elem_offset, src0_elements)) {
       return Rejected("weights batch offset exceeds element count");
     }
   }
@@ -815,7 +817,7 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor*
   plan.s12 = static_cast<std::int64_t>(src1->nb[2] / sizeof(float));
   plan.s13 = static_cast<std::int64_t>(src1->nb[3] / sizeof(float));
 
-  if (plan.s11 > static_cast<std::int64_t>(kInt32Max)) {
+  if (std::cmp_greater(plan.s11, kInt32Max)) {
     return Rejected("input leading dimension exceeds int32");
   }
   if (plan.input == CublasOperand::kConverted) {
@@ -830,7 +832,7 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor*
   }
 
   const std::int64_t batches = src1->ne[2] * src1->ne[3];
-  if (batches > static_cast<std::int64_t>(kInt32Max)) {
+  if (std::cmp_greater(batches, kInt32Max)) {
     return Rejected("batches exceed int32");
   }
   const bool broadcast = src1->ne[2] != src0->ne[2] || src1->ne[3] != src0->ne[3];
@@ -1556,7 +1558,7 @@ std::expected<void, KernelFailure> CheckConvert(const ggml_tensor* node) {
     return Rejected("conversion operands at misaligned addresses");
   }
   for (const auto* value : {src, dst}) {
-    for (auto* child = value; child->view_src != nullptr; child = child->view_src) {
+    for (const auto* child = value; child->view_src != nullptr; child = child->view_src) {
       const auto child_extent = Extent(child);
       const auto parent_extent = Extent(child->view_src);
       if (!child_extent || !parent_extent || child->view_offs > *parent_extent ||
@@ -1570,8 +1572,10 @@ std::expected<void, KernelFailure> CheckConvert(const ggml_tensor* node) {
   return {};
 }
 
-static std::expected<void, KernelFailure> CheckFlashAttnVecHead(const ggml_tensor* node,
-                                                                std::int64_t head) {
+namespace {
+
+std::expected<void, KernelFailure> CheckFlashAttnVecHead(const ggml_tensor* node,
+                                                         std::int64_t head) {
   // Native plans fund contiguous KV storage; indexed KV needs its own contract.
   if (node != nullptr && node->src[5] != nullptr) {
     return Rejected("indexed KV rows are unsupported by native flash attention");
@@ -1672,6 +1676,8 @@ static std::expected<void, KernelFailure> CheckFlashAttnVecHead(const ggml_tenso
   }
   return {};
 }
+
+}  // namespace
 
 std::expected<void, KernelFailure> CheckFlashAttnVec(const ggml_tensor* node) {
   return CheckFlashAttnVecHead(node, 64);

@@ -21,7 +21,8 @@ std::optional<const ggml_tensor*> RootOf(const ggml_tensor* t) {
     if (t->view_src == nullptr) return t;
     const auto* p = t->view_src;
     if (static_cast<unsigned>(p->type) >= GGML_TYPE_COUNT) return std::nullopt;
-    const auto child = Extent(t), parent = Extent(p);
+    const auto child = Extent(t);
+    const auto parent = Extent(p);
     if (!child || !parent || t->view_offs > *parent || *child > *parent - t->view_offs)
       return std::nullopt;
     const auto address = reinterpret_cast<std::uintptr_t>(p->data);
@@ -160,7 +161,7 @@ std::optional<GemmaReductionFusionNodes> GemmaReductionFusionAt(
   if (used <= 0 || count > (graph.size() - index - 1) / 2 ||
       !GemmaReductionShapeFits(width, used, graph[index]->ne[2]))
     return std::nullopt;
-  f.nodes.resize(static_cast<std::size_t>(2 * count + 1));
+  f.nodes.resize(static_cast<std::size_t>((2 * count) + 1));
   if (!Window(graph, index, f.nodes)) return std::nullopt;
   const auto& n = f.nodes;
   const auto rows = n[0]->ne[2];
