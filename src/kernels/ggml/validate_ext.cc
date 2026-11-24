@@ -2042,6 +2042,44 @@ std::expected<void, KernelFailure> CheckAddRmsNormMulBf16(const ggml_tensor* add
   return {};
 }
 
+bool AddRmsNormMulF16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
+                           const ggml_tensor* copy) {
+  if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD || norm->src[0] != add ||
+      !RmsNormMulF16Pairs(norm, mul, copy))
+    return false;
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  return a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+         add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_are_same_shape(a, add) &&
+         ggml_are_same_shape(b, add) && a->nb[0] == sizeof(float) &&
+         a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
+         b->nb[1] % sizeof(float) == 0;
+}
+
+std::expected<void, KernelFailure> CheckAddRmsNormMulF16(const ggml_tensor* add,
+                                                         const ggml_tensor* norm,
+                                                         const ggml_tensor* mul,
+                                                         const ggml_tensor* copy) {
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (auto checked = CheckRmsNormMulF16(norm, mul, copy); !checked) return checked;
+  if (!AddRmsNormMulF16Pairs(add, norm, mul, copy))
+    return Rejected("llmp.add_rms_norm_mul_f16 requires packed 2-D F32 add into norm+f16");
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  const ggml_tensor* half = copy->src[1];
+  const auto bad_overlap = [](const ggml_tensor* dst, const ggml_tensor* src) {
+    if (!detail::Overlap(dst, src)) return false;
+    return dst->data != src->data || dst->nb[1] != src->nb[1];
+  };
+  if (bad_overlap(add, a) || bad_overlap(add, b) || detail::Overlap(add, weight) ||
+      detail::Overlap(add, mul) || detail::Overlap(add, half) || detail::Overlap(half, a) ||
+      detail::Overlap(half, b) || detail::Overlap(half, weight) || detail::Overlap(half, mul) ||
+      detail::Overlap(mul, weight) || bad_overlap(mul, a) || bad_overlap(mul, b))
+    return Rejected("llmp.add_rms_norm_mul_f16 outputs overlap an operand");
+  return {};
+}
+
 bool AddSoftplusMulPairs(const ggml_tensor* add, const ggml_tensor* sp, const ggml_tensor* mul) {
   if (add == nullptr || sp == nullptr || mul == nullptr || add->op != GGML_OP_ADD ||
       sp->op != GGML_OP_UNARY || ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS ||
@@ -2272,20 +2310,29 @@ std::expected<void, KernelFailure> CheckNormAddNormBf16(
 }
 
 bool NormAddNormF32Pairs(std::span<const ggml_tensor* const> nodes) {
-  const bool scaled = nodes.size() == 6;
-  if (nodes.size() != 5 && !scaled) return false;
+  const bool has_f16 = !nodes.empty() && nodes.back() != nullptr && nodes.back()->op == GGML_OP_CPY;
+  const std::size_t base_n = nodes.size() - (has_f16 ? 1 : 0);
+  const bool scaled = base_n == 6;
+  if (base_n != 5 && !scaled) return false;
   const ggml_tensor* norm1 = nodes[0];
   const ggml_tensor* mul1 = nodes[1];
   const ggml_tensor* add1 = nodes[2];
   const ggml_tensor* scale_mul = scaled ? nodes[3] : nullptr;
   const ggml_tensor* norm2 = nodes[scaled ? 4 : 3];
   const ggml_tensor* mul2 = nodes[scaled ? 5 : 4];
+  const ggml_tensor* copy = has_f16 ? nodes.back() : nullptr;
   if (norm1 == nullptr || mul1 == nullptr || add1 == nullptr || norm2 == nullptr ||
       mul2 == nullptr || norm1->op != GGML_OP_RMS_NORM || mul1->op != GGML_OP_MUL ||
       add1->op != GGML_OP_ADD || (mul1->src[0] != norm1 && mul1->src[1] != norm1) ||
       (add1->src[0] != mul1 && add1->src[1] != mul1) || norm2->op != GGML_OP_RMS_NORM ||
       mul2->op != GGML_OP_MUL || (mul2->src[0] != norm2 && mul2->src[1] != norm2))
     return false;
+  if (has_f16) {
+    const ggml_tensor* half = copy->src[1];
+    if (copy->src[0] != mul2 || half == nullptr || half->type != GGML_TYPE_F16 ||
+        !ggml_is_contiguous(half) || !ggml_are_same_shape(half, mul2))
+      return false;
+  }
   const ggml_tensor* out1 = add1;
   if (scaled) {
     if (scale_mul == nullptr || scale_mul->op != GGML_OP_MUL ||
@@ -2318,13 +2365,15 @@ bool NormAddNormF32Pairs(std::span<const ggml_tensor* const> nodes) {
 std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tensor* const> nodes) {
   if (!NormAddNormF32Pairs(nodes))
     return Rejected("llmp.norm_add_norm_f32 requires packed 2-D F32 post-norm add into pre-norm");
-  const bool scaled = nodes.size() == 6;
+  const bool has_f16 = nodes.back()->op == GGML_OP_CPY;
+  const bool scaled = (nodes.size() - (has_f16 ? 1 : 0)) == 6;
   const ggml_tensor* norm1 = nodes[0];
   const ggml_tensor* mul1 = nodes[1];
   const ggml_tensor* add1 = nodes[2];
   const ggml_tensor* scale_mul = scaled ? nodes[3] : nullptr;
   const ggml_tensor* norm2 = nodes[scaled ? 4 : 3];
   const ggml_tensor* mul2 = nodes[scaled ? 5 : 4];
+  const ggml_tensor* copy = has_f16 ? nodes.back() : nullptr;
   if (auto checked = CheckRmsNorm(norm1); !checked) return checked;
   if (auto checked = CheckBinary(mul1, GGML_OP_MUL); !checked) return checked;
   if (auto checked = CheckBinary(add1, GGML_OP_ADD); !checked) return checked;
@@ -2332,6 +2381,9 @@ std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tens
     if (auto checked = CheckBinary(scale_mul, GGML_OP_MUL); !checked) return checked;
   }
   if (auto checked = CheckRmsNormMul(norm2, mul2); !checked) return checked;
+  if (has_f16) {
+    if (auto checked = CheckConvert(copy); !checked) return checked;
+  }
   const ggml_tensor* x1 = norm1->src[0];
   const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
   const ggml_tensor* res = add1->src[0] == mul1 ? add1->src[1] : add1->src[0];
@@ -2341,6 +2393,7 @@ std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tens
   }
   const ggml_tensor* out1 = scaled ? scale_mul : add1;
   const ggml_tensor* w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+  const ggml_tensor* half = has_f16 ? copy->src[1] : nullptr;
   // In-place exact aliasing (out1 == res or out1 == x1; mul2 == x1 or mul2 == res)
   // is safe because x1 and res are read before out1/mul2 are written and never
   // re-read after; reject partial overlaps and any overlap with weights/scale/each other.
@@ -2352,8 +2405,41 @@ std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tens
       detail::Overlap(out1, w2) || (sc != nullptr && detail::Overlap(out1, sc)) ||
       detail::Overlap(out1, mul2) || !safe_alias(mul2, x1) || !safe_alias(mul2, res) ||
       detail::Overlap(mul2, w1) || detail::Overlap(mul2, w2) ||
-      (sc != nullptr && detail::Overlap(mul2, sc)))
+      (sc != nullptr && detail::Overlap(mul2, sc)) ||
+      (half != nullptr &&
+       (detail::Overlap(half, x1) || detail::Overlap(half, w1) || detail::Overlap(half, res) ||
+        detail::Overlap(half, w2) || (sc != nullptr && detail::Overlap(half, sc)) ||
+        detail::Overlap(half, out1) || detail::Overlap(half, mul2))))
     return Rejected("llmp.norm_add_norm_f32 outputs overlap an operand");
+  return {};
+}
+
+bool BatchBf16ToF32Entry(const ggml_tensor* copy) {
+  if (copy == nullptr || copy->op != GGML_OP_CPY || copy->src[0] == nullptr ||
+      copy->src[1] == nullptr)
+    return false;
+  const ggml_tensor* src = copy->src[0];
+  const ggml_tensor* dst = copy->src[1];
+  const std::int64_t n = ggml_nelements(src);
+  return src->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src) &&
+         ggml_is_contiguous(dst) && ggml_are_same_shape(src, dst) && n >= 1 && n <= 16384;
+}
+
+std::expected<void, KernelFailure> CheckBatchBf16ToF32(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 2 || nodes.size() > kBatchBf16ToF32Max)
+    return Rejected("llmp.batch_bf16_to_f32 takes 2 to 128 small contiguous BF16->F32 converts");
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (!BatchBf16ToF32Entry(nodes[i]))
+      return Rejected("llmp.batch_bf16_to_f32 entry is not a small contiguous BF16->F32 convert");
+    if (auto checked = CheckConvert(nodes[i]); !checked) return checked;
+    const ggml_tensor* dst = nodes[i]->src[1];
+    for (std::size_t j = 0; j < nodes.size(); ++j) {
+      if (detail::Overlap(dst, nodes[j]->src[0]))
+        return Rejected("llmp.batch_bf16_to_f32 output overlaps a source");
+      if (i != j && detail::Overlap(dst, nodes[j]->src[1]))
+        return Rejected("llmp.batch_bf16_to_f32 outputs overlap each other");
+    }
+  }
   return {};
 }
 

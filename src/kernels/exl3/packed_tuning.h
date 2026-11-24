@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 
 #include "kernels/exl3/validate.h"
@@ -42,6 +43,13 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
                                                                int rows, int k, int n, int bits,
                                                                Output output, bool half_bit = false,
                                                                bool row_tiles = false);
+// Generic column-sliced multi-GEMM plan for 2 or 3 sibling decode products
+// (rows <= 16) sharing k, codebook and rate, with possibly unequal output
+// widths `ns`. Row-independent (16-row tiles only).
+std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook codebook,
+                                                           const PackedCapacity& capacity, int rows,
+                                                           int k, std::span<const int> ns, int bits,
+                                                           Output output, bool half_bit = false);
 // Whether the generic source declines upstream's GEMV plan `plan`
 // (exl3_gemv_cfg's configuration, with its blocks) for a product of `k`
 // inputs, `n` outputs and `bits` on a device of architecture `arch`, so that

@@ -753,6 +753,29 @@ std::expected<StepPlan, PlanFailure> Plan(ir::Graph primitive, const execution::
       return Failed(PlanError::kPattern, "an owner product lost its primitive scope");
   }
   std::vector<Selected> steps = std::move(selection.steps);
+  // Hoist tiny weight-only widening converts (e.g. BF16 -> F32 norm scales in
+  // artifacts imported before WeightRole::f32_read) to the front of the step
+  // list so they do not sit between adjacent norm/residual/convert steps and
+  // block post-plan fusion (NormAddNorm, ParallelPostNorm, RmsNormMulF16).
+  if (options.lanes.empty() && !steps.empty()) {
+    const std::vector<bool> written_roots = WrittenRoots(graph);
+    auto is_small_weight_convert = [&](const Selected& s) {
+      if (s.nodes.size() != 1) return false;
+      const ir::Node& n = graph.node(s.nodes[0]);
+      if (n.key != ir::Primitive(ir::Op::kConvert) || n.nsrc != 1 || n.nout != 1 ||
+          !n.src[0].valid() || !n.out[0].valid())
+        return false;
+      const NodeId prod = graph.producer(n.src[0]);
+      if (!prod.valid() || graph.node(prod).key != ir::Primitive(ir::Op::kWeight)) return false;
+      const auto& out_desc = graph.tensor(n.out[0]);
+      if (out_desc.is_view() || !ir::IsContiguous(out_desc) ||
+          written_roots.at(graph.root(n.out[0]).v))
+        return false;
+      constexpr std::uint64_t kMaxHoistBytes = 65536;
+      return RootBytes(out_desc).value_or(kMaxHoistBytes + 1) <= kMaxHoistBytes;
+    };
+    std::ranges::stable_partition(steps, is_small_weight_convert);
+  }
   // Lane tags follow the primitive nodes into what stands for them.
   LaneTags tags;
   if (!options.lanes.empty()) {

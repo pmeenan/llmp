@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <vector>
 namespace llmp::kernels::exl3 {
 namespace {
 struct Record {
@@ -260,6 +261,112 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
           .multi[output == Output::kF32 ? 1 : 0][static_cast<std::size_t>(rate - rates.begin())];
   const int concurrency = (slices * 2 <= counts[at - 1] && counts[at - 1] >= 2) ? 2 : 1;
   return MultiGemmPlan{r->shape, r->blocks, concurrency};
+}
+
+std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook codebook,
+                                                           const PackedCapacity& capacity, int rows,
+                                                           int k, std::span<const int> ns, int bits,
+                                                           Output output, bool half_bit) {
+  constexpr auto rates = kCompiledVariants;
+  const auto* const rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
+  if (capacity.arch < 80 || capacity.sms < 1 ||
+      (output != Output::kF16 && output != Output::kF32) || rate == rates.end() || rows < 1 ||
+      rows > 16 || k < kHadamardBlock || k > kMaxDimension || (k % kHadamardBlock) != 0 ||
+      (ns.size() != 2 && ns.size() != 3)) {
+    return std::unexpected("sibling EXL3 plan arguments out of bounds");
+  }
+  const int count = static_cast<int>(ns.size());
+  for (const int n : ns) {
+    if (n < kHadamardBlock || n > kMaxDimension || (n % kHadamardBlock) != 0) {
+      return std::unexpected("sibling EXL3 output width out of bounds");
+    }
+  }
+  const auto& counts =
+      capacity
+          .multi[output == Output::kF32 ? 1 : 0][static_cast<std::size_t>(rate - rates.begin())];
+
+  // Collect sorted unique widths as candidate column-slice targets.
+  std::vector<int> candidates(ns.begin(), ns.end());
+  std::ranges::sort(candidates);
+  candidates.erase(std::ranges::unique(candidates).begin(), candidates.end());
+
+  SiblingPlan best{};
+  std::int64_t best_max_n = 0;
+  std::int64_t best_blocks = 0;
+  int best_area = 0;
+  int best_tile_n = 0;
+
+  // Evaluate all 16-row tile shapes (shapes 1..4).
+  for (int shape = 1; shape <= kShapes; ++shape) {
+    const auto at = static_cast<std::size_t>(shape);
+    if (kTileM[at] != 16 || (k % kTileK[at]) != 0 || counts[at - 1] < 2) continue;
+    bool all_div = true;
+    for (const int n : ns) {
+      if ((n % kTileN[at]) != 0) {
+        all_div = false;
+        break;
+      }
+    }
+    if (!all_div) continue;
+    const int resident = counts[at - 1];
+    const int area = kTileK[at] * kTileN[at];
+
+    for (const int target_w : candidates) {
+      if ((target_w % kTileN[at]) != 0 || (target_w % kHadamardBlock) != 0) continue;
+      SiblingPlan cand{};
+      cand.shape = shape;
+      int total_slices = 0;
+      int max_slice_n = 0;
+      int min_kn_slices = std::numeric_limits<int>::max();
+      bool ok = true;
+      for (int i = 0; i < count; ++i) {
+        const int n = ns[static_cast<std::size_t>(i)];
+        int sn = n;
+        int sc = 1;
+        if (n > target_w) {
+          if ((n % target_w) != 0) {
+            ok = false;
+            break;
+          }
+          sn = target_w;
+          sc = n / target_w;
+        }
+        cand.slice_n[static_cast<std::size_t>(i)] = sn;
+        cand.slice_count[static_cast<std::size_t>(i)] = sc;
+        total_slices += sc;
+        max_slice_n = std::max(max_slice_n, sn);
+        min_kn_slices = std::min(min_kn_slices, (k / kTileK[at]) * (sn / kTileN[at]));
+      }
+      if (!ok || total_slices < 2 || total_slices > kMaxSiblingSlices || total_slices > resident) {
+        continue;
+      }
+      const int blocks = std::min(resident / total_slices, min_kn_slices);
+      if (blocks < 1) continue;
+      // Minimize critical-path columns per block (max_slice_n / blocks), so
+      // unequal-width siblings balance across SMs instead of leaving small
+      // slices idle; tie-break by larger tile area, wider tile_n, fewer slices.
+      const std::int64_t lhs = static_cast<std::int64_t>(max_slice_n) * best_blocks;
+      const std::int64_t rhs = best_max_n * static_cast<std::int64_t>(blocks);
+      const bool better = best.shape == 0 || lhs < rhs || (lhs == rhs && area > best_area) ||
+                          (lhs == rhs && area == best_area && kTileN[at] > best_tile_n) ||
+                          (lhs == rhs && area == best_area && kTileN[at] == best_tile_n &&
+                           total_slices < best.slices);
+      if (better) {
+        cand.blocks = blocks;
+        cand.slices = total_slices;
+        cand.max_slice_n = max_slice_n;
+        best = cand;
+        best_max_n = max_slice_n;
+        best_blocks = blocks;
+        best_area = area;
+        best_tile_n = kTileN[at];
+      }
+    }
+  }
+  if (best.shape == 0) {
+    return std::unexpected("no resident column-sliced EXL3 multi-GEMM plan fits this shape");
+  }
+  return best;
 }
 
 bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan) {

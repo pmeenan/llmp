@@ -2237,6 +2237,92 @@ void AffineSiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t
     c.Set(c.original().node(m.nodes[i]).out[0], outputs[i]);
 }
 
+// Two or three trellis sibling decode projections sharing one F16 input
+// (e.g. Q/K/V or small/mid gate/up) merged into one FusedKind::kPreparedProducts
+// launch (column-sliced multi-GEMM).
+std::optional<Match> TrellisSiblingProductsMatch(const MatchContext& c, NodeId anchor) {
+  const auto& first = c.node(anchor);
+  if (first.key != Prim(Op::kMatMul) || c.taken(anchor)) return std::nullopt;
+  const auto p0 = first.Params<ir::ProductParams>();
+  if (p0.accumulate != ir::Accumulate::kDefault || p0.hint != ir::ProductHint::kNone ||
+      p0.arithmetic != ir::ProductArithmetic::kImplementation ||
+      p0.reserved != decltype(p0.reserved){} ||
+      p0.arithmetic_reserved != decltype(p0.arithmetic_reserved){}) {
+    return std::nullopt;
+  }
+  const auto x = first.src[1];
+  const auto& xd = c.tensor(x);
+  if (xd.format.encoding != format::Encoding::kF16 || xd.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(xd) || xd.ne(0) < 128 || (xd.ne(0) % 128U) != 0U || xd.ne(1) < 1 ||
+      xd.ne(1) > 16 || xd.ne(2) != 1 || xd.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const auto& w0 = c.tensor(first.src[0]);
+  const auto out_enc = c.tensor(first.out[0]).format.encoding;
+  if (w0.format.encoding != format::Encoding::kExl3Trellis ||
+      w0.format.layout != format::Layout::kExl3Tiles || w0.is_view() || w0.view_offset != 0 ||
+      w0.ne(2) != 1 || w0.ne(3) != 1 ||
+      (out_enc != format::Encoding::kF16 && out_enc != format::Encoding::kF32) ||
+      !ir::IsContiguous(c.tensor(first.out[0]))) {
+    return std::nullopt;
+  }
+  Match match;
+  match.nodes.push_back(anchor);
+  match.sources.push_back(first.src[0]);
+  match.params = ir::ToBytes(p0);
+  std::vector<TensorId> outs{first.out[0]};
+  for (const auto reader : c.readers(x)) {
+    if (reader <= anchor || std::ranges::contains(match.nodes, reader)) continue;
+    if (match.nodes.size() >= 3) break;
+    const auto& prod = c.node(reader);
+    if (c.taken(reader) || prod.key != Prim(Op::kMatMul) || prod.src[1] != x ||
+        c.tensor(prod.out[0]).format.encoding != out_enc ||
+        !ir::IsContiguous(c.tensor(prod.out[0]))) {
+      continue;
+    }
+    const auto pi = prod.Params<ir::ProductParams>();
+    if (pi.hint != p0.hint || pi.arithmetic != p0.arithmetic || pi.accumulate != p0.accumulate ||
+        pi.reserved != p0.reserved || pi.arithmetic_reserved != p0.arithmetic_reserved) {
+      continue;
+    }
+    const auto& wi = c.tensor(prod.src[0]);
+    if (wi.format.encoding != format::Encoding::kExl3Trellis ||
+        wi.format.layout != format::Layout::kExl3Tiles || wi.is_view() || wi.view_offset != 0 ||
+        wi.format.params != w0.format.params || wi.ne(0) != w0.ne(0) || wi.ne(2) != 1 ||
+        wi.ne(3) != 1) {
+      continue;
+    }
+    bool unwritten = true;
+    for (std::uint32_t i = anchor.v + 1; i < reader.v; ++i)
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}),
+                       [&](TensorId root) { unwritten = unwritten && root != c.graph().root(x); });
+    if (!unwritten) continue;
+    match.nodes.push_back(reader);
+    match.sources.push_back(prod.src[0]);
+    outs.push_back(prod.out[0]);
+  }
+  if (match.nodes.size() < 2) return std::nullopt;
+  match.sources.push_back(x);
+  if (!KeepsOrder(c, match) ||
+      !Implemented(c, ir::Fused(FusedKind::kPreparedProducts), match.sources, outs, match.params)) {
+    return std::nullopt;
+  }
+  return match;
+}
+void TrellisSiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  if (index + 1 != m.nodes.size()) return;
+  ContextOf(c, c.original().node(m.nodes.back()));
+  std::array<TensorId, ir::kMaxSources> sources{};
+  for (std::size_t i = 0; i < m.sources.size(); ++i) sources[i] = c.Map(m.sources[i]);
+  const auto out_enc = c.original().tensor(c.original().node(m.nodes[0]).out[0]).format.encoding;
+  std::array<format::Encoding, 3> encodings{out_enc, out_enc, out_enc};
+  const auto outputs = c.builder().FusedBytes(FusedKind::kPreparedProducts,
+                                              std::span(sources).first(m.sources.size()), m.params,
+                                              std::span(encodings).first(m.nodes.size()));
+  for (std::size_t i = 0; i < m.nodes.size(); ++i)
+    c.Set(c.original().node(m.nodes[i]).out[0], outputs[i]);
+}
+
 // rms_norm_prepare_fp8 / rms_norm_prepare_fp4 (round 3): fuse
 // fused.rms_norm_mul(x, w) + fused.prepare_fp{8,4}_rows(y) into one launch.
 // When y has no reader besides prepare and prepared products (and is not a
@@ -4641,6 +4727,13 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &GluBf16OutRewrite,
             .round = 2},
+    Pattern{.name = "trellis_sibling_products",
+            .result = ir::Fused(FusedKind::kPreparedProducts),
+            .anchors = kProductAnchors,
+            .match = &TrellisSiblingProductsMatch,
+            .own_checks = true,
+            .rewrite = &TrellisSiblingProductsRewrite,
+            .round = 3},
     Pattern{.name = "f16_trellis_glu",
             .result = ir::Primitive(Op::kGlu),
             .anchors = kGluAnchors,

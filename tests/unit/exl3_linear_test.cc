@@ -1131,4 +1131,112 @@ TEST(Exl3ImplementationsTest, IdentitiesRecordTheLibraryAssertions) {
   }
 }
 
+TEST_F(Exl3LinearTest, SiblingGemmMatchesSeparateGemmsForTwoAndThreeSiblings) {
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_NE(launch, nullptr);
+  const auto check_case = [&](std::span<const int> ns, int rows, Output output) {
+    const std::size_t count = ns.size();
+    const std::uint64_t x = Upload(Placement::kCudaMalloc, Halves(Bytes16(rows, kK) / 2, 7, 1.0F));
+    exl3::SiblingLinearOperands sib{};
+    sib.count = static_cast<int>(count);
+    sib.x = x;
+    sib.a_had = Allocate(Placement::kCudaMalloc, count * Bytes16(rows, kK));
+    sib.tables = Allocate(Placement::kCudaMalloc, exl3::kSiblingTablesBytes);
+    sib.output = output;
+    sib.m = rows;
+    std::vector<std::uint64_t> ref_ys(count);
+    const int elem_bytes = output == Output::kF32 ? 4 : 2;
+    const int sms =
+        launch->MultiGemmCoresident(llmp::format::Codebook::kMcg, kBits, 1, output).value();
+    exl3::PackedCapacity capacity{.arch = 121, .sms = sms};
+    for (auto& out_cap : capacity.gemm)
+      for (auto& rate_cap : out_cap) rate_cap.fill(sms);
+    capacity.multi = capacity.gemm;
+    const auto plan = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMcg, capacity, rows, kK, ns,
+                                               kBits, output);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    for (std::size_t i = 0; i < count; ++i) {
+      sib.weights[i] = Linear(Placement::kCudaMalloc, 400 + i, kK, ns[i]);
+      const std::uint64_t y_bytes = static_cast<std::uint64_t>(rows) *
+                                    static_cast<std::uint64_t>(ns[i]) *
+                                    static_cast<std::uint64_t>(elem_bytes);
+      sib.y[i] = Allocate(Placement::kCudaMalloc, y_bytes);
+      ref_ys[i] = Allocate(Placement::kCudaMalloc, y_bytes);
+      exl3::LinearOperands one{.weights = sib.weights[i],
+                               .x = x,
+                               .a_had = Allocate(Placement::kCudaMalloc, Bytes16(rows, kK)),
+                               .y = ref_ys[i],
+                               .output = output,
+                               .m = rows};
+      const int gemm_limit =
+          launch->GemmCoresident(llmp::format::Codebook::kMcg, kBits, 1, output).value();
+      ASSERT_TRUE(launch->Gemm(one, {.shape = 1, .blocks = std::min(gemm_limit, 16)}).has_value());
+    }
+    ASSERT_TRUE(launch->SiblingGemm(sib, *plan).has_value());
+    Finish(stream_);
+    ASSERT_FALSE(launch->faulted());
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::uint64_t y_bytes = static_cast<std::uint64_t>(rows) *
+                                    static_cast<std::uint64_t>(ns[i]) *
+                                    static_cast<std::uint64_t>(elem_bytes);
+      const auto got = Download(sib.y[i], y_bytes);
+      const auto ref = Download(ref_ys[i], y_bytes);
+      ASSERT_EQ(got.size(), ref.size());
+      if (output == Output::kF32) {
+        double sum_sq_err = 0.0;
+        double sum_sq_ref = 0.0;
+        for (std::size_t off = 0; off < got.size(); off += 4) {
+          float g = 0.0F;
+          float r = 0.0F;
+          std::memcpy(&g, got.data() + off, 4);
+          std::memcpy(&r, ref.data() + off, 4);
+          const double d = static_cast<double>(g) - static_cast<double>(r);
+          sum_sq_err += d * d;
+          sum_sq_ref += static_cast<double>(r) * static_cast<double>(r);
+        }
+        EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-5)
+            << "sibling " << i << " rows=" << rows;
+      } else {
+        // Different split-K block counts accumulate FP16 MMA tiles in different
+        // orders; compare decoded F16 values by NMSE (< 1e-5).
+        double sum_sq_err = 0.0;
+        double sum_sq_ref = 0.0;
+        for (std::size_t off = 0; off < got.size(); off += 2) {
+          std::uint16_t gb = 0;
+          std::uint16_t rb = 0;
+          std::memcpy(&gb, got.data() + off, 2);
+          std::memcpy(&rb, ref.data() + off, 2);
+          const auto to_f32 = [](std::uint16_t h) -> double {
+            const int sign = (h >> 15) & 1;
+            const int exp = (h >> 10) & 0x1f;
+            const int frac = h & 0x3ff;
+            double v = 0.0;
+            if (exp == 0) {
+              v = std::ldexp(static_cast<double>(frac), -24);
+            } else if (exp == 31) {
+              v = frac == 0 ? 1e30 : 0.0;
+            } else {
+              v = std::ldexp(static_cast<double>(1024 + frac), exp - 25);
+            }
+            return sign != 0 ? -v : v;
+          };
+          const double g = to_f32(gb);
+          const double r = to_f32(rb);
+          const double d = g - r;
+          sum_sq_err += d * d;
+          sum_sq_ref += r * r;
+        }
+        EXPECT_LT(sum_sq_err / std::max(sum_sq_ref, 1e-12), 1e-5)
+            << "sibling " << i << " rows=" << rows;
+      }
+    }
+  };
+  const std::array<int, 3> qkv{1024, 256, 256};
+  check_case(qkv, 1, Output::kF32);
+  check_case(qkv, 4, Output::kF32);
+  check_case(qkv, 4, Output::kF16);
+  const std::array<int, 2> gate_up{512, 512};
+  check_case(gate_up, 4, Output::kF32);
+}
+
 }  // namespace

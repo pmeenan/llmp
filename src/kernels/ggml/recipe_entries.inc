@@ -129,6 +129,22 @@ LLMP_GGML_RECIPE(kAddRmsNormMulBf16ElideName, llmp::ir::Primitive(llmp::ir::Op::
                    return RunAddRmsNormMulBf16(launch, n[0], n[1], n[2], n[3], false);
                  }))
 
+LLMP_GGML_RECIPE(kAddRmsNormMulF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "AddRmsNormMulKernel<true, F16>: ggml.add + ggml.rms_norm_mul.fused + "
+                 "ggml.convert(F16) in one launch; paired by lowering only",
+                 4, ([](ConstNodes n) { return CheckAddRmsNormMulF16(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddRmsNormMulF16(launch, n[0], n[1], n[2], n[3], true);
+                 }))
+
+LLMP_GGML_RECIPE(kAddRmsNormMulF16ElideName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "AddRmsNormMulKernel<false, F16>: ggml.add + ggml.rms_norm_mul.fused + "
+                 "ggml.convert(F16) in one launch, eliding dead F32 mul; paired by lowering only",
+                 4, ([](ConstNodes n) { return CheckAddRmsNormMulF16(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddRmsNormMulF16(launch, n[0], n[1], n[2], n[3], false);
+                 }))
+
 LLMP_GGML_RECIPE(kAddSoftplusMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
                  "AddSoftplusMulKernel: ggml.add + ggml.unary(softplus) + ggml.mul in one launch "
                  "when intermediates have sole readers; paired by lowering only",
@@ -187,6 +203,12 @@ LLMP_GGML_RECIPE(kNormAddNormF32Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                  "mul + ggml.rms_norm_mul.fused with F32 outputs; paired by lowering",
                  0, ([](ConstNodes n) { return CheckNormAddNormF32(n); }),
                  ([](LaunchContext& launch, Nodes n) { return RunNormAddNormF32(launch, n); }))
+
+LLMP_GGML_RECIPE(kBatchBf16ToF32Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "BatchBf16ToF32Kernel: 2..128 small contiguous BF16->F32 converts in one launch; "
+                 "paired by lowering",
+                 0, ([](ConstNodes n) { return CheckBatchBf16ToF32(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunBatchBf16ToF32(launch, n); }))
 
 LLMP_GGML_RECIPE(kGemmaNormRopeScaleName, llmp::ir::Primitive(llmp::ir::Op::kScale),
                  "GemmaNormRopeScaleKernel: ggml.rms_norm_mul_rope.fused + ggml.scale in one "

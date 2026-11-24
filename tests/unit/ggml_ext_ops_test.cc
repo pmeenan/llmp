@@ -12201,6 +12201,100 @@ TEST_F(GgmlExtOpsTest, AddRmsNormMulMatchesReferenceAndRejectsInvalid) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, AddRmsNormMulF16MatchesReference) {
+  constexpr float kEps = 1e-6f;
+  for (const std::int64_t width : {std::int64_t{64}, std::int64_t{4096}, std::int64_t{77}}) {
+    for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}}) {
+      for (const bool write_mul : {true, false}) {
+        SCOPED_TRACE(std::format("width={} rows={} write_mul={}", width, rows, write_mul));
+        const auto n = static_cast<std::size_t>(width * rows);
+        const std::vector<float> av = Normal(1401, n, 1.5f);
+        const std::vector<float> bv = Normal(1402, n, 1.5f);
+        const std::vector<float> wv = Normal(1403, static_cast<std::size_t>(width), 1.0f);
+        ggml_tensor* ta = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), av);
+        ggml_tensor* tb = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), bv);
+        ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), wv);
+        ggml_tensor* add = Place(ggml_add(c(), ta, tb));
+        ggml_tensor* norm = Place(ggml_rms_norm(c(), add, kEps));
+        ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+        ggml_tensor* half = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, width, rows));
+        ggml_tensor* copy = ggml_cpy(c(), mul, half);
+        copy->data = half->data;
+        ASSERT_TRUE(kg::AddRmsNormMulF16Pairs(add, norm, mul, copy));
+        ASSERT_TRUE(kg::CheckAddRmsNormMulF16(add, norm, mul, copy));
+        Launched(kg::RunAddRmsNormMulF16(launch(), add, norm, mul, copy, write_mul),
+                 "add_rms_norm_mul_f16");
+
+        std::vector<double> want_add(n);
+        std::vector<double> want_mul(n);
+        for (std::int64_t r = 0; r < rows; ++r) {
+          double ss = 0.0;
+          for (std::int64_t j = 0; j < width; ++j) {
+            const auto idx = static_cast<std::size_t>((r * width) + j);
+            const double h = static_cast<double>(av[idx]) + static_cast<double>(bv[idx]);
+            want_add[idx] = h;
+            ss += h * h;
+          }
+          const double scale = 1.0 / std::sqrt((ss / static_cast<double>(width)) + kEps);
+          for (std::int64_t j = 0; j < width; ++j) {
+            const auto idx = static_cast<std::size_t>((r * width) + j);
+            want_mul[idx] =
+                want_add[idx] * scale * static_cast<double>(wv[static_cast<std::size_t>(j)]);
+          }
+        }
+        ExpectNmse(Download(add), want_add, kDefaultNmse, "add_rms_norm_mul_f16 add");
+        if (write_mul) {
+          ExpectNmse(Download(mul), want_mul, kDefaultNmse, "add_rms_norm_mul_f16 mul");
+        }
+        const auto got_half = Download<ggml_fp16_t>(half);
+        std::vector<float> got_f32(n);
+        for (std::size_t i = 0; i < n; ++i) got_f32[i] = ggml_fp16_to_fp32(got_half[i]);
+        ExpectNmse(got_f32, want_mul, 1e-5, "add_rms_norm_mul_f16 f16");
+      }
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, NormAddNormF32WithF16OutputMatchesSeparateOps) {
+  constexpr std::int64_t width = 5376;
+  constexpr std::int64_t rows = 4;
+  constexpr float eps = 1e-6f;
+  const auto n = static_cast<std::size_t>(width * rows);
+  const std::vector<float> x1_h = Normal(1501, n, 1.0f);
+  const std::vector<float> res_h = Normal(1502, n, 1.0f);
+  const std::vector<float> w1_h = Normal(1503, static_cast<std::size_t>(width), 1.0f);
+  const std::vector<float> w2_h = Normal(1504, static_cast<std::size_t>(width), 1.0f);
+  const std::vector<float> sc_h{0.75f};
+
+  ggml_tensor* x1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), x1_h);
+  ggml_tensor* res = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), res_h);
+  ggml_tensor* w1 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), w1_h);
+  ggml_tensor* w2 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), w2_h);
+  ggml_tensor* sc = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 1), sc_h);
+
+  ggml_tensor* norm1 = Place(ggml_rms_norm(c(), x1, eps));
+  ggml_tensor* mul1 = Place(ggml_mul(c(), norm1, w1));
+  ggml_tensor* add1 = Place(ggml_add(c(), res, mul1));
+  ggml_tensor* scale_mul = Place(ggml_mul(c(), add1, sc));
+  ggml_tensor* norm2 = Place(ggml_rms_norm(c(), scale_mul, eps));
+  ggml_tensor* mul2 = Place(ggml_mul(c(), norm2, w2));
+  ggml_tensor* half = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, width, rows));
+  ggml_tensor* copy = ggml_cpy(c(), mul2, half);
+  copy->data = half->data;
+
+  std::array<ggml_tensor*, 7> nodes{norm1, mul1, add1, scale_mul, norm2, mul2, copy};
+  std::array<const ggml_tensor*, 7> cnodes{norm1, mul1, add1, scale_mul, norm2, mul2, copy};
+  ASSERT_TRUE(kg::NormAddNormF32Pairs(cnodes));
+  ASSERT_TRUE(kg::CheckNormAddNormF32(cnodes));
+  Launched(kg::RunNormAddNormF32(launch(), nodes), "norm_add_norm_f32_with_f16");
+
+  const auto got_out2 = Download(mul2);
+  const auto got_half = Download<ggml_fp16_t>(half);
+  for (std::size_t i = 0; i < n; ++i) {
+    EXPECT_EQ(got_half[i], ggml_fp32_to_fp16(got_out2[i])) << "index " << i;
+  }
+}
+
 TEST_F(GgmlExtOpsTest, AddSoftplusMulMatchesReferenceAndRejectsInvalid) {
   constexpr std::int64_t kNe0 = 48;
   constexpr std::int64_t kRows = 7;

@@ -221,6 +221,39 @@ std::expected<void, KernelFailure> CheckMultiGemm(const MultiLinearOperands& ope
                                                   const MultiGemmPlan& plan, int coresident,
                                                   std::uint64_t locks);
 
+// Variable-width / column-sliced sibling EXL3 decode products (2 or 3 weights
+// sharing one F16 input, e.g. Q/K/V or small/mid gate/up) launched in one
+// cooperative exl3_mgemm_kernel using size_n_list, c_list, n_stride_list and
+// had_src_list. Each source matrix i is split into slice_count[i] equal column
+// slices of width slice_n[i]; the total slice count `slices` drives gridDim.z.
+inline constexpr int kMaxSiblings = 3;
+inline constexpr int kMaxSiblingSlices = 32;
+// Seven 256-byte aligned slots for b_list, suh_list, svh_list, c_list,
+// size_n_list, n_stride_list, had_src_list (each <= 32 * 8 = 256 bytes).
+inline constexpr std::uint64_t kSiblingTablesBytes = 7ULL * 256ULL;
+struct SiblingPlan {
+  int shape = 0;
+  int blocks = 0;
+  int slices = 0;
+  int max_slice_n = 0;
+  std::array<int, kMaxSiblings> slice_n{};
+  std::array<int, kMaxSiblings> slice_count{};
+};
+struct SiblingLinearOperands {
+  std::array<Weights, kMaxSiblings> weights{};
+  int count = 0;
+  std::uint64_t x = 0;
+  std::uint64_t a_had = 0;
+  std::uint64_t tables = 0;
+  std::array<std::uint64_t, kMaxSiblings> y{};
+  Output output = Output::kF16;
+  int m = 0;
+};
+std::uint64_t ScratchBytes(const SiblingLinearOperands& operands);
+std::expected<void, KernelFailure> CheckSiblingGemm(const SiblingLinearOperands& operands,
+                                                    const SiblingPlan& plan, int coresident,
+                                                    std::uint64_t locks);
+
 inline constexpr int kMaxRoutedExperts = 4096;
 // A routed launch's pairs (used × tokens) are bounded by the int-indexed
 // rows × k of its products (each call also checks pairs × k and pairs × n

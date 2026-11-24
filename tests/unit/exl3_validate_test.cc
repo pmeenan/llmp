@@ -994,4 +994,89 @@ TEST(Exl3ValidateTest, RoutedPairsAtTheBoundAreAcceptedAndPastItRefused) {
   const auto under = exl3::CheckRoutedGemm(routed(256, 128, 8388607), plan, kCoresident, kLocks);
   EXPECT_TRUE(under.has_value()) << Failed(under).value_or(exl3::KernelFailure{}).detail;
 }
+
+TEST(Exl3ValidateTest, SiblingPlanCoversRepresentativeQkvAndGateUpShapes) {
+  exl3::PackedCapacity capacity{.arch = 121, .sms = 48};
+  for (auto& output : capacity.gemm)
+    for (auto& rate : output) rate.fill(48);
+  capacity.multi = capacity.gemm;
+
+  // Gemma 4 31B sliding QKV: 8192 + 2048 + 2048 -> 6 balanced slices of 2048, 8 blocks/slice.
+  const std::array<int, 3> g31_qkv{8192, 2048, 2048};
+  const auto p_g31 = exl3::DefaultSiblingPlan(llmp::format::Codebook::k3Inst, capacity, 4, 5376,
+                                              g31_qkv, 3, Output::kF32);
+  ASSERT_TRUE(p_g31.has_value()) << p_g31.error();
+  EXPECT_EQ(p_g31->shape, 4);
+  EXPECT_EQ(p_g31->slices, 6);
+  EXPECT_EQ(p_g31->blocks, 8);
+  EXPECT_EQ(p_g31->slice_count[0], 4);
+  EXPECT_EQ(p_g31->slice_count[1], 1);
+  EXPECT_EQ(p_g31->slice_count[2], 1);
+
+  // MiMo SWA QKV: 8192 + 1024 + 1024 -> 10 balanced slices of 1024, 4 blocks/slice.
+  const std::array<int, 3> mimo_swa{8192, 1024, 1024};
+  const auto p_mimo = exl3::DefaultSiblingPlan(llmp::format::Codebook::k3Inst, capacity, 4, 4096,
+                                               mimo_swa, 3, Output::kF32);
+  ASSERT_TRUE(p_mimo.has_value()) << p_mimo.error();
+  EXPECT_EQ(p_mimo->slices, 10);
+  EXPECT_EQ(p_mimo->blocks, 4);
+
+  // Shared MLP gate+up: 2176 + 2176 -> 2 slices, 24 blocks per slice (48 blocks).
+  const std::array<int, 2> shared_mlp{2176, 2176};
+  const auto p_mlp = exl3::DefaultSiblingPlan(llmp::format::Codebook::kMcg, capacity, 4, 2816,
+                                              shared_mlp, 3, Output::kF32);
+  ASSERT_TRUE(p_mlp.has_value()) << p_mlp.error();
+  EXPECT_EQ(p_mlp->slices, 2);
+  EXPECT_EQ(p_mlp->blocks, 24);
+}
+
+TEST(Exl3ValidateTest, CheckSiblingGemmValidatesOperandsAndRejectsInvalid) {
+  exl3::PackedCapacity capacity{.arch = 121, .sms = 48};
+  for (auto& output : capacity.gemm)
+    for (auto& rate : output) rate.fill(48);
+  capacity.multi = capacity.gemm;
+
+  auto make_sibling = []() {
+    exl3::SiblingLinearOperands o{};
+    o.count = 3;
+    o.x = 10 * kMiB;
+    o.a_had = 11 * kMiB;
+    o.tables = 12 * kMiB;
+    o.output = Output::kF32;
+    o.m = 4;
+    const std::array<int, 3> ns{8192, 2048, 2048};
+    for (std::size_t i = 0; i < 3; ++i) {
+      o.weights[i] = exl3::Weights{.trellis = (20ULL + (i * 10ULL)) * kMiB,
+                                   .suh = (21ULL + (i * 10ULL)) * kMiB,
+                                   .svh = (22ULL + (i * 10ULL)) * kMiB,
+                                   .k = 5376,
+                                   .n = ns[i],
+                                   .bits = 3,
+                                   .codebook = llmp::format::Codebook::k3Inst};
+      o.y[i] = (60ULL + (i * 10ULL)) * kMiB;
+    }
+    return o;
+  };
+  const auto o = make_sibling();
+  const std::array<int, 3> ns{8192, 2048, 2048};
+  const auto plan = exl3::DefaultSiblingPlan(llmp::format::Codebook::k3Inst, capacity, 4, 5376, ns,
+                                             3, Output::kF32);
+  ASSERT_TRUE(plan.has_value());
+  EXPECT_TRUE(exl3::CheckSiblingGemm(o, *plan, kCoresident, kLocks).has_value());
+
+  // Mismatched k between siblings is refused.
+  auto bad_k = o;
+  bad_k.weights[1].k = 4096;
+  EXPECT_FALSE(exl3::CheckSiblingGemm(bad_k, *plan, kCoresident, kLocks).has_value());
+
+  // Overlapping outputs are refused.
+  auto bad_y = o;
+  bad_y.y[2] = bad_y.y[1];
+  EXPECT_FALSE(exl3::CheckSiblingGemm(bad_y, *plan, kCoresident, kLocks).has_value());
+
+  // Unaligned tables buffer is refused.
+  auto bad_tables = o;
+  bad_tables.tables += 4;
+  EXPECT_FALSE(exl3::CheckSiblingGemm(bad_tables, *plan, kCoresident, kLocks).has_value());
+}
 }  // namespace

@@ -100,6 +100,11 @@ class LaunchContext {
   // weights, expert range or slices.
   std::expected<void, KernelFailure> MultiGemm(const MultiLinearOperands& operands,
                                                const MultiGemmPlan& plan);
+  // Variable-width / column-sliced sibling products (2 or 3 weights sharing one
+  // F16 input, e.g. Q/K/V or gate/up) in one cooperative exl3_mgemm_kernel
+  // launch using size_n_list, c_list, n_stride_list and had_src_list.
+  std::expected<void, KernelFailure> SiblingGemm(const SiblingLinearOperands& operands,
+                                                 const SiblingPlan& plan);
   // exl3_mgemm_kernel at `plan`, cooperatively, for routed MoE expert
   // products (Op::kMatMulId): prepares the device pointer tables (and
   // optional F32->F16 or token-broadcast input scratch) on this stream,

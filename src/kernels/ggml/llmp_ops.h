@@ -849,11 +849,22 @@ std::expected<void, KernelFailure> CheckAddRmsNormMulBf16(const ggml_tensor* add
 std::expected<void, KernelFailure> RunAddRmsNormMulBf16(LaunchContext& launch, ggml_tensor* add,
                                                         ggml_tensor* norm, ggml_tensor* mul,
                                                         ggml_tensor* bf16, bool write_mul);
+bool AddRmsNormMulF16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
+                           const ggml_tensor* copy);
+std::expected<void, KernelFailure> CheckAddRmsNormMulF16(const ggml_tensor* add,
+                                                         const ggml_tensor* norm,
+                                                         const ggml_tensor* mul,
+                                                         const ggml_tensor* copy);
+std::expected<void, KernelFailure> RunAddRmsNormMulF16(LaunchContext& launch, ggml_tensor* add,
+                                                       ggml_tensor* norm, ggml_tensor* mul,
+                                                       ggml_tensor* copy, bool write_mul);
 inline constexpr std::string_view kRmsNormMulBf16Name = "llmp.rms_norm_mul_bf16";
 inline constexpr std::string_view kRmsNormMulBf16ElideName = "llmp.rms_norm_mul_bf16.elide";
 inline constexpr std::string_view kAddRmsNormMulName = "llmp.add_rms_norm_mul";
 inline constexpr std::string_view kAddRmsNormMulBf16Name = "llmp.add_rms_norm_mul_bf16";
 inline constexpr std::string_view kAddRmsNormMulBf16ElideName = "llmp.add_rms_norm_mul_bf16.elide";
+inline constexpr std::string_view kAddRmsNormMulF16Name = "llmp.add_rms_norm_mul_f16";
+inline constexpr std::string_view kAddRmsNormMulF16ElideName = "llmp.add_rms_norm_mul_f16.elide";
 
 // Q35-MLX-PF4: llmp.sigmoid_mul: pair ggml.unary (sigmoid) + ggml.mul
 // (when sigmoid has mul as its sole reader) into one vectorized float4 launch.
@@ -922,6 +933,14 @@ std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tens
 std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
                                                      std::span<ggml_tensor* const> nodes);
 inline constexpr std::string_view kNormAddNormF32Name = "llmp.norm_add_norm_f32";
+
+// Batched small contiguous BF16->F32 converts (e.g. hoisted norm weight widenings).
+inline constexpr std::size_t kBatchBf16ToF32Max = 128;
+bool BatchBf16ToF32Entry(const ggml_tensor* copy);
+std::expected<void, KernelFailure> CheckBatchBf16ToF32(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunBatchBf16ToF32(LaunchContext& launch,
+                                                     std::span<ggml_tensor* const> nodes);
+inline constexpr std::string_view kBatchBf16ToF32Name = "llmp.batch_bf16_to_f32";
 
 // Track2-BF16: fuse QK-norm + RoPE (ggml.rms_norm_mul_rope.fused) with the
 // trailing scalar query scale (ggml.scale, bias 0) into one 128-thread pass.

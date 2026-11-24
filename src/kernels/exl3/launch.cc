@@ -456,6 +456,63 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
       kGemmSharedMemory, static_cast<cudaStream_t>(*stream))));
 }
 
+std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinearOperands& o,
+                                                              const SiblingPlan& plan) {
+  const Weights& w0 = o.weights[0];
+  auto coresident = MultiGemmCoresident(w0.codebook, w0.bits, plan.shape, o.output, w0.half_bit);
+  if (!coresident) {
+    return std::unexpected(coresident.error());
+  }
+  if (auto checked = CheckSiblingGemm(o, plan, *coresident, locks_); !checked) {
+    return checked;
+  }
+  const void* kernel = llmp_exl3::MultiGemmKernel(
+      UpstreamCodebook(w0.codebook), w0.bits, plan.shape, o.output == Output::kF32, w0.half_bit);
+  {
+    auto stream = Begin();
+    if (!stream) {
+      return std::unexpected(stream.error());
+    }
+    if (auto prepared = End(LaunchPrepareSiblingTables(*stream, o, plan)); !prepared) {
+      return prepared;
+    }
+  }
+  auto stream = Begin();
+  if (!stream) {
+    return AfterQueued(std::unexpected(stream.error()));
+  }
+  void* a = Pointer(o.x);
+  void* b_list = Pointer(o.tables + 0ULL);
+  void* c = Pointer(o.y[0]);
+  int size_m = o.m;
+  int size_k = w0.k;
+  int size_n = plan.max_slice_n;
+  void* locks = Pointer(locks_);
+  void* suh_list = Pointer(o.tables + 256ULL);
+  void* a_had = Pointer(o.a_had);
+  void* svh_list = Pointer(o.tables + 512ULL);
+  void* indices = nullptr;
+  void* weights = nullptr;
+  int bszm_in = 1;
+  int bszm_out = plan.slices;
+  int min_index = -1;
+  int max_index = -1;
+  int num_tokens = 1;
+  constexpr std::uint64_t kSlot = 256ULL;
+  void* size_n_list = Pointer(o.tables + (4ULL * kSlot));
+  void* c_list = Pointer(o.tables + (3ULL * kSlot));
+  void* n_stride_list = Pointer(o.tables + (5ULL * kSlot));
+  void* had_src_list = Pointer(o.tables + (6ULL * kSlot));
+  int num_had_src = o.count;
+  auto args = Arguments(a, b_list, c, size_m, size_k, size_n, locks, suh_list, a_had, svh_list,
+                        indices, weights, bszm_in, bszm_out, min_index, max_index, num_tokens,
+                        size_n_list, c_list, n_stride_list, had_src_list, num_had_src);
+  return AfterQueued(End(Launched(cudaLaunchCooperativeKernel(
+      kernel, dim3(static_cast<unsigned>(plan.blocks), 1, static_cast<unsigned>(plan.slices)),
+      dim3(static_cast<unsigned>(kBlockDim.at(static_cast<std::size_t>(plan.shape)))), args.data(),
+      kGemmSharedMemory, static_cast<cudaStream_t>(*stream)))));
+}
+
 std::expected<void, KernelFailure> LaunchContext::RoutedGemm(const RoutedLinearOperands& o,
                                                              const MultiGemmPlan& plan) {
   auto coresident = MultiGemmCoresident(o.weights.codebook, o.weights.bits, plan.shape, o.output,

@@ -176,6 +176,7 @@ __global__ void __launch_bounds__(kNormThreads)
 // fallback for arbitrary widths or unaligned rows. Bit-identical to
 // ggml.add + ggml.rms_norm_mul.fused + llmp.bf16.
 __device__ __forceinline__ uint2 ToBf16x4(float4 v);
+__device__ __forceinline__ uint2 ToF16x4(float4 v);
 
 template <bool kWriteMul, int kThreads>
 __global__ void __launch_bounds__(kThreads)
@@ -236,14 +237,14 @@ __global__ void __launch_bounds__(kNormThreads)
   }
 }
 
-template <bool kWriteMul, int kThreads, bool kWriteBf16 = true>
+template <bool kWriteMul, int kThreads, int kCastKind = 1>
 __global__ void __launch_bounds__(kThreads)
     AddRmsNormMulBf16VecKernel(const float* a, const float* b, const float* __restrict__ weight,
-                               float* add_dst, float* mul_dst, nv_bfloat16* __restrict__ bf16,
+                               float* add_dst, float* mul_dst, void* __restrict__ cast_dst,
                                int width, std::int64_t a_row, std::int64_t b_row, float eps,
                                RmsNormOrder order) {
 #if __CUDA_ARCH__ >= 900
-  if constexpr (!kWriteBf16) cudaGridDependencySynchronize();
+  if constexpr (kCastKind == 0) cudaGridDependencySynchronize();
 #endif
   __shared__ float shared[32];
   const std::int64_t row = blockIdx.x;
@@ -252,7 +253,9 @@ __global__ void __launch_bounds__(kThreads)
   const auto* w4 = reinterpret_cast<const float4*>(weight);
   auto* h4 = reinterpret_cast<float4*>(add_dst + (row * width));
   auto* m4 = reinterpret_cast<float4*>(mul_dst + (row * width));
-  auto* bf4 = kWriteBf16 ? reinterpret_cast<uint2*>(bf16 + (row * width)) : nullptr;
+  auto* c4 = kCastKind != 0
+                 ? reinterpret_cast<uint2*>(static_cast<std::uint16_t*>(cast_dst) + (row * width))
+                 : nullptr;
   const int tid = static_cast<int>(threadIdx.x);
   const int n4 = width >> 2;
   float4 hv[4];
@@ -274,7 +277,7 @@ __global__ void __launch_bounds__(kThreads)
   const float sum = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
   const float scale = RmsNormScale(sum, width, eps, order);
 #if __CUDA_ARCH__ >= 900
-  if constexpr (!kWriteBf16) cudaTriggerProgrammaticLaunchCompletion();
+  if constexpr (kCastKind == 0) cudaTriggerProgrammaticLaunchCompletion();
 #endif
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
@@ -284,15 +287,16 @@ __global__ void __launch_bounds__(kThreads)
       const float4 v = make_float4(scale * hv[k].x * w.x, scale * hv[k].y * w.y,
                                    scale * hv[k].z * w.z, scale * hv[k].w * w.w);
       if constexpr (kWriteMul) m4[i] = v;
-      if constexpr (kWriteBf16) bf4[i] = ToBf16x4(v);
+      if constexpr (kCastKind == 1) c4[i] = ToBf16x4(v);
+      if constexpr (kCastKind == 2) c4[i] = ToF16x4(v);
     }
   }
 }
 
-template <bool kWriteMul, bool kWriteBf16 = true>
+template <bool kWriteMul, int kCastKind = 1>
 __global__ void __launch_bounds__(kNormThreads)
     AddRmsNormMulBf16ScalarKernel(const float* a, const float* b, const float* __restrict__ weight,
-                                  float* add_dst, float* mul_dst, nv_bfloat16* __restrict__ bf16,
+                                  float* add_dst, float* mul_dst, void* __restrict__ cast_dst,
                                   int width, std::int64_t a_row, std::int64_t b_row, float eps,
                                   RmsNormOrder order) {
   __shared__ float shared[32];
@@ -301,7 +305,9 @@ __global__ void __launch_bounds__(kNormThreads)
   const float* br = b + (row * b_row);
   float* hr = add_dst + (row * width);
   float* mr = mul_dst + (row * width);
-  nv_bfloat16* bfr = kWriteBf16 ? (bf16 + (row * width)) : nullptr;
+  nv_bfloat16* bfr =
+      kCastKind == 1 ? (static_cast<nv_bfloat16*>(cast_dst) + (row * width)) : nullptr;
+  __half* f16r = kCastKind == 2 ? (static_cast<__half*>(cast_dst) + (row * width)) : nullptr;
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
     hr[c] = ar[c] + br[c];
   }
@@ -310,7 +316,8 @@ __global__ void __launch_bounds__(kNormThreads)
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
     const float v = scale * hr[c] * weight[c];
     if constexpr (kWriteMul) mr[c] = v;
-    if constexpr (kWriteBf16) bfr[c] = __float2bfloat16(v);
+    if constexpr (kCastKind == 1) bfr[c] = __float2bfloat16(v);
+    if constexpr (kCastKind == 2) f16r[c] = __float2half(v);
   }
 }
 
@@ -1462,6 +1469,12 @@ __device__ __forceinline__ uint2 ToBf16x4(float4 v) {
   return make_uint2(*reinterpret_cast<const std::uint32_t*>(&lo),
                     *reinterpret_cast<const std::uint32_t*>(&hi));
 }
+__device__ __forceinline__ uint2 ToF16x4(float4 v) {
+  const __half2 lo = __floats2half2_rn(v.x, v.y);
+  const __half2 hi = __floats2half2_rn(v.z, v.w);
+  return make_uint2(*reinterpret_cast<const std::uint32_t*>(&lo),
+                    *reinterpret_cast<const std::uint32_t*>(&hi));
+}
 __device__ __forceinline__ float Dot4(float4 a, float4 b) {
   return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
 }
@@ -2396,7 +2409,7 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
     const auto b_row = static_cast<std::int64_t>(b->nb[1] / sizeof(float));
     const float eps = NormEps(norm);
     const auto launch_pdl = [&]<int kThreads>() {
-      auto* const fn = AddRmsNormMulBf16VecKernel<true, kThreads, false>;
+      auto* const fn = AddRmsNormMulBf16VecKernel<true, kThreads, 0>;
       static std::atomic<int> cache[16] = {};
       int device = 0;
       bool pdl = false;
@@ -2424,12 +2437,11 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
         cfg.stream = ctx.stream();
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
-        if (cudaLaunchKernelEx(&cfg, fn, static_cast<const float*>(a->data),
-                               static_cast<const float*>(b->data),
-                               static_cast<const float*>(weight->data),
-                               static_cast<float*>(add->data), static_cast<float*>(mul->data),
-                               static_cast<nv_bfloat16*>(nullptr), width, a_row, b_row, eps,
-                               order) == cudaSuccess) {
+        if (cudaLaunchKernelEx(
+                &cfg, fn, static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+                static_cast<const float*>(weight->data), static_cast<float*>(add->data),
+                static_cast<float*>(mul->data), static_cast<void*>(nullptr), width, a_row, b_row,
+                eps, order) == cudaSuccess) {
           return;
         }
         (void)cudaGetLastError();
@@ -2459,7 +2471,7 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
       launch_pdl.template operator()<kNormThreads>();
       return;
     }
-    AddRmsNormMulBf16ScalarKernel<true, false><<<grid, kNormThreads, 0, ctx.stream()>>>(
+    AddRmsNormMulBf16ScalarKernel<true, 0><<<grid, kNormThreads, 0, ctx.stream()>>>(
         static_cast<const float*>(a->data), static_cast<const float*>(b->data),
         static_cast<const float*>(weight->data), static_cast<float*>(add->data),
         static_cast<float*>(mul->data), nullptr, width, a_row, b_row, eps, order);
@@ -2540,6 +2552,68 @@ std::expected<void, KernelFailure> RunAddRmsNormMulBf16(LaunchContext& launch, g
       go.template operator()<false>();
     }
   });
+}
+
+std::expected<void, KernelFailure> RunAddRmsNormMulF16(LaunchContext& launch, ggml_tensor* add,
+                                                       ggml_tensor* norm, ggml_tensor* mul,
+                                                       ggml_tensor* copy, bool write_mul) {
+  if (auto checked = CheckAddRmsNormMulF16(add, norm, mul, copy); !checked) return checked;
+  return launch.Run(
+      base::Bytes(0), [add, norm, mul, copy, write_mul](ggml_backend_cuda_context& ctx) {
+        const ggml_tensor* a = add->src[0];
+        const ggml_tensor* b = add->src[1];
+        const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+        ggml_tensor* half = copy->src[1];
+        const bool norm_aligned = detail::AlignedEverywhere(add, 16) &&
+                                  detail::AlignedEverywhere(weight, 16) &&
+                                  (reinterpret_cast<std::uintptr_t>(mul->data) & 15U) == 0;
+        const RmsNormOrder order = RmsNormOrderOf(add->ne[0], norm_aligned);
+        const bool vec_ok = order.vec && order.vpt <= 4 && (add->ne[0] & 3) == 0 &&
+                            detail::AlignedEverywhere(a, 16) && detail::AlignedEverywhere(b, 16) &&
+                            (reinterpret_cast<std::uintptr_t>(half->data) & 7U) == 0;
+        const auto grid = static_cast<unsigned>(add->ne[1]);
+        const auto width = static_cast<int>(add->ne[0]);
+        const auto a_row = static_cast<std::int64_t>(a->nb[1] / sizeof(float));
+        const auto b_row = static_cast<std::int64_t>(b->nb[1] / sizeof(float));
+        const float eps = NormEps(norm);
+        const auto go = [&]<bool kWrite>() {
+          if (vec_ok) {
+            auto launch_vec = [&]<int kThreads>() {
+              AddRmsNormMulBf16VecKernel<kWrite, kThreads, 2><<<grid, kThreads, 0, ctx.stream()>>>(
+                  static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+                  static_cast<const float*>(weight->data), static_cast<float*>(add->data),
+                  static_cast<float*>(mul->data), half->data, width, a_row, b_row, eps, order);
+            };
+            if (order.block == 32) {
+              launch_vec.template operator()<32>();
+              return;
+            }
+            if (order.block == 128) {
+              launch_vec.template operator()<128>();
+              return;
+            }
+            if (order.block == 256) {
+              launch_vec.template operator()<256>();
+              return;
+            }
+            if (order.block == 512) {
+              launch_vec.template operator()<512>();
+              return;
+            }
+            launch_vec.template operator()<kNormThreads>();
+            return;
+          }
+          AddRmsNormMulBf16ScalarKernel<kWrite, 2><<<grid, kNormThreads, 0, ctx.stream()>>>(
+              static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+              static_cast<const float*>(weight->data), static_cast<float*>(add->data),
+              static_cast<float*>(mul->data), half->data, width, a_row, b_row, eps, order);
+        };
+        if (write_mul) {
+          go.template operator()<true>();
+        } else {
+          go.template operator()<false>();
+        }
+      });
 }
 
 std::expected<void, KernelFailure> RunRmsNormScaleMulBf16(LaunchContext& launch, ggml_tensor* norm,
@@ -2820,9 +2894,9 @@ std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggm
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
     NormAddNormF32VecKernel(const float* x1, const float* w1, const float* res, const float* sc_ptr,
-                            const float* w2, float* out1_dst, float* out2_dst, int width,
-                            std::int64_t x1_row, std::int64_t res_row, float eps1, float eps2,
-                            RmsNormOrder order1, RmsNormOrder order2) {
+                            const float* w2, float* out1_dst, float* out2_dst, __half* f16_dst,
+                            int width, std::int64_t x1_row, std::int64_t res_row, float eps1,
+                            float eps2, RmsNormOrder order1, RmsNormOrder order2) {
   __shared__ float shared[32];
   const std::int64_t row = blockIdx.x;
   const auto* x4 = reinterpret_cast<const float4*>(x1 + (row * x1_row));
@@ -2831,6 +2905,7 @@ __global__ void __launch_bounds__(kThreads)
   const auto* w24 = reinterpret_cast<const float4*>(w2);
   auto* h4 = reinterpret_cast<float4*>(out1_dst + (row * width));
   auto* y4 = reinterpret_cast<float4*>(out2_dst + (row * width));
+  auto* f4 = f16_dst != nullptr ? reinterpret_cast<uint2*>(f16_dst + (row * width)) : nullptr;
   const int tid = static_cast<int>(threadIdx.x);
   const int n4 = width >> 2;
   float4 xv[4];
@@ -2879,8 +2954,10 @@ __global__ void __launch_bounds__(kThreads)
     const int i = tid + (k * kThreads);
     if (k < order2.vpt && i < n4) {
       const float4 wt2 = w24[i];
-      y4[i] = make_float4(scale2 * hv[k].x * wt2.x, scale2 * hv[k].y * wt2.y,
-                          scale2 * hv[k].z * wt2.z, scale2 * hv[k].w * wt2.w);
+      const float4 y = make_float4(scale2 * hv[k].x * wt2.x, scale2 * hv[k].y * wt2.y,
+                                   scale2 * hv[k].z * wt2.z, scale2 * hv[k].w * wt2.w);
+      y4[i] = y;
+      if (f4 != nullptr) f4[i] = ToF16x4(y);
     }
   }
 }
@@ -2888,7 +2965,7 @@ __global__ void __launch_bounds__(kThreads)
 __global__ void __launch_bounds__(kNormThreads)
     NormAddNormF32ScalarKernel(const float* x1, const float* w1, const float* res,
                                const float* sc_ptr, const float* w2, float* out1_dst,
-                               float* out2_dst, int width, std::int64_t x1_row,
+                               float* out2_dst, __half* f16_dst, int width, std::int64_t x1_row,
                                std::int64_t res_row, float eps1, float eps2, RmsNormOrder order1,
                                RmsNormOrder order2) {
   __shared__ float shared[32];
@@ -2897,6 +2974,7 @@ __global__ void __launch_bounds__(kNormThreads)
   const float* rr = res + (row * res_row);
   float* hr = out1_dst + (row * width);
   float* yr = out2_dst + (row * width);
+  __half* fr = f16_dst != nullptr ? (f16_dst + (row * width)) : nullptr;
   const float scale1 = RowScale(xr, width, eps1, shared, order1);
   const float sc = sc_ptr != nullptr ? *sc_ptr : 1.0f;
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
@@ -2907,7 +2985,9 @@ __global__ void __launch_bounds__(kNormThreads)
   __syncthreads();
   const float scale2 = RowScale(hr, width, eps2, shared, order2);
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
-    yr[c] = scale2 * hr[c] * w2[c];
+    const float y = scale2 * hr[c] * w2[c];
+    yr[c] = y;
+    if (fr != nullptr) fr[c] = __float2half(y);
   }
 }
 
@@ -2915,14 +2995,16 @@ std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
                                                      std::span<ggml_tensor* const> nodes) {
   std::vector<const ggml_tensor*> cnodes(nodes.begin(), nodes.end());
   if (auto checked = CheckNormAddNormF32(cnodes); !checked) return checked;
-  const bool scaled = nodes.size() == 6;
+  const bool has_f16 = nodes.back()->op == GGML_OP_CPY;
+  const bool scaled = (nodes.size() - (has_f16 ? 1 : 0)) == 6;
   ggml_tensor* norm1 = nodes[0];
   ggml_tensor* mul1 = nodes[1];
   ggml_tensor* add1 = nodes[2];
   ggml_tensor* scale_mul = scaled ? nodes[3] : nullptr;
   ggml_tensor* norm2 = nodes[scaled ? 4 : 3];
   ggml_tensor* mul2 = nodes[scaled ? 5 : 4];
-  return launch.Run(base::Bytes(0), [norm1, mul1, add1, scale_mul, norm2, mul2,
+  ggml_tensor* half = has_f16 ? nodes.back()->src[1] : nullptr;
+  return launch.Run(base::Bytes(0), [norm1, mul1, add1, scale_mul, norm2, mul2, half,
                                      scaled](ggml_backend_cuda_context& ctx) {
     const ggml_tensor* x1 = norm1->src[0];
     const ggml_tensor* w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
@@ -2931,6 +3013,7 @@ std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
         scaled ? (scale_mul->src[0] == add1 ? scale_mul->src[1] : scale_mul->src[0]) : nullptr;
     ggml_tensor* out1 = scaled ? scale_mul : add1;
     const ggml_tensor* w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+    __half* f16_data = half != nullptr ? static_cast<__half*>(half->data) : nullptr;
     const int width = static_cast<int>(out1->ne[0]);
     const unsigned grid = static_cast<unsigned>(out1->ne[1]);
     const std::int64_t x1_row = static_cast<std::int64_t>(x1->nb[1] / sizeof(float));
@@ -2944,58 +3027,103 @@ std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
     const RmsNormOrder order1 = RmsNormOrderOf(width, aligned1);
     const RmsNormOrder order2 = RmsNormOrderOf(width, aligned2);
     const float* sc_data = sc != nullptr ? static_cast<const float*>(sc->data) : nullptr;
-    const bool vec = order1.vec && order2.vec && order1.block == order2.block && order1.vpt <= 4 &&
-                     order2.vpt <= 4 && (width & 3) == 0 && detail::AlignedEverywhere(x1, 16) &&
-                     detail::AlignedEverywhere(res, 16) &&
-                     (reinterpret_cast<std::uintptr_t>(w1->data) & 15U) == 0 &&
-                     (reinterpret_cast<std::uintptr_t>(w2->data) & 15U) == 0 &&
-                     (reinterpret_cast<std::uintptr_t>(out1->data) & 15U) == 0 &&
-                     (reinterpret_cast<std::uintptr_t>(mul2->data) & 15U) == 0;
+    const bool vec =
+        order1.vec && order2.vec && order1.block == order2.block && order1.vpt <= 4 &&
+        order2.vpt <= 4 && (width & 3) == 0 && detail::AlignedEverywhere(x1, 16) &&
+        detail::AlignedEverywhere(res, 16) &&
+        (reinterpret_cast<std::uintptr_t>(w1->data) & 15U) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(w2->data) & 15U) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(out1->data) & 15U) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(mul2->data) & 15U) == 0 &&
+        (f16_data == nullptr || (reinterpret_cast<std::uintptr_t>(f16_data) & 7U) == 0);
     if (vec) {
       if (order1.block == 32) {
         NormAddNormF32VecKernel<32><<<grid, 32, 0, ctx.stream()>>>(
             static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
             static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
-            res_row, eps1, eps2, order1, order2);
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
+            x1_row, res_row, eps1, eps2, order1, order2);
         return;
       }
       if (order1.block == 128) {
         NormAddNormF32VecKernel<128><<<grid, 128, 0, ctx.stream()>>>(
             static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
             static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
-            res_row, eps1, eps2, order1, order2);
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
+            x1_row, res_row, eps1, eps2, order1, order2);
         return;
       }
       if (order1.block == 256) {
         NormAddNormF32VecKernel<256><<<grid, 256, 0, ctx.stream()>>>(
             static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
             static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
-            res_row, eps1, eps2, order1, order2);
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
+            x1_row, res_row, eps1, eps2, order1, order2);
         return;
       }
       if (order1.block == 512) {
         NormAddNormF32VecKernel<512><<<grid, 512, 0, ctx.stream()>>>(
             static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
             static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row,
-            res_row, eps1, eps2, order1, order2);
+            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
+            x1_row, res_row, eps1, eps2, order1, order2);
         return;
       }
       NormAddNormF32VecKernel<kNormThreads><<<grid, kNormThreads, 0, ctx.stream()>>>(
           static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
           static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-          static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row, res_row,
-          eps1, eps2, order1, order2);
+          static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width, x1_row,
+          res_row, eps1, eps2, order1, order2);
       return;
     }
     NormAddNormF32ScalarKernel<<<grid, kNormThreads, 0, ctx.stream()>>>(
         static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
         static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-        static_cast<float*>(out1->data), static_cast<float*>(mul2->data), width, x1_row, res_row,
-        eps1, eps2, order1, order2);
+        static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width, x1_row,
+        res_row, eps1, eps2, order1, order2);
+  });
+}
+
+struct BatchBf16ToF32Args {
+  const nv_bfloat16* src[kBatchBf16ToF32Max];
+  float* dst[kBatchBf16ToF32Max];
+  int count[kBatchBf16ToF32Max];
+};
+
+__global__ void __launch_bounds__(256) BatchBf16ToF32Kernel(BatchBf16ToF32Args args) {
+  const int b = static_cast<int>(blockIdx.x);
+  const nv_bfloat16* s = args.src[b];
+  float* d = args.dst[b];
+  const int n = args.count[b];
+  const bool vec = (n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(s) & 7U) == 0 &&
+                   (reinterpret_cast<std::uintptr_t>(d) & 15U) == 0;
+  if (vec) {
+    const auto* s4 = reinterpret_cast<const uint2*>(s);
+    auto* d4 = reinterpret_cast<float4*>(d);
+    const int n4 = n >> 2;
+    for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
+      d4[i] = Bf16x4(__ldg(s4 + i));
+    }
+    return;
+  }
+  for (int i = static_cast<int>(threadIdx.x); i < n; i += 256) {
+    d[i] = __bfloat162float(s[i]);
+  }
+}
+
+std::expected<void, KernelFailure> RunBatchBf16ToF32(LaunchContext& launch,
+                                                     std::span<ggml_tensor* const> nodes) {
+  std::vector<const ggml_tensor*> cnodes(nodes.begin(), nodes.end());
+  if (auto checked = CheckBatchBf16ToF32(cnodes); !checked) return checked;
+  BatchBf16ToF32Args args{};
+  const auto n = static_cast<unsigned>(nodes.size());
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    args.src[i] = static_cast<const nv_bfloat16*>(nodes[i]->src[0]->data);
+    args.dst[i] = static_cast<float*>(nodes[i]->src[1]->data);
+    args.count[i] = static_cast<int>(ggml_nelements(nodes[i]->src[0]));
+  }
+  return launch.Run(base::Bytes(0), [args, n](ggml_backend_cuda_context& ctx) {
+    BatchBf16ToF32Kernel<<<n, 256, 0, ctx.stream()>>>(args);
   });
 }
 

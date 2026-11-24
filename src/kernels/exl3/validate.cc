@@ -418,6 +418,118 @@ std::expected<void, KernelFailure> CheckMultiGemm(const MultiLinearOperands& o,
   return CheckCoresident(plan.blocks * plan.concurrency, coresident);
 }
 
+std::uint64_t ScratchBytes(const SiblingLinearOperands& o) {
+  return Half(static_cast<std::uint64_t>(o.count) * static_cast<std::uint64_t>(o.m) *
+              static_cast<std::uint64_t>(o.weights[0].k));
+}
+
+std::expected<void, KernelFailure> CheckSiblingGemm(const SiblingLinearOperands& o,
+                                                    const SiblingPlan& plan, int coresident,
+                                                    std::uint64_t locks) {
+  if (o.count < 2 || o.count > kMaxSiblings) {
+    return Rejected(std::format("sibling EXL3 GEMM takes 2 or 3 weights, not {}", o.count));
+  }
+  if (o.m < 1 || o.m > 16) {
+    return Rejected(std::format("sibling EXL3 GEMM takes 1 to 16 rows, not {}", o.m));
+  }
+  if (o.output != Output::kF16 && o.output != Output::kF32) {
+    return Rejected("output type is not F16 or F32");
+  }
+  if (plan.shape < 1 || plan.shape > kShapes ||
+      kTileM.at(static_cast<std::size_t>(plan.shape)) != 16) {
+    return Rejected(
+        std::format("sibling EXL3 GEMM requires a 16-row tile shape, not {}", plan.shape));
+  }
+  if (plan.blocks < 1 || plan.slices < 2 || plan.slices > kMaxSiblingSlices) {
+    return Rejected(std::format("sibling EXL3 GEMM invalid grid ({} blocks x {} slices)",
+                                plan.blocks, plan.slices));
+  }
+  const Weights& w0 = o.weights[0];
+  int total_slices = 0;
+  int max_slice_n = 0;
+  const int tile_k = kTileK.at(static_cast<std::size_t>(plan.shape));
+  const int tile_n = kTileN.at(static_cast<std::size_t>(plan.shape));
+  for (int i = 0; i < o.count; ++i) {
+    const Weights& w = o.weights[static_cast<std::size_t>(i)];
+    if (auto checked = CheckWeights(w); !checked) return checked;
+    if (w.k != w0.k || w.bits != w0.bits || w.codebook != w0.codebook ||
+        w.half_bit != w0.half_bit) {
+      return Rejected("sibling EXL3 weights must share k, codebook and rate");
+    }
+    if (w.k % tile_k != 0 || w.n % tile_n != 0) {
+      return Rejected("sibling EXL3 weight dimensions are not divisible by the tile shape");
+    }
+    const int sn = plan.slice_n[static_cast<std::size_t>(i)];
+    const int sc = plan.slice_count[static_cast<std::size_t>(i)];
+    if (sc < 1 || sn < kHadamardBlock || sn % kHadamardBlock != 0 || sn % tile_n != 0 ||
+        static_cast<std::int64_t>(sn) * sc != w.n) {
+      return Rejected("sibling EXL3 column slice layout does not cover weight width");
+    }
+    const int k_n_slices = (w.k / tile_k) * (sn / tile_n);
+    if (plan.blocks > k_n_slices) {
+      return Rejected(std::format("{} blocks exceed {} split-K slices on sibling {}", plan.blocks,
+                                  k_n_slices, i));
+    }
+    if (auto bounds = CheckSliceBounds(k_n_slices, plan.blocks); !bounds) return bounds;
+    total_slices += sc;
+    max_slice_n = std::max(max_slice_n, sn);
+  }
+  if (total_slices != plan.slices || max_slice_n != plan.max_slice_n) {
+    return Rejected("sibling EXL3 plan slice count or max_slice_n is inconsistent");
+  }
+  if (static_cast<std::uint64_t>(plan.slices) * static_cast<std::uint64_t>(max_slice_n / 128) >
+      1024ULL * 1024ULL) {
+    return Rejected("sibling EXL3 lock footprint exceeds MAX_TILES_C");
+  }
+  if (auto extent = CheckExtent(o.m, w0.k, o.count); !extent) return extent;
+  const auto m = static_cast<std::uint64_t>(o.m);
+  const Range x{"x", o.x, Half(m * static_cast<std::uint64_t>(w0.k))};
+  const Range a_had{"a_had", o.a_had, ScratchBytes(o)};
+  const Range tables{"tables", o.tables, kSiblingTablesBytes};
+  const Range lock_area{"the lock area", locks, kLockBytes};
+  for (const auto& [range, alignment] :
+       {std::pair{x, std::uint64_t{8}}, std::pair{a_had, std::uint64_t{16}},
+        std::pair{tables, std::uint64_t{16}}, std::pair{lock_area, std::uint64_t{16}}}) {
+    if (auto checked = CheckRange(range, alignment); !checked) return checked;
+  }
+  std::array<Range, kMaxSiblings> ys{};
+  const std::uint64_t y_align = o.output == Output::kF32 ? 16ULL : 8ULL;
+  for (int i = 0; i < o.count; ++i) {
+    const auto idx = static_cast<std::size_t>(i);
+    if (auto extent = CheckExtent(o.m, o.weights[idx].n, 1); !extent) return extent;
+    ys[idx] = Range{"y", o.y[idx],
+                    m * static_cast<std::uint64_t>(o.weights[idx].n) *
+                        static_cast<std::uint64_t>(OutputBytes(o.output))};
+    if (auto checked = CheckRange(ys[idx], y_align); !checked) return checked;
+    if (auto disjoint = Disjoint(ys[idx], {x, a_had, tables, lock_area}); !disjoint)
+      return disjoint;
+    for (int j = 0; j < i; ++j) {
+      if (auto disjoint = Disjoint(ys[idx], {ys[static_cast<std::size_t>(j)]}); !disjoint) {
+        return disjoint;
+      }
+    }
+  }
+  if (auto disjoint = Disjoint(a_had, {x, tables, lock_area}); !disjoint) return disjoint;
+  if (auto disjoint = Disjoint(tables, {x, lock_area}); !disjoint) return disjoint;
+  for (int i = 0; i < o.count; ++i) {
+    const Weights& w = o.weights[static_cast<std::size_t>(i)];
+    if (auto disjoint = Disjoint(a_had, {TrellisRange(w), SuhRange(w), SvhRange(w)}); !disjoint) {
+      return disjoint;
+    }
+    if (auto disjoint = Disjoint(tables, {TrellisRange(w), SuhRange(w), SvhRange(w)}); !disjoint) {
+      return disjoint;
+    }
+    for (int j = 0; j < o.count; ++j) {
+      if (auto disjoint = Disjoint(ys[static_cast<std::size_t>(j)],
+                                   {TrellisRange(w), SuhRange(w), SvhRange(w)});
+          !disjoint) {
+        return disjoint;
+      }
+    }
+  }
+  return CheckCoresident(plan.blocks * plan.slices, coresident);
+}
+
 std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o,
                                                    const MultiGemmPlan& plan, int coresident,
                                                    std::uint64_t locks) {

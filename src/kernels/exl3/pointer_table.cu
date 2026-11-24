@@ -24,6 +24,51 @@ __global__ void WritePointerTableKernel(std::uint64_t* dst, PointerTablePayload 
   }
 }
 
+struct SiblingTablesPayload {
+  std::uint64_t trellis[kMaxSiblings];
+  std::uint64_t suh[kMaxSiblings];
+  std::uint64_t svh[kMaxSiblings];
+  std::uint64_t y[kMaxSiblings];
+  int full_n[kMaxSiblings];
+  int slice_n[kMaxSiblings];
+  int slice_count[kMaxSiblings];
+  int count;
+  int tile_u16_bytes;
+  int out_elem_bytes;
+};
+
+__global__ void PrepareSiblingTablesKernel(std::uint64_t tables_base, SiblingTablesPayload p) {
+  constexpr std::uint64_t kSlot = 256ULL;
+  auto* b_list = reinterpret_cast<std::uint64_t*>(tables_base);
+  auto* suh_list = reinterpret_cast<std::uint64_t*>(tables_base + kSlot);
+  auto* svh_list = reinterpret_cast<std::uint64_t*>(tables_base + (2ULL * kSlot));
+  auto* c_list = reinterpret_cast<std::uint64_t*>(tables_base + (3ULL * kSlot));
+  auto* size_n_list = reinterpret_cast<int*>(tables_base + (4ULL * kSlot));
+  auto* n_stride_list = reinterpret_cast<int*>(tables_base + (5ULL * kSlot));
+  auto* had_src_list = reinterpret_cast<int*>(tables_base + (6ULL * kSlot));
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < p.count) {
+    suh_list[tid] = p.suh[tid];
+  }
+  int offset = 0;
+  for (int src = 0; src < p.count; ++src) {
+    const int sc = p.slice_count[src];
+    if (tid >= offset && tid < offset + sc) {
+      const int local = tid - offset;
+      const std::uint64_t col_off =
+          static_cast<std::uint64_t>(local) * static_cast<std::uint64_t>(p.slice_n[src]);
+      b_list[tid] =
+          p.trellis[src] + (col_off / 16ULL) * static_cast<std::uint64_t>(p.tile_u16_bytes);
+      svh_list[tid] = p.svh[src] + col_off * 2ULL;
+      c_list[tid] = p.y[src] + col_off * static_cast<std::uint64_t>(p.out_elem_bytes);
+      size_n_list[tid] = p.slice_n[src];
+      n_stride_list[tid] = p.full_n[src];
+      had_src_list[tid] = src;
+    }
+    offset += sc;
+  }
+}
+
 __global__ void PrepareRoutedLinearKernel(RoutedLinearOperands o) {
   const std::uint32_t pair = blockIdx.x;
   const std::uint32_t pairs =
@@ -287,6 +332,38 @@ std::expected<void, KernelFailure> LaunchWritePointerTable(
   auto* dst = reinterpret_cast<std::uint64_t*>(dst_device_ptr);
   auto cuda_stream = static_cast<cudaStream_t>(stream);
   WritePointerTableKernel<<<1, static_cast<unsigned>(words.size()), 0, cuda_stream>>>(dst, payload);
+  const cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kUnknown, .detail = cudaGetErrorString(err)});
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchPrepareSiblingTables(void* stream,
+                                                              const SiblingLinearOperands& o,
+                                                              const SiblingPlan& plan) noexcept {
+  if (o.count < 2 || o.count > kMaxSiblings || plan.slices < 2 || plan.slices > kMaxSiblingSlices ||
+      o.tables == 0 || (o.tables % 16U) != 0U) {
+    return std::unexpected(KernelFailure{.error = KernelError::kRejected,
+                                         .detail = "invalid sibling EXL3 table arguments"});
+  }
+  SiblingTablesPayload p{};
+  p.count = o.count;
+  p.tile_u16_bytes = (16 * o.weights[0].bits + (o.weights[0].half_bit ? 8 : 0)) * 2;
+  p.out_elem_bytes = OutputBytes(o.output);
+  for (int i = 0; i < o.count; ++i) {
+    const auto idx = static_cast<std::size_t>(i);
+    p.trellis[i] = o.weights[idx].trellis;
+    p.suh[i] = o.weights[idx].suh;
+    p.svh[i] = o.weights[idx].svh;
+    p.y[i] = o.y[idx];
+    p.full_n[i] = o.weights[idx].n;
+    p.slice_n[i] = plan.slice_n[idx];
+    p.slice_count[i] = plan.slice_count[idx];
+  }
+  auto cuda_stream = static_cast<cudaStream_t>(stream);
+  PrepareSiblingTablesKernel<<<1U, 32U, 0, cuda_stream>>>(o.tables, p);
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
     return std::unexpected(

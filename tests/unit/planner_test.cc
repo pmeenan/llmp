@@ -397,6 +397,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_fp8_inputs", kElidesNothing},
     {"shared_fp4_inputs", kElidesNothing},
     {"affine_sibling_products", kElidesNothing},
+    {"trellis_sibling_products", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
     {"rms_norm_prepare_fp4", kNotWired},
     {"bf16_glu_inputs", kElidesNothing},
@@ -8488,6 +8489,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"affine_sibling_products",
        "PlannerPatternCoverageTest.AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs",
        "PlannerPatternCoverageTest.AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs"},
+      {"trellis_sibling_products",
+       "PlannerPatternCoverageTest.TrellisSiblingProductsMergesTwoOrThreeTrellisDecodeProjs",
+       "PlannerPatternCoverageTest.TrellisSiblingProductsMergesTwoOrThreeTrellisDecodeProjs"},
       {"f16_attention_operands",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate"},
@@ -9271,6 +9275,54 @@ TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecod
     const MatchContext ctx(g, verify_view);
     for (std::uint32_t i = 0; i < g.nodes().size(); ++i)
       if (g.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
+  }
+}
+
+TEST(PlannerPatternCoverageTest, TrellisSiblingProductsMergesTwoOrThreeTrellisDecodeProjs) {
+  std::vector implementations{
+      Fake("t.product", Any(ir::Primitive(Op::kMatMul))),
+      Fake("t.multi", Any(ir::Fused(FusedKind::kPreparedProducts))),
+  };
+  const auto registry = Registry(std::move(implementations));
+  const auto trellis_desc = [](std::uint64_t k, std::uint64_t n, std::uint8_t bits = 3) {
+    format::TensorFormat f{};
+    f.encoding = Encoding::kExl3Trellis;
+    f.layout = Layout::kExl3Tiles;
+    f.params.k_bits = bits;
+    f.params.codebook = format::Codebook::k3Inst;
+    f.shape = ir::ShapeOf({k, n});
+    return f;
+  };
+  const auto make_qkv = [&](std::uint64_t rows, std::uint8_t bits = 3, std::uint64_t k = 512,
+                            Encoding x_enc = Encoding::kF16) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto wq = b.Weight(trellis_desc(k, 1024, bits), W(0));
+    const auto wk = b.Weight(trellis_desc(k, 256, bits), W(1));
+    const auto wv = b.Weight(trellis_desc(k, 256, bits), W(2));
+    const auto x = b.Input(ir::Dense(x_enc, ir::ShapeOf({k, rows})));
+    b.Output(b.MatMul(wq, x));
+    b.Output(b.MatMul(wk, x));
+    b.Output(b.MatMul(wv, x));
+    return Finish(b);
+  };
+  {
+    const auto g = make_qkv(4);
+    const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "trellis_sibling_products", &Applied::pattern),
+              1);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+  const auto pat = FindPattern("trellis_sibling_products");
+  ASSERT_NE(pat, nullptr);
+  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  // Refusals: rows > 16, F32 input instead of F16, K not multiple of 128.
+  for (const auto& bad :
+       std::array{make_qkv(32), make_qkv(4, 3, 512, Encoding::kF32), make_qkv(4, 3, 192)}) {
+    const MatchContext ctx(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
         EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
   }
 }

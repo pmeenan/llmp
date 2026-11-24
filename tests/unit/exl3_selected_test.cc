@@ -1596,6 +1596,13 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_TRUE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.min_rows, 9U);
+    } else if (native_name == "exl3.device.sibling2_linear.mgemm" ||
+               native_name == "exl3.device.sibling3_linear.mgemm") {
+      // Column-sliced decode multi-GEMM for 2 or 3 sibling projections.
+      EXPECT_EQ(impl.capability->priority, 2);
+      EXPECT_TRUE(impl.capability->row_invariant);
+      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_EQ(impl.capability->shape.max_rows, 16U);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
     }

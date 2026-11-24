@@ -15,6 +15,10 @@ namespace llmp::kernels::exl3 {
 std::expected<void, KernelFailure> LaunchWritePointerTable(
     void* stream, std::uint64_t dst_device_ptr, std::span<const std::uint64_t> words) noexcept;
 
+std::expected<void, KernelFailure> LaunchPrepareSiblingTables(void* stream,
+                                                              const SiblingLinearOperands& operands,
+                                                              const SiblingPlan& plan) noexcept;
+
 std::expected<void, KernelFailure> LaunchPrepareRoutedLinear(
     void* stream, const RoutedLinearOperands& operands) noexcept;
 

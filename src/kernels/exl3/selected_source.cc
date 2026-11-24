@@ -120,6 +120,7 @@ enum class Kind : std::uint8_t {
   kGemm,
   kGemv,
   kMulti,
+  kSibling,
   kReconstruct,
   kFused,
   kBias,
@@ -153,6 +154,9 @@ class Bound final : public BoundSelectedCall {
         if (ran) {
           ran = runtime_.launch->AfterQueued(kernel_.Run(*runtime_.launch, multi, multi_plan));
         }
+        break;
+      case Kind::kSibling:
+        ran = runtime_.launch->SiblingGemm(sibling, sibling_plan);
         break;
       case Kind::kRouted:
         ran = kernel_.Run(*runtime_.launch, routed, multi_plan);
@@ -200,6 +204,7 @@ class Bound final : public BoundSelectedCall {
   }
   std::uint64_t convert_x = 0, convert_y = 0, convert_elements = 0;
   MultiLinearOperands multi{};
+  SiblingLinearOperands sibling{};
   RoutedLinearOperands routed{};
   MoeCoopOperands coop{};
   MoeFusedOperands moe_fused{};
@@ -208,6 +213,7 @@ class Bound final : public BoundSelectedCall {
   grouped::Operands grouped_moe{};
   int grouped_blocks = 0;
   MultiGemmPlan multi_plan{};
+  SiblingPlan sibling_plan{};
   GemvPlan gemv{};
   LinearOperands linear{};
   GemmPlan plan{};
@@ -373,6 +379,8 @@ class Call final : public SelectedCall {
     const auto input = Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
     const auto conversion = convert_input ? input : 0;
     if (kind == Kind::kMulti) return 256 + (input * 2);
+    if (kind == Kind::kSibling)
+      return Align(kSiblingTablesBytes) + (input * static_cast<std::uint64_t>(sibling_count));
     if (kind == Kind::kGemm || kind == Kind::kGemv) return conversion + input;
     const auto slice = Align(static_cast<std::uint64_t>(k) *
                              static_cast<unsigned>(std::min(n, kReconstructSliceColumns)) * 2U);
@@ -384,7 +392,8 @@ class Call final : public SelectedCall {
     // both per-run slice vectors (8 KiB), slice indices and allocation
     // headers and the two format-part vectors (under 1 KiB). The checked
     // sum is below this 16 KiB owner.
-    static_assert(sizeof(Call) <= 1024 && sizeof(Bound) <= 2048);
+    // Check host_bytes static_asserts remain within budget (Bound grew by SiblingLinearOperands).
+    static_assert(sizeof(Call) <= 1536 && sizeof(Bound) <= 2560);
     static_assert(sizeof(LtAlgorithm) <= 128 && sizeof(ReconstructOperands) <= 128 &&
                   sizeof(ReconGemmOperands) <= 128);
     static_assert(kMaxDimension <= 16 * kReconstructSliceColumns);
@@ -407,7 +416,7 @@ class Call final : public SelectedCall {
       const int batch = grouped::BatchExperts(experts, k, n);
       return 4U + (3U * static_cast<unsigned>((experts + batch - 1) / batch));
     }
-    if (kind == Kind::kMulti || kind == Kind::kRouted)
+    if (kind == Kind::kMulti || kind == Kind::kSibling || kind == Kind::kRouted)
       return 3;  // lazy zero, table/input prep, cooperative product
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
       return 2 + (convert_input ? 1U : 0U);  // includes lazy lock zeroing
@@ -729,6 +738,40 @@ class Call final : public SelectedCall {
       scratch.base += converted_bytes;
       scratch.bytes -= converted_bytes;
     }
+    if (kind == Kind::kSibling) {
+      if (sibling_count < 2 || sibling_count > kMaxSiblings)
+        return Reject("sibling EXL3 count out of bounds");
+      if (!disjoint(x)) return Reject("sibling EXL3 scratch overlaps input");
+      bound->sibling = {};
+      bound->sibling.count = sibling_count;
+      bound->sibling.x = Address(x);
+      bound->sibling.tables = scratch.base;
+      bound->sibling.a_had = scratch.base + Align(kSiblingTablesBytes);
+      bound->sibling.output = output;
+      bound->sibling.m = rows;
+      for (int i = 0; i < sibling_count; ++i) {
+        const auto idx = static_cast<std::size_t>(i);
+        if (!disjoint(sibling_y[idx]) || !std::ranges::all_of(sibling_parts[idx], disjoint))
+          return Reject("sibling EXL3 scratch overlaps an operand or weight");
+        bound->sibling.weights[idx] = Weights{.trellis = Address(sibling_parts[idx][0]),
+                                              .suh = Address(sibling_parts[idx][1]),
+                                              .svh = Address(sibling_parts[idx][2]),
+                                              .k = k,
+                                              .n = sibling_n[idx],
+                                              .bits = bits,
+                                              .codebook = codebook,
+                                              .half_bit = half_bit};
+        bound->sibling.y[idx] = Address(sibling_y[idx]);
+      }
+      bound->sibling_plan = sibling_plan;
+      auto resident =
+          runtime.launch->MultiGemmCoresident(codebook, bits, sibling_plan.shape, output, half_bit);
+      if (!resident) return std::unexpected(Convert(resident.error()));
+      auto checked =
+          CheckSiblingGemm(bound->sibling, sibling_plan, *resident, runtime.launch->locks());
+      if (!checked) return std::unexpected(Convert(checked.error()));
+      return bound;
+    }
     if (kind == Kind::kBias) {
       bound->bias = {
           .x = Address(x), .bias = Address(bias), .y = Address(y), .rows = rows, .columns = n};
@@ -854,6 +897,11 @@ class Call final : public SelectedCall {
   std::vector<TensorRef> second_parts;
   TensorRef second_y;
   MultiGemmPlan multi_plan{};
+  int sibling_count = 0;
+  std::array<std::vector<TensorRef>, kMaxSiblings> sibling_parts{};
+  std::array<TensorRef, kMaxSiblings> sibling_y{};
+  std::array<int, kMaxSiblings> sibling_n{};
+  SiblingPlan sibling_plan{};
   GemvPlan gemv{};
   int rows = 0, k = 0, n = 0, logical_k = 0, logical_n = 0, bits = 0;
   int experts = 0, used = 0, tokens = 0, x_lanes = 0;
@@ -893,6 +941,7 @@ bool Runtime::capturable(const kernels::SelectedCall& call) const {
     case Kind::kGemm:
     case Kind::kGemv:
     case Kind::kMulti:
+    case Kind::kSibling:
     case Kind::kBias:
     case Kind::kCoop:
       return true;
@@ -942,6 +991,22 @@ constexpr std::array<execution::OperandRule, 5> kPairRules = {{
     {.operand = 2, .encodings = kF16, .layouts = kDense},
     {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
     {.operand = execution::kOutputOperand + 1, .encodings = kF32, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 5> kSibling2Rules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 2, .encodings = kF16, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 1, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 7> kSibling3Rules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 2, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 3, .encodings = kF16, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 1, .encodings = kOutputs, .layouts = kDense},
+    {.operand = execution::kOutputOperand + 2, .encodings = kOutputs, .layouts = kDense},
 }};
 constexpr std::array<execution::OperandRule, 3> kBiasRules = {{
     {.operand = 0, .encodings = kF16, .layouts = kDense},
@@ -1347,6 +1412,96 @@ GenericGemvDevices& GenericGemv() {
   static GenericGemvDevices devices;
   return devices;
 }
+struct GenericPackedDevices {
+  std::mutex mutex;
+  std::vector<PackedCapacity> capacities;
+};
+GenericPackedDevices& GenericPacked() {
+  static GenericPackedDevices devices;
+  return devices;
+}
+template <int Count>
+bool AcceptsSibling(const execution::CapabilityQuery& q) {
+  static_assert(Count == 2 || Count == 3);
+  if (q.arch != 121 || q.op != ir::Fused(ir::FusedKind::kPreparedProducts) || q.rows < 1 ||
+      q.rows > 16) {
+    return false;
+  }
+  if (!q.params.empty()) {
+    if (q.params.size() < sizeof(ir::ProductParams)) return false;
+    ir::ProductParams params{};
+    std::memcpy(&params, q.params.data(), sizeof(params));
+    if (params.accumulate != ir::Accumulate::kDefault || params.hint != ir::ProductHint::kNone ||
+        params.arithmetic != ir::ProductArithmetic::kImplementation ||
+        params.reserved != decltype(params.reserved){} ||
+        params.arithmetic_reserved != decltype(params.arithmetic_reserved){}) {
+      return false;
+    }
+  }
+  const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
+    const auto at = std::ranges::find(q.operands, id, &execution::OperandFormat::operand);
+    return at == q.operands.end() ? nullptr : &*at;
+  };
+  const auto packed = [](const execution::OperandFormat& o, std::uint64_t element) {
+    if (!o.memory) return true;
+    std::uint64_t stride = element;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (o.memory->nb[d] != stride || __builtin_mul_overflow(stride, o.ne[d], &stride))
+        return false;
+    }
+    return true;
+  };
+  const auto* w0 = operand(0);
+  const auto* x = operand(static_cast<std::uint8_t>(Count));
+  const auto* y0 = operand(execution::kOutputOperand);
+  if (!w0 || !x || !y0 || x->encoding != format::Encoding::kF16 ||
+      (y0->encoding != format::Encoding::kF16 && y0->encoding != format::Encoding::kF32) ||
+      !packed(*x, 2)) {
+    return false;
+  }
+  const int bits = w0->params.k_bits;
+  const auto codebook = w0->params.codebook;
+  const bool half_bit = w0->params.half_bit;
+  if (!RateCompiled(codebook, bits, half_bit)) return false;
+  if (w0->ne[0] == 0) return false;
+  const std::uint64_t k = w0->ne[0];
+  if (k < kHadamardBlock || k > kMaxDimension || (k % kHadamardBlock) != 0 || x->ne[0] != k ||
+      x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1) {
+    return false;
+  }
+  std::array<int, Count> ns{};
+  int min_n = std::numeric_limits<int>::max();
+  for (int i = 0; i < Count; ++i) {
+    const auto* wi = operand(static_cast<std::uint8_t>(i));
+    const auto* yi = operand(static_cast<std::uint8_t>(execution::kOutputOperand + i));
+    if (!wi || !yi || (wi->memory && (wi->memory->is_view || wi->memory->view_offset != 0)) ||
+        wi->params != w0->params || wi->ne[0] != k || wi->ne[2] != 1 || wi->ne[3] != 1 ||
+        wi->ne[1] < kHadamardBlock || wi->ne[1] > kMaxDimension ||
+        (wi->ne[1] % kHadamardBlock) != 0 || yi->encoding != y0->encoding ||
+        yi->ne != std::array{wi->ne[1], q.rows, std::uint64_t{1}, std::uint64_t{1}} ||
+        !packed(*yi, y0->encoding == format::Encoding::kF32 ? 4 : 2)) {
+      return false;
+    }
+    ns[static_cast<std::size_t>(i)] = static_cast<int>(wi->ne[1]);
+    min_n = std::min(min_n, static_cast<int>(wi->ne[1]));
+  }
+  // Q35-C6 measured 2 huge equal matrices (e.g. 5120x17408 gate+up) as neutral/slightly
+  // slower when fused because each already saturates 48 SMs; 3 siblings (Q+K+V),
+  // small/mid pairs (shared MLP gate+up), and unequal Q+K pairs (min_n <= 4096) win.
+  if constexpr (Count == 2) {
+    if (min_n > 4096) return false;
+  }
+  auto& devices = GenericPacked();
+  const std::scoped_lock lock(devices.mutex);
+  for (const auto& cap : devices.capacities) {
+    if (cap.arch != q.arch) continue;
+    const auto plan = DefaultSiblingPlan(
+        codebook, cap, static_cast<int>(q.rows), static_cast<int>(k), ns, bits,
+        y0->encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16, half_bit);
+    return plan.has_value();
+  }
+  return false;
+}
 // The generic fused reconstruction where the device's crossover depends on
 // the weight's size (validate.h DeviceCrossover): above the row tiles from
 // the weight's crossover, below every packed path before it.
@@ -1715,6 +1870,49 @@ class Source final : public kernels::SelectedSource {
           declarations_.push_back(std::move(coop_decl));
           canonical_.push_back(std::move(fused_canonical));
           declarations_.push_back(std::move(fused_decl));
+          // Register packed capacity for AcceptsSibling<2/3>.
+          {
+            auto& devices = GenericPacked();
+            const std::scoped_lock lock(devices.mutex);
+            const auto same_arch =
+                std::ranges::find(devices.capacities, defaults_->arch, &PackedCapacity::arch);
+            if (same_arch != devices.capacities.end())
+              *same_arch = *defaults_;
+            else
+              devices.capacities.push_back(*defaults_);
+          }
+          const auto add_sibling = [&](int count, std::string_view decl_name,
+                                       std::span<const execution::OperandRule> rules,
+                                       bool (*accepts)(const execution::CapabilityQuery&)) {
+            const auto mg = std::ranges::find(canonical_, "exl3.multi_linear.mgemm",
+                                              &execution::Implementation::name);
+            execution::Implementation sib_canonical = *mg;
+            execution::Implementation sib_decl =
+                declarations_[static_cast<std::size_t>(mg - canonical_.begin())];
+            sib_decl.name = std::string(decl_name);
+            sib_decl.operation = ir::Fused(ir::FusedKind::kPreparedProducts);
+            sib_decl.variant += std::format(
+                "; column-sliced {}-sibling decode multi-GEMM (exl3_mgemm_kernel)", count);
+            sib_decl.capability = execution::Capability{
+                .op = ir::Fused(ir::FusedKind::kPreparedProducts),
+                .operands = rules,
+                .device = {.min_arch = defaults_->arch, .max_arch = defaults_->arch},
+                .shape = {.min_rows = 1,
+                          .max_rows = 16,
+                          .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
+                          .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
+                .rung = execution::Rung::kOnChipDecode,
+                .expansion = execution::Expansion::kNone,
+                .row_invariant = true,
+                .capturable = true,
+                .priority = 2,
+                .needs_tuning = false,
+                .accepts = accepts};
+            canonical_.push_back(std::move(sib_canonical));
+            declarations_.push_back(std::move(sib_decl));
+          };
+          add_sibling(2, "exl3.device.sibling2_linear.mgemm", kSibling2Rules, &AcceptsSibling<2>);
+          add_sibling(3, "exl3.device.sibling3_linear.mgemm", kSibling3Rules, &AcceptsSibling<3>);
         }
       }
     }
@@ -1737,7 +1935,8 @@ class Source final : public kernels::SelectedSource {
         if ((canonical_[i].name != "exl3.linear.gemm" &&
              canonical_[i].name != "exl3.multi_linear.mgemm") ||
             declarations_[i].operation == ir::Primitive(ir::Op::kMatMulId) ||
-            declarations_[i].operation == ir::Fused(ir::FusedKind::kRoutedExperts))
+            declarations_[i].operation == ir::Fused(ir::FusedKind::kRoutedExperts) ||
+            declarations_[i].name.contains(".sibling"))
           continue;
         auto companion = declarations_[i];
         companion.name += ".row_tiles";
@@ -1898,6 +2097,9 @@ class Source final : public kernels::SelectedSource {
           make(implementation.name.ends_with(".moe.fused") ? Kind::kMoeFused : Kind::kCoop));
     }
     if (name == "exl3.multi_linear.mgemm") {
+      if (implementation.name.contains(".sibling")) {
+        return Sibling(node, inputs, outputs, make(Kind::kSibling));
+      }
       auto multi = make(Kind::kMulti);
       multi->row_tiles = implementation.name.contains(".row_tiles");
       return Pair(node, inputs, outputs, std::move(multi));
@@ -2386,6 +2588,64 @@ class Source final : public kernels::SelectedSource {
     }
     if (!plan) return Reject(plan.error());
     call->multi_plan = *plan;
+    return call;
+  }
+  std::expected<std::unique_ptr<SelectedCall>, Failure> Sibling(
+      const ir::Node& node, std::span<const SelectedOperand> inputs,
+      std::span<const SelectedOperand> outputs, std::unique_ptr<Call> call) const {
+    const int count = static_cast<int>(outputs.size());
+    if (node.key != ir::Fused(ir::FusedKind::kPreparedProducts) || (count != 2 && count != 3) ||
+        inputs.size() != static_cast<std::size_t>(count) + 1 || !defaults_) {
+      return Reject("sibling EXL3 product requires 2 or 3 weights, one F16 input and defaults");
+    }
+    const auto& x = inputs[static_cast<std::size_t>(count)];
+    const auto out_enc = outputs[0].desc.format.encoding;
+    if (!Dense(x, format::Encoding::kF16) ||
+        (out_enc != format::Encoding::kF16 && out_enc != format::Encoding::kF32) ||
+        x.desc.ne(1) < 1 || x.desc.ne(1) > 16) {
+      return Reject("sibling EXL3 input/output encoding or rows out of bounds");
+    }
+    const auto& w0 = inputs[0];
+    if (w0.desc.format.encoding != format::Encoding::kExl3Trellis ||
+        w0.desc.format.layout != format::Layout::kExl3Tiles || !format::Validate(w0.desc.format) ||
+        w0.desc.ne(2) != 1 || w0.desc.ne(3) != 1 || w0.desc.ne(0) != x.desc.ne(0) ||
+        !RateCompiled(w0.desc.format.params.codebook, w0.desc.format.params.k_bits,
+                      w0.desc.format.params.half_bit)) {
+      return Reject("sibling EXL3 weight 0 format is unsupported");
+    }
+    std::array<int, kMaxSiblings> ns{};
+    for (int i = 0; i < count; ++i) {
+      const auto idx = static_cast<std::size_t>(i);
+      const auto& wi = inputs[idx];
+      const auto& yi = outputs[idx];
+      if (!Dense(yi, out_enc) || wi.desc.format.encoding != format::Encoding::kExl3Trellis ||
+          wi.desc.format.layout != format::Layout::kExl3Tiles ||
+          wi.desc.format.params != w0.desc.format.params || !format::Validate(wi.desc.format) ||
+          wi.desc.ne(0) != w0.desc.ne(0) || wi.desc.ne(2) != 1 || wi.desc.ne(3) != 1 ||
+          yi.desc.ne(0) != wi.desc.ne(1) || yi.desc.ne(1) != x.desc.ne(1)) {
+        return Reject("sibling EXL3 weight or output descriptor mismatch");
+      }
+      const auto parts = PhysicalParts(wi);
+      if (!parts) return std::unexpected(parts.error());
+      call->sibling_parts[idx] = *parts;
+      call->sibling_y[idx] = yi.tensor;
+      call->sibling_n[idx] = static_cast<int>(wi.desc.ne(1));
+      ns[idx] = static_cast<int>(wi.desc.ne(1));
+    }
+    call->sibling_count = count;
+    call->x = x.tensor;
+    call->rows = static_cast<int>(x.desc.ne(1));
+    call->k = static_cast<int>(w0.desc.ne(0));
+    call->n = ns[0];
+    call->bits = w0.desc.format.params.k_bits;
+    call->codebook = w0.desc.format.params.codebook;
+    call->half_bit = w0.desc.format.params.half_bit;
+    call->output = out_enc == format::Encoding::kF32 ? Output::kF32 : Output::kF16;
+    auto plan = DefaultSiblingPlan(call->codebook, *defaults_, call->rows, call->k,
+                                   std::span<const int>(ns.data(), static_cast<std::size_t>(count)),
+                                   call->bits, call->output, call->half_bit);
+    if (!plan) return Reject(plan.error());
+    call->sibling_plan = *plan;
     return call;
   }
   base::Sha256Digest identity_{};
