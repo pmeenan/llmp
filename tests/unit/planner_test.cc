@@ -408,6 +408,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"f16_trellis_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"bf16_moe_down", kElidesNothing},
+    {"bf16_moe_act_out", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
     {"mxfp8_inputs", kElidesNothing},
     {"selected_mxfp8_inputs", kElidesNothing},
@@ -8190,6 +8191,60 @@ TEST(PlannerPatternCoverageTest, Bf16MoeDownRequiresQualifiedAuthorityAndCombine
             0);
 }
 
+TEST(PlannerPatternCoverageTest, Bf16MoeActOutFusesGluIntoBf16DownAndRefusesObserved) {
+  static constexpr std::array kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
+  static constexpr std::array kNvfp4Enc = {Encoding::kNvfp4};
+  static constexpr std::array kI32Enc = {Encoding::kI32};
+  static constexpr std::array kIdRules = {
+      ex::OperandRule{.operand = 0, .encodings = kNvfp4Enc},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = 2, .encodings = kI32Enc},
+  };
+  static constexpr std::array kGluRules = {
+      ex::OperandRule{.operand = 0, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kF32OrBf16},
+  };
+  ex::Capability id_cap{.op = ir::Primitive(Op::kMatMulId), .operands = kIdRules};
+  id_cap.accepts = +[](const ex::CapabilityQuery& q) {
+    const auto x = std::ranges::find(q.operands, std::uint8_t{1}, &ex::OperandFormat::operand);
+    return x == q.operands.end() || x->encoding == Encoding::kF32 ||
+           (x->encoding == Encoding::kBF16 && q.rows >= 32);
+  };
+  id_cap.product_arithmetic = +[](const ex::CapabilityQuery& q) {
+    return q.rows >= 32 ? ir::ProductArithmetic::kBf16F32 : ir::ProductArithmetic::kImplementation;
+  };
+  ex::Capability glu_cap{.op = ir::Primitive(Op::kGlu), .operands = kGluRules};
+  const auto registry = Registry({Fake("t.id", id_cap), Fake("t.glu", glu_cap)});
+  struct Geometry {
+    std::uint64_t rows = 64;
+    bool act_observed = false;
+  };
+  const auto graph = [](Geometry g) {
+    ir::Builder b;
+    const format::TensorFormat w_fmt{.encoding = Encoding::kNvfp4,
+                                     .layout = Layout::kScaleAtoms,
+                                     .stacked = 1,
+                                     .shape = ir::ShapeOf({64, 64, 4})};
+    const auto gate = b.Input(F32({64, 2, g.rows}));
+    const auto up = b.Input(F32({64, 2, g.rows}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, g.rows})));
+    const auto act = b.Glu(gate, up, {.kind = ir::GluKind::kGeGluTanh});
+    const auto down = b.MatMulId(b.Weight(w_fmt, W(0)), act, ids);
+    b.Output(down);
+    if (g.act_observed) b.Output(act);
+    return Finish(b);
+  };
+  const auto planned = PlanOf(graph({}), registry, Policy{});
+  EXPECT_EQ(std::ranges::count(Patterns(planned), "bf16_moe_act_out"), 1);
+  EXPECT_EQ(std::ranges::count(Patterns(PlanOf(graph({.rows = 4}), registry, Policy{})),
+                               "bf16_moe_act_out"),
+            0);
+  EXPECT_EQ(std::ranges::count(Patterns(PlanOf(graph({.act_observed = true}), registry, Policy{})),
+                               "bf16_moe_act_out"),
+            0);
+}
+
 TEST(PlannerPatternCoverageTest, Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.relu2", Any(ir::Fused(FusedKind::kRelu2))));
@@ -8494,6 +8549,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"bf16_moe_down",
        "PlannerPatternCoverageTest.Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly",
        "PlannerPatternCoverageTest.Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly"},
+      {"bf16_moe_act_out",
+       "PlannerPatternCoverageTest.Bf16MoeActOutFusesGluIntoBf16DownAndRefusesObserved",
+       "PlannerPatternCoverageTest.Bf16MoeActOutFusesGluIntoBf16DownAndRefusesObserved"},
       {"grouped_vecq", "PlannerPatternTest.GroupedVecQRequiresTheActualProductQualification",
        "PlannerPatternTest.GroupedVecQRequiresTheActualProductQualification"},
       {"vecq_inputs",

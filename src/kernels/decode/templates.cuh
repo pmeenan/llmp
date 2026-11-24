@@ -380,33 +380,87 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
   // sums carry no branch.
   const auto sum = [&](std::uint32_t seg, const Fetched(&c)[Regions][Outs],
                        const float (&sc)[Regions][Outs]) {
-    Values w[Regions][Outs];
+    if constexpr (Regions * Outs >= 8) {
+#if defined(LLMP_PRECISION_E2M1_CVT)
+      __half2 sc2[Regions][Outs];
 #pragma unroll
-    for (int r = 0; r < Regions; ++r) {
+      for (int r = 0; r < Regions; ++r) {
 #pragma unroll
-      for (int o = 0; o < Outs; ++o) Fp4Pairs(c[r][o].c.x, c[r][o].c.y, sc[r][o], w[r][o]);
-    }
-#pragma unroll
-    for (int t = 0; t < Cols; ++t) {
-      const std::uint64_t row = static_cast<std::uint32_t>(t) < a.rows ? t : 0U;
-      const std::uint64_t off = (row * a.x_stride) + (seg * kSegment);
-      const auto* xp = reinterpret_cast<const float4*>(a.x + off);
-      const auto* xq = reinterpret_cast<const float4*>(x2 + off);
+        for (int o = 0; o < Outs; ++o) sc2[r][o] = __float2half2_rn(sc[r][o]);
+      }
+#endif
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        const float4 xa = __ldg(xp + q);
-        const float4 xb = Regions == 2 && x2 != a.x ? __ldg(xq + q) : xa;
+        float4 xa[Cols];
+        float4 xb[Cols];
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) {
+          const std::uint64_t row = static_cast<std::uint32_t>(t) < a.rows ? t : 0U;
+          const std::uint64_t off = (row * a.x_stride) + (seg * kSegment);
+          xa[t] = __ldg(reinterpret_cast<const float4*>(a.x + off) + q);
+          if constexpr (Regions == 2) {
+            xb[t] = x2 != a.x ? __ldg(reinterpret_cast<const float4*>(x2 + off) + q) : xa[t];
+          }
+        }
 #pragma unroll
         for (int r = 0; r < Regions; ++r) {
-          const float4 x = r == 0 ? xa : xb;
 #pragma unroll
           for (int o = 0; o < Outs; ++o) {
-            float s = acc[r][o][t];
-            s = fmaf(w[r][o][4 * q], x.x, s);
-            s = fmaf(w[r][o][(4 * q) + 1], x.y, s);
-            s = fmaf(w[r][o][(4 * q) + 2], x.z, s);
-            s = fmaf(w[r][o][(4 * q) + 3], x.w, s);
-            acc[r][o][t] = s;
+            const std::uint32_t word = (q < 2) ? c[r][o].c.x : c[r][o].c.y;
+            const std::uint32_t b0 = (word >> (16 * (q & 1))) & 0xFFU;
+            const std::uint32_t b1 = (word >> ((16 * (q & 1)) + 8)) & 0xFFU;
+#if defined(LLMP_PRECISION_E2M1_CVT)
+            const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc2[r][o]));
+            const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc2[r][o]));
+            const float w0 = f0.x, w1 = f0.y, w2 = f1.x, w3 = f1.y;
+#else
+            const float w0 = E2m1(b0 & 15U) * sc[r][o];
+            const float w1 = E2m1(b0 >> 4U) * sc[r][o];
+            const float w2 = E2m1(b1 & 15U) * sc[r][o];
+            const float w3 = E2m1(b1 >> 4U) * sc[r][o];
+#endif
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              const float4 x = (r == 0) ? xa[t] : xb[t];
+              float s = acc[r][o][t];
+              s = fmaf(w0, x.x, s);
+              s = fmaf(w1, x.y, s);
+              s = fmaf(w2, x.z, s);
+              s = fmaf(w3, x.w, s);
+              acc[r][o][t] = s;
+            }
+          }
+        }
+      }
+    } else {
+      Values w[Regions][Outs];
+#pragma unroll
+      for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) Fp4Pairs(c[r][o].c.x, c[r][o].c.y, sc[r][o], w[r][o]);
+      }
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        const std::uint64_t row = static_cast<std::uint32_t>(t) < a.rows ? t : 0U;
+        const std::uint64_t off = (row * a.x_stride) + (seg * kSegment);
+        const auto* xp = reinterpret_cast<const float4*>(a.x + off);
+        const auto* xq = reinterpret_cast<const float4*>(x2 + off);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const float4 xa = __ldg(xp + q);
+          const float4 xb = Regions == 2 && x2 != a.x ? __ldg(xq + q) : xa;
+#pragma unroll
+          for (int r = 0; r < Regions; ++r) {
+            const float4 x = r == 0 ? xa : xb;
+#pragma unroll
+            for (int o = 0; o < Outs; ++o) {
+              float s = acc[r][o][t];
+              s = fmaf(w[r][o][4 * q], x.x, s);
+              s = fmaf(w[r][o][(4 * q) + 1], x.y, s);
+              s = fmaf(w[r][o][(4 * q) + 2], x.z, s);
+              s = fmaf(w[r][o][(4 * q) + 3], x.w, s);
+              acc[r][o][t] = s;
+            }
           }
         }
       }
@@ -606,61 +660,85 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
     const bool block128 = (!per_tensor && block_rows == 128U && block_cols == 128U &&
                            (per_projection & 127U) == 0U && (a.w.k & 127U) == 0U);
     if (per_tensor || block128) {
-      float tensor_s[Outs];
-      if (per_tensor) {
+      const float* xrow[Cols];
 #pragma unroll
-        for (int o = 0; o < Outs; ++o) {
+      for (int t = 0; t < Cols; ++t) {
+        xrow[t] = (static_cast<std::uint32_t>(t) < a.rows)
+                      ? (a.x + (static_cast<std::uint64_t>(t) * a.x_stride))
+                      : nullptr;
+      }
+      const std::uint8_t* wdata[Outs];
+      const float* wscale_row[Outs];
+      float tensor_s[Outs];
+      const std::uint32_t grid_cols = a.w.k >> 7U;
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.k);
+        if (per_tensor) {
           const std::uint32_t proj = row[o] < per_projection ? 0U : (row[o] / per_projection);
           tensor_s[o] = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
+          wscale_row[o] = nullptr;
+        } else {
+          tensor_s[o] = 0.0f;
+          wscale_row[o] = reinterpret_cast<const float*>(a.w.scales) +
+                          (static_cast<std::uint64_t>(row[o] >> 7U) * grid_cols);
         }
       }
-      const std::uint32_t grid_cols = a.w.k >> 7U;
-      for (; seg < segs; seg += 32U) {
-        uint4 raw[Outs];
+      if (seg < segs) {
+        uint4 cur_raw[Outs];
+        float cur_sc[Outs];
+        const std::uint32_t init_col_blk = (seg * kSegment) >> 7U;
 #pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          raw[o] = Load16(a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.k) +
-                          (static_cast<std::uint64_t>(seg) * kSegment));
+          cur_raw[o] = Load16(wdata[o] + (static_cast<std::uint64_t>(seg) * kSegment));
+          cur_sc[o] = per_tensor ? tensor_s[o] : __ldg(wscale_row[o] + init_col_blk);
         }
-        float sc[Outs];
-        if (per_tensor) {
+        for (; seg < segs; seg += 32U) {
+          const std::uint32_t next_seg = seg + 32U;
+          uint4 nxt_raw[Outs];
+          float nxt_sc[Outs];
+          if (next_seg < segs) {
+            const std::uint32_t nxt_col_blk = (next_seg * kSegment) >> 7U;
 #pragma unroll
-          for (int o = 0; o < Outs; ++o) sc[o] = tensor_s[o];
-        } else {
-          const std::uint32_t col_blk = (seg * kSegment) >> 7U;
-#pragma unroll
-          for (int o = 0; o < Outs; ++o) {
-            sc[o] = __ldg(reinterpret_cast<const float*>(a.w.scales) +
-                          (static_cast<std::uint64_t>(row[o] >> 7U) * grid_cols) + col_blk);
-          }
-        }
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-          float4 xv[Cols];
-#pragma unroll
-          for (int t = 0; t < Cols; ++t) {
-            if (static_cast<std::uint32_t>(t) < a.rows) {
-              const auto* xp = reinterpret_cast<const float4*>(
-                  a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
-              xv[t] = __ldg(xp + q);
+            for (int o = 0; o < Outs; ++o) {
+              nxt_raw[o] = Load16(wdata[o] + (static_cast<std::uint64_t>(next_seg) * kSegment));
+              nxt_sc[o] = per_tensor ? tensor_s[o] : __ldg(wscale_row[o] + nxt_col_blk);
             }
           }
 #pragma unroll
-          for (int o = 0; o < Outs; ++o) {
-            const std::uint32_t word =
-                q == 0 ? raw[o].x : (q == 1 ? raw[o].y : (q == 2 ? raw[o].z : raw[o].w));
-            float w4[4];
-            UnpackE4m3x4(word, sc[o], w4);
+          for (int q = 0; q < 4; ++q) {
+            float4 xv[Cols];
 #pragma unroll
             for (int t = 0; t < Cols; ++t) {
-              if (static_cast<std::uint32_t>(t) < a.rows) {
-                float s = acc[o][t];
-                s = fmaf(w4[0], xv[t].x, s);
-                s = fmaf(w4[1], xv[t].y, s);
-                s = fmaf(w4[2], xv[t].z, s);
-                s = fmaf(w4[3], xv[t].w, s);
-                acc[o][t] = s;
+              if (xrow[t] != nullptr) {
+                xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
               }
+            }
+#pragma unroll
+            for (int o = 0; o < Outs; ++o) {
+              const std::uint32_t word =
+                  q == 0 ? cur_raw[o].x
+                         : (q == 1 ? cur_raw[o].y : (q == 2 ? cur_raw[o].z : cur_raw[o].w));
+              float w4[4];
+              UnpackE4m3x4(word, cur_sc[o], w4);
+#pragma unroll
+              for (int t = 0; t < Cols; ++t) {
+                if (xrow[t] != nullptr) {
+                  float s = acc[o][t];
+                  s = fmaf(w4[0], xv[t].x, s);
+                  s = fmaf(w4[1], xv[t].y, s);
+                  s = fmaf(w4[2], xv[t].z, s);
+                  s = fmaf(w4[3], xv[t].w, s);
+                  acc[o][t] = s;
+                }
+              }
+            }
+          }
+          if (next_seg < segs) {
+#pragma unroll
+            for (int o = 0; o < Outs; ++o) {
+              cur_raw[o] = nxt_raw[o];
+              cur_sc[o] = nxt_sc[o];
             }
           }
         }
@@ -1814,7 +1892,9 @@ constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
     if (cols == 2) return {2, 2};
     if (cols == 4) return long_k ? VectorOutsForm{2, 2} : VectorOutsForm{4, 1};
   } else if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
-    if (cols == 4 && !long_k) return {4, 1};
+    if ((cols == 2 || cols == 4) && !long_k) {
+      return cols == 2 ? VectorOutsForm{2, 1} : VectorOutsForm{4, 1};
+    }
   } else if constexpr (std::is_same_v<D, Nvfp4GgmlBlocks>) {
     // Q35-C9 (GGUF NVFP4, Qwen3.5-4B's and Qwen3.8 27B's shapes): 4 rows
     // 1.36-1.61x short, 1.47-1.79x long; 2 rows had no 1.05x form.

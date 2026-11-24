@@ -74,10 +74,10 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
   }
   const auto& f = w.desc.format;
   const auto dec = DecoderOf(f);
-  const bool x_bf16 =
-      x.desc.format.encoding == format::Encoding::kBF16 && dec == DecoderId::kAffineSplit;
-  const bool y_bf16 =
-      y.desc.format.encoding == format::Encoding::kBF16 && dec == DecoderId::kAffineSplit;
+  const bool bf16_pipe_dec = dec == DecoderId::kAffineSplit || dec == DecoderId::kNvfp4Split ||
+                             dec == DecoderId::kNvfp4Atoms;
+  const bool x_bf16 = x.desc.format.encoding == format::Encoding::kBF16 && bf16_pipe_dec;
+  const bool y_bf16 = y.desc.format.encoding == format::Encoding::kBF16 && bf16_pipe_dec;
   if (!w.expert_weight || !w.expert_weight->expert_array || !dec || !format::Validate(f) ||
       w.desc.ne(3) != 1 || x.desc.ne(0) != f.shape.ne[0] ||
       (!y_bf16 && y.desc.format.encoding != format::Encoding::kF32) ||

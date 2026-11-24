@@ -475,7 +475,8 @@ ggml_tensor* HcMix(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, g
 // [used, t] (rows may be strided), `gate_scale` and `up_scale` F32
 // [experts]: F32 [n, used, t].
 ggml_tensor* MoeGlu(ggml_context* context, ggml_tensor* gate, ggml_tensor* up, ggml_tensor* ids,
-                    ggml_tensor* gate_scale, ggml_tensor* up_scale, bool relu2 = false);
+                    ggml_tensor* gate_scale, ggml_tensor* up_scale, bool relu2 = false,
+                    ggml_type type = GGML_TYPE_F32);
 // `down` F32 [width, used, t], `ids` as MoeGlu's, `down_scale` F32
 // [experts] (or null: experts without global scales, a GGUF checkpoint's,
 // whose sum is GGML's unfused nodes' without the scale's product),

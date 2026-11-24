@@ -6859,7 +6859,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kMoeGlu: {
       const bool relu2 = n.Params<ir::GluParams>().kind == ir::GluKind::kRelu2;
-      ggml_tensor* t = MoeGlu(c_, src(0), src(1), src(2), src(3), src(4), relu2);
+      const ggml_type out_type = p_.tensor(n.out[0]).format.encoding == format::Encoding::kBF16
+                                     ? GGML_TYPE_BF16
+                                     : GGML_TYPE_F32;
+      ggml_tensor* t = MoeGlu(c_, src(0), src(1), src(2), src(3), src(4), relu2, out_type);
       Node(t, id);
       set(0, t);
       return {};

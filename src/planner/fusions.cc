@@ -4732,6 +4732,84 @@ std::optional<Match> Bf16MoeDownMatch(const MatchContext& c, NodeId anchor) {
   return match;
 }
 
+// bf16_moe_act_out (round 2): a MoE activation (kMoeGlu kRelu2 or Op::kGlu
+// kSwiGlu/kGeGluTanh) whose only reader is a routed down product (Op::kMatMulId)
+// whose incumbent already rounds its F32 input to BF16 RNE (kBf16F32) emits BF16
+// directly into down, halving [F, U, T] DRAM traffic with exact bit-identical
+// MMA inputs.
+std::optional<Match> Bf16MoeActOutMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& act = c.node(anchor);
+  if (c.taken(anchor) || act.nout != 1) return std::nullopt;
+  const bool is_moe_glu = act.key == ir::Fused(FusedKind::kMoeGlu);
+  const bool is_glu = act.key == Prim(Op::kGlu);
+  if (!is_moe_glu && !is_glu) return std::nullopt;
+  const auto gp = act.Params<ir::GluParams>();
+  if (gp.swapped || gp.limit != 0.0F) return std::nullopt;
+  if (is_moe_glu && gp.kind != ir::GluKind::kRelu2) return std::nullopt;
+  if (is_glu && gp.kind != ir::GluKind::kSwiGlu && gp.kind != ir::GluKind::kGeGluTanh) {
+    return std::nullopt;
+  }
+  const TensorId act_t = act.out[0];
+  if (!act_t.valid() || c.tensor(act_t).format.encoding != Encoding::kF32 || c.external(act_t)) {
+    return std::nullopt;
+  }
+  const auto only_down = Only(c, act_t);
+  if (!only_down || !Is(c, *only_down, Op::kMatMulId) || c.taken(*only_down)) {
+    return std::nullopt;
+  }
+  const NodeId down_id = *only_down;
+  const ir::Node& dn = c.node(down_id);
+  if (dn.nsrc != 3 || dn.src[1] != act_t) return std::nullopt;
+  if (c.view().IncumbentArithmetic(c.graph(), dn) != ir::ProductArithmetic::kBf16F32) {
+    return std::nullopt;
+  }
+  ir::TensorDesc act_bf16 = c.tensor(act_t);
+  act_bf16.format.encoding = Encoding::kBF16;
+  act_bf16.nb = ir::NaturalStrides(act_bf16.format);
+  act_bf16.view_of = {};
+  act_bf16.view_offset = 0;
+  std::array<const ir::TensorDesc*, ir::kMaxSources> a_sd{};
+  for (std::size_t i = 0; i < act.nsrc; ++i) {
+    a_sd[i] = act.src[i].valid() ? &c.tensor(act.src[i]) : nullptr;
+  }
+  const std::array<const ir::TensorDesc*, 1> a_o = {&act_bf16};
+  if (!c.view().HasCandidate(act.key, std::span(a_sd).first(act.nsrc), a_o, act.params)) {
+    return std::nullopt;
+  }
+  const std::array<const ir::TensorDesc*, 3> d_sd = {&c.tensor(dn.src[0]), &act_bf16,
+                                                     &c.tensor(dn.src[2])};
+  const std::array<const ir::TensorDesc*, 1> d_o = {&c.tensor(dn.out[0])};
+  if (!Has(c, Prim(Op::kMatMulId), d_sd, d_o, dn.params)) {
+    return std::nullopt;
+  }
+  Building b(c);
+  const std::array<TensorId, 1> outs = {dn.out[0]};
+  if (!b.Add({anchor, down_id}) || !b.Closed(outs)) {
+    return std::nullopt;
+  }
+  auto emit = [anchor, down_id, act_bf16](RewriteContext& r, int id) {
+    const ir::Graph& g = r.original();
+    ir::Builder& bl = r.builder();
+    if (id == 0) {
+      const ir::Node& q = g.node(anchor);
+      ContextOf(r, q);
+      std::array<TensorId, ir::kMaxSources> src{};
+      for (std::size_t i = 0; i < q.nsrc; ++i) {
+        src[i] = q.src[i].valid() ? r.Map(q.src[i]) : TensorId{};
+      }
+      const std::array<ir::TensorDesc, 1> req = {act_bf16};
+      r.local().assign(1, bl.Emit(q.key, q.params, std::span(src).first(q.nsrc), req)[0]);
+      return;
+    }
+    const ir::Node& q = g.node(down_id);
+    ContextOf(r, q);
+    const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.local()[0], r.Map(q.src[2])};
+    const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
+    r.Set(q.out[0], bl.Emit(q.key, q.params, src, req)[0]);
+  };
+  return b.Finish({{anchor, 0}, {down_id, 1}}, std::move(emit));
+}
+
 // vecq_inputs: decode rows' quantized products over one input (dense,
 // routed, their GLU forms) read its Q8_1 blocks, prepared once (llmp.q8_1
 // then llmp.vecq: a GGML-form checkpoint's fast decode).

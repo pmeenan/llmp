@@ -610,8 +610,8 @@ ggml_tensor* HcMix(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, g
 }
 
 ggml_tensor* MoeGlu(ggml_context* context, ggml_tensor* gate, ggml_tensor* up, ggml_tensor* ids,
-                    ggml_tensor* gate_scale, ggml_tensor* up_scale, bool relu2) {
-  return WithInts(Custom(context, GGML_TYPE_F32, {gate->ne[0], gate->ne[1], gate->ne[2], 1},
+                    ggml_tensor* gate_scale, ggml_tensor* up_scale, bool relu2, ggml_type type) {
+  return WithInts(Custom(context, type, {gate->ne[0], gate->ne[1], gate->ne[2], 1},
                          {gate, up, ids, gate_scale, up_scale}, kTagMoeGlu.data()),
                   {relu2 ? 1 : 0});
 }
@@ -2408,12 +2408,15 @@ std::expected<void, KernelFailure> CheckMoeGlu(const ggml_tensor* node) {
   const std::int64_t used = gate->ne[1];
   const std::int64_t t = gate->ne[2];
   const std::int64_t experts = gate_scale->ne[0];
-  if (!IsF32(node) || !IsF32(gate) || !IsF32(up) || gate->ne[3] != 1 || !Shaped(up, n, used, t) ||
-      !Shaped(node, n, used, t) || !ExpertIds(ids, used, t) || !Vector(gate_scale, experts) ||
-      !Vector(up_scale, experts) || std::cmp_greater(experts, kInt32Max)) {
+  const bool relu2 = LlmpOpInt(node, 0) == 1;
+  const bool bf16_out = relu2 && node->type == GGML_TYPE_BF16;
+  if ((!bf16_out && !IsF32(node)) || !IsF32(gate) || !IsF32(up) || gate->ne[3] != 1 ||
+      !Shaped(up, n, used, t) || !Shaped(node, n, used, t) || !ExpertIds(ids, used, t) ||
+      !Vector(gate_scale, experts) || !Vector(up_scale, experts) ||
+      std::cmp_greater(experts, kInt32Max)) {
     return Rejected("F32 products [n, used, t], I32 ids [used, t] and F32 scales [experts]");
   }
-  if (n % 4 != 0 || !Aligned(node, 16) || !Aligned(gate, 16) || !Aligned(up, 16) ||
+  if (n % 4 != 0 || !Aligned(node, bf16_out ? 8 : 16) || !Aligned(gate, 16) || !Aligned(up, 16) ||
       !Aligned(gate_scale, sizeof(float)) || !Aligned(up_scale, sizeof(float)) ||
       std::cmp_greater(ggml_nelements(node) / 4, kInt32Max)) {
     return Rejected("rows of whole float4s, 16-byte aligned, within the kernel's grid");

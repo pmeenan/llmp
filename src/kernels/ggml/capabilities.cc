@@ -4533,11 +4533,12 @@ bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   const auto* up_scale = Operand(q, 4);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!gate || !up || !ids || !gate_scale || !up_scale || !out) return false;
+  const bool bf16_out = p->kind == ir::GluKind::kRelu2 && out->encoding == Encoding::kBF16;
   if (gate->encoding != Encoding::kF32 || gate->layout != Layout::kDense ||
       up->encoding != Encoding::kF32 || up->layout != Layout::kDense ||
       gate_scale->encoding != Encoding::kF32 || gate_scale->layout != Layout::kDense ||
       up_scale->encoding != Encoding::kF32 || up_scale->layout != Layout::kDense ||
-      out->encoding != Encoding::kF32 || out->layout != Layout::kDense)
+      (!bf16_out && out->encoding != Encoding::kF32) || out->layout != Layout::kDense)
     return false;
   const std::uint64_t n = gate->ne[0];
   const std::uint64_t used = gate->ne[1];
@@ -4555,10 +4556,11 @@ bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
       up_scale->ne != gate_scale->ne)
     return false;
   if (!NativePacked(*gate, 4) || !NativePacked(*up, 4) || !NativePacked(*gate_scale, 4) ||
-      !NativePacked(*up_scale, 4) || !NativePacked(*out, 4))
+      !NativePacked(*up_scale, 4) || !NativePacked(*out, bf16_out ? 2 : 4))
     return false;
-  if (!KnownAligned(*gate, 16) || !KnownAligned(*up, 16) || !KnownAligned(*out, 16) ||
-      !KnownAligned(*gate_scale, 4) || !KnownAligned(*up_scale, 4))
+  if (!KnownAligned(*gate, 16) || !KnownAligned(*up, 16) ||
+      !KnownAligned(*out, bf16_out ? 8 : 16) || !KnownAligned(*gate_scale, 4) ||
+      !KnownAligned(*up_scale, 4))
     return false;
   if (!ExpertIdsReadable(*ids, used, t)) return false;
   return true;
