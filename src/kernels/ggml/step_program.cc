@@ -129,8 +129,11 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
         lane_scratch_(lane_scratch),
         owner_(std::move(owner)) {
     for (const PlanStep& step : lowered_.plan.steps) {
-      if (const auto at = registry_.Find(step.implementation); at && registry_.at(*at).capability)
-        capturable_ = capturable_ && registry_.at(*at).capability->capturable;
+      if (const auto at = registry_.Find(step.implementation)) {
+        if (const auto& capability = registry_.at(*at).capability) {
+          capturable_ = capturable_ && capability->capturable;
+        }
+      }
       nodes_ += step.nodes.size();
       const auto selected =
           step.nodes.size() == 1
@@ -165,13 +168,13 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     }
     if (!lowered_.routing.empty()) {
       selected_host_ +=
-          lowered_.routing.capacity() * sizeof(LoweredRouting) +
-          2 * (lowered_.routing.size() + 1) * sizeof(std::unique_ptr<RoutedRecording>);
+          (lowered_.routing.capacity() * sizeof(LoweredRouting)) +
+          (2 * (lowered_.routing.size() + 1) * sizeof(std::unique_ptr<RoutedRecording>));
       for (const auto& r : lowered_.routing) {
-        selected_host_ += r.members.capacity() * sizeof(std::size_t) +
-                          r.layout.readback.capacity() * sizeof(RoutedCopy) +
-                          r.uploads.capacity() * sizeof(RoutedCopy) +
-                          r.descriptors.capacity() * sizeof(decltype(r.descriptors)::value_type);
+        selected_host_ += (r.members.capacity() * sizeof(std::size_t)) +
+                          (r.layout.readback.capacity() * sizeof(RoutedCopy)) +
+                          (r.uploads.capacity() * sizeof(RoutedCopy)) +
+                          (r.descriptors.capacity() * sizeof(decltype(r.descriptors)::value_type));
         // Preparation, complete route readback, all worklist/descriptor uploads,
         // and two opaque segment owners are accounted in the graph plan charge.
         launches_ += 3 + r.uploads.size();
@@ -195,7 +198,8 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   std::uint64_t private_pool_bytes() const override { return private_pool_; }
   std::uint64_t lane_scratch_bytes() const override { return lane_scratch_; }
   std::uint64_t host_bytes() const override {
-    return lowered_.arena->bytes() + (nodes_ * kPlanNodeHostBytes) + selected_host_;
+    const std::uint64_t arena_bytes = lowered_.arena ? lowered_.arena->bytes() : 0;
+    return arena_bytes + (nodes_ * kPlanNodeHostBytes) + selected_host_;
   }
   std::uint64_t launches() const override { return launches_; }
   kernels::PlanCoverage plan_coverage() const override {
@@ -342,7 +346,10 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   const RoutedProgram* routed() const override {
     return !lowered_.routing.empty() ? this : nullptr;
   }
-  std::span<const RoutedWeight> weights() const override { return *lowered_.weight_reads; }
+  std::span<const RoutedWeight> weights() const override {
+    if (!lowered_.weight_reads) return {};
+    return *lowered_.weight_reads;
+  }
   std::size_t groups() const override { return lowered_.routing.size(); }
   const RoutedLayout& layout(std::size_t group = 0) const override {
     return lowered_.routing.at(group).layout;
@@ -399,6 +406,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       if (pinned_.size() != previous.layout.host_bytes)
         return std::unexpected(StepFailure{.detail = "continuation lost its prepared staging"});
       for (const auto& copy : previous.uploads) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): device address from RoutedCopy
         auto copied = providers::CopyAsync(stream, reinterpret_cast<void*>(copy.device),
                                            pinned_.data() + copy.host_offset, copy.bytes,
                                            providers::CopyKind::kHostToDevice);
@@ -406,6 +414,10 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
           return std::unexpected(
               StepFailure{.error = StepError::kUnknown, .detail = copied.text()});
       }
+    }
+    if (!bound_) {
+      return std::unexpected(
+          StepFailure{.detail = "routed program has no current healthy binding"});
     }
     const auto begin = segment == 0 ? 0 : lowered_.routing[segment - 1].cut;
     const auto end =
@@ -435,7 +447,8 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       return std::unexpected(
           StepFailure{.detail = "routed preparation lost its completed epoch or staging"});
     const auto& r = layout(group);
-    const auto E = r.shape.experts, P = r.shape.used * r.shape.tokens;
+    const auto E = r.shape.experts;
+    const auto P = r.shape.used * r.shape.tokens;
     const auto ints = [&](std::uint64_t offset, std::uint64_t count) {
       return std::span(reinterpret_cast<std::int32_t*>(pinned.data() + offset), count);
     };
@@ -527,7 +540,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
  private:
   RoutedProgress progress_;
   bool recording_ = false;
-  std::span<std::byte> pinned_{};
+  std::span<std::byte> pinned_;
   const GgmlStepLaunch* const* launch_;
   const std::uint64_t* generation_;
   std::uint64_t bound_generation_ = 0;
@@ -630,6 +643,10 @@ struct GgmlBackend::Declaration final : kernels::BackendOwner {
         workspace(workspace_bytes),
         charge(std::move(reserve)),
         release(std::move(refund)) {}
+  Declaration(const Declaration&) = delete;
+  Declaration& operator=(const Declaration&) = delete;
+  Declaration(Declaration&&) = delete;
+  Declaration& operator=(Declaration&&) = delete;
   ~Declaration() override = default;
   const kernels::StepBackend& backend() const override { return table; }
   bool Charge(std::uint64_t n) const override { return charge(n); }
@@ -643,6 +660,17 @@ struct GgmlBackend::Declaration final : kernels::BackendOwner {
       return std::unexpected("the declared backend is not prepared or has faulted");
     return *sealed;
   }
+  GgmlBackend& source;
+  planner::OwnedDeviceFacts facts;
+  kernels::StepBackend table{};
+  std::uint64_t workspace;
+  std::function<bool(std::uint64_t)> charge;
+  std::function<void(std::uint64_t)> release;
+  std::optional<execution::BackendDeclaration> sealed;
+  std::optional<base::Sha256Digest> selected;
+  std::uint64_t selected_persistent = 0;
+
+ protected:
   std::expected<std::uint64_t, kernels::ResourceFailure> ResourceBytes(
       kernels::ResourceWorkspace region) const override {
     auto host = LaunchContext::PrivateHostBytes({region.base, base::Bytes(region.bytes)});
@@ -653,7 +681,7 @@ struct GgmlBackend::Declaration final : kernels::BackendOwner {
     std::uint64_t bytes = 0;
     if (__builtin_add_overflow(*host,
                                std::uint64_t{sizeof(GgmlResources) + sizeof(GgmlStepLaunch) +
-                                             2 * kAllocationMetadataBytes},
+                                             (2 * kAllocationMetadataBytes)},
                                &bytes))
       return std::unexpected(kernels::ResourceFailure{kernels::ResourceError::kBounds,
                                                       "private backend metadata size overflows"});
@@ -675,22 +703,13 @@ struct GgmlBackend::Declaration final : kernels::BackendOwner {
     return new GgmlResources(std::move(origin), source, std::move(*context),
                              source.launch_->selected());
   }
-  GgmlBackend& source;
-  planner::OwnedDeviceFacts facts;
-  kernels::StepBackend table{};
-  std::uint64_t workspace;
-  std::function<bool(std::uint64_t)> charge;
-  std::function<void(std::uint64_t)> release;
-  std::optional<execution::BackendDeclaration> sealed{};
-  std::optional<base::Sha256Digest> selected{};
-  std::uint64_t selected_persistent = 0;
 };
 
 std::expected<void, std::string> GgmlBackend::FundConstruction(
     std::function<bool(std::uint64_t)> charge, std::function<void(std::uint64_t)> release) {
   if (construction_funder_ || construction_started_ || launch_ || !charge || !release)
     return std::unexpected("the backend needs one complete construction funder before use");
-  constexpr std::uint64_t bytes = sizeof(ConstructionFunder) + 2 * 64;
+  constexpr std::uint64_t bytes = sizeof(ConstructionFunder) + (std::uint64_t{2} * 64);
   if (!charge(bytes)) return std::unexpected("backend construction funder metadata was not funded");
   construction_funder_ = std::shared_ptr<const ConstructionFunder>(
       new ConstructionFunder{std::move(charge), std::move(release)}, [](ConstructionFunder* owner) {
@@ -704,10 +723,10 @@ std::expected<void, std::string> GgmlBackend::FundConstruction(
   return {};
 }
 
-std::expected<void, std::string> GgmlBackend::Declare(std::span<const execution::TunedShape> tuning,
-                                                      std::uint64_t workspace,
-                                                      std::function<bool(std::uint64_t)> charge,
-                                                      std::function<void(std::uint64_t)> release) {
+std::expected<void, std::string> GgmlBackend::Declare(
+    std::span<const execution::TunedShape> tuning, std::uint64_t workspace,
+    const std::function<bool(std::uint64_t)>& charge,
+    const std::function<void(std::uint64_t)>& release) {
   if (declaration_ || launch_ || cublas_ ||
       (options_.selected && !options_.selected->ExecutionIdentity()) || !charge || !release ||
       workspace == 0 || workspace % 256 != 0)
@@ -733,6 +752,11 @@ std::expected<void, std::string> GgmlBackend::Declare(std::span<const execution:
   struct Charge {
     const std::function<void(std::uint64_t)>& refund;
     std::uint64_t bytes;
+    Charge(const std::function<void(std::uint64_t)>& r, std::uint64_t b) : refund(r), bytes(b) {}
+    Charge(const Charge&) = delete;
+    Charge& operator=(const Charge&) = delete;
+    Charge(Charge&&) = delete;
+    Charge& operator=(Charge&&) = delete;
     ~Charge() {
       if (bytes != 0) refund(bytes);
     }
@@ -781,7 +805,9 @@ std::expected<void, std::string> GgmlBackend::PrepareDeclaration() {
     return std::unexpected("the declared cuBLAS workspace/device/stream differs");
   auto actual = cublas_->ConfigurationIdentity();
   if (!actual) return std::unexpected(actual.error().detail);
-  base::Sha256 recipe, build, selection;
+  base::Sha256 recipe;
+  base::Sha256 build;
+  base::Sha256 selection;
   recipe.Update("llmp-ggml-declared-recipe-v1");
   build.Update("llmp-ggml-qualified-build-v1");
   selection.Update("llmp-ggml-declared-selection-v2");
@@ -844,7 +870,11 @@ std::expected<void, std::string> GgmlBackend::PrepareDeclaration() {
 GgmlBackend::GgmlBackend(int device, providers::DeviceExecution& execution,
                          providers::StreamId stream, CublasHandle* cublas,
                          GgmlBackendOptions options)
-    : device_(device), execution_(execution), stream_(stream), cublas_(cublas), options_(options) {}
+    : device_(device),
+      execution_(execution),
+      stream_(stream),
+      cublas_(cublas),
+      options_(std::move(options)) {}
 
 GgmlBackend::~GgmlBackend() = default;
 
@@ -1042,7 +1072,9 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::L
   if (options_.lanes.count == 0) lowered->plan.regions.clear();
   auto scratch = PlanScratch(*measuring_, lowered->plan);
   if (!scratch) return std::unexpected(scratch.error().detail);
-  std::uint64_t pool = *scratch, private_pool = *scratch, lane_scratch = 0;
+  std::uint64_t pool = *scratch;
+  std::uint64_t private_pool = *scratch;
+  std::uint64_t lane_scratch = 0;
   if (!lowered->plan.regions.empty()) {
     auto lane = PlanLaneScratch(*measuring_, lowered->plan);
     if (!lane) return std::unexpected(lane.error().detail);
@@ -1104,8 +1136,7 @@ class GgmlDeviceBackend final : public DeviceBackend {
                                            std::function<void(std::uint64_t)> release,
                                            DeclaredDefaults defaults) override {
     if (defaults.image_attention_head_dim == 0)
-      return backend_->Declare(tuning, library_workspace_bytes_, std::move(charge),
-                               std::move(release));
+      return backend_->Declare(tuning, library_workspace_bytes_, charge, release);
     // The image attention's F32 tensor-core kernel, at every row count.
     std::vector<execution::TunedShape> declared(tuning.begin(), tuning.end());
     declared.push_back({.implementation = kAttentionF32,
@@ -1114,8 +1145,7 @@ class GgmlDeviceBackend final : public DeviceBackend {
                         .n = defaults.image_attention_head_dim,
                         .output_encoding = format::Encoding::kF32,
                         .all_rows = true});
-    return backend_->Declare(declared, library_workspace_bytes_, std::move(charge),
-                             std::move(release));
+    return backend_->Declare(declared, library_workspace_bytes_, charge, release);
   }
 
   std::expected<void, std::string> BindWorkspaces(std::span<const std::uint64_t> bases) override {

@@ -86,7 +86,7 @@ struct GgmlBackendOptions {
   // The caller's own build-time native operation source, owned for the whole
   // backend lifetime together with the registered kernel set's
   // (kernels::ComposeSelectedSources), which Create composes after it.
-  std::shared_ptr<const SelectedSource> selected{};
+  std::shared_ptr<const SelectedSource> selected;
   // Current executor supports either the ordinary stream or all four lanes.
   kernels::LaneConfiguration lanes{};
 };
@@ -123,9 +123,9 @@ class GgmlBackend {
   // ordinary Create beyond the source's exact existing pins. Call before
   // plans/launches or lending the setup handle.
   std::expected<void, std::string> Declare(std::span<const execution::TunedShape> tuning,
-                                           std::uint64_t cublas_workspace_bytes,
-                                           std::function<bool(std::uint64_t)> charge,
-                                           std::function<void(std::uint64_t)> release);
+                                           std::uint64_t workspace,
+                                           const std::function<bool(std::uint64_t)>& charge,
+                                           const std::function<void(std::uint64_t)>& release);
 
   const execution::Registry& registry() const { return *registry_; }
   const planner::DeviceFacts& device() const { return facts_; }
@@ -170,10 +170,10 @@ class GgmlBackend {
   std::expected<std::unique_ptr<kernels::StepProgram>, std::string> LowerFor(
       const kernels::LowerInput& input, const GgmlStepLaunch* const* launch,
       const std::uint64_t* generation, bool private_resources = false) const;
-  std::shared_ptr<const ConstructionFunder> construction_funder_{};
+  std::shared_ptr<const ConstructionFunder> construction_funder_;
   bool construction_started_ = false;
   struct Declaration;
-  std::shared_ptr<Declaration> declaration_{};
+  std::shared_ptr<Declaration> declaration_;
   kernels::StepBackend PlainBackend();
   std::expected<void, std::string> PrepareDeclaration();
 

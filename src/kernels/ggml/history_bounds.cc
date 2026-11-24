@@ -16,7 +16,6 @@
 namespace llmp::kernels::ggml {
 namespace {
 using format::Encoding;
-using ir::NodeId;
 using ir::Op;
 using ir::TensorId;
 constexpr auto kHistory = ir::Fused(ir::FusedKind::kGdnHistory);
@@ -83,18 +82,18 @@ struct HistoryProof {
     }
     return false;
   }
-  const ir::Node* At(const ir::Graph& graph, TensorId t, Op op) const {
+  static const ir::Node* At(const ir::Graph& graph, TensorId t, Op op) {
     if (!t.valid()) return nullptr;
     const auto& n = graph.node(graph.producer(t));
     return n.key == ir::Primitive(op) && n.nout == 1 ? &n : nullptr;
   }
-  bool Packed(const ir::Graph& graph, TensorId t) const {
+  static bool Packed(const ir::Graph& graph, TensorId t) {
     const auto& d = graph.tensor(t);
     const auto bytes = ir::StorageBytes(d);
     return d.format.layout == format::Layout::kDense && d.nb == ir::NaturalStrides(d.format) &&
            bytes && *bytes > 0 && *bytes <= INT64_MAX;
   }
-  bool Sources(const ir::Graph& graph, TensorId t, std::vector<std::uint8_t>& allowed) {
+  static bool Sources(const ir::Graph& graph, TensorId t, std::vector<std::uint8_t>& allowed) {
     const auto first = t;
     for (std::size_t depth = 0; depth < graph.nodes().size() && t.valid(); ++depth) {
       const auto id = graph.producer(t);
@@ -196,8 +195,8 @@ struct HistoryProof {
     }
     return false;
   }
-  std::expected<void, KernelFailure> Check(const ir::Graph& graph,
-                                           const std::vector<std::uint8_t>& allowed) const {
+  static std::expected<void, KernelFailure> Check(const ir::Graph& graph,
+                                                  const std::vector<std::uint8_t>& allowed) {
     constexpr auto limit = static_cast<std::uint64_t>(INT32_MAX);
     const auto narrow = [&](TensorId t) {
       const auto& d = graph.tensor(t);
@@ -254,12 +253,12 @@ std::expected<void, KernelFailure> CheckSelectedIrIndexBounds(const LowerInput& 
     const auto id = selected.nodes[0];
     const auto& h = proof.p.node(id);
     if (h.key != kHistory || !proof.Geometry(h) || (!proof.Direct(h) && !proof.Commit(h)) ||
-        !proof.Sources(proof.p, h.src[0], proof.materialized) ||
-        (h.src[1].valid() && !proof.Sources(proof.p, h.src[1], proof.materialized)))
+        !HistoryProof::Sources(proof.p, h.src[0], proof.materialized) ||
+        (h.src[1].valid() && !HistoryProof::Sources(proof.p, h.src[1], proof.materialized)))
       return detail::Rejected("wide history lacks an authenticated original/materialized closure");
     proof.materialized[id.v] = 1;
   }
-  if (auto checked = proof.Check(proof.g, proof.original); !checked) return checked;
-  return proof.Check(proof.p, proof.materialized);
+  if (auto checked = HistoryProof::Check(proof.g, proof.original); !checked) return checked;
+  return HistoryProof::Check(proof.p, proof.materialized);
 }
 }  // namespace llmp::kernels::ggml

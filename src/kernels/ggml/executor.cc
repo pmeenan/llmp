@@ -15,6 +15,7 @@
 #include <format>
 #include <mutex>
 #include <optional>
+#include <print>
 #include <span>
 #include <string>
 #include <string_view>
@@ -126,7 +127,7 @@ Planned First(const LaunchContext& launch, const PlanStep& step) {
   return kPlan(launch, step.nodes.front());
 }
 template <auto kPlan>
-Planned FirstNoLaunch(const LaunchContext&, const PlanStep& step) {
+Planned FirstNoLaunch(const LaunchContext& /*launch*/, const PlanStep& step) {
   return kPlan(step.nodes.front());
 }
 // An attention planner's scratch.
@@ -168,15 +169,18 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
        auto c2 = PlanMulMatCublas(launch, step.nodes[3]);
        if (!c2) return std::unexpected(c2.error());
        const std::uint64_t x_b =
-           ((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0]->src[1])) * 2ULL + 255ULL) /
+           (((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0]->src[1])) * 2ULL) +
+             255ULL) /
             256ULL) *
            256ULL;
        const std::uint64_t b1_b =
-           ((static_cast<std::uint64_t>(ggml_nelements(step.nodes[1]->src[1])) * 2ULL + 255ULL) /
+           (((static_cast<std::uint64_t>(ggml_nelements(step.nodes[1]->src[1])) * 2ULL) +
+             255ULL) /
             256ULL) *
            256ULL;
        const std::uint64_t h_b =
-           ((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0])) * 2ULL + 255ULL) / 256ULL) *
+           (((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0])) * 2ULL) + 255ULL) /
+            256ULL) *
            256ULL;
        return std::max<std::uint64_t>(x_b + b1_b + h_b, std::max(c1->scratch, c2->scratch));
      }},
@@ -287,7 +291,7 @@ ScratchPlanner ScratchPlannerOf(std::string_view implementation) {
     std::ranges::sort(out, {}, &ScratchEntry::implementation);
     return out;
   }();
-  const auto at =
+  const auto* const at =
       std::ranges::lower_bound(sorted, implementation, {}, &ScratchEntry::implementation);
   return at != sorted.end() && at->implementation == implementation ? at->plan : nullptr;
 }
@@ -335,7 +339,7 @@ bool StepScopedEnabled() {
       enabled = false;
     } else if (value != "on") {
       // A mistyped A/B arm must not silently run the default.
-      std::fprintf(stderr, "LLMP_DIAGNOSTIC_STEP_SCOPED='%s' is off or on\n", text);
+      std::println(stderr, "LLMP_DIAGNOSTIC_STEP_SCOPED='{}' is off or on", text);
       std::abort();
     }
   });

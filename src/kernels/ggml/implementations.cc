@@ -86,7 +86,7 @@ constexpr std::string_view kLibraryAsserts = "no libstdc++ assertions";
 #endif
 
 #define LLMP_GGML_NORM_RECIPE(NAME, VARIANT, CHECK, RUN) \
-  {.name = NAME, .variant = VARIANT, .check = CHECK, .run = RUN},
+  {.name = (NAME), .variant = (VARIANT), .check = (CHECK), .run = (RUN)},
 #define LLMP_GGML_RECIPE(NAME, KEY, VARIANT, ARITY, CHECK, RUN)
 constexpr std::array<RmsNormMulKernel::Entry, 2> kRmsNormMul = {{
 #include "kernels/ggml/recipe_entries.inc"
@@ -114,10 +114,15 @@ std::unexpected<KernelFailure> InvalidGemmaChain() {
 
 #define LLMP_GGML_NORM_RECIPE(NAME, VARIANT, CHECK, RUN)
 #define LLMP_GGML_RECIPE(NAME, KEY, VARIANT, ARITY, CHECK, RUN) \
-  {.name = NAME, .operation = KEY, .variant = VARIANT, .arity = ARITY, .check = CHECK, .run = RUN},
-constexpr Kernel::Entry kKernels[] = {
+  {.name = (NAME),                                              \
+   .operation = (KEY),                                          \
+   .variant = (VARIANT),                                        \
+   .arity = (ARITY),                                            \
+   .check = (CHECK),                                            \
+   .run = (RUN)},
+constexpr std::array kKernels = std::to_array<Kernel::Entry>({
 #include "kernels/ggml/recipe_entries.inc"
-};
+});
 #undef LLMP_GGML_RECIPE
 #undef LLMP_GGML_NORM_RECIPE
 

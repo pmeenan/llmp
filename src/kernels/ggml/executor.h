@@ -91,6 +91,11 @@ std::uint64_t StepScopedBase(std::uint64_t scratch);
 // an unknown result. Install/remove only between completed jobs.
 class FirstAttentionObserver {
  public:
+  FirstAttentionObserver() = default;
+  FirstAttentionObserver(const FirstAttentionObserver&) = delete;
+  FirstAttentionObserver& operator=(const FirstAttentionObserver&) = delete;
+  FirstAttentionObserver(FirstAttentionObserver&&) = delete;
+  FirstAttentionObserver& operator=(FirstAttentionObserver&&) = delete;
   virtual ~FirstAttentionObserver() = default;
   virtual bool active() const = 0;
   virtual std::expected<void, KernelFailure> Observe(LaunchContext& launch,
@@ -138,12 +143,12 @@ class BoundGraph {
 
  private:
   friend class GgmlStepProgram;
-  static std::expected<BoundGraph, KernelFailure> BindImpl(const execution::Registry&,
-                                                           const GraphPlan&,
-                                                           std::span<const SelectedNode>,
-                                                           SelectedLaunch*, SelectedWorkspace,
-                                                           bool);
-  std::expected<void, KernelFailure> RunRange(LaunchContext&, std::size_t first,
+  static std::expected<BoundGraph, KernelFailure> BindImpl(const execution::Registry& registry,
+                                                           const GraphPlan& plan,
+                                                           std::span<const SelectedNode> selected,
+                                                           SelectedLaunch* native,
+                                                           SelectedWorkspace scratch, bool routed);
+  std::expected<void, KernelFailure> RunRange(LaunchContext& launch, std::size_t first,
                                               std::size_t end) const;
   bool routed_ = false;
   struct Step {

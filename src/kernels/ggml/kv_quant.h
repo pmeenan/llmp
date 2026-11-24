@@ -105,9 +105,10 @@ inline constexpr std::uint32_t kQuantStoreThreads = 256;
 // every geometry/format/launch choice that affects the kernel's reads,
 // writes, and dispatch.
 struct QuantStoreMemberRecipe {
-  std::uint64_t values_stride[3]{};
-  std::uint64_t ids_stride[3]{};
-  std::uint64_t destination_stride[3]{};
+  std::uint64_t values_stride[3]{};  // NOLINT(modernize-avoid-c-arrays): CUDA device-read recipe
+  std::uint64_t ids_stride[3]{};     // NOLINT(modernize-avoid-c-arrays): CUDA device-read recipe
+  std::uint64_t
+      destination_stride[3]{};  // NOLINT(modernize-avoid-c-arrays): CUDA device-read recipe
   std::uint32_t blocks_per_row = 0;
   std::uint32_t rows = 0;
   std::uint32_t planes = 0;
@@ -119,6 +120,7 @@ struct QuantStoreMemberRecipe {
 };
 
 struct QuantStoreLaunchRecipe {
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): CUDA device-read recipe
   QuantStoreMemberRecipe members[kSetRowsQuantGroupMax]{};
   std::uint32_t member_count = 0;
   std::uint32_t grid_x = 0;
@@ -146,6 +148,7 @@ struct RopeQuantStoreLaunchRecipe {
   float ext_factor = 0;
   float attn_factor = 0;
   float theta_scale = 0;
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): passed to ggml_rope_yarn_corr_dims
   float correction_dims[2]{};
   ggml_type type = GGML_TYPE_COUNT;
   bool has_frequency_factors = false;

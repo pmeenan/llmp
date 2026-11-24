@@ -287,7 +287,7 @@ std::expected<QuantStoreLaunchRecipe, KernelFailure> DescribeSetRowsQuantLaunch(
   }
 
   const auto u32 = [](std::int64_t value) -> std::optional<std::uint32_t> {
-    if (value <= 0 || static_cast<std::uint64_t>(value) > UINT32_MAX) return {};
+    if (value <= 0 || std::cmp_greater(value, UINT32_MAX)) return {};
     return static_cast<std::uint32_t>(value);
   };
   QuantStoreLaunchRecipe recipe{};
