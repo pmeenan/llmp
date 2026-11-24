@@ -220,6 +220,84 @@ class ModeAndConfigTests(unittest.TestCase):
         self.assertEqual(fa.resolve_mode("dual", 80.0, 45.0), "dual")
         self.assertEqual(fa.resolve_mode("swap", 4.0, 45.0), "swap")
 
+    def test_resolve_split_phases(self) -> None:
+        self.assertTrue(fa.resolve_split_phases("auto", "llama", "dual"))
+        self.assertFalse(fa.resolve_split_phases("auto", "llmp", "dual"))
+        self.assertTrue(fa.resolve_split_phases("always", "llmp", "dual"))
+        self.assertFalse(fa.resolve_split_phases("never", "llama", "dual"))
+        self.assertFalse(fa.resolve_split_phases("auto", "llama", "swap"))
+        self.assertFalse(fa.resolve_split_phases("always", "llama", "swap"))
+
+    def test_build_servers_from_args_split_phases_llama_vs_vllm(self) -> None:
+        parser = fa.build_parser()
+        base_argv = [
+            "--model",
+            "gemma-4",
+            "--ids",
+            "/tmp/ids.i32",
+            "--out",
+            "/tmp/out",
+            "--runtime",
+            "/tmp/llmp-runtime",
+            "--store",
+            "/tmp/store",
+            "--artifact",
+            "art-1",
+            "--checkpoint",
+            "/tmp/model.gguf",
+            "--slots",
+            "4",
+            "--context",
+            "16384",
+        ]
+
+        # llama in dual mode (auto -> split_phases=True):
+        # Phase 1: slots=1, context=16384; Phase 2: slots=4, llmp ctx=4096, llama -c 6144
+        llama_args = parser.parse_args(base_argv + ["--ref-engine", "llama"])
+        llmp_s, ref_s, llmp_b, ref_b = fa.build_servers_from_args(
+            llama_args, resolved_mode="dual", split_phases=True
+        )
+        self.assertIsInstance(llmp_s, fa.LlmpRuntimeServer)
+        self.assertIsInstance(ref_s, fa.DockerLlamaServer)
+        self.assertIsInstance(llmp_b, fa.LlmpRuntimeServer)
+        self.assertIsInstance(ref_b, fa.DockerLlamaServer)
+        assert isinstance(llmp_s, fa.LlmpRuntimeServer)
+        assert isinstance(ref_s, fa.DockerLlamaServer)
+        assert isinstance(llmp_b, fa.LlmpRuntimeServer)
+        assert isinstance(ref_b, fa.DockerLlamaServer)
+        self.assertEqual((llmp_s.slots, llmp_s.context), (1, 16384))
+        self.assertEqual((ref_s.slots, ref_s.context), (1, 16384))
+        self.assertEqual((llmp_b.slots, llmp_b.context), (4, 4096))
+        self.assertEqual((ref_b.slots, ref_b.context), (4, 6144))
+
+        # max-context caps Phase 1 speed context cleanly.
+        capped_args = parser.parse_args(
+            base_argv + ["--ref-engine", "llama", "--max-context", "8192"]
+        )
+        llmp_s2, ref_s2, llmp_b2, ref_b2 = fa.build_servers_from_args(
+            capped_args, resolved_mode="dual", split_phases=True
+        )
+        assert isinstance(llmp_s2, fa.LlmpRuntimeServer)
+        assert isinstance(ref_s2, fa.DockerLlamaServer)
+        assert isinstance(llmp_b2, fa.LlmpRuntimeServer)
+        assert isinstance(ref_b2, fa.DockerLlamaServer)
+        self.assertEqual((llmp_s2.slots, llmp_s2.context), (1, 8192))
+        self.assertEqual((ref_s2.slots, ref_s2.context), (1, 8192))
+        self.assertEqual((llmp_b2.slots, llmp_b2.context), (4, 4096))
+        self.assertEqual((ref_b2.slots, ref_b2.context), (4, 6144))
+
+        # vllm in dual mode (auto -> split_phases=False): single server pair, slots=4.
+        vllm_args = parser.parse_args(base_argv + ["--ref-engine", "vllm"])
+        llmp_v, ref_v, llmp_vb, ref_vb = fa.build_servers_from_args(
+            vllm_args, resolved_mode="dual", split_phases=False
+        )
+        assert isinstance(llmp_v, fa.LlmpRuntimeServer)
+        assert isinstance(ref_v, fa.DockerVllmServer)
+        self.assertIsNone(llmp_vb)
+        self.assertIsNone(ref_vb)
+        self.assertEqual((llmp_v.slots, llmp_v.context), (4, 16384))
+        self.assertEqual((ref_v.slots, ref_v.context), (4, 16384))
+
     def test_effective_depths_auto_cap(self) -> None:
         self.assertEqual(
             fa.effective_depths([8192], max_context=8192, gen=128, gen_long=512),
@@ -271,7 +349,8 @@ class FastAbbaExecutionTests(unittest.TestCase):
         tracker = _OverlapTracker()
         # llmp is clearly faster than ref on both prefill and decode, with
         # decode spans large enough (>= 10ms) that OS sleep jitter stays small.
-        llmp = _MockEngineServer(
+        # Phase 1 (speed, slots=1) and Phase 2 (batch, slots=4) use distinct servers.
+        llmp_speed = _MockEngineServer(
             engine_key="llmp",
             api="llmp",
             model="test-model",
@@ -279,7 +358,23 @@ class FastAbbaExecutionTests(unittest.TestCase):
             prefill_s=0.006,
             tok_s=300.0,
         )
-        ref = _MockEngineServer(
+        ref_speed = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.024,
+            tok_s=80.0,
+        )
+        llmp_batch = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.006,
+            tok_s=300.0,
+        )
+        ref_batch = _MockEngineServer(
             engine_key="ref",
             api="llama",
             model="test-model",
@@ -299,68 +394,97 @@ class FastAbbaExecutionTests(unittest.TestCase):
             summary = fa.run_abba(
                 cfg=cfg,
                 ids=_make_ids(),
-                llmp_server=llmp,
-                ref_server=ref,
+                llmp_server=llmp_speed,
+                ref_server=ref_speed,
+                llmp_batch_server=llmp_batch,
+                ref_batch_server=ref_batch,
                 out_dir=out_dir,
                 model_size_gib=20.0,  # <= 45 GiB -> auto selects dual
                 drop_caches_fn=drop_caches,
             )
 
             self.assertEqual(summary["mode"], "dual")
+            self.assertTrue(summary["split_phases"])
             self.assertEqual(summary["blocks_completed"], 3)
+            self.assertEqual(summary["phase_blocks"], {"speed": 3, "batch": 3})
             self.assertFalse(summary["early_stopped"])
             self.assertTrue(summary["greedy_ok"])
             self.assertEqual(summary["cache_n_violations"], 0)
             self.assertEqual(summary["verdict"], "QUALIFIED")
             self.assertEqual(summary["gate_verdict"], "QUALIFIED")
 
-            # Only 1 startup and 1 stop per engine; both resident concurrently.
-            self.assertEqual(llmp.start_count, 1)
-            self.assertEqual(ref.start_count, 1)
-            self.assertEqual(llmp.stop_count, 1)
-            self.assertEqual(ref.stop_count, 1)
+            # 4 loads total (Phase 1 speed pair + Phase 2 batch pair), each started/stopped once.
+            self.assertEqual(llmp_speed.start_count, 1)
+            self.assertEqual(ref_speed.start_count, 1)
+            self.assertEqual(llmp_speed.stop_count, 1)
+            self.assertEqual(ref_speed.stop_count, 1)
+            self.assertEqual(llmp_batch.start_count, 1)
+            self.assertEqual(ref_batch.start_count, 1)
+            self.assertEqual(llmp_batch.stop_count, 1)
+            self.assertEqual(ref_batch.stop_count, 1)
+            # Phase 1 stopped before Phase 2 started: never more than 2 servers resident.
             self.assertEqual(tracker.max_simultaneous_servers, 2)
             # Zero cache drops in dual mode.
             self.assertEqual(drops, 0)
             # Strict sequential request execution across engines (zero overlap).
             self.assertEqual(tracker.cross_engine_overlaps, 0)
-            # Exact ABBA arm ordering across 3 blocks (12 arms).
-            arm_engines = [a["engine"] for a in summary["arms"]]
-            self.assertEqual(arm_engines, ["llmp", "ref", "ref", "llmp"] * 3)
-            # Every llama-server request explicitly passed cache_prompt=False.
-            self.assertTrue(ref.requests_seen)
-            self.assertTrue(all(r.get("cache_prompt") is False for r in ref.requests_seen))
-            # Every llmp-runtime request carried a fresh unique X-Request-Id.
-            self.assertEqual(len(llmp.request_ids), len(set(llmp.request_ids)))
-            self.assertEqual(len(llmp.request_ids), len(llmp.requests_seen))
+
+            # Phase 1 servers only saw speed prompts (len=64); Phase 2 only saw batch prompts (len=32).
+            self.assertTrue(llmp_speed.requests_seen)
+            self.assertTrue(all(len(r["prompt"]) == 64 for r in llmp_speed.requests_seen))
+            self.assertTrue(all(len(r["prompt"]) == 64 for r in ref_speed.requests_seen))
+            self.assertTrue(llmp_batch.requests_seen)
+            self.assertTrue(all(len(r["prompt"]) == 32 for r in llmp_batch.requests_seen))
+            self.assertTrue(all(len(r["prompt"]) == 32 for r in ref_batch.requests_seen))
+
+            # Exact ABBA arm ordering across 3 blocks in Phase 1 (speed) then 3 blocks in Phase 2 (batch).
+            speed_arms = [a for a in summary["arms"] if a.get("phase") == "speed"]
+            batch_arms = [a for a in summary["arms"] if a.get("phase") == "batch"]
+            self.assertEqual([a["engine"] for a in speed_arms], ["llmp", "ref", "ref", "llmp"] * 3)
+            self.assertEqual([a["engine"] for a in batch_arms], ["llmp", "ref", "ref", "llmp"] * 3)
+
+            # Every llama-server request in both phases explicitly passed cache_prompt=False.
+            all_ref_reqs = ref_speed.requests_seen + ref_batch.requests_seen
+            self.assertTrue(all_ref_reqs)
+            self.assertTrue(all(r.get("cache_prompt") is False for r in all_ref_reqs))
+            # Every llmp-runtime request in both phases carried a fresh unique X-Request-Id.
+            all_llmp_ids = llmp_speed.request_ids + llmp_batch.request_ids
+            all_llmp_reqs = llmp_speed.requests_seen + llmp_batch.requests_seen
+            self.assertEqual(len(all_llmp_ids), len(set(all_llmp_ids)))
+            self.assertEqual(len(all_llmp_ids), len(all_llmp_reqs))
+
+            # Every cell in parity_gate_input has all 3 paired blocks.
+            for cell in summary["parity_gate_input"]["cells"]:
+                self.assertEqual(len(cell["blocks"]), 3, cell["name"])
 
             # Output files exist and match canonical schema.
             self.assertTrue((out_dir / "summary.json").is_file())
             self.assertTrue((out_dir / "summary.md").is_file())
             md = (out_dir / "summary.md").read_text(encoding="utf-8")
             self.assertIn("QUALIFIED", md)
+            self.assertIn("split_phases=true", md)
             self.assertIn("prefill_64", md)
             self.assertIn("decode_64", md)
             self.assertIn("c2_decode", md)
 
-    def test_llama_cache_n_violation_fails_immediately(self) -> None:
-        tracker = _OverlapTracker()
-        llmp = _MockEngineServer(
-            engine_key="llmp",
-            api="llmp",
-            model="test-model",
-            tracker=tracker,
-            prefill_s=0.005,
-            tok_s=1000.0,
+    def test_llama_cache_n_violation_fails_immediately_phase1_and_phase2(self) -> None:
+        # Phase 1 violation: fails immediately, stops Phase 1 servers, never starts Phase 2.
+        tracker1 = _OverlapTracker()
+        llmp_s = _MockEngineServer(
+            engine_key="llmp", api="llmp", model="test-model",
+            tracker=tracker1, prefill_s=0.005, tok_s=1000.0,
         )
-        ref = _MockEngineServer(
-            engine_key="ref",
-            api="llama",
-            model="test-model",
-            tracker=tracker,
-            prefill_s=0.010,
-            tok_s=600.0,
-            cache_n_override=64,  # violation!
+        ref_s = _MockEngineServer(
+            engine_key="ref", api="llama", model="test-model",
+            tracker=tracker1, prefill_s=0.010, tok_s=600.0, cache_n_override=64,
+        )
+        llmp_b = _MockEngineServer(
+            engine_key="llmp", api="llmp", model="test-model",
+            tracker=tracker1, prefill_s=0.005, tok_s=1000.0,
+        )
+        ref_b = _MockEngineServer(
+            engine_key="ref", api="llama", model="test-model",
+            tracker=tracker1, prefill_s=0.010, tok_s=600.0,
         )
         cfg = self._small_cfg(mode="dual")
         with tempfile.TemporaryDirectory() as tmp:
@@ -368,14 +492,52 @@ class FastAbbaExecutionTests(unittest.TestCase):
                 fa.run_abba(
                     cfg=cfg,
                     ids=_make_ids(),
-                    llmp_server=llmp,
-                    ref_server=ref,
-                    out_dir=pathlib.Path(tmp) / "cache_fail",
+                    llmp_server=llmp_s,
+                    ref_server=ref_s,
+                    llmp_batch_server=llmp_b,
+                    ref_batch_server=ref_b,
+                    out_dir=pathlib.Path(tmp) / "cache_fail_p1",
                     model_size_gib=10.0,
                 )
-        # Servers must still be stopped cleanly even on immediate failure.
-        self.assertEqual(llmp.stop_count, 1)
-        self.assertEqual(ref.stop_count, 1)
+        self.assertEqual(llmp_s.stop_count, 1)
+        self.assertEqual(ref_s.stop_count, 1)
+        self.assertEqual(llmp_b.start_count, 0)
+        self.assertEqual(ref_b.start_count, 0)
+
+        # Phase 2 violation: Phase 1 succeeds and stops cleanly, Phase 2 fails immediately and stops.
+        tracker2 = _OverlapTracker()
+        llmp_s2 = _MockEngineServer(
+            engine_key="llmp", api="llmp", model="test-model",
+            tracker=tracker2, prefill_s=0.005, tok_s=300.0,
+        )
+        ref_s2 = _MockEngineServer(
+            engine_key="ref", api="llama", model="test-model",
+            tracker=tracker2, prefill_s=0.020, tok_s=80.0, cache_n_override=0,
+        )
+        llmp_b2 = _MockEngineServer(
+            engine_key="llmp", api="llmp", model="test-model",
+            tracker=tracker2, prefill_s=0.005, tok_s=300.0,
+        )
+        ref_b2 = _MockEngineServer(
+            engine_key="ref", api="llama", model="test-model",
+            tracker=tracker2, prefill_s=0.020, tok_s=80.0, cache_n_override=32,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(fa.CacheViolationError):
+                fa.run_abba(
+                    cfg=self._small_cfg(mode="dual", blocks=1),
+                    ids=_make_ids(),
+                    llmp_server=llmp_s2,
+                    ref_server=ref_s2,
+                    llmp_batch_server=llmp_b2,
+                    ref_batch_server=ref_b2,
+                    out_dir=pathlib.Path(tmp) / "cache_fail_p2",
+                    model_size_gib=10.0,
+                )
+        self.assertEqual(llmp_s2.stop_count, 1)
+        self.assertEqual(ref_s2.stop_count, 1)
+        self.assertEqual(llmp_b2.stop_count, 1)
+        self.assertEqual(ref_b2.stop_count, 1)
 
     def test_sequential_swap_mode_single_cache_drop_per_switch(self) -> None:
         tracker = _OverlapTracker()
@@ -427,10 +589,10 @@ class FastAbbaExecutionTests(unittest.TestCase):
         self.assertEqual(llmp.stop_count, 4)
         self.assertEqual(ref.stop_count, 4)
 
-    def test_fail_fast_block1_on_slow_ratio(self) -> None:
+    def test_fail_fast_block1_on_slow_ratio_phase1_skips_phase2(self) -> None:
         tracker = _OverlapTracker()
-        # Make llmp clearly slower than ref (~0.5x).
-        llmp = _MockEngineServer(
+        # Make llmp clearly slower than ref (~0.5x) in Phase 1 (speed).
+        llmp_s = _MockEngineServer(
             engine_key="llmp",
             api="llmp",
             model="test-model",
@@ -438,7 +600,7 @@ class FastAbbaExecutionTests(unittest.TestCase):
             prefill_s=0.025,
             tok_s=300.0,
         )
-        ref = _MockEngineServer(
+        ref_s = _MockEngineServer(
             engine_key="ref",
             api="llama",
             model="test-model",
@@ -446,23 +608,103 @@ class FastAbbaExecutionTests(unittest.TestCase):
             prefill_s=0.008,
             tok_s=1000.0,
         )
+        llmp_b = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.006,
+            tok_s=300.0,
+        )
+        ref_b = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.024,
+            tok_s=80.0,
+        )
         cfg = self._small_cfg(mode="dual", blocks=3, fail_fast=0.96)
         with tempfile.TemporaryDirectory() as tmp:
             summary = fa.run_abba(
                 cfg=cfg,
                 ids=_make_ids(),
-                llmp_server=llmp,
-                ref_server=ref,
-                out_dir=pathlib.Path(tmp) / "ff_slow",
+                llmp_server=llmp_s,
+                ref_server=ref_s,
+                llmp_batch_server=llmp_b,
+                ref_batch_server=ref_b,
+                out_dir=pathlib.Path(tmp) / "ff_slow_p1",
                 model_size_gib=15.0,
             )
 
         self.assertTrue(summary["early_stopped"])
         self.assertEqual(summary["blocks_completed"], 1)
-        self.assertEqual(len(summary["arms"]), 4)  # Only Block 1 (A, B, B, A)
+        self.assertEqual(summary["phase_blocks"], {"speed": 1, "batch": 0})
+        self.assertEqual(len(summary["arms"]), 4)  # Only Phase 1 Block 1 (A, B, B, A)
+        self.assertEqual(llmp_b.start_count, 0)
+        self.assertEqual(ref_b.start_count, 0)
         self.assertEqual(summary["verdict"], "NOT_QUALIFIED (early_stop_block1)")
         self.assertTrue(
             any("fail_fast" in r for r in summary["early_stop_reasons"]),
+            summary["early_stop_reasons"],
+        )
+
+    def test_fail_fast_block1_on_slow_ratio_phase2(self) -> None:
+        tracker = _OverlapTracker()
+        # Phase 1 (speed): llmp is faster than ref -> completes all 3 blocks.
+        llmp_s = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.006,
+            tok_s=300.0,
+        )
+        ref_s = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.024,
+            tok_s=80.0,
+        )
+        # Phase 2 (batch): llmp is slower than ref -> early-stops after Phase 2 Block 1.
+        llmp_b = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.025,
+            tok_s=80.0,
+        )
+        ref_b = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.006,
+            tok_s=400.0,
+        )
+        cfg = self._small_cfg(mode="dual", blocks=3, fail_fast=0.96)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = fa.run_abba(
+                cfg=cfg,
+                ids=_make_ids(),
+                llmp_server=llmp_s,
+                ref_server=ref_s,
+                llmp_batch_server=llmp_b,
+                ref_batch_server=ref_b,
+                out_dir=pathlib.Path(tmp) / "ff_slow_p2",
+                model_size_gib=15.0,
+            )
+
+        self.assertTrue(summary["early_stopped"])
+        self.assertEqual(summary["blocks_completed"], 1)
+        self.assertEqual(summary["phase_blocks"], {"speed": 3, "batch": 1})
+        self.assertEqual(summary["verdict"], "NOT_QUALIFIED (early_stop_block1)")
+        self.assertEqual(tracker.cross_engine_overlaps, 0)
+        self.assertTrue(
+            any("c1_decode" in r or "c2_decode" in r for r in summary["early_stop_reasons"]),
             summary["early_stop_reasons"],
         )
 
@@ -499,6 +741,7 @@ class FastAbbaExecutionTests(unittest.TestCase):
 
         self.assertTrue(summary["early_stopped"])
         self.assertEqual(summary["blocks_completed"], 1)
+        self.assertEqual(summary["phase_blocks"], {"speed": 3, "batch": 1})
         self.assertFalse(summary["greedy_ok"])
         self.assertEqual(summary["verdict"], "NOT_QUALIFIED (early_stop_block1)")
         self.assertTrue(
@@ -570,6 +813,45 @@ class FastAbbaExecutionTests(unittest.TestCase):
 
         self.assertEqual(summary["verdict"], "QUALIFIED")
         self.assertEqual(summary["reference"], "vLLM v0.33.0")
+        # vLLM uses single dual-resident startup under split_phases="auto" (2 loads total).
+        self.assertFalse(summary["split_phases"])
+        self.assertEqual(llmp.start_count, 1)
+        self.assertEqual(vllm_ref.start_count, 1)
+        self.assertEqual(tracker.cross_engine_overlaps, 0)
+
+    def test_split_phases_never_uses_single_dual_startup_for_llama(self) -> None:
+        tracker = _OverlapTracker()
+        llmp = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.006,
+            tok_s=300.0,
+        )
+        ref = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.024,
+            tok_s=80.0,
+        )
+        cfg = self._small_cfg(mode="dual", split_phases="never", blocks=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = fa.run_abba(
+                cfg=cfg,
+                ids=_make_ids(),
+                llmp_server=llmp,
+                ref_server=ref,
+                out_dir=pathlib.Path(tmp) / "llama_unsplit",
+                model_size_gib=20.0,
+            )
+
+        self.assertEqual(summary["verdict"], "QUALIFIED")
+        self.assertFalse(summary["split_phases"])
+        self.assertEqual(llmp.start_count, 1)
+        self.assertEqual(ref.start_count, 1)
         self.assertEqual(tracker.cross_engine_overlaps, 0)
 
 

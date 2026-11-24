@@ -7,10 +7,17 @@ Runs paired ABBA blocks (A -> B -> B -> A x N) comparing `llmp-runtime` against
 `llama-server` (llama.cpp v1.0.0) or `vLLM` (vLLM v0.33.0) on DGX Sparks with:
 
 1. Dual-resident mode (`--mode auto|dual|swap`, `--dual-limit-gib 45`):
-   When the model size fits twice in 128 GiB RAM (`<= dual_limit_gib`), starts
-   both `llmp-runtime` and the reference server ONCE, warms each up once, and
-   alternates arms strictly sequentially (`A -> B -> B -> A x N`), reducing
-   server loads from 12-24 down to 2 with zero concurrent GPU overlap.
+   When the model size fits twice in 128 GiB RAM (`<= dual_limit_gib`), keeps
+   both `llmp-runtime` and the reference server resident and alternates arms
+   strictly sequentially (`A -> B -> B -> A x N`) with zero concurrent GPU
+   overlap.
+   - For `llama-server` (`--split-phases auto` or `always`), splits dual mode
+     into two D-142-fair dual-resident phases (4 loads total instead of 24):
+     Phase 1 (`speed`, `slots=1` / `-np 1`) and Phase 2 (`batch`,
+     `slots=--slots` / `-np --slots`), avoiding the `-np 4` `kv_unified`
+     slowdown on hybrid SWA / KV-shared models during single-stream prefill.
+   - For `vLLM` (`--split-phases auto` or `never`), uses a single dual-resident
+     startup (2 loads total) for both `speed` and `batch`.
 2. Sequential swap mode (`> dual_limit_gib` or `--mode swap`):
    Starts one engine at a time per arm (`A -> B -> B -> A x N`), running
    `sudo -n /usr/local/sbin/llmp-drop-caches` once before each engine switch
@@ -59,6 +66,8 @@ import parity_gate as pg  # noqa: E402
 
 STRIDE = 1531
 DEFAULT_DUAL_LIMIT_GIB = 45.0
+DEFAULT_BATCH_CONTEXT = 4096
+DEFAULT_REF_BATCH_CONTEXT = 6144
 DEFAULT_FAIL_FAST = 0.96
 DEFAULT_NEAR_TIE_MARGIN = 0.5
 DEFAULT_DROP_CACHES_CMD = ("sudo", "-n", "/usr/local/sbin/llmp-drop-caches")
@@ -96,6 +105,7 @@ class BenchConfig:
     model: str
     reference: str
     mode: str = "auto"  # "auto", "dual", "swap"
+    split_phases: str = "auto"  # "auto", "always", "never"
     dual_limit_gib: float = DEFAULT_DUAL_LIMIT_GIB
     blocks: int = 3
     repeats: int = 1
@@ -189,6 +199,21 @@ def resolve_mode(mode: str, model_size_gib: float, dual_limit_gib: float) -> str
     if mode != "auto":
         raise ValueError(f"mode must be 'auto', 'dual', or 'swap', got {mode!r}")
     return "dual" if model_size_gib <= dual_limit_gib else "swap"
+
+
+def resolve_split_phases(split_phases: str, ref_api: str, resolved_mode: str) -> bool:
+    """Decide whether dual-resident mode splits into separate speed (slots=1) and batch phases."""
+    if split_phases not in ("auto", "always", "never"):
+        raise ValueError(
+            f"split_phases must be 'auto', 'always', or 'never', got {split_phases!r}"
+        )
+    if resolved_mode != "dual":
+        return False
+    if split_phases == "always":
+        return True
+    if split_phases == "never":
+        return False
+    return ref_api == "llama"
 
 
 def read_ids(path: pathlib.Path) -> list[int]:
@@ -454,71 +479,74 @@ def run_arm_workload(
     cfg: BenchConfig,
     depths: Sequence[int],
     arm_label: str,
+    run_speed: bool = True,
+    run_batch: bool = True,
 ) -> dict[str, Any]:
-    """Execute speed + batch workloads for a single arm against one running server."""
+    """Execute speed and/or batch workloads for a single arm against one running server."""
     started = time.monotonic()
     speed_rows: list[dict[str, Any]] = []
-    for depth in depths:
-        for r in range(cfg.repeats):
-            start_idx = r * STRIDE
-            prompt = ids[start_idx : start_idx + depth]
-            if len(prompt) != depth:
-                raise ValueError(
-                    f"not enough token IDs ({len(ids)}) for depth={depth} repeat={r} "
-                    f"(need {start_idx + depth})"
-                )
-            one = complete(
-                api,
-                base,
-                model,
-                prompt,
-                1,
-                ignore_eos=cfg.ignore_eos,
-                timeout_s=cfg.request_timeout_s,
-                context_label=f"{arm_label}:speed_d{depth}_r{r}_1",
-            )
-            full = complete(
-                api,
-                base,
-                model,
-                prompt,
-                cfg.gen,
-                ignore_eos=cfg.ignore_eos,
-                timeout_s=cfg.request_timeout_s,
-                context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen}",
-            )
-            denom = max(full["wall"] - one["wall"], 1e-9)
-            decode_tok_s = max(full["count"] - 1, 1) / denom
-            row: dict[str, Any] = {
-                "depth": depth,
-                "repeat": r,
-                "prefill_s": one["wall"],
-                "prefill_tok_s": depth / max(one["wall"], 1e-9),
-                "gen_wall_s": full["wall"],
-                "tokens": full["count"],
-                "decode_tok_s": decode_tok_s,
-                "timings": full.get("timings"),
-            }
-            if cfg.gen_long and cfg.gen_long > cfg.gen:
-                longer = complete(
+    if run_speed:
+        for depth in depths:
+            for r in range(cfg.repeats):
+                start_idx = r * STRIDE
+                prompt = ids[start_idx : start_idx + depth]
+                if len(prompt) != depth:
+                    raise ValueError(
+                        f"not enough token IDs ({len(ids)}) for depth={depth} repeat={r} "
+                        f"(need {start_idx + depth})"
+                    )
+                one = complete(
                     api,
                     base,
                     model,
                     prompt,
-                    cfg.gen_long,
+                    1,
                     ignore_eos=cfg.ignore_eos,
                     timeout_s=cfg.request_timeout_s,
-                    context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen_long}",
+                    context_label=f"{arm_label}:speed_d{depth}_r{r}_1",
                 )
-                slope_denom = max(longer["wall"] - full["wall"], 1e-9)
-                slope_tokens = max(longer["count"] - full["count"], 1)
-                row["decode_slope_tok_s"] = slope_tokens / slope_denom
-                row["gen_long_wall_s"] = longer["wall"]
-                row["tokens_long"] = longer["count"]
-            speed_rows.append(row)
+                full = complete(
+                    api,
+                    base,
+                    model,
+                    prompt,
+                    cfg.gen,
+                    ignore_eos=cfg.ignore_eos,
+                    timeout_s=cfg.request_timeout_s,
+                    context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen}",
+                )
+                denom = max(full["wall"] - one["wall"], 1e-9)
+                decode_tok_s = max(full["count"] - 1, 1) / denom
+                row: dict[str, Any] = {
+                    "depth": depth,
+                    "repeat": r,
+                    "prefill_s": one["wall"],
+                    "prefill_tok_s": depth / max(one["wall"], 1e-9),
+                    "gen_wall_s": full["wall"],
+                    "tokens": full["count"],
+                    "decode_tok_s": decode_tok_s,
+                    "timings": full.get("timings"),
+                }
+                if cfg.gen_long and cfg.gen_long > cfg.gen:
+                    longer = complete(
+                        api,
+                        base,
+                        model,
+                        prompt,
+                        cfg.gen_long,
+                        ignore_eos=cfg.ignore_eos,
+                        timeout_s=cfg.request_timeout_s,
+                        context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen_long}",
+                    )
+                    slope_denom = max(longer["wall"] - full["wall"], 1e-9)
+                    slope_tokens = max(longer["count"] - full["count"], 1)
+                    row["decode_slope_tok_s"] = slope_tokens / slope_denom
+                    row["gen_long_wall_s"] = longer["wall"]
+                    row["tokens_long"] = longer["count"]
+                speed_rows.append(row)
 
     batch_cells: list[dict[str, Any]] = []
-    if cfg.cells:
+    if run_batch and cfg.cells:
         max_cell = max(cfg.cells)
         prompts = [ids[i * STRIDE : i * STRIDE + cfg.prompt] for i in range(max_cell)]
         for i, p in enumerate(prompts):
@@ -639,10 +667,12 @@ def _build_gate_payload(
     cfg: BenchConfig,
     depths: Sequence[int],
     completed_blocks: Sequence[dict[str, Any]],
+    cells: Sequence[int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, tuple[list[float], list[float]]]]:
     """Build parity_gate.py payload and raw value lists per cell."""
     use_slope = bool(cfg.gen_long and cfg.gen_long > cfg.gen)
-    specs = _cell_specs(depths, cfg.cells)
+    effective_cells = cfg.cells if cells is None else cells
+    specs = _cell_specs(depths, effective_cells)
     raw_by_cell: dict[str, tuple[list[float], list[float]]] = {
         name: ([], []) for name, _, _, _ in specs
     }
@@ -717,10 +747,11 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"## Fast ABBA Summary: `{summary['model']}` vs `{summary['reference']}`")
     lines.append("")
+    split_note = ", split_phases=true" if summary.get("split_phases") else ""
     lines.append(
         f"- **Mode:** `{summary['mode']}` "
         f"(model size `{summary['model_size_gib']:.2f} GiB`, "
-        f"dual limit `{summary['dual_limit_gib']:.1f} GiB`)"
+        f"dual limit `{summary['dual_limit_gib']:.1f} GiB`{split_note})"
     )
     lines.append(
         f"- **Blocks:** `{summary['blocks_completed']}/{summary['blocks_planned']}` "
@@ -782,10 +813,13 @@ def run_abba(
     out_dir: pathlib.Path,
     model_size_gib: float,
     drop_caches_fn: Callable[[], None] | None = None,
+    llmp_batch_server: EngineServer | None = None,
+    ref_batch_server: EngineServer | None = None,
 ) -> dict[str, Any]:
     """Execute interleaved ABBA (A -> B -> B -> A x N) in dual or swap mode."""
     out_dir.mkdir(parents=True, exist_ok=True)
     resolved_mode = resolve_mode(cfg.mode, model_size_gib, cfg.dual_limit_gib)
+    split_phases = resolve_split_phases(cfg.split_phases, ref_server.api, resolved_mode)
     depths = effective_depths(
         cfg.depths,
         max_context=cfg.max_context,
@@ -798,8 +832,18 @@ def run_abba(
     early_stopped = False
     early_stop_reasons: list[str] = []
     cache_n_violations = 0
+    phase_blocks: dict[str, int] | None = None
+    blocks_completed_override: int | None = None
 
-    def _run_one_arm(engine_key: str, srv: EngineServer, base: str, label: str) -> dict[str, Any]:
+    def _run_one_arm(
+        engine_key: str,
+        srv: EngineServer,
+        base: str,
+        label: str,
+        *,
+        run_speed: bool = True,
+        run_batch: bool = True,
+    ) -> dict[str, Any]:
         nonlocal cache_n_violations
         try:
             arm = run_arm_workload(
@@ -810,6 +854,8 @@ def run_abba(
                 cfg=cfg,
                 depths=depths,
                 arm_label=label,
+                run_speed=run_speed,
+                run_batch=run_batch,
             )
             arm["engine"] = engine_key
             return arm
@@ -817,7 +863,165 @@ def run_abba(
             cache_n_violations += 1
             raise
 
-    if resolved_mode == "dual":
+    def _run_dual_phase(
+        *,
+        phase_name: str,
+        phase_llmp: EngineServer,
+        phase_ref: EngineServer,
+        run_speed: bool,
+        run_batch: bool,
+        warm_depths: Sequence[int],
+        warm_prompt: int,
+        eval_depths: Sequence[int],
+        eval_cells: Sequence[int],
+    ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+        llmp_dir = out_dir / f"dual_{phase_name}_llmp"
+        ref_dir = out_dir / f"dual_{phase_name}_ref"
+        llmp_dir.mkdir(parents=True, exist_ok=True)
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        llmp_started = False
+        ref_started = False
+        phase_completed: list[dict[str, Any]] = []
+        phase_early_stopped = False
+        phase_reasons: list[str] = []
+        try:
+            llmp_base = phase_llmp.start(llmp_dir)
+            llmp_started = True
+            ref_base = phase_ref.start(ref_dir)
+            ref_started = True
+
+            # Sequential warmup: A then B (zero GPU overlap).
+            warmup_engine(
+                phase_llmp.api,
+                llmp_base,
+                phase_llmp.model,
+                ids,
+                warm_depths,
+                warm_prompt,
+                timeout_s=cfg.request_timeout_s,
+            )
+            warmup_engine(
+                phase_ref.api,
+                ref_base,
+                phase_ref.model,
+                ids,
+                warm_depths,
+                warm_prompt,
+                timeout_s=cfg.request_timeout_s,
+            )
+
+            for b_idx in range(1, cfg.blocks + 1):
+                blk_llmp: list[dict[str, Any]] = []
+                blk_ref: list[dict[str, Any]] = []
+                for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
+                    label = f"{phase_name}_b{b_idx}_{engine_key}_{step_idx}"
+                    if engine_key == "llmp":
+                        arm = _run_one_arm(
+                            "llmp",
+                            phase_llmp,
+                            llmp_base,
+                            label,
+                            run_speed=run_speed,
+                            run_batch=run_batch,
+                        )
+                        arm["phase"] = phase_name
+                        blk_llmp.append(arm)
+                    else:
+                        arm = _run_one_arm(
+                            "ref",
+                            phase_ref,
+                            ref_base,
+                            label,
+                            run_speed=run_speed,
+                            run_batch=run_batch,
+                        )
+                        arm["phase"] = phase_name
+                        blk_ref.append(arm)
+                    all_arms.append(arm)
+                phase_completed.append(
+                    {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
+                )
+                if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
+                    payload_b1, _ = _build_gate_payload(
+                        cfg=cfg,
+                        depths=eval_depths,
+                        completed_blocks=phase_completed,
+                        cells=eval_cells,
+                    )
+                    gate_b1 = pg.evaluate_gate(
+                        payload_b1,
+                        equiv_bound_override=cfg.equiv_bound,
+                        confidence=cfg.confidence,
+                    )
+                    phase_reasons = _check_block1_fail_fast(
+                        gate_result=gate_b1,
+                        block1_llmp_arms=blk_llmp,
+                        fail_fast=cfg.fail_fast,
+                    )
+                    if phase_reasons:
+                        phase_early_stopped = True
+                        break
+        finally:
+            if ref_started:
+                phase_ref.stop()
+            if llmp_started:
+                phase_llmp.stop()
+        return phase_completed, phase_early_stopped, phase_reasons
+
+    if resolved_mode == "dual" and split_phases:
+        speed_blocks: list[dict[str, Any]] = []
+        batch_blocks: list[dict[str, Any]] = []
+
+        if depths:
+            speed_blocks, early_stopped, early_stop_reasons = _run_dual_phase(
+                phase_name="speed",
+                phase_llmp=llmp_server,
+                phase_ref=ref_server,
+                run_speed=True,
+                run_batch=False,
+                warm_depths=depths,
+                warm_prompt=0,
+                eval_depths=depths,
+                eval_cells=(),
+            )
+
+        if not early_stopped and cfg.cells:
+            batch_blocks, early_stopped, early_stop_reasons = _run_dual_phase(
+                phase_name="batch",
+                phase_llmp=llmp_batch_server or llmp_server,
+                phase_ref=ref_batch_server or ref_server,
+                run_speed=False,
+                run_batch=True,
+                warm_depths=(),
+                warm_prompt=cfg.prompt,
+                eval_depths=(),
+                eval_cells=cfg.cells,
+            )
+
+        total_blk = max(len(speed_blocks), len(batch_blocks))
+        for i in range(total_blk):
+            llmp_arms: list[dict[str, Any]] = []
+            ref_arms: list[dict[str, Any]] = []
+            if i < len(speed_blocks):
+                llmp_arms.extend(speed_blocks[i]["llmp_arms"])
+                ref_arms.extend(speed_blocks[i]["ref_arms"])
+            if i < len(batch_blocks):
+                llmp_arms.extend(batch_blocks[i]["llmp_arms"])
+                ref_arms.extend(batch_blocks[i]["ref_arms"])
+            completed_blocks.append(
+                {"block": i + 1, "llmp_arms": llmp_arms, "ref_arms": ref_arms}
+            )
+
+        phase_blocks = {"speed": len(speed_blocks), "batch": len(batch_blocks)}
+        if depths and cfg.cells:
+            blocks_completed_override = (
+                min(len(speed_blocks), len(batch_blocks))
+                if batch_blocks
+                else len(speed_blocks)
+            )
+        else:
+            blocks_completed_override = total_blk
+    elif resolved_mode == "dual":
         llmp_dir = out_dir / "dual_llmp"
         ref_dir = out_dir / "dual_ref"
         llmp_dir.mkdir(parents=True, exist_ok=True)
@@ -996,10 +1200,15 @@ def run_abba(
         "model": cfg.model,
         "reference": cfg.reference,
         "mode": resolved_mode,
+        "split_phases": split_phases,
         "model_size_gib": model_size_gib,
         "dual_limit_gib": cfg.dual_limit_gib,
         "blocks_planned": cfg.blocks,
-        "blocks_completed": len(completed_blocks),
+        "blocks_completed": (
+            blocks_completed_override
+            if blocks_completed_override is not None
+            else len(completed_blocks)
+        ),
         "early_stopped": early_stopped,
         "early_stop_reasons": early_stop_reasons,
         "greedy_ok": greedy_ok,
@@ -1015,6 +1224,7 @@ def run_abba(
             "gen_long": cfg.gen_long,
             "repeats": cfg.repeats,
             "fail_fast": cfg.fail_fast,
+            "split_phases": cfg.split_phases,
             "equiv_bound": cfg.equiv_bound,
             "confidence": cfg.confidence,
         },
@@ -1023,6 +1233,8 @@ def run_abba(
         "parity_gate_input": payload,
         "arms": all_arms,
     }
+    if phase_blocks is not None:
+        summary["phase_blocks"] = phase_blocks
 
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
@@ -1433,7 +1645,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--store", type=pathlib.Path, required=True, help="Artifact store directory.")
     parser.add_argument("--artifact", required=True, help="Artifact ID in store.")
     parser.add_argument("--llmp-port", type=int, default=18927, help="Loopback port for llmp-runtime.")
-    parser.add_argument("--context", type=int, default=16384, help="Server context length.")
+    parser.add_argument("--context", type=int, default=16384, help="Server context length (Phase 1 speed context when split).")
+    parser.add_argument("--batch-context", type=int, default=DEFAULT_BATCH_CONTEXT,
+                        help="Per-slot context for llmp-runtime in Phase 2 (batch) when split (default: 4096).")
     parser.add_argument("--slots", type=int, default=4, help="Concurrent slots (max_slots / -np / --max-num-seqs).")
     parser.add_argument("--chunk", type=int, default=0, help="Prefill chunk size (0 = default).")
     parser.add_argument("--kv-encoding", default="f16", help="llmp kv_cache_encoding (default: f16).")
@@ -1446,12 +1660,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint", type=pathlib.Path, required=True, help="GGUF file (llama) or HF dir (vllm).")
     parser.add_argument("--ref-port", type=int, default=18928, help="Loopback port for reference server.")
     parser.add_argument("--ref-context", type=int, default=0, help="Reference context override (0 = --context).")
+    parser.add_argument("--ref-batch-context", type=int, default=DEFAULT_REF_BATCH_CONTEXT,
+                        help="Reference context (-c / --max-model-len) in Phase 2 (batch) when split (default: 6144).")
     parser.add_argument("--vllm-gpu-util", type=float, default=None, help="vLLM --gpu-memory-utilization.")
     parser.add_argument("--ref-extra-arg", action="append", default=[], help="Extra argument for reference server.")
 
     # Scheduling & fail-fast controls
     parser.add_argument("--mode", choices=["auto", "dual", "swap"], default="auto",
                         help="Execution mode: auto (<= dual-limit-gib -> dual), dual, or swap.")
+    parser.add_argument("--split-phases", choices=["auto", "always", "never"], default="auto",
+                        help="Split dual-resident mode into speed (slots=1) and batch (slots=--slots) phases "
+                             "(default: auto = split for llama, single for vllm).")
     parser.add_argument("--dual-limit-gib", type=float, default=DEFAULT_DUAL_LIMIT_GIB,
                         help="Per-engine size threshold in GiB for auto dual-resident mode (default: 45).")
     parser.add_argument("--model-size-gib", type=float, default=None,
@@ -1488,6 +1707,88 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_servers_from_args(
+    args: argparse.Namespace,
+    *,
+    resolved_mode: str,
+    split_phases: bool,
+) -> tuple[EngineServer, EngineServer, EngineServer | None, EngineServer | None]:
+    """Construct primary (and optional Phase 2 batch) EngineServer handles from CLI args."""
+    runtime_env = dict(item.split("=", 1) for item in args.runtime_env)
+    speed_ctx = (
+        min(args.context, args.max_context)
+        if args.max_context is not None
+        else args.context
+    )
+    ref_speed_ctx = args.ref_context or speed_ctx
+    vllm_util = (
+        args.vllm_gpu_util
+        if args.vllm_gpu_util is not None
+        else (0.40 if resolved_mode == "dual" else 0.65)
+    )
+
+    def _make_llmp(context: int, slots: int) -> LlmpRuntimeServer:
+        return LlmpRuntimeServer(
+            runtime=args.runtime.resolve(),
+            store=args.store.resolve(),
+            artifact=args.artifact,
+            model=args.model,
+            port=args.llmp_port,
+            context=context,
+            slots=slots,
+            prefill_chunk=args.chunk,
+            kv_encoding=args.kv_encoding,
+            runtime_env=runtime_env,
+        )
+
+    def _make_ref(context: int, slots: int) -> EngineServer:
+        if args.ref_engine == "llama":
+            return DockerLlamaServer(
+                image=args.ref_image or DEFAULT_LLAMA_IMAGE,
+                checkpoint=args.checkpoint.resolve(),
+                model=args.model,
+                port=args.ref_port,
+                context=context,
+                slots=slots,
+                extra_args=args.ref_extra_arg,
+            )
+        return DockerVllmServer(
+            image=args.ref_image or DEFAULT_VLLM_IMAGE,
+            checkpoint_dir=args.checkpoint.resolve(),
+            model=args.model,
+            port=args.ref_port,
+            context=context,
+            slots=slots,
+            gpu_memory_utilization=vllm_util,
+            extra_args=args.ref_extra_arg,
+        )
+
+    if split_phases:
+        batch_ctx = (
+            min(args.batch_context, args.max_context)
+            if args.max_context is not None
+            else args.batch_context
+        )
+        ref_batch_ctx = (
+            min(args.ref_batch_context, args.max_context)
+            if (args.ref_engine == "vllm" and args.max_context is not None)
+            else args.ref_batch_context
+        )
+        return (
+            _make_llmp(speed_ctx, 1),
+            _make_ref(ref_speed_ctx, 1),
+            _make_llmp(batch_ctx, args.slots),
+            _make_ref(ref_batch_ctx, args.slots),
+        )
+
+    return (
+        _make_llmp(speed_ctx, args.slots),
+        _make_ref(ref_speed_ctx, args.slots),
+        None,
+        None,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1499,6 +1800,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=args.model,
         reference=ref_label,
         mode=args.mode,
+        split_phases=args.split_phases,
         dual_limit_gib=args.dual_limit_gib,
         blocks=args.blocks,
         repeats=args.repeats,
@@ -1522,48 +1824,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         override_gib=args.model_size_gib,
     )
     resolved_mode = resolve_mode(cfg.mode, model_size_gib, cfg.dual_limit_gib)
+    ref_api = "llama" if args.ref_engine == "llama" else "llmp"
+    split_phases = resolve_split_phases(cfg.split_phases, ref_api, resolved_mode)
 
-    runtime_env = dict(item.split("=", 1) for item in args.runtime_env)
-    llmp_srv = LlmpRuntimeServer(
-        runtime=args.runtime.resolve(),
-        store=args.store.resolve(),
-        artifact=args.artifact,
-        model=args.model,
-        port=args.llmp_port,
-        context=args.context,
-        slots=args.slots,
-        prefill_chunk=args.chunk,
-        kv_encoding=args.kv_encoding,
-        runtime_env=runtime_env,
+    llmp_srv, ref_srv, llmp_batch_srv, ref_batch_srv = build_servers_from_args(
+        args, resolved_mode=resolved_mode, split_phases=split_phases
     )
-
-    ref_ctx = args.ref_context or args.context
-    if args.ref_engine == "llama":
-        ref_srv: EngineServer = DockerLlamaServer(
-            image=args.ref_image or DEFAULT_LLAMA_IMAGE,
-            checkpoint=args.checkpoint.resolve(),
-            model=args.model,
-            port=args.ref_port,
-            context=ref_ctx,
-            slots=args.slots,
-            extra_args=args.ref_extra_arg,
-        )
-    else:
-        vllm_util = (
-            args.vllm_gpu_util
-            if args.vllm_gpu_util is not None
-            else (0.40 if resolved_mode == "dual" else 0.65)
-        )
-        ref_srv = DockerVllmServer(
-            image=args.ref_image or DEFAULT_VLLM_IMAGE,
-            checkpoint_dir=args.checkpoint.resolve(),
-            model=args.model,
-            port=args.ref_port,
-            context=ref_ctx,
-            slots=args.slots,
-            gpu_memory_utilization=vllm_util,
-            extra_args=args.ref_extra_arg,
-        )
 
     drop_fn = (
         None
@@ -1576,6 +1842,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ids=ids,
         llmp_server=llmp_srv,
         ref_server=ref_srv,
+        llmp_batch_server=llmp_batch_srv,
+        ref_batch_server=ref_batch_srv,
         out_dir=args.out,
         model_size_gib=model_size_gib,
         drop_caches_fn=drop_fn,
