@@ -217,10 +217,15 @@ class ExllamaV3Component(unittest.TestCase):
                     problems.append(f"{rel} includes \"{name}\", which is not kept")
         return seen, problems
 
-    # Includes upstream (v1.6.6) names only for its ROCm build, inside `#if defined(USE_ROCM)` (or
+    # Includes upstream (v1.6.8) names only for its ROCm build, inside `#if defined(USE_ROCM)` (or
     # `#ifdef USE_ROCM`) branches. Llmpalooza never defines USE_ROCM, so they are never read and
     # are not kept; any other include inside such a branch is a problem, so nothing else hides there.
-    ROCM_ONLY = {"rocm/ptx_rocm.cuh", "../rocm/quant/exl3_gemm_inner_rdna.cuh"}
+    ROCM_ONLY = {
+        "rocm/ptx_rocm.cuh",
+        "../rocm/quant/exl3_gemm_inner_rdna.cuh",
+        "../rocm/quant/exl3_moe_inner_rdna.cuh",
+        "../../rocm/quant/exl3_moe_pipe_instances_rdna.cuh",
+    }
     ROCM_IF = re.compile(r"^\s*#\s*(?:if\s+defined\s*\(\s*USE_ROCM\s*\)|ifdef\s+USE_ROCM)\s*(?://.*)?$")
 
     @classmethod
@@ -351,7 +356,7 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertTrue({"exl3_gemm_kernel", "exl3_mgemm_kernel", "exl3_gemv_kernel", "reconstruct_kernel",
                          "reconstruct_had_kernel", "had_hf_r_128_kernel", "had_ff_r_128_kernel",
                          "add_kernel_hhh"} <= kernels, kernels)
-        self.assertEqual(len(kernels), 27, sorted(kernels))
+        self.assertEqual(len(kernels), 28, sorted(kernels))
         contract = (REPO / self.CONTRACT).read_text()
         for kernel in kernels:
             self.assertRegex(contract, rf"\b{kernel}\b")

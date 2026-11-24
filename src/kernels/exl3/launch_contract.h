@@ -73,17 +73,21 @@
 // (add_kernel_hhf, add_kernel_hfh, add_kernel_hff, add_kernel_fhh,
 // add_kernel_fhf, add_kernel_ffh, add_kernel_fff).
 //
-// The fused decode MoE (quant/exl3_moe_coop_kernel.cuh, patch 0009):
-// exl3_moe_coop_rot_kernel, exl3_moe_coop_a_kernel and exl3_moe_coop_b_kernel,
-// ordinary launches of MOE_COOP_THREADS (512) threads on upstream's grids
-// (llmp/llmp_exl3_moe.cu, ported from exl3_moe_coop_launch), with the A and
-// B kernels' dynamic shared memory opted into first (MoeCoopPrepare). No
-// block waits on another: the last block to arrive at a completion counter
-// (atomicAdd, arrive_last) finishes the chunk, so any grid size completes.
-// Their counters (MoeCoopCounterInts) are zero before a launch's A kernel
-// reads the gate/up ones; llmpalooza's prepare kernel zeroes them on the
-// same stream before every launch (LaunchContext::MoeCoop), so no state
-// passes between calls, and the run table is rebuilt by each launch.
+// The fused MoE kernels:
+// - Decode (quant/exl3_moe_coop_kernel.cuh, patch 0009):
+//   exl3_moe_coop_rot_kernel, exl3_moe_coop_a_kernel and exl3_moe_coop_b_kernel,
+//   ordinary launches of MOE_COOP_THREADS (512) threads on upstream's grids
+//   (llmp/llmp_exl3_moe.cu, ported from exl3_moe_coop_launch), with the A and
+//   B kernels' dynamic shared memory opted into first (MoeCoopPrepare). No
+//   block waits on another: the last block to arrive at a completion counter
+//   (atomicAdd, arrive_last) finishes the chunk, so any grid size completes.
+//   Their counters (MoeCoopCounterInts) are zero before a launch's A kernel
+//   reads the gate/up ones; llmpalooza's prepare kernel zeroes them on the
+//   same stream before every launch (LaunchContext::MoeCoop), so no state
+//   passes between calls, and the run table is rebuilt by each launch.
+// - Prefill (quant/exl3_moe_kernel.cuh): exl3_moe_kernel, ordinary launch with
+//   dynamic shared memory opted into via cudaFuncSetAttribute before launch and
+//   no cross-block grid sync.
 
 #ifndef LLMP_KERNELS_EXL3_LAUNCH_CONTRACT_H_
 #define LLMP_KERNELS_EXL3_LAUNCH_CONTRACT_H_
