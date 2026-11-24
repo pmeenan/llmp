@@ -2384,7 +2384,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 3 27B-it BF16 safetensors (F9d + F9d-BF16-PREFILL,
     // docs/experiments/m35-f9d/README.md): short Q-gate PASS (mean |dNLL| 0.02801 <= 0.035),
     // 4-slot contamination 0.0, speed against vLLM v0.33.0 passes 8K prefill (0.917x) and all
@@ -3075,7 +3075,7 @@ constexpr std::array kApprovals{
              .spec = "7e5854ba54a9dacce88113df6c156151b05cfa4863bc8f3315b110932e4c49c6",
              .max_context = 262144,
              .max_slots = 12,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // gpt-oss-120b MXFP4 (F4, docs/experiments/m35-gpt-oss-120b/README.md):
     // the trained context and twelve owners (D-102: no count cap from a
     // speed cell). Failed cells accepted by the orchestrator, 2026-11-04: C12
@@ -3526,7 +3526,7 @@ constexpr std::array kApprovals{
              .max_context = 262144,
              .max_slots = 4,
              .policy = ApprovedPolicy::kMappingOrNone,
-             .performance = PerformanceStatus::kUnmeasured},
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "dspark-deepseek-v4-flash-0731-q8_0",
              .label = "DSpark",
              .architecture = "dflash",
