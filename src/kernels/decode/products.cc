@@ -742,6 +742,37 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                           stream);
       !ok)
     return ok;
+  if (id == DecoderId::kQ1_0Blocks && !f16 && p.rows >= 512U && (op->k % 128U) == 0U &&
+      AffineDeviceArch() >= 80U) {
+    const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+    std::uint64_t pipe_x_stride = p.x_stride;
+    if (!bf16_input && p.outputs >= 512U) {
+      if (auto ok = LaunchConvertInput({.x = p.x,
+                                        .rows = static_cast<std::uint32_t>(p.rows),
+                                        .x_stride = p.x_stride,
+                                        .k = op->k,
+                                        .order = nullptr,
+                                        .out = base,
+                                        .f16 = false},
+                                       stream);
+          !ok) {
+        return ok;
+      }
+      pipe_x_bf16 = base;
+      pipe_x_stride = op->k;
+    }
+    Args a;
+    a.w = *op;
+    a.first = static_cast<std::uint32_t>(p.first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+    a.x_bf16 = pipe_x_bf16;
+    a.x_stride = pipe_x_stride;
+    a.y = p.y;
+    a.y_stride = p.y_stride;
+    return LaunchIq1DensePipe(a, stream);
+  }
   if (!bf16_input) {
     if (auto ok = LaunchConvertInput(
             {.x = p.x,

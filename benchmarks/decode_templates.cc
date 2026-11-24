@@ -1002,6 +1002,160 @@ void OneBit(Bench& b, bool rectangular) {
   }
 }
 
+void Q1Pq2(Bench& b) {
+  struct Shape {
+    const char* name;
+    std::int64_t k, n;
+    bool glu;
+  };
+  constexpr std::array<Shape, 4> kDecodeShapes = {{
+      {"qkv", 5120, 10240, false},
+      {"attn_out", 6144, 5120, false},
+      {"mlp_glu", 5120, 17408, true},
+      {"down", 17408, 5120, false},
+  }};
+  constexpr std::array<Shape, 3> kPrefillShapes = {{
+      {"qkv", 5120, 10240, false},
+      {"mlp", 5120, 17408, false},
+      {"down", 17408, 5120, false},
+  }};
+  cublasHandle_t blas = nullptr;
+  if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) Die("cublasCreate");
+  const std::uint64_t ws = std::uint64_t{32} << 20U;
+  void* workspace = Pointer<void>(b.Allocate(ws));
+  if (cublasSetStream(blas, b.native()) != CUBLAS_STATUS_SUCCESS ||
+      cublasSetWorkspace(blas, workspace, ws) != CUBLAS_STATUS_SUCCESS)
+    Die("cublas stream and workspace");
+
+  std::mt19937 rng(20261123);
+  for (const Encoding enc : {Encoding::kQ1_0, Encoding::kPq2_0}) {
+    const std::size_t blk_bytes = enc == Encoding::kQ1_0 ? 18U : 34U;
+    const auto make_weight_bytes = [&](std::int64_t k, std::int64_t n) {
+      const std::size_t row_bytes = static_cast<std::size_t>(k / 128) * blk_bytes;
+      std::vector<std::uint8_t> raw(row_bytes * static_cast<std::size_t>(n));
+      for (auto& byte : raw) byte = static_cast<std::uint8_t>(rng());
+      for (std::size_t off = 0; off < raw.size(); off += blk_bytes) {
+        raw[off] = 0x55;
+        raw[off + 1] = 0x35;
+      }
+      return raw;
+    };
+
+    for (const Shape& sh : kDecodeShapes) {
+      const auto f = Format(enc, Layout::kGgmlBlocks, sh.k, sh.n);
+      const auto raw = make_weight_bytes(sh.k, sh.n);
+      constexpr std::size_t kCopies = 4;
+      std::vector<decode::DevicePart> wparts;
+      std::vector<decode::DevicePart> uparts;
+      for (std::size_t c = 0; c < kCopies; ++c) {
+        wparts.push_back({PartRole::kData, b.Upload(raw), raw.size()});
+        if (sh.glu) uparts.push_back({PartRole::kData, b.Upload(raw), raw.size()});
+      }
+      for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}}) {
+        if (!b.RowsEnabled(rows)) continue;
+        float* x = b.Upload(Normal(static_cast<std::size_t>(sh.k * rows), 7));
+        auto* y = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(sh.n * rows * 4)));
+        const std::uint64_t sc_bytes = decode::VectorQ8Scratch(static_cast<std::uint64_t>(sh.k),
+                                                               static_cast<std::uint64_t>(rows));
+        void* sc = Pointer<void>(b.Allocate(sc_bytes));
+        const std::string label =
+            std::format("{} {} K{} N{}", format::Info(enc).name, sh.name, sh.k, sh.n);
+        if (sh.glu) {
+          auto arm = b.Ours([&](void* stream, std::size_t r) {
+            return decode::RunVectorGluQ8(
+                {.gate = {.format = f, .parts = std::span(wparts).subspan(r % kCopies, 1)},
+                 .up = {.format = f, .parts = std::span(uparts).subspan(r % kCopies, 1)},
+                 .outputs = static_cast<std::uint64_t>(sh.n),
+                 .glu = {.kind = ir::GluKind::kSwiGlu},
+                 .x = x,
+                 .rows = static_cast<std::uint64_t>(rows),
+                 .x_stride = static_cast<std::uint64_t>(sh.k),
+                 .y = y,
+                 .y_stride = static_cast<std::uint64_t>(sh.n),
+                 .scratch = sc,
+                 .scratch_bytes = sc_bytes},
+                stream);
+          });
+          b.Report("q1_pq2_decode", label, rows, {"vector_glu_q8"}, {arm});
+        } else {
+          auto arm = b.Ours([&](void* stream, std::size_t r) {
+            return decode::RunVectorQ8(
+                {.weight = {.format = f, .parts = std::span(wparts).subspan(r % kCopies, 1)},
+                 .outputs = static_cast<std::uint64_t>(sh.n),
+                 .x = x,
+                 .rows = static_cast<std::uint64_t>(rows),
+                 .x_stride = static_cast<std::uint64_t>(sh.k),
+                 .y = y,
+                 .y_stride = static_cast<std::uint64_t>(sh.n),
+                 .scratch = sc,
+                 .scratch_bytes = sc_bytes},
+                stream);
+          });
+          b.Report("q1_pq2_decode", label, rows, {"vector_q8"}, {arm});
+        }
+      }
+    }
+
+    for (const Shape& sh : kPrefillShapes) {
+      const auto f = Format(enc, Layout::kGgmlBlocks, sh.k, sh.n);
+      const auto raw = make_weight_bytes(sh.k, sh.n);
+      constexpr std::size_t kCopies = 2;
+      std::vector<decode::DevicePart> wparts;
+      for (std::size_t c = 0; c < kCopies; ++c) {
+        wparts.push_back({PartRole::kData, b.Upload(raw), raw.size()});
+      }
+      const auto dec_id = decode::DecoderOf(f).value();
+      for (const std::int64_t rows : {std::int64_t{1024}, std::int64_t{2048}}) {
+        if (!b.RowsEnabled(rows)) continue;
+        float* x = b.Upload(Normal(static_cast<std::size_t>(sh.k * rows), 11));
+        auto* y = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(sh.n * rows * 4)));
+        const std::uint64_t sc_bytes = decode::DequantGemmScratch(
+            static_cast<std::uint64_t>(sh.k), static_cast<std::uint64_t>(sh.n),
+            static_cast<std::uint64_t>(rows), false);
+        void* sc = Pointer<void>(b.Allocate(sc_bytes));
+        const std::uint64_t slice = decode::DequantGemmSlice(static_cast<std::uint64_t>(sh.k),
+                                                             static_cast<std::uint64_t>(sh.n));
+        void* deq_out = Pointer<void>(b.Allocate(slice * static_cast<std::uint64_t>(sh.k) * 2U));
+        const std::string label =
+            std::format("{} {} K{} N{}", format::Info(enc).name, sh.name, sh.k, sh.n);
+        auto gemm_arm = b.Ours([&](void* stream, std::size_t r) {
+          return decode::RunDequantGemm(
+              {.weight = {.format = f, .parts = std::span(wparts).subspan(r % kCopies, 1)},
+               .outputs = static_cast<std::uint64_t>(sh.n),
+               .x = x,
+               .rows = static_cast<std::uint64_t>(rows),
+               .x_stride = static_cast<std::uint64_t>(sh.k),
+               .y = y,
+               .y_stride = static_cast<std::uint64_t>(sh.n),
+               .scratch = sc,
+               .scratch_bytes = sc_bytes},
+              blas, stream);
+        });
+        auto deq_arm = b.Ours([&](void* stream, std::size_t r) {
+          const auto op =
+              decode::OperandOf({.format = f, .parts = std::span(wparts).subspan(r % kCopies, 1)})
+                  .value();
+          for (std::uint64_t j = 0; j < static_cast<std::uint64_t>(sh.n); j += slice) {
+            const std::uint64_t n = std::min(slice, static_cast<std::uint64_t>(sh.n) - j);
+            if (auto ok = decode::LaunchDequantRowsIq1({.decoder = dec_id,
+                                                        .w = op,
+                                                        .first = static_cast<std::uint32_t>(j),
+                                                        .rows = static_cast<std::uint32_t>(n),
+                                                        .out = deq_out,
+                                                        .f16 = false},
+                                                       stream);
+                !ok)
+              return ok;
+          }
+          return Status{};
+        });
+        b.Report("q1_pq2_prefill", label, rows, {"dequant_gemm", "dequant_only"},
+                 {gemm_arm, deq_arm});
+      }
+    }
+  }
+}
+
 // Q35-C9: an expert worklist at decode, 1 to 16 tokens of 8 of 256
 // experts (Qwen3.6-35B-A3B's routing), MLX affine 4-bit (group 64, BF16
 // scales and biases): gate or up K 2048 N 512 and down K 512 N 2048, and a
@@ -3395,7 +3549,7 @@ int main(int argc, char** argv) {
       selected != "fp8_shared" && selected != "fp4_fused" && selected != "fp4_shared" &&
       selected != "fp4_parts" && selected != "nvfp4_w4a8" && selected != "fp8_tiles" &&
       selected != "nvfp4_ggml" && selected != "grouped_vector" && selected != "grouped_prefill" &&
-      selected != "grouped_glu" && selected != "nvfp4_ggml_prefill")
+      selected != "grouped_glu" && selected != "nvfp4_ggml_prefill" && selected != "q1_pq2")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -3415,6 +3569,7 @@ int main(int argc, char** argv) {
   if (selected == "all" || selected == "rows") Rows(b);
   if (selected == "all" || selected == "dense") Dense(b);
   if (selected == "onebit" || selected == "onebit_rect") OneBit(b, selected == "onebit_rect");
+  if (selected == "q1_pq2") Q1Pq2(b);
   if (selected == "all" || selected == "fp8_scaled") Fp8Scaled(b);
   if (selected == "affine") Affine(b);
   if (selected == "fp8_gemm") {

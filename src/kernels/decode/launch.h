@@ -345,6 +345,7 @@ bool AffineDensePipeFits(const Operand& w);
 std::uint32_t AffineDeviceArch();
 Status LaunchAffineDensePipe(const Args& args, Stream stream);
 Status LaunchAffineDensePipeGlu(const Args& args, Stream stream);
+Status LaunchIq1DensePipe(const Args& args, Stream stream);
 
 using Launcher = Status (*)(const Args& args, Stream stream);
 
