@@ -41,10 +41,10 @@ namespace llmp::runtime {
 // arithmetic): the target stage's planning policy, in its canonical text
 // (planner/policy.h), in place of its mapping's default.
 struct ComponentBuildOptions {
-  std::optional<std::string> target_policy;
+  std::optional<std::string> target_policy{};   // NOLINT(readability-redundant-member-init)
   // The same for a drafter stage (a diagnostic: its mapping's default
   // otherwise).
-  std::optional<std::string> drafter_policy;
+  std::optional<std::string> drafter_policy{};  // NOLINT(readability-redundant-member-init)
   // Default-off capture scheduling experiment; numerical policy is unchanged.
   bool capture_first_verify = false;
   // Internal common-path measurement candidate. No CLI/settings activation;
@@ -54,51 +54,56 @@ struct ComponentBuildOptions {
   // Internal matched A/B diagnostic: prompt chunks alone (true) or joined
   // (false) in place of the admitted rule's `prompts_alone`. Joining still
   // needs the components' own join_prefill; no CLI/settings activation.
-  std::optional<bool> prompts_alone;
+  std::optional<bool> prompts_alone{};  // NOLINT(readability-redundant-member-init)
   // Internal matched A/B diagnostic: a joined prompt step's row bound (0:
   // unbounded) in place of the admitted rule's `joined_prompt_rows`.
-  std::optional<std::uint32_t> joined_prompt_rows;
+  std::optional<std::uint32_t> joined_prompt_rows{};  // NOLINT(readability-redundant-member-init)
   // Internal matched A/B diagnostic: attention.mla's prompt form ("absorbed",
   // "measured" or "expanded"; ServingOptions::diagnostic_mla_prefill) as the
   // target policy's mla_expanded_prefill options; no CLI/settings activation.
-  std::optional<std::string> mla_prefill;
+  std::optional<std::string> mla_prefill{};  // NOLINT(readability-redundant-member-init)
   // Nonzero only under the Server's admitted metadata bootstrap loan (its
   // default automatic startup): the node's startup execution cap. Derive and
   // pin this source's construction budget before graph construction.
   std::uint64_t automatic_startup_cap = 0;
   // One driver-owned transient compiler payment across automatic aliases.
   // Sources retain this owner; per-alias source/spec/chat storage stays separate.
-  std::shared_ptr<engine::SharedCompilerAllowance> shared_compiler;
+  std::shared_ptr<engine::SharedCompilerAllowance>
+      shared_compiler{};  // NOLINT(readability-redundant-member-init)
   bool prefill_lookahead = true;
   bool prepare_state = true;
-  std::optional<bool> state_only_prefill;
+  std::optional<bool> state_only_prefill{};  // NOLINT(readability-redundant-member-init)
   // Internal owned source qualification. No command/settings flag activates
   // this. An explicit complete domain requires the real backend declaration;
   // supplied tuning owns all names and never supplies provider device facts.
-  std::shared_ptr<const engine::NumericalDomain> execution_domain;
+  std::shared_ptr<const engine::NumericalDomain>
+      execution_domain{};  // NOLINT(readability-redundant-member-init)
   // Internal diagnostics own/prepay their supplied inventory just like the
   // validation callback. Build prepays its retained copy before allocation.
   // Every shape must fit the actual layout/backend and explicit domain; this
   // measures only the supplied shapes, never grants wider execution support.
-  std::vector<planner::StepShape> diagnostic_setup_shapes;
+  std::vector<planner::StepShape>
+      diagnostic_setup_shapes{};  // NOLINT(readability-redundant-member-init)
   // With no explicit internal domain the complete mechanical envelope is
   // derived from the admitted source/state/mode. Neither form grants numerical
   // transformations; actual policy evidence and source sealing still apply.
-  std::shared_ptr<const planner::OwnedDeviceFacts> tuning;
+  std::shared_ptr<const planner::OwnedDeviceFacts>
+      tuning{};  // NOLINT(readability-redundant-member-init)
   // Optional cap on this source's one growing metadata payment, including
   // accounting overhead. Zero uses the node's startup/running budget and
   // physical headroom. Admission pays actual live demand, never this cap.
   std::uint64_t execution_metadata_cap_bytes = 0;
   // Read-only diagnostic validation of the real source's lowering. Captures
   // are part of the harness's prepaid lifetime, never an alternate backend.
-  kernels::ProgramValidator validate_program;
+  kernels::ProgramValidator validate_program{};  // NOLINT(readability-redundant-member-init)
   // Already-opened artifacts and admissions from ReadArtifactFacts (Start),
   // retained across build retries. Each build funds its own mutable copies;
   // shared metadata and its payment live until the last factory/runner releases them.
   // Effective draft vocabulary is fixed by this alias preparation; changing
   // that width requires a separately prepared alias/factory. Equal effective
   // widths (including zero meaning all available rows) can reuse it.
-  std::shared_ptr<const OpenedModelArtifacts> prepared;
+  std::shared_ptr<const OpenedModelArtifacts>
+      prepared{};  // NOLINT(readability-redundant-member-init)
   // Read the model's tokenizer and chat template with its parts
   // (LlmBuildParts::chat_assets, which Llm::Setup adopts) and bound its
   // stages' greedy choices at the tokenizer's vocabulary where the head is
@@ -107,7 +112,7 @@ struct ComponentBuildOptions {
   // it off. `chat_reader`: the Server's reader loan, as
   // Llm::UseChatAssets uses it.
   bool chat_assets = false;
-  StartupReaderLoan chat_reader;
+  StartupReaderLoan chat_reader{};  // NOLINT(readability-redundant-member-init)
   // A composite pipeline's token stage whose rows a typed stage reads: its
   // hidden prompt chunks measured at setup (ComponentSetupShapes'
   // hidden_prompts), which Branch::BeginHiddenPrompt requires.

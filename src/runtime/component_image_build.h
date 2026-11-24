@@ -59,7 +59,8 @@ struct ImageGenerationRequest {
   std::vector<std::uint16_t> noise;  // source BF16 [row,channel] boundary
   std::shared_ptr<void> keep;        // caller's paid prompt/noise owner
   std::filesystem::path output{};    // explicit completed RGBA8 export, empty normally
-  std::vector<ConditionImageInput> condition_images;
+  std::vector<ConditionImageInput>
+      condition_images{};  // NOLINT(readability-redundant-member-init)
 };
 // Initial model source retains the paid artifact owner while its input content
 // moves to the independently owned first request. Setup consumes weights once.

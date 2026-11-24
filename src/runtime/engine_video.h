@@ -43,8 +43,8 @@ struct VideoGenerationInput {
   // Optional deterministic noise overrides for matched-noise verification:
   // init_video_noise: CTHW [24, T_lat, H_lat, W_lat] F32.
   // init_audio_noise: [N_audio, 32] row-major F32.
-  std::span<const float> init_video_noise;
-  std::span<const float> init_audio_noise;
+  std::span<const float> init_video_noise{};  // NOLINT(readability-redundant-member-init)
+  std::span<const float> init_audio_noise{};  // NOLINT(readability-redundant-member-init)
   // Optional diagnostic output sinks (non-null only in verification tests).
   std::vector<std::uint8_t>* out_rgb24 = nullptr;
   std::vector<float>* out_prompt_embeds = nullptr;

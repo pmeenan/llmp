@@ -796,7 +796,10 @@ std::uint64_t Server::Reclaim(std::uint64_t needed, bool states, std::string_vie
                       .pending = pending,
                       .allow_weights = allow_weights,
                       .diagnostic = diagnostic,
-                      .protected_ids = {}};
+                      .protected_ids = {},
+                      .histories = {},
+                      .history_groups = {},
+                      .weight_views = {}};
   reclaim.ReleaseEmptyBacking(protect);
   if (reclaim.kept >= needed) return reclaim.kept;
   reclaim.MeasureRates();

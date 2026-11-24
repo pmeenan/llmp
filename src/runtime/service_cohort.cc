@@ -229,7 +229,10 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       frame->retired = true;  // no session or native work borrowed it
       return std::unexpected(frame->error
                                  ? *frame->error
-                                 : api::Error{.status = 500, .message = "token funding failed"});
+                                 : api::Error{.status = 500,
+                                              .message = "token funding failed",
+                                              .param = {},
+                                              .code = {}});
     }
   }
   // A vision LLM's images: fitted on the host (its rows' storage charged),
