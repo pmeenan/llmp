@@ -303,6 +303,8 @@ GPU_SAMPLE_EVERY = 15.0  # how often a shared or functional job's own GPU memory
 WINDOW_JOBS = 4  # a timing window admits at most this many exclusive jobs back to back ($LLMP_JOBS_WINDOW_JOBS; 0 off)
 WINDOW_SECONDS = 1800.0  # and continues only while it began less than this long ago ($LLMP_JOBS_WINDOW_SECONDS)
 WINDOW_GAP = 60.0  # an ended exclusive job keeps its window open this long for the next one to take the GPU, seconds
+SHORT_FUNCTIONAL_SECONDS = 600.0  # a waiting --gpu-functional job <= this timeout slips in between long exclusive jobs ($LLMP_JOBS_SHORT_FUNCTIONAL_SECONDS; 0 off)
+LONG_EXCLUSIVE_SECONDS = 1200.0  # an exclusive job with timeout >= this yields the inter-job gap to a waiting short functional job
 QUEUE_CAP = 2  # waiting jobs per owner and working directory per host, unless start --allow-queue
 QUEUE_EXIT = 5  # `start`: that owner and directory already have QUEUE_CAP waiting jobs here
 QUEUE_GRACE = 3.0  # a job younger than this whose supervisor has not tried its admission yet does not count, seconds
@@ -1116,6 +1118,41 @@ def window_state(root: pathlib.Path, infos: list[dict], at: float | None = None)
     return None
 
 
+def short_functional_limit() -> float:
+    raw = os.environ.get("LLMP_JOBS_SHORT_FUNCTIONAL_SECONDS")
+    if raw is None or raw == "":
+        return SHORT_FUNCTIONAL_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return SHORT_FUNCTIONAL_SECONDS
+
+
+def short_functional_candidate(infos: list[dict]) -> tuple[dict | None, str]:
+    """A short waiting --gpu-functional job (<= SHORT_FUNCTIONAL_SECONDS) that may slip in
+    between consecutive long exclusive jobs (timeout >= LONG_EXCLUSIVE_SECONDS) so quick
+    bring-up/verification tests do not starve for hours behind back-to-back ABBA runs."""
+    limit = short_functional_limit()
+    if limit <= 0:
+        return None, "short-functional burst is disabled"
+    if any(job_class(i) == "exclusive" and i.get("admitted") is not None
+           and i["state"] in ("running", "lost") for i in infos):
+        return None, "an exclusive job is currently running"
+    waiting = in_queue_order(i for i in infos if is_waiting(i))
+    if not waiting:
+        return None, "no waiting jobs"
+    head = waiting[0]
+    if job_class(head) != "exclusive":
+        return None, "the head of the queue is not exclusive"
+    if not isinstance(head.get("timeout"), (int, float)) or float(head["timeout"]) < LONG_EXCLUSIVE_SECONDS:
+        return None, f"{head['name']} is not a long exclusive job"
+    for job in waiting[1:]:
+        if job_class(job) == "functional" and isinstance(job.get("timeout"), (int, float)) \
+                and 0 < float(job["timeout"]) <= limit:
+            return job, f"short functional burst (<= {span(limit)}): {job['name']} runs before long exclusive {head['name']}"
+    return None, "no short functional job waits"
+
+
 def window_candidate(infos: list[dict], window: dict | None, at: float | None = None) -> tuple[dict | None, str]:
     """The exclusive job the open window admits next ahead of the shared and functional jobs waiting
     before it, or None and why not.
@@ -1201,8 +1238,20 @@ class Admission:
         self.ahead = in_queue_order(i for i in infos if is_waiting(i) and precedes(i, self.me))
         self.memory = self.backfill = self.no_backfill = self.window = None
         at = time.time()
+        all_infos = infos + [dict(self.me, state="running", dir="")]
+        short_fn, short_why = short_functional_candidate(all_infos)
+        if short_fn is not None:
+            if short_fn["name"] == self.me["name"]:
+                if self._functional():
+                    return True
+                self.no_backfill = short_why
+                return False
+            if self.cls == "exclusive":
+                self.drop_gate()
+                self.no_backfill = short_why
+                return False
         window = window_state(self.root, infos, at)
-        candidate, why = window_candidate(infos + [dict(self.me, state="running", dir="")], window, at)
+        candidate, why = window_candidate(all_infos, window, at)
         if candidate is not None and candidate["name"] == self.me["name"]:
             # The next exclusive job of an open timing window: ahead of the shared and functional jobs
             # waiting before it, so the host does not drain between timing jobs (owner, 2026-11-21).

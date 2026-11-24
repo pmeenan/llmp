@@ -2392,6 +2392,24 @@ class BackfillSimulationTest(unittest.TestCase):
             self.assertEqual(bounds, {1500.0})
             self.assertLessEqual(at, 1500.0 + overrun + 10.0 + teardown({"grace": 10.0}) + 1, real)
 
+    def test_short_functional_burst_slips_between_long_exclusive_jobs(self):
+        pick = self.tool["short_functional_candidate"]
+        long_ex = self.job("abba", "exclusive", 2, 3600.0)
+        short_fn = self.job("verify", "functional", 3, 300.0)
+        long_fn = self.job("bigfn", "functional", 4, 1800.0)
+        # While an exclusive job is running, short functional burst does not fire.
+        running_ex = self.job("cur", "exclusive", 1, 3600.0, admitted=0.0)
+        self.assertIsNone(pick([running_ex, long_ex, short_fn])[0])
+        # Once no exclusive job is running and the head is a long exclusive job, the short
+        # functional job is picked ahead of it; a long functional job is not.
+        cand, why = pick([long_ex, short_fn, long_fn])
+        self.assertEqual(cand["name"], "verify")
+        self.assertIn("short functional burst", why)
+        self.assertIsNone(pick([long_ex, long_fn])[0])
+        # Short exclusive head (< 1200 s) keeps strict FIFO order.
+        short_ex = self.job("micro", "exclusive", 2, 600.0)
+        self.assertIsNone(pick([short_ex, short_fn])[0])
+
 
 if __name__ == "__main__":
     unittest.main()
