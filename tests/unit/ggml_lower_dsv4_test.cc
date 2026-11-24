@@ -726,7 +726,7 @@ TEST(GgmlLowerDsv4Test, ComponentSourcesForwardBankLayoutFactsAndRejectMissingBi
 // the lowering placed them before F16 made placement faster
 // (PlacementDigest).
 constexpr std::string_view kFrozenPrimitivePlacements =
-    "c73451c82f3d59ab7116b61eed371181708b1dfe139729b49b1c9d4a45fdc1b6";
+    "04bd36595959d71680630026a6271f17ed96e762ac0622767104034a7542321c";
 constexpr std::string_view kFrozenLocalFormPlacements =
     "f194eb6afebe7847e38f34738b00e894e776430dbc97967418e01cf0c7d2ead3";
 
@@ -991,20 +991,22 @@ TEST(GgmlLowerDsv4Test, ContCapabilityMatchesElementTypesAndGridBound) {
   const auto* cap = kg::CapabilityOf(kg::kContName);
   ASSERT_NE(cap, nullptr);
   constexpr auto max = static_cast<std::uint64_t>(INT32_MAX) * 64 - 1;
-  for (const auto encoding : {Encoding::kF32, Encoding::kF16, Encoding::kI32, Encoding::kBF16})
+  for (const auto encoding :
+       {Encoding::kF32, Encoding::kF16, Encoding::kI32, Encoding::kBF16, Encoding::kI64})
     for (const auto cells : {std::uint64_t{0}, std::uint64_t{1}, max, max + 1}) {
       std::array<ex::OperandFormat, 2> operands{
           {{.operand = 0, .encoding = encoding, .ne = {cells, 1, 1, 1}},
            {.operand = ex::kOutputOperand, .encoding = encoding, .ne = {cells, 1, 1, 1}}}};
       const ex::CapabilityQuery query{.op = cap->op, .operands = operands, .arch = 121};
-      const bool supported = encoding != Encoding::kBF16 && cells > 0 && cells <= max;
+      const bool supported = encoding != Encoding::kI64 && cells > 0 && cells <= max;
       EXPECT_EQ(cap->accepts(query), supported);
       auto arena = kg::TensorArena::Create(4);
       ASSERT_TRUE(arena);
-      const auto type = encoding == Encoding::kF32   ? GGML_TYPE_F32
-                        : encoding == Encoding::kF16 ? GGML_TYPE_F16
-                        : encoding == Encoding::kI32 ? GGML_TYPE_I32
-                                                     : GGML_TYPE_BF16;
+      const auto type = encoding == Encoding::kF32    ? GGML_TYPE_F32
+                        : encoding == Encoding::kF16  ? GGML_TYPE_F16
+                        : encoding == Encoding::kI32  ? GGML_TYPE_I32
+                        : encoding == Encoding::kBF16 ? GGML_TYPE_BF16
+                                                      : GGML_TYPE_I64;
       auto* input = ggml_new_tensor_1d(arena->context(), type, static_cast<std::int64_t>(cells));
       kg::TensorArena::Bind(input, 1ULL << 40);
       auto* output = ggml_cont(arena->context(), input);
@@ -1165,7 +1167,9 @@ TEST(GgmlLowerDsv4Test, DeviceAheadMasksRefuseUnsupportedBlockGeometry) {
     ASSERT_TRUE(plan) << plan.error().detail;
     auto device =
         kg::LowerStep({*plan, step, shape, {}, 65536}, registry, Device(), {.device_masks = true});
-    const bool supported = read == 256 && window == 128;
+    // Windowless block masks (window == 0, capacity >= rows) are supported since INK-DSPARK;
+    // windowed block masks require ne[0] == capacity and capacity >= window + rows.
+    const bool supported = (read == 256 && window == 128) || window == 0;
     EXPECT_EQ(device.has_value(), supported);
     if (!device)
       EXPECT_NE(device.error().detail.find("device block mask's geometry"), std::string::npos);

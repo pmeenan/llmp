@@ -4019,9 +4019,9 @@ TEST(ComponentCatalogTest, ImportTransformsAreConsistentWithTheirComponents) {
   EXPECT_EQ(ordered, 8U);  // GDN's tiled roles
   EXPECT_EQ(experts, 4U);  // a MoE's gate, up, down and source-stacked gate_up
   // conv.short's weight, conv.depthwise's kernel, embedding.position's table,
-  // and attention's k_conv and v_conv (attention.dense's roles, which
-  // attention.borrowed shares) among them
-  EXPECT_EQ(squeezed, 15U);
+  // spatial.token's token, and attention's k_conv and v_conv (attention.dense's
+  // roles, which attention.borrowed shares) among them
+  EXPECT_EQ(squeezed, 16U);
   EXPECT_GE(tables, 5U);
   EXPECT_EQ(ImportTransformOf("ffn.moe", 1, "no-such-role"), nullptr);
   EXPECT_EQ(ImportTransformOf("no.such", 1, "table"), nullptr);
@@ -6220,7 +6220,7 @@ TEST(Components, ConvSpatialSupportsAsymmetricPadAndTemporalSum) {
         .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
     EXPECT_FALSE(def->shapes(inst).has_value());
   }
-  // temporal_sum with temporal_kernel > 11 exceeds kConvMaxNodes (3*taps + 2 > 36) and is refused.
+  // temporal_sum with temporal_kernel > 12 exceeds kConvMaxNodes (3*taps + 2 > 40) and is refused.
   {
     spec::ComponentRef ref{.kind = "conv.spatial",
                            .version = 1,
@@ -6229,7 +6229,7 @@ TEST(Components, ConvSpatialSupportsAsymmetricPadAndTemporalSum) {
                                       {"kernel", std::int64_t{2}},
                                       {"stride", std::int64_t{2}},
                                       {"padding", std::int64_t{0}},
-                                      {"temporal_kernel", std::int64_t{12}},
+                                      {"temporal_kernel", std::int64_t{13}},
                                       {"temporal_sum", true}}};
     auto params = Params::Of(def->params, ref);
     ASSERT_TRUE(params.has_value()) << params.error();

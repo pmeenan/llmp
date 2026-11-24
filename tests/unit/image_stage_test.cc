@@ -150,15 +150,19 @@ TEST(ImageStage, RefusesUnresolvedUnknownAndInconsistentGeometryWithoutRegenerat
                                          {12, 8, 5, 2}));
 }
 
-// The runtime supplies exactly the closed vocabulary stored graphs may bind
-// (spec::kStageScalarNames), so a validated stage never misses a scalar.
+// The runtime supplies every non-MLLM scalar in the closed vocabulary stored
+// graphs may bind (spec::kStageScalarNames); the mllm_* scalars are supplied
+// by the MLLM stage builder in component_image_build.cc.
 TEST(ImageStage, SuppliesTheWholeRequestScalarVocabulary) {
   const auto dimensions = ImageStageDimensionsOf(Profile(2), {6, 4, 5, 2});
   ASSERT_TRUE(dimensions) << Failed(dimensions).value_or("");
   const auto scalars = dimensions->Scalars();
-  ASSERT_EQ(scalars.size(), spec::kStageScalarNames.size());
-  for (std::size_t i = 0; i < scalars.size(); ++i)
-    EXPECT_EQ(scalars[i].name, spec::kStageScalarNames[i]);
+  std::vector<std::string_view> expected;
+  for (const auto name : spec::kStageScalarNames) {
+    if (!name.starts_with("mllm_")) expected.push_back(name);
+  }
+  ASSERT_EQ(scalars.size(), expected.size());
+  for (std::size_t i = 0; i < scalars.size(); ++i) EXPECT_EQ(scalars[i].name, expected[i]);
   EXPECT_EQ(scalars[0].value, 3 * 2 + 3);  // joint_rows = latent_rows + text_rows
 }
 

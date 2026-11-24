@@ -290,6 +290,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
   if (comp.container != "safetensors" && comp.container != "gguf" &&
       comp.container != "pytorch_zip")
     return Bad("image component uses an unsupported source container", Rule::kContainer);
+  if (!groups.empty() && groups.size() != expected_tensors.size())
+    return Bad("component groups do not name every expected tensor", Rule::kConfig);
   struct PhysicalExtent {
     std::uint32_t file = 0;
     std::uint64_t begin = 0;
@@ -427,7 +429,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
   std::vector<CopyRoute> routes;
   routes.reserve(expected_tensors.size());
   std::vector<ComponentGroup> out_groups;
-  out_groups.reserve(expected_tensors.size());
+  if (!groups.empty()) out_groups.reserve(expected_tensors.size());
   std::map<std::string, std::vector<std::pair<std::string, format::PartRole>>, std::less<>>
       split_parts;
   std::uint64_t payload = 0;
@@ -495,7 +497,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
                                    .part = format::PartRole::kData,
                                    .experts = true});
       routes.push_back(std::move(route));
-      out_groups.push_back(groups[idx]);
+      if (!groups.empty()) out_groups.push_back(groups[idx]);
       continue;
     }
     const auto source = source_names.find(need.name);
@@ -563,7 +565,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
             .extent = part_tensor->extent,
             .readable = 0,
         });
-        out_groups.push_back(groups[idx]);
+        if (!groups.empty()) out_groups.push_back(groups[idx]);
         if (__builtin_add_overflow(payload, part_tensor->extent.bytes, &payload)) {
           return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
         }
@@ -584,7 +586,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
         .extent = found->extent,
         .readable = 0,
     });
-    out_groups.push_back(groups[idx]);
+    if (!groups.empty()) out_groups.push_back(groups[idx]);
     if (__builtin_add_overflow(payload, found->extent.bytes, &payload)) {
       return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
     }

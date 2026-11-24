@@ -1168,8 +1168,17 @@ TEST_F(GgmlOpsValidateTest, ContCopiesAsUpstreamChooses) {
       Bound(ggml_cont(context(), ggml_view_2d(context(), id_rows, 32, 2, id_rows->nb[1], 0))));
   ASSERT_TRUE(integer_pitched);
   EXPECT_EQ(*integer_pitched, ContCopy::kScalar);
-  // Unsupported BF16, and an output over its input.
-  Rejected(CheckCont(Bound(ggml_cont(context(), Typed(GGML_TYPE_BF16, 64, 2)))));
+  // BF16 copies whole when contiguous and uses the scalar kernel when strided.
+  const auto bf16 = CheckCont(Bound(ggml_cont(context(), Typed(GGML_TYPE_BF16, 64, 2))));
+  ASSERT_TRUE(bf16.has_value()) << bf16.error().detail;
+  EXPECT_EQ(*bf16, ContCopy::kMemcpy);
+  ggml_tensor* bf16_rows = Typed(GGML_TYPE_BF16, 64, 2);
+  const auto bf16_pitched = CheckCont(
+      Bound(ggml_cont(context(), ggml_view_2d(context(), bf16_rows, 32, 2, bf16_rows->nb[1], 0))));
+  ASSERT_TRUE(bf16_pitched.has_value()) << bf16_pitched.error().detail;
+  EXPECT_EQ(*bf16_pitched, ContCopy::kScalar);
+  // Unsupported I64, and an output over its input.
+  Rejected(CheckCont(Bound(ggml_cont(context(), Typed(GGML_TYPE_I64, 64, 2)))));
   ggml_tensor* heads = Typed(GGML_TYPE_F32, kHead, 4, kHeads);
   ggml_tensor* merged =
       ggml_cont_2d(context(), ggml_permute(context(), heads, 0, 2, 1, 3), kWidth, 4);

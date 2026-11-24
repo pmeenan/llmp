@@ -247,8 +247,9 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
   const auto kv_channels = kv * dim;
   const auto total_c = channels + (2 * kv_channels);
   const auto images = shape->images;
-  const auto src =
-      f.builder.Reshape(f.builder.Cont(f.input), ir::ShapeOf({pixels, total_c, images}));
+  const auto packed_input =
+      ir::IsContiguous(f.builder.tensor(f.input)) ? f.input : f.builder.Cont(f.input);
+  const auto src = f.builder.Reshape(packed_input, ir::ShapeOf({pixels, total_c, images}));
   const std::array<std::uint64_t, 4> strides{4, pixels * 4, pixels * dim * 4, pixels * total_c * 4};
   if (const auto steps = static_cast<std::uint64_t>(f.instance.params.Int("blocks")); steps != 0) {
     // F sequences of `steps` rows, row f + F j: each operand viewed
