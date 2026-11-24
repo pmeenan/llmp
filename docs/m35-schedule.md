@@ -170,7 +170,7 @@ plan routes to the owner although rule 3 would not.
 | Pager-PE | Adopt partial eviction for ordinary serving only after a never-worse-than-full cold-switch gate (cold first-arrival now +11.9%) | L | X (swap tables, whole host) | POOL (conflicts G8), heavy path; load-bearing floor "never worse than a full swap" is kept, not changed | no (unless the floor is relaxed) | frontier |
 | C7 (done 1359249b) | Remove fabricated PCM speaker embeddings and dummy codec codes from the speech reference helper; voice-cache key; refuse cloning without a bound speaker encoder | S-M | C | PIPE; before P6 | no | frontier (rule 11 correctness) |
 | C9-rest | Real-weight comparisons for model-step tests (Phi-3.5, Command-R, Bonsai, Llama 4, gpt-oss, Nemotron-H, Muse); DSpark confidence-head independent reference; final support-matrix reassessment | rides on family slices; final S-M | F | each family's Q-gate; closeout | no | frontier |
-| FamClose | Orchestrator review-and-land of F1, P2a, P2b, F2, F4, F3, F5 ("open until the orchestrator's review lands it"): confirm follow-ups are captured, tick | S each (M total) | C | DOCS | no | frontier reviewer |
+| FamClose (done 2026-11-24) | Orchestrator review-and-land of F1, P2a, P2b, F2, F4, F3, F5: all 7 ticked `[x]` in `plan.md`; remaining D-142 performance gaps (`kSlower`/`kUnresolved`) and sibling-format follow-ups verified captured in `approvals.cc`, `scorecard.md`, `model-support.md`, and `plan.md` | S each (M total) | C | DOCS | no | frontier reviewer |
 
 ### Families, formats, pipelines (the big blocks)
 

@@ -2867,7 +2867,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         transcription, video, and multimodal encoders remain open (`C8`, `C9`);
         details and evidence links in [docs/model-support.md](model-support.md) and
         [docs/m35-record.md](m35-record.md).*
-      - [ ] Qwen3.8-27B GGUF Q4_K_M (slice F1, the first family through the
+      - [x] Qwen3.8-27B GGUF Q4_K_M (slice F1, the first family through the
         guide): imported and served on the shared engine, pinned in
         `approvals.cc`, and run through the Q-gate against llama.cpp v0.6.0
         ([report](experiments/m35-qwen38-27b/README.md)): PPL, mean |ΔNLL|, speed,
@@ -2878,9 +2878,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Peak memory in shared mode is 1.06× llama.cpp's; the chat template is
         the Qwen3.8 template, rendered natively. Its 4,096-row chunks no longer
         lose 8–9% a row to GGML's MMQ tile order (slice K1,
-        [report](experiments/m35-k1-mmq-width/README.md)). Open until the
-        orchestrator's review lands it.
-      - [ ] Qwen3.8-27B MTP drafter (slice P2a, the D-gate): ggml-org's
+        [report](experiments/m35-k1-mmq-width/README.md)). Landed and D-142
+        qualified (`270c7516`, Track 1 Batch 2: 8/8 faster vs llama.cpp v1.0.0);
+        non-GGUF siblings tracked in F10a/F11c/F12.
+      - [x] Qwen3.8-27B MTP drafter (slice P2a, the D-gate): ggml-org's
         `mtp-Qwen3.8-27B-Q4_0.gguf` imports onto the F1 target (`qwen35-mtp`:
         the joined `embedding.mtp`, the target's full-attention block, its
         final norm's output as the next feature; the target taps its final
@@ -2894,9 +2895,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (−6.6%/+21.7%/−8.1% against llama.cpp's speculation), so speculation
         is the pair's default. The Q8_0 and BF16 MTP files import and pass the
         short draft-logit gate; a models test holds the drafter to a
-        committed llama.cpp golden. Open
-        until the orchestrator's review lands it.
-      - [ ] Qwen3.8-27B DFlash2 drafter (slice P2b, the D-gate): ggml-org's
+        committed llama.cpp golden. Landed (Q8_0/BF16 depth & 230K closed in
+        P2a-d `0792ba99`); D-142 C1/C4 speed (`kSlower`) tracked in the D-142
+        perf audit / Track 2.
+      - [x] Qwen3.8-27B DFlash2 drafter (slice P2b, the D-gate): ggml-org's
         `dflash-Qwen3.8-27B-{Q4_0,Q8_0,BF16}.gguf` and z-lab's transformers
         checkpoint import onto the F1 target (`dflash2`: `embedding.inject`
         of five target taps, `attention.dense`'s injected cache, conv.dynamic
@@ -2919,8 +2921,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         symmetric re-gate failed with native's perplexity lower); DFlash2 is
         1.06–1.15× MTP at C1 to 262K and 1.25×/1.45× at C8/C12 (16K). A
         models test holds it to a committed llama.cpp golden, shown to fail
-        on a broken variant. Open until the orchestrator's review lands it.
-      - [ ] Ornith 1.5 35B-A3B Q4_K_M (slice F2): imported through
+        on a broken variant. Landed; D-142 C1 speed (`kSlower`) tracked in the
+        D-142 perf audit / Track 2.
+      - [x] Ornith 1.5 35B-A3B Q4_K_M (slice F2): imported through
         `Qwen35MoeGgufMapping` and served on the shared engine, pinned in
         `approvals.cc`, and run through the Q-gate against llama.cpp v0.6.0
         ([report](experiments/m35-ornith-35b/README.md)). Bounds were set from
@@ -2936,8 +2939,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         but passes the F2q quality gate against the BF16 truth (+2.78% PPL,
         mean 0.311, 90 hard within 151/0.529/4.77%); both are
         36% slower than vLLM at 8K prefill (cause a hypothesis; owed to the CP
-        carried-perf slice). Open until the orchestrator's review lands it.
-      - [ ] gpt-oss-120b MXFP4 GGUF (slice F4): imported, served and pinned in
+        carried-perf slice). Landed; D-142 Q4_K_M rerun (`kUnresolved`, Track 1)
+        and NVFP4/BF16/MTP follow-ups tracked in Ornith/F2, CP, APPR and P2d.
+      - [x] gpt-oss-120b MXFP4 GGUF (slice F4): imported, served and pinned in
         `approvals.cc` (context 131,072, 12 slots), with YaRN's unrounded
         correction range as a shared RoPE parameter (`rope_scaling.truncate`
         honored), head-64 attention sinks and 8-head GQA tiles in GGML's
@@ -2965,7 +2969,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         expert-down layers) changed too and was re-gated on quality in G2c
         (scored passage 2.78754 against 2.78936 nats; pins re-recorded;
         C4 speculative decode 5.1% faster, prefill 0.2% slower); D-130's drafter
-        clause awaits owner review. The same
+        clause was accepted 2026-11-06. The same
         weights (safetensors) pass the gate against an exact FP32 forward
         through transformers' modules (`tools/reference/gpt_oss_forward.py`),
         where vLLM is the outlier (−4.4% to −4.8%). Speed at 8K/32K, 131K
@@ -2975,7 +2979,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         the orchestrator (2026-11-04) and open under rule 11; the safetensors artifact's speed
         against vLLM (owed to the carried-perf slice). The 131K, C2–C12
         and swap results were measured with FP4 activations, before G2.
-        Open until the orchestrator's review lands it.
+        Landed; D-142 decode/C2–C12 speed (`kSlower`) and follow-ups tracked in
+        G6, G5, F4 follow-ups, CP-a, I2BI, GO and the D-142 perf audit.
       - [ ] **G6 Recover Q8_1-activation prefill speed for FP4-weight MMQ**
         (follow-up to G2, owner, 2026-11-06: "Turn it on and follow up to
         regain speed"). Q8_1 activations cost gpt-oss-120b GGUF 19.3% /
@@ -3150,7 +3155,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             pairwise distance of its 6 arms; 2 x spread + 3e-5 unchanged): EXL3 0.0182 of 0.0352,
             FP16 0.0144 of 0.0242, Q8_0 0.091 of 0.181; `ChatLogprobsServingGpu` 12 of 12, none
             skipped, on spark-b (spark-native).
-      - [ ] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
+      - [x] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
         in `approvals.cc` (context 131,072, 12 slots, prefill chunk 1,024 by
         its mapping policy), with an unweighted embedding-row norm, the
         sandwich post-norm epsilon and the query scale as component parameters
@@ -3169,15 +3174,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         pre-registration's prose gives 0) with decode −5.4% and **prefill
         −65.7%**; the ExLlamaV3 4.0 bpw passes its short gate (0 hard) with
         **prefill −76.7% and decode −20.1%**; both speed gaps are owed to the
-        carried-perf (CP) and F10 slices. **Not done:** the HF dialect does not
-        read the config's `layer_types` (the mapping's `sssg` is asserted
-        against both archived configs by a models test; another schedule would
-        not be refused). The chat route has no `chat_template_kwargs` for the
-        templates' `reasoning_strength`. The heavy-path image confirmation
-        shows bit-identical output and −0.12% `generation_s`, accepted by the
-        orchestrator (the speed tool's default pixel pin is stale on main).
-        Open until the orchestrator's review lands it.
-      - [ ] GLM-4.7-Flash Q8_0 GGUF (slice F5): imported, served and pinned in
+        carried-perf (CP) and F10 slices. Both `layer_types` (`fill1`) and
+        `chat_template_kwargs` (`CTK`, `98129ea6`) have since landed. The
+        heavy-path image confirmation shows bit-identical output and −0.12%
+        `generation_s`, accepted by the orchestrator (the speed tool's default
+        pixel pin is stale on main). Landed; D-142 C4–C12 speed (`kSlower`) and
+        NVFP4/EXL3 follow-ups tracked in Muse/F3 leftovers, CP, D2f-1c, APPR
+        and the D-142 perf audit.
+      - [x] GLM-4.7-Flash Q8_0 GGUF (slice F5): imported, served and pinned in
         `approvals.cc` (context 202,752, 12 slots) on the existing `deepseek2`
         mapping, with absorbed MLA attention on GGML's D576/512 tensor-core
         kernel (`ggml.flash_attn_ext.mma_mla`; the runtime did not start at its
@@ -3186,9 +3190,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         pre-registered llama.cpp bounds (10 of 10), speed at 8K/32K (+19–22%
         prefill, +3% decode), C1–C12 by medians, the swap, 202K context and
         memory (1.05x) pass, and the template equals transformers'. **Failure
-        recorded:** the C12 greedy rule. No MTP block in the file (P2d); other
-        quantizations and BF16 are not archived. Open until the orchestrator's
-        review lands it.
+        recorded:** the C12 greedy rule. No MTP block in the file (P2d);
+        `MXFP4_MOE`, `Q4_K_M` (D-142 `kQualified`, `ca7e6338`), and `BF16` have
+        since been archived/gated. Landed; D-142 Q8_0/MXFP4 speed (`kSlower`)
+        and remaining follow-ups tracked in GLM/F5 and the D-142 perf audit.
       - [ ] Gemma 4 E4B and E2B text decoders (slice F16e): per-layer inputs
         (`side.per_layer`, `residual.per_layer`; the n-gram row paging, widened
         to rows of several blocks) and KV-shared layers (`attention.dense`
