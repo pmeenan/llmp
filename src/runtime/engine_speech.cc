@@ -1280,8 +1280,6 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   const std::uint32_t total_self_pos = dec_layers * ctrl.max_target_positions;
   const std::uint64_t mel_bytes_per_win =
       static_cast<std::uint64_t>(max_frames) * mel.bins * sizeof(float);
-  const std::uint64_t self_kv_bytes_per_win =
-      static_cast<std::uint64_t>(head_dim) * total_self_pos * (2ULL * dec_heads) * sizeof(float);
   std::vector<execution::SamplingCandidate> candidates;
   std::vector<float> scratch;
 
@@ -1318,9 +1316,8 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
         fail_request(r, CancelledError("transcription cancelled during execution"));
         continue;
       }
-      if (memory != nullptr && !chunk_charge.Add(*memory, mel_bytes_per_win + self_kv_bytes_per_win)) {
-        fail_request(r, api::MemoryRefusal(*memory, mel_bytes_per_win + self_kv_bytes_per_win,
-                                           "whisper window buffers"));
+      if (memory != nullptr && !chunk_charge.Add(*memory, mel_bytes_per_win)) {
+        fail_request(r, api::MemoryRefusal(*memory, mel_bytes_per_win, "whisper window buffers"));
         continue;
       }
       const auto slice = std::span<const float>(reqs[r].resampled)
@@ -1338,7 +1335,10 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       cw.port_bytes[3].resize(sizeof(std::int32_t));
       cw.port_bytes[4].resize(std::size_t{dec_layers} * sizeof(std::int32_t));
       cw.port_bytes[5].resize(std::size_t{ctrl.max_target_positions} * sizeof(float));
-      cw.port_bytes[6].assign(static_cast<std::size_t>(self_kv_bytes_per_win), std::byte{0});
+      // Port 6 (self_kv) is persistent device-only: each step writes cur_pos via
+      // cache.kv_update before self-attention, and positions > cur_pos are masked
+      // with -INFINITY (skipped before loading K/V), so no 18 MB host zero-upload
+      // is needed per window.
       cw.forced_lang = reqs[r].forced_lang;
       chunk.push_back(std::move(cw));
       if (reqs[r].remaining_windows > 0) {

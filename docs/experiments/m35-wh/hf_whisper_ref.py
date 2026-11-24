@@ -103,6 +103,33 @@ def main() -> None:
         full = " ".join(texts)
         print(f"HF_REF {name} ({dt:.3f}s): {full}")
         results.append({"file": name, "seconds": round(dt, 4), "text": full})
+    if "--c2" in sys.argv:
+        c2_names = ["lights.wav", "library.wav"]
+        c2_raw = [read_wav_mono_f32(inputs_dir / n) for n in c2_names]
+        # Warm C2 batch shape once.
+        w_chunks = [resample_linear_or_fft(w, sr, 16000)[:480000] for w, sr in c2_raw]
+        w_feats = proc(w_chunks, sampling_rate=16000, return_tensors="pt").input_features.to(
+            "cuda", dtype=torch.float16
+        )
+        with torch.no_grad():
+            _ = model.generate(
+                w_feats, language="en", task="transcribe", do_sample=False, num_beams=1
+            )
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        chunks = [resample_linear_or_fft(w, sr, 16000)[:480000] for w, sr in c2_raw]
+        feats = proc(chunks, sampling_rate=16000, return_tensors="pt").input_features.to(
+            "cuda", dtype=torch.float16
+        )
+        with torch.no_grad():
+            ids = model.generate(
+                feats, language="en", task="transcribe", do_sample=False, num_beams=1
+            )
+        decoded = [s.strip() for s in proc.batch_decode(ids, skip_special_tokens=True)]
+        torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
+        print(f"HF_REF c2_lights+library ({dt:.3f}s): [0]={decoded[0]} | [1]={decoded[1]}")
+        results.append({"file": "c2_lights+library", "seconds": round(dt, 4), "text": " | ".join(decoded)})
     print("JSON:" + json.dumps(results))
 
 

@@ -5488,6 +5488,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kInstanceNormAffineName;
     case FusedKind::kSnakeAlpha:
       return Selected(id) == kSnakeAlphaName;
+    case FusedKind::kSnakeBeta:
+      return Selected(id) == kSnakeBetaName;
     case FusedKind::kWeightNorm:
       return Selected(id) == kWeightNormName;
     case FusedKind::kBlockMix:
@@ -6905,6 +6907,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kSnakeBeta: {
+      ggml_tensor* t = SnakeBeta(c_, src(0), src(1), src(2));
+      if (t == nullptr) return Refused("snake_beta operands missing");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "snake_beta"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kWeightNorm: {
       ggml_tensor* t = WeightNorm(c_, src(0), src(1));
       if (t == nullptr) return Refused("weight_norm operands missing");
@@ -7954,19 +7964,15 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kLayerNormModulateSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
-          n.key == ir::Fused(FusedKind::kSsmScan) ||
-          n.key == ir::Fused(FusedKind::kSsmGateNorm) ||
+          n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kSsmGateNorm) ||
           n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kLstm) ||
           n.key == ir::Fused(FusedKind::kInstanceNormAffine) ||
-          n.key == ir::Fused(FusedKind::kSnakeAlpha) ||
-          n.key == ir::Fused(FusedKind::kWeightNorm) ||
-          n.key == ir::Fused(FusedKind::kBlockMix) ||
+          n.key == ir::Fused(FusedKind::kSnakeAlpha) || n.key == ir::Fused(FusedKind::kSnakeBeta) ||
+          n.key == ir::Fused(FusedKind::kWeightNorm) || n.key == ir::Fused(FusedKind::kBlockMix) ||
           n.key == ir::Fused(FusedKind::kWriteSlots) ||
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
-          n.key == ir::Fused(FusedKind::kTanhGateMix) ||
-          n.key == ir::Fused(FusedKind::kL2Clip) ||
-          n.key == ir::Fused(FusedKind::kRelu2) ||
-          n.key == ir::Fused(FusedKind::kShortConv) ||
+          n.key == ir::Fused(FusedKind::kTanhGateMix) || n.key == ir::Fused(FusedKind::kL2Clip) ||
+          n.key == ir::Fused(FusedKind::kRelu2) || n.key == ir::Fused(FusedKind::kShortConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention) ||
           n.key == ir::Fused(FusedKind::kStatelessAttention))
         return true;

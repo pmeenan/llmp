@@ -193,6 +193,7 @@ enum class LlmpOp : std::uint8_t {
   kLstm,
   kInstanceNormAffine,
   kSnakeAlpha,
+  kSnakeBeta,
   kWeightNorm,
   kSample,
   kNvfp4Gemm,
@@ -1483,6 +1484,7 @@ inline constexpr std::int64_t kConvGemmMaxTaps = 64;
 inline constexpr const char* kLstmName = "llmp.lstm";
 inline constexpr const char* kInstanceNormAffineName = "llmp.instance_norm_affine";
 inline constexpr const char* kSnakeAlphaName = "llmp.snake_alpha";
+inline constexpr const char* kSnakeBetaName = "llmp.snake_beta";
 inline constexpr const char* kWeightNormName = "llmp.weight_norm";
 // A direct 1-D convolution, one thread an output, the group's channels and
 // the taps summed in F32: `kernel` [K, IC / g, OC], `x` [T, IC, N].
@@ -1519,6 +1521,10 @@ std::expected<void, KernelFailure> RunInstanceNormAffine(LaunchContext& launch, 
 ggml_tensor* SnakeAlpha(ggml_context* context, ggml_tensor* x, ggml_tensor* alpha);
 std::expected<void, KernelFailure> CheckSnakeAlpha(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSnakeAlpha(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* SnakeBeta(ggml_context* context, ggml_tensor* x, ggml_tensor* alpha,
+                       ggml_tensor* beta);
+std::expected<void, KernelFailure> CheckSnakeBeta(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSnakeBeta(LaunchContext& launch, ggml_tensor* node);
 ggml_tensor* WeightNorm(ggml_context* context, ggml_tensor* v, ggml_tensor* g);
 std::expected<void, KernelFailure> CheckWeightNorm(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunWeightNorm(LaunchContext& launch, ggml_tensor* node);

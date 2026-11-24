@@ -114,6 +114,10 @@ constexpr std::array<Rule, 1> kFillRules = {
     {{.operand = ex::kOutputOperand, .encodings = kF32F16, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kF32Binary = {{{.operand = 0, .encodings = kF32, .layouts = kDense},
                                              {.operand = 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kF32Ternary = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kSpatialConvRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -5040,6 +5044,19 @@ bool AcceptsSnakeAlpha(const ex::CapabilityQuery& q) {
          x->ne[2] * x->ne[3] <= 65535 &&
          x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3] <= static_cast<std::uint64_t>(INT32_MAX);
 }
+bool AcceptsSnakeBeta(const ex::CapabilityQuery& q) {
+  const auto* x = Operand(q, 0);
+  const auto* a = Operand(q, 1);
+  const auto* b = Operand(q, 2);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !SpatialPackedF32(x) || !SpatialPackedF32(a) || !SpatialPackedF32(b) ||
+      !SpatialPackedF32(o))
+    return false;
+  return x->ne == o->ne && a->ne[0] == 1 && a->ne[1] == 1 && a->ne[2] == x->ne[2] &&
+         a->ne[3] == 1 && b->ne[0] == 1 && b->ne[1] == 1 && b->ne[2] == x->ne[2] && b->ne[3] == 1 &&
+         x->ne[2] * x->ne[3] <= 65535 &&
+         x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3] <= static_cast<std::uint64_t>(INT32_MAX);
+}
 bool AcceptsWeightNorm(const ex::CapabilityQuery& q) {
   const auto* v = Operand(q, 0);
   const auto* g = Operand(q, 1);
@@ -5633,6 +5650,8 @@ const std::array kEntries = {
           Cap(F(FusedKind::kInstanceNormAffine), kF32Binary, &AcceptsInstanceNormAffine, false),
           kBuilt},
     Entry{kSnakeAlphaName, Cap(F(FusedKind::kSnakeAlpha), kF32Binary, &AcceptsSnakeAlpha, false),
+          kBuilt},
+    Entry{kSnakeBetaName, Cap(F(FusedKind::kSnakeBeta), kF32Ternary, &AcceptsSnakeBeta, false),
           kBuilt},
     Entry{kWeightNormName, Cap(F(FusedKind::kWeightNorm), kF32Binary, &AcceptsWeightNorm, false),
           kBuilt},

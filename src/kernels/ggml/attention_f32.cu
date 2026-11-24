@@ -1629,7 +1629,7 @@ __global__ void FlashDecodeF32D64TransposedKernel(const float* __restrict__ q_al
                                                   int kv_heads, float scale, std::size_t k_nb0,
                                                   std::size_t k_nb2, std::size_t v_nb0,
                                                   std::size_t v_nb2, std::size_t m_nb0) {
-  constexpr int kWarps = 8;
+  constexpr int kWarps = 16;
   __shared__ float s_q[kD64];
   __shared__ float s_m[kWarps];
   __shared__ float s_l[kWarps];
@@ -1780,7 +1780,7 @@ std::expected<void, KernelFailure> AttentionF32D64(LaunchContext& launch, ggml_t
     cudaStream_t stream = context.stream();
     if (nq == 1) {
       if (kv_transposed) {
-        FlashDecodeF32D64TransposedKernel<<<static_cast<unsigned>(heads), 256, 0, stream>>>(
+        FlashDecodeF32D64TransposedKernel<<<static_cast<unsigned>(heads), 512, 0, stream>>>(
             q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nk, heads, kv_heads, scale, k->nb[0], k->nb[2],
             v->nb[0], v->nb[2], m_nb0);
       } else {

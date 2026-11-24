@@ -663,6 +663,12 @@ LLMP_GGML_RECIPE(kSnakeAlphaName, llmp::ir::Fused(llmp::ir::FusedKind::kSnakeAlp
                  ([](ConstNodes n) { return CheckSnakeAlpha(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSnakeAlpha(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(
+    kSnakeBetaName, llmp::ir::Fused(llmp::ir::FusedKind::kSnakeBeta),
+    "llmpalooza fused SnakeBeta activation: x + sin(exp(alpha) * x)^2 / (exp(beta) + 1e-9)", 1,
+    ([](ConstNodes n) { return CheckSnakeBeta(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunSnakeBeta(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kWeightNormName, llmp::ir::Fused(llmp::ir::FusedKind::kWeightNorm),
                  "llmpalooza fused PyTorch weight_norm(dim=0): v * (g / ||v||_2)", 1,
                  ([](ConstNodes n) { return CheckWeightNorm(n[0]); }),

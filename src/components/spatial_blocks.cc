@@ -878,7 +878,7 @@ std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) 
                                                   nk * layers * 2 * kv_channels * 4};
     const auto kv_plane = ir::ShapeOf({nk, dim, kv});
     const std::uint64_t layer_off = layer * nk * 2 * kv_channels * 4;
-    k = b.Cont(b.Transpose(b.View(kv_src, kv_plane, kv_strides, layer_off)));
+    k = b.Transpose(b.View(kv_src, kv_plane, kv_strides, layer_off));
     v = b.Transpose(b.View(kv_src, kv_plane, kv_strides, layer_off + (nk * kv_channels * 4)));
   }
 

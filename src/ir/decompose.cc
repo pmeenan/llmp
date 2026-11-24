@@ -919,6 +919,30 @@ Outputs DecomposeSnakeAlpha(D& d, const ParamBytes& /*params*/) {
   return One(b.Add(x, b.Div(b.Mul(sine, sine), alpha)));
 }
 
+Outputs DecomposeSnakeBeta(D& d, const ParamBytes& /*params*/) {
+  if (!d.need(3, 3)) return {};
+  Builder& b = d.b();
+  const TensorId x = d.Packed(d.s(0));
+  const TensorId alpha = d.Packed(d.s(1));
+  const TensorId beta = d.Packed(d.s(2));
+  const TensorDesc& xd = d.t(x);
+  const TensorDesc& ad = d.t(alpha);
+  const TensorDesc& bd = d.t(beta);
+  if (!d.check(ad.ne(0) == 1 && ad.ne(1) == 1 && ad.ne(2) == xd.ne(2) && ad.ne(3) == 1 &&
+                   bd.ne(0) == 1 && bd.ne(1) == 1 && bd.ne(2) == xd.ne(2) && bd.ne(3) == 1,
+               GraphError::kShape,
+               "snake_beta expects x [W, H, C, N], alpha [1, 1, C, 1], and beta [1, 1, C, 1]")) {
+    return {};
+  }
+  constexpr float kSnakeFloor = 1.0e-9F;
+  const TensorId exp_a = b.Unary(alpha, UnaryFn::kExp);
+  const TensorId exp_b = b.Unary(beta, UnaryFn::kExp);
+  const TensorId inv =
+      b.Div(b.Fill(ShapeOf({1, 1, xd.ne(2), 1}), 1.0F), b.Scale(exp_b, 1.0F, kSnakeFloor));
+  const TensorId sine = b.Unary(b.Mul(x, exp_a), UnaryFn::kSin);
+  return One(b.Add(x, b.Mul(b.Mul(sine, sine), inv)));
+}
+
 Outputs DecomposeWeightNorm(D& d, const ParamBytes& /*params*/) {
   if (!d.need(2, 2)) return {};
   Builder& b = d.b();
@@ -2988,7 +3012,7 @@ Outputs Attention(D& d, const AttnParams& p) {
                : b.Convert(id, format::Encoding::kF32);
   };
   const auto q = f32(d.s(0));
-  const auto k = f32(d.s(1));
+  const auto k = d.Packed(f32(d.s(1)));
   const auto v = f32(d.s(2));
   auto scores = b.MatMul(k, q, ProductParams{.accumulate = p.accumulate});
   float scale = p.scale;

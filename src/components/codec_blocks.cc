@@ -688,14 +688,10 @@ std::expected<SpatialValue, std::string> SnakeEmit(SpatialFragment& f) {
     return std::unexpected("a snake activation's operands differ");
   auto& b = f.builder;
   const auto c = out->channels;
-  const auto alpha = b.Unary(PerChannel(b, f.weights[0], c), ir::UnaryFn::kExp);
-  const auto beta = b.Unary(PerChannel(b, f.weights[1], c), ir::UnaryFn::kExp);
-  const auto inverse =
-      b.Div(b.Fill(ir::ShapeOf({1, 1, c, 1}), 1.0F), b.Scale(beta, 1.0F, kSnakeFloor));
+  const auto alpha = PerChannel(b, f.weights[0], c);
+  const auto beta = PerChannel(b, f.weights[1], c);
   const auto x = b.Cont(f.input);
-  const auto sine = b.Unary(b.Mul(x, alpha), ir::UnaryFn::kSin);
-  const auto wave = b.Mul(sine, sine);
-  return SpatialValue{b.Add(x, b.Mul(wave, inverse)), *out};
+  return SpatialValue{b.Fused(ir::FusedKind::kSnakeBeta, std::array{x, alpha, beta}).ids[0], *out};
 }
 std::expected<void, std::string> SnakeReference(SpatialRefIO& io) {
   auto out = SnakeShape(io.instance, io.shape, io.auxiliary_shape);

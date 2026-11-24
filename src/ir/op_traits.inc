@@ -632,6 +632,10 @@ LLMP_FUSED(kInstanceNormAffine, "instance_norm_affine", sizeof(InstanceNormAffin
 // x + (sin(alpha * x)^2) / alpha.
 LLMP_FUSED(kSnakeAlpha, "snake_alpha", 0, 2, 2, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeSnakeAlpha, kDecomposition, 0, -1, -1)
+// (x [W, H, C, N], alpha [1, 1, C, 1], beta [1, 1, C, 1]): log-space SnakeBeta activation:
+// x + (sin(exp(alpha) * x)^2) / (exp(beta) + 1e-9).
+LLMP_FUSED(kSnakeBeta, "snake_beta", 0, 3, 3, InferFused, ValidateNone, kFixed, kWhole, true,
+           DecomposeSnakeBeta, kDecomposition, 0, -1, -1)
 // (v [inner, outer], g [1, outer]): PyTorch weight_norm(dim=0):
 // out[i, o] = v[i, o] * (g[0, o] / sqrt(sum_j v[j, o]^2)).
 LLMP_FUSED(kWeightNorm, "weight_norm", 0, 2, 2, InferFused, ValidateNone, kFixed, kWhole, true,

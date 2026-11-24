@@ -309,6 +309,31 @@ TEST_F(WhisperGpuTest, TranscribesRealSpeechAndBatches) {
   EXPECT_EQ(bres[0]->text, lights_single);
   EXPECT_EQ(bres[1]->text, library_single);
 
+  // 2a. Warmed C2 batch (lights.wav + library.wav): 2 warm-ups to capture C2 graphs,
+  // then timed C2 run matching HF transformers --c2.
+  for (int w = 0; w < 2; ++w) {
+    TestExchange wx_a, wx_b;
+    const std::array<rt::api::Exchange*, 2> wex{&wx_a, &wx_b};
+    auto wres = backend.TranscribeAudioBatch(batch, wex);
+    ASSERT_EQ(wres.size(), 2U);
+    ASSERT_TRUE(wres[0].has_value() && wres[1].has_value());
+  }
+  {
+    TestExchange cx_a, cx_b;
+    const std::array<rt::api::Exchange*, 2> cex{&cx_a, &cx_b};
+    const auto tc0 = std::chrono::steady_clock::now();
+    auto cres = backend.TranscribeAudioBatch(batch, cex);
+    const double csecs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+    ASSERT_EQ(cres.size(), 2U);
+    ASSERT_TRUE(cres[0].has_value()) << cres[0].error().message;
+    ASSERT_TRUE(cres[1].has_value()) << cres[1].error().message;
+    EXPECT_EQ(cres[0]->text, lights_single);
+    EXPECT_EQ(cres[1]->text, library_single);
+    std::printf("WHISPER c2_lights+library (%.3fs wall): [0]=%s | [1]=%s\n", csecs,
+                cres[0]->text.c_str(), cres[1]->text.c_str());
+  }
+
   // 2b. Consecutive transcription zero-state-leak check: re-transcribing
   // lights.wav immediately after the 41.5s multi-window garden+forecast.wav
   // must produce identical text with no KV cache bleed.

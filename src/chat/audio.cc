@@ -10,6 +10,8 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <numbers>
 #include <numeric>
 #include <optional>
@@ -229,6 +231,133 @@ double MelToHzSlaney(double mel) {
   return mel * kFSp;
 }
 
+// Cached Whisper log-mel tables (window, sparse Slaney filterbank, 2D DFT twiddles)
+// keyed by MelSpec geometry so repeated windows/requests do not rebuild trig tables.
+struct WhisperMelPlan {
+  std::uint32_t rate = 0;
+  std::uint32_t frame = 0;
+  std::uint32_t fft = 0;
+  std::uint32_t bins = 0;
+  double min_hz = 0.0;
+  double max_hz = 0.0;
+  std::size_t m_fac = 1;
+  std::size_t n_fac = 1;
+  struct MelBin {
+    std::size_t first = 0;
+    std::vector<double> weights;
+  };
+  std::vector<float> win_f;
+  std::vector<MelBin> filters;
+  std::vector<float> tw_n_re, tw_n_im;
+  std::vector<float> tw_m_re, tw_m_im;
+  std::vector<float> tw_mn_re, tw_mn_im;
+};
+
+std::shared_ptr<const WhisperMelPlan> GetWhisperMelPlan(const MelSpec& spec) {
+  static std::mutex mu;
+  static std::shared_ptr<const WhisperMelPlan> cached;
+  {
+    const std::scoped_lock lock(mu);
+    if (cached && cached->rate == spec.rate && cached->frame == spec.frame &&
+        cached->fft == spec.fft && cached->bins == spec.bins && cached->min_hz == spec.min_hz &&
+        cached->max_hz == spec.max_hz) {
+      return cached;
+    }
+  }
+  auto plan = std::make_shared<WhisperMelPlan>();
+  plan->rate = spec.rate;
+  plan->frame = spec.frame;
+  plan->fft = spec.fft;
+  plan->bins = spec.bins;
+  plan->min_hz = spec.min_hz;
+  plan->max_hz = spec.max_hz;
+  const std::size_t n_fft = spec.fft;
+  const std::size_t n_bins = (n_fft / 2) + 1;
+
+  plan->win_f.resize(spec.frame);
+  for (std::uint32_t i = 0; i < spec.frame; ++i)
+    plan->win_f[i] =
+        static_cast<float>(0.5 * (1.0 - std::cos(2.0 * std::numbers::pi * i / spec.frame)));
+
+  const double mel_min = HzToMelSlaney(spec.min_hz);
+  const double mel_max = HzToMelSlaney(spec.max_hz);
+  std::vector<double> hz_pts(spec.bins + 2);
+  for (std::size_t i = 0; i < hz_pts.size(); ++i) {
+    const double m = mel_min + ((mel_max - mel_min) * static_cast<double>(i) /
+                                static_cast<double>(spec.bins + 1));
+    hz_pts[i] = MelToHzSlaney(m);
+  }
+  plan->filters.resize(spec.bins);
+  const double nyquist = static_cast<double>(spec.rate) / 2.0;
+  std::vector<double> row(n_bins);
+  for (std::uint32_t m = 0; m < spec.bins; ++m) {
+    const double f_lo = hz_pts[m];
+    const double f_mid = hz_pts[m + 1];
+    const double f_hi = hz_pts[m + 2];
+    const double enorm = 2.0 / (f_hi - f_lo);
+    std::size_t first = n_bins;
+    std::size_t last = 0;
+    std::ranges::fill(row, 0.0);
+    for (std::size_t k = 0; k < n_bins; ++k) {
+      const double f = nyquist * static_cast<double>(k) / static_cast<double>(n_bins - 1);
+      const double down = (f - f_lo) / (f_mid - f_lo);
+      const double up = (f_hi - f) / (f_hi - f_mid);
+      const double w = std::max(0.0, std::min(down, up)) * enorm;
+      if (w > 0.0) {
+        if (first == n_bins) first = k;
+        last = k + 1;
+        row[k] = w;
+      }
+    }
+    if (first < last) {
+      plan->filters[m].first = first;
+      plan->filters[m].weights.assign(row.begin() + static_cast<std::ptrdiff_t>(first),
+                                      row.begin() + static_cast<std::ptrdiff_t>(last));
+    }
+  }
+
+  std::size_t m_fac = 1;
+  for (std::size_t d = 2; d * d <= n_fft; ++d) {
+    if (n_fft % d == 0) m_fac = d;
+  }
+  const std::size_t n_fac = n_fft / m_fac;
+  plan->m_fac = m_fac;
+  plan->n_fac = n_fac;
+  plan->tw_n_re.resize(n_fac * n_fac);
+  plan->tw_n_im.resize(n_fac * n_fac);
+  for (std::size_t k = 0; k < n_fac; ++k) {
+    for (std::size_t n = 0; n < n_fac; ++n) {
+      const double a =
+          -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(n_fac);
+      plan->tw_n_re[(k * n_fac) + n] = static_cast<float>(std::cos(a));
+      plan->tw_n_im[(k * n_fac) + n] = static_cast<float>(std::sin(a));
+    }
+  }
+  plan->tw_m_re.resize(m_fac * m_fac);
+  plan->tw_m_im.resize(m_fac * m_fac);
+  for (std::size_t k = 0; k < m_fac; ++k) {
+    for (std::size_t n = 0; n < m_fac; ++n) {
+      const double a =
+          -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(m_fac);
+      plan->tw_m_re[(k * m_fac) + n] = static_cast<float>(std::cos(a));
+      plan->tw_m_im[(k * m_fac) + n] = static_cast<float>(std::sin(a));
+    }
+  }
+  plan->tw_mn_re.resize(m_fac * n_fac);
+  plan->tw_mn_im.resize(m_fac * n_fac);
+  for (std::size_t k = 0; k < n_fac; ++k) {
+    for (std::size_t m = 0; m < m_fac; ++m) {
+      const double a =
+          -2.0 * std::numbers::pi * static_cast<double>(k * m) / static_cast<double>(n_fft);
+      plan->tw_mn_re[(k * m_fac) + m] = static_cast<float>(std::cos(a));
+      plan->tw_mn_im[(k * m_fac) + m] = static_cast<float>(std::sin(a));
+    }
+  }
+  const std::scoped_lock lock(mu);
+  cached = plan;
+  return plan;
+}
+
 // Compute Whisper log-mel spectrogram matching HF WhisperFeatureExtractor:
 // right zero-pad to window, reflect pad by fft/2, periodic Hann window,
 // power spectrum |STFT|^2, drop last frame, Slaney mel filterbank with area
@@ -253,125 +382,58 @@ std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const flo
     return Bad("whisper log-mel dimensions overflow");
   }
 
-  // Build padded signal: [0..n_samples) zero-padded on right, then reflect-padded by `pad` on both
-  // sides (matching torch.stft(center=True, pad_mode="reflect")).
-  std::vector<float> base(static_cast<std::size_t>(n_samples), 0.0F);
-  const std::size_t copy_n = std::min<std::size_t>(samples.size(), base.size());
-  std::copy_n(samples.begin(), copy_n, base.begin());
-
-  std::vector<float> padded(padded_size, 0.0F);
+  // Build padded signal directly without a separate `base` allocation:
+  // [0..n_samples) zero-padded on right, reflect-padded by `pad` on both sides.
+  const auto n_samp = static_cast<std::size_t>(n_samples);
+  const std::size_t copy_n = std::min<std::size_t>(samples.size(), n_samp);
+  const std::size_t nonzero_end = copy_n < n_samp ? (pad + copy_n) : padded_size;
+  const std::size_t active_padded = std::min(padded_size, nonzero_end + n_fft);
+  std::vector<float> padded(active_padded, 0.0F);
+  const auto base_at = [&](std::size_t idx) -> float { return idx < copy_n ? samples[idx] : 0.0F; };
   for (std::size_t i = 0; i < pad; ++i) {
-    const std::size_t src = base.size() > 1 ? std::min(pad - i, base.size() - 1) : 0;
-    padded[i] = base[src];
+    const std::size_t src = n_samp > 1 ? std::min(pad - i, n_samp - 1) : 0;
+    padded[i] = base_at(src);
   }
-  std::copy(base.begin(), base.end(), padded.begin() + static_cast<std::ptrdiff_t>(pad));
-  for (std::size_t i = 0; i < pad; ++i) {
-    const std::size_t src = base.size() > (i + 1) ? base.size() - 2 - i : 0;
-    padded[pad + base.size() + i] = base[src];
-  }
-
-  // Periodic Hann window of length spec.frame (400 for Whisper).
-  std::vector<double> window(spec.frame);
-  for (std::uint32_t i = 0; i < spec.frame; ++i)
-    window[i] = 0.5 * (1.0 - std::cos(2.0 * std::numbers::pi * i / spec.frame));
-
-  // Slaney mel filterbank with Slaney area normalization (2 / (f_right - f_left)).
-  const double mel_min = HzToMelSlaney(spec.min_hz);
-  const double mel_max = HzToMelSlaney(spec.max_hz);
-  std::vector<double> hz_pts(spec.bins + 2);
-  for (std::size_t i = 0; i < hz_pts.size(); ++i) {
-    const double m = mel_min + ((mel_max - mel_min) * static_cast<double>(i) /
-                                static_cast<double>(spec.bins + 1));
-    hz_pts[i] = MelToHzSlaney(m);
-  }
-  // Sparse representation per mel bin (non-zero range [lo, hi)) for fast projection.
-  struct MelBin {
-    std::size_t first = 0;
-    std::vector<double> weights;
-  };
-  std::vector<MelBin> filters(spec.bins);
-  const double nyquist = static_cast<double>(spec.rate) / 2.0;
-  for (std::uint32_t m = 0; m < spec.bins; ++m) {
-    const double f_lo = hz_pts[m];
-    const double f_mid = hz_pts[m + 1];
-    const double f_hi = hz_pts[m + 2];
-    const double enorm = 2.0 / (f_hi - f_lo);
-    std::size_t first = n_bins;
-    std::size_t last = 0;
-    std::vector<double> row(n_bins, 0.0);
-    for (std::size_t k = 0; k < n_bins; ++k) {
-      const double f = nyquist * static_cast<double>(k) / static_cast<double>(n_bins - 1);
-      const double down = (f - f_lo) / (f_mid - f_lo);
-      const double up = (f_hi - f) / (f_hi - f_mid);
-      const double w = std::max(0.0, std::min(down, up)) * enorm;
-      if (w > 0.0) {
-        if (first == n_bins) first = k;
-        last = k + 1;
-        row[k] = w;
-      }
-    }
-    if (first < last) {
-      filters[m].first = first;
-      filters[m].weights.assign(row.begin() + static_cast<std::ptrdiff_t>(first),
-                                row.begin() + static_cast<std::ptrdiff_t>(last));
+  std::copy_n(samples.begin(), copy_n, padded.begin() + static_cast<std::ptrdiff_t>(pad));
+  if (copy_n + pad > n_samp) {
+    for (std::size_t i = 0; i < pad; ++i) {
+      const std::size_t src = n_samp > (i + 1) ? n_samp - 2 - i : 0;
+      padded[pad + n_samp + i] = base_at(src);
     }
   }
 
-  // Factor n_fft = M * N for fast 2D Cooley-Tukey DFT (e.g. 400 = 16 * 25).
-  std::size_t m_fac = 1;
-  for (std::size_t d = 2; d * d <= n_fft; ++d) {
-    if (n_fft % d == 0) m_fac = d;
-  }
-  const std::size_t n_fac = n_fft / m_fac;
-  std::vector<float> tw_n_re(n_fac * n_fac), tw_n_im(n_fac * n_fac);
-  for (std::size_t k = 0; k < n_fac; ++k) {
-    for (std::size_t n = 0; n < n_fac; ++n) {
-      const double a =
-          -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(n_fac);
-      tw_n_re[(k * n_fac) + n] = static_cast<float>(std::cos(a));
-      tw_n_im[(k * n_fac) + n] = static_cast<float>(std::sin(a));
-    }
-  }
-  std::vector<float> tw_m_re(m_fac * m_fac), tw_m_im(m_fac * m_fac);
-  for (std::size_t k = 0; k < m_fac; ++k) {
-    for (std::size_t n = 0; n < m_fac; ++n) {
-      const double a =
-          -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(m_fac);
-      tw_m_re[(k * m_fac) + n] = static_cast<float>(std::cos(a));
-      tw_m_im[(k * m_fac) + n] = static_cast<float>(std::sin(a));
-    }
-  }
-  std::vector<float> tw_mn_re(m_fac * n_fac), tw_mn_im(m_fac * n_fac);
-  for (std::size_t k = 0; k < n_fac; ++k) {
-    for (std::size_t m = 0; m < m_fac; ++m) {
-      const double a =
-          -2.0 * std::numbers::pi * static_cast<double>(k * m) / static_cast<double>(n_fft);
-      tw_mn_re[(k * m_fac) + m] = static_cast<float>(std::cos(a));
-      tw_mn_im[(k * m_fac) + m] = static_cast<float>(std::sin(a));
-    }
-  }
-  std::vector<float> win_f(spec.frame);
-  for (std::uint32_t i = 0; i < spec.frame; ++i) win_f[i] = static_cast<float>(window[i]);
+  const auto plan = GetWhisperMelPlan(spec);
+  const std::size_t m_fac = plan->m_fac;
+  const std::size_t n_fac = plan->n_fac;
+  const auto& win_f = plan->win_f;
+  const auto& filters = plan->filters;
+  const auto& tw_n_re = plan->tw_n_re;
+  const auto& tw_n_im = plan->tw_n_im;
+  const auto& tw_m_re = plan->tw_m_re;
+  const auto& tw_m_im = plan->tw_m_im;
+  const auto& tw_mn_re = plan->tw_mn_re;
+  const auto& tw_mn_im = plan->tw_mn_im;
 
-  std::vector<float> x(n_fft, 0.0F);
+  std::vector<float> x_t(n_fft, 0.0F);
   std::vector<float> s1_re(n_fft), s1_im(n_fft);
   std::vector<double> power(n_bins);
   const double floor_log10 = std::log10(spec.mel_floor);
   std::vector<float> out(out_size, static_cast<float>(floor_log10));
   double max_val = floor_log10;
 
-  // Frames starting at or past `nonzero_end` lie wholly in the zero-padded tail
-  // (after right-side reflect padding of `base`, which is zero past `copy_n`).
-  const std::size_t nonzero_end =
-      copy_n < n_samples ? (pad + copy_n) : padded_size;
-
   for (std::uint64_t t = 0; t < frames; ++t) {
     const std::size_t start = static_cast<std::size_t>(t * spec.hop);
     if (start >= nonzero_end) continue;
-    std::ranges::fill(x, 0.0F);
-    for (std::uint32_t i = 0; i < spec.frame; ++i) x[i] = padded[start + i] * win_f[i];
+    // Transpose windowed input into [m_fac, n_fac] so Stage 1 dot products are unit-stride.
+    if (spec.frame < n_fft) std::ranges::fill(x_t, 0.0F);
+    for (std::size_t n2 = 0; n2 < n_fac; ++n2) {
+      for (std::size_t m = 0; m < m_fac; ++m) {
+        const std::size_t idx = (n2 * m_fac) + m;
+        x_t[(m * n_fac) + n2] = idx < spec.frame ? padded[start + idx] * win_f[idx] : 0.0F;
+      }
+    }
 
-    // Stage 1: m_fac real-input DFTs of length n_fac along stride m_fac.
+    // Stage 1: m_fac real-input DFTs of length n_fac along contiguous rows of x_t.
     for (std::size_t k2 = 0; k2 < n_fac; ++k2) {
       const float* row_re = &tw_n_re[k2 * n_fac];
       const float* row_im = &tw_n_im[k2 * n_fac];
@@ -380,10 +442,11 @@ std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const flo
       float* dst_re = &s1_re[k2 * m_fac];
       float* dst_im = &s1_im[k2 * m_fac];
       for (std::size_t m = 0; m < m_fac; ++m) {
+        const float* xm = &x_t[m * n_fac];
         float sr = 0.0F;
         float si = 0.0F;
         for (std::size_t n2 = 0; n2 < n_fac; ++n2) {
-          const float xv = x[(n2 * m_fac) + m];
+          const float xv = xm[n2];
           sr += xv * row_re[n2];
           si += xv * row_im[n2];
         }

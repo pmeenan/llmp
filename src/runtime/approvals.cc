@@ -4411,7 +4411,7 @@ constexpr std::array kSpeechApprovals{
                    .sources = {},
                    .spec = "13601afb6ba8ea47e7ee04401cd8544a4e24c4ba695c7bd3623c587a35037165",
                    .components = kQwen3Tts06bCustomVoiceComponents,
-                   .performance = PerformanceStatus::kSlower},
+                   .performance = PerformanceStatus::kQualified},
     SpeechApproval{.name = "whisper-large-v3-turbo",
                    .label = "WhisperLargeV3Turbo",
                    .architecture = "WhisperForConditionalGeneration",

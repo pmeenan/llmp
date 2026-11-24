@@ -851,6 +851,37 @@ __global__ void SnakeAlphaKernel(const float* __restrict__ x, const float* __res
   }
 }
 
+__global__ void SnakeBetaKernel(const float* __restrict__ x, const float* __restrict__ alpha,
+                                const float* __restrict__ beta, float* __restrict__ out,
+                                std::int64_t plane, int channels) {
+  const int row_idx = static_cast<int>(blockIdx.y);
+  const int c = row_idx % channels;
+  const float a = expf(alpha[c]);
+  const float inv_b = 1.0f / (expf(beta[c]) + 1.0e-9f);
+  const float* __restrict__ row = x + (static_cast<std::int64_t>(row_idx) * plane);
+  float* __restrict__ out_row = out + (static_cast<std::int64_t>(row_idx) * plane);
+  const bool vec4 = (plane % 4) == 0 && (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
+                    (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
+  const std::int64_t idx = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (vec4) {
+    const std::int64_t p4 = plane / 4;
+    if (idx >= p4) return;
+    const float4 v = reinterpret_cast<const float4*>(row)[idx];
+    const float s0 = sinf(v.x * a);
+    const float s1 = sinf(v.y * a);
+    const float s2 = sinf(v.z * a);
+    const float s3 = sinf(v.w * a);
+    reinterpret_cast<float4*>(out_row)[idx] =
+        make_float4(fmaf(s0 * s0, inv_b, v.x), fmaf(s1 * s1, inv_b, v.y), fmaf(s2 * s2, inv_b, v.z),
+                    fmaf(s3 * s3, inv_b, v.w));
+  } else {
+    if (idx >= plane) return;
+    const float xv = row[idx];
+    const float s = sinf(xv * a);
+    out_row[idx] = fmaf(s * s, inv_b, xv);
+  }
+}
+
 __global__ void WeightNormKernel(const float* __restrict__ v, const float* __restrict__ g,
                                  float* __restrict__ out, int inner) {
   constexpr int kWarps = 8;  // 256 threads
@@ -943,6 +974,27 @@ std::expected<void, KernelFailure> RunSnakeAlpha(LaunchContext& launch, ggml_ten
     SnakeAlphaKernel<<<grid, kThreads, 0, context.stream()>>>(
         static_cast<const float*>(x->data), static_cast<const float*>(alpha->data),
         static_cast<float*>(node->data), plane, static_cast<int>(x->ne[2]));
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunSnakeBeta(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckSnakeBeta(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* alpha = node->src[1];
+    const ggml_tensor* beta = node->src[2];
+    const std::int64_t plane = x->ne[0] * x->ne[1];
+    const unsigned rows = static_cast<unsigned>(x->ne[2] * x->ne[3]);
+    const bool vec4 = (plane % 4) == 0 && (reinterpret_cast<std::uintptr_t>(x->data) % 16U) == 0U &&
+                      (reinterpret_cast<std::uintptr_t>(node->data) % 16U) == 0U;
+    const std::int64_t items = vec4 ? (plane / 4) : plane;
+    const unsigned bx = static_cast<unsigned>((items + kThreads - 1) / kThreads);
+    const dim3 grid(bx, rows, 1);
+    SnakeBetaKernel<<<grid, kThreads, 0, context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<const float*>(alpha->data),
+        static_cast<const float*>(beta->data), static_cast<float*>(node->data), plane,
+        static_cast<int>(x->ne[2]));
     CUDA_CHECK(cudaGetLastError());
   });
 }

@@ -139,6 +139,7 @@ constinit std::array kTagConvTranspose1dGemm = std::to_array("llmp.conv_transpos
 constinit std::array kTagLstm = std::to_array("llmp.lstm");
 constinit std::array kTagInstanceNormAffine = std::to_array("llmp.instance_norm_affine");
 constinit std::array kTagSnakeAlpha = std::to_array("llmp.snake_alpha");
+constinit std::array kTagSnakeBeta = std::to_array("llmp.snake_beta");
 constinit std::array kTagWeightNorm = std::to_array("llmp.weight_norm");
 constinit std::array kTagDsv4Route = std::to_array("llmp.moe.sigmoid_route");
 constinit std::array kTagVideoRope = std::to_array("llmp.rope.video_multi");
@@ -302,6 +303,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagLstm.data(), LlmpOp::kLstm},
       {kTagInstanceNormAffine.data(), LlmpOp::kInstanceNormAffine},
       {kTagSnakeAlpha.data(), LlmpOp::kSnakeAlpha},
+      {kTagSnakeBeta.data(), LlmpOp::kSnakeBeta},
       {kTagWeightNorm.data(), LlmpOp::kWeightNorm},
       {kTagLayerNormModulateSplit.data(), LlmpOp::kLayerNormModulateSplit},
       {kTagGatedResidualSplit.data(), LlmpOp::kGatedResidualSplit},
@@ -2215,6 +2217,28 @@ std::expected<void, KernelFailure> CheckSnakeAlpha(const ggml_tensor* node) {
       node->ne[3] != x->ne[3] || x->ne[2] * x->ne[3] > 65535 || !Disjoint(node, x, false) ||
       !Disjoint(node, alpha, false))
     return Rejected("snake_alpha requires packed F32 [W, H, C, N] and [1, 1, C, 1]");
+  return {};
+}
+
+ggml_tensor* SnakeBeta(ggml_context* context, ggml_tensor* x, ggml_tensor* alpha,
+                       ggml_tensor* beta) {
+  if (x == nullptr || alpha == nullptr || beta == nullptr) return nullptr;
+  return Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x, alpha, beta},
+                kTagSnakeBeta.data());
+}
+
+std::expected<void, KernelFailure> CheckSnakeBeta(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSnakeBeta, 3); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* alpha = node->src[1];
+  const ggml_tensor* beta = node->src[2];
+  if (!MediaF32(x) || !MediaF32(alpha) || !MediaF32(beta) || !MediaF32(node) || alpha->ne[0] != 1 ||
+      alpha->ne[1] != 1 || alpha->ne[2] != x->ne[2] || alpha->ne[3] != 1 || beta->ne[0] != 1 ||
+      beta->ne[1] != 1 || beta->ne[2] != x->ne[2] || beta->ne[3] != 1 || node->ne[0] != x->ne[0] ||
+      node->ne[1] != x->ne[1] || node->ne[2] != x->ne[2] || node->ne[3] != x->ne[3] ||
+      x->ne[2] * x->ne[3] > 65535 || !Disjoint(node, x, false) || !Disjoint(node, alpha, false) ||
+      !Disjoint(node, beta, false))
+    return Rejected("snake_beta requires packed F32 [W, H, C, N], [1, 1, C, 1], and [1, 1, C, 1]");
   return {};
 }
 
