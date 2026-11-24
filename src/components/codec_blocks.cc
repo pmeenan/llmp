@@ -411,9 +411,8 @@ constexpr std::array kConvWnRoles{
 // PyTorch weight_norm(dim=0): W[o, ...] = g[o] * v[o, ...] / ||v[o, ...]||_2.
 // In GGML order, `outer` is the outermost axis (OC for Conv1d, IC for ConvTranspose1d)
 // and `inner` is the product of the inner axes (K * IC/g or K * OC/g).
-ir::TensorId ApplyWeightNorm(ir::Builder& b, ir::TensorId wv, ir::TensorId wg,
-                             std::uint64_t inner, std::uint64_t outer,
-                             const format::Shape& out_shape) {
+ir::TensorId ApplyWeightNorm(ir::Builder& b, ir::TensorId wv, ir::TensorId wg, std::uint64_t inner,
+                             std::uint64_t outer, const format::Shape& out_shape) {
   const auto v2d = b.Reshape(F32(b, wv), ir::ShapeOf({inner, outer}));
   const auto g2d = b.Reshape(F32(b, wg), ir::ShapeOf({1, outer}));
   const auto wn = b.Fused(ir::FusedKind::kWeightNorm, std::array{v2d, g2d}).ids[0];
@@ -527,10 +526,14 @@ constexpr std::uint16_t kCausalNodes = 8;
 // ------------------------------------------------------------ conv.transpose
 
 constexpr std::array kTransposeParams{
-    Int("in_channels", 1, 65536),          Int("out_channels", 1, 65536),
-    Int("kernel", 1, 64),                  Int("stride", 1, 64),
-    OptionalInt("padding", 0, 64, 0),      OptionalInt("output_padding", 0, 64, 0),
-    OptionalInt("groups", 1, 65536, 1),    OptionalFlag("bias"),
+    Int("in_channels", 1, 65536),
+    Int("out_channels", 1, 65536),
+    Int("kernel", 1, 64),
+    Int("stride", 1, 64),
+    OptionalInt("padding", 0, 64, 0),
+    OptionalInt("output_padding", 0, 64, 0),
+    OptionalInt("groups", 1, 65536, 1),
+    OptionalFlag("bias"),
     OptionalFlag("weight_norm"),
 };
 bool TransposeSymmetric(const Instance& in) {
@@ -593,7 +596,8 @@ std::expected<SpatialValue, std::string> TransposeEmit(SpatialFragment& f) {
   const std::uint64_t oc = out->channels;
   ir::TensorId kernel = f.weights[0];
   if (wn) {
-    kernel = ApplyWeightNorm(b, kernel, f.weights[2], k * (oc / g), ic, ir::ShapeOf({k, oc / g, ic}));
+    kernel =
+        ApplyWeightNorm(b, kernel, f.weights[2], k * (oc / g), ic, ir::ShapeOf({k, oc / g, ic}));
   }
   const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, ic, 1}));
   auto y = b.ConvTranspose1d(kernel, x, bias ? F32(b, f.weights[1]) : ir::TensorId{},
@@ -649,8 +653,8 @@ std::expected<void, std::string> TransposeReference(SpatialRefIO& io) {
         const std::uint64_t i = (grp * icg) + ii;
         for (std::uint64_t j = 0; j < t; ++j)
           for (std::uint64_t tap = 0; tap < k; ++tap) {
-            const auto p = static_cast<std::int64_t>((j * stride) + tap) -
-                           static_cast<std::int64_t>(pad);
+            const auto p =
+                static_cast<std::int64_t>((j * stride) + tap) - static_cast<std::int64_t>(pad);
             if (p >= 0 && std::cmp_less(p, length))
               io.output[static_cast<std::uint64_t>(p) + (length * o)] +=
                   io.input[j + (t * i)] * kernel[tap + (k * (oi + (ocg * i)))];
@@ -944,8 +948,7 @@ std::expected<SpatialValue, std::string> Conv1dEmit(SpatialFragment& f) {
     if (t == 1) {
       return SpatialValue{b.Reshape(y, ir::ShapeOf({1, 1, oc, 1})), *out};
     }
-    return SpatialValue{
-        b.Reshape(b.Cont(b.Transpose(y)), ir::ShapeOf({t, 1, oc, 1})), *out};
+    return SpatialValue{b.Reshape(b.Cont(b.Transpose(y)), ir::ShapeOf({t, 1, oc, 1})), *out};
   }
   auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({f.shape.width, ic, 1}));
   std::uint32_t conv_pad = pad;
@@ -1056,7 +1059,8 @@ std::expected<SpatialValue, std::string> GatherSeqEmit(SpatialFragment& f) {
 std::expected<void, std::string> GatherSeqReference(SpatialRefIO& io) {
   auto out = GatherSeqShape(io.instance, io.shape, io.auxiliary_shape);
   const bool row_major = out && out->height == 1 && io.shape.height == 1;
-  const auto n = out ? (row_major ? out->width : out->height) : 0;
+  std::uint64_t n = 0;
+  if (out) n = row_major ? out->width : out->height;
   if (!out || SpatialElements(io.shape) != io.input.size() || !io.weights.empty() ||
       io.auxiliary.size() != n || !io.carry.empty())
     return std::unexpected("gather.sequence reference operands differ");
@@ -1143,13 +1147,11 @@ std::expected<SpatialValue, std::string> PoolSeqEmit(SpatialFragment& f) {
     return SpatialValue{b.Concat(b.Concat(x, mean_rep, 2), sd_rep, 2), *out};
   }
   if (!f.auxiliary) return std::unexpected("pool.sequence operands differ");
-  const auto w =
-      b.SoftMax(b.Cont(f.auxiliary->tensor), {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+  const auto w = b.SoftMax(b.Cont(f.auxiliary->tensor), {}, {}, ir::SoftMaxParams{.scale = 1.0F});
   const auto mean = b.SumRows(b.Mul(w, x));
   const auto diff = b.Sub(x, mean);
   const auto var = b.SumRows(b.Mul(w, b.Mul(diff, diff)));
-  const auto sd =
-      b.Unary(b.Clamp(var, eps, std::numeric_limits<float>::max()), ir::UnaryFn::kSqrt);
+  const auto sd = b.Unary(b.Clamp(var, eps, std::numeric_limits<float>::max()), ir::UnaryFn::kSqrt);
   return SpatialValue{b.Concat(mean, sd, 2), *out};
 }
 std::expected<void, std::string> PoolSeqReference(SpatialRefIO& io) {
@@ -1257,8 +1259,8 @@ std::expected<void, std::string> MulSpatialReference(SpatialRefIO& io) {
               static_cast<std::size_t>(w + (a.width * (h + (a.height * (c + (a.channels * n))))));
           const auto ib = static_cast<std::size_t>(
               (w % b.width) +
-              (b.width * ((h % b.height) +
-                          (b.height * ((c % b.channels) + (b.channels * (n % b.images)))))));
+              (b.width *
+               ((h % b.height) + (b.height * ((c % b.channels) + (b.channels * (n % b.images)))))));
           io.output[ia] = io.input[ia] * io.auxiliary[ib];
         }
   return {};
@@ -1324,10 +1326,11 @@ std::expected<SpatialValue, std::string> LstmSeqEmit(SpatialFragment& f) {
   const auto run_dir = [&](std::size_t base, bool reverse) {
     const auto bias = b.Reshape(b.Add(F32(b, f.weights[base + 2]), F32(b, f.weights[base + 3])),
                                 ir::ShapeOf({4 * h, 1}));
-    const auto xp = b.Reshape(b.Add(b.MatMul(f.weights[base], x_ct), bias),
-                              ir::ShapeOf({4 * h, t, 1}));
-    return b.Fused(ir::FusedKind::kLstm, std::array{xp, f.weights[base + 1]},
-                   ir::LstmParams{.reverse = reverse, .hidden = static_cast<std::uint32_t>(h)})
+    const auto xp =
+        b.Reshape(b.Add(b.MatMul(f.weights[base], x_ct), bias), ir::ShapeOf({4 * h, t, 1}));
+    return b
+        .Fused(ir::FusedKind::kLstm, std::array{xp, f.weights[base + 1]},
+               ir::LstmParams{.reverse = reverse, .hidden = static_cast<std::uint32_t>(h)})
         .ids[0];
   };
   ir::TensorId h_seq = run_dir(0, false);  // [H, T, 1]
@@ -1336,8 +1339,8 @@ std::expected<SpatialValue, std::string> LstmSeqEmit(SpatialFragment& f) {
     h_seq = b.Concat(h_seq, h_rev, 0);  // [2H, T, 1]
   }
   const auto h2d = b.Reshape(h_seq, ir::ShapeOf({out->channels, t}));
-  return SpatialValue{
-      b.Reshape(b.Cont(b.Transpose(h2d)), ir::ShapeOf({t, 1, out->channels, 1})), *out};
+  return SpatialValue{b.Reshape(b.Cont(b.Transpose(h2d)), ir::ShapeOf({t, 1, out->channels, 1})),
+                      *out};
 }
 std::expected<void, std::string> LstmSeqReference(SpatialRefIO& io) {
   auto out = LstmSeqShape(io.instance, io.shape, io.auxiliary_shape);
@@ -1366,8 +1369,7 @@ std::expected<void, std::string> LstmSeqReference(SpatialRefIO& io) {
         double sum = static_cast<double>(b_ih[r]) + static_cast<double>(b_hh[r]);
         for (std::uint64_t j = 0; j < ic; ++j)
           sum += static_cast<double>(w_ih[j + (ic * r)]) * io.input[pos + (t * j)];
-        for (std::uint64_t j = 0; j < h; ++j)
-          sum += static_cast<double>(w_hh[j + (h * r)]) * hs[j];
+        for (std::uint64_t j = 0; j < h; ++j) sum += static_cast<double>(w_hh[j + (h * r)]) * hs[j];
         z[r] = sum;
       }
       for (std::uint64_t j = 0; j < h; ++j) {
@@ -1435,8 +1437,8 @@ std::expected<SpatialValue, std::string> AdainEmit(SpatialFragment& f) {
   const auto sd = U(f.instance, "style_dim");
   const auto eps = static_cast<float>(f.instance.params.Real("eps"));
   const auto style = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({sd, 1}));
-  const auto h =
-      b.Add(b.MatMul(f.weights[0], style), b.Reshape(F32(b, f.weights[1]), ir::ShapeOf({2 * c, 1})));
+  const auto h = b.Add(b.MatMul(f.weights[0], style),
+                       b.Reshape(F32(b, f.weights[1]), ir::ShapeOf({2 * c, 1})));
   const auto x = b.Cont(f.input);
   if (f.instance.params.Name("mode") == "instance") {
     const auto y = b.Fused(ir::FusedKind::kInstanceNormAffine, std::array{x, b.Cont(h)},
@@ -1445,7 +1447,8 @@ std::expected<SpatialValue, std::string> AdainEmit(SpatialFragment& f) {
     return SpatialValue{y, *out};
   }
   const std::array<std::uint64_t, 4> st{4, 4 * c, 4 * c, 4 * c};
-  const auto gamma = b.Reshape(b.Cont(b.View(h, ir::ShapeOf({c}), st, 0)), ir::ShapeOf({1, 1, c, 1}));
+  const auto gamma =
+      b.Reshape(b.Cont(b.View(h, ir::ShapeOf({c}), st, 0)), ir::ShapeOf({1, 1, c, 1}));
   const auto beta =
       b.Reshape(b.Cont(b.View(h, ir::ShapeOf({c}), st, 4 * c)), ir::ShapeOf({1, 1, c, 1}));
   const auto ct = b.Cont(b.Transpose(b.Reshape(x, ir::ShapeOf({t, c}))));
@@ -1491,7 +1494,8 @@ std::expected<void, std::string> AdainReference(SpatialRefIO& io) {
       }
       const double inv = 1.0 / std::sqrt((v / static_cast<double>(t)) + eps);
       for (std::uint64_t i = 0; i < t; ++i)
-        io.output[i + (t * ch)] = ((1.0 + gamma[ch]) * ((io.input[i + (t * ch)] - m) * inv)) + beta[ch];
+        io.output[i + (t * ch)] =
+            ((1.0 + gamma[ch]) * ((io.input[i + (t * ch)] - m) * inv)) + beta[ch];
     }
   } else {
     for (std::uint64_t i = 0; i < t; ++i) {
@@ -1505,7 +1509,8 @@ std::expected<void, std::string> AdainReference(SpatialRefIO& io) {
       }
       const double inv = 1.0 / std::sqrt((v / static_cast<double>(c)) + eps);
       for (std::uint64_t ch = 0; ch < c; ++ch)
-        io.output[i + (t * ch)] = ((1.0 + gamma[ch]) * ((io.input[i + (t * ch)] - m) * inv)) + beta[ch];
+        io.output[i + (t * ch)] =
+            ((1.0 + gamma[ch]) * ((io.input[i + (t * ch)] - m) * inv)) + beta[ch];
     }
   }
   return {};
@@ -1589,8 +1594,8 @@ std::expected<SpatialValue, std::string> PadSeqEmit(SpatialFragment& f) {
   const auto hi = static_cast<std::uint32_t>(U(f.instance, "right"));
   if (lo == 0 && hi == 0) return SpatialValue{f.input, *out};
   ir::PadParams p{};
-  p.mode = f.instance.params.Name("mode") == "reflect" ? ir::PadMode::kReflect
-                                                       : ir::PadMode::kConstant;
+  p.mode =
+      f.instance.params.Name("mode") == "reflect" ? ir::PadMode::kReflect : ir::PadMode::kConstant;
   p.lo = {lo, 0, 0, 0};
   p.hi = {hi, 0, 0, 0};
   return SpatialValue{f.builder.Pad(f.builder.Cont(f.input), p), *out};
@@ -1656,7 +1661,8 @@ std::expected<void, std::string> UpsampleSeqReference(SpatialRefIO& io) {
   const auto to = out->width;
   io.output.resize(to * c);
   for (std::uint64_t ch = 0; ch < c; ++ch)
-    for (std::uint64_t i = 0; i < to; ++i) io.output[i + (to * ch)] = io.input[(i / factor) + (t * ch)];
+    for (std::uint64_t i = 0; i < to; ++i)
+      io.output[i + (to * ch)] = io.input[(i / factor) + (t * ch)];
   return {};
 }
 const SpatialOps kUpsampleSeq{UpsampleSeqShape, UpsampleSeqEmit, UpsampleSeqReference, 6};
@@ -1751,8 +1757,8 @@ std::expected<SpatialValue, std::string> IstftEmit(SpatialFragment& f) {
   const auto basis_elems = 2 * bins * n;
   const auto overlap_elems = n * n;
   const auto slice1d = [&](std::uint64_t off, std::uint64_t count) {
-    return b.Cont(b.View(packed, ir::ShapeOf({count}), {4, 4 * count, 4 * count, 4 * count},
-                         off * 4));
+    return b.Cont(
+        b.View(packed, ir::ShapeOf({count}), {4, 4 * count, 4 * count, 4 * count}, off * 4));
   };
   const auto basis = b.Reshape(slice1d(0, basis_elems), ir::ShapeOf({2 * bins, n}));
   const auto overlap = b.Reshape(slice1d(basis_elems, overlap_elems), ir::ShapeOf({n, 1, n}));
@@ -1801,7 +1807,8 @@ std::expected<void, std::string> IstftReference(SpatialRefIO& io) {
       frame[j] = s;
     }
     for (std::uint64_t tap = 0; tap < n; ++tap) {
-      const auto pos = static_cast<std::int64_t>((f_idx * hop) + tap) - static_cast<std::int64_t>(pad);
+      const auto pos =
+          static_cast<std::int64_t>((f_idx * hop) + tap) - static_cast<std::int64_t>(pad);
       if (pos < 0 || std::cmp_greater_equal(pos, length)) continue;
       double s = 0.0;
       for (std::uint64_t ch = 0; ch < n; ++ch)
@@ -1810,8 +1817,7 @@ std::expected<void, std::string> IstftReference(SpatialRefIO& io) {
     }
   }
   io.output.resize(length);
-  for (std::uint64_t i = 0; i < length; ++i)
-    io.output[i] = acc[i] / io.auxiliary[env_off + i];
+  for (std::uint64_t i = 0; i < length; ++i) io.output[i] = acc[i] / io.auxiliary[env_off + i];
   return {};
 }
 const SpatialOps kIstft{IstftShape, IstftEmit, IstftReference, 40};
@@ -1871,8 +1877,7 @@ const ComponentDef& PoolSequence() {
   return def;
 }
 const ComponentDef& MulSpatial() {
-  static const ComponentDef def{
-      .kind = "mul.spatial", .shapes = NoRoles, .spatial = &kMulSpatial};
+  static const ComponentDef def{.kind = "mul.spatial", .shapes = NoRoles, .spatial = &kMulSpatial};
   return def;
 }
 

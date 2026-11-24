@@ -424,7 +424,7 @@ std::expected<SpatialValue, std::string> GroupNormSpatialEmit(SpatialFragment& f
 std::expected<void, std::string> GroupNormSpatialReference(SpatialRefIO& io) {
   auto out = GroupNormSpatialShape(io.instance, io.shape, io.auxiliary_shape);
   const auto elems = out ? SpatialElements(*out) : std::nullopt;
-  const auto w_span = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  const auto w_span = !io.weights.empty() ? io.weights[0] : io.kernel;
   const auto b_span = io.weights.size() >= 2 ? io.weights[1] : io.bias;
   if (!out || !elems || io.input.size() != *elems || w_span.size() != out->channels ||
       b_span.size() != out->channels || !io.auxiliary.empty() || !io.carry.empty())
@@ -456,7 +456,7 @@ std::expected<void, std::string> GroupNormSpatialReference(SpatialRefIO& io) {
         const double bias = b_span[c];
         for (std::size_t p = 0; p < plane; ++p) {
           const std::size_t idx = base + (static_cast<std::size_t>(ci) * plane) + p;
-          double v = ((io.input[idx] - mean) / denom) * w + bias;
+          double v = (((io.input[idx] - mean) / denom) * w) + bias;
           if (silu) v /= 1.0 + std::exp(-v);
           io.output[idx] = v;
         }
@@ -527,7 +527,7 @@ std::expected<void, std::string> HeadNormSpatialReference(SpatialRefIO& io) {
   const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
   const auto d = static_cast<std::uint64_t>(io.instance.params.Int("head_dim"));
   const bool weightless = io.instance.params.Flag("weightless");
-  const auto w_span = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  const auto w_span = !io.weights.empty() ? io.weights[0] : io.kernel;
   if (!out || !elems || io.input.size() != *elems || (!weightless && w_span.size() != d) ||
       (weightless && !w_span.empty()) || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("head norm reference operands differ");
@@ -604,7 +604,7 @@ std::expected<SpatialValue, std::string> DenormBatchEmit(SpatialFragment& f) {
 std::expected<void, std::string> DenormBatchReference(SpatialRefIO& io) {
   auto out = DenormBatchShape(io.instance, io.shape, io.auxiliary_shape);
   const auto elems = out ? SpatialElements(*out) : std::nullopt;
-  const auto mean_span = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  const auto mean_span = !io.weights.empty() ? io.weights[0] : io.kernel;
   const auto var_span = io.weights.size() >= 2 ? io.weights[1] : io.bias;
   if (!out || !elems || io.input.size() != *elems || mean_span.size() != out->channels ||
       var_span.size() != out->channels || !io.auxiliary.empty() || !io.carry.empty())
@@ -765,8 +765,10 @@ std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
         for (std::size_t p_y = 0; p_y < ph; ++p_y)
           for (std::size_t p_x = 0; p_x < pw; ++p_x)
             for (std::size_t c = 0; c < ch; ++c) {
-              const std::size_t src = (ht * gw + wt) + in_rows * (((p_y * pw + p_x) * ch) + c);
-              const std::size_t dst = ((ht * ph + p_y) * out_w + (wt * pw + p_x)) + out_rows * c;
+              const std::size_t src =
+                  ((ht * gw) + wt) + (in_rows * ((((p_y * pw) + p_x) * ch) + c));
+              const std::size_t dst =
+                  (((ht * ph) + p_y) * out_w) + ((wt * pw) + p_x) + (out_rows * c);
               io.output[dst] = io.input[src];
             }
     return {};
@@ -846,7 +848,10 @@ std::expected<void, std::string> PixelNormReference(SpatialRefIO& io) {
     return std::unexpected("pixel norm reference sizes differ");
   const double eps = F32(io.instance.params.Real("eps"));
   const bool silu = io.instance.params.Flag("silu");
-  const auto w = out->width, h = out->height, c = out->channels, n = out->images;
+  const auto w = out->width;
+  const auto h = out->height;
+  const auto c = out->channels;
+  const auto n = out->images;
   io.output.assign(io.input.size(), 0.0);
   for (std::uint64_t ni = 0; ni < n; ++ni)
     for (std::uint64_t y = 0; y < h; ++y)
@@ -936,7 +941,9 @@ std::expected<SpatialValue, std::string> D2s3dEmit(SpatialFragment& f) {
   const auto sw = static_cast<std::uint64_t>(f.instance.params.Int("stride_w"));
   const auto trim_t = static_cast<std::uint64_t>(f.instance.params.Int("trim_t"));
   const bool swap_hw = f.instance.params.Flag("swap_hw");
-  const auto w = f.shape.width, h = f.shape.height, t = f.shape.images;
+  const auto w = f.shape.width;
+  const auto h = f.shape.height;
+  const auto t = f.shape.images;
   const auto c_out = out->channels;
   ir::TensorId x = b.Cont(f.input);
   if (swap_hw && sh > 1 && sw > 1) {
@@ -987,15 +994,21 @@ std::expected<SpatialValue, std::string> D2s3dEmit(SpatialFragment& f) {
 std::expected<void, std::string> D2s3dReference(SpatialRefIO& io) {
   auto out = D2s3dShape(io.instance, io.shape, io.auxiliary_shape);
   const auto elems = out ? SpatialElements(*out) : std::nullopt;
-  if (!out || !elems || io.input.size() != *SpatialElements(io.shape))
+  const auto in_elems = SpatialElements(io.shape);
+  if (!out || !elems || !in_elems || io.input.size() != *in_elems)
     return std::unexpected("depth_to_space_3d reference sizes differ");
   const auto st = static_cast<std::uint64_t>(io.instance.params.Int("stride_t"));
   const auto sh = static_cast<std::uint64_t>(io.instance.params.Int("stride_h"));
   const auto sw = static_cast<std::uint64_t>(io.instance.params.Int("stride_w"));
   const auto trim_t = static_cast<std::uint64_t>(io.instance.params.Int("trim_t"));
   const bool swap_hw = io.instance.params.Flag("swap_hw");
-  const auto w = io.shape.width, h = io.shape.height, c_in = io.shape.channels, t = io.shape.images;
-  const auto ow = out->width, oh = out->height, c_out = out->channels;
+  const auto w = io.shape.width;
+  const auto h = io.shape.height;
+  const auto c_in = io.shape.channels;
+  const auto t = io.shape.images;
+  const auto ow = out->width;
+  const auto oh = out->height;
+  const auto c_out = out->channels;
   io.output.assign(static_cast<std::size_t>(*elems), 0.0);
   for (std::uint64_t ti = 0; ti < t; ++ti)
     for (std::uint64_t dt = 0; dt < st; ++dt) {
@@ -1062,7 +1075,7 @@ std::expected<SpatialValue, std::string> BiasAddEmit(SpatialFragment& f) {
 std::expected<void, std::string> BiasAddReference(SpatialRefIO& io) {
   auto out = BiasAddShape(io.instance, io.shape, io.auxiliary_shape);
   const auto elems = out ? SpatialElements(*out) : std::nullopt;
-  const auto w = io.weights.size() >= 1 ? io.weights[0] : io.kernel;
+  const auto w = !io.weights.empty() ? io.weights[0] : io.kernel;
   if (!out || !elems || io.input.size() != *elems || w.size() != out->channels)
     return std::unexpected("bias.add reference sizes differ");
   const auto plane = out->width * out->height;

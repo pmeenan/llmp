@@ -1490,6 +1490,7 @@ const ComponentDef& NormRms() {
   return def;
 }
 
+namespace {
 std::expected<SpatialShape, std::string> ScaleSpatialShape(const Instance& /*in*/,
                                                            SpatialShape shape,
                                                            std::optional<SpatialShape> auxiliary) {
@@ -1497,6 +1498,7 @@ std::expected<SpatialShape, std::string> ScaleSpatialShape(const Instance& /*in*
     return std::unexpected("scale.learned takes one bounded spatial tensor");
   return shape;
 }
+}  // namespace
 const SpatialOps kScaleSpatial{.infer_shape = ScaleSpatialShape,
                                .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,
                                .reference = RunSpatialStreamReference<>,

@@ -27,7 +27,7 @@ inline constexpr std::uint32_t kKokoroStftNfft = 20;
 inline constexpr std::uint32_t kKokoroStftHop = 5;
 
 struct KokoroVocab {
-  std::unordered_map<std::string, std::int32_t> char_to_id{};
+  std::unordered_map<std::string, std::int32_t> char_to_id;
   std::uint32_t max_position_embeddings = 512;
   std::uint32_t n_token = 178;
 };
@@ -46,9 +46,9 @@ std::expected<bool, std::string> KokoroSelectEnglishDialect(std::string_view lan
 std::string KokoroEnglishG2p(std::string_view text, bool british = false);
 
 struct KokoroPhonemeChunk {
-  std::string phonemes{};
+  std::string phonemes;
   // Wrapped token IDs: [0, *ids, 0], length == phoneme_count + 2 <= max_position_embeddings.
-  std::vector<std::int32_t> input_ids{};
+  std::vector<std::int32_t> input_ids;
   std::uint32_t phoneme_count = 0;
 };
 

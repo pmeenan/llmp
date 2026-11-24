@@ -236,9 +236,13 @@ std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
     for (std::size_t i = 0; i < half; ++i) {
       const double a = io.input[in_base + i];
       const double bb = io.input[in_base + half + i];
-      io.output[out_base + i] = swiglu        ? (a / (1.0 + std::exp(-a))) * bb
-                                : silu_second ? a * (bb / (1.0 + std::exp(-bb)))
-                                              : a / (1.0 + std::exp(-bb));
+      double out_val = a / (1.0 + std::exp(-bb));
+      if (swiglu) {
+        out_val = (a / (1.0 + std::exp(-a))) * bb;
+      } else if (silu_second) {
+        out_val = a * (bb / (1.0 + std::exp(-bb)));
+      }
+      io.output[out_base + i] = out_val;
     }
   }
   return {};

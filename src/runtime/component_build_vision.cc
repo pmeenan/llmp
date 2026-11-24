@@ -98,7 +98,7 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
       const auto at = held->resources.find(tensor);
       return at == held->resources.end() ? 0 : held->weights->resource_address(at->second);
     };
-    const auto allowance_ptr = *allowance;
+    const auto& allowance_ptr = *allowance;
     source->charge = [allowance_ptr, &node, cap](std::uint64_t bytes) {
       return ChargeExecutionMetadata(allowance_ptr, bytes, &node, cap);
     };

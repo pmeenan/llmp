@@ -528,12 +528,12 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
       const auto compose = [&]() -> std::expected<base::Sha256Digest, std::string> {
         const auto& serving = Recipe(facts.architecture, facts.container);
         constexpr std::uint32_t kDefaultMtpDraftVocab = 98304;
-        const std::uint32_t default_vocab =
-            serving.default_draft_vocab != 0
-                ? serving.default_draft_vocab
-                : (facts.drafter_mtp && facts.vocabulary > kDefaultMtpDraftVocab
-                       ? kDefaultMtpDraftVocab
-                       : 0U);
+        std::uint32_t default_vocab = 0;
+        if (serving.default_draft_vocab != 0) {
+          default_vocab = serving.default_draft_vocab;
+        } else if (facts.drafter_mtp && facts.vocabulary > kDefaultMtpDraftVocab) {
+          default_vocab = kDefaultMtpDraftVocab;
+        }
         auto prepared = PreparedDrafterComposition::Make(target, model, admitted->source, *drafter,
                                                          *drafter_admitted, facts.vocabulary,
                                                          draft_vocab.value_or(default_vocab));
