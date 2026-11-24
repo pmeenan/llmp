@@ -504,7 +504,7 @@ constexpr ParamSpec ClampBound(std::string_view name) {
 // A pointwise source-typed projection; channels contract, WHN are rows.
 constexpr std::array kProjectionParams{
     ParamSpec{.name = "in_channels", .type = ParamType::kInt, .least = 1, .most = 262144},
-    ParamSpec{.name = "out_channels", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "out_channels", .type = ParamType::kInt, .least = 1, .most = 262144},
     ParamSpec{.name = "bias",
               .type = ParamType::kBool,
               .required = false,

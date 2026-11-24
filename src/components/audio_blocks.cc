@@ -190,7 +190,7 @@ const SpatialOps kFold{FoldShape, FoldEmit, FoldReference, 6};
 
 // ----------------------------------------------------------------- glu.halves
 
-constexpr std::array<std::string_view, 2> kHalvesActivations{"sigmoid", "swiglu"};
+constexpr std::array<std::string_view, 3> kHalvesActivations{"sigmoid", "swiglu", "silu"};
 constexpr std::array kHalvesParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kHalvesActivations}};
 std::expected<SpatialShape, std::string> HalvesShape(const Instance& /*in*/, SpatialShape s,
@@ -213,8 +213,9 @@ std::expected<SpatialValue, std::string> HalvesEmit(SpatialFragment& f) {
   const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, full * 4};
   const auto first = b.Cont(b.View(x, shape, strides, 0));
   const auto second = b.Cont(b.View(x, shape, strides, half * 4));
-  if (f.instance.params.Name("activation") == "swiglu")
-    return SpatialValue{b.Mul(b.Unary(first, ir::UnaryFn::kSilu), second), *out};
+  const std::string_view act = f.instance.params.Name("activation");
+  if (act == "swiglu") return SpatialValue{b.Mul(b.Unary(first, ir::UnaryFn::kSilu), second), *out};
+  if (act == "silu") return SpatialValue{b.Mul(first, b.Unary(second, ir::UnaryFn::kSilu)), *out};
   return SpatialValue{b.Mul(first, b.Unary(second, ir::UnaryFn::kSigmoid)), *out};
 }
 std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
@@ -225,7 +226,9 @@ std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
     return std::unexpected("a halves GLU reference's operands differ");
   const auto half = static_cast<std::size_t>(out->width * out->height * out->channels);
   const auto full = half * 2;
-  const bool swiglu = io.instance.params.Name("activation") == "swiglu";
+  const std::string_view act = io.instance.params.Name("activation");
+  const bool swiglu = act == "swiglu";
+  const bool silu_second = act == "silu";
   io.output.resize(half * static_cast<std::size_t>(out->images));
   for (std::uint64_t n = 0; n < out->images; ++n) {
     const auto in_base = static_cast<std::size_t>(n) * full;
@@ -233,8 +236,9 @@ std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
     for (std::size_t i = 0; i < half; ++i) {
       const double a = io.input[in_base + i];
       const double bb = io.input[in_base + half + i];
-      io.output[out_base + i] =
-          swiglu ? (a / (1.0 + std::exp(-a))) * bb : a / (1.0 + std::exp(-bb));
+      io.output[out_base + i] = swiglu        ? (a / (1.0 + std::exp(-a))) * bb
+                                : silu_second ? a * (bb / (1.0 + std::exp(-bb)))
+                                              : a / (1.0 + std::exp(-bb));
     }
   }
   return {};

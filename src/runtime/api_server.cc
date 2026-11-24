@@ -151,6 +151,10 @@ Server::Server(Backend& backend, ServerOptions options)
       ready_(platform::Waker::Open()),
       watchdog_(options_.stall, Clock::now()) {
   video_jobs_.set_retention_seconds(options_.video_job_retention.count());
+  if (!options_.video_job_spill_dir.empty()) {
+    video_jobs_.set_spill_dir(options_.video_job_spill_dir);
+    video_jobs_.set_spill_budget_bytes(options_.video_job_spill_budget_bytes);
+  }
   if (options_.ladder != nullptr) {
     ladder_ = options_.ladder;
     return;

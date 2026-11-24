@@ -1445,8 +1445,11 @@ constexpr std::array kTokenParams{
     // When true, binds an additional `position` weight of the same shape as
     // `token` and adds them (`class_embedding + cls_position_embedding`).
     ParamSpec{.name = "with_position", .type = ParamType::kBool, .required = false, .fallback = 0}};
-constexpr std::array kTokenRoles{WeightRole{.name = "token", .encodings = kNormEncodings},
-                                 WeightRole{.name = "position", .encodings = kNormEncodings}};
+constexpr std::array kTokenRoles{
+    WeightRole{.name = "token",
+               .encodings = kNormEncodings,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b100}},
+    WeightRole{.name = "position", .encodings = kNormEncodings}};
 
 std::expected<std::vector<RoleShape>, std::string> TokenRoles(const Instance& in) {
   if (in.site != Site::kLayer) return std::unexpected("a spatial token requires a layer");

@@ -64,7 +64,7 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
   const auto active = p.ActiveLayers();
   if (!rows || drop >= rows || !p.width || p.width > 65536 || !p.heads || !p.kv_heads ||
       p.heads % p.kv_heads || !p.head_dim || p.head_dim > 512 || p.head_dim % 2 ||
-      std::uint64_t{p.heads} * p.head_dim != p.width || !p.ffn || p.ffn > 65536 || !p.vocab ||
+      std::uint64_t{p.heads} * p.head_dim > 65536 || !p.ffn || p.ffn > 65536 || !p.vocab ||
       !std::isfinite(p.rms_eps) || p.rms_eps <= 0 || p.rms_eps > 1 ||
       !std::isfinite(p.rope_theta) || p.rope_theta < 1 || p.rope_theta > 1e10)
     return std::unexpected("text source profile or prompt geometry differs");
@@ -448,7 +448,7 @@ std::expected<SpatialComposition, std::string> ImageTextEditSpec(
   if (!bound) return std::unexpected(bound.error());
   if (!rows || drop >= rows || !p.width || p.width > 65536 || !p.heads || !p.kv_heads ||
       p.heads % p.kv_heads || !p.head_dim || p.head_dim > 512 || p.head_dim % 2 ||
-      std::uint64_t{p.heads} * p.head_dim != p.width || !p.ffn || p.ffn > 65536 || !p.vocab ||
+      std::uint64_t{p.heads} * p.head_dim > 65536 || !p.ffn || p.ffn > 65536 || !p.vocab ||
       !std::isfinite(p.rms_eps) || p.rms_eps <= 0 || p.rms_eps > 1 ||
       !std::isfinite(p.rope_theta) || p.rope_theta < 1 || p.rope_theta > 1e10)
     return std::unexpected("text edit source profile or prompt geometry differs");

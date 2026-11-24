@@ -58,6 +58,7 @@
 #include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
+#include "runtime/engine_video.h"
 #include "runtime/engine_vision.h"
 #include "runtime/intake_limits.h"
 #include "runtime/memory_guard.h"
@@ -438,6 +439,11 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
   // diagnostic's explicit bytes) under its execution ceiling.
   if (startup_parser_loan_ == 0 || startup_cap_ == 0)
     return Error("image serving requires paid startup host memory");
+  if (IsVideoComposition(roles_.installed, *entry.composition)) {
+    models_.push_back(std::make_unique<StagedVideo>(node_, entry, settings, index, roles_.installed,
+                                                    *entry.composition, startup_cap_));
+    return {};
+  }
   models_.push_back(std::make_unique<EngineImage>(
       node_, entry, settings, index,
       ComponentImageServingBuild(node_, roles_.installed, *entry.composition, index,
@@ -1148,6 +1154,8 @@ Status Server::Start(bool snapshot) {
       // pool as any LLM's do; both halves report to the log.
       if (pipeline->token() != nullptr) pipeline->token()->SetTokenMemory(token_memory_);
       pipeline->set_log([this](std::string_view text) { Log(text); });
+    } else if (auto* video = dynamic_cast<StagedVideo*>(m.get())) {
+      video->set_log([this](std::string_view text) { Log(text); });
     }
   }
   token_catalog_ready_ = true;

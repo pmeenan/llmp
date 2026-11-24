@@ -7293,6 +7293,45 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   EXPECT_EQ(fail_status->error_message, "video generation failed");
 }
 
+TEST_F(ServerTest, VideoJobSpillsMp4ToDiskAndServesOverHttp) {
+  const auto spill_dir =
+      std::filesystem::temp_directory_path() / std::format("llmp-http-video-spill-{}", ::getpid());
+  std::error_code ec;
+  std::filesystem::remove_all(spill_dir, ec);
+  server_->video_jobs().set_spill_dir(spill_dir);
+  server_->video_jobs().set_spill_budget_bytes(1ULL << 20U);
+
+  const std::string create_body =
+      R"({"model":"image","prompt":"spinning red cube","size":"384x256","num_frames":22,"fps":24,"seed":42})";
+  const std::string create_raw = Exchange(PostPath("/v1/videos", create_body));
+  ASSERT_THAT(create_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto create_doc = json::Parse(BodyOf(create_raw));
+  ASSERT_TRUE(create_doc.has_value());
+  const std::string job_id = std::string(In(create_doc->root(), {"id"}).string());
+
+  for (int i = 0; i < 200; ++i) {
+    auto st = server_->video_jobs().GetJob(job_id, std::time(nullptr));
+    if (st && st->state == api::VideoJobState::kCompleted) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto spill_file = spill_dir / (job_id + ".mp4");
+  EXPECT_TRUE(std::filesystem::exists(spill_file));
+  EXPECT_EQ(server_->video_jobs().spilled_bytes(), 4U);
+
+  const std::string content_raw = Exchange(
+      std::format("GET /v1/videos/{}/content HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(content_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(content_raw, HasSubstr("Content-Type: video/mp4\r\n"));
+  EXPECT_EQ(BodyOf(content_raw), std::string("\x4d\x50\x34\x00", 4));
+
+  const std::string delete_raw =
+      Exchange(std::format("DELETE /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(delete_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_FALSE(std::filesystem::exists(spill_file));
+  EXPECT_EQ(server_->video_jobs().spilled_bytes(), 0U);
+  std::filesystem::remove_all(spill_dir, ec);
+}
+
 TEST_F(ServerTest, StableDiffusionWebUiRoutes) {
   // GET /sdapi/v1/sd-models
   const std::string models_raw =
@@ -8847,16 +8886,17 @@ TEST(ApiMediaRoutes, QwenImageEditPromptRendererAndSdImg2ImgIgnoredDenoisingStre
 
   auto p1 = llmp::chat::RenderQwenImageEditPrompt("change red to blue", 1);
   ASSERT_TRUE(p1.has_value());
-  EXPECT_NE(p1->rendered.text.find("<image1><|vision_start|><|image_pad|><|vision_end|>change red to blue"),
+  EXPECT_NE(p1->rendered.text.find(
+                "<image1><|vision_start|><|image_pad|><|vision_end|>change red to blue"),
             std::string::npos);
   EXPECT_EQ(p1->drop_span, 2U);
 
   auto p2 = llmp::chat::RenderQwenImageEditPrompt("combine them", 2);
   ASSERT_TRUE(p2.has_value());
-  EXPECT_NE(p2->rendered.text.find(
-                "<image1><|vision_start|><|image_pad|><|vision_end|> "
-                "<image2><|vision_start|><|image_pad|><|vision_end|>combine them"),
-            std::string::npos);
+  EXPECT_NE(
+      p2->rendered.text.find("<image1><|vision_start|><|image_pad|><|vision_end|> "
+                             "<image2><|vision_start|><|image_pad|><|vision_end|>combine them"),
+      std::string::npos);
 
   std::vector<std::uint8_t> rgb(16 * 16 * 3, 200);
   auto png = llmp::model::EncodePng(rgb, 3, 16, 16);

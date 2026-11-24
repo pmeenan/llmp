@@ -22,6 +22,7 @@
 #include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
+#include "runtime/engine_video.h"
 #include "runtime/voice.h"
 
 namespace llmp::runtime::service_detail {
@@ -62,7 +63,9 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       continue;
     }
     const auto* img_served = m != nullptr ? dynamic_cast<const Image*>(m) : nullptr;
-    const bool is_video = img_served != nullptr && img_served->is_video();
+    const auto* staged_video = m != nullptr ? dynamic_cast<const StagedVideo*>(m) : nullptr;
+    const bool is_video =
+        (img_served != nullptr && img_served->is_video()) || staged_video != nullptr;
     const bool is_image =
         m != nullptr ? (img_served != nullptr && !is_video) : static_cast<bool>(entry.composition);
     if (m != nullptr || entry.composition) {
@@ -1831,6 +1834,100 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
   Served* m = server_.Find(request.model);
   if (m == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+  }
+  if (auto* staged_video = dynamic_cast<StagedVideo*>(m); staged_video != nullptr) {
+    if (request.image.has_value() && !request.image->empty()) {
+      return std::unexpected(Failure(
+          400, "image-to-video conditioning is not supported by this text-to-video pipeline",
+          "unsupported_image_conditioning", "image"));
+    }
+    if (request.adjusted_width == 0 || request.adjusted_height == 0 ||
+        request.adjusted_width % 32U != 0 || request.adjusted_height % 32U != 0) {
+      return std::unexpected(Failure(400, "video width and height must be positive multiples of 32",
+                                     "invalid_size", "size"));
+    }
+    const std::uint32_t fps = request.fps ? request.fps : 24U;
+    const std::uint64_t seed = request.seed.has_value() ? *request.seed : RandomSeed();
+
+    std::uint64_t swap_bytes = 0;
+    if (server_.resident() != m) {
+      swap_bytes = m->weight_read_bytes();
+      if (auto* resident = server_.resident(); resident != nullptr && resident->llm()) {
+        swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
+      }
+    }
+    const auto prompt_work =
+        std::max<std::uint32_t>(1U, static_cast<std::uint32_t>((request.prompt.size() / 4U) + 1U));
+    const std::uint64_t video_pixels =
+        std::uint64_t{request.adjusted_width} * std::uint64_t{request.adjusted_height} *
+        std::uint64_t{std::max<std::uint32_t>(1U, request.num_frames)};
+    const auto step_scale = static_cast<std::uint32_t>(
+        std::clamp<std::uint64_t>(video_pixels / (256ULL * 256ULL), 1ULL, UINT32_MAX));
+    const auto step_total = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        std::uint64_t{std::max<std::uint32_t>(1U, request.num_inference_steps)} * step_scale,
+        UINT32_MAX));
+    if (!exchange.Admit({.prompt_tokens = prompt_work,
+                         .max_tokens = step_total,
+                         .swap_bytes = swap_bytes,
+                         .floors = {}})) {
+      return std::unexpected(Failure(499, "video generation cancelled at admission", "cancelled"));
+    }
+    if (server_.resident() != m) {
+      if (!exchange.Next(Phase::kSwap, swap_bytes)) {
+        return std::unexpected(
+            Failure(499, "video generation cancelled before model swap", "cancelled"));
+      }
+    }
+    if (auto refused = ActivateFor(*staged_video, "the video model"); refused) {
+      return std::unexpected(*refused);
+    }
+    if (!exchange.Continue()) {
+      return std::unexpected(
+          Failure(499, "video generation cancelled after model swap", "cancelled"));
+    }
+
+    VideoGenerationInput input{
+        .prompt = request.prompt,
+        .width = request.adjusted_width,
+        .height = request.adjusted_height,
+        .num_frames = request.num_frames,
+        .fps = fps,
+        .num_inference_steps = request.num_inference_steps,
+        .seed = seed,
+        .has_reference_image = request.image.has_value() && !request.image->empty(),
+    };
+    std::expected<VideoGenerationOutput, std::string> result =
+        std::unexpected(std::string("video generation did not execute"));
+    bool cancelled_in_flight = false;
+    auto ran = server_.InRequest(*staged_video, [&]() -> Status {
+      if (!exchange.Next(Phase::kPrefill, prompt_work) || !exchange.Continue()) {
+        cancelled_in_flight = true;
+        return std::unexpected("cancelled");
+      }
+      result = staged_video->Generate(input, [&]() -> bool {
+        if (!exchange.Next(Phase::kDecode, step_scale) || !exchange.Continue()) {
+          cancelled_in_flight = true;
+          return false;
+        }
+        return true;
+      });
+      if (!result) return std::unexpected(result.error());
+      return {};
+    });
+    if (!ran) {
+      if (server_.node().TakeHangCancelled()) {
+        return std::unexpected(RecoverFromHang(*m, std::format("{}'s video request", m->name())));
+      }
+      if (cancelled_in_flight) {
+        return std::unexpected(
+            Failure(499, "video generation cancelled during execution", "cancelled"));
+      }
+      if (ran.error().starts_with("400:")) {
+        return std::unexpected(Failure(400, ran.error().substr(4), "invalid_video_request"));
+      }
+      return std::unexpected(Failure(500, "video generation failed: " + ran.error()));
+    }
+    return std::move(result->mp4_bytes);
   }
   auto* video = dynamic_cast<Image*>(m);
   if (video == nullptr || !video->is_video()) {

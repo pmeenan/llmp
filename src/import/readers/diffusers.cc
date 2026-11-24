@@ -47,9 +47,15 @@ bool Role(std::string_view s) {
       s, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
 
-// A [library, class] pair: a list of two strings.
+// A [library, class] pair, or a ModularPipeline [library, class, spec_object]
+// triple (diffusers >= 0.36, e.g. MiniMaxH3ModularPipeline).
 bool NamesComponent(json::Value v) {
-  return v.is_array() && v.size() == 2 && v.at(0).is_string() && v.at(1).is_string();
+  if (!v.is_array()) return false;
+  if (v.size() == 2) return v.at(0).is_string() && v.at(1).is_string();
+  if (v.size() == 3) {
+    return v.at(0).is_string() && v.at(1).is_string() && v.at(2).is_object();
+  }
+  return false;
 }
 
 // The regular files beneath a component's directory, by name.

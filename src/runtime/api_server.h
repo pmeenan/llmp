@@ -615,6 +615,9 @@ struct ServerOptions {
   std::function<void(const Health&)> on_health;
   // Terminal video job retention duration before automatic pruning.
   std::chrono::seconds video_job_retention{VideoJobStore::kRetentionSeconds};
+  // Directory and byte budget for spilling completed MP4 results to disk (P8).
+  std::filesystem::path video_job_spill_dir;
+  std::uint64_t video_job_spill_budget_bytes = 0;
 };
 
 // The hang's default ([client] hang_seconds absent): ten minutes, or this

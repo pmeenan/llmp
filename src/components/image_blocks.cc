@@ -1131,6 +1131,135 @@ std::expected<void, std::string> DenormStatsReference(SpatialRefIO& io) {
 }
 const SpatialOps kDenormStatsSpatial{DenormStatsShape, DenormStatsEmit, DenormStatsReference, 8};
 
+// Applies precomputed cos/sin partial RoPE (rotate_half over the leading
+// rotary_dim channels of each head, passing the remaining head_dim - rotary_dim
+// channels through unchanged).
+// Input:     [W, H, heads * head_dim, images] F32
+// Auxiliary: [W * H, 1, 2 * rotary_dim, 1 or images] F32 (first rotary_dim = cos,
+//            second rotary_dim = sin)
+constexpr std::array kRopeTableParams{
+    ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 4096},
+    ParamSpec{.name = "head_dim", .type = ParamType::kInt, .least = 2, .most = 4096},
+    ParamSpec{.name = "rotary_dim", .type = ParamType::kInt, .least = 2, .most = 4096},
+};
+std::expected<std::vector<RoleShape>, std::string> RopeTableRoles(const Instance& in) {
+  const auto d = static_cast<std::uint64_t>(in.params.Int("head_dim"));
+  const auto r = static_cast<std::uint64_t>(in.params.Int("rotary_dim"));
+  if (in.site != Site::kLayer || d == 0 || r == 0 || (r % 2) != 0 || r > d)
+    return std::unexpected("rope.table requires a layer and even rotary_dim <= head_dim");
+  return std::vector<RoleShape>{};
+}
+std::expected<SpatialShape, std::string> RopeTableShape(const Instance& in, SpatialShape shape,
+                                                        std::optional<SpatialShape> auxiliary) {
+  const auto h = static_cast<std::uint64_t>(in.params.Int("heads"));
+  const auto d = static_cast<std::uint64_t>(in.params.Int("head_dim"));
+  const auto r = static_cast<std::uint64_t>(in.params.Int("rotary_dim"));
+  const auto pixels = shape.width * shape.height;
+  const bool aux_ok = auxiliary && (*auxiliary == SpatialShape{pixels, 1, 2 * r, 1} ||
+                                    *auxiliary == SpatialShape{pixels, 1, 2 * r, shape.images} ||
+                                    *auxiliary == SpatialShape{1, pixels, 2 * r, 1} ||
+                                    *auxiliary == SpatialShape{1, pixels, 2 * r, shape.images});
+  if (!SpatialElements(shape) || shape.channels != h * d || shape.images == 0 || (r % 2) != 0 ||
+      r > d || !aux_ok)
+    return std::unexpected("rope.table input or cos/sin table geometry differs");
+  return shape;
+}
+std::expected<SpatialValue, std::string> RopeTableEmit(SpatialFragment& f) {
+  auto out = RopeTableShape(f.instance, f.shape,
+                            f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.auxiliary || !f.weights.empty() || f.carry)
+    return std::unexpected("rope.table spatial operands differ");
+  auto& b = f.builder;
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const auto dim = static_cast<std::uint64_t>(f.instance.params.Int("head_dim"));
+  const auto rdim = static_cast<std::uint64_t>(f.instance.params.Int("rotary_dim"));
+  const auto half = rdim / 2;
+  const auto pixels = out->width * out->height;
+  const auto channels = out->channels;
+  const auto imgs = out->images;
+  const auto c_imgs = f.auxiliary->shape.images;
+
+  // x: [W, H, C, imgs] -> [pixels, C, imgs] -> [C, pixels, imgs] -> [dim, heads, pixels, imgs]
+  // -> permute [dim, pixels, heads, imgs] so dim=0 is channel and dim=1 is pixel (broadcasts
+  // cos/sin).
+  const auto x_rows =
+      b.Cont(b.Transpose(b.Reshape(b.Cont(f.input), ir::ShapeOf({pixels, channels, imgs}))));
+  const auto x = b.Cont(b.Permute(b.Reshape(x_rows, ir::ShapeOf({dim, heads, pixels, imgs})),
+                                  {0, 2, 1, 3}));  // [dim, pixels, heads, imgs]
+
+  // auxiliary: [pixels, 1, 2*rdim, c_imgs] -> [2*rdim, pixels, c_imgs]
+  const auto tbl = b.Cont(
+      b.Transpose(b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({pixels, 2 * rdim, c_imgs}))));
+  const std::array<std::uint64_t, 4> t_nb{4, 2 * rdim * 4, 2 * rdim * pixels * 4,
+                                          2 * rdim * pixels * 4};
+  const auto cos_t = b.Reshape(b.Cont(b.View(tbl, ir::ShapeOf({rdim, pixels, c_imgs}), t_nb, 0)),
+                               ir::ShapeOf({rdim, pixels, 1, c_imgs}));
+  const auto sin_t =
+      b.Reshape(b.Cont(b.View(tbl, ir::ShapeOf({rdim, pixels, c_imgs}), t_nb, rdim * 4)),
+                ir::ShapeOf({rdim, pixels, 1, c_imgs}));
+
+  const std::array<std::uint64_t, 4> x_nb{4, dim * 4, dim * pixels * 4, dim * pixels * heads * 4};
+  const auto x_rot =
+      rdim == dim ? x : b.Cont(b.View(x, ir::ShapeOf({rdim, pixels, heads, imgs}), x_nb, 0));
+  const std::array<std::uint64_t, 4> r_nb{4, rdim * 4, rdim * pixels * 4,
+                                          rdim * pixels * heads * 4};
+  const auto x1 = b.Cont(b.View(x_rot, ir::ShapeOf({half, pixels, heads, imgs}), r_nb, 0));
+  const auto x2 = b.Cont(b.View(x_rot, ir::ShapeOf({half, pixels, heads, imgs}), r_nb, half * 4));
+  const auto x_half = b.Concat(b.Scale(x2, -1.0F), x1, 0);
+  auto rotated = b.Add(b.Mul(x_rot, cos_t), b.Mul(x_half, sin_t));
+  if (rdim < dim) {
+    const auto x_pass =
+        b.Cont(b.View(x, ir::ShapeOf({dim - rdim, pixels, heads, imgs}), x_nb, rdim * 4));
+    rotated = b.Concat(rotated, x_pass, 0);
+  }
+  // Back to [dim, heads, pixels, imgs] -> [C, pixels, imgs] -> [W, H, C, imgs]
+  const auto back =
+      b.Reshape(b.Cont(b.Permute(rotated, {0, 2, 1, 3})), ir::ShapeOf({channels, pixels, imgs}));
+  const auto planes =
+      b.Cont(b.Transpose(back), ir::ShapeOf({out->width, out->height, channels, imgs}));
+  return SpatialValue{planes, *out};
+}
+std::expected<void, std::string> RopeTableReference(SpatialRefIO& io) {
+  auto out = RopeTableShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  const auto aux_elems = io.auxiliary_shape ? SpatialElements(*io.auxiliary_shape) : std::nullopt;
+  if (!out || !elems || !aux_elems || io.input.size() != *elems ||
+      io.auxiliary.size() != *aux_elems || !io.weights.empty() || !io.carry.empty())
+    return std::unexpected("rope.table reference operands differ");
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
+  const auto dim = static_cast<std::uint64_t>(io.instance.params.Int("head_dim"));
+  const auto rdim = static_cast<std::uint64_t>(io.instance.params.Int("rotary_dim"));
+  const auto half = rdim / 2;
+  const auto pixels = out->width * out->height;
+  const auto c_imgs = io.auxiliary_shape->images;
+  io.output.assign(io.input.begin(), io.input.end());
+  for (std::uint64_t img = 0; img < out->images; ++img) {
+    const auto in_base = img * pixels * out->channels;
+    const auto aux_base = (c_imgs == 1 ? 0ULL : img) * pixels * 2 * rdim;
+    for (std::uint64_t t = 0; t < pixels; ++t) {
+      for (std::uint64_t h = 0; h < heads; ++h) {
+        for (std::uint64_t i = 0; i < half; ++i) {
+          const double c0 = io.auxiliary[static_cast<std::size_t>(aux_base + t + (pixels * i))];
+          const double s0 =
+              io.auxiliary[static_cast<std::size_t>(aux_base + t + (pixels * (rdim + i)))];
+          const double c1 =
+              io.auxiliary[static_cast<std::size_t>(aux_base + t + (pixels * (half + i)))];
+          const double s1 =
+              io.auxiliary[static_cast<std::size_t>(aux_base + t + (pixels * (rdim + half + i)))];
+          const auto i0 = in_base + t + (pixels * ((h * dim) + i));
+          const auto i1 = in_base + t + (pixels * ((h * dim) + half + i));
+          const double x0 = io.input[static_cast<std::size_t>(i0)];
+          const double x1 = io.input[static_cast<std::size_t>(i1)];
+          io.output[static_cast<std::size_t>(i0)] = (x0 * c0) - (x1 * s0);
+          io.output[static_cast<std::size_t>(i1)] = (x1 * c1) + (x0 * s1);
+        }
+      }
+    }
+  }
+  return {};
+}
+const SpatialOps kRopeTableSpatial{RopeTableShape, RopeTableEmit, RopeTableReference, 36};
+
 }  // namespace
 
 const ComponentDef& NormChannel() {
@@ -1289,6 +1418,17 @@ const ComponentDef& DenormStats() {
       .roles = kDenormStatsRoles,
       .shapes = DenormStatsRoles,
       .spatial = &kDenormStatsSpatial,
+  };
+  return def;
+}
+
+const ComponentDef& RopeTable() {
+  static const ComponentDef def{
+      .kind = "rope.table",
+      .version = 1,
+      .params = kRopeTableParams,
+      .shapes = RopeTableRoles,
+      .spatial = &kRopeTableSpatial,
   };
   return def;
 }

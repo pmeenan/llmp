@@ -698,17 +698,22 @@ void Server::OnRequest(Connection& c, http::Request request) {
         return;
       }
       std::string_view id = rest.substr(0, rest.size() - 8);
-      auto content = video_jobs_.GetContent(id, now);
+      auto content = video_jobs_.GetContentResult(id, now, memory_.get());
       if (!content) {
-        Refuse(c,
-               Refusal(404, "video content not found or already retrieved", "content_not_found"));
+        Refuse(c, content.error());
         return;
       }
       {
         const std::scoped_lock lock(mutex_);
         channel->PutHead(200, "video/mp4", content->size());
-        channel->shared_response = std::move(content->shared_charge);
-        channel->shared_raw_body = std::move(content->shared_body);
+        if (content->shared_body) {
+          channel->shared_response = std::move(content->shared_charge);
+          channel->shared_raw_body = std::move(content->shared_body);
+        } else {
+          channel->shared_response = std::make_shared<MemoryCharge>(std::move(content->charge));
+          channel->shared_raw_body =
+              std::make_shared<const std::vector<std::byte>>(std::move(content->body));
+        }
         channel->PutEnd();
       }
       Flush(c);

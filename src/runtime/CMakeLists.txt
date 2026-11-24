@@ -46,7 +46,7 @@ target_link_libraries(llmp_runtime_llm PUBLIC llmp_runtime llmp_engine_core llmp
 if(LLMP_CUDA)
   add_library(llmp_runtime_serving STATIC serving.cc serving_memory.cc serving_swap.cc
                                           service_backend.cc service_cohort.cc
-                                          component_build.cc component_build_pipeline.cc component_build_vision.cc component_image_build.cc serve_commands.cc
+                                          component_build.cc component_build_pipeline.cc component_build_vision.cc component_image_build.cc engine_video.cc serve_commands.cc
                                           serve_api.cc)
   target_link_libraries(llmp_runtime_serving PUBLIC llmp_runtime llmp_runtime_llm llmp_engine
                                                       llmp_sampling

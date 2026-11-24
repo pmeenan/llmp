@@ -222,6 +222,10 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
   const bool diffusers_pipeline =
       archive.files.contains("model_index.json") &&
       std::ranges::all_of(weights, [](const std::string& w) { return !Directory(w).empty(); });
+  std::set<std::string_view> weight_dirs;
+  if (diffusers_pipeline) {
+    for (const auto& w : weights) weight_dirs.insert(Directory(w));
+  }
   if (ClaimsLtx2Package(archive.revision) && !weights.empty() &&
       std::ranges::all_of(weights, [&](const std::string& w) {
         return std::ranges::any_of(
@@ -239,7 +243,7 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
       if (!name.ends_with(".gguf") && !name.ends_with(".safetensors")) continue;
       intersects |= weights.contains(name);
       const auto dir = Directory(name);
-      if (diffusers_pipeline && dir.empty() && name.ends_with(".safetensors")) continue;
+      if (diffusers_pipeline && !weight_dirs.contains(dir)) continue;
       auto index = indexed.find(dir);
       if (index == indexed.end() && dir == "tensors") {
         index = indexed.find("");

@@ -49,6 +49,7 @@
 #include "spec/mappings/flux2_klein.h"
 #include "spec/mappings/ideogram4.h"
 #include "spec/mappings/ltx25.h"
+#include "spec/mappings/minimax_h3.h"
 #include "spec/mappings/qwen_image.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
@@ -1201,6 +1202,77 @@ TEST(ImageFamily, Ltx25MappingHostMathAndMp4RoundTrip) {
   EXPECT_NE(sv.find("moov"), std::string_view::npos);
   EXPECT_NE(sv.find("mdat"), std::string_view::npos);
   EXPECT_NE(sv.find("mp4v"), std::string_view::npos);
+}
+
+TEST(ImageFamily, MiniMaxH3MappingSynthesizesAndExpandsStages) {
+  const auto& mapping = sp::mappings::MiniMaxH3Mapping();
+  ASSERT_TRUE(sp::ValidateImageMapping(mapping)) << sp::ValidateImageMapping(mapping).error();
+  EXPECT_EQ(sp::FindImageMapping("MiniMaxH3ModularPipeline"), &mapping);
+
+  const Values text{{"text_config.num_hidden_layers", std::int64_t{64}},
+                    {"text_config.hidden_size", std::int64_t{5120}},
+                    {"text_config.num_attention_heads", std::int64_t{64}},
+                    {"text_config.num_key_value_heads", std::int64_t{8}},
+                    {"text_config.head_dim", std::int64_t{128}},
+                    {"text_config.intermediate_size", std::int64_t{25600}},
+                    {"text_config.vocab_size", std::int64_t{151936}},
+                    {"text_config.rms_norm_eps", 1e-06},
+                    {"text_config.rope_theta", std::int64_t{5000000}},
+                    {"text_config.hidden_act", std::string("silu")},
+                    {"text_config.attention_bias", false}};
+  const Values flow{{"num_layers", std::int64_t{2}},
+                    {"num_refiner_layers", std::int64_t{1}},
+                    {"num_attention_heads", std::int64_t{56}},
+                    {"attention_head_dim", std::int64_t{128}},
+                    {"hidden_size", std::int64_t{5376}},
+                    {"ffn_dim", std::int64_t{14336}},
+                    {"in_channels", std::int64_t{24}},
+                    {"audio_in_channels", std::int64_t{32}},
+                    {"text_dim", std::int64_t{5120}},
+                    {"freq_dim", std::int64_t{256}},
+                    {"time_embed_dim", std::int64_t{2688}},
+                    {"rope_freq_dim", std::int64_t{16}},
+                    {"rope_theta", 10000.0},
+                    {"norm_eps", 1e-06}};
+  const Values vae{{"latent_channels", std::int64_t{24}},
+                   {"out_channels", std::int64_t{3}},
+                   {"decoder_num_layers", std::int64_t{2}},
+                   {"decoder_num_attention_heads", std::int64_t{32}},
+                   {"decoder_attention_head_dim", std::int64_t{64}},
+                   {"decoder_num_register_tokens", std::int64_t{4}},
+                   {"decoder_ffn_mult", std::int64_t{4}},
+                   {"decoder_rope_theta", 100.0},
+                   {"decoder_rope_dim_ratio", 0.75},
+                   {"decoder_norm_eps", 1e-05},
+                   {"clip_length", std::int64_t{17}},
+                   {"token_drop", std::int64_t{3}},
+                   {"use_post_quant_conv", true},
+                   {"latents_mean", std::vector<double>(24, 0.0)},
+                   {"latents_std", std::vector<double>(24, 1.0)}};
+  const Values sched{{"shift", 12.0}};
+  const Values audio_sched{{"shift", 3.0}};
+  const std::vector<sp::ImageComponentSource> components{
+      {.role = "text_encoder", .architecture = "Qwen3VLForConditionalGeneration", .values = text},
+      {.role = "transformer", .architecture = "MiniMaxH3Transformer3DModel", .values = flow},
+      {.role = "vae", .architecture = "AutoencoderKLMiniMaxH3", .values = vae}};
+  const std::vector<sp::ImageSource> files{
+      {.name = "scheduler/scheduler_config.json", .values = sched},
+      {.name = "audio_scheduler/scheduler_config.json", .values = audio_sched}};
+  auto family = sp::SynthesizeImageFamily(mapping, components, files);
+  ASSERT_TRUE(family) << family.error();
+  auto profile = sp::ImageProfileOf(*family, mapping);
+  ASSERT_TRUE(profile) << profile.error();
+  EXPECT_EQ(profile->text.ActiveLayers(), 50U);
+  EXPECT_EQ(profile->denoiser.width, 5376U);
+  EXPECT_EQ(profile->denoiser.audio_in_channels, 32U);
+  EXPECT_EQ(profile->vae.decoder_num_layers, 2U);
+
+  auto flow_stage =
+      llmp::import::ExpandStageRecipe(*mapping.components[1].recipe, *family, 64ULL << 20U);
+  ASSERT_TRUE(flow_stage) << "transformer recipe: " << flow_stage.error();
+  auto vae_stage =
+      llmp::import::ExpandStageRecipe(*mapping.components[2].recipe, *family, 64ULL << 20U);
+  ASSERT_TRUE(vae_stage) << "vae recipe: " << vae_stage.error();
 }
 
 }  // namespace

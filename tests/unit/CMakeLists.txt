@@ -513,6 +513,10 @@ if(LLMP_CUDA)
   target_link_libraries(ming_image_gpu_test PRIVATE llmp_runtime_serving)
   llmp_gpu_gtest(ming_image_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  add_executable(minimax_h3_gpu_test minimax_h3_gpu_test.cc)
+  target_link_libraries(minimax_h3_gpu_test PRIVATE llmp_runtime_serving)
+  llmp_gpu_gtest(minimax_h3_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 2 and Gemma 3 on the shared engine through the server: heads,
   # state, spill, restart, the near-8K context and the swap transactions.
   add_executable(gemma_engine_serving_gpu_test gemma_engine_serving_gpu_test.cc)
@@ -1559,6 +1563,10 @@ llmp_gtest(stage_recipe_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(ming_transformer_test ming_transformer_test.cc)
 target_link_libraries(ming_transformer_test PRIVATE llmp_import)
 llmp_gtest(ming_transformer_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(minimax_h3_test minimax_h3_test.cc)
+target_link_libraries(minimax_h3_test PRIVATE llmp_base llmp_chat llmp_model llmp_spec llmp_runtime)
+llmp_gtest(minimax_h3_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(ming_vae_test ming_vae_test.cc)
 target_link_libraries(ming_vae_test PRIVATE llmp_import)
 llmp_gtest(ming_vae_test TEST_PREFIX unit. PROPERTIES LABELS unit)

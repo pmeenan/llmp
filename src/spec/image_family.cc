@@ -23,6 +23,7 @@
 #include "spec/mappings/ideogram4.h"
 #include "spec/mappings/ltx25.h"
 #include "spec/mappings/ming_image.h"
+#include "spec/mappings/minimax_h3.h"
 #include "spec/mappings/qwen_image.h"
 
 namespace llmp::spec {
@@ -107,6 +108,11 @@ constexpr std::array kSchema{
     Schema{kImageFlowKind, "timestep_scale", Type::kReal, 1, kBig},
     Schema{kImageFlowKind, "timestep_period", Type::kReal, 2, kBig},
     Schema{kImageFlowKind, "patch_size", Type::kInt, 1, 64, 0, 0, false, true},
+    Schema{kImageFlowKind, "hidden_size", Type::kInt, 1, kWide, 0, 0, false, true},
+    Schema{kImageFlowKind, "ffn_dim", Type::kInt, 1, kWide, 0, 0, false, true},
+    Schema{kImageFlowKind, "refiner_layers", Type::kInt, 0, 64, 0, 0, false, true},
+    Schema{kImageFlowKind, "audio_in_channels", Type::kInt, 0, 65536, 0, 0, false, true},
+    Schema{kImageFlowKind, "time_embed_dim", Type::kInt, 1, 65536, 0, 0, false, true},
     // Optional unconditional flow transformer (asymmetric CFG, e.g. Ideogram 4).
     Schema{kImageUncondFlowKind, "blocks", Type::kInt, 1, 4096},
     // The flow-matching schedule.
@@ -117,6 +123,7 @@ constexpr std::array kSchema{
     Schema{kImageScheduleKind, "max_shift", Type::kReal, -1024, 1024},
     Schema{kImageScheduleKind, "shift_terminal", Type::kReal, 0, 1, 0, 0, false, true},
     Schema{kImageScheduleKind, "empirical_mu", Type::kInt, 0, 1, 0, 0, false, true},
+    Schema{kImageScheduleKind, "audio_shift", Type::kReal, -1024, 1024, 0, 0, false, true},
     // The VAE's decoder.
     Schema{kImageVaeKind, "z_dim", Type::kInt, 1, 65536},
     Schema{kImageVaeKind, "base", Type::kInt, 1, 65536, 0, 0, false, true},
@@ -132,6 +139,17 @@ constexpr std::array kSchema{
     Schema{kImageVaeKind, "latents_mean", Type::kReals, -kBig, kBig, 1, 65536, false, true},
     Schema{kImageVaeKind, "latents_std", Type::kReals, 0, kBig, 1, 65536, true, true},
     Schema{kImageVaeKind, "scaling_factor", Type::kReal, 0, kBig, 0, 0, true, true},
+    Schema{kImageVaeKind, "decoder_num_layers", Type::kInt, 1, 256, 0, 0, false, true},
+    Schema{kImageVaeKind, "decoder_num_heads", Type::kInt, 1, 4096, 0, 0, false, true},
+    Schema{kImageVaeKind, "decoder_head_dim", Type::kInt, 2, 4096, 0, 0, false, true},
+    Schema{kImageVaeKind, "decoder_register_tokens", Type::kInt, 0, 256, 0, 0, false, true},
+    Schema{kImageVaeKind, "decoder_ffn_mult", Type::kInt, 1, 64, 0, 0, false, true},
+    Schema{kImageVaeKind, "decoder_rope_theta", Type::kReal, 1, kBig, 0, 0, false, true},
+    Schema{kImageVaeKind, "decoder_rope_dim_ratio", Type::kReal, 0, 1, 0, 0, true, true},
+    Schema{kImageVaeKind, "decoder_norm_eps", Type::kReal, 0, 1, 0, 0, true, true},
+    Schema{kImageVaeKind, "temporal_factor", Type::kInt, 1, 64, 0, 0, false, true},
+    Schema{kImageVaeKind, "clip_length", Type::kInt, 1, 1024, 0, 0, false, true},
+    Schema{kImageVaeKind, "token_drop", Type::kInt, 0, 256, 0, 0, false, true},
 };
 
 bool KnownKind(std::string_view kind) {
@@ -251,10 +269,10 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
 // ----------------------------------------------------------------- mappings
 
 std::span<const ImageMapping* const> ImageMappings() {
-  static const std::array<const ImageMapping*, 5> kAll{
+  static const std::array<const ImageMapping*, 6> kAll{
       &mappings::QwenImage21Mapping(), &mappings::MingImageMapping(),
       &mappings::Flux2KleinMapping(),  &mappings::Ideogram4Mapping(),
-      &mappings::Ltx25Mapping(),
+      &mappings::Ltx25Mapping(),       &mappings::MiniMaxH3Mapping(),
   };
   return kAll;
 }
@@ -370,8 +388,6 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
     if (!bad_key.empty()) return Refused(std::format("{}: not a source key", bad_key));
     if (!r.role.empty() && !std::ranges::contains(m.components, r.role, &ImageComponentRule::role))
       return Refused(std::format("{}.{}: no component {}", r.kind, r.param, r.role));
-    if (!keyed && (schema->type == Type::kInts || schema->type == Type::kReals))
-      return Refused(std::format("{}.{}: a list from a key only", r.kind, r.param));
     if (!keyed) {
       const auto constant = Evaluate(r.value, NoValues{});
       if (!constant || !*constant || !Typed(*schema, **constant))
@@ -700,13 +716,17 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         if (ref.Find("single_blocks")) d.single_blocks = integer(ref, "single_blocks");
         d.heads = integer(ref, "heads");
         d.head_dim = integer(ref, "head_dim");
-        const std::uint64_t width = std::uint64_t{d.heads} * d.head_dim;
+        const std::uint64_t width = ref.Find("hidden_size")
+                                        ? std::uint64_t{integer(ref, "hidden_size")}
+                                        : std::uint64_t{d.heads} * d.head_dim;
         const bool has_ratio = ref.Find("mlp_ratio") != nullptr;
         const bool has_mlp_w = ref.Find("mlp_width") != nullptr;
-        if (has_ratio == has_mlp_w)
-          return Refused("the flow transformer requires exactly one of mlp_ratio or mlp_width");
-        const std::uint64_t mlp = has_mlp_w ? std::uint64_t{integer(ref, "mlp_width")}
-                                            : width * integer(ref, "mlp_ratio");
+        const bool has_ffn_dim = ref.Find("ffn_dim") != nullptr;
+        if (!has_ratio && !has_mlp_w && !has_ffn_dim)
+          return Refused("the flow transformer requires one of mlp_ratio, mlp_width, or ffn_dim");
+        const std::uint64_t mlp = has_ffn_dim ? std::uint64_t{integer(ref, "ffn_dim")}
+                                  : has_mlp_w ? std::uint64_t{integer(ref, "mlp_width")}
+                                              : width * integer(ref, "mlp_ratio");
         constexpr std::uint64_t kMostWidth = std::uint64_t{1} << 24U;
         if (width > kMostWidth || mlp > kMostWidth)
           return Refused("the flow transformer's width overflows");
@@ -727,6 +747,12 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         d.timestep_scale = ToFloat(real(ref, "timestep_scale"));
         d.timestep_period = real(ref, "timestep_period");
         if (ref.Find("patch_size") != nullptr) d.patch_size = integer(ref, "patch_size");
+        if (ref.Find("refiner_layers") != nullptr)
+          d.refiner_layers = integer(ref, "refiner_layers");
+        if (ref.Find("audio_in_channels") != nullptr)
+          d.audio_in_channels = integer(ref, "audio_in_channels");
+        if (ref.Find("time_embed_dim") != nullptr)
+          d.time_embed_dim = integer(ref, "time_embed_dim");
       } else if (ref.kind == kImageUncondFlowKind) {
         if (flow && integer(ref, "blocks") != p.denoiser.blocks)
           return Refused("unconditional flow transformer blocks differ from conditional");
@@ -739,7 +765,8 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
             .base_shift = real(ref, "base_shift"),
             .max_shift = real(ref, "max_shift"),
             .shift_terminal = ref.Find("shift_terminal") ? real(ref, "shift_terminal") : 0.0,
-            .empirical_mu = ref.Find("empirical_mu") && integer(ref, "empirical_mu") != 0};
+            .empirical_mu = ref.Find("empirical_mu") && integer(ref, "empirical_mu") != 0,
+            .audio_shift = ref.Find("audio_shift") ? real(ref, "audio_shift") : 0.0};
       } else if (ref.kind == kImageVaeKind) {
         vae = true;
         auto& v = p.vae;
@@ -756,6 +783,22 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         v.out_channels = integer(ref, "out_channels");
         v.spatial_factor = integer(ref, "spatial_factor");
         if (ref.Find("patch_size")) v.patch_size = integer(ref, "patch_size");
+        if (ref.Find("decoder_num_layers"))
+          v.decoder_num_layers = integer(ref, "decoder_num_layers");
+        if (ref.Find("decoder_num_heads")) v.decoder_num_heads = integer(ref, "decoder_num_heads");
+        if (ref.Find("decoder_head_dim")) v.decoder_head_dim = integer(ref, "decoder_head_dim");
+        if (ref.Find("decoder_register_tokens"))
+          v.decoder_register_tokens = integer(ref, "decoder_register_tokens");
+        if (ref.Find("decoder_ffn_mult")) v.decoder_ffn_mult = integer(ref, "decoder_ffn_mult");
+        if (ref.Find("decoder_rope_theta"))
+          v.decoder_rope_theta = ToFloat(real(ref, "decoder_rope_theta"));
+        if (ref.Find("decoder_rope_dim_ratio"))
+          v.decoder_rope_dim_ratio = ToFloat(real(ref, "decoder_rope_dim_ratio"));
+        if (ref.Find("decoder_norm_eps"))
+          v.decoder_norm_eps = ToFloat(real(ref, "decoder_norm_eps"));
+        if (ref.Find("temporal_factor")) v.temporal_factor = integer(ref, "temporal_factor");
+        if (ref.Find("clip_length")) v.clip_length = integer(ref, "clip_length");
+        if (ref.Find("token_drop")) v.token_drop = integer(ref, "token_drop");
         const bool has_mean = ref.Find("latents_mean") != nullptr;
         const bool has_std = ref.Find("latents_std") != nullptr;
         const bool has_scale = ref.Find("scaling_factor") != nullptr;

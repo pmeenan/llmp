@@ -1023,10 +1023,18 @@ constexpr std::uint16_t kConv1dNodes = 20;
 
 std::expected<SpatialShape, std::string> GatherSeqShape(const Instance& /*in*/, SpatialShape s,
                                                         std::optional<SpatialShape> auxiliary) {
-  if (!Sequence(s, 0) || !auxiliary || !SpatialElements(*auxiliary) || auxiliary->height != 1 ||
-      auxiliary->channels != 1 || auxiliary->images != 1 || auxiliary->width == 0)
-    return std::unexpected("gather.sequence reads a sequence [T, 1, C] and I32 indices [N, 1, 1]");
-  return SpatialShape{auxiliary->width, 1, s.channels, 1};
+  const bool row_major = Sequence(s, 0) && auxiliary && SpatialElements(*auxiliary) &&
+                         auxiliary->height == 1 && auxiliary->channels == 1 &&
+                         auxiliary->images == 1 && auxiliary->width > 0;
+  const bool height_major = SpatialElements(s) && s.width == 1 && s.height > 0 && s.images == 1 &&
+                            auxiliary && SpatialElements(*auxiliary) && auxiliary->width == 1 &&
+                            auxiliary->channels == 1 && auxiliary->images == 1 &&
+                            auxiliary->height > 0;
+  if (!row_major && !height_major)
+    return std::unexpected(
+        "gather.sequence reads a sequence [T, 1, C] or [1, T, C] and I32 indices");
+  return row_major ? SpatialShape{auxiliary->width, 1, s.channels, 1}
+                   : SpatialShape{1, auxiliary->height, s.channels, 1};
 }
 std::expected<SpatialValue, std::string> GatherSeqEmit(SpatialFragment& f) {
   auto out = GatherSeqShape(f.instance, f.shape,
@@ -1034,24 +1042,26 @@ std::expected<SpatialValue, std::string> GatherSeqEmit(SpatialFragment& f) {
   if (!out || !f.weights.empty() || !f.auxiliary || f.carry)
     return std::unexpected("gather.sequence operands differ");
   auto& b = f.builder;
-  const auto t = f.shape.width;
+  const bool row_major = out->height == 1 && f.shape.height == 1;
+  const auto t = row_major ? f.shape.width : f.shape.height;
   const auto c = f.shape.channels;
-  const auto n = out->width;
-  // [t, 1, c, 1] -> [t, c] -> transpose [c, t] -> GetRows([c, t], ids [n]) -> [c, n]
-  // -> transpose [n, c] -> [n, 1, c, 1].
+  const auto n = row_major ? out->width : out->height;
+  // [t, c] -> transpose [c, t] -> GetRows([c, t], ids [n]) -> [c, n] -> transpose [n, c]
   const auto ct = b.Cont(b.Transpose(b.Reshape(b.Cont(f.input), ir::ShapeOf({t, c}))));
   const auto ids = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({n}));
   const auto gathered = b.GetRows(ct, ids);
-  return SpatialValue{b.Reshape(b.Cont(b.Transpose(gathered)), ir::ShapeOf({n, 1, c, 1})), *out};
+  const auto out_shape = row_major ? ir::ShapeOf({n, 1, c, 1}) : ir::ShapeOf({1, n, c, 1});
+  return SpatialValue{b.Reshape(b.Cont(b.Transpose(gathered)), out_shape), *out};
 }
 std::expected<void, std::string> GatherSeqReference(SpatialRefIO& io) {
   auto out = GatherSeqShape(io.instance, io.shape, io.auxiliary_shape);
+  const bool row_major = out && out->height == 1 && io.shape.height == 1;
+  const auto n = out ? (row_major ? out->width : out->height) : 0;
   if (!out || SpatialElements(io.shape) != io.input.size() || !io.weights.empty() ||
-      io.auxiliary.size() != out->width || !io.carry.empty())
+      io.auxiliary.size() != n || !io.carry.empty())
     return std::unexpected("gather.sequence reference operands differ");
-  const auto t = io.shape.width;
+  const auto t = row_major ? io.shape.width : io.shape.height;
   const auto c = io.shape.channels;
-  const auto n = out->width;
   io.output.assign(n * c, 0.0);
   for (std::uint64_t i = 0; i < n; ++i) {
     const auto idx = static_cast<std::int64_t>(io.auxiliary[i]);

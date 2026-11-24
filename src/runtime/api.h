@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -513,6 +514,14 @@ class VideoJobStore {
   std::size_t max_stored_jobs() const noexcept;
   void set_retention_seconds(std::int64_t retention_seconds) noexcept;
   std::int64_t retention_seconds() const noexcept;
+  // When non-empty, completed MP4 results spill to owner-only files under this
+  // directory instead of staying pinned in RequestMemory RAM (M3.5 P8 / MediaAPI).
+  void set_spill_dir(std::filesystem::path dir);
+  std::filesystem::path spill_dir() const;
+  // Maximum total bytes of spilled MP4 files on disk (0 = unlimited).
+  void set_spill_budget_bytes(std::uint64_t bytes) noexcept;
+  std::uint64_t spill_budget_bytes() const noexcept;
+  std::uint64_t spilled_bytes() const noexcept;
   std::size_t size() const noexcept;
   // The bytes the queued jobs' requests hold (their parsed bodies wait in
   // the store, not the dispatch queue), for the queue-headroom sum.
@@ -527,7 +536,11 @@ class VideoJobStore {
   bool CancelJob(std::string_view job_id, std::int64_t now_epoch_s);
   std::optional<VideoJobStatus> GetJob(std::string_view job_id, std::int64_t now_epoch_s);
   std::shared_ptr<const VideoJobRequest> GetJobRequest(std::string_view job_id) const;
-  std::optional<FundedContent> GetContent(std::string_view job_id, std::int64_t now_epoch_s);
+  std::expected<FundedContent, Error> GetContentResult(std::string_view job_id,
+                                                       std::int64_t now_epoch_s,
+                                                       RequestMemory* memory = nullptr);
+  std::optional<FundedContent> GetContent(std::string_view job_id, std::int64_t now_epoch_s,
+                                          RequestMemory* memory = nullptr);
   bool DeleteJob(std::string_view job_id);
   std::size_t PruneExpired(std::int64_t now_epoch_s);
 
@@ -542,11 +555,16 @@ class VideoJobStore {
     std::shared_ptr<const FundedRequest> request;
     std::shared_ptr<const std::vector<std::byte>> content;
     std::shared_ptr<MemoryCharge> content_charge;
+    std::filesystem::path spill_path;
+    std::uint64_t spilled_bytes = 0;
+    std::int64_t last_accessed_at = 0;
     // The entry's own bookkeeping (status, strings, the error text), charged
     // from creation to removal; empty when the job was created unfunded.
     MemoryCharge meta_charge;
   };
   static void SetErrorLocked(Entry& entry, std::string_view message);
+  void RemoveSpillLocked(Entry& entry);
+  void EnforceSpillBudgetLocked(std::string_view keep_id);
   std::size_t PruneExpiredLocked(std::int64_t now_epoch_s);
   void ExpireBeforeLocked(std::int64_t now_epoch_s);
 
@@ -555,6 +573,9 @@ class VideoJobStore {
   std::uint64_t next_id_ = 1;
   std::size_t max_stored_jobs_ = kDefaultMaxStoredJobs;
   std::int64_t retention_seconds_ = kRetentionSeconds;
+  std::filesystem::path spill_dir_;
+  std::uint64_t spill_budget_bytes_ = 0;
+  std::uint64_t spilled_bytes_ = 0;
 };
 
 std::string Base64Encode(std::span<const std::uint8_t> data);

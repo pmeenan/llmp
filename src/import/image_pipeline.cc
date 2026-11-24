@@ -869,11 +869,10 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
         std::ranges::find(mapping.components, comp.role, &spec::ImageComponentRule::role);
     const auto parts =
         rule != mapping.components.end() ? spec::ImportOf(*rule) : spec::ComponentImport{};
-    const bool keep_vision =
-        rule != mapping.components.end() && TextEncoderRule(*rule) &&
-        std::ranges::any_of(comp.tensors, [](const Tensor& t) {
-          return t.name == "model.visual.patch_embed.proj.weight";
-        });
+    const bool keep_vision = rule != mapping.components.end() && TextEncoderRule(*rule) &&
+                             std::ranges::any_of(comp.tensors, [](const Tensor& t) {
+                               return t.name == "model.visual.patch_embed.proj.weight";
+                             });
     const bool keep_vae_enc =
         rule != mapping.components.end() && rule->stage_role == spec::StageRole::kVae &&
         (comp.architecture == "AutoencoderKLQwenImage21" ||
@@ -882,9 +881,9 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
                             [](const Tensor& t) { return t.name == "encoder.conv_in.weight"; }) &&
         std::ranges::any_of(comp.tensors,
                             [](const Tensor& t) { return t.name == "quant_conv.weight"; });
-    const std::span<const std::string_view> prefixes =
-        (keep_vision || keep_vae_enc) ? std::span<const std::string_view>{}
-                                      : parts.ignored_tensor_prefixes;
+    const std::span<const std::string_view> prefixes = (keep_vision || keep_vae_enc)
+                                                           ? std::span<const std::string_view>{}
+                                                           : parts.ignored_tensor_prefixes;
     for (const auto& t : comp.tensors) {
       if (IgnoredTensor(parts.ignored_tensors, prefixes, t.name)) continue;
       if (__builtin_add_overflow(total_payload, t.extent.bytes, &total_payload)) {
@@ -975,7 +974,10 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
       return Bad("image pipeline file parsing exceeds normalization limits", Rule::kBounds);
   }
   std::uint64_t work_units = metadata_bytes;
-  if (source.components.size() == mapping.components.size() && !source.files.empty()) {
+  const bool all_mapped_present = std::ranges::all_of(mapping.components, [&](const auto& rule) {
+    return FindComponent(source, rule.role) != nullptr;
+  });
+  if (all_mapped_present && !source.files.empty()) {
     std::vector<SourceFile> pipeline_files = source.files;
     std::uint64_t file_metadata = 0;
     auto family = Family(source, mapping, pipeline_files, limits.metadata_bytes - metadata_bytes,
@@ -1093,7 +1095,9 @@ std::expected<ImagePipelinePlan, Error> PlanImagePipeline(const Checkpoint& sour
   for (const auto& component : source.components) {
     if (!mapped_roles.insert(component.role).second)
       return Bad("an image source repeats a physical component role");
-    if (!std::ranges::contains(mapping.components, component.role, &spec::ImageComponentRule::role))
+    if (!std::ranges::contains(mapping.components, component.role,
+                               &spec::ImageComponentRule::role) &&
+        !std::ranges::contains(mapping.ignored_components, component.role))
       return Bad("the image source contains a component role its mapping does not account for");
   }
   if (!prepared_family) return Bad("the pipeline lacks its mapped components or files");
@@ -1122,9 +1126,12 @@ std::expected<ImagePipelinePlan, Error> PlanImagePipeline(const Checkpoint& sour
       auto text_spec = spec::ImageTextSpec(profile->text, 1, 0, tensors);
       if (!text_spec) return Bad("cannot build the text encoder's spec");
       auto groups = TextEncoderGroups(tensors);
-      const bool has_vision = std::ranges::any_of(comp->tensors, [](const Tensor& t) {
-        return t.name == "model.visual.patch_embed.proj.weight";
-      });
+      const bool visual_ignored = std::ranges::any_of(
+          parts.ignored_tensor_prefixes, [](std::string_view p) { return p == "model.visual."; });
+      const bool has_vision =
+          !visual_ignored && std::ranges::any_of(comp->tensors, [](const Tensor& t) {
+            return t.name == "model.visual.patch_embed.proj.weight";
+          });
       std::span<const std::string_view> ignored_prefixes = parts.ignored_tensor_prefixes;
       if (has_vision) {
         auto vis = model::VisionTowerTensors(model::ImageVisionTowerProfile{});

@@ -819,7 +819,7 @@ std::expected<void, std::string> AppendMono(const AVFrame* f, std::vector<float>
 // ------------------------------------------------------------------ video
 
 constexpr std::array kVideoCodecs = {AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_VP8,
-                                     AV_CODEC_ID_VP9, AV_CODEC_ID_AV1};
+                                     AV_CODEC_ID_VP9,  AV_CODEC_ID_AV1,  AV_CODEC_ID_MJPEG};
 
 // Threads a video decode takes: frame threading holds a frame a thread
 // beside the references (VideoDecodePeakBytes counts them).

@@ -113,6 +113,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::SideNgram(),
       &defs::SidePerLayer(),
       &defs::SignalIstft(),
+      &defs::RopeTable(),
       &defs::SliceSpatial(),
       &defs::SnakeAlpha(),
       &defs::SnakeBeta(),

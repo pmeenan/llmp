@@ -101,6 +101,10 @@ struct ImageDenoiserProfile {
   double timestep_period = 0.0;
   std::uint32_t patch_size = 1;
   std::uint32_t adaln_dim = 0;  // Optional AdaLN bottleneck width (512 for Ideogram 4)
+  // Optional video-DiT parameters (e.g. MiniMaxH3Transformer3DModel).
+  std::uint32_t refiner_layers = 0;
+  std::uint32_t audio_in_channels = 0;
+  std::uint32_t time_embed_dim = 0;
 };
 
 // The VAE's decoder.
@@ -120,6 +124,18 @@ struct ImageVaeProfile {
   std::vector<float> latents_mean{};  // z_dim each (empty when weight-backed BN denorm)
   std::vector<float> latents_std{};
   float scaling_factor = 1.0f;
+  // Optional ViT3D video VAE decoder parameters (e.g. AutoencoderKLMiniMaxH3).
+  std::uint32_t decoder_num_layers = 0;
+  std::uint32_t decoder_num_heads = 0;
+  std::uint32_t decoder_head_dim = 0;
+  std::uint32_t decoder_register_tokens = 0;
+  std::uint32_t decoder_ffn_mult = 0;
+  float decoder_rope_theta = 0.0f;
+  float decoder_rope_dim_ratio = 0.0f;
+  float decoder_norm_eps = 0.0f;
+  std::uint32_t temporal_factor = 1;
+  std::uint32_t clip_length = 0;
+  std::uint32_t token_drop = 0;
 
   std::uint32_t PackedChannels() const { return z_dim * patch_size * patch_size; }
 };
@@ -135,6 +151,7 @@ struct ImageSchedulerProfile {
   double max_shift = 0.0;
   double shift_terminal = 0.0;  // 0.0 = no terminal stretch
   bool empirical_mu = false;    // true = Flux2 compute_empirical_mu
+  double audio_shift = 0.0;     // 0.0 = no companion audio schedule
 };
 
 struct ImageConnectorProfile {

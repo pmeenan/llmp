@@ -148,6 +148,9 @@ struct ImageMapping {
   std::string_view architecture{};  // the pipeline's (model_index.json's _class_name)
   std::uint16_t version = 1;
   std::span<const ImageComponentRule> components{};  // sorted by role
+  // Optional weight component roles present in model_index.json that this
+  // mapping intentionally leaves unimported (e.g. auxiliary ref/audio branches).
+  std::span<const std::string_view> ignored_components{};
   std::span<const ImageParamRule> params{};
   std::span<const ImageRequirement> requirements{};
   model::ImageNames names{};

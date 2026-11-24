@@ -11,6 +11,6 @@
 # artifact's (D-107, D-118).
 # Model layer: no vendor or kernel-module types, and
 # the resource core never includes it.
-add_library(llmp_model STATIC context.cc image_pipeline.cc state.cc state_contract.cc video_ltx25.cc)
+add_library(llmp_model STATIC context.cc image_pipeline.cc minimax_h3.cc state.cc state_contract.cc video_ltx25.cc)
 target_include_directories(llmp_model PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_model PUBLIC llmp_base llmp_catalog llmp_format llmp_ir PRIVATE llmp_artifact llmp_json llmp_warnings)

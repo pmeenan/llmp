@@ -847,17 +847,48 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                       BoundTensor{"gn.bias", ir::Dense(Encoding::kF32, ir::ShapeOf({6}))}},
       }},
   });
+  recipes
+      .push_back(
+          {
+              .kind = "norm.head",
+              .version = 1,
+              .cases =
+                  {
+                      CatalogSpatialCase{
+                          .label = "f32",
+                          .ref = MakeRef("norm.head", 1,
+                                         {P("eps", R(1e-6)), P("head_dim", I(4)), P("heads", I(2))},
+                                         {{.role = "weight", .tensor = "hn.weight"}}),
+                          .owner = SpatialOwner{0, {1, 3, 8, 1}},
+                          .inputs = {},
+                          .links = {},
+                          .tensors = {BoundTensor{"hn.weight",
+                                                  ir::Dense(Encoding::kF32, ir::ShapeOf({4}))}},
+                      },
+                      CatalogSpatialCase{
+                          .label = "weightless",
+                          .ref = MakeRef("norm.head", 1,
+                                         {P("eps", R(1e-6)), P("head_dim", I(4)), P("heads", I(2)),
+                                          P("weightless", B(true))},
+                                         {}),
+                          .owner = SpatialOwner{0, {1, 3, 8, 1}},
+                          .inputs = {},
+                          .links = {},
+                          .tensors = {},
+                      },
+                  },
+          });
   recipes.push_back({
-      .kind = "norm.head",
+      .kind = "rope.table",
       .version = 1,
       .cases = {CatalogSpatialCase{
-          .label = "f32",
-          .ref = MakeRef("norm.head", 1, {P("eps", R(1e-6)), P("head_dim", I(4)), P("heads", I(2))},
-                         {{.role = "weight", .tensor = "hn.weight"}}),
-          .owner = SpatialOwner{0, {1, 3, 8, 1}},
-          .inputs = {},
-          .links = {},
-          .tensors = {BoundTensor{"hn.weight", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))}},
+          .label = "partial-f32",
+          .ref = MakeRef("rope.table", 1,
+                         {P("head_dim", I(8)), P("heads", I(2)), P("rotary_dim", I(6))}),
+          .owner = SpatialOwner{0, {1, 3, 16, 1}},
+          .inputs = {SpatialInput{0, 0, {1, 3, 12, 1}}},
+          .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+          .tensors = {},
       }},
   });
   recipes.push_back({
@@ -1546,14 +1577,25 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
   recipes.push_back({
       .kind = "glu.halves",
       .version = 1,
-      .cases = {CatalogSpatialCase{
-          .label = "sigmoid",
-          .ref = MakeRef("glu.halves", 1, {P("activation", N("sigmoid"))}),
-          .owner = SpatialOwner{0, {3, 1, 4, 1}},
-          .inputs = {},
-          .links = {},
-          .tensors = {},
-      }},
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "sigmoid",
+                  .ref = MakeRef("glu.halves", 1, {P("activation", N("sigmoid"))}),
+                  .owner = SpatialOwner{0, {3, 1, 4, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+              CatalogSpatialCase{
+                  .label = "silu",
+                  .ref = MakeRef("glu.halves", 1, {P("activation", N("silu"))}),
+                  .owner = SpatialOwner{0, {3, 1, 4, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+          },
   });
   recipes.push_back({
       .kind = "conv.depthwise",
