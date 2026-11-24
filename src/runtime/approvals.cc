@@ -2708,7 +2708,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "gemma-4-e4b-it-bf16",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2777,7 +2777,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 12B-it GGUF Q8_0 and Q4_K_M (G4-12, docs/experiments/m35-g4-12/README.md):
     // quality against llama.cpp v0.9.0 (cd959bae) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds; 4-slot
