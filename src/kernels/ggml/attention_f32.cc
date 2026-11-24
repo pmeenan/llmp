@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cmath>
+#include <utility>
 
 #include "kernels/ggml/validate_util.h"
 namespace llmp::kernels::ggml {
@@ -23,7 +24,7 @@ std::expected<AttentionF32Plan, KernelFailure> CheckAttentionF32(const ggml_tens
     // Scalar cpy uses int64 offsets; this stronger span bound also funds its
     // int dimensions, stride division, and ceil(elements / 64) grid.
     for (int i = 0; i < GGML_MAX_DIMS; ++i)
-      if (t->ne[i] > static_cast<std::int64_t>(kInt32Max) || t->nb[i] > kInt32Max)
+      if (std::cmp_greater(t->ne[i], kInt32Max) || t->nb[i] > kInt32Max)
         return Rejected("F32 attention exceeds the pinned conversion integer domain");
   }
   if (!Packed(q) || !Packed(node) || !Aligned(q, 16) || !Aligned(node, 16) || q->ne[0] != 128 ||
@@ -47,7 +48,7 @@ std::expected<AttentionF32Plan, KernelFailure> CheckAttentionF32(const ggml_tens
     return Rejected("padded attention exceeds the kernel's byte/stride domain");
   plan.kv_bytes = plan.cells * 256 * static_cast<std::uint64_t>(k->ne[2]);
   plan.mask_bytes = plan.cells * plan.rows * 2;
-  plan.packing_bytes = 2 * plan.kv_bytes + plan.mask_bytes;
+  plan.packing_bytes = (2 * plan.kv_bytes) + plan.mask_bytes;
   return plan;
 }
 
@@ -67,16 +68,17 @@ std::expected<void, KernelFailure> CheckAttentionF32D64(const ggml_tensor* node)
         Span(t) > kInt32Max)
       return Rejected("F32 D64 attention requires current bounded whole-element F32 operands");
     for (int i = 0; i < GGML_MAX_DIMS; ++i)
-      if (t->ne[i] > static_cast<std::int64_t>(kInt32Max) || t->nb[i] > kInt32Max)
+      if (std::cmp_greater(t->ne[i], kInt32Max) || t->nb[i] > kInt32Max)
         return Rejected("F32 D64 attention exceeds integer stride domain");
   }
   if (!Packed(q) || !Packed(node) || !Aligned(q, 16) || !Aligned(node, 16) || q->ne[0] != 64 ||
-      k->ne[0] != 64 || v->ne[0] != 64 || v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] || q->ne[2] <= 0 || k->ne[2] <= 0 ||
-      q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
-      node->ne[0] != 64 || node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] || node->ne[3] != 1)
+      k->ne[0] != 64 || v->ne[0] != 64 || v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] ||
+      q->ne[2] <= 0 || k->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 ||
+      k->ne[3] != 1 || v->ne[3] != 1 || node->ne[0] != 64 || node->ne[1] != q->ne[2] ||
+      node->ne[2] != q->ne[1] || node->ne[3] != 1)
     return Rejected("F32 D64 attention requires D=64 Q/K/V with compatible GQA heads");
-  if (mask && (mask->ne[0] != k->ne[1] || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 ||
-               mask->ne[3] != 1))
+  if (mask &&
+      (mask->ne[0] != k->ne[1] || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1))
     return Rejected("F32 D64 attention mask shape must be [nk, nq, 1, 1]");
   const float scale = ParamF32(node, 0);
   if (!std::isfinite(scale) || scale <= 0.0F || ParamF32(node, 1) != 0 || ParamF32(node, 2) != 0 ||

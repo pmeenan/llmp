@@ -48,7 +48,7 @@ inline bool RoundedIndexScoreFits(const std::array<ScoreOperand, 5>& a) {
   const auto q_head = q.nb[1] / 4;
   const auto q_row = q.nb[2] / 4;
   if (q_head > (max - 127) / 63 || q_row > max ||
-      (q_row != 0 && (rows - 1) > (max - 127 - 63 * q_head) / q_row))
+      (q_row != 0 && (rows - 1) > (max - 127 - (63 * q_head)) / q_row))
     return false;
   return fits(127, k.nb[2] / 2, k.nb[2] == 0 ? 1 : cells) &&
          fits(63, w.nb[1] / 4, w.nb[1] == 0 ? 1 : rows);

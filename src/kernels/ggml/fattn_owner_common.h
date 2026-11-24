@@ -77,8 +77,7 @@ inline bool OwnerCommonMmaCompiled(std::int64_t kd, std::int64_t vd, std::int64_
     default:
       return false;
   }
-  if (softcap != 0.0F && kd != 128 && kd != 256 && kd != 512) return false;
-  return true;
+  return softcap == 0.0F || kd == 128 || kd == 256 || kd == 512;
 }
 
 // Group-16 decode tile (Columns = 1, Group = 16) for asymmetric DKQ=192,

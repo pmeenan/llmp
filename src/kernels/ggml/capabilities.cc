@@ -841,7 +841,8 @@ bool AcceptsRopeExt(const ex::CapabilityQuery& q) {
       (out &&
        (out->encoding != Encoding::kF32 || out->layout != Layout::kDense || out->ne != x->ne)))
     return false;
-  std::uint64_t rows = 1, sections = 0;
+  std::uint64_t rows = 1;
+  std::uint64_t sections = 0;
   for (std::size_t d = 1; d < 4; ++d) {
     if (x->ne[d] == 0 || x->ne[d] > INT32_MAX || rows > INT32_MAX / x->ne[d]) return false;
     rows *= x->ne[d];
@@ -872,7 +873,7 @@ bool AcceptsVideoRope(const ex::CapabilityQuery& q) {
     return false;
   }
   if (r->sections[3] != 0 ||
-      !(r->sections[1] == r->sections[2] || r->sections[1] == r->sections[2] + 1)) {
+      (r->sections[1] != r->sections[2] && r->sections[1] != r->sections[2] + 1)) {
     return false;
   }
   std::uint64_t total = x->ne[0];
@@ -954,7 +955,8 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
         columns > max / element || rows > max / (columns * element) ||
         op->ne != std::array<std::uint64_t, 4>{columns, rows, 1, 1})
       return false;
-    const auto pitch = columns * element, bytes = pitch * rows;
+    const auto pitch = columns * element;
+    const auto bytes = pitch * rows;
     const auto& m = *op->memory;
     const auto alignment = 2 * element;
     return m.nb == std::array<std::uint64_t, 4>{element, pitch, bytes, bytes} &&
@@ -1291,7 +1293,7 @@ bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
       (w->encoding == Encoding::kQ8_1 || w->encoding == Encoding::kQ8_K) ? 4U : 2U;
   if (w->ne[0] % bs != 0) return false;
   if (w->ne[0] > INT32_MAX || w->ne[1] > INT32_MAX || x->ne[1] > INT32_MAX) return false;
-  if (out->ne[2] > 65535ULL * 16 - 15 || out->ne[3] > 65535ULL * 16 - 15) return false;
+  if (out->ne[2] > (65535ULL * 16) - 15 || out->ne[3] > (65535ULL * 16) - 15) return false;
   if (x->ne[2] * x->ne[3] > INT32_MAX) return false;
 
   std::uint64_t w_elements = 0;
@@ -1374,8 +1376,8 @@ bool AcceptsBf16MatrixProduct(const ex::CapabilityQuery& q) {
 bool AcceptsInvariantBf16Product(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  return q.row_invariant && AcceptsBf16MatrixProduct(q) &&
-         w->binding.source == ex::OperandSource::kWholeWeight && !w->memory->is_view &&
+  return q.row_invariant && AcceptsBf16MatrixProduct(q) && w != nullptr && x != nullptr &&
+         w->memory && w->binding.source == ex::OperandSource::kWholeWeight && !w->memory->is_view &&
          x->ne[2] == 1 && x->ne[3] == 1 && GemvBf16VectorExtents(w->ne[0], x->ne[1]);
 }
 // llmp.image.attention_mask_pack's (CheckAttentionMaskPack's bounds): a
@@ -1426,7 +1428,8 @@ bool AcceptsQkAttention(const ex::CapabilityQuery& q) {
     return false;
   // Several images: the mask's planes, each image's rows the query's over
   // them.
-  const std::uint64_t total = qs->ne[1], images = mask->ne[3];
+  const std::uint64_t total = qs->ne[1];
+  const std::uint64_t images = mask->ne[3];
   if (images == 0 || images > 65535 || total % images != 0) return false;
   const std::uint64_t rows = total / images;
   return qs->ne[0] % 128 == 0 && k->ne[0] % 128 == 0 && k->ne == v->ne && k->ne[1] == total &&
@@ -1457,8 +1460,8 @@ bool AcceptsSplitRows(const ex::CapabilityQuery& q, bool gated) {
         x->ne[0] * x->ne[1] * x->ne[2] > static_cast<std::uint64_t>(INT32_MAX))
       return false;
   }
-  for (std::uint8_t i = gated ? 2 : 1; i < (gated ? 4 : 3); ++i) {
-    const auto* v = Operand(q, i);
+  for (int i = gated ? 2 : 1; i < (gated ? 4 : 3); ++i) {
+    const auto* v = Operand(q, static_cast<std::uint8_t>(i));
     if (v == nullptr || !PackedOf(v, 4) || v->ne != ir::ShapeOf({x->ne[0]}).ne) return false;
   }
   return true;
@@ -1553,7 +1556,7 @@ bool AcceptsStateBankAttention(const ex::CapabilityQuery& q) {
       p->softcap != 0 || p->max_bias != 0 || p->n_kv_max > limit || !raw || !compressed || !query ||
       !mask || query->ne[2] <= 4 || query->ne[2] > limit ||
       query->ne[1] > limit / 4 / q.k / query->ne[2] || raw->ne[2] > limit / 2 ||
-      compressed->ne[2] > limit / 2 - raw->ne[2])
+      compressed->ne[2] > (limit / 2) - raw->ne[2])
     return false;
   const auto cells = raw->ne[2] + compressed->ne[2];
   if (sinks &&
@@ -1635,7 +1638,7 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
     // (the framework's mask padding) suffice for every MMA plan (XM2, measured
     // per family in docs/experiments/m35-xm2/README.md).
     const std::uint64_t columns = vector ? 2 : 32;
-    if (mask->ne[1] / columns < (query->ne[1] - 1) / columns + 1) return false;
+    if (mask->ne[1] / columns < ((query->ne[1] - 1) / columns) + 1) return false;
   }
   return query->ne[0] == q.k && key->ne[0] == q.k && value->ne[0] == q.n &&
          value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] && value->ne[3] == key->ne[3] &&
@@ -1666,7 +1669,7 @@ bool PrefersVectorDecode128(const ex::CapabilityQuery& q) {
       query->ne[2] % key->ne[2] != 0 || query->ne[1] != 1 || key->ne[1] % 256 != 0)
     return false;
   const std::uint64_t group = query->ne[2] / key->ne[2];
-  return !(group > 4 && group % 8 == 0 && key->ne[1] >= 8192);
+  return group <= 4 || group % 8 != 0 || key->ne[1] < 8192;
 }
 bool AcceptsCommonAttention(const ex::CapabilityQuery& q) {
   return CommonAttention(q, false) && !PrefersVectorDecode128(q);
@@ -1716,7 +1719,7 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
   if (wide && query->ne[2] != 20 && query->ne[2] % 16 != 0) return false;
   if (narrow && query->ne[2] % 32 != 0) return false;
   // The mask pre-pass reads whole query tiles of up to 16 rows (group 4).
-  if (query->ne[1] >= 1024 && mask->ne[1] / 16 < (query->ne[1] - 1) / 16 + 1) return false;
+  if (query->ne[1] >= 1024 && mask->ne[1] / 16 < ((query->ne[1] - 1) / 16) + 1) return false;
   const std::uint64_t head = wide ? 576 : 320;
   const std::uint64_t width = wide ? 512 : 256;
   return query->ne[0] == head && key->ne[0] == head && value->ne[0] == width &&
@@ -1727,7 +1730,7 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
          mask->ne[3] == 1;
 }
 bool AcceptsCommonVectorAttention(const ex::CapabilityQuery& q) {
-  if (!CommonAttention(q, true) || !(q.k == 64 || q.k == 128 || q.k == 192) ||
+  if (!CommonAttention(q, true) || (q.k != 64 && q.k != 128 && q.k != 192) ||
       Operand(q, 0)->ne[1] > VectorRows(q) || Operand(q, 1)->ne[1] % 256 != 0)
     return false;
   // At head size 128 the vector kernel takes only what upstream gives it.
@@ -1802,7 +1805,10 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
   const ex::OperandFormat* qf = Operand(q, 0);
   const ex::OperandFormat* mf = Operand(q, 1);
   if (qf == nullptr || mf == nullptr) return false;
-  const std::uint64_t d = qf->ne[0], rows = qf->ne[1], heads = qf->ne[2], cells = mf->ne[0];
+  const std::uint64_t d = qf->ne[0];
+  const std::uint64_t rows = qf->ne[1];
+  const std::uint64_t heads = qf->ne[2];
+  const std::uint64_t cells = mf->ne[0];
   const bool partial =
       cohort == 5 || cohort == 6 || cohort == 7 || cohort == 9 || cohort == 10 || cohort == 11;
   if (partial) {
@@ -1813,7 +1819,7 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
     return false;
   }
   if ((d != 256 && d != 512) || qf->ne[3] != n ||
-      !(heads == 16 || heads == 32 || (d == 256 && heads == 8)))
+      (heads != 16 && heads != 32 && (d != 256 || heads != 8)))
     return false;
   const bool cap50 = a.softcap == 50.0F;
   if (cap50 && (d != 256 || heads != 8 || n != 2 || cohort != 2)) return false;
@@ -1868,7 +1874,7 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
 
   const auto sources = std::ranges::count_if(
       q.operands, [](const ex::OperandFormat& o) { return o.operand < ex::kOutputOperand; });
-  if (sources != 2 + 2 * static_cast<std::ptrdiff_t>(p->owners) + (a.sinks ? 1 : 0)) return false;
+  if (sources != 2 + (2 * static_cast<std::ptrdiff_t>(p->owners)) + (a.sinks ? 1 : 0)) return false;
 
   const auto kd = static_cast<std::int64_t>(query->ne[0]);
   const auto vd = static_cast<std::int64_t>(val0->ne[0]);
@@ -1925,13 +1931,13 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
     const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
     if (!k || !v || k->encoding != Encoding::kF16 || v->encoding != Encoding::kF16 ||
         k->layout != Layout::kDense || v->layout != Layout::kDense ||
-        static_cast<std::int64_t>(k->ne[0]) != kd || static_cast<std::int64_t>(v->ne[0]) != vd ||
-        static_cast<std::int64_t>(k->ne[2]) != kv_heads ||
-        static_cast<std::int64_t>(v->ne[2]) != kv_heads || k->ne[3] != 1 || v->ne[3] != 1 ||
-        k->ne[1] != v->ne[1] || k->ne[1] <= 0 || static_cast<std::int64_t>(k->ne[1]) > cells)
+        std::cmp_not_equal(k->ne[0], kd) || std::cmp_not_equal(v->ne[0], vd) ||
+        std::cmp_not_equal(k->ne[2], kv_heads) || std::cmp_not_equal(v->ne[2], kv_heads) ||
+        k->ne[3] != 1 || v->ne[3] != 1 || k->ne[1] != v->ne[1] || k->ne[1] <= 0 ||
+        std::cmp_greater(k->ne[1], cells))
       return false;
     shape.kv_cells[o] = static_cast<std::int64_t>(k->ne[1]);
-    if (static_cast<std::int64_t>(k->ne[1]) != cells) bounded = true;
+    if (std::cmp_not_equal(k->ne[1], cells)) bounded = true;
     if (k->ne[1] % 256 != 0) all_aligned = false;
   }
   shape.bounded_roots = bounded;
@@ -1972,7 +1978,7 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   if (query->memory) {
     const bool permuted_q =
         query->memory->nb[0] == 4 && (rows == 1 || query->memory->nb[1] == qr_in) &&
-        (q_heads == 1 || query->memory->nb[2] == static_cast<std::uint64_t>(kd * 4)) &&
+        (q_heads == 1 || std::cmp_equal(query->memory->nb[2], kd * 4)) &&
         (p->owners == 1 || query->memory->nb[3] == qr_in * static_cast<std::uint64_t>(rows));
     const bool packed_q = !query->memory->is_view && NativePacked(*query, 4);
     if (!permuted_q && !packed_q) return false;
@@ -1985,16 +1991,16 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
     const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
     if (!KnownAligned(*k, f16_align) || !KnownAligned(*v, f16_align)) return false;
     if (k->memory) {
-      const bool cell_major_k =
-          k->memory->nb[0] == 2 && (k->ne[1] == 1 || k->memory->nb[1] == kr) &&
-          (kv_heads == 1 || k->memory->nb[2] == static_cast<std::uint64_t>(kd * 2));
+      const bool cell_major_k = k->memory->nb[0] == 2 &&
+                                (k->ne[1] == 1 || k->memory->nb[1] == kr) &&
+                                (kv_heads == 1 || std::cmp_equal(k->memory->nb[2], kd * 2));
       const bool packed_k = !k->memory->is_view && NativePacked(*k, 2);
       if (!cell_major_k && !packed_k) return false;
     }
     if (v->memory) {
-      const bool cell_major_v =
-          v->memory->nb[0] == 2 && (v->ne[1] == 1 || v->memory->nb[1] == vr) &&
-          (kv_heads == 1 || v->memory->nb[2] == static_cast<std::uint64_t>(vd * 2));
+      const bool cell_major_v = v->memory->nb[0] == 2 &&
+                                (v->ne[1] == 1 || v->memory->nb[1] == vr) &&
+                                (kv_heads == 1 || std::cmp_equal(v->memory->nb[2], vd * 2));
       const bool packed_v = !v->memory->is_view && NativePacked(*v, 2);
       if (!cell_major_v && !packed_v) return false;
     }
@@ -2041,7 +2047,9 @@ bool AcceptsOrderedReduce(const ex::CapabilityQuery& q) {
   const ex::OperandFormat* w = Operand(q, 1);
   const ex::OperandFormat* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || x == nullptr || w == nullptr || out == nullptr || Has(q, 3)) return false;
-  const std::uint64_t width = x->ne[0], slots = x->ne[1], rows = x->ne[2];
+  const std::uint64_t width = x->ne[0];
+  const std::uint64_t slots = x->ne[1];
+  const std::uint64_t rows = x->ne[2];
   using Ne = std::array<std::uint64_t, 4>;
   if (width == 0 || slots == 0 || rows == 0 || x->ne[3] != 1 || w->ne != Ne{slots, rows, 1, 1} ||
       out->ne != Ne{width, rows, 1, 1})
@@ -2062,7 +2070,9 @@ bool AcceptsBlockMix(const ex::CapabilityQuery& q) {
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !p || !entries || !queries || !out || !(p->eps > 0.0F) || !std::isfinite(p->eps))
     return false;
-  const std::uint64_t w = entries->ne[0], n = entries->ne[1], rows = entries->ne[2];
+  const std::uint64_t w = entries->ne[0];
+  const std::uint64_t n = entries->ne[1];
+  const std::uint64_t rows = entries->ne[2];
   const std::uint64_t total_n = n + (partial != nullptr ? 1U : 0U);
   const std::uint64_t qn = queries->ne[1];
   using Ne = std::array<std::uint64_t, 4>;
@@ -2086,7 +2096,9 @@ bool AcceptsWriteSlots(const ex::CapabilityQuery& q) {
   const auto* r = Operand(q, 0);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !p || !r || !out || p->count < 1 || p->count > 7) return false;
-  const std::uint64_t w = r->ne[0], streams = r->ne[1], rows = r->ne[2];
+  const std::uint64_t w = r->ne[0];
+  const std::uint64_t streams = r->ne[1];
+  const std::uint64_t rows = r->ne[2];
   using Ne = std::array<std::uint64_t, 4>;
   if (w == 0 || w > static_cast<std::uint64_t>(INT32_MAX) || streams == 0 || streams > 64 ||
       rows == 0 || rows > 65535 || r->ne[3] != 1 || out->ne != Ne{w, streams, rows, 1})
@@ -2108,7 +2120,8 @@ bool AcceptsDualRmsNormConcat(const ex::CapabilityQuery& q) {
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !p || !a || !b || !out || !(p->eps > 0.0F) || !std::isfinite(p->eps))
     return false;
-  const std::uint64_t w = a->ne[0], rows = a->ne[1];
+  const std::uint64_t w = a->ne[0];
+  const std::uint64_t rows = a->ne[1];
   using Ne = std::array<std::uint64_t, 4>;
   if (w == 0 || w > static_cast<std::uint64_t>(INT32_MAX / 2) || rows == 0 || rows > 65535 ||
       a->ne != Ne{w, rows, 1, 1} || b->ne != Ne{w, rows, 1, 1} || out->ne != Ne{2 * w, rows, 1, 1})
@@ -2125,10 +2138,8 @@ bool AcceptsTanhGateMix(const ex::CapabilityQuery& q) {
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !x || !m || !f || !g || !out) return false;
   if (x->ne != m->ne || x->ne != f->ne || x->ne != g->ne || x->ne != out->ne) return false;
-  for (const auto* op : {x, m, f, g, out}) {
-    if (op->memory && !PackedOf(op, 4)) return false;
-  }
-  return true;
+  return std::ranges::all_of(std::array{x, m, f, g, out},
+                             [](const auto* op) { return !op->memory || PackedOf(op, 4); });
 }
 
 bool AcceptsL2Clip(const ex::CapabilityQuery& q) {
@@ -2206,8 +2217,11 @@ bool AcceptsStatelessAttn(const ex::CapabilityQuery& q) {
       !bounds || !out) {
     return false;
   }
-  const std::uint64_t kd = queries->ne[0], heads = queries->ne[1], rows = queries->ne[2];
-  const std::uint64_t kv_heads = keys->ne[1], vd = values->ne[0];
+  const std::uint64_t kd = queries->ne[0];
+  const std::uint64_t heads = queries->ne[1];
+  const std::uint64_t rows = queries->ne[2];
+  const std::uint64_t kv_heads = keys->ne[1];
+  const std::uint64_t vd = values->ne[0];
   using Ne = std::array<std::uint64_t, 4>;
   if (kd == 0 || vd == 0 || heads == 0 || kv_heads == 0 || rows == 0 || heads % kv_heads != 0 ||
       queries->ne[3] != 1 || keys->ne != Ne{kd, kv_heads, rows, 1} ||
@@ -2254,8 +2268,12 @@ bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
   const bool has_sinks = row_sinks != nullptr;
   if (!has_rel && !has_sinks) return false;
   if (keys->encoding != values->encoding) return false;
-  const std::uint64_t dim = queries->ne[0], rows = queries->ne[1], heads = queries->ne[2];
-  const std::uint64_t cells = keys->ne[1], kv_heads = keys->ne[2], vdim = values->ne[0];
+  const std::uint64_t dim = queries->ne[0];
+  const std::uint64_t rows = queries->ne[1];
+  const std::uint64_t heads = queries->ne[2];
+  const std::uint64_t cells = keys->ne[1];
+  const std::uint64_t kv_heads = keys->ne[2];
+  const std::uint64_t vdim = values->ne[0];
   using Ne = std::array<std::uint64_t, 4>;
   if (dim == 0 || dim > 512 || vdim == 0 || vdim > 512 || rows == 0 || rows > 65535 || heads == 0 ||
       heads > 65535 || cells == 0 || cells > static_cast<std::uint64_t>(INT32_MAX) ||
@@ -2332,7 +2350,8 @@ bool AcceptsKvDecode(const ex::CapabilityQuery& q) {
   if (block == 0 || source.view_offset % block != 0 ||
       (source.root_alignment != 0 && source.root_alignment < alignment))
     return false;
-  std::uint64_t stride = from->ne[0] / 32 * block, count = from->ne[0];
+  std::uint64_t stride = from->ne[0] / 32 * block;
+  std::uint64_t count = from->ne[0];
   for (std::size_t d = 1; d < 4; ++d) {
     const auto n = from->ne[d];
     if (n == 0 || n > static_cast<std::uint64_t>(INT32_MAX) / count) return false;
@@ -2364,7 +2383,9 @@ bool AcceptsConvert(const ex::CapabilityQuery& q) {
       (destination.root_alignment != 0 && destination.root_alignment < to_size) ||
       destination.view_offset % to_size != 0)
     return false;
-  std::uint64_t count = 1, extent = from_size, packed_stride = to_size;
+  std::uint64_t count = 1;
+  std::uint64_t extent = from_size;
+  std::uint64_t packed_stride = to_size;
   constexpr auto signed_max = static_cast<std::uint64_t>(INT64_MAX);
   for (std::size_t d = 0; d < 4; ++d) {
     const auto n = from->ne[d];
@@ -2380,8 +2401,7 @@ bool AcceptsConvert(const ex::CapabilityQuery& q) {
       return false;
   }
   std::uint64_t end = 0;
-  if (__builtin_add_overflow(source.view_offset, extent, &end)) return false;
-  return true;
+  return !__builtin_add_overflow(source.view_offset, extent, &end);
 }
 
 bool AcceptsIndexScore(const ex::CapabilityQuery& q) {
@@ -2440,7 +2460,8 @@ bool AcceptsStableTopK(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::TopKParams>(q);
   const auto* x = Operand(q, 0);
   constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
-  return p->k <= 65536 && x->ne[0] <= max / 4 && x->ne[1] * x->ne[2] * x->ne[3] <= max / p->k;
+  return p && x && p->k <= 65536 && x->ne[0] <= max / 4 &&
+         x->ne[1] * x->ne[2] * x->ne[3] <= max / p->k;
 }
 
 bool AcceptsCont(const ex::CapabilityQuery& q) {
@@ -2453,7 +2474,7 @@ bool AcceptsCont(const ex::CapabilityQuery& q) {
     return false;
   // CheckCont's upstream 64-thread scalar grid bound. Strides/addresses are
   // validated at launch; operand format metadata contains neither.
-  constexpr auto max = static_cast<std::uint64_t>(INT32_MAX) * 64 - 1;
+  constexpr auto max = (static_cast<std::uint64_t>(INT32_MAX) * 64) - 1;
   const auto elements = [](const ex::OperandFormat& value) {
     std::uint64_t n = 1;
     for (const auto dim : value.ne) {
@@ -2494,13 +2515,16 @@ bool AcceptsDsv4LidMask(const ex::CapabilityQuery& q) {
   constexpr std::array<std::uint8_t, 6> indexes{0, 1, 2, 3, 4, ex::kOutputOperand};
   constexpr std::array<std::uint64_t, 6> alignment{8, 16, 4, 4, 2, 2};
   std::array<const ex::OperandFormat*, 6> op{};
+  std::array<const decltype(op[0]->memory)::value_type*, 6> mems{};
   for (std::size_t i = 0; i < op.size(); ++i) {
-    op[i] = Operand(q, indexes[i]);
-    if (!op[i] || !op[i]->memory) return false;
-    const auto& m = *op[i]->memory;
+    const auto* op_i = Operand(q, indexes[i]);
+    if (!op_i || !op_i->memory) return false;
+    const auto& m = *op_i->memory;
     if (m.root_alignment < alignment[i] || (m.root_alignment & (m.root_alignment - 1)) ||
         m.view_offset % alignment[i])
       return false;
+    op[i] = op_i;
+    mems[i] = &m;
   }
   const auto rows = op[0]->ne[2];
   const auto width = std::uint64_t{p->raw_cells} + p->cells;
@@ -2513,12 +2537,12 @@ bool AcceptsDsv4LidMask(const ex::CapabilityQuery& q) {
       op[4]->ne[0] > p->raw_cells || op[4]->ne[1] != rows || op[4]->ne[2] != 1 ||
       op[4]->ne[3] != 1 || op[5]->ne != std::array<std::uint64_t, 4>{width, rows, 1, 1})
     return false;
-  const auto& qnb = op[0]->memory->nb;
-  const auto& knb = op[1]->memory->nb;
-  const auto& wnb = op[2]->memory->nb;
-  const auto& cnb = op[3]->memory->nb;
-  const auto& rnb = op[4]->memory->nb;
-  const auto& onb = op[5]->memory->nb;
+  const auto& qnb = mems[0]->nb;
+  const auto& knb = mems[1]->nb;
+  const auto& wnb = mems[2]->nb;
+  const auto& cnb = mems[3]->nb;
+  const auto& rnb = mems[4]->nb;
+  const auto& onb = mems[5]->nb;
   return qnb[0] == 4 && qnb[1] % 8 == 0 && qnb[2] % 8 == 0 && qnb[2] / 4 <= INT32_MAX / rows &&
          knb[0] == 2 && knb[2] % 16 == 0 && knb[2] / 2 <= INT32_MAX / p->cells && wnb[0] == 4 &&
          wnb[1] % 4 == 0 && wnb[1] / 4 <= INT32_MAX / rows && cnb[0] == 4 && cnb[1] == rows * 4 &&
@@ -2566,7 +2590,9 @@ bool AcceptsRelativeBias(const ex::CapabilityQuery& q) {
   const auto* cell_pos = Operand(q, 2);
   constexpr auto max = static_cast<std::uint64_t>(INT32_MAX);
   if (!Built(q) || !table || !q_pos || !cell_pos) return false;
-  const std::uint64_t distances = table->ne[0], heads = table->ne[1], rows = table->ne[2];
+  const std::uint64_t distances = table->ne[0];
+  const std::uint64_t heads = table->ne[1];
+  const std::uint64_t rows = table->ne[2];
   const std::uint64_t cells = cell_pos->ne[0];
   return distances > 0 && distances <= max && heads > 0 && rows > 0 && table->ne[3] == 1 &&
          cells > 0 && cells <= max && rows <= max / cells && heads <= max / (cells * rows) &&
@@ -2581,8 +2607,12 @@ bool AcceptsFwht(const ex::CapabilityQuery& q) {
       !std::has_single_bit(p->block_size) || x->ne[0] == 0 || x->ne[0] % p->block_size != 0) {
     return false;
   }
-  const std::uint64_t elem_bytes =
-      x->encoding == format::Encoding::kF16 ? 2 : (x->encoding == format::Encoding::kF32 ? 4 : 0);
+  std::uint64_t elem_bytes = 0;
+  if (x->encoding == format::Encoding::kF16) {
+    elem_bytes = 2;
+  } else if (x->encoding == format::Encoding::kF32) {
+    elem_bytes = 4;
+  }
   if (elem_bytes == 0 || (x->memory && !NativePacked(*x, elem_bytes))) return false;
   const std::uint64_t n_blk = x->ne[0] / p->block_size;
   if (n_blk > static_cast<std::uint64_t>(INT32_MAX)) return false;
@@ -2646,7 +2676,9 @@ bool ShapedOperand(const ex::CapabilityQuery& q, std::uint8_t at,
 
 bool AcceptsDsv4QHead(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::NormRopeParams>(q);
-  const auto width = Ne(q, 0, 0), heads = Ne(q, 0, 1), tokens = Ne(q, 0, 2);
+  const auto width = Ne(q, 0, 0);
+  const auto heads = Ne(q, 0, 1);
+  const auto tokens = Ne(q, 0, 2);
   if (!Built(q) || !p || q.operands.size() != 3 ||
       !ShapedOperand(q, 0, {width, heads, tokens, 1}) || !ShapedOperand(q, 1, {tokens, 1, 1, 1}) ||
       !ShapedOperand(q, kOut, {width, heads, tokens, 1}))
@@ -2668,23 +2700,21 @@ bool AcceptsDsv4QHead(const ex::CapabilityQuery& q) {
     return false;
   for (const auto& o : q.operands) {
     const auto encoding = o.operand == 1 ? Encoding::kI32 : Encoding::kF32;
-    if (o.encoding != encoding || o.layout != Layout::kDense || !o.memory ||
-        o.memory->view_offset % sizeof(float) != 0 ||
-        (o.memory->root_alignment != 0 && (o.memory->root_alignment < sizeof(float) ||
-                                           o.memory->root_alignment % sizeof(float) != 0)))
+    if (o.encoding != encoding || o.layout != Layout::kDense || !o.memory) return false;
+    const auto& mem = *o.memory;
+    if (mem.view_offset % sizeof(float) != 0 ||
+        (mem.root_alignment != 0 &&
+         (mem.root_alignment < sizeof(float) || mem.root_alignment % sizeof(float) != 0)))
       return false;
     std::uint64_t stride = sizeof(float);
     for (std::size_t d = 0; d < 4; ++d) {
-      if (o.memory->nb[d] != stride || o.ne[d] == 0 || o.ne[d] > INT64_MAX / stride) return false;
+      if (mem.nb[d] != stride || o.ne[d] == 0 || o.ne[d] > INT64_MAX / stride) return false;
       stride *= o.ne[d];
     }
-    if (o.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
+    if (mem.view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
   }
   return true;
 }
-
-bool KnownAligned(const ex::OperandFormat& operand, std::uint64_t bytes);
-bool NativePacked(const ex::OperandFormat& operand, std::uint64_t bytes);
 
 bool AcceptsDsv4OutA(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::RopeParams>(q);
@@ -2777,7 +2807,7 @@ bool AcceptsDsv4Compress(const ex::CapabilityQuery& q) {
   const std::uint64_t halves = p->overlap ? 2 : 1;
   const std::uint64_t per_block = halves * p->ratio;
   constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
-  return channels > 0 && channels / halves <= 65535 * 64 && channels % 2 == 0 && state > 0 &&
+  return channels > 0 && channels / halves <= 65535ULL * 64 && channels % 2 == 0 && state > 0 &&
          tokens > 0 && count > 0 && state <= max / channels && tokens <= max / channels &&
          count % per_block == 0 && count / per_block <= 65535 &&
          ShapedOperand(q, 0, {channels, state, 1, 1}) &&
@@ -2790,7 +2820,7 @@ bool AcceptsDsv4Compress(const ex::CapabilityQuery& q) {
 bool AcceptsSinkhornHcMix(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcParams>(q);
   const auto tokens = Ne(q, 0, 1);
-  constexpr auto max = static_cast<std::uint64_t>(INT32_MAX) * 256 - 1;
+  constexpr auto max = (static_cast<std::uint64_t>(INT32_MAX) * 256) - 1;
   if (!Built(q) || !p || p->mix != ir::HcMixKind::kSinkhorn || p->streams != 4 ||
       p->iterations < 1 || p->iterations > INT32_MAX || !std::isfinite(p->eps) || p->eps < 0 ||
       (p->mix_offset != 0 && p->mix_offset != 8) || (p->scale_index != 0 && p->scale_index != 2) ||
@@ -2817,7 +2847,9 @@ bool AcceptsSinkhornHcMix(const ex::CapabilityQuery& q) {
 
 bool AcceptsGenericSinkhorn(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcParams>(q);
-  const auto mixes = Ne(q, 0, 0), rows = Ne(q, 0, 1), scales = Ne(q, 1, 0);
+  const auto mixes = Ne(q, 0, 0);
+  const auto rows = Ne(q, 0, 1);
+  const auto scales = Ne(q, 1, 0);
   if (!Built(q) || !p || p->mix != ir::HcMixKind::kSinkhorn || q.operands.size() != 4 ||
       !SinkhornShape(mixes, rows, scales,
                      {.streams = p->streams,
@@ -2830,26 +2862,28 @@ bool AcceptsGenericSinkhorn(const ex::CapabilityQuery& q) {
       !ShapedOperand(q, kOut, {p->streams, p->streams, rows, 1}))
     return false;
   for (const auto& o : q.operands) {
-    if (o.encoding != Encoding::kF32 || o.layout != Layout::kDense || !o.memory ||
-        o.memory->view_offset % sizeof(float) != 0 ||
-        (o.memory->root_alignment != 0 && (o.memory->root_alignment < sizeof(float) ||
-                                           o.memory->root_alignment % sizeof(float) != 0)))
+    if (o.encoding != Encoding::kF32 || o.layout != Layout::kDense || !o.memory) return false;
+    const auto& mem = *o.memory;
+    if (mem.view_offset % sizeof(float) != 0 ||
+        (mem.root_alignment != 0 &&
+         (mem.root_alignment < sizeof(float) || mem.root_alignment % sizeof(float) != 0)))
       return false;
     std::uint64_t stride = sizeof(float);
     for (std::size_t d = 0; d < 4; ++d) {
-      if (o.memory->nb[d] != stride || o.ne[d] == 0 || o.ne[d] > INT64_MAX / stride) return false;
+      if (mem.nb[d] != stride || o.ne[d] == 0 || o.ne[d] > INT64_MAX / stride) return false;
       stride *= o.ne[d];
     }
-    if (o.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
+    if (mem.view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
   }
   return true;
 }
 
 bool AcceptsWeightedHcPre(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcParams>(q);
-  const auto width = Ne(q, 0, 0), tokens = Ne(q, 0, 2);
+  const auto width = Ne(q, 0, 0);
+  const auto tokens = Ne(q, 0, 2);
   const std::uint64_t streams = p ? p->streams : 0;
-  constexpr auto max = static_cast<std::uint64_t>(INT32_MAX) * 256 - 1;
+  constexpr auto max = (static_cast<std::uint64_t>(INT32_MAX) * 256) - 1;
   if (!Built(q) || !p || p->fold != ir::HcFold::kWeights || streams == 0 || p->scale != 1.0F ||
       width == 0 || tokens == 0 || width > max / tokens ||
       !ShapedOperand(q, 0, {width, streams, tokens, 1}) ||
@@ -2894,10 +2928,11 @@ bool AcceptsDsv4HcPre(const ex::CapabilityQuery& q) {
 // Addresses, alignment, current views and disjoint output are checked at bind.
 bool AcceptsHcPost(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcParams>(q);
-  const auto width = Ne(q, 0, 0), tokens = Ne(q, 0, 1);
+  const auto width = Ne(q, 0, 0);
+  const auto tokens = Ne(q, 0, 1);
   const std::uint64_t streams = p ? p->streams : 0;
   constexpr std::uint64_t max_elements =
-      static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) * 256 - 1;
+      (static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) * 256) - 1;
   if (!Built(q) || !p || streams == 0 || width == 0 || tokens == 0 ||
       width > (max_elements / streams) / tokens || q.operands.size() != 5 ||
       !ShapedOperand(q, 0, {width, tokens, 1, 1}) ||
@@ -2907,13 +2942,14 @@ bool AcceptsHcPost(const ex::CapabilityQuery& q) {
       !ShapedOperand(q, kOut, {width, streams, tokens, 1}))
     return false;
   for (const auto& operand : q.operands) {
-    if (operand.encoding != Encoding::kF32 || operand.layout != Layout::kDense || !operand.memory ||
-        operand.memory->nb[0] != sizeof(float) || !KnownAligned(operand, sizeof(float)))
+    if (operand.encoding != Encoding::kF32 || operand.layout != Layout::kDense || !operand.memory)
       return false;
+    const auto& mem = *operand.memory;
+    if (mem.nb[0] != sizeof(float) || !KnownAligned(operand, sizeof(float))) return false;
     if (operand.operand == kOut && !NativePacked(operand, sizeof(float))) return false;
     std::uint64_t span = sizeof(float);
     for (std::size_t d = 0; d < 4; ++d) {
-      const auto stride = operand.memory->nb[d];
+      const auto stride = mem.nb[d];
       if (stride % sizeof(float) != 0 ||
           stride > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
         return false;
@@ -2925,17 +2961,18 @@ bool AcceptsHcPost(const ex::CapabilityQuery& q) {
           return false;
       }
     }
-    if (operand.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - span) return false;
+    if (mem.view_offset > static_cast<std::uint64_t>(INT64_MAX) - span) return false;
   }
   return true;
 }
 
 bool AcceptsDsv4HcPost(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcNormPostParams>(q);
-  const auto width = Ne(q, 0, 0), tokens = Ne(q, 0, 1);
+  const auto width = Ne(q, 0, 0);
+  const auto tokens = Ne(q, 0, 1);
   const std::uint64_t streams = p ? p->streams : 0;
   constexpr std::uint64_t max_post_elements =
-      static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) * 256 - 1;
+      (static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) * 256) - 1;
   constexpr std::uint64_t max_f32_elements =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / sizeof(float);
   std::uint64_t flat = 0;
@@ -2953,7 +2990,7 @@ bool AcceptsDsv4HcPost(const ex::CapabilityQuery& q) {
       !ShapedOperand(q, kOut, {width, streams, tokens, 1}) ||
       !ShapedOperand(q, kOut + 1, {flat, tokens, 1, 1}))
     return false;
-  for (const auto& operand : q.operands) {
+  return std::ranges::all_of(q.operands, [](const auto& operand) {
     if (operand.encoding != Encoding::kF32 || operand.layout != Layout::kDense ||
         !KnownAligned(operand, sizeof(float)) || !NativePacked(operand, sizeof(float)))
       return false;
@@ -2962,8 +2999,8 @@ bool AcceptsDsv4HcPost(const ex::CapabilityQuery& q) {
           operand.ne[0] * operand.ne[1] * operand.ne[2] * operand.ne[3] * sizeof(float);
       if (operand.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - bytes) return false;
     }
-  }
-  return true;
+    return true;
+  });
 }
 bool NativeRows(const ex::CapabilityQuery& q) {
   const auto* table = Operand(q, 0);
@@ -2982,8 +3019,9 @@ template <Mxfp8VecSchedule schedule = Mxfp8VecSchedule::kDefault>
 bool AcceptsMxfp8Vec(const ex::CapabilityQuery& q) {
   constexpr auto max_columns =
       schedule == Mxfp8VecSchedule::kDefault ? kMxfp8VecWaveColumns : kMxfp8VecColumns;
-  if (!Built(q) || q.rows < 1 || q.rows > max_columns || q.k == 0 || q.k % 32 || q.k > INT32_MAX ||
-      q.n == 0 || q.n > INT32_MAX - Mxfp8VecGridPadding(schedule, q.rows, q.n))
+  if (!Built(q) || q.rows < 1 || std::cmp_greater(q.rows, max_columns) || q.k == 0 || q.k % 32 ||
+      q.k > INT32_MAX || q.n == 0 ||
+      std::cmp_greater(q.n, INT32_MAX - Mxfp8VecGridPadding(schedule, q.rows, q.n)))
     return false;
   const auto p = ParamsOf<ir::ProductParams>(q);
   if (p && p->hint != ir::ProductHint::kNone) return false;
@@ -3104,13 +3142,16 @@ bool AcceptsQRows(const ex::CapabilityQuery& q) {
                     t->encoding == Encoding::kQ8_0 || t->encoding == Encoding::kIQ4_NL;
   if (!type || !NativeRows(q) || t->ne[0] % 32 || t->ne[0] % 256 == 0 || t->ne[0] > 1024)
     return false;
-  const auto& native = *format::Info(t->encoding).ggml;
+  const auto& ggml_info = format::Info(t->encoding).ggml;
+  if (!ggml_info) return false;
+  const auto& native = *ggml_info;
   if (!KnownAligned(*t, t->encoding == Encoding::kQ4_1 || t->encoding == Encoding::kQ5_1 ? 4 : 2))
     return false;
   if (!t->memory) return true;
-  const auto stride = t->ne[0] / native.block_elements * native.block_bytes;
-  return t->memory->nb == std::array{std::uint64_t{native.block_bytes}, stride, stride * t->ne[1],
-                                     stride * t->ne[1]};
+  const auto& mem = *t->memory;
+  const auto stride = (t->ne[0] / native.block_elements) * native.block_bytes;
+  return mem.nb == std::array{std::uint64_t{native.block_bytes}, stride, stride * t->ne[1],
+                              stride * t->ne[1]};
 }
 bool AcceptsNvfp4Experts(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
@@ -3131,21 +3172,23 @@ bool AcceptsNvfp4Experts(const ex::CapabilityQuery& q) {
     if (!KnownAligned(operand, alignment)) return false;
     if (!operand.memory) return true;
     if (operand.memory->nb[0] != unit || operand.ne[0] % block ||
-        operand.memory->nb[1] < operand.ne[0] / block * unit)
+        operand.memory->nb[1] < (operand.ne[0] / block) * unit)
       return false;
     for (std::size_t d = 0; d < 4; ++d) {
       const auto stride = operand.memory->nb[d];
       std::uint64_t step = 0;
       if (stride % unit || stride / unit > INT32_MAX ||
-          __builtin_mul_overflow(d == 0 ? operand.ne[d] / block - 1 : operand.ne[d] - 1, stride,
+          __builtin_mul_overflow(d == 0 ? (operand.ne[d] / block) - 1 : operand.ne[d] - 1, stride,
                                  &step) ||
           __builtin_add_overflow(span, step, &span))
         return false;
     }
     return span / unit <= static_cast<std::uint64_t>(INT32_MAX) + (block > 1 ? 1U : 0U) - tail;
   };
-  const auto& native = *format::Info(Encoding::kNvfp4).ggml;
-  const auto tail = (512 - w->ne[0] % 512) % 512 / native.block_elements;
+  const auto& nvfp4_info = format::Info(Encoding::kNvfp4).ggml;
+  if (!nvfp4_info) return false;
+  const auto& native = *nvfp4_info;
+  const auto tail = ((512 - (w->ne[0] % 512)) % 512) / native.block_elements;
   if (!indexed(*w, native.block_bytes, native.block_elements, 16, tail) ||
       !indexed(*x, 4, 1, 4, 0) || !indexed(*ids, 4, 1, 4, 0) || (out && !indexed(*out, 4, 1, 4, 0)))
     return false;
@@ -3162,8 +3205,11 @@ bool AcceptsNvfp4Experts(const ex::CapabilityQuery& q) {
 template <bool Vector>
 bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcNormPostParams>(q);
-  const auto width = Ne(q, 0, 0), hc = Ne(q, 0, 1), rows = Ne(q, 0, 2);
-  const bool inject = Has(q, 2), combine = Has(q, 3);
+  const auto width = Ne(q, 0, 0);
+  const auto hc = Ne(q, 0, 1);
+  const auto rows = Ne(q, 0, 2);
+  const bool inject = Has(q, 2);
+  const bool combine = Has(q, 3);
   if (!Built(q) || !p || p->streams != hc || combine != Has(q, 4) || !std::isfinite(p->eps) ||
       p->eps < 0.0F || !HcPrepExtents(width, hc, rows, combine, inject) ||
       HcPrepVectorExtents(width, hc, rows) != Vector ||
@@ -3231,7 +3277,9 @@ bool HcNativeStorage(const ex::OperandFormat* operand, std::uint64_t bytes) {
          KnownAligned(*operand, bytes);
 }
 bool HcNormOperands(const ex::CapabilityQuery& q) {
-  const auto width = Ne(q, 0, 0), streams = Ne(q, 0, 1), rows = Ne(q, 0, 2);
+  const auto width = Ne(q, 0, 0);
+  const auto streams = Ne(q, 0, 1);
+  const auto rows = Ne(q, 0, 2);
   return Built(q) && HcNormExtents(width, streams, rows) &&
          ShapedOperand(q, 0, {width, streams, rows, 1}) &&
          ShapedOperand(q, 1, {width * streams, 1, 1, 1}) && HcNativeStorage(Operand(q, 0), 4) &&
@@ -3287,7 +3335,8 @@ bool AcceptsSsmConv(const ex::CapabilityQuery& q) {
       tokens > 32 && tokens % 32 != 0 ? (tokens + 31) / 32 * 32 : tokens;
   if (channels / 128 > 65535 || (padded_tokens + 31) / 32 > 65535) return false;
 
-  std::uint64_t x_items = 0, x_span = 0;
+  std::uint64_t x_items = 0;
+  std::uint64_t x_span = 0;
   if (__builtin_add_overflow(conv - 1, padded_tokens, &x_items) ||
       __builtin_mul_overflow(x_items, channels, &x_items) ||
       __builtin_mul_overflow(x_items, 4ULL, &x_span) ||
@@ -3295,14 +3344,16 @@ bool AcceptsSsmConv(const ex::CapabilityQuery& q) {
     return false;
   }
 
-  std::uint64_t w_items = 0, w_span = 0;
+  std::uint64_t w_items = 0;
+  std::uint64_t w_span = 0;
   if (__builtin_mul_overflow(conv, channels, &w_items) ||
       __builtin_mul_overflow(w_items, 4ULL, &w_span) ||
       w_span > static_cast<std::uint64_t>(INT32_MAX)) {
     return false;
   }
 
-  std::uint64_t out_items = 0, out_span = 0;
+  std::uint64_t out_items = 0;
+  std::uint64_t out_span = 0;
   if (__builtin_mul_overflow(channels, padded_tokens, &out_items) ||
       __builtin_mul_overflow(out_items, 4ULL, &out_span) ||
       out_span > static_cast<std::uint64_t>(INT32_MAX)) {
@@ -3317,7 +3368,8 @@ bool AcceptsSsmConv(const ex::CapabilityQuery& q) {
       if (x->memory->nb[0] != sizeof(float)) return false;
       const std::uint64_t seqs = x->ne[2] * x->ne[3];
       if (!PackedOf(x, 4) && seqs > 65535) return false;
-      std::uint64_t padded_width = 0, concat_plane = 0;
+      std::uint64_t padded_width = 0;
+      std::uint64_t concat_plane = 0;
       if (__builtin_add_overflow(x->ne[0], padded_tokens - tokens, &padded_width) ||
           __builtin_mul_overflow(padded_width, channels, &concat_plane) ||
           __builtin_mul_overflow(concat_plane, seqs, &concat_plane) ||
@@ -3363,7 +3415,8 @@ bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
   if (p->head != 128 || p->eps < 0.0F || !std::isfinite(p->eps) || !std::isfinite(p->scale)) {
     return false;
   }
-  const std::uint64_t channels = x->ne[0], t = x->ne[1];
+  const std::uint64_t channels = x->ne[0];
+  const std::uint64_t t = x->ne[1];
   if (channels == 0 || channels % 128 != 0 || p->qk_channels % 128 != 0 ||
       p->qk_channels > channels || t == 0 || t > 65535 || x->ne[2] != 1 || x->ne[3] != 1) {
     return false;
@@ -3448,7 +3501,8 @@ bool AcceptsGdnOwnersConv(const ex::CapabilityQuery& q) {
   if (c.head != 128 || c.eps < 0.0F || !std::isfinite(c.eps) || !std::isfinite(c.scale) ||
       p->owners == 0)
     return false;
-  const std::uint64_t channels = x->ne[0], total = x->ne[1];
+  const std::uint64_t channels = x->ne[0];
+  const std::uint64_t total = x->ne[1];
   std::uint64_t items = 0;
   if (channels == 0 || channels % 128 != 0 || c.qk_channels % 128 != 0 ||
       c.qk_channels > channels || total == 0 || total % p->owners != 0 || x->ne[2] != 1 ||
@@ -3478,7 +3532,9 @@ bool AcceptsGdnOwnersStep(const ex::CapabilityQuery& q) {
   if (!p || !conv || !g || !beta || !idx || !out || Has(q, kOut + 1) || p->head != 128 ||
       p->k_heads == 0 || p->owners == 0)
     return false;
-  const std::uint64_t heads = g->ne[1], total = conv->ne[1], hk = p->k_heads;
+  const std::uint64_t heads = g->ne[1];
+  const std::uint64_t total = conv->ne[1];
+  const std::uint64_t hk = p->k_heads;
   if (heads == 0 || heads > 65535 || heads % hk != 0 || total == 0 || total % p->owners != 0 ||
       total / p->owners > static_cast<std::uint64_t>(kGatedDeltaNetLanesTokens) ||
       !ShapedOperand(q, 0, {((2 * hk) + heads) * 128, total, 1, 1}) ||
@@ -3569,8 +3625,10 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   const std::uint64_t state_element = s_op->encoding == Encoding::kF16 ? 2 : 4;
   if (out1 && (out1->encoding != s_op->encoding || out1->layout != Layout::kDense)) return false;
 
-  const std::uint64_t s = q_op->ne[0], qk_heads = q_op->ne[1], tokens = q_op->ne[2],
-                      heads = v_op->ne[1];
+  const std::uint64_t s = q_op->ne[0];
+  const std::uint64_t qk_heads = q_op->ne[1];
+  const std::uint64_t tokens = q_op->ne[2];
+  const std::uint64_t heads = v_op->ne[1];
   if (s != 128 || v_op->ne[0] != 128 || qk_heads == 0 || heads == 0 || heads > 65535 ||
       heads % qk_heads != 0 || tokens < 1 ||
       tokens > static_cast<std::uint64_t>(kGatedDeltaNetLanesTokens) || q_op->ne[3] != 1 ||
@@ -3589,7 +3647,10 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   if (!ShapedOperand(q, kOut, {128, heads, tokens, 1})) return false;
   if (p->write && out1->ne != s_op->ne) return false;
 
-  if (q_op->memory && k_op->memory && q_op->memory->nb != k_op->memory->nb) return false;
+  if (!q_op->memory || !k_op->memory || q_op->memory->nb == k_op->memory->nb) {
+  } else {
+    return false;
+  }
 
   for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
     if (!op || !op->memory) continue;
@@ -3626,7 +3687,8 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
 }
 // llmp.gdn.gates: independent pointwise rows, two F32 output views.
 bool AcceptsGdnGates(const ex::CapabilityQuery& q) {
-  const auto heads = Ne(q, 0, 0), rows = Ne(q, 0, 1);
+  const auto heads = Ne(q, 0, 0);
+  const auto rows = Ne(q, 0, 1);
   if (!Built(q) || !GdnGatesShapeFits(heads, rows)) return false;
   for (std::uint8_t i = 0; i < 4; ++i) {
     const auto* operand = Operand(q, i);
@@ -3634,13 +3696,13 @@ bool AcceptsGdnGates(const ex::CapabilityQuery& q) {
         !ShapedOperand(q, i, {heads, i < 2 ? rows : 1, 1, 1}))
       return false;
   }
-  for (const auto i : {ex::kOutputOperand, static_cast<std::uint8_t>(ex::kOutputOperand + 1)}) {
-    const auto* operand = Operand(q, i);
-    if (!operand || operand->encoding != Encoding::kF32 || operand->layout != Layout::kDense ||
-        !ShapedOperand(q, i, {1, heads, rows, 1}))
-      return false;
-  }
-  return true;
+  return std::ranges::all_of(
+      std::array{ex::kOutputOperand, static_cast<std::uint8_t>(ex::kOutputOperand + 1)},
+      [&](const auto i) {
+        const auto* operand = Operand(q, i);
+        return operand && operand->encoding == Encoding::kF32 &&
+               operand->layout == Layout::kDense && ShapedOperand(q, i, {1, heads, rows, 1});
+      });
 }
 // llmp.gdn.gate_products (GDNP3): both products' weights of one 16-bit type,
 // a depth of whole 128s, at most 64 heads (a multiple of 4). A speed-only
@@ -3662,9 +3724,11 @@ bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
   // depth |PPL delta| 0.267 against main's 0.072 + 0.0909 at chunk 512), so
   // by its decision they are not selected by default; F16 (EXL3's) passed.
   if (wa->encoding != Encoding::kF16) return false;
-  const std::uint64_t k = x->ne[0], t = x->ne[1], heads = wa->ne[1];
+  const std::uint64_t k = x->ne[0];
+  const std::uint64_t t = x->ne[1];
+  const std::uint64_t heads = wa->ne[1];
   if (k == 0 || k % 128 != 0 || k > static_cast<std::uint64_t>(INT32_MAX) || heads == 0 ||
-      heads % 4 != 0 || heads > 64 || t < static_cast<std::uint64_t>(min_rows) ||
+      heads % 4 != 0 || heads > 64 || std::cmp_less(t, min_rows) ||
       t > static_cast<std::uint64_t>(INT32_MAX / 2) || x->ne[2] != 1 || x->ne[3] != 1 ||
       !ShapedOperand(q, 1, {k, heads, 1, 1}) || !ShapedOperand(q, 2, {k, heads, 1, 1}) ||
       dt->ne[0] * dt->ne[1] * dt->ne[2] * dt->ne[3] != heads ||
@@ -3694,9 +3758,12 @@ bool AcceptsGdnNormGate(const ex::CapabilityQuery& q) {
       !std::isfinite(p->eps) || p->eps < 0.0F) {
     return false;
   }
-  const std::uint64_t d = o->ne[0], heads = o->ne[1], t = o->ne[2];
+  const std::uint64_t d = o->ne[0];
+  const std::uint64_t heads = o->ne[1];
+  const std::uint64_t t = o->ne[2];
   if (d != 128 || heads == 0 || t == 0 || o->ne[3] != 1) return false;
-  std::uint64_t rows = 0, k = 0;
+  std::uint64_t rows = 0;
+  std::uint64_t k = 0;
   if (__builtin_mul_overflow(heads, t, &rows) || rows > static_cast<std::uint64_t>(INT32_MAX) ||
       __builtin_mul_overflow(d, heads, &k)) {
     return false;
@@ -3750,8 +3817,11 @@ bool AcceptsGatedDelta(const ex::CapabilityQuery& q) {
   for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
     if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
   }
-  const std::uint64_t s = q_op->ne[0], hk = q_op->ne[1], tokens = q_op->ne[2], seqs = q_op->ne[3],
-                      heads = v_op->ne[1];
+  const std::uint64_t s = q_op->ne[0];
+  const std::uint64_t hk = q_op->ne[1];
+  const std::uint64_t tokens = q_op->ne[2];
+  const std::uint64_t seqs = q_op->ne[3];
+  const std::uint64_t heads = v_op->ne[1];
   if ((s != 16 && s != 32 && s != 64 && s != 128) || hk == 0 || heads == 0 || tokens == 0 ||
       seqs != 1) {
     return false;
@@ -3776,7 +3846,8 @@ bool AcceptsGatedDelta(const ex::CapabilityQuery& q) {
       tokens > static_cast<std::uint64_t>(UINT32_MAX)) {
     return false;
   }
-  std::uint64_t total_t = 0, total_vals = 0;
+  std::uint64_t total_t = 0;
+  std::uint64_t total_vals = 0;
   if (__builtin_add_overflow(tokens, s, &total_t) ||
       __builtin_mul_overflow(s, heads, &total_vals) ||
       __builtin_mul_overflow(total_vals, total_t, &total_vals) ||
@@ -3784,7 +3855,10 @@ bool AcceptsGatedDelta(const ex::CapabilityQuery& q) {
     return false;
   }
 
-  if (q_op->memory && k_op->memory && q_op->memory->nb != k_op->memory->nb) return false;
+  if (!q_op->memory || !k_op->memory || q_op->memory->nb == k_op->memory->nb) {
+  } else {
+    return false;
+  }
 
   for (const auto* op : {q_op, k_op, v_op}) {
     if (!op->memory) continue;
@@ -3846,15 +3920,11 @@ bool AcceptsGatedDeltaLanes(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  for (const auto* op : {q_op, k_op, v_op, s_op, out0, out1}) {
-    if (op->memory) {
-      const auto& m = *op->memory;
-      if (m.view_offset % 16 != 0 || (m.root_alignment != 0 && m.root_alignment % 16 != 0)) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return std::ranges::all_of(std::array{q_op, k_op, v_op, s_op, out0, out1}, [](const auto* op) {
+    if (!op->memory) return true;
+    const auto& m = *op->memory;
+    return m.view_offset % 16 == 0 && (m.root_alignment == 0 || m.root_alignment % 16 == 0);
+  });
 }
 
 // llmp.gdn.chunk: llmp.gdn.conv's shapes (heads of 128, a kernel of 4) over
@@ -3869,8 +3939,13 @@ bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GdnChunkParams>(q);
   const auto* x = Operand(q, 0);
   const auto* g = Operand(q, 3);
-  if (!p || !x || !g || !Operand(q, 1) || !Operand(q, 2) || !Operand(q, 4) || !Operand(q, 5) ||
-      !Operand(q, kOut) || !Operand(q, kOut + 1) || Has(q, kOut + 2) || Has(q, 8) || p->gate > 2 ||
+  const auto* key = Operand(q, 1);
+  const auto* w = Operand(q, 2);
+  const auto* b = Operand(q, 4);
+  const auto* z = Operand(q, 6);
+  const auto* w_gate = Operand(q, 7);
+  if (!p || !x || !g || !key || !w || !b || !Operand(q, 5) || !Operand(q, kOut) ||
+      !Operand(q, kOut + 1) || Has(q, kOut + 2) || Has(q, 8) || p->gate > 2 ||
       Has(q, 6) != (p->gate != 0) || Has(q, 7) != (p->gate != 0))
     return false;
   if (q.arch == kSm86Arch && (p->gate != 0 || x->encoding != Encoding::kF32 ||
@@ -3888,8 +3963,7 @@ bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
       channels > static_cast<std::uint64_t>(INT32_MAX) / 4 ||
       t > static_cast<std::uint64_t>(INT32_MAX) / (128 * heads) ||
       !ShapedOperand(q, 0, {channels, t, 1, 1}) || !ShapedOperand(q, 2, {4, channels, 1, 1}) ||
-      Operand(q, 1)->ne[0] * Operand(q, 1)->ne[1] * Operand(q, 1)->ne[2] * Operand(q, 1)->ne[3] !=
-          3 * channels ||
+      key->ne[0] * key->ne[1] * key->ne[2] * key->ne[3] != 3 * channels ||
       !ShapedOperand(q, 3, {1, heads, t, 1}) || !ShapedOperand(q, 4, {1, heads, t, 1}) ||
       !ShapedOperand(q, 5, {128, 128, heads, 1}) || !ShapedOperand(q, kOut, {128, heads, t, 1}) ||
       !ShapedOperand(q, kOut + 1, {128, 128, heads, 1}))
@@ -3897,30 +3971,27 @@ bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
   if (x->memory && !PackedOf(x, x->encoding == Encoding::kBF16 ? 2 : 4)) return false;
   for (const std::uint8_t at : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{5}}) {
     const auto* op = Operand(q, at);
-    if (op->memory && !PackedOf(op, 4)) return false;
+    if (op && op->memory && !PackedOf(op, 4)) return false;
   }
   // As CheckGdnChunk: g and beta of the same element strides; the rows
   // 8- (BF16) or 16-byte (F32) aligned, the weight 16.
-  const auto* b = Operand(q, 4);
   if (g->memory && b->memory && (g->memory->nb != b->memory->nb || g->memory->nb[0] != 4))
     return false;
   if (x->memory && x->memory->view_offset % (x->encoding == Encoding::kBF16 ? 8 : 16) != 0)
     return false;
-  if (Operand(q, 2)->memory && Operand(q, 2)->memory->view_offset % 16 != 0) return false;
+  if (w->memory && w->memory->view_offset % 16 != 0) return false;
   if (p->gate != 0) {
     // The gated norm in the attention's place (GDNP3): z of its shape, F32
     // or BF16, packed; an F32 weight of a head.
-    const auto* z = Operand(q, 6);
-    const auto* w = Operand(q, 7);
-    if (!std::isfinite(p->norm_eps) || p->norm_eps < 0.0F ||
+    if (!z || !w_gate || !std::isfinite(p->norm_eps) || p->norm_eps < 0.0F ||
         t < static_cast<std::uint64_t>(kGdnChunkGateRows) ||
         (z->encoding != Encoding::kF32 && z->encoding != Encoding::kBF16) ||
-        z->layout != Layout::kDense || w->encoding != Encoding::kF32 ||
-        w->layout != Layout::kDense || !ShapedOperand(q, 6, {128, heads, t, 1}) ||
-        w->ne[0] * w->ne[1] * w->ne[2] * w->ne[3] != 128)
+        z->layout != Layout::kDense || w_gate->encoding != Encoding::kF32 ||
+        w_gate->layout != Layout::kDense || !ShapedOperand(q, 6, {128, heads, t, 1}) ||
+        w_gate->ne[0] * w_gate->ne[1] * w_gate->ne[2] * w_gate->ne[3] != 128)
       return false;
     if (z->memory && !PackedOf(z, z->encoding == Encoding::kBF16 ? 2 : 4)) return false;
-    if (w->memory && !PackedOf(w, 4)) return false;
+    if (w_gate->memory && !PackedOf(w_gate, 4)) return false;
   }
   return true;
 }
@@ -3949,8 +4020,12 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
   for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
     if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
   }
-  const std::uint64_t sk = q_op->ne[0], sv = v_op->ne[0], hk = q_op->ne[1], tokens = q_op->ne[2],
-                      seqs = q_op->ne[3], heads = v_op->ne[1];
+  const std::uint64_t sk = q_op->ne[0];
+  const std::uint64_t sv = v_op->ne[0];
+  const std::uint64_t hk = q_op->ne[1];
+  const std::uint64_t tokens = q_op->ne[2];
+  const std::uint64_t seqs = q_op->ne[3];
+  const std::uint64_t heads = v_op->ne[1];
   constexpr std::uint64_t kMaxGridY = 65535;
   constexpr std::uint64_t kColsPerBlock = 16;
   if (sk == 0 || sk > 512 || sv == 0 || sv > kMaxGridY * kColsPerBlock || hk == 0 || heads == 0 ||
@@ -3976,14 +4051,18 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
       tokens > static_cast<std::uint64_t>(INT32_MAX)) {
     return false;
   }
-  std::uint64_t total_t = 0, total_vals = 0;
+  std::uint64_t total_t = 0;
+  std::uint64_t total_vals = 0;
   if (__builtin_add_overflow(tokens, sk, &total_t) ||
       __builtin_mul_overflow(sv, heads, &total_vals) ||
       __builtin_mul_overflow(total_vals, total_t, &total_vals) ||
       total_vals > static_cast<std::uint64_t>(INT64_MAX) / sizeof(float)) {
     return false;
   }
-  if (q_op->memory && k_op->memory && q_op->memory->nb != k_op->memory->nb) return false;
+  if (!q_op->memory || !k_op->memory || q_op->memory->nb == k_op->memory->nb) {
+  } else {
+    return false;
+  }
   for (const auto* op : {q_op, k_op, v_op, g_op, b_op}) {
     if (!op->memory) continue;
     const auto& m = *op->memory;
@@ -4241,7 +4320,9 @@ bool AcceptsQsaPrepStreaming(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::NormRopeParams>(q);
   const auto* x = Operand(q, 0);
   if (!Built(q) || !p || !x || !Has(q, 2) || Has(q, 3) || AcceptsQsaPrep(q)) return false;
-  const auto d = x->ne[0], heads = x->ne[1], rows = x->ne[2];
+  const auto d = x->ne[0];
+  const auto heads = x->ne[1];
+  const auto rows = x->ne[2];
   if (d == 0 || heads == 0 || heads > INT32_MAX || rows == 0 || rows > INT32_MAX / heads ||
       x->ne[3] != 1 || d > INT64_MAX / 4ULL / heads / rows ||
       !QsaStreamingRope(p->rope, d, p->eps, d))
@@ -4255,8 +4336,8 @@ bool AcceptsQsaPrepStreaming(const ex::CapabilityQuery& q) {
     const auto& m = *x->memory;
     const auto& nb = m.nb;
     if (m.view_offset != 0 || nb[0] != 4 || nb[1] % 4 || nb[1] / 4 < d || nb[1] / 4 > INT32_MAX ||
-        nb[2] % 4 || nb[2] > INT64_MAX / rows || nb[1] > (UINT64_MAX - d * 4) / heads ||
-        (heads - 1) * nb[1] + d * 4 > nb[2] || nb[3] != nb[2] * rows)
+        nb[2] % 4 || nb[2] > INT64_MAX / rows || nb[1] > (UINT64_MAX - (d * 4)) / heads ||
+        ((heads - 1) * nb[1]) + (d * 4) > nb[2] || nb[3] != nb[2] * rows)
       return false;
   }
   return norm && pos && norm->encoding == Encoding::kF32 && pos->encoding == Encoding::kI32 &&
@@ -4274,7 +4355,8 @@ bool AcceptsQsaPoolStreaming(const ex::CapabilityQuery& q) {
   if (!Built(q) || !p || !raw || !blocks || !norm || !Has(q, 5) || AcceptsQsaPool(q) ||
       !QsaStreamingRope(p->rope, raw->ne[0], p->eps, p->ratio))
     return false;
-  const auto d = raw->ne[0], cells = raw->ne[1];
+  const auto d = raw->ne[0];
+  const auto cells = raw->ne[1];
   const auto* positions = Operand(q, 5);
   if (raw->encoding != Encoding::kF32 || blocks->encoding != Encoding::kBF16 ||
       norm->encoding != Encoding::kF32 || !HcNativeStorage(raw, 4) || !HcNativeStorage(blocks, 2) ||
@@ -4312,8 +4394,8 @@ bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
   if (d > static_cast<std::uint64_t>(INT32_MAX) / heads ||
       d > static_cast<std::uint64_t>(INT32_MAX) / kv)
     return false;
-  const std::uint64_t row = static_cast<std::uint64_t>(QsaTopKRow(p->width));
-  const std::uint64_t shares = static_cast<std::uint64_t>(QsaAttnShares(
+  const auto row = static_cast<std::uint64_t>(QsaTopKRow(p->width));
+  const auto shares = static_cast<std::uint64_t>(QsaAttnShares(
       static_cast<std::int64_t>(t), static_cast<std::int64_t>(kv), static_cast<std::int64_t>(row)));
   if (t < 1 || heads > static_cast<std::uint64_t>(INT32_MAX) / t ||
       shares > static_cast<std::uint64_t>(INT32_MAX) / (t * heads))
@@ -4415,7 +4497,8 @@ bool AcceptsSelectedRoute(const ex::CapabilityQuery& q) {
          packed(*out_ids, p->used, rows) && packed(*weights, p->used, rows);
 }
 bool ExpertIdsReadable(const ex::OperandFormat& ids, std::uint64_t used, std::uint64_t t) {
-  std::uint64_t min_nb1 = 0, min_bytes = 0;
+  std::uint64_t min_nb1 = 0;
+  std::uint64_t min_bytes = 0;
   if (used == 0 || used > static_cast<std::uint64_t>(INT32_MAX) || t == 0 ||
       __builtin_mul_overflow(used, std::uint64_t{4}, &min_nb1) ||
       __builtin_mul_overflow(min_nb1, t, &min_bytes) ||
@@ -4537,8 +4620,11 @@ bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
   if (w->binding.source == ex::OperandSource::kState ||
       (w->binding.source == ex::OperandSource::kWholeWeight && !w->binding.stored.expert_array))
     return false;
-  const std::uint64_t k = w->ne[0], n = w->ne[1], experts = w->ne[2];
-  const std::uint64_t used = ids->ne[0], tokens = ids->ne[1];
+  const std::uint64_t k = w->ne[0];
+  const std::uint64_t n = w->ne[1];
+  const std::uint64_t experts = w->ne[2];
+  const std::uint64_t used = ids->ne[0];
+  const std::uint64_t tokens = ids->ne[1];
   if (k == 0 || k % 128 != 0 || n == 0 || n % 4 != 0 || experts == 0 ||
       experts > static_cast<std::uint64_t>(INT32_MAX) || w->ne[3] != 1 || used == 0 ||
       tokens <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns) || ids->ne[2] != 1 ||
@@ -4579,7 +4665,8 @@ bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   if (n == 0 || n % 4 != 0 || used == 0 || t == 0 || experts == 0 ||
       experts > static_cast<std::uint64_t>(INT32_MAX))
     return false;
-  std::uint64_t words = 0, elements = 0;
+  std::uint64_t words = 0;
+  std::uint64_t elements = 0;
   if (__builtin_mul_overflow(n / 4, used, &words) || __builtin_mul_overflow(words, t, &elements) ||
       elements > static_cast<std::uint64_t>(INT32_MAX))
     return false;
@@ -4619,9 +4706,13 @@ bool AcceptsGroupedVecQ(const ex::CapabilityQuery& q) {
     return false;
   const auto& info = format::Info(w->encoding);
   if (!info.ggml || !VecQType(static_cast<ggml_type>(info.ggml->type))) return false;
-  const auto k = w->ne[0], n = w->ne[1], groups = w->ne[2], tokens = x->ne[2];
+  const auto k = w->ne[0];
+  const auto n = w->ne[1];
+  const auto groups = w->ne[2];
+  const auto tokens = x->ne[2];
   constexpr std::uint64_t limit = INT32_MAX;
-  const auto block = info.ggml->block_elements, bytes = info.ggml->block_bytes;
+  const auto block = info.ggml->block_elements;
+  const auto bytes = info.ggml->block_bytes;
   if (k == 0 || k > limit - 511 || k % 32 != 0 || k % block != 0 || n == 0 || n > limit ||
       groups < 2 || groups > 256 || tokens == 0 || tokens > MaxVecQRows(q) || w->ne[3] != 1 ||
       x->ne != std::array<std::uint64_t, 4>{k, groups, tokens, 1} ||
@@ -4791,10 +4882,12 @@ bool AcceptsSpatialConv(const ex::CapabilityQuery& q) {
       !SpatialPackedF32(w) || !SpatialPackedF32(x) || !SpatialPackedF32(b) || !SpatialPackedF32(o))
     return false;
   return (w->ne[0] == 1 || w->ne[0] == 3) && w->ne[1] == w->ne[0] && w->ne[2] == x->ne[2] &&
-         b->ne == ir::ShapeOf({w->ne[3]}).ne && x->ne[0] + 2 * p->padding >= w->ne[0] &&
-         x->ne[1] + 2 * p->padding >= w->ne[1] &&
-         o->ne == ir::ShapeOf({x->ne[0] + 2 * p->padding - w->ne[0] + 1,
-                               x->ne[1] + 2 * p->padding - w->ne[1] + 1, w->ne[3], x->ne[3]})
+         b->ne == ir::ShapeOf({w->ne[3]}).ne &&
+         x->ne[0] + (std::uint64_t{2} * p->padding) >= w->ne[0] &&
+         x->ne[1] + (std::uint64_t{2} * p->padding) >= w->ne[1] &&
+         o->ne == ir::ShapeOf({x->ne[0] + (std::uint64_t{2} * p->padding) - w->ne[0] + 1,
+                               x->ne[1] + (std::uint64_t{2} * p->padding) - w->ne[1] + 1, w->ne[3],
+                               x->ne[3]})
                       .ne;
 }
 bool AcceptsSpatialConvStrided(const ex::CapabilityQuery& q) {
@@ -4819,7 +4912,10 @@ bool AcceptsSpatialConvStrided(const ex::CapabilityQuery& q) {
   if (w->memory->nb[0] != elem ||
       std::ranges::any_of(w->memory->nb, [elem](auto n) { return n % elem != 0; }))
     return false;
-  std::uint64_t pw = 0, ph = 0, kw = 0, kh = 0;
+  std::uint64_t pw = 0;
+  std::uint64_t ph = 0;
+  std::uint64_t kw = 0;
+  std::uint64_t kh = 0;
   if (__builtin_mul_overflow(p->padding, std::uint64_t{2}, &pw) ||
       __builtin_mul_overflow(p->padding, std::uint64_t{2}, &ph) ||
       __builtin_add_overflow(x->ne[0], pw, &pw) || __builtin_add_overflow(x->ne[1], ph, &ph) ||
@@ -4828,15 +4924,16 @@ bool AcceptsSpatialConvStrided(const ex::CapabilityQuery& q) {
       __builtin_mul_overflow(w->ne[1] - 1, p->dilation, &kh) ||
       __builtin_add_overflow(kh, std::uint64_t{1}, &kh) || pw < kw || ph < kh)
     return false;
-  const std::array<std::uint64_t, 4> expected{(pw - kw) / p->stride + 1, (ph - kh) / p->stride + 1,
-                                              w->ne[3], x->ne[3]};
+  const std::array<std::uint64_t, 4> expected{((pw - kw) / p->stride) + 1,
+                                              ((ph - kh) / p->stride) + 1, w->ne[3], x->ne[3]};
   std::uint64_t elements = 1;
   for (const std::uint64_t extent : expected) {
     if (__builtin_mul_overflow(elements, extent, &elements) ||
         elements > static_cast<std::uint64_t>(INT32_MAX) / sizeof(float))
       return false;
   }
-  std::uint64_t max_x = 0, max_y = 0;
+  std::uint64_t max_x = 0;
+  std::uint64_t max_y = 0;
   if (__builtin_mul_overflow(expected[0] - 1, p->stride, &max_x) ||
       __builtin_mul_overflow(expected[1] - 1, p->stride, &max_y) ||
       __builtin_add_overflow(max_x, kw - 1, &max_x) ||
@@ -4849,12 +4946,12 @@ bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::Conv2dParams>(q);
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  if (w->ne[0] != 3 || p->padding != 1) return false;
+  if (!p || !w || !x || w->ne[0] != 3 || p->padding != 1) return false;
   // SpatialPackedF32 already bounded the complete packed source/output spans.
   const auto round = [](std::uint64_t n) { return (n + 255) & ~std::uint64_t{255}; };
   const auto k = 9 * w->ne[2];
   if (k > static_cast<std::uint64_t>(INT32_MAX) ||
-      round(4 * x->ne[0] * k) + 2 * round(4 * x->ne[0] * w->ne[3]) > kConv2dTileBudget)
+      round(4 * x->ne[0] * k) + (2 * round(4 * x->ne[0] * w->ne[3])) > kConv2dTileBudget)
     return false;
   // On the GB10, one image whose shape lies within the measured envelope:
   // at least 32 x 32 pixels, 64 input and 4 output channels (slice IMGB
@@ -4897,8 +4994,8 @@ bool AcceptsConv1x1(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   constexpr auto kMax = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
-  return w->ne[0] == 1 && p->padding == 0 && x->ne[3] == 1 && x->ne[0] * x->ne[1] <= kMax &&
-         w->ne[2] <= kMax && w->ne[3] <= kMax;
+  return p && w && x && w->ne[0] == 1 && p->padding == 0 && x->ne[3] == 1 &&
+         x->ne[0] * x->ne[1] <= kMax && w->ne[2] <= kMax && w->ne[3] <= kMax;
 }
 bool AcceptsGatedSplit(const ex::CapabilityQuery& q) { return AcceptsSplitRows(q, true); }
 // fused.gated_residual_modulate_split's: the gated residual's operands and
@@ -5153,7 +5250,7 @@ bool AcceptsSpatialChannelNorm(const ex::CapabilityQuery& q) {
   const auto* out = Operand(q, ex::kOutputOperand);
   // The L2 norm's floor bounds, as ggml.l2_norm's (validate.cc CheckL2Norm):
   // a floor below 1e-18 underflows its square.
-  if (!Built(q) || !p || !(p->eps >= 1e-18F && p->eps <= 1e18F) || !std::isfinite(p->scale) ||
+  if (!Built(q) || !p || p->eps < 1e-18F || p->eps > 1e18F || !std::isfinite(p->scale) ||
       !SpatialPackedF32(x) || !SpatialPackedF32(out) || x->ne != out->ne || x->ne[3] != 1 ||
       gamma == nullptr || gamma->encoding != Encoding::kF32 || gamma->layout != Layout::kDense ||
       gamma->ne[0] != x->ne[2] || gamma->ne[1] != 1 || gamma->ne[2] != 1 || gamma->ne[3] != 1)
@@ -5176,7 +5273,9 @@ bool AcceptsNormRopeSections(const ex::CapabilityQuery& q) {
       w->ne != ir::ShapeOf({x->ne[0]}).ne ||
       w->memory->nb[0] != (w->encoding == Encoding::kF32 ? 4U : 2U))
     return false;
-  const std::uint64_t dim = x->ne[0], heads = x->ne[1], rows = x->ne[2];
+  const std::uint64_t dim = x->ne[0];
+  const std::uint64_t heads = x->ne[1];
+  const std::uint64_t rows = x->ne[2];
   if (dim == 0 || dim % 2 != 0 || dim > 512 || heads > 65535 || rows > 65535 || x->ne[3] != 1)
     return false;
   std::uint64_t covered = 0;
@@ -5192,7 +5291,9 @@ bool AcceptsNormRopeSections(const ex::CapabilityQuery& q) {
 }
 bool AcceptsSelectedCombine(const ex::CapabilityQuery& q) {
   if (!OptionEnabled(q, "moe_combine")) return false;
-  const auto n = Ne(q, 0, 0), used = Ne(q, 0, 1), tokens = Ne(q, 0, 2);
+  const auto n = Ne(q, 0, 0);
+  const auto used = Ne(q, 0, 1);
+  const auto tokens = Ne(q, 0, 2);
   if (!Built(q) || q.operands.size() != 5 || n == 0 || n > INT32_MAX - 1024 || n % 4 != 0 ||
       used == 0 || used > 32 || tokens == 0 || tokens > 65535 ||
       !ShapedOperand(q, 0, {n, used, tokens, 1}) || !ShapedOperand(q, 1, {used, tokens, 1, 1}) ||
@@ -5210,13 +5311,15 @@ bool AcceptsSelectedCombine(const ex::CapabilityQuery& q) {
       if (o.memory->nb[0] != 4 || o.memory->nb[1] < used * 4 || o.memory->nb[1] % 4 != 0 ||
           o.memory->nb[2] < o.memory->nb[1] * tokens || o.memory->nb[3] < o.memory->nb[2] ||
           o.memory->view_offset >
-              std::numeric_limits<std::uint64_t>::max() - o.memory->nb[1] * tokens)
+              std::numeric_limits<std::uint64_t>::max() - (o.memory->nb[1] * tokens))
         return false;
       continue;
     }
     std::uint64_t stride = 4;
+    if (!o.memory) return false;
+    const auto& mem = *o.memory;
     for (std::size_t d = 0; d < 4; ++d) {
-      if (o.memory->nb[d] != stride) return false;
+      if (mem.nb[d] != stride) return false;
       stride *= o.ne[d];  // Every extent is bounded above.
     }
   }
@@ -5284,7 +5387,7 @@ bool AcceptsPrepared(const ex::CapabilityQuery& q) { return Built(q) && Routed(q
 // there), optional F32 sinks; rows of whole blocks.
 bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
   const auto* sinks = Operand(q, 4);
-  if (!Built(q) || !(q.k == 64 || q.k == 128 || q.k == 256 || (d512 && q.k == 512)) || q.n != q.k) {
+  if (!Built(q) || (q.k != 64 && q.k != 128 && q.k != 256 && (!d512 || q.k != 512)) || q.n != q.k) {
     return false;
   }
   if (sinks && (sinks->encoding != Encoding::kF32 || sinks->layout != Layout::kDense)) {
@@ -5295,7 +5398,7 @@ bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
         p->accumulate != ir::Accumulate::kF32 || p->sparse_any || p->n_kv_max != 0 ||
         !std::isfinite(p->softcap) ||
         (p->softcap != 0.0F && !std::isfinite(p->scale / p->softcap)) ||
-        (p->softcap != 0.0F && !((q.k == 128 || q.k == 256) && p->softcap > 0.0F))) {
+        (p->softcap != 0.0F && ((q.k != 128 && q.k != 256) || p->softcap <= 0.0F))) {
       return false;
     }
   }
@@ -5341,11 +5444,12 @@ bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
       !bounded(mask, 2, 1, 16, std::uint64_t{INT32_MAX} * 2, true) || !PackedOf(mask, 2) ||
       !bounded(out, 4, 1, 16, std::uint64_t{INT32_MAX} * 4, false) || !PackedOf(out, 4))
     return false;
-  if (mask->memory->nb[1] > INT32_MAX / std::max<std::uint64_t>(1, qo->ne[1] - 1)) return false;
+  if (!mask->memory || mask->memory->nb[1] > INT32_MAX / std::max<std::uint64_t>(1, qo->ne[1] - 1))
+    return false;
   // PlanVectorGrid's launch-time bounds: x=query tiles, z=query heads,
   // and the pinned launcher's signed tail-efficiency product (times100).
-  const auto tiles_x = qo->ne[1] / 2 + qo->ne[1] % 2;
-  const auto tiles_kv = ko->ne[1] / q.k + (ko->ne[1] % q.k != 0);
+  const auto tiles_x = (qo->ne[1] / 2) + (qo->ne[1] % 2);
+  const auto tiles_kv = (ko->ne[1] / q.k) + (ko->ne[1] % q.k != 0);
   std::uint64_t tiles = 0;
   if (tiles_x > INT32_MAX || qo->ne[2] > 65535 ||
       __builtin_mul_overflow(tiles_x, qo->ne[2], &tiles) || tiles_kv > (INT32_MAX / 100) / tiles)
@@ -6301,7 +6405,7 @@ const std::array<CapabilityDeclaration, kEntries.size()> kDeclarations = [] {
 }();
 
 const Entry* Find(std::string_view name) {
-  const auto it = std::ranges::find(kEntries, name, &Entry::name);
+  const auto* const it = std::ranges::find(kEntries, name, &Entry::name);
   return it == kEntries.end() ? nullptr : &*it;
 }
 
@@ -6320,14 +6424,14 @@ std::string_view AcceptsTextOf(std::string_view implementation) {
 std::span<const CapabilityDeclaration> CapabilityDeclarations() { return kDeclarations; }
 
 std::span<const RecipeDeclaration> RecipeDeclarations() {
-  static constexpr RecipeDeclaration recipes[] = {
+  static constexpr auto recipes = std::to_array<RecipeDeclaration>({
 #define LLMP_GGML_NORM_RECIPE(NAME, VARIANT, CHECK, RUN) \
   {NAME, ir::Fused(ir::FusedKind::kRmsNormMul), VARIANT, 2},
 #define LLMP_GGML_RECIPE(NAME, KEY, VARIANT, ARITY, CHECK, RUN) {NAME, KEY, VARIANT, ARITY},
 #include "kernels/ggml/recipe_entries.inc"
 #undef LLMP_GGML_RECIPE
 #undef LLMP_GGML_NORM_RECIPE
-  };
+  });
   return recipes;
 }
 
@@ -6358,7 +6462,8 @@ constexpr auto kKernelVersions = std::to_array<KernelVersionEntry>({
 }  // namespace
 
 std::uint32_t KernelVersion(std::string_view implementation) {
-  const auto found = std::ranges::find(kKernelVersions, implementation, &KernelVersionEntry::name);
+  const auto* const found =
+      std::ranges::find(kKernelVersions, implementation, &KernelVersionEntry::name);
   return found == kKernelVersions.end() ? 1 : found->version;
 }
 
@@ -6420,7 +6525,8 @@ bool MmvqRouted(format::Encoding weights, std::uint32_t arch, std::uint64_t colu
   const auto bound = [&]() -> std::uint64_t {
     switch (cc) {
       case 890:  // Ada Lovelace, tuned on RTX 4090
-        return weights == Encoding::kQ2_K ? 4 : weights == Encoding::kQ3_K ? 6 : kMaxBatch;
+        if (weights == Encoding::kQ2_K) return 4;
+        return weights == Encoding::kQ3_K ? 6 : kMaxBatch;
       case 1200:  // Blackwell, tuned on RTX 5090
         switch (weights) {
           case Encoding::kQ2_K:

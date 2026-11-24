@@ -50,9 +50,9 @@ inline constexpr std::uint64_t kConv1dDirectNarrowField = 896;
 //    ran at 0.11 to 0.60 of it. At 16 inputs a group (C16 K7) the direct
 //    kernel tied it (1.00).
 struct ConvGemmGate {
-  std::uint32_t arch;
-  std::uint64_t min_tiles_per_sm;
-  std::uint64_t max_field;
+  std::uint32_t arch = 0;
+  std::uint64_t min_tiles_per_sm = 0;
+  std::uint64_t max_field = 0;
   std::uint64_t max_group_outputs = UINT64_MAX;
   std::uint64_t min_group_inputs = 16;
 };
@@ -253,6 +253,7 @@ inline constexpr std::array kRoutedMmvqGb10{
 };
 inline std::vector<execution::DeviceMeasuredRank> MeasuredRoutedMmvqRanks() {
   std::vector<execution::DeviceMeasuredRank> out;
+  out.reserve(kRoutedMmvqGb10.size());
   for (const auto& cell : kRoutedMmvqGb10)
     out.push_back({.device_class = std::string(kMmvqGb10.device_class),
                    .device_model = std::string(kMmvqGb10.device_model),

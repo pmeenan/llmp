@@ -18,7 +18,8 @@ std::optional<const ggml_tensor*> CheckedRoot(const ggml_tensor* t) {
     if (t->view_src == nullptr) return t;
     const auto* p = t->view_src;
     if (static_cast<unsigned>(p->type) >= GGML_TYPE_COUNT) return std::nullopt;
-    const auto child = Extent(t), parent = Extent(p);
+    const auto child = Extent(t);
+    const auto parent = Extent(p);
     if (!child || !parent || t->view_offs > *parent || *child > *parent - t->view_offs)
       return std::nullopt;
     const auto address = reinterpret_cast<std::uintptr_t>(p->data);
@@ -133,9 +134,9 @@ bool GraphReadIndex::OnlyReader(const ggml_tensor* tensor, const ggml_tensor* re
   if (!uses.kept.empty()) return false;
   for (const auto* producer : uses.producers)
     if (producer != tensor) return false;
-  for (const auto& edge : uses.edges)
-    if (edge.node != tensor && (edge.node != reader || edge.source != tensor)) return false;
-  return true;
+  return std::ranges::all_of(uses.edges, [&](const auto& edge) {
+    return edge.node == tensor || (edge.node == reader && edge.source == tensor);
+  });
 }
 bool GraphReadIndex::Private(std::span<ggml_tensor* const> nodes, const ggml_tensor* output,
                              const ggml_tensor* selected_ids) const {

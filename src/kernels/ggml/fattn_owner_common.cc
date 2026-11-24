@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <utility>
 
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_util.h"
@@ -53,8 +54,8 @@ bool Shape(const ggml_tensor* t, ggml_type type, std::array<std::uint64_t, 4> ne
            std::array<std::uint64_t, 4> nb, std::size_t min_align) {
   if (!t || t->type != type || !CurrentView(t, min_align)) return false;
   for (std::size_t i = 0; i < ne.size(); ++i)
-    if (t->ne[i] <= 0 || static_cast<std::uint64_t>(t->ne[i]) != ne[i] ||
-        (ne[i] != 1 && t->nb[i] != nb[i]) || static_cast<std::int64_t>(t->nb[i]) > kIndexMax)
+    if (t->ne[i] <= 0 || std::cmp_not_equal(t->ne[i], ne[i]) || (ne[i] != 1 && t->nb[i] != nb[i]) ||
+        std::cmp_greater(t->nb[i], kIndexMax))
       return false;
   const auto bytes = detail::Extent(t);
   return bytes && static_cast<std::int64_t>(*bytes) <= kIndexMax;
@@ -86,13 +87,14 @@ std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape&
       return Rejected("owner common MMA has no compiled head/softcap specialization");
     if (s.cells % 256 != 0) return Rejected("owner common MMA requires 256-padded KV cells");
     if (s.bounded_roots) {
-      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
-        if (s.kv_cells[o] <= 0 || s.kv_cells[o] > s.cells || s.kv_cells[o] % 256 != 0)
+      for (std::size_t o = 0; std::cmp_less(o, s.owners); ++o) {
+        if (s.kv_cells[o] <= 0 || std::cmp_greater(s.kv_cells[o], s.cells) ||
+            s.kv_cells[o] % 256 != 0)
           return Rejected("owner common MMA bounded roots require 256-aligned actual widths");
       }
     } else {
-      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
-        if (s.kv_cells[o] != 0 && s.kv_cells[o] != s.cells)
+      for (std::size_t o = 0; std::cmp_less(o, s.owners); ++o) {
+        if (s.kv_cells[o] != 0 && std::cmp_not_equal(s.kv_cells[o], s.cells))
           return Rejected("owner common MMA unbounded roots require full padded KV width");
       }
     }
@@ -100,13 +102,13 @@ std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape&
     if (s.cells > 512)
       return Rejected("owner common runtime fallback is bounded to at most 512 KV cells");
     if (s.bounded_roots) {
-      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
-        if (s.kv_cells[o] <= 0 || s.kv_cells[o] > s.cells)
+      for (std::size_t o = 0; std::cmp_less(o, s.owners); ++o) {
+        if (s.kv_cells[o] <= 0 || std::cmp_greater(s.kv_cells[o], s.cells))
           return Rejected("owner common runtime bounded roots require valid actual widths");
       }
     } else {
-      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
-        if (s.kv_cells[o] != 0 && s.kv_cells[o] != s.cells)
+      for (std::size_t o = 0; std::cmp_less(o, s.owners); ++o) {
+        if (s.kv_cells[o] != 0 && std::cmp_not_equal(s.kv_cells[o], s.cells))
           return Rejected("owner common runtime unbounded roots require full padded KV width");
       }
     }

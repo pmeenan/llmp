@@ -40,8 +40,10 @@ inline std::optional<SinkhornLayout> SinkhornShape(std::uint64_t mixes, std::uin
       rows == 0 || scales == 0 || mixes > max / rows || scales > max || hc > max / hc)
     return std::nullopt;
   const std::uint64_t cells = hc * hc;
-  const std::uint64_t offset = p.mix_offset != 0 ? p.mix_offset : (mixes == cells ? 0 : 2 * hc);
-  const std::uint64_t scale = p.scale_index != 0 ? p.scale_index : (scales == 1 ? 0 : 2);
+  const std::uint64_t default_offset = mixes == cells ? 0 : 2 * hc;
+  const std::uint64_t offset = p.mix_offset != 0 ? p.mix_offset : default_offset;
+  const std::uint64_t default_scale = scales == 1 ? 0 : 2;
+  const std::uint64_t scale = p.scale_index != 0 ? p.scale_index : default_scale;
   if (cells > max / rows || offset > mixes || cells > mixes - offset || scale >= scales)
     return std::nullopt;
   return SinkhornLayout{.cells = cells, .offset = offset, .scale = scale};

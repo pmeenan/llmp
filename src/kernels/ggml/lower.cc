@@ -458,14 +458,14 @@ std::optional<ggml_type> TypeOf(Encoding e) {
 // for (see the header).
 class Lowering {
  public:
-  Lowering(const LowerInput& in, const execution::Registry& registry, const DeviceChoices& device,
+  Lowering(const LowerInput& in, const execution::Registry& registry, DeviceChoices device,
            const LowerOptions& options)
       : in_(in),
         plan_(in.plan),
         p_(in.plan.graph),
         g_(in.io.graph),
         registry_(registry),
-        device_(device),
+        device_(std::move(device)),
         options_(options) {
     // A D-092 exact verify's plan (StepShape::row_invariant): its products
     // take the one-column launch's arithmetic for every column.
@@ -494,7 +494,7 @@ class Lowering {
   // primitive node `limit`, made now where their sources are (see Run).
   std::expected<void, KernelFailure> Flush(NodeId limit);
   std::expected<void, KernelFailure> MakeReplaced(std::size_t entry);
-  ggml_tensor* ResolveReplaced(TensorId primitive) const;
+  ggml_tensor* ResolveReplaced(TensorId t) const;
   std::expected<ggml_tensor*, KernelFailure> MakeLeaf(const ir::Node& n);
   // A weight of several parts (MXFP8's codes and scales, an NVFP4 table's
   // rows and scale, the CUTLASS experts' slab): a GGML tensor a part, the
@@ -596,7 +596,7 @@ class Lowering {
     const planner::OwnerColumns* owner = nullptr;
     TensorId result{};
   };
-  planner::OwnerProducts owner_proof_{};
+  planner::OwnerProducts owner_proof_;
   std::vector<OwnerProduct> owner_products_;
   std::map<const ggml_tensor*, std::string_view> owner_recipes_;
 
@@ -606,7 +606,7 @@ class Lowering {
   };
   static_assert(sizeof(SelectedHc) <= 24);
   static_assert(sizeof(std::optional<SelectedHc>) <= 32);
-  std::optional<SelectedHc> selected_hc_{};
+  std::optional<SelectedHc> selected_hc_;
 
   LoweredStep out_;
   planner::Placement placement_;
@@ -956,7 +956,7 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
           td.format.encoding == Encoding::kQ8_0 && root.format.encoding == Encoding::kQ8_0;
       const std::uint64_t head_bytes = q8 ? (td.ne(0) / 32) * 34 : td.ne(0) * 2;
       return stored(t, segment, id) && td.view_offset == 0 && td.ne(3) == 1 &&
-             root.ne(0) == td.ne(0) * td.ne(2) && td.nb[0] == (q8 ? 34 : 2) &&
+             root.ne(0) == td.ne(0) * td.ne(2) && std::cmp_equal(td.nb[0], q8 ? 34 : 2) &&
              td.nb[1] == root.nb[1] && td.nb[2] == head_bytes;
     };
     // Selection consumes the current block state, regardless of how its values
@@ -1030,8 +1030,8 @@ ggml_tensor* Lowering::SegmentPositions(const ir::Node& n, std::size_t i, NodeId
 
 void Lowering::Node(ggml_tensor* t, NodeId planned, bool step) {
   out_.nodes.push_back(t);
-  if (step || !(t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
-                t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE)) {
+  if (step || (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE &&
+               t->op != GGML_OP_TRANSPOSE && t->op != GGML_OP_NONE)) {
     launched_.at(planned.v).push_back(t);
   }
 }
@@ -1387,18 +1387,24 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
       case co::InputKind::kSpanEnds: {
         // Injected rows and their spans: staged from the segment's work.
         const bool joined = input.kind == co::InputKind::kEmbedRows;
-        const auto rows = joined ? in_.token->shape.rows()
-                          : input.segment < in_.token->shape.segments.size()
-                              ? in_.token->shape.segments[input.segment].rows
-                              : 0U;
+        const auto rows = [&]() -> std::uint32_t {
+          if (joined) return in_.token->shape.rows();
+          if (input.segment < in_.token->shape.segments.size()) {
+            return in_.token->shape.segments[input.segment].rows;
+          }
+          return 0U;
+        }();
         const bool values = input.kind == co::InputKind::kEmbeds;
         if ((joined != (input.segment == ir::kJoinedSegment)) || rows == 0 ||
             d.format.encoding != (values ? Encoding::kF32 : Encoding::kI32) ||
             d.shape().ne != (values ? ir::ShapeOf({d.ne(0), rows}) : ir::ShapeOf({rows})).ne)
           return Refused("an injected rows input disagrees with its segment's rows");
-        slot.kind = values   ? InputKind::kEmbeds
-                    : joined ? InputKind::kEmbedRows
-                             : InputKind::kSpanEnds;
+        slot.kind = InputKind::kSpanEnds;
+        if (values) {
+          slot.kind = InputKind::kEmbeds;
+        } else if (joined) {
+          slot.kind = InputKind::kEmbedRows;
+        }
         break;
       }
       case co::InputKind::kSequenceBounds: {
@@ -1438,7 +1444,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
     const auto at = weights_.find(prim.v);
     const auto rows = in_.addresses.weight_rows(at->second->ref);
     if (rows != 0) {
-      if (rank != 2 || rows > static_cast<std::uint64_t>(ne[1])) {
+      if (rank != 2 || std::cmp_greater(rows, ne[1])) {
         return Refused("a row-paged weight is not a bounded table");
       }
       ne[1] = static_cast<std::int64_t>(rows);
@@ -1646,8 +1652,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
               : static_cast<std::int64_t>((static_cast<std::uint64_t>(rows) + moe::kScaleRows - 1) /
                                           moe::kScaleRows * moe::kScaleRows);
       const std::int64_t scales_bytes = scale_rows * (k / 16);
-      if (stride < static_cast<std::uint64_t>(codes_bytes) ||
-          stride < static_cast<std::uint64_t>(scales_bytes)) {
+      if (std::cmp_less(stride, codes_bytes) || std::cmp_less(stride, scales_bytes)) {
         return Refused("expert stride smaller than codes or scale atoms");
       }
       const auto make_strided = [&](format::PartRole role, std::int64_t per_expert_bytes) {
@@ -1851,6 +1856,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
   }
   ggml_tensor* positions = resolve(rows.view_of);
   if (positions == nullptr) return Refused("a mask's positions were not made");
+  if (!in_.token) return Refused("a ring mask requires token state");
   if (frozen || ahead) {
     if (frozen && ahead) return Refused("an ahead mask over frozen state");
     ggml_tensor* mask =
@@ -2432,7 +2438,8 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
   const auto source = [&](std::size_t i) { return made_.at(n.src.at(i).v); };
   ggml_tensor* q = source(0);
   ggml_tensor* mask = source(1);
-  std::array<ggml_tensor*, 4> k{}, v{};
+  std::array<ggml_tensor*, 4> k{};
+  std::array<ggml_tensor*, 4> v{};
   bool bounded = false;
   for (std::uint32_t o = 0; o < owners; ++o) {
     k.at(o) = source(2 + o);
@@ -2915,8 +2922,8 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
           kernel->ne[2] != input->ne[2] || ggml_nelements(bias) != kernel->ne[3] ||
           params.stride != 1 || params.dilation != 1 || params.padding > 1 ||
           (kernel->ne[0] != 1 && kernel->ne[0] != 3) || kernel->ne[1] != kernel->ne[0] ||
-          input->ne[0] + 2 * params.padding < kernel->ne[0] ||
-          input->ne[1] + 2 * params.padding < kernel->ne[1])
+          input->ne[0] + (2 * static_cast<std::int64_t>(params.padding)) < kernel->ne[0] ||
+          input->ne[1] + (2 * static_cast<std::int64_t>(params.padding)) < kernel->ne[1])
         return Refused("spatial convolution cannot build these physical operands");
       if (Selected(id) == kConv1x1Name) {
         ggml_tensor* t = Conv1x1(c_, kernel, input, bias);
@@ -3103,9 +3110,9 @@ std::expected<void, KernelFailure> Lowering::Bind() {
       if (ggml_nbytes(t) != (*extents)[0].bytes || ggml_nbytes(t) > (*extents)[0].readable)
         return Refused("a weight leaf's bound GGML byte size disagrees with its readable extent");
     } else {
-      const std::uint64_t experts = static_cast<std::uint64_t>(t->ne[2]);
+      const auto experts = static_cast<std::uint64_t>(t->ne[2]);
       const std::uint64_t one_bytes = experts != 0 ? (*extents)[0].bytes / experts : 0;
-      const std::uint64_t expected_nbytes = experts != 0 ? (experts - 1) * stride + one_bytes : 0;
+      const std::uint64_t expected_nbytes = experts != 0 ? ((experts - 1) * stride) + one_bytes : 0;
       if (one_bytes > stride || ggml_nbytes(t) != expected_nbytes)
         return Refused("an expert weight leaf's bound GGML byte size disagrees with its pitch");
     }
@@ -3128,6 +3135,7 @@ std::expected<void, KernelFailure> Lowering::Bind() {
     if (bound == 0) {
       const auto region = state_regions.find(Owner{s->ref.stage, s->ref.segment});
       if (region != state_regions.end() && !s->borrowed && !s->tap) {
+        if (!in_.token) return Refused("a state leaf lacks token context");
         const std::array query{
             planner::StateCellSlice{.ref = s->ref, .cells = static_cast<std::uint64_t>(t->ne[1])}};
         const auto fact = in_.token->state_spans(query);
@@ -3144,6 +3152,7 @@ std::expected<void, KernelFailure> Lowering::Bind() {
     TensorArena::Bind(t, bound);
   }
   for (const auto& bank : state_banks_) {
+    if (!in_.token) return Refused("a state bank lacks token context");
     const auto again = in_.token->state_spans(bank.slices);
     if (!again || again->region_bytes != bank.fact.region_bytes ||
         again->bank.range.offset != bank.fact.bank.range.offset ||
@@ -3155,7 +3164,8 @@ std::expected<void, KernelFailure> Lowering::Bind() {
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bank.roots[0]->data));
     const auto compressed =
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bank.roots[1]->data));
-    std::uint64_t expected = 0, end = 0;
+    std::uint64_t expected = 0;
+    std::uint64_t end = 0;
     if (raw == 0 || raw < bank.fact.bank.range.offset ||
         __builtin_add_overflow(raw, bank.raw_bytes, &expected) || expected != compressed ||
         __builtin_add_overflow(raw - bank.fact.bank.range.offset, bank.fact.region_bytes, &end))
@@ -3270,7 +3280,8 @@ std::expected<void, KernelFailure> Lowering::Bind() {
     const auto offset = align_save(save_cursor);
     const auto size = static_cast<std::uint64_t>(ggml_nbytes(save.packed));
     const auto allocation = align_save(size);
-    std::uint64_t end = 0, address = 0;
+    std::uint64_t end = 0;
+    std::uint64_t address = 0;
     if (!offset || !allocation || *allocation == 0 ||
         __builtin_add_overflow(*offset, *allocation, &end) ||
         __builtin_add_overflow(base, *offset, &address) ||
@@ -3357,7 +3368,8 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
     }
   };
   static_assert(sizeof(GraphCheck) <= 40);
-  const GraphCheck original(g_), planned(p_);
+  const GraphCheck original(g_);
+  const GraphCheck planned(p_);
   const auto mapped = [&](TensorId t) -> TensorId {
     return t.valid() && t.v < plan_.tensors.size() ? plan_.tensors[t.v] : TensorId{};
   };
@@ -3425,7 +3437,8 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
   }
   if (!fold) return {};
   const auto count = in_.token->shape.segments.size();
-  std::uint64_t rows = 0, outputs = 0;
+  std::uint64_t rows = 0;
+  std::uint64_t outputs = 0;
   bool one_per_owner = true;
   std::array<bool, 256> slots{};
   for (const auto& s : in_.token->shape.segments) {
@@ -3440,7 +3453,8 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
   const auto hp = prep->Params<ir::HcNormPostParams>();
   const auto fp = fold->Params<ir::HcFoldParams>();
   const auto& streams = p_.tensor(selected->out[0]);
-  const auto width = streams.ne(0), hc = streams.ne(1);
+  const auto width = streams.ne(0);
+  const auto hc = streams.ne(1);
   std::uint64_t hw = 0;
   if (__builtin_mul_overflow(width, hc, &hw)) return Refused("selected HC: stream width overflow");
   if (prep->src[2].valid() || prep->src[3].valid() || prep->src[4].valid() ||
@@ -3530,7 +3544,8 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
   if (!scale ||
       scale->params != ir::ToBytes(ir::ScaleParams{.scale = 1.0F / static_cast<float>(hc)}))
     return Refused("selected HC: original terminal differs");
-  TensorId acc = scale->src[0], gated{};
+  TensorId acc = scale->src[0];
+  TensorId gated{};
   for (std::uint64_t h = hc; h-- > 0;) {
     const auto* combine = original.Prim(acc, h == 0 ? Op::kCont : Op::kAdd, h == 0 ? 1 : 2);
     const auto* view =
@@ -3541,7 +3556,7 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
     const auto& vd = g_.tensor(view->out[0]);
     const auto& gd = g_.tensor(gated);
     if (vd.shape().ne != ir::ShapeOf({width, count}).ne ||
-        vd.view_offset != gd.view_offset + h * gd.nb[1] || vd.nb[0] != gd.nb[0] ||
+        vd.view_offset != gd.view_offset + (h * gd.nb[1]) || vd.nb[0] != gd.nb[0] ||
         vd.nb[1] != gd.nb[2])
       return Refused("selected HC: original fold view differs");
     acc = combine->src[0];
@@ -3571,12 +3586,14 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
       norm->params != ir::ToBytes(ir::NormParams{.eps = hp.eps}) ||
       downscale->params != scale->params ||
       silu->params != ir::ToBytes(ir::UnaryParams{.fn = ir::UnaryFn::kSilu}) ||
-      sigmoid->params != ir::ToBytes(ir::UnaryParams{.fn = ir::UnaryFn::kSigmoid}) ||
-      !parameter_root(normmul->src[1], prep->src[1]) || !weight(old_low->src[0], low->src[0]) ||
+      sigmoid->params != ir::ToBytes(ir::UnaryParams{.fn = ir::UnaryFn::kSigmoid}))
+    return Refused("selected HC: original corridor or resource mapping differs");
+  const auto norm_root = parameter_root(normmul->src[1], prep->src[1]);
+  if (!norm_root || !weight(old_low->src[0], low->src[0]) ||
       !weight(old_high->src[0], high->src[0]))
     return Refused("selected HC: original corridor or resource mapping differs");
   selected_hc_ = SelectedHc{.rows = indices->tensor,
-                            .norm = *parameter_root(normmul->src[1], prep->src[1]),
+                            .norm = *norm_root,
                             .down = old_low->src[0],
                             .up = old_high->src[0],
                             .low = p_.producer(low->out[0]),
@@ -3790,7 +3807,8 @@ std::expected<void, KernelFailure> Lowering::CheckOwnerProducts() {
       return Refused("owner products: overwritten product or concat output");
   for (std::uint32_t i = 0; i < g_.tensor_count(); ++i) {
     if (!dependency[i]) continue;
-    const TensorId t{i}, m = mapped(t);
+    const TensorId t{i};
+    const TensorId m = mapped(t);
     if (!valid(m) || written[p_.root(m).v])
       return Refused("owner products: unmapped or overwritten preparation");
     const auto& a = g_.tensor(t);
@@ -3910,6 +3928,7 @@ std::expected<void, KernelFailure> Lowering::CheckOwnerRecipes(const GraphPlan& 
   return {};
 }
 
+// NOLINTNEXTLINE(readability-function-size): lowers and fuses planned steps in one pass
 std::expected<void, KernelFailure> Lowering::EmitSchedule() {
   // The IR selected the implementation or an explicitly declared group.
   // Resolve only that group's recipe; never scan the graph for another fusion.
@@ -4084,8 +4103,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     // kernel the plan selected (vec_d256 takes a group of 1 too), as the
     // other common heads do above, so decode plans do not change.
     if (head == 256 && node->src[0]->ne[2] == node->src[1]->ne[2] &&
-        !(selected_name != "ggml.flash_attn_ext.mma_common" && node->src[0]->ne[1] == 1 &&
-          CheckFlashAttnVec256(node)) &&
+        (selected_name == "ggml.flash_attn_ext.mma_common" || node->src[0]->ne[1] != 1 ||
+         !CheckFlashAttnVec256(node)) &&
         CheckFlashAttnMmaCommon(node))
       return "ggml.flash_attn_ext.mma_common";
     if (head != 256 && head != 512) return Refused("unsupported attention group head");
@@ -4131,12 +4150,13 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (node->op == GGML_OP_CONV_2D) return "ggml.conv2d.f32";
     if (node->op == GGML_OP_ADD) return kAddName;
     if (node->op == GGML_OP_MUL_MAT_ID) return product(node);
-    if (node->op == GGML_OP_SET_ROWS)
-      return KvQuantType(node->type) ? kSetRowsQuantName
-             : node->type == GGML_TYPE_F16 && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+    if (node->op == GGML_OP_SET_ROWS) {
+      if (KvQuantType(node->type)) return kSetRowsQuantName;
+      return node->type == GGML_TYPE_F16 && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
                      node->src[1] && node->src[1]->type == GGML_TYPE_I64
                  ? kSetRowsName
                  : kSetRowsExtName;
+    }
     if (node->op != GGML_OP_CUSTOM) return Refused("unknown selected auxiliary operation");
     switch (LlmpOpOf(node)) {
       case LlmpOp::kMxfp8Swizzle:
@@ -4254,7 +4274,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     for (std::size_t k = 0; k < segment; ++k) first += in_.token->shape.segments[k].rows;
     const auto& rows = p_.tensor(node.src[0]);
     const std::uint64_t joined_rows = in_.token->shape.rows();
-    std::uint64_t total_rows = 0, section_bytes = 0, root_bytes = 0, view_end = 0, row_bytes = 0;
+    std::uint64_t total_rows = 0;
+    std::uint64_t section_bytes = 0;
+    std::uint64_t root_bytes = 0;
+    std::uint64_t view_end = 0;
+    std::uint64_t row_bytes = 0;
     if (joined_rows == 0 ||
         __builtin_mul_overflow(joined_rows,
                                std::uint64_t{std::max<std::uint32_t>(positions->sections, 1)},
@@ -4263,7 +4287,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         __builtin_mul_overflow(total_rows, std::uint64_t{4}, &root_bytes) ||
         __builtin_mul_overflow(rows.ne(0), std::uint64_t{4}, &row_bytes) ||
         __builtin_add_overflow(rows.view_offset, row_bytes, &view_end) || view_end > root_bytes ||
-        row_bytes > section_bytes - rows.view_offset % section_bytes)
+        row_bytes > section_bytes - (rows.view_offset % section_bytes))
       return false;
     if (rows.format.encoding != Encoding::kI32 || rows.nb[0] != 4 ||
         rows.shape().ne != ir::ShapeOf({mask_rows}).ne ||
@@ -4324,8 +4348,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       for (const auto& step_nodes : wanted) {
         for (const ggml_tensor* n : step_nodes) {
           if (n == nullptr || n == consumer) continue;
-          for (int k = 0; k < GGML_MAX_SRC; ++k) {
-            if (storage(n->src[k]) == t) return false;
+          for (const auto* s_node : n->src) {
+            if (storage(s_node) == t) return false;
           }
           if (storage(n->view_src) == t) return false;
         }
@@ -4381,9 +4405,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (!only_read_by(t, consumer)) return false;
       for (const TensorId o : p_.outputs())
         if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == storage(t)) return false;
-      for (const TensorId k : p_.keep())
-        if (made_.at(k.v) != nullptr && storage(made_.at(k.v)) == storage(t)) return false;
-      return true;
+      return std::ranges::all_of(p_.keep(), [&](const TensorId k) {
+        return made_.at(k.v) == nullptr || storage(made_.at(k.v)) != storage(t);
+      });
     };
     const auto is_cublas_mm = [&](std::size_t idx) -> bool {
       if (wanted[idx].size() != 1) return false;
@@ -4399,8 +4423,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       for (const ggml_tensor* n : wanted[idx]) {
         if (n == nullptr) continue;
         if (storage(n) == root) return true;
-        for (int k = 0; k < GGML_MAX_SRC; ++k) {
-          if (storage(n->src[k]) == root) return true;
+        if (std::ranges::any_of(
+                n->src, [&](const ggml_tensor* s_node) { return storage(s_node) == root; })) {
+          return true;
         }
         if (storage(n->view_src) == root) return true;
       }
@@ -4878,7 +4903,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           if (allow_same && x->nb[1] == y->nb[1] && x->view_offs == y->view_offs) return false;
           return true;
         }
-        if (!(rx->first < ry->first + ry->second && ry->first < rx->first + rx->second))
+        if (rx->first >= ry->first + ry->second || ry->first >= rx->first + rx->second)
           return false;
         if (allow_same && rx->first == ry->first && x->nb[1] == y->nb[1] &&
             x->view_offs == y->view_offs)
@@ -4938,9 +4963,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           for (const ggml_tensor* n : wanted[k]) {
             if (n == nullptr) continue;
             if (const auto nr = root_range(n); nr && ranges_overlap(*dst_range, *nr)) return false;
-            for (int sidx = 0; sidx < GGML_MAX_SRC; ++sidx) {
-              if (const auto sr = root_range(n->src[sidx]); sr && ranges_overlap(*dst_range, *sr))
-                return false;
+            if (std::ranges::any_of(n->src, [&](const ggml_tensor* s_node) {
+                  const auto sr = root_range(s_node);
+                  return sr && ranges_overlap(*dst_range, *sr);
+                })) {
+              return false;
             }
           }
         }
@@ -5012,7 +5039,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           if (allow_same && x->view_offs == y->view_offs) return false;
           return true;
         }
-        if (!(rx->first < ry->first + ry->second && ry->first < rx->first + rx->second))
+        if (rx->first >= ry->first + ry->second || ry->first >= rx->first + rx->second)
           return false;
         if (allow_same && rx->first == ry->first && x->view_offs == y->view_offs) return false;
         return true;
@@ -5078,8 +5105,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           return Refused("a row-invariant plan cannot launch selected float fusion");
         if (!device_.vector_fusible)
           return Refused("selected float fusion needs the device MMVF predicate");
-        auto* product_node =
-            impl.name == kMulMatAddFused ? want.front() : (want.size() > 1 ? want[1] : nullptr);
+        auto* product_node = want.size() > 1 ? want[1] : nullptr;
+        if (impl.name == kMulMatAddFused) product_node = want.front();
         if (!product_node || !device_.vector_fusible(product_node))
           return Refused("selected float fusion left the device MMVF domain");
         if (impl.name == kMulMatGeGluFused &&
@@ -5220,8 +5247,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       auto name = attention(node, s);
       if (!name) return std::unexpected(name.error());
       if (auto e = emit(*name, {node}, one); !e) return e;
-    } else
+    } else {
       return Refused(std::format("unresolved selected group {}", s.group));
+    }
   }
   const auto ir_end = gp.steps.size();
   for (auto* node : out_.nodes) {
@@ -5266,7 +5294,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (r.first > r.last || r.last >= plan_.steps.size()) {
       return Refused("invalid planner region bounds");
     }
-    std::optional<std::size_t> gp_first, gp_last;
+    std::optional<std::size_t> gp_first;
+    std::optional<std::size_t> gp_last;
     for (std::size_t k = r.first; k <= r.last; ++k) {
       if (launches_nothing[k]) continue;
       gp_first = gp_first ? std::min(*gp_first, step_gp_first[k]) : step_gp_first[k];
@@ -5335,21 +5364,27 @@ std::expected<void, KernelFailure> Lowering::Slots() {
         // A sampled owner's (T6a-2) is its rows' device-sampler records.
         const bool greedy = segment.greedy;
         const bool sampled = greedy && segment.sampled;
-        const TensorId result = sampled  ? in_.token->step.sampled
-                                : greedy ? in_.token->step.greedy
-                                         : in_.token->step.logits;
+        TensorId result = in_.token->step.logits;
+        if (sampled) {
+          result = in_.token->step.sampled;
+        } else if (greedy) {
+          result = in_.token->step.greedy;
+        }
         if (!result.valid()) return Refused("the owner's requested head result is absent");
         const TensorId planned = plan_.tensors.at(result.v);
         const ggml_tensor* t = planned.valid() ? made_.at(planned.v) : nullptr;
         if (t == nullptr || t->data == nullptr) return Refused("the step's result was not made");
         static_assert(ir::kSampleRecordWords == static_cast<std::uint64_t>(kSampleRecordWords) &&
                       ir::kSampleRowWords == static_cast<std::uint64_t>(kSampleRowWords));
-        if (sampled && (t->type != GGML_TYPE_I32 ||
-                        static_cast<std::uint64_t>(t->ne[0]) != ir::kSampleRecordWords ||
-                        t->nb[1] != ir::kSampleRecordWords * sizeof(std::int32_t)))
+        if (sampled &&
+            (t->type != GGML_TYPE_I32 || std::cmp_not_equal(t->ne[0], ir::kSampleRecordWords) ||
+             t->nb[1] != ir::kSampleRecordWords * sizeof(std::int32_t)))
           return Refused("the step's sample records are not a record a row");
-        const std::uint64_t row = sampled ? t->nb[1] : greedy ? sizeof(std::int32_t) : t->nb[1];
-        if (static_cast<std::uint64_t>(greedy && !sampled ? t->ne[0] : t->ne[1]) != shape.outputs())
+        std::uint64_t row = t->nb[1];
+        if (!sampled && greedy) {
+          row = sizeof(std::int32_t);
+        }
+        if (std::cmp_not_equal(greedy && !sampled ? t->ne[0] : t->ne[1], shape.outputs()))
           return Refused("the step's result does not hold its outputs");
         out_.outputs.push_back({.device_address = static_cast<std::uint64_t>(
                                                       reinterpret_cast<std::uintptr_t>(t->data)) +
@@ -5364,7 +5399,7 @@ std::expected<void, KernelFailure> Lowering::Slots() {
         const TensorId kept = greedy && logits.valid() ? plan_.tensors.at(logits.v) : TensorId{};
         if (const ggml_tensor* l = kept.valid() ? made_.at(kept.v) : nullptr;
             l != nullptr && l->data != nullptr && l->type == GGML_TYPE_F32 &&
-            static_cast<std::uint64_t>(l->ne[1]) == shape.outputs() && l->ne[0] > 0 &&
+            std::cmp_equal(l->ne[1], shape.outputs()) && l->ne[0] > 0 &&
             l->nb[0] == sizeof(float) &&
             l->nb[1] == static_cast<std::uint64_t>(l->ne[0]) * sizeof(float))
           out_.retained.push_back(
@@ -5387,7 +5422,7 @@ std::expected<void, KernelFailure> Lowering::Slots() {
       const TensorId planned = plan_.tensors.at(result.v);
       const ggml_tensor* t = planned.valid() ? made_.at(planned.v) : nullptr;
       if (t == nullptr || t->data == nullptr || !ggml_is_contiguous(t) ||
-          static_cast<std::uint64_t>(t->ne[1]) != shape.outputs() ||
+          std::cmp_not_equal(t->ne[1], shape.outputs()) ||
           (kind != kernels::OutputKind::kFeatures && t->type != GGML_TYPE_F32)) {
         return Refused(std::format("the step's {} were not made whole", what));
       }
@@ -5437,9 +5472,12 @@ std::expected<void, KernelFailure> Lowering::Slots() {
     }
     const ggml_tensor* root = t;
     while (root->view_src != nullptr) root = root->view_src;
-    const ir::Role role = state_tensors_.contains(root)    ? ir::Role::kState
-                          : weight_tensors_.contains(root) ? ir::Role::kWeight
-                                                           : ir::Role::kActivation;
+    ir::Role role = ir::Role::kActivation;
+    if (state_tensors_.contains(root)) {
+      role = ir::Role::kState;
+    } else if (weight_tensors_.contains(root)) {
+      role = ir::Role::kWeight;
+    }
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t->data));
     if (seen.emplace(address, ggml_nbytes(t), role).second) {
       out_.tensors.push_back({.address = address, .bytes = ggml_nbytes(t), .role = role});
@@ -5778,7 +5816,8 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
   if (scheduled_ && !reads_cleared && steps_equal() && physical_regions_ == plan_.regions) {
     return {};
   }
-  std::vector<TensorId> staged, preserved;
+  std::vector<TensorId> staged;
+  std::vector<TensorId> preserved;
   for (const auto& [t, offset] : plan_.placement.offsets) {
     (void)offset;
     const auto role = p_.tensor(t).role;
@@ -6012,9 +6051,12 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         if (auto match = Matches(p_.tensor(n.src[0]), src(0), "a cast source"); !match)
           return match;
         const auto& dims = out.shape().ne;
-        const auto cast_type = out.format.encoding == Encoding::kF16   ? GGML_TYPE_F16
-                               : out.format.encoding == Encoding::kI32 ? GGML_TYPE_I32
-                                                                       : GGML_TYPE_F32;
+        ggml_type cast_type = GGML_TYPE_F32;
+        if (out.format.encoding == Encoding::kF16) {
+          cast_type = GGML_TYPE_F16;
+        } else if (out.format.encoding == Encoding::kI32) {
+          cast_type = GGML_TYPE_I32;
+        }
         ggml_tensor* destination = ggml_new_tensor_4d(
             c_, cast_type, static_cast<std::int64_t>(dims[0]), static_cast<std::int64_t>(dims[1]),
             static_cast<std::int64_t>(dims[2]), static_cast<std::int64_t>(dims[3]));
@@ -6093,7 +6135,7 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       ggml_tensor* x = src(0);
       const std::int64_t pad = SsmConvPad(p_, n);
       if (pad == 0) break;
-      const std::int64_t nt = static_cast<std::int64_t>(out.ne(1));
+      const auto nt = static_cast<std::int64_t>(out.ne(1));
       ggml_tensor* first = ggml_view_3d(c_, x, pad, x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
       ggml_tensor* copy = ggml_cont(c_, first);
       ggml_tensor* wide = ggml_concat(c_, x, copy, 0);
@@ -6111,11 +6153,11 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
     }
     case Op::kGatedDeltaNet: {
       const ir::TensorDesc& v = p_.tensor(n.src[2]);
-      const std::int64_t d = static_cast<std::int64_t>(v.ne(0));
-      const std::int64_t hv = static_cast<std::int64_t>(v.ne(1));
-      const std::int64_t nt = static_cast<std::int64_t>(v.ne(2));
-      const std::int64_t b = static_cast<std::int64_t>(v.ne(3));
-      const std::int64_t dk = static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(0));
+      const auto d = static_cast<std::int64_t>(v.ne(0));
+      const auto hv = static_cast<std::int64_t>(v.ne(1));
+      const auto nt = static_cast<std::int64_t>(v.ne(2));
+      const auto b = static_cast<std::int64_t>(v.ne(3));
+      const auto dk = static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(0));
       ggml_tensor* result = nullptr;
       if (Selected(id) == kGdnRectName || dk != d) {
         result = GatedDeltaNetRect(c_, src(0), src(1), src(2), src(3), src(4), src(5));
@@ -6150,6 +6192,7 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
 
 // llmpalooza's fast-form kernels over GGML tensors, as qwen38_graph.cc's
 // builder makes them for the node's sources.
+// NOLINTNEXTLINE(readability-function-size): direct-lowering dispatch over fused IR ops
 std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Node& n) {
   const auto src = [&](std::size_t i) -> ggml_tensor* {
     return i < n.nsrc && n.src.at(i).valid() ? made_.at(n.src.at(i).v) : nullptr;
@@ -6159,8 +6202,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
   for (std::size_t i = 0; i < n.nsrc; ++i) {
     // (The sources its kernels do not read are made where needed.)
     if (n.src.at(i).valid() && made_.at(n.src.at(i).v) == nullptr &&
-        !(n.key == ir::Fused(FusedKind::kBlockSparseAttention) && i >= 4 && i <= 7) &&
-        !(n.key == ir::Fused(FusedKind::kMeanPoolNormRopeStore) && (i == 3 || i == 4))) {
+        (n.key != ir::Fused(FusedKind::kBlockSparseAttention) || i < 4 || i > 7) &&
+        (n.key != ir::Fused(FusedKind::kMeanPoolNormRopeStore) || (i != 3 && i != 4))) {
       return Refused(std::format("{}'s source {} was not made", ir::OpKeyName(n.key), i));
     }
   }
@@ -6196,13 +6239,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     case FusedKind::kStateBankAttention: {
       const auto p = n.Params<ir::AttnParams>();
       const auto slices = planner::StateBankSlices(p_, n.src[1], n.src[2]);
-      if (!slices || !in_.token->state_spans ||
+      if (!slices || !in_.token || !in_.token->state_spans ||
           (p.sparse_any && (src(0)->ne[0] != 512 || p.n_kv_max == 0)) ||
           p.n_kv_max > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
         return Refused("a state-bank attention without a supported span proof");
       const auto fact = in_.token->state_spans(*slices);
       const std::uint64_t raw_bytes = desc(1).ne(2) * desc(1).nb[2];
-      const std::uint64_t bytes = raw_bytes + desc(2).ne(2) * desc(2).nb[2];
+      const std::uint64_t bytes = raw_bytes + (desc(2).ne(2) * desc(2).nb[2]);
       if (!fact || fact->bank.encoding != Encoding::kF16 ||
           fact->bank.cell_bytes != desc(1).nb[2] || fact->bank.range.bytes != bytes ||
           fact->bank.range.offset > fact->region_bytes ||
@@ -6292,7 +6335,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* post = ggml_view_2d(c_, blob, hc, tokens, layout->tail * sizeof(float), tail);
       ggml_tensor* comb =
           ggml_view_3d(c_, blob, hc, hc, tokens, layout->streams * sizeof(float),
-                       layout->tail * sizeof(float), tail + layout->streams * sizeof(float));
+                       layout->tail * sizeof(float), tail + (layout->streams * sizeof(float)));
       Node(normed, id);
       Node(post, id);
       const bool placed_carries = std::ranges::any_of(placement_.offsets, [&](const auto& p) {
@@ -6444,8 +6487,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         return Refused("a prefill's convolution and recurrence over heads of 128");
       const ir::TensorDesc& g = desc(3);
       const std::int64_t d = p.conv.head;
-      const std::int64_t hv = static_cast<std::int64_t>(g.ne(1));
-      const std::int64_t nt = static_cast<std::int64_t>(g.ne(2));
+      const auto hv = static_cast<std::int64_t>(g.ne(1));
+      const auto nt = static_cast<std::int64_t>(g.ne(2));
       GdnChunkGate gate{};
       if (p.gate != 0) {
         gate = GdnChunkGate{.z = src(6), .w = src(7), .fn = p.gate, .eps = p.norm_eps};
@@ -6552,11 +6595,11 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* result = SsmScan(c_, src(0), src(1), src(2), src(3), src(4), src(5));
       Node(result, id);
       const ir::TensorDesc& v = desc(2);
-      const std::int64_t sv = static_cast<std::int64_t>(v.ne(0));
-      const std::int64_t hv = static_cast<std::int64_t>(v.ne(1));
-      const std::int64_t nt = static_cast<std::int64_t>(v.ne(2));
-      const std::int64_t b = static_cast<std::int64_t>(v.ne(3));
-      const std::int64_t sk = static_cast<std::int64_t>(desc(0).ne(0));
+      const auto sv = static_cast<std::int64_t>(v.ne(0));
+      const auto hv = static_cast<std::int64_t>(v.ne(1));
+      const auto nt = static_cast<std::int64_t>(v.ne(2));
+      const auto b = static_cast<std::int64_t>(v.ne(3));
+      const auto sk = static_cast<std::int64_t>(desc(0).ne(0));
       ggml_tensor* attn = ggml_view_4d(c_, result, sv, hv, nt, b, ggml_row_size(result->type, sv),
                                        ggml_row_size(result->type, sv * hv),
                                        ggml_row_size(result->type, sv * hv * nt), 0);
@@ -6591,10 +6634,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                    static_cast<std::int64_t>(p.heads), static_cast<std::int64_t>(p.head_dim),
                    static_cast<std::int64_t>(p.state_size), static_cast<std::int64_t>(p.groups));
       Node(result, id);
-      const std::int64_t sv = static_cast<std::int64_t>(p.head_dim);
-      const std::int64_t hv = static_cast<std::int64_t>(p.heads);
-      const std::int64_t sk = static_cast<std::int64_t>(p.state_size);
-      const std::int64_t nt = static_cast<std::int64_t>(desc(0).ne(1));
+      const auto sv = static_cast<std::int64_t>(p.head_dim);
+      const auto hv = static_cast<std::int64_t>(p.heads);
+      const auto sk = static_cast<std::int64_t>(p.state_size);
+      const auto nt = static_cast<std::int64_t>(desc(0).ne(1));
       ggml_tensor* attn = ggml_view_4d(c_, result, sv, hv, nt, 1, ggml_row_size(result->type, sv),
                                        ggml_row_size(result->type, sv * hv),
                                        ggml_row_size(result->type, sv * hv * nt), 0);
@@ -6747,7 +6790,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         return std::unexpected(matched.error());
       const auto rows = static_cast<std::int64_t>(xd.ne(2));
       const std::size_t pitch = x->nb[2];
-      std::size_t head_span = 0, head_bytes = 0, view_bytes = 0;
+      std::size_t head_span = 0;
+      std::size_t head_bytes = 0;
+      std::size_t view_bytes = 0;
       if (x->type != GGML_TYPE_F32 || root->type != GGML_TYPE_F32 || rows <= 0 || heads <= 0 ||
           d <= 0 || x->view_offs != 0 || x->nb[0] != sizeof(float) ||
           x->nb[1] % sizeof(float) != 0 || pitch == 0 || pitch % sizeof(float) != 0 ||
@@ -7368,7 +7413,7 @@ std::expected<void, KernelFailure> Lowering::MakeSaves() {
     const std::int64_t width = src->ne[0];
     const std::int64_t n = ggml_nelements(src) / width;
     const bool slotted = s.segment == ir::kJoinedSegment && in_.addresses.save_rows != 0;
-    if (slotted && in_.addresses.save_rows < static_cast<std::uint64_t>(n)) {
+    if (slotted && std::cmp_less(in_.addresses.save_rows, n)) {
       return Refused("a verify's joined save exceeds its buffer");
     }
     ggml_tensor* buffer = ggml_new_tensor_2d(
@@ -7423,9 +7468,10 @@ std::expected<void, KernelFailure> Lowering::MakeRouting() {
   // Count before allocating. At most one group per selected product, total
   // call/member entries <= products. 4096 covers each group object, fixed
   // copy arrays, call/member vectors and temporary/retained overlap.
-  static_assert(sizeof(LoweredRouting) + sizeof(Group) + 16 * sizeof(RoutedCopy) +
-                    8 * sizeof(std::size_t) + 2 * sizeof(std::pair<std::size_t, std::uint64_t>) +
-                    4 * sizeof(std::unique_ptr<RoutedRecording>) + 1024 <
+  static_assert(sizeof(LoweredRouting) + sizeof(Group) + (16 * sizeof(RoutedCopy)) +
+                    (8 * sizeof(std::size_t)) +
+                    (2 * sizeof(std::pair<std::size_t, std::uint64_t>)) +
+                    (4 * sizeof(std::unique_ptr<RoutedRecording>)) + 1024 <
                 4096);
   std::uint64_t charge = 0;
   if (__builtin_mul_overflow(static_cast<std::uint64_t>(products), std::uint64_t{4096}, &charge) ||
@@ -7492,7 +7538,8 @@ std::expected<void, KernelFailure> Lowering::MakeRouting() {
   // Bind every primitive reader to its own real Route and effective lowered IDs.
   // A weight reused by several groups retains explicit membership in each.
   for (const auto& weight : in_.io.weights) {
-    std::size_t readers = 0, selected_readers = 0;
+    std::size_t readers = 0;
+    std::size_t selected_readers = 0;
     for (const auto& group : groups)
       for (const auto index : group.calls)
         if (out_.selected[index].call->route()->weight == weight.ref) ++selected_readers;
@@ -7534,7 +7581,8 @@ std::expected<void, KernelFailure> Lowering::MakeRouting() {
       if (readers != selected_readers)
         return Refused("dynamic expert reader inventory changed during planning");
       for (const auto& group : groups) {
-        std::size_t actual_count = 0, selected_count = 0;
+        std::size_t actual_count = 0;
+        std::size_t selected_count = 0;
         for (const auto& node : g_.nodes()) {
           if (node.key != ir::Primitive(Op::kMatMulId) || node.nsrc != 3 ||
               node.src[0] != weight.tensor)
@@ -7599,7 +7647,8 @@ std::expected<void, KernelFailure> Lowering::MakeRouting() {
       if (!std::ranges::contains(result.members, member)) result.members.push_back(member);
       identity.Update(std::format("{}:{};", index, member));
     }
-    const auto E = shape.experts, P = size->pairs;
+    const auto E = shape.experts;
+    const auto P = size->pairs;
     const moe::RouteLayout layout{static_cast<std::int64_t>(E), static_cast<std::int64_t>(P),
                                   static_cast<std::int64_t>((shape.tokens + 63) / 64)};
     std::uint64_t host = 0;
@@ -7647,15 +7696,16 @@ std::expected<void, KernelFailure> Lowering::MakeRouting() {
       copy.rows = shape.tokens;
       copy.device_stride = ids->nb[1];
     }
-    if (!read(prepared + static_cast<std::uint64_t>(layout.offsets()) * 4, (E + 1) * 4,
+    if (!read(prepared + (static_cast<std::uint64_t>(moe::RouteLayout::offsets()) * 4), (E + 1) * 4,
               r.offsets) ||
-        !read(prepared + static_cast<std::uint64_t>(layout.position()) * 4, P * 4, r.position) ||
-        !read(prepared + static_cast<std::uint64_t>(layout.token()) * 4, P * 4, r.token) ||
-        !read(prepared + static_cast<std::uint64_t>(layout.expert()) * 4, P * 4, r.expert))
+        !read(prepared + (static_cast<std::uint64_t>(layout.position()) * 4), P * 4, r.position) ||
+        !read(prepared + (static_cast<std::uint64_t>(layout.token()) * 4), P * 4, r.token) ||
+        !read(prepared + (static_cast<std::uint64_t>(layout.expert()) * 4), P * 4, r.expert))
       return Refused("routed readback extent overflow");
     SelectedRouteBuffers buffers;
     const auto uploaded = [&](std::uint64_t bytes, std::uint64_t& h, std::uint64_t& d) -> bool {
-      const auto at = reserve(host, bytes), to = reserve(device, bytes);
+      const auto at = reserve(host, bytes);
+      const auto to = reserve(device, bytes);
       if (!at || !to || base > UINT64_MAX - device) return false;
       h = *at;
       d = base + *to;
@@ -8530,11 +8580,13 @@ std::expected<std::vector<std::uint64_t>, KernelFailure> RebindTable(const Lower
   std::vector<std::uint64_t> table;
   table.reserve(r.leaves.size());
   for (const RebindLeaf& leaf : r.leaves) {
-    const std::uint64_t address =
-        leaf.save
-            ? (addresses.save ? addresses.save(leaf.layer, leaf.component, leaf.what, leaf.segment)
-                              : 0)
-            : (addresses.state ? addresses.state(leaf.state) : 0);
+    std::uint64_t address = 0;
+    if (leaf.save) {
+      address =
+          addresses.save ? addresses.save(leaf.layer, leaf.component, leaf.what, leaf.segment) : 0;
+    } else {
+      address = addresses.state ? addresses.state(leaf.state) : 0;
+    }
     if (address == 0)
       return Refused(leaf.save ? "a rebound verify save has no buffer"
                                : "a rebound state tensor has no address");
@@ -8594,7 +8646,8 @@ std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std
     const auto raw = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bank.raw->data));
     const auto compressed =
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bank.compressed->data));
-    std::uint64_t expected = 0, end = 0;
+    std::uint64_t expected = 0;
+    std::uint64_t end = 0;
     if (raw == 0 || raw < bank.offset || __builtin_add_overflow(raw, bank.raw_bytes, &expected) ||
         expected != compressed ||
         __builtin_add_overflow(raw - bank.offset, bank.region_bytes, &end))
@@ -8631,7 +8684,8 @@ std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std
   for (const auto& [t, data] : before) {
     const auto was = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
     const auto now = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t->data));
-    bool inside = false, matched = false;
+    bool inside = false;
+    bool matched = false;
     auto k = static_cast<std::size_t>(std::ranges::upper_bound(moves, was, {}, &Move::from) -
                                       moves.begin());
     while (k > 0 && reach[k - 1] > was) {
@@ -8790,8 +8844,8 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     // The attention then the new state, as ggml_gated_delta_net lays them out.
     const ir::TensorDesc& attn = graph.tensor(n.out[0]);
     const ir::TensorDesc& state = graph.tensor(n.out[1]);
-    total = (attn.ne(0) * attn.ne(1) * attn.ne(2) * attn.ne(3) +
-             state.ne(0) * state.ne(1) * state.ne(2) * state.ne(3)) *
+    total = ((attn.ne(0) * attn.ne(1) * attn.ne(2) * attn.ne(3)) +
+             (state.ne(0) * state.ne(1) * state.ne(2) * state.ne(3))) *
             sizeof(float);
   } else if (n.key == ir::Fused(FusedKind::kSsmChunk)) {
     const ir::TensorDesc& attn = graph.tensor(n.out[0]);
@@ -8834,10 +8888,8 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
     const ir::TensorId src = n.src[0];
     const ir::TensorId src_root = graph.root(src);
     const auto escapes = [&](std::span<const ir::TensorId> list) {
-      for (const ir::TensorId t : list) {
-        if (t.valid() && graph.root(t) == src_root) return true;
-      }
-      return false;
+      return std::ranges::any_of(
+          list, [&](const ir::TensorId t) { return t.valid() && graph.root(t) == src_root; });
     };
     if (src == src_root && src_root != root &&
         graph.node(graph.producer(src_root)).out[0] == src_root &&
@@ -9217,7 +9269,8 @@ void StreamPhysicalPlanReport(const LoweredStep& lowered, const execution::Regis
     writer.Raw(R"(],"validation_scratch":{"host_offset":)");
     writer.Number(r.host_offset + r.seen);
     number("bytes", r.shape.used * r.shape.tokens);
-    writer.Raw("}}\n");
+    writer.Raw(R"(}}
+)");
   };
   std::size_t next_group = 0;
   for (std::size_t i = 0; i <= lowered.plan.steps.size(); ++i) {
@@ -9232,10 +9285,10 @@ void StreamPhysicalPlanReport(const LoweredStep& lowered, const execution::Regis
     number("step", i);
     writer.Raw(",\"implementation\":");
     writer.Quoted(impl.name);
-    writer.Raw(",\"identity\":\"");
+    writer.Raw(R"(,"identity":")");
     writer.Hex(registry.identity(*at));
     writer.Raw("\"");
-    writer.Raw(",\"op\":\"");
+    writer.Raw(R"(,"op":")");
     writer.Raw(ir::OpName(impl.operation.op));
     if (impl.operation.op == ir::Op::kFused) {
       writer.Raw(".");
@@ -9449,19 +9502,21 @@ std::expected<LowerConstructionInventory, KernelFailure> LowerConstructionOf(
   if (descriptors > UINT32_MAX || descriptors > SIZE_MAX || overhead == 0 || overhead > 512 ||
       __builtin_mul_overflow(static_cast<std::size_t>(descriptors), overhead, &arena_bytes))
     return Refused("native arena descriptor count, ABI or byte inventory overflows");
-  std::uint64_t bytes = 0, roots = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t roots = 0;
   std::uint64_t physical_root_bound = planned.tensor_count();
   if (input.token &&
       __builtin_add_overflow(physical_root_bound,
                              static_cast<std::uint64_t>(input.token->step.saves.size()),
                              &physical_root_bound))
     return Refused("physical-root inventory overflows");
-  if (__builtin_mul_overflow(descriptors,
-                             std::uint64_t{512 + 1024 + 32 + 2 * sizeof(PhysicalTensor)}, &bytes) ||
-      __builtin_mul_overflow(physical_root_bound, std::uint64_t{2 * sizeof(PhysicalRoot)},
+  if (__builtin_mul_overflow(
+          descriptors, std::uint64_t{512 + 1024 + 32 + (2 * sizeof(PhysicalTensor))}, &bytes) ||
+      __builtin_mul_overflow(physical_root_bound, 2 * std::uint64_t{sizeof(PhysicalRoot)},
                              &roots) ||
       __builtin_add_overflow(bytes, roots, &bytes) ||
-      __builtin_add_overflow(bytes, std::uint64_t{sizeof(ConstructionPayment) + 2 * 64}, &bytes))
+      __builtin_add_overflow(
+          bytes, std::uint64_t{sizeof(ConstructionPayment)} + (std::uint64_t{2} * 64), &bytes))
     return Refused("native construction byte inventory overflows");
   if (input.token) {
     constexpr std::uint64_t kStringEnvelope = 64;
@@ -9471,7 +9526,7 @@ std::expected<LowerConstructionInventory, KernelFailure> LowerConstructionOf(
         __builtin_add_overflow(bytes, save_records, &bytes))
       return Refused("saved-leaf host inventory overflows");
     for (const auto& save : input.token->step.saves) {
-      std::uint64_t name_bytes = static_cast<std::uint64_t>(save.what.size());
+      auto name_bytes = static_cast<std::uint64_t>(save.what.size());
       if (__builtin_add_overflow(name_bytes, std::uint64_t{1}, &name_bytes) ||
           __builtin_add_overflow(name_bytes, kStringEnvelope, &name_bytes) ||
           __builtin_add_overflow(bytes, name_bytes, &bytes))

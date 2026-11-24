@@ -37,13 +37,14 @@ std::expected<Conv2dTilePlan, KernelFailure> CheckConv2dTiledF32(const ggml_tens
   const auto bytes = [&](std::uint64_t rows) {
     // All operands are bounded by the validated spatial spans; even the
     // expanded nine-tap columns fit uint64_t. Rounding is included per draw.
-    return round(4 * width * rows * k) + 2 * round(4 * width * rows * channels);
+    return round(4 * width * rows * k) + (2 * round(4 * width * rows * channels));
   };
   budget = std::min(budget, kConv2dTileBudget);
   if (bytes(1) > budget) return detail::Rejected("one convolution row exceeds paid tile workspace");
-  std::uint64_t lo = 1, hi = std::min(height, static_cast<std::uint64_t>(INT32_MAX) / width);
+  std::uint64_t lo = 1;
+  std::uint64_t hi = std::min(height, static_cast<std::uint64_t>(INT32_MAX) / width);
   while (lo < hi) {
-    const auto mid = lo + (hi - lo + 1) / 2;
+    const auto mid = lo + ((hi - lo + 1) / 2);
     if (bytes(mid) <= budget)
       lo = mid;
     else

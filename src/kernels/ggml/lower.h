@@ -77,6 +77,8 @@ struct ConstructionPayment {
   ConstructionPayment() = default;
   ConstructionPayment(const ConstructionPayment&) = delete;
   ConstructionPayment& operator=(const ConstructionPayment&) = delete;
+  ConstructionPayment(ConstructionPayment&&) = delete;
+  ConstructionPayment& operator=(ConstructionPayment&&) = delete;
   std::shared_ptr<const ConstructionFunder> funder;
   std::uint64_t bytes = 0;
   ~ConstructionPayment() {
@@ -104,7 +106,7 @@ struct LoweredLeaf {
   // A weight of several parts (MXFP8's codes and scales, NVFP4 rows'
   // data and tensor scale, a CUTLASS expert slab: its gate-and-up codes):
   // the part this leaf is.
-  std::optional<format::PartRole> part{};
+  std::optional<format::PartRole> part = std::nullopt;
 };
 
 // A verify's save's buffer (components/step.h CommitSave): F32 [width,
@@ -146,10 +148,10 @@ struct PhysicalTensor {
   std::uint32_t id = 0;
   ir::TensorId tensor{}, root{};
   ir::NodeId producer{};
-  std::optional<format::PartRole> part{};
+  std::optional<format::PartRole> part = std::nullopt;
   // The planned value's semantic format, when this descriptor maps to one.
   // Backend-only descriptors retain their actual GGML dtype/shape/strides.
-  std::optional<format::TensorFormat> ir_format{};
+  std::optional<format::TensorFormat> ir_format = std::nullopt;
 };
 struct PhysicalRoot {
   ir::TensorId root;
@@ -198,10 +200,10 @@ struct Rebinding {
   std::vector<const ggml_tensor*> uses;
   bool complete = false;  // recorded by a lowering that binds (not a measurement)
   std::uint64_t host_bytes() const {
-    std::uint64_t n = leaves.capacity() * sizeof(RebindLeaf) +
-                      banks.capacity() * sizeof(RebindBank) +
-                      elided.capacity() * sizeof(RebindElided) +
-                      (bank_attentions.capacity() + uses.capacity()) * sizeof(void*);
+    std::uint64_t n = (leaves.capacity() * sizeof(RebindLeaf)) +
+                      (banks.capacity() * sizeof(RebindBank)) +
+                      (elided.capacity() * sizeof(RebindElided)) +
+                      ((bank_attentions.capacity() + uses.capacity()) * sizeof(void*));
     for (const auto& leaf : leaves) n += leaf.what.capacity() + 1;
     return n;
   }
@@ -232,13 +234,13 @@ struct LoweredStep {
   bool measuring = false;  // placeless: never bound to run
   // The plan's prologue (planner/plan.h StepPlan::prologue) as `plan`'s
   // step indices, in order: what a warm run skips.
-  std::vector<std::size_t> prologue{};
+  std::vector<std::size_t> prologue;
   // Payment outlives the routed vectors (members are destroyed in reverse).
-  std::shared_ptr<const void> routing_payment{};
-  std::vector<LoweredRouting> routing{};
+  std::shared_ptr<const void> routing_payment;
+  std::vector<LoweredRouting> routing;
   base::Sha256Digest routing_identity{};
   std::uint64_t routed_pinned_bytes = 0;
-  std::optional<std::vector<kernels::RoutedWeight>> weight_reads{};
+  std::optional<std::vector<kernels::RoutedWeight>> weight_reads = std::nullopt;
   Rebinding rebinding{};
 };
 
@@ -261,7 +263,7 @@ struct PhysicalReportMetrics {
   std::uint64_t pool_bytes = 0, lanes = 0, lane_scratch_bytes = 0, launches = 0;
 };
 // The same allocation-free lazy serializer is built in every profile.
-void StreamPhysicalPlanReport(const LoweredStep& step, const execution::Registry& registry,
+void StreamPhysicalPlanReport(const LoweredStep& lowered, const execution::Registry& registry,
                               const kernels::PlanReportSink& sink,
                               const PhysicalReportMetrics& metrics = {});
 

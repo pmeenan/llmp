@@ -78,10 +78,7 @@ inline std::expected<double, std::string> ParseFiniteDouble(std::string_view tex
     while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
       const int digit = text[pos] - '0';
       if (clamped_exp < kMaxClampedExponent) {
-        clamped_exp = (clamped_exp * 10) + digit;
-        if (clamped_exp > kMaxClampedExponent) {
-          clamped_exp = kMaxClampedExponent;
-        }
+        clamped_exp = std::min((clamped_exp * 10) + digit, kMaxClampedExponent);
       }
       ++pos;
     }
@@ -135,18 +132,18 @@ class Stream {
   void Boolean(bool value) const { Raw(value ? "true" : "false"); }
   void Quoted(std::string_view text) const {
     Raw("\"");
-    constexpr char hex[] = "0123456789abcdef";
+    constexpr std::string_view kHex = "0123456789abcdef";
     std::size_t begin = 0;
     for (std::size_t i = 0; i < text.size(); ++i) {
       const auto byte = static_cast<unsigned char>(text[i]);
       if (byte != '"' && byte != '\\' && byte >= 0x20) continue;
       Raw(text.substr(begin, i - begin));
       if (byte == '"' || byte == '\\') {
-        const char escaped[] = {'\\', static_cast<char>(byte)};
-        Raw({escaped, sizeof(escaped)});
+        const std::array<char, 2> escaped = {'\\', static_cast<char>(byte)};
+        Raw({escaped.data(), escaped.size()});
       } else {
-        const char escaped[] = {'\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 15]};
-        Raw({escaped, sizeof(escaped)});
+        const std::array<char, 6> escaped = {'\\', 'u', '0', '0', kHex[byte >> 4], kHex[byte & 15]};
+        Raw({escaped.data(), escaped.size()});
       }
       begin = i + 1;
     }
@@ -154,11 +151,11 @@ class Stream {
     Raw("\"");
   }
   void Hex(const Sha256Digest& digest) const {
-    constexpr char hex[] = "0123456789abcdef";
+    constexpr std::string_view kHex = "0123456789abcdef";
     std::array<char, 64> out{};
     for (std::size_t i = 0; i < digest.size(); ++i) {
-      out[2 * i] = hex[digest[i] >> 4];
-      out[2 * i + 1] = hex[digest[i] & 15];
+      out[2 * i] = kHex[digest[i] >> 4];
+      out[(2 * i) + 1] = kHex[digest[i] & 15];
     }
     Raw({out.data(), out.size()});
   }

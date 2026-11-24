@@ -269,8 +269,7 @@ std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tenso
 
 // llmp.write.slots (ir kWriteSlots): replace 1..7 slots of F32 [W, S, R] with
 // F32 [W, R] values in a single pass (last write wins on duplicate slots).
-ggml_tensor* WriteSlots(ggml_context* context, ggml_tensor* r,
-                        std::span<ggml_tensor* const> values,
+ggml_tensor* WriteSlots(ggml_context* context, ggml_tensor* r, std::span<ggml_tensor* const> values,
                         std::span<const std::uint8_t> slots);
 std::expected<void, KernelFailure> CheckWriteSlots(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunWriteSlots(LaunchContext& launch, ggml_tensor* node);
@@ -535,18 +534,18 @@ constexpr std::uint64_t Mxfp8VecGridPadding(Mxfp8VecSchedule schedule, std::uint
                                             std::uint64_t outputs) {
   switch (schedule) {
     case Mxfp8VecSchedule::kRows1Warps4:
-      return 4 * 1 - 1;
+      return (4 * 1) - 1;
     case Mxfp8VecSchedule::kRows2Warps4:
-      return 4 * 2 - 1;
+      return (4 * 2) - 1;
     case Mxfp8VecSchedule::kRows4Warps4:
-      return 4 * 4 - 1;
+      return (4 * 4) - 1;
     case Mxfp8VecSchedule::kDefault:
-      if (columns == 1) return 8 * 1 - 1;
-      if (columns <= 4) return 8 * 4 - 1;
-      if (columns <= 8) return 8 * 2 - 1;
-      if (outputs >= 4096) return 16 * 2 - 1;
-      if (outputs >= 256) return 4 * 4 - 1;  // Also 8 * 2 for N >= 2048.
-      return 4 * 1 - 1;
+      if (columns == 1) return (8 * 1) - 1;
+      if (columns <= 4) return (8 * 4) - 1;
+      if (columns <= 8) return (8 * 2) - 1;
+      if (outputs >= 4096) return (16 * 2) - 1;
+      if (outputs >= 256) return (4 * 4) - 1;  // Also 8 * 2 for N >= 2048.
+      return (4 * 1) - 1;
   }
   return 0;
 }
@@ -703,17 +702,16 @@ ggml_tensor* GdnHistory(ggml_context* context, ggml_tensor* x, std::int64_t taps
                         ggml_tensor* history = nullptr);
 // The IR encodes taps as U32. All packed byte extents fit signed GGML
 // offsets; the runtime loop uses wide indices outside the original I32 domain.
-inline constexpr bool GdnHistoryShapeFits(std::uint64_t channels, std::uint64_t rows,
-                                          std::uint64_t taps, std::uint64_t row_element_bytes,
-                                          bool with_history) {
+constexpr bool GdnHistoryShapeFits(std::uint64_t channels, std::uint64_t rows, std::uint64_t taps,
+                                   std::uint64_t row_element_bytes, bool with_history) {
   constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
   return channels > 0 && rows > 0 && taps > 0 && taps <= UINT32_MAX &&
          (row_element_bytes == 2 || row_element_bytes == 4) &&
          channels <= max / sizeof(float) / taps && channels <= max / row_element_bytes / rows &&
          (with_history || rows >= taps);
 }
-inline constexpr bool GdnHistoryNarrowIndices(std::uint64_t channels, std::uint64_t rows,
-                                              std::uint64_t taps) {
+constexpr bool GdnHistoryNarrowIndices(std::uint64_t channels, std::uint64_t rows,
+                                       std::uint64_t taps) {
   constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
   // Blocks(channels, 256), and the old loop's t+j, both use signed ints.
   return channels <= max - 255 && taps > 0 && taps <= max && rows <= max - (taps - 1);
@@ -728,7 +726,7 @@ std::expected<void, KernelFailure> CheckGdnHistory(const ggml_tensor* node);
 // `alpha`, `beta` F32 [heads, rows], `dt_bias`, `ssm_a` F32 [heads]:
 // F32 [heads, rows, 2], gate in the first plane and beta in the second.
 // Both planes and their byte strides must fit GGML's signed offset range.
-inline constexpr bool GdnGatesShapeFits(std::uint64_t heads, std::uint64_t rows) {
+constexpr bool GdnGatesShapeFits(std::uint64_t heads, std::uint64_t rows) {
   constexpr auto max_values =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / (2 * sizeof(float));
   return heads > 0 && heads <= max_values && rows > 0 && rows <= max_values / heads;
@@ -907,12 +905,9 @@ inline constexpr std::string_view kConcatBf16Name = "llmp.concat_bf16";
 bool NormAddNormBf16Pairs(const ggml_tensor* norm1, const ggml_tensor* mul1,
                           const ggml_tensor* add1, const ggml_tensor* norm2,
                           const ggml_tensor* mul2, const ggml_tensor* bf16);
-std::expected<void, KernelFailure> CheckNormAddNormBf16(const ggml_tensor* norm1,
-                                                        const ggml_tensor* mul1,
-                                                        const ggml_tensor* add1,
-                                                        const ggml_tensor* norm2,
-                                                        const ggml_tensor* mul2,
-                                                        const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckNormAddNormBf16(
+    const ggml_tensor* norm1, const ggml_tensor* mul1, const ggml_tensor* add1,
+    const ggml_tensor* norm2, const ggml_tensor* mul2, const ggml_tensor* bf16);
 std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggml_tensor* norm1,
                                                       ggml_tensor* mul1, ggml_tensor* add1,
                                                       ggml_tensor* norm2, ggml_tensor* mul2,
@@ -1487,7 +1482,6 @@ std::expected<void, KernelFailure> RunConv1x1(LaunchContext& launch, ggml_tensor
 ggml_tensor* Conv2dStrided(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x,
                            ggml_tensor* bias, std::int64_t stride, std::int64_t padding,
                            std::int64_t dilation);
-std::expected<void, KernelFailure> CheckConv2dStrided(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunConv2dStrided(LaunchContext& launch, ggml_tensor* node);
 
 // Media's 1-D operations (ir Op::kConv1d, Op::kConvTranspose1d and
@@ -1750,6 +1744,7 @@ struct QsaTopKLayout {
 // The attention's shares of a token's KV head: enough warps for a decode
 // step or a verify, each at least 4 gathers; one past about 96 tokens.
 constexpr std::int64_t QsaAttnShares(std::int64_t t, std::int64_t kv_heads, std::int64_t row) {
+  if (t <= 0 || kv_heads <= 0) return 1;
   const std::int64_t gathers = row / 16;
   const std::int64_t items = t * kv_heads;
   const std::int64_t wanted = (192 + items - 1) / items;
@@ -1856,8 +1851,8 @@ ggml_tensor* QuantizeQ8(ggml_context* context, ggml_tensor* x);
 // Callers opt into it; ordinary products plus split GeGLU remain the fallback.
 ggml_tensor* VecQ(ggml_context* context, ggml_tensor* weights, ggml_tensor* q8, ggml_tensor* ids,
                   std::int64_t tokens, bool per_slot, ggml_tensor* gate = nullptr,
-                  VecQGlu glu = VecQGlu::kNone, float limit = 0.0f,
-                  ggml_tensor* w_bias = nullptr, ggml_tensor* g_bias = nullptr);
+                  VecQGlu glu = VecQGlu::kNone, float limit = 0.0f, ggml_tensor* w_bias = nullptr,
+                  ggml_tensor* g_bias = nullptr);
 // A vecq node takes the configuration a one-token product of its shape
 // takes (its rows, warps and reduction), whatever its tokens: each token's
 // sums then equal a one-token step's bit for bit (a wave of one-row steps). A dense product without
@@ -1914,8 +1909,7 @@ struct HcFullLayout {
   std::uint64_t output_bytes = 0, partial_bytes = 0, root_bytes = 0;
   bool legacy_mix = false;
 };
-std::optional<HcFullLayout> HcFullShape(std::uint64_t width, std::uint64_t streams,
-                                        std::uint64_t rows);
+std::optional<HcFullLayout> HcFullShape(std::uint64_t width, std::uint64_t hc, std::uint64_t rows);
 bool HcFullLegacyPre(const HcFullLayout& layout, std::uint32_t iterations);
 // llmp.dsv4.compress: a compressor's blocks before their norm, as
 // deepseek4.cpp's build_overlap_compressed_kv_from_state (overlap) or

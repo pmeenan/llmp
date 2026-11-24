@@ -107,8 +107,8 @@ inline constexpr std::uint32_t kQuantStoreThreads = 256;
 struct QuantStoreMemberRecipe {
   std::uint64_t values_stride[3]{};  // NOLINT(modernize-avoid-c-arrays): CUDA device-read recipe
   std::uint64_t ids_stride[3]{};     // NOLINT(modernize-avoid-c-arrays): CUDA device-read recipe
-  std::uint64_t
-      destination_stride[3]{};  // NOLINT(modernize-avoid-c-arrays): CUDA device-read recipe
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): CUDA device-read recipe
+  std::uint64_t destination_stride[3]{};
   std::uint32_t blocks_per_row = 0;
   std::uint32_t rows = 0;
   std::uint32_t planes = 0;

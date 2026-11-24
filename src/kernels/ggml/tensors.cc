@@ -45,6 +45,7 @@ std::expected<TensorArena, KernelFailure> TensorArena::CreateBytes(std::size_t b
   }
   if (slots > (std::numeric_limits<std::size_t>::max() - size) / sizeof(ggml_tensor*))
     return std::unexpected(KernelFailure{.detail = "arena and graph traversal bytes overflow"});
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): uninitialized arena backing
   auto buffer = std::make_unique_for_overwrite<std::byte[]>(size);
   std::vector<ggml_tensor*> visited(slots, nullptr);
   // GGML requires its memory pool aligned to GGML_MEM_ALIGN (16).
@@ -57,6 +58,7 @@ std::expected<TensorArena, KernelFailure> TensorArena::CreateBytes(std::size_t b
   return arena;
 }
 
+// NOLINTNEXTLINE(modernize-avoid-c-arrays): uninitialized arena backing
 TensorArena::TensorArena(std::unique_ptr<std::byte[]> buffer, ggml_context* context,
                          std::size_t capacity, std::vector<ggml_tensor*> visited,
                          std::size_t graph_capacity)

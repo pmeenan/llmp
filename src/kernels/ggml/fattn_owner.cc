@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_util.h"
@@ -28,12 +29,12 @@ std::optional<std::uint64_t> Span(const ggml_tensor* t, std::uint64_t limit = kM
   for (int i = 0; i < 4; ++i) {
     if (t->ne[i] <= 0 || t->ne[i] > 16777216 || t->nb[i] > limit) return std::nullopt;
     std::uint64_t part = 0;
-    if (__builtin_mul_overflow(std::uint64_t(t->ne[i] - 1), t->nb[i], &part) ||
+    if (__builtin_mul_overflow(static_cast<std::uint64_t>(t->ne[i] - 1), t->nb[i], &part) ||
         __builtin_add_overflow(bytes, part, &bytes) || bytes > limit)
       return std::nullopt;
   }
   std::uint64_t end = 0;
-  if (__builtin_add_overflow(std::uint64_t(reinterpret_cast<std::uintptr_t>(t->data)), bytes, &end))
+  if (__builtin_add_overflow(reinterpret_cast<std::uintptr_t>(t->data), bytes, &end))
     return std::nullopt;
   return bytes;
 }
@@ -52,8 +53,8 @@ bool Current(const ggml_tensor* t, std::uint64_t limit) {
     const auto parent_bytes = Span(parent, kMaxParentSpan);
     std::uint64_t current = 0;
     if (!parent_bytes || t->view_offs > *parent_bytes || *bytes > *parent_bytes - t->view_offs ||
-        __builtin_add_overflow(std::uint64_t(reinterpret_cast<std::uintptr_t>(parent->data)),
-                               std::uint64_t(t->view_offs), &current) ||
+        __builtin_add_overflow(reinterpret_cast<std::uintptr_t>(parent->data),
+                               static_cast<std::uint64_t>(t->view_offs), &current) ||
         current != reinterpret_cast<std::uintptr_t>(t->data))
       return false;
     t = parent;
@@ -74,7 +75,8 @@ bool Overlap(const ggml_tensor* a, const ggml_tensor* b, std::uint64_t a_limit,
              std::uint64_t b_limit) {
   const auto first = reinterpret_cast<std::uintptr_t>(a->data);
   const auto second = reinterpret_cast<std::uintptr_t>(b->data);
-  const auto a_bytes = Span(a, a_limit), b_bytes = Span(b, b_limit);
+  const auto a_bytes = Span(a, a_limit);
+  const auto b_bytes = Span(b, b_limit);
   if (!a_bytes || !b_bytes) return true;
   return first < second + *b_bytes && second < first + *a_bytes;
 }
@@ -133,9 +135,9 @@ std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& i
   }
   if (!in.q || !in.mask || !in.output || (in.q->ne[0] != 256 && in.q->ne[0] != 512) ||
       (in.q->ne[2] != 16 && in.q->ne[2] != 32 &&
-       !(in.q->ne[0] == 256 && in.q->ne[2] == 8 &&
-         ((in.logical_cohort >= 2 && in.logical_cohort <= 4) || in.logical_cohort == 8 ||
-          in.logical_cohort == 12 || partial))))
+       (in.q->ne[0] != 256 || in.q->ne[2] != 8 ||
+        ((in.logical_cohort < 2 || in.logical_cohort > 4) && in.logical_cohort != 8 &&
+         in.logical_cohort != 12 && !partial))))
     return Rejected("owner MMA requires the closed Gemma head dimensions");
   if (in.logit_softcap != 0 &&
       (in.logit_softcap != 50 || in.q->ne[0] != 256 || in.q->ne[2] != 8 || in.owner_count != 2 ||
@@ -164,18 +166,23 @@ std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& i
   const auto mask_limit = wide_prefill ? (256ULL << 20U) : kMaxSpan;
   if (in.mask->ne[0] < 256 || in.mask->ne[0] > maximum_cells || in.mask->ne[0] % 256 != 0)
     return Rejected("owner MMA requires bounded actual padded cache widths");
-  const auto cells = std::size_t(in.mask->ne[0]);
-  const auto d = std::size_t(in.q->ne[0]), heads = std::size_t(in.q->ne[2]);
+  const auto cells = static_cast<std::size_t>(in.mask->ne[0]);
+  const auto d = static_cast<std::size_t>(in.q->ne[0]);
+  const auto heads = static_cast<std::size_t>(in.q->ne[2]);
   const auto kvh = heads / (d == 256 ? 2 : 8);
-  const auto qrow = d * heads * sizeof(float), kvrow = d * kvh * 2;
-  const auto mask_rows = std::size_t((rows + 31) / 32 * 32);
-  if (!Shape(in.q, GGML_TYPE_F32, {std::int64_t(d), rows, std::int64_t(heads), in.owner_count},
-             {4, qrow, d * 4, qrow * std::size_t(rows)}) ||
+  const auto qrow = d * heads * sizeof(float);
+  const auto kvrow = d * kvh * 2;
+  const auto mask_rows = static_cast<std::size_t>((rows + 31) / 32 * 32);
+  if (!Shape(in.q, GGML_TYPE_F32,
+             {static_cast<std::int64_t>(d), rows, static_cast<std::int64_t>(heads), in.owner_count},
+             {4, qrow, d * 4, qrow * static_cast<std::size_t>(rows)}) ||
       !Shape(in.mask, GGML_TYPE_F16,
-             {std::int64_t(cells), std::int64_t(mask_rows), 1, in.owner_count},
+             {static_cast<std::int64_t>(cells), static_cast<std::int64_t>(mask_rows), 1,
+              in.owner_count},
              {2, cells * 2, cells * mask_rows * 2, cells * mask_rows * 2}, mask_limit) ||
-      !Shape(in.output, GGML_TYPE_F32, {std::int64_t(d), std::int64_t(heads), rows, in.owner_count},
-             {4, d * 4, qrow, qrow * std::size_t(rows)}) ||
+      !Shape(in.output, GGML_TYPE_F32,
+             {static_cast<std::int64_t>(d), static_cast<std::int64_t>(heads), rows, in.owner_count},
+             {4, d * 4, qrow, qrow * static_cast<std::size_t>(rows)}) ||
       in.output->view_src)
     return Rejected("owner MMA requires current packed Q/mask/output stream layouts");
   std::array<const ggml_tensor*, 10> reads{in.q, in.mask};
@@ -187,14 +194,15 @@ std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& i
     const auto* value = in.v[owner];
     if (!key || !value || key->ne[1] != value->ne[1])
       return Rejected("owner MMA requires matching actual K/V widths");
-    if (in.bounded_roots && (key->ne[1] < 256 || key->ne[1] > static_cast<std::int64_t>(cells) ||
-                             key->ne[1] % 256 != 0))
+    if (in.bounded_roots &&
+        (key->ne[1] < 256 || std::cmp_greater(key->ne[1], cells) || key->ne[1] % 256 != 0))
       return Rejected("bounded owner roots require aligned actual widths within the logical mask");
-    const auto actual = in.bounded_roots ? std::size_t(key->ne[1]) : cells;
+    const auto actual = in.bounded_roots ? static_cast<std::size_t>(key->ne[1]) : cells;
     largest_actual = std::max(largest_actual, actual);
     for (const auto* tensor : {key, value})
       if (!Shape(tensor, GGML_TYPE_F16,
-                 {std::int64_t(d), std::int64_t(actual), std::int64_t(kvh), 1},
+                 {static_cast<std::int64_t>(d), static_cast<std::int64_t>(actual),
+                  static_cast<std::int64_t>(kvh), 1},
                  {2, kvrow, d * 2, kvrow * actual}, operand_limit))
         return Rejected("owner MMA requires actual current cell-major F16 cache views");
     reads[2 + owner] = in.k[owner];
@@ -202,12 +210,16 @@ std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& i
   }
   if (in.bounded_roots && !bounded_whole12 && largest_actual != cells)
     return Rejected("bounded owner mask must match the largest actual width");
-  for (std::size_t i = 0; i < reads.size(); ++i)
-    if (reads[i] && Overlap(in.output, reads[i], kMaxSpan,
-                            i == 0   ? kMaxSpan
-                            : i == 1 ? mask_limit
-                                     : operand_limit))
+  for (std::size_t i = 0; i < reads.size(); ++i) {
+    std::uint64_t b_limit = operand_limit;
+    if (i == 0) {
+      b_limit = kMaxSpan;
+    } else if (i == 1) {
+      b_limit = mask_limit;
+    }
+    if (reads[i] && Overlap(in.output, reads[i], kMaxSpan, b_limit))
       return Rejected("owner MMA output overlaps a real operand");
+  }
   // Independent owner storage: aliases within an owner are read-only, but one
   // owner's K/V must not be another owner's payload.
   for (std::size_t a = 0; a < in.owner_count; ++a)

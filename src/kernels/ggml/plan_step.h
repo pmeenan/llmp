@@ -26,7 +26,7 @@ namespace llmp::kernels::ggml {
 // The device's part of upstream's choices.
 struct DeviceChoices {
   // Exact declarations of opaque selected-source markers. Empty by default.
-  std::function<const execution::Implementation*(const ggml_tensor*)> selected{};
+  std::function<const execution::Implementation*(const ggml_tensor*)> selected = nullptr;
   // Exact per-node choice from the selected IR implementation. Empty preserves
   // the ordinary direct convolution; never inferred from geometry alone.
   std::function<bool(const ggml_tensor*)> conv2d_tiled = nullptr;
@@ -68,7 +68,7 @@ struct DeviceChoices {
   bool fuse_norms = false;
   // Exact first nodes of IR-selected float product fusions. Empty by
   // default; it never enables fusion for other products in the graph.
-  std::function<bool(const ggml_tensor*)> float_product_fusion{};
+  std::function<bool(const ggml_tensor*)> float_product_fusion = nullptr;
   // Where set, the groups a plan's caller already chose (the IR's grouped
   // stores): a store's group, zero for none; consecutive stores group only
   // within one nonzero group, never greedily past it (another owner's

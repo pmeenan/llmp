@@ -26,7 +26,7 @@ inline constexpr std::string_view kGemmaReduceName = "ggml.topk_moe.scaled_reduc
 // These matchers select no execution policy. Operands'
 // byte counts describe required logical backing, not catalog residency proof.
 struct GemmaRoutingFusionNodes {
-  std::array<ggml_tensor*, 10> nodes;
+  std::array<ggml_tensor*, 10> nodes{};
   GemmaRouting operands;
 };
 struct GemmaReductionFusionNodes {

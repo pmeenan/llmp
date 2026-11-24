@@ -83,7 +83,7 @@ class TensorArena {
   // identical build is done: later checks see its own room.
   void Seal() { stands_for_ = 0; }
 
-  TensorArena(TensorArena&&) noexcept;
+  TensorArena(TensorArena&& other) noexcept;
   TensorArena& operator=(TensorArena&& other) noexcept;
   TensorArena(const TensorArena&) = delete;
   TensorArena& operator=(const TensorArena&) = delete;
@@ -92,7 +92,7 @@ class TensorArena {
   // The context GGML's graph functions build on.
   ggml_context* context() const { return context_.get(); }
   // The host bytes it holds: metadata and bounded graph traversal scratch.
-  std::size_t bytes() const { return capacity_ + visited_.size() * sizeof(ggml_tensor*); }
+  std::size_t bytes() const { return capacity_ + (visited_.size() * sizeof(ggml_tensor*)); }
   // Per-arena graph traversal scratch. GraphOrder clears it before use;
   // independent or concurrent traversals need independent arenas.
   std::span<ggml_tensor*> graph_visited() { return visited_; }
@@ -111,6 +111,7 @@ class TensorArena {
   struct Free {
     void operator()(ggml_context* context) const;
   };
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): uninitialized arena backing
   TensorArena(std::unique_ptr<std::byte[]> buffer, ggml_context* context, std::size_t capacity,
               std::vector<ggml_tensor*> visited, std::size_t graph_capacity);
 
@@ -118,6 +119,7 @@ class TensorArena {
   // writes every object it makes there in full (its own contexts take
   // malloc's memory), and a plan's estimate is several times what its
   // build uses, so zeroing it was most of an arena's cost.
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): uninitialized arena backing
   std::unique_ptr<std::byte[]> buffer_;
   std::unique_ptr<ggml_context, Free> context_;
   std::size_t capacity_ = 0;
