@@ -6000,6 +6000,46 @@ TEST(PlannerPatternCoverageTest, Bf16RowsRequireOnlyPermittedConsumers) {
   }
 }
 
+TEST(PlannerPatternCoverageTest, Bf16RowsAcceptsFusedGdnChunkWhenSupported) {
+  for (const bool accept_bf16_chunk : {true, false}) {
+    auto implementations = Everything();
+    implementations.push_back(Fake("test.product", Any(ir::Primitive(Op::kMatMul))));
+    auto chunk_cap = Any(ir::Fused(FusedKind::kGdnChunk));
+    chunk_cap.accepts = accept_bf16_chunk
+                            ? +[](const execution::CapabilityQuery&) { return true; }
+                            : +[](const execution::CapabilityQuery& q) {
+                                for (const auto& op : q.operands) {
+                                  if (op.operand == 0 && op.encoding == Encoding::kBF16)
+                                    return false;
+                                }
+                                return true;
+                              };
+    implementations.push_back(Fake("test.gdn_chunk", chunk_cap));
+    const auto registry = Registry(std::move(implementations));
+
+    ir::Builder b;
+    b.SetComponent(1);
+    constexpr std::uint64_t kCh = 8, kN = 4, kHv = 2, kD = 2;
+    const auto x = b.Input(ir::Dense(Encoding::kBF16, ir::ShapeOf({16, kN})));
+    const auto w = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({16, kCh})), W(0));
+    const auto product = b.MatMul(w, x);
+    const auto rows = b.Reshape(product, ir::ShapeOf({kCh, kN, 1}));
+    const auto history = b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = 0});
+    const auto cw = b.Weight(F32({4, kCh}), W(1));
+    const auto gate = b.Input(F32({1, kHv, kN, 1}));
+    const auto beta = b.Input(F32({1, kHv, kN, 1}));
+    const auto state = b.State(F32({kD, kD, kHv, 1}), ir::StateRef{.tensor = 1});
+    const auto ran = b.Fused(
+        FusedKind::kGdnChunk, std::array{rows, history, cw, gate, beta, state},
+        ir::GdnChunkParams{.conv = {.eps = 1e-6F, .scale = 0.5F, .qk_channels = 4, .head = kD}});
+    b.Output(ran[0]);
+    b.Output(ran[1]);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("bf16_rows", graph, registry, accept_bf16_chunk);
+    if (accept_bf16_chunk) CheckMatcherRewrites("bf16_rows", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, TrellisProductsRequireContiguousInputAndAvailableConversion) {
   for (unsigned mutation = 0; mutation != 3; ++mutation) {
     auto implementations = Everything();

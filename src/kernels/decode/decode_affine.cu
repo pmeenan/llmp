@@ -2864,9 +2864,15 @@ std::uint32_t AffineGroupsPerChunk(const Operand& p) {
   return p.group % 128U == 0 ? 1U : p.group == 64U ? 2U : p.group == 32U ? 4U : 0U;
 }
 
+template <bool kGlu>
+bool TryLaunchAffineBiasVector(const Args& a, Stream stream);
+
 // The F32 vector kernels, for what the tensor-core form does not take.
 template <bool kGlu>
 Status LaunchAffineFallback(const Args& a, Stream stream) {
+  if (TryLaunchAffineBiasVector<kGlu>(a, stream)) {
+    return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
+  }
   if constexpr (kGlu) {
     return LaunchVectorGlu<AffineSplit, AffineSplit>(a, stream);
   } else {
@@ -3957,18 +3963,28 @@ bool TryLaunchAffinePersistentMulti(const MultiArgs& a, int sms, cudaStream_t s)
                                            dim3(grid_x, 1U, 1U), smem, s, 1U, a);
 }
 
-// Q35-MLX-PF2: 4-bit affine grouped pipe at 64x128x64 tiles with cp.async raw
-// code staging and direct-to-MMA-register decode. Bit-identical to
-// GroupedPipeKernel<AffineSplit, kGlu> and TileKernel<AffineSplit, 64, true, true>:
-// same BF16 rounding of inputs and of fmaf(s, q, b), same m16n8k16 MMAs in
-// ascending k order, same row scale and (for kGlu) GgmlFastSwiGlu epilogue.
+// Q35-MLX-PF2 / Track2-MLX: 4-bit affine grouped pipe at 64x128x64 (3-stage,
+// 42 KiB) and 128x128x64 (2-stage, 44 KiB, 2x weight reuse when mean pairs per
+// expert >= 96) with 2x4 warp tiling, XOR-swizzled conflict-free A & B codes,
+// uint4 8-group scale/bias register cache, and direct-to-MMA-register decode.
+// Bit-identical to GroupedPipeKernel<AffineSplit, kGlu> and
+// TileKernel<AffineSplit, 64, true, true>: same BF16 rounding of inputs and of
+// fmaf(s, q, b), same m16n8k16 MMAs in ascending k order, same row scale and
+// (for kGlu) GgmlFastSwiGlu epilogue.
 inline constexpr int kAfPipeBM = 64;
+inline constexpr int kAfPipeBMWide = 128;
 inline constexpr int kAfPipeBN = 128;
 inline constexpr int kAfPipeBK = 64;
 inline constexpr int kAfPipeThreads = 256;
-inline constexpr int kAfPipeAStride = kAfPipeBK + 8;  // 72 BF16s (144 B): ldmatrix conflict-free
-inline constexpr int kAfPipeCodeStride =
-    48;  // 32 B codes + 16 B pad: 16 B aligned, 0 bank conflicts
+inline constexpr int kAfPipeCodeStride = 32;
+
+inline std::uint32_t GroupedPipeSplitM(std::uint32_t pairs, std::uint32_t experts,
+                                       std::uint32_t bm) {
+  if (experts == 0) return 1;
+  const std::uint64_t denom = static_cast<std::uint64_t>(bm) * experts;
+  const std::uint64_t tiles = ((4ULL * pairs) + denom - 1ULL) / denom;
+  return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(tiles, 1, 32));
+}
 
 __device__ __forceinline__ std::uint32_t AffineDecodePairBf16(std::uint32_t byte_val,
                                                               std::uint32_t s2_bits,
@@ -3994,11 +4010,14 @@ __device__ __forceinline__ std::uint32_t AffineDecodePairBf16(std::uint32_t byte
 #endif
 }
 
-template <bool kGlu, bool kBf16In = false, bool kBf16Out = false>
+template <int kBM, bool kGlu, bool kBf16In = false, bool kBf16Out = false>
 __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(const Args a) {
-  __shared__ __align__(16) __nv_bfloat16 as[2][kAfPipeBM * kAfPipeAStride];
-  __shared__ __align__(16) std::uint8_t b_codes[2][kAfPipeBN * kAfPipeCodeStride];
-  __shared__ __align__(16) float2 b_sb[2][kAfPipeBN * 2];
+  constexpr int kStages = (kBM == 128) ? 2 : 3;
+  constexpr int kMt = (kBM / 2) / 16;  // 4 (64 M-rows/warp) for BM=128, 2 (32 M-rows/warp) for 64
+  constexpr int kNt = 4;               // 32 N-cols/warp (4 warps along N)
+  __shared__ __align__(16) __nv_bfloat16 as[kStages][kBM * kAfPipeBK];
+  __shared__ __align__(16) std::uint8_t b_codes[kStages][kAfPipeBN * kAfPipeCodeStride];
+  __shared__ __align__(16) uint2 b_sb[kStages][kAfPipeBN * 2];
 
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t n0 = blockIdx.x * (kGlu ? kAfPipeBN / 2 : kAfPipeBN);
@@ -4008,7 +4027,7 @@ __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(con
   const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
   const std::uint32_t end =
       hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
-  if (begin + (blockIdx.y * kAfPipeBM) >= end) return;
+  if (begin + (blockIdx.y * static_cast<std::uint32_t>(kBM)) >= end) return;
   const Operand w = a.experts[e];
   if (w.k != a.w.k || w.rows != a.w.rows) return;
   Operand w2{};
@@ -4019,16 +4038,20 @@ __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(con
 
   const std::uint32_t steps = w.k / kAfPipeBK;
   const bool grp32 = (w.group == 32U);
+  const std::uint32_t warp_id = tid >> 5U;
   const std::uint32_t lane = tid & 31U;
-  const std::uint32_t wn = tid >> 5U;  // 8 warps along N (kWarpsM = 1, kWarpsN = 8)
-  const std::uint32_t g = lane >> 2U;
-  const std::uint32_t q = lane & 3U;
+  const std::uint32_t wm = warp_id >> 2U;  // 0..1 (2 warps along M)
+  const std::uint32_t wn = warp_id & 3U;   // 0..3 (4 warps along N)
+  const std::uint32_t g = lane >> 2U;      // 0..7
+  const std::uint32_t q = lane & 3U;       // 0..3
 
-  // B loader mapping: 2 threads per weight row, each loading 16 bytes (32 4-bit codes).
+  // B loader geometry: 2 threads/row (br = tid >> 1, half = tid & 1), 16B copy/thread.
+  // For kGlu, each warp's 32 B rows hold 16 gate rows (nt = 0, 1) followed by
+  // the same 16 up rows (nt = 2, 3) so SwiGLU runs purely in registers.
   const std::uint32_t br = tid >> 1U;
   const std::uint32_t half = tid & 1U;
-  const bool b_up = kGlu && ((br & 8U) != 0U);
-  const std::uint32_t bn = kGlu ? n0 + ((br >> 4U) * 8U) + (br & 7U) : n0 + br;
+  const bool b_up = kGlu && ((br & 16U) != 0U);
+  const std::uint32_t bn = kGlu ? (n0 + ((br >> 5U) * 16U) + (br & 15U)) : (n0 + br);
   const bool b_live = bn < a.outputs;
   const Operand& bw = b_up ? w2 : w;
   const std::uint32_t b_row = (b_up ? a.first2 : a.first) + (b_live ? bn : 0U);
@@ -4040,25 +4063,38 @@ __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(con
   const std::uint64_t b_scale_row =
       static_cast<std::uint64_t>(b_row) * static_cast<std::uint64_t>(bw.scale_row_bytes);
   const std::uint32_t b_elem_bytes = (b_elem == 3U) ? 4U : 2U;
-  const bool b_sb_active = b_live && (grp32 || half == 0U);
+  const bool use_bf16_scale = ((w.scale_type & kAffineScaleElement) == 2U) &&
+                              (!kGlu || ((w2.scale_type & kAffineScaleElement) == 2U));
+  const bool sb_vec8 =
+      use_bf16_scale && (bw.group == 64U) && ((bw.scale_row_bytes & 15U) == 0U) &&
+      ((reinterpret_cast<std::uintptr_t>(bw.scales) & 15U) == 0U) &&
+      (bw.biases == nullptr || ((reinterpret_cast<std::uintptr_t>(bw.biases) & 15U) == 0U));
+  const std::uint32_t swz_half = half ^ ((br >> 2U) & 1U);
 
-  // ldmatrix address for A (kWarpsM = 1, every warp reads all 64 rows in 4 mt-tiles of 16).
-  const std::uint32_t a_ld = (lane & 15U) * kAfPipeAStride + ((lane >> 4U) * 8U);
-  // B rows this warp's lane decodes (nt = 0, 1).
-  const std::uint32_t row_b0 = (wn * 16U) + g;
-  const std::uint32_t row_b1 = row_b0 + 8U;
-
-  // A loader mapping: F32 loads 4 rows x 4 floats/thread; BF16 cp.asyncs 2 rows x 8 BF16s/thread.
-  const std::uint32_t acol = kBf16In ? ((tid & 7U) * 8U) : ((tid & 15U) * 4U);
+  // A loader geometry (kAfPipeBK == 64: 8 chunks of 8 BF16s/row, or 16 chunks of 4 F32s/row).
   const std::uint32_t arow0 = kBf16In ? (tid >> 3U) : (tid >> 4U);
+  const std::uint32_t acol8 = kBf16In ? (tid & 7U) : ((tid & 15U) >> 1U);
+  const std::uint32_t acol_f32 = (tid & 15U) * 4U;
+  const std::uint32_t sub4 = (tid & 1U) * 4U;
 
-  for (std::uint32_t m0 = begin + (blockIdx.y * kAfPipeBM); m0 < end; m0 += gridDim.y * kAfPipeBM) {
-    const float* xrow[4];
-    const __nv_bfloat16* xrow_bf16[2];
+  // Consumer indices for XOR-swizzled A and B tiles.
+  const std::uint32_t row_b_base = (wn * 32U) + g;
+  const std::uint32_t b_swz = (g & 4U) << 2U;  // 0 for g=0..3, 16 for g=4..7
+  const std::uint32_t a_row_base = (wm * static_cast<std::uint32_t>(kBM / 2)) + (lane & 15U);
+  const std::uint32_t lane_r7 = lane & 7U;
+  const std::uint32_t lane_c8 = lane >> 4U;
+
+  constexpr int kARowsBf16 = kBM / 32;
+  constexpr int kARowsF32 = kBM / 16;
+
+  for (std::uint32_t m0 = begin + (blockIdx.y * static_cast<std::uint32_t>(kBM)); m0 < end;
+       m0 += gridDim.y * static_cast<std::uint32_t>(kBM)) {
+    const float* xrow[kARowsF32];
+    const __nv_bfloat16* xrow_bf16[kARowsBf16];
     if constexpr (kBf16In) {
       const auto* const x_base = static_cast<const __nv_bfloat16*>(a.x_bf16);
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
+      for (int i = 0; i < kARowsBf16; ++i) {
         xrow_bf16[i] = nullptr;
         const std::uint32_t m = m0 + arow0 + (static_cast<std::uint32_t>(i) * 32U);
         if (m < end) {
@@ -4070,7 +4106,7 @@ __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(con
       }
     } else {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < kARowsF32; ++i) {
         xrow[i] = nullptr;
         const std::uint32_t m = m0 + arow0 + (static_cast<std::uint32_t>(i) * 16U);
         if (m < end) {
@@ -4082,41 +4118,47 @@ __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(con
       }
     }
 
-    float4 av[4];
-    std::uint32_t sb_s_bits = 0U;
-    std::uint32_t sb_b_bits = 0U;
-    uint2 b_fallback[2];
+    uint4 s_cache = make_uint4(0U, 0U, 0U, 0U);
+    uint4 b_cache = make_uint4(0U, 0U, 0U, 0U);
 
     auto issue_loads = [&](std::uint32_t st, int stage) {
       const std::uint32_t k0 = st * kAfPipeBK;
-      // 1. Issue cp.async for B raw 4-bit codes directly into smem (0 register pressure).
-      std::uint8_t* const b_dst = b_codes[stage] + (br * kAfPipeCodeStride) + (half * 16U);
+      // 1. B raw 4-bit codes via cp.async.cg into XOR-swizzled smem.
+      std::uint8_t* const b_dst = b_codes[stage] + (br * kAfPipeCodeStride) + (swz_half * 16U);
       if (b_live) {
         const std::uint8_t* const b_src = b_data_base + (st * 32U);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if (b_aligned16) {
           CpAsync16(b_dst, b_src);
         } else {
-          b_fallback[0] = __ldg(reinterpret_cast<const uint2*>(b_src));
-          b_fallback[1] = __ldg(reinterpret_cast<const uint2*>(b_src + 8U));
+          const uint2 lo = __ldg(reinterpret_cast<const uint2*>(b_src));
+          const uint2 hi = __ldg(reinterpret_cast<const uint2*>(b_src + 8U));
+          *reinterpret_cast<uint2*>(b_dst) = lo;
+          *reinterpret_cast<uint2*>(b_dst + 8U) = hi;
         }
 #else
-        b_fallback[0] = __ldg(reinterpret_cast<const uint2*>(b_src));
-        b_fallback[1] = __ldg(reinterpret_cast<const uint2*>(b_src + 8U));
+        const uint2 lo = __ldg(reinterpret_cast<const uint2*>(b_src));
+        const uint2 hi = __ldg(reinterpret_cast<const uint2*>(b_src + 8U));
+        *reinterpret_cast<uint2*>(b_dst) = lo;
+        *reinterpret_cast<uint2*>(b_dst + 8U) = hi;
 #endif
+      } else {
+        *reinterpret_cast<uint4*>(b_dst) = make_uint4(0U, 0U, 0U, 0U);
       }
-      // 2. Issue global loads for A (BF16 cp.async directly into smem, or F32 float4 -> regs).
+      // 2. A tile into XOR-swizzled smem.
+      __nv_bfloat16* const a_stage = as[stage];
       if constexpr (kBf16In) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kARowsBf16; ++i) {
           const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 32U);
-          __nv_bfloat16* const a_dst = as[stage] + (r * kAfPipeAStride) + acol;
+          const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+          __nv_bfloat16* const a_dst = a_stage + (r * kAfPipeBK) + (s_c8 * 8U);
           if (xrow_bf16[i] != nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            CpAsync16(a_dst, xrow_bf16[i] + k0 + acol);
+            CpAsync16(a_dst, xrow_bf16[i] + k0 + (acol8 * 8U));
 #else
             *reinterpret_cast<uint4*>(a_dst) =
-                __ldg(reinterpret_cast<const uint4*>(xrow_bf16[i] + k0 + acol));
+                __ldg(reinterpret_cast<const uint4*>(xrow_bf16[i] + k0 + (acol8 * 8U)));
 #endif
           } else {
             *reinterpret_cast<uint4*>(a_dst) = make_uint4(0U, 0U, 0U, 0U);
@@ -4124,138 +4166,170 @@ __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(con
         }
       } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          av[i] = (xrow[i] != nullptr) ? __ldg(reinterpret_cast<const float4*>(xrow[i] + k0 + acol))
-                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < kARowsF32; ++i) {
+          const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 16U);
+          const std::uint32_t s_c8 = acol8 ^ (r & 7U);
+          __nv_bfloat16* const a_dst = a_stage + (r * kAfPipeBK) + (s_c8 * 8U) + sub4;
+          const float4 v = (xrow[i] != nullptr)
+                               ? __ldg(reinterpret_cast<const float4*>(xrow[i] + k0 + acol_f32))
+                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          *reinterpret_cast<uint2*>(a_dst) = make_uint2(decode::PackPair<__nv_bfloat16>(v.x, v.y),
+                                                        decode::PackPair<__nv_bfloat16>(v.z, v.w));
         }
-      }
-      // 3. Issue global loads for B scales & biases (raw bits -> regs; decoded after MMA).
-      if (b_sb_active) {
-        const std::uint32_t grp = (k0 + (half * 32U)) / bw.group;
-        const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * b_elem_bytes);
-        sb_s_bits = AffineScalarBits(bw.scales + at, b_elem);
-        sb_b_bits = (bw.biases != nullptr) ? AffineScalarBits(bw.biases + at, b_elem) : 0U;
       }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       CpAsyncCommit();
 #endif
-    };
-
-    auto commit_stage = [&](int stage) {
-      // Store converted BF16 A tile (F32 input path only; BF16 input landed via cp.async).
-      if constexpr (!kBf16In) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const std::uint32_t r = arow0 + (static_cast<std::uint32_t>(i) * 16U);
-          *reinterpret_cast<uint2*>(as[stage] + (r * kAfPipeAStride) + acol) =
-              make_uint2(decode::PackPair<__nv_bfloat16>(av[i].x, av[i].y),
-                         decode::PackPair<__nv_bfloat16>(av[i].z, av[i].w));
+      // 3. B scales & biases (cached 8 groups at a time via uint4 when BF16 g64, direct uint2).
+      uint2* const sb_dst = b_sb[stage];
+      if (grp32 || half == 0U) {
+        if (b_live) {
+          if (use_bf16_scale) {
+            if (sb_vec8 && ((st & ~7U) + 8U <= steps)) {
+              const std::uint32_t idx = st & 7U;
+              if (idx == 0U) {
+                const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(st) * 2U);
+                s_cache = __ldg(reinterpret_cast<const uint4*>(bw.scales + at));
+                if (bw.biases != nullptr) {
+                  b_cache = __ldg(reinterpret_cast<const uint4*>(bw.biases + at));
+                }
+              }
+              const std::uint32_t widx = idx >> 1U;
+              const std::uint32_t shift = (idx & 1U) * 16U;
+              const std::uint32_t sw = (widx == 0U)   ? s_cache.x
+                                       : (widx == 1U) ? s_cache.y
+                                       : (widx == 2U) ? s_cache.z
+                                                      : s_cache.w;
+              const std::uint32_t bw_bits = (widx == 0U)   ? b_cache.x
+                                            : (widx == 1U) ? b_cache.y
+                                            : (widx == 2U) ? b_cache.z
+                                                           : b_cache.w;
+              const std::uint32_t s_bits = (sw >> shift) & 0xFFFFU;
+              const std::uint32_t b_bits =
+                  (bw.biases != nullptr) ? ((bw_bits >> shift) & 0xFFFFU) : 0U;
+              sb_dst[(br * 2U) + half] =
+                  make_uint2(s_bits | (s_bits << 16U), b_bits | (b_bits << 16U));
+            } else {
+              const std::uint32_t grp = (k0 + (half * 32U)) / bw.group;
+              const std::uint64_t at =
+                  b_scale_row + (static_cast<std::uint64_t>(grp) * b_elem_bytes);
+              const std::uint32_t s_bits = AffineScalarBits(bw.scales + at, b_elem);
+              const std::uint32_t b_bits =
+                  (bw.biases != nullptr) ? AffineScalarBits(bw.biases + at, b_elem) : 0U;
+              sb_dst[(br * 2U) + half] =
+                  make_uint2(s_bits | (s_bits << 16U), b_bits | (b_bits << 16U));
+            }
+          } else {
+            const std::uint32_t grp = (k0 + (half * 32U)) / bw.group;
+            const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * b_elem_bytes);
+            const float sv = AffineScalar(AffineScalarBits(bw.scales + at, b_elem), b_elem);
+            const float bv = (bw.biases != nullptr)
+                                 ? AffineScalar(AffineScalarBits(bw.biases + at, b_elem), b_elem)
+                                 : 0.0f;
+            sb_dst[(br * 2U) + half] = make_uint2(__float_as_uint(sv), __float_as_uint(bv));
+          }
+        } else {
+          sb_dst[(br * 2U) + half] = make_uint2(0U, 0U);
         }
       }
-      // Store fallback or zero B codes when cp.async was not used.
-      std::uint8_t* const b_dst = b_codes[stage] + (br * kAfPipeCodeStride) + (half * 16U);
-      if (!b_live) {
-        *reinterpret_cast<uint4*>(b_dst) = make_uint4(0U, 0U, 0U, 0U);
-      } else if (!b_aligned16) {
-        *reinterpret_cast<uint2*>(b_dst) = b_fallback[0];
-        *reinterpret_cast<uint2*>(b_dst + 8U) = b_fallback[1];
-      }
-      // Store decoded scale & bias for B.
-      if (b_sb_active) {
-        const float s = AffineScalar(sb_s_bits, b_elem);
-        const float b = (bw.biases != nullptr) ? AffineScalar(sb_b_bits, b_elem) : 0.0f;
-        b_sb[stage][(br * 2U) + half] = make_float2(s, b);
-      } else if (!b_live && (grp32 || half == 0U)) {
-        b_sb[stage][(br * 2U) + half] = make_float2(0.0f, 0.0f);
-      }
     };
 
-    float c[4][2][4];
+    float c[kMt][kNt][4];
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt)
+    for (int mt = 0; mt < kMt; ++mt)
 #pragma unroll
-      for (int nt = 0; nt < 2; ++nt)
+      for (int nt = 0; nt < kNt; ++nt)
 #pragma unroll
         for (int l = 0; l < 4; ++l) c[mt][nt][l] = 0.0f;
 
-    // Prologue: load stage 0.
-    issue_loads(0, 0);
-    commit_stage(0);
+    // Prologue: prime kStages - 1 stages in flight.
+#pragma unroll
+    for (int s = 0; s < kStages - 1; ++s) {
+      if (static_cast<std::uint32_t>(s) < steps) {
+        issue_loads(static_cast<std::uint32_t>(s), s);
+      } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    CpAsyncWait<0>();
+        CpAsyncCommit();
 #endif
-    __syncthreads();
+      }
+    }
 
     for (std::uint32_t st = 0; st < steps; ++st) {
-      const int cur = static_cast<int>(st & 1U);
-      const int nxt = cur ^ 1;
-      if (st + 1U < steps) issue_loads(st + 1U, nxt);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      CpAsyncWait<kStages - 2>();
+#endif
+      __syncthreads();
+      const std::uint32_t nxt_st = st + static_cast<std::uint32_t>(kStages - 1);
+      if (nxt_st < steps) {
+        issue_loads(nxt_st, static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages)));
+      } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        CpAsyncCommit();
+#endif
+      }
 
-      float2 sb0 = b_sb[cur][row_b0 * 2U];
-      float2 sb1 = b_sb[cur][row_b1 * 2U];
-      const bool use_bf16_scale =
-          (b_elem == 2U) && (!kGlu || ((w2.scale_type & kAffineScaleElement) == 2U));
-      std::uint32_t s0_bf = use_bf16_scale ? decode::PackPair<__nv_bfloat16>(sb0.x, sb0.x) : 0U;
-      std::uint32_t b0_bf = use_bf16_scale ? decode::PackPair<__nv_bfloat16>(sb0.y, sb0.y) : 0U;
-      std::uint32_t s1_bf = use_bf16_scale ? decode::PackPair<__nv_bfloat16>(sb1.x, sb1.x) : 0U;
-      std::uint32_t b1_bf = use_bf16_scale ? decode::PackPair<__nv_bfloat16>(sb1.y, sb1.y) : 0U;
-      const std::uint8_t* const bc0 = b_codes[cur] + (row_b0 * kAfPipeCodeStride);
-      const std::uint8_t* const bc1 = b_codes[cur] + (row_b1 * kAfPipeCodeStride);
+      const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
+      const __nv_bfloat16* const a_cur = as[cur];
+      const std::uint8_t* const bc_cur = b_codes[cur];
+      const uint2* const sb_cur = b_sb[cur];
+
+      uint2 sb[kNt];
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        sb[nt] = sb_cur[(row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U];
+      }
 
 #pragma unroll
       for (int kk = 0; kk < kAfPipeBK; kk += 16) {
         if (grp32 && kk == 32) {
-          sb0 = b_sb[cur][(row_b0 * 2U) + 1U];
-          sb1 = b_sb[cur][(row_b1 * 2U) + 1U];
-          if (use_bf16_scale) {
-            s0_bf = decode::PackPair<__nv_bfloat16>(sb0.x, sb0.x);
-            b0_bf = decode::PackPair<__nv_bfloat16>(sb0.y, sb0.y);
-            s1_bf = decode::PackPair<__nv_bfloat16>(sb1.x, sb1.x);
-            b1_bf = decode::PackPair<__nv_bfloat16>(sb1.y, sb1.y);
-          }
-        }
-        const int boff = kk >> 1;
-        const std::uint32_t p00 = bc0[boff + q];
-        const std::uint32_t p01 = bc0[boff + q + 4];
-        const std::uint32_t p10 = bc1[boff + q];
-        const std::uint32_t p11 = bc1[boff + q + 4];
-        std::uint32_t b0_0, b1_0, b0_1, b1_1;
-        if (use_bf16_scale) {
-          b0_0 = AffineDecodePairBf16(p00, s0_bf, b0_bf);
-          b1_0 = AffineDecodePairBf16(p01, s0_bf, b0_bf);
-          b0_1 = AffineDecodePairBf16(p10, s1_bf, b1_bf);
-          b1_1 = AffineDecodePairBf16(p11, s1_bf, b1_bf);
-        } else {
-          b0_0 = decode::PackPair<__nv_bfloat16>(fmaf(sb0.x, static_cast<float>(p00 & 15U), sb0.y),
-                                                 fmaf(sb0.x, static_cast<float>(p00 >> 4U), sb0.y));
-          b1_0 = decode::PackPair<__nv_bfloat16>(fmaf(sb0.x, static_cast<float>(p01 & 15U), sb0.y),
-                                                 fmaf(sb0.x, static_cast<float>(p01 >> 4U), sb0.y));
-          b0_1 = decode::PackPair<__nv_bfloat16>(fmaf(sb1.x, static_cast<float>(p10 & 15U), sb1.y),
-                                                 fmaf(sb1.x, static_cast<float>(p10 >> 4U), sb1.y));
-          b1_1 = decode::PackPair<__nv_bfloat16>(fmaf(sb1.x, static_cast<float>(p11 & 15U), sb1.y),
-                                                 fmaf(sb1.x, static_cast<float>(p11 >> 4U), sb1.y));
-        }
-
-        std::uint32_t af[2][4];
-        LdMatrix4(af[0], as[cur] + a_ld + kk);
 #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) {
-          if (mt + 1 < 4) {
-            LdMatrix4(af[(mt + 1) & 1], as[cur] + a_ld + ((mt + 1) * 16 * kAfPipeAStride) + kk);
+          for (int nt = 0; nt < kNt; ++nt) {
+            sb[nt] = sb_cur[((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U) + 1U];
           }
-          Mma<__nv_bfloat16>(c[mt][0], af[mt & 1], b0_0, b1_0);
-          Mma<__nv_bfloat16>(c[mt][1], af[mt & 1], b0_1, b1_1);
+        }
+        const std::uint32_t s_c8 = ((static_cast<std::uint32_t>(kk) >> 3U) + lane_c8) ^ lane_r7;
+        std::uint32_t af[2][4];
+        LdMatrix4(af[0], a_cur + (a_row_base * kAfPipeBK) + (s_c8 * 8U));
+        const std::uint32_t boff = ((static_cast<std::uint32_t>(kk) >> 1U) + q) ^ b_swz;
+        std::uint32_t b0[kNt];
+        std::uint32_t b1[kNt];
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          const std::uint32_t bidx =
+              ((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * kAfPipeCodeStride) + boff;
+          const std::uint32_t p0 = bc_cur[bidx];
+          const std::uint32_t p1 = bc_cur[bidx + 4U];
+          if (use_bf16_scale) {
+            b0[nt] = AffineDecodePairBf16(p0, sb[nt].x, sb[nt].y);
+            b1[nt] = AffineDecodePairBf16(p1, sb[nt].x, sb[nt].y);
+          } else {
+            const float sx = __uint_as_float(sb[nt].x);
+            const float sy = __uint_as_float(sb[nt].y);
+            b0[nt] = decode::PackPair<__nv_bfloat16>(fmaf(sx, static_cast<float>(p0 & 15U), sy),
+                                                     fmaf(sx, static_cast<float>(p0 >> 4U), sy));
+            b1[nt] = decode::PackPair<__nv_bfloat16>(fmaf(sx, static_cast<float>(p1 & 15U), sy),
+                                                     fmaf(sx, static_cast<float>(p1 >> 4U), sy));
+          }
+        }
+#pragma unroll
+        for (int mt = 0; mt < kMt; ++mt) {
+          if (mt + 1 < kMt) {
+            LdMatrix4(af[(mt + 1) & 1],
+                      a_cur +
+                          ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kAfPipeBK) +
+                          (s_c8 * 8U));
+          }
+#pragma unroll
+          for (int nt = 0; nt < kNt; ++nt) {
+            Mma<__nv_bfloat16>(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
+          }
         }
       }
-
-      if (st + 1U < steps) {
-        commit_stage(nxt);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        CpAsyncWait<0>();
-#endif
-      }
-      __syncthreads();
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    CpAsyncWait<0>();
+#endif
+    __syncthreads();
 
     // Epilogue: hoist pair_out lookup per row and write packed pairs where aligned.
     auto out_row = [&](std::uint32_t r) -> std::int64_t {
@@ -4293,43 +4367,47 @@ __global__ void __launch_bounds__(kAfPipeThreads, 2) AffineGroupedPipeKernel(con
       }
     };
 
-    if constexpr (kGlu) {
-      const std::uint32_t col = (wn * 8U) + (q * 2U);
-      const std::uint32_t n = n0 + col;
-      const float rs_g0 = (n < a.outputs) ? RowScale(w, a.first + n) : 1.0f;
-      const float rs_g1 = (n + 1U < a.outputs) ? RowScale(w, a.first + n + 1U) : 1.0f;
-      const float rs_u0 = (n < a.outputs) ? RowScale(w2, a.first2 + n) : 1.0f;
-      const float rs_u1 = (n + 1U < a.outputs) ? RowScale(w2, a.first2 + n + 1U) : 1.0f;
+    std::int64_t out_r0[kMt];
+    std::int64_t out_r1[kMt];
 #pragma unroll
-      for (int mt = 0; mt < 4; ++mt) {
-        const std::uint32_t r = (static_cast<std::uint32_t>(mt) * 16U) + g;
-        const std::int64_t out0 = out_row(r);
-        const std::int64_t out1 = out_row(r + 8U);
-        const auto& cg = c[mt][0];
-        const auto& cu = c[mt][1];
-        store_pair(out0, col, GgmlFastSwiGlu(cg[0] * rs_g0, cu[0] * rs_u0),
-                   GgmlFastSwiGlu(cg[1] * rs_g1, cu[1] * rs_u1));
-        store_pair(out1, col, GgmlFastSwiGlu(cg[2] * rs_g0, cu[2] * rs_u0),
-                   GgmlFastSwiGlu(cg[3] * rs_g1, cu[3] * rs_u1));
+    for (int mt = 0; mt < kMt; ++mt) {
+      const std::uint32_t r =
+          (wm * static_cast<std::uint32_t>(kBM / 2)) + (static_cast<std::uint32_t>(mt) * 16U) + g;
+      out_r0[mt] = out_row(r);
+      out_r1[mt] = out_row(r + 8U);
+    }
+
+    if constexpr (kGlu) {
+#pragma unroll
+      for (int nt = 0; nt < kNt / 2; ++nt) {
+        const std::uint32_t col = (wn * 16U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+        const std::uint32_t n = n0 + col;
+        const float rs_g0 = (n < a.outputs) ? RowScale(w, a.first + n) : 1.0f;
+        const float rs_g1 = (n + 1U < a.outputs) ? RowScale(w, a.first + n + 1U) : 1.0f;
+        const float rs_u0 = (n < a.outputs) ? RowScale(w2, a.first2 + n) : 1.0f;
+        const float rs_u1 = (n + 1U < a.outputs) ? RowScale(w2, a.first2 + n + 1U) : 1.0f;
+#pragma unroll
+        for (int mt = 0; mt < kMt; ++mt) {
+          const auto& cg = c[mt][nt];
+          const auto& cu = c[mt][nt + (kNt / 2)];
+          store_pair(out_r0[mt], col, GgmlFastSwiGlu(cg[0] * rs_g0, cu[0] * rs_u0),
+                     GgmlFastSwiGlu(cg[1] * rs_g1, cu[1] * rs_u1));
+          store_pair(out_r1[mt], col, GgmlFastSwiGlu(cg[2] * rs_g0, cu[2] * rs_u0),
+                     GgmlFastSwiGlu(cg[3] * rs_g1, cu[3] * rs_u1));
+        }
       }
     } else {
-      const std::uint32_t col0 = (wn * 16U) + (q * 2U);
-      const std::uint32_t col1 = col0 + 8U;
-      const std::uint32_t n_0 = n0 + col0;
-      const std::uint32_t n_1 = n0 + col1;
-      const float rs00 = (n_0 < a.outputs) ? RowScale(w, a.first + n_0) : 1.0f;
-      const float rs01 = (n_0 + 1U < a.outputs) ? RowScale(w, a.first + n_0 + 1U) : 1.0f;
-      const float rs10 = (n_1 < a.outputs) ? RowScale(w, a.first + n_1) : 1.0f;
-      const float rs11 = (n_1 + 1U < a.outputs) ? RowScale(w, a.first + n_1 + 1U) : 1.0f;
 #pragma unroll
-      for (int mt = 0; mt < 4; ++mt) {
-        const std::uint32_t r = (static_cast<std::uint32_t>(mt) * 16U) + g;
-        const std::int64_t out0 = out_row(r);
-        const std::int64_t out1 = out_row(r + 8U);
-        store_pair(out0, col0, c[mt][0][0] * rs00, c[mt][0][1] * rs01);
-        store_pair(out1, col0, c[mt][0][2] * rs00, c[mt][0][3] * rs01);
-        store_pair(out0, col1, c[mt][1][0] * rs10, c[mt][1][1] * rs11);
-        store_pair(out1, col1, c[mt][1][2] * rs10, c[mt][1][3] * rs11);
+      for (int nt = 0; nt < kNt; ++nt) {
+        const std::uint32_t col = (wn * 32U) + (static_cast<std::uint32_t>(nt) * 8U) + (q * 2U);
+        const std::uint32_t n = n0 + col;
+        const float rs0 = (n < a.outputs) ? RowScale(w, a.first + n) : 1.0f;
+        const float rs1 = (n + 1U < a.outputs) ? RowScale(w, a.first + n + 1U) : 1.0f;
+#pragma unroll
+        for (int mt = 0; mt < kMt; ++mt) {
+          store_pair(out_r0[mt], col, c[mt][nt][0] * rs0, c[mt][nt][1] * rs1);
+          store_pair(out_r1[mt], col, c[mt][nt][2] * rs0, c[mt][nt][3] * rs1);
+        }
       }
     }
   }
@@ -4867,6 +4945,142 @@ __global__ void __launch_bounds__(kAfGVecThreads) AffineGroupedVectorKernel(cons
   }
 }
 
+// Fast dense 4-bit bias-mode affine vector kernel for 1..4 decode rows (e.g.
+// small dense projections & MoE shared experts below tensor-core thresholds):
+// 128-bit weight loads shared across all kRows rows in registers, exact F32
+// arithmetic, bit-exact D-092 row invariance across batch sizes.
+template <int kRows, bool kGlu, bool kHalfWarp>
+__global__ void __launch_bounds__(kAfGVecThreads) AffineBiasVectorKernel(const Args a) {
+  constexpr std::uint32_t kWidth = kHalfWarp ? 16U : 32U;
+  constexpr std::uint32_t kOuts = kGlu ? 1U : 2U;
+  constexpr std::uint32_t kSubsPerBlock = kAfGVecThreads / kWidth;
+  const std::uint32_t sub = threadIdx.x / kWidth;
+  const std::uint32_t lane = threadIdx.x & (kWidth - 1U);
+  const std::uint32_t n0 = ((blockIdx.x * kSubsPerBlock) + sub) * kOuts;
+  if (n0 >= a.outputs) return;
+
+  const Operand& w = a.w;
+  const std::uint32_t chunks = w.k >> 5U;
+  const std::uint8_t elem_g = w.scale_type & kAffineScaleElement;
+  const std::uint32_t row0 = a.first + n0;
+  const std::uint64_t srow0 =
+      static_cast<std::uint64_t>(row0) * static_cast<std::uint64_t>(w.scale_row_bytes);
+  const std::uint8_t* const data0 = w.data + (static_cast<std::uint64_t>(row0) * w.row_bytes);
+  const bool al16_0 = ((reinterpret_cast<std::uintptr_t>(data0) & 15U) == 0U);
+  const float rscale0 = RowScale(w, row0);
+
+  const bool has1 = kGlu || (n0 + 1U < a.outputs);
+  const Operand& w1 = kGlu ? a.w2 : a.w;
+  const std::uint32_t row1 = kGlu ? (a.first2 + n0) : (a.first + (has1 ? (n0 + 1U) : n0));
+  const std::uint8_t elem1 = w1.scale_type & kAffineScaleElement;
+  const std::uint64_t srow1 =
+      static_cast<std::uint64_t>(row1) * static_cast<std::uint64_t>(w1.scale_row_bytes);
+  const std::uint8_t* const data1 = w1.data + (static_cast<std::uint64_t>(row1) * w1.row_bytes);
+  const bool al16_1 = ((reinterpret_cast<std::uintptr_t>(data1) & 15U) == 0U);
+  const float rscale1 = RowScale(w1, row1);
+
+  float acc0[kRows];
+  float acc1[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    acc0[r] = 0.0f;
+    acc1[r] = 0.0f;
+  }
+
+  for (std::uint32_t c = lane; c < chunks; c += kWidth) {
+    const std::uint32_t grp0 = (c << 5U) / w.group;
+    const uint4 c0 = AffineLoad16(data0 + (c << 4U), al16_0);
+    const float s0 = AffineLoadScalar(w.scales, srow0, grp0, elem_g);
+    const float b0 = (w.biases != nullptr) ? AffineLoadScalar(w.biases, srow0, grp0, elem_g) : 0.0f;
+    const std::uint32_t grp1 = (c << 5U) / w1.group;
+    const uint4 c1 = AffineLoad16(data1 + (c << 4U), al16_1);
+    const float s1 = AffineLoadScalar(w1.scales, srow1, grp1, elem1);
+    const float b1 =
+        (w1.biases != nullptr) ? AffineLoadScalar(w1.biases, srow1, grp1, elem1) : 0.0f;
+    const std::uint32_t w0_arr[4] = {c0.x, c0.y, c0.z, c0.w};
+    const std::uint32_t w1_arr[4] = {c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const auto* const x4 = reinterpret_cast<const float4*>(
+          a.x + (static_cast<std::uint64_t>(r) * a.x_stride) + (c << 5U));
+      float sx = 0.0f;
+      float q0 = 0.0f;
+      float q1 = 0.0f;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float4 xa = __ldg(x4 + (2 * q));
+        const float4 xb = __ldg(x4 + (2 * q) + 1);
+        sx += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+        q0 += AffineDot8(w0_arr[q], xa, xb);
+        q1 += AffineDot8(w1_arr[q], xa, xb);
+      }
+      acc0[r] = fmaf(s0, q0, fmaf(b0, sx, acc0[r]));
+      acc1[r] = fmaf(s1, q1, fmaf(b1, sx, acc1[r]));
+    }
+  }
+
+  const std::uint32_t mask = kHalfWarp ? (0x0000FFFFU << (threadIdx.x & 16U)) : 0xFFFFFFFFU;
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    if constexpr (!kHalfWarp) {
+      acc0[r] += __shfl_down_sync(mask, acc0[r], 16, static_cast<int>(kWidth));
+      acc1[r] += __shfl_down_sync(mask, acc1[r], 16, static_cast<int>(kWidth));
+    }
+    acc0[r] += __shfl_down_sync(mask, acc0[r], 8, static_cast<int>(kWidth));
+    acc0[r] += __shfl_down_sync(mask, acc0[r], 4, static_cast<int>(kWidth));
+    acc0[r] += __shfl_down_sync(mask, acc0[r], 2, static_cast<int>(kWidth));
+    acc0[r] += __shfl_down_sync(mask, acc0[r], 1, static_cast<int>(kWidth));
+    acc1[r] += __shfl_down_sync(mask, acc1[r], 8, static_cast<int>(kWidth));
+    acc1[r] += __shfl_down_sync(mask, acc1[r], 4, static_cast<int>(kWidth));
+    acc1[r] += __shfl_down_sync(mask, acc1[r], 2, static_cast<int>(kWidth));
+    acc1[r] += __shfl_down_sync(mask, acc1[r], 1, static_cast<int>(kWidth));
+    if (lane == 0) {
+      const float v0 = acc0[r] * rscale0;
+      const float v1 = acc1[r] * rscale1;
+      if constexpr (kGlu) {
+        a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + n0] = GgmlFastSwiGlu(v0, v1);
+      } else {
+        a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + n0] = v0;
+        if (has1) a.y[(static_cast<std::uint64_t>(r) * a.y_stride) + n0 + 1U] = v1;
+      }
+    }
+  }
+}
+
+bool AffineGroupedVectorFits(const Operand& w);
+
+template <bool kGlu>
+bool TryLaunchAffineBiasVector(const Args& a, Stream stream) {
+  if (a.rows < 1U || a.rows > 4U || a.outputs == 0U || !AffineGroupedVectorFits(a.w)) return false;
+  if ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) != 0U || (a.x_stride & 3U) != 0U) return false;
+  if constexpr (kGlu) {
+    if (a.glu != 0U || (a.x2 != nullptr && a.x2 != a.x) || !AffineGroupedVectorFits(a.w2) ||
+        a.w2.k != a.w.k)
+      return false;
+  }
+  auto* const s = static_cast<cudaStream_t>(stream);
+  const auto run = [&]<int kRows>() {
+    constexpr std::uint32_t kOuts = kGlu ? 1U : 2U;
+    if (a.w.k == 512U) {
+      AffineBiasVectorKernel<kRows, kGlu, true>
+          <<<Blocks(a.outputs, (kAfGVecThreads / 16U) * kOuts), kAfGVecThreads, 0, s>>>(a);
+    } else {
+      AffineBiasVectorKernel<kRows, kGlu, false>
+          <<<Blocks(a.outputs, (kAfGVecThreads / 32U) * kOuts), kAfGVecThreads, 0, s>>>(a);
+    }
+  };
+  if (a.rows == 1U) {
+    run.template operator()<1>();
+  } else if (a.rows == 2U) {
+    run.template operator()<2>();
+  } else if (a.rows == 3U) {
+    run.template operator()<3>();
+  } else {
+    run.template operator()<4>();
+  }
+  return true;
+}
+
 bool AffineGroupedVectorFits(const Operand& w) {
   return w.bits == 4 && (w.scale_type & kAffineZeroPoint) == 0 &&
          (w.scale_type & kAffineF16Tiles) == 0 &&
@@ -4921,6 +5135,22 @@ Status LaunchAffineDensePipeKind(const Args& a, bool wide_m, cudaStream_t s) {
   return std::unexpected("dense pipe: device lacks required shared memory");
 }
 
+template <bool kGlu, bool kBf16In, bool kBf16Out>
+void LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
+  constexpr std::uint32_t kOutTile = kGlu ? (kAfPipeBN / 2) : kAfPipeBN;
+  const bool wide_m = a.pairs >= static_cast<std::uint64_t>(a.experts_count) * 96U;
+  if (wide_m) {
+    const dim3 grid(Blocks(a.outputs, kOutTile),
+                    GroupedPipeSplitM(a.pairs, a.experts_count, kAfPipeBMWide), a.experts_count);
+    AffineGroupedPipeKernel<kAfPipeBMWide, kGlu, kBf16In, kBf16Out>
+        <<<grid, kAfPipeThreads, 0, s>>>(a);
+  } else {
+    const dim3 grid(Blocks(a.outputs, kOutTile), GroupedPipeSplit(a.pairs, a.experts_count),
+                    a.experts_count);
+    AffineGroupedPipeKernel<kAfPipeBM, kGlu, kBf16In, kBf16Out><<<grid, kAfPipeThreads, 0, s>>>(a);
+  }
+}
+
 Status LaunchAffineGrouped(const Args& a, Stream stream) {
   const bool bf16_in = a.x_bf16 != nullptr;
   const bool bf16_out = a.y_bf16 != nullptr;
@@ -4929,15 +5159,13 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
       return std::unexpected(
           "grouped: BF16 input/output requires 4-bit bias-mode BF16 affine at 64-row tiles");
     }
-    const dim3 grid(Blocks(a.outputs, kAfPipeBN), GroupedPipeSplit(a.pairs, a.experts_count),
-                    a.experts_count);
     auto* const s = static_cast<cudaStream_t>(stream);
     if (bf16_in && bf16_out) {
-      AffineGroupedPipeKernel<false, true, true><<<grid, kAfPipeThreads, 0, s>>>(a);
+      LaunchAffineGroupedPipeInst<false, true, true>(a, s);
     } else if (bf16_in) {
-      AffineGroupedPipeKernel<false, true, false><<<grid, kAfPipeThreads, 0, s>>>(a);
+      LaunchAffineGroupedPipeInst<false, true, false>(a, s);
     } else {
-      AffineGroupedPipeKernel<false, false, true><<<grid, kAfPipeThreads, 0, s>>>(a);
+      LaunchAffineGroupedPipeInst<false, false, true>(a, s);
     }
     return Launched("llmp.decode.grouped");
   }
@@ -4962,10 +5190,7 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
         (a.grouped_vector ||
          (a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && VectorOutsDevice()))) &&
       PipeTaken(a.tile_form, true, VectorOutsDevice()) && AffineGroupedPipeFits(a.w)) {
-    AffineGroupedPipeKernel<false, false, false>
-        <<<dim3(Blocks(a.outputs, kAfPipeBN), GroupedPipeSplit(a.pairs, a.experts_count),
-                a.experts_count),
-           kAfPipeThreads, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    LaunchAffineGroupedPipeInst<false, false, false>(a, static_cast<cudaStream_t>(stream));
     return Launched("llmp.decode.grouped");
   }
   return LaunchGrouped<AffineSplit>(a, stream);
@@ -4980,15 +5205,13 @@ Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
           "grouped glu: BF16 input/output requires 4-bit bias-mode BF16 affine SwiGLU at 64-row "
           "tiles");
     }
-    const dim3 grid(Blocks(a.outputs, kAfPipeBN / 2), GroupedPipeSplit(a.pairs, a.experts_count),
-                    a.experts_count);
     auto* const s = static_cast<cudaStream_t>(stream);
     if (bf16_in && bf16_out) {
-      AffineGroupedPipeKernel<true, true, true><<<grid, kAfPipeThreads, 0, s>>>(a);
+      LaunchAffineGroupedPipeInst<true, true, true>(a, s);
     } else if (bf16_in) {
-      AffineGroupedPipeKernel<true, true, false><<<grid, kAfPipeThreads, 0, s>>>(a);
+      LaunchAffineGroupedPipeInst<true, true, false>(a, s);
     } else {
-      AffineGroupedPipeKernel<true, false, true><<<grid, kAfPipeThreads, 0, s>>>(a);
+      LaunchAffineGroupedPipeInst<true, false, true>(a, s);
     }
     return Launched("llmp.decode.grouped_glu");
   }
@@ -5015,10 +5238,7 @@ Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
   }
   if (a.tile_rows == 64 && a.experts2 != nullptr && a.glu == 0 && AffineGroupedPipeFits(a.w) &&
       AffineGroupedPipeFits(a.w2) && a.w2.group == a.w.group && a.w2.k == a.w.k) {
-    AffineGroupedPipeKernel<true, false, false>
-        <<<dim3(Blocks(a.outputs, kAfPipeBN / 2), GroupedPipeSplit(a.pairs, a.experts_count),
-                a.experts_count),
-           kAfPipeThreads, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    LaunchAffineGroupedPipeInst<true, false, false>(a, static_cast<cudaStream_t>(stream));
     return Launched("llmp.decode.grouped_glu");
   }
   return LaunchGroupedGlu<AffineSplit>(a, stream);

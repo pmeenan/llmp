@@ -285,8 +285,6 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x8888: "packed 4-bit symmetric zero-point nibble pattern (four 8s)",
         254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
         0x7F800000: "F32 infinity bit pattern: the bound of the finite test on the magnitude bits",
-        4608: "AffineGroupedPipeKernel shared-memory A stage: 64 rows of kAfPipeBK + 8 BF16 elements (Q35-MLX-PF2)",
-        6144: "AffineGroupedPipeKernel shared-memory B code stage: 128 rows of 48 padded bytes (Q35-MLX-PF2)",
     },
     "src/kernels/decode/launch.h": {
         4194240: "grid y 65535 times 64 rows per tile",

@@ -694,7 +694,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // When the caller passes F32 input and scratch, convert x once to BF16 so
   // every CTA streams BF16 via cp.async.cg instead of re-reading F32.
   if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
-      AffineDeviceArch() == 121) {
+      AffineDeviceArch() == 121 && p.rows < 1024U) {
     const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
     std::uint64_t pipe_x_stride = p.x_stride;
     if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {
@@ -736,8 +736,11 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows, bf16_input);
   const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
   const std::uint64_t x_span_bytes = bf16_input ? (p.rows * op->k * 2) : (p.rows * p.x_stride * 4);
-  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_span, x_span_bytes, p.y,
-                             p.rows * p.y_stride * 4);
+  const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
+  const std::uint64_t y_span_bytes =
+      p.rows * p.y_stride * (bf16_output ? std::uint64_t{2} : std::uint64_t{4});
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_span, x_span_bytes, y_span,
+                             y_span_bytes);
       !ok)
     return ok;
   auto* base = static_cast<std::byte*>(p.scratch);
@@ -753,7 +756,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                            .k = op->k,
                            .w = w,
                            .x = x,
-                           .y = p.y,
+                           .y = bf16_output ? nullptr : p.y,
+                           .y_bf16 = bf16_output ? p.y_bf16 : nullptr,
                            .ldy = p.y_stride},
                           stream);
       !ok)
@@ -818,16 +822,19 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                                     stream);
         !ok)
       return ok;
-    if (auto ok = LaunchGemm({.blas = blas,
-                              .f16 = f16,
-                              .n = static_cast<std::uint32_t>(n),
-                              .m = static_cast<std::uint32_t>(p.rows),
-                              .k = op->k,
-                              .w = w,
-                              .x = x,
-                              .y = p.y + j,
-                              .ldy = p.y_stride},
-                             stream);
+    if (auto ok = LaunchGemm(
+            {.blas = blas,
+             .f16 = f16,
+             .n = static_cast<std::uint32_t>(n),
+             .m = static_cast<std::uint32_t>(p.rows),
+             .k = op->k,
+             .w = w,
+             .x = x,
+             .y = bf16_output ? nullptr : (p.y + j),
+             .y_bf16 = bf16_output ? static_cast<void*>(static_cast<std::uint16_t*>(p.y_bf16) + j)
+                                   : nullptr,
+             .ldy = p.y_stride},
+            stream);
         !ok)
       return ok;
   }

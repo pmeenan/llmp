@@ -5939,4 +5939,113 @@ TEST_F(DecodeGpuTest, AffineVectorMultiMatchesSeparate) {
   run_case(2, {512, 256, 0}, {32, 64, 0}, {384, 135, 0}, true, {1, 3, 4});
 }
 
+TEST_F(DecodeGpuTest, AffineBiasVectorMatchesF32ReferenceAndIsRowInvariant) {
+  for (const std::uint64_t kK : {512ULL, 1024ULL}) {
+    for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {
+      constexpr std::uint64_t kNTotal = 149;
+      constexpr std::uint64_t kFirstRow = 7;
+      constexpr std::uint64_t kOut = 135;
+      const auto wg = Upload(
+          MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+      const auto wu = Upload(
+          MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+      const Inputs x = MakeInputs(4, kK, rng_);
+      std::vector<float> row0_plain_c1;
+      std::vector<float> row0_glu_c1;
+      for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL}) {
+        SCOPED_TRACE(std::format("k={} group={} rows={}", kK, group, rows));
+        const Buffer y_ref(rows * kOut * sizeof(float));
+        const Buffer y_bias(rows * kOut * sizeof(float));
+        ASSERT_TRUE(decode::RunMatrix({.weight = wg->weight(),
+                                       .first = kFirstRow,
+                                       .outputs = kOut,
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = y_ref.as<float>(),
+                                       .y_stride = kOut},
+                                      decode::MatrixPath::kFma, nullptr)
+                        .has_value());
+        ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                       .first = kFirstRow,
+                                       .outputs = kOut,
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = y_bias.as<float>(),
+                                       .y_stride = kOut,
+                                       .vector_path = decode::VectorPath::kF32},
+                                      nullptr)
+                        .has_value());
+        const Buffer yg_ref_g(rows * kOut * sizeof(float));
+        const Buffer yg_ref_u(rows * kOut * sizeof(float));
+        const Buffer yg_bias(rows * kOut * sizeof(float));
+        ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                       .first = kFirstRow,
+                                       .outputs = kOut,
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = yg_ref_g.as<float>(),
+                                       .y_stride = kOut,
+                                       .vector_path = decode::VectorPath::kF32},
+                                      nullptr)
+                        .has_value());
+        ASSERT_TRUE(decode::RunVector({.weight = wu->weight(),
+                                       .first = kFirstRow,
+                                       .outputs = kOut,
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = yg_ref_u.as<float>(),
+                                       .y_stride = kOut,
+                                       .vector_path = decode::VectorPath::kF32},
+                                      nullptr)
+                        .has_value());
+        ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                          .gate_first = kFirstRow,
+                                          .up = wu->weight(),
+                                          .up_first = kFirstRow,
+                                          .outputs = kOut,
+                                          .glu = {.kind = ir::GluKind::kSwiGlu},
+                                          .x = x.device->as<float>(),
+                                          .rows = rows,
+                                          .x_stride = x.stride,
+                                          .y = yg_bias.as<float>(),
+                                          .y_stride = kOut,
+                                          .vector_path = decode::VectorPath::kF32},
+                                         nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto ref = y_ref.Get<float>();
+        const auto got = y_bias.Get<float>();
+        const auto rg = yg_ref_g.Get<float>();
+        const auto ru = yg_ref_u.Get<float>();
+        const auto got_g = yg_bias.Get<float>();
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+          ASSERT_NEAR(got[i], ref[i], 1e-4F * std::max(1.0F, std::abs(ref[i])))
+              << "plain mismatch at " << i;
+          const float swiglu = (rg[i] / (1.0F + std::exp(-rg[i]))) * ru[i];
+          ASSERT_NEAR(got_g[i], swiglu, 1e-4F * std::max(1.0F, std::abs(swiglu)))
+              << "glu mismatch at " << i;
+        }
+        if (rows == 1) {
+          row0_plain_c1.assign(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(kOut));
+          row0_glu_c1.assign(got_g.begin(), got_g.begin() + static_cast<std::ptrdiff_t>(kOut));
+        } else {
+          for (std::size_t j = 0; j < kOut; ++j) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got[j]),
+                      std::bit_cast<std::uint32_t>(row0_plain_c1[j]))
+                << "plain D-092 row invariance broken at " << j;
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got_g[j]),
+                      std::bit_cast<std::uint32_t>(row0_glu_c1[j]))
+                << "glu D-092 row invariance broken at " << j;
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

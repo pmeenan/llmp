@@ -306,9 +306,9 @@ struct ConvertInputArgs {
 Status LaunchConvertInput(const ConvertInputArgs& args, Stream stream);
 
 // y[t, j] = sum_i w[j, i] x[t, i] for t < m, j < n, with w and x row-major
-// F16 or BF16 (K a row) and y F32 with row pitch ldy: one cublasGemmEx,
-// CUBLAS_COMPUTE_32F, on `blas` (a cublasHandle_t whose stream must be
-// `stream`; dequant_gemm.cc).
+// F16 or BF16 (K a row) and y F32 (or y_bf16 BF16 when y is null) with row
+// pitch ldy: one cublasGemmEx, CUBLAS_COMPUTE_32F, on `blas` (a cublasHandle_t
+// whose stream must be `stream`; dequant_gemm.cc).
 struct GemmArgs {
   void* blas = nullptr;
   bool f16 = false;
@@ -316,6 +316,7 @@ struct GemmArgs {
   const void* w = nullptr;
   const void* x = nullptr;
   float* y = nullptr;
+  void* y_bf16 = nullptr;
   std::uint64_t ldy = 0;
 };
 Status LaunchGemm(const GemmArgs& args, Stream stream);

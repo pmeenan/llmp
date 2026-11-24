@@ -4605,6 +4605,28 @@ std::optional<Match> Bf16RowsMatch(const MatchContext& c, NodeId anchor) {
                  q.key == ir::Fused(FusedKind::kGdnHistory) ||
                  (q.key == ir::Fused(FusedKind::kNormGate) && q.src[2] == t)) {
         any = true;
+      } else if (q.key == ir::Fused(FusedKind::kGdnChunk) &&
+                 (q.src[0] == t || (q.nsrc > 6 && q.src[6] == t))) {
+        // Round-1 gdn_chunk / round-2 gdn_chunk_gate may have already fused
+        // kGdnConv or kNormGate into kGdnChunk; verify kGdnChunk accepts BF16
+        // on this device (e.g. sm_121 accepts BF16 x/z, sm_86 rejects BF16 x).
+        ir::TensorDesc td = c.tensor(t);
+        td.format.encoding = Encoding::kBF16;
+        for (auto& stride : td.nb) stride /= 2;
+        td.view_offset /= 2;
+        std::array<const ir::TensorDesc*, ir::kMaxSources> qs{};
+        for (std::size_t i = 0; i < q.nsrc; ++i) {
+          qs[i] = (q.src[i] == t) ? &td : &c.tensor(q.src[i]);
+        }
+        std::array<const ir::TensorDesc*, ir::kMaxOutputs> qo{};
+        for (std::size_t i = 0; i < q.nout; ++i) {
+          qo[i] = &c.tensor(q.out[i]);
+        }
+        if (!c.view().HasCandidate(q.key, std::span(qs).first(q.nsrc), std::span(qo).first(q.nout),
+                                   q.params)) {
+          return std::nullopt;
+        }
+        any = true;
       } else {
         return std::nullopt;
       }

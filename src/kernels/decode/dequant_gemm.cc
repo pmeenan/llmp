@@ -22,8 +22,12 @@ namespace llmp::kernels::decode {
 Status CheckGemm(const GemmArgs& a, Stream stream) {
   constexpr auto kInt = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
   if (a.blas == nullptr) return std::unexpected("dequant gemm: no cuBLAS handle was lent");
-  if (a.n == 0 || a.m == 0 || a.k == 0 || a.w == nullptr || a.x == nullptr || a.y == nullptr ||
-      a.ldy < a.n || a.ldy > kInt || a.n > kInt || a.m > kInt || a.k > kInt)
+  if ((a.y == nullptr) == (a.y_bf16 == nullptr))
+    return std::unexpected("dequant gemm: exactly one of y or y_bf16 must be set");
+  if (a.y_bf16 != nullptr && a.f16)
+    return std::unexpected("dequant gemm: BF16 output requires BF16 activations");
+  if (a.n == 0 || a.m == 0 || a.k == 0 || a.w == nullptr || a.x == nullptr || a.ldy < a.n ||
+      a.ldy > kInt || a.n > kInt || a.m > kInt || a.k > kInt)
     return std::unexpected(
         std::format("dequant gemm: n {} m {} k {} ldy {} out of range", a.n, a.m, a.k, a.ldy));
   auto* handle = static_cast<cublasHandle_t>(a.blas);
@@ -40,10 +44,12 @@ Status LaunchGemm(const GemmArgs& a, Stream stream) {
   const float alpha = 1.0F;
   const float beta = 0.0F;
   const cudaDataType_t element = a.f16 ? CUDA_R_16F : CUDA_R_16BF;
+  const cudaDataType_t out_type = a.y_bf16 != nullptr ? CUDA_R_16BF : CUDA_R_32F;
+  void* const out_ptr = a.y_bf16 != nullptr ? a.y_bf16 : static_cast<void*>(a.y);
   const cublasStatus_t status =
       cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(a.n), static_cast<int>(a.m),
                    static_cast<int>(a.k), &alpha, a.w, element, static_cast<int>(a.k), a.x, element,
-                   static_cast<int>(a.k), &beta, a.y, CUDA_R_32F, static_cast<int>(a.ldy),
+                   static_cast<int>(a.k), &beta, out_ptr, out_type, static_cast<int>(a.ldy),
                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
   if (status != CUBLAS_STATUS_SUCCESS)
     return std::unexpected(
