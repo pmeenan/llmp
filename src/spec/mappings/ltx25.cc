@@ -1525,7 +1525,7 @@ const RecipeNode kVaeConvIn{.name = "vae.in",
                                   .input = Link(IN_LINK),                                   \
                                   .input_name = "v." #ID ".x",                              \
                                   .body_yield = "v." #ID ".{r}.out",                        \
-                                  .yield = YIELD_NAME};
+                                  .yield = (YIELD_NAME)};
 
 LTX_RES_BLOCK(U0, 0, 1024, 2, "vae.in", "vae.u0")
 

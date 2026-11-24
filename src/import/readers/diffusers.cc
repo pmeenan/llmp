@@ -323,7 +323,8 @@ std::expected<Checkpoint, Error> ReadMingPackage(const std::filesystem::path& di
   };
   if (auto r = keep_file("scheduler", "scheduler_config.json"); !r)
     return std::unexpected(r.error());
-  for (const auto name : {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}) {
+  for (const auto* const name :
+       {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}) {
     if (auto r = keep_file("mllm", name); !r) return std::unexpected(r.error());
   }
   return c;

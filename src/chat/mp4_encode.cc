@@ -35,6 +35,7 @@ struct JpegErrorMgr {
 void JpegErrorExit(j_common_ptr cinfo) {
   auto* err = reinterpret_cast<JpegErrorMgr*>(cinfo->err);
   (*cinfo->err->format_message)(cinfo, err->message.data());
+  // NOLINTNEXTLINE(modernize-avoid-setjmp-longjmp) -- libjpeg-turbo C error_exit callback
   std::longjmp(err->setjmp_buf, 1);
 }
 
@@ -54,7 +55,8 @@ std::expected<std::vector<std::uint8_t>, std::string> EncodeJpegFrame(const std:
   JpegMemOut out{};
   JpegMemOut* const volatile out_ptr = &out;
 
-  if (setjmp(jerr.setjmp_buf) != 0) {
+  // libjpeg-turbo C error handling (-fno-exceptions)
+  if (setjmp(jerr.setjmp_buf) != 0) {  // NOLINT(modernize-avoid-setjmp-longjmp)
     jpeg_destroy_compress(&cinfo);
     std::free(out_ptr->data);
     return std::unexpected(std::string("libjpeg encode failed: ") + jerr.message.data());

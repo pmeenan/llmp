@@ -32,8 +32,8 @@ std::vector<float> Ltx25Gemma4RopeTable(std::uint32_t seq_len, std::uint32_t hea
                                         double partial_rotary_factor) {
   const std::size_t half = head_dim / 2U;
   const std::size_t total_ch = std::size_t{heads} * head_dim;
-  const std::size_t rotary_pairs = static_cast<std::size_t>(
-      std::floor(partial_rotary_factor * static_cast<double>(half) + 1e-9));
+  const auto rotary_pairs = static_cast<std::size_t>(
+      std::floor((partial_rotary_factor * static_cast<double>(half)) + 1e-9));
   std::vector<double> inv_freq(half, 0.0);
   for (std::size_t i = 0; i < rotary_pairs && i < half; ++i) {
     const double exp = (2.0 * static_cast<double>(i)) / static_cast<double>(head_dim);
@@ -47,8 +47,8 @@ std::vector<float> Ltx25Gemma4RopeTable(std::uint32_t seq_len, std::uint32_t hea
       const float s = i < rotary_pairs ? static_cast<float>(std::sin(angle)) : 0.0f;
       for (std::uint32_t h = 0; h < heads; ++h) {
         const std::size_t base_c = std::size_t{h} * head_dim;
-        out[(base_c + i) * seq_len + p] = c;
-        out[(base_c + half + i) * seq_len + p] = s;
+        out[((base_c + i) * seq_len) + p] = c;
+        out[((base_c + half + i) * seq_len) + p] = s;
       }
     }
   }
@@ -72,7 +72,7 @@ std::vector<float> Ltx25ConnectorSplitRope(std::uint32_t seq_len, std::uint32_t 
   // WHCN [1, seq_len, dim, 1]: index = t + seq_len * c
   std::vector<float> out(static_cast<std::size_t>(seq_len) * dim, 0.0f);
   for (std::uint32_t t = 0; t < seq_len; ++t) {
-    const float g = (static_cast<float>(t) / static_cast<float>(base_seq_len)) * 2.0f - 1.0f;
+    const float g = ((static_cast<float>(t) / static_cast<float>(base_seq_len)) * 2.0f) - 1.0f;
     for (std::uint32_t h = 0; h < heads; ++h) {
       for (std::uint32_t i = 0; i < r; ++i) {
         const std::uint32_t j = (h * r) + i;
