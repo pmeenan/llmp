@@ -278,6 +278,32 @@ std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node) 
   return {};
 }
 
+std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
+  if (auto checked = CheckMulMatInto(node, node, /*cublas=*/true); !checked) {
+    return checked;
+  }
+  if (Tf32Product(node)) {
+    return Rejected("llmp.mul_mat.bf16_vec does not accept TF32 accumulation");
+  }
+  const ggml_tensor* weights = node->src[0];
+  const ggml_tensor* input = node->src[1];
+  if (weights->type != GGML_TYPE_BF16 || input->type != GGML_TYPE_F32 ||
+      node->type != GGML_TYPE_F32) {
+    return Rejected("llmp.mul_mat.bf16_vec takes BF16 weights and F32 activations/output");
+  }
+  if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || weights->ne[0] % 8 != 0 ||
+      weights->ne[2] != 1 || weights->ne[3] != 1 || input->ne[2] != 1 || input->ne[3] != 1 ||
+      !ggml_is_contiguous(weights) || !ggml_is_contiguous(input) || !ggml_is_contiguous(node)) {
+    return Rejected(
+        "llmp.mul_mat.bf16_vec requires 2D contiguous tensors with K%8==0 and 1..8 rows");
+  }
+  if ((reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0) {
+    return Rejected("llmp.mul_mat.bf16_vec requires 16-byte aligned weights and input");
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckMulMatCublasOperands(const ggml_tensor* node) {
   return CheckMulMatInto(node, node, /*cublas=*/true);
 }

@@ -2985,6 +2985,100 @@ std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
   });
 }
 
+__global__ void __launch_bounds__(128)
+    GemmaNormRopeScaleKernel(const char* x_bytes, const float* __restrict__ weight, float eps,
+                             const std::int32_t* __restrict__ pos_data, char* dst_bytes,
+                             std::int64_t ne0, std::int64_t ne1, std::int64_t ne2,
+                             std::size_t x_nb1, std::size_t x_nb2, std::size_t x_nb3,
+                             std::size_t dst_nb1, std::size_t dst_nb2, std::size_t dst_nb3,
+                             float freq_base, float freq_scale, float attn_factor, float q_scale,
+                             bool neox) {
+  __shared__ float s_row[512];
+  __shared__ float warp_sum[4];
+  const std::int64_t flat = static_cast<std::int64_t>(blockIdx.x);
+  const std::int64_t i1 = flat % ne1;
+  const std::int64_t rem = flat / ne1;
+  const std::int64_t i2 = rem % ne2;
+  const std::int64_t i3 = rem / ne2;
+  const auto* x4 = reinterpret_cast<const float4*>(x_bytes + static_cast<std::size_t>(i1) * x_nb1 +
+                                                   static_cast<std::size_t>(i2) * x_nb2 +
+                                                   static_cast<std::size_t>(i3) * x_nb3);
+  const auto* w4 = reinterpret_cast<const float4*>(weight);
+  auto* s4 = reinterpret_cast<float4*>(s_row);
+  auto* dst_row = reinterpret_cast<float*>(dst_bytes + static_cast<std::size_t>(i1) * dst_nb1 +
+                                           static_cast<std::size_t>(i2) * dst_nb2 +
+                                           static_cast<std::size_t>(i3) * dst_nb3);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int n4 = static_cast<int>(ne0 >> 2);
+
+  float sum = 0.0f;
+  for (int i = tid; i < n4; i += 128) {
+    const float4 v = x4[i];
+    sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  }
+  sum = WarpSum(sum);
+  if (lane == 0) warp_sum[warp] = sum;
+  __syncthreads();
+  const float total = warp_sum[0] + warp_sum[1] + warp_sum[2] + warp_sum[3];
+  const float norm_scale = rsqrtf((total / static_cast<float>(ne0)) + eps);
+  for (int i = tid; i < n4; i += 128) {
+    const float4 xv = x4[i];
+    const float4 wv = w4[i];
+    s4[i] = make_float4(norm_scale * xv.x * wv.x, norm_scale * xv.y * wv.y,
+                        norm_scale * xv.z * wv.z, norm_scale * xv.w * wv.w);
+  }
+  __syncthreads();
+
+  const int pairs = static_cast<int>(ne0 >> 1);
+  const float pos = static_cast<float>(pos_data[i2]);
+  const float inv_ne0 = -2.0f / static_cast<float>(ne0);
+  const float log_base = logf(freq_base);
+  for (int pr = tid; pr < pairs; pr += 128) {
+    const int idx0 = neox ? pr : (2 * pr);
+    const int idx1 = neox ? (pr + pairs) : (idx0 + 1);
+    const float freq = expf(static_cast<float>(pr) * inv_ne0 * log_base) * freq_scale;
+    const float theta = pos * freq;
+    float s_val = 0.0f;
+    float c_val = 1.0f;
+    sincosf(theta, &s_val, &c_val);
+    c_val *= attn_factor;
+    s_val *= attn_factor;
+    const float x0 = s_row[idx0];
+    const float x1 = s_row[idx1];
+    dst_row[idx0] = (x0 * c_val - x1 * s_val) * q_scale;
+    dst_row[idx1] = (x0 * s_val + x1 * c_val) * q_scale;
+  }
+}
+
+std::expected<void, KernelFailure> RunGemmaNormRopeScale(LaunchContext& launch, ggml_tensor* norm,
+                                                         ggml_tensor* mul, ggml_tensor* rope,
+                                                         ggml_tensor* scale) {
+  if (auto checked = CheckGemmaNormRopeScale(norm, mul, rope, scale); !checked) return checked;
+  return launch.Run(base::Bytes(0), [norm, mul, rope, scale](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* x = norm->src[0];
+    const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const auto* pos = static_cast<const std::int32_t*>(rope->src[1]->data);
+    const float eps = NormEps(norm);
+    float freq_base = 0.0f;
+    float freq_scale = 0.0f;
+    float attn_factor = 0.0f;
+    float q_scale = 1.0f;
+    std::memcpy(&freq_base, rope->op_params + 5, sizeof(float));
+    std::memcpy(&freq_scale, rope->op_params + 6, sizeof(float));
+    std::memcpy(&attn_factor, rope->op_params + 8, sizeof(float));
+    std::memcpy(&q_scale, scale->op_params + 0, sizeof(float));
+    const bool neox = (rope->op_params[2] & GGML_ROPE_TYPE_NEOX) != 0;
+    const auto blocks = static_cast<unsigned>(x->ne[1] * x->ne[2] * x->ne[3]);
+    GemmaNormRopeScaleKernel<<<blocks, 128, 0, ctx.stream()>>>(
+        static_cast<const char*>(x->data), static_cast<const float*>(w->data), eps, pos,
+        static_cast<char*>(scale->data), x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3],
+        scale->nb[1], scale->nb[2], scale->nb[3], freq_base, freq_scale, attn_factor, q_scale,
+        neox);
+  });
+}
+
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
     NormAddNormScaleBf16VecKernel(const float* __restrict__ x1, const float* __restrict__ w1,

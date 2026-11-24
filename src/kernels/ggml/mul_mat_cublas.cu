@@ -236,8 +236,9 @@ bool TryLaunchPinnedLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc,
                         stream) == CUBLAS_STATUS_SUCCESS;
 }
 
-void BuildHeuristic(cublasLtHandle_t lt_h, int m, int n, int k, cudaDataType_t d_type,
-                    std::size_t max_ws, LtCachedPin& entry) {
+void BuildHeuristic(cublasLtHandle_t lt_h, cudaStream_t stream, int m, int n, int k,
+                    cudaDataType_t d_type, const void* a_ptr, const void* b_ptr, void* d_ptr,
+                    std::uintptr_t ws_base, std::size_t max_ws, LtCachedPin& entry) {
   entry.m = m;
   entry.n = n;
   entry.k = k;
@@ -266,26 +267,84 @@ void BuildHeuristic(cublasLtHandle_t lt_h, int m, int n, int k, cudaDataType_t d
   if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
   (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                              &max_ws, sizeof(max_ws));
-  std::array<cublasLtMatmulHeuristicResult_t, 8> results{};
+  std::array<cublasLtMatmulHeuristicResult_t, 16> results{};
   int found = 0;
   s = cublasLtMatmulAlgoGetHeuristic(lt_h, entry.op, entry.a, entry.b, entry.d, entry.d, pref,
                                      static_cast<int>(results.size()), results.data(), &found);
   (void)cublasLtMatmulPreferenceDestroy(pref);
   if (s != CUBLAS_STATUS_SUCCESS || found <= 0) return;
-  // Prefer Blackwell TMA (algo ID 67) over Ampere cutlass_80 fallback when both are valid.
+
+  const auto count = std::min(static_cast<std::size_t>(found), results.size());
   std::size_t pick = results.size();
-  const auto count = static_cast<std::size_t>(found);
-  for (std::size_t i = 0; i < count && i < results.size(); ++i) {
-    if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) continue;
-    int algo_id = 0;
-    std::size_t sz = 0;
-    if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
-                                             sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
-        algo_id == 67) {
-      pick = i;
-      break;
+
+  // When not inside CUDA graph capture, benchmark the returned Blackwell TMA
+  // (algo ID 67) heuristics once per unique (m, n, k, d_type, max_ws) shape and
+  // cache the fastest valid algorithm. Restricting to algo ID 67 avoids
+  // selecting Ampere cutlass_80 fallbacks that look artificially fast on warm L2.
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusActive;
+  if (a_ptr != nullptr && b_ptr != nullptr && d_ptr != nullptr &&
+      cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+      capture == cudaStreamCaptureStatusNone) {
+    cudaEvent_t e0 = nullptr;
+    cudaEvent_t e1 = nullptr;
+    if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+      const float alpha = 1.0f;
+      const float beta = 0.0f;
+      float best_ms = 1e30f;
+      for (std::size_t i = 0; i < count; ++i) {
+        if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) {
+          continue;
+        }
+        int algo_id = 0;
+        std::size_t sz = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID,
+                                                 &algo_id, sizeof(algo_id),
+                                                 &sz) != CUBLAS_STATUS_SUCCESS ||
+            algo_id != 67) {
+          continue;
+        }
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        void* ws_ptr = results[i].workspaceSize > 0 ? reinterpret_cast<void*>(ws_base) : nullptr;
+        if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
+                           entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
+                           results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+          continue;
+        }
+        if (cudaEventRecord(e0, stream) != cudaSuccess) continue;
+        if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
+                           entry.d, d_ptr, entry.d, &results[i].algo, ws_ptr,
+                           results[i].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+          continue;
+        }
+        if (cudaEventRecord(e1, stream) != cudaSuccess || cudaEventSynchronize(e1) != cudaSuccess) {
+          continue;
+        }
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0.0f && ms < best_ms) {
+          best_ms = ms;
+          pick = i;
+        }
+      }
     }
-    if (pick == results.size()) pick = i;
+    if (e1 != nullptr) (void)cudaEventDestroy(e1);
+    if (e0 != nullptr) (void)cudaEventDestroy(e0);
+  }
+
+  // Fallback when timing was skipped (e.g., stream capture): prefer Blackwell
+  // TMA (algo ID 67) over Ampere cutlass_80 fallback when both are valid.
+  if (pick == results.size()) {
+    for (std::size_t i = 0; i < count; ++i) {
+      if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) continue;
+      int algo_id = 0;
+      std::size_t sz = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
+                                               sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
+          algo_id == 67) {
+        pick = i;
+        break;
+      }
+      if (pick == results.size()) pick = i;
+    }
   }
   if (pick == results.size()) return;
   entry.algo = results[pick].algo;
@@ -316,7 +375,8 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int 
   if (entry == nullptr) {
     if (cache.size() >= 256) cache.clear();
     auto created = std::make_unique<LtCachedPin>();
-    BuildHeuristic(lt_h, m, n, k, d_type, ws_bytes, *created);
+    BuildHeuristic(lt_h, stream, m, n, k, d_type, a_ptr, b_ptr, d_ptr, ws_bytes ? ws_base : 0,
+                   ws_bytes, *created);
     cache.push_back(std::move(created));
     entry = cache.back().get();
   }

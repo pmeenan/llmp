@@ -188,6 +188,14 @@ LLMP_GGML_RECIPE(kNormAddNormF32Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                  0, ([](ConstNodes n) { return CheckNormAddNormF32(n); }),
                  ([](LaunchContext& launch, Nodes n) { return RunNormAddNormF32(launch, n); }))
 
+LLMP_GGML_RECIPE(kGemmaNormRopeScaleName, llmp::ir::Primitive(llmp::ir::Op::kScale),
+                 "GemmaNormRopeScaleKernel: ggml.rms_norm_mul_rope.fused + ggml.scale in one "
+                 "128-thread pass; paired by lowering",
+                 4, ([](ConstNodes n) { return CheckGemmaNormRopeScale(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGemmaNormRopeScale(launch, n[0], n[1], n[2], n[3]);
+                 }))
+
 LLMP_GGML_RECIPE(kNormAddNormScaleBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "NormAddNormScaleBf16Kernel: ggml.rms_norm_mul_add.fused + ggml.rms_norm + "
                  "ggml.scale + ggml.mul + llmp.bf16 in one launch; paired by lowering",
@@ -1185,6 +1193,12 @@ LLMP_GGML_RECIPE("llmp.mul_mat.mmvf_rows", llmp::ir::Primitive(llmp::ir::Op::kMa
                  "false> whatever upstream would route; upstream launch configuration",
                  1, ([](ConstNodes n) { return CheckMulMatVecFRows(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatVecFRows(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat.bf16_vec", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "Bf16Vec128{One,Two}RowKernel: 128-bit uint4 BF16 weight + float4 F32 activation "
+                 "vector product (64-bit offsets, exact F32 accumulation) for 1..8 rows",
+                 1, ([](ConstNodes n) { return CheckMulMatBf16Vec(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return MulMatBf16Vec(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.argmax", llmp::ir::Primitive(llmp::ir::Op::kTopK),
                  "ArgmaxKernel<probability>: a block a row, the highest value, the lowest index "

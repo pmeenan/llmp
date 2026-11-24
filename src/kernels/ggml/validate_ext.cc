@@ -16,6 +16,7 @@
 
 #include "ggml.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_util.h"
 
@@ -2347,6 +2348,62 @@ std::expected<void, KernelFailure> CheckNormAddNormF32(std::span<const ggml_tens
       detail::Overlap(mul2, w1) || detail::Overlap(mul2, w2) ||
       (sc != nullptr && detail::Overlap(mul2, sc)))
     return Rejected("llmp.norm_add_norm_f32 outputs overlap an operand");
+  return {};
+}
+
+bool GemmaNormRopeScalePairs(const ggml_tensor* norm, const ggml_tensor* mul,
+                             const ggml_tensor* rope, const ggml_tensor* scale) {
+  if (norm == nullptr || mul == nullptr || rope == nullptr || scale == nullptr ||
+      norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE ||
+      scale->op != GGML_OP_SCALE || (mul->src[0] != norm && mul->src[1] != norm) ||
+      rope->src[0] != mul || scale->src[0] != rope || rope->src[2] != nullptr)
+    return false;
+  const int mode = rope->op_params[2];
+  if ((mode & ~GGML_ROPE_TYPE_NEOX) != 0) return false;
+  float ext_factor = 0.0f;
+  std::memcpy(&ext_factor, rope->op_params + 7, sizeof(float));
+  float s = 0.0f;
+  float b = 0.0f;
+  std::memcpy(&s, scale->op_params + 0, sizeof(float));
+  std::memcpy(&b, scale->op_params + 1, sizeof(float));
+  if (ext_factor != 0.0f || !std::isfinite(s) || b != 0.0f) return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (x == nullptr || w == nullptr || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+      scale->type != GGML_TYPE_F32 || !ggml_are_same_shape(scale, rope) ||
+      !ggml_are_same_shape(rope, x) || x->ne[0] < 4 || x->ne[0] > 512 || (x->ne[0] % 4) != 0 ||
+      rope->op_params[1] != x->ne[0] || rope->op_params[11] != 0 || rope->op_params[12] != 0 ||
+      !ggml_is_contiguous(scale) || w->ne[0] != x->ne[0] || ggml_nelements(w) != w->ne[0] ||
+      w->nb[0] != sizeof(float) || x->nb[0] != sizeof(float))
+    return false;
+  if (x->data != nullptr && w->data != nullptr && scale->data != nullptr) {
+    if (!detail::AlignedEverywhere(x, 16) || !detail::AlignedEverywhere(w, 16) ||
+        !detail::AlignedEverywhere(scale, 16))
+      return false;
+    if (!detail::Disjoint(scale, x, /*in_place=*/true) || detail::Overlap(scale, w) ||
+        (rope->src[1] != nullptr && rope->src[1]->data != nullptr &&
+         detail::Overlap(scale, rope->src[1])))
+      return false;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckGemmaNormRopeScale(const ggml_tensor* norm,
+                                                           const ggml_tensor* mul,
+                                                           const ggml_tensor* rope,
+                                                           const ggml_tensor* scale) {
+  if (auto checked = CheckGemmaNormRope(norm, mul, rope); !checked) return checked;
+  if (auto checked = CheckScale(scale); !checked) return checked;
+  if (!GemmaNormRopeScalePairs(norm, mul, rope, scale))
+    return Rejected("llmp.rms_norm_mul_rope_scale requires packed F32 norm/rope into scalar scale");
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (!detail::AlignedEverywhere(x, 16) || !detail::AlignedEverywhere(w, 16) ||
+      !detail::AlignedEverywhere(scale, 16))
+    return Rejected("llmp.rms_norm_mul_rope_scale requires 16-byte aligned operands");
+  if (!detail::Disjoint(scale, x, /*in_place=*/true) || detail::Overlap(scale, w) ||
+      detail::Overlap(scale, rope->src[1]))
+    return Rejected("llmp.rms_norm_mul_rope_scale output overlaps an operand");
   return {};
 }
 

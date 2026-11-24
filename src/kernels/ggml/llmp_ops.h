@@ -927,6 +927,19 @@ std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
                                                      std::span<ggml_tensor* const> nodes);
 inline constexpr std::string_view kNormAddNormF32Name = "llmp.norm_add_norm_f32";
 
+// Track2-BF16: fuse QK-norm + RoPE (ggml.rms_norm_mul_rope.fused) with the
+// trailing scalar query scale (ggml.scale, bias 0) into one 128-thread pass.
+bool GemmaNormRopeScalePairs(const ggml_tensor* norm, const ggml_tensor* mul,
+                             const ggml_tensor* rope, const ggml_tensor* scale);
+std::expected<void, KernelFailure> CheckGemmaNormRopeScale(const ggml_tensor* norm,
+                                                           const ggml_tensor* mul,
+                                                           const ggml_tensor* rope,
+                                                           const ggml_tensor* scale);
+std::expected<void, KernelFailure> RunGemmaNormRopeScale(LaunchContext& launch, ggml_tensor* norm,
+                                                         ggml_tensor* mul, ggml_tensor* rope,
+                                                         ggml_tensor* scale);
+inline constexpr std::string_view kGemmaNormRopeScaleName = "llmp.rms_norm_mul_rope_scale";
+
 // G4-NV-26B-PF2: fuse post-norm residual add (ggml.rms_norm_mul_add.fused) with
 // the following router norm+scale+mul+bf16 (ggml.rms_norm + ggml.scale + ggml.mul +
 // llmp.bf16) so the residual sum is normed in registers without re-reading it.

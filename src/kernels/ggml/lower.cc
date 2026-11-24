@@ -4737,6 +4737,16 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kNormAddNormScaleBf16Name, std::move(want), origins); !e) return e;
       continue;
     }
+    if (impl.name == kGemmaNormRopeName && want.size() == 3 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] && same_context(i, i + 1) &&
+        registry_.at(plan_.steps[i + 1].implementation).name == "ggml.scale" &&
+        wanted[i + 1].size() == 1 && only_read_by(want[2], wanted[i + 1][0]) &&
+        GemmaNormRopeScalePairs(want[0], want[1], want[2], wanted[i + 1][0])) {
+      const std::array origins{i, i + 1};
+      want.push_back(wanted[i + 1][0]);
+      if (auto e = emit(kGemmaNormRopeScaleName, std::move(want), origins); !e) return e;
+      continue;
+    }
     if (impl.name == kGemmaNormAddName && want.size() == 3 && i + 2 < plan_.steps.size() &&
         !consumed[i + 1] && !consumed[i + 2] &&
         registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused &&
@@ -5075,6 +5085,17 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         if (impl.name == kMulMatGeGluFused &&
             (!device_.geglu_fusible || !device_.geglu_fusible(product_node)))
           return Refused("selected GeGLU fusion left the device numerical domain");
+      }
+      if (impl.name == kMulMatBf16Vec) {
+        if (s.nodes.size() != 1 || want.size() != 1)
+          return Refused("a selected BF16 vector product has several nodes");
+        const auto& n = p_.node(s.nodes.front());
+        const auto params = n.Params<ir::ProductParams>();
+        auto* node = want[0];
+        if (n.key != ir::Primitive(Op::kMatMul) || params.accumulate != ir::Accumulate::kDefault ||
+            params.hint != ir::ProductHint::kNone || params.reserved[0] || params.reserved[1] ||
+            !CheckMulMatBf16Vec(node))
+          return Refused("a selected BF16 128-bit vector product left its physical domain");
       }
       if (impl.name == kMulMatVecFRows) {
         if (s.nodes.size() != 1 || want.size() != 1)
@@ -7725,6 +7746,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
         valid = CheckNormAddNormF32(cnodes);
       }
+    } else if (step.implementation == kGemmaNormRopeScaleName) {
+      if (step.nodes.size() != 4) return Refused("a norm/RoPE/scale step without its four nodes");
+      if (!measuring)
+        valid = CheckGemmaNormRopeScale(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
     } else if (step.implementation == kNormAddNormScaleBf16Name) {
       if (step.nodes.size() != 7)
         return Refused("a post-norm-add/scaled-norm-BF16 step without its seven nodes");

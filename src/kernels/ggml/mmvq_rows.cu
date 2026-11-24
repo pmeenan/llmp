@@ -911,4 +911,210 @@ std::expected<void, KernelFailure> MulMatVecFRows(LaunchContext& launch, ggml_te
   });
 }
 
+namespace {
+
+template <int kRows, int kBlockSize>
+__global__ void Bf16Vec128OneRowKernel(const nv_bfloat16* __restrict__ weights,
+                                       const float* __restrict__ input, float* __restrict__ dst,
+                                       int k, int n) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ncols8 = k >> 3;
+  const int stride_y4 = k >> 2;
+  const auto* x8 = reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row) * k);
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum[kRows];
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) sum[j] = 0.0F;
+  for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
+    const uint4 ux = x8[col8];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&ux.w));
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const float4 ya = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2];
+      const float4 yb = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1];
+      sum[j] = fmaf(f0.x, ya.x, sum[j]);
+      sum[j] = fmaf(f0.y, ya.y, sum[j]);
+      sum[j] = fmaf(f1.x, ya.z, sum[j]);
+      sum[j] = fmaf(f1.y, ya.w, sum[j]);
+      sum[j] = fmaf(f2.x, yb.x, sum[j]);
+      sum[j] = fmaf(f2.y, yb.y, sum[j]);
+      sum[j] = fmaf(f3.x, yb.z, sum[j]);
+      sum[j] = fmaf(f3.y, yb.w, sum[j]);
+    }
+  }
+  __shared__ float smem[kRows][kBlockSize / 32];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    float v = sum[j];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffU, v, off);
+    if (lane == 0) smem[j][warp] = v;
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      float v = (lane < kBlockSize / 32) ? smem[j][lane] : 0.0F;
+#pragma unroll
+      for (int off = kBlockSize / 64; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffU, v, off);
+      }
+      if (lane == 0) dst[static_cast<std::int64_t>(j) * n + row] = v;
+    }
+  }
+}
+
+template <int kRows, int kBlockSize>
+__global__ void Bf16Vec128TwoRowKernel(const nv_bfloat16* __restrict__ weights,
+                                       const float* __restrict__ input, float* __restrict__ dst,
+                                       int k, int n) {
+  const int row0 = static_cast<int>(blockIdx.x) * 2;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ncols8 = k >> 3;
+  const int stride_y4 = k >> 2;
+  const auto* x8_0 = reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row0) * k);
+  const auto* x8_1 =
+      reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row0 + 1) * k);
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum0[kRows];
+  float sum1[kRows];
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    sum0[j] = 0.0F;
+    sum1[j] = 0.0F;
+  }
+  for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
+    const uint4 u0 = x8_0[col8];
+    const uint4 u1 = x8_1[col8];
+    const float2 a0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.x));
+    const float2 a1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.y));
+    const float2 a2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.z));
+    const float2 a3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u0.w));
+    const float2 b0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.x));
+    const float2 b1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.y));
+    const float2 b2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.z));
+    const float2 b3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u1.w));
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const float4 ya = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2];
+      const float4 yb = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1];
+      sum0[j] = fmaf(a0.x, ya.x, sum0[j]);
+      sum1[j] = fmaf(b0.x, ya.x, sum1[j]);
+      sum0[j] = fmaf(a0.y, ya.y, sum0[j]);
+      sum1[j] = fmaf(b0.y, ya.y, sum1[j]);
+      sum0[j] = fmaf(a1.x, ya.z, sum0[j]);
+      sum1[j] = fmaf(b1.x, ya.z, sum1[j]);
+      sum0[j] = fmaf(a1.y, ya.w, sum0[j]);
+      sum1[j] = fmaf(b1.y, ya.w, sum1[j]);
+      sum0[j] = fmaf(a2.x, yb.x, sum0[j]);
+      sum1[j] = fmaf(b2.x, yb.x, sum1[j]);
+      sum0[j] = fmaf(a2.y, yb.y, sum0[j]);
+      sum1[j] = fmaf(b2.y, yb.y, sum1[j]);
+      sum0[j] = fmaf(a3.x, yb.z, sum0[j]);
+      sum1[j] = fmaf(b3.x, yb.z, sum1[j]);
+      sum0[j] = fmaf(a3.y, yb.w, sum0[j]);
+      sum1[j] = fmaf(b3.y, yb.w, sum1[j]);
+    }
+  }
+  __shared__ float smem0[kRows][kBlockSize / 32];
+  __shared__ float smem1[kRows][kBlockSize / 32];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    float v0 = sum0[j];
+    float v1 = sum1[j];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      v0 += __shfl_xor_sync(0xffffffffU, v0, off);
+      v1 += __shfl_xor_sync(0xffffffffU, v1, off);
+    }
+    if (lane == 0) {
+      smem0[j][warp] = v0;
+      smem1[j][warp] = v1;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      float v0 = (lane < kBlockSize / 32) ? smem0[j][lane] : 0.0F;
+      float v1 = (lane < kBlockSize / 32) ? smem1[j][lane] : 0.0F;
+#pragma unroll
+      for (int off = kBlockSize / 64; off > 0; off >>= 1) {
+        v0 += __shfl_xor_sync(0xffffffffU, v0, off);
+        v1 += __shfl_xor_sync(0xffffffffU, v1, off);
+      }
+      if (lane == 0) {
+        dst[static_cast<std::int64_t>(j) * n + row0] = v0;
+        dst[static_cast<std::int64_t>(j) * n + row0 + 1] = v1;
+      }
+    }
+  }
+}
+
+template <int kRows>
+void LaunchBf16Vec128(const nv_bfloat16* weights, const float* input, float* dst, int k, int n,
+                      cudaStream_t stream) {
+  constexpr int kBlockSize = 256;
+  // Two rows/block halves activation L2 traffic on moderate-N / wide-K shapes
+  // while one row/block preserves full occupancy on large-N projections.
+  if ((n & 1) == 0 && k > 4096 && n <= 16384) {
+    Bf16Vec128TwoRowKernel<kRows, kBlockSize>
+        <<<static_cast<unsigned int>(n / 2), kBlockSize, 0, stream>>>(weights, input, dst, k, n);
+  } else {
+    Bf16Vec128OneRowKernel<kRows, kBlockSize>
+        <<<static_cast<unsigned int>(n), kBlockSize, 0, stream>>>(weights, input, dst, k, n);
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckMulMatBf16Vec(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const auto* weights = static_cast<const nv_bfloat16*>(node->src[0]->data);
+    const auto* input = static_cast<const float*>(node->src[1]->data);
+    auto* dst = static_cast<float*>(node->data);
+    const int k = static_cast<int>(node->src[0]->ne[0]);
+    const int n = static_cast<int>(node->src[0]->ne[1]);
+    const int rows = static_cast<int>(node->src[1]->ne[1]);
+    cudaStream_t stream = context.stream();
+    switch (rows) {
+      case 1:
+        LaunchBf16Vec128<1>(weights, input, dst, k, n, stream);
+        break;
+      case 2:
+        LaunchBf16Vec128<2>(weights, input, dst, k, n, stream);
+        break;
+      case 3:
+        LaunchBf16Vec128<3>(weights, input, dst, k, n, stream);
+        break;
+      case 4:
+        LaunchBf16Vec128<4>(weights, input, dst, k, n, stream);
+        break;
+      case 5:
+        LaunchBf16Vec128<5>(weights, input, dst, k, n, stream);
+        break;
+      case 6:
+        LaunchBf16Vec128<6>(weights, input, dst, k, n, stream);
+        break;
+      case 7:
+        LaunchBf16Vec128<7>(weights, input, dst, k, n, stream);
+        break;
+      case 8:
+        LaunchBf16Vec128<8>(weights, input, dst, k, n, stream);
+        break;
+      default:
+        break;
+    }
+  });
+}
+
 }  // namespace llmp::kernels::ggml

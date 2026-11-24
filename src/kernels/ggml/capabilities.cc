@@ -955,12 +955,41 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
            t.output_encoding == Encoding::kF32;
   });
   const bool shape_ok = q.k >= 256 && (q.k % 256) == 0 && q.n > 0;
-  // On GB10 (sm_121), 2-row BF16 MMVF beats upstream MMF (INK-10: C2 +1.74 tok/s
-  // with zero C4 regression).
-  const bool gb10_m2 = q.arch == 121 && q.rows == 2;
-  if (!pinned && !(shape_ok && (OptionEnabled(q, "bf16_vec_rows") || gb10_m2))) return false;
+  // On GB10 (sm_121), vectorized BF16 GEMV (llmp.mul_mat.mmvf_rows) beats
+  // upstream MMF at 2..4 rows (INK-10 for M=2; Track2-BF16 for M=2..4).
+  const bool gb10_small = q.arch == 121 && q.rows >= 2 && q.rows <= 4;
+  if (!pinned && !(shape_ok && (OptionEnabled(q, "bf16_vec_rows") || gb10_small))) return false;
   return packed(0, Encoding::kBF16, q.k, q.n, 2) && packed(1, Encoding::kF32, q.k, q.rows, 4) &&
          packed(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4);
+}
+
+bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  if (!Built(q) || !p || q.row_invariant || q.arch != 121 || q.rows < 2 || q.rows > 4 ||
+      q.k < 256 || (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
+      !std::ranges::all_of(q.params.subspan(sizeof(*p)),
+                           [](std::byte value) { return value == std::byte{0}; }) ||
+      p->accumulate != ir::Accumulate::kDefault || p->hint != ir::ProductHint::kNone ||
+      p->reserved[0] || p->reserved[1])
+    return false;
+  const auto packed64 = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
+                            std::uint64_t rows, std::uint64_t element, std::uint64_t align) {
+    const auto* op = Operand(q, index);
+    if (!op || op->encoding != encoding || op->layout != Layout::kDense || !op->memory ||
+        op->ne != std::array<std::uint64_t, 4>{columns, rows, 1, 1})
+      return false;
+    std::uint64_t pitch = 0;
+    std::uint64_t bytes = 0;
+    if (__builtin_mul_overflow(columns, element, &pitch) ||
+        __builtin_mul_overflow(pitch, rows, &bytes))
+      return false;
+    const auto& m = *op->memory;
+    return m.nb == std::array<std::uint64_t, 4>{element, pitch, bytes, bytes} &&
+           m.root_alignment >= align && m.root_alignment % align == 0 && m.view_offset % align == 0;
+  };
+  return packed64(0, Encoding::kBF16, q.k, q.n, 2, 16) &&
+         packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
+         packed64(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4, 4);
 }
 
 bool AcceptsFloatProductFusion(const ex::CapabilityQuery& q) {
@@ -1078,10 +1107,10 @@ bool AcceptsMulMatIdVecQGlu(const ex::CapabilityQuery& q) {
   const auto* x = Operand(q, 2);
   const auto* ids = Operand(q, 3);
   const auto* out = Operand(q, ex::kOutputOperand);
-  if (!gate || !up || !x || !ids || gate->encoding != up->encoding ||
-      gate->layout != up->layout || gate->ne != up->ne || gate->ne[3] != 1 ||
-      x->ne[0] != gate->ne[0] || x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1 ||
-      ids->ne[0] < 1 || ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1) {
+  if (!gate || !up || !x || !ids || gate->encoding != up->encoding || gate->layout != up->layout ||
+      gate->ne != up->ne || gate->ne[3] != 1 || x->ne[0] != gate->ne[0] || x->ne[1] != q.rows ||
+      x->ne[2] != 1 || x->ne[3] != 1 || ids->ne[0] < 1 || ids->ne[1] != q.rows || ids->ne[2] != 1 ||
+      ids->ne[3] != 1) {
     return false;
   }
   if (q.rows > MmvqMmidMaxBatch(gate->encoding, q.arch)) return false;
@@ -1453,8 +1482,8 @@ bool AcceptsAttentionF32D64(const ex::CapabilityQuery& q) {
     return false;
   return query->ne[0] == 64 && key->ne[0] == 64 && value->ne[0] == 64 &&
          value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] && query->ne[2] > 0 &&
-         key->ne[2] > 0 && query->ne[2] % key->ne[2] == 0 && query->ne[3] == 1 &&
-         key->ne[3] == 1 && value->ne[3] == 1 &&
+         key->ne[2] > 0 && query->ne[2] % key->ne[2] == 0 && query->ne[3] == 1 && key->ne[3] == 1 &&
+         value->ne[3] == 1 &&
          (!mask || (mask->encoding == Encoding::kF32 && mask->layout == Layout::kDense &&
                     mask->ne[0] == key->ne[1] && mask->ne[1] == query->ne[1] && mask->ne[2] == 1 &&
                     mask->ne[3] == 1));
@@ -2012,9 +2041,8 @@ bool AcceptsBlockMix(const ex::CapabilityQuery& q) {
   if (partial != nullptr && (partial->encoding != Encoding::kF32 ||
                              partial->layout != Layout::kDense || partial->ne != Ne{w, rows, 1, 1}))
     return false;
-  if (entries->memory &&
-      (entries->memory->nb[0] != 4 || entries->memory->nb[1] % 4 != 0 ||
-       entries->memory->nb[2] % 4 != 0 || entries->memory->nb[1] < w * 4))
+  if (entries->memory && (entries->memory->nb[0] != 4 || entries->memory->nb[1] % 4 != 0 ||
+                          entries->memory->nb[2] % 4 != 0 || entries->memory->nb[1] < w * 4))
     return false;
   return (!queries->memory || PackedOf(queries, 4)) &&
          (!partial || !partial->memory || PackedOf(partial, 4)) &&
@@ -2035,8 +2063,7 @@ bool AcceptsWriteSlots(const ex::CapabilityQuery& q) {
   for (std::uint8_t k = 0; k < p->count; ++k) {
     const auto* v = Operand(q, static_cast<std::uint8_t>(1 + k));
     if (!v || p->slots.at(k) >= streams || v->encoding != Encoding::kF32 ||
-        v->layout != Layout::kDense || v->ne != Ne{w, rows, 1, 1} ||
-        (v->memory && !PackedOf(v, 4)))
+        v->layout != Layout::kDense || v->ne != Ne{w, rows, 1, 1} || (v->memory && !PackedOf(v, 4)))
       return false;
   }
   return true;
@@ -3982,7 +4009,8 @@ bool AcceptsSsmGateNorm(const ex::CapabilityQuery& q) {
   }
   if (y->memory && !PackedOf(y, 4)) return false;
   if (w->memory && !PackedOf(w, 4)) return false;
-  if (z->memory && (z->memory->nb[0] != 4 || z->memory->nb[1] < dim * 4 || z->memory->nb[1] % 4 != 0)) {
+  if (z->memory &&
+      (z->memory->nb[0] != 4 || z->memory->nb[1] < dim * 4 || z->memory->nb[1] % 4 != 0)) {
     return false;
   }
   return true;
@@ -4013,8 +4041,8 @@ bool AcceptsSsmChunk(const ex::CapabilityQuery& q) {
   const std::uint64_t nt = xbc->ne[1];
   if (nt < 64 || xbc->ne[0] != conv_ch || xbc->ne[2] != 1 || xbc->ne[3] != 1 ||
       hist->ne[0] * hist->ne[1] * hist->ne[2] * hist->ne[3] != 3 * conv_ch ||
-      !ShapedOperand(q, 2, {4, conv_ch, 1, 1}) ||
-      !ShapedOperand(q, 3, {1, p->heads, nt, 1}) || !ShapedOperand(q, 4, {1, p->heads, nt, 1}) ||
+      !ShapedOperand(q, 2, {4, conv_ch, 1, 1}) || !ShapedOperand(q, 3, {1, p->heads, nt, 1}) ||
+      !ShapedOperand(q, 4, {1, p->heads, nt, 1}) ||
       !ShapedOperand(q, 5, {p->state_size, p->head_dim, p->heads, 1}) ||
       !ShapedOperand(q, 6, {p->heads, 1, 1, 1}) ||
       !ShapedOperand(q, kOut, {p->head_dim, p->heads, nt, 1}) ||
@@ -4028,11 +4056,12 @@ bool AcceptsSsmChunk(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  if (xbc->memory &&
-      (xbc->memory->nb[0] != 4 || xbc->memory->nb[1] < conv_ch * 4 || xbc->memory->nb[1] % 4 != 0)) {
+  if (xbc->memory && (xbc->memory->nb[0] != 4 || xbc->memory->nb[1] < conv_ch * 4 ||
+                      xbc->memory->nb[1] % 4 != 0)) {
     return false;
   }
-  for (const std::uint8_t at : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{5}, std::uint8_t{6}}) {
+  for (const std::uint8_t at :
+       {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{5}, std::uint8_t{6}}) {
     const auto* op = Operand(q, at);
     if (op->memory && !PackedOf(op, 4)) return false;
   }
@@ -4072,8 +4101,8 @@ bool AcceptsSsmOwnersConv(const ex::CapabilityQuery& q) {
       return false;
     }
   }
-  if (xbc->memory &&
-      (xbc->memory->nb[0] != 4 || xbc->memory->nb[1] < conv_ch * 4 || xbc->memory->nb[1] % 4 != 0)) {
+  if (xbc->memory && (xbc->memory->nb[0] != 4 || xbc->memory->nb[1] < conv_ch * 4 ||
+                      xbc->memory->nb[1] % 4 != 0)) {
     return false;
   }
   if (cw->memory && !PackedOf(cw, 4)) return false;
@@ -4468,12 +4497,10 @@ bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
   const auto* ids = Operand(q, 2);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || q.arch != kCutlassArch ||
-      (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) !=
-          (ex::kFp8Mma | ex::kBlockScaledMma) ||
+      (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) != (ex::kFp8Mma | ex::kBlockScaledMma) ||
       !p || p->arithmetic != ir::ProductArithmetic::kMxfp8F32 ||
       p->hint != ir::ProductHint::kNone || !q.policy.options ||
-      !std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs) || !w || !x || !ids ||
-      !out)
+      !std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs) || !w || !x || !ids || !out)
     return false;
   if (w->binding.source == ex::OperandSource::kState ||
       (w->binding.source == ex::OperandSource::kWholeWeight && !w->binding.stored.expert_array))
@@ -4495,9 +4522,8 @@ bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
 }
 bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GluParams>(q);
-  if (!Built(q) || !p ||
-      (p->kind != ir::GluKind::kSwiGlu && p->kind != ir::GluKind::kRelu2) || p->swapped ||
-      p->limit != 0.0F)
+  if (!Built(q) || !p || (p->kind != ir::GluKind::kSwiGlu && p->kind != ir::GluKind::kRelu2) ||
+      p->swapped || p->limit != 0.0F)
     return false;
   if (q.operands.size() != 6) return false;
   const auto* gate = Operand(q, 0);
@@ -4633,10 +4659,9 @@ bool AcceptsVecQRouted(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, glu ? 2 : 1);
   const auto* ids = Operand(q, glu ? 3 : 2);
-  if (!VecQ(q) || !VecQGluFormula(q) || !w || !x || !ids || q.rows < 1 ||
-      q.rows > MaxVecQRows(q) || ids->ne[0] < 1 || ids->ne[0] > 128 / q.rows ||
-      ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != q.k ||
-      x->ne[3] != 1)
+  if (!VecQ(q) || !VecQGluFormula(q) || !w || !x || !ids || q.rows < 1 || q.rows > MaxVecQRows(q) ||
+      ids->ne[0] < 1 || ids->ne[0] > 128 / q.rows || ids->ne[1] != q.rows || ids->ne[2] != 1 ||
+      ids->ne[3] != 1 || x->ne[0] != q.k || x->ne[3] != 1)
     return false;
   if (glu) {
     if (x->ne[1] != q.rows || x->ne[2] != 1) return false;
@@ -5040,8 +5065,8 @@ bool AcceptsSnakeAlpha(const ex::CapabilityQuery& q) {
   const auto* o = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !SpatialPackedF32(x) || !SpatialPackedF32(a) || !SpatialPackedF32(o))
     return false;
-  return x->ne == o->ne && a->ne[0] == 1 && a->ne[1] == 1 && a->ne[2] == x->ne[2] && a->ne[3] == 1 &&
-         x->ne[2] * x->ne[3] <= 65535 &&
+  return x->ne == o->ne && a->ne[0] == 1 && a->ne[1] == 1 && a->ne[2] == x->ne[2] &&
+         a->ne[3] == 1 && x->ne[2] * x->ne[3] <= 65535 &&
          x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3] <= static_cast<std::uint64_t>(INT32_MAX);
 }
 bool AcceptsSnakeBeta(const ex::CapabilityQuery& q) {
@@ -5510,9 +5535,8 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
       result.product_arithmetic = &FloatProductArithmetic;
   }
   if (op.op == Op::kMatMulId && accepts == &AcceptsMxfp8Experts) {
-    result.product_arithmetic = +[](const ex::CapabilityQuery&) {
-      return ir::ProductArithmetic::kMxfp8F32;
-    };
+    result.product_arithmetic =
+        +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kMxfp8F32; };
   }
   return result;
 }
@@ -5538,6 +5562,13 @@ constexpr ex::Capability F32MaskedAttention() {
 constexpr ex::Capability Bf16VectorProduct() {
   auto cap = Cap(ir::Primitive(Op::kMatMul), kBf16VectorProduct, &AcceptsBf16VectorProduct, false,
                  {}, 3, {.min_rows = 1, .max_rows = 8, .k_multiple = 2, .n_multiple = 2});
+  cap.needs_tuning = false;
+  return cap;
+}
+
+constexpr ex::Capability Bf16Vec128Product() {
+  auto cap = Cap(ir::Primitive(Op::kMatMul), kBf16VectorProduct, &AcceptsBf16Vec128, false, {}, 4,
+                 {.min_rows = 2, .max_rows = 4, .k_multiple = 8, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }
@@ -5744,6 +5775,8 @@ const std::array kEntries = {
           Cap(P(Op::kMatMul), kQuantProduct, &AcceptsQuantRows, true, kMulMatGroup),
           "; a D-092 exact verify's quantized product of 1..8 columns, each with the "
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
+    Entry{kMulMatBf16Vec, Bf16Vec128Product(),
+          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 2..4 rows"},
     Entry{kMulMatVecFRows, Bf16VectorProduct(),
           "; exact output-typed tuning; packed BF16/F32/F32 product, 1..8 physical columns"},
     Entry{"ggml.mul_mat.mmvf",
