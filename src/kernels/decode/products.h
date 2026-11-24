@@ -87,7 +87,7 @@ struct DevicePart {
 // Matrix `matrix` of a weight of format `format` whose parts are `parts`.
 struct Weight {
   format::TensorFormat format{};
-  std::span<const DevicePart> parts{};
+  std::span<const DevicePart> parts;
   std::uint64_t matrix = 0;
 };
 

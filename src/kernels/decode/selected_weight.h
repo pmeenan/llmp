@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <utility>
 
 #include "kernels/common/selected_operation.h"
 #include "kernels/common/tensor_ref.h"
@@ -114,7 +115,7 @@ inline std::expected<WeightGeometry, Failure> WeightOf(const SelectedOperand& w)
         w.tensor.facts().bytes != physical.facts().bytes)
       return RefuseWeight("regrouped native weight physical storage mismatch");
     for (std::size_t d = 0; d < 4; ++d) {
-      if (w.tensor.facts().ne[d] != static_cast<std::int64_t>(logical.shape.ne[d]))
+      if (std::cmp_not_equal(w.tensor.facts().ne[d], logical.shape.ne[d]))
         return RefuseWeight("regrouped native weight logical dimensions mismatch");
     }
   }
@@ -141,10 +142,10 @@ inline std::expected<WeightGeometry, Failure> WeightOf(const SelectedOperand& w)
       if (!NativeType(facts.type, stored))
         return RefuseWeight("selected decoder native scalar type differs");
       for (std::size_t d = 0; d < 4; ++d)
-        if (facts.ne[d] != static_cast<std::int64_t>(stored.shape.ne[d]))
+        if (std::cmp_not_equal(facts.ne[d], stored.shape.ne[d]))
           return RefuseWeight("selected decoder native weight dimensions differ");
     } else if (facts.type != StorageType::kI8 &&
-               !(e.role == format::PartRole::kTensorScale && facts.type == StorageType::kF32)) {
+               (e.role != format::PartRole::kTensorScale || facts.type != StorageType::kF32)) {
       return RefuseWeight("selected decoder raw weight part has the wrong scalar type");
     }
     g.parts[i] = t;

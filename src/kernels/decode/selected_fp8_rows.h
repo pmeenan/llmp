@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
-#pragma once
+#ifndef LLMP_KERNELS_DECODE_SELECTED_FP8_ROWS_H_
+#define LLMP_KERNELS_DECODE_SELECTED_FP8_ROWS_H_
 #include <expected>
 #include <memory>
 #include <string>
@@ -22,3 +23,4 @@ std::expected<std::shared_ptr<const SelectedSource>, std::string> RmsNormFp8Prep
 // products.h RunRmsNormFp4Prepare).
 std::expected<std::shared_ptr<const SelectedSource>, std::string> RmsNormFp4PrepareSelectedSource();
 }  // namespace llmp::kernels::decode
+#endif  // LLMP_KERNELS_DECODE_SELECTED_FP8_ROWS_H_

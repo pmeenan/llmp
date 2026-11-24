@@ -88,11 +88,11 @@ int FillScaleGrid(const float* scales, std::uint64_t per, std::uint64_t first,
 // (products.cc checks). Gate and up rows at their pitches in floats,
 // 16-byte aligned.
 enum class GluForm : std::uint8_t {
-  kSwiGlu,
-  kGeGluErf,
-  kGeGluTanh,
-  kSwiGluClamp,
-  kSwiGluOai,
+  kSwiGlu = 0,
+  kGeGluErf = 1,
+  kGeGluTanh = 2,
+  kSwiGluClamp = 3,
+  kSwiGluOai = 4,
   kSigmoidMul = 6,  // matches ir::GluKind::kSigmoidMul (5 is kSwiGluSoftcap)
 };
 int GluQuantize(GluForm form, float limit, float alpha, const float* gate,

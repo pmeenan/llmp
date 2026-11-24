@@ -42,10 +42,10 @@ struct Geometry {
   std::array<std::array<std::uint64_t, 4>, format::PartList::kMax> nb{};
   std::size_t count = 0;
   bool native = false;
-  TensorRef ids{};
+  TensorRef ids;
   std::array<std::uint64_t, 4> ids_nb{};
-  TensorRef x{};
-  TensorRef y{};
+  TensorRef x;
+  TensorRef y;
   std::uint64_t used = 0, tokens = 0, lanes = 0, ids_bytes = 0, x_bytes = 0, y_bytes = 0;
   // The bound declaration's `.rows` form (Q35-C9): the vector form at few tokens.
   bool by_rows = false;
@@ -68,7 +68,7 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
     auto& ne = x.desc.format.shape.ne;
     ne[2] = ne[1];
     ne[1] = 1;
-    if (x.desc.format.shape.rank < 3) x.desc.format.shape.rank = 3;
+    x.desc.format.shape.rank = std::max<std::uint8_t>(x.desc.format.shape.rank, 3);
     x.desc.nb[3] = x.desc.nb[1] * ne[2];
     x.desc.nb[2] = x.desc.nb[1];
   }
@@ -168,9 +168,9 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
     const auto t = p.tensor.facts();
     if (g.native) {
       if (!detail::NativeType(t.type, g.format) || !t.current || !t.extent ||
-          t.ne[0] != static_cast<std::int64_t>(g.format.shape.ne[0]) ||
-          t.ne[1] != static_cast<std::int64_t>(g.format.shape.ne[1]) ||
-          t.ne[2] != static_cast<std::int64_t>(g.format.shape.ne[2]) || t.ne[3] != 1 ||
+          !std::cmp_equal(t.ne[0], g.format.shape.ne[0]) ||
+          !std::cmp_equal(t.ne[1], g.format.shape.ne[1]) ||
+          !std::cmp_equal(t.ne[2], g.format.shape.ne[2]) || t.ne[3] != 1 ||
           t.nb[0] != t.element_bytes || t.nb[1] != t.row_bytes)
         return Reject("grouped native weight geometry differs");
       if (t.ne != g.ne[i] || t.nb != g.nb[i])
@@ -179,15 +179,17 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
       continue;
     }
     if (!t.current || !t.extent || t.type != StorageType::kI8 || t.ne[0] <= 0 ||
-        t.ne[1] != static_cast<std::int64_t>(g.format.shape.ne[2]) || t.ne[2] != 1 ||
-        t.ne[3] != 1 || t.nb[0] != 1 || t.nb[1] < static_cast<std::uint64_t>(t.ne[0]))
+        !std::cmp_equal(t.ne[1], g.format.shape.ne[2]) || t.ne[2] != 1 || t.ne[3] != 1 ||
+        t.nb[0] != 1 || std::cmp_less(t.nb[1], t.ne[0]))
       return Reject("grouped part binding changed");
     if (t.ne != g.ne[i] || t.nb != g.nb[i])
       return Reject("grouped source descriptor changed after lowering");
     out[i] = {p.role, AddressOf(t), t.bytes, t.nb[1]};
   }
   if (!g.ids || !g.x || !g.y) return Reject("grouped activation binding is not current and packed");
-  const auto ids = g.ids.facts(), x = g.x.facts(), y = g.y.facts();
+  const auto ids = g.ids.facts();
+  const auto x = g.x.facts();
+  const auto y = g.y.facts();
   for (const auto* t : {&ids, &x, &y})
     if (!t->current || !t->extent || (t != &ids && !t->contiguous) || !AddressOf(*t) ||
         AddressOf(*t) % 4 || t->bytes > UINT64_MAX - AddressOf(*t))
@@ -196,17 +198,15 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
     if (ids.nb[d] != g.ids_nb[d]) return Reject("grouped IDs pitch changed after lowering");
   if (g.ids_bytes > ids.bytes || g.ids_bytes > UINT64_MAX - AddressOf(ids))
     return Reject("grouped IDs source extent changed");
-  if (ids.type != StorageType::kI32 || ids.ne[0] != static_cast<std::int64_t>(g.used) ||
-      ids.ne[1] != static_cast<std::int64_t>(g.tokens) || ids.ne[2] != 1 || ids.ne[3] != 1 ||
+  if (ids.type != StorageType::kI32 || !std::cmp_equal(ids.ne[0], g.used) ||
+      !std::cmp_equal(ids.ne[1], g.tokens) || ids.ne[2] != 1 || ids.ne[3] != 1 ||
       x.type != (g.x_bf16 ? StorageType::kBF16 : StorageType::kF32) ||
       y.type != (g.y_bf16 ? StorageType::kBF16 : StorageType::kF32) ||
-      (g.x_bf16 && (AddressOf(x) % 16) != 0) ||
-      x.ne[0] != static_cast<std::int64_t>(g.format.shape.ne[0]) ||
-      x.ne[1] != static_cast<std::int64_t>(g.flat_x ? g.tokens : g.lanes) ||
-      x.ne[2] != static_cast<std::int64_t>(g.flat_x ? 1 : g.tokens) || x.ne[3] != 1 ||
-      y.ne[0] != static_cast<std::int64_t>(g.format.shape.ne[1]) ||
-      y.ne[1] != static_cast<std::int64_t>(g.used) ||
-      y.ne[2] != static_cast<std::int64_t>(g.tokens) || y.ne[3] != 1 || x.bytes != g.x_bytes ||
+      (g.x_bf16 && (AddressOf(x) % 16) != 0) || !std::cmp_equal(x.ne[0], g.format.shape.ne[0]) ||
+      !std::cmp_equal(x.ne[1], g.flat_x ? g.tokens : g.lanes) ||
+      !std::cmp_equal(x.ne[2], g.flat_x ? 1 : g.tokens) || x.ne[3] != 1 ||
+      !std::cmp_equal(y.ne[0], g.format.shape.ne[1]) || !std::cmp_equal(y.ne[1], g.used) ||
+      !std::cmp_equal(y.ne[2], g.tokens) || y.ne[3] != 1 || x.bytes != g.x_bytes ||
       y.bytes != g.y_bytes)
     return Reject("grouped activation extent changed");
   // No output alias with inputs or any consumed expert interval. Parts may be
@@ -229,7 +229,7 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
     for (std::uint64_t e = 0; e != g.format.shape.ne[2]; ++e) {
       if (e > (UINT64_MAX - out[i].address) / out[i].matrix_pitch)
         return Reject("grouped part pitch overflow");
-      const auto address = out[i].address + e * out[i].matrix_pitch;
+      const auto address = out[i].address + (e * out[i].matrix_pitch);
       if (part->bytes > UINT64_MAX - address ||
           overlaps(AddressOf(y), y.bytes, address, part->bytes))
         return Reject("grouped output overlaps source bytes");
@@ -258,7 +258,7 @@ class BoundCall final : public BoundSelectedCall {
  public:
   BoundCall(Runtime& r, Geometry g, std::shared_ptr<const RoutePlace> place,
             SelectedWorkspace workspace)
-      : runtime_(r), geometry_(std::move(g)), place_(std::move(place)), workspace_(workspace) {}
+      : runtime_(r), geometry_(g), place_(std::move(place)), workspace_(workspace) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_;
     if (runtime_.failed || stream.handle != runtime_.stream().handle || !place_->assigned)
@@ -270,12 +270,16 @@ class BoundCall final : public BoundSelectedCall {
     const auto& b = place_->buffers;
     const auto result = RunGrouped(
         {.format = one,
+         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
          .experts = reinterpret_cast<const Operand*>(b.descriptors),
          .experts_count = g.format.shape.ne[2],
          .first = 0,
          .outputs = g.format.shape.ne[1],
+         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
          .offsets = reinterpret_cast<const std::int32_t*>(b.offsets),
+         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
          .pair_rows = reinterpret_cast<const std::int32_t*>(g.lanes == 1 ? b.tokens : b.slots),
+         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
          .pair_out = reinterpret_cast<const std::int32_t*>(b.slots),
          .pairs = g.tokens * g.used,
          .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
@@ -288,6 +292,7 @@ class BoundCall final : public BoundSelectedCall {
          .y_stride = g.format.shape.ne[1],
          .rows_hint = g.tokens,
          .by_rows = g.by_rows,
+         // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
          .scratch = reinterpret_cast<void*>(workspace_.base),
          .scratch_bytes = workspace_.bytes},
         stream.handle);
@@ -308,7 +313,7 @@ class Call final : public SelectedCall {
  public:
   Call(const SelectedSource* owner, Geometry geometry, base::Sha256Digest identity)
       : SelectedCall(owner),
-        geometry_(std::move(geometry)),
+        geometry_(geometry),
         identity_(identity),
         place_(std::make_shared<RoutePlace>()) {}
   // An act-order weight's gathered pair rows (D-133); nothing otherwise.
@@ -363,8 +368,7 @@ class Call final : public SelectedCall {
     if (auto parts = Parts(geometry_); !parts) return std::unexpected(parts.error());
     Geometry g = geometry_;
     g.by_rows = native->by_rows;
-    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), std::move(g), place_,
-                                       workspace);
+    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), g, place_, workspace);
   }
 
  private:
@@ -390,7 +394,7 @@ class Source final : public SelectedSource {
   std::vector<execution::Implementation> Implementations() const override {
     return implementations_;
   }
-  std::vector<execution::TunedShape> Tuning(std::uint32_t) const override { return {}; }
+  std::vector<execution::TunedShape> Tuning(std::uint32_t /*device*/) const override { return {}; }
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_,
                                [&](const auto& impl) { return impl.name == name; });
@@ -410,8 +414,7 @@ class Source final : public SelectedSource {
     if (!geometry) return std::unexpected(geometry.error());
     if (!CheckGroupedFormat(implementation, geometry->format))
       return Reject("grouped implementation and weight encoding differ");
-    return std::make_unique<Call>(this, std::move(*geometry),
-                                  execution::IdentityOf(implementation));
+    return std::make_unique<Call>(this, *geometry, execution::IdentityOf(implementation));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(
       int device, providers::DeviceExecution& execution, providers::StreamId stream,
@@ -474,7 +477,7 @@ std::expected<ExpertTable, Failure> TableOf(const Geometry& g) {
     const auto first = at(table[0].*member);
     const std::uint64_t step = experts > 1 ? at(table[1].*member) - first : 0;
     for (std::uint64_t e = 0; e != experts; ++e)
-      if (at(table[e].*member) != (first == 0 ? 0 : first + e * step)) return std::nullopt;
+      if (at(table[e].*member) != (first == 0 ? 0 : first + (e * step))) return std::nullopt;
     return step;
   };
   const auto data = pitch(&Operand::data);
@@ -511,11 +514,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
  public:
   ResidentBoundCall(ResidentRuntime& r, Geometry g, ResidentRoute route, void* gather,
                     std::uint64_t gather_bytes)
-      : runtime_(r),
-        geometry_(std::move(g)),
-        route_(route),
-        gather_(gather),
-        gather_bytes_(gather_bytes) {}
+      : runtime_(r), geometry_(g), route_(route), gather_(gather), gather_bytes_(gather_bytes) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_;
     if (runtime_.failed || stream.handle != runtime_.stream().handle)
@@ -523,7 +522,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
     if (auto parts = Parts(g); !parts) return std::unexpected(parts.error());
     const auto fail = [&](std::string detail) -> std::expected<void, Failure> {
       runtime_.failed = true;
-      return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = detail});
+      return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = std::move(detail)});
     };
     if (auto prepared = PrepareResidentRoute(route_, stream.handle); !prepared)
       return fail(prepared.error());
@@ -567,7 +566,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
 class ResidentCall final : public SelectedCall {
  public:
   ResidentCall(const SelectedSource* owner, Geometry geometry, base::Sha256Digest identity)
-      : SelectedCall(owner), geometry_(std::move(geometry)), identity_(identity) {}
+      : SelectedCall(owner), geometry_(geometry), identity_(identity) {}
   std::uint64_t scratch_bytes() const override { return ScratchOf(geometry_).bytes; }
   // The bound call, and one expert table while binding.
   std::uint64_t host_bytes() const override {
@@ -604,9 +603,13 @@ class ResidentCall final : public SelectedCall {
         .tokens = static_cast<std::uint32_t>(g.tokens),
         .per_slot_input = g.lanes != 1,
         .groups = static_cast<std::uint32_t>(scratch.groups),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .descriptors = reinterpret_cast<Operand*>(workspace.base),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .offsets = reinterpret_cast<std::int32_t*>(workspace.base + scratch.offsets),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .pair_rows = reinterpret_cast<std::int32_t*>(workspace.base + scratch.rows),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .pair_out = reinterpret_cast<std::int32_t*>(workspace.base + scratch.out),
         .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
         .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
@@ -617,8 +620,11 @@ class ResidentCall final : public SelectedCall {
     Geometry bound = g;
     bound.by_rows = native->by_rows;
     return std::make_unique<ResidentBoundCall>(
-        static_cast<ResidentRuntime&>(launch), std::move(bound), route,
-        scratch.gather_bytes ? reinterpret_cast<void*>(workspace.base + scratch.gather) : nullptr,
+        static_cast<ResidentRuntime&>(launch), bound, route,
+        scratch.gather_bytes
+            // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+            ? reinterpret_cast<void*>(workspace.base + scratch.gather)
+            : nullptr,
         scratch.gather_bytes);
   }
 
@@ -641,7 +647,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
  public:
   ResidentGluBoundCall(ResidentRuntime& r, GluGeometry g, ResidentRoute route,
                        Operand* up_descriptors)
-      : runtime_(r), geometry_(std::move(g)), route_(route), up_(up_descriptors) {}
+      : runtime_(r), geometry_(g), route_(route), up_(up_descriptors) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_.gate;
     if (runtime_.failed || stream.handle != runtime_.stream().handle)
@@ -650,7 +656,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
     if (auto parts = Parts(geometry_.up); !parts) return std::unexpected(parts.error());
     const auto fail = [&](std::string detail) -> std::expected<void, Failure> {
       runtime_.failed = true;
-      return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = detail});
+      return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = std::move(detail)});
     };
     if (auto prepared = PrepareResidentRoute(route_, stream.handle); !prepared)
       return fail(prepared.error());
@@ -694,7 +700,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
 class ResidentGluCall final : public SelectedCall {
  public:
   ResidentGluCall(const SelectedSource* owner, GluGeometry geometry, base::Sha256Digest identity)
-      : SelectedCall(owner), geometry_(std::move(geometry)), identity_(identity) {}
+      : SelectedCall(owner), geometry_(geometry), identity_(identity) {}
   // ScratchOf's regions, then the up weight's compact descriptors.
   std::uint64_t up_offset() const { return ScratchOf(geometry_.gate).bytes; }
   std::uint64_t scratch_bytes() const override {
@@ -722,6 +728,7 @@ class ResidentGluCall final : public SelectedCall {
     const std::uint64_t experts = g.format.shape.ne[2];
     if (geometry_.up.format.shape.ne[2] != experts)
       return Reject("resident grouped GLU weights differ in experts");
+    // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
     auto* up = reinterpret_cast<Operand*>(workspace.base + up_offset());
     ResidentRoute route{
         .first = t->first,
@@ -737,9 +744,13 @@ class ResidentGluCall final : public SelectedCall {
         .tokens = static_cast<std::uint32_t>(g.tokens),
         .per_slot_input = false,
         .groups = static_cast<std::uint32_t>(scratch.groups),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .descriptors = reinterpret_cast<Operand*>(workspace.base),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .offsets = reinterpret_cast<std::int32_t*>(workspace.base + scratch.offsets),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .pair_rows = reinterpret_cast<std::int32_t*>(workspace.base + scratch.rows),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
         .pair_out = reinterpret_cast<std::int32_t*>(workspace.base + scratch.out),
         .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
         .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
@@ -756,7 +767,7 @@ class ResidentGluCall final : public SelectedCall {
     GluGeometry bound_geometry = geometry_;
     bound_geometry.gate.by_rows = native->by_rows;
     return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch),
-                                                  std::move(bound_geometry), route, up);
+                                                  bound_geometry, route, up);
   }
 
  private:
@@ -780,8 +791,7 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
   if (!up) return std::unexpected(up.error());
   if (!(gate->format == up->format) || DecoderOf(gate->format) == DecoderId::kAffinePermuted)
     return Reject("grouped GLU gate and up differ in format, or are act-order");
-  return GluGeometry{
-      .gate = std::move(*gate), .up = std::move(*up), .glu = static_cast<std::uint8_t>(p.glu.kind)};
+  return GluGeometry{.gate = *gate, .up = *up, .glu = static_cast<std::uint8_t>(p.glu.kind)};
 }
 class ResidentSource final : public SelectedSource {
  public:
@@ -801,7 +811,7 @@ class ResidentSource final : public SelectedSource {
   std::vector<execution::Implementation> Implementations() const override {
     return implementations_;
   }
-  std::vector<execution::TunedShape> Tuning(std::uint32_t) const override { return {}; }
+  std::vector<execution::TunedShape> Tuning(std::uint32_t /*device*/) const override { return {}; }
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_,
                                [&](const auto& impl) { return impl.name == name; });
@@ -823,15 +833,14 @@ class ResidentSource final : public SelectedSource {
       if (!geometry) return std::unexpected(geometry.error());
       if (DecoderOf(geometry->gate.format) != bound->gate)
         return Reject("resident grouped GLU implementation and weight encoding differ");
-      return std::make_unique<ResidentGluCall>(this, std::move(*geometry),
+      return std::make_unique<ResidentGluCall>(this, *geometry,
                                                execution::IdentityOf(implementation));
     }
     auto geometry = Shape(node, inputs, outputs);
     if (!geometry) return std::unexpected(geometry.error());
     if (!CheckGroupedFormat(implementation, geometry->format))
       return Reject("resident grouped implementation and weight encoding differ");
-    return std::make_unique<ResidentCall>(this, std::move(*geometry),
-                                          execution::IdentityOf(implementation));
+    return std::make_unique<ResidentCall>(this, *geometry, execution::IdentityOf(implementation));
   }
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(
       int device, providers::DeviceExecution& execution, providers::StreamId stream,

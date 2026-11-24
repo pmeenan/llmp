@@ -69,11 +69,12 @@ std::expected<void, GroupedBindingError> BindGroupedInto(const format::TensorFor
     for (std::size_t j = 0; j != i; ++j) {
       // Interleaved part views can share a bounding span without sharing any
       // consumed bytes. Each list is sorted and internally disjoint by pitch.
-      std::uint64_t a = 0, b = 0;
+      std::uint64_t a = 0;
+      std::uint64_t b = 0;
       const auto& other = *ordered[j];
       while (a != bound->experts && b != bound->experts) {
-        const auto x = part->address + a * part->matrix_pitch;
-        const auto y = other.address + b * other.matrix_pitch;
+        const auto x = part->address + (a * part->matrix_pitch);
+        const auto y = other.address + (b * other.matrix_pitch);
         if (Overlap(x, extent.bytes, y, (*extents)[j].bytes))
           return std::unexpected(GroupedBindingError::kAlias);
         if (x + extent.bytes <= y)
@@ -88,7 +89,8 @@ std::expected<void, GroupedBindingError> BindGroupedInto(const format::TensorFor
     for (std::size_t i = 0; i != extents->size(); ++i) {
       const auto& part = *ordered[i];
       local[i] = {.role = part.role,
-                  .address = reinterpret_cast<const void*>(part.address + e * part.matrix_pitch),
+                  // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                  .address = reinterpret_cast<const void*>(part.address + (e * part.matrix_pitch)),
                   .bytes = (*extents)[i].bytes};
     }
     return OperandOf({matrix, std::span(local).first(extents->size()), 0});

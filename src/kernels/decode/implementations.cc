@@ -190,18 +190,18 @@ bool ProductRows(const execution::OperandFormat& o) {
 }
 bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
   if (!CompiledFor(q.arch) || q.k >= (1ULL << 30) || q.n >= (1ULL << 31)) return false;
-  for (const auto& o : q.operands) {
+  return std::ranges::all_of(q.operands, [&](const auto& o) {
     if (o.operand < (q.op == ir::Fused(ir::FusedKind::kMatMulGlu) ? 2 : 1) &&
         q.op != ir::Primitive(ir::Op::kMatMulId) &&
         q.op != ir::Fused(ir::FusedKind::kMatMulIdGlu) && !WeightReadable(o))
       return false;
     if (o.encoding == Encoding::kAffine && o.params.bits != 0 &&
-        !((o.params.bits == 4 || o.params.bits == 8) &&
-          (o.params.group == 32 || o.params.group == 64 || o.params.group == 128) &&
-          (o.params.scale == format::AffineScale::kBF16 ||
-           o.params.scale == format::AffineScale::kF16 ||
-           o.params.scale == format::AffineScale::kF32) &&
-          (q.k == 0 || q.k % o.params.group == 0)))
+        ((o.params.bits != 4 && o.params.bits != 8) ||
+         (o.params.group != 32 && o.params.group != 64 && o.params.group != 128) ||
+         (o.params.scale != format::AffineScale::kBF16 &&
+          o.params.scale != format::AffineScale::kF16 &&
+          o.params.scale != format::AffineScale::kF32) ||
+         (q.k != 0 && q.k % o.params.group != 0)))
       return false;
     if (o.encoding == Encoding::kFp8Scaled &&
         (o.params.tensor_scale || (o.params.block_rows == 0) != (o.params.block_cols == 0)))
@@ -217,8 +217,8 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
                                o.layout == Layout::kDense && Packed(o, 2);
       if (!ok_f32 && !ok_bf16_grouped && !ok_bf16_out) return false;
     }
-  }
-  return true;
+    return true;
+  });
 }
 bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out);
 bool AcceptsProduct(const execution::CapabilityQuery& q);
@@ -337,8 +337,8 @@ bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out
     std::memcpy(&p, q.params.data(), sizeof(p));
     if (p.hint != ir::ProductHint::kNone) return false;
     if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
-        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && !q.row_invariant &&
-          q.rows <= kMaxVectorRows && affine_bf16_vector(*w)))
+        (p.arithmetic != ir::ProductArithmetic::kBf16F32 || q.row_invariant ||
+         q.rows > kMaxVectorRows || !affine_bf16_vector(*w)))
       return false;
   }
   return true;
@@ -414,11 +414,11 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
         for (std::size_t i = 0; i < count; ++i) {
           if (operands[i].operand == 1) {
             operands[i].encoding = Encoding::kF32;
-            if (operands[i].memory) {
-              operands[i].memory->nb[0] = 4;
-              operands[i].memory->nb[1] = operands[i].memory->nb[1] * 2;
-              operands[i].memory->nb[2] = operands[i].memory->nb[2] * 2;
-              operands[i].memory->nb[3] = operands[i].memory->nb[3] * 2;
+            if (auto& mem = operands[i].memory) {
+              mem->nb[0] = 4;
+              mem->nb[1] = mem->nb[1] * 2;
+              mem->nb[2] = mem->nb[2] * 2;
+              mem->nb[3] = mem->nb[3] * 2;
             }
           }
         }
@@ -464,12 +464,12 @@ bool AcceptsFp4Gemm(const execution::CapabilityQuery& q) {
   // Past fp4::kOnePassMaxK the quantization is the two-pass kernel the
   // NV4P screen measured slower from kFp4LongKRows: the whole rule there.
   const std::uint64_t k = Fp4QueryK(q);
-  return !(k >= kFp4LongK && q.rows >= kFp4LongKRows &&
-           (q.rows < kFp4LongKUntil || k > fp4::kOnePassMaxK));
+  return k < kFp4LongK || q.rows < kFp4LongKRows ||
+         (q.rows >= kFp4LongKUntil && k <= fp4::kOnePassMaxK);
 }
 bool AcceptsFp4GemmAdd(const execution::CapabilityQuery& q) {
   if (!AcceptsDeclaredGemm<&AcceptsFp4Plain>(q)) return false;
-  return !(Fp4QueryK(q) >= kFp4LongK && q.rows >= kFp4LongKRows);
+  return Fp4QueryK(q) < kFp4LongK || q.rows < kFp4LongKRows;
 }
 bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
   // Measured only over the one-pass quantization; the two-pass GLU form ran
@@ -734,7 +734,7 @@ bool AcceptsI16(const execution::CapabilityQuery& q) {
          y->ne[3] == 1 && q.k == w->ne[0] && q.n == w->ne[1] && q.rows == x->ne[1] &&
          !w->params.tensor_scale;
 }
-ir::ProductArithmetic I16Arithmetic(const execution::CapabilityQuery&) {
+ir::ProductArithmetic I16Arithmetic(const execution::CapabilityQuery& /*q*/) {
   return ir::ProductArithmetic::kBlock32I16F32;
 }
 ir::ProductArithmetic AffineVectorArithmetic(const execution::CapabilityQuery& q) {
@@ -1756,12 +1756,9 @@ std::expected<Bound, std::string> Bind(const Implementation& implementation) {
 
 bool CompiledFor(std::uint32_t arch) {
   static const std::vector<Arch> compiled = CompiledArchitectures();
-  for (const Arch& a : compiled) {
-    if (a.specific ? arch == a.arch : (arch / 10 == a.arch / 10 && arch >= a.arch)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(compiled, [&](const Arch& a) {
+    return a.specific ? arch == a.arch : (arch / 10 == a.arch / 10 && arch >= a.arch);
+  });
 }
 
 }  // namespace llmp::kernels::decode

@@ -24,7 +24,7 @@ struct PitchedExpertPart {
 enum class GroupedBindingError : std::uint8_t { kFormat, kExtent, kParts, kAddress, kAlias };
 struct GroupedBindingSize {
   std::uint64_t experts = 0;
-  base::Bytes descriptors{};
+  base::Bytes descriptors;
 };
 std::expected<GroupedBindingSize, GroupedBindingError> GroupedBindingBound(
     const format::TensorFormat& format);

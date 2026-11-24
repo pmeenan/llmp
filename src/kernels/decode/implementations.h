@@ -66,6 +66,7 @@ struct Bound {
   // An NVFP4 vector or vector_glu's integer form (nvfp4_w4a8.h, XM8c): its
   // input quantized to int8 (the per-alias opt-in, `.w4a8`) or to the
   // declared W4A4 FP4 (`.w4a4`), the dp4a product over the weight's codes.
+  // NOLINTNEXTLINE(readability-redundant-member-init) -- needed for designated initializers
   std::optional<W4A8Input> w4a8{};
   bool operator==(const Bound&) const = default;
 };

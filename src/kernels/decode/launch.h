@@ -11,6 +11,7 @@
 #define LLMP_KERNELS_DECODE_LAUNCH_H_
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -112,7 +113,7 @@ constexpr bool PipeTaken(std::uint8_t form, bool screened_decoder, bool screened
 // past an expert's tiles end at once.
 constexpr std::uint32_t GroupedPipeSplit(std::uint32_t pairs, std::uint32_t experts) {
   if (experts == 0) return 1;
-  const std::uint64_t tiles = (4ULL * pairs + (64ULL * experts) - 1) / (64ULL * experts);
+  const std::uint64_t tiles = ((4ULL * pairs) + (64ULL * experts) - 1) / (64ULL * experts);
   return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(tiles, 1, 32));
 }
 
@@ -324,10 +325,15 @@ Status CheckGemm(const GemmArgs& args, Stream stream);
 // Merged sibling 4-bit affine projections sharing one input x (e.g. Q/K/V or QKV/Z).
 inline constexpr std::uint32_t kMaxMultiProjs = 3;
 struct MultiArgs {
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
   Operand w[kMaxMultiProjs];
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
   std::uint32_t first[kMaxMultiProjs] = {};
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
   std::uint32_t outputs[kMaxMultiProjs] = {};
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
   float* y[kMaxMultiProjs] = {};
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
   std::uint64_t y_stride[kMaxMultiProjs] = {};
   std::uint32_t num_projs = 0;
   std::uint32_t rows = 0;
@@ -352,7 +358,7 @@ using Launcher = Status (*)(const Args& args, Stream stream);
 // A decoder's launchers, one per template (indexed by Template); its
 // kVectorGlu launcher takes it for both weights.
 struct DecoderKernels {
-  Launcher by_template[static_cast<int>(Template::kCount)] = {};
+  std::array<Launcher, static_cast<int>(Template::kCount)> by_template{};
 };
 
 // Each per-encoding unit's decoders (null for another unit's).

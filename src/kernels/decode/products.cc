@@ -122,7 +122,7 @@ const DecoderKernels* KernelsFor(DecoderId id) {
 
 Launcher LauncherFor(DecoderId id, Template t) {
   const DecoderKernels* k = KernelsFor(id);
-  return k != nullptr ? k->by_template[static_cast<int>(t)] : nullptr;
+  return k != nullptr ? k->by_template[static_cast<std::size_t>(t)] : nullptr;
 }
 
 // The input and output rows' checks shared by every product.
@@ -277,12 +277,16 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
   // at their element's size, F32 scales 4 bytes; zero points are bytes.
   const bool affine = f.encoding == Encoding::kAffine;
   const std::uint64_t code_align = affine && f.params.bits == 8 ? 16 : d.align;
-  const std::uint64_t scale_align =
-      f.encoding == Encoding::kFp8Scaled
-          ? alignof(float)
-          : (affine && f.params.scale == format::AffineScale::kF32
-                 ? 4
-                 : (affine ? 2 : (f.layout == Layout::kScaleAtoms ? 16 : 1)));
+  std::uint64_t scale_align = 1;
+  if (f.encoding == Encoding::kFp8Scaled) {
+    scale_align = alignof(float);
+  } else if (affine && f.params.scale == format::AffineScale::kF32) {
+    scale_align = 4;
+  } else if (affine) {
+    scale_align = 2;
+  } else if (f.layout == Layout::kScaleAtoms) {
+    scale_align = 16;
+  }
   const std::uint64_t bias_align = affine && f.params.zero_point ? 1 : scale_align;
   if (!Aligned(op.data, code_align) || op.row_bytes % code_align != 0 ||
       (op.scales != nullptr && !Aligned(op.scales, scale_align)) ||
@@ -305,7 +309,8 @@ namespace {
 // reads with AffineSplit (the same stored bytes). Refused, with nothing
 // queued, without enough 16-byte-aligned scratch apart from x and y.
 bool Apart(const void* a, std::uint64_t a_bytes, const void* b, std::uint64_t b_bytes) {
-  const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
+  const auto x = reinterpret_cast<std::uintptr_t>(a);
+  const auto y = reinterpret_cast<std::uintptr_t>(b);
   return x + a_bytes <= y || y + b_bytes <= x;
 }
 std::expected<void, std::string> CheckScratch(const void* scratch, std::uint64_t have,
@@ -395,7 +400,9 @@ Status RunVector(const Product& p, Stream stream) {
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
-  DecoderId id = *DecoderOf(p.weight.format);
+  const auto decoded = DecoderOf(p.weight.format);
+  if (!decoded) return Refused("vector: unsupported decoder");
+  DecoderId id = *decoded;
   const float* x = p.x;
   std::uint64_t x_stride = p.x_stride;
   if (id == DecoderId::kAffinePermuted) {
@@ -490,7 +497,9 @@ std::uint64_t VectorQ8Scratch(std::uint64_t k, std::uint64_t rows) {
 Status RunVectorQ8(const Product& p, Stream stream) {
   const auto op = OperandOf(p.weight);
   if (!op) return std::unexpected(op.error());
-  const DecoderId id = *DecoderOf(p.weight.format);
+  const auto decoded = DecoderOf(p.weight.format);
+  if (!decoded) return Refused("vector_q8: unsupported decoder");
+  const DecoderId id = *decoded;
   if (id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
     return Refused("vector_q8: Q1_0 or PQ2_0 weights only");
   if (p.rows == 0 || p.rows > kMaxVectorRows || p.outputs == 0 || p.first > op->rows ||
@@ -529,8 +538,11 @@ Status RunVectorGluQ8(const GluProduct& p, Stream stream) {
   if (gate->k != up->k) {
     return Refused(std::format("vector_glu_q8: gate's K {} and up's {} differ", gate->k, up->k));
   }
-  const DecoderId g = *DecoderOf(p.gate.format);
-  const DecoderId u = *DecoderOf(p.up.format);
+  const auto gd = DecoderOf(p.gate.format);
+  const auto ud = DecoderOf(p.up.format);
+  if (!gd || !ud) return Refused("vector_glu_q8: unsupported decoder");
+  const DecoderId g = *gd;
+  const DecoderId u = *ud;
   if (g != u || (g != DecoderId::kQ1_0Blocks && g != DecoderId::kPq2_0Blocks)) {
     return Refused("vector_glu_q8: matching Q1_0 or PQ2_0 weights only");
   }
@@ -591,7 +603,9 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
-  DecoderId id = *DecoderOf(p.weight.format);
+  const auto decoded = DecoderOf(p.weight.format);
+  if (!decoded) return Refused("vector: unsupported decoder");
+  DecoderId id = *decoded;
   const float* x = p.x;
   std::uint64_t x_stride = p.x_stride;
   const Template t = path == MatrixPath::kMma ? Template::kMatrix : Template::kMatrixFma;
@@ -636,7 +650,9 @@ std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::ui
 Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const auto op = OperandOf(p.weight);
   if (!op) return std::unexpected(op.error());
-  const DecoderId id = *DecoderOf(p.weight.format);
+  const auto decoded = DecoderOf(p.weight.format);
+  if (!decoded) return Refused("vector_q8: unsupported decoder");
+  const DecoderId id = *decoded;
   if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
       id != DecoderId::kNvfp4GgmlBlocks && id != DecoderId::kNvfp4Split &&
       id != DecoderId::kNvfp4Atoms && id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
@@ -727,7 +743,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   auto* base = static_cast<std::byte*>(p.scratch);
   const void* x = bf16_input ? p.x_bf16 : static_cast<const void*>(base);
   void* w = bf16_input ? static_cast<void*>(base)
-                       : static_cast<void*>(base + ((p.rows * op->k * 2) + 255) / 256 * 256);
+                       : static_cast<void*>(base + ((((p.rows * op->k * 2) + 255) / 256) * 256));
   const std::uint64_t slice = DequantGemmSlice(op->k, p.outputs);
   // Every slice's GEMM checks as the first's (the last is narrower).
   if (auto ok = CheckGemm({.blas = blas,
@@ -825,8 +841,9 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   if (!gop) return std::unexpected(gop.error());
   const auto uop = OperandOf(p.up);
   if (!uop) return std::unexpected(uop.error());
-  if (*DecoderOf(p.gate.format) != DecoderId::kAffineSplit ||
-      *DecoderOf(p.up.format) != DecoderId::kAffineSplit)
+  const auto gd = DecoderOf(p.gate.format);
+  const auto ud = DecoderOf(p.up.format);
+  if (!gd || !ud || *gd != DecoderId::kAffineSplit || *ud != DecoderId::kAffineSplit)
     return Refused("dequant gemm glu: split affine weights only");
   if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
     return Refused("dequant gemm glu: tensor-scaled weights unsupported");
@@ -914,7 +931,7 @@ bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
   const bool tensor_scaled = Fp8TensorScaled(f);
   if (!fp8::Available() || f.encoding != Encoding::kFp8Scaled || f.layout != Layout::kSplit ||
       !f.params.fp8_inputs || f.params.tensor_scale ||
-      !((f.params.block_rows == kBlock && f.params.block_cols == kBlock) || tensor_scaled) ||
+      ((f.params.block_rows != kBlock || f.params.block_cols != kBlock) && !tensor_scaled) ||
       f.stacked == 0 || outputs == 0)
     return false;
   const std::uint64_t k = f.shape.ne[0];
@@ -968,7 +985,7 @@ Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
         "fp8 prepare: x 16-byte aligned rows of whole float4s, a payload of {} bytes 16-byte "
         "aligned",
         need));
-  if (!Apart(x, ((rows - 1) * x_stride + k) * 4, payload, need))
+  if (!Apart(x, (((rows - 1) * x_stride) + k) * 4, payload, need))
     return Refused("fp8 prepare: the payload overlaps x");
   auto* base = static_cast<std::byte*>(payload);
   if (const int e = fp8::Quantize(x, static_cast<std::uint32_t>(rows), x_stride,
@@ -999,7 +1016,7 @@ Status RunRmsNormFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_
         "rms_norm fp8 prepare: 16-byte aligned x (float4 stride), weight, payload ({} bytes) and "
         "optional normed output",
         need));
-  const std::uint64_t x_bytes = ((rows - 1) * x_stride + k) * 4;
+  const std::uint64_t x_bytes = (((rows - 1) * x_stride) + k) * 4;
   const std::uint64_t w_bytes = k * 4;
   if (!Apart(x, x_bytes, payload, need) || !Apart(weight, w_bytes, payload, need))
     return Refused("rms_norm fp8 prepare: the payload overlaps x or weight");
@@ -1052,9 +1069,9 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     return Refused("fp8 gemm: inputs and outputs must be 16-byte aligned with valid row strides");
   // The bytes a strided operand of `rows` rows of `width` floats spans.
   const auto span = [&](std::uint64_t stride, std::uint64_t width) {
-    return ((p.rows - 1) * stride + width) * 4;
+    return (((p.rows - 1) * stride) + width) * 4;
   };
-  const std::uint64_t y_bytes = ((p.rows - 1) * p.y_stride + p.outputs) * y_elem;
+  const std::uint64_t y_bytes = (((p.rows - 1) * p.y_stride) + p.outputs) * y_elem;
   if (!Apart(p.x, span(p.x_stride, op->k), y_ptr, y_bytes))
     return Refused("fp8 gemm: the input overlaps the output");
   if (p.up != nullptr) {
@@ -1138,9 +1155,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .k = static_cast<int>(op->k),
       .a = codes,
       .a_scales = scales,
-      .b = op->data + p.first * op->k,
-      .b_scales =
-          tensor_scaled ? grid : reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
+      .b = op->data + (p.first * op->k),
+      .b_scales = tensor_scaled
+                      ? grid
+                      : reinterpret_cast<const float*>(op->scales) + (grid_row * grid_cols),
       .d = y_ptr,
       .ldd = static_cast<std::int64_t>(p.y_stride),
       .workspace = fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(n_main),
@@ -1153,14 +1171,16 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .tile_m = static_cast<int>(p.gemm_tile),
       .swizzle = static_cast<int>(p.gemm_swizzle),
       .bf16_out = bf16_out};
-  const int quantized =
-      prepared          ? 0
-      : p.up != nullptr ? fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
-                                           ir::kSwiGluOaiAlpha, p.x, p.x_stride, p.up, p.up_stride,
-                                           static_cast<std::uint32_t>(p.rows),
-                                           static_cast<std::uint32_t>(op->k), codes, scales, stream)
-                        : fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
-                                        codes, scales, stream);
+  int quantized = 0;
+  if (!prepared) {
+    quantized = p.up != nullptr
+                    ? fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
+                                       ir::kSwiGluOaiAlpha, p.x, p.x_stride, p.up, p.up_stride,
+                                       static_cast<std::uint32_t>(p.rows),
+                                       static_cast<std::uint32_t>(op->k), codes, scales, stream)
+                    : fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
+                                    codes, scales, stream);
+  }
   if (const int e = quantized; e != 0)
     return std::unexpected(std::format("fp8 gemm: input quantization: CUDA error {}", e));
   if (tensor_scaled) {
@@ -1237,13 +1257,13 @@ Status RunFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
         "fp4 prepare: x 16-byte aligned rows of whole float4s, a payload of {} bytes 16-byte "
         "aligned",
         need));
-  if (!Apart(x, ((rows - 1) * x_stride + k) * 4, payload, need))
+  if (!Apart(x, (((rows - 1) * x_stride) + k) * 4, payload, need))
     return Refused("fp4 prepare: the payload overlaps x");
   auto* base = static_cast<std::byte*>(payload);
   if (const int e =
           fp4::Quantize(x, static_cast<std::uint32_t>(rows), x_stride,
-                        static_cast<std::uint32_t>(k), nullptr, base + q.codes(), base + q.scales(),
-                        reinterpret_cast<float*>(base + q.row_scales()), stream);
+                        static_cast<std::uint32_t>(k), nullptr, base + fp4::RowsLayout::codes(),
+                        base + q.scales(), reinterpret_cast<float*>(base + q.row_scales()), stream);
       e != 0)
     return std::unexpected(std::format("fp4 prepare: CUDA error {}", e));
   return {};
@@ -1273,7 +1293,7 @@ Status RunRmsNormFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_
         "rms_norm fp4 prepare: 16-byte aligned x (float4 stride), weight, payload ({} bytes) and "
         "optional normed output",
         need));
-  const std::uint64_t x_bytes = ((rows - 1) * x_stride + k) * 4;
+  const std::uint64_t x_bytes = (((rows - 1) * x_stride) + k) * 4;
   const std::uint64_t w_bytes = k * 4;
   if (!Apart(x, x_bytes, payload, need) || !Apart(weight, w_bytes, payload, need))
     return Refused("rms_norm fp4 prepare: the payload overlaps x or weight");
@@ -1286,8 +1306,8 @@ Status RunRmsNormFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_
   auto* base = static_cast<std::byte*>(payload);
   if (const int e = fp4::RmsNormQuantize(
           x, x_stride, weight, eps, static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(k),
-          base + q.codes(), base + q.scales(), reinterpret_cast<float*>(base + q.row_scales()),
-          normed, norm_bf16, stream);
+          base + fp4::RowsLayout::codes(), base + q.scales(),
+          reinterpret_cast<float*>(base + q.row_scales()), normed, norm_bf16, stream);
       e != 0)
     return std::unexpected(std::format("rms_norm fp4 prepare: CUDA error {}", e));
   return {};
@@ -1323,7 +1343,7 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
       reinterpret_cast<std::uintptr_t>(y_ptr) % 16 != 0 || p.y_stride % (16 / y_elem) != 0)
     return Refused("fp4 gemm: inputs and outputs must be 16-byte aligned with valid row strides");
   const auto span = [&](std::uint64_t stride, std::uint64_t width, std::uint64_t elem = 4) {
-    return ((p.rows - 1) * stride + width) * elem;
+    return (((p.rows - 1) * stride) + width) * elem;
   };
   const std::uint64_t x_bytes = span(p.x_stride, op->k, x_elem);
   const std::uint64_t y_bytes = span(p.y_stride, p.outputs, y_elem);
@@ -1374,19 +1394,19 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
         !Apart(payload, bytes, p.scratch, need))
       return Refused("fp4 gemm: the prepared rows overlap the output, residual or scratch");
   }
-  const float* tensor_scale = op->tensor_scale + p.first / op->rows_per_scale;
+  const float* tensor_scale = op->tensor_scale + (p.first / op->rows_per_scale);
   auto* base = static_cast<std::byte*>(p.scratch);
   const std::byte* rows = prepared ? payload : base;
-  float* alpha = reinterpret_cast<float*>(prepared ? base : base + q.row_scales());
+  auto* alpha = reinterpret_cast<float*>(prepared ? base : base + q.row_scales());
   void* workspace = prepared ? base + Round256(fp4::PaddedRows(p.rows) * 4) : base + q.bytes();
   const fp4::Gemm gemm{
       .m = static_cast<int>(p.rows),
       .n = static_cast<int>(p.outputs),
       .k = static_cast<int>(op->k),
-      .a = rows + q.codes(),
+      .a = rows + fp4::RowsLayout::codes(),
       .a_scales = rows + q.scales(),
-      .b = op->data + p.first * (op->k / 2),
-      .b_scales = op->scales + p.first * (op->k / fp4::kBlock),
+      .b = op->data + (p.first * (op->k / 2)),
+      .b_scales = op->scales + (p.first * (op->k / fp4::kBlock)),
       .alpha = alpha,
       .d = y_ptr,
       .ldd = static_cast<std::int64_t>(p.y_stride),
@@ -1406,14 +1426,14 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
   } else if (bf16_glu) {
     e = fp4::GluQuantizeBf16(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
                              ir::kSwiGluOaiAlpha, p.x_bf16, p.x_stride, p.up_bf16, p.up_stride,
-                             rows32, k32, tensor_scale, base + q.codes(), base + q.scales(), alpha,
-                             stream);
+                             rows32, k32, tensor_scale, base + fp4::RowsLayout::codes(),
+                             base + q.scales(), alpha, stream);
   } else if (p.up != nullptr) {
     e = fp4::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, ir::kSwiGluOaiAlpha,
                          p.x, p.x_stride, p.up, p.up_stride, rows32, k32, tensor_scale,
-                         base + q.codes(), base + q.scales(), alpha, stream);
+                         base + fp4::RowsLayout::codes(), base + q.scales(), alpha, stream);
   } else {
-    e = fp4::Quantize(p.x, rows32, p.x_stride, k32, tensor_scale, base + q.codes(),
+    e = fp4::Quantize(p.x, rows32, p.x_stride, k32, tensor_scale, base + fp4::RowsLayout::codes(),
                       base + q.scales(), alpha, stream);
   }
   if (e != 0) return std::unexpected(std::format("fp4 gemm: input quantization: CUDA error {}", e));
@@ -1453,8 +1473,11 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, gate->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
-  DecoderId g = *DecoderOf(p.gate.format);
-  DecoderId u = *DecoderOf(p.up.format);
+  const auto gd = DecoderOf(p.gate.format);
+  const auto ud = DecoderOf(p.up.format);
+  if (!gd || !ud) return Refused("vector_glu: unsupported decoder");
+  DecoderId g = *gd;
+  DecoderId u = *ud;
   // Act-order weights read their own gathered input (each its own order):
   // the gate's in the scratch's first half, the up's in its second. A gate
   // and up bound to one stored input order (the importer stored identical
@@ -1752,7 +1775,9 @@ Status RunRows(const RowsGather& g, Stream stream) {
   a.y = g.out;
   a.y_stride = g.out_stride;
   a.bad = g.bad;
-  return LauncherFor(*DecoderOf(g.weight.format), Template::kRows)(a, stream);
+  const auto decoded = DecoderOf(g.weight.format);
+  if (!decoded) return Refused("rows: unsupported decoder");
+  return LauncherFor(*decoded, Template::kRows)(a, stream);
 }
 
 }  // namespace llmp::kernels::decode

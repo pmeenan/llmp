@@ -141,7 +141,7 @@ std::vector<catalog::ExtentId> EngineImage::weights() const {
   return execution_ ? execution_->weights() : std::vector<catalog::ExtentId>{};
 }
 std::vector<catalog::ExtentId> EngineImage::state() const {
-  return execution_ ? execution_->state() : std::vector<catalog::ExtentId>{};
+  return execution_ ? engine::StagedExecution::state() : std::vector<catalog::ExtentId>{};
 }
 const catalog::Closure& EngineImage::everything() const {
   base::Check(static_cast<bool>(execution_), "image before setup");
@@ -176,7 +176,7 @@ Status EngineImage::Finish(std::string& sha) {
   return execution_ ? execution_->Finish(sha) : std::unexpected("image before setup");
 }
 Status EngineImage::Finish(std::string& sha, std::function<bool()> should_continue) {
-  return execution_ ? execution_->Finish(sha, std::move(should_continue))
+  return execution_ ? execution_->Finish(sha, should_continue)
                     : std::unexpected("image before setup");
 }
 void EngineImage::ReclaimCandidates(std::uint32_t owner, bool running,

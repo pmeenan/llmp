@@ -50,7 +50,8 @@ struct Geometry {
   std::uint64_t k = 0, rows = 0, x_bytes = 0, p_bytes = 0;
   bool Current() const {
     if (!x || !prepared) return false;
-    const auto a = x.facts(), p = prepared.facts();
+    const auto a = x.facts();
+    const auto p = prepared.facts();
     if (!a.current || !p.current || !a.extent || !p.extent || a.type != StorageType::kF32 ||
         p.type != StorageType::kI8 || !p.contiguous || a.ne != x_ne || a.nb != x_nb ||
         p.ne != p_ne || p.nb != p_nb || a.bytes < x_bytes || *a.extent < x_bytes ||
@@ -125,7 +126,7 @@ class Source final : public SelectedSource {
   std::vector<execution::Implementation> Implementations() const override {
     return implementations_;
   }
-  std::vector<execution::TunedShape> Tuning(std::uint32_t) const override { return {}; }
+  std::vector<execution::TunedShape> Tuning(std::uint32_t /*device*/) const override { return {}; }
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_, [&](const auto& i) { return i.name == name; });
   }
@@ -160,7 +161,8 @@ class Source final : public SelectedSource {
     g.prepared = p.tensor;
     g.x_bytes = *extent;
     g.p_bytes = kind_.bytes(g.k, g.rows);
-    const auto xf = g.x.facts(), pf = g.prepared.facts();
+    const auto xf = g.x.facts();
+    const auto pf = g.prepared.facts();
     g.x_ne = xf.ne;
     g.x_nb = xf.nb;
     g.p_ne = pf.ne;
@@ -225,7 +227,9 @@ struct NormGeometry {
   bool norm_bf16 = false;
   bool Current() const {
     if (!x || !w || !prepared || (emit_norm && !normed)) return false;
-    const auto a = x.facts(), wf = w.facts(), p = prepared.facts();
+    const auto a = x.facts();
+    const auto wf = w.facts();
+    const auto p = prepared.facts();
     if (!a.current || !wf.current || !p.current || !a.extent || !wf.extent || !p.extent ||
         a.type != StorageType::kF32 || wf.type != StorageType::kF32 || !wf.contiguous ||
         p.type != StorageType::kI8 || !p.contiguous || a.ne != x_ne || a.nb != x_nb ||
@@ -315,7 +319,7 @@ class NormSource final : public SelectedSource {
   std::vector<execution::Implementation> Implementations() const override {
     return implementations_;
   }
-  std::vector<execution::TunedShape> Tuning(std::uint32_t) const override { return {}; }
+  std::vector<execution::TunedShape> Tuning(std::uint32_t /*device*/) const override { return {}; }
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_, [&](const auto& i) { return i.name == name; });
   }

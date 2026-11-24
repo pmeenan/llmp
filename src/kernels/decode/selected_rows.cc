@@ -28,19 +28,19 @@ std::unexpected<Failure> Reject(std::string message) {
 bool Packed(const TensorRef& ref, StorageType type, std::uint64_t width, std::uint64_t rows) {
   if (!ref) return false;
   const auto t = ref.facts();
-  return t.type == type && width > 0 && rows > 0 && static_cast<std::uint64_t>(t.ne[0]) == width &&
-         static_cast<std::uint64_t>(t.ne[1]) == rows && t.ne[2] == 1 && t.ne[3] == 1 &&
-         t.contiguous;
+  return t.type == type && width > 0 && rows > 0 && std::cmp_equal(t.ne[0], width) &&
+         std::cmp_equal(t.ne[1], rows) && t.ne[2] == 1 && t.ne[3] == 1 && t.contiguous;
 }
 struct Geometry {
   format::TensorFormat effective;
   std::array<TensorRef, format::PartList::kMax> parts{};
   std::array<format::PartRole, format::PartList::kMax> roles{};
   std::size_t count = 0;
-  TensorRef ids{};
-  TensorRef out{};
+  TensorRef ids;
+  TensorRef out;
   std::uint64_t rows = 0;
   std::uint64_t batches = 1;
+  // NOLINTNEXTLINE(readability-redundant-member-init) -- needed for designated initializers
   std::optional<detail::WeightGeometry> resident{};
   std::array<std::int64_t, 4> ids_ne{}, out_ne{};
   std::array<std::uint64_t, 4> ids_nb{}, out_nb{};
@@ -56,8 +56,8 @@ bool NativeSlots(const Geometry& g) {
   const auto extents = format::PartsOf(g.effective);
   return extents && extents->size() == 1 && (*extents)[0].role == Role::kData &&
          detail::NativeType(facts.type, g.effective) && facts.contiguous &&
-         facts.ne[0] == static_cast<std::int64_t>(g.effective.shape.ne[0]) &&
-         facts.ne[1] == static_cast<std::int64_t>(g.effective.shape.ne[1]) && facts.ne[2] == 1 &&
+         std::cmp_equal(facts.ne[0], g.effective.shape.ne[0]) &&
+         std::cmp_equal(facts.ne[1], g.effective.shape.ne[1]) && facts.ne[2] == 1 &&
          facts.ne[3] == 1 && facts.bytes >= (*extents)[0].bytes &&
          facts.bytes <= (*extents)[0].readable;
 }
@@ -83,11 +83,11 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
             ir::ShapeOf({f.shape.ne[0], ids.desc.ne(0), ids.desc.ne(1), ids.desc.ne(2)}).ne ||
         !ids.parts.empty() || !out.parts.empty() || !ids.tensor || !out.tensor)
       return Reject("resident rows require matching batched I32 IDs and F32 output");
-    const auto idf = ids.tensor.facts(), outf = out.tensor.facts();
+    const auto idf = ids.tensor.facts();
+    const auto outf = out.tensor.facts();
     if (idf.type != StorageType::kI32 || outf.type != StorageType::kF32 || !idf.contiguous ||
-        !outf.contiguous ||
-        idf.elements != static_cast<std::int64_t>(ir::Elements(ids.desc.shape())) ||
-        outf.elements != static_cast<std::int64_t>(ir::Elements(out.desc.shape())))
+        !outf.contiguous || !std::cmp_equal(idf.elements, ir::Elements(ids.desc.shape())) ||
+        !std::cmp_equal(outf.elements, ir::Elements(out.desc.shape())))
       return Reject("resident rows require matching batched I32 IDs and F32 output");
     Geometry g;
     g.effective = f;
@@ -145,7 +145,7 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
   if (native) {
     const auto slots = w.tensor ? w.tensor.facts().ne[1] : 0;
     if (slots <= 0) return Reject("selected row slots are empty");
-    if (static_cast<std::uint64_t>(slots) > f.shape.ne[1])
+    if (std::cmp_greater(slots, f.shape.ne[1]))
       return Reject("selected row slots exceed their table");
     g.parts[0] = w.tensor;
     g.roles[0] = Role::kData;
@@ -184,7 +184,8 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
 std::expected<std::array<DevicePart, format::PartList::kMax>, Failure> BindParts(
     const Geometry& g) {
   if (g.resident) {
-    const auto idf = g.ids.facts(), outf = g.out.facts();
+    const auto idf = g.ids.facts();
+    const auto outf = g.out.facts();
     if (idf.type != StorageType::kI32 || outf.type != StorageType::kF32 || idf.ne != g.ids_ne ||
         idf.nb != g.ids_nb || outf.ne != g.out_ne || outf.nb != g.out_nb)
       return Reject("selected resident row geometry changed after lowering");
@@ -264,10 +265,10 @@ class BoundCall final : public BoundSelectedCall {
     for (std::uint64_t matrix = 0; matrix < geometry_.batches; ++matrix) {
       auto ran = RunRows(
           {.weight = {geometry_.effective, std::span(*parts).first(geometry_.count), matrix},
-           .ids = static_cast<const std::int32_t*>(ids) + matrix * geometry_.rows,
+           .ids = static_cast<const std::int32_t*>(ids) + (matrix * geometry_.rows),
            .count = geometry_.rows,
-           .out =
-               static_cast<float*>(out) + matrix * geometry_.rows * geometry_.effective.shape.ne[0],
+           .out = static_cast<float*>(out) +
+                  (matrix * geometry_.rows * geometry_.effective.shape.ne[0]),
            .out_stride = geometry_.effective.shape.ne[0],
            .bad = nullptr},
           stream.handle);
@@ -292,7 +293,7 @@ class Call final : public SelectedCall {
   std::uint64_t launches() const override { return geometry_.batches; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
-      SelectedWorkspace) const override {
+      SelectedWorkspace /*workspace*/) const override {
     if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_)
       return Reject("selected row source or implementation identity changed");
     const auto bound = decode::Bind(implementation);
@@ -321,7 +322,7 @@ class Source final : public SelectedSource {
   std::vector<execution::Implementation> Implementations() const override {
     return implementations_;
   }
-  std::vector<execution::TunedShape> Tuning(std::uint32_t) const override { return {}; }
+  std::vector<execution::TunedShape> Tuning(std::uint32_t /*device*/) const override { return {}; }
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_,
                                [&](const auto& impl) { return impl.name == name; });

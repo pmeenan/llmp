@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
-#pragma once
+#ifndef LLMP_KERNELS_DECODE_I16_PRODUCTS_H_
+#define LLMP_KERNELS_DECODE_I16_PRODUCTS_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +15,10 @@ namespace llmp::kernels::decode::i16 {
 struct alignas(8) I16Block {
   float d;
   std::uint32_t padding;
-  std::int32_t hi[8], lo[8];
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read block layout
+  std::int32_t hi[8];
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read block layout
+  std::int32_t lo[8];
 };
 static_assert(sizeof(I16Block) == ir::kI16PreparedBlockBytes && alignof(I16Block) == 8);
 struct Input {
@@ -44,3 +48,4 @@ std::expected<std::uint64_t, std::string> WorkspaceBytes(const Product& product)
 Status Run(const Product& product, void* workspace, std::uint64_t bytes, Stream stream,
            Schedule schedule = {});
 }  // namespace llmp::kernels::decode::i16
+#endif  // LLMP_KERNELS_DECODE_I16_PRODUCTS_H_
