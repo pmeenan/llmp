@@ -2708,7 +2708,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer,
-             .performance = PerformanceStatus::kUnmeasured},
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "gemma-4-e4b-it-bf16",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2734,7 +2734,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer,
-             .performance = PerformanceStatus::kUnmeasured},
+             .performance = PerformanceStatus::kQualified},
     // qat UD-Q2_K_XL (F16e-rest): its TQ2_0 per-layer table pages through the
     // decode library's native rows (docs/experiments/m35-f16-gemma4-e4b, section 8).
     Approval{.name = "gemma-4-e4b-it-qat-ud-q2_k_xl",
@@ -2795,7 +2795,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
-             .performance = PerformanceStatus::kUnmeasured},
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "gemma-4-12b-it-q4_k_m",
              .label = "Gemma4 12B",
              .architecture = "gemma4",
@@ -3303,7 +3303,7 @@ constexpr std::array kApprovals{
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = kGlm47FlashQuantContext,
              .max_slots = kGlm47FlashQuantOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Kimi-Linear-48B-A3B-Instruct Q8_0 (F6-KIMI + F6-KIMI-SPEED,
     // docs/experiments/m35-f6-kimi/README.md and speed-opt.md): quality against
     // llama.cpp v0.9.0 (cd959bae b12110) on short (1,023 targets) and depth
