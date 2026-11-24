@@ -1182,6 +1182,11 @@ const ComponentDef& ProjectionSpatial() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProjectionRoles,
                     .encodings = kSpatialEncodings},
+      NumericalSite{.semantic = "product.tf32",
+                    .change = ir::NumericalChange::kTf32ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProjectionRoles,
+                    .encodings = numerics::kFloatEncodings},
   };
   static const ComponentDef def{.kind = "projection.spatial",
                                 .row_local = true,

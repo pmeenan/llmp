@@ -178,6 +178,12 @@ constexpr std::array kTf32Shapes{
     NumericalEvidenceShape{.k = 2560, .n = 48},    // GDN alpha, beta
     NumericalEvidenceShape{.k = 10240, .n = 4},    // hc_attn_inject, hc_ffn_inject
     NumericalEvidenceShape{.k = 2560, .n = 512}};  // router
+constexpr std::array<std::string_view, 1> kTf32SpatialWeight{"weight"};
+constexpr std::array kTf32SpatialScope{Scope{"projection.spatial", Roles(kTf32SpatialWeight)}};
+constexpr std::string_view kTrack2KokoroTf32Report =
+    "docs/experiments/m35-perf-audit/kokoro-tf32-quality-evidence.json";
+constexpr std::string_view kTrack2KokoroTf32Digest =
+    "63136265d449ab429f11d8384d565dee22ab69592738f68965601e540ddf2054";
 // Every schedule's row is Dot<1>'s bits (D3a-g round 2), so the per-row
 // arithmetic measured at one and four rows (and DSpark's draft/verify rows)
 // is the arithmetic of each listed row.
@@ -356,6 +362,20 @@ constexpr std::array kEvidence{
         .rows_per_owner = 4096,
         .owners = 4,
         .weight_shapes = kTf32Shapes},
+    // Track 2 Kokoro-82M: F32 spatial projections with TF32 multiplicands
+    // (cuBLAS CUBLAS_COMPUTE_32F_FAST_TF32) on sm_121, matching upstream PyTorch
+    // cuDNN/cuBLAS TF32 defaults and verified against kokoro 0.9.4.
+    ComponentNumericalEvidence{.change = NumericalChange::kTf32ProductInput,
+                               .semantic = "product.tf32",
+                               .report = kTrack2KokoroTf32Report,
+                               .digest = kTrack2KokoroTf32Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kTf32SpatialScope,
+                               .pipeline = NumericalPipeline::kSpeech},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16HyperConnectionIntermediates,
                                .semantic = "hc.sigmoid_per_stream_norm",
                                .report = kNativeReport,

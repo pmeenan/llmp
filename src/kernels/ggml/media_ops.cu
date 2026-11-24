@@ -759,30 +759,38 @@ __global__ void InstanceNormAffineKernel(const float* __restrict__ x, const floa
                     (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
   const int t4 = t_len / 4;
 
-  // Pass 1: mean and sum-of-squares in double (53-bit mantissa eliminates
-  // cancellation for F32 inputs while saving a full pass over global memory).
-  double sum = 0.0;
-  double sq = 0.0;
+  // Pass 1: shifted float mean and sum-of-squares (avoiding 1/64-rate FP64
+  // per-element arithmetic on consumer/workstation GPUs while eliminating
+  // catastrophic cancellation via m0 shift; final 8-warp reduction in double).
+  const float m0 = t_len > 0 ? row[0] : 0.0f;
+  float sum = 0.0f;
+  float sq = 0.0f;
   if (vec4) {
     const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
     for (int i = tid; i < t4; i += static_cast<int>(blockDim.x)) {
       const float4 v = r4[i];
-      const double x0 = v.x, x1 = v.y, x2 = v.z, x3 = v.w;
-      sum += (x0 + x1) + (x2 + x3);
-      sq += ((x0 * x0) + (x1 * x1)) + ((x2 * x2) + (x3 * x3));
+      const float d0 = v.x - m0;
+      const float d1 = v.y - m0;
+      const float d2 = v.z - m0;
+      const float d3 = v.w - m0;
+      sum += (d0 + d1) + (d2 + d3);
+      sq = fmaf(d0, d0, sq);
+      sq = fmaf(d1, d1, sq);
+      sq = fmaf(d2, d2, sq);
+      sq = fmaf(d3, d3, sq);
     }
   } else {
     for (int i = tid; i < t_len; i += static_cast<int>(blockDim.x)) {
-      const double v = row[i];
-      sum += v;
-      sq += v * v;
+      const float d = row[i] - m0;
+      sum += d;
+      sq = fmaf(d, d, sq);
     }
   }
-  sum = WarpReduceSumD(sum);
-  sq = WarpReduceSumD(sq);
+  double dsum = WarpReduceSumD(static_cast<double>(sum));
+  double dsq = WarpReduceSumD(static_cast<double>(sq));
   if (lane == 0) {
-    warp_sum[warp] = sum;
-    warp_sq[warp] = sq;
+    warp_sum[warp] = dsum;
+    warp_sq[warp] = dsq;
   }
   __syncthreads();
   if (warp == 0) {
@@ -792,8 +800,9 @@ __global__ void InstanceNormAffineKernel(const float* __restrict__ x, const floa
     tq = WarpReduceSumD(tq);
     if (lane == 0) {
       const double inv_n = 1.0 / static_cast<double>(t_len);
-      const double mean = ts * inv_n;
-      const double var = fmax((tq * inv_n) - (mean * mean), 0.0);
+      const double dmean = ts * inv_n;
+      const double mean = static_cast<double>(m0) + dmean;
+      const double var = fmax((tq * inv_n) - (dmean * dmean), 0.0);
       const float inv_std = rsqrtf(static_cast<float>(var) + eps);
       const float scale = (gamma_bias + gb[c]) * inv_std;
       s_scale = scale;
@@ -884,8 +893,8 @@ __global__ void SnakeBetaKernel(const float* __restrict__ x, const float* __rest
 
 __global__ void WeightNormKernel(const float* __restrict__ v, const float* __restrict__ g,
                                  float* __restrict__ out, int inner) {
-  constexpr int kWarps = 8;  // 256 threads
-  __shared__ float warp_sums[kWarps];
+  constexpr int kMaxWarps = 8;  // up to 256 threads
+  __shared__ float warp_sums[kMaxWarps];
   __shared__ float s_scale;
   const int o = static_cast<int>(blockIdx.x);
   const float* __restrict__ row = v + (static_cast<std::int64_t>(o) * inner);
@@ -893,12 +902,25 @@ __global__ void WeightNormKernel(const float* __restrict__ v, const float* __res
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % WARP_SIZE;
   const int warp = tid / WARP_SIZE;
+  const int warps = static_cast<int>(blockDim.x) / WARP_SIZE;
   const bool vec4 = (inner % 4) == 0 &&
                     (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
                     (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
   const int i4 = inner / 4;
   float sum_sq = 0.0f;
-  if (vec4) {
+  // Single-pass register cache for vec4 rows that fit in 1 float4 per thread
+  // (avoids re-reading weights from DRAM in pass 2).
+  float4 cached{};
+  const bool single_vec4 = vec4 && (i4 <= static_cast<int>(blockDim.x));
+  if (single_vec4) {
+    if (tid < i4) {
+      cached = reinterpret_cast<const float4*>(row)[tid];
+      sum_sq = fmaf(cached.x, cached.x, sum_sq);
+      sum_sq = fmaf(cached.y, cached.y, sum_sq);
+      sum_sq = fmaf(cached.z, cached.z, sum_sq);
+      sum_sq = fmaf(cached.w, cached.w, sum_sq);
+    }
+  } else if (vec4) {
     const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
     for (int i = tid; i < i4; i += static_cast<int>(blockDim.x)) {
       const float4 x = r4[i];
@@ -914,16 +936,27 @@ __global__ void WeightNormKernel(const float* __restrict__ v, const float* __res
     }
   }
   sum_sq = warp_reduce_sum(sum_sq);
-  if (lane == 0) warp_sums[warp] = sum_sq;
-  __syncthreads();
-  if (warp == 0) {
-    float total = lane < kWarps ? warp_sums[lane] : 0.0f;
-    total = warp_reduce_sum(total);
-    if (lane == 0) s_scale = g[o] * rsqrtf(total);
+  float scale = 0.0f;
+  if (warps == 1) {
+    if (lane == 0) scale = g[o] * rsqrtf(sum_sq);
+    scale = __shfl_sync(0xffffffffU, scale, 0);
+  } else {
+    if (lane == 0) warp_sums[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+      float total = lane < warps ? warp_sums[lane] : 0.0f;
+      total = warp_reduce_sum(total);
+      if (lane == 0) s_scale = g[o] * rsqrtf(total);
+    }
+    __syncthreads();
+    scale = s_scale;
   }
-  __syncthreads();
-  const float scale = s_scale;
-  if (vec4) {
+  if (single_vec4) {
+    if (tid < i4) {
+      reinterpret_cast<float4*>(out_row)[tid] =
+          make_float4(cached.x * scale, cached.y * scale, cached.z * scale, cached.w * scale);
+    }
+  } else if (vec4) {
     const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
     float4* __restrict__ o4 = reinterpret_cast<float4*>(out_row);
     for (int i = tid; i < i4; i += static_cast<int>(blockDim.x)) {
@@ -1004,10 +1037,13 @@ std::expected<void, KernelFailure> RunWeightNorm(LaunchContext& launch, ggml_ten
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* v = node->src[0];
     const ggml_tensor* g = node->src[1];
+    const int inner = static_cast<int>(v->ne[0]);
+    const int work = (inner % 4) == 0 ? (inner / 4) : inner;
+    const unsigned threads = work <= 32 ? 32U : (work <= 64 ? 64U : (work <= 128 ? 128U : 256U));
     const unsigned blocks = static_cast<unsigned>(v->ne[1]);
-    WeightNormKernel<<<blocks, 256U, 0, context.stream()>>>(
+    WeightNormKernel<<<blocks, threads, 0, context.stream()>>>(
         static_cast<const float*>(v->data), static_cast<const float*>(g->data),
-        static_cast<float*>(node->data), static_cast<int>(v->ne[0]));
+        static_cast<float*>(node->data), inner);
     CUDA_CHECK(cudaGetLastError());
   });
 }

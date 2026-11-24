@@ -4425,7 +4425,7 @@ constexpr std::array kSpeechApprovals{
                    .sources = kKokoro82mCompositionSources,
                    .spec = "79df2491a2bd891c38e398d841f39c75e530a2e3a6a345dade395d36505718f6",
                    .components = kKokoro82mComponents,
-                   .performance = PerformanceStatus::kUnresolved},
+                   .performance = PerformanceStatus::kQualified},
 };
 }  // namespace
 

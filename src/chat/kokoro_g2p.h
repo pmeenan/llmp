@@ -67,6 +67,12 @@ std::expected<std::vector<float>, std::string> KokoroParseVoicePt(std::string_vi
 std::vector<float> KokoroSineGen(std::span<const float> f0, std::uint64_t seed,
                                  bool zero_noise = false);
 
+// Fused Kokoro harmonic source: generates the 9 harmonics and applies the
+// m_source.l_linear projection + tanh directly into [600F], avoiding the 9x
+// intermediate buffer and device round-trip.
+std::vector<float> KokoroSineSource(std::span<const float> f0, std::uint64_t seed, bool zero_noise,
+                                    std::span<const float, kKokoroHarmonics> weights, float bias);
+
 // Kokoro ISTFTNet forward STFT (n_fft=20, hop=5, periodic Hann window, center
 // reflect pad 10): takes `har_source` [600F] and returns `[120F + 1, 1, 22, 1]`
 // channel-major (channels 0..10 = magnitude, channels 11..21 = phase angle).

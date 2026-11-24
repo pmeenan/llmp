@@ -808,6 +808,10 @@ class EngineSpeech final : public EnginePipeline {
   std::optional<chat::KokoroVocab> kokoro_;
   std::mutex kokoro_voice_mutex_;
   std::unordered_map<std::string, std::vector<float>> kokoro_voice_cache_;
+  bool kokoro_source_probed_ = false;
+  bool kokoro_source_ready_ = false;
+  std::array<float, chat::kKokoroHarmonics> kokoro_source_weights_{};
+  float kokoro_source_bias_ = 0.0F;
   FrameRules rules_{};
   FrameChoice defaults_{};
   execution::SamplingParams stated_code0_{}, stated_codes_{};

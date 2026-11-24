@@ -13,6 +13,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <numbers>
 #include <optional>
@@ -1565,6 +1566,170 @@ std::vector<float> KokoroSineGen(std::span<const float> f0, std::uint64_t seed, 
   return out;
 }
 
+std::vector<float> KokoroSineSource(std::span<const float> f0, std::uint64_t seed, bool zero_noise,
+                                    std::span<const float, kKokoroHarmonics> weights, float bias) {
+  constexpr float kSineAmp = 0.1F;
+  constexpr float kNoiseStd = 0.003F;
+  constexpr float kVoicedThreshold = 10.0F;
+  constexpr std::size_t kScale = kKokoroUpsampleScale;
+  constexpr std::size_t kHalfScale = kScale / 2;
+  constexpr std::size_t kDim = kKokoroHarmonics;
+  const std::size_t f0_len = f0.size();
+  const std::size_t wav_len = f0_len * kScale;
+  std::vector<float> out(wav_len, 0.0F);
+  if (f0_len == 0) return out;
+
+  const double two_pi_scale = 2.0 * std::numbers::pi * static_cast<double>(kScale);
+  const double inv_scale = 1.0 / static_cast<double>(kScale);
+
+  std::array<float, kDim> w_amp{};
+  double w_sq = 0.0;
+  for (std::size_t h = 0; h < kDim; ++h) {
+    w_amp[h] = weights[h] * kSineAmp;
+    w_sq += static_cast<double>(weights[h]) * static_cast<double>(weights[h]);
+  }
+  const float w_norm = static_cast<float>(std::sqrt(w_sq));
+
+  // Precompute downsampled phase curves [kDim][f0_len] (~18 KB for a 3s clip).
+  std::vector<double> phases(kDim * f0_len, 0.0);
+  for (std::size_t h = 0; h < kDim; ++h) {
+    double* ph = phases.data() + (h * f0_len);
+    const float mult = static_cast<float>(h + 1) / static_cast<float>(kKokoroSampleRate);
+    double acc = 0.0;
+    float rand0 = 0.0F;
+    if (h > 0 && !zero_noise) {
+      std::uint64_t z = (seed ^ ((h + 1) * 0x9E3779B97F4A7C15ULL)) + 0x9E3779B97F4A7C15ULL;
+      z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+      rand0 = static_cast<float>((z ^ (z >> 31U)) >> 40U) * (1.0F / 16777216.0F);
+    }
+    for (std::size_t i = 0; i < f0_len; ++i) {
+      const float r = std::fmod(f0[i] * mult, 1.0F);
+      float r_pos = r < 0.0F ? r + 1.0F : r;
+      if (f0_len == 1 && i == 0) r_pos += rand0;
+      acc += static_cast<double>(r_pos);
+      ph[i] = acc * two_pi_scale;
+    }
+  }
+
+  const float unvoiced_zero = std::tanh(bias);
+  const std::size_t num_chunks = f0_len >= 16 ? std::min<std::size_t>(16, f0_len / 8) : 1;
+  const auto run_chunk = [&](std::size_t chunk_idx) {
+    const std::size_t i_begin = (f0_len * chunk_idx) / num_chunks;
+    const std::size_t i_end = (f0_len * (chunk_idx + 1)) / num_chunks;
+    std::uint64_t rng_state = seed ^ ((chunk_idx + 1) * 0x9E3779B97F4A7C15ULL);
+    const auto next_u64 = [&]() -> std::uint64_t {
+      rng_state += 0x9E3779B97F4A7C15ULL;
+      std::uint64_t z = rng_state;
+      z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+      return z ^ (z >> 31U);
+    };
+    bool have_spare = false;
+    float spare_norm = 0.0F;
+    const auto next_norm = [&]() -> float {
+      if (have_spare) {
+        have_spare = false;
+        return spare_norm;
+      }
+      float u = 0.0F, v = 0.0F, s = 0.0F;
+      do {
+        const std::uint64_t r = next_u64();
+        u = (static_cast<float>(r & 0xFFFFFFU) * (2.0F / 16777216.0F)) - 1.0F;
+        v = (static_cast<float>((r >> 24U) & 0xFFFFFFU) * (2.0F / 16777216.0F)) - 1.0F;
+        s = (u * u) + (v * v);
+      } while (s >= 1.0F || s == 0.0F);
+      const float mul = std::sqrt((-2.0F * std::log(s)) / s);
+      spare_norm = v * mul;
+      have_spare = true;
+      return u * mul;
+    };
+
+    for (std::size_t i = i_begin; i < i_end; ++i) {
+      const bool voiced = f0[i] > kVoicedThreshold;
+      const float noise_scale = (voiced ? kNoiseStd : (kSineAmp / 3.0F)) * w_norm;
+      float* frame_dst = out.data() + (i * kScale);
+      if (!voiced) {
+        if (zero_noise) {
+          std::fill_n(frame_dst, kScale, unvoiced_zero);
+        } else {
+          for (std::size_t j = 0; j < kScale; ++j)
+            frame_dst[j] = std::tanh(bias + (noise_scale * next_norm()));
+        }
+        continue;
+      }
+      const auto emit_half = [&](std::size_t j_begin, std::size_t j_end,
+                                 const std::array<double, kDim>& p0,
+                                 const std::array<double, kDim>& dp) {
+        std::array<float, kDim> s{}, c{}, sdp{}, cdp{};
+        for (std::size_t h = 0; h < kDim; ++h) {
+          s[h] = static_cast<float>(std::sin(p0[h]));
+          c[h] = static_cast<float>(std::cos(p0[h]));
+          sdp[h] = static_cast<float>(std::sin(dp[h]));
+          cdp[h] = static_cast<float>(std::cos(dp[h]));
+        }
+        for (std::size_t j = j_begin; j < j_end; ++j) {
+          float acc = bias;
+          for (std::size_t h = 0; h < kDim; ++h) {
+            acc += w_amp[h] * s[h];
+            const float ns = (s[h] * cdp[h]) + (c[h] * sdp[h]);
+            c[h] = (c[h] * cdp[h]) - (s[h] * sdp[h]);
+            s[h] = ns;
+          }
+          if (!zero_noise) acc += noise_scale * next_norm();
+          frame_dst[j] = std::tanh(acc);
+        }
+      };
+
+      if (i == 0) {
+        float base0 = bias;
+        for (std::size_t h = 0; h < kDim; ++h)
+          base0 += w_amp[h] * static_cast<float>(std::sin(phases[h * f0_len]));
+        if (zero_noise) {
+          std::fill_n(frame_dst, kHalfScale, std::tanh(base0));
+        } else {
+          for (std::size_t j = 0; j < kHalfScale; ++j)
+            frame_dst[j] = std::tanh(base0 + (noise_scale * next_norm()));
+        }
+      } else {
+        std::array<double, kDim> p0{}, dp{};
+        for (std::size_t h = 0; h < kDim; ++h) {
+          const double* ph = phases.data() + (h * f0_len);
+          dp[h] = (ph[i] - ph[i - 1]) * inv_scale;
+          p0[h] = ph[i - 1] + ((static_cast<double>(kHalfScale) + 0.5) * dp[h]);
+        }
+        emit_half(0, kHalfScale, p0, dp);
+      }
+      if (i + 1 >= f0_len) {
+        float base1 = bias;
+        for (std::size_t h = 0; h < kDim; ++h)
+          base1 += w_amp[h] * static_cast<float>(std::sin(phases[(h * f0_len) + (f0_len - 1)]));
+        if (zero_noise) {
+          std::fill_n(frame_dst + kHalfScale, kScale - kHalfScale, std::tanh(base1));
+        } else {
+          for (std::size_t j = kHalfScale; j < kScale; ++j)
+            frame_dst[j] = std::tanh(base1 + (noise_scale * next_norm()));
+        }
+      } else {
+        std::array<double, kDim> p0{}, dp{};
+        for (std::size_t h = 0; h < kDim; ++h) {
+          const double* ph = phases.data() + (h * f0_len);
+          dp[h] = (ph[i + 1] - ph[i]) * inv_scale;
+          p0[h] = ph[i] + (0.5 * dp[h]);
+        }
+        emit_half(kHalfScale, kScale, p0, dp);
+      }
+    }
+  };
+
+  if (num_chunks > 1) {
+    SharedDspPool().ParallelFor(num_chunks, run_chunk);
+  } else {
+    run_chunk(0);
+  }
+  return out;
+}
+
 std::vector<float> KokoroHannWindow(std::uint32_t n) {
   std::vector<float> win(n, 0.0F);
   for (std::uint32_t i = 0; i < n; ++i) {
@@ -1600,20 +1765,81 @@ std::vector<float> KokoroForwardStft(std::span<const float> har_source, std::uin
     }
   }
 
-  const auto win = KokoroHannWindow(n_fft);
-  // Precompute windowed DFT basis [bins, n_fft] in F32 for NEON auto-vectorization.
-  std::vector<float> cos_b(bins * n_fft), sin_b(bins * n_fft);
-  for (std::size_t k = 0; k < bins; ++k) {
-    for (std::size_t n = 0; n < n_fft; ++n) {
-      const double angle =
-          2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(n_fft);
-      cos_b[(k * n_fft) + n] = static_cast<float>(static_cast<double>(win[n]) * std::cos(angle));
-      sin_b[(k * n_fft) + n] = static_cast<float>(-static_cast<double>(win[n]) * std::sin(angle));
+  struct StftBasis {
+    std::vector<float> cos_b;
+    std::vector<float> sin_b;
+  };
+  const auto& basis = [&]() -> const StftBasis& {
+    static std::mutex basis_mu;
+    static std::map<std::uint32_t, StftBasis> basis_cache;
+    const std::scoped_lock lock(basis_mu);
+    if (const auto it = basis_cache.find(n_fft); it != basis_cache.end()) return it->second;
+    const auto win = KokoroHannWindow(n_fft);
+    StftBasis b;
+    b.cos_b.resize(bins * n_fft);
+    b.sin_b.resize(bins * n_fft);
+    for (std::size_t k = 0; k < bins; ++k) {
+      for (std::size_t n = 0; n < n_fft; ++n) {
+        const double angle =
+            2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(n_fft);
+        b.cos_b[(k * n_fft) + n] =
+            static_cast<float>(static_cast<double>(win[n]) * std::cos(angle));
+        b.sin_b[(k * n_fft) + n] =
+            static_cast<float>(-static_cast<double>(win[n]) * std::sin(angle));
+      }
     }
-  }
+    return basis_cache.emplace(n_fft, std::move(b)).first->second;
+  }();
+  const auto& cos_b = basis.cos_b;
+  const auto& sin_b = basis.sin_b;
 
   // Output layout: channel-major [frames, 1, 2*bins, 1] (mag 0..bins-1, phase bins..2*bins-1).
   std::vector<float> out(frames * 2 * bins, 0.0F);
+  if (n_fft == 20 && bins == 11 && frames >= 1024) {
+    constexpr float kPi = static_cast<float>(std::numbers::pi);
+    const std::size_t num_chunks = std::min<std::size_t>(16, frames / 256);
+    const auto run_chunk = [&](std::size_t chunk_idx) {
+      const std::size_t f_begin = (frames * chunk_idx) / num_chunks;
+      const std::size_t f_end = (frames * (chunk_idx + 1)) / num_chunks;
+      for (std::size_t f = f_begin; f < f_end; ++f) {
+        const float* __restrict__ seg = padded.data() + (f * hop);
+        // Exploit periodic Hann symmetry: win[0]=0, win[10]=1, win[20-n]=win[n].
+        // cos_b[k, 20-n] == cos_b[k, n], sin_b[k, 20-n] == -sin_b[k, n].
+        float sym_s[9];
+        float sym_d[9];
+        for (std::size_t n = 1; n <= 9; ++n) {
+          const float a = seg[n];
+          const float b = seg[20 - n];
+          sym_s[n - 1] = a + b;
+          sym_d[n - 1] = a - b;
+        }
+        const float x10 = seg[10];
+        for (std::size_t k = 0; k < 11; ++k) {
+          const float* __restrict__ cb = cos_b.data() + (k * 20);
+          float* __restrict__ mag_out = out.data() + (k * frames);
+          float* __restrict__ ph_out = out.data() + ((11 + k) * frames);
+          if (k == 0 || k == 10) {
+            float re = x10 * cb[10];
+            for (std::size_t n = 0; n < 9; ++n) re += sym_s[n] * cb[n + 1];
+            mag_out[f] = std::fabs(re);
+            ph_out[f] = re < 0.0F ? kPi : 0.0F;
+            continue;
+          }
+          const float* __restrict__ sb = sin_b.data() + (k * 20);
+          float re = x10 * cb[10];
+          float im = 0.0F;
+          for (std::size_t n = 0; n < 9; ++n) {
+            re += sym_s[n] * cb[n + 1];
+            im += sym_d[n] * sb[n + 1];
+          }
+          mag_out[f] = std::sqrt((re * re) + (im * im));
+          ph_out[f] = std::atan2(im, re);
+        }
+      }
+    };
+    SharedDspPool().ParallelFor(num_chunks, run_chunk);
+    return out;
+  }
   const auto run_bin = [&](std::size_t k) {
     const float* __restrict__ cb = cos_b.data() + (k * n_fft);
     const float* __restrict__ sb = sin_b.data() + (k * n_fft);

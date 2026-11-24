@@ -288,7 +288,7 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   const rt::SpeechApproval* kokoro = rt::FindSpeechApprovalNamed("kokoro-82m");
   ASSERT_NE(kokoro, nullptr);
-  EXPECT_EQ(kokoro->performance, rt::PerformanceStatus::kUnresolved);
+  EXPECT_EQ(kokoro->performance, rt::PerformanceStatus::kQualified);
 
   ASSERT_EQ(rt::ImageApprovals().size(), 1U);
   EXPECT_EQ(rt::ImageApprovals()[0].name, "qwen-image-2.1");

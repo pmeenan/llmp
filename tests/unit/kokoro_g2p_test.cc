@@ -237,6 +237,18 @@ TEST(KokoroG2pTest, SineGenAndForwardStftShapesAndFiniteness) {
   ASSERT_EQ(sines.size(), 8U * kKokoroUpsampleScale * kKokoroHarmonics);
   for (float v : sines) EXPECT_TRUE(std::isfinite(v));
 
+  const std::array<float, kKokoroHarmonics> w{0.5F, -0.3F, 0.2F,  0.1F,  -0.4F,
+                                              0.6F, -0.1F, 0.25F, -0.15F};
+  constexpr float kBias = 0.07F;
+  const auto fused = KokoroSineSource(f0, 42, /*zero_noise=*/true, w, kBias);
+  const std::size_t wav_len = f0.size() * kKokoroUpsampleScale;
+  ASSERT_EQ(fused.size(), wav_len);
+  for (std::size_t t = 0; t < wav_len; ++t) {
+    float acc = kBias;
+    for (std::size_t h = 0; h < kKokoroHarmonics; ++h) acc += w[h] * sines[(h * wav_len) + t];
+    EXPECT_NEAR(fused[t], std::tanh(acc), 1e-5F);
+  }
+
   std::vector<float> wav(8 * kKokoroUpsampleScale, 0.0F);
   for (std::size_t i = 0; i < wav.size(); ++i) wav[i] = std::sin(0.05F * static_cast<float>(i));
   const auto stft = KokoroForwardStft(wav);

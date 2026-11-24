@@ -1089,7 +1089,7 @@ Status EnginePipeline::SetupOnce() {
   typed_->SetPlanReportSink(plan_report_sink_);
   typed->log = log_;
   if (stages_.typed.size() > 1)
-    typed->retained_geometries = std::max<std::size_t>(stages_.typed.size(), 4);
+    typed->retained_geometries = std::max<std::size_t>(stages_.typed.size() * 3, 12);
   return typed_->Setup(static_cast<engine::StagedExecutionParts&&>(*typed));
 }
 

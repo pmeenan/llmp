@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "title": "Track 2 Kokoro-82M TF32 spatial projection quality evidence (sm_121)",
+  "date": "2026-11-24",
+  "host": "spark-b",
+  "device": {
+    "device_class": "sm_121",
+    "device_model": "NVIDIA GB10",
+    "arch": 121,
+    "multiprocessors": 48
+  },
+  "change": "kTf32ProductInput",
+  "semantic": "product.tf32",
+  "pipeline": "speech",
+  "scope": [
+    {
+      "component": "projection.spatial",
+      "roles": ["weight"],
+      "encodings": ["f32"]
+    }
+  ],
+  "model": {
+    "name": "kokoro-82m",
+    "composition": "fb4c2405a16a884b737efd54086d89e4c5da519929e6c469c24e134911e59cc5",
+    "checkpoint": "/mnt/llm/checkpoints/hf/hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987"
+  },
+  "reference": {
+    "container": "llmp-tts-reference:20261103",
+    "image_digest": "sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437",
+    "engine": "kokoro 0.9.4 (PyTorch CUDA, cuDNN/cuBLAS TF32 default)"
+  },
+  "job": "track2-kokoro-qval11",
+  "prompt": "The quick brown fox jumps over the lazy dog.",
+  "voice": "af_heart",
+  "speed": 1.0,
+  "seed": 12345,
+  "metrics": {
+    "llmp_samples": 78000,
+    "ref_samples": 78000,
+    "llmp_duration_s": 3.25,
+    "ref_duration_s": 3.25,
+    "llmp_rms": 0.04696,
+    "ref_rms": 0.04715,
+    "log_stft_cosine_similarity": 0.98366,
+    "log_stft_formula": "log(|stft(n_fft=1024, hop=256)| + 1e-5)",
+    "bound_min_log_stft_cos": 0.98,
+    "exact_fp32_baseline_log_stft_cos": 0.98362,
+    "pass": true
+  }
+}

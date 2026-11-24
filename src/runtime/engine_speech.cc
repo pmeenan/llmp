@@ -1647,29 +1647,70 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
                       .param = {},
                       .code = std::string(type)};
   };
+  const auto cancel_err = [&]() {
+    return make_err(499, "speech cancelled during execution", "cancelled");
+  };
   std::vector<std::expected<std::vector<float>, api::Error>> results(inputs.size());
   if (!kokoro_ || !kokoro_voice_loader_) {
     for (auto& slot : results)
       slot = std::unexpected(make_err(500, "kokoro is not initialized", "server_error"));
     return results;
   }
-  const auto hann = chat::KokoroHannWindow(chat::kKokoroStftNfft);
+  static const auto hann = chat::KokoroHannWindow(chat::kKokoroStftNfft);
+
+  struct ReqState {
+    bool active = false;
+    std::vector<float> waveform;
+    MemoryCharge waveform_charge;
+  };
+  struct ChunkWork {
+    std::size_t req = 0;
+    std::size_t chunk_index = 0;
+    std::uint32_t t_len = 0;
+    std::span<const std::int32_t> input_ids;
+    float speed = 1.0F;
+    std::uint64_t seed = 0;
+    bool zero_noise = false;
+    std::array<float, 128> s_dec{};
+    std::array<float, 128> s_style{};
+    std::array<std::vector<std::byte>, 3> port_bytes;
+    std::vector<float> pred_out;
+    std::uint32_t f_len = 0;
+    std::uint32_t f2_len = 0;
+    std::uint32_t wav_len = 0;
+    std::uint32_t stft_frames = 0;
+    MemoryCharge chunk_charge;
+    std::vector<float> en_asr;
+    std::vector<float> acoustic_out;
+    std::vector<float> sine_waves;
+    std::vector<float> har_source;
+    std::vector<float> har;
+    std::shared_ptr<const std::vector<std::byte>> istft_bytes;
+  };
+
+  std::vector<ReqState> reqs(inputs.size());
+  std::vector<ChunkWork> all_chunks;
+
+  const auto item_live = [&](std::size_t r) -> bool {
+    if (inputs[r]->go_on && !inputs[r]->go_on()) return false;
+    if (go_on && !go_on()) return false;
+    return true;
+  };
+  const auto fail_req = [&](std::size_t r, api::Error err) {
+    if (!reqs[r].active) return;
+    reqs[r].active = false;
+    reqs[r].waveform.clear();
+    reqs[r].waveform.shrink_to_fit();
+    reqs[r].waveform_charge = {};
+    results[r] = std::unexpected(std::move(err));
+  };
 
   for (std::size_t r = 0; r < inputs.size(); ++r) {
     const FrameInput& item = *inputs[r];
-    const auto item_live = [&]() -> bool {
-      if (item.go_on && !item.go_on()) return false;
-      if (go_on && !go_on()) return false;
-      return true;
-    };
-    const auto cancel_err = [&]() {
-      return make_err(499, "speech cancelled during execution", "cancelled");
-    };
-    if (!item_live()) {
+    if (!item_live(r)) {
       results[r] = std::unexpected(cancel_err());
       continue;
     }
-
     // Load voice pack (cached per voice name).
     const std::vector<float>* pack = nullptr;
     {
@@ -1685,73 +1726,148 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
       }
       pack = &it->second;
     }
-
-    std::vector<float> waveform;
-    MemoryCharge waveform_charge;
-    std::optional<api::Error> item_error;
+    bool valid_chunks = true;
+    const std::size_t first_chunk = all_chunks.size();
     for (std::size_t ci = 0; ci < item.kokoro_chunks.size(); ++ci) {
-      if (!item_live()) {
-        item_error = cancel_err();
-        break;
-      }
       const auto& chunk = item.kokoro_chunks[ci];
       const auto t_len = static_cast<std::uint32_t>(chunk.input_ids.size());
       if (t_len < 3 || chunk.phoneme_count == 0 ||
           chunk.phoneme_count > chat::kKokoroVoiceRows) {
-        item_error = make_err(400, "invalid Kokoro phoneme chunk length", "invalid_request_error");
+        valid_chunks = false;
         break;
       }
-
+      ChunkWork cw;
+      cw.req = r;
+      cw.chunk_index = ci;
+      cw.t_len = t_len;
+      cw.input_ids = chunk.input_ids;
+      cw.speed = item.speed;
+      cw.seed = item.choice.seed + ci;
+      cw.zero_noise = item.kokoro_zero_noise;
       const std::size_t row_off =
           static_cast<std::size_t>(chunk.phoneme_count - 1) * chat::kKokoroStyleDim;
-      std::array<float, 128> s_dec{};
-      std::array<float, 128> s_style{};
-      std::copy_n(pack->data() + row_off, 128, s_dec.begin());
-      std::copy_n(pack->data() + row_off + 128, 128, s_style.begin());
+      std::copy_n(pack->data() + row_off, 128, cw.s_dec.begin());
+      std::copy_n(pack->data() + row_off + 128, 128, cw.s_style.begin());
+      all_chunks.push_back(std::move(cw));
+    }
+    if (!valid_chunks) {
+      all_chunks.resize(first_chunk);
+      results[r] = std::unexpected(
+          make_err(400, "invalid Kokoro phoneme chunk length", "invalid_request_error"));
+      continue;
+    }
+    reqs[r].active = true;
+  }
 
-      // Segment 0: Predictor (input_ids [1, T, 1, 1], port 0 = s_style [1, 1, 128, 1]).
-      std::vector<float> pred_out;
-      {
-        const std::array<components::SpatialInput, 1> port_specs{components::SpatialInput{
-            .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32}};
-        std::array<std::vector<std::byte>, 1> port_bytes;
-        const auto s_bytes = std::as_bytes(std::span<const float>(s_style));
-        port_bytes[0].assign(s_bytes.begin(), s_bytes.end());
+  const auto get_istft_bytes = [&](std::uint32_t stft_frames)
+      -> std::expected<std::shared_ptr<const std::vector<std::byte>>, std::string> {
+    static std::mutex cache_mu;
+    static std::map<std::uint32_t, std::shared_ptr<const std::vector<std::byte>>> cache;
+    const std::scoped_lock lock(cache_mu);
+    if (const auto it = cache.find(stft_frames); it != cache.end()) return it->second;
+    auto istft_c =
+        ir::MakeIstftConstants(chat::kKokoroStftNfft, chat::kKokoroStftHop, hann, stft_frames);
+    if (!istft_c) return std::unexpected(istft_c.error());
+    std::vector<float> packed;
+    packed.reserve(istft_c->basis.size() + istft_c->overlap.size() + istft_c->envelope.size());
+    packed.insert(packed.end(), istft_c->basis.begin(), istft_c->basis.end());
+    packed.insert(packed.end(), istft_c->overlap.begin(), istft_c->overlap.end());
+    packed.insert(packed.end(), istft_c->envelope.begin(), istft_c->envelope.end());
+    const auto raw = std::as_bytes(std::span<const float>(packed));
+    auto bytes = std::make_shared<std::vector<std::byte>>(raw.begin(), raw.end());
+    if (cache.size() >= 16) cache.erase(cache.begin());
+    cache.emplace(stft_frames, bytes);
+    return bytes;
+  };
+
+  constexpr std::size_t kWaveMax = components::kMaxSpatialOwners;
+  for (std::size_t first = 0; first < all_chunks.size(); first += kWaveMax) {
+    const std::size_t end = std::min(all_chunks.size(), first + kWaveMax);
+    std::vector<std::size_t> live;
+    live.reserve(end - first);
+    for (std::size_t idx = first; idx < end; ++idx) {
+      const std::size_t r = all_chunks[idx].req;
+      if (!reqs[r].active) continue;
+      if (!item_live(r)) {
+        fail_req(r, cancel_err());
+        continue;
+      }
+      live.push_back(idx);
+    }
+    if (live.empty()) continue;
+
+    const auto filter_live = [&]() {
+      std::erase_if(live, [&](std::size_t idx) {
+        const std::size_t r = all_chunks[idx].req;
+        if (!reqs[r].active) return true;
+        if (!item_live(r)) {
+          fail_req(r, cancel_err());
+          return true;
+        }
+        return false;
+      });
+    };
+
+    // Stage-by-stage execution across all live chunks in this wave: each stage
+    // runs every live chunk with owners=1 before switching to the next segment,
+    // so C2/C4 waves switch geometries only 4 times total and reuse the
+    // already-captured owners=1 CUDA graphs with zero multi-owner compile/capture
+    // stall and strict per-request error/cancel isolation.
+
+    // Segment 0: Predictor.
+    {
+      const std::array<components::SpatialInput, 1> port_specs{components::SpatialInput{
+          .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32}};
+      for (const std::size_t idx : live) {
+        auto& cw = all_chunks[idx];
+        const std::size_t r = cw.req;
+        if (!reqs[r].active) continue;
+        if (!item_live(r)) {
+          fail_req(r, cancel_err());
+          continue;
+        }
+        const auto s_bytes = std::as_bytes(std::span<const float>(cw.s_style));
+        cw.port_bytes[0].assign(s_bytes.begin(), s_bytes.end());
         const PipelineOwner owner{
-            .rows = t_len,
-            .staged = std::as_bytes(std::span<const std::int32_t>(chunk.input_ids)),
-            .shape = components::SpatialShape{1, t_len, 1, 1},
+            .rows = cw.t_len,
+            .staged = std::as_bytes(cw.input_ids),
+            .shape = components::SpatialShape{1, cw.t_len, 1, 1},
             .ports = port_specs,
-            .port_bytes = port_bytes,
+            .port_bytes = std::span<const std::vector<std::byte>>(cw.port_bytes.data(), 1),
             .segment = 0,
         };
-        auto out0 = RunSegment(std::span(&owner, 1), item_live);
+        auto out0 = RunSegment(std::span(&owner, 1), [&] { return item_live(r); });
         if (!out0) {
-          item_error = !item_live()
-                           ? cancel_err()
-                           : make_err(500, "kokoro predictor failed: " + out0.error(),
-                                      "server_error");
-          break;
+          fail_req(r, !item_live(r) ? cancel_err()
+                                    : make_err(500, "kokoro predictor failed: " + out0.error(),
+                                               "server_error"));
+          continue;
         }
-        pred_out = std::move(out0->front().values);
+        cw.pred_out = std::move(out0->front().values);
+        if (cw.pred_out.size() != std::size_t{cw.t_len} * 1202) {
+          fail_req(r, make_err(500, "kokoro predictor output size mismatch", "server_error"));
+        }
       }
-      if (pred_out.size() != std::size_t{t_len} * 1202) {
-        item_error = make_err(500, "kokoro predictor output size mismatch", "server_error");
-        break;
-      }
+    }
 
-      // Compute durations and build aligned [en, asr] of shape [F, 1, 1152, 1].
-      std::vector<std::uint32_t> pred_dur(t_len, 1);
+    filter_live();
+    if (live.empty()) continue;
+
+    // Host duration alignment + memory charge for each live chunk.
+    for (const std::size_t idx : live) {
+      auto& cw = all_chunks[idx];
+      if (!reqs[cw.req].active) continue;
+      std::vector<std::uint32_t> pred_dur(cw.t_len, 1);
       std::uint64_t total_frames = 0;
       bool bad_dur = false;
-      for (std::uint32_t t = 0; t < t_len; ++t) {
+      for (std::uint32_t t = 0; t < cw.t_len; ++t) {
         double dur = 0.0;
         for (std::uint32_t k = 0; k < 50; ++k) {
           const auto logit =
-              static_cast<double>(pred_out[(std::size_t{1152 + k} * t_len) + t]);
+              static_cast<double>(cw.pred_out[(std::size_t{1152 + k} * cw.t_len) + t]);
           dur += 1.0 / (1.0 + std::exp(-logit));
         }
-        dur /= static_cast<double>(item.speed);
+        dur /= static_cast<double>(cw.speed);
         if (!std::isfinite(dur) || dur > 65536.0) {
           bad_dur = true;
           break;
@@ -1761,205 +1877,244 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
         total_frames += pred_dur[t];
       }
       if (bad_dur || total_frames == 0 || total_frames > 65536) {
-        item_error = make_err(400, "kokoro predicted frame count out of bounds",
-                              "invalid_request_error");
-        break;
+        fail_req(cw.req, make_err(400, "kokoro predicted frame count out of bounds",
+                                  "invalid_request_error"));
+        continue;
       }
-      const auto f_len = static_cast<std::uint32_t>(total_frames);
-      const std::uint32_t f2_len = f_len * 2;
-      const std::uint32_t wav_len = f2_len * chat::kKokoroUpsampleScale;
-      const std::uint32_t stft_frames = (wav_len / chat::kKokoroStftHop) + 1;
+      cw.f_len = static_cast<std::uint32_t>(total_frames);
+      cw.f2_len = cw.f_len * 2;
+      cw.wav_len = cw.f2_len * chat::kKokoroUpsampleScale;
+      cw.stft_frames = (cw.wav_len / chat::kKokoroStftHop) + 1;
       const std::uint64_t istft_elems =
           (std::uint64_t{2} * ((chat::kKokoroStftNfft / 2) + 1) * chat::kKokoroStftNfft) +
-          (std::uint64_t{chat::kKokoroStftNfft} * chat::kKokoroStftNfft) + wav_len;
-
-      // Account for all per-chunk host intermediates: en_asr, acoustic_out,
-      // sine_waves, har_source, ForwardStft padded, har, istft_packed, and
-      // generator port_bytes copies.
-      MemoryCharge chunk_charge;
+          (std::uint64_t{chat::kKokoroStftNfft} * chat::kKokoroStftNfft) + cw.wav_len;
       const std::uint64_t host_bytes =
-          (std::uint64_t{f_len} * 1152 * sizeof(float)) +
-          (std::uint64_t{f2_len} * 513 * sizeof(float)) +
-          (std::uint64_t{wav_len} * chat::kKokoroHarmonics * sizeof(float)) +
-          (std::uint64_t{wav_len} * sizeof(float)) +
-          ((std::uint64_t{wav_len} + chat::kKokoroStftNfft) * sizeof(float)) +
-          (std::uint64_t{stft_frames} * 22 * sizeof(float) * 2) +
+          (std::uint64_t{cw.f_len} * 1152 * sizeof(float)) +
+          (std::uint64_t{cw.f2_len} * 513 * sizeof(float)) +
+          (std::uint64_t{cw.wav_len} * chat::kKokoroHarmonics * sizeof(float)) +
+          (std::uint64_t{cw.wav_len} * sizeof(float)) +
+          ((std::uint64_t{cw.wav_len} + chat::kKokoroStftNfft) * sizeof(float)) +
+          (std::uint64_t{cw.stft_frames} * 22 * sizeof(float) * 2) +
           (istft_elems * sizeof(float) * 2) + (std::uint64_t{128} * sizeof(float) * 2);
-      if (memory != nullptr && !chunk_charge.Add(*memory, host_bytes)) {
-        item_error = api::MemoryRefusal(*memory, host_bytes, "kokoro synthesis chunk");
-        break;
+      if (memory != nullptr && !cw.chunk_charge.Add(*memory, host_bytes)) {
+        fail_req(cw.req, api::MemoryRefusal(*memory, host_bytes, "kokoro synthesis chunk"));
+        continue;
       }
-
-      std::vector<float> en_asr(std::size_t{f_len} * 1152, 0.0F);
+      cw.en_asr.assign(std::size_t{cw.f_len} * 1152, 0.0F);
       for (std::uint32_t c = 0; c < 1152; ++c) {
-        float* dst = en_asr.data() + (std::size_t{c} * f_len);
-        const float* src = pred_out.data() + (std::size_t{c} * t_len);
+        float* dst = cw.en_asr.data() + (std::size_t{c} * cw.f_len);
+        const float* src = cw.pred_out.data() + (std::size_t{c} * cw.t_len);
         std::size_t off = 0;
-        for (std::uint32_t t = 0; t < t_len; ++t) {
+        for (std::uint32_t t = 0; t < cw.t_len; ++t) {
           std::fill_n(dst + off, pred_dur[t], src[t]);
           off += pred_dur[t];
         }
       }
-      pred_out.clear();
-      pred_out.shrink_to_fit();
+      cw.pred_out.clear();
+      cw.pred_out.shrink_to_fit();
+    }
 
-      if (!item_live()) {
-        item_error = cancel_err();
-        break;
-      }
+    filter_live();
+    if (live.empty()) continue;
 
-      // Segment 1: Acoustic (en_asr [F, 1, 1152, 1], port 0 = s_style, port 1 = s_dec).
-      std::vector<float> acoustic_out;
-      {
-        const std::array<components::SpatialInput, 2> port_specs{
-            components::SpatialInput{
-                .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
-            components::SpatialInput{
-                .owner = 0, .slot = 1, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
-        };
-        std::array<std::vector<std::byte>, 2> port_bytes;
-        const auto s0 = std::as_bytes(std::span<const float>(s_style));
-        const auto s1 = std::as_bytes(std::span<const float>(s_dec));
-        port_bytes[0].assign(s0.begin(), s0.end());
-        port_bytes[1].assign(s1.begin(), s1.end());
+    // Segment 1: Acoustic.
+    {
+      const std::array<components::SpatialInput, 2> port_specs{
+          components::SpatialInput{
+              .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
+          components::SpatialInput{
+              .owner = 0, .slot = 1, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
+      };
+      for (const std::size_t idx : live) {
+        auto& cw = all_chunks[idx];
+        const std::size_t r = cw.req;
+        if (!reqs[r].active) continue;
+        if (!item_live(r)) {
+          fail_req(r, cancel_err());
+          continue;
+        }
+        const auto s0 = std::as_bytes(std::span<const float>(cw.s_style));
+        const auto s1 = std::as_bytes(std::span<const float>(cw.s_dec));
+        cw.port_bytes[0].assign(s0.begin(), s0.end());
+        cw.port_bytes[1].assign(s1.begin(), s1.end());
         const PipelineOwner owner{
-            .rows = f_len,
-            .staged = std::as_bytes(std::span<const float>(en_asr)),
-            .shape = components::SpatialShape{f_len, 1, 1152, 1},
+            .rows = cw.f_len,
+            .staged = std::as_bytes(std::span<const float>(cw.en_asr)),
+            .shape = components::SpatialShape{cw.f_len, 1, 1152, 1},
             .ports = port_specs,
-            .port_bytes = port_bytes,
+            .port_bytes = std::span<const std::vector<std::byte>>(cw.port_bytes.data(), 2),
             .segment = 1,
         };
-        auto out1 = RunSegment(std::span(&owner, 1), item_live);
+        auto out1 = RunSegment(std::span(&owner, 1), [&] { return item_live(r); });
+        cw.en_asr.clear();
+        cw.en_asr.shrink_to_fit();
         if (!out1) {
-          item_error = !item_live()
-                           ? cancel_err()
-                           : make_err(500, "kokoro acoustic stage failed: " + out1.error(),
-                                      "server_error");
-          break;
+          fail_req(r, !item_live(r) ? cancel_err()
+                                    : make_err(500, "kokoro acoustic stage failed: " + out1.error(),
+                                               "server_error"));
+          continue;
         }
-        acoustic_out = std::move(out1->front().values);
-      }
-      if (acoustic_out.size() != std::size_t{f2_len} * 513) {
-        item_error = make_err(500, "kokoro acoustic output size mismatch", "server_error");
-        break;
-      }
-      if (!item_live()) {
-        item_error = cancel_err();
-        break;
-      }
-
-      const std::span<const float> dec_x(acoustic_out.data(), std::size_t{f2_len} * 512);
-      const std::span<const float> f0_pred(acoustic_out.data() + (std::size_t{f2_len} * 512),
-                                           f2_len);
-
-      // Host SineGen -> Segment 2 (source: m_source.l_linear + tanh).
-      const auto sine_waves =
-          chat::KokoroSineGen(f0_pred, item.choice.seed + ci, item.kokoro_zero_noise);
-      std::vector<float> har_source;
-      {
-        const PipelineOwner owner{
-            .rows = wav_len,
-            .staged = std::as_bytes(std::span<const float>(sine_waves)),
-            .shape = components::SpatialShape{wav_len, 1, chat::kKokoroHarmonics, 1},
-            .segment = 2,
-        };
-        auto out2 = RunSegment(std::span(&owner, 1), item_live);
-        if (!out2) {
-          item_error = !item_live()
-                           ? cancel_err()
-                           : make_err(500, "kokoro source stage failed: " + out2.error(),
-                                      "server_error");
-          break;
+        cw.acoustic_out = std::move(out1->front().values);
+        if (cw.acoustic_out.size() != std::size_t{cw.f2_len} * 513) {
+          fail_req(r, make_err(500, "kokoro acoustic output size mismatch", "server_error"));
         }
-        har_source = std::move(out2->front().values);
       }
-      if (har_source.size() != wav_len) {
-        item_error = make_err(500, "kokoro source output size mismatch", "server_error");
-        break;
-      }
-      if (!item_live()) {
-        item_error = cancel_err();
-        break;
-      }
+    }
 
-      // Host forward STFT + cached packed iSTFT constants -> Segment 3 (generator).
-      const auto har = chat::KokoroForwardStft(har_source);
-      std::vector<float> istft_packed;
-      {
-        static std::mutex cache_mu;
-        static std::map<std::uint32_t, std::vector<float>> cache;
-        std::scoped_lock lock(cache_mu);
-        if (const auto it = cache.find(stft_frames); it != cache.end()) {
-          istft_packed = it->second;
-        } else {
-          auto istft_c = ir::MakeIstftConstants(chat::kKokoroStftNfft, chat::kKokoroStftHop, hann,
-                                                stft_frames);
-          if (!istft_c) {
-            item_error = make_err(500, "kokoro istft constants: " + istft_c.error(), "server_error");
+    filter_live();
+    if (live.empty()) continue;
+
+    // Probe segment 2's 10-float affine source weights (9 weights + 1 bias) once
+    // per load so SineGen + source projection + tanh run fused on the host with
+    // zero 9x intermediate buffer or GPU round-trip.
+    if (!kokoro_source_probed_) {
+      kokoro_source_probed_ = true;
+      constexpr std::uint32_t kProbeRows = chat::kKokoroHarmonics + 1;
+      constexpr float kProbeEps = 0.01F;
+      std::vector<float> probe_in(std::size_t{kProbeRows} * chat::kKokoroHarmonics, 0.0F);
+      for (std::uint32_t h = 0; h < chat::kKokoroHarmonics; ++h) {
+        probe_in[(std::size_t{h} * kProbeRows) + (h + 1)] = kProbeEps;
+      }
+      const PipelineOwner probe_owner{
+          .rows = kProbeRows,
+          .staged = std::as_bytes(std::span<const float>(probe_in)),
+          .shape = components::SpatialShape{kProbeRows, 1, chat::kKokoroHarmonics, 1},
+          .segment = 2,
+      };
+      if (auto probe_out = RunSegment(std::span(&probe_owner, 1), go_on);
+          probe_out && probe_out->front().values.size() == kProbeRows) {
+        const auto& y = probe_out->front().values;
+        bool ok = std::isfinite(y[0]) && std::abs(y[0]) < 0.99F;
+        const double b = ok ? std::atanh(static_cast<double>(y[0])) : 0.0;
+        std::array<float, chat::kKokoroHarmonics> w{};
+        for (std::uint32_t h = 0; ok && h < chat::kKokoroHarmonics; ++h) {
+          if (!std::isfinite(y[h + 1]) || std::abs(y[h + 1]) >= 0.99F) {
+            ok = false;
             break;
           }
-          istft_packed.reserve(istft_c->basis.size() + istft_c->overlap.size() +
-                               istft_c->envelope.size());
-          istft_packed.insert(istft_packed.end(), istft_c->basis.begin(), istft_c->basis.end());
-          istft_packed.insert(istft_packed.end(), istft_c->overlap.begin(), istft_c->overlap.end());
-          istft_packed.insert(istft_packed.end(), istft_c->envelope.begin(),
-                              istft_c->envelope.end());
-          if (cache.size() >= 16) cache.erase(cache.begin());
-          cache.emplace(stft_frames, istft_packed);
+          w[h] = static_cast<float>((std::atanh(static_cast<double>(y[h + 1])) - b) / kProbeEps);
+        }
+        if (ok) {
+          kokoro_source_weights_ = w;
+          kokoro_source_bias_ = static_cast<float>(b);
+          kokoro_source_ready_ = true;
         }
       }
+    }
+    // Host SineGen -> Segment 2 (fused on host when probed, else GPU fallback).
+    {
+      for (const std::size_t idx : live) {
+        auto& cw = all_chunks[idx];
+        const std::size_t r = cw.req;
+        if (!reqs[r].active) continue;
+        if (!item_live(r)) {
+          fail_req(r, cancel_err());
+          continue;
+        }
+        const std::span<const float> f0_pred(
+            cw.acoustic_out.data() + (std::size_t{cw.f2_len} * 512), cw.f2_len);
+        if (kokoro_source_ready_) {
+          cw.har_source = chat::KokoroSineSource(f0_pred, cw.seed, cw.zero_noise,
+                                                 kokoro_source_weights_, kokoro_source_bias_);
+          continue;
+        }
+        cw.sine_waves = chat::KokoroSineGen(f0_pred, cw.seed, cw.zero_noise);
+        const PipelineOwner owner{
+            .rows = cw.wav_len,
+            .staged = std::as_bytes(std::span<const float>(cw.sine_waves)),
+            .shape = components::SpatialShape{cw.wav_len, 1, chat::kKokoroHarmonics, 1},
+            .segment = 2,
+        };
+        auto out2 = RunSegment(std::span(&owner, 1), [&] { return item_live(r); });
+        cw.sine_waves.clear();
+        cw.sine_waves.shrink_to_fit();
+        if (!out2) {
+          fail_req(r, !item_live(r) ? cancel_err()
+                                    : make_err(500, "kokoro source stage failed: " + out2.error(),
+                                               "server_error"));
+          continue;
+        }
+        cw.har_source = std::move(out2->front().values);
+        if (cw.har_source.size() != cw.wav_len) {
+          fail_req(r, make_err(500, "kokoro source output size mismatch", "server_error"));
+        }
+      }
+    }
 
-      {
+    filter_live();
+    if (live.empty()) continue;
+
+    // Host forward STFT + cached packed iSTFT constants -> Segment 3 (generator).
+    {
+      for (const std::size_t idx : live) {
+        auto& cw = all_chunks[idx];
+        const std::size_t r = cw.req;
+        if (!reqs[r].active) continue;
+        if (!item_live(r)) {
+          fail_req(r, cancel_err());
+          continue;
+        }
+        cw.har = chat::KokoroForwardStft(cw.har_source);
+        cw.har_source.clear();
+        cw.har_source.shrink_to_fit();
+        auto istft_b = get_istft_bytes(cw.stft_frames);
+        if (!istft_b) {
+          fail_req(r, make_err(500, "kokoro istft constants: " + istft_b.error(), "server_error"));
+          continue;
+        }
+        cw.istft_bytes = std::move(*istft_b);
+        const std::size_t istft_floats = cw.istft_bytes->size() / sizeof(float);
         const std::array<components::SpatialInput, 3> port_specs{
             components::SpatialInput{
                 .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
             components::SpatialInput{.owner = 0,
                                      .slot = 1,
-                                     .shape = {stft_frames, 1, 22, 1},
+                                     .shape = {cw.stft_frames, 1, 22, 1},
                                      .encoding = format::Encoding::kF32},
             components::SpatialInput{.owner = 0,
                                      .slot = 2,
-                                     .shape = {istft_packed.size(), 1, 1, 1},
+                                     .shape = {istft_floats, 1, 1, 1},
                                      .encoding = format::Encoding::kF32},
         };
-        std::array<std::vector<std::byte>, 3> port_bytes;
-        const auto s_b = std::as_bytes(std::span<const float>(s_dec));
-        const auto h_b = std::as_bytes(std::span<const float>(har));
-        const auto i_b = std::as_bytes(std::span<const float>(istft_packed));
-        port_bytes[0].assign(s_b.begin(), s_b.end());
-        port_bytes[1].assign(h_b.begin(), h_b.end());
-        port_bytes[2].assign(i_b.begin(), i_b.end());
+        const auto s_b = std::as_bytes(std::span<const float>(cw.s_dec));
+        const auto h_b = std::as_bytes(std::span<const float>(cw.har));
+        cw.port_bytes[0].assign(s_b.begin(), s_b.end());
+        cw.port_bytes[1].assign(h_b.begin(), h_b.end());
+        cw.port_bytes[2] = *cw.istft_bytes;
+        const std::span<const float> dec_x(cw.acoustic_out.data(), std::size_t{cw.f2_len} * 512);
         const PipelineOwner owner{
-            .rows = f2_len,
+            .rows = cw.f2_len,
             .staged = std::as_bytes(dec_x),
-            .shape = components::SpatialShape{f2_len, 1, 512, 1},
+            .shape = components::SpatialShape{cw.f2_len, 1, 512, 1},
             .ports = port_specs,
-            .port_bytes = port_bytes,
+            .port_bytes = cw.port_bytes,
             .segment = 3,
         };
-        auto out3 = RunSegment(std::span(&owner, 1), item_live);
+        auto out3 = RunSegment(std::span(&owner, 1), [&] { return item_live(r); });
         if (!out3) {
-          item_error = !item_live()
-                           ? cancel_err()
-                           : make_err(500, "kokoro generator stage failed: " + out3.error(),
-                                      "server_error");
-          break;
+          fail_req(r, !item_live(r)
+                          ? cancel_err()
+                          : make_err(500, "kokoro generator stage failed: " + out3.error(),
+                                     "server_error"));
+          continue;
         }
         const auto& wav = out3->front().values;
         const std::uint64_t wav_bytes = std::uint64_t{wav.size()} * sizeof(float);
-        if (memory != nullptr && !waveform_charge.Add(*memory, wav_bytes)) {
-          item_error = api::MemoryRefusal(*memory, wav_bytes, "kokoro cumulative waveform");
-          break;
+        if (memory != nullptr && !reqs[r].waveform_charge.Add(*memory, wav_bytes)) {
+          fail_req(r, api::MemoryRefusal(*memory, wav_bytes, "kokoro cumulative waveform"));
+          continue;
         }
-        waveform.insert(waveform.end(), wav.begin(), wav.end());
+        reqs[r].waveform.insert(reqs[r].waveform.end(), wav.begin(), wav.end());
       }
     }
-    if (item_error) {
-      results[r] = std::unexpected(std::move(*item_error));
-    } else {
-      results[r] = std::move(waveform);
+    // Release per-wave chunk scratch before starting the next wave.
+    for (std::size_t idx = first; idx < end; ++idx) {
+      all_chunks[idx] = {};
     }
+  }
+
+  for (std::size_t r = 0; r < inputs.size(); ++r) {
+    if (reqs[r].active) results[r] = std::move(reqs[r].waveform);
   }
   return results;
 }
