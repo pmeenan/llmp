@@ -6622,5 +6622,138 @@ TEST(Components, FfnMoeDualRouterGroupTopKAndSpatial) {
   EXPECT_EQ(shapes->size(), 10U);
 }
 
+TEST(ComponentsTest, DsparkMarkovMatchesReferenceAtSingleAndMultiSlot) {
+  // Verify head.linear with markov_w1/markov_w2 (with and without conf_proj)
+  // matches the scalar FP64 reference for both single-segment (C1) and uniform
+  // multi-segment (C2) batched Markov steps.
+  const std::uint64_t width = 16;
+  const std::uint64_t vocab = 32;
+  const std::uint64_t rank = 8;
+  StageFacts facts{.width = width, .context = 256};
+
+  for (const bool with_conf : {false, true}) {
+    auto head = MakeInstance(C("head.linear", {P("gather", ParamValue(false)),
+                                               P("markov", ParamValue(true)),
+                                               P("confidence", ParamValue(with_conf))}),
+                             facts, Site::kOutput, 0, 1);
+    ASSERT_TRUE(head.has_value()) << head.error();
+
+    const std::uint16_t r_weight = *RoleIndex(*head->def, "weight");
+    const std::uint16_t r_w1 = *RoleIndex(*head->def, "markov_w1");
+    const std::uint16_t r_w2 = *RoleIndex(*head->def, "markov_w2");
+    const std::uint16_t r_conf = *RoleIndex(*head->def, "conf_proj");
+    std::vector<format::TensorFormat> formats(head->def->roles.size(), Vector(1));
+    formats[r_weight] = Matrix(Encoding::kF32, width, vocab);
+    formats[r_w1] = Matrix(Encoding::kF32, rank, vocab);
+    formats[r_w2] = Matrix(Encoding::kF32, rank, vocab);
+    formats[r_conf] = Matrix(Encoding::kF32, width + rank, 1);
+
+    std::vector<std::vector<float>> weights(formats.size());
+    for (const std::uint16_t r : {r_weight, r_w1, r_w2, r_conf}) {
+      const std::size_t n = formats[r].shape.ne[0] * formats[r].shape.ne[1];
+      weights[r].resize(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        weights[r][i] = 0.1F * std::sin(static_cast<float>((r + 1) * 97 + (i * 13)) * 0.041F);
+      }
+    }
+
+    for (const std::size_t segs : {std::size_t{1}, std::size_t{2}}) {
+      planner::StepShape shape{};
+      std::vector<SegmentRows> seg_rows;
+      std::vector<std::int32_t> tokens;
+      std::vector<RefSegment> ref_segs;
+      for (std::size_t s = 0; s < segs; ++s) {
+        const auto past = static_cast<std::uint32_t>(10 + (s * 5));
+        shape.segments.push_back(Seg(static_cast<std::uint8_t>(s), 3, past, 256, 3));
+        seg_rows.push_back({.first_row = static_cast<std::uint32_t>(s * 3),
+                            .rows = 3,
+                            .past = past,
+                            .read_cells = 256,
+                            .outputs = 3});
+        ref_segs.push_back({.rows = 3, .outputs = 3});
+        tokens.push_back(static_cast<std::int32_t>(2 + (s * 9)));
+        tokens.push_back(0);
+        tokens.push_back(0);
+      }
+      const std::size_t total_rows = segs * 3;
+      std::vector<float> stream_f32(width * total_rows);
+      std::vector<double> stream_f64(width * total_rows);
+      for (std::size_t i = 0; i < stream_f32.size(); ++i) {
+        stream_f32[i] = 0.25F * std::cos(static_cast<float>(i * 19 + 3) * 0.067F);
+        stream_f64[i] = stream_f32[i];
+      }
+
+      RefIO ref_io{.instance = &*head,
+                   .segments = ref_segs,
+                   .tokens = tokens,
+                   .stream = stream_f64,
+                   .weights = weights,
+                   .greedy = true};
+      ASSERT_TRUE(head->def->reference(ref_io).has_value());
+      ASSERT_EQ(ref_io.logits.size(), total_rows * vocab);
+      ASSERT_EQ(ref_io.tokens_out.size(), total_rows);
+      if (with_conf) ASSERT_EQ(ref_io.confidence_out.size(), total_rows);
+
+      ir::Builder b;
+      StepContext ctx(b, seg_rows, true);
+      std::vector<ir::TensorId> w_ids(formats.size());
+      for (const std::uint16_t r : {r_weight, r_w1, r_w2, r_conf}) {
+        w_ids[r] =
+            b.Weight(formats[r], ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
+                     head->def->roles[r].name);
+      }
+      const ir::TensorId stream_id =
+          b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, total_rows})), "stream");
+      Fragment frag{.b = b,
+                    .instance = *head,
+                    .step = ctx,
+                    .stream = stream_id,
+                    .weight = [&](std::uint16_t role) { return w_ids.at(role); }};
+      auto emitted = head->def->emit(frag);
+      ASSERT_TRUE(emitted.has_value()) << emitted.error();
+      ASSERT_TRUE(emitted->logits.valid());
+      ASSERT_TRUE(emitted->greedy.valid());
+      b.Output(emitted->logits);
+      b.Output(emitted->greedy);
+      if (with_conf) {
+        ASSERT_TRUE(emitted->confidence.valid());
+        b.Output(emitted->confidence);
+      }
+      const std::vector<StepInput> step_inputs = ctx.TakeInputs();
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+      auto exec = ref::Executor::Create(*graph);
+      ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+      for (const std::uint16_t r : {r_weight, r_w1, r_w2, r_conf}) {
+        ASSERT_TRUE(exec->BindValues(w_ids[r], weights[r]));
+      }
+      ASSERT_TRUE(exec->BindValues(stream_id, stream_f32));
+      for (const StepInput& input : step_inputs) {
+        auto values = InputValues(input, shape, tokens);
+        ASSERT_TRUE(values.has_value()) << values.error();
+        ASSERT_TRUE(exec->BindInts(input.tensor, *values));
+      }
+      ASSERT_TRUE(exec->Run().has_value());
+
+      auto got_logits = exec->Values(emitted->logits);
+      ASSERT_TRUE(got_logits.has_value());
+      EXPECT_LE(Gap(*got_logits, ref_io.logits), 1e-5);
+      auto got_tokens = exec->Ints(emitted->greedy);
+      ASSERT_TRUE(got_tokens.has_value());
+      ASSERT_EQ(got_tokens->size(), ref_io.tokens_out.size());
+      for (std::size_t i = 0; i < got_tokens->size(); ++i) {
+        EXPECT_EQ((*got_tokens)[i], ref_io.tokens_out[i])
+            << "with_conf=" << with_conf << " segs=" << segs << " i=" << i;
+      }
+      if (with_conf) {
+        auto got_conf = exec->Values(emitted->confidence);
+        ASSERT_TRUE(got_conf.has_value());
+        EXPECT_LE(Gap(*got_conf, ref_io.confidence_out), 1e-5);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components

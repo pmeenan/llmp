@@ -644,7 +644,6 @@ std::expected<ir::TensorId, std::string> SelectorWalk(Fragment& f, ir::TensorId 
   const ir::TensorDesc gd = Desc(b, gates);
   const ir::TensorDesc sd = Desc(b, successors);
   const ir::TensorDesc ud = Desc(b, unary);
-  const float neg_inf = -std::numeric_limits<float>::infinity();
   ir::TensorId joined{};
   std::uint64_t col = 0;
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
@@ -669,17 +668,14 @@ std::expected<ir::TensorId, std::string> SelectorWalk(Fragment& f, ir::TensorId 
       const ir::TensorId unary_i = b.View(
           unary, scores_shape, ViewStrides(ud.nb[0], ud.nb[1], 0, scores_shape), col * ud.nb[1]);
       const ir::TensorId scores = b.Add(b.MatMul(succ, conditioned), unary_i);
-      // The scores at the candidates' entries of a row of -inf.
       const ir::TensorId cand_i =
-          b.View(candidates, Shape({k}), {4, 4 * k, 4 * k, 4 * k}, col * k * 4);
-      const ir::TensorId row = b.CacheStore(b.Fill(Shape({1, vocab, 1, 1}), neg_inf),
-                                            b.Reshape(scores, Shape({1, k, 1, 1})), cand_i);
-      const ir::TensorId realized = b.Reshape(row, Shape({vocab, 1}));
-      prev = b.Argmax(realized, ir::ArgmaxNan::kIgnore);
-      walked = walked.valid() ? b.Concat(walked, realized, 1) : realized;
+          b.View(candidates, Shape({1, k}), {4, 4, 4 * k, 4 * k}, col * k * 4);
+      const ir::TensorId best = b.Argmax(scores, ir::ArgmaxNan::kIgnore);
+      prev = b.Reshape(b.GetRows(cand_i, best), Shape({1}));
+      walked = walked.valid() ? b.Concat(walked, prev, 0) : prev;
     }
     b.SetJoined();
-    joined = joined.valid() ? b.Concat(joined, walked, 1) : walked;
+    joined = joined.valid() ? b.Concat(joined, walked, 0) : walked;
   }
   if (col != outputs) return std::unexpected("a candidate selector's outputs are not its rows'");
   return joined;
@@ -714,6 +710,68 @@ std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, i
       return std::unexpected("conf_inp shape must match stage width and step rows");
     }
     conf_col = Shape({cd.ne(0), 1});
+  }
+  const auto segs = f.step.segments();
+  const bool uniform =
+      segs.size() > 1 && segs[0].rows > 0 &&
+      std::ranges::all_of(segs, [&](const SegmentRows& s) { return s.rows == segs[0].rows; });
+  if (uniform) {
+    // Batch each Markov step across all active segments so kMarkovW2 is read
+    // once per draft position instead of once per (segment, position).
+    const std::uint64_t s_count = segs.size();
+    const std::uint32_t steps = segs[0].rows;
+    ir::TensorId prev{};
+    for (std::uint64_t si = 0; si < s_count; ++si) {
+      const ir::TensorId p =
+          b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{segs[si].first_row} * 4);
+      prev = prev.valid() ? b.Concat(prev, p, 0) : p;
+    }
+    std::vector<ir::TensorId> step_cols;
+    step_cols.reserve(steps);
+    std::vector<ir::TensorId> step_confs;
+    if (conf) step_confs.reserve(steps);
+    for (std::uint32_t i = 0; i < steps; ++i) {
+      ir::TensorId base_i{};
+      for (std::uint64_t si = 0; si < s_count; ++si) {
+        const ir::TensorId c = b.View(logits, column, ViewStrides(ld.nb[0], ld.nb[1], 0, column),
+                                      (std::uint64_t{segs[si].first_row} + i) * ld.nb[1]);
+        base_i = base_i.valid() ? b.Concat(base_i, c, 1) : c;
+      }
+      const ir::TensorId row = b.GetRows(f.Weight(kMarkovW1), prev);
+      const ir::TensorId bias = b.MatMul(f.Weight(kMarkovW2), row);
+      const ir::TensorId col = b.Add(base_i, bias);
+      step_cols.push_back(col);
+      if (conf) {
+        ir::TensorId h_i{};
+        for (std::uint64_t si = 0; si < s_count; ++si) {
+          const ir::TensorId h =
+              b.View(conf_inp, conf_col, ViewStrides(cd.nb[0], cd.nb[1], 0, conf_col),
+                     (std::uint64_t{segs[si].first_row} + i) * cd.nb[1]);
+          h_i = h_i.valid() ? b.Concat(h_i, h, 1) : h;
+        }
+        const ir::TensorId feat = b.Concat(h_i, row, 0);
+        step_confs.push_back(b.Unary(b.MatMul(f.Weight(kConfProj), feat), ir::UnaryFn::kSigmoid));
+      }
+      if (i + 1 < steps) prev = b.Argmax(col);
+    }
+    ir::TensorId joined{};
+    ir::TensorId joined_conf{};
+    const format::Shape c1 = Shape({1, 1});
+    for (std::uint64_t si = 0; si < s_count; ++si) {
+      for (std::uint32_t i = 0; i < steps; ++i) {
+        const ir::TensorDesc sd = Desc(b, step_cols[i]);
+        const ir::TensorId c =
+            b.View(step_cols[i], column, ViewStrides(sd.nb[0], sd.nb[1], 0, column), si * sd.nb[1]);
+        joined = joined.valid() ? b.Concat(joined, c, 1) : c;
+        if (conf) {
+          const ir::TensorDesc scd = Desc(b, step_confs[i]);
+          const ir::TensorId cc =
+              b.View(step_confs[i], c1, ViewStrides(scd.nb[0], scd.nb[1], 0, c1), si * scd.nb[1]);
+          joined_conf = joined_conf.valid() ? b.Concat(joined_conf, cc, 1) : cc;
+        }
+      }
+    }
+    return MarkovOut{.logits = joined, .confidence = joined_conf};
   }
   ir::TensorId joined{};
   ir::TensorId joined_conf{};
@@ -1021,7 +1079,7 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     if (f.step.greedy()) {
       auto walked = SelectorWalk(f, logits, rows);
       if (!walked) return std::unexpected(walked.error());
-      out.greedy = b.Argmax(*walked, ir::ArgmaxNan::kIgnore);
+      out.greedy = *walked;
     }
     return out;
   }

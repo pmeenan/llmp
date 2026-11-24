@@ -696,6 +696,48 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
   }
 
+  // In a joined multi-slot wave with a single adaptive autoregressive drafter,
+  // harmonize per-slot depths to the wave's maximum requested depth (bounded by
+  // each slot's context/reply room). Mixed depths within one joined wave save
+  // neither target weight bandwidth nor draft passes while multiplying unique
+  // verify/draft plan and CUDA graph shapes by 2^C.
+  if (work.size() > 1 && drafters == 1 && !policy_.depth &&
+      mode_.drafters[0].shape == DrafterSpec::Shape::kAutoregressive &&
+      mode_.drafters[0].adaptive && mode_.drafters[0].shared_wave_depth == 0) {
+    const DrafterSpec& spec = mode_.drafters[0];
+    std::uint32_t wave_depth = 0;
+    for (const Unit& u : units) {
+      if (u.live && u.depth[0] > wave_depth) wave_depth = u.depth[0];
+    }
+    if (wave_depth > 0) {
+      const std::uint32_t context = slots.context(spec.stage);
+      for (std::size_t i = 0; i < work.size(); ++i) {
+        Unit& u = units[i];
+        if (!u.live || u.depth[0] == 0 || u.depth[0] >= wave_depth) continue;
+        const std::uint32_t room =
+            u.positions < context ? std::min(target_context, context) - u.positions : 0;
+        const std::uint32_t budget =
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                {work[i].left, target_context - u.positions, mode_.verify_rows()})) -
+            1;
+        const std::uint32_t harmonized = spec.draft_before_limit
+                                             ? std::min(wave_depth, room)
+                                             : std::min({wave_depth, budget, room});
+        if (harmonized > u.depth[0]) {
+          u.depth[0] = harmonized;
+          if (spec.draft_before_limit) {
+            u.full_cut = wave_depth > room;
+            u.full_depth = harmonized;
+            u.full[0] = !u.full_cut;
+          } else {
+            u.full[0] = harmonized == wave_depth && !u.full_cut;
+          }
+          if (any_history) u.history.reserve(work[i].history.size() + harmonized);
+        }
+      }
+    }
+  }
+
   if (policy_.history_probe) {
     for (std::size_t i = 0; i < work.size(); ++i)
       if (units[i].live) policy_.history_probe(work[i].slot, work[i].history);

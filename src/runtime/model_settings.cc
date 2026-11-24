@@ -514,12 +514,29 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
       return std::ranges::any_of(layer.components,
                                  [](const spec::ComponentRef& c) { return c.kind == "ffn.moe"; });
     });
+    if (!facts.has_moe) {
+      std::uint64_t t_bytes = 0;
+      for (const ja::Resource& r : target.resources()) t_bytes += r.bytes.value();
+      facts.target_weight_bytes = t_bytes;
+    }
+    if (drafter != nullptr) {
+      std::uint64_t d_bytes = 0;
+      for (const ja::Resource& r : drafter->resources()) d_bytes += r.bytes.value();
+      facts.drafter_weight_bytes = d_bytes;
+    }
     if (drafter != nullptr) {
       const auto compose = [&]() -> std::expected<base::Sha256Digest, std::string> {
         const auto& serving = Recipe(facts.architecture, facts.container);
-        auto prepared = PreparedDrafterComposition::Make(
-            target, model, admitted->source, *drafter, *drafter_admitted, facts.vocabulary,
-            draft_vocab.value_or(serving.default_draft_vocab));
+        constexpr std::uint32_t kDefaultMtpDraftVocab = 98304;
+        const std::uint32_t default_vocab =
+            serving.default_draft_vocab != 0
+                ? serving.default_draft_vocab
+                : (facts.drafter_mtp && facts.vocabulary > kDefaultMtpDraftVocab
+                       ? kDefaultMtpDraftVocab
+                       : 0U);
+        auto prepared = PreparedDrafterComposition::Make(target, model, admitted->source, *drafter,
+                                                         *drafter_admitted, facts.vocabulary,
+                                                         draft_vocab.value_or(default_vocab));
         if (!prepared) return Error(prepared.error());
         if (facts.drafter_mtp) facts.composed_draft_vocab = (*prepared)->vocabulary();
         facts.drafter_head_rows = (*prepared)->available_vocabulary();
@@ -1240,8 +1257,16 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.wave_kept = by_width("wave_kept", cal.wave_kept);
   s.plain_wave_ms = by_width("plain_wave_ms", cal.plain_wave_ms);
   // MTP head extent and wave preferences.
+  constexpr std::uint32_t kDefaultMtpDraftVocab = 98304;
+  const std::optional<std::uint32_t> derived_draft_vocab =
+      recipe.default_draft_vocab == 0 && facts.drafter_mtp && speculative &&
+              facts.vocabulary > kDefaultMtpDraftVocab
+          ? std::optional<std::uint32_t>{kDefaultMtpDraftVocab}
+          : std::nullopt;
   s.draft_vocab = Pick<std::uint32_t>(U32(entry.Integer("draft_vocab")), basis("draft_vocab"), {},
-                                      {}, {}, {}, recipe.default_draft_vocab, "measured on a GB10");
+                                      {}, derived_draft_vocab,
+                                      "derived MTP draft head prefix for >96K vocabularies",
+                                      recipe.default_draft_vocab, "measured on a GB10");
   // Settings report the same actual prefix bound as prepared execution.
   const auto head_rows =
       facts.drafter_head_rows ? facts.drafter_head_rows : facts.drafter_selected_rows;
@@ -1265,9 +1290,18 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
           (s.draft_vocab.value == 0 ? head_rows.value_or(facts.vocabulary) : s.draft_vocab.value))
     return Error("artifact facts were derived for a different draft vocabulary");
 
+  std::optional<double> derived_depth_cost;
+  if (recipe.default_depth_cost_ratio == 0 && facts.drafter_mtp && !facts.has_moe &&
+      facts.target_weight_bytes > 0 && facts.drafter_weight_bytes > 0 && s.draft_rows.value >= 3) {
+    const auto t = static_cast<double>(facts.target_weight_bytes);
+    const auto d = static_cast<double>(facts.drafter_weight_bytes);
+    const auto k = static_cast<double>(s.draft_rows.value);
+    derived_depth_cost = (t + (k * d)) / (t + ((k - 1.0) * d));
+  }
   s.depth_cost_ratio =
       Pick<double>(entry.Real("depth_cost_ratio"), basis("depth_cost_ratio"), cal.depth_cost_ratio,
-                   cal.basis, {}, {}, recipe.default_depth_cost_ratio, "measured on a GB10");
+                   cal.basis, derived_depth_cost, "derived from target/drafter weight bytes",
+                   recipe.default_depth_cost_ratio, "measured on a GB10");
   s.shared_wave_depth =
       Pick<std::uint32_t>(U32(entry.Integer("shared_wave_depth")), basis("shared_wave_depth"), {},
                           {}, {}, {}, recipe.default_shared_wave_depth, "measured on a GB10");
@@ -1287,9 +1321,15 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.image_reduced_decode =
       Pick<bool>(entry.Bool("image_reduced_decode"), basis("image_reduced_decode"), {}, {}, {}, {},
                  false, "off: lossy against the reference processor's full decode (P3a-3c's gate)");
+  constexpr std::uint32_t kSpeculativeWaveReadAlign = 2048;
+  const std::optional<std::uint32_t> derived_wave_align =
+      (speculative && recipe.default_wave_read_align < kSpeculativeWaveReadAlign)
+          ? std::optional<std::uint32_t>{kSpeculativeWaveReadAlign}
+          : std::nullopt;
   s.wave_read_align =
       Pick<std::uint32_t>(U32(entry.Integer("wave_read_align")), basis("wave_read_align"), {}, {},
-                          {}, {}, recipe.default_wave_read_align, "the plans' reuse across depths");
+                          derived_wave_align, "speculative plan reuse across depths",
+                          recipe.default_wave_read_align, "the plans' reuse across depths");
   s.wave_read_buckets = Pick<std::uint32_t>(
       U32(entry.Integer("wave_read_buckets")), basis("wave_read_buckets"), {}, {}, {}, {},
       recipe.default_wave_read_buckets, "decode attention reads a wider class's masked cells");

@@ -888,12 +888,15 @@ TEST(GgmlLowerTest, VectorRowsBoundTheVectorForms) {
       return registry.at(i).name == "llmp.vecq.dense";
     });
   };
-  EXPECT_TRUE(vecq(12, {}));
-  EXPECT_TRUE(vecq(12, {.max_decode_rows = 8}));
-  EXPECT_FALSE(vecq(12, {.max_decode_rows = 8, .vector_rows = 8}));
-  EXPECT_FALSE(vecq(12, {.vector_rows = 8}));
-  EXPECT_TRUE(vecq(8, {.max_decode_rows = 8, .vector_rows = 8}));
-  EXPECT_TRUE(vecq(16, {.vector_rows = 32}));
+  EXPECT_TRUE(vecq(6, {}));
+  EXPECT_TRUE(vecq(6, {.max_decode_rows = 4}));
+  EXPECT_FALSE(vecq(6, {.max_decode_rows = 4, .vector_rows = 4}));
+  EXPECT_FALSE(vecq(6, {.vector_rows = 4}));
+  EXPECT_TRUE(vecq(4, {.max_decode_rows = 4, .vector_rows = 4}));
+  EXPECT_TRUE(vecq(8, {.vector_rows = 32}));
+  // Dense VecQ hands off to tensor-core ggml.mul_mat.mmq past the MMVQ row band (> 8 on GB10).
+  EXPECT_FALSE(vecq(9, {}));
+  EXPECT_FALSE(vecq(16, {.vector_rows = 32}));
   EXPECT_FALSE(vecq(17, {}));
 }
 
@@ -941,8 +944,14 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
           return std::ranges::any_of(candidates(),
                                      [&](std::size_t i) { return registry.at(i).name == name; });
         };
-        // What the kernel computes is not a speed preference.
-        EXPECT_TRUE(has("llmp.vecq.dense"));
+        // What the kernel computes is not a speed preference within the dense
+        // vector band (MmvqRouted); past it, dense VecQ yields to tensor-core MMQ.
+        const bool dense_vec = kg::MmvqRouted(encoding, arch, rows);
+        EXPECT_EQ(has("llmp.vecq.dense"), dense_vec);
+        if (!dense_vec) {
+          EXPECT_FALSE(has("llmp.mmvq.prepared"));
+          continue;
+        }
         const bool mmvq = gb10 && MmvqBand(encoding, rows);
         ASSERT_FALSE(candidates().empty());
         EXPECT_EQ(registry.at(candidates().front()).name == "llmp.mmvq.prepared", mmvq);
@@ -997,17 +1006,26 @@ TEST(GgmlLowerTest, MeasuredRanksPlanMmvqProductsAndSeparateGlus) {
       policy.numerical_candidates = {pl::NumericalChange::kQ8VectorReduction};
       auto plan = pl::Plan(graph->Clone(), registry, MeasuredGb10(), policy);
       ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
-      std::size_t upstream = 0, vecq = 0, separate = 0;
+      std::size_t upstream = 0, mmq = 0, vecq = 0, separate = 0;
       for (const auto& step : plan->steps) {
         const auto& name = registry.at(step.implementation).name;
         upstream += name == "llmp.mmvq.prepared" || name == "ggml.mul_mat.mmvq";
+        mmq += name == "ggml.mul_mat.mmq";
         vecq += name == "llmp.vecq.dense" || name == "llmp.vecq.glu";
         separate += name == "ggml.swiglu";
       }
-      const bool mmvq = MmvqBand(encoding, rows), split = SplitGluBand(encoding, rows);
-      EXPECT_EQ(upstream, (mmvq ? 1U : 0U) + (split ? 2U : 0U));
-      EXPECT_EQ(vecq, (mmvq ? 0U : 1U) + (split ? 0U : 1U));
-      EXPECT_EQ(separate, split ? 1U : 0U);
+      if (!kg::MmvqRouted(encoding, kGb10, rows)) {
+        EXPECT_EQ(upstream, 0U);
+        EXPECT_EQ(mmq, 3U);
+        EXPECT_EQ(vecq, 0U);
+        EXPECT_EQ(separate, 1U);
+      } else {
+        const bool mmvq = MmvqBand(encoding, rows), split = SplitGluBand(encoding, rows);
+        EXPECT_EQ(upstream, (mmvq ? 1U : 0U) + (split ? 2U : 0U));
+        EXPECT_EQ(mmq, 0U);
+        EXPECT_EQ(vecq, (mmvq ? 0U : 1U) + (split ? 0U : 1U));
+        EXPECT_EQ(separate, split ? 1U : 0U);
+      }
     }
   }
 }

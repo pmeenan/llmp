@@ -1379,11 +1379,16 @@ std::optional<Match> I16ProductMatch(const MatchContext& c, NodeId anchor) {
   const auto& w = c.tensor(p.src[0]);
   const auto& x = c.tensor(p.src[1]);
   const auto& y = c.tensor(p.out[0]);
+  // VectorKernel<Q8_0Blocks> runs a single weight pass for 1..4 rows (exact
+  // F32 activations for plain C1/C2/C4 decode); past 4 rows it loops over
+  // 4-row tiles and re-reads weights (2x at 8 rows, 4x at 16 rows), where
+  // llmp.mmvq.prepared (5..8) and tensor-core ggml.mul_mat.mmq (9..16) are
+  // 1.8-2.9x faster on GB10.
   if (w.format.encoding != format::Encoding::kQ8_0 ||
       w.format.layout != format::Layout::kGgmlBlocks ||
       x.format.encoding != format::Encoding::kF32 || y.format.encoding != format::Encoding::kF32 ||
-      x.ne(1) == 0 || x.ne(1) > 16 || w.ne(0) == 0 || w.ne(0) % 32 || w.ne(2) != 1 ||
-      w.ne(3) != 1 || x.ne(2) != 1 || x.ne(3) != 1)
+      x.ne(1) == 0 || x.ne(1) > 4 || w.ne(0) == 0 || w.ne(0) % 32 || w.ne(2) != 1 || w.ne(3) != 1 ||
+      x.ne(2) != 1 || x.ne(3) != 1)
     return std::nullopt;
   auto params = p.Params<ir::ProductParams>();
   params.arithmetic = ir::ProductArithmetic::kBlock32I16F32;
@@ -1980,7 +1985,7 @@ std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   const auto x = first.src[1];
   const auto& xd = c.tensor(x);
-  if (xd.ne(0) == 0 || xd.ne(0) % 32 || xd.ne(1) == 0 || xd.ne(1) > 16 || xd.ne(2) != 1 ||
+  if (xd.ne(0) == 0 || xd.ne(0) % 32 || xd.ne(1) == 0 || xd.ne(1) > 4 || xd.ne(2) != 1 ||
       xd.ne(3) != 1)
     return std::nullopt;
   ir::TensorDesc payload;

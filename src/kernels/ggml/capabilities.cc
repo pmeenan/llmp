@@ -4673,9 +4673,11 @@ bool VecQGluFormula(const ex::CapabilityQuery& q) {
 }
 
 // What the kernel computes; which of it and GGML's MMVQ runs a shape is
-// measured rank data (measured_ranks.h).
+// measured rank data (measured_ranks.h). Dense products hand off to tensor-core
+// ggml.mul_mat.mmq outside the MMVQ row band (Routed(q), up to 8 rows on GB10;
+// routed experts in AcceptsVecQRouted still use up to kVecQMaxTokens = 16).
 bool AcceptsVecQ(const ex::CapabilityQuery& q) {
-  return VecQ(q) && VecQGluFormula(q) && q.rows >= 1 && q.rows <= MaxVecQRows(q);
+  return VecQ(q) && VecQGluFormula(q) && Routed(q) && q.rows >= 1 && q.rows <= MaxVecQRows(q);
 }
 // Routed: its (token, slot) pairs within the kernel's 128 (the fast form's).
 // The primitive accepts one broadcast input slot or one for each selected

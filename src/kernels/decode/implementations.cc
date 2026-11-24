@@ -140,12 +140,15 @@ const execution::OperandFormat* Operand(const execution::CapabilityQuery& q, std
   return at == q.operands.end() ? nullptr : &*at;
 }
 // Preference only: ordinary capability checks still decide admission.
-// Keep F32 activations for unbatched Q8_0 products on sm_121; the v0.9.0
-// activation-requantized dense path fails its existing quality gates.
+// Keep F32 activations for 1..4 rows (plain C1/C2/C4 decode) of Q8_0 products
+// on sm_121; past 4 rows VectorKernel<Q8_0Blocks> loops over 4-row tiles and
+// re-reads weights (2x at 8 rows, 4x at 16 rows), where llmp.mmvq.prepared
+// (5..8) and tensor-core ggml.mul_mat.mmq (9..16) are 1.8-2.98x faster.
 std::uint16_t Q8VectorPriority(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  return q.arch == 121 && w && x && w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1
+  return q.arch == 121 && q.rows <= 4 && w && x && w->ne[2] == 1 && w->ne[3] == 1 &&
+                 x->ne[2] == 1 && x->ne[3] == 1
              ? 16
              : 3;
 }
@@ -653,6 +656,9 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   // kernels (each row the one-row step's arithmetic).
   const auto* w = Operand(q, 0);
   if (!q.row_invariant && w != nullptr && Nvfp4DeclaredGemmTakes(q, *w)) return false;
+  if (!q.row_invariant && w != nullptr && w->encoding == Encoding::kQ8_0 && q.rows > 4) {
+    return false;
+  }
   return q.row_invariant || w == nullptr || w->encoding != Encoding::kNvfp4 ||
          q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]);
 }

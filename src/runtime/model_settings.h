@@ -200,6 +200,10 @@ struct ArtifactFacts {
   // (G6a): NVFP4-only stages keep Q8_1 under it, and the report says so.
   bool target_mxfp4_weights = false;
   bool drafter_mxfp4_weights = false;
+  // Dense weight byte totals from artifact resources (used to derive
+  // bandwidth-bound MTP depth_cost_ratio when no calibration or recipe exists).
+  std::uint64_t target_weight_bytes = 0;
+  std::uint64_t drafter_weight_bytes = 0;
 };
 
 // Whether an artifact holds FP4 (MXFP4 or NVFP4) weights, by its tensors'
