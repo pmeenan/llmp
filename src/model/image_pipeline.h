@@ -18,6 +18,7 @@
 #ifndef LLMP_MODEL_IMAGE_PIPELINE_H_
 #define LLMP_MODEL_IMAGE_PIPELINE_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +60,7 @@ struct ImageTextProfile {
   std::uint32_t pad_token_id = 0;
   // Optional 1-based intermediate hidden-state layers to concatenate along channels
   // (empty = final layer only; Flux2Klein = {9, 18, 27}; Ideogram 4 = {1,4,...,36}).
+  // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   std::vector<std::uint32_t> hidden_layers{};
   // When true, interleave tapped layers inside each channel (channel h*T + t),
   // matching torch.stack(taps, 0).permute(1, 2, 3, 0).reshape(B, L, H*T).
@@ -67,13 +69,11 @@ struct ImageTextProfile {
   std::uint32_t ActiveLayers() const {
     if (hidden_layers.empty()) return layers;
     std::uint32_t top = 0;
-    for (const auto k : hidden_layers)
-      if (k > top) top = k;
+    for (const auto k : hidden_layers) top = std::max(k, top);
     return top;
   }
   std::uint32_t OutputWidth() const {
-    return hidden_layers.empty() ? width
-                                 : width * static_cast<std::uint32_t>(hidden_layers.size());
+    return hidden_layers.empty() ? width : width * static_cast<std::uint32_t>(hidden_layers.size());
   }
 };
 
@@ -116,7 +116,7 @@ struct ImageVaeProfile {
   std::vector<bool> temporal_upsample{};
   std::uint32_t out_channels = 0;
   std::uint32_t spatial_factor = 0;
-  std::uint32_t patch_size = 1;  // 2 for AutoencoderKLFlux2 (128 packed = 32 * 2 * 2)
+  std::uint32_t patch_size = 1;       // 2 for AutoencoderKLFlux2 (128 packed = 32 * 2 * 2)
   std::vector<float> latents_mean{};  // z_dim each (empty when weight-backed BN denorm)
   std::vector<float> latents_std{};
   float scaling_factor = 1.0f;

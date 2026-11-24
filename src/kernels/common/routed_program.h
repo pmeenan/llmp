@@ -104,6 +104,11 @@ class RoutedAccess final {
 // Deliberately not a Recorded: ordinary StepLaunch::Launch cannot replay it.
 class RoutedRecording {
  public:
+  RoutedRecording() = default;
+  RoutedRecording(const RoutedRecording&) = delete;
+  RoutedRecording& operator=(const RoutedRecording&) = delete;
+  RoutedRecording(RoutedRecording&&) = delete;
+  RoutedRecording& operator=(RoutedRecording&&) = delete;
   virtual ~RoutedRecording() = default;
   virtual const RoutedProgram* owner() const = 0;
   virtual std::size_t segment() const = 0;
@@ -115,6 +120,11 @@ class RoutedRecording {
 };
 class RoutedProgram {
  public:
+  RoutedProgram() = default;
+  RoutedProgram(const RoutedProgram&) = delete;
+  RoutedProgram& operator=(const RoutedProgram&) = delete;
+  RoutedProgram(RoutedProgram&&) = delete;
+  RoutedProgram& operator=(RoutedProgram&&) = delete;
   virtual ~RoutedProgram() = default;
   virtual std::span<const RoutedWeight> weights() const = 0;
   virtual std::size_t groups() const = 0;

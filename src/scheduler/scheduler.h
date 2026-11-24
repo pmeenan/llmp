@@ -457,9 +457,11 @@ struct SchedulerSettings {
   // refills stop at `max(0, cap - resident_paged_device)` so a model load
   // that already drew its handles from the pool does not trigger redundant
   // post-load regrowth creates. Sheds still follow the budget headroom alone.
+  // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   Bytes pool_total_device_ceiling = {};
   // Startup resident scratch occupancy (excluded from resident_paged_device
   // when the workspace is resident for the node's life).
+  // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   Bytes pool_startup_scratch = {};
 };
 

@@ -175,7 +175,7 @@ class EvictingProgram : public ReportingProgram {
                   scheduler::EvictOptions options, std::vector<catalog::ExtentId> release = {})
       : ReportingProgram(done),
         extents_(std::move(extents)),
-        options_(options),
+        options_(std::move(options)),
         release_(release.begin(), release.end()) {}
 
  protected:
@@ -231,7 +231,7 @@ class EvictProgram final : public EvictingProgram {
  public:
   EvictProgram(ProgramDone& done, std::vector<catalog::ExtentId> extents,
                scheduler::EvictOptions options = {})
-      : EvictingProgram(done, std::move(extents), options) {}
+      : EvictingProgram(done, std::move(extents), std::move(options)) {}
   scheduler::Step Advance(scheduler::TaskContext& context) override {
     if (context.TakeFailure()) {
       return scheduler::Step::Finish(scheduler::TaskOutcome::kFailed);
