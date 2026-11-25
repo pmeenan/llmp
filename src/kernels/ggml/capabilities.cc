@@ -1489,8 +1489,8 @@ bool AcceptsAttentionF32(const ex::CapabilityQuery& q) {
   const auto* key = Operand(q, 1);
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
-  if (!Built(q) || q.arch < 75 || q.k != 128 || q.n != 128 || !p || !query || !key || !value ||
-      !mask || Has(q, 4) || p->max_bias != 0 || p->softcap != 0 || p->sparse_any ||
+  if (!Built(q) || q.arch < 75 || q.k != 128 || q.n != 128 || !p || p->tf32 || !query || !key ||
+      !value || !mask || Has(q, 4) || p->max_bias != 0 || p->softcap != 0 || p->sparse_any ||
       p->n_kv_max != 0)
     return false;
   return query->ne[0] == 128 && key->ne[0] == 128 && value->ne == key->ne &&
@@ -1511,8 +1511,8 @@ bool AcceptsAttentionF32D64(const ex::CapabilityQuery& q) {
   const auto* key = Operand(q, 1);
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
-  if (!Built(q) || q.k != 64 || q.n != 64 || !p || !query || !key || !value || Has(q, 4) ||
-      p->max_bias != 0 || p->softcap != 0 || p->sparse_any || p->n_kv_max != 0 ||
+  if (!Built(q) || q.k != 64 || q.n != 64 || !p || p->tf32 || !query || !key || !value ||
+      Has(q, 4) || p->max_bias != 0 || p->softcap != 0 || p->sparse_any || p->n_kv_max != 0 ||
       !std::isfinite(p->scale) || p->scale <= 0.0F)
     return false;
   return query->ne[0] == 64 && key->ne[0] == 64 && value->ne[0] == 64 &&
@@ -1522,6 +1522,26 @@ bool AcceptsAttentionF32D64(const ex::CapabilityQuery& q) {
          (!mask || (mask->encoding == Encoding::kF32 && mask->layout == Layout::kDense &&
                     mask->ne[0] == key->ne[1] && mask->ne[1] == query->ne[1] && mask->ne[2] == 1 &&
                     mask->ne[3] == 1));
+}
+bool AcceptsAttentionTf32(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::AttnParams>(q);
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  const auto* value = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  const auto d = q.k;
+  const bool supported_d = d >= 64 && d <= 128 && (d % 8) == 0;
+  if (!Built(q) || q.arch < 80 || !supported_d || q.n != d || !p || !p->tf32 || !query || !key ||
+      !value || Has(q, 4) || p->max_bias != 0 || p->softcap != 0 || p->sparse_any ||
+      p->n_kv_max != 0 || !std::isfinite(p->scale) || p->scale <= 0.0F)
+    return false;
+  return query->ne[0] == d && key->ne[0] == d && value->ne[0] == d && value->ne[1] == key->ne[1] &&
+         value->ne[2] == key->ne[2] && query->ne[2] > 0 && key->ne[2] > 0 &&
+         query->ne[2] % key->ne[2] == 0 && query->ne[3] > 0 && key->ne[3] == query->ne[3] &&
+         value->ne[3] == query->ne[3] &&
+         (!mask || (mask->encoding == Encoding::kF32 && mask->layout == Layout::kDense &&
+                    mask->ne[0] == key->ne[1] && mask->ne[1] == query->ne[1] && mask->ne[2] == 1 &&
+                    (mask->ne[3] == 1 || mask->ne[3] == query->ne[3])));
 }
 constexpr std::array<Rule, 4> kF32D64Attention = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -6128,6 +6148,10 @@ const std::array kEntries = {
               kAttentionGroup, 2),
           "; split-K 128-bit vectorized F16-KV decode flash attention at D64 (unmasked, nk>=512, "
           "heads<=32; planner hoists invariant F32->F16 KV converts into prologue)"},
+    Entry{kAttentionTf32,
+          Cap(P(Op::kAttention), kF32D64Attention, &AcceptsAttentionTf32, false, kAttentionGroup),
+          "; TF32 Tensor Core flash attention at D64/72/80/88/96/112/128, F32 online softmax "
+          "and output, optional F32 mask, batched MHA/GQA"},
     Entry{"ggml.state_bank_attention",
           Cap(F(FusedKind::kStateBankAttention), kStateBankAttention, &AcceptsStateBankAttention,
               false, kAttentionGroup, 0, {}, 0, {}, true),

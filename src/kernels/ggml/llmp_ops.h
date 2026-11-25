@@ -2084,6 +2084,7 @@ inline constexpr std::string_view kMlpGeluF16Name = "llmp.mlp_gelu_f16";
 inline constexpr std::string_view kMulMatF16VecBiasName = "llmp.mul_mat_f16_vec_bias";
 inline constexpr std::string_view kAddLayerNormAffineName = "llmp.add_layer_norm_affine";
 inline constexpr std::string_view kQkvCublasF16Name = "llmp.qkv_cublas_f16";
+inline constexpr std::string_view kClampBf16Name = "llmp.clamp_bf16";
 
 bool LayerNormAffinePairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* add);
 std::expected<void, KernelFailure> CheckLayerNormAffine(const ggml_tensor* norm,
@@ -2176,6 +2177,12 @@ std::expected<void, KernelFailure> CheckMulMatF16VecBias(const ggml_tensor* mm,
                                                          const ggml_tensor* add);
 std::expected<void, KernelFailure> RunMulMatF16VecBias(LaunchContext& launch, ggml_tensor* mm,
                                                        ggml_tensor* add);
+
+bool ClampBf16Pairs(const ggml_tensor* clamp, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckClampBf16(const ggml_tensor* clamp,
+                                                  const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunClampBf16(LaunchContext& launch, ggml_tensor* clamp,
+                                                ggml_tensor* bf16);
 
 }  // namespace llmp::kernels::ggml
 

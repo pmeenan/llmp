@@ -547,7 +547,7 @@ struct AttnParams {
   bool sinks = false;  // a learned sink per head (source 4)
   Accumulate accumulate = Accumulate::kDefault;
   bool sparse_any = false;  // the sparse gather at any length (needs n_kv_max)
-  std::uint8_t reserved = 0;
+  bool tf32 = false;        // TF32 Tensor Core MMA operands with F32 softmax/acc (D-126)
   // At most this many finite cells in any mask row (needs the mask); 0: no
   // bound.
   std::uint32_t n_kv_max = 0;
@@ -986,7 +986,7 @@ struct BiasedAttnParams {
 struct StatelessAttnParams {
   float scale = 1.0f;
   float softcap = 0.0f;
-  std::uint32_t window = 0;  // 0: full; >0: bidirectional |q-k|<window, causal q-k<window
+  std::uint32_t window = 0;        // 0: full; >0: bidirectional |q-k|<window, causal q-k<window
   std::uint8_t bidirectional = 0;  // 0: causal, 1: bidirectional
   std::array<std::uint8_t, 3> reserved{};
 };
@@ -1039,35 +1039,31 @@ struct InputParams {
 template <typename P>
 inline constexpr bool kIsParams = std::is_trivially_copyable_v<P> && sizeof(P) <= kMaxParamBytes;
 
-static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskParams> &&
-              kIsParams<ProductParams> && kIsParams<AttnParams> && kIsParams<UnaryParams> &&
-              kIsParams<GluParams> && kIsParams<ScaleParams> && kIsParams<ClampParams> &&
-              kIsParams<FillParams> && kIsParams<SoftcapParams> && kIsParams<SoftMaxParams> &&
-              kIsParams<ArgmaxParams> && kIsParams<ArgsortParams> && kIsParams<TopKParams> &&
-              kIsParams<RoundedIndexMaskParams> && kIsParams<SelectedMaskParams> &&
-              kIsParams<RoundedIndexScoreParams> && kIsParams<PrefixOverwriteParams> &&
-              kIsParams<ExpertSortParams> && kIsParams<RouteParams> && kIsParams<HcParams> &&
-              kIsParams<ConcatParams> && kIsParams<PermuteParams> && kIsParams<Conv2dParams> &&
-              kIsParams<UpsampleParams> && kIsParams<PoolParams> && kIsParams<SampleParams> &&
-              kIsParams<CollectiveParams> && kIsParams<NormRopeParams> &&
-              kIsParams<OwnerAttnParams> && kIsParams<HcNormPostParams> && kIsParams<DupUpParams> &&
-              kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<GdnConvParams> &&
-              kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> &&
-              kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
-              kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> &&
-              kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> &&
-              kIsParams<MoeExpertsParams> && kIsParams<CompressorParams> &&
-              kIsParams<SinkhornPreParams> && kIsParams<SpatialNormParams> &&
-              kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> &&
-              kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> &&
-              kIsParams<InputParams> && kIsParams<Conv1dParams> &&
-              kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
-              kIsParams<InstanceNormAffineParams> &&
-              kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> &&
-              kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
-              kIsParams<ShortConvParams> && kIsParams<SsmGateNormParams> &&
-              kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
-              kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
+static_assert(
+    kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskParams> &&
+    kIsParams<ProductParams> && kIsParams<AttnParams> && kIsParams<UnaryParams> &&
+    kIsParams<GluParams> && kIsParams<ScaleParams> && kIsParams<ClampParams> &&
+    kIsParams<FillParams> && kIsParams<SoftcapParams> && kIsParams<SoftMaxParams> &&
+    kIsParams<ArgmaxParams> && kIsParams<ArgsortParams> && kIsParams<TopKParams> &&
+    kIsParams<RoundedIndexMaskParams> && kIsParams<SelectedMaskParams> &&
+    kIsParams<RoundedIndexScoreParams> && kIsParams<PrefixOverwriteParams> &&
+    kIsParams<ExpertSortParams> && kIsParams<RouteParams> && kIsParams<HcParams> &&
+    kIsParams<ConcatParams> && kIsParams<PermuteParams> && kIsParams<Conv2dParams> &&
+    kIsParams<UpsampleParams> && kIsParams<PoolParams> && kIsParams<SampleParams> &&
+    kIsParams<CollectiveParams> && kIsParams<NormRopeParams> && kIsParams<OwnerAttnParams> &&
+    kIsParams<HcNormPostParams> && kIsParams<DupUpParams> && kIsParams<ScaledUnaryParams> &&
+    kIsParams<HcFoldParams> && kIsParams<GdnConvParams> && kIsParams<GdnHistoryParams> &&
+    kIsParams<GdnStepParams> && kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
+    kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> &&
+    kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
+    kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> && kIsParams<SpatialNormParams> &&
+    kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> && kIsParams<QkAttentionParams> &&
+    kIsParams<SplitModulateParams> && kIsParams<InputParams> && kIsParams<Conv1dParams> &&
+    kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
+    kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
+    kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
+    kIsParams<ShortConvParams> && kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> &&
+    kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&

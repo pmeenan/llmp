@@ -1,0 +1,122 @@
+{
+  "schema": "llmp.numerical_evidence.v1",
+  "id": "track2-encoder-tf32-attention-sm121",
+  "decision": "D-126",
+  "change": "tf32_attention",
+  "semantic": "attention.tf32",
+  "pipeline": "encoder",
+  "scope": [
+    {
+      "component": "attention.spatial",
+      "roles": []
+    }
+  ],
+  "device": {
+    "device_class": "sm_121",
+    "device_model": "NVIDIA GB10",
+    "arch": 121,
+    "multiprocessors": 48
+  },
+  "encodings": ["F32"],
+  "attention_head_dim": 0,
+  "description": "TF32 Tensor Core MMA (mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32) with F32 online softmax and F32 accumulation in FlashForwardTf32Kernel (llmp.flash_attn.tf32) for bidirectional encoder attention across all supported head dimensions (64..128 step 8). Verified on RTX 3080 Ti unit tests across D in {64, 72, 80, 88, 96, 112, 128} (NMSE 1.34e-7 to 1.60e-7, >3100x below GGML's 5e-4 bound) and on NVIDIA GB10 (spark-b) against independent llama.cpp mtmd reference across all 9 staged vision encoders (D=64, 72, 88).",
+  "unit_test_evidence": {
+    "test": "ggml_ext_ops_test --gtest_filter=*Tf32FlashAttention*",
+    "head_dims_tested": [64, 72, 80, 88, 96, 112, 128],
+    "nmse_range": [1.33769e-07, 1.60048e-07],
+    "bound": 0.0005
+  },
+  "gb10_encoder_quality": [
+    {
+      "approval": "gemma-3-4b-it-qat-vision-f16",
+      "head_dim": 72,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 256,
+      "width": 2560,
+      "mean_cos": 0.999172,
+      "min_cos": 0.990733,
+      "rel_rms": 0.041605
+    },
+    {
+      "approval": "qwen3.8-27b-vision-bf16",
+      "head_dim": 72,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 300,
+      "width": 5120,
+      "mean_cos": 0.999934,
+      "min_cos": 0.995770,
+      "rel_rms": 0.016639
+    },
+    {
+      "approval": "clef-vision-bf16",
+      "head_dim": 72,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 300,
+      "width": 5120,
+      "mean_cos": 0.999934,
+      "min_cos": 0.995770,
+      "rel_rms": 0.016639
+    },
+    {
+      "approval": "clef-flash-vision-bf16",
+      "head_dim": 72,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 300,
+      "width": 4096,
+      "mean_cos": 0.999566,
+      "min_cos": 0.987809,
+      "rel_rms": 0.037342
+    },
+    {
+      "approval": "gemma-4-e4b-it-vision-bf16",
+      "head_dim": 64,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 130,
+      "width": 2560,
+      "mean_cos": 0.999392,
+      "min_cos": 0.998217,
+      "rel_rms": 0.035303
+    },
+    {
+      "approval": "gemma-4-26b-a4b-it-vision-bf16",
+      "head_dim": 64,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 130,
+      "width": 2816,
+      "mean_cos": 0.998033,
+      "min_cos": 0.987954,
+      "rel_rms": 0.312698
+    },
+    {
+      "approval": "gemma-4-31b-it-vision-bf16",
+      "head_dim": 64,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 130,
+      "width": 5376,
+      "mean_cos": 0.998201,
+      "min_cos": 0.980874,
+      "rel_rms": 0.106478
+    },
+    {
+      "approval": "mistral-small-4-119b-vision-bf16",
+      "head_dim": 64,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 407,
+      "width": 4096,
+      "mean_cos": 0.999983,
+      "min_cos": 0.999619,
+      "rel_rms": 0.006179
+    },
+    {
+      "approval": "llama-4-scout-17b-16e-vision-bf16",
+      "head_dim": 88,
+      "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103)",
+      "rows": 720,
+      "width": 5120,
+      "mean_cos": 0.989967,
+      "min_cos": 0.084238,
+      "rel_rms": 0.120612
+    }
+  ],
+  "spark_b_job": "track2-enc-qval8"
+}

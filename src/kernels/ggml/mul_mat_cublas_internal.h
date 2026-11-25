@@ -46,6 +46,17 @@ bool TryHeuristicF16GemmOutF16(ggml_backend_cuda_context& context, std::uintptr_
 bool TryHeuristicF16GeluGemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
                              std::size_t ws_bytes, int m, int n, int k, const void* weights,
                              const void* x, const void* bias_f16, void* out_f16);
+// Packed BF16 weights [k, m] times packed BF16 activations [k, n] into packed
+// F32 [m, n] with optional F32 bias [m] via cuBLASLt heuristic (preferring
+// sm_121 TMA kernels over sm_80 fallbacks on GB10). False launches nothing.
+bool TryHeuristicBf16BiasGemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                              std::size_t ws_bytes, int m, int n, int k, const void* weights,
+                              const void* x, const void* bias_f32, void* out);
+// Packed BF16 weights [k, m] times packed BF16 activations [k, n] + BF16 bias [m]
+// -> GELU -> packed BF16 [m, n] via cuBLASLt CUBLASLT_EPILOGUE_GELU_BIAS.
+bool TryHeuristicBf16GeluGemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                              std::size_t ws_bytes, int m, int n, int k, const void* weights,
+                              const void* x, const void* bias_bf16, void* out_bf16);
 // The GB10's pinned shapes (kGb10LtPins): `columns` activation rows,
 // `outputs` weight rows, `inputs` the shared dimension.
 struct PinnedBf16Shape {

@@ -276,23 +276,22 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
   }
   const auto q_plane = ir::ShapeOf({pixels, dim, heads, images});
   const auto kv_plane = ir::ShapeOf({pixels, dim, kv, images});
-  auto q = f.builder.Cont(f.builder.Transpose(f.builder.View(src, q_plane, strides, 0)));
-  auto k = f.builder.Cont(
-      f.builder.Transpose(f.builder.View(src, kv_plane, strides, pixels * channels * 4)));
   const auto v = f.builder.Transpose(
       f.builder.View(src, kv_plane, strides, pixels * (channels + kv_channels) * 4));
   const auto rope_axes = AttentionRopeAxes(f.instance);
   const auto rope_count = AttentionRopeAxisCount(rope_axes);
+  ir::TensorId q{};
+  ir::TensorId k{};
   if (rope_count > 0 && f.carry) {
     auto& b = f.builder;
     const auto pos_all = b.Cont(f.carry->tensor);
     const auto base = static_cast<float>(f.instance.params.Real("rope_base"));
     const auto total_tokens = pixels * images;
-    // kRope expects [D, H, T, 1] with pos [T]; flatten images into T so each
-    // batch member rotates with its own [img * pixels .. (img + 1) * pixels)
-    // slice of the [pixels * images, axes] position table.
-    auto qr = b.Cont(b.Permute(q, {0, 2, 1, 3}));
-    auto kr = b.Cont(b.Permute(k, {0, 2, 1, 3}));
+    // kRope expects [D, H, T, 1] with pos [T]; permute directly from
+    // [pixels, dim, heads, images] -> [dim, heads, pixels, images] in one copy.
+    auto qr = b.Cont(b.Permute(b.View(src, q_plane, strides, 0), {2, 0, 1, 3}));
+    auto kr =
+        b.Cont(b.Permute(b.View(src, kv_plane, strides, pixels * channels * 4), {2, 0, 1, 3}));
     if (images > 1) {
       qr = b.Reshape(qr, ir::ShapeOf({dim, heads, total_tokens, 1}));
       kr = b.Reshape(kr, ir::ShapeOf({dim, kv, total_tokens, 1}));
@@ -334,6 +333,10 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
     }
     q = b.Cont(b.Permute(qr, {0, 2, 1, 3}));
     k = b.Cont(b.Permute(kr, {0, 2, 1, 3}));
+  } else {
+    q = f.builder.Cont(f.builder.Transpose(f.builder.View(src, q_plane, strides, 0)));
+    k = f.builder.Cont(
+        f.builder.Transpose(f.builder.View(src, kv_plane, strides, pixels * channels * 4)));
   }
   const ir::AttnParams params{.scale = AttentionScale(f.instance, dim)};
   // Keep original F32 inputs and masks in the shared math contract. A selected
@@ -1410,6 +1413,10 @@ const ComponentDef& AttentionSpatial() {
                     .encodings = kF32Activations},
       NumericalSite{.semantic = "attention.f16_intermediates",
                     .change = ir::NumericalChange::kF16AttentionIntermediates,
+                    .anchors = numerics::kAttentionAnchors,
+                    .encodings = kF32Activations},
+      NumericalSite{.semantic = "attention.tf32",
+                    .change = ir::NumericalChange::kTf32Attention,
                     .anchors = numerics::kAttentionAnchors,
                     .encodings = kF32Activations},
   };

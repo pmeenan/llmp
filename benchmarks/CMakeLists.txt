@@ -594,4 +594,10 @@ if(LLMP_CUDA)
   target_link_libraries(llmp_quality_tripwire PRIVATE llmp_runtime_serving llmp_tripwire_metrics
                                                       llmp_json llmp_base llmp_warnings)
   target_link_options(llmp_quality_tripwire PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+
+  add_executable(llmp_encoder_bench encoder_bench.cc)
+  target_include_directories(llmp_encoder_bench PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+  target_link_libraries(llmp_encoder_bench PRIVATE llmp_runtime_serving llmp_chat
+                                                   llmp_test_artifact_writer llmp_base llmp_warnings)
+  target_link_options(llmp_encoder_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 endif()

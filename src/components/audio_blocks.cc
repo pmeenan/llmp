@@ -390,7 +390,8 @@ std::expected<SpatialValue, std::string> RelativeEmit(SpatialFragment& f) {
   const std::uint64_t d = width / heads;
   const std::uint64_t window = U(f.instance, "window");
   const std::uint64_t r = window + 1;
-  const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, 3 * width}));
+  const auto x = b.Reshape(ir::IsContiguous(b.tensor(f.input)) ? f.input : b.Cont(f.input),
+                           ir::ShapeOf({t, 3 * width}));
   // A block of channels as [d, t, heads] (a head's dimension contiguous).
   const std::array<std::uint64_t, 4> strides{4, t * 4, t * d * 4, t * width * 4};
   const auto heads_of = [&](std::uint64_t block) {

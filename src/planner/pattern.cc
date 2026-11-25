@@ -1666,6 +1666,53 @@ std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anc
 std::optional<Match> F16AttentionIntermediatesMatch(const MatchContext& c, NodeId anchor) {
   return F16AttentionMatchImpl(c, anchor, NumericalChange::kF16AttentionIntermediates, 16);
 }
+std::optional<Match> Tf32AttentionMatch(const MatchContext& c, NodeId anchor) {
+  const auto& a = c.node(anchor);
+  if (a.key != Prim(Op::kAttention) || c.taken(anchor) || (a.nsrc != 3 && a.nsrc != 4) ||
+      a.source(4).valid())
+    return std::nullopt;
+  auto params = a.Params<ir::AttnParams>();
+  if (params.tf32 || params.softcap != 0.0F || params.max_bias != 0.0F || params.window != 0 ||
+      params.sinks || params.sparse_any || params.n_kv_max != 0)
+    return std::nullopt;
+  constexpr auto kChange = NumericalChange::kTf32Attention;
+  if (!c.view().NumericallyQualified(kChange, c.graph(), a) &&
+      !std::ranges::contains(c.view().policy().numerical_candidates, kChange))
+    return std::nullopt;
+  const auto& q = c.tensor(a.src[0]);
+  const auto& k = c.tensor(a.src[1]);
+  const auto& v = c.tensor(a.src[2]);
+  const auto& y = c.tensor(a.out[0]);
+  const auto f32 = [](const ir::TensorDesc& t) {
+    return t.format.encoding == format::Encoding::kF32 && t.format.layout == format::Layout::kDense;
+  };
+  if (!f32(q) || !f32(k) || !f32(v) || !f32(y)) return std::nullopt;
+  const bool has_mask = a.nsrc == 4 && a.source(3).valid();
+  if (has_mask && !f32(c.tensor(a.src[3]))) return std::nullopt;
+  params.tf32 = true;
+  params.accumulate = ir::Accumulate::kF32;
+  std::array<const ir::TensorDesc*, 4> src{&q, &k, &v, has_mask ? &c.tensor(a.src[3]) : nullptr};
+  const std::array<const ir::TensorDesc*, 1> out{&y};
+  if (!HasCandidateNoAllocation(c, a.key, std::span(src.data(), has_mask ? 4 : 3), out,
+                                std::as_bytes(std::span(&params, 1))))
+    return std::nullopt;
+  Match match;
+  match.nodes.push_back(anchor);
+  return match;
+}
+void Tf32AttentionRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
+  const auto& a = c.original().node(m.nodes.front());
+  ContextOf(c, a);
+  auto params = a.Params<ir::AttnParams>();
+  params.tf32 = true;
+  params.accumulate = ir::Accumulate::kF32;
+  const bool has_mask = a.nsrc == 4 && a.source(3).valid();
+  std::array<ir::TensorId, 4> src{c.Map(a.src[0]), c.Map(a.src[1]), c.Map(a.src[2]),
+                                  has_mask ? c.Map(a.src[3]) : ir::TensorId{}};
+  const std::array out{c.original().tensor(a.out[0])};
+  c.Set(a.out[0], c.builder().Emit(a.key, ir::ToBytes(params),
+                                   std::span(src.data(), has_mask ? 4 : 3), out)[0]);
+}
 std::optional<Match> GeluTanhApproxMatch(const MatchContext& c, NodeId anchor) {
   const auto& n = c.node(anchor);
   if (n.key != Prim(Op::kUnary) || c.taken(anchor) || n.nsrc != 1 || n.nout != 1)
@@ -1754,7 +1801,7 @@ std::optional<TensorId> UnwrapFromChannelRows(const MatchContext& c, TensorId sp
                                               std::uint64_t images) {
   const auto& sd = c.tensor(spatial);
   if (sd.format.encoding != format::Encoding::kF32 || sd.format.layout != format::Layout::kDense ||
-      sd.shape() != ir::ShapeOf({pixels, 1, channels, images}))
+      sd.ne(0) * sd.ne(1) != pixels || sd.ne(2) != channels || sd.ne(3) != images)
     return std::nullopt;
   const NodeId c1_id = c.graph().producer(spatial);
   const auto& c1 = c.node(c1_id);
@@ -1765,7 +1812,8 @@ std::optional<TensorId> UnwrapFromChannelRows(const MatchContext& c, TensorId sp
       p1.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{2, 0, 1, 3})
     return std::nullopt;
   TensorId y = p1.src[0];
-  if (c.tensor(y).shape() != ir::ShapeOf({channels, pixels, 1, images})) return std::nullopt;
+  if (c.tensor(y).shape() != ir::ShapeOf({channels, sd.ne(0), sd.ne(1), images}))
+    return std::nullopt;
   const NodeId r0_id = c.graph().producer(y);
   if (c.node(r0_id).key == Prim(Op::kReshape) && c.node(r0_id).nsrc == 1) {
     const TensorId base = c.node(r0_id).src[0];
@@ -1890,16 +1938,23 @@ void CancelQkvConcatRewrite(RewriteContext& c, const Match& m, std::size_t /*ind
 }
 
 // Cancel back-to-back spatial channel-major <-> row-major transposes:
-//   ChannelRows(Unary?(FromChannelRows(y))) -> Reshape(y) (or Unary(Reshape(y)))
-// Specifically:
-//   c2 = Cont(Permute(Unary?(c1), {1, 2, 0, 3}))
-//   c1 = Cont(Permute(Reshape?(y), {2, 0, 1, 3}))  [FromChannelRows]
-//    or  Cont(Permute(y, {1, 0, 2, 3}), [W, 1, C, 1]) [AttentionEmit]
+//   ChannelRows(Clamp?(Unary?(Clamp?(FromChannelRows(y))))) ->
+//     Clamp?(Unary?(Clamp?(Reshape(y))))
+// and for split GLU:
+//   ChannelRows(Clamp?(Glu(Cont?(Clamp?(FromChannelRows(y0))),
+//                          Cont?(Clamp?(FromChannelRows(y1)))))) ->
+//     Clamp?(Glu(Clamp?(Reshape(y0)), Clamp?(Reshape(y1))))
 // Bit-for-bit identical; eliminates redundant Transpose2dKernel copies between
-// consecutive spatial transformer components.
+// consecutive spatial transformer components and exposes GLU/Clamp directly to
+// BF16 output fusions.
 struct CancelTransposeDetail final : MatchDetail {
   TensorId source{};
+  TensorId source1{};
+  std::optional<ir::ClampParams> pre_clamp0;
+  std::optional<ir::ClampParams> pre_clamp1;
   std::optional<ir::UnaryFn> unary;
+  std::optional<ir::GluParams> glu;
+  std::optional<ir::ClampParams> post_clamp;
 };
 std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) {
   const auto& c2 = c.node(anchor);
@@ -1916,69 +1971,145 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
     return std::nullopt;
 
   TensorId cur = p2.src[0];
+  NodeId cur_reader = p2_id;
   const auto& cur_d = c.tensor(cur);
   // cur is [W, H, C, N]; Permute({1, 2, 0, 3}) -> [C, W, H, N] == od.shape().
   if (od.shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0), cur_d.ne(1), cur_d.ne(3)}))
     return std::nullopt;
 
-  // Optional pure elementwise Unary (e.g. GELU between fc1 and fc2).
-  // Require the Unary output to be read only by `p2` so we never duplicate it.
-  std::optional<ir::UnaryFn> unary;
-  const NodeId maybe_u = c.graph().producer(cur);
-  if (c.node(maybe_u).key == Prim(Op::kUnary) && c.node(maybe_u).nsrc == 1) {
-    if (c.OnlyReader(cur) != p2_id) return std::nullopt;
-    unary = c.node(maybe_u).Params<ir::UnaryParams>().fn;
-    cur = c.node(maybe_u).src[0];
-  }
-
-  const NodeId c1_id = c.graph().producer(cur);
-  const auto& c1 = c.node(c1_id);
-  if (c1.key != Prim(Op::kCont) || c.taken(c1_id) || c1.nsrc != 1) return std::nullopt;
-  const NodeId p1_id = c.graph().producer(c1.src[0]);
-  const auto& p1 = c.node(p1_id);
-  if (p1.key != Prim(Op::kPermute) || c.taken(p1_id) || p1.nsrc != 1) return std::nullopt;
-
   const auto elems = [](const format::Shape& s) { return s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3]; };
-  const auto axes1 = p1.Params<ir::PermuteParams>().axes;
-  TensorId y{};
-  if (axes1 == std::array<std::uint8_t, 4>{2, 0, 1, 3}) {
-    // FromChannelRows: Permute(Reshape?(y, [C, W, H, N]), {2, 0, 1, 3}) -> [W, H, C, N].
-    y = p1.src[0];
-    if (c.tensor(y).shape() != od.shape()) return std::nullopt;
-    const NodeId maybe_r0 = c.graph().producer(y);
-    if (c.node(maybe_r0).key == Prim(Op::kReshape) && c.node(maybe_r0).nsrc == 1) {
-      const TensorId base = c.node(maybe_r0).src[0];
-      if (ir::IsContiguous(c.tensor(base)) && elems(c.tensor(base).shape()) == elems(od.shape()))
-        y = base;
+
+  // Helper: unwrap Cont?(Clamp?(Cont(Permute(Reshape?(y))))) -> (y, clamp?, p1_id).
+  struct UnwrappedBranch {
+    TensorId y{};
+    std::optional<ir::ClampParams> clamp;
+    NodeId p1_id{};
+  };
+  const auto unwrap_branch = [&](TensorId start, NodeId start_reader,
+                                 bool allow_outer_cont) -> std::optional<UnwrappedBranch> {
+    TensorId t = start;
+    NodeId reader = start_reader;
+    if (allow_outer_cont) {
+      const NodeId maybe_c = c.graph().producer(t);
+      if (c.node(maybe_c).key == Prim(Op::kCont) && !c.taken(maybe_c) &&
+          c.node(maybe_c).nsrc == 1 && c.OnlyReader(t) == reader &&
+          ir::IsContiguous(c.tensor(c.node(maybe_c).src[0]))) {
+        reader = maybe_c;
+        t = c.node(maybe_c).src[0];
+      }
     }
-  } else if (axes1 == std::array<std::uint8_t, 4>{1, 0, 2, 3} && cur_d.ne(1) == 1) {
-    // AttentionEmit: Cont(Transpose(y [C, W, images]), [W, 1, C, images]).
-    y = p1.src[0];
-    if (c.tensor(y).shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0), cur_d.ne(3)}))
+    std::optional<ir::ClampParams> cl;
+    const NodeId maybe_cl = c.graph().producer(t);
+    if (c.node(maybe_cl).key == Prim(Op::kClamp) && !c.taken(maybe_cl) &&
+        c.node(maybe_cl).nsrc == 1 && c.OnlyReader(t) == reader) {
+      cl = c.node(maybe_cl).Params<ir::ClampParams>();
+      reader = maybe_cl;
+      t = c.node(maybe_cl).src[0];
+    }
+    const NodeId c1_id = c.graph().producer(t);
+    const auto& c1 = c.node(c1_id);
+    if (c1.key != Prim(Op::kCont) || c.taken(c1_id) || c1.nsrc != 1) return std::nullopt;
+    const NodeId p1_id = c.graph().producer(c1.src[0]);
+    const auto& p1 = c.node(p1_id);
+    if (p1.key != Prim(Op::kPermute) || c.taken(p1_id) || p1.nsrc != 1) return std::nullopt;
+    const auto axes1 = p1.Params<ir::PermuteParams>().axes;
+    const auto& td = c.tensor(t);
+    TensorId y{};
+    if (axes1 == std::array<std::uint8_t, 4>{2, 0, 1, 3}) {
+      y = p1.src[0];
+      if (c.tensor(y).shape() != od.shape()) return std::nullopt;
+      const NodeId maybe_r0 = c.graph().producer(y);
+      if (c.node(maybe_r0).key == Prim(Op::kReshape) && c.node(maybe_r0).nsrc == 1) {
+        const TensorId base = c.node(maybe_r0).src[0];
+        if (ir::IsContiguous(c.tensor(base)) && elems(c.tensor(base).shape()) == elems(od.shape()))
+          y = base;
+      }
+    } else if (axes1 == std::array<std::uint8_t, 4>{1, 0, 2, 3} && td.ne(1) == 1) {
+      y = p1.src[0];
+      if (c.tensor(y).shape() != ir::ShapeOf({td.ne(2), td.ne(0), td.ne(3)})) return std::nullopt;
+    } else if (axes1 == std::array<std::uint8_t, 4>{1, 0, 2, 3} && td.ne(3) == 1) {
+      y = p1.src[0];
+      if (c.tensor(y).shape() != ir::ShapeOf({td.ne(2), td.ne(0) * td.ne(1)})) return std::nullopt;
+    } else {
       return std::nullopt;
-  } else {
-    return std::nullopt;
-  }
+    }
+    const auto& yd = c.tensor(y);
+    if (!ir::IsContiguous(yd) || yd.format.encoding != od.format.encoding ||
+        elems(yd.shape()) != elems(od.shape()))
+      return std::nullopt;
+    return UnwrappedBranch{.y = y, .clamp = cl, .p1_id = p1_id};
+  };
 
-  const auto& yd = c.tensor(y);
-  if (!ir::IsContiguous(yd) || yd.format.encoding != od.format.encoding ||
-      elems(yd.shape()) != elems(od.shape()))
-    return std::nullopt;
-
-  // Reject if an in-place op mutates `y`'s root storage between `p1` and `c2`
-  // (or anywhere after `p1` when `!unary`, since replacing `c2` with an alias
-  // of `y` exposes post-`anchor` writes to downstream readers).
-  const TensorId y_root = c.graph().root(y);
-  const std::uint32_t write_limit =
-      unary ? anchor.v : static_cast<std::uint32_t>(c.graph().nodes().size());
-  for (std::uint32_t i = p1_id.v + 1; i < write_limit; ++i) {
-    const auto& mid = c.node(NodeId{i});
-    if (!ir::WritesInPlace(mid)) continue;
-    for (std::size_t s = 0; s < mid.nsrc; ++s) {
-      if (mid.src[s].valid() && c.graph().root(mid.src[s]) == y_root) return std::nullopt;
+  // Optional trailing Clamp before p2.
+  std::optional<ir::ClampParams> post_clamp;
+  {
+    const NodeId maybe_cl = c.graph().producer(cur);
+    if (c.node(maybe_cl).key == Prim(Op::kClamp) && !c.taken(maybe_cl) &&
+        c.node(maybe_cl).nsrc == 1 && c.OnlyReader(cur) == cur_reader) {
+      post_clamp = c.node(maybe_cl).Params<ir::ClampParams>();
+      cur_reader = maybe_cl;
+      cur = c.node(maybe_cl).src[0];
     }
   }
 
+  std::optional<ir::UnaryFn> unary;
+  std::optional<ir::GluParams> glu;
+  UnwrappedBranch b0{};
+  std::optional<UnwrappedBranch> b1;
+
+  const NodeId prod_id = c.graph().producer(cur);
+  const auto& prod = c.node(prod_id);
+  if (prod.key == Prim(Op::kGlu) && !c.taken(prod_id) && prod.nsrc == 2 && prod.src[1].valid() &&
+      c.OnlyReader(cur) == cur_reader) {
+    const auto gp = prod.Params<ir::GluParams>();
+    auto ub0 = unwrap_branch(prod.src[0], prod_id, true);
+    auto ub1 = unwrap_branch(prod.src[1], prod_id, true);
+    if (!ub0 || !ub1) return std::nullopt;
+    glu = gp;
+    b0 = *ub0;
+    b1 = *ub1;
+  } else {
+    if (prod.key == Prim(Op::kUnary) && !c.taken(prod_id) && prod.nsrc == 1 &&
+        c.OnlyReader(cur) == cur_reader) {
+      unary = prod.Params<ir::UnaryParams>().fn;
+      cur_reader = prod_id;
+      cur = prod.src[0];
+    }
+    auto ub0 = unwrap_branch(cur, cur_reader, false);
+    if (!ub0) return std::nullopt;
+    b0 = *ub0;
+  }
+
+  // Reject if an in-place op mutates any source's root storage between `p1` and `c2`
+  // (or anywhere after `p1` when no new tensor is allocated, since replacing `c2` with
+  // an alias of `y` exposes post-`anchor` writes to downstream readers).
+  const bool produces_new_tensor =
+      post_clamp.has_value() || unary.has_value() || glu.has_value() || b0.clamp.has_value();
+  const std::uint32_t write_limit =
+      produces_new_tensor ? anchor.v : static_cast<std::uint32_t>(c.graph().nodes().size());
+  const auto check_safe = [&](const UnwrappedBranch& br) {
+    const TensorId y_root = c.graph().root(br.y);
+    for (std::uint32_t i = br.p1_id.v + 1; i < write_limit; ++i) {
+      const auto& mid = c.node(NodeId{i});
+      if (!ir::WritesInPlace(mid)) continue;
+      for (std::size_t s = 0; s < mid.nsrc; ++s) {
+        if (mid.src[s].valid() && c.graph().root(mid.src[s]) == y_root) return false;
+      }
+    }
+    return true;
+  };
+  if (!check_safe(b0)) return std::nullopt;
+  if (b1 && !check_safe(*b1)) return std::nullopt;
+
+  const auto check_clamp = [&](const std::optional<ir::ClampParams>& cl) {
+    if (!cl) return true;
+    const std::array<const ir::TensorDesc*, 1> src{&od};
+    const std::array<const ir::TensorDesc*, 1> out{&od};
+    return HasCandidateNoAllocation(c, Prim(Op::kClamp), src, out,
+                                    std::as_bytes(std::span(&*cl, 1)));
+  };
+  if (!check_clamp(b0.clamp) || (b1 && !check_clamp(b1->clamp)) || !check_clamp(post_clamp))
+    return std::nullopt;
   if (unary) {
     const ir::UnaryParams up{.fn = *unary};
     const std::array<const ir::TensorDesc*, 1> src{&od};
@@ -1986,10 +2117,23 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
     if (!HasCandidateNoAllocation(c, Prim(Op::kUnary), src, out, std::as_bytes(std::span(&up, 1))))
       return std::nullopt;
   }
+  if (glu) {
+    const std::array<const ir::TensorDesc*, 2> src{&od, &od};
+    const std::array<const ir::TensorDesc*, 1> out{&od};
+    if (!HasCandidateNoAllocation(c, Prim(Op::kGlu), src, out, std::as_bytes(std::span(&*glu, 1))))
+      return std::nullopt;
+  }
 
   auto detail = std::make_shared<CancelTransposeDetail>();
-  detail->source = y;
+  detail->source = b0.y;
+  detail->pre_clamp0 = b0.clamp;
+  if (b1) {
+    detail->source1 = b1->y;
+    detail->pre_clamp1 = b1->clamp;
+  }
   detail->unary = unary;
+  detail->glu = glu;
+  detail->post_clamp = post_clamp;
   Match match;
   match.nodes.push_back(anchor);
   match.detail = std::move(detail);
@@ -2000,15 +2144,23 @@ void CancelTransposeRewrite(RewriteContext& c, const Match& m, std::size_t /*ind
   const auto& od = c.original().tensor(c2.out[0]);
   const auto& d = static_cast<const CancelTransposeDetail&>(*m.detail);
   ContextOf(c, c2);
-  TensorId src = c.Map(d.source);
-  if (c.builder().tensor(src).shape() != od.shape()) {
-    src = c.builder().Reshape(src, od.shape());
+  const auto prep = [&](TensorId raw, const std::optional<ir::ClampParams>& cl) {
+    TensorId t = c.Map(raw);
+    if (c.builder().tensor(t).shape() != od.shape()) t = c.builder().Reshape(t, od.shape());
+    if (cl) t = c.builder().Clamp(t, cl->min, cl->max);
+    return t;
+  };
+  TensorId out = prep(d.source, d.pre_clamp0);
+  if (d.glu) {
+    const TensorId out1 = prep(d.source1, d.pre_clamp1);
+    out = c.builder().Glu(out, out1, *d.glu);
+  } else if (d.unary) {
+    out = c.builder().Unary(out, *d.unary);
   }
-  if (d.unary) {
-    c.Set(c2.out[0], c.builder().Unary(src, *d.unary));
-  } else {
-    c.Set(c2.out[0], src);
+  if (d.post_clamp) {
+    out = c.builder().Clamp(out, d.post_clamp->min, d.post_clamp->max);
   }
+  c.Set(c2.out[0], out);
 }
 
 // Share only already explicit, individually authorized I16 products. Every
@@ -2484,6 +2636,7 @@ void RmsNormPrepareRewrite(RewriteContext& c, const Match& m, std::size_t index)
 // the F32 intermediate write and read while preserving exact RNE BF16 bits.
 struct GluBf16OutDetail final : MatchDetail {
   NodeId glu_id{};
+  std::vector<NodeId> reshapes;
   NodeId conv_id{};
 };
 
@@ -2507,15 +2660,33 @@ std::optional<Match> GluBf16OutMatch(const MatchContext& c, NodeId anchor) {
         !ir::IsContiguous(g1))
       return std::nullopt;
   }
-  const auto conv_opt = c.OnlyReader(glu.out[0]);
-  if (!conv_opt || !conv_opt->valid() || c.taken(*conv_opt)) return std::nullopt;
-  const NodeId conv_id = *conv_opt;
-  const ir::Node& conv = c.node(conv_id);
-  if (conv.key != Prim(Op::kConvert) || conv.nsrc != 1 || conv.src[0] != glu.out[0])
+  // Walk through any single-reader Reshape chain between GLU and Convert(F32 -> BF16).
+  std::vector<NodeId> reshapes;
+  TensorId cur = glu.out[0];
+  NodeId conv_id{};
+  for (int depth = 0; depth < 4; ++depth) {
+    const auto reader = c.OnlyReader(cur);
+    if (!reader || !reader->valid() || c.taken(*reader)) return std::nullopt;
+    const ir::Node& rn = c.node(*reader);
+    if (rn.key == Prim(Op::kReshape) && rn.nsrc == 1 && rn.src[0] == cur &&
+        !c.external(rn.out[0])) {
+      reshapes.push_back(*reader);
+      cur = rn.out[0];
+      continue;
+    }
+    if (rn.key == Prim(Op::kConvert) && rn.nsrc == 1 && rn.src[0] == cur) {
+      conv_id = *reader;
+      break;
+    }
     return std::nullopt;
+  }
+  if (!conv_id.valid()) return std::nullopt;
+  const ir::Node& conv = c.node(conv_id);
   const ir::TensorDesc& co = c.tensor(conv.out[0]);
   if (co.format.encoding != format::Encoding::kBF16 || !ir::IsContiguous(co)) return std::nullopt;
-  const std::array<const ir::TensorDesc*, 1> out{&co};
+  ir::TensorDesc glu_bf16 = go;
+  glu_bf16.format.encoding = format::Encoding::kBF16;
+  const std::array<const ir::TensorDesc*, 1> out{&glu_bf16};
   if (fused_glu) {
     const std::array<const ir::TensorDesc*, 3> src{&c.tensor(glu.src[0]), &c.tensor(glu.src[1]),
                                                    &c.tensor(glu.src[2])};
@@ -2526,9 +2697,12 @@ std::optional<Match> GluBf16OutMatch(const MatchContext& c, NodeId anchor) {
   }
   auto detail = std::make_shared<GluBf16OutDetail>();
   detail->glu_id = anchor;
+  detail->reshapes = reshapes;
   detail->conv_id = conv_id;
   Match m;
-  m.nodes = {anchor, conv_id};
+  m.nodes.push_back(anchor);
+  for (NodeId r : reshapes) m.nodes.push_back(r);
+  m.nodes.push_back(conv_id);
   std::ranges::sort(m.nodes);
   m.detail = std::move(detail);
   if (!KeepsOrder(c, m)) return std::nullopt;
@@ -2543,14 +2717,22 @@ void GluBf16OutRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   const ir::Node& glu = g.node(detail.glu_id);
   const ir::Node& conv = g.node(detail.conv_id);
   ContextOf(c, glu);
-  const std::array<ir::TensorDesc, 1> req{g.tensor(conv.out[0])};
+  ir::TensorDesc glu_out = g.tensor(glu.out[0]);
+  glu_out.format.encoding = g.tensor(conv.out[0]).format.encoding;
+  const std::array<ir::TensorDesc, 1> req{glu_out};
+  TensorId out{};
   if (glu.key == ir::Fused(FusedKind::kMatMulGlu)) {
     const std::array<TensorId, 3> src{c.Map(glu.src[0]), c.Map(glu.src[1]), c.Map(glu.src[2])};
-    c.Set(conv.out[0], c.builder().Emit(glu.key, glu.params, src, req)[0]);
+    out = c.builder().Emit(glu.key, glu.params, src, req)[0];
   } else {
     const std::array<TensorId, 2> src{c.Map(glu.src[0]), c.Map(glu.src[1])};
-    c.Set(conv.out[0], c.builder().Emit(glu.key, glu.params, src, req)[0]);
+    out = c.builder().Emit(glu.key, glu.params, src, req)[0];
   }
+  for (NodeId r : detail.reshapes) {
+    const ir::Node& rn = g.node(r);
+    out = c.builder().Reshape(out, g.tensor(rn.out[0]).shape());
+  }
+  c.Set(conv.out[0], out);
 }
 
 // bf16_dense_glu (round 3): when a BF16-output split SwiGLU/GeGLU-tanh (from
@@ -3868,7 +4050,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
       return lhs.scale == rhs.scale && lhs.softcap == rhs.softcap && lhs.max_bias == rhs.max_bias &&
              lhs.window == rhs.window && lhs.sinks == rhs.sinks &&
              lhs.accumulate == rhs.accumulate && lhs.sparse_any == rhs.sparse_any &&
-             lhs.reserved == rhs.reserved && lhs.n_kv_max == rhs.n_kv_max;
+             lhs.tf32 == rhs.tf32 && lhs.n_kv_max == rhs.n_kv_max;
     };
     if (plan->owners == 0) {
       plan->owners = n;
@@ -4657,6 +4839,14 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &F16AttentionOperandsRewrite,
             .numerical_change = NumericalChange::kF16AttentionOperands,
+            .round = 1},
+    Pattern{.name = "tf32_attention",
+            .result = ir::Primitive(Op::kAttention),
+            .anchors = kAttentionAnchors,
+            .match = &Tf32AttentionMatch,
+            .own_checks = true,
+            .rewrite = &Tf32AttentionRewrite,
+            .numerical_change = NumericalChange::kTf32Attention,
             .round = 1},
     Pattern{.name = "cancel_qkv_concat",
             .result = ir::Primitive(Op::kAttention),

@@ -4078,6 +4078,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     }
     const auto head = node->src[0]->ne[0];
     const auto selected_name = registry_.at(selected.implementation).name;
+    if (selected_name == kAttentionTf32) return kAttentionTf32;
     if (head == 128 && node->src[1]->type == GGML_TYPE_F32) return kAttentionF32;
     if (selected_name == kAttentionF32D64) return kAttentionF32D64;
     if (selected_name == kAttentionF16KvD64) return kAttentionF16KvD64;
@@ -4467,10 +4468,13 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     const auto is_cublas_mm = [&](std::size_t idx) -> bool {
       if (wanted[idx].size() != 1) return false;
       const auto& st = plan_.steps[idx];
-      if (registry_.at(st.implementation).name == kMulMatCublas) return true;
+      const auto is_half_gemm = [](std::string_view name) {
+        return name == kMulMatCublas || name == kGemmBf16Name || name == kGemmBf16LtName;
+      };
+      if (is_half_gemm(registry_.at(st.implementation).name)) return true;
       if (st.group == kMulMatGroupName) {
         const auto resolved = product(wanted[idx][0]);
-        return resolved.has_value() && *resolved == kMulMatCublas;
+        return resolved.has_value() && is_half_gemm(*resolved);
       }
       return false;
     };
@@ -4609,7 +4613,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           cont_convs.push_back(*m_idx);
           m_idx = next_real(*m_idx);
         }
-        if (m_idx && is_cublas_mm(*m_idx) &&
+        if (m_idx && is_cublas_mm(*m_idx) && wanted[*m_idx][0]->src[0]->type == GGML_TYPE_F16 &&
+            wanted[*m_idx][0]->src[1]->type == GGML_TYPE_F32 &&
             storage(wanted[*m_idx][0]->src[1]) == storage(want[0]) &&
             ggml_nelements(wanted[*m_idx][0]->src[1]) == ggml_nelements(want[0]) &&
             dead_tensor(want[0], wanted[*m_idx][0])) {
@@ -4658,7 +4663,18 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           } else if (wanted[*g_idx][0]->op == GGML_OP_UNARY &&
                      ggml_get_unary_op(wanted[*g_idx][0]) == GGML_UNARY_OP_GELU) {
             std::optional<std::size_t> bias2_conv;
+            std::optional<std::size_t> gelu_bf16;
             auto m2_idx = next_real(*g_idx);
+            if (m2_idx && registry_.at(plan_.steps[*m2_idx].implementation).name == kBf16Name &&
+                wanted[*m2_idx].size() == 1 && wanted[*m2_idx][0]->src[0] != nullptr) {
+              const ggml_tensor* b_in = wanted[*m2_idx][0]->src[0];
+              while (b_in != nullptr && b_in->op == GGML_OP_RESHAPE && b_in->view_src != nullptr)
+                b_in = b_in->view_src;
+              if (b_in == wanted[*g_idx][0] && dead_tensor(wanted[*g_idx][0], wanted[*m2_idx][0])) {
+                gelu_bf16 = m2_idx;
+                m2_idx = next_real(*gelu_bf16);
+              }
+            }
             if (m2_idx &&
                 registry_.at(plan_.steps[*m2_idx].implementation).name == "ggml.convert" &&
                 wanted[*m2_idx].size() == 1 && wanted[*m2_idx][0]->op == GGML_OP_CPY &&
@@ -4680,7 +4696,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
               if (const auto a2_idx = next_real(*m2_idx);
                   a2_idx && registry_.at(plan_.steps[*a2_idx].implementation).name == kAddName &&
                   wanted[*a2_idx].size() == 1 &&
-                  dead_tensor(wanted[*g_idx][0], wanted[*m2_idx][0]) &&
+                  (gelu_bf16 ? dead_tensor(wanted[*gelu_bf16][0], wanted[*m2_idx][0])
+                             : dead_tensor(wanted[*g_idx][0], wanted[*m2_idx][0])) &&
                   dead_tensor(wanted[*m2_idx][0], wanted[*a2_idx][0]) &&
                   MlpGeluF16Pairs(want[0], wanted[*a_idx][0], wanted[*g_idx][0], wanted[*m2_idx][0],
                                   wanted[*a2_idx][0])) {
@@ -4688,7 +4705,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                   const std::array c_one{*bias2_conv};
                   if (auto e = emit("ggml.convert", wanted[*bias2_conv], c_one); !e) return e;
                 }
-                const std::array origins{i, *a_idx, *g_idx, *m2_idx, *a2_idx};
+                std::vector<std::size_t> origins{i, *a_idx, *g_idx, *m2_idx, *a2_idx};
+                if (gelu_bf16) origins.push_back(*gelu_bf16);
                 if (auto e = emit(kMlpGeluF16Name,
                                   {want[0], wanted[*a_idx][0], wanted[*g_idx][0],
                                    wanted[*m2_idx][0], wanted[*a2_idx][0]},
@@ -4965,6 +4983,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                       wanted[*a2_idx].size() == 1 &&
                       dead_tensor(wanted[*g_idx][0], wanted[*m2_idx][0]) &&
                       dead_tensor(wanted[*m2_idx][0], wanted[*a2_idx][0]) &&
+                      wanted[mm_i][0]->src[0]->type == GGML_TYPE_F16 &&
+                      wanted[mm_i][0]->src[1]->type == GGML_TYPE_F32 &&
                       MlpGeluF16Pairs(wanted[mm_i][0], wanted[*mm_a][0], wanted[*g_idx][0],
                                       wanted[*m2_idx][0], wanted[*a2_idx][0])) {
                     for (const std::size_t ci : post_ln_convs) {
@@ -5115,6 +5135,17 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
            registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormName);
       if (!paired_ahead) {
         if (auto e = emit(kAddVec4Name, std::move(want), one); !e) return e;
+        continue;
+      }
+    }
+    // 5. Contiguous F32 ggml.clamp -> llmp.bf16 -> llmp.clamp_bf16.
+    if (impl.name == kClampName && want.size() == 1) {
+      if (const auto b_idx = next_real(i);
+          b_idx && registry_.at(plan_.steps[*b_idx].implementation).name == kBf16Name &&
+          wanted[*b_idx].size() == 1 && dead_tensor(want[0], wanted[*b_idx][0]) &&
+          ClampBf16Pairs(want[0], wanted[*b_idx][0])) {
+        const std::array origins{i, *b_idx};
+        if (auto e = emit(kClampBf16Name, {want[0], wanted[*b_idx][0]}, origins); !e) return e;
         continue;
       }
     }
@@ -8418,6 +8449,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
                                 has_ln ? step.nodes[6] : nullptr, has_ln ? step.nodes[7] : nullptr,
                                 has_ln ? step.nodes[8] : nullptr);
       }
+    } else if (step.implementation == kClampBf16Name) {
+      if (step.nodes.size() != 2) return Refused("a clamp-bf16 step without its two nodes");
+      if (!measuring) valid = CheckClampBf16(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kAddRmsNormMulName) {
       if (step.nodes.size() != 3) return Refused("an add/norm fusion without its three nodes");
       if (!measuring) valid = CheckAddRmsNormMul(step.nodes[0], step.nodes[1], step.nodes[2]);

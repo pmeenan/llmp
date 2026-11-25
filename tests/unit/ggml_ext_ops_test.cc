@@ -59,6 +59,7 @@
 #include "ggml-impl.h"  // ggml_rope_yarn_corr_dims
 #include "ggml.h"
 #include "ir/builder.h"
+#include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/fattn_mma.h"
@@ -4494,6 +4495,103 @@ TEST_F(GgmlExtOpsTest, CommonMmaD96DecodeSplitKMatchesFp64) {
       }
     }
     ExpectNmse(got, want, kFlashAttnNmse, "D96 decode split-K");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, Tf32FlashAttentionMatchesReference) {
+  struct Case {
+    std::int64_t head, heads, kv_heads, nq, nk, batch;
+    bool v_transposed;
+    bool with_mask;
+  };
+  const std::array<Case, 7> cases = {{
+      {64, 12, 12, 65, 65, 1, true, false},
+      {72, 16, 16, 73, 73, 1, true, false},
+      {80, 8, 4, 37, 51, 1, false, true},
+      {88, 16, 16, 70, 70, 5, true, false},
+      {96, 8, 8, 64, 96, 2, false, true},
+      {112, 4, 4, 19, 35, 1, true, false},
+      {128, 8, 8, 130, 130, 1, true, true},
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  for (const Case& test : cases) {
+    SCOPED_TRACE(std::format("D{} h={} kvh={} nq={} nk={} b={} vt={} mask={}", test.head,
+                             test.heads, test.kv_heads, test.nq, test.nk, test.batch,
+                             test.v_transposed, test.with_mask));
+    const std::int64_t d = test.head;
+    const std::vector<float> q = Normal(211, n(d * test.nq * test.heads * test.batch));
+    const std::vector<float> k = Normal(212, n(d * test.nk * test.kv_heads * test.batch));
+    const std::vector<float> v = Normal(213, n(d * test.nk * test.kv_heads * test.batch));
+    ggml_tensor* tq =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, test.nq, test.heads, test.batch), q);
+    ggml_tensor* tk =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, test.nk, test.kv_heads, test.batch), k);
+    ggml_tensor* tv = nullptr;
+    if (test.v_transposed) {
+      std::vector<float> vt(v.size());
+      for (std::int64_t b = 0; b < test.batch; ++b)
+        for (std::int64_t h = 0; h < test.kv_heads; ++h)
+          for (std::int64_t cell = 0; cell < test.nk; ++cell)
+            for (std::int64_t j = 0; j < d; ++j)
+              vt[n((((b * test.kv_heads + h) * d + j) * test.nk) + cell)] =
+                  v[n((((b * test.kv_heads + h) * test.nk + cell) * d) + j)];
+      ggml_tensor* tv_raw =
+          Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, test.nk, d, test.kv_heads, test.batch), vt);
+      tv = ggml_transpose(c(), tv_raw);
+    } else {
+      tv = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, test.nk, test.kv_heads, test.batch), v);
+    }
+    std::vector<float> mask_vals;
+    ggml_tensor* tmask = nullptr;
+    if (test.with_mask) {
+      mask_vals.resize(n(test.nk * test.nq));
+      for (std::int64_t r = 0; r < test.nq; ++r)
+        for (std::int64_t col = 0; col < test.nk; ++col)
+          mask_vals[n(r * test.nk + col)] = (col > r + 16) ? -1.0e4F : 0.0F;
+      tmask = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, test.nk, test.nq, 1, 1), mask_vals);
+    }
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, nullptr, scale, 0.0F, 0.0F);
+    node->src[3] = tmask;
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    Place(node);
+    ASSERT_TRUE(kg::CheckAttentionTf32(node).has_value());
+    Launched(kg::AttentionTf32(launch(), node), "tf32 flash attention");
+    const auto got = Download(node);
+    std::vector<double> want(n(d * test.heads * test.nq * test.batch));
+    std::vector<double> logits(n(test.nk));
+    const std::int64_t gqa = test.heads / test.kv_heads;
+    for (std::int64_t b = 0; b < test.batch; ++b) {
+      for (std::int64_t h = 0; h < test.heads; ++h) {
+        const std::int64_t kvh = h / gqa;
+        for (std::int64_t r = 0; r < test.nq; ++r) {
+          double max = -std::numeric_limits<double>::infinity();
+          for (std::int64_t cell = 0; cell < test.nk; ++cell) {
+            double dot = 0.0;
+            for (std::int64_t j = 0; j < d; ++j)
+              dot +=
+                  static_cast<double>(q[n((((b * test.heads + h) * test.nq + r) * d) + j)]) *
+                  static_cast<double>(k[n((((b * test.kv_heads + kvh) * test.nk + cell) * d) + j)]);
+            double s = dot * scale;
+            if (test.with_mask) s += static_cast<double>(mask_vals[n(r * test.nk + cell)]);
+            logits[n(cell)] = s;
+            max = std::max(max, s);
+          }
+          double sum = 0.0;
+          std::vector<double> out(n(d));
+          for (std::int64_t cell = 0; cell < test.nk; ++cell) {
+            const double p = std::exp(logits[n(cell)] - max);
+            sum += p;
+            for (std::int64_t j = 0; j < d; ++j)
+              out[n(j)] += p * static_cast<double>(
+                                   v[n((((b * test.kv_heads + kvh) * test.nk + cell) * d) + j)]);
+          }
+          for (std::int64_t j = 0; j < d; ++j)
+            want[n((((b * test.nq + r) * test.heads + h) * d) + j)] = out[n(j)] / sum;
+        }
+      }
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "tf32 flash attention");
   }
 }
 

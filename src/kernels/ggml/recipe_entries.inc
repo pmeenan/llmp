@@ -380,6 +380,14 @@ LLMP_GGML_RECIPE(kMulMatF16VecBiasName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                    return RunMulMatF16VecBias(launch, n[0], n[1]);
                  }))
 
+LLMP_GGML_RECIPE(kClampBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "ClampBf16Vec4Kernel: fused contiguous F32 clamp + RN BF16 convert; "
+                 "paired by lowering",
+                 2, ([](ConstNodes n) { return CheckClampBf16(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunClampBf16(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE(kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
                  "HcNormF16Kernel: native 1024-thread flat RMS reduction and F32 scale, then RN "
                  "F16 rows (or the F32 rows) for the HC mix product (experimental)",
@@ -986,6 +994,12 @@ LLMP_GGML_RECIPE(kAttentionF16KvD64, llmp::ir::Primitive(llmp::ir::Op::kAttentio
                  "split-K 128-bit vectorized F16-KV D=64 single-query decode attention", 1,
                  ([](ConstNodes n) { return CheckAttentionF16KvD64(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return AttentionF16KvD64(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kAttentionTf32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "TF32 Tensor Core flash attention at D64/72/80/88/96/112/128, F32 online softmax "
+                 "and output, optional F32 mask, batched MHA/GQA",
+                 1, ([](ConstNodes n) { return CheckAttentionTf32(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return AttentionTf32(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "FlashAttention-2's forward (vLLM's build) at D64/96/128/256, any GQA, F32 Q "

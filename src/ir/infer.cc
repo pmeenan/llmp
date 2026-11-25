@@ -872,7 +872,7 @@ Out InferAttention(const Ctx& c) {
   const auto p = c.params<AttnParams>();
   LLMP_TRY(Bool(c, 16));
   LLMP_TRY(Bool(c, 18));
-  LLMP_TRY(Zero(c, 19, 1));
+  LLMP_TRY(Bool(c, 19));
   if (static_cast<std::uint8_t>(p.accumulate) > static_cast<std::uint8_t>(Accumulate::kF32)) {
     return Fail(GraphError::kParams, c, "an unknown accumulation");
   }
@@ -1088,12 +1088,11 @@ Out InferFwht(const Ctx& c) {
                 std::format("fwht input width {} is not a multiple of block_size {}", x.ne(0),
                             p.block_size)));
   if (const TensorDesc* signs = c.src(1); signs != nullptr) {
-    LLMP_TRY(Want(signs->format.layout == format::Layout::kDense &&
-                      signs->format.encoding == Encoding::kF32 && signs->ne(0) == x.ne(0) &&
-                      signs->ne(1) == 1 && signs->ne(2) == 1 && signs->ne(3) == 1,
-                  c,
-                  std::format("fwht signs must be 1D F32 [{}], got {}", x.ne(0),
-                              Text(signs->shape()))));
+    LLMP_TRY(Want(
+        signs->format.layout == format::Layout::kDense &&
+            signs->format.encoding == Encoding::kF32 && signs->ne(0) == x.ne(0) &&
+            signs->ne(1) == 1 && signs->ne(2) == 1 && signs->ne(3) == 1,
+        c, std::format("fwht signs must be 1D F32 [{}], got {}", x.ne(0), Text(signs->shape()))));
   }
   return One(Fresh(x.shape(), Encoding::kF32), false);
 }
@@ -1708,7 +1707,7 @@ static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, arithmeti
 static_assert(offsetof(RouteParams, normalize) == 1 && offsetof(RouteParams, n_group) == 2 &&
               offsetof(RouteParams, topk_group) == 3);
 static_assert(offsetof(AttnParams, sinks) == 16 && offsetof(AttnParams, sparse_any) == 18 &&
-              offsetof(AttnParams, reserved) == 19 && offsetof(OwnerAttnParams, attn) == 0 &&
+              offsetof(AttnParams, tf32) == 19 && offsetof(OwnerAttnParams, attn) == 0 &&
               offsetof(BlockSparseAttnParams, attn) == 0);
 static_assert(offsetof(SpatialNormParams, silu) == 8 && offsetof(SpatialNormParams, reserved) == 9);
 static_assert(offsetof(RopeSectionsParams, sections) == 9 &&
@@ -1723,7 +1722,7 @@ Checked ValidatePoolRope(const Ctx& c) { return CheckRope(c, c.params<BlockPoolP
 Checked ValidateAttention(const Ctx& c) {
   LLMP_TRY(Bool(c, 16));
   LLMP_TRY(Bool(c, 18));
-  return Zero(c, 19, 1);
+  return Bool(c, 19);
 }
 Checked ValidateCompressor(const Ctx& c) {
   LLMP_TRY(Bool(c, 4));
@@ -1868,7 +1867,8 @@ Checked ValidateMatMulGlu(const Ctx& c) {
   const auto p = c.params<GluParams>();
   if (p.arithmetic != ProductArithmetic::kImplementation &&
       p.arithmetic != ProductArithmetic::kBf16F32) {
-    return Fail(GraphError::kParams, c, "mul_mat_glu arithmetic must be implementation or bf16_f32");
+    return Fail(GraphError::kParams, c,
+                "mul_mat_glu arithmetic must be implementation or bf16_f32");
   }
   return {};
 }
@@ -1912,8 +1912,7 @@ Checked ValidateShortConv(const Ctx& c) {
   if (!Finite(p.scale)) {
     return Fail(GraphError::kParams, c, "short_conv requires finite scale");
   }
-  if (p.owners == 0 || p.owners > kShortConvOwnersMax ||
-      c.count() != 4 + std::size_t{p.owners}) {
+  if (p.owners == 0 || p.owners > kShortConvOwnersMax || c.count() != 4 + std::size_t{p.owners}) {
     return Fail(GraphError::kArity, c, "short_conv requires 1..7 owner histories");
   }
   for (std::size_t o = 0; o < p.owners; ++o) {
@@ -1958,8 +1957,8 @@ Out InferStatelessAttention(const Ctx& c) {
                     bounds.format.layout == format::Layout::kDense && bounds.ne(0) == 2 &&
                     bounds.ne(1) == q.ne(2) && bounds.ne(2) == 1 && bounds.ne(3) == 1 &&
                     q.ne(0) > 0 && q.ne(1) > 0 && q.ne(2) > 0 && k.ne(0) == q.ne(0) &&
-                    k.ne(1) > 0 && q.ne(1) % k.ne(1) == 0 && k.ne(2) == q.ne(2) &&
-                    v.ne(0) > 0 && v.ne(1) == k.ne(1) && v.ne(2) == q.ne(2),
+                    k.ne(1) > 0 && q.ne(1) % k.ne(1) == 0 && k.ne(2) == q.ne(2) && v.ne(0) > 0 &&
+                    v.ne(1) == k.ne(1) && v.ne(2) == q.ne(2),
                 c,
                 "stateless_attention requires F32 Q[Kd,H,R], K[Kd,Hkv,R], V[Vd,Hkv,R] and I32 "
                 "bounds[2,R]"));

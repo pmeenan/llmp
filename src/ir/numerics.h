@@ -37,6 +37,10 @@ enum class NumericalChange : std::uint8_t {
   // Decode-shaped EXL3 trellis gate/up product result narrowed from F32 to F16
   // before F16-output GLU (Track 2 EXL3 decode).
   kF16ProductResult,
+  // F32 attention whose Q, K, V and softmax probabilities P are rounded to TF32
+  // for Tensor Core m16n8k8 MMA with F32 accumulation and F32 online softmax
+  // (D-126, vision/audio encoder pipelines).
+  kTf32Attention,
 };
 std::string_view NumericalChangeName(NumericalChange change);
 

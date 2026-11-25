@@ -2867,16 +2867,24 @@ std::expected<void, KernelFailure> CheckAddBiasGeluErf(const ggml_tensor* add,
 }
 
 bool MulMatCublasBiasPairs(const ggml_tensor* mm, const ggml_tensor* add) {
-  if (mm == nullptr || add == nullptr || mm->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD ||
-      mm->op_params[0] == GGML_PREC_F32 || (add->src[0] != mm && add->src[1] != mm))
+  if (mm == nullptr || add == nullptr || add->op != GGML_OP_ADD ||
+      (add->src[0] != mm && add->src[1] != mm))
+    return false;
+  const bool is_gemm_bf16 = LlmpOpOf(mm) == LlmpOp::kGemmBf16;
+  if (!is_gemm_bf16 && (mm->op != GGML_OP_MUL_MAT || mm->op_params[0] == GGML_PREC_F32))
     return false;
   const ggml_tensor* w = mm->src[0];
   const ggml_tensor* x = mm->src[1];
   const ggml_tensor* b = add->src[0] == mm ? add->src[1] : add->src[0];
-  if (w == nullptr || x == nullptr || b == nullptr || w->type != GGML_TYPE_F16 ||
-      x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
-      add->type != GGML_TYPE_F32)
+  if (w == nullptr || x == nullptr || b == nullptr || mm->type != GGML_TYPE_F32 ||
+      b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32)
     return false;
+  if (is_gemm_bf16) {
+    if (w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_BF16) return false;
+  } else {
+    if ((w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) || x->type != GGML_TYPE_F32)
+      return false;
+  }
   if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || add->ne[2] != 1 ||
       add->ne[3] != 1)
     return false;
@@ -2892,10 +2900,15 @@ bool MulMatCublasBiasPairs(const ggml_tensor* mm, const ggml_tensor* add) {
 std::expected<void, KernelFailure> CheckMulMatCublasBias(const ggml_tensor* mm,
                                                          const ggml_tensor* add,
                                                          const ggml_tensor* cont) {
-  if (auto checked = CheckMulMatCublasOperands(mm); !checked) return checked;
+  if (mm != nullptr && LlmpOpOf(mm) == LlmpOp::kGemmBf16) {
+    if (auto checked = CheckGemmBf16(mm); !checked) return checked;
+  } else {
+    if (auto checked = CheckMulMatCublasOperands(mm); !checked) return checked;
+  }
   if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
   if (!MulMatCublasBiasPairs(mm, add))
-    return Rejected("llmp.mul_mat_cublas_bias requires packed 2D F16 W * F32 X + 1D F32 bias");
+    return Rejected(
+        "llmp.mul_mat_cublas_bias requires packed 2D F16/BF16 W * F32/BF16 X + 1D F32 bias");
   const ggml_tensor* w = mm->src[0];
   const ggml_tensor* x = mm->src[1];
   const ggml_tensor* b = add->src[0] == mm ? add->src[1] : add->src[0];
@@ -2905,6 +2918,8 @@ std::expected<void, KernelFailure> CheckMulMatCublasBias(const ggml_tensor* mm,
   if (detail::Overlap(add, w) || detail::Overlap(add, x) || detail::Overlap(add, b))
     return Rejected("llmp.mul_mat_cublas_bias output overlaps an operand");
   if (cont != nullptr) {
+    if (w->type != GGML_TYPE_F16 || x->type != GGML_TYPE_F32)
+      return Rejected("llmp.mul_mat_cublas_bias fused cont requires F16 W and F32 X");
     if (cont->op != GGML_OP_CONT || !detail::Bound(cont) || cont->src[0] == nullptr ||
         !detail::Bound(cont->src[0]) || detail::AnyEmpty({cont, cont->src[0]}) ||
         !detail::AllSane({cont, cont->src[0]}) || !detail::AllCurrent({cont, cont->src[0]}))
@@ -3050,6 +3065,9 @@ bool TransposeAddTransposePairs(const ggml_tensor* t1, const ggml_tensor* add,
   } else if (x->ne[1] == 1) {
     r = x->ne[2];
     if (x->nb[2] != sizeof(float)) return false;
+  } else if (x->ne[1] > 1 && x->ne[2] > 1 && x->nb[1] == sizeof(float) &&
+             x->nb[2] == static_cast<std::size_t>(x->ne[1]) * sizeof(float)) {
+    r = x->ne[1] * x->ne[2];
   } else {
     return false;
   }
@@ -3098,6 +3116,7 @@ std::expected<void, KernelFailure> CheckTransposeAddTranspose(const ggml_tensor*
 bool MlpGeluF16Pairs(const ggml_tensor* fc1, const ggml_tensor* add1, const ggml_tensor* gelu,
                      const ggml_tensor* fc2, const ggml_tensor* add2) {
   if (!MulMatCublasBiasPairs(fc1, add1) || !MulMatCublasBiasPairs(fc2, add2)) return false;
+  if (fc1->src[0]->type != fc2->src[0]->type) return false;
   if (gelu == nullptr || gelu->op != GGML_OP_UNARY || ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU)
     return false;
   const ggml_tensor* g_in = gelu->src[0];
@@ -3106,6 +3125,11 @@ bool MlpGeluF16Pairs(const ggml_tensor* fc1, const ggml_tensor* add1, const ggml
   const ggml_tensor* mm_x = fc2->src[1];
   while (mm_x != nullptr && mm_x->op == GGML_OP_RESHAPE && mm_x->view_src != nullptr)
     mm_x = mm_x->view_src;
+  if (mm_x != nullptr && LlmpOpOf(mm_x) == LlmpOp::kBf16 && mm_x->src[0] != nullptr) {
+    mm_x = mm_x->src[0];
+    while (mm_x != nullptr && mm_x->op == GGML_OP_RESHAPE && mm_x->view_src != nullptr)
+      mm_x = mm_x->view_src;
+  }
   return add1->src[0] == fc1 && g_in == add1 && mm_x == gelu && ggml_is_contiguous(gelu) &&
          ggml_nelements(gelu) == ggml_nelements(fc1) && fc1->ne[0] == fc2->src[0]->ne[0] &&
          fc1->ne[1] == fc2->src[1]->ne[1];
@@ -3133,6 +3157,8 @@ std::expected<void, KernelFailure> CheckMlpGeluF16(
   const bool any_ln =
       ln_res != nullptr || ln_norm != nullptr || ln_mul != nullptr || ln_add != nullptr;
   if (any_ln) {
+    if (w1->type != GGML_TYPE_F16 || x->type != GGML_TYPE_F32)
+      return Rejected("llmp.mlp_gelu_f16 fused add_layer_norm requires F16 W and F32 X");
     if (ln_res == nullptr || ln_norm == nullptr || ln_mul == nullptr || ln_add == nullptr)
       return Rejected("llmp.mlp_gelu_f16 fused add_layer_norm requires all four norm nodes");
     if (auto checked = CheckAddLayerNormAffine(ln_res, ln_norm, ln_mul, ln_add); !checked)
@@ -3307,6 +3333,37 @@ std::expected<void, KernelFailure> CheckQkvCublasF16(
         return Rejected("llmp.qkv_cublas_f16 fused residual output overlaps QKV operands/outputs");
     }
   }
+  return {};
+}
+
+bool ClampBf16Pairs(const ggml_tensor* clamp, const ggml_tensor* bf16) {
+  if (clamp == nullptr || bf16 == nullptr || clamp->op != GGML_OP_CLAMP ||
+      LlmpOpOf(bf16) != LlmpOp::kBf16)
+    return false;
+  const ggml_tensor* x = clamp->src[0];
+  const ggml_tensor* b_in = bf16->src[0];
+  while (b_in != nullptr && b_in->op == GGML_OP_RESHAPE && b_in->view_src != nullptr)
+    b_in = b_in->view_src;
+  if (x == nullptr || b_in != clamp || x->type != GGML_TYPE_F32 || clamp->type != GGML_TYPE_F32 ||
+      bf16->type != GGML_TYPE_BF16)
+    return false;
+  if (!ggml_is_contiguous(x) || !ggml_is_contiguous(clamp) || !ggml_is_contiguous(bf16))
+    return false;
+  const auto n = ggml_nelements(bf16);
+  return n > 0 && (n & 3) == 0 && ggml_nelements(x) == n && ggml_nelements(clamp) == n;
+}
+
+std::expected<void, KernelFailure> CheckClampBf16(const ggml_tensor* clamp,
+                                                  const ggml_tensor* bf16) {
+  if (auto checked = CheckClamp(clamp); !checked) return checked;
+  if (auto checked = CheckBf16(bf16); !checked) return checked;
+  if (!ClampBf16Pairs(clamp, bf16))
+    return Rejected("llmp.clamp_bf16 requires contiguous F32 clamp -> llmp.bf16 with n%4==0");
+  const ggml_tensor* x = clamp->src[0];
+  if ((reinterpret_cast<std::uintptr_t>(x->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(bf16->data) & 7U) != 0)
+    return Rejected("llmp.clamp_bf16 requires 16-byte aligned src and 8-byte aligned dst");
+  if (detail::Overlap(bf16, x)) return Rejected("llmp.clamp_bf16 output overlaps source");
   return {};
 }
 

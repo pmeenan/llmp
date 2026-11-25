@@ -1108,8 +1108,8 @@ constexpr int kD64Br = 16;
 constexpr int kD64Bc = 16;
 constexpr int kD64Threads = 128;  // 4 warps; 8 threads per query row (8 elems each)
 
-__device__ __forceinline__ float LoadF32Strided(const char* base, int d, int kv,
-                                                std::size_t nb0, std::size_t nb1) {
+__device__ __forceinline__ float LoadF32Strided(const char* base, int d, int kv, std::size_t nb0,
+                                                std::size_t nb1) {
   return *reinterpret_cast<const float*>(base + static_cast<std::size_t>(d) * nb0 +
                                          static_cast<std::size_t>(kv) * nb1);
 }
@@ -1117,16 +1117,12 @@ __device__ __forceinline__ float LoadF32Strided(const char* base, int d, int kv,
 // Exact-F32 online-softmax FlashAttention for D=64, nq > 1 (bidirectional or
 // masked, MHA or GQA, contiguous or strided K/V). Zero workspace, static 8 KB
 // shared memory, CUDA-graph capturable.
-__global__ void FlashForwardF32D64Kernel(const float* __restrict__ q_all,
-                                         const char* __restrict__ k_all,
-                                         const char* __restrict__ v_all,
-                                         const char* __restrict__ mask_all,
-                                         float* __restrict__ dst_all, int nq, int nk, int heads,
-                                         int kv_heads, float scale, std::size_t k_nb0,
-                                         std::size_t k_nb1, std::size_t k_nb2, std::size_t v_nb0,
-                                         std::size_t v_nb1, std::size_t v_nb2,
-                                         std::size_t m_nb0, std::size_t m_nb1, bool k_vec4,
-                                         bool v_vec4) {
+__global__ void FlashForwardF32D64Kernel(
+    const float* __restrict__ q_all, const char* __restrict__ k_all, const char* __restrict__ v_all,
+    const char* __restrict__ mask_all, float* __restrict__ dst_all, int nq, int nk, int heads,
+    int kv_heads, float scale, std::size_t k_nb0, std::size_t k_nb1, std::size_t k_nb2,
+    std::size_t v_nb0, std::size_t v_nb1, std::size_t v_nb2, std::size_t m_nb0, std::size_t m_nb1,
+    bool k_vec4, bool v_vec4) {
   __shared__ float s_k[kD64Bc][kD64];
   __shared__ float s_v[kD64Bc][kD64];
 
@@ -1134,18 +1130,19 @@ __global__ void FlashForwardF32D64Kernel(const float* __restrict__ q_all,
   const int kv_head = head / (heads / kv_heads);
   const int q_block = static_cast<int>(blockIdx.x) * kD64Br;
   const int tid = static_cast<int>(threadIdx.x);
-  const int q_local = tid >> 3;     // 0..15
-  const int lane8 = tid & 7;        // 0..7
-  const int d_base = lane8 * 8;     // 0, 8, ..., 56
+  const int q_local = tid >> 3;  // 0..15
+  const int lane8 = tid & 7;     // 0..7
+  const int d_base = lane8 * 8;  // 0, 8, ..., 56
   const int q_row = q_block + q_local;
   const bool valid_q = q_row < nq;
 
   float q_reg[8];
   float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   if (valid_q) {
-    const float* q_ptr = q_all + (static_cast<std::size_t>(head) * static_cast<std::size_t>(nq) +
-                                  static_cast<std::size_t>(q_row)) *
-                                     kD64 +
+    const float* q_ptr = q_all +
+                         (static_cast<std::size_t>(head) * static_cast<std::size_t>(nq) +
+                          static_cast<std::size_t>(q_row)) *
+                             kD64 +
                          d_base;
     const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
     const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4);
@@ -1170,8 +1167,8 @@ __global__ void FlashForwardF32D64Kernel(const float* __restrict__ q_all,
   const char* m_row =
       (mask_all && valid_q) ? (mask_all + static_cast<std::size_t>(q_row) * m_nb1) : nullptr;
 
-  const int load_kv = tid >> 3;         // 0..15 (row in Bc)
-  const int load_d = (tid & 7) * 8;     // 0, 8, ..., 56
+  const int load_kv = tid >> 3;      // 0..15 (row in Bc)
+  const int load_d = (tid & 7) * 8;  // 0, 8, ..., 56
 
   for (int kv_base = 0; kv_base < nk; kv_base += kD64Bc) {
     const int kv_idx = kv_base + load_kv;
@@ -1221,8 +1218,8 @@ __global__ void FlashForwardF32D64Kernel(const float* __restrict__ q_all,
       dot += __shfl_xor_sync(0xffffffffU, dot, 2, 8);
       dot += __shfl_xor_sync(0xffffffffU, dot, 1, 8);
       if (m_row) {
-        dot += *reinterpret_cast<const float*>(
-            m_row + static_cast<std::size_t>(kv_base + j) * m_nb0);
+        dot +=
+            *reinterpret_cast<const float*>(m_row + static_cast<std::size_t>(kv_base + j) * m_nb0);
       }
       scores[j] = dot;
       tile_max = fmaxf(tile_max, dot);
@@ -1254,9 +1251,10 @@ __global__ void FlashForwardF32D64Kernel(const float* __restrict__ q_all,
 
   if (valid_q) {
     const float inv_l = l_val > 0.0f ? (1.0f / l_val) : 0.0f;
-    float* out_ptr = dst_all + (static_cast<std::size_t>(q_row) * static_cast<std::size_t>(heads) +
-                                static_cast<std::size_t>(head)) *
-                                   kD64 +
+    float* out_ptr = dst_all +
+                     (static_cast<std::size_t>(q_row) * static_cast<std::size_t>(heads) +
+                      static_cast<std::size_t>(head)) *
+                         kD64 +
                      d_base;
     float4 o0{o_reg[0] * inv_l, o_reg[1] * inv_l, o_reg[2] * inv_l, o_reg[3] * inv_l};
     float4 o1{o_reg[4] * inv_l, o_reg[5] * inv_l, o_reg[6] * inv_l, o_reg[7] * inv_l};
@@ -1267,15 +1265,11 @@ __global__ void FlashForwardF32D64Kernel(const float* __restrict__ q_all,
 
 // Exact-F32 single-query decode attention for D=64 (nq == 1).
 // 8 warps per head split nk; each warp's 32 lanes hold d0=lane, d1=lane+32.
-__global__ void FlashDecodeF32D64Kernel(const float* __restrict__ q_all,
-                                        const char* __restrict__ k_all,
-                                        const char* __restrict__ v_all,
-                                        const char* __restrict__ mask_all,
-                                        float* __restrict__ dst_all, int nk, int heads,
-                                        int kv_heads, float scale, std::size_t k_nb0,
-                                        std::size_t k_nb1, std::size_t k_nb2, std::size_t v_nb0,
-                                        std::size_t v_nb1, std::size_t v_nb2,
-                                        std::size_t m_nb0) {
+__global__ void FlashDecodeF32D64Kernel(
+    const float* __restrict__ q_all, const char* __restrict__ k_all, const char* __restrict__ v_all,
+    const char* __restrict__ mask_all, float* __restrict__ dst_all, int nk, int heads, int kv_heads,
+    float scale, std::size_t k_nb0, std::size_t k_nb1, std::size_t k_nb2, std::size_t v_nb0,
+    std::size_t v_nb1, std::size_t v_nb2, std::size_t m_nb0) {
   constexpr int kWarps = 8;
   __shared__ float s_m[kWarps];
   __shared__ float s_l[kWarps];
@@ -1343,7 +1337,8 @@ __global__ void FlashDecodeF32D64Kernel(const float* __restrict__ q_all,
     float out1 = 0.0f;
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) {
-      const float scale_w = (s_m[w] == -INFINITY || m_tot == -INFINITY) ? 0.0f : expf(s_m[w] - m_tot);
+      const float scale_w =
+          (s_m[w] == -INFINITY || m_tot == -INFINITY) ? 0.0f : expf(s_m[w] - m_tot);
       l_tot += s_l[w] * scale_w;
       out0 = fmaf(s_o[w][d0], scale_w, out0);
       out1 = fmaf(s_o[w][d1], scale_w, out1);
@@ -1358,17 +1353,12 @@ __global__ void FlashDecodeF32D64Kernel(const float* __restrict__ q_all,
 // Br=32, Bc=32, 256 threads (16x16): each thread owns 2 query rows x 2 keys in
 // Q@K^T (zero warp shuffles) and 2 query rows x 4 dims in P@V (in-register
 // rescale, zero s_tmp roundtrips). 29 KB static smem, 0 workspace, 100% exact FP32.
-__global__ void FlashForwardF32D64ExactKernel(const float* __restrict__ q_all,
-                                              const char* __restrict__ k_all,
-                                              const char* __restrict__ v_all,
-                                              const char* __restrict__ mask_all,
-                                              float* __restrict__ dst_all, int nq, int nk,
-                                              int heads, int kv_heads, float scale,
-                                              std::size_t k_nb0, std::size_t k_nb1,
-                                              std::size_t k_nb2, std::size_t v_nb0,
-                                              std::size_t v_nb1, std::size_t v_nb2,
-                                              std::size_t m_nb0, std::size_t m_nb1, bool k_vec4,
-                                              bool v_vec4, bool v_transposed) {
+__global__ void FlashForwardF32D64ExactKernel(
+    const float* __restrict__ q_all, const char* __restrict__ k_all, const char* __restrict__ v_all,
+    const char* __restrict__ mask_all, float* __restrict__ dst_all, int nq, int nk, int heads,
+    int kv_heads, float scale, std::size_t k_nb0, std::size_t k_nb1, std::size_t k_nb2,
+    std::size_t v_nb0, std::size_t v_nb1, std::size_t v_nb2, std::size_t m_nb0, std::size_t m_nb1,
+    bool k_vec4, bool v_vec4, bool v_transposed) {
   constexpr int kBr = 32;
   constexpr int kBc = 32;
   constexpr int kStride = kD64 + 1;  // 65: bank-conflict-free
@@ -1402,9 +1392,10 @@ __global__ void FlashForwardF32D64ExactKernel(const float* __restrict__ q_all,
     const int c8 = (tid & 7) * 8;  // 0, 8, ..., 56
     const int q_row = q_block + r;
     if (q_row < nq) {
-      const float* qp = q_all + (static_cast<std::size_t>(head) * static_cast<std::size_t>(nq) +
-                                 static_cast<std::size_t>(q_row)) *
-                                    kD64 +
+      const float* qp = q_all +
+                        (static_cast<std::size_t>(head) * static_cast<std::size_t>(nq) +
+                         static_cast<std::size_t>(q_row)) *
+                            kD64 +
                         c8;
       const float4 q0 = *reinterpret_cast<const float4*>(qp);
       const float4 q1 = *reinterpret_cast<const float4*>(qp + 4);
@@ -1445,9 +1436,9 @@ __global__ void FlashForwardF32D64ExactKernel(const float* __restrict__ q_all,
     // 1. Load K tile [32, 64] and V tile [32, 64] cooperatively.
     if (ld_r < tile_len) {
       if (k_vec4) {
-        const float* kp =
-            reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(kv_base + ld_r) * k_nb1) +
-            ld_c8;
+        const float* kp = reinterpret_cast<const float*>(
+                              k_head + static_cast<std::size_t>(kv_base + ld_r) * k_nb1) +
+                          ld_c8;
         const float4 k0 = *reinterpret_cast<const float4*>(kp);
         const float4 k1 = *reinterpret_cast<const float4*>(kp + 4);
         s_k[ld_r][ld_c8 + 0] = k0.x;
@@ -1466,9 +1457,9 @@ __global__ void FlashForwardF32D64ExactKernel(const float* __restrict__ q_all,
     }
     if (v_vec4) {
       if (ld_r < tile_len) {
-        const float* vp =
-            reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(kv_base + ld_r) * v_nb1) +
-            ld_c8;
+        const float* vp = reinterpret_cast<const float*>(
+                              v_head + static_cast<std::size_t>(kv_base + ld_r) * v_nb1) +
+                          ld_c8;
         const float4 v0 = *reinterpret_cast<const float4*>(vp);
         const float4 v1 = *reinterpret_cast<const float4*>(vp + 4);
         s_v[ld_r][ld_c8 + 0] = v0.x;
@@ -1601,18 +1592,20 @@ __global__ void FlashForwardF32D64ExactKernel(const float* __restrict__ q_all,
   const int qr0 = q_block + r0;
   if (qr0 < nq) {
     const float inv_l = s_l[r0] > 0.0f ? (1.0f / s_l[r0]) : 0.0f;
-    float* out0 = dst_all + (static_cast<std::size_t>(qr0) * static_cast<std::size_t>(heads) +
-                             static_cast<std::size_t>(head)) *
-                                kD64 +
+    float* out0 = dst_all +
+                  (static_cast<std::size_t>(qr0) * static_cast<std::size_t>(heads) +
+                   static_cast<std::size_t>(head)) *
+                      kD64 +
                   d_base;
     *reinterpret_cast<float4*>(out0) = float4{o00 * inv_l, o01 * inv_l, o02 * inv_l, o03 * inv_l};
   }
   const int qr1 = q_block + r1;
   if (qr1 < nq) {
     const float inv_l = s_l[r1] > 0.0f ? (1.0f / s_l[r1]) : 0.0f;
-    float* out1 = dst_all + (static_cast<std::size_t>(qr1) * static_cast<std::size_t>(heads) +
-                             static_cast<std::size_t>(head)) *
-                                kD64 +
+    float* out1 = dst_all +
+                  (static_cast<std::size_t>(qr1) * static_cast<std::size_t>(heads) +
+                   static_cast<std::size_t>(head)) *
+                      kD64 +
                   d_base;
     *reinterpret_cast<float4*>(out1) = float4{o10 * inv_l, o11 * inv_l, o12 * inv_l, o13 * inv_l};
   }
@@ -1621,14 +1614,11 @@ __global__ void FlashForwardF32D64ExactKernel(const float* __restrict__ q_all,
 // Coalesced single-query decode attention for D=64 when K and V are transposed
 // (nb1 == sizeof(float), contiguous along kv): 32 lanes read 32 contiguous kv
 // positions per d -> 100% coalesced memory reads.
-__global__ void FlashDecodeF32D64TransposedKernel(const float* __restrict__ q_all,
-                                                  const char* __restrict__ k_all,
-                                                  const char* __restrict__ v_all,
-                                                  const char* __restrict__ mask_all,
-                                                  float* __restrict__ dst_all, int nk, int heads,
-                                                  int kv_heads, float scale, std::size_t k_nb0,
-                                                  std::size_t k_nb2, std::size_t v_nb0,
-                                                  std::size_t v_nb2, std::size_t m_nb0) {
+__global__ void FlashDecodeF32D64TransposedKernel(
+    const float* __restrict__ q_all, const char* __restrict__ k_all, const char* __restrict__ v_all,
+    const char* __restrict__ mask_all, float* __restrict__ dst_all, int nk, int heads, int kv_heads,
+    float scale, std::size_t k_nb0, std::size_t k_nb2, std::size_t v_nb0, std::size_t v_nb2,
+    std::size_t m_nb0) {
   constexpr int kWarps = 16;
   __shared__ float s_q[kD64];
   __shared__ float s_m[kWarps];
@@ -1700,10 +1690,14 @@ __global__ void FlashDecodeF32D64TransposedKernel(const float* __restrict__ q_al
     for (int d = 0; d < kD64; d += 4) {
       float pv0 = 0.0f, pv1 = 0.0f, pv2 = 0.0f, pv3 = 0.0f;
       if (valid) {
-        pv0 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 0) * v_nb0)[kv];
-        pv1 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 1) * v_nb0)[kv];
-        pv2 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 2) * v_nb0)[kv];
-        pv3 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 3) * v_nb0)[kv];
+        pv0 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 0) * v_nb0)[kv];
+        pv1 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 1) * v_nb0)[kv];
+        pv2 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 2) * v_nb0)[kv];
+        pv3 = p *
+              reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 3) * v_nb0)[kv];
       }
 #pragma unroll
       for (int off = 16; off >= 1; off >>= 1) {
@@ -2152,6 +2146,450 @@ std::expected<void, KernelFailure> AttentionF16KvD64(LaunchContext& launch, ggml
         static_cast<const half*>(v->data), partials.get(), nk, heads, kv_heads, scale);
     FlashDecodeF32D64CombineKernel<<<static_cast<unsigned>(heads), kD64, 0, stream>>>(
         partials.get(), static_cast<float*>(node->data));
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+namespace {
+__device__ __forceinline__ std::uint32_t FloatToTf32(float x) {
+#if __CUDA_ARCH__ >= 800
+  std::uint32_t out;
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(out) : "f"(x));
+  return out;
+#else
+  return __float_as_uint(x);
+#endif
+}
+
+__device__ __forceinline__ void MmaTf32(float (&d)[4], const std::uint32_t (&a)[4],
+                                        std::uint32_t b0, std::uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
+      "{%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)d;
+  (void)a;
+  (void)b0;
+  (void)b1;
+#endif
+}
+
+template <int kD>
+__global__ void __launch_bounds__(128, 2)
+    FlashForwardTf32Kernel(const float* __restrict__ q_all, const char* __restrict__ k_all,
+                           const char* __restrict__ v_all, const char* __restrict__ mask_all,
+                           float* __restrict__ dst_all, int nq, int nk, int heads, int kv_heads,
+                           float scale, std::size_t k_nb0, std::size_t k_nb1, std::size_t k_nb2,
+                           std::size_t k_nb3, std::size_t v_nb0, std::size_t v_nb1,
+                           std::size_t v_nb2, std::size_t v_nb3, std::size_t m_nb0,
+                           std::size_t m_nb1, std::size_t m_nb3, bool mask_batched, bool k_vec4,
+                           bool k_transposed, bool v_vec4, bool v_transposed) {
+  constexpr int kBq = 64;
+  constexpr int kPadD = kD + 4;
+  constexpr int kBk =
+      (2 * 64 * kPadD * static_cast<int>(sizeof(std::uint32_t)) <= 48 * 1024) ? 64 : 32;
+  constexpr int kNt = kBk / 8;
+  constexpr int kChunks = kD / 8;
+  constexpr float kLog2e = 1.4426950408889634f;
+  const float scale_log2 = scale * kLog2e;
+
+  alignas(16) __shared__ std::uint32_t s_k[kBk][kPadD];
+  alignas(16) __shared__ std::uint32_t s_v[kBk][kPadD];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tig = lane & 3;
+
+  const int q_block = static_cast<int>(blockIdx.x) * kBq;
+  const int head = static_cast<int>(blockIdx.y);
+  const int batch = static_cast<int>(blockIdx.z);
+  const int kv_head = head / (heads / kv_heads);
+
+  const int m0 = q_block + warp * 16;
+  const int r0 = m0 + group_id;
+  const int r1 = m0 + group_id + 8;
+
+  const float* q_head = q_all + (static_cast<std::size_t>(batch) * static_cast<std::size_t>(heads) +
+                                 static_cast<std::size_t>(head)) *
+                                    static_cast<std::size_t>(nq) * kD;
+  const char* k_head =
+      k_all + static_cast<std::size_t>(batch) * k_nb3 + static_cast<std::size_t>(kv_head) * k_nb2;
+  const char* v_head =
+      v_all + static_cast<std::size_t>(batch) * v_nb3 + static_cast<std::size_t>(kv_head) * v_nb2;
+  const char* mask_batch =
+      mask_all ? (mask_all + (mask_batched ? static_cast<std::size_t>(batch) * m_nb3 : 0))
+               : nullptr;
+
+  // Load Q tile into registers and convert to TF32 once (pre-scaled by scale * log2(e)).
+  std::uint32_t q_reg[kChunks][4];
+#pragma unroll
+  for (int c = 0; c < kChunks; ++c) {
+    const int d0 = c * 8 + tig;
+    const int d1 = d0 + 4;
+    q_reg[c][0] =
+        (r0 < nq) ? FloatToTf32(q_head[static_cast<std::size_t>(r0) * kD + d0] * scale_log2) : 0U;
+    q_reg[c][1] =
+        (r1 < nq) ? FloatToTf32(q_head[static_cast<std::size_t>(r1) * kD + d0] * scale_log2) : 0U;
+    q_reg[c][2] =
+        (r0 < nq) ? FloatToTf32(q_head[static_cast<std::size_t>(r0) * kD + d1] * scale_log2) : 0U;
+    q_reg[c][3] =
+        (r1 < nq) ? FloatToTf32(q_head[static_cast<std::size_t>(r1) * kD + d1] * scale_log2) : 0U;
+  }
+
+  float o[kChunks][4];
+#pragma unroll
+  for (int c = 0; c < kChunks; ++c) {
+    o[c][0] = 0.0f;
+    o[c][1] = 0.0f;
+    o[c][2] = 0.0f;
+    o[c][3] = 0.0f;
+  }
+  float m0_val = -INFINITY;
+  float m1_val = -INFINITY;
+  float l0_val = 0.0f;
+  float l1_val = 0.0f;
+
+  constexpr int kDVec4 = kD / 4;
+  constexpr int kTotalVec4 = kBk * kDVec4;
+  constexpr int kTotalElems = kBk * kD;
+
+  for (int kv_base = 0; kv_base < nk; kv_base += kBk) {
+    const int tile_len = min(kBk, nk - kv_base);
+
+    // 1. Cooperative load of K[tile_len, kD] -> s_k (TF32).
+    if (k_vec4) {
+#pragma unroll
+      for (int idx = tid; idx < kTotalVec4; idx += 128) {
+        const int row = idx / kDVec4;
+        const int d4 = (idx % kDVec4) * 4;
+        uint4 packed{0U, 0U, 0U, 0U};
+        if (row < tile_len) {
+          const float4 kv4 = *reinterpret_cast<const float4*>(
+              k_head + static_cast<std::size_t>(kv_base + row) * k_nb1 +
+              static_cast<std::size_t>(d4) * sizeof(float));
+          packed = make_uint4(FloatToTf32(kv4.x), FloatToTf32(kv4.y), FloatToTf32(kv4.z),
+                              FloatToTf32(kv4.w));
+        }
+        *reinterpret_cast<uint4*>(&s_k[row][d4]) = packed;
+      }
+    } else if (k_transposed) {
+      for (int d = warp; d < kD; d += 4) {
+        const float* kp =
+            reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(d) * k_nb0) + kv_base;
+#pragma unroll
+        for (int bk = 0; bk < kBk; bk += 32) {
+          const int key = bk + lane;
+          s_k[key][d] = (key < tile_len) ? FloatToTf32(kp[key]) : 0U;
+        }
+      }
+    } else {
+      for (int idx = tid; idx < kTotalElems; idx += 128) {
+        const int row = idx / kD;
+        const int d = idx % kD;
+        s_k[row][d] = (row < tile_len)
+                          ? FloatToTf32(LoadF32Strided(k_head, d, kv_base + row, k_nb0, k_nb1))
+                          : 0U;
+      }
+    }
+
+    // 2. Cooperative load of V[tile_len, kD] -> s_v (TF32).
+    if (v_vec4) {
+#pragma unroll
+      for (int idx = tid; idx < kTotalVec4; idx += 128) {
+        const int row = idx / kDVec4;
+        const int d4 = (idx % kDVec4) * 4;
+        uint4 packed{0U, 0U, 0U, 0U};
+        if (row < tile_len) {
+          const float4 vv4 = *reinterpret_cast<const float4*>(
+              v_head + static_cast<std::size_t>(kv_base + row) * v_nb1 +
+              static_cast<std::size_t>(d4) * sizeof(float));
+          packed = make_uint4(FloatToTf32(vv4.x), FloatToTf32(vv4.y), FloatToTf32(vv4.z),
+                              FloatToTf32(vv4.w));
+        }
+        *reinterpret_cast<uint4*>(&s_v[row][d4]) = packed;
+      }
+    } else if (v_transposed) {
+      for (int d = warp; d < kD; d += 4) {
+        const float* vp =
+            reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d) * v_nb0) + kv_base;
+#pragma unroll
+        for (int bk = 0; bk < kBk; bk += 32) {
+          const int key = bk + lane;
+          s_v[key][d] = (key < tile_len) ? FloatToTf32(vp[key]) : 0U;
+        }
+      }
+    } else {
+      for (int idx = tid; idx < kTotalElems; idx += 128) {
+        const int row = idx / kD;
+        const int d = idx % kD;
+        s_v[row][d] = (row < tile_len)
+                          ? FloatToTf32(LoadF32Strided(v_head, d, kv_base + row, v_nb0, v_nb1))
+                          : 0U;
+      }
+    }
+    __syncthreads();
+
+    // 3. S = Q @ K^T via TF32 m16n8k8 MMA (kNt n-tiles of 8 cols = kBk cols).
+    float s[kNt][4];
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      s[nt][0] = 0.0f;
+      s[nt][1] = 0.0f;
+      s[nt][2] = 0.0f;
+      s[nt][3] = 0.0f;
+    }
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+      const int d0 = c * 8;
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        const int col = nt * 8 + group_id;
+        const std::uint32_t b0 = s_k[col][d0 + tig];
+        const std::uint32_t b1 = s_k[col][d0 + tig + 4];
+        MmaTf32(s[nt], q_reg[c], b0, b1);
+      }
+    }
+
+    // Apply boundary & optional additive mask, and find tile row maxima.
+    float rm0 = -INFINITY;
+    float rm1 = -INFINITY;
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      const int c0 = nt * 8 + tig * 2;
+      const int c1 = c0 + 1;
+      if (c0 >= tile_len) {
+        s[nt][0] = -INFINITY;
+        s[nt][2] = -INFINITY;
+      } else if (mask_batch) {
+        if (r0 < nq) {
+          s[nt][0] +=
+              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
+                                              static_cast<std::size_t>(kv_base + c0) * m_nb0) *
+              kLog2e;
+        }
+        if (r1 < nq) {
+          s[nt][2] +=
+              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
+                                              static_cast<std::size_t>(kv_base + c0) * m_nb0) *
+              kLog2e;
+        }
+      }
+      if (c1 >= tile_len) {
+        s[nt][1] = -INFINITY;
+        s[nt][3] = -INFINITY;
+      } else if (mask_batch) {
+        if (r0 < nq) {
+          s[nt][1] +=
+              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
+                                              static_cast<std::size_t>(kv_base + c1) * m_nb0) *
+              kLog2e;
+        }
+        if (r1 < nq) {
+          s[nt][3] +=
+              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
+                                              static_cast<std::size_t>(kv_base + c1) * m_nb0) *
+              kLog2e;
+        }
+      }
+      rm0 = fmaxf(rm0, fmaxf(s[nt][0], s[nt][1]));
+      rm1 = fmaxf(rm1, fmaxf(s[nt][2], s[nt][3]));
+    }
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffU, rm0, 1));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffU, rm0, 2));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffU, rm1, 1));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffU, rm1, 2));
+
+    const float m_new0 = fmaxf(m0_val, rm0);
+    const float m_new1 = fmaxf(m1_val, rm1);
+    const float alpha0 =
+        (m0_val == -INFINITY || m_new0 == -INFINITY) ? 0.0f : exp2f(m0_val - m_new0);
+    const float alpha1 =
+        (m1_val == -INFINITY || m_new1 == -INFINITY) ? 0.0f : exp2f(m1_val - m_new1);
+
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+      o[c][0] *= alpha0;
+      o[c][1] *= alpha0;
+      o[c][2] *= alpha1;
+      o[c][3] *= alpha1;
+    }
+
+    float rs0 = 0.0f;
+    float rs1 = 0.0f;
+    std::uint32_t p_tf32[kNt][4];
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+      const int c0 = nt * 8 + tig * 2;
+      const int c1 = c0 + 1;
+      const float p0 = (c0 < tile_len && m_new0 != -INFINITY) ? exp2f(s[nt][0] - m_new0) : 0.0f;
+      const float p1 = (c1 < tile_len && m_new0 != -INFINITY) ? exp2f(s[nt][1] - m_new0) : 0.0f;
+      const float p2 = (c0 < tile_len && m_new1 != -INFINITY) ? exp2f(s[nt][2] - m_new1) : 0.0f;
+      const float p3 = (c1 < tile_len && m_new1 != -INFINITY) ? exp2f(s[nt][3] - m_new1) : 0.0f;
+      rs0 += p0 + p1;
+      rs1 += p2 + p3;
+      p_tf32[nt][0] = FloatToTf32(p0);
+      p_tf32[nt][1] = FloatToTf32(p1);
+      p_tf32[nt][2] = FloatToTf32(p2);
+      p_tf32[nt][3] = FloatToTf32(p3);
+    }
+    rs0 += __shfl_xor_sync(0xffffffffU, rs0, 1);
+    rs0 += __shfl_xor_sync(0xffffffffU, rs0, 2);
+    rs1 += __shfl_xor_sync(0xffffffffU, rs1, 1);
+    rs1 += __shfl_xor_sync(0xffffffffU, rs1, 2);
+
+    l0_val = l0_val * alpha0 + rs0;
+    l1_val = l1_val * alpha1 + rs1;
+    m0_val = m_new0;
+    m1_val = m_new1;
+
+    // 4. O += P @ V via TF32 m16n8k8 MMA (kNt k-steps of 8).
+    const int base_lane = group_id * 4;
+    const int src_lo = base_lane + (tig >> 1);
+    const int src_hi = base_lane + (tig >> 1) + 2;
+#pragma unroll
+    for (int ks = 0; ks < kNt; ++ks) {
+      const std::uint32_t r0_lo_0 = __shfl_sync(0xffffffffU, p_tf32[ks][0], src_lo);
+      const std::uint32_t r0_lo_1 = __shfl_sync(0xffffffffU, p_tf32[ks][1], src_lo);
+      const std::uint32_t r1_lo_0 = __shfl_sync(0xffffffffU, p_tf32[ks][2], src_lo);
+      const std::uint32_t r1_lo_1 = __shfl_sync(0xffffffffU, p_tf32[ks][3], src_lo);
+      const std::uint32_t r0_hi_0 = __shfl_sync(0xffffffffU, p_tf32[ks][0], src_hi);
+      const std::uint32_t r0_hi_1 = __shfl_sync(0xffffffffU, p_tf32[ks][1], src_hi);
+      const std::uint32_t r1_hi_0 = __shfl_sync(0xffffffffU, p_tf32[ks][2], src_hi);
+      const std::uint32_t r1_hi_1 = __shfl_sync(0xffffffffU, p_tf32[ks][3], src_hi);
+      const std::uint32_t a[4] = {(tig & 1) ? r0_lo_1 : r0_lo_0, (tig & 1) ? r1_lo_1 : r1_lo_0,
+                                  (tig & 1) ? r0_hi_1 : r0_hi_0, (tig & 1) ? r1_hi_1 : r1_hi_0};
+      const int k_row0 = ks * 8 + tig;
+      const int k_row1 = k_row0 + 4;
+#pragma unroll
+      for (int dt = 0; dt < kChunks; ++dt) {
+        const int d_col = dt * 8 + group_id;
+        const std::uint32_t b0 = s_v[k_row0][d_col];
+        const std::uint32_t b1 = s_v[k_row1][d_col];
+        MmaTf32(o[dt], a, b0, b1);
+      }
+    }
+    __syncthreads();
+  }
+
+  // Final normalize and write dst_all[batch, q_row, head, kD].
+  if (r0 < nq) {
+    const float inv_l0 = l0_val > 0.0f ? (1.0f / l0_val) : 0.0f;
+    float* out0 = dst_all + ((static_cast<std::size_t>(batch) * static_cast<std::size_t>(nq) +
+                              static_cast<std::size_t>(r0)) *
+                                 static_cast<std::size_t>(heads) +
+                             static_cast<std::size_t>(head)) *
+                                kD;
+#pragma unroll
+    for (int dt = 0; dt < kChunks; ++dt) {
+      const int d0 = dt * 8 + tig * 2;
+      *reinterpret_cast<float2*>(out0 + d0) = float2{o[dt][0] * inv_l0, o[dt][1] * inv_l0};
+    }
+  }
+  if (r1 < nq) {
+    const float inv_l1 = l1_val > 0.0f ? (1.0f / l1_val) : 0.0f;
+    float* out1 = dst_all + ((static_cast<std::size_t>(batch) * static_cast<std::size_t>(nq) +
+                              static_cast<std::size_t>(r1)) *
+                                 static_cast<std::size_t>(heads) +
+                             static_cast<std::size_t>(head)) *
+                                kD;
+#pragma unroll
+    for (int dt = 0; dt < kChunks; ++dt) {
+      const int d0 = dt * 8 + tig * 2;
+      *reinterpret_cast<float2*>(out1 + d0) = float2{o[dt][2] * inv_l1, o[dt][3] * inv_l1};
+    }
+  }
+}
+
+template <int kD>
+void LaunchFlashForwardTf32(cudaStream_t stream, const float* q_ptr, const char* k_ptr,
+                            const char* v_ptr, const char* m_ptr, float* dst_ptr, int nq, int nk,
+                            int heads, int kv_heads, int batch, float scale, std::size_t k_nb0,
+                            std::size_t k_nb1, std::size_t k_nb2, std::size_t k_nb3,
+                            std::size_t v_nb0, std::size_t v_nb1, std::size_t v_nb2,
+                            std::size_t v_nb3, std::size_t m_nb0, std::size_t m_nb1,
+                            std::size_t m_nb3, bool mask_batched, bool k_vec4, bool k_transposed,
+                            bool v_vec4, bool v_transposed) {
+  const dim3 grid(static_cast<unsigned>((nq + 63) / 64), static_cast<unsigned>(heads),
+                  static_cast<unsigned>(batch));
+  FlashForwardTf32Kernel<kD><<<grid, 128, 0, stream>>>(
+      q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, scale, k_nb0, k_nb1, k_nb2,
+      k_nb3, v_nb0, v_nb1, v_nb2, v_nb3, m_nb0, m_nb1, m_nb3, mask_batched, k_vec4, k_transposed,
+      v_vec4, v_transposed);
+}
+}  // namespace
+
+std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckAttentionTf32(node); !checked) return std::unexpected(checked.error());
+  const auto* q = node->src[0];
+  const auto* k = node->src[1];
+  const auto* v = node->src[2];
+  const auto* mask = node->src[3];
+  const int d = static_cast<int>(q->ne[0]);
+  const int nq = static_cast<int>(q->ne[1]);
+  const int nk = static_cast<int>(k->ne[1]);
+  const int heads = static_cast<int>(q->ne[2]);
+  const int kv_heads = static_cast<int>(k->ne[2]);
+  const int batch = static_cast<int>(q->ne[3]);
+  const float scale = detail::ParamF32(node, 0);
+  const auto* q_ptr = static_cast<const float*>(q->data);
+  const auto* k_ptr = static_cast<const char*>(k->data);
+  const auto* v_ptr = static_cast<const char*>(v->data);
+  const auto* m_ptr = mask ? static_cast<const char*>(mask->data) : nullptr;
+  auto* dst_ptr = static_cast<float*>(node->data);
+  const std::size_t m_nb0 = mask ? mask->nb[0] : 0;
+  const std::size_t m_nb1 = mask ? mask->nb[1] : 0;
+  const std::size_t m_nb3 = mask ? mask->nb[3] : 0;
+  const bool mask_batched = mask && mask->ne[3] == q->ne[3] && q->ne[3] > 1;
+  const bool k_vec4 = k->nb[0] == sizeof(float) && (k->nb[1] % 16) == 0 && (k->nb[2] % 16) == 0 &&
+                      (k->nb[3] % 16) == 0 && (reinterpret_cast<std::uintptr_t>(k->data) % 16) == 0;
+  const bool v_vec4 = v->nb[0] == sizeof(float) && (v->nb[1] % 16) == 0 && (v->nb[2] % 16) == 0 &&
+                      (v->nb[3] % 16) == 0 && (reinterpret_cast<std::uintptr_t>(v->data) % 16) == 0;
+  const bool k_transposed = k->nb[1] == sizeof(float);
+  const bool v_transposed = v->nb[1] == sizeof(float);
+  return launch.Run(base::Bytes(0), [&](ggml_backend_cuda_context& context) {
+    cudaStream_t stream = context.stream();
+    const auto dispatch = [&]<int kChunks>() {
+      LaunchFlashForwardTf32<kChunks * 8>(
+          stream, q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, batch, scale,
+          k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3], m_nb0,
+          m_nb1, m_nb3, mask_batched, k_vec4, k_transposed, v_vec4, v_transposed);
+    };
+    switch (d / 8) {
+      case 8:
+        dispatch.template operator()<8>();
+        break;
+      case 9:
+        dispatch.template operator()<9>();
+        break;
+      case 10:
+        dispatch.template operator()<10>();
+        break;
+      case 11:
+        dispatch.template operator()<11>();
+        break;
+      case 12:
+        dispatch.template operator()<12>();
+        break;
+      case 13:
+        dispatch.template operator()<13>();
+        break;
+      case 14:
+        dispatch.template operator()<14>();
+        break;
+      case 15:
+        dispatch.template operator()<15>();
+        break;
+      case 16:
+        dispatch.template operator()<16>();
+        break;
+      default:
+        break;
+    }
     CUDA_CHECK(cudaGetLastError());
   });
 }

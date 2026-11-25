@@ -117,4 +117,43 @@ std::expected<void, KernelFailure> CheckAttentionF16KvD64(const ggml_tensor* nod
     if (!Disjoint(node, t, false)) return Rejected("attention output overlaps an input");
   return {};
 }
+
+std::expected<void, KernelFailure> CheckAttentionTf32(const ggml_tensor* node) {
+  using namespace detail;
+  if (!Bound(node) || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node->src[0]) ||
+      !Bound(node->src[1]) || !Bound(node->src[2]) || node->src[4])
+    return Rejected("TF32 attention requires Q/K/V and optional F32 mask, without sinks");
+  const auto* q = node->src[0];
+  const auto* k = node->src[1];
+  const auto* v = node->src[2];
+  const auto* mask = node->src[3];
+  if (mask && !Bound(mask)) return Rejected("TF32 attention mask is unbound");
+  for (const auto* t : {node, q, k, v, mask}) {
+    if (!t) continue;
+    if (!IsF32(t) || !AllSane({t}) || !AllCurrent({t}) || !Aligned(t, 4) || !ElementStrides(t) ||
+        Span(t) > kInt32Max)
+      return Rejected("TF32 attention requires current bounded whole-element F32 operands");
+    for (int i = 0; i < GGML_MAX_DIMS; ++i)
+      if (std::cmp_greater(t->ne[i], kInt32Max) || t->nb[i] > kInt32Max)
+        return Rejected("TF32 attention exceeds integer stride domain");
+  }
+  const auto d = q->ne[0];
+  const bool supported_d = d >= 64 && d <= 128 && (d % 8) == 0;
+  if (!supported_d || !Packed(q) || !Packed(node) || !Aligned(q, 16) || !Aligned(node, 16) ||
+      k->ne[0] != d || v->ne[0] != d || v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] ||
+      q->ne[2] <= 0 || k->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0 || q->ne[3] <= 0 ||
+      k->ne[3] != q->ne[3] || v->ne[3] != q->ne[3] || node->ne[0] != d || node->ne[1] != q->ne[2] ||
+      node->ne[2] != q->ne[1] || node->ne[3] != q->ne[3])
+    return Rejected("TF32 attention requires supported D and compatible MHA/GQA shapes");
+  if (mask && (mask->ne[0] != k->ne[1] || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 ||
+               (mask->ne[3] != 1 && mask->ne[3] != q->ne[3])))
+    return Rejected("TF32 attention mask shape must be [nk, nq, 1, 1|batch]");
+  const float scale = ParamF32(node, 0);
+  if (!std::isfinite(scale) || scale <= 0.0F || ParamF32(node, 1) != 0 || ParamF32(node, 2) != 0 ||
+      node->op_params[4] != 0)
+    return Rejected("TF32 attention has no ALiBi, softcap or sparse bound");
+  for (const auto* t : {q, k, v, mask})
+    if (t && !Disjoint(node, t, false)) return Rejected("attention output overlaps an input");
+  return {};
+}
 }  // namespace llmp::kernels::ggml

@@ -212,6 +212,10 @@ TEST(GgmlSpatialTest, MaskedAttentionPackingKeepsRealRowsAndRefusesInvalidDescri
     const auto* cap64 = kg::CapabilityOf(kg::kAttentionF32D64);
     ASSERT_NE(cap64, nullptr);
     EXPECT_FALSE(cap64->needs_tuning);
+    EXPECT_TRUE(kg::CheckAttentionTf32(&out));
+    const auto* cap_tf32 = kg::CapabilityOf(kg::kAttentionTf32);
+    ASSERT_NE(cap_tf32, nullptr);
+    EXPECT_FALSE(cap_tf32->needs_tuning);
   }
 }
 
@@ -1402,8 +1406,11 @@ TEST(GgmlSpatialTest, TiledDefaultQualificationKeepsPhysicalShapeDeviceAndFormat
   // pixels or more (64 x 64, 128 x 32, 32 x 32: the 512² decoder's) is
   // within the measured envelope; one of 512 pixels and a batch of two
   // images stay direct.
-  for (const auto dims : {std::array<std::int64_t, 3>{64, 64, 1}, {128, 32, 1}, {32, 32, 1},
-                          {16, 32, 1}, {32, 64, 2}}) {
+  for (const auto dims : {std::array<std::int64_t, 3>{64, 64, 1},
+                          {128, 32, 1},
+                          {32, 32, 1},
+                          {16, 32, 1},
+                          {32, 64, 2}}) {
     ConvDescriptor descriptor(dims[0], dims[1], 64, 1152, dims[2]);
     ggml_tensor bias{};
     ConvDescriptor::Set(bias, {1152, 1, 1, 1}, 0x400000000ULL);

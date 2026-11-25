@@ -1118,22 +1118,28 @@ TEST(ComponentAdmissionImageTest, NumericalContractsRequireDeclaredSiteStageDevi
   std::filesystem::remove_all(other_temp_dir, ec);
 }
 
-// VEncFA: the F16-operand attention grant failed its quality gates on the
-// GB10 (docs/experiments/m35-vencfa), so no tower record exists: the encoder
-// pipeline kind has none, and no image record grants F16 attention operands.
-TEST(ComponentAdmissionTypedTest, NoTowerRecordIsAccepted) {
+// VEncFA / Track 2: the F16-operand attention grant failed its quality gates on
+// the GB10 (docs/experiments/m35-vencfa), so no record ever grants F16
+// attention operands; encoder towers only admit D-126 TF32 attention on GB10.
+TEST(ComponentAdmissionTypedTest, NoF16OperandTowerRecordIsAccepted) {
+  bool found_tf32 = false;
   for (const auto& record : rt::ComponentNumericalEvidenceTable()) {
-    EXPECT_NE(record.pipeline, rt::NumericalPipeline::kEncoder);
-    if (record.pipeline == rt::NumericalPipeline::kImage) {
+    if (record.pipeline == rt::NumericalPipeline::kImage ||
+        record.pipeline == rt::NumericalPipeline::kEncoder) {
       EXPECT_NE(record.change, pl::NumericalChange::kF16AttentionOperands);
     }
+    if (record.pipeline == rt::NumericalPipeline::kEncoder) {
+      EXPECT_EQ(record.change, pl::NumericalChange::kTf32Attention);
+      found_tf32 = true;
+    }
   }
+  EXPECT_TRUE(found_tf32);
 }
 
-// VEncFA: a typed encoder tower compiled alone is admitted through the same
-// join from its own source identity; with no accepted record it takes no
-// grant at any head size or device (the exact path).
-TEST(ComponentAdmissionTypedTest, TowerAttentionTakesNoGrantAtAnyHeadSize) {
+// Track 2: a typed encoder tower compiled alone joins its D-126 TF32 attention
+// record on GB10 (never F16 operands), and takes no grant on unverified devices
+// or without source identity.
+TEST(ComponentAdmissionTypedTest, TowerAttentionGrantsTf32OnGb10Only) {
   namespace co = llmp::components;
   auto owner = std::make_shared<NumericalOwner>();
   const auto funder = NumericalFunder(owner);
@@ -1172,7 +1178,9 @@ TEST(ComponentAdmissionTypedTest, TowerAttentionTakesNoGrantAtAnyHeadSize) {
     const auto facts =
         rt::AdmittedTypedNumerics(source, *graph, spec, 0, NumericalDevice(), funder);
     ASSERT_TRUE(facts) << facts.error();
-    EXPECT_FALSE(*facts);
+    ASSERT_TRUE(*facts);
+    ASSERT_EQ((*facts)->entries().size(), 1U);
+    EXPECT_EQ((*facts)->entries()[0].change, pl::NumericalChange::kTf32Attention);
     auto sm86 = NumericalDevice();
     sm86.device_class = "sm_86";
     sm86.device_model = "NVIDIA GeForce RTX 3080 Ti";
@@ -1233,11 +1241,14 @@ TEST(ComponentAdmissionTypedTest, SpeechAttentionGrantsD64OnGb10Only) {
   ASSERT_EQ((*speech)->entries().size(), 1U);
   EXPECT_EQ((*speech)->entries()[0].change, pl::NumericalChange::kF16AttentionIntermediates);
 
-  // Vision/encoder tower pipeline on the exact same graph: still no grant.
+  // Vision/encoder tower pipeline on the exact same graph: gets kTf32Attention,
+  // never kF16AttentionIntermediates.
   const auto enc = rt::AdmittedTypedNumerics(source, *graph64, spec64, 0, NumericalDevice(), funder,
                                              rt::NumericalPipeline::kEncoder);
   ASSERT_TRUE(enc) << enc.error();
-  EXPECT_FALSE(*enc);
+  ASSERT_TRUE(*enc);
+  ASSERT_EQ((*enc)->entries().size(), 1U);
+  EXPECT_EQ((*enc)->entries()[0].change, pl::NumericalChange::kTf32Attention);
 
   // Other head dim (D=72) or other device (sm_86): no grant.
   const auto spec72 = make_spec(static_cast<std::int64_t>(kHeads), 72);
@@ -1271,23 +1282,21 @@ TEST(ComponentAdmissionTypedTest, SpeechAttentionGrantsD64OnGb10Only) {
   ASSERT_TRUE(gelu_instances) << gelu_instances.error();
   llmp::ir::Builder gb;
   gb.SetComponent(static_cast<std::uint16_t>(gelu_instances->layers[0][0].index));
-  const auto gx =
-      gb.Input(llmp::ir::Dense(fm::Encoding::kF32, llmp::ir::ShapeOf({16, 1, 64, 1})));
+  const auto gx = gb.Input(llmp::ir::Dense(fm::Encoding::kF32, llmp::ir::ShapeOf({16, 1, 64, 1})));
   gb.Output(gb.Unary(gx, llmp::ir::UnaryFn::kGeluErf));
   auto gelu_graph = std::move(gb).Finish();
   ASSERT_TRUE(gelu_graph);
 
-  const auto speech_gelu = rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0,
-                                                     NumericalDevice(), funder,
-                                                     rt::NumericalPipeline::kSpeech);
+  const auto speech_gelu = rt::AdmittedTypedNumerics(
+      source, *gelu_graph, gelu_spec, 0, NumericalDevice(), funder, rt::NumericalPipeline::kSpeech);
   ASSERT_TRUE(speech_gelu) << speech_gelu.error();
   ASSERT_TRUE(*speech_gelu);
   ASSERT_EQ((*speech_gelu)->entries().size(), 1U);
   EXPECT_EQ((*speech_gelu)->entries()[0].change, pl::NumericalChange::kGeluTanhApprox);
 
-  const auto enc_gelu = rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0,
-                                                  NumericalDevice(), funder,
-                                                  rt::NumericalPipeline::kEncoder);
+  const auto enc_gelu =
+      rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0, NumericalDevice(), funder,
+                                rt::NumericalPipeline::kEncoder);
   ASSERT_TRUE(enc_gelu) << enc_gelu.error();
   EXPECT_FALSE(*enc_gelu);
 

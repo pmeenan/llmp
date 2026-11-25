@@ -1074,6 +1074,124 @@ __global__ void Conv2dStridedKernel(
   }
 }
 
+__global__ void Conv2dStridedTiledKernel(
+    const void* __restrict__ weight, bool weight_bf16, bool w_contig, std::uint64_t w0,
+    std::uint64_t w1, std::uint64_t w2, std::uint64_t w3, const float* __restrict__ input,
+    std::uint64_t x1, std::uint64_t x2, std::uint64_t x3, const void* __restrict__ bias,
+    bool bias_bf16, std::uint64_t b0, float* __restrict__ output, std::int64_t width,
+    std::int64_t height, std::int64_t input_width, std::int64_t input_height,
+    std::int64_t out_channels, std::int64_t kw, std::int64_t kh, std::int64_t in_channels,
+    std::int64_t stride, std::int64_t padding, std::int64_t dilation) {
+  constexpr int kBp = 16;
+  constexpr int kBc = 64;
+  constexpr int kBk = 32;
+  __shared__ float s_x[kBp][kBk + 1];
+  __shared__ float s_w[kBc][kBk + 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ty = tid >> 4;  // 0..15 (pixel)
+  const int tx = tid & 15;  // 0..15 (4 out channels per thread)
+  const std::int64_t p0 = static_cast<std::int64_t>(blockIdx.x) * kBp;
+  const std::int64_t c0 = static_cast<std::int64_t>(blockIdx.y) * kBc;
+  const std::int64_t batch = static_cast<std::int64_t>(blockIdx.z);
+  const std::int64_t pixels = width * height;
+  const std::int64_t k_plane = kw * kh;
+  const std::int64_t k_total = in_channels * k_plane;
+
+  float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  for (std::int64_t k0 = 0; k0 < k_total; k0 += kBk) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int idx = tid + i * 256;
+      const int p_loc = idx >> 5;
+      const int k_loc = idx & 31;
+      const std::int64_t p = p0 + p_loc;
+      const std::int64_t k = k0 + k_loc;
+      float val = 0.0F;
+      if (p < pixels && k < k_total) {
+        const std::int64_t oy = p / width;
+        const std::int64_t ox = p - oy * width;
+        const std::int64_t ic = k / k_plane;
+        const std::int64_t rem = k - ic * k_plane;
+        const std::int64_t ky = rem / kw;
+        const std::int64_t kx = rem - ky * kw;
+        const std::int64_t iy = oy * stride + ky * dilation - padding;
+        const std::int64_t ix = ox * stride + kx * dilation - padding;
+        if (iy >= 0 && iy < input_height && ix >= 0 && ix < input_width) {
+          const auto xi = static_cast<std::uint64_t>(ix) + static_cast<std::uint64_t>(iy) * x1 +
+                          static_cast<std::uint64_t>(ic) * x2 +
+                          static_cast<std::uint64_t>(batch) * x3;
+          val = input[xi];
+        }
+      }
+      s_x[p_loc][k_loc] = val;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int idx = tid + i * 256;
+      const int c_loc = idx >> 5;
+      const int k_loc = idx & 31;
+      const std::int64_t oc = c0 + c_loc;
+      const std::int64_t k = k0 + k_loc;
+      float val = 0.0F;
+      if (oc < out_channels && k < k_total) {
+        std::uint64_t wi = 0;
+        if (w_contig) {
+          wi = static_cast<std::uint64_t>(oc) * static_cast<std::uint64_t>(k_total) +
+               static_cast<std::uint64_t>(k);
+        } else {
+          const std::int64_t ic = k / k_plane;
+          const std::int64_t rem = k - ic * k_plane;
+          const std::int64_t ky = rem / kw;
+          const std::int64_t kx = rem - ky * kw;
+          wi = static_cast<std::uint64_t>(kx) * w0 + static_cast<std::uint64_t>(ky) * w1 +
+               static_cast<std::uint64_t>(ic) * w2 + static_cast<std::uint64_t>(oc) * w3;
+        }
+        val = ConvWeight(weight, weight_bf16, wi);
+      }
+      s_w[c_loc][k_loc] = val;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int kk = 0; kk < kBk; ++kk) {
+      const float xv = s_x[ty][kk];
+      acc[0] = fmaf(xv, s_w[tx + 0][kk], acc[0]);
+      acc[1] = fmaf(xv, s_w[tx + 16][kk], acc[1]);
+      acc[2] = fmaf(xv, s_w[tx + 32][kk], acc[2]);
+      acc[3] = fmaf(xv, s_w[tx + 48][kk], acc[3]);
+    }
+    __syncthreads();
+  }
+
+  const std::int64_t p = p0 + ty;
+  if (p < pixels) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const std::int64_t oc = c0 + tx + j * 16;
+      if (oc < out_channels) {
+        const std::uint64_t out_idx =
+            (static_cast<std::uint64_t>(batch) * static_cast<std::uint64_t>(out_channels) +
+             static_cast<std::uint64_t>(oc)) *
+                static_cast<std::uint64_t>(pixels) +
+            static_cast<std::uint64_t>(p);
+        output[out_idx] = acc[j] + ConvWeight(bias, bias_bf16, static_cast<std::uint64_t>(oc) * b0);
+      }
+    }
+  }
+}
+
+__global__ void ClampF32Vec4Kernel(const float4* src, float4* dst, float lo, float hi,
+                                   std::int64_t n4) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
+       i += stride) {
+    const float4 v = src[i];
+    dst[i] = float4{fminf(fmaxf(v.x, lo), hi), fminf(fmaxf(v.y, lo), hi), fminf(fmaxf(v.z, lo), hi),
+                    fminf(fmaxf(v.w, lo), hi)};
+  }
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> MulMatHadamard(LaunchContext& launch, ggml_tensor* node) {
@@ -1105,19 +1223,41 @@ std::expected<void, KernelFailure> Conv2dStrided(LaunchContext& launch, ggml_ten
   const ggml_tensor* x = node->src[1];
   const ggml_tensor* b = node->src[2];
   return launch.Run(base::Bytes(0), [node, w, x, b](ggml_backend_cuda_context& context) {
-    const std::uint64_t total =
-        static_cast<std::uint64_t>(node->ne[0]) * static_cast<std::uint64_t>(node->ne[1]) *
-        static_cast<std::uint64_t>(node->ne[2]) * static_cast<std::uint64_t>(node->ne[3]);
-    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
-    Conv2dStridedKernel<<<blocks, 256, 0, context.stream()>>>(
-        w->data, w->type == GGML_TYPE_BF16, w->nb[0] / ggml_type_size(w->type),
-        w->nb[1] / ggml_type_size(w->type), w->nb[2] / ggml_type_size(w->type),
-        w->nb[3] / ggml_type_size(w->type), static_cast<const float*>(x->data),
-        x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), x->nb[3] / sizeof(float), b->data,
-        b->type == GGML_TYPE_BF16, b->nb[0] / ggml_type_size(b->type),
-        static_cast<float*>(node->data), node->ne[0], node->ne[1], x->ne[0], x->ne[1], node->ne[2],
-        node->ne[3], w->ne[0], w->ne[1], w->ne[2], LlmpOpInt(node, 0), LlmpOpInt(node, 1),
-        LlmpOpInt(node, 2), total);
+    const std::int64_t pixels = node->ne[0] * node->ne[1];
+    const std::int64_t out_channels = node->ne[2];
+    const std::int64_t images = node->ne[3];
+    const std::int64_t k_total = w->ne[0] * w->ne[1] * w->ne[2];
+    const std::uint64_t w0 = w->nb[0] / ggml_type_size(w->type);
+    const std::uint64_t w1 = w->nb[1] / ggml_type_size(w->type);
+    const std::uint64_t w2 = w->nb[2] / ggml_type_size(w->type);
+    const std::uint64_t w3 = w->nb[3] / ggml_type_size(w->type);
+    const bool w_contig = w0 == 1 && w1 == static_cast<std::uint64_t>(w->ne[0]) &&
+                          w2 == static_cast<std::uint64_t>(w->ne[0] * w->ne[1]) &&
+                          w3 == static_cast<std::uint64_t>(k_total);
+    if (pixels >= 16 && out_channels >= 16 && k_total >= 16) {
+      const dim3 grid(static_cast<unsigned>((pixels + 15) / 16),
+                      static_cast<unsigned>((out_channels + 63) / 64),
+                      static_cast<unsigned>(images));
+      Conv2dStridedTiledKernel<<<grid, 256, 0, context.stream()>>>(
+          w->data, w->type == GGML_TYPE_BF16, w_contig, w0, w1, w2, w3,
+          static_cast<const float*>(x->data), x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+          x->nb[3] / sizeof(float), b->data, b->type == GGML_TYPE_BF16,
+          b->nb[0] / ggml_type_size(b->type), static_cast<float*>(node->data), node->ne[0],
+          node->ne[1], x->ne[0], x->ne[1], out_channels, w->ne[0], w->ne[1], w->ne[2],
+          LlmpOpInt(node, 0), LlmpOpInt(node, 1), LlmpOpInt(node, 2));
+    } else {
+      const std::uint64_t total = static_cast<std::uint64_t>(pixels) *
+                                  static_cast<std::uint64_t>(out_channels) *
+                                  static_cast<std::uint64_t>(images);
+      const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+      Conv2dStridedKernel<<<blocks, 256, 0, context.stream()>>>(
+          w->data, w->type == GGML_TYPE_BF16, w0, w1, w2, w3, static_cast<const float*>(x->data),
+          x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), x->nb[3] / sizeof(float), b->data,
+          b->type == GGML_TYPE_BF16, b->nb[0] / ggml_type_size(b->type),
+          static_cast<float*>(node->data), node->ne[0], node->ne[1], x->ne[0], x->ne[1],
+          out_channels, images, w->ne[0], w->ne[1], w->ne[2], LlmpOpInt(node, 0),
+          LlmpOpInt(node, 1), LlmpOpInt(node, 2), total);
+    }
     CUDA_CHECK(cudaGetLastError());
   });
 }
@@ -1136,7 +1276,28 @@ std::expected<void, KernelFailure> Scale(LaunchContext& launch, ggml_tensor* nod
 }
 
 std::expected<void, KernelFailure> Clamp(LaunchContext& launch, ggml_tensor* node) {
-  return RunChecked(launch, node, CheckClamp(node), &ggml_cuda_op_clamp);
+  if (auto checked = CheckClamp(node); !checked) return checked;
+  const ggml_tensor* src = node->src[0];
+  const std::int64_t elems = ggml_nelements(node);
+  if (src != nullptr && elems > 0 && src->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+      ggml_is_contiguous(src) && ggml_is_contiguous(node) && (elems & 3) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(src->data) & 15U) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(node->data) & 15U) == 0) {
+    float lo = 0.0F;
+    float hi = 0.0F;
+    std::memcpy(&lo, node->op_params, sizeof(float));
+    std::memcpy(&hi, node->op_params + 1, sizeof(float));
+    return launch.Run(base::Bytes(0), [src, node, lo, hi, elems](ggml_backend_cuda_context& ctx) {
+      const std::int64_t n4 = elems / 4;
+      const unsigned blocks =
+          static_cast<unsigned>(std::min<std::int64_t>((n4 + 255) / 256, 65535));
+      ClampF32Vec4Kernel<<<blocks, 256, 0, ctx.stream()>>>(
+          reinterpret_cast<const float4*>(src->data), reinterpret_cast<float4*>(node->data), lo, hi,
+          n4);
+      CUDA_CHECK(cudaGetLastError());
+    });
+  }
+  return RunChecked(launch, node, std::expected<void, KernelFailure>{}, &ggml_cuda_op_clamp);
 }
 
 std::expected<void, KernelFailure> Fill(LaunchContext& launch, ggml_tensor* node) {

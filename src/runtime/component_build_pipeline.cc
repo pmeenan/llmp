@@ -280,8 +280,9 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
     }
     parts.hidden = EngineHiddenExport();
     parts.typed = [&node, index, cap = options.startup_cap, store = store, composition, artifacts,
-                   admission](const ModelSettings&,
-                              Llm* token) -> std::expected<EnginePipelineTyped, std::string> {
+                   admission, target_policy = options.token.target_policy](
+                      const ModelSettings&,
+                      Llm* token) -> std::expected<EnginePipelineTyped, std::string> {
       if (cap == 0) return Error("a pipeline's typed stages need paid startup host memory");
       auto allowance = serving_support::AdmitStartup(node, 65536, cap);
       if (!allowance) return Error(allowance.error());
@@ -290,7 +291,13 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       held->composition = composition;
       held->artifacts = artifacts;
       EnginePipelineTyped out;
-      out.policy = planner::Policy{};
+      if (target_policy) {
+        auto parsed = planner::ParsePolicy(*target_policy);
+        if (!parsed) return std::unexpected(parsed.error());
+        out.policy = std::move(*parsed);
+      } else {
+        out.policy = planner::Policy{};
+      }
       auto source = std::make_shared<PipelineTypedSource>();
       source->first = admission->stages.edges.front();
       source->stages = admission->typed;

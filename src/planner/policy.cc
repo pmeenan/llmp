@@ -412,7 +412,7 @@ std::expected<Policy, std::string> ParsePolicy(std::string_view text) {
     } else if (w.size() == 2 && w[0] == "candidate_numerics") {
       bool found = false;
       for (std::uint8_t value = 0;
-           value <= static_cast<std::uint8_t>(NumericalChange::kF16ProductResult); ++value) {
+           value <= static_cast<std::uint8_t>(NumericalChange::kTf32Attention); ++value) {
         const auto change = static_cast<NumericalChange>(value);
         if (NumericalChangeName(change) == w[1]) {
           policy.numerical_candidates.push_back(change);

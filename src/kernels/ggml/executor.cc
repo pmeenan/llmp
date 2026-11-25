@@ -152,6 +152,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      }},
     {kMulMatCublasBiasName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       if (LlmpOpOf(step.nodes.front()) == LlmpOp::kGemmBf16) return std::uint64_t{0};
        auto cublas = PlanMulMatCublas(launch, step.nodes.front());
        if (!cublas) return std::unexpected(cublas.error());
        return cublas->scratch;
@@ -182,15 +183,24 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      }},
     {kMlpGeluF16Name,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
-       auto c1 = PlanMulMatCublas(launch, step.nodes[0]);
-       if (!c1) return std::unexpected(c1.error());
-       auto c2 = PlanMulMatCublas(launch, step.nodes[3]);
-       if (!c2) return std::unexpected(c2.error());
+       std::uint64_t c_scratch = 0;
+       if (LlmpOpOf(step.nodes[0]) != LlmpOp::kGemmBf16) {
+         auto c1 = PlanMulMatCublas(launch, step.nodes[0]);
+         if (!c1) return std::unexpected(c1.error());
+         c_scratch = std::max(c_scratch, c1->scratch);
+       }
+       if (LlmpOpOf(step.nodes[3]) != LlmpOp::kGemmBf16) {
+         auto c2 = PlanMulMatCublas(launch, step.nodes[3]);
+         if (!c2) return std::unexpected(c2.error());
+         c_scratch = std::max(c_scratch, c2->scratch);
+       }
        const std::uint64_t x_b =
-           (((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0]->src[1])) * 2ULL) +
-             255ULL) /
-            256ULL) *
-           256ULL;
+           step.nodes[0]->src[1]->type == GGML_TYPE_BF16
+               ? 0ULL
+               : (((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0]->src[1])) * 2ULL) +
+                   255ULL) /
+                  256ULL) *
+                     256ULL;
        const std::uint64_t b1_b =
            (((static_cast<std::uint64_t>(ggml_nelements(step.nodes[1]->src[1])) * 2ULL) +
              255ULL) /
@@ -200,7 +210,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
            (((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0])) * 2ULL) + 255ULL) /
             256ULL) *
            256ULL;
-       return std::max<std::uint64_t>(x_b + b1_b + h_b, std::max(c1->scratch, c2->scratch));
+       return std::max<std::uint64_t>(x_b + b1_b + h_b, c_scratch);
      }},
     {kMulMatCublasQ,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {

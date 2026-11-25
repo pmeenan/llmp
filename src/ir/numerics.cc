@@ -37,6 +37,8 @@ std::string_view NumericalChangeName(NumericalChange change) {
       return "bf16_vector_product_input";
     case NumericalChange::kF16ProductResult:
       return "f16_product_result";
+    case NumericalChange::kTf32Attention:
+      return "tf32_attention";
   }
   return {};
 }

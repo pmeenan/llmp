@@ -393,6 +393,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_vector_product", kElidesNothing},
     {"bf16_vector_glu", kElidesNothing},
     {"f16_attention_operands", kElidesNothing},
+    {"tf32_attention", kElidesNothing},
     {"shared_i16_inputs", kElidesNothing},
     {"shared_fp8_inputs", kElidesNothing},
     {"shared_fp4_inputs", kElidesNothing},
@@ -7627,6 +7628,58 @@ TEST(PlannerPatternCoverageTest, F16AttentionIntermediatesRequiresMultiRowQualif
   EXPECT_EQ(Names(planned_dec, registry), (std::vector<std::string>{"t.attention"}));
 }
 
+TEST(PlannerPatternCoverageTest, Tf32AttentionRequiresQualifiedCandidate) {
+  static constexpr std::array kExactRules = {ex::OperandRule{.operand = 0, .encodings = kF32},
+                                             ex::OperandRule{.operand = 1, .encodings = kF32},
+                                             ex::OperandRule{.operand = 2, .encodings = kF32}};
+  const auto accepts_tf32 = +[](const ex::CapabilityQuery& q) {
+    ir::AttnParams p{};
+    if (q.params.size() < sizeof(p)) return false;
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return p.tf32;
+  };
+  const auto accepts_exact = +[](const ex::CapabilityQuery& q) {
+    ir::AttnParams p{};
+    if (q.params.size() < sizeof(p)) return false;
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return !p.tf32;
+  };
+  const auto registry =
+      Registry({Fake("t.tf32_flash", ex::Capability{.op = ir::Primitive(Op::kAttention),
+                                                    .operands = kExactRules,
+                                                    .accepts = accepts_tf32}),
+                Fake("t.exact", ex::Capability{.op = ir::Primitive(Op::kAttention),
+                                               .operands = kExactRules,
+                                               .accepts = accepts_exact})});
+  const auto make_graph = [](float softcap) {
+    constexpr std::uint64_t kDim = 72, kKv = 64, kHeads = 8;
+    ir::Builder b;
+    b.SetComponent(1);
+    b.SetOwner(0);
+    const auto q = b.Input(F32({kDim, kKv, kHeads}));
+    const auto k = b.Input(F32({kDim, kKv, kHeads}));
+    const auto v = b.Transpose(b.Input(F32({kKv, kDim, kHeads})));
+    b.Output(b.Attention(q, k, v, {}, {}, {.scale = 0.125F, .softcap = softcap}));
+    return Finish(b);
+  };
+  const auto positive = make_graph(0.0F);
+  // Without grant or candidate: exact path stays.
+  const auto exact_plan = NumericalPlanOf(CloneOf(positive), registry, {}, {});
+  EXPECT_TRUE(exact_plan.applied.empty());
+  EXPECT_EQ(Names(exact_plan, registry), (std::vector<std::string>{"t.exact"}));
+  // With candidate: tf32_attention fires and selects t.tf32_flash.
+  const auto tf32_plan =
+      NumericalPlanOf(CloneOf(positive), registry, {}, {NumericalChange::kTf32Attention});
+  ASSERT_EQ(tf32_plan.applied.size(), 1U);
+  EXPECT_EQ(tf32_plan.applied[0].pattern, "tf32_attention");
+  EXPECT_EQ(Names(tf32_plan, registry), (std::vector<std::string>{"t.tf32_flash"}));
+  // Softcapped attention is refused.
+  const auto softcapped = make_graph(50.0F);
+  const auto refused =
+      NumericalPlanOf(CloneOf(softcapped), registry, {}, {NumericalChange::kTf32Attention});
+  EXPECT_TRUE(refused.applied.empty());
+}
+
 TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts) {
   auto ordinary = Any(ir::Primitive(Op::kMatMul));
   auto sealed = ordinary;
@@ -8495,6 +8548,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"f16_attention_operands",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate"},
+      {"tf32_attention", "PlannerPatternCoverageTest.Tf32AttentionRequiresQualifiedCandidate",
+       "PlannerPatternCoverageTest.Tf32AttentionRequiresQualifiedCandidate"},
       {"rounded_index_mask",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain"},

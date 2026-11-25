@@ -255,10 +255,9 @@ constexpr std::array kGdnBf16Scope{Scope{"attention.gdn", Roles(kGdnI16)}};
 constexpr std::array<std::string_view, 2> kGluGateUp{"gate", "up"};
 constexpr std::array kGluBf16Scope{Scope{"ffn.glu", Roles(kGluGateUp)}};
 constexpr std::array kMoeGluBf16Scope{Scope{"ffn.moe", Roles(kGluGateUp)}};
-constexpr std::array kBf16VectorInputScope{Scope{"attention.dense", Roles(kDenseProducts)},
-                                           Scope{"attention.gdn", Roles(kGdnProducts)},
-                                           Scope{"ffn.glu", Roles(kGlu)},
-                                           Scope{"head.linear", Roles(kHeadWeight)}};
+constexpr std::array kBf16VectorInputScope{
+    Scope{"attention.dense", Roles(kDenseProducts)}, Scope{"attention.gdn", Roles(kGdnProducts)},
+    Scope{"ffn.glu", Roles(kGlu)}, Scope{"head.linear", Roles(kHeadWeight)}};
 constexpr std::string_view kG4Nv26Pf2Report = "docs/experiments/m35-g4nv26/README.md";
 constexpr std::string_view kG4Nv26Pf2Digest =
     "0c3d15c3e2997fb188460c41e90209e074eb72561f4819d6b0d7b3f6216e16dc";
@@ -291,6 +290,16 @@ constexpr std::string_view kWhisperC2Digest =
 constexpr std::array kSpeechAttentionScope{Scope{"attention.spatial"}};
 constexpr std::array kSpeechCrossAttentionScope{Scope{"attention.cross"}};
 constexpr std::array kSpeechActivationScope{Scope{"activation.elementwise"}};
+// Track 2 encoder TF32 attention: bidirectional F32 encoder attention using
+// TF32 Tensor Core MMA with F32 online softmax and F32 accumulation
+// (llmp.flash_attn.tf32) on NVIDIA GB10, verified across all 9 staged vision
+// encoders (D=64, 72, 88) against llama.cpp mtmd and unit-tested across
+// D in {64..128 step 8} at NMSE ~1.5e-7.
+constexpr std::string_view kEncoderTf32Report =
+    "docs/experiments/m35-perf-audit/encoder-tf32-attention-quality-evidence.json";
+constexpr std::string_view kEncoderTf32Digest =
+    "fa76b4cb28832d738609c5c16614d0bd57591d114ee7da755d0a03e1ace88ce0";
+constexpr std::array kEncoderAttentionScope{Scope{"attention.spatial"}};
 // Device facts are explicit in every record. Nothing derives evidence from
 // an architecture number or treats a missing device as the historical Spark.
 constexpr std::array kEvidence{
@@ -724,6 +733,18 @@ constexpr std::array kEvidence{
                                .encodings = kF32,
                                .scope = kSpeechActivationScope,
                                .pipeline = NumericalPipeline::kSpeech},
+    ComponentNumericalEvidence{.change = NumericalChange::kTf32Attention,
+                               .semantic = "attention.tf32",
+                               .report = kEncoderTf32Report,
+                               .digest = kEncoderTf32Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kEncoderAttentionScope,
+                               .pipeline = NumericalPipeline::kEncoder,
+                               .attention_head_dim = 0},
 };
 }  // namespace
 
