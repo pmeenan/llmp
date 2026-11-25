@@ -2208,6 +2208,12 @@ constexpr std::uint32_t kInkling2MiniOwners = 4;
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
 constexpr std::array kApprovals{
+    // Gemma 2 2B Q8_0 (Track1-Q8-Post81b12a79, track1-q8-qual3 on spark-b,
+    // docs/experiments/m35-perf-audit/track1-q8-post81b12a79.md): D-142 qualified
+    // (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0)
+    // vs llama.cpp v1.0.0 in 7 paired ABBA blocks (prefill_7936 1.3050x,
+    // decode_7936 1.0474x, C1/C2/C4 dec 1.0965x/1.2476x/1.2914x, wall
+    // 1.1109x/1.2328x/1.3002x).
     Approval{.name = "gemma-2-2b-it-q8_0",
              .label = "Gemma2",
              .architecture = "gemma2",
@@ -2219,7 +2225,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "gemma-3-4b-it-qat-q4_0",
              .label = "Gemma3",
              .architecture = "gemma3",
@@ -2749,6 +2755,12 @@ constexpr std::array kApprovals{
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kSlower},
+    // Llama 3.2 1B Q8_0 (Track1-Q8-Post81b12a79, track1-q8-qual3 on spark-b,
+    // docs/experiments/m35-perf-audit/track1-q8-post81b12a79.md): D-142 qualified
+    // (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0)
+    // vs llama.cpp v1.0.0 in 5 paired ABBA blocks (prefill_8k 1.0896x,
+    // decode_8k 2.1105x, C1/C2/C4 dec 2.3847x/1.4094x/1.2091x, wall
+    // 2.2230x/1.3590x/1.1731x).
     Approval{.name = "llama-3.2-1b-instruct-q8_0",
              .label = "Llama 3.2 1B Q8_0",
              .architecture = "llama",
@@ -2760,7 +2772,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 131072,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "llama-3.2-1b-instruct-q4_k_m",
              .label = "Llama 3.2 1B Q4_K_M",
              .architecture = "llama",
@@ -2792,7 +2804,11 @@ constexpr std::array kApprovals{
              .max_context = 10240,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
-    // Command-R 7B (F9a): the GGUF's 8,192 context is the ceiling.
+    // Command-R 7B (F9a + Track1-Q8-Post81b12a79, track1-q8-qual3 on spark-b,
+    // docs/experiments/m35-perf-audit/track1-q8-post81b12a79.md): the GGUF's
+    // 8,192 context is the ceiling. 5 paired ABBA blocks vs llama.cpp v1.0.0:
+    // 7/8 faster, 0 slower, 1 unresolved (decode_7936 1.0055x [0.9987, 1.0122],
+    // greedy_ok=true, cache_n_violations=0).
     Approval{.name = "command-r7b-12-2024-q8_0",
              .label = "Command-R 7B Q8_0",
              .architecture = "cohere2",
@@ -2804,7 +2820,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Llama 3.3 70B AWQ, GPTQ and compressed-tensors (F11): quality against
     // vLLM and an FP32 truth of the same weights passed (F11, F11-2a: short and
     // 10,240-id depth), and speed within D-085 of vLLM in every cell (F11-2d,
