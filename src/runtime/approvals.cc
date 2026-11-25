@@ -2226,6 +2226,10 @@ constexpr std::array kApprovals{
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
+    // Gemma 3 4B QAT Q4_0 (Track2-Small-GGUF-C1 track2-q8c1-qual: 5 blocks 7/8 faster,
+    // c4_decode 1.0160x [0.9776, 1.0560] unresolved; Track1-Small-GGUF-Sweep track1-sgguf-swp3
+    // on spark-b @ 24cc4c27: 1/9 blocks early_stop_block1 on c4_decode 0.9066x < 0.9600x,
+    // prefill_8k 1.0382x, decode_8k 1.6642x, greedy_ok=true, cache_n_violations=0).
     Approval{.name = "gemma-3-4b-it-qat-q4_0",
              .label = "Gemma3",
              .architecture = "gemma3",
@@ -2773,6 +2777,11 @@ constexpr std::array kApprovals{
              .max_context = 131072,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
+    // Llama 3.2 1B Q4_K_M (Track1-Small-GGUF-Sweep, track1-sgguf-swp3 on spark-b @ 24cc4c27,
+    // docs/experiments/m35-perf-audit/track1-small-gguf-sweep.md): 5 paired ABBA blocks vs
+    // llama.cpp v1.0.0: 7/8 faster, 0 slower, 1 unresolved (prefill_8k 0.9975x [0.9697, 1.0262],
+    // decode_8k 2.0176x, C1/C2/C4 dec 1.6607x/1.3883x/1.1338x, wall 1.5860x/1.3195x/1.0969x,
+    // greedy_ok=true, cache_n_violations=0).
     Approval{.name = "llama-3.2-1b-instruct-q4_k_m",
              .label = "Llama 3.2 1B Q4_K_M",
              .architecture = "llama",
@@ -2784,7 +2793,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 131072,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Phi-3.5-mini (F9a + Track2-Small-GGUF-C1, track2-q8c1-qual,
     // docs/experiments/m35-perf-audit/track2-small-gguf-c1-qualify.md): LongRoPE,
     // fused QKV and gate-up. D-142 qualified (8/8 faster, 0 slower, 0 unresolved,
@@ -2804,11 +2813,12 @@ constexpr std::array kApprovals{
              .max_context = 10240,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
-    // Command-R 7B (F9a + Track1-Q8-Post81b12a79, track1-q8-qual3 on spark-b,
-    // docs/experiments/m35-perf-audit/track1-q8-post81b12a79.md): the GGUF's
-    // 8,192 context is the ceiling. 5 paired ABBA blocks vs llama.cpp v1.0.0:
-    // 7/8 faster, 0 slower, 1 unresolved (decode_7936 1.0055x [0.9987, 1.0122],
-    // greedy_ok=true, cache_n_violations=0).
+    // Command-R 7B (F9a + Track1-Small-GGUF-Sweep, track1-sgguf-swp3 on spark-b @ 24cc4c27,
+    // docs/experiments/m35-perf-audit/track1-small-gguf-sweep.md): the GGUF's 8,192 context is
+    // the ceiling. 9 paired ABBA blocks vs llama.cpp v1.0.0: 7/8 faster, 0 slower, 1 unresolved
+    // (decode_7936 1.0029x [0.9947, 1.0113], prefill_7936 1.3471x, C1/C2/C4 dec
+    // 1.0248x/1.0357x/1.0464x, wall 1.0368x/1.0526x/1.0706x, greedy_ok=true,
+    // cache_n_violations=0).
     Approval{.name = "command-r7b-12-2024-q8_0",
              .label = "Command-R 7B Q8_0",
              .architecture = "cohere2",
