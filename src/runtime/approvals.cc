@@ -2312,7 +2312,12 @@ constexpr std::array kApprovals{
     // turn inside the truth-spread bounds at both rates, speed against ExLlamaV3 v1.6.6
     // inside D-085 (decode 0.96-1.04x, prefill 1.18x at 2,048 tokens); envelope C4 at
     // 8,192 context as measured (beyond it the 128-row fallback chunk is an open speed
-    // item, D2f-2d).
+    // item, D2f-2d). D-142 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark-b, track1-exl3-postcaac-7,
+    // n=3, caac385e, docs/experiments/m35-perf-audit/track1-exl3-postcaac385e.md):
+    // 2.54bpw 7/9 faster (8K pf 2.0829x, 8K dec 1.0378x, C1 1.1604x, walls 1.645-2.088x),
+    // C2 0.9924x [0.9677, 1.0178] unresolved, C4 0.9696x [0.9604, 0.9789] slower, greedy_ok=false (C2/C4);
+    // 4.10bpw 7/9 faster (8K pf 1.9678x, 8K dec 1.0394x, C1 1.1466x, walls 1.539-1.994x),
+    // 0 slower, C2 1.0058x [0.9935, 1.0183] & C4 0.9896x [0.9745, 1.0050] unresolved, greedy_ok=false (C2/C4).
     Approval{.name = "gemma-4-26b-a4b-it-exl3-2.54bpw",
              .label = "Gemma26 EXL3 2.54",
              .architecture = "gemma4",
@@ -2340,7 +2345,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma426bTrellisContext,
              .max_slots = kGemma426bTrellisOwners,
              .gates = kGemma4Experts,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 4 26B-A4B NVFP4 (G4-NV-26B / G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md;
     // D-142 qualify: docs/experiments/m35-perf-audit/track2-d256-f32q-unify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
@@ -2369,8 +2374,10 @@ constexpr std::array kApprovals{
     // fresh-row n512 PPL miss is diagnosed as one document's FA2 prefill one-off, not a native
     // defect); D-142 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark, exl3-opt2-abba3, n=3,
     // greedy_ok=true, docs/experiments/m35-perf-audit/track2-exl3-decode-speed.md):
-    // 4.00bpw 7/9 faster (8K pf 2.5844x, C1/C2 1.0339x/1.0317x, walls 1.086-1.729x), 0 slower,
-    // 8K dec 1.0032x [0.9774, 1.0297] & C4 1.0127x [0.9898, 1.0360] unresolved;
+    // 4.00bpw (spark-b, track1-exl3-postcaac-6, caac385e, n=5, greedy_ok=true,
+    // docs/experiments/m35-perf-audit/track1-exl3-postcaac385e.md): 7/9 faster
+    // (8K pf 2.6834x, C1/C2 1.0292x/1.0346x, walls 1.095-1.766x), 0 slower,
+    // 8K dec 1.0030x [0.9997, 1.0063] & C4 1.0175x [0.9935, 1.0420] unresolved;
     // 3.00bpw 8/9 faster (8K pf 2.7854x, 8K dec 1.1642x, C1/C2 1.2117x/1.1455x, walls
     // 1.189-1.983x), 0 slower, C4 1.0031x [0.9793, 1.0276] unresolved (4-slot contamination 0.0
     // max_abs_nll_diff, exl3-opt2-contam);
