@@ -411,38 +411,60 @@ void QueueRuntime(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in) {
       static_cast<std::int32_t>(in.output->nb[3]));
   CUDA_CHECK(cudaGetLastError());
 }
-// F16e-E4B-CT-SPEED2: high-bandwidth split-K FlashDecoding kernel for group-4
-// decode (D=256 and D=512, rows=1, GQA=4, softcap=0, no sinks). Partitions
+// High-bandwidth split-K FlashDecoding kernel for grouped D=256 and D=512
+// decode (rows=1, GQA=2 or 4, optional logit softcap, no sinks). Partitions
 // ONLY the visible mask range [c_begin, c_end) across splits so sliding-window
-// layers spend zero blocks on masked-out KV cells, loads K and V in parallel
-// via coalesced 16-byte uint4 into tiny shared memory (1-2 KiB -> full SM
-// occupancy), and accumulates all 4 query heads in 4 warps in F32.
+// layers spend zero blocks on masked-out KV cells, loads K and V via coalesced
+// 16-byte uint4 __ldg loads (zero smem, zero __syncthreads()), and accumulates
+// all Group query heads in Group warps in F32.
 inline constexpr int kGroup4SplitBatch = 32;
 inline constexpr int kGroup4MaxSplits = 32;
 
-inline int Group4SplitKCount(int nsm, int kvheads, int owners, int cells, int head_dim) {
+inline int OwnerD256SplitKGroup(const FlashAttnOwners& in) {
+  const std::int64_t d = in.q->ne[0];
+  if ((d != 256 && d != 512) || in.v[0]->ne[0] != d || in.q->ne[1] != 1 || in.sinks != nullptr ||
+      in.mask == nullptr) {
+    return 0;
+  }
+  const std::int64_t kv_heads = in.k[0]->ne[2];
+  if (kv_heads <= 0 || in.q->ne[2] % kv_heads != 0) return 0;
+  if ((in.k[0]->nb[1] & 15) != 0 || (in.k[0]->nb[2] & 15) != 0 || (in.v[0]->nb[1] & 15) != 0 ||
+      (in.v[0]->nb[2] & 15) != 0) {
+    return 0;
+  }
+  for (std::size_t o = 0; o < in.owner_count; ++o) {
+    if ((reinterpret_cast<std::uintptr_t>(in.k[o]->data) & 15U) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(in.v[o]->data) & 15U) != 0) {
+      return 0;
+    }
+  }
+  const std::int64_t ratio = in.q->ne[2] / kv_heads;
+  if (ratio == 4) return 4;
+  if (ratio == 2) return 2;
+  return 0;
+}
+
+inline int GroupSplitKCount(int nsm, int kvheads, int owners, int cells, int head_dim, int group) {
   (void)head_dim;
   const int tiles = kvheads * owners;
-  // Target ~3 blocks/SM (12 warps/SM) so DRAM latency on K/V loads stays hidden
-  // across waves at both D=256 and D=512.
-  const int target = std::min<int>(nsm * 3, 144);
+  // Target ~12 warps/SM (3 blocks/SM at Group=4, 6 blocks/SM at Group=2) so
+  // DRAM latency on K/V loads stays hidden across waves at D=256 and D=512.
+  const int target = group == 2 ? std::min<int>(nsm * 6, 288) : std::min<int>(nsm * 3, 144);
   const int by_cells = std::max(1, cells / kGroup4SplitBatch);
   return std::clamp(target / std::max(1, tiles), 1, std::min(kGroup4MaxSplits, by_cells));
 }
 
-template <int D, bool Bounded>
-__global__ void __launch_bounds__(128)
-    flash_attn_owner_group4_splitk_f16(const char* q_ptr,
-                                       llmp_fattn_owner::OwnerRootBases<Bounded> bases,
-                                       const char* mask_ptr, const int* range_ptr, float* partial_o,
-                                       float2* partial_ml, float scale, int kvheads, int splits,
-                                       int cells, std::int32_t q_nb2, std::int32_t q_nb3,
-                                       std::int32_t k_nb1, std::int32_t k_nb2, std::int32_t v_nb1,
-                                       std::int32_t v_nb2, std::int32_t mask_nb3) {
-  // Zero shared memory, zero __syncthreads(): each of the 4 warps owns one
-  // query head of the GQA-4 group and issues 100%-coalesced 16-byte uint4
+template <int D, int Group, bool Softcap, bool Bounded>
+__global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
+    const char* q_ptr, llmp_fattn_owner::OwnerRootBases<Bounded> bases, const char* mask_ptr,
+    const int* range_ptr, float* dst_ptr, float* partial_o, float2* partial_ml, float scale,
+    float softcap, int kvheads, int splits, int cells, std::int32_t q_nb2, std::int32_t q_nb3,
+    std::int32_t k_nb1, std::int32_t k_nb2, std::int32_t v_nb1, std::int32_t v_nb2,
+    std::int32_t mask_nb3, std::int32_t dst_nb1, std::int32_t dst_nb3) {
+  // Zero shared memory, zero __syncthreads(): each of the Group warps owns one
+  // query head of the GQA group and issues 100%-coalesced 16-byte uint4
   // __ldg loads of K[c] and V[c] (32 lanes x 16 B = 512 B for D=256, 2x512 B
-  // for D=512). All 4 warps in the block hit L1 cache on the same K/V rows.
+  // for D=512). All Group warps in the block hit L1 cache on the same K/V rows.
   // Processing 4 tokens per outer iteration pipelines all K loads ahead of
   // softmax and V loads to hide DRAM latency, with a single online-softmax
   // rescale per 4 tokens.
@@ -454,7 +476,7 @@ __global__ void __launch_bounds__(128)
   const int kv_head = static_cast<int>(blockIdx.y);
   const int owner = static_cast<int>(blockIdx.z);
   const int lane = static_cast<int>(threadIdx.x);
-  const int h = static_cast<int>(threadIdx.y);  // 0..3
+  const int h = static_cast<int>(threadIdx.y);  // 0..Group-1
 
   const int actual_cells = [&]() {
     if constexpr (Bounded) {
@@ -519,10 +541,11 @@ __global__ void __launch_bounds__(128)
   const int my_begin = c_begin + ((total_vis * split_id) / splits);
   const int my_end = c_begin + ((total_vis * (split_id + 1)) / splits);
 
-  const int q_head = (kv_head * 4) + h;
+  const int q_head = (kv_head * Group) + h;
   const float2* q_row =
       reinterpret_cast<const float2*>(q_ptr + (static_cast<std::int64_t>(owner) * q_nb3) +
                                       (static_cast<std::int64_t>(q_head) * q_nb2));
+  const float effective_scale = Softcap ? (scale / softcap) : scale;
   // Contiguous 8-element (4 half2) layout per lane matches uint4 K/V loads.
   float2 q_reg[kHalf2PerLane];
 #pragma unroll
@@ -531,7 +554,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float2 qv = __ldg(q_row + base_h2 + i);
-      q_reg[(v * 4) + i] = make_float2(qv.x * scale, qv.y * scale);
+      q_reg[(v * 4) + i] = make_float2(qv.x * effective_scale, qv.y * effective_scale);
     }
   }
 
@@ -560,6 +583,9 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
       dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset);
+    }
+    if constexpr (Softcap) {
+      dot = softcap * tanhf(dot);
     }
     return dot;
   };
@@ -664,9 +690,27 @@ __global__ void __launch_bounds__(128)
     acc_v(v_cur, p, alpha);
   }
 
+  if (splits == 1) {
+    const bool bad = isnan(m) || isnan(l);
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float2* out = reinterpret_cast<float2*>(reinterpret_cast<char*>(dst_ptr) +
+                                            (static_cast<std::int64_t>(owner) * dst_nb3) +
+                                            (static_cast<std::int64_t>(q_head) * dst_nb1));
+#pragma unroll
+    for (int v = 0; v < kVec4PerLane; ++v) {
+      const int base_h2 = (v * 128) + (lane * 4);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 ov = o_reg[(v * 4) + i];
+        out[base_h2 + i] = bad ? make_float2(NAN, NAN) : make_float2(ov.x * inv_l, ov.y * inv_l);
+      }
+    }
+    return;
+  }
+
   const std::size_t slot = ((static_cast<std::size_t>(owner) * static_cast<std::size_t>(kvheads) +
                              static_cast<std::size_t>(kv_head)) *
-                                4U +
+                                static_cast<std::size_t>(Group) +
                             static_cast<std::size_t>(h)) *
                                static_cast<std::size_t>(splits) +
                            static_cast<std::size_t>(split_id);
@@ -682,11 +726,11 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-template <int D>
+template <int D, int Group>
 __global__ void __launch_bounds__(256)
-    flash_attn_owner_group4_reduce_f16(const float* partial_o, const float2* partial_ml,
-                                       float* dst_ptr, int kvheads, int splits,
-                                       std::int32_t dst_nb1, std::int32_t dst_nb3) {
+    flash_attn_owner_group_reduce_f16(const float* partial_o, const float2* partial_ml,
+                                      float* dst_ptr, int kvheads, int splits, std::int32_t dst_nb1,
+                                      std::int32_t dst_nb3) {
   constexpr int kHalf2PerRow = D / 2;
   const int h = static_cast<int>(blockIdx.x);
   const int kv_head = static_cast<int>(blockIdx.y);
@@ -696,7 +740,7 @@ __global__ void __launch_bounds__(256)
   const std::size_t base_slot =
       ((static_cast<std::size_t>(owner) * static_cast<std::size_t>(kvheads) +
         static_cast<std::size_t>(kv_head)) *
-           4U +
+           static_cast<std::size_t>(Group) +
        static_cast<std::size_t>(h)) *
       static_cast<std::size_t>(splits);
 
@@ -723,22 +767,22 @@ __global__ void __launch_bounds__(256)
   }
   const bool bad = isnan(m_max) || isnan(l_sum);
   const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-  const int q_head = (kv_head * 4) + h;
+  const int q_head = (kv_head * Group) + h;
   float2* out = reinterpret_cast<float2*>(reinterpret_cast<char*>(dst_ptr) +
                                           (static_cast<std::int64_t>(owner) * dst_nb3) +
                                           (static_cast<std::int64_t>(q_head) * dst_nb1));
   out[d2] = bad ? make_float2(NAN, NAN) : make_float2(o_sum.x * inv_l, o_sum.y * inv_l);
 }
 
-template <int D, bool Bounded>
-void QueueGroup4SplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
-                       LaunchContext::Scoped scoped) {
+template <int D, int Group, bool Softcap, bool Bounded>
+void QueueGroupSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
+                      LaunchContext::Scoped scoped) {
   auto stream = ctx.stream();
   const int kvheads = static_cast<int>(in.k[0]->ne[2]);
   const int owners = static_cast<int>(in.owner_count);
   const int cells = static_cast<int>(in.mask->ne[0]);
   const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-  const int splits = Group4SplitKCount(nsm, kvheads, owners, cells, D);
+  const int splits = GroupSplitKCount(nsm, kvheads, owners, cells, D, Group);
 
   const int* range_ptr = nullptr;
   if (scoped.bytes != 0) {
@@ -756,12 +800,14 @@ void QueueGroup4SplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in
     range_ptr = scoped_range;
   }
 
-  const std::size_t slots = static_cast<std::size_t>(owners) * static_cast<std::size_t>(kvheads) *
-                            4U * static_cast<std::size_t>(splits);
   ggml_cuda_pool_alloc<float> partial_o(ctx.pool());
   ggml_cuda_pool_alloc<float2> partial_ml(ctx.pool());
-  partial_o.alloc(slots * static_cast<std::size_t>(D));
-  partial_ml.alloc(slots);
+  if (splits > 1) {
+    const std::size_t slots = static_cast<std::size_t>(owners) * static_cast<std::size_t>(kvheads) *
+                              static_cast<std::size_t>(Group) * static_cast<std::size_t>(splits);
+    partial_o.alloc(slots * static_cast<std::size_t>(D));
+    partial_ml.alloc(slots);
+  }
 
   llmp_fattn_owner::OwnerRootBases<Bounded> bases{};
   for (std::size_t owner = 0; owner < in.owner_count; ++owner) {
@@ -771,24 +817,29 @@ void QueueGroup4SplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in
   }
   const auto* k = in.k[0];
   const auto* v = in.v[0];
-  flash_attn_owner_group4_splitk_f16<D, Bounded>
+  flash_attn_owner_group_splitk_f16<D, Group, Softcap, Bounded>
       <<<dim3(static_cast<unsigned>(splits), static_cast<unsigned>(kvheads),
               static_cast<unsigned>(owners)),
-         dim3(32U, 4U, 1U), 0, stream>>>(
+         dim3(32U, static_cast<unsigned>(Group), 1U), 0, stream>>>(
           static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
-          range_ptr, partial_o.ptr, partial_ml.ptr, in.scale, kvheads, splits, cells,
-          static_cast<std::int32_t>(in.q->nb[2]), static_cast<std::int32_t>(in.q->nb[3]),
-          static_cast<std::int32_t>(k->nb[1]), static_cast<std::int32_t>(k->nb[2]),
-          static_cast<std::int32_t>(v->nb[1]), static_cast<std::int32_t>(v->nb[2]),
-          static_cast<std::int32_t>(in.mask->nb[3]));
-  CUDA_CHECK(cudaGetLastError());
-
-  flash_attn_owner_group4_reduce_f16<D>
-      <<<dim3(4U, static_cast<unsigned>(kvheads), static_cast<unsigned>(owners)),
-         dim3(static_cast<unsigned>(D / 2), 1U, 1U), 0, stream>>>(
-          partial_o.ptr, partial_ml.ptr, static_cast<float*>(in.output->data), kvheads, splits,
+          range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr, in.scale,
+          in.logit_softcap, kvheads, splits, cells, static_cast<std::int32_t>(in.q->nb[2]),
+          static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(k->nb[1]),
+          static_cast<std::int32_t>(k->nb[2]), static_cast<std::int32_t>(v->nb[1]),
+          static_cast<std::int32_t>(v->nb[2]), static_cast<std::int32_t>(in.mask->nb[3]),
           static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
   CUDA_CHECK(cudaGetLastError());
+
+  if (splits > 1) {
+    flash_attn_owner_group_reduce_f16<D, Group>
+        <<<dim3(static_cast<unsigned>(Group), static_cast<unsigned>(kvheads),
+                static_cast<unsigned>(owners)),
+           dim3(static_cast<unsigned>(D / 2), 1U, 1U), 0, stream>>>(
+            partial_o.ptr, partial_ml.ptr, static_cast<float*>(in.output->data), kvheads, splits,
+            static_cast<std::int32_t>(in.output->nb[1]),
+            static_cast<std::int32_t>(in.output->nb[3]));
+    CUDA_CHECK(cudaGetLastError());
+  }
 }
 
 // High-bandwidth split-K FlashDecoding kernel for D=128 grouped decode
@@ -1290,19 +1341,26 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
     }
     return plan;
   }
-  if (OwnerGrouped4(in) && in.sinks == nullptr) {
+  if (const int d256_group = OwnerD256SplitKGroup(in); d256_group != 0) {
     const int kvheads = static_cast<int>(in.k[0]->ne[2]);
     const int owners = static_cast<int>(in.owner_count);
     const int cells = static_cast<int>(in.mask->ne[0]);
-    const int splits =
-        Group4SplitKCount(device.nsm, kvheads, owners, cells, static_cast<int>(in.q->ne[0]));
-    const std::uint64_t slots = static_cast<std::uint64_t>(owners) *
-                                static_cast<std::uint64_t>(kvheads) * 4U *
-                                static_cast<std::uint64_t>(splits);
-    plan.blocks = splits * kvheads * owners;
-    plan.scratch = round(static_cast<std::uint64_t>(owners) * sizeof(int)) +
-                   round(slots * static_cast<std::uint64_t>(in.q->ne[0]) * sizeof(float)) +
-                   round(slots * sizeof(float2));
+    const int splits = GroupSplitKCount(device.nsm, kvheads, owners, cells,
+                                        static_cast<int>(in.q->ne[0]), d256_group);
+    plan.group = d256_group;
+    plan.columns = 1;
+    plan.query_tiles = 1;
+    plan.tiles = kvheads * owners;
+    plan.blocks = splits * plan.tiles;
+    if (splits > 1) {
+      const std::uint64_t slots =
+          static_cast<std::uint64_t>(owners) * static_cast<std::uint64_t>(kvheads) *
+          static_cast<std::uint64_t>(d256_group) * static_cast<std::uint64_t>(splits);
+      plan.scratch = round(slots * static_cast<std::uint64_t>(in.q->ne[0]) * sizeof(float)) +
+                     round(slots * sizeof(float2));
+    } else {
+      plan.scratch = 0;
+    }
     return plan;
   }
   if (in.bounded_roots) {
@@ -1345,8 +1403,7 @@ std::optional<ScopedKey> FlashAttnOwnersCommonScoped(const LaunchContext& launch
   if (!plan) return std::nullopt;
   const int owners = static_cast<int>(in->owner_count);
   const int cells = static_cast<int>(in->mask->ne[0]);
-  const bool splitk =
-      (OwnerD128SplitKGroup(*in) != 0) || (OwnerGrouped4(*in) && in->sinks == nullptr);
+  const bool splitk = (OwnerD128SplitKGroup(*in) != 0) || (OwnerD256SplitKGroup(*in) != 0);
   const int columns = splitk ? 1 : plan->columns;
   const int query_tiles = splitk ? 1 : plan->query_tiles;
   const int granule =
@@ -1378,8 +1435,7 @@ std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& laun
       (!in.bounded_roots || AllKvCellsAligned(in));
   const LaunchContext::Scoped scoped = mma ? launch.scoped() : LaunchContext::Scoped{};
   if (scoped.bytes != 0) {
-    const bool splitk =
-        (OwnerD128SplitKGroup(in) != 0) || (OwnerGrouped4(in) && in.sinks == nullptr);
+    const bool splitk = (OwnerD128SplitKGroup(in) != 0) || (OwnerD256SplitKGroup(in) != 0);
     const int query_tiles = splitk ? 1 : plan->query_tiles;
     const std::uint64_t expected =
         static_cast<std::uint64_t>(query_tiles) * in.owner_count * sizeof(int);
@@ -1413,18 +1469,34 @@ std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& laun
       }
       return;
     }
-    if (OwnerGrouped4(in) && in.sinks == nullptr) {
-      if (in.q->ne[0] == 256) {
-        if (in.bounded_roots) {
-          QueueGroup4SplitK<256, true>(context, in, scoped);
+    if (const int d256_group = OwnerD256SplitKGroup(in); d256_group != 0) {
+      const auto launch_d256 = [&]<int D, int Group>() {
+        const bool softcap = in.logit_softcap > 0.0f;
+        if (softcap) {
+          if (in.bounded_roots) {
+            QueueGroupSplitK<D, Group, true, true>(context, in, scoped);
+          } else {
+            QueueGroupSplitK<D, Group, true, false>(context, in, scoped);
+          }
         } else {
-          QueueGroup4SplitK<256, false>(context, in, scoped);
+          if (in.bounded_roots) {
+            QueueGroupSplitK<D, Group, false, true>(context, in, scoped);
+          } else {
+            QueueGroupSplitK<D, Group, false, false>(context, in, scoped);
+          }
+        }
+      };
+      if (in.q->ne[0] == 256) {
+        if (d256_group == 4) {
+          launch_d256.template operator()<256, 4>();
+        } else {
+          launch_d256.template operator()<256, 2>();
         }
       } else {
-        if (in.bounded_roots) {
-          QueueGroup4SplitK<512, true>(context, in, scoped);
+        if (d256_group == 4) {
+          launch_d256.template operator()<512, 4>();
         } else {
-          QueueGroup4SplitK<512, false>(context, in, scoped);
+          launch_d256.template operator()<512, 2>();
         }
       }
       return;

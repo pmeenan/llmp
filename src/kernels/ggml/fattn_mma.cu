@@ -208,6 +208,361 @@ constexpr std::uint64_t kBlock = 256;  // the pool's block boundary (launch.h)
 
 std::uint64_t Round(std::uint64_t bytes) { return (bytes + kBlock - 1) / kBlock * kBlock; }
 
+bool MmaCommonD96DecodeEligible(const ggml_tensor* node) {
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  return q->ne[0] == 96 && v->ne[0] == 96 && q->ne[1] == 1 && q->ne[3] == 1 &&
+         node->src[4] == nullptr && ggml_get_op_params_f32(node, 1) == 0.0f &&
+         ggml_get_op_params_f32(node, 2) == 0.0f && k->ne[1] > 0 && k->ne[2] > 0 &&
+         q->ne[2] % k->ne[2] == 0;
+}
+
+int D96DecodeSplits(int nsm, int q_heads, int cells) {
+  if (nsm <= 0 || q_heads <= 0 || cells <= 0) return 1;
+  const int max_splits = std::max(1, cells / 128);
+  const int target = std::max(1, (nsm * 4 + q_heads - 1) / q_heads);
+  return std::clamp(std::min(target, max_splits), 1, 32);
+}
+
+// Single-query F16-KV Split-K FlashDecoding kernel for D=96 (no MMA 8-column
+// padding). 4 warps/block cooperate on [split_begin, split_end) with 24 active
+// lanes x uint2 (192 B/row, 100% coalesced) and an in-block shared-memory
+// warp reduction.
+__launch_bounds__(128, 4) __global__
+    void flash_attn_d96_decode_f16(const char* __restrict__ q_ptr, const char* __restrict__ k_ptr,
+                                   const char* __restrict__ v_ptr,
+                                   const char* __restrict__ mask_ptr, float* __restrict__ dst_ptr,
+                                   float* __restrict__ partial_o, float2* __restrict__ partial_ml,
+                                   float scale, int gqa, int splits, int cells, std::int32_t q_nb2,
+                                   std::int32_t k_nb1, std::int32_t k_nb2, std::int32_t v_nb1,
+                                   std::int32_t v_nb2, std::int32_t dst_nb1) {
+  constexpr int kActiveLanes = 24;
+  constexpr int kHalf2PerRow = 48;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int split_id = static_cast<int>(blockIdx.x);
+  const int q_head = static_cast<int>(blockIdx.y);
+  const int kv_head = q_head / gqa;
+
+  __shared__ int s_bounds[2];
+  __shared__ float2 s_o[4][kHalf2PerRow];
+  __shared__ float2 s_ml[4];
+
+  const half* mask_row = mask_ptr != nullptr ? reinterpret_cast<const half*>(mask_ptr) : nullptr;
+  if (mask_row != nullptr) {
+    if (warp == 0) {
+      int c_begin = cells;
+      for (int g0 = 0; g0 < cells; g0 += 32) {
+        const int idx = g0 + lane;
+        const int live = (idx < cells) && (__half2float(__ldg(mask_row + idx)) != -INFINITY);
+        if (const unsigned bm = __ballot_sync(0xFFFFFFFFU, live)) {
+          c_begin = g0 + __ffs(bm) - 1;
+          break;
+        }
+      }
+      int c_end = 0;
+      if (c_begin < cells) {
+        const int first_g0 = (c_begin / 32) * 32;
+        for (int g0 = ((cells - 1) / 32) * 32; g0 >= first_g0; g0 -= 32) {
+          const int idx = g0 + lane;
+          const int live = (idx < cells) && (__half2float(__ldg(mask_row + idx)) != -INFINITY);
+          if (const unsigned bm = __ballot_sync(0xFFFFFFFFU, live)) {
+            c_end = g0 + 32 - __clz(bm);
+            break;
+          }
+        }
+      }
+      if (lane == 0) {
+        s_bounds[0] = c_begin;
+        s_bounds[1] = c_end;
+      }
+    }
+    __syncthreads();
+  }
+  const int c_begin = mask_row != nullptr ? s_bounds[0] : 0;
+  const int c_end = mask_row != nullptr ? s_bounds[1] : cells;
+
+  const int total_vis = max(0, c_end - c_begin);
+  const int split_begin = c_begin + ((total_vis * split_id) / splits);
+  const int split_end = c_begin + ((total_vis * (split_id + 1)) / splits);
+  const int split_len = split_end - split_begin;
+  const int w_begin = split_begin + ((split_len * warp) / 4);
+  const int w_end = split_begin + ((split_len * (warp + 1)) / 4);
+
+  const float2* q_row =
+      reinterpret_cast<const float2*>(q_ptr + (static_cast<std::int64_t>(q_head) * q_nb2));
+  float2 q_reg[2] = {make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)};
+  if (lane < kActiveLanes) {
+    const float2 q0 = __ldg(q_row + (lane * 2));
+    const float2 q1 = __ldg(q_row + (lane * 2) + 1);
+    q_reg[0] = make_float2(q0.x * scale, q0.y * scale);
+    q_reg[1] = make_float2(q1.x * scale, q1.y * scale);
+  }
+
+  float2 o_reg[2] = {make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)};
+  float m = -INFINITY;
+  float l = 0.0f;
+
+  const char* k_head = k_ptr + (static_cast<std::int64_t>(kv_head) * k_nb2);
+  const char* v_head = v_ptr + (static_cast<std::int64_t>(kv_head) * v_nb2);
+
+  auto dot_uint2 = [&](uint2 kv) -> float {
+    float dot = 0.0f;
+    if (lane < kActiveLanes) {
+      half2 h2[2];
+      memcpy(h2, &kv, 8);
+      const float2 f0 = __half22float2(h2[0]);
+      const float2 f1 = __half22float2(h2[1]);
+      dot = fmaf(q_reg[0].x, f0.x, 0.0f);
+      dot = fmaf(q_reg[0].y, f0.y, dot);
+      dot = fmaf(q_reg[1].x, f1.x, dot);
+      dot = fmaf(q_reg[1].y, f1.y, dot);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset);
+    }
+    return dot;
+  };
+
+  auto acc_v = [&](uint2 vv, float p, float alpha) {
+    if (lane < kActiveLanes) {
+      half2 h2[2];
+      memcpy(h2, &vv, 8);
+      const float2 f0 = __half22float2(h2[0]);
+      const float2 f1 = __half22float2(h2[1]);
+      o_reg[0].x = fmaf(p, f0.x, o_reg[0].x * alpha);
+      o_reg[0].y = fmaf(p, f0.y, o_reg[0].y * alpha);
+      o_reg[1].x = fmaf(p, f1.x, o_reg[1].x * alpha);
+      o_reg[1].y = fmaf(p, f1.y, o_reg[1].y * alpha);
+    }
+  };
+
+  int c = w_begin;
+  for (; c + 3 < w_end; c += 4) {
+    float mv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool any = mask_row == nullptr;
+    if (mask_row != nullptr) {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        mv[u] = __half2float(__ldg(mask_row + c + u));
+        any = any || (mv[u] != -INFINITY);
+      }
+      if (!any) continue;
+    }
+
+    uint2 k_buf[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      if (mv[u] != -INFINITY && lane < kActiveLanes) {
+        const auto* k_src =
+            reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c + u) * k_nb1));
+        k_buf[u] = __ldg(k_src + lane);
+      }
+    }
+    float scores[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      scores[u] = (mv[u] != -INFINITY) ? (dot_uint2(k_buf[u]) + mv[u]) : -INFINITY;
+    }
+    uint2 v_buf[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      if (mv[u] != -INFINITY && lane < kActiveLanes) {
+        const auto* v_src =
+            reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
+        v_buf[u] = __ldg(v_src + lane);
+      }
+    }
+    float m4 = -INFINITY;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      if (mv[u] != -INFINITY) {
+        m4 = (isnan(m4) || isnan(scores[u])) ? NAN : fmaxf(m4, scores[u]);
+      }
+    }
+    const float m_new = (isnan(m) || isnan(m4)) ? NAN : fmaxf(m, m4);
+    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(m - m_new);
+    l *= alpha;
+    if (lane < kActiveLanes) {
+      o_reg[0].x *= alpha;
+      o_reg[0].y *= alpha;
+      o_reg[1].x *= alpha;
+      o_reg[1].y *= alpha;
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      if (mv[u] != -INFINITY) {
+        const float p =
+            (scores[u] == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(scores[u] - m_new);
+        l += p;
+        acc_v(v_buf[u], p, 1.0f);
+      }
+    }
+    m = m_new;
+  }
+
+  for (; c < w_end; ++c) {
+    const float mv = mask_row != nullptr ? __half2float(__ldg(mask_row + c)) : 0.0f;
+    if (mv == -INFINITY) continue;
+    uint2 kv{};
+    if (lane < kActiveLanes) {
+      const auto* k_src =
+          reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c) * k_nb1));
+      kv = __ldg(k_src + lane);
+    }
+    const float score = dot_uint2(kv) + mv;
+    uint2 vv{};
+    if (lane < kActiveLanes) {
+      const auto* v_src =
+          reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c) * v_nb1));
+      vv = __ldg(v_src + lane);
+    }
+    const float m_new = (isnan(m) || isnan(score)) ? NAN : fmaxf(m, score);
+    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(m - m_new);
+    const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(score - m_new);
+    l = fmaf(l, alpha, p);
+    acc_v(vv, p, alpha);
+    m = m_new;
+  }
+
+  if (lane < kActiveLanes) {
+    s_o[warp][lane * 2] = o_reg[0];
+    s_o[warp][(lane * 2) + 1] = o_reg[1];
+  }
+  if (lane == 0) {
+    s_ml[warp] = make_float2(m, l);
+  }
+  __syncthreads();
+
+  if (warp != 0 || lane >= kActiveLanes) return;
+
+  float m_max = -INFINITY;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    if (s_ml[w].y > 0.0f || isnan(s_ml[w].x) || isnan(s_ml[w].y)) {
+      m_max =
+          (isnan(m_max) || isnan(s_ml[w].x) || isnan(s_ml[w].y)) ? NAN : fmaxf(m_max, s_ml[w].x);
+    }
+  }
+  float l_sum = 0.0f;
+  float2 o0 = make_float2(0.0f, 0.0f);
+  float2 o1 = make_float2(0.0f, 0.0f);
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    if (s_ml[w].y > 0.0f) {
+      const float wt = expf(s_ml[w].x - m_max);
+      l_sum = fmaf(s_ml[w].y, wt, l_sum);
+      const float2 v0 = s_o[w][lane * 2];
+      const float2 v1 = s_o[w][(lane * 2) + 1];
+      o0.x = fmaf(v0.x, wt, o0.x);
+      o0.y = fmaf(v0.y, wt, o0.y);
+      o1.x = fmaf(v1.x, wt, o1.x);
+      o1.y = fmaf(v1.y, wt, o1.y);
+    }
+  }
+
+  if (splits == 1) {
+    const bool bad = isnan(m_max) || isnan(l_sum);
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    float2* out = reinterpret_cast<float2*>(reinterpret_cast<char*>(dst_ptr) +
+                                            (static_cast<std::int64_t>(q_head) * dst_nb1));
+    out[lane * 2] = bad ? make_float2(NAN, NAN) : make_float2(o0.x * inv_l, o0.y * inv_l);
+    out[(lane * 2) + 1] = bad ? make_float2(NAN, NAN) : make_float2(o1.x * inv_l, o1.y * inv_l);
+    return;
+  }
+
+  const std::size_t slot = (static_cast<std::size_t>(q_head) * static_cast<std::size_t>(splits)) +
+                           static_cast<std::size_t>(split_id);
+  float2* o_dst = reinterpret_cast<float2*>(partial_o) + (slot * kHalf2PerRow);
+  o_dst[lane * 2] = o0;
+  o_dst[(lane * 2) + 1] = o1;
+  if (lane == 0) {
+    partial_ml[slot] = make_float2(m_max, l_sum);
+  }
+}
+
+__launch_bounds__(64, 4) __global__
+    void flash_attn_d96_reduce_f16(const float* __restrict__ partial_o,
+                                   const float2* __restrict__ partial_ml,
+                                   float* __restrict__ dst_ptr, int splits, std::int32_t dst_nb1) {
+  constexpr int kHalf2PerRow = 48;
+  const int d2 = static_cast<int>(threadIdx.x);
+  if (d2 >= kHalf2PerRow) return;
+  const int q_head = static_cast<int>(blockIdx.x);
+  const std::size_t base_slot = static_cast<std::size_t>(q_head) * static_cast<std::size_t>(splits);
+  const float2* o_base = reinterpret_cast<const float2*>(partial_o) + (base_slot * kHalf2PerRow);
+
+  float m_max = -INFINITY;
+  for (int s = 0; s < splits; ++s) {
+    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
+    if (ml.y > 0.0f || isnan(ml.x) || isnan(ml.y)) {
+      m_max = (isnan(m_max) || isnan(ml.x) || isnan(ml.y)) ? NAN : fmaxf(m_max, ml.x);
+    }
+  }
+  float l_sum = 0.0f;
+  float2 o_sum = make_float2(0.0f, 0.0f);
+  for (int s = 0; s < splits; ++s) {
+    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
+    if (ml.y > 0.0f) {
+      const float wt = expf(ml.x - m_max);
+      l_sum = fmaf(ml.y, wt, l_sum);
+      const float2 ov = o_base[(static_cast<std::size_t>(s) * kHalf2PerRow) + d2];
+      o_sum.x = fmaf(ov.x, wt, o_sum.x);
+      o_sum.y = fmaf(ov.y, wt, o_sum.y);
+    }
+  }
+  const bool bad = isnan(m_max) || isnan(l_sum);
+  const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  float2* out = reinterpret_cast<float2*>(reinterpret_cast<char*>(dst_ptr) +
+                                          (static_cast<std::int64_t>(q_head) * dst_nb1));
+  out[d2] = bad ? make_float2(NAN, NAN) : make_float2(o_sum.x * inv_l, o_sum.y * inv_l);
+}
+
+void QueueD96Decode(ggml_backend_cuda_context& ctx, ggml_tensor* node) {
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  const int q_heads = static_cast<int>(q->ne[2]);
+  const int kv_heads = static_cast<int>(k->ne[2]);
+  const int gqa = q_heads / kv_heads;
+  const int cells = static_cast<int>(k->ne[1]);
+  const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+  const int splits = D96DecodeSplits(nsm, q_heads, cells);
+  const float scale = ggml_get_op_params_f32(node, 0);
+  auto stream = ctx.stream();
+
+  ggml_cuda_pool_alloc<float> partial_o(ctx.pool());
+  ggml_cuda_pool_alloc<float2> partial_ml(ctx.pool());
+  if (splits > 1) {
+    const std::size_t slots = static_cast<std::size_t>(q_heads) * static_cast<std::size_t>(splits);
+    partial_o.alloc(slots * 96U);
+    partial_ml.alloc(slots);
+  }
+
+  flash_attn_d96_decode_f16<<<dim3(static_cast<unsigned>(splits), static_cast<unsigned>(q_heads),
+                                   1U),
+                              dim3(32U, 4U, 1U), 0, stream>>>(
+      static_cast<const char*>(q->data), static_cast<const char*>(k->data),
+      static_cast<const char*>(v->data),
+      mask != nullptr ? static_cast<const char*>(mask->data) : nullptr,
+      static_cast<float*>(node->data), partial_o.ptr, partial_ml.ptr, scale, gqa, splits, cells,
+      static_cast<std::int32_t>(q->nb[2]), static_cast<std::int32_t>(k->nb[1]),
+      static_cast<std::int32_t>(k->nb[2]), static_cast<std::int32_t>(v->nb[1]),
+      static_cast<std::int32_t>(v->nb[2]), static_cast<std::int32_t>(node->nb[1]));
+  CUDA_CHECK(cudaGetLastError());
+
+  if (splits > 1) {
+    flash_attn_d96_reduce_f16<<<dim3(static_cast<unsigned>(q_heads), 1U, 1U), dim3(48U, 1U, 1U), 0,
+                                stream>>>(partial_o.ptr, partial_ml.ptr,
+                                          static_cast<float*>(node->data), splits,
+                                          static_cast<std::int32_t>(node->nb[1]));
+    CUDA_CHECK(cudaGetLastError());
+  }
+}
+
 }  // namespace
 
 static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
@@ -384,6 +739,21 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   FlashAttnMmaPlan plan;
   plan.head = static_cast<int>(q->ne[0]);
   plan.group = 1;
+  if (MmaCommonD96DecodeEligible(node)) {
+    plan.columns = 1;
+    const int q_heads = static_cast<int>(q->ne[2]);
+    const int cells = static_cast<int>(k->ne[1]);
+    const int splits = D96DecodeSplits(device.nsm, q_heads, cells);
+    plan.blocks = splits * q_heads;
+    if (splits > 1) {
+      const std::uint64_t slots =
+          static_cast<std::uint64_t>(q_heads) * static_cast<std::uint64_t>(splits);
+      plan.scratch = Round(slots * 96ULL * sizeof(float)) + Round(slots * sizeof(float2));
+    } else {
+      plan.scratch = 0;
+    }
+    return plan;
+  }
   // switch_ncols2's GQA tile (fattn.cu:194-286): upstream groups 8 query
   // heads of one KV head when the ratio is above 4, the cells are padded to
   // 256 and every operand's strides are 16-byte multiples. Built here for
@@ -405,10 +775,10 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   // writes the kernel bounds). Sinks never reach a ratio that is not a
   // multiple of 8 (CheckFlashAttnMmaCommon).
   const std::int64_t ratio = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
-  const int tile_group = (d192_128 && ratio % 16 == 0)              ? 16
-                         : ratio % 8 == 0                           ? 8
+  const int tile_group = (d192_128 && ratio % 16 == 0)               ? 16
+                         : ratio % 8 == 0                            ? 8
                          : (!d192_128 && (ratio == 3 || ratio == 4)) ? 4
-                                                                    : 0;
+                                                                     : 0;
   bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && (d64 || d128 || d192_128) &&
                  ratio > 0 && tile_group > 0 && m_tensor->ne[2] == 1 &&
                  ggml_get_op_params_f32(node, 1) == 0.0f;
@@ -424,10 +794,11 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
     plan.columns = detail::FlashAttnMmaColumnsGroup4(plan.head, q->ne[1], turing);
   } else if (gqa_opt) {
     plan.group = 8;
-    plan.columns =
-        (d128 || d192_128)
-            ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : (q->ne[1] <= 4 || turing) ? 4 : 8)
-            : 8;
+    plan.columns = (d128 || d192_128) ? (q->ne[1] <= 1               ? 1
+                                         : q->ne[1] <= 2             ? 2
+                                         : (q->ne[1] <= 4 || turing) ? 4
+                                                                     : 8)
+                                      : 8;
   } else if (plan.head == 192) {  // the 8 and 32 tiles only (a two-tile unit)
     plan.columns = q->ne[1] <= 8 ? 8 : 32;
   } else if (plan.head == 256) {  // the 32 and 64 tiles only (switch_ncols1's prompt widths)
@@ -525,6 +896,11 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMma128(const LaunchC
 std::expected<void, KernelFailure> FlashAttnMmaCommon(LaunchContext& launch, ggml_tensor* node) {
   auto plan = PlanFlashAttnMmaCommon(launch, node);
   if (!plan) return std::unexpected(plan.error());
+  if (MmaCommonD96DecodeEligible(node)) {
+    return launch.Run(base::Bytes(plan->scratch), [node](ggml_backend_cuda_context& context) {
+      QueueD96Decode(context, node);
+    });
+  }
   const auto run = detail::FlashAttnMmaCaseCommon(plan->head, static_cast<int>(node->src[2]->ne[0]),
                                                   plan->columns, plan->group);
   if (run == nullptr) return Rejected("no common-head MMA query tile");

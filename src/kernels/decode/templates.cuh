@@ -770,6 +770,96 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       }
       seg = segs;
     }
+  } else if constexpr (std::is_same_v<D, Q8_0Blocks> && Depth == 1) {
+    // Low-register double-buffered Q8_0 path: keep packed uint4 int8 codes
+    // (16 regs for Outs=4 instead of 64 floats) and float scales, sharing
+    // each x float4 load across all Outs output rows. Double-buffering hides
+    // DRAM latency on Q8_0 weights (+4.4% on Command-R7B C4). Exact same fmaf
+    // sequence per (o, t) as VectorKernel<Q8_0Blocks>, bit for bit.
+    const float* xrow[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      xrow[t] = (static_cast<std::uint32_t>(t) < a.rows)
+                    ? (a.x + (static_cast<std::uint64_t>(t) * a.x_stride))
+                    : nullptr;
+    }
+    const std::uint8_t* wdata[Outs];
+#pragma unroll
+    for (int o = 0; o < Outs; ++o) {
+      wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes);
+    }
+    const auto load_q8 = [](const std::uint8_t* wrow, std::uint32_t s, uint4& packed, float& d) {
+      const std::uint8_t* block = wrow + (static_cast<std::uint64_t>(s >> 1U) * kQ8_0BlockBytes);
+      d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(block))));
+      const std::uint8_t* q = block + 2U + ((s & 1U) * 16U);
+      const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(q);
+      const auto* aligned = reinterpret_cast<const std::uint32_t*>(addr & ~std::uintptr_t{3});
+      const unsigned shift = static_cast<unsigned>((addr & 2U) * 8U);
+      const std::uint32_t w0 = __ldg(aligned);
+      const std::uint32_t w1 = __ldg(aligned + 1);
+      const std::uint32_t w2 = __ldg(aligned + 2);
+      const std::uint32_t w3 = __ldg(aligned + 3);
+      const std::uint32_t w4 = __ldg(reinterpret_cast<const unsigned short*>(q + 14));
+      packed.x = __funnelshift_r(w0, w1, shift);
+      packed.y = __funnelshift_r(w1, w2, shift);
+      packed.z = __funnelshift_r(w2, w3, shift);
+      packed.w = __funnelshift_r(w3, w4, shift);
+    };
+    if (seg < segs) {
+      uint4 cur_q[Outs];
+      float cur_d[Outs];
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) load_q8(wdata[o], seg, cur_q[o], cur_d[o]);
+      for (; seg < segs; seg += 32U) {
+        const std::uint32_t next_seg = seg + 32U;
+        uint4 nxt_q[Outs];
+        float nxt_d[Outs];
+        if (next_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) load_q8(wdata[o], next_seg, nxt_q[o], nxt_d[o]);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          float4 xv[Cols];
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (xrow[t] != nullptr) {
+              xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
+            }
+          }
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            const std::uint32_t word =
+                q == 0 ? cur_q[o].x : (q == 1 ? cur_q[o].y : (q == 2 ? cur_q[o].z : cur_q[o].w));
+            const float d = cur_d[o];
+            const float w0 = d * static_cast<float>(static_cast<std::int8_t>(word & 0xFFU));
+            const float w1 = d * static_cast<float>(static_cast<std::int8_t>((word >> 8U) & 0xFFU));
+            const float w2 =
+                d * static_cast<float>(static_cast<std::int8_t>((word >> 16U) & 0xFFU));
+            const float w3 = d * static_cast<float>(static_cast<std::int8_t>(word >> 24U));
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (xrow[t] != nullptr) {
+                float s = acc[o][t];
+                s = fmaf(w0, xv[t].x, s);
+                s = fmaf(w1, xv[t].y, s);
+                s = fmaf(w2, xv[t].z, s);
+                s = fmaf(w3, xv[t].w, s);
+                acc[o][t] = s;
+              }
+            }
+          }
+        }
+        if (next_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            cur_q[o] = nxt_q[o];
+            cur_d[o] = nxt_d[o];
+          }
+        }
+      }
+    }
+    seg = segs;
   } else if constexpr (std::is_same_v<D, Nvfp4Split>) {
     // Low-register pipelined NVFP4 split path: keep packed uint2 codes and
     // UE4M3 scale byte in registers (12 regs instead of 64-128 floats) and
@@ -1901,6 +1991,8 @@ constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
     if (cols == 4) return long_k ? VectorOutsForm{4, 2} : VectorOutsForm{4, 1};
   } else if constexpr (std::is_same_v<D, AffineSplit>) {
     if ((cols == 2 || cols == 4) && !long_k) return {4, 1};
+  } else if constexpr (std::is_same_v<D, Q8_0Blocks>) {
+    if (cols == 4) return {4, 1};
   }
   return {};
 }
@@ -2139,18 +2231,23 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
   if constexpr (std::is_same_v<D, Nvfp4Atoms> && !Schedule::kProgrammatic) {
     if (auto staged = LaunchAtomsVector<Cols>(a, stream)) return *staged;
   }
-  if constexpr (!Schedule::kProgrammatic && (Cols == 2 || Cols == 4)) {
+  if constexpr ((!Schedule::kProgrammatic || std::is_same_v<D, Q8_0Blocks>) &&
+                (Cols == 2 || Cols == 4)) {
     constexpr VectorOutsForm kShort = VectorOutsOf<D>(Cols, false);
     constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
-    constexpr std::uint32_t kMinBlocks = std::is_same_v<D, AffineSplit> ? 32U
-                                         : Cols == 4                    ? kVectorOutsMinBlocksCols4
-                                                                        : kVectorOutsMinBlocks;
+    constexpr std::uint32_t kMinBlocks =
+        (std::is_same_v<D, AffineSplit> || std::is_same_v<D, Q8_0Blocks>) ? 32U
+        : Cols == 4 ? kVectorOutsMinBlocksCols4
+                    : kVectorOutsMinBlocks;
     const auto wide = [&](int outs) {
       if constexpr (std::is_same_v<D, AffineSplit>) {
         if (a.w.bits != 4U) return false;
       }
       const std::uint32_t warps = VectorOutsWarps<D, Cols>(a.outputs);
-      return a.rows == static_cast<std::uint32_t>(Cols) &&
+      const bool row_match = std::is_same_v<D, Q8_0Blocks> && Cols == 4
+                                 ? (a.rows == 3U || a.rows == 4U)
+                                 : (a.rows == static_cast<std::uint32_t>(Cols));
+      return row_match &&
              Blocks(a.outputs, warps * static_cast<std::uint32_t>(outs)) >= kMinBlocks &&
              VectorOutsDevice();
     };
