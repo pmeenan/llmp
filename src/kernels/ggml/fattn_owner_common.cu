@@ -561,8 +561,9 @@ __global__ void __launch_bounds__(Group * 32, 6) flash_attn_owner_group_splitk_f
     c_end = min(g_end * kGroup4SplitBatch, actual_cells);
   }
   const int total_vis = max(0, c_end - c_begin);
-  const int my_begin = c_begin + ((total_vis * split_id) / splits);
-  const int my_end = c_begin + ((total_vis * (split_id + 1)) / splits);
+  const int vis_tiles = (total_vis + 15) / 16;
+  const int my_begin = min(c_end, c_begin + (((vis_tiles * split_id) / splits) * 16));
+  const int my_end = min(c_end, c_begin + (((vis_tiles * (split_id + 1)) / splits) * 16));
 
   constexpr float kLog2E = 1.44269504088896340736f;
   const int q_head = (kv_head * Group) + h;
@@ -940,10 +941,12 @@ void QueueGroupSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
 }
 
 // High-bandwidth split-K FlashDecoding kernel for D=128 grouped decode
-// (rows=1, softcap=0, no sinks, GQA divisible by 8, 4, or 2). Zero shared
-// memory, zero __syncthreads(): each warp owns one query head of the group and
-// issues 100%-coalesced 8-byte uint2 __ldg loads (32 lanes x 8 B = 256 B = one
-// full D=128 F16 K/V row). All warps in a block share the same KV head in L1.
+// (rows=1, softcap=0, no sinks, GQA divisible by 8, 4, or 2). Each warp owns
+// one query head of the group. On SM80+ with 16-byte aligned K/V, Group == 8
+// uses a 16 KiB double-buffered cp.async.cg SMEM tile cooperatively loaded
+// across all 8 warps; other groups / fallback paths use zero shared memory and
+// 100%-coalesced 8-byte uint2 __ldg loads (32 lanes x 8 B = 256 B = one full
+// D=128 F16 K/V row).
 inline constexpr int kD128SplitBatch = 32;
 inline constexpr int kD128MaxSplits = 32;
 
@@ -1059,9 +1062,12 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
   }
 
   const int total_vis = max(0, c_end - c_begin);
-  const int my_begin = c_begin + ((total_vis * split_id) / splits);
-  const int my_end = c_begin + ((total_vis * (split_id + 1)) / splits);
+  const int vis_tiles = (total_vis + 15) / 16;
+  const int my_begin = min(c_end, c_begin + (((vis_tiles * split_id) / splits) * 16));
+  const int my_end = min(c_end, c_begin + (((vis_tiles * (split_id + 1)) / splits) * 16));
 
+  constexpr float kLog2E = 1.44269504088896340736f;
+  const float effective_scale = scale * kLog2E;
   const int q_head = (kv_head * gqa) + (gqa_tile * Group) + h;
   const float2* q_row =
       reinterpret_cast<const float2*>(q_ptr + (static_cast<std::int64_t>(owner) * q_nb3) +
@@ -1070,8 +1076,8 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
   {
     const float2 q0 = __ldg(q_row + (lane * 2));
     const float2 q1 = __ldg(q_row + (lane * 2) + 1);
-    q_reg[0] = make_float2(q0.x * scale, q0.y * scale);
-    q_reg[1] = make_float2(q1.x * scale, q1.y * scale);
+    q_reg[0] = make_float2(q0.x * effective_scale, q0.y * effective_scale);
+    q_reg[1] = make_float2(q1.x * effective_scale, q1.y * effective_scale);
   }
 
   float2 o_reg[2] = {make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)};
@@ -1108,80 +1114,245 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
     o_reg[1].y = fmaf(p, f1.y, o_reg[1].y * alpha);
   };
 
-  int c = my_begin;
-  for (; c + 3 < my_end; c += 4) {
-    float mv[4];
-    bool any = false;
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      mv[u] = __half2float(__ldg(mask_row + c + u));
-      any = any || (mv[u] != -INFINITY);
-    }
-    if (!any) continue;
-
-    uint2 k_buf[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      if (mv[u] != -INFINITY) {
-        const auto* k_src =
-            reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c + u) * k_nb1));
-        k_buf[u] = __ldg(k_src + lane);
-      }
-    }
-    float scores[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      scores[u] = (mv[u] != -INFINITY) ? (dot_uint2(k_buf[u]) + mv[u]) : -INFINITY;
-    }
-    uint2 v_buf[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      if (mv[u] != -INFINITY) {
-        const auto* v_src =
-            reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
-        v_buf[u] = __ldg(v_src + lane);
-      }
-    }
-    float m4 = -INFINITY;
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      if (mv[u] != -INFINITY) {
-        m4 = (isnan(m4) || isnan(scores[u])) ? NAN : fmaxf(m4, scores[u]);
-      }
-    }
-    const float m_new = (isnan(m) || isnan(m4)) ? NAN : fmaxf(m, m4);
-    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(m - m_new);
-    o_reg[0].x *= alpha;
-    o_reg[0].y *= alpha;
-    o_reg[1].x *= alpha;
-    o_reg[1].y *= alpha;
-    l *= alpha;
-    m = m_new;
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      if (mv[u] == -INFINITY) continue;
-      const float score = scores[u];
-      const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(score - m_new);
-      l += p;
-      acc_v(v_buf[u], p, 1.0f);
-    }
-  }
-  for (; c < my_end; ++c) {
-    const float m_val = __half2float(__ldg(mask_row + c));
-    if (m_val == -INFINITY) continue;
+  auto step_one = [&](int idx) {
+    const float m_val = __half2float(__ldg(mask_row + idx));
+    if (m_val == -INFINITY) return;
     const auto* k_src =
-        reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c) * k_nb1));
+        reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(idx) * k_nb1));
     const auto* v_src =
-        reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c) * v_nb1));
+        reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(idx) * v_nb1));
     const uint2 k_cur = __ldg(k_src + lane);
     const uint2 v_cur = __ldg(v_src + lane);
-    const float score = dot_uint2(k_cur) + m_val;
+    const float score = dot_uint2(k_cur) + (m_val * kLog2E);
     const float m_new = (isnan(m) || isnan(score)) ? NAN : fmaxf(m, score);
-    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(m - m_new);
-    const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(score - m_new);
+    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
+    const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
     m = m_new;
     l = fmaf(l, alpha, p);
     acc_v(v_cur, p, alpha);
+  };
+
+  const bool mask_aligned8 = (reinterpret_cast<std::uintptr_t>(mask_row) & 7U) == 0U;
+  bool ran_smem = false;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (Group == 8) {
+    const bool kv_aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(k_head) | reinterpret_cast<std::uintptr_t>(v_head) |
+          static_cast<std::uintptr_t>(k_nb1) | static_cast<std::uintptr_t>(v_nb1)) &
+         15U) == 0U;
+    if (kv_aligned16) {
+      ran_smem = true;
+      // Double-buffered 16-token cp.async.cg SMEM tile: all 8 warps cooperatively
+      // load K and V once (16 bytes/thread) instead of 8x redundant __ldg traffic,
+      // overlapping global DRAM fetches for stage st^1 with compute on stage st.
+      constexpr int kTile = 16;
+      __shared__ __align__(16) std::uint8_t smem_kv[2][2][kTile][256];
+      const int tid = (h << 5) | lane;
+      const int copy_tok = tid >> 4;
+      const int copy_byte = (tid & 15) << 4;
+      const auto issue_stage = [&](int stage, int tok_base) {
+        const int t_idx = tok_base + copy_tok;
+        if (t_idx < my_end) {
+          const std::uint32_t dst_k = static_cast<std::uint32_t>(
+              __cvta_generic_to_shared(&smem_kv[stage][0][copy_tok][copy_byte]));
+          const std::uint32_t dst_v = static_cast<std::uint32_t>(
+              __cvta_generic_to_shared(&smem_kv[stage][1][copy_tok][copy_byte]));
+          const char* src_k = k_head + (static_cast<std::int64_t>(t_idx) * k_nb1) + copy_byte;
+          const char* src_v = v_head + (static_cast<std::int64_t>(t_idx) * v_nb1) + copy_byte;
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                       :
+                       : "r"(dst_k), "l"(src_k)
+                       : "memory");
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                       :
+                       : "r"(dst_v), "l"(src_v)
+                       : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" : : : "memory");
+      };
+      if (my_begin < my_end) {
+        issue_stage(0, my_begin);
+      }
+      int st = 0;
+      for (int c = my_begin; c < my_end; c += kTile, st ^= 1) {
+        const bool has_next = (c + kTile) < my_end;
+        if (has_next) {
+          issue_stage(st ^ 1, c + kTile);
+          asm volatile("cp.async.wait_group 1;\n" : : : "memory");
+        } else {
+          asm volatile("cp.async.wait_group 0;\n" : : : "memory");
+        }
+        __syncthreads();
+        const int n_tok = min(kTile, my_end - c);
+        bool all_zero = false;
+        if (n_tok == kTile && mask_aligned8 && (c & 3) == 0) {
+          const auto* mp = reinterpret_cast<const std::uint64_t*>(mask_row + c);
+          all_zero = (__ldg(mp) | __ldg(mp + 1) | __ldg(mp + 2) | __ldg(mp + 3)) == 0ULL;
+        }
+        if (all_zero) {
+#pragma unroll 1
+          for (int g4 = 0; g4 < kTile; g4 += 4) {
+            float scores[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+              const uint2 kv = *reinterpret_cast<const uint2*>(smem_kv[st][0][g4 + u] + (lane * 8));
+              scores[u] = dot_uint2(kv);
+            }
+            float m4 = -INFINITY;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+              m4 = (isnan(m4) || isnan(scores[u])) ? NAN : fmaxf(m4, scores[u]);
+            }
+            const float m_new = (isnan(m) || isnan(m4)) ? NAN : fmaxf(m, m4);
+            const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
+            o_reg[0].x *= alpha;
+            o_reg[0].y *= alpha;
+            o_reg[1].x *= alpha;
+            o_reg[1].y *= alpha;
+            l *= alpha;
+            m = m_new;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+              const float score = scores[u];
+              const float p =
+                  (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
+              l += p;
+              const uint2 vv = *reinterpret_cast<const uint2*>(smem_kv[st][1][g4 + u] + (lane * 8));
+              acc_v(vv, p, 1.0f);
+            }
+          }
+        } else {
+          for (int u = 0; u < n_tok; ++u) {
+            const float m_val = __half2float(__ldg(mask_row + c + u));
+            if (m_val == -INFINITY) continue;
+            const uint2 kv = *reinterpret_cast<const uint2*>(smem_kv[st][0][u] + (lane * 8));
+            const uint2 vv = *reinterpret_cast<const uint2*>(smem_kv[st][1][u] + (lane * 8));
+            const float score = dot_uint2(kv) + (m_val * kLog2E);
+            const float m_new = (isnan(m) || isnan(score)) ? NAN : fmaxf(m, score);
+            const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
+            const float p =
+                (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
+            m = m_new;
+            l = fmaf(l, alpha, p);
+            acc_v(vv, p, alpha);
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+#endif
+  if (!ran_smem) {
+    int c = my_begin;
+    while (c < my_end && (c & 3) != 0) {
+      step_one(c);
+      ++c;
+    }
+    for (; c + 3 < my_end; c += 4) {
+      if (mask_aligned8 && __ldg(reinterpret_cast<const std::uint64_t*>(mask_row + c)) == 0ULL) {
+        // Branchless all-zero mask fast path: overlap all 4 K and 4 V loads
+        // before dot_uint2 so K and V DRAM latencies hide behind one round-trip.
+        uint2 k_buf[4];
+        uint2 v_buf[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const auto* k_src =
+              reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c + u) * k_nb1));
+          k_buf[u] = __ldg(k_src + lane);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const auto* v_src =
+              reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
+          v_buf[u] = __ldg(v_src + lane);
+        }
+        float scores[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          scores[u] = dot_uint2(k_buf[u]);
+        }
+        float m4 = -INFINITY;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          m4 = (isnan(m4) || isnan(scores[u])) ? NAN : fmaxf(m4, scores[u]);
+        }
+        const float m_new = (isnan(m) || isnan(m4)) ? NAN : fmaxf(m, m4);
+        const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
+        o_reg[0].x *= alpha;
+        o_reg[0].y *= alpha;
+        o_reg[1].x *= alpha;
+        o_reg[1].y *= alpha;
+        l *= alpha;
+        m = m_new;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const float score = scores[u];
+          const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
+          l += p;
+          acc_v(v_buf[u], p, 1.0f);
+        }
+        continue;
+      }
+
+      float mv[4];
+      bool any = false;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        mv[u] = __half2float(__ldg(mask_row + c + u));
+        any = any || (mv[u] != -INFINITY);
+      }
+      if (!any) continue;
+
+      uint2 k_buf[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        if (mv[u] != -INFINITY) {
+          const auto* k_src =
+              reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c + u) * k_nb1));
+          k_buf[u] = __ldg(k_src + lane);
+        }
+      }
+      float scores[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        scores[u] = (mv[u] != -INFINITY) ? (dot_uint2(k_buf[u]) + (mv[u] * kLog2E)) : -INFINITY;
+      }
+      uint2 v_buf[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        if (mv[u] != -INFINITY) {
+          const auto* v_src =
+              reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
+          v_buf[u] = __ldg(v_src + lane);
+        }
+      }
+      float m4 = -INFINITY;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        if (mv[u] != -INFINITY) {
+          m4 = (isnan(m4) || isnan(scores[u])) ? NAN : fmaxf(m4, scores[u]);
+        }
+      }
+      const float m_new = (isnan(m) || isnan(m4)) ? NAN : fmaxf(m, m4);
+      const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
+      o_reg[0].x *= alpha;
+      o_reg[0].y *= alpha;
+      o_reg[1].x *= alpha;
+      o_reg[1].y *= alpha;
+      l *= alpha;
+      m = m_new;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        if (mv[u] == -INFINITY) continue;
+        const float score = scores[u];
+        const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
+        l += p;
+        acc_v(v_buf[u], p, 1.0f);
+      }
+    }
+    for (; c < my_end; ++c) {
+      step_one(c);
+    }
   }
 
   if (splits == 1) {
@@ -1234,9 +1405,9 @@ __global__ void __launch_bounds__(64)
 
   float m_max = -INFINITY;
   for (int s = 0; s < splits; ++s) {
-    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
-    if (ml.y > 0.0f || isnan(ml.x)) {
-      m_max = (isnan(m_max) || isnan(ml.x)) ? NAN : fmaxf(m_max, ml.x);
+    const float2 ml = __ldg(partial_ml + base_slot + static_cast<std::size_t>(s));
+    if (ml.y > 0.0f || isnan(ml.x) || isnan(ml.y)) {
+      m_max = (isnan(m_max) || isnan(ml.x) || isnan(ml.y)) ? NAN : fmaxf(m_max, ml.x);
     }
   }
 
@@ -1244,11 +1415,11 @@ __global__ void __launch_bounds__(64)
   float2 o_sum = make_float2(0.0f, 0.0f);
   const float2* o_base = reinterpret_cast<const float2*>(partial_o) + (base_slot * kHalf2PerRow);
   for (int s = 0; s < splits; ++s) {
-    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
+    const float2 ml = __ldg(partial_ml + base_slot + static_cast<std::size_t>(s));
     if (ml.y > 0.0f) {
-      const float w = expf(ml.x - m_max);
+      const float w = (ml.x == -INFINITY && m_max == -INFINITY) ? 0.0f : exp2f(ml.x - m_max);
       l_sum = fmaf(ml.y, w, l_sum);
-      const float2 ov = o_base[(static_cast<std::size_t>(s) * kHalf2PerRow) + d2];
+      const float2 ov = __ldg(o_base + (static_cast<std::size_t>(s) * kHalf2PerRow) + d2);
       o_sum.x = fmaf(ov.x, w, o_sum.x);
       o_sum.y = fmaf(ov.y, w, o_sum.y);
     }
@@ -1260,6 +1431,17 @@ __global__ void __launch_bounds__(64)
                                           (static_cast<std::int64_t>(owner) * dst_nb3) +
                                           (static_cast<std::int64_t>(q_head) * dst_nb1));
   out[d2] = bad ? make_float2(NAN, NAN) : make_float2(o_sum.x * inv_l, o_sum.y * inv_l);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  // Discard read-once split-K partial_o lines from L2 without DRAM writeback so
+  // the following projection (e.g. o_proj) does not stall evicting dirty partials.
+  __syncthreads();
+  if (((d2 & 15) == 0) && ((reinterpret_cast<std::uintptr_t>(partial_o) & 127U) == 0U)) {
+    for (int s = 0; s < splits; ++s) {
+      const void* line = o_base + (static_cast<std::size_t>(s) * kHalf2PerRow) + d2;
+      asm volatile("discard.global.L2 [%0], 128;" : : "l"(line) : "memory");
+    }
+  }
+#endif
 }
 
 template <int Group, bool Bounded>
