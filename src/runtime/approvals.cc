@@ -2960,12 +2960,14 @@ constexpr std::array kApprovals{
              .mapping = &spec::mappings::Dflash2GgufMapping,
              .performance = PerformanceStatus::kSlower},
     // Bonsai-27B Q1_0 and Ternary-Bonsai-27B PQ2_0 (F9b + F9b-SPEED +
-    // F9b-C1-SPEED, docs/experiments/m35-f9b/README.md and
-    // docs/experiments/m35-f9b-speed/README.md): 10/10 Q-gate each against
-    // PrismML llama.cpp (prism-b12128-d7b2896, short and 10,240-id depth),
-    // 4-slot contamination 0.0 diff, and every D-085 speed cell passes
-    // (0.953x-1.138x on Q1_0, 0.923x-1.021x on PQ2_0); envelope C4 at 10,240
-    // context as measured.
+    // F9b-C1-SPEED + Track1 post-4cfcd6aa, docs/experiments/m35-f9b/README.md,
+    // docs/experiments/m35-f9b-speed/README.md, and
+    // docs/experiments/m35-perf-audit/track1-bonsai-post4cfcd6aa.md): 10/10 Q-gate
+    // each against PrismML llama.cpp (prism-b12128-d7b2896, short and 10,240-id
+    // depth), 4-slot contamination 0.0 diff, envelope C4 at 10,240 context.
+    // D-142 ABBA n=3 (3774e76d): Q1_0 5/8 faster (8K_pf 1.0440x, C2 1.0415x,
+    // C4 1.1405x) but 8K_decode slower (0.9937x); PQ2_0 8K_pf 1.0173x,
+    // C2 1.0382x faster, 8K_decode/C1 slower (0.9495x/0.9431x).
     Approval{.name = "bonsai-27b-q1_0",
              .label = "Bonsai 27B Q1_0",
              .architecture = "qwen35",
