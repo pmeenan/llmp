@@ -2334,8 +2334,9 @@ constexpr std::array kApprovals{
     // Gemma 4 26B-A4B NVFP4 (G4-NV-26B + G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
     // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
-    // speed against vLLM v0.33.0 passes every D-085 cell (8K prefill 0.912x, 8K decode 1.283x,
-    // C1/C2/C4 1.308x/0.985x/0.943x); envelope C4 at 8,192 context as measured.
+    // D-142 ABBA vs vLLM v0.33.0 (b20c42b8, spark-b, track1-g4-nvfp4-qual2) early-stopped at
+    // Block 1 on c4 greedy_ok=false (c2 greedy_ok=true; Block 1 speed & wall 1.0014x-1.2612x,
+    // 0 slower cells, n=1 unresolved); envelope C4 at 8,192 context as measured.
     Approval{.name = "gemma-4-26b-a4b-nvfp4",
              .label = "Gemma26 NVFP4",
              .architecture = "gemma4",
@@ -2350,7 +2351,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma426bNvfp4Context,
              .max_slots = kGemma426bNvfp4Owners,
              .gates = kGemma4Experts,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 4 31B EXL3 (G4-31): quality against transformers BF16 in Gemma 4's own turn inside
     // the truth-spread bounds at 4.00, 3.00 and 2.00 bpw (mul1; the 4.00 control's one
     // fresh-row n512 PPL miss is diagnosed as one document's FA2 prefill one-off, not a native
@@ -2392,11 +2393,13 @@ constexpr std::array kApprovals{
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
              .performance = PerformanceStatus::kSlower},
-    // Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md):
+    // Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md;
+    // Track 1 qualify: docs/experiments/m35-perf-audit/track1-gemma4-nvfp4-qualify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
     // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
-    // speed against vLLM v0.33.0 passes every D-085 cell (8K prefill 0.931x, 8K decode 1.010x,
-    // C1/C2/C4 1.024x/0.979x/0.930x); envelope C4 at 8,192 context as measured.
+    // D-142 ABBA vs vLLM v0.33.0 (b20c42b8, spark-b) early-stopped at Block 1 on c2/c4
+    // greedy_ok=false (Block 1 speed 1.0072x-1.2721x, wall c4 0.9995x, 0 slower cells, n=1
+    // unresolved); envelope C4 at 8,192 context as measured.
     Approval{.name = "gemma-4-31b-it-nvfp4",
              .label = "Gemma31 NVFP4",
              .architecture = "gemma4",
@@ -2409,7 +2412,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431bNvfp4Context,
              .max_slots = kGemma431bNvfp4Owners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
