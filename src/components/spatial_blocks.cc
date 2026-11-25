@@ -247,11 +247,10 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
   const auto kv_channels = kv * dim;
   const auto total_c = channels + (2 * kv_channels);
   const auto images = shape->images;
-  const auto packed_input =
-      ir::IsContiguous(f.builder.tensor(f.input)) ? f.input : f.builder.Cont(f.input);
-  const auto src = f.builder.Reshape(packed_input, ir::ShapeOf({pixels, total_c, images}));
-  const std::array<std::uint64_t, 4> strides{4, pixels * 4, pixels * dim * 4, pixels * total_c * 4};
   if (const auto steps = static_cast<std::uint64_t>(f.instance.params.Int("blocks")); steps != 0) {
+    const auto packed_input =
+        ir::IsContiguous(f.builder.tensor(f.input)) ? f.input : f.builder.Cont(f.input);
+    const auto src = f.builder.Reshape(packed_input, ir::ShapeOf({pixels, total_c, images}));
     // F sequences of `steps` rows, row f + F j: each operand viewed
     // [F, steps, dim, heads] and permuted to [dim, steps, heads, F] (its
     // sequences the batch axis), scores [steps, steps, heads, F] through
@@ -274,10 +273,49 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
                                ir::ShapeOf({shape->width, shape->height, channels, 1})),
                         *shape};
   }
+  // Generic zero-copy channel-slice peeler: when `f.input` is a contiguous
+  // [W, H, C, 1] built by Op::kConcat along channel dim 2, descend directly
+  // into the matching branch so dead QKV concats are eliminated by the planner.
+  auto peel_channel = [&](ir::TensorId t, std::uint64_t ch_start,
+                          std::uint64_t ch_len) -> std::pair<ir::TensorId, std::uint64_t> {
+    if (images != 1) return {t, ch_start};
+    for (int depth = 0; depth < 8; ++depth) {
+      const auto td = f.builder.tensor(t);
+      if (!ir::IsContiguous(td) || td.ne(3) != 1 || td.ne(0) * td.ne(1) != pixels) break;
+      const auto prod = f.builder.producer_node(t);
+      if (!prod || prod->key != ir::Primitive(ir::Op::kConcat) || prod->nsrc != 2) break;
+      if (prod->Params<ir::ConcatParams>().dim != 2) break;
+      const auto a = prod->src[0];
+      const auto b_id = prod->src[1];
+      const auto ad = f.builder.tensor(a);
+      const auto bd = f.builder.tensor(b_id);
+      if (!ir::IsContiguous(ad) || !ir::IsContiguous(bd) || ad.ne(3) != 1 || bd.ne(3) != 1 ||
+          ad.ne(0) * ad.ne(1) != pixels || bd.ne(0) * bd.ne(1) != pixels)
+        break;
+      const auto a_ch = ad.ne(2);
+      if (ch_start + ch_len <= a_ch) {
+        t = a;
+      } else if (ch_start >= a_ch && ch_start + ch_len <= a_ch + bd.ne(2)) {
+        t = b_id;
+        ch_start -= a_ch;
+      } else {
+        break;
+      }
+    }
+    return {t, ch_start};
+  };
+  auto slice_view = [&](std::uint64_t ch_start, std::uint64_t ch_len, const format::Shape& plane) {
+    const auto [base_t, base_ch] = peel_channel(f.input, ch_start, ch_len);
+    const auto packed =
+        ir::IsContiguous(f.builder.tensor(base_t)) ? base_t : f.builder.Cont(base_t);
+    const auto base_c = f.builder.tensor(packed).ne(2);
+    const auto reshaped = f.builder.Reshape(packed, ir::ShapeOf({pixels, base_c, images}));
+    const std::array<std::uint64_t, 4> st{4, pixels * 4, pixels * dim * 4, pixels * base_c * 4};
+    return f.builder.View(reshaped, plane, st, pixels * base_ch * 4);
+  };
   const auto q_plane = ir::ShapeOf({pixels, dim, heads, images});
   const auto kv_plane = ir::ShapeOf({pixels, dim, kv, images});
-  const auto v = f.builder.Transpose(
-      f.builder.View(src, kv_plane, strides, pixels * (channels + kv_channels) * 4));
+  const auto v = f.builder.Transpose(slice_view(channels + kv_channels, kv_channels, kv_plane));
   const auto rope_axes = AttentionRopeAxes(f.instance);
   const auto rope_count = AttentionRopeAxisCount(rope_axes);
   ir::TensorId q{};
@@ -289,9 +327,8 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
     const auto total_tokens = pixels * images;
     // kRope expects [D, H, T, 1] with pos [T]; permute directly from
     // [pixels, dim, heads, images] -> [dim, heads, pixels, images] in one copy.
-    auto qr = b.Cont(b.Permute(b.View(src, q_plane, strides, 0), {2, 0, 1, 3}));
-    auto kr =
-        b.Cont(b.Permute(b.View(src, kv_plane, strides, pixels * channels * 4), {2, 0, 1, 3}));
+    auto qr = b.Cont(b.Permute(slice_view(0, channels, q_plane), {2, 0, 1, 3}));
+    auto kr = b.Cont(b.Permute(slice_view(channels, kv_channels, kv_plane), {2, 0, 1, 3}));
     if (images > 1) {
       qr = b.Reshape(qr, ir::ShapeOf({dim, heads, total_tokens, 1}));
       kr = b.Reshape(kr, ir::ShapeOf({dim, kv, total_tokens, 1}));
@@ -363,9 +400,8 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
       k = b.Cont(b.Permute(kr, {0, 2, 1, 3}));
     }
   } else {
-    q = f.builder.Cont(f.builder.Transpose(f.builder.View(src, q_plane, strides, 0)));
-    k = f.builder.Cont(
-        f.builder.Transpose(f.builder.View(src, kv_plane, strides, pixels * channels * 4)));
+    q = f.builder.Cont(f.builder.Transpose(slice_view(0, channels, q_plane)));
+    k = f.builder.Cont(f.builder.Transpose(slice_view(channels, kv_channels, kv_plane)));
   }
   const ir::AttnParams params{.scale = AttentionScale(f.instance, dim)};
   // Keep original F32 inputs and masks in the shared math contract. A selected

@@ -129,23 +129,25 @@ __global__ void TransposeStripeToPitchedKernel(const float* __restrict__ src,
 constexpr int kTh = 4;                               // tile rows
 constexpr int kTw = 32;                              // tile columns
 constexpr int kBm = kTh * kTw;                       // 128 pixels
-constexpr int kBn = 144;                             // output channels
+constexpr int kBn = 128;                             // output channels
 constexpr int kCk = 16;                              // input channels per stage
 constexpr int kPh = kTh + 2;                         // patch rows
 constexpr int kPw = kTw + 4;                         // patch columns (from x0 - 2)
 constexpr int kPatchPixels = kPh * kPw;              // 216
 constexpr int kPatchBytes = kPatchPixels * kCk * 2;  // 6,912
-constexpr int kWeightRows = kBn * 9;                 // (co, tap)
-constexpr int kWeightBytes = kWeightRows * kCk * 2;  // 41,472
+constexpr int kWeightRows = kBn * 9;                 // (co, tap) = 1,152
+constexpr int kWeightBytes = kWeightRows * kCk * 2;  // 36,864
 constexpr int kStageBytes = kPatchBytes + kWeightBytes;
-constexpr int kConv3x3Smem = 2 * kStageBytes;  // 96,768
+constexpr int kConv3x3Smem = 2 * kStageBytes;  // 87,552
 constexpr int kThreads = 256;
-constexpr int kWarpN = 72;                     // channels per warp: 9 n8 tiles
+constexpr int kWarpN = 64;                     // channels per warp: 8 n8 tiles
 constexpr int kPairs = kPw / 2;                // 18 pixel pairs per patch row
 constexpr int kPatchItems = 2 * kPh * kPairs;  // (8-channel group, row, pair): 216
+constexpr int kWeightLoadsPerThread = (kWeightRows * 2) / kThreads;  // exact 9
 
 static_assert(kConv3x3Smem <= 101376, "two stages must fit the block's shared memory");
 static_assert(kPatchItems <= kThreads, "one patch item per thread");
+static_assert((kWeightRows * 2) % kThreads == 0, "weight loads divide evenly across threads");
 static_assert(kBn * kBm * sizeof(float) <= kConv3x3Smem,
               "the F32 output tile is staged in the stages' memory");
 
@@ -183,17 +185,6 @@ __device__ __forceinline__ void LdMatrixX4(std::uint32_t address, std::uint32_t&
                : "r"(address));
 #else
   r0 = r1 = r2 = r3 = 0;
-  (void)address;
-#endif
-}
-__device__ __forceinline__ void LdMatrixX2(std::uint32_t address, std::uint32_t& r0,
-                                           std::uint32_t& r1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-               : "=r"(r0), "=r"(r1)
-               : "r"(address));
-#else
-  r0 = r1 = 0;
   (void)address;
 #endif
 }
@@ -287,8 +278,13 @@ __global__ void __launch_bounds__(kThreads, 1)
     std::uint32_t v[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+      const nv_bfloat162 bf = __floats2bfloat162_rn(p.v[j].x, p.v[j].y);
+      v[j] = *reinterpret_cast<const std::uint32_t*>(&bf);
+#else
       v[j] = static_cast<std::uint32_t>(F2B(p.v[j].x)) |
              (static_cast<std::uint32_t>(F2B(p.v[j].y)) << 16U);
+#endif
     }
     uint4 lo;
     uint4 hi;
@@ -308,29 +304,37 @@ __global__ void __launch_bounds__(kThreads, 1)
     asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"r"(b), "r"(hi.x), "r"(hi.y),
                  "r"(hi.z), "r"(hi.w));
   };
+
+  // Precompute the 9 loop-invariant weight load descriptors per thread outside the chunks loop.
+  std::int64_t w_base[kWeightLoadsPerThread];
+  std::uint32_t w_dst[kWeightLoadsPerThread];
+  bool w_valid[kWeightLoadsPerThread];
+#pragma unroll
+  for (int k = 0; k < kWeightLoadsPerThread; ++k) {
+    const int i = tid + (k * kThreads);
+    const int row = i >> 1;
+    const int half = i & 1;
+    const int co = row / 9;
+    const int tap = row % 9;
+    w_valid[k] = (co0 + co) < co_count;
+    w_base[k] =
+        w_valid[k] ? ((static_cast<std::int64_t>(co0 + co) * 9 + tap) * ci_count) + (half * 8) : 0;
+    w_dst[k] = static_cast<std::uint32_t>(row * 32 + ((half ^ ((co >> 2) & 1)) * 16));
+  }
   auto load_weights = [&](int c0, int stage) {
     const std::uint32_t weights = base + (stage * kStageBytes) + kPatchBytes;
-    for (int i = tid; i < kWeightRows * 2; i += kThreads) {
-      const int row = i / 2;
-      const int half = i % 2;
-      const int co = row / 9;
-      const int tap = row % 9;
-      const bool valid = co0 + co < co_count;
-      const std::int64_t at =
-          valid ? ((static_cast<std::int64_t>(co0 + co) * 9 + tap) * ci_count) + c0 + (half * 8)
-                : 0;
-      const std::uint32_t dst =
-          weights + static_cast<std::uint32_t>(row * 32 + ((half ^ ((co >> 2) & 1)) * 16));
-      CpAsync16(dst, w + at, valid);
+#pragma unroll
+    for (int k = 0; k < kWeightLoadsPerThread; ++k) {
+      CpAsync16(weights + w_dst[k], w + w_base[k] + c0, w_valid[k]);
     }
     CpAsyncCommit();
   };
 
-  float acc[2][9][4];
+  float acc[2][8][4];
 #pragma unroll
   for (int m = 0; m < 2; ++m) {
 #pragma unroll
-    for (int n = 0; n < 9; ++n) {
+    for (int n = 0; n < 8; ++n) {
       acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
     }
   }
@@ -379,18 +383,6 @@ __global__ void __launch_bounds__(kThreads, 1)
           Mma(acc[m][(np * 2) + 1], a[m], b2, b3);
         }
       }
-      {
-        const int co = (wn * kWarpN) + 64 + lm_row;
-        const int row = (co * 9) + tap;
-        const int half = lm_mat & 1;
-        std::uint32_t b0, b1;
-        LdMatrixX2(weights + static_cast<std::uint32_t>(row * 32 + ((half ^ ((co >> 2) & 1)) * 16)),
-                   b0, b1);
-#pragma unroll
-        for (int m = 0; m < 2; ++m) {
-          Mma(acc[m][8], a[m], b0, b1);
-        }
-      }
     }
     if (chunk + 1 < chunks) {
       store_patch(stage ^ 1, next);
@@ -401,13 +393,13 @@ __global__ void __launch_bounds__(kThreads, 1)
 
   auto* tile_out = reinterpret_cast<float*>(smem);
 #pragma unroll
-  for (int m = 0; m < 2; ++m) {
+  for (int n = 0; n < 8; ++n) {
+    const int co = (wn * kWarpN) + (n * 8) + (tig * 2);
+    const float b0 = (co0 + co < co_count) ? ReadBias(bias, bias_bf16, co0 + co) : 0.0f;
+    const float b1 = (co0 + co + 1 < co_count) ? ReadBias(bias, bias_bf16, co0 + co + 1) : 0.0f;
 #pragma unroll
-    for (int n = 0; n < 9; ++n) {
-      const int co = (wn * kWarpN) + (n * 8) + (tig * 2);
+    for (int m = 0; m < 2; ++m) {
       const int px = (wm * kTw) + (m * 16) + group_id;
-      const float b0 = (co0 + co < co_count) ? ReadBias(bias, bias_bf16, co0 + co) : 0.0f;
-      const float b1 = (co0 + co + 1 < co_count) ? ReadBias(bias, bias_bf16, co0 + co + 1) : 0.0f;
       tile_out[(co * kBm) + px] = acc[m][n][0] + b0;
       tile_out[((co + 1) * kBm) + px] = acc[m][n][1] + b1;
       tile_out[(co * kBm) + px + 8] = acc[m][n][2] + b0;

@@ -2269,12 +2269,15 @@ std::expected<void, KernelFailure> RunGluClampBf16(LaunchContext& launch, ggml_t
                                                    ggml_tensor* up_clamp, ggml_tensor* glu,
                                                    ggml_tensor* out_clamp, ggml_tensor* bf16);
 
-bool RopeNdPairs(std::span<const ggml_tensor* const> ropes, const ggml_tensor* cont = nullptr);
+bool RopeNdPairs(std::span<const ggml_tensor* const> ropes, const ggml_tensor* cont = nullptr,
+                 const ggml_tensor* lead = nullptr);
 std::expected<void, KernelFailure> CheckRopeNd(std::span<const ggml_tensor* const> ropes,
-                                               const ggml_tensor* cont = nullptr);
+                                               const ggml_tensor* cont = nullptr,
+                                               const ggml_tensor* lead = nullptr);
 std::expected<void, KernelFailure> RunRopeNd(LaunchContext& launch,
                                              std::span<ggml_tensor* const> ropes,
-                                             ggml_tensor* cont = nullptr);
+                                             ggml_tensor* cont = nullptr,
+                                             ggml_tensor* lead = nullptr);
 bool Rope2dPairs(const ggml_tensor* r1, const ggml_tensor* r2, const ggml_tensor* cont = nullptr);
 std::expected<void, KernelFailure> CheckRope2d(const ggml_tensor* r1, const ggml_tensor* r2,
                                                const ggml_tensor* cont = nullptr);

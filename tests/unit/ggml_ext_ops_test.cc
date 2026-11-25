@@ -4780,6 +4780,60 @@ TEST_F(GgmlExtOpsTest, Rope2dMatchesFp64) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, RopeNdTransposeInMatchesFp64) {
+  for (const bool transpose : {false, true}) {
+    constexpr std::int64_t kD = 128, kH = 4, kN = 37;
+    // Source stored as [N, D, H] (N contiguous), permuted to [D, H, N] via leading Cont.
+    const std::vector<float> src_ndh = Normal(577, static_cast<std::size_t>(kN * kD * kH));
+    std::array<std::vector<std::int32_t>, 4> pos;
+    for (std::size_t a = 0; a < 4; ++a) {
+      pos[a].resize(kN);
+      for (std::size_t i = 0; i < kN; ++i) {
+        pos[a][i] = static_cast<std::int32_t>((i + a * 3) % (7 + a * 2));
+      }
+    }
+    ggml_tensor* tsrc = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kN, kD, kH), src_ndh);
+    ggml_tensor* lperm = ggml_permute(c(), tsrc, 2, 0, 1, 3);  // [D, H, N, 1]
+    ggml_tensor* lead = Place(ggml_cont(c(), lperm));
+    std::array<ggml_tensor*, 4> tp{};
+    std::array<ggml_tensor*, 4> r{};
+    const float base = 2000.0f;
+    for (std::size_t a = 0; a < 4; ++a) {
+      tp[a] = Place<std::int32_t>(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kN), pos[a]);
+      ggml_tensor* in = (a == 0) ? lead : r[a - 1];
+      r[a] = Place(ggml_rope_ext(c(), in, tp[a], nullptr, kD / 4, GGML_ROPE_TYPE_NORMAL, 0, base,
+                                 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+      r[a]->op_params[15] = static_cast<std::int32_t>(a * static_cast<std::size_t>(kD / 4));
+    }
+    ggml_tensor* cont =
+        transpose ? Place(ggml_cont(c(), ggml_permute(c(), r[3], 0, 2, 1, 3))) : nullptr;
+    Launched(kg::RunRopeNd(launch(), r, cont, lead), "rope nd transpose in");
+    const std::vector<float> got = Download(transpose ? cont : r[3]);
+    std::vector<double> want(got.size(), 0.0);
+    for (std::int64_t t = 0; t < kN; ++t) {
+      for (std::int64_t h = 0; h < kH; ++h) {
+        const std::int64_t out_base = transpose ? ((h * kN + t) * kD) : ((t * kH + h) * kD);
+        for (std::size_t axis = 0; axis < 4; ++axis) {
+          const double p = static_cast<double>(pos[axis][static_cast<std::size_t>(t)]);
+          for (int i = 0; i < kD / 8; ++i) {
+            const double theta =
+                p * std::pow(static_cast<double>(base), -2.0 * i / static_cast<double>(kD / 4));
+            const double cs = std::cos(theta);
+            const double sn = std::sin(theta);
+            const int i0 = static_cast<int>(axis) * static_cast<int>(kD / 4) + 2 * i;
+            const int i1 = i0 + 1;
+            const double x0 = src_ndh[static_cast<std::size_t>((h * kD + i0) * kN + t)];
+            const double x1 = src_ndh[static_cast<std::size_t>((h * kD + i1) * kN + t)];
+            want[static_cast<std::size_t>(out_base + i0)] = x0 * cs - x1 * sn;
+            want[static_cast<std::size_t>(out_base + i1)] = x0 * sn + x1 * cs;
+          }
+        }
+      }
+    }
+    ExpectNmse(got, want, 1e-10, "rope nd transpose in");
+  }
+}
+
 // A causal prompt chunk of 1,024 rows or more over 256-padded cells takes the
 // mask pre-pass, which reads whole query tiles; the framework pads masks to 32
 // rows (components/step.h kMaskRowAlign). Where the 64-row tiles' tail would

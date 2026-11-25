@@ -5275,6 +5275,119 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         continue;
       }
     }
+    // 5c0. Leading 2D transpose Cont -> 2..4-axis RoPE [-> Permute+Cont | F16 Cpy] -> llmp.rope_2d.
+    if (impl.name == kContName && want.size() == 1 && want[0]->op == GGML_OP_CONT &&
+        want[0]->type == GGML_TYPE_F32 && want[0]->src[0] != nullptr) {
+      ggml_tensor* lead = want[0];
+      const ggml_tensor* lsrc = lead->src[0];
+      const ggml_tensor* lead_st = storage(lead);
+      const ggml_tensor* lsrc_st = storage(lsrc);
+      std::optional<std::size_t> r0_idx;
+      for (std::size_t k = i + 1, lim = std::min(plan_.steps.size(), i + 33); k < lim; ++k) {
+        if (!same_context(i, k)) break;
+        if (consumed[k] || wanted[k].empty()) continue;
+        const auto kn = registry_.at(plan_.steps[k].implementation).name;
+        if ((kn == kRopeName || kn == kRopeExtName) && wanted[k].size() == 1 &&
+            wanted[k][0]->src[0] == lead && dead_tensor(lead, wanted[k][0])) {
+          r0_idx = k;
+          break;
+        }
+      }
+      if (r0_idx) {
+        std::vector<std::size_t> chain_idx{*r0_idx};
+        std::vector<const ggml_tensor*> chain_nodes{wanted[*r0_idx][0]};
+        std::size_t cur = *r0_idx;
+        while (chain_idx.size() < 4) {
+          const auto nxt = next_real(cur);
+          if (!nxt) break;
+          const auto nxt_name = registry_.at(plan_.steps[*nxt].implementation).name;
+          if ((nxt_name != kRopeName && nxt_name != kRopeExtName) || wanted[*nxt].size() != 1 ||
+              !dead_tensor(chain_nodes.back(), wanted[*nxt][0]) ||
+              wanted[*nxt][0]->src[0] != chain_nodes.back())
+            break;
+          chain_idx.push_back(*nxt);
+          chain_nodes.push_back(wanted[*nxt][0]);
+          cur = *nxt;
+        }
+        if (chain_idx.size() >= 2 && RopeNdPairs(chain_nodes, nullptr, lead)) {
+          const std::size_t last_idx = chain_idx.back();
+          const ggml_tensor* last_r = chain_nodes.back();
+          std::optional<std::size_t> matched_c;
+          for (std::size_t k = last_idx + 1, lim = std::min(plan_.steps.size(), last_idx + 33);
+               k < lim; ++k) {
+            if (!same_context(i, k)) break;
+            if (consumed[k] || wanted[k].empty()) continue;
+            if ((registry_.at(plan_.steps[k].implementation).name == kContName ||
+                 wanted[k][0]->op == GGML_OP_CPY) &&
+                wanted[k].size() == 1 && dead_tensor(last_r, wanted[k][0]) &&
+                RopeNdPairs(chain_nodes, wanted[k][0], lead)) {
+              matched_c = k;
+              break;
+            }
+          }
+          const ggml_tensor* out_t = matched_c ? wanted[*matched_c][0] : last_r;
+          const ggml_tensor* out_st = storage(out_t);
+          const std::size_t max_idx = matched_c ? *matched_c : last_idx;
+          auto in_chain = [&](std::size_t idx) {
+            return idx == i || std::ranges::contains(chain_idx, idx) ||
+                   (matched_c && idx == *matched_c);
+          };
+          bool safe = out_st != lsrc_st && !overlaps(out_t, lsrc, false);
+          for (const ggml_tensor* rn : chain_nodes) {
+            if (!safe) break;
+            if (out_st == storage(rn->src[1]) || overlaps(out_t, rn->src[1], false)) {
+              safe = false;
+            }
+          }
+          for (std::size_t m = i + 1; m < max_idx && safe; ++m) {
+            if (consumed[m] || in_chain(m)) continue;
+            for (const ggml_tensor* wt : wanted[m]) {
+              const ggml_tensor* wst = storage(wt);
+              if (wst == lead_st || wst == lsrc_st || wst == out_st || overlaps(wt, lsrc, false) ||
+                  overlaps(wt, out_t, false)) {
+                safe = false;
+                break;
+              }
+              for (const ggml_tensor* rn : chain_nodes) {
+                if (wst == storage(rn) || wst == storage(rn->src[1]) ||
+                    overlaps(wt, rn->src[1], false)) {
+                  safe = false;
+                  break;
+                }
+              }
+              for (int s_i = 0; s_i < GGML_MAX_SRC && safe; ++s_i) {
+                if (wt->src[s_i] == nullptr) continue;
+                const ggml_tensor* sst = storage(wt->src[s_i]);
+                if (sst == lead_st || sst == out_st || overlaps(wt->src[s_i], out_t, false)) {
+                  safe = false;
+                  break;
+                }
+                for (const ggml_tensor* rn : chain_nodes) {
+                  if (sst == storage(rn)) {
+                    safe = false;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (safe) {
+            std::vector<std::size_t> origins;
+            origins.reserve(1U + chain_idx.size() + (matched_c ? 1U : 0U));
+            origins.push_back(i);
+            for (const std::size_t idx : chain_idx) origins.push_back(idx);
+            if (matched_c) origins.push_back(*matched_c);
+            std::vector<ggml_tensor*> emit_nodes;
+            emit_nodes.reserve(origins.size());
+            emit_nodes.push_back(lead);
+            for (const std::size_t idx : chain_idx) emit_nodes.push_back(wanted[idx][0]);
+            if (matched_c) emit_nodes.push_back(wanted[*matched_c][0]);
+            if (auto e = emit(kRope2dName, emit_nodes, origins); !e) return e;
+            continue;
+          }
+        }
+      }
+    }
     // 5c. Back-to-back multi-axis (2..4) RoPE [-> Permute({0,2,1,3}) + Cont] -> llmp.rope_2d.
     if ((impl.name == kRopeName || impl.name == kRopeExtName) && want.size() == 1) {
       std::vector<std::size_t> chain_idx{i};
@@ -8839,15 +8952,19 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         }
       }
     } else if (step.implementation == kRope2dName) {
-      if (step.nodes.size() < 2 || step.nodes.size() > 5)
-        return Refused("a multi-axis rope step without its 2 to 5 nodes");
+      if (step.nodes.size() < 2 || step.nodes.size() > 6)
+        return Refused("a multi-axis rope step without its 2 to 6 nodes");
       if (!measuring) {
+        const bool has_lead = step.nodes.front()->op == GGML_OP_CONT;
+        const std::size_t first_rope = has_lead ? 1U : 0U;
         const bool has_tail =
-            step.nodes.back()->op == GGML_OP_CONT || step.nodes.back()->op == GGML_OP_CPY;
-        const std::size_t n_ropes = step.nodes.size() - (has_tail ? 1U : 0U);
+            step.nodes.size() > first_rope + 1U &&
+            (step.nodes.back()->op == GGML_OP_CONT || step.nodes.back()->op == GGML_OP_CPY);
+        const std::size_t n_ropes = step.nodes.size() - first_rope - (has_tail ? 1U : 0U);
         std::vector<const ggml_tensor*> ropes(n_ropes);
-        for (std::size_t r = 0; r < n_ropes; ++r) ropes[r] = step.nodes[r];
-        valid = CheckRopeNd(ropes, has_tail ? step.nodes.back() : nullptr);
+        for (std::size_t r = 0; r < n_ropes; ++r) ropes[r] = step.nodes[first_rope + r];
+        valid = CheckRopeNd(ropes, has_tail ? step.nodes.back() : nullptr,
+                            has_lead ? step.nodes.front() : nullptr);
       }
     } else if (step.implementation == kAddRmsNormMulName) {
       if (step.nodes.size() != 3) return Refused("an add/norm fusion without its three nodes");

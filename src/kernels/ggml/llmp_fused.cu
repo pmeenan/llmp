@@ -5806,6 +5806,9 @@ __global__ void __launch_bounds__(256)
     RopeNdKernel(const float* __restrict__ src, RopeNdArgs args, void* __restrict__ dst_raw, int d,
                  int heads, int n_tokens, float base) {
   const int half = d >> 1;
+  const bool vec2_src = !kNeox && ((reinterpret_cast<std::uintptr_t>(src) & 7U) == 0);
+  const bool vec2_dst =
+      !kNeox && ((reinterpret_cast<std::uintptr_t>(dst_raw) & (kOutF16 ? 3U : 7U)) == 0);
   auto store = [&](std::int64_t idx, float v) {
     if constexpr (kOutF16) {
       static_cast<__half*>(dst_raw)[idx] = __float2half_rn(v);
@@ -5860,10 +5863,40 @@ __global__ void __launch_bounds__(256)
         const std::int64_t in_base = t_in_base + static_cast<std::int64_t>(h) * d;
         const std::int64_t out_base =
             kTranspose ? ((static_cast<std::int64_t>(h) * n_tokens + t) * d) : in_base;
-        const float x0 = src[in_base + i0];
-        const float x1 = src[in_base + i1];
-        store(out_base + i0, x0 * c - x1 * s);
-        store(out_base + i1, x0 * s + x1 * c);
+        float x0;
+        float x1;
+        if constexpr (!kNeox) {
+          if (vec2_src) {
+            const float2 xv = reinterpret_cast<const float2*>(src + in_base)[pair];
+            x0 = xv.x;
+            x1 = xv.y;
+          } else {
+            x0 = src[in_base + i0];
+            x1 = src[in_base + i1];
+          }
+        } else {
+          x0 = src[in_base + i0];
+          x1 = src[in_base + i1];
+        }
+        const float y0 = x0 * c - x1 * s;
+        const float y1 = x0 * s + x1 * c;
+        if constexpr (!kNeox) {
+          if (vec2_dst) {
+            if constexpr (kOutF16) {
+              reinterpret_cast<__half2*>(static_cast<__half*>(dst_raw) + out_base)[pair] =
+                  __floats2half2_rn(y0, y1);
+            } else {
+              reinterpret_cast<float2*>(static_cast<float*>(dst_raw) + out_base)[pair] =
+                  make_float2(y0, y1);
+            }
+          } else {
+            store(out_base + i0, y0);
+            store(out_base + i1, y1);
+          }
+        } else {
+          store(out_base + i0, y0);
+          store(out_base + i1, y1);
+        }
       }
     }
     return;
@@ -5902,6 +5935,114 @@ __global__ void __launch_bounds__(256)
     const float x1 = src[in_base + i1];
     store(out_base + i0, x0 * c - x1 * s);
     store(out_base + i1, x0 * s + x1 * c);
+  }
+}
+
+// Fused [N, D, H] -> [D, H, N] (or [D, N, H]) normal-mode multi-axis RoPE [-> F16].
+// Tiles 32 tokens x 32 channels (16 pairs) in shared memory, precomputing cos/sin once per tile
+// across all heads and performing coalesced global loads along N and coalesced float2/half2 stores
+// along D.
+template <bool kTransposeOut, bool kOutF16>
+__global__ void __launch_bounds__(256)
+    RopeNdTransposeInKernel(const float* __restrict__ src, std::int64_t in_stride_d,
+                            std::int64_t in_stride_h, RopeNdArgs args, void* __restrict__ dst_raw,
+                            int d, int heads, int n_tokens, float base) {
+  __shared__ float s_tile[32][33];
+  __shared__ float s_cos[32][16];
+  __shared__ float s_sin[32][16];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t0 = static_cast<int>(blockIdx.x) * 32;
+  const int c0 = static_cast<int>(blockIdx.y) * 32;
+  const int half = d >> 1;
+  const bool vec2_dst = (reinterpret_cast<std::uintptr_t>(dst_raw) & (kOutF16 ? 3U : 7U)) == 0;
+
+  // Precompute 32x16 cos/sin entries once per CTA across all heads.
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int idx = tid + it * 256;
+    const int lt = idx >> 4;
+    const int lp = idx & 15;
+    const int t_g = t0 + lt;
+    const int p_g = (c0 >> 1) + lp;
+    if (t_g < n_tokens && p_g < half) {
+      int axis = 0;
+      int prev_end = 0;
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+        if (a + 1 < args.n_axes && p_g >= args.pair_ends[a]) {
+          axis = a + 1;
+          prev_end = args.pair_ends[a];
+        }
+      }
+      const int i = p_g - prev_end;
+      const float inv_freq =
+          powf(base, static_cast<float>(i) * args.inv_dims[axis]) * args.scales[axis];
+      const float theta = static_cast<float>(args.pos[axis][t_g]) * inv_freq;
+      float s = 0.0f;
+      float c = 0.0f;
+      __sincosf(theta, &s, &c);
+      s_sin[lt][lp] = s;
+      s_cos[lt][lp] = c;
+    }
+  }
+  __syncthreads();
+
+  const int tx = tid & 31;
+  const int ty = tid >> 5;
+  const int lp = tid & 15;
+  const int ty16 = tid >> 4;
+  const int c_pair_g = c0 + (lp << 1);
+  const std::int64_t t_load = static_cast<std::int64_t>(t0) + tx;
+
+  for (int h = 0; h < heads; ++h) {
+    const float* h_src = src + static_cast<std::int64_t>(h) * in_stride_h;
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+      const int lc = ty + j;
+      const int c_g = c0 + lc;
+      if (c_g < d && t_load < n_tokens) {
+        s_tile[lc][tx] = h_src[static_cast<std::int64_t>(c_g) * in_stride_d + t_load];
+      }
+    }
+    __syncthreads();
+    if (c_pair_g + 1 < d) {
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int lt = ty16 + (it << 4);
+        const int t_g = t0 + lt;
+        if (t_g < n_tokens) {
+          const float x0 = s_tile[lp << 1][lt];
+          const float x1 = s_tile[(lp << 1) + 1][lt];
+          const float cs = s_cos[lt][lp];
+          const float sn = s_sin[lt][lp];
+          const float y0 = x0 * cs - x1 * sn;
+          const float y1 = x0 * sn + x1 * cs;
+          const std::int64_t out_base = kTransposeOut
+                                            ? ((static_cast<std::int64_t>(h) * n_tokens + t_g) * d)
+                                            : ((static_cast<std::int64_t>(t_g) * heads + h) * d);
+          if constexpr (kOutF16) {
+            if (vec2_dst) {
+              reinterpret_cast<__half2*>(static_cast<__half*>(dst_raw) + out_base)[c_pair_g >> 1] =
+                  __floats2half2_rn(y0, y1);
+            } else {
+              auto* dp = static_cast<__half*>(dst_raw) + out_base + c_pair_g;
+              dp[0] = __float2half_rn(y0);
+              dp[1] = __float2half_rn(y1);
+            }
+          } else {
+            if (vec2_dst) {
+              reinterpret_cast<float2*>(static_cast<float*>(dst_raw) + out_base)[c_pair_g >> 1] =
+                  make_float2(y0, y1);
+            } else {
+              auto* dp = static_cast<float*>(dst_raw) + out_base + c_pair_g;
+              dp[0] = y0;
+              dp[1] = y1;
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -6101,13 +6242,14 @@ std::expected<void, KernelFailure> RunGluClampBf16(LaunchContext& launch, ggml_t
 }
 
 std::expected<void, KernelFailure> RunRopeNd(LaunchContext& launch,
-                                             std::span<ggml_tensor* const> ropes,
-                                             ggml_tensor* cont) {
+                                             std::span<ggml_tensor* const> ropes, ggml_tensor* cont,
+                                             ggml_tensor* lead) {
   std::array<const ggml_tensor*, 4> crope{};
   const std::size_t n_axes = ropes.size();
-  if (n_axes < 2 || n_axes > 4) return CheckRopeNd({}, cont);
+  if (n_axes < 2 || n_axes > 4) return CheckRopeNd({}, cont, lead);
   for (std::size_t a = 0; a < n_axes; ++a) crope[a] = ropes[a];
-  if (auto checked = CheckRopeNd(std::span<const ggml_tensor* const>(crope.data(), n_axes), cont);
+  if (auto checked =
+          CheckRopeNd(std::span<const ggml_tensor* const>(crope.data(), n_axes), cont, lead);
       !checked)
     return checked;
   const ggml_tensor* x = ropes[0]->src[0];
@@ -6131,6 +6273,28 @@ std::expected<void, KernelFailure> RunRopeNd(LaunchContext& launch,
     args.pair_ends[a] = pair_acc;
     args.inv_dims[a] = -2.0f / static_cast<float>(args.dims[a]);
     std::memcpy(&args.scales[a], ropes[a]->op_params + 6, sizeof(float));
+  }
+  if (lead != nullptr) {
+    const ggml_tensor* lsrc = lead->src[0];
+    const auto* lp = static_cast<const float*>(lsrc->data);
+    const std::int64_t in_stride_d = static_cast<std::int64_t>(lsrc->nb[0] / sizeof(float));
+    const std::int64_t in_stride_h = static_cast<std::int64_t>(lsrc->nb[1] / sizeof(float));
+    const dim3 grid(static_cast<unsigned>((n_tokens + 31) / 32),
+                    static_cast<unsigned>((d + 31) / 32));
+    return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+      void* dp = out->data;
+      if (out_f16) {
+        RopeNdTransposeInKernel<false, true><<<grid, 256, 0, ctx.stream()>>>(
+            lp, in_stride_d, in_stride_h, args, dp, d, heads, n_tokens, base);
+      } else if (transpose) {
+        RopeNdTransposeInKernel<true, false><<<grid, 256, 0, ctx.stream()>>>(
+            lp, in_stride_d, in_stride_h, args, dp, d, heads, n_tokens, base);
+      } else {
+        RopeNdTransposeInKernel<false, false><<<grid, 256, 0, ctx.stream()>>>(
+            lp, in_stride_d, in_stride_h, args, dp, d, heads, n_tokens, base);
+      }
+      CUDA_CHECK(cudaGetLastError());
+    });
   }
   const std::int64_t half = d >> 1;
   const std::int64_t grid_items = half <= 256 ? (half * n_tokens) : (half * heads * n_tokens);
@@ -6169,7 +6333,7 @@ std::expected<void, KernelFailure> RunRopeNd(LaunchContext& launch,
 std::expected<void, KernelFailure> RunRope2d(LaunchContext& launch, ggml_tensor* r1,
                                              ggml_tensor* r2, ggml_tensor* cont) {
   std::array<ggml_tensor*, 2> ropes{r1, r2};
-  return RunRopeNd(launch, ropes, cont);
+  return RunRopeNd(launch, ropes, cont, nullptr);
 }
 
 std::expected<void, KernelFailure> RunAddBf16(LaunchContext& launch, ggml_tensor* add,

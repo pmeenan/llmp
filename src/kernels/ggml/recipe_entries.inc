@@ -453,21 +453,31 @@ LLMP_GGML_RECIPE(kGluClampBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  }))
 
 LLMP_GGML_RECIPE(kRope2dName, llmp::ir::Primitive(llmp::ir::Op::kRope),
-                 "RopeNdKernel: fused 2-to-4-axis contiguous RoPE [-> Permute+Cont | F16 Cpy]; "
-                 "paired by lowering",
+                 "RopeNdKernel: fused [Transpose2d ->] 2-to-4-axis contiguous RoPE "
+                 "[-> Permute+Cont | F16 Cpy]; paired by lowering",
                  0, ([](ConstNodes n) {
-                   if (n.size() < 2 || n.size() > 5) return CheckRopeNd({}, nullptr);
-                   const bool has_tail = n.back() != nullptr && (n.back()->op == GGML_OP_CONT ||
-                                                                 n.back()->op == GGML_OP_CPY);
-                   const std::size_t n_ropes = n.size() - (has_tail ? 1U : 0U);
-                   return CheckRopeNd(n.first(n_ropes), has_tail ? n.back() : nullptr);
+                   if (n.size() < 2 || n.size() > 6) return CheckRopeNd({}, nullptr, nullptr);
+                   const bool has_lead = n.front() != nullptr && n.front()->op == GGML_OP_CONT;
+                   const std::size_t first_rope = has_lead ? 1U : 0U;
+                   const bool has_tail = n.size() > first_rope + 1U && n.back() != nullptr &&
+                                         (n.back()->op == GGML_OP_CONT ||
+                                          n.back()->op == GGML_OP_CPY);
+                   const std::size_t n_ropes = n.size() - first_rope - (has_tail ? 1U : 0U);
+                   return CheckRopeNd(n.subspan(first_rope, n_ropes),
+                                      has_tail ? n.back() : nullptr,
+                                      has_lead ? n.front() : nullptr);
                  }),
                  ([](LaunchContext& launch, Nodes n) {
-                   const bool has_tail =
-                       !n.empty() && n.back() != nullptr &&
-                       (n.back()->op == GGML_OP_CONT || n.back()->op == GGML_OP_CPY);
-                   const std::size_t n_ropes = n.size() - (has_tail ? 1U : 0U);
-                   return RunRopeNd(launch, n.first(n_ropes), has_tail ? n.back() : nullptr);
+                   const bool has_lead =
+                       !n.empty() && n.front() != nullptr && n.front()->op == GGML_OP_CONT;
+                   const std::size_t first_rope = has_lead ? 1U : 0U;
+                   const bool has_tail = n.size() > first_rope + 1U && n.back() != nullptr &&
+                                         (n.back()->op == GGML_OP_CONT ||
+                                          n.back()->op == GGML_OP_CPY);
+                   const std::size_t n_ropes = n.size() - first_rope - (has_tail ? 1U : 0U);
+                   return RunRopeNd(launch, n.subspan(first_rope, n_ropes),
+                                    has_tail ? n.back() : nullptr,
+                                    has_lead ? n.front() : nullptr);
                  }))
 
 LLMP_GGML_RECIPE(kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),

@@ -97,6 +97,12 @@ class Builder {
   TensorDesc tensor(TensorId id) const {
     return id.v < graph_.tensor_count() ? graph_.tensor(id) : TensorDesc{};
   }
+  std::optional<Node> producer_node(TensorId id) const {
+    if (!id.valid() || id.v >= graph_.tensor_count()) return std::nullopt;
+    const NodeId nid = graph_.producer(id);
+    if (!nid.valid() || nid.v >= graph_.nodes_.size()) return std::nullopt;
+    return graph_.node(nid);
+  }
   std::size_t node_count() const { return graph_.nodes_.size(); }
   std::size_t tensor_count() const { return graph_.tensors_.size(); }
 

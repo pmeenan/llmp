@@ -3504,7 +3504,8 @@ std::expected<void, KernelFailure> CheckGluClampBf16(const ggml_tensor* gate_cla
   return {};
 }
 
-bool RopeNdPairs(std::span<const ggml_tensor* const> ropes, const ggml_tensor* cont) {
+bool RopeNdPairs(std::span<const ggml_tensor* const> ropes, const ggml_tensor* cont,
+                 const ggml_tensor* lead) {
   if (ropes.size() < 2 || ropes.size() > 4) return false;
   const ggml_tensor* r0 = ropes[0];
   if (r0 == nullptr || r0->op != GGML_OP_ROPE || r0->src[2] != nullptr) return false;
@@ -3514,6 +3515,19 @@ bool RopeNdPairs(std::span<const ggml_tensor* const> ropes, const ggml_tensor* c
     return false;
   const std::int32_t mode = r0->op_params[2];
   if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) return false;
+  if (lead != nullptr) {
+    if (lead != x || lead->op != GGML_OP_CONT || lead->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(lead) || lead->src[0] == nullptr || mode != GGML_ROPE_TYPE_NORMAL)
+      return false;
+    const ggml_tensor* lsrc = lead->src[0];
+    if (lsrc->type != GGML_TYPE_F32 || lsrc->ne[0] != x->ne[0] || lsrc->ne[1] != x->ne[1] ||
+        lsrc->ne[2] != x->ne[2] || lsrc->ne[3] != 1 || lsrc->nb[2] != sizeof(float) ||
+        (lsrc->nb[0] % sizeof(float)) != 0 || (lsrc->nb[1] % sizeof(float)) != 0 ||
+        lsrc->nb[0] < static_cast<std::size_t>(lsrc->ne[2]) * sizeof(float) ||
+        lsrc->nb[1] < static_cast<std::size_t>(lsrc->ne[0]) * lsrc->nb[0] ||
+        ((lsrc->ne[2] + 31) / 32) > 65535 || ((lsrc->ne[0] + 31) / 32) > 65535)
+      return false;
+  }
   const float base = detail::ParamF32(r0, 5);
   if (base <= 0.0f) return false;
   std::int64_t expected_offset = 0;
@@ -3572,13 +3586,16 @@ bool RopeNdPairs(std::span<const ggml_tensor* const> ropes, const ggml_tensor* c
 
 bool Rope2dPairs(const ggml_tensor* r1, const ggml_tensor* r2, const ggml_tensor* cont) {
   const std::array<const ggml_tensor*, 2> ropes{r1, r2};
-  return RopeNdPairs(ropes, cont);
+  return RopeNdPairs(ropes, cont, nullptr);
 }
 
 std::expected<void, KernelFailure> CheckRopeNd(std::span<const ggml_tensor* const> ropes,
-                                               const ggml_tensor* cont) {
+                                               const ggml_tensor* cont, const ggml_tensor* lead) {
   if (ropes.size() < 2 || ropes.size() > 4)
     return Rejected("llmp.rope_2d requires 2 to 4 contiguous RoPE axes [-> permute+cont]");
+  if (lead != nullptr) {
+    if (auto checked = CheckCont(lead); !checked) return std::unexpected(checked.error());
+  }
   for (const ggml_tensor* r : ropes) {
     if (auto checked = CheckRopeExt(r); !checked) return checked;
   }
@@ -3589,15 +3606,20 @@ std::expected<void, KernelFailure> CheckRopeNd(std::span<const ggml_tensor* cons
       if (auto checked = CheckCont(cont); !checked) return std::unexpected(checked.error());
     }
   }
-  if (!RopeNdPairs(ropes, cont))
+  if (!RopeNdPairs(ropes, cont, lead))
     return Rejected(
         "llmp.rope_2d requires back-to-back contiguous multi-axis RoPE [-> permute+cont]");
   const ggml_tensor* out = cont != nullptr ? cont : ropes.back();
   const ggml_tensor* x = ropes[0]->src[0];
-  if (cont != nullptr && detail::Overlap(out, x))
-    return Rejected("llmp.rope_2d transposed output overlaps source");
-  if (cont == nullptr && detail::Overlap(out, x) && out->data != x->data)
-    return Rejected("llmp.rope_2d output partially overlaps source");
+  if (lead != nullptr) {
+    if (detail::Overlap(out, lead->src[0]))
+      return Rejected("llmp.rope_2d transposed-input output overlaps source");
+  } else {
+    if (cont != nullptr && detail::Overlap(out, x))
+      return Rejected("llmp.rope_2d transposed output overlaps source");
+    if (cont == nullptr && detail::Overlap(out, x) && out->data != x->data)
+      return Rejected("llmp.rope_2d output partially overlaps source");
+  }
   for (const ggml_tensor* r : ropes) {
     if (detail::Overlap(out, r->src[1]))
       return Rejected("llmp.rope_2d output overlaps position tensor");
@@ -3608,7 +3630,7 @@ std::expected<void, KernelFailure> CheckRopeNd(std::span<const ggml_tensor* cons
 std::expected<void, KernelFailure> CheckRope2d(const ggml_tensor* r1, const ggml_tensor* r2,
                                                const ggml_tensor* cont) {
   const std::array<const ggml_tensor*, 2> ropes{r1, r2};
-  return CheckRopeNd(ropes, cont);
+  return CheckRopeNd(ropes, cont, nullptr);
 }
 
 bool AddBf16Pairs(const ggml_tensor* add, const ggml_tensor* bf16) {
