@@ -2366,7 +2366,7 @@ constexpr std::array kApprovals{
              .max_context = 131072,
              .max_slots = 4,
              .wide_context = 4096,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 2 27B-it BF16 safetensors (F9d + F9d-BF16-PREFILL,
     // docs/experiments/m35-f9d/README.md): 4-slot contamination 0.0, speed against vLLM v0.33.0
     // passes every D-085 cell (8K prefill 0.971x, 1K prefill 0.951x, 8K decode 1.230x,
