@@ -2693,7 +2693,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
