@@ -11,6 +11,7 @@
 #include <expected>
 
 #include "kernels/ggml/fattn_owner.h"
+#include "kernels/ggml/ops.h"
 
 namespace llmp::kernels::ggml {
 inline constexpr const char* kFlashAttnOwnersCommonName = "llmp.flash_attn.owner_roots.mma_common";
@@ -198,5 +199,12 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(
     const LaunchContext& launch, const FlashAttnOwners& inputs);
 std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& launch,
                                                              const FlashAttnOwners& inputs);
+// Single-owner D=256 GQA=2 Split-K FlashDecoding dispatch sharing the exact
+// kernel and per-owner split count with OwnerD256SplitKGroup (C1..C4 parity).
+bool SupportsSingleD256Gqa2SplitK(const ggml_tensor* node);
+std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnSingleD256Gqa2SplitK(
+    const LaunchContext& launch, const ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnSingleD256Gqa2SplitK(LaunchContext& launch,
+                                                                 ggml_tensor* node);
 }  // namespace llmp::kernels::ggml
 #endif  // LLMP_KERNELS_GGML_FATTN_OWNER_COMMON_H_

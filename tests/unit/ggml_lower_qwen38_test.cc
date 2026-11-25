@@ -4435,7 +4435,7 @@ TEST(GgmlLowerQwen38Test, Bf16LoweringFusionsRespectKeepAndViews) {
   }
 }
 
-TEST(GgmlLowerQwen38Test, D256Gqa2SingleRowLowersToMmaGqa2ForOwnerParity) {
+TEST(GgmlLowerQwen38Test, D256Gqa2SingleRowLowersToVec256ForF32QParity) {
   using llmp::format::Encoding;
   const ex::Registry registry = PlanningRegistry();
   const kn::Addresses addresses{};
@@ -4455,12 +4455,12 @@ TEST(GgmlLowerQwen38Test, D256Gqa2SingleRowLowersToMmaGqa2ForOwnerParity) {
   dev.flash_attn_vec256 = [](const ggml_tensor*) { return true; };
   auto lowered = kg::LowerStep({*plan, io, addresses}, registry, dev);
   ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
-  bool found_mma_gqa2 = false;
+  bool found_vec_d256 = false;
   for (const auto& step : lowered->plan.steps) {
     if (step.operation == ir::Primitive(ir::Op::kAttention)) {
-      EXPECT_EQ(step.implementation, kg::kFlashAttnMmaGqa2Name);
-      found_mma_gqa2 = true;
+      EXPECT_EQ(step.implementation, kg::kFlashAttnVec256Name);
+      found_vec_d256 = true;
     }
   }
-  EXPECT_TRUE(found_mma_gqa2);
+  EXPECT_TRUE(found_vec_d256);
 }

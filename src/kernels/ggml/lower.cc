@@ -4114,11 +4114,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       return "ggml.flash_attn_ext.mma_common";
     if (head != 256 && head != 512) return Refused("unsupported attention group head");
     if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] == 2 * node->src[1]->ne[2])
-      return CheckFlashAttnMmaGqa2(node)
-                 ? kFlashAttnMmaGqa2Name
-                 : (device_.flash_attn_vec256 && device_.flash_attn_vec256(node)
-                        ? kFlashAttnVec256Name
-                        : kFlashAttnMmaGqa2Name);
+      return device_.flash_attn_vec256 && device_.flash_attn_vec256(node) ? kFlashAttnVec256Name
+                                                                          : kFlashAttnMmaGqa2Name;
     // D256 at 1, 3 or 4 query heads a KV head. A group of 3 or 4 (Qwen3.5-9B
     // and Clef-Flash at 16 over 4, Gemma 4 E4B at 8 over 2; I2D256, K2)
     // takes the MMA kernel's 4-head tiles, but the vector kernel where the

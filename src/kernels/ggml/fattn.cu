@@ -25,6 +25,7 @@
 
 #include "base/bytes.h"
 #include "fattn-vec.cuh"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/fattn_vec_plan.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/validate.h"
@@ -98,6 +99,12 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVec(const LaunchContext
 }
 std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVec256(const LaunchContext& launch,
                                                                 const ggml_tensor* node) {
+  if (auto checked = CheckFlashAttnVec256(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (SupportsSingleD256Gqa2SplitK(node)) {
+    return PlanFlashAttnSingleD256Gqa2SplitK(launch, node);
+  }
   return PlanFlashAttnVecHead<256>(launch, node);
 }
 
@@ -115,6 +122,12 @@ std::expected<void, KernelFailure> FlashAttnVec(LaunchContext& launch, ggml_tens
 }
 
 std::expected<void, KernelFailure> FlashAttnVec256(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckFlashAttnVec256(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (SupportsSingleD256Gqa2SplitK(node)) {
+    return FlashAttnSingleD256Gqa2SplitK(launch, node);
+  }
   auto plan = PlanFlashAttnVec256(launch, node);
   if (!plan) return std::unexpected(plan.error());
   return launch.Run(base::Bytes(plan->scratch), [node](ggml_backend_cuda_context& context) {

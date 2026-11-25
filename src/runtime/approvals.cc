@@ -2331,12 +2331,14 @@ constexpr std::array kApprovals{
              .max_slots = kGemma426bTrellisOwners,
              .gates = kGemma4Experts,
              .performance = PerformanceStatus::kSlower},
-    // Gemma 4 26B-A4B NVFP4 (G4-NV-26B + G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md):
+    // Gemma 4 26B-A4B NVFP4 (G4-NV-26B / G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md;
+    // D-142 qualify: docs/experiments/m35-perf-audit/track2-d256-f32q-unify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
     // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
-    // D-142 ABBA vs vLLM v0.33.0 (b20c42b8, spark-b, track1-g4-nvfp4-qual2) early-stopped at
-    // Block 1 on c4 greedy_ok=false (c2 greedy_ok=true; Block 1 speed & wall 1.0014x-1.2612x,
-    // 0 slower cells, n=1 unresolved); envelope C4 at 8,192 context as measured.
+    // D-142 ABBA vs vLLM v0.33.0 (spark-b, track2-d256-f32q-qual2, dual 5/5 blocks, greedy_ok=true,
+    // cache_n_violations=0) QUALIFIED: prefill_8k 1.1246x [1.1210, 1.1283], decode_8k 1.2523x
+    // [1.2515, 1.2532], c1_decode 1.2695x [1.2662, 1.2728], c2_decode 1.0570x [1.0349, 1.0796],
+    // c4_decode 1.0048x [1.0015, 1.0082], 0 slower wall cells; envelope C4 at 8,192 context.
     Approval{.name = "gemma-4-26b-a4b-nvfp4",
              .label = "Gemma26 NVFP4",
              .architecture = "gemma4",
@@ -2351,7 +2353,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma426bNvfp4Context,
              .max_slots = kGemma426bNvfp4Owners,
              .gates = kGemma4Experts,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 31B EXL3 (G4-31): quality against transformers BF16 in Gemma 4's own turn inside
     // the truth-spread bounds at 4.00, 3.00 and 2.00 bpw (mul1; the 4.00 control's one
     // fresh-row n512 PPL miss is diagnosed as one document's FA2 prefill one-off, not a native
@@ -2394,12 +2396,14 @@ constexpr std::array kApprovals{
              .max_slots = kGemma431TrellisOwners,
              .performance = PerformanceStatus::kSlower},
     // Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md;
-    // Track 1 qualify: docs/experiments/m35-perf-audit/track1-gemma4-nvfp4-qualify.md):
+    // D-142 qualify: docs/experiments/m35-perf-audit/track2-d256-f32q-unify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
     // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
-    // D-142 ABBA vs vLLM v0.33.0 (b20c42b8, spark-b) early-stopped at Block 1 on c2/c4
-    // greedy_ok=false (Block 1 speed 1.0072x-1.2721x, wall c4 0.9995x, 0 slower cells, n=1
-    // unresolved); envelope C4 at 8,192 context as measured.
+    // D-142 ABBA vs vLLM v0.33.0 (spark-b, track2-d256-f32q-31b-qual, swap 3/3 blocks,
+    // greedy_ok=true, cache_n_violations=0): 3/5 faster (prefill_8k 1.2700x, c1_decode 1.0342x,
+    // c2_decode 1.1319x), 0 slower, 2/5 unresolved (decode_8k 1.0199x [0.9983, 1.0419], c4_decode
+    // 1.0004x [0.9903, 1.0106]; c4_wall_tok_s 0.9928x [0.9815, 1.0042] unresolved); envelope C4
+    // at 8,192 context as measured.
     Approval{.name = "gemma-4-31b-it-nvfp4",
              .label = "Gemma31 NVFP4",
              .architecture = "gemma4",

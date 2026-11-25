@@ -454,9 +454,11 @@ inline int OwnerD256SplitKGroup(const FlashAttnOwners& in) {
 }
 
 inline int GroupSplitKCount(int nsm, int kvheads, int owners, int cells, int head_dim, int group) {
-  (void)head_dim;
-  (void)group;
-  const int tiles = std::max(1, kvheads * owners);
+  // For D=256 GQA=2 decode cohorts up to 4 owners (C1..C4), keep the per-owner
+  // split count owner-invariant so C1, C2, C3, and C4 execute the exact same
+  // Split-K reduction boundaries and match bit-for-bit.
+  const int owners_eff = (head_dim == 256 && group == 2 && owners <= 4) ? 2 : owners;
+  const int tiles = std::max(1, kvheads * owners_eff);
   // Target ~4 blocks/SM (8 warps/SM at Group=2 with overlapped K+V loads,
   // 16 warps/SM at Group=4) and snap splits to a multiple of
   // nsm / gcd(nsm, tiles) so every SM gets an equal block count (zero wave tail)
@@ -1623,6 +1625,88 @@ std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& laun
             Queue<DKQ, DV, Columns, Group, Softcap, false>(context, in, *plan, scoped);
             return {};
           });
+    }
+  });
+}
+
+namespace {
+
+std::optional<FlashAttnOwners> SingleD256Gqa2Inputs(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) return std::nullopt;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || node->src[4] != nullptr)
+    return std::nullopt;
+  if (q->ne[0] != 256 || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != 256 || v->ne[0] != 256 ||
+      k->ne[2] <= 0 || q->ne[2] != 2 * k->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
+      mask->ne[3] != 1 || k->ne[1] != mask->ne[0] || v->ne[1] != mask->ne[0] || mask->ne[0] < 256 ||
+      (mask->ne[0] % 256) != 0)
+    return std::nullopt;
+  if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+      mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32)
+    return std::nullopt;
+  float scale = 1.0F, max_bias = 0.0F, logit_softcap = 0.0F;
+  std::memcpy(&scale, node->op_params + 0, sizeof(scale));
+  std::memcpy(&max_bias, node->op_params + 1, sizeof(max_bias));
+  std::memcpy(&logit_softcap, node->op_params + 2, sizeof(logit_softcap));
+  if (max_bias != 0.0F || !std::isfinite(scale) || scale <= 0.0F || !std::isfinite(logit_softcap) ||
+      logit_softcap < 0.0F)
+    return std::nullopt;
+  FlashAttnOwners in{};
+  in.q = q;
+  in.mask = mask;
+  in.k[0] = k;
+  in.v[0] = v;
+  in.output = const_cast<ggml_tensor*>(node);
+  in.logical_cohort = 1;
+  in.owner_count = 1;
+  in.owner_offset = 0;
+  in.logit_softcap = logit_softcap;
+  in.bounded_roots = false;
+  in.scale = scale;
+  if (OwnerD256SplitKGroup(in) != 2) return std::nullopt;
+  return in;
+}
+
+}  // namespace
+
+bool SupportsSingleD256Gqa2SplitK(const ggml_tensor* node) {
+  return SingleD256Gqa2Inputs(node).has_value();
+}
+
+std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnSingleD256Gqa2SplitK(
+    const LaunchContext& launch, const ggml_tensor* node) {
+  const auto in = SingleD256Gqa2Inputs(node);
+  if (!in) return Rejected("node is not eligible for single-owner D=256 GQA=2 Split-K");
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  const int kvheads = static_cast<int>(in->k[0]->ne[2]);
+  const int cells = static_cast<int>(in->mask->ne[0]);
+  const int splits = GroupSplitKCount(device.nsm, kvheads, 1, cells, 256, 2);
+  const auto round = [](std::uint64_t n) { return (n + 255) / 256 * 256; };
+  FlashAttnPlan plan{};
+  plan.columns_per_block = 1;
+  plan.parallel_blocks = splits;
+  if (splits > 1) {
+    const std::uint64_t slots =
+        static_cast<std::uint64_t>(kvheads) * 2ULL * static_cast<std::uint64_t>(splits);
+    plan.scratch = round(slots * 256ULL * sizeof(float)) + round(slots * sizeof(float2));
+  }
+  return plan;
+}
+
+std::expected<void, KernelFailure> FlashAttnSingleD256Gqa2SplitK(LaunchContext& launch,
+                                                                 ggml_tensor* node) {
+  const auto in = SingleD256Gqa2Inputs(node);
+  if (!in) return Rejected("node is not eligible for single-owner D=256 GQA=2 Split-K");
+  auto plan = PlanFlashAttnSingleD256Gqa2SplitK(launch, node);
+  if (!plan) return std::unexpected(plan.error());
+  return launch.Run(base::Bytes(plan->scratch), [&](ggml_backend_cuda_context& context) {
+    if (in->logit_softcap > 0.0F) {
+      QueueGroupSplitK<256, 2, true, false>(context, *in, LaunchContext::Scoped{});
+    } else {
+      QueueGroupSplitK<256, 2, false, false>(context, *in, LaunchContext::Scoped{});
     }
   });
 }

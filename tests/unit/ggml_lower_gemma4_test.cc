@@ -475,7 +475,7 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
           const auto params = node.Params<ir::OwnerAttnParams>();
           const bool routed_d256_splitk = !prefill && q.ne(0) == 256U &&
                                           (q.ne(2) / k0.ne(2)) == 2U &&
-                                          (k0.ne(2) * params.owners) >= 32U;
+                                          (k0.ne(2) * params.owners) >= 16U;
           const auto expected_recipe = (prefill || routed_d256_splitk)
                                            ? kg::kFlashAttnOwnersCommonName
                                            : kg::kFlashAttnOwnersName;
@@ -607,7 +607,7 @@ TEST(GgmlLowerGemma4Test, OwnerAttentionOfGemma4FormsOnTheGb10Only) {
                           .layout = Layout::kDense,
                           .ne = {d, cells, kv, 1}});
     }
-    const ex::Capability* cap = (d == 256 && (heads / kv) == 2 && (kv * 2) >= 32) ? common : owners;
+    const ex::Capability* cap = (d == 256 && (heads / kv) == 2 && (kv * 2) >= 16) ? common : owners;
     ex::CapabilityQuery q{.op = cap->op,
                           .operands = operands,
                           .rows = 1,

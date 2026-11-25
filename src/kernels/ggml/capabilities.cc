@@ -1876,9 +1876,10 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
   const std::uint64_t kv_heads = heads / (d == 256 ? 2 : 8);
   // Decode at D=256 with a 2-head KV group and enough (kv_head, owner) tiles
   // to saturate the device routes to the common Split-K FlashDecoding kernel
-  // whenever the common capability accepts the same query (avoiding the
-  // 4-column padded MMA tile's 3/4 wasted query columns and Stream-K fixup).
-  if (d == 256 && rows == 1 && !cap50 && (heads / kv_heads) == 2 && (kv_heads * n) >= 32 &&
+  // (F32-Q, matching C1 vec_d256) whenever the common capability accepts the
+  // same query (avoiding the 4-column padded MMA tile's 3/4 wasted query
+  // columns, Stream-K fixup, and F16-Q vs F32-Q precision mismatch).
+  if (d == 256 && rows == 1 && !cap50 && (heads / kv_heads) == 2 && (kv_heads * n) >= 16 &&
       AcceptsOwnerAttentionCommon(q))
     return false;
   const std::uint64_t mask_rows = (rows + 31) / 32 * 32;
