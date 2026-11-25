@@ -2233,10 +2233,11 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .wide_context = 4096,
              .performance = PerformanceStatus::kUnresolved},
-    // Gemma 2 27B-it BF16 safetensors (F9d + F9d-BF16-PREFILL,
-    // docs/experiments/m35-f9d/README.md): 4-slot contamination 0.0, speed against vLLM v0.33.0
-    // passes every D-085 cell (8K prefill 0.971x, 1K prefill 0.951x, 8K decode 1.230x,
-    // C1/C2/C4 1.229x/0.998x/0.990x); envelope C4 at 8,192 context as measured.
+    // Gemma 2 27B-it BF16 safetensors (F9d + F9d-BF16-PREFILL + Track1-Rerun-Batch9,
+    // docs/experiments/m35-perf-audit/track1-batch9-rerun.md): 4-slot contamination 0.0, D-142
+    // qualified (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true) vs vLLM v0.33.0 in 3 paired
+    // ABBA blocks (prefill_7680 1.0429x, decode_7680 1.2430x, C1/C2/C4 dec
+    // 1.2370x/1.0345x/1.0070x, wall 1.2322x/1.0206x/1.0073x); envelope C4 at 8,192 context.
     Approval{.name = "gemma-2-27b-it-bf16",
              .label = "Gemma2 27B BF16",
              .architecture = "gemma2",
@@ -2250,7 +2251,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 3 27B-it BF16 safetensors (F9d + Track2-BF16 + Track2-Decode-Attn-LMHead,
     // docs/experiments/m35-perf-audit/track2-decode-attn-lmhead.md): short Q-gate PASS
     // (mean |dNLL| 0.02801 <= 0.035), 4-slot contamination 0.0, D-142 qualified (9/9 faster,
