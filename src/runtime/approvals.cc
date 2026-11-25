@@ -2744,6 +2744,18 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-31b-it-ud-q4_k_xl",
              .performance = PerformanceStatus::kSlower},
+    // Qwen2.5 0.5B Instruct (Track1-Qwen25-Small-Sweep, track1-qwen-small-qual-6
+    // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
+    // D-142 n=5 ABBA, greedy_ok=true, cache_n_violations=0.
+    // - fp16 vs llama.cpp v1.0.0: NOT_QUALIFIED (5/8 faster: dec 3.1944x/1.9671x/
+    //   1.5270x; c4_decode 1.1517x & c4_wall 1.1257x unresolved; prefill_7936
+    //   0.7336x slower).
+    // - exl3-4.0bpw vs ExLlamaV3 v1.6.6: NOT_QUALIFIED (3/9 faster: 8k_c1_decode
+    //   1.0836x, 1k_c1_decode 1.1178x, 1k_c1_wall 1.0650x; 8k_c1_prefill 0.6053x,
+    //   1k_c2/c4 decode 0.5206x/0.4238x slower).
+    // - exl3-4.5bpw vs ExLlamaV3 v1.6.6: NOT_QUALIFIED (3/9 faster: 8k_c1_decode
+    //   1.1209x, 1k_c1_decode 1.1301x, 1k_c1_wall 1.0798x; 8k_c1_prefill 0.6106x,
+    //   1k_c2/c4 decode 0.5727x/0.4222x slower).
     Approval{.name = "qwen2.5-0.5b-instruct-fp16",
              .label = "Qwen2.5 FP16",
              .architecture = "qwen2",
@@ -2907,6 +2919,12 @@ constexpr std::array kApprovals{
     // 4-slot contamination 0.0 diff; all 5 D-085 speed cells PASS vs
     // llama-server (8K prefill 1.160x, 8K decode 0.973x, C1 1.065x,
     // C2 1.105x, C4 1.133x; greedy_ok=true at C1/C2/C4 across 3 rounds).
+    // Qwen3.5 4B NVFP4 GGUF (Track1-Qwen25-Small-Sweep, track1-qwen-small-qual-6
+    // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
+    // D-142 n=5 ABBA vs llama.cpp v1.0.0 (greedy_ok=true, cache_n_violations=0):
+    // NOT_QUALIFIED (6/8 faster: decode_8k 1.0317x, c1/c2/c4 dec 1.0383x/
+    // 1.0378x/1.1112x, c1/c4 wall 1.0204x/1.0466x; c2_wall 1.0059x unresolved;
+    // prefill_8k 0.8032x slower).
     Approval{.name = "qwen3.5-4b-nvfp4-gguf",
              .label = "Qwen3.5 4B NVFP4 GGUF",
              .architecture = "qwen35",
