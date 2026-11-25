@@ -275,6 +275,15 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/decode/i16_products.cu": {
         32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
     },
+    "src/kernels/decode/decode_q8_0.cu": {
+        1210: "CUDA compute capability 12.1 (__CUDA_ARCH__ == 1210, DGX Spark GB10) L2 prefetch guard",
+        0x4B000000: "IEEE-754 F32 bit pattern of 2^23 (8388608.0f) for exact int8-to-float conversion",
+        0x80808080: "four-byte sign-bit XOR mask mapping signed int8 [-128,127] to unsigned [0,255]",
+        0x7540: "__byte_perm selector inserting byte 0 into IEEE-754 2^23 magic exponent",
+        0x7541: "__byte_perm selector inserting byte 1 into IEEE-754 2^23 magic exponent",
+        0x7542: "__byte_perm selector inserting byte 2 into IEEE-754 2^23 magic exponent",
+        0x7543: "__byte_perm selector inserting byte 3 into IEEE-754 2^23 magic exponent",
+    },
     "src/kernels/decode/decode_affine.cu": {
         0x64006400: "F16 pair of 1024.0 (the magic exponent a 4-bit code is ORed into)",
         0x43004300: "BF16 pair of 128.0 (the magic exponent a 4-bit code is ORed into)",

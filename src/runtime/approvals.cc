@@ -2554,6 +2554,11 @@ constexpr std::array kApprovals{
     // Envelope: C4 at 8K. Inventories and spec: gemma4_small_models_test.cc.
     // The spec gained side.per_layer's media_token (0, the component's prior
     // fallback, slice P4b): the same execution, re-pinned (e739c170…).
+    // Gemma 4 E4B Q8_0 (Track2-Small-GGUF-C1, track2-q8c1-qual,
+    // docs/experiments/m35-perf-audit/track2-small-gguf-c1-qualify.md): D-142 qualified
+    // (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0) vs
+    // llama.cpp v1.0.0 in 5 paired ABBA blocks (prefill_8k 1.0313x, decode_8k 1.0345x,
+    // C1/C2/C4 dec 1.0392x/1.0961x/1.1564x, wall 1.0580x/1.1224x/1.2071x).
     Approval{.name = "gemma-4-e4b-it-q8_0",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2566,7 +2571,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "gemma-4-e4b-it-q4_k_m",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2764,7 +2769,12 @@ constexpr std::array kApprovals{
              .max_context = 131072,
              .max_slots = 4,
              .performance = PerformanceStatus::kSlower},
-    // Phi-3.5-mini (F9a): LongRoPE, fused QKV and gate-up. Its envelope the
+    // Phi-3.5-mini (F9a + Track2-Small-GGUF-C1, track2-q8c1-qual,
+    // docs/experiments/m35-perf-audit/track2-small-gguf-c1-qualify.md): LongRoPE,
+    // fused QKV and gate-up. D-142 qualified (8/8 faster, 0 slower, 0 unresolved,
+    // greedy_ok=true, cache_n_violations=0) vs llama.cpp v1.0.0 in 5 paired ABBA
+    // blocks (prefill_8k 1.3697x, decode_8k 1.0662x, C1/C2/C4 dec
+    // 1.0741x/1.0971x/1.0900x, wall 1.0575x/1.0617x/1.0405x). Its envelope the
     // Q-gate's (10,240-id depth; the runtime's 131,072 is not exercised).
     Approval{.name = "phi35-mini-instruct-q8_0",
              .label = "Phi 3.5 mini Q8_0",
@@ -2777,7 +2787,7 @@ constexpr std::array kApprovals{
              .tied_output = false,
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Command-R 7B (F9a): the GGUF's 8,192 context is the ceiling.
     Approval{.name = "command-r7b-12-2024-q8_0",
              .label = "Command-R 7B Q8_0",
