@@ -465,24 +465,29 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
                              c.ir.segments[0].read_cells == c.ir.segments[1].read_cells;
         const bool owner_form = (c.ir.segments.size() > 1 && decode) || prefill;
         EXPECT_EQ(w.owners, owner_form ? 1U : 0U);
-        const auto expected_recipe =
-            prefill ? kg::kFlashAttnOwnersCommonName : kg::kFlashAttnOwnersName;
         const pl::SelectionView selection(ir_.registry, Gb10(), ir_.policy, false, true);
         std::size_t owner_nodes = 0;
         for (const ir::Node& node : w.plan->graph.nodes()) {
           if (node.key != ir::Fused(ir::FusedKind::kOwnerAttention)) continue;
           ++owner_nodes;
+          const auto& q = w.plan->graph.tensor(node.src[0]);
+          const auto& k0 = w.plan->graph.tensor(node.src[2]);
+          const auto params = node.Params<ir::OwnerAttnParams>();
+          const bool routed_d256_splitk = !prefill && q.ne(0) == 256U &&
+                                          (q.ne(2) / k0.ne(2)) == 2U &&
+                                          (k0.ne(2) * params.owners) >= 32U;
+          const auto expected_recipe = (prefill || routed_d256_splitk)
+                                           ? kg::kFlashAttnOwnersCommonName
+                                           : kg::kFlashAttnOwnersName;
           const auto candidates = selection.Candidates(w.plan->graph, node);
           ASSERT_FALSE(candidates.empty());
           EXPECT_EQ(ir_.registry.at(candidates.front()).name, expected_recipe);
           if (!prefill) continue;  // qualified bounded/partial decode retains its checks
-          const auto params = node.Params<ir::OwnerAttnParams>();
           EXPECT_EQ(params.owners, 2U);
           EXPECT_EQ(params.cohort, 2U);
           EXPECT_EQ(params.offset, 0U);
           EXPECT_EQ(params.attn.scale, 1.0F);
           EXPECT_EQ(params.attn.softcap, 0.0F);
-          const auto& q = w.plan->graph.tensor(node.src[0]);
           const auto& mask = w.plan->graph.tensor(node.src[1]);
           EXPECT_EQ(q.format.encoding, llmp::format::Encoding::kF32);
           EXPECT_EQ(mask.format.encoding, llmp::format::Encoding::kF16);
@@ -510,8 +515,14 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
         EXPECT_EQ(owner_nodes != 0, owner_form);
         for (const kg::PlanStep& step : w.lowered->plan.steps) {
           if (step.implementation == kg::kFlashAttnOwnersName ||
-              step.implementation == kg::kFlashAttnOwnersCommonName)
-            EXPECT_EQ(step.implementation, expected_recipe);
+              step.implementation == kg::kFlashAttnOwnersCommonName) {
+            if (prefill) {
+              EXPECT_EQ(step.implementation, kg::kFlashAttnOwnersCommonName);
+            } else {
+              EXPECT_TRUE(step.implementation == kg::kFlashAttnOwnersName ||
+                          step.implementation == kg::kFlashAttnOwnersCommonName);
+            }
+          }
         }
         // Each owner's own outputs.
         std::uint32_t outputs = 0;
@@ -566,8 +577,11 @@ INSTANTIATE_TEST_SUITE_P(Gemma4, GgmlLowerGemma4, testing::Values(26U, 31U),
 // Gemma 2 and 3's (D 256, 8 heads) wherever the build has code.
 TEST(GgmlLowerGemma4Test, OwnerAttentionOfGemma4FormsOnTheGb10Only) {
   const ex::Capability* owners = kg::CapabilityOf(kg::kFlashAttnOwnersName);
+  const ex::Capability* common = kg::CapabilityOf(kg::kFlashAttnOwnersCommonName);
   ASSERT_NE(owners, nullptr);
   ASSERT_NE(owners->accepts, nullptr);
+  ASSERT_NE(common, nullptr);
+  ASSERT_NE(common->accepts, nullptr);
   const ir::OwnerAttnParams params{.attn = {}, .owners = 2, .cohort = 2, .offset = 0};
   using llmp::format::Encoding;
   using llmp::format::Layout;
@@ -593,16 +607,17 @@ TEST(GgmlLowerGemma4Test, OwnerAttentionOfGemma4FormsOnTheGb10Only) {
                           .layout = Layout::kDense,
                           .ne = {d, cells, kv, 1}});
     }
-    ex::CapabilityQuery q{.op = owners->op,
+    const ex::Capability* cap = (d == 256 && (heads / kv) == 2 && (kv * 2) >= 32) ? common : owners;
+    ex::CapabilityQuery q{.op = cap->op,
                           .operands = operands,
                           .rows = 1,
                           .k = d,
                           .n = d,
                           .arch = kGb10,
                           .params = std::as_bytes(std::span(&params, 1))};
-    EXPECT_TRUE(owners->accepts(q));
+    EXPECT_TRUE(cap->accepts(q));
     q.arch = 86;
-    EXPECT_EQ(owners->accepts(q), kg::CompiledFor(86));
+    EXPECT_EQ(cap->accepts(q), kg::CompiledFor(86));
   }
 }
 

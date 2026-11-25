@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <numeric>
 
 #include "fattn-mma-f16.cuh"
 #include "kernels/ggml/fattn_owner_common.h"
@@ -426,10 +427,18 @@ inline int OwnerD256SplitKGroup(const FlashAttnOwners& in) {
       in.mask == nullptr) {
     return 0;
   }
+  if (in.logit_softcap != 0.0F && (in.logit_softcap < 1.0F || in.logit_softcap > 1e6F)) {
+    return 0;
+  }
   const std::int64_t kv_heads = in.k[0]->ne[2];
   if (kv_heads <= 0 || in.q->ne[2] % kv_heads != 0) return 0;
   if ((in.k[0]->nb[1] & 15) != 0 || (in.k[0]->nb[2] & 15) != 0 || (in.v[0]->nb[1] & 15) != 0 ||
-      (in.v[0]->nb[2] & 15) != 0) {
+      (in.v[0]->nb[2] & 15) != 0 || (in.mask->nb[3] & 7) != 0 || (in.output->nb[1] & 15) != 0 ||
+      (in.output->nb[3] & 15) != 0) {
+    return 0;
+  }
+  if ((reinterpret_cast<std::uintptr_t>(in.mask->data) & 7U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(in.output->data) & 15U) != 0) {
     return 0;
   }
   for (std::size_t o = 0; o < in.owner_count; ++o) {
@@ -446,16 +455,28 @@ inline int OwnerD256SplitKGroup(const FlashAttnOwners& in) {
 
 inline int GroupSplitKCount(int nsm, int kvheads, int owners, int cells, int head_dim, int group) {
   (void)head_dim;
-  const int tiles = kvheads * owners;
-  // Target ~12 warps/SM (3 blocks/SM at Group=4, 6 blocks/SM at Group=2) so
-  // DRAM latency on K/V loads stays hidden across waves at D=256 and D=512.
-  const int target = group == 2 ? std::min<int>(nsm * 6, 288) : std::min<int>(nsm * 3, 144);
+  (void)group;
+  const int tiles = std::max(1, kvheads * owners);
+  // Target ~4 blocks/SM (8 warps/SM at Group=2 with overlapped K+V loads,
+  // 16 warps/SM at Group=4) and snap splits to a multiple of
+  // nsm / gcd(nsm, tiles) so every SM gets an equal block count (zero wave tail)
+  // while keeping partial_o compact and L2-resident.
+  const int target = nsm * 4;
   const int by_cells = std::max(1, cells / kGroup4SplitBatch);
-  return std::clamp(target / std::max(1, tiles), 1, std::min(kGroup4MaxSplits, by_cells));
+  const int limit = std::min(kGroup4MaxSplits, by_cells);
+  const int raw = std::max(1, target / tiles);
+  const int s_unit = nsm / std::gcd(nsm, tiles);
+  if (s_unit <= limit) {
+    const int rounded = ((raw + s_unit - 1) / s_unit) * s_unit;
+    if (rounded <= limit) return rounded;
+    const int floored = (limit / s_unit) * s_unit;
+    if (floored >= 1) return floored;
+  }
+  return std::clamp(raw, 1, limit);
 }
 
 template <int D, int Group, bool Softcap, bool Bounded>
-__global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
+__global__ void __launch_bounds__(Group * 32, 6) flash_attn_owner_group_splitk_f16(
     const char* q_ptr, llmp_fattn_owner::OwnerRootBases<Bounded> bases, const char* mask_ptr,
     const int* range_ptr, float* dst_ptr, float* partial_o, float2* partial_ml, float scale,
     float softcap, int kvheads, int splits, int cells, std::int32_t q_nb2, std::int32_t q_nb3,
@@ -541,11 +562,13 @@ __global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
   const int my_begin = c_begin + ((total_vis * split_id) / splits);
   const int my_end = c_begin + ((total_vis * (split_id + 1)) / splits);
 
+  constexpr float kLog2E = 1.44269504088896340736f;
   const int q_head = (kv_head * Group) + h;
   const float2* q_row =
       reinterpret_cast<const float2*>(q_ptr + (static_cast<std::int64_t>(owner) * q_nb3) +
                                       (static_cast<std::int64_t>(q_head) * q_nb2));
-  const float effective_scale = Softcap ? (scale / softcap) : scale;
+  const float effective_scale = Softcap ? (scale / softcap) : (scale * kLog2E);
+  const float cap_log2e = Softcap ? (softcap * kLog2E) : 0.0f;
   // Contiguous 8-element (4 half2) layout per lane matches uint4 K/V loads.
   float2 q_reg[kHalf2PerLane];
 #pragma unroll
@@ -585,7 +608,7 @@ __global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
       dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset);
     }
     if constexpr (Softcap) {
-      dot = softcap * tanhf(dot);
+      dot = cap_log2e * tanhf(dot);
     }
     return dot;
   };
@@ -604,8 +627,96 @@ __global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
     }
   };
 
+  auto step_one = [&](int idx) {
+    const float m_val = __half2float(__ldg(mask_row + idx));
+    if (m_val == -INFINITY) return;
+    uint4 k_cur[kVec4PerLane];
+    uint4 v_cur[kVec4PerLane];
+    const auto* k_src =
+        reinterpret_cast<const uint4*>(k_head + (static_cast<std::int64_t>(idx) * k_nb1));
+    const auto* v_src =
+        reinterpret_cast<const uint4*>(v_head + (static_cast<std::int64_t>(idx) * v_nb1));
+#pragma unroll
+    for (int v = 0; v < kVec4PerLane; ++v) {
+      k_cur[v] = __ldg(k_src + (v * 32) + lane);
+      v_cur[v] = __ldg(v_src + (v * 32) + lane);
+    }
+    const float score = dot_uint4(k_cur) + (m_val * kLog2E);
+    const float m_new = (isnan(m) || isnan(score)) ? NAN : fmaxf(m, score);
+    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
+    const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
+    m = m_new;
+    l = fmaf(l, alpha, p);
+    acc_v(v_cur, p, alpha);
+  };
+
   int c = my_begin;
+  while (c < my_end && (c & 3) != 0) {
+    step_one(c);
+    ++c;
+  }
   for (; c + 3 < my_end; c += 4) {
+    const std::uint64_t m_bits = __ldg(reinterpret_cast<const std::uint64_t*>(mask_row + c));
+    if (m_bits == 0ULL) {
+      // Branchless all-zero mask fast path: for D=256 (kVec4PerLane == 1),
+      // overlap all 4 K and all 4 V uint4 __ldg loads together before
+      // dot_uint4 so K and V DRAM latencies hide behind a single round-trip;
+      // for D=512 (kVec4PerLane == 2), keep K-then-V to avoid register spills.
+      uint4 k_buf[4][kVec4PerLane];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const auto* k_src =
+            reinterpret_cast<const uint4*>(k_head + (static_cast<std::int64_t>(c + u) * k_nb1));
+#pragma unroll
+        for (int v = 0; v < kVec4PerLane; ++v) k_buf[u][v] = __ldg(k_src + (v * 32) + lane);
+      }
+      uint4 v_buf[4][kVec4PerLane];
+      if constexpr (kVec4PerLane == 1) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const auto* v_src =
+              reinterpret_cast<const uint4*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
+          v_buf[u][0] = __ldg(v_src + lane);
+        }
+      }
+      float scores[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        scores[u] = dot_uint4(k_buf[u]);
+      }
+      if constexpr (kVec4PerLane != 1) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const auto* v_src =
+              reinterpret_cast<const uint4*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
+#pragma unroll
+          for (int v = 0; v < kVec4PerLane; ++v) v_buf[u][v] = __ldg(v_src + (v * 32) + lane);
+        }
+      }
+      float m4 = -INFINITY;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        m4 = (isnan(m4) || isnan(scores[u])) ? NAN : fmaxf(m4, scores[u]);
+      }
+      const float m_new = (isnan(m) || isnan(m4)) ? NAN : fmaxf(m, m4);
+      const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
+#pragma unroll
+      for (int i = 0; i < kHalf2PerLane; ++i) {
+        o_reg[i].x *= alpha;
+        o_reg[i].y *= alpha;
+      }
+      l *= alpha;
+      m = m_new;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const float score = scores[u];
+        const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
+        l += p;
+        acc_v(v_buf[u], p, 1.0f);
+      }
+      continue;
+    }
+
     float mv[4];
     bool any = false;
 #pragma unroll
@@ -629,7 +740,7 @@ __global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
     float scores[4];
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      scores[u] = (mv[u] != -INFINITY) ? (dot_uint4(k_buf[u]) + mv[u]) : -INFINITY;
+      scores[u] = (mv[u] != -INFINITY) ? (dot_uint4(k_buf[u]) + (mv[u] * kLog2E)) : -INFINITY;
     }
     uint4 v_buf[4][kVec4PerLane];
 #pragma unroll
@@ -650,7 +761,7 @@ __global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
       }
     }
     const float m_new = (isnan(m) || isnan(m4)) ? NAN : fmaxf(m, m4);
-    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(m - m_new);
+    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
 #pragma unroll
     for (int i = 0; i < kHalf2PerLane; ++i) {
       o_reg[i].x *= alpha;
@@ -662,32 +773,13 @@ __global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
     for (int u = 0; u < 4; ++u) {
       if (mv[u] == -INFINITY) continue;
       const float score = scores[u];
-      const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(score - m_new);
+      const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(score - m_new);
       l += p;
       acc_v(v_buf[u], p, 1.0f);
     }
   }
   for (; c < my_end; ++c) {
-    const float m_val = __half2float(__ldg(mask_row + c));
-    if (m_val == -INFINITY) continue;
-    uint4 k_cur[kVec4PerLane];
-    uint4 v_cur[kVec4PerLane];
-    const auto* k_src =
-        reinterpret_cast<const uint4*>(k_head + (static_cast<std::int64_t>(c) * k_nb1));
-    const auto* v_src =
-        reinterpret_cast<const uint4*>(v_head + (static_cast<std::int64_t>(c) * v_nb1));
-#pragma unroll
-    for (int v = 0; v < kVec4PerLane; ++v) {
-      k_cur[v] = __ldg(k_src + (v * 32) + lane);
-      v_cur[v] = __ldg(v_src + (v * 32) + lane);
-    }
-    const float score = dot_uint4(k_cur) + m_val;
-    const float m_new = (isnan(m) || isnan(score)) ? NAN : fmaxf(m, score);
-    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(m - m_new);
-    const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(score - m_new);
-    m = m_new;
-    l = fmaf(l, alpha, p);
-    acc_v(v_cur, p, alpha);
+    step_one(c);
   }
 
   if (splits == 1) {
@@ -727,15 +819,15 @@ __global__ void __launch_bounds__(Group * 32) flash_attn_owner_group_splitk_f16(
 }
 
 template <int D, int Group>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(128)
     flash_attn_owner_group_reduce_f16(const float* partial_o, const float2* partial_ml,
                                       float* dst_ptr, int kvheads, int splits, std::int32_t dst_nb1,
                                       std::int32_t dst_nb3) {
-  constexpr int kHalf2PerRow = D / 2;
+  constexpr int kFloat4PerRow = D / 4;
   const int h = static_cast<int>(blockIdx.x);
   const int kv_head = static_cast<int>(blockIdx.y);
   const int owner = static_cast<int>(blockIdx.z);
-  const int d2 = static_cast<int>(threadIdx.x);
+  const int d4 = static_cast<int>(threadIdx.x);
 
   const std::size_t base_slot =
       ((static_cast<std::size_t>(owner) * static_cast<std::size_t>(kvheads) +
@@ -746,32 +838,35 @@ __global__ void __launch_bounds__(256)
 
   float m_max = -INFINITY;
   for (int s = 0; s < splits; ++s) {
-    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
-    if (ml.y > 0.0f || isnan(ml.x)) {
-      m_max = (isnan(m_max) || isnan(ml.x)) ? NAN : fmaxf(m_max, ml.x);
+    const float2 ml = __ldg(partial_ml + base_slot + static_cast<std::size_t>(s));
+    if (ml.y > 0.0f || isnan(ml.x) || isnan(ml.y)) {
+      m_max = (isnan(m_max) || isnan(ml.x) || isnan(ml.y)) ? NAN : fmaxf(m_max, ml.x);
     }
   }
 
   float l_sum = 0.0f;
-  float2 o_sum = make_float2(0.0f, 0.0f);
-  const float2* o_base = reinterpret_cast<const float2*>(partial_o) + (base_slot * kHalf2PerRow);
+  float4 o_sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const float4* o_base = reinterpret_cast<const float4*>(partial_o) + (base_slot * kFloat4PerRow);
   for (int s = 0; s < splits; ++s) {
-    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
+    const float2 ml = __ldg(partial_ml + base_slot + static_cast<std::size_t>(s));
     if (ml.y > 0.0f) {
-      const float w = expf(ml.x - m_max);
+      const float w = (ml.x == -INFINITY && m_max == -INFINITY) ? 0.0f : exp2f(ml.x - m_max);
       l_sum = fmaf(ml.y, w, l_sum);
-      const float2 ov = o_base[(static_cast<std::size_t>(s) * kHalf2PerRow) + d2];
+      const float4 ov = __ldg(o_base + (static_cast<std::size_t>(s) * kFloat4PerRow) + d4);
       o_sum.x = fmaf(ov.x, w, o_sum.x);
       o_sum.y = fmaf(ov.y, w, o_sum.y);
+      o_sum.z = fmaf(ov.z, w, o_sum.z);
+      o_sum.w = fmaf(ov.w, w, o_sum.w);
     }
   }
   const bool bad = isnan(m_max) || isnan(l_sum);
   const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
   const int q_head = (kv_head * Group) + h;
-  float2* out = reinterpret_cast<float2*>(reinterpret_cast<char*>(dst_ptr) +
+  float4* out = reinterpret_cast<float4*>(reinterpret_cast<char*>(dst_ptr) +
                                           (static_cast<std::int64_t>(owner) * dst_nb3) +
                                           (static_cast<std::int64_t>(q_head) * dst_nb1));
-  out[d2] = bad ? make_float2(NAN, NAN) : make_float2(o_sum.x * inv_l, o_sum.y * inv_l);
+  out[d4] = bad ? make_float4(NAN, NAN, NAN, NAN)
+                : make_float4(o_sum.x * inv_l, o_sum.y * inv_l, o_sum.z * inv_l, o_sum.w * inv_l);
 }
 
 template <int D, int Group, bool Softcap, bool Bounded>
@@ -834,7 +929,7 @@ void QueueGroupSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
     flash_attn_owner_group_reduce_f16<D, Group>
         <<<dim3(static_cast<unsigned>(Group), static_cast<unsigned>(kvheads),
                 static_cast<unsigned>(owners)),
-           dim3(static_cast<unsigned>(D / 2), 1U, 1U), 0, stream>>>(
+           dim3(static_cast<unsigned>(D / 4), 1U, 1U), 0, stream>>>(
             partial_o.ptr, partial_ml.ptr, static_cast<float*>(in.output->data), kvheads, splits,
             static_cast<std::int32_t>(in.output->nb[1]),
             static_cast<std::int32_t>(in.output->nb[3]));
@@ -1263,6 +1358,63 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   const auto& device = ggml_cuda_info().devices[launch.device()];
   if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || !turing_mma_available(device.cc) || device.nsm <= 0)
     return Rejected("owner common MMA requires Turing+ tensor cores");
+  const auto round = [](std::uint64_t n) { return (n + 255) / 256 * 256; };
+  // Fast-path Split-K FlashDecoding plans do not use the MMA kernel; return
+  // before Dispatch/Resources to avoid cudaFuncSetAttribute + occupancy queries
+  // on an unused MMA kernel on every launch.
+  if (const int d128_group = OwnerD128SplitKGroup(in); d128_group != 0) {
+    OwnerCommonPlan plan;
+    const int heads = static_cast<int>(in.q->ne[2]);
+    const int kvheads = static_cast<int>(in.k[0]->ne[2]);
+    const int gqa = heads / kvheads;
+    const int gqa_tiles = gqa / d128_group;
+    const int owners = static_cast<int>(in.owner_count);
+    const int cells = static_cast<int>(in.mask->ne[0]);
+    const int splits = D128SplitKCount(device.nsm, kvheads, gqa_tiles, owners, cells, d128_group);
+    plan.gqa = gqa;
+    plan.group = d128_group;
+    plan.columns = 1;
+    plan.query_tiles = 1;
+    plan.kv_tiles = cells / kD128SplitBatch;
+    plan.tiles = kvheads * gqa_tiles * owners;
+    plan.blocks = splits * plan.tiles;
+    if (splits > 1) {
+      const std::uint64_t slots =
+          static_cast<std::uint64_t>(owners) * static_cast<std::uint64_t>(kvheads) *
+          static_cast<std::uint64_t>(gqa_tiles) * static_cast<std::uint64_t>(d128_group) *
+          static_cast<std::uint64_t>(splits);
+      plan.scratch = round(slots * 128ULL * sizeof(float)) + round(slots * sizeof(float2));
+    } else {
+      plan.scratch = 0;
+    }
+    return plan;
+  }
+  if (const int d256_group = OwnerD256SplitKGroup(in); d256_group != 0) {
+    OwnerCommonPlan plan;
+    const int heads = static_cast<int>(in.q->ne[2]);
+    const int kvheads = static_cast<int>(in.k[0]->ne[2]);
+    const int owners = static_cast<int>(in.owner_count);
+    const int cells = static_cast<int>(in.mask->ne[0]);
+    const int splits = GroupSplitKCount(device.nsm, kvheads, owners, cells,
+                                        static_cast<int>(in.q->ne[0]), d256_group);
+    plan.gqa = heads / kvheads;
+    plan.group = d256_group;
+    plan.columns = 1;
+    plan.query_tiles = 1;
+    plan.kv_tiles = cells / kGroup4SplitBatch;
+    plan.tiles = kvheads * owners;
+    plan.blocks = splits * plan.tiles;
+    if (splits > 1) {
+      const std::uint64_t slots =
+          static_cast<std::uint64_t>(owners) * static_cast<std::uint64_t>(kvheads) *
+          static_cast<std::uint64_t>(d256_group) * static_cast<std::uint64_t>(splits);
+      plan.scratch = round(slots * static_cast<std::uint64_t>(in.q->ne[0]) * sizeof(float)) +
+                     round(slots * sizeof(float2));
+    } else {
+      plan.scratch = 0;
+    }
+    return plan;
+  }
   OwnerCommonPlan plan;
   if (OwnerGrouped16(in)) {
     plan.group = 16;
@@ -1317,52 +1469,6 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
     return Rejected("owner common MMA exceeds signed stream-K iteration arithmetic");
   plan.tiles = static_cast<int>(tiles);
 
-  const auto round = [](std::uint64_t n) { return (n + 255) / 256 * 256; };
-  if (const int d128_group = OwnerD128SplitKGroup(in); d128_group != 0) {
-    const int heads = static_cast<int>(in.q->ne[2]);
-    const int kvheads = static_cast<int>(in.k[0]->ne[2]);
-    const int gqa_tiles = (heads / kvheads) / d128_group;
-    const int owners = static_cast<int>(in.owner_count);
-    const int cells = static_cast<int>(in.mask->ne[0]);
-    const int splits = D128SplitKCount(device.nsm, kvheads, gqa_tiles, owners, cells, d128_group);
-    plan.group = d128_group;
-    plan.columns = 1;
-    plan.query_tiles = 1;
-    plan.tiles = kvheads * gqa_tiles * owners;
-    plan.blocks = splits * plan.tiles;
-    if (splits > 1) {
-      const std::uint64_t slots =
-          static_cast<std::uint64_t>(owners) * static_cast<std::uint64_t>(kvheads) *
-          static_cast<std::uint64_t>(gqa_tiles) * static_cast<std::uint64_t>(d128_group) *
-          static_cast<std::uint64_t>(splits);
-      plan.scratch = round(slots * 128ULL * sizeof(float)) + round(slots * sizeof(float2));
-    } else {
-      plan.scratch = 0;
-    }
-    return plan;
-  }
-  if (const int d256_group = OwnerD256SplitKGroup(in); d256_group != 0) {
-    const int kvheads = static_cast<int>(in.k[0]->ne[2]);
-    const int owners = static_cast<int>(in.owner_count);
-    const int cells = static_cast<int>(in.mask->ne[0]);
-    const int splits = GroupSplitKCount(device.nsm, kvheads, owners, cells,
-                                        static_cast<int>(in.q->ne[0]), d256_group);
-    plan.group = d256_group;
-    plan.columns = 1;
-    plan.query_tiles = 1;
-    plan.tiles = kvheads * owners;
-    plan.blocks = splits * plan.tiles;
-    if (splits > 1) {
-      const std::uint64_t slots =
-          static_cast<std::uint64_t>(owners) * static_cast<std::uint64_t>(kvheads) *
-          static_cast<std::uint64_t>(d256_group) * static_cast<std::uint64_t>(splits);
-      plan.scratch = round(slots * static_cast<std::uint64_t>(in.q->ne[0]) * sizeof(float)) +
-                     round(slots * sizeof(float2));
-    } else {
-      plan.scratch = 0;
-    }
-    return plan;
-  }
   if (in.bounded_roots) {
     plan.blocks = plan.tiles;
     plan.scratch = round(std::uint64_t(plan.query_tiles) * in.owner_count * sizeof(int));

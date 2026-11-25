@@ -1836,6 +1836,8 @@ bool AcceptsMask(const ex::CapabilityQuery& q) {
 // widest the mask's (the kernel's whole-twelve bounded carriers are not
 // declared: no recipe selects them). 16 or 32 heads or D 512 (Gemma 4's
 // forms) on the GB10 alone.
+bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q);
+
 bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::OwnerAttnParams>(q);
   const auto sources = std::ranges::count_if(
@@ -1872,6 +1874,13 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
   const bool cap50 = a.softcap == 50.0F;
   if (cap50 && (d != 256 || heads != 8 || n != 2 || cohort != 2)) return false;
   const std::uint64_t kv_heads = heads / (d == 256 ? 2 : 8);
+  // Decode at D=256 with a 2-head KV group and enough (kv_head, owner) tiles
+  // to saturate the device routes to the common Split-K FlashDecoding kernel
+  // whenever the common capability accepts the same query (avoiding the
+  // 4-column padded MMA tile's 3/4 wasted query columns and Stream-K fixup).
+  if (d == 256 && rows == 1 && !cap50 && (heads / kv_heads) == 2 && (kv_heads * n) >= 32 &&
+      AcceptsOwnerAttentionCommon(q))
+    return false;
   const std::uint64_t mask_rows = (rows + 31) / 32 * 32;
   if (mf->ne[1] != mask_rows || mf->ne[2] != 1 || mf->ne[3] != n || cells < 256 || cells % 256 != 0)
     return false;
