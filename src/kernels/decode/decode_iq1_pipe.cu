@@ -45,11 +45,9 @@ __device__ __forceinline__ std::uint16_t RawBf16(float v) {
   return *reinterpret_cast<const std::uint16_t*>(&b);
 }
 
-__device__ __forceinline__ std::uint32_t Q1PairBf16(std::uint32_t bits2, std::uint32_t pos,
-                                                    std::uint32_t neg) {
-  const std::uint32_t lo = (bits2 & 1U) != 0U ? pos : neg;
-  const std::uint32_t hi = (bits2 & 2U) != 0U ? pos : neg;
-  return lo | (hi << 16U);
+__device__ __forceinline__ std::uint32_t Q1PairBf16(std::uint32_t bits2, std::uint32_t pos_pair) {
+  const std::uint32_t sign = (((~bits2) & 1U) << 15U) | (((~bits2) & 2U) << 30U);
+  return pos_pair ^ sign;
 }
 
 template <int kBM, int kBN, int kStages>
@@ -182,7 +180,8 @@ __global__ void __launch_bounds__(kIq1PipeThreads, 1) Iq1DensePipeKernel(const A
         const std::uint32_t half = st & 1U;
         const std::uint8_t* const bp =
             b_row_data + (static_cast<std::uint64_t>(blk) * kQ1_0BlockBytes);
-        s_dst[br] = __ldg(reinterpret_cast<const std::uint16_t*>(bp));
+        const std::uint16_t d_raw = __ldg(reinterpret_cast<const std::uint16_t*>(bp));
+        s_dst[br] = RawBf16(__half2float(__ushort_as_half(d_raw)));
         const auto* const qp = reinterpret_cast<const std::uint16_t*>(
             bp + 2U + (half * static_cast<std::uint32_t>(kQ1CodeStride)));
         const std::uint32_t lo = static_cast<std::uint32_t>(__ldg(qp + 0)) |
@@ -235,16 +234,14 @@ __global__ void __launch_bounds__(kIq1PipeThreads, 1) Iq1DensePipeKernel(const A
     const std::uint8_t* const bc_cur = bc_stage(cur);
     const std::uint16_t* const bs_cur = bs_stage(cur);
 
-    std::uint32_t q1_pos[kNt];
-    std::uint32_t q1_neg[kNt];
+    std::uint32_t q1_pos_pair[kNt];
+    uint2 bcode[kNt];
 #pragma unroll
     for (int nt = 0; nt < kNt; ++nt) {
-      const std::uint16_t d_raw = bs_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)];
-      const float d = __half2float(__ushort_as_half(d_raw));
-      const std::uint16_t pos = RawBf16(d);
-      const std::uint16_t neg = static_cast<std::uint16_t>(pos ^ 0x8000U);
-      q1_pos[nt] = pos;
-      q1_neg[nt] = neg;
+      const std::uint32_t brow = row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
+      const std::uint32_t pos = static_cast<std::uint32_t>(bs_cur[brow]);
+      q1_pos_pair[nt] = pos | (pos << 16U);
+      bcode[nt] = *reinterpret_cast<const uint2*>(bc_cur + (brow * kQ1CodeStride));
     }
 
 #pragma unroll
@@ -254,15 +251,14 @@ __global__ void __launch_bounds__(kIq1PipeThreads, 1) Iq1DensePipeKernel(const A
       LdMatrix4(af[0], a_cur + (a_row_base * kIq1PipeBK) + (s_c8 * 8U));
       std::uint32_t b0[kNt];
       std::uint32_t b1[kNt];
+      const std::uint32_t bit_base = (static_cast<std::uint32_t>(kk & 16) + (q * 2U));
 #pragma unroll
       for (int nt = 0; nt < kNt; ++nt) {
-        const std::uint32_t brow = row_b_base + (static_cast<std::uint32_t>(nt) * 8U);
-        const std::uint32_t base = (brow * kQ1CodeStride) + (static_cast<std::uint32_t>(kk) >> 3U);
-        const std::uint32_t shift = q * 2U;
-        const std::uint32_t bits0 = (static_cast<std::uint32_t>(bc_cur[base]) >> shift) & 3U;
-        const std::uint32_t bits1 = (static_cast<std::uint32_t>(bc_cur[base + 1U]) >> shift) & 3U;
-        b0[nt] = Q1PairBf16(bits0, q1_pos[nt], q1_neg[nt]);
-        b1[nt] = Q1PairBf16(bits1, q1_pos[nt], q1_neg[nt]);
+        const std::uint32_t word = (kk < 32) ? bcode[nt].x : bcode[nt].y;
+        const std::uint32_t bits0 = (word >> bit_base) & 3U;
+        const std::uint32_t bits1 = (word >> (bit_base + 8U)) & 3U;
+        b0[nt] = Q1PairBf16(bits0, q1_pos_pair[nt]);
+        b1[nt] = Q1PairBf16(bits1, q1_pos_pair[nt]);
       }
 #pragma unroll
       for (int mt = 0; mt < kMt; ++mt) {

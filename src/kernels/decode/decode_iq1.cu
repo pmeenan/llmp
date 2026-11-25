@@ -803,6 +803,13 @@ __device__ __forceinline__ int Pq2Dot32(std::uint32_t wlo, std::uint32_t whi, co
   return sumi - sum_q;
 }
 
+__device__ __forceinline__ void LoadPq2CodesSmem(const std::uint8_t* sb, std::uint32_t q_off,
+                                                 std::uint32_t& wlo, std::uint32_t& whi) {
+  const auto* qs16 = reinterpret_cast<const std::uint16_t*>(sb + q_off);
+  wlo = static_cast<std::uint32_t>(qs16[0]) | (static_cast<std::uint32_t>(qs16[1]) << 16U);
+  whi = static_cast<std::uint32_t>(qs16[2]) | (static_cast<std::uint32_t>(qs16[3]) << 16U);
+}
+
 // Note: `qs` and `d8_sum_in` / `d8_in` are written by the preceding PDL primary kernel
 // (`QuantizeQ8_1Kernel`). They must NOT be `const __restrict__` or read via `__ldg()`, because
 // nvcc lowers `const __restrict__` kernel args to `LDG.E.*.CONSTANT` (`ld.global.nc`), which
@@ -829,7 +836,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
 #pragma unroll
     for (int t = 0; t < Cols; ++t) acc[o][t] = 0.0f;
   }
-  if constexpr (Cols == 1 && Outs == 1) {
+  if constexpr (Cols <= 4 && Outs == 1) {
     constexpr std::uint32_t kWarpBytes = 8U * kQ1_0BlockBytes;
     constexpr std::uint32_t kTileBytes = 4U * kWarpBytes;
     __shared__ alignas(16) std::uint8_t smem[kVectorWarps][kTileBytes];
@@ -863,12 +870,43 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
           const std::uint32_t q =
               static_cast<std::uint32_t>(qs16[0]) | (static_cast<std::uint32_t>(qs16[1]) << 16U);
           const std::uint32_t c = c_base + (static_cast<std::uint32_t>(u) * 32U) + lane;
-          const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-          const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-          const uint2 meta = d8_sum_in[c];
-          acc[0][0] =
-              fmaf(d1 * __uint_as_float(meta.x),
-                   static_cast<float>(Q1Dot32(q, q0, q1, static_cast<int>(meta.y))), acc[0][0]);
+          if constexpr (Cols == 1) {
+            const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
+            const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
+            const uint2 meta = d8_sum_in[c];
+            acc[0][0] =
+                fmaf(d1 * __uint_as_float(meta.x),
+                     static_cast<float>(Q1Dot32(q, q0, q1, static_cast<int>(meta.y))), acc[0][0]);
+          } else {
+            const int m0 = static_cast<int>((q >> 0U) & kByteOnes);
+            const int m1 = static_cast<int>((q >> 1U) & kByteOnes);
+            const int m2 = static_cast<int>((q >> 2U) & kByteOnes);
+            const int m3 = static_cast<int>((q >> 3U) & kByteOnes);
+            const int m4 = static_cast<int>((q >> 4U) & kByteOnes);
+            const int m5 = static_cast<int>((q >> 5U) & kByteOnes);
+            const int m6 = static_cast<int>((q >> 6U) & kByteOnes);
+            const int m7 = static_cast<int>((q >> 7U) & kByteOnes);
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (static_cast<std::uint32_t>(t) < a.rows) {
+                const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+                const int4 q0 = qs[tc * 2U];
+                const int4 q1 = qs[(tc * 2U) + 1U];
+                const uint2 meta = d8_sum_in[tc];
+                int s = 0;
+                s = __dp4a(m0, q0.x, s);
+                s = __dp4a(m1, q0.y, s);
+                s = __dp4a(m2, q0.z, s);
+                s = __dp4a(m3, q0.w, s);
+                s = __dp4a(m4, q1.x, s);
+                s = __dp4a(m5, q1.y, s);
+                s = __dp4a(m6, q1.z, s);
+                s = __dp4a(m7, q1.w, s);
+                acc[0][t] = fmaf(d1 * __uint_as_float(meta.x),
+                                 static_cast<float>((2 * s) - static_cast<int>(meta.y)), acc[0][t]);
+              }
+            }
+          }
         }
         __syncwarp();
       }
@@ -884,11 +922,18 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
         Q8PdlWait();
         pdl_waited = true;
       }
-      const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-      const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-      const uint2 meta = d8_sum_in[c];
-      acc[0][0] = fmaf(d1 * __uint_as_float(meta.x),
-                       static_cast<float>(Q1Dot32(q, q0, q1, static_cast<int>(meta.y))), acc[0][0]);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        if (static_cast<std::uint32_t>(t) < a.rows) {
+          const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+          const int4 q0 = qs[tc * 2U];
+          const int4 q1 = qs[(tc * 2U) + 1U];
+          const uint2 meta = d8_sum_in[tc];
+          acc[0][t] =
+              fmaf(d1 * __uint_as_float(meta.x),
+                   static_cast<float>(Q1Dot32(q, q0, q1, static_cast<int>(meta.y))), acc[0][t]);
+        }
+      }
     }
   } else {
     for (std::uint32_t c = lane; c < chunks; c += 32U) {
@@ -958,7 +1003,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
       u[o][t] = 0.0f;
     }
   }
-  if constexpr (Cols == 1 && Outs == 1) {
+  if constexpr (Cols <= 4 && Outs == 1) {
     constexpr std::uint32_t kWarpBytes = 8U * kQ1_0BlockBytes;
     constexpr std::uint32_t kTileBytes = 4U * kWarpBytes;
     __shared__ alignas(16) std::uint8_t smem[kVectorWarps][2][kTileBytes];
@@ -1015,13 +1060,19 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
           const std::uint32_t uq =
               static_cast<std::uint32_t>(uqs[0]) | (static_cast<std::uint32_t>(uqs[1]) << 16U);
           const std::uint32_t c = c_base + (static_cast<std::uint32_t>(i) * 32U) + lane;
-          const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-          const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-          const uint2 meta = d8_sum_in[c];
-          const float d8 = __uint_as_float(meta.x);
-          const int sum_q = static_cast<int>(meta.y);
-          g[0][0] = fmaf(dg * d8, static_cast<float>(Q1Dot32(gq, q0, q1, sum_q)), g[0][0]);
-          u[0][0] = fmaf(du * d8, static_cast<float>(Q1Dot32(uq, q0, q1, sum_q)), u[0][0]);
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+              const int4 q0 = qs[tc * 2U];
+              const int4 q1 = qs[(tc * 2U) + 1U];
+              const uint2 meta = d8_sum_in[tc];
+              const float d8 = __uint_as_float(meta.x);
+              const int sum_q = static_cast<int>(meta.y);
+              g[0][t] = fmaf(dg * d8, static_cast<float>(Q1Dot32(gq, q0, q1, sum_q)), g[0][t]);
+              u[0][t] = fmaf(du * d8, static_cast<float>(Q1Dot32(uq, q0, q1, sum_q)), u[0][t]);
+            }
+          }
         }
         __syncwarp();
       }
@@ -1045,13 +1096,19 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
         Q8PdlWait();
         pdl_waited = true;
       }
-      const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-      const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-      const uint2 meta = d8_sum_in[c];
-      const float d8 = __uint_as_float(meta.x);
-      const int sum_q = static_cast<int>(meta.y);
-      g[0][0] = fmaf(dg * d8, static_cast<float>(Q1Dot32(gq, q0, q1, sum_q)), g[0][0]);
-      u[0][0] = fmaf(du * d8, static_cast<float>(Q1Dot32(uq, q0, q1, sum_q)), u[0][0]);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        if (static_cast<std::uint32_t>(t) < a.rows) {
+          const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+          const int4 q0 = qs[tc * 2U];
+          const int4 q1 = qs[(tc * 2U) + 1U];
+          const uint2 meta = d8_sum_in[tc];
+          const float d8 = __uint_as_float(meta.x);
+          const int sum_q = static_cast<int>(meta.y);
+          g[0][t] = fmaf(dg * d8, static_cast<float>(Q1Dot32(gq, q0, q1, sum_q)), g[0][t]);
+          u[0][t] = fmaf(du * d8, static_cast<float>(Q1Dot32(uq, q0, q1, sum_q)), u[0][t]);
+        }
+      }
     }
   } else {
     for (std::uint32_t c = lane; c < chunks; c += 32U) {
@@ -1138,7 +1195,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
 #pragma unroll
     for (int t = 0; t < Cols; ++t) acc[o][t] = 0.0f;
   }
-  if constexpr (Cols == 1 && Outs == 1) {
+  if constexpr (Cols <= 4 && Outs == 1) {
     constexpr std::uint32_t kWarpBytes = 8U * kPq2_0BlockBytes;
     constexpr std::uint32_t kTileBytes = 2U * kWarpBytes;
     __shared__ alignas(16) std::uint8_t smem[kVectorWarps][kTileBytes];
@@ -1168,18 +1225,48 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
           const std::uint8_t* sb = smem[wid] + (static_cast<std::uint32_t>(u) * kWarpBytes);
           const float d2 =
               __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sb + b_off)));
-          const auto* qs16 = reinterpret_cast<const std::uint16_t*>(sb + q_off);
-          const std::uint32_t wlo =
-              static_cast<std::uint32_t>(qs16[0]) | (static_cast<std::uint32_t>(qs16[1]) << 16U);
-          const std::uint32_t whi =
-              static_cast<std::uint32_t>(qs16[2]) | (static_cast<std::uint32_t>(qs16[3]) << 16U);
+          std::uint32_t wlo = 0U;
+          std::uint32_t whi = 0U;
+          LoadPq2CodesSmem(sb, q_off, wlo, whi);
           const std::uint32_t c = c_base + (static_cast<std::uint32_t>(u) * 32U) + lane;
-          const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-          const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-          const uint2 meta = d8_sum_in[c];
-          acc[0][0] = fmaf(d2 * __uint_as_float(meta.x),
-                           static_cast<float>(Pq2Dot32(wlo, whi, q0, q1, static_cast<int>(meta.y))),
-                           acc[0][0]);
+          if constexpr (Cols == 1) {
+            const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
+            const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
+            const uint2 meta = d8_sum_in[c];
+            acc[0][0] =
+                fmaf(d2 * __uint_as_float(meta.x),
+                     static_cast<float>(Pq2Dot32(wlo, whi, q0, q1, static_cast<int>(meta.y))),
+                     acc[0][0]);
+          } else {
+            const int tw0 = static_cast<int>(wlo & kPq2Mask);
+            const int tw1 = static_cast<int>((wlo >> 2U) & kPq2Mask);
+            const int tw2 = static_cast<int>((wlo >> 4U) & kPq2Mask);
+            const int tw3 = static_cast<int>((wlo >> 6U) & kPq2Mask);
+            const int tw4 = static_cast<int>(whi & kPq2Mask);
+            const int tw5 = static_cast<int>((whi >> 2U) & kPq2Mask);
+            const int tw6 = static_cast<int>((whi >> 4U) & kPq2Mask);
+            const int tw7 = static_cast<int>((whi >> 6U) & kPq2Mask);
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (static_cast<std::uint32_t>(t) < a.rows) {
+                const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+                const int4 q0 = qs[tc * 2U];
+                const int4 q1 = qs[(tc * 2U) + 1U];
+                const uint2 meta = d8_sum_in[tc];
+                int sumi = 0;
+                sumi = __dp4a(tw0, q0.x, sumi);
+                sumi = __dp4a(tw1, q0.y, sumi);
+                sumi = __dp4a(tw2, q0.z, sumi);
+                sumi = __dp4a(tw3, q0.w, sumi);
+                sumi = __dp4a(tw4, q1.x, sumi);
+                sumi = __dp4a(tw5, q1.y, sumi);
+                sumi = __dp4a(tw6, q1.z, sumi);
+                sumi = __dp4a(tw7, q1.w, sumi);
+                acc[0][t] = fmaf(d2 * __uint_as_float(meta.x),
+                                 static_cast<float>(sumi - static_cast<int>(meta.y)), acc[0][t]);
+              }
+            }
+          }
         }
         __syncwarp();
       }
@@ -1195,18 +1282,23 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
         const std::uint8_t* sb = smem[wid];
         const float d2 =
             __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sb + b_off)));
-        const auto* qs16 = reinterpret_cast<const std::uint16_t*>(sb + q_off);
-        const std::uint32_t wlo =
-            static_cast<std::uint32_t>(qs16[0]) | (static_cast<std::uint32_t>(qs16[1]) << 16U);
-        const std::uint32_t whi =
-            static_cast<std::uint32_t>(qs16[2]) | (static_cast<std::uint32_t>(qs16[3]) << 16U);
+        std::uint32_t wlo = 0U;
+        std::uint32_t whi = 0U;
+        LoadPq2CodesSmem(sb, q_off, wlo, whi);
         const std::uint32_t c = c_base + lane;
-        const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-        const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-        const uint2 meta = d8_sum_in[c];
-        acc[0][0] = fmaf(d2 * __uint_as_float(meta.x),
-                         static_cast<float>(Pq2Dot32(wlo, whi, q0, q1, static_cast<int>(meta.y))),
-                         acc[0][0]);
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) {
+          if (static_cast<std::uint32_t>(t) < a.rows) {
+            const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+            const int4 q0 = qs[tc * 2U];
+            const int4 q1 = qs[(tc * 2U) + 1U];
+            const uint2 meta = d8_sum_in[tc];
+            acc[0][t] =
+                fmaf(d2 * __uint_as_float(meta.x),
+                     static_cast<float>(Pq2Dot32(wlo, whi, q0, q1, static_cast<int>(meta.y))),
+                     acc[0][t]);
+          }
+        }
         c_base += 32U;
       }
     }
@@ -1223,16 +1315,22 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
         Q8PdlWait();
         pdl_waited = true;
       }
-      const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-      const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-      const uint2 meta = d8_sum_in[c];
-      acc[0][0] =
-          fmaf(d2 * __uint_as_float(meta.x),
-               static_cast<float>(Pq2Dot32(wlo, whi, q0, q1, static_cast<int>(meta.y))), acc[0][0]);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        if (static_cast<std::uint32_t>(t) < a.rows) {
+          const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+          const int4 q0 = qs[tc * 2U];
+          const int4 q1 = qs[(tc * 2U) + 1U];
+          const uint2 meta = d8_sum_in[tc];
+          acc[0][t] = fmaf(d2 * __uint_as_float(meta.x),
+                           static_cast<float>(Pq2Dot32(wlo, whi, q0, q1, static_cast<int>(meta.y))),
+                           acc[0][t]);
+        }
+      }
     }
   } else if constexpr (Cols <= 4) {
     constexpr std::uint32_t kWarpBytes = 8U * kPq2_0BlockBytes;
-    __shared__ alignas(16) std::uint8_t smem[4][2][kWarpBytes];
+    __shared__ alignas(16) std::uint8_t smem[4][2U * kWarpBytes];
     const bool aligned16 = ((Outs % 2) == 0) &&
                            ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) &&
                            ((a.w.row_bytes & 15U) == 0U);
@@ -1278,14 +1376,12 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
               const int o = p + k;
-              const std::uint8_t* sb = smem[wid][k];
+              const std::uint8_t* sb = smem[wid] + (static_cast<std::uint32_t>(k) * kWarpBytes);
               const float d2 = __half2float(
                   __ushort_as_half(*reinterpret_cast<const unsigned short*>(sb + b_off)));
-              const auto* qs16 = reinterpret_cast<const std::uint16_t*>(sb + q_off);
-              const std::uint32_t wlo = static_cast<std::uint32_t>(qs16[0]) |
-                                        (static_cast<std::uint32_t>(qs16[1]) << 16U);
-              const std::uint32_t whi = static_cast<std::uint32_t>(qs16[2]) |
-                                        (static_cast<std::uint32_t>(qs16[3]) << 16U);
+              std::uint32_t wlo = 0U;
+              std::uint32_t whi = 0U;
+              LoadPq2CodesSmem(sb, q_off, wlo, whi);
               const int tw0 = static_cast<int>(wlo & kPq2Mask);
               const int tw1 = static_cast<int>((wlo >> 2U) & kPq2Mask);
               const int tw2 = static_cast<int>((wlo >> 4U) & kPq2Mask);
@@ -1448,7 +1544,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
       u[o][t] = 0.0f;
     }
   }
-  if constexpr (Cols == 1 && Outs == 1) {
+  if constexpr (Cols <= 4 && Outs == 1) {
     constexpr std::uint32_t kWarpBytes = 8U * kPq2_0BlockBytes;
     constexpr std::uint32_t kTileBytes = 2U * kWarpBytes;
     __shared__ alignas(16) std::uint8_t smem[4][2][kTileBytes];
@@ -1473,17 +1569,18 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
         const auto* up128 = reinterpret_cast<const uint4*>(up + off);
         const uint4 gv0 = __ldg(gp128 + lane);
         const uint4 uv0 = __ldg(up128 + lane);
-        uint4 gv1{};
-        uint4 uv1{};
-        if (lane < 2U) {
-          gv1 = __ldg(gp128 + 32U + lane);
-          uv1 = __ldg(up128 + 32U + lane);
+        uint4 tail{};
+        if (lane < 4U) {
+          tail = (lane < 2U) ? __ldg(gp128 + 32U + lane) : __ldg(up128 + 30U + lane);
         }
         gs128[lane] = gv0;
         us128[lane] = uv0;
-        if (lane < 2U) {
-          gs128[32U + lane] = gv1;
-          us128[32U + lane] = uv1;
+        if (lane < 4U) {
+          if (lane < 2U) {
+            gs128[32U + lane] = tail;
+          } else {
+            us128[30U + lane] = tail;
+          }
         }
         if (!pdl_waited) {
           Q8PdlWait();
@@ -1496,26 +1593,30 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
           const std::uint8_t* ub = smem[wid][1] + (static_cast<std::uint32_t>(i) * kWarpBytes);
           const float dg =
               __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(gb + b_off)));
-          const auto* gqs = reinterpret_cast<const std::uint16_t*>(gb + q_off);
-          const std::uint32_t gwlo =
-              static_cast<std::uint32_t>(gqs[0]) | (static_cast<std::uint32_t>(gqs[1]) << 16U);
-          const std::uint32_t gwhi =
-              static_cast<std::uint32_t>(gqs[2]) | (static_cast<std::uint32_t>(gqs[3]) << 16U);
+          std::uint32_t gwlo = 0U;
+          std::uint32_t gwhi = 0U;
+          LoadPq2CodesSmem(gb, q_off, gwlo, gwhi);
           const float du =
               __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(ub + b_off)));
-          const auto* uqs = reinterpret_cast<const std::uint16_t*>(ub + q_off);
-          const std::uint32_t uwlo =
-              static_cast<std::uint32_t>(uqs[0]) | (static_cast<std::uint32_t>(uqs[1]) << 16U);
-          const std::uint32_t uwhi =
-              static_cast<std::uint32_t>(uqs[2]) | (static_cast<std::uint32_t>(uqs[3]) << 16U);
+          std::uint32_t uwlo = 0U;
+          std::uint32_t uwhi = 0U;
+          LoadPq2CodesSmem(ub, q_off, uwlo, uwhi);
           const std::uint32_t c = c_base + (static_cast<std::uint32_t>(i) * 32U) + lane;
-          const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-          const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-          const uint2 meta = d8_sum_in[c];
-          const float d8 = __uint_as_float(meta.x);
-          const int sum_q = static_cast<int>(meta.y);
-          g[0][0] = fmaf(dg * d8, static_cast<float>(Pq2Dot32(gwlo, gwhi, q0, q1, sum_q)), g[0][0]);
-          u[0][0] = fmaf(du * d8, static_cast<float>(Pq2Dot32(uwlo, uwhi, q0, q1, sum_q)), u[0][0]);
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+              const int4 q0 = qs[tc * 2U];
+              const int4 q1 = qs[(tc * 2U) + 1U];
+              const uint2 meta = d8_sum_in[tc];
+              const float d8 = __uint_as_float(meta.x);
+              const int sum_q = static_cast<int>(meta.y);
+              g[0][t] =
+                  fmaf(dg * d8, static_cast<float>(Pq2Dot32(gwlo, gwhi, q0, q1, sum_q)), g[0][t]);
+              u[0][t] =
+                  fmaf(du * d8, static_cast<float>(Pq2Dot32(uwlo, uwhi, q0, q1, sum_q)), u[0][t]);
+            }
+          }
         }
         __syncwarp();
       }
@@ -1541,26 +1642,30 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
         const std::uint8_t* ub = smem[wid][1];
         const float dg =
             __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(gb + b_off)));
-        const auto* gqs = reinterpret_cast<const std::uint16_t*>(gb + q_off);
-        const std::uint32_t gwlo =
-            static_cast<std::uint32_t>(gqs[0]) | (static_cast<std::uint32_t>(gqs[1]) << 16U);
-        const std::uint32_t gwhi =
-            static_cast<std::uint32_t>(gqs[2]) | (static_cast<std::uint32_t>(gqs[3]) << 16U);
+        std::uint32_t gwlo = 0U;
+        std::uint32_t gwhi = 0U;
+        LoadPq2CodesSmem(gb, q_off, gwlo, gwhi);
         const float du =
             __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(ub + b_off)));
-        const auto* uqs = reinterpret_cast<const std::uint16_t*>(ub + q_off);
-        const std::uint32_t uwlo =
-            static_cast<std::uint32_t>(uqs[0]) | (static_cast<std::uint32_t>(uqs[1]) << 16U);
-        const std::uint32_t uwhi =
-            static_cast<std::uint32_t>(uqs[2]) | (static_cast<std::uint32_t>(uqs[3]) << 16U);
+        std::uint32_t uwlo = 0U;
+        std::uint32_t uwhi = 0U;
+        LoadPq2CodesSmem(ub, q_off, uwlo, uwhi);
         const std::uint32_t c = c_base + lane;
-        const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-        const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-        const uint2 meta = d8_sum_in[c];
-        const float d8 = __uint_as_float(meta.x);
-        const int sum_q = static_cast<int>(meta.y);
-        g[0][0] = fmaf(dg * d8, static_cast<float>(Pq2Dot32(gwlo, gwhi, q0, q1, sum_q)), g[0][0]);
-        u[0][0] = fmaf(du * d8, static_cast<float>(Pq2Dot32(uwlo, uwhi, q0, q1, sum_q)), u[0][0]);
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) {
+          if (static_cast<std::uint32_t>(t) < a.rows) {
+            const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+            const int4 q0 = qs[tc * 2U];
+            const int4 q1 = qs[(tc * 2U) + 1U];
+            const uint2 meta = d8_sum_in[tc];
+            const float d8 = __uint_as_float(meta.x);
+            const int sum_q = static_cast<int>(meta.y);
+            g[0][t] =
+                fmaf(dg * d8, static_cast<float>(Pq2Dot32(gwlo, gwhi, q0, q1, sum_q)), g[0][t]);
+            u[0][t] =
+                fmaf(du * d8, static_cast<float>(Pq2Dot32(uwlo, uwhi, q0, q1, sum_q)), u[0][t]);
+          }
+        }
         c_base += 32U;
       }
     }
@@ -1587,17 +1692,23 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
         Q8PdlWait();
         pdl_waited = true;
       }
-      const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
-      const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
-      const uint2 meta = d8_sum_in[c];
-      const float d8 = __uint_as_float(meta.x);
-      const int sum_q = static_cast<int>(meta.y);
-      g[0][0] = fmaf(dg * d8, static_cast<float>(Pq2Dot32(gwlo, gwhi, q0, q1, sum_q)), g[0][0]);
-      u[0][0] = fmaf(du * d8, static_cast<float>(Pq2Dot32(uwlo, uwhi, q0, q1, sum_q)), u[0][0]);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        if (static_cast<std::uint32_t>(t) < a.rows) {
+          const std::uint64_t tc = (static_cast<std::uint64_t>(t) * chunks) + c;
+          const int4 q0 = qs[tc * 2U];
+          const int4 q1 = qs[(tc * 2U) + 1U];
+          const uint2 meta = d8_sum_in[tc];
+          const float d8 = __uint_as_float(meta.x);
+          const int sum_q = static_cast<int>(meta.y);
+          g[0][t] = fmaf(dg * d8, static_cast<float>(Pq2Dot32(gwlo, gwhi, q0, q1, sum_q)), g[0][t]);
+          u[0][t] = fmaf(du * d8, static_cast<float>(Pq2Dot32(uwlo, uwhi, q0, q1, sum_q)), u[0][t]);
+        }
+      }
     }
   } else if constexpr (Cols <= 4) {
     constexpr std::uint32_t kWarpBytes = 8U * kPq2_0BlockBytes;
-    __shared__ alignas(16) std::uint8_t smem[4][2][kWarpBytes];
+    __shared__ alignas(16) std::uint8_t smem[4][2U * kWarpBytes];
     const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) &&
                            ((a.w.row_bytes & 15U) == 0U) &&
                            ((reinterpret_cast<std::uintptr_t>(a.w2.data) & 15U) == 0U) &&
@@ -1643,22 +1754,18 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
           s128[lane] = v0;
           if (lane < 2U) s128[32U + lane] = v1;
           __syncwarp();
-          const std::uint8_t* gb = smem[wid][0];
-          const std::uint8_t* ub = smem[wid][1];
+          const std::uint8_t* gb = smem[wid];
+          const std::uint8_t* ub = smem[wid] + kWarpBytes;
           const float dg =
               __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(gb + b_off)));
-          const auto* gqs = reinterpret_cast<const std::uint16_t*>(gb + q_off);
-          const std::uint32_t gwlo =
-              static_cast<std::uint32_t>(gqs[0]) | (static_cast<std::uint32_t>(gqs[1]) << 16U);
-          const std::uint32_t gwhi =
-              static_cast<std::uint32_t>(gqs[2]) | (static_cast<std::uint32_t>(gqs[3]) << 16U);
+          std::uint32_t gwlo = 0U;
+          std::uint32_t gwhi = 0U;
+          LoadPq2CodesSmem(gb, q_off, gwlo, gwhi);
           const float du =
               __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(ub + b_off)));
-          const auto* uqs = reinterpret_cast<const std::uint16_t*>(ub + q_off);
-          const std::uint32_t uwlo =
-              static_cast<std::uint32_t>(uqs[0]) | (static_cast<std::uint32_t>(uqs[1]) << 16U);
-          const std::uint32_t uwhi =
-              static_cast<std::uint32_t>(uqs[2]) | (static_cast<std::uint32_t>(uqs[3]) << 16U);
+          std::uint32_t uwlo = 0U;
+          std::uint32_t uwhi = 0U;
+          LoadPq2CodesSmem(ub, q_off, uwlo, uwhi);
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
@@ -1861,7 +1968,7 @@ Status LaunchQuantizeQ8_1(const Args& a, const Q8ScratchViews& v, cudaStream_t s
 template <int Cols, int Outs>
 Status LaunchQ1_0VectorQ8Form(const Args& a, const Q8ScratchViews& v, cudaStream_t s) {
   const std::uint32_t warps = (Outs == 1 && a.outputs <= 128U)    ? 1U
-                              : (Cols == 1)                       ? 4U
+                              : (Cols <= 4 && Outs == 1)          ? 4U
                               : (Outs >= 8 && a.outputs <= 2048U) ? 2U
                               : (Outs <= 4 && a.outputs >= 4096U) ? 8U
                                                                   : 4U;
@@ -1879,7 +1986,10 @@ Status LaunchQ1_0VectorQ8(const Args& a, Stream stream) {
     if (a.rows <= 2) return LaunchQ1_0VectorQ8Form<2, 1>(a, v, s);
     if (a.rows <= 4) return LaunchQ1_0VectorQ8Form<4, 1>(a, v, s);
   }
-  if (a.rows <= 2) return LaunchQ1_0VectorQ8Form<2, 8>(a, v, s);
+  if (a.rows <= 2) {
+    if (a.w.k >= 8192U) return LaunchQ1_0VectorQ8Form<2, 1>(a, v, s);
+    return LaunchQ1_0VectorQ8Form<2, 8>(a, v, s);
+  }
   if (a.rows <= 4) return LaunchQ1_0VectorQ8Form<4, 8>(a, v, s);
   if (a.rows <= 8) return LaunchQ1_0VectorQ8Form<8, 2>(a, v, s);
   return LaunchQ1_0VectorQ8Form<16, 2>(a, v, s);
@@ -1887,7 +1997,7 @@ Status LaunchQ1_0VectorQ8(const Args& a, Stream stream) {
 
 template <int Cols, int Outs>
 Status LaunchQ1_0VectorGluQ8Form(const Args& a, const Q8ScratchViews& v, cudaStream_t s) {
-  const std::uint32_t warps = (Cols == 1)                         ? 4U
+  const std::uint32_t warps = (Cols <= 4 && Outs == 1)            ? 4U
                               : (Outs >= 4 && a.outputs <= 1024U) ? 2U
                               : (a.outputs >= 4096U)              ? 8U
                                                                   : 4U;
@@ -1902,8 +2012,8 @@ Status LaunchQ1_0VectorGluQ8(const Args& a, Stream stream) {
   const auto v = ViewsOfQ8Scratch(a);
   if (auto ok = LaunchQuantizeQ8_1<true>(a, v, s); !ok) return ok;
   if (a.rows <= 1) return LaunchQ1_0VectorGluQ8Form<1, 1>(a, v, s);
-  if (a.rows <= 2) return LaunchQ1_0VectorGluQ8Form<2, 4>(a, v, s);
-  if (a.rows <= 4) return LaunchQ1_0VectorGluQ8Form<4, 4>(a, v, s);
+  if (a.rows <= 2) return LaunchQ1_0VectorGluQ8Form<2, 1>(a, v, s);
+  if (a.rows <= 4) return LaunchQ1_0VectorGluQ8Form<4, 1>(a, v, s);
   if (a.rows <= 8) return LaunchQ1_0VectorGluQ8Form<8, 2>(a, v, s);
   return LaunchQ1_0VectorGluQ8Form<16, 1>(a, v, s);
 }
@@ -1925,12 +2035,13 @@ Status LaunchPq2_0VectorQ8(const Args& a, Stream stream) {
   const auto v = ViewsOfQ8Scratch(a);
   if (auto ok = LaunchQuantizeQ8_1<false>(a, v, s); !ok) return ok;
   if (a.rows <= 1) return LaunchPq2_0VectorQ8Form<1, 1>(a, v, s);
-  if (a.outputs <= 128U) {
-    if (a.rows <= 2) return LaunchPq2_0VectorQ8Form<2, 1>(a, v, s);
-    if (a.rows <= 4) return LaunchPq2_0VectorQ8Form<4, 1>(a, v, s);
+  if (a.rows <= 2) return LaunchPq2_0VectorQ8Form<2, 1>(a, v, s);
+  if (a.rows <= 4) {
+    if (a.outputs <= 128U || a.outputs >= 8192U || a.w.k >= 8192U) {
+      return LaunchPq2_0VectorQ8Form<4, 1>(a, v, s);
+    }
+    return LaunchPq2_0VectorQ8Form<4, 4>(a, v, s);
   }
-  if (a.rows <= 2) return LaunchPq2_0VectorQ8Form<2, 4>(a, v, s);
-  if (a.rows <= 4) return LaunchPq2_0VectorQ8Form<4, 4>(a, v, s);
   if (a.rows <= 8) return LaunchPq2_0VectorQ8Form<8, 2>(a, v, s);
   return LaunchPq2_0VectorQ8Form<16, 2>(a, v, s);
 }
@@ -1949,8 +2060,8 @@ Status LaunchPq2_0VectorGluQ8(const Args& a, Stream stream) {
   const auto v = ViewsOfQ8Scratch(a);
   if (auto ok = LaunchQuantizeQ8_1<false>(a, v, s); !ok) return ok;
   if (a.rows <= 1) return LaunchPq2_0VectorGluQ8Form<1, 1>(a, v, s);
-  if (a.rows <= 2) return LaunchPq2_0VectorGluQ8Form<2, 2>(a, v, s);
-  if (a.rows <= 4) return LaunchPq2_0VectorGluQ8Form<4, 2>(a, v, s);
+  if (a.rows <= 2) return LaunchPq2_0VectorGluQ8Form<2, 1>(a, v, s);
+  if (a.rows <= 4) return LaunchPq2_0VectorGluQ8Form<4, 1>(a, v, s);
   if (a.rows <= 8) return LaunchPq2_0VectorGluQ8Form<8, 2>(a, v, s);
   return LaunchPq2_0VectorGluQ8Form<16, 1>(a, v, s);
 }
@@ -2005,12 +2116,9 @@ __global__ void __launch_bounds__(256) DequantRowsPq2_0Kernel(const DequantRowsA
     const std::uint16_t d_raw = __ldg(reinterpret_cast<const std::uint16_t*>(b));
     const float d = __half2float(__ushort_as_half(d_raw));
     const std::uint16_t pos = std::is_same_v<T, __half> ? d_raw : Raw16(FromFloat<T>(d));
-    const std::uint16_t lut[4] = {
-        static_cast<std::uint16_t>(pos ^ 0x8000U),
-        Raw16(FromFloat<T>(0.0f * d)),
-        pos,
-        Raw16(FromFloat<T>(2.0f * d)),
-    };
+    const std::uint16_t neg = static_cast<std::uint16_t>(pos ^ 0x8000U);
+    const std::uint16_t zero = Raw16(FromFloat<T>(0.0f * d));
+    const std::uint16_t two = Raw16(FromFloat<T>(2.0f * d));
     const std::uint32_t codes =
         __ldg(reinterpret_cast<const std::uint16_t*>(b + 2U + ((g & 15U) * 2U)));
     union {
@@ -2019,7 +2127,8 @@ __global__ void __launch_bounds__(256) DequantRowsPq2_0Kernel(const DequantRowsA
     } packed;
 #pragma unroll
     for (std::uint32_t j = 0; j < 8U; ++j) {
-      packed.h[j] = lut[(codes >> (2U * j)) & 3U];
+      const std::uint32_t c = (codes >> (2U * j)) & 3U;
+      packed.h[j] = (c == 0U) ? neg : ((c == 1U) ? zero : ((c == 2U) ? pos : two));
     }
     out[(static_cast<std::uint64_t>(r) * groups) + g] = packed.q;
   }
