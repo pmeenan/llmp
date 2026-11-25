@@ -980,7 +980,7 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
 
 bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.arch != 121 || q.rows < 2 || q.rows > 4 ||
+  if (!Built(q) || !p || q.row_invariant || q.arch != 121 || q.rows < 1 || q.rows > 4 ||
       q.k < 256 || (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
@@ -5771,7 +5771,7 @@ constexpr ex::Capability Bf16VectorProduct() {
 
 constexpr ex::Capability Bf16Vec128Product() {
   auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, false, {},
-                 4, {.min_rows = 2, .max_rows = 4, .k_multiple = 8, .n_multiple = 1});
+                 4, {.min_rows = 1, .max_rows = 4, .k_multiple = 8, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }
@@ -5979,7 +5979,7 @@ const std::array kEntries = {
           "; a D-092 exact verify's quantized product of 1..8 columns, each with the "
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
     Entry{kMulMatBf16Vec, Bf16Vec128Product(),
-          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 2..4 rows"},
+          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..4 rows"},
     Entry{kMulMatVecFRows, Bf16VectorProduct(),
           "; exact output-typed tuning; packed BF16/F32/F32 product, 1..8 physical columns"},
     Entry{"ggml.mul_mat.mmvf",

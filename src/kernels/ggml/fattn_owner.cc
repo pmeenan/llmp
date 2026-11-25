@@ -103,6 +103,18 @@ std::expected<detail::OwnerPartition, KernelFailure> detail::PlanOwnerPartition(
     const auto loss = rounded > 0 ? 100 * (raw - rounded) / raw : 100;
     return static_cast<int>(loss <= 5 ? rounded : raw);
   };
+  if (query_tiles == 0 && !wide_kv && logical_cohort <= 4) {
+    // Match solo flash_attn_ext's Stream-K split count per owner so joined
+    // single-row decode waves preserve bit-identical softmax reduction order
+    // across C1/C2/C3/C4 without splitting into separate per-owner launches.
+    const int solo = grid(1);
+    const auto blocks = static_cast<std::int64_t>(solo) * logical_cohort;
+    if (blocks <= std::numeric_limits<int>::max()) {
+      return OwnerPartition{.cohort_blocks = static_cast<int>(blocks),
+                            .quad_blocks = static_cast<int>(blocks),
+                            .effective_cohort = logical_cohort};
+    }
+  }
   if (logical_cohort == 2 || logical_cohort == 3 || PartialOwnerCohort(logical_cohort)) {
     const auto blocks = grid(logical_cohort);
     return OwnerPartition{
@@ -112,6 +124,14 @@ std::expected<detail::OwnerPartition, KernelFailure> detail::PlanOwnerPartition(
   auto blocks = grid(cohort);
   if (blocks % static_cast<int>(cohort / 4) != 0) {
     cohort = 4;
+    if (query_tiles == 0 && !wide_kv) {
+      const auto solo_four = static_cast<std::int64_t>(grid(1)) * 4;
+      if (solo_four <= std::numeric_limits<int>::max()) {
+        return OwnerPartition{.cohort_blocks = static_cast<int>(solo_four),
+                              .quad_blocks = static_cast<int>(solo_four),
+                              .effective_cohort = 4U};
+      }
+    }
     blocks = grid(cohort);
   }
   return OwnerPartition{.cohort_blocks = blocks,

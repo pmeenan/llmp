@@ -1358,8 +1358,11 @@ TEST(GgmlLowerQwen38Test, DeclaredW4a4SelectsTheNvfp4GemmOnlyWhereItIsNamed) {
   // checkpoint's W4A16 linear) keeps the W4A16 products.
   EXPECT_NE(chosen(2048, true, Layout::kSplit, true, Gb10(), false), gemm);
   // From N 5120 the W4A4 GEMM takes a declared weight from 4 rows on (K 5120
-  // N 5120), not at 3.
+  // N 5120), not at 3; stored scale_atoms with K > 8192 and N >= 5120 take it
+  // from 1 row so C1..C4 stay on the same W4A4 precision.
   EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120), 4U);
+  EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120, Layout::kScaleAtoms, 21504), 1U);
+  EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120, Layout::kScaleAtoms, 5120), 5U);
   EXPECT_EQ(chosen(4, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);
   EXPECT_NE(chosen(3, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);
   pl::DeviceFacts no_fp4 = Gb10();
@@ -4430,4 +4433,34 @@ TEST(GgmlLowerQwen38Test, Bf16LoweringFusionsRespectKeepAndViews) {
       EXPECT_EQ(separate_bf16, 0U);
     }
   }
+}
+
+TEST(GgmlLowerQwen38Test, D256Gqa2SingleRowLowersToMmaGqa2ForOwnerParity) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const kn::Addresses addresses{};
+  ir::Builder b;
+  b.SetOwner(0);
+  const ir::TensorId q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, 1, 16, 1})));
+  const ir::TensorId k = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({256, 1024, 8, 1})));
+  const ir::TensorId v = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({256, 1024, 8, 1})));
+  const ir::TensorId mask = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({1024, 32, 1, 1})));
+  b.Output(b.Attention(q, k, v, mask, {}, {.scale = 1.0F}));
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+  const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), {}};
+  auto plan = pl::Plan(graph->Clone(), registry, Gb10(), {});
+  ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+  kg::DeviceChoices dev = Device();
+  dev.flash_attn_vec256 = [](const ggml_tensor*) { return true; };
+  auto lowered = kg::LowerStep({*plan, io, addresses}, registry, dev);
+  ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+  bool found_mma_gqa2 = false;
+  for (const auto& step : lowered->plan.steps) {
+    if (step.operation == ir::Primitive(ir::Op::kAttention)) {
+      EXPECT_EQ(step.implementation, kg::kFlashAttnMmaGqa2Name);
+      found_mma_gqa2 = true;
+    }
+  }
+  EXPECT_TRUE(found_mma_gqa2);
 }

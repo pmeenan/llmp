@@ -5451,7 +5451,7 @@ TEST(FlashAttnOwnersPartitionTest, LargerQueryTilesDoNotWidenTheKvOrDecodeBounds
 }
 
 TEST(FlashAttnOwnersPartitionTest, WholeTilePreferenceMatchesTheReleaseEfficiencyBoundary) {
-  for (const std::uint32_t cohort : {2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U}) {
+  for (const std::uint32_t cohort : {5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U}) {
     const int tiles = 4 * static_cast<int>(cohort);
     const auto whole = kg::detail::PlanOwnerPartition(tiles, 16, 4, cohort, true);
     ASSERT_TRUE(whole) << whole.error().detail;
@@ -5472,6 +5472,21 @@ TEST(FlashAttnOwnersPartitionTest, WholeTilePreferenceMatchesTheReleaseEfficienc
   EXPECT_NE(below->cohort_blocks, 48);     // 73 percent, stream-K (four-root fallback)
 }
 
+TEST(FlashAttnOwnersPartitionTest, SingleRowDecodeMatchesSoloSplitPerOwner) {
+  // Single-row decode cohorts C2/C3/C4 preserve solo flash_attn_ext's exact
+  // Stream-K split count per owner so softmax reduction order is cohort-invariant.
+  for (const int tiles_per_owner : {4, 8, 16}) {
+    const int solo = std::min(96, 4 * tiles_per_owner);
+    for (const std::uint32_t cohort : {2U, 3U, 4U}) {
+      const auto part = kg::detail::PlanOwnerPartition(96, 4, tiles_per_owner, cohort, true);
+      ASSERT_TRUE(part) << part.error().detail;
+      EXPECT_EQ(part->effective_cohort, cohort);
+      EXPECT_EQ(part->cohort_blocks, solo * static_cast<int>(cohort));
+      EXPECT_EQ(part->quad_blocks, solo * static_cast<int>(cohort));
+    }
+  }
+}
+
 TEST(FlashAttnOwnersPartitionTest, NonDivisibleTwelveStreamGridPreservesFourRootGeometry) {
   // A real provider with this occupancy limit cannot split the original
   // twelve-stream grid into three integral block ranges. Preserve the
@@ -5480,7 +5495,7 @@ TEST(FlashAttnOwnersPartitionTest, NonDivisibleTwelveStreamGridPreservesFourRoot
   const auto twelve = kg::detail::PlanOwnerPartition(47, 4, 16, 12);
   ASSERT_TRUE(four);
   ASSERT_TRUE(twelve);
-  ASSERT_EQ(four->cohort_blocks, 47);
+  ASSERT_EQ(four->cohort_blocks, 47 * 4);
   EXPECT_EQ(twelve->effective_cohort, 4U);
   EXPECT_EQ(twelve->cohort_blocks, four->cohort_blocks);
   EXPECT_EQ(twelve->quad_blocks, four->quad_blocks);

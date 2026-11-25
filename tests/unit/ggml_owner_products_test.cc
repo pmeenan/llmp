@@ -1196,4 +1196,36 @@ TEST(GgmlBf16VectorSelectionTest, OptionEnablesUnpinnedShapeWithoutTuning) {
   EXPECT_TRUE(capability->accepts(query));
 }
 
+TEST(GgmlBf16VectorSelectionTest, Bf16Vec128AcceptsSingleRowForBatchParity) {
+  const auto* capability = kg::CapabilityOf("llmp.mul_mat.bf16_vec");
+  ASSERT_NE(capability, nullptr);
+  ir::ProductParams params{};
+  for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL}) {
+    std::array operands{
+        ex::OperandFormat{.operand = 0,
+                          .encoding = Encoding::kBF16,
+                          .ne = {2816, 2048, 1, 1},
+                          .memory = ex::OperandMemory{{2, 5632, 5632 * 2048, 5632 * 2048}, 0, 256}},
+        ex::OperandFormat{
+            .operand = 1,
+            .encoding = Encoding::kF32,
+            .ne = {2816, rows, 1, 1},
+            .memory = ex::OperandMemory{{4, 2816 * 4, 2816 * 4 * rows, 2816 * 4 * rows}, 0, 256}},
+        ex::OperandFormat{
+            .operand = ex::kOutputOperand,
+            .encoding = Encoding::kF32,
+            .ne = {2048, rows, 1, 1},
+            .memory = ex::OperandMemory{{4, 2048 * 4, 2048 * 4 * rows, 2048 * 4 * rows}, 0, 256}}};
+    const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
+                                    .operands = operands,
+                                    .rows = rows,
+                                    .k = 2816,
+                                    .n = 2048,
+                                    .arch = 121,
+                                    .tuned = {},
+                                    .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_TRUE(capability->accepts(query)) << "rows=" << rows;
+  }
+}
+
 }  // namespace
