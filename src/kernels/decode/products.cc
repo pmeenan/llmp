@@ -733,6 +733,39 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     a.y_stride = p.y_stride;
     return LaunchAffineDensePipe(a, stream);
   }
+  // Fused 4-bit zero-point F16 affine dense prefill MMA kernel (AWQ/GPTQ) for
+  // medium-M prefill (64..1024 rows) on sm_121: avoids writing/reading 4x
+  // dequantized F16 weights through DRAM when memory-bandwidth bound.
+  if (id == DecoderId::kAffineSplit && f16 && !bf16_input && !bf16_output &&
+      AffineDensePipeF16ZpFits(*op) && AffineDeviceArch() == 121 && p.rows >= 64U &&
+      p.rows <= 1024U) {
+    const std::uint64_t x_f16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
+    if (p.scratch != nullptr && p.scratch_bytes >= x_f16_bytes && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, x_f16_bytes, p.x, p.rows * p.x_stride * 4U) &&
+        Apart(p.scratch, x_f16_bytes, p.y, p.rows * p.y_stride * 4U)) {
+      if (auto ok = LaunchConvertInput({.x = p.x,
+                                        .rows = static_cast<std::uint32_t>(p.rows),
+                                        .x_stride = p.x_stride,
+                                        .k = op->k,
+                                        .order = nullptr,
+                                        .out = p.scratch,
+                                        .f16 = true},
+                                       stream);
+          !ok) {
+        return ok;
+      }
+      Args a;
+      a.w = *op;
+      a.first = static_cast<std::uint32_t>(p.first);
+      a.outputs = static_cast<std::uint32_t>(p.outputs);
+      a.rows = static_cast<std::uint32_t>(p.rows);
+      a.x_bf16 = p.scratch;
+      a.x_stride = op->k;
+      a.y = p.y;
+      a.y_stride = p.y_stride;
+      return LaunchAffineDensePipeF16Zp(a, stream);
+    }
+  }
   const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows, bf16_input);
   const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
   const std::uint64_t x_span_bytes = bf16_input ? (p.rows * op->k * 2) : (p.rows * p.x_stride * 4);
@@ -861,12 +894,19 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
       p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
       p.outputs > uop->rows - p.up_first)
     return Refused("dequant gemm glu: rows or outputs out of range");
-  if (p.gate.format.params.f16_activations || p.up.format.params.f16_activations ||
-      !AffineDensePipeFits(*gop) || !AffineDensePipeFits(*uop) || AffineDeviceArch() != 121)
+  const bool f16_zp = p.gate.format.params.f16_activations && p.up.format.params.f16_activations &&
+                      AffineDensePipeF16ZpFits(*gop) && AffineDensePipeF16ZpFits(*uop) &&
+                      AffineDeviceArch() == 121;
+  const bool bf16_bias = !p.gate.format.params.f16_activations &&
+                         !p.up.format.params.f16_activations && AffineDensePipeFits(*gop) &&
+                         AffineDensePipeFits(*uop) && AffineDeviceArch() == 121;
+  if (!f16_zp && !bf16_bias)
     return Refused(
-        "dequant gemm glu: requires 4-bit bias-mode BF16 affine with K multiple of 64 on sm_121");
+        "dequant gemm glu: requires 4-bit bias-mode BF16 or zero-point F16 affine on sm_121");
   const bool bf16_in = p.x_bf16 != nullptr;
   const bool bf16_out = p.y_bf16 != nullptr;
+  if (f16_zp && (bf16_in || bf16_out))
+    return Refused("dequant gemm glu: zero-point F16 affine requires F32 input and output");
   if (bf16_in) {
     if (!Aligned(p.x_bf16, 16) || p.x_stride < gop->k || (p.x_stride % 8U) != 0U)
       return Refused("dequant gemm glu: invalid or misaligned BF16 input");
@@ -896,12 +936,14 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
                                         .k = gop->k,
                                         .order = nullptr,
                                         .out = p.scratch,
-                                        .f16 = false},
+                                        .f16 = f16_zp},
                                        stream);
           !ok)
         return ok;
       pipe_x_bf16 = p.scratch;
       pipe_x_stride = gop->k;
+    } else if (f16_zp) {
+      return Refused("dequant gemm glu: zero-point F16 affine requires scratch for F16 input");
     }
   }
   Args a;
@@ -918,7 +960,7 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   a.y_bf16 = p.y_bf16;
   a.y_stride = p.y_stride;
   a.glu = static_cast<std::uint8_t>(p.glu.kind);
-  return LaunchAffineDensePipeGlu(a, stream);
+  return f16_zp ? LaunchAffineDensePipeF16ZpGlu(a, stream) : LaunchAffineDensePipeGlu(a, stream);
 }
 
 namespace {

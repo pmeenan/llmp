@@ -283,12 +283,24 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
   const auto* up = Operand(q, 1);
   const auto* x = Operand(q, 2);
   const auto* y = Operand(q, execution::kOutputOperand);
-  if (!gate || !up || !AffineGroupedPipeArch(*gate, q.arch) || !AffineGroupedPipeArch(*up, q.arch))
-    return false;
+  if (!gate || !up) return false;
+  const auto f16_zp_pipe = [&](const execution::OperandFormat& w) {
+    return q.arch == 121 && w.encoding == Encoding::kAffine && w.layout == Layout::kSplit &&
+           w.params.bits == 4 && w.params.f16_activations && w.params.zero_point &&
+           w.params.scale == format::AffineScale::kF16 && w.params.group >= 64 &&
+           (w.params.group % 64) == 0 && (w.params.group & (w.params.group - 1)) == 0 &&
+           (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
+  };
+  const bool is_bf16_pipe =
+      AffineGroupedPipeArch(*gate, q.arch) && AffineGroupedPipeArch(*up, q.arch);
+  const bool is_f16_zp_pipe =
+      q.rows >= 64 && q.rows <= 1024 && f16_zp_pipe(*gate) && f16_zp_pipe(*up);
+  if (!is_bf16_pipe && !is_f16_zp_pipe) return false;
   if (gate->params.tensor_scale || up->params.tensor_scale) return false;
   if (gate->params.group != up->params.group || gate->params.scale != up->params.scale)
     return false;
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
+  if (is_f16_zp_pipe && (bf16_y || (x != nullptr && x->encoding == Encoding::kBF16))) return false;
   if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
   if (q.params.size() >= sizeof(ir::GluParams)) {
     ir::GluParams p{};

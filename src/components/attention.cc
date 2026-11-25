@@ -1570,8 +1570,18 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     v_product = b.Cont(b.View(qkv, shape_v, ViewStrides(4, qkvd.nb[1], 0, shape_v),
                               ((d.heads * q_stride) + (d.kv_heads * d.kd)) * 4));
   }
+  if (!d.qkv_fused) {
+    // Emit Q, V, K projections consecutively on their shared inputs so sibling
+    // product patterns (e.g. affine_sibling_products, trellis_sibling_products)
+    // can merge all three without intervening Q reshape/RoPE readers.
+    if (f.stream_needed) q_full = projection(kQ, kQBias, d.heads * q_stride);
+    if (!d.borrowed && !d.shared) {
+      const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
+      v_product = projection(d.kv_tie ? kK : kV, kVBias, d.kv_heads * v_proj_dim, v_input);
+      k_product = d.kv_tie ? v_product : projection(kK, kKBias, d.kv_heads * d.kd, k_input);
+    }
+  }
   if (f.stream_needed) {
-    if (!d.qkv_fused) q_full = projection(kQ, kQBias, d.heads * q_stride);
     q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : b.Reshape(q_full, Shape({d.kd, d.heads, rows}));
     q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{});
@@ -1620,11 +1630,6 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId k{};
   ir::TensorId v{};
   if (!d.borrowed && !d.shared) {
-    if (!d.qkv_fused) {
-      const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
-      v_product = projection(d.kv_tie ? kK : kV, kVBias, d.kv_heads * v_proj_dim, v_input);
-      k_product = d.kv_tie ? v_product : projection(kK, kKBias, d.kv_heads * d.kd, k_input);
-    }
     if (d.kv_conv != 0) {
       const auto coefficients = [&](std::uint16_t role, ir::TensorId input) {
         if (!d.kv_conv_dynamic) return ir::TensorId{};

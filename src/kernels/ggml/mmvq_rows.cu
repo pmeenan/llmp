@@ -1314,13 +1314,94 @@ __global__ void Float16Vec128TwoRowKernel(const WeightT* __restrict__ weights,
   }
 }
 
+// Zero-shared-memory, zero-__syncthreads() warp-per-2-rows F16/BF16 GEMV for
+// large-N wide-K projections (e.g. lm_head): 4 warps/block = 8 output rows/block,
+// 128-bit coalesced weight loads, pure warp-shuffle reduction.
+template <typename WeightT, int kRows>
+__global__ void __launch_bounds__(128)
+    Float16Vec128WarpTwoRowKernel(const WeightT* __restrict__ weights,
+                                  const float* __restrict__ input, float* __restrict__ dst, int k,
+                                  int n) {
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int row0 = (static_cast<int>(blockIdx.x) * 8) + (warp * 2);
+  if (row0 + 1 >= n) return;
+  const int ncols8 = k >> 3;
+  const int stride_y4 = k >> 2;
+  const auto* x8_0 = reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row0) * k);
+  const auto* x8_1 =
+      reinterpret_cast<const uint4*>(weights + static_cast<std::int64_t>(row0 + 1) * k);
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum0[kRows];
+  float sum1[kRows];
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    sum0[j] = 0.0F;
+    sum1[j] = 0.0F;
+  }
+  for (int col8 = lane; col8 < ncols8; col8 += 32) {
+    const uint4 u0 = __ldg(x8_0 + col8);
+    const uint4 u1 = __ldg(x8_1 + col8);
+#if __CUDA_ARCH__ >= 900
+    if ((lane & 7) == 0 && col8 + 64 < ncols8) {
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(x8_0 + col8 + 64));
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(x8_1 + col8 + 64));
+    }
+#endif
+    const float2 a0 = UnpackFloat16Pair<WeightT>(u0.x);
+    const float2 a1 = UnpackFloat16Pair<WeightT>(u0.y);
+    const float2 a2 = UnpackFloat16Pair<WeightT>(u0.z);
+    const float2 a3 = UnpackFloat16Pair<WeightT>(u0.w);
+    const float2 b0 = UnpackFloat16Pair<WeightT>(u1.x);
+    const float2 b1 = UnpackFloat16Pair<WeightT>(u1.y);
+    const float2 b2 = UnpackFloat16Pair<WeightT>(u1.z);
+    const float2 b3 = UnpackFloat16Pair<WeightT>(u1.w);
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const float4 ya = __ldg(y4 + static_cast<std::int64_t>(j) * stride_y4 + col8 * 2);
+      const float4 yb = __ldg(y4 + static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1);
+      sum0[j] = fmaf(a0.x, ya.x, sum0[j]);
+      sum1[j] = fmaf(b0.x, ya.x, sum1[j]);
+      sum0[j] = fmaf(a0.y, ya.y, sum0[j]);
+      sum1[j] = fmaf(b0.y, ya.y, sum1[j]);
+      sum0[j] = fmaf(a1.x, ya.z, sum0[j]);
+      sum1[j] = fmaf(b1.x, ya.z, sum1[j]);
+      sum0[j] = fmaf(a1.y, ya.w, sum0[j]);
+      sum1[j] = fmaf(b1.y, ya.w, sum1[j]);
+      sum0[j] = fmaf(a2.x, yb.x, sum0[j]);
+      sum1[j] = fmaf(b2.x, yb.x, sum1[j]);
+      sum0[j] = fmaf(a2.y, yb.y, sum0[j]);
+      sum1[j] = fmaf(b2.y, yb.y, sum1[j]);
+      sum0[j] = fmaf(a3.x, yb.z, sum0[j]);
+      sum1[j] = fmaf(b3.x, yb.z, sum1[j]);
+      sum0[j] = fmaf(a3.y, yb.w, sum0[j]);
+      sum1[j] = fmaf(b3.y, yb.w, sum1[j]);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    float v0 = sum0[j];
+    float v1 = sum1[j];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      v0 += __shfl_xor_sync(0xffffffffU, v0, off);
+      v1 += __shfl_xor_sync(0xffffffffU, v1, off);
+    }
+    if (lane == 0) {
+      dst[static_cast<std::int64_t>(j) * n + row0] = v0;
+      dst[static_cast<std::int64_t>(j) * n + row0 + 1] = v1;
+    }
+  }
+}
+
 template <typename WeightT, int kRows>
 void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
                          cudaStream_t stream) {
   constexpr int kBlockSize = 256;
-  // Two rows/block halves activation L2 traffic on moderate-N / wide-K shapes
-  // while one row/block preserves full occupancy on large-N projections.
-  if ((n & 1) == 0 && k > 4096 && n <= 16384) {
+  if ((n & 7) == 0 && n >= 32768 && k >= 4096) {
+    Float16Vec128WarpTwoRowKernel<WeightT, kRows>
+        <<<static_cast<unsigned int>(n / 8), 128, 0, stream>>>(weights, input, dst, k, n);
+  } else if ((n & 1) == 0 && k > 4096) {
     Float16Vec128TwoRowKernel<WeightT, kRows, kBlockSize>
         <<<static_cast<unsigned int>(n / 2), kBlockSize, 0, stream>>>(weights, input, dst, k, n);
   } else {
