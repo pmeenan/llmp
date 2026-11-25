@@ -2403,10 +2403,14 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
     const RmsNormOrder order = RmsNormOrderOf(add->ne[0], norm_aligned);
     const bool vec_ok = order.vec && order.vpt <= 4 && (add->ne[0] & 3) == 0 &&
                         detail::AlignedEverywhere(a, 16) && detail::AlignedEverywhere(b, 16);
-    const auto grid = static_cast<unsigned>(add->ne[1]);
-    const auto width = static_cast<int>(add->ne[0]);
-    const auto a_row = static_cast<std::int64_t>(a->nb[1] / sizeof(float));
-    const auto b_row = static_cast<std::int64_t>(b->nb[1] / sizeof(float));
+    const auto grid = static_cast<unsigned>(norm->ne[1]);
+    const auto width = static_cast<int>(norm->ne[0]);
+    const auto a_row = (add->ne[2] > 1 || add->ne[3] > 1)
+                           ? static_cast<std::int64_t>(norm->ne[0])
+                           : static_cast<std::int64_t>(a->nb[1] / sizeof(float));
+    const auto b_row = (add->ne[2] > 1 || add->ne[3] > 1)
+                           ? static_cast<std::int64_t>(norm->ne[0])
+                           : static_cast<std::int64_t>(b->nb[1] / sizeof(float));
     const float eps = NormEps(norm);
     const auto launch_pdl = [&]<int kThreads>() {
       auto* const fn = AddRmsNormMulBf16VecKernel<true, kThreads, 0>;
@@ -2494,10 +2498,14 @@ std::expected<void, KernelFailure> RunAddRmsNormMulBf16(LaunchContext& launch, g
     const bool vec_ok = order.vec && order.vpt <= 4 && (add->ne[0] & 3) == 0 &&
                         detail::AlignedEverywhere(a, 16) && detail::AlignedEverywhere(b, 16) &&
                         (reinterpret_cast<std::uintptr_t>(bf16->data) & 7U) == 0;
-    const auto grid = static_cast<unsigned>(add->ne[1]);
-    const auto width = static_cast<int>(add->ne[0]);
-    const auto a_row = static_cast<std::int64_t>(a->nb[1] / sizeof(float));
-    const auto b_row = static_cast<std::int64_t>(b->nb[1] / sizeof(float));
+    const auto grid = static_cast<unsigned>(norm->ne[1]);
+    const auto width = static_cast<int>(norm->ne[0]);
+    const auto a_row = (add->ne[2] > 1 || add->ne[3] > 1)
+                           ? static_cast<std::int64_t>(norm->ne[0])
+                           : static_cast<std::int64_t>(a->nb[1] / sizeof(float));
+    const auto b_row = (add->ne[2] > 1 || add->ne[3] > 1)
+                           ? static_cast<std::int64_t>(norm->ne[0])
+                           : static_cast<std::int64_t>(b->nb[1] / sizeof(float));
     const float eps = NormEps(norm);
     const auto go = [&]<bool kWrite>() {
       if (vec_ok) {
@@ -5672,6 +5680,301 @@ std::expected<void, KernelFailure> RunClampBf16(LaunchContext& launch, ggml_tens
     ClampBf16Vec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
         reinterpret_cast<const float4*>(clamp->src[0]->data), reinterpret_cast<uint2*>(bf16->data),
         lo, hi, n4);
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+namespace {
+template <int kBlockThreads, bool kWeighted>
+__global__ void __launch_bounds__(kBlockThreads)
+    ClampRmsNormVec4Kernel(const float4* __restrict__ src, const float4* __restrict__ weight,
+                           float4* __restrict__ dst, int width4, float lo, float hi, float eps) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const float4* xr = src + row * width4;
+  float4* yr = dst + row * width4;
+  const int tid = static_cast<int>(threadIdx.x);
+  float sum = 0.0f;
+  for (int i = tid; i < width4; i += kBlockThreads) {
+    const float4 v = xr[i];
+    const float x0 = fminf(fmaxf(v.x, lo), hi);
+    const float x1 = fminf(fmaxf(v.y, lo), hi);
+    const float x2 = fminf(fmaxf(v.z, lo), hi);
+    const float x3 = fminf(fmaxf(v.w, lo), hi);
+    sum = fmaf(x0, x0, sum);
+    sum = fmaf(x1, x1, sum);
+    sum = fmaf(x2, x2, sum);
+    sum = fmaf(x3, x3, sum);
+  }
+  sum = WarpSum(sum);
+  if constexpr (kBlockThreads > 32) {
+    if ((tid & 31) == 0) shared[tid >> 5] = sum;
+    __syncthreads();
+    sum = WarpSum((tid & 31) < (kBlockThreads >> 5) ? shared[tid & 31] : 0.0f);
+  }
+  const float scale = rsqrtf(sum / static_cast<float>(width4 * 4) + eps);
+  for (int i = tid; i < width4; i += kBlockThreads) {
+    const float4 v = xr[i];
+    float x0 = fminf(fmaxf(v.x, lo), hi) * scale;
+    float x1 = fminf(fmaxf(v.y, lo), hi) * scale;
+    float x2 = fminf(fmaxf(v.z, lo), hi) * scale;
+    float x3 = fminf(fmaxf(v.w, lo), hi) * scale;
+    if constexpr (kWeighted) {
+      const float4 w = weight[i];
+      x0 *= w.x;
+      x1 *= w.y;
+      x2 *= w.z;
+      x3 *= w.w;
+    }
+    yr[i] = make_float4(x0, x1, x2, x3);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    ClampRmsNormScalarKernel(const float* __restrict__ src, const float* __restrict__ weight,
+                             float* __restrict__ dst, int width, float lo, float hi, float eps) {
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const float* xr = src + row * width;
+  float* yr = dst + row * width;
+  const int tid = static_cast<int>(threadIdx.x);
+  float sum = 0.0f;
+  for (int i = tid; i < width; i += 256) {
+    const float v = fminf(fmaxf(xr[i], lo), hi);
+    sum = fmaf(v, v, sum);
+  }
+  sum = WarpSum(sum);
+  if ((tid & 31) == 0) shared[tid >> 5] = sum;
+  __syncthreads();
+  sum = WarpSum((tid & 31) < 8 ? shared[tid & 31] : 0.0f);
+  const float scale = rsqrtf(sum / static_cast<float>(width) + eps);
+  for (int i = tid; i < width; i += 256) {
+    float v = fminf(fmaxf(xr[i], lo), hi) * scale;
+    if (weight != nullptr) v *= weight[i];
+    yr[i] = v;
+  }
+}
+
+__device__ __forceinline__ float GeluTanhF32(float x) {
+  constexpr float kSqrt2OverPi = 0.7978845608028654f;
+  constexpr float kCoeff = 0.044715f;
+  return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * x * (1.0f + kCoeff * x * x)));
+}
+
+__device__ __forceinline__ float SiluF32(float x) { return x / (1.0f + expf(-x)); }
+
+template <bool kGeluTanh, bool kPreClamp>
+__global__ void GluClampBf16Vec4Kernel(const float4* __restrict__ gate,
+                                       const float4* __restrict__ up, uint2* __restrict__ dst,
+                                       float g_lo, float g_hi, float u_lo, float u_hi, float o_lo,
+                                       float o_hi, std::int64_t n4) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  auto apply = [&](float g, float u) -> float {
+    if constexpr (kPreClamp) {
+      g = fminf(fmaxf(g, g_lo), g_hi);
+      u = fminf(fmaxf(u, u_lo), u_hi);
+    }
+    const float a = kGeluTanh ? GeluTanhF32(g) : SiluF32(g);
+    return fminf(fmaxf(a * u, o_lo), o_hi);
+  };
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
+       i += stride) {
+    const float4 gv = gate[i];
+    const float4 uv = up[i];
+    const nv_bfloat162 b0 = __floats2bfloat162_rn(apply(gv.x, uv.x), apply(gv.y, uv.y));
+    const nv_bfloat162 b1 = __floats2bfloat162_rn(apply(gv.z, uv.z), apply(gv.w, uv.w));
+    uint2 out;
+    std::memcpy(&out.x, &b0, sizeof(out.x));
+    std::memcpy(&out.y, &b1, sizeof(out.y));
+    dst[i] = out;
+  }
+}
+
+template <bool kNeox, bool kTranspose>
+__global__ void __launch_bounds__(256)
+    Rope2dKernel(const float* __restrict__ src, const std::int32_t* __restrict__ pos0,
+                 const std::int32_t* __restrict__ pos1, float* __restrict__ dst, int d, int heads,
+                 int n_tokens, float base, float scale0, float scale1) {
+  const int half = d >> 1;
+  const int quarter = d >> 2;
+  const std::int64_t total_pairs = static_cast<std::int64_t>(half) * heads * n_tokens;
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  const float inv_half = -2.0f / static_cast<float>(half);
+  for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total_pairs; idx += stride) {
+    const int pair = static_cast<int>(idx % half);
+    const std::int64_t ht = idx / half;
+    const int h = static_cast<int>(ht % heads);
+    const int t = static_cast<int>(ht / heads);
+    const int axis = (pair >= quarter) ? 1 : 0;
+    const int i = pair - axis * quarter;
+    const float pos = static_cast<float>(axis == 0 ? pos0[t] : pos1[t]);
+    const float sc = (axis == 0) ? scale0 : scale1;
+    const float theta = pos * powf(base, static_cast<float>(i) * inv_half) * sc;
+    float s = 0.0f;
+    float c = 0.0f;
+    __sincosf(theta, &s, &c);
+    const int i0 = kNeox ? (axis * half + i) : (axis * half + 2 * i);
+    const int i1 = kNeox ? (i0 + quarter) : (i0 + 1);
+    const std::int64_t in_base = (static_cast<std::int64_t>(t) * heads + h) * d;
+    const std::int64_t out_base =
+        kTranspose ? ((static_cast<std::int64_t>(h) * n_tokens + t) * d) : in_base;
+    const float x0 = src[in_base + i0];
+    const float x1 = src[in_base + i1];
+    dst[out_base + i0] = x0 * c - x1 * s;
+    dst[out_base + i1] = x0 * s + x1 * c;
+  }
+}
+}  // namespace
+
+std::expected<void, KernelFailure> RunClampRmsNorm(LaunchContext& launch, ggml_tensor* clamp,
+                                                   ggml_tensor* norm, ggml_tensor* mul) {
+  if (auto checked = CheckClampRmsNorm(clamp, norm, mul); !checked) return checked;
+  float lo = 0.0f;
+  float hi = 0.0f;
+  std::memcpy(&lo, clamp->op_params, sizeof(float));
+  std::memcpy(&hi, clamp->op_params + 1, sizeof(float));
+  const float eps = NormEps(norm);
+  ggml_tensor* out = mul != nullptr ? mul : norm;
+  const ggml_tensor* x = clamp->src[0];
+  const ggml_tensor* w =
+      mul != nullptr ? (mul->src[0] == norm ? mul->src[1] : mul->src[0]) : nullptr;
+  const int width = static_cast<int>(norm->ne[0]);
+  const auto rows = static_cast<unsigned>(ggml_nelements(norm) / width);
+  const bool vec4 = (width & 3) == 0 && (reinterpret_cast<std::uintptr_t>(x->data) & 15U) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(out->data) & 15U) == 0 &&
+                    (w == nullptr || (reinterpret_cast<std::uintptr_t>(w->data) & 15U) == 0);
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    if (vec4) {
+      const int w4 = width >> 2;
+      const auto* x4 = reinterpret_cast<const float4*>(x->data);
+      const auto* w4p = w != nullptr ? reinterpret_cast<const float4*>(w->data) : nullptr;
+      auto* y4 = reinterpret_cast<float4*>(out->data);
+      if (width <= 128) {
+        if (w != nullptr) {
+          ClampRmsNormVec4Kernel<32, true>
+              <<<rows, 32, 0, ctx.stream()>>>(x4, w4p, y4, w4, lo, hi, eps);
+        } else {
+          ClampRmsNormVec4Kernel<32, false>
+              <<<rows, 32, 0, ctx.stream()>>>(x4, nullptr, y4, w4, lo, hi, eps);
+        }
+      } else {
+        if (w != nullptr) {
+          ClampRmsNormVec4Kernel<256, true>
+              <<<rows, 256, 0, ctx.stream()>>>(x4, w4p, y4, w4, lo, hi, eps);
+        } else {
+          ClampRmsNormVec4Kernel<256, false>
+              <<<rows, 256, 0, ctx.stream()>>>(x4, nullptr, y4, w4, lo, hi, eps);
+        }
+      }
+    } else {
+      ClampRmsNormScalarKernel<<<rows, 256, 0, ctx.stream()>>>(
+          static_cast<const float*>(x->data),
+          w != nullptr ? static_cast<const float*>(w->data) : nullptr,
+          static_cast<float*>(out->data), width, lo, hi, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunGluClampBf16(LaunchContext& launch, ggml_tensor* gate_clamp,
+                                                   ggml_tensor* up_clamp, ggml_tensor* glu,
+                                                   ggml_tensor* out_clamp, ggml_tensor* bf16) {
+  if (auto checked = CheckGluClampBf16(gate_clamp, up_clamp, glu, out_clamp, bf16); !checked)
+    return checked;
+  auto unwrap = [](const ggml_tensor* t) {
+    while (t != nullptr && t->op == GGML_OP_RESHAPE && t->view_src != nullptr) t = t->view_src;
+    return t;
+  };
+  const ggml_tensor* g_src = glu->src[0];
+  const ggml_tensor* u_src = glu->src[1];
+  float g_lo = 0.0f, g_hi = 0.0f, u_lo = 0.0f, u_hi = 0.0f;
+  const bool pre_clamp = gate_clamp != nullptr;
+  if (pre_clamp) {
+    const ggml_tensor* gc = (unwrap(glu->src[0]) == gate_clamp) ? gate_clamp : up_clamp;
+    const ggml_tensor* uc = (gc == gate_clamp) ? up_clamp : gate_clamp;
+    g_src = gc->src[0];
+    u_src = uc->src[0];
+    std::memcpy(&g_lo, gc->op_params, sizeof(float));
+    std::memcpy(&g_hi, gc->op_params + 1, sizeof(float));
+    std::memcpy(&u_lo, uc->op_params, sizeof(float));
+    std::memcpy(&u_hi, uc->op_params + 1, sizeof(float));
+  }
+  float o_lo = 0.0f, o_hi = 0.0f;
+  std::memcpy(&o_lo, out_clamp->op_params, sizeof(float));
+  std::memcpy(&o_hi, out_clamp->op_params + 1, sizeof(float));
+  const bool gelu_tanh = ggml_get_glu_op(glu) == GGML_GLU_OP_GEGLU;
+  const std::int64_t n4 = ggml_nelements(bf16) / 4;
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    const auto blocks =
+        static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
+    const auto* gp = reinterpret_cast<const float4*>(g_src->data);
+    const auto* up = reinterpret_cast<const float4*>(u_src->data);
+    auto* dp = reinterpret_cast<uint2*>(bf16->data);
+    if (gelu_tanh) {
+      if (pre_clamp) {
+        GluClampBf16Vec4Kernel<true, true><<<blocks, kThreads, 0, ctx.stream()>>>(
+            gp, up, dp, g_lo, g_hi, u_lo, u_hi, o_lo, o_hi, n4);
+      } else {
+        GluClampBf16Vec4Kernel<true, false><<<blocks, kThreads, 0, ctx.stream()>>>(
+            gp, up, dp, 0.0f, 0.0f, 0.0f, 0.0f, o_lo, o_hi, n4);
+      }
+    } else {
+      if (pre_clamp) {
+        GluClampBf16Vec4Kernel<false, true><<<blocks, kThreads, 0, ctx.stream()>>>(
+            gp, up, dp, g_lo, g_hi, u_lo, u_hi, o_lo, o_hi, n4);
+      } else {
+        GluClampBf16Vec4Kernel<false, false><<<blocks, kThreads, 0, ctx.stream()>>>(
+            gp, up, dp, 0.0f, 0.0f, 0.0f, 0.0f, o_lo, o_hi, n4);
+      }
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunRope2d(LaunchContext& launch, ggml_tensor* r1,
+                                             ggml_tensor* r2, ggml_tensor* cont) {
+  if (auto checked = CheckRope2d(r1, r2, cont); !checked) return checked;
+  const ggml_tensor* x = r1->src[0];
+  const ggml_tensor* p1 = r1->src[1];
+  const ggml_tensor* p2 = r2->src[1];
+  ggml_tensor* out = cont != nullptr ? cont : r2;
+  const int d = static_cast<int>(x->ne[0]);
+  const int heads = static_cast<int>(x->ne[1]);
+  const int n_tokens = static_cast<int>(x->ne[2]);
+  const bool neox = r1->op_params[2] == GGML_ROPE_TYPE_NEOX;
+  const bool transpose = cont != nullptr;
+  float base = 10000.0f;
+  float scale0 = 1.0f;
+  float scale1 = 1.0f;
+  std::memcpy(&base, r1->op_params + 5, sizeof(float));
+  std::memcpy(&scale0, r1->op_params + 6, sizeof(float));
+  std::memcpy(&scale1, r2->op_params + 6, sizeof(float));
+  const std::int64_t total_pairs = static_cast<std::int64_t>(d >> 1) * heads * n_tokens;
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    const auto blocks =
+        static_cast<unsigned>(std::min<std::int64_t>((total_pairs + 255) / 256, 65535));
+    const auto* xp = static_cast<const float*>(x->data);
+    const auto* pos0 = static_cast<const std::int32_t*>(p1->data);
+    const auto* pos1 = static_cast<const std::int32_t*>(p2->data);
+    auto* dp = static_cast<float*>(out->data);
+    if (neox) {
+      if (transpose) {
+        Rope2dKernel<true, true><<<blocks, 256, 0, ctx.stream()>>>(xp, pos0, pos1, dp, d, heads,
+                                                                   n_tokens, base, scale0, scale1);
+      } else {
+        Rope2dKernel<true, false><<<blocks, 256, 0, ctx.stream()>>>(xp, pos0, pos1, dp, d, heads,
+                                                                    n_tokens, base, scale0, scale1);
+      }
+    } else {
+      if (transpose) {
+        Rope2dKernel<false, true><<<blocks, 256, 0, ctx.stream()>>>(xp, pos0, pos1, dp, d, heads,
+                                                                    n_tokens, base, scale0, scale1);
+      } else {
+        Rope2dKernel<false, false><<<blocks, 256, 0, ctx.stream()>>>(
+            xp, pos0, pos1, dp, d, heads, n_tokens, base, scale0, scale1);
+      }
+    }
     CUDA_CHECK(cudaGetLastError());
   });
 }

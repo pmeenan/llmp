@@ -132,17 +132,21 @@ __global__ void Transpose2dToF16Kernel(const char* __restrict__ src, half* __res
 
 __global__ void Copy4dContigDim0Kernel(const char* __restrict__ src, float* __restrict__ dst,
                                        std::int64_t ne0, std::int64_t ne1, std::int64_t ne2,
-                                       std::size_t nb1, std::size_t nb2, std::size_t nb3) {
-  const std::int64_t i0 = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::int64_t i1 = blockIdx.y;
-  const std::int64_t i23 = blockIdx.z;
-  const std::int64_t i2 = i23 % ne2;
-  const std::int64_t i3 = i23 / ne2;
-  if (i0 < ne0) {
+                                       std::int64_t total, std::size_t nb1, std::size_t nb2,
+                                       std::size_t nb3) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const std::int64_t i0 = idx % ne0;
+    const std::int64_t t1 = idx / ne0;
+    const std::int64_t i1 = t1 % ne1;
+    const std::int64_t i23 = t1 / ne1;
+    const std::int64_t i2 = i23 % ne2;
+    const std::int64_t i3 = i23 / ne2;
     const auto* row = reinterpret_cast<const float*>(src + static_cast<std::size_t>(i1) * nb1 +
                                                      static_cast<std::size_t>(i2) * nb2 +
                                                      static_cast<std::size_t>(i3) * nb3);
-    dst[i0 + ne0 * (i1 + ne1 * i23)] = row[i0];
+    dst[idx] = row[i0];
   }
 }
 
@@ -575,12 +579,13 @@ std::expected<void, KernelFailure> Cont(LaunchContext& launch, ggml_tensor* node
               return;
             }
           }
-          if (c.ne[1] <= 65535) {
-            const dim3 grid(static_cast<unsigned>((c.ne[0] + 255) / 256),
-                            static_cast<unsigned>(c.ne[1]), static_cast<unsigned>(n23));
-            Copy4dContigDim0Kernel<<<grid, 256, 0, stream>>>(
+          const std::int64_t total = c.ne[0] * c.ne[1] * n23;
+          if (total > 0) {
+            const unsigned blocks =
+                static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 65535));
+            Copy4dContigDim0Kernel<<<blocks, 256, 0, stream>>>(
                 static_cast<const char*>(src->data), static_cast<float*>(node->data), c.ne[0],
-                c.ne[1], ne2, c.nb[1], c.nb[2], nb3);
+                c.ne[1], ne2, total, c.nb[1], c.nb[2], nb3);
             CUDA_CHECK(cudaGetLastError());
             return;
           }

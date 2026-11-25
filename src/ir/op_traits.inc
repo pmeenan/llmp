@@ -344,6 +344,13 @@ LLMP_FUSED(kNormGate, "norm_gate", sizeof(NormGateParams), 3, 3, InferFused, Val
 // (((o · ft + ft - 1) · 2 + b) · 2 + d) / (Co · ft · 4 / Ci).
 LLMP_FUSED(kDupUpAdd, "dup_up_add", sizeof(DupUpParams), 2, 2, InferFused, ValidateNone, kFixed,
            kWhole, true, DecomposeDupUpAdd, kDecomposition, 0, -1, -1)
+// (q [D, T, H], k [D, T, H], v [D, T, H], rel [D, R, H]): RelativeWindowAttnParams:
+// local causal relative-position self-attention over window keys c in [max(0, p + 1 - window), p],
+// score = softcap * tanh((q[p] . (k[c] + rel[window - (p - c)])) / softcap),
+// softmax over visible keys, output [D, T, H].
+LLMP_FUSED(kRelativeWindowAttention, "relative_window_attn", sizeof(RelativeWindowAttnParams), 4, 4,
+           InferFused, ValidateNone, kFixed, kWhole, true, DecomposeRelativeWindowAttention,
+           kDecomposition, 0, -1, -1)
 // (x [W, hc, T], norm [W · hc], inject? [W · hc, hc], out? [W, T],
 // logits? [hc, T]): HcNormPostParams: the streams s = x, or with out and
 // logits x combined with the last block's output first (kHcCombine); the
@@ -394,8 +401,8 @@ LLMP_FUSED(kGdnGates, "gdn_gates", 0, 4, 4, InferFused, ValidateNone, kFixed, kW
 // (x [K, T], alpha_w [K, H], beta_w [K, H], dt_bias [H], a [H]): the alpha
 // and beta products of x, then kGdnGates over them (GDNP3): the decay's log
 // and sigmoid(beta), each [1, H, T, 1].
-LLMP_FUSED(kGdnGateProducts, "gdn_gate_products", 0, 5, 5, InferFused, ValidateNone, kFixed,
-           kWhole, true, DecomposeGdnGateProducts, kDecomposition, 0, -1, -1)
+LLMP_FUSED(kGdnGateProducts, "gdn_gate_products", 0, 5, 5, InferFused, ValidateNone, kFixed, kWhole,
+           true, DecomposeGdnGateProducts, kDecomposition, 0, -1, -1)
 // (rows [C, O · n], w [K, C], idx [1], hist_0 .. hist_{O-1} [(K - 1) · C]):
 // GdnOwnersConvParams: an owner cohort's convolutions, owner o's rows the
 // columns o · n .. o · n + n - 1: [C, O · n], each owner's columns its
@@ -653,8 +660,8 @@ LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 3, InferFused, Val
 // a pre-materialized rel_table [E, H, R]. At least one of relative bias or
 // row_sinks must be valid.
 LLMP_FUSED(kBiasedAttention, "biased_attention", sizeof(BiasedAttnParams), 4, 9, InferFused,
-           ValidateBiasedAttention, kFixed, kWhole, true, DecomposeBiasedAttention,
-           kDecomposition, 0, -1, -1)
+           ValidateBiasedAttention, kFixed, kWhole, true, DecomposeBiasedAttention, kDecomposition,
+           0, -1, -1)
 // (r [W, S, R], v0 [W, R], ...): WriteSlotsParams: replace `count` (1..7)
 // slots of r with [W, R] values in one pass (last write wins): [W, S, R] F32.
 LLMP_FUSED(kWriteSlots, "write_slots", sizeof(WriteSlotsParams), 2, 8, InferFused,
@@ -672,9 +679,9 @@ LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL
 // (x): squared ReLU, max(x, 0)^2: same shape F32.
 LLMP_FUSED(kRelu2, "relu2", 0, 1, 1, InferFused, ValidateNone, kFixed, kWhole, true, DecomposeRelu2,
            kDecomposition, 0, -1, -1)
-// (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], hist_0 .. hist_{O-1} [(K - 1) * C, 1]):
-// ShortConvParams: causal depthwise convolution with optional dynamic per-head taps, residual add,
-// scale, and in-place history updates for 1..7 equal-row owners: [C, O * n] F32.
+// (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], hist_0 .. hist_{O-1} [(K - 1) * C,
+// 1]): ShortConvParams: causal depthwise convolution with optional dynamic per-head taps, residual
+// add, scale, and in-place history updates for 1..7 equal-row owners: [C, O * n] F32.
 LLMP_FUSED(kShortConv, "short_conv", sizeof(ShortConvParams), 3, 11, InferFused, ValidateShortConv,
            kFixed, kWhole, true, DecomposeShortConv, kDecomposition, 0x7F0, -1, -1)
 

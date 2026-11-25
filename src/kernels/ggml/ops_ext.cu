@@ -750,6 +750,25 @@ __global__ void SwiGluToBf16Vec8Kernel(const uint4* __restrict__ gate, const uin
   dst_bf16[idx] = out_vec;
 }
 
+__global__ void SwiGluToBf16F32Vec4Kernel(const float4* __restrict__ gate,
+                                          const float4* __restrict__ up, uint2* __restrict__ dst,
+                                          std::int64_t n4) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
+       i += stride) {
+    const float4 g = gate[i];
+    const float4 u = up[i];
+    const float v0 = (g.x / (1.0f + __expf(-g.x))) * u.x;
+    const float v1 = (g.y / (1.0f + __expf(-g.y))) * u.y;
+    const float v2 = (g.z / (1.0f + __expf(-g.z))) * u.z;
+    const float v3 = (g.w / (1.0f + __expf(-g.w))) * u.w;
+    nv_bfloat162 p0 = __floats2bfloat162_rn(v0, v1);
+    nv_bfloat162 p1 = __floats2bfloat162_rn(v2, v3);
+    dst[i] = make_uint2(*reinterpret_cast<const std::uint32_t*>(&p0),
+                        *reinterpret_cast<const std::uint32_t*>(&p1));
+  }
+}
+
 template <typename InT>
 __global__ void SwiGluToBf16Kernel(const InT* __restrict__ gate, const InT* __restrict__ up,
                                    nv_bfloat16* __restrict__ dst_bf16, std::int64_t n) {
@@ -1775,6 +1794,16 @@ std::expected<void, KernelFailure> SwiGluToBf16(LaunchContext& launch, const ggm
       SwiGluToBf16Vec8Kernel<<<blocks, 256, 0, ctx.stream()>>>(
           static_cast<const uint4*>(g_raw), static_cast<const uint4*>(u_raw),
           reinterpret_cast<uint4*>(out_ptr), chunks);
+    } else if (!bf16_inputs && (n % 4) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(g_raw) % 16) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(u_raw) % 16) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(out_ptr) % 8) == 0) {
+      const std::int64_t n4 = n / 4;
+      const unsigned blocks =
+          static_cast<unsigned>(std::min<std::int64_t>((n4 + 255) / 256, 65535));
+      SwiGluToBf16F32Vec4Kernel<<<blocks, 256, 0, ctx.stream()>>>(
+          static_cast<const float4*>(g_raw), static_cast<const float4*>(u_raw),
+          reinterpret_cast<uint2*>(out_ptr), n4);
     } else {
       const std::int64_t pairs = (n + 1) / 2;
       const unsigned blocks = static_cast<unsigned>((pairs + 255) / 256);

@@ -2178,7 +2178,7 @@ __device__ __forceinline__ void MmaTf32(float (&d)[4], const std::uint32_t (&a)[
 }
 
 template <int kD>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(256, 2)
     FlashForwardTf32Kernel(const float* __restrict__ q_all, const char* __restrict__ k_all,
                            const char* __restrict__ v_all, const char* __restrict__ mask_all,
                            float* __restrict__ dst_all, int nq, int nk, int heads, int kv_heads,
@@ -2187,10 +2187,9 @@ __global__ void __launch_bounds__(128, 2)
                            std::size_t v_nb2, std::size_t v_nb3, std::size_t m_nb0,
                            std::size_t m_nb1, std::size_t m_nb3, bool mask_batched, bool k_vec4,
                            bool k_transposed, bool v_vec4, bool v_transposed) {
-  constexpr int kBq = 64;
+  constexpr int kBq = 128;
   constexpr int kPadD = kD + 4;
-  constexpr int kBk =
-      (2 * 64 * kPadD * static_cast<int>(sizeof(std::uint32_t)) <= 48 * 1024) ? 64 : 32;
+  constexpr int kBk = 32;
   constexpr int kNt = kBk / 8;
   constexpr int kChunks = kD / 8;
   constexpr float kLog2e = 1.4426950408889634f;
@@ -2264,7 +2263,7 @@ __global__ void __launch_bounds__(128, 2)
     // 1. Cooperative load of K[tile_len, kD] -> s_k (TF32).
     if (k_vec4) {
 #pragma unroll
-      for (int idx = tid; idx < kTotalVec4; idx += 128) {
+      for (int idx = tid; idx < kTotalVec4; idx += 256) {
         const int row = idx / kDVec4;
         const int d4 = (idx % kDVec4) * 4;
         uint4 packed{0U, 0U, 0U, 0U};
@@ -2278,17 +2277,13 @@ __global__ void __launch_bounds__(128, 2)
         *reinterpret_cast<uint4*>(&s_k[row][d4]) = packed;
       }
     } else if (k_transposed) {
-      for (int d = warp; d < kD; d += 4) {
+      for (int d = warp; d < kD; d += 8) {
         const float* kp =
             reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(d) * k_nb0) + kv_base;
-#pragma unroll
-        for (int bk = 0; bk < kBk; bk += 32) {
-          const int key = bk + lane;
-          s_k[key][d] = (key < tile_len) ? FloatToTf32(kp[key]) : 0U;
-        }
+        s_k[lane][d] = (lane < tile_len) ? FloatToTf32(kp[lane]) : 0U;
       }
     } else {
-      for (int idx = tid; idx < kTotalElems; idx += 128) {
+      for (int idx = tid; idx < kTotalElems; idx += 256) {
         const int row = idx / kD;
         const int d = idx % kD;
         s_k[row][d] = (row < tile_len)
@@ -2300,7 +2295,7 @@ __global__ void __launch_bounds__(128, 2)
     // 2. Cooperative load of V[tile_len, kD] -> s_v (TF32).
     if (v_vec4) {
 #pragma unroll
-      for (int idx = tid; idx < kTotalVec4; idx += 128) {
+      for (int idx = tid; idx < kTotalVec4; idx += 256) {
         const int row = idx / kDVec4;
         const int d4 = (idx % kDVec4) * 4;
         uint4 packed{0U, 0U, 0U, 0U};
@@ -2314,17 +2309,13 @@ __global__ void __launch_bounds__(128, 2)
         *reinterpret_cast<uint4*>(&s_v[row][d4]) = packed;
       }
     } else if (v_transposed) {
-      for (int d = warp; d < kD; d += 4) {
+      for (int d = warp; d < kD; d += 8) {
         const float* vp =
             reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d) * v_nb0) + kv_base;
-#pragma unroll
-        for (int bk = 0; bk < kBk; bk += 32) {
-          const int key = bk + lane;
-          s_v[key][d] = (key < tile_len) ? FloatToTf32(vp[key]) : 0U;
-        }
+        s_v[lane][d] = (lane < tile_len) ? FloatToTf32(vp[lane]) : 0U;
       }
     } else {
-      for (int idx = tid; idx < kTotalElems; idx += 128) {
+      for (int idx = tid; idx < kTotalElems; idx += 256) {
         const int row = idx / kD;
         const int d = idx % kD;
         s_v[row][d] = (row < tile_len)
@@ -2514,9 +2505,9 @@ void LaunchFlashForwardTf32(cudaStream_t stream, const float* q_ptr, const char*
                             std::size_t v_nb3, std::size_t m_nb0, std::size_t m_nb1,
                             std::size_t m_nb3, bool mask_batched, bool k_vec4, bool k_transposed,
                             bool v_vec4, bool v_transposed) {
-  const dim3 grid(static_cast<unsigned>((nq + 63) / 64), static_cast<unsigned>(heads),
+  const dim3 grid(static_cast<unsigned>((nq + 127) / 128), static_cast<unsigned>(heads),
                   static_cast<unsigned>(batch));
-  FlashForwardTf32Kernel<kD><<<grid, 128, 0, stream>>>(
+  FlashForwardTf32Kernel<kD><<<grid, 256, 0, stream>>>(
       q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, scale, k_nb0, k_nb1, k_nb2,
       k_nb3, v_nb0, v_nb1, v_nb2, v_nb3, m_nb0, m_nb1, m_nb3, mask_batched, k_vec4, k_transposed,
       v_vec4, v_transposed);
@@ -2589,6 +2580,223 @@ std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_ten
         break;
       default:
         break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+namespace {
+constexpr int kRelWinWarps = 4;
+constexpr int kRelWinThreads = kRelWinWarps * 32;
+constexpr int kRelWinFastMax = 64;
+
+template <int kMaxVecs>
+__global__ void __launch_bounds__(kRelWinThreads)
+    RelativeWindowAttnF32Vec4Kernel(const float4* __restrict__ q_all,
+                                    const float4* __restrict__ k_all,
+                                    const float4* __restrict__ v_all,
+                                    const float4* __restrict__ rel_all,
+                                    float4* __restrict__ dst_all, int d4, int t, int heads,
+                                    int r_len, int window, float softcap) {
+  __shared__ float s_scores[kRelWinWarps][kRelWinFastMax];
+
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int p = static_cast<int>(blockIdx.x) * kRelWinWarps + warp;
+  const int head = static_cast<int>(blockIdx.y);
+  if (p >= t || head >= heads) return;
+
+  const std::size_t qkv_head_off =
+      static_cast<std::size_t>(head) * static_cast<std::size_t>(t) * static_cast<std::size_t>(d4);
+  const std::size_t rel_head_off = static_cast<std::size_t>(head) *
+                                   static_cast<std::size_t>(r_len) * static_cast<std::size_t>(d4);
+  const float4* q_head = q_all + qkv_head_off;
+  const float4* k_head = k_all + qkv_head_off;
+  const float4* v_head = v_all + qkv_head_off;
+  const float4* rel_head = rel_all + rel_head_off;
+  float4* out_head = dst_all + qkv_head_off;
+
+  float4 q_reg[kMaxVecs];
+  float4 o_reg[kMaxVecs];
+#pragma unroll
+  for (int v = 0; v < kMaxVecs; ++v) {
+    const int idx = lane + v * 32;
+    q_reg[v] = (idx < d4) ? q_head[static_cast<std::size_t>(p) * d4 + idx]
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    o_reg[v] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  const int count = min(p + 1, window);
+  const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+  float m_max = -INFINITY;
+
+  for (int m = 0; m < count; ++m) {
+    const int c = p - m;
+    const int r_idx = window - m;
+    const float4* kc = k_head + static_cast<std::size_t>(c) * d4;
+    const float4* rr = rel_head + static_cast<std::size_t>(r_idx) * d4;
+    float dot = 0.0f;
+#pragma unroll
+    for (int v = 0; v < kMaxVecs; ++v) {
+      const int idx = lane + v * 32;
+      if (idx < d4) {
+        const float4 kv = kc[idx];
+        const float4 rv = rr[idx];
+        dot = fmaf(q_reg[v].x, kv.x + rv.x, dot);
+        dot = fmaf(q_reg[v].y, kv.y + rv.y, dot);
+        dot = fmaf(q_reg[v].z, kv.z + rv.z, dot);
+        dot = fmaf(q_reg[v].w, kv.w + rv.w, dot);
+      }
+    }
+    dot += __shfl_xor_sync(0xffffffffU, dot, 16);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 8);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 4);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 2);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 1);
+    const float s = (softcap > 0.0f) ? (softcap * tanhf(dot * inv_cap)) : dot;
+    if (lane == 0) s_scores[warp][m] = s;
+    m_max = fmaxf(m_max, s);
+  }
+  __syncwarp();
+
+  float sum = 0.0f;
+  for (int m = lane; m < count; m += 32) {
+    const float w = expf(s_scores[warp][m] - m_max);
+    s_scores[warp][m] = w;
+    sum += w;
+  }
+  sum += __shfl_xor_sync(0xffffffffU, sum, 16);
+  sum += __shfl_xor_sync(0xffffffffU, sum, 8);
+  sum += __shfl_xor_sync(0xffffffffU, sum, 4);
+  sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+  sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+  const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+  for (int m = lane; m < count; m += 32) {
+    s_scores[warp][m] *= inv_sum;
+  }
+  __syncwarp();
+
+  for (int m = 0; m < count; ++m) {
+    const float prob = s_scores[warp][m];
+    const float4* vc = v_head + static_cast<std::size_t>(p - m) * d4;
+#pragma unroll
+    for (int v = 0; v < kMaxVecs; ++v) {
+      const int idx = lane + v * 32;
+      if (idx < d4) {
+        const float4 vv = vc[idx];
+        o_reg[v].x = fmaf(prob, vv.x, o_reg[v].x);
+        o_reg[v].y = fmaf(prob, vv.y, o_reg[v].y);
+        o_reg[v].z = fmaf(prob, vv.z, o_reg[v].z);
+        o_reg[v].w = fmaf(prob, vv.w, o_reg[v].w);
+      }
+    }
+  }
+
+  float4* op = out_head + static_cast<std::size_t>(p) * d4;
+#pragma unroll
+  for (int v = 0; v < kMaxVecs; ++v) {
+    const int idx = lane + v * 32;
+    if (idx < d4) op[idx] = o_reg[v];
+  }
+}
+
+__global__ void __launch_bounds__(kRelWinThreads) RelativeWindowAttnF32GeneralKernel(
+    const float* __restrict__ q_all, const float* __restrict__ k_all,
+    const float* __restrict__ v_all, const float* __restrict__ rel_all, float* __restrict__ dst_all,
+    int d, int t, int heads, int r_len, int window, float softcap) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int p = static_cast<int>(blockIdx.x) * kRelWinWarps + warp;
+  const int head = static_cast<int>(blockIdx.y);
+  if (p >= t || head >= heads) return;
+
+  const std::size_t qkv_head_off =
+      static_cast<std::size_t>(head) * static_cast<std::size_t>(t) * static_cast<std::size_t>(d);
+  const std::size_t rel_head_off = static_cast<std::size_t>(head) *
+                                   static_cast<std::size_t>(r_len) * static_cast<std::size_t>(d);
+  const float* q_p = q_all + qkv_head_off + static_cast<std::size_t>(p) * d;
+  const float* k_head = k_all + qkv_head_off;
+  const float* v_head = v_all + qkv_head_off;
+  const float* rel_head = rel_all + rel_head_off;
+  float* out_p = dst_all + qkv_head_off + static_cast<std::size_t>(p) * d;
+
+  const int count = min(p + 1, window);
+  const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+  // Two-pass exact softmax over arbitrary d and window.
+  float m_max = -INFINITY;
+  for (int m = 0; m < count; ++m) {
+    const float* kc = k_head + static_cast<std::size_t>(p - m) * d;
+    const float* rr = rel_head + static_cast<std::size_t>(window - m) * d;
+    float dot = 0.0f;
+    for (int i = lane; i < d; i += 32) dot = fmaf(q_p[i], kc[i] + rr[i], dot);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 16);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 8);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 4);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 2);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 1);
+    const float s = (softcap > 0.0f) ? (softcap * tanhf(dot * inv_cap)) : dot;
+    m_max = fmaxf(m_max, s);
+  }
+  for (int i = lane; i < d; i += 32) out_p[i] = 0.0f;
+  float l_sum = 0.0f;
+  for (int m = 0; m < count; ++m) {
+    const float* kc = k_head + static_cast<std::size_t>(p - m) * d;
+    const float* rr = rel_head + static_cast<std::size_t>(window - m) * d;
+    const float* vc = v_head + static_cast<std::size_t>(p - m) * d;
+    float dot = 0.0f;
+    for (int i = lane; i < d; i += 32) dot = fmaf(q_p[i], kc[i] + rr[i], dot);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 16);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 8);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 4);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 2);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 1);
+    const float s = (softcap > 0.0f) ? (softcap * tanhf(dot * inv_cap)) : dot;
+    const float w = expf(s - m_max);
+    l_sum += w;
+    for (int i = lane; i < d; i += 32) out_p[i] = fmaf(w, vc[i], out_p[i]);
+  }
+  const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  for (int i = lane; i < d; i += 32) out_p[i] *= inv_l;
+}
+}  // namespace
+
+std::expected<void, KernelFailure> RunRelativeWindowAttn(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckRelativeWindowAttn(node); !checked) return checked;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* rel = node->src[3];
+  const int d = static_cast<int>(q->ne[0]);
+  const int t = static_cast<int>(q->ne[1]);
+  const int heads = static_cast<int>(q->ne[2]);
+  const int r_len = static_cast<int>(rel->ne[1]);
+  const int window = LlmpOpInt(node, 0);
+  const float softcap = LlmpOpFloat(node, 1);
+  const bool vec4_ok = (d % 4) == 0 && d <= 256 && window <= kRelWinFastMax &&
+                       (reinterpret_cast<std::uintptr_t>(q->data) & 15U) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(k->data) & 15U) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(v->data) & 15U) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(rel->data) & 15U) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(node->data) & 15U) == 0;
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& context) {
+    const dim3 grid(static_cast<unsigned>((t + kRelWinWarps - 1) / kRelWinWarps),
+                    static_cast<unsigned>(heads));
+    if (vec4_ok && d <= 128) {
+      RelativeWindowAttnF32Vec4Kernel<1><<<grid, kRelWinThreads, 0, context.stream()>>>(
+          static_cast<const float4*>(q->data), static_cast<const float4*>(k->data),
+          static_cast<const float4*>(v->data), static_cast<const float4*>(rel->data),
+          static_cast<float4*>(node->data), d / 4, t, heads, r_len, window, softcap);
+    } else if (vec4_ok) {
+      RelativeWindowAttnF32Vec4Kernel<2><<<grid, kRelWinThreads, 0, context.stream()>>>(
+          static_cast<const float4*>(q->data), static_cast<const float4*>(k->data),
+          static_cast<const float4*>(v->data), static_cast<const float4*>(rel->data),
+          static_cast<float4*>(node->data), d / 4, t, heads, r_len, window, softcap);
+    } else {
+      RelativeWindowAttnF32GeneralKernel<<<grid, kRelWinThreads, 0, context.stream()>>>(
+          static_cast<const float*>(q->data), static_cast<const float*>(k->data),
+          static_cast<const float*>(v->data), static_cast<const float*>(rel->data),
+          static_cast<float*>(node->data), d, t, heads, r_len, window, softcap);
     }
     CUDA_CHECK(cudaGetLastError());
   });

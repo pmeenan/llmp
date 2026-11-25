@@ -5043,6 +5043,22 @@ bool AcceptsDupUpAdd(const ex::CapabilityQuery& q) {
   return x->ne[0] * x->ne[1] * x->ne[2] <=
          static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
 }
+bool AcceptsRelativeWindowAttn(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::RelativeWindowAttnParams>(q);
+  const auto* qr = Operand(q, 0);
+  const auto* kr = Operand(q, 1);
+  const auto* vr = Operand(q, 2);
+  const auto* rr = Operand(q, 3);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  constexpr auto kMax = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  return Built(q) && p && p->window >= 1 && std::isfinite(p->softcap) && p->softcap >= 0.0f &&
+         SpatialPackedF32(qr) && SpatialPackedF32(kr) && SpatialPackedF32(vr) &&
+         SpatialPackedF32(rr) && SpatialPackedF32(out) && qr->ne == kr->ne && qr->ne == vr->ne &&
+         qr->ne == out->ne && qr->ne[0] > 0 && qr->ne[1] > 0 && qr->ne[2] > 0 && qr->ne[3] == 1 &&
+         rr->ne[0] == qr->ne[0] && rr->ne[1] > p->window && rr->ne[2] == qr->ne[2] &&
+         rr->ne[3] == 1 && qr->ne[0] <= kMax && qr->ne[1] <= kMax && qr->ne[2] <= kMax &&
+         rr->ne[1] <= kMax;
+}
 // llmp.image.conv1x1's: a 1x1 kernel without padding over packed F32 of one
 // image, its pixels, channels and outputs ints (CheckConv1x1's bounds).
 bool AcceptsConv1x1(const ex::CapabilityQuery& q) {
@@ -6117,6 +6133,11 @@ const std::array kEntries = {
     Entry{kDupUpAddName, Cap(F(FusedKind::kDupUpAdd), kF32Binary, &AcceptsDupUpAdd, false),
           "; selectable for the build's SASS architectures: packed F32 of one image, an int "
           "element count"},
+    Entry{kRelativeWindowAttnName,
+          Cap(F(FusedKind::kRelativeWindowAttention), kF32Attention, &AcceptsRelativeWindowAttn,
+              false),
+          "; selectable for the build's SASS architectures: packed F32 [D, T, H] Q/K/V and "
+          "[D, R > window, H] relative keys"},
     Entry{kGatedResidualSplitName,
           Cap(F(FusedKind::kGatedResidualSplit), kGatedSplitRules, &AcceptsGatedSplit, true),
           "; selectable for the build's SASS architectures: packed rows of int elements"},

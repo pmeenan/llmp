@@ -182,6 +182,7 @@ enum class LlmpOp : std::uint8_t {
   kLayerNormModulateSplit,
   kGatedResidualSplit,
   kDupUpAdd,
+  kRelativeWindowAttn,
   kConv1x1,
   kConv2dStrided,
   kSsmScan,
@@ -1489,6 +1490,14 @@ ggml_tensor* DupUpAdd(ggml_context* context, ggml_tensor* x, ggml_tensor* shortc
                       std::int64_t factor_t);
 std::expected<void, KernelFailure> CheckDupUpAdd(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunDupUpAdd(LaunchContext& launch, ggml_tensor* node);
+
+// Local causal relative-position self-attention (ir FusedKind::kRelativeWindowAttention),
+// as llmp.relative_window_attn: q, k, v [D, T, H], rel [D, R > window, H], all packed F32.
+ggml_tensor* RelativeWindowAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k,
+                                ggml_tensor* v, ggml_tensor* rel, std::uint32_t window,
+                                float softcap);
+std::expected<void, KernelFailure> CheckRelativeWindowAttn(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunRelativeWindowAttn(LaunchContext& launch, ggml_tensor* node);
 // A 1x1 convolution (ir Op::kConv2d with a 1x1 kernel, no padding), as
 // llmp.image.conv1x1: packed F32 `x` [W, H, Ci, 1], `kernel` [1, 1, Ci, Co]
 // and `bias` [Co] into packed F32 [W, H, Co, 1]: one cuBLAS F32 product over
@@ -2085,6 +2094,9 @@ inline constexpr std::string_view kMulMatF16VecBiasName = "llmp.mul_mat_f16_vec_
 inline constexpr std::string_view kAddLayerNormAffineName = "llmp.add_layer_norm_affine";
 inline constexpr std::string_view kQkvCublasF16Name = "llmp.qkv_cublas_f16";
 inline constexpr std::string_view kClampBf16Name = "llmp.clamp_bf16";
+inline constexpr std::string_view kClampRmsNormName = "llmp.clamp_rms_norm";
+inline constexpr std::string_view kGluClampBf16Name = "llmp.glu_clamp_bf16";
+inline constexpr std::string_view kRope2dName = "llmp.rope_2d";
 
 bool LayerNormAffinePairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* add);
 std::expected<void, KernelFailure> CheckLayerNormAffine(const ggml_tensor* norm,
@@ -2183,6 +2195,32 @@ std::expected<void, KernelFailure> CheckClampBf16(const ggml_tensor* clamp,
                                                   const ggml_tensor* bf16);
 std::expected<void, KernelFailure> RunClampBf16(LaunchContext& launch, ggml_tensor* clamp,
                                                 ggml_tensor* bf16);
+
+bool ClampRmsNormPairs(const ggml_tensor* clamp, const ggml_tensor* norm,
+                       const ggml_tensor* mul = nullptr);
+std::expected<void, KernelFailure> CheckClampRmsNorm(const ggml_tensor* clamp,
+                                                     const ggml_tensor* norm,
+                                                     const ggml_tensor* mul = nullptr);
+std::expected<void, KernelFailure> RunClampRmsNorm(LaunchContext& launch, ggml_tensor* clamp,
+                                                   ggml_tensor* norm, ggml_tensor* mul = nullptr);
+
+bool GluClampBf16Pairs(const ggml_tensor* gate_clamp, const ggml_tensor* up_clamp,
+                       const ggml_tensor* glu, const ggml_tensor* out_clamp,
+                       const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckGluClampBf16(const ggml_tensor* gate_clamp,
+                                                     const ggml_tensor* up_clamp,
+                                                     const ggml_tensor* glu,
+                                                     const ggml_tensor* out_clamp,
+                                                     const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunGluClampBf16(LaunchContext& launch, ggml_tensor* gate_clamp,
+                                                   ggml_tensor* up_clamp, ggml_tensor* glu,
+                                                   ggml_tensor* out_clamp, ggml_tensor* bf16);
+
+bool Rope2dPairs(const ggml_tensor* r1, const ggml_tensor* r2, const ggml_tensor* cont = nullptr);
+std::expected<void, KernelFailure> CheckRope2d(const ggml_tensor* r1, const ggml_tensor* r2,
+                                               const ggml_tensor* cont = nullptr);
+std::expected<void, KernelFailure> RunRope2d(LaunchContext& launch, ggml_tensor* r1,
+                                             ggml_tensor* r2, ggml_tensor* cont = nullptr);
 
 }  // namespace llmp::kernels::ggml
 

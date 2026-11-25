@@ -405,8 +405,7 @@ std::expected<SpatialValue, std::string> RelativeEmit(SpatialFragment& f) {
                        per_dim);
   const auto k = b.Scale(b.Cont(b.Permute(heads_of(1), {1, 0, 2, 3})),
                          static_cast<float>(f.instance.params.Real("key_scale")));
-  const auto v = b.Cont(heads_of(2));   // [t, d, heads]: the keys contiguous
-  const auto content = b.MatMul(k, q);  // [keys, queries, heads]
+  const auto v = b.Cont(b.Permute(heads_of(2), {1, 0, 2, 3}));  // [d, t, heads]
   // The sinusoidal table of distances window, ..., 0: [width, r], each
   // column's sines then cosines (HF Gemma4AudioRelPositionalEncoding).
   const std::uint64_t timescales = width / 2;
@@ -426,35 +425,12 @@ std::expected<SpatialValue, std::string> RelativeEmit(SpatialFragment& f) {
   const auto projected = b.MatMul(f.weights[0], table);  // [width, r]
   const auto rel =
       b.Cont(b.Permute(b.Reshape(projected, ir::ShapeOf({d, heads, r})), {0, 2, 1, 3}));
-  // Each query's terms of every distance [r, queries, heads], padded by t
-  // columns: key c of query p reads column c - p + window (Transformer-XL's
-  // shift, a view of row stride r + t - 1).
-  const auto terms = b.MatMul(rel, q);
-  ir::PadParams pad{};
-  pad.hi = {static_cast<std::uint32_t>(t), 0, 0, 0};
-  const auto padded = b.Pad(terms, pad);
-  const std::uint64_t row = r + t;
-  const auto shifted =
-      b.Cont(b.View(padded, ir::ShapeOf({t, t, heads}),
-                    {4, (row - 1) * 4, row * t * 4, row * t * heads * 4}, window * 4));
-  // cap · tanh(s / cap), as HF computes it (its divide, tanh and product).
   const auto cap = static_cast<float>(f.instance.params.Real("softcap"));
-  const auto capped =
-      b.Scale(b.Unary(b.Scale(b.Add(content, shifted), 1.0F / cap), ir::UnaryFn::kTanh), cap);
-  // Keys c <= p with p - c < window: key c of query p reads u[c - p + t - 1]
-  // of a row u of 2t values, -1e30 but at [t - window, t), as a view of row
-  // stride 2t - 1 over u repeated t times (no positions needed).
-  const std::uint64_t seen = std::min(window, t);
-  constexpr float kHidden = -1.0e30F;
-  auto u = b.Fill(ir::ShapeOf({seen}), 0.0F);
-  if (t > seen) u = b.Concat(b.Fill(ir::ShapeOf({t - seen}), kHidden), u, 0);
-  u = b.Concat(u, b.Fill(ir::ShapeOf({t}), kHidden), 0);
-  const auto rows_u = b.Repeat(b.Reshape(u, ir::ShapeOf({2 * t, 1})), ir::ShapeOf({2 * t, t}));
-  const auto mask =
-      b.Cont(b.View(rows_u, ir::ShapeOf({t, t}),
-                    {4, ((2 * t) - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
-  const auto probabilities = b.SoftMax(capped, mask, {}, {});
-  const auto attended = b.MatMul(v, probabilities);  // [d, queries, heads]
+  const std::array attn_inputs{q, k, v, rel};
+  const ir::RelativeWindowAttnParams attn_params{.window = static_cast<std::uint32_t>(window),
+                                                 .softcap = cap};
+  const auto attended =
+      b.Fused(ir::FusedKind::kRelativeWindowAttention, attn_inputs, attn_params).ids[0];
   return SpatialValue{
       b.Reshape(b.Cont(b.Permute(attended, {1, 0, 2, 3})), ir::ShapeOf({t, 1, width, 1})), *out};
 }

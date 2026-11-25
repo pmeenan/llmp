@@ -1086,32 +1086,40 @@ std::expected<Sunk, ir::VerifyError> Sinker::Run() {
               break;
             }
             if (const auto& j = vals_.at(n.src[0].v).joined) {
-              // Extents of one added or dropped only: the pieces each so.
+              // Preserve a joined concatenation across any reshape that keeps the
+              // concatenation axis intact (same prefix product, axis extent, and
+              // suffix product) and reshapes every piece without copying.
               const Ne to = NeOf(od);
-              std::vector<std::uint8_t> wide_from;
-              std::vector<std::uint8_t> wide_to;
+              std::uint64_t j_pre = 1;
+              for (std::uint8_t d = 0; d < j->axis; ++d) j_pre *= j->ne[d];
+              std::uint64_t j_suf = 1;
+              for (std::uint8_t d = j->axis + 1; d < 4; ++d) j_suf *= j->ne[d];
+              std::optional<std::uint8_t> matched_axis;
+              std::uint64_t t_pre = 1;
               for (std::uint8_t d = 0; d < 4; ++d) {
-                if (j->ne[d] != 1) wide_from.push_back(d);
-                if (to[d] != 1) wide_to.push_back(d);
+                std::uint64_t t_suf = 1;
+                for (std::uint8_t k = d + 1; k < 4; ++k) t_suf *= to[k];
+                if (t_pre == j_pre && to[d] == j->ne[j->axis] && t_suf == j_suf) {
+                  matched_axis = d;
+                  break;
+                }
+                t_pre *= to[d];
               }
-              bool same = wide_from.size() == wide_to.size();
-              for (std::size_t k = 0; same && k < wide_from.size(); ++k)
-                same = j->ne[wide_from[k]] == to[wide_to[k]];
-              const auto at = std::ranges::find(wide_from, j->axis) - wide_from.begin();
-              if (same && static_cast<std::size_t>(at) < wide_from.size()) {
-                const std::uint8_t axis = wide_to[static_cast<std::size_t>(at)];
+              if (matched_axis) {
+                const std::uint8_t axis = *matched_axis;
+                bool ok = true;
                 Joined r{.ne = to, .axis = axis, .pieces = {}};
                 for (const auto& [start, piece] : j->pieces) {
                   Ne shape = to;
                   shape[axis] = piece.ne[j->axis];
                   const auto q = Reshaped(piece, shape);
                   if (!q) {
-                    same = false;
+                    ok = false;
                     break;
                   }
                   r.pieces.emplace_back(start, *q);
                 }
-                if (same) {
+                if (ok) {
                   vals_.at(out.v).joined = std::move(r);
                   done = true;
                   break;

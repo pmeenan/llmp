@@ -9105,6 +9105,40 @@ TEST(PlannerPatternTest, CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraR
   auto plan_refuse = Plan(g_refuse->Clone(), *reg, gb10, Policy{});
   ASSERT_TRUE(plan_refuse) << plan_refuse.error().detail;
   EXPECT_EQ(std::ranges::count(plan_refuse->applied, "cancel_qkv_concat", &Applied::pattern), 0);
+
+  // Also test RopeEmit output shape: Reshape(Reshape(Cont(Permute(x [D, H, pixels, 1],
+  // {1,2,0,3}))))
+  {
+    ir::Builder b;
+    b.SetComponent(0);
+    const auto q_rope =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kDim, kHeads, kPixels, 1})), "qr");
+    const auto k_rope =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kDim, kHeads, kPixels, 1})), "kr");
+    const auto v_r = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kCh, kPixels})), "v");
+    const auto from_rope = [&](TensorId x) {
+      const auto planes =
+          b.Reshape(b.Cont(b.Permute(x, {1, 2, 0, 3})), ir::ShapeOf({kPixels, kCh}));
+      return b.Reshape(planes, ir::ShapeOf({4, 8, kCh, 1}));
+    };
+    const auto v_sp = b.Cont(b.Permute(b.Reshape(v_r, ir::ShapeOf({kCh, 4, 8, 1})), {2, 0, 1, 3}));
+    const auto qkv = b.Concat(b.Concat(from_rope(q_rope), from_rope(k_rope), 2), v_sp, 2);
+    const auto src = b.Reshape(qkv, ir::ShapeOf({kPixels, 3 * kCh, 1}));
+    const std::array<std::uint64_t, 4> nb{4, kPixels * 4, kPixels * kDim * 4,
+                                          kPixels * 3 * kCh * 4};
+    const auto q = b.Cont(b.Transpose(b.View(src, ir::ShapeOf({kPixels, kDim, kHeads, 1}), nb, 0)));
+    const auto k = b.Cont(
+        b.Transpose(b.View(src, ir::ShapeOf({kPixels, kDim, kHeads, 1}), nb, kPixels * kCh * 4)));
+    const auto v = b.Transpose(
+        b.View(src, ir::ShapeOf({kPixels, kDim, kHeads, 1}), nb, kPixels * 2 * kCh * 4));
+    b.Output(b.Attention(q, k, v, TensorId{}, TensorId{},
+                         {.scale = 0.125F, .accumulate = ir::Accumulate::kF32}));
+    auto g_rope = std::move(b).Finish();
+    ASSERT_TRUE(g_rope) << g_rope.error().detail;
+    auto plan_rope = Plan(g_rope->Clone(), *reg, gb10, Policy{});
+    ASSERT_TRUE(plan_rope) << plan_rope.error().detail;
+    EXPECT_EQ(std::ranges::count(plan_rope->applied, "cancel_qkv_concat", &Applied::pattern), 1);
+  }
 }
 
 TEST(PlannerPatternTest, GeluTanhApproxRequiresNumericalGrant) {

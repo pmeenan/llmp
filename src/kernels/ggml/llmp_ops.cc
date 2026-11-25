@@ -118,6 +118,7 @@ constinit std::array kTagMmvqMoe = std::to_array("llmp.mmvq.moe");
 constinit std::array kTagQuantizeQ8 = std::to_array("llmp.q8_1");
 constinit std::array kTagVecQ = std::to_array("llmp.vecq");
 constinit std::array kTagSpatialChannelNorm = std::to_array("llmp.image.spatial_channel_norm");
+constinit std::array kTagRelativeWindowAttn = std::to_array("llmp.relative_window_attn");
 constinit std::array kTagNormRopeSections = std::to_array("llmp.image.rms_norm_mul_rope_sections");
 constinit std::array kTagSwiGluBf16 = std::to_array("llmp.image.swiglu_bf16");
 constinit std::array kTagGeGluBf16 = std::to_array("llmp.geglu_bf16");
@@ -294,6 +295,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagQsaPrepStreaming.data(), LlmpOp::kQsaPrep},
       {kTagQsaPoolStreaming.data(), LlmpOp::kQsaPool},
       {kTagDupUpAdd.data(), LlmpOp::kDupUpAdd},
+      {kTagRelativeWindowAttn.data(), LlmpOp::kRelativeWindowAttn},
       {kTagConv1x1.data(), LlmpOp::kConv1x1},
       {kTagConv2dStrided.data(), LlmpOp::kConv2dStrided},
       {kTagConv1dDirect.data(), LlmpOp::kConv1dDirect},
@@ -1842,6 +1844,43 @@ std::expected<void, KernelFailure> CheckDupUpAdd(const ggml_tensor* node) {
       !AllSane({node, x, sc}) || !AllCurrent({node, x, sc}) || !Disjoint(node, x, true) ||
       !Disjoint(node, sc, false))
     return Rejected("packed operands, the result disjoint from the shortcut");
+  return {};
+}
+
+ggml_tensor* RelativeWindowAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k,
+                                ggml_tensor* v, ggml_tensor* rel, std::uint32_t window,
+                                float softcap) {
+  ggml_tensor* node = Custom(context, GGML_TYPE_F32, {q->ne[0], q->ne[1], q->ne[2], q->ne[3]},
+                             {q, k, v, rel}, kTagRelativeWindowAttn.data());
+  const auto win = static_cast<std::int32_t>(window);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &win, sizeof(win));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + sizeof(win), &softcap,
+              sizeof(softcap));
+  return node;
+}
+
+std::expected<void, KernelFailure> CheckRelativeWindowAttn(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kRelativeWindowAttn, 4); !checked) return checked;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* rel = node->src[3];
+  const std::int32_t window = LlmpOpInt(node, 0);
+  const float softcap = LlmpOpFloat(node, 1);
+  if (!IsF32(q) || !IsF32(k) || !IsF32(v) || !IsF32(rel) || !IsF32(node) ||
+      !ggml_are_same_shape(node, q) || !ggml_are_same_shape(k, q) || !ggml_are_same_shape(v, q) ||
+      q->ne[0] <= 0 || q->ne[1] <= 0 || q->ne[2] <= 0 || q->ne[3] != 1 || rel->ne[0] != q->ne[0] ||
+      rel->ne[1] <= window || rel->ne[2] != q->ne[2] || rel->ne[3] != 1 || window < 1 ||
+      !std::isfinite(softcap) || softcap < 0.0f || std::cmp_greater(q->ne[0], kInt32Max) ||
+      std::cmp_greater(q->ne[1], kInt32Max) || std::cmp_greater(q->ne[2], kInt32Max) ||
+      std::cmp_greater(rel->ne[1], kInt32Max) || !Aligned(q, 4) || !Aligned(k, 4) ||
+      !Aligned(v, 4) || !Aligned(rel, 4) || !Aligned(node, 4))
+    return Rejected("F32 [D, T, H, 1] Q/K/V and [D, R > window, H, 1] rel with positive window");
+  if (!Packed(node) || !Packed(q) || !Packed(k) || !Packed(v) || !Packed(rel) ||
+      AnyEmpty({node, q, k, v, rel}) || !AllSane({node, q, k, v, rel}) ||
+      !AllCurrent({node, q, k, v, rel}) || !Disjoint(node, q, false) || !Disjoint(node, k, false) ||
+      !Disjoint(node, v, false) || !Disjoint(node, rel, false))
+    return Rejected("packed operands disjoint from output");
   return {};
 }
 

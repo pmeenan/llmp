@@ -5132,23 +5132,177 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           continue;
         }
       }
+      const auto nr = next_real(i);
       const bool paired_ahead =
-          i + 1 < plan_.steps.size() && !consumed[i + 1] &&
-          (registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused ||
-           registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormName);
+          nr && (registry_.at(plan_.steps[*nr].implementation).name == kRmsNormMulFused ||
+                 registry_.at(plan_.steps[*nr].implementation).name == kRmsNormName);
       if (!paired_ahead) {
         if (auto e = emit(kAddVec4Name, std::move(want), one); !e) return e;
         continue;
       }
     }
-    // 5. Contiguous F32 ggml.clamp -> llmp.bf16 -> llmp.clamp_bf16.
+    // 5. Contiguous F32 ggml.clamp fusions:
+    //    - clamp -> llmp.bf16 -> llmp.clamp_bf16
+    //    - clamp -> rms_norm [-> mul] -> llmp.clamp_rms_norm
+    //    - clamp + clamp -> glu -> clamp -> llmp.bf16 -> llmp.glu_clamp_bf16
     if (impl.name == kClampName && want.size() == 1) {
-      if (const auto b_idx = next_real(i);
-          b_idx && registry_.at(plan_.steps[*b_idx].implementation).name == kBf16Name &&
-          wanted[*b_idx].size() == 1 && dead_tensor(want[0], wanted[*b_idx][0]) &&
-          ClampBf16Pairs(want[0], wanted[*b_idx][0])) {
-        const std::array origins{i, *b_idx};
-        if (auto e = emit(kClampBf16Name, {want[0], wanted[*b_idx][0]}, origins); !e) return e;
+      if (const auto b_idx = next_real(i); b_idx) {
+        const auto& b_name = registry_.at(plan_.steps[*b_idx].implementation).name;
+        if (b_name == kBf16Name && wanted[*b_idx].size() == 1 &&
+            dead_tensor(want[0], wanted[*b_idx][0]) && ClampBf16Pairs(want[0], wanted[*b_idx][0])) {
+          const std::array origins{i, *b_idx};
+          if (auto e = emit(kClampBf16Name, {want[0], wanted[*b_idx][0]}, origins); !e) return e;
+          continue;
+        }
+        if (b_name == kRmsNormMulFused && wanted[*b_idx].size() == 2 &&
+            dead_tensor(want[0], wanted[*b_idx][0]) &&
+            ClampRmsNormPairs(want[0], wanted[*b_idx][0], wanted[*b_idx][1])) {
+          const std::array origins{i, *b_idx};
+          if (auto e =
+                  emit(kClampRmsNormName, {want[0], wanted[*b_idx][0], wanted[*b_idx][1]}, origins);
+              !e)
+            return e;
+          continue;
+        }
+        if (b_name == kRmsNormName && wanted[*b_idx].size() == 1 &&
+            dead_tensor(want[0], wanted[*b_idx][0]) &&
+            ClampRmsNormPairs(want[0], wanted[*b_idx][0], nullptr)) {
+          const std::array origins{i, *b_idx};
+          if (auto e = emit(kClampRmsNormName, {want[0], wanted[*b_idx][0]}, origins); !e) return e;
+          continue;
+        }
+        if (b_name == kClampName && wanted[*b_idx].size() == 1) {
+          const auto g_idx = next_real(*b_idx);
+          const auto oc_idx = g_idx ? next_real(*g_idx) : std::nullopt;
+          const auto bf_idx = oc_idx ? next_real(*oc_idx) : std::nullopt;
+          if (g_idx && oc_idx && bf_idx &&
+              (registry_.at(plan_.steps[*g_idx].implementation).name == kGeGluName ||
+               registry_.at(plan_.steps[*g_idx].implementation).name == "ggml.swiglu") &&
+              registry_.at(plan_.steps[*oc_idx].implementation).name == kClampName &&
+              registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+              wanted[*g_idx].size() == 1 && wanted[*oc_idx].size() == 1 &&
+              wanted[*bf_idx].size() == 1 && dead_tensor(want[0], wanted[*g_idx][0]) &&
+              dead_tensor(wanted[*b_idx][0], wanted[*g_idx][0]) &&
+              dead_tensor(wanted[*g_idx][0], wanted[*oc_idx][0]) &&
+              dead_tensor(wanted[*oc_idx][0], wanted[*bf_idx][0]) &&
+              GluClampBf16Pairs(want[0], wanted[*b_idx][0], wanted[*g_idx][0], wanted[*oc_idx][0],
+                                wanted[*bf_idx][0])) {
+            const std::array origins{i, *b_idx, *g_idx, *oc_idx, *bf_idx};
+            if (auto e = emit(kGluClampBf16Name,
+                              {want[0], wanted[*b_idx][0], wanted[*g_idx][0], wanted[*oc_idx][0],
+                               wanted[*bf_idx][0]},
+                              origins);
+                !e)
+              return e;
+            continue;
+          }
+        }
+        // Also handle gate_clamp -> independent_gemm -> up_clamp -> glu -> out_clamp -> bf16.
+        if (wanted[*b_idx].size() == 1 &&
+            (b_name == kGemmBf16Name || b_name == kGemmBf16LtName || b_name == kMulMatCublas)) {
+          ggml_tensor* mm = wanted[*b_idx][0];
+          const auto c_idx = next_real(*b_idx);
+          const auto g_idx = c_idx ? next_real(*c_idx) : std::nullopt;
+          const auto oc_idx = g_idx ? next_real(*g_idx) : std::nullopt;
+          const auto bf_idx = oc_idx ? next_real(*oc_idx) : std::nullopt;
+          if (c_idx && g_idx && oc_idx && bf_idx &&
+              registry_.at(plan_.steps[*c_idx].implementation).name == kClampName &&
+              (registry_.at(plan_.steps[*g_idx].implementation).name == kGeGluName ||
+               registry_.at(plan_.steps[*g_idx].implementation).name == "ggml.swiglu") &&
+              registry_.at(plan_.steps[*oc_idx].implementation).name == kClampName &&
+              registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+              wanted[*c_idx].size() == 1 && wanted[*g_idx].size() == 1 &&
+              wanted[*oc_idx].size() == 1 && wanted[*bf_idx].size() == 1 && mm->src[0] != nullptr &&
+              mm->src[1] != nullptr && !overlaps(mm->src[0], want[0], false) &&
+              !overlaps(mm->src[1], want[0], false) && !overlaps(mm, want[0]->src[0], false) &&
+              !overlaps(mm, want[0], false) && dead_tensor(want[0], wanted[*g_idx][0]) &&
+              dead_tensor(wanted[*c_idx][0], wanted[*g_idx][0]) &&
+              dead_tensor(wanted[*g_idx][0], wanted[*oc_idx][0]) &&
+              dead_tensor(wanted[*oc_idx][0], wanted[*bf_idx][0]) &&
+              GluClampBf16Pairs(want[0], wanted[*c_idx][0], wanted[*g_idx][0], wanted[*oc_idx][0],
+                                wanted[*bf_idx][0])) {
+            const std::array mm_origin{*b_idx};
+            if (auto e = emit(b_name, {mm}, mm_origin); !e) return e;
+            const std::array origins{i, *c_idx, *g_idx, *oc_idx, *bf_idx};
+            if (auto e = emit(kGluClampBf16Name,
+                              {want[0], wanted[*c_idx][0], wanted[*g_idx][0], wanted[*oc_idx][0],
+                               wanted[*bf_idx][0]},
+                              origins);
+                !e)
+              return e;
+            continue;
+          }
+        }
+      }
+    }
+    // 5b. Un-clamped GLU -> ggml.clamp -> llmp.bf16 -> llmp.glu_clamp_bf16.
+    if ((impl.name == kGeGluName || impl.name == "ggml.swiglu") && want.size() == 1) {
+      const auto oc_idx = next_real(i);
+      const auto bf_idx = oc_idx ? next_real(*oc_idx) : std::nullopt;
+      if (oc_idx && bf_idx &&
+          registry_.at(plan_.steps[*oc_idx].implementation).name == kClampName &&
+          registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+          wanted[*oc_idx].size() == 1 && wanted[*bf_idx].size() == 1 &&
+          dead_tensor(want[0], wanted[*oc_idx][0]) &&
+          dead_tensor(wanted[*oc_idx][0], wanted[*bf_idx][0]) &&
+          GluClampBf16Pairs(nullptr, nullptr, want[0], wanted[*oc_idx][0], wanted[*bf_idx][0])) {
+        const std::array origins{i, *oc_idx, *bf_idx};
+        if (auto e =
+                emit(kGluClampBf16Name, {want[0], wanted[*oc_idx][0], wanted[*bf_idx][0]}, origins);
+            !e)
+          return e;
+        continue;
+      }
+    }
+    // 5c. Back-to-back 2D half-dim RoPE [-> Permute({0,2,1,3}) + Cont] -> llmp.rope_2d.
+    if ((impl.name == kRopeName || impl.name == kRopeExtName) && want.size() == 1) {
+      if (const auto r2_idx = next_real(i);
+          r2_idx &&
+          (registry_.at(plan_.steps[*r2_idx].implementation).name == kRopeName ||
+           registry_.at(plan_.steps[*r2_idx].implementation).name == kRopeExtName) &&
+          wanted[*r2_idx].size() == 1 && dead_tensor(want[0], wanted[*r2_idx][0]) &&
+          Rope2dPairs(want[0], wanted[*r2_idx][0], nullptr)) {
+        // Scan forward (up to 32 steps) for a single-consumer Permute({0,2,1,3})+Cont of r2,
+        // safe to pull up as long as no intervening step touches r2 or cont's storage.
+        std::optional<std::size_t> matched_c;
+        const ggml_tensor* r2_st = storage(wanted[*r2_idx][0]);
+        for (std::size_t k = *r2_idx + 1, lim = std::min(plan_.steps.size(), *r2_idx + 33); k < lim;
+             ++k) {
+          if (!same_context(i, k)) break;
+          if (consumed[k] || wanted[k].empty()) continue;
+          if (registry_.at(plan_.steps[k].implementation).name == kContName &&
+              wanted[k].size() == 1 && dead_tensor(wanted[*r2_idx][0], wanted[k][0]) &&
+              Rope2dPairs(want[0], wanted[*r2_idx][0], wanted[k][0])) {
+            const ggml_tensor* c_dst = wanted[k][0];
+            const ggml_tensor* c_st = storage(c_dst);
+            bool safe = true;
+            for (std::size_t m = *r2_idx + 1; m < k && safe; ++m) {
+              if (consumed[m]) continue;
+              for (const ggml_tensor* wt : wanted[m]) {
+                if (storage(wt) == r2_st || storage(wt) == c_st || overlaps(wt, c_dst, false))
+                  safe = false;
+                for (int s_i = 0; s_i < GGML_MAX_SRC; ++s_i) {
+                  if (wt->src[s_i] != nullptr &&
+                      (storage(wt->src[s_i]) == r2_st || storage(wt->src[s_i]) == c_st ||
+                       overlaps(wt->src[s_i], c_dst, false)))
+                    safe = false;
+                }
+              }
+            }
+            if (safe) matched_c = k;
+            break;
+          }
+        }
+        if (matched_c) {
+          const std::array origins{i, *r2_idx, *matched_c};
+          if (auto e =
+                  emit(kRope2dName, {want[0], wanted[*r2_idx][0], wanted[*matched_c][0]}, origins);
+              !e)
+            return e;
+          continue;
+        }
+        const std::array origins{i, *r2_idx};
+        if (auto e = emit(kRope2dName, {want[0], wanted[*r2_idx][0]}, origins); !e) return e;
         continue;
       }
     }
@@ -5442,25 +5596,23 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
     }
-    if (impl.name == kAddName && want.size() == 1 && i + 2 < plan_.steps.size() &&
-        !consumed[i + 1] && !consumed[i + 2] &&
-        registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused &&
-        registry_.at(plan_.steps[i + 2].implementation).name == kBf16Name &&
-        plan_.steps[i + 1].lane == s.lane && plan_.steps[i + 2].lane == s.lane &&
-        wanted[i + 1].size() == 2 && wanted[i + 2].size() == 1 &&
-        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
-        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 2) &&
-        region_of(i) == region_of(i + 1) && region_of(i) == region_of(i + 2) &&
-        AddRmsNormMulBf16Pairs(want[0], wanted[i + 1][0], wanted[i + 1][1], wanted[i + 2][0])) {
-      const std::array origins{i, i + 1, i + 2};
-      want.push_back(wanted[i + 1][0]);
-      want.push_back(wanted[i + 1][1]);
-      want.push_back(wanted[i + 2][0]);
-      const std::string_view name = mul_dead(i + 1, wanted[i + 1][1], wanted[i + 2][0])
-                                        ? kAddRmsNormMulBf16ElideName
-                                        : kAddRmsNormMulBf16Name;
-      if (auto e = emit(name, std::move(want), origins); !e) return e;
-      continue;
+    if (impl.name == kAddName && want.size() == 1) {
+      const auto n1 = next_real(i);
+      const auto n2 = n1 ? next_real(*n1) : std::nullopt;
+      if (n1 && n2 && registry_.at(plan_.steps[*n1].implementation).name == kRmsNormMulFused &&
+          registry_.at(plan_.steps[*n2].implementation).name == kBf16Name &&
+          wanted[*n1].size() == 2 && wanted[*n2].size() == 1 &&
+          AddRmsNormMulBf16Pairs(want[0], wanted[*n1][0], wanted[*n1][1], wanted[*n2][0])) {
+        const std::array origins{i, *n1, *n2};
+        want.push_back(wanted[*n1][0]);
+        want.push_back(wanted[*n1][1]);
+        want.push_back(wanted[*n2][0]);
+        const std::string_view name = mul_dead(*n1, wanted[*n1][1], wanted[*n2][0])
+                                          ? kAddRmsNormMulBf16ElideName
+                                          : kAddRmsNormMulBf16Name;
+        if (auto e = emit(name, std::move(want), origins); !e) return e;
+        continue;
+      }
     }
     if (impl.name == kAddName && want.size() == 1 && i + 1 < plan_.steps.size() &&
         !consumed[i + 1] &&
@@ -5505,6 +5657,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         if (auto e = emit(kAddRmsNormMulName, std::move(want), origins); !e) return e;
         continue;
       }
+    }
+    if (impl.name == kAddName && want.size() == 1 && AddVec4Pairs(want[0])) {
+      if (auto e = emit(kAddVec4Name, std::move(want), one); !e) return e;
+      continue;
     }
     if (impl.name == kRmsNormMulFused && want.size() == 2) {
       const auto root_range =
@@ -6137,6 +6293,8 @@ bool Lowering::Direct(NodeId id) const {
       return true;
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
+    case FusedKind::kRelativeWindowAttention:
+      return Selected(id) == kRelativeWindowAttnName;
     case FusedKind::kAddId:
       return Selected(id) == "ggml.add_id";
     case FusedKind::kLstm:
@@ -7546,6 +7704,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kRelativeWindowAttention: {
+      const auto p = n.Params<ir::RelativeWindowAttnParams>();
+      ggml_tensor* t = RelativeWindowAttn(c_, src(0), src(1), src(2), src(3), p.window, p.softcap);
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kLstm: {
       ggml_tensor* t = Lstm(c_, src(0), src(1), src(2), src(3), n.Params<ir::LstmParams>().reverse);
       if (t == nullptr) return Refused("an LSTM takes both initial states or neither");
@@ -8455,6 +8620,29 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kClampBf16Name) {
       if (step.nodes.size() != 2) return Refused("a clamp-bf16 step without its two nodes");
       if (!measuring) valid = CheckClampBf16(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kClampRmsNormName) {
+      if (step.nodes.size() != 2 && step.nodes.size() != 3)
+        return Refused("a clamp-rms-norm step without its two or three nodes");
+      if (!measuring)
+        valid = CheckClampRmsNorm(step.nodes[0], step.nodes[1],
+                                  step.nodes.size() == 3 ? step.nodes[2] : nullptr);
+    } else if (step.implementation == kGluClampBf16Name) {
+      if (step.nodes.size() != 3 && step.nodes.size() != 5)
+        return Refused("a glu-clamp-bf16 step without its three or five nodes");
+      if (!measuring) {
+        if (step.nodes.size() == 5) {
+          valid = CheckGluClampBf16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3],
+                                    step.nodes[4]);
+        } else {
+          valid = CheckGluClampBf16(nullptr, nullptr, step.nodes[0], step.nodes[1], step.nodes[2]);
+        }
+      }
+    } else if (step.implementation == kRope2dName) {
+      if (step.nodes.size() != 2 && step.nodes.size() != 3)
+        return Refused("a rope-2d step without its two or three nodes");
+      if (!measuring)
+        valid = CheckRope2d(step.nodes[0], step.nodes[1],
+                            step.nodes.size() == 3 ? step.nodes[2] : nullptr);
     } else if (step.implementation == kAddRmsNormMulName) {
       if (step.nodes.size() != 3) return Refused("an add/norm fusion without its three nodes");
       if (!measuring) valid = CheckAddRmsNormMul(step.nodes[0], step.nodes[1], step.nodes[2]);
@@ -8677,7 +8865,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       // MakeOwners; it neither resolves a segment to state nor synthesizes a
       // cache pointer. Index/placement retain every root dependency, and the
       // selected recipe still validates the complete physical carrier.
-      if (n.key == ir::Fused(FusedKind::kDupUpAdd) || n.key == ir::Fused(FusedKind::kRmsNormMul) ||
+      if (n.key == ir::Fused(FusedKind::kDupUpAdd) ||
+          n.key == ir::Fused(FusedKind::kRelativeWindowAttention) ||
+          n.key == ir::Fused(FusedKind::kRmsNormMul) ||
           n.key == ir::Fused(FusedKind::kSpatialChannelNorm) ||
           n.key == ir::Fused(FusedKind::kRmsNormMulRopeSections) ||
           n.key == ir::Fused(FusedKind::kAttentionMaskPack) ||

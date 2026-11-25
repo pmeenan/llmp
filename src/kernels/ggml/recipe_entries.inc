@@ -190,8 +190,7 @@ LLMP_GGML_RECIPE(kConcatBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
 LLMP_GGML_RECIPE(kNormAddNormBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "NormAddNormBf16Kernel: ggml.rms_norm_mul_add.fused + ggml.rms_norm_mul.fused + "
                  "llmp.bf16 in one launch, keeping residual sum in registers; paired by lowering",
-                 6,
-                 ([](ConstNodes n) {
+                 6, ([](ConstNodes n) {
                    return CheckNormAddNormBf16(n[0], n[1], n[2], n[3], n[4], n[5]);
                  }),
                  ([](LaunchContext& launch, Nodes n) {
@@ -221,8 +220,7 @@ LLMP_GGML_RECIPE(kGemmaNormRopeScaleName, llmp::ir::Primitive(llmp::ir::Op::kSca
 LLMP_GGML_RECIPE(kNormAddNormScaleBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "NormAddNormScaleBf16Kernel: ggml.rms_norm_mul_add.fused + ggml.rms_norm + "
                  "ggml.scale + ggml.mul + llmp.bf16 in one launch; paired by lowering",
-                 7,
-                 ([](ConstNodes n) {
+                 7, ([](ConstNodes n) {
                    return CheckNormAddNormScaleBf16(n[0], n[1], n[2], n[3], n[4], n[5], n[6]);
                  }),
                  ([](LaunchContext& launch, Nodes n) {
@@ -283,8 +281,7 @@ LLMP_GGML_RECIPE(kMulMatCublasBiasName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                  "MulMatCublasBias: F16-weight cuBLASLt GEMM with fused F32 bias epilogue "
                  "(optionally fusing a preceding 4D dim0-contiguous F32 cont -> F16 input copy); "
                  "paired by lowering",
-                 0,
-                 ([](ConstNodes n) {
+                 0, ([](ConstNodes n) {
                    if (n.size() != 2 && n.size() != 3)
                      return CheckMulMatCublasBias(nullptr, nullptr);
                    return CheckMulMatCublasBias(n[0], n[1], n.size() == 3 ? n[2] : nullptr);
@@ -298,26 +295,25 @@ LLMP_GGML_RECIPE(
     "QkvCublasF16: shared-input F32->F16 conversion (or fused Add+LayerNormAffine->F16) once "
     "for Q(+bias), K, V(+bias) F16-weight cuBLASLt GEMMs, optionally writing F16 K/V directly; "
     "paired by lowering",
-    0,
-    ([](ConstNodes n) {
+    0, ([](ConstNodes n) {
       if (n.size() != 5 && n.size() != 7 && n.size() != 9 && n.size() != 11)
         return CheckQkvCublasF16(nullptr, nullptr, nullptr, nullptr, nullptr);
       const bool has_kv = n.size() == 7 || n.size() == 11;
       const bool has_ln = n.size() == 9 || n.size() == 11;
       const std::size_t ln_off = has_kv ? 7 : 5;
-      return CheckQkvCublasF16(
-          n[0], n[1], n[2], n[3], n[4], has_kv ? n[5] : nullptr, has_kv ? n[6] : nullptr,
-          has_ln ? n[ln_off] : nullptr, has_ln ? n[ln_off + 1] : nullptr,
-          has_ln ? n[ln_off + 2] : nullptr, has_ln ? n[ln_off + 3] : nullptr);
+      return CheckQkvCublasF16(n[0], n[1], n[2], n[3], n[4], has_kv ? n[5] : nullptr,
+                               has_kv ? n[6] : nullptr, has_ln ? n[ln_off] : nullptr,
+                               has_ln ? n[ln_off + 1] : nullptr, has_ln ? n[ln_off + 2] : nullptr,
+                               has_ln ? n[ln_off + 3] : nullptr);
     }),
     ([](LaunchContext& launch, Nodes n) {
       const bool has_kv = n.size() == 7 || n.size() == 11;
       const bool has_ln = n.size() == 9 || n.size() == 11;
       const std::size_t ln_off = has_kv ? 7 : 5;
-      return RunQkvCublasF16(
-          launch, n[0], n[1], n[2], n[3], n[4], has_kv ? n[5] : nullptr, has_kv ? n[6] : nullptr,
-          has_ln ? n[ln_off] : nullptr, has_ln ? n[ln_off + 1] : nullptr,
-          has_ln ? n[ln_off + 2] : nullptr, has_ln ? n[ln_off + 3] : nullptr);
+      return RunQkvCublasF16(launch, n[0], n[1], n[2], n[3], n[4], has_kv ? n[5] : nullptr,
+                             has_kv ? n[6] : nullptr, has_ln ? n[ln_off] : nullptr,
+                             has_ln ? n[ln_off + 1] : nullptr, has_ln ? n[ln_off + 2] : nullptr,
+                             has_ln ? n[ln_off + 3] : nullptr);
     }))
 
 LLMP_GGML_RECIPE(kAddVec4Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
@@ -329,8 +325,7 @@ LLMP_GGML_RECIPE(kAddVec4Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
 LLMP_GGML_RECIPE(kBiasGeluMulMatBiasName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                  "BiasGeluMulMatBias: fused bias+gelu_erf -> F16 + F16-weight cuBLASLt GEMM "
                  "with fused F32 bias epilogue; paired by lowering",
-                 4,
-                 ([](ConstNodes n) { return CheckBiasGeluMulMatBias(n[0], n[1], n[2], n[3]); }),
+                 4, ([](ConstNodes n) { return CheckBiasGeluMulMatBias(n[0], n[1], n[2], n[3]); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return RunBiasGeluMulMatBias(launch, n[0], n[1], n[2], n[3]);
                  }))
@@ -339,9 +334,7 @@ LLMP_GGML_RECIPE(kCopy3dF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Copy3dDim0ToF16Vec4Kernel: fused 3D dim0-contiguous F32 cont + F16 convert; "
                  "paired by lowering",
                  2, ([](ConstNodes n) { return CheckCopy3dF16(n[0], n[1]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunCopy3dF16(launch, n[0], n[1]);
-                 }))
+                 ([](LaunchContext& launch, Nodes n) { return RunCopy3dF16(launch, n[0], n[1]); }))
 
 LLMP_GGML_RECIPE(kTransposeAddTransposeName, llmp::ir::Primitive(llmp::ir::Op::kCont),
                  "TransposeAddTransposeKernel: fused 2D transpose + residual add + 2D transpose "
@@ -356,8 +349,7 @@ LLMP_GGML_RECIPE(
     "MlpGeluF16: optional fused Add+LayerNormAffine->F16 + F16 fc1+bias+GELU "
     "(CUBLASLT_EPILOGUE_GELU_BIAS -> F16) + F16 fc2+bias (CUBLASLT_EPILOGUE_BIAS -> F32); "
     "paired by lowering",
-    0,
-    ([](ConstNodes n) {
+    0, ([](ConstNodes n) {
       if (n.size() != 5 && n.size() != 9)
         return CheckMlpGeluF16(nullptr, nullptr, nullptr, nullptr, nullptr);
       const bool has_ln = n.size() == 9;
@@ -384,8 +376,43 @@ LLMP_GGML_RECIPE(kClampBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "ClampBf16Vec4Kernel: fused contiguous F32 clamp + RN BF16 convert; "
                  "paired by lowering",
                  2, ([](ConstNodes n) { return CheckClampBf16(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunClampBf16(launch, n[0], n[1]); }))
+
+LLMP_GGML_RECIPE(kClampRmsNormName, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
+                 "ClampRmsNormKernel: fused contiguous F32 clamp + RMSNorm [-> weight mul]; "
+                 "paired by lowering",
+                 0, ([](ConstNodes n) {
+                   if (n.size() != 2 && n.size() != 3)
+                     return CheckClampRmsNorm(nullptr, nullptr, nullptr);
+                   return CheckClampRmsNorm(n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                 }),
                  ([](LaunchContext& launch, Nodes n) {
-                   return RunClampBf16(launch, n[0], n[1]);
+                   return RunClampRmsNorm(launch, n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                 }))
+
+LLMP_GGML_RECIPE(kGluClampBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "GluClampBf16Vec4Kernel: fused [pre-clamps +] GeGLU/SwiGLU + output clamp + "
+                 "RN BF16 convert; paired by lowering",
+                 0, ([](ConstNodes n) {
+                   if (n.size() == 5) return CheckGluClampBf16(n[0], n[1], n[2], n[3], n[4]);
+                   if (n.size() == 3) return CheckGluClampBf16(nullptr, nullptr, n[0], n[1], n[2]);
+                   return CheckGluClampBf16(nullptr, nullptr, nullptr, nullptr, nullptr);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   if (n.size() == 5) return RunGluClampBf16(launch, n[0], n[1], n[2], n[3], n[4]);
+                   return RunGluClampBf16(launch, nullptr, nullptr, n[0], n[1], n[2]);
+                 }))
+
+LLMP_GGML_RECIPE(kRope2dName, llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "Rope2dKernel: fused two-axis half-dim RoPE [-> Permute({0,2,1,3}) + Cont]; "
+                 "paired by lowering",
+                 0, ([](ConstNodes n) {
+                   if (n.size() != 2 && n.size() != 3)
+                     return CheckRope2d(nullptr, nullptr, nullptr);
+                   return CheckRope2d(n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRope2d(launch, n[0], n[1], n.size() == 3 ? n[2] : nullptr);
                  }))
 
 LLMP_GGML_RECIPE(kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
@@ -781,11 +808,12 @@ LLMP_GGML_RECIPE(kLstmName, llmp::ir::Fused(llmp::ir::FusedKind::kLstm),
                  1, ([](ConstNodes n) { return CheckLstm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunLstm(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(kInstanceNormAffineName,
-                 llmp::ir::Fused(llmp::ir::FusedKind::kInstanceNormAffine),
+LLMP_GGML_RECIPE(kInstanceNormAffineName, llmp::ir::Fused(llmp::ir::FusedKind::kInstanceNormAffine),
                  "llmpalooza fused 1-D instance norm with (gamma_bias + gamma) * norm + beta", 1,
                  ([](ConstNodes n) { return CheckInstanceNormAffine(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunInstanceNormAffine(launch, n[0]); }))
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunInstanceNormAffine(launch, n[0]);
+                 }))
 
 LLMP_GGML_RECIPE(kSnakeAlphaName, llmp::ir::Fused(llmp::ir::FusedKind::kSnakeAlpha),
                  "llmpalooza fused Snake1D activation: x + sin(alpha * x)^2 / alpha", 1,
@@ -986,8 +1014,8 @@ LLMP_GGML_RECIPE(kAttentionF32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  ([](LaunchContext& launch, Nodes n) { return AttentionF32(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kAttentionF32D64, llmp::ir::Primitive(llmp::ir::Op::kAttention),
-                 "exact F32 online-softmax flash attention at D64, optional F32 mask, MHA/GQA",
-                 1, ([](ConstNodes n) { return CheckAttentionF32D64(n[0]); }),
+                 "exact F32 online-softmax flash attention at D64, optional F32 mask, MHA/GQA", 1,
+                 ([](ConstNodes n) { return CheckAttentionF32D64(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return AttentionF32D64(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kAttentionF16KvD64, llmp::ir::Primitive(llmp::ir::Op::kAttention),
@@ -1189,6 +1217,15 @@ LLMP_GGML_RECIPE(kDupUpAddName, llmp::ir::Fused(llmp::ir::FusedKind::kDupUpAdd),
                  1, ([](ConstNodes n) { return CheckDupUpAdd(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDupUpAdd(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kRelativeWindowAttnName,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kRelativeWindowAttention),
+                 "RelativeWindowAttnF32Kernel: exact-F32 local causal relative-position attention "
+                 "over window keys without materializing [T, T, H] scores",
+                 1, ([](ConstNodes n) { return CheckRelativeWindowAttn(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRelativeWindowAttn(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kConv1x1Name, llmp::ir::Primitive(llmp::ir::Op::kConv2d),
                  "cublasGemmEx F32 over the pixels ([P, Ci] by [Ci, Co], default algorithm), then "
                  "AddBiasWhcF32Kernel",
@@ -1235,8 +1272,7 @@ LLMP_GGML_RECIPE("llmp.gated_delta_net.lanes", llmp::ir::Primitive(llmp::ir::Op:
                    return RunGatedDeltaNetLanes(launch, n[0]);
                  }))
 
-LLMP_GGML_RECIPE("llmp.gated_delta_net.chunked",
-                 llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
+LLMP_GGML_RECIPE("llmp.gated_delta_net.chunked", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
                  "GdnChunkedKernel<8>: 64-token chunks in the WY/UT form on BF16 mma.sync, one "
                  "value head a block, the F32 state in the accumulators",
                  1, ([](ConstNodes n) { return CheckGatedDeltaNetChunked(n[0]); }),
@@ -1364,10 +1400,11 @@ LLMP_GGML_RECIPE(kMxfp8MoeQuantizeName, llmp::ir::Primitive(llmp::ir::Op::kPrepa
                  1, ([](ConstNodes n) { return CheckMxfp8MoeQuantize(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeQuantize(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(kMxfp8MoeSwizzleName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
-                 "Mxfp8MoeSwizzleKernel: swizzles split MXFP8 expert scales into CUTLASS scale atoms",
-                 1, ([](ConstNodes n) { return CheckMxfp8MoeSwizzle(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeSwizzle(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    kMxfp8MoeSwizzleName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+    "Mxfp8MoeSwizzleKernel: swizzles split MXFP8 expert scales into CUTLASS scale atoms", 1,
+    ([](ConstNodes n) { return CheckMxfp8MoeSwizzle(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeSwizzle(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kMxfp8MoeGemmName, llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
                  "CUTLASS 4.8.1 Sm120 block-scaled MXFP8 grouped GEMM, "
@@ -1476,10 +1513,11 @@ LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan)
                  ([](ConstNodes n) { return CheckSsmScan(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSsmScan(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.ssm.gate_norm", llmp::ir::Fused(llmp::ir::FusedKind::kSsmGateNorm),
-                 "SsmGateNormKernel: fused y * silu(z) + grouped RMSNorm * norm_w reading strided z",
-                 1, ([](ConstNodes n) { return CheckSsmGateNorm(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunSsmGateNorm(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    "llmp.ssm.gate_norm", llmp::ir::Fused(llmp::ir::FusedKind::kSsmGateNorm),
+    "SsmGateNormKernel: fused y * silu(z) + grouped RMSNorm * norm_w reading strided z", 1,
+    ([](ConstNodes n) { return CheckSsmGateNorm(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunSsmGateNorm(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.ssm.chunk", llmp::ir::Fused(llmp::ir::FusedKind::kSsmChunk),
                  "SsmChunkedFusedKernel: fused 4-tap conv + opt bias + SiLU + 64-token Tensor Core "
@@ -1573,14 +1611,14 @@ LLMP_GGML_RECIPE("llmp.mmvq.moe", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulId
 
 LLMP_GGML_RECIPE("ggml.mul_mat_id_glu.mmvq_fused",
                  llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdGlu),
-                 "ggml_cuda_mul_mat_vec_q with ids, gate, GLU and optional per-expert biases",
-                 1, ([](ConstNodes n) { return CheckMmvqMoe(n[0]); }),
+                 "ggml_cuda_mul_mat_vec_q with ids, gate, GLU and optional per-expert biases", 1,
+                 ([](ConstNodes n) { return CheckMmvqMoe(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMmvqMoe(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("ggml.mul_mat_id_add.mmvq_fused",
                  llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdAdd),
-                 "ggml_cuda_mul_mat_vec_q with ids and fused per-expert bias",
-                 1, ([](ConstNodes n) { return CheckMmvqMoe(n[0]); }),
+                 "ggml_cuda_mul_mat_vec_q with ids and fused per-expert bias", 1,
+                 ([](ConstNodes n) { return CheckMmvqMoe(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMmvqMoe(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.vecq", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
@@ -1685,7 +1723,9 @@ LLMP_GGML_RECIPE(kWriteSlotsName, llmp::ir::Fused(llmp::ir::FusedKind::kWriteSlo
 LLMP_GGML_RECIPE(kDualRmsNormConcatName, llmp::ir::Fused(llmp::ir::FusedKind::kDualRmsNormConcat),
                  "fused unweighted RMS norm of two F32 [W, R] tensors concatenated on axis 0", 1,
                  ([](ConstNodes n) { return CheckDualRmsNormConcat(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunDualRmsNormConcat(launch, n[0]); }))
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunDualRmsNormConcat(launch, n[0]);
+                 }))
 
 LLMP_GGML_RECIPE(kTanhGateMixName, llmp::ir::Fused(llmp::ir::FusedKind::kTanhGateMix),
                  "fused float4-vectorized (x - tanh(f) * x) + tanh(g) * m message gate update", 1,
@@ -1806,13 +1846,12 @@ LLMP_GGML_RECIPE(kKvDecodeF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  1, ([](ConstNodes n) { return CheckKvDecodeF16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return KvDecodeF16(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(kRmsNormMulRopeScaledName, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),
-                 "ScaledNormRopeKernel: F32 RMS norm times 1-D weight fused with scaled/proportional "
-                 "RoPE in one shared-memory pass per head row",
-                 3, ([](ConstNodes n) { return CheckRmsNormMulRopeScaled(n[0], n[1], n[2]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RmsNormMulRopeScaled(launch, n[0], n[1], n[2]);
-                 }))
+LLMP_GGML_RECIPE(
+    kRmsNormMulRopeScaledName, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),
+    "ScaledNormRopeKernel: F32 RMS norm times 1-D weight fused with scaled/proportional "
+    "RoPE in one shared-memory pass per head row",
+    3, ([](ConstNodes n) { return CheckRmsNormMulRopeScaled(n[0], n[1], n[2]); }),
+    ([](LaunchContext& launch, Nodes n) { return RmsNormMulRopeScaled(launch, n[0], n[1], n[2]); }))
 
 LLMP_GGML_RECIPE("llmp.select", llmp::ir::Primitive(llmp::ir::Op::kSelect),
                  "I32 nonzero predicate; literal byte copy from chosen dense scalar branch; "

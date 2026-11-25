@@ -1803,25 +1803,44 @@ std::optional<TensorId> UnwrapFromChannelRows(const MatchContext& c, TensorId sp
   if (sd.format.encoding != format::Encoding::kF32 || sd.format.layout != format::Layout::kDense ||
       sd.ne(0) * sd.ne(1) != pixels || sd.ne(2) != channels || sd.ne(3) != images)
     return std::nullopt;
-  const NodeId c1_id = c.graph().producer(spatial);
+  TensorId cur = spatial;
+  for (int depth = 0; depth < 2; ++depth) {
+    const NodeId rid = c.graph().producer(cur);
+    const auto& rn = c.node(rid);
+    if (rn.key == Prim(Op::kReshape) && rn.nsrc == 1) {
+      cur = rn.src[0];
+      continue;
+    }
+    break;
+  }
+  const NodeId c1_id = c.graph().producer(cur);
   const auto& c1 = c.node(c1_id);
   if (c1.key != Prim(Op::kCont) || c1.nsrc != 1) return std::nullopt;
   const NodeId p1_id = c.graph().producer(c1.src[0]);
   const auto& p1 = c.node(p1_id);
-  if (p1.key != Prim(Op::kPermute) || p1.nsrc != 1 ||
-      p1.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{2, 0, 1, 3})
-    return std::nullopt;
+  if (p1.key != Prim(Op::kPermute) || p1.nsrc != 1) return std::nullopt;
+  const auto axes = p1.Params<ir::PermuteParams>().axes;
   TensorId y = p1.src[0];
-  if (c.tensor(y).shape() != ir::ShapeOf({channels, sd.ne(0), sd.ne(1), images}))
+  if (axes == std::array<std::uint8_t, 4>{2, 0, 1, 3}) {
+    if (c.tensor(y).shape() != ir::ShapeOf({channels, sd.ne(0), sd.ne(1), images}))
+      return std::nullopt;
+    const NodeId r0_id = c.graph().producer(y);
+    if (c.node(r0_id).key == Prim(Op::kReshape) && c.node(r0_id).nsrc == 1) {
+      const TensorId base = c.node(r0_id).src[0];
+      if (ir::IsContiguous(c.tensor(base)) &&
+          c.tensor(base).format.encoding == format::Encoding::kF32 &&
+          c.tensor(base).ne(0) * c.tensor(base).ne(1) * c.tensor(base).ne(2) *
+                  c.tensor(base).ne(3) ==
+              channels * pixels * images)
+        y = base;
+    }
+  } else if (axes == std::array<std::uint8_t, 4>{1, 2, 0, 3} && images == 1) {
+    // RopeEmit output: Cont(Permute(x [D, H, pixels, 1], {1, 2, 0, 3})) -> [pixels, D, H, 1].
+    // x's bytes are already [D * H, pixels] == [channels, pixels] row-major.
+    const auto& yd = c.tensor(y);
+    if (yd.ne(0) * yd.ne(1) != channels || yd.ne(2) != pixels || yd.ne(3) != 1) return std::nullopt;
+  } else {
     return std::nullopt;
-  const NodeId r0_id = c.graph().producer(y);
-  if (c.node(r0_id).key == Prim(Op::kReshape) && c.node(r0_id).nsrc == 1) {
-    const TensorId base = c.node(r0_id).src[0];
-    if (ir::IsContiguous(c.tensor(base)) &&
-        c.tensor(base).format.encoding == format::Encoding::kF32 &&
-        c.tensor(base).ne(0) * c.tensor(base).ne(1) * c.tensor(base).ne(2) * c.tensor(base).ne(3) ==
-            channels * pixels * images)
-      y = base;
   }
   if (!ir::IsContiguous(c.tensor(y)) || c.tensor(y).format.encoding != format::Encoding::kF32)
     return std::nullopt;
@@ -1926,7 +1945,10 @@ void CancelQkvConcatRewrite(RewriteContext& c, const Match& m, std::size_t /*ind
   ContextOf(c, a);
   auto& b = c.builder();
   const auto to_head_major = [&](TensorId rows, std::uint64_t h) {
-    const auto r = b.Reshape(c.Map(rows), ir::ShapeOf({d.dim, h, d.pixels, d.images}));
+    const auto want_shape = ir::ShapeOf({d.dim, h, d.pixels, d.images});
+    const TensorId mapped = c.Map(rows);
+    const TensorId r =
+        c.original().tensor(rows).shape() == want_shape ? mapped : b.Reshape(mapped, want_shape);
     return b.Cont(b.Permute(r, {0, 2, 1, 3}));
   };
   const auto q = to_head_major(d.q_rows, d.heads);
@@ -1966,16 +1988,38 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
 
   const NodeId p2_id = c.graph().producer(c2.src[0]);
   const auto& p2 = c.node(p2_id);
-  if (p2.key != Prim(Op::kPermute) || c.taken(p2_id) || p2.nsrc != 1 ||
-      p2.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{1, 2, 0, 3})
-    return std::nullopt;
+  if (p2.key != Prim(Op::kPermute) || c.taken(p2_id) || p2.nsrc != 1) return std::nullopt;
+  const auto p2_axes = p2.Params<ir::PermuteParams>().axes;
 
   TensorId cur = p2.src[0];
   NodeId cur_reader = p2_id;
-  const auto& cur_d = c.tensor(cur);
-  // cur is [W, H, C, N]; Permute({1, 2, 0, 3}) -> [C, W, H, N] == od.shape().
-  if (od.shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0), cur_d.ne(1), cur_d.ne(3)}))
+  if (p2_axes == std::array<std::uint8_t, 4>{1, 2, 0, 3}) {
+    const auto& cur_d = c.tensor(cur);
+    // cur is [W, H, C, N]; Permute({1, 2, 0, 3}) -> [C, W, H, N] == od.shape().
+    if (od.shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0), cur_d.ne(1), cur_d.ne(3)}))
+      return std::nullopt;
+  } else if (p2_axes == std::array<std::uint8_t, 4>{2, 0, 1, 3}) {
+    // RopeEmit input: View(cur [W, H, C, 1], [N, D, H_heads, 1]) -> Permute({2, 0, 1, 3}) ->
+    // Cont([D, H_heads, N, 1]), where N = W * H and C = D * H_heads.
+    const NodeId vw_id = c.graph().producer(cur);
+    const auto& vw = c.node(vw_id);
+    if (vw.key != Prim(Op::kView) || c.taken(vw_id) || vw.nsrc != 1) return std::nullopt;
+    const auto& vd = c.tensor(cur);
+    if (vd.view_offset != 0 || vd.ne(3) != 1 || !ir::IsContiguous(vd) ||
+        od.shape() != ir::ShapeOf({vd.ne(1), vd.ne(2), vd.ne(0), 1}))
+      return std::nullopt;
+    cur = vw.src[0];
+    cur_reader = vw_id;
+    const auto& cur_d = c.tensor(cur);
+    if (cur_d.ne(3) != 1 || cur_d.ne(0) * cur_d.ne(1) != vd.ne(0) ||
+        cur_d.ne(2) != vd.ne(1) * vd.ne(2))
+      return std::nullopt;
+  } else {
     return std::nullopt;
+  }
+  const auto& cur_d = c.tensor(cur);
+  const format::Shape expected_row_shape =
+      ir::ShapeOf({cur_d.ne(2), cur_d.ne(0), cur_d.ne(1), cur_d.ne(3)});
 
   const auto elems = [](const format::Shape& s) { return s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3]; };
 
@@ -2017,7 +2061,7 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
     TensorId y{};
     if (axes1 == std::array<std::uint8_t, 4>{2, 0, 1, 3}) {
       y = p1.src[0];
-      if (c.tensor(y).shape() != od.shape()) return std::nullopt;
+      if (c.tensor(y).shape() != expected_row_shape) return std::nullopt;
       const NodeId maybe_r0 = c.graph().producer(y);
       if (c.node(maybe_r0).key == Prim(Op::kReshape) && c.node(maybe_r0).nsrc == 1) {
         const TensorId base = c.node(maybe_r0).src[0];
@@ -2686,6 +2730,7 @@ std::optional<Match> GluBf16OutMatch(const MatchContext& c, NodeId anchor) {
   if (co.format.encoding != format::Encoding::kBF16 || !ir::IsContiguous(co)) return std::nullopt;
   ir::TensorDesc glu_bf16 = go;
   glu_bf16.format.encoding = format::Encoding::kBF16;
+  glu_bf16.nb = ir::NaturalStrides(glu_bf16.format);
   const std::array<const ir::TensorDesc*, 1> out{&glu_bf16};
   if (fused_glu) {
     const std::array<const ir::TensorDesc*, 3> src{&c.tensor(glu.src[0]), &c.tensor(glu.src[1]),
@@ -2719,6 +2764,7 @@ void GluBf16OutRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   ContextOf(c, glu);
   ir::TensorDesc glu_out = g.tensor(glu.out[0]);
   glu_out.format.encoding = g.tensor(conv.out[0]).format.encoding;
+  glu_out.nb = ir::NaturalStrides(glu_out.format);
   const std::array<ir::TensorDesc, 1> req{glu_out};
   TensorId out{};
   if (glu.key == ir::Fused(FusedKind::kMatMulGlu)) {
@@ -4854,7 +4900,7 @@ constexpr std::array kPatterns = {
             .match = &CancelQkvConcatMatch,
             .own_checks = true,
             .rewrite = &CancelQkvConcatRewrite,
-            .round = 1},
+            .round = 0},
     Pattern{.name = "f16_attention_intermediates",
             .result = ir::Primitive(Op::kAttention),
             .anchors = kAttentionAnchors,

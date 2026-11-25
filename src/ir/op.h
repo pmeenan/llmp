@@ -790,6 +790,11 @@ struct DupUpParams {
   std::uint32_t factor_t = 1;
 };
 
+struct RelativeWindowAttnParams {
+  std::uint32_t window = 0;
+  float softcap = 0.0f;
+};
+
 struct SpatialNormParams {
   float eps = 0.0f;
   float scale = 1.0f;
@@ -1051,11 +1056,11 @@ static_assert(
     kIsParams<ConcatParams> && kIsParams<PermuteParams> && kIsParams<Conv2dParams> &&
     kIsParams<UpsampleParams> && kIsParams<PoolParams> && kIsParams<SampleParams> &&
     kIsParams<CollectiveParams> && kIsParams<NormRopeParams> && kIsParams<OwnerAttnParams> &&
-    kIsParams<HcNormPostParams> && kIsParams<DupUpParams> && kIsParams<ScaledUnaryParams> &&
-    kIsParams<HcFoldParams> && kIsParams<GdnConvParams> && kIsParams<GdnHistoryParams> &&
-    kIsParams<GdnStepParams> && kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
-    kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> &&
-    kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
+    kIsParams<HcNormPostParams> && kIsParams<DupUpParams> && kIsParams<RelativeWindowAttnParams> &&
+    kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<GdnConvParams> &&
+    kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> && kIsParams<GdnOwnersConvParams> &&
+    kIsParams<GdnOwnersStepParams> && kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> &&
+    kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
     kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> && kIsParams<SpatialNormParams> &&
     kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> && kIsParams<QkAttentionParams> &&
     kIsParams<SplitModulateParams> && kIsParams<InputParams> && kIsParams<Conv1dParams> &&

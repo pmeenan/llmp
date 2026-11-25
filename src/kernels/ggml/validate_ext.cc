@@ -2012,15 +2012,22 @@ std::expected<void, KernelFailure> CheckAddRmsNormMul(const ggml_tensor* add,
 
 bool AddRmsNormMulBf16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
                             const ggml_tensor* bf16) {
-  if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD || norm->src[0] != add ||
+  if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD ||
       !RmsNormMulBf16Pairs(norm, mul, bf16))
     return false;
+  const ggml_tensor* x = norm->src[0];
+  while (x != nullptr && x->op == GGML_OP_RESHAPE && x->view_offs == 0 && x->view_src != nullptr)
+    x = x->view_src;
+  if (x != add) return false;
   const ggml_tensor* a = add->src[0];
   const ggml_tensor* b = add->src[1];
-  return a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
-         add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_are_same_shape(a, add) &&
-         ggml_are_same_shape(b, add) && a->nb[0] == sizeof(float) &&
-         a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
+  if (a == nullptr || b == nullptr || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+      add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || !ggml_are_same_shape(a, add) ||
+      !ggml_are_same_shape(b, add) || add->ne[0] != norm->ne[0] ||
+      ggml_nelements(add) != ggml_nelements(norm))
+    return false;
+  if (add->ne[2] > 1 || add->ne[3] > 1) return ggml_is_contiguous(a) && ggml_is_contiguous(b);
+  return a->nb[0] == sizeof(float) && a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
          b->nb[1] % sizeof(float) == 0;
 }
 
@@ -3364,6 +3371,209 @@ std::expected<void, KernelFailure> CheckClampBf16(const ggml_tensor* clamp,
       (reinterpret_cast<std::uintptr_t>(bf16->data) & 7U) != 0)
     return Rejected("llmp.clamp_bf16 requires 16-byte aligned src and 8-byte aligned dst");
   if (detail::Overlap(bf16, x)) return Rejected("llmp.clamp_bf16 output overlaps source");
+  return {};
+}
+
+bool ClampRmsNormPairs(const ggml_tensor* clamp, const ggml_tensor* norm, const ggml_tensor* mul) {
+  if (clamp == nullptr || norm == nullptr || clamp->op != GGML_OP_CLAMP ||
+      norm->op != GGML_OP_RMS_NORM)
+    return false;
+  const ggml_tensor* x = clamp->src[0];
+  const ggml_tensor* n_in = norm->src[0];
+  while (n_in != nullptr && n_in->op == GGML_OP_RESHAPE && n_in->view_src != nullptr)
+    n_in = n_in->view_src;
+  if (x == nullptr || n_in != clamp || x->type != GGML_TYPE_F32 || clamp->type != GGML_TYPE_F32 ||
+      norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(clamp) ||
+      !ggml_is_contiguous(norm))
+    return false;
+  const auto total = ggml_nelements(norm);
+  if (total <= 0 || ggml_nelements(x) != total || ggml_nelements(clamp) != total ||
+      norm->ne[0] <= 0 || total % norm->ne[0] != 0)
+    return false;
+  if (mul != nullptr) {
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) ||
+        !ggml_are_same_shape(mul, norm))
+      return false;
+    const ggml_tensor* w =
+        mul->src[0] == norm ? mul->src[1] : (mul->src[1] == norm ? mul->src[0] : nullptr);
+    if (w == nullptr || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+        w->ne[0] != norm->ne[0] || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1)
+      return false;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckClampRmsNorm(const ggml_tensor* clamp,
+                                                     const ggml_tensor* norm,
+                                                     const ggml_tensor* mul) {
+  if (auto checked = CheckClamp(clamp); !checked) return checked;
+  if (mul != nullptr) {
+    if (auto checked = CheckRmsNormMul(norm, mul); !checked) return checked;
+  } else {
+    if (auto checked = CheckRmsNorm(norm); !checked) return checked;
+  }
+  if (!ClampRmsNormPairs(clamp, norm, mul))
+    return Rejected("llmp.clamp_rms_norm requires contiguous F32 clamp -> rms_norm [-> mul]");
+  const ggml_tensor* out = mul != nullptr ? mul : norm;
+  const ggml_tensor* x = clamp->src[0];
+  if (detail::Overlap(out, x) && out->data != x->data)
+    return Rejected("llmp.clamp_rms_norm output partially overlaps source");
+  if (mul != nullptr) {
+    const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if (detail::Overlap(out, w)) return Rejected("llmp.clamp_rms_norm output overlaps weight");
+  }
+  return {};
+}
+
+bool GluClampBf16Pairs(const ggml_tensor* gate_clamp, const ggml_tensor* up_clamp,
+                       const ggml_tensor* glu, const ggml_tensor* out_clamp,
+                       const ggml_tensor* bf16) {
+  if (glu == nullptr || out_clamp == nullptr || bf16 == nullptr || glu->op != GGML_OP_GLU ||
+      out_clamp->op != GGML_OP_CLAMP || LlmpOpOf(bf16) != LlmpOp::kBf16)
+    return false;
+  if ((gate_clamp == nullptr) != (up_clamp == nullptr)) return false;
+  if (glu->src[0] == nullptr || glu->src[1] == nullptr || glu->op_params[1] != 0) return false;
+  const auto glu_op = ggml_get_glu_op(glu);
+  if (glu_op != GGML_GLU_OP_GEGLU && glu_op != GGML_GLU_OP_SWIGLU) return false;
+  auto unwrap = [](const ggml_tensor* t) {
+    while (t != nullptr && t->op == GGML_OP_RESHAPE && t->view_src != nullptr) t = t->view_src;
+    return t;
+  };
+  if (unwrap(out_clamp->src[0]) != glu || unwrap(bf16->src[0]) != out_clamp) return false;
+  const ggml_tensor* g_src = glu->src[0];
+  const ggml_tensor* u_src = glu->src[1];
+  if (gate_clamp != nullptr) {
+    if (gate_clamp->op != GGML_OP_CLAMP || up_clamp->op != GGML_OP_CLAMP || gate_clamp == up_clamp)
+      return false;
+    const ggml_tensor* g_in = unwrap(glu->src[0]);
+    const ggml_tensor* u_in = unwrap(glu->src[1]);
+    if (g_in == gate_clamp && u_in == up_clamp) {
+      g_src = gate_clamp->src[0];
+      u_src = up_clamp->src[0];
+    } else if (g_in == up_clamp && u_in == gate_clamp) {
+      g_src = up_clamp->src[0];
+      u_src = gate_clamp->src[0];
+    } else {
+      return false;
+    }
+  }
+  if (g_src == nullptr || u_src == nullptr || g_src->type != GGML_TYPE_F32 ||
+      u_src->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+      out_clamp->type != GGML_TYPE_F32 || bf16->type != GGML_TYPE_BF16)
+    return false;
+  if (!ggml_is_contiguous(g_src) || !ggml_is_contiguous(u_src) || !ggml_is_contiguous(glu) ||
+      !ggml_is_contiguous(out_clamp) || !ggml_is_contiguous(bf16))
+    return false;
+  const auto n = ggml_nelements(bf16);
+  return n > 0 && (n & 3) == 0 && ggml_nelements(g_src) == n && ggml_nelements(u_src) == n &&
+         ggml_nelements(glu) == n && ggml_nelements(out_clamp) == n;
+}
+
+std::expected<void, KernelFailure> CheckGluClampBf16(const ggml_tensor* gate_clamp,
+                                                     const ggml_tensor* up_clamp,
+                                                     const ggml_tensor* glu,
+                                                     const ggml_tensor* out_clamp,
+                                                     const ggml_tensor* bf16) {
+  if (gate_clamp != nullptr) {
+    if (auto checked = CheckClamp(gate_clamp); !checked) return checked;
+    if (auto checked = CheckClamp(up_clamp); !checked) return checked;
+  }
+  if (auto checked = CheckClamp(out_clamp); !checked) return checked;
+  if (auto checked = CheckBf16(bf16); !checked) return checked;
+  if (!GluClampBf16Pairs(gate_clamp, up_clamp, glu, out_clamp, bf16))
+    return Rejected("llmp.glu_clamp_bf16 requires contiguous F32 GLU + clamp + BF16 with n%4==0");
+  auto unwrap = [](const ggml_tensor* t) {
+    while (t != nullptr && t->op == GGML_OP_RESHAPE && t->view_src != nullptr) t = t->view_src;
+    return t;
+  };
+  const ggml_tensor* g_src = glu->src[0];
+  const ggml_tensor* u_src = glu->src[1];
+  if (gate_clamp != nullptr) {
+    g_src = (unwrap(glu->src[0]) == gate_clamp) ? gate_clamp->src[0] : up_clamp->src[0];
+    u_src = (unwrap(glu->src[1]) == up_clamp) ? up_clamp->src[0] : gate_clamp->src[0];
+  }
+  if (!Bound(g_src) || !Bound(u_src) || !AllSane({g_src, u_src}) || !AllCurrent({g_src, u_src}))
+    return Rejected("llmp.glu_clamp_bf16 requires bound sane sources");
+  if ((reinterpret_cast<std::uintptr_t>(g_src->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(u_src->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(bf16->data) & 7U) != 0)
+    return Rejected("llmp.glu_clamp_bf16 requires 16-byte aligned sources and 8-byte aligned dst");
+  if (detail::Overlap(bf16, g_src) || detail::Overlap(bf16, u_src))
+    return Rejected("llmp.glu_clamp_bf16 output overlaps source");
+  return {};
+}
+
+bool Rope2dPairs(const ggml_tensor* r1, const ggml_tensor* r2, const ggml_tensor* cont) {
+  if (r1 == nullptr || r2 == nullptr || r1->op != GGML_OP_ROPE || r2->op != GGML_OP_ROPE ||
+      r2->src[0] != r1 || r1->src[2] != nullptr || r2->src[2] != nullptr)
+    return false;
+  const ggml_tensor* x = r1->src[0];
+  const ggml_tensor* p1 = r1->src[1];
+  const ggml_tensor* p2 = r2->src[1];
+  if (x == nullptr || p1 == nullptr || p2 == nullptr || x->type != GGML_TYPE_F32 ||
+      r1->type != GGML_TYPE_F32 || r2->type != GGML_TYPE_F32 || p1->type != GGML_TYPE_I32 ||
+      p2->type != GGML_TYPE_I32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(r1) ||
+      !ggml_is_contiguous(r2) || !ggml_is_contiguous(p1) || !ggml_is_contiguous(p2))
+    return false;
+  if (!ggml_are_same_shape(r1, x) || !ggml_are_same_shape(r2, x) || x->ne[3] != 1 ||
+      x->ne[0] <= 0 || (x->ne[0] % 4) != 0 || x->ne[1] <= 0 || x->ne[2] <= 0 ||
+      p1->ne[0] != x->ne[2] || p2->ne[0] != x->ne[2])
+    return false;
+  const std::int32_t half = static_cast<std::int32_t>(x->ne[0] / 2);
+  const std::int32_t mode = r1->op_params[2];
+  if ((mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) || r2->op_params[2] != mode ||
+      r1->op_params[1] != half || r2->op_params[1] != half || r1->op_params[11] != 0 ||
+      r2->op_params[11] != 0 || r1->op_params[15] != 0 || r2->op_params[15] != half)
+    return false;
+  const float base1 = detail::ParamF32(r1, 5);
+  const float base2 = detail::ParamF32(r2, 5);
+  const float scale1 = detail::ParamF32(r1, 6);
+  const float scale2 = detail::ParamF32(r2, 6);
+  const float ext1 = detail::ParamF32(r1, 7);
+  const float ext2 = detail::ParamF32(r2, 7);
+  const float attn1 = detail::ParamF32(r1, 8);
+  const float attn2 = detail::ParamF32(r2, 8);
+  if (base1 != base2 || base1 <= 0.0f || scale1 <= 0.0f || scale2 <= 0.0f || ext1 != 0.0f ||
+      ext2 != 0.0f || attn1 != 1.0f || attn2 != 1.0f)
+    return false;
+  if (cont != nullptr) {
+    if (cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 || !ggml_is_contiguous(cont) ||
+        cont->src[0] == nullptr || cont->src[0]->op != GGML_OP_PERMUTE ||
+        cont->src[0]->view_offs != 0)
+      return false;
+    const ggml_tensor* perm = cont->src[0];
+    const ggml_tensor* base = perm->view_src;
+    while (base != nullptr && base->op == GGML_OP_RESHAPE && base->view_offs == 0 &&
+           base->view_src != nullptr)
+      base = base->view_src;
+    if (base != r2) return false;
+    // Permute({0, 2, 1, 3}) of [D, H, N, 1] -> [D, N, H, 1].
+    if (perm->ne[0] != x->ne[0] || perm->ne[1] != x->ne[2] || perm->ne[2] != x->ne[1] ||
+        perm->ne[3] != 1 || perm->nb[0] != sizeof(float) ||
+        perm->nb[1] != static_cast<std::size_t>(x->ne[0] * x->ne[1]) * sizeof(float) ||
+        perm->nb[2] != static_cast<std::size_t>(x->ne[0]) * sizeof(float) ||
+        cont->ne[0] != perm->ne[0] || cont->ne[1] != perm->ne[1] || cont->ne[2] != perm->ne[2] ||
+        cont->ne[3] != 1)
+      return false;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckRope2d(const ggml_tensor* r1, const ggml_tensor* r2,
+                                               const ggml_tensor* cont) {
+  if (auto checked = CheckRopeExt(r1); !checked) return checked;
+  if (auto checked = CheckRopeExt(r2); !checked) return checked;
+  if (cont != nullptr) {
+    if (auto checked = CheckCont(cont); !checked) return std::unexpected(checked.error());
+  }
+  if (!Rope2dPairs(r1, r2, cont))
+    return Rejected("llmp.rope_2d requires back-to-back half-dim 2D RoPE [-> permute+cont]");
+  const ggml_tensor* out = cont != nullptr ? cont : r2;
+  const ggml_tensor* x = r1->src[0];
+  if (cont != nullptr && detail::Overlap(out, x))
+    return Rejected("llmp.rope_2d transposed output overlaps source");
+  if (cont == nullptr && detail::Overlap(out, x) && out->data != x->data)
+    return Rejected("llmp.rope_2d output partially overlaps source");
   return {};
 }
 

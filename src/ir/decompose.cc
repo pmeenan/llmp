@@ -1800,6 +1800,56 @@ Outputs DecomposeDupUpAdd(D& d, const ParamBytes& params) {
   return DupUpAdd(d, Get<DupUpParams>(params));
 }
 
+Outputs DecomposeRelativeWindowAttention(D& d, const ParamBytes& params) {
+  if (!d.need(4, 4)) {
+    return {};
+  }
+  const auto p = Get<RelativeWindowAttnParams>(params);
+  Builder& b = d.b();
+  const TensorDesc& qd = d.t(d.s(0));
+  const TensorDesc& kd = d.t(d.s(1));
+  const TensorDesc& vd = d.t(d.s(2));
+  const TensorDesc& rd = d.t(d.s(3));
+  const std::uint64_t dim = qd.ne(0);
+  const std::uint64_t t = qd.ne(1);
+  const std::uint64_t heads = qd.ne(2);
+  const std::uint64_t r = rd.ne(1);
+  if (!d.check(p.window >= 1 && r > p.window && qd.ne(3) == 1 && kd.shape() == qd.shape() &&
+                   vd.shape() == qd.shape() && rd.ne(0) == dim && rd.ne(2) == heads &&
+                   rd.ne(3) == 1 && qd.format.encoding == format::Encoding::kF32 &&
+                   kd.format.encoding == format::Encoding::kF32 &&
+                   vd.format.encoding == format::Encoding::kF32 &&
+                   rd.format.encoding == format::Encoding::kF32,
+               GraphError::kShape,
+               "relative_window_attn requires F32 Q/K/V [D, T, H] and rel [D, R > window, H]")) {
+    return {};
+  }
+  const TensorId content = b.MatMul(d.s(1), d.s(0));
+  const TensorId terms = b.MatMul(d.s(3), d.s(0));
+  PadParams pad{};
+  pad.hi = {static_cast<std::uint32_t>(t), 0, 0, 0};
+  const TensorId padded = b.Pad(terms, pad);
+  const std::uint64_t row = r + t;
+  const TensorId shifted =
+      b.Cont(b.View(padded, S(t, t, heads), {4, (row - 1) * 4, row * t * 4, row * t * heads * 4},
+                    static_cast<std::uint64_t>(p.window) * 4));
+  TensorId scores = b.Add(content, shifted);
+  if (p.softcap > 0.0f) {
+    scores = b.Scale(b.Unary(b.Scale(scores, 1.0f / p.softcap), UnaryFn::kTanh), p.softcap);
+  }
+  const std::uint64_t seen = std::min<std::uint64_t>(p.window, t);
+  constexpr float kHidden = -1.0e30f;
+  TensorId u = b.Fill(S(seen), 0.0f);
+  if (t > seen) u = b.Concat(b.Fill(S(t - seen), kHidden), u, 0);
+  u = b.Concat(u, b.Fill(S(t), kHidden), 0);
+  const TensorId rows_u = b.Repeat(b.Reshape(u, S(2 * t, 1)), S(2 * t, t));
+  const TensorId mask = b.Cont(
+      b.View(rows_u, S(t, t), {4, ((2 * t) - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
+  const TensorId probs = b.SoftMax(scores, mask, {}, {});
+  const TensorId v_t = b.Cont(b.Permute(d.s(2), {1, 0, 2, 3}));
+  return One(b.MatMul(v_t, probs));
+}
+
 Outputs DecomposeSpatialChannelNorm(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(2, 2)) {

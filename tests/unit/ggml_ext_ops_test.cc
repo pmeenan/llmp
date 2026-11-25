@@ -4595,6 +4595,191 @@ TEST_F(GgmlExtOpsTest, Tf32FlashAttentionMatchesReference) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, RelativeWindowAttnMatchesFp64) {
+  struct Case {
+    std::int64_t d, t, heads;
+    std::uint32_t window;
+    float softcap;
+  };
+  const std::array<Case, 3> cases = {{
+      {128, 64, 4, 12, 50.0f},  // Gemma 4 audio fast Vec4<1> path
+      {192, 33, 2, 8, 50.0f},   // Vec4<2> path
+      {30, 25, 2, 10, 0.0f},    // General scalar path, no softcap
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  for (const Case& tc : cases) {
+    const std::int64_t r = static_cast<std::int64_t>(tc.window) + 1;
+    const std::vector<float> q = Normal(301, n(tc.d * tc.t * tc.heads));
+    const std::vector<float> k = Normal(302, n(tc.d * tc.t * tc.heads));
+    const std::vector<float> v = Normal(303, n(tc.d * tc.t * tc.heads));
+    const std::vector<float> rel = Normal(304, n(tc.d * r * tc.heads));
+    ggml_tensor* tq = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.t, tc.heads), q);
+    ggml_tensor* tk = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.t, tc.heads), k);
+    ggml_tensor* tv = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.t, tc.heads), v);
+    ggml_tensor* tr = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, r, tc.heads), rel);
+    ggml_tensor* out = Place(kg::RelativeWindowAttn(c(), tq, tk, tv, tr, tc.window, tc.softcap));
+    Launched(kg::RunRelativeWindowAttn(launch(), out), "relative window attention");
+    const std::vector<float> got = Download(out);
+    std::vector<double> want(got.size(), 0.0);
+    for (std::int64_t h = 0; h < tc.heads; ++h) {
+      for (std::int64_t p = 0; p < tc.t; ++p) {
+        const std::int64_t count = std::min<std::int64_t>(p + 1, tc.window);
+        std::vector<double> s(static_cast<std::size_t>(count));
+        double mx = -std::numeric_limits<double>::infinity();
+        for (std::int64_t m = 0; m < count; ++m) {
+          const std::int64_t c_idx = p - m;
+          const std::int64_t r_idx = static_cast<std::int64_t>(tc.window) - m;
+          double dot = 0.0;
+          for (std::int64_t i = 0; i < tc.d; ++i) {
+            const double qv = q[n(((h * tc.t) + p) * tc.d + i)];
+            const double kv = k[n(((h * tc.t) + c_idx) * tc.d + i)];
+            const double rv = rel[n(((h * r) + r_idx) * tc.d + i)];
+            dot += qv * (kv + rv);
+          }
+          const double sc = tc.softcap > 0.0f ? (tc.softcap * std::tanh(dot / tc.softcap)) : dot;
+          s[n(m)] = sc;
+          mx = std::max(mx, sc);
+        }
+        double sum = 0.0;
+        for (double& sv : s) {
+          sv = std::exp(sv - mx);
+          sum += sv;
+        }
+        for (std::int64_t i = 0; i < tc.d; ++i) {
+          double acc = 0.0;
+          for (std::int64_t m = 0; m < count; ++m)
+            acc += (s[n(m)] / sum) * v[n(((h * tc.t) + (p - m)) * tc.d + i)];
+          want[n(((h * tc.t) + p) * tc.d + i)] = acc;
+        }
+      }
+    }
+    ExpectNmse(got, want, 1e-10, "relative window attention");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, ClampRmsNormMatchesFp64) {
+  for (const bool weighted : {false, true}) {
+    for (const std::int64_t width : {64, 192}) {
+      constexpr std::int64_t kRows = 17;
+      const std::vector<float> x = Normal(311, static_cast<std::size_t>(width * kRows));
+      const std::vector<float> w = Normal(312, static_cast<std::size_t>(width));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, kRows), x);
+      ggml_tensor* tcl = Place(ggml_clamp(c(), tx, -0.5f, 0.75f));
+      ggml_tensor* tn = Place(ggml_rms_norm(c(), tcl, 1e-6f));
+      ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), w);
+      ggml_tensor* tm = weighted ? Place(ggml_mul(c(), tn, tw)) : nullptr;
+      Launched(kg::RunClampRmsNorm(launch(), tcl, tn, tm), "clamp rms norm");
+      const std::vector<float> got = Download(weighted ? tm : tn);
+      std::vector<double> want(got.size(), 0.0);
+      for (std::int64_t r = 0; r < kRows; ++r) {
+        double ss = 0.0;
+        for (std::int64_t i = 0; i < width; ++i) {
+          const double v =
+              std::clamp<double>(x[static_cast<std::size_t>(r * width + i)], -0.5, 0.75);
+          ss += v * v;
+        }
+        const double sc = 1.0 / std::sqrt(ss / static_cast<double>(width) + 1e-6);
+        for (std::int64_t i = 0; i < width; ++i) {
+          const double v =
+              std::clamp<double>(x[static_cast<std::size_t>(r * width + i)], -0.5, 0.75);
+          want[static_cast<std::size_t>(r * width + i)] =
+              weighted ? (v * sc * w[static_cast<std::size_t>(i)]) : (v * sc);
+        }
+      }
+      ExpectNmse(got, want, 1e-10, "clamp rms norm");
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, GluClampBf16MatchesFp64) {
+  for (const bool gelu : {false, true}) {
+    for (const bool pre_clamp : {false, true}) {
+      constexpr std::int64_t kN = 1024;
+      const std::vector<float> g = Normal(321, kN);
+      const std::vector<float> u = Normal(322, kN);
+      ggml_tensor* tg = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kN), g);
+      ggml_tensor* tu = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kN), u);
+      ggml_tensor* tgc = pre_clamp ? Place(ggml_clamp(c(), tg, -0.8f, 0.8f)) : nullptr;
+      ggml_tensor* tuc = pre_clamp ? Place(ggml_clamp(c(), tu, -0.7f, 0.9f)) : nullptr;
+      ggml_tensor* tglu =
+          Place(gelu ? ggml_geglu_split(c(), pre_clamp ? tgc : tg, pre_clamp ? tuc : tu)
+                     : ggml_swiglu_split(c(), pre_clamp ? tgc : tg, pre_clamp ? tuc : tu));
+      ggml_tensor* toc = Place(ggml_clamp(c(), tglu, -0.6f, 0.6f));
+      ggml_tensor* tbf = Place(kg::ToBf16(c(), toc));
+      Launched(kg::RunGluClampBf16(launch(), tgc, tuc, tglu, toc, tbf), "glu clamp bf16");
+      const std::vector<ggml_bf16_t> raw = Download<ggml_bf16_t>(tbf);
+      std::vector<float> got(kN);
+      std::vector<double> want(kN);
+      for (std::size_t i = 0; i < kN; ++i) {
+        got[i] = ggml_bf16_to_fp32(raw[i]);
+        double gv = pre_clamp ? std::clamp<double>(g[i], -0.8, 0.8) : static_cast<double>(g[i]);
+        double uv = pre_clamp ? std::clamp<double>(u[i], -0.7, 0.9) : static_cast<double>(u[i]);
+        double act = gelu
+                         ? (0.5 * gv *
+                            (1.0 + std::tanh(0.7978845608028654 * gv * (1.0 + 0.044715 * gv * gv))))
+                         : (gv / (1.0 + std::exp(-gv)));
+        want[i] = std::clamp<double>(act * uv, -0.6, 0.6);
+      }
+      ExpectNmse(got, want, 1e-4, "glu clamp bf16");
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, Rope2dMatchesFp64) {
+  for (const bool neox : {false, true}) {
+    for (const bool transpose : {false, true}) {
+      constexpr std::int64_t kD = 64, kH = 4, kN = 19;
+      const std::vector<float> x = Normal(331, static_cast<std::size_t>(kD * kH * kN));
+      std::vector<std::int32_t> p0(kN), p1(kN);
+      for (std::size_t i = 0; i < kN; ++i) {
+        p0[i] = static_cast<std::int32_t>(i % 5);
+        p1[i] = static_cast<std::int32_t>(i / 5);
+      }
+      ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kD, kH, kN), x);
+      ggml_tensor* tp0 = Place<std::int32_t>(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kN), p0);
+      ggml_tensor* tp1 = Place<std::int32_t>(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kN), p1);
+      const int mode = neox ? GGML_ROPE_TYPE_NEOX : GGML_ROPE_TYPE_NORMAL;
+      const float base = 10000.0f;
+      const float scale1 = neox ? 1.0f : std::pow(base, -2.0f / static_cast<float>(kD));
+      ggml_tensor* r1 = Place(ggml_rope_ext(c(), tx, tp0, nullptr, kD / 2, mode, 0, base, 1.0f,
+                                            0.0f, 1.0f, 0.0f, 0.0f));
+      ggml_tensor* r2 = Place(ggml_rope_ext(c(), r1, tp1, nullptr, kD / 2, mode, 0, base, scale1,
+                                            0.0f, 1.0f, 0.0f, 0.0f));
+      r2->op_params[15] = static_cast<std::int32_t>(kD / 2);
+      ggml_tensor* cont =
+          transpose ? Place(ggml_cont(c(), ggml_permute(c(), r2, 0, 2, 1, 3))) : nullptr;
+      Launched(kg::RunRope2d(launch(), r1, r2, cont), "rope 2d");
+      const std::vector<float> got = Download(transpose ? cont : r2);
+      std::vector<double> want(got.size(), 0.0);
+      for (std::int64_t t = 0; t < kN; ++t) {
+        for (std::int64_t h = 0; h < kH; ++h) {
+          const std::int64_t in_base = (t * kH + h) * kD;
+          const std::int64_t out_base = transpose ? ((h * kN + t) * kD) : in_base;
+          for (int axis = 0; axis < 2; ++axis) {
+            const double pos = static_cast<double>(axis == 0 ? p0[static_cast<std::size_t>(t)]
+                                                             : p1[static_cast<std::size_t>(t)]);
+            const double sc = axis == 0 ? 1.0 : static_cast<double>(scale1);
+            for (int i = 0; i < kD / 4; ++i) {
+              const double theta =
+                  pos *
+                  std::pow(static_cast<double>(base), -2.0 * i / static_cast<double>(kD / 2)) * sc;
+              const double cs = std::cos(theta);
+              const double sn = std::sin(theta);
+              const int i0 = neox ? (axis * (kD / 2) + i) : (axis * (kD / 2) + 2 * i);
+              const int i1 = neox ? (i0 + kD / 4) : (i0 + 1);
+              const double x0 = x[static_cast<std::size_t>(in_base + i0)];
+              const double x1 = x[static_cast<std::size_t>(in_base + i1)];
+              want[static_cast<std::size_t>(out_base + i0)] = x0 * cs - x1 * sn;
+              want[static_cast<std::size_t>(out_base + i1)] = x0 * sn + x1 * cs;
+            }
+          }
+        }
+      }
+      ExpectNmse(got, want, 1e-10, "rope 2d");
+    }
+  }
+}
+
 // A causal prompt chunk of 1,024 rows or more over 256-padded cells takes the
 // mask pre-pass, which reads whole query tiles; the framework pads masks to 32
 // rows (components/step.h kMaskRowAlign). Where the 64-row tiles' tail would
