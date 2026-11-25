@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -66,6 +67,14 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
 //   configuration is kept (896 x 151,936: 1.09x faster than the GEMM).
 // Other devices keep upstream's heuristic.
 bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan);
+// Device-aware GEMV plan for the generic EXL3 source: keeps upstream's plan
+// where DeviceDeclinesGemv allows it, and on GB10 (sm_121) additionally admits
+// single-wave wide GEMV (config 1, 64 columns/block, zero split-K locks) for
+// 2/4 bpw decode projections whose width is not a multiple of 512 (so shape 4
+// 16x16x512 cannot run) and fits cleanly in one co-resident wave.
+std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook codebook, int rows,
+                                       int k, int n, int bits, int narrow_coresident,
+                                       int wide_coresident, bool half_bit = false);
 std::expected<GemmPlan, std::string> FrozenGemmPlan(format::Codebook codebook, FrozenCache cache,
                                                     std::uint32_t arch, int sms, int rows, int k,
                                                     int n, int bits, Output output,

@@ -829,10 +829,21 @@ class Call final : public SelectedCall {
       bound->plan = plan;
       if (kind == Kind::kGemv) {
         bound->gemv = gemv;
-        auto actual = runtime.launch->UpstreamGemv(weights, output, rows);
-        if (!actual) return std::unexpected(Convert(actual.error()));
-        if (!*actual || (*actual)->config != gemv.config || (*actual)->blocks != gemv.blocks)
-          return Reject("EXL3 GEMV selection differs from the queried occupancy facts");
+        if (gemv_device_arch != 0) {
+          auto narrow = runtime.launch->GemvCoresident(codebook, bits, output, rows, 0);
+          if (!narrow) return std::unexpected(Convert(narrow.error()));
+          auto wide = runtime.launch->GemvCoresident(codebook, bits, output, rows, 1);
+          if (!wide) return std::unexpected(Convert(wide.error()));
+          const auto actual = DeviceGemvPlan(gemv_device_arch, codebook, rows, k, n, bits, *narrow,
+                                             *wide, half_bit);
+          if (!actual || actual->config != gemv.config || actual->blocks != gemv.blocks)
+            return Reject("EXL3 GEMV selection differs from the queried occupancy facts");
+        } else {
+          auto actual = runtime.launch->UpstreamGemv(weights, output, rows);
+          if (!actual) return std::unexpected(Convert(actual.error()));
+          if (!*actual || (*actual)->config != gemv.config || (*actual)->blocks != gemv.blocks)
+            return Reject("EXL3 GEMV selection differs from the queried occupancy facts");
+        }
         auto resident = runtime.launch->GemvCoresident(codebook, bits, output, rows, gemv.config);
         if (!resident) return std::unexpected(Convert(resident.error()));
         if (auto checked = CheckGemv(bound->linear, gemv, *resident, runtime.launch->locks());
@@ -903,6 +914,7 @@ class Call final : public SelectedCall {
   std::array<int, kMaxSiblings> sibling_n{};
   SiblingPlan sibling_plan{};
   GemvPlan gemv{};
+  std::uint32_t gemv_device_arch = 0;
   int rows = 0, k = 0, n = 0, logical_k = 0, logical_n = 0, bits = 0;
   int experts = 0, used = 0, tokens = 0, x_lanes = 0;
   std::uint64_t ids_stride = 0;
@@ -1539,15 +1551,22 @@ bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
     if (operand.operand == execution::kOutputOperand) output = &operand;
   }
   if (weight == nullptr || output == nullptr) return false;
+  const auto out = output->encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16;
+  const auto* const rate = std::ranges::find(
+      kGemvVariants,
+      Variant{weight->params.k_bits, weight->params.codebook, weight->params.half_bit});
+  if (q.rows < 1 || q.rows > static_cast<std::uint64_t>(kGemvMaxRows) ||
+      rate == kGemvVariants.end()) {
+    return false;
+  }
   for (const auto& capacity : devices.capacities) {
     if (capacity.arch != q.arch) continue;
-    const auto plan =
-        GemvPlanAt(capacity, weight->params.codebook, static_cast<int>(q.rows),
-                   static_cast<int>(q.k), static_cast<int>(q.n), weight->params.k_bits,
-                   output->encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16);
-    // Where the device measured the packed GEMM faster (X3K2), the GEMM takes the product.
-    return plan && !DeviceDeclinesGemv(q.arch, weight->params.k_bits, static_cast<int>(q.k),
-                                       static_cast<int>(q.n), *plan);
+    const auto& counts = capacity.blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
+                                        [out == Output::kF32 ? 1 : 0][q.rows == 1 ? 0 : 1];
+    return DeviceGemvPlan(q.arch, weight->params.codebook, static_cast<int>(q.rows),
+                          static_cast<int>(q.k), static_cast<int>(q.n), weight->params.k_bits,
+                          counts[0], counts[1], weight->params.half_bit)
+        .has_value();
   }
   return false;
 }
@@ -2170,8 +2189,21 @@ class Source final : public kernels::SelectedSource {
     if (kind == Kind::kGemv) {
       if (!GemvRateCompiled(call->codebook, call->bits, call->half_bit))
         return Reject("the EXL3 GEMV does not support this rate");
-      const auto plan =
-          Gemv(call->codebook, call->rows, call->k, call->n, call->bits, call->output);
+      std::optional<GemvPlan> plan;
+      if (generic_ && capacity_) {
+        const auto* const rate =
+            std::ranges::find(kGemvVariants, Variant{call->bits, call->codebook, call->half_bit});
+        if (rate != kGemvVariants.end() && call->rows >= 1 && call->rows <= kGemvMaxRows) {
+          const auto& counts =
+              capacity_->blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
+                               [call->output == Output::kF32 ? 1 : 0][call->rows == 1 ? 0 : 1];
+          plan = DeviceGemvPlan(capacity_->arch, call->codebook, call->rows, call->k, call->n,
+                                call->bits, counts[0], counts[1], call->half_bit);
+          call->gemv_device_arch = capacity_->arch;
+        }
+      } else {
+        plan = Gemv(call->codebook, call->rows, call->k, call->n, call->bits, call->output);
+      }
       if (!plan) return Reject("the frozen O profile does not select this GEMV");
       call->gemv = *plan;
     } else if (kind == Kind::kGemm) {

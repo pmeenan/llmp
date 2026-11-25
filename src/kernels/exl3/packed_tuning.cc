@@ -7,8 +7,11 @@
 #include <bit>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
+
+#include "kernels/exl3/upstream_gemv.h"
 namespace llmp::kernels::exl3 {
 namespace {
 struct Record {
@@ -186,7 +189,11 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   if (capacity.arch == 121) {
     constexpr int kMinColumnTiles = 16;
     constexpr int kWideTieColumnTiles = 24;
-    const bool wider_on_tie = !half_bit && bits >= 2 && bits <= 4;  // the screened rates
+    // Wider tile (shape 4 = 16x16x512) on area tie with shape 3 (16x32x256):
+    // 2-4 bpw (including 2.5/3.5 half-bit) at >= 24 column tiles (n >= 12,288),
+    // and 6 bpw wide vocabulary heads (n >= 65,536, measured 1.017-1.019x faster
+    // non-overlapping on GB10).
+    const bool wider_on_tie = (bits >= 2 && bits <= 4) || (!half_bit && bits == 6 && n >= 65536);
     const auto better = [&](int a, int b) {  // is shape a preferred to shape b
       if (b == 0) return true;
       const auto ia = static_cast<std::size_t>(a);
@@ -373,6 +380,30 @@ bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPl
   if (arch != 121) return false;
   if (plan.config == 0) return plan.blocks < n / GemvColumns(0);
   return (bits == 2 && k >= 5120) || (bits == 4 && k >= 4096 && n >= 12288);
+}
+
+std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook codebook, int rows,
+                                       int k, int n, int bits, int narrow_coresident,
+                                       int wide_coresident, bool half_bit) {
+  if (!GemvRateCompiled(codebook, bits, half_bit) || rows < 1 || rows > kGemvMaxRows ||
+      k < kHadamardBlock || n < kHadamardBlock || (k % kHadamardBlock) != 0 ||
+      (n % kHadamardBlock) != 0) {
+    return std::nullopt;
+  }
+  const auto cc = UpstreamCcClass(static_cast<int>(arch / 10), static_cast<int>(arch % 10));
+  if (const auto upstream = UpstreamGemvPlan(cc, rows, k, n, bits, UpstreamCodebook(codebook),
+                                             narrow_coresident, wide_coresident, half_bit);
+      upstream && !DeviceDeclinesGemv(arch, bits, k, n, *upstream)) {
+    return upstream;
+  }
+  if (arch == 121 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&
+      wide_coresident > 0) {
+    const int groups = n / GemvColumns(1);
+    if (groups >= wide_coresident / 2 && groups <= wide_coresident) {
+      return GemvPlan{.config = 1, .blocks = groups};
+    }
+  }
+  return std::nullopt;
 }
 
 std::expected<GemmPlan, std::string> FrozenGemmPlan(format::Codebook codebook, FrozenCache cache,

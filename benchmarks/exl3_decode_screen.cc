@@ -120,6 +120,7 @@ void Finish(pr::DeviceExecution& execution, pr::StreamId stream) {
 struct Case {
   Codebook codebook = Codebook::kNone;
   int bits = 0, k = 0, n = 0;
+  bool half_bit = false;
   ex::Output output = ex::Output::kF32;
   std::string text;
 };
@@ -146,7 +147,12 @@ std::optional<Case> ParseCase(std::string_view text) {
     c.codebook = Codebook::k3Inst;
   else
     return std::nullopt;
-  c.bits = std::atoi(parts[1].c_str());
+  if (parts[1].ends_with(".5")) {
+    c.half_bit = true;
+    c.bits = std::atoi(parts[1].substr(0, parts[1].size() - 2).c_str());
+  } else {
+    c.bits = std::atoi(parts[1].c_str());
+  }
   c.k = std::atoi(parts[2].c_str());
   c.n = std::atoi(parts[3].c_str());
   if (parts[4] == "f16")
@@ -248,8 +254,9 @@ int main(int argc, char** argv) {
   Require(capacity.has_value(), "query packed capacity");
   std::println("case,rows,plan,shape_or_config,blocks,current,us_median,us_min,us_max");
   for (const auto& c : cases) {
-    Require(ex::RateCompiled(c.codebook, c.bits), "rate compiled");
-    const ex::Weights shape_only{.k = c.k, .n = c.n, .bits = c.bits, .codebook = c.codebook};
+    Require(ex::RateCompiled(c.codebook, c.bits, c.half_bit), "rate compiled");
+    const ex::Weights shape_only{
+        .k = c.k, .n = c.n, .bits = c.bits, .codebook = c.codebook, .half_bit = c.half_bit};
     const auto bytes = ex::TrellisBytes(shape_only);
     const int copies = static_cast<int>(std::max<std::uint64_t>(2, (kSpan + bytes - 1) / bytes));
     std::vector<std::unique_ptr<Buffer>> codes;
@@ -284,18 +291,18 @@ int main(int argc, char** argv) {
       // heuristic takes it and the device keeps it (DeviceDeclinesGemv), else
       // DefaultGemmPlan.
       std::optional<ex::GemvPlan> current_gemv;
-      if (ex::GemvRateCompiled(c.codebook, c.bits)) {
-        auto upstream = launch->UpstreamGemv(operands(0).weights, c.output, rows);
-        Require(upstream.has_value(), "upstream GEMV");
-        current_gemv = *upstream;
-        if (current_gemv && ex::DeviceDeclinesGemv(capacity->arch, c.bits, c.k, c.n, *current_gemv))
-          current_gemv.reset();
+      if (ex::GemvRateCompiled(c.codebook, c.bits, c.half_bit)) {
+        auto narrow = launch->GemvCoresident(c.codebook, c.bits, c.output, rows, 0);
+        auto wide = launch->GemvCoresident(c.codebook, c.bits, c.output, rows, 1);
+        Require(narrow.has_value() && wide.has_value(), "GEMV coresident");
+        current_gemv = ex::DeviceGemvPlan(capacity->arch, c.codebook, rows, c.k, c.n, c.bits,
+                                          *narrow, *wide, c.half_bit);
       }
       const auto current_gemm = ex::DefaultGemmPlan(c.codebook, *capacity, rows, c.k, c.n, c.bits,
-                                                    c.output, false, false, false);
+                                                    c.output, false, c.half_bit, false);
       Require(current_gemm.has_value(), "default GEMM plan");
       std::vector<Plan> plans;
-      if (ex::GemvRateCompiled(c.codebook, c.bits) && rows <= ex::kGemvMaxRows) {
+      if (ex::GemvRateCompiled(c.codebook, c.bits, c.half_bit) && rows <= ex::kGemvMaxRows) {
         for (const int config : {0, 1}) {
           if (c.n % ex::GemvColumns(config)) continue;
           auto resident = launch->GemvCoresident(c.codebook, c.bits, c.output, rows, config);
@@ -312,7 +319,7 @@ int main(int argc, char** argv) {
       for (int shape = 1; shape <= ex::kShapes; ++shape) {
         const auto at = static_cast<std::size_t>(shape);
         if (ex::kTileM[at] != 16 || c.k % ex::kTileK[at] || c.n % ex::kTileN[at]) continue;
-        auto resident = launch->GemmCoresident(c.codebook, c.bits, shape, c.output);
+        auto resident = launch->GemmCoresident(c.codebook, c.bits, shape, c.output, c.half_bit);
         if (!resident || *resident < 1) continue;
         const int slices = (c.k / ex::kTileK[at]) * (c.n / ex::kTileN[at]);
         const int most = std::min(*resident, slices);

@@ -242,7 +242,9 @@ TEST(Exl3ValidateTest, DefaultPlanTakesTheLargestTileWithSixteenColumnTiles) {
   EXPECT_EQ(shape(5120, 10240, false, 1, 3), 3);  // 20 column tiles of 512: more columns
   EXPECT_EQ(shape(5120, 8192, false, 1, 2), 3);
   EXPECT_EQ(shape(19968, 6656, false, 1, 3), 3);        // 13 column tiles of 512 only
-  EXPECT_EQ(shape(5120, 12288, false, 1, 2, true), 3);  // unmeasured half-integer rate
+  EXPECT_EQ(shape(5120, 12288, false, 1, 2, true), 4);  // 2.5 bpw wide tie: 16x16x512
+  EXPECT_EQ(shape(5376, 262144, false, 1, 6), 4);       // 6 bpw wide vocab head: 16x16x512
+  EXPECT_EQ(shape(5376, 21504, false, 1, 6), 3);        // 6 bpw mid-width keeps shape 3
   EXPECT_EQ(shape(6656, 202112), 2);                    // n not a multiple of 256
   EXPECT_EQ(shape(2816, 2048), 2);                      // 16x32x256 has 8 column tiles only
   EXPECT_EQ(shape(6656, 256), 2);                       // two column tiles at most: the larger tile
@@ -285,6 +287,26 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 3, 5120, 17408, wide));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 2, 17408, 5120, narrow_waves));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(120, 2, 5120, 17408, wide));
+
+  // DeviceGemvPlan on GB10 admits single-wave wide GEMV (config 1) for 2/4 bpw
+  // decode projections where n % 512 != 0 (so shape 4 cannot run).
+  const auto down4 =
+      exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5376, 4, 48, 96);
+  ASSERT_TRUE(down4.has_value());
+  EXPECT_EQ(down4->config, 1);
+  EXPECT_EQ(down4->blocks, 84);
+  const auto down2 =
+      exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 1, 21504, 5376, 2, 48, 96);
+  ASSERT_TRUE(down2.has_value());
+  EXPECT_EQ(down2->config, 1);
+  EXPECT_EQ(down2->blocks, 84);
+  // 3 bpw keeps GEMM shape 3; n % 512 == 0 keeps GEMM shape 4; other arch keeps upstream.
+  EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5376, 3, 48, 96)
+                   .has_value());
+  EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5120, 4, 48, 96)
+                   .has_value());
+  EXPECT_FALSE(exl3::DeviceGemvPlan(86, llmp::format::Codebook::kMul1, 4, 21504, 5376, 4, 48, 96)
+                   .has_value());
 }
 
 TEST(Exl3ValidateTest, GemmOperandsMustBeAlignedAndDisjoint) {

@@ -69,6 +69,18 @@
   (`src/kernels/exl3/heavy_moe.cu`) takes the experts above it, as upstream's
   `block_sparse_mlp.py` hands experts above `fused_rows` to
   `moe_batch_recon.py`. Nothing to send upstream.
+  Patch `0014-llmp-decode-l2-stream-and-barrier.patch` adds a caller-hoisted
+  `cp.async.cg.shared.global.L2::cache_hint` helper (`cp_async_policy`) in
+  `ptx.cuh`, hoists `createpolicy.fractional.L2::evict_first.b64` once before
+  the main loop of `exl3_gemm_kernel_inner` for 16-row decode tiles
+  (`TILEBLOCKS_M == 1`) so single-use quantized weight `B` loads do not evict
+  activations and KV cache from L2, and removes two dead barriers in
+  `exl3_gemm_kernel.cuh` (the trailing `EXL3_GRID_SYNC()` in `exl3_gemm_kernel`
+  when `size_m_ <= 0`, where the post-loop `svh` block is commented out, and
+  the redundant `group_barrier` / `EXL3_GRID_SYNC()` in `exl3_mgemm_kernel`
+  when `had_src_list != nullptr`, where the sliced input Hadamard already
+  synced the grid). Candidate upstream improvement (small, self-contained,
+  generic across all EXL3 models).
 - **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
   (slice D2), by regenerating every patch on it and building the kept set.
 

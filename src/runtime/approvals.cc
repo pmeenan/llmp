@@ -2367,8 +2367,15 @@ constexpr std::array kApprovals{
     // Gemma 4 31B EXL3 (G4-31): quality against transformers BF16 in Gemma 4's own turn inside
     // the truth-spread bounds at 4.00, 3.00 and 2.00 bpw (mul1; the 4.00 control's one
     // fresh-row n512 PPL miss is diagnosed as one document's FA2 prefill one-off, not a native
-    // defect), speed against ExLlamaV3 v1.6.6 inside D-085 (8K prefill 2.26-2.29x, decode
-    // 0.95-1.17x); envelope C4 at 8,192 context as measured.
+    // defect); D-142 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark, exl3-opt2-abba3, n=3,
+    // greedy_ok=true, docs/experiments/m35-perf-audit/track2-exl3-decode-speed.md):
+    // 4.00bpw 7/9 faster (8K pf 2.5844x, C1/C2 1.0339x/1.0317x, walls 1.086-1.729x), 0 slower,
+    // 8K dec 1.0032x [0.9774, 1.0297] & C4 1.0127x [0.9898, 1.0360] unresolved;
+    // 3.00bpw 8/9 faster (8K pf 2.7854x, 8K dec 1.1642x, C1/C2 1.2117x/1.1455x, walls
+    // 1.189-1.983x), 0 slower, C4 1.0031x [0.9793, 1.0276] unresolved (4-slot contamination 0.0
+    // max_abs_nll_diff, exl3-opt2-contam);
+    // 2.00bpw 8/9 faster (8K pf 2.7784x, C1/C2/C4 1.0327x/1.0743x/1.0871x, walls 1.113-1.988x),
+    // 8K dec 0.9839x [0.9732, 0.9948] slower; envelope C4 at 8,192 context as measured.
     Approval{.name = "gemma-4-31b-it-exl3-4.00bpw",
              .label = "Gemma31 EXL3 4.00",
              .architecture = "gemma4",
@@ -2380,7 +2387,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "gemma-4-31b-it-exl3-3.00bpw",
              .label = "Gemma31 EXL3 3.00",
              .architecture = "gemma4",
@@ -2392,7 +2399,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "gemma-4-31b-it-exl3-2.00bpw",
              .label = "Gemma31 EXL3 2.00",
              .architecture = "gemma4",
@@ -2518,7 +2525,11 @@ constexpr std::array kApprovals{
     // 5,115 hard rows against the truth-spread bounds) stand on their corpora; on the
     // 20-document large-corpus re-gate (20,460 rows, the truth's eager-against-sdpa spread added
     // to the PPL and hard-row bounds, written before any dump) every statistic of every chunk is
-    // inside; speed against ExLlamaV3 v1.6.6 inside D-085 (G4-31); envelope as the other rates.
+    // inside; D-142 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark, exl3-opt2-abba3, n=3,
+    // greedy_ok=true, docs/experiments/m35-perf-audit/track2-exl3-decode-speed.md):
+    // 2.50bpw QUALIFIED (9/9 faster, 0 slower: 8K pf 2.7784x, 8K dec 1.0826x, C1/C2/C4
+    // 1.1214x/1.1192x/1.0315x, walls 1.1753x-1.9808x); 3.00bpw-mcg remains slower (block 0 C4
+    // 0.984x, 8K dec 0.986x); envelope as the other rates.
     Approval{.name = "gemma-4-31b-it-exl3-2.50bpw",
              .label = "Gemma31 EXL3 2.50",
              .architecture = "gemma4",
@@ -2530,7 +2541,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "gemma-4-31b-it-exl3-3.00bpw-mcg",
              .label = "Gemma31 EXL3 3.00 mcg",
              .architecture = "gemma4",

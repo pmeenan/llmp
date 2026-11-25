@@ -2901,8 +2901,9 @@ std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggm
 
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-    NormAddNormF32VecKernel(const float* x1, const float* w1, const float* res, const float* sc_ptr,
-                            const float* w2, float* out1_dst, float* out2_dst, __half* f16_dst,
+    NormAddNormF32VecKernel(const float* x1, const float* __restrict__ w1, const float* res,
+                            const float* __restrict__ sc_ptr, const float* __restrict__ w2,
+                            float* out1_dst, float* out2_dst, __half* __restrict__ f16_dst,
                             int width, std::int64_t x1_row, std::int64_t res_row, float eps1,
                             float eps2, RmsNormOrder order1, RmsNormOrder order2) {
   __shared__ float shared[32];
