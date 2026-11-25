@@ -2818,7 +2818,8 @@ std::optional<Match> Bf16DenseGluMatch(const MatchContext& c, NodeId anchor) {
   const auto is_bf16_prod = [&](const ir::Node& n, TensorId out) {
     if (n.key != Prim(Op::kMatMul) || n.nout != 1 || n.out[0] != out) return false;
     const auto we = c.tensor(n.src[0]).format.encoding;
-    return (we == format::Encoding::kBF16 || we == format::Encoding::kAffine) &&
+    return (we == format::Encoding::kBF16 || we == format::Encoding::kAffine ||
+            we == format::Encoding::kNvfp4) &&
            c.tensor(n.src[1]).format.encoding == format::Encoding::kBF16 &&
            c.tensor(n.src[1]).ne(1) > 16;
   };

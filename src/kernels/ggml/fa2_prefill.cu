@@ -66,9 +66,16 @@ std::int64_t Fa2BandMinRows(int cc, std::int64_t head, std::int64_t ratio) {
     std::int64_t head, ratio, gb10, sm86;  // the first in-band rows, 0 never
   };
   static constexpr Cell kCells[] = {
-      // D64: GB10 1.06-3.2x from 128 rows; sm_86 ratio 1 from 1,024 (1.6x),
-      // 8 only at 4,096 (1.10x; 1.03-1.05x below), 16 never (1.03-1.09x).
+      // D64: GB10 1.06-3.2x from 128 rows across GQA ratios 1..8 and 16; sm_86
+      // ratio 1 from 1,024 (1.6x), 8 only at 4,096 (1.10x; 1.03-1.05x below),
+      // 16 never (1.03-1.09x).
       {64, 1, 128, 1024},
+      {64, 2, 128, 0},
+      {64, 3, 128, 0},
+      {64, 4, 128, 0},
+      {64, 5, 128, 0},
+      {64, 6, 128, 0},
+      {64, 7, 128, 0},
       {64, 8, 128, 4096},
       {64, 16, 128, 0},
       // D96 (Phi-3.5): ratio 1 from 256 (GB10 1.26-3.3x) or 1,024 (sm_86 1.7-1.9x);

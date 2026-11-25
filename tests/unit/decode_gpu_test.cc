@@ -1124,6 +1124,63 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
 
+TEST_F(DecodeGpuTest, DequantGemmGgmlNvfp4SupportsBf16OutputAndHeuristicLt) {
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kOut = 256;
+  const auto w = Upload(MakeWeight(DecoderId::kNvfp4GgmlBlocks, kK, kOut, 1, rng_, false));
+  for (const std::uint64_t rows : {std::uint64_t{64}, std::uint64_t{128}}) {
+    SCOPED_TRACE(std::format("rows={}", rows));
+    const Inputs x = MakeInputs(rows, kK, rng_);
+    const std::uint64_t need = decode::DequantGemmScratch(kK, kOut, rows, false);
+    const Buffer scratch(need);
+    const Buffer y_f32(rows * kOut * sizeof(float));
+    const Buffer y_bf16(rows * kOut * sizeof(std::uint16_t));
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w->weight(),
+                                        .first = 0,
+                                        .outputs = kOut,
+                                        .x = x.device->as<float>(),
+                                        .rows = rows,
+                                        .x_stride = x.stride,
+                                        .y = y_f32.as<float>(),
+                                        .y_stride = kOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = need},
+                                       blas, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w->weight(),
+                                        .first = 0,
+                                        .outputs = kOut,
+                                        .x = x.device->as<float>(),
+                                        .rows = rows,
+                                        .x_stride = x.stride,
+                                        .y_stride = kOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = need,
+                                        .y_bf16 = y_bf16.as<void>()},
+                                       blas, nullptr)
+                    .has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const std::vector<float> got_f32 = y_f32.Get<float>();
+    const std::vector<std::uint16_t> got_bf16 = y_bf16.Get<std::uint16_t>();
+    const double tol = Tolerance(DecoderId::kNvfp4GgmlBlocks, true, kK);
+    for (std::uint64_t t = 0; t < rows; ++t) {
+      for (std::uint64_t j = 0; j < kOut; ++j) {
+        const Dot d = DotOf(w->row(0, j), x.row(t), kK);
+        const float f32_v = got_f32[(t * kOut) + j];
+        EXPECT_LE(std::abs(f32_v - d.sum), Bound(d, tol));
+        const std::uint32_t bits = static_cast<std::uint32_t>(got_bf16[(t * kOut) + j]) << 16U;
+        float bf16_v = 0.0F;
+        std::memcpy(&bf16_v, &bits, sizeof(float));
+        EXPECT_LE(std::abs(bf16_v - f32_v), std::max(1e-2F, std::abs(f32_v) * 1e-2F));
+      }
+    }
+  }
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
+
 TEST_F(DecodeGpuTest, AffineDensePipeMatchesTileAndSupportsBf16InOut) {
   if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
   for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {

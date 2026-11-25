@@ -259,12 +259,13 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
                               y.desc.format.encoding == format::Encoding::kBF16;
   const bool bf16_y_dequant =
       tmpl == Template::kDequantGemm && y.desc.format.encoding == format::Encoding::kBF16 &&
-      DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
-      !g.weight.format.params.f16_activations && !g.weight.format.params.zero_point &&
-      g.weight.format.params.bits == 4 &&
-      (g.weight.format.params.group == 32 ||
-       (g.weight.format.params.group >= 64 && (g.weight.format.params.group % 64) == 0)) &&
-      (g.k % 64) == 0;
+      !g.weight.format.params.f16_activations &&
+      ((DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
+        !g.weight.format.params.zero_point && g.weight.format.params.bits == 4 &&
+        (g.weight.format.params.group == 32 ||
+         (g.weight.format.params.group >= 64 && (g.weight.format.params.group % 64) == 0)) &&
+        (g.k % 64) == 0) ||
+       DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks);
   const bool bf16_y = bf16_y_cutlass || bf16_y_dequant;
   if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
       (bf16_y_cutlass && g.outputs % 8 != 0) || y.desc.format.layout != format::Layout::kDense ||

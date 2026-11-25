@@ -255,7 +255,11 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
     if (nvfp4_split_or_atoms && (w->params.f16_activations || Nvfp4DeclaredGemmTakes(q, *w)))
       return false;
   }
-  if (bf16_y && (!w || !AffineGroupedPipeArch(*w, q.arch))) return false;
+  const bool bf16_y_ok =
+      w != nullptr && (AffineGroupedPipeArch(*w, q.arch) ||
+                       (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm &&
+                        q.arch == 121 && !w->params.f16_activations));
+  if (bf16_y && !bf16_y_ok) return false;
   if ((x != nullptr && x->encoding == Encoding::kBF16) || bf16_y) {
     if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
     if (!w || w->params.f16_activations || w->layout == Layout::kPermutedSplit) return false;

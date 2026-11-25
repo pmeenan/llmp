@@ -503,14 +503,19 @@ TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled)
                                     &ex::Implementation::name);
   ASSERT_NE(at, impls.end());
   ASSERT_NE(at->capability->accepts, nullptr);
-  const auto accepts = [&](std::uint32_t arch, bool tensor_scale) {
-    std::array<ex::OperandFormat, 2> operands{};
+  const auto accepts = [&](std::uint32_t arch, bool tensor_scale,
+                           fmt::Encoding out_enc = fmt::Encoding::kF32) {
+    std::array<ex::OperandFormat, 3> operands{};
     operands[0] = {.operand = 0,
                    .encoding = fmt::Encoding::kNvfp4,
                    .layout = fmt::Layout::kGgmlNvfp4Blocks,
                    .ne = {2560, 9216, 1, 1}};
     operands[0].params.tensor_scale = tensor_scale;
     operands[1] = {.operand = 1, .ne = {2560, 4096, 1, 1}};
+    operands[2] = {.operand = ex::kOutputOperand,
+                   .encoding = out_enc,
+                   .layout = fmt::Layout::kDense,
+                   .ne = {9216, 4096, 1, 1}};
     const ex::CapabilityQuery q{.op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                                 .operands = operands,
                                 .rows = 4096,
@@ -520,8 +525,10 @@ TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled)
     return at->capability->accepts(q);
   };
   EXPECT_TRUE(accepts(121, false));  // Q35-DQ re-gate
+  EXPECT_TRUE(accepts(121, false, fmt::Encoding::kBF16));
   EXPECT_FALSE(accepts(121, true));
   EXPECT_FALSE(accepts(86, false));
+  EXPECT_FALSE(accepts(86, false, fmt::Encoding::kBF16));
   EXPECT_FALSE(accepts(0, false));
 }
 

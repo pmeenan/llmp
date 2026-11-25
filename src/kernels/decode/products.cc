@@ -672,9 +672,12 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const bool bf16_output = p.y_bf16 != nullptr;
   if (bf16_input && (f16 || id == DecoderId::kAffinePermuted))
     return Refused("dequant gemm: BF16 input requires BF16 activations and non-permuted weight");
-  if (bf16_output && (id != DecoderId::kAffineSplit || f16 || !AffineDensePipeFits(*op) ||
-                      AffineDeviceArch() != 121))
-    return Refused("dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine on sm_121");
+  const bool bf16_out_ok =
+      !f16 &&
+      ((id == DecoderId::kAffineSplit && AffineDensePipeFits(*op) && AffineDeviceArch() == 121) ||
+       id == DecoderId::kNvfp4GgmlBlocks);
+  if (bf16_output && !bf16_out_ok)
+    return Refused("dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine or GGML NVFP4");
   if (bf16_input) {
     if (!Aligned(p.x_bf16, 16) || p.x_stride != op->k)
       return Refused("dequant gemm: BF16 input is null, misaligned or strided");

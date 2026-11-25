@@ -4509,18 +4509,19 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
   }
   // A lone quantized dense product converts in its own scratch without adding a
   // graph tensor; share across sibling products, dense BF16 weights, a routed
-  // grouped GLU, or a lone affine product whose input producer (Op::kGlu or
-  // Op::kMul) fuses the BF16 conversion directly (glu_bf16_out / SigmoidMulBf16).
+  // grouped GLU, or a lone quantized product (whose incumbent already rounds
+  // inputs to BF16 and accepts BF16 directly) whose input producer fuses the
+  // BF16 conversion directly (glu_bf16_out / SigmoidMulBf16 / GdnNormGate).
   if (products.size() == 1) {
     const ir::Node& only = c.node(products.front());
     if (only.key == Prim(Op::kMatMul) && c.tensor(only.src[0]).format.encoding != Encoding::kBF16) {
       const NodeId prod = Made(c, x);
-      const bool affine_fusable =
-          c.tensor(only.src[0]).format.encoding == Encoding::kAffine && prod.valid() &&
+      const bool producer_fusable =
+          prod.valid() &&
           (c.node(prod).key == Prim(Op::kGlu) || c.node(prod).key == Prim(Op::kMul) ||
            c.node(prod).key == ir::Fused(FusedKind::kNormGate) ||
            c.node(prod).key == ir::Fused(FusedKind::kMatMulGlu));
-      if (!affine_fusable) {
+      if (!producer_fusable) {
         return std::nullopt;
       }
     }

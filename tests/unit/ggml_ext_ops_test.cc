@@ -3687,8 +3687,10 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
     Mask mask;
     bool sinks;
   };
-  const std::array<Case, 29> cases = {{
+  const std::array<Case, 31> cases = {{
       {64, 8, 1, 300, 640, Mask::kChunked, false},
+      {64, 8, 2, 200, 512, Mask::kCausal, false},
+      {64, 14, 2, 200, 512, Mask::kCausal, false},
       {128, 8, 2, 300, 640, Mask::kChunked, true},
       {256, 6, 1, 200, 512, Mask::kChunked, false},
       // Whole key tiles hidden between visible ones (cells 128-383), and whole
@@ -3731,7 +3733,7 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
       {256, 16, 4, 607, 640, Mask::kBlock, false},
       {256, 16, 2, 455, 768, Mask::kGap, false},
   }};
-  constexpr std::size_t kFirstWide = 18;
+  constexpr std::size_t kFirstWide = 20;
   int sms = 0, major = 0, minor = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
   ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);

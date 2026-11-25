@@ -2747,9 +2747,11 @@ constexpr std::array kApprovals{
     // Qwen2.5 0.5B Instruct (Track1-Qwen25-Small-Sweep, track1-qwen-small-qual-6
     // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
     // D-142 n=5 ABBA, greedy_ok=true, cache_n_violations=0.
-    // - fp16 vs llama.cpp v1.0.0: NOT_QUALIFIED (5/8 faster: dec 3.1944x/1.9671x/
-    //   1.5270x; c4_decode 1.1517x & c4_wall 1.1257x unresolved; prefill_7936
-    //   0.7336x slower).
+    // - fp16 vs llama.cpp v1.0.0: prior sweep 0.7336x prefill_7936; post Track2-Small-Prefill
+    //   (track2-sprefill-q25-b5 on spark-b, docs/experiments/m35-perf-audit/track2-small-prefill-qualify.md):
+    //   6/8 faster, 0 slower, 2 unresolved (prefill_7936 1.0441x [1.0201, 1.0686], decode_7936
+    //   2.7749x, C1/C2 dec 1.9241x/1.4999x, C4 dec 1.1382x [0.9890, 1.3099] unresolved,
+    //   greedy_ok=true, cache_n_violations=0).
     // - exl3-4.0bpw vs ExLlamaV3 v1.6.6: NOT_QUALIFIED (3/9 faster: 8k_c1_decode
     //   1.0836x, 1k_c1_decode 1.1178x, 1k_c1_wall 1.0650x; 8k_c1_prefill 0.6053x,
     //   1k_c2/c4 decode 0.5206x/0.4238x slower).
@@ -2766,7 +2768,7 @@ constexpr std::array kApprovals{
              .spec = "d673370e16b0b37fe06a16305abcf032842a8d792afa6b9e30f77e10027f5403",
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "qwen2.5-0.5b-instruct-exl3-4.0bpw",
              .label = "Qwen2.5 EXL3 4.0",
              .architecture = "qwen2",
@@ -2807,11 +2809,11 @@ constexpr std::array kApprovals{
              .max_context = 131072,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
-    // Llama 3.2 1B Q4_K_M (Track1-Small-GGUF-Sweep, track1-sgguf-swp3 on spark-b @ 24cc4c27,
-    // docs/experiments/m35-perf-audit/track1-small-gguf-sweep.md): 5 paired ABBA blocks vs
-    // llama.cpp v1.0.0: 7/8 faster, 0 slower, 1 unresolved (prefill_8k 0.9975x [0.9697, 1.0262],
-    // decode_8k 2.0176x, C1/C2/C4 dec 1.6607x/1.3883x/1.1338x, wall 1.5860x/1.3195x/1.0969x,
-    // greedy_ok=true, cache_n_violations=0).
+    // Llama 3.2 1B Q4_K_M (Track2-Small-Prefill, track2-sprefill-abba1 on spark-b,
+    // docs/experiments/m35-perf-audit/track2-small-prefill-qualify.md): D-142 qualified
+    // (5/5 required cells faster, 0 slower, greedy_ok=true, cache_n_violations=0) vs
+    // llama.cpp v1.0.0 in 5 paired ABBA blocks (prefill_8k 1.0609x [1.0288, 1.0941],
+    // decode_8k 2.4492x, C1/C2/C4 dec 2.1428x/1.5087x/1.1312x, wall 1.9885x/1.4231x/1.0999x).
     Approval{.name = "llama-3.2-1b-instruct-q4_k_m",
              .label = "Llama 3.2 1B Q4_K_M",
              .architecture = "llama",
@@ -2823,7 +2825,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 131072,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Phi-3.5-mini (F9a + Track2-Small-GGUF-C1, track2-q8c1-qual,
     // docs/experiments/m35-perf-audit/track2-small-gguf-c1-qualify.md): LongRoPE,
     // fused QKV and gate-up. D-142 qualified (8/8 faster, 0 slower, 0 unresolved,
@@ -2919,12 +2921,13 @@ constexpr std::array kApprovals{
     // 4-slot contamination 0.0 diff; all 5 D-085 speed cells PASS vs
     // llama-server (8K prefill 1.160x, 8K decode 0.973x, C1 1.065x,
     // C2 1.105x, C4 1.133x; greedy_ok=true at C1/C2/C4 across 3 rounds).
-    // Qwen3.5 4B NVFP4 GGUF (Track1-Qwen25-Small-Sweep, track1-qwen-small-qual-6
-    // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
+    // Qwen3.5 4B NVFP4 GGUF (Track2-Small-Prefill, track2-sprefill-abba1 on spark-b,
+    // docs/experiments/m35-perf-audit/track2-small-prefill-qualify.md; prior sweep
+    // track1-qwen25-small-sweep.md 0.8032x prefill_8k):
     // D-142 n=5 ABBA vs llama.cpp v1.0.0 (greedy_ok=true, cache_n_violations=0):
-    // NOT_QUALIFIED (6/8 faster: decode_8k 1.0317x, c1/c2/c4 dec 1.0383x/
-    // 1.0378x/1.1112x, c1/c4 wall 1.0204x/1.0466x; c2_wall 1.0059x unresolved;
-    // prefill_8k 0.8032x slower).
+    // NOT_QUALIFIED: prefill_8k improved +22.1% to 0.9712x [0.9645, 0.9780] (D-130 W4A16
+    // BF16 activations vs llama.cpp W4A4), decode_8k 0.9946x [0.9898, 0.9995],
+    // C1/C2/C4 dec 1.0478x/1.0540x/1.1145x faster.
     Approval{.name = "qwen3.5-4b-nvfp4-gguf",
              .label = "Qwen3.5 4B NVFP4 GGUF",
              .architecture = "qwen35",

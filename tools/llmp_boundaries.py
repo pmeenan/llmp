@@ -272,6 +272,9 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/decode/nvfp4_w4a8_fp4.cu": {
         0xC8643210: "E2M1 magnitudes x 2 (0, 1, 2, 3, 4, 6, 8, 12) as nibbles",
     },
+    "src/kernels/decode/dequant_gemm.cc": {
+        67: "cuBLASLt Blackwell TMA GEMM algorithm ID (CUBLASLT_ALGO_CONFIG_ID)",
+    },
     "src/kernels/decode/i16_products.cu": {
         32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
     },
