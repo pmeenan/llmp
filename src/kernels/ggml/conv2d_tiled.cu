@@ -231,10 +231,18 @@ struct Patch {
   bool active;
 };
 
+__device__ __forceinline__ float ReadBias(const void* bias, bool bias_bf16, int idx) {
+  if (bias == nullptr) return 0.0f;
+  if (bias_bf16) {
+    return __bfloat162float(static_cast<const nv_bfloat16*>(bias)[idx]);
+  }
+  return static_cast<const float*>(bias)[idx];
+}
+
 __global__ void __launch_bounds__(kThreads, 1)
     Conv3x3ImplicitF32Kernel(const float* __restrict__ x, const std::uint16_t* __restrict__ w,
-                             const float* __restrict__ bias, float* __restrict__ out, int ci_count,
-                             int co_count, int height, int width, int tiles_x) {
+                             const void* __restrict__ bias, bool bias_bf16, float* __restrict__ out,
+                             int ci_count, int co_count, int height, int width, int tiles_x) {
   extern __shared__ __align__(128) unsigned char smem[];
   const std::uint32_t base = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
   const int tid = static_cast<int>(threadIdx.x);
@@ -398,8 +406,8 @@ __global__ void __launch_bounds__(kThreads, 1)
     for (int n = 0; n < 9; ++n) {
       const int co = (wn * kWarpN) + (n * 8) + (tig * 2);
       const int px = (wm * kTw) + (m * 16) + group_id;
-      const float b0 = (bias != nullptr && co0 + co < co_count) ? bias[co0 + co] : 0.0f;
-      const float b1 = (bias != nullptr && co0 + co + 1 < co_count) ? bias[co0 + co + 1] : 0.0f;
+      const float b0 = (co0 + co < co_count) ? ReadBias(bias, bias_bf16, co0 + co) : 0.0f;
+      const float b1 = (co0 + co + 1 < co_count) ? ReadBias(bias, bias_bf16, co0 + co + 1) : 0.0f;
       tile_out[(co * kBm) + px] = acc[m][n][0] + b0;
       tile_out[((co + 1) * kBm) + px] = acc[m][n][1] + b1;
       tile_out[(co * kBm) + px + 8] = acc[m][n][2] + b0;
@@ -441,29 +449,46 @@ __global__ void KrscFromF32Kernel(const float* __restrict__ w, std::uint16_t* __
   }
 }
 
+__global__ void KrscFromBf16Kernel(const std::uint16_t* __restrict__ w,
+                                   std::uint16_t* __restrict__ out, std::int64_t co_count,
+                                   std::int64_t ci_count) {
+  const std::int64_t n = co_count * ci_count * 9;
+  for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    const std::int64_t ci = i % ci_count;
+    const std::int64_t tap = (i / ci_count) % 9;
+    const std::int64_t co = i / (ci_count * 9);
+    out[i] = w[(((co * ci_count) + ci) * 9) + tap];
+  }
+}
+
 }  // namespace
 
 std::expected<std::uint64_t, KernelFailure> PlanConv2dTiledF32(const LaunchContext&,
                                                                const ggml_tensor* node) {
   const auto plan = CheckConv2dTiledF32(node);
   if (!plan) return std::unexpected(plan.error());
-  // Descriptor-only planning: these disjoint addresses are never read. Actual
-  // binding repeats the same checks with the lent pool and source addresses.
-  auto original = *node;
-  auto weight = *node->src[0];
-  auto input = *node->src[1];
-  original.data = reinterpret_cast<void*>(0x100000000ULL);
-  weight.data = reinterpret_cast<void*>(0x200000000ULL);
-  input.data = reinterpret_cast<void*>(0x300000000ULL);
-  original.src[0] = &weight;
-  original.src[1] = &input;
-  const auto rows = static_cast<std::int64_t>(plan->rows);
-  const auto tail = (node->ne[1] - 1) % rows + 1;
-  for (const auto h : {rows, tail}) {
-    Tile tile;
-    MakeTile(tile, &original, *plan, 0, node->ne[1] - h, h,
-             reinterpret_cast<std::byte*>(0x400000000ULL));
-    if (auto checked = CheckTile(tile); !checked) return std::unexpected(checked.error());
+  const bool bf16_params = node->src[0]->type == GGML_TYPE_BF16 ||
+                           (node->src[2] != nullptr && node->src[2]->type == GGML_TYPE_BF16);
+  if (!bf16_params) {
+    // Descriptor-only planning: these disjoint addresses are never read. Actual
+    // binding repeats the same checks with the lent pool and source addresses.
+    auto original = *node;
+    auto weight = *node->src[0];
+    auto input = *node->src[1];
+    original.data = reinterpret_cast<void*>(0x100000000ULL);
+    weight.data = reinterpret_cast<void*>(0x200000000ULL);
+    input.data = reinterpret_cast<void*>(0x300000000ULL);
+    original.src[0] = &weight;
+    original.src[1] = &input;
+    const auto rows = static_cast<std::int64_t>(plan->rows);
+    const auto tail = (node->ne[1] - 1) % rows + 1;
+    for (const auto h : {rows, tail}) {
+      Tile tile;
+      MakeTile(tile, &original, *plan, 0, node->ne[1] - h, h,
+               reinterpret_cast<std::byte*>(0x400000000ULL));
+      if (auto checked = CheckTile(tile); !checked) return std::unexpected(checked.error());
+    }
   }
   if (cudaFuncSetAttribute(Conv3x3ImplicitF32Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            kConv3x3Smem) != cudaSuccess) {
@@ -480,44 +505,52 @@ std::expected<void, KernelFailure> Conv2dTiledF32WithBias(LaunchContext& launch,
                                                           const ggml_tensor* bias) {
   auto plan = CheckConv2dTiledF32(node);
   if (!plan) return std::unexpected(plan.error());
-  if (launch.cublas() == nullptr)
+  const bool bf16_w = node->src[0]->type == GGML_TYPE_BF16;
+  const bool bf16_b = bias != nullptr && bias->type == GGML_TYPE_BF16;
+  const bool bf16_params = bf16_w || bf16_b;
+  if (!bf16_params && launch.cublas() == nullptr)
     return Rejected("tiled convolution requires the lent cuBLAS handle");
   const auto workspace = launch.workspace();
   if (workspace.size.value() < plan->scratch)
     return Rejected("tiled convolution exceeds the lent workspace");
-  for (const auto space : {workspace, launch.cublas()->workspace()}) {
-    if (auto clear = CheckClearOf(node, space.base, space.size.value()); !clear) return clear;
+  if (auto clear = CheckClearOf(node, workspace.base, workspace.size.value()); !clear) return clear;
+  if (bias != nullptr) {
+    if (auto clear = CheckClearOf(bias, workspace.base, workspace.size.value()); !clear)
+      return clear;
+  }
+  if (!bf16_params) {
+    const auto library = launch.cublas()->workspace();
+    if (auto clear = CheckClearOf(node, library.base, library.size.value()); !clear) return clear;
     if (bias != nullptr) {
-      if (auto clear = CheckClearOf(bias, space.base, space.size.value()); !clear) return clear;
+      if (auto clear = CheckClearOf(bias, library.base, library.size.value()); !clear) return clear;
     }
+    if (library.size.value() != 0 && workspace.base < library.base + library.size.value() &&
+        library.base < workspace.base + workspace.size.value())
+      return Rejected("convolution scratch overlaps cuBLAS workspace");
   }
   if (bias != nullptr && (!detail::AllSane({bias}) || !detail::Disjoint(node, bias, false) ||
-                          bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
-                          ggml_nelements(bias) != node->ne[2])) {
+                          (bias->type != GGML_TYPE_F32 && bias->type != GGML_TYPE_BF16) ||
+                          !ggml_is_contiguous(bias) || ggml_nelements(bias) != node->ne[2])) {
     return Rejected("tiled convolution bias is invalid or aliases output");
   }
-  // The provider also protects the library workspace from overlap with the
-  // launch pool. Check explicitly before creating any compound operand.
-  const auto library = launch.cublas()->workspace();
-  if (library.size.value() != 0 && workspace.base < library.base + library.size.value() &&
-      library.base < workspace.base + workspace.size.value())
-    return Rejected("convolution scratch overlaps cuBLAS workspace");
   const auto width = node->ne[0];
   const auto height = node->ne[1];
   const auto co_count = node->ne[2];
   const auto ci_count = node->src[0]->ne[2];
   const auto rows = static_cast<std::int64_t>(plan->rows);
-  const auto tail = (height - 1) % rows + 1;
   std::array<CublasMulMat, 2> products{};
-  // All refusals precede Run. Two shapes suffice: maximum stripe and tail;
-  // output offsets/batch differences stay inside the checked original span.
-  for (std::size_t i = 0; i < products.size(); ++i) {
-    Tile tile;
-    MakeTile(tile, node, *plan, i == 0 ? 0 : node->ne[3] - 1, i == 0 ? 0 : height - tail,
-             i == 0 ? rows : tail, reinterpret_cast<std::byte*>(workspace.base));
-    auto checked = CheckTile(tile);
-    if (!checked) return std::unexpected(checked.error());
-    products[i] = *checked;
+  if (!bf16_params) {
+    const auto tail = (height - 1) % rows + 1;
+    // All refusals precede Run. Two shapes suffice: maximum stripe and tail;
+    // output offsets/batch differences stay inside the checked original span.
+    for (std::size_t i = 0; i < products.size(); ++i) {
+      Tile tile;
+      MakeTile(tile, node, *plan, i == 0 ? 0 : node->ne[3] - 1, i == 0 ? 0 : height - tail,
+               i == 0 ? rows : tail, reinterpret_cast<std::byte*>(workspace.base));
+      auto checked = CheckTile(tile);
+      if (!checked) return std::unexpected(checked.error());
+      products[i] = *checked;
+    }
   }
   const auto& dev = ggml_cuda_info().devices[launch.device()];
   const std::uint64_t w_krsc_bytes = static_cast<std::uint64_t>(co_count) *
@@ -527,7 +560,10 @@ std::expected<void, KernelFailure> Conv2dTiledF32WithBias(LaunchContext& launch,
       dev.cc >= 800 && ci_count >= kCk && ci_count % kCk == 0 && width >= 2 && width % 2 == 0 &&
       (reinterpret_cast<std::uintptr_t>(node->src[1]->data) % 8 == 0) &&
       (reinterpret_cast<std::uintptr_t>(node->data) % 16 == 0) && w_krsc_bytes <= plan->scratch;
-  const float* bias_ptr = bias != nullptr ? static_cast<const float*>(bias->data) : nullptr;
+  if (bf16_params && !use_implicit) {
+    return Rejected("tiled BF16 convolution requires SM80+ aligned implicit kernel");
+  }
+  const void* bias_ptr = bias != nullptr ? bias->data : nullptr;
   return launch.Run(base::Bytes(plan->scratch), [&](ggml_backend_cuda_context& context) {
     ggml_cuda_pool_alloc<std::byte> scratch(context.pool(),
                                             static_cast<std::size_t>(plan->scratch));
@@ -538,8 +574,13 @@ std::expected<void, KernelFailure> Conv2dTiledF32WithBias(LaunchContext& launch,
       const std::int64_t n_w = co_count * ci_count * 9;
       const auto w_blocks =
           static_cast<unsigned>(std::min<std::int64_t>((n_w + 255) / 256, 65535 * 64));
-      KrscFromF32Kernel<<<w_blocks, 256, 0, context.stream()>>>(
-          static_cast<const float*>(node->src[0]->data), w_krsc, co_count, ci_count);
+      if (bf16_w) {
+        KrscFromBf16Kernel<<<w_blocks, 256, 0, context.stream()>>>(
+            static_cast<const std::uint16_t*>(node->src[0]->data), w_krsc, co_count, ci_count);
+      } else {
+        KrscFromF32Kernel<<<w_blocks, 256, 0, context.stream()>>>(
+            static_cast<const float*>(node->src[0]->data), w_krsc, co_count, ci_count);
+      }
       CUDA_CHECK(cudaGetLastError());
       if (internal::CudaErrorPending()) return;
       const auto tiles_x = static_cast<int>((width + kTw - 1) / kTw);
@@ -553,7 +594,7 @@ std::expected<void, KernelFailure> Conv2dTiledF32WithBias(LaunchContext& launch,
         auto* out_batch = reinterpret_cast<float*>(static_cast<std::byte*>(node->data) +
                                                    static_cast<std::size_t>(batch) * node->nb[3]);
         Conv3x3ImplicitF32Kernel<<<grid, kThreads, kConv3x3Smem, context.stream()>>>(
-            x_batch, w_krsc, bias_ptr, out_batch, static_cast<int>(ci_count),
+            x_batch, w_krsc, bias_ptr, bf16_b, out_batch, static_cast<int>(ci_count),
             static_cast<int>(co_count), static_cast<int>(height), static_cast<int>(width), tiles_x);
         CUDA_CHECK(cudaGetLastError());
         if (internal::CudaErrorPending()) return;
@@ -575,7 +616,7 @@ std::expected<void, KernelFailure> Conv2dTiledF32WithBias(LaunchContext& launch,
         const dim3 grid(static_cast<unsigned>((channels + 31) / 32),
                         static_cast<unsigned>((count + 31) / 32), 1);
         TransposeStripeToPitchedKernel<<<grid, block, 0, context.stream()>>>(
-            static_cast<const float*>(tile.product.data), bias_ptr,
+            static_cast<const float*>(tile.product.data), static_cast<const float*>(bias_ptr),
             static_cast<char*>(tile.output.data), channels, count, tile.output.nb[1]);
         CUDA_CHECK(cudaGetLastError());
         if (internal::CudaErrorPending()) return;

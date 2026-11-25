@@ -2918,8 +2918,11 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
         made_.at(n.out[0].v) = t;
         return {};
       }
-      if (kernel->type != GGML_TYPE_F32 || input->type != GGML_TYPE_F32 ||
-          bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(kernel) ||
+      const bool tiled_bf16 = (Selected(id) == kConv2dTiledF32 || Selected(id) == kConv1x1Name) &&
+                              (kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_BF16) &&
+                              (bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_BF16);
+      if ((!tiled_bf16 && (kernel->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32)) ||
+          input->type != GGML_TYPE_F32 || !ggml_is_contiguous(kernel) ||
           !ggml_is_contiguous(input) || !ggml_is_contiguous(bias) ||
           kernel->ne[2] != input->ne[2] || ggml_nelements(bias) != kernel->ne[3] ||
           params.stride != 1 || params.dilation != 1 || params.padding > 1 ||
@@ -5130,6 +5133,13 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
       const auto nr = next_real(i);
+      if (nr && registry_.at(plan_.steps[*nr].implementation).name == kBf16Name &&
+          wanted[*nr].size() == 1 && dead_tensor(want[0], wanted[*nr][0]) &&
+          AddBf16Pairs(want[0], wanted[*nr][0])) {
+        const std::array origins{i, *nr};
+        if (auto e = emit(kAddBf16Name, {want[0], wanted[*nr][0]}, origins); !e) return e;
+        continue;
+      }
       const bool paired_ahead =
           nr && (registry_.at(plan_.steps[*nr].implementation).name == kRmsNormMulFused ||
                  registry_.at(plan_.steps[*nr].implementation).name == kRmsNormName);
@@ -5250,37 +5260,62 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           return e;
         continue;
       }
+      if (impl.name == "ggml.swiglu" && oc_idx && bf_idx &&
+          registry_.at(plan_.steps[*oc_idx].implementation).name == kConcatName &&
+          registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+          wanted[*oc_idx].size() == 1 && wanted[*bf_idx].size() == 1 &&
+          dead_tensor(want[0], wanted[*oc_idx][0]) &&
+          dead_tensor(wanted[*oc_idx][0], wanted[*bf_idx][0]) &&
+          ConcatSwiGluBf16Pairs(want[0], wanted[*oc_idx][0], wanted[*bf_idx][0])) {
+        const std::array origins{i, *oc_idx, *bf_idx};
+        if (auto e = emit(kConcatSwiGluBf16Name, {want[0], wanted[*oc_idx][0], wanted[*bf_idx][0]},
+                          origins);
+            !e)
+          return e;
+        continue;
+      }
     }
-    // 5c. Back-to-back 2D half-dim RoPE [-> Permute({0,2,1,3}) + Cont] -> llmp.rope_2d.
+    // 5c. Back-to-back multi-axis (2..4) RoPE [-> Permute({0,2,1,3}) + Cont] -> llmp.rope_2d.
     if ((impl.name == kRopeName || impl.name == kRopeExtName) && want.size() == 1) {
-      if (const auto r2_idx = next_real(i);
-          r2_idx &&
-          (registry_.at(plan_.steps[*r2_idx].implementation).name == kRopeName ||
-           registry_.at(plan_.steps[*r2_idx].implementation).name == kRopeExtName) &&
-          wanted[*r2_idx].size() == 1 && dead_tensor(want[0], wanted[*r2_idx][0]) &&
-          Rope2dPairs(want[0], wanted[*r2_idx][0], nullptr)) {
-        // Scan forward (up to 32 steps) for a single-consumer Permute({0,2,1,3})+Cont of r2,
-        // safe to pull up as long as no intervening step touches r2 or cont's storage.
+      std::vector<std::size_t> chain_idx{i};
+      std::vector<const ggml_tensor*> chain_nodes{want[0]};
+      std::size_t cur = i;
+      while (chain_idx.size() < 4) {
+        const auto nxt = next_real(cur);
+        if (!nxt) break;
+        const auto nxt_name = registry_.at(plan_.steps[*nxt].implementation).name;
+        if ((nxt_name != kRopeName && nxt_name != kRopeExtName) || wanted[*nxt].size() != 1 ||
+            !dead_tensor(chain_nodes.back(), wanted[*nxt][0]) ||
+            wanted[*nxt][0]->src[0] != chain_nodes.back())
+          break;
+        chain_idx.push_back(*nxt);
+        chain_nodes.push_back(wanted[*nxt][0]);
+        cur = *nxt;
+      }
+      if (chain_idx.size() >= 2 && RopeNdPairs(chain_nodes, nullptr)) {
+        const std::size_t last_idx = chain_idx.back();
+        const ggml_tensor* last_r = chain_nodes.back();
         std::optional<std::size_t> matched_c;
-        const ggml_tensor* r2_st = storage(wanted[*r2_idx][0]);
-        for (std::size_t k = *r2_idx + 1, lim = std::min(plan_.steps.size(), *r2_idx + 33); k < lim;
-             ++k) {
+        const ggml_tensor* r_st = storage(last_r);
+        for (std::size_t k = last_idx + 1, lim = std::min(plan_.steps.size(), last_idx + 33);
+             k < lim; ++k) {
           if (!same_context(i, k)) break;
           if (consumed[k] || wanted[k].empty()) continue;
-          if (registry_.at(plan_.steps[k].implementation).name == kContName &&
-              wanted[k].size() == 1 && dead_tensor(wanted[*r2_idx][0], wanted[k][0]) &&
-              Rope2dPairs(want[0], wanted[*r2_idx][0], wanted[k][0])) {
+          if ((registry_.at(plan_.steps[k].implementation).name == kContName ||
+               wanted[k][0]->op == GGML_OP_CPY) &&
+              wanted[k].size() == 1 && dead_tensor(last_r, wanted[k][0]) &&
+              RopeNdPairs(chain_nodes, wanted[k][0])) {
             const ggml_tensor* c_dst = wanted[k][0];
             const ggml_tensor* c_st = storage(c_dst);
             bool safe = true;
-            for (std::size_t m = *r2_idx + 1; m < k && safe; ++m) {
+            for (std::size_t m = last_idx + 1; m < k && safe; ++m) {
               if (consumed[m]) continue;
               for (const ggml_tensor* wt : wanted[m]) {
-                if (storage(wt) == r2_st || storage(wt) == c_st || overlaps(wt, c_dst, false))
+                if (storage(wt) == r_st || storage(wt) == c_st || overlaps(wt, c_dst, false))
                   safe = false;
                 for (int s_i = 0; s_i < GGML_MAX_SRC; ++s_i) {
                   if (wt->src[s_i] != nullptr &&
-                      (storage(wt->src[s_i]) == r2_st || storage(wt->src[s_i]) == c_st ||
+                      (storage(wt->src[s_i]) == r_st || storage(wt->src[s_i]) == c_st ||
                        overlaps(wt->src[s_i], c_dst, false)))
                     safe = false;
                 }
@@ -5290,17 +5325,150 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             break;
           }
         }
+        std::vector<ggml_tensor*> emit_nodes;
+        emit_nodes.reserve(chain_idx.size() + (matched_c ? 1U : 0U));
+        for (const std::size_t idx : chain_idx) emit_nodes.push_back(wanted[idx][0]);
         if (matched_c) {
-          const std::array origins{i, *r2_idx, *matched_c};
+          chain_idx.push_back(*matched_c);
+          emit_nodes.push_back(wanted[*matched_c][0]);
+        }
+        if (auto e = emit(kRope2dName, emit_nodes, chain_idx); !e) return e;
+        continue;
+      }
+    }
+    // 5d. Contiguous equal-shape F32 ggml.mul -> ggml.add [-> ln_mod -> shift -> bf16].
+    auto can_hoist_repeat = [&](std::size_t rep_idx,
+                                std::initializer_list<const ggml_tensor*> before_nodes) -> bool {
+      if (wanted[rep_idx].size() != 1) return false;
+      const ggml_tensor* rep = wanted[rep_idx][0];
+      if (rep->op != GGML_OP_REPEAT || rep->src[0] == nullptr) return false;
+      const ggml_tensor* r_st = storage(rep);
+      const ggml_tensor* rs_st = storage(rep->src[0]);
+      for (const ggml_tensor* b : before_nodes) {
+        if (b == nullptr) continue;
+        if (storage(b) == r_st || storage(b) == rs_st || overlaps(b, rep, false) ||
+            overlaps(b, rep->src[0], false))
+          return false;
+        for (int s_i = 0; s_i < GGML_MAX_SRC; ++s_i) {
+          if (b->src[s_i] != nullptr &&
+              (storage(b->src[s_i]) == r_st || overlaps(b->src[s_i], rep, false)))
+            return false;
+        }
+      }
+      return true;
+    };
+    if (impl.name == kMulName && want.size() == 1) {
+      if (const auto a_idx = next_real(i); a_idx) {
+        const auto& a_name = registry_.at(plan_.steps[*a_idx].implementation).name;
+        if ((a_name == kAddName || a_name == kAddVec4Name) && wanted[*a_idx].size() == 1 &&
+            dead_tensor(want[0], wanted[*a_idx][0]) && MulAddPairs(want[0], wanted[*a_idx][0])) {
+          if (const auto ln_idx = next_real(*a_idx);
+              ln_idx &&
+              registry_.at(plan_.steps[*ln_idx].implementation).name ==
+                  kLayerNormModulateSplitName &&
+              wanted[*ln_idx].size() == 1) {
+            std::optional<std::size_t> hoist_rep;
+            std::optional<std::size_t> sh_idx = next_real(*ln_idx);
+            if (sh_idx &&
+                can_hoist_repeat(*sh_idx, {want[0], wanted[*a_idx][0], wanted[*ln_idx][0]})) {
+              hoist_rep = sh_idx;
+              sh_idx = next_real(*hoist_rep);
+            }
+            if (sh_idx &&
+                (registry_.at(plan_.steps[*sh_idx].implementation).name == kAddName ||
+                 registry_.at(plan_.steps[*sh_idx].implementation).name == kAddVec4Name) &&
+                wanted[*sh_idx].size() == 1 &&
+                dead_tensor(wanted[*ln_idx][0], wanted[*sh_idx][0])) {
+              auto emit_hoist = [&]() -> std::expected<void, KernelFailure> {
+                if (!hoist_rep) return {};
+                const std::array rep_orig{*hoist_rep};
+                return emit(registry_.at(plan_.steps[*hoist_rep].implementation).name,
+                            wanted[*hoist_rep], rep_orig);
+              };
+              if (const auto bf_idx = next_real(*sh_idx);
+                  bf_idx && registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+                  wanted[*bf_idx].size() == 1 &&
+                  dead_tensor(wanted[*sh_idx][0], wanted[*bf_idx][0]) &&
+                  MulAddLnModShiftPairs(want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
+                                        wanted[*sh_idx][0], wanted[*bf_idx][0])) {
+                if (auto e = emit_hoist(); !e) return e;
+                const std::array origins{i, *a_idx, *ln_idx, *sh_idx, *bf_idx};
+                if (auto e = emit(kMulAddLnModShiftName,
+                                  {want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
+                                   wanted[*sh_idx][0], wanted[*bf_idx][0]},
+                                  origins);
+                    !e)
+                  return e;
+                continue;
+              }
+              if (MulAddLnModShiftPairs(want[0], wanted[*a_idx][0], wanted[*ln_idx][0],
+                                        wanted[*sh_idx][0], nullptr)) {
+                if (auto e = emit_hoist(); !e) return e;
+                const std::array origins{i, *a_idx, *ln_idx, *sh_idx};
+                if (auto e =
+                        emit(kMulAddLnModShiftName,
+                             {want[0], wanted[*a_idx][0], wanted[*ln_idx][0], wanted[*sh_idx][0]},
+                             origins);
+                    !e)
+                  return e;
+                continue;
+              }
+            }
+          }
+          const std::array origins{i, *a_idx};
+          if (auto e = emit(kMulAddName, {want[0], wanted[*a_idx][0]}, origins); !e) return e;
+          continue;
+        }
+      }
+    }
+    // 5d2. LayerNormModulateSplit -> Add(shift) [-> llmp.bf16] -> llmp.ln_mod_shift.
+    if (impl.name == kLayerNormModulateSplitName && want.size() == 1) {
+      std::optional<std::size_t> hoist_rep;
+      std::optional<std::size_t> sh_idx = next_real(i);
+      if (sh_idx && can_hoist_repeat(*sh_idx, {want[0]})) {
+        hoist_rep = sh_idx;
+        sh_idx = next_real(*hoist_rep);
+      }
+      if (sh_idx &&
+          (registry_.at(plan_.steps[*sh_idx].implementation).name == kAddName ||
+           registry_.at(plan_.steps[*sh_idx].implementation).name == kAddVec4Name) &&
+          wanted[*sh_idx].size() == 1 && dead_tensor(want[0], wanted[*sh_idx][0])) {
+        auto emit_hoist = [&]() -> std::expected<void, KernelFailure> {
+          if (!hoist_rep) return {};
+          const std::array rep_orig{*hoist_rep};
+          return emit(registry_.at(plan_.steps[*hoist_rep].implementation).name, wanted[*hoist_rep],
+                      rep_orig);
+        };
+        if (const auto bf_idx = next_real(*sh_idx);
+            bf_idx && registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+            wanted[*bf_idx].size() == 1 && dead_tensor(wanted[*sh_idx][0], wanted[*bf_idx][0]) &&
+            LnModShiftPairs(want[0], wanted[*sh_idx][0], wanted[*bf_idx][0])) {
+          if (auto e = emit_hoist(); !e) return e;
+          const std::array origins{i, *sh_idx, *bf_idx};
           if (auto e =
-                  emit(kRope2dName, {want[0], wanted[*r2_idx][0], wanted[*matched_c][0]}, origins);
+                  emit(kLnModShiftName, {want[0], wanted[*sh_idx][0], wanted[*bf_idx][0]}, origins);
               !e)
             return e;
           continue;
         }
-        const std::array origins{i, *r2_idx};
-        if (auto e = emit(kRope2dName, {want[0], wanted[*r2_idx][0]}, origins); !e) return e;
-        continue;
+        if (LnModShiftPairs(want[0], wanted[*sh_idx][0], nullptr)) {
+          if (auto e = emit_hoist(); !e) return e;
+          const std::array origins{i, *sh_idx};
+          if (auto e = emit(kLnModShiftName, {want[0], wanted[*sh_idx][0]}, origins); !e) return e;
+          continue;
+        }
+      }
+    }
+    // 5e. Contiguous equal-shape F32 ggml.add -> llmp.bf16 -> llmp.add_bf16.
+    if ((impl.name == kAddName || impl.name == kAddVec4Name) && want.size() == 1) {
+      if (const auto b_idx = next_real(i); b_idx) {
+        const auto& b_name = registry_.at(plan_.steps[*b_idx].implementation).name;
+        if (b_name == kBf16Name && wanted[*b_idx].size() == 1 &&
+            dead_tensor(want[0], wanted[*b_idx][0]) && AddBf16Pairs(want[0], wanted[*b_idx][0])) {
+          const std::array origins{i, *b_idx};
+          if (auto e = emit(kAddBf16Name, {want[0], wanted[*b_idx][0]}, origins); !e) return e;
+          continue;
+        }
       }
     }
     if (impl.name == kRmsNormMulFused && want.size() == 2 && i + 2 < plan_.steps.size() &&
@@ -5591,6 +5759,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           if (auto e = emit(kConcatRowsName, std::move(chain), origins); !e) return e;
           continue;
         }
+      }
+      if (ConcatVec4Eligible(want[0])) {
+        if (auto e = emit(kConcatVec4Name, std::move(want), one); !e) return e;
+        continue;
       }
     }
     if (impl.name == kAddName && want.size() == 1) {
@@ -6275,6 +6447,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kMatMulIdAdd:
     case FusedKind::kInverseRopeGroupedMatMul:
     case FusedKind::kSpatialChannelNorm:
+    case FusedKind::kGroupNorm:
     case FusedKind::kRmsNormMulRopeSections:
     case FusedKind::kAttentionMaskPack:
     case FusedKind::kRopeTable:
@@ -7846,6 +8019,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kGroupNorm: {
+      const auto p = n.Params<ir::GroupNormParams>();
+      ggml_tensor* t = GroupNorm(c_, src(0), src(1), src(2), p.groups, p.eps, p.silu);
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kLayerNormModulateSplit: {
       const auto p = n.Params<ir::SplitModulateParams>();
       const auto type = TypeOf(p_.tensor(n.out[0]).format.encoding);
@@ -8617,6 +8797,30 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kClampBf16Name) {
       if (step.nodes.size() != 2) return Refused("a clamp-bf16 step without its two nodes");
       if (!measuring) valid = CheckClampBf16(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kAddBf16Name) {
+      if (step.nodes.size() != 2) return Refused("an add-bf16 step without its two nodes");
+      if (!measuring) valid = CheckAddBf16(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kMulAddName) {
+      if (step.nodes.size() != 2) return Refused("a mul-add step without its two nodes");
+      if (!measuring) valid = CheckMulAdd(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kConcatSwiGluBf16Name) {
+      if (step.nodes.size() != 3) return Refused("a concat-swiglu-bf16 step without its 3 nodes");
+      if (!measuring) valid = CheckConcatSwiGluBf16(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kConcatVec4Name) {
+      if (step.nodes.size() != 1) return Refused("a concat-vec4 step without its node");
+      if (!measuring) valid = CheckConcatVec4(step.nodes[0]);
+    } else if (step.implementation == kLnModShiftName) {
+      if (step.nodes.size() != 2 && step.nodes.size() != 3)
+        return Refused("a ln-mod-shift step without its 2 or 3 nodes");
+      if (!measuring)
+        valid = CheckLnModShift(step.nodes[0], step.nodes[1],
+                                step.nodes.size() == 3 ? step.nodes[2] : nullptr);
+    } else if (step.implementation == kMulAddLnModShiftName) {
+      if (step.nodes.size() != 4 && step.nodes.size() != 5)
+        return Refused("a mul-add-ln-mod-shift step without its 4 or 5 nodes");
+      if (!measuring)
+        valid = CheckMulAddLnModShift(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3],
+                                      step.nodes.size() == 5 ? step.nodes[4] : nullptr);
     } else if (step.implementation == kClampRmsNormName) {
       if (step.nodes.size() != 2 && step.nodes.size() != 3)
         return Refused("a clamp-rms-norm step without its two or three nodes");
@@ -8635,11 +8839,16 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
         }
       }
     } else if (step.implementation == kRope2dName) {
-      if (step.nodes.size() != 2 && step.nodes.size() != 3)
-        return Refused("a rope-2d step without its two or three nodes");
-      if (!measuring)
-        valid = CheckRope2d(step.nodes[0], step.nodes[1],
-                            step.nodes.size() == 3 ? step.nodes[2] : nullptr);
+      if (step.nodes.size() < 2 || step.nodes.size() > 5)
+        return Refused("a multi-axis rope step without its 2 to 5 nodes");
+      if (!measuring) {
+        const bool has_tail =
+            step.nodes.back()->op == GGML_OP_CONT || step.nodes.back()->op == GGML_OP_CPY;
+        const std::size_t n_ropes = step.nodes.size() - (has_tail ? 1U : 0U);
+        std::vector<const ggml_tensor*> ropes(n_ropes);
+        for (std::size_t r = 0; r < n_ropes; ++r) ropes[r] = step.nodes[r];
+        valid = CheckRopeNd(ropes, has_tail ? step.nodes.back() : nullptr);
+      }
     } else if (step.implementation == kAddRmsNormMulName) {
       if (step.nodes.size() != 3) return Refused("an add/norm fusion without its three nodes");
       if (!measuring) valid = CheckAddRmsNormMul(step.nodes[0], step.nodes[1], step.nodes[2]);
@@ -8866,6 +9075,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kRelativeWindowAttention) ||
           n.key == ir::Fused(FusedKind::kRmsNormMul) ||
           n.key == ir::Fused(FusedKind::kSpatialChannelNorm) ||
+          n.key == ir::Fused(FusedKind::kGroupNorm) ||
           n.key == ir::Fused(FusedKind::kRmsNormMulRopeSections) ||
           n.key == ir::Fused(FusedKind::kAttentionMaskPack) ||
           n.key == ir::Fused(FusedKind::kRopeTable) ||

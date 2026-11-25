@@ -802,6 +802,13 @@ struct SpatialNormParams {
   std::array<std::uint8_t, 3> reserved{};
 };
 
+struct GroupNormParams {
+  std::uint32_t groups = 0;
+  float eps = 0.0f;
+  bool silu = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
 struct RopeSectionsParams {
   float eps = 0.0f;
   float base = 10000.0f;
@@ -1062,10 +1069,10 @@ static_assert(
     kIsParams<GdnOwnersStepParams> && kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> &&
     kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
     kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> && kIsParams<SpatialNormParams> &&
-    kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> && kIsParams<QkAttentionParams> &&
-    kIsParams<SplitModulateParams> && kIsParams<InputParams> && kIsParams<Conv1dParams> &&
-    kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
-    kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
+    kIsParams<GroupNormParams> && kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> &&
+    kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> && kIsParams<InputParams> &&
+    kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> &&
+    kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
     kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
     kIsParams<ShortConvParams> && kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> &&
     kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
@@ -1079,8 +1086,9 @@ static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);
 static_assert(sizeof(SinkhornPreParams) == 16 && sizeof(SpatialNormParams) == 12 &&
-              sizeof(RopeSectionsParams) == 24 && sizeof(MaskPackParams) == 8 &&
-              sizeof(QkAttentionParams) == 8 && sizeof(SplitModulateParams) == 8);
+              sizeof(GroupNormParams) == 12 && sizeof(RopeSectionsParams) == 24 &&
+              sizeof(MaskPackParams) == 8 && sizeof(QkAttentionParams) == 8 &&
+              sizeof(SplitModulateParams) == 8);
 
 // No implicit padding: each struct's size is the sum of its fields'.
 static_assert(sizeof(RopeParams) == 4 + 4 + (4 * 4) + (6 * 4) + 16);

@@ -222,6 +222,141 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+__global__ void __launch_bounds__(256) LayerNormModulateShiftRows4096Kernel(
+    const float* __restrict__ x_in, const float* __restrict__ side_vec0,
+    const float* __restrict__ side_vec1, int side_split_row, const float* __restrict__ shift_in,
+    std::size_t shift_row_stride, float* __restrict__ dst_rows, nv_bfloat16* __restrict__ dst_bf16,
+    int rows, float eps, int period) {
+  __shared__ float shared[9];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const std::size_t row_off = static_cast<std::size_t>(row) * kModulateRowWidth;
+  const float* s_vec = (row % period < side_split_row) ? side_vec0 : side_vec1;
+  const float* shift_row = shift_in + static_cast<std::size_t>(row) * shift_row_stride;
+
+  float reg_x[4][4];
+  float sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = tid * 4 + k * 1024;
+    const float4 v4 = *reinterpret_cast<const float4*>(x_in + row_off + c);
+    reg_x[k][0] = v4.x;
+    reg_x[k][1] = v4.y;
+    reg_x[k][2] = v4.z;
+    reg_x[k][3] = v4.w;
+    sum += (v4.x + v4.y) + (v4.z + v4.w);
+  }
+  const float mean =
+      ReduceBlockSum256(sum, shared) * (1.0f / static_cast<float>(kModulateRowWidth));
+
+  float var = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float d = reg_x[k][j] - mean;
+      var += d * d;
+    }
+  }
+  const float inv_std =
+      rsqrtf(ReduceBlockSum256(var, shared) * (1.0f / static_cast<float>(kModulateRowWidth)) + eps);
+
+  float* dst = dst_rows != nullptr ? (dst_rows + row_off) : nullptr;
+  nv_bfloat16* dst_b = dst_bf16 != nullptr ? (dst_bf16 + row_off) : nullptr;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = tid * 4 + k * 1024;
+    const float4 s4 = *reinterpret_cast<const float4*>(s_vec + c);
+    const float4 sh4 = *reinterpret_cast<const float4*>(shift_row + c);
+    const float o0 = (reg_x[k][0] - mean) * inv_std * (s4.x + 1.0f) + sh4.x;
+    const float o1 = (reg_x[k][1] - mean) * inv_std * (s4.y + 1.0f) + sh4.y;
+    const float o2 = (reg_x[k][2] - mean) * inv_std * (s4.z + 1.0f) + sh4.z;
+    const float o3 = (reg_x[k][3] - mean) * inv_std * (s4.w + 1.0f) + sh4.w;
+    if (dst != nullptr) {
+      *reinterpret_cast<float4*>(dst + c) = make_float4(o0, o1, o2, o3);
+    }
+    if (dst_b != nullptr) {
+      const nv_bfloat162 b01 = __floats2bfloat162_rn(o0, o1);
+      const nv_bfloat162 b23 = __floats2bfloat162_rn(o2, o3);
+      uint2 packed;
+      packed.x = *reinterpret_cast<const unsigned int*>(&b01);
+      packed.y = *reinterpret_cast<const unsigned int*>(&b23);
+      *reinterpret_cast<uint2*>(dst_b + c) = packed;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) MulAddLayerNormModulateShiftRows4096Kernel(
+    const float* mul_a, const float* mul_b, const float* carry, float* res_out,
+    const float* __restrict__ side_vec0, const float* __restrict__ side_vec1, int side_split_row,
+    const float* __restrict__ shift_in, std::size_t shift_row_stride, float* __restrict__ dst_rows,
+    nv_bfloat16* __restrict__ dst_bf16, int rows, float eps, int period) {
+  __shared__ float shared[9];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const std::size_t row_off = static_cast<std::size_t>(row) * kModulateRowWidth;
+  const float* s_vec = (row % period < side_split_row) ? side_vec0 : side_vec1;
+  const float* shift_row = shift_in + static_cast<std::size_t>(row) * shift_row_stride;
+
+  float reg_x[4][4];
+  float sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = tid * 4 + k * 1024;
+    const float4 va = *reinterpret_cast<const float4*>(mul_a + row_off + c);
+    const float4 vb = *reinterpret_cast<const float4*>(mul_b + row_off + c);
+    const float4 vc = *reinterpret_cast<const float4*>(carry + row_off + c);
+    const float4 vx = make_float4(fmaf(va.x, vb.x, vc.x), fmaf(va.y, vb.y, vc.y),
+                                  fmaf(va.z, vb.z, vc.z), fmaf(va.w, vb.w, vc.w));
+    *reinterpret_cast<float4*>(res_out + row_off + c) = vx;
+    reg_x[k][0] = vx.x;
+    reg_x[k][1] = vx.y;
+    reg_x[k][2] = vx.z;
+    reg_x[k][3] = vx.w;
+    sum += (vx.x + vx.y) + (vx.z + vx.w);
+  }
+  const float mean =
+      ReduceBlockSum256(sum, shared) * (1.0f / static_cast<float>(kModulateRowWidth));
+
+  float var = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float d = reg_x[k][j] - mean;
+      var += d * d;
+    }
+  }
+  const float inv_std =
+      rsqrtf(ReduceBlockSum256(var, shared) * (1.0f / static_cast<float>(kModulateRowWidth)) + eps);
+
+  float* dst = dst_rows != nullptr ? (dst_rows + row_off) : nullptr;
+  nv_bfloat16* dst_b = dst_bf16 != nullptr ? (dst_bf16 + row_off) : nullptr;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = tid * 4 + k * 1024;
+    const float4 s4 = *reinterpret_cast<const float4*>(s_vec + c);
+    const float4 sh4 = *reinterpret_cast<const float4*>(shift_row + c);
+    const float o0 = (reg_x[k][0] - mean) * inv_std * (s4.x + 1.0f) + sh4.x;
+    const float o1 = (reg_x[k][1] - mean) * inv_std * (s4.y + 1.0f) + sh4.y;
+    const float o2 = (reg_x[k][2] - mean) * inv_std * (s4.z + 1.0f) + sh4.z;
+    const float o3 = (reg_x[k][3] - mean) * inv_std * (s4.w + 1.0f) + sh4.w;
+    if (dst != nullptr) {
+      *reinterpret_cast<float4*>(dst + c) = make_float4(o0, o1, o2, o3);
+    }
+    if (dst_b != nullptr) {
+      const nv_bfloat162 b01 = __floats2bfloat162_rn(o0, o1);
+      const nv_bfloat162 b23 = __floats2bfloat162_rn(o2, o3);
+      uint2 packed;
+      packed.x = *reinterpret_cast<const unsigned int*>(&b01);
+      packed.y = *reinterpret_cast<const unsigned int*>(&b23);
+      *reinterpret_cast<uint2*>(dst_b + c) = packed;
+    }
+  }
+}
+
 __global__ void LayerNormModulateRowsKernel(const float* __restrict__ x_in,
                                             const float* __restrict__ side_whc,
                                             const float* __restrict__ side_vec0,
@@ -1033,13 +1168,24 @@ __global__ void DupUpAddF32Kernel(const float* __restrict__ x, const float* __re
   dst[idx] = x[idx] + sc[sc_idx];
 }
 
-__global__ void AddBiasWhcF32Kernel(float* __restrict__ dst_whc, const float* __restrict__ bias,
-                                    std::int64_t pixels, int channels) {
+__global__ void AddBiasWhcF32Kernel(float* __restrict__ dst_whc, const void* __restrict__ bias,
+                                    bool bias_bf16, std::int64_t pixels, int channels) {
   const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::int64_t total = pixels * channels;
   if (idx >= total) return;
   const int c = static_cast<int>(idx / pixels);
-  dst_whc[idx] += __ldg(&bias[c]);
+  const float b = bias_bf16 ? __bfloat162float(static_cast<const nv_bfloat16*>(bias)[c])
+                            : __ldg(&static_cast<const float*>(bias)[c]);
+  dst_whc[idx] += b;
+}
+
+__global__ void WidenBf16ToF32Kernel(const nv_bfloat16* __restrict__ src, float* __restrict__ dst,
+                                     std::int64_t n) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n;
+       idx += stride) {
+    dst[idx] = __bfloat162float(src[idx]);
+  }
 }
 
 bool Aligned16(std::initializer_list<const void*> pointers) {
@@ -1208,6 +1354,153 @@ __global__ void ClampF32Vec4Kernel(const float4* src, float4* dst, float lo, flo
     const float4 v = src[i];
     dst[i] = float4{fminf(fmaxf(v.x, lo), hi), fminf(fmaxf(v.y, lo), hi), fminf(fmaxf(v.z, lo), hi),
                     fminf(fmaxf(v.w, lo), hi)};
+  }
+}
+
+constexpr int kGroupNormMaxPartials = 64;
+
+__device__ __forceinline__ double WarpReduceSumF64(double val) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_down_sync(0xffffffffu, val, offset);
+  }
+  return val;
+}
+
+__global__ void GroupNormStatsKernel(const float* __restrict__ x, double* __restrict__ partials,
+                                     std::int64_t group_elems, int k_blocks, bool vec4) {
+  const std::int64_t gi = static_cast<std::int64_t>(blockIdx.y);
+  const int blk = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const float* grp_x = x + gi * group_elems;
+  float sum = 0.0f;
+  float sq = 0.0f;
+  const std::int64_t stride = static_cast<std::int64_t>(k_blocks) * 256;
+  if (vec4) {
+    const std::int64_t n4 = group_elems >> 2;
+    const auto* grp_x4 = reinterpret_cast<const float4*>(grp_x);
+    for (std::int64_t i = static_cast<std::int64_t>(blk) * 256 + tid; i < n4; i += stride) {
+      const float4 v = grp_x4[i];
+      sum += (v.x + v.y) + (v.z + v.w);
+      sq += fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+    }
+  } else {
+    for (std::int64_t i = static_cast<std::int64_t>(blk) * 256 + tid; i < group_elems;
+         i += stride) {
+      const float v = grp_x[i];
+      sum += v;
+      sq = fmaf(v, v, sq);
+    }
+  }
+  double d_sum = WarpReduceSumF64(static_cast<double>(sum));
+  double d_sq = WarpReduceSumF64(static_cast<double>(sq));
+  __shared__ double s_sum[8];
+  __shared__ double s_sq[8];
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (lane == 0) {
+    s_sum[warp] = d_sum;
+    s_sq[warp] = d_sq;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    double ws = (lane < 8) ? s_sum[lane] : 0.0;
+    double wq = (lane < 8) ? s_sq[lane] : 0.0;
+    ws = WarpReduceSumF64(ws);
+    wq = WarpReduceSumF64(wq);
+    if (lane == 0) {
+      const std::int64_t out_idx = (gi * k_blocks + blk) * 2;
+      partials[out_idx] = ws;
+      partials[out_idx + 1] = wq;
+    }
+  }
+}
+
+template <bool kSilu>
+__global__ void GroupNormApplyKernel(const float* __restrict__ x, const float* __restrict__ weight,
+                                     const float* __restrict__ bias,
+                                     const double* __restrict__ partials, float* __restrict__ y,
+                                     std::int64_t plane, int cpg, int groups, int k_blocks,
+                                     int k_apply, float eps, bool vec4) {
+  const std::int64_t gi = static_cast<std::int64_t>(blockIdx.y);
+  const int blk = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int g = static_cast<int>(gi % groups);
+
+  double d_sum = 0.0;
+  double d_sq = 0.0;
+  if (tid < k_blocks) {
+    const std::int64_t p_idx = (gi * k_blocks + tid) * 2;
+    d_sum = partials[p_idx];
+    d_sq = partials[p_idx + 1];
+  }
+  d_sum = WarpReduceSumF64(d_sum);
+  d_sq = WarpReduceSumF64(d_sq);
+  __shared__ double s_sum[8];
+  __shared__ double s_sq[8];
+  __shared__ float s_mean;
+  __shared__ float s_inv_std;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (lane == 0) {
+    s_sum[warp] = d_sum;
+    s_sq[warp] = d_sq;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double total_sum = 0.0;
+    double total_sq = 0.0;
+    const int active_warps = (k_blocks + 31) >> 5;
+    for (int w = 0; w < active_warps; ++w) {
+      total_sum += s_sum[w];
+      total_sq += s_sq[w];
+    }
+    const double n = static_cast<double>(plane * static_cast<std::int64_t>(cpg));
+    const double mean = total_sum / n;
+    const double var = fmax((total_sq / n) - (mean * mean), 0.0);
+    s_mean = static_cast<float>(mean);
+    s_inv_std = static_cast<float>(1.0 / sqrt(var + static_cast<double>(eps)));
+  }
+  __syncthreads();
+
+  const float mean = s_mean;
+  const float inv_std = s_inv_std;
+  const std::int64_t stride = static_cast<std::int64_t>(k_apply) * 256;
+  const std::int64_t start = static_cast<std::int64_t>(blk) * 256 + tid;
+  for (int ci = 0; ci < cpg; ++ci) {
+    const int c = g * cpg + ci;
+    const float scale = inv_std * weight[c];
+    const float shift = bias[c] - mean * scale;
+    const std::int64_t ch_off = (gi * cpg + ci) * plane;
+    if (vec4) {
+      const std::int64_t n4 = plane >> 2;
+      const auto* x4 = reinterpret_cast<const float4*>(x + ch_off);
+      auto* y4 = reinterpret_cast<float4*>(y + ch_off);
+      for (std::int64_t i = start; i < n4; i += stride) {
+        const float4 v = x4[i];
+        float a = fmaf(v.x, scale, shift);
+        float b = fmaf(v.y, scale, shift);
+        float c_v = fmaf(v.z, scale, shift);
+        float d = fmaf(v.w, scale, shift);
+        if constexpr (kSilu) {
+          a /= (1.0f + expf(-a));
+          b /= (1.0f + expf(-b));
+          c_v /= (1.0f + expf(-c_v));
+          d /= (1.0f + expf(-d));
+        }
+        y4[i] = float4{a, b, c_v, d};
+      }
+    } else {
+      const float* xc = x + ch_off;
+      float* yc = y + ch_off;
+      for (std::int64_t i = start; i < plane; i += stride) {
+        float v = fmaf(xc[i], scale, shift);
+        if constexpr (kSilu) {
+          v /= (1.0f + expf(-v));
+        }
+        yc[i] = v;
+      }
+    }
   }
 }
 
@@ -1546,6 +1839,70 @@ std::expected<void, KernelFailure> RunSpatialChannelNorm(LaunchContext& launch, 
                                LlmpOpFloat(node, 1), LlmpOpInt(node, 2) != 0);
 }
 
+std::expected<std::uint64_t, KernelFailure> PlanGroupNorm(const LaunchContext&,
+                                                          const ggml_tensor* node) {
+  if (auto checked = CheckGroupNorm(node); !checked) return std::unexpected(checked.error());
+  const std::uint64_t groups = static_cast<std::uint64_t>(LlmpOpInt(node, 0));
+  const std::uint64_t gn = groups * static_cast<std::uint64_t>(node->ne[3]);
+  const std::uint64_t raw = gn * kGroupNormMaxPartials * 2ULL * sizeof(double);
+  return (raw + 255ULL) & ~std::uint64_t{255};
+}
+
+std::expected<void, KernelFailure> RunGroupNorm(LaunchContext& launch, ggml_tensor* node) {
+  auto scratch_exp = PlanGroupNorm(launch, node);
+  if (!scratch_exp) return std::unexpected(scratch_exp.error());
+  const std::uint64_t scratch = *scratch_exp;
+  const auto workspace = launch.workspace();
+  if (workspace.size.value() < scratch) {
+    return Rejected("group norm partials exceed lent workspace");
+  }
+  for (const ggml_tensor* t : {node, node->src[0], node->src[1], node->src[2]}) {
+    if (auto clear = CheckClearOf(t, workspace.base, workspace.size.value()); !clear) {
+      return clear;
+    }
+  }
+  const int groups = LlmpOpInt(node, 0);
+  const float eps = LlmpOpFloat(node, 1);
+  const bool silu = LlmpOpInt(node, 2) != 0;
+  const std::int64_t plane = node->ne[0] * node->ne[1];
+  const int cpg = static_cast<int>(node->ne[2] / groups);
+  const std::int64_t group_elems = plane * cpg;
+  const std::uint64_t gn =
+      static_cast<std::uint64_t>(groups) * static_cast<std::uint64_t>(node->ne[3]);
+  constexpr std::int64_t kStatsElemsPerBlock = 4096;
+  constexpr std::int64_t kApplyElemsPerBlock = 1024;
+  const int k_blocks = static_cast<int>(std::clamp<std::int64_t>(
+      (group_elems + kStatsElemsPerBlock - 1) / kStatsElemsPerBlock, 1, kGroupNormMaxPartials));
+  const int k_apply = static_cast<int>(std::clamp<std::int64_t>(
+      (plane + kApplyElemsPerBlock - 1) / kApplyElemsPerBlock, 1, kGroupNormMaxPartials));
+  const bool aligned = Aligned16({node->src[0]->data, node->data});
+  const bool vec4_stats = aligned && (group_elems & 3) == 0;
+  const bool vec4_apply = aligned && (plane & 3) == 0;
+  return launch.Run(base::Bytes(scratch), [=](ggml_backend_cuda_context& ctx) {
+    ggml_cuda_pool_alloc<std::byte> pool_scratch(ctx.pool(), static_cast<std::size_t>(scratch));
+    base::Check(reinterpret_cast<std::uintptr_t>(pool_scratch.get()) == workspace.base,
+                "group norm scratch must start at its checked pool base");
+    auto* partials = reinterpret_cast<double*>(pool_scratch.get());
+    const auto* x = static_cast<const float*>(node->src[0]->data);
+    const auto* w = static_cast<const float*>(node->src[1]->data);
+    const auto* b = static_cast<const float*>(node->src[2]->data);
+    auto* y = static_cast<float*>(node->data);
+    GroupNormStatsKernel<<<dim3(static_cast<unsigned>(k_blocks), static_cast<unsigned>(gn)), 256, 0,
+                           ctx.stream()>>>(x, partials, group_elems, k_blocks, vec4_stats);
+    CUDA_CHECK(cudaGetLastError());
+    if (silu) {
+      GroupNormApplyKernel<true><<<dim3(static_cast<unsigned>(k_apply), static_cast<unsigned>(gn)),
+                                   256, 0, ctx.stream()>>>(x, w, b, partials, y, plane, cpg, groups,
+                                                           k_blocks, k_apply, eps, vec4_apply);
+    } else {
+      GroupNormApplyKernel<false><<<dim3(static_cast<unsigned>(k_apply), static_cast<unsigned>(gn)),
+                                    256, 0, ctx.stream()>>>(
+          x, w, b, partials, y, plane, cpg, groups, k_blocks, k_apply, eps, vec4_apply);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
 std::expected<void, KernelFailure> RunLayerNormModulateSplit(LaunchContext& launch,
                                                              ggml_tensor* node) {
   if (auto checked = CheckLayerNormModulateSplit(node); !checked) return checked;
@@ -1574,6 +1931,75 @@ std::expected<void, KernelFailure> RunLayerNormModulateSplit(LaunchContext& laun
           static_cast<const float*>(x->data), nullptr, a, b, split, dst_f32, dst_bf16, cols, rows,
           eps, period);
     }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunLnModShift(LaunchContext& launch, ggml_tensor* ln,
+                                                 ggml_tensor* shift_add, ggml_tensor* bf16) {
+  if (auto checked = CheckLnModShift(ln, shift_add, bf16); !checked) return checked;
+  return launch.Run(base::Bytes(0), [ln, shift_add, bf16](ggml_backend_cuda_context& context) {
+    auto unwrap = [](const ggml_tensor* t) {
+      while (t != nullptr && t->op == GGML_OP_RESHAPE && t->view_offs == 0 &&
+             t->view_src != nullptr)
+        t = t->view_src;
+      return t;
+    };
+    const ggml_tensor* x = ln->src[0];
+    const auto* a = static_cast<const float*>(ln->src[1]->data);
+    const auto* b = static_cast<const float*>(ln->src[2]->data);
+    const ggml_tensor* shift =
+        (unwrap(shift_add->src[0]) == ln) ? shift_add->src[1] : shift_add->src[0];
+    const std::size_t shift_row_stride = ggml_nelements(shift) == ggml_nelements(x)
+                                             ? static_cast<std::size_t>(kModulateRowWidth)
+                                             : 0U;
+    const int period = static_cast<int>(x->ne[1]);
+    const int rows = static_cast<int>(x->ne[1] * x->ne[2]);
+    const int split = LlmpOpInt(ln, 1);
+    const float eps = LlmpOpFloat(ln, 0);
+    float* dst_f32 = bf16 == nullptr ? static_cast<float*>(shift_add->data) : nullptr;
+    auto* dst_bf16 = bf16 != nullptr ? static_cast<nv_bfloat16*>(bf16->data) : nullptr;
+    LayerNormModulateShiftRows4096Kernel<<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
+        static_cast<const float*>(x->data), a, b, split, static_cast<const float*>(shift->data),
+        shift_row_stride, dst_f32, dst_bf16, rows, eps, period);
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunMulAddLnModShift(LaunchContext& launch, ggml_tensor* mul,
+                                                       ggml_tensor* res_add, ggml_tensor* ln,
+                                                       ggml_tensor* shift_add, ggml_tensor* bf16) {
+  if (auto checked = CheckMulAddLnModShift(mul, res_add, ln, shift_add, bf16); !checked)
+    return checked;
+  return launch.Run(base::Bytes(0), [mul, res_add, ln, shift_add,
+                                     bf16](ggml_backend_cuda_context& context) {
+    auto unwrap = [](const ggml_tensor* t) {
+      while (t != nullptr && t->op == GGML_OP_RESHAPE && t->view_offs == 0 &&
+             t->view_src != nullptr)
+        t = t->view_src;
+      return t;
+    };
+    const ggml_tensor* carry = res_add->src[0] == mul ? res_add->src[1] : res_add->src[0];
+    const ggml_tensor* x = ln->src[0];
+    const auto* ma = static_cast<const float*>(ln->src[1]->data);
+    const auto* mb = static_cast<const float*>(ln->src[2]->data);
+    const ggml_tensor* shift =
+        (unwrap(shift_add->src[0]) == ln) ? shift_add->src[1] : shift_add->src[0];
+    const std::size_t shift_row_stride = ggml_nelements(shift) == ggml_nelements(x)
+                                             ? static_cast<std::size_t>(kModulateRowWidth)
+                                             : 0U;
+    const int period = static_cast<int>(x->ne[1]);
+    const int rows = static_cast<int>(x->ne[1] * x->ne[2]);
+    const int split = LlmpOpInt(ln, 1);
+    const float eps = LlmpOpFloat(ln, 0);
+    float* dst_f32 = bf16 == nullptr ? static_cast<float*>(shift_add->data) : nullptr;
+    auto* dst_bf16 = bf16 != nullptr ? static_cast<nv_bfloat16*>(bf16->data) : nullptr;
+    MulAddLayerNormModulateShiftRows4096Kernel<<<static_cast<unsigned>(rows), 256, 0,
+                                                 context.stream()>>>(
+        static_cast<const float*>(mul->src[0]->data), static_cast<const float*>(mul->src[1]->data),
+        static_cast<const float*>(carry->data), static_cast<float*>(res_add->data), ma, mb, split,
+        static_cast<const float*>(shift->data), shift_row_stride, dst_f32, dst_bf16, rows, eps,
+        period);
     CUDA_CHECK(cudaGetLastError());
   });
 }
@@ -1685,30 +2111,69 @@ std::expected<void, KernelFailure> RunDupUpAdd(LaunchContext& launch, ggml_tenso
   return DupUpAddF32(launch, x, sc, node, ft, repeats);
 }
 
+std::expected<std::uint64_t, KernelFailure> PlanConv1x1(const LaunchContext&,
+                                                        const ggml_tensor* node) {
+  if (auto checked = CheckConv1x1(node); !checked) return std::unexpected(checked.error());
+  if (node->src[0]->type != GGML_TYPE_BF16) return std::uint64_t{0};
+  const std::uint64_t raw = static_cast<std::uint64_t>(node->src[0]->ne[2]) *
+                            static_cast<std::uint64_t>(node->src[0]->ne[3]) * sizeof(float);
+  return (raw + 255ULL) & ~std::uint64_t{255};
+}
+
 std::expected<void, KernelFailure> RunConv1x1(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckConv1x1(node); !checked) return checked;
+  auto scratch_exp = PlanConv1x1(launch, node);
+  if (!scratch_exp) return std::unexpected(scratch_exp.error());
+  const std::uint64_t scratch = *scratch_exp;
   if (launch.cublas() == nullptr) return Rejected("the launch context lends no cuBLAS handle");
   // cuBLAS writes its workspace while it reads the operands.
   const auto lt = launch.cublas()->workspace();
-  for (const ggml_tensor* t : {node, node->src[0], node->src[1], node->src[2]})
+  const auto workspace = launch.workspace();
+  if (scratch > 0 && workspace.size.value() < scratch)
+    return Rejected("conv1x1 BF16 weight widen exceeds lent workspace");
+  for (const ggml_tensor* t : {node, node->src[0], node->src[1], node->src[2]}) {
     if (auto clear = CheckClearOf(t, lt.base, lt.size.value()); !clear) return clear;
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    if (scratch > 0) {
+      if (auto clear = CheckClearOf(t, workspace.base, workspace.size.value()); !clear)
+        return clear;
+    }
+  }
+  if (scratch > 0 && lt.size.value() != 0 && workspace.base < lt.base + lt.size.value() &&
+      lt.base < workspace.base + workspace.size.value()) {
+    return Rejected("conv1x1 scratch overlaps cuBLAS workspace");
+  }
+  return launch.Run(base::Bytes(scratch), [node, scratch,
+                                           workspace](ggml_backend_cuda_context& context) {
     const ggml_tensor* w = node->src[0];
     const ggml_tensor* x = node->src[1];
     const int pixels = static_cast<int>(x->ne[0] * x->ne[1]);
     const int in_c = static_cast<int>(x->ne[2]);
     const int out_c = static_cast<int>(node->ne[2]);
+    const void* w_f32 = w->data;
+    ggml_cuda_pool_alloc<std::byte> pool_scratch;
+    if (scratch > 0) {
+      pool_scratch.alloc(context.pool(), static_cast<std::size_t>(scratch));
+      base::Check(reinterpret_cast<std::uintptr_t>(pool_scratch.get()) == workspace.base,
+                  "conv1x1 scratch must start at its checked pool base");
+      const std::int64_t nw = static_cast<std::int64_t>(in_c) * out_c;
+      const auto w_blocks = static_cast<unsigned>(std::min<std::int64_t>((nw + 255) / 256, 65535));
+      WidenBf16ToF32Kernel<<<w_blocks, 256, 0, context.stream()>>>(
+          static_cast<const nv_bfloat16*>(w->data), reinterpret_cast<float*>(pool_scratch.get()),
+          nw);
+      CUDA_CHECK(cudaGetLastError());
+      w_f32 = pool_scratch.get();
+    }
     const float alpha = 1.0f;
     const float beta = 0.0f;
+    const cublasComputeType_t compute =
+        w->type == GGML_TYPE_BF16 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
     // [P, Ci] (pixels contiguous) times [Ci, Co] into [P, Co], column-major.
     CUBLAS_CHECK(cublasGemmEx(context.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N, pixels, out_c,
-                              in_c, &alpha, x->data, CUDA_R_32F, pixels, w->data, CUDA_R_32F, in_c,
-                              &beta, node->data, CUDA_R_32F, pixels, CUBLAS_COMPUTE_32F,
-                              CUBLAS_GEMM_DEFAULT));
+                              in_c, &alpha, x->data, CUDA_R_32F, pixels, w_f32, CUDA_R_32F, in_c,
+                              &beta, node->data, CUDA_R_32F, pixels, compute, CUBLAS_GEMM_DEFAULT));
     const std::int64_t total = static_cast<std::int64_t>(pixels) * out_c;
     AddBiasWhcF32Kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, context.stream()>>>(
-        static_cast<float*>(node->data), static_cast<const float*>(node->src[2]->data), pixels,
-        out_c);
+        static_cast<float*>(node->data), node->src[2]->data, node->src[2]->type == GGML_TYPE_BF16,
+        pixels, out_c);
     CUDA_CHECK(cudaGetLastError());
   });
 }

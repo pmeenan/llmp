@@ -171,6 +171,7 @@ enum class LlmpOp : std::uint8_t {
   kSelect,
   kRoundedIndexScore,
   kSpatialChannelNorm,
+  kGroupNorm,
   kNormRopeSections,
   kSwiGluBf16,
   kGeGluBf16,
@@ -1355,6 +1356,13 @@ ggml_tensor* SpatialChannelNorm(ggml_context* context, ggml_tensor* x, ggml_tens
 std::expected<void, KernelFailure> CheckSpatialChannelNorm(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSpatialChannelNorm(LaunchContext& launch, ggml_tensor* node);
 
+ggml_tensor* GroupNorm(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
+                       ggml_tensor* bias, std::uint32_t groups, float eps, bool silu);
+std::expected<void, KernelFailure> CheckGroupNorm(const ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanGroupNorm(const LaunchContext& launch,
+                                                          const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGroupNorm(LaunchContext& launch, ggml_tensor* node);
+
 // A head's RMS norm times its weight, then 1 to 3 rotated sections (ir
 // FusedKind::kRmsNormMulRopeSections), as llmp.image.rms_norm_mul_rope_sections:
 // `x` F32 or BF16 [D, heads, rows, 1] (packed, D even and at most 512),
@@ -1504,6 +1512,8 @@ std::expected<void, KernelFailure> RunRelativeWindowAttn(LaunchContext& launch, 
 // the pixels, then the bias (the lent handle).
 ggml_tensor* Conv1x1(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x, ggml_tensor* bias);
 std::expected<void, KernelFailure> CheckConv1x1(const ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanConv1x1(const LaunchContext& launch,
+                                                        const ggml_tensor* node);
 std::expected<void, KernelFailure> RunConv1x1(LaunchContext& launch, ggml_tensor* node);
 // Generic no-workspace spatial convolution fallback. Reads supported F32/BF16
 // kernel and bias storage through their original strides, writes packed F32.
@@ -2094,6 +2104,12 @@ inline constexpr std::string_view kMulMatF16VecBiasName = "llmp.mul_mat_f16_vec_
 inline constexpr std::string_view kAddLayerNormAffineName = "llmp.add_layer_norm_affine";
 inline constexpr std::string_view kQkvCublasF16Name = "llmp.qkv_cublas_f16";
 inline constexpr std::string_view kClampBf16Name = "llmp.clamp_bf16";
+inline constexpr std::string_view kAddBf16Name = "llmp.add_bf16";
+inline constexpr std::string_view kMulAddName = "llmp.mul_add";
+inline constexpr std::string_view kConcatSwiGluBf16Name = "llmp.concat_swiglu_bf16";
+inline constexpr std::string_view kConcatVec4Name = "llmp.concat_vec4";
+inline constexpr std::string_view kLnModShiftName = "llmp.ln_mod_shift";
+inline constexpr std::string_view kMulAddLnModShiftName = "llmp.mul_add_ln_mod_shift";
 inline constexpr std::string_view kClampRmsNormName = "llmp.clamp_rms_norm";
 inline constexpr std::string_view kGluClampBf16Name = "llmp.glu_clamp_bf16";
 inline constexpr std::string_view kRope2dName = "llmp.rope_2d";
@@ -2195,6 +2211,43 @@ std::expected<void, KernelFailure> CheckClampBf16(const ggml_tensor* clamp,
                                                   const ggml_tensor* bf16);
 std::expected<void, KernelFailure> RunClampBf16(LaunchContext& launch, ggml_tensor* clamp,
                                                 ggml_tensor* bf16);
+bool AddBf16Pairs(const ggml_tensor* add, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckAddBf16(const ggml_tensor* add, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunAddBf16(LaunchContext& launch, ggml_tensor* add,
+                                              ggml_tensor* bf16);
+bool MulAddPairs(const ggml_tensor* mul, const ggml_tensor* add);
+std::expected<void, KernelFailure> CheckMulAdd(const ggml_tensor* mul, const ggml_tensor* add);
+std::expected<void, KernelFailure> RunMulAdd(LaunchContext& launch, ggml_tensor* mul,
+                                             ggml_tensor* add);
+bool ConcatSwiGluBf16Pairs(const ggml_tensor* glu, const ggml_tensor* cat, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckConcatSwiGluBf16(const ggml_tensor* glu,
+                                                         const ggml_tensor* cat,
+                                                         const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunConcatSwiGluBf16(LaunchContext& launch, ggml_tensor* glu,
+                                                       ggml_tensor* cat, ggml_tensor* bf16);
+bool ConcatVec4Eligible(const ggml_tensor* cat);
+std::expected<void, KernelFailure> CheckConcatVec4(const ggml_tensor* cat);
+std::expected<void, KernelFailure> RunConcatVec4(LaunchContext& launch, ggml_tensor* cat);
+bool LnModShiftPairs(const ggml_tensor* ln, const ggml_tensor* shift_add,
+                     const ggml_tensor* bf16 = nullptr);
+std::expected<void, KernelFailure> CheckLnModShift(const ggml_tensor* ln,
+                                                   const ggml_tensor* shift_add,
+                                                   const ggml_tensor* bf16 = nullptr);
+std::expected<void, KernelFailure> RunLnModShift(LaunchContext& launch, ggml_tensor* ln,
+                                                 ggml_tensor* shift_add,
+                                                 ggml_tensor* bf16 = nullptr);
+bool MulAddLnModShiftPairs(const ggml_tensor* mul, const ggml_tensor* res_add,
+                           const ggml_tensor* ln, const ggml_tensor* shift_add,
+                           const ggml_tensor* bf16 = nullptr);
+std::expected<void, KernelFailure> CheckMulAddLnModShift(const ggml_tensor* mul,
+                                                         const ggml_tensor* res_add,
+                                                         const ggml_tensor* ln,
+                                                         const ggml_tensor* shift_add,
+                                                         const ggml_tensor* bf16 = nullptr);
+std::expected<void, KernelFailure> RunMulAddLnModShift(LaunchContext& launch, ggml_tensor* mul,
+                                                       ggml_tensor* res_add, ggml_tensor* ln,
+                                                       ggml_tensor* shift_add,
+                                                       ggml_tensor* bf16 = nullptr);
 
 bool ClampRmsNormPairs(const ggml_tensor* clamp, const ggml_tensor* norm,
                        const ggml_tensor* mul = nullptr);
@@ -2216,6 +2269,12 @@ std::expected<void, KernelFailure> RunGluClampBf16(LaunchContext& launch, ggml_t
                                                    ggml_tensor* up_clamp, ggml_tensor* glu,
                                                    ggml_tensor* out_clamp, ggml_tensor* bf16);
 
+bool RopeNdPairs(std::span<const ggml_tensor* const> ropes, const ggml_tensor* cont = nullptr);
+std::expected<void, KernelFailure> CheckRopeNd(std::span<const ggml_tensor* const> ropes,
+                                               const ggml_tensor* cont = nullptr);
+std::expected<void, KernelFailure> RunRopeNd(LaunchContext& launch,
+                                             std::span<ggml_tensor* const> ropes,
+                                             ggml_tensor* cont = nullptr);
 bool Rope2dPairs(const ggml_tensor* r1, const ggml_tensor* r2, const ggml_tensor* cont = nullptr);
 std::expected<void, KernelFailure> CheckRope2d(const ggml_tensor* r1, const ggml_tensor* r2,
                                                const ggml_tensor* cont = nullptr);

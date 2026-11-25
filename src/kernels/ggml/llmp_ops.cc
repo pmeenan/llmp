@@ -118,6 +118,7 @@ constinit std::array kTagMmvqMoe = std::to_array("llmp.mmvq.moe");
 constinit std::array kTagQuantizeQ8 = std::to_array("llmp.q8_1");
 constinit std::array kTagVecQ = std::to_array("llmp.vecq");
 constinit std::array kTagSpatialChannelNorm = std::to_array("llmp.image.spatial_channel_norm");
+constinit std::array kTagGroupNorm = std::to_array("llmp.image.group_norm");
 constinit std::array kTagRelativeWindowAttn = std::to_array("llmp.relative_window_attn");
 constinit std::array kTagNormRopeSections = std::to_array("llmp.image.rms_norm_mul_rope_sections");
 constinit std::array kTagSwiGluBf16 = std::to_array("llmp.image.swiglu_bf16");
@@ -313,6 +314,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagRopeTable.data(), LlmpOp::kRopeTable},
       {kTagQkAttention.data(), LlmpOp::kQkAttention},
       {kTagSpatialChannelNorm.data(), LlmpOp::kSpatialChannelNorm},
+      {kTagGroupNorm.data(), LlmpOp::kGroupNorm},
       {kTagNormRopeSections.data(), LlmpOp::kNormRopeSections},
       {kTagSwiGluBf16.data(), LlmpOp::kSwiGluBf16},
       {kTagGeGluBf16.data(), LlmpOp::kGeGluBf16},
@@ -1481,6 +1483,19 @@ ggml_tensor* SpatialChannelNorm(ggml_context* context, ggml_tensor* x, ggml_tens
   return node;
 }
 
+ggml_tensor* GroupNorm(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
+                       ggml_tensor* bias, std::uint32_t groups, float eps, bool silu) {
+  ggml_tensor* node = Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]},
+                             {x, weight, bias}, kTagGroupNorm.data());
+  const auto g = static_cast<std::int32_t>(groups);
+  const std::int32_t flag = silu ? 1 : 0;
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &g, sizeof(g));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + sizeof(g), &eps, sizeof(eps));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + sizeof(g) + sizeof(eps),
+              &flag, sizeof(flag));
+  return node;
+}
+
 ggml_tensor* NormRopeSections(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
                               std::span<ggml_tensor* const> positions, float eps, float base,
                               bool neox, std::span<const std::uint32_t> dims, ggml_type type) {
@@ -2337,14 +2352,16 @@ std::expected<void, KernelFailure> CheckConv1x1(const ggml_tensor* node) {
   // cublasGemmEx's int m (pixels), n (Co) and k (Ci); the bias kernel's
   // int channel index over an int64 element grid.
   const std::int64_t pixels = x->ne[0] * x->ne[1];
-  if (!IsF32(w) || !IsF32(x) || !IsF32(bias) || !IsF32(node) || w->ne[0] != 1 || w->ne[1] != 1 ||
+  const bool w_ok = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_BF16;
+  const bool b_ok = bias->type == GGML_TYPE_F32 || bias->type == GGML_TYPE_BF16;
+  if (!w_ok || !IsF32(x) || !b_ok || !IsF32(node) || w->ne[0] != 1 || w->ne[1] != 1 ||
       w->ne[2] != x->ne[2] || x->ne[3] != 1 || ggml_nelements(bias) != w->ne[3] ||
       node->ne[0] != x->ne[0] || node->ne[1] != x->ne[1] || node->ne[2] != w->ne[3] ||
       node->ne[3] != 1 || pixels <= 0 || std::cmp_greater(pixels, kInt32Max) || x->ne[2] <= 0 ||
       std::cmp_greater(x->ne[2], kInt32Max) || w->ne[3] <= 0 ||
-      std::cmp_greater(w->ne[3], kInt32Max) || !Aligned(w, 4) || !Aligned(x, 4) ||
-      !Aligned(bias, 4) || !Aligned(node, 4))
-    return Rejected("F32 [W, H, Ci, 1], a [1, 1, Ci, Co] kernel and a [Co] bias");
+      std::cmp_greater(w->ne[3], kInt32Max) || !Aligned(w, ggml_type_size(w->type)) ||
+      !Aligned(x, 4) || !Aligned(bias, ggml_type_size(bias->type)) || !Aligned(node, 4))
+    return Rejected("F32 [W, H, Ci, 1], an F32/BF16 [1, 1, Ci, Co] kernel and [Co] bias");
   return CheckDense(node, {w, x, bias});
 }
 
@@ -2445,6 +2462,30 @@ std::expected<void, KernelFailure> CheckSpatialChannelNorm(const ggml_tensor* no
     return Rejected("F32 [W, H, C, 1], an F32 [C] gamma, an eps of 1e-18 to 1e18, a finite scale");
   }
   return CheckDense(node, {x, gamma});
+}
+
+std::expected<void, KernelFailure> CheckGroupNorm(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kGroupNorm, 3); !checked) {
+    return checked;
+  }
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* weight = node->src[1];
+  const ggml_tensor* bias = node->src[2];
+  const std::int32_t groups = LlmpOpInt(node, 0);
+  const float eps = LlmpOpFloat(node, 1);
+  const std::int32_t silu = LlmpOpInt(node, 2);
+  const std::int64_t plane = x->ne[0] * x->ne[1];
+  if (!IsF32(x) || !IsF32(node) || !ggml_are_same_shape(node, x) || !Vector(weight, x->ne[2]) ||
+      !Vector(bias, x->ne[2]) || groups <= 0 || x->ne[2] <= 0 ||
+      std::cmp_greater(x->ne[2], kInt32Max) || (x->ne[2] % groups) != 0 || x->ne[3] <= 0 ||
+      plane <= 0 || std::cmp_greater(static_cast<std::int64_t>(groups) * x->ne[3], 65535) ||
+      !std::isfinite(eps) || eps < 0.0f || (silu != 0 && silu != 1) || !Aligned(x, sizeof(float)) ||
+      !Aligned(weight, sizeof(float)) || !Aligned(bias, sizeof(float)) ||
+      !Aligned(node, sizeof(float))) {
+    return Rejected(
+        "F32 [W, H, C, N] with C divisible by positive groups, F32 [C] affine, finite eps >= 0");
+  }
+  return CheckDense(node, {x, weight, bias});
 }
 
 std::expected<void, KernelFailure> CheckHcMix(const ggml_tensor* node) {

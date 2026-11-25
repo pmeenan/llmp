@@ -407,19 +407,15 @@ std::expected<SpatialValue, std::string> GroupNormSpatialEmit(SpatialFragment& f
   if (!out || f.weights.size() != 2 || f.carry)
     return std::unexpected("group norm spatial operands differ");
   auto& b = f.builder;
-  const auto c = out->channels;
-  const auto g = static_cast<std::uint64_t>(f.instance.params.Int("groups"));
-  const auto cpg = c / g;
-  const auto group_elems = out->width * out->height * cpg;
   const auto x = b.Cont(f.input);
-  const auto grouped = b.Reshape(x, ir::ShapeOf({group_elems, g, out->images, 1}));
-  const auto normed = b.LayerNorm(grouped, F32(f.instance.params.Real("eps")));
-  auto y = b.Reshape(normed, ir::ShapeOf({out->width, out->height, c, out->images}));
-  const auto w = b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({1, 1, c, 1}));
-  const auto bias = b.Reshape(NormScale(b, f.weights[1]), ir::ShapeOf({1, 1, c, 1}));
-  y = b.Add(b.Mul(y, w), bias);
-  if (f.instance.params.Flag("silu")) y = b.Unary(y, ir::UnaryFn::kSilu);
-  return SpatialValue{y, *out};
+  const auto w = NormScale(b, f.weights[0]);
+  const auto bias = NormScale(b, f.weights[1]);
+  const ir::GroupNormParams params{
+      .groups = static_cast<std::uint32_t>(f.instance.params.Int("groups")),
+      .eps = F32(f.instance.params.Real("eps")),
+      .silu = f.instance.params.Flag("silu")};
+  const std::array inputs{x, w, bias};
+  return SpatialValue{b.Fused(ir::FusedKind::kGroupNorm, inputs, params).ids[0], *out};
 }
 std::expected<void, std::string> GroupNormSpatialReference(SpatialRefIO& io) {
   auto out = GroupNormSpatialShape(io.instance, io.shape, io.auxiliary_shape);

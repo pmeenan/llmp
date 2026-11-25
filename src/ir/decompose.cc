@@ -1870,6 +1870,38 @@ Outputs DecomposeSpatialChannelNorm(D& d, const ParamBytes& params) {
   return One(b.Cont(b.Permute(out, {2, 0, 1, 3})));
 }
 
+Outputs DecomposeGroupNorm(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(3, 3)) {
+    return {};
+  }
+  const auto p = Get<GroupNormParams>(params);
+  const TensorDesc& x = d.t(d.s(0));
+  const TensorDesc& w = d.t(d.s(1));
+  const TensorDesc& bias = d.t(d.s(2));
+  const std::uint64_t c = x.ne(2);
+  const std::uint64_t g = p.groups;
+  if (!d.check(g > 0 && c > 0 && (c % g) == 0 && w.shape().ne == ShapeOf({c}).ne &&
+                   bias.shape().ne == ShapeOf({c}).ne,
+               GraphError::kShape,
+               "a [W, H, C, N] input with C divisible by groups and [C] affine")) {
+    return {};
+  }
+  const std::uint64_t cpg = c / g;
+  const std::uint64_t group_elems = x.ne(0) * x.ne(1) * cpg;
+  const TensorId x_cont = b.Cont(d.s(0));
+  const TensorId grouped = b.Reshape(x_cont, ShapeOf({group_elems, g, x.ne(3), 1}));
+  const TensorId normed = b.LayerNorm(grouped, p.eps);
+  TensorId y = b.Reshape(normed, ShapeOf({x.ne(0), x.ne(1), c, x.ne(3)}));
+  const TensorId w_r = b.Reshape(d.s(1), ShapeOf({1, 1, c, 1}));
+  const TensorId b_r = b.Reshape(d.s(2), ShapeOf({1, 1, c, 1}));
+  y = b.Add(b.Mul(y, w_r), b_r);
+  if (p.silu) {
+    y = b.Unary(y, UnaryFn::kSilu);
+  }
+  return One(y);
+}
+
 Outputs DecomposeRmsNormMulRopeSections(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   const auto p = Get<RopeSectionsParams>(params);

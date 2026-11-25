@@ -533,6 +533,11 @@ LLMP_FUSED(kInverseRopeGroupedMatMul, "inverse_rope_grouped_mul_mat", sizeof(Rop
 LLMP_FUSED(kSpatialChannelNorm, "spatial_channel_norm", sizeof(SpatialNormParams), 2, 2, InferFused,
            ValidateSpatialNorm, kFixed, kWhole, true, DecomposeSpatialChannelNorm, kDecomposition,
            0, -1, -1)
+// (x [W, H, C, N], weight [C], bias [C]): GroupNormParams: spatial GroupNorm
+// over `groups` channel groups (each W * H * (C / groups) elements), per-channel
+// affine weight/bias, and optional SiLU.
+LLMP_FUSED(kGroupNorm, "group_norm", sizeof(GroupNormParams), 3, 3, InferFused, ValidateGroupNorm,
+           kFixed, kWhole, true, DecomposeGroupNorm, kDecomposition, 0, -1, -1)
 // (x [D, heads, rows], w [D], pos0 [rows], pos1, pos2): RopeSectionsParams:
 // the RMS norm of each head times w (any float encoding, read as F32),
 // then `sections` plain rotations, each of its own I32 positions over

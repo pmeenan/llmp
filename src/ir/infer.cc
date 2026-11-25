@@ -1710,6 +1710,7 @@ static_assert(offsetof(AttnParams, sinks) == 16 && offsetof(AttnParams, sparse_a
               offsetof(AttnParams, tf32) == 19 && offsetof(OwnerAttnParams, attn) == 0 &&
               offsetof(BlockSparseAttnParams, attn) == 0);
 static_assert(offsetof(SpatialNormParams, silu) == 8 && offsetof(SpatialNormParams, reserved) == 9);
+static_assert(offsetof(GroupNormParams, silu) == 8 && offsetof(GroupNormParams, reserved) == 9);
 static_assert(offsetof(RopeSectionsParams, sections) == 9 &&
               offsetof(RopeSectionsParams, reserved) == 10);
 
@@ -1967,6 +1968,15 @@ Out InferStatelessAttention(const Ctx& c) {
 Checked ValidateSpatialNorm(const Ctx& c) {
   LLMP_TRY(Bool(c, 8));
   return Zero(c, 9, 3);
+}
+Checked ValidateGroupNorm(const Ctx& c) {
+  LLMP_TRY(Bool(c, 8));
+  LLMP_TRY(Zero(c, 9, 3));
+  const auto p = c.params<GroupNormParams>();
+  if (p.groups == 0 || !Finite(p.eps) || p.eps < 0.0f) {
+    return Fail(GraphError::kParams, c, "positive groups and finite non-negative eps");
+  }
+  return {};
 }
 Checked ValidateRopeSections(const Ctx& c) { return Zero(c, 10, 2); }
 Checked ValidatePad(const Ctx& c) {

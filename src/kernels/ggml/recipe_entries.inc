@@ -378,6 +378,55 @@ LLMP_GGML_RECIPE(kClampBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  2, ([](ConstNodes n) { return CheckClampBf16(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunClampBf16(launch, n[0], n[1]); }))
 
+LLMP_GGML_RECIPE(kAddBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "AddBf16Vec4Kernel: fused contiguous F32 add + RN BF16 convert; "
+                 "paired by lowering",
+                 2, ([](ConstNodes n) { return CheckAddBf16(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunAddBf16(launch, n[0], n[1]); }))
+
+LLMP_GGML_RECIPE(kMulAddName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "MulAddVec4Kernel: fused contiguous F32 mul + add (fmaf); paired by lowering", 2,
+                 ([](ConstNodes n) { return CheckMulAdd(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMulAdd(launch, n[0], n[1]); }))
+
+LLMP_GGML_RECIPE(kConcatSwiGluBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "ConcatDim0SwiGluBf16Vec4Kernel: fused SwiGLU + dim-0 Concat + RN BF16; paired "
+                 "by lowering",
+                 3, ([](ConstNodes n) { return CheckConcatSwiGluBf16(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunConcatSwiGluBf16(launch, n[0], n[1], n[2]);
+                 }))
+
+LLMP_GGML_RECIPE(kConcatVec4Name, llmp::ir::Primitive(llmp::ir::Op::kConcat),
+                 "ConcatVec4Kernel: flat float4 vectorized F32 dim 0/1/2 concat; paired by lowering",
+                 1, ([](ConstNodes n) { return CheckConcatVec4(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunConcatVec4(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kLnModShiftName, llmp::ir::Fused(llmp::ir::FusedKind::kLayerNormModulateSplit),
+                 "LayerNormModulateRows4096Kernel + shift [-> BF16]; paired by lowering", 0,
+                 ([](ConstNodes n) {
+                   if (n.size() != 2 && n.size() != 3) return CheckLnModShift(nullptr, nullptr);
+                   return CheckLnModShift(n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunLnModShift(launch, n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                 }))
+
+LLMP_GGML_RECIPE(kMulAddLnModShiftName,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kLayerNormModulateSplit),
+                 "MulAddLayerNormModulateShiftRows4096Kernel: fused gated residual + "
+                 "LayerNormModulateSplit + shift [-> BF16]; paired by lowering",
+                 0, ([](ConstNodes n) {
+                   if (n.size() != 4 && n.size() != 5)
+                     return CheckMulAddLnModShift(nullptr, nullptr, nullptr, nullptr);
+                   return CheckMulAddLnModShift(n[0], n[1], n[2], n[3],
+                                                n.size() == 5 ? n[4] : nullptr);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMulAddLnModShift(launch, n[0], n[1], n[2], n[3],
+                                              n.size() == 5 ? n[4] : nullptr);
+                 }))
+
 LLMP_GGML_RECIPE(kClampRmsNormName, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
                  "ClampRmsNormKernel: fused contiguous F32 clamp + RMSNorm [-> weight mul]; "
                  "paired by lowering",
@@ -404,15 +453,21 @@ LLMP_GGML_RECIPE(kGluClampBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  }))
 
 LLMP_GGML_RECIPE(kRope2dName, llmp::ir::Primitive(llmp::ir::Op::kRope),
-                 "Rope2dKernel: fused two-axis half-dim RoPE [-> Permute({0,2,1,3}) + Cont]; "
+                 "RopeNdKernel: fused 2-to-4-axis contiguous RoPE [-> Permute+Cont | F16 Cpy]; "
                  "paired by lowering",
                  0, ([](ConstNodes n) {
-                   if (n.size() != 2 && n.size() != 3)
-                     return CheckRope2d(nullptr, nullptr, nullptr);
-                   return CheckRope2d(n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                   if (n.size() < 2 || n.size() > 5) return CheckRopeNd({}, nullptr);
+                   const bool has_tail = n.back() != nullptr && (n.back()->op == GGML_OP_CONT ||
+                                                                 n.back()->op == GGML_OP_CPY);
+                   const std::size_t n_ropes = n.size() - (has_tail ? 1U : 0U);
+                   return CheckRopeNd(n.first(n_ropes), has_tail ? n.back() : nullptr);
                  }),
                  ([](LaunchContext& launch, Nodes n) {
-                   return RunRope2d(launch, n[0], n[1], n.size() == 3 ? n[2] : nullptr);
+                   const bool has_tail =
+                       !n.empty() && n.back() != nullptr &&
+                       (n.back()->op == GGML_OP_CONT || n.back()->op == GGML_OP_CPY);
+                   const std::size_t n_ropes = n.size() - (has_tail ? 1U : 0U);
+                   return RunRopeNd(launch, n.first(n_ropes), has_tail ? n.back() : nullptr);
                  }))
 
 LLMP_GGML_RECIPE(kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
@@ -1450,6 +1505,13 @@ LLMP_GGML_RECIPE(
     "a thread. Each channel normed, scaled by the factor and gamma, SiLU where asked",
     1, ([](ConstNodes n) { return CheckSpatialChannelNorm(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return RunSpatialChannelNorm(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(
+    kGroupNormName, llmp::ir::Fused(llmp::ir::FusedKind::kGroupNorm),
+    "GroupNormStatsKernel + GroupNormApplyKernel: deterministic two-pass F32 spatial GroupNorm "
+    "with FP64 partial reduction, float4 vectorization, per-channel affine and optional SiLU",
+    1, ([](ConstNodes n) { return CheckGroupNorm(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunGroupNorm(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kNormRopeSectionsName,
                  llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRopeSections),

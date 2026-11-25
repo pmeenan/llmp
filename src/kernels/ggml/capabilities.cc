@@ -5000,11 +5000,29 @@ bool AcceptsSpatialConvStrided(const ex::CapabilityQuery& q) {
   return o->ne == expected;
 }
 bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
-  if (!AcceptsSpatialConv(q)) return false;
   const auto p = ParamsOf<ir::Conv2dParams>(q);
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  if (!p || !w || !x || w->ne[0] != 3 || p->padding != 1) return false;
+  const auto* b = Operand(q, 2);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !w || !x || !b || !o || p->stride != 1 || p->dilation != 1 ||
+      p->padding != 1 || w->ne[0] != 3 || w->ne[1] != 3 || w->ne[2] != x->ne[2] ||
+      b->ne != ir::ShapeOf({w->ne[3]}).ne || !SpatialPackedF32(x) || !SpatialPackedF32(o) ||
+      o->ne != ir::ShapeOf({x->ne[0], x->ne[1], w->ne[3], x->ne[3]}).ne)
+    return false;
+  const bool bf16_params = w->encoding == Encoding::kBF16 || b->encoding == Encoding::kBF16;
+  if (bf16_params) {
+    if (!SpatialPackedFloat(w) || !SpatialPackedFloat(b) ||
+        (w->encoding != Encoding::kF32 && w->encoding != Encoding::kBF16) ||
+        (b->encoding != Encoding::kF32 && b->encoding != Encoding::kBF16))
+      return false;
+    // BF16 weights/bias run on the SM80+ implicit BF16-MMA 3x3 kernel directly.
+    const auto round = [](std::uint64_t n) { return (n + 255) & ~std::uint64_t{255}; };
+    const auto w_krsc_bytes = round(w->ne[3] * w->ne[2] * std::uint64_t{9} * sizeof(std::uint16_t));
+    return q.arch >= 80 && w->ne[2] >= 16 && (w->ne[2] % 16) == 0 && x->ne[0] >= 2 &&
+           (x->ne[0] % 2) == 0 && w->ne[3] >= 1 && w_krsc_bytes <= kConv2dTileBudget;
+  }
+  if (!AcceptsSpatialConv(q)) return false;
   // SpatialPackedF32 already bounded the complete packed source/output spans.
   const auto round = [](std::uint64_t n) { return (n + 255) & ~std::uint64_t{255}; };
   const auto k = 9 * w->ne[2];
@@ -5063,13 +5081,21 @@ bool AcceptsRelativeWindowAttn(const ex::CapabilityQuery& q) {
 // llmp.image.conv1x1's: a 1x1 kernel without padding over packed F32 of one
 // image, its pixels, channels and outputs ints (CheckConv1x1's bounds).
 bool AcceptsConv1x1(const ex::CapabilityQuery& q) {
-  if (!AcceptsSpatialConv(q)) return false;
   const auto p = ParamsOf<ir::Conv2dParams>(q);
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
+  const auto* b = Operand(q, 2);
+  const auto* o = Operand(q, ex::kOutputOperand);
   constexpr auto kMax = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
-  return p && w && x && w->ne[0] == 1 && p->padding == 0 && x->ne[3] == 1 &&
-         x->ne[0] * x->ne[1] <= kMax && w->ne[2] <= kMax && w->ne[3] <= kMax;
+  if (!Built(q) || !p || !w || !x || !b || !o || p->stride != 1 || p->dilation != 1 ||
+      p->padding != 0 || w->ne[0] != 1 || w->ne[1] != 1 || w->ne[2] != x->ne[2] ||
+      b->ne != ir::ShapeOf({w->ne[3]}).ne || !SpatialPackedF32(x) || !SpatialPackedF32(o) ||
+      !SpatialPackedFloat(w) || !SpatialPackedFloat(b) ||
+      (w->encoding != Encoding::kF32 && w->encoding != Encoding::kBF16) ||
+      (b->encoding != Encoding::kF32 && b->encoding != Encoding::kBF16) || x->ne[3] != 1 ||
+      o->ne != ir::ShapeOf({x->ne[0], x->ne[1], w->ne[3], 1}).ne)
+    return false;
+  return x->ne[0] * x->ne[1] <= kMax && w->ne[2] <= kMax && w->ne[3] <= kMax;
 }
 bool AcceptsGatedSplit(const ex::CapabilityQuery& q) { return AcceptsSplitRows(q, true); }
 // fused.gated_residual_modulate_split's: the gated residual's operands and
@@ -5336,6 +5362,22 @@ bool AcceptsSpatialChannelNorm(const ex::CapabilityQuery& q) {
       gamma->ne[0] != x->ne[2] || gamma->ne[1] != 1 || gamma->ne[2] != 1 || gamma->ne[3] != 1)
     return false;
   return x->ne[2] <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+}
+bool AcceptsGroupNorm(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::GroupNormParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* w = Operand(q, 1);
+  const auto* b = Operand(q, 2);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || p->groups == 0 || !std::isfinite(p->eps) || p->eps < 0.0f ||
+      !SpatialPackedF32(x) || !SpatialPackedF32(out) || x->ne != out->ne ||
+      (x->ne[2] % p->groups) != 0 || w == nullptr || b == nullptr ||
+      w->encoding != Encoding::kF32 || b->encoding != Encoding::kF32 ||
+      w->layout != Layout::kDense || b->layout != Layout::kDense ||
+      w->ne != ir::ShapeOf({x->ne[2]}).ne || b->ne != ir::ShapeOf({x->ne[2]}).ne)
+    return false;
+  return x->ne[2] <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) &&
+         static_cast<std::uint64_t>(p->groups) * x->ne[3] <= 65535ULL;
 }
 // fused.rms_norm_mul_rope_sections' (CheckNormRopeSections' bounds):
 // packed F32 heads [D, heads, rows] (D even, at most 512), a packed [D]
@@ -5835,7 +5877,7 @@ constexpr ex::Capability SpatialTiled() {
   // The qualified geometry predicate supplies default eligibility. Explicit
   // caller ranks still take precedence over this measured ordinary preference.
   // One step: the bias rides on the convolution (lower.cc).
-  return Cap(P(Op::kConv2d), kSpatialConvRules, &AcceptsSpatialTiled, false, {}, 1);
+  return Cap(P(Op::kConv2d), kSpatialConvFallbackRules, &AcceptsSpatialTiled, false, {}, 1);
 }
 constexpr std::array<std::string_view, 2> kSpatialConvSteps = {"ggml.conv2d.f32", "ggml.add"};
 constexpr std::array<std::string_view, 2> kMxfp8GemmSteps = {kMxfp8SwizzleName, kMxfp8GemmName};
@@ -5873,8 +5915,8 @@ const std::array kEntries = {
     Entry{"ggml.get_rows", Cap(P(Op::kGetRows), kFloatTable, &AcceptsAny, true, {}, 1), kBuilt},
     Entry{"ggml.get_rows.ext", Cap(P(Op::kGetRows), {}, &AcceptsGetRowsExt, true), kBuilt},
     Entry{kConv2dTiledF32, SpatialTiled(), kBuilt},
-    Entry{kConv1x1Name, Cap(P(Op::kConv2d), kSpatialConvRules, &AcceptsConv1x1, false, {}, 2),
-          kBuilt},
+    Entry{kConv1x1Name,
+          Cap(P(Op::kConv2d), kSpatialConvFallbackRules, &AcceptsConv1x1, false, {}, 2), kBuilt},
     Entry{"ggml.conv2d.f32",
           Cap(P(Op::kConv2d), kSpatialConvRules, &AcceptsSpatialConv, false, {}, 0, {}, 0,
               kSpatialConvSteps),
@@ -5953,6 +5995,9 @@ const std::array kEntries = {
           Cap(F(FusedKind::kSpatialChannelNorm), kF32Binary, &AcceptsSpatialChannelNorm, true),
           "; selectable for the build's SASS architectures: packed F32 [W, H, C, 1] and an F32 "
           "[C] gamma"},
+    Entry{kGroupNormName, Cap(F(FusedKind::kGroupNorm), kF32Ternary, &AcceptsGroupNorm, true),
+          "; selectable for the build's SASS architectures: packed F32 [W, H, C, N] and F32 [C] "
+          "weight/bias"},
     Entry{kNormRopeSectionsName,
           Cap(F(FusedKind::kRmsNormMulRopeSections), kNormRopeSectionsRules,
               &AcceptsNormRopeSections, true),

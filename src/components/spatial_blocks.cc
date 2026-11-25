@@ -310,29 +310,58 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
       qr = b.Rope(qr, pos_flat, {}, rp);
       kr = b.Rope(kr, pos_flat, {}, rp);
     } else {
+      std::array<ir::TensorId, 4> pos_views{};
+      std::array<std::uint32_t, 4> axis_dims{};
+      std::array<std::uint32_t, 4> axis_offsets{};
+      std::uint32_t n_axes = 0;
       std::uint32_t offset = 0;
       for (std::uint32_t a = 0; a < rope_count; ++a) {
         const auto adims = static_cast<std::uint32_t>(rope_axes[a]);
         if (adims == 0) continue;
-        const auto pos = b.Cont(b.View(pos_all, ir::ShapeOf({total_tokens}),
-                                       {4, total_tokens * 4, total_tokens * 4, total_tokens * 4},
-                                       static_cast<std::uint64_t>(a) * total_tokens * 4));
-        const ir::RopeParams rp{.mode = ir::RopeMode::kNormal,
-                                .dims = adims,
-                                .offset = offset,
-                                .base = base,
-                                .scale = 1.0F};
-        qr = b.Rope(qr, pos, {}, rp);
-        kr = b.Rope(kr, pos, {}, rp);
+        // pos_all is contiguous [total_tokens, rope_count, 1, 1], so each row view is contiguous.
+        pos_views[n_axes] = b.View(pos_all, ir::ShapeOf({total_tokens}),
+                                   {4, total_tokens * 4, total_tokens * 4, total_tokens * 4},
+                                   static_cast<std::uint64_t>(a) * total_tokens * 4);
+        axis_dims[n_axes] = adims;
+        axis_offsets[n_axes] = offset;
+        ++n_axes;
         offset += adims;
       }
+      // Apply all axes to Q back-to-back, then all axes to K back-to-back, so lowering fuses
+      // each multi-axis RoPE chain (+ Permute/Cont) into one kernel launch.
+      for (std::uint32_t j = 0; j < n_axes; ++j) {
+        const ir::RopeParams rp{.mode = ir::RopeMode::kNormal,
+                                .dims = axis_dims[j],
+                                .offset = axis_offsets[j],
+                                .base = base,
+                                .scale = 1.0F};
+        qr = b.Rope(qr, pos_views[j], {}, rp);
+      }
+      if (images > 1) {
+        qr = b.Reshape(qr, ir::ShapeOf({dim, heads, pixels, images}));
+      }
+      q = b.Cont(b.Permute(qr, {0, 2, 1, 3}));
+      for (std::uint32_t j = 0; j < n_axes; ++j) {
+        const ir::RopeParams rp{.mode = ir::RopeMode::kNormal,
+                                .dims = axis_dims[j],
+                                .offset = axis_offsets[j],
+                                .base = base,
+                                .scale = 1.0F};
+        kr = b.Rope(kr, pos_views[j], {}, rp);
+      }
+      if (images > 1) {
+        kr = b.Reshape(kr, ir::ShapeOf({dim, kv, pixels, images}));
+      }
+      k = b.Cont(b.Permute(kr, {0, 2, 1, 3}));
     }
-    if (images > 1) {
-      qr = b.Reshape(qr, ir::ShapeOf({dim, heads, pixels, images}));
-      kr = b.Reshape(kr, ir::ShapeOf({dim, kv, pixels, images}));
+    if (f.instance.params.Name("rope_mode") == "imrope") {
+      if (images > 1) {
+        qr = b.Reshape(qr, ir::ShapeOf({dim, heads, pixels, images}));
+        kr = b.Reshape(kr, ir::ShapeOf({dim, kv, pixels, images}));
+      }
+      q = b.Cont(b.Permute(qr, {0, 2, 1, 3}));
+      k = b.Cont(b.Permute(kr, {0, 2, 1, 3}));
     }
-    q = b.Cont(b.Permute(qr, {0, 2, 1, 3}));
-    k = b.Cont(b.Permute(kr, {0, 2, 1, 3}));
   } else {
     q = f.builder.Cont(f.builder.Transpose(f.builder.View(src, q_plane, strides, 0)));
     k = f.builder.Cont(

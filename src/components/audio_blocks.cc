@@ -211,11 +211,17 @@ std::expected<SpatialValue, std::string> HalvesEmit(SpatialFragment& f) {
   const auto x = b.Cont(f.input);
   const auto shape = ir::ShapeOf({out->width, out->height, out->channels, out->images});
   const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, full * 4};
-  const auto first = b.Cont(b.View(x, shape, strides, 0));
-  const auto second = b.Cont(b.View(x, shape, strides, half * 4));
+  auto first = b.View(x, shape, strides, 0);
+  auto second = b.View(x, shape, strides, half * 4);
+  if (out->images > 1) {
+    first = b.Cont(first);
+    second = b.Cont(second);
+  }
   const std::string_view act = f.instance.params.Name("activation");
-  if (act == "swiglu") return SpatialValue{b.Mul(b.Unary(first, ir::UnaryFn::kSilu), second), *out};
-  if (act == "silu") return SpatialValue{b.Mul(first, b.Unary(second, ir::UnaryFn::kSilu)), *out};
+  if (act == "swiglu")
+    return SpatialValue{b.Glu(first, second, {.kind = ir::GluKind::kSwiGlu}), *out};
+  if (act == "silu")
+    return SpatialValue{b.Glu(second, first, {.kind = ir::GluKind::kSwiGlu}), *out};
   return SpatialValue{b.Mul(first, b.Unary(second, ir::UnaryFn::kSigmoid)), *out};
 }
 std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {

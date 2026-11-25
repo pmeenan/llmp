@@ -144,6 +144,8 @@ Planned Attention(const LaunchContext& launch, const PlanStep& step) {
 // the test that each row names a declared implementation).
 const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kConv2dTiledF32, &First<&PlanConv2dTiledF32>},
+    {kConv1x1Name, &First<&PlanConv1x1>},
+    {kGroupNormName, &First<&PlanGroupNorm>},
     {kMulMatCublas,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto cublas = PlanMulMatCublas(launch, step.nodes.front());

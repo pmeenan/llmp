@@ -251,7 +251,7 @@ new pin or source change.
 | [Qwen3.8 Flash Next GGUF](#qwen38-flash-next-gguf) UD-IQ3_XXS | target | `approved` | `unresolved` (C4 `1.036×` `[0.994, 1.079]`, `greedy_ok=false` C2/C4) | Served (runtime registers it; not in the swap table) | resident-correct against llama.cpp on the same GGUF; paged through the runtime; [batch6](experiments/m35-perf-audit/track1-batch6-rerun.md) vs `llama.cpp v1.0.0` (7/8 `faster` `1.062–1.509×`, C4 `unresolved`) |
 | [Qwen3.8 Flash Next MLX 4-bit & Q4_1 MTP](#qwen38-flash-next-mlx-4-bit-and-selected-q41-mtp-drafter) | target, with MTP drafter | `approved` | `unmeasured` (no speed gate vs TensorFold) | Served (M3.5, on the shared engine) | paged-correct; 32/32 Teacher32 argmax match with TensorFold (below) |
 | [Qwen-Image-2.1](#qwen-image-21) BF16 | composition of 3 components | `approved` | **`qualified`** (6/6 `faster`, `1.457–1.656×` vs `diffusers` BF16, ABBA × 3) | Served (M3), one prompt a process | paged-correct; D-142 interleaved ABBA × 3 vs `diffusers` BF16 (`track1-b3-image-r2`, [report](experiments/m35-perf-audit/track1-batch3-rerun.md)): 6/6 `faster` (`1.4565×–1.6557×`) |
-| [FLUX.2-klein-9B](#flux2-klein-9b) BF16 | composition of 3 components | `open` | `slower` (`0.208×` diffusers) | Brought up on `/v1/images/generations` (`IMG2-Flux`, `c7d8739e…`) | Q-gated (`25.90 dB` PSNR, `0.9970` cos vs `diffusers 0.42.1`); speed parity open ([report](experiments/m35-img2-flux/README.md)) |
+| [FLUX.2-klein-9B](#flux2-klein-9b) BF16 | composition of 3 components | `open` | `slower` (`0.9817×` `[0.9703, 0.9932]` diffusers, ABBA × 3) | Brought up on `/v1/images/generations` (`IMG2-Flux`, `c7d8739e…`) | Q-gated (`26.21 dB` PSNR, `0.997172` cos vs `diffusers 0.42.1`); `5.11×` speedup (`32.063s → 6.271s` vs `6.155s` ref), `~115 ms` gap open ([report](experiments/m35-perf-audit/track2-flux-speed.md)) |
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | `approved` | **`qualified`** (`1.047–1.305×`, 8/8 `faster`) | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below); D-142 qualified (`8/8 faster`, `greedy_ok=true`) vs `llama.cpp v1.0.0` in 7 paired ABBA blocks ([track1-q8-post81b12a79](experiments/m35-perf-audit/track1-q8-post81b12a79.md); prior 5-block [small-gguf-c1-qualify](experiments/m35-perf-audit/track2-small-gguf-c1-qualify.md)) |
 | [Gemma 2 27B-it BF16](#gemma-2-27b-it-bf16) | target | `approved` | **`qualified`** (`1.007–1.243×`, 8/8 `faster`) | Served (M3.5, on the shared engine): context 8,192, 4 slots (`gemma-2-27b-it-bf16`, `APPR-F9d-GEMMA27B`) | 4-slot contamination 0.0; D-142 qualified (`8/8 faster`, `greedy_ok=true`) vs `vLLM v0.33.0` BF16 in 3 paired ABBA blocks (`track1-b9-g2`, [batch9](experiments/m35-perf-audit/track1-batch9-rerun.md)): 7680 pf `1.0429×`, 7680 dec `1.2430×`, C1/C2/C4 dec `1.2370×`/`1.0345×`/`1.0070×`, wall `1.2322×`/`1.0206×`/`1.0073×`; Q-gate vs `transformers` BF16 `sdpa` records mean \|ΔNLL\| 0.04852 (short) / 0.05577 (depth, 3 hard) ([report](experiments/m35-f9d/README.md)) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | `approved` | `unresolved` (`c4_decode` `1.016×` `[0.978, 1.056]`; 7/8 `faster` incl. 8K dec `2.683×`, C1/C2 `1.258×/1.238×`); encoder `unmeasured` | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2; PDF pages as images since DocIn-2c, 5 of 5 picture-only questions): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below); [small-gguf-c1-qualify](experiments/m35-perf-audit/track2-small-gguf-c1-qualify.md) vs `llama.cpp v1.0.0` (5 blocks, 7/8 `faster`, 0 `slower`, `c4_decode` `unresolved`) |
@@ -1404,19 +1404,22 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   (family spec `d669a2b7…`), naming text encoder `9256caf6…` (`qwen3`, 11 GB),
   denoiser `f7b6c603…` (`Flux2Transformer2DModel`, 17 GB), and VAE `ab5d6fac…`
   (`AutoencoderKLFlux2`, 95 MB).
-- **Verification (2026-11-23, GB10 `spark`, [report](experiments/m35-img2-flux/README.md)):**
+- **Verification (2026-11-23 / 2026-11-25, GB10 `spark`, [bring-up](experiments/m35-img2-flux/README.md), [Track 2 speed](experiments/m35-perf-audit/track2-flux-speed.md)):**
   - Matched-noise `1024×1024`, 4 steps against upstream `diffusers 0.42.1`
-    (`llmp-hf-reference:20261103`): `26.15 dB` PSNR / `5.957` MAE / `0.997129`
-    cosine (exact F32 attention, `img2-flux-gpu5`) and `25.90 dB` PSNR /
-    `6.002` MAE / `0.996964` cosine with `kF16AttentionIntermediates` D128
-    (`ggml.flash_attn_ext.mma_common`, `img2-flux-gpu7`).
+    (`llmp-hf-reference:20261103`): `26.21 dB` PSNR / `5.894` MAE / `219` max /
+    `0.997172` cosine (`flux2-opt5-qgate`, ticket `4548`, `kF16AttentionIntermediates`
+    D128 + shared-path GroupNorm/BF16-Conv2d/RopeNd/SwiGLU/LN-mod-shift/Concat
+    fusions; baseline `25.90 dB` / `6.002` / `0.996964`).
   - `/v1/images/generations` (`NodeBackend::GenerateImages`): byte-identical
     repeat PNG on `seed = 42`; `1025×1024` refused cleanly (`400`).
-  - Exclusive `--gpu` speed (`1024×1024`, 4 steps, 3 warm runs): median
-    `32.063s` (`img2-flux-speed1`, `31.11 GiB` resident) vs `diffusers 0.42.1`
-    `6.660s` (`img2-flux-speed2`, `35.58 GiB` peak alloc) — `0.208×`
-    diffusers. Speed parity remains open (VAE F32 `norm.group`/`conv_2d`,
-    unfused 4-axis RoPE/copies, 27 GQA text-encoder attention fallbacks).
+  - Exclusive `--gpu` interleaved ABBA × 3 (`flux2-abba-opt5`, ticket `4547`,
+    `1024×1024`, 4 steps, 1 warmup + 3 warm runs per arm, `llmp-drop-caches`
+    before every arm): `llmp` block medians `6.263s / 6.278s / 6.271s`
+    (`31.12 GiB` resident, **5.11×** faster than bring-up `32.063s`) vs
+    `diffusers 0.42.1` BF16 `6.178s / 6.135s / 6.155s` (`35.58 GiB` peak alloc)
+    — `parity_gate.py` geomean **`0.9817×` `[0.9703, 0.9932]`** (`slower`,
+    `NOT_QUALIFIED` under D-142; `~115 ms` gap open, next lever: BF16/TF32
+    Tensor Core 3×3 VAE conv).
 
 ## Ming-Image-0.1-Design — import evidence only
 
