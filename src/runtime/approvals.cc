@@ -2750,11 +2750,11 @@ constexpr std::array kApprovals{
     // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
     // D-142 n=5 ABBA, greedy_ok=true, cache_n_violations=0.
     // - fp16 vs llama.cpp v1.0.0: prior sweep 0.7336x prefill_7936; post Track2-Small-Prefill
-    //   (track2-sprefill-q25-b5 on spark-b,
-    //   docs/experiments/m35-perf-audit/track2-small-prefill-qualify.md):
-    //   6/8 faster, 0 slower, 2 unresolved (prefill_7936 1.0441x [1.0201, 1.0686], decode_7936
-    //   2.7749x, C1/C2 dec 1.9241x/1.4999x, C4 dec 1.1382x [0.9890, 1.3099] unresolved,
-    //   greedy_ok=true, cache_n_violations=0).
+    //   (track1-qkg-abba on spark-b, n=9 ABBA,
+    //   docs/experiments/m35-perf-audit/track1-kimi-glm-q8-qualify.md): D-142 qualified
+    //   (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0;
+    //   prefill_7936 1.0595x [1.0345, 1.0851], decode_7936 2.8294x, C1/C2/C4 dec
+    //   1.9334x/1.5232x/1.2040x, wall 1.8548x/1.4711x/1.1795x).
     // - exl3-4.0bpw vs ExLlamaV3 v1.6.6: NOT_QUALIFIED (3/9 faster: 8k_c1_decode
     //   1.0836x, 1k_c1_decode 1.1178x, 1k_c1_wall 1.0650x; 8k_c1_prefill 0.6053x,
     //   1k_c2/c4 decode 0.5206x/0.4238x slower).
@@ -2771,7 +2771,7 @@ constexpr std::array kApprovals{
              .spec = "d673370e16b0b37fe06a16305abcf032842a8d792afa6b9e30f77e10027f5403",
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "qwen2.5-0.5b-instruct-exl3-4.0bpw",
              .label = "Qwen2.5 EXL3 4.0",
              .architecture = "qwen2",
@@ -3219,6 +3219,11 @@ constexpr std::array kApprovals{
     // count cap from a speed cell). Failed cell recorded, 2026-11-05: the C12
     // greedy rule (request 5 parts at step 24, solo margin 9.232 nats; llama.cpp's own
     // C12 breaks it in four of five runs); README section 6.
+    // D-142 n=3 ABBA vs llama.cpp v1.0.0 (track1-qkg-abba on spark-b,
+    // docs/experiments/m35-perf-audit/track1-kimi-glm-q8-qualify.md): QUALIFIED
+    // (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0;
+    // prefill_8k 1.8305x, decode_8k 1.0169x [1.0023, 1.0317], C1/C2/C4 dec
+    // 1.0639x/1.0756x/1.0693x, wall 1.0824x/1.0955x/1.0950x).
     Approval{.name = "glm-4.7-flash-q8_0",
              .label = "GLM-4.7-Flash GGUF",
              .architecture = "deepseek2",
@@ -3229,7 +3234,7 @@ constexpr std::array kApprovals{
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = 202752,
              .max_slots = 12,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // unsloth's GLM-4.7-Flash MXFP4_MOE and Q4_K_M GGUFs (GLM-F5, GLM32K, GLM-MX-QGATE):
     // quality against transformers BF16 sdpa (zai-org/GLM-4.7-Flash@7dd20894) on short (1,023
     // targets at n512/n8/n1) inside the pre-registered truth-spread bounds, 4-slot contamination
@@ -3268,6 +3273,11 @@ constexpr std::array kApprovals{
     // and 4-slot contamination clean; speed against llama-server v0.9.0 passes
     // every cell (8K prefill 1.809x, 8K decode 1.070x, C1/C2/C4
     // 1.033x/1.045x/1.072x); envelope C4 at 8,192 context as measured.
+    // D-142 n=3 ABBA vs llama.cpp v1.0.0 (track1-qkg-kimi on spark-b,
+    // docs/experiments/m35-perf-audit/track1-kimi-glm-q8-qualify.md): NOT_QUALIFIED
+    // (7/8 faster, 0 slower, 1 unresolved, greedy_ok=true, cache_n_violations=0;
+    // prefill_8k 2.0853x, decode_8k 1.0517x [0.9999, 1.1062] unresolved at n=3,
+    // C1/C2/C4 dec 1.0615x/1.0961x/1.0715x, wall 1.1417x/1.1967x/1.1944x).
     Approval{.name = "kimi-linear-48b-a3b-instruct-q8_0",
              .label = "Kimi-Linear 48B-A3B GGUF",
              .architecture = "kimi-linear",
@@ -3280,7 +3290,7 @@ constexpr std::array kApprovals{
              .spec = "402355efc0249fd3aa27f254004a25ace3c0bd59465bdcbea11cbf3d26a85d34",
              .max_context = kKimiLinearQ8Context,
              .max_slots = kKimiLinearQ8Owners,
-             .performance = PerformanceStatus::kQualified},
+             .performance = PerformanceStatus::kUnresolved},
     // Mistral Small 4 119B (slice F8, docs/experiments/m35-f8-mistral-small-4): every
     // quant's Q-gate passed against llama.cpp (GGUF) or ExLlamaV3 v1.6.6 (EXL3) at short,
     // depth and long, and C4 contamination is clean (README section 3); 4 owners as
