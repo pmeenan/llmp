@@ -459,9 +459,11 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
   // reads any of them (its own cudaGridDependencySynchronize).
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
-  if (blockIdx.x == 0U && blockIdx.y == 0U && blockIdx.z == 0U) {
-    for (std::uint32_t i = threadIdx.x; i < kAffinePersistMaxCtas; i += kPrepThreads) {
-      to.ws_ready[i] = 0;
+  if constexpr (!std::is_same_v<T, Half1>) {
+    if (blockIdx.x == 0U && blockIdx.y == 0U && blockIdx.z == 0U) {
+      for (std::uint32_t i = threadIdx.x; i < kAffinePersistMaxCtas; i += kPrepThreads) {
+        to.ws_ready[i] = 0;
+      }
     }
   }
   float scale = 1.0f;
@@ -795,7 +797,7 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
     const std::uint32_t out = min(n0 + lr, a.outputs - 1U);
     copy_src[i] = p.data + ((first + out) * static_cast<std::uint64_t>(p.row_bytes)) + copy_byte;
   }
-  const auto issue = [&](std::uint32_t st) {
+  const auto issue_codes = [&](std::uint32_t st) {
     const std::uint32_t c0 = c + (st * kStageChunks);
     if (st < stages && c0 + (copy_byte / kAffineChunkBytes) < c_end) {
       std::uint8_t* to = staged + ((st % kStages) * kStageBytes);
@@ -818,6 +820,9 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
       }
 #endif
     }
+  };
+  const auto issue = [&](std::uint32_t st) {
+    issue_codes(st);
     if constexpr (kInput == kAffineInputRing) {
       issue_prepared(st);
     } else if constexpr (kInput == kAffineInputOwn) {
@@ -1187,23 +1192,43 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   // previous one in the stream has finished: before the wait it only names
   // the first stage's code lines to L2 (addresses, never operand values);
   // every read of the codes, groups and inputs and every write follow it.
-#if __CUDA_ARCH__ >= 900
-  if (c < c_end && (copy_byte % 128U) == 0U) {
-    const std::uint64_t k_off0 = static_cast<std::uint64_t>(c) * kAffineChunkBytes;
-#pragma unroll
-    for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
-      asm volatile("prefetch.global.L2 [%0];" : : "l"(copy_src[i] + k_off0));
-    }
-  }
-  cudaGridDependencySynchronize();
-#endif
-  asm volatile("" : : : "memory");
   AffineGroupBits gq[kStages][kRows][kP] = {};
+#if __CUDA_ARCH__ >= 900
+  static_assert(kStages == 2);
+  if constexpr (kPrepared) {
+    // When reading prepared inputs, the immediately preceding kernel on the
+    // stream is always AffinePrepareKernel (which writes only a.prepared, never
+    // read-only weight codes/scales/zeros). Overlap stage-0 weight cp.async +
+    // scale/zero loads with AffinePrepareKernel before waiting on PDL.
+    issue_codes(0U);
+    load_groups(0U, gq[0]);
+    cudaGridDependencySynchronize();
+    asm volatile("" : : : "memory");
+    if constexpr (kInput == kAffineInputRing) {
+      issue_prepared(0U);
+    }
+    CpAsyncCommit();
+  } else {
+    if (c < c_end && (copy_byte % 128U) == 0U) {
+      const std::uint64_t k_off0 = static_cast<std::uint64_t>(c) * kAffineChunkBytes;
+#pragma unroll
+      for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(copy_src[i] + k_off0));
+      }
+    }
+    cudaGridDependencySynchronize();
+    asm volatile("" : : : "memory");
+    issue(0U);
+    load_groups(0U, gq[0]);
+  }
+#else
+  asm volatile("" : : : "memory");
 #pragma unroll
   for (int st = 0; st + 1 < kStages; ++st) {
     issue(static_cast<std::uint32_t>(st));
     load_groups(static_cast<std::uint32_t>(st), gq[st]);
   }
+#endif
   // F16: each input row's scale 2^(15 - e), its largest |x| over all of K
   // in [2^(e - 1), 2^e) (frexpf's e), so the scaled largest is in
   // [2^14, 2^15) (a maximum, so independent of the order and of the
@@ -1261,6 +1286,65 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   cudaTriggerProgrammaticLaunchCompletion();  // the next kernel may launch; it waits for this one's
                                               // writes
 #endif
+
+  // Fast direct-register epilogue for single-part Half1 (!kGlu, kMt == 1, kNt == 1,
+  // split == 1): avoids the sums SMEM roundtrip and saves one __syncthreads().
+  if constexpr (std::is_same_v<T, Half1> && !kGlu && kMt == 1 && kNt == 1) {
+    if (split == 1U) {
+      const bool lead = n0 < a.outputs;
+#if __CUDA_ARCH__ >= 900
+      if (gridDim.y > 1U) {
+        float* const mine = reinterpret_cast<float*>(affine_shared);
+        const auto at = [&](std::uint32_t r, std::uint32_t t) {
+          return (((warp * a.rows) + t) * kTileRows) + r;
+        };
+        __syncthreads();
+        if (lead) {
+          const std::uint32_t t0 = 2U * q;
+          if (t0 < a.rows) {
+            mine[at(g, t0)] = acc[0][0][0];
+            mine[at(g + 8U, t0)] = acc[0][0][2];
+          }
+          if (t0 + 1U < a.rows) {
+            mine[at(g, t0 + 1U)] = acc[0][0][1];
+            mine[at(g + 8U, t0 + 1U)] = acc[0][0][3];
+          }
+        }
+        cg::cluster_group cluster = cg::this_cluster();
+        cluster.sync();
+        if (lead && cluster.block_rank() == 0U) {
+          for (std::uint32_t idx = lane; idx < kTileRows * a.rows; idx += 32U) {
+            const std::uint32_t r = idx % kTileRows;
+            const std::uint32_t t = idx / kTileRows;
+            if (n0 + r >= a.outputs) continue;
+            float val = mine[at(r, t)];
+            for (std::uint32_t b = 1U; b < gridDim.y; ++b) {
+              const float* other = cluster.map_shared_rank(mine, b);
+              val += other[at(r, t)];
+            }
+            a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n0 + r] =
+                val * RowScale(a.w, a.first + n0 + r);
+          }
+        }
+        cluster.sync();
+        return;
+      }
+#else
+      if (gridDim.y > 1U) __trap();
+#endif
+      if (!lead) return;
+      const auto write_direct = [&](std::uint32_t r, std::uint32_t t, float val) {
+        const std::uint32_t n = n0 + r;
+        if (n >= a.outputs || t >= a.rows) return;
+        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = val * RowScale(a.w, a.first + n);
+      };
+      write_direct(g, 2U * q, acc[0][0][0]);
+      write_direct(g, (2U * q) + 1U, acc[0][0][1]);
+      write_direct(g + 8U, 2U * q, acc[0][0][2]);
+      write_direct(g + 8U, (2U * q) + 1U, acc[0][0][3]);
+      return;
+    }
+  }
 
   // Every warp's column sums to shared memory, over its own stages (each
   // warp is past them at the barrier): sums[warp][output row][column].
@@ -4086,7 +4170,6 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   constexpr std::uint32_t kTileRows = 16U;
   constexpr std::uint32_t kPitch = kAffinePitch;
   constexpr std::uint32_t kStageBytes = kTileRows * kPitch;
-  constexpr std::uint32_t kCols = 9U;
   constexpr std::uint32_t kTileOut = kAffineWarps * kTileRows;  // 64 outputs/block
   extern __shared__ __align__(16) std::uint8_t affine_shared[];
 
@@ -4161,7 +4244,7 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   const bool fast_g128 = (p.group == kAffineChunk);
   const std::uint32_t scale_stride = (scale_elem == 3U) ? 4U : 2U;
 
-  const auto issue = [&](std::uint32_t st) {
+  const auto issue_codes = [&](std::uint32_t st) {
     const std::uint32_t c0 = c + (st * kStageChunks);
     if (st < stages && c0 + (copy_byte / kAffineChunkBytes) < c_end) {
       std::uint8_t* const to = staged + ((st % kStages) * kStageBytes);
@@ -4182,7 +4265,10 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
         }
       }
     }
+  };
+  const auto issue_prepared = [&](std::uint32_t st) {
     if (st < block_stages) {
+      const std::uint32_t c0 = c + (st * kStageChunks);
       uint4* const xto = xsplit + ((st % kStages) * ring_parts);
       const std::uint32_t c_blk_end = part_begin(blockIdx.y + 1U);
       for (std::uint32_t i = threadIdx.x; i < ring_parts; i += kAffineWarps * 32U) {
@@ -4190,11 +4276,15 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
         const std::uint32_t col = i >> 6U;
         const std::uint32_t cc = c0 + (j >> 4U);
         if (cc >= c_blk_end) continue;
-        CpAsync16(
+        CpAsync16Ca(
             xto + (i - j) + (j ^ ((col & 1U) * 4U)),
             prepared.parts + (((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) + (j & 15U));
       }
     }
+  };
+  const auto issue = [&](std::uint32_t st) {
+    issue_codes(st);
+    issue_prepared(st);
     CpAsyncCommit();
   };
 
@@ -4212,19 +4302,15 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
     }
   };
 
-  if (c < c_end && (copy_byte & 127U) == 0U) {
-    const std::uint64_t k_off0 = static_cast<std::uint64_t>(c) * kAffineChunkBytes;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      asm volatile("prefetch.global.L2 [%0];" : : "l"(copy_src[i] + k_off0));
-    }
-  }
+  // Overlap stage-0 read-only weight cp.async + scale/zero loads with
+  // AffinePrepareKernel before waiting on PDL for prepared.parts.
+  AffineGroupBits gq[kStages][2] = {};
+  issue_codes(0U);
+  load_groups(0U, gq[0]);
   cudaGridDependencySynchronize();
   asm volatile("" : : : "memory");
-
-  AffineGroupBits gq[kStages][2] = {};
-  issue(0U);
-  load_groups(0U, gq[0]);
+  issue_prepared(0U);
+  CpAsyncCommit();
 
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (std::uint32_t st = 0; st < block_stages; st += kStages) {
@@ -4289,26 +4375,22 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   CpAsyncWait<0>();
   cudaTriggerProgrammaticLaunchCompletion();
 
-  float* const sums = reinterpret_cast<float*>(affine_shared);
-  __syncthreads();
-#pragma unroll
-  for (int e = 0; e < 4; ++e) {
-    const std::uint32_t r = g + (e >= 2 ? 8U : 0U);
-    const std::uint32_t col = (2U * q) + static_cast<std::uint32_t>(e & 1);
-    sums[(((warp * kTileRows) + r) * kCols) + col] = acc[e];
-  }
-  __syncthreads();
   const bool lead = n0 < outputs;
   if (gridDim.y > 1U) {
-    float* const mine = sums + (kAffineWarps * kTileRows * kCols);
+    float* const mine = reinterpret_cast<float*>(affine_shared);
     const auto at = [&](std::uint32_t r, std::uint32_t t) {
       return (((warp * a.rows) + t) * kTileRows) + r;
     };
+    __syncthreads();
     if (lead) {
-      for (std::uint32_t idx = lane; idx < kTileRows * a.rows; idx += 32U) {
-        const std::uint32_t r = idx % kTileRows;
-        const std::uint32_t t = idx / kTileRows;
-        mine[at(r, t)] = sums[(((warp * kTileRows) + r) * kCols) + t];
+      const std::uint32_t t0 = 2U * q;
+      if (t0 < a.rows) {
+        mine[at(g, t0)] = acc[0];
+        mine[at(g + 8U, t0)] = acc[2];
+      }
+      if (t0 + 1U < a.rows) {
+        mine[at(g, t0 + 1U)] = acc[1];
+        mine[at(g + 8U, t0 + 1U)] = acc[3];
       }
     }
     cg::cluster_group cluster = cg::this_cluster();
@@ -4331,13 +4413,15 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
     return;
   }
   if (!lead) return;
-  for (std::uint32_t idx = lane; idx < kTileRows * a.rows; idx += 32U) {
-    const std::uint32_t r = idx % kTileRows;
-    const std::uint32_t t = idx / kTileRows;
-    if (n0 + r >= outputs) continue;
-    const float val = sums[(((warp * kTileRows) + r) * kCols) + t];
-    y_base[(static_cast<std::uint64_t>(t) * y_stride) + n0 + r] = val * RowScale(p, first + n0 + r);
-  }
+  const auto write_direct = [&](std::uint32_t r, std::uint32_t t, float val) {
+    const std::uint32_t n = n0 + r;
+    if (n >= outputs || t >= a.rows) return;
+    y_base[(static_cast<std::uint64_t>(t) * y_stride) + n] = val * RowScale(p, first + n);
+  };
+  write_direct(g, 2U * q, acc[0]);
+  write_direct(g, (2U * q) + 1U, acc[1]);
+  write_direct(g + 8U, 2U * q, acc[2]);
+  write_direct(g + 8U, (2U * q) + 1U, acc[3]);
 #else
   (void)a;
   __trap();
@@ -6346,8 +6430,7 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
              : groups == 2U ? TryLaunchAffinePersistentMulti<__half, 2, true>(a, device.sms, s)
                             : TryLaunchAffinePersistentMulti<__half, 4, true>(a, device.sms, s);
       } else if ((a.w[0].scale_type & kAffineF16Tiles) != 0 && groups == 1U) {
-        ok = TryLaunchAffineClusterMultiHalf1(a, device.sms, s) ||
-             TryLaunchAffinePersistentMulti<Half1, 1, false>(a, device.sms, s);
+        ok = TryLaunchAffineClusterMultiHalf1(a, device.sms, s);
       } else {
         ok = groups == 1U   ? TryLaunchAffinePersistentMulti<__half, 1, false>(a, device.sms, s)
              : groups == 2U ? TryLaunchAffinePersistentMulti<__half, 2, false>(a, device.sms, s)

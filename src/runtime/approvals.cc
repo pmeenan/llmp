@@ -2315,9 +2315,11 @@ constexpr std::array kApprovals{
     // item, D2f-2d). D-142 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark-b, track1-exl3-postcaac-7,
     // n=3, caac385e, docs/experiments/m35-perf-audit/track1-exl3-postcaac385e.md):
     // 2.54bpw 7/9 faster (8K pf 2.0829x, 8K dec 1.0378x, C1 1.1604x, walls 1.645-2.088x),
-    // C2 0.9924x [0.9677, 1.0178] unresolved, C4 0.9696x [0.9604, 0.9789] slower, greedy_ok=false (C2/C4);
+    // C2 0.9924x [0.9677, 1.0178] unresolved, C4 0.9696x [0.9604, 0.9789] slower, greedy_ok=false
+    // (C2/C4);
     // 4.10bpw 7/9 faster (8K pf 1.9678x, 8K dec 1.0394x, C1 1.1466x, walls 1.539-1.994x),
-    // 0 slower, C2 1.0058x [0.9935, 1.0183] & C4 0.9896x [0.9745, 1.0050] unresolved, greedy_ok=false (C2/C4).
+    // 0 slower, C2 1.0058x [0.9935, 1.0183] & C4 0.9896x [0.9745, 1.0050] unresolved,
+    // greedy_ok=false (C2/C4).
     Approval{.name = "gemma-4-26b-a4b-it-exl3-2.54bpw",
              .label = "Gemma26 EXL3 2.54",
              .architecture = "gemma4",
@@ -2748,7 +2750,8 @@ constexpr std::array kApprovals{
     // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
     // D-142 n=5 ABBA, greedy_ok=true, cache_n_violations=0.
     // - fp16 vs llama.cpp v1.0.0: prior sweep 0.7336x prefill_7936; post Track2-Small-Prefill
-    //   (track2-sprefill-q25-b5 on spark-b, docs/experiments/m35-perf-audit/track2-small-prefill-qualify.md):
+    //   (track2-sprefill-q25-b5 on spark-b,
+    //   docs/experiments/m35-perf-audit/track2-small-prefill-qualify.md):
     //   6/8 faster, 0 slower, 2 unresolved (prefill_7936 1.0441x [1.0201, 1.0686], decode_7936
     //   2.7749x, C1/C2 dec 1.9241x/1.4999x, C4 dec 1.1382x [0.9890, 1.3099] unresolved,
     //   greedy_ok=true, cache_n_violations=0).
@@ -2865,9 +2868,11 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kUnresolved},
     // Llama 3.3 70B AWQ, GPTQ and compressed-tensors (F11): quality against
     // vLLM and an FP32 truth of the same weights passed (F11, F11-2a: short and
-    // 10,240-id depth), and speed within D-085 of vLLM in every cell (F11-2d,
-    // F11-3: C4 0.939, 0.921 and 0.923). Their envelope the gates': the depth
-    // prompt's context, four owners.
+    // 10,240-id depth). AWQ is D-142 performance-qualified vs vLLM v0.33.0
+    // (8/8 faster, 1.0052x-1.0428x, n=4 interleaved ABBA affine-wave-abba1,
+    // docs/experiments/m35-perf-audit/track2-affine-wave-qualify.md); GPTQ and
+    // compressed-tensors remain open for D-142 re-qualification. Their envelope
+    // the gates': the depth prompt's context, four owners.
     Approval{.name = "llama-3.3-70b-instruct-awq",
              .label = "Llama 3.3 70B AWQ",
              .architecture = "llama",
@@ -2878,7 +2883,7 @@ constexpr std::array kApprovals{
              .spec = "97f4793d7a528829093c251255d2ed65b1ef1ff6b56fba074720530cc1b1e262",
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "llama-3.3-70b-instruct-gptq",
              .label = "Llama 3.3 70B GPTQ",
              .architecture = "llama",

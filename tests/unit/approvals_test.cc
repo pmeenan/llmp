@@ -284,7 +284,11 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   const rt::Approval* llama70_awq = rt::FindApprovalNamed("llama-3.3-70b-instruct-awq");
   ASSERT_NE(llama70_awq, nullptr);
-  EXPECT_EQ(llama70_awq->performance, rt::PerformanceStatus::kSlower);
+  EXPECT_EQ(llama70_awq->performance, rt::PerformanceStatus::kQualified);
+
+  const rt::Approval* llama70_gptq = rt::FindApprovalNamed("llama-3.3-70b-instruct-gptq");
+  ASSERT_NE(llama70_gptq, nullptr);
+  EXPECT_EQ(llama70_gptq->performance, rt::PerformanceStatus::kSlower);
 
   const rt::SpeechApproval* kokoro = rt::FindSpeechApprovalNamed("kokoro-82m");
   ASSERT_NE(kokoro, nullptr);
