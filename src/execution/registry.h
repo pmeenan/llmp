@@ -423,7 +423,7 @@ class Registry {
   // backend's registry holds the GGML module's declarations (about 155)
   // and the complete decode and EXL3 sources, so the
   // cap leaves room for the families to come.
-  static constexpr std::size_t kMaxImplementations = 512;
+  static constexpr std::size_t kMaxImplementations = 1024;
   static constexpr std::size_t kMaxName = 128;
 
   static std::expected<Registry, PlanRejection> Create(std::vector<Implementation> implementations,

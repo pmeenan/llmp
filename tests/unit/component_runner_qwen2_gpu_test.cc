@@ -207,7 +207,7 @@ static_assert(sizeof(pl::Match) + sizeof(void*) <= 256);
 static_assert(sizeof(pl::RootAlignmentFact) <= 16 && sizeof(kn::InputSlot) <= 512);
 static_assert(sizeof(std::pair<llmp::ir::TensorDesc, std::uint64_t>) <= 176);
 static_assert(sizeof(kg::PlanStep) <= 64 && sizeof(kn::TensorUse) <= 64);
-static_assert(llmp::execution::Registry::kMaxImplementations == 512);
+static_assert(llmp::execution::Registry::kMaxImplementations == 1024);
 static_assert(llmp::ir::kMaxSources == 11 && llmp::ir::kMaxOutputs == 4);
 // Exact logical rank adds eight ABI bytes per transient operand descriptor.
 // These bounded selection vectors remain within the metadata allowance below.
