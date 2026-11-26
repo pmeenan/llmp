@@ -33,6 +33,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "kernels/ggml/fattn_mma.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate_ext.h"
@@ -570,6 +571,17 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
   if (auto checked = group2 ? CheckFlashAttnMmaGqa2(node) : CheckFlashAttnMma(node); !checked) {
     return std::unexpected(checked.error());
   }
+  if (!wide_sparse && SupportsSingleOwnerCommonVerify(node)) {
+    if (auto op = PlanFlashAttnSingleOwnerCommonVerify(launch, node); op) {
+      FlashAttnMmaPlan plan;
+      plan.head = static_cast<int>(node->src[0]->ne[0]);
+      plan.group = op->group;
+      plan.columns = op->columns;
+      plan.blocks = op->blocks;
+      plan.scratch = op->scratch;
+      return plan;
+    }
+  }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* mask = node->src[3];
@@ -716,6 +728,9 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGqa2(const Launch
   return PlanFlashAttnMmaGroup(launch, node, false, true);
 }
 std::expected<void, KernelFailure> FlashAttnMmaGqa2(LaunchContext& launch, ggml_tensor* node) {
+  if (SupportsSingleOwnerCommonVerify(node)) {
+    return FlashAttnSingleOwnerCommonVerify(launch, node);
+  }
   auto plan = PlanFlashAttnMmaGqa2(launch, node);
   if (!plan) return std::unexpected(plan.error());
   const auto run = detail::FlashAttnMmaCaseGqa2(plan->columns);
@@ -923,6 +938,9 @@ std::expected<void, KernelFailure> FlashAttnMma128(LaunchContext& launch, ggml_t
 
 std::expected<void, KernelFailure> FlashAttnMma(LaunchContext& launch, ggml_tensor* node,
                                                 bool wide_sparse) {
+  if (!wide_sparse && SupportsSingleOwnerCommonVerify(node)) {
+    return FlashAttnSingleOwnerCommonVerify(launch, node);
+  }
   auto plan = PlanFlashAttnMma(launch, node, wide_sparse);
   if (!plan) {
     return std::unexpected(plan.error());

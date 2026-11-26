@@ -138,7 +138,7 @@ constexpr __host__ __device__ int VdrOf(ggml_type type) {
   }
 }
 
-constexpr int kMaxPairs = 128;  // CheckVecQ: used · tokens <= 128
+constexpr int kMaxPairs = 256;  // CheckVecQ: used · tokens <= 256
 
 // The types GGML's MMVQ prefetches into L2 on the GB10 (the pinned mmvq.cu's
 // mmvq_should_prefetch, of the types here: all but IQ1_M, which llmp.vecq
@@ -1068,35 +1068,27 @@ struct Schedule {
 
 // In order; the last row of each form takes the rest.
 constexpr Schedule kSchedules[] = {
-    // The GB10's one-column dense products: upstream MMVQ's schedule.
-    {.device = SchedDevice::kGb10, .tokens_max = 1, .variant = kScalarMmvq},
-    // Its multi-column schedule: four warps reduce columns 2..4, two warps
-    // columns 5..8 (four a pass: one pass of eight measured slower, the
-    // second pass's weights coming from L2; docs/experiments/vecq-columns),
-    // two output rows a block (odd row counts the one-row tail-safe form).
-    // Grouped and routed work keep their own.
+    // The GB10's one-column dense products: four warps a row (variant 0), matching
+    // the 4-warp reduction order of multi-column VecQ (variant 7) and MMVQ at
+    // 2..4 columns so C1/C2/C4 stay bit-exact through downstream Q8_1 quantizations.
+    {.device = SchedDevice::kGb10, .tokens_max = 1, .variant = 0},
+    // Its multi-column schedule: four warps reduce columns 2..8 (four a pass:
+    // one pass of eight measured slower, the second pass's weights coming from
+    // L2; docs/experiments/vecq-columns) so columns 1..8 share the exact same
+    // 4-warp reduction tree as 1-column VecQ (variant 0) and 9..32-column
+    // MMVQ (nwarps=4), two output rows a block (odd row counts the one-row
+    // tail-safe form). Grouped and routed work keep their own.
     {.device = SchedDevice::kGb10,
      .form = SchedForm::kOneSlot,
      .tokens_min = 2,
-     .tokens_max = 4,
+     .tokens_max = 8,
      .rows_multiple = 2,
      .variant = 7},
     {.device = SchedDevice::kGb10,
      .form = SchedForm::kOneSlot,
      .tokens_min = 2,
-     .tokens_max = 4,
+     .tokens_max = 8,
      .variant = 6},
-    {.device = SchedDevice::kGb10,
-     .form = SchedForm::kOneSlot,
-     .tokens_min = 5,
-     .tokens_max = 8,
-     .rows_multiple = 2,
-     .variant = 14},
-    {.device = SchedDevice::kGb10,
-     .form = SchedForm::kOneSlot,
-     .tokens_min = 5,
-     .tokens_max = 8,
-     .variant = 15},
     // Routed GGUF experts at one token: gate and up one row a block (r1
     // w4), down two rows a warp.
     {.form = SchedForm::kRouted,
@@ -1128,7 +1120,6 @@ constexpr Schedule kSchedules[] = {
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
      .types = kKQuants,
-     .glu = SchedGlu::kWith,
      .rows_multiple = 2,
      .variant = 4},
     {.form = SchedForm::kRouted,
@@ -1136,7 +1127,6 @@ constexpr Schedule kSchedules[] = {
      .types = Types({GGML_TYPE_MXFP4}),
      .rows_multiple = 2,
      .variant = 4},
-    {.form = SchedForm::kRouted, .tokens_max = 1, .rows_multiple = 2, .variant = 2},
     {.form = SchedForm::kRouted, .rows_multiple = 2, .variant = 4},
     {.form = SchedForm::kRouted, .variant = 0},
     // Dense, one token: eight warps a row where four would take many passes

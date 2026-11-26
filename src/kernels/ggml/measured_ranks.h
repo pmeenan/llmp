@@ -219,6 +219,23 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
   AddMmvqRows(out, format::Encoding::kQ4_K, 3, 8);
   AddMmvqRows(out, format::Encoding::kQ5_K, 4, 8);
   AddMmvqRows(out, format::Encoding::kQ6_K, 2, 8);
+  // Keep C2 (16) and C4 (32) speculative verify of K-quants on GB10 on
+  // 8-row-chunked dp4a prepared MMVQ to match C1 (1, 8) and plain C2/C4 (2, 4).
+  for (const auto encoding :
+       {format::Encoding::kQ4_K, format::Encoding::kQ5_K, format::Encoding::kQ6_K}) {
+    out.push_back({.device_class = std::string(kMmvqGb10.device_class),
+                   .device_model = std::string(kMmvqGb10.device_model),
+                   .arch = kMmvqGb10.arch,
+                   .multiprocessors = kMmvqGb10.multiprocessors,
+                   .op = ir::Primitive(ir::Op::kMatMul),
+                   .encoding = encoding,
+                   .layout = format::Layout::kGgmlBlocks,
+                   .rows_min = 9,
+                   .rows_max = 32,
+                   .implementation = "llmp.mmvq.prepared",
+                   .rank = 0,
+                   .params = {}});
+  }
   AddMmvqRows(out, format::Encoding::kIQ4_NL, 4, 8);
   // Q4_K's single column (MMVQ 0.80 of the time there too) stays with
   // llmp.vecq, as on the GB10, where that column measured slower end to end.

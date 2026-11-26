@@ -751,6 +751,53 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
                                   CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         break;
       }
+      if constexpr (kCompute == GGML_TYPE_F32) {
+        // Small-M F32 GEMMs (e.g. MoE router gates, m <= 256):
+        // - For verify batches (n <= 32), run 8-column chunks through
+        //   ggml_cuda_mul_mat_vec_f so C1/C2/C4 decode and speculative verify
+        //   share the exact same F32 reduction tree as n <= 8 (mmvf) without
+        //   1-ULP cuBLAS switches flipping top-k expert selection.
+        // - For prefill batches (n > 256), strip in 256-column chunks so
+        //   cuBLAS picks the same kernel across C1/C2/C4 prefill batches.
+        if (m <= 256 && n <= 32 && k % 2 == 0 && src0->type == GGML_TYPE_F32 &&
+            src1->type == GGML_TYPE_F32 && plan.weights == CublasOperand::kDirect &&
+            plan.input == CublasOperand::kDirect && lda == k && ldb == k && ldc == m &&
+            src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) &&
+            dst->nb[0] == sizeof(float) &&
+            src1->nb[1] == static_cast<std::size_t>(ldb) * sizeof(float) &&
+            dst->nb[1] == static_cast<std::size_t>(ldc) * sizeof(float) &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 && ne12 == 1 && ne13 == 1) {
+          for (int col = 0; col < n; col += 8) {
+            const int chunk = std::min(8, n - col);
+            ggml_tensor x_chunk = *src1;
+            x_chunk.ne[1] = chunk;
+            x_chunk.data = const_cast<float*>(
+                reinterpret_cast<const float*>(src1_ptr) +
+                (static_cast<std::size_t>(col) * static_cast<std::size_t>(ldb)));
+            ggml_tensor dst_chunk = *dst;
+            dst_chunk.ne[1] = chunk;
+            dst_chunk.data = reinterpret_cast<float*>(dst_ptr) +
+                             (static_cast<std::size_t>(col) * static_cast<std::size_t>(ldc));
+            ggml_cuda_mul_mat_vec_f(ctx, src0, &x_chunk, nullptr, &dst_chunk);
+          }
+          break;
+        }
+        if (m <= 256 && n > 256) {
+          for (int col = 0; col < n; col += 256) {
+            const int chunk = std::min(256, n - col);
+            CUBLAS_CHECK(cublasSgemm(
+                cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, chunk, k, static_cast<const float*>(alpha),
+                reinterpret_cast<const float*>(src0_ptr), lda,
+                reinterpret_cast<const float*>(src1_ptr) +
+                    (static_cast<std::size_t>(col) * static_cast<std::size_t>(ldb)),
+                ldb, static_cast<const float*>(beta),
+                reinterpret_cast<float*>(dst_ptr) +
+                    (static_cast<std::size_t>(col) * static_cast<std::size_t>(ldc)),
+                ldc));
+          }
+          break;
+        }
+      }
       CUBLAS_CHECK(cublasSgemm(
           cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, static_cast<const float*>(alpha),
           reinterpret_cast<const float*>(src0_ptr), lda, reinterpret_cast<const float*>(src1_ptr),

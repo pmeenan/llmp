@@ -200,7 +200,7 @@ std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Ca
     }
     return call.template operator()<D, D, Columns, 1, false, Bounded>();
   };
-  if constexpr (D == 128 || D == 64 || D == 256) {
+  if constexpr (D == 128 || D == 64 || D == 256 || D == 512) {
     if (OwnerGrouped(in)) return call.template operator()<D, D, 1, kOwnerGroup, false, Bounded>();
   }
   if constexpr (D == 256 || D == 512) {
@@ -1662,10 +1662,23 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   const auto max_blocks = std::int64_t(plan.blocks_per_sm) * device.nsm;
   if (max_blocks <= 0 || max_blocks > INT_MAX)
     return Rejected("owner common MMA exceeds occupancy grid arithmetic");
-  const auto raw = std::min(max_blocks, std::int64_t(plan.kv_tiles) * tiles);
-  const auto rounded = raw / tiles * tiles;
-  const auto loss = rounded > 0 ? 100 * (raw - rounded) / raw : 100;
-  const auto blocks = loss <= 5 ? rounded : raw;
+  const auto grid_for = [&](std::int64_t t) -> std::int64_t {
+    const auto raw = std::min(max_blocks, std::int64_t(plan.kv_tiles) * t);
+    const auto rounded = raw / t * t;
+    const auto loss = rounded > 0 ? 100 * (raw - rounded) / raw : 100;
+    return loss <= 5 ? rounded : raw;
+  };
+  std::int64_t blocks = 0;
+  if (in.q->ne[1] <= 8 && in.owner_count <= 4) {
+    // Match solo flash_attn_ext's Stream-K split count per owner so joined
+    // decode and speculative-verify waves preserve bit-identical softmax
+    // reduction order across C1..C4 (matching PlanOwnerPartition in fattn_owner.cc).
+    const std::int64_t tiles_per_owner = tiles / static_cast<std::int64_t>(in.owner_count);
+    const std::int64_t solo = grid_for(tiles_per_owner);
+    blocks = solo * static_cast<std::int64_t>(in.owner_count);
+  } else {
+    blocks = grid_for(tiles);
+  }
   if (blocks <= 0 || blocks > INT_MAX) return Rejected("owner common MMA has an invalid grid");
   plan.blocks = static_cast<int>(blocks);
 
@@ -1891,5 +1904,65 @@ std::expected<void, KernelFailure> FlashAttnSingleD256Gqa2SplitK(LaunchContext& 
       QueueGroupSplitK<256, 2, false, false>(context, *in, LaunchContext::Scoped{});
     }
   });
+}
+
+namespace {
+std::optional<FlashAttnOwners> SingleOwnerCommonVerifyInputs(const ggml_tensor* node) {
+  if (node == nullptr || node->src[0] == nullptr || node->src[1] == nullptr ||
+      node->src[2] == nullptr || node->src[3] == nullptr || node->src[4] != nullptr)
+    return std::nullopt;
+  if (node->op_params[4] != 0) return std::nullopt;  // sparse attention stays on fattn_mma
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  if (q->ne[1] < 2 || q->ne[1] > 8) return std::nullopt;
+  if ((q->ne[0] != 256 && q->ne[0] != 512) || v->ne[0] != q->ne[0]) return std::nullopt;
+  if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || mask->ne[3] != 1 || node->ne[3] != 1)
+    return std::nullopt;
+  if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+      mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32)
+    return std::nullopt;
+  float scale = 1.0F, max_bias = 0.0F, logit_softcap = 0.0F;
+  std::memcpy(&scale, node->op_params + 0, sizeof(scale));
+  std::memcpy(&max_bias, node->op_params + 1, sizeof(max_bias));
+  std::memcpy(&logit_softcap, node->op_params + 2, sizeof(logit_softcap));
+  if (max_bias != 0.0F || !std::isfinite(scale) || scale <= 0.0F || !std::isfinite(logit_softcap) ||
+      logit_softcap < 0.0F)
+    return std::nullopt;
+  FlashAttnOwners in{};
+  in.q = q;
+  in.mask = mask;
+  in.k[0] = k;
+  in.v[0] = v;
+  in.output = const_cast<ggml_tensor*>(node);
+  in.logical_cohort = 1;
+  in.owner_count = 1;
+  in.owner_offset = 0;
+  in.logit_softcap = logit_softcap;
+  in.bounded_roots = false;
+  in.scale = scale;
+  if (!OwnerCommonMmaCompiled(q->ne[0], v->ne[0], mask->ne[0], logit_softcap)) return std::nullopt;
+  if (!CheckFlashAttnOwnersCommon(in)) return std::nullopt;
+  return in;
+}
+}  // namespace
+
+bool SupportsSingleOwnerCommonVerify(const ggml_tensor* node) {
+  return SingleOwnerCommonVerifyInputs(node).has_value();
+}
+
+std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnSingleOwnerCommonVerify(
+    const LaunchContext& launch, const ggml_tensor* node) {
+  const auto in = SingleOwnerCommonVerifyInputs(node);
+  if (!in) return Rejected("node is not eligible for single-owner common verify attention");
+  return PlanFlashAttnOwnersCommon(launch, *in);
+}
+
+std::expected<void, KernelFailure> FlashAttnSingleOwnerCommonVerify(LaunchContext& launch,
+                                                                    ggml_tensor* node) {
+  const auto in = SingleOwnerCommonVerifyInputs(node);
+  if (!in) return Rejected("node is not eligible for single-owner common verify attention");
+  return FlashAttnOwnerRootsCommon(launch, *in);
 }
 }  // namespace llmp::kernels::ggml

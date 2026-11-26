@@ -326,8 +326,14 @@ std::expected<QuantMulMatPath, KernelFailure> SelectMulMatQ(const LaunchContext&
   if (node->op == GGML_OP_MUL_MAT_ID) {
     // ggml_cuda_mul_mat_id: the vector kernel up to the type's batch, then
     // the tile kernel; for quantized weights never the float families.
+    // On GB10 sparse MoEs (n_experts >= 32), keep speculative verify batches
+    // (tokens <= 32) on chunked per-warp mul_mat_vec_q_moe so C1/C2/C4 decode
+    // and verify share identical 32-thread K-reduction order.
     const std::int64_t tokens = node->ne[2];
-    if (tokens <= MMVQ_MAX_BATCH_SIZE && tokens <= get_mmvq_mmid_max_batch(weights->type, cc)) {
+    const bool sparse_gb10_verify =
+        cc == GGML_CUDA_CC_DGX_SPARK && weights->ne[2] >= 32 && tokens <= 32;
+    if (sparse_gb10_verify ||
+        (tokens <= MMVQ_MAX_BATCH_SIZE && tokens <= get_mmvq_mmid_max_batch(weights->type, cc))) {
       return QuantMulMatPath::kVector;
     }
     if (ggml_cuda_should_use_mmq(weights->type, cc, node->src[1]->ne[2], weights->ne[2])) {
@@ -515,12 +521,25 @@ std::expected<std::uint64_t, KernelFailure> PlanMmvqPrepared(const LaunchContext
                                                              const ggml_tensor* node) {
   auto original = MmvqPreparedOriginal(node);
   if (!original) return std::unexpected(original.error());
-  auto planned = PlanMulMatVecQ(launch, &*original);
-  if (!planned) return std::unexpected(planned.error());
   const auto* input = original->src[1];
-  const auto bytes = static_cast<std::uint64_t>(Q8Bytes(input->ne[0], input->ne[1]));
-  if (*planned != bytes)
-    return Rejected("ordinary MMVQ preparation differs from its original padded draw");
+  const auto validate_chunk = [&](std::int64_t cols) -> std::expected<void, KernelFailure> {
+    ggml_tensor x_chunk = *input;
+    x_chunk.ne[1] = cols;
+    ggml_tensor orig_chunk = *original;
+    orig_chunk.ne[1] = cols;
+    orig_chunk.src[1] = &x_chunk;
+    auto planned = PlanMulMatVecQ(launch, &orig_chunk);
+    if (!planned) return std::unexpected(planned.error());
+    const auto bytes = static_cast<std::uint64_t>(Q8Bytes(input->ne[0], cols));
+    if (*planned != bytes)
+      return Rejected("ordinary MMVQ preparation differs from its original padded draw");
+    return {};
+  };
+  const std::int64_t chunk = std::min<std::int64_t>(8, input->ne[1]);
+  if (auto ok = validate_chunk(chunk); !ok) return std::unexpected(ok.error());
+  if (input->ne[1] > 8 && input->ne[1] % 8 != 0) {
+    if (auto ok = validate_chunk(input->ne[1] % 8); !ok) return std::unexpected(ok.error());
+  }
   return 0;
 }
 
@@ -537,12 +556,24 @@ std::expected<void, KernelFailure> RunMmvqPrepared(LaunchContext& launch, ggml_t
   // completion, permitting weight-only prefetch ahead of the PDL wait.
   return launch.Run(base::Bytes(0), [original = *original, q8 = node->src[1],
                                      padded](ggml_backend_cuda_context& context) mutable {
-    ggml_cuda_op_mul_mat_vec_q(context, original.src[0], original.src[1], &original,
-                               static_cast<const char*>(original.src[0]->data),
-                               static_cast<const float*>(original.src[1]->data),
-                               static_cast<const char*>(q8->data),
-                               static_cast<float*>(original.data), 0, original.ne[0],
-                               original.ne[1], padded, context.stream(), true);
+    const std::int64_t total_cols = original.ne[1];
+    const std::int64_t k = original.src[1]->ne[0];
+    const std::int64_t n = original.ne[0];
+    const std::int64_t q8_row_bytes = Q8Bytes(k, 1);
+    ggml_tensor x_chunk = *original.src[1];
+    ggml_tensor dst_chunk = original;
+    for (std::int64_t col = 0; col < total_cols; col += 8) {
+      const std::int64_t chunk = std::min<std::int64_t>(8, total_cols - col);
+      x_chunk.ne[1] = chunk;
+      dst_chunk.ne[1] = chunk;
+      dst_chunk.src[1] = &x_chunk;
+      ggml_cuda_op_mul_mat_vec_q(context, original.src[0], &x_chunk, &dst_chunk,
+                                 static_cast<const char*>(original.src[0]->data),
+                                 static_cast<const float*>(original.src[1]->data) + (col * k),
+                                 static_cast<const char*>(q8->data) + (col * q8_row_bytes),
+                                 static_cast<float*>(original.data) + (col * n), 0, n, chunk,
+                                 padded, context.stream(), true);
+    }
   });
 }
 

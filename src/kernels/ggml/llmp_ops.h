@@ -1864,6 +1864,7 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
 // products to 128 (token, slot) pairs.
 inline constexpr std::int64_t kVecQTokens = 8;
 inline constexpr std::int64_t kVecQMaxTokens = 16;
+inline constexpr std::int64_t kVecQMaxRoutedTokens = 32;
 inline constexpr std::int64_t kDsv4HcChunks = 256;
 inline constexpr std::int64_t kDsv4HcChunkThreads = 64;  // a hc_mix block's threads
 enum class VecQGlu : std::int32_t {

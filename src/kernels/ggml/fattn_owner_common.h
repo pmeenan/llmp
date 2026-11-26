@@ -107,7 +107,10 @@ inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int6
   if (vd != kd) return false;
   // Head size 256 at a multiple of 8 (Gemma 4 E2B's 8 over 1) keeps the
   // group-one tile it ran before: not measured grouped (Q35-C5).
-  return ((kd == 128 || kd == 64) && ratio % 8 == 0) || (kd == 256 && ratio > 4 && ratio % 8 != 0);
+  // Head size 512 at a multiple of 8 (e.g. Gemma 4 12B's 16 over 1 global
+  // layers) matches C1 ggml.flash_attn_ext.mma's ncols1=1, ncols2=8 tile.
+  return ((kd == 128 || kd == 64 || kd == 512) && ratio % 8 == 0) ||
+         (kd == 256 && ratio > 4 && ratio % 8 != 0);
 }
 // Whether the grouped tile's groups are whole (its sinks are read from each
 // group's first head, RE-030).
@@ -206,5 +209,14 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnSingleD256Gqa2SplitK(
     const LaunchContext& launch, const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnSingleD256Gqa2SplitK(LaunchContext& launch,
                                                                  ggml_tensor* node);
+
+// Single-owner multi-row verify (ne[1] in 2..8, D=256/512) dispatch sharing the
+// exact kernel, tile shape, and per-owner Stream-K split count with
+// FlashAttnOwnerRootsCommon (C1..C4 verify parity).
+bool SupportsSingleOwnerCommonVerify(const ggml_tensor* node);
+std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnSingleOwnerCommonVerify(
+    const LaunchContext& launch, const ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnSingleOwnerCommonVerify(LaunchContext& launch,
+                                                                    ggml_tensor* node);
 }  // namespace llmp::kernels::ggml
 #endif  // LLMP_KERNELS_GGML_FATTN_OWNER_COMMON_H_

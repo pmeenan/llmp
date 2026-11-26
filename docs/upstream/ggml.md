@@ -20,8 +20,10 @@
   0006-0019 rebased onto b12318, 0004 dropped, 0020 and 0021 added (D3b,
   [report](../experiments/m35-d3b-ggml-mmq/README.md)), 0022 added (G4: F32 P·V
   accumulators, RE-068), 0023 (GGML_MAX_SRC), 0024 (Q4_0 key dot, KVQ4), 0025 (vector attention skips
-  hidden cells, D2f-1d) and 0026 (whole tiles for causal prompt chunks of MLA's one-stage
-  D576/512 kernel at `ncols2 == 4` on GB10, GLM-MX). The llama.cpp reference images the quality gates
+  hidden cells, D2f-1d), 0026 (whole tiles for causal prompt chunks of MLA's one-stage
+  D576/512 kernel at `ncols2 == 4` on GB10, GLM-MX) and 0027 (uniform GB10 `calc_nwarps == 4`
+  for `ncols_dst <= 8` and chunked `mul_mat_vec_q_moe_launch` up to 32 tokens with
+  `fusion_chunk.shared_dst` offset, Track 2 Gemma 4 GGUF greedy parity). The llama.cpp reference images the quality gates
   use as truth retain their registered pins: most use `v0.6.0`; the D3a
   Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
   re-gates use their separately registered `v0.9.0` references

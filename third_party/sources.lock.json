@@ -235,9 +235,13 @@
         {
           "path": "patches/ggml/0026-llmp-fattn-whole-tiles-sync.patch",
           "sha256": "960c7bac271c59f0f24272d1791eab78d1e4be7c9b1cf89c52089c4d396e5f72"
+        },
+        {
+          "path": "patches/ggml/0027-llmp-mmvq-gb10-invariance.patch",
+          "sha256": "5d635adb993172727d8e90c2b724d15150f28d0e53c7dbaa02492cceb2161bc0"
         }
       ],
-      "tree_sha256": "3e4a4e9959fe7cd0c5981e2012349604edd4303f216a9245793268ed8961902d",
+      "tree_sha256": "583f960d5a2e622fb5451e0f5dd5426ee13db47f296f875b182af0c0d6e4baad",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

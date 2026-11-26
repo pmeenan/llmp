@@ -949,7 +949,11 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
         const bool dense_vec = kg::MmvqRouted(encoding, arch, rows);
         EXPECT_EQ(has("llmp.vecq.dense"), dense_vec);
         if (!dense_vec) {
-          EXPECT_FALSE(has("llmp.mmvq.prepared"));
+          const bool extended_prepared =
+              gb10 && rows > 8 && rows <= 32 &&
+              (encoding == Encoding::kQ4_K || encoding == Encoding::kQ5_K ||
+               encoding == Encoding::kQ6_K);
+          EXPECT_EQ(has("llmp.mmvq.prepared"), extended_prepared);
           continue;
         }
         const bool mmvq = gb10 && MmvqBand(encoding, rows);
@@ -1015,8 +1019,12 @@ TEST(GgmlLowerTest, MeasuredRanksPlanMmvqProductsAndSeparateGlus) {
         separate += name == "ggml.swiglu";
       }
       if (!kg::MmvqRouted(encoding, kGb10, rows)) {
-        EXPECT_EQ(upstream, 0U);
-        EXPECT_EQ(mmq, 3U);
+        const bool extended_prepared =
+            rows > 8 && rows <= 32 &&
+            (encoding == Encoding::kQ4_K || encoding == Encoding::kQ5_K ||
+             encoding == Encoding::kQ6_K);
+        EXPECT_EQ(upstream, extended_prepared ? 3U : 0U);
+        EXPECT_EQ(mmq, extended_prepared ? 0U : 3U);
         EXPECT_EQ(vecq, 0U);
         EXPECT_EQ(separate, 1U);
       } else {

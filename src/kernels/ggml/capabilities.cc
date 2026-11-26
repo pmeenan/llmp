@@ -1040,13 +1040,22 @@ bool AcceptsQuantSwiGlu(const ex::CapabilityQuery& q) { return QuantGlu(q, ir::G
 // MulMatQGluFusible (mul_mat_q.cu): Turing+ MMA, whole-tile output rows
 // (n % 128 == 0), MMQ selected (!Routed), gate and up weights of one
 // MMQ-fusion-supported type, and the GLU it fuses.
+// Keep C2 (16) and C4 (32) speculative verify of K-quants on sm_121 on
+// 8-row-chunked dp4a prepared MMVQ, matching C1 (1, 8) and C2/C4 plain (2, 4)
+// so batched verify never diverges from solo through downstream Q8_1 rounding.
+bool MmvqPreparedExtended(const ex::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  return q.arch == 121 && q.rows > 8 && q.rows <= 32 && w != nullptr &&
+         (w->encoding == Encoding::kQ4_K || w->encoding == Encoding::kQ5_K ||
+          w->encoding == Encoding::kQ6_K);
+}
 bool QuantMmqGlu(const ex::CapabilityQuery& q, ir::GluKind kind) {
   const auto g = ParamsOf<ir::GluParams>(q);
   const ex::OperandFormat* gate = Operand(q, 0);
   const ex::OperandFormat* up = Operand(q, 1);
-  return Built(q) && !q.row_invariant && g && g->kind == kind && !g->swapped && q.rows > 1 &&
-         q.n > 0 && q.n % 128 == 0 && q.arch >= 75 && gate != nullptr && up != nullptr &&
-         gate->encoding == up->encoding && !Routed(q);
+  return Built(q) && !q.row_invariant && !MmvqPreparedExtended(q) && g && g->kind == kind &&
+         !g->swapped && q.rows > 1 && q.n > 0 && q.n % 128 == 0 && q.arch >= 75 &&
+         gate != nullptr && up != nullptr && gate->encoding == up->encoding && !Routed(q);
 }
 bool AcceptsQuantMmqGeGlu(const ex::CapabilityQuery& q) {
   return QuantMmqGlu(q, ir::GluKind::kGeGluTanh);
@@ -4835,7 +4844,8 @@ bool VecQGluFormula(const ex::CapabilityQuery& q) {
 bool AcceptsVecQ(const ex::CapabilityQuery& q) {
   return VecQ(q) && VecQGluFormula(q) && Routed(q) && q.rows >= 1 && q.rows <= MaxVecQRows(q);
 }
-// Routed: its (token, slot) pairs within the kernel's 128 (the fast form's).
+// Routed: its (token, slot) pairs within the kernel's 256 (up to 32 tokens for
+// C4 speculative verify parity with C1/C2).
 // The primitive accepts one broadcast input slot or one for each selected
 // expert. Intermediate repeating-slot counts require the ordinary fallback.
 bool AcceptsVecQRouted(const ex::CapabilityQuery& q) {
@@ -4844,9 +4854,12 @@ bool AcceptsVecQRouted(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, glu ? 2 : 1);
   const auto* ids = Operand(q, glu ? 3 : 2);
-  if (!VecQ(q) || !VecQGluFormula(q) || !w || !x || !ids || q.rows < 1 || q.rows > MaxVecQRows(q) ||
-      ids->ne[0] < 1 || ids->ne[0] > 128 / q.rows || ids->ne[1] != q.rows || ids->ne[2] != 1 ||
-      ids->ne[3] != 1 || x->ne[0] != q.k || x->ne[3] != 1)
+  const std::uint64_t max_routed_rows =
+      std::min<std::uint64_t>(static_cast<std::uint64_t>(kVecQMaxRoutedTokens), VectorRows(q));
+  if (!VecQ(q) || !VecQGluFormula(q) || !w || !x || !ids || q.rows < 1 ||
+      q.rows > max_routed_rows || ids->ne[0] < 1 || ids->ne[0] > 256 / q.rows ||
+      ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != q.k ||
+      x->ne[3] != 1)
     return false;
   if (glu) {
     if (x->ne[1] != q.rows || x->ne[2] != 1) return false;
@@ -5502,7 +5515,9 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
   return true;
 }
 bool AcceptsAny(const ex::CapabilityQuery& q) { return Built(q); }
-bool AcceptsPrepared(const ex::CapabilityQuery& q) { return Built(q) && Routed(q); }
+bool AcceptsPrepared(const ex::CapabilityQuery& q) {
+  return Built(q) && (Routed(q) || MmvqPreparedExtended(q));
+}
 
 // kv_quant.h's: head sizes 64, 128, 256 (with optional positive logit softcap
 // at D=128/256), and 512 for Q8_0 alone (fattn_vec_quant.cu compiles no Q4_0 instance
@@ -6134,7 +6149,7 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: rows of whole Q8_1 blocks"},
     Entry{"llmp.mmvq.prepared",
           Cap(P(Op::kMatMul), kPreparedProduct, &AcceptsPrepared, false, {}, 0,
-              {.min_rows = 1, .max_rows = 8, .k_multiple = 32}),
+              {.min_rows = 1, .max_rows = 32, .k_multiple = 32}),
           kMmvqText},
     Entry{"ggml.mul_mat_geglu.mmvq_fused",
           Cap(F(FusedKind::kMatMulGlu), kQuantGlu, &AcceptsQuantGeGlu, false),

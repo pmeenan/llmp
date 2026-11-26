@@ -5040,9 +5040,9 @@ std::expected<ggml_tensor, KernelFailure> MmvqPreparedOriginal(const ggml_tensor
   // Bound the exact producer input before any size multiplication in the
   // shared quantizer's checks. Descriptor refusal must not overflow first.
   if (q8->src[0] != x || x->type != GGML_TYPE_F32 || x->ne[0] < 1 || x->ne[0] > INT32_MAX - 511 ||
-      x->ne[0] % 32 != 0 || x->ne[1] < 1 || x->ne[1] > 8 || x->ne[2] != 1 || x->ne[3] != 1)
+      x->ne[0] % 32 != 0 || x->ne[1] < 1 || x->ne[1] > 32 || x->ne[2] != 1 || x->ne[3] != 1)
     return Rejected(
-        "ordinary prepared MMVQ requires its bounded exact one-to-eight-column producer input");
+        "ordinary prepared MMVQ requires its bounded exact one-to-32-column producer input");
   for (int i = 3; i < GGML_MAX_SRC; ++i)
     if (node->src[i] != nullptr) return Rejected("ordinary prepared MMVQ has extra sources");
   for (int i = 1; i < GGML_MAX_SRC; ++i)
@@ -5057,10 +5057,10 @@ std::expected<ggml_tensor, KernelFailure> MmvqPreparedOriginal(const ggml_tensor
       w->type == GGML_TYPE_Q5_0 || w->type == GGML_TYPE_Q5_1 || w->type == GGML_TYPE_IQ4_NL;
   if (!type || w->op != GGML_OP_NONE || w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1 ||
       !Packed(w) || w->ne[0] != x->ne[0] || q8->src[0] != x || !Packed(x) || x->ne[1] < 1 ||
-      x->ne[1] > 8 || x->ne[2] != 1 || x->ne[3] != 1 || !Disjoint(node, q8, false) ||
+      x->ne[1] > 32 || x->ne[2] != 1 || x->ne[3] != 1 || !Disjoint(node, q8, false) ||
       !Disjoint(q8, w, false))
     return Rejected(
-        "ordinary prepared MMVQ requires immutable dense weights and exact one-to-eight-column "
+        "ordinary prepared MMVQ requires immutable dense weights and exact one-to-32-column "
         "input");
   for (const auto* source : w->src)
     if (source != nullptr) return Rejected("ordinary prepared MMVQ weight has producer sources");
@@ -5229,9 +5229,10 @@ std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node) {
       !IsF32(node)) {
     return Rejected("quantized weights llmp.vecq reads, and a llmp.q8_1 input");
   }
-  if (tokens < 1 || tokens > kVecQMaxTokens || (per_slot != 0 && per_slot != 1) || glu < 0 ||
+  const std::int64_t max_tokens = routed ? kVecQMaxRoutedTokens : kVecQMaxTokens;
+  if (tokens < 1 || tokens > max_tokens || (per_slot != 0 && per_slot != 1) || glu < 0 ||
       glu > 4 || (one_token != 0 && one_token != 1) || bias_flags < 0 || bias_flags > 3) {
-    return Rejected("1 to 16 tokens, valid GLU and bias flags");
+    return Rejected("1 to 16 (32 routed) tokens, valid GLU and bias flags");
   }
   if (!routed && bias_flags != 0) {
     return Rejected("llmp.vecq biases are supported for routed experts only");
@@ -5288,7 +5289,7 @@ std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node) {
     used = ids->ne[0];
     if (ids->ne[1] != tokens || ids->ne[2] != 1 || ids->ne[3] != 1 ||
         ids->nb[0] != sizeof(std::int32_t) || ids->nb[1] % sizeof(std::int32_t) != 0 || used < 1 ||
-        used * tokens > 128 || !Aligned(ids, 4) || AnyEmpty({ids}) || !AllSane({ids}) ||
+        used * tokens > 256 || !Aligned(ids, 4) || AnyEmpty({ids}) || !AllSane({ids}) ||
         !AllCurrent({ids}) || !Disjoint(node, ids, false) || !Shaped(node, n, used, tokens)) {
       return Rejected("ids I32 [used, tokens] and an output [n, used, tokens]");
     }
