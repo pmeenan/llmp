@@ -2447,8 +2447,11 @@ constexpr std::array kApprovals{
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
     // chunks (docs/experiments/m35-regate2); speed against ExLlamaV3 v1.6.6 inside D-085 on every
-    // cell (F10a: 8K prefill 1.10x / 1.32x, C1/C2/C4 decode 0.92-1.11x; 3.0 C4 0.9093); envelope
-    // C4 at 8,192 context as measured.
+    // cell (F10a: 8K prefill 1.10x / 1.32x, C1/C2/C4 decode 0.92-1.11x; 3.0 C4 0.9093); D-142
+    // interleaved ABBA vs ExLlamaV3 v1.6.6 (spark-b, track1-qwen38-exl3-abba5, n=3, HEAD
+    // 1a3820e9, greedy_ok=true): 4.0 bpw NOT_QUALIFIED (6/9 faster, 1k_c1_decode unresolved
+    // 0.9996x, 8k_c1_decode 0.9882x & 1k_c4_decode 0.9568x slower); 3.0 bpw NOT_QUALIFIED (8/9
+    // faster, 1k_c4_decode 0.9361x slower); envelope C4 at 8,192 context as measured.
     Approval{.name = "qwen3.8-27b-exl3-4.0bpw",
              .label = "Qwen3.8 27B EXL3 4.0",
              .architecture = "qwen3_5",
