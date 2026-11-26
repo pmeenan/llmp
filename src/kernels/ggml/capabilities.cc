@@ -3794,8 +3794,9 @@ bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
   const std::uint64_t k = x->ne[0];
   const std::uint64_t t = x->ne[1];
   const std::uint64_t heads = wa->ne[1];
+  const bool decode_vec = q.arch == kCutlassArch && t >= 1 && t <= 16;
   if (k == 0 || k % 128 != 0 || k > static_cast<std::uint64_t>(INT32_MAX) || heads == 0 ||
-      heads % 4 != 0 || heads > 64 || std::cmp_less(t, min_rows) ||
+      heads % 4 != 0 || heads > 64 || (!decode_vec && std::cmp_less(t, min_rows)) ||
       t > static_cast<std::uint64_t>(INT32_MAX / 2) || x->ne[2] != 1 || x->ne[3] != 1 ||
       !ShapedOperand(q, 1, {k, heads, 1, 1}) || !ShapedOperand(q, 2, {k, heads, 1, 1}) ||
       dt->ne[0] * dt->ne[1] * dt->ne[2] * dt->ne[3] != heads ||

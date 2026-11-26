@@ -812,7 +812,6 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
   }
 }
 
-
 // llmp.gdn.gate_products (GDNP3): a Gated DeltaNet layer's alpha and beta
 // products of one input x F32 [k, t] (weights [k, heads] each, BF16 or F16)
 // as one tensor-core product with llmp.gdn.gates' epilogue: the decay's log
@@ -892,7 +891,8 @@ __global__ void __launch_bounds__(128) GdnGateProductsKernel(const GateProductAr
       if (r0 + row < a.tokens) {
         v = __ldg(reinterpret_cast<const float4*>(a.x + ((r0 + row) * a.sx) + k0) + c4);
       }
-      *reinterpret_cast<uint2*>(&as[row][4 * c4]) = make_uint2(PackW<W>(v.x, v.y), PackW<W>(v.z, v.w));
+      *reinterpret_cast<uint2*>(&as[row][4 * c4]) =
+          make_uint2(PackW<W>(v.x, v.y), PackW<W>(v.z, v.w));
     }
     for (int i = tid; i < cols * (kGpK / 8); i += 128) {
       const int n = i / (kGpK / 8);
@@ -957,6 +957,153 @@ __global__ void __launch_bounds__(128) GdnGateProductsKernel(const GateProductAr
             1.0f / (1.0f + expf(-v));
       }
     }
+  }
+}
+
+template <typename W>
+__device__ __forceinline__ void Unpack8W(uint4 u, float (&out)[8]) {
+  if constexpr (std::is_same_v<W, __nv_bfloat16>) {
+    const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&u.x);
+    const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
+    const __nv_bfloat162 v2 = *reinterpret_cast<const __nv_bfloat162*>(&u.z);
+    const __nv_bfloat162 v3 = *reinterpret_cast<const __nv_bfloat162*>(&u.w);
+    const float2 f0 = __bfloat1622float2(v0);
+    const float2 f1 = __bfloat1622float2(v1);
+    const float2 f2 = __bfloat1622float2(v2);
+    const float2 f3 = __bfloat1622float2(v3);
+    out[0] = f0.x;
+    out[1] = f0.y;
+    out[2] = f1.x;
+    out[3] = f1.y;
+    out[4] = f2.x;
+    out[5] = f2.y;
+    out[6] = f3.x;
+    out[7] = f3.y;
+  } else {
+    const __half2 v0 = *reinterpret_cast<const __half2*>(&u.x);
+    const __half2 v1 = *reinterpret_cast<const __half2*>(&u.y);
+    const __half2 v2 = *reinterpret_cast<const __half2*>(&u.z);
+    const __half2 v3 = *reinterpret_cast<const __half2*>(&u.w);
+    const float2 f0 = __half22float2(v0);
+    const float2 f1 = __half22float2(v1);
+    const float2 f2 = __half22float2(v2);
+    const float2 f3 = __half22float2(v3);
+    out[0] = f0.x;
+    out[1] = f0.y;
+    out[2] = f1.x;
+    out[3] = f1.y;
+    out[4] = f2.x;
+    out[5] = f2.y;
+    out[6] = f3.x;
+    out[7] = f3.y;
+  }
+}
+
+// Decode-band fused alpha + beta + gates kernel (1 <= tokens <= 16): one CTA per
+// head (256 threads = 8 warps), streaming wa[h] and wb[h] once across all tokens
+// and reading x once for both products, then applying softplus(alpha + dt_bias)*a
+// and sigmoid(beta) in registers.
+template <typename W, typename D, int kFixedTokens>
+__global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProductArgs a) {
+  constexpr int kCap = kFixedTokens > 0 ? kFixedTokens : 16;
+  const int tokens = kFixedTokens > 0 ? kFixedTokens : a.tokens;
+  const int h = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int k8 = a.k >> 3;
+
+  const uint4* __restrict__ wa_vec = reinterpret_cast<const uint4*>(
+      static_cast<const W*>(a.wa) + (static_cast<std::int64_t>(h) * a.k));
+  const uint4* __restrict__ wb_vec = reinterpret_cast<const uint4*>(
+      static_cast<const W*>(a.wb) + (static_cast<std::int64_t>(h) * a.k));
+
+  float sa[kCap];
+  float sb[kCap];
+#pragma unroll
+  for (int r = 0; r < kCap; ++r) {
+    sa[r] = 0.0f;
+    sb[r] = 0.0f;
+  }
+
+  for (int col = tid; col < k8; col += 256) {
+    float wa_f[8];
+    float wb_f[8];
+    Unpack8W<W>(__ldg(wa_vec + col), wa_f);
+    Unpack8W<W>(__ldg(wb_vec + col), wb_f);
+#pragma unroll
+    for (int r = 0; r < kCap; ++r) {
+      if (kFixedTokens == 0 && r >= tokens) break;
+      const float4* xr =
+          reinterpret_cast<const float4*>(a.x + (static_cast<std::int64_t>(r) * a.sx));
+      const float4 x0 = __ldg(xr + (col << 1));
+      const float4 x1 = __ldg(xr + (col << 1) + 1);
+      sa[r] = fmaf(x0.x, wa_f[0], sa[r]);
+      sa[r] = fmaf(x0.y, wa_f[1], sa[r]);
+      sa[r] = fmaf(x0.z, wa_f[2], sa[r]);
+      sa[r] = fmaf(x0.w, wa_f[3], sa[r]);
+      sa[r] = fmaf(x1.x, wa_f[4], sa[r]);
+      sa[r] = fmaf(x1.y, wa_f[5], sa[r]);
+      sa[r] = fmaf(x1.z, wa_f[6], sa[r]);
+      sa[r] = fmaf(x1.w, wa_f[7], sa[r]);
+      sb[r] = fmaf(x0.x, wb_f[0], sb[r]);
+      sb[r] = fmaf(x0.y, wb_f[1], sb[r]);
+      sb[r] = fmaf(x0.z, wb_f[2], sb[r]);
+      sb[r] = fmaf(x0.w, wb_f[3], sb[r]);
+      sb[r] = fmaf(x1.x, wb_f[4], sb[r]);
+      sb[r] = fmaf(x1.y, wb_f[5], sb[r]);
+      sb[r] = fmaf(x1.z, wb_f[6], sb[r]);
+      sb[r] = fmaf(x1.w, wb_f[7], sb[r]);
+    }
+  }
+
+  __shared__ float sh_a[kCap][8];
+  __shared__ float sh_b[kCap][8];
+#pragma unroll
+  for (int r = 0; r < kCap; ++r) {
+    if (kFixedTokens == 0 && r >= tokens) break;
+    float va = sa[r];
+    float vb = sb[r];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      va += __shfl_xor_sync(0xffffffffu, va, offset);
+      vb += __shfl_xor_sync(0xffffffffu, vb, offset);
+    }
+    if (lane == 0) {
+      sh_a[r][warp] = va;
+      sh_b[r][warp] = vb;
+    }
+  }
+  __syncthreads();
+
+  if (tid < tokens) {
+    float va = 0.0f;
+    float vb = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      va += sh_a[tid][w];
+      vb += sh_b[tid][w];
+    }
+    const D* __restrict__ dt = static_cast<const D*>(a.dt);
+    const std::int64_t plane = static_cast<std::int64_t>(a.heads) * tokens;
+    const float gx = __fadd_rn(va, LoadDt(dt + h));
+    const float sp = gx > 20.0f ? gx : log1pf(expf(gx));
+    a.dst[(static_cast<std::int64_t>(tid) * a.heads) + h] = __fmul_rn(sp, __ldg(a.a + h));
+    a.dst[plane + (static_cast<std::int64_t>(tid) * a.heads) + h] = 1.0f / (1.0f + expf(-vb));
+  }
+}
+
+template <typename W, typename D>
+void LaunchGdnGateProductsVec(const GateProductArgs& args, cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned>(args.heads));
+  if (args.tokens == 1) {
+    GdnGateProductsVecKernel<W, D, 1><<<grid, 256, 0, stream>>>(args);
+  } else if (args.tokens == 2) {
+    GdnGateProductsVecKernel<W, D, 2><<<grid, 256, 0, stream>>>(args);
+  } else if (args.tokens == 4) {
+    GdnGateProductsVecKernel<W, D, 4><<<grid, 256, 0, stream>>>(args);
+  } else {
+    GdnGateProductsVecKernel<W, D, 0><<<grid, 256, 0, stream>>>(args);
   }
 }
 
@@ -1034,8 +1181,12 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
   const bool bf16 = node->src[0]->type == GGML_TYPE_BF16;
   const std::int32_t gate = GdnChunkShapeOf(node).gate;
   const int zg = gate == 0 ? 0 : (node->src[6]->type == GGML_TYPE_BF16 ? 2 : 1);
-  const bool raised = bf16 ? (zg == 0 ? Raised<2>() : zg == 1 ? Raised<2, 1>() : Raised<2, 2>())
-                           : (zg == 0 ? Raised<1>() : zg == 1 ? Raised<1, 1>() : Raised<1, 2>());
+  const bool raised = bf16 ? (zg == 0   ? Raised<2>()
+                              : zg == 1 ? Raised<2, 1>()
+                                        : Raised<2, 2>())
+                           : (zg == 0   ? Raised<1>()
+                              : zg == 1 ? Raised<1, 1>()
+                                        : Raised<1, 2>());
   if (!raised) return SharedRefused("llmp.gdn.chunk");
   return launch.Run(base::Bytes(0), [node, bf16, zg](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
@@ -1073,9 +1224,13 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
     }
     cudaStream_t stream = context.stream();
     if (bf16) {
-      zg == 0 ? Launch<2>(args, stream) : zg == 1 ? Launch<2, 1>(args, stream) : Launch<2, 2>(args, stream);
+      zg == 0   ? Launch<2>(args, stream)
+      : zg == 1 ? Launch<2, 1>(args, stream)
+                : Launch<2, 2>(args, stream);
     } else {
-      zg == 0 ? Launch<1>(args, stream) : zg == 1 ? Launch<1, 1>(args, stream) : Launch<1, 2>(args, stream);
+      zg == 0   ? Launch<1>(args, stream)
+      : zg == 1 ? Launch<1, 1>(args, stream)
+                : Launch<1, 2>(args, stream);
     }
   });
 }
@@ -1098,9 +1253,23 @@ std::expected<void, KernelFailure> RunGdnGateProducts(LaunchContext& launch, ggm
     args.heads = static_cast<int>(wa->ne[1]);
     args.tokens = static_cast<int>(x->ne[1]);
     args.sx = Floats(x->nb[1]);
-    const dim3 grid(static_cast<unsigned>((args.tokens + kGpRows - 1) / kGpRows));
     cudaStream_t stream = context.stream();
     const bool bf16_dt = node->src[3]->type == GGML_TYPE_BF16;
+    if (args.tokens <= 16) {
+      if (wa->type == GGML_TYPE_BF16) {
+        if (bf16_dt) {
+          LaunchGdnGateProductsVec<__nv_bfloat16, __nv_bfloat16>(args, stream);
+        } else {
+          LaunchGdnGateProductsVec<__nv_bfloat16, float>(args, stream);
+        }
+      } else if (bf16_dt) {
+        LaunchGdnGateProductsVec<__half, __nv_bfloat16>(args, stream);
+      } else {
+        LaunchGdnGateProductsVec<__half, float>(args, stream);
+      }
+      return;
+    }
+    const dim3 grid(static_cast<unsigned>((args.tokens + kGpRows - 1) / kGpRows));
     if (wa->type == GGML_TYPE_BF16) {
       if (bf16_dt) {
         GdnGateProductsKernel<__nv_bfloat16, __nv_bfloat16><<<grid, 128, 0, stream>>>(args);

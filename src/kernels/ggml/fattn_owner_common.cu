@@ -448,6 +448,7 @@ inline int OwnerD256SplitKGroup(const FlashAttnOwners& in) {
     }
   }
   const std::int64_t ratio = in.q->ne[2] / kv_heads;
+  if (d == 256 && ratio == 6) return 6;
   if (ratio == 4) return 4;
   if (ratio == 2) return 2;
   return 0;
@@ -478,7 +479,7 @@ inline int GroupSplitKCount(int nsm, int kvheads, int owners, int cells, int hea
 }
 
 template <int D, int Group, bool Softcap, bool Bounded>
-__global__ void __launch_bounds__(Group * 32, 6) flash_attn_owner_group_splitk_f16(
+__global__ void __launch_bounds__(Group * 32, Group <= 4 ? 6 : 4) flash_attn_owner_group_splitk_f16(
     const char* q_ptr, llmp_fattn_owner::OwnerRootBases<Bounded> bases, const char* mask_ptr,
     const int* range_ptr, float* dst_ptr, float* partial_o, float2* partial_ml, float scale,
     float softcap, int kvheads, int splits, int cells, std::int32_t q_nb2, std::int32_t q_nb3,
@@ -1790,7 +1791,9 @@ std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& laun
         }
       };
       if (in.q->ne[0] == 256) {
-        if (d256_group == 4) {
+        if (d256_group == 6) {
+          launch_d256.template operator()<256, 6>();
+        } else if (d256_group == 4) {
           launch_d256.template operator()<256, 4>();
         } else {
           launch_d256.template operator()<256, 2>();

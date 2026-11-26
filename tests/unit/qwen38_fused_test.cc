@@ -1404,7 +1404,11 @@ TEST_F(Qwen38FusedTest, GdnGateProductsAreTheProductsAndTheirGates) {
   constexpr std::int64_t kK = 5120;
   constexpr std::int64_t kH = 48;
   const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
-  for (const auto [tokens, f16, bf16_dt] : {std::tuple<std::int64_t, bool, bool>{64, false, false},
+  for (const auto [tokens, f16, bf16_dt] : {std::tuple<std::int64_t, bool, bool>{1, true, false},
+                                            {2, false, true},
+                                            {4, true, true},
+                                            {7, false, false},
+                                            {64, false, false},
                                             {77, true, true},
                                             {300, false, true},
                                             {1000, true, false}}) {
@@ -1424,7 +1428,9 @@ TEST_F(Qwen38FusedTest, GdnGateProductsAreTheProductsAndTheirGates) {
     round16(wa, wa16, f16);
     round16(wb, wb16, f16);
     std::vector<float> xr = x;
-    round16(xr, x16, f16);  // the kernel's rounding of x, for the reference
+    if (tokens > 16) {
+      round16(xr, x16, f16);  // the tiled kernel's rounding of x; decode vec keeps F32 x
+    }
     if (bf16_dt) round16(dt, dt16, false);
     const ggml_type wt = f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
     ggml_tensor* tx = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, tokens), x);

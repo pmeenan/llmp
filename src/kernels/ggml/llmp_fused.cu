@@ -595,10 +595,14 @@ __global__ void MoeCombineKernel(const void* __restrict__ down_raw,
 // The recurrent state's elements: F32, or F16 (components/gdn.cc's
 // state_encoding, as ExLlamaV3 keeps it), widened on load and rounded to
 // nearest once a pass on store; the arithmetic is F32 either way.
-__device__ __forceinline__ float GdnStateLoad(const float* p) { return *p; }
-__device__ __forceinline__ float GdnStateLoad(const __half* p) { return __half2float(*p); }
-__device__ __forceinline__ void GdnStateStore(float* p, float v) { *p = v; }
-__device__ __forceinline__ void GdnStateStore(__half* p, float v) { *p = __float2half_rn(v); }
+__device__ __forceinline__ float GdnStateLoad(const float* p) { return __ldcs(p); }
+__device__ __forceinline__ float GdnStateLoad(const __half* p) {
+  return __half2float(__ushort_as_half(__ldcs(reinterpret_cast<const unsigned short*>(p))));
+}
+__device__ __forceinline__ void GdnStateStore(float* p, float v) { __stcs(p, v); }
+__device__ __forceinline__ void GdnStateStore(__half* p, float v) {
+  __stcs(reinterpret_cast<unsigned short*>(p), __half_as_ushort(__float2half_rn(v)));
+}
 
 // The recurrence of value head h (reading key head hq) over one sequence:
 // GdnColumnsKernel's body, which GdnOwnersStepKernel shares (one owner's

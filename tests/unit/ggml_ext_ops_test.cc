@@ -13045,8 +13045,9 @@ TEST_F(GgmlExtOpsTest, OwnerCommonD256GroupSplitKDecodeMatchesFp64) {
     float softcap;
     int expected_group;
   };
-  for (const Case tc :
-       {Case{8, 4, 4, 512, 0.0F, 2}, Case{8, 4, 4, 512, 50.0F, 2}, Case{16, 4, 2, 256, 0.0F, 4}}) {
+  for (const Case tc : {Case{8, 4, 4, 512, 0.0F, 2}, Case{8, 4, 4, 512, 50.0F, 2},
+                        Case{16, 4, 2, 256, 0.0F, 4}, Case{24, 4, 4, 512, 0.0F, 6},
+                        Case{24, 4, 4, 512, 50.0F, 6}}) {
     SCOPED_TRACE(std::format("H{} KV{} O{} C{} SC{} G{}", tc.heads, tc.kv_heads, tc.owners,
                              tc.cells, tc.softcap, tc.expected_group));
     constexpr std::int64_t d = 256;

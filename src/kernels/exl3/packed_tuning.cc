@@ -191,8 +191,14 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     constexpr int kWideTieColumnTiles = 24;
     // Wider tile (shape 4 = 16x16x512) on area tie with shape 3 (16x32x256):
     // 2-4 bpw (including 2.5/3.5 half-bit) at >= 24 column tiles (n >= 12,288),
-    // and 6 bpw wide vocabulary heads (n >= 65,536, measured 1.017-1.019x faster
-    // non-overlapping on GB10).
+    // 3 bpw mul1 large decode matrices (max(k, n) >= 10,240, n >= 5,120; e.g.
+    // 17408x5120 and 5120x10240 where shape 4 beats shape 3 across rows 1..4 on
+    // GB10), and 6 bpw wide vocabulary heads (n >= 65,536, measured
+    // 1.017-1.019x faster non-overlapping on GB10).
+    const bool mul1_b3_wide = codebook == format::Codebook::kMul1 && !half_bit && bits == 3 &&
+                              std::max(k, n) >= 10240 && n >= 5120;
+    const int min_column_tiles = mul1_b3_wide ? 10 : kMinColumnTiles;
+    const int wide_tie_column_tiles = mul1_b3_wide ? 10 : kWideTieColumnTiles;
     const bool wider_on_tie = (bits >= 2 && bits <= 4) || (!half_bit && bits == 6 && n >= 65536);
     const auto better = [&](int a, int b) {  // is shape a preferred to shape b
       if (b == 0) return true;
@@ -200,14 +206,14 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
       const auto ib = static_cast<std::size_t>(b);
       const int ca = n / kTileN[ia];
       const int cb = n / kTileN[ib];
-      const bool wa = ca >= kMinColumnTiles;
-      const bool wb = cb >= kMinColumnTiles;
+      const bool wa = ca >= min_column_tiles;
+      const bool wb = cb >= min_column_tiles;
       const int area_a = kTileK[ia] * kTileN[ia];
       const int area_b = kTileK[ib] * kTileN[ib];
       if (wa != wb) return wa;
       if (wa) {
         if (area_a != area_b) return area_a > area_b;
-        return (wider_on_tie && std::min(ca, cb) >= kWideTieColumnTiles) ? ca < cb : ca > cb;
+        return (wider_on_tie && std::min(ca, cb) >= wide_tie_column_tiles) ? ca < cb : ca > cb;
       }
       return ca != cb ? ca > cb : area_a > area_b;
     };
@@ -401,6 +407,17 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
     const int groups = n / GemvColumns(1);
     if (groups >= wide_coresident / 2 && groups <= wide_coresident) {
       return GemvPlan{.config = 1, .blocks = groups};
+    }
+  }
+  // On GB10, 4-bit mul1 large decode products with n in [5120, 10240] and
+  // max(k, n) >= 10240 (e.g. 17408x5120, 5120x10240) run faster on wide GEMV
+  // (80-96 co-resident blocks) than on 48-block shape-3 GEMM across rows 1..4.
+  if (arch == 121 && codebook == format::Codebook::kMul1 && !half_bit && bits == 4 &&
+      std::max(k, n) >= 10240 && n >= 5120 && n <= 10240 && wide_coresident > 0) {
+    const int groups = n / GemvColumns(1);
+    const int blocks = std::min(groups, wide_coresident);
+    if (blocks >= wide_coresident / 2) {
+      return GemvPlan{.config = 1, .blocks = blocks};
     }
   }
   return std::nullopt;

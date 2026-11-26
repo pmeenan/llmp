@@ -3241,9 +3241,12 @@ TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
   };
   EXPECT_TRUE(accepts(121, Encoding::kF16, 1024));
   EXPECT_TRUE(accepts(121, Encoding::kF16, 8192));
-  // The row threshold: 1,023 loses to the unfused path.
+  // The row threshold: 1..16 take the fused decode vector path on GB10; 17..1,023 lose to unfused.
+  EXPECT_TRUE(accepts(121, Encoding::kF16, 1));
+  EXPECT_TRUE(accepts(121, Encoding::kF16, 4));
+  EXPECT_TRUE(accepts(121, Encoding::kF16, 16));
+  EXPECT_FALSE(accepts(121, Encoding::kF16, 17));
   EXPECT_FALSE(accepts(121, Encoding::kF16, 1023));
-  EXPECT_FALSE(accepts(121, Encoding::kF16, 1));
   // sm_86 (GDN86): from kGdnGateProductsSm86Rows, F16 weights only.
   // (Only where the build carries sm_86 SASS: the native one, not spark-native.)
   EXPECT_EQ(accepts(86, Encoding::kF16, 2048), kg::CompiledFor(86));

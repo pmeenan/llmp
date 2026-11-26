@@ -239,9 +239,10 @@ TEST(Exl3ValidateTest, DefaultPlanTakesTheLargestTileWithSixteenColumnTiles) {
   EXPECT_EQ(shape(6656, 19968, false, 1, 3), 4);
   EXPECT_EQ(shape(5120, 12288, false, 1, 2), 4);  // 24 column tiles of 512
   EXPECT_EQ(shape(5120, 12288, false, 16, 2), 4);
-  EXPECT_EQ(shape(5120, 10240, false, 1, 3), 3);  // 20 column tiles of 512: more columns
+  EXPECT_EQ(shape(5120, 10240, false, 1, 3), 4);  // 3 bpw mul1 large decode: 16x16x512
   EXPECT_EQ(shape(5120, 8192, false, 1, 2), 3);
-  EXPECT_EQ(shape(19968, 6656, false, 1, 3), 3);        // 13 column tiles of 512 only
+  EXPECT_EQ(shape(19968, 6656, false, 1, 3), 4);        // 3 bpw mul1 large decode: 16x16x512
+  EXPECT_EQ(shape(5120, 6144, false, 1, 3), 3);         // mid-size 3 bpw mul1 keeps shape 3
   EXPECT_EQ(shape(5120, 12288, false, 1, 2, true), 4);  // 2.5 bpw wide tie: 16x16x512
   EXPECT_EQ(shape(5376, 262144, false, 1, 6), 4);       // 6 bpw wide vocab head: 16x16x512
   EXPECT_EQ(shape(5376, 21504, false, 1, 6), 3);        // 6 bpw mid-width keeps shape 3
@@ -300,10 +301,15 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   ASSERT_TRUE(down2.has_value());
   EXPECT_EQ(down2->config, 1);
   EXPECT_EQ(down2->blocks, 84);
-  // 3 bpw keeps GEMM shape 3; n % 512 == 0 keeps GEMM shape 4; other arch keeps upstream.
+  // 3 bpw keeps GEMM; 4 bpw mul1 large decode (5120..10240) takes wide GEMV; 2 bpw with n % 512 == 0 keeps GEMM; other arch keeps upstream.
   EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5376, 3, 48, 96)
                    .has_value());
-  EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5120, 4, 48, 96)
+  const auto down4_5120 =
+      exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5120, 4, 48, 96);
+  ASSERT_TRUE(down4_5120.has_value());
+  EXPECT_EQ(down4_5120->config, 1);
+  EXPECT_EQ(down4_5120->blocks, 80);
+  EXPECT_FALSE(exl3::DeviceGemvPlan(121, llmp::format::Codebook::kMul1, 4, 21504, 5120, 2, 48, 96)
                    .has_value());
   EXPECT_FALSE(exl3::DeviceGemvPlan(86, llmp::format::Codebook::kMul1, 4, 21504, 5376, 4, 48, 96)
                    .has_value());
