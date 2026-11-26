@@ -90,6 +90,8 @@ enum class Encoding : std::uint16_t {
   kFp8Scaled,
   // PrismML 128-element 2-bit blocks (FP16 scale + 32 bytes of 2-bit codes).
   kPq2_0,
+  // Symmetric 16-bit 128-element blocks (FP32 scale + 128 I16 codes = 260 B).
+  kQ16_0,
 };
 
 // The parts a multi-part encoding stores: codes and their block scales, a

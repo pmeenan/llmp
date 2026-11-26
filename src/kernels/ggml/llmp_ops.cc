@@ -158,6 +158,8 @@ constinit std::array kTagGdnStep = std::to_array("llmp.gdn.step");
 constinit std::array kTagSinkhorn = std::to_array("llmp.hc.sinkhorn");
 constinit std::array kTagGdnGates = std::to_array("llmp.gdn.gates");
 constinit std::array kTagGdnOwnersConv = std::to_array("llmp.gdn.owners_conv");
+constinit std::array kTagQ16_0Decode = std::to_array("llmp.q16_0.decode");
+constinit std::array kTagQ16_0Store = std::to_array("llmp.q16_0.store");
 constinit std::array kTagGdnOwnersStep = std::to_array("llmp.gdn.owners_step");
 constinit std::array kTagVisibleTopK = std::to_array("llmp.visible_top_k");
 constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
@@ -335,6 +337,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagGdnGates.data(), LlmpOp::kGdnGates},
       {kTagGdnOwnersConv.data(), LlmpOp::kGdnOwnersConv},
       {kTagGdnOwnersStep.data(), LlmpOp::kGdnOwnersStep},
+      {kTagQ16_0Decode.data(), LlmpOp::kQ16_0Decode},
+      {kTagQ16_0Store.data(), LlmpOp::kQ16_0Store},
       {kTagGdnChunk.data(), LlmpOp::kGdnChunk},
       {kTagGdnGateProducts.data(), LlmpOp::kGdnGateProducts},
       {kTagSinkhorn.data(), LlmpOp::kSinkhorn},
@@ -888,6 +892,27 @@ ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
   return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], v->ne[2], 1},
                          {q, k, v, g, beta, state}, kTagGdnStep.data()),
                   {write_state ? 0 : 1});
+}
+
+ggml_tensor* Q16_0Decode(ggml_context* context, ggml_tensor* src) {
+  if (src == nullptr || src->type != GGML_TYPE_I16 || src->ne[0] <= 0 ||
+      src->ne[0] % kQ16_0BlockI16 != 0) {
+    return nullptr;
+  }
+  const std::int64_t ne0 = (src->ne[0] / kQ16_0BlockI16) * kQ16_0BlockElements;
+  return Custom(context, GGML_TYPE_F32, {ne0, src->ne[1], src->ne[2], src->ne[3]}, {src},
+                kTagQ16_0Decode.data());
+}
+
+ggml_tensor* Q16_0Store(ggml_context* context, ggml_tensor* cache, ggml_tensor* src,
+                        ggml_tensor* idx) {
+  if (cache == nullptr || src == nullptr || idx == nullptr) return nullptr;
+  ggml_tensor* t =
+      Custom(context, cache->type, {cache->ne[0], cache->ne[1], cache->ne[2], cache->ne[3]},
+             {cache, src, idx}, kTagQ16_0Store.data());
+  t->view_src = cache;
+  t->view_offs = 0;
+  return t;
 }
 
 namespace {
@@ -3181,21 +3206,23 @@ std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node) {
       return Rejected("llmp.gdn.step takes F32 operands");
     }
   }
-  // The state F32 or F16 (components/gdn.cc's state_encoding).
-  if (state == nullptr || (state->type != GGML_TYPE_F32 && state->type != GGML_TYPE_F16)) {
-    return Rejected("llmp.gdn.step takes an F32 or F16 state");
+  // The state F32, F16, or Q16_0 (stored as I16 [130, 128, heads]).
+  if (state == nullptr || (state->type != GGML_TYPE_F32 && state->type != GGML_TYPE_F16 &&
+                           state->type != GGML_TYPE_I16)) {
+    return Rejected("llmp.gdn.step takes an F32, F16, or Q16_0 state");
   }
   if (!IsF32(node) || AnyEmpty({node, q, k, v, g, beta, state}) ||
       !AllSane({node, q, k, v, g, beta, state}) || !AllCurrent({q, k, v})) {
     return Rejected("llmp.gdn.step on an empty, unmeasurable or stale tensor");
   }
   constexpr std::int64_t kS = 128;
+  const std::int64_t state_ne0 = state->type == GGML_TYPE_I16 ? kQ16_0BlockI16 : kS;
   const std::int64_t heads = v->ne[1];
   const std::int64_t tokens = v->ne[2];
   if (v->ne[0] != kS || v->ne[3] != 1 || !ggml_are_same_shape(q, k) || q->ne[0] != kS ||
       q->ne[2] != tokens || q->ne[3] != 1 || q->ne[1] <= 0 || heads % q->ne[1] != 0 ||
       !Shaped(g, 1, heads, tokens) || !Shaped(beta, 1, heads, tokens) ||
-      !Shaped(state, kS, kS, heads) || !Shaped(node, kS, heads, tokens) || tokens < 1 ||
+      !Shaped(state, state_ne0, kS, heads) || !Shaped(node, kS, heads, tokens) || tokens < 1 ||
       tokens > kGatedDeltaNetLanesTokens || heads > 65535) {
     return Rejected(
         "llmp.gdn.step takes one sequence of 128-wide heads, a scalar gate and at most 16 "
@@ -3212,7 +3239,9 @@ std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node) {
       return Rejected("llmp.gdn.step operands at misaligned addresses");
     }
   }
-  if (!Aligned(state, ggml_type_size(state->type))) {
+  const std::size_t state_align =
+      state->type == GGML_TYPE_I16 ? sizeof(float) : ggml_type_size(state->type);
+  if (!Aligned(state, state_align)) {
     return Rejected("llmp.gdn.step's state at a misaligned address");
   }
   // The state is written in place: nothing else it reads may share its
@@ -3233,15 +3262,18 @@ std::expected<void, KernelFailure> CheckOwnerStates(const ggml_tensor* node, std
                                                     std::initializer_list<const ggml_tensor*> reads,
                                                     std::int64_t elements, bool f16 = false) {
   const auto states = [&](std::size_t i) -> const ggml_tensor* { return node->src[first + i]; };
-  // F32, or (`f16`) every owner's F16: an F16 recurrent state.
+  // F32, or (`f16`) every owner's F16 or Q16_0 (I16): a recurrent state.
   const ggml_type type = states(0) != nullptr ? states(0)->type : GGML_TYPE_COUNT;
-  if (type != GGML_TYPE_F32 && (!f16 || type != GGML_TYPE_F16)) {
-    return Rejected("F32 owner states (or F16 recurrent states)");
+  if (type != GGML_TYPE_F32 && (!f16 || (type != GGML_TYPE_F16 && type != GGML_TYPE_I16))) {
+    return Rejected("F32 owner states (or F16/Q16_0 recurrent states)");
   }
+  const std::int64_t expected_elements =
+      type == GGML_TYPE_I16 ? (elements / kQ16_0BlockElements) * kQ16_0BlockI16 : elements;
+  const std::size_t align = type == GGML_TYPE_I16 ? sizeof(float) : ggml_type_size(type);
   for (std::size_t i = 0; i < count; ++i) {
     const ggml_tensor* s = states(i);
-    if (s == nullptr || s->type != type || ggml_nelements(s) != elements || !Packed(s) ||
-        AnyEmpty({s}) || !AllSane({s}) || !AllCurrent({s}) || !Aligned(s, ggml_type_size(type))) {
+    if (s == nullptr || s->type != type || ggml_nelements(s) != expected_elements || !Packed(s) ||
+        AnyEmpty({s}) || !AllSane({s}) || !AllCurrent({s}) || !Aligned(s, align)) {
       return Rejected("packed, current, aligned owner states of one type and the cohort's size");
     }
     if (!Disjoint(node, s, false)) return Rejected("an owner state overlaps the output");
@@ -3322,6 +3354,49 @@ std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node) {
   if (auto dense = CheckDense(node, {conv, g, beta}); !dense) return dense;
   return CheckOwnerStates(node, 3, static_cast<std::size_t>(*owners), {conv, g, beta},
                           kS * kS * heads, true);
+}
+
+std::expected<void, KernelFailure> CheckQ16_0Decode(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kQ16_0Decode, 1); !checked) return checked;
+  const ggml_tensor* src = node->src[0];
+  if (src == nullptr || src->type != GGML_TYPE_I16 || !IsF32(node) || AnyEmpty({node, src}) ||
+      !AllSane({node, src}) || !AllCurrent({src})) {
+    return Rejected("llmp.q16_0.decode takes packed I16 Q16_0 blocks into packed F32");
+  }
+  if (src->ne[0] % kQ16_0BlockI16 != 0 ||
+      node->ne[0] != (src->ne[0] / kQ16_0BlockI16) * kQ16_0BlockElements ||
+      node->ne[1] != src->ne[1] || node->ne[2] != src->ne[2] || node->ne[3] != src->ne[3] ||
+      std::cmp_greater(ggml_nelements(node) / kQ16_0BlockElements, kInt32Max) || !Packed(src) ||
+      !Packed(node) || !Aligned(src, sizeof(float)) || !Aligned(node, sizeof(float)) ||
+      !Disjoint(node, src, false)) {
+    return Rejected("llmp.q16_0.decode shape, alignment, or overlap violation");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckQ16_0Store(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kQ16_0Store, 3); !checked) return checked;
+  const ggml_tensor* cache = node->src[0];
+  const ggml_tensor* src = node->src[1];
+  const ggml_tensor* idx = node->src[2];
+  if (cache == nullptr || src == nullptr || idx == nullptr || cache->type != GGML_TYPE_I16 ||
+      !IsF32(src) || (idx->type != GGML_TYPE_I32 && idx->type != GGML_TYPE_I64) ||
+      AnyEmpty({node, cache, src, idx}) || !AllSane({node, cache, src, idx}) ||
+      !AllCurrent({cache, src, idx})) {
+    return Rejected("llmp.q16_0.store takes Q16_0 I16 cache, F32 src, and I32/I64 indices");
+  }
+  if (cache->ne[0] % kQ16_0BlockI16 != 0 ||
+      src->ne[0] != (cache->ne[0] / kQ16_0BlockI16) * kQ16_0BlockElements ||
+      cache->ne[2] != src->ne[2] || cache->ne[3] != src->ne[3] || src->ne[1] != idx->ne[0] ||
+      src->ne[2] % idx->ne[1] != 0 || src->ne[3] % idx->ne[2] != 0 || idx->ne[3] != 1 ||
+      std::cmp_greater(src->ne[0] / kQ16_0BlockElements, kInt32Max) || src->ne[1] > 65535 ||
+      src->ne[2] * src->ne[3] > 65535 || !Packed(cache) || !Packed(src) || !Packed(idx) ||
+      !Aligned(cache, sizeof(float)) || !Aligned(src, sizeof(float)) ||
+      !Aligned(idx, ggml_type_size(idx->type)) || !Disjoint(cache, src, false) ||
+      !Disjoint(cache, idx, false)) {
+    return Rejected("llmp.q16_0.store shape, alignment, or overlap violation");
+  }
+  return {};
 }
 
 namespace {

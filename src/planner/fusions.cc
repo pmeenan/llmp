@@ -1467,8 +1467,11 @@ std::optional<Match> GdnStepMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const TensorId state = c.node(sr).src[0];
-  if (c.producer(state).key != Prim(Op::kState) ||
-      c.tensor(state).format.encoding != (widen.valid() ? Encoding::kF16 : Encoding::kF32)) {
+  const Encoding state_enc = c.tensor(state).format.encoding;
+  const bool widened_ok = widen.valid()
+                              ? (state_enc == Encoding::kF16 || state_enc == Encoding::kQ16_0)
+                              : (state_enc == Encoding::kF32);
+  if (c.producer(state).key != Prim(Op::kState) || !widened_ok) {
     return std::nullopt;
   }
   Building b(c);

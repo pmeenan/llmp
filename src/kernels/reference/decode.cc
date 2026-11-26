@@ -243,6 +243,23 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
       return {};
     }
     case Layout::kGgmlBlocks: {
+      if (f.encoding == Encoding::kQ16_0) {
+        const auto q16_block = format::BlockStructOf(Encoding::kQ16_0);
+        if (!q16_block) {
+          return std::unexpected(DecodeError::kUnsupported);
+        }
+        const std::uint64_t row_bytes = k / q16_block->elements * q16_block->bytes;
+        const Bytes row = p.data.subspan(r * row_bytes, row_bytes);
+        for (std::uint64_t b = 0; b < k / q16_block->elements; ++b) {
+          const Bytes x = row.subspan(b * q16_block->bytes, q16_block->bytes);
+          const float scale = Load<float>(x, 0);
+          for (std::uint64_t j = 0; j < q16_block->elements; ++j) {
+            const auto q = Load<std::int16_t>(x, 4 + (j * 2));
+            y[(b * q16_block->elements) + j] = static_cast<float>(q) * scale;
+          }
+        }
+        return {};
+      }
       if (f.encoding == Encoding::kPq2_0) {
         const auto pq2_block = format::BlockStructOf(Encoding::kPq2_0);
         if (!pq2_block) {
@@ -561,7 +578,8 @@ bool CanDecodeOnCpu(const format::TensorFormat& format) {
     }
     case Layout::kGgmlBlocks: {
       if (format.encoding == Encoding::kMxfp4 || format.encoding == Encoding::kQ8_1 ||
-          format.encoding == Encoding::kQ8_K || format.encoding == Encoding::kPq2_0) {
+          format.encoding == Encoding::kQ8_K || format.encoding == Encoding::kPq2_0 ||
+          format.encoding == Encoding::kQ16_0) {
         return true;
       }
       const format::EncodingInfo& info = format::Info(format.encoding);
@@ -675,6 +693,29 @@ std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
         std::memcpy(out.data() + (2 * i), &v, 2);
       }
       return {};
+    case Encoding::kQ16_0: {
+      const std::size_t nb = rows.size() / 128;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const float* x = rows.data() + (b * 128);
+        std::byte* y = out.data() + (b * 260);
+        float amax = 0.0f;
+        for (std::size_t j = 0; j < 128; ++j) {
+          amax = std::max(amax, std::fabs(x[j]));
+        }
+        const bool valid = amax > 1e-30f && std::isfinite(amax);
+        const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+        const float inv = valid ? (32767.0f / amax) : 0.0f;
+        std::memcpy(y, &sc, sizeof(float));
+        for (std::size_t j = 0; j < 128; ++j) {
+          const auto q = (valid && std::isfinite(x[j]))
+                             ? static_cast<std::int16_t>(
+                                   std::nearbyint(std::clamp(x[j] * inv, -32767.0f, 32767.0f)))
+                             : std::int16_t{0};
+          std::memcpy(y + 4 + (j * 2), &q, sizeof(std::int16_t));
+        }
+      }
+      return {};
+    }
     case Encoding::kPq2_0: {
       const std::size_t nb = rows.size() / 128;
       for (std::size_t b = 0; b < nb; ++b) {

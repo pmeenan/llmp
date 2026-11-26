@@ -592,9 +592,17 @@ __global__ void MoeCombineKernel(const void* __restrict__ down_raw,
 // __restrict__: llmp.gdn.step passes the same state for both (each lane
 // reads its rows into registers before any is written, and writes only
 // its own).
-// The recurrent state's elements: F32, or F16 (components/gdn.cc's
-// state_encoding, as ExLlamaV3 keeps it), widened on load and rounded to
-// nearest once a pass on store; the arithmetic is F32 either way.
+// Symmetric 16-bit 128-element block for GDN recurrent state (Q16_0):
+// 1 FP32 scale (absmax / 32767) + 128 signed 16-bit codes.
+struct alignas(4) GdnBlockQ16_0 {
+  float scale;
+  short qs[128];
+};
+static_assert(sizeof(GdnBlockQ16_0) == kQ16_0BlockBytes);
+
+// The recurrent state's elements: F32, F16, or Q16_0 (components/gdn.cc's
+// state_encoding), widened on load and rounded to nearest once a pass on
+// store; the arithmetic is F32 either way.
 __device__ __forceinline__ float GdnStateLoad(const float* p) { return __ldcs(p); }
 __device__ __forceinline__ float GdnStateLoad(const __half* p) {
   return __half2float(__ushort_as_half(__ldcs(reinterpret_cast<const unsigned short*>(p))));
@@ -618,6 +626,7 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
   constexpr int kLanes = 32 / kColumns;  // lanes_per_col
   constexpr int kRows = kSk / kLanes;    // rows_per_lane
   static_assert(32 % kColumns == 0 && kSk % kLanes == 0);
+  static_assert(kSk == 128 || !std::is_same_v<TState, GdnBlockQ16_0>);
   const int lane = static_cast<int>(threadIdx.x);
   const int lane_in_col = lane % kLanes;
   const int col =
@@ -625,13 +634,23 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
        (lane / kLanes));
   const bool live = col < sv;
   float s[kRows];
-  const TState* s0 = state_in + (static_cast<std::int64_t>(h) * kSk * sv);
+  if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+    const GdnBlockQ16_0* blk = state_in + (static_cast<std::int64_t>(h) * sv) + col;
+    const float sc = live ? __ldcs(&blk->scale) : 0.0f;
 #pragma unroll
-  for (int r = 0; r < kRows; ++r) {
-    s[r] =
-        live
-            ? GdnStateLoad(s0 + (static_cast<std::int64_t>(col) * kSk) + (r * kLanes) + lane_in_col)
-            : 0.0f;
+    for (int r = 0; r < kRows; ++r) {
+      s[r] =
+          live ? static_cast<float>(__ldcs(&blk->qs[(r * kLanes) + lane_in_col])) * sc : 0.0f;
+    }
+  } else {
+    const TState* s0 = state_in + (static_cast<std::int64_t>(h) * kSk * sv);
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      s[r] = live
+                 ? GdnStateLoad(s0 + (static_cast<std::int64_t>(col) * kSk) + (r * kLanes) +
+                                lane_in_col)
+                 : 0.0f;
+    }
   }
   float* attn = dst + (static_cast<std::int64_t>(h) * sv);
   // Each token's inputs are loaded a token ahead, so that the loads' latency
@@ -700,14 +719,97 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
     }
     attn += static_cast<std::int64_t>(sv) * heads;
   }
-  if (state_out == nullptr || !live) {
+  if (state_out == nullptr) {
     return;  // a verify's step: its state is the commit's to write
   }
-  TState* s1 = state_out + (static_cast<std::int64_t>(h) * kSk * sv);
+  if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+    float amax = 0.0f;
 #pragma unroll
-  for (int r = 0; r < kRows; ++r) {
-    GdnStateStore(s1 + (static_cast<std::int64_t>(col) * kSk) + (r * kLanes) + lane_in_col, s[r]);
+    for (int r = 0; r < kRows; ++r) {
+      amax = fmaxf(amax, fabsf(s[r]));
+    }
+#pragma unroll
+    for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, kLanes));
+    }
+    if (!live) return;
+    const bool valid = amax > 1e-30f && isfinite(amax);
+    const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+    const float inv = valid ? (32767.0f / amax) : 0.0f;
+    GdnBlockQ16_0* blk = state_out + (static_cast<std::int64_t>(h) * sv) + col;
+    if (lane_in_col == 0) {
+      __stcs(&blk->scale, sc);
+    }
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const short q = (valid && isfinite(s[r]))
+                          ? static_cast<short>(
+                                __float2int_rn(fminf(fmaxf(s[r] * inv, -32767.0f), 32767.0f)))
+                          : static_cast<short>(0);
+      __stcs(&blk->qs[(r * kLanes) + lane_in_col], q);
+    }
+  } else {
+    if (!live) return;
+    TState* s1 = state_out + (static_cast<std::int64_t>(h) * kSk * sv);
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      GdnStateStore(s1 + (static_cast<std::int64_t>(col) * kSk) + (r * kLanes) + lane_in_col, s[r]);
+    }
   }
+}
+
+__global__ void Q16_0DecodeKernel(const GdnBlockQ16_0* __restrict__ src, float* __restrict__ dst,
+                                  std::int64_t n_blocks) {
+  const std::int64_t b = static_cast<std::int64_t>(blockIdx.x);
+  if (b >= n_blocks) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const GdnBlockQ16_0* blk = src + b;
+  const float sc = __ldg(&blk->scale);
+  dst[(b * 128) + tid] = static_cast<float>(__ldg(&blk->qs[tid])) * sc;
+}
+
+template <typename TIdx>
+__global__ void Q16_0StoreKernel(GdnBlockQ16_0* __restrict__ cache, const float* __restrict__ src,
+                                 const TIdx* __restrict__ idx, std::int64_t blocks_per_row,
+                                 std::int64_t cells, std::int64_t rows, std::int64_t ne2,
+                                 std::int64_t idx_ne1, std::int64_t idx_ne2) {
+  const std::int64_t b = static_cast<std::int64_t>(blockIdx.x);
+  const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
+  const std::int64_t plane = static_cast<std::int64_t>(blockIdx.z);
+  const std::int64_t i2 = plane % ne2;
+  const std::int64_t i3 = plane / ne2;
+  const std::int64_t idx_off =
+      row + ((i2 % idx_ne1) * rows) + ((i3 % idx_ne2) * rows * idx_ne1);
+  const std::int64_t cell = static_cast<std::int64_t>(idx[idx_off]);
+  if (cell < 0 || cell >= cells) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const float val = src[(((plane * rows) + row) * blocks_per_row + b) * 128 + tid];
+  float amax = fabsf(val);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+  }
+  __shared__ float warp_max[4];
+  if ((tid & 31) == 0) warp_max[tid >> 5] = amax;
+  __syncthreads();
+  if (tid < 4) amax = warp_max[tid];
+  if (tid < 32) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    if (tid == 0) warp_max[0] = amax;
+  }
+  __syncthreads();
+  amax = warp_max[0];
+  const bool valid = amax > 1e-30f && isfinite(amax);
+  const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+  const float inv = valid ? (32767.0f / amax) : 0.0f;
+  GdnBlockQ16_0* blk = cache + (((plane * cells) + cell) * blocks_per_row) + b;
+  if (tid == 0) blk->scale = sc;
+  const short q = (valid && isfinite(val))
+                      ? static_cast<short>(
+                            __float2int_rn(fminf(fmaxf(val * inv, -32767.0f), 32767.0f)))
+                      : static_cast<short>(0);
+  blk->qs[tid] = q;
 }
 
 template <int kColumns, int kSk = 128, typename TState = float>
@@ -3976,6 +4078,8 @@ std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor
     };
     if (node->src[5]->type == GGML_TYPE_F16) {
       launch_with(static_cast<__half*>(node->src[5]->data));
+    } else if (node->src[5]->type == GGML_TYPE_I16) {
+      launch_with(static_cast<GdnBlockQ16_0*>(node->src[5]->data));
     } else {
       launch_with(static_cast<float*>(node->src[5]->data));
     }
@@ -4153,8 +4257,47 @@ std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_
     };
     if (node->src[3]->type == GGML_TYPE_F16) {
       launch_with(static_cast<__half*>(nullptr));
+    } else if (node->src[3]->type == GGML_TYPE_I16) {
+      launch_with(static_cast<GdnBlockQ16_0*>(nullptr));
     } else {
       launch_with(static_cast<float*>(nullptr));
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunQ16_0Decode(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckQ16_0Decode(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const std::int64_t n_blocks = ggml_nelements(node) / 128;
+    Q16_0DecodeKernel<<<static_cast<unsigned>(n_blocks), 128, 0, context.stream()>>>(
+        static_cast<const GdnBlockQ16_0*>(node->src[0]->data), static_cast<float*>(node->data),
+        n_blocks);
+  });
+}
+
+std::expected<void, KernelFailure> RunQ16_0Store(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckQ16_0Store(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* cache = node->src[0];
+    const ggml_tensor* src = node->src[1];
+    const ggml_tensor* idx = node->src[2];
+    const std::int64_t blocks_per_row = src->ne[0] / 128;
+    const std::int64_t cells = cache->ne[1];
+    const std::int64_t rows = src->ne[1];
+    const std::int64_t ne2 = src->ne[2];
+    const std::int64_t planes = ne2 * src->ne[3];
+    const dim3 grid(static_cast<unsigned>(blocks_per_row), static_cast<unsigned>(rows),
+                    static_cast<unsigned>(planes));
+    if (idx->type == GGML_TYPE_I64) {
+      Q16_0StoreKernel<std::int64_t><<<grid, 128, 0, context.stream()>>>(
+          static_cast<GdnBlockQ16_0*>(cache->data), static_cast<const float*>(src->data),
+          static_cast<const std::int64_t*>(idx->data), blocks_per_row, cells, rows, ne2,
+          idx->ne[1], idx->ne[2]);
+    } else {
+      Q16_0StoreKernel<std::int32_t><<<grid, 128, 0, context.stream()>>>(
+          static_cast<GdnBlockQ16_0*>(cache->data), static_cast<const float*>(src->data),
+          static_cast<const std::int32_t*>(idx->data), blocks_per_row, cells, rows, ne2,
+          idx->ne[1], idx->ne[2]);
     }
   });
 }

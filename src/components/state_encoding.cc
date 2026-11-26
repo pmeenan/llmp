@@ -195,6 +195,7 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
 std::optional<format::Encoding> RecurrentStateEncodingOf(std::string_view name) {
   if (name == "f32") return format::Encoding::kF32;
   if (name == "f16") return format::Encoding::kF16;
+  if (name == "q16_0") return format::Encoding::kQ16_0;
   return std::nullopt;
 }
 
@@ -236,6 +237,8 @@ std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& mo
     name = "f16";
   } else if (encoding == format::Encoding::kF32) {
     name = "f32";
+  } else if (encoding == format::Encoding::kQ16_0) {
+    name = "q16_0";
   }
   if (name.empty()) return std::unexpected("unknown recurrent state encoding");
   for (auto& stage : model.stages) {
@@ -247,10 +250,21 @@ std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& mo
         result = std::unexpected(std::format("{} does not keep a {} state", component.kind, name));
         return;
       }
+      const auto* head_dim = component.Find("head_dim");
+      const auto* head_dim_val =
+          head_dim != nullptr ? std::get_if<std::int64_t>(&head_dim->value) : nullptr;
+      const bool head_dim_div128 = head_dim_val == nullptr || (*head_dim_val % 128 == 0);
+      if (encoding == format::Encoding::kQ16_0 && !head_dim_div128) {
+        result = std::unexpected("q16_0 state_encoding requires head_dim divisible by 128");
+        return;
+      }
+      const std::string_view default_name = (!head_dim_div128 && param->choices.front() == "q16_0")
+                                                ? std::string_view("f32")
+                                                : param->choices.front();
       const auto at = std::ranges::lower_bound(component.params, std::string_view("state_encoding"),
                                                {}, &spec::Param::name);
       const bool present = at != component.params.end() && at->name == "state_encoding";
-      if (name == param->choices.front()) {
+      if (name == default_name) {
         if (present) component.params.erase(at);
       } else if (present) {
         at->value = std::string(name);

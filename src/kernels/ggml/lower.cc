@@ -1155,14 +1155,20 @@ std::expected<void, KernelFailure> Lowering::Matches(const ir::TensorDesc& want,
   // only tensors Matches takes in a type differing from the IR's.
   const bool f16_q = want.format.encoding == Encoding::kF32 && got->type == GGML_TYPE_F16 &&
                      f16_queries_.contains(got);
+  const bool q16_0 = want.format.encoding == Encoding::kQ16_0 && got->type == GGML_TYPE_I16 &&
+                     want.ne(0) % 128 == 0;
   const std::uint64_t scale = f16_q ? 2 : 1;
-  bool same = (type.has_value() && got->type == *type) || f16_q;
+  bool same = (type.has_value() && got->type == *type) || f16_q || q16_0;
   for (std::size_t d = 0; d < 4 && same; ++d) {
-    same = static_cast<std::uint64_t>(got->ne[d]) == want.ne(d);
+    const std::uint64_t want_ne =
+        (q16_0 && d == 0) ? (want.ne(0) / static_cast<std::uint64_t>(kQ16_0BlockElements)) *
+                                static_cast<std::uint64_t>(kQ16_0BlockI16)
+                          : want.ne(d);
+    same = static_cast<std::uint64_t>(got->ne[d]) == want_ne;
     // Singleton storage-unit strides have no observable displacement. GGML
     // fixes nb[0] to its type size and uses canonical inactive view strides.
     // Every live-axis stride remains exact, including the F16 query scale.
-    if (same && want.nb.at(0) != 0 && ObservableStride(want, d))
+    if (same && want.nb.at(0) != 0 && ObservableStride(want, d) && !(q16_0 && d == 0))
       same = want.nb.at(d) % scale == 0 &&
              static_cast<std::uint64_t>(got->nb[d]) == want.nb.at(d) / scale;
   }
@@ -1191,7 +1197,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
       return MakeParts(out, d, *at->second);
     }
   }
-  const auto type = TypeOf(d.format.encoding);
+  const bool q16_0_state =
+      n.key.op == Op::kState && d.format.encoding == Encoding::kQ16_0 && d.ne(0) % 128 == 0;
+  const auto type =
+      q16_0_state ? std::optional<ggml_type>{GGML_TYPE_I16} : TypeOf(d.format.encoding);
   if (!prim.valid() || !type) return Refused("a leaf of no primitive tensor or GGML type");
   const bool blocks = d.format.layout == format::Layout::kGgmlBlocks ||
                       d.format.layout == format::Layout::kGgmlNvfp4Blocks;
@@ -1200,6 +1209,11 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
   }
   std::array<std::int64_t, 4> ne{};
   for (std::size_t i = 0; i < 4; ++i) ne.at(i) = static_cast<std::int64_t>(d.ne(i));
+  if (q16_0_state) {
+    ne.at(0) =
+        static_cast<std::int64_t>((d.ne(0) / static_cast<std::uint64_t>(kQ16_0BlockElements)) *
+                                  static_cast<std::uint64_t>(kQ16_0BlockI16));
+  }
   const int rank = std::max<int>(1, d.shape().rank);
   if (n.key.op == Op::kInput) {
     if (!in_.token) {
@@ -1917,7 +1931,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       return view;
     }
     case Op::kReshape: {
-      ggml_tensor* reshaped = ggml_reshape_4d(c_, s[0], ne(0), ne(1), ne(2), ne(3));
+      const std::int64_t r0 = out.format.encoding == Encoding::kQ16_0
+                                  ? (ne(0) / kQ16_0BlockElements) * kQ16_0BlockI16
+                                  : ne(0);
+      ggml_tensor* reshaped = ggml_reshape_4d(c_, s[0], r0, ne(1), ne(2), ne(3));
       if (f16_queries_.contains(s[0])) f16_queries_.insert(reshaped);
       return reshaped;
     }
@@ -2217,6 +2234,9 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       return result;
     }
     case Op::kCacheStore:
+      if (graph.tensor(n.src[0]).format.encoding == Encoding::kQ16_0) {
+        return Q16_0Store(c_, s[0], s[1], s[2]);
+      }
       // GGML lists the rows, the indices, then the cache.
       return ggml_set_rows(c_, s[0], s[1], s[2]);
     case Op::kAttention: {
@@ -7089,6 +7109,13 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         Node(t, id);
         return {};
       }
+      if (impl == kQ16_0DecodeName) {
+        ggml_tensor* t = Q16_0Decode(c_, src(0));
+        if (!t) return Refused("llmp.q16_0.decode operand");
+        made_.at(n.out[0].v) = t;
+        Node(t, id);
+        return {};
+      }
       break;
     case Op::kPrepare:
       if (ir::PreparedRows(out.format)) {
@@ -7543,9 +7570,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::GdnStepParams>();
       const ir::TensorDesc& q = desc(0);
       const ir::TensorDesc& v = desc(2);
-      ggml_tensor* state = ggml_reshape_4d(c_, src(5), static_cast<std::int64_t>(q.ne(0)),
-                                           static_cast<std::int64_t>(v.ne(0)),
-                                           static_cast<std::int64_t>(v.ne(1)), 1);
+      const std::int64_t state_ne0 = desc(5).format.encoding == Encoding::kQ16_0
+                                         ? kQ16_0BlockI16
+                                         : static_cast<std::int64_t>(q.ne(0));
+      ggml_tensor* state =
+          ggml_reshape_4d(c_, src(5), state_ne0, static_cast<std::int64_t>(v.ne(0)),
+                          static_cast<std::int64_t>(v.ne(1)), 1);
       Node(state, id);
       ggml_tensor* t = GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write);
       Node(t, id);
@@ -9059,6 +9089,12 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kGdnOwnersStep:
             valid = CheckGdnOwnersStep(node);
+            break;
+          case LlmpOp::kQ16_0Decode:
+            valid = CheckQ16_0Decode(node);
+            break;
+          case LlmpOp::kQ16_0Store:
+            valid = CheckQ16_0Store(node);
             break;
           case LlmpOp::kGdnChunk:
             valid = CheckGdnChunk(node);

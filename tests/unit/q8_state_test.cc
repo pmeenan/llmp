@@ -396,6 +396,7 @@ TEST(Q8StateTest, RecurrentStateEncodingSetsTheGdnStateContract) {
   const auto source = model;
   EXPECT_EQ(RecurrentStateEncodingOf("f16"), Encoding::kF16);
   EXPECT_EQ(RecurrentStateEncodingOf("f32"), Encoding::kF32);
+  EXPECT_EQ(RecurrentStateEncodingOf("q16_0"), Encoding::kQ16_0);
   EXPECT_FALSE(RecurrentStateEncodingOf("bf16").has_value());
   const auto bytes = RecurrentStateEncodingBytes(model);
   ASSERT_TRUE(bytes.has_value()) << bytes.error();
@@ -408,11 +409,15 @@ TEST(Q8StateTest, RecurrentStateEncodingSetsTheGdnStateContract) {
     EXPECT_EQ(contract.tensors.size(), 2U);
     return contract.tensors.at(1);
   };
-  // The default (F32) leaves the stored spec's bytes as they were.
+  // Unset on head_dim=16 falls back to F32; explicit f32 keeps the digest unchanged,
+  // and explicit q16_0 is refused cleanly.
+  EXPECT_EQ(recurrent().encoding, Encoding::kF32);
+  EXPECT_EQ(recurrent().cell_bytes, 16U * 16U * 4U * 4U);
   ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF32).has_value());
   EXPECT_EQ(model.Digest(), source.Digest());
   EXPECT_EQ(recurrent().encoding, Encoding::kF32);
   EXPECT_EQ(recurrent().cell_bytes, 16U * 16U * 4U * 4U);
+  EXPECT_FALSE(ApplyRecurrentStateEncoding(model, Encoding::kQ16_0).has_value());
   ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF16).has_value());
   EXPECT_NE(model.Digest(), source.Digest());
   const auto* p = model.stages[0].layers[0].components[0].Find("state_encoding");
@@ -423,10 +428,34 @@ TEST(Q8StateTest, RecurrentStateEncodingSetsTheGdnStateContract) {
   EXPECT_EQ(recurrent().encoding, Encoding::kF16);
   EXPECT_EQ(recurrent().cell_bytes, 16U * 16U * 4U * 2U);  // half the F32 state
   EXPECT_EQ(WithoutKvCacheEncoding(model), source);
-  // Another encoding than the component keeps refuses; the default removes it.
+  // Another encoding than the component keeps refuses; the effective default (f32) removes it.
   EXPECT_FALSE(ApplyRecurrentStateEncoding(model, Encoding::kBF16).has_value());
   ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF32).has_value());
   EXPECT_EQ(model, source);
+
+  // Q16_0 (128-element per-column scaled INT16 blocks, 260 B/block) is the default for
+  // head_dim % 128 == 0; explicit f32 overrides it.
+  std::vector<Param> gdn128{P("a_log", B(true)),   P("conv", I(4)),    P("eps", R(1e-6)),
+                            P("head_dim", I(128)), P("k_heads", I(2)), P("v_heads", I(4))};
+  spec::ModelSpec model128 = source;
+  model128.stages[0].layers[0].components[0].params = gdn128;
+  const auto source128 = model128;
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model128, Encoding::kQ16_0).has_value());
+  EXPECT_EQ(model128.Digest(), source128.Digest());
+  const auto inst128 =
+      MakeInstance(model128.stages[0].layers[0].components[0], kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(inst128.has_value()) << inst128.error();
+  const auto contract128 = inst128->def->state(*inst128);
+  const auto& rec128 = contract128.tensors.at(1);
+  EXPECT_EQ(rec128.encoding, Encoding::kQ16_0);
+  EXPECT_EQ(rec128.cell_bytes, 128U * 4U * 260U);
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model128, Encoding::kF32).has_value());
+  EXPECT_EQ(WithoutKvCacheEncoding(model128), source128);
+  const auto inst128_f32 =
+      MakeInstance(model128.stages[0].layers[0].components[0], kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(inst128_f32.has_value()) << inst128_f32.error();
+  const auto contract128_f32 = inst128_f32->def->state(*inst128_f32);
+  EXPECT_EQ(contract128_f32.tensors.at(1).encoding, Encoding::kF32);
 }
 
 TEST(Q8StateTest, ApplyKvCacheEncodingQwen38WithMtpAndExemptComponents) {

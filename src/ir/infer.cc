@@ -635,13 +635,16 @@ Out InferConvert(const Ctx& c) {
   if (r == nullptr) {
     return Fail(GraphError::kArity, c, "a cast needs its encoding");
   }
-  // A GGML block tensor (a quantized KV cache's cells) decodes to F16: its
-  // values as the encoding defines them, rounded to F16.
+  // A GGML block tensor (a quantized KV cache's cells or a block-scaled
+  // recurrent state) decodes to F16 or F32: its values as the encoding defines
+  // them, rounded to the target float.
   const bool decode =
-      format::IsBlockStructs(a.format.layout) && r->format.encoding == Encoding::kF16;
+      format::IsBlockStructs(a.format.layout) &&
+      (r->format.encoding == Encoding::kF16 || r->format.encoding == Encoding::kF32);
   LLMP_TRY(Want((a.format.layout == format::Layout::kDense || decode) &&
                     DenseEncoding(r->format.encoding) && r->format.layout == format::Layout::kDense,
-                c, "casts a dense tensor to a dense encoding, or decodes block structs to F16"));
+                c,
+                "casts a dense tensor to a dense encoding, or decodes block structs to F16/F32"));
   return One(Fresh(a.shape(), r->format.encoding), false);
 }
 

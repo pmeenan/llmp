@@ -6211,6 +6211,30 @@ TEST(PlannerPatternCoverageTest, GdnStepTakesAnF16StatesWidening) {
   }
 }
 
+TEST(PlannerPatternCoverageTest, GdnStepTakesAQ16_0StatesWidening) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.gdn_step", Any(ir::Fused(FusedKind::kGdnStep))));
+  const auto registry = Registry(std::move(implementations));
+  ir::Builder b;
+  const auto q = b.Input(F32({128, 2, 1, 1}));
+  const auto k = b.Input(F32({128, 2, 1, 1}));
+  const auto v = b.Input(F32({128, 4, 1, 1}));
+  const auto g = b.Input(F32({1, 4, 1, 1}));
+  const auto beta = b.Input(F32({1, 4, 1, 1}));
+  const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+  const format::TensorFormat state_fmt{.encoding = Encoding::kQ16_0,
+                                       .layout = format::Layout::kGgmlBlocks,
+                                       .shape = ir::ShapeOf({128 * 128 * 4, 1})};
+  const auto state = b.State(state_fmt, ir::StateRef{.tensor = 1});
+  const auto wide = b.Convert(b.Reshape(state, ir::ShapeOf({128, 128, 4, 1})), Encoding::kF32);
+  const auto step = b.GatedDeltaNet(q, k, v, g, beta, wide);
+  b.CacheStore(state, b.Reshape(step[1], ir::ShapeOf({128 * 128 * 4, 1})), idx);
+  b.Output(step[0]);
+  auto graph = Finish(b);
+  CheckRegisteredRewrite("gdn_step", graph, registry, true);
+  CheckMatcherRewrites("gdn_step", graph, registry);
+}
+
 // gdn_owners: one Gated DeltaNet layer's decode chains as round 0 leaves
 // them (gdn_conv's and gdn_step's), per owner, become the owner cohort's
 // two kernels (groups of kGdnOwnersMax), tiled and key-grouped; a chain

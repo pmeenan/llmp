@@ -641,21 +641,20 @@ fp8_activation_encoding = "bf16"   # W8A16 instead of the declared W8A8
 
 `[models.NAME] recurrent_state_encoding` chooses how Gated DeltaNet
 recurrent state (`attention.gdn`'s `state_encoding`) is stored (slice
-Q35-C8). The default is `"f32"`, which is also what an unset key gives.
-`"f16"` stores the state the way ExLlamaV3 does: every kernel still computes in F32
-and rounds the state once a pass. That includes the decode step, the owners'
-cohort step and the prefill paths, which run on a widened F32 copy.
-The setting halves the state's bytes and spill size, and the
-recurrence runs 2.1 times faster on Qwen3.8-27B EXL3 at C4. It is a
-quality-for-speed mode, off by default (D-108), because at 9,216 tokens it
-moved some checkpoints measurably further from the BF16 truth than F32 does
-([report](experiments/m35-q35c8/README.md)). The kept-state layout ID
-includes the encoding, so a conversation kept under the other encoding is
-refused, never reinterpreted. Compositions refuse the key, and a model
-without GDN components is unchanged by it.
+Q35-C8 and Track 2A). The default when `head_dim % 128 == 0` is `"q16_0"`
+(per-column 128-element symmetric 16-bit blocks with an FP32 scale, 260 B/block,
+15-bit mantissa + full FP32 dynamic range, 2.03 B/element), falling back to
+`"f32"` for smaller head dimensions. `"f32"` selects full FP32 storage, and
+`"f16"` stores raw FP16 as ExLlamaV3 does (quality-for-speed opt-in, D-108).
+Every kernel still computes in F32 and rounds the state once a pass. That
+includes the decode step, the owners' cohort step and the prefill paths, which
+run on a widened F32 copy. The kept-state layout ID includes the encoding, so a
+conversation kept under another encoding is refused, never reinterpreted.
+Compositions refuse the key, and a model without GDN components is unchanged by
+it.
 
 ```toml
-recurrent_state_encoding = "f16"   # FP16 GDN state (opt-in)
+recurrent_state_encoding = "f32"   # full FP32 GDN state (opt-out from q16_0 default)
 ```
 
 Users bring any model, so no setting is chosen for a named checkpoint

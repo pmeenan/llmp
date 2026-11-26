@@ -207,6 +207,8 @@ enum class LlmpOp : std::uint8_t {
   kSsmChunk,
   kSsmOwnersConv,
   kSsmOwnersScan,
+  kQ16_0Decode,
+  kQ16_0Store,
 };
 
 class LaunchContext;
@@ -784,6 +786,23 @@ std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_
 std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
+
+// Symmetric 16-bit 128-element block (Q16_0: FP32 scale + 128 I16 codes,
+// stored as kQ16_0BlockI16 I16 elements per block along ne[0]) decode to F32
+// and cache store.
+inline constexpr std::int64_t kQ16_0BlockElements = 128;
+inline constexpr std::uint64_t kQ16_0BlockBytes =
+    sizeof(float) + (static_cast<std::uint64_t>(kQ16_0BlockElements) * sizeof(std::int16_t));
+inline constexpr std::int64_t kQ16_0BlockI16 =
+    static_cast<std::int64_t>(kQ16_0BlockBytes / sizeof(std::int16_t));
+ggml_tensor* Q16_0Decode(ggml_context* context, ggml_tensor* src);
+std::expected<void, KernelFailure> CheckQ16_0Decode(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunQ16_0Decode(LaunchContext& launch, ggml_tensor* node);
+
+ggml_tensor* Q16_0Store(ggml_context* context, ggml_tensor* cache, ggml_tensor* src,
+                        ggml_tensor* idx);
+std::expected<void, KernelFailure> CheckQ16_0Store(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunQ16_0Store(LaunchContext& launch, ggml_tensor* node);
 
 // Mamba2 SSM fusions (ir kSsmGateNorm, kSsmChunk, kSsmOwnersConv, kSsmOwnersScan).
 inline constexpr int kSsmOwnersMax = 6;

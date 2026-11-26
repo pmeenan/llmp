@@ -49,6 +49,7 @@
 // llmp.gdn.chunk, GDNP2) are the planner's (G3b). Joined owners each run
 // their own convolution and recurrence over their rows.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -75,8 +76,9 @@ constexpr std::array<std::string_view, 2> kOutputGates{"sigmoid", "silu"};
 
 // The recurrent state's stored encoding (an alias's recurrent_state_encoding,
 // components/state_encoding.h): every kernel computes in F32 and rounds the
-// state once a pass. The first choice is the default.
-constexpr std::array<std::string_view, 2> kStateEncodings{"f32", "f16"};
+// state once a pass. The first choice ("q16_0") is the default when
+// head_dim % 128 == 0 (else "f32").
+constexpr std::array<std::string_view, 3> kStateEncodings{"q16_0", "f32", "f16"};
 
 constexpr std::array kParams{
     ParamSpec{.name = "output_gate",
@@ -181,21 +183,34 @@ struct Dims {
   std::uint64_t width, hk, hv, d, conv;
   float eps;
   std::string_view placement;
-  format::Encoding state;  // the recurrent state's stored encoding (F32 or F16)
-  std::uint64_t state_bytes() const { return state == format::Encoding::kF16 ? 2 : 4; }
+  format::Encoding state;  // the recurrent state's stored encoding (F32, F16, or Q16_0)
+  std::uint64_t state_cell_bytes() const {
+    if (state == format::Encoding::kQ16_0) return (d * d * hv / 128) * 260;
+    return d * d * hv * (state == format::Encoding::kF16 ? 2 : 4);
+  }
   std::uint64_t channels() const { return (2 * hk * d) + (hv * d); }
 };
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
-  return {
-      .width = in.stage.width,
-      .hk = static_cast<std::uint64_t>(p.Int("k_heads")),
-      .hv = static_cast<std::uint64_t>(p.Int("v_heads")),
-      .d = static_cast<std::uint64_t>(p.Int("head_dim")),
-      .conv = static_cast<std::uint64_t>(p.Int("conv")),
-      .eps = F32(p.Real("eps")),
-      .placement = p.Name("placement"),
-      .state = p.Name("state_encoding") == "f16" ? format::Encoding::kF16 : format::Encoding::kF32};
+  const std::uint64_t d = static_cast<std::uint64_t>(p.Int("head_dim"));
+  const bool explicit_enc = p.Given("state_encoding");
+  const std::string_view enc = p.Name("state_encoding");
+  format::Encoding state = format::Encoding::kF32;
+  if (!explicit_enc) {
+    state = (d % 128 == 0) ? format::Encoding::kQ16_0 : format::Encoding::kF32;
+  } else if (enc == "f16") {
+    state = format::Encoding::kF16;
+  } else if (enc == "q16_0") {
+    state = format::Encoding::kQ16_0;
+  }
+  return {.width = in.stage.width,
+          .hk = static_cast<std::uint64_t>(p.Int("k_heads")),
+          .hv = static_cast<std::uint64_t>(p.Int("v_heads")),
+          .d = d,
+          .conv = static_cast<std::uint64_t>(p.Int("conv")),
+          .eps = F32(p.Real("eps")),
+          .placement = p.Name("placement"),
+          .state = state};
 }
 
 bool Folded(const Instance& in, std::string_view fold) {
@@ -229,6 +244,9 @@ ir::TensorId Widened(ir::Builder& b, ir::TensorId state, const Dims& d) {
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.hv % d.hk != 0) return std::unexpected("v_heads are not a multiple of k_heads");
+  if (d.state == format::Encoding::kQ16_0 && d.d % 128 != 0) {
+    return std::unexpected("q16_0 state_encoding requires head_dim divisible by 128");
+  }
   if (in.params.Flag("a_log") == Folded(in, "ssm.a_neg_exp"))
     return std::unexpected("logarithmic A and the ssm.a_neg_exp fold must be exclusive");
   if (d.placement == "none") {
@@ -278,8 +296,7 @@ model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
   return {
       .tensors = {Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.channels() * 4),
-                  Fixed("recurrent", model::StateKind::kRecurrent,
-                        d.d * d.d * d.hv * d.state_bytes(), d.state)}};
+                  Fixed("recurrent", model::StateKind::kRecurrent, d.state_cell_bytes(), d.state)}};
 }
 
 // By heads: the gate/beta/alpha products' value-head columns, their
@@ -600,8 +617,30 @@ std::expected<void, std::string> Reference(RefIO& io) {
         }
       }
     }
-    // The state as stored (F32 or F16), rounded once a pass.
-    for (double& v : recurrent) v = Stored(d.state, v);
+    // The state as stored (F32, F16, or Q16_0), rounded once a pass.
+    if (d.state == format::Encoding::kQ16_0) {
+      for (std::size_t b = 0; b + 128 <= recurrent.size(); b += 128) {
+        float amax = 0.0F;
+        for (std::size_t i = 0; i < 128; ++i) {
+          amax = std::max(amax, std::fabs(static_cast<float>(recurrent[b + i])));
+        }
+        if (amax > 1e-30F && std::isfinite(amax)) {
+          const float sc = amax * (1.0F / 32767.0F);
+          const float inv = 32767.0F / amax;
+          for (std::size_t i = 0; i < 128; ++i) {
+            const float vf = static_cast<float>(recurrent[b + i]);
+            const float q = std::isfinite(vf)
+                                ? std::nearbyint(std::clamp(vf * inv, -32767.0F, 32767.0F))
+                                : 0.0F;
+            recurrent[b + i] = static_cast<double>(q * sc);
+          }
+        } else {
+          for (std::size_t i = 0; i < 128; ++i) recurrent[b + i] = 0.0;
+        }
+      }
+    } else {
+      for (double& v : recurrent) v = Stored(d.state, v);
+    }
     first += seg.rows;
   }
   RmsRows(out, d.d, d.eps, weight(kNorm));

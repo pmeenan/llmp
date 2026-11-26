@@ -21,7 +21,7 @@ constexpr std::uint32_t kQk = 256;  // QK_K
 
 constexpr std::array kStateEncodings = {Encoding::kF32,  Encoding::kF16,  Encoding::kBF16,
                                         Encoding::kQ4_0, Encoding::kQ4_1, Encoding::kQ5_0,
-                                        Encoding::kQ5_1, Encoding::kQ8_0};
+                                        Encoding::kQ5_1, Encoding::kQ8_0, Encoding::kQ16_0};
 
 constexpr std::array kNvfp4Parts = {
     PartSpec{.role = PartRole::kCodes, .element = Encoding::kU8, .required = true},
@@ -190,6 +190,15 @@ constexpr std::array kEncodings = {
                  .floating = false,
                  .parts = {},
                  .ggml = std::nullopt},
+    EncodingInfo{.id = Encoding::kQ16_0,
+                 .name = "q16_0",
+                 .block_elements = 128,
+                 .block_bytes = 260,
+                 .element_bits = 0,
+                 .quantized = true,
+                 .floating = false,
+                 .parts = {},
+                 .ggml = std::nullopt},
 };
 
 constexpr bool InEnumOrder() {
@@ -198,7 +207,7 @@ constexpr bool InEnumOrder() {
       return false;
     }
   }
-  return kEncodings.back().id == Encoding::kPq2_0;
+  return kEncodings.back().id == Encoding::kQ16_0;
 }
 static_assert(InEnumOrder(), "the table lists every encoding in enum order");
 

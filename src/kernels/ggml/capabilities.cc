@@ -444,6 +444,14 @@ constexpr std::array kDecodeBlocks = {Encoding::kQ8_0, Encoding::kQ4_0, Encoding
 constexpr std::array<Rule, 2> kKvDecode = {
     {{.operand = 0, .encodings = kDecodeBlocks, .layouts = kGgml},
      {.operand = kOut, .encodings = kF16, .layouts = kDense}}};
+constexpr std::array kQ16_0Enc = {Encoding::kQ16_0};
+constexpr std::array<Rule, 2> kQ16_0Decode = {
+    {{.operand = 0, .encodings = kQ16_0Enc, .layouts = kGgml},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kQ16_0Store = {
+    {{.operand = 0, .encodings = kQ16_0Enc, .layouts = kGgml},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kIds, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kToBf16 = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kBf16, .layouts = kDense}}};
@@ -553,13 +561,15 @@ constexpr std::array<Rule, 4> kVecQExpertsAdd = {
      {.operand = 1, .encodings = kQ8_1, .layouts = kGgml},
      {.operand = 2, .encodings = kI32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array kF32F16Q16_0 = {Encoding::kF32, Encoding::kF16, Encoding::kQ16_0};
+constexpr std::array kDenseOrGgml = {Layout::kDense, Layout::kGgmlBlocks};
 constexpr std::array<Rule, 7> kGatedDeltaStepRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = 4, .encodings = kF32, .layouts = kDense},
-     {.operand = 5, .encodings = kF32F16, .layouts = kDense},
+     {.operand = 5, .encodings = kF32F16Q16_0, .layouts = kDenseOrGgml},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 8> kGdnChunkRules = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
@@ -3529,27 +3539,86 @@ bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
   }
   return true;
 }
+bool PackedQ16_0(const ex::OperandFormat* op) {
+  if (!op || op->ne[0] == 0 || op->ne[0] % 128 != 0) return false;
+  if (!op->memory) return true;
+  const auto& m = *op->memory;
+  if (m.view_offset % 4 != 0 || (m.root_alignment != 0 && m.root_alignment % 4 != 0) ||
+      m.nb[0] != kQ16_0BlockBytes) {
+    return false;
+  }
+  std::uint64_t stride = (op->ne[0] / 128) * kQ16_0BlockBytes;
+  for (std::size_t d = 1; d < 4; ++d) {
+    if (op->ne[d] > 1 && m.nb[d] != stride) return false;
+    if (__builtin_mul_overflow(stride, op->ne[d], &stride)) return false;
+  }
+  return true;
+}
+
+bool AcceptsQ16_0Decode(const ex::CapabilityQuery& q) {
+  const auto* from = Operand(q, 0);
+  const auto* to = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !from || !to || from->ne != to->ne || !PackedQ16_0(from)) return false;
+  std::uint64_t blocks = from->ne[0] / 128;
+  for (std::size_t d = 1; d < 4; ++d) {
+    if (from->ne[d] == 0 || __builtin_mul_overflow(blocks, from->ne[d], &blocks)) return false;
+  }
+  if (blocks > static_cast<std::uint64_t>(INT32_MAX)) return false;
+  return !to->memory || PackedOf(to, 4);
+}
+
+bool AcceptsQ16_0Store(const ex::CapabilityQuery& q) {
+  const auto* cache = Operand(q, 0);
+  const auto* src = Operand(q, 1);
+  const auto* idx = Operand(q, 2);
+  if (!Built(q) || !cache || !src || !idx || !PackedQ16_0(cache) || cache->ne[0] != src->ne[0] ||
+      cache->ne[2] != src->ne[2] || cache->ne[3] != src->ne[3] || src->ne[1] == 0 ||
+      src->ne[1] != idx->ne[0] || idx->ne[1] == 0 || idx->ne[2] == 0 ||
+      src->ne[2] % idx->ne[1] != 0 || src->ne[3] % idx->ne[2] != 0 || idx->ne[3] != 1) {
+    return false;
+  }
+  std::uint64_t planes = 0;
+  if (src->ne[0] / 128 > static_cast<std::uint64_t>(INT32_MAX) || src->ne[1] > 65535 ||
+      __builtin_mul_overflow(src->ne[2], src->ne[3], &planes) || planes > 65535) {
+    return false;
+  }
+  if (src->memory && !PackedOf(src, 4)) return false;
+  if (idx->memory && !PackedOf(idx, idx->encoding == Encoding::kI64 ? 8 : 4)) return false;
+  return true;
+}
+
 // An owner cohort's in-place states (operands `first` on, `owners` of
 // them, the last): F32 of `elements` each, packed where described.
 // Each owner's history or state: packed, of `elements`, F32 (or, with
-// `f16`, every owner's F16: an F16 recurrent state, components/gdn.cc).
+// `f16`, every owner's F16 or Q16_0: a reduced-precision recurrent state,
+// components/gdn.cc).
 bool OwnerStates(const ex::CapabilityQuery& q, std::uint8_t first, std::uint32_t owners,
                  std::uint64_t elements, bool f16 = false) {
   if (owners == 0 || owners > ir::kGdnOwnersMax ||
       Has(q, static_cast<std::uint8_t>(first + owners)))
     return false;
   const auto* lead = Operand(q, first);
-  if (!lead || (lead->encoding != Encoding::kF32 && (!f16 || lead->encoding != Encoding::kF16)))
-    return false;
+  if (!lead) return false;
+  const bool lead_ok =
+      lead->encoding == Encoding::kF32 ||
+      (f16 && (lead->encoding == Encoding::kF16 || lead->encoding == Encoding::kQ16_0));
+  if (!lead_ok) return false;
+  const Layout want_layout =
+      lead->encoding == Encoding::kQ16_0 ? Layout::kGgmlBlocks : Layout::kDense;
   const std::uint64_t element = lead->encoding == Encoding::kF16 ? 2 : 4;
   for (std::uint32_t o = 0; o < owners; ++o) {
     const auto* s = Operand(q, static_cast<std::uint8_t>(first + o));
-    if (!s || s->encoding != lead->encoding || s->layout != Layout::kDense) return false;
+    if (!s || s->encoding != lead->encoding || s->layout != want_layout) return false;
     std::uint64_t count = 1;
     for (const auto dim : s->ne) {
       if (dim == 0 || __builtin_mul_overflow(count, dim, &count)) return false;
     }
-    if (count != elements || (s->memory && !PackedOf(s, element))) return false;
+    if (count != elements) return false;
+    if (lead->encoding == Encoding::kQ16_0) {
+      if (!PackedQ16_0(s)) return false;
+    } else if (s->memory && !PackedOf(s, element)) {
+      return false;
+    }
   }
   return true;
 }
@@ -3672,9 +3741,11 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   if (p->write) {
     const auto* idx = Operand(q, 6);
     const auto* out1 = Operand(q, kOut + 1);
+    const Layout want_layout =
+        s_op->encoding == Encoding::kQ16_0 ? Layout::kGgmlBlocks : Layout::kDense;
     if (!idx || (idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64) ||
         idx->layout != Layout::kDense || Has(q, 7) || !out1 || out1->encoding != s_op->encoding ||
-        out1->layout != Layout::kDense || Has(q, kOut + 2) || out1->ne != s_op->ne) {
+        out1->layout != want_layout || Has(q, kOut + 2) || out1->ne != s_op->ne) {
       return false;
     }
   } else {
@@ -3685,12 +3756,13 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   for (const auto* op : {q_op, k_op, v_op, g_op, b_op, out0}) {
     if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
   }
-  // The state F32, or F16 (components/gdn.cc's state_encoding), its store's alike.
-  if ((s_op->encoding != Encoding::kF32 && s_op->encoding != Encoding::kF16) ||
-      s_op->layout != Layout::kDense)
-    return false;
+  // The state F32, F16, or Q16_0 (components/gdn.cc's state_encoding), its store's alike.
+  const bool state_ok = ((s_op->encoding == Encoding::kF32 || s_op->encoding == Encoding::kF16) &&
+                         s_op->layout == Layout::kDense) ||
+                        (s_op->encoding == Encoding::kQ16_0 && s_op->layout == Layout::kGgmlBlocks);
+  if (!state_ok) return false;
   const std::uint64_t state_element = s_op->encoding == Encoding::kF16 ? 2 : 4;
-  if (out1 && (out1->encoding != s_op->encoding || out1->layout != Layout::kDense)) return false;
+  if (out1 && (out1->encoding != s_op->encoding || out1->layout != s_op->layout)) return false;
 
   const std::uint64_t s = q_op->ne[0];
   const std::uint64_t qk_heads = q_op->ne[1];
@@ -3722,14 +3794,21 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
     if (!op || !op->memory) continue;
     const auto& m = *op->memory;
+    const bool is_q16 = (op == s_op || op == out1) && s_op->encoding == Encoding::kQ16_0;
     const std::uint64_t e = (op == s_op || op == out1) ? state_element : 4;
+    if (is_q16) {
+      if (!PackedQ16_0(op)) return false;
+      continue;
+    }
     if (m.view_offset % e != 0 || (m.root_alignment != 0 && m.root_alignment % e != 0) ||
         m.nb[0] != e || m.nb[1] % e != 0 || m.nb[2] % e != 0 || m.nb[3] % e != 0) {
       return false;
     }
   }
   for (const auto* op : {g_op, b_op, s_op, out0, out1}) {
-    if (op && op->memory && !PackedOf(op, (op == s_op || op == out1) ? state_element : 4)) {
+    if (!op || !op->memory) continue;
+    if ((op == s_op || op == out1) && s_op->encoding == Encoding::kQ16_0) continue;
+    if (!PackedOf(op, (op == s_op || op == out1) ? state_element : 4)) {
       return false;
     }
   }
@@ -6372,6 +6451,13 @@ const std::array kEntries = {
     Entry{kKvDecodeF16Name, Cap(P(Op::kConvert), kKvDecode, &AcceptsKvDecode, true),
           "; selectable for the build's SASS architectures: contiguous Q8_0, Q4_0 or MXFP4 rows of "
           "whole blocks into packed F16"},
+    Entry{kQ16_0DecodeName,
+          Cap(P(Op::kConvert), kQ16_0Decode, &AcceptsQ16_0Decode, true, {}, 0, {.k_multiple = 128}),
+          "; selectable for the build's SASS architectures: Q16_0 128-element blocks into F32"},
+    Entry{
+        kQ16_0StoreName,
+        Cap(P(Op::kCacheStore), kQ16_0Store, &AcceptsQ16_0Store, true, {}, 0, {.k_multiple = 128}),
+        "; selectable for the build's SASS architectures: F32 rows into Q16_0 128-element blocks"},
     Entry{kNvfp4RowsName, Cap(P(Op::kGetRows), kNvfp4Table, &AcceptsNvfp4Rows, true, {}, 2),
           kBuilt},
     Entry{kQRowsName, Cap(P(Op::kGetRows), kQRowsTable, &AcceptsQRows, true, {}, 2),

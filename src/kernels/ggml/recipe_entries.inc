@@ -1580,6 +1580,18 @@ LLMP_GGML_RECIPE("llmp.gdn.owners_step", llmp::ir::Fused(llmp::ir::FusedKind::kG
                  1, ([](ConstNodes n) { return CheckGdnOwnersStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersStep(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kQ16_0DecodeName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "Q16_0DecodeKernel: decode 128-element symmetric 16-bit blocks (FP32 scale + 128 "
+                 "I16) to F32",
+                 1, ([](ConstNodes n) { return CheckQ16_0Decode(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunQ16_0Decode(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kQ16_0StoreName, llmp::ir::Primitive(llmp::ir::Op::kCacheStore),
+                 "Q16_0StoreKernel: quantize F32 rows into 128-element symmetric 16-bit blocks "
+                 "at I32/I64 indices",
+                 1, ([](ConstNodes n) { return CheckQ16_0Store(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunQ16_0Store(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan),
                  "SsmScan recurrence over [sk, sv] state per head", 1,
                  ([](ConstNodes n) { return CheckSsmScan(n[0]); }),

@@ -2227,6 +2227,86 @@ TEST_F(Qwen38FastTest, GdnStepF16StateIsTheF32RecurrenceRoundedOnce) {
   }
 }
 
+TEST_F(Qwen38FastTest, GdnStepQ16_0StateIsTheF32RecurrenceRoundedOnce) {
+  constexpr std::int64_t d = 128;
+  constexpr std::int64_t qk_heads = 16;
+  constexpr std::int64_t heads = 48;
+  auto quant_q16_0 = [](const std::vector<float>& src) {
+    const std::size_t n_blocks = src.size() / 128;
+    std::vector<std::int16_t> packed(n_blocks * 130, 0);
+    std::vector<float> wide(src.size(), 0.0f);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+      float amax = 0.0f;
+      for (std::size_t i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(src[(b * 128) + i]));
+      const bool valid = amax > 1e-30f && std::isfinite(amax);
+      const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+      const float inv = valid ? (32767.0f / amax) : 0.0f;
+      std::memcpy(&packed[b * 130], &sc, sizeof(float));
+      for (std::size_t i = 0; i < 128; ++i) {
+        const float qf = std::clamp(src[(b * 128) + i] * inv, -32767.0f, 32767.0f);
+        const auto q = static_cast<std::int16_t>(std::nearbyint(qf));
+        packed[(b * 130) + 2 + i] = q;
+        wide[(b * 128) + i] = static_cast<float>(q) * sc;
+      }
+    }
+    return std::pair{std::move(packed), std::move(wide)};
+  };
+  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{4}}) {
+    const std::string what = "t " + std::to_string(t);
+    const auto seed = (static_cast<std::uint64_t>(t) * 10) + 17;
+    auto unit = [&](std::uint64_t s, std::int64_t n) {
+      auto x = Normal(s, static_cast<std::size_t>(d * n * t));
+      for (std::int64_t h = 0; h < n * t; ++h) {
+        double sum = 0.0;
+        for (std::int64_t i = 0; i < d; ++i) {
+          const double v = x[static_cast<std::size_t>((h * d) + i)];
+          sum += v * v;
+        }
+        for (std::int64_t i = 0; i < d; ++i) {
+          x[static_cast<std::size_t>((h * d) + i)] /= static_cast<float>(std::sqrt(sum));
+        }
+      }
+      return x;
+    };
+    const auto q_h = unit(seed + 1, qk_heads);
+    const auto k_h = unit(seed + 2, qk_heads);
+    const auto v_h = Normal(seed + 3, static_cast<std::size_t>(d * heads * t));
+    auto g_h = Normal(seed + 4, static_cast<std::size_t>(heads * t), 0.3f);
+    for (float& g : g_h) g = -std::abs(g);
+    auto beta_h = Normal(seed + 5, static_cast<std::size_t>(heads * t));
+    for (float& b : beta_h) b = static_cast<float>(Sigmoid(b));
+    const auto raw = Normal(seed + 6, static_cast<std::size_t>(d * d * heads), 0.1f);
+    const auto [packed, wide] = quant_q16_0(raw);
+    auto leaf = [&](const std::vector<float>& data, std::int64_t n0, std::int64_t n1,
+                    std::int64_t n2) {
+      return Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, n0, n1, n2, 1), data);
+    };
+    auto q16_leaf = [&]() {
+      return Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_I16, 130, d, heads, 1), packed);
+    };
+    ggml_tensor* q = leaf(q_h, d, qk_heads, t);
+    ggml_tensor* k = leaf(k_h, d, qk_heads, t);
+    ggml_tensor* v = leaf(v_h, d, heads, t);
+    ggml_tensor* g = leaf(g_h, 1, heads, t);
+    ggml_tensor* beta = leaf(beta_h, 1, heads, t);
+    ggml_tensor* state_wide = leaf(wide, d, d, heads);
+    ggml_tensor* state = q16_leaf();
+    ggml_tensor* state_read = q16_leaf();
+    ggml_tensor* decoded = kg::Q16_0Decode(c(), state_read);
+    ggml_tensor* wide_step = kg::GdnStep(c(), q, k, v, g, beta, state_wide);
+    ggml_tensor* step = kg::GdnStep(c(), q, k, v, g, beta, state);
+    ggml_tensor* read = kg::GdnStep(c(), q, k, v, g, beta, state_read, false);
+    Run({decoded, wide_step, step, read});
+    EXPECT_EQ(Download(decoded), wide) << what;
+    EXPECT_EQ(Download(step), Download(wide_step)) << what;
+    EXPECT_EQ(Download(read), Download(wide_step)) << what;
+    EXPECT_EQ(Download<std::int16_t>(state_read), packed) << what;
+    const auto f32_after = Download(state_wide);
+    const auto [expected_packed, _] = quant_q16_0(f32_after);
+    EXPECT_EQ(Download<std::int16_t>(state), expected_packed) << what;
+  }
+}
+
 // llmp.gemm.bf16's vector form (GemvBf16) at the hyper-connections' and
 // the router's shapes, F32 and BF16 out, against FP64; past one column
 // (kGemvBf16FastColumns) the same node runs cuBLAS. The one-column shapes

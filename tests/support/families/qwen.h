@@ -449,8 +449,11 @@ inline std::uint64_t Qwen38StateBytes(const Qwen38Profile& p, std::uint32_t cont
   for (std::uint32_t il = 0; il < p.layers; ++il) {
     if (p.linear(il)) {
       bytes = Pad(bytes + (std::uint64_t{p.conv - 1} * p.conv_channels() * 4), 256);
-      bytes =
-          Pad(bytes + (std::uint64_t{p.lin_head_dim} * p.lin_head_dim * p.lin_v_heads * 4), 256);
+      const std::uint64_t rec_bytes =
+          (p.lin_head_dim % 128 == 0)
+              ? (std::uint64_t{p.lin_head_dim} * p.lin_head_dim * p.lin_v_heads / 128) * 260
+              : (std::uint64_t{p.lin_head_dim} * p.lin_head_dim * p.lin_v_heads * 4);
+      bytes = Pad(bytes + rec_bytes, 256);
       if (il == p.ple_layer) {
         bytes = Pad(bytes + (std::uint64_t{p.ple_history()} * p.hc_width() * 4), 256);
       }
