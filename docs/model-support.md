@@ -2778,6 +2778,13 @@ C1 dec `1.1178×/1.1301×`, C1 wall `1.0650×/1.0798×`) and remain `slower` on 
   all 8/8 cells (`faster`, `1.0052×–1.0428×`, `greedy_ok=true`, `cache_n_violations=0`) against
   `vLLM v0.33.0` in `n=4` interleaved ABBA `affine-wave-abba1` ([Track 2 AWQ qualification
   report](experiments/m35-perf-audit/track2-affine-wave-qualify.md)).
+  **D-142 re-test (GPTQ & W4A16, 2026-11-25):** `llama-3.3-70b-instruct-gptq` and
+  `llama-3.3-70b-instruct-w4a16` (`Layout::kPermutedSplit` act-order) remain `kSlower` on
+  `706879cb` (`track1-llama70b-qualify-6` against `vllm/vllm-openai:qwen38-flash-next` per
+  `RE-072`, `greedy_ok=true`, `cache_n_violations=0`): `prefill_8k` `1.0896×`/`1.0978×`, but
+  `c1_decode` (`0.9508×`/`0.9506×`) and `c4_decode` (`0.9586×`/`0.9577×`) triggered
+  `early_stop_block1` at `--fail-fast 0.96`
+  ([Track 1 GPTQ/W4A16 report](experiments/m35-perf-audit/track1-llama70b-gptq-w4a16.md)).
   NORMW-2 (2026-11-20): the three artifacts re-imported under the same IDs with their 161 norms widened to F32
   (contents `7f235cdb…` compressed-tensors, `d173eebd…` AWQ, `7107b5f8…` GPTQ; spec digests unchanged, so the pins above hold),
   dumps byte-identical to the earlier imports, AWQ 8K prefill and C1/C2/C4 0.997-1.001x

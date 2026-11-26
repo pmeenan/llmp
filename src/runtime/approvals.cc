@@ -2873,9 +2873,13 @@ constexpr std::array kApprovals{
     // vLLM and an FP32 truth of the same weights passed (F11, F11-2a: short and
     // 10,240-id depth). AWQ is D-142 performance-qualified vs vLLM v0.33.0
     // (8/8 faster, 1.0052x-1.0428x, n=4 interleaved ABBA affine-wave-abba1,
-    // docs/experiments/m35-perf-audit/track2-affine-wave-qualify.md); GPTQ and
-    // compressed-tensors remain open for D-142 re-qualification. Their envelope
-    // the gates': the depth prompt's context, four owners.
+    // docs/experiments/m35-perf-audit/track2-affine-wave-qualify.md). GPTQ and
+    // compressed-tensors (act-order Layout::kPermutedSplit) were re-tested on
+    // 706879cb (track1-llama70b-qualify-6 vs vLLM 0.1.dev20073 per RE-072) and
+    // remain kSlower: prefill_8k 1.0896x/1.0978x, but c1_decode 0.9508x/0.9506x
+    // and c4_decode 0.9586x/0.9577x triggered early_stop_block1 at fail_fast=0.96
+    // (docs/experiments/m35-perf-audit/track1-llama70b-gptq-w4a16.md). Their
+    // envelope the gates': the depth prompt's context, four owners.
     Approval{.name = "llama-3.3-70b-instruct-awq",
              .label = "Llama 3.3 70B AWQ",
              .architecture = "llama",
