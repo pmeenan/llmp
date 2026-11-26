@@ -3,6 +3,86 @@
 
 # M3.5 remaining-work schedule (2026-11-12)
 
+## Hand-off state (2026-11-26)
+
+The owner paused this orchestration run to hand M3.5 D-142 qualification to
+another conversation. State at hand-off: `main` at the commit that adds this
+section (immediately following `a6196138`); all in-flight delegates completed
+and landed; 0 spark-job jobs running or queued on `spark` or `spark-b`; all
+session worktrees removed and `fstrim` run on `spark` (`45.1 GiB` trimmed);
+two pre-existing untracked files remain in the root (`orig_mistral4.py`,
+`orig_modular.py` — do not `git add -A`).
+
+**D-142 qualification scorecard (`src/runtime/approvals.cc` at `a6196138`):**
+- **`PerformanceStatus::kQualified`:** **53** entries (+ `FLUX.2-klein-9B` BF16
+  `QUALIFIED` in [model-support.md](model-support.md)). **+13 `kQualified`**
+  landed in this session (`qwen2.5-0.5b-instruct-fp16`, `glm-4.7-flash-q8_0`,
+  `glm-4.7-flash-mxfp4_moe`, `kimi-linear-48b-a3b-instruct-q8_0`,
+  `gemma-4-31b-it-exl3-{3.00,4.00}bpw`, `gpt-oss-120b-mxfp4`,
+  `gemma-4-31b-it-ud-q4_k_xl`, `command-r7b-12-2024-q8_0`, `bonsai-27b-q1_0`,
+  `qwen3.5-4b-nvfp4-gguf`, `gemma-4-12b-it-q8_0`,
+  `gemma-4-26b-a4b-it-ud-q4_k_m`, `qwen3.8-flash-next-ud-iq3_xxs`).
+- **`PerformanceStatus::kUnresolved`:** **3** (`gemma-3-4b-it-qat-q4_0`,
+  `gemma-4-12b-it-q4_k_m`, `breeze-tts-2`).
+- **`PerformanceStatus::kUnmeasured`:** **1** explicit LLM
+  (`qwen3.8-flash-next-mlx`) + `SpeechApproval` defaults
+  (`qwen3-tts-12hz-0.6b-customvoice`, `whisper-large-v3-turbo`).
+- **`PerformanceStatus::kSlower`:** **34** (6 drafters, 2 M2 EXL3 fixtures,
+  26 LLM targets across EXL3, NVFP4/FP8, GPTQ/W4A16, PQ2_0, MLX, and M3 core).
+
+**Policy & tooling updates landed this session (owner-approved 2026-11-26):**
+- `54651efe`: Adopted standard predeclared **1% parity bound**
+  (`--equiv-bound 0.01`, `n >= 3`, `ci_high >= 1.000`, 95% one-sided lower
+  bound `>= 0.990×`) in [decisions.md](decisions.md) (D-142), `AGENTS.md`,
+  and defaulted in `tools/fast_abba.py`.
+- `5ca35d57`: Made `greedy_ok=false` in concurrent speed benchmarks
+  **diagnostic-only** per D-085 (4-slot contamination is gated by quality
+  gates); `tools/fast_abba.py` no longer early-stops or blocks qualification
+  on `greedy_ok=false`.
+
+**Kernel / engine wins landed this session (stage a fresh `/tmp/llmp-main/<head>/`
+AArch64 `cross` binary on `spark`/`spark-b` before new Track 1 sweeps, since
+`/tmp/llmp-main/cf7e8d91` predates the last three C++/CUDA commits):**
+- `15b34eb1`: Gemma 4 GGUF GB10 MMVQ/VecQ/FA batch-invariance fixes & GGML
+  patch 0027.
+- `58ccfaaa`: `GdnGateProductsVecKernel` (`tokens <= 16`), D256 GQA=6 Split-K
+  FA, GB10 EXL3 `mul1` tuning, and GDN `__ldcs`/`__stcs`.
+- `a44e4f08`: Shared Q8 input preparation (`kPrepareQ8Rows` /
+  `kPreparedQ8Product`) & 4-warp `Q1_0` row kernels — qualified
+  `bonsai-27b-q1_0` (`8/8 faster`, `1.034–1.167×` vs PrismML).
+- `c95db3ce`: BF16 GDN output staging, `DequantNvfp4`, and PDL NVFP4 vector
+  kernel (with D-126 quality gate `track2-nvfp4-qgate9`) — qualified
+  `qwen3.5-4b-nvfp4-gguf` (`8/8 faster` vs `llama.cpp`).
+
+**Prioritized next items for the next conversation:**
+1. **Stage fresh `main` binary** (`cross` preset → `/tmp/llmp-main/<head>/` on
+   `spark` & `spark-b`), then re-run Track 1 on `kUnresolved` / near-miss
+   targets benefiting from `58ccfaaa`/`a44e4f08`/`c95db3ce` + `--equiv-bound 0.01`:
+   - `gemma-4-31b-it-nvfp4` (`c4_decode` already `0.9980×` `parity`; only
+     `c4_wall_tok_s` `0.9904×` `[0.9826, 0.9982]` was 0.2% shy — may already
+     pass after `c95db3ce` NVFP4 vector PDL / `58ccfaaa` D256 GQA=6 Split-K).
+   - `gemma-4-31b-it-exl3-2.00bpw` (`8/9 faster`, only `8k_c1_decode`
+     `0.9871×` open — benefits from `58ccfaaa` `mul1` + D256 Split-K).
+   - `gemma-4-12b-it-q4_k_m` & `gemma-3-4b-it-qat-q4_0` (`kUnresolved`,
+     now unblocked from `greedy_ok` early-stop).
+2. **High-leverage Track 2 kernel fixes (diagnosed gaps from this session):**
+   - **EXL3 GDN recurrent state precision (`qwen3.8-27b-exl3-{3.0,4.0}bpw`):**
+     Native EXL3 GEMM is already `2.25 ms/step` faster than ExLlamaV3; the
+     entire remaining `1k_c4_decode` gap (`+3.50 ms/step`) is Native's default
+     F32 GDN recurrent state vs ExLlamaV3's default FP16 recurrent state.
+   - **EXL3 C4 prefill/wall overhead (`mistral-small-4-119b-exl3-{3.03,4.03}bpw`):**
+     Every prefill & decode phase is already `> 1.000×`; only `1k_c4_wall`
+     (`0.975–0.981×`) is slower (inter-prompt C4 prefill overhead).
+   - **Act-order `g_idx` in `decode_affine.cu` (`llama-3.3-70b-instruct-{gptq,w4a16}`):**
+     Already beats vLLM on `prefill_8k` (`1.090–1.098×`); ~4–5% decode gap is
+     `Layout::kPermutedSplit` (non-act-order AWQ is already `8/8 faster`).
+   - **Nemotron NVFP4:** `nemotron-3-super-120b-a12b-nvfp4` beats vLLM on
+     prefill/8K/C1/C2 (`1.032–1.065×`, only `c4_decode` `0.931×` open);
+     `nemotron-3.5-bolt-74b` beats vLLM on all decode cells (`1.024–1.210×`,
+     only `prefill_8k` `0.944×` open).
+   - **`ternary-bonsai-27b-pq2_0`:** Apply `a44e4f08`'s shared Q8 prep /
+     4-warp row kernel pattern to `PQ2_0` (`8K/C1` decode `0.949/0.943×`).
+
 ## Hand-off state (2026-11-21)
 
 The owner paused this orchestration run to hand M3.5 to another agent. State at
