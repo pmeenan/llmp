@@ -5738,10 +5738,6 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
         const auto got = y.Get<float>();
         if (rows == 1) {
           row0_vec.assign(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
-        } else if (id == DecoderId::kPq2_0Blocks) {
-          for (std::uint64_t j = 0; j < sc.outputs; ++j) {
-            EXPECT_EQ(got[j], row0_vec[j]) << "row-invariance vector rows=" << rows << " j=" << j;
-          }
         } else {
           if (row0_vec_batch.empty()) {
             row0_vec_batch.assign(got.begin(),
@@ -5749,7 +5745,7 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {
               const float tol = 1e-4f * std::max(1.0f, std::abs(row0_vec[j]));
               EXPECT_NEAR(got[j], row0_vec[j], tol)
-                  << "q1 rows=1 vs batch vector rows=" << rows << " j=" << j;
+                  << "rows=1 vs batch vector rows=" << rows << " j=" << j;
             }
           } else {
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {
@@ -5758,11 +5754,14 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
             }
           }
         }
-        if (id == DecoderId::kQ1_0Blocks) {
+        {
           const Buffer prep_buf(scratch_bytes);
           const Buffer y_prep(rows * sc.outputs * sizeof(float));
-          const auto okp = decode::RunQ8Prepare(x16.device->as<float>(), rows, x16.stride, sc.k,
-                                                prep_buf.as<void>(), scratch_bytes, nullptr);
+          const auto layout = id == DecoderId::kQ1_0Blocks ? ir::Q8PrepareLayout::kQ1BitTransposed
+                                                           : ir::Q8PrepareLayout::kPq2Stride4;
+          const auto okp =
+              decode::RunQ8Prepare(x16.device->as<float>(), rows, x16.stride, sc.k,
+                                   prep_buf.as<void>(), scratch_bytes, layout, nullptr);
           ASSERT_TRUE(okp.has_value()) << okp.error();
           const auto okr = decode::RunPreparedVectorQ8({.weight = w->weight(),
                                                         .first = sc.first,
@@ -5797,10 +5796,6 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
         const auto gotg = yg.Get<float>();
         if (rows == 1) {
           row0_glu.assign(gotg.begin(), gotg.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
-        } else if (id == DecoderId::kPq2_0Blocks) {
-          for (std::uint64_t j = 0; j < sc.outputs; ++j) {
-            EXPECT_EQ(gotg[j], row0_glu[j]) << "row-invariance glu rows=" << rows << " j=" << j;
-          }
         } else {
           if (row0_glu_batch.empty()) {
             row0_glu_batch.assign(gotg.begin(),
@@ -5808,7 +5803,7 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {
               const float tol = 1e-3f * std::max(1.0f, std::abs(row0_glu[j]));
               EXPECT_NEAR(gotg[j], row0_glu[j], tol)
-                  << "q1 rows=1 vs batch glu rows=" << rows << " j=" << j;
+                  << "rows=1 vs batch glu rows=" << rows << " j=" << j;
             }
           } else {
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {

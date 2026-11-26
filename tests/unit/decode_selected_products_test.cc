@@ -306,13 +306,15 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // FP4 input); + 4 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
   // prepared; nv4bias: the GLU form); + 1 the affine split fused prefill
   // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED); + 1 the affine split merged
-  // sibling projections (kVectorMulti); + 1 Q1_0 prepared Q8 product
+  // sibling projections (kVectorMulti); + 2 Q1_0 and PQ2_0 prepared Q8 products
   // (kPreparedQ8Product).
   ASSERT_EQ(implementations.size(),
-            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 1 + 1 + 1 -
+            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 1 + 1 + 2 -
                 no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.q1_0.ggml_blocks"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.prepare_q8_rows.q1_0.ggml_blocks"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.pq2_0.ggml_blocks"));
+  EXPECT_FALSE((*source)->Owns("llmp.decode.prepare_q8_rows.pq2_0.ggml_blocks"));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"), de::fp4::Available());
@@ -939,42 +941,49 @@ TEST(DecodeSelectedProducts, Q1SiblingProductsShareOneQuantization) {
       .device_class = "sm_121",
       .arch = 121,
       .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
-  const auto weight = [](std::uint64_t k, std::uint64_t n) {
-    return fmt::TensorFormat{.encoding = fmt::Encoding::kQ1_0,
-                             .layout = fmt::Layout::kGgmlBlocks,
-                             .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
-  };
-  for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
-    ir::Builder b;
-    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({5120, rows})));
-    const auto ref = [](std::uint16_t layer) { return ir::WeightRef{.layer = layer}; };
-    const auto q = b.MatMul(b.Weight(weight(5120, 10240), ref(0)), x);
-    const auto k = b.MatMul(b.Weight(weight(5120, 1024), ref(1)), x);
-    const auto v = b.MatMul(b.Weight(weight(5120, 1024), ref(2)), x);
-    const auto o = b.MatMul(b.Weight(weight(10240, 5120), ref(3)), q);
-    b.Output(k);
-    b.Output(v);
-    b.Output(o);
-    auto g = std::move(b).Finish();
-    ASSERT_TRUE(g);
-    pl::Policy policy;
-    pl::Canonicalize(policy);
-    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
-    ASSERT_TRUE(plan) << plan.error().detail;
-    int n_prep = 0;
-    int n_prepared = 0;
-    int n_own = 0;
-    for (const auto& step : plan->steps) {
-      for (const auto id : step.nodes) {
-        const auto& node = plan->graph.node(id);
-        if (node.key == ir::Fused(ir::FusedKind::kPrepareQ8Rows)) ++n_prep;
-        if (node.key == ir::Fused(ir::FusedKind::kPreparedQ8Product)) ++n_prepared;
-        if (node.key == ir::Primitive(ir::Op::kMatMul)) ++n_own;
+  for (const fmt::Encoding enc : {fmt::Encoding::kQ1_0, fmt::Encoding::kPq2_0}) {
+    const auto weight = [enc](std::uint64_t k, std::uint64_t n) {
+      return fmt::TensorFormat{.encoding = enc,
+                               .layout = fmt::Layout::kGgmlBlocks,
+                               .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+    };
+    const auto expected_layout = enc == fmt::Encoding::kQ1_0 ? ir::Q8PrepareLayout::kQ1BitTransposed
+                                                             : ir::Q8PrepareLayout::kPq2Stride4;
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+      ir::Builder b;
+      const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({5120, rows})));
+      const auto ref = [](std::uint16_t layer) { return ir::WeightRef{.layer = layer}; };
+      const auto q = b.MatMul(b.Weight(weight(5120, 10240), ref(0)), x);
+      const auto k = b.MatMul(b.Weight(weight(5120, 1024), ref(1)), x);
+      const auto v = b.MatMul(b.Weight(weight(5120, 1024), ref(2)), x);
+      const auto o = b.MatMul(b.Weight(weight(10240, 5120), ref(3)), q);
+      b.Output(k);
+      b.Output(v);
+      b.Output(o);
+      auto g = std::move(b).Finish();
+      ASSERT_TRUE(g);
+      pl::Policy policy;
+      pl::Canonicalize(policy);
+      auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+      ASSERT_TRUE(plan) << plan.error().detail;
+      int n_prep = 0;
+      int n_prepared = 0;
+      int n_own = 0;
+      for (const auto& step : plan->steps) {
+        for (const auto id : step.nodes) {
+          const auto& node = plan->graph.node(id);
+          if (node.key == ir::Fused(ir::FusedKind::kPrepareQ8Rows)) {
+            ++n_prep;
+            EXPECT_EQ(node.Params<ir::Q8PrepareParams>().layout, expected_layout);
+          }
+          if (node.key == ir::Fused(ir::FusedKind::kPreparedQ8Product)) ++n_prepared;
+          if (node.key == ir::Primitive(ir::Op::kMatMul)) ++n_own;
+        }
       }
+      EXPECT_EQ(n_prep, 1) << "rows=" << rows;
+      EXPECT_EQ(n_prepared, 3) << "rows=" << rows;
+      EXPECT_EQ(n_own, 1) << "rows=" << rows;
     }
-    EXPECT_EQ(n_prep, 1) << "rows=" << rows;
-    EXPECT_EQ(n_prepared, 3) << "rows=" << rows;
-    EXPECT_EQ(n_own, 1) << "rows=" << rows;
   }
 }
 

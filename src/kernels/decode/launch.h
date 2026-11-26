@@ -53,8 +53,8 @@ enum class Template : std::uint8_t {
   kVectorQ8,     // decode-shaped (rows <= 16): block-32 INT8 dp4a over Q1_0 / PQ2_0 weights
                  // (F9b-SPEED)
   kVectorGluQ8,  // fused GLU form of kVectorQ8 (F9b-SPEED)
-  kPrepareQ8Rows,      // kVectorQ8's bit-transposed Q8_1 input quantization alone (shared siblings)
-  kPreparedQ8Product,  // kVectorQ8's Q1_0 product over prepared Q8_1 rows
+  kPrepareQ8Rows,      // kVectorQ8's Q8_1 input quantization alone (Q1_0 / PQ2_0 shared siblings)
+  kPreparedQ8Product,  // kVectorQ8's Q1_0 / PQ2_0 product over prepared Q8_1 rows
   kVectorMulti,  // decode-shaped: 2-3 sibling 4-bit affine projections sharing one input (e.g. QKV)
   kCount
 };
@@ -360,6 +360,8 @@ Status LaunchAffineDensePipeGlu(const Args& args, Stream stream);
 Status LaunchIq1DensePipe(const Args& args, Stream stream);
 Status LaunchQ1_0QuantizeQ8(const float* x, std::uint32_t rows, std::uint64_t x_stride,
                             std::uint32_t k, void* out, Stream stream);
+Status LaunchPq2_0QuantizeQ8(const float* x, std::uint32_t rows, std::uint64_t x_stride,
+                             std::uint32_t k, void* out, Stream stream);
 
 using Launcher = Status (*)(const Args& args, Stream stream);
 

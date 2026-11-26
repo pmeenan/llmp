@@ -2305,6 +2305,19 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
   if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
       bytes == 0 || xd.ne(2) != 1 || xd.ne(3) != 1)
     return std::nullopt;
+  ir::ParamBytes prep_params{};
+  const auto anchor_encoding = c.tensor(first.src[0]).format.encoding;
+  if constexpr (K.prepare == FusedKind::kPrepareQ8Rows) {
+    ir::Q8PrepareParams qp{};
+    if (anchor_encoding == format::Encoding::kQ1_0) {
+      qp.layout = ir::Q8PrepareLayout::kQ1BitTransposed;
+    } else if (anchor_encoding == format::Encoding::kPq2_0) {
+      qp.layout = ir::Q8PrepareLayout::kPq2Stride4;
+    } else {
+      return std::nullopt;
+    }
+    prep_params = ir::ToBytes(qp);
+  }
   ir::TensorDesc payload;
   payload.format = ir::Dense(format::Encoding::kU8, ir::ShapeOf({bytes}));
   payload.nb = ir::NaturalStrides(payload.format);
@@ -2313,6 +2326,9 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
     if (c.taken(reader) || product.key != Prim(Op::kMatMul) || product.src[1] != x ||
         !DefaultProduct(product))
       return false;
+    if constexpr (K.prepare == FusedKind::kPrepareQ8Rows) {
+      if (c.tensor(product.src[0]).format.encoding != anchor_encoding) return false;
+    }
     const std::array<const ir::TensorDesc*, 3> src{&c.tensor(product.src[0]), &xd, &payload};
     const std::array<const ir::TensorDesc*, 1> out{&c.tensor(product.out[0])};
     const auto prepared =
@@ -2331,7 +2347,7 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
   };
   const std::array<const ir::TensorDesc*, 1> xs{&xd};
   const std::array<const ir::TensorDesc*, 1> po{&payload};
-  if (!HasCandidateNoAllocation(c, ir::Fused(K.prepare), xs, po)) return std::nullopt;
+  if (!HasCandidateNoAllocation(c, ir::Fused(K.prepare), xs, po, prep_params)) return std::nullopt;
   if (!products(anchor)) return std::nullopt;
   Match match;
   match.nodes.push_back(anchor);
@@ -2345,6 +2361,7 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
   }
   if (match.nodes.size() < 2) return std::nullopt;
   match.sources.push_back(x);
+  match.params = prep_params;
   return match;
 }
 template <const SharedRowsKind& K>
@@ -2354,7 +2371,7 @@ void SharedRowsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   if (index == 0) {
     c.local().assign(1, TensorId{});
     const std::array source{c.Map(m.sources.front())};
-    c.local()[0] = c.builder().Fused(K.prepare, source)[0];
+    c.local()[0] = c.builder().FusedBytes(K.prepare, source, m.params, {})[0];
   }
   const std::array source{c.Map(product.src[0]), c.Map(product.src[1]), c.local()[0]};
   c.Set(product.out[0], c.builder().FusedBytes(K.prepared, source, product.params, {})[0]);

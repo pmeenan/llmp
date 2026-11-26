@@ -8179,7 +8179,9 @@ TEST(PlannerPatternCoverageTest, SharedQ8RequiresMultipleUnwrittenPreparedCandid
   q8_vec.priority = 4;
   q8_vec.shape.max_rows = 16;
   q8_vec.accepts = [](const execution::CapabilityQuery& q) {
-    return q.operands.size() >= 2 && q.operands[0].encoding == Encoding::kQ1_0 &&
+    return q.operands.size() >= 2 &&
+           (q.operands[0].encoding == Encoding::kQ1_0 ||
+            q.operands[0].encoding == Encoding::kPq2_0) &&
            q.operands[0].layout == Layout::kGgmlBlocks;
   };
   auto prepare = Any(ir::Fused(FusedKind::kPrepareQ8Rows));
@@ -8197,6 +8199,7 @@ TEST(PlannerPatternCoverageTest, SharedQ8RequiresMultipleUnwrittenPreparedCandid
                 Fake("t.store", Any(ir::Primitive(Op::kCacheStore)))});
   struct Shape {
     unsigned q1 = 2;
+    unsigned pq2 = 0;
     std::uint64_t rows = 1;
     bool same_x = true, write_between = false;
   };
@@ -8216,6 +8219,13 @@ TEST(PlannerPatternCoverageTest, SharedQ8RequiresMultipleUnwrittenPreparedCandid
                                    .shape = ir::ShapeOf({256, 128})};
       b.Output(b.MatMul(b.Weight(f, W(role++)), g.same_x ? x : b.Input(F32({256, g.rows}))));
     }
+    for (unsigned i = 0; i < g.pq2; ++i) {
+      const format::TensorFormat f{.encoding = Encoding::kPq2_0,
+                                   .layout = Layout::kGgmlBlocks,
+                                   .stacked = 1,
+                                   .shape = ir::ShapeOf({256, 128})};
+      b.Output(b.MatMul(b.Weight(f, W(role++)), g.same_x ? x : b.Input(F32({256, g.rows}))));
+    }
     return Finish(b);
   };
   const auto pattern = FindPattern("shared_q8_inputs");
@@ -8227,15 +8237,19 @@ TEST(PlannerPatternCoverageTest, SharedQ8RequiresMultipleUnwrittenPreparedCandid
     return std::ranges::count(Names(plan, registry), name);
   };
   for (const unsigned readers : {2U, 3U}) {
-    ASSERT_NO_FATAL_FAILURE(
-        CheckMatcherRewrites("shared_q8_inputs", graph({.q1 = readers}), registry, &policy));
-    const auto planned = PlanOf(graph({.q1 = readers}), registry, policy);
-    EXPECT_EQ(std::ranges::count(Patterns(planned), "shared_q8_inputs"), 1);
-    EXPECT_EQ(count(planned, "t.prepare"), 1);
-    EXPECT_EQ(count(planned, "t.prepared"), readers);
-    EXPECT_EQ(count(planned, "t.q8_vec"), 0);
+    for (const bool is_pq2 : {false, true}) {
+      const Shape s = is_pq2 ? Shape{.q1 = 0, .pq2 = readers} : Shape{.q1 = readers, .pq2 = 0};
+      ASSERT_NO_FATAL_FAILURE(
+          CheckMatcherRewrites("shared_q8_inputs", graph(s), registry, &policy));
+      const auto planned = PlanOf(graph(s), registry, policy);
+      EXPECT_EQ(std::ranges::count(Patterns(planned), "shared_q8_inputs"), 1);
+      EXPECT_EQ(count(planned, "t.prepare"), 1);
+      EXPECT_EQ(count(planned, "t.prepared"), readers);
+      EXPECT_EQ(count(planned, "t.q8_vec"), 0);
+    }
   }
-  for (const Shape refusal : {Shape{.q1 = 1}, Shape{.q1 = 2, .same_x = false},
+  for (const Shape refusal : {Shape{.q1 = 1}, Shape{.q1 = 0, .pq2 = 1}, Shape{.q1 = 1, .pq2 = 1},
+                              Shape{.q1 = 2, .same_x = false},
                               Shape{.q1 = 2, .write_between = true}, Shape{.q1 = 2, .rows = 32}}) {
     const auto planned = PlanOf(graph(refusal), registry, policy);
     EXPECT_EQ(std::ranges::count(Patterns(planned), "shared_q8_inputs"), 0);

@@ -692,8 +692,13 @@ bool AcceptsVectorQ8(const execution::CapabilityQuery& q) {
 constexpr std::uint64_t Q8Payload(std::uint64_t k, std::uint64_t rows) {
   return ir::Q8PreparedBytes(k, rows);
 }
+template <ir::Q8PrepareLayout kLayout>
 bool AcceptsPrepareQ8Rows(const execution::CapabilityQuery& q) {
-  return AcceptsPrepareRows<&Q8Payload, nullptr>(q);
+  if (!AcceptsPrepareRows<&Q8Payload, nullptr>(q) || q.params.size() < sizeof(ir::Q8PrepareParams))
+    return false;
+  ir::Q8PrepareParams p{};
+  std::memcpy(&p, q.params.data(), sizeof(p));
+  return p.layout == kLayout;
 }
 bool AcceptsPreparedQ8(const execution::CapabilityQuery& q) {
   return AcceptsPreparedRows<&AcceptsVectorQ8, &Q8Payload>(q);
@@ -1036,12 +1041,12 @@ std::string TemplateText(Template t, std::string_view mma) {
              "VectorQ8Kernel sharing one quantized INT8 activation scratch buffer, then "
              "ir::GluKind's GLU in F32, row-invariant";
     case Template::kPrepareQ8Rows:
-      return "QuantizeQ8_1Kernel<true> alone (Q1_0 bit-transposed block-32 INT8 input "
-             "quantization) into U8 payload [Q8PreparedBytes(K, rows)], shared by sibling "
-             "prepared_q8_product nodes";
+      return "QuantizeQ8_1Kernel<kQ1BitTransposed> alone (Q1_0 bit-transposed / PQ2_0 stride-4 "
+             "block-32 INT8 input quantization) into U8 payload [Q8PreparedBytes(K, rows)], shared "
+             "by sibling prepared_q8_product nodes";
     case Template::kPreparedQ8Product:
-      return "Q1_0VectorQ8Kernel<cols 1|2|4|8|16> over prepare_q8_rows(x) payload (bit-identical "
-             "to vector_q8, zero private scratch, row-invariant)";
+      return "Q1_0 / PQ2_0 VectorQ8Kernel over prepare_q8_rows(x) payload (bit-identical "
+             "to vector_q8, zero private scratch)";
     case Template::kVectorMulti:
       return "AffinePrepareKernel + AffinePersistentMultiKernel: 2-3 sibling 4-bit affine "
              "projections sharing one prepared input and one persistent stream-K grid (2 CTAs/SM)";
@@ -1375,7 +1380,7 @@ const std::vector<Declared>& Table() {
           continue;
         if ((static_cast<Template>(j) == Template::kPrepareQ8Rows ||
              static_cast<Template>(j) == Template::kPreparedQ8Product) &&
-            id != DecoderId::kQ1_0Blocks)
+            id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
         if (static_cast<Template>(j) == Template::kVectorMulti) {
           if (id == DecoderId::kAffineSplit) {
@@ -1435,7 +1440,8 @@ Implementation Declaration(const Declared& d) {
       c.op = ir::Primitive(ir::Op::kMatMul);
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVectorQ8;
-      if (d.bound.gate == DecoderId::kQ1_0Blocks) c.row_invariant = false;
+      if (d.bound.gate == DecoderId::kQ1_0Blocks || d.bound.gate == DecoderId::kPq2_0Blocks)
+        c.row_invariant = false;
       c.priority = 4;
       break;
     case Template::kPrepareQ8Rows:
@@ -1443,7 +1449,9 @@ Implementation Declaration(const Declared& d) {
       c.splits = d.splits;
       c.shape.max_rows = kMaxVectorRows;
       c.shape.k_multiple = ir::kQ8PreparedGroup;
-      c.accepts = &AcceptsPrepareQ8Rows;
+      c.accepts = d.bound.gate == DecoderId::kPq2_0Blocks
+                      ? &AcceptsPrepareQ8Rows<ir::Q8PrepareLayout::kPq2Stride4>
+                      : &AcceptsPrepareQ8Rows<ir::Q8PrepareLayout::kQ1BitTransposed>;
       c.priority = 4;
       break;
     case Template::kPreparedQ8Product:
@@ -1451,7 +1459,8 @@ Implementation Declaration(const Declared& d) {
       c.splits = d.splits;
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsPreparedQ8;
-      if (d.bound.gate == DecoderId::kQ1_0Blocks) c.row_invariant = false;
+      if (d.bound.gate == DecoderId::kQ1_0Blocks || d.bound.gate == DecoderId::kPq2_0Blocks)
+        c.row_invariant = false;
       c.priority = 4;
       break;
     case Template::kVectorMulti:
@@ -1675,7 +1684,8 @@ Implementation Declaration(const Declared& d) {
       c.fusion_needs_measurement = false;
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVectorQ8;
-      if (d.bound.gate == DecoderId::kQ1_0Blocks) c.row_invariant = false;
+      if (d.bound.gate == DecoderId::kQ1_0Blocks || d.bound.gate == DecoderId::kPq2_0Blocks)
+        c.row_invariant = false;
       c.priority = 4;
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
       break;

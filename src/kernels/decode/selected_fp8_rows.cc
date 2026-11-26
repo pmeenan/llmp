@@ -45,10 +45,11 @@ constexpr Kind kFp8Rows{Template::kPrepareFp8Rows, ir::FusedKind::kPrepareFp8Row
 constexpr Kind kFp4Rows{Template::kPrepareFp4Rows, ir::FusedKind::kPrepareFp4Rows, &Fp4Bytes,
                         &RunFp4Prepare,
                         "fp4-rows-prepare-codes-atoms-rowscales256-align16-one-launch-v1"};
-constexpr Kind kQ8Rows{Template::kPrepareQ8Rows, ir::FusedKind::kPrepareQ8Rows, &Q8Bytes,
-                       &RunQ8Prepare, "q8-rows-prepare-bittransposed-q1-0-align16-one-launch-v1"};
+constexpr Kind kQ8Rows{Template::kPrepareQ8Rows, ir::FusedKind::kPrepareQ8Rows, &Q8Bytes, nullptr,
+                       "q8-rows-prepare-q1-pq2-align16-one-launch-v2"};
 struct Geometry {
   const Kind* kind = nullptr;
+  ir::Q8PrepareLayout q8_layout = ir::Q8PrepareLayout::kQ1BitTransposed;
   TensorRef x, prepared;
   std::array<std::int64_t, 4> x_ne{}, p_ne{};
   std::array<std::uint64_t, 4> x_nb{}, p_nb{};
@@ -82,9 +83,13 @@ class Bound final : public BoundSelectedCall {
     if (runtime_.failed || stream.handle != runtime_.stream().handle || !geometry_.Current())
       return Reject("FP8 rows prepare stream or current bindings differ");
     const auto& g = geometry_;
-    auto status = g.kind->run(static_cast<const float*>(g.x.facts().data), g.rows,
-                              g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float), g.k,
-                              g.prepared.facts().data, g.p_bytes, stream.handle);
+    auto status = g.kind->op == ir::FusedKind::kPrepareQ8Rows
+                      ? RunQ8Prepare(static_cast<const float*>(g.x.facts().data), g.rows,
+                                     g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float), g.k,
+                                     g.prepared.facts().data, g.p_bytes, g.q8_layout, stream.handle)
+                      : g.kind->run(static_cast<const float*>(g.x.facts().data), g.rows,
+                                    g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float), g.k,
+                                    g.prepared.facts().data, g.p_bytes, stream.handle);
     if (!status) {
       runtime_.failed = true;
       return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = status.error()});
@@ -151,6 +156,17 @@ class Source final : public SelectedSource {
     const auto& p = outputs[0];
     Geometry g;
     g.kind = &kind_;
+    if (kind_.op == ir::FusedKind::kPrepareQ8Rows) {
+      if (node.params.size() < sizeof(ir::Q8PrepareParams))
+        return Reject("Q8 rows prepare parameters differ");
+      g.q8_layout = node.Params<ir::Q8PrepareParams>().layout;
+      const auto bound = decode::Bind(*at);
+      const bool ok_layout = bound && ((bound->gate == DecoderId::kQ1_0Blocks &&
+                                        g.q8_layout == ir::Q8PrepareLayout::kQ1BitTransposed) ||
+                                       (bound->gate == DecoderId::kPq2_0Blocks &&
+                                        g.q8_layout == ir::Q8PrepareLayout::kPq2Stride4));
+      if (!ok_layout) return Reject("Q8 rows prepare layout and implementation differ");
+    }
     g.k = x.desc.ne(0);
     g.rows = x.desc.ne(1);
     if (x.desc.format.encoding != format::Encoding::kF32 ||

@@ -873,14 +873,14 @@ Out InferPreparedQ8Product(const Ctx& c) {
   LLMP_TRY(Want(
       params.arithmetic == ProductArithmetic::kImplementation &&
           params.accumulate == Accumulate::kDefault && params.hint == ProductHint::kNone &&
-          w.format.encoding == Encoding::kQ1_0 &&
+          (w.format.encoding == Encoding::kQ1_0 || w.format.encoding == Encoding::kPq2_0) &&
           format::IsSinglePartBlockOrDense(w.format.layout) && w.ne(0) > 0 && w.ne(1) > 0 &&
           w.ne(2) == 1 && w.ne(3) == 1 && x.format.encoding == Encoding::kF32 &&
           x.format.layout == format::Layout::kDense && x.ne(0) == w.ne(0) && x.ne(2) == 1 &&
           x.ne(3) == 1 && p.format.encoding == Encoding::kU8 &&
           p.format.layout == format::Layout::kDense && Q8PreparedBytes(x.ne(0), x.ne(1)) != 0 &&
           p.shape().ne == S(Q8PreparedBytes(x.ne(0), x.ne(1))).ne && IsContiguous(p),
-      c, "prepared Q8 product requires a Q1_0 weight and x's prepared rows"));
+      c, "prepared Q8 product requires a Q1_0 or PQ2_0 weight and x's prepared rows"));
   return FloatResult(S(w.ne(1), x.ne(1)), Encoding::kF32);
 }
 
@@ -1765,6 +1765,13 @@ Checked ValidateHcFold(const Ctx& c) {
   LLMP_TRY(Bool(c, 5));
   LLMP_TRY(Zero(c, 6, 2));
   return NormEps(c, c.params<HcFoldParams>().eps);
+}
+Checked ValidateQ8Prepare(const Ctx& c) {
+  const auto p = c.params<Q8PrepareParams>();
+  if (p.layout != Q8PrepareLayout::kQ1BitTransposed && p.layout != Q8PrepareLayout::kPq2Stride4) {
+    return Fail(GraphError::kParams, c, "unknown Q8 prepare layout");
+  }
+  return {};
 }
 Checked ValidateNormPrepare(const Ctx& c) {
   LLMP_TRY(Bool(c, 4));

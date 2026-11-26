@@ -733,13 +733,15 @@ LLMP_FUSED(kPrepareFp4Rows, "prepare_fp4_rows", 0, 1, 1, InferPrepareFp4Rows, Va
 LLMP_FUSED(kPreparedFp4Product, "prepared_fp4_product", sizeof(ProductParams), 3, 3,
            InferPreparedFp4Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
            -1, -1)
-// Bit-transposed block-32 INT8 activation rows for Q1_0 decode (kPrepareQ8Rows):
-// x F32 dense [K, rows] (K a multiple of 32, rows 1..16, one batch) quantized
-// into U8 dense [ir::Q8PreparedBytes(K, rows)], shared by sibling Q1_0 products.
-LLMP_FUSED(kPrepareQ8Rows, "prepare_q8_rows", 0, 1, 1, InferPrepareQ8Rows, ValidateNone, kFixed,
-           kWhole, false, NoDecomposition, kNone, 0, -1, -1)
-// (Q1_0 weight, raw F32 x, prepare_q8_rows(x)): ProductParams; the Q1_0 vector_q8
-// product over x's shared prepared rows (bit-identical to kVectorQ8).
+// Block-32 INT8 activation rows for Q1_0 / PQ2_0 decode (kPrepareQ8Rows):
+// Q8PrepareParams selects the chunk packing layout (Q1 bit-transposed vs PQ2
+// stride-4); x F32 dense [K, rows] (K a multiple of 32, rows 1..16, one batch)
+// quantized into U8 dense [ir::Q8PreparedBytes(K, rows)], shared by sibling
+// Q1_0 or PQ2_0 products.
+LLMP_FUSED(kPrepareQ8Rows, "prepare_q8_rows", sizeof(Q8PrepareParams), 1, 1, InferPrepareQ8Rows,
+           ValidateQ8Prepare, kFixed, kWhole, false, NoDecomposition, kNone, 0, -1, -1)
+// (Q1_0 or PQ2_0 weight, raw F32 x, prepare_q8_rows(x)): ProductParams; the
+// vector_q8 product over x's shared prepared rows (bit-identical to kVectorQ8).
 LLMP_FUSED(kPreparedQ8Product, "prepared_q8_product", sizeof(ProductParams), 3, 3,
            InferPreparedQ8Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
            -1, -1)

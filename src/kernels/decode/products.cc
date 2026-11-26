@@ -531,15 +531,22 @@ Status RunVectorQ8(const Product& p, Stream stream) {
 }
 
 Status RunQ8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
-                    void* out, std::uint64_t out_bytes, Stream stream) {
+                    void* out, std::uint64_t out_bytes, ir::Q8PrepareLayout layout, Stream stream) {
   const std::uint64_t need = VectorQ8Scratch(k, rows);
   if (x == nullptr || out == nullptr || need == 0 || rows > kMaxVectorRows || k >= kMaxK ||
       !Aligned(x, 16) || x_stride % 4 != 0 || (rows > 1 && x_stride < k) || !Aligned(out, 16) ||
       out_bytes < need || !Apart(out, need, x, rows * x_stride * 4)) {
     return Refused("q8 prepare: invalid input or output buffer");
   }
-  return LaunchQ1_0QuantizeQ8(x, static_cast<std::uint32_t>(rows), x_stride,
-                              static_cast<std::uint32_t>(k), out, stream);
+  if (layout == ir::Q8PrepareLayout::kQ1BitTransposed) {
+    return LaunchQ1_0QuantizeQ8(x, static_cast<std::uint32_t>(rows), x_stride,
+                                static_cast<std::uint32_t>(k), out, stream);
+  }
+  if (layout == ir::Q8PrepareLayout::kPq2Stride4) {
+    return LaunchPq2_0QuantizeQ8(x, static_cast<std::uint32_t>(rows), x_stride,
+                                 static_cast<std::uint32_t>(k), out, stream);
+  }
+  return Refused("q8 prepare: unknown Q8 layout");
 }
 
 Status RunPreparedVectorQ8(const Product& p, const void* prepared, std::uint64_t prepared_bytes,
@@ -547,8 +554,8 @@ Status RunPreparedVectorQ8(const Product& p, const void* prepared, std::uint64_t
   const auto op = OperandOf(p.weight);
   if (!op) return std::unexpected(op.error());
   const auto decoded = DecoderOf(p.weight.format);
-  if (!decoded || *decoded != DecoderId::kQ1_0Blocks)
-    return Refused("prepared_q8: Q1_0 weights only");
+  if (!decoded || (*decoded != DecoderId::kQ1_0Blocks && *decoded != DecoderId::kPq2_0Blocks))
+    return Refused("prepared_q8: Q1_0 or PQ2_0 weights only");
   if (p.rows == 0 || p.rows > kMaxVectorRows || p.outputs == 0 || p.first > op->rows ||
       p.outputs > op->rows - p.first) {
     return Refused(std::format("prepared_q8: rows {} (1 to 16), outputs [{}, {}) of {}", p.rows,

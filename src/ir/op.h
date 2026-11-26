@@ -349,7 +349,7 @@ constexpr std::uint64_t Fp4PreparedBytes(std::uint64_t k, std::uint64_t rows) {
   return Fp4PreparedRowScalesOffset(k, rows) +
          (((Fp4PreparedPaddedRows(rows) * 4) + 255) / 256 * 256);
 }
-// Bit-transposed block-32 INT8 activation rows for Q1_0 vector_q8 (kPrepareQ8Rows):
+// Block-32 INT8 activation rows for Q1_0 / PQ2_0 vector_q8 (kPrepareQ8Rows):
 // qs [Align256(rows * K)], then d8_sum_in [2 * Align256(rows * (K / 32) * 4)].
 inline constexpr std::uint64_t kQ8PreparedGroup = 32;
 constexpr std::uint64_t Q8PreparedBytes(std::uint64_t k, std::uint64_t rows) {
@@ -358,6 +358,16 @@ constexpr std::uint64_t Q8PreparedBytes(std::uint64_t k, std::uint64_t rows) {
   const std::uint64_t d8 = ((rows * (k / kQ8PreparedGroup) * 4U) + 255U) / 256U * 256U;
   return qs + d8 + d8;
 }
+
+// Packing layout of kPrepareQ8Rows's 32-element INT8 chunks.
+enum class Q8PrepareLayout : std::uint8_t {
+  kQ1BitTransposed = 0,  // Q1_0: {0,8,16,24}, {1,9,17,25}, ..., {7,15,23,31}
+  kPq2Stride4 = 1,       // PQ2_0: 4-way stride-4 per 16-element half
+};
+struct Q8PrepareParams {
+  Q8PrepareLayout layout = Q8PrepareLayout::kQ1BitTransposed;
+};
+static_assert(sizeof(Q8PrepareParams) == 1);
 
 enum class Op : std::uint16_t {
 #define LLMP_PRIMITIVE(op, ...) op,
