@@ -3415,6 +3415,10 @@ constexpr std::array kApprovals{
              .max_context = 1048576,
              .max_slots = 4,
              .performance = PerformanceStatus::kSlower},
+    // Mistral Small 4 119B EXL3 3.03bpw (Track2D t2d-mistral4-abba-n5 on spark-b @ c4662f74,
+    // docs/experiments/m35-perf-audit/track2d-mistral4-exl3-qualify.md: n=5 ABBA vs ExLlamaV3
+    // v1.6.6, greedy_ok=true, --equiv-bound 0.01: QUALIFIED — 8 faster 1.0045-1.1326x,
+    // 1k_c4_decode 1.0064x [0.9909, 1.0221] parity, 1k_c4_wall 1.0319x faster).
     Approval{.name = "mistral-small-4-119b-exl3-3.03bpw",
              .label = "Mistral Small 4 EXL3 3.03",
              .architecture = "mistral3",
@@ -3427,7 +3431,11 @@ constexpr std::array kApprovals{
              .spec = "c7cf42bea27d4c1367bd5c1b480b0d073b119f5c60b4de6868f59eafeca3fd04",
              .max_context = 1048576,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
+    // Mistral Small 4 119B EXL3 4.03bpw (Track2D t2d-mistral4-abba-n5 on spark-b @ c4662f74,
+    // docs/experiments/m35-perf-audit/track2d-mistral4-exl3-qualify.md: n=5 ABBA vs ExLlamaV3
+    // v1.6.6, greedy_ok=true, --equiv-bound 0.01: QUALIFIED — 8 faster 1.0243-1.1058x,
+    // 8k_c1_prefill 1.0053x [0.9913, 1.0195] parity, 1k_c4_wall 1.0505x faster).
     Approval{.name = "mistral-small-4-119b-exl3-4.03bpw",
              .label = "Mistral Small 4 EXL3 4.03",
              .architecture = "mistral3",
@@ -3440,7 +3448,7 @@ constexpr std::array kApprovals{
              .spec = "c7cf42bea27d4c1367bd5c1b480b0d073b119f5c60b4de6868f59eafeca3fd04",
              .max_context = 1048576,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.
