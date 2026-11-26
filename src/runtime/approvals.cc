@@ -3056,10 +3056,10 @@ constexpr std::array kApprovals{
     // docs/experiments/m35-go-exl3/README.md and m35-go-exl3-speed/README.md):
     // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
     // passes all 9 comparisons (native-c512/c8/c1 vs exl3-c512 governing and
-    // exl3-c0/c8, 4,092 targets) under pre-registered bounds.json; speed against
-    // ExLlamaV3 v1.6.6 passes every D-085 cell (8K prefill 1.607x, 8K decode 0.958x,
-    // 1K C1/C2/C4 0.992x/0.975x/0.960x, greedy_ok: true, CUDA graph capture);
-    // envelope C4 at 8,192 context as measured.
+    // exl3-c0/c8, 4,092 targets) under pre-registered bounds.json; post-caac385e/706879cb
+    // D-142 ABBA x 3 (track1-exl3-moe-abba2, greedy_ok: true): 8k_c1_prefill 1.5362x faster,
+    // 1k_c2_decode 0.9923x unresolved, 8k_c1/1k_c1/1k_c4 decode 0.9742x/0.9740x/0.9703x slower
+    // (all 4 wall cross-checks 1.2049-1.3051x faster); envelope C4 at 8,192 context as measured.
     Approval{.name = "gpt-oss-120b-exl3",
              .label = "gpt-oss 120B EXL3",
              .architecture = "gpt-oss",
@@ -3079,9 +3079,9 @@ constexpr std::array kApprovals{
     // passes all 15 comparisons (short 9/9 and depth 6/6: native-c512/c8/c1 vs
     // exl3-c512 governing and exl3-c0/c8) under pre-registered bounds-short.json
     // and bounds-depth.json, and 4-slot contamination is clean (greedy_ok: true);
-    // speed against ExLlamaV3 v1.6.6 passes every D-085 cell and beats ExLlamaV3
-    // on wall time (8K prefill 1.150x, 8K decode 0.951x, 8K wall 1.108x, 1K
-    // C1/C2/C4 wall 1.039x/1.023x/1.027x, greedy_ok: true, CUDA graph capture);
+    // post-caac385e/706879cb D-142 ABBA x 3 (track1-exl3-moe-abba2, greedy_ok: true):
+    // 8k_c1_prefill 1.2057x & 1k_c4_decode 1.0095x faster, 8k_c1/1k_c1/1k_c2 decode
+    // 0.9887x/0.9830x/0.9855x slower (all 4 wall cross-checks 1.0526-1.1290x faster);
     // envelope C4 at 8,192 context as measured.
     Approval{.name = "mimo-v2.6-flash-rl-exl3",
              .label = "MiMo-V2.6-Flash-RL EXL3",
