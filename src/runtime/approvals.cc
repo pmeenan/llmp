@@ -2438,8 +2438,12 @@ constexpr std::array kApprovals{
     // D-142 ABBA vs vLLM v0.33.0 (spark-b, track2-d256-f32q-31b-qual, swap 3/3 blocks,
     // greedy_ok=true, cache_n_violations=0): 3/5 faster (prefill_8k 1.2700x, c1_decode 1.0342x,
     // c2_decode 1.1319x), 0 slower, 2/5 unresolved (decode_8k 1.0199x [0.9983, 1.0419], c4_decode
-    // 1.0004x [0.9903, 1.0106]; c4_wall_tok_s 0.9928x [0.9815, 1.0042] unresolved); envelope C4
-    // at 8,192 context as measured.
+    // 1.0004x [0.9903, 1.0106]; c4_wall_tok_s 0.9928x [0.9815, 1.0042] unresolved); post-706879cb
+    // D-142 swap ABBA vs vLLM v0.33.0 (spark-b, track1-nvfp4-fp8-sweep, n=4, prebuilt 6dc2dc93,
+    // --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0): NOT_QUALIFIED (prefill_8k
+    // 1.2677x, decode_8k 1.0186x, c1_decode 1.0315x, c2_decode 1.0985x faster; c4_decode 0.9980x
+    // [0.9918, 1.0043] parity; c1/c2 wall 1.0284x/1.0451x faster; c4_wall_tok_s 0.9904x
+    // [0.9826, 0.9982] slower); envelope C4 at 8,192 context as measured.
     Approval{.name = "gemma-4-31b-it-nvfp4",
              .label = "Gemma31 NVFP4",
              .architecture = "gemma4",
@@ -2452,7 +2456,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431bNvfp4Context,
              .max_slots = kGemma431bNvfp4Owners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kSlower},
     // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
@@ -2491,7 +2495,11 @@ constexpr std::array kApprovals{
     // (20,460 rows) inside the multi-geometry truth-spread bounds at 64- to 1,024-row chunks
     // (docs/experiments/m35-nv4regate); speed against vLLM v0.33.0 inside D-085 on every cell
     // (docs/experiments/m35-fp8pf2: 8K prefill 0.931x, 8K decode 1.022x, C1/C2/C4
-    // 1.025x/1.004x/0.919x); envelope C4 at 8,192 context as measured.
+    // 1.025x/1.004x/0.919x); post-706879cb D-142 swap ABBA vs vLLM v0.33.0 (spark,
+    // track1-qwen38-fp8-sweep, n=4, prebuilt 6dc2dc93, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0): NOT_QUALIFIED (decode_8k 1.0630x, c1_decode 1.0671x, c2_decode
+    // 1.0278x faster; prefill_8k 0.9301x [0.9283, 0.9319], c4_decode 0.9550x [0.9509, 0.9592],
+    // c4_wall_tok_s 0.9451x [0.9397, 0.9505] slower); envelope C4 at 8,192 context as measured.
     Approval{.name = "qwen3.8-27b-fp8",
              .label = "Qwen3.8 27B FP8",
              .architecture = "qwen3_5",
@@ -2509,7 +2517,12 @@ constexpr std::array kApprovals{
     // (20,460 rows, docs/experiments/m35-nv4regate) and against vLLM v0.33.0 on short (1,023
     // targets) and depth (9,215 targets, docs/experiments/m35-q27-nv4-bf16); speed against vLLM
     // v0.33.0 passes every D-085 cell (8K prefill 3,078.40 tok/s / 0.965x, C1/C2/C4
-    // 0.976x/0.969x/0.920x, greedy_ok: true); envelope C4 at 8,192 context as measured.
+    // 0.976x/0.969x/0.920x, greedy_ok: true); post-706879cb D-142 swap ABBA vs vLLM v0.33.0
+    // (spark-b, track1-nvfp4-fp8-sweep, n=4, prebuilt 6dc2dc93, --equiv-bound 0.01,
+    // greedy_ok=true, cache_n_violations=0): NOT_QUALIFIED (prefill_8k 1.0951x faster;
+    // decode_8k 0.9929x, c1_decode 0.9926x, c2_decode 0.9870x unresolved; c4_decode 0.9526x
+    // [0.9323, 0.9733], c2_wall 0.9720x, c4_wall 0.9386x slower); envelope C4 at 8,192 context
+    // as measured.
     Approval{.name = "qwen3.8-27b-nvfp4",
              .label = "Qwen3.8 27B NVFP4",
              .architecture = "qwen3_5",
