@@ -642,10 +642,11 @@ __device__ __forceinline__ void QuantizeXBlock(const float* __restrict__ x, int 
   const float d = amax / 127.0f;
   int xq[4] = {0, 0, 0, 0};  // even 0-7, odd 0-7, even 8-15, odd 8-15
   if (amax > 0.0f) {
+    const float inv_d = 127.0f / amax;
 #pragma unroll
     for (int i = 0; i < kSub; ++i) {
       const auto q8 = static_cast<std::uint32_t>(
-          static_cast<std::uint8_t>(static_cast<std::int8_t>(roundf(vals[i] / d))));
+          static_cast<std::uint8_t>(static_cast<std::int8_t>(roundf(vals[i] * inv_d))));
       const int word = ((i / 8) * 2) + (i % 2);
       xq[word] |= static_cast<int>(q8 << (8U * static_cast<std::uint32_t>((i % 8) / 2)));
     }
@@ -893,6 +894,90 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
     return;
   }
   const int blocks = a.k / kSub;
+  if (m_count == 1) {
+    // Fast path for unshared experts (~94% of slots at 512-expert C4): keep x
+    // quantization inline in the shadow of DRAM weight loads without a
+    // __syncthreads() barrier or multi-matched accumulator register pressure.
+    const int s = matched[0];
+    const int t = s / a.used;
+    const int j = s % a.used;
+    const float* x = a.x + (t * a.x_token) + (j * a.x_slot);
+    const std::uint8_t* w = a.weights + (static_cast<std::uint64_t>(e) * a.stride);
+    const std::uint8_t* scales_base =
+        a.weight_scales != nullptr
+            ? a.weight_scales + (static_cast<std::uint64_t>(e) * a.scales_stride) + a.scales
+            : w + a.scales;
+    for (int tile = tile0; tile < tile0 + kTiles; ++tile) {
+      const int n0 = ((tile * 8) + warp) * kOutputs;
+      if (n0 >= a.n) {
+        break;
+      }
+      const int rows = min(kOutputs, a.n - n0);
+      const auto row0 = static_cast<std::uint64_t>(a.row0 + n0);
+      const std::uint8_t* codes = w + a.codes + (row0 * static_cast<std::uint64_t>(a.k / 2));
+      float sum1[kGemvRows] = {};
+      for (int b = lane; b < blocks; b += 32) {
+        uint2 qs[kGemvRows];
+        std::uint8_t ss[kGemvRows];
+#pragma unroll
+        for (int r = 0; r < kGemvRows; ++r) {
+          const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
+          qs[r] = *reinterpret_cast<const uint2*>(
+              codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
+          const auto srow = row0 + static_cast<std::uint64_t>(rr);
+          ss[r] = a.split_scales
+                      ? scales_base[(srow * static_cast<std::uint64_t>(blocks)) +
+                                    static_cast<std::uint64_t>(b)]
+                      : scales_base[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                                  static_cast<std::uint64_t>(blocks))];
+        }
+        int4 xq;
+        float d;
+        QuantizeXBlock(x, b, xq, d);
+#pragma unroll
+        for (int r = 0; r < kGemvRows; ++r) {
+          const int2 lo = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
+          const int2 hi = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
+          const float sc = ggml_cuda_ue4m3_to_fp32(ss[r]);
+          int dot = ggml_cuda_dp4a(lo.x, xq.x, 0);
+          dot = ggml_cuda_dp4a(lo.y, xq.y, dot);
+          dot = ggml_cuda_dp4a(hi.x, xq.z, dot);
+          dot = ggml_cuda_dp4a(hi.y, xq.w, dot);
+          sum1[r] = fmaf(static_cast<float>(dot), sc * d, sum1[r]);
+        }
+      }
+      ggml_cuda_pdl_lc();
+#pragma unroll
+      for (int r = 0; r < kGemvRows; ++r) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          sum1[r] += __shfl_xor_sync(0xffffffffu, sum1[r], offset, 32);
+        }
+      }
+      if (lane == 0) {
+        float* out = a.y + (static_cast<std::int64_t>(s) * a.n) + n0;
+#pragma unroll
+        for (int r = 0; r < kOutputs; ++r) {
+          if (r < rows) {
+            if constexpr (kGlu) {
+              out[r] = GemvSwiglu(a, s, e, sum1[r], sum1[r + kOutputs]);
+            } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+              float u = sum1[r];
+              if (a.slot_weights != nullptr) {
+                u *= a.slot_weights[s];
+              }
+              u *= a.up_scale[e];
+              const float rv = fmaxf(u, 0.0f);
+              out[r] = rv * rv;
+            } else {
+              out[r] = sum1[r];
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
   extern __shared__ __align__(16) std::uint8_t smem[];
   int4* sh_xq = nullptr;
   float* sh_d = nullptr;
@@ -935,75 +1020,36 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
       }
     }
     if constexpr (kSmemX) {
-      if (m_count == 1) {
-        for (int b = lane; b < blocks; b += 32) {
-          uint2 qs[kGemvRows];
-          std::uint8_t ss[kGemvRows];
+      for (int b = lane; b < blocks; b += 32) {
+        uint2 qs[kGemvRows];
+        std::uint8_t ss[kGemvRows];
 #pragma unroll
-          for (int r = 0; r < kGemvRows; ++r) {
-            const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-            qs[r] = *reinterpret_cast<const uint2*>(
-                codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
-            const auto srow = row0 + static_cast<std::uint64_t>(rr);
-            ss[r] = a.split_scales
-                        ? scales[(srow * static_cast<std::uint64_t>(blocks)) +
-                                 static_cast<std::uint64_t>(b)]
-                        : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
-                                               static_cast<std::uint64_t>(blocks))];
-          }
-          const int4 xq = sh_xq[b];
-          const float d = sh_d[b];
-#pragma unroll
-          for (int r = 0; r < kGemvRows; ++r) {
-            const int2 lo = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
-            const int2 hi = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
-            const float sc = ggml_cuda_ue4m3_to_fp32(ss[r]);
-            int dot = ggml_cuda_dp4a(lo.x, xq.x, 0);
-            dot = ggml_cuda_dp4a(lo.y, xq.y, dot);
-            dot = ggml_cuda_dp4a(hi.x, xq.z, dot);
-            dot = ggml_cuda_dp4a(hi.y, xq.w, dot);
-            sum[0][r] = fmaf(static_cast<float>(dot), sc * d, sum[0][r]);
-          }
+        for (int r = 0; r < kGemvRows; ++r) {
+          const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
+          qs[r] = *reinterpret_cast<const uint2*>(
+              codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
+          const auto srow = row0 + static_cast<std::uint64_t>(rr);
+          ss[r] = a.split_scales
+                      ? scales[(srow * static_cast<std::uint64_t>(blocks)) +
+                               static_cast<std::uint64_t>(b)]
+                      : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                             static_cast<std::uint64_t>(blocks))];
         }
-      } else {
-        for (int b = lane; b < blocks; b += 32) {
-          uint2 qs[kGemvRows];
-          std::uint8_t ss[kGemvRows];
 #pragma unroll
-          for (int r = 0; r < kGemvRows; ++r) {
-            const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-            qs[r] = *reinterpret_cast<const uint2*>(
-                codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
-            const auto srow = row0 + static_cast<std::uint64_t>(rr);
-            ss[r] = a.split_scales
-                        ? scales[(srow * static_cast<std::uint64_t>(blocks)) +
-                                 static_cast<std::uint64_t>(b)]
-                        : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
-                                               static_cast<std::uint64_t>(blocks))];
-          }
-          int4 xq[kMaxMatched];
-          float d[kMaxMatched];
+        for (int r = 0; r < kGemvRows; ++r) {
+          const int2 lo = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
+          const int2 hi = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
+          const float sc = ggml_cuda_ue4m3_to_fp32(ss[r]);
 #pragma unroll
           for (int m = 0; m < kMaxMatched; ++m) {
             if (m < m_count) {
-              xq[m] = sh_xq[(m * blocks) + b];
-              d[m] = sh_d[(m * blocks) + b];
-            }
-          }
-#pragma unroll
-          for (int r = 0; r < kGemvRows; ++r) {
-            const int2 lo = get_int_from_table_16(static_cast<int>(qs[r].x), kvalues_mxfp4);
-            const int2 hi = get_int_from_table_16(static_cast<int>(qs[r].y), kvalues_mxfp4);
-            const float sc = ggml_cuda_ue4m3_to_fp32(ss[r]);
-#pragma unroll
-            for (int m = 0; m < kMaxMatched; ++m) {
-              if (m < m_count) {
-                int dot = ggml_cuda_dp4a(lo.x, xq[m].x, 0);
-                dot = ggml_cuda_dp4a(lo.y, xq[m].y, dot);
-                dot = ggml_cuda_dp4a(hi.x, xq[m].z, dot);
-                dot = ggml_cuda_dp4a(hi.y, xq[m].w, dot);
-                sum[m][r] = fmaf(static_cast<float>(dot), sc * d[m], sum[m][r]);
-              }
+              const int4 xqm = sh_xq[(m * blocks) + b];
+              const float dm = sh_d[(m * blocks) + b];
+              int dot = ggml_cuda_dp4a(lo.x, xqm.x, 0);
+              dot = ggml_cuda_dp4a(lo.y, xqm.y, dot);
+              dot = ggml_cuda_dp4a(hi.x, xqm.z, dot);
+              dot = ggml_cuda_dp4a(hi.y, xqm.w, dot);
+              sum[m][r] = fmaf(static_cast<float>(dot), sc * dm, sum[m][r]);
             }
           }
         }

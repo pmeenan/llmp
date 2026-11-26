@@ -969,9 +969,9 @@ ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
 }
 
 ggml_tensor* SsmGateNorm(ggml_context* context, ggml_tensor* y, ggml_tensor* z, ggml_tensor* w,
-                         std::int64_t groups, float eps) {
+                         std::int64_t groups, float eps, ggml_type out_type) {
   ggml_tensor* node = WithInts(
-      Custom(context, GGML_TYPE_F32, {y->ne[0], y->ne[1], 1, 1}, {y, z, w}, kTagSsmGateNorm.data()),
+      Custom(context, out_type, {y->ne[0], y->ne[1], 1, 1}, {y, z, w}, kTagSsmGateNorm.data()),
       {groups, 0});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 4, &eps, sizeof(eps));
   return node;
@@ -3478,9 +3478,9 @@ std::expected<void, KernelFailure> CheckSsmGateNorm(const ggml_tensor* node) {
   const std::int32_t groups = LlmpOpInt(node, 0);
   float eps = 0.0f;
   std::memcpy(&eps, reinterpret_cast<const char*>(node->op_params) + kEpsOffset + 4, sizeof(eps));
-  if (!IsF32(node) || !IsF32(y) || !IsF32(z) || !IsF32(w) || !Packed(node) || !Packed(y) ||
-      !Packed(w)) {
-    return Rejected("llmp.ssm.gate_norm requires packed F32 y, w, dst and F32 z");
+  if ((!IsF32(node) && node->type != GGML_TYPE_BF16) || !IsF32(y) || !IsF32(z) || !IsF32(w) ||
+      !Packed(node) || !Packed(y) || !Packed(w)) {
+    return Rejected("llmp.ssm.gate_norm requires packed F32 y, w, F32 z, and packed F32/BF16 dst");
   }
   if (groups <= 0 || !(eps >= 0.0f) || !std::isfinite(eps) || y->ne[0] <= 0 || y->ne[1] <= 0 ||
       y->ne[2] != 1 || y->ne[3] != 1 || y->ne[0] % groups != 0 || z->ne[0] != y->ne[0] ||

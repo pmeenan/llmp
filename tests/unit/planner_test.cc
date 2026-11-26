@@ -411,6 +411,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"f16_trellis_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"gdn_chunk_bf16_out", kElidesNothing},
+    {"ssm_gate_norm_bf16_out", kElidesNothing},
     {"bf16_moe_down", kElidesNothing},
     {"bf16_moe_act_out", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
@@ -6589,6 +6590,57 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul) 
   }
 }
 
+TEST(PlannerPatternCoverageTest, SsmGateNormBf16OutFusesOutputIntoBf16MatMul) {
+  auto implementations = Everything();
+  std::erase_if(implementations, [](const ex::Implementation& impl) {
+    return impl.operation == ir::Primitive(Op::kMatMul);
+  });
+  implementations.push_back(Fake("t.ssm_gn", Any(ir::Fused(FusedKind::kSsmGateNorm))));
+  ex::Implementation mm_bf16 = Fake("t.mm.bf16", Any(ir::Primitive(Op::kMatMul)));
+  mm_bf16.capability->product_arithmetic = [](const ex::CapabilityQuery&) {
+    return ir::ProductArithmetic::kBf16F32;
+  };
+  implementations.push_back(std::move(mm_bf16));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t dim = 8, rows = 4;
+  for (int mutation = 0; mutation != 2; ++mutation) {
+    SCOPED_TRACE(std::format("mutation {}", mutation));
+    ir::Builder b;
+    const TensorId y = b.Input(F32({dim, rows}));
+    const TensorId z = b.Input(F32({dim, rows}));
+    const TensorId nw = b.Weight(F32({dim}), W(0));
+    const TensorId wo = b.Weight(F32({dim, dim}), W(1));
+    const ir::SsmGateNormParams p{.eps = 1e-5F, .groups = 2};
+    const TensorId gn = b.Fused(FusedKind::kSsmGateNorm, std::array{y, z, nw}, p)[0];
+    // Mutation 1: the gated norm output is observed externally.
+    if (mutation == 1) b.Output(gn);
+    const TensorId proj = b.MatMul(wo, gn);
+    b.Output(proj);
+    const auto g = Finish(b);
+    const bool matches = mutation == 0;
+    CheckRegisteredRewrite("ssm_gate_norm_bf16_out", g, registry, matches);
+    if (!matches) continue;
+    CheckMatcherRewrites("ssm_gate_norm_bf16_out", g, registry);
+    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    auto rewritten =
+        ApplyPatternTable(std::span(FindPattern("ssm_gate_norm_bf16_out"), 1), g, view, nullptr);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    bool saw_bf16_gn = false;
+    bool saw_bf16_mm = false;
+    for (const ir::Node& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSsmGateNorm)) {
+        saw_bf16_gn = rewritten->graph.tensor(node.out[0]).format.encoding == Encoding::kBF16;
+      }
+      if (node.key == ir::Primitive(Op::kMatMul)) {
+        saw_bf16_mm = rewritten->graph.tensor(node.src[1]).format.encoding == Encoding::kBF16 &&
+                      node.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kBf16F32;
+      }
+    }
+    EXPECT_TRUE(saw_bf16_gn);
+    EXPECT_TRUE(saw_bf16_mm);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, GdnGatesRequireVerifyAndSoftplus) {
   const auto registry = Registry({Fake("test.gates", Any(ir::Fused(FusedKind::kGdnGates)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {
@@ -8775,6 +8827,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"gdn_chunk_bf16_out",
        "PlannerPatternCoverageTest.GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul",
        "PlannerPatternCoverageTest.GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul"},
+      {"ssm_gate_norm_bf16_out",
+       "PlannerPatternCoverageTest.SsmGateNormBf16OutFusesOutputIntoBf16MatMul",
+       "PlannerPatternCoverageTest.SsmGateNormBf16OutFusesOutputIntoBf16MatMul"},
       {"gdn_owners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},

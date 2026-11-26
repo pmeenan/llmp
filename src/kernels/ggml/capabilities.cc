@@ -602,7 +602,7 @@ constexpr std::array<Rule, 4> kSsmGateNormRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense},
-     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+     {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
 constexpr std::array<Rule, 9> kSsmChunkRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -4273,6 +4273,7 @@ bool AcceptsSsmGateNorm(const ex::CapabilityQuery& q) {
       (z->memory->nb[0] != 4 || z->memory->nb[1] < dim * 4 || z->memory->nb[1] % 4 != 0)) {
     return false;
   }
+  if (out->memory && !PackedOf(out, out->encoding == Encoding::kBF16 ? 2 : 4)) return false;
   return true;
 }
 

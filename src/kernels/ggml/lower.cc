@@ -7666,8 +7666,11 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kSsmGateNorm: {
       const auto p = n.Params<ir::SsmGateNormParams>();
-      ggml_tensor* t =
-          SsmGateNorm(c_, src(0), src(1), src(2), static_cast<std::int64_t>(p.groups), p.eps);
+      const ggml_type out_type =
+          p_.tensor(n.out[0]).format.encoding == format::Encoding::kBF16 ? GGML_TYPE_BF16
+                                                                         : GGML_TYPE_F32;
+      ggml_tensor* t = SsmGateNorm(c_, src(0), src(1), src(2), static_cast<std::int64_t>(p.groups),
+                                   p.eps, out_type);
       Node(t, id);
       set(0, t);
       return {};

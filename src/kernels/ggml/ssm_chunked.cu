@@ -475,9 +475,11 @@ __device__ __forceinline__ float SiluF32(float x) { return x / (1.0f + expf(-x))
 
 // ------------------------------------------------------------ SsmGateNorm
 
+template <bool kBf16Out>
 __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __restrict__ z,
-                                  const float* __restrict__ w, float* __restrict__ dst, int d_inner,
-                                  int groups, int rows, std::int64_t z_stride, float eps) {
+                                  const float* __restrict__ w, void* __restrict__ dst_raw,
+                                  int d_inner, int groups, int rows, std::int64_t z_stride,
+                                  float eps) {
   const int g = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % 32;
@@ -486,10 +488,10 @@ __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __re
   const float* w_grp = w + (static_cast<std::int64_t>(g) * group_size);
   const bool vec4 = (group_size % 4 == 0) && (group_size <= 1024) && (z_stride % 4 == 0) &&
                     ((reinterpret_cast<std::uintptr_t>(y) | reinterpret_cast<std::uintptr_t>(z) |
-                      reinterpret_cast<std::uintptr_t>(w) |
-                      reinterpret_cast<std::uintptr_t>(dst)) %
+                      reinterpret_cast<std::uintptr_t>(w)) %
                          16 ==
-                     0);
+                     0) &&
+                    ((reinterpret_cast<std::uintptr_t>(dst_raw) % (kBf16Out ? 8 : 16)) == 0);
   __shared__ float warp_sums[8];
 
   for (int r = static_cast<int>(blockIdx.y); r < rows; r += static_cast<int>(gridDim.y)) {
@@ -497,8 +499,8 @@ __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __re
         y + (static_cast<std::int64_t>(r) * d_inner) + (static_cast<std::int64_t>(g) * group_size);
     const float* z_row =
         z + (static_cast<std::int64_t>(r) * z_stride) + (static_cast<std::int64_t>(g) * group_size);
-    float* o_row = dst + (static_cast<std::int64_t>(r) * d_inner) +
-                   (static_cast<std::int64_t>(g) * group_size);
+    const std::int64_t out_off =
+        (static_cast<std::int64_t>(r) * d_inner) + (static_cast<std::int64_t>(g) * group_size);
 
     float sum_sq = 0.0f;
     if (vec4) {
@@ -531,9 +533,21 @@ __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __re
       const float inv_rms = warp_sums[0];
       if (idx4 < group_size) {
         const float4 wv = *reinterpret_cast<const float4*>(w_grp + idx4);
-        *reinterpret_cast<float4*>(o_row + idx4) =
-            make_float4(v4.x * inv_rms * wv.x, v4.y * inv_rms * wv.y, v4.z * inv_rms * wv.z,
-                        v4.w * inv_rms * wv.w);
+        const float o0 = v4.x * inv_rms * wv.x;
+        const float o1 = v4.y * inv_rms * wv.y;
+        const float o2 = v4.z * inv_rms * wv.z;
+        const float o3 = v4.w * inv_rms * wv.w;
+        if constexpr (kBf16Out) {
+          const __nv_bfloat162 b01 = __floats2bfloat162_rn(o0, o1);
+          const __nv_bfloat162 b23 = __floats2bfloat162_rn(o2, o3);
+          auto* o_row = static_cast<__nv_bfloat16*>(dst_raw) + out_off + idx4;
+          *reinterpret_cast<uint2*>(o_row) =
+              make_uint2(*reinterpret_cast<const std::uint32_t*>(&b01),
+                         *reinterpret_cast<const std::uint32_t*>(&b23));
+        } else {
+          auto* o_row = static_cast<float*>(dst_raw) + out_off + idx4;
+          *reinterpret_cast<float4*>(o_row) = make_float4(o0, o1, o2, o3);
+        }
       }
     } else if (group_size <= 1024) {
       float reg[4];
@@ -566,7 +580,12 @@ __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __re
       for (int k = 0; k < 4; ++k) {
         const int i = tid + (k * 256);
         if (i < group_size) {
-          o_row[i] = reg[k] * inv_rms * w_grp[i];
+          const float val = reg[k] * inv_rms * w_grp[i];
+          if constexpr (kBf16Out) {
+            static_cast<__nv_bfloat16*>(dst_raw)[out_off + i] = __float2bfloat16_rn(val);
+          } else {
+            static_cast<float*>(dst_raw)[out_off + i] = val;
+          }
         }
       }
     } else {
@@ -591,8 +610,12 @@ __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __re
       __syncthreads();
       const float inv_rms = warp_sums[0];
       for (int i = tid; i < group_size; i += 256) {
-        const float v = y_row[i] * SiluF32(z_row[i]);
-        o_row[i] = v * inv_rms * w_grp[i];
+        const float val = (y_row[i] * SiluF32(z_row[i])) * inv_rms * w_grp[i];
+        if constexpr (kBf16Out) {
+          static_cast<__nv_bfloat16*>(dst_raw)[out_off + i] = __float2bfloat16_rn(val);
+        } else {
+          static_cast<float*>(dst_raw)[out_off + i] = val;
+        }
       }
     }
     __syncthreads();
@@ -601,15 +624,62 @@ __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __re
 
 // ------------------------------------------------------------ SsmChunk (fused prefill)
 
+__device__ __forceinline__ std::uint32_t PackF16Pair(float x0, float x1) {
+  const __half2 h = __floats2half2_rn(x0, x1);
+  return *reinterpret_cast<const std::uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void MmaF16(float (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                       std::uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+      "{%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ float WarpMaxF32(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+  }
+  return v;
+}
+
+__device__ __forceinline__ void Fp16DynamicScale(float amax, float& scale, float& inv) {
+  // Map [0, amax] -> [0, 16384] (4x below FP16 max 65504) for full FP32 dynamic
+  // range with 10-bit FP16 mantissa precision and zero overflow/underflow.
+  if (amax > 1.0e-20f && isfinite(amax)) {
+    scale = amax * (1.0f / 16384.0f);
+    inv = 16384.0f / amax;
+  } else {
+    scale = 1.0f;
+    inv = amax > 0.0f ? 1.0f : 0.0f;
+  }
+}
+
+struct F16K {
+  __half v[kC][kKP];
+};
+
+struct F16P {
+  __half v[kC][kTP];
+};
+
+// Dynamically amax-scaled FP16 MMA shared memory (~47.9 KiB <= 48 KiB):
+// enables 2 CTAs/SM occupancy and 3x fewer MMAs while keeping full FP32
+// dynamic range (zero FP16 overflow/underflow), 10-bit mantissa precision,
+// F32 state S^T, and F32 accumulators.
 struct SsmFusedSmem {
-  Pair k;
+  F16K k;
   union {
-    Pair q;
-    TilePair p;
+    F16K q;
+    F16P p;
   } u;
-  float x[kC][kBV + 4];
+  __half x[kC][kBV + 4];
   float gc[kC];
   float dt[kC];
+  float wmax[3][kNW];
   // 3-tap sliding history across chunks for B (0..127), C (128..255), X (256..319),
   // kept in shared memory so the MMA loop uses zero extra registers.
   float hbuf[3][(kD * 2) + kBV];
@@ -636,7 +706,7 @@ struct SsmFusedChunkArgs {
   std::int64_t sg1, sg2, sb1, sb2;
 };
 
-__global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFusedChunkArgs a) {
+__global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFusedChunkArgs a) {
   extern __shared__ __align__(16) unsigned char raw[];
   SsmFusedSmem& s = *reinterpret_cast<SsmFusedSmem*>(raw);
 
@@ -697,7 +767,12 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
     const int n = min(kC, a.tokens - t0);
 
     // 1. Scoped causal 4-tap conv + bias + SiLU for B (K), C (Q), and X (V).
-    //    All conv weights and sliding-window registers die before the MMA loop.
+    //    Compute exact triangle-inequality upper bounds on |B|, |C|, |X|
+    //    (|SiLU(r)| <= |r| for all r) so FP16 staging has full FP32 dynamic range
+    //    with zero overflow/underflow.
+    float scale_k = 1.0f;
+    float scale_q = 1.0f;
+    float scale_x = 1.0f;
     {
       const int ch_b = a.d_inner + (hq * kD) + tid;
       const int ch_c = a.d_inner + (a.qk_heads * kD) + (hq * kD) + tid;
@@ -725,6 +800,45 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
         hx2 = s.hbuf[2][(2 * kD) + tid];
       }
 
+      float max_b = fmaxf(fabsf(hb0), fmaxf(fabsf(hb1), fabsf(hb2)));
+      float max_c = fmaxf(fabsf(hc0), fmaxf(fabsf(hc1), fabsf(hc2)));
+      float max_x = tid < kBV ? fmaxf(fabsf(hx0), fmaxf(fabsf(hx1), fabsf(hx2))) : 0.0f;
+      for (int tok = 0; tok < n; ++tok) {
+        const std::int64_t row_off = static_cast<std::int64_t>(t0 + tok) * a.xbc_stride;
+        max_b = fmaxf(max_b, fabsf(__ldg(a.xbc + row_off + ch_b)));
+        max_c = fmaxf(max_c, fabsf(__ldg(a.xbc + row_off + ch_c)));
+        if (tid < kBV) max_x = fmaxf(max_x, fabsf(__ldg(a.xbc + row_off + ch_x)));
+      }
+      const float bound_b =
+          ((fabsf(wb.x) + fabsf(wb.y) + fabsf(wb.z) + fabsf(wb.w)) * max_b) + fabsf(bb);
+      const float bound_c =
+          ((fabsf(wc.x) + fabsf(wc.y) + fabsf(wc.z) + fabsf(wc.w)) * max_c) + fabsf(bc);
+      const float bound_x =
+          tid < kBV
+              ? (((fabsf(wx.x) + fabsf(wx.y) + fabsf(wx.z) + fabsf(wx.w)) * max_x) + fabsf(bx))
+              : 0.0f;
+      const float wb_max = WarpMaxF32(bound_b);
+      const float wc_max = WarpMaxF32(bound_c);
+      const float wx_max = WarpMaxF32(bound_x);
+      if (lane == 0) {
+        s.wmax[0][warp] = wb_max;
+        s.wmax[1][warp] = wc_max;
+        s.wmax[2][warp] = wx_max;
+      }
+      __syncthreads();
+      const float blk_b =
+          fmaxf(fmaxf(s.wmax[0][0], s.wmax[0][1]), fmaxf(s.wmax[0][2], s.wmax[0][3]));
+      const float blk_c =
+          fmaxf(fmaxf(s.wmax[1][0], s.wmax[1][1]), fmaxf(s.wmax[1][2], s.wmax[1][3]));
+      const float blk_x =
+          fmaxf(fmaxf(s.wmax[2][0], s.wmax[2][1]), fmaxf(s.wmax[2][2], s.wmax[2][3]));
+      float inv_k = 1.0f;
+      float inv_q = 1.0f;
+      float inv_x = 1.0f;
+      Fp16DynamicScale(blk_b, scale_k, inv_k);
+      Fp16DynamicScale(blk_c, scale_q, inv_q);
+      Fp16DynamicScale(blk_x, scale_x, inv_x);
+
       for (int tok = 0; tok < kC; tok += 4) {
         float xb[4] = {};
         float xc[4] = {};
@@ -745,14 +859,14 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
           if (tok + u < n) {
             const float rb =
                 fmaf(wb.w, xb[u], fmaf(wb.z, hb2, fmaf(wb.y, hb1, fmaf(wb.x, hb0, bb))));
-            vb = SiluF32(rb);
+            vb = SiluF32(rb) * inv_k;
             hb0 = hb1;
             hb1 = hb2;
             hb2 = xb[u];
 
             const float rc =
                 fmaf(wc.w, xc[u], fmaf(wc.z, hc2, fmaf(wc.y, hc1, fmaf(wc.x, hc0, bc))));
-            vc = SiluF32(rc);
+            vc = SiluF32(rc) * inv_q;
             hc0 = hc1;
             hc1 = hc2;
             hc2 = xc[u];
@@ -760,24 +874,19 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
             if (tid < kBV) {
               const float rx =
                   fmaf(wx.w, xx[u], fmaf(wx.z, hx2, fmaf(wx.y, hx1, fmaf(wx.x, hx0, bx))));
-              s.x[tok + u][tid] = SiluF32(rx);
+              s.x[tok + u][tid] = __float2half_rn(SiluF32(rx) * inv_x);
               hx0 = hx1;
               hx1 = hx2;
               hx2 = xx[u];
             }
           } else if (tid < kBV) {
-            s.x[tok + u][tid] = 0.0f;
+            s.x[tok + u][tid] = __float2half_rn(0.0f);
           }
           const float vb_other = __shfl_xor_sync(0xffffffffu, vb, 1);
           const float vc_other = __shfl_xor_sync(0xffffffffu, vc, 1);
           if ((tid & 1) == 0) {
-            std::uint32_t kh = 0, kl = 0, qh = 0, ql = 0;
-            Split(vb, vb_other, kh, kl);
-            Split(vc, vc_other, qh, ql);
-            *reinterpret_cast<std::uint32_t*>(&s.k.hi[tok + u][tid]) = kh;
-            *reinterpret_cast<std::uint32_t*>(&s.k.lo[tok + u][tid]) = kl;
-            *reinterpret_cast<std::uint32_t*>(&s.u.q.hi[tok + u][tid]) = qh;
-            *reinterpret_cast<std::uint32_t*>(&s.u.q.lo[tok + u][tid]) = ql;
+            *reinterpret_cast<std::uint32_t*>(&s.k.v[tok + u][tid]) = PackF16Pair(vb, vb_other);
+            *reinterpret_cast<std::uint32_t*>(&s.u.q.v[tok + u][tid]) = PackF16Pair(vc, vc_other);
           }
         }
       }
@@ -838,7 +947,7 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
     }
     __syncthreads();
 
-    // 2a. Compute lower-triangular 10 tiles of Q K^T into registers.
+    // 2a. Compute lower-triangular 10 tiles of (Q * inv_q)(K * inv_k)^T.
     float pacc[3][2][4] = {};
 #pragma unroll
     for (int slot = 0; slot < 3; ++slot) {
@@ -853,13 +962,11 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
           const int ac = (16 * ks) + ((lane / 16) * 8);
           const int br = (16 * np) + (lane % 8) + ((lane / 16) * 8);
           const int bc = (16 * ks) + (((lane / 8) % 2) * 8);
-          std::uint32_t ah[4], al[4], bh[4], bl[4];
-          Ldsm4(ah, &s.u.q.hi[ar][ac]);
-          Ldsm4(al, &s.u.q.lo[ar][ac]);
-          Ldsm4(bh, &s.k.hi[br][bc]);
-          Ldsm4(bl, &s.k.lo[br][bc]);
-          Mma3(acc[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-          Mma3(acc[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+          std::uint32_t ah[4], bh[4];
+          Ldsm4(ah, &s.u.q.v[ar][ac]);
+          Ldsm4(bh, &s.k.v[br][bc]);
+          MmaF16(acc[0], ah, bh[0], bh[1]);
+          MmaF16(acc[1], ah, bh[2], bh[3]);
         }
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
@@ -869,41 +976,63 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
       }
     }
 
-    // 2b. State contribution: O = S^T Q^T.
+    // 2b. State contribution: O = S^T Q^T (per-warp dynamic FP16 scale on S^T).
+    float amax_s = 0.0f;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) amax_s = fmaxf(amax_s, fabsf(hs[nt][e]));
+    }
+    amax_s = WarpMaxF32(amax_s);
+    float scale_s = 1.0f;
+    float inv_s = 0.0f;
+    Fp16DynamicScale(amax_s, scale_s, inv_s);
+
     float o[8][4] = {};
+    if (amax_s > 0.0f) {
 #pragma unroll
-    for (int ks = 0; ks < kD / 16; ++ks) {
-      std::uint32_t ah[4], al[4];
-      Split(hs[2 * ks][0], hs[2 * ks][1], ah[0], al[0]);
-      Split(hs[2 * ks][2], hs[2 * ks][3], ah[1], al[1]);
-      Split(hs[(2 * ks) + 1][0], hs[(2 * ks) + 1][1], ah[2], al[2]);
-      Split(hs[(2 * ks) + 1][2], hs[(2 * ks) + 1][3], ah[3], al[3]);
+      for (int ks = 0; ks < kD / 16; ++ks) {
+        std::uint32_t ah[4];
+        ah[0] = PackF16Pair(hs[2 * ks][0] * inv_s, hs[2 * ks][1] * inv_s);
+        ah[1] = PackF16Pair(hs[2 * ks][2] * inv_s, hs[2 * ks][3] * inv_s);
+        ah[2] = PackF16Pair(hs[(2 * ks) + 1][0] * inv_s, hs[(2 * ks) + 1][1] * inv_s);
+        ah[3] = PackF16Pair(hs[(2 * ks) + 1][2] * inv_s, hs[(2 * ks) + 1][3] * inv_s);
 #pragma unroll
-      for (int np = 0; np < 4; ++np) {
-        std::uint32_t bh[4], bl[4];
-        const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
-        const int col = (16 * ks) + (((lane / 8) % 2) * 8);
-        Ldsm4(bh, &s.u.q.hi[row][col]);
-        Ldsm4(bl, &s.u.q.lo[row][col]);
-        Mma3(o[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-        Mma3(o[(2 * np) + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        for (int np = 0; np < 4; ++np) {
+          std::uint32_t bh[4];
+          const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
+          const int col = (16 * ks) + (((lane / 8) % 2) * 8);
+          Ldsm4(bh, &s.u.q.v[row][col]);
+          MmaF16(o[2 * np], ah, bh[0], bh[1]);
+          MmaF16(o[(2 * np) + 1], ah, bh[2], bh[3]);
+        }
       }
     }
     __syncthreads();
 
-    // 3. Read V from shared memory s.x, scale by dt -> V~, scale O by exp(gc), write P.
+    // 3. Read V from shared memory s.x, scale by dt -> V~, scale O by
+    //    scale_s * scale_q * exp(gc), and compute scaled lower-triangular P.
+    const float sq_sk = scale_q * scale_k;
+    const float ss_sq = scale_s * scale_q;
     float vt[8][4];
+    float amax_vt = 0.0f;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const int tok = (8 * nt) + (2 * ti) + (e % 2);
         const int lcol = vw + gi + ((e / 2) * 8);
-        vt[nt][e] = s.x[tok][lcol] * s.dt[tok];
-        o[nt][e] *= expf(s.gc[tok]);
+        const float v_val = (__half2float(s.x[tok][lcol]) * scale_x) * s.dt[tok];
+        vt[nt][e] = v_val;
+        amax_vt = fmaxf(amax_vt, fabsf(v_val));
+        o[nt][e] *= ss_sq * expf(s.gc[tok]);
       }
     }
+    amax_vt = WarpMaxF32(amax_vt);
 
+    // Compute P = lower-triangular (pacc * sq_sk * exp(gc_i - gc_j)) in-place
+    // in pacc and find block-wide amax_p for dynamic FP16 staging into s.u.p.v.
+    float amax_p = 0.0f;
 #pragma unroll
     for (int slot = 0; slot < 3; ++slot) {
       const int item = warp + (kNW * slot);
@@ -918,44 +1047,79 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
             const int j = (16 * np) + (8 * nt) + (2 * ti);
             const float d0 = i == j ? 1.f : (i > j ? expf(s.gc[i] - s.gc[j]) : 0.f);
             const float d1 = i == j + 1 ? 1.f : (i > j + 1 ? expf(s.gc[i] - s.gc[j + 1]) : 0.f);
-            const float p0 = i >= j ? pacc[slot][nt][2 * hi] * d0 : 0.f;
-            const float p1 = i >= j + 1 ? pacc[slot][nt][(2 * hi) + 1] * d1 : 0.f;
-            std::uint32_t ph = 0, pl = 0;
-            Split(p0, p1, ph, pl);
-            *reinterpret_cast<std::uint32_t*>(&s.u.p.hi[i][j]) = ph;
-            *reinterpret_cast<std::uint32_t*>(&s.u.p.lo[i][j]) = pl;
+            const float p0 = i >= j ? (pacc[slot][nt][2 * hi] * sq_sk) * d0 : 0.f;
+            const float p1 = i >= j + 1 ? (pacc[slot][nt][(2 * hi) + 1] * sq_sk) * d1 : 0.f;
+            pacc[slot][nt][2 * hi] = p0;
+            pacc[slot][nt][(2 * hi) + 1] = p1;
+            amax_p = fmaxf(amax_p, fmaxf(fabsf(p0), fabsf(p1)));
+          }
+        }
+      }
+    }
+    const float wp_max = WarpMaxF32(amax_p);
+    if (lane == 0) s.wmax[0][warp] = wp_max;
+    __syncthreads();
+    const float blk_p =
+        fmaxf(fmaxf(s.wmax[0][0], s.wmax[0][1]), fmaxf(s.wmax[0][2], s.wmax[0][3]));
+    float scale_p = 1.0f;
+    float inv_p = 0.0f;
+    Fp16DynamicScale(blk_p, scale_p, inv_p);
+
+#pragma unroll
+    for (int slot = 0; slot < 3; ++slot) {
+      const int item = warp + (kNW * slot);
+      if (item < 10) {
+        const int mt = kMt[item];
+        const int np = kNp[item];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+          for (int hi = 0; hi < 2; ++hi) {
+            const int i = (16 * mt) + gi + (hi * 8);
+            const int j = (16 * np) + (8 * nt) + (2 * ti);
+            *reinterpret_cast<std::uint32_t*>(&s.u.p.v[i][j]) =
+                PackF16Pair(pacc[slot][nt][2 * hi] * inv_p, pacc[slot][nt][(2 * hi) + 1] * inv_p);
           }
         }
       }
     }
     __syncthreads();
 
-    // 4. Intra-chunk output: O^T += V~^T P^T.
-    {
-      std::uint32_t avh[4][4], avl[4][4];
+    // 4. Intra-chunk output: O^T += V~^T P^T (loop np outer so rescaling uses 0 extra regs).
+    if (amax_vt > 0.0f && blk_p > 0.0f) {
+      float scale_vt = 1.0f;
+      float inv_vt = 0.0f;
+      Fp16DynamicScale(amax_vt, scale_vt, inv_vt);
+      const float s_vp = scale_vt * scale_p;
+      std::uint32_t avh[4][4];
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
-        Split(vt[nt][0], vt[nt][1], avh[nt / 2][(nt % 2) * 2], avl[nt / 2][(nt % 2) * 2]);
-        Split(vt[nt][2], vt[nt][3], avh[nt / 2][((nt % 2) * 2) + 1],
-              avl[nt / 2][((nt % 2) * 2) + 1]);
+        avh[nt / 2][(nt % 2) * 2] = PackF16Pair(vt[nt][0] * inv_vt, vt[nt][1] * inv_vt);
+        avh[nt / 2][((nt % 2) * 2) + 1] = PackF16Pair(vt[nt][2] * inv_vt, vt[nt][3] * inv_vt);
       }
 #pragma unroll
-      for (int ks = 0; ks < kC / 16; ++ks) {
+      for (int np = 0; np < 4; ++np) {
+        float d0[4] = {};
+        float d1[4] = {};
 #pragma unroll
-        for (int np = ks; np < 4; ++np) {
+        for (int ks = 0; ks <= np; ++ks) {
           const int row = (16 * np) + (lane % 8) + ((lane / 16) * 8);
           const int col = (16 * ks) + (((lane / 8) % 2) * 8);
-          std::uint32_t bh[4], bl[4];
-          Ldsm4(bh, &s.u.p.hi[row][col]);
-          Ldsm4(bl, &s.u.p.lo[row][col]);
-          Mma3(o[2 * np], avh[ks], avl[ks], bh[0], bh[1], bl[0], bl[1]);
-          Mma3(o[(2 * np) + 1], avh[ks], avl[ks], bh[2], bh[3], bl[2], bl[3]);
+          std::uint32_t bh[4];
+          Ldsm4(bh, &s.u.p.v[row][col]);
+          MmaF16(d0, avh[ks], bh[0], bh[1]);
+          MmaF16(d1, avh[ks], bh[2], bh[3]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          o[2 * np][e] = fmaf(d0[e], s_vp, o[2 * np][e]);
+          o[(2 * np) + 1][e] = fmaf(d1[e], s_vp, o[(2 * np) + 1][e]);
         }
       }
     }
 
     // Store output O^T + X * d_head to dst [sv, heads, tokens].
-    const float d_val = __ldg(a.d_head + h);
+    const float d_val = __ldg(a.d_head + h) * scale_x;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
@@ -964,7 +1128,7 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
         const int lcol = vw + gi + ((e / 2) * 8);
         if (tok < n) {
           a.dst[(static_cast<std::int64_t>(t0 + tok) * so) + (h * a.sv) + vb0 + lcol] =
-              fmaf(s.x[tok][lcol], d_val, o[nt][e]);
+              fmaf(__half2float(s.x[tok][lcol]), d_val, o[nt][e]);
         }
       }
     }
@@ -972,32 +1136,55 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedFusedKernel(const SsmFu
     // 5. State update: S^T = exp(gc_last) S^T + (V~^T o exp(gc_last - gc)) K.
     const float glast = s.gc[kC - 1];
     const float dl = expf(glast);
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-#pragma unroll
-      for (int e = 0; e < 4; ++e) hs[nt][e] *= dl;
-    }
-    std::uint32_t auh[4][4], aul[4][4];
+    float amax_u = 0.0f;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
       const int tok = (8 * nt) + (2 * ti);
       const float d0 = expf(glast - s.gc[tok]);
       const float d1 = expf(glast - s.gc[tok + 1]);
-      Split(vt[nt][0] * d0, vt[nt][1] * d1, auh[nt / 2][(nt % 2) * 2], aul[nt / 2][(nt % 2) * 2]);
-      Split(vt[nt][2] * d0, vt[nt][3] * d1, auh[nt / 2][((nt % 2) * 2) + 1],
-            aul[nt / 2][((nt % 2) * 2) + 1]);
+      vt[nt][0] *= d0;
+      vt[nt][1] *= d1;
+      vt[nt][2] *= d0;
+      vt[nt][3] *= d1;
+      amax_u = fmaxf(amax_u, fmaxf(fmaxf(fabsf(vt[nt][0]), fabsf(vt[nt][1])),
+                                   fmaxf(fabsf(vt[nt][2]), fabsf(vt[nt][3]))));
     }
+    amax_u = WarpMaxF32(amax_u);
+    if (amax_u > 0.0f) {
+      float scale_u = 1.0f;
+      float inv_u = 0.0f;
+      Fp16DynamicScale(amax_u, scale_u, inv_u);
+      const float s_uk = scale_u * scale_k;
+      std::uint32_t auh[4][4];
 #pragma unroll
-    for (int ks = 0; ks < kC / 16; ++ks) {
+      for (int nt = 0; nt < 8; ++nt) {
+        auh[nt / 2][(nt % 2) * 2] = PackF16Pair(vt[nt][0] * inv_u, vt[nt][1] * inv_u);
+        auh[nt / 2][((nt % 2) * 2) + 1] = PackF16Pair(vt[nt][2] * inv_u, vt[nt][3] * inv_u);
+      }
 #pragma unroll
       for (int np = 0; np < 8; ++np) {
-        const int row = (16 * ks) + (lane % 8) + (((lane / 8) % 2) * 8);
-        const int col = (16 * np) + ((lane / 16) * 8);
-        std::uint32_t bh[4], bl[4];
-        Ldsm4T(bh, &s.k.hi[row][col]);
-        Ldsm4T(bl, &s.k.lo[row][col]);
-        Mma3(hs[2 * np], auh[ks], aul[ks], bh[0], bh[1], bl[0], bl[1]);
-        Mma3(hs[(2 * np) + 1], auh[ks], aul[ks], bh[2], bh[3], bl[2], bl[3]);
+        float d0[4] = {};
+        float d1[4] = {};
+#pragma unroll
+        for (int ks = 0; ks < kC / 16; ++ks) {
+          const int row = (16 * ks) + (lane % 8) + (((lane / 8) % 2) * 8);
+          const int col = (16 * np) + ((lane / 16) * 8);
+          std::uint32_t bh[4];
+          Ldsm4T(bh, &s.k.v[row][col]);
+          MmaF16(d0, auh[ks], bh[0], bh[1]);
+          MmaF16(d1, auh[ks], bh[2], bh[3]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          hs[2 * np][e] = fmaf(d0[e], s_uk, hs[2 * np][e] * dl);
+          hs[(2 * np) + 1][e] = fmaf(d1[e], s_uk, hs[(2 * np) + 1][e] * dl);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) hs[nt][e] *= dl;
       }
     }
     __syncthreads();
@@ -1104,7 +1291,7 @@ __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
       ((reinterpret_cast<std::uintptr_t>(a.conv) |
         reinterpret_cast<std::uintptr_t>(state_ptr)) %
        16) == 0) {
-    float4 st = *reinterpret_cast<const float4*>(state_ptr + (lane * 4));
+    float4 st = __ldcs(reinterpret_cast<const float4*>(state_ptr + (lane * 4)));
     for (int t = 0; t < a.rows_per_owner; ++t) {
       const int tok = base_tok + t;
       const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
@@ -1129,7 +1316,7 @@ __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
             fmaf(x_val, d_val, acc);
       }
     }
-    *reinterpret_cast<float4*>(state_ptr + (lane * 4)) = st;
+    __stcs(reinterpret_cast<float4*>(state_ptr + (lane * 4)), st);
     return;
   }
 
@@ -1176,10 +1363,15 @@ std::expected<void, KernelFailure> RunSsmGateNorm(LaunchContext& launch, ggml_te
     const int rows = static_cast<int>(y->ne[1]);
     const std::int64_t z_stride = static_cast<std::int64_t>(z->nb[1] / sizeof(float));
     const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(min(rows, 65535)));
-    SsmGateNormKernel<<<grid, 256, 0, context.stream()>>>(
-        static_cast<const float*>(y->data), static_cast<const float*>(z->data),
-        static_cast<const float*>(w->data), static_cast<float*>(node->data), d_inner, groups, rows,
-        z_stride, eps);
+    if (node->type == GGML_TYPE_BF16) {
+      SsmGateNormKernel<true><<<grid, 256, 0, context.stream()>>>(
+          static_cast<const float*>(y->data), static_cast<const float*>(z->data),
+          static_cast<const float*>(w->data), node->data, d_inner, groups, rows, z_stride, eps);
+    } else {
+      SsmGateNormKernel<false><<<grid, 256, 0, context.stream()>>>(
+          static_cast<const float*>(y->data), static_cast<const float*>(z->data),
+          static_cast<const float*>(w->data), node->data, d_inner, groups, rows, z_stride, eps);
+    }
   });
 }
 

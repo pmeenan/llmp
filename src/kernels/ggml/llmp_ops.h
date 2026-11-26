@@ -807,7 +807,7 @@ std::expected<void, KernelFailure> RunQ16_0Store(LaunchContext& launch, ggml_ten
 // Mamba2 SSM fusions (ir kSsmGateNorm, kSsmChunk, kSsmOwnersConv, kSsmOwnersScan).
 inline constexpr int kSsmOwnersMax = 6;
 ggml_tensor* SsmGateNorm(ggml_context* context, ggml_tensor* y, ggml_tensor* z, ggml_tensor* w,
-                         std::int64_t groups, float eps);
+                         std::int64_t groups, float eps, ggml_type out_type = GGML_TYPE_F32);
 std::expected<void, KernelFailure> CheckSsmGateNorm(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmGateNorm(LaunchContext& launch, ggml_tensor* node);
 
