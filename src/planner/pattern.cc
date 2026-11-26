@@ -4631,6 +4631,15 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .round = 2},
+    // Round 3: a gated kGdnChunk feeding a BF16-rounding MatMul writes BF16
+    // directly, eliminating the F32->BF16 ConvertInputKernel.
+    Pattern{.name = "gdn_chunk_bf16_out",
+            .result = ir::Fused(FusedKind::kGdnChunk),
+            .anchors = kFusedAnchors,
+            .match = &fusions::GdnChunkBf16OutMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .round = 3},
     // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
     // multi-owner decode conv/scan cohorts.
     Pattern{.name = "ssm_gate_norm",

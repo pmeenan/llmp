@@ -233,7 +233,7 @@ __device__ __forceinline__ float LoadZ(const __nv_bfloat16* p) { return __bfloat
 // kGate: 0 the attention; 1 (F32 z) or 2 (BF16 z) the gated output norm of
 // it (llmp.gdn.norm_gate's arithmetic, its sum of squares in the
 // accumulators' order) in its place.
-template <int kNW, int kMode, int kGate = 0>
+template <int kNW, int kMode, int kGate = 0, bool kOutBf16 = false>
 __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs a) {
   using X = std::conditional_t<kMode == 2, __nv_bfloat16, float>;
   const float* __restrict__ q = a.q;
@@ -354,8 +354,16 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
           y.w = ConvSilu(win[j].w, win[j + 1].w, win[j + 2].w, win[j + 3].w, w3, a.bias);
           if (which == 2) {
             if (first + j < n) {
-              *reinterpret_cast<float4*>(dst + (static_cast<std::int64_t>(t0 + first + j) * so) +
-                                         (h * kD) + (4 * lane)) = y;
+              if constexpr (kOutBf16) {
+                // Stage v in the head's own state_out (128x128 F32, dead until after all chunks):
+                // 64x128 floats (32 KiB/head), contiguous and L2-resident.
+                *reinterpret_cast<float4*>(a.state_out + (static_cast<std::int64_t>(h) * kD * kD) +
+                                           (static_cast<std::int64_t>(first + j) * kD) +
+                                           (4 * lane)) = y;
+              } else {
+                *reinterpret_cast<float4*>(dst + (static_cast<std::int64_t>(t0 + first + j) * so) +
+                                           (h * kD) + (4 * lane)) = y;
+              }
             }
             continue;
           }
@@ -547,9 +555,16 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         for (int e = 0; e < 4; ++e) {
           const int tok = (8 * nt) + (2 * ti) + (e % 2);
           const int col = vb0 + vw + gi + ((e / 2) * 8);
-          vr[nt][e] =
-              tok < n ? __ldcg(dst + (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + col)
-                      : 0.f;
+          if constexpr (kOutBf16) {
+            vr[nt][e] = tok < n
+                            ? __ldcg(a.state_out + (static_cast<std::int64_t>(h) * kD * kD) +
+                                     (static_cast<std::int64_t>(tok) * kD) + col)
+                            : 0.f;
+          } else {
+            vr[nt][e] =
+                tok < n ? __ldcg(dst + (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + col)
+                        : 0.f;
+          }
         }
       }
     }
@@ -762,8 +777,14 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
             const float z1 = LoadZ(zp + at + 8);
             const float g0 = a.silu ? z0 / (1.0f + expf(-z0)) : 1.0f / (1.0f + expf(-z0));
             const float g1 = a.silu ? z1 / (1.0f + expf(-z1)) : 1.0f / (1.0f + expf(-z1));
-            dst[at] = r * o[nt][p] * w0 * g0;
-            dst[at + 8] = r * o[nt][p + 2] * w1 * g1;
+            if constexpr (kOutBf16) {
+              auto* const dst_bf16 = reinterpret_cast<__nv_bfloat16*>(dst);
+              dst_bf16[at] = __float2bfloat16_rn(r * o[nt][p] * w0 * g0);
+              dst_bf16[at + 8] = __float2bfloat16_rn(r * o[nt][p + 2] * w1 * g1);
+            } else {
+              dst[at] = r * o[nt][p] * w0 * g0;
+              dst[at + 8] = r * o[nt][p + 2] * w1 * g1;
+            }
           }
         }
       }
@@ -1109,11 +1130,12 @@ void LaunchGdnGateProductsVec(const GateProductArgs& args, cudaStream_t stream) 
 
 constexpr int kWarps = 8;
 
-template <int kMode, int kGate = 0>
+template <int kMode, int kGate = 0, bool kOutBf16 = false>
 bool Raised() {
-  static const bool raised = cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode, kGate>,
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  static_cast<int>(sizeof(Smem))) == cudaSuccess;
+  static const bool raised =
+      cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode, kGate, kOutBf16>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(sizeof(Smem))) == cudaSuccess;
   return raised;
 }
 
@@ -1125,9 +1147,9 @@ std::expected<void, KernelFailure> SharedRefused(std::string_view name) {
                                                  " bytes of shared memory a block"});
 }
 
-template <int kMode, int kGate = 0>
+template <int kMode, int kGate = 0, bool kOutBf16 = false>
 void Launch(const ChunkArgs& args, cudaStream_t stream) {
-  GdnChunkedKernel<kWarps, kMode, kGate>
+  GdnChunkedKernel<kWarps, kMode, kGate, kOutBf16>
       <<<dim3(static_cast<unsigned>(args.heads), 1), 32 * kWarps, sizeof(Smem), stream>>>(args);
 }
 
@@ -1179,16 +1201,18 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
     return checked;
   }
   const bool bf16 = node->src[0]->type == GGML_TYPE_BF16;
-  const std::int32_t gate = GdnChunkShapeOf(node).gate;
+  const GdnChunkShape shape = GdnChunkShapeOf(node);
+  const std::int32_t gate = shape.gate;
   const int zg = gate == 0 ? 0 : (node->src[6]->type == GGML_TYPE_BF16 ? 2 : 1);
-  const bool raised = bf16 ? (zg == 0   ? Raised<2>()
-                              : zg == 1 ? Raised<2, 1>()
-                                        : Raised<2, 2>())
-                           : (zg == 0   ? Raised<1>()
-                              : zg == 1 ? Raised<1, 1>()
-                                        : Raised<1, 2>());
+  const bool out_bf16 = shape.out_bf16 && zg != 0;
+  const bool raised =
+      out_bf16
+          ? (bf16 ? (zg == 1 ? Raised<2, 1, true>() : Raised<2, 2, true>())
+                  : (zg == 1 ? Raised<1, 1, true>() : Raised<1, 2, true>()))
+          : (bf16 ? (zg == 0 ? Raised<2>() : zg == 1 ? Raised<2, 1>() : Raised<2, 2>())
+                  : (zg == 0 ? Raised<1>() : zg == 1 ? Raised<1, 1>() : Raised<1, 2>()));
   if (!raised) return SharedRefused("llmp.gdn.chunk");
-  return launch.Run(base::Bytes(0), [node, bf16, zg](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node, bf16, zg, out_bf16](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
     const ggml_tensor* g = node->src[3];
     const int channels = static_cast<int>(x->ne[0]);
@@ -1203,7 +1227,8 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
     args.beta = static_cast<const float*>(node->src[4]->data);
     args.state_in = static_cast<const float*>(node->src[5]->data);
     args.dst = dst;
-    args.state_out = dst + (static_cast<std::int64_t>(kD) * shape.v_heads * tokens);
+    args.state_out = dst + (static_cast<std::int64_t>(out_bf16 ? (kD / 2) : kD) * shape.v_heads *
+                            tokens);
     args.heads = static_cast<int>(shape.v_heads);
     args.qk_heads = static_cast<int>(shape.k_heads);
     args.grouped = shape.grouped ? 1 : 0;
@@ -1223,10 +1248,14 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
       args.silu = shape.gate == 2 ? 1 : 0;
     }
     cudaStream_t stream = context.stream();
-    if (bf16) {
-      zg == 0   ? Launch<2>(args, stream)
-      : zg == 1 ? Launch<2, 1>(args, stream)
-                : Launch<2, 2>(args, stream);
+    if (out_bf16) {
+      if (bf16) {
+        zg == 1 ? Launch<2, 1, true>(args, stream) : Launch<2, 2, true>(args, stream);
+      } else {
+        zg == 1 ? Launch<1, 1, true>(args, stream) : Launch<1, 2, true>(args, stream);
+      }
+    } else if (bf16) {
+      zg == 0 ? Launch<2>(args, stream) : zg == 1 ? Launch<2, 1>(args, stream) : Launch<2, 2>(args, stream);
     } else {
       zg == 0   ? Launch<1>(args, stream)
       : zg == 1 ? Launch<1, 1>(args, stream)

@@ -1370,6 +1370,23 @@ TEST_F(Qwen38FusedTest, GdnChunkIsTheConvolutionAndChunkedRecurrence) {
                  what + " gated state");
       std::cout << what << (zbf16 ? " BF16 z" : " F32 z") << (silu ? " SiLU" : " sigmoid")
                 << ": NMSE gated " << gated_nmse << " against FP64\n";
+      // BF16 gated output: bit-exact RNE of F32 gated output and bit-exact state.
+      ggml_tensor* gated_bf16 = kg::GdnChunk(
+          c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2,
+          kg::GdnChunkGate{.z = tz, .w = tn, .fn = silu ? 2 : 1, .eps = kEps, .out_bf16 = true});
+      TensorArena::Bind(gated_bf16, Allocate(ggml_nbytes(gated_bf16)));
+      ASSERT_TRUE(kg::CheckGdnChunk(gated_bf16).has_value());
+      ASSERT_TRUE(kg::RunGdnChunk(launch(), gated_bf16).has_value());
+      const auto gbf_raw = Download(gated_bf16);
+      const std::size_t bf16_floats = attn_size / 2;
+      std::vector<std::uint16_t> got_bf16(attn_size);
+      std::memcpy(got_bf16.data(), gbf_raw.data(), attn_size * sizeof(std::uint16_t));
+      for (std::size_t i = 0; i < attn_size; ++i) {
+        ASSERT_EQ(got_bf16[i], Bf16Bits(gg[i]))
+            << what << " BF16 gated mismatch at element " << i;
+      }
+      ExpectSame(at(gbf_raw, bf16_floats, gbf_raw.size()), at(got, attn_size, got.size()),
+                 what + " BF16 gated state");
     }
     if (grouped) continue;
     // The unfused pair over the same operands, tiled.

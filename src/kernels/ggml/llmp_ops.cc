@@ -702,8 +702,9 @@ ggml_tensor* GdnChunk(ggml_context* context, ggml_tensor* x, ggml_tensor* histor
                       const GdnChunkGate& gate) {
   const std::int64_t v_heads = g->ne[1];
   const std::int64_t t = x->ne[1];
-  const std::array<std::int64_t, 4> ne{(128 * v_heads * t) + (std::int64_t{128} * 128 * v_heads), 1,
-                                       1, 1};
+  const bool out_bf16 = gate.z != nullptr && gate.fn != 0 && gate.out_bf16;
+  const std::array<std::int64_t, 4> ne{
+      ((out_bf16 ? 64 : 128) * v_heads * t) + (std::int64_t{128} * 128 * v_heads), 1, 1, 1};
   ggml_tensor* node =
       gate.z != nullptr
           ? Custom(context, GGML_TYPE_F32, ne, {x, history, weight, g, beta, state, gate.z, gate.w},
@@ -718,6 +719,9 @@ ggml_tensor* GdnChunk(ggml_context* context, ggml_tensor* x, ggml_tensor* histor
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 16, &fn, sizeof(fn));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 20, &gate.eps,
               sizeof(gate.eps));
+  const std::int32_t bf16_flag = out_bf16 ? 1 : 0;
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 24, &bf16_flag,
+              sizeof(bf16_flag));
   return node;
 }
 
@@ -772,7 +776,8 @@ GdnChunkShape GdnChunkShapeOf(const ggml_tensor* node) {
                        .eps = LlmpOpFloat(node, 2),
                        .l2_scale = LlmpOpFloat(node, 3),
                        .gate = LlmpOpInt(node, 4),
-                       .norm_eps = LlmpOpFloat(node, 5)};
+                       .norm_eps = LlmpOpFloat(node, 5),
+                       .out_bf16 = LlmpOpInt(node, 6) == 1};
 }
 
 ggml_tensor* GdnNormGate(ggml_context* context, ggml_tensor* o, ggml_tensor* weight, ggml_tensor* z,
@@ -3621,13 +3626,16 @@ std::expected<void, KernelFailure> CheckGdnChunk(const ggml_tensor* node) {
   const std::int64_t hk = shape.k_heads;
   const std::int64_t hv = shape.v_heads;
   const std::int32_t grouped = LlmpOpInt(node, 1);
+  const std::int32_t out_bf16 = LlmpOpInt(node, 6);
+  const std::int64_t attn_floats = (out_bf16 != 0 ? (kS / 2) : kS) * hv * t;
   if (hk <= 0 || hv <= 0 || hv % hk != 0 || hv > 65535 || (grouped != 0 && grouped != 1) ||
-      channels != ((2 * hk) + hv) * kS || std::cmp_greater(channels, kInt32Max / 4) ||
-      t < kGatedDeltaNetChunkedTokens || std::cmp_greater(t * kS * hv, kInt32Max) ||
-      !Shaped(x, channels, t, 1) || !Shaped(weight, 4, channels, 1) ||
-      ggml_nelements(history) != 3 * channels || !Shaped(g, 1, hv, t) || !Shaped(beta, 1, hv, t) ||
-      !Shaped(state, kS, kS, hv) || ggml_nelements(node) != (kS * hv * t) + (kS * kS * hv) ||
-      !std::isfinite(shape.eps) || shape.eps < 0.0f || !std::isfinite(shape.l2_scale)) {
+      (out_bf16 != 0 && (out_bf16 != 1 || gate == 0)) || channels != ((2 * hk) + hv) * kS ||
+      std::cmp_greater(channels, kInt32Max / 4) || t < kGatedDeltaNetChunkedTokens ||
+      std::cmp_greater(t * kS * hv, kInt32Max) || !Shaped(x, channels, t, 1) ||
+      !Shaped(weight, 4, channels, 1) || ggml_nelements(history) != 3 * channels ||
+      !Shaped(g, 1, hv, t) || !Shaped(beta, 1, hv, t) || !Shaped(state, kS, kS, hv) ||
+      ggml_nelements(node) != attn_floats + (kS * kS * hv) || !std::isfinite(shape.eps) ||
+      shape.eps < 0.0f || !std::isfinite(shape.l2_scale)) {
     return Rejected(
         "llmp.gdn.chunk takes one sequence of at least 64 rows of 128-wide key and value heads, "
         "a 4-tap convolution and a scalar gate");

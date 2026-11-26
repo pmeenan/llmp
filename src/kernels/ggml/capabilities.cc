@@ -568,7 +568,7 @@ constexpr std::array<Rule, 8> kGdnChunkRules = {
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = 4, .encodings = kF32, .layouts = kDense},
      {.operand = 5, .encodings = kF32, .layouts = kDense},
-     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array kBf16F16 = {Encoding::kBF16, Encoding::kF16};
 constexpr std::array<Rule, 7> kGdnGateProductsRules = {
@@ -4015,6 +4015,8 @@ bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
   if (!p || !x || !g || !key || !w || !b || !Operand(q, 5) || !Operand(q, kOut) ||
       !Operand(q, kOut + 1) || Has(q, kOut + 2) || Has(q, 8) || p->gate > 2 ||
       Has(q, 6) != (p->gate != 0) || Has(q, 7) != (p->gate != 0))
+    return false;
+  if (Operand(q, kOut)->encoding == Encoding::kBF16 && (q.arch != kCutlassArch || p->gate == 0))
     return false;
   if (q.arch == kSm86Arch && (p->gate != 0 || x->encoding != Encoding::kF32 ||
                               x->ne[1] < static_cast<std::uint64_t>(kGdnChunkSm86Rows)))

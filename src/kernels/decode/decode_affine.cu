@@ -6261,6 +6261,81 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+__global__ void __launch_bounds__(256) DequantNvfp4GgmlBlocksKernel(const DequantRowsArgs a) {
+  const std::uint32_t blocks_per_row = a.w.k / kGgmlNvfp4Block;
+  const std::uint32_t bx = (blockIdx.x * blockDim.x) + threadIdx.x;
+  if (bx >= blocks_per_row) return;
+  auto* const out = static_cast<__nv_bfloat16*>(a.out);
+  for (std::uint32_t r = blockIdx.y; r < a.rows; r += gridDim.y) {
+    const std::uint32_t row = a.first + r;
+    const std::uint8_t* const blk = a.w.data + (static_cast<std::uint64_t>(row) * a.w.row_bytes) +
+                                    (static_cast<std::uint64_t>(bx) * kGgmlNvfp4BlockBytes);
+    const std::uint32_t sc = __ldg(reinterpret_cast<const std::uint32_t*>(blk));
+#if defined(LLMP_PRECISION_E2M1_CVT)
+    __half2 s_all[4];
+    constexpr std::uint32_t kSignBits = (0x80U << 24U) | (0x80U << 16U) | (0x80U << 8U) | 0x80U;
+    if ((sc & kSignBits) == 0U) {
+      const __half2_raw lo =
+          __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc), __NV_E4M3);
+      const __half2_raw hi =
+          __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc >> 16U), __NV_E4M3);
+      s_all[0] = __half2(__half2_raw{lo.x, lo.x});
+      s_all[1] = __half2(__half2_raw{lo.y, lo.y});
+      s_all[2] = __half2(__half2_raw{hi.x, hi.x});
+      s_all[3] = __half2(__half2_raw{hi.y, hi.y});
+    } else {
+#pragma unroll
+      for (int sub = 0; sub < 4; ++sub) {
+        s_all[sub] = __float2half2_rn(Ue4m3((sc >> (sub * 8)) & 0xFFU));
+      }
+    }
+#endif
+    auto* const dst = reinterpret_cast<uint4*>(out + (static_cast<std::uint64_t>(r) * a.w.k) +
+                                               (static_cast<std::uint64_t>(bx) * kGgmlNvfp4Block));
+    const auto* const words = reinterpret_cast<const std::uint32_t*>(blk + 4U);
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+      const std::uint32_t w0 = __ldg(words + (sub * 2));
+      const std::uint32_t w1 = __ldg(words + (sub * 2) + 1);
+      float lo_v[8];
+      float hi_v[8];
+#if defined(LLMP_PRECISION_E2M1_CVT)
+      const __half2 s2 = s_all[sub];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f0 = __half22float2(__hmul2(precision::E2m1x2((w0 >> (8 * j)) & 0xFFU), s2));
+        lo_v[j] = f0.x;
+        hi_v[j] = f0.y;
+        const float2 f1 = __half22float2(__hmul2(precision::E2m1x2((w1 >> (8 * j)) & 0xFFU), s2));
+        lo_v[j + 4] = f1.x;
+        hi_v[j + 4] = f1.y;
+      }
+#else
+      const float s = Ue4m3((sc >> (sub * 8)) & 0xFFU);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const std::uint32_t b0 = (w0 >> (8 * j)) & 0xFFU;
+        lo_v[j] = E2m1(b0 & 15U) * s;
+        hi_v[j] = E2m1(b0 >> 4U) * s;
+        const std::uint32_t b1 = (w1 >> (8 * j)) & 0xFFU;
+        lo_v[j + 4] = E2m1(b1 & 15U) * s;
+        hi_v[j + 4] = E2m1(b1 >> 4U) * s;
+      }
+#endif
+      const auto pack2 = [](float a0, float a1) -> std::uint32_t {
+        const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(a0, a1));
+        std::uint32_t u = 0U;
+        std::memcpy(&u, &b2, sizeof(u));
+        return u;
+      };
+      dst[sub * 2] = make_uint4(pack2(lo_v[0], lo_v[1]), pack2(lo_v[2], lo_v[3]),
+                                pack2(lo_v[4], lo_v[5]), pack2(lo_v[6], lo_v[7]));
+      dst[(sub * 2) + 1] = make_uint4(pack2(hi_v[0], hi_v[1]), pack2(hi_v[2], hi_v[3]),
+                                      pack2(hi_v[4], hi_v[5]), pack2(hi_v[6], hi_v[7]));
+    }
+  }
+}
+
 template <class T, class D>
 __global__ void __launch_bounds__(256) DequantRowsKernel(const DequantRowsArgs a) {
   const std::uint32_t segs = a.w.k / kSegment;
@@ -6333,7 +6408,15 @@ Status LaunchDequantRows(const DequantRowsArgs& a, Stream stream) {
   auto* s = static_cast<cudaStream_t>(stream);
   if (a.decoder == DecoderId::kNvfp4GgmlBlocks) {
     if (a.f16) return std::unexpected("dequant rows: GGML NVFP4 decodes to BF16 only");
-    DequantRowsKernel<__nv_bfloat16, Nvfp4GgmlBlocks><<<blocks, 256, 0, s>>>(a);
+    if (a.w.tensor_scale == nullptr && (a.w.k % kGgmlNvfp4Block) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(a.w.data) & 3U) == 0U && (a.w.row_bytes & 3U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(a.out) & 15U) == 0U) {
+      const std::uint32_t blocks_per_row = a.w.k / kGgmlNvfp4Block;
+      const dim3 grid((blocks_per_row + 255U) / 256U, min(a.rows, 65535U));
+      DequantNvfp4GgmlBlocksKernel<<<grid, 256, 0, s>>>(a);
+    } else {
+      DequantRowsKernel<__nv_bfloat16, Nvfp4GgmlBlocks><<<blocks, 256, 0, s>>>(a);
+    }
   } else if (a.decoder == DecoderId::kNvfp4Split) {
     if (a.f16) return std::unexpected("dequant rows: split NVFP4 decodes to BF16 only");
     DequantRowsKernel<__nv_bfloat16, Nvfp4Split><<<blocks, 256, 0, s>>>(a);

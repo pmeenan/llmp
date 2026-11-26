@@ -2959,13 +2959,13 @@ constexpr std::array kApprovals{
     // 4-slot contamination 0.0 diff; all 5 D-085 speed cells PASS vs
     // llama-server (8K prefill 1.160x, 8K decode 0.973x, C1 1.065x,
     // C2 1.105x, C4 1.133x; greedy_ok=true at C1/C2/C4 across 3 rounds).
-    // Qwen3.5 4B NVFP4 GGUF (Track2-Small-Prefill, track2-sprefill-abba1 on spark-b,
-    // docs/experiments/m35-perf-audit/track2-small-prefill-qualify.md; prior sweep
-    // track1-qwen25-small-sweep.md 0.8032x prefill_8k):
-    // D-142 n=5 ABBA vs llama.cpp v1.0.0 (greedy_ok=true, cache_n_violations=0):
-    // NOT_QUALIFIED: prefill_8k improved +22.1% to 0.9712x [0.9645, 0.9780] (D-130 W4A16
-    // BF16 activations vs llama.cpp W4A4), decode_8k 0.9946x [0.9898, 0.9995],
-    // C1/C2/C4 dec 1.0478x/1.0540x/1.1145x faster.
+    // Qwen3.5 4B NVFP4 GGUF (Track2-NVFP4-8K-Qualify, track2-nvfp4-abba6 on spark-b,
+    // docs/experiments/m35-perf-audit/track2-qwen35-4b-nvfp4-qualify.md; prior
+    // track2-small-prefill-qualify.md 0.9712x prefill_8k / 0.9946x decode_8k):
+    // D-142 n=9 ABBA vs llama.cpp v1.0.0 (greedy_ok=true, cache_n_violations=0):
+    // QUALIFIED (8/8 faster, D-130 W4A16 BF16 activations vs llama.cpp W4A4):
+    // prefill_8k 1.0241x [1.0202, 1.0279], decode_8k 1.0216x [1.0046, 1.0390],
+    // C1/C2/C4 dec 1.0527x/1.0593x/1.0929x, wall 1.0492x/1.0525x/1.0816x.
     Approval{.name = "qwen3.5-4b-nvfp4-gguf",
              .label = "Qwen3.5 4B NVFP4 GGUF",
              .architecture = "qwen35",
@@ -2978,7 +2978,7 @@ constexpr std::array kApprovals{
              .spec = "5e42f65156693af4ed21da417295cb5ff842c485ed8a2eec75dd631fff5042bc",
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Its MTP drafter (P2a, `llmp import --component mtp --target`): one NextN
     // block, composed with the approved target above.
     Approval{.name = "mtp-qwen3.8-27b-q4_0",

@@ -7488,22 +7488,39 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const std::int64_t d = p.conv.head;
       const auto hv = static_cast<std::int64_t>(g.ne(1));
       const auto nt = static_cast<std::int64_t>(g.ne(2));
+      const bool out_bf16 = p_.tensor(n.out[0]).format.encoding == Encoding::kBF16;
       GdnChunkGate gate{};
       if (p.gate != 0) {
-        gate = GdnChunkGate{.z = src(6), .w = src(7), .fn = p.gate, .eps = p.norm_eps};
+        gate = GdnChunkGate{.z = src(6),
+                            .w = src(7),
+                            .fn = p.gate,
+                            .eps = p.norm_eps,
+                            .out_bf16 = out_bf16};
       }
       ggml_tensor* result =
           GdnChunk(c_, src(0), src(1), src(2), src(3), src(4), src(5),
                    static_cast<std::int64_t>(p.conv.qk_channels / 2 / p.conv.head), p.grouped,
                    p.conv.eps, p.conv.scale, gate);
       Node(result, id);
-      ggml_tensor* attn = ggml_view_4d(c_, result, d, hv, nt, 1, ggml_row_size(result->type, d),
-                                       ggml_row_size(result->type, d * hv),
-                                       ggml_row_size(result->type, d * hv * nt), 0);
-      ggml_tensor* state =
-          ggml_view_4d(c_, result, d, d, hv, 1, ggml_row_size(result->type, d),
-                       ggml_row_size(result->type, d * d), ggml_row_size(result->type, d * d * hv),
-                       ggml_row_size(result->type, d * hv * nt));
+      ggml_tensor* attn = nullptr;
+      ggml_tensor* state = nullptr;
+      if (out_bf16) {
+        ggml_tensor* attn2d = TypedView(c_, result, GGML_TYPE_BF16, d, hv * nt, 0);
+        attn = ggml_reshape_4d(c_, attn2d, d, hv, nt, 1);
+        state = ggml_view_4d(c_, result, d, d, hv, 1, ggml_row_size(GGML_TYPE_F32, d),
+                             ggml_row_size(GGML_TYPE_F32, d * d),
+                             ggml_row_size(GGML_TYPE_F32, d * d * hv),
+                             ggml_row_size(GGML_TYPE_BF16, d * hv * nt));
+        Node(attn2d, id);
+      } else {
+        attn = ggml_view_4d(c_, result, d, hv, nt, 1, ggml_row_size(result->type, d),
+                            ggml_row_size(result->type, d * hv),
+                            ggml_row_size(result->type, d * hv * nt), 0);
+        state = ggml_view_4d(c_, result, d, d, hv, 1, ggml_row_size(result->type, d),
+                             ggml_row_size(result->type, d * d),
+                             ggml_row_size(result->type, d * d * hv),
+                             ggml_row_size(result->type, d * hv * nt));
+      }
       Node(attn, id);
       Node(state, id);
       if (auto m = Matches(p_.tensor(n.out[0]), attn, ir::OpKeyName(n.key)); !m)

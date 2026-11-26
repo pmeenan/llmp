@@ -632,6 +632,7 @@ struct GdnChunkShape {
   float l2_scale = 1.0f;
   std::int32_t gate = 0;
   float norm_eps = 0.0f;
+  bool out_bf16 = false;
 };
 // The fewest rows the gated form is selected for: its screen (GDNP3,
 // docs/experiments/m35-gdnp part 4) won with disjoint ranges from 1,024 rows
@@ -646,6 +647,7 @@ struct GdnChunkGate {
   ggml_tensor* w = nullptr;
   std::int32_t fn = 0;
   float eps = 0.0f;
+  bool out_bf16 = false;
 };
 ggml_tensor* GdnChunk(ggml_context* context, ggml_tensor* x, ggml_tensor* history,
                       ggml_tensor* weight, ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state,

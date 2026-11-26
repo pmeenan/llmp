@@ -232,13 +232,20 @@ struct Nvfp4GgmlBlocks {
     const std::uint8_t* block = p.data + (row * p.row_bytes) +
                                 (static_cast<std::uint64_t>(seg / 4U) * kGgmlNvfp4BlockBytes);
     const std::uint32_t sub = seg & 3U;
-    const float s = Ue4m3(Byte(block + sub));
+    const std::uint32_t sb = Byte(block + sub);
     const auto* c = reinterpret_cast<const std::uint32_t*>(block + 4 + (sub * 8U));
     const std::uint32_t w[2] = {__ldg(c), __ldg(c + 1)};
 #if defined(LLMP_PRECISION_E2M1_CVT)
     // Fp4Pairs' exact F16 products (the same F32 bits as E2m1(code) * s),
-    // byte j's pair landing at j and j + 8 (Q35-C9).
-    const __half2 s2 = __float2half2_rn(s);
+    // byte j's pair landing at j and j + 8 (Q35-C9). Hardware FP8->F16 for
+    // valid UE4M3 scales (bit 7 == 0) avoids 10+ bit-manipulation ops per seg.
+    __half2 s2;
+    if ((sb & 0x80U) == 0U) {
+      const __half_raw sh = __nv_cvt_fp8_to_halfraw(static_cast<unsigned char>(sb), __NV_E4M3);
+      s2 = __half2(__half2_raw{sh.x, sh.x});
+    } else {
+      s2 = __float2half2_rn(Ue4m3(sb));
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const float2 f =
@@ -247,6 +254,7 @@ struct Nvfp4GgmlBlocks {
       v[j + 8] = f.y;
     }
 #else
+    const float s = Ue4m3(sb);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const std::uint32_t b = (w[j / 4] >> (8 * (j % 4))) & 0xFFU;

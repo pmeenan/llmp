@@ -50,6 +50,7 @@ std::optional<Match> GdnGatesMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnStepMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnNormGateMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnChunkGateMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> GdnChunkBf16OutMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnGateProductsMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnOwnersMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnChunkMatch(const MatchContext& c, ir::NodeId anchor);

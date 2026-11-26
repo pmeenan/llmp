@@ -637,8 +637,8 @@ const ComponentDef& AttentionGdn() {
   // their rounded results.
   static constexpr std::array kBf16ResultRoles{std::string_view{"qkv"}, std::string_view{"gate"}};
   static constexpr std::array kBf16ResultWeights{format::Encoding::kMxfp8};
-  static constexpr std::array kBf16Fp8ResultWeights{format::Encoding::kFp8Scaled,
-                                                    format::Encoding::kAffine};
+  static constexpr std::array kBf16Fp8ResultWeights{
+      format::Encoding::kFp8Scaled, format::Encoding::kAffine, format::Encoding::kNvfp4};
   static constexpr std::array<std::string_view, 2> kI16ProductRoles{"qkv", "gate"};
   // G5: the F32 products measured quality-neutral under TF32 multiplicands
   // (docs/experiments/m35-g5-tf32); the evidence names the roles and shapes.

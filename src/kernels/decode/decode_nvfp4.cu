@@ -5,7 +5,10 @@
 // row-interleaved and GGML's blocks, plus a 64x128x64 cp.async + direct-to-MMA
 // grouped prefill pipe for W4A16 split and scale-atom NVFP4 experts.
 
+#include <array>
+#include <atomic>
 #include <cstring>
+#include <string>
 
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
@@ -380,10 +383,213 @@ constexpr DecoderKernels Nvfp4AtomsKernels() {
   return k;
 }
 
+// Raw-compressed 4-stage pipelined GEMV for GGML block_nvfp4 (1-2 rows) with
+// Blackwell PDL (Programmatic Dependent Launch):
+// - Prefetches the first 4 compressed weight segments into registers before
+//   cudaGridDependencySynchronize(), overlapping weight loads with the
+//   preceding kernel's tail wave, and triggers programmatic launch completion
+//   before the final warp reduction/store.
+// - Preserves VectorKernel<Nvfp4GgmlBlocks>'s exact arithmetic and fmaf order
+//   bit-for-bit across all batch sizes (rows >= 3 use LaunchVector).
+__device__ __forceinline__ void NvPdlSignal() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+__device__ __forceinline__ void NvPdlWait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+  asm volatile("" : : : "memory");
+}
+
+template <auto Kernel, class... LaunchArgs>
+Status LaunchNvPdl(dim3 grid, dim3 block, cudaStream_t stream, const char* label,
+                   LaunchArgs... args) {
+  static std::array<std::atomic<int>, 16> pdl_by_device{};
+  int dev = 0;
+  bool use_pdl = false;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 &&
+      static_cast<std::size_t>(dev) < pdl_by_device.size()) {
+    int state = pdl_by_device[static_cast<std::size_t>(dev)].load(std::memory_order_relaxed);
+    if (state == 0) {
+      cudaFuncAttributes attrs{};
+      const cudaError_t err = cudaFuncGetAttributes(&attrs, Kernel);
+      if (err != cudaSuccess) {
+        return std::unexpected(std::string(label) + ": " + cudaGetErrorString(err));
+      }
+      state = (attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90) ? 2 : 1;
+      pdl_by_device[static_cast<std::size_t>(dev)].store(state, std::memory_order_relaxed);
+    }
+    use_pdl = state == 2;
+  } else {
+    cudaFuncAttributes attrs{};
+    const cudaError_t err = cudaFuncGetAttributes(&attrs, Kernel);
+    if (err != cudaSuccess) {
+      return std::unexpected(std::string(label) + ": " + cudaGetErrorString(err));
+    }
+    use_pdl = attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+  }
+  cudaError_t err = cudaSuccess;
+  if (use_pdl) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.stream = stream;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    err = cudaLaunchKernelEx(&config, Kernel, args...);
+  } else {
+    void* params[] = {static_cast<void*>(&args)...};
+    err = cudaLaunchKernel(reinterpret_cast<const void*>(Kernel), grid, block, params, 0, stream);
+  }
+  if (err != cudaSuccess) {
+    return std::unexpected(std::string(label) + ": " + cudaGetErrorString(err));
+  }
+  return {};
+}
+
+__device__ __forceinline__ void DecodeNvfp4GgmlSeg(std::uint32_t sc, std::uint32_t w0,
+                                                   std::uint32_t w1, std::uint32_t sub_shift,
+                                                   Values& v) {
+  const std::uint32_t sb = (sc >> sub_shift) & 0xFFU;
+#if defined(LLMP_PRECISION_E2M1_CVT)
+  __half2 s2;
+  if ((sb & 0x80U) == 0U) {
+    const __half_raw sh = __nv_cvt_fp8_to_halfraw(static_cast<unsigned char>(sb), __NV_E4M3);
+    s2 = __half2(__half2_raw{sh.x, sh.x});
+  } else {
+    s2 = __float2half2_rn(Ue4m3(sb));
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 f0 = __half22float2(__hmul2(precision::E2m1x2((w0 >> (8 * j)) & 0xFFU), s2));
+    v[j] = f0.x;
+    v[j + 8] = f0.y;
+    const float2 f1 = __half22float2(__hmul2(precision::E2m1x2((w1 >> (8 * j)) & 0xFFU), s2));
+    v[j + 4] = f1.x;
+    v[j + 12] = f1.y;
+  }
+#else
+  const float s = Ue4m3(sb);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const std::uint32_t b0 = (w0 >> (8 * j)) & 0xFFU;
+    v[j] = E2m1(b0 & 15U) * s;
+    v[j + 8] = E2m1(b0 >> 4U) * s;
+    const std::uint32_t b1 = (w1 >> (8 * j)) & 0xFFU;
+    v[j + 4] = E2m1(b1 & 15U) * s;
+    v[j + 12] = E2m1(b1 >> 4U) * s;
+  }
+#endif
+}
+
+template <int Cols>
+__global__ void __launch_bounds__(kVectorWarps * 32) Nvfp4GgmlVectorKernel(const Args a) {
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
+  if (n >= a.outputs) {
+    NvPdlWait();
+    NvPdlSignal();
+    return;
+  }
+  const std::uint32_t row = a.first + n;
+  const std::uint32_t segs = a.w.k / kSegment;
+  const std::uint8_t* const row_data = a.w.data + (static_cast<std::uint64_t>(row) * a.w.row_bytes);
+  const std::uint32_t sub = lane & 3U;
+  const std::uint32_t sub_shift = sub * 8U;
+  const std::uint32_t code_off = 4U + (sub * 8U);
+
+  float acc[Cols];
+#pragma unroll
+  for (int t = 0; t < Cols; ++t) acc[t] = 0.0f;
+
+  struct RawSeg {
+    std::uint32_t sc;
+    std::uint32_t w0;
+    std::uint32_t w1;
+  };
+  const auto fetch = [&](std::uint32_t seg) -> RawSeg {
+    const std::uint8_t* const blk =
+        row_data + (static_cast<std::uint64_t>(seg >> 2U) * kGgmlNvfp4BlockBytes);
+    const auto* const c = reinterpret_cast<const std::uint32_t*>(blk + code_off);
+    return {
+        .sc = __ldg(reinterpret_cast<const std::uint32_t*>(blk)),
+        .w0 = __ldg(c),
+        .w1 = __ldg(c + 1),
+    };
+  };
+  bool pdl_waited = false;
+  const auto ensure_pdl = [&]() {
+    if (!pdl_waited) {
+      NvPdlWait();
+      pdl_waited = true;
+    }
+  };
+  const auto consume = [&](std::uint32_t seg, const RawSeg& raw) {
+    Values v;
+    DecodeNvfp4GgmlSeg(raw.sc, raw.w0, raw.w1, sub_shift, v);
+    Accumulate<Cols>(a, seg, v, acc, a.x);
+  };
+
+  constexpr int kPipe = 4;
+  std::uint32_t seg = lane;
+  for (; seg + (32U * (kPipe - 1)) < segs; seg += 32U * kPipe) {
+    RawSeg raw[kPipe];
+#pragma unroll
+    for (int u = 0; u < kPipe; ++u) raw[u] = fetch(seg + (32U * static_cast<std::uint32_t>(u)));
+    ensure_pdl();
+#pragma unroll
+    for (int u = 0; u < kPipe; ++u) consume(seg + (32U * static_cast<std::uint32_t>(u)), raw[u]);
+  }
+  for (; seg < segs; seg += 32U) {
+    const RawSeg raw = fetch(seg);
+    ensure_pdl();
+    consume(seg, raw);
+  }
+  ensure_pdl();
+  NvPdlSignal();
+
+  const float scale = RowScale(a.w, row);
+#pragma unroll
+  for (int t = 0; t < Cols; ++t) {
+    if (static_cast<std::uint32_t>(t) < a.rows) {
+      const float s = WarpSum(acc[t]);
+      if (lane == 0) {
+        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = s * scale;
+      }
+    }
+  }
+}
+
+Status LaunchNvfp4GgmlVector(const Args& a, Stream stream) {
+  if (a.rows <= 2U && a.w.k >= 2048U && (a.w.k % kGgmlNvfp4Block) == 0U &&
+      (reinterpret_cast<std::uintptr_t>(a.w.data) & 3U) == 0U && (a.w.row_bytes & 3U) == 0U) {
+    auto* const s = static_cast<cudaStream_t>(stream);
+    const dim3 grid(Blocks(a.outputs, kVectorWarps));
+    const dim3 block(kVectorWarps * 32U);
+    if (a.rows <= 1U) {
+      return LaunchNvPdl<&Nvfp4GgmlVectorKernel<1>>(grid, block, s, "llmp.decode.vector", a);
+    }
+    return LaunchNvPdl<&Nvfp4GgmlVectorKernel<2>>(grid, block, s, "llmp.decode.vector", a);
+  }
+  return LaunchVector<Nvfp4GgmlBlocks>(a, stream);
+}
+
+constexpr DecoderKernels Nvfp4GgmlBlocksKernels() {
+  DecoderKernels k = KernelsOf<Nvfp4GgmlBlocks>();
+  k.by_template[static_cast<int>(Template::kVector)] = &LaunchNvfp4GgmlVector;
+  return k;
+}
+
 constexpr DecoderKernels kSplit = Nvfp4SplitKernels();
 constexpr DecoderKernels kAtoms = Nvfp4AtomsKernels();
 constexpr DecoderKernels kInterleaved = KernelsOf<Nvfp4Interleaved>();
-constexpr DecoderKernels kGgmlBlocks = KernelsOf<Nvfp4GgmlBlocks>();
+constexpr DecoderKernels kGgmlBlocks = Nvfp4GgmlBlocksKernels();
 
 }  // namespace
 

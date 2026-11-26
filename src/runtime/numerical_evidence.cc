@@ -25,6 +25,12 @@ constexpr std::array kPrepared{Encoding::kNvfp4, Encoding::kMxfp8};
 constexpr std::array kNvfp4{Encoding::kNvfp4};
 constexpr std::array kAffine{Encoding::kAffine};
 constexpr std::array kFp8Scaled{Encoding::kFp8Scaled};
+// Track 2 NVFP4 8K qualification: BF16 NVFP4 GDN qkv/gate into GdnChunkedKernel
+// on sm_121 (docs/experiments/m35-perf-audit/track2-qwen35-4b-nvfp4-qualify.md).
+constexpr std::string_view kTrack2Nvfp4QualifyReport =
+    "docs/experiments/m35-perf-audit/track2-qwen35-4b-nvfp4-qualify.md";
+constexpr std::string_view kTrack2Nvfp4QualifyDigest =
+    "7e5cced8943432e914b02c186026fdd26616ae2b9a7fcf70ba08fddb251e1bf8";
 // Track 2 trellis decode: decode-shaped trellis gate/up product results
 // narrowed from F32 to F16 before F16-output GLU on sm_121
 // (docs/experiments/m35-perf-audit/track2-exl3-decode.md).
@@ -460,6 +466,18 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kAffine,
+                               .scope = kGdnBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "gdn.product_bf16_intermediates",
+                               .report = kTrack2Nvfp4QualifyReport,
+                               .digest = kTrack2Nvfp4QualifyDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kNvfp4,
                                .scope = kGdnBf16Scope,
                                .rows_per_owner = 4096,
                                .owners = 4},

@@ -277,41 +277,50 @@ class Building {
   }
   template <class Emit>
   std::optional<Match> Finish(std::span<const std::pair<NodeId, int>> places, Emit&& emit,
-                              std::span<const TensorId> sources = {}) {
+                              std::span<const TensorId> sources = {},
+                              bool allow_bf16_seal = false, bool in_place = false) {
     // These compound substitutions have no transfer proof for an already
     // constrained product recipe. Keep its explicit preparation/product chain;
     // neither another fusion nor a different decomposition may erase the seal.
+    // Callers that preserve an existing kBf16F32 seal verbatim opt in via
+    // `allow_bf16_seal`.
     for (const auto id : nodes_) {
       const auto& node = c_.node(id);
-      if ((node.key.op == Op::kMatMul || node.key.op == Op::kMatMulId ||
-           node.key == ir::Fused(FusedKind::kGroupedMatMul)) &&
-          node.Params<ir::ProductParams>().arithmetic != ir::ProductArithmetic::kImplementation)
-        return std::nullopt;
+      if (node.key.op == Op::kMatMul || node.key.op == Op::kMatMulId ||
+          node.key == ir::Fused(FusedKind::kGroupedMatMul)) {
+        const auto arith = node.Params<ir::ProductParams>().arithmetic;
+        if (arith != ir::ProductArithmetic::kImplementation &&
+            !(allow_bf16_seal && arith == ir::ProductArithmetic::kBf16F32))
+          return std::nullopt;
+      }
     }
     std::ranges::sort(nodes_);
     // These patterns emit at several places and bypass the primitive
     // patterns' order check. Conservatively reject an intervening access
-    // that could change a cached read or observe a moved write.
-    const ir::Graph& g = c_.graph();
-    std::set<TensorId> reads;
-    std::set<TensorId> writes;
-    const auto written = [&](const ir::Node& n, auto&& f) { ir::ForEachWrite(g, n, f); };
-    for (const NodeId id : nodes_) {
-      const ir::Node& n = g.node(id);
-      for (const TensorId s : n.sources()) {
-        if (s.valid()) reads.insert(g.root(s));
+    // that could change a cached read or observe a moved write, unless every
+    // matched node is rewritten strictly in place (no reordering).
+    if (!in_place) {
+      const ir::Graph& g = c_.graph();
+      std::set<TensorId> reads;
+      std::set<TensorId> writes;
+      const auto written = [&](const ir::Node& n, auto&& f) { ir::ForEachWrite(g, n, f); };
+      for (const NodeId id : nodes_) {
+        const ir::Node& n = g.node(id);
+        for (const TensorId s : n.sources()) {
+          if (s.valid()) reads.insert(g.root(s));
+        }
+        written(n, [&](TensorId t) { writes.insert(t); });
       }
-      written(n, [&](TensorId t) { writes.insert(t); });
-    }
-    for (std::uint32_t k = nodes_.front().v + 1; k < nodes_.back().v; ++k) {
-      if (Has(NodeId{k})) continue;
-      const ir::Node& n = g.node(NodeId{k});
-      bool hazard = false;
-      written(n, [&](TensorId t) { hazard = hazard || reads.contains(t) || writes.contains(t); });
-      for (const TensorId s : n.sources()) {
-        hazard = hazard || (s.valid() && writes.contains(g.root(s)));
+      for (std::uint32_t k = nodes_.front().v + 1; k < nodes_.back().v; ++k) {
+        if (Has(NodeId{k})) continue;
+        const ir::Node& n = g.node(NodeId{k});
+        bool hazard = false;
+        written(n, [&](TensorId t) { hazard = hazard || reads.contains(t) || writes.contains(t); });
+        for (const TensorId s : n.sources()) {
+          hazard = hazard || (s.valid() && writes.contains(g.root(s)));
+        }
+        if (hazard) return std::nullopt;
       }
-      if (hazard) return std::nullopt;
     }
     auto detail = std::make_shared<Emissions>();
     detail->at.assign(nodes_.size(), -1);
@@ -2087,6 +2096,114 @@ std::optional<Match> GdnChunkGateMatch(const MatchContext& c, NodeId anchor) {
     for (const NodeId id : tail) r.Copy(gr.node(id));
   };
   return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
+// gdn_chunk_bf16_out (round 3): a gated kGdnChunk whose F32 output feeds only
+// a MatMul (through optional Reshapes) whose incumbent already rounds its input
+// to BF16 RNE writes BF16 directly from the chunked kernel's gated-norm epilogue,
+// eliminating the standalone F32->BF16 ConvertInputKernel and halving epilogue
+// write traffic (bit-identical: both round F32 -> BF16 RNE).
+std::optional<Match> GdnChunkBf16OutMatch(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kGdnChunk) || c.taken(anchor))
+    return std::nullopt;
+  const ir::Node& ch = c.node(anchor);
+  if (ch.nsrc != 8 || ch.nout != 2 || c.external(ch.out[0])) return std::nullopt;
+  const auto params = ch.Params<ir::GdnChunkParams>();
+  if (params.gate == 0) return std::nullopt;
+  const ir::TensorDesc& out0 = c.tensor(ch.out[0]);
+  if (out0.format.encoding != Encoding::kF32 || !ir::IsContiguous(out0)) return std::nullopt;
+
+  // Walk single-reader Reshape chain to a single MatMul consumer.
+  std::vector<NodeId> reshapes;
+  TensorId cur = ch.out[0];
+  NodeId mm_id{};
+  for (int depth = 0; depth < 4; ++depth) {
+    const auto reader = Only(c, cur);
+    if (!reader || c.taken(*reader)) return std::nullopt;
+    const ir::Node& rn = c.node(*reader);
+    if (rn.key == Prim(Op::kReshape) && rn.nsrc == 1 && rn.src[0] == cur &&
+        !c.external(rn.out[0])) {
+      reshapes.push_back(*reader);
+      cur = rn.out[0];
+      continue;
+    }
+    if (rn.key == Prim(Op::kMatMul) && rn.nsrc == 2 && rn.src[1] == cur && Weight(c, rn.src[0])) {
+      mm_id = *reader;
+      break;
+    }
+    return std::nullopt;
+  }
+  if (!mm_id.valid()) return std::nullopt;
+  const ir::Node& mm = c.node(mm_id);
+  if (c.view().IncumbentArithmetic(c.graph(), mm) != ir::ProductArithmetic::kBf16F32) {
+    return std::nullopt;
+  }
+
+  ir::TensorDesc out0_bf16 = out0;
+  out0_bf16.format.encoding = Encoding::kBF16;
+  out0_bf16.nb = ir::NaturalStrides(out0_bf16.format);
+  {
+    const std::array<const ir::TensorDesc*, 2> od = {&out0_bf16, &c.tensor(ch.out[1])};
+    if (!Has(c, ch.key, Descs(c, ch.sources()), od, ch.params)) return std::nullopt;
+  }
+
+  ir::TensorDesc mm_in_bf16 = c.tensor(cur);
+  mm_in_bf16.format.encoding = Encoding::kBF16;
+  mm_in_bf16.nb = ir::NaturalStrides(mm_in_bf16.format);
+  mm_in_bf16.view_of = {};
+  mm_in_bf16.view_offset = 0;
+  auto mm_params = mm.Params<ir::ProductParams>();
+  mm_params.arithmetic = ir::ProductArithmetic::kBf16F32;
+  {
+    const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(mm.src[0]), &mm_in_bf16};
+    const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(mm.out[0])};
+    if (!Has(c, Prim(Op::kMatMul), s, o, ir::ToBytes(mm_params))) return std::nullopt;
+  }
+
+  Building b(c);
+  if (!b.Add(anchor)) return std::nullopt;
+  for (const NodeId r : reshapes) {
+    if (!b.Add(r)) return std::nullopt;
+  }
+  if (!b.Add(mm_id)) return std::nullopt;
+  const std::array<TensorId, 2> outs = {ch.out[1], mm.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  std::vector<std::pair<NodeId, int>> places;
+  places.emplace_back(anchor, 0);
+  for (std::size_t i = 0; i < reshapes.size(); ++i) {
+    places.emplace_back(reshapes[i], static_cast<int>(i + 1));
+  }
+  places.emplace_back(mm_id, static_cast<int>(reshapes.size() + 1));
+
+  auto emit = [anchor, out0_bf16, reshapes = std::move(reshapes), mm_id, mm_params](
+                  RewriteContext& r, int id) {
+    const ir::Graph& gr = r.original();
+    ir::Builder& bl = r.builder();
+    if (id == 0) {
+      const ir::Node& q = gr.node(anchor);
+      ContextOf(r, q);
+      std::array<TensorId, 8> src{};
+      for (std::size_t i = 0; i < 8; ++i) src[i] = r.Map(q.src[i]);
+      const std::array<ir::TensorDesc, 2> req = {out0_bf16, gr.tensor(q.out[1])};
+      const ir::Outputs out = bl.Emit(q.key, q.params, src, req);
+      r.Set(q.out[0], out[0]);
+      r.Set(q.out[1], out[1]);
+      return;
+    }
+    if (static_cast<std::size_t>(id) <= reshapes.size()) {
+      const ir::Node& q = gr.node(reshapes.at(static_cast<std::size_t>(id - 1)));
+      ContextOf(r, q);
+      r.Set(q.out[0], bl.Reshape(r.Map(q.src[0]), gr.tensor(q.out[0]).shape()));
+      return;
+    }
+    const ir::Node& q = gr.node(mm_id);
+    ContextOf(r, q);
+    const std::array<TensorId, 2> src = {r.Map(q.src[0]), r.Map(q.src[1])};
+    const std::array<ir::TensorDesc, 1> req = {gr.tensor(q.out[0])};
+    r.Set(q.out[0], bl.Emit(q.key, ir::ToBytes(mm_params), src, req)[0]);
+  };
+  return b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
 }
 
 // gdn_norm_gate: the gated output norm (each head's RMS norm times the
@@ -4680,7 +4797,7 @@ std::optional<Match> Bf16RowsMatch(const MatchContext& c, NodeId anchor) {
     const std::uint64_t offset = (qd.view_offset - base) / 2;  // from its source
     r.Set(q.out[0], bl.View(src, qd.shape(), nb, offset));
   };
-  auto match = b.Finish(places, std::move(emit));
+  auto match = b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
   return match;
 }
 
