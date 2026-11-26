@@ -2298,9 +2298,10 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kUnresolved},
     // Gemma 4 31B-it UD-Q4_K_XL (D-142 ABBA n=4 vs llama.cpp v1.0.0, track1-gguf-sweep-1
     // on spark, docs/experiments/m35-perf-audit/track1-remaining-gguf-sweep.md):
-    // 8/8 cells faster (prefill_8k 1.2026x, decode_8k 5.5812x, C1/C2/C4 2.2939x/2.2019x/1.8772x,
-    // wall 2.1432x/1.9347x/1.7231x), 0 slower, cache_n_violations=0, but NOT_QUALIFIED on
-    // greedy_ok=false (C2/C4 solo-vs-batch greedy drift on both llmp and llama.cpp).
+    // D-142 qualified — 8/8 cells faster (prefill_8k 1.2026x, decode_8k 5.5812x,
+    // C1/C2/C4 2.2939x/2.2019x/1.8772x, wall 2.1432x/1.9347x/1.7231x), 0 slower,
+    // cache_n_violations=0 (diagnostic greedy_ok=false on both llmp and llama.cpp
+    // does not block per D-085/D-142 owner 2026-11-26).
     Approval{.name = "gemma-4-31b-it-ud-q4_k_xl",
              .label = "Gemma31",
              .architecture = "gemma4",
@@ -2312,7 +2313,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4Context,
              .max_slots = kGemma4Owners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 26B-A4B EXL3 (D2f-2e): quality against transformers BF16 in Gemma 4's own
     // turn inside the truth-spread bounds at both rates, speed against ExLlamaV3 v1.6.6
     // inside D-085 (decode 0.96-1.04x, prefill 1.18x at 2,048 tokens); envelope C4 at

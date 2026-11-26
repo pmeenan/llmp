@@ -23,9 +23,10 @@ Runs paired ABBA blocks (A -> B -> B -> A x N) comparing `llmp-runtime` against
    `sudo -n /usr/local/sbin/llmp-drop-caches` once before each engine switch
    while keeping page cache warm between `speed` and `batch` within an arm.
 3. Fail-fast after Block 1 (`--fail-fast 0.96`, `0` disables):
-   After Block 1 (`A1, B1, B2, A2`), if any required cell has ratio < fail_fast
-   OR any native arm has `greedy_ok == False`, stops early and emits an honest
-   `NOT_QUALIFIED (early_stop_block1)` report.
+   After Block 1 (`A1, B1, B2, A2`), if any required cell has ratio < fail_fast,
+   stops early and emits an honest `NOT_QUALIFIED (early_stop_block1)` report.
+   `greedy_ok` is recorded as a diagnostic only (per D-085/D-142 speed over
+   bit-exactness; 4-slot contamination is gated by the Q-gate).
 4. Strict D-142 controls:
    - Always passes `"cache_prompt": false` to `llama-server` and verifies
      `timings.cache_n == 0` on every single row (fails immediately on violation).
@@ -725,12 +726,7 @@ def _check_block1_fail_fast(
             reasons.append(
                 f"{cell.name} Block 1 ratio {cell.ratio:.4f}x < fail_fast {fail_fast:.4f}x"
             )
-    for arm in block1_llmp_arms:
-        for bcell in arm["batch"]:
-            if bcell["greedy_ok"] is False:
-                reasons.append(
-                    f"{arm['arm_label']} c{bcell['cell']} greedy_ok=false"
-                )
+    _ = block1_llmp_arms  # greedy_ok is diagnostic-only (D-085/D-142, owner 2026-11-26)
     return reasons
 
 
@@ -1171,7 +1167,7 @@ def run_abba(
 
     if early_stopped:
         verdict = "NOT_QUALIFIED (early_stop_block1)"
-    elif gate_result.verdict == "QUALIFIED" and greedy_ok and cache_n_violations == 0:
+    elif gate_result.verdict == "QUALIFIED" and cache_n_violations == 0:
         verdict = "QUALIFIED"
     else:
         verdict = "NOT_QUALIFIED"

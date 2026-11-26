@@ -739,15 +739,12 @@ class FastAbbaExecutionTests(unittest.TestCase):
                 model_size_gib=15.0,
             )
 
-        self.assertTrue(summary["early_stopped"])
-        self.assertEqual(summary["blocks_completed"], 1)
-        self.assertEqual(summary["phase_blocks"], {"speed": 3, "batch": 1})
+        self.assertFalse(summary["early_stopped"])
+        self.assertEqual(summary["blocks_completed"], 3)
+        self.assertEqual(summary["phase_blocks"], {"speed": 3, "batch": 3})
         self.assertFalse(summary["greedy_ok"])
-        self.assertEqual(summary["verdict"], "NOT_QUALIFIED (early_stop_block1)")
-        self.assertTrue(
-            any("greedy_ok=false" in r for r in summary["early_stop_reasons"]),
-            summary["early_stop_reasons"],
-        )
+        self.assertTrue(len(summary["greedy_failures"]) > 0)
+        self.assertEqual(summary["verdict"], "QUALIFIED")
 
     def test_fail_fast_disabled_runs_all_blocks(self) -> None:
         tracker = _OverlapTracker()

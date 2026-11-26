@@ -77,6 +77,11 @@ equivalent quality and precision.
      (within 1% of the reference). Any reproducible loss (`ci_high < 1.000`)
      still fails as `slower`, and noisy runs whose one-sided lower bound dips
      below `0.990×` remain `unresolved`.
+   - **Greedy batch-invariance is diagnostic-only (owner direction, 2026-11-26):**
+     4-slot cross-request contamination is gated by the quality gate; per D-085
+     (speed over bit-exactness at the same quality), `greedy_ok=false` in
+     concurrent speed benchmarks is logged as a diagnostic and does not block
+     D-142 performance qualification on Q-gated models.
 4. **Separate serving approval from performance qualification.** Track
    **approved for serving** (`approvals.cc` serving admission, quality-gated
    working models) separately from **performance-qualified** (`PerformanceStatus`:
