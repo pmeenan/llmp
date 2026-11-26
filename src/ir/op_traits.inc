@@ -733,6 +733,16 @@ LLMP_FUSED(kPrepareFp4Rows, "prepare_fp4_rows", 0, 1, 1, InferPrepareFp4Rows, Va
 LLMP_FUSED(kPreparedFp4Product, "prepared_fp4_product", sizeof(ProductParams), 3, 3,
            InferPreparedFp4Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
            -1, -1)
+// Bit-transposed block-32 INT8 activation rows for Q1_0 decode (kPrepareQ8Rows):
+// x F32 dense [K, rows] (K a multiple of 32, rows 1..16, one batch) quantized
+// into U8 dense [ir::Q8PreparedBytes(K, rows)], shared by sibling Q1_0 products.
+LLMP_FUSED(kPrepareQ8Rows, "prepare_q8_rows", 0, 1, 1, InferPrepareQ8Rows, ValidateNone, kFixed,
+           kWhole, false, NoDecomposition, kNone, 0, -1, -1)
+// (Q1_0 weight, raw F32 x, prepare_q8_rows(x)): ProductParams; the Q1_0 vector_q8
+// product over x's shared prepared rows (bit-identical to kVectorQ8).
+LLMP_FUSED(kPreparedQ8Product, "prepared_q8_product", sizeof(ProductParams), 3, 3,
+           InferPreparedQ8Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
+           -1, -1)
 // (x F32 dense [K, rows], w F32 dense [K]): NormPrepareParams: rms_norm(x, eps)
 // * w quantized per row and 128-value group to block-FP8 prepared rows
 // (payload U8 dense [Fp8PreparedBytes(K, rows)]). When emit_norm is set, a

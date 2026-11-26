@@ -839,7 +839,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
   if constexpr (Cols <= 4 && Outs == 1) {
     constexpr std::uint32_t kWarpBytes = 8U * kQ1_0BlockBytes;
     constexpr std::uint32_t kTileBytes = 4U * kWarpBytes;
-    __shared__ alignas(16) std::uint8_t smem[kVectorWarps][kTileBytes];
+    __shared__ alignas(16) std::uint8_t smem[4][kTileBytes];
     const bool aligned16 =
         ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) && ((a.w.row_bytes & 15U) == 0U);
     const std::uint32_t b_off = (lane >> 2U) * kQ1_0BlockBytes;
@@ -1006,7 +1006,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32)
   if constexpr (Cols <= 4 && Outs == 1) {
     constexpr std::uint32_t kWarpBytes = 8U * kQ1_0BlockBytes;
     constexpr std::uint32_t kTileBytes = 4U * kWarpBytes;
-    __shared__ alignas(16) std::uint8_t smem[kVectorWarps][2][kTileBytes];
+    __shared__ alignas(16) std::uint8_t smem[4][2][kTileBytes];
     const std::uint32_t idx = min(n0, a.outputs - 1U);
     const std::uint8_t* gp = a.w.data + (static_cast<std::uint64_t>(a.first + idx) * a.w.row_bytes);
     const std::uint8_t* up =
@@ -1965,6 +1965,217 @@ Status LaunchQuantizeQ8_1(const Args& a, const Q8ScratchViews& v, cudaStream_t s
   return Launched("llmp.decode.quantize_q8_1");
 }
 
+// Single-row (rows == 1) 4-warp-per-row split-K Q1_0 vector product:
+// loads up to 256 chunks (64 blocks = 1152 bytes = 72 uint4s) per iteration in
+// one coalesced uint4 burst with zero scalar tail for all K % 1024 == 0 and
+// 4x higher SM warp occupancy on narrow outputs (e.g. N <= 128).
+__global__ void __launch_bounds__(128)
+    Q1_0VectorQ8RowKernel(const Args a, int4* qs, uint2* d8_sum_in) {
+  const std::uint32_t n = blockIdx.x;
+  if (n >= a.outputs) return;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wid = tid >> 5U;
+  const std::uint32_t row = a.first + n;
+  const std::uint8_t* row_ptr = a.w.data + (static_cast<std::uint64_t>(row) * a.w.row_bytes);
+  const std::uint32_t chunks = a.w.k >> 5U;
+  constexpr std::uint32_t kWarpBytes = 8U * kQ1_0BlockBytes;
+  constexpr std::uint32_t kTileBytes = 8U * kWarpBytes;  // 256 chunks = 1152 bytes = 72 uint4s
+  __shared__ alignas(16) std::uint8_t smem[kTileBytes];
+  __shared__ float red[4];
+  const bool aligned16 =
+      ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) && ((a.w.row_bytes & 15U) == 0U);
+  float acc = 0.0f;
+  std::uint32_t c_base = 0U;
+  bool pdl_waited = false;
+  if (aligned16) {
+    auto* s128 = reinterpret_cast<uint4*>(smem);
+    while (c_base + 32U <= chunks) {
+      const std::uint32_t rem_full = (chunks - c_base) & ~31U;
+      const std::uint32_t tile_chunks = rem_full < 256U ? rem_full : 256U;
+      const std::uint32_t n_u4 = (tile_chunks >> 5U) * 9U;
+      const auto* p128 = reinterpret_cast<const uint4*>(
+          row_ptr + (static_cast<std::uint64_t>(c_base >> 5U) * kWarpBytes));
+      if (tid < n_u4) s128[tid] = __ldg(p128 + tid);
+      if (!pdl_waited) {
+        Q8PdlWait();
+        pdl_waited = true;
+      }
+      __syncthreads();
+#pragma unroll
+      for (std::uint32_t step = 0U; step < 256U; step += 128U) {
+        const std::uint32_t local_c = step + tid;
+        if (local_c < tile_chunks) {
+          const std::uint32_t b_off = (local_c >> 2U) * kQ1_0BlockBytes;
+          const std::uint32_t q_off = b_off + 2U + ((local_c & 3U) * 4U);
+          const float d1 = __half2float(
+              __ushort_as_half(*reinterpret_cast<const unsigned short*>(smem + b_off)));
+          const auto* qs16 = reinterpret_cast<const unsigned short*>(smem + q_off);
+          const std::uint32_t q =
+              static_cast<std::uint32_t>(qs16[0]) | (static_cast<std::uint32_t>(qs16[1]) << 16U);
+          const std::uint32_t c = c_base + local_c;
+          const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
+          const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
+          const uint2 meta = d8_sum_in[c];
+          acc = fmaf(d1 * __uint_as_float(meta.x),
+                     static_cast<float>(Q1Dot32(q, q0, q1, static_cast<int>(meta.y))), acc);
+        }
+      }
+      c_base += tile_chunks;
+      if (c_base + 32U <= chunks) __syncthreads();
+    }
+  }
+  for (std::uint32_t c = c_base + tid; c < chunks; c += 128U) {
+    const std::uint8_t* b = row_ptr + (static_cast<std::uint64_t>(c >> 2U) * kQ1_0BlockBytes);
+    const float d1 =
+        __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(b))));
+    const auto* qs16 = reinterpret_cast<const unsigned short*>(b + 2U + ((c & 3U) * 4U));
+    const std::uint32_t q = static_cast<std::uint32_t>(__ldg(qs16)) |
+                            (static_cast<std::uint32_t>(__ldg(qs16 + 1)) << 16U);
+    if (!pdl_waited) {
+      Q8PdlWait();
+      pdl_waited = true;
+    }
+    const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
+    const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
+    const uint2 meta = d8_sum_in[c];
+    acc = fmaf(d1 * __uint_as_float(meta.x),
+               static_cast<float>(Q1Dot32(q, q0, q1, static_cast<int>(meta.y))), acc);
+  }
+  acc = WarpSum(acc);
+  if (lane == 0U) red[wid] = acc;
+  __syncthreads();
+  if (wid == 0U) {
+    float total = lane < 4U ? red[lane] : 0.0f;
+    total += __shfl_xor_sync(~0U, total, 2);
+    total += __shfl_xor_sync(~0U, total, 1);
+    if (lane == 0U) {
+      a.y[n] = total * RowScale(a.w, row);
+    }
+  }
+}
+
+// Single-row (rows == 1) 4-warp-per-row split-K Q1_0 fused GLU product.
+__global__ void __launch_bounds__(128)
+    Q1_0VectorGluQ8RowKernel(const Args a, int4* qs, uint2* d8_sum_in) {
+  const std::uint32_t n = blockIdx.x;
+  if (n >= a.outputs) return;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wid = tid >> 5U;
+  const std::uint32_t grow = a.first + n;
+  const std::uint32_t urow = a.first2 + n;
+  const std::uint8_t* gp = a.w.data + (static_cast<std::uint64_t>(grow) * a.w.row_bytes);
+  const std::uint8_t* up = a.w2.data + (static_cast<std::uint64_t>(urow) * a.w2.row_bytes);
+  const std::uint32_t chunks = a.w.k >> 5U;
+  constexpr std::uint32_t kWarpBytes = 8U * kQ1_0BlockBytes;
+  constexpr std::uint32_t kTileBytes = 8U * kWarpBytes;
+  __shared__ alignas(16) std::uint8_t smem[2][kTileBytes];
+  __shared__ float red_g[4];
+  __shared__ float red_u[4];
+  const bool aligned16 =
+      ((reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U) && ((a.w.row_bytes & 15U) == 0U) &&
+      ((reinterpret_cast<std::uintptr_t>(a.w2.data) & 15U) == 0U) && ((a.w2.row_bytes & 15U) == 0U);
+  float g = 0.0f;
+  float u = 0.0f;
+  std::uint32_t c_base = 0U;
+  bool pdl_waited = false;
+  if (aligned16) {
+    auto* gs128 = reinterpret_cast<uint4*>(smem[0]);
+    auto* us128 = reinterpret_cast<uint4*>(smem[1]);
+    while (c_base + 32U <= chunks) {
+      const std::uint32_t rem_full = (chunks - c_base) & ~31U;
+      const std::uint32_t tile_chunks = rem_full < 256U ? rem_full : 256U;
+      const std::uint32_t n_u4 = (tile_chunks >> 5U) * 9U;
+      const std::uint64_t off = static_cast<std::uint64_t>(c_base >> 5U) * kWarpBytes;
+      const auto* gp128 = reinterpret_cast<const uint4*>(gp + off);
+      const auto* up128 = reinterpret_cast<const uint4*>(up + off);
+      if (tid < n_u4) {
+        gs128[tid] = __ldg(gp128 + tid);
+        us128[tid] = __ldg(up128 + tid);
+      }
+      if (!pdl_waited) {
+        Q8PdlWait();
+        pdl_waited = true;
+      }
+      __syncthreads();
+#pragma unroll
+      for (std::uint32_t step = 0U; step < 256U; step += 128U) {
+        const std::uint32_t local_c = step + tid;
+        if (local_c < tile_chunks) {
+          const std::uint32_t b_off = (local_c >> 2U) * kQ1_0BlockBytes;
+          const std::uint32_t q_off = b_off + 2U + ((local_c & 3U) * 4U);
+          const float dg = __half2float(
+              __ushort_as_half(*reinterpret_cast<const unsigned short*>(smem[0] + b_off)));
+          const auto* gqs = reinterpret_cast<const unsigned short*>(smem[0] + q_off);
+          const std::uint32_t gq =
+              static_cast<std::uint32_t>(gqs[0]) | (static_cast<std::uint32_t>(gqs[1]) << 16U);
+          const float du = __half2float(
+              __ushort_as_half(*reinterpret_cast<const unsigned short*>(smem[1] + b_off)));
+          const auto* uqs = reinterpret_cast<const unsigned short*>(smem[1] + q_off);
+          const std::uint32_t uq =
+              static_cast<std::uint32_t>(uqs[0]) | (static_cast<std::uint32_t>(uqs[1]) << 16U);
+          const std::uint32_t c = c_base + local_c;
+          const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
+          const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
+          const uint2 meta = d8_sum_in[c];
+          const float d8 = __uint_as_float(meta.x);
+          const int sum_q = static_cast<int>(meta.y);
+          g = fmaf(dg * d8, static_cast<float>(Q1Dot32(gq, q0, q1, sum_q)), g);
+          u = fmaf(du * d8, static_cast<float>(Q1Dot32(uq, q0, q1, sum_q)), u);
+        }
+      }
+      c_base += tile_chunks;
+      if (c_base + 32U <= chunks) __syncthreads();
+    }
+  }
+  for (std::uint32_t c = c_base + tid; c < chunks; c += 128U) {
+    const std::uint64_t blk_off = static_cast<std::uint64_t>(c >> 2U) * kQ1_0BlockBytes;
+    const std::uint32_t sub_off = 2U + ((c & 3U) * 4U);
+    const std::uint8_t* gb = gp + blk_off;
+    const float dg =
+        __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(gb))));
+    const auto* gqs = reinterpret_cast<const unsigned short*>(gb + sub_off);
+    const std::uint32_t gq = static_cast<std::uint32_t>(__ldg(gqs)) |
+                             (static_cast<std::uint32_t>(__ldg(gqs + 1)) << 16U);
+    const std::uint8_t* ub = up + blk_off;
+    const float du =
+        __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(ub))));
+    const auto* uqs = reinterpret_cast<const unsigned short*>(ub + sub_off);
+    const std::uint32_t uq = static_cast<std::uint32_t>(__ldg(uqs)) |
+                             (static_cast<std::uint32_t>(__ldg(uqs + 1)) << 16U);
+    if (!pdl_waited) {
+      Q8PdlWait();
+      pdl_waited = true;
+    }
+    const int4 q0 = qs[static_cast<std::uint64_t>(c) * 2U];
+    const int4 q1 = qs[(static_cast<std::uint64_t>(c) * 2U) + 1U];
+    const uint2 meta = d8_sum_in[c];
+    const float d8 = __uint_as_float(meta.x);
+    const int sum_q = static_cast<int>(meta.y);
+    g = fmaf(dg * d8, static_cast<float>(Q1Dot32(gq, q0, q1, sum_q)), g);
+    u = fmaf(du * d8, static_cast<float>(Q1Dot32(uq, q0, q1, sum_q)), u);
+  }
+  g = WarpSum(g);
+  u = WarpSum(u);
+  if (lane == 0U) {
+    red_g[wid] = g;
+    red_u[wid] = u;
+  }
+  __syncthreads();
+  if (wid == 0U) {
+    float gs = lane < 4U ? red_g[lane] : 0.0f;
+    float us = lane < 4U ? red_u[lane] : 0.0f;
+    gs += __shfl_xor_sync(~0U, gs, 2);
+    gs += __shfl_xor_sync(~0U, gs, 1);
+    us += __shfl_xor_sync(~0U, us, 2);
+    us += __shfl_xor_sync(~0U, us, 1);
+    if (lane == 0U) {
+      a.y[n] = Glu(a.glu, gs * RowScale(a.w, grow), us * RowScale(a.w2, urow), a.limit);
+    }
+  }
+}
+
 template <int Cols, int Outs>
 Status LaunchQ1_0VectorQ8Form(const Args& a, const Q8ScratchViews& v, cudaStream_t s) {
   const std::uint32_t warps = (Outs == 1 && a.outputs <= 128U)    ? 1U
@@ -1977,11 +2188,12 @@ Status LaunchQ1_0VectorQ8Form(const Args& a, const Q8ScratchViews& v, cudaStream
       reinterpret_cast<int4*>(v.qs), static_cast<uint2*>(v.meta));
 }
 
-Status LaunchQ1_0VectorQ8(const Args& a, Stream stream) {
-  auto* s = static_cast<cudaStream_t>(stream);
-  const auto v = ViewsOfQ8Scratch(a);
-  if (auto ok = LaunchQuantizeQ8_1<true>(a, v, s); !ok) return ok;
-  if (a.rows <= 1) return LaunchQ1_0VectorQ8Form<1, 1>(a, v, s);
+Status LaunchQ1_0VectorQ8Body(const Args& a, const Q8ScratchViews& v, cudaStream_t s) {
+  if (a.rows <= 1) {
+    return LaunchQ8Pdl<Q1_0VectorQ8RowKernel>(
+        dim3(a.outputs), dim3(128U), s, "llmp.decode.vector_q8", a, reinterpret_cast<int4*>(v.qs),
+        static_cast<uint2*>(v.meta));
+  }
   if (a.outputs <= 128U) {
     if (a.rows <= 2) return LaunchQ1_0VectorQ8Form<2, 1>(a, v, s);
     if (a.rows <= 4) return LaunchQ1_0VectorQ8Form<4, 1>(a, v, s);
@@ -1993,6 +2205,19 @@ Status LaunchQ1_0VectorQ8(const Args& a, Stream stream) {
   if (a.rows <= 4) return LaunchQ1_0VectorQ8Form<4, 8>(a, v, s);
   if (a.rows <= 8) return LaunchQ1_0VectorQ8Form<8, 2>(a, v, s);
   return LaunchQ1_0VectorQ8Form<16, 2>(a, v, s);
+}
+
+Status LaunchQ1_0VectorQ8(const Args& a, Stream stream) {
+  auto* s = static_cast<cudaStream_t>(stream);
+  const auto v = ViewsOfQ8Scratch(a);
+  if (auto ok = LaunchQuantizeQ8_1<true>(a, v, s); !ok) return ok;
+  return LaunchQ1_0VectorQ8Body(a, v, s);
+}
+
+Status LaunchQ1_0PreparedVectorQ8(const Args& a, Stream stream) {
+  auto* s = static_cast<cudaStream_t>(stream);
+  const auto v = ViewsOfQ8Scratch(a);
+  return LaunchQ1_0VectorQ8Body(a, v, s);
 }
 
 template <int Cols, int Outs>
@@ -2011,7 +2236,11 @@ Status LaunchQ1_0VectorGluQ8(const Args& a, Stream stream) {
   auto* s = static_cast<cudaStream_t>(stream);
   const auto v = ViewsOfQ8Scratch(a);
   if (auto ok = LaunchQuantizeQ8_1<true>(a, v, s); !ok) return ok;
-  if (a.rows <= 1) return LaunchQ1_0VectorGluQ8Form<1, 1>(a, v, s);
+  if (a.rows <= 1) {
+    return LaunchQ8Pdl<Q1_0VectorGluQ8RowKernel>(
+        dim3(a.outputs), dim3(128U), s, "llmp.decode.vector_glu_q8", a,
+        reinterpret_cast<int4*>(v.qs), static_cast<uint2*>(v.meta));
+  }
   if (a.rows <= 2) return LaunchQ1_0VectorGluQ8Form<2, 1>(a, v, s);
   if (a.rows <= 4) return LaunchQ1_0VectorGluQ8Form<4, 1>(a, v, s);
   if (a.rows <= 8) return LaunchQ1_0VectorGluQ8Form<8, 2>(a, v, s);
@@ -2140,6 +2369,7 @@ constexpr DecoderKernels MakeQ1Kernels() {
   k.by_template[static_cast<int>(Template::kVectorGlu)] = &LaunchQ1_0VectorGlu;
   k.by_template[static_cast<int>(Template::kVectorQ8)] = &LaunchQ1_0VectorQ8;
   k.by_template[static_cast<int>(Template::kVectorGluQ8)] = &LaunchQ1_0VectorGluQ8;
+  k.by_template[static_cast<int>(Template::kPreparedQ8Product)] = &LaunchQ1_0PreparedVectorQ8;
   return k;
 }
 
@@ -2159,6 +2389,17 @@ constexpr DecoderKernels kTq2 = KernelsOf<Tq2_0Blocks>();
 constexpr DecoderKernels kPq2 = MakePq2Kernels();
 
 }  // namespace
+
+Status LaunchQ1_0QuantizeQ8(const float* x, std::uint32_t rows, std::uint64_t x_stride,
+                            std::uint32_t k, void* out, Stream stream) {
+  Args a{};
+  a.x = x;
+  a.rows = rows;
+  a.x_stride = x_stride;
+  a.w.k = k;
+  a.prepared = out;
+  return LaunchQuantizeQ8_1<true>(a, ViewsOfQ8Scratch(a), static_cast<cudaStream_t>(stream));
+}
 
 Status LaunchDequantRowsIq1(const DequantRowsArgs& a, Stream stream) {
   if (a.rows == 0 || a.w.k == 0) return {};

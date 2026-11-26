@@ -198,6 +198,10 @@ struct GluProduct;
 std::uint64_t VectorQ8Scratch(std::uint64_t k, std::uint64_t rows);
 Status RunVectorQ8(const Product& product, Stream stream);
 Status RunVectorGluQ8(const GluProduct& product, Stream stream);
+Status RunQ8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
+                    void* out, std::uint64_t out_bytes, Stream stream);
+Status RunPreparedVectorQ8(const Product& product, const void* prepared,
+                           std::uint64_t prepared_bytes, Stream stream);
 
 enum class MatrixPath : std::uint8_t { kMma, kFma };
 Status RunMatrix(const Product& product, MatrixPath path, Stream stream);

@@ -349,6 +349,15 @@ constexpr std::uint64_t Fp4PreparedBytes(std::uint64_t k, std::uint64_t rows) {
   return Fp4PreparedRowScalesOffset(k, rows) +
          (((Fp4PreparedPaddedRows(rows) * 4) + 255) / 256 * 256);
 }
+// Bit-transposed block-32 INT8 activation rows for Q1_0 vector_q8 (kPrepareQ8Rows):
+// qs [Align256(rows * K)], then d8_sum_in [2 * Align256(rows * (K / 32) * 4)].
+inline constexpr std::uint64_t kQ8PreparedGroup = 32;
+constexpr std::uint64_t Q8PreparedBytes(std::uint64_t k, std::uint64_t rows) {
+  if (k == 0 || rows == 0 || k % kQ8PreparedGroup != 0 || k >= (1ULL << 30) || rows > 16) return 0;
+  const std::uint64_t qs = ((rows * k) + 255U) / 256U * 256U;
+  const std::uint64_t d8 = ((rows * (k / kQ8PreparedGroup) * 4U) + 255U) / 256U * 256U;
+  return qs + d8 + d8;
+}
 
 enum class Op : std::uint16_t {
 #define LLMP_PRIMITIVE(op, ...) op,

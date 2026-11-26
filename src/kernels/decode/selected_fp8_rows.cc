@@ -36,12 +36,17 @@ constexpr std::uint64_t Fp8Bytes(std::uint64_t k, std::uint64_t rows) {
 constexpr std::uint64_t Fp4Bytes(std::uint64_t k, std::uint64_t rows) {
   return ir::Fp4PreparedBytes(k, rows);
 }
+constexpr std::uint64_t Q8Bytes(std::uint64_t k, std::uint64_t rows) {
+  return ir::Q8PreparedBytes(k, rows);
+}
 constexpr Kind kFp8Rows{Template::kPrepareFp8Rows, ir::FusedKind::kPrepareFp8Rows, &Fp8Bytes,
                         &RunFp8Prepare,
                         "fp8-rows-prepare-codes-then-scales256-align16-one-launch-v1"};
 constexpr Kind kFp4Rows{Template::kPrepareFp4Rows, ir::FusedKind::kPrepareFp4Rows, &Fp4Bytes,
                         &RunFp4Prepare,
                         "fp4-rows-prepare-codes-atoms-rowscales256-align16-one-launch-v1"};
+constexpr Kind kQ8Rows{Template::kPrepareQ8Rows, ir::FusedKind::kPrepareQ8Rows, &Q8Bytes,
+                       &RunQ8Prepare, "q8-rows-prepare-bittransposed-q1-0-align16-one-launch-v1"};
 struct Geometry {
   const Kind* kind = nullptr;
   TensorRef x, prepared;
@@ -437,5 +442,8 @@ RmsNormFp8PrepareSelectedSource() {
 std::expected<std::shared_ptr<const SelectedSource>, std::string>
 RmsNormFp4PrepareSelectedSource() {
   return NormPrepareSource(kNormFp4);
+}
+std::expected<std::shared_ptr<const SelectedSource>, std::string> Q8RowsPrepareSelectedSource() {
+  return RowsPrepareSource(kQ8Rows);
 }
 }  // namespace llmp::kernels::decode

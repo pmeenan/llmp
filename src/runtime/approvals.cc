@@ -3007,13 +3007,16 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kSlower},
     // Bonsai-27B Q1_0 and Ternary-Bonsai-27B PQ2_0 (F9b + F9b-SPEED +
     // F9b-C1-SPEED + Track1 post-4cfcd6aa, docs/experiments/m35-f9b/README.md,
-    // docs/experiments/m35-f9b-speed/README.md, and
-    // docs/experiments/m35-perf-audit/track1-bonsai-post4cfcd6aa.md): 10/10 Q-gate
-    // each against PrismML llama.cpp (prism-b12128-d7b2896, short and 10,240-id
-    // depth), 4-slot contamination 0.0 diff, envelope C4 at 10,240 context.
-    // D-142 ABBA n=3 (3774e76d): Q1_0 5/8 faster (8K_pf 1.0440x, C2 1.0415x,
-    // C4 1.1405x) but 8K_decode slower (0.9937x); PQ2_0 8K_pf 1.0173x,
-    // C2 1.0382x faster, 8K_decode/C1 slower (0.9495x/0.9431x).
+    // docs/experiments/m35-f9b-speed/README.md,
+    // docs/experiments/m35-perf-audit/track1-bonsai-post4cfcd6aa.md, and
+    // docs/experiments/m35-perf-audit/track2-bonsai-q1-decode-qualify.md): 10/10
+    // Q-gate each against PrismML llama.cpp (prism-b12128-d7b2896, short and
+    // 10,240-id depth), 4-slot contamination 0.0 diff, envelope C4 at 10,240
+    // context. Q1_0 D-142 ABBA n=4 (track2-q1-abba4, greedy_ok=true,
+    // cache_n_violations=0): 8/8 faster (8K_pf 1.0685x, 8K_dec 1.0339x,
+    // C1 1.0519x/1.0516x, C2 1.0345x/1.0578x, C4 1.1668x/1.1532x). PQ2_0 D-142
+    // ABBA n=3 (3774e76d): 8K_pf 1.0173x, C2 1.0382x faster, 8K_decode/C1
+    // slower (0.9495x/0.9431x).
     Approval{.name = "bonsai-27b-q1_0",
              .label = "Bonsai 27B Q1_0",
              .architecture = "qwen35",
@@ -3024,7 +3027,7 @@ constexpr std::array kApprovals{
              .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "ternary-bonsai-27b-pq2_0",
              .label = "Ternary Bonsai 27B PQ2_0",
              .architecture = "qwen35",

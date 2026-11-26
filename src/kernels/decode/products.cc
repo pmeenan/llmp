@@ -530,6 +530,53 @@ Status RunVectorQ8(const Product& p, Stream stream) {
   return LauncherFor(id, Template::kVectorQ8)(a, stream);
 }
 
+Status RunQ8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
+                    void* out, std::uint64_t out_bytes, Stream stream) {
+  const std::uint64_t need = VectorQ8Scratch(k, rows);
+  if (x == nullptr || out == nullptr || need == 0 || rows > kMaxVectorRows || k >= kMaxK ||
+      !Aligned(x, 16) || x_stride % 4 != 0 || (rows > 1 && x_stride < k) || !Aligned(out, 16) ||
+      out_bytes < need || !Apart(out, need, x, rows * x_stride * 4)) {
+    return Refused("q8 prepare: invalid input or output buffer");
+  }
+  return LaunchQ1_0QuantizeQ8(x, static_cast<std::uint32_t>(rows), x_stride,
+                              static_cast<std::uint32_t>(k), out, stream);
+}
+
+Status RunPreparedVectorQ8(const Product& p, const void* prepared, std::uint64_t prepared_bytes,
+                           Stream stream) {
+  const auto op = OperandOf(p.weight);
+  if (!op) return std::unexpected(op.error());
+  const auto decoded = DecoderOf(p.weight.format);
+  if (!decoded || *decoded != DecoderId::kQ1_0Blocks)
+    return Refused("prepared_q8: Q1_0 weights only");
+  if (p.rows == 0 || p.rows > kMaxVectorRows || p.outputs == 0 || p.first > op->rows ||
+      p.outputs > op->rows - p.first) {
+    return Refused(std::format("prepared_q8: rows {} (1 to 16), outputs [{}, {}) of {}", p.rows,
+                               p.first, p.first + p.outputs, op->rows));
+  }
+  if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
+    return ok;
+  }
+  const std::uint64_t need = VectorQ8Scratch(op->k, p.rows);
+  if (auto ok = CheckScratch(prepared, prepared_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
+                             p.rows * p.y_stride * 4);
+      !ok) {
+    return ok;
+  }
+  Args a;
+  a.w = *op;
+  a.first = static_cast<std::uint32_t>(p.first);
+  a.outputs = static_cast<std::uint32_t>(p.outputs);
+  a.rows = static_cast<std::uint32_t>(p.rows);
+  a.x = p.x;
+  a.x_stride = p.x_stride;
+  a.y = p.y;
+  a.y_stride = p.y_stride;
+  a.prepared = const_cast<void*>(prepared);
+  a.prepared_bytes = prepared_bytes;
+  return LauncherFor(*decoded, Template::kPreparedQ8Product)(a, stream);
+}
+
 Status RunVectorGluQ8(const GluProduct& p, Stream stream) {
   const auto gate = OperandOf(p.gate);
   if (!gate) return std::unexpected("gate: " + gate.error());

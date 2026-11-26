@@ -397,6 +397,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_i16_inputs", kElidesNothing},
     {"shared_fp8_inputs", kElidesNothing},
     {"shared_fp4_inputs", kElidesNothing},
+    {"shared_q8_inputs", kElidesNothing},
     {"affine_sibling_products", kElidesNothing},
     {"trellis_sibling_products", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
@@ -8102,6 +8103,76 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
 // quantization likewise (shared_fp4_inputs: prepare_fp4_rows and
 // prepared_fp4_product, the same matcher over the FP4 kind); a lone product,
 // decode rows and an FP8 sibling keep their own.
+TEST(PlannerPatternCoverageTest, SharedQ8RequiresMultipleUnwrittenPreparedCandidates) {
+  auto q8_vec = Any(ir::Primitive(Op::kMatMul));
+  q8_vec.priority = 4;
+  q8_vec.shape.max_rows = 16;
+  q8_vec.accepts = [](const execution::CapabilityQuery& q) {
+    return q.operands.size() >= 2 && q.operands[0].encoding == Encoding::kQ1_0 &&
+           q.operands[0].layout == Layout::kGgmlBlocks;
+  };
+  auto prepare = Any(ir::Fused(FusedKind::kPrepareQ8Rows));
+  prepare.splits = "t.q8_vec";
+  prepare.priority = 4;
+  prepare.shape.max_rows = 16;
+  auto prepared = Any(ir::Fused(FusedKind::kPreparedQ8Product));
+  prepared.splits = "t.q8_vec";
+  prepared.priority = 4;
+  prepared.shape.max_rows = 16;
+  prepared.accepts = q8_vec.accepts;
+  const auto registry =
+      Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.q8_vec", q8_vec),
+                Fake("t.prepare", prepare), Fake("t.prepared", prepared),
+                Fake("t.store", Any(ir::Primitive(Op::kCacheStore)))});
+  struct Shape {
+    unsigned q1 = 2;
+    std::uint64_t rows = 1;
+    bool same_x = true, write_between = false;
+  };
+  const auto graph = [](Shape g) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x =
+        g.write_between ? b.State(F32({256, g.rows}), ir::StateRef{}) : b.Input(F32({256, g.rows}));
+    std::uint16_t role = 0;
+    for (unsigned i = 0; i < g.q1; ++i) {
+      if (g.write_between && role == 1)
+        b.CacheStore(x, b.Input(F32({256, 1})),
+                     b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1}))));
+      const format::TensorFormat f{.encoding = Encoding::kQ1_0,
+                                   .layout = Layout::kGgmlBlocks,
+                                   .stacked = 1,
+                                   .shape = ir::ShapeOf({256, 128})};
+      b.Output(b.MatMul(b.Weight(f, W(role++)), g.same_x ? x : b.Input(F32({256, g.rows}))));
+    }
+    return Finish(b);
+  };
+  const auto pattern = FindPattern("shared_q8_inputs");
+  ASSERT_NE(pattern, nullptr);
+  EXPECT_FALSE(pattern->numerical_change.has_value());
+  EXPECT_EQ(pattern->round, 2);
+  const Policy policy;
+  const auto count = [&](const StepPlan& plan, std::string_view name) {
+    return std::ranges::count(Names(plan, registry), name);
+  };
+  for (const unsigned readers : {2U, 3U}) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckMatcherRewrites("shared_q8_inputs", graph({.q1 = readers}), registry, &policy));
+    const auto planned = PlanOf(graph({.q1 = readers}), registry, policy);
+    EXPECT_EQ(std::ranges::count(Patterns(planned), "shared_q8_inputs"), 1);
+    EXPECT_EQ(count(planned, "t.prepare"), 1);
+    EXPECT_EQ(count(planned, "t.prepared"), readers);
+    EXPECT_EQ(count(planned, "t.q8_vec"), 0);
+  }
+  for (const Shape refusal : {Shape{.q1 = 1}, Shape{.q1 = 2, .same_x = false},
+                              Shape{.q1 = 2, .write_between = true}, Shape{.q1 = 2, .rows = 32}}) {
+    const auto planned = PlanOf(graph(refusal), registry, policy);
+    EXPECT_EQ(std::ranges::count(Patterns(planned), "shared_q8_inputs"), 0);
+    EXPECT_EQ(count(planned, "t.prepare"), 0);
+    EXPECT_EQ(count(planned, "t.prepared"), 0);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, SharedFp4RequiresMultipleUnwrittenPreparedCandidates) {
   constexpr std::uint32_t kMinRows = 4;
   const auto fp4_weight = +[](const ex::CapabilityQuery& q) {
@@ -8507,6 +8578,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"shared_fp4_inputs",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
+      {"shared_q8_inputs",
+       "PlannerPatternCoverageTest.SharedQ8RequiresMultipleUnwrittenPreparedCandidates",
+       "PlannerPatternCoverageTest.SharedQ8RequiresMultipleUnwrittenPreparedCandidates"},
       {"rms_norm_prepare_fp8",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},

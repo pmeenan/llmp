@@ -62,6 +62,11 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Decod
     if (!norm_prep) return std::unexpected(norm_prep.error());
     sources.push_back(std::move(*norm_prep));
   }
+  if (!encoding || *encoding == format::Encoding::kQ1_0) {
+    auto prep = Q8RowsPrepareSelectedSource();
+    if (!prep) return std::unexpected(prep.error());
+    sources.push_back(std::move(*prep));
+  }
   if (sources.empty()) {
     return std::unexpected("no decode sources available for requested encoding");
   }

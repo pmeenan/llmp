@@ -1639,6 +1639,8 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
                   static_cast<FusedKind>(k) != FusedKind::kPreparedFp8Product &&
                   static_cast<FusedKind>(k) != FusedKind::kPrepareFp4Rows &&
                   static_cast<FusedKind>(k) != FusedKind::kPreparedFp4Product &&
+                  static_cast<FusedKind>(k) != FusedKind::kPrepareQ8Rows &&
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedQ8Product &&
                   static_cast<FusedKind>(k) != FusedKind::kRmsNormPrepareFp8 &&
                   static_cast<FusedKind>(k) != FusedKind::kRmsNormPrepareFp4 &&
                   static_cast<FusedKind>(k) != FusedKind::kStatelessAttention)
@@ -2480,8 +2482,8 @@ TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
     Builder b;
     const auto a = b.Input(F32({16, 3}));
     const auto c = b.Input(F32({16, 3}));
-    const auto y = b.Fused(FusedKind::kDualRmsNormConcat, std::array{a, c},
-                           NormParams{.eps = 1e-6f})[0];
+    const auto y =
+        b.Fused(FusedKind::kDualRmsNormConcat, std::array{a, c}, NormParams{.eps = 1e-6f})[0];
     EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({32, 3}).ne);
     b.Output(y);
     ASSERT_TRUE(std::move(b).Finish());
@@ -2516,9 +2518,9 @@ TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
     const auto idx = b.Input(I32({1}));
     const auto h0 = b.State(F32({48, 1}), StateRef{.tensor = 0});
     const auto h1 = b.State(F32({48, 1}), StateRef{.tensor = 1});
-    const auto y = b.Fused(FusedKind::kShortConv,
-                           std::array{x, taps, idx, TensorId{}, h0, h1},
-                           ShortConvParams{.scale = 0.5f, .dynamic_heads = 0, .owners = 2, .residual = 1})[0];
+    const auto y =
+        b.Fused(FusedKind::kShortConv, std::array{x, taps, idx, TensorId{}, h0, h1},
+                ShortConvParams{.scale = 0.5f, .dynamic_heads = 0, .owners = 2, .residual = 1})[0];
     EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 4}).ne);
     b.Output(y);
     const auto built = std::move(b).Finish();
@@ -2533,9 +2535,9 @@ TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
     const auto idx = b.Input(I32({1}));
     const auto coeffs = b.Input(F32({4, 2, 4}));
     const auto h0 = b.State(F32({96, 1}), StateRef{.tensor = 0});
-    const auto y = b.Fused(FusedKind::kShortConv,
-                           std::array{x, taps, idx, coeffs, h0},
-                           ShortConvParams{.scale = 0.33333334f, .dynamic_heads = 2, .owners = 1, .residual = 1})[0];
+    const auto y = b.Fused(
+        FusedKind::kShortConv, std::array{x, taps, idx, coeffs, h0},
+        ShortConvParams{.scale = 0.33333334f, .dynamic_heads = 2, .owners = 1, .residual = 1})[0];
     EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({32, 4}).ne);
     b.Output(y);
     const auto built = std::move(b).Finish();

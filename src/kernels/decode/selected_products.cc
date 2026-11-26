@@ -87,8 +87,10 @@ bool GemmTemplate(Template t) { return Fp8Template(t) || Fp4Template(t); }
 bool PreparedGemm(Template t) {
   return t == Template::kPreparedFp8Gemm || t == Template::kPreparedFp4Gemm;
 }
-// A prepared GEMM's payload bytes.
+bool PreparedFlatRows(Template t) { return PreparedGemm(t) || t == Template::kPreparedQ8Product; }
+// A prepared flat-rows product's payload bytes.
 std::uint64_t PreparedBytes(Template t, std::uint64_t k, std::uint64_t rows) {
+  if (t == Template::kPreparedQ8Product) return ir::Q8PreparedBytes(k, rows);
   return t == Template::kPreparedFp4Gemm ? ir::Fp4PreparedBytes(k, rows)
                                          : ir::Fp8PreparedBytes(k, rows);
 }
@@ -190,8 +192,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
                                                    std::span<const SelectedOperand> inputs,
                                                    std::span<const SelectedOperand> outputs) {
   const bool prepared = tmpl == Template::kPreparedI16Product;
-  // XM1: (w, x, prepare_fp8_rows(x)).
-  const bool fp8_rows = PreparedGemm(tmpl);
+  // XM1 / NV4P / Q1_0 Q8: (w, x, prepare_*_rows(x)).
+  const bool fp8_rows = PreparedFlatRows(tmpl);
   const bool glu = tmpl == Template::kFp8GluGemm || tmpl == Template::kFp4GluGemm;
   const bool add = tmpl == Template::kFp8GemmAdd || tmpl == Template::kFp4GemmAdd;
   if (glu || add) {
@@ -202,11 +204,14 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
         (glu ? (inputs.size() != 3 && inputs.size() != 4) : inputs.size() != 3))
       return Reject("selected FP8 GEMM requires its fused GLU or residual product");
   } else if (fp8_rows) {
-    if (node.key != ir::Fused(tmpl == Template::kPreparedFp4Gemm
-                                  ? ir::FusedKind::kPreparedFp4Product
-                                  : ir::FusedKind::kPreparedFp8Product) ||
-        node.nsrc != 3 || node.nout != 1 || inputs.size() != 3 || outputs.size() != 1)
-      return Reject("selected prepared FP8 GEMM requires one prepared_fp8_product");
+    const auto want_kind =
+        tmpl == Template::kPreparedQ8Product
+            ? ir::FusedKind::kPreparedQ8Product
+            : (tmpl == Template::kPreparedFp4Gemm ? ir::FusedKind::kPreparedFp4Product
+                                                  : ir::FusedKind::kPreparedFp8Product);
+    if (node.key != ir::Fused(want_kind) || node.nsrc != 3 || node.nout != 1 ||
+        inputs.size() != 3 || outputs.size() != 1)
+      return Reject("selected prepared product requires its three-input fused node");
   } else if (node.key != (prepared ? ir::Fused(ir::FusedKind::kPreparedI16Product)
                                    : ir::Primitive(ir::Op::kMatMul)) ||
              node.nsrc != (prepared ? 3 : 2) || node.nout != 1 ||
@@ -246,7 +251,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.batches2 = x.desc.ne(2);
   g.batches3 = x.desc.ne(3);
 
-  if (tmpl == Template::kVector || tmpl == Template::kVectorQ8 || tmpl == Template::kVectorI16 ||
+  if (tmpl == Template::kVector || tmpl == Template::kVectorQ8 ||
+      tmpl == Template::kPreparedQ8Product || tmpl == Template::kVectorI16 ||
       tmpl == Template::kPreparedI16Product) {
     if (g.rows < 1 || g.rows > kMaxVectorRows)
       return Reject("vector product requires 1 to 16 rows");
@@ -574,10 +580,10 @@ std::uint64_t MatrixAt(const WeightGeometry& w, std::uint64_t b2, std::uint64_t 
 }
 
 std::expected<void, Failure> CurrentPrepared(const SingleGeometry& g) {
-  if (g.tmpl != Template::kPreparedI16Product && !PreparedGemm(g.tmpl)) return {};
+  if (g.tmpl != Template::kPreparedI16Product && !PreparedFlatRows(g.tmpl)) return {};
   if (!g.prepared) return Reject("prepared payload is absent");
   const auto p = g.prepared.facts();
-  const std::uint64_t align = PreparedGemm(g.tmpl) ? 16 : alignof(i16::I16Block);
+  const std::uint64_t align = PreparedFlatRows(g.tmpl) ? 16 : alignof(i16::I16Block);
   if (!p.current || !p.extent || p.type != StorageType::kI8 || !p.contiguous || p.ne != g.p_ne ||
       p.nb != g.p_nb || p.bytes < g.p_bytes || *p.extent < g.p_bytes || AddressOf(p) == 0 ||
       AddressOf(p) % align)
@@ -710,6 +716,8 @@ class BoundCall final : public BoundSelectedCall {
             status = RunVector(p, stream.handle);
           } else if (g.tmpl == Template::kVectorQ8) {
             status = RunVectorQ8(p, stream.handle);
+          } else if (g.tmpl == Template::kPreparedQ8Product) {
+            status = RunPreparedVectorQ8(p, g.prepared.facts().data, g.p_bytes, stream.handle);
           } else if (g.tmpl == Template::kMatrix) {
             status = RunMatrix(p, MatrixPath::kMma, stream.handle);
           } else if (g.tmpl == Template::kMatrixFma) {
@@ -1161,8 +1169,8 @@ class Source final : public SelectedSource {
     const auto bound = decode::Bind(implementation);
     if (!bound) return Reject("product declaration has no decoder");
     if (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
-        bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kVectorI16 ||
-        PreparedGemm(bound->tmpl)) {
+        bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kPreparedQ8Product ||
+        bound->tmpl == Template::kVectorI16 || PreparedGemm(bound->tmpl)) {
       auto geom = ShapeSingle(bound->tmpl, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->weight.format) != bound->gate)
@@ -1241,11 +1249,12 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
     const auto bound = decode::Bind(impl);
     if (bound &&
         (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
-         bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kVectorI16 ||
-         bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
-         bound->tmpl == Template::kVectorMulti || bound->tmpl == Template::kMatrix ||
-         bound->tmpl == Template::kMatrixFma || bound->tmpl == Template::kDequantGemm ||
-         bound->tmpl == Template::kDequantGemmGlu || GemmTemplate(bound->tmpl)) &&
+         bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kPreparedQ8Product ||
+         bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu ||
+         bound->tmpl == Template::kVectorGluQ8 || bound->tmpl == Template::kVectorMulti ||
+         bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma ||
+         bound->tmpl == Template::kDequantGemm || bound->tmpl == Template::kDequantGemmGlu ||
+         GemmTemplate(bound->tmpl)) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);
     }

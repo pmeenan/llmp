@@ -2285,10 +2285,15 @@ constexpr std::uint64_t Fp8RowsBytes(std::uint64_t k, std::uint64_t rows) {
 constexpr std::uint64_t Fp4RowsBytes(std::uint64_t k, std::uint64_t rows) {
   return ir::Fp4PreparedBytes(k, rows);
 }
+constexpr std::uint64_t Q8RowsBytes(std::uint64_t k, std::uint64_t rows) {
+  return ir::Q8PreparedBytes(k, rows);
+}
 constexpr SharedRowsKind kSharedFp8{FusedKind::kPrepareFp8Rows, FusedKind::kPreparedFp8Product,
                                     &Fp8RowsBytes};
 constexpr SharedRowsKind kSharedFp4{FusedKind::kPrepareFp4Rows, FusedKind::kPreparedFp4Product,
                                     &Fp4RowsBytes};
+constexpr SharedRowsKind kSharedQ8{FusedKind::kPrepareQ8Rows, FusedKind::kPreparedQ8Product,
+                                   &Q8RowsBytes};
 template <const SharedRowsKind& K>
 std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
   const auto& first = c.node(anchor);
@@ -4801,6 +4806,13 @@ constexpr std::array kPatterns = {
             .match = &SharedRowsMatch<kSharedFp4>,
             .own_checks = true,
             .rewrite = &SharedRowsRewrite<kSharedFp4>,
+            .round = 2},
+    Pattern{.name = "shared_q8_inputs",
+            .result = ir::Fused(FusedKind::kPreparedQ8Product),
+            .anchors = kProductAnchors,
+            .match = &SharedRowsMatch<kSharedQ8>,
+            .own_checks = true,
+            .rewrite = &SharedRowsRewrite<kSharedQ8>,
             .round = 2},
     Pattern{.name = "affine_sibling_products",
             .result = ir::Fused(FusedKind::kPreparedProducts),

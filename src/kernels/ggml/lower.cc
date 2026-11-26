@@ -2675,6 +2675,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
            n.key == ir::Fused(FusedKind::kPreparedI16Product) ||
            n.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
            n.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+           n.key == ir::Fused(FusedKind::kPreparedQ8Product) ||
            n.key == ir::Fused(FusedKind::kMatMulAdd) ||
            n.key == ir::Fused(FusedKind::kGluMatMul)) &&
           i == 0) ||
@@ -2861,7 +2862,8 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
                              reader.key == ir::Fused(FusedKind::kMatMulAdd) ||
                              reader.key == ir::Fused(FusedKind::kGluMatMul) ||
                              reader.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
-                             reader.key == ir::Fused(FusedKind::kPreparedFp4Product)) &&
+                             reader.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+                             reader.key == ir::Fused(FusedKind::kPreparedQ8Product)) &&
                             reader.src[0] == n.out[0]) ||
                            (reader.key == ir::Fused(FusedKind::kMatMulGlu) &&
                             (reader.src[0] == n.out[0] || reader.src[1] == n.out[0])));
@@ -9278,7 +9280,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8) ||
           n.key == ir::Fused(FusedKind::kRmsNormPrepareFp4) ||
           n.key == ir::Fused(FusedKind::kPrepareFp4Rows) ||
-          n.key == ir::Fused(FusedKind::kPreparedFp4Product)) {
+          n.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+          n.key == ir::Fused(FusedKind::kPrepareQ8Rows) ||
+          n.key == ir::Fused(FusedKind::kPreparedQ8Product)) {
         const auto selected = planned_implementation(graph, n);
         return &graph != &g_ && !selected.empty() && options_.selected_source != nullptr &&
                options_.selected_source->Owns(selected);

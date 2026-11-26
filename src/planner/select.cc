@@ -378,6 +378,7 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
       case FusedKind::kPreparedI16Product:
       case FusedKind::kPreparedFp8Product:
       case FusedKind::kPreparedFp4Product:
+      case FusedKind::kPreparedQ8Product:
       case FusedKind::kMatMulAdd:
       case FusedKind::kGluMatMul:  // (w, gate, up[, b]): the GLU's rows are the input's
         return Product(s0, At(sources, 1));
@@ -398,6 +399,11 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
                              : QueryShape{.rows = s0->ne(1),
                                           .k = s0->ne(0),
                                           .n = ir::Fp4PreparedBytes(s0->ne(0), s0->ne(1))};
+      case FusedKind::kPrepareQ8Rows:
+        return s0 == nullptr ? QueryShape{}
+                             : QueryShape{.rows = s0->ne(1),
+                                          .k = s0->ne(0),
+                                          .n = ir::Q8PreparedBytes(s0->ne(0), s0->ne(1))};
       case FusedKind::kPreparedProducts:
         return sources.empty() ? QueryShape{} : Product(s0, sources.back());
       case FusedKind::kStateBankAttention: {
@@ -832,10 +838,10 @@ std::optional<NumericalQualification> SelectionView::Qualification(
   auto anchor = node.key;
   if (node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
       node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
-      node.key == ir::Fused(FusedKind::kPreparedFp8Product))
+      node.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+      node.key == ir::Fused(FusedKind::kPreparedQ8Product))
     anchor = ir::Primitive(Op::kMatMul);
-  if (node.key == ir::Fused(FusedKind::kMatMulIdAdd))
-    anchor = ir::Primitive(Op::kMatMulId);
+  if (node.key == ir::Fused(FusedKind::kMatMulIdAdd)) anchor = ir::Primitive(Op::kMatMulId);
   if (NumericalOperands(node) == 2) {
     // The fused output has no independent authority for its second product.
     // Project each product's actual K/N from that operand, with the shared
@@ -845,13 +851,13 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     shape.k = weight.ne(0);
     shape.n = weight.ne(1);
   }
-  const bool product_node = node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
-                            node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
-                            node.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
-                            node.key == ir::Fused(FusedKind::kMatMulIdAdd) ||
-                            node.key == ir::Primitive(Op::kMatMul) ||
-                            node.key == ir::Primitive(Op::kMatMulId) ||
-                            NumericalOperands(node) == 2;
+  const bool product_node =
+      node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
+      node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+      node.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+      node.key == ir::Fused(FusedKind::kPreparedQ8Product) ||
+      node.key == ir::Fused(FusedKind::kMatMulIdAdd) || node.key == ir::Primitive(Op::kMatMul) ||
+      node.key == ir::Primitive(Op::kMatMulId) || NumericalOperands(node) == 2;
   const bool product_contract = (change == NumericalChange::kBlock32I16ProductInput ||
                                  change == NumericalChange::kQ8VectorReduction ||
                                  change == NumericalChange::kMxfp8ProductInput ||

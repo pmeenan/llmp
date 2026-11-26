@@ -982,7 +982,8 @@ std::expected<std::uint64_t, std::string> PlanReportInventory::Layout(
           node.key == ir::Fused(ir::FusedKind::kGroupedMatMul) ||
           node.key == ir::Fused(ir::FusedKind::kPreparedI16Product) ||
           node.key == ir::Fused(ir::FusedKind::kPreparedFp8Product) ||
-          node.key == ir::Fused(ir::FusedKind::kPreparedFp4Product))
+          node.key == ir::Fused(ir::FusedKind::kPreparedFp4Product) ||
+          node.key == ir::Fused(ir::FusedKind::kPreparedQ8Product))
         nodes[j].arithmetic = node.Params<ir::ProductParams>().arithmetic;
     }
   }
@@ -1415,7 +1416,8 @@ void StreamPlanReport(const StepPlan& plan, const execution::Registry& registry,
           key == ir::Fused(ir::FusedKind::kGroupedMatMul) ||
           key == ir::Fused(ir::FusedKind::kPreparedI16Product) ||
           key == ir::Fused(ir::FusedKind::kPreparedFp8Product) ||
-          key == ir::Fused(ir::FusedKind::kPreparedFp4Product)) {
+          key == ir::Fused(ir::FusedKind::kPreparedFp4Product) ||
+          key == ir::Fused(ir::FusedKind::kPreparedQ8Product)) {
         const auto params = plan.graph.node(id).Params<ir::ProductParams>();
         out.Raw(R"(,"product_arithmetic":)");
         out.Quoted(ir::ProductArithmeticName(params.arithmetic));

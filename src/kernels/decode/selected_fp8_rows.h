@@ -22,5 +22,8 @@ std::expected<std::shared_ptr<const SelectedSource>, std::string> RmsNormFp8Prep
 // Fused rms_norm_mul + prepare_fp4_rows (Template::kRmsNormPrepareFp4,
 // products.h RunRmsNormFp4Prepare).
 std::expected<std::shared_ptr<const SelectedSource>, std::string> RmsNormFp4PrepareSelectedSource();
+// Shared bit-transposed Q8_1 rows for sibling Q1_0 decode products
+// (Template::kPrepareQ8Rows, products.h RunQ8Prepare).
+std::expected<std::shared_ptr<const SelectedSource>, std::string> Q8RowsPrepareSelectedSource();
 }  // namespace llmp::kernels::decode
 #endif  // LLMP_KERNELS_DECODE_SELECTED_FP8_ROWS_H_
