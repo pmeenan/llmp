@@ -2227,9 +2227,10 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
     // Gemma 3 4B QAT Q4_0 (Track2-Small-GGUF-C1 track2-q8c1-qual: 5 blocks 7/8 faster,
-    // c4_decode 1.0160x [0.9776, 1.0560] unresolved; Track1-Small-GGUF-Sweep track1-sgguf-swp3
-    // on spark-b @ 24cc4c27: 1/9 blocks early_stop_block1 on c4_decode 0.9066x < 0.9600x,
-    // prefill_8k 1.0382x, decode_8k 1.6642x, greedy_ok=true, cache_n_violations=0).
+    // c4_decode 1.0160x [0.9776, 1.0560] unresolved; Track1-Small-Near-Qualify
+    // track1-small-near-qual1 on spark @ d947a6cf: 5/5 blocks, 6/8 faster, 0 slower,
+    // c4_decode 0.9749x [0.9072, 1.0476] unresolved, c4_wall_tok_s 1.0364x [0.9782, 1.0981]
+    // unresolved, greedy_ok=true, cache_n_violations=0).
     Approval{.name = "gemma-3-4b-it-qat-q4_0",
              .label = "Gemma3",
              .architecture = "gemma3",
@@ -2718,6 +2719,9 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kUnresolved},
+    // Gemma 4 12B Q4_K_M (Track1-Small-Near-Qualify track1-small-near-qual1 on spark @ d947a6cf:
+    // 1/4 blocks early_stop_block1 on c4_decode 0.9291x < 0.9600x and greedy_ok=false on
+    // b1_llmp_{1,4} c2/c4; prefill_8k 1.1218x, decode_8k 2.9496x, cache_n_violations=0).
     Approval{.name = "gemma-4-12b-it-q4_k_m",
              .label = "Gemma4 12B",
              .architecture = "gemma4",
@@ -2860,11 +2864,11 @@ constexpr std::array kApprovals{
              .max_context = 10240,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
-    // Command-R 7B (F9a + Track1-Small-GGUF-Sweep, track1-sgguf-swp3 on spark-b @ 24cc4c27,
-    // docs/experiments/m35-perf-audit/track1-small-gguf-sweep.md): the GGUF's 8,192 context is
-    // the ceiling. 9 paired ABBA blocks vs llama.cpp v1.0.0: 7/8 faster, 0 slower, 1 unresolved
-    // (decode_7936 1.0029x [0.9947, 1.0113], prefill_7936 1.3471x, C1/C2/C4 dec
-    // 1.0248x/1.0357x/1.0464x, wall 1.0368x/1.0526x/1.0706x, greedy_ok=true,
+    // Command-R 7B (F9a + Track1-Small-Near-Qualify, track1-small-near-qual1 on spark @ d947a6cf,
+    // docs/experiments/m35-perf-audit/track1-small-near-qualify.md): the GGUF's 8,192 context is
+    // the ceiling. D-142 qualified (8/8 faster, 0 slower, 0 unresolved) vs llama.cpp v1.0.0 in 9
+    // paired ABBA blocks (prefill_7936 1.3509x, decode_7936 1.0372x [1.0308, 1.0437], C1/C2/C4
+    // dec 1.0428x/1.0399x/1.0534x, wall 1.0536x/1.0532x/1.0733x, greedy_ok=true,
     // cache_n_violations=0).
     Approval{.name = "command-r7b-12-2024-q8_0",
              .label = "Command-R 7B Q8_0",
@@ -2877,7 +2881,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Llama 3.3 70B AWQ, GPTQ and compressed-tensors (F11): quality against
     // vLLM and an FP32 truth of the same weights passed (F11, F11-2a: short and
     // 10,240-id depth). AWQ is D-142 performance-qualified vs vLLM v0.33.0
