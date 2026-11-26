@@ -2226,11 +2226,11 @@ constexpr std::array kApprovals{
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
-    // Gemma 3 4B QAT Q4_0 (Track2-Small-GGUF-C1 track2-q8c1-qual: 5 blocks 7/8 faster,
-    // c4_decode 1.0160x [0.9776, 1.0560] unresolved; Track1-Small-Near-Qualify
-    // track1-small-near-qual1 on spark @ d947a6cf: 5/5 blocks, 6/8 faster, 0 slower,
-    // c4_decode 0.9749x [0.9072, 1.0476] unresolved, c4_wall_tok_s 1.0364x [0.9782, 1.0981]
-    // unresolved, greedy_ok=true, cache_n_violations=0).
+    // Gemma 3 4B QAT Q4_0 (Track1-Post02aa821e t1-02aa821e-sparkb on spark-b @ 02aa821e,
+    // docs/experiments/m35-perf-audit/track1-post02aa821e-rerun.md: 5/5 dual blocks vs llama.cpp
+    // v1.0.0, greedy_ok=true, cache_n_violations=0, --equiv-bound 0.01: QUALIFIED, 8/8 faster —
+    // prefill_8k 1.0423x [1.0325, 1.0521], decode_8k 7.1048x (un-cached ~1.42x), c1/c2/c4_decode
+    // 1.8882x/1.3691x/1.0562x, c1/c2/c4_wall 1.8091x/1.3366x/1.1009x).
     Approval{.name = "gemma-3-4b-it-qat-q4_0",
              .label = "Gemma3",
              .architecture = "gemma3",
@@ -2243,7 +2243,7 @@ constexpr std::array kApprovals{
              .max_context = 131072,
              .max_slots = 4,
              .wide_context = 4096,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 2 27B-it BF16 safetensors (F9d + F9d-BF16-PREFILL + Track1-Rerun-Batch9,
     // docs/experiments/m35-perf-audit/track1-batch9-rerun.md): 4-slot contamination 0.0, D-142
     // qualified (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true) vs vLLM v0.33.0 in 3 paired
@@ -2425,6 +2425,10 @@ constexpr std::array kApprovals{
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
              .performance = PerformanceStatus::kQualified},
+    // Gemma 4 31B EXL3 2.00bpw (Track1-Post02aa821e t1-02aa821e-sparkb-exl3 on spark-b @ 02aa821e,
+    // docs/experiments/m35-perf-audit/track1-post02aa821e-rerun.md: n=4 ABBA vs ExLlamaV3 v1.6.6,
+    // greedy_ok=true, --equiv-bound 0.01: 8/9 faster 1.0217-2.4661x, 8k_c1_decode 0.9885x
+    // [0.9715, 1.0059] 1-sided LB 0.9759x unresolved).
     Approval{.name = "gemma-4-31b-it-exl3-2.00bpw",
              .label = "Gemma31 EXL3 2.00",
              .architecture = "gemma4",
@@ -2436,7 +2440,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md;
     // D-142 qualify: docs/experiments/m35-perf-audit/track2-d256-f32q-unify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
@@ -2744,9 +2748,10 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kQualified},
-    // Gemma 4 12B Q4_K_M (Track1-Small-Near-Qualify track1-small-near-qual1 on spark @ d947a6cf:
-    // 1/4 blocks early_stop_block1 on c4_decode 0.9291x < 0.9600x and greedy_ok=false on
-    // b1_llmp_{1,4} c2/c4; prefill_8k 1.1218x, decode_8k 2.9496x, cache_n_violations=0).
+    // Gemma 4 12B Q4_K_M (Track1-Post02aa821e t1-02aa821e-spark on spark @ 02aa821e,
+    // docs/experiments/m35-perf-audit/track1-post02aa821e-rerun.md: 4/4 speed blocks prefill_8k
+    // 1.1190x, decode_8k 2.9559x faster; 1/4 batch blocks early_stop_block1 on c4_decode 0.9263x
+    // < 0.9600x, c1/c2_decode 1.5727x/1.5138x, c4_wall 1.0177x, cache_n_violations=0).
     Approval{.name = "gemma-4-12b-it-q4_k_m",
              .label = "Gemma4 12B",
              .architecture = "gemma4",
