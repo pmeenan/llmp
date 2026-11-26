@@ -1468,6 +1468,20 @@ TEST(MappingTest, Qwen35PromptsJoinUnder2048) {
   }
 }
 
+TEST(MappingTest, Mistral4PromptsJoinUnder4096) {
+  const std::vector<SourceValue> none;
+  for (const std::string_view container : {"gguf", "safetensors", "exl3"}) {
+    SCOPED_TRACE(container);
+    auto rule = DefaultRule(mappings::Mistral4Mapping(), none, {.context = 12288, .slots = 4},
+                            {.architecture = "mistral4", .container = container});
+    ASSERT_TRUE(rule.has_value() && *rule != nullptr);
+    EXPECT_FALSE((*rule)->prompts_alone);
+    EXPECT_EQ((*rule)->joined_prompt_rows, 4096U);
+    EXPECT_FALSE((*rule)->owners_alone);
+    EXPECT_EQ((*rule)->text, "max_decode_rows 16\nvector_rows 16\n");
+  }
+}
+
 TEST(MappingTest, Gemma4MappingRefusesWhatItDoesNotCover) {
   const Mapping& m = mappings::Gemma4Mapping();
   const auto values26 = *fam::Gemma4Values(G4(26));

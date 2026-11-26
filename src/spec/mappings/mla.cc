@@ -829,6 +829,13 @@ constexpr std::array kMistral4Dialects = {
     Mistral4Dialect("mistral3", "exl3"),
 };
 
+// Joined prompt chunks up to 4,096 rows (Track 2D): amortizes 128-expert MoE
+// and MLA weight reads across concurrent prefills while preserving per-owner
+// MLA KV state and 4-slot greedy_ok across EXL3/GGUF/safetensors containers.
+constexpr std::array kMistral4Policies = {
+    PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 4096},
+};
+
 constexpr Mapping kMistral4Mapping = {
     .architecture = "mistral4",
     .source_architectures = kMistral4SourceArchitectures,
@@ -839,7 +846,7 @@ constexpr Mapping kMistral4Mapping = {
     .slots = kMistral4Slots,
     .tensors = kMistral4Tensors,
     .params = kMistral4Params,
-    .policies = kDensePolicies,
+    .policies = kMistral4Policies,
     .containers = kMistral4Containers,
     .extended_components = true,
     .dialects = kMistral4Dialects,
