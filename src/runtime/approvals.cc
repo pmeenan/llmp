@@ -2296,6 +2296,11 @@ constexpr std::array kApprovals{
              .max_slots = kGemma4Owners,
              .gates = kGemma4Experts,
              .performance = PerformanceStatus::kUnresolved},
+    // Gemma 4 31B-it UD-Q4_K_XL (D-142 ABBA n=4 vs llama.cpp v1.0.0, track1-gguf-sweep-1
+    // on spark, docs/experiments/m35-perf-audit/track1-remaining-gguf-sweep.md):
+    // 8/8 cells faster (prefill_8k 1.2026x, decode_8k 5.5812x, C1/C2/C4 2.2939x/2.2019x/1.8772x,
+    // wall 2.1432x/1.9347x/1.7231x), 0 slower, cache_n_violations=0, but NOT_QUALIFIED on
+    // greedy_ok=false (C2/C4 solo-vs-batch greedy drift on both llmp and llama.cpp).
     Approval{.name = "gemma-4-31b-it-ud-q4_k_xl",
              .label = "Gemma31",
              .architecture = "gemma4",
@@ -2307,7 +2312,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4Context,
              .max_slots = kGemma4Owners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 4 26B-A4B EXL3 (D2f-2e): quality against transformers BF16 in Gemma 4's own
     // turn inside the truth-spread bounds at both rates, speed against ExLlamaV3 v1.6.6
     // inside D-085 (decode 0.96-1.04x, prefill 1.18x at 2,048 tokens); envelope C4 at
@@ -3045,6 +3050,10 @@ constexpr std::array kApprovals{
     // speed cell). Failed cells accepted by the orchestrator, 2026-11-04: C12
     // decode -11.5% (median of five; run-to-run spread ~8%, earlier rounds
     // -4.2% and -5.7%) and the C12 greedy rule (README section 6).
+    // D-142 n=4 swap ABBA vs llama.cpp v1.0.0 (track1-gptoss-abba-2 on spark,
+    // --ignore-eos, --ref-context 36864, docs/experiments/m35-perf-audit/track1-remaining-gguf-sweep.md):
+    // QUALIFIED (8/8 faster, greedy_ok=true, cache_n_violations=0; prefill_8k 1.9316x,
+    // decode_8k 1.0562x, C1/C2/C4 1.0543x/1.1168x/1.1088x, wall 1.0969x/1.1508x/1.1537x).
     Approval{.name = "gpt-oss-120b-mxfp4",
              .label = "gpt-oss 120B GGUF",
              .architecture = "gpt-oss",
@@ -3055,7 +3064,7 @@ constexpr std::array kApprovals{
              .spec = "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78",
              .max_context = 131072,
              .max_slots = 12,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // gpt-oss-120b EXL3 4.02 bpw (GO-EXL3 + GO-EXL3-SPEED,
     // docs/experiments/m35-go-exl3/README.md and m35-go-exl3-speed/README.md):
     // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
@@ -3249,6 +3258,10 @@ constexpr std::array kApprovals{
     // against llama.cpp v0.6.0 passes every cell (8K/32K prefill 1.476x/1.491x MXFP4_MOE and
     // 1.662x/1.587x Q4_K_M, 8K/32K decode 1.02x/0.98x and 1.04x/1.01x, MXFP4_MOE C1/C2/C4
     // 1.09x/1.03x/0.98x; docs/experiments/m35-glm32k/README.md); envelope C4 at 32,768 context.
+    // D-142 n=4 ABBA vs llama.cpp v1.0.0 (track1-gguf-sweep-1 on spark,
+    // docs/experiments/m35-perf-audit/track1-remaining-gguf-sweep.md):
+    // QUALIFIED (8/8 faster, greedy_ok=true, cache_n_violations=0; prefill_8k 1.5224x,
+    // decode_8k 1.0397x, C1/C2/C4 1.0690x/1.0504x/1.0072x, wall 1.0791x/1.0626x/1.0345x).
     Approval{.name = "glm-4.7-flash-mxfp4_moe",
              .label = "GLM-4.7-Flash GGUF",
              .architecture = "deepseek2",
@@ -3260,7 +3273,7 @@ constexpr std::array kApprovals{
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = kGlm47FlashQuantContext,
              .max_slots = kGlm47FlashQuantOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "glm-4.7-flash-q4_k_m",
              .label = "GLM-4.7-Flash GGUF",
              .architecture = "deepseek2",
