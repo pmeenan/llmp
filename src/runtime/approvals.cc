@@ -2376,13 +2376,13 @@ constexpr std::array kApprovals{
     // fresh-row n512 PPL miss is diagnosed as one document's FA2 prefill one-off, not a native
     // defect); D-142 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark, exl3-opt2-abba3, n=3,
     // greedy_ok=true, docs/experiments/m35-perf-audit/track2-exl3-decode-speed.md):
-    // 4.00bpw (spark-b, track1-exl3-postcaac-6, caac385e, n=5, greedy_ok=true,
-    // docs/experiments/m35-perf-audit/track1-exl3-postcaac385e.md): 7/9 faster
-    // (8K pf 2.6834x, C1/C2 1.0292x/1.0346x, walls 1.095-1.766x), 0 slower,
-    // 8K dec 1.0030x [0.9997, 1.0063] & C4 1.0175x [0.9935, 1.0420] unresolved;
-    // 3.00bpw 8/9 faster (8K pf 2.7854x, 8K dec 1.1642x, C1/C2 1.2117x/1.1455x, walls
-    // 1.189-1.983x), 0 slower, C4 1.0031x [0.9793, 1.0276] unresolved (4-slot contamination 0.0
-    // max_abs_nll_diff, exl3-opt2-contam);
+    // D-142 near-qualify sweep on main 6dc2dc93 (spark-b, track1-near-qualify-3,
+    // docs/experiments/m35-perf-audit/track1-near-qualify-sweep.md, greedy_ok=true):
+    // 4.00bpw (n=7): QUALIFIED (9/9 faster, 0 slower; 8K pf 2.4720x [2.3767, 2.5711],
+    //   8K dec 1.0073x [1.0014, 1.0133], C1/C2/C4 1.0290x/1.0361x/1.0133x, walls 1.0854-1.6934x);
+    // 3.00bpw (n=6 completed blocks before 7200s wall timeout): QUALIFIED (9/9 faster, 0 slower;
+    //   8K pf 2.5045x [2.3556, 2.6629], 8K dec 1.1624x [1.1591, 1.1657],
+    //   C1/C2/C4 1.1990x/1.1502x/1.0096x [1.0009, 1.0183], walls 1.0929-1.8635x);
     // 2.00bpw 8/9 faster (8K pf 2.7784x, C1/C2/C4 1.0327x/1.0743x/1.0871x, walls 1.113-1.988x),
     // 8K dec 0.9839x [0.9732, 0.9948] slower; envelope C4 at 8,192 context as measured.
     Approval{.name = "gemma-4-31b-it-exl3-4.00bpw",
@@ -2396,7 +2396,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "gemma-4-31b-it-exl3-3.00bpw",
              .label = "Gemma31 EXL3 3.00",
              .architecture = "gemma4",
@@ -2408,7 +2408,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "gemma-4-31b-it-exl3-2.00bpw",
              .label = "Gemma31 EXL3 2.00",
              .architecture = "gemma4",
@@ -3280,11 +3280,11 @@ constexpr std::array kApprovals{
     // and 4-slot contamination clean; speed against llama-server v0.9.0 passes
     // every cell (8K prefill 1.809x, 8K decode 1.070x, C1/C2/C4
     // 1.033x/1.045x/1.072x); envelope C4 at 8,192 context as measured.
-    // D-142 n=3 ABBA vs llama.cpp v1.0.0 (track1-qkg-kimi on spark-b,
-    // docs/experiments/m35-perf-audit/track1-kimi-glm-q8-qualify.md): NOT_QUALIFIED
-    // (7/8 faster, 0 slower, 1 unresolved, greedy_ok=true, cache_n_violations=0;
-    // prefill_8k 2.0853x, decode_8k 1.0517x [0.9999, 1.1062] unresolved at n=3,
-    // C1/C2/C4 dec 1.0615x/1.0961x/1.0715x, wall 1.1417x/1.1967x/1.1944x).
+    // D-142 n=5 ABBA vs llama.cpp v1.0.0 on main 6dc2dc93 (spark-b, track1-near-qualify-2,
+    // docs/experiments/m35-perf-audit/track1-near-qualify-sweep.md): QUALIFIED
+    // (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0;
+    // prefill_8k 2.0885x [2.0750, 2.1021], decode_8k 1.0741x [1.0636, 1.0847],
+    // C1/C2/C4 dec 1.0642x/1.1039x/1.0713x, wall 1.1445x/1.2048x/1.1948x).
     Approval{.name = "kimi-linear-48b-a3b-instruct-q8_0",
              .label = "Kimi-Linear 48B-A3B GGUF",
              .architecture = "kimi-linear",
@@ -3297,7 +3297,7 @@ constexpr std::array kApprovals{
              .spec = "402355efc0249fd3aa27f254004a25ace3c0bd59465bdcbea11cbf3d26a85d34",
              .max_context = kKimiLinearQ8Context,
              .max_slots = kKimiLinearQ8Owners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Mistral Small 4 119B (slice F8, docs/experiments/m35-f8-mistral-small-4): every
     // quant's Q-gate passed against llama.cpp (GGUF) or ExLlamaV3 v1.6.6 (EXL3) at short,
     // depth and long, and C4 contamination is clean (README section 3); 4 owners as
