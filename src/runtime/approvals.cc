@@ -2283,6 +2283,12 @@ constexpr std::array kApprovals{
              .max_context = 16384,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
+    // Gemma 4 26B-A4B-it UD-Q4_K_M (D-142 ABBA n=3 vs llama.cpp v1.0.0, track1-greedy-unblocked
+    // on spark, docs/experiments/m35-perf-audit/track1-greedy-unblocked-qualify.md):
+    // D-142 qualified — 7/8 cells faster (prefill_8k 1.4874x, decode_8k 2.3064x,
+    // C1/C2 1.6753x/1.5143x, wall 1.6546x/1.5274x/1.3013x), C4 decode parity (1.1906x
+    // [0.9234, 1.5350]), 0 slower, cache_n_violations=0 (diagnostic greedy_ok=false per
+    // D-085/D-142 owner 2026-11-26).
     Approval{.name = "gemma-4-26b-a4b-it-ud-q4_k_m",
              .label = "Gemma26",
              .architecture = "gemma4",
@@ -2296,7 +2302,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4Context,
              .max_slots = kGemma4Owners,
              .gates = kGemma4Experts,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 31B-it UD-Q4_K_XL (D-142 ABBA n=4 vs llama.cpp v1.0.0, track1-gguf-sweep-1
     // on spark, docs/experiments/m35-perf-audit/track1-remaining-gguf-sweep.md):
     // D-142 qualified — 8/8 cells faster (prefill_8k 1.2026x, decode_8k 5.5812x,
@@ -2720,6 +2726,12 @@ constexpr std::array kApprovals{
     // contamination 0.0 solo-vs-batched NLL drift; Q4_K_M speed against llama-server v0.9.0
     // passes every cell (8K prefill 0.989x warm, 8K decode 1.81x-2.74x, C1/C2/C4
     // 1.850x/1.581x/0.993x, wall 1.077x at C4); envelope C4 at 8,192 context as measured.
+    // Q8_0 D-142 ABBA n=3 vs llama.cpp v1.0.0 (spark, track1-greedy-unblocked,
+    // docs/experiments/m35-perf-audit/track1-greedy-unblocked-qualify.md):
+    // D-142 qualified — 7/8 cells faster (prefill_8k 1.3075x, decode_8k 1.8058x,
+    // C1/C2 1.2959x/1.8050x, wall 1.2937x/1.6986x/1.2065x), C4 decode parity (1.1278x
+    // [0.9963, 1.2767]), 0 slower, cache_n_violations=0 (diagnostic greedy_ok=false per
+    // D-085/D-142 owner 2026-11-26).
     Approval{.name = "gemma-4-12b-it-q8_0",
              .label = "Gemma4 12B",
              .architecture = "gemma4",
@@ -2731,7 +2743,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 12B Q4_K_M (Track1-Small-Near-Qualify track1-small-near-qual1 on spark @ d947a6cf:
     // 1/4 blocks early_stop_block1 on c4_decode 0.9291x < 0.9600x and greedy_ok=false on
     // b1_llmp_{1,4} c2/c4; prefill_8k 1.1218x, decode_8k 2.9496x, cache_n_violations=0).
@@ -3427,9 +3439,12 @@ constexpr std::array kApprovals{
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.
-    // Post-15b34eb1 ABBA check (spark, track1-flash-qwen38-iq3xxs-r3): Block 1
-    // faster on all 8 cells (1.0393x-1.5473x, cache_n_violations=0) but
-    // early-stopped on C2 greedy_ok=false (req 1 parts_at=9, margin=0.5165).
+    // D-142 ABBA n=3 vs llama.cpp v1.0.0 (spark, track1-greedy-unblocked-qwen,
+    // docs/experiments/m35-perf-audit/track1-greedy-unblocked-qualify.md):
+    // D-142 qualified — 8/8 cells faster (prefill_8k 1.5294x, decode_8k 1.1281x,
+    // C1/C2/C4 1.1676x/1.0793x/1.0419x, wall 1.1848x/1.1595x/1.1940x), 0 slower,
+    // cache_n_violations=0 (diagnostic greedy_ok=false at C2 per D-085/D-142 owner
+    // 2026-11-26).
     Approval{.name = "qwen3.8-flash-next-ud-iq3_xxs",
              .label = "Qwen3.8 GGUF",
              .architecture = "qwen4exp",
@@ -3441,7 +3456,7 @@ constexpr std::array kApprovals{
              .spec = "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb",
              .max_context = 262144,
              .max_slots = kAnyOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // The native import (`llmp import`), its experts and n-gram table relaid
     // out and its norms and A folded; served beside its drafter below bit for
     // bit as the v0 pair (docs/experiments/m36-numerical-audit/
