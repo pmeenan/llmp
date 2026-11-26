@@ -2322,9 +2322,10 @@ constexpr std::array kApprovals{
     // 2.54bpw 7/9 faster (8K pf 2.0829x, 8K dec 1.0378x, C1 1.1604x, walls 1.645-2.088x),
     // C2 0.9924x [0.9677, 1.0178] unresolved, C4 0.9696x [0.9604, 0.9789] slower, greedy_ok=false
     // (C2/C4);
-    // 4.10bpw 7/9 faster (8K pf 1.9678x, 8K dec 1.0394x, C1 1.1466x, walls 1.539-1.994x),
-    // 0 slower, C2 1.0058x [0.9935, 1.0183] & C4 0.9896x [0.9745, 1.0050] unresolved,
-    // greedy_ok=false (C2/C4).
+    // 4.10bpw n=5 on 94e7f12d/6dc2dc93 (spark, track1-g4-exl3-sweep3,
+    // docs/experiments/m35-perf-audit/track1-gemma4-exl3-muse-sweep.md): 8/9 faster
+    // (8K pf 2.1773x, 8K dec 1.0303x, C1 1.1348x, C2 1.0162x, walls 1.5765-2.1692x),
+    // 1 slower (1k_c4_decode 0.9850x [0.9762, 0.9938]), greedy_ok=false (C2/C4).
     Approval{.name = "gemma-4-26b-a4b-it-exl3-2.54bpw",
              .label = "Gemma26 EXL3 2.54",
              .architecture = "gemma4",
@@ -2352,7 +2353,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma426bTrellisContext,
              .max_slots = kGemma426bTrellisOwners,
              .gates = kGemma4Experts,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 26B-A4B NVFP4 (G4-NV-26B / G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md;
     // D-142 qualify: docs/experiments/m35-perf-audit/track2-d256-f32q-unify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
@@ -2388,8 +2389,10 @@ constexpr std::array kApprovals{
     // 3.00bpw (n=6 completed blocks before 7200s wall timeout): QUALIFIED (9/9 faster, 0 slower;
     //   8K pf 2.5045x [2.3556, 2.6629], 8K dec 1.1624x [1.1591, 1.1657],
     //   C1/C2/C4 1.1990x/1.1502x/1.0096x [1.0009, 1.0183], walls 1.0929-1.8635x);
-    // 2.00bpw 8/9 faster (8K pf 2.7784x, C1/C2/C4 1.0327x/1.0743x/1.0871x, walls 1.113-1.988x),
-    // 8K dec 0.9839x [0.9732, 0.9948] slower; envelope C4 at 8,192 context as measured.
+    // 2.00bpw n=5 on 94e7f12d/6dc2dc93 (spark, track1-g4-exl3-sweep3,
+    // docs/experiments/m35-perf-audit/track1-gemma4-exl3-muse-sweep.md, greedy_ok=true):
+    // 8/9 faster (8K pf 2.7194x, C1/C2/C4 1.0352x/1.0803x/1.0938x, walls 1.1782-1.9565x),
+    // 8k_c1_decode 0.9871x [0.9817, 0.9925] slower; envelope C4 at 8,192 context as measured.
     Approval{.name = "gemma-4-31b-it-exl3-4.00bpw",
              .label = "Gemma31 EXL3 4.00",
              .architecture = "gemma4",
@@ -3219,6 +3222,11 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kQualified},
     // Muse Glimmer 30B Q4_K_M (F3, docs/experiments/m35-muse-glimmer-30b/README.md):
     // the trained context and twelve owners.
+    // D-142 n=5 ABBA vs llama.cpp v1.0.0 on 94e7f12d/6dc2dc93 (spark, track1-g4-muse-sweep,
+    // docs/experiments/m35-perf-audit/track1-gemma4-exl3-muse-sweep.md): 5/8 faster
+    // (prefill_8k 1.0948x, decode_8k 1.0387x, c1_decode 1.0441x, c1/c4_wall 1.0548x/1.0222x),
+    // c2_decode 0.9772x [0.9735, 0.9810] slower, c4_decode 0.9899x [0.9788, 1.0012] &
+    // c2_wall 1.0034x unresolved, greedy_ok=true, cache_n_violations=0.
     Approval{.name = "muse-glimmer-30b-q4_k_m",
              .label = "Muse Glimmer 30B GGUF",
              .architecture = "muse-glimmer",
