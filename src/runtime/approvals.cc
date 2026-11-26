@@ -3400,6 +3400,9 @@ constexpr std::array kApprovals{
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.
+    // Post-15b34eb1 ABBA check (spark, track1-flash-qwen38-iq3xxs-r3): Block 1
+    // faster on all 8 cells (1.0393x-1.5473x, cache_n_violations=0) but
+    // early-stopped on C2 greedy_ok=false (req 1 parts_at=9, margin=0.5165).
     Approval{.name = "qwen3.8-flash-next-ud-iq3_xxs",
              .label = "Qwen3.8 GGUF",
              .architecture = "qwen4exp",
