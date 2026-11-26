@@ -182,7 +182,9 @@ review → commit loop, the heavy path, the ground rules in brief.
    source; never present an estimate as a measurement; otherwise ship it and
    see. Performance qualification requires `>= 1.000×` on prefill and decode
    separately against the fastest applicable reference in repeated interleaved
-   (ABBA) runs with recorded uncertainty (D-142; no offsetting, serving
+   (ABBA) runs with recorded uncertainty (D-142; standard predeclared 1% parity
+   bound `--equiv-bound 0.01` for `n >= 3` with `ci_high >= 1.000` and 95%
+   one-sided lower bound `>= 0.990×`, owner 2026-11-26; no offsetting, serving
    approval tracked separately from performance qualification; `tools/parity_gate.py`).
    Iterate with targeted kernel/operator measurements on the pipeline part
    being worked on before running full end-to-end comparisons (D-142).

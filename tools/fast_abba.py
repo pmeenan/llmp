@@ -1699,8 +1699,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ignore-eos", action="store_true", help="Pass ignore_eos=true to engines.")
 
     # D-142 parity gate options
-    parser.add_argument("--equiv-bound", type=float, default=None,
-                        help="Predeclared equivalence bound in (0, 1) for parity_gate.py.")
+    parser.add_argument("--equiv-bound", type=float, default=0.01,
+                        help="Predeclared equivalence bound in (0, 1) for parity_gate.py "
+                             "(default: 0.01 per D-142 2026-11-26 amendment; <= 0 disables).")
     parser.add_argument("--confidence", type=float, default=0.95,
                         help="Confidence level for Student-t intervals (default: 0.95).")
     parser.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
@@ -1814,7 +1815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         near_tie_margin=args.near_tie_margin,
         no_solo=args.no_solo,
         ignore_eos=args.ignore_eos,
-        equiv_bound=args.equiv_bound,
+        equiv_bound=args.equiv_bound if (args.equiv_bound is not None and args.equiv_bound > 0.0) else None,
         confidence=args.confidence,
     )
 

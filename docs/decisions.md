@@ -69,6 +69,14 @@ equivalent quality and precision.
    - Declaring `parity` within measurement resolution requires a predeclared,
      justified equivalence bound (one-sided non-inferiority within that bound).
      Overlapping min–max ranges alone never establish equivalence or parity.
+   - **Standard 1% parity bound (owner direction, 2026-11-26):** Predeclare
+     `--equiv-bound 0.01` as the standard D-142 parity bound in
+     `tools/parity_gate.py` and `tools/fast_abba.py` (with `n >= 3` paired
+     blocks): a cell passes as `parity` when it is not reproducibly slower
+     (`ci_high >= 1.000`) and its 95% one-sided lower bound is `>= 0.990×`
+     (within 1% of the reference). Any reproducible loss (`ci_high < 1.000`)
+     still fails as `slower`, and noisy runs whose one-sided lower bound dips
+     below `0.990×` remain `unresolved`.
 4. **Separate serving approval from performance qualification.** Track
    **approved for serving** (`approvals.cc` serving admission, quality-gated
    working models) separately from **performance-qualified** (`PerformanceStatus`:
