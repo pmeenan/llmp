@@ -3127,6 +3127,8 @@ constexpr std::array kApprovals{
     // 4-slot contamination clean (greedy_ok: true C1/C2/C4), and every D-085 speed cell passes
     // (8K prefill 1.011x, 8K decode 1.038x, 1K C1/C2/C4 decode 1.052x/0.969x/0.934x, wall
     // 1.038x/0.952x/0.949x, peak 75.26 GiB vs 108.60 GiB); envelope C4 at 8,192 context.
+    // D-142 ABBA (cf7e8d91, track1-nemotron-super-abba, spark-b): NOT_QUALIFIED (early_stop_block1)
+    // due to c4_decode 0.9311x (< 0.96); prefill_8k 1.0418x, decode_8k 1.0652x, c1 1.0581x, c2 1.0320x; greedy_ok=true.
     Approval{.name = "nemotron-3-super-120b-a12b-nvfp4",
              .label = "Nemotron 3 Super 120B NVFP4",
              .architecture = "nemotron_h",
@@ -3148,6 +3150,8 @@ constexpr std::array kApprovals{
     // (greedy_ok: true C1/C2/C4), and 8/8 D-085 speed cells pass (8K prefill 0.929x,
     // 8K decode 1.132x, 1K C1/C2/C4 decode 1.137x/1.082x/0.945x, wall 1.073x/1.006x/0.911x,
     // peak 24.73 GiB vs 107.05 GiB); envelope C4 at 8,192 context.
+    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED (early_stop_block1)
+    // due to prefill_8k 0.9436x (< 0.96); decode_8k 1.2099x, c1/c2/c4 decode 1.2040x/1.1092x/1.0243x; greedy_ok=true.
     Approval{.name = "nemotron-3.5-bolt-74b-a9b-24gb",
              .label = "Nemotron 3.5 Bolt 74B-A9B",
              .architecture = "nemotron_h",
@@ -3173,6 +3177,8 @@ constexpr std::array kApprovals{
     // clean (greedy_ok: true C1/C2/C4), and 5/5 D-085 speed cells pass (8K prefill 0.913x,
     // 8K decode 1.013x, 1K C1/C2/C4 decode 1.051x/0.961x/0.928x, peak 20.51 GiB vs 107.09 GiB);
     // envelope C4 at 8,192 context.
+    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED (early_stop_block1)
+    // due to prefill_8k 0.9264x and c4_decode 0.9305x (< 0.96); decode_8k 1.0479x, c1 1.0365x, c2 0.9920x; greedy_ok=true.
     Approval{.name = "nemotron-3.5-lightning-30b-a3b-nvfp4",
              .label = "Nemotron 3.5 Lightning 30B-A3B NVFP4",
              .architecture = "nemotron_h",
