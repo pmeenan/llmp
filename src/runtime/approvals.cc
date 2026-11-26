@@ -3343,12 +3343,13 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
     // Mistral Small 4 119B EXL3 2.03 / 3.03 / 4.03 bpw (APPR-MISTRAL4-EXL3; F8 Q-gates in
-    // docs/experiments/m35-f8-mistral-small-4/README.md, KVB split in m35-kvb/README.md, and
-    // F8-EXL3-SPEED in docs/experiments/m35-f8-exl3-speed/README.md): quality against ExLlamaV3
-    // v1.6.6 passes all short, depth and long comparisons and C4 contamination; speed against
-    // ExLlamaV3 v1.6.6 passes every D-085 cell across all three bit rates (0.979x-1.069x
-    // decode/prefill, 0.960x-1.024x 1K wall, greedy_ok: true at C1/C2/C4) and 8/8 Q-gate
-    // re-verification on 2.03 bpw with chunk = 0.
+    // docs/experiments/m35-f8-mistral-small-4/README.md, KVB split in m35-kvb/README.md,
+    // F8-EXL3-SPEED in docs/experiments/m35-f8-exl3-speed/README.md, and post-caac385e D-142
+    // n=4 ABBA in docs/experiments/m35-perf-audit/track1-mistral4-exl3-postcaac385e.md):
+    // quality against ExLlamaV3 v1.6.6 passes all short, depth and long comparisons and C4
+    // contamination; post-caac385e D-142 ABBA (n=4, greedy_ok=true) improves decode to
+    // 1.0394x-1.1284x on 8K/C1/C2, but remains kSlower due to 1k_c4_wall (0.9619x-0.9808x)
+    // and unresolved 8k_c1_prefill / 1k_c4_decode cells.
     Approval{.name = "mistral-small-4-119b-exl3-2.03bpw",
              .label = "Mistral Small 4 EXL3 2.03",
              .architecture = "mistral3",
