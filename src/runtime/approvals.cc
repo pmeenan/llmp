@@ -2350,6 +2350,10 @@ constexpr std::array kApprovals{
              .max_slots = kGemma426bTrellisOwners,
              .gates = kGemma4Experts,
              .performance = PerformanceStatus::kQualified},
+    // D-142 n=4 ABBA vs ExLlamaV3 v1.6.6 (spark, t1-g426-b5e452b3 @ b5e452b3,
+    // docs/experiments/m35-perf-audit/track2lmo-muse-g426-410-qualify.md): QUALIFIED
+    // (9/9 faster: 8k_c1_prefill 2.1013x, 8k_c1_decode 1.1070x, 1k_c1/c2/c4_decode
+    // 1.1971x/1.0361x/1.0227x, walls 1.6827x..2.1837x).
     Approval{.name = "gemma-4-26b-a4b-it-exl3-4.10bpw",
              .label = "Gemma26 EXL3 4.10",
              .architecture = "gemma4",
@@ -2363,7 +2367,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma426bTrellisContext,
              .max_slots = kGemma426bTrellisOwners,
              .gates = kGemma4Experts,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 26B-A4B NVFP4 (G4-NV-26B / G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md;
     // D-142 qualify: docs/experiments/m35-perf-audit/track2-d256-f32q-unify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
@@ -3292,10 +3296,11 @@ constexpr std::array kApprovals{
     // Muse Glimmer 30B Q4_K_M (F3, docs/experiments/m35-muse-glimmer-30b/README.md):
     // the trained context and twelve owners.
     // D-142 n=5 ABBA vs llama.cpp v1.0.0 on 94e7f12d/6dc2dc93 (spark, track1-g4-muse-sweep,
-    // docs/experiments/m35-perf-audit/track1-gemma4-exl3-muse-sweep.md): 5/8 faster
-    // (prefill_8k 1.0948x, decode_8k 1.0387x, c1_decode 1.0441x, c1/c4_wall 1.0548x/1.0222x),
-    // c2_decode 0.9772x [0.9735, 0.9810] slower, c4_decode 0.9899x [0.9788, 1.0012] &
-    // c2_wall 1.0034x unresolved, greedy_ok=true, cache_n_violations=0.
+    // D-142 n=4 dual ABBA vs llama.cpp v1.0.0 (spark, t1-muse-g426-b5e452b3 @ b5e452b3,
+    // docs/experiments/m35-perf-audit/track2lmo-muse-g426-410-qualify.md): QUALIFIED
+    // (7 faster, 1 parity, 0 slower, greedy_ok=true, cache_n_violations=0: prefill_8k 1.1009x,
+    // decode_8k 1.0172x, c1_decode 1.0296x, c2_decode 1.0038x [0.9897, 1.0180] LB 0.9934x
+    // parity, c4_decode 1.0457x, walls 1.0267x..1.0706x).
     Approval{.name = "muse-glimmer-30b-q4_k_m",
              .label = "Muse Glimmer 30B GGUF",
              .architecture = "muse-glimmer",
@@ -3306,7 +3311,7 @@ constexpr std::array kApprovals{
              .spec = "93ebbd1d7f0b329800dab020d6439cc799b09b7f7750924a6689602fce441b60",
              .max_context = 131072,
              .max_slots = 12,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // unsloth's GLM-4.7-Flash Q8_0 GGUF (slice F5, docs/experiments/m35-glm-4-7-flash):
     // the Q-gate's envelope (context 202,752 as the file states, 12 slots; D-102: no
     // count cap from a speed cell). Failed cell recorded, 2026-11-05: the C12
