@@ -1058,6 +1058,77 @@ Outputs DecomposeWriteSlots(D& d, const ParamBytes& params) {
   return One(out);
 }
 
+Outputs DecomposeDynamicConv(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(3, 3)) return {};
+  const auto p = Get<DynamicConvParams>(params);
+  if (!d.check(p.side <= 1 && p.taps > 0 && p.group > 0 && p.seg_rows > 0, GraphError::kParams,
+               "dynamic_conv requires side <= 1 and positive taps, group, seg_rows")) {
+    return {};
+  }
+  const TensorDesc vd = d.t(d.s(0));
+  const TensorDesc dd = d.t(d.s(1));
+  const TensorDesc bd = d.t(d.s(2));
+  const std::uint64_t width = vd.ne(0);
+  const std::uint64_t rows = vd.ne(1);
+  if (!d.check(vd.format.encoding == format::Encoding::kF32 &&
+                   dd.format.encoding == format::Encoding::kF32 &&
+                   bd.format.encoding == format::Encoding::kF32 && vd.ne(2) == 1 && vd.ne(3) == 1 &&
+                   dd.ne(2) == 1 && dd.ne(3) == 1 && bd.ne(3) == 1 && width > 0 &&
+                   width % p.group == 0 && rows > 0 && rows % p.seg_rows == 0 &&
+                   dd.ne(0) == 2 * std::uint64_t{p.taps} * (width / p.group) && dd.ne(1) == rows &&
+                   bd.ne(0) == width && bd.ne(1) == p.taps && bd.ne(2) == 2,
+               GraphError::kShape, "dynamic_conv operand shape mismatch")) {
+    return {};
+  }
+  const std::uint64_t groups = width / p.group;
+  const std::uint64_t segs = rows / p.seg_rows;
+  const TensorId v = d.Packed(d.s(0));
+  const TensorId coefs = d.Packed(d.s(1));
+  const TensorId base = d.Packed(d.s(2));
+  if (!b.ok()) return {};
+  const TensorDesc vp = d.t(v);
+  const TensorDesc dp = d.t(coefs);
+  const TensorDesc bp = d.t(base);
+  TensorId out{};
+  for (std::uint32_t t = 0; t < p.taps; ++t) {
+    const std::uint64_t at = (std::uint64_t{p.side} * p.taps) + t;
+    const auto coef_shape = S(groups, rows);
+    TensorId coef =
+        b.Cont(b.View(coefs, coef_shape, Nb{dp.nb[0], dp.nb[1], dp.nb[1] * rows, dp.nb[1] * rows},
+                      at * groups * 4));
+    coef = b.Repeat(b.Reshape(coef, S(1, groups, rows)), S(p.group, groups, rows));
+    coef = b.Reshape(coef, S(width, rows));
+    const auto row = S(width);
+    const TensorId kernel =
+        b.View(base, row, Nb{bp.nb[0], width * 4, width * 4, width * 4}, at * width * 4);
+    TensorId values = v;
+    if (t != 0) {
+      TensorId joined{};
+      for (std::uint64_t s = 0; s < segs; ++s) {
+        TensorId one{};
+        if (p.seg_rows <= t) {
+          one = b.Fill(S(width, p.seg_rows), 0.0F);
+        } else {
+          const auto kept = S(width, p.seg_rows - t);
+          one = b.Cont(b.View(
+              v, kept,
+              Nb{vp.nb[0], vp.nb[1], vp.nb[1] * (p.seg_rows - t), vp.nb[1] * (p.seg_rows - t)},
+              s * p.seg_rows * vp.nb[1]));
+          PadParams pad{};
+          pad.lo[1] = t;
+          one = b.Pad(one, pad);
+        }
+        joined = joined.valid() ? b.Concat(joined, one, 1) : one;
+      }
+      values = joined;
+    }
+    const TensorId term = b.Mul(b.Add(coef, kernel), values);
+    out = out.valid() ? b.Add(out, term) : term;
+  }
+  return One(out);
+}
+
 Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(3, kMaxSources)) {

@@ -1788,7 +1788,13 @@ Checked ValidateNormPrepare(const Ctx& c) {
 }
 Checked ValidateGdnStep(const Ctx& c) {
   LLMP_TRY(Bool(c, 0));
-  return Zero(c, 1, 3);
+  LLMP_TRY(Bool(c, 1));
+  LLMP_TRY(Zero(c, 2, 2));
+  const auto p = c.params<GdnStepParams>();
+  if (p.state_only && !p.write) {
+    return Fail(GraphError::kParams, c, "state_only requires write");
+  }
+  return {};
 }
 // The owner cohorts: an owner's history or state a source, within
 // kGdnOwnersMax, the convolution's parameters kGdnConv's.
@@ -1995,6 +2001,14 @@ Checked ValidateShortConv(const Ctx& c) {
     if (c.src(4 + o) == nullptr) {
       return Fail(GraphError::kArity, c, "short_conv owner history must be present");
     }
+  }
+  return {};
+}
+Checked ValidateDynamicConv(const Ctx& c) {
+  const auto p = c.params<DynamicConvParams>();
+  if (p.side > 1 || p.taps == 0 || p.group == 0 || p.seg_rows == 0) {
+    return Fail(GraphError::kParams, c,
+                "dynamic_conv requires side <= 1 and positive taps, group, seg_rows");
   }
   return {};
 }

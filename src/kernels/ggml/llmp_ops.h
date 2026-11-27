@@ -166,6 +166,7 @@ enum class LlmpOp : std::uint8_t {
   kL2Clip,
   kRelu2,
   kShortConv,
+  kDynamicConv,
   kBiasedAttn,
   kStatelessAttn,
   kSelect,
@@ -300,6 +301,15 @@ ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
                        float scale, std::uint32_t dynamic_heads, bool residual);
 std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.dynamic_conv (ir kDynamicConv): grouped causal dynamic convolution side
+// over F32 [W, R] values v, [2*taps*(W/group), R] dynamic coeffs d, and
+// [W, taps, 2] base kernel within uniform segments of seg_rows rows.
+ggml_tensor* DynamicConv(ggml_context* context, ggml_tensor* v, ggml_tensor* d, ggml_tensor* base,
+                         std::uint32_t side, std::uint32_t taps, std::uint32_t group,
+                         std::uint32_t seg_rows);
+std::expected<void, KernelFailure> CheckDynamicConv(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDynamicConv(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.l2_clip (ir kL2Clip): per-row L2 norm clip along axis 0 for packed F32.
 ggml_tensor* L2Clip(ggml_context* context, ggml_tensor* x, float threshold, float eps);
@@ -758,8 +768,8 @@ std::expected<void, KernelFailure> CheckGdnGates(const ggml_tensor* node);
 // state_encoding, is widened on load and rounded to nearest once on store,
 // the arithmetic F32's): F32 [128, heads, t], the attention output.
 ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
-                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state,
-                     bool write_state = true);
+                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool write_state = true,
+                     bool state_only = false);
 std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node);
 // The most owners an owner cohort's node takes (ir::kGdnOwnersMax).
 inline constexpr int kGdnOwnersMax = 7;

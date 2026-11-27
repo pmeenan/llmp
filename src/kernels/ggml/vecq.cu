@@ -1160,6 +1160,212 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
 #endif
 }
 
+// INT8 Tensor Core (mma.sync.m16n8k16.s8) kernel for dense Q6_K products at
+// 1..8 tokens (with optional fused GLU). Each 16-element Q6_K sub-block maps
+// 1:1 to an m16n8k16 tile with zero min-subtraction and coalesced 16 B ql/qh
+// reads across lanes t = 0..3. Fixed 4-warp K-reduction keeps outputs
+// deterministic and batch-invariant across tokens 1..8.
+template <bool kGlu>
+__launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kBlockBytes = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::bs;  // 210
+  constexpr int qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk;           // 256
+
+  __shared__ float red[4][kGlu ? 2 : 1][16][8];
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int tid = (warp * 32) + lane;
+  const int row0 = 16 * static_cast<int>(blockIdx.x);
+  const int blocks_per_row = a.ncols_x / qk;
+  const int tokens = a.tokens;
+  const auto* wbase = static_cast<const char*>(a.w);
+  const auto* gbase = static_cast<const char*>(a.g);
+  const auto* ybase = static_cast<const block_q8_1*>(a.y);
+
+  const int group = lane >> 2;  // 0..7
+  const int t = lane & 3;       // 0..3
+
+  const std::size_t row_bytes = static_cast<std::size_t>(a.stride_row) * kBlockBytes;
+  const std::size_t slab_bytes = 16 * row_bytes;
+  constexpr std::size_t kPrefetchCap = 128U * 1024U;
+  if constexpr (PrefetchesBeforeWait()) {
+    const std::size_t pf_limit = slab_bytes < kPrefetchCap ? slab_bytes : kPrefetchCap;
+    const char* w_slab = wbase + (static_cast<std::size_t>(row0) * row_bytes);
+    for (std::size_t off = static_cast<std::size_t>(tid) * 128U; off < pf_limit;
+         off += 128U * 128U) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(w_slab + off));
+    }
+    if constexpr (kGlu) {
+      const char* g_slab = gbase + (static_cast<std::size_t>(row0) * row_bytes);
+      for (std::size_t off = static_cast<std::size_t>(tid) * 128U; off < pf_limit;
+           off += 128U * 128U) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(g_slab + off));
+      }
+    }
+  }
+  ggml_cuda_pdl_sync();
+
+  auto pack_q6 = [](std::uint32_t ql_w, std::uint32_t qh_w, unsigned ql_shift,
+                    unsigned qh_shift) -> std::uint32_t {
+    const std::uint32_t u =
+        ((ql_w >> ql_shift) & 0x0F0F0F0FU) | (((qh_w >> qh_shift) & 0x03030303U) << 4U);
+    const std::uint32_t neg = (u & 0x20202020U) ^ 0x20202020U;
+    return (u & 0x1F1F1F1FU) | (neg * 7U);
+  };
+
+  auto compute_block = [&](const block_q6_K* bA, const block_q6_K* bB, int kby, float* acc) {
+    const float dA = __half2float(bA->d);
+    const float dB = __half2float(bB->d);
+    float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
+#pragma unroll
+    for (int half_128 = 0; half_128 < 2; ++half_128) {
+      const std::uint8_t* qlA = bA->ql + (64 * half_128);
+      const std::uint8_t* qlB = bB->ql + (64 * half_128);
+      const std::uint8_t* qhA = bA->qh + (32 * half_128);
+      const std::uint8_t* qhB = bB->qh + (32 * half_128);
+      const std::uint32_t qhA0 = static_cast<std::uint32_t>(get_int_b2(qhA, t));
+      const std::uint32_t qhA1 = static_cast<std::uint32_t>(get_int_b2(qhA + 16, t));
+      const std::uint32_t qhB0 = static_cast<std::uint32_t>(get_int_b2(qhB, t));
+      const std::uint32_t qhB1 = static_cast<std::uint32_t>(get_int_b2(qhB + 16, t));
+      const std::uint32_t qlA00 = static_cast<std::uint32_t>(get_int_b2(qlA, t));
+      const std::uint32_t qlA01 = static_cast<std::uint32_t>(get_int_b2(qlA + 16, t));
+      const std::uint32_t qlA10 = static_cast<std::uint32_t>(get_int_b2(qlA + 32, t));
+      const std::uint32_t qlA11 = static_cast<std::uint32_t>(get_int_b2(qlA + 48, t));
+      const std::uint32_t qlB00 = static_cast<std::uint32_t>(get_int_b2(qlB, t));
+      const std::uint32_t qlB01 = static_cast<std::uint32_t>(get_int_b2(qlB + 16, t));
+      const std::uint32_t qlB10 = static_cast<std::uint32_t>(get_int_b2(qlB + 32, t));
+      const std::uint32_t qlB11 = static_cast<std::uint32_t>(get_int_b2(qlB + 48, t));
+
+#pragma unroll
+      for (int quad = 0; quad < 4; ++quad) {
+        int b0_0 = 0, b0_1 = 0;
+        unsigned ds_bits = 0;
+        if (group < tokens) {
+          const block_q8_1* b8 = ybase + (group * a.y_token) + kby + (4 * half_128) + quad;
+          const int* q8 = reinterpret_cast<const int*>(b8->qs);
+          b0_0 = q8[t];
+          b0_1 = q8[t + 4];
+          const half2 ds = b8->ds;
+          ds_bits = *reinterpret_cast<const unsigned*>(&ds);
+        }
+        const unsigned u0 = __shfl_sync(0xFFFFFFFFU, ds_bits, (2 * t) * 4);
+        const unsigned u1 = __shfl_sync(0xFFFFFFFFU, ds_bits, ((2 * t) + 1) * 4);
+        const float d8_0 = __low2float(*reinterpret_cast<const half2*>(&u0));
+        const float d8_1 = __low2float(*reinterpret_cast<const half2*>(&u1));
+
+        const unsigned ql_shift = (quad >= 2) ? 4U : 0U;
+        const unsigned qh_shift = 2U * static_cast<unsigned>(quad);
+        const std::uint32_t wA0 = (quad & 1) == 0 ? qlA00 : qlA10;
+        const std::uint32_t wA1 = (quad & 1) == 0 ? qlA01 : qlA11;
+        const std::uint32_t wB0 = (quad & 1) == 0 ? qlB00 : qlB10;
+        const std::uint32_t wB1 = (quad & 1) == 0 ? qlB01 : qlB11;
+
+        const int sb0 = (8 * half_128) + (2 * quad);
+        {
+          const std::uint32_t a0 = pack_q6(wA0, qhA0, ql_shift, qh_shift);
+          const std::uint32_t a1 = pack_q6(wB0, qhB0, ql_shift, qh_shift);
+          int d0, d1, d2, d3;
+          asm volatile(
+              "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+              "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+              : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+              : "r"(a0), "r"(a1), "r"(b0_0), "r"(0), "r"(0), "r"(0), "r"(0));
+          const float scA = static_cast<float>(bA->scales[sb0]);
+          const float scB = static_cast<float>(bB->scales[sb0]);
+          sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
+          sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
+          sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
+          sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+        }
+        {
+          const std::uint32_t a0 = pack_q6(wA1, qhA1, ql_shift, qh_shift);
+          const std::uint32_t a1 = pack_q6(wB1, qhB1, ql_shift, qh_shift);
+          int d0, d1, d2, d3;
+          asm volatile(
+              "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+              "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+              : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+              : "r"(a0), "r"(a1), "r"(b0_1), "r"(0), "r"(0), "r"(0), "r"(0));
+          const float scA = static_cast<float>(bA->scales[sb0 + 1]);
+          const float scB = static_cast<float>(bB->scales[sb0 + 1]);
+          sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
+          sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
+          sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
+          sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+        }
+      }
+    }
+    acc[0] = fmaf(dA, sd0, acc[0]);
+    acc[1] = fmaf(dA, sd1, acc[1]);
+    acc[2] = fmaf(dB, sd2, acc[2]);
+    acc[3] = fmaf(dB, sd3, acc[3]);
+  };
+
+  float acc_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc_g[kGlu ? 4 : 1] = {};
+  const auto* w_rowA =
+      static_cast<const block_q6_K*>(a.w) + (static_cast<std::size_t>(row0 + group) * a.stride_row);
+  const auto* w_rowB = w_rowA + (static_cast<std::size_t>(8) * a.stride_row);
+  const auto* g_rowA = kGlu ? (static_cast<const block_q6_K*>(a.g) +
+                               (static_cast<std::size_t>(row0 + group) * a.stride_row))
+                            : nullptr;
+  const auto* g_rowB = kGlu ? (g_rowA + (static_cast<std::size_t>(8) * a.stride_row)) : nullptr;
+
+  for (int kbx = warp; kbx < blocks_per_row; kbx += 4) {
+    if constexpr (PrefetchesOnDevice(GGML_TYPE_Q6_K)) {
+      if (slab_bytes > kPrefetchCap && kbx + 4 < blocks_per_row) {
+        const int r = lane & 15;
+        const int line_off = (lane >> 4) * 128;
+        const std::size_t at = ((static_cast<std::size_t>(row0 + r) * a.stride_row +
+                                 static_cast<std::size_t>(kbx + 4)) *
+                                kBlockBytes) +
+                               line_off;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+        if constexpr (kGlu) {
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+        }
+      }
+    }
+    const int kby = kbx * (qk / QK8_1);
+    compute_block(w_rowA + kbx, w_rowB + kbx, kby, acc_w);
+    if constexpr (kGlu) {
+      compute_block(g_rowA + kbx, g_rowB + kbx, kby, acc_g);
+    }
+  }
+
+  ggml_cuda_pdl_lc();
+
+  red[warp][0][group][2 * t] = acc_w[0];
+  red[warp][0][group][(2 * t) + 1] = acc_w[1];
+  red[warp][0][group + 8][2 * t] = acc_w[2];
+  red[warp][0][group + 8][(2 * t) + 1] = acc_w[3];
+  if constexpr (kGlu) {
+    red[warp][1][group][2 * t] = acc_g[0];
+    red[warp][1][group][(2 * t) + 1] = acc_g[1];
+    red[warp][1][group + 8][2 * t] = acc_g[2];
+    red[warp][1][group + 8][(2 * t) + 1] = acc_g[3];
+  }
+  __syncthreads();
+
+  const int out_row = tid >> 3;
+  const int out_tok = tid & 7;
+  if (out_tok < tokens) {
+    const float up = red[0][0][out_row][out_tok] + red[1][0][out_row][out_tok] +
+                     red[2][0][out_row][out_tok] + red[3][0][out_row][out_tok];
+    float val = up;
+    if constexpr (kGlu) {
+      const float gate = red[0][1][out_row][out_tok] + red[1][1][out_row][out_tok] +
+                         red[2][1][out_row][out_tok] + red[3][1][out_row][out_tok];
+      val = Glu(a.glu, gate, up, a.limit);
+    }
+    a.dst[(out_tok * a.dst_token) + row0 + out_row] = val;
+  }
+#else
+  (void)a;
+#endif
+}
+
 struct Variant {
   const char* name;
   int rows;
@@ -1298,6 +1504,15 @@ void LaunchVariant(const VecQDesc& d, int variant, cudaStream_t stream) {
           ggml_cuda_kernel_launch(VecQMmaKernel<type, true>, params, d);
         } else {
           ggml_cuda_kernel_launch(VecQMmaKernel<type, false>, params, d);
+        }
+      } else if constexpr (type == GGML_TYPE_Q6_K) {
+        const dim3 grid(static_cast<unsigned>(d.nrows / 16), 1U);
+        const dim3 block(32U, 4U);
+        const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+        if (d.g != nullptr) {
+          ggml_cuda_kernel_launch(VecQMmaQ6KKernel<true>, params, d);
+        } else {
+          ggml_cuda_kernel_launch(VecQMmaQ6KKernel<false>, params, d);
         }
       }
       break;
@@ -1438,7 +1653,7 @@ constexpr Schedule kSchedules[] = {
      .form = SchedForm::kOneSlot,
      .tokens_min = 2,
      .tokens_max = 8,
-     .types = Types({GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}),
+     .types = Types({GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}),
      .passes_max = 6,
      .rows_multiple = 16,
      .variant = 16},
@@ -1550,9 +1765,16 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
       continue;
     }
     if (r.variant == 16) {
-      const int min_rows = (d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192;
-      if (d.nrows < min_rows || (reinterpret_cast<std::uintptr_t>(d.w) & 15U) != 0 ||
-          (d.g != nullptr && (reinterpret_cast<std::uintptr_t>(d.g) & 15U) != 0)) {
+      const int min_rows = (type == GGML_TYPE_Q6_K)
+                               ? 32768
+                               : ((d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192);
+      const bool aligned =
+          (type == GGML_TYPE_Q6_K)
+              ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0 &&
+                 (d.g == nullptr || (reinterpret_cast<std::uintptr_t>(d.g) & 1U) == 0))
+              : ((reinterpret_cast<std::uintptr_t>(d.w) & 15U) == 0 &&
+                 (d.g == nullptr || (reinterpret_cast<std::uintptr_t>(d.g) & 15U) == 0));
+      if (d.nrows < min_rows || !aligned) {
         continue;
       }
     }
@@ -1591,10 +1813,16 @@ bool LaunchVecQ(ggml_type type, const VecQDesc& d, int variant, cudaStream_t str
   }
   if (variant == 16) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE ||
-        (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K) || d.ids != nullptr || d.used != 1 ||
-        d.tokens < 1 || d.tokens > 8 || (reinterpret_cast<std::uintptr_t>(d.w) & 15U) != 0 ||
-        (d.g != nullptr && (reinterpret_cast<std::uintptr_t>(d.g) & 15U) != 0)) {
+    const bool mma_type =
+        type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    const bool aligned =
+        (type == GGML_TYPE_Q6_K)
+            ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0 &&
+               (d.g == nullptr || (reinterpret_cast<std::uintptr_t>(d.g) & 1U) == 0))
+            : ((reinterpret_cast<std::uintptr_t>(d.w) & 15U) == 0 &&
+               (d.g == nullptr || (reinterpret_cast<std::uintptr_t>(d.g) & 15U) == 0));
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || !mma_type || d.ids != nullptr ||
+        d.used != 1 || d.tokens < 1 || d.tokens > 8 || !aligned) {
       return false;
     }
   }

@@ -109,8 +109,8 @@ __device__ __forceinline__ float FwhtLoad<half>(half v) {
 
 template <int B, typename T>
 __global__ void FwhtSmallKernel(const T* __restrict__ src, float* __restrict__ dst,
-                                const float* __restrict__ signs, std::int64_t n_chunks,
-                                int n_blk, float scale, bool signs_after) {
+                                const float* __restrict__ signs, std::int64_t n_chunks, int n_blk,
+                                float scale, bool signs_after) {
   constexpr int kChunksPerWarp = 32 / B;
   const int lane = threadIdx.x;
   const int chunk_in_warp = lane / B;
@@ -136,10 +136,10 @@ __global__ void FwhtSmallKernel(const T* __restrict__ src, float* __restrict__ d
 }
 
 template <int B, typename T>
-__launch_bounds__(128, 1)
-__global__ void FwhtWarpKernel(const T* __restrict__ src, float* __restrict__ dst,
-                               const float* __restrict__ signs, std::int64_t n_chunks,
-                               int n_blk, float scale, bool signs_after) {
+__launch_bounds__(128, 1) __global__
+    void FwhtWarpKernel(const T* __restrict__ src, float* __restrict__ dst,
+                        const float* __restrict__ signs, std::int64_t n_chunks, int n_blk,
+                        float scale, bool signs_after) {
   const std::int64_t c = std::int64_t{blockIdx.x} * blockDim.y + threadIdx.y;
   if (c >= n_chunks) return;
   src += c * B;
@@ -186,10 +186,10 @@ __global__ void FwhtWarpKernel(const T* __restrict__ src, float* __restrict__ ds
 }
 
 template <typename T>
-__launch_bounds__(256, 1)
-__global__ void FwhtBlockKernel(const T* __restrict__ src, float* __restrict__ dst,
-                                const float* __restrict__ signs, int block, std::int64_t n_chunks,
-                                int n_blk, float scale, bool signs_after) {
+__launch_bounds__(256, 1) __global__
+    void FwhtBlockKernel(const T* __restrict__ src, float* __restrict__ dst,
+                         const float* __restrict__ signs, int block, std::int64_t n_chunks,
+                         int n_blk, float scale, bool signs_after) {
   constexpr int kThreads = 256;
   extern __shared__ float s[];
   const std::int64_t c = blockIdx.x;
@@ -254,9 +254,8 @@ void LaunchFwhtTyped(cudaStream_t stream, const T* src, float* dst, const float*
     const dim3 grid(static_cast<unsigned>(n_chunks), 1, 1);
     const dim3 threads(256, 1, 1);
     const std::size_t smem = static_cast<std::size_t>(block) * sizeof(float);
-    FwhtBlockKernel<T>
-        <<<grid, threads, smem, stream>>>(src, dst, signs, block, n_chunks, n_blk, scale,
-                                          signs_after);
+    FwhtBlockKernel<T><<<grid, threads, smem, stream>>>(src, dst, signs, block, n_chunks, n_blk,
+                                                        scale, signs_after);
     return;
   }
   switch (block) {
@@ -336,9 +335,9 @@ struct BlockMixStaticSmem {
 // shared memory rather than a second global-memory pass.
 __global__ void __launch_bounds__(256)
     BlockMixKernel(const float* __restrict__ entries, const float* __restrict__ queries,
-                   const float* __restrict__ partial, float* __restrict__ out, int w,
-                   int n_entries, int total_n, int q, std::int64_t e_s1, std::int64_t e_s2,
-                   float eps, bool use_smem) {
+                   const float* __restrict__ partial, float* __restrict__ out, int w, int n_entries,
+                   int total_n, int q, std::int64_t e_s1, std::int64_t e_s2, float eps,
+                   bool use_smem) {
   extern __shared__ float4 sh_e4[];
   __shared__ BlockMixStaticSmem st;
   auto& warp_ss = st.warp_ss;
@@ -357,8 +356,8 @@ __global__ void __launch_bounds__(256)
       reinterpret_cast<std::uintptr_t>(entries) | reinterpret_cast<std::uintptr_t>(queries) |
       reinterpret_cast<std::uintptr_t>(out) |
       (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial) : 0U);
-  const bool vec4 = ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) &&
-                    ((align_mask & 15U) == 0);
+  const bool vec4 =
+      ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) && ((align_mask & 15U) == 0);
   const bool smem = use_smem && vec4;
 
   if (vec4) {
@@ -390,8 +389,8 @@ __global__ void __launch_bounds__(256)
     }
   } else {
     for (int i = 0; i < total_n; ++i) {
-      const float* ei = i < n_entries ? row_entries + static_cast<std::int64_t>(i) * e_s1
-                                      : row_partial;
+      const float* ei =
+          i < n_entries ? row_entries + static_cast<std::int64_t>(i) * e_s1 : row_partial;
       float ss = 0.0f;
       float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       for (std::int64_t c = tid; c < w; c += 256) {
@@ -2433,25 +2432,34 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-__global__ void __launch_bounds__(256)
-    WriteSlotsInPlaceVec4Kernel2D(float4* __restrict__ out, int w4, int streams, int s0,
-                                  const float4* __restrict__ v0, int s1,
-                                  const float4* __restrict__ v1, int s2,
-                                  const float4* __restrict__ v2, int s3,
-                                  const float4* __restrict__ v3, int s4,
-                                  const float4* __restrict__ v4, int s5,
-                                  const float4* __restrict__ v5, int s6,
-                                  const float4* __restrict__ v6) {
+__global__ void __launch_bounds__(256) WriteSlotsInPlaceVec4Kernel2D(
+    float4* __restrict__ out, int w4, int streams, int s0, const float4* __restrict__ v0, int s1,
+    const float4* __restrict__ v1, int s2, const float4* __restrict__ v2, int s3,
+    const float4* __restrict__ v3, int s4, const float4* __restrict__ v4, int s5,
+    const float4* __restrict__ v5, int s6, const float4* __restrict__ v6) {
   const int k = static_cast<int>(blockIdx.x);
   const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
   int s = s0;
   const float4* src = v0;
-  if (k == 1) { s = s1; src = v1; }
-  else if (k == 2) { s = s2; src = v2; }
-  else if (k == 3) { s = s3; src = v3; }
-  else if (k == 4) { s = s4; src = v4; }
-  else if (k == 5) { s = s5; src = v5; }
-  else if (k == 6) { s = s6; src = v6; }
+  if (k == 1) {
+    s = s1;
+    src = v1;
+  } else if (k == 2) {
+    s = s2;
+    src = v2;
+  } else if (k == 3) {
+    s = s3;
+    src = v3;
+  } else if (k == 4) {
+    s = s4;
+    src = v4;
+  } else if (k == 5) {
+    s = s5;
+    src = v5;
+  } else if (k == 6) {
+    s = s6;
+    src = v6;
+  }
   const float4* in_row = src + (row * w4);
   float4* out_row = out + ((row * streams) + s) * w4;
   for (int c = static_cast<int>(threadIdx.x); c < w4; c += 256) {
@@ -2459,25 +2467,34 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-__global__ void __launch_bounds__(256)
-    WriteSlotsInPlaceScalarKernel2D(float* __restrict__ out, int w, int streams, int s0,
-                                    const float* __restrict__ v0, int s1,
-                                    const float* __restrict__ v1, int s2,
-                                    const float* __restrict__ v2, int s3,
-                                    const float* __restrict__ v3, int s4,
-                                    const float* __restrict__ v4, int s5,
-                                    const float* __restrict__ v5, int s6,
-                                    const float* __restrict__ v6) {
+__global__ void __launch_bounds__(256) WriteSlotsInPlaceScalarKernel2D(
+    float* __restrict__ out, int w, int streams, int s0, const float* __restrict__ v0, int s1,
+    const float* __restrict__ v1, int s2, const float* __restrict__ v2, int s3,
+    const float* __restrict__ v3, int s4, const float* __restrict__ v4, int s5,
+    const float* __restrict__ v5, int s6, const float* __restrict__ v6) {
   const int k = static_cast<int>(blockIdx.x);
   const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
   int s = s0;
   const float* src = v0;
-  if (k == 1) { s = s1; src = v1; }
-  else if (k == 2) { s = s2; src = v2; }
-  else if (k == 3) { s = s3; src = v3; }
-  else if (k == 4) { s = s4; src = v4; }
-  else if (k == 5) { s = s5; src = v5; }
-  else if (k == 6) { s = s6; src = v6; }
+  if (k == 1) {
+    s = s1;
+    src = v1;
+  } else if (k == 2) {
+    s = s2;
+    src = v2;
+  } else if (k == 3) {
+    s = s3;
+    src = v3;
+  } else if (k == 4) {
+    s = s4;
+    src = v4;
+  } else if (k == 5) {
+    s = s5;
+    src = v5;
+  } else if (k == 6) {
+    s = s6;
+    src = v6;
+  }
   const float* in_row = src + (row * w);
   float* out_row = out + ((row * streams) + s) * w;
   for (int c = static_cast<int>(threadIdx.x); c < w; c += 256) {
@@ -2610,10 +2627,10 @@ std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tenso
         reinterpret_cast<std::uintptr_t>(queries->data) |
         reinterpret_cast<std::uintptr_t>(node->data) |
         (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial->data) : 0U);
-    const bool vec4 = ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) &&
-                      ((align_mask & 15U) == 0);
-    const std::size_t need_smem = static_cast<std::size_t>(total_n) * static_cast<std::size_t>(w) *
-                                  sizeof(float);
+    const bool vec4 =
+        ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) && ((align_mask & 15U) == 0);
+    const std::size_t need_smem =
+        static_cast<std::size_t>(total_n) * static_cast<std::size_t>(w) * sizeof(float);
     const bool use_smem = vec4 && rows > 4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem;
     const std::size_t smem_bytes = use_smem ? need_smem : 0U;
     BlockMixKernel<<<static_cast<unsigned>(rows), 256, smem_bytes, context.stream()>>>(
@@ -2934,7 +2951,53 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+__global__ void DynamicConvKernel(const float* __restrict__ v, const float* __restrict__ d,
+                                  const float* __restrict__ base, float* __restrict__ dst,
+                                  int width, int rows, int side, int taps, int group,
+                                  int seg_rows) {
+  const int idx =
+      static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  const int total = width * rows;
+  if (idx >= total) return;
+  const int c = idx % width;
+  const int r = idx / width;
+  const int local_r = r % seg_rows;
+  const int groups = width / group;
+  const int g = c / group;
+  const int coefs = 2 * taps * groups;
+  const float* d_row = d + (static_cast<std::int64_t>(r) * coefs);
+  float acc = 0.0f;
+  for (int t = 0; t < taps && t <= local_r; ++t) {
+    const int at = (side * taps) + t;
+    const float k = base[(static_cast<std::int64_t>(at) * width) + c] + d_row[(at * groups) + g];
+    const float term = k * v[(static_cast<std::int64_t>(r - t) * width) + c];
+    acc = (t == 0) ? term : (acc + term);
+  }
+  dst[idx] = acc;
+}
+
 }  // namespace
+
+std::expected<void, KernelFailure> RunDynamicConv(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckDynamicConv(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* v = node->src[0];
+    const ggml_tensor* d = node->src[1];
+    const ggml_tensor* base = node->src[2];
+    const int width = static_cast<int>(v->ne[0]);
+    const int rows = static_cast<int>(v->ne[1]);
+    const int side = LlmpOpInt(node, 0);
+    const int taps = LlmpOpInt(node, 1);
+    const int group = LlmpOpInt(node, 2);
+    const int seg_rows = LlmpOpInt(node, 3);
+    const int total = width * rows;
+    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+    DynamicConvKernel<<<blocks, 256, 0, context.stream()>>>(
+        static_cast<const float*>(v->data), static_cast<const float*>(d->data),
+        static_cast<const float*>(base->data), static_cast<float*>(node->data), width, rows, side,
+        taps, group, seg_rows);
+  });
+}
 
 std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckShortConv(node); !checked) return checked;
@@ -2961,15 +3024,16 @@ std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tens
       if (n <= 32) {
         const dim3 grid(c_blocks, static_cast<unsigned>(owners));
         ShortConvDecodeKernel<kDyn, kRes><<<grid, 256, 0, stream>>>(
-            static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs, hists,
-            static_cast<float*>(node->data), width, n, kernel, dynamic_heads, head_dim, scale);
+            static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs,
+            hists, static_cast<float*>(node->data), width, n, kernel, dynamic_heads, head_dim,
+            scale);
       } else {
         const int tiles = (n + kShortConvTileT - 1) / kShortConvTileT;
         const dim3 grid(c_blocks, static_cast<unsigned>(tiles * owners));
         ShortConvPrefillKernel<kDyn, kRes><<<grid, 256, 0, stream>>>(
-            static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs, hists,
-            static_cast<float*>(node->data), width, n, tiles, kernel, dynamic_heads, head_dim,
-            scale);
+            static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs,
+            hists, static_cast<float*>(node->data), width, n, tiles, kernel, dynamic_heads,
+            head_dim, scale);
         const dim3 tail_grid(c_blocks, static_cast<unsigned>(owners));
         ShortConvHistoryTailKernel<<<tail_grid, 256, 0, stream>>>(
             static_cast<const float*>(x->data), hists, width, n, kernel - 1);

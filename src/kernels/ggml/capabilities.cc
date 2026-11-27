@@ -928,6 +928,15 @@ bool Routed(const ex::CapabilityQuery& q) {
   const ex::OperandFormat* w = Operand(q, 0);
   return w != nullptr && MmvqRouted(w->encoding, q.arch, q.rows);
 }
+// Wide dense Q6_K projections (LM heads) on GB10 at 2..8 rows use
+// llmp.vecq.dense (VecQMmaQ6KKernel, +7.5-8.1% over MMVQ on 5120x248320).
+bool UsesWideQ6KMma(const ex::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  return !q.row_invariant && q.device_class == "sm_121" && w != nullptr &&
+         w->encoding == Encoding::kQ6_K && q.rows >= 2 && q.rows <= 8 && q.n >= 32768 &&
+         (q.n % 16) == 0 && q.k <= 8192;
+}
+
 bool AcceptsMmvq(const ex::CapabilityQuery& q) { return Built(q) && Routed(q); }
 // A D-092 exact verify's products (lower.cc lowers them through
 // llmp.mul_mat*.mmvq_rows and llmp.mul_mat.mmvf_rows, each column with the
@@ -2239,6 +2248,39 @@ bool AcceptsRelu2(const ex::CapabilityQuery& q) {
     return !op->memory || (op->memory->nb[0] == 4 && PackedOf(op, 4));
   };
   return ok(x) && ok(out);
+}
+
+constexpr std::array<Rule, 4> kDynamicConvRules = {
+    Rule{.operand = 0, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 1, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = 2, .encodings = kF32, .layouts = kDense},
+    Rule{.operand = kOut, .encodings = kF32, .layouts = kDense},
+};
+
+bool AcceptsDynamicConv(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::DynamicConvParams>(q);
+  const auto* v = Operand(q, 0);
+  const auto* d = Operand(q, 1);
+  const auto* base = Operand(q, 2);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !v || !d || !base || !out || p->side > 1 || p->taps == 0 ||
+      p->group == 0 || p->seg_rows == 0)
+    return false;
+  const std::uint64_t width = v->ne[0];
+  const std::uint64_t rows = v->ne[1];
+  if (width == 0 || rows == 0 || v->ne[2] != 1 || v->ne[3] != 1 || out->ne != v->ne ||
+      width % p->group != 0 || rows % p->seg_rows != 0 ||
+      d->ne != std::array<std::uint64_t, 4>{2 * std::uint64_t{p->taps} * (width / p->group), rows,
+                                            1, 1} ||
+      base->ne != std::array<std::uint64_t, 4>{width, p->taps, 2, 1} ||
+      width > static_cast<std::uint64_t>(INT32_MAX) ||
+      rows > static_cast<std::uint64_t>(INT32_MAX) ||
+      width * rows > static_cast<std::uint64_t>(INT32_MAX))
+    return false;
+  if ((v->memory && !PackedOf(v, 4)) || (d->memory && !PackedOf(d, 4)) ||
+      (base->memory && !PackedOf(base, 4)) || (out->memory && !PackedOf(out, 4)))
+    return false;
+  return true;
 }
 
 bool AcceptsShortConv(const ex::CapabilityQuery& q) {
@@ -5644,7 +5686,9 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
 }
 bool AcceptsAny(const ex::CapabilityQuery& q) { return Built(q); }
 bool AcceptsPrepared(const ex::CapabilityQuery& q) {
-  return Built(q) && (Routed(q) || MmvqPreparedExtended(q));
+  if (!Built(q) || !(Routed(q) || MmvqPreparedExtended(q))) return false;
+  if (!Routed(q) && UsesWideQ6KMma(q)) return false;
+  return true;
 }
 
 // kv_quant.h's: head sizes 64, 128, 256 (with optional positive logit softcap
@@ -6265,6 +6309,9 @@ const std::array kEntries = {
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),
           "; fused causal depthwise short convolution with optional dynamic per-head taps, "
           "residual add, scale, and in-place history updates for 1..7 owners"},
+    Entry{kDynamicConvName,
+          Cap(F(FusedKind::kDynamicConv), kDynamicConvRules, &AcceptsDynamicConv, true),
+          "; fused grouped causal dynamic convolution side within uniform segments"},
     Entry{kBiasedAttnName,
           Cap(F(FusedKind::kBiasedAttention), kBiasedAttnRules, &AcceptsBiasedAttn, true),
           "; fused biased attention (relative bias and/or row sinks) for F16/F32 K/V/mask"},

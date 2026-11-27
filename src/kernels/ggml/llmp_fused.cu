@@ -615,7 +615,7 @@ __device__ __forceinline__ void GdnStateStore(__half* p, float v) {
 // The recurrence of value head h (reading key head hq) over one sequence:
 // GdnColumnsKernel's body, which GdnOwnersStepKernel shares (one owner's
 // sequence a block's z), so that both compute the same arithmetic.
-template <int kColumns, int kSk, typename TState = float>
+template <int kColumns, int kSk, typename TState = float, bool kNeedOutput = true>
 __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const float* __restrict__ k,
                                            const float* __restrict__ v, const float* __restrict__ g,
                                            const float* __restrict__ beta, const TState* state_in,
@@ -678,44 +678,18 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
                   : 0.0f;
     }
   }
-  float* attn = dst + (static_cast<std::int64_t>(h) * sv);
-  // Each token's inputs are loaded a token ahead, so that the loads' latency
-  // overlaps the previous token's arithmetic.
-  float kn[kRows];
-  float qn[kRows];
-  float vn = 0.0f;
-  float beta_n = 0.0f;
-  float g_n = 0.0f;
-  const auto load = [&](int t) {
-    const float* qt = q + (t * sq2) + (hq * sq1);
+  float* attn = kNeedOutput ? (dst + (static_cast<std::int64_t>(h) * sv)) : nullptr;
+  for (int t = 0; t < tokens; ++t) {
     const float* kt = k + (t * sq2) + (hq * sq1);
     const float* vt = v + (t * sv2) + (h * sv1);
     const std::int64_t gb = (t * sb2) + (h * sb1);
-    beta_n = beta[gb];
-    g_n = g[gb];
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      kn[r] = kt[(r * kLanes) + lane_in_col];
-      qn[r] = qt[(r * kLanes) + lane_in_col];
-    }
-    vn = live ? vt[col] : 0.0f;
-  };
-  if (tokens > 0) {
-    load(0);
-  }
-  for (int t = 0; t < tokens; ++t) {
+    const float beta_t = beta[gb];
+    const float g_t = expf(g[gb]);
+    const float vr = live ? vt[col] : 0.0f;
     float kr[kRows];
-    float qr[kRows];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-      kr[r] = kn[r];
-      qr[r] = qn[r];
-    }
-    const float vr = vn;
-    const float beta_t = beta_n;
-    const float g_t = expf(g_n);
-    if (t + 1 < tokens) {
-      load(t + 1);
+      kr[r] = kt[(r * kLanes) + lane_in_col];
     }
     float kv = fmaf(kr[0], s[0], 0.0f);
 #pragma unroll
@@ -731,19 +705,22 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
     for (int r = 0; r < kRows; ++r) {
       s[r] = fmaf(g_t, s[r], __fmul_rn(kr[r], delta));
     }
-    float at = fmaf(qr[0], s[0], 0.0f);
+    if constexpr (kNeedOutput) {
+      const float* qt = q + (t * sq2) + (hq * sq1);
+      float at = fmaf(qt[lane_in_col], s[0], 0.0f);
 #pragma unroll
-    for (int r = 1; r < kRows; ++r) {
-      at = fmaf(qr[r], s[r], at);
-    }
+      for (int r = 1; r < kRows; ++r) {
+        at = fmaf(qt[(r * kLanes) + lane_in_col], s[r], at);
+      }
 #pragma unroll
-    for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
-      at = __fadd_rn(at, __shfl_xor_sync(0xffffffffu, at, offset, kLanes));
+      for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+        at = __fadd_rn(at, __shfl_xor_sync(0xffffffffu, at, offset, kLanes));
+      }
+      if (lane_in_col == 0 && live) {
+        attn[col] = __fmul_rn(at, scale);
+      }
+      attn += static_cast<std::int64_t>(sv) * heads;
     }
-    if (lane_in_col == 0 && live) {
-      attn[col] = __fmul_rn(at, scale);
-    }
-    attn += static_cast<std::int64_t>(sv) * heads;
   }
   if (state_out == nullptr) {
     return;  // a verify's step: its state is the commit's to write
@@ -851,7 +828,7 @@ __global__ void Q16_0StoreKernel(GdnBlockQ16_0* __restrict__ cache, const float*
   blk->qs[tid] = q;
 }
 
-template <int kColumns, int kSk = 128, typename TState = float>
+template <int kColumns, int kSk = 128, typename TState = float, bool kNeedOutput = true>
 __global__ void __launch_bounds__(128)
     GdnColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
                      const float* __restrict__ v, const float* __restrict__ g,
@@ -863,8 +840,9 @@ __global__ void __launch_bounds__(128)
   // fetch its weights; it waits for this kernel before reading its output.
   ggml_cuda_pdl_lc();
   const int h = static_cast<int>(blockIdx.x);
-  GdnColumns<kColumns, kSk, TState>(q, k, v, g, beta, state_in, dst, state_out, h, h % qk_heads,
-                                    heads, tokens, sv, sq1, sq2, sv1, sv2, sb1, sb2, scale);
+  GdnColumns<kColumns, kSk, TState, kNeedOutput>(q, k, v, g, beta, state_in, dst, state_out, h,
+                                                 h % qk_heads, heads, tokens, sv, sq1, sq2, sv1,
+                                                 sv2, sb1, sb2, scale);
 }
 
 // An owner cohort's states (llmp.gdn.owners_step: F32 or F16) or
@@ -4094,18 +4072,29 @@ std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor
       return static_cast<std::int64_t>(bytes / sizeof(float));
     };
     // A verify's step (LlmpOpInt 0 == 1) reads the state and writes none.
+    // A commit's step (LlmpOpInt 1 == 1) writes only the state and skips q/attn.
     const bool write = LlmpOpInt(node, 0) != 1;
+    const bool state_only = write && LlmpOpInt(node, 1) == 1;
     const dim3 block(32, 4);
     const dim3 grid(static_cast<unsigned>(heads), kS / (4 * kGdnColumns));
     const auto launch_with = [&](auto* state) {
       using TState = std::remove_pointer_t<decltype(state)>;
-      GdnColumnsKernel<kGdnColumns, 128, TState><<<grid, block, 0, context.stream()>>>(
-          static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
-          static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
-          static_cast<const float*>(beta->data), state, static_cast<float*>(node->data),
-          write ? state : nullptr, heads, static_cast<int>(q->ne[1]), tokens, kS, f(q->nb[1]),
-          f(q->nb[2]), f(v->nb[1]), f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]),
-          1.0f / sqrtf(static_cast<float>(kS)));
+      if (state_only) {
+        GdnColumnsKernel<kGdnColumns, 128, TState, false><<<grid, block, 0, context.stream()>>>(
+            static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
+            static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
+            static_cast<const float*>(beta->data), state, static_cast<float*>(node->data), state,
+            heads, static_cast<int>(q->ne[1]), tokens, kS, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]),
+            f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]), 1.0f / sqrtf(static_cast<float>(kS)));
+      } else {
+        GdnColumnsKernel<kGdnColumns, 128, TState, true><<<grid, block, 0, context.stream()>>>(
+            static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
+            static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
+            static_cast<const float*>(beta->data), state, static_cast<float*>(node->data),
+            write ? state : nullptr, heads, static_cast<int>(q->ne[1]), tokens, kS, f(q->nb[1]),
+            f(q->nb[2]), f(v->nb[1]), f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]),
+            1.0f / sqrtf(static_cast<float>(kS)));
+      }
     };
     if (node->src[5]->type == GGML_TYPE_F16) {
       launch_with(static_cast<__half*>(node->src[5]->data));

@@ -6629,6 +6629,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kRelu2Name;
     case FusedKind::kShortConv:
       return Selected(id) == kShortConvName;
+    case FusedKind::kDynamicConv:
+      return Selected(id) == kDynamicConvName;
     case FusedKind::kBiasedAttention:
       return Selected(id) == kBiasedAttnName;
     case FusedKind::kStatelessAttention:
@@ -7577,7 +7579,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           ggml_reshape_4d(c_, src(5), state_ne0, static_cast<std::int64_t>(v.ne(0)),
                           static_cast<std::int64_t>(v.ne(1)), 1);
       Node(state, id);
-      ggml_tensor* t = GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write);
+      ggml_tensor* t =
+          GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write, p.state_only);
       Node(t, id);
       set(0, t);
       if (p.write) {
@@ -8140,6 +8143,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     case FusedKind::kRelu2: {
       ggml_tensor* t = Relu2(c_, src(0));
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "relu2"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kDynamicConv: {
+      const auto p = n.Params<ir::DynamicConvParams>();
+      ggml_tensor* t = DynamicConv(c_, src(0), src(1), src(2), p.side, p.taps, p.group, p.seg_rows);
+      if (t == nullptr) return Refused("dynamic_conv beyond its node");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "dynamic conv"); !valid) return valid;
       Node(t, id);
       set(0, t);
       return {};
@@ -9166,6 +9178,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kShortConv:
             valid = CheckShortConv(node);
             break;
+          case LlmpOp::kDynamicConv:
+            valid = CheckDynamicConv(node);
+            break;
           case LlmpOp::kBiasedAttn:
             valid = CheckBiasedAttn(node);
             break;
@@ -9272,6 +9287,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
           n.key == ir::Fused(FusedKind::kTanhGateMix) || n.key == ir::Fused(FusedKind::kL2Clip) ||
           n.key == ir::Fused(FusedKind::kRelu2) || n.key == ir::Fused(FusedKind::kShortConv) ||
+          n.key == ir::Fused(FusedKind::kDynamicConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention) ||
           n.key == ir::Fused(FusedKind::kStatelessAttention))
         return true;

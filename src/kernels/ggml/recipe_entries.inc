@@ -1832,6 +1832,11 @@ LLMP_GGML_RECIPE(kShortConvName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv
                  1, ([](ConstNodes n) { return CheckShortConv(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunShortConv(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kDynamicConvName, llmp::ir::Fused(llmp::ir::FusedKind::kDynamicConv),
+                 "fused grouped causal dynamic convolution side within uniform segments", 1,
+                 ([](ConstNodes n) { return CheckDynamicConv(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunDynamicConv(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kBiasedAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kBiasedAttention),
                  "fused biased segment attention (relative bias + row sinks): FA2 MMA prefill "
                  "and warp/split-KV online-softmax decode without explicit score materialization",

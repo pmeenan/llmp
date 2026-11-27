@@ -1503,7 +1503,8 @@ std::optional<Match> GdnStepMatch(const MatchContext& c, NodeId anchor) {
   if (!b.Closed(std::span(outs).first(out_count))) {
     return std::nullopt;
   }
-  const ir::GdnStepParams params{.write = write};
+  const bool state_only = write && c.readers(gd.out[0]).empty() && !c.external(gd.out[0]);
+  const ir::GdnStepParams params{.write = write, .state_only = state_only};
   std::array<TensorId, 7> src{gd.src[0], gd.src[1], gd.src[2], gd.src[3], gd.src[4], state, idx};
   const std::size_t source_count = write ? 7 : 6;
   std::array<const ir::TensorDesc*, 7> source_descs{};

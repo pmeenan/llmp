@@ -693,6 +693,11 @@ LLMP_FUSED(kRelu2, "relu2", 0, 1, 1, InferFused, ValidateNone, kFixed, kWhole, t
 // add, scale, and in-place history updates for 1..7 equal-row owners: [C, O * n] F32.
 LLMP_FUSED(kShortConv, "short_conv", sizeof(ShortConvParams), 3, 11, InferFused, ValidateShortConv,
            kFixed, kWhole, true, DecomposeShortConv, kDecomposition, 0x7F0, -1, -1)
+// (v [W, R], d [2 * taps * (W/group), R], base [W, taps, 2]): DynamicConvParams:
+// grouped causal convolution within uniform segments of seg_rows rows: [W, R] F32.
+LLMP_FUSED(kDynamicConv, "dynamic_conv", sizeof(DynamicConvParams), 3, 3, InferFused,
+           ValidateDynamicConv, kFixed, kWhole, true, DecomposeDynamicConv, kDecomposition, 0, -1,
+           -1)
 
 // Explicit block32 I16 activation representation. Prepare stores one 72-byte,
 // 8-aligned record per block: float d, uint32 zero padding, int32 hi[8], lo[8].

@@ -141,9 +141,11 @@ inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
   using format::Encoding;
   constexpr std::uint64_t kWide = 8192;
   return {
-      // Wide Q4_K and Q5_K GLU (outputs >= 8192) now beat decomposed MMVQ+SwiGLU
-      // across 2..4 rows on GB10 via VecQMmaKernel (rows 5..8 still split via the
+      // Wide Q4_K and Q5_K GLU (outputs >= 8192) beat decomposed MMVQ+SwiGLU
+      // on GB10 via VecQMmaKernel (Q4_K through 8 rows: 472.68 us vs 475.37 us
+      // before SwiGLU on 5120x17408; narrower outputs still split via the
       // general rows below).
+      VecQGluRow(Encoding::kQ4_K, 5, 8, 472680, 475370, kWide),
       VecQGluRow(Encoding::kQ6_K, 3, 8, 148290, 134110, kWide),
       VecQGluRow(Encoding::kQ4_0, 6, 8, 95120, 89980),
       VecQGluRow(Encoding::kQ4_1, 7, 8, 101830, 92560),

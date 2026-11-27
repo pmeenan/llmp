@@ -71,6 +71,25 @@ ir::TensorId EmitDynamicConvSide(ir::Builder& b, std::span<const SegmentRows> se
   const std::uint64_t groups = conv.groups();
   const ir::TensorDesc dd = Desc(b, d);
   const std::uint64_t rows = dd.ne(1);
+  if (!segments.empty() && segments[0].rows > 0 && conv.taps > 0 && conv.group > 0 &&
+      segments.size() * segments[0].rows == rows) {
+    bool uniform = true;
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+      if (segments[s].rows != segments[0].rows || segments[s].first_row != s * segments[0].rows) {
+        uniform = false;
+        break;
+      }
+    }
+    if (uniform) {
+      return b
+          .Fused(ir::FusedKind::kDynamicConv, std::array{v, d, base},
+                 ir::DynamicConvParams{.side = side,
+                                       .taps = conv.taps,
+                                       .group = conv.group,
+                                       .seg_rows = segments[0].rows})
+          .ids[0];
+    }
+  }
   ir::TensorId out{};
   for (std::uint32_t t = 0; t < conv.taps; ++t) {
     const std::uint64_t at = (std::uint64_t{side} * conv.taps) + t;

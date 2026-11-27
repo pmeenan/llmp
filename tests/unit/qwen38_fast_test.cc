@@ -2129,13 +2129,17 @@ TEST_F(Qwen38FastTest, GdnStepIsTheColumnsRecurrenceInPlace) {
     ggml_tensor* state_ref = leaf(state_h, d, d, heads);
     ggml_tensor* state = leaf(state_h, d, d, heads);
     ggml_tensor* state_read = leaf(state_h, d, d, heads);
+    ggml_tensor* state_commit = leaf(state_h, d, d, heads);
     ggml_tensor* ref = ggml_gated_delta_net(c(), q, k, v, g, beta, state_ref, 1);
     ggml_tensor* step = kg::GdnStep(c(), q, k, v, g, beta, state);
     // A verify's: the same output, the state read and left as it was.
     ggml_tensor* read = kg::GdnStep(c(), q, k, v, g, beta, state_read, false);
-    Run({ref, step, read});
+    // A commit's: skips q/attn, writes bit-identical state.
+    ggml_tensor* commit = kg::GdnStep(c(), q, k, v, g, beta, state_commit, true, true);
+    Run({ref, step, read, commit});
     EXPECT_EQ(Download(read), Download(step)) << what;
     EXPECT_EQ(Download(state_read), state_h) << what;
+    EXPECT_EQ(Download(state_commit), Download(state)) << what;
     EXPECT_EQ(PlannedFor(ref), kg::kGatedDeltaNetColumnsName) << what;
     EXPECT_EQ(PlannedFor(step), kg::kGdnStepName) << what;
     const auto ref_h = Download(ref);

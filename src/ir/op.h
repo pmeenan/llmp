@@ -879,7 +879,8 @@ struct GdnHistoryParams {
 
 struct GdnStepParams {
   bool write = false;
-  std::array<std::uint8_t, 3> reserved{};
+  bool state_only = false;
+  std::array<std::uint8_t, 2> reserved{};
 };
 
 // The owner cohort's convolution (kGdnOwnersConv): each owner's kGdnConv
@@ -1060,6 +1061,15 @@ struct ShortConvParams {
   std::array<std::uint8_t, 2> reserved{};
 };
 
+// Dynamic grouped causal convolution side (components/dynamic_conv.cc):
+// inputs (v [W, R], d [2 * taps * (W / group), R], base [W, taps, 2]) F32.
+struct DynamicConvParams {
+  std::uint32_t side = 0;
+  std::uint32_t taps = 0;
+  std::uint32_t group = 0;
+  std::uint32_t seg_rows = 0;
+};
+
 // What a step input (a kInput leaf of Role::kInput) holds where a pass
 // reads it as more than its values: its parameters, which the graph's
 // digest includes (names it does not). kNone: nothing beyond its format.
@@ -1103,8 +1113,10 @@ static_assert(
     kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> &&
     kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
     kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
-    kIsParams<ShortConvParams> && kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> &&
-    kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
+    kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> && kIsParams<SsmGateNormParams> &&
+    kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> &&
+    kIsParams<FwhtParams>);
+static_assert(sizeof(DynamicConvParams) == 16);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&

@@ -58,13 +58,13 @@ __device__ __forceinline__ float4 Int8x4ToFloat4(std::uint32_t word) {
                      __uint_as_float(__byte_perm(u, kMagic, 0x7543U)) - kBias);
 }
 
-// Block-per-output-row F32-activation Q8_0 kernel (4 warps = 128 threads/block,
-// 4 threads per 32-element block_q8_0 -> 32 contiguous blocks / 1,088 B per
-// iteration). Double-buffered packed uint2 codes, zero-I2F PRMT+FADD decode,
-// factored per-block scale, GB10 L2 prefetch, and deterministic row-invariant
-// summation across C1..C4.
-template <int Cols, bool Pdl>
-__global__ void __launch_bounds__(128) Q8BlockRowKernel(const Args a) {
+// Block-per-output-row F32-activation Q8_0 kernel (Warps * 32 threads/block,
+// 4 threads per 32-element block_q8_0). Double-buffered packed uint2 codes,
+// zero-I2F PRMT+FADD decode, factored per-block scale, GB10 L2 prefetch, and
+// deterministic row-invariant summation across C1..C4.
+template <int Cols, int Warps, bool ExactRows, bool Pdl>
+__global__ void __launch_bounds__(Warps * 32) Q8BlockRowKernel(const Args a) {
+  constexpr std::uint32_t kBlocksPerIter = static_cast<std::uint32_t>(Warps * 8);
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
   const std::uint32_t warp = tid >> 5U;
@@ -86,13 +86,6 @@ __global__ void __launch_bounds__(128) Q8BlockRowKernel(const Args a) {
 #endif
     asm volatile("" : : : "memory");
   }
-  const float* xrow[Cols];
-#pragma unroll
-  for (int t = 0; t < Cols; ++t) {
-    xrow[t] = (static_cast<std::uint32_t>(t) < a.rows)
-                  ? (a.x + (static_cast<std::uint64_t>(t) * a.x_stride))
-                  : nullptr;
-  }
   float acc[Cols];
 #pragma unroll
   for (int t = 0; t < Cols; ++t) acc[t] = 0.0f;
@@ -102,10 +95,10 @@ __global__ void __launch_bounds__(128) Q8BlockRowKernel(const Args a) {
     uint2 cur_q;
     float cur_d;
     LoadQ8HalfBlock(wrow, kb, word, cur_q, cur_d);
-    if (kb + 32U < blocks) PrefetchQ8BlockL2(wrow, kb + 32U);
-    for (; kb < blocks; kb += 32U) {
-      const std::uint32_t next_kb = kb + 32U;
-      if (kb + 64U < blocks) PrefetchQ8BlockL2(wrow, kb + 64U);
+    if (kb + kBlocksPerIter < blocks) PrefetchQ8BlockL2(wrow, kb + kBlocksPerIter);
+    for (; kb < blocks; kb += kBlocksPerIter) {
+      const std::uint32_t next_kb = kb + kBlocksPerIter;
+      if (kb + (2U * kBlocksPerIter) < blocks) PrefetchQ8BlockL2(wrow, kb + (2U * kBlocksPerIter));
       uint2 nxt_q;
       float nxt_d;
       if (next_kb < blocks) {
@@ -116,8 +109,9 @@ __global__ void __launch_bounds__(128) Q8BlockRowKernel(const Args a) {
       const std::uint32_t x_off = (kb * kQ8_0Block) + (word * 4U);
 #pragma unroll
       for (int t = 0; t < Cols; ++t) {
-        if (xrow[t] != nullptr) {
-          const auto* xp = reinterpret_cast<const float4*>(xrow[t] + x_off);
+        if (ExactRows || static_cast<std::uint32_t>(t) < a.rows) {
+          const auto* xp = reinterpret_cast<const float4*>(
+              a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + x_off);
           const float4 xv0 = __ldg(xp);
           const float4 xv1 = __ldg(xp + 1);
           float s = fmaf(w0.x, xv0.x, 0.0f);
@@ -142,10 +136,10 @@ __global__ void __launch_bounds__(128) Q8BlockRowKernel(const Args a) {
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
   }
-  __shared__ float smem[4][Cols];
+  __shared__ float smem[Warps][Cols];
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
-    if (static_cast<std::uint32_t>(t) < a.rows) {
+    if (ExactRows || static_cast<std::uint32_t>(t) < a.rows) {
       const float ws = WarpSum(acc[t]);
       if (lane == 0) smem[warp][t] = ws;
     }
@@ -155,21 +149,147 @@ __global__ void __launch_bounds__(128) Q8BlockRowKernel(const Args a) {
     const float scale = RowScale(a.w, row);
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
-      if (static_cast<std::uint32_t>(t) < a.rows) {
-        const float total = smem[0][t] + smem[1][t] + smem[2][t] + smem[3][t];
+      if (ExactRows || static_cast<std::uint32_t>(t) < a.rows) {
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < Warps; ++w) total += smem[w][t];
         a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = total * scale;
       }
     }
   }
 }
 
-template <int Cols>
-Status LaunchQ8BlockRow(const Args& a, Stream stream) {
-  const dim3 grid(a.outputs);
-  const dim3 block(128U);
+// Two output rows per block for multi-column F32-activation Q8_0: loads each
+// activation float4 pair once and reuses it across both rows, halving F32
+// activation L1/L2 traffic while preserving bit-exact per-row arithmetic and
+// 4-warp reduction order with Q8BlockRowKernel<Cols, 4>.
+template <int Cols, bool Pdl>
+__global__ void __launch_bounds__(128) Q8BlockRow2Kernel(const Args a) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t warp = tid >> 5U;
+  const std::uint32_t n0 = 2U * blockIdx.x;
+  if (n0 + 1U >= a.outputs) {
+    return;
+  }
+  const std::uint32_t row0 = a.first + n0;
+  const std::uint32_t blocks = a.w.k / kQ8_0Block;
+  const std::uint32_t word = 2U * (tid & 3U);
+  const std::uint8_t* wrow0 = a.w.data + (static_cast<std::uint64_t>(row0) * a.w.row_bytes);
+  const std::uint8_t* wrow1 = wrow0 + a.w.row_bytes;
+  if constexpr (Pdl) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if ((tid >> 2U) < blocks) {
+      const std::uint64_t off = (static_cast<std::uint64_t>(tid >> 2U) * kQ8_0BlockBytes) + 2U;
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(wrow0 + off));
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(wrow1 + off));
+    }
+    cudaGridDependencySynchronize();
+#endif
+    asm volatile("" : : : "memory");
+  }
+  float acc0[Cols];
+  float acc1[Cols];
+#pragma unroll
+  for (int t = 0; t < Cols; ++t) {
+    acc0[t] = 0.0f;
+    acc1[t] = 0.0f;
+  }
+
+  std::uint32_t kb = tid >> 2U;
+  if (kb < blocks) {
+    uint2 cur_q0, cur_q1;
+    float cur_d0, cur_d1;
+    LoadQ8HalfBlock(wrow0, kb, word, cur_q0, cur_d0);
+    LoadQ8HalfBlock(wrow1, kb, word, cur_q1, cur_d1);
+    if (kb + 32U < blocks) {
+      PrefetchQ8BlockL2(wrow0, kb + 32U);
+      PrefetchQ8BlockL2(wrow1, kb + 32U);
+    }
+    for (; kb < blocks; kb += 32U) {
+      const std::uint32_t next_kb = kb + 32U;
+      if (kb + 64U < blocks) {
+        PrefetchQ8BlockL2(wrow0, kb + 64U);
+        PrefetchQ8BlockL2(wrow1, kb + 64U);
+      }
+      uint2 nxt_q0, nxt_q1;
+      float nxt_d0, nxt_d1;
+      if (next_kb < blocks) {
+        LoadQ8HalfBlock(wrow0, next_kb, word, nxt_q0, nxt_d0);
+        LoadQ8HalfBlock(wrow1, next_kb, word, nxt_q1, nxt_d1);
+      }
+      const float4 w00 = Int8x4ToFloat4(cur_q0.x);
+      const float4 w01 = Int8x4ToFloat4(cur_q0.y);
+      const float4 w10 = Int8x4ToFloat4(cur_q1.x);
+      const float4 w11 = Int8x4ToFloat4(cur_q1.y);
+      const std::uint32_t x_off = (kb * kQ8_0Block) + (word * 4U);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        const auto* xp = reinterpret_cast<const float4*>(
+            a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + x_off);
+        const float4 xv0 = __ldg(xp);
+        const float4 xv1 = __ldg(xp + 1);
+        float s0 = fmaf(w00.x, xv0.x, 0.0f);
+        s0 = fmaf(w00.y, xv0.y, s0);
+        s0 = fmaf(w00.z, xv0.z, s0);
+        s0 = fmaf(w00.w, xv0.w, s0);
+        s0 = fmaf(w01.x, xv1.x, s0);
+        s0 = fmaf(w01.y, xv1.y, s0);
+        s0 = fmaf(w01.z, xv1.z, s0);
+        s0 = fmaf(w01.w, xv1.w, s0);
+        acc0[t] = fmaf(cur_d0, s0, acc0[t]);
+
+        float s1 = fmaf(w10.x, xv0.x, 0.0f);
+        s1 = fmaf(w10.y, xv0.y, s1);
+        s1 = fmaf(w10.z, xv0.z, s1);
+        s1 = fmaf(w10.w, xv0.w, s1);
+        s1 = fmaf(w11.x, xv1.x, s1);
+        s1 = fmaf(w11.y, xv1.y, s1);
+        s1 = fmaf(w11.z, xv1.z, s1);
+        s1 = fmaf(w11.w, xv1.w, s1);
+        acc1[t] = fmaf(cur_d1, s1, acc1[t]);
+      }
+      if (next_kb < blocks) {
+        cur_q0 = nxt_q0;
+        cur_d0 = nxt_d0;
+        cur_q1 = nxt_q1;
+        cur_d1 = nxt_d1;
+      }
+    }
+  }
+  if constexpr (Pdl) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+  }
+  __shared__ float smem[2][4][Cols];
+#pragma unroll
+  for (int t = 0; t < Cols; ++t) {
+    const float ws0 = WarpSum(acc0[t]);
+    const float ws1 = WarpSum(acc1[t]);
+    if (lane == 0) {
+      smem[0][warp][t] = ws0;
+      smem[1][warp][t] = ws1;
+    }
+  }
+  __syncthreads();
+  if (tid < 2U) {
+    const std::uint32_t r = tid;
+    const float scale = RowScale(a.w, row0 + r);
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      const float total = smem[r][0][t] + smem[r][1][t] + smem[r][2][t] + smem[r][3][t];
+      a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n0 + r] = total * scale;
+    }
+  }
+}
+
+template <typename KernelPdl, typename KernelPlain>
+Status LaunchWithPdl(KernelPdl kpdl, KernelPlain kplain, dim3 grid, dim3 block, const Args& a,
+                     Stream stream) {
   auto* s = static_cast<cudaStream_t>(stream);
   cudaFuncAttributes attributes{};
-  const cudaError_t queried = cudaFuncGetAttributes(&attributes, Q8BlockRowKernel<Cols, true>);
+  const cudaError_t queried = cudaFuncGetAttributes(&attributes, kpdl);
   if (queried != cudaSuccess) {
     return std::unexpected(std::string("llmp.decode.vector.pdl attributes: ") +
                            cudaGetErrorString(queried));
@@ -184,24 +304,43 @@ Status LaunchQ8BlockRow(const Args& a, Stream stream) {
     config.stream = s;
     config.attrs = &attribute;
     config.numAttrs = 1;
-    const cudaError_t launched = cudaLaunchKernelEx(&config, Q8BlockRowKernel<Cols, true>, a);
+    const cudaError_t launched = cudaLaunchKernelEx(&config, kpdl, a);
     if (launched != cudaSuccess) {
       return std::unexpected(std::string("llmp.decode.vector.pdl launch: ") +
                              cudaGetErrorString(launched));
     }
     return Launched("llmp.decode.vector.pdl");
   }
-  Q8BlockRowKernel<Cols, false><<<grid, block, 0, s>>>(a);
+  kplain<<<grid, block, 0, s>>>(a);
   return Launched("llmp.decode.vector");
+}
+
+template <int Cols, bool ExactRows>
+Status LaunchQ8BlockRow(const Args& a, Stream stream) {
+  if constexpr (ExactRows && Cols >= 2 && Cols <= 4) {
+    if (a.outputs >= 512U && (a.outputs & 1U) == 0U) {
+      return LaunchWithPdl(Q8BlockRow2Kernel<Cols, true>, Q8BlockRow2Kernel<Cols, false>,
+                           dim3(a.outputs / 2U), dim3(128U), a, stream);
+    }
+  }
+  if (a.outputs <= 256U && a.w.k >= 2048U) {
+    return LaunchWithPdl(Q8BlockRowKernel<Cols, 8, ExactRows, true>,
+                         Q8BlockRowKernel<Cols, 8, ExactRows, false>, dim3(a.outputs), dim3(256U),
+                         a, stream);
+  }
+  return LaunchWithPdl(Q8BlockRowKernel<Cols, 4, ExactRows, true>,
+                       Q8BlockRowKernel<Cols, 4, ExactRows, false>, dim3(a.outputs), dim3(128U), a,
+                       stream);
 }
 
 Status LaunchQ8Vector(const Args& a, Stream stream) {
   if (a.outputs == 0U || a.rows == 0U) return Launched("llmp.decode.vector");
-  if (a.rows <= 1U) return LaunchQ8BlockRow<1>(a, stream);
-  if (a.rows <= 2U) return LaunchQ8BlockRow<2>(a, stream);
-  if (a.rows <= 4U) return LaunchQ8BlockRow<4>(a, stream);
-  if (a.rows <= 8U) return LaunchQ8BlockRow<8>(a, stream);
-  return LaunchQ8BlockRow<16>(a, stream);
+  if (a.rows == 1U) return LaunchQ8BlockRow<1, true>(a, stream);
+  if (a.rows == 2U) return LaunchQ8BlockRow<2, true>(a, stream);
+  if (a.rows == 3U) return LaunchQ8BlockRow<3, true>(a, stream);
+  if (a.rows == 4U) return LaunchQ8BlockRow<4, true>(a, stream);
+  if (a.rows <= 8U) return LaunchQ8BlockRow<8, false>(a, stream);
+  return LaunchQ8BlockRow<16, false>(a, stream);
 }
 
 constexpr DecoderKernels kQ8_0 = [] {

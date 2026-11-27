@@ -175,6 +175,7 @@ constinit std::array kTagTanhGateMix = std::to_array("llmp.tanh_gate_mix");
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
 constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
+constinit std::array kTagDynamicConv = std::to_array("llmp.dynamic_conv");
 constinit std::array kTagBiasedAttn = std::to_array("llmp.attn.biased");
 constinit std::array kTagStatelessAttn = std::to_array("llmp.attn.stateless");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
@@ -355,6 +356,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
       {kTagRelu2.data(), LlmpOp::kRelu2},
       {kTagShortConv.data(), LlmpOp::kShortConv},
+      {kTagDynamicConv.data(), LlmpOp::kDynamicConv},
       {kTagBiasedAttn.data(), LlmpOp::kBiasedAttn},
       {kTagStatelessAttn.data(), LlmpOp::kStatelessAttn},
       {kTagSelect.data(), LlmpOp::kSelect},
@@ -888,10 +890,11 @@ ggml_tensor* GdnGates(ggml_context* context, ggml_tensor* alpha, ggml_tensor* be
 }
 
 ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
-                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool write_state) {
+                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool write_state,
+                     bool state_only) {
   return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], v->ne[2], 1},
                          {q, k, v, g, beta, state}, kTagGdnStep.data()),
-                  {write_state ? 0 : 1});
+                  {write_state ? 0 : 1, (write_state && state_only) ? 1 : 0});
 }
 
 ggml_tensor* Q16_0Decode(ggml_context* context, ggml_tensor* src) {
@@ -6347,6 +6350,51 @@ ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
   WithInts(node, {0, static_cast<std::int32_t>(histories.size()),
                   static_cast<std::int32_t>(dynamic_heads), residual ? 1 : 0});
   return WithFloat(node, 0, scale);
+}
+
+ggml_tensor* DynamicConv(ggml_context* context, ggml_tensor* v, ggml_tensor* d, ggml_tensor* base,
+                         std::uint32_t side, std::uint32_t taps, std::uint32_t group,
+                         std::uint32_t seg_rows) {
+  if (v == nullptr || d == nullptr || base == nullptr) return nullptr;
+  return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], 1, 1}, {v, d, base},
+                         kTagDynamicConv.data()),
+                  {static_cast<std::int32_t>(side), static_cast<std::int32_t>(taps),
+                   static_cast<std::int32_t>(group), static_cast<std::int32_t>(seg_rows)});
+}
+
+std::expected<void, KernelFailure> CheckDynamicConv(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kDynamicConv, 3); !checked) return checked;
+  const int side = LlmpOpInt(node, 0);
+  const int taps = LlmpOpInt(node, 1);
+  const int group = LlmpOpInt(node, 2);
+  const int seg_rows = LlmpOpInt(node, 3);
+  if (side < 0 || side > 1 || taps <= 0 || group <= 0 || seg_rows <= 0) {
+    return Rejected("dynamic_conv requires side in {0,1} and positive taps, group, seg_rows");
+  }
+  const ggml_tensor* v = node->src[0];
+  const ggml_tensor* d = node->src[1];
+  const ggml_tensor* base = node->src[2];
+  if (AnyEmpty({node, v, d, base}) || !AllSane({node, v, d, base}) ||
+      !AllCurrent({node, v, d, base})) {
+    return Rejected("empty, unmeasurable or stale dynamic_conv");
+  }
+  const std::int64_t width = v->ne[0];
+  const std::int64_t rows = v->ne[1];
+  if (!IsF32(v) || !IsF32(d) || !IsF32(base) || !IsF32(node) || !Shaped(v, width, rows, 1) ||
+      !Shaped(node, width, rows, 1) || width % group != 0 || rows % seg_rows != 0 ||
+      !Shaped(d, 2 * std::int64_t{taps} * (width / group), rows, 1) ||
+      !Shaped(base, width, taps, 2) || std::cmp_greater(width, kInt32Max) ||
+      std::cmp_greater(rows, kInt32Max) || std::cmp_greater(ggml_nelements(node), kInt32Max)) {
+    return Rejected("dynamic_conv expects F32 [W, R], [2*taps*(W/group), R], [W, taps, 2]");
+  }
+  if (!Packed(v) || !Packed(d) || !Packed(base) || !Packed(node) || !Aligned(v, 4) ||
+      !Aligned(d, 4) || !Aligned(base, 4) || !Aligned(node, 4)) {
+    return Rejected("dynamic_conv requires packed aligned F32 operands");
+  }
+  if (!Disjoint(node, v, false) || !Disjoint(node, d, false) || !Disjoint(node, base, false)) {
+    return Rejected("dynamic_conv output overlaps an operand");
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node) {
