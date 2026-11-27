@@ -403,6 +403,13 @@ struct GroupedProduct {
   const std::int32_t* offsets = nullptr;
   const std::int32_t* pair_rows = nullptr;
   const std::int32_t* pair_out = nullptr;
+  // Optional compacted device tile-descriptor table from PrepareResidentRoute
+  // (tile_descs[0..*tile_count - 1], each of height tile_m). When set and
+  // tile_m matches the pipe tile height, AffineGroupedPipeKernel launches
+  // directly over the compacted tile list with zero empty expert CTAs.
+  const GroupedTileDesc* tile_descs = nullptr;
+  const std::uint32_t* tile_count = nullptr;
+  std::uint32_t tile_m = 0;
   std::uint64_t pairs = 0;
   const float* x = nullptr;
   const void* x_bf16 =

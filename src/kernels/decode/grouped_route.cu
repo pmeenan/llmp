@@ -11,6 +11,8 @@ namespace llmp::kernels::decode {
 namespace {
 
 constexpr unsigned kThreads = 512;
+constexpr unsigned kMultiThreads = 256;
+constexpr unsigned kMaxMultiBlocks = 64;
 
 __device__ const std::uint8_t* Moved(const std::uint8_t* p, std::uint64_t pitch, std::uint32_t e) {
   return p == nullptr ? nullptr : p + (static_cast<std::uint64_t>(e) * pitch);
@@ -29,15 +31,27 @@ __device__ Operand MovedOperand(Operand d, std::uint64_t data, std::uint64_t sca
   return d;
 }
 
+__device__ void ZeroDroppedRow(const ResidentRoute& r, std::uint32_t p) {
+  if (r.y != nullptr) {
+    for (std::uint32_t i = 0; i < r.y_outputs; ++i)
+      r.y[(static_cast<std::uint64_t>(p) * r.y_stride) + i] = 0.0F;
+  } else if (r.y_bf16 != nullptr) {
+    auto* const yb = static_cast<std::uint16_t*>(r.y_bf16);
+    for (std::uint32_t i = 0; i < r.y_outputs; ++i)
+      yb[(static_cast<std::uint64_t>(p) * r.y_stride) + i] = 0U;
+  }
+}
+
 __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
   __shared__ std::int32_t count[kMaxResidentExperts];
   __shared__ std::int32_t cursor[kMaxResidentExperts];
   // A group's index fits 16 bits (kMaxResidentExperts), which keeps the
-  // block within 48 KiB of static shared memory.
+  // block within 48 KiB of static shared memory (46 KiB total with tiles[]).
   __shared__ std::int16_t slot[kMaxResidentExperts];
   static_assert(kMaxResidentExperts <= 32768);
   __shared__ std::int32_t active[kThreads];
   __shared__ std::int32_t runs[kThreads];
+  __shared__ std::uint32_t tiles[kThreads];
   const std::uint32_t pairs = r.used * r.tokens;
   for (std::uint32_t e = threadIdx.x; e < r.experts; e += blockDim.x) count[e] = 0;
   __syncthreads();
@@ -47,30 +61,41 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     if (e >= 0 && static_cast<std::uint32_t>(e) < r.experts) atomicAdd(&count[e], 1);
   }
   __syncthreads();
-  // Each thread's run of experts: its active experts and their pairs, then
-  // an inclusive scan of both over the block, in expert order.
+  // Each thread's run of experts: its active experts, their pairs, and their
+  // tiles, then an inclusive scan over the block in expert order.
+  const bool emit_tiles = (r.tile_descs != nullptr);
   const std::uint32_t per = (r.experts + kThreads - 1) / kThreads;
   const std::uint32_t first = min(r.experts, threadIdx.x * per);
   const std::uint32_t last = min(r.experts, first + per);
   std::int32_t mine = 0, mine_pairs = 0;
+  std::uint32_t mine_tiles = 0;
   for (std::uint32_t e = first; e < last; ++e)
     if (count[e] > 0) {
       ++mine;
       mine_pairs += count[e];
+      if (emit_tiles) {
+        mine_tiles += (static_cast<std::uint32_t>(count[e]) + r.tile_m - 1U) / r.tile_m;
+      }
     }
   active[threadIdx.x] = mine;
   runs[threadIdx.x] = mine_pairs;
+  tiles[threadIdx.x] = mine_tiles;
   __syncthreads();
   for (unsigned offset = 1; offset < kThreads; offset <<= 1U) {
     const std::int32_t a = threadIdx.x >= offset ? active[threadIdx.x - offset] : 0;
     const std::int32_t n = threadIdx.x >= offset ? runs[threadIdx.x - offset] : 0;
+    const std::uint32_t ti = threadIdx.x >= offset ? tiles[threadIdx.x - offset] : 0U;
     __syncthreads();
     active[threadIdx.x] += a;
     runs[threadIdx.x] += n;
+    tiles[threadIdx.x] += ti;
     __syncthreads();
   }
+  const auto used_groups = min(static_cast<std::uint32_t>(active[kThreads - 1]), r.groups);
+  const std::int32_t total = runs[kThreads - 1];
   std::uint32_t c = static_cast<std::uint32_t>(active[threadIdx.x] - mine);
   std::int32_t at = runs[threadIdx.x] - mine_pairs;
+  std::uint32_t tile_idx = tiles[threadIdx.x] - mine_tiles;
   for (std::uint32_t e = first; e < last; ++e) {
     slot[e] = -1;
     if (count[e] == 0 || c >= r.groups) continue;
@@ -83,31 +108,148 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
       r.second_descriptors[c] = MovedOperand(r.second_first, r.second_data_pitch,
                                              r.second_scales_pitch, r.second_tensor_scale_pitch,
                                              r.second_biases_pitch, r.second_input_order_pitch, e);
+    if (emit_tiles) {
+      const auto cnt = static_cast<std::uint32_t>(count[e]);
+      for (std::uint32_t off = 0; off < cnt; off += r.tile_m) {
+        const std::uint32_t m_cnt = min(r.tile_m, cnt - off);
+        r.tile_descs[tile_idx++] = GroupedTileDesc{
+            .group = c, .m_start = static_cast<std::uint32_t>(at) + off, .m_count = m_cnt,
+            .pad = 0U};
+      }
+      if (c + 1U == used_groups) *r.tile_count = tile_idx;
+    }
     at += count[e];
     ++c;
   }
-  const auto used_groups = min(static_cast<std::uint32_t>(active[kThreads - 1]), r.groups);
-  const std::int32_t total = runs[kThreads - 1];
   for (std::uint32_t g = used_groups + threadIdx.x; g < r.groups; g += blockDim.x) {
     r.offsets[g] = total;
     r.descriptors[g] = Operand{};
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
   }
-  if (threadIdx.x == 0) r.offsets[r.groups] = total;
+  if (threadIdx.x == 0) {
+    r.offsets[r.groups] = total;
+    if (emit_tiles && used_groups == 0U) *r.tile_count = 0U;
+  }
   __syncthreads();
   for (std::uint32_t p = threadIdx.x; p < pairs; p += blockDim.x) {
     const std::uint32_t t = p / r.used, j = p % r.used;
     const std::int32_t e = r.ids[(static_cast<std::uint64_t>(t) * r.ids_stride) + j];
     if (e < 0 || static_cast<std::uint32_t>(e) >= r.experts || slot[e] < 0) {
       // A dropped pair's output row reads as zeros, not stale values.
-      if (r.y != nullptr) {
-        for (std::uint32_t i = 0; i < r.y_outputs; ++i)
-          r.y[(static_cast<std::uint64_t>(p) * r.y_stride) + i] = 0.0F;
-      } else if (r.y_bf16 != nullptr) {
-        auto* const yb = static_cast<std::uint16_t*>(r.y_bf16);
-        for (std::uint32_t i = 0; i < r.y_outputs; ++i)
-          yb[(static_cast<std::uint64_t>(p) * r.y_stride) + i] = 0U;
+      ZeroDroppedRow(r, p);
+      continue;
+    }
+    const std::int32_t at_pair = atomicAdd(&cursor[e], 1);
+    r.pair_rows[at_pair] = static_cast<std::int32_t>(r.per_slot_input ? p : t);
+    r.pair_out[at_pair] = static_cast<std::int32_t>(p);
+  }
+}
+
+__global__ void __launch_bounds__(kMultiThreads) RouteHistogramKernel(const ResidentRoute r) {
+  __shared__ std::int32_t local_count[kMaxResidentExperts];
+  for (std::uint32_t e = threadIdx.x; e < r.experts; e += blockDim.x) local_count[e] = 0;
+  __syncthreads();
+  const std::uint32_t pairs = r.used * r.tokens;
+  const std::uint32_t stride = gridDim.x * blockDim.x;
+  for (std::uint32_t p = (blockIdx.x * blockDim.x) + threadIdx.x; p < pairs; p += stride) {
+    const std::uint32_t t = p / r.used, j = p % r.used;
+    const std::int32_t e = r.ids[(static_cast<std::uint64_t>(t) * r.ids_stride) + j];
+    if (e >= 0 && static_cast<std::uint32_t>(e) < r.experts) atomicAdd(&local_count[e], 1);
+  }
+  __syncthreads();
+  for (std::uint32_t e = threadIdx.x; e < r.experts; e += blockDim.x) {
+    const std::int32_t c = local_count[e];
+    if (c > 0) atomicAdd(&r.work_counts[e], c);
+  }
+}
+
+__global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const ResidentRoute r) {
+  __shared__ std::int32_t active[kThreads];
+  __shared__ std::int32_t runs[kThreads];
+  __shared__ std::uint32_t tiles[kThreads];
+  const std::int32_t* const count = r.work_counts;
+  std::int32_t* const cursor = r.work_counts + r.experts;
+  const bool emit_tiles = (r.tile_descs != nullptr);
+  const std::uint32_t per = (r.experts + kThreads - 1) / kThreads;
+  const std::uint32_t first = min(r.experts, threadIdx.x * per);
+  const std::uint32_t last = min(r.experts, first + per);
+  std::int32_t mine = 0, mine_pairs = 0;
+  std::uint32_t mine_tiles = 0;
+  for (std::uint32_t e = first; e < last; ++e) {
+    const std::int32_t cnt = count[e];
+    if (cnt > 0) {
+      ++mine;
+      mine_pairs += cnt;
+      if (emit_tiles) {
+        mine_tiles += (static_cast<std::uint32_t>(cnt) + r.tile_m - 1U) / r.tile_m;
       }
+    }
+  }
+  active[threadIdx.x] = mine;
+  runs[threadIdx.x] = mine_pairs;
+  tiles[threadIdx.x] = mine_tiles;
+  __syncthreads();
+  for (unsigned offset = 1; offset < kThreads; offset <<= 1U) {
+    const std::int32_t a = threadIdx.x >= offset ? active[threadIdx.x - offset] : 0;
+    const std::int32_t n = threadIdx.x >= offset ? runs[threadIdx.x - offset] : 0;
+    const std::uint32_t ti = threadIdx.x >= offset ? tiles[threadIdx.x - offset] : 0U;
+    __syncthreads();
+    active[threadIdx.x] += a;
+    runs[threadIdx.x] += n;
+    tiles[threadIdx.x] += ti;
+    __syncthreads();
+  }
+  const auto used_groups = min(static_cast<std::uint32_t>(active[kThreads - 1]), r.groups);
+  const std::int32_t total = runs[kThreads - 1];
+  std::uint32_t c = static_cast<std::uint32_t>(active[threadIdx.x] - mine);
+  std::int32_t at = runs[threadIdx.x] - mine_pairs;
+  std::uint32_t tile_idx = tiles[threadIdx.x] - mine_tiles;
+  for (std::uint32_t e = first; e < last; ++e) {
+    const std::int32_t cnt = count[e];
+    cursor[e] = -1;
+    if (cnt == 0 || c >= r.groups) continue;
+    cursor[e] = at;
+    r.offsets[c] = at;
+    r.descriptors[c] = MovedOperand(r.first, r.data_pitch, r.scales_pitch, r.tensor_scale_pitch,
+                                    r.biases_pitch, r.input_order_pitch, e);
+    if (r.second_descriptors != nullptr) {
+      r.second_descriptors[c] = MovedOperand(r.second_first, r.second_data_pitch,
+                                             r.second_scales_pitch, r.second_tensor_scale_pitch,
+                                             r.second_biases_pitch, r.second_input_order_pitch, e);
+    }
+    if (emit_tiles) {
+      const auto ucnt = static_cast<std::uint32_t>(cnt);
+      for (std::uint32_t off = 0; off < ucnt; off += r.tile_m) {
+        const std::uint32_t m_cnt = min(r.tile_m, ucnt - off);
+        r.tile_descs[tile_idx++] = GroupedTileDesc{
+            .group = c, .m_start = static_cast<std::uint32_t>(at) + off, .m_count = m_cnt,
+            .pad = 0U};
+      }
+      if (c + 1U == used_groups) *r.tile_count = tile_idx;
+    }
+    at += cnt;
+    ++c;
+  }
+  for (std::uint32_t g = used_groups + threadIdx.x; g < r.groups; g += blockDim.x) {
+    r.offsets[g] = total;
+    r.descriptors[g] = Operand{};
+    if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
+  }
+  if (threadIdx.x == 0) {
+    r.offsets[r.groups] = total;
+    if (emit_tiles && used_groups == 0U) *r.tile_count = 0U;
+  }
+}
+
+__global__ void __launch_bounds__(kMultiThreads) RouteScatterKernel(const ResidentRoute r) {
+  const std::uint32_t pairs = r.used * r.tokens;
+  std::int32_t* const cursor = r.work_counts + r.experts;
+  const std::uint32_t stride = gridDim.x * blockDim.x;
+  for (std::uint32_t p = (blockIdx.x * blockDim.x) + threadIdx.x; p < pairs; p += stride) {
+    const std::uint32_t t = p / r.used, j = p % r.used;
+    const std::int32_t e = r.ids[(static_cast<std::uint64_t>(t) * r.ids_stride) + j];
+    if (e < 0 || static_cast<std::uint32_t>(e) >= r.experts || cursor[e] < 0) {
+      ZeroDroppedRow(r, p);
       continue;
     }
     const std::int32_t at_pair = atomicAdd(&cursor[e], 1);
@@ -125,10 +267,28 @@ Status PrepareResidentRoute(const ResidentRoute& r, Stream stream) {
       r.groups > (pairs < r.experts ? pairs : r.experts) || r.ids == nullptr ||
       r.ids_stride < r.used || r.descriptors == nullptr || r.offsets == nullptr ||
       r.pair_rows == nullptr || r.pair_out == nullptr ||
-      ((r.y != nullptr || r.y_bf16 != nullptr) && r.y_stride < r.y_outputs))
+      ((r.y != nullptr || r.y_bf16 != nullptr) && r.y_stride < r.y_outputs) ||
+      ((r.tile_descs != nullptr) != (r.tile_count != nullptr)) ||
+      (r.tile_descs != nullptr && r.tile_m == 0))
     return std::unexpected(std::format("grouped route: {} experts, {} used of {} tokens, {} groups",
                                        r.experts, r.used, r.tokens, r.groups));
-  RouteKernel<<<1, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(r);
+  auto* const s = static_cast<cudaStream_t>(stream);
+  if (pairs > kMultiCtaRouteMinPairs && r.work_counts != nullptr) {
+    const cudaError_t memset_err =
+        cudaMemsetAsync(r.work_counts, 0, static_cast<std::size_t>(r.experts) * sizeof(std::int32_t),
+                        s);
+    if (memset_err != cudaSuccess)
+      return std::unexpected(std::string("grouped route: ") + cudaGetErrorString(memset_err));
+    const std::uint64_t raw_blocks = (pairs + (kMultiThreads * 4ULL) - 1ULL) / (kMultiThreads * 4ULL);
+    const unsigned blocks =
+        static_cast<unsigned>(raw_blocks < 1ULL ? 1ULL
+                              : (raw_blocks > kMaxMultiBlocks ? kMaxMultiBlocks : raw_blocks));
+    RouteHistogramKernel<<<blocks, kMultiThreads, 0, s>>>(r);
+    RouteCompactAndTilesKernel<<<1, kThreads, 0, s>>>(r);
+    RouteScatterKernel<<<blocks, kMultiThreads, 0, s>>>(r);
+  } else {
+    RouteKernel<<<1, kThreads, 0, s>>>(r);
+  }
   const cudaError_t error = cudaGetLastError();
   if (error != cudaSuccess)
     return std::unexpected(std::string("grouped route: ") + cudaGetErrorString(error));

@@ -433,21 +433,41 @@ class Source final : public SelectedSource {
 // ------------------------------------------------------- resident experts
 
 std::uint64_t Align256(std::uint64_t n) { return (n + 255) / 256 * 256; }
-// The pool scratch a resident call takes: compact descriptors, offsets and
-// the two pair arrays, each 256-byte aligned.
+// The pool scratch a resident call takes: compact descriptors, offsets, the two
+// pair arrays, optional compacted tile-descriptor table + count for
+// AffineGroupedPipeKernel, and optional multi-CTA histogram/cursor scratch,
+// each 256-byte aligned.
 struct ResidentScratch {
   std::uint64_t groups = 0, descriptors = 0, offsets = 0, rows = 0, out = 0, bytes = 0;
+  std::uint64_t tile_descs = 0, tile_count = 0;
+  std::uint32_t tile_m = 0;
+  std::uint64_t work_counts = 0;
   std::uint64_t gather = 0, gather_bytes = 0;  // an act-order weight's gathered rows (D-133)
 };
 ResidentScratch ScratchOf(const Geometry& g) {
   ResidentScratch s;
   const std::uint64_t pairs = g.used * g.tokens;
-  s.groups = std::min<std::uint64_t>(pairs, g.format.shape.ne[2]);
+  const std::uint64_t experts = g.format.shape.ne[2];
+  s.groups = std::min<std::uint64_t>(pairs, experts);
   s.descriptors = 0;
   s.offsets = Align256(s.groups * sizeof(Operand));
   s.rows = s.offsets + Align256((s.groups + 1) * sizeof(std::int32_t));
   s.out = s.rows + Align256(pairs * sizeof(std::int32_t));
   s.bytes = s.out + Align256(pairs * sizeof(std::int32_t));
+  if (DecoderOf(g.format) == DecoderId::kAffineSplit && g.tokens > 16) {
+    s.tile_m = AffineGroupedPipeTileM(pairs, s.groups);
+    const std::uint64_t max_tiles = MaxGroupedTiles(pairs, s.groups, s.tile_m);
+    if (max_tiles > 0) {
+      s.tile_descs = s.bytes;
+      s.bytes = s.tile_descs + Align256(max_tiles * sizeof(GroupedTileDesc));
+      s.tile_count = s.bytes;
+      s.bytes = s.tile_count + Align256(sizeof(std::uint32_t));
+    }
+  }
+  if (pairs > kMultiCtaRouteMinPairs) {
+    s.work_counts = s.bytes;
+    s.bytes = s.work_counts + Align256(2 * experts * sizeof(std::int32_t));
+  }
   if (DecoderOf(g.format) == DecoderId::kAffinePermuted) {
     s.gather = s.bytes;
     s.gather_bytes = PermutedGroupedScratch(g.format.shape.ne[0], pairs);
@@ -538,6 +558,9 @@ class ResidentBoundCall final : public BoundSelectedCall {
                     .offsets = route_.offsets,
                     .pair_rows = route_.pair_rows,
                     .pair_out = route_.pair_out,
+                    .tile_descs = route_.tile_descs,
+                    .tile_count = route_.tile_count,
+                    .tile_m = route_.tile_m,
                     .pairs = g.tokens * g.used,
                     .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
                     .x_bf16 = g.x_bf16 ? DataOf(g.x) : nullptr,
@@ -572,7 +595,10 @@ class ResidentCall final : public SelectedCall {
   std::uint64_t host_bytes() const override {
     return 8192 + (geometry_.format.shape.ne[2] * sizeof(Operand));
   }
-  std::uint64_t launches() const override { return ScratchOf(geometry_).gather_bytes ? 3 : 2; }
+  std::uint64_t launches() const override {
+    const auto s = ScratchOf(geometry_);
+    return (s.work_counts != 0 ? 3U : 1U) + (s.gather_bytes != 0 ? 1U : 0U) + 1U;
+  }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
       SelectedWorkspace workspace) const override {
@@ -614,7 +640,23 @@ class ResidentCall final : public SelectedCall {
         .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
         .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
         .y_stride = g.format.shape.ne[1],
-        .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1])};
+        .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1]),
+        .tile_descs =
+            scratch.tile_descs != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<GroupedTileDesc*>(workspace.base + scratch.tile_descs)
+                : nullptr,
+        .tile_count =
+            scratch.tile_count != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<std::uint32_t*>(workspace.base + scratch.tile_count)
+                : nullptr,
+        .tile_m = scratch.tile_m,
+        .work_counts =
+            scratch.work_counts != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
+                : nullptr};
     if (g.lanes != 1 && g.lanes != g.used)
       return Reject("resident grouped input is neither a row a token nor a row a slot");
     Geometry bound = g;
@@ -672,6 +714,9 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                        .offsets = route_.offsets,
                        .pair_rows = route_.pair_rows,
                        .pair_out = route_.pair_out,
+                       .tile_descs = route_.tile_descs,
+                       .tile_count = route_.tile_count,
+                       .tile_m = route_.tile_m,
                        .pairs = g.tokens * g.used,
                        .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
                        .x_bf16 = g.x_bf16 ? DataOf(g.x) : nullptr,
@@ -709,7 +754,9 @@ class ResidentGluCall final : public SelectedCall {
   std::uint64_t host_bytes() const override {
     return 8192 + (2 * geometry_.gate.format.shape.ne[2] * sizeof(Operand));
   }
-  std::uint64_t launches() const override { return 2; }
+  std::uint64_t launches() const override {
+    return ScratchOf(geometry_.gate).work_counts != 0 ? 4U : 2U;
+  }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
       SelectedWorkspace workspace) const override {
@@ -762,7 +809,23 @@ class ResidentGluCall final : public SelectedCall {
         .second_scales_pitch = u->scales,
         .second_tensor_scale_pitch = u->tensor_scale,
         .second_biases_pitch = u->biases,
-        .second_input_order_pitch = u->input_order};
+        .second_input_order_pitch = u->input_order,
+        .tile_descs =
+            scratch.tile_descs != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<GroupedTileDesc*>(workspace.base + scratch.tile_descs)
+                : nullptr,
+        .tile_count =
+            scratch.tile_count != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<std::uint32_t*>(workspace.base + scratch.tile_count)
+                : nullptr,
+        .tile_m = scratch.tile_m,
+        .work_counts =
+            scratch.work_counts != 0
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<std::int32_t*>(workspace.base + scratch.work_counts)
+                : nullptr};
     if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
     GluGeometry bound_geometry = geometry_;
     bound_geometry.gate.by_rows = native->by_rows;

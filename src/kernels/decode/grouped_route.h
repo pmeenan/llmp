@@ -28,6 +28,9 @@
 namespace llmp::kernels::decode {
 
 inline constexpr std::uint32_t kMaxResidentExperts = 4096;
+// Above this pair count (with work_counts scratch supplied), route preparation
+// runs multi-CTA histogram and scatter passes around the expert compaction.
+inline constexpr std::uint32_t kMultiCtaRouteMinPairs = 4096;
 
 struct ResidentRoute {
   Operand first{};               // expert 0's operand
@@ -64,6 +67,15 @@ struct ResidentRoute {
   std::uint64_t second_tensor_scale_pitch = 0;
   std::uint64_t second_biases_pitch = 0;
   std::uint64_t second_input_order_pitch = 0;
+  // Optional compacted tile-descriptor table (tile_descs[0..*tile_count - 1],
+  // capacity MaxGroupedTiles(used * tokens, groups, tile_m)) for zero-empty-CTA
+  // grouped pipe launches. Both pointers must be set together with tile_m > 0.
+  GroupedTileDesc* tile_descs = nullptr;
+  std::uint32_t* tile_count = nullptr;
+  std::uint32_t tile_m = 0;
+  // Optional device scratch of 2 * experts I32 entries used by the multi-CTA
+  // histogram + scatter path when used * tokens > kMultiCtaRouteMinPairs.
+  std::int32_t* work_counts = nullptr;
 };
 
 // Queues the preparation on `stream`; refuses, with nothing queued, sizes the

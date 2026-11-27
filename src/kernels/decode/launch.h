@@ -119,6 +119,42 @@ constexpr std::uint32_t GroupedPipeSplit(std::uint32_t pairs, std::uint32_t expe
   return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(tiles, 1, 32));
 }
 
+// Compacted device tile descriptor emitted by PrepareResidentRoute for
+// AffineGroupedPipeKernel: one entry per non-empty BM-row tile of an active
+// expert group, aligned to 16 bytes for single uint4 read-only cache loads.
+struct alignas(16) GroupedTileDesc {
+  std::uint32_t group = 0;    // compacted group index in [0, groups)
+  std::uint32_t m_start = 0;  // first pair index in [offsets[group], offsets[group + 1])
+  std::uint32_t m_count = 0;  // pairs in this tile: min(tile_m, offsets[group + 1] - m_start)
+  std::uint32_t pad = 0;
+};
+static_assert(sizeof(GroupedTileDesc) == 16);
+
+// Exact worst-case number of tiles of height `tile_m` across at most `groups`
+// non-empty experts totaling at most `pairs` routed pairs:
+//   sum_{c < g} ceil(n_c / B) = g + sum floor((n_c - 1) / B)
+//                             <= g + floor((pairs - g) / B)
+//                             <= groups + floor((pairs - groups) / B).
+constexpr std::uint64_t MaxGroupedTiles(std::uint64_t pairs, std::uint64_t groups,
+                                        std::uint32_t tile_m) {
+  if (pairs == 0 || groups == 0 || tile_m == 0) return 0;
+  const std::uint64_t g = std::min(pairs, groups);
+  return g + ((pairs - g) / tile_m);
+}
+
+// AffineGroupedPipeKernel tile heights and wide-M (BM=128) selection threshold:
+// use BM=128 (2x4 warps) once mean pairs per group reaches 48, halving weight
+// reads for experts with 65..128 tokens (e.g. 512 experts x 40,960 pairs).
+inline constexpr std::uint32_t kAffineGroupedPipeBM = 64;
+inline constexpr std::uint32_t kAffineGroupedPipeBMWide = 128;
+inline constexpr std::uint32_t kAffineGroupedPipeWideMean = 48;
+
+constexpr std::uint32_t AffineGroupedPipeTileM(std::uint64_t pairs, std::uint64_t groups) {
+  return (groups != 0 && pairs >= groups * kAffineGroupedPipeWideMean)
+             ? kAffineGroupedPipeBMWide
+             : kAffineGroupedPipeBM;
+}
+
 // The decode products' kernel for a weight the tensor-core form takes
 // (4-bit affine, F11-2b; affine_tiles.h): kAuto lets the weight's shape
 // decide (N, K, the format and the device, never the rows: the
@@ -160,6 +196,9 @@ struct Args {
   const std::int32_t* offsets = nullptr;
   const std::int32_t* pair_rows = nullptr;
   const std::int32_t* pair_out = nullptr;
+  const GroupedTileDesc* tile_descs = nullptr;
+  const std::uint32_t* tile_count = nullptr;
+  std::uint32_t tile_m = 0;
   std::uint32_t experts_count = 0;
   std::uint32_t pairs = 0;
   std::uint32_t x_rows = 0;

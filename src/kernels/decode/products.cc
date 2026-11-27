@@ -1788,7 +1788,11 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   if (p.experts == nullptr || !Aligned(p.experts, alignof(Operand)) || p.offsets == nullptr ||
       p.pair_rows == nullptr || p.experts_count == 0 || p.experts_count > kMaxGridY ||
       p.outputs == 0 || p.first > n || p.outputs > n - p.first || p.pairs > kMaxRows ||
-      p.x_rows > kMaxRows || p.y_rows > kMaxRows) {
+      p.x_rows > kMaxRows || p.y_rows > kMaxRows ||
+      ((p.tile_descs != nullptr) != (p.tile_count != nullptr)) ||
+      (p.tile_descs != nullptr &&
+       (p.tile_m == 0 || !Aligned(p.tile_descs, alignof(GroupedTileDesc)) ||
+        !Aligned(p.tile_count, alignof(std::uint32_t))))) {
     return Refused(std::format("grouped: {} experts (1 to 65535), outputs [{}, {}) of {}, {} pairs",
                                p.experts_count, p.first, p.first + p.outputs, n, p.pairs));
   }
@@ -1837,6 +1841,9 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   a.offsets = p.offsets;
   a.pair_rows = p.pair_rows;
   a.pair_out = p.pair_out;
+  a.tile_descs = p.tile_descs;
+  a.tile_count = p.tile_count;
+  a.tile_m = p.tile_m;
   a.experts_count = static_cast<std::uint32_t>(p.experts_count);
   a.pairs = static_cast<std::uint32_t>(p.pairs);
   a.x_rows = static_cast<std::uint32_t>(p.x_rows);
@@ -1887,6 +1894,9 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     a.x = rows;
     a.x_stride = k;
     a.pair_rows = ids;
+    a.tile_descs = nullptr;
+    a.tile_count = nullptr;
+    a.tile_m = 0;
     a.x_rows = static_cast<std::uint32_t>(p.pairs);
     use = DecoderId::kAffineSplit;
   }
@@ -1923,7 +1933,11 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   if (p.experts == nullptr || !Aligned(p.experts, alignof(Operand)) || p.offsets == nullptr ||
       p.pair_rows == nullptr || p.experts_count == 0 || p.experts_count > kMaxGridY ||
       p.outputs == 0 || p.first > n || p.outputs > n - p.first || p.pairs > kMaxRows ||
-      p.x_rows > kMaxRows || p.y_rows > kMaxRows)
+      p.x_rows > kMaxRows || p.y_rows > kMaxRows ||
+      ((p.tile_descs != nullptr) != (p.tile_count != nullptr)) ||
+      (p.tile_descs != nullptr &&
+       (p.tile_m == 0 || !Aligned(p.tile_descs, alignof(GroupedTileDesc)) ||
+        !Aligned(p.tile_count, alignof(std::uint32_t)))))
     return Refused(
         std::format("grouped glu: {} experts (1 to 65535), outputs [{}, {}) of {}, "
                     "{} pairs",
@@ -1977,6 +1991,9 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.offsets = p.offsets;
   a.pair_rows = p.pair_rows;
   a.pair_out = p.pair_out;
+  a.tile_descs = p.tile_descs;
+  a.tile_count = p.tile_count;
+  a.tile_m = p.tile_m;
   a.experts_count = static_cast<std::uint32_t>(p.experts_count);
   a.pairs = static_cast<std::uint32_t>(p.pairs);
   a.x_rows = static_cast<std::uint32_t>(p.x_rows);

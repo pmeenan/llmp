@@ -6894,4 +6894,466 @@ TEST_F(DecodeGpuTest, Nvfp4GroupedPipeWideAndRelu2) {
   }
 }
 
+// Track 2AA: Multi-CTA PrepareResidentRoute (>4096 pairs) must match single-CTA
+// compaction, offsets, descriptor tables, dropped-row zeroing, and emitted
+// compacted tile-descriptor tables across uniform, skewed (with empty experts
+// and dropped IDs), and all-dropped 512-expert x 40,960-pair routes.
+TEST_F(DecodeGpuTest, MultiCtaResidentRouteMatchesSingleCtaAndBuildsExactTileList) {
+  constexpr std::uint32_t kExperts = 512;
+  constexpr std::uint32_t kUsed = 10;
+  constexpr std::uint32_t kTokens = 4096;
+  constexpr std::uint32_t kPairs = kUsed * kTokens;  // 40,960
+  constexpr std::uint32_t kGroups = kExperts;
+  constexpr std::uint32_t kTileM = 128;
+  constexpr std::uint32_t kYOut = 16;
+  const std::uint64_t max_tiles = decode::MaxGroupedTiles(kPairs, kGroups, kTileM);
+  ASSERT_EQ(decode::AffineGroupedPipeTileM(kPairs, kGroups), kTileM);
+  ASSERT_EQ(max_tiles, 828U);
+
+  for (const int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    std::vector<std::int32_t> ids(kPairs);
+    if (mode == 0) {
+      // Uniform across all 512 experts (80 pairs each).
+      for (std::uint32_t p = 0; p < kPairs; ++p) ids[p] = static_cast<std::int32_t>(p % kExperts);
+    } else if (mode == 1) {
+      // Skewed: half empty, 1 hot expert (>10k pairs), boundary sizes (1, 64, 65, 128, 129),
+      // and negative / out-of-range dropped IDs.
+      for (std::uint32_t p = 0; p < kPairs; ++p) {
+        const std::uint32_t r = rng_() % 100U;
+        if (r < 3U) {
+          ids[p] = -1;
+        } else if (r < 5U) {
+          ids[p] = static_cast<std::int32_t>(kExperts);
+        } else if (r < 30U) {
+          ids[p] = 7;  // hot expert
+        } else {
+          // Only even experts active (256 empty odd experts except expert 7).
+          ids[p] = static_cast<std::int32_t>((rng_() % (kExperts / 2U)) * 2U);
+        }
+      }
+    } else {
+      // All dropped: 0 active groups, 0 tiles.
+      std::ranges::fill(ids, -1);
+    }
+
+    const Buffer d_ids(ids);
+    decode::Operand first{};
+    first.data = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{1} << 20U);
+    first.k = 128;
+    decode::Operand second{};
+    second.data = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{1} << 24U);
+    second.k = 128;
+
+    auto run_route = [&](bool multi_cta) {
+      const Buffer table(kGroups * sizeof(decode::Operand));
+      const Buffer table2(kGroups * sizeof(decode::Operand));
+      const Buffer offsets((kGroups + 1U) * sizeof(std::int32_t));
+      const Buffer pair_rows(kPairs * sizeof(std::int32_t));
+      const Buffer pair_out(kPairs * sizeof(std::int32_t));
+      const Buffer tile_descs(max_tiles * sizeof(decode::GroupedTileDesc));
+      const Buffer tile_count(sizeof(std::uint32_t));
+      const Buffer work_counts(2U * kExperts * sizeof(std::int32_t));
+      const Buffer y(kPairs * kYOut * sizeof(float));
+      y.Fill(0x7F);
+      const decode::ResidentRoute route{
+          .first = first,
+          .data_pitch = 256,
+          .experts = kExperts,
+          .ids = d_ids.as<std::int32_t>(),
+          .ids_stride = kUsed,
+          .used = kUsed,
+          .tokens = kTokens,
+          .per_slot_input = false,
+          .groups = kGroups,
+          .descriptors = table.as<decode::Operand>(),
+          .offsets = offsets.as<std::int32_t>(),
+          .pair_rows = pair_rows.as<std::int32_t>(),
+          .pair_out = pair_out.as<std::int32_t>(),
+          .y = y.as<float>(),
+          .y_stride = kYOut,
+          .y_outputs = kYOut,
+          .second_descriptors = table2.as<decode::Operand>(),
+          .second_first = second,
+          .second_data_pitch = 512,
+          .tile_descs = tile_descs.as<decode::GroupedTileDesc>(),
+          .tile_count = tile_count.as<std::uint32_t>(),
+          .tile_m = kTileM,
+          .work_counts = multi_cta ? work_counts.as<std::int32_t>() : nullptr};
+      EXPECT_TRUE(decode::PrepareResidentRoute(route, nullptr).has_value());
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      return std::tuple{table.Get<decode::Operand>(), table2.Get<decode::Operand>(),
+                        offsets.Get<std::int32_t>(), pair_rows.Get<std::int32_t>(),
+                        pair_out.Get<std::int32_t>(), tile_descs.Get<decode::GroupedTileDesc>(),
+                        tile_count.Get<std::uint32_t>()[0], y.Get<float>()};
+    };
+
+    const auto [t1, t2_1, off1, pr1, po1, td1, tc1, y1] = run_route(false);
+    const auto [t2, t2_2, off2, pr2, po2, td2, tc2, y2] = run_route(true);
+
+    ASSERT_EQ(tc1, tc2);
+    ASSERT_LE(tc2, max_tiles);
+    ASSERT_EQ(off1, off2);
+    for (std::uint32_t g = 0; g < kGroups; ++g) {
+      ASSERT_EQ(t1[g].data, t2[g].data) << g;
+      ASSERT_EQ(t2_1[g].data, t2_2[g].data) << g;
+    }
+    for (std::uint32_t ti = 0; ti < tc2; ++ti) {
+      ASSERT_EQ(td1[ti].group, td2[ti].group) << ti;
+      ASSERT_EQ(td1[ti].m_start, td2[ti].m_start) << ti;
+      ASSERT_EQ(td1[ti].m_count, td2[ti].m_count) << ti;
+      ASSERT_GE(td2[ti].m_count, 1U) << ti;
+      ASSERT_LE(td2[ti].m_count, kTileM) << ti;
+    }
+    // Verify tiles exactly partition [0, total) with zero gaps or overlaps.
+    const auto total = static_cast<std::uint32_t>(off2[kGroups]);
+    std::uint32_t cursor = 0;
+    for (std::uint32_t ti = 0; ti < tc2; ++ti) {
+      ASSERT_EQ(td2[ti].m_start, cursor) << ti;
+      ASSERT_GE(td2[ti].m_start, static_cast<std::uint32_t>(off2[td2[ti].group]));
+      ASSERT_LE(td2[ti].m_start + td2[ti].m_count,
+                static_cast<std::uint32_t>(off2[td2[ti].group + 1U]));
+      cursor += td2[ti].m_count;
+    }
+    ASSERT_EQ(cursor, total);
+    // Verify multi-CTA scatter matches dropped-row zeroing and expert membership.
+    std::vector<std::uint8_t> seen(kPairs, 0);
+    for (std::uint32_t g = 0; g < kGroups; ++g) {
+      const auto lo = static_cast<std::uint32_t>(off2[g]);
+      const auto hi = static_cast<std::uint32_t>(off2[g + 1U]);
+      if (lo == hi) continue;
+      const auto exp_e = static_cast<std::int32_t>(
+          (reinterpret_cast<std::uintptr_t>(t2[g].data) - (std::uintptr_t{1} << 20U)) / 256U);
+      for (std::uint32_t i = lo; i < hi; ++i) {
+        const auto p = static_cast<std::uint32_t>(po2[i]);
+        ASSERT_LT(p, kPairs);
+        ASSERT_EQ(seen[p], 0U);
+        seen[p] = 1U;
+        ASSERT_EQ(ids[p], exp_e);
+        ASSERT_EQ(pr2[i], static_cast<std::int32_t>(p / kUsed));
+      }
+    }
+    for (std::uint32_t p = 0; p < kPairs; ++p) {
+      const bool dropped = (ids[p] < 0 || static_cast<std::uint32_t>(ids[p]) >= kExperts);
+      ASSERT_EQ(seen[p], dropped ? 0U : 1U) << p;
+      if (dropped) {
+        for (std::uint32_t j = 0; j < kYOut; ++j) ASSERT_EQ(y2[(p * kYOut) + j], 0.0F);
+      }
+    }
+  }
+}
+
+// Track 2AA: Bit-exactness of multi-CTA PrepareResidentRoute + compacted BM=128
+// tile-list AffineGroupedPipeKernel across 512 experts x 40,960 pairs (group=64,
+// kOffset=true, BF16 & F32, plain & GLU, odd N, empty experts, skewed & uniform)
+// against the incumbent TileKernel path.
+TEST_F(DecodeGpuTest, AffineGroupedPipeBm128TileListBitExactOn512Experts) {
+  constexpr std::uint64_t kK = 128;
+  constexpr std::uint64_t kOddN = 131;  // odd N to test tail stores & unaligned pairs
+  constexpr std::uint32_t kExperts = 512;
+  constexpr std::uint32_t kUsed = 10;
+  constexpr std::uint32_t kTokens = 4096;
+  constexpr std::uint32_t kPairs = kUsed * kTokens;  // 40,960
+  constexpr std::uint32_t kGroups = kExperts;
+  constexpr std::uint32_t kTileM = 128;
+
+  // Build 4-bit group=64 BF16-scale + bias (kOffset=true) gate and up expert weights.
+  format::TensorFormat fmt{
+      .encoding = format::Encoding::kAffine,
+      .params = {.bits = 4, .group = 64, .scale = format::AffineScale::kBF16, .zero_point = false},
+      .layout = format::Layout::kSplit,
+      .shape = ir::ShapeOf({kK, kOddN, kExperts})};
+  auto one = fmt;
+  one.shape.rank = 2;
+  one.shape.ne[2] = 1;
+
+  auto make_affine_experts = [&](std::uint32_t seed_salt) {
+    std::mt19937 gen(0x2AA000U + seed_salt);
+    const std::uint64_t groups_k = kK / 64U;
+    const std::uint64_t data_mat = kOddN * (kK / 2U);
+    const std::uint64_t scale_mat = kOddN * groups_k * 2U;
+    std::vector<std::uint8_t> codes(kExperts * data_mat);
+    std::vector<std::uint16_t> scales(kExperts * kOddN * groups_k);
+    std::vector<std::uint16_t> biases(kExperts * kOddN * groups_k);
+    for (auto& b : codes) b = static_cast<std::uint8_t>(gen() & 0xFFU);
+    auto to_bf16 = [](float v) -> std::uint16_t {
+      const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+      return static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+    };
+    std::uniform_real_distribution<float> sdist(0.02F, 0.15F);
+    std::uniform_real_distribution<float> bdist(-0.5F, 0.5F);
+    for (auto& s : scales) s = to_bf16(sdist(gen));
+    for (auto& b : biases) b = to_bf16(bdist(gen));
+    auto d_codes = std::make_unique<Buffer>(codes);
+    auto d_scales = std::make_unique<Buffer>(scales);
+    auto d_biases = std::make_unique<Buffer>(biases);
+    std::array<decode::DevicePart, 3> parts{
+        decode::DevicePart{format::PartRole::kCodes, d_codes->as<void>(), data_mat * kExperts},
+        decode::DevicePart{format::PartRole::kBlockScales, d_scales->as<void>(),
+                           scale_mat * kExperts},
+        decode::DevicePart{format::PartRole::kBiases, d_biases->as<void>(), scale_mat * kExperts}};
+    auto op0 = decode::OperandOf({.format = fmt, .parts = parts, .matrix = 0});
+    EXPECT_TRUE(op0.has_value()) << op0.error();
+    return std::tuple{std::move(d_codes), std::move(d_scales), std::move(d_biases), *op0,
+                      data_mat, scale_mat};
+  };
+
+  auto [gc, gs, gb, g_op0, data_pitch, scale_pitch] = make_affine_experts(1);
+  auto [uc, us, ub, u_op0, u_data_pitch, u_scale_pitch] = make_affine_experts(2);
+
+  // Inputs: F32 x [kTokens, kK] rounded to BF16 so BF16-input path has identical
+  // BF16 values to F32-input TileKernel.
+  std::vector<float> x_f32(kTokens * kK);
+  std::vector<std::uint16_t> x_bf16(kTokens * kK);
+  std::uniform_real_distribution<float> xdist(-1.0F, 1.0F);
+  for (std::size_t i = 0; i < x_f32.size(); ++i) {
+    const float v = xdist(rng_);
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    const std::uint16_t b = static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+    x_bf16[i] = b;
+    x_f32[i] = std::bit_cast<float>(static_cast<std::uint32_t>(b) << 16U);
+  }
+  const Buffer d_x_f32(x_f32);
+  const Buffer d_x_bf16(x_bf16);
+
+  const std::uint64_t max_tiles = decode::MaxGroupedTiles(kPairs, kGroups, kTileM);
+  const Buffer table_g(kGroups * sizeof(decode::Operand));
+  const Buffer table_u(kGroups * sizeof(decode::Operand));
+  const Buffer offsets((kGroups + 1U) * sizeof(std::int32_t));
+  const Buffer pair_rows(kPairs * sizeof(std::int32_t));
+  const Buffer pair_out(kPairs * sizeof(std::int32_t));
+  const Buffer tile_descs(max_tiles * sizeof(decode::GroupedTileDesc));
+  const Buffer tile_count(sizeof(std::uint32_t));
+  const Buffer work_counts(2U * kExperts * sizeof(std::int32_t));
+
+  for (const bool skewed : {false, true}) {
+    SCOPED_TRACE(skewed ? "skewed+empty" : "uniform");
+    std::vector<std::int32_t> ids(kPairs);
+    if (!skewed) {
+      for (std::uint32_t p = 0; p < kPairs; ++p) ids[p] = static_cast<std::int32_t>(p % kExperts);
+    } else {
+      for (std::uint32_t p = 0; p < kPairs; ++p) {
+        const std::uint32_t r = rng_() % 100U;
+        if (r < 2U) {
+          ids[p] = -1;  // dropped
+        } else if (r < 25U) {
+          ids[p] = 13;  // hot expert (>9,000 pairs -> >70 BM=128 tiles)
+        } else {
+          // Every 3rd expert empty; remaining experts span 1..200 pairs.
+          std::uint32_t e = rng_() % kExperts;
+          if (e % 3U == 0U) e = (e + 1U) % kExperts;
+          ids[p] = static_cast<std::int32_t>(e);
+        }
+      }
+    }
+    const Buffer d_ids(ids);
+    const Buffer y_ref(kPairs * kOddN * sizeof(float));
+    const Buffer y_pipe_f32(kPairs * kOddN * sizeof(float));
+    const Buffer y_pipe_bf16(kPairs * kOddN * sizeof(std::uint16_t));
+    const Buffer y_glu_sparse(kPairs * kOddN * sizeof(float));
+    const Buffer y_glu_tile_f32(kPairs * kOddN * sizeof(float));
+    const Buffer y_glu_tile_bf16(kPairs * kOddN * sizeof(std::uint16_t));
+    y_ref.Fill(0);
+    y_pipe_f32.Fill(0);
+    y_pipe_bf16.Fill(0);
+    y_glu_sparse.Fill(0);
+    y_glu_tile_f32.Fill(0);
+    y_glu_tile_bf16.Fill(0);
+
+    const decode::ResidentRoute route{
+        .first = g_op0,
+        .data_pitch = data_pitch,
+        .scales_pitch = scale_pitch,
+        .biases_pitch = scale_pitch,
+        .experts = kExperts,
+        .ids = d_ids.as<std::int32_t>(),
+        .ids_stride = kUsed,
+        .used = kUsed,
+        .tokens = kTokens,
+        .per_slot_input = false,
+        .groups = kGroups,
+        .descriptors = table_g.as<decode::Operand>(),
+        .offsets = offsets.as<std::int32_t>(),
+        .pair_rows = pair_rows.as<std::int32_t>(),
+        .pair_out = pair_out.as<std::int32_t>(),
+        .y = y_pipe_f32.as<float>(),
+        .y_stride = kOddN,
+        .y_outputs = kOddN,
+        .second_descriptors = table_u.as<decode::Operand>(),
+        .second_first = u_op0,
+        .second_data_pitch = u_data_pitch,
+        .second_scales_pitch = u_scale_pitch,
+        .second_biases_pitch = u_scale_pitch,
+        .tile_descs = tile_descs.as<decode::GroupedTileDesc>(),
+        .tile_count = tile_count.as<std::uint32_t>(),
+        .tile_m = kTileM,
+        .work_counts = work_counts.as<std::int32_t>()};
+    ASSERT_TRUE(decode::PrepareResidentRoute(route, nullptr).has_value());
+
+    // 1. Incumbent TileKernel reference (tile_form = 1, no tile_descs).
+    ASSERT_TRUE(decode::RunGrouped({.format = one,
+                                    .experts = table_g.as<decode::Operand>(),
+                                    .experts_count = kGroups,
+                                    .first = 0,
+                                    .outputs = kOddN,
+                                    .offsets = offsets.as<std::int32_t>(),
+                                    .pair_rows = pair_rows.as<std::int32_t>(),
+                                    .pair_out = pair_out.as<std::int32_t>(),
+                                    .pairs = kPairs,
+                                    .x = d_x_f32.as<float>(),
+                                    .x_rows = kTokens,
+                                    .x_stride = kK,
+                                    .y = y_ref.as<float>(),
+                                    .y_rows = kPairs,
+                                    .y_stride = kOddN,
+                                    .rows_hint = kTokens,
+                                    .tile_form = 1},
+                                   nullptr)
+                    .has_value());
+
+    // 2. Plain BM=128 tile-list AffineGroupedPipeKernel (F32 in / F32 out).
+    ASSERT_TRUE(decode::RunGrouped({.format = one,
+                                    .experts = table_g.as<decode::Operand>(),
+                                    .experts_count = kGroups,
+                                    .first = 0,
+                                    .outputs = kOddN,
+                                    .offsets = offsets.as<std::int32_t>(),
+                                    .pair_rows = pair_rows.as<std::int32_t>(),
+                                    .pair_out = pair_out.as<std::int32_t>(),
+                                    .tile_descs = tile_descs.as<decode::GroupedTileDesc>(),
+                                    .tile_count = tile_count.as<std::uint32_t>(),
+                                    .tile_m = kTileM,
+                                    .pairs = kPairs,
+                                    .x = d_x_f32.as<float>(),
+                                    .x_rows = kTokens,
+                                    .x_stride = kK,
+                                    .y = y_pipe_f32.as<float>(),
+                                    .y_rows = kPairs,
+                                    .y_stride = kOddN,
+                                    .rows_hint = kTokens,
+                                    .tile_form = 2},
+                                   nullptr)
+                    .has_value());
+
+    // 3. Plain BM=128 tile-list AffineGroupedPipeKernel (BF16 in / BF16 out).
+    ASSERT_TRUE(decode::RunGrouped({.format = one,
+                                    .experts = table_g.as<decode::Operand>(),
+                                    .experts_count = kGroups,
+                                    .first = 0,
+                                    .outputs = kOddN,
+                                    .offsets = offsets.as<std::int32_t>(),
+                                    .pair_rows = pair_rows.as<std::int32_t>(),
+                                    .pair_out = pair_out.as<std::int32_t>(),
+                                    .tile_descs = tile_descs.as<decode::GroupedTileDesc>(),
+                                    .tile_count = tile_count.as<std::uint32_t>(),
+                                    .tile_m = kTileM,
+                                    .pairs = kPairs,
+                                    .x_bf16 = d_x_bf16.as<void>(),
+                                    .x_rows = kTokens,
+                                    .x_stride = kK,
+                                    .y_bf16 = y_pipe_bf16.as<void>(),
+                                    .y_rows = kPairs,
+                                    .y_stride = kOddN,
+                                    .rows_hint = kTokens,
+                                    .tile_form = 2},
+                                   nullptr)
+                    .has_value());
+
+    // 4. Fused SwiGLU sparse 3D-grid vs BM=128 tile-list (F32 & BF16).
+    ASSERT_TRUE(decode::RunGroupedGlu({.format = one,
+                                       .experts = table_g.as<decode::Operand>(),
+                                       .experts_count = kGroups,
+                                       .first = 0,
+                                       .outputs = kOddN,
+                                       .offsets = offsets.as<std::int32_t>(),
+                                       .pair_rows = pair_rows.as<std::int32_t>(),
+                                       .pair_out = pair_out.as<std::int32_t>(),
+                                       .pairs = kPairs,
+                                       .x = d_x_f32.as<float>(),
+                                       .x_rows = kTokens,
+                                       .x_stride = kK,
+                                       .y = y_glu_sparse.as<float>(),
+                                       .y_rows = kPairs,
+                                       .y_stride = kOddN,
+                                       .rows_hint = kTokens,
+                                       .up_experts = table_u.as<decode::Operand>(),
+                                       .up_format = one,
+                                       .glu = 0},
+                                      nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunGroupedGlu({.format = one,
+                                       .experts = table_g.as<decode::Operand>(),
+                                       .experts_count = kGroups,
+                                       .first = 0,
+                                       .outputs = kOddN,
+                                       .offsets = offsets.as<std::int32_t>(),
+                                       .pair_rows = pair_rows.as<std::int32_t>(),
+                                       .pair_out = pair_out.as<std::int32_t>(),
+                                       .tile_descs = tile_descs.as<decode::GroupedTileDesc>(),
+                                       .tile_count = tile_count.as<std::uint32_t>(),
+                                       .tile_m = kTileM,
+                                       .pairs = kPairs,
+                                       .x = d_x_f32.as<float>(),
+                                       .x_rows = kTokens,
+                                       .x_stride = kK,
+                                       .y = y_glu_tile_f32.as<float>(),
+                                       .y_rows = kPairs,
+                                       .y_stride = kOddN,
+                                       .rows_hint = kTokens,
+                                       .up_experts = table_u.as<decode::Operand>(),
+                                       .up_format = one,
+                                       .glu = 0},
+                                      nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunGroupedGlu({.format = one,
+                                       .experts = table_g.as<decode::Operand>(),
+                                       .experts_count = kGroups,
+                                       .first = 0,
+                                       .outputs = kOddN,
+                                       .offsets = offsets.as<std::int32_t>(),
+                                       .pair_rows = pair_rows.as<std::int32_t>(),
+                                       .pair_out = pair_out.as<std::int32_t>(),
+                                       .tile_descs = tile_descs.as<decode::GroupedTileDesc>(),
+                                       .tile_count = tile_count.as<std::uint32_t>(),
+                                       .tile_m = kTileM,
+                                       .pairs = kPairs,
+                                       .x_bf16 = d_x_bf16.as<void>(),
+                                       .x_rows = kTokens,
+                                       .x_stride = kK,
+                                       .y_bf16 = y_glu_tile_bf16.as<void>(),
+                                       .y_rows = kPairs,
+                                       .y_stride = kOddN,
+                                       .rows_hint = kTokens,
+                                       .up_experts = table_u.as<decode::Operand>(),
+                                       .up_format = one,
+                                       .glu = 0},
+                                      nullptr)
+                    .has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto ref = y_ref.Get<float>();
+    const auto got_f32 = y_pipe_f32.Get<float>();
+    const auto got_bf16 = y_pipe_bf16.Get<std::uint16_t>();
+    const auto glu_ref = y_glu_sparse.Get<float>();
+    const auto glu_f32 = y_glu_tile_f32.Get<float>();
+    const auto glu_bf16 = y_glu_tile_bf16.Get<std::uint16_t>();
+
+    auto rne_bf16 = [](float v) -> std::uint16_t {
+      const std::uint32_t f_bits = std::bit_cast<std::uint32_t>(v);
+      return static_cast<std::uint16_t>((f_bits + 0x7FFFU + ((f_bits >> 16U) & 1U)) >> 16U);
+    };
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got_f32[i]), std::bit_cast<std::uint32_t>(ref[i]))
+          << "plain BM=128 tile-list F32 bit-mismatch vs TileKernel at " << i;
+      ASSERT_EQ(got_bf16[i], rne_bf16(ref[i]))
+          << "plain BM=128 tile-list BF16 bit-mismatch vs TileKernel at " << i;
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(glu_f32[i]),
+                std::bit_cast<std::uint32_t>(glu_ref[i]))
+          << "GLU BM=128 tile-list F32 bit-mismatch vs sparse at " << i;
+      ASSERT_EQ(glu_bf16[i], rne_bf16(glu_ref[i]))
+          << "GLU BM=128 tile-list BF16 bit-mismatch vs sparse at " << i;
+    }
+  }
+}
+
 }  // namespace
