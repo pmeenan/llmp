@@ -6566,6 +6566,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kScaledUnary:
     case FusedKind::kHcFold:
     case FusedKind::kHcCombine:
+    case FusedKind::kPleMix:
     case FusedKind::kHcNorm:
     case FusedKind::kGdnConv:
     case FusedKind::kGdnHistory:
@@ -7413,20 +7414,48 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto nt = static_cast<std::int64_t>(xd.ne(2));
       ggml_tensor* out = src(3) != nullptr ? ggml_reshape_2d(c_, src(3), width, nt) : nullptr;
       if (out != nullptr) Node(out, id);
-      ggml_tensor* blob = HcPrep(c_, src(0), src(1), src(2), out, src(4), p.eps);
+      const bool has_inject = n.src[2].valid();
+      ggml_tensor* blob = nullptr;
+      if (has_inject && desc(2).format.encoding == Encoding::kAffine) {
+        const auto& fmt = desc(2).format;
+        HcInjectSpec spec{};
+        spec.kind = HcInjectKind::kAffine;
+        spec.codes = Part(n.src[2], format::PartRole::kCodes);
+        spec.scales = Part(n.src[2], format::PartRole::kBlockScales);
+        spec.aux =
+            Part(n.src[2], fmt.params.zero_point ? format::PartRole::kZeros
+                                                 : format::PartRole::kBiases);
+        spec.bits = fmt.params.bits;
+        spec.group = static_cast<std::uint16_t>(fmt.params.group);
+        spec.scale_elem = fmt.params.scale == format::AffineScale::kF32
+                              ? 3
+                              : (fmt.params.scale == format::AffineScale::kBF16 ? 2 : 1);
+        spec.zero_point = fmt.params.zero_point;
+        blob = HcPrepQuantized(c_, src(0), src(1), spec, out, src(4), p.eps);
+      } else if (has_inject && desc(2).format.encoding == Encoding::kMxfp8) {
+        const auto& fmt = desc(2).format;
+        HcInjectSpec spec{};
+        spec.kind = fmt.layout == format::Layout::kScaleAtoms ? HcInjectKind::kMxfp8Atoms
+                                                              : HcInjectKind::kMxfp8Split;
+        spec.codes = Part(n.src[2], format::PartRole::kCodes);
+        spec.scales = Part(n.src[2], format::PartRole::kBlockScales);
+        blob = HcPrepQuantized(c_, src(0), src(1), spec, out, src(4), p.eps);
+      } else {
+        blob = HcPrep(c_, src(0), src(1), src(2), out, src(4), p.eps);
+      }
       if (!blob) return Refused("HC preparation exceeds signed storage bounds");
       Node(blob, id);
       const HcPrepLayout layout{.width = width,
                                 .hc = hc,
                                 .t = nt,
                                 .combine = out != nullptr,
-                                .inject = src(2) != nullptr};
+                                .inject = has_inject};
       ggml_tensor* xn = TypedView(c_, blob, GGML_TYPE_BF16, width * hc, nt, layout.normed());
       Node(xn, id);
       set(0, xn);
       placed_root_[n.out[0].v] = blob;
       std::size_t k = 1;
-      if (src(2) != nullptr) {
+      if (has_inject) {
         ggml_tensor* logits = TypedView(c_, blob, GGML_TYPE_F32, hc, nt, layout.logits());
         Node(logits, id);
         set(k++, logits);
@@ -7497,6 +7526,30 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* t = HcCombine(c_, src(0), out, src(2));
       Node(t, id);
       set(0, t);
+      return {};
+    }
+    case FusedKind::kPleMix: {
+      const auto p = n.Params<ir::PleMixParams>();
+      const std::size_t owners = n.nsrc - 8;
+      std::array<ggml_tensor*, ir::kPleOwnersMax> histories{};
+      if (owners == 0 || owners > histories.size()) return Refused("a PLE cohort of 1 to 3");
+      for (std::size_t o = 0; o < owners; ++o) histories[o] = src(8 + o);
+      ggml_tensor* blob = PleMix(c_, src(0), src(1), src(2), src(3), src(4), src(5), src(6),
+                                 std::span(histories).first(owners), p.conv, p.dil, p.eps);
+      if (!blob) return Refused("PLE mix exceeds native bounds");
+      Node(blob, id);
+      const ir::TensorDesc& rd = desc(0);
+      const auto width = static_cast<std::int64_t>(rd.ne(0));
+      const auto hc = static_cast<std::int64_t>(rd.ne(1));
+      const auto nt = static_cast<std::int64_t>(rd.ne(2));
+      ggml_tensor* flat =
+          TypedView(c_, blob, GGML_TYPE_F32, width * hc, nt, PleMixLayout::residual());
+      ggml_tensor* out = ggml_reshape_3d(c_, flat, width, hc, nt);
+      Node(flat, id);
+      Node(out, id);
+      set(0, out);
+      placed_root_[n.out[0].v] = blob;
+      for (std::size_t o = 0; o < owners; ++o) stores_[histories[o]] = blob;
       return {};
     }
     case FusedKind::kHcNorm: {
@@ -9129,6 +9182,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kGdnOwnersConv:
             valid = CheckGdnOwnersConv(node);
             break;
+          case LlmpOp::kPleMix:
+            valid = CheckPleMix(node);
+            break;
           case LlmpOp::kGdnOwnersStep:
             valid = CheckGdnOwnersStep(node);
             break;
@@ -10262,6 +10318,13 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
       const auto p = made.Params<ir::RoundedIndexMaskParams>();
       return Round(planner::RootBytes(t).value_or(0), 256) +
              Round(std::uint64_t{p.top} * t.ne(1) * sizeof(std::int32_t), 256);
+    }
+    if (made.key == ir::Fused(FusedKind::kPleMix)) {
+      const auto x = rows(0);
+      return PleMixLayout{.width = static_cast<std::int64_t>(x.ne(0)),
+                          .hc = static_cast<std::int64_t>(x.ne(1)),
+                          .rows = static_cast<std::int64_t>(x.ne(2))}
+          .bytes();
     }
     if (made.key == ir::Fused(FusedKind::kSinkhornHcPre)) {
       const auto x = rows(0);

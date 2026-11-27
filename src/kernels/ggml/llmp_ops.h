@@ -99,6 +99,7 @@ enum class LlmpOp : std::uint8_t {
   kNvfp4Rows,
   kArgmax,
   kHcCombine,
+  kPleMix,
   kHcNorm,
   kHcMix,
   kMoeGlu,
@@ -581,6 +582,33 @@ std::expected<void, KernelFailure> CheckSampleRows(const ggml_tensor* node);
 // kernels write NaN for an id outside the scales rather than read out of
 // bounds. HC norms repeat GGML's 256/1024-thread RMS reduction according to
 // row width; positive dimensions must fit complete signed byte indexing.
+inline constexpr int kPleOwnersMax = 3;
+struct PleMixLayout {
+  std::int64_t width = 0;
+  std::int64_t hc = 0;
+  std::int64_t rows = 0;
+  static constexpr std::uint64_t Align(std::uint64_t b) { return (b + 255) / 256 * 256; }
+  static constexpr std::uint64_t residual() { return 0; }
+  std::uint64_t normalized() const {
+    return Align(static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hc) *
+                 static_cast<std::uint64_t>(rows) * sizeof(float));
+  }
+  std::uint64_t gate() const {
+    return Align(normalized() + (static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hc) *
+                                 static_cast<std::uint64_t>(rows) * sizeof(float)));
+  }
+  std::uint64_t bytes() const {
+    return Align(gate() + (static_cast<std::uint64_t>(hc) * static_cast<std::uint64_t>(rows) *
+                           sizeof(float)));
+  }
+};
+ggml_tensor* PleMix(ggml_context* context, ggml_tensor* residual, ggml_tensor* key_raw,
+                    ggml_tensor* value, ggml_tensor* norm_key, ggml_tensor* norm_query,
+                    ggml_tensor* norm_conv, ggml_tensor* conv_w,
+                    std::span<ggml_tensor* const> histories, std::int64_t conv, std::int64_t dil,
+                    float eps);
+std::expected<void, KernelFailure> CheckPleMix(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunPleMix(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcCombine(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcNorm(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMix(const ggml_tensor* node);
@@ -1346,11 +1374,33 @@ struct HcPrepLayout {
   // these per-stream scales. The blob owns and funds their full lifetime.
   std::uint64_t bytes() const;
 };
+enum class HcInjectKind : std::int32_t {
+  kNone = 0,
+  kBf16 = 1,
+  kAffine = 2,
+  kMxfp8Split = 3,
+  kMxfp8Atoms = 4,
+};
+struct HcInjectSpec {
+  HcInjectKind kind = HcInjectKind::kNone;
+  ggml_tensor* codes = nullptr;   // BF16 [wide, hc] or I8 [row_bytes, hc]
+  ggml_tensor* scales = nullptr;  // I8 scales (affine or MXFP8)
+  ggml_tensor* aux = nullptr;     // optional I8 biases or zero points (affine)
+  std::uint8_t bits = 0;          // 4 or 8 (affine)
+  std::uint16_t group = 0;        // 32, 64, or 128 (affine)
+  std::uint8_t scale_elem = 0;    // 1=F16, 2=BF16, 3=F32 (affine)
+  bool zero_point = false;        // affine zero-point mode
+};
 // `x` F32 [width, hc, t] (packed), `norm` F32 [width · hc], `inject` BF16
 // [width · hc, hc] or null; with `out` F32 [width, t] and `logits` F32 [hc,
 // t] (packed rows), the combine first. I8 [HcPrepLayout.bytes()].
 ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, ggml_tensor* inject,
                     ggml_tensor* out, ggml_tensor* logits, float eps);
+// Same as HcPrep, accepting quantized (kAffine split or kMxfp8 split/atoms)
+// or BF16 injection weights.
+ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor* norm,
+                             const HcInjectSpec& inject, ggml_tensor* out, ggml_tensor* logits,
+                             float eps);
 // `lo` F32 [rank, t], `hc` the streams: BF16 [rank, t].
 ggml_tensor* HcLo(ggml_context* context, ggml_tensor* lo, std::int64_t hc);
 // Preserve the IR scale without reconstructing an integer stream count.

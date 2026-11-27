@@ -480,6 +480,14 @@ constexpr std::array<Rule, 3> kHcCombineRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 7> kPleMixRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = 6, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kHcNormRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense}}};
@@ -3357,9 +3365,28 @@ bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
   if (!packed(0, Encoding::kF32, 4, alignment) || !packed(1, Encoding::kF32, 4, alignment) ||
       (Has(q, kOut) && !packed(kOut, Encoding::kBF16, 2, 2)))
     return false;
-  if (inject && (!ShapedOperand(q, 2, {width * hc, hc, 1, 1}) ||
-                 !packed(2, Encoding::kBF16, 2, Vector ? 16 : 2)))
-    return false;
+  if (inject) {
+    if (!ShapedOperand(q, 2, {width * hc, hc, 1, 1})) return false;
+    const auto* o = Operand(q, 2);
+    if (!o) return false;
+    const std::uint64_t wide = width * hc;
+    const bool bf16_ok = o->encoding == Encoding::kBF16 && o->layout == Layout::kDense &&
+                         NativePacked(*o, 2) && KnownAligned(*o, Vector ? 16 : 2);
+    const bool affine_ok =
+        o->encoding == Encoding::kAffine && o->layout == Layout::kSplit &&
+        !o->params.tensor_scale && (o->params.bits == 4 || o->params.bits == 8) &&
+        (o->params.group == 32 || o->params.group == 64 || o->params.group == 128) &&
+        (o->params.scale == format::AffineScale::kBF16 ||
+         o->params.scale == format::AffineScale::kF16 ||
+         o->params.scale == format::AffineScale::kF32) &&
+        wide % o->params.group == 0 && (!o->memory || !o->memory->is_view);
+    const bool mxfp8_ok =
+        o->encoding == Encoding::kMxfp8 &&
+        (o->layout == Layout::kSplit || o->layout == Layout::kScaleAtoms) &&
+        wide % (o->layout == Layout::kScaleAtoms ? 128U : 32U) == 0 &&
+        (!o->memory || !o->memory->is_view);
+    if (!bf16_ok && !affine_ok && !mxfp8_ok) return false;
+  }
   if (combine &&
       (!ShapedOperand(q, 3, {width, rows, 1, 1}) || !ShapedOperand(q, 4, {hc, rows, 1, 1}) ||
        !packed(3, Encoding::kF32, 4, alignment) || !packed(4, Encoding::kF32, 4, 4)))
@@ -3400,6 +3427,32 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
 }
 bool AcceptsHcCombine(const ex::CapabilityQuery& q) {
   return Built(q) && Ne(q, 0, 0) % 4 == 0 && Ne(q, 0, 1) >= 2;
+}
+bool AcceptsPleMix(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::PleMixParams>(q);
+  if (!Built(q) || !p || !(p->eps > 0.0F) || !std::isfinite(p->eps) || p->conv < 2 || p->conv > 16 ||
+      p->dil < 1 || p->dil > 16 || p->owners < 1 || p->owners > ir::kPleOwnersMax)
+    return false;
+  const std::uint64_t width = Ne(q, 0, 0);
+  const std::uint64_t hc = Ne(q, 0, 1);
+  const std::uint64_t rows = Ne(q, 0, 2);
+  if (width == 0 || width > INT32_MAX || hc < 2 || hc > INT32_MAX || rows == 0 ||
+      rows > INT32_MAX || rows % p->owners != 0 || Ne(q, 0, 3) != 1)
+    return false;
+  const std::uint64_t hw = width * hc;
+  const std::uint64_t hist = static_cast<std::uint64_t>(p->conv - 1) * p->dil;
+  if (!ShapedOperand(q, 1, {hw, rows, 1, 1}) || !ShapedOperand(q, 2, {width, rows, 1, 1}) ||
+      !ShapedOperand(q, 3, {hw, 1, 1, 1}) || !ShapedOperand(q, 4, {hw, 1, 1, 1}) ||
+      !ShapedOperand(q, 5, {hw, 1, 1, 1}) || !ShapedOperand(q, 6, {p->conv, hw, 1, 1}))
+    return false;
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto idx = static_cast<std::uint8_t>(8 + o);
+    const auto* h = Operand(q, idx);
+    if (!h || h->encoding != Encoding::kF32 || h->layout != Layout::kDense ||
+        !ShapedOperand(q, idx, {hist * hw, 1, 1, 1}))
+      return false;
+  }
+  return true;
 }
 // Hypothetical queries may lack memory facts. Once known, every axis must
 // agree with CheckDense, including singleton axes; aligned packed views work.
@@ -6589,6 +6642,7 @@ const std::array kEntries = {
           "rows of whole 128-value rows"},
     Entry{kHcCombineName, Cap(F(FusedKind::kHcCombine), kHcCombineRules, &AcceptsHcCombine, true),
           kBuilt},
+    Entry{kPleMixName, Cap(F(FusedKind::kPleMix), kPleMixRules, &AcceptsPleMix, true), kBuilt},
     Entry{kHcNormName, Cap(F(FusedKind::kHcNorm), kHcNormRules, &AcceptsHcNorm, true),
           "; selectable for the build's SASS architectures: positive HC extents within signed byte "
           "indexing"},

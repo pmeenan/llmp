@@ -1796,6 +1796,19 @@ Checked ValidateGdnStep(const Ctx& c) {
   }
   return {};
 }
+Checked ValidatePleMix(const Ctx& c) {
+  const auto p = c.params<PleMixParams>();
+  if (!(p.eps > 0.0f) || !Finite(p.eps)) {
+    return Fail(GraphError::kParams, c, "positive finite eps");
+  }
+  if (p.conv < 2 || p.dil < 1) {
+    return Fail(GraphError::kParams, c, "conv taps >= 2 and positive dilation");
+  }
+  if (p.owners == 0 || p.owners > kPleOwnersMax || c.count() != 8 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "a history for each PLE owner");
+  }
+  return {};
+}
 // The owner cohorts: an owner's history or state a source, within
 // kGdnOwnersMax, the convolution's parameters kGdnConv's.
 Checked ValidateGdnOwnersConv(const Ctx& c) {

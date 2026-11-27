@@ -9214,6 +9214,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate"},
       {"gelu_tanh_approx", "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant",
        "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant"},
+      {"ple_mix", "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner",
+       "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -9295,6 +9297,7 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"ssm_chunk", "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
+      {"ple_mix", "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
   };
   std::vector<std::string> tests;
   const auto* unit = ::testing::UnitTest::GetInstance();
@@ -9976,6 +9979,208 @@ TEST(PlannerPatternCoverageTest, TrellisSiblingProductsMergesTwoOrThreeTrellisDe
     for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
       if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
         EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
+  }
+}
+
+TEST(PlannerPatternTest, HyperConnectionPrepAndFoldInputsFireOnAffineRank16) {
+  auto implementations = Everything();
+  for (const FusedKind kind : {FusedKind::kHcPrep, FusedKind::kScaledUnary, FusedKind::kHcFold}) {
+    implementations.push_back(
+        Fake("t.hc_" + std::to_string(static_cast<int>(kind)), Any(ir::Fused(kind))));
+  }
+  auto mm_cap = Any(ir::Primitive(Op::kMatMul));
+  mm_cap.product_arithmetic = [](const execution::CapabilityQuery&) {
+    return ir::ProductArithmetic::kBf16F32;
+  };
+  implementations.push_back(Fake("t.bf16_mm", mm_cap));
+  auto glu_cap = Any(ir::Fused(FusedKind::kMatMulGlu));
+  glu_cap.product_arithmetic = [](const execution::CapabilityQuery&) {
+    return ir::ProductArithmetic::kBf16F32;
+  };
+  implementations.push_back(Fake("t.bf16_glu", glu_cap));
+  const auto registry = Registry(std::move(implementations));
+
+  constexpr std::uint64_t width = 256;
+  constexpr std::uint64_t hc = 4;
+  constexpr std::uint64_t hw = width * hc;
+  constexpr std::uint64_t rank = 16;
+  constexpr std::uint64_t rows = 64;
+  const auto affine_desc = [](std::uint64_t k, std::uint64_t n) {
+    return format::TensorFormat{
+        .encoding = Encoding::kAffine,
+        .params = {.bits = 4, .group = 64, .scale = format::AffineScale::kBF16},
+        .layout = format::Layout::kSplit,
+        .shape = ir::ShapeOf({k, n})};
+  };
+  ir::Builder b;
+  const TensorId x = b.Input(F32({width, hc, rows}));
+  const TensorId norm = b.Weight(F32({hw}), W(0));
+  const TensorId w_down = b.Weight(affine_desc(hw, rank), W(1));
+  const TensorId w_up = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({rank, hw})), W(2));
+  const TensorId w_inject = b.Weight(affine_desc(hw, hc), W(3));
+  const TensorId w_q = b.Weight(affine_desc(width, width), W(4));
+  const TensorId w_gate = b.Weight(affine_desc(width, width), W(5));
+  const TensorId w_up_ffn = b.Weight(affine_desc(width, width), W(6));
+
+  const TensorId rms = b.RmsNorm(x, 1e-6F);
+  const TensorId xn = b.Mul(b.Reshape(rms, ir::ShapeOf({hw, rows})), norm);
+  const TensorId inject_out = b.MatMul(w_inject, xn);
+  const TensorId low = b.Unary(b.Scale(b.MatMul(w_down, xn), 0.25F), ir::UnaryFn::kSilu);
+  const TensorId gated =
+      b.Reshape(b.Mul(xn, b.Unary(b.MatMul(w_up, low), ir::UnaryFn::kSigmoid)),
+                ir::ShapeOf({width, hc, rows}));
+  const std::uint64_t row_bytes = 4 * hw;
+  const TensorId s0 = b.Cont(
+      b.View(gated, ir::ShapeOf({width, rows}), {4, row_bytes, row_bytes * rows, row_bytes * rows},
+             0));
+  TensorId sum = s0;
+  for (std::uint64_t h = 1; h < hc; ++h) {
+    const TensorId sh = b.View(gated, ir::ShapeOf({width, rows}),
+                               {4, row_bytes, row_bytes * rows, row_bytes * rows}, 4 * width * h);
+    sum = b.Add(sum, sh);
+  }
+  const TensorId mixed = b.Scale(sum, 0.25F);
+  const TensorId q_out = b.MatMul(w_q, mixed);
+  const TensorId ffn_out = b.Fused(FusedKind::kMatMulGlu, std::array{w_gate, w_up_ffn, mixed},
+                                   ir::GluParams{.kind = ir::GluKind::kSwiGlu})[0];
+  b.Output(b.Scale(inject_out, 0.25F));
+  b.Output(b.Add(q_out, ffn_out));
+
+  const auto g = Finish(b);
+  const auto policy = FixtureNumericalPolicy(
+      g, {}, std::array{NumericalChange::kBf16HyperConnectionIntermediates});
+  const auto planned = PlanOf(g.Clone(), registry, policy);
+  ASSERT_EQ(std::ranges::count(planned.applied, "hc_prep", &Applied::pattern), 1);
+  ASSERT_GE(std::ranges::count(planned.applied, "hc_fold_inputs", &Applied::pattern), 2);
+  EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+
+  bool saw_rounded_fold = false;
+  bool q_reads_bf16 = false;
+  bool glu_reads_bf16 = false;
+  for (const ir::Node& n : planned.graph.nodes()) {
+    if (n.key == ir::Fused(FusedKind::kHcFold)) {
+      saw_rounded_fold = n.Params<ir::HcFoldParams>().rounded;
+    } else if (n.key == ir::Primitive(Op::kMatMul) &&
+               planned.graph.tensor(n.src[0]).ne(0) == width &&
+               planned.graph.tensor(n.src[0]).ne(1) == width) {
+      q_reads_bf16 = planned.graph.tensor(n.src[1]).format.encoding == Encoding::kBF16;
+    } else if (n.key == ir::Fused(FusedKind::kMatMulGlu)) {
+      glu_reads_bf16 = planned.graph.tensor(n.src[2]).format.encoding == Encoding::kBF16;
+    }
+  }
+  EXPECT_TRUE(saw_rounded_fold);
+  EXPECT_TRUE(q_reads_bf16);
+  EXPECT_TRUE(glu_reads_bf16);
+}
+
+TEST(PlannerPatternTest, PleMixFusionMatchesSingleAndMultiOwner) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.ple_mix", Any(ir::Fused(FusedKind::kPleMix))));
+  implementations.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
+  const auto registry = Registry(std::move(implementations));
+
+  for (std::size_t owners : {std::size_t{1}, std::size_t{2}, std::size_t{4}}) {
+    SCOPED_TRACE(owners);
+    constexpr std::uint64_t width = 64;
+    constexpr std::uint64_t hc = 4;
+    constexpr std::uint64_t hw = width * hc;
+    constexpr std::uint64_t conv = 4;
+    constexpr std::uint64_t dil = 1;
+    constexpr std::uint64_t hist = (conv - 1) * dil;
+    const std::uint64_t n = 4;
+    const std::uint64_t rows = n * owners;
+    ir::Builder b;
+    const TensorId residual = b.Input(F32({width, hc, rows}));
+    const TensorId key_raw = b.Input(F32({hw, rows}));
+    const TensorId value = b.Input(F32({width, rows}));
+    const TensorId norm_key = b.Weight(F32({hw}), W(0));
+    const TensorId norm_query = b.Weight(F32({hw}), W(1));
+    const TensorId norm_conv = b.Weight(F32({hw}), W(2));
+    const TensorId conv_w = b.Weight(F32({conv, hw}), W(3));
+    const TensorId idx = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+    std::vector<TensorId> h_states;
+    std::vector<TensorId> h_views;
+    for (std::size_t o = 0; o < owners; ++o) {
+      const TensorId hs = b.State(F32({hist * hw, 1}), {.tensor = static_cast<std::uint16_t>(o)});
+      h_states.push_back(hs);
+      h_views.push_back(b.Reshape(hs, ir::ShapeOf({hist, hw, 1})));
+    }
+    const auto grouped = [&](TensorId x, TensorId w) {
+      TensorId t = b.RmsNorm(b.Reshape(x, ir::ShapeOf({width, hc, rows})), 1e-6F);
+      t = b.Reshape(t, ir::ShapeOf({hw, rows}));
+      t = b.Mul(t, w);
+      return b.Reshape(t, ir::ShapeOf({width, hc, rows}));
+    };
+    const TensorId v3 = b.Repeat(b.Reshape(value, ir::ShapeOf({width, 1, rows})),
+                                 ir::ShapeOf({width, hc, rows}));
+    const TensorId key = grouped(key_raw, norm_key);
+    const TensorId query = grouped(residual, norm_query);
+    const TensorId s =
+        b.Scale(b.SumRows(b.Mul(key, query)), 1.0F / std::sqrt(static_cast<float>(width)));
+    const TensorId sign = b.Unary(s, ir::UnaryFn::kSgn);
+    const TensorId mag = b.Unary(
+        b.Clamp(b.Unary(s, ir::UnaryFn::kAbs), 1e-6F, std::numeric_limits<float>::infinity()),
+        ir::UnaryFn::kSqrt);
+    const TensorId gate = b.Unary(b.Mul(sign, mag), ir::UnaryFn::kSigmoid);
+    const TensorId gated = b.Mul(v3, gate);
+    TensorId normalized = grouped(b.Reshape(gated, ir::ShapeOf({hw, rows})), norm_conv);
+    normalized = b.Reshape(normalized, ir::ShapeOf({hw, rows}));
+    const TensorId x = b.Reshape(normalized, ir::ShapeOf({hw, rows, 1}));
+    const ir::TensorDesc xt = b.tensor(x);
+    const ir::TensorDesc cwd = b.tensor(conv_w);
+    TensorId joined{};
+    for (std::size_t o = 0; o < owners; ++o) {
+      const TensorId mine =
+          owners == 1 ? x
+                      : b.View(x, ir::ShapeOf({hw, n, 1}),
+                               {xt.nb[0], xt.nb[1], xt.nb[1] * n, xt.nb[1] * n},
+                               o * n * xt.nb[1]);
+      const TensorId padded = b.Concat(h_views[o], b.Cont(b.Transpose(mine)), 0);
+      const ir::TensorDesc pt = b.tensor(padded);
+      const TensorId tail = b.View(padded, ir::ShapeOf({hist, hw, 1}),
+                                   {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
+                                   (pt.ne(0) - hist) * pt.nb[0]);
+      b.CacheStore(h_states[o], b.Reshape(b.Cont(tail), ir::ShapeOf({hist * hw, 1})), idx);
+      TensorId sum{};
+      for (std::uint64_t k = 0; k < conv; ++k) {
+        const std::uint64_t start = hist - ((conv - 1 - k) * dil);
+        const TensorId shifted = b.Cont(b.Transpose(b.View(
+            padded, ir::ShapeOf({n, hw, 1}), {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
+            start * pt.nb[0])));
+        const TensorId wk = b.Reshape(
+            b.Cont(b.View(conv_w, ir::ShapeOf({1, hw}),
+                          {cwd.nb[0], cwd.nb[1], cwd.nb[1] * hw, cwd.nb[1] * hw}, k * cwd.nb[0])),
+            ir::ShapeOf({hw}));
+        const TensorId term = b.Mul(shifted, wk);
+        sum = sum.valid() ? b.Add(sum, term) : term;
+      }
+      joined = joined.valid() ? b.Concat(joined, sum, 1) : sum;
+    }
+    const TensorId conv_out =
+        b.Reshape(b.Cont(b.Unary(joined, ir::UnaryFn::kSilu)), ir::ShapeOf({width, hc, rows}));
+    b.Output(b.Add(residual, b.Add(gated, conv_out)));
+
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "ple_mix", &Applied::pattern), 1);
+    const std::size_t expected_nodes = (owners + ir::kPleOwnersMax - 1) / ir::kPleOwnersMax;
+    const std::size_t ple_nodes = static_cast<std::size_t>(
+        std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kPleMix), &ir::Node::key));
+    EXPECT_EQ(ple_nodes, expected_nodes);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+    if (owners <= ir::kPleOwnersMax) CheckMatcherRewrites("ple_mix", g, registry);
+  }
+  // Refusal control: an observed intermediate (e.g. verify-mode Save of x) must refuse ple_mix.
+  {
+    ir::Builder b;
+    const TensorId res = b.Input(F32({64, 4, 2}));
+    const TensorId key_raw = b.Input(F32({256, 2}));
+    const TensorId value = b.Input(F32({64, 2}));
+    b.Output(b.Add(res, b.Add(b.Repeat(b.Reshape(value, ir::ShapeOf({64, 1, 2})),
+                                       ir::ShapeOf({64, 4, 2})),
+                              b.Reshape(key_raw, ir::ShapeOf({64, 4, 2})))));
+    const auto bad = Finish(b);
+    CheckRegisteredRewrite("ple_mix", bad, registry, false);
   }
 }
 

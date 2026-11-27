@@ -2882,6 +2882,91 @@ Outputs DecomposeHcCombine(D& d, const ParamBytes& params) {
   return One(HcCombineOf(d, d.s(0), d.s(1), d.s(2), p.streams));
 }
 
+Outputs DecomposePleMix(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(9, kMaxSources)) {
+    return {};
+  }
+  const auto p = Get<PleMixParams>(params);
+  const std::size_t owners = d.count() - 8;
+  const TensorDesc rt = d.t(d.s(0));
+  const TensorDesc kt = d.t(d.s(1));
+  const TensorDesc vt = d.t(d.s(2));
+  const TensorDesc cwt = d.t(d.s(6));
+  const std::uint64_t width = rt.ne(0);
+  const std::uint64_t hc = rt.ne(1);
+  const std::uint64_t rows = rt.ne(2);
+  const std::uint64_t hw = width * hc;
+  const std::uint64_t hist = static_cast<std::uint64_t>(p.conv - 1) * p.dil;
+  if (!d.check(p.owners == owners && owners <= kPleOwnersMax, GraphError::kArity,
+               "a history for each PLE owner") ||
+      !d.check(width > 0 && hc >= 2 && rows > 0 && rt.ne(3) == 1 && rows % owners == 0 &&
+                   kt.ne(0) == hw && kt.ne(1) == rows && vt.ne(0) == width && vt.ne(1) == rows &&
+                   cwt.ne(0) == p.conv && cwt.ne(1) == hw,
+               GraphError::kShape, "consistent PLE mix shapes")) {
+    return {};
+  }
+  const auto grouped = [&](TensorId x, TensorId w) {
+    TensorId t = b.RmsNorm(b.Reshape(x, S(width, hc, rows)), p.eps);
+    t = b.Reshape(t, S(hw, rows));
+    t = b.Mul(t, w);
+    return b.Reshape(t, S(width, hc, rows));
+  };
+  const TensorId v3 = b.Repeat(b.Reshape(d.s(2), S(width, 1, rows)), S(width, hc, rows));
+  const TensorId key = grouped(d.s(1), d.s(3));
+  const TensorId query = grouped(d.s(0), d.s(4));
+  const TensorId s =
+      b.Scale(b.SumRows(b.Mul(key, query)), 1.0F / std::sqrt(static_cast<float>(width)));
+  const TensorId sign = b.Unary(s, UnaryFn::kSgn);
+  const TensorId magnitude = b.Unary(
+      b.Clamp(b.Unary(s, UnaryFn::kAbs), 1e-6F, std::numeric_limits<float>::infinity()),
+      UnaryFn::kSqrt);
+  const TensorId gate = b.Unary(b.Mul(sign, magnitude), UnaryFn::kSigmoid);
+  const TensorId gated = b.Mul(v3, gate);
+  TensorId normalized = grouped(b.Reshape(gated, S(hw, rows)), d.s(5));
+  normalized = b.Reshape(normalized, S(hw, rows));
+  const TensorId x = b.Reshape(normalized, S(hw, rows, 1));
+  if (!b.ok()) return {};
+  const TensorDesc xt = d.t(x);
+  const TensorDesc cw = d.t(d.s(6));
+  const std::uint64_t n = rows / owners;
+  TensorId joined{};
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorId hist_state = d.s(8 + o);
+    const TensorId history = b.Reshape(hist_state, S(hist, hw, 1));
+    const TensorId mine =
+        owners == 1
+            ? x
+            : b.View(x, S(hw, n, 1), Nb{xt.nb[0], xt.nb[1], xt.nb[1] * n, xt.nb[1] * n},
+                     o * n * xt.nb[1]);
+    const TensorId padded = b.Concat(history, b.Cont(b.Transpose(mine)), 0);
+    if (!b.ok()) return {};
+    const TensorDesc pt = d.t(padded);
+    if (hist > 0) {
+      const TensorId tail =
+          b.View(padded, S(hist, hw, 1), Nb{pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
+                 (pt.ne(0) - hist) * pt.nb[0]);
+      const TensorId kept = b.Reshape(b.Cont(tail), S(hist * hw, 1));
+      b.CacheStore(hist_state, kept, d.s(7));
+    }
+    TensorId sum{};
+    for (std::uint32_t k = 0; k < p.conv; ++k) {
+      const std::uint64_t start = hist - (static_cast<std::uint64_t>(p.conv - 1 - k) * p.dil);
+      const TensorId shifted = b.Cont(b.Transpose(b.View(
+          padded, S(n, hw, 1), Nb{pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]}, start * pt.nb[0])));
+      const TensorId wk = b.Reshape(
+          b.Cont(b.View(d.s(6), S(1, hw), Nb{cw.nb[0], cw.nb[1], cw.nb[1] * hw, cw.nb[1] * hw},
+                        k * cw.nb[0])),
+          S(hw));
+      const TensorId term = b.Mul(shifted, wk);
+      sum = sum.valid() ? b.Add(sum, term) : term;
+    }
+    joined = joined.valid() ? b.Concat(joined, sum, 1) : sum;
+  }
+  const TensorId conv = b.Reshape(b.Cont(b.Unary(joined, UnaryFn::kSilu)), S(width, hc, rows));
+  return One(b.Add(d.s(0), b.Add(gated, conv)));
+}
+
 Outputs DecomposeGdnConv(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(3, 3)) {

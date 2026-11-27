@@ -224,6 +224,10 @@ class Qwen38FusedTest : public ::testing::Test {
       switch (kg::LlmpOpOf(node)) {
         case kg::LlmpOp::kHcCombine:
           return kg::kHcCombineName;
+        case kg::LlmpOp::kHcPrep:
+          return kg::kHcPrepName;
+        case kg::LlmpOp::kPleMix:
+          return kg::kPleMixName;
         case kg::LlmpOp::kHcNorm:
           return kg::kHcNormName;
         case kg::LlmpOp::kHcMix:
@@ -267,7 +271,12 @@ class Qwen38FusedTest : public ::testing::Test {
       case GGML_OP_GLU:
         return kg::kSwiGluName;
       case GGML_OP_UNARY:
+      case GGML_OP_SQRT:
         return kg::kUnaryName;
+      case GGML_OP_SUM_ROWS:
+        return kg::kSumRowsName;
+      case GGML_OP_CLAMP:
+        return kg::kClampName;
       case GGML_OP_REPEAT:
         return kg::kRepeatName;
       case GGML_OP_GET_ROWS:
@@ -1799,6 +1808,341 @@ TEST_F(Qwen38FusedTest, PlansPickFusedOpsOnlyWhenEnabledAndSupported) {
   EXPECT_NE(PlannedFor(kg::GdnNormGate(c(), f32(64, 48, 3), f32(64, 1), f32(64 * 48, 3), kEps,
                                        GGML_TYPE_F32)),
             kg::kGdnNormGateName);
+}
+
+TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
+  constexpr std::int64_t width = 256;
+  constexpr std::int64_t hc = 4;
+  constexpr std::int64_t wide = width * hc;
+  constexpr int group = 64;
+  const auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t u = std::bit_cast<std::uint32_t>(v);
+    const std::uint32_t lsb = (u >> 16U) & 1U;
+    u += 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>(u >> 16U);
+  };
+  const auto from_bf16 = [](std::uint16_t h) -> float {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16U);
+  };
+  const auto e4m3_to_f32 = [](std::uint8_t b) -> float {
+    const std::uint32_t mag = b & 0x7FU;
+    if (mag == 0x7FU) return std::numeric_limits<float>::quiet_NaN();
+    const std::uint32_t e = mag >> 3U;
+    const std::uint32_t m = mag & 7U;
+    const float v = e != 0 ? std::bit_cast<float>(((e + 120U) << 23U) | (m << 20U))
+                           : static_cast<float>(m) * 0.001953125f;
+    return (b & 0x80U) != 0 ? -v : v;
+  };
+  const auto e8m0_to_f32 = [](std::uint8_t b) -> float {
+    return b != 0 ? std::bit_cast<float>(static_cast<std::uint32_t>(b) << 23U)
+                  : std::bit_cast<float>(0x00400000U);
+  };
+
+  for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}, std::int64_t{65}}) {
+    SCOPED_TRACE(rows);
+    const auto seed_r = static_cast<std::uint64_t>(rows);
+    const auto x_host = Normal(101U + seed_r, static_cast<std::size_t>(wide * rows));
+    const auto norm_host = Normal(202U + seed_r, static_cast<std::size_t>(wide), 0.2f, 1.0f);
+    const auto out_host = Normal(303U + seed_r, static_cast<std::size_t>(width * rows));
+    const auto lin_host = Normal(404U + seed_r, static_cast<std::size_t>(hc * rows));
+
+    // 1) Affine 4-bit bias-mode (group=64, BF16 scales/biases) vs exact BF16 dequant.
+    {
+      const std::int64_t groups = wide / group;
+      std::vector<std::uint8_t> codes(static_cast<std::size_t>((wide / 2) * hc));
+      std::vector<std::uint16_t> scales(static_cast<std::size_t>(groups * hc));
+      std::vector<std::uint16_t> biases(static_cast<std::size_t>(groups * hc));
+      std::vector<std::uint16_t> bf16_ref(static_cast<std::size_t>(wide * hc));
+      std::mt19937 rng(static_cast<std::uint32_t>(505 + rows));
+      for (std::int64_t m = 0; m < hc; ++m) {
+        for (std::int64_t g = 0; g < groups; ++g) {
+          // Power-of-two scales & exact BF16 biases so s * q + b is exact in BF16.
+          const std::uint16_t sb = to_bf16(0.0625f * static_cast<float>(1 + (rng() % 4)));
+          const std::uint16_t bb = to_bf16(-0.5f + 0.125f * static_cast<float>(rng() % 8));
+          scales[static_cast<std::size_t>(m * groups + g)] = sb;
+          biases[static_cast<std::size_t>(m * groups + g)] = bb;
+          const float sf = from_bf16(sb);
+          const float bf = from_bf16(bb);
+          for (int i = 0; i < group; i += 2) {
+            const std::uint8_t q0 = static_cast<std::uint8_t>(rng() & 15U);
+            const std::uint8_t q1 = static_cast<std::uint8_t>(rng() & 15U);
+            codes[static_cast<std::size_t>((m * (wide / 2)) + ((g * group + i) / 2))] =
+                static_cast<std::uint8_t>(q0 | (q1 << 4U));
+            bf16_ref[static_cast<std::size_t>(m * wide + g * group + i)] =
+                to_bf16(std::fmaf(sf, static_cast<float>(q0), bf));
+            bf16_ref[static_cast<std::size_t>(m * wide + g * group + i + 1)] =
+                to_bf16(std::fmaf(sf, static_cast<float>(q1), bf));
+          }
+        }
+      }
+      ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows), x_host);
+      ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, wide), norm_host);
+      ggml_tensor* out = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), out_host);
+      ggml_tensor* lin = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hc, rows), lin_host);
+      ggml_tensor* w_bf16 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, hc), bf16_ref);
+      ggml_tensor* c_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, wide / 2, hc), codes);
+      ggml_tensor* s_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, groups * 2, hc), scales);
+      ggml_tensor* b_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, groups * 2, hc), biases);
+
+      ggml_tensor* ref_blob = kg::HcPrep(c(), x, norm, w_bf16, out, lin, kEps);
+      kg::HcInjectSpec spec{.kind = kg::HcInjectKind::kAffine,
+                            .codes = c_t,
+                            .scales = s_t,
+                            .aux = b_t,
+                            .bits = 4,
+                            .group = group,
+                            .scale_elem = 2,
+                            .zero_point = false};
+      ggml_tensor* q_blob = kg::HcPrepQuantized(c(), x, norm, spec, out, lin, kEps);
+      ASSERT_NE(ref_blob, nullptr);
+      ASSERT_NE(q_blob, nullptr);
+      Run({ref_blob, q_blob});
+      const kg::HcPrepLayout l{.width = width, .hc = hc, .t = rows, .combine = true, .inject = true};
+      const auto ref_bytes = Download<std::uint8_t>(ref_blob);
+      const auto q_bytes = Download<std::uint8_t>(q_blob);
+      ASSERT_EQ(ref_bytes.size(), q_bytes.size());
+      std::vector<float> ref_logits(static_cast<std::size_t>(hc * rows));
+      std::vector<float> q_logits(static_cast<std::size_t>(hc * rows));
+      std::memcpy(ref_logits.data(), ref_bytes.data() + l.logits(), ref_logits.size() * 4);
+      std::memcpy(q_logits.data(), q_bytes.data() + l.logits(), q_logits.size() * 4);
+      ExpectSame(q_logits, ref_logits, "HcPrep kAffine logits vs BF16");
+    }
+
+    // 2) MXFP8 split vs exact BF16 dequant (E4M3 * E8M0 is exact in BF16).
+    {
+      const std::int64_t blocks = wide / 32;
+      std::vector<std::uint8_t> codes(static_cast<std::size_t>(wide * hc));
+      std::vector<std::uint8_t> scales(static_cast<std::size_t>(blocks * hc));
+      std::vector<std::uint16_t> bf16_ref(static_cast<std::size_t>(wide * hc));
+      std::mt19937 rng(static_cast<std::uint32_t>(707 + rows));
+      for (std::int64_t m = 0; m < hc; ++m) {
+        for (std::int64_t b = 0; b < blocks; ++b) {
+          const std::uint8_t sb = static_cast<std::uint8_t>(124 + (rng() % 6));
+          scales[static_cast<std::size_t>(m * blocks + b)] = sb;
+          const float sf = e8m0_to_f32(sb);
+          for (int i = 0; i < 32; ++i) {
+            std::uint8_t cb = static_cast<std::uint8_t>(rng() & 0x7EU);
+            if ((rng() & 1U) != 0U) cb |= 0x80U;
+            codes[static_cast<std::size_t>(m * wide + b * 32 + i)] = cb;
+            bf16_ref[static_cast<std::size_t>(m * wide + b * 32 + i)] = to_bf16(e4m3_to_f32(cb) * sf);
+          }
+        }
+      }
+      ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows), x_host);
+      ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, wide), norm_host);
+      ggml_tensor* w_bf16 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, hc), bf16_ref);
+      ggml_tensor* c_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, wide, hc), codes);
+      ggml_tensor* s_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, blocks, hc), scales);
+      ggml_tensor* ref_blob = kg::HcPrep(c(), x, norm, w_bf16, nullptr, nullptr, kEps);
+      kg::HcInjectSpec spec{.kind = kg::HcInjectKind::kMxfp8Split, .codes = c_t, .scales = s_t};
+      ggml_tensor* q_blob = kg::HcPrepQuantized(c(), x, norm, spec, nullptr, nullptr, kEps);
+      ASSERT_NE(ref_blob, nullptr);
+      ASSERT_NE(q_blob, nullptr);
+      Run({ref_blob, q_blob});
+      const kg::HcPrepLayout l{.width = width, .hc = hc, .t = rows, .combine = false, .inject = true};
+      const auto ref_bytes = Download<std::uint8_t>(ref_blob);
+      const auto q_bytes = Download<std::uint8_t>(q_blob);
+      std::vector<float> ref_logits(static_cast<std::size_t>(hc * rows));
+      std::vector<float> q_logits(static_cast<std::size_t>(hc * rows));
+      std::memcpy(ref_logits.data(), ref_bytes.data() + l.logits(), ref_logits.size() * 4);
+      std::memcpy(q_logits.data(), q_bytes.data() + l.logits(), q_logits.size() * 4);
+      ExpectSame(q_logits, ref_logits, "HcPrep kMxfp8Split logits vs BF16");
+    }
+  }
+}
+
+TEST_F(Qwen38FusedTest, PleMixMatchesUnfusedBitForBit) {
+  constexpr std::int64_t hc = 4;
+  constexpr std::int64_t conv = 4;
+  constexpr std::int64_t dil = 1;
+  constexpr std::int64_t hist = (conv - 1) * dil;
+  struct Case {
+    std::int64_t width;
+    std::int64_t rows;
+  };
+  for (const Case tc : {Case{256, 1}, Case{256, 4}, Case{256, 65}, Case{256, 4096}, Case{2560, 4}}) {
+    SCOPED_TRACE(std::to_string(tc.width) + "x" + std::to_string(tc.rows));
+    const std::int64_t width = tc.width;
+    const std::int64_t rows = tc.rows;
+    const std::int64_t hw = width * hc;
+    const auto sw = static_cast<std::uint64_t>(width);
+    const auto sr = static_cast<std::uint64_t>(rows);
+    const auto res_host = Normal(11U + sr + sw, static_cast<std::size_t>(hw * rows));
+    const auto key_host = Normal(22U + sr + sw, static_cast<std::size_t>(hw * rows));
+    const auto val_host = Normal(33U + sr + sw, static_cast<std::size_t>(width * rows));
+    const auto nk_host = Normal(44U + sw, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nq_host = Normal(55U + sw, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nc_host = Normal(66U + sw, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto cw_host = Normal(77U + sw, static_cast<std::size_t>(conv * hw), 0.3f, 0.0f);
+    const auto hist_host = Normal(88U + sw, static_cast<std::size_t>(hist * hw));
+
+    ggml_tensor* res = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows), res_host);
+    ggml_tensor* key_raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hw, rows), key_host);
+    ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), val_host);
+    ggml_tensor* nk = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nk_host);
+    ggml_tensor* nq = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nq_host);
+    ggml_tensor* nc = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nc_host);
+    ggml_tensor* cw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, conv, hw), cw_host);
+    ggml_tensor* h_ref = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), hist_host);
+    ggml_tensor* h_fused = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), hist_host);
+
+    // Unfused PleEmit graph directly in GGML.
+    const auto grouped = [&](ggml_tensor* x, ggml_tensor* w) {
+      ggml_tensor* t = ggml_rms_norm(c(), ggml_reshape_3d(c(), x, width, hc, rows), kEps);
+      t = ggml_mul(c(), ggml_reshape_2d(c(), t, hw, rows), w);
+      return ggml_reshape_3d(c(), t, width, hc, rows);
+    };
+    ggml_tensor* v3 =
+        ggml_repeat(c(), ggml_reshape_3d(c(), val, width, 1, rows),
+                    ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows));
+    ggml_tensor* key = grouped(key_raw, nk);
+    ggml_tensor* query = grouped(res, nq);
+    ggml_tensor* s = ggml_scale(c(), ggml_sum_rows(c(), ggml_mul(c(), key, query)),
+                                1.0f / std::sqrt(static_cast<float>(width)));
+    ggml_tensor* sign = ggml_sgn(c(), s);
+    ggml_tensor* mag =
+        ggml_sqrt(c(), ggml_clamp(c(), ggml_abs(c(), s), 1e-6f, std::numeric_limits<float>::infinity()));
+    ggml_tensor* gate = ggml_sigmoid(c(), ggml_mul(c(), sign, mag));
+    ggml_tensor* gated = ggml_mul(c(), v3, gate);
+    ggml_tensor* norm_g = ggml_reshape_3d(c(), grouped(ggml_reshape_2d(c(), gated, hw, rows), nc),
+                                          hw, rows, 1);
+    ggml_tensor* padded =
+        ggml_concat(c(), ggml_reshape_3d(c(), h_ref, hist, hw, 1),
+                    ggml_cont(c(), ggml_transpose(c(), norm_g)), 0);
+    ggml_tensor* tail = ggml_cont(
+        c(), ggml_view_3d(c(), padded, hist, hw, 1, padded->nb[1], padded->nb[2],
+                          static_cast<std::size_t>(padded->ne[0] - hist) * padded->nb[0]));
+    ggml_tensor* ref_hist_next = ggml_reshape_2d(c(), tail, hist * hw, 1);
+    ggml_tensor* sum = nullptr;
+    for (std::int64_t k = 0; k < conv; ++k) {
+      const std::int64_t start = hist - ((conv - 1 - k) * dil);
+      ggml_tensor* shifted = ggml_cont(
+          c(), ggml_transpose(c(), ggml_view_3d(c(), padded, rows, hw, 1, padded->nb[1],
+                                                padded->nb[2],
+                                                static_cast<std::size_t>(start) * padded->nb[0])));
+      ggml_tensor* wk = ggml_reshape_1d(
+          c(), ggml_cont(c(), ggml_view_2d(c(), cw, 1, hw, cw->nb[1],
+                                           static_cast<std::size_t>(k) * cw->nb[0])),
+          hw);
+      ggml_tensor* term = ggml_mul(c(), shifted, wk);
+      sum = sum ? ggml_add(c(), sum, term) : term;
+    }
+    ggml_tensor* conv_out = ggml_reshape_3d(c(), ggml_cont(c(), ggml_silu(c(), sum)), width, hc, rows);
+    ggml_tensor* ref_out = ggml_add(c(), res, ggml_add(c(), gated, conv_out));
+
+    // Fused PleMix node.
+    const std::array<ggml_tensor*, 1> hists = {h_fused};
+    ggml_tensor* fused_blob = kg::PleMix(c(), res, key_raw, val, nk, nq, nc, cw, hists, conv, dil, kEps);
+    ASSERT_NE(fused_blob, nullptr);
+    Run({ref_out, ref_hist_next, fused_blob});
+
+    const auto want_out = Download<float>(ref_out);
+    const auto want_hist = Download<float>(ref_hist_next);
+    const auto fused_bytes = Download<std::uint8_t>(fused_blob);
+    std::vector<float> got_out(static_cast<std::size_t>(hw * rows));
+    std::memcpy(got_out.data(), fused_bytes.data(), got_out.size() * sizeof(float));
+    const auto got_hist = Download<float>(h_fused);
+    ExpectSame(got_out, want_out, "PleMix residual output");
+    ExpectSame(got_hist, want_hist, "PleMix updated history");
+  }
+
+  // Multi-owner (owners = 2, n = 2 rows per owner) bit-for-bit check.
+  {
+    constexpr std::int64_t width = 256;
+    constexpr std::int64_t owners = 2;
+    constexpr std::int64_t n = 2;
+    constexpr std::int64_t rows = owners * n;
+    constexpr std::int64_t hw = width * hc;
+    const auto res_host = Normal(501U, static_cast<std::size_t>(hw * rows));
+    const auto key_host = Normal(502U, static_cast<std::size_t>(hw * rows));
+    const auto val_host = Normal(503U, static_cast<std::size_t>(width * rows));
+    const auto nk_host = Normal(504U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nq_host = Normal(505U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nc_host = Normal(506U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto cw_host = Normal(507U, static_cast<std::size_t>(conv * hw), 0.3f, 0.0f);
+    const auto h0_host = Normal(508U, static_cast<std::size_t>(hist * hw));
+    const auto h1_host = Normal(509U, static_cast<std::size_t>(hist * hw));
+
+    ggml_tensor* res = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows), res_host);
+    ggml_tensor* key_raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hw, rows), key_host);
+    ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), val_host);
+    ggml_tensor* nk = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nk_host);
+    ggml_tensor* nq = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nq_host);
+    ggml_tensor* nc = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nc_host);
+    ggml_tensor* cw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, conv, hw), cw_host);
+    std::array<ggml_tensor*, owners> h_ref = {
+        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h0_host),
+        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h1_host)};
+    std::array<ggml_tensor*, owners> h_fused = {
+        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h0_host),
+        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h1_host)};
+
+    const auto grouped = [&](ggml_tensor* x, ggml_tensor* w) {
+      ggml_tensor* t = ggml_rms_norm(c(), ggml_reshape_3d(c(), x, width, hc, rows), kEps);
+      t = ggml_mul(c(), ggml_reshape_2d(c(), t, hw, rows), w);
+      return ggml_reshape_3d(c(), t, width, hc, rows);
+    };
+    ggml_tensor* v3 =
+        ggml_repeat(c(), ggml_reshape_3d(c(), val, width, 1, rows),
+                    ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows));
+    ggml_tensor* key = grouped(key_raw, nk);
+    ggml_tensor* query = grouped(res, nq);
+    ggml_tensor* s = ggml_scale(c(), ggml_sum_rows(c(), ggml_mul(c(), key, query)),
+                                1.0f / std::sqrt(static_cast<float>(width)));
+    ggml_tensor* gate = ggml_sigmoid(
+        c(), ggml_mul(c(), ggml_sgn(c(), s),
+                      ggml_sqrt(c(), ggml_clamp(c(), ggml_abs(c(), s), 1e-6f,
+                                                std::numeric_limits<float>::infinity()))));
+    ggml_tensor* gated = ggml_mul(c(), v3, gate);
+    ggml_tensor* norm_g =
+        ggml_reshape_3d(c(), grouped(ggml_reshape_2d(c(), gated, hw, rows), nc), hw, rows, 1);
+    ggml_tensor* joined = nullptr;
+    std::array<ggml_tensor*, owners> ref_hist_next{};
+    for (std::int64_t o = 0; o < owners; ++o) {
+      ggml_tensor* mine =
+          ggml_view_3d(c(), norm_g, hw, n, 1, norm_g->nb[1], norm_g->nb[1] * n,
+                       static_cast<std::size_t>(o * n) * norm_g->nb[1]);
+      ggml_tensor* padded =
+          ggml_concat(c(), ggml_reshape_3d(c(), h_ref[static_cast<std::size_t>(o)], hist, hw, 1),
+                      ggml_cont(c(), ggml_transpose(c(), mine)), 0);
+      ggml_tensor* tail = ggml_cont(
+          c(), ggml_view_3d(c(), padded, hist, hw, 1, padded->nb[1], padded->nb[2],
+                            static_cast<std::size_t>(padded->ne[0] - hist) * padded->nb[0]));
+      ref_hist_next[static_cast<std::size_t>(o)] = ggml_reshape_2d(c(), tail, hist * hw, 1);
+      ggml_tensor* sum = nullptr;
+      for (std::int64_t k = 0; k < conv; ++k) {
+        const std::int64_t start = hist - ((conv - 1 - k) * dil);
+        ggml_tensor* shifted = ggml_cont(
+            c(), ggml_transpose(c(), ggml_view_3d(c(), padded, n, hw, 1, padded->nb[1],
+                                                  padded->nb[2],
+                                                  static_cast<std::size_t>(start) * padded->nb[0])));
+        ggml_tensor* wk = ggml_reshape_1d(
+            c(), ggml_cont(c(), ggml_view_2d(c(), cw, 1, hw, cw->nb[1],
+                                             static_cast<std::size_t>(k) * cw->nb[0])),
+            hw);
+        ggml_tensor* term = ggml_mul(c(), shifted, wk);
+        sum = sum ? ggml_add(c(), sum, term) : term;
+      }
+      joined = joined ? ggml_concat(c(), joined, sum, 1) : sum;
+    }
+    ggml_tensor* conv_out =
+        ggml_reshape_3d(c(), ggml_cont(c(), ggml_silu(c(), joined)), width, hc, rows);
+    ggml_tensor* ref_out = ggml_add(c(), res, ggml_add(c(), gated, conv_out));
+    ggml_tensor* fused_blob =
+        kg::PleMix(c(), res, key_raw, val, nk, nq, nc, cw, h_fused, conv, dil, kEps);
+    ASSERT_NE(fused_blob, nullptr);
+    Run({ref_out, ref_hist_next[0], ref_hist_next[1], fused_blob});
+
+    const auto want_out = Download<float>(ref_out);
+    const auto fused_bytes = Download<std::uint8_t>(fused_blob);
+    std::vector<float> got_out(static_cast<std::size_t>(hw * rows));
+    std::memcpy(got_out.data(), fused_bytes.data(), got_out.size() * sizeof(float));
+    ExpectSame(got_out, want_out, "PleMix 2-owner residual output");
+    for (std::size_t o = 0; o < owners; ++o) {
+      ExpectSame(Download<float>(h_fused[o]), Download<float>(ref_hist_next[o]),
+                 "PleMix 2-owner updated history");
+    }
+  }
 }
 
 }  // namespace

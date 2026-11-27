@@ -77,6 +77,7 @@ constinit std::array kTagQRows = std::to_array("llmp.qrows.get_rows");
 constinit std::array kTagArgmax = std::to_array("llmp.argmax");
 constinit std::array kTagSample = std::to_array("llmp.sample");
 constinit std::array kTagHcCombine = std::to_array("llmp.hc.combine");
+constinit std::array kTagPleMix = std::to_array("llmp.ple.mix");
 constinit std::array kTagHcNorm = std::to_array("llmp.hc.norm");
 constinit std::array kTagHcMix = std::to_array("llmp.hc.mix");
 constinit std::array kTagMoeGlu = std::to_array("llmp.moe.glu");
@@ -394,6 +395,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagGdnConv.data(), LlmpOp::kGdnConv},
       {kTagGdnNormGate.data(), LlmpOp::kGdnNormGate},
       {kTagHcCombine.data(), LlmpOp::kHcCombine},
+      {kTagPleMix.data(), LlmpOp::kPleMix},
       {kTagHcNorm.data(), LlmpOp::kHcNorm},
       {kTagHcMix.data(), LlmpOp::kHcMix},
       {kTagMoeGlu.data(), LlmpOp::kMoeGlu},
@@ -1468,6 +1470,94 @@ std::expected<void, KernelFailure> CheckSinkhorn(const ggml_tensor* node) {
     if (!Aligned(t, sizeof(float)) || !SinkhornBacking(t))
       return Rejected("Sinkhorn operands need aligned, current, contained backing");
   return CheckDense(node, {node->src[0], node->src[1], node->src[2]});
+}
+
+ggml_tensor* PleMix(ggml_context* context, ggml_tensor* residual, ggml_tensor* key_raw,
+                    ggml_tensor* value, ggml_tensor* norm_key, ggml_tensor* norm_query,
+                    ggml_tensor* norm_conv, ggml_tensor* conv_w,
+                    std::span<ggml_tensor* const> histories, std::int64_t conv, std::int64_t dil,
+                    float eps) {
+  static_assert(7 + kPleOwnersMax <= GGML_MAX_SRC);
+  if (!residual || !key_raw || !value || !norm_key || !norm_query || !norm_conv || !conv_w ||
+      histories.empty() || histories.size() > static_cast<std::size_t>(kPleOwnersMax) ||
+      conv < 2 || dil < 1 || !std::isfinite(eps) || eps <= 0.0F)
+    return nullptr;
+  const std::int64_t width = residual->ne[0];
+  const std::int64_t hc = residual->ne[1];
+  const std::int64_t rows = residual->ne[2];
+  const auto owners = static_cast<std::int64_t>(histories.size());
+  if (width <= 0 || hc < 2 || rows <= 0 || rows % owners != 0 || residual->ne[3] != 1)
+    return nullptr;
+  const PleMixLayout layout{.width = width, .hc = hc, .rows = rows};
+  const std::uint64_t total_bytes = layout.bytes();
+  if (total_bytes == 0 || total_bytes > static_cast<std::uint64_t>(INT64_MAX)) return nullptr;
+  std::array<ggml_tensor*, GGML_MAX_SRC> list{};
+  list[0] = residual;
+  list[1] = key_raw;
+  list[2] = value;
+  list[3] = norm_key;
+  list[4] = norm_query;
+  list[5] = norm_conv;
+  list[6] = conv_w;
+  for (std::size_t o = 0; o < histories.size(); ++o) {
+    if (!histories[o]) return nullptr;
+    list[7 + o] = histories[o];
+  }
+  ggml_tensor* node =
+      ggml_custom_4d(context, GGML_TYPE_I8, static_cast<std::int64_t>(total_bytes), 1, 1, 1,
+                     list.data(), static_cast<int>(7 + histories.size()), &LlmpCustomTag, 1,
+                     kTagPleMix.data());
+  WithInts(node, {width, hc, rows, conv, dil, owners, 0});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 24, &eps, sizeof(eps));
+  return node;
+}
+
+std::expected<void, KernelFailure> CheckPleMix(const ggml_tensor* node) {
+  if (!node) return Rejected("a PLE mix node");
+  const std::int64_t width = LlmpOpInt(node, 0);
+  const std::int64_t hc = LlmpOpInt(node, 1);
+  const std::int64_t rows = LlmpOpInt(node, 2);
+  const std::int64_t conv = LlmpOpInt(node, 3);
+  const std::int64_t dil = LlmpOpInt(node, 4);
+  const std::int64_t owners = LlmpOpInt(node, 5);
+  const float eps = LlmpOpFloat(node, 6);
+  if (owners < 1 || owners > kPleOwnersMax ||
+      !CheckCustom(node, LlmpOp::kPleMix, static_cast<int>(7 + owners))) {
+    return Rejected("a bound PLE mix node with 1 to 3 owner histories");
+  }
+  if (width <= 0 || width > INT32_MAX || hc < 2 || hc > INT32_MAX || rows <= 0 ||
+      rows > INT32_MAX || rows % owners != 0 || conv < 2 || conv > 16 || dil < 1 || dil > 16 ||
+      !std::isfinite(eps) || eps <= 0.0F)
+    return Rejected("valid PLE mix dimensions, taps >= 2, dilation and positive eps");
+  const std::int64_t hw = width * hc;
+  const std::int64_t hist = (conv - 1) * dil;
+  const ggml_tensor* res = node->src[0];
+  const ggml_tensor* key = node->src[1];
+  const ggml_tensor* val = node->src[2];
+  const ggml_tensor* nk = node->src[3];
+  const ggml_tensor* nq = node->src[4];
+  const ggml_tensor* nc = node->src[5];
+  const ggml_tensor* cw = node->src[6];
+  if (!IsF32(res) || !Shaped(res, width, hc, rows) || !IsF32(key) || !Shaped(key, hw, rows, 1) ||
+      !IsF32(val) || !Shaped(val, width, rows, 1) || !Vector(nk, hw) || !Vector(nq, hw) ||
+      !Vector(nc, hw) || !IsF32(cw) || !Shaped(cw, conv, hw, 1))
+    return Rejected("packed F32 PLE mix operands matching [W, hc, T]");
+  const PleMixLayout layout{.width = width, .hc = hc, .rows = rows};
+  if (node->type != GGML_TYPE_I8 || !Shaped(node, static_cast<std::int64_t>(layout.bytes()), 1, 1) ||
+      !Aligned(node, 256))
+    return Rejected("a 256-byte aligned I8 blob for PLE mix");
+  if (auto checked = CheckDense(node, {res, key, val, nk, nq, nc, cw}); !checked) return checked;
+  for (std::int64_t o = 0; o < owners; ++o) {
+    const ggml_tensor* h = node->src[7 + o];
+    if (!IsF32(h) || !Shaped(h, hist * hw, 1, 1) || !Packed(h) || !Aligned(h, 4))
+      return Rejected("packed F32 PLE history state per owner");
+    if (auto checked = CheckDense(node, {h}); !checked) return checked;
+    for (std::int64_t p = 0; p < o; ++p) {
+      if (node->src[7 + p]->data == h->data || !Disjoint(node->src[7 + p], h, false))
+        return Rejected("distinct PLE history buffers across owners");
+    }
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckHcCombine(const ggml_tensor* node) {
@@ -4205,32 +4295,62 @@ std::uint64_t HcPrepLayout::bytes() const {
 
 ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, ggml_tensor* inject,
                     ggml_tensor* out, ggml_tensor* logits, float eps) {
+  HcInjectSpec spec{};
+  if (inject != nullptr) {
+    spec.kind = HcInjectKind::kBf16;
+    spec.codes = inject;
+  }
+  return HcPrepQuantized(context, x, norm, spec, out, logits, eps);
+}
+
+ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor* norm,
+                             const HcInjectSpec& inject, ggml_tensor* out, ggml_tensor* logits,
+                             float eps) {
+  const bool has_inject = inject.kind != HcInjectKind::kNone;
   if (!x || !norm || (out == nullptr) != (logits == nullptr) ||
       !HcPrepExtents(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
-                     static_cast<std::uint64_t>(x->ne[2]), out != nullptr, inject != nullptr) ||
+                     static_cast<std::uint64_t>(x->ne[2]), out != nullptr, has_inject) ||
       !std::isfinite(eps) || eps < 0.0F)
     return nullptr;
   const HcPrepLayout layout{.width = x->ne[0],
                             .hc = x->ne[1],
                             .t = x->ne[2],
                             .combine = out != nullptr,
-                            .inject = inject != nullptr};
-  std::array<ggml_tensor*, 5> args{x, norm};
-  std::size_t n = 2;
-  if (inject != nullptr) {
-    args[n++] = inject;
+                            .inject = has_inject};
+  std::array<ggml_tensor*, GGML_MAX_SRC> list{};
+  std::size_t n = 0;
+  list[n++] = x;
+  list[n++] = norm;
+  std::int32_t affine_flags = 0;
+  if (inject.kind == HcInjectKind::kBf16) {
+    if (!inject.codes) return nullptr;
+    list[n++] = inject.codes;
+  } else if (inject.kind == HcInjectKind::kAffine) {
+    if (!inject.codes || !inject.scales) return nullptr;
+    list[n++] = inject.codes;
+    list[n++] = inject.scales;
+    const bool has_aux = inject.aux != nullptr;
+    if (has_aux) list[n++] = inject.aux;
+    affine_flags = static_cast<std::int32_t>(inject.bits) |
+                   (static_cast<std::int32_t>(inject.group) << 8) |
+                   (static_cast<std::int32_t>(inject.scale_elem & 3U) << 20) |
+                   (inject.zero_point ? (1 << 22) : 0) | (has_aux ? (1 << 23) : 0);
+  } else if (inject.kind == HcInjectKind::kMxfp8Split || inject.kind == HcInjectKind::kMxfp8Atoms) {
+    if (!inject.codes || !inject.scales) return nullptr;
+    list[n++] = inject.codes;
+    list[n++] = inject.scales;
+  } else if (inject.kind != HcInjectKind::kNone) {
+    return nullptr;
   }
   if (out != nullptr) {
-    args[n++] = out;
-    args[n++] = logits;
+    list[n++] = out;
+    list[n++] = logits;
   }
-  std::array<ggml_tensor*, GGML_MAX_SRC> list{};
-  std::copy_n(args.begin(), n, list.begin());
   ggml_tensor* node =
       ggml_custom_4d(context, GGML_TYPE_I8, static_cast<std::int64_t>(layout.bytes()), 1, 1, 1,
                      list.data(), static_cast<int>(n), &LlmpCustomTag, 1, kTagHcPrep.data());
-  WithInts(node,
-           {layout.width, layout.hc, layout.t, layout.combine ? 1 : 0, layout.inject ? 1 : 0});
+  WithInts(node, {layout.width, layout.hc, layout.t, layout.combine ? 1 : 0, layout.inject ? 1 : 0, 0,
+                  static_cast<std::int64_t>(inject.kind), affine_flags});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 20, &eps, sizeof(eps));
   return node;
 }
@@ -4300,15 +4420,30 @@ bool Rows(const ggml_tensor* t, ggml_type type, std::int64_t n0, std::int64_t n1
 std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
   if (!node) return Rejected("an HC preparation node");
   const HcPrepLayout l = HcPrepLayoutOf(node);
-  const int arity = 2 + (l.inject ? 1 : 0) + (l.combine ? 2 : 0);
+  const auto raw_kind = static_cast<HcInjectKind>(LlmpOpInt(node, 6));
+  const HcInjectKind inject_kind =
+      l.inject ? (raw_kind == HcInjectKind::kNone ? HcInjectKind::kBf16 : raw_kind)
+               : HcInjectKind::kNone;
+  const std::int32_t affine_flags = static_cast<std::int32_t>(LlmpOpInt(node, 7));
+  const bool affine_has_aux = (affine_flags & (1 << 23)) != 0;
+  int inject_arity = 0;
+  if (inject_kind == HcInjectKind::kBf16) {
+    inject_arity = 1;
+  } else if (inject_kind == HcInjectKind::kAffine) {
+    inject_arity = affine_has_aux ? 3 : 2;
+  } else if (inject_kind == HcInjectKind::kMxfp8Split || inject_kind == HcInjectKind::kMxfp8Atoms) {
+    inject_arity = 2;
+  } else if (inject_kind != HcInjectKind::kNone) {
+    return Rejected("unknown HC injection weight kind");
+  }
+  const int arity = 2 + inject_arity + (l.combine ? 2 : 0);
   if (auto checked = CheckCustom(node, LlmpOp::kHcPrep, arity); !checked) {
     return checked;
   }
   const ggml_tensor* x = node->src[0];
   const ggml_tensor* norm = node->src[1];
-  const ggml_tensor* inject = l.inject ? node->src[2] : nullptr;
-  const ggml_tensor* out = l.combine ? node->src[l.inject ? 3 : 2] : nullptr;
-  const ggml_tensor* logits = l.combine ? node->src[l.inject ? 4 : 3] : nullptr;
+  const ggml_tensor* out = l.combine ? node->src[2 + inject_arity] : nullptr;
+  const ggml_tensor* logits = l.combine ? node->src[3 + inject_arity] : nullptr;
   const float eps = LlmpOpFloat(node, 5);
   if (!HcPrepExtents(static_cast<std::uint64_t>(l.width), static_cast<std::uint64_t>(l.hc),
                      static_cast<std::uint64_t>(l.t), l.combine, l.inject) ||
@@ -4322,11 +4457,53 @@ std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
   const std::size_t alignment = vector ? 16 : 4;
   if (!IsF32(x) || !Shaped(x, l.width, l.hc, l.t) || !Aligned(x, alignment) ||
       !Vector(norm, wide) || !Aligned(norm, alignment) ||
-      (inject && (inject->type != GGML_TYPE_BF16 || !Shaped(inject, wide, l.hc, 1) ||
-                  !Aligned(inject, vector ? 16 : 2))) ||
       (out && (!IsF32(out) || !Shaped(out, l.width, l.t, 1) || !Aligned(out, alignment))) ||
       (logits && (!IsF32(logits) || !Shaped(logits, l.hc, l.t, 1) || !Aligned(logits, 4))))
-    return Rejected("packed F32 streams, norm, output and logits; BF16 injection matrix");
+    return Rejected("packed F32 streams, norm, output and logits");
+  if (inject_kind == HcInjectKind::kBf16) {
+    const ggml_tensor* inject = node->src[2];
+    if (inject->type != GGML_TYPE_BF16 || !Shaped(inject, wide, l.hc, 1) ||
+        !Aligned(inject, vector ? 16 : 2))
+      return Rejected("BF16 injection matrix");
+    if (auto checked = CheckDense(node, {inject}); !checked) return checked;
+  } else if (inject_kind == HcInjectKind::kAffine) {
+    const int bits = affine_flags & 0xFF;
+    const int group = (affine_flags >> 8) & 0xFF;
+    const int scale_elem = (affine_flags >> 20) & 3;
+    const bool zero_point = (affine_flags & (1 << 22)) != 0;
+    if ((bits != 4 && bits != 8) || (group != 32 && group != 64 && group != 128) ||
+        (scale_elem < 1 || scale_elem > 3) || wide % group != 0)
+      return Rejected("supported affine injection parameters");
+    const std::int64_t code_row = (wide * bits) / 8;
+    const std::int64_t groups = wide / group;
+    const std::int64_t elem_bytes = scale_elem == 3 ? 4 : 2;
+    const std::int64_t scale_row = groups * elem_bytes;
+    const ggml_tensor* codes = node->src[2];
+    const ggml_tensor* scales = node->src[3];
+    const std::size_t elem_align = static_cast<std::size_t>(elem_bytes);
+    if (!IsBytes(codes) || !Shaped(codes, code_row, l.hc, 1) || !Packed(codes) ||
+        !Aligned(codes, vector ? (bits == 4 ? 2U : 4U) : 1U) || !IsBytes(scales) ||
+        !Shaped(scales, scale_row, l.hc, 1) || !Packed(scales) || !Aligned(scales, elem_align))
+      return Rejected("packed affine injection codes and scales");
+    if (auto checked = CheckDense(node, {codes, scales}); !checked) return checked;
+    if (affine_has_aux) {
+      const ggml_tensor* aux = node->src[4];
+      const std::int64_t aux_row = zero_point ? ((groups * bits) + 7) / 8 : scale_row;
+      if (!IsBytes(aux) || !Shaped(aux, aux_row, l.hc, 1) || !Packed(aux) ||
+          !Aligned(aux, zero_point ? 1U : elem_align))
+        return Rejected("packed affine injection biases or zero points");
+      if (auto checked = CheckDense(node, {aux}); !checked) return checked;
+    }
+  } else if (inject_kind == HcInjectKind::kMxfp8Split || inject_kind == HcInjectKind::kMxfp8Atoms) {
+    const ggml_tensor* codes = node->src[2];
+    const ggml_tensor* scales = node->src[3];
+    if (auto checked = CheckMxfp8Weights(codes, scales, inject_kind == HcInjectKind::kMxfp8Atoms);
+        !checked)
+      return checked;
+    if (codes->ne[0] != wide || codes->ne[1] != l.hc)
+      return Rejected("MXFP8 injection matrix matching [width * hc, hc]");
+    if (auto checked = CheckDense(node, {codes, scales}); !checked) return checked;
+  }
   if (vector &&
       (LlmpOpInt(node, 0) != l.width || LlmpOpInt(node, 1) != l.hc || LlmpOpInt(node, 2) != l.t))
     return Rejected("vector schedule dimensions matching the source");
@@ -4334,7 +4511,7 @@ std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
       !Aligned(node, 256))
     return Rejected("a 256-byte aligned I8 blob including all intermediate scales");
   if (auto checked = CheckDense(node, {x, norm}); !checked) return checked;
-  for (const auto* operand : {inject, out, logits}) {
+  for (const auto* operand : {out, logits}) {
     if (operand) {
       if (auto checked = CheckDense(node, {operand}); !checked) return checked;
     }

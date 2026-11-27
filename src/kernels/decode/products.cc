@@ -788,8 +788,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       Nvfp4DensePipeFits(*op) && AffineDeviceArch() == 121;
   const bool bf16_out_ok =
       !f16 &&
-      ((id == DecoderId::kAffineSplit && AffineDensePipeFits(*op) && AffineDeviceArch() == 121) ||
-       id == DecoderId::kNvfp4GgmlBlocks || nvfp4_pipe_ok);
+      (id == DecoderId::kAffineSplit || id == DecoderId::kNvfp4GgmlBlocks || nvfp4_pipe_ok);
   if (bf16_output && !bf16_out_ok)
     return Refused(
         "dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine or NVFP4");

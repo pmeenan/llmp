@@ -257,6 +257,7 @@ inline constexpr std::string_view kMxfp8VecR4W4Name = "llmp.mxfp8.mul_mat_vec.r4
 inline constexpr std::string_view kNvfp4RowsName = "llmp.nvfp4.get_rows";
 inline constexpr std::string_view kQRowsName = "llmp.qrows.get_rows";
 inline constexpr std::string_view kHcCombineName = "llmp.hc.combine";
+inline constexpr std::string_view kPleMixName = "llmp.ple.mix";
 inline constexpr std::string_view kHcNormName = "llmp.hc.norm";
 inline constexpr std::string_view kHcMixName = "llmp.hc.mix";
 inline constexpr std::string_view kMoeGluName = "llmp.moe.glu";

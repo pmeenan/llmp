@@ -866,6 +866,15 @@ struct HcFoldParams {
   float eps = 0.0f;  // 3-source norm's eps
 };
 
+inline constexpr std::uint32_t kPleOwnersMax = 3;
+
+struct PleMixParams {
+  float eps = 0.0f;
+  std::uint32_t conv = 0;
+  std::uint32_t dil = 0;
+  std::uint32_t owners = 0;
+};
+
 struct GdnConvParams {
   float eps = 0.0f;
   float scale = 1.0f;
@@ -1103,7 +1112,8 @@ static_assert(
     kIsParams<UpsampleParams> && kIsParams<PoolParams> && kIsParams<SampleParams> &&
     kIsParams<CollectiveParams> && kIsParams<NormRopeParams> && kIsParams<OwnerAttnParams> &&
     kIsParams<HcNormPostParams> && kIsParams<DupUpParams> && kIsParams<RelativeWindowAttnParams> &&
-    kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<GdnConvParams> &&
+    kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<PleMixParams> &&
+    kIsParams<GdnConvParams> &&
     kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> && kIsParams<GdnOwnersConvParams> &&
     kIsParams<GdnOwnersStepParams> && kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> &&
     kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
@@ -1118,7 +1128,8 @@ static_assert(
     kIsParams<FwhtParams>);
 static_assert(sizeof(DynamicConvParams) == 16);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
-              sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
+              sizeof(HcFoldParams) == 12 && sizeof(PleMixParams) == 16 &&
+              sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
               sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnChunkParams) == 24 &&
               sizeof(SsmGateNormParams) == 8 && sizeof(SsmChunkParams) == 32 &&

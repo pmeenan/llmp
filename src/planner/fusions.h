@@ -44,6 +44,7 @@ std::optional<Match> HcPostFlatNormMatch(const MatchContext& c, ir::NodeId ancho
 std::optional<Match> HcPrepMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcMixMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> HcCombineMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> PleMixMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnConvMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnHistoryMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnGatesMatch(const MatchContext& c, ir::NodeId anchor);

@@ -634,6 +634,26 @@ bool FeedsRouter(const MatchContext& c, TensorId mixed) {
   return false;
 }
 
+// Whether the mixed stream feeds a router or any downstream product whose
+// authenticated incumbent arithmetic is BF16-input F32-accumulate.
+bool NeedsRoundedFold(const MatchContext& c, TensorId mixed) {
+  if (FeedsRouter(c, mixed)) return true;
+  for (const NodeId r : c.readers(mixed)) {
+    const ir::Node& q = c.node(r);
+    if (c.external(q.out[0])) continue;
+    const bool eligible =
+        (q.key == Prim(Op::kMatMul) && q.src[1] == mixed) ||
+        ((q.key == ir::Fused(FusedKind::kMatMulGlu) ||
+          q.key == ir::Fused(FusedKind::kMatMulIdGlu)) &&
+         q.src[2] == mixed);
+    if (eligible &&
+        c.view().IncumbentArithmetic(c.graph(), q) == ir::ProductArithmetic::kBf16F32) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // hc_prep: a mix as the fast form's kernels run it (llmp.hc.prep, the BF16
@@ -779,7 +799,7 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, gathered, Op::kGetRows)) {
     ir::HcFoldParams wide = fold;
     wide.prepared = true;
-    wide.rounded = FeedsRouter(c, mixed);
+    wide.rounded = NeedsRoundedFold(c, mixed);
     if (fold_ok(wide)) {
       fold = wide;
     }
@@ -912,6 +932,399 @@ std::optional<Match> HcCombineMatch(const MatchContext& c, NodeId anchor) {
     r.Set(g.node(m.add).out[0], r.builder().Fused(FusedKind::kHcCombine, s, params)[0]);
   };
   return b.Finish({{cm->add, 0}}, std::move(emit));
+}
+
+// ple_mix: PleEmit's grouped RMSNorms, signed-sqrt sigmoid gate, causal
+// depthwise conv + SiLU, residual add, and per-owner in-place history updates
+// fused into FusedKind::kPleMix (eliminating ~25 unfused transpose/cont/concat/
+// elementwise launches and ~3 GiB of F32 traffic per 4096-row PLE block).
+std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
+  if (c.taken(anchor) || !Is(c, anchor, Op::kAdd)) return std::nullopt;
+  const ir::Node& out_add = c.node(anchor);
+  const TensorId residual = out_add.src[0];
+  const TensorId inner_t = out_add.src[1];
+  const ir::TensorDesc& rd = c.tensor(residual);
+  if (rd.format.encoding != Encoding::kF32 || rd.ne(0) == 0 || rd.ne(1) < 2 || rd.ne(2) == 0 ||
+      rd.ne(3) != 1)
+    return std::nullopt;
+  const std::uint64_t width = rd.ne(0);
+  const std::uint64_t hc = rd.ne(1);
+  const std::uint64_t rows = rd.ne(2);
+  const std::uint64_t hw = width * hc;
+
+  Building b(c);
+  if (!b.Add(anchor)) return std::nullopt;
+  const NodeId inner_add = Made(c, inner_t);
+  if (!Is(c, inner_add, Op::kAdd) || !b.Add(inner_add)) return std::nullopt;
+  const TensorId gated_t = c.node(inner_add).src[0];
+  const TensorId conv_r_t = c.node(inner_add).src[1];
+
+  // gated = Mul(v3, gate)
+  const NodeId gated_n = Made(c, gated_t);
+  if (!Is(c, gated_n, Op::kMul) || !b.Add(gated_n)) return std::nullopt;
+  const NodeId v3_n = Made(c, c.node(gated_n).src[0]);
+  if (!Is(c, v3_n, Op::kRepeat) || !b.Add(v3_n)) return std::nullopt;
+  const NodeId val_r_n = Made(c, c.node(v3_n).src[0]);
+  if (!Is(c, val_r_n, Op::kReshape) || !b.Add(val_r_n)) return std::nullopt;
+  const TensorId value = c.node(val_r_n).src[0];
+  const ir::TensorDesc& vd = c.tensor(value);
+  if (vd.format.encoding != Encoding::kF32 || vd.ne(0) != width || vd.ne(1) != rows ||
+      vd.ne(2) != 1 || vd.ne(3) != 1)
+    return std::nullopt;
+
+  // gate = Sigmoid(Mul(Sgn(s), Sqrt(Clamp(Abs(s), 1e-6, +inf))))
+  const NodeId gate_n = Made(c, c.node(gated_n).src[1]);
+  if (!Is(c, gate_n, Op::kUnary) || c.node(gate_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSigmoid ||
+      !b.Add(gate_n))
+    return std::nullopt;
+  const NodeId sm_mul = Made(c, c.node(gate_n).src[0]);
+  if (!Is(c, sm_mul, Op::kMul) || !b.Add(sm_mul)) return std::nullopt;
+  const NodeId sgn_n = Made(c, c.node(sm_mul).src[0]);
+  const NodeId sqrt_n = Made(c, c.node(sm_mul).src[1]);
+  if (!Is(c, sgn_n, Op::kUnary) || c.node(sgn_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSgn ||
+      !Is(c, sqrt_n, Op::kUnary) || c.node(sqrt_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSqrt ||
+      !b.Add({sgn_n, sqrt_n}))
+    return std::nullopt;
+  const NodeId clamp_n = Made(c, c.node(sqrt_n).src[0]);
+  if (!Is(c, clamp_n, Op::kClamp) || !b.Add(clamp_n)) return std::nullopt;
+  const auto cp = c.node(clamp_n).Params<ir::ClampParams>();
+  if (cp.min != 1e-6F || !std::isinf(cp.max) || cp.max <= 0.0F) return std::nullopt;
+  const NodeId abs_n = Made(c, c.node(clamp_n).src[0]);
+  if (!Is(c, abs_n, Op::kUnary) || c.node(abs_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kAbs ||
+      !b.Add(abs_n))
+    return std::nullopt;
+  const TensorId s_t = c.node(sgn_n).src[0];
+  if (c.node(abs_n).src[0] != s_t) return std::nullopt;
+  const NodeId scale_n = Made(c, s_t);
+  if (!Is(c, scale_n, Op::kScale) || !b.Add(scale_n)) return std::nullopt;
+  const auto sp = c.node(scale_n).Params<ir::ScaleParams>();
+  if (sp.scale != 1.0F / std::sqrt(static_cast<float>(width)) || sp.bias != 0.0F) return std::nullopt;
+  const NodeId sum_n = Made(c, c.node(scale_n).src[0]);
+  if (!Is(c, sum_n, Op::kSumRows) || !b.Add(sum_n)) return std::nullopt;
+  const NodeId kq_mul = Made(c, c.node(sum_n).src[0]);
+  if (!Is(c, kq_mul, Op::kMul) || !b.Add(kq_mul)) return std::nullopt;
+
+  // Match grouped(in, norm_w): Reshape(Mul(Reshape(RmsNorm(Reshape(in))), norm_w))
+  const auto match_grouped = [&](TensorId t, TensorId& in_t, TensorId& norm_w, float& eps) -> bool {
+    const NodeId r_out = Made(c, t);
+    if (!Is(c, r_out, Op::kReshape) || !b.Add(r_out)) return false;
+    const NodeId mul_w = Made(c, c.node(r_out).src[0]);
+    if (!Is(c, mul_w, Op::kMul) || !b.Add(mul_w)) return false;
+    norm_w = c.node(mul_w).src[1];
+    const ir::TensorDesc& wd = c.tensor(norm_w);
+    if (wd.format.encoding != Encoding::kF32 || wd.ne(0) != hw || wd.ne(1) != 1 || wd.ne(2) != 1 ||
+        wd.ne(3) != 1)
+      return false;
+    const NodeId r_rn = Made(c, c.node(mul_w).src[0]);
+    if (!Is(c, r_rn, Op::kReshape) || !b.Add(r_rn)) return false;
+    const NodeId rn = Made(c, c.node(r_rn).src[0]);
+    if (!Is(c, rn, Op::kRmsNorm) || !b.Add(rn)) return false;
+    eps = c.node(rn).Params<ir::NormParams>().eps;
+    const NodeId r_in = Made(c, c.node(rn).src[0]);
+    if (!Is(c, r_in, Op::kReshape) || !b.Add(r_in)) return false;
+    in_t = c.node(r_in).src[0];
+    return true;
+  };
+
+  TensorId key_raw{}, norm_key{}, query_in{}, norm_query{};
+  float eps_k = 0.0F, eps_q = 0.0F;
+  if (!match_grouped(c.node(kq_mul).src[0], key_raw, norm_key, eps_k) ||
+      !match_grouped(c.node(kq_mul).src[1], query_in, norm_query, eps_q) ||
+      query_in != residual || eps_k != eps_q || !(eps_k > 0.0F))
+    return std::nullopt;
+  const ir::TensorDesc& kd = c.tensor(key_raw);
+  if (kd.format.encoding != Encoding::kF32 || kd.ne(0) != hw || kd.ne(1) != rows ||
+      kd.ne(2) != 1 || kd.ne(3) != 1)
+    return std::nullopt;
+
+  // conv = Reshape(Cont(SiLU(conv_joined)))
+  const NodeId conv_r = Made(c, conv_r_t);
+  if (!Is(c, conv_r, Op::kReshape) || !b.Add(conv_r)) return std::nullopt;
+  const NodeId conv_cont = Made(c, c.node(conv_r).src[0]);
+  if (!Is(c, conv_cont, Op::kCont) || !b.Add(conv_cont)) return std::nullopt;
+  const NodeId conv_silu = Made(c, c.node(conv_cont).src[0]);
+  if (!Is(c, conv_silu, Op::kUnary) ||
+      c.node(conv_silu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSilu || !b.Add(conv_silu))
+    return std::nullopt;
+
+  // Unwind per-owner Concat(dim=1) chain.
+  const auto is_transpose = [&](NodeId id) {
+    return Is(c, id, Op::kPermute) &&
+           c.node(id).Params<ir::PermuteParams>().axes == std::array<std::uint8_t, 4>{1, 0, 2, 3};
+  };
+  std::vector<TensorId> owner_sums;
+  TensorId cur = c.node(conv_silu).src[0];
+  while (true) {
+    const NodeId n = Made(c, cur);
+    if (Is(c, n, Op::kConcat) && c.node(n).Params<ir::ConcatParams>().dim == 1) {
+      if (!b.Add(n)) return std::nullopt;
+      owner_sums.push_back(c.node(n).src[1]);
+      cur = c.node(n).src[0];
+    } else {
+      owner_sums.push_back(cur);
+      break;
+    }
+  }
+  std::ranges::reverse(owner_sums);
+  const std::size_t owners = owner_sums.size();
+  if (owners == 0 || rows % owners != 0) return std::nullopt;
+  const std::uint64_t n_rows = rows / owners;
+
+  TensorId conv_w{}, idx_t{}, x_t{};
+  std::uint32_t conv_taps = 0;
+  std::uint32_t dil = 0;
+  std::vector<TensorId> hist_states(owners);
+
+  for (std::size_t o = 0; o < owners; ++o) {
+    // Unwind Add chain of tap products.
+    std::vector<NodeId> tap_muls;
+    TensorId sc = owner_sums[o];
+    while (true) {
+      const NodeId sn = Made(c, sc);
+      if (Is(c, sn, Op::kAdd)) {
+        if (!b.Add(sn)) return std::nullopt;
+        const NodeId rhs = Made(c, c.node(sn).src[1]);
+        if (!Is(c, rhs, Op::kMul)) return std::nullopt;
+        tap_muls.push_back(rhs);
+        sc = c.node(sn).src[0];
+      } else if (Is(c, sn, Op::kMul)) {
+        tap_muls.push_back(sn);
+        break;
+      } else {
+        return std::nullopt;
+      }
+    }
+    std::ranges::reverse(tap_muls);
+    if (tap_muls.size() < 2 || tap_muls.size() > 16) return std::nullopt;
+    if (o == 0) {
+      conv_taps = static_cast<std::uint32_t>(tap_muls.size());
+    } else if (tap_muls.size() != conv_taps) {
+      return std::nullopt;
+    }
+    TensorId padded_t{};
+    std::vector<std::uint64_t> starts;
+    starts.reserve(conv_taps);
+    for (std::uint32_t k = 0; k < conv_taps; ++k) {
+      const NodeId mul_n = tap_muls[k];
+      if (!b.Add(mul_n)) return std::nullopt;
+      const NodeId sh_cont = Made(c, c.node(mul_n).src[0]);
+      if (!Is(c, sh_cont, Op::kCont) || !b.Add(sh_cont)) return std::nullopt;
+      const NodeId sh_tr = Made(c, c.node(sh_cont).src[0]);
+      if (!is_transpose(sh_tr) || !b.Add(sh_tr)) return std::nullopt;
+      const NodeId sh_view = Made(c, c.node(sh_tr).src[0]);
+      if (!Is(c, sh_view, Op::kView) || !b.Add(sh_view)) return std::nullopt;
+      const TensorId pt_id = c.node(sh_view).src[0];
+      if (k == 0) {
+        padded_t = pt_id;
+      } else if (pt_id != padded_t) {
+        return std::nullopt;
+      }
+      const ir::TensorDesc& ptd = c.tensor(padded_t);
+      const ir::TensorDesc& vd_sh = c.tensor(c.node(sh_view).out[0]);
+      if (ptd.nb[0] == 0 || vd_sh.view_offset % ptd.nb[0] != 0 || vd_sh.ne(0) != n_rows ||
+          vd_sh.ne(1) != hw)
+        return std::nullopt;
+      starts.push_back(vd_sh.view_offset / ptd.nb[0]);
+
+      const NodeId wk_r = Made(c, c.node(mul_n).src[1]);
+      if (!Is(c, wk_r, Op::kReshape) || !b.Add(wk_r)) return std::nullopt;
+      const NodeId wk_cont = Made(c, c.node(wk_r).src[0]);
+      if (!Is(c, wk_cont, Op::kCont) || !b.Add(wk_cont)) return std::nullopt;
+      const NodeId wk_view = Made(c, c.node(wk_cont).src[0]);
+      if (!Is(c, wk_view, Op::kView) || !b.Add(wk_view)) return std::nullopt;
+      const TensorId cw_id = c.node(wk_view).src[0];
+      if (!conv_w.valid()) {
+        conv_w = cw_id;
+      } else if (cw_id != conv_w) {
+        return std::nullopt;
+      }
+      const ir::TensorDesc& cwd = c.tensor(conv_w);
+      if (cwd.format.encoding != Encoding::kF32 || cwd.ne(0) != conv_taps || cwd.ne(1) != hw ||
+          c.tensor(c.node(wk_view).out[0]).view_offset != k * cwd.nb[0])
+        return std::nullopt;
+    }
+
+    const NodeId padded_n = Made(c, padded_t);
+    if (!Is(c, padded_n, Op::kConcat) || c.node(padded_n).Params<ir::ConcatParams>().dim != 0 ||
+        !b.Add(padded_n))
+      return std::nullopt;
+    const NodeId hist_r = Made(c, c.node(padded_n).src[0]);
+    if (!Is(c, hist_r, Op::kReshape) || !b.Add(hist_r)) return std::nullopt;
+    const TensorId hist_state = c.node(hist_r).src[0];
+    const std::uint64_t hist = c.tensor(c.node(hist_r).out[0]).ne(0);
+    if (conv_taps == 1) {
+      if (hist != 0 || starts[0] != 0) return std::nullopt;
+      dil = 1;
+    } else {
+      if (hist == 0 || hist % (conv_taps - 1) != 0) return std::nullopt;
+      const auto d_cand = static_cast<std::uint32_t>(hist / (conv_taps - 1));
+      if (d_cand == 0 || d_cand > 16) return std::nullopt;
+      if (o == 0) {
+        dil = d_cand;
+      } else if (dil != d_cand) {
+        return std::nullopt;
+      }
+      for (std::uint32_t k = 0; k < conv_taps; ++k) {
+        if (starts[k] != hist - (static_cast<std::uint64_t>(conv_taps - 1 - k) * dil))
+          return std::nullopt;
+      }
+    }
+    hist_states[o] = hist_state;
+
+    // Match CacheStore of tail history into hist_state.
+    NodeId store_n{};
+    for (const NodeId r : c.readers(padded_t)) {
+      if (!Is(c, r, Op::kView) || c.taken(r)) continue;
+      const ir::TensorDesc& ptd = c.tensor(padded_t);
+      const ir::TensorDesc& td = c.tensor(c.node(r).out[0]);
+      if (td.ne(0) != hist || td.ne(1) != hw || td.view_offset != (ptd.ne(0) - hist) * ptd.nb[0])
+        continue;
+      const auto tc = OnlyOf(c, c.node(r).out[0], Op::kCont);
+      if (!tc) continue;
+      const auto tr = OnlyOf(c, c.node(*tc).out[0], Op::kReshape);
+      if (!tr) continue;
+      const auto st = OnlyOf(c, c.node(*tr).out[0], Op::kCacheStore);
+      if (!st || c.node(*st).src[0] != hist_state) continue;
+      if (!b.Add({r, *tc, *tr, *st})) return std::nullopt;
+      store_n = *st;
+      break;
+    }
+    if (!store_n.valid()) return std::nullopt;
+    const TensorId this_idx = c.node(store_n).src[2];
+    if (!idx_t.valid()) {
+      idx_t = this_idx;
+    } else if (this_idx != idx_t) {
+      return std::nullopt;
+    }
+
+    const NodeId xt_cont = Made(c, c.node(padded_n).src[1]);
+    if (!Is(c, xt_cont, Op::kCont) || !b.Add(xt_cont)) return std::nullopt;
+    const NodeId xt_tr = Made(c, c.node(xt_cont).src[0]);
+    if (!is_transpose(xt_tr) || !b.Add(xt_tr)) return std::nullopt;
+    const TensorId mine_t = c.node(xt_tr).src[0];
+    if (owners == 1) {
+      x_t = mine_t;
+    } else {
+      const NodeId mine_v = Made(c, mine_t);
+      if (!Is(c, mine_v, Op::kView) || !b.Add(mine_v)) return std::nullopt;
+      const TensorId root_x = c.node(mine_v).src[0];
+      if (!x_t.valid()) {
+        x_t = root_x;
+      } else if (root_x != x_t) {
+        return std::nullopt;
+      }
+      const ir::TensorDesc& xtd = c.tensor(x_t);
+      if (c.tensor(mine_t).view_offset != o * n_rows * xtd.nb[1]) return std::nullopt;
+    }
+  }
+
+  // Unwind x_t -> Reshape(Reshape(grouped(Reshape(gated), norm_conv)))
+  const NodeId xr3 = Made(c, x_t);
+  if (!Is(c, xr3, Op::kReshape) || !b.Add(xr3)) return std::nullopt;
+  const NodeId xr2 = Made(c, c.node(xr3).src[0]);
+  if (!Is(c, xr2, Op::kReshape) || !b.Add(xr2)) return std::nullopt;
+  TensorId gated_in{}, norm_conv{};
+  float eps_c = 0.0F;
+  if (!match_grouped(c.node(xr2).src[0], gated_in, norm_conv, eps_c) || eps_c != eps_k)
+    return std::nullopt;
+  const NodeId gated_r = Made(c, gated_in);
+  if (!Is(c, gated_r, Op::kReshape) || c.node(gated_r).src[0] != gated_t || !b.Add(gated_r))
+    return std::nullopt;
+
+  // Every owner must update a distinct history root.
+  for (std::size_t i = 0; i < owners; ++i) {
+    const TensorId ri = c.graph().root(hist_states[i]);
+    for (std::size_t j = 0; j < i; ++j) {
+      if (c.graph().root(hist_states[j]) == ri) return std::nullopt;
+    }
+  }
+
+  std::vector<TensorId> pull_leaves = {norm_key, norm_query, norm_conv, conv_w, idx_t};
+  pull_leaves.insert(pull_leaves.end(), hist_states.begin(), hist_states.end());
+  if (!b.Pull(anchor, pull_leaves)) return std::nullopt;
+  const std::array<TensorId, 1> outs = {out_add.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  // Chunk owners into groups of kPleOwnersMax (e.g. 3 + 1 for C4) so every
+  // kPleMix node stays within kMaxSources without expanding GGML_MAX_SRC.
+  constexpr std::size_t kGroup = ir::kPleOwnersMax;
+  for (std::size_t first = 0; first < owners; first += kGroup) {
+    const std::size_t count = std::min(kGroup, owners - first);
+    const std::uint64_t chunk_rows = count * n_rows;
+    const ir::TensorDesc res_chunk = DenseDesc(Encoding::kF32, {width, hc, chunk_rows});
+    const ir::TensorDesc key_chunk = DenseDesc(Encoding::kF32, {hw, chunk_rows});
+    const ir::TensorDesc val_chunk = DenseDesc(Encoding::kF32, {width, chunk_rows});
+    const ir::PleMixParams params{.eps = eps_k,
+                                  .conv = conv_taps,
+                                  .dil = dil,
+                                  .owners = static_cast<std::uint32_t>(count)};
+    std::array<const ir::TensorDesc*, ir::kMaxSources> sd{};
+    sd[0] = count == owners ? &c.tensor(residual) : &res_chunk;
+    sd[1] = count == owners ? &c.tensor(key_raw) : &key_chunk;
+    sd[2] = count == owners ? &c.tensor(value) : &val_chunk;
+    sd[3] = &c.tensor(norm_key);
+    sd[4] = &c.tensor(norm_query);
+    sd[5] = &c.tensor(norm_conv);
+    sd[6] = &c.tensor(conv_w);
+    sd[7] = &c.tensor(idx_t);
+    for (std::size_t o = 0; o < count; ++o) sd[8 + o] = &c.tensor(hist_states[first + o]);
+    const std::array<const ir::TensorDesc*, 1> od = {
+        count == owners ? &c.tensor(outs[0]) : &res_chunk};
+    if (!Has(c, ir::Fused(FusedKind::kPleMix), std::span(sd).first(8 + count), od,
+             ir::ToBytes(params)))
+      return std::nullopt;
+  }
+
+  auto pulled = b.TakePulled();
+  auto emit = [residual, key_raw, value, norm_key, norm_query, norm_conv, conv_w, idx_t,
+               hist_states = std::move(hist_states), owners, n_rows, eps_k, conv_taps, dil,
+               pulled = std::move(pulled), anchor](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    PullLeaves(r, pulled);
+    ContextOf(r, g.node(anchor));
+    ir::Builder& bb = r.builder();
+    const TensorId res_all = r.Map(residual);
+    const TensorId key_all = r.Map(key_raw);
+    const TensorId val_all = r.Map(value);
+    const TensorId nk = r.Map(norm_key);
+    const TensorId nq = r.Map(norm_query);
+    const TensorId nc = r.Map(norm_conv);
+    const TensorId cw = r.Map(conv_w);
+    const TensorId idx = r.Map(idx_t);
+    TensorId joined{};
+    for (std::size_t first = 0; first < owners; first += ir::kPleOwnersMax) {
+      const std::size_t count = std::min<std::size_t>(ir::kPleOwnersMax, owners - first);
+      const auto slice = [&](TensorId t, std::size_t dim) {
+        if (count == owners) return t;
+        const ir::TensorDesc td = bb.tensor(t);
+        format::Shape shape = td.shape();
+        shape.ne.at(dim) = count * n_rows;
+        auto nb = td.nb;
+        for (std::size_t d = dim + 1; d < nb.size(); ++d)
+          nb.at(d) = nb.at(d - 1) * shape.ne.at(d - 1);
+        return bb.View(t, shape, nb, first * n_rows * td.nb.at(dim));
+      };
+      std::array<TensorId, ir::kMaxSources> mapped{};
+      mapped[0] = slice(res_all, 2);
+      mapped[1] = slice(key_all, 1);
+      mapped[2] = slice(val_all, 1);
+      mapped[3] = nk;
+      mapped[4] = nq;
+      mapped[5] = nc;
+      mapped[6] = cw;
+      mapped[7] = idx;
+      for (std::size_t o = 0; o < count; ++o) mapped[8 + o] = r.Map(hist_states[first + o]);
+      const ir::PleMixParams params{.eps = eps_k,
+                                    .conv = conv_taps,
+                                    .dil = dil,
+                                    .owners = static_cast<std::uint32_t>(count)};
+      const TensorId chunk =
+          bb.Fused(FusedKind::kPleMix, std::span(mapped).first(8 + count), params)[0];
+      joined = joined.valid() ? bb.Concat(joined, chunk, 2) : chunk;
+    }
+    r.Set(g.node(anchor).out[0], joined);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
 }
 
 // ------------------------------------------------------------ Gated DeltaNet
@@ -4694,11 +5107,15 @@ std::optional<Match> MulMatIdAddMatch(const MatchContext& c, NodeId anchor) {
 // past 8 rows, any past 16) reads the rounded rows.
 std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& n = c.node(anchor);
+  const bool is_matmul = n.key == Prim(Op::kMatMul);
+  const bool is_glu = n.key == ir::Fused(FusedKind::kMatMulGlu);
+  const bool is_id_glu = n.key == ir::Fused(FusedKind::kMatMulIdGlu);
   if (c.taken(anchor) ||
-      !(n.key == Prim(Op::kPrepare) || n.key == Prim(Op::kConvert) || n.key == Prim(Op::kMatMul))) {
+      !(n.key == Prim(Op::kPrepare) || n.key == Prim(Op::kConvert) || is_matmul || is_glu ||
+        is_id_glu)) {
     return std::nullopt;
   }
-  const TensorId x = n.key == Prim(Op::kMatMul) ? n.src[1] : n.src[0];
+  const TensorId x = is_matmul ? n.src[1] : ((is_glu || is_id_glu) ? n.src[2] : n.src[0]);
   const NodeId f = Made(c, x);
   if (!f.valid() || c.node(f).key != ir::Fused(FusedKind::kHcFold) || c.node(f).out[0] != x) {
     return std::nullopt;
@@ -4723,18 +5140,54 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
     };
     return b.Finish({{anchor, 0}}, std::move(emit));
   }
-  if (n.key != Prim(Op::kMatMul) || !rounded.valid() ||
-      c.tensor(n.src[0]).format.encoding != Encoding::kBF16) {
+  if (!(is_matmul || is_glu || is_id_glu) || c.external(n.out[0]) || !rounded.valid() ||
+      c.tensor(rounded).format.encoding != Encoding::kBF16 ||
+      c.view().IncumbentArithmetic(c.graph(), n) != ir::ProductArithmetic::kBf16F32) {
     return std::nullopt;
   }
-  if (c.tensor(rounded).format.encoding != Encoding::kBF16 ||
-      c.view().IncumbentArithmetic(c.graph(), n) != ir::ProductArithmetic::kBf16F32)
-    return std::nullopt;
-  auto params = n.Params<ir::ProductParams>();
-  params.arithmetic = ir::ProductArithmetic::kBf16F32;
-  const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(n.src[0]), &c.tensor(rounded)};
+  if (is_matmul) {
+    auto params = n.Params<ir::ProductParams>();
+    params.arithmetic = ir::ProductArithmetic::kBf16F32;
+    const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(n.src[0]), &c.tensor(rounded)};
+    const std::array<const ir::TensorDesc*, 1> o = {&od};
+    if (!Has(c, Prim(Op::kMatMul), s, o, ir::ToBytes(params))) {
+      return std::nullopt;
+    }
+    Building b(c);
+    b.Add(anchor);
+    auto emit = [=](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      const ir::Node& q = g.node(anchor);
+      ContextOf(r, q);
+      const std::array<TensorId, 2> src = {r.Map(q.src[0]), r.Map(rounded)};
+      const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
+      r.Set(q.out[0], r.builder().Emit(q.key, ir::ToBytes(params), src, req)[0]);
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
+  if (is_glu) {
+    const std::array<const ir::TensorDesc*, 3> s = {&c.tensor(n.src[0]), &c.tensor(n.src[1]),
+                                                    &c.tensor(rounded)};
+    const std::array<const ir::TensorDesc*, 1> o = {&od};
+    if (!Has(c, n.key, s, o, n.params)) {
+      return std::nullopt;
+    }
+    Building b(c);
+    b.Add(anchor);
+    auto emit = [=](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      const ir::Node& q = g.node(anchor);
+      ContextOf(r, q);
+      const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.Map(rounded)};
+      const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
+      r.Set(q.out[0], r.builder().Emit(q.key, q.params, src, req)[0]);
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
+  const std::array<const ir::TensorDesc*, 4> s = {&c.tensor(n.src[0]), &c.tensor(n.src[1]),
+                                                  &c.tensor(rounded), &c.tensor(n.src[3])};
   const std::array<const ir::TensorDesc*, 1> o = {&od};
-  if (!Has(c, Prim(Op::kMatMul), s, o, ir::ToBytes(params))) {
+  if (!Has(c, n.key, s, o, n.params)) {
     return std::nullopt;
   }
   Building b(c);
@@ -4743,9 +5196,10 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
     const ir::Graph& g = r.original();
     const ir::Node& q = g.node(anchor);
     ContextOf(r, q);
-    const std::array<TensorId, 2> src = {r.Map(q.src[0]), r.Map(rounded)};
+    const std::array<TensorId, 4> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.Map(rounded),
+                                         r.Map(q.src[3])};
     const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
-    r.Set(q.out[0], r.builder().Emit(q.key, ir::ToBytes(params), src, req)[0]);
+    r.Set(q.out[0], r.builder().Emit(q.key, q.params, src, req)[0]);
   };
   return b.Finish({{anchor, 0}}, std::move(emit));
 }

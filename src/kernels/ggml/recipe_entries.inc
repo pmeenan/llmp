@@ -1181,6 +1181,13 @@ LLMP_GGML_RECIPE("llmp.hc.combine", llmp::ir::Fused(llmp::ir::FusedKind::kHcComb
                  ([](ConstNodes n) { return CheckHcCombine(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcCombine(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.ple.mix", llmp::ir::Fused(llmp::ir::FusedKind::kPleMix),
+                 "PleNormGateKernel + PleConvResidualKernel + PleHistoryUpdateKernel: fused PLE "
+                 "grouped RMSNorms, signed-sqrt sigmoid gate, causal depthwise conv, residual add "
+                 "and in-place history update",
+                 1, ([](ConstNodes n) { return CheckPleMix(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunPleMix(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.hc.norm", llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
                  "HcNormKernel or HcNormWideKernel<F32 or BF16>: GGML 256/1024-thread RMS "
                  "reduction; bounded grids and signed-wide indices for general extents",

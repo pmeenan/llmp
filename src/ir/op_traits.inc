@@ -375,6 +375,13 @@ LLMP_FUSED(kHcFold, "hc_fold", sizeof(HcFoldParams), 2, 3, InferFused, ValidateH
 // 2 · sigmoid(logits / hc) on each stream (hc.combine's).
 LLMP_FUSED(kHcCombine, "hc_combine", sizeof(HcParams), 3, 3, InferFused, ValidateHcCombine, kFixed,
            kWhole, true, DecomposeHcCombine, kDecomposition, 0, -1, -1)
+// (residual [W, hc, T], key_raw [W · hc, T], value [W, T], norm_key [W · hc],
+// norm_query [W · hc], norm_conv [W · hc], conv_w [K, W · hc], idx [1],
+// hist_0 .. hist_{O-1} [hist · W · hc, 1]): PleMixParams: PLE grouped norms,
+// signed-sqrt sigmoid gate, causal depthwise conv (taps K, dilation dil) +
+// SiLU, residual add, and in-place history updates for each owner.
+LLMP_FUSED(kPleMix, "ple_mix", sizeof(PleMixParams), 9, 11, InferFused, ValidatePleMix, kFixed,
+           kWhole, true, DecomposePleMix, kDecomposition, 0x700, -1, -1)
 // (rows [C, T], history [(K - 1) · C], w [K, C]): GdnConvParams: the
 // causal depthwise convolution of the rows after the history (tap j of
 // channel c at c · (K - 1) + j) and SiLU, [C, T]; its first qk_channels

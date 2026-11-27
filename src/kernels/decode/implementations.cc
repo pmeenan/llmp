@@ -259,7 +259,8 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   }
   const bool bf16_y_ok =
       w != nullptr &&
-      (AffineGroupedPipeArch(*w, q.arch) ||
+      ((w->encoding == Encoding::kAffine && w->layout == Layout::kSplit &&
+        !w->params.f16_activations && !w->params.tensor_scale) ||
        (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm && q.arch == 121 &&
         !w->params.f16_activations) ||
        (q.arch == 121 && w->encoding == Encoding::kNvfp4 &&
@@ -267,7 +268,10 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
         !w->params.f16_activations && q.rows >= kDequantGemmMinRows &&
         (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
   if (bf16_y && !bf16_y_ok) return false;
-  if ((x != nullptr && x->encoding == Encoding::kBF16) || bf16_y) {
+  const bool bf16_io = (x != nullptr && x->encoding == Encoding::kBF16) || bf16_y;
+  if (!bf16_io && q.rows < kDequantGemmMinRows) return false;
+  if (bf16_io && !bf16_y && q.rows <= kMaxVectorRows) return false;
+  if (bf16_io) {
     if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
     if (!w || w->params.f16_activations || w->layout == Layout::kPermutedSplit) return false;
     if (!x || x->ne[0] == 0 || w->ne[0] == 0) return true;
@@ -1568,11 +1572,13 @@ Implementation Declaration(const Declared& d) {
       c.priority = 1;
       break;
     case Template::kDequantGemm:
-      // Above kDequantGemmMinRows (measured, F11-2a) it beats the tiles;
+      // Above kDequantGemmMinRows (measured, F11-2a) it beats the tiles for F32
+      // inputs; BF16 inputs/outputs (e.g., HcPrepMatch corridors past vector
+      // rows) are admitted down to kMaxVectorRows + 1 / 1 by AcceptsDequantGemm.
       // cuBLAS's algorithm may depend on the row count, so it is not
       // row-invariant (verify plans keep the tiles).
       c.op = ir::Primitive(ir::Op::kMatMul);
-      c.shape.min_rows = kDequantGemmMinRows;
+      c.shape.min_rows = 1;
       c.shape.max_rows = kMaxMatrixRows;
       c.accepts = &AcceptsDequantGemm;
       c.product_arithmetic = &DequantGemmArithmetic;
