@@ -2449,11 +2449,12 @@ constexpr std::array kApprovals{
     // greedy_ok=true, cache_n_violations=0): 3/5 faster (prefill_8k 1.2700x, c1_decode 1.0342x,
     // c2_decode 1.1319x), 0 slower, 2/5 unresolved (decode_8k 1.0199x [0.9983, 1.0419], c4_decode
     // 1.0004x [0.9903, 1.0106]; c4_wall_tok_s 0.9928x [0.9815, 1.0042] unresolved); post-706879cb
-    // D-142 swap ABBA vs vLLM v0.33.0 (spark-b, track1-nvfp4-fp8-sweep, n=4, prebuilt 6dc2dc93,
-    // --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0): NOT_QUALIFIED (prefill_8k
-    // 1.2677x, decode_8k 1.0186x, c1_decode 1.0315x, c2_decode 1.0985x faster; c4_decode 0.9980x
-    // [0.9918, 1.0043] parity; c1/c2 wall 1.0284x/1.0451x faster; c4_wall_tok_s 0.9904x
-    // [0.9826, 0.9982] slower); envelope C4 at 8,192 context as measured.
+    // D-142 dual ABBA vs vLLM v0.33.0 (spark, t1-gemma4-nvfp4-4e22ce8a @ 4e22ce8a,
+    // Track 2H Float16Vec256PdlKernel, n=4, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0, docs/experiments/m35-perf-audit/track2h-gemma4-nvfp4-qualify.md):
+    // QUALIFIED (8/8 faster, 0 slower: prefill_8k 1.3189x, decode_8k 1.0406x, c1_decode
+    // 1.0462x, c2_decode 1.0461x, c4_decode 1.0204x, c1/c2/c4 wall 1.0445x/1.0338x/1.0142x);
+    // envelope C4 at 8,192 context as measured.
     Approval{.name = "gemma-4-31b-it-nvfp4",
              .label = "Gemma31 NVFP4",
              .architecture = "gemma4",
@@ -2466,7 +2467,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431bNvfp4Context,
              .max_slots = kGemma431bNvfp4Owners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
@@ -3099,7 +3100,8 @@ constexpr std::array kApprovals{
     // decode -11.5% (median of five; run-to-run spread ~8%, earlier rounds
     // -4.2% and -5.7%) and the C12 greedy rule (README section 6).
     // D-142 n=4 swap ABBA vs llama.cpp v1.0.0 (track1-gptoss-abba-2 on spark,
-    // --ignore-eos, --ref-context 36864, docs/experiments/m35-perf-audit/track1-remaining-gguf-sweep.md):
+    // --ignore-eos, --ref-context 36864,
+    // docs/experiments/m35-perf-audit/track1-remaining-gguf-sweep.md):
     // QUALIFIED (8/8 faster, greedy_ok=true, cache_n_violations=0; prefill_8k 1.9316x,
     // decode_8k 1.0562x, C1/C2/C4 1.0543x/1.1168x/1.1088x, wall 1.0969x/1.1508x/1.1537x).
     Approval{.name = "gpt-oss-120b-mxfp4",
@@ -3165,7 +3167,8 @@ constexpr std::array kApprovals{
     // (8K prefill 1.011x, 8K decode 1.038x, 1K C1/C2/C4 decode 1.052x/0.969x/0.934x, wall
     // 1.038x/0.952x/0.949x, peak 75.26 GiB vs 108.60 GiB); envelope C4 at 8,192 context.
     // D-142 ABBA (cf7e8d91, track1-nemotron-super-abba, spark-b): NOT_QUALIFIED (early_stop_block1)
-    // due to c4_decode 0.9311x (< 0.96); prefill_8k 1.0418x, decode_8k 1.0652x, c1 1.0581x, c2 1.0320x; greedy_ok=true.
+    // due to c4_decode 0.9311x (< 0.96); prefill_8k 1.0418x, decode_8k 1.0652x, c1 1.0581x,
+    // c2 1.0320x; greedy_ok=true.
     Approval{.name = "nemotron-3-super-120b-a12b-nvfp4",
              .label = "Nemotron 3 Super 120B NVFP4",
              .architecture = "nemotron_h",
@@ -3187,8 +3190,10 @@ constexpr std::array kApprovals{
     // (greedy_ok: true C1/C2/C4), and 8/8 D-085 speed cells pass (8K prefill 0.929x,
     // 8K decode 1.132x, 1K C1/C2/C4 decode 1.137x/1.082x/0.945x, wall 1.073x/1.006x/0.911x,
     // peak 24.73 GiB vs 107.05 GiB); envelope C4 at 8,192 context.
-    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED (early_stop_block1)
-    // due to prefill_8k 0.9436x (< 0.96); decode_8k 1.2099x, c1/c2/c4 decode 1.2040x/1.1092x/1.0243x; greedy_ok=true.
+    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED
+    // (early_stop_block1)
+    // due to prefill_8k 0.9436x (< 0.96); decode_8k 1.2099x, c1/c2/c4
+    // decode 1.2040x/1.1092x/1.0243x; greedy_ok=true.
     Approval{.name = "nemotron-3.5-bolt-74b-a9b-24gb",
              .label = "Nemotron 3.5 Bolt 74B-A9B",
              .architecture = "nemotron_h",
@@ -3214,8 +3219,10 @@ constexpr std::array kApprovals{
     // clean (greedy_ok: true C1/C2/C4), and 5/5 D-085 speed cells pass (8K prefill 0.913x,
     // 8K decode 1.013x, 1K C1/C2/C4 decode 1.051x/0.961x/0.928x, peak 20.51 GiB vs 107.09 GiB);
     // envelope C4 at 8,192 context.
-    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED (early_stop_block1)
-    // due to prefill_8k 0.9264x and c4_decode 0.9305x (< 0.96); decode_8k 1.0479x, c1 1.0365x, c2 0.9920x; greedy_ok=true.
+    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED
+    // (early_stop_block1)
+    // due to prefill_8k 0.9264x and c4_decode 0.9305x (< 0.96); decode_8k 1.0479x, c1 1.0365x, c2
+    // 0.9920x; greedy_ok=true.
     Approval{.name = "nemotron-3.5-lightning-30b-a3b-nvfp4",
              .label = "Nemotron 3.5 Lightning 30B-A3B NVFP4",
              .architecture = "nemotron_h",
