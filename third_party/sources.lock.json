@@ -465,9 +465,13 @@
         {
           "path": "patches/exllamav3/0014-llmp-decode-l2-stream-and-barrier.patch",
           "sha256": "9aa2fb20997fd7da9fb8f0bfe9e4a411c491610ee788ec52be83509324647dcf"
+        },
+        {
+          "path": "patches/exllamav3/0015-llmp-moe-coop-gb10-wide-l2-barrier.patch",
+          "sha256": "ad64675e7c134e5860b52223da26b856520bcb5cdf8fa8906e42b9426f4703d2"
         }
       ],
-      "tree_sha256": "8104de5f4a2be73a2fc03233e216eea32c63c4a7921c48bf4d947aff0319d344",
+      "tree_sha256": "bb80da2a20f6408cbdad77d42ebe7eedd44a53d7725b0fe89544d2d0350d7f24",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

@@ -1,0 +1,145 @@
+Decode-path EXL3 MoE coop optimizations (D-107, shared across all EXL3 MoE
+models, rates and codebooks):
+
+1. llmp/llmp_exl3_moe.cu: extend PickWide on Blackwell to select the wide
+   128-column tile (WIDE=1, GPC=1, WKK=4) whenever the wide grid already fills
+   at least one full wave of the device's SMs (base_wide >= sms && kslices >= 32),
+   instead of requiring kslices >= 256 or slots >= 32 (which left 48-SM GB10 on
+   32-column narrow tiles with 4x block count, 4x atomic barriers and 8-12 k-slices/warp).
+2. quant/exl3_moe_coop_kernel.cuh:
+   - Hoist createpolicy.fractional.L2::evict_first.b64 once per gemv_tile and
+     load single-use quantized expert weights with ld.global.cs.L2::cache_hint.b32
+     on sm_80+ so expert weight streams do not evict hot activations, intermediates
+     and KV cache from L2.
+   - Remove the redundant trailing __syncthreads() at the end of gemv_tile (every
+     caller immediately invokes arrive_last, which fences and __syncthreads()).
+   - Compute token_active_slots on thread 0 directly for arrive_last in
+     exl3_moe_coop_b_kernel, eliminating sh_n_active and one __syncthreads() per
+     (row, chunk) arrival.
+   - Skip the trailing epilogue __syncthreads() in exl3_moe_coop_{a,b}_kernel on
+     the final (r, j) iteration.
+
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -429,14 +429,29 @@
+     const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS + lane;
+     [[maybe_unused]] uint32_t* stage = sh_stage + warp * STAGE_WORDS;
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
++    uint64_t l2_evict_policy = 0;
++    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
++#endif
++
+     auto ld_b = [&] (int i, int l) -> uint32_t
+     {
++        auto load_u32 = [&] (const uint32_t* ptr) -> uint32_t
++        {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
++            uint32_t v;
++            asm volatile("ld.global.cs.L2::cache_hint.b32 %0, [%1], %2;\n" : "=r"(v) : "l"(ptr), "l"(l2_evict_policy));
++            return v;
++#else
++            return __ldcs(ptr);
++#endif
++        };
+         if constexpr (REG && bits == 3)
+-            return lane < 24 ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
++            return lane < 24 ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
+         else if constexpr (!REG)
+-            return (l * 32 + lane < GWORDS) ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
++            return (l * 32 + lane < GWORDS) ? load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
+         else
+-            return __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE);
++            return load_u32(bp + (size_t) i * slice_stride + l * LSTRIDE);
+     };
+ 
+     uint32_t pf[PF][LOADS];
+@@ -565,7 +580,6 @@
+         if (c_f32) ((float*) C)[idx] = sum;
+         else       ((half*) C)[idx] = __float2half_rn(sum);
+     }
+-    __syncthreads();
+ }
+ 
+ // Completion counter: every thread fences its own stores, then one thread arrives. Returns true
+@@ -833,7 +847,8 @@
+             had128(a0, a1, a2, a3, lane);
+             store_h4(p.act_out + off, a0, a1, a2, a3);
+         }
+-        __syncthreads();
++        if (r + 1 < nrows || j + 1 < CPB)
++            __syncthreads();
+     }
+ }
+ 
+@@ -854,7 +869,6 @@
+     uint32_t* sh_stage = smem_dyn + WK * ROWS * COLS;
+     float* sh_part = (float*) (smem_dyn + WK * ROWS * COLS + (tile_may_stage<bits, HALF>() ? WK * STAGE_WORDS : 0));
+     __shared__ int sh_flag;
+-    __shared__ int sh_n_active;
+     __shared__ float sh_gate;
+     __shared__ int sh_res[4];
+     __shared__ int sh_rows[ROWS];
+@@ -893,16 +907,10 @@
+         const int row = s / p.topk;
+         const int chunk = (group * CPB + j) / GPC;
+ 
+-        // Active slots of this token: the number of arrivals to expect for (row, chunk)
+-        if (threadIdx.x == 0)
+-        {
+-            int n = 0;
+-            for (int k = 0; k < p.topk; ++k)
+-                n += slot_info(p, row * p.topk + k).active ? 1 : 0;
+-            sh_n_active = n;
+-        }
+-        __syncthreads();
+-        if (!arrive_last(p.ctr_b + (size_t) row * (p.Ho / 128) + chunk, sh_n_active * GPC * p.ksplit_b, &sh_flag)) continue;
++        // Active slots of this token: the number of arrivals to expect for (row, chunk).
++        // arrive_last reads `expected` only on thread 0, so no shared broadcast or extra barrier is needed.
++        const int n_active = threadIdx.x == 0 ? token_active_slots(p, row) : 0;
++        if (!arrive_last(p.ctr_b + (size_t) row * (p.Ho / 128) + chunk, n_active * GPC * p.ksplit_b, &sh_flag)) continue;
+         if (p.dbg & 2) continue;
+ 
+         const int col = chunk * 128 + lane * 4;
+@@ -987,7 +995,8 @@
+                 if (col + 2 < p.H_out) dst[2] = o2;
+             }
+         }
+-        __syncthreads();
++        if (r + 1 < nrows || j + 1 < CPB)
++            __syncthreads();
+     }
+ }
+ 
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -83,10 +83,11 @@
+   return std::max(1, std::min(std::min(want, kcap), max_split));
+ }
+ 
+-// moe_coop_pick_wide without the forced mode.
+-bool PickWide(int kslices, int slots, bool blackwell) {
++// Wide 128-column tile (WIDE=1, GPC=1, WKK=4) on non-Blackwell, or on Blackwell
++// whenever upstream's rule triggers or the wide grid already fills >= 1 wave of SMs.
++bool PickWide(int kslices, int slots, int base_wide, int sms, bool blackwell) {
+   if (!blackwell) return true;
+-  return kslices >= 256 || (kslices >= 128 && slots >= 32);
++  return kslices >= 256 || (kslices >= 128 && slots >= 32) || (base_wide >= sms && kslices >= 32);
+ }
+ 
+ int OptIn(const MoeCoopKernel& kernel) {
+@@ -173,8 +174,10 @@
+   const auto stream = static_cast<cudaStream_t>(stream_handle);
+   const int nproj = 2;
+   p.a_global = p.bsz > 1;
+-  const bool wide_a = PickWide(p.Hi / 16, slots, blackwell);
+-  const bool wide_b = PickWide(p.I / 16, slots, blackwell);
++  const int base_wide_a = slots * nproj * (p.I / 128);
++  const int base_wide_b = slots * (p.Ho / 128);
++  const bool wide_a = PickWide(p.Hi / 16, slots, base_wide_a, sms, blackwell);
++  const bool wide_b = PickWide(p.I / 16, slots, base_wide_b, sms, blackwell);
+   const MoeCoopKernel ka = KernelA(k_gu, codebook, p.Hi, wide_a);
+   const MoeCoopKernel kb = KernelB(k_d, codebook, wide_b);
+   if (ka.kernel == nullptr || kb.kernel == nullptr) return 1;

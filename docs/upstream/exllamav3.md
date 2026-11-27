@@ -81,6 +81,20 @@
   when `had_src_list != nullptr`, where the sliced input Hadamard already
   synced the grid). Candidate upstream improvement (small, self-contained,
   generic across all EXL3 models).
+  Patch `0015-llmp-moe-coop-gb10-wide-l2-barrier.patch` extends `PickWide` in
+  `llmp/llmp_exl3_moe.cu` on Blackwell to select the wide 128-column tile
+  (`WIDE=1`, `GPC=1`, `WKK=4`) whenever the wide grid already fills at least
+  one full wave of the device's SMs (`base_wide >= sms && kslices >= 32`,
+  preventing 48-SM GB10 from staying on 32-column narrow tiles with 4x block
+  count, 4x atomic barriers and 8–12 k-slices/warp), hoists
+  `createpolicy.fractional.L2::evict_first.b64` once per `gemv_tile` in
+  `quant/exl3_moe_coop_kernel.cuh` to load single-use expert weights via
+  `ld.global.cs.L2::cache_hint.b32` on `sm_80+`, and removes redundant
+  `__syncthreads()` barriers at the end of `gemv_tile`, before `arrive_last`
+  in `exl3_moe_coop_b_kernel` (computing `token_active_slots` directly on
+  thread 0), and on the final `(r, j)` epilogue iteration of
+  `exl3_moe_coop_{a,b}_kernel`. Candidate upstream improvement (small,
+  self-contained, generic across all EXL3 MoE models).
 - **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
   (slice D2), by regenerating every patch on it and building the kept set.
 
