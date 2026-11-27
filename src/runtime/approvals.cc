@@ -2332,8 +2332,10 @@ constexpr std::array kApprovals{
     // (C2/C4);
     // 4.10bpw n=5 on 94e7f12d/6dc2dc93 (spark, track1-g4-exl3-sweep3,
     // docs/experiments/m35-perf-audit/track1-gemma4-exl3-muse-sweep.md): 8/9 faster
-    // (8K pf 2.1773x, 8K dec 1.0303x, C1 1.1348x, C2 1.0162x, walls 1.5765-2.1692x),
-    // 1 slower (1k_c4_decode 0.9850x [0.9762, 0.9938]), greedy_ok=false (C2/C4).
+    // Track 2M/2O D-142 ABBA x 4 vs ExLlamaV3 v1.6.6 (spark-b, t1-g426-254-b5e452b3 @ b5e452b3,
+    // --equiv-bound 0.01, docs/experiments/m35-perf-audit/track2mo-gemma4-26b-254-qualify.md):
+    // 2.54 bpw QUALIFIED (9/9 faster, 0 slower: 8K pf 2.0271x, 8K dec 1.1334x, C1/C2/C4
+    // 1.2450x/1.0301x/1.0268x, walls 1.6821-2.1248x, diagnostic greedy_ok=false at C4).
     Approval{.name = "gemma-4-26b-a4b-it-exl3-2.54bpw",
              .label = "Gemma26 EXL3 2.54",
              .architecture = "gemma4",
@@ -2347,7 +2349,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma426bTrellisContext,
              .max_slots = kGemma426bTrellisOwners,
              .gates = kGemma4Experts,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "gemma-4-26b-a4b-it-exl3-4.10bpw",
              .label = "Gemma26 EXL3 4.10",
              .architecture = "gemma4",
