@@ -2309,8 +2309,9 @@ __global__ void Bf16KernelVec4(const float4* __restrict__ x, uint2* __restrict__
   }
 }
 
-__global__ void SigmoidMulVec4Kernel(const float4* __restrict__ x, const float4* __restrict__ g,
-                                     float4* __restrict__ dst, std::int64_t n4) {
+__global__ void SigmoidMulVec4Kernel(const float4* x, const float4* g, float4* dst,
+                                     std::int64_t n4) {
+  ggml_cuda_pdl_sync();
   const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i < n4) {
     const float4 xv = x[i];
@@ -2318,6 +2319,7 @@ __global__ void SigmoidMulVec4Kernel(const float4* __restrict__ x, const float4*
     dst[i] = make_float4(xv.x * Sigmoid(gv.x), xv.y * Sigmoid(gv.y), xv.z * Sigmoid(gv.z),
                          xv.w * Sigmoid(gv.w));
   }
+  ggml_cuda_pdl_lc();
 }
 
 __global__ void SigmoidMulScalarKernel(const float* __restrict__ x, const float* __restrict__ g,
@@ -3046,12 +3048,12 @@ std::expected<void, KernelFailure> RunNormAddNormBf16(LaunchContext& launch, ggm
 
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-    NormAddNormF32VecKernel(const float* x1, const float* __restrict__ w1, const float* res,
-                            const float* __restrict__ sc_ptr, const float* __restrict__ w2,
-                            float* out1_dst, float* out2_dst, __half* __restrict__ f16_dst,
+    NormAddNormF32VecKernel(const float* x1, const float* w1, const float* res, const float* sc_ptr,
+                            const float* w2, float* out1_dst, float* out2_dst, __half* f16_dst,
                             int width, std::int64_t x1_row, std::int64_t res_row, float eps1,
                             float eps2, RmsNormOrder order1, RmsNormOrder order2) {
   __shared__ float shared[32];
+  ggml_cuda_pdl_sync();
   const std::int64_t row = blockIdx.x;
   const auto* x4 = reinterpret_cast<const float4*>(x1 + (row * x1_row));
   const auto* w14 = reinterpret_cast<const float4*>(w1);
@@ -3103,6 +3105,7 @@ __global__ void __launch_bounds__(kThreads)
   __syncthreads();
   const float sum2 = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
   const float scale2 = RmsNormScale(sum2, width, eps2, order2);
+  ggml_cuda_pdl_lc();
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const int i = tid + (k * kThreads);
@@ -3191,43 +3194,32 @@ std::expected<void, KernelFailure> RunNormAddNormF32(LaunchContext& launch,
         (reinterpret_cast<std::uintptr_t>(mul2->data) & 15U) == 0 &&
         (f16_data == nullptr || (reinterpret_cast<std::uintptr_t>(f16_data) & 7U) == 0);
     if (vec) {
+      const auto launch_vec = [&](auto kernel, unsigned threads) {
+        const ggml_cuda_kernel_launch_params params(dim3(grid), dim3(threads), 0, ctx.stream());
+        ggml_cuda_kernel_launch(kernel, params, static_cast<const float*>(x1->data),
+                                static_cast<const float*>(w1->data),
+                                static_cast<const float*>(res->data), sc_data,
+                                static_cast<const float*>(w2->data),
+                                static_cast<float*>(out1->data), static_cast<float*>(mul2->data),
+                                f16_data, width, x1_row, res_row, eps1, eps2, order1, order2);
+      };
       if (order1.block == 32) {
-        NormAddNormF32VecKernel<32><<<grid, 32, 0, ctx.stream()>>>(
-            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
-            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
-            x1_row, res_row, eps1, eps2, order1, order2);
+        launch_vec(NormAddNormF32VecKernel<32>, 32U);
         return;
       }
       if (order1.block == 128) {
-        NormAddNormF32VecKernel<128><<<grid, 128, 0, ctx.stream()>>>(
-            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
-            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
-            x1_row, res_row, eps1, eps2, order1, order2);
+        launch_vec(NormAddNormF32VecKernel<128>, 128U);
         return;
       }
       if (order1.block == 256) {
-        NormAddNormF32VecKernel<256><<<grid, 256, 0, ctx.stream()>>>(
-            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
-            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
-            x1_row, res_row, eps1, eps2, order1, order2);
+        launch_vec(NormAddNormF32VecKernel<256>, 256U);
         return;
       }
       if (order1.block == 512) {
-        NormAddNormF32VecKernel<512><<<grid, 512, 0, ctx.stream()>>>(
-            static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
-            static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-            static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width,
-            x1_row, res_row, eps1, eps2, order1, order2);
+        launch_vec(NormAddNormF32VecKernel<512>, 512U);
         return;
       }
-      NormAddNormF32VecKernel<kNormThreads><<<grid, kNormThreads, 0, ctx.stream()>>>(
-          static_cast<const float*>(x1->data), static_cast<const float*>(w1->data),
-          static_cast<const float*>(res->data), sc_data, static_cast<const float*>(w2->data),
-          static_cast<float*>(out1->data), static_cast<float*>(mul2->data), f16_data, width, x1_row,
-          res_row, eps1, eps2, order1, order2);
+      launch_vec(NormAddNormF32VecKernel<kNormThreads>, kNormThreads);
       return;
     }
     NormAddNormF32ScalarKernel<<<grid, kNormThreads, 0, ctx.stream()>>>(
@@ -4484,9 +4476,11 @@ std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_ten
         (reinterpret_cast<std::uintptr_t>(gp) & 15U) == 0 &&
         (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
       const std::int64_t n4 = n >> 2;
-      SigmoidMulVec4Kernel<<<Blocks(n4, kThreads), kThreads, 0, context.stream()>>>(
-          reinterpret_cast<const float4*>(xp), reinterpret_cast<const float4*>(gp),
-          reinterpret_cast<float4*>(dst), n4);
+      const ggml_cuda_kernel_launch_params params(dim3(Blocks(n4, kThreads)), dim3(kThreads), 0,
+                                                  context.stream());
+      ggml_cuda_kernel_launch(SigmoidMulVec4Kernel, params, reinterpret_cast<const float4*>(xp),
+                              reinterpret_cast<const float4*>(gp), reinterpret_cast<float4*>(dst),
+                              n4);
     } else {
       SigmoidMulScalarKernel<<<Blocks(n, kThreads), kThreads, 0, context.stream()>>>(xp, gp, dst,
                                                                                      n);

@@ -860,7 +860,9 @@ __global__ void __launch_bounds__(Group * 32, (D == 512 && Group >= 8) ? 2 : (Gr
   int c_begin = 0;
   int c_end = actual_cells;
   if (range_ptr != nullptr) {
-    const int packed = __ldg(range_ptr + owner);
+    // Plain load (not __ldg) so NVCC never hoists LDG.E.CONSTANT ahead of
+    // ggml_cuda_pdl_sync() (RE-069, tools/pdl_audit.py).
+    const int packed = range_ptr[owner];
     c_begin = llmp_fattn_owner::OwnerRangeStart(packed) * kGroup4SplitBatch;
     c_end = min(llmp_fattn_owner::OwnerRangeEnd(packed) * kGroup4SplitBatch, actual_cells);
     if (c_begin > c_end) c_begin = c_end;
@@ -874,11 +876,11 @@ __global__ void __launch_bounds__(Group * 32, (D == 512 && Group >= 8) ? 2 : (Gr
         const int lim = min(actual_cells - c0, kGroup4SplitBatch);
         const int h2_count = lim >> 1;
         for (int j = 0; j < h2_count && !any; ++j) {
-          const float2 mv = __half22float2(__ldg(mask_h2 + (c0 >> 1) + j));
+          const float2 mv = __half22float2(mask_h2[(c0 >> 1) + j]);
           any |= !(isinf(mv.x) && isinf(mv.y));
         }
         if (!any && (lim & 1) != 0) {
-          any = !isinf(__half2float(__ldg(mask_row + c0 + lim - 1)));
+          any = !isinf(__half2float(mask_row[c0 + lim - 1]));
         }
       }
       return __ballot_sync(0xFFFFFFFFU, any);
@@ -1767,6 +1769,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
     std::int32_t q_nb3, std::int32_t k_nb1, std::int32_t k_nb2, std::int32_t v_nb1,
     std::int32_t v_nb2, std::int32_t mask_nb3, std::int32_t dst_nb1, std::int32_t dst_nb3) {
   constexpr int kHalf2PerRow = 64;  // D / 2 = 128 / 2
+  ggml_cuda_pdl_sync();
   const int split_id = static_cast<int>(blockIdx.x);
   const int tile_y = static_cast<int>(blockIdx.y);
   const int kv_head = tile_y / gqa_tiles;
@@ -1790,7 +1793,9 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
   int c_begin = 0;
   int c_end = actual_cells;
   if (range_ptr != nullptr) {
-    const int packed = __ldg(range_ptr + owner);
+    // Plain load (not __ldg) so NVCC never hoists LDG.E.CONSTANT ahead of
+    // ggml_cuda_pdl_sync() (RE-069, tools/pdl_audit.py).
+    const int packed = range_ptr[owner];
     c_begin = llmp_fattn_owner::OwnerRangeStart(packed) * kD128SplitBatch;
     c_end = min(llmp_fattn_owner::OwnerRangeEnd(packed) * kD128SplitBatch, actual_cells);
     if (c_begin > c_end) c_begin = c_end;
@@ -1804,11 +1809,11 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
         const int lim = min(actual_cells - c0, kD128SplitBatch);
         const int h2_count = lim >> 1;
         for (int j = 0; j < h2_count && !any; ++j) {
-          const float2 mv = __half22float2(__ldg(mask_h2 + (c0 >> 1) + j));
+          const float2 mv = __half22float2(mask_h2[(c0 >> 1) + j]);
           any |= !(isinf(mv.x) && isinf(mv.y));
         }
         if (!any && (lim & 1) != 0) {
-          any = !isinf(__half2float(__ldg(mask_row + c0 + lim - 1)));
+          any = !isinf(__half2float(mask_row[c0 + lim - 1]));
         }
       }
       return __ballot_sync(0xFFFFFFFFU, any);
@@ -1846,8 +1851,8 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
                                       (static_cast<std::int64_t>(q_head) * q_nb2));
   float2 q_reg[2];
   {
-    const float2 q0 = __ldg(q_row + (lane * 2));
-    const float2 q1 = __ldg(q_row + (lane * 2) + 1);
+    const float2 q0 = q_row[lane * 2];
+    const float2 q1 = q_row[(lane * 2) + 1];
     q_reg[0] = make_float2(q0.x * effective_scale, q0.y * effective_scale);
     q_reg[1] = make_float2(q1.x * effective_scale, q1.y * effective_scale);
   }
@@ -1887,14 +1892,14 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
   };
 
   auto step_one = [&](int idx) {
-    const float m_val = __half2float(__ldg(mask_row + idx));
+    const float m_val = __half2float(mask_row[idx]);
     if (m_val == -INFINITY) return;
     const auto* k_src =
         reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(idx) * k_nb1));
     const auto* v_src =
         reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(idx) * v_nb1));
-    const uint2 k_cur = __ldg(k_src + lane);
-    const uint2 v_cur = __ldg(v_src + lane);
+    const uint2 k_cur = k_src[lane];
+    const uint2 v_cur = v_src[lane];
     const float score = dot_uint2(k_cur) + (m_val * kLog2E);
     const float m_new = (isnan(m) || isnan(score)) ? NAN : fmaxf(m, score);
     const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m - m_new);
@@ -1959,7 +1964,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
         bool all_zero = false;
         if (n_tok == kTile && mask_aligned8 && (c & 3) == 0) {
           const auto* mp = reinterpret_cast<const std::uint64_t*>(mask_row + c);
-          all_zero = (__ldg(mp) | __ldg(mp + 1) | __ldg(mp + 2) | __ldg(mp + 3)) == 0ULL;
+          all_zero = (mp[0] | mp[1] | mp[2] | mp[3]) == 0ULL;
         }
         if (all_zero) {
 #pragma unroll 1
@@ -1995,7 +2000,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
           }
         } else {
           for (int u = 0; u < n_tok; ++u) {
-            const float m_val = __half2float(__ldg(mask_row + c + u));
+            const float m_val = __half2float(mask_row[c + u]);
             if (m_val == -INFINITY) continue;
             const uint2 kv = *reinterpret_cast<const uint2*>(smem_kv[st][0][u] + (lane * 8));
             const uint2 vv = *reinterpret_cast<const uint2*>(smem_kv[st][1][u] + (lane * 8));
@@ -2021,7 +2026,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
       ++c;
     }
     for (; c + 3 < my_end; c += 4) {
-      if (mask_aligned8 && __ldg(reinterpret_cast<const std::uint64_t*>(mask_row + c)) == 0ULL) {
+      if (mask_aligned8 && *reinterpret_cast<const std::uint64_t*>(mask_row + c) == 0ULL) {
         // Branchless all-zero mask fast path: overlap all 4 K and 4 V loads
         // before dot_uint2 so K and V DRAM latencies hide behind one round-trip.
         uint2 k_buf[4];
@@ -2030,13 +2035,13 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
         for (int u = 0; u < 4; ++u) {
           const auto* k_src =
               reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c + u) * k_nb1));
-          k_buf[u] = __ldg(k_src + lane);
+          k_buf[u] = k_src[lane];
         }
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
           const auto* v_src =
               reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
-          v_buf[u] = __ldg(v_src + lane);
+          v_buf[u] = v_src[lane];
         }
         float scores[4];
 #pragma unroll
@@ -2070,7 +2075,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
       bool any = false;
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
-        mv[u] = __half2float(__ldg(mask_row + c + u));
+        mv[u] = __half2float(mask_row[c + u]);
         any = any || (mv[u] != -INFINITY);
       }
       if (!any) continue;
@@ -2081,7 +2086,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
         if (mv[u] != -INFINITY) {
           const auto* k_src =
               reinterpret_cast<const uint2*>(k_head + (static_cast<std::int64_t>(c + u) * k_nb1));
-          k_buf[u] = __ldg(k_src + lane);
+          k_buf[u] = k_src[lane];
         }
       }
       float scores[4];
@@ -2095,7 +2100,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
         if (mv[u] != -INFINITY) {
           const auto* v_src =
               reinterpret_cast<const uint2*>(v_head + (static_cast<std::int64_t>(c + u) * v_nb1));
-          v_buf[u] = __ldg(v_src + lane);
+          v_buf[u] = v_src[lane];
         }
       }
       float m4 = -INFINITY;
@@ -2128,6 +2133,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
   }
 
   if (splits == 1) {
+    ggml_cuda_pdl_lc();
     const bool bad = isnan(m) || isnan(l);
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float2* out = reinterpret_cast<float2*>(reinterpret_cast<char*>(dst_ptr) +
@@ -2140,6 +2146,7 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
     return;
   }
 
+  ggml_cuda_pdl_lc();
   const std::size_t tiles_per_owner =
       static_cast<std::size_t>(kvheads) * static_cast<std::size_t>(gqa_tiles);
   const std::size_t slot =
@@ -2160,6 +2167,7 @@ __global__ void __launch_bounds__(64)
                                      float* dst_ptr, int gqa, int gqa_tiles, int kvheads,
                                      int splits, std::int32_t dst_nb1, std::int32_t dst_nb3) {
   constexpr int kHalf2PerRow = 64;
+  ggml_cuda_pdl_sync();
   const int h = static_cast<int>(blockIdx.x);
   const int tile_y = static_cast<int>(blockIdx.y);
   const int kv_head = tile_y / gqa_tiles;
@@ -2177,7 +2185,7 @@ __global__ void __launch_bounds__(64)
 
   float m_max = -INFINITY;
   for (int s = 0; s < splits; ++s) {
-    const float2 ml = __ldg(partial_ml + base_slot + static_cast<std::size_t>(s));
+    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
     if (ml.y > 0.0f || isnan(ml.x) || isnan(ml.y)) {
       m_max = (isnan(m_max) || isnan(ml.x) || isnan(ml.y)) ? NAN : fmaxf(m_max, ml.x);
     }
@@ -2187,11 +2195,11 @@ __global__ void __launch_bounds__(64)
   float2 o_sum = make_float2(0.0f, 0.0f);
   const float2* o_base = reinterpret_cast<const float2*>(partial_o) + (base_slot * kHalf2PerRow);
   for (int s = 0; s < splits; ++s) {
-    const float2 ml = __ldg(partial_ml + base_slot + static_cast<std::size_t>(s));
+    const float2 ml = partial_ml[base_slot + static_cast<std::size_t>(s)];
     if (ml.y > 0.0f) {
       const float w = (ml.x == -INFINITY && m_max == -INFINITY) ? 0.0f : exp2f(ml.x - m_max);
       l_sum = fmaf(ml.y, w, l_sum);
-      const float2 ov = __ldg(o_base + (static_cast<std::size_t>(s) * kHalf2PerRow) + d2);
+      const float2 ov = o_base[(static_cast<std::size_t>(s) * kHalf2PerRow) + d2];
       o_sum.x = fmaf(ov.x, w, o_sum.x);
       o_sum.y = fmaf(ov.y, w, o_sum.y);
     }
@@ -2203,6 +2211,7 @@ __global__ void __launch_bounds__(64)
                                           (static_cast<std::int64_t>(owner) * dst_nb3) +
                                           (static_cast<std::int64_t>(q_head) * dst_nb1));
   out[d2] = bad ? make_float2(NAN, NAN) : make_float2(o_sum.x * inv_l, o_sum.y * inv_l);
+  ggml_cuda_pdl_lc();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   // Discard read-once split-K partial_o lines from L2 without DRAM writeback so
   // the following projection (e.g. o_proj) does not stall evicting dirty partials.
@@ -2264,25 +2273,28 @@ void QueueD128SplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
   const auto* k = in.k[0];
   const auto* v = in.v[0];
   const unsigned tiles_y = static_cast<unsigned>(kvheads * gqa_tiles);
-  flash_attn_owner_d128_splitk_f16<Group, Bounded>
-      <<<dim3(static_cast<unsigned>(splits), tiles_y, static_cast<unsigned>(owners)),
-         dim3(32U, static_cast<unsigned>(Group), 1U), 0, stream>>>(
-          static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
-          range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr, in.scale,
-          gqa, gqa_tiles, kvheads, splits, cells, static_cast<std::int32_t>(in.q->nb[2]),
-          static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(k->nb[1]),
-          static_cast<std::int32_t>(k->nb[2]), static_cast<std::int32_t>(v->nb[1]),
-          static_cast<std::int32_t>(v->nb[2]), static_cast<std::int32_t>(in.mask->nb[3]),
-          static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
+  const ggml_cuda_kernel_launch_params splitk_params(
+      dim3(static_cast<unsigned>(splits), tiles_y, static_cast<unsigned>(owners)),
+      dim3(32U, static_cast<unsigned>(Group), 1U), 0, stream);
+  ggml_cuda_kernel_launch(
+      flash_attn_owner_d128_splitk_f16<Group, Bounded>, splitk_params,
+      static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
+      range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr, in.scale, gqa,
+      gqa_tiles, kvheads, splits, cells, static_cast<std::int32_t>(in.q->nb[2]),
+      static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(k->nb[1]),
+      static_cast<std::int32_t>(k->nb[2]), static_cast<std::int32_t>(v->nb[1]),
+      static_cast<std::int32_t>(v->nb[2]), static_cast<std::int32_t>(in.mask->nb[3]),
+      static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
   CUDA_CHECK(cudaGetLastError());
 
   if (splits > 1) {
-    flash_attn_owner_d128_reduce_f16<Group>
-        <<<dim3(static_cast<unsigned>(Group), tiles_y, static_cast<unsigned>(owners)),
-           dim3(64U, 1U, 1U), 0, stream>>>(
-            partial_o.ptr, partial_ml.ptr, static_cast<float*>(in.output->data), gqa, gqa_tiles,
-            kvheads, splits, static_cast<std::int32_t>(in.output->nb[1]),
-            static_cast<std::int32_t>(in.output->nb[3]));
+    const ggml_cuda_kernel_launch_params reduce_params(
+        dim3(static_cast<unsigned>(Group), tiles_y, static_cast<unsigned>(owners)),
+        dim3(64U, 1U, 1U), 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_owner_d128_reduce_f16<Group>, reduce_params, partial_o.ptr,
+                            partial_ml.ptr, static_cast<float*>(in.output->data), gqa, gqa_tiles,
+                            kvheads, splits, static_cast<std::int32_t>(in.output->nb[1]),
+                            static_cast<std::int32_t>(in.output->nb[3]));
     CUDA_CHECK(cudaGetLastError());
   }
 }

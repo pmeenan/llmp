@@ -141,8 +141,9 @@ inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
   using format::Encoding;
   constexpr std::uint64_t kWide = 8192;
   return {
-      VecQGluRow(Encoding::kQ4_K, 3, 8, 93040, 83370, kWide),
-      VecQGluRow(Encoding::kQ5_K, 4, 8, 133920, 107850, kWide),
+      // Wide Q4_K and Q5_K GLU (outputs >= 8192) now beat decomposed MMVQ+SwiGLU
+      // across 2..4 rows on GB10 via VecQMmaKernel (rows 5..8 still split via the
+      // general rows below).
       VecQGluRow(Encoding::kQ6_K, 3, 8, 148290, 134110, kWide),
       VecQGluRow(Encoding::kQ4_0, 6, 8, 95120, 89980),
       VecQGluRow(Encoding::kQ4_1, 7, 8, 101830, 92560),
@@ -217,7 +218,7 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
   AddMmvqRows(out, format::Encoding::kQ5_1, 5, 8);
   AddMmvqRows(out, format::Encoding::kQ8_0, 5, 8);
   AddMmvqRows(out, format::Encoding::kQ4_K, 3, 8);
-  AddMmvqRows(out, format::Encoding::kQ5_K, 4, 8);
+  // Q5_K at 2..8 rows uses llmp.vecq.dense (VecQMmaKernel on wide shapes, +15% on LM head).
   AddMmvqRows(out, format::Encoding::kQ6_K, 2, 8);
   // Keep C2 (16) and C4 (32) speculative verify of K-quants on GB10 on
   // 8-row-chunked dp4a prepared MMVQ to match C1 (1, 8) and plain C2/C4 (2, 4).

@@ -32,26 +32,29 @@ struct Stores {
 static_assert(sizeof(Stores) <= 4096);
 constexpr unsigned kThreads = 256;
 __global__ void GroupedStores(const __grid_constant__ Stores stores) {
+  ggml_cuda_pdl_sync();
   const Store& s = stores.entries[blockIdx.y];
   const std::uint64_t flat = std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (flat >= s.total) return;
-  auto split = fast_div_modulo(static_cast<std::uint32_t>(flat), s.width);
-  const auto column = split.y;
-  split = fast_div_modulo(split.x, s.rows);
-  const auto row = split.y;
-  split = fast_div_modulo(split.x, s.planes);
-  const auto plane = split.y;
-  const auto batch = split.x;
-  const auto ids_plane = fastmodulo(plane, s.ids_planes);
-  const auto ids_batch = fastmodulo(batch, s.ids_batches);
-  const auto destination_row =
-      s.ids[row * s.ids_stride[0] + ids_plane * s.ids_stride[1] + ids_batch * s.ids_stride[2]];
-  const auto* values =
-      s.values + row * s.values_stride[0] + plane * s.values_stride[1] + batch * s.values_stride[2];
-  auto* destination = s.destination + destination_row * s.destination_stride[0] +
-                      plane * s.destination_stride[1] + batch * s.destination_stride[2];
-  // The primitive's exact conversion, including rounding/NaN/signed zero.
-  destination[column] = ggml_cuda_cast<half>(values[column]);
+  if (flat < s.total) {
+    auto split = fast_div_modulo(static_cast<std::uint32_t>(flat), s.width);
+    const auto column = split.y;
+    split = fast_div_modulo(split.x, s.rows);
+    const auto row = split.y;
+    split = fast_div_modulo(split.x, s.planes);
+    const auto plane = split.y;
+    const auto batch = split.x;
+    const auto ids_plane = fastmodulo(plane, s.ids_planes);
+    const auto ids_batch = fastmodulo(batch, s.ids_batches);
+    const auto destination_row =
+        s.ids[row * s.ids_stride[0] + ids_plane * s.ids_stride[1] + ids_batch * s.ids_stride[2]];
+    const auto* values = s.values + row * s.values_stride[0] + plane * s.values_stride[1] +
+                         batch * s.values_stride[2];
+    auto* destination = s.destination + destination_row * s.destination_stride[0] +
+                        plane * s.destination_stride[1] + batch * s.destination_stride[2];
+    // The primitive's exact conversion, including rounding/NaN/signed zero.
+    destination[column] = ggml_cuda_cast<half>(values[column]);
+  }
+  ggml_cuda_pdl_lc();
 }
 }  // namespace
 std::expected<void, KernelFailure> RunSetRowsGroup(LaunchContext& launch,
@@ -86,7 +89,9 @@ std::expected<void, KernelFailure> RunSetRowsGroup(LaunchContext& launch,
   const unsigned groups = static_cast<unsigned>(nodes.size());
   const unsigned blocks = static_cast<unsigned>((std::uint64_t{maximum} + kThreads - 1) / kThreads);
   return launch.Run(base::Bytes(0), [stores, groups, blocks](ggml_backend_cuda_context& context) {
-    GroupedStores<<<dim3(blocks, groups), kThreads, 0, context.stream()>>>(stores);
+    const ggml_cuda_kernel_launch_params params(dim3(blocks, groups), dim3(kThreads), 0,
+                                                context.stream());
+    ggml_cuda_kernel_launch(GroupedStores, params, stores);
   });
 }
 }  // namespace llmp::kernels::ggml

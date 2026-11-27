@@ -199,6 +199,8 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x3F3F: "GGML Q4_K/Q5_K packed low-6-bit scale/min bitmask (vecdotq.cuh)",
         0x0F0F: "GGML Q4_K/Q5_K packed high-nibble scale/min bitmask (vecdotq.cuh)",
         0xC0C0: "GGML Q4_K/Q5_K packed top-2-bit scale/min bitmask (vecdotq.cuh)",
+        0x0F0F0F0F: "GGML Q4_K/Q5_K packed 4-byte low-nibble bitmask for m16n8k32 INT8 MMA",
+        0x01010101: "GGML Q5_K packed 4-byte 5th-bit mask for m16n8k32 INT8 MMA",
     },
     # XM5: the block-FP8 GEMM's measured tile and swizzle bands (row counts
     # the fp8_tiles screens measured on the GB10, docs/experiments/m35-xm5).

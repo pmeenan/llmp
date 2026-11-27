@@ -145,7 +145,7 @@ bool SplitGluBand(llmp::format::Encoding e, std::uint64_t rows, std::uint64_t ou
     case Encoding::kQ8_0:
       return rows >= 5 && rows <= 8;
     case Encoding::kQ4_K:
-      return rows >= (wide ? 3U : 5U) && rows <= 8;
+      return rows >= 5 && rows <= 8;
     default:
       return false;
   }
@@ -1019,10 +1019,9 @@ TEST(GgmlLowerTest, MeasuredRanksPlanMmvqProductsAndSeparateGlus) {
         separate += name == "ggml.swiglu";
       }
       if (!kg::MmvqRouted(encoding, kGb10, rows)) {
-        const bool extended_prepared =
-            rows > 8 && rows <= 32 &&
-            (encoding == Encoding::kQ4_K || encoding == Encoding::kQ5_K ||
-             encoding == Encoding::kQ6_K);
+        const bool extended_prepared = rows > 8 && rows <= 32 &&
+                                       (encoding == Encoding::kQ4_K ||
+                                        encoding == Encoding::kQ5_K || encoding == Encoding::kQ6_K);
         EXPECT_EQ(upstream, extended_prepared ? 3U : 0U);
         EXPECT_EQ(mmq, extended_prepared ? 0U : 3U);
         EXPECT_EQ(vecq, 0U);
@@ -4549,7 +4548,10 @@ TEST(GgmlLowerTest, FusedMmvqMoeEnforcesPerArchMmidMaxBatch) {
   auto check_add = [&](std::uint32_t arch, Encoding enc, std::uint64_t rows) {
     const std::array<ex::OperandFormat, 5> ops = {{
         {.operand = 0, .encoding = enc, .layout = Layout::kGgmlBlocks, .ne = {512, 256, 8, 1}},
-        {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {512, 1, rows, 1}},
+        {.operand = 1,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {512, 1, rows, 1}},
         {.operand = 2, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {2, rows, 1, 1}},
         {.operand = 3, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {256, 8, 1, 1}},
         {.operand = ex::kOutputOperand,
@@ -4573,7 +4575,10 @@ TEST(GgmlLowerTest, FusedMmvqMoeEnforcesPerArchMmidMaxBatch) {
     const std::array<ex::OperandFormat, 5> ops = {{
         {.operand = 0, .encoding = enc, .layout = Layout::kGgmlBlocks, .ne = {512, 256, 8, 1}},
         {.operand = 1, .encoding = enc, .layout = Layout::kGgmlBlocks, .ne = {512, 256, 8, 1}},
-        {.operand = 2, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {512, rows, 1, 1}},
+        {.operand = 2,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {512, rows, 1, 1}},
         {.operand = 3, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {2, rows, 1, 1}},
         {.operand = ex::kOutputOperand,
          .encoding = Encoding::kF32,
