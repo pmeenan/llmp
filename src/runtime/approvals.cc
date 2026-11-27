@@ -3569,6 +3569,11 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kUnmeasured},
     // Its mapping deliberately has no policy rules: the engine's default
     // outside the shared route's own recipe.
+    // Track 2U D-142 n=4 swap ABBA vs llama.cpp v1.0.0 (spark, t1-dsv4-q2k-662bc6a5-r2 @ 662bc6a5,
+    // docs/experiments/m35-perf-audit/track2u-dsv4-q2k-qualify.md): QUALIFIED (7 faster, 1 parity,
+    // 0 slower, greedy_ok=true, cache_n_violations=0: prefill_8k 1.9965x, decode_8k 1.1264x,
+    // c1_decode 1.0851x, c2_decode 1.0100x, c4_decode 1.0119x [0.9856, 1.0390] LB 0.9924x parity,
+    // walls 1.1231x..1.1528x).
     Approval{.name = "deepseek-v4-flash-0731-ud-q2_k_xl",
              .label = "DeepSeek V4 Flash",
              .architecture = "deepseek4",
@@ -3581,7 +3586,7 @@ constexpr std::array kApprovals{
              .max_context = 1048576,
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kMappingOrNone,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // antirez/deepseek-v4-gguf@f71f23d5's community GGUF (IQ2_XXS gate/up
     // experts, Q2_K down, F16 compressor APE, mixing and router tables),
     // imported natively as v1 e7c0d0e4. It lists no shared-expert clamps, so

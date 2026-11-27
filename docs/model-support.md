@@ -243,7 +243,7 @@ new pin or source change.
 
 | Model | Role | Serving | Performance (D-142) | Status | Level |
 | --- | --- | --- | --- | --- | --- |
-| [DeepSeek V4 Flash 0731](#deepseek-v4-flash-0731) UD-Q2_K_XL | target | `approved` | `slower` (7K wall `0.916×`; stale OS) | Served (M3) | paged-correct |
+| [DeepSeek V4 Flash 0731](#deepseek-v4-flash-0731) UD-Q2_K_XL | target | `approved` | **`qualified`** (`7 faster`, `1 parity`, `1.010–1.997×`, `n=4` @ `662bc6a5`) | Served (M3) | paged-correct; Track 2U D-142 `n=4` swap ABBA vs `llama.cpp v1.0.0` (`t1-dsv4-q2k-662bc6a5-r2` @ `662bc6a5`, [report](experiments/m35-perf-audit/track2u-dsv4-q2k-qualify.md)): **`QUALIFIED`** (`greedy_ok=true`, `cache_n_violations=0`: `prefill_8k` `1.9965×`, `decode_8k` `1.1264×`, `c1_decode` `1.0851×`, `c2_decode` `1.0100×`, `c4_decode` `1.0119×` `[0.9856, 1.0390]` LB `0.9924×` `parity`, walls `1.123–1.153×`) |
 | [DeepSeek V4 community IQ2_XXS](#deepseek-v4-community-iq2_xxs) | target | `approved` | `unmeasured` (v1) | Served (M3), four-request waves; matched HTTP cells; v1 `a4fb10cc…` approved, smoke-tested | resident-correct, short oracle trajectories |
 | [DSpark](#dspark) for DeepSeek V4 Flash 0731 (Q8_0) | drafter | `approved` | `slower` (C2 `0.984×` vs v0.6.0) | Served (M3), with its target | paged-correct |
 | [Qwen3.8 Flash Next](#qwen38-flash-next) NVFP4 | target | `approved` | `slower` (C4 `~0.85×`; stale OS) | Served (M3) | paged-correct, one accepted greedy divergence (below) |
