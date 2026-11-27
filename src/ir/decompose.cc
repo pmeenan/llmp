@@ -2455,6 +2455,15 @@ Outputs DecomposeMatMulIdGlu(D& d, const ParamBytes& params) {
   const auto p = Get<MoeExpertsParams>(params);
   const TensorDesc xt = d.t(d.s(2));
   const TensorId x = b.Reshape(d.Packed(d.s(2)), S(xt.ne(0), 1, xt.ne(1)));
+  if (p.glu.kind == GluKind::kRelu2) {
+    TensorId up = b.MatMulId(d.s(1), x, d.s(3));
+    if (d.s(5).valid()) {
+      const std::array<TensorId, 3> bs{up, d.s(5), d.s(3)};
+      up = b.Fused(FusedKind::kAddId, bs)[0];
+    }
+    const TensorId r = b.Unary(up, UnaryFn::kRelu);
+    return One(b.Mul(r, r));
+  }
   TensorId gate = b.MatMulId(d.s(0), x, d.s(3));
   if (d.s(4).valid()) {
     const std::array<TensorId, 3> bs{gate, d.s(4), d.s(3)};

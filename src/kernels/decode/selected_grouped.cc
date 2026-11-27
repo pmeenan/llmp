@@ -782,9 +782,12 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
       inputs.size() != 4 || outputs.size() != 1)
     return Reject("grouped GLU selection needs one fused mul_mat_id_glu");
   const auto p = n.Params<ir::MoeExpertsParams>();
-  if (p.glu.kind != ir::GluKind::kSwiGlu || p.glu.swapped || p.scale_input ||
+  const auto dec = DecoderOf(inputs[0].desc.format);
+  const bool nvfp4_relu2 = (dec == DecoderId::kNvfp4Split || dec == DecoderId::kNvfp4Atoms) &&
+                           p.glu.kind == ir::GluKind::kRelu2;
+  if ((!nvfp4_relu2 && p.glu.kind != ir::GluKind::kSwiGlu) || p.glu.swapped || p.scale_input ||
       p.hidden != inputs[0].desc.ne(1))
-    return Reject("grouped GLU takes an unswapped SwiGLU over the gate's outputs");
+    return Reject("grouped GLU takes an unswapped SwiGLU (or NVFP4 Relu2) over the gate's outputs");
   auto gate = ShapeOf(inputs[0], inputs[2], inputs[3], outputs[0], true);
   if (!gate) return std::unexpected(gate.error());
   auto up = ShapeOf(inputs[1], inputs[2], inputs[3], outputs[0], true);

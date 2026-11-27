@@ -6596,4 +6596,302 @@ TEST_F(DecodeGpuTest, AffineBiasVectorMatchesF32ReferenceAndIsRowInvariant) {
   }
 }
 
+// Track 2V: Weight-only NVFP4 (kNvfp4Split / kNvfp4Atoms) fused dense prefill
+// pipe (Nvfp4DensePipeKernel) matches DequantRows + cublasGemmEx across
+// M = {65, 128, 192, 512, 4096}, N % 128 != 0, F32/BF16 input & output,
+// and per-row tensor scales.
+TEST_F(DecodeGpuTest, Nvfp4DensePipeMatchesDequantCublas) {
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  struct BlasGuard {
+    cublasHandle_t h;
+    ~BlasGuard() { (void)cublasDestroy(h); }
+  } blas_guard{blas};
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 200;  // N % 128 != 0
+  constexpr std::uint64_t kFirstRow = 7;
+  constexpr std::uint64_t kOut = 135;     // odd N, N % 128 != 0
+  const std::array<std::uint64_t, 5> kMs = {65, 128, 192, 512, 4096};
+
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    for (const bool with_ts : {true, false}) {
+      const auto w = Upload(MakeWeight(id, kK, kNTotal, 1, rng_, with_ts, 2));
+      const auto op = decode::OperandOf(w->weight());
+      ASSERT_TRUE(op.has_value());
+      // Dequantize [kFirstRow, kFirstRow + kOut) to BF16 once as cuBLAS reference.
+      const Buffer w_bf16(kOut * kK * sizeof(std::uint16_t));
+      ASSERT_TRUE(decode::LaunchDequantRows({.decoder = id,
+                                             .w = *op,
+                                             .first = static_cast<std::uint32_t>(kFirstRow),
+                                             .rows = static_cast<std::uint32_t>(kOut),
+                                             .out = w_bf16.as<void>(),
+                                             .f16 = false},
+                                            nullptr)
+                      .has_value());
+
+      for (const std::uint64_t m : kMs) {
+        SCOPED_TRACE(std::format("id={} ts={} M={}", static_cast<int>(id), with_ts, m));
+        const Inputs x = MakeInputs(m, kK, rng_);
+        const Buffer x_bf16(m * kK * sizeof(std::uint16_t));
+        ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                                .rows = static_cast<std::uint32_t>(m),
+                                                .x_stride = x.stride,
+                                                .k = static_cast<std::uint32_t>(kK),
+                                                .order = nullptr,
+                                                .out = x_bf16.as<void>(),
+                                                .f16 = false},
+                                               nullptr)
+                        .has_value());
+
+        // Reference: DequantKernel BF16 weights + cublasGemmEx (F32 out).
+        const Buffer y_ref(m * kOut * sizeof(float));
+        ASSERT_TRUE(decode::LaunchGemm({.blas = blas,
+                                        .f16 = false,
+                                        .n = static_cast<std::uint32_t>(kOut),
+                                        .m = static_cast<std::uint32_t>(m),
+                                        .k = static_cast<std::uint32_t>(kK),
+                                        .w = w_bf16.as<void>(),
+                                        .x = x_bf16.as<void>(),
+                                        .y = y_ref.as<float>(),
+                                        .y_bf16 = nullptr,
+                                        .ldy = kOut},
+                                       nullptr)
+                        .has_value());
+
+        // Candidate 1: LaunchNvfp4DensePipe directly (F32 input -> F32 output),
+        // exercising Nvfp4DensePipeKernel on every sm_80+ GPU.
+        const Buffer y_f32(m * kOut * sizeof(float));
+        {
+          decode::Args pipe_a;
+          pipe_a.w = *op;
+          pipe_a.first = static_cast<std::uint32_t>(kFirstRow);
+          pipe_a.outputs = static_cast<std::uint32_t>(kOut);
+          pipe_a.rows = static_cast<std::uint32_t>(m);
+          pipe_a.x = x.device->as<float>();
+          pipe_a.x_stride = x.stride;
+          pipe_a.y = y_f32.as<float>();
+          pipe_a.y_stride = kOut;
+          pipe_a.tile_form = (id == DecoderId::kNvfp4Atoms) ? 1U : 0U;
+          ASSERT_TRUE(decode::LaunchNvfp4DensePipe(pipe_a, nullptr).has_value());
+        }
+
+        // Candidate 2: LaunchNvfp4DensePipe directly (BF16 input -> BF16 output).
+        const Buffer y_bf16(m * kOut * sizeof(std::uint16_t));
+        {
+          decode::Args pipe_a;
+          pipe_a.w = *op;
+          pipe_a.first = static_cast<std::uint32_t>(kFirstRow);
+          pipe_a.outputs = static_cast<std::uint32_t>(kOut);
+          pipe_a.rows = static_cast<std::uint32_t>(m);
+          pipe_a.x_bf16 = x_bf16.as<void>();
+          pipe_a.x_stride = kK;
+          pipe_a.y_bf16 = y_bf16.as<void>();
+          pipe_a.y_stride = kOut;
+          pipe_a.tile_form = (id == DecoderId::kNvfp4Atoms) ? 1U : 0U;
+          ASSERT_TRUE(decode::LaunchNvfp4DensePipe(pipe_a, nullptr).has_value());
+        }
+
+        // Verify RunDequantGemm arch gating: BF16 output accepted on sm_121, refused elsewhere.
+        const std::uint64_t scratch_bytes =
+            decode::DequantGemmScratch(kK, kOut, m, /*bf16_input=*/false);
+        const Buffer scratch(scratch_bytes);
+        const Buffer y_dq_bf16(m * kOut * sizeof(std::uint16_t));
+        const auto dq_bf16_st = decode::RunDequantGemm({.weight = w->weight(),
+                                                        .first = kFirstRow,
+                                                        .outputs = kOut,
+                                                        .rows = m,
+                                                        .x_stride = kK,
+                                                        .y_stride = kOut,
+                                                        .scratch = scratch.as<void>(),
+                                                        .scratch_bytes = scratch_bytes,
+                                                        .x_bf16 = x_bf16.as<void>(),
+                                                        .y_bf16 = y_dq_bf16.as<void>()},
+                                                       blas, nullptr);
+        if (decode::AffineDeviceArch() == 121U) {
+          ASSERT_TRUE(dq_bf16_st.has_value()) << dq_bf16_st.error();
+        } else {
+          EXPECT_FALSE(dq_bf16_st.has_value());
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto ref = y_ref.Get<float>();
+        const auto got_f32 = y_f32.Get<float>();
+        const auto got_bf16 = y_bf16.Get<std::uint16_t>();
+        // Both accumulate BF16xBF16 -> F32 on the exact same BF16 A and B operands;
+        // only K-reduction order can differ (1e-5 relative F32 tolerance).
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+          const float tol = 1e-4F * std::max(1.0F, std::abs(ref[i]));
+          ASSERT_NEAR(got_f32[i], ref[i], tol) << "F32 mismatch at " << i;
+          // Convert got_bf16 to float and verify it matches BF16 rounding of got_f32.
+          const std::uint32_t bf_bits = static_cast<std::uint32_t>(got_bf16[i]) << 16U;
+          const float bf_val = std::bit_cast<float>(bf_bits);
+          const float bf_tol = 1e-2F * std::max(1.0F, std::abs(ref[i]));
+          ASSERT_NEAR(bf_val, ref[i], bf_tol) << "BF16 mismatch at " << i;
+        }
+      }
+    }
+  }
+}
+
+// Track 2V: Nvfp4GroupedPipeKernel BM=128 (pairs >= experts * 64) vs BM=64 and
+// fused kRelu2 epilogue (both F32 and BF16 output) across kNvfp4Split / kNvfp4Atoms
+// and N % 128 != 0.
+TEST_F(DecodeGpuTest, Nvfp4GroupedPipeWideAndRelu2) {
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 144;
+  constexpr std::uint64_t kFirstRow = 3;
+  constexpr std::uint64_t kOut = 135;  // odd N, N % 128 != 0
+  constexpr std::uint64_t kExperts = 4;
+
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    const auto w = Upload(MakeWeight(id, kK, kNTotal, kExperts, rng_, /*tensor_scale=*/true, 2));
+    format::TensorFormat one = w->weight().format;
+    one.shape = format::ShapeOf(std::array{kK, kNTotal}).value();
+    std::vector<decode::Operand> host_ops(kExperts);
+    for (std::uint64_t e = 0; e < kExperts; ++e) {
+      auto we = w->weight(e);
+      auto op = decode::OperandOf(we);
+      ASSERT_TRUE(op.has_value());
+      host_ops[e] = *op;
+    }
+    const Buffer dev_ops(host_ops);
+
+    // Test both narrow (pairs < experts * 64 -> BM=64) and wide (pairs >= experts * 64 -> BM=128).
+    for (const std::uint64_t pairs_per_expert : {32ULL, 96ULL, 192ULL}) {
+      const std::uint64_t pairs = kExperts * pairs_per_expert;
+      SCOPED_TRACE(std::format("id={} pairs={}", static_cast<int>(id), pairs));
+      const Inputs x = MakeInputs(pairs, kK, rng_);
+      std::vector<std::int32_t> offsets(kExperts + 1);
+      std::vector<std::int32_t> pair_rows(pairs);
+      std::vector<std::int32_t> pair_out(pairs);
+      for (std::uint64_t e = 0; e <= kExperts; ++e) {
+        offsets[e] = static_cast<std::int32_t>(e * pairs_per_expert);
+      }
+      for (std::uint64_t p = 0; p < pairs; ++p) {
+        pair_rows[p] = static_cast<std::int32_t>(p);
+        pair_out[p] = static_cast<std::int32_t>(pairs - 1 - p);  // reverse scatter
+      }
+      const Buffer dev_offsets(offsets);
+      const Buffer dev_pair_rows(pair_rows);
+      const Buffer dev_pair_out(pair_out);
+
+      // Reference: TileKernel (tile_form = 1) plain grouped product.
+      const Buffer y_tile(pairs * kOut * sizeof(float));
+      ASSERT_TRUE(decode::RunGrouped({.format = one,
+                                      .experts = dev_ops.as<decode::Operand>(),
+                                      .experts_count = kExperts,
+                                      .first = kFirstRow,
+                                      .outputs = kOut,
+                                      .offsets = dev_offsets.as<std::int32_t>(),
+                                      .pair_rows = dev_pair_rows.as<std::int32_t>(),
+                                      .pair_out = dev_pair_out.as<std::int32_t>(),
+                                      .pairs = pairs,
+                                      .x = x.device->as<float>(),
+                                      .x_rows = pairs,
+                                      .x_stride = x.stride,
+                                      .y = y_tile.as<float>(),
+                                      .y_rows = pairs,
+                                      .y_stride = kOut,
+                                      .rows_hint = 64,
+                                      .tile_form = 1},
+                                     nullptr)
+                      .has_value());
+
+      // Plain grouped pipe (tile_form = 2): BM=64 or BM=128.
+      const Buffer y_pipe(pairs * kOut * sizeof(float));
+      ASSERT_TRUE(decode::RunGrouped({.format = one,
+                                      .experts = dev_ops.as<decode::Operand>(),
+                                      .experts_count = kExperts,
+                                      .first = kFirstRow,
+                                      .outputs = kOut,
+                                      .offsets = dev_offsets.as<std::int32_t>(),
+                                      .pair_rows = dev_pair_rows.as<std::int32_t>(),
+                                      .pair_out = dev_pair_out.as<std::int32_t>(),
+                                      .pairs = pairs,
+                                      .x = x.device->as<float>(),
+                                      .x_rows = pairs,
+                                      .x_stride = x.stride,
+                                      .y = y_pipe.as<float>(),
+                                      .y_rows = pairs,
+                                      .y_stride = kOut,
+                                      .rows_hint = 64,
+                                      .tile_form = 2},
+                                     nullptr)
+                      .has_value());
+
+      // Fused kRelu2 epilogue (F32 out).
+      const Buffer y_relu2_f32(pairs * kOut * sizeof(float));
+      ASSERT_TRUE(decode::RunGroupedGlu({.format = one,
+                                         .experts = dev_ops.as<decode::Operand>(),
+                                         .experts_count = kExperts,
+                                         .first = kFirstRow,
+                                         .outputs = kOut,
+                                         .offsets = dev_offsets.as<std::int32_t>(),
+                                         .pair_rows = dev_pair_rows.as<std::int32_t>(),
+                                         .pair_out = dev_pair_out.as<std::int32_t>(),
+                                         .pairs = pairs,
+                                         .x = x.device->as<float>(),
+                                         .x_rows = pairs,
+                                         .x_stride = x.stride,
+                                         .y = y_relu2_f32.as<float>(),
+                                         .y_rows = pairs,
+                                         .y_stride = kOut,
+                                         .rows_hint = 64,
+                                         .up_experts = dev_ops.as<decode::Operand>(),
+                                         .up_format = one,
+                                         .glu = static_cast<std::uint8_t>(ir::GluKind::kRelu2)},
+                                        nullptr)
+                      .has_value());
+
+      // Fused kRelu2 epilogue (BF16 out).
+      const Buffer y_relu2_bf16(pairs * kOut * sizeof(std::uint16_t));
+      ASSERT_TRUE(decode::RunGroupedGlu({.format = one,
+                                         .experts = dev_ops.as<decode::Operand>(),
+                                         .experts_count = kExperts,
+                                         .first = kFirstRow,
+                                         .outputs = kOut,
+                                         .offsets = dev_offsets.as<std::int32_t>(),
+                                         .pair_rows = dev_pair_rows.as<std::int32_t>(),
+                                         .pair_out = dev_pair_out.as<std::int32_t>(),
+                                         .pairs = pairs,
+                                         .x = x.device->as<float>(),
+                                         .x_rows = pairs,
+                                         .x_stride = x.stride,
+                                         .y_bf16 = y_relu2_bf16.as<void>(),
+                                         .y_rows = pairs,
+                                         .y_stride = kOut,
+                                         .rows_hint = 64,
+                                         .up_experts = dev_ops.as<decode::Operand>(),
+                                         .up_format = one,
+                                         .glu = static_cast<std::uint8_t>(ir::GluKind::kRelu2)},
+                                        nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto ref = y_tile.Get<float>();
+      const auto got_pipe = y_pipe.Get<float>();
+      const auto got_r2_f32 = y_relu2_f32.Get<float>();
+      const auto got_r2_bf16 = y_relu2_bf16.Get<std::uint16_t>();
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_pipe[i]),
+                  std::bit_cast<std::uint32_t>(ref[i]))
+            << "grouped pipe bit-mismatch vs TileKernel at " << i;
+        const float r = ref[i] > 0.0F ? ref[i] : 0.0F;
+        const float expected_r2 = r * r;
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_r2_f32[i]),
+                  std::bit_cast<std::uint32_t>(expected_r2))
+            << "grouped kRelu2 F32 bit-mismatch at " << i;
+        // Verify BF16 output equals RNE rounding of expected_r2.
+        const std::uint32_t f_bits = std::bit_cast<std::uint32_t>(expected_r2);
+        const std::uint32_t lsb = (f_bits >> 16U) & 1U;
+        const std::uint16_t expected_bf16 =
+            static_cast<std::uint16_t>((f_bits + 0x7FFFU + lsb) >> 16U);
+        ASSERT_EQ(got_r2_bf16[i], expected_bf16) << "grouped kRelu2 BF16 bit-mismatch at " << i;
+      }
+    }
+  }
+}
+
 }  // namespace

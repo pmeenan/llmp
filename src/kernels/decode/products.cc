@@ -783,12 +783,16 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const bool bf16_output = p.y_bf16 != nullptr;
   if (bf16_input && (f16 || id == DecoderId::kAffinePermuted))
     return Refused("dequant gemm: BF16 input requires BF16 activations and non-permuted weight");
+  const bool nvfp4_pipe_ok =
+      !f16 && (id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
+      Nvfp4DensePipeFits(*op) && AffineDeviceArch() == 121;
   const bool bf16_out_ok =
       !f16 &&
       ((id == DecoderId::kAffineSplit && AffineDensePipeFits(*op) && AffineDeviceArch() == 121) ||
-       id == DecoderId::kNvfp4GgmlBlocks);
+       id == DecoderId::kNvfp4GgmlBlocks || nvfp4_pipe_ok);
   if (bf16_output && !bf16_out_ok)
-    return Refused("dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine or GGML NVFP4");
+    return Refused(
+        "dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine or NVFP4");
   if (bf16_input) {
     if (!Aligned(p.x_bf16, 16) || p.x_stride != op->k)
       return Refused("dequant gemm: BF16 input is null, misaligned or strided");
@@ -802,6 +806,50 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       return Refused("dequant gemm: BF16 output is misaligned or short");
   } else if (p.y == nullptr || !Aligned(p.y, 4) || (p.rows > 1 && p.y_stride < p.outputs)) {
     return Refused("dequant gemm: F32 output is null, misaligned or short");
+  }
+  // Fused W4A16 weight-only NVFP4 dense prefill MMA pipe (128x128x64, 2x4 warps,
+  // 3-stage cp.async SMEM pipeline): eliminates transient BF16 weight DRAM traffic
+  // from DequantKernel + cublasGemmEx while matching DequantNvfp4PackedKernel's
+  // BF16 weight operands bit-for-bit.
+  if (nvfp4_pipe_ok) {
+    const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+    std::uint64_t pipe_x_stride = p.x_stride;
+    if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {
+      const std::uint64_t x_bf16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
+      const std::uint64_t y_bytes =
+          p.rows * p.y_stride * (bf16_output ? std::uint64_t{2} : std::uint64_t{4});
+      const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
+      if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
+          Apart(p.scratch, x_bf16_bytes, p.x, p.rows * p.x_stride * 4U) &&
+          Apart(p.scratch, x_bf16_bytes, y_span, y_bytes)) {
+        if (auto ok = LaunchConvertInput({.x = p.x,
+                                          .rows = static_cast<std::uint32_t>(p.rows),
+                                          .x_stride = p.x_stride,
+                                          .k = op->k,
+                                          .order = nullptr,
+                                          .out = p.scratch,
+                                          .f16 = false},
+                                         stream);
+            !ok) {
+          return ok;
+        }
+        pipe_x_bf16 = p.scratch;
+        pipe_x_stride = op->k;
+      }
+    }
+    Args a;
+    a.w = *op;
+    a.first = static_cast<std::uint32_t>(p.first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+    a.x_bf16 = pipe_x_bf16;
+    a.x_stride = pipe_x_stride;
+    a.y = bf16_output ? nullptr : p.y;
+    a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
+    a.y_stride = p.y_stride;
+    a.tile_form = (id == DecoderId::kNvfp4Atoms) ? 1U : 0U;
+    return LaunchNvfp4DensePipe(a, stream);
   }
   // F12-MLX-SPEED: AffineDensePipeKernel (128x128x64 and 256x128x64 for large M)
   // runs for all 4-bit bias-mode BF16 affine dense prefill shapes on sm_121.
@@ -1856,11 +1904,17 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   if (auto valid = format::Validate(p.up_format); !valid)
     return Refused(std::format("grouped glu: {}", format::FormatErrorName(valid.error())));
   if (!(p.format == p.up_format)) return Refused("grouped glu: the gate and up formats differ");
+  static_assert(static_cast<std::uint8_t>(ir::GluKind::kRelu2) == 7U,
+                "decode_nvfp4.cu LaunchNvfp4GroupedGlu checks a.glu == 7U for kRelu2");
+  const bool nvfp4_relu2 = (*id == DecoderId::kNvfp4Split || *id == DecoderId::kNvfp4Atoms) &&
+                           p.glu == static_cast<std::uint8_t>(ir::GluKind::kRelu2);
   const bool vector_rows = (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= 4;
-  if (p.glu != 0 || (!vector_rows && p.rows_hint < kGroupedGluMinRows) || p.up_experts == nullptr ||
-      !Aligned(p.up_experts, alignof(Operand)))
+  if ((!nvfp4_relu2 && p.glu != 0) || (nvfp4_relu2 && p.rows_hint < kGroupedGluMinRows) ||
+      (!nvfp4_relu2 && !vector_rows && p.rows_hint < kGroupedGluMinRows) ||
+      p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)))
     return Refused(
-        std::format("grouped glu: SwiGLU from {} rows (or 1-4 vector rows) with an up table",
+        std::format("grouped glu: SwiGLU (or NVFP4 Relu2) from {} rows (or 1-4 vector rows) with "
+                    "an up table",
                     kGroupedGluMinRows));
   const std::uint64_t k = p.format.shape.ne[0];
   const std::uint64_t n = p.format.shape.ne[1];
@@ -1878,8 +1932,8 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   const bool bf16_in = p.x_bf16 != nullptr;
   const bool bf16_out = p.y_bf16 != nullptr;
   if (bf16_in || bf16_out) {
-    if (*id != DecoderId::kAffineSplit)
-      return Refused("grouped glu: BF16 input/output requires affine.split");
+    if (*id != DecoderId::kAffineSplit && !nvfp4_relu2)
+      return Refused("grouped glu: BF16 input/output requires affine.split or nvfp4 relu2");
     if (bf16_in) {
       if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
         return Refused("grouped glu: BF16 input must be 16-byte aligned with x_stride % 8 == 0");

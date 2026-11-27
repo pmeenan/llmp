@@ -4338,8 +4338,95 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
 // so no numerical change). After vecq_glu, whose quantized decode form wins
 // where both apply.
 std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
-  if (!Is(c, anchor, Op::kGlu) || c.taken(anchor)) return std::nullopt;
+  if (c.taken(anchor)) return std::nullopt;
   const ir::Node& gl = c.node(anchor);
+  const auto default_product = [](const ir::Node& node) {
+    const auto params = node.Params<ir::ProductParams>();
+    return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
+           params.arithmetic == ir::ProductArithmetic::kImplementation;
+  };
+  // Ungated routed ReLU^2: MatMulId(up, Reshape(x), ids) -> Unary(kRelu) -> Mul(r, r)
+  // fused into kMatMulIdGlu(up, up, x, ids, kRelu2) with optional BF16 output directly
+  // into down's MatMulId (bit-identical to separate MatMulId + Relu2 + BF16 rounding).
+  if (Is(c, anchor, Op::kMul) && gl.nsrc == 2 && gl.src[0] == gl.src[1]) {
+    const NodeId relu = Made(c, gl.src[0]);
+    if (!Is(c, relu, Op::kUnary) || c.taken(relu) ||
+        c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu)
+      return std::nullopt;
+    const NodeId pu = Made(c, c.node(relu).src[0]);
+    if (!Is(c, pu, Op::kMatMulId) || c.taken(pu)) return std::nullopt;
+    const ir::Node& un = c.node(pu);
+    if (!default_product(un) || RoutedMeasuredIncumbent(c, un)) return std::nullopt;
+    const NodeId reshape = Made(c, un.src[1]);
+    if (!Is(c, reshape, Op::kReshape) || c.taken(reshape)) return std::nullopt;
+    const TensorId x = c.node(reshape).src[0];
+    const ir::TensorDesc& xd = c.tensor(x);
+    if (xd.format.encoding != Encoding::kF32 || xd.ne(2) != 1 || xd.ne(3) != 1)
+      return std::nullopt;
+    for (const NodeId rd : c.readers(c.node(reshape).out[0]))
+      if (rd != pu) return std::nullopt;
+    Building b(c);
+    if (!b.Add({pu, relu, anchor, reshape})) return std::nullopt;
+    const std::array<TensorId, 1> outs = {gl.out[0]};
+    if (!b.Closed(outs)) return std::nullopt;
+    const ir::MoeExpertsParams params{
+        .glu = ir::GluParams{.kind = ir::GluKind::kRelu2},
+        .hidden = static_cast<std::uint32_t>(c.tensor(un.out[0]).ne(0))};
+    const std::array<TensorId, 4> s = {un.src[0], un.src[0], x, un.src[2]};
+    const auto sd = Descs(c, s);
+    const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+    if (const auto down_opt = OnlyOf(c, outs[0], Op::kMatMulId); down_opt) {
+      const ir::Node& dn = c.node(*down_opt);
+      if (dn.src[1] == outs[0] &&
+          c.view().IncumbentArithmetic(c.graph(), dn) == ir::ProductArithmetic::kBf16F32) {
+        ir::TensorDesc y_bf16 = c.tensor(outs[0]);
+        y_bf16.format.encoding = Encoding::kBF16;
+        y_bf16.nb = ir::NaturalStrides(y_bf16.format);
+        y_bf16.view_of = {};
+        y_bf16.view_offset = 0;
+        const std::array<const ir::TensorDesc*, 1> o_bf16 = {&y_bf16};
+        const std::array<const ir::TensorDesc*, 3> d_sd = {&c.tensor(dn.src[0]), &y_bf16,
+                                                           &c.tensor(dn.src[2])};
+        const std::array<const ir::TensorDesc*, 1> d_o = {&c.tensor(dn.out[0])};
+        if (Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o_bf16, ir::ToBytes(params)) &&
+            Has(c, Prim(Op::kMatMulId), d_sd, d_o, dn.params)) {
+          Building bd(c);
+          const std::array<TensorId, 1> d_outs = {dn.out[0]};
+          if (bd.Add({pu, relu, anchor, reshape, *down_opt}) && bd.Closed(d_outs)) {
+            const NodeId down_id = *down_opt;
+            auto emit_bf16 = [anchor, down_id, s, params, y_bf16](RewriteContext& r, int id) {
+              const ir::Graph& g = r.original();
+              ir::Builder& bl = r.builder();
+              if (id == 0) {
+                ContextOf(r, g.node(anchor));
+                const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]),
+                                                     r.Map(s[3])};
+                const std::array<ir::TensorDesc, 1> req = {y_bf16};
+                r.local().assign(1, bl.Emit(ir::Fused(FusedKind::kMatMulIdGlu), ir::ToBytes(params),
+                                            src, req)[0]);
+                return;
+              }
+              const ir::Node& q = g.node(down_id);
+              ContextOf(r, q);
+              const std::array<TensorId, 3> dsrc = {r.Map(q.src[0]), r.local()[0], r.Map(q.src[2])};
+              const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
+              r.Set(q.out[0], bl.Emit(q.key, q.params, dsrc, req)[0]);
+            };
+            return bd.Finish({{anchor, 0}, {down_id, 1}}, std::move(emit_bf16));
+          }
+        }
+      }
+    }
+    if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) return std::nullopt;
+    auto emit = [=](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      ContextOf(r, g.node(anchor));
+      const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3])};
+      r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
+  if (!Is(c, anchor, Op::kGlu)) return std::nullopt;
   if (gl.nsrc != 2 || !gl.src[1].valid()) return std::nullopt;
   const NodeId pg = Made(c, gl.src[0]);
   const NodeId pu = Made(c, gl.src[1]);
@@ -4348,11 +4435,6 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   const ir::Node& gn = c.node(pg);
   const ir::Node& un = c.node(pu);
-  const auto default_product = [](const ir::Node& node) {
-    const auto params = node.Params<ir::ProductParams>();
-    return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
-           params.arithmetic == ir::ProductArithmetic::kImplementation;
-  };
   if (!default_product(gn) || !default_product(un)) return std::nullopt;
   // A measured incumbent keeps its products (as vecq_glu's routed form).
   if (RoutedMeasuredIncumbent(c, gn) || RoutedMeasuredIncumbent(c, un)) return std::nullopt;

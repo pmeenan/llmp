@@ -258,9 +258,14 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
       return false;
   }
   const bool bf16_y_ok =
-      w != nullptr && (AffineGroupedPipeArch(*w, q.arch) ||
-                       (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm &&
-                        q.arch == 121 && !w->params.f16_activations));
+      w != nullptr &&
+      (AffineGroupedPipeArch(*w, q.arch) ||
+       (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm && q.arch == 121 &&
+        !w->params.f16_activations) ||
+       (q.arch == 121 && w->encoding == Encoding::kNvfp4 &&
+        (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms) &&
+        !w->params.f16_activations && q.rows >= kDequantGemmMinRows &&
+        (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
   if (bf16_y && !bf16_y_ok) return false;
   if ((x != nullptr && x->encoding == Encoding::kBF16) || bf16_y) {
     if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
@@ -980,19 +985,24 @@ bool AcceptsGrouped(const execution::CapabilityQuery& q) {
 // (Qwen3.6-35B-A3B's MLX experts; the pipe's own screen, launch.h PipeTaken) on
 // the GB10. Other decoders and devices keep the separate products.
 bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
-  return arch == 121 && w.encoding == DecoderEncoding(DecoderId::kAffineSplit) &&
-         w.layout == DecoderLayout(DecoderId::kAffineSplit) && !w.params.f16_activations;
+  if (arch != 121 || w.params.f16_activations) return false;
+  if (w.encoding == DecoderEncoding(DecoderId::kAffineSplit) &&
+      w.layout == DecoderLayout(DecoderId::kAffineSplit))
+    return true;
+  return w.encoding == Encoding::kNvfp4 &&
+         (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms);
 }
 // fused.mul_mat_id_glu (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T])
-// -> [F, U, T] (Q35FUSE): one format for both weights, an unswapped SwiGLU,
-// the grouped product's geometry, and only where screened (GroupedGluTaken).
+// -> [F, U, T] (Q35FUSE): one format for both weights, an unswapped SwiGLU
+// (affine) or ungated Relu2 (NVFP4), the grouped product's geometry, and only
+// where screened (GroupedGluScreened).
 bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
   if (Operand(q, 4) != nullptr || Operand(q, 5) != nullptr) return false;
   ir::MoeExpertsParams p{};
   if (q.params.size() < sizeof(p)) return false;
   std::memcpy(&p, q.params.data(), sizeof(p));
-  if (p.glu.kind != ir::GluKind::kSwiGlu || p.glu.swapped || p.scale_input) return false;
+  if (p.glu.swapped || p.scale_input) return false;
   const auto* gate = Operand(q, 0);
   const auto* up = Operand(q, 1);
   const auto* x = Operand(q, 2);
@@ -1000,20 +1010,25 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   const auto* out = Operand(q, execution::kOutputOperand);
   if (!gate || !up || !x || !ids) return false;
   if (!GroupedGluScreened(*gate, q.arch)) return false;
+  const bool is_nvfp4 = gate->encoding == Encoding::kNvfp4;
+  if (is_nvfp4 ? (p.glu.kind != ir::GluKind::kRelu2) : (p.glu.kind != ir::GluKind::kSwiGlu))
+    return false;
   const bool bf16_x = x->encoding == Encoding::kBF16;
   const bool bf16_out = out && out->encoding == Encoding::kBF16;
-  if ((bf16_x || bf16_out) && !AffineGroupedPipeArch(*gate, q.arch)) return false;
+  if (is_nvfp4 && !Nvfp4GroupedPipeArch(*gate, q.arch)) return false;
+  if (!is_nvfp4 && (bf16_x || bf16_out) && !AffineGroupedPipeArch(*gate, q.arch)) return false;
   if (!gate->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
   if ((gate->memory && gate->memory->is_view) || (up->memory && up->memory->is_view)) return false;
   if (up->encoding != gate->encoding || up->layout != gate->layout || up->ne != gate->ne ||
       p.hidden != gate->ne[1])
     return false;
-  if ((bf16_x || bf16_out) &&
+  if (is_nvfp4 && ids->ne[1] < kGroupedGluMinRows) return false;
+  if (!is_nvfp4 && (bf16_x || bf16_out) &&
       (ids->ne[1] < kGroupedGluMinRows || up->params.bits != gate->params.bits ||
        up->params.group != gate->params.group || up->params.zero_point != gate->params.zero_point ||
        up->params.symmetric != gate->params.symmetric))
     return false;
-  if (ids->ne[1] < kGroupedGluMinRows &&
+  if (!is_nvfp4 && ids->ne[1] < kGroupedGluMinRows &&
       GroupedVectorRows(DecoderId::kAffineSplit, static_cast<std::uint32_t>(gate->ne[0])) == 0)
     return false;
   if (gate->ne[2] > 4096 || gate->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 ||
@@ -1363,8 +1378,10 @@ Declared Declare(const Bound& b) {
     case Template::kGroupedGlu:
       d.rules = {
           WeightRule(0, b.gate), WeightRule(1, b.gate),
-          DenseRule(2, b.gate == DecoderId::kAffineSplit ? std::span<const Encoding>(kF32OrBf16)
-                                                         : std::span<const Encoding>(kF32)),
+          DenseRule(2, (b.gate == DecoderId::kAffineSplit || b.gate == DecoderId::kNvfp4Split ||
+                        b.gate == DecoderId::kNvfp4Atoms)
+                           ? std::span<const Encoding>(kF32OrBf16)
+                           : std::span<const Encoding>(kF32)),
           DenseRule(3, kI32)};
       d.rule_count = 4;
       break;
@@ -1402,7 +1419,8 @@ const std::vector<Declared>& Table() {
         // Q35FUSE: the fused grouped GLU, declared for the screened decoder
         // only (AcceptsGroupedGlu: GroupedGluScreened); RunGroupedGlu takes
         // any MMA decoder but act-order for a screen to declare it.
-        if (static_cast<Template>(j) == Template::kGroupedGlu && id != DecoderId::kAffineSplit)
+        if (static_cast<Template>(j) == Template::kGroupedGlu && id != DecoderId::kAffineSplit &&
+            id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
           continue;
         if ((static_cast<Template>(j) == Template::kFp4Gemm ||
              static_cast<Template>(j) == Template::kFp4GluGemm ||
@@ -1752,7 +1770,8 @@ Implementation Declaration(const Declared& d) {
         c.shape.min_rows = 1;
         c.shape.max_rows = 4;
       } else {
-        if (d.bound.gate == DecoderId::kAffineSplit)
+        if (d.bound.gate == DecoderId::kAffineSplit || d.bound.gate == DecoderId::kNvfp4Split ||
+            d.bound.gate == DecoderId::kNvfp4Atoms)
           c.product_arithmetic = &AffineGroupedArithmetic;
         c.shape.min_rows = kGroupedGluMinRows;
       }

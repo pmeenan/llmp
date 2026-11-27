@@ -370,6 +370,8 @@ Status LaunchAffineDensePipe(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16Zp(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16ZpGlu(const Args& args, Stream stream);
 Status LaunchAffineDensePipeGlu(const Args& args, Stream stream);
+bool Nvfp4DensePipeFits(const Operand& w);
+Status LaunchNvfp4DensePipe(const Args& args, Stream stream);
 Status LaunchIq1DensePipe(const Args& args, Stream stream);
 Status LaunchQ1_0QuantizeQ8(const float* x, std::uint32_t rows, std::uint64_t x_stride,
                             std::uint32_t k, void* out, Stream stream);

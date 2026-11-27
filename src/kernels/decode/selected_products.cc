@@ -275,7 +275,10 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
         (g.weight.format.params.group == 32 ||
          (g.weight.format.params.group >= 64 && (g.weight.format.params.group % 64) == 0)) &&
         (g.k % 64) == 0) ||
-       DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks);
+       DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks ||
+       ((DecoderOf(g.weight.format) == DecoderId::kNvfp4Split ||
+         DecoderOf(g.weight.format) == DecoderId::kNvfp4Atoms) &&
+        (g.k % 64) == 0));
   const bool bf16_y = bf16_y_cutlass || bf16_y_dequant;
   if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
       (bf16_y_cutlass && g.outputs % 8 != 0) || y.desc.format.layout != format::Layout::kDense ||
