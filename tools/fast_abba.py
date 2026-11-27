@@ -19,7 +19,9 @@ Runs paired ABBA blocks (A -> B -> B -> A x N) comparing `llmp-runtime` against
    - For `vLLM` (`--split-phases auto` or `never`), uses a single dual-resident
      startup (2 loads total) for both `speed` and `batch`.
 2. Sequential swap mode (`> dual_limit_gib` or `--mode swap`):
-   Starts one engine at a time per arm (`A -> B -> B -> A x N`), running
+   Starts one engine at a time (`A -> B -> B -> A x N`), reusing the running
+   server across consecutive same-engine arms (`B -> B` within a block and
+   `A -> A` across block boundaries) and running
    `sudo -n /usr/local/sbin/llmp-drop-caches` once before each engine switch
    while keeping page cache warm between `speed` and `batch` within an arm.
 3. Fail-fast after Block 1 (`--fail-fast 0.96`, `0` disables):
@@ -1088,64 +1090,75 @@ def run_abba(
             if llmp_started:
                 llmp_server.stop()
     else:
-        # Sequential swap mode: one engine at a time per arm, dropping caches
-        # once before each engine switch (keeping page cache warm between speed
-        # and batch within the same arm, and between consecutive same-engine arms).
-        prev_engine: str | None = None
-        for b_idx in range(1, cfg.blocks + 1):
-            blk_llmp = []
-            blk_ref = []
-            for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
-                label = f"b{b_idx}_{engine_key}_{step_idx}"
-                if prev_engine is None or engine_key != prev_engine:
-                    if drop_caches_fn is not None:
-                        drop_caches_fn()
-                prev_engine = engine_key
+        # Sequential swap mode: one engine at a time, reusing the running
+        # server across consecutive same-engine arms (ref->ref within a block
+        # and llmp->llmp across block boundaries) and dropping caches once
+        # before each engine switch (keeping page cache warm between speed
+        # and batch within an arm).
+        active_engine: str | None = None
+        active_srv: EngineServer | None = None
+        active_base = ""
+        try:
+            for b_idx in range(1, cfg.blocks + 1):
+                blk_llmp = []
+                blk_ref = []
+                for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
+                    label = f"b{b_idx}_{engine_key}_{step_idx}"
+                    if engine_key != active_engine:
+                        if active_srv is not None:
+                            active_srv.stop()
+                            active_srv = None
+                            active_engine = None
+                            active_base = ""
+                        if drop_caches_fn is not None:
+                            drop_caches_fn()
+                        srv = llmp_server if engine_key == "llmp" else ref_server
+                        arm_dir = out_dir / label
+                        arm_dir.mkdir(parents=True, exist_ok=True)
+                        active_base = srv.start(arm_dir)
+                        active_srv = srv
+                        active_engine = engine_key
+                        warmup_engine(
+                            srv.api,
+                            active_base,
+                            srv.model,
+                            ids,
+                            depths,
+                            cfg.prompt,
+                            timeout_s=cfg.request_timeout_s,
+                        )
+                    assert active_srv is not None
+                    arm = _run_one_arm(engine_key, active_srv, active_base, label)
 
-                srv = llmp_server if engine_key == "llmp" else ref_server
-                arm_dir = out_dir / label
-                arm_dir.mkdir(parents=True, exist_ok=True)
-                base = srv.start(arm_dir)
-                try:
-                    warmup_engine(
-                        srv.api,
-                        base,
-                        srv.model,
-                        ids,
-                        depths,
-                        cfg.prompt,
-                        timeout_s=cfg.request_timeout_s,
+                    if engine_key == "llmp":
+                        blk_llmp.append(arm)
+                    else:
+                        blk_ref.append(arm)
+                    all_arms.append(arm)
+
+                completed_blocks.append(
+                    {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
+                )
+                if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
+                    payload_b1, _ = _build_gate_payload(
+                        cfg=cfg, depths=depths, completed_blocks=completed_blocks
                     )
-                    arm = _run_one_arm(engine_key, srv, base, label)
-                finally:
-                    srv.stop()
-
-                if engine_key == "llmp":
-                    blk_llmp.append(arm)
-                else:
-                    blk_ref.append(arm)
-                all_arms.append(arm)
-
-            completed_blocks.append(
-                {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
-            )
-            if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
-                payload_b1, _ = _build_gate_payload(
-                    cfg=cfg, depths=depths, completed_blocks=completed_blocks
-                )
-                gate_b1 = pg.evaluate_gate(
-                    payload_b1,
-                    equiv_bound_override=cfg.equiv_bound,
-                    confidence=cfg.confidence,
-                )
-                early_stop_reasons = _check_block1_fail_fast(
-                    gate_result=gate_b1,
-                    block1_llmp_arms=blk_llmp,
-                    fail_fast=cfg.fail_fast,
-                )
-                if early_stop_reasons:
-                    early_stopped = True
-                    break
+                    gate_b1 = pg.evaluate_gate(
+                        payload_b1,
+                        equiv_bound_override=cfg.equiv_bound,
+                        confidence=cfg.confidence,
+                    )
+                    early_stop_reasons = _check_block1_fail_fast(
+                        gate_result=gate_b1,
+                        block1_llmp_arms=blk_llmp,
+                        fail_fast=cfg.fail_fast,
+                    )
+                    if early_stop_reasons:
+                        early_stopped = True
+                        break
+        finally:
+            if active_srv is not None:
+                active_srv.stop()
 
     payload, raw_by_cell = _build_gate_payload(
         cfg=cfg, depths=depths, completed_blocks=completed_blocks
@@ -1488,6 +1501,8 @@ class DockerVllmServer:
         context: int,
         slots: int,
         gpu_memory_utilization: float = 0.45,
+        load_format: str = "",
+        cache_dir: pathlib.Path | None = None,
         extra_args: Sequence[str] = (),
         ready_timeout_s: float = 900.0,
     ) -> None:
@@ -1498,18 +1513,22 @@ class DockerVllmServer:
         self.context = context
         self.slots = slots
         self.gpu_memory_utilization = gpu_memory_utilization
+        self.load_format = load_format
+        self.cache_dir = cache_dir
         self.extra_args = list(extra_args)
         self.ready_timeout_s = ready_timeout_s
         self._container_name: str | None = None
         self._run_dir: pathlib.Path | None = None
 
-    def start(self, run_dir: pathlib.Path) -> str:
-        if _port_open(self.port):
-            raise RuntimeError(f"port {self.port} is already in use")
-        self._run_dir = run_dir
-        name = f"llmp-fast-abba-vllm-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        self._container_name = name
-        cmd = [
+    def build_docker_cmd(self, name: str) -> list[str]:
+        """Construct the `docker run` command for `vllm serve`."""
+        docker_mounts: list[str] = []
+        if self.cache_dir is not None:
+            docker_mounts.extend(["-v", f"{self.cache_dir}:/tmp/vllm:rw"])
+        vllm_args: list[str] = []
+        if self.load_format:
+            vllm_args.extend(["--load-format", self.load_format])
+        return [
             "sudo",
             "-n",
             "docker",
@@ -1538,6 +1557,7 @@ class DockerVllmServer:
             "PYTHONDONTWRITEBYTECODE=1",
             "-v",
             f"{self.checkpoint_dir}:/ckpt:ro",
+            *docker_mounts,
             self.image,
             "vllm",
             "serve",
@@ -1563,8 +1583,19 @@ class DockerVllmServer:
             "vllm",
             "--limit-mm-per-prompt",
             '{"image":0,"video":0}',
+            *vllm_args,
             *self.extra_args,
         ]
+
+    def start(self, run_dir: pathlib.Path) -> str:
+        if _port_open(self.port):
+            raise RuntimeError(f"port {self.port} is already in use")
+        self._run_dir = run_dir
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        name = f"llmp-fast-abba-vllm-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._container_name = name
+        cmd = self.build_docker_cmd(name)
         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         base = f"http://127.0.0.1:{self.port}"
         try:
@@ -1659,6 +1690,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ref-batch-context", type=int, default=DEFAULT_REF_BATCH_CONTEXT,
                         help="Reference context (-c / --max-model-len) in Phase 2 (batch) when split (default: 6144).")
     parser.add_argument("--vllm-gpu-util", type=float, default=None, help="vLLM --gpu-memory-utilization.")
+    parser.add_argument(
+        "--vllm-load-format",
+        default="",
+        help="Optional vLLM --load-format (e.g. fastsafetensors, instanttensor, auto).",
+    )
+    parser.add_argument(
+        "--vllm-cache-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Optional host directory mounted at /tmp/vllm (VLLM_CACHE_ROOT) to persist torch.compile cache.",
+    )
     parser.add_argument("--ref-extra-arg", action="append", default=[], help="Extra argument for reference server.")
 
     # Scheduling & fail-fast controls
@@ -1757,6 +1799,8 @@ def build_servers_from_args(
             context=context,
             slots=slots,
             gpu_memory_utilization=vllm_util,
+            load_format=args.vllm_load_format,
+            cache_dir=args.vllm_cache_dir.resolve() if args.vllm_cache_dir is not None else None,
             extra_args=args.ref_extra_arg,
         )
 

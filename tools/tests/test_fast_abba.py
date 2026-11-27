@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -86,6 +87,7 @@ class _MockEngineServer:
 
         self.start_count = 0
         self.stop_count = 0
+        self.start_run_dirs: list[pathlib.Path] = []
         self.requests_seen: list[dict[str, Any]] = []
         self.request_ids: list[str] = []
         self._req_lock = threading.Lock()
@@ -95,6 +97,7 @@ class _MockEngineServer:
 
     def start(self, run_dir: pathlib.Path) -> str:
         self.start_count += 1
+        self.start_run_dirs.append(run_dir)
         self.tracker.server_started(self.engine_key)
         outer = self
 
@@ -297,6 +300,35 @@ class ModeAndConfigTests(unittest.TestCase):
         self.assertIsNone(ref_vb)
         self.assertEqual((llmp_v.slots, llmp_v.context), (4, 16384))
         self.assertEqual((ref_v.slots, ref_v.context), (4, 16384))
+        assert isinstance(ref_v, fa.DockerVllmServer)
+        default_cmd = ref_v.build_docker_cmd("test-vllm")
+        self.assertNotIn("--load-format", default_cmd)
+        self.assertNotIn("/tmp/vllm:rw", " ".join(default_cmd))
+
+        # vllm fast-load and persistent compile cache flags propagate cleanly.
+        with tempfile.TemporaryDirectory() as cache_tmp:
+            vllm_fast_args = parser.parse_args(
+                base_argv
+                + [
+                    "--ref-engine",
+                    "vllm",
+                    "--vllm-load-format",
+                    "fastsafetensors",
+                    "--vllm-cache-dir",
+                    cache_tmp,
+                ]
+            )
+            _, ref_fast, _, _ = fa.build_servers_from_args(
+                vllm_fast_args, resolved_mode="swap", split_phases=False
+            )
+            assert isinstance(ref_fast, fa.DockerVllmServer)
+            self.assertEqual(ref_fast.load_format, "fastsafetensors")
+            self.assertEqual(ref_fast.cache_dir, pathlib.Path(cache_tmp).resolve())
+            fast_cmd = ref_fast.build_docker_cmd("test-vllm-fast")
+            lf_idx = fast_cmd.index("--load-format")
+            self.assertEqual(fast_cmd[lf_idx + 1], "fastsafetensors")
+            self.assertIn(f"{pathlib.Path(cache_tmp).resolve()}:/tmp/vllm:rw", fast_cmd)
+            self.assertIn("VLLM_CACHE_ROOT=/tmp/vllm", fast_cmd)
 
     def test_effective_depths_auto_cap(self) -> None:
         self.assertEqual(
@@ -564,12 +596,13 @@ class FastAbbaExecutionTests(unittest.TestCase):
 
         cfg = self._small_cfg(mode="auto", blocks=2)
         with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "swap_run"
             summary = fa.run_abba(
                 cfg=cfg,
                 ids=_make_ids(),
                 llmp_server=llmp,
                 ref_server=ref,
-                out_dir=pathlib.Path(tmp) / "swap_run",
+                out_dir=out_dir,
                 model_size_gib=60.0,  # > 45 GiB -> auto selects swap
                 drop_caches_fn=drop_caches,
             )
@@ -580,14 +613,168 @@ class FastAbbaExecutionTests(unittest.TestCase):
         # Never more than 1 server running at a time in swap mode.
         self.assertEqual(tracker.max_simultaneous_servers, 1)
         self.assertEqual(tracker.cross_engine_overlaps, 0)
+        self.assertEqual(tracker.running_servers, set())
         # 2 blocks = 8 arms: A, B, B, A, A, B, B, A
-        # Engine switches: None->A (0), A->B (1), B->A (3), A->B (5), B->A (7) => 5 drops!
-        # No drop between B1->B2, A2->A3, or between speed and batch inside an arm.
-        self.assertEqual(drop_events, [0, 1, 3, 5, 7])
+        # Consecutive same-engine arms (B1->B2, A2->A3) reuse the already-started server!
+        # Engine switches: None->A (0), A->B (1), B->A (2), A->B (3), B->A (4) => 5 drops.
+        self.assertEqual(drop_events, [0, 1, 2, 3, 4])
+        self.assertEqual(llmp.start_count, 3)
+        self.assertEqual(ref.start_count, 2)
+        self.assertEqual(llmp.stop_count, 3)
+        self.assertEqual(ref.stop_count, 2)
+        self.assertEqual(
+            llmp.start_run_dirs,
+            [out_dir / "b1_llmp_1", out_dir / "b1_llmp_4", out_dir / "b2_llmp_4"],
+        )
+        self.assertEqual(
+            ref.start_run_dirs,
+            [out_dir / "b1_ref_2", out_dir / "b2_ref_2"],
+        )
+
+    def test_swap_mode_reuses_consecutive_same_engine_blocks3(self) -> None:
+        tracker = _OverlapTracker()
+        llmp = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.006,
+            tok_s=300.0,
+        )
+        ref = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.024,
+            tok_s=80.0,
+        )
+        drop_events: list[int] = []
+
+        def drop_caches() -> None:
+            drop_events.append(llmp.start_count + ref.start_count)
+
+        cfg = self._small_cfg(mode="swap", blocks=3)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "swap_b3"
+            summary = fa.run_abba(
+                cfg=cfg,
+                ids=_make_ids(),
+                llmp_server=llmp,
+                ref_server=ref,
+                out_dir=out_dir,
+                model_size_gib=60.0,
+                drop_caches_fn=drop_caches,
+            )
+
+        self.assertEqual(summary["mode"], "swap")
+        self.assertEqual(summary["blocks_completed"], 3)
+        self.assertEqual(summary["verdict"], "QUALIFIED")
+        self.assertEqual(tracker.max_simultaneous_servers, 1)
+        self.assertEqual(tracker.cross_engine_overlaps, 0)
+        self.assertEqual(tracker.running_servers, set())
+        # 3 blocks = 12 arms: A, B, B, A | A, B, B, A | A, B, B, A
+        # -> llmp starts 4 times (b1_1, b1_4, b2_4, b3_4), ref starts 3 times (b1_2, b2_2, b3_2).
         self.assertEqual(llmp.start_count, 4)
-        self.assertEqual(ref.start_count, 4)
+        self.assertEqual(ref.start_count, 3)
         self.assertEqual(llmp.stop_count, 4)
-        self.assertEqual(ref.stop_count, 4)
+        self.assertEqual(ref.stop_count, 3)
+        self.assertEqual(drop_events, [0, 1, 2, 3, 4, 5, 6])
+        self.assertEqual(
+            llmp.start_run_dirs,
+            [
+                out_dir / "b1_llmp_1",
+                out_dir / "b1_llmp_4",
+                out_dir / "b2_llmp_4",
+                out_dir / "b3_llmp_4",
+            ],
+        )
+        self.assertEqual(
+            ref.start_run_dirs,
+            [out_dir / "b1_ref_2", out_dir / "b2_ref_2", out_dir / "b3_ref_2"],
+        )
+
+    def test_swap_mode_cleanup_on_early_stop_and_exception(self) -> None:
+        # Case 1: early-stop after Block 1 cleanly stops the active server.
+        tracker1 = _OverlapTracker()
+        llmp_slow = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker1,
+            prefill_s=0.025,
+            tok_s=80.0,
+        )
+        ref_fast = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker1,
+            prefill_s=0.006,
+            tok_s=400.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = fa.run_abba(
+                cfg=self._small_cfg(mode="swap", blocks=3, fail_fast=0.96),
+                ids=_make_ids(),
+                llmp_server=llmp_slow,
+                ref_server=ref_fast,
+                out_dir=pathlib.Path(tmp) / "swap_early_stop",
+                model_size_gib=60.0,
+            )
+        self.assertTrue(summary["early_stopped"])
+        self.assertEqual(summary["blocks_completed"], 1)
+        self.assertEqual(llmp_slow.start_count, 2)
+        self.assertEqual(llmp_slow.stop_count, 2)
+        self.assertEqual(ref_fast.start_count, 1)
+        self.assertEqual(ref_fast.stop_count, 1)
+        self.assertEqual(tracker1.running_servers, set())
+
+        # Case 2: exception raised mid-run on a reused arm cleanly stops the active server.
+        tracker2 = _OverlapTracker()
+        llmp2 = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker2,
+            prefill_s=0.006,
+            tok_s=300.0,
+        )
+        ref2 = _MockEngineServer(
+            engine_key="ref",
+            api="llama",
+            model="test-model",
+            tracker=tracker2,
+            prefill_s=0.024,
+            tok_s=80.0,
+        )
+        orig_run = fa.run_arm_workload
+        calls = 0
+
+        def failing_workload(**kwargs: Any) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            if kwargs["arm_label"] == "b1_ref_3":
+                raise RuntimeError("boom on reused ref arm")
+            return orig_run(**kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(fa, "run_arm_workload", side_effect=failing_workload):
+                with self.assertRaisesRegex(RuntimeError, "boom on reused ref arm"):
+                    fa.run_abba(
+                        cfg=self._small_cfg(mode="swap", blocks=3),
+                        ids=_make_ids(),
+                        llmp_server=llmp2,
+                        ref_server=ref2,
+                        out_dir=pathlib.Path(tmp) / "swap_exc",
+                        model_size_gib=60.0,
+                    )
+        self.assertEqual(calls, 3)  # b1_llmp_1, b1_ref_2, b1_ref_3
+        self.assertEqual(llmp2.start_count, 1)
+        self.assertEqual(llmp2.stop_count, 1)
+        self.assertEqual(ref2.start_count, 1)
+        self.assertEqual(ref2.stop_count, 1)
+        self.assertEqual(tracker2.running_servers, set())
 
     def test_fail_fast_block1_on_slow_ratio_phase1_skips_phase2(self) -> None:
         tracker = _OverlapTracker()
