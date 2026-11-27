@@ -122,6 +122,55 @@ void Launch(unsigned blocks, unsigned block, cudaStream_t stream, const float* g
                                                      static_cast<std::uint8_t*>(codes), scales);
 }
 
+template <GluForm F>
+__global__ void GluQuantizeBf16Kernel(const __nv_bfloat16* __restrict__ gate,
+                                      std::uint64_t gate_stride,
+                                      const __nv_bfloat16* __restrict__ up, std::uint64_t up_stride,
+                                      std::uint32_t rows, std::uint32_t groups, float limit,
+                                      float alpha, std::uint8_t* __restrict__ codes,
+                                      float* __restrict__ scales) {
+  const std::uint64_t warp =
+      (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32U;
+  const std::uint32_t lane = threadIdx.x % 32U;
+  if (warp >= static_cast<std::uint64_t>(rows) * groups) return;
+  const auto row = static_cast<std::uint32_t>(warp / groups);
+  const auto group = static_cast<std::uint32_t>(warp % groups);
+  const std::uint64_t col = static_cast<std::uint64_t>(group) * kGroup + lane * 4U;
+  const uint2 gr =
+      *reinterpret_cast<const uint2*>(gate + static_cast<std::uint64_t>(row) * gate_stride + col);
+  const uint2 ur =
+      *reinterpret_cast<const uint2*>(up + static_cast<std::uint64_t>(row) * up_stride + col);
+  const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gr.x));
+  const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gr.y));
+  const float2 u0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ur.x));
+  const float2 u1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ur.y));
+  const float4 v = make_float4(Glu<F>(g0.x, u0.x, limit, alpha), Glu<F>(g0.y, u0.y, limit, alpha),
+                               Glu<F>(g1.x, u1.x, limit, alpha), Glu<F>(g1.y, u1.y, limit, alpha));
+  float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, o));
+  const float s = __fdiv_rn(fmaxf(m, kEps), kE4m3Max);
+  const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(
+      make_float2(__fdiv_rn(v.x, s), __fdiv_rn(v.y, s)), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(
+      make_float2(__fdiv_rn(v.z, s), __fdiv_rn(v.w, s)), __NV_SATFINITE, __NV_E4M3);
+  const std::uint32_t word =
+      static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16U);
+  const std::uint64_t k = static_cast<std::uint64_t>(groups) * kGroup;
+  *reinterpret_cast<std::uint32_t*>(codes + static_cast<std::uint64_t>(row) * k + col) = word;
+  if (lane == 0) scales[static_cast<std::uint64_t>(group) * rows + row] = s;
+}
+
+template <GluForm F>
+void LaunchBf16(unsigned blocks, unsigned block, cudaStream_t stream, const void* gate,
+                std::uint64_t gate_stride, const void* up, std::uint64_t up_stride,
+                std::uint32_t rows, std::uint32_t groups, float limit, float alpha, void* codes,
+                float* scales) {
+  GluQuantizeBf16Kernel<F><<<blocks, block, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(gate), gate_stride, static_cast<const __nv_bfloat16*>(up),
+      up_stride, rows, groups, limit, alpha, static_cast<std::uint8_t*>(codes), scales);
+}
+
 }  // namespace
 
 int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
@@ -166,6 +215,48 @@ int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
   return static_cast<int>(cudaPeekAtLastError());
 }
 
+int GluQuantizeBf16(GluForm form, float limit, float alpha, const void* gate,
+                    std::uint64_t gate_stride, const void* up, std::uint64_t up_stride,
+                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream) {
+  if (rows == 0 || k == 0 || k % kGroup != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const std::uint32_t groups = k / kGroup;
+  const std::uint64_t threads = static_cast<std::uint64_t>(rows) * groups * 32U;
+  constexpr std::uint32_t kBlock = 256;
+  const std::uint64_t blocks = (threads + kBlock - 1) / kBlock;
+  if (blocks > 0x7FFFFFFFULL) return static_cast<int>(cudaErrorInvalidValue);
+  const auto b = static_cast<unsigned>(blocks);
+  auto* s = static_cast<cudaStream_t>(stream);
+  switch (form) {
+    case GluForm::kSwiGlu:
+      LaunchBf16<GluForm::kSwiGlu>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
+                                   limit, alpha, codes, scales);
+      break;
+    case GluForm::kGeGluErf:
+      LaunchBf16<GluForm::kGeGluErf>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
+                                     limit, alpha, codes, scales);
+      break;
+    case GluForm::kGeGluTanh:
+      LaunchBf16<GluForm::kGeGluTanh>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
+                                      limit, alpha, codes, scales);
+      break;
+    case GluForm::kSwiGluClamp:
+      LaunchBf16<GluForm::kSwiGluClamp>(b, kBlock, s, gate, gate_stride, up, up_stride, rows,
+                                        groups, limit, alpha, codes, scales);
+      break;
+    case GluForm::kSwiGluOai:
+      LaunchBf16<GluForm::kSwiGluOai>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
+                                      limit, alpha, codes, scales);
+      break;
+    case GluForm::kSigmoidMul:
+      LaunchBf16<GluForm::kSigmoidMul>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
+                                       limit, alpha, codes, scales);
+      break;
+    default:
+      return static_cast<int>(cudaErrorInvalidValue);
+  }
+  return static_cast<int>(cudaPeekAtLastError());
+}
+
 namespace {
 
 constexpr int kNormThreads = 1024;
@@ -197,7 +288,7 @@ __device__ __forceinline__ float WarpSum(float x) {
 }
 
 __device__ float RowScale(const float* __restrict__ x, std::uint32_t n, float eps, float* shared,
-                          NormOrder order) {
+                          NormOrder order, float4 (&cached)[4]) {
   const int tid = static_cast<int>(threadIdx.x);
   float tmp = 0.0f;
   if (tid < order.block) {
@@ -209,6 +300,7 @@ __device__ float RowScale(const float* __restrict__ x, std::uint32_t n, float ep
         const std::uint32_t i = static_cast<std::uint32_t>(tid + k * order.block);
         if (k < order.vpt && i < n4) {
           const float4 v = x4[i];
+          cached[k] = v;
           tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
       }
@@ -247,13 +339,16 @@ __global__ void __launch_bounds__(kNormThreads)
   if (row >= rows) return;
   const std::uint32_t k = groups * kGroup;
   const float* xr = x + row * x_stride;
-  const float scale = RowScale(xr, k, eps, shared, order);
+  float4 cached[4];
+  const float scale = RowScale(xr, k, eps, shared, order, cached);
   const std::uint32_t warp = threadIdx.x / 32U;
   const std::uint32_t lane = threadIdx.x % 32U;
   const std::uint64_t row_off = row * k;
-  for (std::uint32_t group = warp; group < groups; group += 32U) {
+  const bool use_cache =
+      order.vec && (order.vpt == 1 || order.block == static_cast<int>(blockDim.x));
+  for (std::uint32_t group = warp, iter = 0; group < groups; group += 32U, ++iter) {
     const std::uint64_t col = static_cast<std::uint64_t>(group) * kGroup + lane * 4U;
-    const float4 vx = *reinterpret_cast<const float4*>(xr + col);
+    const float4 vx = use_cache ? cached[iter] : *reinterpret_cast<const float4*>(xr + col);
     const float4 vw = *reinterpret_cast<const float4*>(weight + col);
     const float4 v = make_float4(scale * vx.x * vw.x, scale * vx.y * vw.y, scale * vx.z * vw.z,
                                  scale * vx.w * vw.w);

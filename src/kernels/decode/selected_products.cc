@@ -232,11 +232,15 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
 
   const bool bf16_x = ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations &&
                         DecoderOf(g.weight.format) != DecoderId::kAffinePermuted) ||
-                       tmpl == Template::kFp4GluGemm) &&
+                       tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
+                       tmpl == Template::kFp8Gemm || tmpl == Template::kFp8GemmAdd) &&
                       x.desc.format.encoding == format::Encoding::kBF16;
   if (bf16_x) {
     if (x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
-        !x.parts.empty() || x.desc.ne(0) != g.k || (tmpl == Template::kFp4GluGemm && g.k % 8 != 0))
+        !x.parts.empty() || x.desc.ne(0) != g.k ||
+        ((tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
+          tmpl == Template::kFp8Gemm || tmpl == Template::kFp8GemmAdd) &&
+         g.k % 8 != 0))
       return Reject("selected product BF16 input x must be contiguous BF16 matching K");
   } else if (x.desc.format.encoding != format::Encoding::kF32 ||
              x.desc.format.layout != format::Layout::kDense || !InputRows(x.desc) ||

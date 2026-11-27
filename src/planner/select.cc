@@ -839,7 +839,8 @@ std::optional<NumericalQualification> SelectionView::Qualification(
   if (node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
       node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
       node.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
-      node.key == ir::Fused(FusedKind::kPreparedQ8Product))
+      node.key == ir::Fused(FusedKind::kPreparedQ8Product) ||
+      node.key == ir::Fused(FusedKind::kMatMulAdd))
     anchor = ir::Primitive(Op::kMatMul);
   if (node.key == ir::Fused(FusedKind::kMatMulIdAdd)) anchor = ir::Primitive(Op::kMatMulId);
   if (NumericalOperands(node) == 2) {
@@ -856,6 +857,7 @@ std::optional<NumericalQualification> SelectionView::Qualification(
       node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
       node.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
       node.key == ir::Fused(FusedKind::kPreparedQ8Product) ||
+      node.key == ir::Fused(FusedKind::kMatMulAdd) ||
       node.key == ir::Fused(FusedKind::kMatMulIdAdd) || node.key == ir::Primitive(Op::kMatMul) ||
       node.key == ir::Primitive(Op::kMatMulId) || NumericalOperands(node) == 2;
   const bool product_contract = (change == NumericalChange::kBlock32I16ProductInput ||

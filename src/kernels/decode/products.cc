@@ -1190,35 +1190,45 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   if (p.rows == 0 || p.rows > kMaxMatrixRows)
     return Refused(std::format("fp8 gemm: rows {} (1 to {})", p.rows, kMaxMatrixRows));
   const bool bf16_out = p.y_bf16 != nullptr;
+  const bool bf16_x = p.x_bf16 != nullptr || p.up_bf16 != nullptr;
+  const bool bf16_glu = p.up_bf16 != nullptr;
   void* const y_ptr = bf16_out ? p.y_bf16 : static_cast<void*>(p.y);
   const std::uint64_t y_elem = bf16_out ? 2U : 4U;
   if (bf16_out && (p.y != nullptr || p.c != nullptr || p.outputs % 8 != 0 || p.y_stride % 8 != 0))
     return Refused(
         "fp8 gemm: BF16 output requires y == null, no residual, and outputs/stride multiples of 8");
-  if (p.x == nullptr || y_ptr == nullptr ||
+  if (bf16_x && (p.x_bf16 == nullptr || p.x != nullptr || p.up != nullptr ||
+                 p.prepared_codes != nullptr || p.prepared_scales != nullptr))
+    return Refused("fp8 gemm: BF16 input requires x_bf16 without F32 or prepared inputs");
+  const void* const x_ptr = bf16_x ? p.x_bf16 : static_cast<const void*>(p.x);
+  const std::uint64_t x_elem = bf16_x ? 2U : 4U;
+  if (x_ptr == nullptr || y_ptr == nullptr ||
       (p.rows > 1 && (p.x_stride < op->k || p.y_stride < p.outputs)) ||
-      reinterpret_cast<std::uintptr_t>(p.x) % 16 != 0 || p.x_stride % 4 != 0 ||
+      reinterpret_cast<std::uintptr_t>(x_ptr) % 16 != 0 || p.x_stride % (16 / x_elem) != 0 ||
       reinterpret_cast<std::uintptr_t>(y_ptr) % 16 != 0 || p.y_stride % (16 / y_elem) != 0)
     return Refused("fp8 gemm: inputs and outputs must be 16-byte aligned with valid row strides");
-  // The bytes a strided operand of `rows` rows of `width` floats spans.
-  const auto span = [&](std::uint64_t stride, std::uint64_t width) {
-    return (((p.rows - 1) * stride) + width) * 4;
+  // The bytes a strided operand of `rows` rows of `width` elements spans.
+  const auto span = [&](std::uint64_t stride, std::uint64_t width, std::uint64_t elem = 4) {
+    return (((p.rows - 1) * stride) + width) * elem;
   };
-  const std::uint64_t y_bytes = (((p.rows - 1) * p.y_stride) + p.outputs) * y_elem;
-  if (!Apart(p.x, span(p.x_stride, op->k), y_ptr, y_bytes))
+  const std::uint64_t x_bytes = span(p.x_stride, op->k, x_elem);
+  const std::uint64_t y_bytes = span(p.y_stride, p.outputs, y_elem);
+  if (!Apart(x_ptr, x_bytes, y_ptr, y_bytes))
     return Refused("fp8 gemm: the input overlaps the output");
-  if (p.up != nullptr) {
-    if (!bf16_out) {
+  const void* const up_ptr = bf16_glu ? p.up_bf16 : static_cast<const void*>(p.up);
+  if (up_ptr != nullptr) {
+    if (!bf16_glu && !bf16_out) {
       if (auto ok = CheckRows(p.up, p.rows, p.up_stride, op->k, p.y, p.y_stride, p.outputs); !ok)
         return ok;
     } else if ((p.up_stride < op->k && p.rows > 1) ||
-               reinterpret_cast<std::uintptr_t>(p.up) % 16 != 0 || p.up_stride % 4 != 0) {
-      return Refused("fp8 gemm: up must be 16-byte aligned with float4 stride");
+               reinterpret_cast<std::uintptr_t>(up_ptr) % 16 != 0 ||
+               p.up_stride % (16 / x_elem) != 0) {
+      return Refused("fp8 gemm: up must be 16-byte aligned with valid row stride");
     }
     if (p.glu.swapped ||
         static_cast<std::uint8_t>(p.glu.kind) > static_cast<std::uint8_t>(ir::GluKind::kSigmoidMul))
       return Refused("fp8 gemm: the GLU of two sources, of a known kind");
-    if (!Apart(p.up, span(p.up_stride, op->k), y_ptr, y_bytes))
+    if (!Apart(up_ptr, span(p.up_stride, op->k, x_elem), y_ptr, y_bytes))
       return Refused("fp8 gemm: the GLU's up overlaps the output");
   }
   if (p.c != nullptr) {
@@ -1245,12 +1255,11 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       Fp8GemmScratch(op->k, p.outputs, p.rows, residual, prepared, tensor_scaled, bf16_out);
   // Prepared rows may leave no workspace to need (and none given).
   if (need != 0 || !prepared) {
-    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4,
-                               y_ptr, p.rows * p.y_stride * y_elem);
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_ptr, x_bytes, y_ptr, y_bytes);
         !ok)
       return ok;
   }
-  if (p.up != nullptr && !Apart(p.scratch, need, p.up, span(p.up_stride, op->k)))
+  if (up_ptr != nullptr && !Apart(p.scratch, need, up_ptr, span(p.up_stride, op->k, x_elem)))
     return Refused("fp8 gemm: the scratch overlaps the GLU's up");
   if (residual && !Apart(p.scratch, need, p.c, span(p.c_stride, p.outputs)))
     return Refused("fp8 gemm: the scratch overlaps the residual");
@@ -1274,9 +1283,9 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   }
   const std::uint64_t n_main = (p.outputs / fp8::kGroup) * fp8::kGroup;
   const std::uint64_t n_tail = p.outputs - n_main;
-  if (n_main == 0 || (n_tail != 0 && (bf16_out || p.c != nullptr || p.up != nullptr)))
+  if (n_main == 0 || (n_tail != 0 && (bf16_out || bf16_x || p.c != nullptr || up_ptr != nullptr)))
     return Refused(
-        "fp8 gemm: non-128-multiple outputs require plain F32 output with outputs >= 128");
+        "fp8 gemm: non-128-multiple outputs require plain F32 input/output with outputs >= 128");
   // A tensor-scaled weight's grid, filled per call at the scratch's end.
   const std::uint64_t grid_rows = n_main / fp8::kGroup;
   float* grid = tensor_scaled
@@ -1306,13 +1315,23 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .bf16_out = bf16_out};
   int quantized = 0;
   if (!prepared) {
-    quantized = p.up != nullptr
-                    ? fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
-                                       ir::kSwiGluOaiAlpha, p.x, p.x_stride, p.up, p.up_stride,
-                                       static_cast<std::uint32_t>(p.rows),
-                                       static_cast<std::uint32_t>(op->k), codes, scales, stream)
-                    : fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
+    if (bf16_glu) {
+      quantized = fp8::GluQuantizeBf16(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
+                                       ir::kSwiGluOaiAlpha, p.x_bf16, p.x_stride, p.up_bf16,
+                                       p.up_stride, static_cast<std::uint32_t>(p.rows),
+                                       static_cast<std::uint32_t>(op->k), codes, scales, stream);
+    } else if (bf16_x) {
+      quantized = fp8::QuantizeBf16(p.x_bf16, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
                                     codes, scales, stream);
+    } else if (p.up != nullptr) {
+      quantized =
+          fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, ir::kSwiGluOaiAlpha,
+                           p.x, p.x_stride, p.up, p.up_stride, static_cast<std::uint32_t>(p.rows),
+                           static_cast<std::uint32_t>(op->k), codes, scales, stream);
+    } else {
+      quantized = fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k, codes,
+                                scales, stream);
+    }
   }
   if (const int e = quantized; e != 0)
     return std::unexpected(std::format("fp8 gemm: input quantization: CUDA error {}", e));

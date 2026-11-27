@@ -16,6 +16,7 @@
 // quantization matches vLLM's per_token_group_quant_fp8 (group 128, eps
 // 1e-10, scale max |x| / 448) and is llmpalooza's own kernel.
 
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -71,6 +72,35 @@ __global__ void QuantizeKernel(const float* __restrict__ x, std::uint32_t rows,
   if (lane == 0) scales[static_cast<std::uint64_t>(group) * rows + row] = s;
 }
 
+__global__ void QuantizeBf16Kernel(const __nv_bfloat16* __restrict__ x, std::uint32_t rows,
+                                   std::uint64_t x_stride, std::uint32_t groups,
+                                   std::uint8_t* __restrict__ codes, float* __restrict__ scales) {
+  const std::uint64_t warp =
+      (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32U;
+  const std::uint32_t lane = threadIdx.x % 32U;
+  if (warp >= static_cast<std::uint64_t>(rows) * groups) return;
+  const auto row = static_cast<std::uint32_t>(warp / groups);
+  const auto group = static_cast<std::uint32_t>(warp % groups);
+  const std::uint64_t col = static_cast<std::uint64_t>(group) * kGroup + lane * 4U;
+  const uint2 raw =
+      *reinterpret_cast<const uint2*>(x + static_cast<std::uint64_t>(row) * x_stride + col);
+  const float2 v0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+  const float2 v1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+  float m = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v1.x), fabsf(v1.y)));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, o));
+  const float s = fmaxf(m, kEps) / kE4m3Max;
+  const __nv_fp8x2_storage_t lo =
+      __nv_cvt_float2_to_fp8x2(make_float2(v0.x / s, v0.y / s), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t hi =
+      __nv_cvt_float2_to_fp8x2(make_float2(v1.x / s, v1.y / s), __NV_SATFINITE, __NV_E4M3);
+  const std::uint32_t word =
+      static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16U);
+  const std::uint64_t k = static_cast<std::uint64_t>(groups) * kGroup;
+  *reinterpret_cast<std::uint32_t*>(codes + static_cast<std::uint64_t>(row) * k + col) = word;
+  if (lane == 0) scales[static_cast<std::uint64_t>(group) * rows + row] = s;
+}
+
 __global__ void FillScaleGridKernel(const float* __restrict__ scales, std::uint64_t per,
                                     std::uint64_t first, std::uint32_t grid_rows,
                                     std::uint32_t grid_cols, float* __restrict__ grid) {
@@ -102,6 +132,21 @@ int Quantize(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::ui
   if (blocks > 0x7FFFFFFFULL) return static_cast<int>(cudaErrorInvalidValue);
   QuantizeKernel<<<static_cast<unsigned>(blocks), kBlock, 0, static_cast<cudaStream_t>(stream)>>>(
       x, rows, x_stride, groups, static_cast<std::uint8_t*>(codes), scales);
+  return static_cast<int>(cudaPeekAtLastError());
+}
+
+int QuantizeBf16(const void* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
+                 void* codes, float* scales, void* stream) {
+  if (rows == 0 || k == 0 || k % kGroup != 0) return static_cast<int>(cudaErrorInvalidValue);
+  const std::uint32_t groups = k / kGroup;
+  const std::uint64_t threads = static_cast<std::uint64_t>(rows) * groups * 32U;
+  constexpr std::uint32_t kBlock = 256;
+  const std::uint64_t blocks = (threads + kBlock - 1) / kBlock;
+  if (blocks > 0x7FFFFFFFULL) return static_cast<int>(cudaErrorInvalidValue);
+  QuantizeBf16Kernel<<<static_cast<unsigned>(blocks), kBlock, 0,
+                       static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16*>(x), rows, x_stride, groups,
+      static_cast<std::uint8_t*>(codes), scales);
   return static_cast<int>(cudaPeekAtLastError());
 }
 

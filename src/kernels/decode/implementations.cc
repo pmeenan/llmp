@@ -425,8 +425,8 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
              (o.ne[0] == 0 || o.ne[0] % 8 == 0);
     };
     if (glu) {
-      const bool bf16_glu =
-          Plain == &AcceptsFp4Plain && gate != nullptr && gate->encoding == Encoding::kBF16;
+      const bool bf16_glu = (Plain == &AcceptsFp4Plain || Plain == &AcceptsFp8Plain) &&
+                            gate != nullptr && gate->encoding == Encoding::kBF16;
       if (bf16_glu) {
         if (!dense_bf16(*gate) || up == nullptr || !dense_bf16(*up) ||
             (gate->ne[0] && up->ne != gate->ne))
@@ -449,6 +449,11 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
     }
     if (residual && (!dense_f32(*residual) || (y && y->ne[0] && residual->ne != y->ne)))
       return false;
+    if (Plain == &AcceptsFp8Plain) {
+      if (const auto* w = Operand(q, 0);
+          w != nullptr && w->ne[1] != 0 && w->ne[1] % fp8::kGroup != 0)
+        return false;
+    }
     return Plain(product);
   }
   return Plain(q);
@@ -500,7 +505,31 @@ bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
          k <= fp4::kOnePassMaxK;
 }
 bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
-  if (!AcceptsProductImpl(q, /*allow_bf16_out=*/true)) return false;
+  const auto* x = Operand(q, 1);
+  const bool bf16_x = x != nullptr && x->encoding == Encoding::kBF16;
+  if (bf16_x) {
+    if (x->layout != Layout::kDense || !Packed(*x, 2) || (x->ne[0] != 0 && x->ne[0] % 8 != 0))
+      return false;
+    auto product = q;
+    std::array<execution::OperandFormat, ir::kMaxSources + ir::kMaxOutputs> operands{};
+    if (q.operands.size() > operands.size()) return false;
+    for (std::size_t i = 0; i < q.operands.size(); ++i) {
+      operands[i] = q.operands[i];
+      if (operands[i].operand == 1) {
+        operands[i].encoding = Encoding::kF32;
+        if (auto& mem = operands[i].memory) {
+          mem->nb[0] = 4;
+          mem->nb[1] = mem->nb[1] * 2;
+          mem->nb[2] = mem->nb[2] * 2;
+          mem->nb[3] = mem->nb[3] * 2;
+        }
+      }
+    }
+    product.operands = std::span(operands).first(q.operands.size());
+    if (!AcceptsProductImpl(product, /*allow_bf16_out=*/true)) return false;
+  } else if (!AcceptsProductImpl(q, /*allow_bf16_out=*/true)) {
+    return false;
+  }
   // Only where the stage's policy names the checkpoint's declared W8A8
   // (ProductPolicy::declared_fp8_inputs: off for an alias at "bf16").
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
@@ -509,7 +538,7 @@ bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
   if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
   const auto* y = Operand(q, execution::kOutputOperand);
   if (w->ne[1] % fp8::kGroup != 0 &&
-      (w->ne[1] < fp8::kGroup || (y != nullptr && y->encoding == Encoding::kBF16)))
+      (w->ne[1] < fp8::kGroup || bf16_x || (y != nullptr && y->encoding == Encoding::kBF16)))
     return false;
   format::TensorFormat f{.encoding = w->encoding, .params = w->params, .layout = w->layout};
   f.shape = ir::ShapeOf({w->ne[0], w->ne[1]});
@@ -1253,17 +1282,23 @@ Declared Declare(const Bound& b) {
       d.rule_count = 3;
       break;
     case Template::kFp8Gemm:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), {}};
+      d.rule_count = 2;
+      break;
     case Template::kFp4Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
       d.rule_count = 2;
       break;
-    case Template::kFp8GluGemm:
     case Template::kFp8GemmAdd:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), DenseRule(2, kF32)};
+      d.rule_count = 3;
+      break;
     case Template::kFp4GemmAdd:
-      // (w, gate, up[, b]) and (w, x, b): AcceptsFp8Gemm checks the rest.
+      // (w, x, b): AcceptsFp4Gemm checks the rest.
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32)};
       d.rule_count = 3;
       break;
+    case Template::kFp8GluGemm:
     case Template::kFp4GluGemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), DenseRule(2, kF32OrBf16)};
       d.rule_count = 3;

@@ -385,10 +385,9 @@ const ComponentDef& FfnGlu() {
   static constexpr std::array kNumericalProductRoles{
       std::string_view{"gate"}, std::string_view{"up"}, std::string_view{"down"}};
   static constexpr std::array kSwiGluNumerical{NumericalCondition{"activation", "silu"}};
-  static constexpr std::array kBf16ResultEncodings{format::Encoding::kF32, format::Encoding::kF16,
-                                                   format::Encoding::kBF16,
-                                                   format::Encoding::kNvfp4,
-                                                   format::Encoding::kAffine};
+  static constexpr std::array kBf16ResultEncodings{
+      format::Encoding::kF32,   format::Encoding::kF16,    format::Encoding::kBF16,
+      format::Encoding::kNvfp4, format::Encoding::kAffine, format::Encoding::kFp8Scaled};
   static constexpr std::array kAffineEncodings{format::Encoding::kAffine};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",

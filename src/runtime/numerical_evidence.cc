@@ -54,6 +54,13 @@ constexpr std::string_view kF12MlxDigest =
 constexpr std::string_view kQ27Nv4Bf16Report = "docs/experiments/m35-q27-nv4-bf16/README.md";
 constexpr std::string_view kQ27Nv4Bf16Digest =
     "a6ce236e72d53f95602135bff1a867864006a19dc64ab42e049c710f87ee9851";
+// Track 2J FP8 prefill: BF16 FP8 gate/up into fp8::GluQuantizeBf16 and BF16
+// GDN output into fp8::QuantizeBf16 on sm_121
+// (docs/experiments/m35-perf-audit/track2j-fp8-prefill.md).
+constexpr std::string_view kTrack2jFp8PrefillReport =
+    "docs/experiments/m35-perf-audit/track2j-fp8-prefill.md";
+constexpr std::string_view kTrack2jFp8PrefillDigest =
+    "fc8258c30145b06cd6849be72dc6ee9e3747961fb75a2caff875c4442d31e15f";
 // F9d-BF16-PREFILL: BF16 dense gate/up outputs into GeGluBf16/SwiGluBf16 on sm_121
 // (docs/experiments/m35-f9d/README.md).
 constexpr std::string_view kF9dBf16PrefillReport = "docs/experiments/m35-f9d/README.md";
@@ -258,6 +265,8 @@ constexpr std::array kSelectedScope{Scope{"ffn.moe", Roles(kExperts)}};
 constexpr std::array kNvfp4ExpertScope{Scope{"ffn.moe", Roles(kDownExperts)}};
 constexpr std::array kHcNormScope{Scope{"hc.mix", Roles(kHcNorm)}};
 constexpr std::array kGdnBf16Scope{Scope{"attention.gdn", Roles(kGdnI16)}};
+constexpr std::array<std::string_view, 1> kGdnOutputRole{"output"};
+constexpr std::array kGdnOutBf16Scope{Scope{"attention.gdn", Roles(kGdnOutputRole)}};
 constexpr std::array<std::string_view, 2> kGluGateUp{"gate", "up"};
 constexpr std::array kGluBf16Scope{Scope{"ffn.glu", Roles(kGluGateUp)}};
 constexpr std::array kMoeGluBf16Scope{Scope{"ffn.moe", Roles(kGluGateUp)}};
@@ -459,6 +468,18 @@ constexpr std::array kEvidence{
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "gdn.product_bf16_intermediates",
+                               .report = kTrack2jFp8PrefillReport,
+                               .digest = kTrack2jFp8PrefillDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kFp8Scaled,
+                               .scope = kGdnOutBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "gdn.product_bf16_intermediates",
                                .report = kF12MlxReport,
                                .digest = kF12MlxDigest,
                                .device_class = "sm_121",
@@ -490,6 +511,18 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kNvfp4,
+                               .scope = kGluBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.bf16_input_and_result",
+                               .report = kTrack2jFp8PrefillReport,
+                               .digest = kTrack2jFp8PrefillDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kFp8Scaled,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
                                .owners = 4},

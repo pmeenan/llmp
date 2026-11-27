@@ -711,4 +711,121 @@ TEST_F(Fp8GluTest, PreparedRowsAreEachProductsOwnQuantization) {
   }
 }
 
+TEST_F(Fp8GluTest, Bf16QuantizeAndGluQuantizeMatchF32OfBf16Values) {
+  if (Arch() != 121 || !fp8::Available()) GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
+  const auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    const std::uint32_t lsb = (bits >> 16U) & 1U;
+    bits += 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>(bits >> 16U);
+  };
+  const auto from_bf16 = [](std::uint16_t b) -> float {
+    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16U;
+    float v = 0.0F;
+    std::memcpy(&v, &bits, 4);
+    return v;
+  };
+  std::mt19937 rng(73);
+  constexpr std::uint32_t kRows = 64, kK = 256, kN = 128;
+  const auto raw_g = Values(kRows * kK, rng);
+  const auto raw_u = Values(kRows * kK, rng);
+  std::vector<std::uint16_t> g_bf16(raw_g.size()), u_bf16(raw_u.size());
+  std::vector<float> g_f32(raw_g.size()), u_f32(raw_u.size());
+  for (std::size_t i = 0; i < raw_g.size(); ++i) {
+    g_bf16[i] = to_bf16(raw_g[i]);
+    u_bf16[i] = to_bf16(raw_u[i]);
+    g_f32[i] = from_bf16(g_bf16[i]);
+    u_f32[i] = from_bf16(u_bf16[i]);
+  }
+  const void* dg_bf16 = Upload(g_bf16);
+  const void* du_bf16 = Upload(u_bf16);
+  const float* dg_f32 = Upload(g_f32);
+  const float* du_f32 = Upload(u_f32);
+
+  // 1. Plain QuantizeBf16 matches Quantize on BF16-rounded F32 inputs bit for bit.
+  const std::size_t code_bytes = static_cast<std::size_t>(kRows) * kK;
+  const std::size_t scale_elems = static_cast<std::size_t>(kRows) * (kK / fp8::kGroup);
+  auto* c_want = reinterpret_cast<std::uint8_t*>(Allocate(code_bytes));
+  auto* s_want = reinterpret_cast<float*>(Allocate(scale_elems * 4));
+  auto* c_got = reinterpret_cast<std::uint8_t*>(Allocate(code_bytes));
+  auto* s_got = reinterpret_cast<float*>(Allocate(scale_elems * 4));
+  ASSERT_EQ(fp8::Quantize(dg_f32, kRows, kK, kK, c_want, s_want, nullptr), 0);
+  ASSERT_EQ(fp8::QuantizeBf16(dg_bf16, kRows, kK, kK, c_got, s_got, nullptr), 0);
+  EXPECT_EQ(Get<std::uint8_t>(c_got, code_bytes), Get<std::uint8_t>(c_want, code_bytes));
+  EXPECT_EQ(Get<float>(s_got, scale_elems), Get<float>(s_want, scale_elems));
+
+  // 2. GluQuantizeBf16 matches GluQuantize for every supported GLU form.
+  for (const fp8::GluForm form :
+       {fp8::GluForm::kSwiGlu, fp8::GluForm::kGeGluErf, fp8::GluForm::kGeGluTanh,
+        fp8::GluForm::kSwiGluClamp, fp8::GluForm::kSwiGluOai, fp8::GluForm::kSigmoidMul}) {
+    SCOPED_TRACE(static_cast<int>(form));
+    ASSERT_EQ(fp8::GluQuantize(form, 7.0F, 1.702F, dg_f32, kK, du_f32, kK, kRows, kK, c_want,
+                               s_want, nullptr),
+              0);
+    ASSERT_EQ(fp8::GluQuantizeBf16(form, 7.0F, 1.702F, dg_bf16, kK, du_bf16, kK, kRows, kK, c_got,
+                                   s_got, nullptr),
+              0);
+    EXPECT_EQ(Get<std::uint8_t>(c_got, code_bytes), Get<std::uint8_t>(c_want, code_bytes));
+    EXPECT_EQ(Get<float>(s_got, scale_elems), Get<float>(s_want, scale_elems));
+  }
+
+  // 3. RunFp8Gemm with BF16 plain input and BF16 GLU input matches F32 bit for bit.
+  DeviceWeight w;
+  w.format = format::TensorFormat{.encoding = Encoding::kFp8Scaled,
+                                  .layout = Layout::kSplit,
+                                  .stacked = 1,
+                                  .shape = ir::ShapeOf({kK, kN})};
+  w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+  w.format.params.fp8_inputs = true;
+  for (const auto& e : format::PartsOf(w.format).value().parts()) {
+    std::vector<std::uint8_t> b(e.bytes);
+    if (e.role == format::PartRole::kBlockScales) {
+      for (std::size_t j = 0; j + 3 < b.size(); j += 4) {
+        const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+        std::memcpy(b.data() + j, &v, 4);
+      }
+    } else {
+      for (auto& v : b) {
+        v = static_cast<std::uint8_t>(rng());
+        if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);
+      }
+    }
+    w.parts.push_back({.role = e.role, .address = Upload(b), .bytes = e.bytes});
+  }
+  const std::size_t yn = static_cast<std::size_t>(kRows) * kN;
+  const float* residual = Upload(Values(yn, rng));
+  const std::uint64_t need = decode::Fp8GemmScratch(kK, kN, kRows, /*residual=*/true);
+  void* scratch = reinterpret_cast<void*>(Allocate(need));
+  for (const bool is_glu : {false, true}) {
+    auto* y_want = reinterpret_cast<float*>(Allocate(yn * 4));
+    auto* y_got = reinterpret_cast<float*>(Allocate(yn * 4));
+    decode::Product pf{.weight = {.format = w.format, .parts = w.parts},
+                       .outputs = kN,
+                       .x = dg_f32,
+                       .rows = kRows,
+                       .x_stride = kK,
+                       .y = y_want,
+                       .y_stride = kN,
+                       .scratch = scratch,
+                       .scratch_bytes = need,
+                       .up = is_glu ? du_f32 : nullptr,
+                       .up_stride = is_glu ? kK : 0,
+                       .glu = {.kind = ir::GluKind::kSwiGlu},
+                       .c = residual,
+                       .c_stride = kN};
+    decode::Product pb = pf;
+    pb.x = nullptr;
+    pb.x_bf16 = dg_bf16;
+    pb.up = nullptr;
+    pb.up_bf16 = is_glu ? du_bf16 : nullptr;
+    pb.y = y_got;
+    ASSERT_TRUE(decode::RunFp8Gemm(pf, nullptr).has_value());
+    ASSERT_TRUE(decode::RunFp8Gemm(pb, nullptr).has_value());
+    const auto want = Get<float>(y_want, yn);
+    const auto got = Get<float>(y_got, yn);
+    EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0);
+  }
+}
+
 }  // namespace

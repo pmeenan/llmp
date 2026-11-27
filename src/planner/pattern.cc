@@ -3061,7 +3061,8 @@ std::optional<Match> Bf16GluInputsMatch(const MatchContext& c, NodeId anchor) {
   if (!gate_id.valid() || !up_id.valid() || gate_id == up_id || c.taken(gate_id) || c.taken(up_id))
     return std::nullopt;
   const auto is_prod = [](const ir::Node& n, TensorId out) {
-    return (n.key == Prim(Op::kMatMul) || n.key == ir::Fused(FusedKind::kPreparedFp4Product)) &&
+    return (n.key == Prim(Op::kMatMul) || n.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+            n.key == ir::Fused(FusedKind::kPreparedFp8Product)) &&
            n.nout == 1 && n.out[0] == out;
   };
   const ir::Node& gn = c.node(gate_id);
@@ -4658,6 +4659,14 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .round = 3},
+    Pattern{.name = "gdn_chunk_bf16_out_fp8",
+            .result = ir::Fused(FusedKind::kGdnChunk),
+            .anchors = kFusedAnchors,
+            .match = &fusions::GdnChunkBf16OutFp8Match,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .numerical_change = NumericalChange::kBf16ProductInputAndResult,
+            .round = 3},
     // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
     // multi-owner decode conv/scan cohorts.
     Pattern{.name = "ssm_gate_norm",
@@ -5438,6 +5447,7 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
                                  recipient.key == ir::Primitive(Op::kMatMulId) ||
                                  recipient.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
                                  recipient.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+                                 recipient.key == ir::Fused(FusedKind::kMatMulAdd) ||
                                  SelectionView::NumericalOperands(recipient) == 2;
             proof.observed.active_stage = view.policy().active_stage;
             if (product) {

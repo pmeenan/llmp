@@ -411,6 +411,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"f16_trellis_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"gdn_chunk_bf16_out", kElidesNothing},
+    {"gdn_chunk_bf16_out_fp8", kElidesNothing},
     {"ssm_gate_norm_bf16_out", kElidesNothing},
     {"bf16_moe_down", kElidesNothing},
     {"bf16_moe_act_out", kElidesNothing},
@@ -6590,6 +6591,73 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul) 
   }
 }
 
+TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFp8FusesGatedOutputIntoFp8MatMulAndAdd) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.gdn_chunk", Any(ir::Fused(FusedKind::kGdnChunk))));
+  implementations.push_back(Fake("t.fp8_mm", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("t.mm_add", Any(ir::Fused(FusedKind::kMatMulAdd))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t d = 8, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
+  // Mutation 0: plain MatMul with fp8_inputs weight (matches).
+  // Mutation 1: fused.mul_mat_add with fp8_inputs weight (matches).
+  // Mutation 2: gated output observed externally (refused).
+  // Mutation 3: ungated chunk (refused).
+  // Mutation 4: weight without fp8_inputs (refused).
+  for (int mutation = 0; mutation != 5; ++mutation) {
+    SCOPED_TRACE(std::format("mutation {}", mutation));
+    const auto make_graph = [&]() {
+      ir::Builder b;
+      const TensorId r = b.Input(F32({ch, n}));
+      const TensorId w = b.Weight(F32({4, ch}), W(0));
+      const TensorId nw = b.Weight(F32({d}), W(1));
+      format::TensorFormat wf{.encoding = Encoding::kFp8Scaled,
+                              .layout = format::Layout::kSplit,
+                              .stacked = 1,
+                              .shape = ir::ShapeOf({d * hv, d})};
+      wf.params.block_rows = 128;
+      wf.params.block_cols = 128;
+      wf.params.fp8_inputs = (mutation != 4);
+      const TensorId wo = b.Weight(wf, W(2));
+      const TensorId gate = b.Input(F32({1, hv, n, 1}));
+      const TensorId beta = b.Input(F32({1, hv, n, 1}));
+      const TensorId zin = b.Input(F32({d, hv, n, 1}));
+      const TensorId res = b.Input(F32({d, n}));
+      const TensorId history = b.State(F32({3 * ch, 1}), ir::StateRef{.tensor = 0});
+      const TensorId state = b.State(F32({d * d * hv, 1}), ir::StateRef{.tensor = 1});
+      const ir::GdnChunkParams cp{
+          .conv = {.eps = 1e-6F, .scale = 0.5F, .qk_channels = 2 * hk * d, .head = d},
+          .gate = static_cast<std::uint8_t>(mutation == 3 ? 0 : 2),
+          .norm_eps = mutation == 3 ? 0.0F : 1e-5F};
+      const ir::Outputs ran =
+          mutation == 3 ? b.Fused(FusedKind::kGdnChunk,
+                                  std::array{r, history, w, gate, beta,
+                                             b.Reshape(state, ir::ShapeOf({d, d, hv, 1}))},
+                                  cp)
+                        : b.Fused(FusedKind::kGdnChunk,
+                                  std::array{r, history, w, gate, beta,
+                                             b.Reshape(state, ir::ShapeOf({d, d, hv, 1})), zin, nw},
+                                  cp);
+      if (mutation == 2) b.Output(ran[0]);
+      const TensorId flat = b.Reshape(ran[0], ir::ShapeOf({d * hv, n}));
+      const TensorId proj = mutation == 1
+                                ? b.Fused(FusedKind::kMatMulAdd, std::array{wo, flat, res})[0]
+                                : b.MatMul(wo, flat);
+      b.Output(proj);
+      b.Output(ran[1]);
+      return Finish(b);
+    };
+    const bool matches = (mutation == 0 || mutation == 1);
+    // Without numerical authority, gdn_chunk_bf16_out_fp8 stays blocked (D-126).
+    EXPECT_EQ(std::ranges::count(Patterns(PlanOf(make_graph(), registry, Policy{})),
+                                 "gdn_chunk_bf16_out_fp8"),
+              0);
+    Policy bf16_policy;
+    bf16_policy.numerical_candidates = {NumericalChange::kBf16ProductInputAndResult};
+    const auto plan = PlanOf(make_graph(), registry, bf16_policy);
+    EXPECT_EQ(std::ranges::count(Patterns(plan), "gdn_chunk_bf16_out_fp8"), matches ? 1 : 0);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, SsmGateNormBf16OutFusesOutputIntoBf16MatMul) {
   auto implementations = Everything();
   std::erase_if(implementations, [](const ex::Implementation& impl) {
@@ -6632,8 +6700,9 @@ TEST(PlannerPatternCoverageTest, SsmGateNormBf16OutFusesOutputIntoBf16MatMul) {
         saw_bf16_gn = rewritten->graph.tensor(node.out[0]).format.encoding == Encoding::kBF16;
       }
       if (node.key == ir::Primitive(Op::kMatMul)) {
-        saw_bf16_mm = rewritten->graph.tensor(node.src[1]).format.encoding == Encoding::kBF16 &&
-                      node.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kBf16F32;
+        saw_bf16_mm =
+            rewritten->graph.tensor(node.src[1]).format.encoding == Encoding::kBF16 &&
+            node.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kBf16F32;
       }
     }
     EXPECT_TRUE(saw_bf16_gn);
@@ -8827,6 +8896,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"gdn_chunk_bf16_out",
        "PlannerPatternCoverageTest.GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul",
        "PlannerPatternCoverageTest.GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul"},
+      {"gdn_chunk_bf16_out_fp8",
+       "PlannerPatternCoverageTest.GdnChunkBf16OutFp8FusesGatedOutputIntoFp8MatMulAndAdd",
+       "PlannerPatternCoverageTest.GdnChunkBf16OutFp8FusesGatedOutputIntoFp8MatMulAndAdd"},
       {"ssm_gate_norm_bf16_out",
        "PlannerPatternCoverageTest.SsmGateNormBf16OutFusesOutputIntoBf16MatMul",
        "PlannerPatternCoverageTest.SsmGateNormBf16OutFusesOutputIntoBf16MatMul"},

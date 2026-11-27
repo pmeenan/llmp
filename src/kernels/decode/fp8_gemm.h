@@ -71,6 +71,10 @@ int Run(const Gemm& gemm, void* stream);
 // error code (0: queued).
 int Quantize(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
              void* codes, float* scales, void* stream);
+// Same as Quantize over BF16 rows (16-byte aligned, x_stride in BF16 elements,
+// multiple of 8).
+int QuantizeBf16(const void* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
+                 void* codes, float* scales, void* stream);
 
 // NV4P: a per-tensor-scaled weight's block grid (ModelOpt FP8: one scale a
 // projection of `per` rows, the whole of K) as the GEMM reads one:
@@ -98,6 +102,11 @@ enum class GluForm : std::uint8_t {
 int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
                 std::uint64_t gate_stride, const float* up, std::uint64_t up_stride,
                 std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream);
+// Same as GluQuantize over BF16 gate and up (16-byte aligned, strides in BF16
+// elements, multiples of 8).
+int GluQuantizeBf16(GluForm form, float limit, float alpha, const void* gate,
+                    std::uint64_t gate_stride, const void* up, std::uint64_t up_stride,
+                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream);
 
 // Fused rms_norm(x, eps) * weight into Quantize's E4M3 codes and scales (and,
 // when normed is non-null, the normed rows [k, rows] contiguous in BF16 when

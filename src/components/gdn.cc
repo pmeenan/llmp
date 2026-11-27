@@ -675,6 +675,8 @@ const ComponentDef& AttentionGdn() {
   // The stored matrices are MXFP8 (sigmoid) or FP8 scaled (SiLU); BF16 names
   // their rounded results.
   static constexpr std::array kBf16ResultRoles{std::string_view{"qkv"}, std::string_view{"gate"}};
+  static constexpr std::array kBf16SiluResultRoles{
+      std::string_view{"qkv"}, std::string_view{"gate"}, std::string_view{"output"}};
   static constexpr std::array kBf16ResultWeights{format::Encoding::kMxfp8};
   static constexpr std::array kBf16Fp8ResultWeights{
       format::Encoding::kFp8Scaled, format::Encoding::kAffine, format::Encoding::kNvfp4};
@@ -705,7 +707,7 @@ const ComponentDef& AttentionGdn() {
       NumericalSite{.semantic = "gdn.product_bf16_intermediates",
                     .change = ir::NumericalChange::kBf16ProductInputAndResult,
                     .anchors = numerics::kProductAnchors,
-                    .roles = kBf16ResultRoles,
+                    .roles = kBf16SiluResultRoles,
                     .encodings = kBf16Fp8ResultWeights,
                     .when = kSiluGate},
       NumericalSite{.semantic = "product.block32_i16",

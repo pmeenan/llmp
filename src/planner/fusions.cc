@@ -277,8 +277,8 @@ class Building {
   }
   template <class Emit>
   std::optional<Match> Finish(std::span<const std::pair<NodeId, int>> places, Emit&& emit,
-                              std::span<const TensorId> sources = {},
-                              bool allow_bf16_seal = false, bool in_place = false) {
+                              std::span<const TensorId> sources = {}, bool allow_bf16_seal = false,
+                              bool in_place = false) {
     // These compound substitutions have no transfer proof for an already
     // constrained product recipe. Keep its explicit preparation/product chain;
     // neither another fusion nor a different decomposition may erase the seal.
@@ -2209,6 +2209,117 @@ std::optional<Match> GdnChunkBf16OutMatch(const MatchContext& c, NodeId anchor) 
   return b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
 }
 
+// gdn_chunk_bf16_out_fp8 (round 3): a gated kGdnChunk whose F32 output feeds
+// only a declared-FP8 MatMul or fused.mul_mat_add (through optional Reshapes)
+// writes BF16 directly from the chunked kernel's gated-norm epilogue into
+// fp8::QuantizeBf16, halving the GDN-to-out_proj DRAM traffic (D-126).
+std::optional<Match> GdnChunkBf16OutFp8Match(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kGdnChunk) || c.taken(anchor))
+    return std::nullopt;
+  const ir::Node& ch = c.node(anchor);
+  if (ch.nsrc != 8 || ch.nout != 2 || c.external(ch.out[0])) return std::nullopt;
+  const auto params = ch.Params<ir::GdnChunkParams>();
+  if (params.gate == 0) return std::nullopt;
+  const ir::TensorDesc& out0 = c.tensor(ch.out[0]);
+  if (out0.format.encoding != Encoding::kF32 || !ir::IsContiguous(out0)) return std::nullopt;
+
+  std::vector<NodeId> reshapes;
+  TensorId cur = ch.out[0];
+  NodeId mm_id{};
+  for (int depth = 0; depth < 4; ++depth) {
+    const auto reader = Only(c, cur);
+    if (!reader || c.taken(*reader)) return std::nullopt;
+    const ir::Node& rn = c.node(*reader);
+    if (rn.key == Prim(Op::kReshape) && rn.nsrc == 1 && rn.src[0] == cur &&
+        !c.external(rn.out[0])) {
+      reshapes.push_back(*reader);
+      cur = rn.out[0];
+      continue;
+    }
+    if (((rn.key == Prim(Op::kMatMul) && rn.nsrc == 2) ||
+         (rn.key == ir::Fused(FusedKind::kMatMulAdd) && rn.nsrc == 3 && rn.src[2] != cur)) &&
+        rn.src[1] == cur && Weight(c, rn.src[0])) {
+      mm_id = *reader;
+      break;
+    }
+    return std::nullopt;
+  }
+  if (!mm_id.valid()) return std::nullopt;
+  const ir::Node& mm = c.node(mm_id);
+  const auto& wd = c.tensor(mm.src[0]);
+  if (wd.format.encoding != Encoding::kFp8Scaled || !wd.format.params.fp8_inputs)
+    return std::nullopt;
+
+  ir::TensorDesc out0_bf16 = out0;
+  out0_bf16.format.encoding = Encoding::kBF16;
+  out0_bf16.nb = ir::NaturalStrides(out0_bf16.format);
+  {
+    const std::array<const ir::TensorDesc*, 2> od = {&out0_bf16, &c.tensor(ch.out[1])};
+    if (!Has(c, ch.key, Descs(c, ch.sources()), od, ch.params)) return std::nullopt;
+  }
+
+  ir::TensorDesc mm_in_bf16 = c.tensor(cur);
+  if (mm_in_bf16.ne(0) % 8 != 0) return std::nullopt;
+  mm_in_bf16.format.encoding = Encoding::kBF16;
+  mm_in_bf16.nb = ir::NaturalStrides(mm_in_bf16.format);
+  mm_in_bf16.view_of = {};
+  mm_in_bf16.view_offset = 0;
+  {
+    std::array<const ir::TensorDesc*, 3> s{};
+    for (std::size_t i = 0; i < mm.nsrc; ++i) s[i] = i == 1 ? &mm_in_bf16 : &c.tensor(mm.src[i]);
+    const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(mm.out[0])};
+    if (!Has(c, mm.key, std::span(s).first(mm.nsrc), o, mm.params)) return std::nullopt;
+  }
+
+  Building b(c);
+  if (!b.Add(anchor)) return std::nullopt;
+  for (const NodeId r : reshapes) {
+    if (!b.Add(r)) return std::nullopt;
+  }
+  if (!b.Add(mm_id)) return std::nullopt;
+  const std::array<TensorId, 2> outs = {ch.out[1], mm.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  std::vector<std::pair<NodeId, int>> places;
+  places.emplace_back(anchor, 0);
+  for (std::size_t i = 0; i < reshapes.size(); ++i) {
+    places.emplace_back(reshapes[i], static_cast<int>(i + 1));
+  }
+  places.emplace_back(mm_id, static_cast<int>(reshapes.size() + 1));
+
+  auto emit = [anchor, out0_bf16, reshapes = std::move(reshapes), mm_id](RewriteContext& r,
+                                                                         int id) {
+    const ir::Graph& gr = r.original();
+    ir::Builder& bl = r.builder();
+    if (id == 0) {
+      const ir::Node& q = gr.node(anchor);
+      ContextOf(r, q);
+      std::array<TensorId, 8> src{};
+      for (std::size_t i = 0; i < 8; ++i) src[i] = r.Map(q.src[i]);
+      const std::array<ir::TensorDesc, 2> req = {out0_bf16, gr.tensor(q.out[1])};
+      const ir::Outputs out = bl.Emit(q.key, q.params, src, req);
+      r.Set(q.out[0], out[0]);
+      r.Set(q.out[1], out[1]);
+      return;
+    }
+    if (static_cast<std::size_t>(id) <= reshapes.size()) {
+      const ir::Node& q = gr.node(reshapes.at(static_cast<std::size_t>(id - 1)));
+      ContextOf(r, q);
+      r.Set(q.out[0], bl.Reshape(r.Map(q.src[0]), gr.tensor(q.out[0]).shape()));
+      return;
+    }
+    const ir::Node& q = gr.node(mm_id);
+    ContextOf(r, q);
+    std::array<TensorId, 3> src{};
+    for (std::size_t i = 0; i < q.nsrc; ++i) src[i] = r.Map(q.src[i]);
+    const std::array<ir::TensorDesc, 1> req = {gr.tensor(q.out[0])};
+    r.Set(q.out[0], bl.Emit(q.key, q.params, std::span(src).first(q.nsrc), req)[0]);
+  };
+  auto match = b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
+  if (match) match->numerical_sites = {mm_id};
+  return match;
+}
+
 // gdn_norm_gate: the gated output norm (each head's RMS norm times the
 // weight and sigmoid(z) or SiLU(z)) as llmp.gdn.norm_gate.
 std::optional<Match> GdnNormGateMatch(const MatchContext& c, NodeId anchor) {
@@ -3404,14 +3515,12 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   Building b(c);
   // A scale tied to both gate and up may share one gathered chain (Add
   // takes a node once).
-  const bool added =
-      ungated_relu2
-          ? b.Add({ri, mi1, gu->rs, gu->rp, gu->gr, mu, relu_node, act_node, mi2, gd->rs, gd->rp,
-                   gd->gr, anchor})
-          : b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp, gu->gr, mu, gl, mi2,
-                   gd->rs, gd->rp, gd->gr, anchor});
-  if (!added || (scale_input && !b.Add({rp, rw, in, fill})) ||
-      (sum && !b.Add(sum->add)) ||
+  const bool added = ungated_relu2
+                         ? b.Add({ri, mi1, gu->rs, gu->rp, gu->gr, mu, relu_node, act_node, mi2,
+                                  gd->rs, gd->rp, gd->gr, anchor})
+                         : b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp,
+                                  gu->gr, mu, gl, mi2, gd->rs, gd->rp, gd->gr, anchor});
+  if (!added || (scale_input && !b.Add({rp, rw, in, fill})) || (sum && !b.Add(sum->add)) ||
       (sum && sum->ms.valid() && !b.Add({sum->sg, sum->ms}))) {
     return std::nullopt;
   }
@@ -3423,21 +3532,20 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   const TensorId x = c.node(ri).src[0];
   const ir::MoeExpertsParams params{
       .glu = ungated_relu2 ? ir::GluParams{} : c.node(gl).Params<ir::GluParams>(),
-      .hidden = static_cast<std::uint32_t>(
-          ungated_relu2 ? c.tensor(c.node(mi1).out[0]).ne(0) : c.tensor(c.node(v1).out[0]).ne(0)),
+      .hidden = static_cast<std::uint32_t>(ungated_relu2 ? c.tensor(c.node(mi1).out[0]).ne(0)
+                                                         : c.tensor(c.node(v1).out[0]).ne(0)),
       .scale_input = scale_input,
       .ungated_relu2 = ungated_relu2};
-  const std::array<TensorId, 10> s = {
-      c.node(mi1).src[0],
-      c.node(mi2).src[0],
-      x,
-      ids,
-      weights,
-      sum ? sum->shared : TensorId{},
-      sum ? sum->logit : TensorId{},
-      ungated_relu2 ? TensorId{} : gg->scale,
-      gu->scale,
-      gd->scale};
+  const std::array<TensorId, 10> s = {c.node(mi1).src[0],
+                                      c.node(mi2).src[0],
+                                      x,
+                                      ids,
+                                      weights,
+                                      sum ? sum->shared : TensorId{},
+                                      sum ? sum->logit : TensorId{},
+                                      ungated_relu2 ? TensorId{} : gg->scale,
+                                      gu->scale,
+                                      gd->scale};
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   if (!Has(c, ir::Fused(FusedKind::kMoeExperts), Descs(c, s), o, ir::ToBytes(params))) {
     return std::nullopt;
@@ -4136,8 +4244,8 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
             .hidden = static_cast<std::uint32_t>(c.tensor(c.node(rpg).out[0]).ne(0))};
         const std::array<const ir::TensorDesc*, 1> ro = {&c.tensor(rgl.out[0])};
         if (rgb.valid() || rub.valid()) {
-          const std::array<TensorId, 6> rsrc = {c.node(rpg).src[0], c.node(rpu).src[0], x,
-                                                c.node(rpg).src[2], rgb, rub};
+          const std::array<TensorId, 6> rsrc = {
+              c.node(rpg).src[0], c.node(rpu).src[0], x, c.node(rpg).src[2], rgb, rub};
           auto rd = Descs(c, rsrc);
           rd[2] = &prepared;
           if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), rd, ro, ir::ToBytes(rp))) {
@@ -4187,9 +4295,12 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
     auto emit = [=](RewriteContext& r, int) {
       const ir::Graph& g = r.original();
       ContextOf(r, g.node(anchor));
-      const std::array<TensorId, 6> src = {
-          r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3]),
-          s[4].valid() ? r.Map(s[4]) : TensorId{}, s[5].valid() ? r.Map(s[5]) : TensorId{}};
+      const std::array<TensorId, 6> src = {r.Map(s[0]),
+                                           r.Map(s[1]),
+                                           r.Map(s[2]),
+                                           r.Map(s[3]),
+                                           s[4].valid() ? r.Map(s[4]) : TensorId{},
+                                           s[5].valid() ? r.Map(s[5]) : TensorId{}};
       r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
     };
     auto match = b.Finish({{anchor, 0}}, std::move(emit));
@@ -4416,9 +4527,12 @@ std::optional<Match> MulMatIdGluMatch(const MatchContext& c, NodeId anchor) {
     auto emit = [=](RewriteContext& r, int) {
       const ir::Graph& g = r.original();
       ContextOf(r, g.node(anchor));
-      const std::array<TensorId, 6> src = {
-          r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3]),
-          s[4].valid() ? r.Map(s[4]) : TensorId{}, s[5].valid() ? r.Map(s[5]) : TensorId{}};
+      const std::array<TensorId, 6> src = {r.Map(s[0]),
+                                           r.Map(s[1]),
+                                           r.Map(s[2]),
+                                           r.Map(s[3]),
+                                           s[4].valid() ? r.Map(s[4]) : TensorId{},
+                                           s[5].valid() ? r.Map(s[5]) : TensorId{}};
       r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
     };
     return b.Finish({{anchor, 0}}, std::move(emit));
@@ -5416,8 +5530,7 @@ std::optional<Match> Relu2Match(const MatchContext& c, NodeId anchor) {
   const ir::Node& mul = c.node(anchor);
   if (mul.src[0] != mul.src[1]) return std::nullopt;
   const NodeId relu = Made(c, mul.src[0]);
-  if (!Is(c, relu, Op::kUnary) ||
-      c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
+  if (!Is(c, relu, Op::kUnary) || c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
     return std::nullopt;
   }
   Building b(c);
@@ -5467,15 +5580,15 @@ std::optional<Match> SsmGateNormMatch(const MatchContext& c, NodeId anchor) {
   TensorId gated = norm.src[0];
   TensorId normed = norm.out[0];
 
-  if (in_d.ne(2) > 1 || (in_d.ne(2) == 1 && Is(c, Made(c, norm.src[0]), Op::kReshape) &&
-                         c.tensor(c.node(Made(c, norm.src[0])).src[0]).ne(0) ==
-                             in_d.ne(0) * in_d.ne(1) &&
-                         in_d.ne(1) > 1)) {
+  if (in_d.ne(2) > 1 ||
+      (in_d.ne(2) == 1 && Is(c, Made(c, norm.src[0]), Op::kReshape) &&
+       c.tensor(c.node(Made(c, norm.src[0])).src[0]).ne(0) == in_d.ne(0) * in_d.ne(1) &&
+       in_d.ne(1) > 1)) {
     // Grouped: Reshape([group_size, groups, rows]) -> RmsNorm -> Reshape([d_inner, rows]).
     const NodeId in_r = Made(c, norm.src[0]);
     const NodeId out_r = only(norm.out[0]);
-    if (!Is(c, in_r, Op::kReshape) || !Is(c, out_r, Op::kReshape) ||
-        only(norm.src[0]) != anchor || !b.Add({in_r, out_r})) {
+    if (!Is(c, in_r, Op::kReshape) || !Is(c, out_r, Op::kReshape) || only(norm.src[0]) != anchor ||
+        !b.Add({in_r, out_r})) {
       return std::nullopt;
     }
     groups = in_d.ne(1);
@@ -5522,8 +5635,8 @@ std::optional<Match> SsmGateNormMatch(const MatchContext& c, NodeId anchor) {
   const ir::TensorDesc& zd = c.tensor(z);
   if (yd.format.encoding != Encoding::kF32 || zd.format.encoding != Encoding::kF32 ||
       yd.shape().ne != ir::ShapeOf({dim, rows}).ne ||
-      zd.shape().ne != ir::ShapeOf({dim, rows}).ne ||
-      !ir::IsContiguous(yd) || zd.nb[0] != 4 || zd.nb[1] < dim * 4 || zd.nb[1] % 4 != 0) {
+      zd.shape().ne != ir::ShapeOf({dim, rows}).ne || !ir::IsContiguous(yd) || zd.nb[0] != 4 ||
+      zd.nb[1] < dim * 4 || zd.nb[1] % 4 != 0) {
     return std::nullopt;
   }
   if (!Unwritten(c, Made(c, y), mul_w, y) || !Unwritten(c, Made(c, z), mul_w, z) ||
@@ -5543,9 +5656,8 @@ std::optional<Match> SsmGateNormMatch(const MatchContext& c, NodeId anchor) {
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& gr = r.original();
     ContextOf(r, gr.node(mul_w));
-    const TensorId out =
-        r.builder().Fused(FusedKind::kSsmGateNorm, std::array{r.Map(y), r.Map(z), r.Map(norm_w)},
-                          params)[0];
+    const TensorId out = r.builder().Fused(
+        FusedKind::kSsmGateNorm, std::array{r.Map(y), r.Map(z), r.Map(norm_w)}, params)[0];
     r.Set(gr.node(mul_w).out[0], out);
   };
   return b.Finish({{mul_w, 0}}, std::move(emit));
@@ -5724,8 +5836,8 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
       m.heads % m.groups != 0 || xd.ne(3) != 1 || bd.ne(2) != m.rows || bd.ne(3) != 1 ||
       cd.shape().ne != bd.shape().ne || xd.view_offset != 0 || bd.view_offset != d_inner * el ||
       cd.view_offset != (d_inner + (m.groups * m.state_size)) * el ||
-      xd.nb != std::array<std::uint64_t, 4>{el, m.head_dim * el, conv_ch * el,
-                                            conv_ch * m.rows * el} ||
+      xd.nb !=
+          std::array<std::uint64_t, 4>{el, m.head_dim * el, conv_ch * el, conv_ch * m.rows * el} ||
       bd.nb != std::array<std::uint64_t, 4>{el, m.state_size * el, conv_ch * el,
                                             conv_ch * m.rows * el} ||
       cd.nb != bd.nb) {
@@ -5773,7 +5885,8 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
   if (c.producer(m.hist_state).key != Prim(Op::kState)) return std::nullopt;
   m.xbc_tr = Made(c, c.node(m.cols_cont).src[0]);
   if (!Is(c, m.xbc_tr, Op::kPermute) ||
-      c.node(m.xbc_tr).Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{1, 0, 2, 3} ||
+      c.node(m.xbc_tr).Params<ir::PermuteParams>().axes !=
+          std::array<std::uint8_t, 4>{1, 0, 2, 3} ||
       only(c.node(m.xbc_tr).out[0]) != m.cols_cont) {
     return std::nullopt;
   }
@@ -5796,7 +5909,8 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
     return std::nullopt;
   }
   m.hist_tail_cont = only(c.node(m.hist_tail).out[0]);
-  m.hist_kept = Is(c, m.hist_tail_cont, Op::kCont) ? only(c.node(m.hist_tail_cont).out[0]) : NodeId{};
+  m.hist_kept =
+      Is(c, m.hist_tail_cont, Op::kCont) ? only(c.node(m.hist_tail_cont).out[0]) : NodeId{};
   m.hist_store = Is(c, m.hist_kept, Op::kReshape) ? only(c.node(m.hist_kept).out[0]) : NodeId{};
   if (!Is(c, m.hist_store, Op::kCacheStore) || c.node(m.hist_store).src[0] != m.hist_state ||
       c.node(m.hist_store).src[1] != c.node(m.hist_kept).out[0]) {
@@ -5833,10 +5947,10 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
   m.gate_seg = sn.src[3];
   m.dt_seg = sn.src[4];
 
-  if (!b.Add({m.xbc_tr, m.cols_cont, m.hist_r, m.concat, m.hist_tail, m.hist_tail_cont,
-              m.hist_kept, m.hist_store, m.ssm_conv, m.silu, m.x_view, m.b_view, m.c_view,
-              m.x_cont, m.b_cont, m.c_cont, m.state_r, m.scan, m.rec_r, m.rec_store, m.d_r,
-              m.mul_d, m.add_skip})) {
+  if (!b.Add({m.xbc_tr,    m.cols_cont,  m.hist_r,   m.concat, m.hist_tail, m.hist_tail_cont,
+              m.hist_kept, m.hist_store, m.ssm_conv, m.silu,   m.x_view,    m.b_view,
+              m.c_view,    m.x_cont,     m.b_cont,   m.c_cont, m.state_r,   m.scan,
+              m.rec_r,     m.rec_store,  m.d_r,      m.mul_d,  m.add_skip})) {
     return std::nullopt;
   }
   if (m.conv_add.valid() && !b.Add({m.conv_bias_r, m.conv_add})) {
@@ -5878,12 +5992,14 @@ std::optional<Match> SsmChunkMatch(const MatchContext& c, NodeId anchor) {
     const ir::TensorDesc state_d =
         DenseDesc(Encoding::kF32, {m.state_size, m.head_dim, m.heads, 1});
     std::array<const ir::TensorDesc*, 8> s = {
-        &c.tensor(m.xbc_seg), &c.tensor(m.hist_state), &c.tensor(m.conv_w),
-        &c.tensor(m.gate_seg), &c.tensor(m.dt_seg), &state_d, &c.tensor(m.d_w),
-        m.conv_bias.valid() ? &c.tensor(m.conv_bias) : nullptr};
+        &c.tensor(m.xbc_seg), &c.tensor(m.hist_state),
+        &c.tensor(m.conv_w),  &c.tensor(m.gate_seg),
+        &c.tensor(m.dt_seg),  &state_d,
+        &c.tensor(m.d_w),     m.conv_bias.valid() ? &c.tensor(m.conv_bias) : nullptr};
     const std::array<const ir::TensorDesc*, 2> o = {&c.tensor(c.node(m.add_skip).out[0]), &state_d};
     const std::size_t nsrc = m.conv_bias.valid() ? 8 : 7;
-    if (!Has(c, ir::Fused(FusedKind::kSsmChunk), std::span(s).first(nsrc), o, ir::ToBytes(params))) {
+    if (!Has(c, ir::Fused(FusedKind::kSsmChunk), std::span(s).first(nsrc), o,
+             ir::ToBytes(params))) {
       return std::nullopt;
     }
   }
@@ -5898,14 +6014,11 @@ std::optional<Match> SsmChunkMatch(const MatchContext& c, NodeId anchor) {
     const TensorId idx_m = r.Map(m.idx);
     const TensorId state_4d =
         bb.Reshape(rec_m, ir::ShapeOf({m.state_size, m.head_dim, m.heads, 1}));
-    std::array<TensorId, 8> src = {xbc_m,
-                                   hist_m,
-                                   r.Map(m.conv_w),
-                                   r.Map(m.gate_seg),
-                                   r.Map(m.dt_seg),
-                                   state_4d,
-                                   r.Map(m.d_w),
-                                   m.conv_bias.valid() ? r.Map(m.conv_bias) : TensorId{}};
+    std::array<TensorId, 8> src = {
+        xbc_m,           hist_m,
+        r.Map(m.conv_w), r.Map(m.gate_seg),
+        r.Map(m.dt_seg), state_4d,
+        r.Map(m.d_w),    m.conv_bias.valid() ? r.Map(m.conv_bias) : TensorId{}};
     const std::size_t nsrc = m.conv_bias.valid() ? 8 : 7;
     const ir::Outputs out = bb.Fused(FusedKind::kSsmChunk, std::span(src).first(nsrc), params);
     r.Set(gr.node(m.add_skip).out[0], out[0]);
@@ -5916,10 +6029,9 @@ std::optional<Match> SsmChunkMatch(const MatchContext& c, NodeId anchor) {
     const std::uint64_t hist = m.conv - 1;
     const ir::TensorDesc xbd = gr.tensor(m.xbc_seg);
     const std::uint64_t conv_ch = xbd.ne(0);
-    const TensorId tail_xbc =
-        bb.View(xbc_m, ir::ShapeOf({conv_ch, hist, 1}),
-                {xbd.nb[0], xbd.nb[1], xbd.nb[1] * hist, xbd.nb[1] * hist},
-                (m.rows - hist) * xbd.nb[1]);
+    const TensorId tail_xbc = bb.View(xbc_m, ir::ShapeOf({conv_ch, hist, 1}),
+                                      {xbd.nb[0], xbd.nb[1], xbd.nb[1] * hist, xbd.nb[1] * hist},
+                                      (m.rows - hist) * xbd.nb[1]);
     const TensorId kept =
         bb.Reshape(bb.Cont(bb.Transpose(tail_xbc)), ir::ShapeOf({hist * conv_ch, 1}));
     r.Set(gr.node(m.hist_store).out[0], bb.CacheStore(hist_m, kept, idx_m));
@@ -5937,8 +6049,7 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
 
   // Determine whether this is a lone owner or a multi-owner cohort sharing xbc/gate/dt.
   const NodeId xbc_view0 = Made(c, seg0->xbc_seg);
-  const bool multi = Is(c, xbc_view0, Op::kView) &&
-                     c.tensor(c.node(xbc_view0).src[0]).ne(1) > 1 &&
+  const bool multi = Is(c, xbc_view0, Op::kView) && c.tensor(c.node(xbc_view0).src[0]).ne(1) > 1 &&
                      c.tensor(c.node(xbc_view0).src[0]).ne(0) == c.tensor(seg0->xbc_seg).ne(0) &&
                      c.tensor(seg0->xbc_seg).view_offset == 0;
   const TensorId xbc_root = multi ? c.node(xbc_view0).src[0] : seg0->xbc_seg;
@@ -5981,7 +6092,8 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
     }
     for (std::uint64_t o = 1; o < owners; ++o) {
       if (!xbc_views[o].valid() || !b.Add(xbc_views[o])) return std::nullopt;
-      // Walk forward from xbc_views[o] -> Transpose -> Cont -> Concat -> SsmConv -> ... -> kSsmScan.
+      // Walk forward from xbc_views[o] -> Transpose -> Cont -> Concat -> SsmConv -> ... ->
+      // kSsmScan.
       const auto tr = Only(c, c.node(xbc_views[o]).out[0]);
       const auto cc = tr && Is(c, *tr, Op::kPermute) ? Only(c, c.node(*tr).out[0]) : std::nullopt;
       const auto cat = cc && Is(c, *cc, Op::kCont) ? Only(c, c.node(*cc).out[0]) : std::nullopt;
@@ -6049,9 +6161,9 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
     TensorId acc = c.node(segs[0].add_skip).out[0];
     for (std::uint64_t o = 1; o < owners; ++o) {
       const auto cat = Only(c, acc);
-      if (!cat || !Is(c, *cat, Op::kConcat) ||
-          c.node(*cat).Params<ir::ConcatParams>().dim != 2 || c.node(*cat).src[0] != acc ||
-          c.node(*cat).src[1] != c.node(segs[o].add_skip).out[0] || !b.Add(*cat)) {
+      if (!cat || !Is(c, *cat, Op::kConcat) || c.node(*cat).Params<ir::ConcatParams>().dim != 2 ||
+          c.node(*cat).src[0] != acc || c.node(*cat).src[1] != c.node(segs[o].add_skip).out[0] ||
+          !b.Add(*cat)) {
         return std::nullopt;
       }
       acc = c.node(*cat).out[0];
