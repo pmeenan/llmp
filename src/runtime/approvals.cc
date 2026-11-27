@@ -2470,12 +2470,13 @@ constexpr std::array kApprovals{
     // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
-    // chunks (docs/experiments/m35-regate2); speed against ExLlamaV3 v1.6.6 inside D-085 on every
-    // cell (F10a: 8K prefill 1.10x / 1.32x, C1/C2/C4 decode 0.92-1.11x; 3.0 C4 0.9093); D-142
-    // interleaved ABBA vs ExLlamaV3 v1.6.6 (spark-b, track2-exl3-c4-abba2, n=4, greedy_ok=true):
-    // 4.0 bpw NOT_QUALIFIED (7/9 faster, 1k_c1_decode now faster 1.0030x, 8k_c1_decode 0.9902x &
-    // 1k_c4_decode 0.9640x slower); 3.0 bpw NOT_QUALIFIED (8/9 faster, 1k_c4_decode 0.9473x slower,
-    // blocked by +3.50 ms/step F32 vs FP16 GDN state DRAM traffic); envelope C4 at 8,192 context.
+    // chunks (docs/experiments/m35-regate2); Track2A GDN q16_0 D-142 interleaved ABBA vs ExLlamaV3
+    // v1.6.6 (spark-b, t2a-qwen38-exl3-abba @ 70084ce6, n=4, greedy_ok=true, --equiv-bound 0.01,
+    // docs/experiments/m35-perf-audit/track2a-qwen38-exl3-q16-qualify.md): 4.0 bpw QUALIFIED
+    // (7/9 faster 1.0160-1.1908x, 8k_c1_decode 0.9989x [0.9938, 1.0040] parity, 1k_c4_decode
+    // 0.9971x [0.9877, 1.0065] parity, 0 slower); 3.0 bpw NOT_QUALIFIED (8/9 faster
+    // 1.1158-1.1911x, 1k_c4_decode improved 0.9473x -> 0.9886x [0.9858, 0.9915] slower); envelope
+    // C4 at 8,192 context.
     Approval{.name = "qwen3.8-27b-exl3-4.0bpw",
              .label = "Qwen3.8 27B EXL3 4.0",
              .architecture = "qwen3_5",
@@ -2487,7 +2488,7 @@ constexpr std::array kApprovals{
              .spec = "24c44bd6ac7ec19b998096d2e3048cb95a25bb86047fa4432a22b4d930da13be",
              .max_context = kQwen38DenseTrellisContext,
              .max_slots = kQwen38DenseTrellisOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "qwen3.8-27b-exl3-3.0bpw",
              .label = "Qwen3.8 27B EXL3 3.0",
              .architecture = "qwen3_5",
