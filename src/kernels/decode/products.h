@@ -177,8 +177,8 @@ std::uint64_t AffineMultiVectorScratch(const format::TensorFormat& format, std::
 
 // Decode-shaped: 1 to 16 rows, each weight byte read once.
 Status RunVector(const Product& product, Stream stream);
-// Decode-shaped: 2 to 3 sibling 4-bit affine projections sharing one input x (e.g. Q/K/V).
-inline constexpr std::uint32_t kMaxMultiVectorProjs = 3;
+// Decode-shaped: 2 to 4 sibling 4-bit affine projections sharing one input x (e.g. Q/K/V/gate).
+inline constexpr std::uint32_t kMaxMultiVectorProjs = 4;
 struct MultiProduct {
   std::array<Weight, kMaxMultiVectorProjs> weights;
   std::array<std::uint64_t, kMaxMultiVectorProjs> first{};

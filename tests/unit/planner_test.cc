@@ -9849,6 +9849,44 @@ TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecod
     }
     EXPECT_EQ(matmuls, 3);
   }
+  {
+    // 4-way group=64 BF16 bias-mode (MLX GDN qkv/gate/beta/alpha) merges into 1 kPreparedProducts.
+    const auto mlx64_desc = [](std::uint64_t k, std::uint64_t n) {
+      format::TensorFormat f{};
+      f.encoding = Encoding::kAffine;
+      f.layout = Layout::kSplit;
+      f.params.bits = 4;
+      f.params.group = 64;
+      f.params.zero_point = false;
+      f.params.scale = format::AffineScale::kBF16;
+      f.shape = ir::ShapeOf({k, n});
+      return f;
+    };
+    const ir::ProductParams bf16_f32{.accumulate = ir::Accumulate::kF32,
+                                     .arithmetic = ir::ProductArithmetic::kBf16F32};
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto w0 = b.Weight(mlx64_desc(512, 1024), W(0));
+    const auto w1 = b.Weight(mlx64_desc(512, 512), W(1));
+    const auto w2 = b.Weight(mlx64_desc(512, 48), W(2));
+    const auto w3 = b.Weight(mlx64_desc(512, 32), W(3));
+    const auto x = b.Input(F32({512, 1}));
+    b.Output(b.MatMul(w0, x, bf16_f32));
+    b.Output(b.MatMul(w1, x, bf16_f32));
+    b.Output(b.MatMul(w2, x, bf16_f32));
+    b.Output(b.MatMul(w3, x, bf16_f32));
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "affine_sibling_products", &Applied::pattern), 1);
+    ASSERT_TRUE(ir::Verify(planned.graph).has_value());
+    const auto expanded = ir::Expand(planned.graph, false);
+    ASSERT_TRUE(expanded.has_value());
+    int matmuls = 0;
+    for (const auto& n : expanded->nodes()) {
+      if (n.key == ir::Primitive(Op::kMatMul)) ++matmuls;
+    }
+    EXPECT_EQ(matmuls, 4);
+  }
   const auto pat = FindPattern("affine_sibling_products");
   ASSERT_NE(pat, nullptr);
   const SelectionView view(registry, kDevice, Policy{}, false, false);

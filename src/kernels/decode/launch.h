@@ -331,8 +331,8 @@ Status LaunchGemm(const GemmArgs& args, Stream stream);
 // LaunchGemm's checks, queueing nothing.
 Status CheckGemm(const GemmArgs& args, Stream stream);
 
-// Merged sibling 4-bit affine projections sharing one input x (e.g. Q/K/V or QKV/Z).
-inline constexpr std::uint32_t kMaxMultiProjs = 3;
+// Merged sibling 4-bit affine projections sharing one input x (e.g. Q/K/V/gate or QKV/gate/beta/alpha).
+inline constexpr std::uint32_t kMaxMultiProjs = 4;
 struct MultiArgs {
   // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
   Operand w[kMaxMultiProjs];

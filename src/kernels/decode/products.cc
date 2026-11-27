@@ -454,7 +454,7 @@ Status RunVector(const Product& p, Stream stream) {
 
 Status RunVectorMulti(const MultiProduct& p, Stream stream) {
   if (p.num_projs < 2U || p.num_projs > kMaxMultiVectorProjs) {
-    return Refused("vector_multi: requires 2 or 3 projections");
+    return Refused("vector_multi: requires 2 to 4 projections");
   }
   if (p.rows == 0 || p.rows > kMaxVectorRows) {
     return Refused(std::format("vector_multi: rows {} (1 to 16)", p.rows));

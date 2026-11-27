@@ -2396,11 +2396,14 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
       xd.ne(3) != 1)
     return std::nullopt;
   const auto& w0 = c.tensor(first.src[0]);
+  const bool ok_group =
+      (w0.format.params.group == 64 && !w0.format.params.zero_point &&
+       !w0.format.params.f16_activations && p0.arithmetic == ir::ProductArithmetic::kBf16F32) ||
+      (w0.format.params.group >= 128 && (w0.format.params.group % 128) == 0);
   if (w0.format.encoding != format::Encoding::kAffine ||
       (w0.format.layout != format::Layout::kSplit &&
        w0.format.layout != format::Layout::kPermutedSplit) ||
-      w0.format.params.bits != 4 || w0.format.params.group < 128 ||
-      (w0.format.params.group % 128) != 0 || w0.ne(2) != 1 || w0.ne(3) != 1 ||
+      w0.format.params.bits != 4 || !ok_group || w0.ne(2) != 1 || w0.ne(3) != 1 ||
       c.tensor(first.out[0]).format.encoding != format::Encoding::kF32)
     return std::nullopt;
   Match match;
@@ -2410,7 +2413,7 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
   std::vector<TensorId> outs{first.out[0]};
   for (const auto reader : c.readers(x)) {
     if (reader <= anchor || std::ranges::contains(match.nodes, reader)) continue;
-    if (match.nodes.size() >= 3) break;
+    if (match.nodes.size() >= 4) break;
     const auto& prod = c.node(reader);
     if (c.taken(reader) || prod.key != Prim(Op::kMatMul) || prod.src[1] != x ||
         c.tensor(prod.out[0]).format.encoding != format::Encoding::kF32)
@@ -2447,8 +2450,8 @@ void AffineSiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t
   ContextOf(c, c.original().node(m.nodes.back()));
   std::array<TensorId, ir::kMaxSources> sources{};
   for (std::size_t i = 0; i < m.sources.size(); ++i) sources[i] = c.Map(m.sources[i]);
-  std::array<format::Encoding, 3> encodings{format::Encoding::kF32, format::Encoding::kF32,
-                                            format::Encoding::kF32};
+  std::array<format::Encoding, 4> encodings{format::Encoding::kF32, format::Encoding::kF32,
+                                            format::Encoding::kF32, format::Encoding::kF32};
   const auto outputs = c.builder().FusedBytes(FusedKind::kPreparedProducts,
                                               std::span(sources).first(m.sources.size()), m.params,
                                               std::span(encodings).first(m.nodes.size()));

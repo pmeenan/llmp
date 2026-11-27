@@ -498,7 +498,7 @@ std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
                                                  std::span<const SelectedOperand> outputs) {
   if (node.key != ir::Fused(ir::FusedKind::kPreparedProducts) || inputs.size() < 3 ||
       inputs.size() > kMaxMultiVectorProjs + 1 || outputs.size() + 1 != inputs.size())
-    return Reject("selected vector_multi requires 2-3 weights plus shared input x");
+    return Reject("selected vector_multi requires 2-4 weights plus shared input x");
   const auto num_projs = static_cast<std::uint32_t>(outputs.size());
   const auto& x = inputs[num_projs];
   MultiGeometry g;
@@ -522,8 +522,11 @@ std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
     if (i > 0 && dec != DecoderOf(g.weights[0].format))
       return Reject("selected vector_multi weights must share affine layout");
     const auto& wp = g.weights[i].format.params;
-    if (wp.bits != 4 || wp.group < 128 || (wp.group % 128) != 0)
-      return Reject("selected vector_multi requires 4-bit affine weights with group >= 128");
+    const bool ok_group = wp.group == 64 || (wp.group >= 128 && (wp.group % 128) == 0);
+    if (wp.bits != 4 || !ok_group)
+      return Reject("selected vector_multi requires 4-bit affine weights with group 64 or >= 128");
+    if (wp.group == 64 && (!g.bf16_input_truncation || wp.f16_activations || wp.zero_point))
+      return Reject("selected vector_multi group=64 requires BF16 bias-mode kBf16F32");
     if (g.weights[i].format.shape.ne[2] != 1 || g.weights[i].format.shape.ne[3] != 1)
       return Reject("selected vector_multi requires 2D weights");
     g.proj_outputs[i] = g.weights[i].format.shape.ne[1];

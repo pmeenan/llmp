@@ -865,23 +865,29 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
   if (x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !ProductRows(*x) ||
       x->ne[0] != q.k || x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1)
     return false;
-  const auto ok_group = [](std::uint32_t g) { return g >= 128U && (g % 128U) == 0U; };
+  const auto ok_group = [](std::uint32_t g) { return g == 64U || (g >= 128U && (g % 128U) == 0U); };
   if (w0->encoding != Encoding::kAffine ||
       (w0->layout != Layout::kSplit && w0->layout != Layout::kPermutedSplit) ||
       w0->params.bits != 4 || !ok_group(w0->params.group) || (q.k % w0->params.group) != 0U ||
       w0->ne[0] != q.k || w0->ne[1] == 0 || w0->ne[1] >= (1ULL << 31) || w0->ne[2] != 1 ||
       w0->ne[3] != 1)
     return false;
+  ir::ProductArithmetic arith = ir::ProductArithmetic::kImplementation;
   if (q.params.size() >= sizeof(ir::ProductParams)) {
     ir::ProductParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));
     if (p.hint != ir::ProductHint::kNone) return false;
+    arith = p.arithmetic;
     if (p.arithmetic == ir::ProductArithmetic::kBf16F32) {
       if (w0->params.f16_activations || w0->params.zero_point) return false;
     } else if (p.arithmetic != ir::ProductArithmetic::kImplementation) {
       return false;
     }
   }
+  if (w0->params.group == 64U &&
+      (arith != ir::ProductArithmetic::kBf16F32 || w0->params.f16_activations ||
+       w0->params.zero_point))
+    return false;
   for (std::uint8_t i = 1; i < num_projs; ++i) {
     const auto* wi = Operand(q, i);
     if (!wi || !wi->memory || wi->encoding != Encoding::kAffine || wi->layout != w0->layout ||

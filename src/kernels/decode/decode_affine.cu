@@ -232,9 +232,87 @@ __device__ __forceinline__ AffineGroupValues AffineGroupOf(const Operand& p, Aff
 // Shared-memory staging (cp.async, 16 bytes a lane; 16 lanes copy a row's
 // 256-byte run, as the F32 vector kernel streams a row) and the reads of a
 // lane's code words from it.
+[[maybe_unused]] inline constexpr std::uint64_t kAffineStreamWeightsBytes =
+    std::uint64_t{4} << 20U;
+
+[[maybe_unused]] __device__ __forceinline__ std::uint64_t MakeL2EvictFirstPolicy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  std::uint64_t policy = 0ULL;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+  return policy;
+#else
+  return 0ULL;
+#endif
+}
+
 __device__ __forceinline__ void CpAsync16(void* to, const void* from) {
   const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(at), "l"(from) : "memory");
+}
+[[maybe_unused]] __device__ __forceinline__ void CpAsync16EvictFirst(void* to, const void* from,
+                                                                     std::uint64_t l2_policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+               :
+               : "r"(at), "l"(from), "l"(l2_policy)
+               : "memory");
+#else
+  (void)l2_policy;
+  CpAsync16(to, from);
+#endif
+}
+[[maybe_unused]] __device__ __forceinline__ std::uint32_t LoadGlobalEvictFirstU32(
+    const void* ptr, std::uint64_t l2_policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  std::uint32_t v = 0U;
+  asm volatile("ld.global.cs.L2::cache_hint.b32 %0, [%1], %2;\n"
+               : "=r"(v)
+               : "l"(ptr), "l"(l2_policy));
+  return v;
+#else
+  (void)l2_policy;
+  return __ldg(reinterpret_cast<const std::uint32_t*>(ptr));
+#endif
+}
+[[maybe_unused]] __device__ __forceinline__ std::uint32_t LoadGlobalEvictFirstU16(
+    const void* ptr, std::uint64_t l2_policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  std::uint16_t v = 0U;
+  asm volatile("ld.global.cs.L2::cache_hint.u16 %0, [%1], %2;\n"
+               : "=h"(v)
+               : "l"(ptr), "l"(l2_policy));
+  return static_cast<std::uint32_t>(v);
+#else
+  (void)l2_policy;
+  return __ldg(reinterpret_cast<const unsigned short*>(ptr));
+#endif
+}
+[[maybe_unused]] __device__ __forceinline__ uint4 LoadGlobalEvictFirstU4(const void* ptr,
+                                                                         std::uint64_t l2_policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  uint4 v;
+  asm volatile("ld.global.cs.L2::cache_hint.v4.b32 {%0, %1, %2, %3}, [%4], %5;\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr), "l"(l2_policy));
+  return v;
+#else
+  (void)l2_policy;
+  return __ldg(reinterpret_cast<const uint4*>(ptr));
+#endif
+}
+[[maybe_unused]] __device__ __forceinline__ std::uint32_t AffineScalarBitsStream(
+    const std::uint8_t* at, std::uint8_t elem, bool stream_weights, std::uint64_t l2_policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  if (stream_weights) {
+    if (elem == 3U) return LoadGlobalEvictFirstU32(at, l2_policy);
+    return LoadGlobalEvictFirstU16(at, l2_policy);
+  }
+#else
+  (void)stream_weights;
+  (void)l2_policy;
+#endif
+  return AffineScalarBits(at, elem);
 }
 __device__ __forceinline__ void CpAsync16Ca(void* to, const void* from) {
   const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
@@ -367,7 +445,7 @@ __device__ __forceinline__ void AffineRowMost(const float* x, std::uint32_t k, s
     const auto* xp = reinterpret_cast<const uint4*>(x);
 #pragma unroll 4
     for (std::uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
-      const uint4 v = __ldg(xp + i);
+      const uint4 v = xp[i];
       m = max(m, max(max(v.x & 0x7FFFFFFFU, v.y & 0x7FFFFFFFU),
                      max(v.z & 0x7FFFFFFFU, v.w & 0x7FFFFFFFU)));
     }
@@ -376,10 +454,10 @@ __device__ __forceinline__ void AffineRowMost(const float* x, std::uint32_t k, s
 #pragma unroll 4
     for (std::uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
       const uint4 o = __ldg(op + i);
-      const float f0 = o.x < k ? __ldg(x + o.x) : 0.0f;
-      const float f1 = o.y < k ? __ldg(x + o.y) : 0.0f;
-      const float f2 = o.z < k ? __ldg(x + o.z) : 0.0f;
-      const float f3 = o.w < k ? __ldg(x + o.w) : 0.0f;
+      const float f0 = o.x < k ? x[o.x] : 0.0f;
+      const float f1 = o.y < k ? x[o.y] : 0.0f;
+      const float f2 = o.z < k ? x[o.z] : 0.0f;
+      const float f3 = o.w < k ? x[o.w] : 0.0f;
       m = max(m, max(max(__float_as_uint(f0) & 0x7FFFFFFFU, __float_as_uint(f1) & 0x7FFFFFFFU),
                      max(__float_as_uint(f2) & 0x7FFFFFFFU, __float_as_uint(f3) & 0x7FFFFFFFU)));
     }
@@ -455,7 +533,8 @@ template <class T, int kP, bool kOffset>
 __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
     AffinePrepareKernel(const float* x, const float* x2, std::uint64_t x_stride, std::uint32_t k,
                         std::uint32_t rows, void* out, const std::uint32_t* order,
-                        const std::uint32_t* order2, const std::uint32_t* order3 = nullptr) {
+                        const std::uint32_t* order2, const std::uint32_t* order3 = nullptr,
+                        const std::uint32_t* order4 = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr std::uint32_t kParts = Element2<T>::kParts;
   constexpr bool kScaled = std::is_same_v<T, __half>;
@@ -469,14 +548,17 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
   const AffinePrepared to = AffinePreparedAt(out, k, rows, gridDim.z);
   const float* const x_base = (in == 0U ? x : x2);
   const float* const xr = x_base + (static_cast<std::uint64_t>(t) * x_stride);
-  const std::uint32_t* const ord = (in == 0U ? order : (in == 1U ? order2 : order3));
+  const std::uint32_t* const ord =
+      (in == 0U ? order : (in == 1U ? order2 : (in == 2U ? order3 : order4)));
 #if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();  // x is the previous kernel's
+  asm volatile("" : : : "memory");
   // The product may launch now: it waits for this grid's writes before it
   // reads any of them (its own cudaGridDependencySynchronize).
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
-  if constexpr (!std::is_same_v<T, Half1> && !(std::is_same_v<T, __nv_bfloat16> && !kOffset)) {
+  if constexpr (!std::is_same_v<T, Half1> &&
+                !(std::is_same_v<T, __nv_bfloat16> && (!kOffset || kP == 2))) {
     if (blockIdx.x == 0U && blockIdx.y == 0U && blockIdx.z == 0U) {
       for (std::uint32_t i = threadIdx.x; i < kAffinePersistMaxCtas; i += kPrepThreads) {
         to.ws_ready[i] = 0;
@@ -505,8 +587,8 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
       const std::uint32_t base_k = (cc * kAffineChunk) + (8U * wq);
       if (ord == nullptr) {
         const auto* xp = reinterpret_cast<const float4*>(xr + base_k);
-        const float4 v0 = __ldg(xp);
-        const float4 v1 = __ldg(xp + 1);
+        const float4 v0 = xp[0];
+        const float4 v1 = xp[1];
         v[0] = v0.x;
         v[1] = v0.y;
         v[2] = v0.z;
@@ -519,14 +601,14 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
         const auto* op = reinterpret_cast<const uint4*>(ord + base_k);
         const uint4 o0 = __ldg(op);
         const uint4 o1 = __ldg(op + 1);
-        v[0] = o0.x < k ? __ldg(xr + o0.x) : 0.0f;
-        v[1] = o0.y < k ? __ldg(xr + o0.y) : 0.0f;
-        v[2] = o0.z < k ? __ldg(xr + o0.z) : 0.0f;
-        v[3] = o0.w < k ? __ldg(xr + o0.w) : 0.0f;
-        v[4] = o1.x < k ? __ldg(xr + o1.x) : 0.0f;
-        v[5] = o1.y < k ? __ldg(xr + o1.y) : 0.0f;
-        v[6] = o1.z < k ? __ldg(xr + o1.z) : 0.0f;
-        v[7] = o1.w < k ? __ldg(xr + o1.w) : 0.0f;
+        v[0] = o0.x < k ? xr[o0.x] : 0.0f;
+        v[1] = o0.y < k ? xr[o0.y] : 0.0f;
+        v[2] = o0.z < k ? xr[o0.z] : 0.0f;
+        v[3] = o0.w < k ? xr[o0.w] : 0.0f;
+        v[4] = o1.x < k ? xr[o1.x] : 0.0f;
+        v[5] = o1.y < k ? xr[o1.y] : 0.0f;
+        v[6] = o1.z < k ? xr[o1.z] : 0.0f;
+        v[7] = o1.w < k ? xr[o1.w] : 0.0f;
       }
       if constexpr (kScaled) {
 #pragma unroll
@@ -832,15 +914,32 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
     const std::uint32_t out = min(n0 + lr, a.outputs - 1U);
     copy_src[i] = p.data + ((first + out) * static_cast<std::uint64_t>(p.row_bytes)) + copy_byte;
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  const bool stream_weights =
+      (static_cast<std::uint64_t>(a.outputs) * p.row_bytes) > kAffineStreamWeightsBytes;
+  const std::uint64_t l2_evict_policy = stream_weights ? MakeL2EvictFirstPolicy() : 0ULL;
+#else
+  constexpr bool stream_weights = false;
+  constexpr std::uint64_t l2_evict_policy = 0ULL;
+#endif
   const auto issue_codes = [&](std::uint32_t st) {
     const std::uint32_t c0 = c + (st * kStageChunks);
     if (st < stages && c0 + (copy_byte / kAffineChunkBytes) < c_end) {
       std::uint8_t* to = staged + ((st % kStages) * kStageBytes);
       const std::uint64_t k_off = static_cast<std::uint64_t>(c0) * kAffineChunkBytes;
+      if (stream_weights) {
 #pragma unroll
-      for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
-        const std::uint32_t lr = (kCopyRowsPerIter * i) + copy_row;
-        CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)), copy_src[i] + k_off);
+        for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
+          const std::uint32_t lr = (kCopyRowsPerIter * i) + copy_row;
+          CpAsync16EvictFirst(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)),
+                              copy_src[i] + k_off, l2_evict_policy);
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
+          const std::uint32_t lr = (kCopyRowsPerIter * i) + copy_row;
+          CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)), copy_src[i] + k_off);
+        }
       }
 #if __CUDA_ARCH__ >= 900
       if ((copy_byte & 127U) == 0U && st + 1U < stages) {
@@ -952,12 +1051,15 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
 #pragma unroll
           for (int s = 0; s < kP; s += 2) {
             const std::uint32_t sp =
-                __ldg(reinterpret_cast<const std::uint32_t*>(sp_base + (s * 2U)));
+                stream_weights ? LoadGlobalEvictFirstU32(sp_base + (s * 2U), l2_evict_policy)
+                               : __ldg(reinterpret_cast<const std::uint32_t*>(sp_base + (s * 2U)));
             gb[r][s].scale = sp & 0xFFFFU;
             gb[r][s + 1].scale = sp >> 16U;
             if (bp_base != nullptr) {
               const std::uint32_t bp =
-                  __ldg(reinterpret_cast<const std::uint32_t*>(bp_base + (s * 2U)));
+                  stream_weights
+                      ? LoadGlobalEvictFirstU32(bp_base + (s * 2U), l2_evict_policy)
+                      : __ldg(reinterpret_cast<const std::uint32_t*>(bp_base + (s * 2U)));
               gb[r][s].extra = bp & 0xFFFFU;
               gb[r][s + 1].extra = bp >> 16U;
             } else {
@@ -1038,8 +1140,8 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
               uint4 b = make_uint4(0U, 0U, 0U, 0U);
               if constexpr (kInput == kAffineInputGlobal) {
                 if (col < cols)
-                  b = __ldg(gparts + (((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) +
-                            (static_cast<std::uint32_t>(s) * 4U) + q);
+                  b = gparts[(((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) +
+                             (static_cast<std::uint32_t>(s) * 4U) + q];
               } else {
                 if (col < cols) b = bsplit[(col * sub_words) + (slot ^ ((col & 1U) * 4U))];
               }
@@ -1143,8 +1245,8 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
           uint4 b = make_uint4(0U, 0U, 0U, 0U);
           if constexpr (kInput == kAffineInputGlobal) {
             if (col < cols)
-              b = __ldg(gparts + (((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) +
-                        (static_cast<std::uint32_t>(i) * 4U) + q);
+              b = gparts[(((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) +
+                         (static_cast<std::uint32_t>(i) * 4U) + q];
           } else {
             if (col < cols) b = bsplit[(col * sub_words) + (slot ^ ((col & 1U) * 4U))];
           }
@@ -1183,8 +1285,8 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
               (((c0 + 1U) / kParts) * kSumSlots) + (u * kP) + static_cast<std::uint32_t>(s);
           if constexpr (kInput == kAffineInputGlobal) {
             const auto global = [&](std::uint32_t t) {
-              return __ldg(gsums + (t * prepared.sums_per_row) + (cc * kP) +
-                           static_cast<std::uint32_t>(s));
+              return gsums[(t * prepared.sums_per_row) + (cc * kP) +
+                           static_cast<std::uint32_t>(s)];
             };
             s0[j] = c0 < cols ? global(c0 / kParts) : 0.0f;
             s1[j] = c0 + 1U < cols ? global((c0 + 1U) / kParts) : 0.0f;
@@ -1233,32 +1335,17 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   AffineGroupBits gq[kStages][kRows][kP] = {};
 #if __CUDA_ARCH__ >= 900
   static_assert(kStages == 2);
-  if constexpr (kPrepared) {
-    // When reading prepared inputs, the immediately preceding kernel on the
-    // stream is always AffinePrepareKernel (which writes only a.prepared, never
-    // read-only weight codes/scales/zeros). Overlap stage-0 weight cp.async +
-    // scale/zero loads with AffinePrepareKernel before waiting on PDL.
-    issue_codes(0U);
-    load_groups(0U, gq[0]);
-    cudaGridDependencySynchronize();
-    asm volatile("" : : : "memory");
-    if constexpr (kInput == kAffineInputRing) {
-      issue_prepared(0U);
-    }
-    CpAsyncCommit();
-  } else {
-    if (c < c_end && (copy_byte % 128U) == 0U) {
-      const std::uint64_t k_off0 = static_cast<std::uint64_t>(c) * kAffineChunkBytes;
+  if (c < c_end && (copy_byte % 128U) == 0U) {
+    const std::uint64_t k_off0 = static_cast<std::uint64_t>(c) * kAffineChunkBytes;
 #pragma unroll
-      for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
-        asm volatile("prefetch.global.L2 [%0];" : : "l"(copy_src[i] + k_off0));
-      }
+    for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(copy_src[i] + k_off0));
     }
-    cudaGridDependencySynchronize();
-    asm volatile("" : : : "memory");
-    issue(0U);
-    load_groups(0U, gq[0]);
   }
+  cudaGridDependencySynchronize();
+  asm volatile("" : : : "memory");
+  issue(0U);
+  load_groups(0U, gq[0]);
 #else
   asm volatile("" : : : "memory");
 #pragma unroll
@@ -1325,11 +1412,12 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
                                               // writes
 #endif
 
-  // Fast direct-register epilogue for single-part Half1 and zero-point BF16
-  // (kMt == 1, kNt == 1, split == 1): avoids the sums SMEM roundtrip
-  // and saves one __syncthreads().
-  if constexpr ((std::is_same_v<T, Half1> || (std::is_same_v<T, __nv_bfloat16> && !kOffset)) &&
-                kMt == 1 && kNt == 1) {
+  // Fast direct-register epilogue for single-part Half1 and BF16 (both
+  // zero-point and bias-mode kOffset, since sum_chunk folds ga.o * s0 into
+  // acc[0][0] for kParts == 1) when kMt == 1, kNt == 1, split == 1: avoids the
+  // sums SMEM roundtrip and saves one __syncthreads().
+  if constexpr ((std::is_same_v<T, Half1> || std::is_same_v<T, __nv_bfloat16>) && kMt == 1 &&
+                kNt == 1) {
     if (split == 1U) {
       const bool lead = op == 0U && n0 < a.outputs;
       if constexpr (kGlu) {
@@ -3585,7 +3673,8 @@ bool TryLaunchAffinePersistent(const Args& a, int sms, cudaStream_t s) {
   if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(
           AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x,
           (inputs == 2U && a.x2 != nullptr) ? a.x2 : a.x, a.x_stride, a.w.k, a.rows, a.prepared,
-          a.order, ord2, static_cast<const std::uint32_t*>(nullptr)))
+          a.order, ord2, static_cast<const std::uint32_t*>(nullptr),
+          static_cast<const std::uint32_t*>(nullptr)))
     return false;
   return AffineLaunch<kPersistWarps * 32U>(AffinePersistentVectorKernel<T, kP, kGlu, kOffset>,
                                            dim3(grid_x, 1U, 1U), smem, s, 1U, a);
@@ -3659,7 +3748,8 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
         if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(
                 AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x,
                 (inputs == 2U && a.x2 != nullptr) ? a.x2 : a.x, a.x_stride, a.w.k, a.rows,
-                a.prepared, a.order, ord2, static_cast<const std::uint32_t*>(nullptr)))
+                a.prepared, a.order, ord2, static_cast<const std::uint32_t*>(nullptr),
+                static_cast<const std::uint32_t*>(nullptr)))
           return false;
         return AffineLaunch(AffineVectorKernel<T, kMt, kNt, kP, kGlu, kOffset, kInput>, grid, bytes,
                             s, cluster, a, split, 0U, kAffineStageChunks);
@@ -4008,7 +4098,10 @@ __global__ void __launch_bounds__(kPersistWarps * 32, kPersistBlocksPerSm)
       if (ran_any) __syncthreads();
       ran_any = true;
       std::uint32_t proj = 0U;
-      if (tile_n >= tile_off[1]) proj = (a.num_projs > 2U && tile_n >= tile_off[2]) ? 2U : 1U;
+#pragma unroll
+      for (std::uint32_t i = 1U; i < kMaxMultiProjs; ++i) {
+        if (i < a.num_projs && tile_n >= tile_off[i]) proj = i;
+      }
       const Operand p = a.w[proj];
       const std::uint32_t first = a.first[proj];
       const std::uint32_t outputs = a.outputs[proj];
@@ -4357,21 +4450,26 @@ __global__ void __launch_bounds__(kPersistWarps * 32, kPersistBlocksPerSm)
 #endif
 }
 
-// Non-persistent cluster-split-K multi-projection kernel for 2-3 sibling
-// 4-bit group >= 128 zero-point affine projections sharing one prepared
-// single-part (Half1 or BF16) input (e.g. Q/K/V): 92-reg AffineVectorKernel
-// loop + DSMEM cluster reduction, zero ws_ready spin-waits and 1
-// AffinePrepareKernel (with fused act-order gather when permuted) for all
-// projections.
-template <class T>
+// Non-persistent cluster-split-K multi-projection kernel for 2-4 sibling
+// 4-bit affine projections (kP == 1 for group >= 128, kP == 2 for group == 64;
+// zero-point or bias-mode kOffset) sharing one prepared single-part (Half1 or
+// BF16) input (e.g. Q/K/V/gate or GDN QKV/gate/beta/alpha): ~92-reg
+// AffineVectorKernel loop + DSMEM cluster reduction, zero ws_ready spin-waits
+// and 1 AffinePrepareKernel (with fused act-order gather when permuted) for
+// all projections.
+template <class T, int kP = 1, bool kOffset = false>
 __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(const MultiArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  static_assert(kP == 1 || kP == 2, "AffineClusterMultiKernel supports kP = 1 or 2");
   constexpr int kStages = kAffineStages;
   constexpr std::uint32_t kStageChunks = kAffineStageChunks;
   constexpr std::uint32_t kTileRows = 16U;
   constexpr std::uint32_t kPitch = kAffinePitch;
   constexpr std::uint32_t kStageBytes = kTileRows * kPitch;
   constexpr std::uint32_t kTileOut = kAffineWarps * kTileRows;  // 64 outputs/block
+  constexpr int kWpl = 4 / kP;
+  constexpr std::uint32_t kGroupBytes = kAffineChunkBytes / kP;
+  constexpr std::uint32_t kSumSlots = 16U;
   extern __shared__ __align__(16) std::uint8_t affine_shared[];
 
   std::uint32_t tile_off[kMaxMultiProjs + 1];
@@ -4383,7 +4481,10 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
   }
   const std::uint32_t bx = blockIdx.x;
   std::uint32_t proj = 0U;
-  if (bx >= tile_off[1]) proj = (a.num_projs > 2U && bx >= tile_off[2]) ? 2U : 1U;
+#pragma unroll
+  for (std::uint32_t i = 1U; i < kMaxMultiProjs; ++i) {
+    if (i < a.num_projs && bx >= tile_off[i]) proj = i;
+  }
   const Operand p = a.w[proj];
   const std::uint32_t first = a.first[proj];
   const std::uint32_t outputs = a.outputs[proj];
@@ -4416,13 +4517,19 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
   const std::uint32_t cols = a.rows;
   constexpr std::uint32_t kSubWords = kStageChunks * 16U;
   const std::uint32_t ring_parts = cols * kSubWords;
+  const std::uint32_t ring_sums = kOffset ? (a.rows * kSumSlots) : 0U;
   uint4* const xsplit =
       reinterpret_cast<uint4*>(affine_shared + (kAffineWarps * kStages * kStageBytes));
+  float* const xsum = reinterpret_cast<float*>(xsplit + (kStages * ring_parts));
   const std::uint32_t num_orders = a.permuted ? a.num_orders : 1U;
   const std::uint32_t ord_idx = a.permuted ? a.order_idx[proj] : 0U;
   const AffinePrepared prepared = AffinePreparedAt(a.prepared, p.k, a.rows, num_orders);
   const uint4* const proj_parts =
       prepared.parts + (static_cast<std::uint64_t>(ord_idx) * prepared.parts_per_input);
+  const float* const proj_sums =
+      kOffset ? (prepared.sums + (static_cast<std::uint64_t>(ord_idx) * a.rows *
+                                  prepared.sums_per_row))
+              : nullptr;
 
   const std::uint8_t* copy_src[8];
 #pragma unroll
@@ -4432,10 +4539,24 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
     copy_src[i] = p.data + ((first + out) * static_cast<std::uint64_t>(p.row_bytes)) + copy_byte;
   }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  const bool stream_weights =
+      (static_cast<std::uint64_t>(outputs) * p.row_bytes) > kAffineStreamWeightsBytes;
+  const std::uint64_t l2_evict_policy = stream_weights ? MakeL2EvictFirstPolicy() : 0ULL;
+#else
+  constexpr bool stream_weights = false;
+  constexpr std::uint64_t l2_evict_policy = 0ULL;
+#endif
+
   const std::uint8_t scale_elem = p.scale_type & kAffineScaleElement;
   const bool p_has_zp = (p.scale_type & kAffineZeroPoint) != 0U;
   const bool p_has_zp_buf = p_has_zp && p.biases != nullptr;
   const std::uint64_t p_zero_row = (((p.k / p.group) * 4U) + 7U) / 8U;
+  const bool pair16 =
+      (kP >= 2) && (scale_elem != 3U) && !p_has_zp &&
+      ((reinterpret_cast<std::uintptr_t>(p.scales) & 3U) == 0U) &&
+      ((p.scale_row_bytes & 3U) == 0U) &&
+      (p.biases == nullptr || ((reinterpret_cast<std::uintptr_t>(p.biases) & 3U) == 0U));
   const std::uint8_t* scale_row_ptr[2];
   const std::uint8_t* bias_row_ptr[2];
 #pragma unroll
@@ -4444,20 +4565,38 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
         static_cast<std::uint64_t>(row[r]) * static_cast<std::uint64_t>(p.scale_row_bytes);
     scale_row_ptr[r] = p.scales + off;
     bias_row_ptr[r] =
-        p_has_zp_buf ? (p.biases + (static_cast<std::uint64_t>(row[r]) * p_zero_row)) : nullptr;
+        p.biases != nullptr
+            ? (p.biases + (p_has_zp ? static_cast<std::uint64_t>(row[r]) * p_zero_row : off))
+            : nullptr;
   }
-  const bool fast_g128 = (p.group == kAffineChunk);
+  const bool fast_g128 = (kP == 1) && (p.group == kAffineChunk);
   const std::uint32_t scale_stride = (scale_elem == 3U) ? 4U : 2U;
+  const auto group_of = [&](std::uint32_t cc, int s) -> std::uint32_t {
+    if constexpr (kP == 1) {
+      return fast_g128 ? cc : ((cc * kAffineChunk) / p.group);
+    } else {
+      return (cc * static_cast<std::uint32_t>(kP)) + static_cast<std::uint32_t>(s);
+    }
+  };
 
   const auto issue_codes = [&](std::uint32_t st) {
     const std::uint32_t c0 = c + (st * kStageChunks);
     if (st < stages && c0 + (copy_byte / kAffineChunkBytes) < c_end) {
       std::uint8_t* const to = staged + ((st % kStages) * kStageBytes);
       const std::uint64_t k_off = static_cast<std::uint64_t>(c0) * kAffineChunkBytes;
+      if (stream_weights) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const std::uint32_t lr = (2U * static_cast<std::uint32_t>(i)) + copy_row;
-        CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<1>(lr)), copy_src[i] + k_off);
+        for (int i = 0; i < 8; ++i) {
+          const std::uint32_t lr = (2U * static_cast<std::uint32_t>(i)) + copy_row;
+          CpAsync16EvictFirst(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)),
+                              copy_src[i] + k_off, l2_evict_policy);
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const std::uint32_t lr = (2U * static_cast<std::uint32_t>(i)) + copy_row;
+          CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)), copy_src[i] + k_off);
+        }
       }
       if ((copy_byte & 127U) == 0U && st + 1U < stages) {
         const std::uint32_t c_next = c0 + kStageChunks;
@@ -4485,6 +4624,17 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
             xto + (i - j) + (j ^ ((col & 1U) * 4U)),
             proj_parts + (((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) + (j & 15U));
       }
+      if constexpr (kOffset) {
+        constexpr std::uint32_t kSumShift = 4U;
+        float* const sums_to = xsum + ((st % kStages) * ring_sums);
+        for (std::uint32_t i = threadIdx.x; i < ring_sums; i += kAffineWarps * 32U) {
+          const std::uint32_t j = i & (kSumSlots - 1U);
+          const std::uint32_t t = i >> kSumShift;
+          const std::uint32_t cc = c0 + (j / kP);
+          if (j >= kStageChunks * kP || cc >= c_blk_end) continue;
+          CpAsync4(sums_to + i, proj_sums + (t * prepared.sums_per_row) + (cc * kP) + (j % kP));
+        }
+      }
     }
   };
   const auto issue = [&](std::uint32_t st) {
@@ -4493,29 +4643,75 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
     CpAsyncCommit();
   };
 
-  const auto load_groups = [&](std::uint32_t st, AffineGroupBits(&gb)[2]) {
+  const auto load_groups = [&](std::uint32_t st, AffineGroupBits(&gb)[2][kP]) {
     const std::uint32_t cc = c + (st * kStageChunks) + q;
     if (st < stages && cc < c_end) {
-      const std::uint32_t gg = fast_g128 ? cc : ((cc * kAffineChunk) / p.group);
-      const std::uint64_t s_off = static_cast<std::uint64_t>(gg) * scale_stride;
-      const std::uint64_t z_off = static_cast<std::uint64_t>(gg >> 1U);
+      if constexpr (kP == 1) {
+        const std::uint32_t gg = group_of(cc, 0);
+        const std::uint64_t s_off = static_cast<std::uint64_t>(gg) * scale_stride;
+        const std::uint64_t z_off = static_cast<std::uint64_t>(gg >> 1U);
 #pragma unroll
-      for (int r = 0; r < 2; ++r) {
-        gb[r].scale = AffineScalarBits(scale_row_ptr[r] + s_off, scale_elem);
-        gb[r].extra = p_has_zp_buf ? __ldg(bias_row_ptr[r] + z_off) : 0U;
+        for (int r = 0; r < 2; ++r) {
+          gb[r][0].scale = AffineScalarBitsStream(scale_row_ptr[r] + s_off, scale_elem,
+                                                  stream_weights, l2_evict_policy);
+          if (p_has_zp_buf) {
+            gb[r][0].extra = __ldg(bias_row_ptr[r] + z_off);
+          } else if (!p_has_zp && bias_row_ptr[r] != nullptr) {
+            gb[r][0].extra = AffineScalarBitsStream(bias_row_ptr[r] + s_off, scale_elem,
+                                                    stream_weights, l2_evict_policy);
+          } else {
+            gb[r][0].extra = 0U;
+          }
+        }
+      } else if (pair16) {
+        const std::uint64_t g_off = static_cast<std::uint64_t>(group_of(cc, 0)) * 2U;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const std::uint8_t* const sp_base = scale_row_ptr[r] + g_off;
+          const std::uint8_t* const bp_base =
+              bias_row_ptr[r] != nullptr ? (bias_row_ptr[r] + g_off) : nullptr;
+          const std::uint32_t sp =
+              stream_weights ? LoadGlobalEvictFirstU32(sp_base, l2_evict_policy)
+                             : __ldg(reinterpret_cast<const std::uint32_t*>(sp_base));
+          gb[r][0].scale = sp & 0xFFFFU;
+          gb[r][1].scale = sp >> 16U;
+          if (bp_base != nullptr) {
+            const std::uint32_t bp =
+                stream_weights ? LoadGlobalEvictFirstU32(bp_base, l2_evict_policy)
+                               : __ldg(reinterpret_cast<const std::uint32_t*>(bp_base));
+            gb[r][0].extra = bp & 0xFFFFU;
+            gb[r][1].extra = bp >> 16U;
+          } else {
+            gb[r][0].extra = 0U;
+            gb[r][1].extra = 0U;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+          for (int s = 0; s < kP; ++s) {
+            gb[r][s] = AffineGroupLoad(p, row[r], group_of(cc, s));
+          }
+        }
       }
     }
   };
 
-  // Overlap stage-0 read-only weight cp.async + scale/zero loads with
-  // AffinePrepareKernel before waiting on PDL for prepared.parts.
-  AffineGroupBits gq[kStages][2] = {};
-  issue_codes(0U);
-  load_groups(0U, gq[0]);
+  // Prefetch stage-0 weight addresses to L2 before PDL wait (CCTL only, zero
+  // early global loads before ACQBULK per RE-069).
+  AffineGroupBits gq[kStages][2][kP] = {};
+  if (c < c_end && (copy_byte % 128U) == 0U) {
+    const std::uint64_t k_off0 = static_cast<std::uint64_t>(c) * kAffineChunkBytes;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(copy_src[i] + k_off0));
+    }
+  }
   cudaGridDependencySynchronize();
   asm volatile("" : : : "memory");
-  issue_prepared(0U);
-  CpAsyncCommit();
+  issue(0U);
+  load_groups(0U, gq[0]);
 
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (std::uint32_t st = 0; st < block_stages; st += kStages) {
@@ -4530,6 +4726,8 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
       if (sk < stages) {
         const std::uint8_t* const at = staged + (static_cast<std::uint32_t>(k) * kStageBytes);
         const uint4* const bsplit = xsplit + (static_cast<std::uint32_t>(k) * ring_parts);
+        const float* const bsum = kOffset ? (xsum + (static_cast<std::uint32_t>(k) * ring_sums))
+                                          : nullptr;
         const std::uint32_t c0 = c + (sk * kStageChunks);
 #pragma unroll 1
         for (std::uint32_t u = 0; u < kStageChunks; ++u) {
@@ -4537,53 +4735,93 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
           std::uint32_t w[2][4];
 #pragma unroll
           for (int r = 0; r < 2; ++r) {
-            const std::uint32_t lr = g + (8U * static_cast<std::uint32_t>(r));
-            LoadSharedWords<4>(
-                at + (lr * kPitch) + (((u * kAffineChunkBytes) + (q * 16U)) ^ AffineSwizzle<1>(lr)),
-                w[r]);
+#pragma unroll
+            for (int s = 0; s < kP; ++s) {
+              const std::uint32_t lr = g + (8U * static_cast<std::uint32_t>(r));
+              LoadSharedWords<kWpl>(
+                  at + (lr * kPitch) +
+                      ((((u * kAffineChunkBytes) + (s * kGroupBytes) + (q * kWpl * 4U)) ^
+                        AffineSwizzle<kP>(lr))),
+                  &w[r][s * kWpl]);
+            }
           }
-          AffineGroupValues gv[2];
-          const std::uint32_t gg = fast_g128 ? (c0 + u) : (((c0 + u) * kAffineChunk) / p.group);
           const auto from = static_cast<int>((g << 2U) | u);
 #pragma unroll
-          for (int r = 0; r < 2; ++r) {
-            AffineGroupBits bits;
-            bits.scale = __shfl_sync(0xFFFFFFFFU, gq[k][r].scale, from);
-            bits.extra = __shfl_sync(0xFFFFFFFFU, gq[k][r].extra, from);
-            if (fast_g128 && (scale_elem == 1U || scale_elem == 2U) && p_has_zp) {
-              const float sv =
-                  (scale_elem == 2U)
-                      ? __uint_as_float(bits.scale << 16U)
-                      : __half2float(__ushort_as_half(static_cast<unsigned short>(bits.scale)));
-              const std::uint32_t z =
-                  p_has_zp_buf ? ((gg & 1U) != 0U ? ((bits.extra >> 4U) & 15U) : (bits.extra & 15U))
-                               : 8U;
-              gv[r] = {.s = sv, .o = 0.0f, .centre = Element2<T>::kMagic | z | (z << 16U)};
-            } else {
-              gv[r] = AffineGroupOf<T>(p, bits, gg);
+          for (int s = 0; s < kP; ++s) {
+            AffineGroupValues gv[2];
+            const std::uint32_t gg = group_of(c0 + u, s);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              AffineGroupBits bits;
+              bits.scale = __shfl_sync(0xFFFFFFFFU, gq[k][r][s].scale, from);
+              bits.extra = __shfl_sync(0xFFFFFFFFU, gq[k][r][s].extra, from);
+              if constexpr (std::is_same_v<T, __nv_bfloat16> && kOffset) {
+                if (scale_elem == 2U) {
+                  const float sv = __uint_as_float(bits.scale << 16U);
+                  const float bv =
+                      (p.biases != nullptr) ? __uint_as_float(bits.extra << 16U) : 0.0f;
+                  constexpr float kBiasCentre = Element2<__nv_bfloat16>::kMagicValue + 8.0f;
+                  gv[r] = {.s = sv,
+                           .o = fmaf(8.0f, sv, bv),
+                           .centre = decode::PackPair<__nv_bfloat16>(kBiasCentre, kBiasCentre)};
+                } else {
+                  gv[r] = AffineGroupOf<T>(p, bits, gg);
+                }
+              } else if constexpr (kP == 1 && !kOffset) {
+                if (fast_g128 && (scale_elem == 1U || scale_elem == 2U) && p_has_zp) {
+                  const float sv =
+                      (scale_elem == 2U)
+                          ? __uint_as_float(bits.scale << 16U)
+                          : __half2float(__ushort_as_half(static_cast<unsigned short>(bits.scale)));
+                  const std::uint32_t z =
+                      p_has_zp_buf
+                          ? ((gg & 1U) != 0U ? ((bits.extra >> 4U) & 15U) : (bits.extra & 15U))
+                          : 8U;
+                  gv[r] = {.s = sv, .o = 0.0f, .centre = Element2<T>::kMagic | z | (z << 16U)};
+                } else {
+                  gv[r] = AffineGroupOf<T>(p, bits, gg);
+                }
+              } else {
+                gv[r] = AffineGroupOf<T>(p, bits, gg);
+              }
+            }
+            float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int l = 0; l < kWpl; ++l) {
+              const int i = (s * kWpl) + l;
+              const std::uint32_t slot = (((u * 4U) + static_cast<std::uint32_t>(i)) * 4U) + q;
+              uint4 bv = make_uint4(0U, 0U, 0U, 0U);
+              if (g < cols) bv = bsplit[(g * kSubWords) + (slot ^ ((g & 1U) * 4U))];
+              const std::uint32_t xb[4] = {bv.x, bv.y, bv.z, bv.w};
+#pragma unroll
+              for (int step = 0; step < 2; ++step) {
+                const int j0 = 2 * step;
+                const std::uint32_t af[4] = {CodePair<T>(w[0][i], j0, gv[0].centre),
+                                             CodePair<T>(w[1][i], j0, gv[1].centre),
+                                             CodePair<T>(w[0][i], j0 + 1, gv[0].centre),
+                                             CodePair<T>(w[1][i], j0 + 1, gv[1].centre)};
+                AffineMma<T>(part, af, xb[j0], xb[j0 + 1]);
+              }
+            }
+            acc[0] = fmaf(gv[0].s, part[0], acc[0]);
+            acc[1] = fmaf(gv[0].s, part[1], acc[1]);
+            acc[2] = fmaf(gv[1].s, part[2], acc[2]);
+            acc[3] = fmaf(gv[1].s, part[3], acc[3]);
+            if constexpr (kOffset) {
+              const std::uint32_t c0_col = 2U * q;
+              const float s0 =
+                  c0_col < cols ? bsum[(c0_col * kSumSlots) + (u * kP) + static_cast<std::uint32_t>(s)]
+                                : 0.0f;
+              const float s1 =
+                  (c0_col + 1U) < cols
+                      ? bsum[((c0_col + 1U) * kSumSlots) + (u * kP) + static_cast<std::uint32_t>(s)]
+                      : 0.0f;
+              acc[0] = fmaf(gv[0].o, s0, acc[0]);
+              acc[1] = fmaf(gv[0].o, s1, acc[1]);
+              acc[2] = fmaf(gv[1].o, s0, acc[2]);
+              acc[3] = fmaf(gv[1].o, s1, acc[3]);
             }
           }
-          float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            const std::uint32_t slot = (((u * 4U) + static_cast<std::uint32_t>(i)) * 4U) + q;
-            uint4 bv = make_uint4(0U, 0U, 0U, 0U);
-            if (g < cols) bv = bsplit[(g * kSubWords) + (slot ^ ((g & 1U) * 4U))];
-            const std::uint32_t xb[4] = {bv.x, bv.y, bv.z, bv.w};
-#pragma unroll
-            for (int step = 0; step < 2; ++step) {
-              const int j0 = 2 * step;
-              const std::uint32_t af[4] = {CodePair<T>(w[0][i], j0, gv[0].centre),
-                                           CodePair<T>(w[1][i], j0, gv[1].centre),
-                                           CodePair<T>(w[0][i], j0 + 1, gv[0].centre),
-                                           CodePair<T>(w[1][i], j0 + 1, gv[1].centre)};
-              AffineMma<T>(part, af, xb[j0], xb[j0 + 1]);
-            }
-          }
-          acc[0] = fmaf(gv[0].s, part[0], acc[0]);
-          acc[1] = fmaf(gv[0].s, part[1], acc[1]);
-          acc[2] = fmaf(gv[1].s, part[2], acc[2]);
-          acc[3] = fmaf(gv[1].s, part[3], acc[3]);
         }
       }
     }
@@ -4644,7 +4882,7 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
 #endif
 }
 
-template <class T>
+template <class T, int kP = 1, bool kOffset = false>
 bool TryLaunchAffineClusterMulti(const MultiArgs& a, int sms, cudaStream_t s,
                                  const std::uint32_t* const (&orders)[kMaxMultiProjs],
                                  std::uint32_t num_orders) {
@@ -4665,14 +4903,16 @@ bool TryLaunchAffineClusterMulti(const MultiArgs& a, int sms, cudaStream_t s,
         cudaDeviceGetAttribute(&raw, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
             cudaSuccess &&
         static_cast<std::uint32_t>(raw) >= kAffineSharedBytes<1> &&
-        cudaFuncSetAttribute(AffineClusterMultiKernel<T>,
+        cudaFuncSetAttribute(AffineClusterMultiKernel<T, kP, kOffset>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, raw) == cudaSuccess;
     if (device < 16) optin_cache[device].store(ok ? raw : -1, std::memory_order_relaxed);
     optin = ok ? static_cast<std::uint32_t>(raw) : 0U;
   }
   if (optin == 0U) return false;
-  const std::uint32_t ring = kAffineStages * a.rows * kAffineStageChunks * 256U;
-  const std::uint32_t smem = kAffineSharedBytes<1> + ring;
+  const std::uint32_t ring_parts_bytes = kAffineStages * a.rows * kAffineStageChunks * 256U;
+  const std::uint32_t ring_sums_bytes =
+      kOffset ? (kAffineStages * a.rows * 16U * static_cast<std::uint32_t>(sizeof(float))) : 0U;
+  const std::uint32_t smem = kAffineSharedBytes<1> + ring_parts_bytes + ring_sums_bytes;
   if (smem > optin) return false;
   constexpr std::uint32_t kTileOut = kAffineWarps * 16U;
   std::uint32_t total_tiles = 0U;
@@ -4695,11 +4935,12 @@ bool TryLaunchAffineClusterMulti(const MultiArgs& a, int sms, cudaStream_t s,
   }
   constexpr std::uint32_t kPrepChunks = AffinePrepareBlockChunks<T>();
   const dim3 prep_grid((chunks + kPrepChunks - 1U) / kPrepChunks, a.rows, num_orders);
-  if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(AffinePrepareKernel<T, 1, false>, prep_grid, 0,
-                                                    s, 1U, a.x, a.x, a.x_stride, a.w[0].k, a.rows,
-                                                    a.prepared, orders[0], orders[1], orders[2]))
+  if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(
+          AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x, a.x, a.x_stride, a.w[0].k,
+          a.rows, a.prepared, orders[0], orders[1], orders[2], orders[3]))
     return false;
-  return AffineLaunch(AffineClusterMultiKernel<T>, dim3(total_tiles, cluster), smem, s, cluster, a);
+  return AffineLaunch(AffineClusterMultiKernel<T, kP, kOffset>, dim3(total_tiles, cluster), smem, s,
+                      cluster, a);
 }
 
 template <class T, int kP, bool kOffset>
@@ -4760,7 +5001,8 @@ bool TryLaunchAffinePersistentMulti(const MultiArgs& a, int sms, cudaStream_t s,
   const dim3 prep_grid((a.w[0].k / kAffineChunk + kPrepChunks - 1U) / kPrepChunks, a.rows, 1U);
   if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(
           AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x, a.x, a.x_stride, a.w[0].k,
-          a.rows, a.prepared, order, order, static_cast<const std::uint32_t*>(nullptr)))
+          a.rows, a.prepared, order, order, static_cast<const std::uint32_t*>(nullptr),
+          static_cast<const std::uint32_t*>(nullptr)))
     return false;
   return AffineLaunch<kPersistWarps * 32U>(AffinePersistentMultiKernel<T, kP, kOffset>,
                                            dim3(grid_x, 1U, 1U), smem, s, 1U, a);
@@ -5330,6 +5572,14 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
       (bw.biases == nullptr || ((reinterpret_cast<std::uintptr_t>(bw.biases) & 15U) == 0U));
   uint4 s_cache = make_uint4(0U, 0U, 0U, 0U);
   uint4 b_cache = make_uint4(0U, 0U, 0U, 0U);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  const bool stream_b =
+      (static_cast<std::uint64_t>(a.outputs) * bw.row_bytes) > kAffineStreamWeightsBytes;
+  const std::uint64_t l2_evict_policy = stream_b ? MakeL2EvictFirstPolicy() : 0ULL;
+#else
+  constexpr bool stream_b = false;
+  constexpr std::uint64_t l2_evict_policy = 0ULL;
+#endif
 
   auto issue_loads = [&](std::uint32_t st, int stage) {
     const std::uint32_t k0 = st * kAfDenseBK;
@@ -5339,7 +5589,11 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
     if (b_live) {
       const std::uint8_t* const b_src = b_row_data + (st * 32U) + (half * 16U);
       if (b_aligned16) {
-        CpAsync16(b_dst, b_src);
+        if (stream_b) {
+          CpAsync16EvictFirst(b_dst, b_src, l2_evict_policy);
+        } else {
+          CpAsync16(b_dst, b_src);
+        }
       } else {
         const uint2 lo = __ldg(reinterpret_cast<const uint2*>(b_src));
         const uint2 hi = __ldg(reinterpret_cast<const uint2*>(b_src + 8U));
@@ -5402,9 +5656,11 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
             const std::uint32_t idx = st & 7U;
             if (idx == 0U) {
               const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(st) * 2U);
-              s_cache = __ldg(reinterpret_cast<const uint4*>(bw.scales + at));
+              s_cache = stream_b ? LoadGlobalEvictFirstU4(bw.scales + at, l2_evict_policy)
+                                 : __ldg(reinterpret_cast<const uint4*>(bw.scales + at));
               if (bw.biases != nullptr) {
-                b_cache = __ldg(reinterpret_cast<const uint4*>(bw.biases + at));
+                b_cache = stream_b ? LoadGlobalEvictFirstU4(bw.biases + at, l2_evict_policy)
+                                   : __ldg(reinterpret_cast<const uint4*>(bw.biases + at));
               }
             }
             const std::uint32_t widx = idx >> 1U;
@@ -6776,7 +7032,7 @@ const DecoderKernels* AffineKernels(DecoderId id) {
 
 Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
   if (a.num_projs < 2U || a.num_projs > kMaxMultiProjs) {
-    return std::unexpected("vector_multi: requires 2 or 3 projections");
+    return std::unexpected("vector_multi: requires 2 to 4 projections");
   }
   const std::uint32_t groups = AffineGroupsPerChunk(a.w[0]);
   const bool offset = AffineOffset(a.w[0]);
@@ -6824,34 +7080,34 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
     if (all_match) {
       const bool use_bf16 =
           ma.bf16_input_truncation && offset && (ma.w[0].scale_type & kAffineF16Tiles) == 0;
-      if (use_bf16 && shared_order) {
-        ok =
-            groups == 1U
-                ? TryLaunchAffinePersistentMulti<__nv_bfloat16, 1, true>(ma, device.sms, s, order0)
-            : groups == 2U
-                ? TryLaunchAffinePersistentMulti<__nv_bfloat16, 2, true>(ma, device.sms, s, order0)
-                : TryLaunchAffinePersistentMulti<__nv_bfloat16, 4, true>(ma, device.sms, s, order0);
-      } else if (offset && shared_order) {
+      if (use_bf16 && groups == 2U) {
+        // Group=64 BF16 MLX: lightweight non-persistent DSMEM cluster multi
+        // (never persistent Stream-K, which spills registers at kP == 2).
+        ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 2, true>(ma, device.sms, s, orders,
+                                                                 num_orders);
+      } else if (use_bf16 && groups == 1U) {
+        ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 1, true>(ma, device.sms, s, orders,
+                                                                 num_orders);
+      } else if (use_bf16 && shared_order && groups == 4U) {
+        ok = TryLaunchAffinePersistentMulti<__nv_bfloat16, 4, true>(ma, device.sms, s, order0);
+      } else if (offset && shared_order && groups != 2U) {
         ok = groups == 1U
                  ? TryLaunchAffinePersistentMulti<__half, 1, true>(ma, device.sms, s, order0)
-             : groups == 2U
-                 ? TryLaunchAffinePersistentMulti<__half, 2, true>(ma, device.sms, s, order0)
                  : TryLaunchAffinePersistentMulti<__half, 4, true>(ma, device.sms, s, order0);
       } else if (!offset && (ma.w[0].scale_type & kAffineF16Tiles) != 0 && groups == 1U) {
-        ok = TryLaunchAffineClusterMulti<Half1>(ma, device.sms, s, orders, num_orders);
+        ok = TryLaunchAffineClusterMulti<Half1, 1, false>(ma, device.sms, s, orders, num_orders);
       } else if (!offset && groups == 1U) {
         std::uint64_t total_codes = 0U;
         for (std::uint32_t i = 0U; i < ma.num_projs; ++i)
           total_codes += (static_cast<std::uint64_t>(ma.outputs[i]) * ma.w[0].k) / 2U;
         if (total_codes >= (2ULL << 20U)) {
-          ok = TryLaunchAffineClusterMulti<__nv_bfloat16>(ma, device.sms, s, orders, num_orders);
+          ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 1, false>(ma, device.sms, s, orders,
+                                                                    num_orders);
         } else if (shared_order) {
           ok = TryLaunchAffinePersistentMulti<__half, 1, false>(ma, device.sms, s, order0);
         }
-      } else if (!offset && shared_order) {
-        ok = groups == 2U
-                 ? TryLaunchAffinePersistentMulti<__half, 2, false>(ma, device.sms, s, order0)
-                 : TryLaunchAffinePersistentMulti<__half, 4, false>(ma, device.sms, s, order0);
+      } else if (!offset && shared_order && groups == 4U) {
+        ok = TryLaunchAffinePersistentMulti<__half, 4, false>(ma, device.sms, s, order0);
       }
     }
   }

@@ -6192,6 +6192,105 @@ TEST_F(DecodeGpuTest, AffineVectorMultiMatchesSeparate) {
   run_case(2, {512, 256, 0}, {32, 64, 0}, {384, 135, 0}, true, {1, 3, 4});
 }
 
+TEST_F(DecodeGpuTest, AffineClusterMultiGroup64Bf16MatchesSeparate) {
+  // Track 2W: exercises non-persistent AffineClusterMultiKernel<__nv_bfloat16, 2, true>
+  // with 2, 3, and 4 projections of mixed N (including narrow beta/alpha N=32, 48
+  // alongside qkv N=10240 and gate N=5120), rows=1..8, and 4 distinct act-order
+  // permutation maps.
+  const auto run_g64 = [&](std::uint64_t k, std::uint32_t num_projs,
+                           std::array<std::uint64_t, 4> full_ns,
+                           std::array<std::uint64_t, 4> firsts,
+                           std::array<std::uint64_t, 4> outs,
+                           std::initializer_list<std::uint64_t> row_counts, bool require_bit_exact,
+                           DecoderId decoder = DecoderId::kAffineSplit) {
+    std::array<std::unique_ptr<DeviceWeight>, 4> ws;
+    for (std::uint32_t i = 0; i < num_projs; ++i) {
+      ws[i] = Upload(
+          MakeWeight(decoder, k, full_ns[i], 1, rng_, false, 2, 64, 4, false));
+    }
+    const std::uint64_t scratch_bytes =
+        std::max<std::uint64_t>(
+            decode::AffineMultiVectorScratch(ws[0]->weight().format, k, 8, num_projs), 4096);
+    const Buffer scratch(scratch_bytes);
+    for (const std::uint64_t rows : row_counts) {
+      SCOPED_TRACE(std::format("k={} projs={} rows={} permuted={}", k, num_projs, rows,
+                               decoder == DecoderId::kAffinePermuted));
+      const Inputs x = MakeInputs(rows, k, rng_);
+      std::array<std::unique_ptr<Buffer>, 4> y_sep;
+      std::array<std::unique_ptr<Buffer>, 4> y_multi;
+      decode::MultiProduct mp;
+      mp.num_projs = num_projs;
+      mp.x = x.device->as<float>();
+      mp.rows = rows;
+      mp.x_stride = x.stride;
+      mp.scratch = scratch.as<void>();
+      mp.scratch_bytes = scratch_bytes;
+      mp.bf16_input_truncation = true;
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        y_sep[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+        y_multi[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+        decode::Product sp{};
+        sp.weight = ws[i]->weight();
+        sp.first = firsts[i];
+        sp.outputs = outs[i];
+        sp.x = x.device->as<float>();
+        sp.rows = rows;
+        sp.x_stride = x.stride;
+        sp.y = y_sep[i]->as<float>();
+        sp.y_stride = outs[i];
+        sp.scratch = scratch.as<void>();
+        sp.scratch_bytes = scratch_bytes;
+        sp.vector_path = (arch_ == 121) ? decode::VectorPath::kTiles : decode::VectorPath::kAutoRows;
+        if (require_bit_exact && arch_ == 121) {
+          sp.vector_split = 1;
+          sp.vector_cluster = 1;
+        }
+        sp.bf16_input_truncation = true;
+        auto s = decode::RunVector(sp, nullptr);
+        ASSERT_TRUE(s.has_value()) << s.error();
+        mp.weights[i] = ws[i]->weight();
+        mp.first[i] = firsts[i];
+        mp.outputs[i] = outs[i];
+        mp.y[i] = y_multi[i]->as<float>();
+        mp.y_stride[i] = outs[i];
+      }
+      auto ms = decode::RunVectorMulti(mp, nullptr);
+      ASSERT_TRUE(ms.has_value()) << ms.error();
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        const auto a = y_sep[i]->Get<float>();
+        const auto b = y_multi[i]->Get<float>();
+        if (require_bit_exact) {
+          for (std::size_t j = 0; j < a.size(); ++j) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(a[j]), std::bit_cast<std::uint32_t>(b[j]))
+                << "proj=" << i << " idx=" << j << " a=" << a[j] << " b=" << b[j];
+          }
+        } else {
+          double max_diff = 0.0;
+          double max_mag = 1.0;
+          for (std::size_t j = 0; j < a.size(); ++j) {
+            max_diff = std::max(max_diff, std::abs(static_cast<double>(a[j]) - b[j]));
+            max_mag = std::max(max_mag, std::abs(static_cast<double>(a[j])));
+          }
+          ASSERT_LE(max_diff, 1e-4 * max_mag + 1e-5) << "proj=" << i;
+        }
+      }
+    }
+  };
+  // K=1024 (chunks=8 < 32 => cluster=1 in both kernels): 100% bit-exact match
+  // for 2, 3, and 4 projections across rows=1..8 with mixed/narrow N.
+  run_g64(1024, 2, {512, 48, 0, 0}, {0, 0, 0, 0}, {512, 48, 0, 0}, {1, 2, 3, 4, 5, 6, 7, 8}, true);
+  run_g64(1024, 3, {512, 135, 32, 0}, {0, 16, 0, 0}, {512, 119, 32, 0}, {1, 2, 4, 8}, true);
+  run_g64(1024, 4, {1024, 512, 48, 32}, {0, 0, 0, 0}, {1024, 512, 48, 32},
+          {1, 2, 3, 4, 5, 6, 7, 8}, true);
+  // 4 distinct act-order permutation maps with heterogeneous N, bit-exact at K=1024.
+  run_g64(1024, 4, {512, 256, 48, 32}, {0, 0, 0, 0}, {512, 256, 48, 32}, {1, 2, 4}, true,
+          DecoderId::kAffinePermuted);
+  // Real GDN shape (qkv=10240, gate=5120, beta=48, alpha=32) at K=2048:
+  // triggers >4 MiB L2::evict_first cold-weight streaming on qkv/gate alongside
+  // narrow beta/alpha.
+  run_g64(2048, 4, {10240, 5120, 48, 32}, {0, 0, 0, 0}, {10240, 5120, 48, 32}, {1, 2, 4}, false);
+}
+
 TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
   // Exercises fused act-order gather+prepare (AffinePrepareKernel with order),
   // single-part BF16/F16 zero-point decode, shared & distinct GLU orders, and
