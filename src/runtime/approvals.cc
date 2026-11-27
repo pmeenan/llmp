@@ -2749,10 +2749,11 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kQualified},
-    // Gemma 4 12B Q4_K_M (Track1-Post02aa821e t1-02aa821e-spark on spark @ 02aa821e,
-    // docs/experiments/m35-perf-audit/track1-post02aa821e-rerun.md: 4/4 speed blocks prefill_8k
-    // 1.1190x, decode_8k 2.9559x faster; 1/4 batch blocks early_stop_block1 on c4_decode 0.9263x
-    // < 0.9600x, c1/c2_decode 1.5727x/1.5138x, c4_wall 1.0177x, cache_n_violations=0).
+    // Gemma 4 12B Q4_K_M (Track2G t2g-g4-12b-q4km-abba on spark @ 12e77532,
+    // docs/experiments/m35-perf-audit/track2g-gemma4-12b-q4km-qualify.md: n=4 dual ABBA vs
+    // llama.cpp v1.0.0, cache_n_violations=0, diagnostic greedy_ok=false, --equiv-bound 0.01:
+    // QUALIFIED — 8/8 faster: prefill_8k 1.1130x, decode_8k 2.9121x, c1/c2/c4_decode
+    // 1.7029x/1.9884x/1.4259x, c1/c2/c4_wall 1.6627x/1.7978x/1.4061x).
     Approval{.name = "gemma-4-12b-it-q4_k_m",
              .label = "Gemma4 12B",
              .architecture = "gemma4",
@@ -2764,7 +2765,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
