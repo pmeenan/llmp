@@ -4196,6 +4196,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return kMxfp8SwizzleName;
       case LlmpOp::kMxfp8Gemm:
         return kMxfp8GemmName;
+      case LlmpOp::kMxfp8GemmAdd:
+        return kMxfp8GemmAddName;
       case LlmpOp::kMxfp8MoeQuantize:
         return kMxfp8MoeQuantizeName;
       case LlmpOp::kMxfp8MoeSwizzle:
@@ -6640,6 +6642,8 @@ bool Lowering::Direct(NodeId id) const {
              Selected(id) == kDsv4QHeadName;
     case FusedKind::kMatMulGlu:
       return Selected(id).starts_with("llmp.vecq");
+    case FusedKind::kMatMulAdd:
+      return Selected(id) == kMxfp8GemmAddName;
     default:
       return false;
   }
@@ -8402,6 +8406,25 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       }
       return {};
     }
+    case FusedKind::kMatMulAdd: {
+      const ir::TensorDesc& w = desc(0);
+      const ir::TensorDesc& x = desc(1);
+      if (Selected(id) != kMxfp8GemmAddName || w.format.encoding != Encoding::kMxfp8)
+        return Refused("unexpected fused MatMulAdd implementation");
+      ggml_tensor* codes = Part(n.src[0], format::PartRole::kCodes);
+      ggml_tensor* scales = Part(n.src[0], format::PartRole::kBlockScales);
+      if (codes == nullptr || scales == nullptr) return Refused("an MXFP8 product's parts");
+      if (!ir::PreparedRows(x.format)) return Refused("an MXFP8 product of an unprepared input");
+      const bool imported_atoms = w.format.layout == format::Layout::kScaleAtoms;
+      ggml_tensor* swizzled = imported_atoms ? scales : Mxfp8Swizzle(c_, scales);
+      ggml_tensor* t =
+          Mxfp8GemmAdd(c_, src(1), codes, swizzled, src(2), static_cast<std::int64_t>(x.ne(1)));
+      if (!imported_atoms) Node(swizzled, id);
+      Node(t, id);
+      set(0, t);
+      if (!imported_atoms) Inside(swizzled, n.out[0], Round(ggml_nbytes(t), 256));
+      return {};
+    }
     case FusedKind::kMatMulGlu: {
       // llmp.vecq's GLU form: up's product with gate's (weights, then gate).
       const ir::TensorDesc& x = desc(2);
@@ -9343,7 +9366,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       // implementation the selected source owns (MakeSelected validates it).
       if (n.key == ir::Fused(FusedKind::kMatMulAdd) || n.key == ir::Fused(FusedKind::kGluMatMul)) {
         const auto selected = planned_implementation(graph, n);
-        if (n.key == ir::Fused(FusedKind::kMatMulAdd) && selected == kMulMatAddFused) return true;
+        if (n.key == ir::Fused(FusedKind::kMatMulAdd) &&
+            (selected == kMulMatAddFused || selected == kMxfp8GemmAddName))
+          return true;
         return !selected.empty() && options_.selected_source != nullptr &&
                options_.selected_source->Owns(selected);
       }
@@ -9990,7 +10015,7 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     add(leaf(n.out[0], GGML_TYPE_F32));
     total += Round(static_cast<std::uint64_t>(QsaTopKRow(p.width)) * q.ne(2) * sizeof(std::int32_t),
                    256);
-  } else if (n.key == ir::Primitive(Op::kMatMul)) {
+  } else if (n.key == ir::Primitive(Op::kMatMul) || n.key == ir::Fused(FusedKind::kMatMulAdd)) {
     const ir::TensorDesc& w = graph.tensor(n.src[0]);
     total = Round(planner::RootBytes(graph.tensor(n.out[0])).value_or(0), 256) +
             (w.format.layout == format::Layout::kScaleAtoms
@@ -10285,7 +10310,7 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
         made.key == ir::Primitive(Op::kGatedDeltaNet) ||
         made.key == ir::Fused(FusedKind::kSsmScan) || made.key == ir::Fused(FusedKind::kSsmChunk) ||
         made.key == ir::Fused(FusedKind::kGdnChunk) ||
-        (made.key == ir::Primitive(Op::kMatMul) &&
+        ((made.key == ir::Primitive(Op::kMatMul) || made.key == ir::Fused(FusedKind::kMatMulAdd)) &&
          graph.tensor(made.src[0]).format.encoding == Encoding::kMxfp8 &&
          ir::PreparedRows(graph.tensor(made.src[1]).format)) ||
         (made.key == ir::Primitive(Op::kMatMulId) &&

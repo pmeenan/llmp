@@ -414,6 +414,11 @@ constexpr std::array<Rule, 3> kMxfp8Gemm = {
     {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kMxfp8, .layouts = kAtoms},
      {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kMxfp8GemmAdd = {
+    {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
+     {.operand = 1, .encodings = kMxfp8, .layouts = kAtoms},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kMxfp8Experts = {
     {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -3190,6 +3195,13 @@ bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
          (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) ==
              (ex::kFp8Mma | ex::kBlockScaledMma) &&
          q.rows > static_cast<std::uint64_t>(kMxfp8VecWaveColumns) && q.k % 128 == 0;
+}
+// llmp.mxfp8.gemm_add.cutlass: MXFP8 GEMM with fused F32 residual epilogue.
+bool AcceptsMxfp8GemmAdd(const ex::CapabilityQuery& q) {
+  if (!AcceptsMxfp8Gemm(q) || q.n == 0 || q.n % 4 != 0) return false;
+  const auto* c = Operand(q, 2);
+  return c != nullptr && c->encoding == Encoding::kF32 && c->layout == Layout::kDense &&
+         KnownAligned(*c, 16) && NativePacked(*c, sizeof(float));
 }
 // llmp.nvfp4.gemm.cutlass: only where the stage's policy names the
 // checkpoint's declared W4A4 (planner/policy.h ProductPolicy::
@@ -6068,6 +6080,8 @@ constexpr ex::Capability SpatialTiled() {
 }
 constexpr std::array<std::string_view, 2> kSpatialConvSteps = {"ggml.conv2d.f32", "ggml.add"};
 constexpr std::array<std::string_view, 2> kMxfp8GemmSteps = {kMxfp8SwizzleName, kMxfp8GemmName};
+constexpr std::array<std::string_view, 2> kMxfp8GemmAddSteps = {kMxfp8SwizzleName,
+                                                                kMxfp8GemmAddName};
 constexpr std::array<std::string_view, 5> kMxfp8ExpertsSteps = {
     kMoeRouteName, kMxfp8MoeQuantizeName, kMxfp8MoeSwizzleName, kMxfp8MoeGemmName,
     kMxfp8MoeUnsortName};
@@ -6513,6 +6527,12 @@ const std::array kEntries = {
                                 kMxfp8GemmSteps),
                             ex::kFp8Mma | ex::kBlockScaledMma),
           "; selectable on sm_121 past 16 columns, K of whole 128-value rows"},
+    Entry{kMxfp8GemmAddName,
+          NativeBlockScaled(Cap(F(FusedKind::kMatMulAdd), kMxfp8GemmAdd, &AcceptsMxfp8GemmAdd,
+                                false, {}, 4, {}, 0, kMxfp8GemmAddSteps),
+                            ex::kFp8Mma | ex::kBlockScaledMma),
+          "; selectable on sm_121 past 16 columns, K of whole 128-value rows, N % 4 == 0, "
+          "fused F32 residual epilogue"},
     Entry{
         kMxfp8ExpertsName,
         NativeBlockScaled(Cap(P(Op::kMatMulId), kMxfp8Experts, &AcceptsMxfp8Experts, false, {}, 4,

@@ -92,6 +92,7 @@ struct Gemm {
   const void* a_scales = nullptr;  // swizzled
   const void* b = nullptr;         // codes, n rows of k
   const void* b_scales = nullptr;  // swizzled
+  const void* c = nullptr;         // optional F32 residual, m rows of n (D = acc + C; F32 D only)
   void* d = nullptr;               // m rows of n
   bool bf16 = false;               // D in BF16, else F32
   // Device scratch of Scratch(gemm) bytes, 256-byte aligned: CUTLASS's

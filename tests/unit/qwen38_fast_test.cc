@@ -323,6 +323,8 @@ class Qwen38FastTest : public ::testing::Test {
           return kg::kMxfp8SwizzleName;
         case kg::LlmpOp::kMxfp8Gemm:
           return kg::kMxfp8GemmName;
+        case kg::LlmpOp::kMxfp8GemmAdd:
+          return kg::kMxfp8GemmAddName;
         case kg::LlmpOp::kNvfp4Gemm:
           return kg::kNvfp4GemmName;
         case kg::LlmpOp::kMxfp8MulMatVec:
@@ -568,6 +570,8 @@ class Qwen38FastTest : public ::testing::Test {
         return kg::CheckMxfp8Swizzle(node).has_value();
       case kg::LlmpOp::kMxfp8Gemm:
         return kg::CheckMxfp8Gemm(node).has_value();
+      case kg::LlmpOp::kMxfp8GemmAdd:
+        return kg::CheckMxfp8GemmAdd(node).has_value();
       case kg::LlmpOp::kNvfp4Gemm:
         return kg::CheckNvfp4Gemm(node).has_value();
       case kg::LlmpOp::kHcPrep:
@@ -650,7 +654,12 @@ class Qwen38FastTest : public ::testing::Test {
         co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
         for (const auto id : staged)
           step.inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
-        const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+        const pl::DeviceFacts device{
+            .device_class = "sm_121",
+            .arch = 121,
+            .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma |
+                        llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
+                        llmp::execution::kBlockScaledMma};
         auto plan = pl::Plan(step.graph.Clone(), *registry_, device, policy,
                              {.staged = staged, .written = &kg::WrittenBytes});
         EXPECT_TRUE(plan) << (plan ? "" : plan.error().detail);
@@ -724,7 +733,12 @@ class Qwen38FastTest : public ::testing::Test {
       for (const ir::TensorId id : staged) {
         step.inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
       }
-      const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+      const pl::DeviceFacts device{.device_class = "sm_121",
+                                   .arch = 121,
+                                   .features = llmp::execution::kBf16Mma |
+                                               llmp::execution::kInt8Mma |
+                                               llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
+                                               llmp::execution::kBlockScaledMma};
       pl::Policy p = policy;
       pl::Canonicalize(p);
       auto plan = pl::Plan(step.graph.Clone(), *registry_, device, p,
@@ -860,6 +874,105 @@ TEST_F(Qwen38FastTest, TheMxfp8ProductIsTheProductOfItsQuantizedOperands) {
     std::vector<float> as_f32(got16.size());
     std::ranges::transform(got16, as_f32.begin(), FromBf16);
     ExpectNear(as_f32, want, 1e-5, "BF16 product " + what);
+  }
+}
+
+TEST_F(Qwen38FastTest, Mxfp8GemmAddResidualEpilogue) {
+  int major = 0;
+  int minor = 0;
+  const bool on_sm121 =
+      mx::Available() &&
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess &&
+      (major * 10 + minor) == 121;
+  for (const auto [k, n, t] : std::array<std::array<std::int64_t, 3>, 3>{
+           {{256, 128, 33}, {512, 256, 129}, {640, 256, 65}}}) {
+    const std::string what =
+        "k " + std::to_string(k) + " n " + std::to_string(n) + " t " + std::to_string(t);
+    const std::vector<float> x_h =
+        Normal(static_cast<std::uint64_t>(k + n + t), static_cast<std::size_t>(k * t), 2.0f);
+    const std::vector<float> res_h =
+        Normal(static_cast<std::uint64_t>(k * 7 + n + t), static_cast<std::size_t>(n * t), 1.5f);
+    const Weights w = RandomWeights(static_cast<std::uint64_t>(n + 13), k, n);
+    ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_h);
+    ggml_tensor* res = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, n, t), res_h);
+    ggml_tensor* codes = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, k, n), w.codes);
+    ggml_tensor* scales = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I8, k / 32, n), w.scales);
+    ggml_tensor* q = kg::Mxfp8Quantize(c(), x);
+    ggml_tensor* swizzled = kg::Mxfp8Swizzle(c(), scales);
+    ggml_tensor* plain = kg::Mxfp8Gemm(c(), q, codes, swizzled, GGML_TYPE_F32, t);
+    ggml_tensor* fused = kg::Mxfp8GemmAdd(c(), q, codes, swizzled, res, t);
+    if (!on_sm121) {
+      // On non-sm_121 hosts, still validate descriptor checks with bound device addresses.
+      for (ggml_tensor* node : {q, swizzled, fused}) {
+        TensorArena::Bind(node, Allocate(ggml_nbytes(node)));
+      }
+      ASSERT_TRUE(kg::CheckMxfp8GemmAdd(fused).has_value()) << what;
+      ggml_tensor* bad_res = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, n, t),
+                                  std::vector<std::uint16_t>(static_cast<std::size_t>(n * t), 0));
+      ggml_tensor* bad = kg::Mxfp8GemmAdd(c(), q, codes, swizzled, bad_res, t);
+      TensorArena::Bind(bad, Allocate(ggml_nbytes(bad)));
+      EXPECT_FALSE(kg::CheckMxfp8GemmAdd(bad).has_value()) << what;
+      continue;
+    }
+    Run({plain, fused});
+    const auto got_plain = Download(plain);
+    const auto got_fused = Download(fused);
+    ASSERT_EQ(got_fused.size(), got_plain.size());
+    for (std::size_t i = 0; i < got_fused.size(); ++i) {
+      const float want = got_plain[i] + res_h[i];
+      EXPECT_EQ(std::bit_cast<std::uint32_t>(got_fused[i]), std::bit_cast<std::uint32_t>(want))
+          << what << " at " << i << " got " << got_fused[i] << " want " << want;
+    }
+  }
+  // Verify the planner fuses MatMul(mxfp8, x) + Add(residual) into llmp.mxfp8.gemm_add.cutlass
+  // on sm_121 via round 0 mxfp8_inputs + round 1 prepared_product_add for both kScaleAtoms and
+  // kSplit weights, and that WrittenBytes accounts for transient SwizzledScaleBytes on kSplit.
+  for (const auto layout : {llmp::format::Layout::kScaleAtoms, llmp::format::Layout::kSplit}) {
+    using llmp::format::Encoding;
+    using llmp::format::Layout;
+    ir::Builder b;
+    const auto w = b.Weight(
+        llmp::format::TensorFormat{
+            .encoding = Encoding::kMxfp8,
+            .layout = layout,
+            .shape = ir::ShapeOf({256, 128}),
+        },
+        ir::WeightRef{});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, 33})));
+    const auto res = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 33})));
+    const auto mm = b.MatMul(w, x);
+    const auto out = b.Add(mm, res);
+    b.Output(out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const pl::DeviceFacts device{.device_class = "sm_121",
+                                 .arch = 121,
+                                 .features = llmp::execution::kBf16Mma | llmp::execution::kInt8Mma |
+                                             llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
+                                             llmp::execution::kBlockScaledMma};
+    const pl::Policy policy = FastPolicy();
+    const std::vector<ir::TensorId> staged{x, res};
+    auto plan = pl::Plan(graph->Clone(), *registry_, device, policy,
+                         {.staged = staged, .written = &kg::WrittenBytes});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    bool found_gemm_add = false;
+    ir::TensorId gemm_add_out{};
+    for (const auto& step : plan->steps) {
+      if (registry_->at(step.implementation).name == kg::kMxfp8GemmAddName) {
+        found_gemm_add = true;
+        ASSERT_FALSE(step.nodes.empty());
+        gemm_add_out = plan->graph.node(step.nodes.front()).out[0];
+      }
+    }
+    EXPECT_TRUE(found_gemm_add);
+    ASSERT_TRUE(gemm_add_out.valid());
+    const std::uint64_t written = kg::WrittenBytes(plan->graph, gemm_add_out);
+    const auto round256 = [](std::uint64_t bytes) { return (bytes + 255U) / 256U * 256U; };
+    const std::uint64_t base_bytes = round256(128ULL * 33ULL * sizeof(float));
+    const std::uint64_t swizzle_bytes =
+        layout == Layout::kScaleAtoms ? 0ULL : round256(mx::SwizzledScaleBytes(128, 256));
+    EXPECT_EQ(written, base_bytes + swizzle_bytes);
   }
 }
 
@@ -2473,7 +2586,12 @@ TEST_F(Qwen38FastTest, LoweredConvertReadsStridedCacheViewsWithoutChangingStorag
       ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
       const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), {}};
       const std::vector staged{cache};
-      const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+      const pl::DeviceFacts device{.device_class = "sm_121",
+                                   .arch = 121,
+                                   .features = llmp::execution::kBf16Mma |
+                                               llmp::execution::kInt8Mma |
+                                               llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
+                                               llmp::execution::kBlockScaledMma};
       auto plan =
           pl::Plan(graph->Clone(), *registry_, device, {},
                    {.staged = staged, .written = &kg::WrittenBytes, .within = &kg::WithinRoot});
@@ -2756,7 +2874,12 @@ TEST_F(Qwen38FastTest, QsaStreamingSelectedPlansPreserveMeansRotationAndReplay) 
       for (const auto& in : step.inputs) staged.push_back(in.tensor);
       const pl::StepShape token{
           .segments = {{.rows = rows, .past = past, .read_cells = cells, .outputs = rows}}};
-      const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+      const pl::DeviceFacts device{.device_class = "sm_121",
+                                   .arch = 121,
+                                   .features = llmp::execution::kBf16Mma |
+                                               llmp::execution::kInt8Mma |
+                                               llmp::execution::kFp8Mma | llmp::execution::kFp4Mma |
+                                               llmp::execution::kBlockScaledMma};
       auto plan = pl::Plan(step.graph.Clone(), *registry_, device, {},
                            {.staged = staged,
                             .written = &kg::WrittenBytes,
@@ -4122,9 +4245,9 @@ struct Environment {
     ASSERT_TRUE(handle) << (handle ? "" : handle.error().detail);
     cublas = std::move(*handle);
     static_cast<void>(llmp::kernels::RegisterBuildKernels());
-    auto made_backend =
-        kg::GgmlBackend::Create(0, *execution, stream, declared ? nullptr : cublas.get(),
-                                {.lower = {.index_scratch_limit = 1U << 20}, .lanes = lanes});
+    auto made_backend = kg::GgmlBackend::Create(
+        0, *execution, stream, declared ? nullptr : cublas.get(),
+        {.lower = {.index_scratch_limit = 1U << 20}, .selected = {}, .lanes = lanes});
     ASSERT_TRUE(made_backend) << (made_backend ? "" : made_backend.error());
     backend = std::move(*made_backend);
     const auto available = llmp::platform::AvailableMemoryBytes();
@@ -4715,8 +4838,8 @@ TEST_F(SelectedHcStepProgramTest, LaneScratchUsesTheReservedTailWithoutDuplicati
   for (std::uint32_t lane = 1; lane <= lanes.count; ++lane)
     EXPECT_EQ(context.scratch_size(lane).value(), kLaneScratch);
   static_cast<void>(llmp::kernels::RegisterBuildKernels());
-  auto independent =
-      kg::GgmlBackend::Create(0, *e.execution, e.stream, e.cublas.get(), {.lanes = lanes});
+  auto independent = kg::GgmlBackend::Create(0, *e.execution, e.stream, e.cublas.get(),
+                                             {.selected = {}, .lanes = lanes});
   ASSERT_TRUE(independent);
   ASSERT_TRUE((*independent)->SizeLanes(kLaneScratch));
   const auto too_small =
@@ -4733,7 +4856,8 @@ TEST_F(SelectedHcStepProgramTest, LaneConfigurationRefusesPartialFundingAndBindi
   ASSERT_NO_FATAL_FAILURE(e.Open());
   static_cast<void>(llmp::kernels::RegisterBuildKernels());
   auto create = [&](kn::LaneConfiguration lanes) {
-    return kg::GgmlBackend::Create(0, *e.execution, e.stream, e.cublas.get(), {.lanes = lanes});
+    return kg::GgmlBackend::Create(0, *e.execution, e.stream, e.cublas.get(),
+                                   {.selected = {}, .lanes = lanes});
   };
   EXPECT_FALSE(create({.count = 2}));
   auto backend = create({.count = 4});

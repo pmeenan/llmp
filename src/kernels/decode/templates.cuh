@@ -211,11 +211,37 @@ __device__ __forceinline__ std::uint32_t StagedOutput(std::uint32_t block, std::
   return ((block / kBlocksPerAtom) * kStagedRows) + ((block % kBlocksPerAtom) * Span) +
          (slot % Span) + (32U * (slot / Span));
 }
+// Traits for the block-scaled scale-atom decoders (Nvfp4Atoms, Mxfp8Atoms)
+// that share CUTLASS's 128 x 4 (512-byte) scale atoms.
+template <class D>
+struct StagedAtomsTraits;
+
+template <>
+struct StagedAtomsTraits<Nvfp4Atoms> {
+  static constexpr std::uint32_t kScaleBlock = kNvfp4Block;
+  static constexpr std::uint32_t kSegBytes = 8U;
+  using CodeWord = uint2;
+  __device__ __forceinline__ static CodeWord ZeroCode() { return make_uint2(0U, 0U); }
+  __device__ __forceinline__ static float Scale(std::uint32_t b) { return Ue4m3(b); }
+  __device__ __forceinline__ static std::uint32_t ScaleIndex(std::uint32_t seg) { return seg; }
+};
+
+template <>
+struct StagedAtomsTraits<Mxfp8Atoms> {
+  static constexpr std::uint32_t kScaleBlock = kMxfp8Block;
+  static constexpr std::uint32_t kSegBytes = 16U;
+  using CodeWord = uint4;
+  __device__ __forceinline__ static CodeWord ZeroCode() { return make_uint4(0U, 0U, 0U, 0U); }
+  __device__ __forceinline__ static float Scale(std::uint32_t b) { return E8m0(b); }
+  __device__ __forceinline__ static std::uint32_t ScaleIndex(std::uint32_t seg) { return seg / 2U; }
+};
+
 // Stages block `block`'s rows of `p` (rows from `first`, a multiple of 128).
-template <int Span>
+template <class D, int Span>
 __device__ __forceinline__ void StageAtoms(const Operand& p, std::uint32_t first,
                                            std::uint32_t block, std::uint8_t* to) {
-  const auto atoms = static_cast<std::uint32_t>(p.k / (kNvfp4Block * kAtomBlocks));
+  constexpr std::uint32_t kScaleBlock = StagedAtomsTraits<D>::kScaleBlock;
+  const auto atoms = static_cast<std::uint32_t>(p.k / (kScaleBlock * kAtomBlocks));
   const std::uint32_t base = first + StagedOutput<Span>(block, 0);
   const std::uint8_t* from = p.scales +
                              (static_cast<std::uint64_t>(base / kStagedRows) * atoms * kAtomBytes) +
@@ -249,29 +275,31 @@ __device__ __forceinline__ void StageAtoms(const Operand& p, std::uint32_t first
     }
   }
 }
-// A staged block's rows and regions in shared memory: 4 · Span rows of K / 16 bytes.
+// A staged block's rows and regions in shared memory: 4 · Span rows of K / kScaleBlock bytes.
+template <class D = Nvfp4Atoms>
 LLMP_DECODE_HD constexpr std::uint64_t StagedBytes(std::uint64_t k, int span, int regions) {
   return static_cast<std::uint64_t>(regions) * 4U * static_cast<std::uint64_t>(span) *
-         (k / kNvfp4Block);
+         (k / StagedAtomsTraits<D>::kScaleBlock);
 }
 
 // The staged sums (F7f round 3). Each warp takes Outs output rows (slots
 // warp + 8 · o) of Regions weights (2: a GLU's gate and up, one output row
 // each), Cols input rows. A lane's codes are fetched Depth segments ahead
-// of their sums, double-buffered (2 · Depth 8-byte loads a weight row in
-// flight a lane), and the first Depth are fetched before the block stages
-// its scales, so the staging round trip overlaps the first code loads. Each
-// output row's sum is the decoders' fmaf sequence (a lane's segments in k
-// order, a segment's 16 values in order, then WarpSum): Nvfp4Atoms' bits.
+// of their sums, double-buffered, and the first Depth are fetched before the
+// block stages its scales, so the staging round trip overlaps the first code
+// loads. Each output row's sum is the decoders' fmaf sequence (a lane's
+// segments in k order, a segment's 16 values in order, then WarpSum):
+// Nvfp4Atoms' or Mxfp8Atoms' bits.
 //
 // Staged false (round 4): no staging prologue or barrier; each lane fetches
 // its segments' scale bytes from the atoms in global memory with their
 // codes, Depth segments ahead. A block's warps still take rows that share
 // atom sectors, so a sector one warp misses on is in L1 for the others.
-template <int Span, int Cols, int Outs, int Regions, int Depth, bool Staged = true>
+template <class D, int Span, int Cols, int Outs, int Regions, int Depth, bool Staged = true>
 __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Args a) {
   static_assert(Span * 4 == kVectorWarps * Outs && Depth >= 1);
   static_assert(Regions == 1 || Regions == 2);
+  using Traits = StagedAtomsTraits<D>;
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
   // StagedAtomsFit: whole atoms, so every slot's output exists.
@@ -288,7 +316,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
     }
   }
   const std::uint32_t segs = a.w.k / kSegment;
-  const std::uint32_t blocks = a.w.k / kNvfp4Block;  // a staged row's scale bytes
+  const std::uint32_t blocks = a.w.k / Traits::kScaleBlock;  // a staged row's scale bytes
   // A slot's scale row: slot = row % Span + Span · ((row % 128) / 32), the
   // same for every region (each region's base rows are multiples of 128).
   const std::uint8_t* scale[Regions][Outs];
@@ -304,9 +332,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
       }
     }
   }
-  // A fetched segment: its 8 code bytes and (Staged false) its scale byte.
+  // A fetched segment: its code bytes and (Staged false) its scale byte.
   struct Fetched {
-    uint2 c;
+    typename Traits::CodeWord c;
     std::uint32_t s;
   };
   // The Depth segments at, at + 32, ... of every row; Guarded past K (the
@@ -321,12 +349,15 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
       for (int r = 0; r < Regions; ++r) {
 #pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          c[u][r][o].c = in ? __ldg(reinterpret_cast<const uint2*>(code[r][o] + (seg * 8U)))
-                            : make_uint2(0U, 0U);
+          c[u][r][o].c = in ? __ldg(reinterpret_cast<const typename Traits::CodeWord*>(
+                                  code[r][o] + (seg * Traits::kSegBytes)))
+                            : Traits::ZeroCode();
           if constexpr (!Staged) {
             const Operand& p = r == 0 ? a.w : a.w2;
             const std::uint32_t first = r == 0 ? a.first : a.first2;
-            c[u][r][o].s = in ? Byte(p.scales + AtomOffset(first + n[o], seg, blocks)) : 0U;
+            c[u][r][o].s =
+                in ? Byte(p.scales + AtomOffset(first + n[o], Traits::ScaleIndex(seg), blocks))
+                   : 0U;
           }
         }
       }
@@ -344,8 +375,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
   if constexpr (Staged) {
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
-      StageAtoms<Span>(r == 0 ? a.w : a.w2, r == 0 ? a.first : a.first2, blockIdx.x,
-                       StagedScales() + StagedBytes(a.w.k, Span, r));
+      StageAtoms<D, Span>(r == 0 ? a.w : a.w2, r == 0 ? a.first : a.first2, blockIdx.x,
+                          StagedScales() + StagedBytes<D>(a.w.k, Span, r));
     }
     __syncthreads();
   }
@@ -359,18 +390,18 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
     }
   }
   const float* x2 = Regions == 2 && a.x2 != nullptr ? a.x2 : a.x;
-  // A segment's block scales, decoded (Ue4m3 branches on NaN codes, so a
-  // group's scales are decoded before its sums, which stay branch-free).
+  // A segment's block scales, decoded before its sums so the sums stay branch-free.
   const auto scales = [&](std::uint32_t seg, const Fetched(&c)[Regions][Outs],
                           float (&sc)[Regions][Outs]) {
+    const std::uint32_t si = Traits::ScaleIndex(seg);
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
 #pragma unroll
       for (int o = 0; o < Outs; ++o) {
         if constexpr (Staged) {
-          sc[r][o] = Ue4m3(scale[r][o][seg]);
+          sc[r][o] = Traits::Scale(scale[r][o][si]);
         } else {
-          sc[r][o] = Ue4m3(c[r][o].s);
+          sc[r][o] = Traits::Scale(c[r][o].s);
         }
       }
     }
@@ -380,7 +411,42 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
   // sums carry no branch.
   const auto sum = [&](std::uint32_t seg, const Fetched(&c)[Regions][Outs],
                        const float (&sc)[Regions][Outs]) {
-    if constexpr (Regions * Outs >= 8) {
+    if constexpr (std::is_same_v<D, Mxfp8Atoms>) {
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        float4 xa[Cols];
+        float4 xb[Cols];
+#pragma unroll
+        for (int t = 0; t < Cols; ++t) {
+          const std::uint64_t row = static_cast<std::uint32_t>(t) < a.rows ? t : 0U;
+          const std::uint64_t off = (row * a.x_stride) + (seg * kSegment);
+          xa[t] = __ldg(reinterpret_cast<const float4*>(a.x + off) + q);
+          if constexpr (Regions == 2) {
+            xb[t] = x2 != a.x ? __ldg(reinterpret_cast<const float4*>(x2 + off) + q) : xa[t];
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            const uint4 raw = c[r][o].c;
+            const std::uint32_t word = q == 0 ? raw.x : (q == 1 ? raw.y : (q == 2 ? raw.z : raw.w));
+            float w4[4];
+            UnpackE4m3x4(word, sc[r][o], w4);
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              const float4 x = (r == 0) ? xa[t] : xb[t];
+              float s = acc[r][o][t];
+              s = fmaf(w4[0], x.x, s);
+              s = fmaf(w4[1], x.y, s);
+              s = fmaf(w4[2], x.z, s);
+              s = fmaf(w4[3], x.w, s);
+              acc[r][o][t] = s;
+            }
+          }
+        }
+      }
+    } else if constexpr (Regions * Outs >= 8) {
 #if defined(LLMP_PRECISION_E2M1_CVT)
       __half2 sc2[Regions][Outs];
 #pragma unroll
@@ -770,6 +836,92 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       }
       seg = segs;
     }
+  } else if constexpr ((std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms>) &&
+                       Depth == 1) {
+    // Low-register double-buffered MXFP8 path: keep packed uint4 E4M3 codes
+    // and decoded E8M0 scale in registers (20 regs for Outs=4 instead of 64
+    // floats) and share each x float4 load across all Outs output rows. Exact
+    // same fmaf sequence per (o, t), bit for bit.
+    const float* xrow[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      xrow[t] = (static_cast<std::uint32_t>(t) < a.rows)
+                    ? (a.x + (static_cast<std::uint64_t>(t) * a.x_stride))
+                    : nullptr;
+    }
+    const std::uint8_t* wdata[Outs];
+    const std::uint8_t* wscale[Outs];
+    const std::uint64_t nblocks = a.w.k / kMxfp8Block;
+#pragma unroll
+    for (int o = 0; o < Outs; ++o) {
+      wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes);
+      wscale[o] = a.w.scales + (static_cast<std::uint64_t>(row[o]) * nblocks);
+    }
+    const auto load_scale = [&](int o, std::uint32_t s_seg) {
+      if constexpr (std::is_same_v<D, Mxfp8Atoms>) {
+        return E8m0(Byte(a.w.scales + AtomOffset(row[o], s_seg / 2U, nblocks)));
+      } else {
+        return E8m0(Byte(wscale[o] + (s_seg / 2U)));
+      }
+    };
+    if (seg < segs) {
+      uint4 cur_raw[Outs];
+      float cur_sc[Outs];
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        cur_raw[o] = __ldg(reinterpret_cast<const uint4*>(wdata[o] + (seg * 16U)));
+        cur_sc[o] = load_scale(o, seg);
+      }
+      for (; seg < segs; seg += 32U) {
+        const std::uint32_t next_seg = seg + 32U;
+        uint4 nxt_raw[Outs];
+        float nxt_sc[Outs];
+        if (next_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            nxt_raw[o] = __ldg(reinterpret_cast<const uint4*>(wdata[o] + (next_seg * 16U)));
+            nxt_sc[o] = load_scale(o, next_seg);
+          }
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          float4 xv[Cols];
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (xrow[t] != nullptr) {
+              xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
+            }
+          }
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            const std::uint32_t word =
+                q == 0 ? cur_raw[o].x
+                       : (q == 1 ? cur_raw[o].y : (q == 2 ? cur_raw[o].z : cur_raw[o].w));
+            float w4[4];
+            UnpackE4m3x4(word, cur_sc[o], w4);
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (xrow[t] != nullptr) {
+                float s = acc[o][t];
+                s = fmaf(w4[0], xv[t].x, s);
+                s = fmaf(w4[1], xv[t].y, s);
+                s = fmaf(w4[2], xv[t].z, s);
+                s = fmaf(w4[3], xv[t].w, s);
+                acc[o][t] = s;
+              }
+            }
+          }
+        }
+        if (next_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            cur_raw[o] = nxt_raw[o];
+            cur_sc[o] = nxt_sc[o];
+          }
+        }
+      }
+    }
+    seg = segs;
   } else if constexpr (std::is_same_v<D, Q8_0Blocks> && Depth == 1) {
     // Low-register double-buffered Q8_0 path: keep packed uint4 int8 codes
     // (16 regs for Outs=4 instead of 64 floats) and float scales, sharing
@@ -1985,6 +2137,10 @@ constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
     if (cols == 2 || cols == 4) {
       return cols == 2 ? VectorOutsForm{2, 1} : VectorOutsForm{4, 1};
     }
+  } else if constexpr (std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms>) {
+    if (cols == 2 || cols == 4) {
+      return {4, 1};
+    }
   } else if constexpr (std::is_same_v<D, Nvfp4GgmlBlocks>) {
     // Q35-C9 (GGUF NVFP4, Qwen3.5-4B's and Qwen3.8 27B's shapes): 4 rows
     // 1.36-1.61x short, 1.47-1.79x long; 2 rows had no 1.05x form.
@@ -2017,7 +2173,8 @@ inline bool VectorOutsDevice() {
 
 template <class D, int Cols>
 constexpr std::uint32_t VectorOutsWarps(std::uint32_t outputs) {
-  if constexpr (Cols == 4 || std::is_same_v<D, AffineSplit>) {
+  if constexpr (Cols == 4 || std::is_same_v<D, AffineSplit> || std::is_same_v<D, Mxfp8Split> ||
+                std::is_same_v<D, Mxfp8Atoms>) {
     // Narrow matrices (e.g. N=256..2048 at Outs=4) underfill 48 SMs at 8
     // warps/block (16..64 blocks -> wave-tail imbalance). 2 warps/block for
     // N <= 2048 and 4 warps/block above keep 32..512+ blocks with full
@@ -2056,13 +2213,15 @@ inline std::uint64_t BlockSharedBytes() {
 // Whether a product over scale atoms can take the staged form (the atom
 // rows whole, the scales' lines aligned, the staged bytes within the
 // default shared memory): `regions` 2 for a GLU's two weights.
+template <class D = Nvfp4Atoms>
 inline bool StagedAtomsFit(const Args& a, int span, int regions) {
+  constexpr std::uint32_t kScaleBlock = StagedAtomsTraits<D>::kScaleBlock;
   const auto aligned = [](const Operand& p) {
     return (reinterpret_cast<std::uintptr_t>(p.scales) % 16U) == 0 &&
-           p.k % (kNvfp4Block * kAtomBlocks) == 0;
+           p.k % (kScaleBlock * kAtomBlocks) == 0;
   };
   return a.outputs > 0 && a.outputs % kStagedRows == 0 && a.first % kStagedRows == 0 &&
-         aligned(a.w) && StagedBytes(a.w.k, span, regions) <= BlockSharedBytes() &&
+         aligned(a.w) && StagedBytes<D>(a.w.k, span, regions) <= BlockSharedBytes() &&
          (regions == 1 || (a.first2 % kStagedRows == 0 && a.w2.k == a.w.k && aligned(a.w2)));
 }
 
@@ -2147,32 +2306,33 @@ inline constexpr int kStagedDepth = 2;
 inline constexpr std::uint32_t kStagedDepth1Blocks = 160;
 inline constexpr std::uint32_t kStagedGluMaxRows = 4;
 
-template <int Cols, int Outs, int Regions, int Depth>
+template <class D, int Cols, int Outs, int Regions, int Depth>
 Status LaunchStagedAtoms(const Args& a, Stream stream) {
   constexpr int kSpan = 2 * Outs;
   const dim3 grid((a.outputs / kStagedRows) * (32U / kSpan));
   auto* s = static_cast<cudaStream_t>(stream);
   if (AtomScalesGlobal()) {
-    StagedAtomsKernel<kSpan, Cols, Outs, Regions, Depth, false>
+    StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth, false>
         <<<grid, kVectorWarps * 32, AtomPadDiagnostic(), s>>>(a);
   } else {
-    const auto bytes = static_cast<std::size_t>(StagedBytes(a.w.k, kSpan, Regions));
-    StagedAtomsKernel<kSpan, Cols, Outs, Regions, Depth><<<grid, kVectorWarps * 32, bytes, s>>>(a);
+    const auto bytes = static_cast<std::size_t>(StagedBytes<D>(a.w.k, kSpan, Regions));
+    StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth>
+        <<<grid, kVectorWarps * 32, bytes, s>>>(a);
   }
   if constexpr (Regions == 2) return Launched("llmp.decode.vector_glu");
   return Launched(Outs == 1 ? "llmp.decode.vector" : "llmp.decode.vector_outs");
 }
-template <int Cols, int Outs, int Regions>
+template <class D, int Cols, int Outs, int Regions>
 Status LaunchStagedAtomsDepth(const Args& a, Stream stream) {
   switch (AtomDepthDiagnostic()) {
     case 1:
-      return LaunchStagedAtoms<Cols, Outs, Regions, 1>(a, stream);
+      return LaunchStagedAtoms<D, Cols, Outs, Regions, 1>(a, stream);
     case 2:
-      return LaunchStagedAtoms<Cols, Outs, Regions, 2>(a, stream);
+      return LaunchStagedAtoms<D, Cols, Outs, Regions, 2>(a, stream);
     case 8:
-      return LaunchStagedAtoms<Cols, Outs, Regions, 8>(a, stream);
+      return LaunchStagedAtoms<D, Cols, Outs, Regions, 8>(a, stream);
     case 4:
-      return LaunchStagedAtoms<Cols, Outs, Regions, 4>(a, stream);
+      return LaunchStagedAtoms<D, Cols, Outs, Regions, 4>(a, stream);
     default:
       break;
   }
@@ -2181,8 +2341,8 @@ Status LaunchStagedAtomsDepth(const Args& a, Stream stream) {
   // several input rows off the GB10 (the sm_86 screen's best there).
   const bool one_wave = (a.outputs / kStagedRows) * (32U / (2U * Outs)) < kStagedDepth1Blocks;
   if (!one_wave && (Cols == 1 || VectorOutsDevice()))
-    return LaunchStagedAtoms<Cols, Outs, Regions, kStagedDepth>(a, stream);
-  return LaunchStagedAtoms<Cols, Outs, Regions, 1>(a, stream);
+    return LaunchStagedAtoms<D, Cols, Outs, Regions, kStagedDepth>(a, stream);
+  return LaunchStagedAtoms<D, Cols, Outs, Regions, 1>(a, stream);
 }
 
 // The staged form of a product (Regions 1) or GLU (2) over atoms at Cols
@@ -2198,45 +2358,49 @@ Status LaunchStagedAtomsDepth(const Args& a, Stream stream) {
 // product narrowed to two (0.89-0.94x the split vector at three and four
 // rows, unstaged 0.96-0.98x; at eight and sixteen rows the same narrowed
 // form wins 1.4-1.9x and stays).
-template <int Cols, int Regions>
+template <class D, int Cols, int Regions>
 std::optional<Status> LaunchStagedAtomsForm(const Args& a, Stream stream) {
   const int forced = AtomOutsDiagnostic();
   int outs = forced >= 0 ? forced : StagedAtomsOuts(Cols, a.w.k);
   if (forced < 0) {
-    while (outs > 1 && !StagedAtomsFit(a, 2 * outs, Regions)) outs /= 2;
+    while (outs > 1 && !StagedAtomsFit<D>(a, 2 * outs, Regions)) outs /= 2;
     if (Regions == 2 && Cols <= 2 && outs == 1) return std::nullopt;
     if (Regions == 1 && Cols == 4 && outs == 2) return std::nullopt;
   }
-  if (outs <= 0 || a.rows == 0 || !StagedAtomsFit(a, 2 * outs, Regions)) return std::nullopt;
-  if (outs == 4) return LaunchStagedAtomsDepth<Cols, 4, Regions>(a, stream);
-  if (outs == 2) return LaunchStagedAtomsDepth<Cols, 2, Regions>(a, stream);
-  return LaunchStagedAtomsDepth<Cols, 1, Regions>(a, stream);
+  if (outs <= 0 || a.rows == 0 || !StagedAtomsFit<D>(a, 2 * outs, Regions)) return std::nullopt;
+  if (outs == 4) return LaunchStagedAtomsDepth<D, Cols, 4, Regions>(a, stream);
+  if (outs == 2) return LaunchStagedAtomsDepth<D, Cols, 2, Regions>(a, stream);
+  return LaunchStagedAtomsDepth<D, Cols, 1, Regions>(a, stream);
 }
 
-template <int Cols>
+template <class D, int Cols>
 std::optional<Status> LaunchAtomsVector(const Args& a, Stream stream) {
-  return LaunchStagedAtomsForm<Cols, 1>(a, stream);
+  return LaunchStagedAtomsForm<D, Cols, 1>(a, stream);
 }
 
 // A GLU over two atom weights, staged at one to four rows.
+template <class D>
 inline std::optional<Status> LaunchAtomsGlu(const Args& a, Stream stream) {
   if (a.rows == 0 || a.rows > kStagedGluMaxRows) return std::nullopt;
-  if (a.rows <= 1) return LaunchStagedAtomsForm<1, 2>(a, stream);
-  if (a.rows <= 2) return LaunchStagedAtomsForm<2, 2>(a, stream);
-  return LaunchStagedAtomsForm<4, 2>(a, stream);
+  if (a.rows <= 1) return LaunchStagedAtomsForm<D, 1, 2>(a, stream);
+  if (a.rows <= 2) return LaunchStagedAtomsForm<D, 2, 2>(a, stream);
+  return LaunchStagedAtomsForm<D, 4, 2>(a, stream);
 }
 
 template <class D, int Cols, class Schedule>
 Status LaunchVectorColumns(const Args& a, Stream stream) {
-  if constexpr (std::is_same_v<D, Nvfp4Atoms> && !Schedule::kProgrammatic) {
-    if (auto staged = LaunchAtomsVector<Cols>(a, stream)) return *staged;
+  if constexpr ((std::is_same_v<D, Nvfp4Atoms> || std::is_same_v<D, Mxfp8Atoms>) &&
+                !Schedule::kProgrammatic) {
+    if (auto staged = LaunchAtomsVector<D, Cols>(a, stream)) return *staged;
   }
   if constexpr ((!Schedule::kProgrammatic || std::is_same_v<D, Q8_0Blocks>) &&
                 (Cols == 2 || Cols == 4)) {
     constexpr VectorOutsForm kShort = VectorOutsOf<D>(Cols, false);
     constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
     constexpr std::uint32_t kMinBlocks =
-        (std::is_same_v<D, AffineSplit> || std::is_same_v<D, Q8_0Blocks>) ? 32U
+        (std::is_same_v<D, AffineSplit> || std::is_same_v<D, Q8_0Blocks> ||
+         std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms>)
+            ? 32U
         : Cols == 4 ? kVectorOutsMinBlocksCols4
                     : kVectorOutsMinBlocks;
     const auto wide = [&](int outs) {
@@ -2244,7 +2408,9 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
         if (a.w.bits != 4U) return false;
       }
       const std::uint32_t warps = VectorOutsWarps<D, Cols>(a.outputs);
-      const bool row_match = std::is_same_v<D, Q8_0Blocks> && Cols == 4
+      const bool row_match = (std::is_same_v<D, Q8_0Blocks> || std::is_same_v<D, Mxfp8Split> ||
+                              std::is_same_v<D, Mxfp8Atoms>) &&
+                                     Cols == 4
                                  ? (a.rows == 3U || a.rows == 4U)
                                  : (a.rows == static_cast<std::uint32_t>(Cols));
       return row_match &&
@@ -2292,8 +2458,9 @@ Status LaunchVectorGlu(const Args& a, Stream stream) {
   const dim3 grid(Blocks(a.outputs, kVectorWarps));
   const dim3 block(kVectorWarps * 32);
   auto* s = static_cast<cudaStream_t>(stream);
-  if constexpr (std::is_same_v<DG, Nvfp4Atoms> && std::is_same_v<DU, Nvfp4Atoms>) {
-    if (auto staged = LaunchAtomsGlu(a, stream)) return *staged;
+  if constexpr ((std::is_same_v<DG, Nvfp4Atoms> && std::is_same_v<DU, Nvfp4Atoms>) ||
+                (std::is_same_v<DG, Mxfp8Atoms> && std::is_same_v<DU, Mxfp8Atoms>)) {
+    if (auto staged = LaunchAtomsGlu<DG>(a, stream)) return *staged;
   }
   if (a.rows <= 1) {
     VectorGluKernel<DG, DU, 1><<<grid, block, 0, s>>>(a);

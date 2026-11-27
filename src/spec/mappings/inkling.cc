@@ -421,10 +421,10 @@ constexpr std::array kLists{
 // Fused biased attention (llmp.attn.biased) eliminates the explicit [cells, rows,
 // heads] score matrix, so the deep-context 256-row cap is no longer needed;
 // only the relative bias table [rel_extent, heads, rows] remains (24 heads x
-// 1,024 distances x 4 bytes = 96 KiB/row, 96 MiB at 1,024 rows, independent of
-// context length).
+// 1,024 distances x 4 bytes = 96 KiB/row, 384 MiB at 4,096 rows, independent of
+// context length; m35-ink10 measured +13.6% 8K prefill at 4,096 rows).
 constexpr ServingRecipe kServing{
-    .family = "Inkling", .name = "Inkling2Loop", .prefill_rows = 1024, .drafters = true};
+    .family = "Inkling", .name = "Inkling2Loop", .prefill_rows = 4096, .drafters = true};
 
 constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"architectures", "transformers class provenance"},

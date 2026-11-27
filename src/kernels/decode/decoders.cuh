@@ -265,16 +265,28 @@ struct Nvfp4GgmlBlocks {
   }
 };
 
+__device__ __forceinline__ uint4 Load16(const void* ptr) {
+  return __ldg(reinterpret_cast<const uint4*>(ptr));
+}
+
+__device__ __forceinline__ void UnpackE4m3x4(std::uint32_t w, float s, float* out) {
+  const float2 lo = precision::E4m3x2(static_cast<std::uint16_t>(w & 0xFFFFU));
+  const float2 hi = precision::E4m3x2(static_cast<std::uint16_t>(w >> 16U));
+  out[0] = lo.x * s;
+  out[1] = lo.y * s;
+  out[2] = hi.x * s;
+  out[3] = hi.y * s;
+}
+
 // MXFP8 codes as rows of K bytes: segment `seg` is 16 bytes, half of scale
 // block seg / 2.
 __device__ __forceinline__ void Mxfp8Codes(const Operand& p, std::uint32_t row, std::uint32_t seg,
                                            float s, Values& v) {
   const uint4 c = __ldg(reinterpret_cast<const uint4*>(p.data + (row * p.row_bytes) + (seg * 16U)));
-  const std::uint32_t w[4] = {c.x, c.y, c.z, c.w};
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    v[i] = E4m3((w[i / 4] >> (8 * (i % 4))) & 0xFFU) * s;
-  }
+  UnpackE4m3x4(c.x, s, &v[0]);
+  UnpackE4m3x4(c.y, s, &v[4]);
+  UnpackE4m3x4(c.z, s, &v[8]);
+  UnpackE4m3x4(c.w, s, &v[12]);
 }
 
 struct Mxfp8Split {
@@ -295,19 +307,6 @@ struct Mxfp8Atoms {
     Mxfp8Codes(p, row, seg, s, v);
   }
 };
-
-__device__ __forceinline__ uint4 Load16(const void* ptr) {
-  return __ldg(reinterpret_cast<const uint4*>(ptr));
-}
-
-__device__ __forceinline__ void UnpackE4m3x4(std::uint32_t w, float s, float* out) {
-  const float2 lo = precision::E4m3x2(static_cast<std::uint16_t>(w & 0xFFFFU));
-  const float2 hi = precision::E4m3x2(static_cast<std::uint16_t>(w >> 16U));
-  out[0] = lo.x * s;
-  out[1] = lo.y * s;
-  out[2] = hi.x * s;
-  out[3] = hi.y * s;
-}
 
 // E4M3 codes [k, n] and F32 block scales [grid_cols, grid_rows, stacked]
 // (Layout::kSplit, Encoding::kFp8Scaled).

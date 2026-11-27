@@ -1459,6 +1459,13 @@ LLMP_GGML_RECIPE("llmp.mxfp8.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kM
                  1, ([](ConstNodes n) { return CheckMxfp8Gemm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8Gemm(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kMxfp8GemmAddName, llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
+                 "CUTLASS 4.8.1 Sm120 block-scaled MXFP8 GEMM with fused F32 residual add "
+                 "epilogue (beta = 1), KernelTmaWarpSpecializedPingpong, tile 128x128x128, "
+                 "cluster 1x1x1, tiles swizzled 8 along N past 4,096 rows",
+                 1, ([](ConstNodes n) { return CheckMxfp8GemmAdd(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8GemmAdd(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kMxfp8MoeQuantizeName, llmp::ir::Primitive(llmp::ir::Op::kPrepare),
                  "Mxfp8MoeQuantizeKernel: quantizes F32 [k, 1|used, tokens] into sorted MXFP8 "
                  "codes and swizzled E8M0 scales",

@@ -2215,7 +2215,7 @@ std::expected<void, KernelFailure> RunMxfp8Swizzle(LaunchContext& launch, ggml_t
 
 namespace {
 
-mxfp8::Gemm Mxfp8GemmOf(const ggml_tensor* node) {
+mxfp8::Gemm Mxfp8GemmOf(const ggml_tensor* node, bool with_residual = false) {
   const int k = LlmpOpInt(node, 0);
   const int t = LlmpOpInt(node, 2);
   const mxfp8::RowsLayout a{.k = static_cast<std::uint64_t>(k),
@@ -2228,15 +2228,15 @@ mxfp8::Gemm Mxfp8GemmOf(const ggml_tensor* node) {
           .a_scales = base + a.scales(),
           .b = node->src[1]->data,
           .b_scales = node->src[2]->data,
+          .c = with_residual ? node->src[3]->data : nullptr,
           .d = node->data,
           .bf16 = node->type == GGML_TYPE_BF16};
 }
 
-}  // namespace
-
-std::expected<std::uint64_t, KernelFailure> PlanMxfp8Gemm(const LaunchContext& launch,
-                                                          const ggml_tensor* node) {
-  if (auto checked = CheckMxfp8Gemm(node); !checked) {
+std::expected<std::uint64_t, KernelFailure> PlanMxfp8GemmImpl(const LaunchContext& launch,
+                                                              const ggml_tensor* node,
+                                                              bool with_residual) {
+  if (auto checked = with_residual ? CheckMxfp8GemmAdd(node) : CheckMxfp8Gemm(node); !checked) {
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
@@ -2245,18 +2245,19 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8Gemm(const LaunchContext& l
         KernelFailure{.error = KernelError::kRejected,
                       .detail = "the MXFP8 product runs on a compute capability 12.1 device only"});
   }
-  return static_cast<std::uint64_t>(mxfp8::Scratch(Mxfp8GemmOf(node), device.nsm));
+  return static_cast<std::uint64_t>(mxfp8::Scratch(Mxfp8GemmOf(node, with_residual), device.nsm));
 }
 
-std::expected<void, KernelFailure> RunMxfp8Gemm(LaunchContext& launch, ggml_tensor* node) {
-  auto scratch = PlanMxfp8Gemm(launch, node);
+std::expected<void, KernelFailure> RunMxfp8GemmImpl(LaunchContext& launch, ggml_tensor* node,
+                                                    bool with_residual) {
+  auto scratch = PlanMxfp8GemmImpl(launch, node, with_residual);
   if (!scratch) {
     return std::unexpected(scratch.error());
   }
   const int sms = ggml_cuda_info().devices[launch.device()].nsm;
   int status = 0;
   auto ran = launch.Run(base::Bytes(*scratch), [&](ggml_backend_cuda_context& context) {
-    mxfp8::Gemm gemm = Mxfp8GemmOf(node);
+    mxfp8::Gemm gemm = Mxfp8GemmOf(node, with_residual);
     if (*scratch > 0) {
       ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), *scratch);
       gemm.scratch = pool.get();
@@ -2280,6 +2281,26 @@ std::expected<void, KernelFailure> RunMxfp8Gemm(LaunchContext& launch, ggml_tens
         .detail = std::format("CUTLASS refused the MXFP8 product (status {})", status - 1)});
   }
   return {};
+}
+
+}  // namespace
+
+std::expected<std::uint64_t, KernelFailure> PlanMxfp8Gemm(const LaunchContext& launch,
+                                                          const ggml_tensor* node) {
+  return PlanMxfp8GemmImpl(launch, node, false);
+}
+
+std::expected<void, KernelFailure> RunMxfp8Gemm(LaunchContext& launch, ggml_tensor* node) {
+  return RunMxfp8GemmImpl(launch, node, false);
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanMxfp8GemmAdd(const LaunchContext& launch,
+                                                             const ggml_tensor* node) {
+  return PlanMxfp8GemmImpl(launch, node, true);
+}
+
+std::expected<void, KernelFailure> RunMxfp8GemmAdd(LaunchContext& launch, ggml_tensor* node) {
+  return RunMxfp8GemmImpl(launch, node, true);
 }
 
 std::expected<void, KernelFailure> RunSelect(LaunchContext& launch, ggml_tensor* node) {

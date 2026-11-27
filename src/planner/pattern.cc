@@ -5132,6 +5132,15 @@ constexpr std::array kPatterns = {
             .anchors = kProductAnchors,
             .match = &ProductAddMatch,
             .rewrite = &Fused<FusedKind::kMatMulAdd>},
+    // Round 1: prepared MXFP8 products produced by round 0's mxfp8_inputs
+    // fused with their trailing same-shape residual add into CUTLASS's
+    // ElementC = float epilogue.
+    Pattern{.name = "prepared_product_add",
+            .result = ir::Fused(FusedKind::kMatMulAdd),
+            .anchors = kProductAnchors,
+            .match = &ProductAddMatch,
+            .rewrite = &Fused<FusedKind::kMatMulAdd>,
+            .round = 1},
     Pattern{.name = "rope_store",
             .result = ir::Fused(FusedKind::kRopeStore),
             .anchors = kRopeAnchors,

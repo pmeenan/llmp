@@ -280,6 +280,7 @@ inline constexpr std::string_view kArgmaxName = "llmp.argmax";
 inline constexpr std::string_view kMxfp8QuantizeName = "llmp.mxfp8.quantize";
 inline constexpr std::string_view kMxfp8SwizzleName = "llmp.mxfp8.swizzle";
 inline constexpr std::string_view kMxfp8GemmName = "llmp.mxfp8.gemm.cutlass";
+inline constexpr std::string_view kMxfp8GemmAddName = "llmp.mxfp8.gemm_add.cutlass";
 inline constexpr std::string_view kMxfp8MoeQuantizeName = "llmp.mxfp8.moe.quantize";
 inline constexpr std::string_view kMxfp8MoeSwizzleName = "llmp.mxfp8.moe.swizzle";
 inline constexpr std::string_view kMxfp8MoeGemmName = "llmp.mxfp8.moe.gemm.cutlass";

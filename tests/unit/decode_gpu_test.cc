@@ -2131,6 +2131,153 @@ TEST_F(DecodeGpuTest, StagedScaleAtomsKeepTheUnstagedBits) {
   }
 }
 
+// Exhaustively verifies that Mxfp8Codes' hardware UnpackE4m3x4 matches software
+// E4m3 bit-for-bit across all 256 e4m3fn byte values (0x00..0xFF: +0.0, -0.0,
+// subnormals 0x01..0x07, max normal 0x7E = 448.0, NaN 0x7F and 0xFF) at unit,
+// non-unit, and edge E8M0 scales (0x00 = 2^-127, 0xFF = NaN).
+TEST_F(DecodeGpuTest, Mxfp8UnpackE4m3x4BitIdenticalAcrossAll256Bytes) {
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kScaleRows = 5;  // E8M0: 2^-127, 0.5, 1.0, 4.0, NaN
+  const std::array<std::uint8_t, kScaleRows> kScaleCodes = {0x00U, 126U, 127U, 129U, 0xFFU};
+  std::vector<std::uint8_t> codes(kK * kScaleRows);
+  std::vector<std::uint8_t> scales((kK / decode::kMxfp8Block) * kScaleRows);
+  for (std::uint64_t r = 0; r < kScaleRows; ++r) {
+    for (std::uint64_t c = 0; c < kK; ++c) {
+      codes[(r * kK) + c] = static_cast<std::uint8_t>(c);
+    }
+    for (std::uint64_t b = 0; b < kK / decode::kMxfp8Block; ++b) {
+      scales[(r * (kK / decode::kMxfp8Block)) + b] = kScaleCodes[r];
+    }
+  }
+  const Buffer d_codes(codes);
+  const Buffer d_scales(scales);
+  const std::vector<std::int32_t> ids = {0, 1, 2, 3, 4};
+  const Buffer d_ids(ids);
+  const Buffer d_out(std::vector<float>(kScaleRows * kK, -999.0F));
+  const std::array<decode::DevicePart, 2> parts = {{
+      {.role = format::PartRole::kCodes, .address = d_codes.as<void>(), .bytes = codes.size()},
+      {.role = format::PartRole::kBlockScales,
+       .address = d_scales.as<void>(),
+       .bytes = scales.size()},
+  }};
+  const decode::Weight w{
+      .format = {.encoding = format::Encoding::kMxfp8,
+                 .layout = format::Layout::kSplit,
+                 .shape = {.ne = {kK, kScaleRows, 1, 1}, .rank = 2}},
+      .parts = parts,
+  };
+  const decode::RowsGather gather{.weight = w,
+                                  .ids = d_ids.as<std::int32_t>(),
+                                  .count = kScaleRows,
+                                  .out = d_out.as<float>(),
+                                  .out_stride = kK};
+  const auto ran = decode::RunRows(gather, nullptr);
+  ASSERT_TRUE(ran.has_value()) << ran.error();
+  const std::vector<float> got = d_out.Get<float>();
+  for (std::uint64_t r = 0; r < kScaleRows; ++r) {
+    const float s = llmp::kernels::reference::E8m0ToF32(kScaleCodes[r]);
+    for (std::uint32_t b = 0; b < 256U; ++b) {
+      const float g = got[(r * kK) + b];
+      const float want = llmp::kernels::reference::E4m3ToF32(static_cast<std::uint8_t>(b)) * s;
+      if (kScaleCodes[r] == 0xFFU || (b & 0x7FU) == 0x7FU) {
+        EXPECT_TRUE(std::isnan(g)) << "row " << r << " byte " << b;
+      } else {
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(g), std::bit_cast<std::uint32_t>(want))
+            << "row " << r << " byte 0x" << std::hex << b;
+      }
+    }
+  }
+}
+
+// Verifies Mxfp8Split and Mxfp8Atoms across cols = 1, 2, 3, 4, 8 including
+// whole-atom StagedAtomsKernel outputs, odd N % 4 != 0 tail guards, and GLU.
+TEST_F(DecodeGpuTest, Mxfp8StagedAtomsAndMultiRowOddN) {
+  constexpr std::uint64_t kAtomsN = 3072;
+  constexpr std::uint64_t kAtomFirst = 128;
+  constexpr std::uint64_t kStaged = 2688;
+  constexpr float kSentinel = -12345.0F;
+  for (const DecoderId id : {DecoderId::kMxfp8Atoms, DecoderId::kMxfp8Split}) {
+    for (const std::uint64_t k : {std::uint64_t{512}, std::uint64_t{1024}}) {
+      const auto w = Upload(MakeWeight(id, k, kAtomsN, 1, rng_));
+      const double tolerance = Tolerance(id, false, k);
+      for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL, 8ULL}) {
+        SCOPED_TRACE(std::format("decoder {} K {} rows {}", static_cast<int>(id), k, rows));
+        const Inputs x = MakeInputs(rows, k, rng_);
+        const std::uint64_t y_stride = kAtomsN + 3;
+        const auto run = [&](std::uint64_t outputs) {
+          const Buffer y(std::vector<float>(rows * y_stride, kSentinel));
+          const decode::Product p{.weight = w->weight(),
+                                  .first = kAtomFirst,
+                                  .outputs = outputs,
+                                  .x = x.device->as<float>(),
+                                  .rows = rows,
+                                  .x_stride = x.stride,
+                                  .y = y.as<float>(),
+                                  .y_stride = y_stride,
+                                  .scratch = w->scratch_ptr(),
+                                  .scratch_bytes = w->scratch_bytes};
+          const auto ran = decode::RunVector(p, nullptr);
+          EXPECT_TRUE(ran.has_value()) << ran.error();
+          return y.Get<float>();
+        };
+        // Whole-atom count (staged for Mxfp8Atoms) and odd N % 4 != 0 counts.
+        const std::vector<float> whole = run(kStaged);
+        for (const std::uint64_t odd_n : {std::uint64_t{131}, std::uint64_t{515}, kStaged - 1}) {
+          const std::vector<float> odd = run(odd_n);
+          for (std::uint64_t t = 0; t < rows; ++t) {
+            for (std::uint64_t j = 0; j < y_stride; ++j) {
+              const float got = odd[(t * y_stride) + j];
+              if (j >= odd_n) {
+                ASSERT_EQ(got, kSentinel) << "odd_n " << odd_n << " row " << t << " j " << j;
+                continue;
+              }
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(got),
+                        std::bit_cast<std::uint32_t>(whole[(t * y_stride) + j]))
+                  << "odd_n " << odd_n << " row " << t << " j " << j;
+              const Dot d = DotOf(w->row(0, kAtomFirst + j), x.row(t), k);
+              ASSERT_LE(std::abs(got - d.sum), Bound(d, tolerance))
+                  << "odd_n " << odd_n << " row " << t << " j " << j;
+            }
+          }
+        }
+        if (id == DecoderId::kMxfp8Atoms && rows <= 4) {
+          const auto glu = [&](std::uint64_t outputs) {
+            const Buffer y(std::vector<float>(rows * y_stride, kSentinel));
+            const decode::GluProduct p{.gate = w->weight(),
+                                       .gate_first = 0,
+                                       .up = w->weight(),
+                                       .up_first = kAtomsN / 2,
+                                       .outputs = outputs,
+                                       .glu = {.kind = ir::GluKind::kSwiGlu},
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = y.as<float>(),
+                                       .y_stride = y_stride,
+                                       .scratch = w->scratch_ptr(),
+                                       .scratch_bytes = w->scratch_bytes};
+            const auto ran = decode::RunVectorGlu(p, nullptr);
+            EXPECT_TRUE(ran.has_value()) << ran.error();
+            return y.Get<float>();
+          };
+          const std::vector<float> glu_staged = glu(kAtomsN / 2);
+          const std::vector<float> glu_plain = glu((kAtomsN / 2) - 1);
+          for (std::uint64_t t = 0; t < rows; ++t) {
+            for (std::uint64_t j = 0; j + 1 < kAtomsN / 2; ++j) {
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(glu_plain[(t * y_stride) + j]),
+                        std::bit_cast<std::uint32_t>(glu_staged[(t * y_stride) + j]))
+                  << "mxfp8 glu row " << t << " output " << j;
+            }
+            ASSERT_EQ(glu_staged[(t * y_stride) + (kAtomsN / 2)], kSentinel);
+          }
+          ExpectGlu(glu_staged, y_stride, x, *w, 0, id, *w, kAtomsN / 2, id, kAtomsN / 2,
+                    {.kind = ir::GluKind::kSwiGlu}, "mxfp8 staged glu");
+        }
+      }
+    }
+  }
+}
+
 // The staged form's widest line (four output rows a warp, Span 8) stages
 // 4 x 8 x K / 16 bytes a block, past the default shared memory (48 KiB)
 // above K 24,576; LaunchStagedAtomsForm halves the form until it fits (K

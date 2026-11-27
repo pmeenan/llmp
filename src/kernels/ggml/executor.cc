@@ -272,6 +272,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kMoeGemmName, &First<&PlanMoeGemm>},
     {kMxfp8MoeGemmName, &First<&PlanMxfp8MoeGemm>},
     {kMxfp8GemmName, &First<&PlanMxfp8Gemm>},
+    {kMxfp8GemmAddName, &First<&PlanMxfp8GemmAdd>},
     {kNvfp4GemmName, &First<&PlanNvfp4Gemm>},
     {kQsaTopKName, &FirstNoLaunch<&PlanQsaTopK>},
     {kQsaAttnName, &FirstNoLaunch<&PlanQsaAttn>},

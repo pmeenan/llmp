@@ -100,6 +100,7 @@ constinit std::array kTagGdnNormGate = std::to_array("llmp.gdn.norm_gate");
 constinit std::array kTagMxfp8Quantize = std::to_array("llmp.mxfp8.quantize");
 constinit std::array kTagMxfp8Swizzle = std::to_array("llmp.mxfp8.swizzle");
 constinit std::array kTagMxfp8Gemm = std::to_array("llmp.mxfp8.gemm");
+constinit std::array kTagMxfp8GemmAdd = std::to_array("llmp.mxfp8.gemm_add");
 constinit std::array kTagNvfp4Gemm = std::to_array("llmp.nvfp4.gemm");
 constinit std::array kTagHcPrep = std::to_array("llmp.hc.prep");
 constinit std::array kTagHcLo = std::to_array("llmp.hc.lo");
@@ -378,6 +379,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagMxfp8Quantize.data(), LlmpOp::kMxfp8Quantize},
       {kTagMxfp8Swizzle.data(), LlmpOp::kMxfp8Swizzle},
       {kTagMxfp8Gemm.data(), LlmpOp::kMxfp8Gemm},
+      {kTagMxfp8GemmAdd.data(), LlmpOp::kMxfp8GemmAdd},
       {kTagNvfp4Gemm.data(), LlmpOp::kNvfp4Gemm},
       {kTagDsv4Compress.data(), LlmpOp::kDsv4Compress},
       {kTagQuantizeQ8.data(), LlmpOp::kQuantizeQ8},
@@ -3960,6 +3962,15 @@ ggml_tensor* Mxfp8Gemm(ggml_context* context, ggml_tensor* a, ggml_tensor* codes
                   {k, n, t});
 }
 
+ggml_tensor* Mxfp8GemmAdd(ggml_context* context, ggml_tensor* a, ggml_tensor* codes,
+                          ggml_tensor* scales, ggml_tensor* residual, std::int64_t t) {
+  const std::int64_t k = codes->ne[0];
+  const std::int64_t n = codes->ne[1];
+  return WithInts(Custom(context, GGML_TYPE_F32, {n, t, 1, 1}, {a, codes, scales, residual},
+                         kTagMxfp8GemmAdd.data()),
+                  {k, n, t});
+}
+
 namespace {
 
 // Extents the MXFP8 operations take: k a multiple of 128 (whole scale atoms
@@ -4055,6 +4066,45 @@ std::expected<void, KernelFailure> CheckMxfp8Gemm(const ggml_tensor* node) {
     return Rejected("an F32 or BF16 output [n, t], its rows whole 16 bytes, 16-byte aligned");
   }
   return CheckDense(node, {a, codes, scales});
+}
+
+std::expected<void, KernelFailure> CheckMxfp8GemmAdd(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kMxfp8GemmAdd, 4); !checked) {
+    return checked;
+  }
+  const ggml_tensor* a = node->src[0];
+  const ggml_tensor* codes = node->src[1];
+  const ggml_tensor* scales = node->src[2];
+  const ggml_tensor* residual = node->src[3];
+  const std::int64_t k = LlmpOpInt(node, 0);
+  const std::int64_t n = LlmpOpInt(node, 1);
+  const std::int64_t t = LlmpOpInt(node, 2);
+  const mxfp8::RowsLayout rows{.k = static_cast<std::uint64_t>(k),
+                               .rows = static_cast<std::uint64_t>(t)};
+  if (!Mxfp8Extents(k, t) || !Mxfp8Extents(k, n) || !IsBytes(a) ||
+      !Shaped(a, static_cast<std::int64_t>(rows.bytes()), 1, 1) ||
+      (LlmpOpOf(a) == LlmpOp::kMxfp8Quantize && (LlmpOpInt(a, 0) != k || LlmpOpInt(a, 1) != t)) ||
+      !IsBytes(scales) ||
+      !Shaped(scales,
+              static_cast<std::int64_t>(mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(n),
+                                                                  static_cast<std::uint64_t>(k))),
+              1, 1) ||
+      (LlmpOpOf(scales) == LlmpOp::kMxfp8Swizzle &&
+       (LlmpOpInt(scales, 0) != n || LlmpOpInt(scales, 1) != k)) ||
+      !Aligned(a, 16) || !Aligned(scales, 16)) {
+    return Rejected("the quantized activations [k, t] and the weight's swizzled scales [n, k]");
+  }
+  if (!IsBytes(codes) || !Shaped(codes, k, n, 1) || !Aligned(codes, 16)) {
+    return Rejected("the weight's I8 codes [k, n], 16-byte aligned");
+  }
+  if (!IsF32(residual) || !Shaped(residual, n, t, 1) || !Aligned(residual, 16)) {
+    return Rejected("an F32 residual [n, t], 16-byte aligned");
+  }
+  if (!IsF32(node) || !Shaped(node, n, t, 1) || (static_cast<std::uint64_t>(n) * 4U) % 16 != 0 ||
+      !Aligned(node, 16)) {
+    return Rejected("an F32 output [n, t], its rows whole 16 bytes, 16-byte aligned");
+  }
+  return CheckDense(node, {a, codes, scales, residual});
 }
 
 ggml_tensor* Nvfp4Gemm(ggml_context* context, ggml_tensor* x, ggml_tensor* codes,

@@ -42,14 +42,16 @@ using Tile = cute::Shape<cute::_128, cute::_128, cute::_128>;
 using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
 constexpr int kAlignAB = 16;  // E4M3 elements: 16 bytes
 
-template <typename ElementD>
+template <typename ElementD, typename ElementC = void>
 struct Config {
   static constexpr int kAlignD = 128 / cutlass::sizeof_bits<ElementD>::value;
+  static constexpr int kAlignC =
+      std::is_same_v<ElementC, void> ? kAlignD : (128 / cutlass::sizeof_bits<ElementC>::value);
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, Tile, Cluster,
-      cutlass::epilogue::collective::EpilogueTileAuto, float, float, void, LayoutD, kAlignD,
+      cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignC,
       ElementD, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
-      cutlass::epilogue::fusion::LinearCombination<ElementD, float, void, float>>::CollectiveOp;
+      cutlass::epilogue::fusion::LinearCombination<ElementD, float, ElementC, float>>::CollectiveOp;
   using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, ElementA, LayoutA, kAlignAB,
       ElementB, LayoutB, kAlignAB, float, Tile, Cluster,
@@ -67,15 +69,16 @@ struct Config {
 constexpr int kSwizzleRows = 4096;
 constexpr int kSwizzle = 8;
 
-template <typename ElementD>
-typename Config<ElementD>::Gemm::Arguments ArgumentsOf(const Gemm& gemm, int sms) {
-  using G = typename Config<ElementD>::Gemm;
+template <typename ElementD, typename ElementC = void>
+typename Config<ElementD, ElementC>::Gemm::Arguments ArgumentsOf(const Gemm& gemm, int sms) {
+  using G = typename Config<ElementD, ElementC>::Gemm;
   using Kernel = typename G::GemmKernel;
   using ScaleConfig = typename Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
   using ElementSF = typename Kernel::CollectiveMainloop::ElementSF;
   const int m = gemm.m;
   const int n = gemm.n;
   const int k = gemm.k;
+  const float beta = std::is_same_v<ElementC, void> ? 0.0f : 1.0f;
   typename G::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm,
       {m, n, k, 1},
@@ -87,9 +90,9 @@ typename Config<ElementD>::Gemm::Arguments ArgumentsOf(const Gemm& gemm, int sms
        ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, 1)),
        static_cast<const ElementSF*>(gemm.b_scales),
        ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1))},
-      {{1.0f, 0.0f},
-       nullptr,
-       cutlass::make_cute_packed_stride(typename Kernel::StrideD{}, {m, n, 1}),
+      {{1.0f, beta},
+       static_cast<const ElementC*>(gemm.c),
+       cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {m, n, 1}),
        static_cast<ElementD*>(gemm.d),
        cutlass::make_cute_packed_stride(typename Kernel::StrideD{}, {m, n, 1})}};
   arguments.hw_info.device_id = 0;
@@ -101,16 +104,16 @@ typename Config<ElementD>::Gemm::Arguments ArgumentsOf(const Gemm& gemm, int sms
   return arguments;
 }
 
-template <typename ElementD>
+template <typename ElementD, typename ElementC = void>
 std::size_t ScratchOf(const Gemm& gemm, int sms) {
-  using G = typename Config<ElementD>::Gemm;
-  return G::get_workspace_size(ArgumentsOf<ElementD>(gemm, sms));
+  using G = typename Config<ElementD, ElementC>::Gemm;
+  return G::get_workspace_size(ArgumentsOf<ElementD, ElementC>(gemm, sms));
 }
 
-template <typename ElementD>
+template <typename ElementD, typename ElementC = void>
 int RunOf(const Gemm& gemm, int sms, cudaStream_t stream) {
-  using G = typename Config<ElementD>::Gemm;
-  const auto arguments = ArgumentsOf<ElementD>(gemm, sms);
+  using G = typename Config<ElementD, ElementC>::Gemm;
+  const auto arguments = ArgumentsOf<ElementD, ElementC>(gemm, sms);
   G op;
   cutlass::Status status = op.can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
@@ -244,6 +247,11 @@ typename GroupGemmOp::Arguments GroupArgumentsOf(const GroupArrays& arrays, int 
 bool Available() { return true; }
 
 std::size_t Scratch(const Gemm& gemm, int sms) {
+  if (gemm.c != nullptr) {
+    if (gemm.bf16) return 0;
+    const std::size_t bytes = ScratchOf<float, float>(gemm, sms);
+    return (bytes + 255) / 256 * 256;
+  }
   const std::size_t bytes =
       gemm.bf16 ? ScratchOf<cutlass::bfloat16_t>(gemm, sms) : ScratchOf<float>(gemm, sms);
   return (bytes + 255) / 256 * 256;
@@ -251,6 +259,10 @@ std::size_t Scratch(const Gemm& gemm, int sms) {
 
 int Run(const Gemm& gemm, int sms, void* stream) {
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
+  if (gemm.c != nullptr) {
+    if (gemm.bf16) return static_cast<int>(cutlass::Status::kErrorInvalidProblem) + 1;
+    return RunOf<float, float>(gemm, sms, cuda_stream);
+  }
   return gemm.bf16 ? RunOf<cutlass::bfloat16_t>(gemm, sms, cuda_stream)
                    : RunOf<float>(gemm, sms, cuda_stream);
 }

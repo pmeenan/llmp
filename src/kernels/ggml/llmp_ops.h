@@ -120,6 +120,7 @@ enum class LlmpOp : std::uint8_t {
   kMxfp8Quantize,
   kMxfp8Swizzle,
   kMxfp8Gemm,
+  kMxfp8GemmAdd,
   kHcPrep,
   kHcLo,
   kHcMixBf16,
@@ -1249,6 +1250,8 @@ ggml_tensor* Mxfp8Swizzle(ggml_context* context, ggml_tensor* scales);
 // or BF16) [n, t].
 ggml_tensor* Mxfp8Gemm(ggml_context* context, ggml_tensor* a, ggml_tensor* codes,
                        ggml_tensor* scales, ggml_type type, std::int64_t t);
+ggml_tensor* Mxfp8GemmAdd(ggml_context* context, ggml_tensor* a, ggml_tensor* codes,
+                          ggml_tensor* scales, ggml_tensor* residual, std::int64_t t);
 // The checks: operands bound, typed and shaped as the builders', packed
 // (the quantization's input rows at any 16-byte aligned stride of at least
 // a row), 16-byte aligned, within the kernels' 32-bit grids, the output
@@ -1257,6 +1260,7 @@ ggml_tensor* Mxfp8Gemm(ggml_context* context, ggml_tensor* a, ggml_tensor* codes
 std::expected<void, KernelFailure> CheckMxfp8Quantize(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMxfp8Swizzle(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMxfp8Gemm(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMxfp8GemmAdd(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8Quantize(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8Swizzle(LaunchContext& launch, ggml_tensor* node);
 // The product runs on a compute capability 12.1 device only, and draws
@@ -1264,6 +1268,9 @@ std::expected<void, KernelFailure> RunMxfp8Swizzle(LaunchContext& launch, ggml_t
 std::expected<std::uint64_t, KernelFailure> PlanMxfp8Gemm(const LaunchContext& launch,
                                                           const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8Gemm(LaunchContext& launch, ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanMxfp8GemmAdd(const LaunchContext& launch,
+                                                             const ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8GemmAdd(LaunchContext& launch, ggml_tensor* node);
 
 // A dense NVFP4 product of a checkpoint that declared W4A4 (D-130's
 // carve-out; nvfp4_cutlass.h): `x` F32 rows [k, t] (16-byte aligned, at
