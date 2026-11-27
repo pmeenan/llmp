@@ -3125,10 +3125,12 @@ constexpr std::array kApprovals{
     // docs/experiments/m35-go-exl3/README.md and m35-go-exl3-speed/README.md):
     // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
     // passes all 9 comparisons (native-c512/c8/c1 vs exl3-c512 governing and
-    // exl3-c0/c8, 4,092 targets) under pre-registered bounds.json; post-caac385e/706879cb
-    // D-142 ABBA x 3 (track1-exl3-moe-abba2, greedy_ok: true): 8k_c1_prefill 1.5362x faster,
-    // 1k_c2_decode 0.9923x unresolved, 8k_c1/1k_c1/1k_c4 decode 0.9742x/0.9740x/0.9703x slower
-    // (all 4 wall cross-checks 1.2049-1.3051x faster); envelope C4 at 8,192 context as measured.
+    // exl3-c0/c8, 4,092 targets) under pre-registered bounds.json; Track 2O D-142 ABBA x 4
+    // (spark-b, t1-moe-exl3-c6502f19-2 @ c6502f19, greedy_ok: true, --equiv-bound 0.01,
+    // docs/experiments/m35-perf-audit/track2o-mimo-exl3-qualify.md): 8/9 faster
+    // (8k_c1_prefill 1.5535x, 8k_c1_decode 1.0081x, 1k_c1_decode 1.0326x, 1k_c2_decode 1.0043x,
+    // all 4 walls 1.2462-1.3334x), only 1k_c4_decode 0.9831x [0.9770, 0.9891] slower; envelope
+    // C4 at 8,192 context as measured.
     Approval{.name = "gpt-oss-120b-exl3",
              .label = "gpt-oss 120B EXL3",
              .architecture = "gpt-oss",
@@ -3148,9 +3150,10 @@ constexpr std::array kApprovals{
     // passes all 15 comparisons (short 9/9 and depth 6/6: native-c512/c8/c1 vs
     // exl3-c512 governing and exl3-c0/c8) under pre-registered bounds-short.json
     // and bounds-depth.json, and 4-slot contamination is clean (greedy_ok: true);
-    // post-caac385e/706879cb D-142 ABBA x 3 (track1-exl3-moe-abba2, greedy_ok: true):
-    // 8k_c1_prefill 1.2057x & 1k_c4_decode 1.0095x faster, 8k_c1/1k_c1/1k_c2 decode
-    // 0.9887x/0.9830x/0.9855x slower (all 4 wall cross-checks 1.0526-1.1290x faster);
+    // Track 2O D-142 ABBA x 4 (spark-b, t1-moe-exl3-c6502f19-2 @ c6502f19, greedy_ok: true,
+    // --equiv-bound 0.01, docs/experiments/m35-perf-audit/track2o-mimo-exl3-qualify.md):
+    // QUALIFIED (9/9 faster, 0 slower: 8k_c1_prefill 1.2004x, 8k_c1_decode 1.0456x,
+    // 1k_c1/c2/c4 decode 1.0504x/1.0595x/1.0226x, walls 1.1083-1.1473x);
     // envelope C4 at 8,192 context as measured.
     Approval{.name = "mimo-v2.6-flash-rl-exl3",
              .label = "MiMo-V2.6-Flash-RL EXL3",
@@ -3164,7 +3167,7 @@ constexpr std::array kApprovals{
              .max_context = kMimoV26FlashRlTrellisContext,
              .max_slots = kMimoV26FlashRlTrellisOwners,
              .mapping = &spec::mappings::Mimo2Mapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Nemotron 3 Super 120B-A12B NVFP4 (F11-Nemotron + F11-NEMOTRON-SPEED + APPR-F11-NEMOTRON,
     // docs/experiments/m35-f11-nemotron/README.md): quality against vLLM v0.33.0
     // (b512/b1024/b2048) passes short 3/3 and depth 2/3 (b512 PPL -1.4027% lower/better than
