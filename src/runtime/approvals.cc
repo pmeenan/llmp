@@ -3059,6 +3059,11 @@ constexpr std::array kApprovals{
              .max_context = 10240,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
+    // Ternary Bonsai 27B PQ2_0 (Track2C+2A t2-pq2-70084ce6-n5 on spark-b @ 70084ce6,
+    // docs/experiments/m35-perf-audit/track2c-pq2-q16-qualify.md: n=5 dual ABBA vs PrismML
+    // llama.cpp, greedy_ok=true, cache_n_violations=0, --equiv-bound 0.01: QUALIFIED —
+    // prefill_8k 1.1108x, decode_8k 1.0424x, c1/c4_decode 1.0249x/1.0997x, c4_wall 1.0674x
+    // faster; c2_decode 1.0287x, c1/c2_wall 1.0070x/1.0059x parity; 0 slower).
     Approval{.name = "ternary-bonsai-27b-pq2_0",
              .label = "Ternary Bonsai 27B PQ2_0",
              .architecture = "qwen35",
@@ -3069,7 +3074,7 @@ constexpr std::array kApprovals{
              .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Ornith 1.5 35B-A3B Q4_K_M, the routed-expert hybrid (F2): the trained
     // context and twelve owners. The Q-gate's pre-registered greedy rule held at
     // C1-C8 but failed at C12 (request 6, step 33, solo margin 0.871 against
