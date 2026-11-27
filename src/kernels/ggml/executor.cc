@@ -393,6 +393,8 @@ ScopedKeyOf ScopedKeyFor(std::string_view implementation) {
   if (implementation == kBiasedAttnName) return &BiasedAttnScoped;
   if (implementation == kFlashAttnOwnersName) return &FlashAttnOwnersScoped;
   if (implementation == kFlashAttnOwnersCommonName) return &FlashAttnOwnersCommonScoped;
+  if (implementation == kFlashAttnVec256Name) return &FlashAttnSingleD256Gqa2SplitKScoped;
+  if (implementation == kFlashAttnMmaName) return &FlashAttnSingleD512Gqa8SplitKScoped;
   return nullptr;
 }
 

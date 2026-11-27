@@ -11180,7 +11180,7 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 8192, 4));
   EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 5));
   EXPECT_TRUE(kg::OwnerCommonGroupedDecode(256, 256, 1, 24, 4, 0.0F));
-  EXPECT_TRUE(kg::OwnerCommonGroupedDecode(512, 512, 1, 16, 1, 0.0F));   // Gemma 4 12B global
+  EXPECT_TRUE(kg::OwnerCommonGroupedDecode(512, 512, 1, 16, 1, 0.0F));  // Gemma 4 12B global
   EXPECT_FALSE(kg::OwnerCommonGroupedDecode(256, 256, 1, 8, 1, 0.0F));  // E2B keeps group-one
   EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(256, 256, 1, 8, 2, 0.0F));
   EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(512, 512, 1, 8, 2, 0.0F));
@@ -13045,9 +13045,9 @@ TEST_F(GgmlExtOpsTest, OwnerCommonD256GroupSplitKDecodeMatchesFp64) {
     float softcap;
     int expected_group;
   };
-  for (const Case tc : {Case{8, 4, 4, 512, 0.0F, 2}, Case{8, 4, 4, 512, 50.0F, 2},
-                        Case{16, 4, 2, 256, 0.0F, 4}, Case{24, 4, 4, 512, 0.0F, 6},
-                        Case{24, 4, 4, 512, 50.0F, 6}}) {
+  for (const Case tc :
+       {Case{8, 4, 4, 512, 0.0F, 2}, Case{8, 4, 4, 512, 50.0F, 2}, Case{16, 4, 2, 256, 0.0F, 4},
+        Case{24, 4, 4, 512, 0.0F, 6}, Case{24, 4, 4, 512, 50.0F, 6}}) {
     SCOPED_TRACE(std::format("H{} KV{} O{} C{} SC{} G{}", tc.heads, tc.kv_heads, tc.owners,
                              tc.cells, tc.softcap, tc.expected_group));
     constexpr std::int64_t d = 256;
@@ -13140,6 +13140,124 @@ TEST_F(GgmlExtOpsTest, OwnerCommonD256GroupSplitKDecodeMatchesFp64) {
       }
     }
     ExpectNmse(Download(node), want, 1e-6, "d256 group splitk vs fp64");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, OwnerCommonD512Group8SplitKDecodeMatchesFp64) {
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  if (arch < 80) GTEST_SKIP() << "owner common requires sm_80+";
+  struct Case {
+    std::int64_t owners;
+    std::int64_t cells;
+    float softcap;
+  };
+  for (const Case tc : {Case{1, 512, 0.0F}, Case{4, 512, 0.0F}, Case{4, 512, 50.0F}}) {
+    SCOPED_TRACE(std::format("D512 G8 O{} C{} SC{}", tc.owners, tc.cells, tc.softcap));
+    constexpr std::int64_t d = 512;
+    constexpr std::int64_t heads = 32;
+    constexpr std::int64_t kv_heads = 4;
+    constexpr std::int64_t mask_rows = 32;
+    const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+    const float scale = tc.softcap > 0.0F ? 1.0F : (1.0F / std::sqrt(static_cast<float>(d)));
+
+    const auto q_vals = Normal(n(1700 + tc.owners), n(d * heads * tc.owners));
+    ggml_tensor* tq0 =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, heads, 1, tc.owners), q_vals);
+    ggml_tensor* tq = ggml_permute(c(), tq0, 0, 2, 1, 3);
+    tq->data = tq0->data;
+
+    std::vector<float> mask_vals(n(tc.cells * mask_rows * tc.owners),
+                                 -std::numeric_limits<float>::infinity());
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      const std::int64_t start = (o % 2 == 1) ? 32 : 0;
+      const std::int64_t end = std::min(tc.cells, 161 + (o * 63));
+      for (std::int64_t c_idx = start; c_idx < end; ++c_idx) {
+        mask_vals[n((o * mask_rows * tc.cells) + c_idx)] = 0.0F;
+      }
+    }
+    const auto mask_h = Halves(mask_vals);
+    ggml_tensor* mask =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, tc.cells, mask_rows, 1, tc.owners), mask_h);
+
+    std::array<ggml_tensor*, 4> ks{}, vs{};
+    std::vector<std::vector<ggml_fp16_t>> k_host(n(tc.owners)), v_host(n(tc.owners));
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      k_host[n(o)] = Halves(Normal(n(1710 + o), n(d * kv_heads * tc.cells)));
+      v_host[n(o)] = Halves(Normal(n(1720 + o), n(d * kv_heads * tc.cells)));
+      ggml_tensor* tk0 =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, tc.cells), k_host[n(o)]);
+      ggml_tensor* tv0 =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, tc.cells), v_host[n(o)]);
+      ks[n(o)] = ggml_permute(c(), tk0, 0, 2, 1, 3);
+      vs[n(o)] = ggml_permute(c(), tv0, 0, 2, 1, 3);
+      ks[n(o)]->data = tk0->data;
+      vs[n(o)]->data = tv0->data;
+    }
+
+    ggml_tensor* node = nullptr;
+    if (tc.owners == 1) {
+      node = Place(ggml_flash_attn_ext(c(), tq, ks[0], vs[0], mask, scale, 0.0F, tc.softcap));
+      ASSERT_TRUE(kg::SupportsSingleD512Gqa8SplitK(node));
+      auto scoped_key = kg::FlashAttnSingleD512Gqa8SplitKScoped(launch(), node);
+      ASSERT_TRUE(scoped_key.has_value());
+      EXPECT_EQ(scoped_key->bytes, sizeof(int));
+      auto plan = kg::PlanFlashAttnMma(launch(), node, false);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      EXPECT_EQ(plan->group, 8);
+      Launched(kg::FlashAttnMma(launch(), node, false), "single d512 gqa8 splitk");
+    } else {
+      node = Place(kg::FlashAttnOwnersNode(
+          c(), tq, mask, ks, vs, static_cast<std::uint32_t>(tc.owners),
+          static_cast<std::uint32_t>(tc.owners), 0, tc.softcap, false, nullptr, scale));
+      auto in = kg::FlashAttnOwnersCommonFromNode(node);
+      ASSERT_TRUE(in.has_value()) << in.error().detail;
+      auto plan = kg::PlanFlashAttnOwnersCommon(launch(), *in);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      EXPECT_EQ(plan->group, 8);
+      Launched(kg::FlashAttnOwnerRootsCommon(launch(), *in), "d512 group8 splitk");
+    }
+
+    std::vector<double> want(n(d * heads * tc.owners), 0.0);
+    constexpr std::int64_t gqa = heads / kv_heads;
+    for (std::int64_t o = 0; o < tc.owners; ++o) {
+      for (std::int64_t h = 0; h < heads; ++h) {
+        const std::int64_t kvh = h / gqa;
+        std::vector<double> scores(n(tc.cells), -std::numeric_limits<double>::infinity());
+        double max_s = -std::numeric_limits<double>::infinity();
+        for (std::int64_t c_idx = 0; c_idx < tc.cells; ++c_idx) {
+          const double mv = ggml_fp16_to_fp32(mask_h[n((o * mask_rows * tc.cells) + c_idx)]);
+          if (!std::isfinite(mv)) continue;
+          double dot = 0.0;
+          for (std::int64_t i = 0; i < d; ++i) {
+            const double qv = q_vals[n(((o * heads) + h) * d + i)];
+            const double kv =
+                ggml_fp16_to_fp32(k_host[n(o)][n(((c_idx * kv_heads) + kvh) * d + i)]);
+            dot += qv * kv;
+          }
+          double s = dot * static_cast<double>(scale);
+          if (tc.softcap > 0.0F) {
+            s = static_cast<double>(tc.softcap) * std::tanh(s / static_cast<double>(tc.softcap));
+          }
+          scores[n(c_idx)] = s + mv;
+          max_s = std::max(max_s, scores[n(c_idx)]);
+        }
+        double denom = 0.0;
+        for (std::int64_t c_idx = 0; c_idx < tc.cells; ++c_idx) {
+          if (!std::isfinite(scores[n(c_idx)])) continue;
+          const double p = std::exp(scores[n(c_idx)] - max_s);
+          denom += p;
+          for (std::int64_t i = 0; i < d; ++i) {
+            const double vv =
+                ggml_fp16_to_fp32(v_host[n(o)][n(((c_idx * kv_heads) + kvh) * d + i)]);
+            want[n(((o * heads) + h) * d + i)] += p * vv;
+          }
+        }
+        for (std::int64_t i = 0; i < d; ++i) {
+          want[n(((o * heads) + h) * d + i)] /= denom;
+        }
+      }
+    }
+    ExpectNmse(Download(node), want, 1e-6, "d512 group8 splitk vs fp64");
   }
 }
 

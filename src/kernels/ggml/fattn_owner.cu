@@ -9,6 +9,7 @@
 #include "fattn-mma-f16.cuh"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_owner.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/fattn_owner_kernel.cuh"
 #include "kernels/ggml/fattn_owner_partial_kernel.cuh"
 #include "kernels/ggml/fattn_owner_range.cuh"
@@ -291,6 +292,20 @@ std::expected<FlashAttnOwnersPlan, KernelFailure> PlanFlashAttnOwners(const Laun
   }
   const int d = static_cast<int>(in.q->ne[0]);
   const bool prefill = in.q->ne[1] > 1;
+  if (!prefill && d == 512 && !detail::PartialOwnerCohort(in.logical_cohort) &&
+      SupportsOwnerD512Gqa8SplitK(in)) {
+    auto sp = PlanFlashAttnOwnersCommon(launch, in);
+    if (!sp) return std::unexpected(sp.error());
+    FlashAttnOwnersPlan plan{};
+    plan.original.head = 512;
+    plan.original.columns = 1;
+    plan.original.group = 8;
+    plan.original.blocks = sp->blocks;
+    plan.original.scratch = sp->scratch;
+    plan.cohort_blocks = sp->blocks;
+    plan.effective_cohort = in.logical_cohort;
+    return plan;
+  }
   const int columns = d == 512            ? 1
                       : in.q->ne[1] <= 4  ? 4
                       : in.q->ne[1] <= 8  ? 8
@@ -357,6 +372,10 @@ std::optional<ScopedKey> FlashAttnOwnersScoped(const LaunchContext& launch,
                                                const ggml_tensor* node) {
   auto in = FlashAttnOwnersFromNode(const_cast<ggml_tensor*>(node));
   if (!in) return std::nullopt;
+  if (in->q->ne[1] == 1 && in->q->ne[0] == 512 && !detail::PartialOwnerCohort(in->logical_cohort) &&
+      SupportsOwnerD512Gqa8SplitK(*in)) {
+    return FlashAttnOwnersCommonScoped(launch, node);
+  }
   auto plan = PlanFlashAttnOwners(launch, *in);
   if (!plan) return std::nullopt;
   const bool partial = in->q->ne[1] == 1 && detail::PartialOwnerCohort(in->logical_cohort);
@@ -382,6 +401,10 @@ std::optional<ScopedKey> FlashAttnOwnersScoped(const LaunchContext& launch,
 
 std::expected<void, KernelFailure> FlashAttnOwnerRoots(LaunchContext& launch,
                                                        const FlashAttnOwners& in) {
+  if (in.q->ne[1] == 1 && in.q->ne[0] == 512 && !detail::PartialOwnerCohort(in.logical_cohort) &&
+      SupportsOwnerD512Gqa8SplitK(in)) {
+    return FlashAttnOwnerRootsCommon(launch, in);
+  }
   auto plan = PlanFlashAttnOwners(launch, in);
   if (!plan) return std::unexpected(plan.error());
   const LaunchContext::Scoped scoped = launch.scoped();

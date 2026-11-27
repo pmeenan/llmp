@@ -209,6 +209,19 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnSingleD256Gqa2SplitK(
     const LaunchContext& launch, const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnSingleD256Gqa2SplitK(LaunchContext& launch,
                                                                  ggml_tensor* node);
+std::optional<ScopedKey> FlashAttnSingleD256Gqa2SplitKScoped(const LaunchContext& launch,
+                                                             const ggml_tensor* node);
+
+// Single-owner D=512 GQA=8 Split-K FlashDecoding dispatch sharing the exact
+// kernel with OwnerD256SplitKGroup (Group=8, 8 warps/block, cooperative SMEM).
+bool SupportsOwnerD512Gqa8SplitK(const FlashAttnOwners& inputs);
+bool SupportsSingleD512Gqa8SplitK(const ggml_tensor* node);
+std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnSingleD512Gqa8SplitK(
+    const LaunchContext& launch, const ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnSingleD512Gqa8SplitK(LaunchContext& launch,
+                                                                 ggml_tensor* node);
+std::optional<ScopedKey> FlashAttnSingleD512Gqa8SplitKScoped(const LaunchContext& launch,
+                                                             const ggml_tensor* node);
 
 // Single-owner multi-row verify (ne[1] in 2..8, D=256/512) dispatch sharing the
 // exact kernel, tile shape, and per-owner Stream-K split count with

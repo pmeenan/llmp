@@ -629,27 +629,53 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
   static_assert(kSk == 128 || !std::is_same_v<TState, GdnBlockQ16_0>);
   const int lane = static_cast<int>(threadIdx.x);
   const int lane_in_col = lane % kLanes;
-  const int col =
-      ((((static_cast<int>(blockIdx.y) * blockDim.y) + static_cast<int>(threadIdx.y)) * kColumns) +
-       (lane / kLanes));
+  const int warp = static_cast<int>(threadIdx.y);
+  const int col_in_warp = lane / kLanes;
+  const int warp_col0 =
+      ((static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y)) + warp) * kColumns;
+  const int col = warp_col0 + col_in_warp;
   const bool live = col < sv;
+  struct alignas(4) Q16Staging {
+    short qs[4][kColumns][kSk];
+  };
+  struct EmptyStaging {
+    std::uint8_t unused;
+  };
+  __shared__ std::conditional_t<std::is_same_v<TState, GdnBlockQ16_0>, Q16Staging, EmptyStaging>
+      sh_stage;
   float s[kRows];
   if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
-    const GdnBlockQ16_0* blk = state_in + (static_cast<std::int64_t>(h) * sv) + col;
-    const float sc = live ? __ldcs(&blk->scale) : 0.0f;
+    // Coalesced 128-byte cacheline loads for GdnBlockQ16_0 (260 B/block, 4-byte
+    // aligned): all 32 lanes of the warp cooperatively load each of the warp's
+    // kColumns blocks as two 32-lane x uint32_t (128 B) __ldcs transactions into
+    // a 4 KiB per-block shared staging buffer, then each lane reads its exact
+    // (r * kLanes + lane_in_col) elements so FP32 reduction order stays bit-exact.
+    auto& sh_qs = sh_stage.qs;
+    const GdnBlockQ16_0* head_blks = state_in + (static_cast<std::int64_t>(h) * sv);
+    const float sc = live ? __ldcs(&head_blks[col].scale) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < kColumns; ++c) {
+      const int cc = warp_col0 + c;
+      if (cc < sv) {
+        const auto* qs32 = reinterpret_cast<const std::uint32_t*>(head_blks[cc].qs);
+        auto* dst32 = reinterpret_cast<std::uint32_t*>(sh_qs[warp][c]);
+        dst32[lane] = __ldcs(qs32 + lane);
+        dst32[32 + lane] = __ldcs(qs32 + 32 + lane);
+      }
+    }
+    __syncwarp();
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-      s[r] =
-          live ? static_cast<float>(__ldcs(&blk->qs[(r * kLanes) + lane_in_col])) * sc : 0.0f;
+      s[r] = live ? static_cast<float>(sh_qs[warp][col_in_warp][(r * kLanes) + lane_in_col]) * sc
+                  : 0.0f;
     }
   } else {
     const TState* s0 = state_in + (static_cast<std::int64_t>(h) * kSk * sv);
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-      s[r] = live
-                 ? GdnStateLoad(s0 + (static_cast<std::int64_t>(col) * kSk) + (r * kLanes) +
-                                lane_in_col)
-                 : 0.0f;
+      s[r] = live ? GdnStateLoad(s0 + (static_cast<std::int64_t>(col) * kSk) + (r * kLanes) +
+                                 lane_in_col)
+                  : 0.0f;
     }
   }
   float* attn = dst + (static_cast<std::int64_t>(h) * sv);
@@ -723,6 +749,8 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
     return;  // a verify's step: its state is the commit's to write
   }
   if constexpr (std::is_same_v<TState, GdnBlockQ16_0>) {
+    auto& sh_qs = sh_stage.qs;
+    __syncwarp();
     float amax = 0.0f;
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
@@ -732,21 +760,33 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
     for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, kLanes));
     }
-    if (!live) return;
-    const bool valid = amax > 1e-30f && isfinite(amax);
-    const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
-    const float inv = valid ? (32767.0f / amax) : 0.0f;
-    GdnBlockQ16_0* blk = state_out + (static_cast<std::int64_t>(h) * sv) + col;
-    if (lane_in_col == 0) {
-      __stcs(&blk->scale, sc);
-    }
+    GdnBlockQ16_0* head_blks = state_out + (static_cast<std::int64_t>(h) * sv);
+    if (live) {
+      const bool valid = amax > 1e-30f && isfinite(amax);
+      const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+      const float inv = valid ? (32767.0f / amax) : 0.0f;
+      if (lane_in_col == 0) {
+        __stcs(&head_blks[col].scale, sc);
+      }
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      const short q = (valid && isfinite(s[r]))
-                          ? static_cast<short>(
-                                __float2int_rn(fminf(fmaxf(s[r] * inv, -32767.0f), 32767.0f)))
-                          : static_cast<short>(0);
-      __stcs(&blk->qs[(r * kLanes) + lane_in_col], q);
+      for (int r = 0; r < kRows; ++r) {
+        const short q =
+            (valid && isfinite(s[r]))
+                ? static_cast<short>(__float2int_rn(fminf(fmaxf(s[r] * inv, -32767.0f), 32767.0f)))
+                : static_cast<short>(0);
+        sh_qs[warp][col_in_warp][(r * kLanes) + lane_in_col] = q;
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int c = 0; c < kColumns; ++c) {
+      const int cc = warp_col0 + c;
+      if (cc < sv) {
+        auto* qs32 = reinterpret_cast<std::uint32_t*>(head_blks[cc].qs);
+        const auto* src32 = reinterpret_cast<const std::uint32_t*>(sh_qs[warp][c]);
+        __stcs(qs32 + lane, src32[lane]);
+        __stcs(qs32 + 32 + lane, src32[32 + lane]);
+      }
     }
   } else {
     if (!live) return;
@@ -778,8 +818,7 @@ __global__ void Q16_0StoreKernel(GdnBlockQ16_0* __restrict__ cache, const float*
   const std::int64_t plane = static_cast<std::int64_t>(blockIdx.z);
   const std::int64_t i2 = plane % ne2;
   const std::int64_t i3 = plane / ne2;
-  const std::int64_t idx_off =
-      row + ((i2 % idx_ne1) * rows) + ((i3 % idx_ne2) * rows * idx_ne1);
+  const std::int64_t idx_off = row + ((i2 % idx_ne1) * rows) + ((i3 % idx_ne2) * rows * idx_ne1);
   const std::int64_t cell = static_cast<std::int64_t>(idx[idx_off]);
   if (cell < 0 || cell >= cells) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -805,10 +844,10 @@ __global__ void Q16_0StoreKernel(GdnBlockQ16_0* __restrict__ cache, const float*
   const float inv = valid ? (32767.0f / amax) : 0.0f;
   GdnBlockQ16_0* blk = cache + (((plane * cells) + cell) * blocks_per_row) + b;
   if (tid == 0) blk->scale = sc;
-  const short q = (valid && isfinite(val))
-                      ? static_cast<short>(
-                            __float2int_rn(fminf(fmaxf(val * inv, -32767.0f), 32767.0f)))
-                      : static_cast<short>(0);
+  const short q =
+      (valid && isfinite(val))
+          ? static_cast<short>(__float2int_rn(fminf(fmaxf(val * inv, -32767.0f), 32767.0f)))
+          : static_cast<short>(0);
   blk->qs[tid] = q;
 }
 
@@ -4291,13 +4330,13 @@ std::expected<void, KernelFailure> RunQ16_0Store(LaunchContext& launch, ggml_ten
     if (idx->type == GGML_TYPE_I64) {
       Q16_0StoreKernel<std::int64_t><<<grid, 128, 0, context.stream()>>>(
           static_cast<GdnBlockQ16_0*>(cache->data), static_cast<const float*>(src->data),
-          static_cast<const std::int64_t*>(idx->data), blocks_per_row, cells, rows, ne2,
-          idx->ne[1], idx->ne[2]);
+          static_cast<const std::int64_t*>(idx->data), blocks_per_row, cells, rows, ne2, idx->ne[1],
+          idx->ne[2]);
     } else {
       Q16_0StoreKernel<std::int32_t><<<grid, 128, 0, context.stream()>>>(
           static_cast<GdnBlockQ16_0*>(cache->data), static_cast<const float*>(src->data),
-          static_cast<const std::int32_t*>(idx->data), blocks_per_row, cells, rows, ne2,
-          idx->ne[1], idx->ne[2]);
+          static_cast<const std::int32_t*>(idx->data), blocks_per_row, cells, rows, ne2, idx->ne[1],
+          idx->ne[2]);
     }
   });
 }

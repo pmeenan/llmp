@@ -721,6 +721,20 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
 std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMma(const LaunchContext& launch,
                                                                 const ggml_tensor* node,
                                                                 bool wide_sparse) {
+  if (!wide_sparse && SupportsSingleD512Gqa8SplitK(node)) {
+    if (auto checked = CheckFlashAttnMma(node); !checked) {
+      return std::unexpected(checked.error());
+    }
+    auto sp = PlanFlashAttnSingleD512Gqa8SplitK(launch, node);
+    if (!sp) return std::unexpected(sp.error());
+    FlashAttnMmaPlan plan{};
+    plan.head = 512;
+    plan.group = 8;
+    plan.columns = 1;
+    plan.blocks = sp->parallel_blocks * static_cast<int>(node->src[1]->ne[2]);
+    plan.scratch = sp->scratch;
+    return plan;
+  }
   return PlanFlashAttnMmaGroup(launch, node, wide_sparse, false);
 }
 std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGqa2(const LaunchContext& launch,
@@ -938,6 +952,12 @@ std::expected<void, KernelFailure> FlashAttnMma128(LaunchContext& launch, ggml_t
 
 std::expected<void, KernelFailure> FlashAttnMma(LaunchContext& launch, ggml_tensor* node,
                                                 bool wide_sparse) {
+  if (!wide_sparse && SupportsSingleD512Gqa8SplitK(node)) {
+    if (auto checked = CheckFlashAttnMma(node); !checked) {
+      return std::unexpected(checked.error());
+    }
+    return FlashAttnSingleD512Gqa8SplitK(launch, node);
+  }
   if (!wide_sparse && SupportsSingleOwnerCommonVerify(node)) {
     return FlashAttnSingleOwnerCommonVerify(launch, node);
   }
