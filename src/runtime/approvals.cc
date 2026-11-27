@@ -2425,10 +2425,11 @@ constexpr std::array kApprovals{
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
              .performance = PerformanceStatus::kQualified},
-    // Gemma 4 31B EXL3 2.00bpw (Track1-Post02aa821e t1-02aa821e-sparkb-exl3 on spark-b @ 02aa821e,
-    // docs/experiments/m35-perf-audit/track1-post02aa821e-rerun.md: n=4 ABBA vs ExLlamaV3 v1.6.6,
-    // greedy_ok=true, --equiv-bound 0.01: 8/9 faster 1.0217-2.4661x, 8k_c1_decode 0.9885x
-    // [0.9715, 1.0059] 1-sided LB 0.9759x unresolved).
+    // Gemma 4 31B EXL3 2.00bpw (Track 2M D-142 interleaved ABBA vs ExLlamaV3 v1.6.6,
+    // spark-b, t1-g4-exl3-a4004083-r2 @ a4004083, n=4, greedy_ok=true, --equiv-bound 0.01,
+    // docs/experiments/m35-perf-audit/track2m-gemma4-exl3-qualify.md): QUALIFIED (9/9 faster,
+    // 0 slower: 8k_c1_prefill 2.6130x, 8k_c1_decode 1.0304x, 1k_c1/c2/c4 decode
+    // 1.0392x/1.0969x/1.1237x, walls 1.1705-1.9319x).
     Approval{.name = "gemma-4-31b-it-exl3-2.00bpw",
              .label = "Gemma31 EXL3 2.00",
              .architecture = "gemma4",
@@ -2440,7 +2441,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md;
     // D-142 qualify: docs/experiments/m35-perf-audit/track2-d256-f32q-unify.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
@@ -2577,8 +2578,11 @@ constexpr std::array kApprovals{
     // inside; D-142 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark, exl3-opt2-abba3, n=3,
     // greedy_ok=true, docs/experiments/m35-perf-audit/track2-exl3-decode-speed.md):
     // 2.50bpw QUALIFIED (9/9 faster, 0 slower: 8K pf 2.7784x, 8K dec 1.0826x, C1/C2/C4
-    // 1.1214x/1.1192x/1.0315x, walls 1.1753x-1.9808x); 3.00bpw-mcg remains slower (block 0 C4
-    // 0.984x, 8K dec 0.986x); envelope as the other rates.
+    // 1.1214x/1.1192x/1.0315x, walls 1.1753x-1.9808x); 3.00bpw-mcg QUALIFIED (Track 2M
+    // spark-b, t1-g4-exl3-a4004083-r2 @ a4004083, n=4, greedy_ok=true, --equiv-bound 0.01,
+    // docs/experiments/m35-perf-audit/track2m-gemma4-exl3-qualify.md: 9/9 faster, 0 slower:
+    // 8K pf 2.6454x, 8K dec 1.0182x, C1/C2/C4 1.0282x/1.0111x/1.0183x, walls 1.0868-1.8470x);
+    // envelope as the other rates.
     Approval{.name = "gemma-4-31b-it-exl3-2.50bpw",
              .label = "Gemma31 EXL3 2.50",
              .architecture = "gemma4",
@@ -2602,7 +2606,7 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Llama 4 Scout UD-Q4_K_XL (F7a): quality against llama.cpp v0.6.0 on the same file
     // inside bounds from its own spread (ten comparisons on the earlier artifact; the short
     // five re-run on this artifact 9f2cbb61, APPR 2026-11-20, README section 6), speed better
