@@ -751,6 +751,7 @@ Status ModelRunner::SetupCarry(std::span<const std::uint64_t> carry_bytes) {
     stride += carry_bytes_[stage];
   }
   carry_stride_ = stride;
+  carry_used_ = Round(stride * slots_.slots(), 256);
   if (stride == 0) return {};
   return memory_.Map(carry_, "the model's carried features", stride * slots_.slots(),
                      catalog::MemoryClass::kRuntime);
@@ -1653,7 +1654,10 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Install(
   coverage_.tensors += checked->tensors;
   EmitPlanReport(entry, config_.plan_report_sink);
   // Never recorded: no capture beside a run, on its first run or ahead.
-  if (entry.planned->positioned) entry.runs[0].uncapturable = true;
+  if (entry.planned->positioned) {
+    entry.runs[0].uncapturable = true;
+    entry.runs[1].uncapturable = true;
+  }
   return &entry;
 }
 
@@ -1853,6 +1857,11 @@ std::expected<StepReport, StepRefusal> ModelRunner::RunStep(const StepRequest& r
   else if (!result)
     result.error().clean = false;
   return result;
+}
+
+std::expected<ChainedDraftReport, ChainedDraftError> ModelRunner::RunChainedDraft(
+    std::span<const ChainedDraftPass> passes) {
+  return StepTransaction::RunChainedDraft(*this, passes);
 }
 
 // -------------------------------------------------------------------- report

@@ -51,6 +51,10 @@ void SetDraftLogitsReadback(ModelRunner* runner, bool enabled) {
   }
 }
 
+bool DraftLogitsReadbackEnabled(const ModelRunner& runner) {
+  return g_draft_logits_runner == &runner;
+}
+
 bool TakeDraftLogitsReadback(const ModelRunner& runner, std::uint32_t slot,
                              std::vector<float>& out) {
   if (g_draft_logits_runner != &runner || slot >= g_draft_logits_ready.size() ||
@@ -2302,6 +2306,532 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
       table->prefetch_ready = true;
     }
   }
+}
+
+std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChainedDraft(
+    ModelRunner& runner, std::span<const ChainedDraftPass> passes) {
+  const auto fallback = []() -> std::unexpected<ChainedDraftError> {
+    return std::unexpected(ChainedDraftError{.fallback = true});
+  };
+  if (!runner.bound_ || runner.released_ || runner.closing_ || runner.slots_.faulted() ||
+      runner.batch_active_ != nullptr || runner.step_flight_.held() ||
+      runner.programs_.runs().launch() == nullptr) {
+    return fallback();
+  }
+  const std::size_t k = passes.size();
+  if (k < 2) return fallback();
+  const auto stage = passes[0].shape.stage;
+  if (stage == 0 || stage >= runner.slots_.stages() ||
+      !runner.slots_.layout(stage).borrowed.empty() || runner.ReadsHistory(stage) ||
+      !runner.row_tables_.empty()) {
+    return fallback();
+  }
+  const std::size_t seg_count = passes[0].shape.segments.size();
+  if (seg_count == 0 || seg_count > Frame::kOwners) return fallback();
+  for (std::size_t p = 0; p < k; ++p) {
+    const auto& shape = passes[p].shape;
+    if (shape.stage != stage || shape.phase != pl::Phase::kDraft || shape.row_invariant ||
+        shape.segments.size() != seg_count || passes[p].work.size() != seg_count) {
+      return fallback();
+    }
+    if (!runner.CheckShape(shape)) return fallback();
+    for (std::size_t s = 0; s < seg_count; ++s) {
+      const auto& seg = shape.segments[s];
+      const auto& w = passes[p].work[s];
+      if (seg.slot != passes[0].shape.segments[s].slot || !seg.want_head || !seg.greedy ||
+          seg.outputs != 1 || seg.sampled || seg.hidden || seg.hidden_logits || seg.embeds ||
+          seg.spans || seg.packed || seg.origin_phase.has_value() || !w.injected.empty() ||
+          !w.spans.empty() || !w.sample.empty() || !w.side.empty() || !w.packed_lengths.empty() ||
+          !w.writes.empty()) {
+        return fallback();
+      }
+      if (p > 0 && seg.rows != 1) return fallback();
+      if (!runner.CheckAdmission(seg, stage, /*advance=*/false, nullptr)) return fallback();
+    }
+  }
+
+  // Pre-reserve VMM backing for every segment across all k passes up front.
+  // Any clean refusal here falls back to the unchained per-pass loop so
+  // per-slot isolation and partial drafting behave identically.
+  if (seg_count > 1) {
+    for (std::size_t s = 0; s < seg_count; ++s) {
+      const std::uint32_t slot = passes[0].shape.segments[s].slot;
+      std::uint32_t max_own = 0;
+      for (std::size_t p = 0; p < k; ++p) {
+        const auto& seg = passes[p].shape.segments[s];
+        max_own = std::max(max_own, runner.LoneRead(stage, seg.past, seg.rows));
+      }
+      runner.slots_.ForgetRefusal(slot);
+      if (!runner.slots_.ReserveStateThrough(slot, max_own, 0, stage)) return fallback();
+    }
+  }
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    const std::uint32_t slot = passes[0].shape.segments[s].slot;
+    std::uint32_t max_end = 0;
+    std::uint32_t max_align = 0;
+    for (std::size_t p = 0; p < k; ++p) {
+      const auto& seg = passes[p].shape.segments[s];
+      max_end = std::max(max_end, std::max(seg.past + seg.rows, seg.read_cells));
+      max_align = std::max(max_align, passes[p].shape.read_align);
+    }
+    runner.slots_.ForgetRefusal(slot);
+    if (!runner.slots_.ReserveStateThrough(slot, max_end, max_align, stage)) return fallback();
+  }
+  if (!runner.slots_.CheckPlaces()) return fallback();
+
+  const PlanStep protection;
+  std::vector<ModelRunner::Plans::Entry*> entries(k, nullptr);
+  std::vector<std::vector<std::uint64_t>> head_out_addr(k, std::vector<std::uint64_t>(seg_count, 0));
+  std::vector<std::vector<std::uint64_t>> tok_in_addr(k, std::vector<std::uint64_t>(seg_count, 0));
+  std::vector<std::vector<std::uint64_t>> feat_out_bytes(
+      k, std::vector<std::uint64_t>(seg_count, 0));
+  for (std::size_t p = 0; p < k; ++p) {
+    auto planned = runner.Planned(passes[p].shape);
+    if (!planned) return fallback();
+    entries[p] = *planned;
+    const auto& program = *entries[p]->planned->program;
+    if (program.routed() != nullptr || entries[p]->planned->positioned) return fallback();
+    for (const kn::OutputSlot& out : program.outputs()) {
+      if (out.kind == kn::OutputKind::kConfidence || out.kind == kn::OutputKind::kHidden) {
+        return fallback();
+      }
+      if (out.kind == kn::OutputKind::kHead) {
+        if (out.segment >= seg_count || out.bytes != sizeof(std::int32_t)) return fallback();
+        head_out_addr[p][out.segment] = out.device_address;
+      } else if (out.kind == kn::OutputKind::kFeatures) {
+        if (out.segment >= seg_count) return fallback();
+        feat_out_bytes[p][out.segment] = out.bytes;
+      }
+    }
+    for (std::size_t s = 0; s < seg_count; ++s) {
+      if (head_out_addr[p][s] == 0) return fallback();
+    }
+    for (const kn::InputSlot& in : program.inputs()) {
+      switch (in.kind) {
+        case kn::InputKind::kSideRows:
+        case kn::InputKind::kEmbeds:
+        case kn::InputKind::kEmbedRows:
+        case kn::InputKind::kSpanEnds:
+        case kn::InputKind::kSampleRows:
+        case kn::InputKind::kSequenceBounds:
+          return fallback();
+        case kn::InputKind::kTokens:
+          if (p > 0) {
+            if (in.segment == ir::kJoinedSegment) {
+              if (in.bytes != seg_count * sizeof(std::int32_t)) return fallback();
+              for (std::size_t s = 0; s < seg_count; ++s) {
+                tok_in_addr[p][s] = in.device_address + (s * sizeof(std::int32_t));
+              }
+            } else {
+              if (in.segment >= seg_count || in.bytes != sizeof(std::int32_t)) return fallback();
+              tok_in_addr[p][in.segment] = in.device_address;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+    if (p > 0) {
+      for (std::size_t s = 0; s < seg_count; ++s) {
+        if (tok_in_addr[p][s] == 0) return fallback();
+      }
+    }
+  }
+
+  std::uint64_t total_tok_bytes = 0;
+  if (__builtin_mul_overflow(std::uint64_t{k}, std::uint64_t{seg_count}, &total_tok_bytes) ||
+      __builtin_mul_overflow(total_tok_bytes, std::uint64_t{sizeof(std::int32_t)},
+                             &total_tok_bytes) ||
+      total_tok_bytes > runner.outputs_staging_bytes_) {
+    return fallback();
+  }
+  const bool use_dev_relay =
+      runner.carry_.base != 0 && runner.carry_.bytes > runner.carry_used_ &&
+      total_tok_bytes <= runner.carry_.bytes - runner.carry_used_;
+  const std::uint64_t relay_dev_base = use_dev_relay ? runner.carry_.base + runner.carry_used_ : 0;
+
+  // Stage all k passes' host inputs into disjoint 256-byte-aligned slices of
+  // inputs_staging_ before queueing the single device job. Pass >= 1 skips
+  // kTokens (relayed from pass p-1 on the stream).
+  auto* const staging = static_cast<std::byte*>(runner.inputs_staging_);
+  std::uint64_t staging_cursor = 0;
+  std::vector<Copies> pass_h2d(k);
+  std::vector<Copies> pass_features(k);
+  std::vector<Copies> pass_carries(k);
+  for (std::size_t p = 0; p < k; ++p) {
+    const auto& shape = passes[p].shape;
+    const auto& program = *entries[p]->planned->program;
+    StepRequest req;
+    req.shape = shape;
+    req.work = passes[p].work;
+    req.advance = false;
+    for (const kn::InputSlot& in : program.inputs()) {
+      if (in.kind == kn::InputKind::kFeatures) continue;
+      if (p > 0 && in.kind == kn::InputKind::kTokens) continue;
+      if (staging_cursor > runner.inputs_staging_bytes_ ||
+          in.bytes > runner.inputs_staging_bytes_ - staging_cursor) {
+        return fallback();
+      }
+      auto out = std::span(staging + staging_cursor, in.bytes);
+      const bool joined = in.segment == ir::kJoinedSegment;
+      const std::size_t segment = in.segment;
+      if (!joined && segment >= seg_count) return fallback();
+      components::InputValueSink values(out, sizeof(std::int32_t), true);
+      std::expected<void, std::string> filled;
+      switch (in.kind) {
+        case kn::InputKind::kTokens:
+          if (!joined) {
+            const auto tokens = passes[p].work[segment].tokens;
+            if (tokens.size() != shape.segments[segment].rows) return fallback();
+            filled = WriteRows(out, tokens);
+          } else {
+            for (std::size_t i = 0; i < seg_count; ++i) {
+              const auto tokens = passes[p].work[i].tokens;
+              if (tokens.size() != shape.segments[i].rows) return fallback();
+              for (const auto token : tokens) values.push_back(token);
+            }
+            filled = values.Finish();
+          }
+          break;
+        case kn::InputKind::kPositions: {
+          std::array<std::span<const RotaryGrid>, Frame::kOwners> rotary{};
+          std::array<std::span<const std::uint32_t>, Frame::kOwners> packed{};
+          for (std::size_t i = 0; i < seg_count; ++i) rotary[i] = passes[p].work[i].rotary;
+          filled = step_inputs::WritePositions(in, shape, std::span(rotary).first(seg_count), out,
+                                               std::span(packed).first(seg_count));
+          break;
+        }
+        case kn::InputKind::kSegmentBytes: {
+          if (joined) return fallback();
+          const auto bytes = passes[p].work[segment].bytes;
+          if (bytes.size() > out.size()) return fallback();
+          std::ranges::copy(bytes, out.begin());
+          std::fill(out.begin() + static_cast<std::ptrdiff_t>(bytes.size()), out.end(),
+                    std::byte{0});
+          break;
+        }
+        case kn::InputKind::kStepBytes:
+          std::fill(out.begin(), out.end(), std::byte{0});
+          break;
+        case kn::InputKind::kBlockPositions:
+          if (!joined && !passes[p].work[segment].rotary.empty()) return fallback();
+          [[fallthrough]];
+        case kn::InputKind::kOutputRows:
+        case kn::InputKind::kStoreCells:
+        case kn::InputKind::kMask:
+        case kn::InputKind::kMaskF32:
+        case kn::InputKind::kVisibleCells:
+        case kn::InputKind::kCellPositions:
+        case kn::InputKind::kHostComputed:
+        case kn::InputKind::kHadamard:
+        case kn::InputKind::kHadamardSigns:
+          if (in.commit_save || in.spans) return fallback();
+          filled = WriteComputed(in, shape, out);
+          break;
+        default:
+          return fallback();
+      }
+      if (!filled) return fallback();
+      pass_h2d[p].push_back({in.device_address, in.bytes, staging_cursor});
+      staging_cursor += support::Round(in.bytes, 16);
+    }
+
+    if (p == 0) {
+      auto feats = runner.FeatureCopies(program, req);
+      if (!feats) return fallback();
+      pass_features[0] = std::move(*feats);
+    } else {
+      for (const kn::InputSlot& in : program.inputs()) {
+        if (in.kind != kn::InputKind::kFeatures) continue;
+        if (in.segment != ir::kJoinedSegment || in.bytes % seg_count != 0) return fallback();
+        const std::uint64_t row_bytes = in.bytes / seg_count;
+        for (std::size_t s = 0; s < seg_count; ++s) {
+          if (passes[p].work[s].feature.kind != FeatureFrom::Kind::kCarry ||
+              feat_out_bytes[p - 1][s] != row_bytes ||
+              row_bytes > runner.carry_bytes_.at(stage)) {
+            return fallback();
+          }
+          pass_features[p].push_back(
+              {in.device_address + (s * row_bytes),
+               runner.CarryAddress(shape.segments[s].slot, stage), row_bytes});
+        }
+      }
+    }
+    auto carries = runner.CarryCopies(program, req);
+    if (!carries) return fallback();
+    pass_carries[p] = std::move(*carries);
+  }
+
+  // Decide D-090 body-only graph capture (variant 1) per distinct plan entry.
+  std::vector<bool> capture(k, false);
+  bool any_capture = false;
+  const bool graphs_on = runner.programs_.runs().graphs();
+  const std::uint32_t draft_bit = PhaseBit(pl::Phase::kDraft);
+  for (std::size_t p = 0; p < k; ++p) {
+    auto* entry = entries[p];
+    bool seen = false;
+    for (std::size_t prev = 0; prev < p; ++prev) {
+      if (entries[prev] == entry) {
+        seen = true;
+        break;
+      }
+    }
+    if (seen) continue;
+    auto& runs = entry->runs[1];
+    const bool first_capture =
+        (runner.config_.capture_first_phases & runner.config_.capture_phases & draft_bit) != 0 &&
+        graphs_on && runs.eager_runs == 0 && !runs.has_graph() && !runs.uncapturable;
+    const bool due =
+        runs.CaptureDue(graphs_on) &&
+        (runner.config_.capture_phases & runner.config_.automatic_capture_phases & draft_bit) != 0;
+    if ((first_capture || due) && runner.plans_.ChargeGraph(*entry, 1)) {
+      capture[p] = true;
+      any_capture = true;
+    }
+  }
+
+  // Charge and retain a StepTransaction for completion-aware flight tracking.
+  const std::uint64_t tx_bytes = sizeof(StepTransaction) + 512;
+  if (!runner.node_.ChargeHost(tx_bytes, false)) return fallback();
+  auto transaction = std::shared_ptr<StepTransaction>(new StepTransaction(runner));
+  transaction->charge_ = tx_bytes;
+  transaction->routed_owner_ = runner.config_.routed_owner.lock();
+
+  // Record incremental-spill writes and prepare any owed work before the job.
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    const std::uint32_t slot = passes[0].shape.segments[s].slot;
+    std::uint32_t min_past = passes[0].shape.segments[s].past;
+    for (std::size_t p = 1; p < k; ++p) {
+      min_past = std::min(min_past, passes[p].shape.segments[s].past);
+    }
+    if (auto recorded = runner.slots_.RecordWrite(slot, min_past); !recorded) {
+      return std::unexpected(
+          ChainedDraftError{.fallback = false, .refusal = {.what = recorded.error(), .slot = slot}});
+    }
+  }
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    const std::uint32_t slot = passes[0].shape.segments[s].slot;
+    if (auto prepared = runner.slots_.PrepareOwed(slot); !prepared) {
+      return std::unexpected(ChainedDraftError{
+          .fallback = false,
+          .refusal = {.what = prepared.error(),
+                      .clean = !runner.slots_.faulted() && runner.slots_.usable(slot),
+                      .slot = slot}});
+    }
+  }
+
+  runner.step_flight_.Retain(std::move(transaction));
+  runner.step_flight_->Queued();
+
+  bool wrote = false;
+  bool unknown = false;
+  bool own_wrote = false;
+  bool own_program_unknown = false;
+  bool copies_queued = false;
+  std::string failure;
+  JobReport job_report;
+  std::array<std::uint32_t, Frame::kOwners> prefix_complete{};
+  std::size_t prefix_complete_count = 0;
+  std::array<std::uint32_t, Frame::kOwners> prefix_partial{};
+  std::size_t prefix_partial_count = 0;
+  std::vector<RunPath> paths(k, RunPath::kEager);
+
+  const Status posted = runner.node_.Job(
+      runner.slots_.execution(),
+      [&](providers::NativeStream native) {
+        std::optional<providers::ScopedSubmitRegion> submit_guard;
+        if (!any_capture) submit_guard.emplace();
+
+        for (const pl::Segment& s : passes[0].shape.segments) {
+          auto owed = runner.slots_.QueueOwed(s.slot, native);
+          wrote = wrote || owed.wrote;
+          if (!owed.result) {
+            if (owed.wrote || owed.result.error().unknown)
+              prefix_partial[prefix_partial_count++] = s.slot;
+            failure = owed.result.error().detail;
+            unknown = owed.result.error().unknown;
+            return [&]() {
+              if (unknown) return sc::JobResult::kUnknown;
+              return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+            }();
+          }
+          prefix_complete[prefix_complete_count++] = s.slot;
+        }
+
+        const Copies empty_inputs;
+        for (std::size_t p = 0; p < k; ++p) {
+          for (const auto& [to, from, bytes] : pass_features[p]) {
+            const auto copied = providers::CopyAsync(native, support::Pointer(to),
+                                                     support::Pointer(from), bytes,
+                                                     providers::CopyKind::kDeviceToDevice);
+            if (!copied.ok()) {
+              failure = std::format("a chained draft's features: {}", copied.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+            copies_queued = true;
+          }
+          for (const auto& [to, bytes, at] : pass_h2d[p]) {
+            const auto copied =
+                providers::CopyAsync(native, support::Pointer(to), staging + at, bytes,
+                                     providers::CopyKind::kHostToDevice);
+            if (!copied.ok()) {
+              failure = std::format("a chained draft's inputs: {}", copied.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+            copies_queued = true;
+          }
+          if (p > 0) {
+            const std::uint64_t prev_offset =
+                std::uint64_t{p - 1} * seg_count * sizeof(std::int32_t);
+            for (std::size_t s = 0; s < seg_count; ++s) {
+              const std::uint64_t elem_off = prev_offset + (s * sizeof(std::int32_t));
+              const auto copied =
+                  use_dev_relay
+                      ? providers::CopyAsync(native, support::Pointer(tok_in_addr[p][s]),
+                                             support::Pointer(relay_dev_base + elem_off),
+                                             sizeof(std::int32_t),
+                                             providers::CopyKind::kDeviceToDevice)
+                      : providers::CopyAsync(native, support::Pointer(tok_in_addr[p][s]),
+                                             runner.outputs_staging_ + elem_off,
+                                             sizeof(std::int32_t),
+                                             providers::CopyKind::kHostToDevice);
+              if (!copied.ok()) {
+                failure = std::format("a chained draft's token relay: {}", copied.text());
+                unknown = true;
+                return sc::JobResult::kUnknown;
+              }
+              copies_queued = true;
+            }
+          }
+
+          const GraphStats graphs_before = runner.graph_stats_;
+          const StepQueued q = runner.programs_.runs().Queue(
+              entries[p]->runs[1], empty_inputs, {}, *entries[p]->planned->program, {}, capture[p],
+              runner.graph_stats_, native);
+          runner.AttributeGraphs(graphs_before, ModelRunner::PhaseKey(entries[p]->key.shape));
+          own_wrote = own_wrote || q.result.has_value() ||
+                      (!q.result && q.result.error().error == kn::StepError::kUnknown);
+          wrote = wrote || own_wrote;
+          paths[p] = q.path;
+          if (!q.result) {
+            failure = q.result.error().detail;
+            unknown = q.result.error().error == kn::StepError::kUnknown;
+            own_program_unknown = q.program_unknown;
+            return [&]() {
+              if (unknown) return sc::JobResult::kUnknown;
+              return (wrote || copies_queued) ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+            }();
+          }
+
+          const std::uint64_t cur_offset = std::uint64_t{p} * seg_count * sizeof(std::int32_t);
+          for (std::size_t s = 0; s < seg_count; ++s) {
+            const std::uint64_t elem_off = cur_offset + (s * sizeof(std::int32_t));
+            const auto copied =
+                use_dev_relay
+                    ? providers::CopyAsync(native, support::Pointer(relay_dev_base + elem_off),
+                                           support::Pointer(head_out_addr[p][s]),
+                                           sizeof(std::int32_t),
+                                           providers::CopyKind::kDeviceToDevice)
+                    : providers::CopyAsync(native, runner.outputs_staging_ + elem_off,
+                                           support::Pointer(head_out_addr[p][s]),
+                                           sizeof(std::int32_t),
+                                           providers::CopyKind::kDeviceToHost);
+            if (!copied.ok()) {
+              failure = std::format("a chained draft's token save: {}", copied.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+          }
+          for (const auto& [to, from, bytes] : pass_carries[p]) {
+            const auto copied = providers::CopyAsync(native, support::Pointer(to),
+                                                     support::Pointer(from), bytes,
+                                                     providers::CopyKind::kDeviceToDevice);
+            if (!copied.ok()) {
+              failure = std::format("a chained draft's carried features: {}", copied.text());
+              unknown = true;
+              return sc::JobResult::kUnknown;
+            }
+          }
+        }
+
+        if (use_dev_relay) {
+          const auto copied = providers::CopyAsync(native, runner.outputs_staging_,
+                                                   support::Pointer(relay_dev_base),
+                                                   total_tok_bytes,
+                                                   providers::CopyKind::kDeviceToHost);
+          if (!copied.ok()) {
+            failure = std::format("a chained draft's token readback: {}", copied.text());
+            unknown = true;
+            return sc::JobResult::kUnknown;
+          }
+        }
+        return sc::JobResult::kQueued;
+      },
+      "a chained draft", runner.stream_, {}, &job_report);
+
+  runner.step_flight_->JobRetired(job_report);
+  const bool releasable = runner.step_flight_->releasable();
+  if (releasable) runner.step_flight_.ReleaseRetired();
+
+  for (const pl::Segment& seg : passes[0].shape.segments) {
+    runner.carry_rows_.at((std::size_t{seg.slot} * runner.slots_.stages()) + stage) = 0;
+  }
+
+  const bool prefix_retired = job_report.retirement == JobReport::Retirement::kRetired;
+  const bool unproven = job_report.retirement == JobReport::Retirement::kUnproven;
+  const auto complete = std::span(prefix_complete).first(prefix_complete_count);
+  const auto partial = std::span(prefix_partial).first(prefix_partial_count);
+  Status prefixes = runner.slots_.CompleteOwed(
+      complete, prefix_retired,
+      prefix_retired ? LiveState::CopyRetirement::kProven : LiveState::CopyRetirement::kUnproven);
+  if (!partial.empty()) {
+    [[maybe_unused]] const auto completed_owed =
+        runner.slots_.CompleteOwed(partial, false, LiveState::CopyRetirement::kUnproven);
+    runner.slots_.QuarantineOwners(partial);
+  }
+  if (!prefixes || !partial.empty()) {
+    if (failure.empty()) failure = !prefixes ? prefixes.error() : "an owed prefix was only partial";
+  }
+  unknown = unknown || unproven;
+  if (!posted || !failure.empty() || runner.programs_.runs().launch()->faulted()) {
+    runner.slots_.CheckFailedJob();
+    const bool isolated_unknown = own_program_unknown && prefix_retired && prefixes.has_value() &&
+                                  partial.empty() && !runner.slots_.faulted() &&
+                                  !runner.programs_.runs().launch()->faulted();
+    for (const pl::Segment& s : passes[0].shape.segments) {
+      for (std::size_t st = 0; st < runner.slots_.stages(); ++st) {
+        const bool stage_unknown = unknown && (!isolated_unknown || st == stage);
+        (void)runner.slots_.live(s.slot, st).Settle(false, own_wrote && st == stage, stage_unknown);
+      }
+    }
+    if (runner.programs_.runs().launch()->faulted()) runner.slots_.Fault();
+    return std::unexpected(ChainedDraftError{
+        .fallback = false,
+        .refusal = {.what = !failure.empty() ? failure
+                            : !posted        ? posted.error()
+                                             : "the launch faulted",
+                    .clean = releasable && !own_wrote && !unknown && prefixes.has_value() &&
+                             partial.empty() && !runner.slots_.faulted()}});
+  }
+
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    if (feat_out_bytes[k - 1][s] != 0) {
+      runner.carry_rows_.at(
+          (std::size_t{passes[0].shape.segments[s].slot} * runner.slots_.stages()) + stage) = 1;
+    }
+  }
+  for (const RunPath path : paths) Count(runner.graph_stats_, path);
+  ++runner.chained_drafts_;
+
+  ChainedDraftReport report;
+  report.tokens.resize(k * seg_count);
+  std::memcpy(report.tokens.data(), runner.outputs_staging_, total_tok_bytes);
+  report.steps = static_cast<std::uint32_t>(k);
+  report.paths = std::move(paths);
+  return report;
 }
 
 }  // namespace llmp::engine

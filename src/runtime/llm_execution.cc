@@ -608,6 +608,7 @@ bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, 
 
 en::DecodingPolicy Llm::Policy() {
   en::DecodingPolicy policy;
+  policy.confidence_early_stop = min_draft_confidence_ > 0.0f;
   if (history_only_) {
     policy.history_propose = [this](std::uint32_t slot, std::span<const std::int32_t> history,
                                     std::uint32_t want) -> std::vector<std::int32_t> {

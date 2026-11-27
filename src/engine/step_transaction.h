@@ -24,6 +24,8 @@ class StepTransaction {
  public:
   static std::expected<std::shared_ptr<StepTransaction>, StepRefusal> Begin(
       ModelRunner& runner, const StepRequest& request);
+  static std::expected<ChainedDraftReport, ChainedDraftError> RunChainedDraft(
+      ModelRunner& runner, std::span<const ChainedDraftPass> passes);
   static Status PrepareBatch(PromptBatch& batch, std::span<const PendingWork> pending,
                              std::span<const SegmentWork> work,
                              std::span<const std::span<const std::int32_t>> histories,
@@ -102,6 +104,7 @@ class StepTransaction {
 };
 
 void SetDraftLogitsReadback(ModelRunner* runner, bool enabled);
+bool DraftLogitsReadbackEnabled(const ModelRunner& runner);
 bool TakeDraftLogitsReadback(const ModelRunner& runner, std::uint32_t slot,
                              std::vector<float>& out);
 

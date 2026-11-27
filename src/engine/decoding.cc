@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "engine/prompt_wave.h"
+#include "engine/step_transaction.h"
 #include "engine/support.h"
 #include "execution/sampling.h"
 #include "execution/step_shape.h"
@@ -791,7 +792,174 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       drafting[i] = true;
       passes = std::max(passes, block ? 1U : u.depth[d]);
     }
-    for (std::uint32_t pass = 0; pass < passes; ++pass) {
+    bool chained_done = false;
+    bool can_chain = !block && passes >= 2 && spec.device_tokens && !spec.features_dynamic &&
+                     !spec.anchored && !spec.borrows_target && !policy_.confidence_early_stop &&
+                     !DraftLogitsReadbackEnabled(*runner_) && !runner_->ReadsHistory(spec.stage);
+    if (can_chain) {
+      if (composer_->stages() > slots.stages()) {
+        can_chain = false;
+      } else {
+        for (std::size_t s = 0; s < composer_->stages(); ++s) {
+          if (composer_->read_align(s) != slots.read_align(s) ||
+              composer_->read_buckets(s) != slots.read_buckets() ||
+              composer_->context(s) != slots.context(s) ||
+              composer_->frozen(s) != (s != 0 && model::ReadsFrozen(slots.layout(s)))) {
+            can_chain = false;
+            break;
+          }
+        }
+      }
+    }
+    std::vector<std::size_t> active;
+    if (can_chain) {
+      for (std::size_t i = 0; i < work.size(); ++i) {
+        if (!drafting[i]) continue;
+        if (!work[i].greedy || !work[i].sample.empty() || units[i].depth[d] != passes) {
+          can_chain = false;
+          break;
+        }
+        active.push_back(i);
+      }
+      if (active.empty() || (spec.draft_wave_max > 0 && active.size() > spec.draft_wave_max)) {
+        can_chain = false;
+      }
+    }
+    if (can_chain) {
+      std::vector<std::vector<std::int32_t>> pass0_tokens(active.size());
+      std::vector<std::uint32_t> base_last(active.size(), 0);
+      std::vector<std::vector<SegmentWork>> pass_segments(passes);
+      std::vector<pl::StepShape> pass_shapes(passes);
+      std::vector<std::size_t> composed_order;
+      for (std::uint32_t p = 0; p < passes && can_chain; ++p) {
+        std::vector<PendingWork> pending;
+        std::vector<SegmentWork> raw_work;
+        pending.reserve(active.size());
+        raw_work.reserve(active.size());
+        for (std::size_t j = 0; j < active.size(); ++j) {
+          const std::size_t i = active[j];
+          const Unit& u = units[i];
+          const DecodeWork& w = work[i];
+          const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
+          base_last[j] = last_0;
+          std::uint32_t past = last_0 + p;
+          std::uint32_t rows = 1;
+          std::uint32_t feature_first = past == 0 ? 0 : past - 1;
+          if (p == 0) {
+            const auto token = [&](std::uint32_t q) {
+              return q <= u.positions ? w.history[q] : u.proposed[q - u.positions - 1];
+            };
+            if (spec.catch_up) {
+              past = std::min(cursor_.at(At(w.slot, d)), last_0);
+              if (spec.features) {
+                if (const auto oldest = runner_->OldestTapFeature(w.slot, spec.stage);
+                    oldest && past < *oldest + 1)
+                  past = std::min(*oldest + 1, last_0);
+              }
+              if (last_0 - past + 1 > chunk) past = last_0 + 1 - chunk;
+              rows = last_0 - past + 1;
+              feature_first = past == 0 ? 0 : past - 1;
+            }
+            pass0_tokens[j].clear();
+            pass0_tokens[j].reserve(rows);
+            for (std::uint32_t r = 0; r < rows; ++r) pass0_tokens[j].push_back(token(past + r));
+          }
+          const FeatureFrom feat =
+              spec.features
+                  ? (p == 0 ? FeatureFrom{.kind = FeatureFrom::Kind::kTap,
+                                          .position = feature_first}
+                            : FeatureFrom{.kind = FeatureFrom::Kind::kCarry})
+                  : FeatureFrom{};
+          raw_work.push_back(
+              {.tokens = p == 0 ? std::span<const std::int32_t>(pass0_tokens[j])
+                                : std::span<const std::int32_t>{},
+               .bytes = {},
+               .feature = feat,
+               .history = {}});
+          pending.push_back({.slot = w.slot,
+                             .stage = spec.stage,
+                             .phase = pl::Phase::kDraft,
+                             .past = past,
+                             .rows = rows,
+                             .outputs = 1U,
+                             .want_head = true,
+                             .greedy = true,
+                             .row_invariant = false,
+                             .alone = false});
+        }
+        const Composition composition = composer_->Compose(pending);
+        if (!composition.refused.empty() || composition.steps.size() != 1 ||
+            composition.steps[0].work.size() != active.size()) {
+          can_chain = false;
+          break;
+        }
+        const ComposedStep& step = composition.steps[0];
+        pass_shapes[p] = step.shape;
+        pass_segments[p].reserve(step.work.size());
+        if (p == 0) {
+          composed_order.reserve(step.work.size());
+          for (const std::size_t idx : step.work) {
+            composed_order.push_back(active[idx]);
+            pass_segments[p].push_back(raw_work[idx]);
+          }
+        } else {
+          for (std::size_t s = 0; s < step.work.size(); ++s) {
+            if (active[step.work[s]] != composed_order[s]) {
+              can_chain = false;
+              break;
+            }
+            pass_segments[p].push_back(raw_work[step.work[s]]);
+          }
+        }
+      }
+      if (can_chain) {
+        std::vector<ChainedDraftPass> chain_passes;
+        chain_passes.reserve(passes);
+        for (std::uint32_t p = 0; p < passes; ++p) {
+          chain_passes.push_back(
+              {.shape = std::move(pass_shapes[p]), .work = pass_segments[p]});
+        }
+        auto chained = runner_->RunChainedDraft(chain_passes);
+        if (chained) {
+          chained_done = true;
+          report.steps += chained->steps;
+          const std::size_t seg_count = composed_order.size();
+          for (std::uint32_t p = 0; p < passes; ++p) {
+            for (std::size_t s = 0; s < seg_count; ++s) {
+              const std::size_t i = composed_order[s];
+              if (!drafting[i]) continue;
+              Unit& u = units[i];
+              DraftRun& run = report.outcomes[i].drafts[u.run[d]];
+              ++run.steps;
+              if (p == 0 && spec.catch_up) u.caught_up[d] = true;
+              const std::int32_t tok = chained->tokens[(std::size_t{p} * seg_count) + s];
+              auto proposed = policy_.propose(work[i].slot, d, std::as_bytes(std::span(&tok, 1)),
+                                              1U, {});
+              if (!proposed) {
+                run.refusal = Refusal(proposed.error(), work[i].slot);
+                drafting[i] = false;
+                continue;
+              }
+              const auto take =
+                  static_cast<std::uint32_t>(std::min<std::size_t>(proposed->size(), 1U));
+              u.proposed.insert(u.proposed.end(), proposed->begin(), proposed->begin() + take);
+              if (any_history)
+                u.history.insert(u.history.end(), proposed->begin(), proposed->begin() + take);
+              run.proposed += take;
+              if (take < 1U) drafting[i] = false;
+            }
+          }
+        } else if (!chained.error().fallback) {
+          chained_done = true;
+          for (const std::size_t i : composed_order) {
+            Unit& u = units[i];
+            report.outcomes[i].drafts[u.run[d]].refusal = chained.error().refusal;
+            drafting[i] = false;
+          }
+        }
+      }
+    }
+    for (std::uint32_t pass = 0; !chained_done && pass < passes; ++pass) {
       std::vector<PendingWork> pending;
       std::vector<std::vector<std::int32_t>> tokens;
       std::vector<std::span<const std::int32_t>> histories;

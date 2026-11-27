@@ -120,6 +120,9 @@ struct DrafterSpec {
   // (the target's features there), a later pass its own last pass's next
   // feature (the runner's carry).
   bool features = false;
+  // True when feature routing/shapes vary dynamically between passes and
+  // require host mediation between draft passes (disables device-chained draft).
+  bool features_dynamic = false;
   // Its depth adapts between units (execution::DraftSchedule over
   // max_depth and max_depth - 1, at that cost ratio); else max_depth.
   bool adaptive = false;
@@ -308,6 +311,9 @@ struct DecodingPolicy {
   std::function<void(std::uint32_t slot, std::uint32_t row,
                      std::expected<std::span<const std::byte>, std::string> logits)>
       read;
+  // True when the caller inspects per-pass draft confidences or may stop
+  // drafting early between passes (disables device-chained greedy draft).
+  bool confidence_early_stop = false;
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)

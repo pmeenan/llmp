@@ -506,10 +506,33 @@ struct StepLookaheadStats {
   double build_seconds = 0;
 };
 
+// One pass of a device-chained greedy autoregressive draft (RunChainedDraft).
+// Pass 0 supplies host tokens; later passes receive the previous pass's device
+// argmax token per segment on-device without a host synchronization barrier.
+struct ChainedDraftPass {
+  planner::StepShape shape{};
+  std::span<const SegmentWork> work{};
+};
+
+struct ChainedDraftReport {
+  // Proposed int32_t token for each (pass, segment) in row-major order:
+  // tokens[pass * segments + segment], in the shape's ascending slot order.
+  std::vector<std::int32_t> tokens;
+  std::uint32_t steps = 0;
+  std::vector<RunPath> paths;
+};
+
+struct ChainedDraftError {
+  // True when pre-flight checks declined chaining with zero device work queued,
+  // so the caller should fall back cleanly to the unchained per-pass loop.
+  bool fallback = false;
+  StepRefusal refusal{};
+};
+
 // NOLINTNEXTLINE(misc-multiple-inheritance)
 class ModelRunner final : public PagedModel, public SpecializationQuery {
  public:
-  using Plans = BasicPlanCache<planner::PlanKey, StepPlanned, 1, StepPlanRuns>;
+  using Plans = BasicPlanCache<planner::PlanKey, StepPlanned, 2, StepPlanRuns>;
 
   static std::expected<std::unique_ptr<ModelRunner>, std::string> Create(
       PagedNode& node, RunnerConfig config, std::unique_ptr<StepSource> source, int owner,
@@ -600,6 +623,9 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // is extended atomically; clean capacity refusal preserves its old closure.
   Status PrepareStep(const planner::StepShape& shape);
   std::expected<StepReport, StepRefusal> RunStep(const StepRequest& request);
+  std::expected<ChainedDraftReport, ChainedDraftError> RunChainedDraft(
+      std::span<const ChainedDraftPass> passes);
+  std::uint64_t chained_drafts() const { return chained_drafts_; }
   // A segment's owner admitted to a step on `stage`: active, its rows where
   // the stage's steps may run, and its state backed through every cell the
   // step reads (`past + rows`, or `read_cells` when wider: a common read)
@@ -913,7 +939,9 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   Mapped carry_;
   std::vector<std::uint64_t> carry_offset_, carry_bytes_;
   std::uint64_t carry_stride_ = 0;
+  std::uint64_t carry_used_ = 0;
   std::vector<std::uint32_t> carry_rows_;              // by slot, then stage
+  std::uint64_t chained_drafts_ = 0;
   std::vector<TapRows> tap_rows_, previous_tap_rows_;  // per-row taps; by slot, then stage
   std::vector<bool> frozen_;                           // by stage
   std::vector<StageExecutionFacts> stage_facts_;       // by stage, queried at Setup
