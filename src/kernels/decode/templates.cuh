@@ -64,6 +64,20 @@ inline constexpr int kVectorWarps = 8;
 inline constexpr int kTileN = 64;
 inline constexpr int kTileK = 32;
 inline constexpr int kTileThreads = 128;
+inline constexpr std::uint64_t kColdWeightBytes = 4ULL << 20;
+
+__device__ __forceinline__ void DecodePdlSync() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+  asm volatile("" : : : "memory");
+}
+
+__device__ __forceinline__ void DecodePdlLc() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 
 __device__ __forceinline__ float RowScale(const Operand& p, std::uint32_t row) {
   return p.tensor_scale != nullptr ? __ldg(p.tensor_scale + (row / p.rows_per_scale)) : 1.0f;
@@ -108,6 +122,8 @@ struct PermutedInput<D, std::void_t<decltype(D::kPermutedInput)>>
 
 // x[t, 16 seg .. 16 seg + 16) times the decoded segment, into each row's
 // sum, for the rows the product has (x: a.x, or a GLU's up input a.x2).
+// Coherent loads (no __ldg) so PDL kernels never hoist producer-written reads
+// ahead of cudaGridDependencySynchronize() (RE-069).
 template <int Cols>
 __device__ __forceinline__ void Accumulate(const Args& a, std::uint32_t seg, const Values& w,
                                            float (&acc)[Cols], const float* x) {
@@ -119,11 +135,11 @@ __device__ __forceinline__ void Accumulate(const Args& a, std::uint32_t seg, con
       float s = acc[t];
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        const float4 x = __ldg(xp + q);
-        s = fmaf(w[4 * q], x.x, s);
-        s = fmaf(w[(4 * q) + 1], x.y, s);
-        s = fmaf(w[(4 * q) + 2], x.z, s);
-        s = fmaf(w[(4 * q) + 3], x.w, s);
+        const float4 xv = xp[q];
+        s = fmaf(w[4 * q], xv.x, s);
+        s = fmaf(w[(4 * q) + 1], xv.y, s);
+        s = fmaf(w[(4 * q) + 2], xv.z, s);
+        s = fmaf(w[(4 * q) + 3], xv.w, s);
       }
       acc[t] = s;
     }
@@ -239,7 +255,7 @@ struct StagedAtomsTraits<Mxfp8Atoms> {
 // Stages block `block`'s rows of `p` (rows from `first`, a multiple of 128).
 template <class D, int Span>
 __device__ __forceinline__ void StageAtoms(const Operand& p, std::uint32_t first,
-                                           std::uint32_t block, std::uint8_t* to) {
+                                           std::uint32_t block, std::uint8_t* to, bool cold) {
   constexpr std::uint32_t kScaleBlock = StagedAtomsTraits<D>::kScaleBlock;
   const auto atoms = static_cast<std::uint32_t>(p.k / (kScaleBlock * kAtomBlocks));
   const std::uint32_t base = first + StagedOutput<Span>(block, 0);
@@ -257,8 +273,9 @@ __device__ __forceinline__ void StageAtoms(const Operand& p, std::uint32_t first
     for (int u = 0; u < kBatch; ++u) {
       const std::uint32_t i = first_line + (static_cast<std::uint32_t>(u) * blockDim.x);
       if (i < lines) {
-        line[u] = __ldg(reinterpret_cast<const uint4*>(
-            from + (static_cast<std::uint64_t>(i / Span) * kAtomBytes) + ((i % Span) * 16U)));
+        const std::uint8_t* src =
+            from + (static_cast<std::uint64_t>(i / Span) * kAtomBytes) + ((i % Span) * 16U);
+        line[u] = cold ? LoadStream128(src) : __ldg(reinterpret_cast<const uint4*>(src));
       }
     }
 #pragma unroll
@@ -300,8 +317,11 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
   static_assert(Span * 4 == kVectorWarps * Outs && Depth >= 1);
   static_assert(Regions == 1 || Regions == 2);
   using Traits = StagedAtomsTraits<D>;
+  DecodePdlSync();
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warp = threadIdx.x >> 5U;
+  const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes * Regions) >
+                    kColdWeightBytes;
   // StagedAtomsFit: whole atoms, so every slot's output exists.
   std::uint32_t n[Outs];
   const std::uint8_t* code[Regions][Outs];
@@ -349,15 +369,26 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
       for (int r = 0; r < Regions; ++r) {
 #pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          c[u][r][o].c = in ? __ldg(reinterpret_cast<const typename Traits::CodeWord*>(
-                                  code[r][o] + (seg * Traits::kSegBytes)))
-                            : Traits::ZeroCode();
+          if (in) {
+            const std::uint8_t* ptr = code[r][o] + (seg * Traits::kSegBytes);
+            if constexpr (std::is_same_v<typename Traits::CodeWord, uint4>) {
+              c[u][r][o].c = cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
+            } else {
+              c[u][r][o].c = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
+            }
+          } else {
+            c[u][r][o].c = Traits::ZeroCode();
+          }
           if constexpr (!Staged) {
             const Operand& p = r == 0 ? a.w : a.w2;
             const std::uint32_t first = r == 0 ? a.first : a.first2;
-            c[u][r][o].s =
-                in ? Byte(p.scales + AtomOffset(first + n[o], Traits::ScaleIndex(seg), blocks))
-                   : 0U;
+            if (in) {
+              const std::uint8_t* sp =
+                  p.scales + AtomOffset(first + n[o], Traits::ScaleIndex(seg), blocks);
+              c[u][r][o].s = cold ? LoadStream8(sp) : Byte(sp);
+            } else {
+              c[u][r][o].s = 0U;
+            }
           }
         }
       }
@@ -376,7 +407,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
 #pragma unroll
     for (int r = 0; r < Regions; ++r) {
       StageAtoms<D, Span>(r == 0 ? a.w : a.w2, r == 0 ? a.first : a.first2, blockIdx.x,
-                          StagedScales() + StagedBytes<D>(a.w.k, Span, r));
+                          StagedScales() + StagedBytes<D>(a.w.k, Span, r), cold);
     }
     __syncthreads();
   }
@@ -420,9 +451,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
         for (int t = 0; t < Cols; ++t) {
           const std::uint64_t row = static_cast<std::uint32_t>(t) < a.rows ? t : 0U;
           const std::uint64_t off = (row * a.x_stride) + (seg * kSegment);
-          xa[t] = __ldg(reinterpret_cast<const float4*>(a.x + off) + q);
+          xa[t] = *(reinterpret_cast<const float4*>(a.x + off) + q);
           if constexpr (Regions == 2) {
-            xb[t] = x2 != a.x ? __ldg(reinterpret_cast<const float4*>(x2 + off) + q) : xa[t];
+            xb[t] = x2 != a.x ? *(reinterpret_cast<const float4*>(x2 + off) + q) : xa[t];
           }
         }
 #pragma unroll
@@ -463,9 +494,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
         for (int t = 0; t < Cols; ++t) {
           const std::uint64_t row = static_cast<std::uint32_t>(t) < a.rows ? t : 0U;
           const std::uint64_t off = (row * a.x_stride) + (seg * kSegment);
-          xa[t] = __ldg(reinterpret_cast<const float4*>(a.x + off) + q);
+          xa[t] = *(reinterpret_cast<const float4*>(a.x + off) + q);
           if constexpr (Regions == 2) {
-            xb[t] = x2 != a.x ? __ldg(reinterpret_cast<const float4*>(x2 + off) + q) : xa[t];
+            xb[t] = x2 != a.x ? *(reinterpret_cast<const float4*>(x2 + off) + q) : xa[t];
           }
         }
 #pragma unroll
@@ -513,8 +544,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
         const auto* xq = reinterpret_cast<const float4*>(x2 + off);
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
-          const float4 xa = __ldg(xp + q);
-          const float4 xb = Regions == 2 && x2 != a.x ? __ldg(xq + q) : xa;
+          const float4 xa = xp[q];
+          const float4 xb = Regions == 2 && x2 != a.x ? xq[q] : xa;
 #pragma unroll
           for (int r = 0; r < Regions; ++r) {
             const float4 x = r == 0 ? xa : xb;
@@ -579,6 +610,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
       sum(seg, cur[u], sc);
     }
   }
+  DecodePdlLc();
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
     const float s0 = RowScale(a.w, a.first + n[o]);
@@ -602,9 +634,15 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
 inline constexpr std::uint32_t kPipelinedVectorK = 8192;
 template <class D, int Cols, class Schedule = OrdinaryVectorSchedule, bool Pipelined = false>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) {
+  if constexpr (!Schedule::kProgrammatic) {
+    DecodePdlSync();
+  }
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
   if (n >= a.outputs) {
+    if constexpr (!Schedule::kProgrammatic) {
+      DecodePdlLc();
+    }
     return;
   }
   const std::uint32_t row = a.first + n;
@@ -647,7 +685,11 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
     load(seg, w);
     Accumulate<Cols>(a, seg, w, acc, a.x);
   }
-  Schedule::After();
+  if constexpr (Schedule::kProgrammatic) {
+    Schedule::After();
+  } else {
+    DecodePdlLc();
+  }
   const float scale = RowScale(a.w, row);
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
@@ -672,12 +714,15 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
 template <class D, int Cols, int Outs, int Depth>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args a) {
   static_assert(Outs >= 1 && Cols > 1 && Depth >= 1);
+  DecodePdlSync();
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t warps = blockDim.x >> 5U;
   const std::uint32_t n0 = ((blockIdx.x * warps) + (threadIdx.x >> 5U)) * Outs;
   if (n0 >= a.outputs) {
+    DecodePdlLc();
     return;
   }
+  const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
   const std::uint32_t segs = a.w.k / kSegment;
   // Rows past the product's outputs repeat its last row (read, never written).
   std::uint32_t row[Outs];
@@ -699,7 +744,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
             a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
-          const float4 x = __ldg(xp + q);
+          const float4 x = xp[q];
 #pragma unroll
           for (int o = 0; o < Outs; ++o) {
             float s = acc[o][t];
@@ -756,7 +801,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
         const std::uint32_t init_col_blk = (seg * kSegment) >> 7U;
 #pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          cur_raw[o] = Load16(wdata[o] + (static_cast<std::uint64_t>(seg) * kSegment));
+          const std::uint8_t* ptr = wdata[o] + (static_cast<std::uint64_t>(seg) * kSegment);
+          cur_raw[o] = cold ? LoadStream128(ptr) : Load16(ptr);
           cur_sc[o] = per_tensor ? tensor_s[o] : __ldg(wscale_row[o] + init_col_blk);
         }
         for (; seg < segs; seg += 32U) {
@@ -767,7 +813,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
             const std::uint32_t nxt_col_blk = (next_seg * kSegment) >> 7U;
 #pragma unroll
             for (int o = 0; o < Outs; ++o) {
-              nxt_raw[o] = Load16(wdata[o] + (static_cast<std::uint64_t>(next_seg) * kSegment));
+              const std::uint8_t* ptr =
+                  wdata[o] + (static_cast<std::uint64_t>(next_seg) * kSegment);
+              nxt_raw[o] = cold ? LoadStream128(ptr) : Load16(ptr);
               nxt_sc[o] = per_tensor ? tensor_s[o] : __ldg(wscale_row[o] + nxt_col_blk);
             }
           }
@@ -777,7 +825,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
 #pragma unroll
             for (int t = 0; t < Cols; ++t) {
               if (xrow[t] != nullptr) {
-                xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
+                xv[t] = *(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
               }
             }
 #pragma unroll
@@ -822,7 +870,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
                   a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
 #pragma unroll
               for (int q = 0; q < 4; ++q) {
-                const float4 x = __ldg(xp + q);
+                const float4 x = xp[q];
                 float s = acc[o][t];
                 s = fmaf(wo[4 * q], x.x, s);
                 s = fmaf(wo[(4 * q) + 1], x.y, s);
@@ -869,7 +917,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       float cur_sc[Outs];
 #pragma unroll
       for (int o = 0; o < Outs; ++o) {
-        cur_raw[o] = __ldg(reinterpret_cast<const uint4*>(wdata[o] + (seg * 16U)));
+        const std::uint8_t* ptr = wdata[o] + (seg * 16U);
+        cur_raw[o] = cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
         cur_sc[o] = load_scale(o, seg);
       }
       for (; seg < segs; seg += 32U) {
@@ -879,7 +928,8 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
         if (next_seg < segs) {
 #pragma unroll
           for (int o = 0; o < Outs; ++o) {
-            nxt_raw[o] = __ldg(reinterpret_cast<const uint4*>(wdata[o] + (next_seg * 16U)));
+            const std::uint8_t* ptr = wdata[o] + (next_seg * 16U);
+            nxt_raw[o] = cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
             nxt_sc[o] = load_scale(o, next_seg);
           }
         }
@@ -889,7 +939,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (xrow[t] != nullptr) {
-              xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
+              xv[t] = *(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
             }
           }
 #pragma unroll
@@ -976,7 +1026,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (xrow[t] != nullptr) {
-              xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
+              xv[t] = *(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
             }
           }
 #pragma unroll
@@ -1036,8 +1086,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       std::uint32_t cur_s[Outs];
 #pragma unroll
       for (int o = 0; o < Outs; ++o) {
-        cur_c[o] = __ldg(reinterpret_cast<const uint2*>(wdata[o] + (seg * 8U)));
-        cur_s[o] = Byte(wscale[o] + seg);
+        const std::uint8_t* ptr = wdata[o] + (seg * 8U);
+        cur_c[o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
+        cur_s[o] = cold ? LoadStream8(wscale[o] + seg) : Byte(wscale[o] + seg);
       }
       for (; seg < segs; seg += 32U) {
         const std::uint32_t next_seg = seg + 32U;
@@ -1046,8 +1097,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
         if (next_seg < segs) {
 #pragma unroll
           for (int o = 0; o < Outs; ++o) {
-            nxt_c[o] = __ldg(reinterpret_cast<const uint2*>(wdata[o] + (next_seg * 8U)));
-            nxt_s[o] = Byte(wscale[o] + next_seg);
+            const std::uint8_t* ptr = wdata[o] + (next_seg * 8U);
+            nxt_c[o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
+            nxt_s[o] = cold ? LoadStream8(wscale[o] + next_seg) : Byte(wscale[o] + next_seg);
           }
         }
 #if defined(LLMP_PRECISION_E2M1_CVT)
@@ -1065,7 +1117,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (xrow[t] != nullptr) {
-              xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
+              xv[t] = *(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
             }
           }
 #pragma unroll
@@ -1128,8 +1180,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
         __half2 ctr[Outs];
 #pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          raw[o] = __ldg(reinterpret_cast<const uint2*>(
-              a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes) + (seg * 8U)));
+          const std::uint8_t* ptr =
+              a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes) + (seg * 8U);
+          raw[o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
           const std::uint64_t srow =
               static_cast<std::uint64_t>(row[o]) * static_cast<std::uint64_t>(a.w.scale_row_bytes);
           if (scale_elem == 3U) {
@@ -1181,7 +1234,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
             if (static_cast<std::uint32_t>(t) < a.rows) {
               const auto* xp = reinterpret_cast<const float4*>(
                   a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
-              xv[t] = __ldg(xp + q);
+              xv[t] = xp[q];
             }
           }
 #pragma unroll
@@ -1261,6 +1314,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       accumulate(seg, w);
     }
   }
+  DecodePdlLc();
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
@@ -1473,9 +1527,11 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(
 
 template <class DG, class DU, int Cols>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorGluKernel(const Args a) {
+  DecodePdlSync();
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
   if (n >= a.outputs) {
+    DecodePdlLc();
     return;
   }
   const std::uint32_t gate_row = a.first + n;
@@ -1495,6 +1551,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorGluKernel(const Args 
     DU::Load(a.w2, up_row, seg, w);
     Accumulate<Cols>(a, seg, w, u, a.x2 != nullptr ? a.x2 : a.x);
   }
+  DecodePdlLc();
   const float gate_scale = RowScale(a.w, gate_row);
   const float up_scale = RowScale(a.w2, up_row);
 #pragma unroll
@@ -2070,6 +2127,49 @@ inline Status Launched(const char* what) {
 
 inline unsigned Blocks(std::uint32_t count, std::uint32_t per) { return (count + per - 1) / per; }
 
+template <typename KernelFn>
+Status LaunchWithPdl(KernelFn fn, dim3 grid, dim3 block, std::size_t smem, cudaStream_t s,
+                     const Args& a, const char* what) {
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
+  int device = -1;
+  bool pdl = false;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < 64) {
+    static std::atomic<int> cache[64] = {};
+    const int cached = cache[device].load(std::memory_order_relaxed);
+    if (cached != 0) {
+      pdl = cached == 2;
+    } else {
+      cudaFuncAttributes attr{};
+      int major = 0;
+      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                cudaSuccess &&
+            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
+    }
+  }
+  if (pdl) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = smem;
+    config.stream = s;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    const cudaError_t launched = cudaLaunchKernelEx(&config, fn, a);
+    if (launched != cudaSuccess) {
+      return std::unexpected(std::string(what) + " launch: " + cudaGetErrorString(launched));
+    }
+    return Launched(what);
+  }
+#endif
+  fn<<<grid, block, smem, s>>>(a);
+  return Launched(what);
+}
+
 template <class D, int Cols, class Schedule, bool Pipelined>
 Status LaunchVectorForm(const Args& a, Stream stream) {
   const dim3 grid(Blocks(a.outputs, kVectorWarps));
@@ -2078,36 +2178,12 @@ Status LaunchVectorForm(const Args& a, Stream stream) {
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
   if constexpr (Schedule::kProgrammatic) {
     static_assert(std::is_same_v<D, Q8_0Blocks>);
-    cudaFuncAttributes attributes{};
-    const cudaError_t queried =
-        cudaFuncGetAttributes(&attributes, VectorKernel<D, Cols, Schedule, Pipelined>);
-    if (queried != cudaSuccess) {
-      return std::unexpected(std::string("llmp.decode.vector.pdl attributes: ") +
-                             cudaGetErrorString(queried));
-    }
-    // Both the binary and PTX must contain the device-side wait.
-    if (attributes.binaryVersion >= 90 && attributes.ptxVersion >= 90) {
-      cudaLaunchAttribute attribute{};
-      attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-      attribute.val.programmaticStreamSerializationAllowed = 1;
-      cudaLaunchConfig_t config{};
-      config.gridDim = grid;
-      config.blockDim = block;
-      config.stream = s;
-      config.attrs = &attribute;
-      config.numAttrs = 1;
-      const cudaError_t launched =
-          cudaLaunchKernelEx(&config, VectorKernel<D, Cols, Schedule, Pipelined>, a);
-      if (launched != cudaSuccess) {
-        return std::unexpected(std::string("llmp.decode.vector.pdl launch: ") +
-                               cudaGetErrorString(launched));
-      }
-      return Launched("llmp.decode.vector.pdl");
-    }
+    return LaunchWithPdl(VectorKernel<D, Cols, Schedule, Pipelined>, grid, block, 0, s, a,
+                         "llmp.decode.vector.pdl");
   }
 #endif
-  VectorKernel<D, Cols, OrdinaryVectorSchedule, Pipelined><<<grid, block, 0, s>>>(a);
-  return Launched("llmp.decode.vector");
+  return LaunchWithPdl(VectorKernel<D, Cols, OrdinaryVectorSchedule, Pipelined>, grid, block, 0, s,
+                       a, "llmp.decode.vector");
 }
 
 // VectorOutsKernel's form (output rows a warp, depth) for a decoder at `Cols`
@@ -2187,9 +2263,9 @@ constexpr std::uint32_t VectorOutsWarps(std::uint32_t outputs) {
 template <class D, int Cols, int Outs, int Depth>
 Status LaunchVectorOuts(const Args& a, Stream stream) {
   const std::uint32_t warps = VectorOutsWarps<D, Cols>(a.outputs);
-  VectorOutsKernel<D, Cols, Outs, Depth>
-      <<<Blocks(a.outputs, warps * Outs), warps * 32U, 0, static_cast<cudaStream_t>(stream)>>>(a);
-  return Launched("llmp.decode.vector_outs");
+  return LaunchWithPdl(VectorOutsKernel<D, Cols, Outs, Depth>,
+                       dim3(Blocks(a.outputs, warps * Outs)), dim3(warps * 32U), 0,
+                       static_cast<cudaStream_t>(stream), a, "llmp.decode.vector_outs");
 }
 
 // The current device's shared bytes a block without an opt-in (cached per
@@ -2310,17 +2386,18 @@ template <class D, int Cols, int Outs, int Regions, int Depth>
 Status LaunchStagedAtoms(const Args& a, Stream stream) {
   constexpr int kSpan = 2 * Outs;
   const dim3 grid((a.outputs / kStagedRows) * (32U / kSpan));
+  const dim3 block(kVectorWarps * 32);
   auto* s = static_cast<cudaStream_t>(stream);
+  const char* const what = Regions == 2 ? "llmp.decode.vector_glu"
+                                        : (Outs == 1 ? "llmp.decode.vector"
+                                                     : "llmp.decode.vector_outs");
   if (AtomScalesGlobal()) {
-    StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth, false>
-        <<<grid, kVectorWarps * 32, AtomPadDiagnostic(), s>>>(a);
-  } else {
-    const auto bytes = static_cast<std::size_t>(StagedBytes<D>(a.w.k, kSpan, Regions));
-    StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth>
-        <<<grid, kVectorWarps * 32, bytes, s>>>(a);
+    return LaunchWithPdl(StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth, false>, grid,
+                         block, AtomPadDiagnostic(), s, a, what);
   }
-  if constexpr (Regions == 2) return Launched("llmp.decode.vector_glu");
-  return Launched(Outs == 1 ? "llmp.decode.vector" : "llmp.decode.vector_outs");
+  const auto bytes = static_cast<std::size_t>(StagedBytes<D>(a.w.k, kSpan, Regions));
+  return LaunchWithPdl(StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth>, grid, block, bytes,
+                       s, a, what);
 }
 template <class D, int Cols, int Outs, int Regions>
 Status LaunchStagedAtomsDepth(const Args& a, Stream stream) {
@@ -2463,17 +2540,23 @@ Status LaunchVectorGlu(const Args& a, Stream stream) {
     if (auto staged = LaunchAtomsGlu<DG>(a, stream)) return *staged;
   }
   if (a.rows <= 1) {
-    VectorGluKernel<DG, DU, 1><<<grid, block, 0, s>>>(a);
-  } else if (a.rows <= 2) {
-    VectorGluKernel<DG, DU, 2><<<grid, block, 0, s>>>(a);
-  } else if (a.rows <= 4) {
-    VectorGluKernel<DG, DU, 4><<<grid, block, 0, s>>>(a);
-  } else if (a.rows <= 8) {
-    VectorGluKernel<DG, DU, 8><<<grid, block, 0, s>>>(a);
-  } else {
-    VectorGluKernel<DG, DU, 16><<<grid, block, 0, s>>>(a);
+    return LaunchWithPdl(VectorGluKernel<DG, DU, 1>, grid, block, 0, s, a,
+                         "llmp.decode.vector_glu");
   }
-  return Launched("llmp.decode.vector_glu");
+  if (a.rows <= 2) {
+    return LaunchWithPdl(VectorGluKernel<DG, DU, 2>, grid, block, 0, s, a,
+                         "llmp.decode.vector_glu");
+  }
+  if (a.rows <= 4) {
+    return LaunchWithPdl(VectorGluKernel<DG, DU, 4>, grid, block, 0, s, a,
+                         "llmp.decode.vector_glu");
+  }
+  if (a.rows <= 8) {
+    return LaunchWithPdl(VectorGluKernel<DG, DU, 8>, grid, block, 0, s, a,
+                         "llmp.decode.vector_glu");
+  }
+  return LaunchWithPdl(VectorGluKernel<DG, DU, 16>, grid, block, 0, s, a,
+                       "llmp.decode.vector_glu");
 }
 
 template <class D, bool kMma>

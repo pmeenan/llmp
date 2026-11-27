@@ -428,6 +428,10 @@ constexpr auto kClefAuxiliary = [] {
 // The dense and Clef backbone mappings only: the routed-expert GGUF mapping
 // and the MTP drafter keep the generic policy (not measured joined).
 constexpr std::array kQwen35Policies = {
+    PolicyRule{.container = "safetensors",
+               .text = kDensePolicies[0].text,
+               .prompts_alone = false,
+               .joined_prompt_rows = 4096},
     PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 2048},
 };
 

@@ -335,6 +335,7 @@ struct FoldRule {
 // at, which serving takes where no setting overrides it (0: the family's
 // default): Gemma 4's recipes, by profile.
 struct PolicyRule {
+  std::string_view container{};
   std::string_view gate{};
   bool gate_absent = false;
   std::uint32_t max_context = 0;

@@ -20,6 +20,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 
 #include "kernels/decode/fp4_gemm.h"
@@ -30,6 +32,61 @@ namespace {
 
 constexpr int kSub = static_cast<int>(kBlock);
 constexpr unsigned kThreads = 128;  // QuantizeDenseRows' block
+// Maximum K for single-pass shared-memory staging in RmsNormQuantizeFp4Kernel:
+// 8192 * 4 = 32 KiB <= 48 KiB default SMEM per block (covers all hidden_size <= 8192).
+constexpr std::uint32_t kNormSmemMaxK = 8192;
+
+__device__ __forceinline__ void PdlSync() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+  asm volatile("" : : : "memory");
+}
+
+__device__ __forceinline__ void PdlLc() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+template <typename KernelFn, typename... Args>
+int LaunchPdl(KernelFn fn, dim3 grid, dim3 block, std::size_t smem, cudaStream_t stream,
+              Args... args) {
+  int device = -1;
+  bool pdl = false;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < 64) {
+    static std::array<std::atomic<int>, 64> cache{};
+    const auto idx = static_cast<std::size_t>(device);
+    const int cached = cache[idx].load(std::memory_order_relaxed);
+    if (cached != 0) {
+      pdl = cached == 2;
+    } else {
+      cudaFuncAttributes attr{};
+      int major = 0;
+      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                cudaSuccess &&
+            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      cache[idx].store(pdl ? 2 : 1, std::memory_order_relaxed);
+    }
+  }
+  if (pdl) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = smem;
+    config.stream = stream;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    const cudaError_t err = cudaLaunchKernelEx(&config, fn, args...);
+    return static_cast<int>(err);
+  }
+  fn<<<grid, block, smem, stream>>>(args...);
+  return static_cast<int>(cudaPeekAtLastError());
+}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define LLMP_FP4_DEVICE 1
@@ -180,15 +237,16 @@ __device__ __forceinline__ float SwigluClampSingle(float gate, float up, float l
 #endif  // defined(LLMP_FP4_DEVICE)
 
 // The quantization's source: x's values, or a GLU's of (gate, up).
+// Coherent loads (no __ldg) so PDL kernels never hoist producer-written reads
+// ahead of cudaGridDependencySynchronize() (RE-069).
 struct Plain {
   const float* x;
   std::uint64_t stride;
-  // One value through the read-only path (BlockAmax's scalar loads).
   __device__ __forceinline__ float Value(int t, int i) const {
-    return __ldg(x + (static_cast<std::int64_t>(t) * stride) + i);
+    return x[(static_cast<std::int64_t>(t) * stride) + i];
   }
   __device__ __forceinline__ float4 Load(int t, int i) const {
-    return __ldg(reinterpret_cast<const float4*>(x + (static_cast<std::int64_t>(t) * stride) + i));
+    return *reinterpret_cast<const float4*>(x + (static_cast<std::int64_t>(t) * stride) + i);
   }
 };
 template <fp8::GluForm F>
@@ -306,8 +364,8 @@ __device__ __forceinline__ float NormWarpSum(float x) {
   for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xFFFFFFFFU, x, o);
   return x;
 }
-__device__ float NormRowScale(const float* __restrict__ x, std::uint32_t n, float eps,
-                              float* shared, NormOrder order) {
+__device__ float NormRowScale(const float* x, std::uint32_t n, float eps, float* shared,
+                              NormOrder order, float4* s_x4) {
   const int tid = static_cast<int>(threadIdx.x);
   float tmp = 0.0f;
   if (tid < order.block) {
@@ -319,6 +377,7 @@ __device__ float NormRowScale(const float* __restrict__ x, std::uint32_t n, floa
         const std::uint32_t i = static_cast<std::uint32_t>(tid + k * order.block);
         if (k < order.vpt && i < n4) {
           const float4 v = x4[i];
+          if (s_x4 != nullptr) s_x4[i] = v;
           tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
       }
@@ -343,21 +402,27 @@ __device__ float NormRowScale(const float* __restrict__ x, std::uint32_t n, floa
 
 // Fused rms_norm(x, eps) * weight + NVFP4 quantization for k <= 16384
 // (nblocks <= 1024, so each active thread holds its single 16-value block in
-// registers across the row-amax reduction). Bit-identical to GGML
-// rms_norm_f32 + QuantizeRowsKernel (+ ToBf16).
+// registers across the row-amax reduction). For k <= kNormSmemMaxK (8192),
+// NormRowScale stages x4 into dynamic SMEM during pass 1 so pass 2 reads from
+// SMEM with zero second global read of x, zero extra barriers, and exact
+// GGML rms_norm_f32 reduction order. Bit-identical to GGML rms_norm_f32 +
+// QuantizeRowsKernel (+ ToBf16).
 template <int kEmitMode>
 __global__ void __launch_bounds__(kNormThreads)
-    RmsNormQuantizeFp4Kernel(const float* __restrict__ x, std::uint64_t x_stride,
+    RmsNormQuantizeFp4Kernel(const float* x, std::uint64_t x_stride,
                              const float* __restrict__ weight, float eps, int rows,
                              std::uint8_t* __restrict__ codes, std::uint8_t* __restrict__ scales,
                              float* __restrict__ out, void* __restrict__ normed, int k,
-                             NormOrder order) {
+                             NormOrder order, bool use_smem) {
 #if defined(LLMP_FP4_DEVICE)
+  extern __shared__ float4 s_x4[];
   __shared__ float shared[32];
+  PdlSync();
   const int t = static_cast<int>(blockIdx.x);
   const int nblocks = k / kSub;
   const auto blocks = static_cast<std::uint64_t>(nblocks);
   if (t >= rows) {
+    PdlLc();
     if (threadIdx.x == 0) out[t] = 0.0f;
     for (int b = static_cast<int>(threadIdx.x); b < nblocks; b += blockDim.x) {
       scales[AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b), blocks)] = 0;
@@ -365,7 +430,8 @@ __global__ void __launch_bounds__(kNormThreads)
     return;
   }
   const float* xr = x + (static_cast<std::int64_t>(t) * x_stride);
-  const float norm_scale = NormRowScale(xr, static_cast<std::uint32_t>(k), eps, shared, order);
+  const float norm_scale =
+      NormRowScale(xr, static_cast<std::uint32_t>(k), eps, shared, order, use_smem ? s_x4 : nullptr);
   const int b = static_cast<int>(threadIdx.x);
   float vals[kSub];
   float amax = 0.0f;
@@ -374,7 +440,8 @@ __global__ void __launch_bounds__(kNormThreads)
 #pragma unroll
     for (int i = 0; i < kSub; i += 4) {
       const int col = (b * kSub) + i;
-      const float4 vx = *reinterpret_cast<const float4*>(xr + col);
+      const float4 vx =
+          use_smem ? s_x4[(b * 4) + (i / 4)] : *reinterpret_cast<const float4*>(xr + col);
       const float4 vw = *reinterpret_cast<const float4*>(weight + col);
       const float4 v = make_float4(norm_scale * vx.x * vw.x, norm_scale * vx.y * vw.y,
                                    norm_scale * vx.z * vw.z, norm_scale * vx.w * vw.w);
@@ -397,6 +464,7 @@ __global__ void __launch_bounds__(kNormThreads)
   }
   const float row_scale = RowScale(amax, shared);
   const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  PdlLc();
   if (threadIdx.x == 0) out[t] = row_scale;
   if (b < nblocks) {
     uint2 c;
@@ -419,9 +487,11 @@ __global__ void __launch_bounds__(kThreads)
                        float* __restrict__ out, int k) {
 #if defined(LLMP_FP4_DEVICE)
   __shared__ float warp_amax[32];
+  PdlSync();
   const int t = static_cast<int>(blockIdx.x);
   const auto blocks = static_cast<std::uint64_t>(k / kSub);
   if (t >= rows) {
+    PdlLc();
     if (threadIdx.x == 0) {
       out[t] = 0.0f;
     }
@@ -457,6 +527,7 @@ __global__ void __launch_bounds__(kThreads)
     scales[AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b), blocks)] =
         scale;
   }
+  PdlLc();
 #endif
 }
 
@@ -475,10 +546,12 @@ __global__ void __launch_bounds__(kOnePassThreads)
                         float* __restrict__ out, int k) {
 #if defined(LLMP_FP4_DEVICE)
   __shared__ float warp_amax[32];
+  PdlSync();
   const int t = static_cast<int>(blockIdx.x);
   const int nblocks = k / kSub;
   const auto blocks = static_cast<std::uint64_t>(nblocks);
   if (t >= rows) {
+    PdlLc();
     if (threadIdx.x == 0) {
       out[t] = 0.0f;
     }
@@ -506,6 +579,7 @@ __global__ void __launch_bounds__(kOnePassThreads)
   }
   const float row_scale = RowScale(amax, warp_amax);
   const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  PdlLc();
   if (threadIdx.x == 0) {
     out[t] = tensor_scale != nullptr ? row_scale * *tensor_scale : row_scale;
   }
@@ -523,11 +597,12 @@ __global__ void __launch_bounds__(kOnePassThreads)
 #endif
 }
 
-__global__ void AlphaKernel(const float* __restrict__ row_scales,
-                            const float* __restrict__ tensor_scale, std::uint32_t padded,
-                            float* __restrict__ alpha) {
+__global__ void AlphaKernel(const float* row_scales, const float* __restrict__ tensor_scale,
+                            std::uint32_t padded, float* __restrict__ alpha) {
+  PdlSync();
   const std::uint32_t t = (blockIdx.x * blockDim.x) + threadIdx.x;
   if (t < padded) alpha[t] = row_scales[t] * *tensor_scale;
+  PdlLc();
 }
 
 bool Fits(std::uint32_t rows, std::uint64_t k) {
@@ -540,11 +615,10 @@ int LaunchOnePass(const Src& src, std::uint32_t rows, std::uint32_t k, const flo
                   void* codes, void* scales, float* out, void* stream) {
   const std::uint32_t nblocks = k / kBlock;
   const std::uint32_t threads = ((((nblocks + kPer - 1) / kPer) + 31U) / 32U) * 32U;
-  QuantizeRowsOnePass<Src, kPer>
-      <<<static_cast<unsigned>(PaddedRows(rows)), threads, 0, static_cast<cudaStream_t>(stream)>>>(
-          src, static_cast<int>(rows), tensor_scale, static_cast<std::uint8_t*>(codes),
-          static_cast<std::uint8_t*>(scales), out, static_cast<int>(k));
-  return static_cast<int>(cudaPeekAtLastError());
+  return LaunchPdl(QuantizeRowsOnePass<Src, kPer>, dim3(static_cast<unsigned>(PaddedRows(rows))),
+                   dim3(threads), 0, static_cast<cudaStream_t>(stream), src, static_cast<int>(rows),
+                   tensor_scale, static_cast<std::uint8_t*>(codes),
+                   static_cast<std::uint8_t*>(scales), out, static_cast<int>(k));
 }
 
 // kOnePassMaxPer blocks a thread at most (k up to 512 · 4 · 16 = 32,768, the
@@ -563,11 +637,10 @@ int Launch(const Src& src, std::uint32_t rows, std::uint32_t k, const float* ten
   if (k >= kOnePassMinK && nblocks <= kOnePassThreads * kOnePassMaxPer)
     return LaunchOnePass<Src, kOnePassMaxPer>(src, rows, k, tensor_scale, codes, scales, out,
                                               stream);
-  QuantizeRowsKernel<Src>
-      <<<static_cast<unsigned>(PaddedRows(rows)), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-          src, static_cast<int>(rows), tensor_scale, static_cast<std::uint8_t*>(codes),
-          static_cast<std::uint8_t*>(scales), out, static_cast<int>(k));
-  return static_cast<int>(cudaPeekAtLastError());
+  return LaunchPdl(QuantizeRowsKernel<Src>, dim3(static_cast<unsigned>(PaddedRows(rows))),
+                   dim3(kThreads), 0, static_cast<cudaStream_t>(stream), src,
+                   static_cast<int>(rows), tensor_scale, static_cast<std::uint8_t*>(codes),
+                   static_cast<std::uint8_t*>(scales), out, static_cast<int>(k));
 }
 
 template <fp8::GluForm F>
@@ -661,29 +734,32 @@ int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight,
   if (!Fits(rows, k) || k > kRmsNormMaxK) return static_cast<int>(cudaErrorInvalidValue);
   const NormOrder order = NormOrderOf(k);
   const auto grid = static_cast<unsigned>(PaddedRows(rows));
+  const bool use_smem = order.vec && k <= kNormSmemMaxK;
+  const std::size_t smem = use_smem ? static_cast<std::size_t>(k) * sizeof(float) : 0U;
   auto* s = static_cast<cudaStream_t>(stream);
   if (normed == nullptr) {
-    RmsNormQuantizeFp4Kernel<0><<<grid, kNormThreads, 0, s>>>(
-        x, x_stride, weight, eps, static_cast<int>(rows), static_cast<std::uint8_t*>(codes),
-        static_cast<std::uint8_t*>(scales), out, nullptr, static_cast<int>(k), order);
-  } else if (norm_bf16) {
-    RmsNormQuantizeFp4Kernel<2><<<grid, kNormThreads, 0, s>>>(
-        x, x_stride, weight, eps, static_cast<int>(rows), static_cast<std::uint8_t*>(codes),
-        static_cast<std::uint8_t*>(scales), out, normed, static_cast<int>(k), order);
-  } else {
-    RmsNormQuantizeFp4Kernel<1><<<grid, kNormThreads, 0, s>>>(
-        x, x_stride, weight, eps, static_cast<int>(rows), static_cast<std::uint8_t*>(codes),
-        static_cast<std::uint8_t*>(scales), out, normed, static_cast<int>(k), order);
+    return LaunchPdl(RmsNormQuantizeFp4Kernel<0>, dim3(grid), dim3(kNormThreads), smem, s, x,
+                     x_stride, weight, eps, static_cast<int>(rows),
+                     static_cast<std::uint8_t*>(codes), static_cast<std::uint8_t*>(scales), out,
+                     static_cast<void*>(nullptr), static_cast<int>(k), order, use_smem);
   }
-  return static_cast<int>(cudaPeekAtLastError());
+  if (norm_bf16) {
+    return LaunchPdl(RmsNormQuantizeFp4Kernel<2>, dim3(grid), dim3(kNormThreads), smem, s, x,
+                     x_stride, weight, eps, static_cast<int>(rows),
+                     static_cast<std::uint8_t*>(codes), static_cast<std::uint8_t*>(scales), out,
+                     normed, static_cast<int>(k), order, use_smem);
+  }
+  return LaunchPdl(RmsNormQuantizeFp4Kernel<1>, dim3(grid), dim3(kNormThreads), smem, s, x,
+                   x_stride, weight, eps, static_cast<int>(rows),
+                   static_cast<std::uint8_t*>(codes), static_cast<std::uint8_t*>(scales), out,
+                   normed, static_cast<int>(k), order, use_smem);
 }
 
 int Alpha(const float* row_scales, const float* tensor_scale, std::uint32_t padded, float* alpha,
           void* stream) {
   if (padded == 0) return static_cast<int>(cudaErrorInvalidValue);
-  AlphaKernel<<<(padded + 255U) / 256U, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-      row_scales, tensor_scale, padded, alpha);
-  return static_cast<int>(cudaPeekAtLastError());
+  return LaunchPdl(AlphaKernel, dim3((padded + 255U) / 256U), dim3(256), 0,
+                   static_cast<cudaStream_t>(stream), row_scales, tensor_scale, padded, alpha);
 }
 
 }  // namespace llmp::kernels::decode::fp4

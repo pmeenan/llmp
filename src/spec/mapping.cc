@@ -1705,6 +1705,9 @@ std::expected<const PolicyRule*, std::string> DefaultRule(const Mapping& mapping
   auto policies = PolicyRules(mapping, context);
   if (!policies) return std::unexpected(policies.error());
   for (const PolicyRule& p : *policies) {
+    if (!p.container.empty() && p.container != context.container) {
+      continue;
+    }
     auto holds = Holds(mapping, p.gate, p.gate_absent, by_key);
     if (!holds) {
       return std::unexpected(holds.error());

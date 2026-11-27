@@ -1466,6 +1466,22 @@ TEST(MappingTest, Qwen35PromptsJoinUnder2048) {
     EXPECT_FALSE((*rule)->owners_alone) << m->architecture;
     EXPECT_EQ((*rule)->text, "max_decode_rows 16\nvector_rows 16\n") << m->architecture;
   }
+  // Safetensors (NVFP4/FP8) dense Qwen3.5/Qwen3.8 joins up to 4,096 rows
+  // (4 x 1K arrivals in one step) while GGUF/MLX/EXL3 keep 2,048.
+  {
+    const std::vector<SourceValue> none;
+    auto st = DefaultRule(mappings::Qwen35Mapping(), none, {.context = 8192, .slots = 4},
+                          {.architecture = "qwen35", .container = "safetensors"});
+    ASSERT_TRUE(st.has_value() && *st != nullptr);
+    EXPECT_FALSE((*st)->prompts_alone);
+    EXPECT_EQ((*st)->joined_prompt_rows, 4096U);
+    for (const std::string_view other : {"gguf", "mlx", "exl3"}) {
+      auto r = DefaultRule(mappings::Qwen35Mapping(), none, {.context = 8192, .slots = 4},
+                           {.architecture = "qwen35", .container = other});
+      ASSERT_TRUE(r.has_value() && *r != nullptr) << other;
+      EXPECT_EQ((*r)->joined_prompt_rows, 2048U) << other;
+    }
+  }
 }
 
 TEST(MappingTest, Mistral4PromptsJoinUnder4096) {

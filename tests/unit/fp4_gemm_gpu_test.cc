@@ -402,9 +402,12 @@ struct Case {
 };
 // K covers the two-pass quantization below 16,384 and past 32,768 and the
 // one-pass kernel between (fp4_quant.cu).
-constexpr std::array kCases = {Case{1024, 512, 33, 1024},   Case{5120, 1024, 300, 5184},
-                               Case{12288, 256, 65, 12288}, Case{17408, 768, 129, 17408},
-                               Case{36864, 128, 7, 36864},  Case{256, 128, 4097, 256}};
+constexpr std::array kCases = {Case{1024, 512, 1, 1024},    Case{17408, 768, 1, 17408},
+                               Case{5120, 132, 2, 5120},    Case{17408, 768, 3, 17408},
+                               Case{17408, 768, 4, 17408},  Case{1024, 512, 33, 1024},
+                               Case{5120, 1024, 300, 5184}, Case{12288, 256, 65, 12288},
+                               Case{17408, 768, 129, 17408}, Case{36864, 128, 7, 36864},
+                               Case{256, 128, 4097, 256}};
 
 TEST_F(Fp4GemmTest, PlainResidualAndPreparedAreTheGgmlGemm) {
   if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
@@ -686,18 +689,20 @@ TEST_F(Fp4GemmTest, Bf16OutputAndBf16GluMatchF32Reference) {
   constexpr std::uint64_t n = 256;
   constexpr std::uint64_t rows = 65;
   const DeviceWeight w = Weight(k, n, 1, rng);
-  // 1. Plain FP4 GEMM BF16 output matches F32 output rounded to BF16 RNE.
-  {
-    const float* x = Upload(Values(k * rows, rng));
-    const std::uint64_t need_f32 = decode::Fp4GemmScratch(k, n, rows, false, false, false);
-    const std::uint64_t need_bf16 = decode::Fp4GemmScratch(k, n, rows, false, false, true);
+  // 1. Plain FP4 GEMM BF16 output matches F32 output rounded to BF16 RNE
+  // across both narrow-M (1..4, Nvfp4BlockScaledVectorKernel) and wide-M (65).
+  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{4}, rows}) {
+    SCOPED_TRACE(std::format("bf16 out rows {}", r));
+    const float* x = Upload(Values(k * r, rng));
+    const std::uint64_t need_f32 = decode::Fp4GemmScratch(k, n, r, false, false, false);
+    const std::uint64_t need_bf16 = decode::Fp4GemmScratch(k, n, r, false, false, true);
     void* scratch = reinterpret_cast<void*>(Allocate(std::max(need_f32, need_bf16)));
-    float* y_f32 = reinterpret_cast<float*>(Allocate(n * rows * 4));
-    void* y_bf16 = reinterpret_cast<void*>(Allocate(n * rows * 2));
+    float* y_f32 = reinterpret_cast<float*>(Allocate(n * r * 4));
+    void* y_bf16 = reinterpret_cast<void*>(Allocate(n * r * 2));
     decode::Product pf{.weight = {.format = w.format, .parts = w.parts},
                        .outputs = n,
                        .x = x,
-                       .rows = rows,
+                       .rows = r,
                        .x_stride = k,
                        .y = y_f32,
                        .y_stride = n,
@@ -709,9 +714,8 @@ TEST_F(Fp4GemmTest, Bf16OutputAndBf16GluMatchF32Reference) {
     pb.y_bf16 = y_bf16;
     pb.scratch_bytes = need_bf16;
     ASSERT_TRUE(decode::RunFp4Gemm(pb, nullptr).has_value());
-    const auto got_f32 = Get<float>(y_f32, n * rows);
-    const auto got_bf16 =
-        Get<std::uint16_t>(reinterpret_cast<const std::uint16_t*>(y_bf16), n * rows);
+    const auto got_f32 = Get<float>(y_f32, n * r);
+    const auto got_bf16 = Get<std::uint16_t>(reinterpret_cast<const std::uint16_t*>(y_bf16), n * r);
     for (std::size_t i = 0; i < got_f32.size(); ++i) {
       EXPECT_EQ(got_bf16[i], FloatToBf16Rne(got_f32[i])) << "index " << i;
     }
@@ -767,7 +771,8 @@ TEST_F(Fp4GemmTest, Bf16OutputAndBf16GluMatchF32Reference) {
 TEST_F(Fp4GemmTest, RmsNormPrepareFp4MatchesSeparateNormAndPrepare) {
   if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
   std::mt19937 rng(91);
-  for (const std::uint64_t k : {std::uint64_t{256}, std::uint64_t{5120}}) {
+  for (const std::uint64_t k :
+       {std::uint64_t{256}, std::uint64_t{5120}, std::uint64_t{12288}}) {
     constexpr std::uint64_t rows = 33;
     constexpr float eps = 1e-6F;
     const auto x_host = Values(k * rows, rng);

@@ -54,6 +54,72 @@ using precision::Ue4m3;
 
 __device__ __forceinline__ std::uint32_t Byte(const std::uint8_t* p) { return __ldg(p); }
 
+// Blackwell (sm_120+) cold-weight streaming loads (L1::no_allocate.L2::evict_first.L2::256B)
+// to prevent large (> 4 MiB) weight matrices from evicting hot activations / KV / GDN
+// state from GB10's 24 MiB L2. Falls back to __ldg on older architectures.
+struct alignas(32) StreamVec256 {
+  std::uint32_t v0, v1, v2, v3, v4, v5, v6, v7;
+};
+
+__device__ __forceinline__ StreamVec256 LoadStream256(const void* ptr) {
+  StreamVec256 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  asm volatile(
+      "ld.global.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(out.v0), "=r"(out.v1), "=r"(out.v2), "=r"(out.v3), "=r"(out.v4), "=r"(out.v5),
+        "=r"(out.v6), "=r"(out.v7)
+      : "l"(ptr));
+#else
+  const auto* p = reinterpret_cast<const uint4*>(ptr);
+  const uint4 a = __ldg(p);
+  const uint4 b = __ldg(p + 1);
+  out.v0 = a.x;
+  out.v1 = a.y;
+  out.v2 = a.z;
+  out.v3 = a.w;
+  out.v4 = b.x;
+  out.v5 = b.y;
+  out.v6 = b.z;
+  out.v7 = b.w;
+#endif
+  return out;
+}
+
+__device__ __forceinline__ uint4 LoadStream128(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  uint4 out;
+  asm volatile("ld.global.cs.L2::256B.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+               : "l"(ptr));
+  return out;
+#else
+  return __ldg(reinterpret_cast<const uint4*>(ptr));
+#endif
+}
+
+__device__ __forceinline__ uint2 LoadStream64(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  uint2 out;
+  asm volatile("ld.global.cs.L2::256B.v2.b32 {%0, %1}, [%2];"
+               : "=r"(out.x), "=r"(out.y)
+               : "l"(ptr));
+  return out;
+#else
+  return __ldg(reinterpret_cast<const uint2*>(ptr));
+#endif
+}
+
+__device__ __forceinline__ std::uint32_t LoadStream8(const std::uint8_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  std::uint32_t out;
+  asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(out) : "l"(ptr));
+  return out;
+#else
+  return __ldg(ptr);
+#endif
+}
+
 // Eight E2M1 codes, two a byte (value 2i in byte i's low nibble), times s.
 __device__ __forceinline__ void Fp4Pairs(std::uint32_t lo, std::uint32_t hi, float s, Values& v) {
 #if defined(LLMP_PRECISION_E2M1_CVT)
@@ -91,10 +157,32 @@ struct Bf16Dense {
   static constexpr DecoderId kId = DecoderId::kBf16Dense;
   using Mma = __nv_bfloat16;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
-    const auto* src = reinterpret_cast<const uint4*>(p.data + (row * p.row_bytes) + (seg * 32U));
-    const uint4 a = __ldg(src);
-    const uint4 b = __ldg(src + 1);
-    const std::uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    const std::uint8_t* ptr = p.data + (row * p.row_bytes) + (seg * 32U);
+    std::uint32_t w[8];
+    if (((reinterpret_cast<std::uintptr_t>(p.data) | p.row_bytes) & 31U) == 0U &&
+        (static_cast<std::uint64_t>(p.rows) * p.row_bytes) > (4ULL << 20)) {
+      const StreamVec256 u = LoadStream256(ptr);
+      w[0] = u.v0;
+      w[1] = u.v1;
+      w[2] = u.v2;
+      w[3] = u.v3;
+      w[4] = u.v4;
+      w[5] = u.v5;
+      w[6] = u.v6;
+      w[7] = u.v7;
+    } else {
+      const auto* src = reinterpret_cast<const uint4*>(ptr);
+      const uint4 a = __ldg(src);
+      const uint4 b = __ldg(src + 1);
+      w[0] = a.x;
+      w[1] = a.y;
+      w[2] = a.z;
+      w[3] = a.w;
+      w[4] = b.x;
+      w[5] = b.y;
+      w[6] = b.z;
+      w[7] = b.w;
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       v[2 * i] = __uint_as_float(w[i] << 16U);
@@ -107,10 +195,32 @@ struct F16Dense {
   static constexpr DecoderId kId = DecoderId::kF16Dense;
   using Mma = __half;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
-    const auto* src = reinterpret_cast<const uint4*>(p.data + (row * p.row_bytes) + (seg * 32U));
-    const uint4 a = __ldg(src);
-    const uint4 b = __ldg(src + 1);
-    const std::uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    const std::uint8_t* ptr = p.data + (row * p.row_bytes) + (seg * 32U);
+    std::uint32_t w[8];
+    if (((reinterpret_cast<std::uintptr_t>(p.data) | p.row_bytes) & 31U) == 0U &&
+        (static_cast<std::uint64_t>(p.rows) * p.row_bytes) > (4ULL << 20)) {
+      const StreamVec256 u = LoadStream256(ptr);
+      w[0] = u.v0;
+      w[1] = u.v1;
+      w[2] = u.v2;
+      w[3] = u.v3;
+      w[4] = u.v4;
+      w[5] = u.v5;
+      w[6] = u.v6;
+      w[7] = u.v7;
+    } else {
+      const auto* src = reinterpret_cast<const uint4*>(ptr);
+      const uint4 a = __ldg(src);
+      const uint4 b = __ldg(src + 1);
+      w[0] = a.x;
+      w[1] = a.y;
+      w[2] = a.z;
+      w[3] = a.w;
+      w[4] = b.x;
+      w[5] = b.y;
+      w[6] = b.z;
+      w[7] = b.w;
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       v[2 * i] = __half2float(__ushort_as_half(static_cast<unsigned short>(w[i] & 0xFFFFU)));

@@ -831,6 +831,28 @@ bool MoeGemvExpertMajor(std::int64_t experts, std::int64_t used, std::int64_t to
          MoeGemvSharedReads(experts, used, tokens) >= kMoeGemvSharedReads;
 }
 
+__device__ __forceinline__ uint2 LoadExpertCodesEvictFirst(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  uint2 out;
+  asm volatile("ld.global.cs.L2::256B.v2.b32 {%0, %1}, [%2];"
+               : "=r"(out.x), "=r"(out.y)
+               : "l"(ptr));
+  return out;
+#else
+  return __ldcs(reinterpret_cast<const uint2*>(ptr));
+#endif
+}
+
+__device__ __forceinline__ std::uint8_t LoadExpertScaleEvictFirst(const std::uint8_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  std::uint32_t out;
+  asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(out) : "l"(ptr));
+  return static_cast<std::uint8_t>(out);
+#else
+  return __ldcs(ptr);
+#endif
+}
+
 template <bool kGlu, int kTiles, int kMaxMatched, bool kSmemX>
 __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
   constexpr int kOutputs = kGemvOutputs<kGlu>;
@@ -922,14 +944,15 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
 #pragma unroll
         for (int r = 0; r < kGemvRows; ++r) {
           const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-          qs[r] = *reinterpret_cast<const uint2*>(
+          qs[r] = LoadExpertCodesEvictFirst(
               codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
           const auto srow = row0 + static_cast<std::uint64_t>(rr);
-          ss[r] = a.split_scales
-                      ? scales_base[(srow * static_cast<std::uint64_t>(blocks)) +
-                                    static_cast<std::uint64_t>(b)]
-                      : scales_base[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
-                                                  static_cast<std::uint64_t>(blocks))];
+          ss[r] = LoadExpertScaleEvictFirst(
+              a.split_scales
+                  ? scales_base + (srow * static_cast<std::uint64_t>(blocks)) +
+                        static_cast<std::uint64_t>(b)
+                  : scales_base + moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                                static_cast<std::uint64_t>(blocks)));
         }
         int4 xq;
         float d;
@@ -1026,14 +1049,15 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
 #pragma unroll
         for (int r = 0; r < kGemvRows; ++r) {
           const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-          qs[r] = *reinterpret_cast<const uint2*>(
+          qs[r] = LoadExpertCodesEvictFirst(
               codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
           const auto srow = row0 + static_cast<std::uint64_t>(rr);
-          ss[r] = a.split_scales
-                      ? scales[(srow * static_cast<std::uint64_t>(blocks)) +
-                               static_cast<std::uint64_t>(b)]
-                      : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
-                                             static_cast<std::uint64_t>(blocks))];
+          ss[r] = LoadExpertScaleEvictFirst(
+              a.split_scales
+                  ? scales + (srow * static_cast<std::uint64_t>(blocks)) +
+                        static_cast<std::uint64_t>(b)
+                  : scales + moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                           static_cast<std::uint64_t>(blocks)));
         }
 #pragma unroll
         for (int r = 0; r < kGemvRows; ++r) {
@@ -1061,14 +1085,15 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
 #pragma unroll
         for (int r = 0; r < kGemvRows; ++r) {
           const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-          qs[r] = *reinterpret_cast<const uint2*>(
+          qs[r] = LoadExpertCodesEvictFirst(
               codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
           const auto srow = row0 + static_cast<std::uint64_t>(rr);
-          ss[r] = a.split_scales
-                      ? scales[(srow * static_cast<std::uint64_t>(blocks)) +
-                               static_cast<std::uint64_t>(b)]
-                      : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
-                                             static_cast<std::uint64_t>(blocks))];
+          ss[r] = LoadExpertScaleEvictFirst(
+              a.split_scales
+                  ? scales + (srow * static_cast<std::uint64_t>(blocks)) +
+                        static_cast<std::uint64_t>(b)
+                  : scales + moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                           static_cast<std::uint64_t>(blocks)));
         }
         int2 lo[kGemvRows];
         int2 hi[kGemvRows];
@@ -1187,11 +1212,12 @@ std::expected<void, KernelFailure> RunMoeQuantize(LaunchContext& launch, ggml_te
 }
 
 __global__ void __launch_bounds__(128)
-    QuantizeRowsNorm(const float* __restrict__ x, const float* __restrict__ weight,
-                     std::int64_t x_row, float eps, Route r, Quantized out) {
+    QuantizeRowsNorm(const float* x, const float* __restrict__ weight, std::int64_t x_row,
+                     float eps, Route r, Quantized out) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
   extern __shared__ float s_row[];
   __shared__ float warp_tmp[4];
+  ggml_cuda_pdl_sync();
   const int t = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -1201,9 +1227,19 @@ __global__ void __launch_bounds__(128)
   const auto* w4 = reinterpret_cast<const float4*>(weight);
   auto* s4 = reinterpret_cast<float4*>(s_row);
 
+  // Single-pass register + SMEM cache for x: first 4 float4s per thread stay
+  // in registers (covers k <= 2048 with zero SMEM traffic for x); wider rows
+  // spill remaining chunks into s_row (already allocated for out.k floats),
+  // eliminating the second global read of x for all k. Bit-identical.
+  float4 cached[4];
   float sum = 0.0f;
-  for (int i = tid; i < n4; i += 128) {
+  for (int i = tid, iter = 0; i < n4; i += 128, ++iter) {
     const float4 v = x4[i];
+    if (iter < 4) {
+      cached[iter] = v;
+    } else {
+      s4[i] = v;
+    }
     sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
   }
 #pragma unroll
@@ -1215,8 +1251,8 @@ __global__ void __launch_bounds__(128)
   const float norm_scale = rsqrtf((total / static_cast<float>(out.k)) + eps);
 
   float amax = 0.0f;
-  for (int i = tid; i < n4; i += 128) {
-    const float4 xv = x4[i];
+  for (int i = tid, iter = 0; i < n4; i += 128, ++iter) {
+    const float4 xv = (iter < 4) ? cached[iter] : s4[i];
     const float4 wv = w4[i];
     const float4 y = make_float4(norm_scale * xv.x * wv.x, norm_scale * xv.y * wv.y,
                                  norm_scale * xv.z * wv.z, norm_scale * xv.w * wv.w);
@@ -1230,6 +1266,7 @@ __global__ void __launch_bounds__(128)
   const float bmax = fmaxf(fmaxf(warp_tmp[0], warp_tmp[1]), fmaxf(warp_tmp[2], warp_tmp[3]));
   const float row_scale = bmax / (6.0f * 448.0f);
   const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  ggml_cuda_pdl_lc();
   for (int j = tid; j < r.used; j += 128) {
     const int p = r.position[(t * r.used) + j];
     if (p >= 0) out.row_scales[p] = row_scale;
@@ -1270,10 +1307,11 @@ std::expected<void, KernelFailure> RunRmsNormMulMoeQuantize(LaunchContext& launc
         .experts = static_cast<std::uint64_t>(r.experts)};
     const Quantized out = QuantizedOf(quantize->data, q);
     (void)cudaMemsetAsync(out.scales, 0, q.row_scales() - q.scales(), context.stream());
-    QuantizeRowsNorm<<<static_cast<unsigned>(r.tokens), 128, q.k * sizeof(float),
-                       context.stream()>>>(
-        static_cast<const float*>(x->data), static_cast<const float*>(w->data),
-        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), eps, r, out);
+    const ggml_cuda_kernel_launch_params p(dim3(static_cast<unsigned>(r.tokens)), dim3(128),
+                                           q.k * sizeof(float), context.stream());
+    ggml_cuda_kernel_launch(QuantizeRowsNorm, p, static_cast<const float*>(x->data),
+                            static_cast<const float*>(w->data),
+                            static_cast<std::int64_t>(x->nb[1] / sizeof(float)), eps, r, out);
   });
 }
 
