@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -1394,10 +1395,266 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+struct alignas(32) Float16Vec256 {
+  std::uint32_t v0, v1, v2, v3, v4, v5, v6, v7;
+};
+
+__device__ __forceinline__ Float16Vec256 LoadFloat16Vec256(const Float16Vec256* ptr) {
+  Float16Vec256 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  asm volatile(
+      "ld.global.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(out.v0), "=r"(out.v1), "=r"(out.v2), "=r"(out.v3), "=r"(out.v4), "=r"(out.v5),
+        "=r"(out.v6), "=r"(out.v7)
+      : "l"(ptr));
+#else
+  const auto* p = reinterpret_cast<const uint4*>(ptr);
+  const uint4 a = __ldcs(p);
+  const uint4 b = __ldcs(p + 1);
+  out.v0 = a.x;
+  out.v1 = a.y;
+  out.v2 = a.z;
+  out.v3 = a.w;
+  out.v4 = b.x;
+  out.v5 = b.y;
+  out.v6 = b.z;
+  out.v7 = b.w;
+#endif
+  return out;
+}
+
+template <typename WeightT, int kRows, int kOutRows>
+__device__ __forceinline__ void AccumulateVec256Chunk(const Float16Vec256 (&u)[kOutRows],
+                                                      const float4* y4, int col16, int stride_y4,
+                                                      float (&sum)[kOutRows][kRows]) {
+  if constexpr (kRows <= 4) {
+    {
+      float4 ya[kRows];
+      float4 yb[kRows];
+#pragma unroll
+      for (int j = 0; j < kRows; ++j) {
+        ya[j] = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4];
+        yb[j] = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4 + 1];
+      }
+#pragma unroll
+      for (int r = 0; r < kOutRows; ++r) {
+        const float2 f0 = UnpackFloat16Pair<WeightT>(u[r].v0);
+        const float2 f1 = UnpackFloat16Pair<WeightT>(u[r].v1);
+        const float2 f2 = UnpackFloat16Pair<WeightT>(u[r].v2);
+        const float2 f3 = UnpackFloat16Pair<WeightT>(u[r].v3);
+#pragma unroll
+        for (int j = 0; j < kRows; ++j) {
+          sum[r][j] = fmaf(f0.x, ya[j].x, sum[r][j]);
+          sum[r][j] = fmaf(f0.y, ya[j].y, sum[r][j]);
+          sum[r][j] = fmaf(f1.x, ya[j].z, sum[r][j]);
+          sum[r][j] = fmaf(f1.y, ya[j].w, sum[r][j]);
+          sum[r][j] = fmaf(f2.x, yb[j].x, sum[r][j]);
+          sum[r][j] = fmaf(f2.y, yb[j].y, sum[r][j]);
+          sum[r][j] = fmaf(f3.x, yb[j].z, sum[r][j]);
+          sum[r][j] = fmaf(f3.y, yb[j].w, sum[r][j]);
+        }
+      }
+    }
+    {
+      float4 ya[kRows];
+      float4 yb[kRows];
+#pragma unroll
+      for (int j = 0; j < kRows; ++j) {
+        ya[j] = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4 + 2];
+        yb[j] = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4 + 3];
+      }
+#pragma unroll
+      for (int r = 0; r < kOutRows; ++r) {
+        const float2 f0 = UnpackFloat16Pair<WeightT>(u[r].v4);
+        const float2 f1 = UnpackFloat16Pair<WeightT>(u[r].v5);
+        const float2 f2 = UnpackFloat16Pair<WeightT>(u[r].v6);
+        const float2 f3 = UnpackFloat16Pair<WeightT>(u[r].v7);
+#pragma unroll
+        for (int j = 0; j < kRows; ++j) {
+          sum[r][j] = fmaf(f0.x, ya[j].x, sum[r][j]);
+          sum[r][j] = fmaf(f0.y, ya[j].y, sum[r][j]);
+          sum[r][j] = fmaf(f1.x, ya[j].z, sum[r][j]);
+          sum[r][j] = fmaf(f1.y, ya[j].w, sum[r][j]);
+          sum[r][j] = fmaf(f2.x, yb[j].x, sum[r][j]);
+          sum[r][j] = fmaf(f2.y, yb[j].y, sum[r][j]);
+          sum[r][j] = fmaf(f3.x, yb[j].z, sum[r][j]);
+          sum[r][j] = fmaf(f3.y, yb[j].w, sum[r][j]);
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const float4 ya0 = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4];
+      const float4 yb0 = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4 + 1];
+      const float4 ya1 = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4 + 2];
+      const float4 yb1 = y4[static_cast<std::int64_t>(j) * stride_y4 + col16 * 4 + 3];
+#pragma unroll
+      for (int r = 0; r < kOutRows; ++r) {
+        const float2 f0 = UnpackFloat16Pair<WeightT>(u[r].v0);
+        const float2 f1 = UnpackFloat16Pair<WeightT>(u[r].v1);
+        const float2 f2 = UnpackFloat16Pair<WeightT>(u[r].v2);
+        const float2 f3 = UnpackFloat16Pair<WeightT>(u[r].v3);
+        sum[r][j] = fmaf(f0.x, ya0.x, sum[r][j]);
+        sum[r][j] = fmaf(f0.y, ya0.y, sum[r][j]);
+        sum[r][j] = fmaf(f1.x, ya0.z, sum[r][j]);
+        sum[r][j] = fmaf(f1.y, ya0.w, sum[r][j]);
+        sum[r][j] = fmaf(f2.x, yb0.x, sum[r][j]);
+        sum[r][j] = fmaf(f2.y, yb0.y, sum[r][j]);
+        sum[r][j] = fmaf(f3.x, yb0.z, sum[r][j]);
+        sum[r][j] = fmaf(f3.y, yb0.w, sum[r][j]);
+        const float2 g0 = UnpackFloat16Pair<WeightT>(u[r].v4);
+        const float2 g1 = UnpackFloat16Pair<WeightT>(u[r].v5);
+        const float2 g2 = UnpackFloat16Pair<WeightT>(u[r].v6);
+        const float2 g3 = UnpackFloat16Pair<WeightT>(u[r].v7);
+        sum[r][j] = fmaf(g0.x, ya1.x, sum[r][j]);
+        sum[r][j] = fmaf(g0.y, ya1.y, sum[r][j]);
+        sum[r][j] = fmaf(g1.x, ya1.z, sum[r][j]);
+        sum[r][j] = fmaf(g1.y, ya1.w, sum[r][j]);
+        sum[r][j] = fmaf(g2.x, yb1.x, sum[r][j]);
+        sum[r][j] = fmaf(g2.y, yb1.y, sum[r][j]);
+        sum[r][j] = fmaf(g3.x, yb1.z, sum[r][j]);
+        sum[r][j] = fmaf(g3.y, yb1.w, sum[r][j]);
+      }
+    }
+  }
+}
+
+// 256-bit Blackwell streaming (L1::no_allocate.L2::evict_first.L2::256B.v8.b32)
+// BF16/F16 GEMV with PDL (prefetch.global.L2 before cudaGridDependencySynchronize,
+// coherent non-__restrict__ input loads after RE-069 memory barrier).
+// Every kOutRows (2 or 4) and kRows (1..8) uses the identical K-partition
+// (col16 = tid + m * kBlockSize) and reduction tree, keeping C1..C4 bit-exact.
+template <typename WeightT, int kRows, int kOutRows, int kBlockSize>
+__global__ void __launch_bounds__(kBlockSize)
+    Float16Vec256PdlKernel(const WeightT* weights, const float* input, float* __restrict__ dst,
+                           int k, int n) {
+  const int row0 = static_cast<int>(blockIdx.x) * kOutRows;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ncols16 = k >> 4;
+  const int stride_y4 = k >> 2;
+  const Float16Vec256* x16[kOutRows];
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+    const int rr = (row0 + r < n) ? (row0 + r) : (n - 1);
+    x16[r] = reinterpret_cast<const Float16Vec256*>(weights + static_cast<std::int64_t>(rr) * k);
+  }
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum[kOutRows][kRows];
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if (tid < ncols16) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(x16[r] + tid));
+    }
+  }
+  cudaGridDependencySynchronize();
+  asm volatile("" : : : "memory");
+#endif
+
+  for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
+    Float16Vec256 u[kOutRows];
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + col16);
+    AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+  }
+
+  __shared__ float smem[kOutRows][kRows][kBlockSize / 32];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      float v = sum[r][j];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffU, v, off);
+      if (lane == 0) smem[r][j][warp] = v;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) {
+      if (row0 + r < n) {
+#pragma unroll
+        for (int j = 0; j < kRows; ++j) {
+          float v = (lane < kBlockSize / 32) ? smem[r][j][lane] : 0.0F;
+#pragma unroll
+          for (int off = kBlockSize / 64; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffU, v, off);
+          }
+          if (lane == 0) dst[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+        }
+      }
+    }
+  }
+}
+
+template <typename KernelFn>
+void LaunchFloat16Vec256Pdl(KernelFn fn, unsigned int blocks, unsigned int threads, int device,
+                            cudaStream_t stream, const auto* weights, const float* input,
+                            float* dst, int k, int n) {
+  bool pdl = false;
+  if (device >= 0) {
+    static std::array<std::atomic<int>, 16> cache{};
+    const auto dev_idx = static_cast<std::size_t>(device);
+    const int cached = device < 16 ? cache[dev_idx].load(std::memory_order_relaxed) : 0;
+    if (cached != 0) {
+      pdl = cached == 2;
+    } else {
+      cudaFuncAttributes attr{};
+      int major = 0;
+      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                cudaSuccess &&
+            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      if (device < 16) cache[dev_idx].store(pdl ? 2 : 1, std::memory_order_relaxed);
+    }
+  }
+  if (pdl) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(blocks);
+    cfg.blockDim = dim3(threads);
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    if (cudaLaunchKernelEx(&cfg, fn, weights, input, dst, k, n) == cudaSuccess) {
+      return;
+    }
+    (void)cudaGetLastError();
+  }
+  fn<<<blocks, threads, 0, stream>>>(weights, input, dst, k, n);
+}
+
 template <typename WeightT, int kRows>
 void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
-                         cudaStream_t stream) {
+                         int device, cudaStream_t stream) {
   constexpr int kBlockSize = 256;
+  if (k >= 256 && (k & 15) == 0 && (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U) {
+    if constexpr (kRows >= 3 && kRows <= 4) {
+      if (n >= 2048 && n < 32768) {
+        LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize>,
+                               static_cast<unsigned int>((n + 3) / 4), kBlockSize, device, stream,
+                               weights, input, dst, k, n);
+        return;
+      }
+    }
+    LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 2, kBlockSize>,
+                           static_cast<unsigned int>((n + 1) / 2), kBlockSize, device, stream,
+                           weights, input, dst, k, n);
+    return;
+  }
   if ((n & 7) == 0 && n >= 32768 && k >= 4096) {
     Float16Vec128WarpTwoRowKernel<WeightT, kRows>
         <<<static_cast<unsigned int>(n / 8), 128, 0, stream>>>(weights, input, dst, k, n);
@@ -1412,31 +1669,31 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
 
 template <typename WeightT>
 void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
-                           int rows, cudaStream_t stream) {
+                           int rows, int device, cudaStream_t stream) {
   switch (rows) {
     case 1:
-      LaunchFloat16Vec128<WeightT, 1>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 1>(weights, input, dst, k, n, device, stream);
       break;
     case 2:
-      LaunchFloat16Vec128<WeightT, 2>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 2>(weights, input, dst, k, n, device, stream);
       break;
     case 3:
-      LaunchFloat16Vec128<WeightT, 3>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 3>(weights, input, dst, k, n, device, stream);
       break;
     case 4:
-      LaunchFloat16Vec128<WeightT, 4>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 4>(weights, input, dst, k, n, device, stream);
       break;
     case 5:
-      LaunchFloat16Vec128<WeightT, 5>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 5>(weights, input, dst, k, n, device, stream);
       break;
     case 6:
-      LaunchFloat16Vec128<WeightT, 6>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 6>(weights, input, dst, k, n, device, stream);
       break;
     case 7:
-      LaunchFloat16Vec128<WeightT, 7>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 7>(weights, input, dst, k, n, device, stream);
       break;
     case 8:
-      LaunchFloat16Vec128<WeightT, 8>(weights, input, dst, k, n, stream);
+      LaunchFloat16Vec128<WeightT, 8>(weights, input, dst, k, n, device, stream);
       break;
     default:
       break;
@@ -1456,10 +1713,10 @@ std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_ten
     cudaStream_t stream = context.stream();
     if (node->src[0]->type == GGML_TYPE_F16) {
       DispatchFloat16Vec128(static_cast<const half*>(node->src[0]->data), input, dst, k, n, rows,
-                            stream);
+                            context.device, stream);
     } else {
       DispatchFloat16Vec128(static_cast<const nv_bfloat16*>(node->src[0]->data), input, dst, k, n,
-                            rows, stream);
+                            rows, context.device, stream);
     }
   });
 }

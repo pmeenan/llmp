@@ -13149,8 +13149,8 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecF16MatchesReference) {
     std::int64_t n;
     std::int64_t rows;
   };
-  for (const Case tc :
-       {Case{512, 256, 1}, Case{512, 256, 2}, Case{512, 256, 4}, Case{4608, 64, 4}}) {
+  for (const Case tc : {Case{512, 256, 1}, Case{512, 256, 2}, Case{512, 256, 4}, Case{4608, 64, 4},
+                        Case{512, 2049, 4}}) {
     SCOPED_TRACE(std::format("F16 K{} N{} M{}", tc.k, tc.n, tc.rows));
     const auto w_f32 =
         Normal(static_cast<std::uint64_t>(1600 + tc.rows), static_cast<std::size_t>(tc.k * tc.n));
@@ -13175,6 +13175,63 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecF16MatchesReference) {
       }
     }
     ExpectNmse(Download(dst), want, 1e-10, "f16 vec128 vs fp64");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, MulMatBf16VecBf16MatchesReferenceAndIsRowInvariant) {
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t rows;
+  };
+  // Covers kOutRows=2 (M=1,2,8; N<2048; N=1 and odd N tail), kOutRows=4 (M=3,4; N>=2048;
+  // non-mult-4 N), and 128-bit fallback (K%16==8).
+  for (const Case tc : {Case{256, 1, 4}, Case{264, 129, 4}, Case{512, 257, 1}, Case{512, 257, 4},
+                        Case{5376, 2049, 3}, Case{5376, 2049, 4}, Case{512, 256, 8}}) {
+    SCOPED_TRACE(std::format("BF16 K{} N{} M{}", tc.k, tc.n, tc.rows));
+    const auto w_f32 = Normal(static_cast<std::uint64_t>(1700 + tc.rows + tc.n),
+                              static_cast<std::size_t>(tc.k * tc.n));
+    std::vector<ggml_bf16_t> w_bf16(w_f32.size());
+    for (std::size_t i = 0; i < w_f32.size(); ++i) w_bf16[i] = ggml_fp32_to_bf16(w_f32[i]);
+    const auto x_f32 = Normal(static_cast<std::uint64_t>(1710 + tc.rows),
+                              static_cast<std::size_t>(tc.k * tc.rows));
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, tc.k, tc.n), w_bf16);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.rows), x_f32);
+    ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
+    ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst).has_value());
+    Launched(kg::MulMatBf16Vec(launch(), dst), "bf16 vec256");
+    const auto got = Download(dst);
+    std::vector<double> want(static_cast<std::size_t>(tc.n * tc.rows), 0.0);
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      for (std::int64_t col = 0; col < tc.n; ++col) {
+        double acc = 0.0;
+        for (std::int64_t i = 0; i < tc.k; ++i) {
+          acc += static_cast<double>(
+                     ggml_bf16_to_fp32(w_bf16[static_cast<std::size_t>(col * tc.k + i)])) *
+                 static_cast<double>(x_f32[static_cast<std::size_t>(r * tc.k + i)]);
+        }
+        want[static_cast<std::size_t>(r * tc.n + col)] = acc;
+      }
+    }
+    ExpectNmse(got, want, 1e-10, "bf16 vec256 vs fp64");
+
+    // Verify bit-exact row invariance between M=1 (kOutRows=2) and M=rows (kOutRows=2 or 4).
+    if (tc.rows > 1 && tc.rows <= 4) {
+      for (std::int64_t r = 0; r < tc.rows; ++r) {
+        std::vector<float> x_single(x_f32.begin() + r * tc.k, x_f32.begin() + (r + 1) * tc.k);
+        ggml_tensor* tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, 1), x_single);
+        ggml_tensor* dst1 = Place(ggml_mul_mat(c(), tw, tx1));
+        ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst1).has_value());
+        Launched(kg::MulMatBf16Vec(launch(), dst1), "bf16 vec256 single");
+        const auto got1 = Download(dst1);
+        ASSERT_EQ(got1.size(), static_cast<std::size_t>(tc.n));
+        for (std::int64_t col = 0; col < tc.n; ++col) {
+          EXPECT_EQ(got[static_cast<std::size_t>(r * tc.n + col)],
+                    got1[static_cast<std::size_t>(col)])
+              << "bit mismatch at row=" << r << " col=" << col;
+        }
+      }
+    }
   }
 }
 
