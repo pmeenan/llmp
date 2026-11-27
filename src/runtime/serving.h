@@ -1420,6 +1420,13 @@ class Llm : public Served {
     Status unit_result_;
     std::optional<std::uint32_t> continuation_rows_;
     std::optional<bool> continuation_sampling_;
+    struct ContinuationOutput {
+      bool decode_greedy = false;
+      bool decode_sampled = false;
+      bool verify_greedy = false;
+      bool verify_sampled = false;
+    };
+    std::optional<ContinuationOutput> continuation_output_;
     bool checkpoint_pending_ = false;
     bool prefix_checkpoint_pending_ = false;
     bool complete_ = false;
@@ -1701,6 +1708,7 @@ class Llm : public Served {
   // next row: no forced span pending and the mask the identity
   // (chat::ToolSampling::Identity), so a device's own greedy choice or
   // verdict there is exact.
+  static bool ToolsUnrestricted(const chat::ToolSampling* mask);
   static bool ToolsUnrestricted(const Branch& branch);
   // Whether a greedy plain step or verify of the branch keeps the device's
   // choices: its constraint restricts nothing, or (no forced span pending)
@@ -1708,7 +1716,15 @@ class Llm : public Served {
   // which the host then makes from that row (HeadRows). Never without
   // retained head rows where the head is still wider than the tokenizer
   // (RE-050: a build that did not bound it at the tokenizer's vocabulary).
+  bool DeviceChooses(const chat::ToolSampling* mask) const;
   bool DeviceChooses(const Branch& branch) const;
+  // Resolved per-owner device output contract for plain decode and verify,
+  // shared between execution (RunPlain / RunSpeculative) and continuation
+  // prediction (PromptSession::SetGenerationOutput / StepPrompts).
+  using DecodeOutputMode = PromptSession::ContinuationOutput;
+  DecodeOutputMode ResolveDecodeOutput(bool sampling, bool need_logits, std::uint32_t device_top,
+                                       bool forced, const chat::ToolSampling* mask) const;
+  DecodeOutputMode DecodeOutputFor(const GenerateOptions& options) const;
   // The head has rows past the tokenizer's vocabulary (RE-050) that a
   // device's argmax over the whole head may pick, which the host never
   // does. False for a served model, whose build bounds its device's

@@ -138,14 +138,15 @@ struct PrefillUnit {
   // Actual future target input rows remaining in this generation session.
   // Absence never supplies an invented peer lifetime.
   std::optional<std::uint32_t> remaining{};
-  bool prompt_greedy = false, decode_greedy = false, verify_greedy = false, all_outputs = false;
+  bool prompt_greedy = false, decode_greedy = false, decode_sampled = false, verify_greedy = false,
+       verify_sampled = false, all_outputs = false;
   bool generation_expected = false, sampling = false;
   bool hidden = false;         // a hidden prompt's (PromptWork::hidden): predicted heads are hidden
   bool hidden_logits = false;  // and with the head's logits (a side step's, P6a-2f)
 };
 struct PrefillPeer {
   PendingWork next;  // exact next decode coordinate, including its output mode
-  bool ready = false, verify_greedy = false, sampling = false;
+  bool ready = false, verify_greedy = false, verify_sampled = false, sampling = false;
   std::optional<std::uint32_t> remaining{};
 };
 struct PrefillContinuation {

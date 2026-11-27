@@ -1979,7 +1979,8 @@ TEST(ComponentAdmissionDenseCanaryTest,
     auto policy =
         rt::ComponentAdmissionPolicy(model, source, origins, {.context = 4096, .slots = 2});
     ASSERT_TRUE(policy) << (policy ? "" : policy.error());
-    EXPECT_TRUE(policy->prompts_alone);
+    EXPECT_EQ(policy->prompts_alone, arch != "llama");
+    EXPECT_EQ(policy->joined_prompt_rows, arch == "llama" ? 4096U : 0U);
     EXPECT_FALSE(policy->owners_alone);
     EXPECT_TRUE(policy->text.contains("max_decode_rows 16"));
     EXPECT_TRUE(policy->text.contains("vector_rows 16"));

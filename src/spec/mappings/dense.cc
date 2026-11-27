@@ -361,9 +361,16 @@ constexpr std::array<SourceDialect, 3> DenseDialects(std::string_view architectu
                         .null_semantics = kDenseHfNulls,
                         .tensor_presence = kTrellisHeadPresence}};
 }
+// Joined prompt chunks up to 4,096 rows (Track 2T): amortizes dense weight
+// reads across concurrent Llama prefills while preserving per-owner KV state.
+constexpr std::array kLlamaPolicies = {
+    PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 4096},
+};
+
 constexpr Mapping DenseMapping(std::string_view architecture,
                                std::span<const SourceDialect> dialects,
-                               const ServingRecipe* serving = nullptr) {
+                               const ServingRecipe* serving = nullptr,
+                               std::span<const PolicyRule> policies = kDensePolicies) {
   return {.architecture = architecture,
           .version = 1,
           .pipeline = PipelineKind::kLlm,
@@ -372,14 +379,15 @@ constexpr Mapping DenseMapping(std::string_view architecture,
           .slots = kSlots,
           .tensors = kDenseGgufTensors,
           .params = kDenseCanonicalParams,
-          .policies = kDensePolicies,
+          .policies = policies,
           .serving = serving,
           .containers = kContainers,
           .dialects = dialects};
 }
 constexpr auto kLlamaDialects = DenseDialects("llama", kLlamaAuxiliary);
 constexpr auto kMistralDialects = DenseDialects("mistral", kMistralAuxiliary);
-constexpr Mapping kLlamaMapping = DenseMapping("llama", kLlamaDialects, &kDenseServing);
+constexpr Mapping kLlamaMapping =
+    DenseMapping("llama", kLlamaDialects, &kDenseServing, kLlamaPolicies);
 constexpr Mapping kMistralMapping = DenseMapping("mistral", kMistralDialects);
 
 constexpr std::array<std::string_view, 1> kGgufOnlyContainers{"gguf"};

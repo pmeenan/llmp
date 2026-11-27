@@ -1263,10 +1263,18 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
   // or row result.
   // A sampled owner the device samples (DeviceSampled) returns its token as
   // a greedy one does, so greedy and sampled owners share one step (T6a-2).
-  const auto on_device = [this](const PreparedGeneration& unit) {
-    return DeviceGreedy(unit) || DeviceSampled(unit);
-  };
-  const bool device = device_greedy_ && std::ranges::all_of(units, on_device);
+  std::vector<DecodeOutputMode> modes;
+  modes.reserve(units.size());
+  for (const PreparedGeneration& unit : units) {
+    if (unit.branch == nullptr || unit.session == nullptr) {
+      modes.push_back({});
+    } else {
+      modes.push_back(ResolveDecodeOutput(unit.branch->sampling_.has_value(), unit.step.need_logits,
+                                          unit.step.device_top, unit.step.forced,
+                                          unit.branch->tool_sampling_));
+    }
+  }
+  const bool device = std::ranges::all_of(modes, &DecodeOutputMode::decode_greedy);
   // Each device-sampled owner's parameters and key, as Choose keys its
   // draw (the seed, stream 0, the generated token's position).
   std::vector<std::array<std::int32_t, execution::kSampleRowWords>> sample_rows(units.size());
@@ -1277,8 +1285,8 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
     unit.chosen.reset();
     unit.scores.reset();
     read_rows_.at(Slot(*unit.branch)).reset();
-    const bool owner_device = caps_.mixed_greedy ? device_greedy_ && on_device(unit) : device;
-    const bool owner_sampled = owner_device && DeviceSampled(unit);
+    const bool owner_device = caps_.mixed_greedy ? modes[i].decode_greedy : device;
+    const bool owner_sampled = owner_device && modes[i].decode_sampled;
     greedy.push_back(owner_device);
     sampled.push_back(owner_sampled);
     // A greedy owner whose row is scored (T6a-3) draws at temperature 0.
@@ -1449,17 +1457,18 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   // still supplies sampling state, and need_logits supplies output intent.
   // A sampled owner's verify is drawn on the device as well (SampSpec,
   // DeviceSampledVerify), its drafts then point masses.
-  const auto device_for = [this, wave = units.size()](const PreparedGeneration& unit) {
-    if (!device_verify_ || unit.branch == nullptr || &unit.branch->model() != this) return false;
-    const bool scored = unit.step.need_logits && unit.step.device_top != 0;
-    if (unit.step.need_logits && !scored) return false;
-    if (scored && (!device_sampling_ || caps_.mixed_causal || PaddedHead() ||
-                   !ToolsUnrestricted(*unit.branch)))
-      return false;
-    return sampling(*unit.branch) ? DeviceSampledVerify(*unit.branch, /*need_logits=*/false, wave)
-                                  : DeviceChooses(*unit.branch);
-  };
-  const bool device = std::ranges::all_of(units, device_for);
+  std::vector<DecodeOutputMode> modes;
+  modes.reserve(units.size());
+  for (const PreparedGeneration& unit : units) {
+    if (unit.branch == nullptr || &unit.branch->model() != this) {
+      modes.push_back({});
+    } else {
+      modes.push_back(ResolveDecodeOutput(sampling(*unit.branch), unit.step.need_logits,
+                                          unit.step.device_top, /*forced=*/false,
+                                          unit.branch->tool_sampling_));
+    }
+  }
+  const bool device = std::ranges::all_of(modes, &DecodeOutputMode::verify_greedy);
   // Each device-sampled (or device-scored, T6a-3) verify's parameters and seed
   // (its rows' positions are the orchestrator's, DecodeWork::sample).
   std::vector<std::array<std::int32_t, execution::kSampleRowWords>> sample_rows(units.size());
@@ -1467,9 +1476,9 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     PreparedGeneration& unit = units[u];
     const std::uint32_t slot = Slot(*unit.branch);
     read_rows_.at(slot).reset();
-    const bool owner_device = caps_.mixed_greedy ? device_for(unit) : device;
+    const bool owner_device = caps_.mixed_greedy ? modes[u].verify_greedy : device;
     const bool owner_scored = owner_device && unit.step.device_top != 0;
-    const bool owner_sampled = owner_device && (sampling(*unit.branch) || owner_scored);
+    const bool owner_sampled = owner_device && modes[u].verify_sampled;
     verify_tokens_.at(slot) = owner_device;
     verify_sampled_.at(slot) = owner_sampled;
     verify_score_top_.at(slot) = owner_scored ? unit.step.device_top : 0U;
@@ -2092,6 +2101,14 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       if ((scoring || hidden) && !hidden_logits) return unit.want_head ? unit.rows : 0U;
       return unit.want_head ? 1U : 0U;
     }();
+    const DecodeOutputMode continuation_mode = [&]() -> DecodeOutputMode {
+      if (!unit.session) return {};
+      if (unit.session->continuation_output_) return *unit.session->continuation_output_;
+      if (!unit.session->has_continuation()) return {};
+      return ResolveDecodeOutput(unit.session->continuation_sampling().value_or(true),
+                                 /*need_logits=*/false, /*device_top=*/0, /*forced=*/false,
+                                 unit.branch->tool_sampling_);
+    }();
     units.push_back(
         {.current = {.slot = Slot(*unit.branch),
                      .stage = 0,
@@ -2123,12 +2140,10 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
          .prompt_end = unit.session ? std::optional(unit.session->prompt_rows()) : std::nullopt,
          .remaining = unit.session ? unit.session->continuation_rows() : std::nullopt,
          .prompt_greedy = unit.session && unit.session->device_first_,
-         .decode_greedy = device_greedy_ && unit.session &&
-                          !unit.session->continuation_sampling().value_or(true) &&
-                          DeviceChooses(*unit.branch),
-         .verify_greedy = device_verify_ && unit.session &&
-                          !unit.session->continuation_sampling().value_or(true) &&
-                          DeviceChooses(*unit.branch),
+         .decode_greedy = continuation_mode.decode_greedy,
+         .decode_sampled = continuation_mode.decode_sampled,
+         .verify_greedy = continuation_mode.verify_greedy,
+         .verify_sampled = continuation_mode.verify_sampled,
          .all_outputs = scoring || (hidden && !hidden_logits),
          .generation_expected = unit.session && unit.session->has_continuation(),
          .sampling = unit.session && unit.session->continuation_sampling().value_or(false),
@@ -2160,21 +2175,23 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       continue;
     const auto past = CursorFor(*branch);
     if (past == 0 || past >= context_) continue;
-    peers.push_back(
-        {.next = {.slot = Slot(*branch),
-                  .stage = 0,
-                  .phase = pl::Phase::kDecode,
-                  .past = past,
-                  .rows = 1,
-                  .outputs = 1,
-                  .want_head = true,
-                  .greedy = device_greedy_ && !sampling(*branch) && DeviceChooses(*branch),
-                  .row_invariant = false,  // decodes are ordinary (decoding.cc)
-                  .alone = false},
-         .ready = true,
-         .verify_greedy = device_verify_ && !sampling(*branch) && DeviceChooses(*branch),
-         .sampling = sampling(*branch),
-         .remaining = RemainingGenerationRowsFor(*branch)});
+    const DecodeOutputMode peer_mode = DecodeOutputFor(branch->generation_session_->options_);
+    peers.push_back({.next = {.slot = Slot(*branch),
+                              .stage = 0,
+                              .phase = pl::Phase::kDecode,
+                              .past = past,
+                              .rows = 1,
+                              .outputs = 1,
+                              .want_head = true,
+                              .greedy = peer_mode.decode_greedy,
+                              .sampled = peer_mode.decode_sampled,
+                              .row_invariant = false,  // decodes are ordinary (decoding.cc)
+                              .alone = false},
+                     .ready = true,
+                     .verify_greedy = peer_mode.verify_greedy,
+                     .verify_sampled = peer_mode.verify_sampled,
+                     .sampling = sampling(*branch),
+                     .remaining = RemainingGenerationRowsFor(*branch)});
   }
   // The drafter whose prompt rows CatchUpPrompt writes after each chunk.
   std::uint16_t catch_up_stage = 0;

@@ -1482,6 +1482,25 @@ TEST(MappingTest, Mistral4PromptsJoinUnder4096) {
   }
 }
 
+TEST(MappingTest, LlamaPromptsJoinUnder4096) {
+  const std::vector<SourceValue> none;
+  for (const std::string_view container : {"gguf", "safetensors", "exl3"}) {
+    SCOPED_TRACE(container);
+    auto rule = DefaultRule(mappings::LlamaMapping(), none, {.context = 8192, .slots = 4},
+                            {.architecture = "llama", .container = container});
+    ASSERT_TRUE(rule.has_value() && *rule != nullptr);
+    EXPECT_FALSE((*rule)->prompts_alone);
+    EXPECT_EQ((*rule)->joined_prompt_rows, 4096U);
+    EXPECT_FALSE((*rule)->owners_alone);
+    EXPECT_EQ((*rule)->text, "max_decode_rows 16\nvector_rows 16\n");
+  }
+  auto mistral = DefaultRule(mappings::MistralMapping(), none, {.context = 8192, .slots = 4},
+                             {.architecture = "mistral", .container = "gguf"});
+  ASSERT_TRUE(mistral.has_value() && *mistral != nullptr);
+  EXPECT_TRUE((*mistral)->prompts_alone);
+  EXPECT_EQ((*mistral)->joined_prompt_rows, 0U);
+}
+
 TEST(MappingTest, Gemma4MappingRefusesWhatItDoesNotCover) {
   const Mapping& m = mappings::Gemma4Mapping();
   const auto values26 = *fam::Gemma4Values(G4(26));

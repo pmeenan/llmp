@@ -1773,4 +1773,174 @@ TEST_F(LlmPromptSessions, SharedPromptDispatchCarriesEachSessionsFutureBudgetAnd
   }
 }
 
+TEST_F(LlmPromptSessions, PredictedDecodeMatchesUnscoredGreedyKey) {
+  device_sampling_ = true;
+  StartPrompts(64, 8, 2, false);
+  const std::array<std::int32_t, 8> prompt{0, 1, 2, 3, 4, 5, 6, 0};
+  rt::GenerateOptions options;
+  options.max_tokens = 4;
+  options.stop = false;
+  auto opened = BranchAt(0).BeginPrompt(prompt);
+  ASSERT_TRUE(opened);
+  auto& session = **opened;
+  session.SetGenerationOutput(options);
+  session.SetContinuationRows(rt::PromptTargetRows(options.max_tokens, 0, false), false);
+  while (!session.done()) ASSERT_TRUE(session.Advance());
+
+  std::optional<pl::StepShape> predicted;
+  for (const auto& built : source_->built()) {
+    if (built.measuring || built.shape.phase != pl::Phase::kDecode) continue;
+    if (built.shape.segments.size() == 1 && built.shape.segments[0].slot == 0U) {
+      predicted = built.shape;
+      break;
+    }
+  }
+  ASSERT_TRUE(predicted.has_value());
+  EXPECT_TRUE(predicted->segments[0].greedy);
+  EXPECT_FALSE(predicted->segments[0].sampled);
+
+  const std::size_t builds_before_decode = source_->built().size();
+  rt::Generation out;
+  auto begun = session.BeginGeneration(options, out);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  ASSERT_TRUE((*begun)->RunScalarStep());
+  EXPECT_EQ(source_->built().size(), builds_before_decode);
+  (*begun)->Cancel();
+  ASSERT_TRUE((*begun)->Finish());
+}
+
+TEST_F(LlmPromptSessions, PredictedDecodeMatchesTempZeroTop2LogprobsKey) {
+  device_sampling_ = true;
+  StartPrompts(64, 8, 2, false);
+  const std::array<std::int32_t, 8> prompt{0, 1, 2, 3, 4, 5, 6, 0};
+  rt::GenerateOptions options;
+  options.max_tokens = 4;
+  options.stop = false;
+  options.on_logits = [](std::int32_t, std::span<const float>) { return true; };
+  options.on_scores = [](std::int32_t, const llmp::execution::TokenScores&) { return true; };
+  options.score_top = 2;
+  auto opened = BranchAt(0).BeginPrompt(prompt);
+  ASSERT_TRUE(opened);
+  auto& session = **opened;
+  session.SetGenerationOutput(options);
+  session.SetContinuationRows(rt::PromptTargetRows(options.max_tokens, 0, false), false);
+  while (!session.done()) ASSERT_TRUE(session.Advance());
+
+  std::optional<pl::StepShape> predicted;
+  for (const auto& built : source_->built()) {
+    if (built.measuring || built.shape.phase != pl::Phase::kDecode) continue;
+    if (built.shape.segments.size() == 1 && built.shape.segments[0].slot == 0U) {
+      predicted = built.shape;
+      break;
+    }
+  }
+  ASSERT_TRUE(predicted.has_value());
+  EXPECT_TRUE(predicted->segments[0].greedy);
+  EXPECT_TRUE(predicted->segments[0].sampled);
+
+  const std::size_t builds_before_decode = source_->built().size();
+  rt::Generation out;
+  auto begun = session.BeginGeneration(options, out);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  ASSERT_TRUE((*begun)->RunScalarStep());
+  EXPECT_EQ(source_->built().size(), builds_before_decode);
+  (*begun)->Cancel();
+  ASSERT_TRUE((*begun)->Finish());
+}
+
+TEST_F(LlmPromptSessions, PredictedDecodeMatchesNonzeroTemperatureKey) {
+  device_sampling_ = true;
+  StartPrompts(64, 8, 2, false);
+  const std::array<std::int32_t, 8> prompt{0, 1, 2, 3, 4, 5, 6, 0};
+  rt::GenerateOptions options;
+  options.max_tokens = 4;
+  options.stop = false;
+  options.sampling = llmp::execution::SamplingParams{.temperature = 0.7F};
+  options.seed = 42;
+  auto opened = BranchAt(0).BeginPrompt(prompt);
+  ASSERT_TRUE(opened);
+  auto& session = **opened;
+  session.SetGenerationOutput(options);
+  session.SetContinuationRows(rt::PromptTargetRows(options.max_tokens, 0, false), true);
+  while (!session.done()) ASSERT_TRUE(session.Advance());
+
+  std::optional<pl::StepShape> predicted;
+  for (const auto& built : source_->built()) {
+    if (built.measuring || built.shape.phase != pl::Phase::kDecode) continue;
+    if (built.shape.segments.size() == 1 && built.shape.segments[0].slot == 0U) {
+      predicted = built.shape;
+      break;
+    }
+  }
+  ASSERT_TRUE(predicted.has_value());
+  EXPECT_TRUE(predicted->segments[0].greedy);
+  EXPECT_TRUE(predicted->segments[0].sampled);
+
+  const std::size_t builds_before_decode = source_->built().size();
+  rt::Generation out;
+  auto begun = session.BeginGeneration(options, out);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  ASSERT_TRUE((*begun)->RunScalarStep());
+  EXPECT_EQ(source_->built().size(), builds_before_decode);
+  (*begun)->Cancel();
+  ASSERT_TRUE((*begun)->Finish());
+}
+
+TEST_F(LlmPromptSessions, PredictedDecodeAppliesHomogeneousCohortFallbackForRawLogitPeer) {
+  device_sampling_ = true;
+  StartPrompts(64, 8, 2, false);
+  const std::array<std::int32_t, 8> prompt0{0, 1, 2, 3, 4, 5, 6, 0};
+  const std::array<std::int32_t, 8> prompt1{1, 2, 3, 4, 5, 6, 7, 1};
+  rt::GenerateOptions raw_options;
+  raw_options.max_tokens = 4;
+  raw_options.stop = false;
+  raw_options.keep_logits = true;
+  rt::GenerateOptions sampled_options;
+  sampled_options.max_tokens = 4;
+  sampled_options.stop = false;
+  sampled_options.sampling = llmp::execution::SamplingParams{.temperature = 0.7F};
+  sampled_options.seed = 7;
+
+  // Owner 0 is already decoding with keep_logits = true (raw logits).
+  auto p0 = BranchAt(0).BeginPrompt(prompt0);
+  ASSERT_TRUE(p0);
+  (*p0)->SetGenerationOutput(raw_options);
+  while (!(*p0)->done()) ASSERT_TRUE((*p0)->Advance());
+  rt::Generation out0;
+  auto g0 = (*p0)->BeginGeneration(raw_options, out0);
+  ASSERT_TRUE(g0);
+
+  // Owner 1 prefills with nonzero-temperature sampling beside raw-logit peer 0.
+  auto p1 = BranchAt(1).BeginPrompt(prompt1);
+  ASSERT_TRUE(p1);
+  (*p1)->SetGenerationOutput(sampled_options);
+  (*p1)->SetContinuationRows(rt::PromptTargetRows(sampled_options.max_tokens, 0, false), true);
+  while (!(*p1)->done()) ASSERT_TRUE((*p1)->Advance());
+
+  bool saw_cohort_decode = false;
+  for (const auto& built : source_->built()) {
+    if (built.measuring || built.shape.phase != pl::Phase::kDecode ||
+        built.shape.segments.size() != 2)
+      continue;
+    saw_cohort_decode = true;
+    for (const auto& seg : built.shape.segments) {
+      EXPECT_FALSE(seg.greedy);
+      EXPECT_FALSE(seg.sampled);
+    }
+  }
+  EXPECT_TRUE(saw_cohort_decode);
+
+  const std::size_t builds_before_wave = source_->built().size();
+  rt::Generation out1;
+  auto g1 = (*p1)->BeginGeneration(sampled_options, out1);
+  ASSERT_TRUE(g1);
+  const std::array<rt::Llm::GenerationSession*, 2> wave{g0->get(), g1->get()};
+  ASSERT_TRUE(llm_->RunGenerationWave(wave));
+  EXPECT_EQ(source_->built().size(), builds_before_wave);
+  (*g0)->Cancel();
+  (*g1)->Cancel();
+  ASSERT_TRUE((*g0)->Finish());
+  ASSERT_TRUE((*g1)->Finish());
+}
+
 }  // namespace

@@ -328,7 +328,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
   for (const auto& peer : peers) {
     if (!peer.ready || (peer.remaining && *peer.remaining == 0)) continue;
     if (peer.next.stage != 0 || peer.next.phase != pl::Phase::kDecode || peer.next.rows != 1 ||
-        peer.next.past >= composer_.context())
+        peer.next.past >= composer_.context() || (peer.next.sampled && !peer.next.greedy))
       return std::unexpected("peer geometry");
     if (std::ranges::any_of(cohort, [&](const auto& p) { return p.next.slot == peer.next.slot; }))
       return std::unexpected("duplicate peer");
@@ -351,11 +351,13 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       next.rows = next.outputs = 1;
       next.want_head = true;
       next.greedy = unit.decode_greedy;
+      next.sampled = unit.decode_greedy && unit.decode_sampled;
       next.row_invariant = false;
       cohort.push_back(
           {.next = next,
            .ready = true,
            .verify_greedy = unit.verify_greedy,
+           .verify_sampled = unit.verify_greedy && unit.verify_sampled,
            .sampling = unit.sampling,
            .remaining = unit.remaining ? std::optional(*unit.remaining - 1) : std::nullopt});
       any_owner_in_cohort = true;
@@ -377,14 +379,19 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
     auto next = unit.current;
     next.phase = pl::Phase::kDecode;
     next.past = end;
-    next.sampled = false;
     next.rows = next.outputs = 1;
     next.want_head = true;
     next.greedy = unit.decode_greedy;
+    next.sampled = unit.decode_greedy && unit.decode_sampled;
     next.row_invariant = false;
+    next.hidden = false;
+    next.hidden_logits = false;
+    next.embeds = false;
+    next.spans = false;
     cohort.push_back({.next = next,
                       .ready = true,
                       .verify_greedy = unit.verify_greedy,
+                      .verify_sampled = unit.verify_greedy && unit.verify_sampled,
                       .sampling = unit.sampling,
                       .remaining = unit.remaining});
     any_owner_in_cohort = true;
@@ -440,6 +447,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
         if (!plain) {
           next.phase = pl::Phase::kVerify;
           next.greedy = peer.verify_greedy;
+          next.sampled = peer.verify_greedy && peer.verify_sampled;
           // As DecodingOrchestrator::Speculate sends it: a solo one-row verify
           // uses the ordinary decode shape; multi-row or multi-owner exact
           // verifies batch as row-invariant steps (up to 32 rows).
@@ -447,6 +455,15 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
           next.alone = continuation.row_invariant && !next.row_invariant;
         }
         pending.push_back(next);
+      }
+      // Match RunPlain/RunSpeculative cohort fallback: when mixed outputs are
+      // disabled, any raw-logit peer forces the whole wave to raw logits.
+      if (!composer_.caps().mixed_greedy &&
+          std::ranges::any_of(pending, [](const PendingWork& p) { return !p.greedy; })) {
+        for (auto& p : pending) {
+          p.greedy = false;
+          p.sampled = false;
+        }
       }
       auto composed = compose();
       if (!composed) return std::unexpected("continuation geometry");

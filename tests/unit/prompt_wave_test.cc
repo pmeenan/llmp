@@ -429,6 +429,90 @@ TEST_F(JoinedPromptPromptWaveTest, MixedSpeculativeWaveSeparatedFallbackSucceeds
   EXPECT_EQ(slots().positions(1), 0U);
 }
 
+TEST_F(JoinedPromptPromptWaveTest, PredictContinuationPreservesSampledFlagAndCohortFallback) {
+  History(0, 8);
+  History(1, 8);
+  en::PrefillOrchestrator prefill(*runner_, *composer_,
+                                  {.chunk_rows = 8, .lookahead = 4, .capture_ahead = false});
+  // Case 1: sampled continuation (decode_greedy=true, decode_sampled=true) predicts sampled=true.
+  const std::array<en::PrefillUnit, 1> sampled_unit{
+      {{.current = {.slot = 0,
+                    .stage = 0,
+                    .phase = pl::Phase::kPrefill,
+                    .past = 0,
+                    .rows = 8,
+                    .outputs = 1,
+                    .want_head = true},
+        .work = {.tokens = std::span(history_[0]).first(8),
+                 .history = std::span(history_[0]).first(8)},
+        .next = {},
+        .prompt_end = 8U,
+        .remaining = 3U,
+        .decode_greedy = true,
+        .decode_sampled = true,
+        .generation_expected = true,
+        .sampling = true}}};
+  const auto r1 = prefill.StepPrepared(sampled_unit);
+  ASSERT_FALSE(r1.refusal) << r1.refusal->what;
+  ASSERT_FALSE(r1.outcomes()[0].refusal) << r1.outcomes()[0].refusal->what;
+  bool saw_sampled = false;
+  for (const auto& built : source_->built()) {
+    if (built.measuring || built.shape.phase != pl::Phase::kDecode) continue;
+    if (built.shape.segments.size() == 1 && built.shape.segments[0].slot == 0U) {
+      EXPECT_TRUE(built.shape.segments[0].greedy);
+      EXPECT_TRUE(built.shape.segments[0].sampled);
+      saw_sampled = true;
+    }
+  }
+  EXPECT_TRUE(saw_sampled);
+
+  // Case 2: sampled prompt owner alongside raw-logit peer falls back to greedy=false,
+  // sampled=false for both when mixed_greedy is false.
+  const std::array<en::PrefillUnit, 1> peer_unit{
+      {{.current = {.slot = 1,
+                    .stage = 0,
+                    .phase = pl::Phase::kPrefill,
+                    .past = 0,
+                    .rows = 8,
+                    .outputs = 1,
+                    .want_head = true},
+        .work = {.tokens = std::span(history_[1]).first(8),
+                 .history = std::span(history_[1]).first(8)},
+        .next = {},
+        .prompt_end = 8U,
+        .remaining = 3U,
+        .decode_greedy = true,
+        .decode_sampled = true,
+        .generation_expected = true,
+        .sampling = true}}};
+  const std::array<en::PrefillPeer, 1> raw_peer{{{.next = {.slot = 0,
+                                                           .stage = 0,
+                                                           .phase = pl::Phase::kDecode,
+                                                           .past = 8,
+                                                           .rows = 1,
+                                                           .outputs = 1,
+                                                           .want_head = true,
+                                                           .greedy = false,
+                                                           .sampled = false},
+                                                  .ready = true,
+                                                  .remaining = 3U}}};
+  const auto r2 = prefill.StepPrepared(peer_unit, raw_peer);
+  ASSERT_FALSE(r2.refusal) << r2.refusal->what;
+  ASSERT_FALSE(r2.outcomes()[0].refusal) << r2.outcomes()[0].refusal->what;
+  bool saw_fallback = false;
+  for (const auto& built : source_->built()) {
+    if (built.measuring || built.shape.phase != pl::Phase::kDecode ||
+        built.shape.segments.size() != 2)
+      continue;
+    saw_fallback = true;
+    for (const auto& seg : built.shape.segments) {
+      EXPECT_FALSE(seg.greedy);
+      EXPECT_FALSE(seg.sampled);
+    }
+  }
+  EXPECT_TRUE(saw_fallback);
+}
+
 }  // namespace
 
 namespace {

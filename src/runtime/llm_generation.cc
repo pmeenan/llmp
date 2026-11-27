@@ -325,9 +325,12 @@ Status Llm::GenerationSession::FailAfterAnchor(std::string error) {
   return ran_;
 }
 
+bool Llm::ToolsUnrestricted(const chat::ToolSampling* mask) {
+  return mask == nullptr || (mask->certain().empty() && mask->Identity());
+}
+
 bool Llm::ToolsUnrestricted(const Branch& branch) {
-  return branch.tool_sampling_ == nullptr ||
-         (branch.tool_sampling_->certain().empty() && branch.tool_sampling_->Identity());
+  return ToolsUnrestricted(branch.tool_sampling_);
 }
 
 bool Llm::GreedyWithoutRows(const PreparedGeneration& unit) {
@@ -341,15 +344,57 @@ bool Llm::PaddedHead() const {
          choice_vocabulary_ != tokenizer_->size();
 }
 
-bool Llm::DeviceChooses(const Branch& branch) const {
+bool Llm::DeviceChooses(const chat::ToolSampling* mask) const {
   // A served head's device argmax chooses within its tokenizer's
   // vocabulary (RE-050), never a padding row. Only an unbounded head wider
   // than the tokenizer may pick one: the host then chooses again from that
   // row's read-back logits, so without retained head rows the host chooses
   // every token.
   if (!head_rows_ && PaddedHead()) return false;
-  const auto* mask = branch.tool_sampling_;
   return mask == nullptr || (mask->certain().empty() && (head_rows_ || mask->Identity()));
+}
+
+bool Llm::DeviceChooses(const Branch& branch) const { return DeviceChooses(branch.tool_sampling_); }
+
+Llm::DecodeOutputMode Llm::ResolveDecodeOutput(bool sampling, bool need_logits,
+                                               std::uint32_t device_top, bool forced,
+                                               const chat::ToolSampling* mask) const {
+  DecodeOutputMode out;
+  const bool plain_greedy = !need_logits && !forced && !sampling && DeviceChooses(mask);
+  const bool plain_sampled =
+      device_sampling_ && !caps_.mixed_causal && (!need_logits || device_top != 0) && !forced &&
+      (sampling || device_top != 0) && !PaddedHead() && ToolsUnrestricted(mask);
+  out.decode_greedy = device_greedy_ && (plain_greedy || plain_sampled);
+  out.decode_sampled = out.decode_greedy && plain_sampled;
+
+  const bool scored = need_logits && device_top != 0;
+  bool verify_device = device_verify_ && (!need_logits || scored);
+  if (verify_device && scored &&
+      (!device_sampling_ || caps_.mixed_causal || PaddedHead() || !ToolsUnrestricted(mask))) {
+    verify_device = false;
+  }
+  if (verify_device) {
+    const bool sampled_mode = sampled_spec_ == SampledSpeculation::kDevice ||
+                              (sampled_spec_ == SampledSpeculation::kAuto && history_only_);
+    verify_device = sampling ? (sampled_mode && device_sampling_ && !caps_.mixed_causal &&
+                                !PaddedHead() && ToolsUnrestricted(mask) && DeviceChooses(mask))
+                             : DeviceChooses(mask);
+  }
+  out.verify_greedy = verify_device;
+  out.verify_sampled = verify_device && (sampling || device_top != 0);
+  return out;
+}
+
+Llm::DecodeOutputMode Llm::DecodeOutputFor(const GenerateOptions& options) const {
+  const bool sampled = options.sampling && options.sampling->temperature > 0;
+  const bool need_logits =
+      options.keep_logits || static_cast<bool>(options.on_logits) || !options.teacher.empty();
+  const bool device_scores = options.on_logits && options.on_scores && !options.keep_logits &&
+                             !options.tool_sampling && options.teacher.empty() &&
+                             options.score_top <= execution::kSampleTopMost;
+  const std::uint32_t device_top = device_scores ? std::max(options.score_top, 1U) : 0U;
+  const bool forced = options.tool_sampling && !options.tool_sampling->certain().empty();
+  return ResolveDecodeOutput(sampled, need_logits, device_top, forced, options.tool_sampling.get());
 }
 
 bool Llm::DeviceGreedy(const PreparedGeneration& unit) const {

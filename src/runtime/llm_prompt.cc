@@ -263,6 +263,7 @@ void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
                   !model_.PaddedHead() && options.max_tokens != 0 && !options.keep_logits &&
                   !options.on_logits && !options.tool_sampling &&
                   (!options.sampling || !(options.sampling->temperature > 0));
+  continuation_output_ = model_.DecodeOutputFor(options);
 }
 
 std::expected<std::unique_ptr<Llm::GenerationSession>, std::string>
