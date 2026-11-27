@@ -19,8 +19,28 @@ Job: `t2d-mistral4-abba-n5` (ticket `4521`, `--gpu --timeout 7200`, `done (rc 0)
 
 | Model | Blocks | `greedy_ok` | `faster` | `parity` | `slower` | `unresolved` | D-142 Verdict (`--equiv-bound 0.01`) | `approvals.cc` |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `mistral-small-4-119b-exl3-2.03bpw` | 5/5 | `true` | 7 | 2 (`8k_c1_prefill`, `1k_c2_wall`) | 0 | 0 | **`QUALIFIED`** | `kQualified` (was `kSlower`) |
 | `mistral-small-4-119b-exl3-3.03bpw` | 5/5 | `true` | 8 | 1 (`1k_c4_decode`) | 0 | 0 | **`QUALIFIED`** | `kQualified` (was `kSlower`) |
 | `mistral-small-4-119b-exl3-4.03bpw` | 5/5 | `true` | 8 | 1 (`8k_c1_prefill`) | 0 | 0 | **`QUALIFIED`** | `kQualified` (was `kSlower`) |
+
+---
+
+## 0. `mistral-small-4-119b-exl3-2.03bpw` — **`QUALIFIED`** (`n=5/5`, `spark`, `t2d-m4-203-abba-n5-r2` @ `92640f53`)
+
+- **Binary:** `/tmp/llmp-main/92640f53/llmp-runtime` (`sha256: 50aba56bea31a4e4b5373709f61dce1722daceff803c8876c90d4b1dbff2b932`)
+- **Job:** `spark` (`spark-c4e2`), `t2d-m4-203-abba-n5-r2` (ticket `4656`, `--gpu --timeout 5400`, `done (rc 0)`, log `/home/pmeenan/.local/share/llmp/jobs/t2d-m4-203-abba-n5-r2/log`)
+
+| Cell | Phase | Metric | Native (`llmp-runtime`, mean ± std) | ExLlamaV3 v1.6.6 (mean ± std) | Ratio | 95% CI | 1-sided 95% LB | Spread | Status |
+| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| `8k_c1_prefill` | prefill | throughput | 2284.84 ± 8.15 | 2277.18 ± 11.93 | **1.0034×** | [0.9946, 1.0122] | 0.9966× | 0.0157 | `parity` |
+| `8k_c1_decode` | decode | throughput | 57.30 ± 0.23 | 53.77 ± 0.13 | **1.0656×** | [1.0617, 1.0695] | 1.0626× | 0.0079 | `faster` |
+| `8k_c1_wall` | wall | latency | 5.80 ± 0.02 | 5.96 ± 0.02 | **1.0271×** | [1.0204, 1.0339] | 1.0220× | 0.0117 | `faster` |
+| `1k_c1_decode` | decode | throughput | 64.22 ± 0.10 | 57.46 ± 0.16 | **1.1177×** | [1.1138, 1.1215] | 1.1147× | 0.0079 | `faster` |
+| `1k_c1_wall` | wall | latency | 2.63 ± 0.00 | 2.73 ± 0.00 | **1.0361×** | [1.0327, 1.0396] | 1.0335× | 0.0068 | `faster` |
+| `1k_c2_decode` | decode | throughput | 89.91 ± 0.14 | 87.96 ± 0.31 | **1.0222×** | [1.0192, 1.0251] | 1.0199× | 0.0058 | `faster` |
+| `1k_c2_wall` | wall | latency | 3.90 ± 0.01 | 3.91 ± 0.01 | **1.0035×** | [0.9998, 1.0073] | 1.0007× | 0.0076 | `parity` |
+| `1k_c4_decode` | decode | throughput | 126.62 ± 0.30 | 124.64 ± 0.23 | **1.0159×** | [1.0110, 1.0209] | 1.0121× | 0.0099 | `faster` |
+| `1k_c4_wall` | wall | latency | 5.89 ± 0.01 | 6.11 ± 0.01 | **1.0368×** | [1.0317, 1.0419] | 1.0329× | 0.0114 | `faster` |
 
 ---
 

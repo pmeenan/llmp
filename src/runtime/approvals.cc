@@ -3402,13 +3402,11 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
     // Mistral Small 4 119B EXL3 2.03 / 3.03 / 4.03 bpw (APPR-MISTRAL4-EXL3; F8 Q-gates in
-    // docs/experiments/m35-f8-mistral-small-4/README.md, KVB split in m35-kvb/README.md,
-    // F8-EXL3-SPEED in docs/experiments/m35-f8-exl3-speed/README.md, and post-caac385e D-142
-    // n=4 ABBA in docs/experiments/m35-perf-audit/track1-mistral4-exl3-postcaac385e.md):
-    // quality against ExLlamaV3 v1.6.6 passes all short, depth and long comparisons and C4
-    // contamination; post-caac385e D-142 ABBA (n=4, greedy_ok=true) improves decode to
-    // 1.0394x-1.1284x on 8K/C1/C2, but remains kSlower due to 1k_c4_wall (0.9619x-0.9808x)
-    // and unresolved 8k_c1_prefill / 1k_c4_decode cells.
+    // docs/experiments/m35-f8-mistral-small-4/README.md, Track2D D-142 n=5 ABBA in
+    // docs/experiments/m35-perf-audit/track2d-mistral4-exl3-qualify.md): all 3 EXL3 quants
+    // QUALIFIED vs ExLlamaV3 v1.6.6 (greedy_ok=true, --equiv-bound 0.01). 2.03bpw
+    // (t2d-m4-203-abba-n5-r2 on spark @ 92640f53, n=5): 7 faster 1.0159-1.1177x, 8k_c1_prefill
+    // 1.0034x & 1k_c2_wall 1.0035x parity, 1k_c4_wall 1.0368x faster, 0 slower.
     Approval{.name = "mistral-small-4-119b-exl3-2.03bpw",
              .label = "Mistral Small 4 EXL3 2.03",
              .architecture = "mistral3",
@@ -3421,7 +3419,7 @@ constexpr std::array kApprovals{
              .spec = "c7cf42bea27d4c1367bd5c1b480b0d073b119f5c60b4de6868f59eafeca3fd04",
              .max_context = 1048576,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Mistral Small 4 119B EXL3 3.03bpw (Track2D t2d-mistral4-abba-n5 on spark-b @ c4662f74,
     // docs/experiments/m35-perf-audit/track2d-mistral4-exl3-qualify.md: n=5 ABBA vs ExLlamaV3
     // v1.6.6, greedy_ok=true, --equiv-bound 0.01: QUALIFIED — 8 faster 1.0045-1.1326x,
