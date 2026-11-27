@@ -260,7 +260,7 @@ std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node) 
     return Rejected("the float vector kernel takes F32, F16 or BF16 weights");
   }
   if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns) {
-    return Rejected("the float vector kernel takes 1 to 8 columns");
+    return Rejected("the float vector kernel takes 1 to 32 columns");
   }
   // ggml_cuda_should_use_mmvf's layout conditions at llama.cpp b12318
   // (mmvf.cu:869-885: even rows, packed elements, and ggml_cuda_is_aligned,
@@ -295,7 +295,7 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
       weights->ne[2] != 1 || weights->ne[3] != 1 || input->ne[2] != 1 || input->ne[3] != 1 ||
       !ggml_is_contiguous(weights) || !ggml_is_contiguous(input) || !ggml_is_contiguous(node)) {
     return Rejected(
-        "llmp.mul_mat.bf16_vec requires 2D contiguous tensors with K%8==0 and 1..8 rows");
+        "llmp.mul_mat.bf16_vec requires 2D contiguous tensors with K%8==0 and 1..32 rows");
   }
   if ((reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
       (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0) {

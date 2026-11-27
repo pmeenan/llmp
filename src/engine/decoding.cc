@@ -1070,12 +1070,14 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                        .want_head = true,
                        .greedy = work[i].greedy,
                        .sampled = sampled,
-                       // A one-row verify is the decode step's own shape:
-                       // its ordinary plan computes what decode computes.
-                       .row_invariant = mode_.row_invariant && rows.size() > 1,
-                       // An exact verify's products take at most 8 columns
-                       // (mmvq_rows): each owner verifies in its own step.
-                       .alone = mode_.row_invariant});
+                       // A solo one-row verify is the decode step's own shape:
+                       // its ordinary plan computes what decode computes, and
+                       // stays `.alone` so mixed-wave verify_runner never joins
+                       // it with a prefill or non-row-invariant decode (D-092).
+                       // A multi-owner or multi-row exact verify stays
+                       // row-invariant so peers batch into one step (up to 32 rows).
+                       .row_invariant = mode_.row_invariant && (rows.size() > 1 || live_units > 1),
+                       .alone = mode_.row_invariant && !(rows.size() > 1 || live_units > 1)});
     histories.push_back(target_history ? std::span<const std::int32_t>(u.history).first(
                                              work[i].history.size() + count)
                                        : std::span<const std::int32_t>{});

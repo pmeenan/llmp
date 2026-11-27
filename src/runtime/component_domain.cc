@@ -89,8 +89,11 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         (caps.max_step_rows != 0 && rows > caps.max_step_rows))
       return Error("a complete setup unit exceeds its actual component row capacity");
     auto width = std::min(wanted_owners, caps.max_segments);
-    // An exact verify steps one owner at a time (decoding.cc PendingWork::alone).
-    if (phase == planner::Phase::kVerify && mode.row_invariant) width = 1;
+    // An exact verify batches owners up to the row-invariant 32-column bound.
+    if (phase == planner::Phase::kVerify && mode.row_invariant) {
+      constexpr std::uint32_t kRowInvariantMaxRows = 32;
+      width = std::min(width, std::max<std::uint32_t>(1U, kRowInvariantMaxRows / rows));
+    }
     if (caps.max_step_rows != 0) width = std::min(width, caps.max_step_rows / rows);
     std::vector<engine::StageReads> reads;
     reads.reserve(layouts.size());
@@ -103,22 +106,22 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::vector<engine::PendingWork> work;
     work.reserve(width);
     for (std::uint32_t i = 0; i < width; ++i)
-      work.push_back(
-          {.slot = i,
-           .stage = stage,
-           .phase = phase,
-           .past = packed ? 0U : state.context - rows,
-           .rows = rows,
-           .outputs = outputs,
-           .want_head = outputs != 0,
-           .greedy = greedy,
-           .sampled = sampled,
-           .row_invariant = phase == planner::Phase::kVerify && mode.row_invariant && rows > 1,
-           .hidden = hidden,
-           .hidden_logits = hidden_logits,
-           .embeds = injected,
-           .spans = injected && bidirectional_spans,
-           .packed = packed});
+      work.push_back({.slot = i,
+                      .stage = stage,
+                      .phase = phase,
+                      .past = packed ? 0U : state.context - rows,
+                      .rows = rows,
+                      .outputs = outputs,
+                      .want_head = outputs != 0,
+                      .greedy = greedy,
+                      .sampled = sampled,
+                      .row_invariant = phase == planner::Phase::kVerify && mode.row_invariant &&
+                                       (rows > 1 || width > 1),
+                      .hidden = hidden,
+                      .hidden_logits = hidden_logits,
+                      .embeds = injected,
+                      .spans = injected && bidirectional_spans,
+                      .packed = packed});
     auto composed = composer->Compose(work);
     if (!composed.refused.empty()) return Error(composed.refused.front().second);
     for (auto& step : composed.steps) {

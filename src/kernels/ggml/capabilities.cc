@@ -6136,7 +6136,7 @@ const std::array kEntries = {
           kMmqText},
     Entry{"ggml.mul_mat.mmvq_rows",
           Cap(P(Op::kMatMul), kQuantProduct, &AcceptsQuantRows, true, kMulMatGroup),
-          "; a D-092 exact verify's quantized product of 1..8 columns, each with the "
+          "; a D-092 exact verify's quantized product of 1..32 columns, each with the "
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
     Entry{kMulMatBf16Vec, Bf16Vec128Product(),
           "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..4 rows"},
@@ -6150,7 +6150,7 @@ const std::array kEntries = {
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatProduct, false, kMulMatGroup), kBuilt},
     Entry{"ggml.mul_mat.mmvf_rows",
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatRows, true, kMulMatGroup),
-          "; a D-092 exact verify's float product of 1..8 columns, each with the one-column "
+          "; a D-092 exact verify's float product of 1..32 columns, each with the one-column "
           "MMVF launch's arithmetic (llmp.mul_mat.mmvf_rows)"},
     Entry{kMulMatCublasQ, CublasQProduct(),
           "; contiguous Q1_0 or IQ1_M weights dequantized into transient workspace for cuBLAS"},
@@ -6183,7 +6183,7 @@ const std::array kEntries = {
           kBuilt},
     Entry{"ggml.mul_mat_id.mmvq_rows",
           Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsQuantRows, true, kMulMatIdGroup),
-          "; a D-092 exact verify's expert products of 1..8 tokens, each token's the one-token "
+          "; a D-092 exact verify's expert products of 1..32 tokens, each token's the one-token "
           "launch's (llmp.mul_mat_id.mmvq_rows)"},
     Entry{kMulMatIdQCompact,
           Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup), kBuilt},

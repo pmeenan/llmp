@@ -370,7 +370,7 @@ inline constexpr std::string_view kMulMatVecFRows = "llmp.mul_mat.mmvf_rows";
 inline constexpr std::string_view kMulMatBf16Vec = "llmp.mul_mat.bf16_vec";
 // The most columns (tokens) a row-invariant product takes (ops_ext.h
 // kRowsMaxColumns).
-inline constexpr std::int64_t kRowInvariantColumns = 8;
+inline constexpr std::int64_t kRowInvariantColumns = 32;
 
 // Upstream's no-op nodes (ggml_cuda_is_view_or_noop).
 bool LaunchesNothing(const ggml_tensor* node);

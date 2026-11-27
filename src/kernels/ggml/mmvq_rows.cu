@@ -544,31 +544,40 @@ void SwitchColumns(const RowsArgs& a, bool per_token, RowsTable table, int warp_
     LaunchRows<type, 1, small_k, halve_iters, true>(a, table, warp_size, stream);
     return;
   }
-  switch (a.columns) {
-    case 1:
-      LaunchRows<type, 1, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
-    case 2:
-      LaunchRows<type, 2, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
-    case 3:
-      LaunchRows<type, 3, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
-    case 4:
-      LaunchRows<type, 4, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
-    case 5:
-      LaunchRows<type, 5, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
-    case 6:
-      LaunchRows<type, 6, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
-    case 7:
-      LaunchRows<type, 7, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
-    default:
-      LaunchRows<type, 8, small_k, halve_iters, false>(a, table, warp_size, stream);
-      break;
+  constexpr int kChunk = 8;
+  for (int col = 0; col < a.columns; col += kChunk) {
+    const int chunk = std::min(kChunk, a.columns - col);
+    RowsArgs slice = a;
+    slice.vy =
+        static_cast<const block_q8_1*>(a.vy) + (static_cast<std::int64_t>(col) * a.stride_col_y);
+    slice.dst = a.dst + (static_cast<std::int64_t>(col) * a.stride_col_dst);
+    slice.columns = chunk;
+    switch (chunk) {
+      case 1:
+        LaunchRows<type, 1, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+      case 2:
+        LaunchRows<type, 2, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+      case 3:
+        LaunchRows<type, 3, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+      case 4:
+        LaunchRows<type, 4, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+      case 5:
+        LaunchRows<type, 5, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+      case 6:
+        LaunchRows<type, 6, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+      case 7:
+        LaunchRows<type, 7, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+      default:
+        LaunchRows<type, 8, small_k, halve_iters, false>(slice, table, warp_size, stream);
+        break;
+    }
   }
 }
 
@@ -822,11 +831,11 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatVecQRows(const LaunchConte
     // Tokens over grid z, one sample; the selected experts over grid y.
     if (node->ne[2] < 1 || node->ne[2] > kRowsMaxColumns || node->ne[3] != 1 || input->ne[3] != 1 ||
         node->ne[1] > 65535) {
-      return Rejected("a row-invariant expert product of 1 to 8 tokens, one sample");
+      return Rejected("a row-invariant expert product of 1 to 32 tokens, one sample");
     }
   } else if (input->ne[1] < 1 || input->ne[1] > kRowsMaxColumns || node->ne[2] > 65535 ||
              node->ne[3] > 65535) {
-    return Rejected("a row-invariant vector product of 1 to 8 columns");
+    return Rejected("a row-invariant vector product of 1 to 32 columns");
   }
   if (input->ne[2] * input->ne[3] > 65535) {
     return Rejected("the activations' quantization beyond its grid");
@@ -1081,33 +1090,37 @@ void LaunchF16Vec128(const half* weights, const float* input, const float* bias,
 
 void DispatchF16Vec128(const half* weights, const float* input, const float* bias, float* dst,
                        int k, int n, int rows, cudaStream_t stream) {
-  switch (rows) {
-    case 1:
-      LaunchF16Vec128<1>(weights, input, bias, dst, k, n, stream);
-      break;
-    case 2:
-      LaunchF16Vec128<2>(weights, input, bias, dst, k, n, stream);
-      break;
-    case 3:
-      LaunchF16Vec128<3>(weights, input, bias, dst, k, n, stream);
-      break;
-    case 4:
-      LaunchF16Vec128<4>(weights, input, bias, dst, k, n, stream);
-      break;
-    case 5:
-      LaunchF16Vec128<5>(weights, input, bias, dst, k, n, stream);
-      break;
-    case 6:
-      LaunchF16Vec128<6>(weights, input, bias, dst, k, n, stream);
-      break;
-    case 7:
-      LaunchF16Vec128<7>(weights, input, bias, dst, k, n, stream);
-      break;
-    case 8:
-      LaunchF16Vec128<8>(weights, input, bias, dst, k, n, stream);
-      break;
-    default:
-      break;
+  constexpr int kChunk = 8;
+  for (int col = 0; col < rows; col += kChunk) {
+    const int chunk = std::min(kChunk, rows - col);
+    const float* chunk_in = input + (static_cast<std::int64_t>(col) * k);
+    float* chunk_dst = dst + (static_cast<std::int64_t>(col) * n);
+    switch (chunk) {
+      case 1:
+        LaunchF16Vec128<1>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+      case 2:
+        LaunchF16Vec128<2>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+      case 3:
+        LaunchF16Vec128<3>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+      case 4:
+        LaunchF16Vec128<4>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+      case 5:
+        LaunchF16Vec128<5>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+      case 6:
+        LaunchF16Vec128<6>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+      case 7:
+        LaunchF16Vec128<7>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+      default:
+        LaunchF16Vec128<8>(weights, chunk_in, bias, chunk_dst, k, n, stream);
+        break;
+    }
   }
 }
 
@@ -1131,7 +1144,25 @@ std::expected<void, KernelFailure> MulMatVecFRows(LaunchContext& launch, ggml_te
       CUDA_CHECK(cudaGetLastError());
       return;
     }
-    ggml_cuda_mul_mat_vec_f(context, node->src[0], node->src[1], nullptr, node);
+    const std::int64_t total_cols = x->ne[1];
+    constexpr std::int64_t kChunk = 8;
+    if (total_cols <= kChunk) {
+      ggml_cuda_mul_mat_vec_f(context, node->src[0], node->src[1], nullptr, node);
+      return;
+    }
+    for (std::int64_t col = 0; col < total_cols; col += kChunk) {
+      const std::int64_t chunk = std::min(kChunk, total_cols - col);
+      ggml_tensor x_slice = *x;
+      x_slice.ne[1] = chunk;
+      x_slice.data = static_cast<char*>(x->data) + (static_cast<std::size_t>(col) * x->nb[1]);
+      ggml_tensor dst_slice = *node;
+      dst_slice.ne[1] = chunk;
+      dst_slice.data =
+          static_cast<char*>(node->data) + (static_cast<std::size_t>(col) * node->nb[1]);
+      dst_slice.src[0] = node->src[0];
+      dst_slice.src[1] = &x_slice;
+      ggml_cuda_mul_mat_vec_f(context, node->src[0], &x_slice, nullptr, &dst_slice);
+    }
   });
 }
 
@@ -1566,6 +1597,10 @@ __global__ void __launch_bounds__(kBlockSize)
     AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
   }
 
+#if __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+
   __shared__ float smem[kOutRows][kRows][kBlockSize / 32];
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -1642,8 +1677,8 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
                          int device, cudaStream_t stream) {
   constexpr int kBlockSize = 256;
   if (k >= 256 && (k & 15) == 0 && (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U) {
-    if constexpr (kRows >= 3 && kRows <= 4) {
-      if (n >= 2048 && n < 32768) {
+    if constexpr (kRows >= 2 && kRows <= 4) {
+      if (n >= 2048) {
         LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize>,
                                static_cast<unsigned int>((n + 3) / 4), kBlockSize, device, stream,
                                weights, input, dst, k, n);
@@ -1670,33 +1705,37 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
 template <typename WeightT>
 void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
                            int rows, int device, cudaStream_t stream) {
-  switch (rows) {
-    case 1:
-      LaunchFloat16Vec128<WeightT, 1>(weights, input, dst, k, n, device, stream);
-      break;
-    case 2:
-      LaunchFloat16Vec128<WeightT, 2>(weights, input, dst, k, n, device, stream);
-      break;
-    case 3:
-      LaunchFloat16Vec128<WeightT, 3>(weights, input, dst, k, n, device, stream);
-      break;
-    case 4:
-      LaunchFloat16Vec128<WeightT, 4>(weights, input, dst, k, n, device, stream);
-      break;
-    case 5:
-      LaunchFloat16Vec128<WeightT, 5>(weights, input, dst, k, n, device, stream);
-      break;
-    case 6:
-      LaunchFloat16Vec128<WeightT, 6>(weights, input, dst, k, n, device, stream);
-      break;
-    case 7:
-      LaunchFloat16Vec128<WeightT, 7>(weights, input, dst, k, n, device, stream);
-      break;
-    case 8:
-      LaunchFloat16Vec128<WeightT, 8>(weights, input, dst, k, n, device, stream);
-      break;
-    default:
-      break;
+  constexpr int kChunk = 8;
+  for (int col = 0; col < rows; col += kChunk) {
+    const int chunk = std::min(kChunk, rows - col);
+    const float* chunk_in = input + (static_cast<std::int64_t>(col) * k);
+    float* chunk_dst = dst + (static_cast<std::int64_t>(col) * n);
+    switch (chunk) {
+      case 1:
+        LaunchFloat16Vec128<WeightT, 1>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+      case 2:
+        LaunchFloat16Vec128<WeightT, 2>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+      case 3:
+        LaunchFloat16Vec128<WeightT, 3>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+      case 4:
+        LaunchFloat16Vec128<WeightT, 4>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+      case 5:
+        LaunchFloat16Vec128<WeightT, 5>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+      case 6:
+        LaunchFloat16Vec128<WeightT, 6>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+      case 7:
+        LaunchFloat16Vec128<WeightT, 7>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+      default:
+        LaunchFloat16Vec128<WeightT, 8>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        break;
+    }
   }
 }
 

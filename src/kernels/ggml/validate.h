@@ -58,7 +58,7 @@ inline constexpr int kTf32OpParam = 15;
 inline bool Tf32Product(const ggml_tensor* node) {
   return node != nullptr && node->op == GGML_OP_MUL_MAT && node->op_params[kTf32OpParam] == 1;
 }
-inline constexpr std::int64_t kFloatVectorMaxColumns = 8;
+inline constexpr std::int64_t kFloatVectorMaxColumns = 32;
 std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node);
 // The same shape/lifetime checks with cuBLAS's element-aligned operands,

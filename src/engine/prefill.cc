@@ -440,10 +440,11 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
         if (!plain) {
           next.phase = pl::Phase::kVerify;
           next.greedy = peer.verify_greedy;
-          // As DecodingOrchestrator::Speculate sends it: an exact verify of
-          // several rows is row-invariant, and each owner verifies alone.
-          next.row_invariant = continuation.row_invariant && next.rows > 1;
-          next.alone = continuation.row_invariant;
+          // As DecodingOrchestrator::Speculate sends it: a solo one-row verify
+          // uses the ordinary decode shape; multi-row or multi-owner exact
+          // verifies batch as row-invariant steps (up to 32 rows).
+          next.row_invariant = continuation.row_invariant && (next.rows > 1 || survivors > 1);
+          next.alone = continuation.row_invariant && !next.row_invariant;
         }
         pending.push_back(next);
       }

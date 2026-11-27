@@ -3909,8 +3909,9 @@ std::expected<void, KernelFailure> Lowering::BindOwnerProducts() {
     // node identity. Only the derived owner override is absent here.
     const bool vector =
         device_.vector_floats || (device_.vector_float_node && device_.vector_float_node(node));
-    if (device_.row_invariant ||
-        (vector && owner.columns <= kRowInvariantColumns && CheckMulMatVecFRows(&expected))) {
+    constexpr std::int64_t kOrdinaryFloatVectorMaxColumns = 8;
+    if (device_.row_invariant || (vector && owner.columns <= kOrdinaryFloatVectorMaxColumns &&
+                                  CheckMulMatVecFRows(&expected))) {
       if (owner.columns > kRowInvariantColumns)
         return Refused("owner products: explicit row-invariant width unsupported");
       implementation = kMulMatVecFRows;
@@ -4054,12 +4055,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (device_.row_invariant || plan_.owner_row_invariant) {
       if (node->op == GGML_OP_MUL_MAT_ID) {
         if (device_.row_invariant && node->ne[2] > kRowInvariantColumns)
-          return Refused("a row-invariant plan takes expert products of at most 8 tokens");
+          return Refused("a row-invariant plan takes expert products of at most 32 tokens");
         return kMulMatIdVecQRows;
       }
       if (device_.row_invariant &&
           (node->src[1] == nullptr || node->src[1]->ne[1] > kRowInvariantColumns))
-        return Refused("a row-invariant plan takes products of at most 8 columns");
+        return Refused("a row-invariant plan takes products of at most 32 columns");
       return IsQuantizedWeightType(node->src[0]->type) ? kMulMatVecQRows : kMulMatVecFRows;
     }
     if (IsQuantizedWeightType(node->src[0]->type)) {
@@ -4074,10 +4075,12 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       return products.compact_experts && CheckMulMatIdQCompact(node) ? kMulMatIdQCompact
                                                                      : kMulMatIdQ;
     }
+    constexpr std::int64_t kOrdinaryFloatVectorMaxColumns = 8;
     if (((products.vector_floats || device_.vector_floats ||
           (device_.vector_float_node && device_.vector_float_node(node))) ||
          (node->src[0]->type == GGML_TYPE_F16 && node->src[1] && node->src[1]->ne[1] >= 2)) &&
-        node->src[1] && node->src[1]->ne[1] <= kRowInvariantColumns && CheckMulMatVecFRows(node))
+        node->src[1] && node->src[1]->ne[1] <= kOrdinaryFloatVectorMaxColumns &&
+        CheckMulMatVecFRows(node))
       return kMulMatVecFRows;
     if (!device_.mul_mat) return Refused("a selected float product group lacks device routing");
     const auto path = device_.mul_mat(node);

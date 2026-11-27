@@ -37,11 +37,15 @@ auto Kind(const model::Batching& caps, const PendingWork& p) {
 bool Join(const model::Batching& caps, const PendingWork& first, const PendingWork& next,
           std::size_t owners, std::uint32_t rows, std::uint32_t first_read,
           std::uint32_t next_read) {
+  // Row-invariant products (mmvq_rows / mmvf_rows) take at most 32 columns;
+  // split larger exact-verify waves here rather than failing plan selection.
+  constexpr std::uint64_t kMaxRowInvariantStepRows = 32;
   return Kind(caps, first) == Kind(caps, next) && !first.alone && !next.alone &&
          caps.max_segments > 1 &&
          (DispatchPhase(caps, next) != pl::Phase::kPrefill || caps.join_prefill) &&
          owners < caps.max_segments && std::uint64_t{rows} + next.rows <= UINT32_MAX &&
          (caps.max_step_rows == 0 || std::uint64_t{rows} + next.rows <= caps.max_step_rows) &&
+         (!next.row_invariant || std::uint64_t{rows} + next.rows <= kMaxRowInvariantStepRows) &&
          (DispatchPhase(caps, next) != pl::Phase::kPrefill || caps.max_prompt_step_rows == 0 ||
           std::uint64_t{rows} + next.rows <= caps.max_prompt_step_rows) &&
          (DispatchPhase(caps, next) != pl::Phase::kPrefill || !caps.equal_prefill ||

@@ -240,14 +240,14 @@ std::expected<void, KernelFailure> MulMatQPairDense(LaunchContext& launch, ggml_
 // Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL); partial row blocks guard every weight
 // read and output. The scratch is
 // MMVQ's Q8_1 activations.
-inline constexpr std::int64_t kRowsMaxColumns = 8;
+inline constexpr std::int64_t kRowsMaxColumns = 32;
 // The original pinned MMVQ launch's output row block, for checked nodes.
 // Used only to prove its unguarded rounded-row reads before submission.
 int MmvqRowsPerBlock(const LaunchContext& launch, const ggml_tensor* node);
 std::expected<std::uint64_t, KernelFailure> PlanMulMatVecQRows(const LaunchContext& launch,
                                                                const ggml_tensor* node);
 std::expected<void, KernelFailure> MulMatVecQRows(LaunchContext& launch, ggml_tensor* node);
-// GGML's float vector kernel (MMVF) for up to 8 columns whatever upstream
+// GGML's float vector kernel (MMVF) for up to 32 columns whatever upstream
 // would route there (MMF or cuBLAS on the GB10 past one BF16 column or
 // three F32 ones): its columns' sums are independent of their count.
 std::expected<void, KernelFailure> MulMatVecFRows(LaunchContext& launch, ggml_tensor* node);

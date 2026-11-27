@@ -360,7 +360,8 @@ TEST_F(SpecRowsTest, EveryColumnOfARowInvariantProductIsItsOneColumnLaunch) {
     const std::vector<std::uint8_t> bytes = Quantize(test.type, test.k, kOut * test.groups, 5);
     ggml_tensor* w = Place(ggml_new_tensor_3d(c(), test.type, test.k, kOut, test.groups), bytes);
     kg::MarkRowPaddingReadable(w);
-    for (std::int64_t columns = 1; columns <= kg::kRowsMaxColumns; ++columns) {
+    constexpr std::array<std::int64_t, 13> kColumns = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32};
+    for (const std::int64_t columns : kColumns) {
       const std::string what = std::string(ggml_type_name(test.type)) + " k " +
                                std::to_string(test.k) + " groups " + std::to_string(test.groups) +
                                " x " + std::to_string(columns);
@@ -423,7 +424,8 @@ TEST_F(SpecRowsTest, EveryTokenOfARowInvariantExpertProductIsItsOneTokenLaunch) 
     const std::vector<std::uint8_t> bytes = Quantize(test.type, test.k, kOut * kExperts, 7);
     ggml_tensor* w = Place(ggml_new_tensor_3d(c(), test.type, test.k, kOut, kExperts), bytes);
     const std::int64_t rows_in = test.broadcast ? 1 : kUsed;
-    for (std::int64_t tokens = 1; tokens <= kg::kRowsMaxColumns; ++tokens) {
+    constexpr std::array<std::int64_t, 7> kTokens = {1, 2, 4, 8, 9, 16, 32};
+    for (const std::int64_t tokens : kTokens) {
       const std::string what = std::string(ggml_type_name(test.type)) + " experts x " +
                                std::to_string(tokens) + (test.broadcast ? " (broadcast)" : "");
       const std::vector<float> x = Normal(8 + static_cast<std::uint64_t>(tokens),
@@ -468,17 +470,24 @@ TEST_F(SpecRowsTest, TheFloatVectorKernelsColumnsAreItsOneColumnLaunches) {
     std::int64_t n;
   };
   // DeepSeek's hyper-connection mixers (F32 [16384, 24]), the indexer's
-  // weights (F32 [4096, 64]), the router (BF16 [4096, 256]) and
-  // Qwen's selected MTP head (BF16 [2560, 16384]).
-  const std::array<Case, 4> cases = {{{GGML_TYPE_F32, 16384, 24},
+  // weights (F32 [4096, 64]), the router (BF16 [4096, 256]), Qwen's selected
+  // MTP head (BF16 [2560, 16384]), and an F16 projection (F16 [2560, 2048]).
+  const std::array<Case, 5> cases = {{{GGML_TYPE_F32, 16384, 24},
                                       {GGML_TYPE_F32, 4096, 64},
                                       {GGML_TYPE_BF16, 4096, 256},
-                                      {GGML_TYPE_BF16, 2560, 16384}}};
+                                      {GGML_TYPE_BF16, 2560, 16384},
+                                      {GGML_TYPE_F16, 2560, 2048}}};
   for (const Case& test : cases) {
     const std::vector<float> source = Normal(10, static_cast<std::size_t>(test.k * test.n), 0.02f);
     ggml_tensor* w = ggml_new_tensor_2d(c(), test.type, test.k, test.n);
     if (test.type == GGML_TYPE_F32) {
       Place(w, source);
+    } else if (test.type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> halves(source.size());
+      for (std::size_t i = 0; i < source.size(); ++i) {
+        halves[i] = ggml_fp32_to_fp16(source[i]);
+      }
+      Place(w, halves);
     } else {
       std::vector<ggml_bf16_t> halves(source.size());
       for (std::size_t i = 0; i < source.size(); ++i) {
@@ -486,7 +495,8 @@ TEST_F(SpecRowsTest, TheFloatVectorKernelsColumnsAreItsOneColumnLaunches) {
       }
       Place(w, halves);
     }
-    for (std::int64_t columns = 1; columns <= kg::kRowsMaxColumns; ++columns) {
+    constexpr std::array<std::int64_t, 13> kColumns = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32};
+    for (const std::int64_t columns : kColumns) {
       const std::string what = std::string(ggml_type_name(test.type)) + " [" +
                                std::to_string(test.k) + ", " + std::to_string(test.n) + "] x " +
                                std::to_string(columns);
@@ -500,7 +510,11 @@ TEST_F(SpecRowsTest, TheFloatVectorKernelsColumnsAreItsOneColumnLaunches) {
         ggml_tensor* one = Leaf(GGML_TYPE_F32, {test.k, 1, 1, 1},
                                 Address(input) + (input->nb[1] * static_cast<std::uint64_t>(j)));
         ggml_tensor* single = Place(ggml_mul_mat(c(), w, one));
-        Launched(kg::MulMatVecF(launch(), single), what);
+        if (test.type == GGML_TYPE_F16) {
+          Launched(kg::MulMatVecFRows(launch(), single), what);
+        } else {
+          Launched(kg::MulMatVecF(launch(), single), what);
+        }
         const std::vector<float> want = Download(single);
         const auto from = static_cast<std::ptrdiff_t>(j * test.n);
         const std::vector<float> column(got.begin() + from,
@@ -508,11 +522,66 @@ TEST_F(SpecRowsTest, TheFloatVectorKernelsColumnsAreItsOneColumnLaunches) {
         EXPECT_TRUE(SameBits(column, want)) << what << ": column " << j;
       }
     }
+    ASSERT_NO_FATAL_FAILURE(RetireCase());
   }
-  // Past 8 columns the kernel is refused.
+  // Past kRowsMaxColumns (32) columns the kernel is refused.
   ggml_tensor* w = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 64, 8));
-  ggml_tensor* wide = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 64, 9));
+  ggml_tensor* wide = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 64, kg::kRowsMaxColumns + 1));
   EXPECT_FALSE(kg::MulMatVecFRows(launch(), Place(ggml_mul_mat(c(), w, wide))).has_value());
+}
+
+TEST_F(SpecRowsTest, MulMatBf16VecColumnsAreItsOneColumnLaunchesUpTo32) {
+  struct Case {
+    ggml_type type;
+    std::int64_t k;
+    std::int64_t n;
+  };
+  // Covers both n < 32768 and n >= 32768 (lm_head) for kOutRows=4 at M=2..4
+  // and chunked 9..32 columns.
+  const std::array<Case, 4> cases = {{{GGML_TYPE_BF16, 512, 2048},
+                                      {GGML_TYPE_F16, 512, 2048},
+                                      {GGML_TYPE_BF16, 256, 32768},
+                                      {GGML_TYPE_F16, 256, 32768}}};
+  constexpr std::array<std::int64_t, 9> kColumns = {1, 2, 3, 4, 5, 8, 9, 16, 32};
+  for (const Case& test : cases) {
+    const std::vector<float> source = Normal(20, static_cast<std::size_t>(test.k * test.n), 0.02f);
+    ggml_tensor* w = ggml_new_tensor_2d(c(), test.type, test.k, test.n);
+    if (test.type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> halves(source.size());
+      for (std::size_t i = 0; i < source.size(); ++i) halves[i] = ggml_fp32_to_fp16(source[i]);
+      Place(w, halves);
+    } else {
+      std::vector<ggml_bf16_t> halves(source.size());
+      for (std::size_t i = 0; i < source.size(); ++i) halves[i] = ggml_fp32_to_bf16(source[i]);
+      Place(w, halves);
+    }
+    for (const std::int64_t columns : kColumns) {
+      const std::string what = std::string(ggml_type_name(test.type)) + " bf16_vec [" +
+                               std::to_string(test.k) + ", " + std::to_string(test.n) + "] x " +
+                               std::to_string(columns);
+      const std::vector<float> x = Normal(21 + static_cast<std::uint64_t>(columns),
+                                          static_cast<std::size_t>(test.k * columns));
+      ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, test.k, columns), x);
+      ggml_tensor* rows = Place(ggml_mul_mat(c(), w, input));
+      Launched(kg::MulMatBf16Vec(launch(), rows), what);
+      const std::vector<float> got = Download(rows);
+      for (const std::int64_t j : {std::int64_t{0}, columns / 2, columns - 1}) {
+        ggml_tensor* one = Leaf(GGML_TYPE_F32, {test.k, 1, 1, 1},
+                                Address(input) + (input->nb[1] * static_cast<std::uint64_t>(j)));
+        ggml_tensor* single = Place(ggml_mul_mat(c(), w, one));
+        Launched(kg::MulMatBf16Vec(launch(), single), what);
+        const std::vector<float> want = Download(single);
+        const auto from = static_cast<std::ptrdiff_t>(j * test.n);
+        const std::vector<float> column(got.begin() + from,
+                                        got.begin() + from + static_cast<std::ptrdiff_t>(test.n));
+        EXPECT_TRUE(SameBits(column, want)) << what << ": column " << j;
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(RetireCase());
+  }
+  ggml_tensor* w = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, 256, 2048));
+  ggml_tensor* wide = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 256, kg::kRowsMaxColumns + 1));
+  EXPECT_FALSE(kg::MulMatBf16Vec(launch(), Place(ggml_mul_mat(c(), w, wide))).has_value());
 }
 
 TEST_F(SpecRowsTest, SelectedDraftArgmaxMapsBackToOriginalTokenIds) {

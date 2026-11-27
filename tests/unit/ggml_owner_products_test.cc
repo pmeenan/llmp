@@ -237,7 +237,18 @@ TEST(GgmlOwnerProductsTest, UnannotatedAndExplicitVectorPoliciesKeepTheirMeaning
     ASSERT_TRUE(lowered) << Failed(lowered, &kg::KernelFailure::detail).value_or("");
     EXPECT_EQ(Count(*lowered, kg::kMulMatVecFRows), 3U);
   }
-  auto f = Make(std::array{3U});
+  {
+    // 3 * 4 = 12 columns fits within kRowInvariantColumns (32).
+    auto ok = Make(std::array{3U});
+    Plan(ok, registry);
+    ASSERT_TRUE(ok.plan);
+    auto d = Device();
+    d.row_invariant = true;
+    EXPECT_TRUE(Lower(ok, registry, d));
+  }
+  // 9 * 4 = 36 total columns on the unsplit extra product exceeds
+  // kRowInvariantColumns (32), while each owner stays <= 16 columns.
+  auto f = Make(std::array{4U, 4U, 1U});
   Plan(f, registry);
   ASSERT_TRUE(f.plan);
   auto d = Device();

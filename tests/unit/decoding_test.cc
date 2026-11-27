@@ -2482,4 +2482,80 @@ TEST_F(DecodingTest, MixedWaveVerifyRunnerJudgesAndAdvancesAcrossPrefillAndVerif
   EXPECT_EQ(slots().positions(1), 23U);
 }
 
+TEST_F(FourSlotDecodingTest, ExactVerifyBatchesConcurrentOwnersAndRespects32RowCap) {
+  auto decoding = Make(
+      {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {Mtp(3)}, .row_invariant = true});
+  const std::array<std::uint32_t, 4> prompts{40, 41, 42, 43};
+  Prefill(prompts, &decoding);
+
+  const std::size_t from = source_->built().size();
+  const auto unit = Unit(decoding, {0, 1, 2, 3});
+  // 3 joined draft passes + 1 joined row-invariant verify step = 4 steps total.
+  EXPECT_EQ(unit.steps, 4U);
+  for (std::uint32_t slot = 0; slot < 4; ++slot) {
+    ASSERT_FALSE(unit.outcomes[slot].refusal) << unit.outcomes[slot].refusal->what;
+    EXPECT_EQ(unit.outcomes[slot].kept, 4U);
+  }
+  std::uint32_t verify_steps = 0;
+  for (std::size_t i = from; i < source_->built().size(); ++i) {
+    const auto& b = source_->built()[i];
+    if (b.measuring) continue;
+    if (b.shape.phase == pl::Phase::kVerify && b.shape.stage == 0) {
+      ++verify_steps;
+      EXPECT_TRUE(b.shape.row_invariant);
+      EXPECT_EQ(b.shape.read_align, 256U);
+      ASSERT_EQ(b.shape.segments.size(), 4U);
+      EXPECT_EQ(b.shape.rows(), 16U);
+      EXPECT_EQ(b.shape.segments[0].read_cells, 256U);
+      EXPECT_EQ(b.shape.segments[2].read_cells, 256U);
+    }
+  }
+  EXPECT_EQ(verify_steps, 1U);
+
+  // Multi-owner 1-row exact verify (left == 1) still marks row_invariant = true
+  // so peers batch safely under D-092 instead of joining as non-row-invariant.
+  const std::size_t from_one = source_->built().size();
+  const auto one_left = Unit(decoding, {0, 1, 2, 3}, /*left=*/1);
+  EXPECT_EQ(one_left.steps, 1U);
+  for (std::uint32_t slot = 0; slot < 4; ++slot) {
+    ASSERT_FALSE(one_left.outcomes[slot].refusal) << one_left.outcomes[slot].refusal->what;
+    EXPECT_EQ(one_left.outcomes[slot].kept, 1U);
+  }
+  std::uint32_t one_row_verify_steps = 0;
+  for (std::size_t i = from_one; i < source_->built().size(); ++i) {
+    const auto& b = source_->built()[i];
+    if (b.measuring) continue;
+    if (b.shape.phase == pl::Phase::kVerify && b.shape.stage == 0) {
+      ++one_row_verify_steps;
+      EXPECT_TRUE(b.shape.row_invariant);
+      EXPECT_EQ(b.shape.segments.size(), 4U);
+      EXPECT_EQ(b.shape.rows(), 4U);
+    }
+  }
+  EXPECT_EQ(one_row_verify_steps, 1U);
+
+  // WaveComposer naturally splits row-invariant waves that exceed 32 total rows.
+  md::Batching wide_caps = Caps();
+  wide_caps.max_segments = 8;
+  wide_caps.max_step_rows = 4096;
+  auto wide_composer = en::WaveComposer::Make(wide_caps, kContext, 256);
+  ASSERT_TRUE(wide_composer.has_value());
+  std::vector<en::PendingWork> forty_rows;
+  for (std::uint32_t slot = 0; slot < 5; ++slot) {
+    forty_rows.push_back({.slot = slot,
+                          .stage = 0,
+                          .phase = pl::Phase::kVerify,
+                          .past = 40,
+                          .rows = 8,
+                          .outputs = 8,
+                          .row_invariant = true});
+  }
+  const auto split = wide_composer->Compose(forty_rows);
+  ASSERT_EQ(split.steps.size(), 2U);
+  EXPECT_EQ(split.steps[0].shape.segments.size(), 4U);
+  EXPECT_EQ(split.steps[0].shape.rows(), 32U);
+  EXPECT_EQ(split.steps[1].shape.segments.size(), 1U);
+  EXPECT_EQ(split.steps[1].shape.rows(), 8U);
+}
+
 }  // namespace
