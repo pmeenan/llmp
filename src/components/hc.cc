@@ -670,6 +670,18 @@ const ComponentDef& HcMix() {
                     .roles = kSigmoidRoles,
                     .encodings = numerics::kI16WeightEncodings,
                     .when = kSigmoidNumerical},
+      NumericalSite{.semantic = "product.bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kSigmoidRoles,
+                    .encodings = numerics::kAffineEncoding,
+                    .when = kSigmoidNumerical},
+      NumericalSite{.semantic = "product.bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kSinkhornRoles,
+                    .encodings = numerics::kAffineEncoding,
+                    .when = kSinkhornNumerical},
   };
   static const ComponentDef def{
       .kind = "hc.mix",
@@ -704,6 +716,11 @@ const ComponentDef& HcCombine() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProductRoles,
                     .encodings = numerics::kFloatEncodings},
+      NumericalSite{.semantic = "product.bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = numerics::kAffineEncoding},
   };
   static const ComponentDef def{
       .kind = "hc.combine",

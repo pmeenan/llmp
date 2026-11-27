@@ -533,6 +533,53 @@ TEST(NumericalEvidenceScopeTest, EveryScopeNamesDeclaredSitesOfItsSemantic) {
   }
 }
 
+// Prepared qwen4_exp BF16 vector input scopes name declared sites on every
+// listed component and join a synthetic test record, while no active record in
+// ComponentNumericalEvidenceTable() attaches them until GB10 evidence lands.
+TEST(NumericalEvidenceScopeTest, Qwen4ExpBf16VectorInputScopesMatchDeclaredSitesAndJoinTestRecord) {
+  namespace co = llmp::components;
+  constexpr std::array kAffineEnc{fm::Encoding::kAffine};
+  const auto check_scope = [&](std::span<const rt::NumericalEvidenceScope> scope,
+                               std::string_view semantic) {
+    ASSERT_FALSE(scope.empty());
+    const rt::ComponentNumericalEvidence synthetic{
+        .change = llmp::ir::NumericalChange::kBf16VectorProductInput,
+        .semantic = semantic,
+        .report = "test-synthetic",
+        .digest = "0000000000000000000000000000000000000000000000000000000000000000",
+        .device_class = "sm_121",
+        .device_model = "NVIDIA GB10",
+        .arch = 121,
+        .multiprocessors = 48,
+        .encodings = kAffineEnc,
+        .scope = scope,
+        .rows_per_owner = 16,
+        .owners = 4};
+    for (const auto& entry : scope) {
+      std::vector<const co::NumericalSite*> sites;
+      for (const co::ComponentDef* def : co::Catalog())
+        if (def->kind == entry.component)
+          for (const auto& site : def->numerical)
+            if (site.semantic == semantic &&
+                site.change == llmp::ir::NumericalChange::kBf16VectorProductInput)
+              sites.push_back(&site);
+      ASSERT_FALSE(sites.empty()) << entry.component;
+      for (const auto role : entry.roles) {
+        const auto it = std::ranges::find_if(
+            sites, [&](const auto* site) { return std::ranges::contains(site->roles, role); });
+        ASSERT_NE(it, sites.end()) << entry.component << "." << role;
+        EXPECT_TRUE(rt::EvidenceJoinsSite(synthetic, rt::NumericalPipeline::kLlm, **it,
+                                          entry.component, role, fm::Encoding::kAffine,
+                                          NumericalDevice()))
+            << entry.component << "." << role;
+      }
+    }
+  };
+  check_scope(rt::Qwen4ExpBf16VectorInputScope(), "product.bf16_vector_input");
+  check_scope(rt::Qwen4ExpGdnSigmoidBf16VectorInputScope(), "gdn.sigmoid_bf16_vector_input");
+  check_scope(rt::Qwen4ExpSelectedBf16VectorInputScope(), "product.selected_bf16_vector_input");
+}
+
 // The three accepted I16 reports are scoped to exactly the roles their
 // `roles` objects name (no attention.mqa, attention.qsa or embedding.inject).
 TEST(NumericalEvidenceScopeTest, AcceptedI16ReportsKeepTheirNamedRoles) {
@@ -3038,6 +3085,72 @@ TEST(ComponentAdmissionGgufTest, RoutedQ8StillProjectsItsQualifiedRows) {
     }
   }
   EXPECT_TRUE(checked);
+}
+
+// D-126 truth-gate guardrail: without a recorded GB10 evidence bundle for
+// qwen3.8-flash-next-mlx, declaring kBf16VectorProductInput sites on qwen4_exp
+// components (attention.gdn sigmoid, attention.qsa, ffn.moe, hc.mix,
+// hc.combine, residual.ple) grants nothing — zero silent numerical change.
+TEST(ComponentAdmissionGgufTest, Qwen4ExpAffineStaysConservativeWithoutD126Evidence) {
+  namespace co = llmp::components;
+  auto checkpoint = llmp::test_support::Qwen38GgufCheckpoint();
+  const auto bound = llmp::import::NormalizationBound(checkpoint).value();
+  auto normalized =
+      llmp::import::Normalize(std::move(checkpoint), {bound.metadata_bytes, bound.work_units});
+  ASSERT_TRUE(normalized) << normalized.error().ToString();
+  auto source = normalized->canonical();
+  const auto& model = normalized->spec();
+  const auto instances = co::InstancesOf(model, 0).value();
+  constexpr std::array<std::string_view, 6> kQwen4ExpKinds{
+      "attention.gdn", "attention.qsa", "ffn.moe", "hc.mix", "hc.combine", "residual.ple"};
+  std::set<std::uint16_t> qwen4_components;
+  std::set<std::string_view> mutated_kinds;
+  for (const auto& layer : instances.layers) {
+    for (const auto& instance : layer) {
+      if (!std::ranges::contains(kQwen4ExpKinds, instance.def->kind)) continue;
+      qwen4_components.insert(instance.index);
+      for (const auto& binding : instance.ref->weights) {
+        const bool has_bf16_site =
+            std::ranges::any_of(instance.def->numerical, [&](const co::NumericalSite& site) {
+              return site.change == llmp::ir::NumericalChange::kBf16VectorProductInput &&
+                     std::ranges::contains(site.roles, binding.role);
+            });
+        if (!has_bf16_site) continue;
+        const auto tensor =
+            std::ranges::find(source.tensors, binding.tensor, &sp::SourceTensor::name);
+        if (tensor == source.tensors.end()) continue;
+        if (tensor->format.shape.rank >= 2 && (tensor->format.shape.ne[0] % 64U) == 0U) {
+          fm::TensorFormat affine = tensor->format;
+          affine.encoding = fm::Encoding::kAffine;
+          affine.layout = fm::Layout::kSplit;
+          affine.params.bits = 4;
+          affine.params.group = 64;
+          affine.params.scale = fm::AffineScale::kBF16;
+          affine.params.f16_activations = false;
+          affine.params.zero_point = false;
+          if (const auto parts = fm::PartsOf(affine);
+              fm::Validate(affine).has_value() && parts && !parts->parts().empty()) {
+            tensor->format = affine;
+            tensor->part = parts->parts()[0].role;
+            mutated_kinds.insert(instance.def->kind);
+          }
+        }
+      }
+    }
+  }
+  ASSERT_EQ(mutated_kinds.size(), kQwen4ExpKinds.size());
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto facts =
+      rt::AdmittedNumerics(model, source, Origins(), model.Digest(), {.context = 8192, .slots = 4},
+                           0, NumericalDevice(), NumericalFunder(owner));
+  ASSERT_TRUE(facts) << facts.error();
+  if (*facts) {
+    for (const auto& grant : (*facts)->entries()) {
+      if (grant.change != pl::NumericalChange::kBf16VectorProductInput) continue;
+      EXPECT_FALSE(qwen4_components.contains(grant.component))
+          << "unexpected kBf16VectorProductInput grant on qwen4_exp component " << grant.component;
+    }
+  }
 }
 
 }  // namespace

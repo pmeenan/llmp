@@ -728,6 +728,12 @@ const ComponentDef& AttentionGdn() {
                     .roles = kNumericalProductRoles,
                     .encodings = kAffineEncodings,
                     .when = kSiluGate},
+      NumericalSite{.semantic = "gdn.sigmoid_bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = kAffineEncodings,
+                    .when = kSigmoidGate},
   };
   static const ComponentDef def{
       .kind = "attention.gdn",

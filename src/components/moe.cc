@@ -1450,6 +1450,16 @@ const ComponentDef& FfnMoe() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kBf16GluRoles,
                     .encodings = kBf16ResultEncodings},
+      NumericalSite{.semantic = "product.bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = numerics::kAffineEncoding},
+      NumericalSite{.semantic = "product.selected_bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kExpertAnchors,
+                    .roles = kNumericalExpertRoles,
+                    .encodings = numerics::kAffineEncoding},
   };
   static const ComponentDef def{
       .kind = "ffn.moe",

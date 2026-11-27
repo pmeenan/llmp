@@ -764,6 +764,11 @@ const ComponentDef& AttentionQsa() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kI16ProductRoles,
                     .encodings = numerics::kI16WeightEncodings},
+      NumericalSite{.semantic = "product.bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = numerics::kAffineEncoding},
   };
   static const ComponentDef def{
       .kind = "attention.qsa",

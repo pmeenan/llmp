@@ -9777,6 +9777,138 @@ TEST(PlannerPatternCoverageTest, Bf16VectorProductAndGluRequireAffineSplitAndExp
   }
 }
 
+TEST(PlannerPatternCoverageTest, Bf16VectorProductUsesAuthenticatedGrantOnQwen4ExpComponents) {
+  auto prod_cap = Any(ir::Primitive(Op::kMatMul));
+  prod_cap.accepts = [](const ex::CapabilityQuery& q) {
+    if (q.params.size() >= sizeof(ir::ProductParams)) {
+      ir::ProductParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return !q.row_invariant && q.rows <= 16;
+    }
+    return true;
+  };
+  prod_cap.product_arithmetic = +[](const ex::CapabilityQuery& q) {
+    if (q.params.size() >= sizeof(ir::ProductParams)) {
+      ir::ProductParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return ir::ProductArithmetic::kBf16F32;
+    }
+    return ir::ProductArithmetic::kImplementation;
+  };
+  auto glu_cap = Any(ir::Fused(FusedKind::kMatMulGlu));
+  glu_cap.accepts = [](const ex::CapabilityQuery& q) {
+    if (q.params.size() >= sizeof(ir::GluParams)) {
+      ir::GluParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return !q.row_invariant && q.rows <= 16;
+    }
+    return true;
+  };
+  glu_cap.product_arithmetic = +[](const ex::CapabilityQuery& q) {
+    if (q.params.size() >= sizeof(ir::GluParams)) {
+      ir::GluParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return ir::ProductArithmetic::kBf16F32;
+    }
+    return ir::ProductArithmetic::kImplementation;
+  };
+  const auto registry = Registry({Fake("t.product", prod_cap), Fake("t.mmglu", glu_cap)});
+  format::TensorFormat affine{};
+  affine.encoding = Encoding::kAffine;
+  affine.layout = Layout::kSplit;
+  affine.params.bits = 4;
+  affine.params.group = 64;
+  affine.params.scale = format::AffineScale::kBF16;
+  affine.shape = ir::ShapeOf({128, 128});
+
+  // Model a decode step containing a plain projection (e.g. GDN/QSA/HC/PLE/router)
+  // on component 3 and a fused shared-expert SwiGLU on component 5.
+  ir::Builder b;
+  b.SetOwner(0);
+  const auto x = b.Input(F32({128, 4}));
+  b.SetComponent(3);
+  const auto w_plain = b.Weight(affine, ir::WeightRef{.stage = 0, .component = 3, .role = 0});
+  const auto y_plain = b.MatMul(w_plain, x);
+  b.SetComponent(5);
+  const auto w_gate = b.Weight(affine, ir::WeightRef{.stage = 0, .component = 5, .role = 0});
+  const auto w_up = b.Weight(affine, ir::WeightRef{.stage = 0, .component = 5, .role = 1});
+  const auto y_glu = b.Fused(FusedKind::kMatMulGlu, std::array{w_gate, w_up, x},
+                             ir::GluParams{.kind = ir::GluKind::kSwiGlu})[0];
+  b.Output(y_plain);
+  b.Output(y_glu);
+  const ir::Graph g = Finish(b);
+
+  // Without a D-126 grant, both stay on conservative kImplementation (kParts=2).
+  {
+    const auto planned = PlanOf(g.Clone(), registry);
+    EXPECT_TRUE(planned.applied.empty());
+  }
+
+  // With authenticated NumericalQualifications grants, both rewrite to kBf16F32 (kParts=1).
+  constexpr std::array<std::uint8_t, 32> kSource{1};
+  constexpr std::array<std::uint8_t, 32> kSemantic{2};
+  constexpr std::array<std::uint8_t, 32> kEvidence{3};
+  const auto make_grant = [&](std::uint16_t component, std::uint16_t role) {
+    return NumericalQualification{.change = NumericalChange::kBf16VectorProductInput,
+                                  .evidence = kEvidence,
+                                  .source = kSource,
+                                  .semantic = kSemantic,
+                                  .stage = 0,
+                                  .component = component,
+                                  .anchor = ir::Primitive(Op::kMatMul),
+                                  .arch = kDevice.arch,
+                                  .min_rows = 1,
+                                  .max_rows = 16,
+                                  .max_k = 128,
+                                  .max_n = 128,
+                                  .exact_shape = false,
+                                  .weight_role = role};
+  };
+  Policy granted;
+  granted.active_stage = 0;
+  granted.numerical =
+      NumericalQualifications::Bind(
+          std::array{make_grant(3, 0), make_grant(5, 0), make_grant(5, 1)}, kSource, kSemantic)
+          .value();
+  {
+    const auto planned = PlanOf(g.Clone(), registry, granted);
+    ASSERT_EQ(planned.applied.size(), 2U);
+    EXPECT_EQ(planned.applied[0].pattern, "bf16_vector_product");
+    EXPECT_FALSE(planned.applied[0].numerical_candidate);
+    EXPECT_EQ(planned.applied[1].pattern, "bf16_vector_glu");
+    EXPECT_FALSE(planned.applied[1].numerical_candidate);
+    bool saw_plain = false;
+    bool saw_glu = false;
+    for (const auto& node : planned.graph.nodes()) {
+      if (node.key == ir::Primitive(Op::kMatMul)) {
+        EXPECT_EQ(node.Params<ir::ProductParams>().arithmetic, ir::ProductArithmetic::kBf16F32);
+        saw_plain = true;
+      } else if (node.key == ir::Fused(FusedKind::kMatMulGlu)) {
+        EXPECT_EQ(node.Params<ir::GluParams>().arithmetic, ir::ProductArithmetic::kBf16F32);
+        saw_glu = true;
+      }
+    }
+    EXPECT_TRUE(saw_plain);
+    EXPECT_TRUE(saw_glu);
+  }
+
+  // Row-invariant verify plans still refuse even with authenticated grants.
+  {
+    const SelectionView verify_view(registry, kDevice, granted, true, false);
+    const MatchContext ctx(g, verify_view);
+    const auto* pat_prod = FindPattern("bf16_vector_product");
+    const auto* pat_glu = FindPattern("bf16_vector_glu");
+    ASSERT_NE(pat_prod, nullptr);
+    ASSERT_NE(pat_glu, nullptr);
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i) {
+      if (g.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pat_prod->match(ctx, ir::NodeId{i}));
+      if (g.node(ir::NodeId{i}).key == ir::Fused(FusedKind::kMatMulGlu))
+        EXPECT_FALSE(pat_glu->match(ctx, ir::NodeId{i}));
+    }
+  }
+}
+
 TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs) {
   std::vector implementations{
       Fake("t.product", Any(ir::Primitive(Op::kMatMul))),

@@ -273,6 +273,17 @@ constexpr std::array kMoeGluBf16Scope{Scope{"ffn.moe", Roles(kGluGateUp)}};
 constexpr std::array kBf16VectorInputScope{
     Scope{"attention.dense", Roles(kDenseProducts)}, Scope{"attention.gdn", Roles(kGdnProducts)},
     Scope{"ffn.glu", Roles(kGlu)}, Scope{"head.linear", Roles(kHeadWeight)}};
+// Prepared qwen4_exp scopes for single-part BF16 affine vector decode. Kept
+// separate from kBf16VectorInputScope (which belongs to kF12MlxReport on
+// Qwen3.8-27B-MLX-4bit) so qwen3.8-flash-next-mlx receives no grant until its
+// own GB10 D-126 quality gate report is recorded.
+constexpr std::array kQwen4ExpBf16VectorInputScope{
+    Scope{"attention.qsa", Roles(kQsaProducts)}, Scope{"ffn.moe", Roles(kMoeProducts)},
+    Scope{"hc.mix", Roles(kHcProducts)}, Scope{"hc.combine", Roles(kHcInject)},
+    Scope{"residual.ple", Roles(kPle)}};
+constexpr std::array kQwen4ExpGdnSigmoidBf16VectorInputScope{
+    Scope{"attention.gdn", Roles(kGdnProducts)}};
+constexpr std::array kQwen4ExpSelectedBf16VectorInputScope{Scope{"ffn.moe", Roles(kExperts)}};
 constexpr std::string_view kG4Nv26Pf2Report = "docs/experiments/m35-g4nv26/README.md";
 constexpr std::string_view kG4Nv26Pf2Digest =
     "0c3d15c3e2997fb188460c41e90209e074eb72561f4819d6b0d7b3f6216e16dc";
@@ -800,6 +811,15 @@ constexpr std::array kEvidence{
 }  // namespace
 
 std::span<const ComponentNumericalEvidence> ComponentNumericalEvidenceTable() { return kEvidence; }
+std::span<const NumericalEvidenceScope> Qwen4ExpBf16VectorInputScope() {
+  return kQwen4ExpBf16VectorInputScope;
+}
+std::span<const NumericalEvidenceScope> Qwen4ExpGdnSigmoidBf16VectorInputScope() {
+  return kQwen4ExpGdnSigmoidBf16VectorInputScope;
+}
+std::span<const NumericalEvidenceScope> Qwen4ExpSelectedBf16VectorInputScope() {
+  return kQwen4ExpSelectedBf16VectorInputScope;
+}
 bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t head_dim) {
   return std::ranges::any_of(kEvidence, [&](const auto& evidence) {
     return evidence.pipeline == NumericalPipeline::kImage &&

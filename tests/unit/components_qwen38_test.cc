@@ -451,7 +451,7 @@ TEST(ComponentsQwen38Test, GdnOutputGateIsExplicitAndDoesNotInheritSigmoidEviden
       const bool silu_only = (site.change == ir::NumericalChange::kBf16ProductInputAndResult &&
                               site.encodings.front() == Encoding::kFp8Scaled) ||
                              (site.change == ir::NumericalChange::kBf16VectorProductInput &&
-                              site.encodings.front() == Encoding::kAffine);
+                              site.semantic == "product.bf16_vector_input");
       EXPECT_EQ(NumericalSiteApplies(site, *in, ir::Primitive(ir::Op::kMatMul), site.roles.front(),
                                      site.encodings.front()),
                 std::string_view(gate) == (silu_only ? "silu" : "sigmoid"));
@@ -464,6 +464,64 @@ TEST(ComponentsQwen38Test, GdnOutputGateIsExplicitAndDoesNotInheritSigmoidEviden
   invalid.params.push_back(P("output_gate", N("relu")));
   std::ranges::sort(invalid.params, {}, &Param::name);
   EXPECT_FALSE(MakeInstance(invalid, kFacts, Site::kLayer, 0, 1));
+}
+
+TEST(ComponentsQwen38Test, Qwen4ExpBf16VectorProductSitesApplyToAffineWeightsOnly) {
+  auto has_site = [](const Instance& in, ir::OpKey anchor, std::string_view semantic,
+                     std::string_view role, Encoding encoding) {
+    return std::ranges::any_of(in.def->numerical, [&](const NumericalSite& site) {
+      return site.change == ir::NumericalChange::kBf16VectorProductInput &&
+             site.semantic == semantic && NumericalSiteApplies(site, in, anchor, role, encoding);
+    });
+  };
+  const auto gdn = MakeInstance(Gdn(), kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(gdn) << (gdn ? "" : gdn.error());
+  for (const auto role : {"qkv", "gate", "beta", "alpha", "output"}) {
+    EXPECT_TRUE(has_site(*gdn, ir::Primitive(ir::Op::kMatMul), "gdn.sigmoid_bf16_vector_input",
+                         role, Encoding::kAffine))
+        << role;
+    EXPECT_FALSE(has_site(*gdn, ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input", role,
+                          Encoding::kAffine))
+        << role;
+    EXPECT_FALSE(has_site(*gdn, ir::Primitive(ir::Op::kMatMul), "gdn.sigmoid_bf16_vector_input",
+                          role, Encoding::kBF16))
+        << role;
+  }
+
+  // Catalog-level check for attention.qsa, ffn.moe, hc.mix, hc.combine, and residual.ple.
+  const auto find_def = [](std::string_view kind) -> const ComponentDef* {
+    for (const ComponentDef* def : Catalog())
+      if (def->kind == kind) return def;
+    return nullptr;
+  };
+  const auto check_def = [&](std::string_view kind, ir::OpKey anchor, std::string_view semantic,
+                             std::initializer_list<std::string_view> roles) {
+    const ComponentDef* def = find_def(kind);
+    ASSERT_NE(def, nullptr) << kind;
+    for (const auto role : roles) {
+      EXPECT_TRUE(std::ranges::any_of(
+          def->numerical,
+          [&](const NumericalSite& site) {
+            return site.change == ir::NumericalChange::kBf16VectorProductInput &&
+                   site.semantic == semantic && std::ranges::contains(site.anchors, anchor) &&
+                   std::ranges::contains(site.roles, role) &&
+                   std::ranges::contains(site.encodings, Encoding::kAffine) &&
+                   !std::ranges::contains(site.encodings, Encoding::kBF16);
+          }))
+          << kind << "." << role;
+    }
+  };
+  check_def("attention.qsa", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input",
+            {"q", "k", "v", "output", "indexer_qk", "indexer_q", "indexer_k"});
+  check_def("ffn.moe", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input",
+            {"gate", "up", "down", "router", "shared_gate"});
+  check_def("ffn.moe", ir::Primitive(ir::Op::kMatMulId), "product.selected_bf16_vector_input",
+            {"gate_up_experts", "gate_experts", "up_experts", "down_experts"});
+  check_def("hc.mix", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input",
+            {"down", "up", "fn"});
+  check_def("hc.combine", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input", {"inject"});
+  check_def("residual.ple", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input",
+            {"key", "value"});
 }
 
 TEST(ComponentsQwen38Test, GatedDeltaNetMatchesItsReference) {

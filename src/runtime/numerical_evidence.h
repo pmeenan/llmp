@@ -75,6 +75,12 @@ struct ComponentNumericalEvidence {
 // NOLINTEND(readability-redundant-member-init)
 
 std::span<const ComponentNumericalEvidence> ComponentNumericalEvidenceTable();
+// Prepared D-126 component/role scopes for qwen4_exp MLX affine BF16 vector
+// decode (not yet attached to any ComponentNumericalEvidence record until a
+// real GB10 quality gate report is recorded).
+std::span<const NumericalEvidenceScope> Qwen4ExpBf16VectorInputScope();
+std::span<const NumericalEvidenceScope> Qwen4ExpGdnSigmoidBf16VectorInputScope();
+std::span<const NumericalEvidenceScope> Qwen4ExpSelectedBf16VectorInputScope();
 bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t head_dim);
 bool EvidenceDeviceMatches(const ComponentNumericalEvidence& evidence,
                            const planner::DeviceFacts& device);
