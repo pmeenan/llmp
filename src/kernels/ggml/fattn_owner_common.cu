@@ -204,7 +204,12 @@ std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Ca
     if (OwnerGrouped(in)) return call.template operator()<D, D, 1, kOwnerGroup, false, Bounded>();
   }
   if constexpr (D == 256 || D == 512) {
-    if (OwnerGrouped4(in)) return call.template operator()<D, D, 2, 4, false, Bounded>();
+    if (OwnerGrouped4(in)) {
+      const int cols = OwnerCommonGrouped4Columns(in.q->ne[1]);
+      if (cols == 2) return call.template operator()<D, D, 2, 4, false, Bounded>();
+      if (cols == 4) return call.template operator()<D, D, 4, 4, false, Bounded>();
+      return call.template operator()<D, D, 8, 4, false, Bounded>();
+    }
   }
   return in.q->ne[1] <= 8 ? column.template operator()<8>() : column.template operator()<32>();
 }
@@ -3128,7 +3133,7 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
     plan.columns = 1;
   } else if (OwnerGrouped4(in)) {
     plan.group = 4;
-    plan.columns = 2;
+    plan.columns = OwnerCommonGrouped4Columns(in.q->ne[1]);
   } else {
     plan.group = 1;
     plan.columns = in.q->ne[1] <= 8 ? 8 : 32;

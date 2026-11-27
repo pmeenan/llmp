@@ -10130,7 +10130,8 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
                                                                                    : 1;
     EXPECT_EQ(geometry->group, expected_group);
     if (expected_group == 4) {
-      const int expected_columns = (sd == 256 || sd == 512) && srows == 1 ? 1 : 2;
+      const int expected_columns =
+          (sd == 256 || sd == 512) && srows == 1 ? 1 : kg::OwnerCommonGrouped4Columns(srows);
       EXPECT_EQ(geometry->columns, expected_columns);
     }
     auto scratch = kg::PlanScratch(launch(), lowered->plan);
@@ -11184,8 +11185,18 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_FALSE(kg::OwnerCommonGroupedDecode(256, 256, 1, 8, 1, 0.0F));  // E2B keeps group-one
   EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(256, 256, 1, 8, 2, 0.0F));
   EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(512, 512, 1, 8, 2, 0.0F));
+  EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(256, 256, 2, 8, 2, 0.0F));
+  EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(256, 256, 5, 8, 2, 0.0F));
+  EXPECT_TRUE(kg::OwnerCommonGrouped4Decode(512, 512, 8, 8, 2, 0.0F));
+  EXPECT_EQ(kg::OwnerCommonGrouped4Columns(1), 2);
+  EXPECT_EQ(kg::OwnerCommonGrouped4Columns(2), 2);
+  EXPECT_EQ(kg::OwnerCommonGrouped4Columns(3), 4);
+  EXPECT_EQ(kg::OwnerCommonGrouped4Columns(4), 4);
+  EXPECT_EQ(kg::OwnerCommonGrouped4Columns(5), 8);
+  EXPECT_EQ(kg::OwnerCommonGrouped4Columns(8), 8);
+  EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 0, 8, 2, 0.0F));
+  EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 9, 8, 2, 0.0F));
   EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 1, 8, 1, 0.0F));
-  EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 2, 8, 2, 0.0F));
   EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(256, 256, 1, 8, 2, 30.0F));
   EXPECT_FALSE(kg::OwnerCommonGrouped4Decode(128, 128, 1, 8, 2, 0.0F));
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4096, 4));

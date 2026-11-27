@@ -194,14 +194,69 @@ __device__ __forceinline__ float Glu(int glu, float gate, float up, float limit)
   return act * (oai ? (up + 1.0f) : up);
 }
 
+// Cold-weight streaming loads for large single-use matrices (> 4 MiB, e.g.
+// 262K-vocab lm_head): on Blackwell (sm_120+), use L1 cache-streaming (.cs)
+// with L2::evict_first policy so streaming the lm_head does not flush resident
+// layer weights and KV cache out of L2 between autoregressive draft passes.
+__device__ __forceinline__ std::uint64_t MakeL2EvictFirstPolicy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  std::uint64_t policy = 0ULL;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+  return policy;
+#else
+  return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ std::uint16_t LoadU16Cold(const void* ptr, std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  std::uint16_t val = 0U;
+  asm volatile("ld.global.cs.L2::cache_hint.u16 %0, [%1], %2;\n"
+               : "=h"(val)
+               : "l"(ptr), "l"(policy));
+  return val;
+#else
+  (void)policy;
+  return *static_cast<const std::uint16_t*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ int LoadIntB2Cold(const void* x, int i32, std::uint64_t policy) {
+  const auto* x16 = static_cast<const std::uint16_t*>(x) + (2 * i32);
+  const std::uint32_t lo = LoadU16Cold(x16 + 0, policy);
+  const std::uint32_t hi = LoadU16Cold(x16 + 1, policy);
+  return static_cast<int>(lo | (hi << 16U));
+}
+
+__device__ __forceinline__ half LoadHalfCold(const half* ptr, std::uint64_t policy) {
+  const std::uint16_t bits = LoadU16Cold(ptr, policy);
+  half h;
+  memcpy(&h, &bits, sizeof(h));
+  return h;
+}
+
+__device__ __forceinline__ std::int8_t LoadS8Cold(const std::int8_t* ptr, std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  std::uint32_t val = 0U;
+  asm volatile("ld.global.cs.L2::cache_hint.s8 %0, [%1], %2;\n"
+               : "=r"(val)
+               : "l"(ptr), "l"(policy));
+  return static_cast<std::int8_t>(val);
+#else
+  (void)policy;
+  return *ptr;
+#endif
+}
+
 // The live tokens' (m of P) dot products over one weight block, row i of
 // `acc`: GGML's vec_dot_*_q8_1 of (kbx, kqs) for each token, the weights
 // loaded and decoded once for IQ2_XS, IQ3_XXS, Q8_0, MXFP4, Q4_K, Q5_K,
 // Q6_K and the legacy Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL formats; each token's
 // arithmetic is the single-token function's.
-template <ggml_type type, int P, int R>
+template <ggml_type type, int P, int R, bool kColdWeights = false>
 __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const (&y)[P], int kby,
-                                         int kbx, int kqs, int m, float (&acc)[P][R], int i) {
+                                         int kbx, int kqs, int m, float (&acc)[P][R], int i,
+                                         std::uint64_t l2_policy = 0ULL) {
   if constexpr (type == GGML_TYPE_IQ2_XS) {
     const block_iq2_xs* bq2 = static_cast<const block_iq2_xs*>(vx) + kbx;
     const int2 q2_packed = make_int2(get_int_b2(bq2->qs, kqs + 0), get_int_b2(bq2->qs, kqs + 1));
@@ -400,9 +455,14 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     int v[VDR_Q8_0_Q8_1_MMVQ];
 #pragma unroll
     for (int l = 0; l < VDR_Q8_0_Q8_1_MMVQ; ++l) {
-      v[l] = get_int_b2(bq8_0->qs, kqs + l);
+      if constexpr (kColdWeights) {
+        v[l] = LoadIntB2Cold(bq8_0->qs, kqs + l, l2_policy);
+      } else {
+        v[l] = get_int_b2(bq8_0->qs, kqs + l);
+      }
     }
-    const float d8_0 = bq8_0->d;
+    const float d8_0 =
+        kColdWeights ? __half2float(LoadHalfCold(&bq8_0->d, l2_policy)) : float(bq8_0->d);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
       if (j < m) {
@@ -530,13 +590,22 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     int vh[VDR_Q6_K_Q8_1_MMVQ];
 #pragma unroll
     for (int l = 0; l < VDR_Q6_K_Q8_1_MMVQ; ++l) {
-      vl[l] = get_int_b2(bq6_K->ql, kqs + l);
-      vh[l] =
-          get_int_b2(bq6_K->qh, ((QI6_K / 4) * (kqs / (QI6_K / 2))) + (kqs % (QI6_K / 4)) + l) >>
-          vh_shift;
+      const int qh_idx = ((QI6_K / 4) * (kqs / (QI6_K / 2))) + (kqs % (QI6_K / 4)) + l;
+      if constexpr (kColdWeights) {
+        vl[l] = LoadIntB2Cold(bq6_K->ql, kqs + l, l2_policy);
+        vh[l] = LoadIntB2Cold(bq6_K->qh, qh_idx, l2_policy) >> vh_shift;
+      } else {
+        vl[l] = get_int_b2(bq6_K->ql, kqs + l);
+        vh[l] = get_int_b2(bq6_K->qh, qh_idx) >> vh_shift;
+      }
     }
-    const std::int8_t* scales = bq6_K->scales + scale_offset;
-    const float d6 = __half2float(bq6_K->d);
+    std::int8_t scales_cold[5];
+    if constexpr (kColdWeights) {
+      scales_cold[0] = LoadS8Cold(bq6_K->scales + scale_offset, l2_policy);
+      scales_cold[4] = LoadS8Cold(bq6_K->scales + scale_offset + 4, l2_policy);
+    }
+    const std::int8_t* scales = kColdWeights ? scales_cold : (bq6_K->scales + scale_offset);
+    const float d6 = __half2float(kColdWeights ? LoadHalfCold(&bq6_K->d, l2_policy) : bq6_K->d);
 #pragma unroll
     for (int j = 0; j < P; ++j) {
       if (j < m) {
@@ -653,7 +722,8 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
 // else the block's W warps stride R rows' blocks together and reduce
 // through shared memory, as GGML's MMVQ does. Each (token, row) sum takes
 // the same arithmetic whatever else the block computes.
-template <ggml_type type, int R, int W, int P, bool kGlu, bool kWarpRows, bool kBias = false>
+template <ggml_type type, int R, int W, int P, bool kGlu, bool kWarpRows, bool kBias = false,
+          bool kColdWeights = false>
 __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
@@ -685,7 +755,8 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   // Dense and grouped products name their matrix by grid row y (a
   // group's, at the group stride).
   const int dense_expert = static_cast<int>(blockIdx.y);
-  if (PrefetchesBeforeWait() && a.ids == nullptr && (!kWarpRows || row0 < nrows)) {
+  if (!kColdWeights && PrefetchesBeforeWait() && a.ids == nullptr &&
+      (!kWarpRows || row0 < nrows)) {
     const int kbx0 = stride_id / (qi / vdr);
     if (kbx0 < a.ncols_x / qk) {
       const int base = (dense_expert * a.stride_expert) + (row0 * a.stride_row);
@@ -756,6 +827,7 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   }
   const int blocks_per_row = a.ncols_x / qk;
   const int kbx_offset = (expert * a.stride_expert) + (row0 * a.stride_row);
+  const std::uint64_t l2_policy = kColdWeights ? MakeL2EvictFirstPolicy() : 0ULL;
 
   for (int p = 0; p < n; p += P) {
     const int m = min(P, n - p);
@@ -770,7 +842,7 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
     for (int kbx = stride_id / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
       const int kby = kbx * (qk / QK8_1);
       const int kqs = vdr * (stride_id % (qi / vdr));
-      if constexpr (PrefetchesOnDevice(type)) {
+      if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
         // GGML's MMVQ on the GB10: start the weight loads two iterations
         // ahead into L2.
         const int ahead = kbx + (2 * blocks_per_iter);
@@ -789,10 +861,11 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
       }
 #pragma unroll
       for (int i = 0; i < R; ++i) {
-        DotMulti<type, P, R>(wbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, m, tmp, i);
+        DotMulti<type, P, R, kColdWeights>(wbase, y, kby, kbx_offset + (i * a.stride_row) + kbx,
+                                           kqs, m, tmp, i, l2_policy);
         if constexpr (kGlu) {
-          DotMulti<type, P, R>(gbase, y, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, m, tmpg,
-                               i);
+          DotMulti<type, P, R, kColdWeights>(gbase, y, kby, kbx_offset + (i * a.stride_row) + kbx,
+                                             kqs, m, tmpg, i, l2_policy);
         }
       }
     }
@@ -1523,6 +1596,17 @@ void Launch(const VecQDesc& d, cudaStream_t stream) {
   if (d.g != nullptr) {
     ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows, false>, params, d);
   } else {
+    if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && !kWarpRows && W == 4 &&
+                  (R == 4 || R == 1) && (P == 1 || P == 4)) {
+      using base::operator""_MiB;
+      const base::Bytes weight_bytes(static_cast<std::uint64_t>(d.nrows) *
+                                     static_cast<std::uint64_t>(d.stride_row) *
+                                     static_cast<std::uint64_t>(ggml_cuda_type_traits<type>::bs));
+      if (d.ids == nullptr && weight_bytes > 4_MiB) {
+        ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, false, false, true>, params, d);
+        return;
+      }
+    }
     ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, kWarpRows, false>, params, d);
   }
 }
@@ -1722,6 +1806,7 @@ struct Schedule {
   int passes_min = 0, passes_max = INT32_MAX;  // the row's 128-lane passes
   bool unaligned = false;                      // rows not whole 256-value steps only
   int rows_multiple = 1;                       // output rows a multiple of this
+  int rows_min = 0;                            // minimum output rows
   int variant = 0;
 };
 
@@ -1740,6 +1825,18 @@ constexpr Schedule kSchedules[] = {
      .passes_max = 6,
      .rows_multiple = 16,
      .variant = 16},
+    // Large Q8_0 / Q6_K single-token dense projections (e.g. 262K-vocab
+    // lm_head): 4 rows per CTA with 4 warps (variant 10: block r4 w4 p1) cuts
+    // CTA count and Q8_1 activation reads by 4x while preserving the exact
+    // 4-warp K-reduction order of variant 0 / variant 7 / variant 13.
+    {.device = SchedDevice::kAny,
+     .form = SchedForm::kOneSlot,
+     .tokens_max = 1,
+     .types = Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K}),
+     .glu = SchedGlu::kWithout,
+     .rows_multiple = 4,
+     .rows_min = 65536,
+     .variant = 10},
     // The GB10's one-column dense products: four warps a row (variant 0), matching
     // the 4-warp reduction order of multi-column VecQ (variant 7) and MMVQ at
     // 2..4 columns so C1/C2/C4 stay bit-exact through downstream Q8_1 quantizations.
@@ -1843,7 +1940,7 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
         (r.glu == SchedGlu::kWith && d.g == nullptr) ||
         (r.glu == SchedGlu::kWithout && d.g != nullptr) || passes < r.passes_min ||
         passes > r.passes_max || (r.unaligned && d.ncols_x % 256 == 0) ||
-        d.nrows % r.rows_multiple != 0 ||
+        d.nrows % r.rows_multiple != 0 || d.nrows < r.rows_min ||
         (has_bias && r.variant >= 0 && kVariants[r.variant].pass != 1)) {
       continue;
     }
