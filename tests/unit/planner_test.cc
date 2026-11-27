@@ -9873,6 +9873,7 @@ TEST(PlannerPatternCoverageTest, TrellisSiblingProductsMergesTwoOrThreeTrellisDe
   std::vector implementations{
       Fake("t.product", Any(ir::Primitive(Op::kMatMul))),
       Fake("t.multi", Any(ir::Fused(FusedKind::kPreparedProducts))),
+      Fake("t.add", Any(ir::Primitive(Op::kAdd))),
   };
   const auto registry = Registry(std::move(implementations));
   const auto trellis_desc = [](std::uint64_t k, std::uint64_t n, std::uint8_t bits = 3) {
@@ -9900,6 +9901,29 @@ TEST(PlannerPatternCoverageTest, TrellisSiblingProductsMergesTwoOrThreeTrellisDe
   {
     const auto g = make_qkv(4);
     const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "trellis_sibling_products", &Applied::pattern),
+              1);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+  {
+    // Consecutive Q/K/V MatMuls followed by bias adds (attention.dense with
+    // qkv_bias=true) must still fuse via trellis_sibling_products.
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto wq = b.Weight(trellis_desc(512, 1024, 3), W(0));
+    const auto wk = b.Weight(trellis_desc(512, 256, 3), W(1));
+    const auto wv = b.Weight(trellis_desc(512, 256, 3), W(2));
+    const auto bq = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({1024})), W(3));
+    const auto bk = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({256})), W(4));
+    const auto bv = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({256})), W(5));
+    const auto x = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({512, 4})));
+    const auto q = b.MatMul(wq, x);
+    const auto k = b.MatMul(wk, x);
+    const auto v = b.MatMul(wv, x);
+    b.Output(b.Add(q, bq));
+    b.Output(b.Add(k, bk));
+    b.Output(b.Add(v, bv));
+    const auto planned = PlanOf(Finish(b), registry);
     ASSERT_EQ(std::ranges::count(planned.applied, "trellis_sibling_products", &Applied::pattern),
               1);
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());

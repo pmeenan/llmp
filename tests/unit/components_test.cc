@@ -1898,6 +1898,78 @@ TEST(ComponentsTest, Q8CacheReferenceUsesBlockStateAcrossRingAndOwners) {
   }
 }
 
+TEST(ComponentsTest, AttentionQkvBiasEmitsConsecutiveQkvMatMuls) {
+  auto component = Attention(0, 0.0, false, "neox", "pre");
+  component.params.push_back(P("qkv_bias", true));
+  std::ranges::sort(component.params, {}, &Param::name);
+  const auto instance = MakeInstance(component, kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(instance) << instance.error();
+  auto formats = AttentionFormats(Encoding::kF32);
+  formats.push_back(Vector(formats[1].shape.ne[1]));
+  formats.push_back(Vector(formats[2].shape.ne[1]));
+  formats.push_back(Vector(formats[3].shape.ne[1]));
+  const std::array<std::uint64_t, 2> cells{32, 32};
+  const auto built = BuildComponent(*instance, AttentionSteps(32)[0].shape, formats, cells);
+  ASSERT_TRUE(built) << built.error();
+  const auto& graph = built->step.graph;
+  std::vector<std::uint32_t> qkv_matmuls;
+  for (std::uint32_t i = 0; i < graph.nodes().size(); ++i) {
+    const auto& node = graph.node(ir::NodeId{i});
+    if (node.key == ir::Primitive(ir::Op::kMatMul)) {
+      qkv_matmuls.push_back(i);
+      if (qkv_matmuls.size() == 3) break;
+    }
+  }
+  ASSERT_EQ(qkv_matmuls.size(), 3U);
+  // Q, V, K MatMuls must have no intervening bias Add or output readers
+  // (only lazy Weight nodes) so sibling product patterns
+  // (trellis_sibling_products, affine_sibling_products) can fuse all three.
+  const auto q_out = graph.node(ir::NodeId{qkv_matmuls[0]}).out[0];
+  const auto v_out = graph.node(ir::NodeId{qkv_matmuls[1]}).out[0];
+  for (std::uint32_t i = qkv_matmuls[0] + 1U; i < qkv_matmuls[2]; ++i) {
+    if (i == qkv_matmuls[1]) continue;
+    const auto& between = graph.node(ir::NodeId{i});
+    EXPECT_NE(between.key, ir::Primitive(ir::Op::kAdd));
+    for (const auto s : between.sources()) {
+      EXPECT_NE(s, q_out);
+      EXPECT_NE(s, v_out);
+    }
+  }
+  // All three MatMuls share the same normalized input tensor.
+  const auto x = graph.node(ir::NodeId{qkv_matmuls[0]}).src[1];
+  EXPECT_EQ(graph.node(ir::NodeId{qkv_matmuls[1]}).src[1], x);
+  EXPECT_EQ(graph.node(ir::NodeId{qkv_matmuls[2]}).src[1], x);
+
+  // F16 Q/K/V weights keep each bias Add immediately after its MatMul (no
+  // intervening computed op) so float_mul_mat_add still fuses every bias.
+  auto f16_formats = AttentionFormats(Encoding::kF16);
+  f16_formats.push_back(Vector(f16_formats[1].shape.ne[1]));
+  f16_formats.push_back(Vector(f16_formats[2].shape.ne[1]));
+  f16_formats.push_back(Vector(f16_formats[3].shape.ne[1]));
+  const auto f16_built = BuildComponent(*instance, AttentionSteps(32)[0].shape, f16_formats, cells);
+  ASSERT_TRUE(f16_built) << f16_built.error();
+  const auto& f16_graph = f16_built->step.graph;
+  std::size_t f16_qkv_adjacent = 0;
+  for (std::uint32_t i = 0; i < f16_graph.nodes().size() && f16_qkv_adjacent < 3U; ++i) {
+    const auto& node = f16_graph.node(ir::NodeId{i});
+    if (node.key != ir::Primitive(ir::Op::kMatMul)) continue;
+    const auto out = node.out[0];
+    bool found_add = false;
+    for (std::uint32_t j = i + 1U; j < f16_graph.nodes().size(); ++j) {
+      const auto& after = f16_graph.node(ir::NodeId{j});
+      if (after.key == ir::Primitive(ir::Op::kAdd) && after.src[0] == out) {
+        found_add = true;
+        break;
+      }
+      EXPECT_TRUE(after.key.op == ir::Op::kInput || after.key.op == ir::Op::kWeight ||
+                  after.key.op == ir::Op::kState);
+    }
+    EXPECT_TRUE(found_add);
+    ++f16_qkv_adjacent;
+  }
+  EXPECT_EQ(f16_qkv_adjacent, 3U);
+}
+
 TEST(ComponentsTest, Q8CacheViewsPreserveWholeHeadBlocksAndRefuseUnsupportedGeometry) {
   for (const std::int64_t dim : {64, 128, 256}) {
     auto component = Attention(0, 0.0, false, "neox", "pre");

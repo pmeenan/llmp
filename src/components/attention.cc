@@ -1304,10 +1304,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (src == normalized && out != normalized) padded_norm = out;
       return out;
     };
-    const auto projection = [&](std::uint16_t role, std::uint16_t bias, std::uint64_t logical_n) {
+    const auto raw_projection = [&](std::uint16_t role) {
       const ir::TensorId weight = w(role);
-      ir::TensorId product = SliceTrellisOutput(
-          b, weight, b.MatMul(weight, padded_input(weight, normalized)), logical_n);
+      return b.MatMul(weight, padded_input(weight, normalized));
+    };
+    const auto finish_projection = [&](ir::TensorId raw, std::uint16_t role, std::uint16_t bias,
+                                       std::uint64_t logical_n) {
+      ir::TensorId product = SliceTrellisOutput(b, w(role), raw, logical_n);
       if (d.qkv_bias) product = b.Add(product, w(bias));
       return product;
     };
@@ -1330,9 +1333,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       v_product = b.Cont(b.View(qkv, shape_v, ViewStrides(4, qkvd.nb[1], 0, shape_v),
                                 ((d.heads * q_stride_s) + (d.kv_heads * d.kd)) * 4));
     } else {
-      q_product = projection(kQ, kQBias, d.heads * q_stride_s);
-      k_product = projection(kK, kKBias, d.kv_heads * d.kd);
-      v_product = d.kv_tie ? k_product : projection(kV, kVBias, d.kv_heads * v_dim_s);
+      const bool defer_finish = Desc(b, w(kQ)).format.encoding != Encoding::kF16;
+      if (defer_finish) {
+        const ir::TensorId q_raw = raw_projection(kQ);
+        const ir::TensorId k_raw = raw_projection(kK);
+        const ir::TensorId v_raw = d.kv_tie ? ir::TensorId{} : raw_projection(kV);
+        q_product = finish_projection(q_raw, kQ, kQBias, d.heads * q_stride_s);
+        k_product = finish_projection(k_raw, kK, kKBias, d.kv_heads * d.kd);
+        v_product =
+            d.kv_tie ? k_product : finish_projection(v_raw, kV, kVBias, d.kv_heads * v_dim_s);
+      } else {
+        q_product = finish_projection(raw_projection(kQ), kQ, kQBias, d.heads * q_stride_s);
+        k_product = finish_projection(raw_projection(kK), kK, kKBias, d.kv_heads * d.kd);
+        v_product = d.kv_tie
+                        ? k_product
+                        : finish_projection(raw_projection(kV), kV, kVBias, d.kv_heads * v_dim_s);
+      }
     }
     const ir::TensorId freqs = d.freqs ? w(kRopeFreqs) : ir::TensorId{};
     const auto rotate = [&](ir::TensorId product, std::uint64_t head_count,
@@ -1460,12 +1476,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (src == normalized && out != normalized) padded_norm = out;
     return out;
   };
-  const auto projection = [&](std::uint16_t role, std::uint16_t bias, std::uint64_t logical_n,
-                              ir::TensorId input = ir::TensorId{}) {
+  const auto raw_projection = [&](std::uint16_t role, ir::TensorId input = ir::TensorId{}) {
     const ir::TensorId weight = w(role);
     const ir::TensorId src = input.valid() ? input : normalized;
-    ir::TensorId product =
-        SliceTrellisOutput(b, weight, b.MatMul(weight, padded_input(weight, src)), logical_n);
+    return b.MatMul(weight, padded_input(weight, src));
+  };
+  const auto finish_projection = [&](ir::TensorId raw, std::uint16_t role, std::uint16_t bias,
+                                     std::uint64_t logical_n) {
+    ir::TensorId product = SliceTrellisOutput(b, w(role), raw, logical_n);
     if (d.qkv_bias) product = b.Add(product, w(bias));
     return product;
   };
@@ -1571,14 +1589,42 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                               ((d.heads * q_stride) + (d.kv_heads * d.kd)) * 4));
   }
   if (!d.qkv_fused) {
-    // Emit Q, V, K projections consecutively on their shared inputs so sibling
-    // product patterns (e.g. affine_sibling_products, trellis_sibling_products)
-    // can merge all three without intervening Q reshape/RoPE readers.
-    if (f.stream_needed) q_full = projection(kQ, kQBias, d.heads * q_stride);
-    if (!d.borrowed && !d.shared) {
-      const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
-      v_product = projection(d.kv_tie ? kK : kV, kVBias, d.kv_heads * v_proj_dim, v_input);
-      k_product = d.kv_tie ? v_product : projection(kK, kKBias, d.kv_heads * d.kd, k_input);
+    // Emit Q, V, K projections consecutively on their shared inputs before any
+    // trellis output slicing or bias addition so sibling product patterns (e.g.
+    // affine_sibling_products, trellis_sibling_products) can merge all three
+    // without intervening readers. Keep MatMul+Add adjacent for F16 weights so
+    // float_mul_mat_add (ggml.mul_mat_add.mmvf_fused) still matches each bias.
+    const bool has_kv = !d.borrowed && !d.shared;
+    const bool defer_finish =
+        (f.stream_needed || has_kv) &&
+        Desc(b, w(f.stream_needed ? kQ : (d.kv_tie ? kK : kV))).format.encoding != Encoding::kF16;
+    if (defer_finish) {
+      ir::TensorId q_raw{};
+      ir::TensorId v_raw{};
+      ir::TensorId k_raw{};
+      if (f.stream_needed) q_raw = raw_projection(kQ);
+      if (has_kv) {
+        v_raw = raw_projection(d.kv_tie ? kK : kV, v_input);
+        if (!d.kv_tie) k_raw = raw_projection(kK, k_input);
+      }
+      if (f.stream_needed) q_full = finish_projection(q_raw, kQ, kQBias, d.heads * q_stride);
+      if (has_kv) {
+        const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
+        v_product = finish_projection(v_raw, d.kv_tie ? kK : kV, kVBias, d.kv_heads * v_proj_dim);
+        k_product = d.kv_tie ? v_product : finish_projection(k_raw, kK, kKBias, d.kv_heads * d.kd);
+      }
+    } else {
+      if (f.stream_needed) {
+        q_full = finish_projection(raw_projection(kQ), kQ, kQBias, d.heads * q_stride);
+      }
+      if (has_kv) {
+        const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
+        v_product = finish_projection(raw_projection(d.kv_tie ? kK : kV, v_input),
+                                      d.kv_tie ? kK : kV, kVBias, d.kv_heads * v_proj_dim);
+        k_product = d.kv_tie ? v_product
+                             : finish_projection(raw_projection(kK, k_input), kK, kKBias,
+                                                 d.kv_heads * d.kd);
+      }
     }
   }
   if (f.stream_needed) {
