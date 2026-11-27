@@ -219,8 +219,7 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
   AddMmvqRows(out, format::Encoding::kQ5_0, 5, 8);
   AddMmvqRows(out, format::Encoding::kQ5_1, 5, 8);
   AddMmvqRows(out, format::Encoding::kQ8_0, 5, 8);
-  AddMmvqRows(out, format::Encoding::kQ4_K, 3, 8);
-  // Q5_K at 2..8 rows uses llmp.vecq.dense (VecQMmaKernel on wide shapes, +15% on LM head).
+  // Q4_K and Q5_K at 2..8 rows use llmp.vecq.dense (VecQMmaKernel on wide shapes).
   AddMmvqRows(out, format::Encoding::kQ6_K, 2, 8);
   // Keep C2 (16) and C4 (32) speculative verify of K-quants on GB10 on
   // 8-row-chunked dp4a prepared MMVQ to match C1 (1, 8) and plain C2/C4 (2, 4).

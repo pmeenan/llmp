@@ -177,7 +177,7 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
 
 TEST(GgmlMeasuredRanksTest, RetiringDenseQ8MmvqPreservesPreparedAndOtherEncodings) {
   const auto ranks = llmp::kernels::ggml::MeasuredMmvqRanks();
-  for (const auto encoding : {Encoding::kQ8_0, Encoding::kQ4_K, Encoding::kQ6_K}) {
+  for (const auto encoding : {Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kQ6_K}) {
     for (const std::uint64_t rows : std::array<std::uint64_t, 2>{5, 8}) {
       const std::array operands{ex::OperandFormat{.operand = 0,
                                                   .encoding = encoding,
@@ -200,6 +200,28 @@ TEST(GgmlMeasuredRanksTest, RetiringDenseQ8MmvqPreservesPreparedAndOtherEncoding
                 encoding != Encoding::kQ8_0);
       EXPECT_EQ(ex::DeviceRank(query, "llmp.mmvq.prepared", ranks), 0U);
     }
+  }
+  // Q4_K at 3..8 rows routes to llmp.vecq.dense (VecQMmaKernel) on GB10 rather than MMVQ.
+  for (const std::uint64_t rows : std::array<std::uint64_t, 2>{5, 8}) {
+    const std::array operands{ex::OperandFormat{.operand = 0,
+                                                .encoding = Encoding::kQ4_K,
+                                                .layout = Layout::kGgmlBlocks,
+                                                .ne = {256, 128, 1, 1}},
+                              ex::OperandFormat{.operand = 1,
+                                                .encoding = Encoding::kF32,
+                                                .layout = Layout::kDense,
+                                                .ne = {256, rows, 1, 1}}};
+    const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
+                                    .operands = operands,
+                                    .rows = rows,
+                                    .k = 256,
+                                    .n = 128,
+                                    .arch = 121,
+                                    .device_class = "sm_121",
+                                    .device_model = "NVIDIA GB10",
+                                    .multiprocessors = 48};
+    EXPECT_FALSE(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value());
+    EXPECT_FALSE(ex::DeviceRank(query, "llmp.mmvq.prepared", ranks).has_value());
   }
 }
 

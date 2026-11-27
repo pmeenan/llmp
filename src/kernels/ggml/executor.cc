@@ -394,7 +394,13 @@ ScopedKeyOf ScopedKeyFor(std::string_view implementation) {
   if (implementation == kFlashAttnOwnersName) return &FlashAttnOwnersScoped;
   if (implementation == kFlashAttnOwnersCommonName) return &FlashAttnOwnersCommonScoped;
   if (implementation == kFlashAttnVec256Name) return &FlashAttnSingleD256Gqa2SplitKScoped;
-  if (implementation == kFlashAttnMmaName) return &FlashAttnSingleD512Gqa8SplitKScoped;
+  if (implementation == kFlashAttnMmaName) {
+    return [](const LaunchContext& launch, const ggml_tensor* node) -> std::optional<ScopedKey> {
+      if (auto key = FlashAttnSingleD512Gqa8SplitKScoped(launch, node)) return key;
+      return FlashAttnSingleMqaSplitKScoped(launch, node);
+    };
+  }
+  if (implementation == kFlashAttnMmaWideName) return &FlashAttnSingleMqaSplitKScoped;
   return nullptr;
 }
 

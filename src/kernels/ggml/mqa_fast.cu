@@ -220,6 +220,7 @@ __global__ void __launch_bounds__(32 * kRouteWarps) RouteKernel(const RouteArgs 
     my_weight = my_weight / fmaxf(sum, a.clamp);
   }
   my_weight *= a.scale;
+  ggml_cuda_pdl_lc();
   if (lane < a.used) {
     if (a.planar_output) {
       const auto at = static_cast<std::ptrdiff_t>(t) * a.used + lane;
@@ -256,6 +257,7 @@ __global__ void CombineKernel(const float4* down, const std::int32_t* route, con
     sum.w += d.w * w;
   }
   const float4 s = shared[(static_cast<std::ptrdiff_t>(t) * n4) + c];
+  ggml_cuda_pdl_lc();
   out[(static_cast<std::ptrdiff_t>(t) * n4) + c] =
       make_float4(sum.x + s.x, sum.y + s.y, sum.z + s.z, sum.w + s.w);
 }
@@ -305,6 +307,7 @@ __global__ void __launch_bounds__(kMixThreads)
       }
     }
   }
+  ggml_cuda_pdl_lc();
   __shared__ float warps[kMixThreads / 32][kMixTokens][kMixes + 1];
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -376,6 +379,7 @@ __global__ void HcMixGeneric(const float* x, const W* fn, float* out, HcFullLayo
     }
     __syncthreads();
   }
+  ggml_cuda_pdl_lc();
 }
 
 template <typename W>
@@ -463,6 +467,7 @@ __global__ void __launch_bounds__(256) CompressKernel(const CompressArgs a) {
       sum += e;
       acc += e * v;
     }
+    ggml_cuda_pdl_lc();
     a.out[(static_cast<std::ptrdiff_t>(b) * a.head) + c] =
         (sum > 0.0f || nonfinite_value) ? acc / sum : 0.0f;
   }
@@ -580,6 +585,7 @@ __global__ void __launch_bounds__(kPreThreads) HcPreKernel(const HcPreArgs a) {
   }
   __syncthreads();
   const float scale = rsqrtf((warps[0] / static_cast<float>(a.width)) + a.rms_eps);
+  ggml_cuda_pdl_lc();
 #pragma unroll
   for (int r = 0; r < kPreMaxPerThread; ++r) {
     const int i = tid + (r * kPreThreads);
@@ -676,6 +682,7 @@ __global__ void HcPreGeneric(const float* partials, const float* x, const float*
       y[i] = y[i] * warps[0] * norm[i];
     __syncthreads();
   }
+  ggml_cuda_pdl_lc();
 }
 
 }  // namespace

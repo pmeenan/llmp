@@ -129,8 +129,6 @@ bool MmvqBand(llmp::format::Encoding e, std::uint64_t rows) {
       return rows >= 2 && rows <= 8;
     case Encoding::kQ8_0:
       return rows >= 5 && rows <= 8;
-    case Encoding::kQ4_K:
-      return rows >= 3 && rows <= 8;
     default:
       return false;
   }
@@ -145,7 +143,7 @@ bool SplitGluBand(llmp::format::Encoding e, std::uint64_t rows, std::uint64_t ou
     case Encoding::kQ8_0:
       return rows >= 5 && rows <= 8;
     case Encoding::kQ4_K:
-      return rows >= 5 && rows <= 8;
+      return !wide && rows >= 5 && rows <= 8;
     default:
       return false;
   }
@@ -1028,9 +1026,9 @@ TEST(GgmlLowerTest, MeasuredRanksPlanMmvqProductsAndSeparateGlus) {
         EXPECT_EQ(separate, 1U);
       } else {
         const bool mmvq = MmvqBand(encoding, rows), split = SplitGluBand(encoding, rows);
-        EXPECT_EQ(upstream, (mmvq ? 1U : 0U) + (split ? 2U : 0U));
+        EXPECT_EQ(upstream, mmvq ? (split ? 3U : 1U) : 0U);
         EXPECT_EQ(mmq, 0U);
-        EXPECT_EQ(vecq, (mmvq ? 0U : 1U) + (split ? 0U : 1U));
+        EXPECT_EQ(vecq, (mmvq ? 0U : 1U) + (split ? (mmvq ? 0U : 2U) : 1U));
         EXPECT_EQ(separate, split ? 1U : 0U);
       }
     }

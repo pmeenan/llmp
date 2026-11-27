@@ -234,6 +234,9 @@ __global__ void __launch_bounds__(128 * R) LidScoreKernel(const LidScoreArgs a) 
       }
     }
     __syncthreads();
+    if (t + 1 == tiles) {
+      ggml_cuda_pdl_lc();
+    }
     // A row's four warps' sums, in order, for the keys it sees.
     for (int i = tid; i < R * kTileKeys; i += kThreads) {
       const int rr = i / kTileKeys;
@@ -437,6 +440,7 @@ __device__ void SelectTopK(const float* s, int n, const KeyOf& key_of, int k, st
     at += __popc(takes);
     equal_seen += __popc(equals);
   }
+  ggml_cuda_pdl_lc();
   for (int j = min(taken, k) + tid; j < k; j += kTopKThreads) {
     out[j] = -1;
   }
@@ -581,6 +585,7 @@ __global__ void __launch_bounds__(kMaskThreads) SelectedMaskKernel(SelectedMaskA
     }
     a.out[static_cast<std::uint64_t>(row) * width + cell] = bits;
   }
+  ggml_cuda_pdl_lc();
 }
 
 // ---------------------------------------------------------------- mask
@@ -623,6 +628,7 @@ __global__ void __launch_bounds__(kMaskThreads) SparseMaskKernel(const SparseMas
     out[c] = v;
   }
   if (a.top == nullptr) {
+    ggml_cuda_pdl_lc();
     return;
   }
   __syncthreads();
@@ -633,6 +639,7 @@ __global__ void __launch_bounds__(kMaskThreads) SparseMaskKernel(const SparseMas
       out[a.cells + key] = zero;
     }
   }
+  ggml_cuda_pdl_lc();
 }
 
 // A decode's few rows over many keys select in two stages (TopKArgs): the

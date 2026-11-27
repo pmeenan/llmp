@@ -554,6 +554,89 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
         acc[j][i] += vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, d6, d8);
       }
     }
+  } else if constexpr (type == GGML_TYPE_Q2_K) {
+    const auto* bq2_K = static_cast<const block_q2_K*>(vx) + kbx;
+    const int bq8_offset = QR2_K * (kqs / QI8_1);
+    const int iqs8 = kqs % QI8_1;
+    int v[VDR_Q2_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int l = 0; l < VDR_Q2_K_Q8_1_MMVQ; ++l) {
+      v[l] = get_int_b4(bq2_K->qs, kqs + l);
+    }
+    const int sc_shift = 8 * (iqs8 / (QI8_1 / 2));
+    int scales[2];
+    scales[0] = get_int_b4(bq2_K->scales, 2 * (kqs / QI8_1) + 0) >> sc_shift;
+    scales[1] = get_int_b4(bq2_K->scales, 2 * (kqs / QI8_1) + 1) >> sc_shift;
+    int vi[QR2_K][VDR_Q2_K_Q8_1_MMVQ];
+    int sc_d[QR2_K];
+    int sc_m[QR2_K];
+#pragma unroll
+    for (int ii = 0; ii < QR2_K; ++ii) {
+      const int sc = scales[ii / 2] >> (16 * (ii % 2));
+      sc_d[ii] = sc & 0xF;
+      sc_m[ii] = (sc >> 4) & 0xF;
+#pragma unroll
+      for (int l = 0; l < VDR_Q2_K_Q8_1_MMVQ; ++l) {
+        vi[ii][l] = (v[l] >> (2 * ii)) & 0x03030303;
+      }
+    }
+    const float2 dm2f = __half22float2(bq2_K->dm);
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      if (j < m) {
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < QR2_K; ++ii) {
+          const block_q8_1* b8 = &y[j][kby] + bq8_offset + ii;
+          int sumi_d = 0;
+          int sumi_m = 0;
+#pragma unroll
+          for (int l = 0; l < VDR_Q2_K_Q8_1_MMVQ; ++l) {
+            const int u = get_int_b4(b8->qs, iqs8 + l);
+            sumi_d = ggml_cuda_dp4a(vi[ii][l], u, sumi_d);
+            sumi_m = ggml_cuda_dp4a(0x01010101, u, sumi_m);
+          }
+          const float d8 = __low2float(b8->ds);
+          sumf_d += d8 * (sumi_d * sc_d[ii]);
+          sumf_m += d8 * (sumi_m * sc_m[ii]);
+        }
+        acc[j][i] += (dm2f.x * sumf_d) - (dm2f.y * sumf_m);
+      }
+    }
+  } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+    const auto* bq2 = static_cast<const block_iq2_xxs*>(vx) + kbx;
+    const int q2 = get_int_b2(bq2->qs, kqs);
+    const auto* aux8 = reinterpret_cast<const std::uint8_t*>(&q2);
+    const std::uint32_t aux32 = get_int_b2(bq2->qs, kqs + 1);
+    int gl[4];
+    int gh[4];
+#pragma unroll
+    for (int k0 = 0; k0 < 8; k0 += 2) {
+      const uint2 grid_pos = (reinterpret_cast<const uint2*>(iq2xxs_grid))[aux8[k0 / 2]];
+      const std::uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
+      const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+      gl[k0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
+      const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+      gh[k0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
+    const int ls = static_cast<int>(aux32 >> 27) | 1;
+    const float dw = __half2float(bq2->d);
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      if (j < m) {
+        const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
+        int sumi = 0;
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+          sumi = ggml_cuda_dp4a(gl[k0 / 2], get_int_b4(b8->qs, k0 + 0), sumi);
+          sumi = ggml_cuda_dp4a(gh[k0 / 2], get_int_b4(b8->qs, k0 + 1), sumi);
+        }
+        sumi = sumi * ls / 8;
+        const float d = dw * __low2float(b8->ds);
+        acc[j][i] += d * static_cast<float>(sumi);
+      }
+    }
   } else {
     constexpr VecDot dot = DotOf(type);
 #pragma unroll
@@ -1699,12 +1782,12 @@ constexpr Schedule kSchedules[] = {
     //   other one-token routed products keep block r2 w4 p1 (v2).
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4}) | kKQuants | Types({GGML_TYPE_Q8_0}),
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_0}) | kKQuants,
      .rows_multiple = 2,
      .variant = 8},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4}) | kKQuants | Types({GGML_TYPE_Q8_0}),
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_0}) | kKQuants,
      .variant = 9},
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
