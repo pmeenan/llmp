@@ -3132,11 +3132,11 @@ constexpr std::array kApprovals{
     // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
     // passes all 9 comparisons (native-c512/c8/c1 vs exl3-c512 governing and
     // exl3-c0/c8, 4,092 targets) under pre-registered bounds.json; Track 2O D-142 ABBA x 4
-    // (spark-b, t1-moe-exl3-c6502f19-2 @ c6502f19, greedy_ok: true, --equiv-bound 0.01,
-    // docs/experiments/m35-perf-audit/track2o-mimo-exl3-qualify.md): 8/9 faster
-    // (8k_c1_prefill 1.5535x, 8k_c1_decode 1.0081x, 1k_c1_decode 1.0326x, 1k_c2_decode 1.0043x,
-    // all 4 walls 1.2462-1.3334x), only 1k_c4_decode 0.9831x [0.9770, 0.9891] slower; envelope
-    // C4 at 8,192 context as measured.
+    // Track 2S D-142 ABBA x 4 (spark, t1-gptoss-exl3-89225654-2 @ 89225654, greedy_ok: true,
+    // --equiv-bound 0.01, docs/experiments/m35-perf-audit/track2s-gptoss-exl3-qualify.md):
+    // QUALIFIED (9/9 faster, 0 slower: 8k_c1_prefill 1.5427x, 8k_c1_decode 1.0651x,
+    // 1k_c1/c2/c4_decode 1.0830x/1.0686x/1.0536x [1.0406, 1.0669], walls 1.2948-1.3569x);
+    // envelope C4 at 8,192 context as measured.
     Approval{.name = "gpt-oss-120b-exl3",
              .label = "gpt-oss 120B EXL3",
              .architecture = "gpt-oss",
@@ -3149,7 +3149,7 @@ constexpr std::array kApprovals{
              .max_context = kGptOss120bTrellisContext,
              .max_slots = kGptOss120bTrellisOwners,
              .mapping = &spec::mappings::GptOssMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // MiMo-V2.6-Flash-RL EXL3 2.27 bpw (MIMO-EXL3 + MIMO-EXL3-SPEED,
     // docs/experiments/m35-mimo-exl3/README.md and m35-mimo-exl3-speed/README.md):
     // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
