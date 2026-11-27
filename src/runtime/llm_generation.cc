@@ -245,19 +245,22 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
   }
   const bool need_logits =
       options_.keep_logits || static_cast<bool>(options_.on_logits) || !options_.teacher.empty();
-  const bool speculative =
-      options_.teacher.empty() && model_.SpeculatesFrom(all_, branch_, need_logits);
   // Rows asked for only to be scored may be scored on the device instead
-  // (T6a-3): a plain step's, with no kept rows or teacher.
-  // A tool constraint may plan another token than the drawn one: host rows.
+  // (T6a-3): plain steps and device-sampled verifies, with no kept rows or
+  // teacher. A tool constraint may plan another token than the drawn one:
+  // host rows.
   const bool device_scores = options_.on_logits && options_.on_scores && !options_.keep_logits &&
-                             !options_.tool_sampling && options_.teacher.empty() && !speculative &&
+                             !options_.tool_sampling && options_.teacher.empty() &&
                              certain_rows_ == 0 && options_.score_top <= execution::kSampleTopMost;
+  const bool speculative = options_.teacher.empty() &&
+                           model_.SpeculatesFrom(all_, branch_, need_logits && !device_scores);
   // A greedy drafterless step that proposes nothing may still verify its
   // anchor in a wave, filled to the verify rows (DecodeWork::fill_verify):
   // it reserves a verify's tokens and state as a proposing step does.
   const bool verify_rows =
-      speculative || (certain_rows_ == 0 && !need_logits && model_.FillsVerifyFor(branch_));
+      speculative ||
+      (certain_rows_ == 0 && (!need_logits || (device_scores && model_.samples_on_device())) &&
+       model_.FillsVerifyFor(branch_));
   const auto step_tokens = [&]() -> std::uint32_t {
     if (certain_rows_ != 0) return static_cast<std::uint32_t>(certain_rows_ + 1);
     return verify_rows ? model_.StepTokenBoundFor(branch_, left_, true) : 1U;
@@ -383,7 +386,9 @@ Status Llm::GenerationSession::ApplyChosen(std::int32_t token,
                                            std::optional<execution::TokenScores> scores) {
   base::Check(prepared_ && !speculative_, "applying an unprepared ordinary generation step");
   prepared_ = false;
-  return ApplyTokens({token}, {}, 0, scores ? &*scores : nullptr);
+  return ApplyTokens({token}, {}, 0,
+                     scores ? std::span<const execution::TokenScores>(&*scores, 1)
+                            : std::span<const execution::TokenScores>{});
 }
 
 Status Llm::GenerationSession::ApplyPlain(std::vector<float> row) {
@@ -435,12 +440,15 @@ Status Llm::GenerationSession::ApplyCertain(std::vector<float> row,
 
 Status Llm::GenerationSession::ApplySpeculative(std::vector<std::int32_t> kept,
                                                 std::vector<std::vector<float>> logits,
-                                                std::uint64_t drafted, std::uint64_t filler_kept) {
+                                                std::uint64_t drafted, std::uint64_t filler_kept,
+                                                std::vector<execution::TokenScores> scores) {
   base::Check(prepared_ && speculative_, "applying an unprepared speculative generation step");
   prepared_ = false;
   out_.drafted += drafted;
   if (kept.empty() || kept.size() > left_ ||
-      ((options_.keep_logits || options_.on_logits) && logits.size() != kept.size())) {
+      (options_.keep_logits && logits.size() != kept.size()) ||
+      (options_.on_logits && logits.size() != kept.size() &&
+       (!options_.on_scores || scores.size() != kept.size()))) {
     // Refuse a broken runner contract before indexing borrowed rows.
     // The completed verify still retires its owed commit/restore.
     constexpr std::string_view reason =
@@ -454,13 +462,13 @@ Status Llm::GenerationSession::ApplySpeculative(std::vector<std::int32_t> kept,
   }
   // A filled verify's kept filler is reply, not accepted drafts.
   out_.accepted += kept.size() - 1 - std::min<std::uint64_t>(filler_kept, kept.size() - 1);
-  return ApplyTokens(std::move(kept), std::move(logits));
+  return ApplyTokens(std::move(kept), std::move(logits), 0, scores);
 }
 
 Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
                                            std::vector<std::vector<float>> logits,
                                            std::size_t known,
-                                           const execution::TokenScores* scores) {
+                                           std::span<const execution::TokenScores> scores) {
   // User callbacks may reenter the model. Its partially published token
   // batch is not an independently completed peer until this method returns.
   struct Publishing {
@@ -511,8 +519,8 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
     }
     if (options_.on_logits) {
       // The device's scores for a device-scored row (T6a-3), else its row.
-      if (scores != nullptr && kept.size() == 1 && options_.on_scores) {
-        if (!options_.on_scores(token, *scores)) out_.cancelled = true;
+      if (i < scores.size() && options_.on_scores) {
+        if (!options_.on_scores(token, scores[i])) out_.cancelled = true;
       } else if (i < logits.size()) {
         if (!options_.on_logits(token, logits[i])) out_.cancelled = true;
       } else {
@@ -605,8 +613,13 @@ Status Llm::GenerationSession::RunScalarStep(bool defer_capacity) {
     ++model_.wave_forms_[1].lone_plain;
     model_.calibration_samples_.DecodeStep(step->position, 1.0, Seconds(Clock::now() - started));
     std::vector<std::vector<float>> logits;
-    if (step->need_logits) logits.push_back(std::move(unit.row));
-    return ApplySpeculative({*token}, std::move(logits), 0);
+    std::vector<execution::TokenScores> scores;
+    if (unit.scores) {
+      scores.push_back(std::move(*unit.scores));
+    } else if (step->need_logits) {
+      logits.push_back(std::move(unit.row));
+    }
+    return ApplySpeculative({*token}, std::move(logits), 0, 0, std::move(scores));
   }
   if (step->speculative && !step->forced) {
     std::vector<std::int32_t> kept;
@@ -756,7 +769,8 @@ Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool
         std::ignore = unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits));
       } else if (unit.step.speculative) {
         std::ignore = unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
-                                                     unit.drafted, unit.filler_kept);
+                                                     unit.drafted, unit.filler_kept,
+                                                     std::move(unit.kept_scores));
       } else if (unit.chosen) {
         std::ignore = unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores));
       } else {

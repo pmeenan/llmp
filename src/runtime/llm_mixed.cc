@@ -190,8 +190,9 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
     else if (unit.step.forced)
       std::ignore = unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits));
     else if (unit.step.speculative)
-      std::ignore = unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
-                                                   unit.drafted, unit.filler_kept);
+      std::ignore =
+          unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits), unit.drafted,
+                                         unit.filler_kept, std::move(unit.kept_scores));
     else if (unit.chosen)
       std::ignore = unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores));
     else

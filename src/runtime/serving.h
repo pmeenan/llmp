@@ -473,8 +473,9 @@ struct GenerateOptions {
   std::function<bool(std::int32_t, std::span<const float>)> on_logits = nullptr;
   // With on_logits: a generated token's scores as execution::ScoreToken
   // gives them for `score_top` top scores (at most execution::kSampleTopMost),
-  // when its plain step scores the row on the device (T6a-3; the device
-  // sampler's record): on_logits gets the rows the host scores instead.
+  // when its plain step or device-sampled verify scores the row on the device
+  // (T6a-3; the device sampler's record): on_logits gets the rows the host
+  // scores instead.
   std::function<bool(std::int32_t, const execution::TokenScores&)> on_scores = nullptr;
   std::uint32_t score_top = 0;
   // A scoring diagnostic (teacher forcing): the generation's first tokens
@@ -1516,7 +1517,8 @@ class Llm : public Served {
                        std::optional<execution::TokenScores> scores = std::nullopt);
     Status ApplyCertain(std::vector<float> row, std::vector<std::vector<float>> logits);
     Status ApplySpeculative(std::vector<std::int32_t> kept, std::vector<std::vector<float>> logits,
-                            std::uint64_t drafted, std::uint64_t filler_kept = 0);
+                            std::uint64_t drafted, std::uint64_t filler_kept = 0,
+                            std::vector<execution::TokenScores> scores = {});
     // A failed submitted step: prefix_valid requires an independently proven
     // prefix at Step::position. False invalidates history; neither proves retirement.
     Status FailStep(std::string error, bool prefix_valid = false);
@@ -1540,7 +1542,7 @@ class Llm : public Served {
     // Ends a deferred capacity refusal as an undeferred one would have.
     void EndRefused();
     Status ApplyTokens(std::vector<std::int32_t> kept, std::vector<std::vector<float>> logits,
-                       std::size_t known = 0, const execution::TokenScores* scores = nullptr);
+                       std::size_t known = 0, std::span<const execution::TokenScores> scores = {});
     void Close();
 
     Llm& model_;
@@ -1671,6 +1673,8 @@ class Llm : public Served {
     std::vector<float> row;
     std::vector<std::int32_t> kept;
     std::vector<std::vector<float>> logits;
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::vector<execution::TokenScores> kept_scores = {};
     std::uint64_t drafted = 0;
     // Kept tokens a filled verify's filler rows produced (fill_verify): real
     // tokens of the reply, but not accepted drafts.
@@ -2266,8 +2270,11 @@ class Llm : public Served {
   std::array<bool, kMaxBranches> verify_tokens_{};
   // A verify drawn by the device sampler, a record a row (SampSpec).
   std::array<bool, kMaxBranches> verify_sampled_{};
+  // With verify_sampled_: the top-k score count requested on the device (0: none).
+  std::array<std::uint32_t, kMaxBranches> verify_score_top_{};
   SampledSpeculation sampled_spec_ = SampledSpeculation::kAuto;
   std::array<std::vector<std::vector<float>>, kMaxBranches> verified_rows_{};
+  std::array<std::vector<execution::TokenScores>, kMaxBranches> verified_scores_{};
   std::array<std::vector<DraftProposalMeta>, kMaxBranches> draft_proposals_{};
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
   std::unique_ptr<execution::DraftCalibrationLog> draft_calibration_;

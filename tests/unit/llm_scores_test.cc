@@ -456,6 +456,76 @@ TEST_F(LlmScores, DeviceScoredLogprobsComeFromTheirRecords) {
   EXPECT_EQ(llm_->counts().sampled_tokens, 0U);
 }
 
+// T6a-3: speculative verify waves (and plain waves chosen under a speculative
+// model) score logprobs on the device via SampleRecord instead of reading back
+// full logit rows to the host, keeping fill_verify and delivering one
+// TokenScores per kept token.
+TEST_F(LlmScores, DeviceScoredSpeculativeVerifyScoresFromRecords) {
+  device_sampling_ = true;
+  auto verify_tops = std::make_shared<std::vector<std::int32_t>>();
+  auto verify_phases = std::make_shared<std::vector<pl::Phase>>();
+  sample_ = [verify_tops, verify_phases](pl::Phase phase, std::int32_t, std::int32_t,
+                                         std::span<const std::int32_t> words, std::int32_t token) {
+    verify_phases->push_back(phase);
+    verify_tops->push_back(words[11]);
+    // Match the fake model's deterministic Chain rule: next token = (token + 1) % kWidth.
+    constexpr auto kWidthI32 = static_cast<std::int32_t>(kWidth);
+    const std::int32_t next = (token + 1) % kWidthI32;
+    llmp::execution::SampleRecord record{.token = next, .rank = 1, .count = 2};
+    record.lse = 2.0;
+    record.logit = 1.5F;
+    record.top[0] = {.id = next, .logit = 1.5F};
+    record.top[1] = {.id = (next + 1) % kWidthI32, .logit = 0.5F};
+    return record;
+  };
+  StartScores(/*speculative=*/true);
+  auto& branch = BranchAt(0);
+  const auto prompt = Prompt(1, 3);
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  std::size_t host_rows = 0;
+  std::vector<std::pair<std::int32_t, llmp::execution::TokenScores>> got_scores;
+  rt::GenerateOptions options;
+  options.max_tokens = 6;
+  options.stop = false;
+  options.on_logits = [&](std::int32_t, std::span<const float>) {
+    ++host_rows;
+    return true;
+  };
+  options.on_scores = [&](std::int32_t tok, const llmp::execution::TokenScores& s) {
+    got_scores.emplace_back(tok, s);
+    return true;
+  };
+  options.score_top = 2;
+  rt::Generation out;
+  auto session = branch.BeginGeneration(last, options, out);
+  ASSERT_TRUE(session);
+  while (!(*session)->done()) {
+    std::array<rt::Llm::GenerationSession*, 1> live{session->get()};
+    ASSERT_TRUE(llm_->RunGenerationWave(live));
+  }
+  ASSERT_TRUE((*session)->Finish());
+  ASSERT_EQ(out.tokens.size(), 6U);
+  // First token comes from prefill's host row; all 5 generated decode/verify
+  // tokens are scored on the device without host logit readback.
+  EXPECT_EQ(host_rows, 1U);
+  ASSERT_EQ(got_scores.size(), 5U);
+  EXPECT_FALSE(verify_tops->empty());
+  for (const auto top : *verify_tops) EXPECT_EQ(top, 2);
+  EXPECT_TRUE(
+      std::ranges::any_of(*verify_phases, [](pl::Phase p) { return p == pl::Phase::kVerify; }));
+  for (std::size_t i = 0; i < got_scores.size(); ++i) {
+    EXPECT_EQ(got_scores[i].first, out.tokens[i + 1]);
+    EXPECT_DOUBLE_EQ(got_scores[i].second.logprob, -0.5);
+    ASSERT_EQ(got_scores[i].second.top.size(), 2U);
+    EXPECT_EQ(got_scores[i].second.top[0].id, out.tokens[i + 1]);
+    EXPECT_DOUBLE_EQ(got_scores[i].second.top[0].logprob, -0.5);
+    EXPECT_DOUBLE_EQ(got_scores[i].second.top[1].logprob, -1.5);
+  }
+  EXPECT_EQ(llm_->counts().scored_rows, 5U);
+  EXPECT_EQ(llm_->counts().sampled_tokens, 0U);
+}
+
 // T6a-3: a device-scored prompt's chunks force each next prompt token with
 // the asked top; its last row stays the host's when a continuation chooses
 // from it, and is a record past the prompt otherwise.
