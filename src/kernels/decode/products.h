@@ -172,6 +172,8 @@ std::uint64_t PermutedGroupedScratch(std::uint64_t k, std::uint64_t pairs);
 // tensor-core form prepares its input itself, to the same values.
 std::uint64_t AffineVectorScratch(const format::TensorFormat& format, std::uint64_t k,
                                   std::uint64_t rows, bool glu);
+std::uint64_t AffineMultiVectorScratch(const format::TensorFormat& format, std::uint64_t k,
+                                       std::uint64_t rows, std::uint32_t num_projs);
 
 // Decode-shaped: 1 to 16 rows, each weight byte read once.
 Status RunVector(const Product& product, Stream stream);

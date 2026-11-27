@@ -6078,8 +6078,20 @@ TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
     const decode::Weight wk_shared{.format = wk->weight().format, .parts = wk_shared_parts};
     const decode::Weight wv_shared{.format = wv->weight().format, .parts = wv_shared_parts};
 
+    const auto wv_kshared_parts = [&] {
+      std::vector<decode::DevicePart> parts(wv->weight().parts.begin(), wv->weight().parts.end());
+      const decode::DevicePart* ord = nullptr;
+      for (const auto& p : wk->weight().parts)
+        if (p.role == PartRole::kInputOrder) ord = &p;
+      for (auto& p : parts)
+        if (p.role == PartRole::kInputOrder && ord != nullptr) p = *ord;
+      return parts;
+    }();
+    const decode::Weight wv_kshared{.format = wv->weight().format, .parts = wv_kshared_parts};
+
     const std::uint64_t scratch_bytes =
-        decode::AffineVectorScratch(wg->weight().format, kK, 4, true);
+        std::max(decode::AffineVectorScratch(wg->weight().format, kK, 4, true),
+                 decode::AffineMultiVectorScratch(wg->weight().format, kK, 4, 3));
     const Buffer scratch(scratch_bytes);
     const Inputs x_raw = MakeInputs(4, kK, rng_);
     // Round x to BF16 RNE so single-part BF16 MMA matches F32 reference tightly.
@@ -6176,10 +6188,11 @@ TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
         EXPECT_LE(max_diff, 1e-3 * max_mag + 1e-4) << "glu shared=" << shared;
       }
 
-      // 3. RunVectorMulti (3-projection Q/K/V, shared order and distinct orders).
-      for (const bool shared : {true, false}) {
-        const std::array<decode::Weight, 3> ws = {wg->weight(), shared ? wk_shared : wk->weight(),
-                                                  shared ? wv_shared : wv->weight()};
+      // 3. RunVectorMulti (3-projection Q/K/V: 1 shared order, 2 orders Q + shared KV, 3 distinct).
+      for (const int mode : {0, 1, 2}) {
+        const std::array<decode::Weight, 3> ws = {
+            wg->weight(), mode == 0 ? wk_shared : wk->weight(),
+            mode == 0 ? wv_shared : (mode == 1 ? wv_kshared : wv->weight())};
         const std::array<std::uint64_t, 3> outs = {kOutN, 512, 512};
         std::array<std::unique_ptr<Buffer>, 3> y_sep;
         std::array<std::unique_ptr<Buffer>, 3> y_mul;
@@ -6221,7 +6234,7 @@ TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
             max_diff = std::max(max_diff, std::abs(static_cast<double>(a[j]) - b[j]));
             max_mag = std::max(max_mag, std::abs(static_cast<double>(a[j])));
           }
-          EXPECT_LE(max_diff, 1e-3 * max_mag + 1e-4) << "multi shared=" << shared << " proj=" << i;
+          EXPECT_LE(max_diff, 1e-3 * max_mag + 1e-4) << "multi mode=" << mode << " proj=" << i;
         }
       }
     }

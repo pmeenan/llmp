@@ -893,7 +893,7 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<GluGeometry>(&geometry_); g && g->tmpl == Template::kVectorGlu)
       return AffineVectorScratch(g->gate.format, g->k, g->rows, true);
     if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
-      return AffineVectorScratch(g->weights[0].format, g->k, g->rows, false);
+      return AffineMultiVectorScratch(g->weights[0].format, g->k, g->rows, g->num_projs);
     // Act-order weights' other templates (D-133): the gathered input.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && DecoderOf(g->weight.format) == DecoderId::kAffinePermuted)
@@ -909,7 +909,7 @@ class Call final : public SelectedCall {
       return g->tmpl == Template::kVector &&
              AffineVectorScratch(g->weight.format, g->k, g->rows, false) != 0;
     if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
-      return AffineVectorScratch(g->weights[0].format, g->k, g->rows, false) != 0;
+      return AffineMultiVectorScratch(g->weights[0].format, g->k, g->rows, g->num_projs) != 0;
     const auto& g = std::get<GluGeometry>(geometry_);
     return g.tmpl == Template::kVectorGlu &&
            AffineVectorScratch(g.gate.format, g.k, g.rows, true) != 0;

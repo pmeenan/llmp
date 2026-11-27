@@ -374,6 +374,19 @@ std::uint64_t AffineVectorScratch(const format::TensorFormat& format, std::uint6
   return gather + std::max(prepared, AffineStreamKBytes(rows));
 }
 
+std::uint64_t AffineMultiVectorScratch(const format::TensorFormat& format, std::uint64_t k,
+                                       std::uint64_t rows, std::uint32_t num_projs) {
+  const auto id = DecoderOf(format);
+  if (!id || (*id != DecoderId::kAffineSplit && *id != DecoderId::kAffinePermuted)) return 0;
+  const bool permuted = *id == DecoderId::kAffinePermuted;
+  const std::uint64_t gather = !permuted ? 0 : Align256(PermutedProductScratch(k, rows));
+  const std::uint64_t inputs =
+      permuted ? std::clamp<std::uint32_t>(num_projs, 1U, kMaxMultiVectorProjs) : 1U;
+  const std::uint64_t prepared = AffinePreparedBytes(k, rows, inputs);
+  if (prepared == 0) return gather;
+  return gather + std::max(prepared, AffineStreamKBytes(rows));
+}
+
 std::uint64_t PermutedProductScratch(std::uint64_t k, std::uint64_t rows) {
   return rows * k * sizeof(float);
 }
@@ -486,6 +499,7 @@ Status RunVectorMulti(const MultiProduct& p, Stream stream) {
   }
   const bool permuted = first_id == DecoderId::kAffinePermuted;
   std::uint64_t prep_off = 0;
+  std::uint32_t num_orders = 1U;
   if (permuted) {
     const std::uint64_t gather_need = PermutedProductScratch(k, p.rows);
     for (std::uint32_t i = 0U; i < p.num_projs; ++i) {
@@ -497,10 +511,26 @@ Status RunVectorMulti(const MultiProduct& p, Stream stream) {
     a.permuted = true;
     a.gather_scratch = static_cast<float*>(p.scratch);
     prep_off = Align256(gather_need);
+    const std::uint32_t* uniq[kMaxMultiVectorProjs] = {};
+    num_orders = 0U;
+    for (std::uint32_t i = 0U; i < p.num_projs; ++i) {
+      std::uint32_t found = num_orders;
+      for (std::uint32_t u = 0U; u < num_orders; ++u) {
+        if (uniq[u] == a.w[i].input_order) {
+          found = u;
+          break;
+        }
+      }
+      if (found == num_orders) uniq[num_orders++] = a.w[i].input_order;
+      a.order_idx[i] = found;
+    }
+    a.num_orders = num_orders;
   }
-  const std::uint64_t need = AffinePreparedBytes(k, p.rows, 1U);
-  if (p.scratch != nullptr && p.scratch_bytes >= prep_off && p.scratch_bytes - prep_off >= need &&
-      Aligned(p.scratch, 16)) {
+  const std::uint64_t need_all = AffinePreparedBytes(k, p.rows, num_orders);
+  const std::uint64_t need_one = AffinePreparedBytes(k, p.rows, 1U);
+  const std::uint64_t avail = p.scratch_bytes >= prep_off ? p.scratch_bytes - prep_off : 0U;
+  const std::uint64_t need = avail >= need_all ? need_all : need_one;
+  if (p.scratch != nullptr && avail >= need && Aligned(p.scratch, 16)) {
     auto* prep_base = static_cast<std::byte*>(p.scratch) + prep_off;
     bool apart = Apart(prep_base, need, p.x, p.rows * p.x_stride * 4);
     for (std::uint32_t i = 0U; apart && i < p.num_projs; ++i) {

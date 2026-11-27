@@ -353,6 +353,11 @@ struct MultiArgs {
   bool bf16_input_truncation = false;
   bool permuted = false;
   float* gather_scratch = nullptr;
+  // Per-projection index into prepared inputs (0..num_orders-1) when permuted
+  // projections have distinct input_order pointers (deduplicated by pointer).
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
+  std::uint32_t order_idx[kMaxMultiProjs] = {};
+  std::uint32_t num_orders = 1;
 };
 Status LaunchAffineVectorMulti(const MultiArgs& args, Stream stream);
 
