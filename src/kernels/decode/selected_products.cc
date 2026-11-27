@@ -512,8 +512,11 @@ std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
   }
   for (std::uint32_t i = 0; i < num_projs; ++i) {
     if (auto ok = CheckWeight(inputs[i], g.weights[i]); !ok) return std::unexpected(ok.error());
-    if (DecoderOf(g.weights[i].format) != DecoderId::kAffineSplit)
-      return Reject("selected vector_multi requires split affine weights");
+    const auto dec = DecoderOf(g.weights[i].format);
+    if (dec != DecoderId::kAffineSplit && dec != DecoderId::kAffinePermuted)
+      return Reject("selected vector_multi requires split or permuted_split affine weights");
+    if (i > 0 && dec != DecoderOf(g.weights[0].format))
+      return Reject("selected vector_multi weights must share affine layout");
     const auto& wp = g.weights[i].format.params;
     if (wp.bits != 4 || wp.group < 128 || (wp.group % 128) != 0)
       return Reject("selected vector_multi requires 4-bit affine weights with group >= 128");
@@ -910,7 +913,8 @@ class Call final : public SelectedCall {
   bool permuted() const {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
       return DecoderOf(g->weight.format) == DecoderId::kAffinePermuted;
-    if (std::holds_alternative<MultiGeometry>(geometry_)) return false;
+    if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
+      return DecoderOf(g->weights[0].format) == DecoderId::kAffinePermuted;
     const auto& g = std::get<GluGeometry>(geometry_);
     return DecoderOf(g.gate.format) == DecoderId::kAffinePermuted;
   }
@@ -931,7 +935,8 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return 2;
-    if (std::holds_alternative<MultiGeometry>(geometry_)) return 2;
+    if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
+      return DecoderOf(g->weights[0].format) == DecoderId::kAffinePermuted ? 3U * g->num_projs : 2U;
     // The input's conversion (skipped for BF16 input), then a decode and a GEMM per slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm) {
@@ -1029,7 +1034,7 @@ class Call final : public SelectedCall {
         return Reject("the affine prefill GEMM needs the step program's cuBLAS handle");
     } else if (std::holds_alternative<MultiGeometry>(geometry_)) {
       const auto& g = std::get<MultiGeometry>(geometry_);
-      if (bound->tmpl != Template::kVectorMulti)
+      if (bound->tmpl != Template::kVectorMulti || DecoderOf(g.weights[0].format) != bound->gate)
         return Reject("selected vector_multi implementation template mismatch");
       std::array<TensorRef,
                  (kMaxMultiVectorProjs * format::PartList::kMax) + 1 + kMaxMultiVectorProjs>
@@ -1205,6 +1210,8 @@ class Source final : public SelectedSource {
     if (bound->tmpl == Template::kVectorMulti) {
       auto geom = ShapeMulti(node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
+      if (DecoderOf(geom->weights[0].format) != bound->gate)
+        return Reject("vector_multi decoder and format differ");
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
     }
     if (bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||

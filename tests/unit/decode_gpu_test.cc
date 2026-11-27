@@ -6045,6 +6045,189 @@ TEST_F(DecodeGpuTest, AffineVectorMultiMatchesSeparate) {
   run_case(2, {512, 256, 0}, {32, 64, 0}, {384, 135, 0}, true, {1, 3, 4});
 }
 
+TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
+  // Exercises fused act-order gather+prepare (AffinePrepareKernel with order),
+  // single-part BF16/F16 zero-point decode, shared & distinct GLU orders, and
+  // permuted RunVectorMulti across C1/C2/C4 and F16/BF16 scales.
+  // Size K=2048, N=2048 -> 2 MiB codes, triggering sm_121 single-part paths.
+  constexpr std::uint64_t kK = 2048;
+  constexpr std::uint64_t kOutN = 2048;
+  for (const std::uint8_t scale_elem : {std::uint8_t{1}, std::uint8_t{2}}) {
+    const auto wg = Upload(MakeWeight(DecoderId::kAffinePermuted, kK, kOutN, 1, rng_, false,
+                                      scale_elem, 128, 4, true));
+    const auto wu = Upload(MakeWeight(DecoderId::kAffinePermuted, kK, kOutN, 1, rng_, false,
+                                      scale_elem, 128, 4, true));
+    const auto wk = Upload(
+        MakeWeight(DecoderId::kAffinePermuted, kK, 512, 1, rng_, false, scale_elem, 128, 4, true));
+    const auto wv = Upload(
+        MakeWeight(DecoderId::kAffinePermuted, kK, 512, 1, rng_, false, scale_elem, 128, 4, true));
+    // Build a shared-order copy of wu, wk, wv pointing to wg's input_order.
+    const auto share_order = [&](const DeviceWeight& src) {
+      std::vector<decode::DevicePart> parts(src.weight().parts.begin(), src.weight().parts.end());
+      const decode::DevicePart* ord = nullptr;
+      for (const auto& p : wg->weight().parts)
+        if (p.role == PartRole::kInputOrder) ord = &p;
+      for (auto& p : parts)
+        if (p.role == PartRole::kInputOrder && ord != nullptr) p = *ord;
+      return parts;
+    };
+    const auto wu_shared_parts = share_order(*wu);
+    const auto wk_shared_parts = share_order(*wk);
+    const auto wv_shared_parts = share_order(*wv);
+    const decode::Weight wu_shared{.format = wu->weight().format, .parts = wu_shared_parts};
+    const decode::Weight wk_shared{.format = wk->weight().format, .parts = wk_shared_parts};
+    const decode::Weight wv_shared{.format = wv->weight().format, .parts = wv_shared_parts};
+
+    const std::uint64_t scratch_bytes =
+        decode::AffineVectorScratch(wg->weight().format, kK, 4, true);
+    const Buffer scratch(scratch_bytes);
+    const Inputs x_raw = MakeInputs(4, kK, rng_);
+    // Round x to BF16 RNE so single-part BF16 MMA matches F32 reference tightly.
+    std::vector<float> x_bf16 = x_raw.host;
+    for (float& v : x_bf16) {
+      std::uint32_t u = std::bit_cast<std::uint32_t>(v);
+      u = (u + 0x7FFFU + ((u >> 16U) & 1U)) & 0xFFFF0000U;
+      v = std::bit_cast<float>(u);
+    }
+    const Buffer x_dev(x_bf16);
+
+    for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL}) {
+      SCOPED_TRACE(std::format("scale_elem={} rows={}", scale_elem, rows));
+      // 1. Plain RunVector (kAutoRows vs kF32).
+      const Buffer y_ref(rows * kOutN * sizeof(float));
+      const Buffer y_fast(rows * kOutN * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .outputs = kOutN,
+                                     .x = x_dev.as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x_raw.stride,
+                                     .y = y_ref.as<float>(),
+                                     .y_stride = kOutN,
+                                     .scratch = scratch.as<void>(),
+                                     .scratch_bytes = scratch_bytes,
+                                     .vector_path = decode::VectorPath::kF32},
+                                    nullptr)
+                      .has_value());
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .outputs = kOutN,
+                                     .x = x_dev.as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x_raw.stride,
+                                     .y = y_fast.as<float>(),
+                                     .y_stride = kOutN,
+                                     .scratch = scratch.as<void>(),
+                                     .scratch_bytes = scratch_bytes,
+                                     .vector_path = decode::VectorPath::kAutoRows},
+                                    nullptr)
+                      .has_value());
+      {
+        const auto a = y_ref.Get<float>();
+        const auto b = y_fast.Get<float>();
+        double max_diff = 0.0;
+        double max_mag = 1.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+          max_diff = std::max(max_diff, std::abs(static_cast<double>(a[i]) - b[i]));
+          max_mag = std::max(max_mag, std::abs(static_cast<double>(a[i])));
+        }
+        EXPECT_LE(max_diff, 1e-3 * max_mag + 1e-4);
+      }
+
+      // 2. RunVectorGlu (shared order and distinct orders, kAutoRows vs kF32).
+      for (const bool shared : {true, false}) {
+        const decode::Weight& up_w = shared ? wu_shared : wu->weight();
+        const Buffer g_ref(rows * kOutN * sizeof(float));
+        const Buffer g_fast(rows * kOutN * sizeof(float));
+        ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                          .up = up_w,
+                                          .outputs = kOutN,
+                                          .glu = {.kind = llmp::ir::GluKind::kSwiGlu},
+                                          .x = x_dev.as<float>(),
+                                          .rows = rows,
+                                          .x_stride = x_raw.stride,
+                                          .y = g_ref.as<float>(),
+                                          .y_stride = kOutN,
+                                          .scratch = scratch.as<void>(),
+                                          .scratch_bytes = scratch_bytes,
+                                          .vector_path = decode::VectorPath::kF32},
+                                         nullptr)
+                        .has_value());
+        ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                          .up = up_w,
+                                          .outputs = kOutN,
+                                          .glu = {.kind = llmp::ir::GluKind::kSwiGlu},
+                                          .x = x_dev.as<float>(),
+                                          .rows = rows,
+                                          .x_stride = x_raw.stride,
+                                          .y = g_fast.as<float>(),
+                                          .y_stride = kOutN,
+                                          .scratch = scratch.as<void>(),
+                                          .scratch_bytes = scratch_bytes,
+                                          .vector_path = decode::VectorPath::kAutoRows},
+                                         nullptr)
+                        .has_value());
+        const auto a = g_ref.Get<float>();
+        const auto b = g_fast.Get<float>();
+        double max_diff = 0.0;
+        double max_mag = 1.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+          max_diff = std::max(max_diff, std::abs(static_cast<double>(a[i]) - b[i]));
+          max_mag = std::max(max_mag, std::abs(static_cast<double>(a[i])));
+        }
+        EXPECT_LE(max_diff, 1e-3 * max_mag + 1e-4) << "glu shared=" << shared;
+      }
+
+      // 3. RunVectorMulti (3-projection Q/K/V, shared order and distinct orders).
+      for (const bool shared : {true, false}) {
+        const std::array<decode::Weight, 3> ws = {wg->weight(), shared ? wk_shared : wk->weight(),
+                                                  shared ? wv_shared : wv->weight()};
+        const std::array<std::uint64_t, 3> outs = {kOutN, 512, 512};
+        std::array<std::unique_ptr<Buffer>, 3> y_sep;
+        std::array<std::unique_ptr<Buffer>, 3> y_mul;
+        decode::MultiProduct mp{};
+        mp.num_projs = 3;
+        mp.x = x_dev.as<float>();
+        mp.rows = rows;
+        mp.x_stride = x_raw.stride;
+        mp.scratch = scratch.as<void>();
+        mp.scratch_bytes = scratch_bytes;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+          y_sep[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+          y_mul[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+          ASSERT_TRUE(decode::RunVector({.weight = ws[i],
+                                         .outputs = outs[i],
+                                         .x = x_dev.as<float>(),
+                                         .rows = rows,
+                                         .x_stride = x_raw.stride,
+                                         .y = y_sep[i]->as<float>(),
+                                         .y_stride = outs[i],
+                                         .scratch = scratch.as<void>(),
+                                         .scratch_bytes = scratch_bytes,
+                                         .vector_path = decode::VectorPath::kF32},
+                                        nullptr)
+                          .has_value());
+          mp.weights[i] = ws[i];
+          mp.outputs[i] = outs[i];
+          mp.y[i] = y_mul[i]->as<float>();
+          mp.y_stride[i] = outs[i];
+        }
+        auto ms = decode::RunVectorMulti(mp, nullptr);
+        ASSERT_TRUE(ms.has_value()) << ms.error();
+        for (std::uint32_t i = 0; i < 3; ++i) {
+          const auto a = y_sep[i]->Get<float>();
+          const auto b = y_mul[i]->Get<float>();
+          double max_diff = 0.0;
+          double max_mag = 1.0;
+          for (std::size_t j = 0; j < a.size(); ++j) {
+            max_diff = std::max(max_diff, std::abs(static_cast<double>(a[j]) - b[j]));
+            max_mag = std::max(max_mag, std::abs(static_cast<double>(a[j])));
+          }
+          EXPECT_LE(max_diff, 1e-3 * max_mag + 1e-4) << "multi shared=" << shared << " proj=" << i;
+        }
+      }
+    }
+  }
+}
+
 TEST_F(DecodeGpuTest, AffineBiasVectorMatchesF32ReferenceAndIsRowInvariant) {
   for (const std::uint64_t kK : {512ULL, 1024ULL}) {
     for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {

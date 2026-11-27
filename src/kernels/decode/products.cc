@@ -403,33 +403,31 @@ Status RunVector(const Product& p, Stream stream) {
   const auto decoded = DecoderOf(p.weight.format);
   if (!decoded) return Refused("vector: unsupported decoder");
   DecoderId id = *decoded;
-  const float* x = p.x;
-  std::uint64_t x_stride = p.x_stride;
-  if (id == DecoderId::kAffinePermuted) {
+  const bool permuted = id == DecoderId::kAffinePermuted;
+  if (permuted) {
     if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, PermutedProductScratch(op->k, p.rows),
                                p.x, p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
         !ok)
       return ok;
-    auto* g = static_cast<float*>(p.scratch);
-    if (auto ok = GatherInput(*op, p.x, p.rows, p.x_stride, g, stream); !ok) return ok;
     id = DecoderId::kAffineSplit;
-    x = g;
-    x_stride = op->k;
   }
   Args a;
   if (id == DecoderId::kAffineSplit) {
-    const bool permuted = x != p.x;
     a.prepared = PreparedInput(p.scratch, p.scratch_bytes,
                                permuted ? Align256(PermutedProductScratch(op->k, p.rows)) : 0,
                                op->k, p.rows, 1, p.x, p.rows * p.x_stride * 4, p.y,
                                p.rows * p.y_stride * 4, &a.prepared_bytes);
+    if (permuted) {
+      a.order = op->input_order;
+      a.gather_scratch = static_cast<float*>(p.scratch);
+    }
   }
   a.w = *op;
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.rows = static_cast<std::uint32_t>(p.rows);
-  a.x = x;
-  a.x_stride = x_stride;
+  a.x = p.x;
+  a.x_stride = p.x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.vector_path = p.vector_path;
@@ -455,16 +453,24 @@ Status RunVectorMulti(const MultiProduct& p, Stream stream) {
   a.x_stride = p.x_stride;
   a.bf16_input_truncation = p.bf16_input_truncation;
   std::uint64_t k = 0;
+  DecoderId first_id = DecoderId::kAffineSplit;
   for (std::uint32_t i = 0U; i < p.num_projs; ++i) {
     const auto op = OperandOf(p.weights[i]);
     if (!op) return std::unexpected(op.error());
-    if (DecoderOf(p.weights[i].format) != DecoderId::kAffineSplit) {
-      return Refused("vector_multi: requires split affine weights");
+    const auto dec = DecoderOf(p.weights[i].format);
+    if (!dec || (*dec != DecoderId::kAffineSplit && *dec != DecoderId::kAffinePermuted)) {
+      return Refused("vector_multi: requires split or permuted_split affine weights");
     }
     if (i == 0U) {
+      first_id = *dec;
       k = op->k;
-    } else if (op->k != k) {
-      return Refused("vector_multi: all projections must share K");
+    } else {
+      if (*dec != first_id) {
+        return Refused("vector_multi: all projections must share affine layout");
+      }
+      if (op->k != k) {
+        return Refused("vector_multi: all projections must share K");
+      }
     }
     if (p.outputs[i] == 0 || p.first[i] > op->rows || p.outputs[i] > op->rows - p.first[i]) {
       return Refused("vector_multi: output range out of bounds");
@@ -478,11 +484,32 @@ Status RunVectorMulti(const MultiProduct& p, Stream stream) {
     a.y[i] = p.y[i];
     a.y_stride[i] = p.y_stride[i];
   }
+  const bool permuted = first_id == DecoderId::kAffinePermuted;
+  std::uint64_t prep_off = 0;
+  if (permuted) {
+    const std::uint64_t gather_need = PermutedProductScratch(k, p.rows);
+    for (std::uint32_t i = 0U; i < p.num_projs; ++i) {
+      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, gather_need, p.x,
+                                 p.rows * p.x_stride * 4, p.y[i], p.rows * p.y_stride[i] * 4);
+          !ok)
+        return ok;
+    }
+    a.permuted = true;
+    a.gather_scratch = static_cast<float*>(p.scratch);
+    prep_off = Align256(gather_need);
+  }
   const std::uint64_t need = AffinePreparedBytes(k, p.rows, 1U);
-  if (p.scratch != nullptr && p.scratch_bytes >= need &&
-      reinterpret_cast<std::uintptr_t>(p.scratch) % 16U == 0) {
-    a.prepared = p.scratch;
-    a.prepared_bytes = need;
+  if (p.scratch != nullptr && p.scratch_bytes >= prep_off && p.scratch_bytes - prep_off >= need &&
+      Aligned(p.scratch, 16)) {
+    auto* prep_base = static_cast<std::byte*>(p.scratch) + prep_off;
+    bool apart = Apart(prep_base, need, p.x, p.rows * p.x_stride * 4);
+    for (std::uint32_t i = 0U; apart && i < p.num_projs; ++i) {
+      apart = Apart(prep_base, need, p.y[i], p.rows * p.y_stride[i] * 4);
+    }
+    if (apart) {
+      a.prepared = prep_base;
+      a.prepared_bytes = need;
+    }
   }
   return LaunchAffineVectorMulti(a, stream);
 }
@@ -1600,9 +1627,8 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
     return Refused(std::format("vector_glu: no instantiation for gate {} with up {}",
                                DecoderName(g), DecoderName(u)));
   }
-  const float* gx = p.x;
-  const float* ux = p.x;
-  std::uint64_t x_stride = p.x_stride;
+  const std::uint32_t* order = nullptr;
+  const std::uint32_t* order2 = nullptr;
   if (gate_permuted || up_permuted) {
     if (!(gate_permuted && up_permuted))
       return Refused("vector_glu: an act-order weight pairs with another act-order weight");
@@ -1610,23 +1636,21 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
                                p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
         !ok)
       return ok;
-    auto* half = static_cast<float*>(p.scratch);
-    if (auto ok = GatherInput(*gate, p.x, p.rows, p.x_stride, half, stream); !ok) return ok;
-    gx = ux = half;
-    if (up->input_order != gate->input_order) {
-      auto* second = half + (p.rows * gate->k);
-      if (auto ok = GatherInput(*up, p.x, p.rows, p.x_stride, second, stream); !ok) return ok;
-      ux = second;
-    }
-    x_stride = gate->k;
+    order = gate->input_order;
+    if (up->input_order != gate->input_order) order2 = up->input_order;
   }
   Args a;
   if (g == DecoderId::kAffineSplit && u == DecoderId::kAffineSplit) {
-    const std::uint64_t inputs = ux != gx ? 2 : 1;
+    const std::uint64_t inputs = order2 != nullptr ? 2 : 1;
     a.prepared = PreparedInput(p.scratch, p.scratch_bytes,
                                gate_permuted ? Align256(PermutedGluScratch(gate->k, p.rows)) : 0,
                                gate->k, p.rows, inputs, p.x, p.rows * p.x_stride * 4, p.y,
                                p.rows * p.y_stride * 4, &a.prepared_bytes);
+    if (gate_permuted) {
+      a.order = order;
+      a.order2 = order2;
+      a.gather_scratch = static_cast<float*>(p.scratch);
+    }
   }
   a.w = *gate;
   a.w2 = *up;
@@ -1634,9 +1658,9 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   a.first2 = static_cast<std::uint32_t>(p.up_first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.rows = static_cast<std::uint32_t>(p.rows);
-  a.x = gx;
-  a.x2 = ux != gx ? ux : nullptr;  // one input: the kernels read x once
-  a.x_stride = x_stride;
+  a.x = p.x;
+  a.x2 = nullptr;
+  a.x_stride = p.x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.glu = static_cast<std::uint8_t>(p.glu.kind);

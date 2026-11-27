@@ -207,6 +207,12 @@ struct Args {
   // F12-MLX-SPEED: D-126 gated single-part BF16 input rounding for 4-bit
   // bias-mode BF16 affine vector decode (NumericalChange::kBf16VectorProductInput).
   bool bf16_input_truncation = false;
+  // Act-order (D-133) input column orders for fused gather+prepare in
+  // AffinePrepareKernel (when non-null, x is in unpermuted source order;
+  // gather_scratch is used only if a non-prepared fallback runs).
+  const std::uint32_t* order = nullptr;
+  const std::uint32_t* order2 = nullptr;
+  float* gather_scratch = nullptr;
 };
 
 // The affine tensor-core form's prepared input (F11-2d) plus the persistent
@@ -345,6 +351,8 @@ struct MultiArgs {
   void* prepared = nullptr;
   std::uint64_t prepared_bytes = 0;
   bool bf16_input_truncation = false;
+  bool permuted = false;
+  float* gather_scratch = nullptr;
 };
 Status LaunchAffineVectorMulti(const MultiArgs& args, Stream stream);
 

@@ -305,11 +305,11 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
   // FP4 input); + 4 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
   // prepared; nv4bias: the GLU form); + 1 the affine split fused prefill
-  // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED); + 1 the affine split merged
-  // sibling projections (kVectorMulti); + 2 Q1_0 and PQ2_0 prepared Q8 products
-  // (kPreparedQ8Product).
+  // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED); + 2 the affine split and
+  // permuted_split merged sibling projections (kVectorMulti); + 2 Q1_0 and
+  // PQ2_0 prepared Q8 products (kPreparedQ8Product).
   ASSERT_EQ(implementations.size(),
-            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 1 + 1 + 2 -
+            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 1 + 2 + 2 -
                 no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.q1_0.ggml_blocks"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.prepare_q8_rows.q1_0.ggml_blocks"));
@@ -350,7 +350,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // prefill SwiGLU, F12-MLX-SPEED) and its mixed GLU, and
   // affine.permuted_split's five (D-133), and each one's vector and vector_glu tiles by rows
   // (DevThresh), plus affine.split's merged sibling projections (kVectorMulti).
-  EXPECT_EQ((*affine_source)->Implementations().size(), 17U);
+  EXPECT_EQ((*affine_source)->Implementations().size(), 18U);
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.permuted_split"));

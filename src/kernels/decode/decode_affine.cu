@@ -359,16 +359,30 @@ __device__ __forceinline__ float AffineScaleOfMost(std::uint32_t m) {
 // The largest |x| bits of one input row's k values (k / 4 a multiple of
 // nothing in particular), over every thread of the block: each thread a
 // stretch, a warp's maximum, then the block's in `most` (zeroed before).
-__device__ __forceinline__ void AffineRowMost(const float* x, std::uint32_t k,
-                                              std::uint32_t* most) {
-  const auto* xp = reinterpret_cast<const uint4*>(x);
+__device__ __forceinline__ void AffineRowMost(const float* x, std::uint32_t k, std::uint32_t* most,
+                                              const std::uint32_t* order = nullptr) {
   const std::uint32_t k4 = k / 4U;
   std::uint32_t m = 0U;
+  if (order == nullptr) {
+    const auto* xp = reinterpret_cast<const uint4*>(x);
 #pragma unroll 4
-  for (std::uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
-    const uint4 v = __ldg(xp + i);
-    m = max(m, max(max(v.x & 0x7FFFFFFFU, v.y & 0x7FFFFFFFU),
-                   max(v.z & 0x7FFFFFFFU, v.w & 0x7FFFFFFFU)));
+    for (std::uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
+      const uint4 v = __ldg(xp + i);
+      m = max(m, max(max(v.x & 0x7FFFFFFFU, v.y & 0x7FFFFFFFU),
+                     max(v.z & 0x7FFFFFFFU, v.w & 0x7FFFFFFFU)));
+    }
+  } else {
+    const auto* op = reinterpret_cast<const uint4*>(order);
+#pragma unroll 4
+    for (std::uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
+      const uint4 o = __ldg(op + i);
+      const float f0 = o.x < k ? __ldg(x + o.x) : 0.0f;
+      const float f1 = o.y < k ? __ldg(x + o.y) : 0.0f;
+      const float f2 = o.z < k ? __ldg(x + o.z) : 0.0f;
+      const float f3 = o.w < k ? __ldg(x + o.w) : 0.0f;
+      m = max(m, max(max(__float_as_uint(f0) & 0x7FFFFFFFU, __float_as_uint(f1) & 0x7FFFFFFFU),
+                     max(__float_as_uint(f2) & 0x7FFFFFFFU, __float_as_uint(f3) & 0x7FFFFFFFU)));
+    }
   }
   m = __reduce_max_sync(0xFFFFFFFFU, m);
   if ((threadIdx.x & 31U) == 0U) atomicMax(most, m);
@@ -440,7 +454,8 @@ __host__ __device__ constexpr std::uint32_t AffinePrepareBlockChunks() {
 template <class T, int kP, bool kOffset>
 __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
     AffinePrepareKernel(const float* x, const float* x2, std::uint64_t x_stride, std::uint32_t k,
-                        std::uint32_t rows, void* out) {
+                        std::uint32_t rows, void* out, const std::uint32_t* order,
+                        const std::uint32_t* order2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr std::uint32_t kParts = Element2<T>::kParts;
   constexpr bool kScaled = std::is_same_v<T, __half>;
@@ -453,6 +468,7 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
   const std::uint32_t chunks = k / kAffineChunk;
   const AffinePrepared to = AffinePreparedAt(out, k, rows, gridDim.z);
   const float* const xr = (in == 0U ? x : x2) + (static_cast<std::uint64_t>(t) * x_stride);
+  const std::uint32_t* const ord = (in == 0U ? order : order2);
 #if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();  // x is the previous kernel's
   // The product may launch now: it waits for this grid's writes before it
@@ -471,7 +487,7 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
     __shared__ std::uint32_t most;
     if (threadIdx.x == 0U) most = 0U;
     __syncthreads();
-    AffineRowMost(xr, k, &most);
+    AffineRowMost(xr, k, &most, ord);
     __syncthreads();
     scale = AffineScaleOfMost(most);
     if (blockIdx.x == 0U && threadIdx.x == 0U) to.scales[(in * rows) + t] = scale;
@@ -485,17 +501,32 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
     const bool valid = cc < c_end;
     float v[8] = {};
     if (valid) {
-      const auto* xp = reinterpret_cast<const float4*>(xr + (cc * kAffineChunk) + (8U * wq));
-      const float4 v0 = __ldg(xp);
-      const float4 v1 = __ldg(xp + 1);
-      v[0] = v0.x;
-      v[1] = v0.y;
-      v[2] = v0.z;
-      v[3] = v0.w;
-      v[4] = v1.x;
-      v[5] = v1.y;
-      v[6] = v1.z;
-      v[7] = v1.w;
+      const std::uint32_t base_k = (cc * kAffineChunk) + (8U * wq);
+      if (ord == nullptr) {
+        const auto* xp = reinterpret_cast<const float4*>(xr + base_k);
+        const float4 v0 = __ldg(xp);
+        const float4 v1 = __ldg(xp + 1);
+        v[0] = v0.x;
+        v[1] = v0.y;
+        v[2] = v0.z;
+        v[3] = v0.w;
+        v[4] = v1.x;
+        v[5] = v1.y;
+        v[6] = v1.z;
+        v[7] = v1.w;
+      } else {
+        const auto* op = reinterpret_cast<const uint4*>(ord + base_k);
+        const uint4 o0 = __ldg(op);
+        const uint4 o1 = __ldg(op + 1);
+        v[0] = o0.x < k ? __ldg(xr + o0.x) : 0.0f;
+        v[1] = o0.y < k ? __ldg(xr + o0.y) : 0.0f;
+        v[2] = o0.z < k ? __ldg(xr + o0.z) : 0.0f;
+        v[3] = o0.w < k ? __ldg(xr + o0.w) : 0.0f;
+        v[4] = o1.x < k ? __ldg(xr + o1.x) : 0.0f;
+        v[5] = o1.y < k ? __ldg(xr + o1.y) : 0.0f;
+        v[6] = o1.z < k ? __ldg(xr + o1.z) : 0.0f;
+        v[7] = o1.w < k ? __ldg(xr + o1.w) : 0.0f;
+      }
       if constexpr (kScaled) {
 #pragma unroll
         for (int l = 0; l < 8; ++l) v[l] *= scale;
@@ -529,6 +560,8 @@ __global__ void __launch_bounds__(AffinePrepareBlockThreads<T>())
   (void)k;
   (void)rows;
   (void)out;
+  (void)order;
+  (void)order2;
   __trap();
 #endif
 }
@@ -634,7 +667,8 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   // + q), i the lane's word of the chunk, XOR 4 in odd columns so a read's
   // eight lanes of a bank cycle take distinct banks); then (kOffset) each
   // group's input sum, [input][split part][row][a stage's 16 groups].
-  const std::uint32_t inputs = a.x2 != nullptr && a.x2 != a.x ? 2U : 1U;  // AffineInputs
+  const std::uint32_t inputs =
+      ((a.x2 != nullptr && a.x2 != a.x) || (a.order2 != nullptr && a.order2 != a.order)) ? 2U : 1U;
   const std::uint32_t cols = a.rows * kParts;
   const std::uint32_t sub_eff = (kInput == kAffineInputRing) ? kStageChunks : sub;
   const std::uint32_t sub_words = sub_eff * 16U;
@@ -1069,14 +1103,17 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
             } else {
               gv[r] = AffineGroupOf<T>(p, bits, group_of(cc, s));
             }
-          } else if constexpr (std::is_same_v<T, Half1> && kP == 1 && !kOffset) {
-            if (fast_g128_group && p_elem == 1U && p_has_zp) {
+          } else if constexpr ((std::is_same_v<T, Half1> || std::is_same_v<T, __nv_bfloat16>) &&
+                               kP == 1 && !kOffset) {
+            if (fast_g128_group && (p_elem == 1U || p_elem == 2U) && p_has_zp) {
               const float sv =
-                  __half2float(__ushort_as_half(static_cast<unsigned short>(bits.scale)));
+                  (p_elem == 2U)
+                      ? __uint_as_float(bits.scale << 16U)
+                      : __half2float(__ushort_as_half(static_cast<unsigned short>(bits.scale)));
               const std::uint32_t z =
                   p_has_zp_buf ? ((cc & 1U) != 0U ? ((bits.extra >> 4U) & 15U) : (bits.extra & 15U))
                                : 8U;
-              gv[r] = {.s = sv, .o = 0.0f, .centre = Element2<Half1>::kMagic | z | (z << 16U)};
+              gv[r] = {.s = sv, .o = 0.0f, .centre = Element2<T>::kMagic | z | (z << 16U)};
             } else {
               gv[r] = AffineGroupOf<T>(p, bits, group_of(cc, s));
             }
@@ -1287,9 +1324,11 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
                                               // writes
 #endif
 
-  // Fast direct-register epilogue for single-part Half1 (!kGlu, kMt == 1, kNt == 1,
-  // split == 1): avoids the sums SMEM roundtrip and saves one __syncthreads().
-  if constexpr (std::is_same_v<T, Half1> && !kGlu && kMt == 1 && kNt == 1) {
+  // Fast direct-register epilogue for single-part Half1 and zero-point BF16
+  // (!kGlu, kMt == 1, kNt == 1, split == 1): avoids the sums SMEM roundtrip
+  // and saves one __syncthreads().
+  if constexpr ((std::is_same_v<T, Half1> || (std::is_same_v<T, __nv_bfloat16> && !kOffset)) &&
+                !kGlu && kMt == 1 && kNt == 1) {
     if (split == 1U) {
       const bool lead = n0 < a.outputs;
 #if __CUDA_ARCH__ >= 900
@@ -3243,7 +3282,63 @@ bool AffineLaunch(void (*kernel)(Params...), dim3 grid, std::uint32_t bytes, cud
 // 0.92 of the F32 kernel, 3.9x below N 12288's split 1; F11-2b review). A
 // warp keeps at least 4 chunks of K. 0: no split fits the device.
 // Inputs the kernel splits: a GLU's up may read its own.
-std::uint32_t AffineInputs(const Args& a) { return a.x2 != nullptr && a.x2 != a.x ? 2U : 1U; }
+std::uint32_t AffineInputs(const Args& a) {
+  return ((a.x2 != nullptr && a.x2 != a.x) || (a.order2 != nullptr && a.order2 != a.order)) ? 2U
+                                                                                            : 1U;
+}
+
+// Materializes act-order (D-133) permuted inputs into gather_scratch when a
+// product falls back to a kernel that does not fuse gathering into
+// AffinePrepareKernel (e.g. kAffineInputOwn, F32 VectorKernel, or g32 direct).
+template <bool kGlu>
+Status MaterializePermutedInput(Args& a, Stream stream) {
+  if (a.order == nullptr) {
+    if constexpr (kGlu) {
+      if (a.order2 != nullptr) {
+        return std::unexpected("permuted product: gate order required when up order is set");
+      }
+    }
+    return {};
+  }
+  if (a.gather_scratch == nullptr) {
+    return std::unexpected("permuted product: gather_scratch required for fallback path");
+  }
+  if (auto ok = LaunchGatherColumns({.order = a.order,
+                                     .k = a.w.k,
+                                     .x = a.x,
+                                     .rows = a.rows,
+                                     .x_stride = a.x_stride,
+                                     .out = a.gather_scratch},
+                                    stream);
+      !ok) {
+    return ok;
+  }
+  const float* x2_out = nullptr;
+  if constexpr (kGlu) {
+    const bool distinct_order = a.order2 != nullptr && a.order2 != a.order;
+    const bool distinct_x = a.x2 != nullptr && a.x2 != a.x;
+    if (distinct_order || distinct_x) {
+      float* second = a.gather_scratch + (static_cast<std::uint64_t>(a.rows) * a.w.k);
+      if (auto ok = LaunchGatherColumns({.order = a.order2 != nullptr ? a.order2 : a.order,
+                                         .k = a.w.k,
+                                         .x = a.x2 != nullptr ? a.x2 : a.x,
+                                         .rows = a.rows,
+                                         .x_stride = a.x_stride,
+                                         .out = second},
+                                        stream);
+          !ok) {
+        return ok;
+      }
+      x2_out = second;
+    }
+  }
+  a.x = a.gather_scratch;
+  a.x2 = x2_out;
+  a.x_stride = a.w.k;
+  a.order = nullptr;
+  a.order2 = nullptr;
+  return {};
+}
 // F16 tiles prescale each input row by a power of two (its inverse folded
 // into the output), one F32 a row and input after the input's other room.
 template <class T>
@@ -3326,9 +3421,11 @@ std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
   const auto fits = [&](std::uint32_t c) {
     if (c == 1U) return true;
     // Cluster 8 pays 7 cross-SM DSMEM reads; require >= 4 stages/block (16 chunks)
-    // for Half1 so short-K projections (K=8192) stay on cluster 2 while long-K
-    // projections (K>=16384, e.g. down_proj) eliminate their wave tail.
-    if (std::is_same_v<T, Half1> && c >= 8U) return chunks >= c * split * 16U;
+    // for Half1 and zero-point BF16 so short-K projections (K=8192) stay on
+    // cluster 2 while long-K projections (K>=16384, e.g. down_proj) eliminate
+    // their wave tail.
+    if ((std::is_same_v<T, Half1> || (std::is_same_v<T, __nv_bfloat16> && !kOffset)) && c >= 8U)
+      return chunks >= c * split * 16U;
     return chunks >= c * split * 4U;
   };
   const std::uint32_t max_cluster =
@@ -3423,9 +3520,11 @@ bool TryLaunchAffinePersistent(const Args& a, int sms, cudaStream_t s) {
   const auto grid_x = static_cast<std::uint32_t>(std::min<std::uint64_t>(max_ctas, total_iters));
   constexpr std::uint32_t kPrepChunks = AffinePrepareBlockChunks<T>();
   const dim3 prep_grid((a.w.k / kAffineChunk + kPrepChunks - 1U) / kPrepChunks, a.rows, inputs);
-  if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(AffinePrepareKernel<T, kP, kOffset>, prep_grid,
-                                                    0, s, 1U, a.x, inputs == 2U ? a.x2 : a.x,
-                                                    a.x_stride, a.w.k, a.rows, a.prepared))
+  const std::uint32_t* const ord2 = a.order2 != nullptr ? a.order2 : a.order;
+  if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(
+          AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x,
+          (inputs == 2U && a.x2 != nullptr) ? a.x2 : a.x, a.x_stride, a.w.k, a.rows, a.prepared,
+          a.order, ord2))
     return false;
   return AffineLaunch<kPersistWarps * 32U>(AffinePersistentVectorKernel<T, kP, kGlu, kOffset>,
                                            dim3(grid_x, 1U, 1U), smem, s, 1U, a);
@@ -3435,16 +3534,22 @@ template <class T, int kMt, int kP, bool kGlu, bool kOffset>
 Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
   auto* s = static_cast<cudaStream_t>(stream);
   if constexpr (kMt == 1) {
-    // For single-part Half1, AffineVectorKernel with cluster <= 8 eliminates
-    // wave tails without ws_ready spin-waits and runs at 92 regs vs 164 regs
-    // (16-24 us/layer faster on C2/C4 o_proj).
-    if (!std::is_same_v<T, Half1> && AffineDeviceOf().arch == 121 &&
-        TryLaunchAffinePersistent<T, kP, kGlu, kOffset>(a, sms, s)) {
-      return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
+    // For single-part Half1 and zero-point BF16, AffineVectorKernel with
+    // cluster <= 8 eliminates wave tails without ws_ready spin-waits and runs
+    // at 92 regs vs 164 regs (16-24 us/layer faster on C2/C4 o_proj).
+    if constexpr (!std::is_same_v<T, Half1> && !(std::is_same_v<T, __nv_bfloat16> && !kOffset)) {
+      if (AffineDeviceOf().arch == 121 &&
+          TryLaunchAffinePersistent<T, kP, kGlu, kOffset>(a, sms, s)) {
+        return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
+      }
     }
   }
   const std::uint32_t split = AffineSplitOf<T, kMt, kP, kGlu, kOffset>(a, sms);
-  if (split == 0) return LaunchAffineFallback<kGlu>(a, stream);
+  if (split == 0) {
+    Args fb = a;
+    if (auto ok = MaterializePermutedInput<kGlu>(fb, stream); !ok) return ok;
+    return LaunchAffineFallback<kGlu>(fb, stream);
+  }
   constexpr std::uint32_t kWays = kGlu ? 2U : 1U;
   const std::uint32_t tiles = (a.outputs + (16U * kMt) - 1U) / (16U * kMt);
   const std::uint32_t per_block = kAffineWarps / (split * kWays);
@@ -3489,9 +3594,11 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
       const auto product = [&]<int kInput>(std::uint32_t bytes) {
         if (AffinePrepare<T, kMt, kNt, kP, kGlu, kOffset, kInput>() == 0 || bytes > optin)
           return false;
+        const std::uint32_t* const ord2 = a.order2 != nullptr ? a.order2 : a.order;
         if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(
                 AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x,
-                inputs == 2U ? a.x2 : a.x, a.x_stride, a.w.k, a.rows, a.prepared))
+                (inputs == 2U && a.x2 != nullptr) ? a.x2 : a.x, a.x_stride, a.w.k, a.rows,
+                a.prepared, a.order, ord2))
           return false;
         return AffineLaunch(AffineVectorKernel<T, kMt, kNt, kP, kGlu, kOffset, kInput>, grid, bytes,
                             s, cluster, a, split, 0U, kAffineStageChunks);
@@ -3503,24 +3610,29 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
     }
     // The split inputs first, for a stage's chunks if they fit (else two,
     // else one: AffineSplitOf keeps one chunk's room at 16 rows), then the
-    // staged rows.
-    const std::uint32_t parts = AffineInputs(a) * split * a.rows * Element2<T>::kParts;
-    const std::uint32_t sums = (kOffset ? AffineInputs(a) * split * a.rows * 16U * 4U : 0U) +
-                               AffineScaleBytes<T>(AffineInputs(a), a.rows);
+    // staged rows. Check shared memory fit before materializing any act-order
+    // permutation so a failed fit does not enqueue a duplicate gather kernel.
+    const std::uint32_t parts = inputs * split * a.rows * Element2<T>::kParts;
+    const std::uint32_t sums = (kOffset ? inputs * split * a.rows * 16U * 4U : 0U) +
+                               AffineScaleBytes<T>(inputs, a.rows);
     std::uint32_t sub = kAffineStageChunks;
     while (sub > 1U && (parts * sub * 256U) + sums > budget) sub /= 2U;
     const std::uint32_t need = (parts * sub * 256U) + sums;
     std::uint32_t xrows = 0;
-    if (!std::is_same_v<T, __nv_bfloat16> && AffineInputs(a) == 1U && budget > need)
+    if (!std::is_same_v<T, __nv_bfloat16> && inputs == 1U && budget > need)
       xrows = min(a.rows, (budget - need) / (kRowBytes * split));
     const std::uint32_t bytes = kAffineSharedBytes<kMt> + (xrows * split * kRowBytes) + need;
     if (bytes > optin) return false;
+    // Non-prepared path (each block converts its own input): materialize any
+    // act-order permutation into gather_scratch first.
+    Args own = a;
+    if (!MaterializePermutedInput<kGlu>(own, stream).has_value()) return false;
     if constexpr (kMt == 1) {
       const int resident = AffineBlocksPerSm<T, 1, kP, kGlu, kOffset>();
       const std::uint32_t slots =
           static_cast<std::uint32_t>(std::max(sms, 1) * std::max(resident, 1));
       const std::uint32_t groups = grid.x;
-      const std::uint32_t chunks = a.w.k / kAffineChunk;
+      const std::uint32_t chunks = own.w.k / kAffineChunk;
       const std::uint32_t stages_per_group =
           (chunks + kAffineStageChunks - 1U) / kAffineStageChunks;
       const std::uint64_t total_stages = static_cast<std::uint64_t>(groups) * stages_per_group;
@@ -3528,18 +3640,18 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
       const std::uint64_t std_waves = (std_blocks + slots - 1U) / slots;
       const bool underused = (std_blocks < slots) || (std_blocks * 10U < std_waves * slots * 9U);
       const bool wide_possible = !kGlu && AffineWideRule(AffineDeviceOf().arch, sms, kP, kOffset,
-                                                         AffineKindOf<kGlu>(a), a.w.k, 8U);
-      if (split == 1U && a.vector_cluster == 0U && a.vector_split == 0U && a.vector_input <= 1U &&
-          a.vector_mtile == 0U && !wide_possible && slots > 0U &&
+                                                         AffineKindOf<kGlu>(own), own.w.k, 8U);
+      if (split == 1U && own.vector_cluster == 0U && own.vector_split == 0U &&
+          own.vector_input <= 1U && own.vector_mtile == 0U && !wide_possible && slots > 0U &&
           slots <= kAffineMaxStreamKBlocks && total_stages >= slots && stages_per_group >= 2U &&
-          underused && a.prepared != nullptr &&
-          reinterpret_cast<std::uintptr_t>(a.prepared) % 16U == 0 &&
-          a.prepared_bytes >= AffineStreamKBytes(a.rows)) {
+          underused && own.prepared != nullptr &&
+          reinterpret_cast<std::uintptr_t>(own.prepared) % 16U == 0 &&
+          own.prepared_bytes >= AffineStreamKBytes(own.rows)) {
         const std::uint32_t optin_sk = AffinePrepareStreamK<T, kNt, kP, kGlu, kOffset>();
         if (optin_sk != 0U && bytes <= optin_sk) {
           if (AffineLaunch(AffineStreamKKernel<T, kNt, kP, kGlu, kOffset>, dim3(slots), bytes, s,
-                           1U, a, xrows, sub, groups, stages_per_group) &&
-              AffineLaunch(AffineStreamKReduceKernel<T, kGlu>, dim3(slots), 0U, s, 1U, a, groups,
+                           1U, own, xrows, sub, groups, stages_per_group) &&
+              AffineLaunch(AffineStreamKReduceKernel<T, kGlu>, dim3(slots), 0U, s, 1U, own, groups,
                            stages_per_group)) {
             return true;
           }
@@ -3547,7 +3659,7 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
       }
     }
     return AffineLaunch(AffineVectorKernel<T, kMt, kNt, kP, kGlu, kOffset, kAffineInputOwn>, grid,
-                        bytes, s, cluster, a, split, xrows, sub);
+                        bytes, s, cluster, own, split, xrows, sub);
   };
   constexpr std::uint32_t kParts = Element2<T>::kParts;
   const std::uint32_t columns = (a.rows * kParts) + 7U;
@@ -3568,7 +3680,11 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
       ok = launch.template operator()<4>();
     }
   }
-  if (!ok) return LaunchAffineFallback<kGlu>(a, stream);
+  if (!ok) {
+    Args fb = a;
+    if (auto st = MaterializePermutedInput<kGlu>(fb, stream); !st) return st;
+    return LaunchAffineFallback<kGlu>(fb, stream);
+  }
   return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
 }
 
@@ -3631,7 +3747,8 @@ template <bool kGlu>
 Status LaunchAffineVector(const Args& a, Stream stream) {
   const std::uint32_t groups = AffineGroupsPerChunk(a.w);  // a chunk's
   const AffineDevice device = AffineDeviceOf();
-  const auto x_aligned = [&](const float* x) {
+  const auto x_aligned = [&](const float* x, const std::uint32_t* ord) {
+    if (ord != nullptr) return reinterpret_cast<std::uintptr_t>(ord) % 16U == 0;
     return x == nullptr || (reinterpret_cast<std::uintptr_t>(x) % 16U == 0 && a.x_stride % 4U == 0);
   };
   // F12-MLX-SPEED: single-part BF16 tensor-core decode for 4-bit bias-mode BF16
@@ -3640,21 +3757,23 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   const bool bf16_offset_ok =
       a.bf16_input_truncation && a.vector_path == VectorPath::kAutoRows &&
       (a.w.scale_type & kAffineF16Tiles) == 0 && AffineOffset(a.w) && groups != 0 && device.mma &&
-      a.rows >= 1 && a.rows <= kMaxVectorRows && a.outputs != 0 && x_aligned(a.x) &&
+      a.rows >= 1 && a.rows <= kMaxVectorRows && a.outputs != 0 && x_aligned(a.x, a.order) &&
       (!kGlu || ((a.w2.scale_type & kAffineF16Tiles) == 0 && AffineGroupsPerChunk(a.w2) == groups &&
-                 a.w2.k == a.w.k && x_aligned(a.x2) && AffineOffset(a.w2)));
+                 a.w2.k == a.w.k && x_aligned(a.x2, a.order2) && AffineOffset(a.w2)));
   if (bf16_offset_ok) {
     return LaunchAffineVectorElement<__nv_bfloat16, kGlu>(a, groups, true, device.sms, stream);
   }
   if (a.vector_path == VectorPath::kAutoRows && device.arch == 121 && !kGlu && a.rows >= 2U &&
       a.rows <= 4U && a.outputs != 0U && a.w.bits == 4U && a.w.group == 32U && !AffineOffset(a.w) &&
       a.w.k == 256U && (reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U &&
-      (a.w.row_bytes & 15U) == 0U && x_aligned(a.x)) {
+      (a.w.row_bytes & 15U) == 0U && x_aligned(a.x, a.order)) {
+    Args mat = a;
+    if (auto ok = MaterializePermutedInput<kGlu>(mat, stream); !ok) return ok;
     auto* s = static_cast<cudaStream_t>(stream);
-    if (a.rows == 2U) {
-      Affine4G32ShortKKernel<2, 2><<<Blocks(a.outputs, 16U), 64U, 0, s>>>(a);
+    if (mat.rows == 2U) {
+      Affine4G32ShortKKernel<2, 2><<<Blocks(mat.outputs, 16U), 64U, 0, s>>>(mat);
     } else {
-      Affine4G32ShortKKernel<4, 2><<<Blocks(a.outputs, 16U), 64U, 0, s>>>(a);
+      Affine4G32ShortKKernel<4, 2><<<Blocks(mat.outputs, 16U), 64U, 0, s>>>(mat);
     }
     return Launched("llmp.decode.vector");
   }
@@ -3662,12 +3781,15 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
       a.outputs != 0U && a.w.bits == 4U && a.w.group == 32U && !AffineOffset(a.w) &&
       (kGlu || a.w.k >= 8192U || a.outputs <= 256U) && a.w.k >= 1024U && (a.w.k % 32U) == 0U &&
       (reinterpret_cast<std::uintptr_t>(a.w.data) & 15U) == 0U && (a.w.row_bytes & 15U) == 0U &&
-      x_aligned(a.x) &&
-      (!kGlu || (a.w2.bits == 4U && a.w2.group == 32U && a.w2.k == a.w.k && !AffineOffset(a.w2) &&
-                 (a.w2.scale_type == a.w.scale_type) &&
-                 (reinterpret_cast<std::uintptr_t>(a.w2.data) & 15U) == 0U &&
-                 (a.w2.row_bytes & 15U) == 0U && (a.x2 == nullptr || a.x2 == a.x)))) {
-    return LaunchAffine4G32DirectCols<2, kGlu>(a, stream);
+      x_aligned(a.x, a.order) &&
+      (!kGlu ||
+       (a.w2.bits == 4U && a.w2.group == 32U && a.w2.k == a.w.k && !AffineOffset(a.w2) &&
+        (a.w2.scale_type == a.w.scale_type) &&
+        (reinterpret_cast<std::uintptr_t>(a.w2.data) & 15U) == 0U && (a.w2.row_bytes & 15U) == 0U &&
+        (a.x2 == nullptr || a.x2 == a.x) && (a.order2 == nullptr || a.order2 == a.order)))) {
+    Args mat = a;
+    if (auto ok = MaterializePermutedInput<kGlu>(mat, stream); !ok) return ok;
+    return LaunchAffine4G32DirectCols<2, kGlu>(mat, stream);
   }
   const std::uint32_t persist_max_ctas = static_cast<std::uint32_t>(std::max(device.sms, 0)) *
                                          static_cast<std::uint32_t>(kPersistBlocksPerSm);
@@ -3686,24 +3808,40 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   // Single-part F16 input fast path for ordinary decode (.rows) on F16-activation
   // 4-bit zero-point affine weights (AWQ / F16 GPTQ, group >= 128) on sm_121.
   const bool f16_single_ok =
-      a.vector_path == VectorPath::kAutoRows && a.vector_input == 0U && device.arch == 121 &&
-      device.mma && groups == 1U && (a.w.scale_type & kAffineF16Tiles) != 0 && !AffineOffset(a.w) &&
-      a.rows >= 1U && a.rows <= kMaxVectorRows && a.outputs != 0U && x_aligned(a.x) &&
-      a.prepared != nullptr && AffineCodes<kGlu>(a) >= (2ULL << 20U) &&
+      a.vector_path == VectorPath::kAutoRows && a.vector_input == 0U && a.vector_mtile == 0U &&
+      device.arch == 121 && device.mma && groups == 1U && (a.w.scale_type & kAffineF16Tiles) != 0 &&
+      !AffineOffset(a.w) && a.rows >= 1U && a.rows <= kMaxVectorRows && a.outputs != 0U &&
+      x_aligned(a.x, a.order) && a.prepared != nullptr && AffineCodes<kGlu>(a) >= (2ULL << 20U) &&
       (!kGlu || ((a.w2.scale_type & kAffineF16Tiles) != 0 && AffineGroupsPerChunk(a.w2) == 1U &&
-                 a.w2.k == a.w.k && x_aligned(a.x2) && !AffineOffset(a.w2)));
+                 a.w2.k == a.w.k && x_aligned(a.x2, a.order2) && !AffineOffset(a.w2)));
   if (f16_single_ok) {
     return LaunchAffineVectorAs<Half1, 1, 1, kGlu, false>(a, device.sms, stream);
   }
+  // Single-part BF16 input fast path for ordinary decode (.rows) on BF16-activation
+  // 4-bit zero-point affine weights (GPTQ / compressed-tensors W4A16, group >= 128) on sm_121.
+  const bool bf16_single_ok =
+      a.vector_path == VectorPath::kAutoRows && a.vector_input == 0U && a.vector_mtile == 0U &&
+      device.arch == 121 && device.mma && groups == 1U && (a.w.scale_type & kAffineF16Tiles) == 0 &&
+      !AffineOffset(a.w) && a.rows >= 1U && a.rows <= kMaxVectorRows && a.outputs != 0U &&
+      x_aligned(a.x, a.order) && a.prepared != nullptr && AffineCodes<kGlu>(a) >= (2ULL << 20U) &&
+      (!kGlu || ((a.w2.scale_type & kAffineF16Tiles) == 0 && AffineGroupsPerChunk(a.w2) == 1U &&
+                 a.w2.k == a.w.k && x_aligned(a.x2, a.order2) && !AffineOffset(a.w2)));
+  if (bf16_single_ok) {
+    return LaunchAffineVectorAs<__nv_bfloat16, 1, 1, kGlu, false>(a, device.sms, stream);
+  }
   bool fast = a.vector_path != VectorPath::kF32 && groups != 0 && device.mma && a.rows >= 1 &&
-              a.rows <= kMaxVectorRows && a.outputs != 0 && x_aligned(a.x) &&
+              a.rows <= kMaxVectorRows && a.outputs != 0 && x_aligned(a.x, a.order) &&
               (a.vector_path == VectorPath::kTiles || persist_auto ||
                AffineTilesPay<kGlu>(a, groups, device));
   if constexpr (kGlu) {
-    fast = fast && AffineGroupsPerChunk(a.w2) == groups && a.w2.k == a.w.k && x_aligned(a.x2) &&
-           AffineOffset(a.w2) == AffineOffset(a.w);
+    fast = fast && AffineGroupsPerChunk(a.w2) == groups && a.w2.k == a.w.k &&
+           x_aligned(a.x2, a.order2) && AffineOffset(a.w2) == AffineOffset(a.w);
   }
-  if (!fast) return LaunchAffineFallback<kGlu>(a, stream);
+  if (!fast) {
+    Args fb = a;
+    if (auto ok = MaterializePermutedInput<kGlu>(fb, stream); !ok) return ok;
+    return LaunchAffineFallback<kGlu>(fb, stream);
+  }
   // F16 tiles for every model (F11-2d): 2-part prescaled F16 (within 2^-22 of F32).
   return LaunchAffineVectorElement<__half, kGlu>(a, groups, AffineOffset(a.w), device.sms, stream);
 }
@@ -4159,11 +4297,13 @@ __global__ void __launch_bounds__(kPersistWarps * 32, kPersistBlocksPerSm)
 }
 
 // Non-persistent cluster-split-K multi-projection kernel for 2-3 sibling
-// 4-bit group >= 128 zero-point affine projections sharing one prepared Half1
-// input (e.g. Q/K/V): 92-reg AffineVectorKernel loop + DSMEM cluster reduction,
-// zero ws_ready spin-waits and 1 AffinePrepareKernel for all projections.
-__global__ void __launch_bounds__(kAffineWarps * 32)
-    AffineClusterMultiHalf1Kernel(const MultiArgs a) {
+// 4-bit group >= 128 zero-point affine projections sharing one prepared
+// single-part (Half1 or BF16) input (e.g. Q/K/V): 92-reg AffineVectorKernel
+// loop + DSMEM cluster reduction, zero ws_ready spin-waits and 1
+// AffinePrepareKernel (with fused act-order gather when permuted) for all
+// projections.
+template <class T>
+__global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(const MultiArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   constexpr int kStages = kAffineStages;
   constexpr std::uint32_t kStageChunks = kAffineStageChunks;
@@ -4345,7 +4485,7 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
             AffineGroupBits bits;
             bits.scale = __shfl_sync(0xFFFFFFFFU, gq[k][r].scale, from);
             bits.extra = __shfl_sync(0xFFFFFFFFU, gq[k][r].extra, from);
-            gv[r] = AffineGroupOf<Half1>(p, bits, gg);
+            gv[r] = AffineGroupOf<T>(p, bits, gg);
           }
           float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -4357,11 +4497,11 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
 #pragma unroll
             for (int step = 0; step < 2; ++step) {
               const int j0 = 2 * step;
-              const std::uint32_t af[4] = {CodePair<Half1>(w[0][i], j0, gv[0].centre),
-                                           CodePair<Half1>(w[1][i], j0, gv[1].centre),
-                                           CodePair<Half1>(w[0][i], j0 + 1, gv[0].centre),
-                                           CodePair<Half1>(w[1][i], j0 + 1, gv[1].centre)};
-              AffineMma<Half1>(part, af, xb[j0], xb[j0 + 1]);
+              const std::uint32_t af[4] = {CodePair<T>(w[0][i], j0, gv[0].centre),
+                                           CodePair<T>(w[1][i], j0, gv[1].centre),
+                                           CodePair<T>(w[0][i], j0 + 1, gv[0].centre),
+                                           CodePair<T>(w[1][i], j0 + 1, gv[1].centre)};
+              AffineMma<T>(part, af, xb[j0], xb[j0 + 1]);
             }
           }
           acc[0] = fmaf(gv[0].s, part[0], acc[0]);
@@ -4428,7 +4568,9 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
 #endif
 }
 
-bool TryLaunchAffineClusterMultiHalf1(const MultiArgs& a, int sms, cudaStream_t s) {
+template <class T>
+bool TryLaunchAffineClusterMulti(const MultiArgs& a, int sms, cudaStream_t s,
+                                 const std::uint32_t* order) {
   if (a.rows < 1U || a.rows > 8U) return false;
   if (a.prepared == nullptr || reinterpret_cast<std::uintptr_t>(a.prepared) % 16U != 0 ||
       a.prepared_bytes < AffinePreparedBytes(a.w[0].k, a.rows, 1U))
@@ -4446,7 +4588,7 @@ bool TryLaunchAffineClusterMultiHalf1(const MultiArgs& a, int sms, cudaStream_t 
         cudaDeviceGetAttribute(&raw, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
             cudaSuccess &&
         static_cast<std::uint32_t>(raw) >= kAffineSharedBytes<1> &&
-        cudaFuncSetAttribute(AffineClusterMultiHalf1Kernel,
+        cudaFuncSetAttribute(AffineClusterMultiKernel<T>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, raw) == cudaSuccess;
     if (device < 16) optin_cache[device].store(ok ? raw : -1, std::memory_order_relaxed);
     optin = ok ? static_cast<std::uint32_t>(raw) : 0U;
@@ -4474,14 +4616,13 @@ bool TryLaunchAffineClusterMultiHalf1(const MultiArgs& a, int sms, cudaStream_t 
       cluster = c;
     }
   }
-  constexpr std::uint32_t kPrepChunks = AffinePrepareBlockChunks<Half1>();
+  constexpr std::uint32_t kPrepChunks = AffinePrepareBlockChunks<T>();
   const dim3 prep_grid((chunks + kPrepChunks - 1U) / kPrepChunks, a.rows, 1U);
-  if (!AffineLaunch<AffinePrepareBlockThreads<Half1>()>(AffinePrepareKernel<Half1, 1, false>,
-                                                        prep_grid, 0, s, 1U, a.x, a.x, a.x_stride,
-                                                        a.w[0].k, a.rows, a.prepared))
+  if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(AffinePrepareKernel<T, 1, false>, prep_grid, 0,
+                                                    s, 1U, a.x, a.x, a.x_stride, a.w[0].k, a.rows,
+                                                    a.prepared, order, order))
     return false;
-  return AffineLaunch(AffineClusterMultiHalf1Kernel, dim3(total_tiles, cluster), smem, s, cluster,
-                      a);
+  return AffineLaunch(AffineClusterMultiKernel<T>, dim3(total_tiles, cluster), smem, s, cluster, a);
 }
 
 template <class T, int kP, bool kOffset>
@@ -4505,7 +4646,8 @@ std::uint32_t AffinePersistMultiOptin() {
 }
 
 template <class T, int kP, bool kOffset>
-bool TryLaunchAffinePersistentMulti(const MultiArgs& a, int sms, cudaStream_t s) {
+bool TryLaunchAffinePersistentMulti(const MultiArgs& a, int sms, cudaStream_t s,
+                                    const std::uint32_t* order = nullptr) {
   const std::uint32_t max_ctas = static_cast<std::uint32_t>(std::max(sms, 0)) *
                                  static_cast<std::uint32_t>(kPersistBlocksPerSm);
   if (max_ctas < 1U || max_ctas > kAffinePersistMaxCtas) return false;
@@ -4541,7 +4683,7 @@ bool TryLaunchAffinePersistentMulti(const MultiArgs& a, int sms, cudaStream_t s)
   const dim3 prep_grid((a.w[0].k / kAffineChunk + kPrepChunks - 1U) / kPrepChunks, a.rows, 1U);
   if (!AffineLaunch<AffinePrepareBlockThreads<T>()>(AffinePrepareKernel<T, kP, kOffset>, prep_grid,
                                                     0, s, 1U, a.x, a.x, a.x_stride, a.w[0].k,
-                                                    a.rows, a.prepared))
+                                                    a.rows, a.prepared, order, order))
     return false;
   return AffineLaunch<kPersistWarps * 32U>(AffinePersistentMultiKernel<T, kP, kOffset>,
                                            dim3(grid_x, 1U, 1U), smem, s, 1U, a);
@@ -6275,8 +6417,7 @@ __global__ void __launch_bounds__(256) DequantNvfp4GgmlBlocksKernel(const Dequan
     __half2 s_all[4];
     constexpr std::uint32_t kSignBits = (0x80U << 24U) | (0x80U << 16U) | (0x80U << 8U) | 0x80U;
     if ((sc & kSignBits) == 0U) {
-      const __half2_raw lo =
-          __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc), __NV_E4M3);
+      const __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc), __NV_E4M3);
       const __half2_raw hi =
           __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc >> 16U), __NV_E4M3);
       s_all[0] = __half2(__half2_raw{lo.x, lo.x});
@@ -6564,9 +6705,19 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
   const bool offset = AffineOffset(a.w[0]);
   const AffineDevice device = AffineDeviceOf();
   auto* const s = static_cast<cudaStream_t>(stream);
+  bool shared_order = true;
+  if (a.permuted) {
+    for (std::uint32_t i = 1U; i < a.num_projs; ++i) {
+      if (a.w[i].input_order != a.w[0].input_order) shared_order = false;
+    }
+  }
+  const std::uint32_t* const order = a.permuted ? a.w[0].input_order : nullptr;
+  const bool x_ok =
+      a.permuted ? (order != nullptr && reinterpret_cast<std::uintptr_t>(order) % 16U == 0)
+                 : (reinterpret_cast<std::uintptr_t>(a.x) % 16U == 0 && (a.x_stride % 4U) == 0U);
   bool ok = false;
-  if (device.arch == 121 && groups != 0U && device.mma && a.rows >= 1U &&
-      reinterpret_cast<std::uintptr_t>(a.x) % 16U == 0 && (a.x_stride % 4U) == 0U) {
+  if (device.arch == 121 && groups != 0U && device.mma && a.rows >= 1U && x_ok &&
+      (!a.permuted || shared_order)) {
     bool all_match = true;
     const bool f16_tiles = (a.w[0].scale_type & kAffineF16Tiles) != 0U;
     for (std::uint32_t i = 1U; i < a.num_projs; ++i) {
@@ -6579,20 +6730,31 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
       const bool use_bf16 =
           a.bf16_input_truncation && offset && (a.w[0].scale_type & kAffineF16Tiles) == 0;
       if (use_bf16) {
-        ok = groups == 1U ? TryLaunchAffinePersistentMulti<__nv_bfloat16, 1, true>(a, device.sms, s)
+        ok = groups == 1U
+                 ? TryLaunchAffinePersistentMulti<__nv_bfloat16, 1, true>(a, device.sms, s, order)
              : groups == 2U
-                 ? TryLaunchAffinePersistentMulti<__nv_bfloat16, 2, true>(a, device.sms, s)
-                 : TryLaunchAffinePersistentMulti<__nv_bfloat16, 4, true>(a, device.sms, s);
+                 ? TryLaunchAffinePersistentMulti<__nv_bfloat16, 2, true>(a, device.sms, s, order)
+                 : TryLaunchAffinePersistentMulti<__nv_bfloat16, 4, true>(a, device.sms, s, order);
       } else if (offset) {
-        ok = groups == 1U   ? TryLaunchAffinePersistentMulti<__half, 1, true>(a, device.sms, s)
-             : groups == 2U ? TryLaunchAffinePersistentMulti<__half, 2, true>(a, device.sms, s)
-                            : TryLaunchAffinePersistentMulti<__half, 4, true>(a, device.sms, s);
+        ok = groups == 1U ? TryLaunchAffinePersistentMulti<__half, 1, true>(a, device.sms, s, order)
+             : groups == 2U
+                 ? TryLaunchAffinePersistentMulti<__half, 2, true>(a, device.sms, s, order)
+                 : TryLaunchAffinePersistentMulti<__half, 4, true>(a, device.sms, s, order);
       } else if ((a.w[0].scale_type & kAffineF16Tiles) != 0 && groups == 1U) {
-        ok = TryLaunchAffineClusterMultiHalf1(a, device.sms, s);
+        ok = TryLaunchAffineClusterMulti<Half1>(a, device.sms, s, order);
+      } else if (groups == 1U) {
+        std::uint64_t total_codes = 0U;
+        for (std::uint32_t i = 0U; i < a.num_projs; ++i)
+          total_codes += (static_cast<std::uint64_t>(a.outputs[i]) * a.w[0].k) / 2U;
+        if (total_codes >= (2ULL << 20U)) {
+          ok = TryLaunchAffineClusterMulti<__nv_bfloat16>(a, device.sms, s, order);
+        } else {
+          ok = TryLaunchAffinePersistentMulti<__half, 1, false>(a, device.sms, s, order);
+        }
       } else {
-        ok = groups == 1U   ? TryLaunchAffinePersistentMulti<__half, 1, false>(a, device.sms, s)
-             : groups == 2U ? TryLaunchAffinePersistentMulti<__half, 2, false>(a, device.sms, s)
-                            : TryLaunchAffinePersistentMulti<__half, 4, false>(a, device.sms, s);
+        ok = groups == 2U
+                 ? TryLaunchAffinePersistentMulti<__half, 2, false>(a, device.sms, s, order)
+                 : TryLaunchAffinePersistentMulti<__half, 4, false>(a, device.sms, s, order);
       }
     }
   }
@@ -6612,6 +6774,10 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
     single.prepared_bytes = a.prepared_bytes;
     single.vector_path = VectorPath::kAutoRows;
     single.bf16_input_truncation = a.bf16_input_truncation;
+    if (a.permuted) {
+      single.order = a.w[i].input_order;
+      single.gather_scratch = a.gather_scratch;
+    }
     if (auto st = LaunchAffineVector<false>(single, stream); !st) return st;
   }
   return Launched("llmp.decode.vector_multi");

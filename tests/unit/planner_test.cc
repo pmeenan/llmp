@@ -6550,15 +6550,14 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul) 
         .gate = static_cast<std::uint8_t>(mutation == 2 ? 0 : 2),
         .norm_eps = mutation == 2 ? 0.0F : 1e-5F};
     const ir::Outputs ran =
-        mutation == 2
-            ? b.Fused(FusedKind::kGdnChunk,
-                      std::array{r, history, w, gate, beta,
-                                 b.Reshape(state, ir::ShapeOf({d, d, hv, 1}))},
-                      cp)
-            : b.Fused(FusedKind::kGdnChunk,
-                      std::array{r, history, w, gate, beta,
-                                 b.Reshape(state, ir::ShapeOf({d, d, hv, 1})), zin, nw},
-                      cp);
+        mutation == 2 ? b.Fused(FusedKind::kGdnChunk,
+                                std::array{r, history, w, gate, beta,
+                                           b.Reshape(state, ir::ShapeOf({d, d, hv, 1}))},
+                                cp)
+                      : b.Fused(FusedKind::kGdnChunk,
+                                std::array{r, history, w, gate, beta,
+                                           b.Reshape(state, ir::ShapeOf({d, d, hv, 1})), zin, nw},
+                                cp);
     // Mutation 1: the gated attention output is observed externally.
     if (mutation == 1) b.Output(ran[0]);
     const TensorId flat = b.Reshape(ran[0], ir::ShapeOf({d * hv, n}));
@@ -6581,8 +6580,9 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul) 
         saw_bf16_chunk = rewritten->graph.tensor(node.out[0]).format.encoding == Encoding::kBF16;
       }
       if (node.key == ir::Primitive(Op::kMatMul)) {
-        saw_bf16_mm = rewritten->graph.tensor(node.src[1]).format.encoding == Encoding::kBF16 &&
-                      node.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kBf16F32;
+        saw_bf16_mm =
+            rewritten->graph.tensor(node.src[1]).format.encoding == Encoding::kBF16 &&
+            node.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kBf16F32;
       }
     }
     EXPECT_TRUE(saw_bf16_chunk);
@@ -9529,10 +9529,11 @@ TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecod
       Fake("t.multi", Any(ir::Fused(FusedKind::kPreparedProducts))),
   };
   const auto registry = Registry(std::move(implementations));
-  const auto affine_desc = [](std::uint64_t k, std::uint64_t n, std::uint8_t bits = 4) {
+  const auto affine_desc = [](std::uint64_t k, std::uint64_t n, std::uint8_t bits = 4,
+                              Layout layout = Layout::kSplit) {
     format::TensorFormat f{};
     f.encoding = Encoding::kAffine;
-    f.layout = Layout::kSplit;
+    f.layout = layout;
     f.params.bits = bits;
     f.params.group = 128;
     f.params.zero_point = true;
@@ -9541,12 +9542,13 @@ TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecod
     return f;
   };
   const auto make_qkv = [&](std::uint64_t rows, std::uint8_t bits = 4,
-                            ir::ProductParams params = {}, std::uint64_t k = 512) {
+                            ir::ProductParams params = {}, std::uint64_t k = 512,
+                            Layout layout = Layout::kSplit) {
     ir::Builder b;
     b.SetOwner(0);
-    const auto wq = b.Weight(affine_desc(k, 256, bits), W(0));
-    const auto wk = b.Weight(affine_desc(k, 64, bits), W(1));
-    const auto wv = b.Weight(affine_desc(k, 64, bits), W(2));
+    const auto wq = b.Weight(affine_desc(k, 256, bits, layout), W(0));
+    const auto wk = b.Weight(affine_desc(k, 64, bits, layout), W(1));
+    const auto wv = b.Weight(affine_desc(k, 64, bits, layout), W(2));
     const auto x = b.Input(F32({k, rows}));
     b.Output(b.MatMul(wq, x, params));
     b.Output(b.MatMul(wk, x, params));
@@ -9555,6 +9557,13 @@ TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecod
   };
   {
     const auto g = make_qkv(1);
+    const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "affine_sibling_products", &Applied::pattern), 1);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+  {
+    // Act-order kPermutedSplit siblings merge the same way as kSplit.
+    const auto g = make_qkv(1, 4, {}, 512, Layout::kPermutedSplit);
     const auto planned = PlanOf(g.Clone(), registry);
     ASSERT_EQ(std::ranges::count(planned.applied, "affine_sibling_products", &Applied::pattern), 1);
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());

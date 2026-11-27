@@ -2397,9 +2397,11 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
     return std::nullopt;
   const auto& w0 = c.tensor(first.src[0]);
   if (w0.format.encoding != format::Encoding::kAffine ||
-      w0.format.layout != format::Layout::kSplit || w0.format.params.bits != 4 ||
-      w0.format.params.group < 128 || (w0.format.params.group % 128) != 0 || w0.ne(2) != 1 ||
-      w0.ne(3) != 1 || c.tensor(first.out[0]).format.encoding != format::Encoding::kF32)
+      (w0.format.layout != format::Layout::kSplit &&
+       w0.format.layout != format::Layout::kPermutedSplit) ||
+      w0.format.params.bits != 4 || w0.format.params.group < 128 ||
+      (w0.format.params.group % 128) != 0 || w0.ne(2) != 1 || w0.ne(3) != 1 ||
+      c.tensor(first.out[0]).format.encoding != format::Encoding::kF32)
     return std::nullopt;
   Match match;
   match.nodes.push_back(anchor);
@@ -2417,9 +2419,8 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
     if (pi.hint != p0.hint || pi.arithmetic != p0.arithmetic || pi.accumulate != p0.accumulate)
       continue;
     const auto& wi = c.tensor(prod.src[0]);
-    if (wi.format.encoding != format::Encoding::kAffine ||
-        wi.format.layout != format::Layout::kSplit || wi.format.params.bits != 4 ||
-        wi.format.params.group != w0.format.params.group ||
+    if (wi.format.encoding != format::Encoding::kAffine || wi.format.layout != w0.format.layout ||
+        wi.format.params.bits != 4 || wi.format.params.group != w0.format.params.group ||
         wi.format.params.zero_point != w0.format.params.zero_point ||
         wi.format.params.f16_activations != w0.format.params.f16_activations ||
         wi.format.params.scale != w0.format.params.scale || wi.ne(0) != w0.ne(0) || wi.ne(2) != 1 ||
