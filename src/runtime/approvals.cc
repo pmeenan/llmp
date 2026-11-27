@@ -2471,12 +2471,14 @@ constexpr std::array kApprovals{
     // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
-    // chunks (docs/experiments/m35-regate2); Track2A GDN q16_0 D-142 interleaved ABBA vs ExLlamaV3
-    // v1.6.6 (spark-b, t2a-qwen38-exl3-abba @ 70084ce6, n=4, greedy_ok=true, --equiv-bound 0.01,
-    // docs/experiments/m35-perf-audit/track2a-qwen38-exl3-q16-qualify.md): 4.0 bpw QUALIFIED
-    // (7/9 faster 1.0160-1.1908x, 8k_c1_decode 0.9989x [0.9938, 1.0040] parity, 1k_c4_decode
-    // 0.9971x [0.9877, 1.0065] parity, 0 slower); 3.0 bpw NOT_QUALIFIED (8/9 faster
-    // 1.1158-1.1911x, 1k_c4_decode improved 0.9473x -> 0.9886x [0.9858, 0.9915] slower); envelope
+    // chunks (docs/experiments/m35-regate2); D-142 interleaved ABBA vs ExLlamaV3 v1.6.6:
+    // 4.0 bpw QUALIFIED (spark-b, t2a-qwen38-exl3-abba @ 70084ce6, n=4, greedy_ok=true,
+    // --equiv-bound 0.01, docs/experiments/m35-perf-audit/track2a-qwen38-exl3-q16-qualify.md:
+    // 7/9 faster 1.0160-1.1908x, 8k_c1_decode 0.9989x parity, 1k_c4_decode 0.9971x parity,
+    // 0 slower); 3.0 bpw QUALIFIED (spark-b, t1-exl30-937a0e15 @ 937a0e15, Track 2I coalesced
+    // GDN q16_0 SMEM staging, n=4, greedy_ok=true, --equiv-bound 0.01,
+    // docs/experiments/m35-perf-audit/track2ij-qwen38-fp8-exl30-qualify.md: 8/9 faster
+    // 1.1228-1.1962x, 1k_c4_decode 0.9958x [0.9901, 1.0015] parity, 0 slower); envelope
     // C4 at 8,192 context.
     Approval{.name = "qwen3.8-27b-exl3-4.0bpw",
              .label = "Qwen3.8 27B EXL3 4.0",
@@ -2501,17 +2503,17 @@ constexpr std::array kApprovals{
              .spec = "24c44bd6ac7ec19b998096d2e3048cb95a25bb86047fa4432a22b4d930da13be",
              .max_context = kQwen38DenseTrellisContext,
              .max_slots = kQwen38DenseTrellisOwners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen3.8-27B FP8 (NV4-REGATE + FP8-PREFILL): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) and vLLM v0.33.0 on a pre-registered 20-document corpus
     // (20,460 rows) inside the multi-geometry truth-spread bounds at 64- to 1,024-row chunks
-    // (docs/experiments/m35-nv4regate); speed against vLLM v0.33.0 inside D-085 on every cell
-    // (docs/experiments/m35-fp8pf2: 8K prefill 0.931x, 8K decode 1.022x, C1/C2/C4
-    // 1.025x/1.004x/0.919x); post-706879cb D-142 swap ABBA vs vLLM v0.33.0 (spark,
-    // track1-qwen38-fp8-sweep, n=4, prebuilt 6dc2dc93, --equiv-bound 0.01, greedy_ok=true,
-    // cache_n_violations=0): NOT_QUALIFIED (decode_8k 1.0630x, c1_decode 1.0671x, c2_decode
-    // 1.0278x faster; prefill_8k 0.9301x [0.9283, 0.9319], c4_decode 0.9550x [0.9509, 0.9592],
-    // c4_wall_tok_s 0.9451x [0.9397, 0.9505] slower); envelope C4 at 8,192 context as measured.
+    // (docs/experiments/m35-nv4regate); D-142 dual ABBA vs vLLM v0.33.0 (spark-b,
+    // t1-fp8-exl30-937a0e15 @ 937a0e15, Track 2I coalesced GDN q16_0 + Track 2J FP8 prefill,
+    // n=4, --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0,
+    // docs/experiments/m35-perf-audit/track2ij-qwen38-fp8-exl30-qualify.md): QUALIFIED (8/8
+    // faster, 0 slower: prefill_8k 1.0060x, decode_8k 1.0696x, c1/c2/c4 decode
+    // 1.0706x/1.0277x/1.0196x, c1/c2/c4 wall 1.0695x/1.0230x/1.0114x); envelope C4 at 8,192
+    // context as measured.
     Approval{.name = "qwen3.8-27b-fp8",
              .label = "Qwen3.8 27B FP8",
              .architecture = "qwen3_5",
@@ -2523,7 +2525,7 @@ constexpr std::array kApprovals{
              .spec = "6421e643ab480a5914e9fa8d89948235c0a02ce382744ad9df39655abb1ad310",
              .max_context = kQwen38DenseFp8Context,
              .max_slots = kQwen38DenseFp8Owners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen3.8-27B NVFP4 (NV4-REGATE + Q27-NV4-BF16): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) and vLLM v0.33.0 on the pre-registered 20-document corpus
     // (20,460 rows, docs/experiments/m35-nv4regate) and against vLLM v0.33.0 on short (1,023
