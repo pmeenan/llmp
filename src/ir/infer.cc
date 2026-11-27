@@ -1856,15 +1856,32 @@ Checked ValidateSsmGateNorm(const Ctx& c) {
 }
 Checked ValidateSsmChunk(const Ctx& c) {
   LLMP_TRY(Bool(c, 20));
-  LLMP_TRY(Zero(c, 21, 3));
+  LLMP_TRY(Bool(c, 21));
+  LLMP_TRY(Bool(c, 22));
+  LLMP_TRY(Zero(c, 23, 1));
   const auto p = c.params<SsmChunkParams>();
   if (p.heads == 0 || p.head_dim == 0 || p.state_size == 0 || p.groups == 0 ||
       p.heads % p.groups != 0 || p.conv < 2) {
     return Fail(GraphError::kParams, c, "valid Mamba2 dimensions and conv >= 2");
   }
-  const std::size_t expected = p.has_bias ? 8 : 7;
-  if (c.count() != expected) {
-    return Fail(GraphError::kArity, c, "7 sources without conv_bias or 8 with conv_bias");
+  if (p.has_dt_clamp && !p.fused_dt) {
+    return Fail(GraphError::kParams, c, "has_dt_clamp requires fused_dt");
+  }
+  if (p.has_dt_clamp && !(p.dt_min <= p.dt_max)) {
+    return Fail(GraphError::kParams, c, "dt_min above dt_max");
+  }
+  if (p.fused_dt) {
+    if (c.count() != 9 || c.src(8) == nullptr) {
+      return Fail(GraphError::kArity, c, "9 sources (slot 8 a_head) when fused_dt");
+    }
+    if ((c.src(7) != nullptr) != p.has_bias) {
+      return Fail(GraphError::kArity, c, "conv_bias must match has_bias");
+    }
+  } else {
+    const std::size_t expected = p.has_bias ? 8 : 7;
+    if (c.count() != expected || (p.has_bias && c.src(7) == nullptr)) {
+      return Fail(GraphError::kArity, c, "7 sources without conv_bias or 8 with conv_bias");
+    }
   }
   return {};
 }
@@ -1886,13 +1903,30 @@ Checked ValidateSsmOwnersConv(const Ctx& c) {
   return {};
 }
 Checked ValidateSsmOwnersScan(const Ctx& c) {
+  LLMP_TRY(Bool(c, 20));
+  LLMP_TRY(Bool(c, 21));
+  LLMP_TRY(Zero(c, 22, 2));
   const auto p = c.params<SsmOwnersScanParams>();
   if (p.heads == 0 || p.head_dim == 0 || p.state_size == 0 || p.groups == 0 ||
       p.heads % p.groups != 0) {
     return Fail(GraphError::kParams, c, "valid Mamba2 dimensions");
   }
-  if (p.owners == 0 || p.owners > kSsmOwnersMax || c.count() != 5 + std::size_t{p.owners}) {
+  if (p.has_dt_clamp && !p.fused_dt) {
+    return Fail(GraphError::kParams, c, "has_dt_clamp requires fused_dt");
+  }
+  if (p.has_dt_clamp && !(p.dt_min <= p.dt_max)) {
+    return Fail(GraphError::kParams, c, "dt_min above dt_max");
+  }
+  if (p.owners == 0 || p.owners > kSsmOwnersMax || c.count() != 6 + std::size_t{p.owners}) {
     return Fail(GraphError::kArity, c, "a state for each of its owners");
+  }
+  if ((c.src(5) != nullptr) != p.fused_dt) {
+    return Fail(GraphError::kArity, c, "a_head must match fused_dt");
+  }
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    if (c.src(6 + o) == nullptr) {
+      return Fail(GraphError::kArity, c, "every owner state must be present");
+    }
   }
   return {};
 }

@@ -4283,18 +4283,21 @@ bool AcceptsSsmChunk(const ex::CapabilityQuery& q) {
   const auto* xbc = Operand(q, 0);
   const auto* hist = Operand(q, 1);
   const auto* cw = Operand(q, 2);
-  const auto* gate = Operand(q, 3);
-  const auto* dt = Operand(q, 4);
+  const auto* s3 = Operand(q, 3);
+  const auto* s4 = Operand(q, 4);
   const auto* state = Operand(q, 5);
   const auto* dh = Operand(q, 6);
   const auto* out0 = Operand(q, kOut);
   const auto* out1 = Operand(q, kOut + 1);
-  if (!p || !xbc || !hist || !cw || !gate || !dt || !state || !dh || !out0 || !out1 ||
-      Has(q, kOut + 2) || Has(q, 8) || Has(q, 7) != p->has_bias) {
+  if (!p || !xbc || !hist || !cw || !s3 || !s4 || !state || !dh || !out0 || !out1 ||
+      Has(q, kOut + 2) || Has(q, 9) || Has(q, 7) != p->has_bias || Has(q, 8) != p->fused_dt) {
     return false;
   }
   if (p->heads == 0 || p->heads > 65535 || p->head_dim == 0 || p->head_dim % 64 != 0 ||
       p->state_size != 128 || p->groups == 0 || p->heads % p->groups != 0 || p->conv != 4) {
+    return false;
+  }
+  if (p->has_dt_clamp && (!p->fused_dt || !(p->dt_min <= p->dt_max))) {
     return false;
   }
   const std::uint64_t d_inner = std::uint64_t{p->heads} * p->head_dim;
@@ -4302,13 +4305,40 @@ bool AcceptsSsmChunk(const ex::CapabilityQuery& q) {
   const std::uint64_t nt = xbc->ne[1];
   if (nt < 64 || xbc->ne[0] != conv_ch || xbc->ne[2] != 1 || xbc->ne[3] != 1 ||
       hist->ne[0] * hist->ne[1] * hist->ne[2] * hist->ne[3] != 3 * conv_ch ||
-      !ShapedOperand(q, 2, {4, conv_ch, 1, 1}) || !ShapedOperand(q, 3, {1, p->heads, nt, 1}) ||
-      !ShapedOperand(q, 4, {1, p->heads, nt, 1}) ||
+      !ShapedOperand(q, 2, {4, conv_ch, 1, 1}) ||
       !ShapedOperand(q, 5, {p->state_size, p->head_dim, p->heads, 1}) ||
       !ShapedOperand(q, 6, {p->heads, 1, 1, 1}) ||
       !ShapedOperand(q, kOut, {p->head_dim, p->heads, nt, 1}) ||
       !ShapedOperand(q, kOut + 1, {p->state_size, p->head_dim, p->heads, 1})) {
     return false;
+  }
+  if (p->fused_dt) {
+    const auto* ah = Operand(q, 8);
+    if (!ah || ah->encoding != Encoding::kF32 || ah->layout != Layout::kDense ||
+        !ShapedOperand(q, 8, {p->heads, 1, 1, 1}) || (ah->memory && !PackedOf(ah, 4))) {
+      return false;
+    }
+    if (s3->ne[0] != p->heads || s3->ne[1] != nt || s3->ne[2] != 1 || s3->ne[3] != 1 ||
+        !ShapedOperand(q, 4, {p->heads, 1, 1, 1})) {
+      return false;
+    }
+    if (s3->memory && (s3->memory->nb[0] != 4 || s3->memory->nb[1] < p->heads * 4 ||
+                       s3->memory->nb[1] % 4 != 0)) {
+      return false;
+    }
+    if (s4->memory && !PackedOf(s4, 4)) return false;
+  } else {
+    if (!ShapedOperand(q, 3, {1, p->heads, nt, 1}) || !ShapedOperand(q, 4, {1, p->heads, nt, 1})) {
+      return false;
+    }
+    if (s3->memory &&
+        (s3->memory->nb[0] != 4 || s3->memory->nb[1] % 4 != 0 || s3->memory->nb[2] % 4 != 0)) {
+      return false;
+    }
+    if (s4->memory &&
+        (s4->memory->nb[0] != 4 || s4->memory->nb[1] % 4 != 0 || s4->memory->nb[2] % 4 != 0)) {
+      return false;
+    }
   }
   if (p->has_bias) {
     const auto* cb = Operand(q, 7);
@@ -4325,14 +4355,6 @@ bool AcceptsSsmChunk(const ex::CapabilityQuery& q) {
        {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{5}, std::uint8_t{6}}) {
     const auto* op = Operand(q, at);
     if (op->memory && !PackedOf(op, 4)) return false;
-  }
-  if (gate->memory &&
-      (gate->memory->nb[0] != 4 || gate->memory->nb[1] % 4 != 0 || gate->memory->nb[2] % 4 != 0)) {
-    return false;
-  }
-  if (dt->memory &&
-      (dt->memory->nb[0] != 4 || dt->memory->nb[1] % 4 != 0 || dt->memory->nb[2] % 4 != 0)) {
-    return false;
   }
   return true;
 }
@@ -4382,39 +4404,62 @@ bool AcceptsSsmOwnersScan(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto p = ParamsOf<ir::SsmOwnersScanParams>(q);
   const auto* conv = Operand(q, 0);
-  const auto* gate = Operand(q, 1);
-  const auto* dt = Operand(q, 2);
+  const auto* s1 = Operand(q, 1);
+  const auto* s2 = Operand(q, 2);
   const auto* dh = Operand(q, 3);
   const auto* idx = Operand(q, 4);
   const auto* out = Operand(q, kOut);
-  if (!p || !conv || !gate || !dt || !dh || !idx || !out || Has(q, kOut + 1) || p->owners == 0 ||
+  if (!p || !conv || !s1 || !s2 || !dh || !idx || !out || Has(q, kOut + 1) || p->owners == 0 ||
       p->owners > ir::kSsmOwnersMax || p->heads == 0 || p->heads > 65535 || p->head_dim == 0 ||
       p->state_size == 0 || p->groups == 0 || p->heads % p->groups != 0 ||
-      Has(q, static_cast<std::uint8_t>(5 + p->owners))) {
+      Has(q, 5) != p->fused_dt || Has(q, static_cast<std::uint8_t>(6 + p->owners))) {
+    return false;
+  }
+  if (p->has_dt_clamp && (!p->fused_dt || !(p->dt_min <= p->dt_max))) {
     return false;
   }
   const std::uint64_t d_inner = std::uint64_t{p->heads} * p->head_dim;
   const std::uint64_t conv_ch = d_inner + (std::uint64_t{2} * p->groups * p->state_size);
   const std::uint64_t tot = conv->ne[1];
   if (conv->ne[0] != conv_ch || tot == 0 || tot % p->owners != 0 || conv->ne[2] != 1 ||
-      conv->ne[3] != 1 || !ShapedOperand(q, 1, {1, p->heads, tot, 1}) ||
-      !ShapedOperand(q, 2, {1, p->heads, tot, 1}) || !ShapedOperand(q, 3, {p->heads, 1, 1, 1}) ||
+      conv->ne[3] != 1 || !ShapedOperand(q, 3, {p->heads, 1, 1, 1}) ||
       !ShapedOperand(q, kOut, {p->head_dim, p->heads, tot, 1})) {
     return false;
   }
   if (conv->memory && !PackedOf(conv, 4)) return false;
   if (dh->memory && !PackedOf(dh, 4)) return false;
-  if (gate->memory &&
-      (gate->memory->nb[0] != 4 || gate->memory->nb[1] % 4 != 0 || gate->memory->nb[2] % 4 != 0)) {
-    return false;
-  }
-  if (dt->memory &&
-      (dt->memory->nb[0] != 4 || dt->memory->nb[1] % 4 != 0 || dt->memory->nb[2] % 4 != 0)) {
-    return false;
+  if (p->fused_dt) {
+    const auto* ah = Operand(q, 5);
+    if (!ah || ah->encoding != Encoding::kF32 || ah->layout != Layout::kDense ||
+        !ShapedOperand(q, 5, {p->heads, 1, 1, 1}) || (ah->memory && !PackedOf(ah, 4))) {
+      return false;
+    }
+    if (s1->ne[0] != p->heads || s1->ne[1] != tot || s1->ne[2] != 1 || s1->ne[3] != 1 ||
+        !ShapedOperand(q, 2, {p->heads, 1, 1, 1})) {
+      return false;
+    }
+    if (s1->memory && (s1->memory->nb[0] != 4 || s1->memory->nb[1] < p->heads * 4 ||
+                       s1->memory->nb[1] % 4 != 0)) {
+      return false;
+    }
+    if (s2->memory && !PackedOf(s2, 4)) return false;
+  } else {
+    if (!ShapedOperand(q, 1, {1, p->heads, tot, 1}) ||
+        !ShapedOperand(q, 2, {1, p->heads, tot, 1})) {
+      return false;
+    }
+    if (s1->memory &&
+        (s1->memory->nb[0] != 4 || s1->memory->nb[1] % 4 != 0 || s1->memory->nb[2] % 4 != 0)) {
+      return false;
+    }
+    if (s2->memory &&
+        (s2->memory->nb[0] != 4 || s2->memory->nb[1] % 4 != 0 || s2->memory->nb[2] % 4 != 0)) {
+      return false;
+    }
   }
   const std::uint64_t state_elems = std::uint64_t{p->state_size} * d_inner;
   for (std::uint32_t o = 0; o < p->owners; ++o) {
-    const auto* s = Operand(q, static_cast<std::uint8_t>(5 + o));
+    const auto* s = Operand(q, static_cast<std::uint8_t>(6 + o));
     if (!s || s->encoding != Encoding::kF32 || s->layout != Layout::kDense ||
         s->ne[0] * s->ne[1] * s->ne[2] * s->ne[3] != state_elems ||
         (s->memory && !PackedOf(s, 4))) {

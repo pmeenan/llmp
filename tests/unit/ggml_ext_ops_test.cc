@@ -13353,4 +13353,262 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecBf16MatchesReferenceAndIsRowInvariant) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, SsmOwnersScanFusedDtMatchesUnfusedAndPdlChain) {
+  constexpr std::int64_t kHeads = 8;
+  constexpr std::int64_t kHeadDim = 64;
+  constexpr std::int64_t kStateSize = 128;
+  constexpr std::int64_t kGroups = 2;
+  constexpr std::int64_t kInner = kHeads * kHeadDim;
+  constexpr std::int64_t kConvCh = kInner + (2 * kGroups * kStateSize);
+  constexpr std::int64_t kStateElems = kStateSize * kInner;
+  constexpr std::int64_t kProjTot = kInner + kConvCh + kHeads;
+
+  struct Case {
+    int owners;
+    int rows_per_owner;
+    bool has_dt_clamp;
+    float dt_min;
+    float dt_max;
+    bool bf16_gn;
+  };
+  const float kInf = std::numeric_limits<float>::infinity();
+  const std::array cases = {
+      Case{1, 1, true, 0.05f, 0.5f, false}, Case{1, 3, false, 0.0f, 0.0f, true},
+      Case{1, 8, true, -kInf, kInf, false}, Case{2, 2, true, 0.05f, 0.5f, true},
+      Case{4, 1, true, 0.05f, 0.5f, false}, Case{4, 2, false, 0.0f, 0.0f, true},
+      Case{4, 2, true, -kInf, kInf, false},
+  };
+
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const Case tc = cases[ci];
+    const std::int64_t tot = static_cast<std::int64_t>(tc.owners) * tc.rows_per_owner;
+    SCOPED_TRACE(std::format("case={} owners={} rpo={} clamp={} bf16={}", ci, tc.owners,
+                             tc.rows_per_owner, tc.has_dt_clamp, tc.bf16_gn));
+
+    // Build wide in_proj buffer so z, xbc, and dt_raw are strided views.
+    std::vector<float> proj_v = Normal(2100 + ci, static_cast<std::size_t>(kProjTot * tot), 1.0f);
+    // Inject extreme dt_raw values to hit x > 20.0f softplus threshold and both clamp bounds.
+    for (std::int64_t t = 0; t < tot; ++t) {
+      for (std::int64_t h = 0; h < kHeads; ++h) {
+        const float v =
+            (h == 0)   ? 25.0f
+            : (h == 1) ? -25.0f
+            : (h == 2)
+                ? 0.0f
+                : proj_v[static_cast<std::size_t>((t * kProjTot) + kInner + kConvCh + h)] * 5.0f;
+        proj_v[static_cast<std::size_t>((t * kProjTot) + kInner + kConvCh + h)] = v;
+      }
+    }
+    const auto cw_v = Normal(2110 + ci, static_cast<std::size_t>(4 * kConvCh), 0.3f);
+    const auto cb_v = Normal(2120 + ci, static_cast<std::size_t>(kConvCh), 0.2f);
+    const auto dt_bias_v = Normal(2130 + ci, static_cast<std::size_t>(kHeads), 0.5f);
+    auto a_v = Normal(2140 + ci, static_cast<std::size_t>(kHeads), 0.5f);
+    for (float& x : a_v) x = -std::fabs(x) - 0.1f;
+    const auto d_v = Normal(2150 + ci, static_cast<std::size_t>(kHeads), 0.5f);
+    const auto nw_v = Normal(2160 + ci, static_cast<std::size_t>(kInner), 0.5f);
+
+    std::vector<std::vector<float>> hist_init(static_cast<std::size_t>(tc.owners));
+    std::vector<std::vector<float>> state_init(static_cast<std::size_t>(tc.owners));
+    for (int o = 0; o < tc.owners; ++o) {
+      hist_init[static_cast<std::size_t>(o)] =
+          Normal(2200 + (ci * 16) + static_cast<std::size_t>(o),
+                 static_cast<std::size_t>(3 * kConvCh), 0.4f);
+      state_init[static_cast<std::size_t>(o)] =
+          Normal(2300 + (ci * 16) + static_cast<std::size_t>(o),
+                 static_cast<std::size_t>(kStateElems), 0.2f);
+    }
+
+    ggml_tensor* t_proj = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kProjTot, tot), proj_v);
+    const std::size_t el = sizeof(float);
+    ggml_tensor* t_z = ggml_view_2d(c(), t_proj, kInner, tot, kProjTot * el, 0);
+    ggml_tensor* t_xbc = ggml_view_2d(c(), t_proj, kConvCh, tot, kProjTot * el,
+                                      static_cast<std::size_t>(kInner) * el);
+    ggml_tensor* t_dt_raw = ggml_view_2d(c(), t_proj, kHeads, tot, kProjTot * el,
+                                         static_cast<std::size_t>(kInner + kConvCh) * el);
+    ggml_tensor* t_cw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kConvCh), cw_v);
+    ggml_tensor* t_cb = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kConvCh), cb_v);
+    ggml_tensor* t_dt_bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), dt_bias_v);
+    ggml_tensor* t_a = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), a_v);
+    ggml_tensor* t_d = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), d_v);
+    ggml_tensor* t_nw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kInner), nw_v);
+
+    // Run 1: Unfused GPU dt gate (Add -> Softplus -> Clamp? -> Mul) + unfused SsmOwnersScan.
+    ggml_tensor* t_add = Place(ggml_add(c(), t_dt_raw, t_dt_bias));
+    Launched(kg::Add(launch(), t_add), "dt add");
+    ggml_tensor* t_dt_pre = Place(ggml_softplus(c(), t_add));
+    Launched(kg::Unary(launch(), t_dt_pre), "dt softplus");
+    if (tc.has_dt_clamp) {
+      t_dt_pre = Place(ggml_clamp(c(), t_dt_pre, tc.dt_min, tc.dt_max));
+      Launched(kg::Clamp(launch(), t_dt_pre), "dt clamp");
+    }
+    ggml_tensor* t_dt_u = ggml_reshape_3d(c(), t_dt_pre, 1, kHeads, tot);
+    ggml_tensor* t_a_r = ggml_reshape_3d(c(), t_a, 1, kHeads, 1);
+    ggml_tensor* t_gate_u = Place(ggml_mul(c(), t_dt_u, t_a_r));
+    Launched(kg::Mul(launch(), t_gate_u), "dt mul a");
+
+    std::vector<ggml_tensor*> hist_u(static_cast<std::size_t>(tc.owners));
+    std::vector<ggml_tensor*> state_u(static_cast<std::size_t>(tc.owners));
+    for (int o = 0; o < tc.owners; ++o) {
+      hist_u[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kConvCh, 1),
+                hist_init[static_cast<std::size_t>(o)]);
+      state_u[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kStateElems, 1),
+                state_init[static_cast<std::size_t>(o)]);
+    }
+    ggml_tensor* conv_u = Place(kg::SsmOwnersConv(c(), t_xbc, t_cw, t_cb, hist_u));
+    ggml_tensor* scan_u = Place(kg::SsmOwnersScan(c(), conv_u, t_gate_u, t_dt_u, t_d, nullptr,
+                                                  state_u, kHeads, kHeadDim, kStateSize, kGroups,
+                                                  /*fused_dt=*/false));
+    ggml_tensor* scan_u_2d = ggml_reshape_2d(c(), scan_u, kInner, tot);
+    ggml_tensor* gn_u = Place(kg::SsmGateNorm(c(), scan_u_2d, t_z, t_nw, kGroups, 1e-5f,
+                                              tc.bf16_gn ? GGML_TYPE_BF16 : GGML_TYPE_F32));
+    Launched(kg::RunSsmOwnersConv(launch(), conv_u), "ssm_owners_conv unfused");
+    Launched(kg::RunSsmOwnersScan(launch(), scan_u), "ssm_owners_scan unfused");
+    Launched(kg::RunSsmGateNorm(launch(), gn_u), "ssm_gate_norm unfused");
+
+    // Run 2: Fused dt path (SsmOwnersConv -> SsmOwnersScan(fused_dt) -> SsmGateNorm).
+    std::vector<ggml_tensor*> hist_f(static_cast<std::size_t>(tc.owners));
+    std::vector<ggml_tensor*> state_f(static_cast<std::size_t>(tc.owners));
+    for (int o = 0; o < tc.owners; ++o) {
+      hist_f[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kConvCh, 1),
+                hist_init[static_cast<std::size_t>(o)]);
+      state_f[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kStateElems, 1),
+                state_init[static_cast<std::size_t>(o)]);
+    }
+    ggml_tensor* conv_f = Place(kg::SsmOwnersConv(c(), t_xbc, t_cw, t_cb, hist_f));
+    ggml_tensor* scan_f = Place(kg::SsmOwnersScan(
+        c(), conv_f, t_dt_raw, t_dt_bias, t_d, t_a, state_f, kHeads, kHeadDim, kStateSize, kGroups,
+        /*fused_dt=*/true, tc.has_dt_clamp, tc.dt_min, tc.dt_max));
+    ggml_tensor* scan_f_2d = ggml_reshape_2d(c(), scan_f, kInner, tot);
+    ggml_tensor* gn_f = Place(kg::SsmGateNorm(c(), scan_f_2d, t_z, t_nw, kGroups, 1e-5f,
+                                              tc.bf16_gn ? GGML_TYPE_BF16 : GGML_TYPE_F32));
+    Launched(kg::RunSsmOwnersConv(launch(), conv_f), "ssm_owners_conv fused");
+    Launched(kg::RunSsmOwnersScan(launch(), scan_f), "ssm_owners_scan fused");
+    Launched(kg::RunSsmGateNorm(launch(), gn_f), "ssm_gate_norm fused");
+
+    const auto got_scan_u = Download(scan_u);
+    const auto got_scan_f = Download(scan_f);
+    ASSERT_EQ(got_scan_f.size(), got_scan_u.size());
+    for (std::size_t i = 0; i < got_scan_u.size(); ++i) {
+      EXPECT_EQ(got_scan_f[i], got_scan_u[i]) << "scan bit mismatch at " << i;
+    }
+    for (int o = 0; o < tc.owners; ++o) {
+      const auto su = Download(state_u[static_cast<std::size_t>(o)]);
+      const auto sf = Download(state_f[static_cast<std::size_t>(o)]);
+      ASSERT_EQ(sf.size(), su.size());
+      for (std::size_t i = 0; i < su.size(); ++i) {
+        EXPECT_EQ(sf[i], su[i]) << "state bit mismatch owner=" << o << " idx=" << i;
+      }
+    }
+    if (tc.bf16_gn) {
+      const auto gnu = Download<ggml_bf16_t>(gn_u);
+      const auto gnf = Download<ggml_bf16_t>(gn_f);
+      ASSERT_EQ(gnf.size(), gnu.size());
+      for (std::size_t i = 0; i < gnu.size(); ++i) {
+        EXPECT_EQ(gnf[i].bits, gnu[i].bits) << "gn bf16 bit mismatch at " << i;
+      }
+    } else {
+      const auto gnu = Download(gn_u);
+      const auto gnf = Download(gn_f);
+      ASSERT_EQ(gnf.size(), gnu.size());
+      for (std::size_t i = 0; i < gnu.size(); ++i) {
+        EXPECT_EQ(gnf[i], gnu[i]) << "gn f32 bit mismatch at " << i;
+      }
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, SsmChunkFusedDtMatchesUnfused) {
+  constexpr std::int64_t kHeads = 4;
+  constexpr std::int64_t kHeadDim = 64;
+  constexpr std::int64_t kStateSize = 128;
+  constexpr std::int64_t kGroups = 2;
+  constexpr std::int64_t kInner = kHeads * kHeadDim;
+  constexpr std::int64_t kConvCh = kInner + (2 * kGroups * kStateSize);
+  constexpr std::int64_t kProjTot = kInner + kConvCh + kHeads;
+
+  struct Case {
+    std::int64_t tokens;
+    bool has_dt_clamp;
+    float dt_min;
+    float dt_max;
+  };
+  const float kInf = std::numeric_limits<float>::infinity();
+  const std::array cases = {
+      Case{64, true, 0.05f, 0.5f},
+      Case{64, false, 0.0f, 0.0f},
+      Case{128, true, -kInf, kInf},
+  };
+
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const Case tc = cases[ci];
+    SCOPED_TRACE(std::format("case={} tokens={} clamp={}", ci, tc.tokens, tc.has_dt_clamp));
+
+    std::vector<float> proj_v =
+        Normal(2500 + ci, static_cast<std::size_t>(kProjTot * tc.tokens), 0.5f);
+    for (std::int64_t t = 0; t < tc.tokens; ++t) {
+      proj_v[static_cast<std::size_t>((t * kProjTot) + kInner + kConvCh + 0)] =
+          (t % 2 == 0) ? 25.0f : -25.0f;
+    }
+    const auto hist_v = Normal(2510 + ci, static_cast<std::size_t>(3 * kConvCh), 0.3f);
+    const auto cw_v = Normal(2520 + ci, static_cast<std::size_t>(4 * kConvCh), 0.3f);
+    const auto cb_v = Normal(2530 + ci, static_cast<std::size_t>(kConvCh), 0.2f);
+    const auto state_v =
+        Normal(2540 + ci, static_cast<std::size_t>(kStateSize * kHeadDim * kHeads), 0.2f);
+    const auto dt_bias_v = Normal(2550 + ci, static_cast<std::size_t>(kHeads), 0.5f);
+    auto a_v = Normal(2560 + ci, static_cast<std::size_t>(kHeads), 0.5f);
+    for (float& x : a_v) x = -std::fabs(x) - 0.1f;
+    const auto d_v = Normal(2570 + ci, static_cast<std::size_t>(kHeads), 0.5f);
+
+    ggml_tensor* t_proj =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kProjTot, tc.tokens), proj_v);
+    const std::size_t el = sizeof(float);
+    ggml_tensor* t_xbc = ggml_view_2d(c(), t_proj, kConvCh, tc.tokens, kProjTot * el,
+                                      static_cast<std::size_t>(kInner) * el);
+    ggml_tensor* t_dt_raw = ggml_view_2d(c(), t_proj, kHeads, tc.tokens, kProjTot * el,
+                                         static_cast<std::size_t>(kInner + kConvCh) * el);
+    ggml_tensor* t_hist = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kConvCh, 1), hist_v);
+    ggml_tensor* t_cw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kConvCh), cw_v);
+    ggml_tensor* t_cb = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kConvCh), cb_v);
+    ggml_tensor* t_state =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kStateSize, kHeadDim, kHeads), state_v);
+    ggml_tensor* t_dt_bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), dt_bias_v);
+    ggml_tensor* t_a = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), a_v);
+    ggml_tensor* t_d = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), d_v);
+
+    // Unfused GPU dt gate (Add -> Softplus -> Clamp? -> Mul).
+    ggml_tensor* t_add = Place(ggml_add(c(), t_dt_raw, t_dt_bias));
+    Launched(kg::Add(launch(), t_add), "chunk dt add");
+    ggml_tensor* t_dt_pre = Place(ggml_softplus(c(), t_add));
+    Launched(kg::Unary(launch(), t_dt_pre), "chunk dt softplus");
+    if (tc.has_dt_clamp) {
+      t_dt_pre = Place(ggml_clamp(c(), t_dt_pre, tc.dt_min, tc.dt_max));
+      Launched(kg::Clamp(launch(), t_dt_pre), "chunk dt clamp");
+    }
+    ggml_tensor* t_dt_u = ggml_reshape_3d(c(), t_dt_pre, 1, kHeads, tc.tokens);
+    ggml_tensor* t_a_r = ggml_reshape_3d(c(), t_a, 1, kHeads, 1);
+    ggml_tensor* t_gate_u = Place(ggml_mul(c(), t_dt_u, t_a_r));
+    Launched(kg::Mul(launch(), t_gate_u), "chunk dt mul a");
+
+    ggml_tensor* out_u =
+        Place(kg::SsmChunk(c(), t_xbc, t_hist, t_cw, t_gate_u, t_dt_u, t_state, t_d, t_cb, nullptr,
+                           kHeads, kHeadDim, kStateSize, kGroups, /*fused_dt=*/false));
+    ggml_tensor* out_f = Place(kg::SsmChunk(
+        c(), t_xbc, t_hist, t_cw, t_dt_raw, t_dt_bias, t_state, t_d, t_cb, t_a, kHeads, kHeadDim,
+        kStateSize, kGroups, /*fused_dt=*/true, tc.has_dt_clamp, tc.dt_min, tc.dt_max));
+    Launched(kg::RunSsmChunk(launch(), out_u), "ssm_chunk unfused");
+    Launched(kg::RunSsmChunk(launch(), out_f), "ssm_chunk fused");
+
+    const auto got_u = Download(out_u);
+    const auto got_f = Download(out_f);
+    ASSERT_EQ(got_f.size(), got_u.size());
+    for (std::size_t i = 0; i < got_u.size(); ++i) {
+      EXPECT_EQ(got_f[i], got_u[i]) << "ssm_chunk bit mismatch at " << i;
+    }
+  }
+}
+
 }  // namespace

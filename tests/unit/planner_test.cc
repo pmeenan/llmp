@@ -8792,6 +8792,185 @@ TEST(PlannerPatternCoverageTest, SsmOwnersJoinClosedMamba2DecodeChains) {
   }
 }
 
+TEST(PlannerPatternCoverageTest, SsmChunkAbsorbsFusedDtGateAndRefusesObservedDt) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
+  implementations.push_back(Fake("test.ssm_chunk", Any(ir::Fused(FusedKind::kSsmChunk))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kHeads = 2, kHd = 64, kSk = 128, kGroups = 1, kRows = 64;
+  constexpr std::uint64_t kInner = kHeads * kHd;
+  constexpr std::uint64_t kCh = kInner + (2 * kGroups * kSk);
+  constexpr std::uint64_t kEl = 4;
+  // mode 0: finite clamp, mode 1: no clamp, mode 2: observed dt (refuses fused_dt).
+  for (const int mode : {0, 1, 2}) {
+    ir::Builder b;
+    const auto xbc = b.Input(F32({kCh, kRows, 1}));
+    const auto dt_raw = b.Input(F32({kHeads, kRows, 1}));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const auto cw = b.Weight(F32({4, kCh}), W(0));
+    const auto cb = b.Weight(F32({kCh}), W(1));
+    const auto dw = b.Weight(F32({kHeads}), W(2));
+    const auto dt_bias = b.Weight(F32({kHeads}), W(3));
+    const auto a_w = b.Weight(F32({kHeads}), W(4));
+    const auto hist_s = b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = 0});
+    const auto rec_s = b.State(F32({kSk * kHd * kHeads, 1}), ir::StateRef{.tensor = 1});
+
+    ir::TensorId dt = b.Unary(b.Add(dt_raw, dt_bias), ir::UnaryFn::kSoftplus);
+    if (mode != 1) {
+      dt = b.Clamp(dt, 0.001F, 0.1F);
+    }
+    const auto dt_heads = b.Reshape(dt, ir::ShapeOf({1, kHeads, kRows, 1}));
+    const auto a_head = b.Reshape(a_w, ir::ShapeOf({1, kHeads, 1, 1}));
+    const auto gate = b.Mul(dt_heads, a_head);
+
+    const auto h3 = b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1}));
+    const auto inp = b.Concat(h3, b.Cont(b.Transpose(xbc)), 0);
+    const auto tail = b.View(
+        inp, ir::ShapeOf({3, kCh, 1}),
+        {kEl, (3 + kRows) * kEl, (3 + kRows) * kCh * kEl, (3 + kRows) * kCh * kEl}, kRows * kEl);
+    b.CacheStore(hist_s, b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
+    const auto raw = b.Add(b.SsmConv(inp, cw), b.Reshape(cb, ir::ShapeOf({kCh, 1, 1})));
+    const auto conv = b.Unary(raw, ir::UnaryFn::kSilu);
+    const auto x_ssm = b.View(conv, ir::ShapeOf({kHd, kHeads, kRows, 1}),
+                              {kEl, kHd * kEl, kCh * kEl, kCh * kRows * kEl}, 0);
+    const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
+                              {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, kInner * kEl);
+    const auto c_ssm =
+        b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
+               {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
+    const auto state = b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1}));
+    const auto ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                             b.Cont(x_ssm), gate, dt_heads, state});
+    b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
+    const auto with_skip =
+        b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
+    b.Output(with_skip);
+    if (mode == 2) b.Output(dt);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("ssm_chunk", graph, registry, true);
+    CheckMatcherRewrites("ssm_chunk", graph, registry);
+
+    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    auto planned = ApplyPatternTable(std::span(FindPattern("ssm_chunk"), 1), graph, view, nullptr);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    int chunk_nodes = 0;
+    int softplus_nodes = 0;
+    bool got_fused_dt = false;
+    bool got_has_clamp = false;
+    for (const auto& node : planned->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSsmChunk)) {
+        ++chunk_nodes;
+        const auto p = node.Params<ir::SsmChunkParams>();
+        got_fused_dt = p.fused_dt;
+        got_has_clamp = p.has_dt_clamp;
+      }
+      if (node.key == ir::Primitive(ir::Op::kUnary) &&
+          node.Params<ir::UnaryParams>().fn == ir::UnaryFn::kSoftplus) {
+        ++softplus_nodes;
+      }
+    }
+    EXPECT_EQ(chunk_nodes, 1);
+    EXPECT_EQ(got_fused_dt, mode != 2);
+    EXPECT_EQ(got_has_clamp, mode == 0);
+    EXPECT_EQ(softplus_nodes, mode == 2 ? 1 : 0);
+  }
+}
+
+TEST(PlannerPatternCoverageTest, SsmOwnersAbsorbsFusedDtGateMultiOwner) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
+  implementations.push_back(
+      Fake("test.ssm_owners_conv", Any(ir::Fused(FusedKind::kSsmOwnersConv))));
+  implementations.push_back(
+      Fake("test.ssm_owners_scan", Any(ir::Fused(FusedKind::kSsmOwnersScan))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kHeads = 2, kHd = 64, kSk = 128, kGroups = 1, kOwners = 4;
+  constexpr std::uint64_t kInner = kHeads * kHd;
+  constexpr std::uint64_t kCh = kInner + (2 * kGroups * kSk);
+  constexpr std::uint64_t kEl = 4;
+  for (const bool with_clamp : {true, false}) {
+    ir::Builder b;
+    const auto xbc = b.Input(F32({kCh, kOwners, 1}));
+    const auto dt_raw = b.Input(F32({kHeads, kOwners, 1}));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const auto cw = b.Weight(F32({4, kCh}), W(0));
+    const auto dw = b.Weight(F32({kHeads}), W(1));
+    const auto dt_bias = b.Weight(F32({kHeads}), W(2));
+    const auto a_w = b.Weight(F32({kHeads}), W(3));
+
+    ir::TensorId dt = b.Unary(b.Add(dt_raw, dt_bias), ir::UnaryFn::kSoftplus);
+    if (with_clamp) {
+      dt = b.Clamp(dt, 0.001F, 0.1F);
+    }
+    const auto dt_heads = b.Reshape(dt, ir::ShapeOf({1, kHeads, kOwners, 1}));
+    const auto gate = b.Mul(dt_heads, b.Reshape(a_w, ir::ShapeOf({1, kHeads, 1, 1})));
+
+    std::array<ir::TensorId, kOwners> hist_s{}, rec_s{}, inps{}, outs{};
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      hist_s[o] =
+          b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>(2 * o)});
+      rec_s[o] = b.State(F32({kSk * kHd * kHeads, 1}),
+                         ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * o) + 1)});
+      const auto h3 = b.Reshape(hist_s[o], ir::ShapeOf({3, kCh, 1}));
+      const auto x_o = b.View(xbc, ir::ShapeOf({kCh, 1, 1}), {kEl, kCh * kEl, kCh * kEl, kCh * kEl},
+                              o * kCh * kEl);
+      inps[o] = b.Concat(h3, b.Cont(b.Transpose(x_o)), 0);
+      const auto tail = b.View(inps[o], ir::ShapeOf({3, kCh, 1}),
+                               {kEl, 4 * kEl, 4 * kCh * kEl, 4 * kCh * kEl}, kEl);
+      b.CacheStore(hist_s[o], b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
+    }
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      const auto conv = b.Unary(b.SsmConv(inps[o], cw), ir::UnaryFn::kSilu);
+      const auto x_ssm =
+          b.View(conv, ir::ShapeOf({kHd, kHeads, 1, 1}), {kEl, kHd * kEl, kCh * kEl, kCh * kEl}, 0);
+      const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}),
+                                {kEl, kSk * kEl, kCh * kEl, kCh * kEl}, kInner * kEl);
+      const auto c_ssm =
+          b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}), {kEl, kSk * kEl, kCh * kEl, kCh * kEl},
+                 (kInner + (kGroups * kSk)) * kEl);
+      const auto g_o = b.View(gate, ir::ShapeOf({1, kHeads, 1, 1}),
+                              {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
+      const auto dt_o = b.View(dt_heads, ir::ShapeOf({1, kHeads, 1, 1}),
+                               {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
+      const auto state = b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1}));
+      const auto ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                               b.Cont(x_ssm), g_o, dt_o, state});
+      b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
+      outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
+    }
+    ir::TensorId joined = outs[0];
+    for (std::uint64_t o = 1; o < kOwners; ++o) joined = b.Concat(joined, outs[o], 2);
+    b.Output(joined);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("ssm_owners", graph, registry, true);
+    CheckMatcherRewrites("ssm_owners", graph, registry);
+
+    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    auto planned = ApplyPatternTable(std::span(FindPattern("ssm_owners"), 1), graph, view, nullptr);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    int scan_nodes = 0;
+    int softplus_nodes = 0;
+    bool got_fused_dt = false;
+    bool got_has_clamp = false;
+    for (const auto& node : planned->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSsmOwnersScan)) {
+        ++scan_nodes;
+        const auto p = node.Params<ir::SsmOwnersScanParams>();
+        got_fused_dt = p.fused_dt;
+        got_has_clamp = p.has_dt_clamp;
+      }
+      if (node.key == ir::Primitive(ir::Op::kUnary) &&
+          node.Params<ir::UnaryParams>().fn == ir::UnaryFn::kSoftplus) {
+        ++softplus_nodes;
+      }
+    }
+    EXPECT_EQ(scan_nodes, 1);
+    EXPECT_TRUE(got_fused_dt);
+    EXPECT_EQ(got_has_clamp, with_clamp);
+    EXPECT_EQ(softplus_nodes, 0);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalControls) {
   struct Coverage {
     std::string_view pattern;

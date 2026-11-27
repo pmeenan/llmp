@@ -921,8 +921,9 @@ struct GdnChunkParams {
 inline constexpr std::uint32_t kGdnOwnersMax = 7;
 
 // Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
-// multi-owner decode conv/scan cohorts.
-inline constexpr std::uint32_t kSsmOwnersMax = 6;
+// multi-owner decode conv/scan cohorts (up to 5 owners within kMaxSources = 11
+// when kSsmOwnersScan carries its optional fused-dt A parameter at slot 5).
+inline constexpr std::uint32_t kSsmOwnersMax = 5;
 
 struct SsmGateNormParams {
   float eps = 0.0f;
@@ -936,7 +937,11 @@ struct SsmChunkParams {
   std::uint32_t groups = 0;
   std::uint32_t conv = 0;
   bool has_bias = false;
-  std::array<std::uint8_t, 3> reserved{};
+  bool fused_dt = false;
+  bool has_dt_clamp = false;
+  std::uint8_t reserved = 0;
+  float dt_min = 0.0f;
+  float dt_max = 0.0f;
 };
 
 struct SsmOwnersConvParams {
@@ -951,6 +956,11 @@ struct SsmOwnersScanParams {
   std::uint32_t head_dim = 0;
   std::uint32_t state_size = 0;
   std::uint32_t groups = 0;
+  bool fused_dt = false;
+  bool has_dt_clamp = false;
+  std::array<std::uint8_t, 2> reserved{};
+  float dt_min = 0.0f;
+  float dt_max = 0.0f;
 };
 
 struct HeadGateParams {
@@ -1099,8 +1109,8 @@ static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
               sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnChunkParams) == 24 &&
-              sizeof(SsmGateNormParams) == 8 && sizeof(SsmChunkParams) == 24 &&
-              sizeof(SsmOwnersConvParams) == 8 && sizeof(SsmOwnersScanParams) == 20 &&
+              sizeof(SsmGateNormParams) == 8 && sizeof(SsmChunkParams) == 32 &&
+              sizeof(SsmOwnersConvParams) == 8 && sizeof(SsmOwnersScanParams) == 32 &&
               sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);

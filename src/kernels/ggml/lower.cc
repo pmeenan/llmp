@@ -7521,11 +7521,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const bool out_bf16 = p_.tensor(n.out[0]).format.encoding == Encoding::kBF16;
       GdnChunkGate gate{};
       if (p.gate != 0) {
-        gate = GdnChunkGate{.z = src(6),
-                            .w = src(7),
-                            .fn = p.gate,
-                            .eps = p.norm_eps,
-                            .out_bf16 = out_bf16};
+        gate = GdnChunkGate{
+            .z = src(6), .w = src(7), .fn = p.gate, .eps = p.norm_eps, .out_bf16 = out_bf16};
       }
       ggml_tensor* result =
           GdnChunk(c_, src(0), src(1), src(2), src(3), src(4), src(5),
@@ -7669,9 +7666,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kSsmGateNorm: {
       const auto p = n.Params<ir::SsmGateNormParams>();
-      const ggml_type out_type =
-          p_.tensor(n.out[0]).format.encoding == format::Encoding::kBF16 ? GGML_TYPE_BF16
-                                                                         : GGML_TYPE_F32;
+      const ggml_type out_type = p_.tensor(n.out[0]).format.encoding == format::Encoding::kBF16
+                                     ? GGML_TYPE_BF16
+                                     : GGML_TYPE_F32;
       ggml_tensor* t = SsmGateNorm(c_, src(0), src(1), src(2), static_cast<std::int64_t>(p.groups),
                                    p.eps, out_type);
       Node(t, id);
@@ -7681,10 +7678,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     case FusedKind::kSsmChunk: {
       const auto p = n.Params<ir::SsmChunkParams>();
       ggml_tensor* bias = p.has_bias ? src(7) : nullptr;
+      ggml_tensor* a_head = p.fused_dt ? src(8) : nullptr;
       ggml_tensor* result =
-          SsmChunk(c_, src(0), src(1), src(2), src(3), src(4), src(5), src(6), bias,
+          SsmChunk(c_, src(0), src(1), src(2), src(3), src(4), src(5), src(6), bias, a_head,
                    static_cast<std::int64_t>(p.heads), static_cast<std::int64_t>(p.head_dim),
-                   static_cast<std::int64_t>(p.state_size), static_cast<std::int64_t>(p.groups));
+                   static_cast<std::int64_t>(p.state_size), static_cast<std::int64_t>(p.groups),
+                   p.fused_dt, p.has_dt_clamp, p.dt_min, p.dt_max);
       Node(result, id);
       const auto sv = static_cast<std::int64_t>(p.head_dim);
       const auto hv = static_cast<std::int64_t>(p.heads);
@@ -7713,7 +7712,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const std::size_t owners = p.owners;
       std::array<ggml_tensor*, ir::kSsmOwnersMax> histories{};
       if (owners == 0 || owners > histories.size() || n.nsrc != 4 + owners)
-        return Refused("an SSM owner cohort of 1 to 6");
+        return Refused("an SSM owner cohort of 1 to 5");
       for (std::size_t o = 0; o < owners; ++o) histories[o] = src(4 + o);
       ggml_tensor* bias = p.has_bias ? src(3) : nullptr;
       ggml_tensor* t = SsmOwnersConv(c_, src(0), src(1), bias, std::span(histories).first(owners));
@@ -7727,13 +7726,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::SsmOwnersScanParams>();
       const std::size_t owners = p.owners;
       std::array<ggml_tensor*, ir::kSsmOwnersMax> states{};
-      if (owners == 0 || owners > states.size() || n.nsrc != 5 + owners)
-        return Refused("an SSM owner cohort of 1 to 6");
-      for (std::size_t o = 0; o < owners; ++o) states[o] = src(5 + o);
+      if (owners == 0 || owners > states.size() || n.nsrc != 6 + owners)
+        return Refused("an SSM owner cohort of 1 to 5");
+      for (std::size_t o = 0; o < owners; ++o) states[o] = src(6 + o);
+      ggml_tensor* a_head = p.fused_dt ? src(5) : nullptr;
       ggml_tensor* t = SsmOwnersScan(
-          c_, src(0), src(1), src(2), src(3), std::span(states).first(owners),
+          c_, src(0), src(1), src(2), src(3), a_head, std::span(states).first(owners),
           static_cast<std::int64_t>(p.heads), static_cast<std::int64_t>(p.head_dim),
-          static_cast<std::int64_t>(p.state_size), static_cast<std::int64_t>(p.groups));
+          static_cast<std::int64_t>(p.state_size), static_cast<std::int64_t>(p.groups), p.fused_dt,
+          p.has_dt_clamp, p.dt_min, p.dt_max);
       if (!t) return Refused("an SSM owner cohort's scan beyond its node");
       Node(t, id);
       set(0, t);

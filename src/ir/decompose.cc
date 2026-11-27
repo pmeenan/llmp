@@ -1470,8 +1470,8 @@ Outputs DecomposeSsmGateNorm(D& d, const ParamBytes& params) {
 
 Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
   const auto p = Get<SsmChunkParams>(params);
-  const std::size_t expected = p.has_bias ? 8 : 7;
-  if (!d.need(expected, expected)) {
+  const std::size_t expected = p.fused_dt ? 9 : (p.has_bias ? 8 : 7);
+  if (!d.need(7, expected)) {
     return {};
   }
   const TensorDesc& xd = d.t(d.s(0));
@@ -1485,13 +1485,17 @@ Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
   const std::uint64_t conv_ch = d_inner + (std::uint64_t{2} * p.groups * p.state_size);
   const std::uint64_t hist = p.conv - 1;
   const std::uint64_t rows = xd.ne(1);
+  const bool dt_shapes_ok = p.fused_dt
+                                ? (gd.ne(0) == p.heads && gd.ne(1) == rows && gd.ne(2) == 1 &&
+                                   gd.ne(3) == 1 && dtd.shape().ne == S(p.heads).ne &&
+                                   d.s(8).valid() && d.t(d.s(8)).shape().ne == S(p.heads).ne)
+                                : (gd.shape().ne == S(1, p.heads, rows, 1).ne &&
+                                   dtd.shape().ne == S(1, p.heads, rows, 1).ne);
   if (!d.check(xd.ne(0) == conv_ch && rows != 0 && xd.ne(2) == 1 && xd.ne(3) == 1 &&
                    hd.ne(0) * hd.ne(1) * hd.ne(2) * hd.ne(3) == hist * conv_ch &&
-                   wd.shape().ne == S(p.conv, conv_ch).ne &&
-                   gd.shape().ne == S(1, p.heads, rows, 1).ne &&
-                   dtd.shape().ne == S(1, p.heads, rows, 1).ne &&
+                   wd.shape().ne == S(p.conv, conv_ch).ne && dt_shapes_ok &&
                    sd.shape().ne == S(p.state_size, p.head_dim, p.heads, 1).ne &&
-                   dd.shape().ne == S(p.heads).ne &&
+                   dd.shape().ne == S(p.heads).ne && (d.s(7).valid() == p.has_bias) &&
                    (!p.has_bias || d.t(d.s(7)).shape().ne == S(conv_ch).ne),
                GraphError::kShape, "valid Mamba2 chunk shapes")) {
     return {};
@@ -1515,9 +1519,18 @@ Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
   const TensorId c_ssm = b.View(conv, S(p.state_size, p.groups, rows, 1),
                                 Nb{el, p.state_size * el, conv_ch * el, conv_ch * rows * el},
                                 (d_inner + (std::uint64_t{p.groups} * p.state_size)) * el);
-  const Outputs ran =
-      b.Fused(FusedKind::kSsmScan,
-              std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), d.s(3), d.s(4), d.s(5)});
+  TensorId gate_t = d.s(3);
+  TensorId dt_t = d.s(4);
+  if (p.fused_dt) {
+    TensorId dt = b.Unary(b.Add(d.s(3), d.s(4)), UnaryFn::kSoftplus);
+    if (p.has_dt_clamp) {
+      dt = b.Clamp(dt, p.dt_min, p.dt_max);
+    }
+    dt_t = b.Reshape(dt, S(1, p.heads, rows, 1));
+    gate_t = b.Mul(dt_t, b.Reshape(d.s(8), S(1, p.heads, 1, 1)));
+  }
+  const Outputs ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                              b.Cont(x_ssm), gate_t, dt_t, d.s(5)});
   if (!b.ok()) {
     return {};
   }
@@ -1581,18 +1594,27 @@ Outputs DecomposeSsmOwnersConv(D& d, const ParamBytes& params) {
 
 Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
   const auto p = Get<SsmOwnersScanParams>(params);
-  if (!d.need(5 + std::size_t{p.owners}, 5 + std::size_t{p.owners})) {
+  if (!d.need(5, 6 + std::size_t{p.owners})) {
     return {};
   }
   const TensorDesc& cd = d.t(d.s(0));
   const std::uint64_t d_inner = std::uint64_t{p.heads} * p.head_dim;
   const std::uint64_t conv_ch = d_inner + (std::uint64_t{2} * p.groups * p.state_size);
   const std::uint64_t tot = cd.ne(1);
+  bool states_valid = true;
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    states_valid = states_valid && d.s(6 + o).valid();
+  }
+  const bool dt_shapes_ok =
+      p.fused_dt
+          ? (d.t(d.s(1)).ne(0) == p.heads && d.t(d.s(1)).ne(1) == tot && d.t(d.s(1)).ne(2) == 1 &&
+             d.t(d.s(1)).ne(3) == 1 && d.t(d.s(2)).shape().ne == S(p.heads).ne && d.s(5).valid() &&
+             d.t(d.s(5)).shape().ne == S(p.heads).ne)
+          : (!d.s(5).valid() && d.t(d.s(1)).shape().ne == S(1, p.heads, tot, 1).ne &&
+             d.t(d.s(2)).shape().ne == S(1, p.heads, tot, 1).ne);
   if (!d.check(cd.ne(0) == conv_ch && tot != 0 && p.owners != 0 && tot % p.owners == 0 &&
-                   cd.ne(2) == 1 && cd.ne(3) == 1 &&
-                   d.t(d.s(1)).shape().ne == S(1, p.heads, tot, 1).ne &&
-                   d.t(d.s(2)).shape().ne == S(1, p.heads, tot, 1).ne &&
-                   d.t(d.s(3)).shape().ne == S(p.heads).ne,
+                   cd.ne(2) == 1 && cd.ne(3) == 1 && dt_shapes_ok &&
+                   d.t(d.s(3)).shape().ne == S(p.heads).ne && states_valid,
                GraphError::kShape, "valid Mamba2 owners scan shapes")) {
     return {};
   }
@@ -1601,6 +1623,16 @@ Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   const TensorId conv = d.Packed(d.s(0));
   const TensorId d_head = b.Reshape(d.s(3), S(1, p.heads, 1, 1));
+  TensorId gate_root = d.s(1);
+  TensorId dt_root = d.s(2);
+  if (p.fused_dt) {
+    TensorId dt = b.Unary(b.Add(d.s(1), d.s(2)), UnaryFn::kSoftplus);
+    if (p.has_dt_clamp) {
+      dt = b.Clamp(dt, p.dt_min, p.dt_max);
+    }
+    dt_root = b.Reshape(dt, S(1, p.heads, tot, 1));
+    gate_root = b.Mul(dt_root, b.Reshape(d.s(5), S(1, p.heads, 1, 1)));
+  }
   const auto slice_gate = [&](TensorId t, std::uint32_t o) {
     if (p.owners == 1) return t;
     const TensorDesc& td = d.t(t);
@@ -1619,11 +1651,11 @@ Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
         b.View(conv, S(p.state_size, p.groups, n, 1),
                Nb{el, p.state_size * el, conv_ch * el, conv_ch * n * el},
                base + ((d_inner + (std::uint64_t{p.groups} * p.state_size)) * el));
-    const TensorId state_leaf = d.s(5 + o);
+    const TensorId state_leaf = d.s(6 + o);
     const TensorId state = b.Reshape(state_leaf, S(p.state_size, p.head_dim, p.heads, 1));
-    const Outputs ran = b.Fused(FusedKind::kSsmScan,
-                                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
-                                           slice_gate(d.s(1), o), slice_gate(d.s(2), o), state});
+    const Outputs ran = b.Fused(
+        FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
+                                        slice_gate(gate_root, o), slice_gate(dt_root, o), state});
     if (!b.ok()) {
       return {};
     }

@@ -196,14 +196,12 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
       for (int i = tid; i < n1 * 10; i += kThreads) {
         const int tok = i / 10;
         const int part = i % 10;
-        const float* base =
-            part < 4
-                ? a.k + (static_cast<std::int64_t>(t1 + tok) * a.sq2) + (hq * a.sq1) + (part * 32)
-            : part < 8
-                ? a.q + (static_cast<std::int64_t>(t1 + tok) * a.sq2) + (hq * a.sq1) +
-                      ((part - 4) * 32)
-                : a.v + (static_cast<std::int64_t>(t1 + tok) * a.sv2) + (h * a.sv1) + vb0 +
-                      ((part - 8) * 32);
+        const float* base = part < 4   ? a.k + (static_cast<std::int64_t>(t1 + tok) * a.sq2) +
+                                             (hq * a.sq1) + (part * 32)
+                            : part < 8 ? a.q + (static_cast<std::int64_t>(t1 + tok) * a.sq2) +
+                                             (hq * a.sq1) + ((part - 4) * 32)
+                                       : a.v + (static_cast<std::int64_t>(t1 + tok) * a.sv2) +
+                                             (h * a.sv1) + vb0 + ((part - 8) * 32);
         asm volatile("prefetch.global.L2 [%0];" ::"l"(base));
       }
     }
@@ -414,9 +412,9 @@ __global__ void __launch_bounds__(kThreads, 1) SsmChunkedKernel(const SsmChunkAr
 }
 
 bool RaisedSsmChunked() {
-  static const bool raised = cudaFuncSetAttribute(SsmChunkedKernel,
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  static_cast<int>(sizeof(SsmSmem))) == cudaSuccess;
+  static const bool raised =
+      cudaFuncSetAttribute(SsmChunkedKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(sizeof(SsmSmem))) == cudaSuccess;
   return raised;
 }
 
@@ -434,8 +432,7 @@ bool TryLaunchSsmScanChunked(void* stream, const float* q, const float* k, const
   if ((reinterpret_cast<std::uintptr_t>(q) % 16) != 0 ||
       (reinterpret_cast<std::uintptr_t>(k) % 16) != 0 ||
       (reinterpret_cast<std::uintptr_t>(state_in) % 8) != 0 ||
-      (reinterpret_cast<std::uintptr_t>(state_out) % 8) != 0 || (sq1 % 4) != 0 ||
-      (sq2 % 4) != 0) {
+      (reinterpret_cast<std::uintptr_t>(state_out) % 8) != 0 || (sq1 % 4) != 0 || (sq2 % 4) != 0) {
     return false;
   }
   if (!RaisedSsmChunked()) {
@@ -473,13 +470,54 @@ constexpr std::size_t kOpParamsOffset = 32;
 
 __device__ __forceinline__ float SiluF32(float x) { return x / (1.0f + expf(-x)); }
 
+// Exact F32 dt-gate math matching Add(dt_raw, dt_bias) -> Softplus -> Clamp -> Mul(..., A)
+// (unary.cu op_softplus: x > 20.0f ? x : log1pf(expf(x))).
+__device__ __forceinline__ void EvalFusedDt(float dt_raw, float dt_bias, float a_head,
+                                            bool has_dt_clamp, float dt_min, float dt_max,
+                                            float& dt_out, float& gate_out) {
+  const float x = __fadd_rn(dt_raw, dt_bias);
+  float dt = x > 20.0f ? x : log1pf(expf(x));
+  if (has_dt_clamp) {
+    dt = fminf(fmaxf(dt, dt_min), dt_max);
+  }
+  dt_out = dt;
+  gate_out = __fmul_rn(dt, a_head);
+}
+
+__device__ __forceinline__ float4 LoadStateV4EvictFirst(const float* p) {
+  float4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  std::uint64_t policy = 0;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+  asm volatile("ld.global.cs.L2::cache_hint.v4.f32 {%0, %1, %2, %3}, [%4], %5;\n"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(p), "l"(policy));
+#else
+  v = __ldcs(reinterpret_cast<const float4*>(p));
+#endif
+  return v;
+}
+
+__device__ __forceinline__ void StoreStateV4Streaming(float* p, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  std::uint64_t policy = 0;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+  asm volatile("st.global.cs.L2::cache_hint.v4.f32 [%0], {%1, %2, %3, %4}, %5;\n"
+               :
+               : "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(policy));
+#else
+  __stcs(reinterpret_cast<float4*>(p), v);
+#endif
+}
+
 // ------------------------------------------------------------ SsmGateNorm
 
+// No __restrict__ on producer-written pointers (y, z) under PDL (RE-069).
 template <bool kBf16Out>
-__global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __restrict__ z,
-                                  const float* __restrict__ w, void* __restrict__ dst_raw,
+__global__ void SsmGateNormKernel(const float* y, const float* z, const float* w, void* dst_raw,
                                   int d_inner, int groups, int rows, std::int64_t z_stride,
                                   float eps) {
+  ggml_cuda_pdl_sync();
   const int g = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % 32;
@@ -620,6 +658,7 @@ __global__ void SsmGateNormKernel(const float* __restrict__ y, const float* __re
     }
     __syncthreads();
   }
+  ggml_cuda_pdl_lc();
 }
 
 // ------------------------------------------------------------ SsmChunk (fused prefill)
@@ -690,8 +729,9 @@ struct SsmFusedChunkArgs {
   const float* history;
   const float* conv_w;
   const float* conv_bias;
-  const float* gate;
-  const float* dt;
+  const float* gate;    // precomputed gate when !fused_dt; dt_raw when fused_dt
+  const float* dt;      // precomputed dt when !fused_dt; dt_bias when fused_dt
+  const float* a_head;  // A [heads] when fused_dt, else nullptr
   const float* state_in;
   const float* d_head;
   float* dst;
@@ -704,6 +744,11 @@ struct SsmFusedChunkArgs {
   int conv_ch;
   std::int64_t xbc_stride;
   std::int64_t sg1, sg2, sb1, sb2;
+  std::int64_t dt_raw_stride;
+  bool fused_dt;
+  bool has_dt_clamp;
+  float dt_min;
+  float dt_max;
 };
 
 __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFusedChunkArgs a) {
@@ -921,17 +966,30 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
       }
     }
 
-    // Warp 0 computes inclusive prefix sum of g and loads dt.
+    // Warp 0 computes inclusive prefix sum of g and loads (or evaluates fused) dt.
     if (warp == 0) {
       float g0 = 0.f, g1 = 0.f, b0 = 0.f, b1 = 0.f;
       const int i0 = 2 * lane;
-      if (i0 < n) {
-        g0 = a.gate[(static_cast<std::int64_t>(t0 + i0) * a.sg2) + (h * a.sg1)];
-        b0 = a.dt[(static_cast<std::int64_t>(t0 + i0) * a.sb2) + (h * a.sb1)];
-      }
-      if (i0 + 1 < n) {
-        g1 = a.gate[(static_cast<std::int64_t>(t0 + i0 + 1) * a.sg2) + (h * a.sg1)];
-        b1 = a.dt[(static_cast<std::int64_t>(t0 + i0 + 1) * a.sb2) + (h * a.sb1)];
+      if (a.fused_dt) {
+        const float dt_bias_h = a.dt[h];
+        const float a_h = a.a_head[h];
+        if (i0 < n) {
+          const float raw0 = a.gate[(static_cast<std::int64_t>(t0 + i0) * a.dt_raw_stride) + h];
+          EvalFusedDt(raw0, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, b0, g0);
+        }
+        if (i0 + 1 < n) {
+          const float raw1 = a.gate[(static_cast<std::int64_t>(t0 + i0 + 1) * a.dt_raw_stride) + h];
+          EvalFusedDt(raw1, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, b1, g1);
+        }
+      } else {
+        if (i0 < n) {
+          g0 = a.gate[(static_cast<std::int64_t>(t0 + i0) * a.sg2) + (h * a.sg1)];
+          b0 = a.dt[(static_cast<std::int64_t>(t0 + i0) * a.sb2) + (h * a.sb1)];
+        }
+        if (i0 + 1 < n) {
+          g1 = a.gate[(static_cast<std::int64_t>(t0 + i0 + 1) * a.sg2) + (h * a.sg1)];
+          b1 = a.dt[(static_cast<std::int64_t>(t0 + i0 + 1) * a.sb2) + (h * a.sb1)];
+        }
       }
       float incl = g0 + g1;
 #pragma unroll
@@ -1059,8 +1117,7 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
     const float wp_max = WarpMaxF32(amax_p);
     if (lane == 0) s.wmax[0][warp] = wp_max;
     __syncthreads();
-    const float blk_p =
-        fmaxf(fmaxf(s.wmax[0][0], s.wmax[0][1]), fmaxf(s.wmax[0][2], s.wmax[0][3]));
+    const float blk_p = fmaxf(fmaxf(s.wmax[0][0], s.wmax[0][1]), fmaxf(s.wmax[0][2], s.wmax[0][3]));
     float scale_p = 1.0f;
     float inv_p = 0.0f;
     Fp16DynamicScale(blk_p, scale_p, inv_p);
@@ -1223,43 +1280,46 @@ struct SsmOwnersConvArgs {
 };
 
 __global__ void SsmOwnersConvKernel(const SsmOwnersConvArgs a) {
+  ggml_cuda_pdl_sync();
   const int ch = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
   const int o = static_cast<int>(blockIdx.y);
-  if (ch >= a.conv_ch || o >= a.owners) return;
+  if (ch < a.conv_ch && o < a.owners) {
+    const float w0 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 0];
+    const float w1 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 1];
+    const float w2 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 2];
+    const float w3 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 3];
+    const float bias = a.conv_bias != nullptr ? a.conv_bias[ch] : 0.0f;
 
-  const float w0 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 0];
-  const float w1 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 1];
-  const float w2 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 2];
-  const float w3 = a.conv_w[(static_cast<std::int64_t>(ch) * 4) + 3];
-  const float bias = a.conv_bias != nullptr ? a.conv_bias[ch] : 0.0f;
+    float* hist = a.histories[o] + (static_cast<std::int64_t>(ch) * 3);
+    float h0 = hist[0];
+    float h1 = hist[1];
+    float h2 = hist[2];
 
-  float* hist = a.histories[o] + (static_cast<std::int64_t>(ch) * 3);
-  float h0 = hist[0];
-  float h1 = hist[1];
-  float h2 = hist[2];
-
-  const int base_tok = o * a.rows_per_owner;
-  for (int t = 0; t < a.rows_per_owner; ++t) {
-    const int tok = base_tok + t;
-    const float x = a.xbc[(static_cast<std::int64_t>(tok) * a.xbc_stride) + ch];
-    const float r = fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, fmaf(w0, h0, bias))));
-    a.dst[(static_cast<std::int64_t>(tok) * a.conv_ch) + ch] = SiluF32(r);
-    h0 = h1;
-    h1 = h2;
-    h2 = x;
+    const int base_tok = o * a.rows_per_owner;
+    for (int t = 0; t < a.rows_per_owner; ++t) {
+      const int tok = base_tok + t;
+      const float x = a.xbc[(static_cast<std::int64_t>(tok) * a.xbc_stride) + ch];
+      const float r = fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, fmaf(w0, h0, bias))));
+      a.dst[(static_cast<std::int64_t>(tok) * a.conv_ch) + ch] = SiluF32(r);
+      h0 = h1;
+      h1 = h2;
+      h2 = x;
+    }
+    hist[0] = h0;
+    hist[1] = h1;
+    hist[2] = h2;
   }
-  hist[0] = h0;
-  hist[1] = h1;
-  hist[2] = h2;
+  ggml_cuda_pdl_lc();
 }
 
 // ------------------------------------------------------------ SsmOwnersScan
 
 struct SsmOwnersScanArgs {
   const float* conv;
-  const float* gate;
-  const float* dt;
+  const float* gate;  // precomputed gate when !fused_dt; dt_raw when fused_dt
+  const float* dt;    // precomputed dt when !fused_dt; dt_bias when fused_dt
   const float* d_head;
+  const float* a_head;  // A [heads] when fused_dt, else nullptr
   float* dst;
   float* states[kSsmOwnersMax];
   int owners;
@@ -1271,78 +1331,112 @@ struct SsmOwnersScanArgs {
   int d_inner;
   int conv_ch;
   std::int64_t sg1, sg2, sb1, sb2;
+  std::int64_t dt_raw_stride;
+  bool fused_dt;
+  bool has_dt_clamp;
+  float dt_min;
+  float dt_max;
 };
 
 __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
+  ggml_cuda_pdl_sync();
   const int h = static_cast<int>(blockIdx.x);
   const int warp = static_cast<int>(threadIdx.x) / 32;
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const int col = (static_cast<int>(blockIdx.y) * 8) + warp;
   const int o = static_cast<int>(blockIdx.z);
-  if (col >= a.sv || h >= a.heads || o >= a.owners) return;
+  if (col < a.sv && h < a.heads && o < a.owners) {
+    const int hq = h / (a.heads / a.qk_heads);
+    const float d_val = a.d_head[h];
+    const float dt_bias_h = a.fused_dt ? a.dt[h] : 0.0f;
+    const float a_h = a.fused_dt ? a.a_head[h] : 0.0f;
+    float* state_ptr = a.states[o] + ((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk;
+    const int base_tok = o * a.rows_per_owner;
 
-  const int hq = h / (a.heads / a.qk_heads);
-  const float d_val = a.d_head[h];
-  float* state_ptr =
-      a.states[o] + ((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk;
-  const int base_tok = o * a.rows_per_owner;
-
-  if (a.sk == 128 && (a.d_inner % 4) == 0 &&
-      ((reinterpret_cast<std::uintptr_t>(a.conv) |
-        reinterpret_cast<std::uintptr_t>(state_ptr)) %
-       16) == 0) {
-    float4 st = __ldcs(reinterpret_cast<const float4*>(state_ptr + (lane * 4)));
-    for (int t = 0; t < a.rows_per_owner; ++t) {
-      const int tok = base_tok + t;
-      const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
-      const float x_val = conv_row[(h * a.sv) + col];
-      const float4 bv = *reinterpret_cast<const float4*>(
-          conv_row + a.d_inner + (hq * 128) + (lane * 4));
-      const float4 cv = *reinterpret_cast<const float4*>(
-          conv_row + a.d_inner + (a.qk_heads * 128) + (hq * 128) + (lane * 4));
-      const float decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
-      const float dtx = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)] * x_val;
-      st.x = fmaf(bv.x, dtx, st.x * decay);
-      st.y = fmaf(bv.y, dtx, st.y * decay);
-      st.z = fmaf(bv.z, dtx, st.z * decay);
-      st.w = fmaf(bv.w, dtx, st.w * decay);
-      float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+    if (a.sk == 128 && (a.d_inner % 4) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(a.conv) | reinterpret_cast<std::uintptr_t>(state_ptr)) %
+         16) == 0) {
+      float4 st = LoadStateV4EvictFirst(state_ptr + (lane * 4));
+      for (int t = 0; t < a.rows_per_owner; ++t) {
+        const int tok = base_tok + t;
+        const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
+        const float x_val = conv_row[(h * a.sv) + col];
+        const float4 bv =
+            *reinterpret_cast<const float4*>(conv_row + a.d_inner + (hq * 128) + (lane * 4));
+        const float4 cv = *reinterpret_cast<const float4*>(
+            conv_row + a.d_inner + (a.qk_heads * 128) + (hq * 128) + (lane * 4));
+        float dt_val = 0.0f;
+        float decay = 0.0f;
+        if (lane == 0) {
+          if (a.fused_dt) {
+            float gate_val = 0.0f;
+            const float raw = a.gate[(static_cast<std::int64_t>(tok) * a.dt_raw_stride) + h];
+            EvalFusedDt(raw, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, dt_val, gate_val);
+            decay = expf(gate_val);
+          } else {
+            decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
+            dt_val = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)];
+          }
+        }
+        dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
+        decay = __shfl_sync(0xffffffffu, decay, 0);
+        const float dtx = dt_val * x_val;
+        st.x = fmaf(bv.x, dtx, st.x * decay);
+        st.y = fmaf(bv.y, dtx, st.y * decay);
+        st.z = fmaf(bv.z, dtx, st.z * decay);
+        st.w = fmaf(bv.w, dtx, st.w * decay);
+        float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down_sync(0xffffffffu, acc, off);
+        for (int off = 16; off > 0; off >>= 1) {
+          acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) {
+          a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
+              fmaf(x_val, d_val, acc);
+        }
       }
-      if (lane == 0) {
-        a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
-            fmaf(x_val, d_val, acc);
-      }
-    }
-    __stcs(reinterpret_cast<float4*>(state_ptr + (lane * 4)), st);
-    return;
-  }
-
-  for (int t = 0; t < a.rows_per_owner; ++t) {
-    const int tok = base_tok + t;
-    const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
-    const float x_val = conv_row[(h * a.sv) + col];
-    const float* b_row = conv_row + a.d_inner + (hq * a.sk);
-    const float* c_row = conv_row + a.d_inner + (a.qk_heads * a.sk) + (hq * a.sk);
-    const float decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
-    const float dtx = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)] * x_val;
-    float acc = 0.0f;
-    for (int i = lane; i < a.sk; i += 32) {
-      const float s_new = fmaf(b_row[i], dtx, state_ptr[i] * decay);
-      state_ptr[i] = s_new;
-      acc = fmaf(s_new, c_row[i], acc);
-    }
+      StoreStateV4Streaming(state_ptr + (lane * 4), st);
+    } else {
+      for (int t = 0; t < a.rows_per_owner; ++t) {
+        const int tok = base_tok + t;
+        const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
+        const float x_val = conv_row[(h * a.sv) + col];
+        const float* b_row = conv_row + a.d_inner + (hq * a.sk);
+        const float* c_row = conv_row + a.d_inner + (a.qk_heads * a.sk) + (hq * a.sk);
+        float dt_val = 0.0f;
+        float decay = 0.0f;
+        if (lane == 0) {
+          if (a.fused_dt) {
+            float gate_val = 0.0f;
+            const float raw = a.gate[(static_cast<std::int64_t>(tok) * a.dt_raw_stride) + h];
+            EvalFusedDt(raw, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, dt_val, gate_val);
+            decay = expf(gate_val);
+          } else {
+            decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
+            dt_val = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)];
+          }
+        }
+        dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
+        decay = __shfl_sync(0xffffffffu, decay, 0);
+        const float dtx = dt_val * x_val;
+        float acc = 0.0f;
+        for (int i = lane; i < a.sk; i += 32) {
+          const float s_new = fmaf(b_row[i], dtx, state_ptr[i] * decay);
+          state_ptr[i] = s_new;
+          acc = fmaf(s_new, c_row[i], acc);
+        }
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      acc += __shfl_down_sync(0xffffffffu, acc, off);
-    }
-    if (lane == 0) {
-      a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
-          fmaf(x_val, d_val, acc);
+        for (int off = 16; off > 0; off >>= 1) {
+          acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) {
+          a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
+              fmaf(x_val, d_val, acc);
+        }
+      }
     }
   }
+  ggml_cuda_pdl_lc();
 }
 
 }  // namespace
@@ -1363,14 +1457,17 @@ std::expected<void, KernelFailure> RunSsmGateNorm(LaunchContext& launch, ggml_te
     const int rows = static_cast<int>(y->ne[1]);
     const std::int64_t z_stride = static_cast<std::int64_t>(z->nb[1] / sizeof(float));
     const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(min(rows, 65535)));
+    const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, context.stream());
     if (node->type == GGML_TYPE_BF16) {
-      SsmGateNormKernel<true><<<grid, 256, 0, context.stream()>>>(
-          static_cast<const float*>(y->data), static_cast<const float*>(z->data),
-          static_cast<const float*>(w->data), node->data, d_inner, groups, rows, z_stride, eps);
+      ggml_cuda_kernel_launch(SsmGateNormKernel<true>, params, static_cast<const float*>(y->data),
+                              static_cast<const float*>(z->data),
+                              static_cast<const float*>(w->data), node->data, d_inner, groups, rows,
+                              z_stride, eps);
     } else {
-      SsmGateNormKernel<false><<<grid, 256, 0, context.stream()>>>(
-          static_cast<const float*>(y->data), static_cast<const float*>(z->data),
-          static_cast<const float*>(w->data), node->data, d_inner, groups, rows, z_stride, eps);
+      ggml_cuda_kernel_launch(SsmGateNormKernel<false>, params, static_cast<const float*>(y->data),
+                              static_cast<const float*>(z->data),
+                              static_cast<const float*>(w->data), node->data, d_inner, groups, rows,
+                              z_stride, eps);
     }
   });
 }
@@ -1390,15 +1487,25 @@ std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tenso
     const int heads = static_cast<int>(LlmpOpInt(node, 0));
     const int head_dim = static_cast<int>(LlmpOpInt(node, 1));
     const int groups = static_cast<int>(LlmpOpInt(node, 3));
-    const int has_bias = static_cast<int>(LlmpOpInt(node, 4));
+    const int flags = static_cast<int>(LlmpOpInt(node, 4));
+    const bool has_bias = (flags & 1) != 0;
+    const bool fused_dt = (flags & 2) != 0;
+    const bool has_dt_clamp = (flags & 4) != 0;
+    float dt_min = 0.0f;
+    float dt_max = 0.0f;
+    std::memcpy(&dt_min, reinterpret_cast<const char*>(node->op_params) + kOpParamsOffset + 20,
+                sizeof(dt_min));
+    std::memcpy(&dt_max, reinterpret_cast<const char*>(node->op_params) + kOpParamsOffset + 24,
+                sizeof(dt_max));
     const ggml_tensor* xbc = node->src[0];
     const ggml_tensor* hist = node->src[1];
     const ggml_tensor* conv_w = node->src[2];
-    const ggml_tensor* gate = node->src[3];
-    const ggml_tensor* dt = node->src[4];
+    const ggml_tensor* s3 = node->src[3];
+    const ggml_tensor* s4 = node->src[4];
     const ggml_tensor* state = node->src[5];
     const ggml_tensor* d_head = node->src[6];
-    const ggml_tensor* conv_bias = has_bias != 0 ? node->src[7] : nullptr;
+    const ggml_tensor* a_head = fused_dt ? node->src[7] : nullptr;
+    const ggml_tensor* conv_bias = has_bias ? node->src[7 + (fused_dt ? 1 : 0)] : nullptr;
     const int tokens = static_cast<int>(xbc->ne[1]);
     const int d_inner = heads * head_dim;
     auto* dst = static_cast<float*>(node->data);
@@ -1407,8 +1514,9 @@ std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tenso
         .history = static_cast<const float*>(hist->data),
         .conv_w = static_cast<const float*>(conv_w->data),
         .conv_bias = conv_bias != nullptr ? static_cast<const float*>(conv_bias->data) : nullptr,
-        .gate = static_cast<const float*>(gate->data),
-        .dt = static_cast<const float*>(dt->data),
+        .gate = static_cast<const float*>(s3->data),
+        .dt = static_cast<const float*>(s4->data),
+        .a_head = a_head != nullptr ? static_cast<const float*>(a_head->data) : nullptr,
         .state_in = static_cast<const float*>(state->data),
         .d_head = static_cast<const float*>(d_head->data),
         .dst = dst,
@@ -1420,10 +1528,15 @@ std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tenso
         .d_inner = d_inner,
         .conv_ch = static_cast<int>(xbc->ne[0]),
         .xbc_stride = static_cast<std::int64_t>(xbc->nb[1] / sizeof(float)),
-        .sg1 = static_cast<std::int64_t>(gate->nb[1] / sizeof(float)),
-        .sg2 = static_cast<std::int64_t>(gate->nb[2] / sizeof(float)),
-        .sb1 = static_cast<std::int64_t>(dt->nb[1] / sizeof(float)),
-        .sb2 = static_cast<std::int64_t>(dt->nb[2] / sizeof(float)),
+        .sg1 = fused_dt ? 0 : static_cast<std::int64_t>(s3->nb[1] / sizeof(float)),
+        .sg2 = fused_dt ? 0 : static_cast<std::int64_t>(s3->nb[2] / sizeof(float)),
+        .sb1 = fused_dt ? 0 : static_cast<std::int64_t>(s4->nb[1] / sizeof(float)),
+        .sb2 = fused_dt ? 0 : static_cast<std::int64_t>(s4->nb[2] / sizeof(float)),
+        .dt_raw_stride = fused_dt ? static_cast<std::int64_t>(s3->nb[1] / sizeof(float)) : 0,
+        .fused_dt = fused_dt,
+        .has_dt_clamp = has_dt_clamp,
+        .dt_min = dt_min,
+        .dt_max = dt_max,
     };
     const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(head_dim / kBV));
     SsmChunkedFusedKernel<<<grid, kThreads, sizeof(SsmFusedSmem), context.stream()>>>(args);
@@ -1454,7 +1567,8 @@ std::expected<void, KernelFailure> RunSsmOwnersConv(LaunchContext& launch, ggml_
     args.xbc_stride = static_cast<std::int64_t>(xbc->nb[1] / sizeof(float));
     const dim3 grid(static_cast<unsigned>((args.conv_ch + 255) / 256),
                     static_cast<unsigned>(owners));
-    SsmOwnersConvKernel<<<grid, 256, 0, context.stream()>>>(args);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, context.stream());
+    ggml_cuda_kernel_launch(SsmOwnersConvKernel, params, args);
   });
 }
 
@@ -1468,15 +1582,26 @@ std::expected<void, KernelFailure> RunSsmOwnersScan(LaunchContext& launch, ggml_
     const int head_dim = static_cast<int>(LlmpOpInt(node, 2));
     const int state_size = static_cast<int>(LlmpOpInt(node, 3));
     const int groups = static_cast<int>(LlmpOpInt(node, 4));
+    const int flags = static_cast<int>(LlmpOpInt(node, 5));
+    const bool fused_dt = (flags & 1) != 0;
+    const bool has_dt_clamp = (flags & 2) != 0;
+    float dt_min = 0.0f;
+    float dt_max = 0.0f;
+    std::memcpy(&dt_min, reinterpret_cast<const char*>(node->op_params) + kOpParamsOffset + 24,
+                sizeof(dt_min));
+    std::memcpy(&dt_max, reinterpret_cast<const char*>(node->op_params) + kOpParamsOffset + 28,
+                sizeof(dt_max));
     const ggml_tensor* conv = node->src[0];
-    const ggml_tensor* gate = node->src[1];
-    const ggml_tensor* dt = node->src[2];
+    const ggml_tensor* s1 = node->src[1];
+    const ggml_tensor* s2 = node->src[2];
     const ggml_tensor* d_head = node->src[3];
+    const ggml_tensor* a_head = fused_dt ? node->src[4 + owners] : nullptr;
     SsmOwnersScanArgs args{};
     args.conv = static_cast<const float*>(conv->data);
-    args.gate = static_cast<const float*>(gate->data);
-    args.dt = static_cast<const float*>(dt->data);
+    args.gate = static_cast<const float*>(s1->data);
+    args.dt = static_cast<const float*>(s2->data);
     args.d_head = static_cast<const float*>(d_head->data);
+    args.a_head = a_head != nullptr ? static_cast<const float*>(a_head->data) : nullptr;
     args.dst = static_cast<float*>(node->data);
     for (int o = 0; o < owners; ++o) {
       args.states[o] = static_cast<float*>(node->src[4 + o]->data);
@@ -1489,13 +1614,19 @@ std::expected<void, KernelFailure> RunSsmOwnersScan(LaunchContext& launch, ggml_
     args.sk = state_size;
     args.d_inner = heads * head_dim;
     args.conv_ch = static_cast<int>(conv->ne[0]);
-    args.sg1 = static_cast<std::int64_t>(gate->nb[1] / sizeof(float));
-    args.sg2 = static_cast<std::int64_t>(gate->nb[2] / sizeof(float));
-    args.sb1 = static_cast<std::int64_t>(dt->nb[1] / sizeof(float));
-    args.sb2 = static_cast<std::int64_t>(dt->nb[2] / sizeof(float));
+    args.sg1 = fused_dt ? 0 : static_cast<std::int64_t>(s1->nb[1] / sizeof(float));
+    args.sg2 = fused_dt ? 0 : static_cast<std::int64_t>(s1->nb[2] / sizeof(float));
+    args.sb1 = fused_dt ? 0 : static_cast<std::int64_t>(s2->nb[1] / sizeof(float));
+    args.sb2 = fused_dt ? 0 : static_cast<std::int64_t>(s2->nb[2] / sizeof(float));
+    args.dt_raw_stride = fused_dt ? static_cast<std::int64_t>(s1->nb[1] / sizeof(float)) : 0;
+    args.fused_dt = fused_dt;
+    args.has_dt_clamp = has_dt_clamp;
+    args.dt_min = dt_min;
+    args.dt_max = dt_max;
     const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>((head_dim + 7) / 8),
                     static_cast<unsigned>(owners));
-    SsmOwnersScanKernel<<<grid, 256, 0, context.stream()>>>(args);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, context.stream());
+    ggml_cuda_kernel_launch(SsmOwnersScanKernel, params, args);
   });
 }
 

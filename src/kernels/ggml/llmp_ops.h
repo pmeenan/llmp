@@ -805,16 +805,18 @@ std::expected<void, KernelFailure> CheckQ16_0Store(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunQ16_0Store(LaunchContext& launch, ggml_tensor* node);
 
 // Mamba2 SSM fusions (ir kSsmGateNorm, kSsmChunk, kSsmOwnersConv, kSsmOwnersScan).
-inline constexpr int kSsmOwnersMax = 6;
+inline constexpr int kSsmOwnersMax = 5;
 ggml_tensor* SsmGateNorm(ggml_context* context, ggml_tensor* y, ggml_tensor* z, ggml_tensor* w,
                          std::int64_t groups, float eps, ggml_type out_type = GGML_TYPE_F32);
 std::expected<void, KernelFailure> CheckSsmGateNorm(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmGateNorm(LaunchContext& launch, ggml_tensor* node);
 
 ggml_tensor* SsmChunk(ggml_context* context, ggml_tensor* xbc, ggml_tensor* history,
-                      ggml_tensor* conv_w, ggml_tensor* gate, ggml_tensor* dt, ggml_tensor* state,
-                      ggml_tensor* d_head, ggml_tensor* conv_bias, std::int64_t heads,
-                      std::int64_t head_dim, std::int64_t state_size, std::int64_t groups);
+                      ggml_tensor* conv_w, ggml_tensor* gate_or_dt_raw, ggml_tensor* dt_or_dt_bias,
+                      ggml_tensor* state, ggml_tensor* d_head, ggml_tensor* conv_bias,
+                      ggml_tensor* a_head, std::int64_t heads, std::int64_t head_dim,
+                      std::int64_t state_size, std::int64_t groups, bool fused_dt = false,
+                      bool has_dt_clamp = false, float dt_min = 0.0f, float dt_max = 0.0f);
 std::expected<void, KernelFailure> CheckSsmChunk(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tensor* node);
 
@@ -823,10 +825,12 @@ ggml_tensor* SsmOwnersConv(ggml_context* context, ggml_tensor* xbc, ggml_tensor*
 std::expected<void, KernelFailure> CheckSsmOwnersConv(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmOwnersConv(LaunchContext& launch, ggml_tensor* node);
 
-ggml_tensor* SsmOwnersScan(ggml_context* context, ggml_tensor* conv, ggml_tensor* gate,
-                           ggml_tensor* dt, ggml_tensor* d_head,
+ggml_tensor* SsmOwnersScan(ggml_context* context, ggml_tensor* conv, ggml_tensor* gate_or_dt_raw,
+                           ggml_tensor* dt_or_dt_bias, ggml_tensor* d_head, ggml_tensor* a_head,
                            std::span<ggml_tensor* const> states, std::int64_t heads,
-                           std::int64_t head_dim, std::int64_t state_size, std::int64_t groups);
+                           std::int64_t head_dim, std::int64_t state_size, std::int64_t groups,
+                           bool fused_dt = false, bool has_dt_clamp = false, float dt_min = 0.0f,
+                           float dt_max = 0.0f);
 std::expected<void, KernelFailure> CheckSsmOwnersScan(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmOwnersScan(LaunchContext& launch, ggml_tensor* node);
 

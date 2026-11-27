@@ -604,26 +604,30 @@ LLMP_FUSED(kSsmGateNorm, "ssm_gate_norm", sizeof(SsmGateNormParams), 3, 3, Infer
            ValidateSsmGateNorm, kFixed, kWhole, true, DecomposeSsmGateNorm, kDecomposition, 0, -1,
            -1)
 // (xbc [C, T] or [C, T, 1] (strided view allowed), history [(K - 1) · C, 1],
-// conv_w [K, C], gate [1, H, T, 1], dt [1, H, T, 1], state [Sk, Sv, H, 1],
-// d_head [H], conv_bias? [C]): SsmChunkParams: causal depthwise conv (+ opt
-// bias) + SiLU + Mamba2 SSD recurrence + skip x · d_head: outputs [Sv, H, T, 1]
-// and updated state [Sk, Sv, H, 1].
-LLMP_FUSED(kSsmChunk, "ssm_chunk", sizeof(SsmChunkParams), 7, 8, InferFused, ValidateSsmChunk,
+// conv_w [K, C], gate [1, H, T, 1] or dt_raw [H, T, 1] (fused_dt),
+// dt [1, H, T, 1] or dt_bias [H] (fused_dt), state [Sk, Sv, H, 1],
+// d_head [H], conv_bias? [C], a_head? [H] (fused_dt)): SsmChunkParams:
+// causal depthwise conv (+ opt bias) + SiLU + (opt fused dt gate) + Mamba2 SSD
+// recurrence + skip x · d_head: outputs [Sv, H, T, 1] and updated state
+// [Sk, Sv, H, 1].
+LLMP_FUSED(kSsmChunk, "ssm_chunk", sizeof(SsmChunkParams), 7, 9, InferFused, ValidateSsmChunk,
            kFixed, kWhole, true, DecomposeSsmChunk, kDecomposition, 0, -1, -1)
 // (xbc [C, O · n] or [C, O · n, 1] (strided view allowed), conv_w [K, C],
 // idx [1], conv_bias? [C], hist_0 .. hist_{O-1} [(K - 1) · C, 1]):
 // SsmOwnersConvParams: per-owner causal depthwise conv (+ opt bias) + SiLU into
 // [C, O · n] F32, updating each owner's history in place. At most kSsmOwnersMax.
-LLMP_FUSED(kSsmOwnersConv, "ssm_owners_conv", sizeof(SsmOwnersConvParams), 3, 10, InferFused,
+LLMP_FUSED(kSsmOwnersConv, "ssm_owners_conv", sizeof(SsmOwnersConvParams), 3, 9, InferFused,
            ValidateSsmOwnersConv, kFixed, kWhole, true, DecomposeSsmOwnersConv, kDecomposition,
-           0x3F0, -1, -1)
-// (conv [C, O · n], gate [1, H, O · n, 1], dt [1, H, O · n, 1], d_head [H],
-// idx [1], state_0 .. state_{O-1} [Sk · Sv · H, 1]): SsmOwnersScanParams:
-// per-owner Mamba2 SSD recurrence + skip x · d_head over kSsmOwnersConv's
-// output into [Sv, H, O · n, 1] F32, updating each owner's state in place.
-LLMP_FUSED(kSsmOwnersScan, "ssm_owners_scan", sizeof(SsmOwnersScanParams), 6, 11, InferFused,
+           0x1F0, -1, -1)
+// (conv [C, O · n], gate [1, H, O · n, 1] or dt_raw [H, O · n, 1] (fused_dt),
+// dt [1, H, O · n, 1] or dt_bias [H] (fused_dt), d_head [H], idx [1],
+// a_head? [H] (fused_dt), state_0 .. state_{O-1} [Sk · Sv · H, 1]):
+// SsmOwnersScanParams: per-owner Mamba2 SSD recurrence (+ opt fused dt gate) +
+// skip x · d_head over kSsmOwnersConv's output into [Sv, H, O · n, 1] F32,
+// updating each owner's state in place.
+LLMP_FUSED(kSsmOwnersScan, "ssm_owners_scan", sizeof(SsmOwnersScanParams), 5, 11, InferFused,
            ValidateSsmOwnersScan, kFixed, kWhole, true, DecomposeSsmOwnersScan, kDecomposition,
-           0x7E0, -1, -1)
+           0x7C0, -1, -1)
 // (xp [4H, T, B], w_hh [H, 4H], h0? [H, B], c0? [H, B]): LstmParams: one
 // direction of PyTorch's nn.LSTM (gates i, f, g, o in that order of xp's
 // and w_hh's 4H rows; xp is the input product W_ih · x plus both biases,
