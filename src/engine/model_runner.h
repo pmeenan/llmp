@@ -512,6 +512,7 @@ struct StepLookaheadStats {
 struct ChainedDraftPass {
   planner::StepShape shape{};
   std::span<const SegmentWork> work{};
+  std::span<const StepAuthorization> authorization{};
 };
 
 struct ChainedDraftReport {

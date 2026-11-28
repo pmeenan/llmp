@@ -794,8 +794,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
     bool chained_done = false;
     bool can_chain = !block && passes >= 2 && spec.device_tokens && !spec.features_dynamic &&
-                     !spec.anchored && !spec.borrows_target && !policy_.confidence_early_stop &&
-                     !DraftLogitsReadbackEnabled(*runner_) && !runner_->ReadsHistory(spec.stage);
+                     !policy_.confidence_early_stop && !DraftLogitsReadbackEnabled(*runner_) &&
+                     !runner_->ReadsHistory(spec.stage);
     if (can_chain) {
       if (composer_->stages() > slots.stages()) {
         can_chain = false;
@@ -819,6 +819,21 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           can_chain = false;
           break;
         }
+        if (spec.borrows_target && !borrows[i].held()) {
+          if (!spec.anchored) {
+            can_chain = false;
+            break;
+          }
+          auto borrowed = slots.BorrowAfterOwed(work[i].slot, spec.stage, units[i].positions, 1U);
+          if (!borrowed) {
+            report.outcomes[i].drafts[units[i].run[d]].refusal =
+                Refusal(borrowed.error(), work[i].slot);
+            drafting[i] = false;
+            can_chain = false;
+            break;
+          }
+          borrows[i] = std::move(*borrowed);
+        }
         active.push_back(i);
       }
       if (active.empty() || (spec.draft_wave_max > 0 && active.size() > spec.draft_wave_max)) {
@@ -829,6 +844,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       std::vector<std::vector<std::int32_t>> pass0_tokens(active.size());
       std::vector<std::uint32_t> base_last(active.size(), 0);
       std::vector<std::vector<SegmentWork>> pass_segments(passes);
+      std::vector<std::vector<StepAuthorization>> pass_auth(passes);
       std::vector<pl::StepShape> pass_shapes(passes);
       std::vector<std::size_t> composed_order;
       for (std::uint32_t p = 0; p < passes && can_chain; ++p) {
@@ -842,14 +858,14 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           const DecodeWork& w = work[i];
           const auto last_0 = static_cast<std::uint32_t>(u.positions + u.proposed.size());
           base_last[j] = last_0;
-          std::uint32_t past = last_0 + p;
+          std::uint32_t past = spec.anchored ? u.positions : last_0 + p;
           std::uint32_t rows = 1;
           std::uint32_t feature_first = past == 0 ? 0 : past - 1;
           if (p == 0) {
             const auto token = [&](std::uint32_t q) {
               return q <= u.positions ? w.history[q] : u.proposed[q - u.positions - 1];
             };
-            if (spec.catch_up) {
+            if (!spec.anchored && spec.catch_up) {
               past = std::min(cursor_.at(At(w.slot, d)), last_0);
               if (spec.features) {
                 if (const auto oldest = runner_->OldestTapFeature(w.slot, spec.stage);
@@ -862,7 +878,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
             }
             pass0_tokens[j].clear();
             pass0_tokens[j].reserve(rows);
-            for (std::uint32_t r = 0; r < rows; ++r) pass0_tokens[j].push_back(token(past + r));
+            if (spec.anchored) {
+              pass0_tokens[j].push_back(token(last_0));
+            } else {
+              for (std::uint32_t r = 0; r < rows; ++r) pass0_tokens[j].push_back(token(past + r));
+            }
           }
           const FeatureFrom feat =
               spec.features
@@ -896,19 +916,54 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const ComposedStep& step = composition.steps[0];
         pass_shapes[p] = step.shape;
         pass_segments[p].reserve(step.work.size());
+        if (spec.borrows_target) pass_auth[p].resize(step.work.size());
         if (p == 0) {
           composed_order.reserve(step.work.size());
-          for (const std::size_t idx : step.work) {
+          for (std::size_t s = 0; s < step.work.size(); ++s) {
+            const std::size_t idx = step.work[s];
             composed_order.push_back(active[idx]);
             pass_segments[p].push_back(raw_work[idx]);
+            if (spec.borrows_target) {
+              if (const auto borrowed = borrows[active[idx]].permit(); borrowed) {
+                auto& permit = pass_auth[p][s];
+                permit.runner_ = runner_;
+                permit.slot_ = pending[idx].slot;
+                permit.stage_ = pending[idx].stage;
+                permit.phase_ = pending[idx].phase;
+                permit.past_ = pending[idx].past;
+                permit.rows_ = pending[idx].rows;
+                permit.outputs_ = pending[idx].outputs;
+                permit.want_head_ = pending[idx].want_head;
+                permit.greedy_ = pending[idx].greedy;
+                permit.feature_ = raw_work[idx].feature;
+                permit.borrowed_ = borrowed;
+              }
+            }
           }
         } else {
           for (std::size_t s = 0; s < step.work.size(); ++s) {
-            if (active[step.work[s]] != composed_order[s]) {
+            const std::size_t idx = step.work[s];
+            if (active[idx] != composed_order[s]) {
               can_chain = false;
               break;
             }
-            pass_segments[p].push_back(raw_work[step.work[s]]);
+            pass_segments[p].push_back(raw_work[idx]);
+            if (spec.borrows_target) {
+              if (const auto borrowed = borrows[active[idx]].permit(); borrowed) {
+                auto& permit = pass_auth[p][s];
+                permit.runner_ = runner_;
+                permit.slot_ = pending[idx].slot;
+                permit.stage_ = pending[idx].stage;
+                permit.phase_ = pending[idx].phase;
+                permit.past_ = pending[idx].past;
+                permit.rows_ = pending[idx].rows;
+                permit.outputs_ = pending[idx].outputs;
+                permit.want_head_ = pending[idx].want_head;
+                permit.greedy_ = pending[idx].greedy;
+                permit.feature_ = raw_work[idx].feature;
+                permit.borrowed_ = borrowed;
+              }
+            }
           }
         }
       }
@@ -916,8 +971,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         std::vector<ChainedDraftPass> chain_passes;
         chain_passes.reserve(passes);
         for (std::uint32_t p = 0; p < passes; ++p) {
-          chain_passes.push_back(
-              {.shape = std::move(pass_shapes[p]), .work = pass_segments[p]});
+          chain_passes.push_back({.shape = std::move(pass_shapes[p]),
+                                  .work = pass_segments[p],
+                                  .authorization = pass_auth[p]});
         }
         auto chained = runner_->RunChainedDraft(chain_passes);
         if (chained) {

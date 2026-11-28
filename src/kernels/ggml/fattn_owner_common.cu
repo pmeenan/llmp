@@ -51,6 +51,10 @@ bool OwnerGrouped4(const FlashAttnOwners& in) {
   return OwnerCommonGrouped4Decode(in.q->ne[0], in.v[0]->ne[0], in.q->ne[1], in.q->ne[2],
                                    in.k[0]->ne[2], in.logit_softcap);
 }
+bool OwnerGrouped2(const FlashAttnOwners& in) {
+  return OwnerCommonGrouped2Decode(in.q->ne[0], in.v[0]->ne[0], in.q->ne[1], in.q->ne[2],
+                                   in.k[0]->ne[2], in.logit_softcap);
+}
 
 template <int DKQ, int DV, int Columns, int Group, bool Softcap, bool Bounded = false>
 std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) {
@@ -201,7 +205,16 @@ std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Ca
     return call.template operator()<D, D, Columns, 1, false, Bounded>();
   };
   if constexpr (D == 128 || D == 64 || D == 256 || D == 512) {
-    if (OwnerGrouped(in)) return call.template operator()<D, D, 1, kOwnerGroup, false, Bounded>();
+    if (OwnerGrouped(in)) {
+      if constexpr (D == 256 || D == 512) {
+        const int cols = OwnerCommonGrouped8Columns(in.q->ne[1]);
+        if (cols == 1) return call.template operator()<D, D, 1, kOwnerGroup, false, Bounded>();
+        if (cols == 2) return call.template operator()<D, D, 2, kOwnerGroup, false, Bounded>();
+        if (cols == 4) return call.template operator()<D, D, 4, kOwnerGroup, false, Bounded>();
+        return call.template operator()<D, D, 8, kOwnerGroup, false, Bounded>();
+      }
+      return call.template operator()<D, D, 1, kOwnerGroup, false, Bounded>();
+    }
   }
   if constexpr (D == 256 || D == 512) {
     if (OwnerGrouped4(in)) {
@@ -209,6 +222,11 @@ std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Ca
       if (cols == 2) return call.template operator()<D, D, 2, 4, false, Bounded>();
       if (cols == 4) return call.template operator()<D, D, 4, 4, false, Bounded>();
       return call.template operator()<D, D, 8, 4, false, Bounded>();
+    }
+    if (OwnerGrouped2(in)) {
+      const int cols = OwnerCommonGrouped2Columns(in.q->ne[1]);
+      if (cols == 4) return call.template operator()<D, D, 4, 2, false, Bounded>();
+      return call.template operator()<D, D, 8, 2, false, Bounded>();
     }
   }
   return in.q->ne[1] <= 8 ? column.template operator()<8>() : column.template operator()<32>();
@@ -3130,10 +3148,15 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
     plan.columns = 1;
   } else if (OwnerGrouped(in)) {
     plan.group = kOwnerGroup;
-    plan.columns = 1;
+    plan.columns = (in.q->ne[0] == 256 || in.q->ne[0] == 512)
+                       ? OwnerCommonGrouped8Columns(in.q->ne[1])
+                       : 1;
   } else if (OwnerGrouped4(in)) {
     plan.group = 4;
     plan.columns = OwnerCommonGrouped4Columns(in.q->ne[1]);
+  } else if (OwnerGrouped2(in)) {
+    plan.group = 2;
+    plan.columns = OwnerCommonGrouped2Columns(in.q->ne[1]);
   } else {
     plan.group = 1;
     plan.columns = in.q->ne[1] <= 8 ? 8 : 32;

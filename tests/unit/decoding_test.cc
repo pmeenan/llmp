@@ -2631,7 +2631,8 @@ struct ChainedHarness {
     };
     config.setup_shapes = {wide(0, pl::Phase::kPrefill, kChunk, 256, false),
                            wide(0, pl::Phase::kVerify, kVerifyRows, 256, true),
-                           wide(kMtp, pl::Phase::kDraft, kChunk, 512, true)};
+                           wide(kMtp, pl::Phase::kDraft, kChunk, 512, true),
+                           wide(kAssistant, pl::Phase::kDraft, kChunk, 256, true)};
     config.launch =
         [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
       return std::make_unique<kn::RecordingLaunch>();
@@ -2702,7 +2703,8 @@ struct ChainedHarness {
     return p;
   }
 
-  void Prefill(std::span<const std::uint32_t> lengths, en::DecodingOrchestrator& dec) {
+  void Prefill(std::span<const std::uint32_t> lengths, en::DecodingOrchestrator& dec,
+               bool catch_up = true) {
     for (std::uint32_t s = 0; s < lengths.size(); ++s) {
       history[s].clear();
       for (std::uint32_t q = 0; q <= lengths[s]; ++q) {
@@ -2721,7 +2723,11 @@ struct ChainedHarness {
       auto wave = en::RunWave(*runner, *composer, pending, segs, /*advance=*/true);
       ASSERT_FALSE(wave.outcomes[0].refusal) << wave.outcomes[0].refusal->what;
       const en::PromptCatchUp cu{.slot = s, .first = 0, .history = history[s], .restart = true};
-      ASSERT_TRUE(dec.CatchUpPrompt(std::span(&cu, 1)));
+      if (catch_up) {
+        ASSERT_TRUE(dec.CatchUpPrompt(std::span(&cu, 1)));
+      } else {
+        EXPECT_EQ(dec.CatchUpPrompt(std::span(&cu, 1)), 0U);
+      }
     }
   }
 
@@ -3066,6 +3072,135 @@ TEST(ChainedGreedyDraftTest, FallbackGuardsCleanlyUseUnchainedLoop) {
     if (node.InRequest(0)) EXPECT_TRUE(node.EndRequest(0));
     std::array<en::PagedModel*, 1> models = {runner.get()};
     EXPECT_TRUE(node.TearDown(models));
+  }
+}
+
+TEST(ChainedGreedyDraftTest, AnchoredBorrowingDrafterChainsAtC1AndC2IncludingAfterOwed) {
+  for (const std::uint32_t num_slots : {1U, 2U}) {
+    SCOPED_TRACE(std::format("num_slots={}", num_slots));
+    ChainedHarness chained;
+    ChainedHarness unchained;
+    chained.Init(num_slots, /*joined_inputs=*/true);
+    unchained.Init(num_slots, /*joined_inputs=*/true);
+    // Partial acceptance forces deferred target rollback (slots.owed == true) on step 2.
+    for (std::uint32_t s = 0; s < num_slots; ++s) {
+      chained.accept[s] = 1;
+      unchained.accept[s] = 1;
+    }
+    en::DrafterSpec spec{
+        .stage = kAssistant,
+        .max_depth = 3,
+        .borrows_target = true,
+        .anchored = true,
+        .features = false,
+        .device_tokens = true,
+    };
+    auto dec_chained = en::DecodingOrchestrator::Make(
+        *chained.runner, *chained.composer,
+        {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}}, chained.Policy());
+    auto dec_unchained = en::DecodingOrchestrator::Make(
+        *unchained.runner, *unchained.composer,
+        {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}},
+        unchained.Policy(/*confidence_early_stop=*/true));
+    ASSERT_TRUE(dec_chained.has_value()) << dec_chained.error();
+    ASSERT_TRUE(dec_unchained.has_value()) << dec_unchained.error();
+
+    std::vector<std::uint32_t> lens;
+    for (std::uint32_t s = 0; s < num_slots; ++s) {
+      lens.push_back(20U + (s * 7U));
+    }
+    const auto slot_ids = num_slots == 1U ? std::initializer_list<std::uint32_t>{0}
+                                          : std::initializer_list<std::uint32_t>{0, 1};
+    chained.Prefill(lens, *dec_chained, /*catch_up=*/false);
+    unchained.Prefill(lens, *dec_unchained, /*catch_up=*/false);
+
+    // Step 1: slots.owed == false (direct Borrow).
+    const auto r1_c = chained.StepSlots(*dec_chained, slot_ids, /*greedy=*/true);
+    const auto r1_u = unchained.StepSlots(*dec_unchained, slot_ids, /*greedy=*/true);
+    EXPECT_EQ(chained.runner->chained_drafts(), 1U);
+    EXPECT_EQ(unchained.runner->chained_drafts(), 0U);
+    for (std::uint32_t s = 0; s < num_slots; ++s) {
+      ASSERT_FALSE(r1_c.outcomes[s].refusal) << r1_c.outcomes[s].refusal->what;
+      ASSERT_FALSE(r1_u.outcomes[s].refusal) << r1_u.outcomes[s].refusal->what;
+      EXPECT_EQ(r1_c.outcomes[s].proposed, r1_u.outcomes[s].proposed);
+      EXPECT_EQ(r1_c.outcomes[s].proposed.size(), 3U);
+      EXPECT_EQ(r1_c.outcomes[s].tokens, r1_u.outcomes[s].tokens);
+      EXPECT_TRUE(chained.runner->slots().owed(s));
+    }
+
+    // Step 2: slots.owed == true (BorrowAfterOwed permit path).
+    const auto r2_c = chained.StepSlots(*dec_chained, slot_ids, /*greedy=*/true);
+    const auto r2_u = unchained.StepSlots(*dec_unchained, slot_ids, /*greedy=*/true);
+    EXPECT_EQ(chained.runner->chained_drafts(), 2U);
+    EXPECT_EQ(unchained.runner->chained_drafts(), 0U);
+    for (std::uint32_t s = 0; s < num_slots; ++s) {
+      ASSERT_FALSE(r2_c.outcomes[s].refusal) << r2_c.outcomes[s].refusal->what;
+      ASSERT_FALSE(r2_u.outcomes[s].refusal) << r2_u.outcomes[s].refusal->what;
+      EXPECT_EQ(r2_c.outcomes[s].proposed, r2_u.outcomes[s].proposed);
+      EXPECT_EQ(r2_c.outcomes[s].proposed.size(), 3U);
+      EXPECT_EQ(r2_c.outcomes[s].tokens, r2_u.outcomes[s].tokens);
+    }
+  }
+}
+
+TEST(ChainedGreedyDraftTest, AnchoredBorrowingDrafterChainsMixedOwedAndNonOwedC2) {
+  ChainedHarness chained;
+  ChainedHarness unchained;
+  chained.Init(2U, /*joined_inputs=*/true);
+  unchained.Init(2U, /*joined_inputs=*/true);
+  // Slot 0 partially accepts (leaving slots.owed(0) == true after step 1);
+  // Slot 1 fully accepts all 3 drafts (leaving slots.owed(1) == false after step 1).
+  chained.accept[0] = 1;
+  unchained.accept[0] = 1;
+  chained.accept[1] = 3;
+  unchained.accept[1] = 3;
+
+  en::DrafterSpec spec{
+      .stage = kAssistant,
+      .max_depth = 3,
+      .borrows_target = true,
+      .anchored = true,
+      .features = false,
+      .device_tokens = true,
+  };
+  auto dec_chained = en::DecodingOrchestrator::Make(
+      *chained.runner, *chained.composer,
+      {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}}, chained.Policy());
+  auto dec_unchained = en::DecodingOrchestrator::Make(
+      *unchained.runner, *unchained.composer,
+      {.kind = en::DecodingMode::Kind::kSpeculative, .drafters = {spec}},
+      unchained.Policy(/*confidence_early_stop=*/true));
+  ASSERT_TRUE(dec_chained.has_value()) << dec_chained.error();
+  ASSERT_TRUE(dec_unchained.has_value()) << dec_unchained.error();
+
+  const std::array<std::uint32_t, 2> lens{20U, 27U};
+  chained.Prefill(lens, *dec_chained, /*catch_up=*/false);
+  unchained.Prefill(lens, *dec_unchained, /*catch_up=*/false);
+
+  const auto r1_c = chained.StepSlots(*dec_chained, {0, 1}, /*greedy=*/true);
+  const auto r1_u = unchained.StepSlots(*dec_unchained, {0, 1}, /*greedy=*/true);
+  EXPECT_EQ(chained.runner->chained_drafts(), 1U);
+  EXPECT_EQ(unchained.runner->chained_drafts(), 0U);
+  for (std::uint32_t s = 0; s < 2U; ++s) {
+    ASSERT_FALSE(r1_c.outcomes[s].refusal) << r1_c.outcomes[s].refusal->what;
+    ASSERT_FALSE(r1_u.outcomes[s].refusal) << r1_u.outcomes[s].refusal->what;
+    EXPECT_EQ(r1_c.outcomes[s].proposed, r1_u.outcomes[s].proposed);
+    EXPECT_EQ(r1_c.outcomes[s].tokens, r1_u.outcomes[s].tokens);
+  }
+  ASSERT_TRUE(chained.runner->slots().owed(0));
+  ASSERT_FALSE(chained.runner->slots().owed(1));
+
+  // Step 2: mixed owed (slot 0 -> BorrowAfterOwed) and non-owed (slot 1 -> Borrow).
+  const auto r2_c = chained.StepSlots(*dec_chained, {0, 1}, /*greedy=*/true);
+  const auto r2_u = unchained.StepSlots(*dec_unchained, {0, 1}, /*greedy=*/true);
+  EXPECT_EQ(chained.runner->chained_drafts(), 2U);
+  EXPECT_EQ(unchained.runner->chained_drafts(), 0U);
+  for (std::uint32_t s = 0; s < 2U; ++s) {
+    ASSERT_FALSE(r2_c.outcomes[s].refusal) << r2_c.outcomes[s].refusal->what;
+    ASSERT_FALSE(r2_u.outcomes[s].refusal) << r2_u.outcomes[s].refusal->what;
+    EXPECT_EQ(r2_c.outcomes[s].proposed, r2_u.outcomes[s].proposed);
+    EXPECT_EQ(r2_c.outcomes[s].proposed.size(), 3U);
+    EXPECT_EQ(r2_c.outcomes[s].tokens, r2_u.outcomes[s].tokens);
   }
 }
 

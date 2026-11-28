@@ -91,26 +91,32 @@ inline bool OwnerCommonGrouped16Decode(std::int64_t kd, std::int64_t vd, std::in
   return (q_heads / kv_heads) % 16 == 0;
 }
 
-// The decode tile of eight query heads of one KV head (one query row, no
-// softcap): the owner MMA's grouped form, which reads each KV head's cells
-// once for its eight heads. Head size 64 or 128 at a GQA ratio a multiple
-// of 8; head size 256 at any ratio above 4, as GGML's own decode picks its
-// eight-column tile there (fattn.cu, `gqa_ratio > 4`): a partial last group
-// (Qwen3.8-27B's 24 over 4) masks its missing heads' columns in the shared
-// tile (process_tile's `zt_gqa*ncols2 + c < gqa_ratio`). Sinks need whole
-// groups (OwnerCommonGroupedWhole).
+// The decode tile of eight query heads of one KV head (no softcap): the owner
+// MMA's grouped form, which reads each KV head's cells once for its eight heads.
+// Head size 64 or 128 at a GQA ratio a multiple of 8 (one row); head size 512 at
+// a multiple of 8 and head size 256 at any ratio above 4 (not a multiple of 8,
+// e.g. Qwen3.8-27B's 24 over 4) for 1..8 rows per owner (matching solo decode
+// and multi-row speculative verify on Gemma 4 12B/26B-A4B/31B and Qwen3.8-27B).
+// Sinks need whole groups (OwnerCommonGroupedWhole).
+inline int OwnerCommonGrouped8Columns(std::int64_t rows) {
+  if (rows <= 1) return 1;
+  if (rows <= 2) return 2;
+  if (rows <= 4) return 4;
+  return 8;
+}
 inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                      std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
-  if (rows != 1 || softcap != 0.0F || kv_heads <= 0 || q_heads % kv_heads != 0) return false;
+  if (rows < 1 || rows > 8 || softcap != 0.0F || kv_heads <= 0 || q_heads % kv_heads != 0)
+    return false;
   const std::int64_t ratio = q_heads / kv_heads;
-  if (kd == 192 && vd == 128) return ratio % 8 == 0 && ratio % 16 != 0;
+  if (kd == 192 && vd == 128) return rows == 1 && ratio % 8 == 0 && ratio % 16 != 0;
   if (vd != kd) return false;
   // Head size 256 at a multiple of 8 (Gemma 4 E2B's 8 over 1) keeps the
   // group-one tile it ran before: not measured grouped (Q35-C5).
-  // Head size 512 at a multiple of 8 (e.g. Gemma 4 12B's 16 over 1 global
-  // layers) matches C1 ggml.flash_attn_ext.mma's ncols1=1, ncols2=8 tile.
-  return ((kd == 128 || kd == 64 || kd == 512) && ratio % 8 == 0) ||
-         (kd == 256 && ratio > 4 && ratio % 8 != 0);
+  // Head size 512 at a multiple of 8 (Gemma 4 12B/26B-A4B/31B global layers)
+  // and head size 256 at GQA 5..7 (Qwen3.8-27B) support 1..8 rows per owner.
+  if (rows == 1 && (kd == 128 || kd == 64) && ratio % 8 == 0) return true;
+  return (kd == 512 && ratio % 8 == 0) || (kd == 256 && ratio > 4 && ratio % 8 != 0);
 }
 // Whether the grouped tile's groups are whole (its sinks are read from each
 // group's first head, RE-030).
@@ -135,6 +141,21 @@ inline bool OwnerCommonGrouped4Decode(std::int64_t kd, std::int64_t vd, std::int
     return false;
   const std::int64_t ratio = q_heads / kv_heads;
   return (kd == 256 || kd == 512) && ratio == 4;
+}
+
+// Group-2 tile (Group = 2; Columns = 4 for rows <= 4, Columns = 8 for rows <= 8)
+// for head sizes 256 and 512 at GQA ratio 2 and 2..8 rows per owner (no softcap):
+// reads each KV head's cells once for its two query heads instead of twice over
+// in the group-one tile (e.g. Gemma 4 26B-A4B and 31B sliding layers during
+// multi-row speculative verify; 1-row decode uses OwnerD256SplitKGroup).
+inline int OwnerCommonGrouped2Columns(std::int64_t rows) { return rows <= 4 ? 4 : 8; }
+inline bool OwnerCommonGrouped2Decode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                      std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
+  if (vd != kd || rows < 2 || rows > 8 || softcap != 0.0F || kv_heads <= 0 ||
+      q_heads % kv_heads != 0)
+    return false;
+  const std::int64_t ratio = q_heads / kv_heads;
+  return (kd == 256 || kd == 512) && ratio == 2;
 }
 
 // Where owner attention with a score scale other than 1 pays (slice AttnSeg,
@@ -188,8 +209,8 @@ inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t
   // among short ones; measured to 4 owners.
   const bool head =
       kd == 128 || ((kd == 256 || (kd == 192 && vd == 128)) && cohort <= kOwnerScaledMaxCohortD256);
-  return mma_compiled && head && cells > 0 && cells <= kOwnerScaledMaxCells && cohort >= 2 &&
-         cohort <= kOwnerScaledMaxCohort &&
+  return mma_compiled && rows == 1 && head && cells > 0 && cells <= kOwnerScaledMaxCells &&
+         cohort >= 2 && cohort <= kOwnerScaledMaxCohort &&
          (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap) ||
           OwnerCommonGrouped16Decode(kd, vd, rows, q_heads, kv_heads, softcap));
 }

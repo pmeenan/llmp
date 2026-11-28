@@ -2321,8 +2321,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   const std::size_t k = passes.size();
   if (k < 2) return fallback();
   const auto stage = passes[0].shape.stage;
-  if (stage == 0 || stage >= runner.slots_.stages() ||
-      !runner.slots_.layout(stage).borrowed.empty() || runner.ReadsHistory(stage) ||
+  if (stage == 0 || stage >= runner.slots_.stages() || runner.ReadsHistory(stage) ||
       !runner.row_tables_.empty()) {
     return fallback();
   }
@@ -2331,7 +2330,8 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   for (std::size_t p = 0; p < k; ++p) {
     const auto& shape = passes[p].shape;
     if (shape.stage != stage || shape.phase != pl::Phase::kDraft || shape.row_invariant ||
-        shape.segments.size() != seg_count || passes[p].work.size() != seg_count) {
+        shape.segments.size() != seg_count || passes[p].work.size() != seg_count ||
+        (!passes[p].authorization.empty() && passes[p].authorization.size() != seg_count)) {
       return fallback();
     }
     if (!runner.CheckShape(shape)) return fallback();
@@ -2346,7 +2346,9 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         return fallback();
       }
       if (p > 0 && seg.rows != 1) return fallback();
-      if (!runner.CheckAdmission(seg, stage, /*advance=*/false, nullptr)) return fallback();
+      const StepAuthorization* auth =
+          passes[p].authorization.empty() ? nullptr : &passes[p].authorization[s];
+      if (!runner.CheckAdmission(seg, stage, /*advance=*/false, auth)) return fallback();
     }
   }
 
@@ -2466,9 +2468,31 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
     req.shape = shape;
     req.work = passes[p].work;
     req.advance = false;
+    // For anchored drafters (where every pass shares the exact same StepShape,
+    // per-segment past/rows/read_cells, and program entry with no per-pass
+    // rotary or segment bytes), all non-token non-feature host inputs are
+    // identical to pass p-1 and already resident on device; skip redundant
+    // staging and H2D copies.
+    const bool reuse_prev_h2d = [&]() {
+      if (p == 0 || entries[p] != entries[p - 1] || passes[p].shape != passes[p - 1].shape) {
+        return false;
+      }
+      for (std::size_t s = 0; s < seg_count; ++s) {
+        const auto& cur_seg = passes[p].shape.segments[s];
+        const auto& prev_seg = passes[p - 1].shape.segments[s];
+        if (cur_seg.past != prev_seg.past || cur_seg.rows != prev_seg.rows ||
+            cur_seg.read_cells != prev_seg.read_cells || !passes[p].work[s].bytes.empty() ||
+            !passes[p - 1].work[s].bytes.empty() || !passes[p].work[s].rotary.empty() ||
+            !passes[p - 1].work[s].rotary.empty()) {
+          return false;
+        }
+      }
+      return true;
+    }();
     for (const kn::InputSlot& in : program.inputs()) {
       if (in.kind == kn::InputKind::kFeatures) continue;
       if (p > 0 && in.kind == kn::InputKind::kTokens) continue;
+      if (reuse_prev_h2d) continue;
       if (staging_cursor > runner.inputs_staging_bytes_ ||
           in.bytes > runner.inputs_staging_bytes_ - staging_cursor) {
         return fallback();
