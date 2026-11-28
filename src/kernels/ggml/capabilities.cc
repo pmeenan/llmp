@@ -593,11 +593,11 @@ constexpr std::array<Rule, 8> kGdnChunkRules = {
      {.operand = 5, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
-constexpr std::array kBf16F16 = {Encoding::kBF16, Encoding::kF16};
+constexpr std::array kF32Bf16F16 = {Encoding::kF32, Encoding::kBF16, Encoding::kF16};
 constexpr std::array<Rule, 7> kGdnGateProductsRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
-     {.operand = 1, .encodings = kBf16F16, .layouts = kDense},
-     {.operand = 2, .encodings = kBf16F16, .layouts = kDense},
+     {.operand = 1, .encodings = kF32Bf16F16, .layouts = kDense},
+     {.operand = 2, .encodings = kF32Bf16F16, .layouts = kDense},
      {.operand = 3, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 4, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
@@ -3958,11 +3958,13 @@ bool AcceptsGdnGates(const ex::CapabilityQuery& q) {
                operand->layout == Layout::kDense && ShapedOperand(q, i, {1, heads, rows, 1});
       });
 }
-// llmp.gdn.gate_products (GDNP3): both products' weights of one 16-bit type,
-// a depth of whole 128s, at most 64 heads (a multiple of 4). A speed-only
-// fusion: GB10 from kGdnGateProductsRows rows (its screen,
-// docs/experiments/m35-gdnp part 4); sm_86 from kGdnGateProductsSm86Rows
-// rows (docs/experiments/m35-gdn86); other archs are unscreened.
+// llmp.gdn.gate_products (GDNP3): both products' weights of one type (F16,
+// BF16, or F32 for decode_vec 1..16 on GB10 where x stays exact F32; F16 only
+// for tiled MMA prefill), a depth of whole 128s, at most 64 heads (a multiple
+// of 4). A speed-only fusion: GB10 at 1..16 (GdnGateProductsVecKernel) and from
+// kGdnGateProductsRows rows (its screen, docs/experiments/m35-gdnp part 4);
+// sm_86 from kGdnGateProductsSm86Rows rows (docs/experiments/m35-gdn86); other
+// archs are unscreened.
 bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
   if (!Built(q) || (q.arch != kCutlassArch && q.arch != kSm86Arch)) return false;
   const auto min_rows = q.arch == kSm86Arch ? kGdnGateProductsSm86Rows : kGdnGateProductsRows;
@@ -3974,14 +3976,22 @@ bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
   if (!x || !wa || !wb || !dt || !a || Has(q, 5) || Has(q, kOut + 2) ||
       wa->encoding != wb->encoding)
     return false;
-  // BF16 weights (Qwen3.8-27B FP8's) failed a quality cell of prereg-4 (FP8
-  // depth |PPL delta| 0.267 against main's 0.072 + 0.0909 at chunk 512), so
-  // by its decision they are not selected by default; F16 (EXL3's) passed.
-  if (wa->encoding != Encoding::kF16) return false;
   const std::uint64_t k = x->ne[0];
   const std::uint64_t t = x->ne[1];
   const std::uint64_t heads = wa->ne[1];
   const bool decode_vec = q.arch == kCutlassArch && t >= 1 && t <= 16;
+  // Tiled MMA prefill (GdnGateProductsKernel) truncates x to BF16/F16; BF16
+  // weights failed a quality cell of prereg-4 (FP8 depth |PPL delta| 0.267
+  // against main's 0.072 + 0.0909 at chunk 512) and F32 has no tiled MMA
+  // kernel, so prefill selects F16 only. Decode vector (1..16 on GB10) keeps x
+  // in exact F32 and supports F16, BF16, and F32 weights.
+  if (decode_vec) {
+    if (wa->encoding != Encoding::kF16 && wa->encoding != Encoding::kBF16 &&
+        wa->encoding != Encoding::kF32)
+      return false;
+  } else if (wa->encoding != Encoding::kF16) {
+    return false;
+  }
   if (k == 0 || k % 128 != 0 || k > static_cast<std::uint64_t>(INT32_MAX) || heads == 0 ||
       heads % 4 != 0 || heads > 64 || (!decode_vec && std::cmp_less(t, min_rows)) ||
       t > static_cast<std::uint64_t>(INT32_MAX / 2) || x->ne[2] != 1 || x->ne[3] != 1 ||
@@ -3993,8 +4003,9 @@ bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
   if (x->memory &&
       (x->memory->nb[0] != 4 || x->memory->nb[1] % 16 != 0 || x->memory->view_offset % 16 != 0))
     return false;
+  const std::uint64_t w_elem = wa->encoding == Encoding::kF32 ? 4 : 2;
   for (const auto* w : {wa, wb}) {
-    if (w->memory && (!PackedOf(w, 2) || w->memory->view_offset % 16 != 0)) return false;
+    if (w->memory && (!PackedOf(w, w_elem) || w->memory->view_offset % 16 != 0)) return false;
   }
   if (dt->memory && !PackedOf(dt, dt->encoding == Encoding::kBF16 ? 2 : 4)) return false;
   if (a->memory && !PackedOf(a, 4)) return false;

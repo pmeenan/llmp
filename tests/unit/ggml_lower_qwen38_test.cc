@@ -3212,9 +3212,12 @@ TEST(GgmlLowerQwen38Test, GdnGatesCapabilityUsesRepresentableShapes) {
   EXPECT_FALSE(kg::GdnGatesShapeFits(max_values, 2));
 }
 
-// GDNP3: llmp.gdn.gate_products is a speed-only fusion, so GB10 (arch 121)
-// from kGdnGateProductsRows rows and sm_86 from kGdnGateProductsSm86Rows, over F16 weights only
-// (BF16 ones failed prereg-4's FP8 depth cell), of one type for both products.
+// GDNP3: llmp.gdn.gate_products is a speed-only fusion: GB10 (arch 121) takes
+// 1..16 rows (decode_vec, exact F32 x) for F16, BF16, and F32 weights, and from
+// kGdnGateProductsRows rows (tiled MMA prefill) for F16 weights only (BF16
+// prefill failed prereg-4's FP8 depth cell; F32 has no tiled MMA kernel);
+// sm_86 takes from kGdnGateProductsSm86Rows over F16 weights only. Both
+// products must share one weight type.
 TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
   using llmp::format::Encoding;
   using llmp::format::Layout;
@@ -3226,9 +3229,9 @@ TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
         .operand = at, .encoding = encoding, .layout = Layout::kDense, .ne = ne};
   };
   const auto accepts = [&](std::uint32_t arch, Encoding weights, std::uint64_t rows,
-                           Encoding second = Encoding::kF32) {
+                           std::optional<Encoding> second = std::nullopt) {
     constexpr std::uint64_t k = 5120, heads = 48;
-    const Encoding other = second == Encoding::kF32 ? weights : second;
+    const Encoding other = second.value_or(weights);
     const std::array operands{operand(0, Encoding::kF32, {k, rows, 1, 1}),
                               operand(1, weights, {k, heads, 1, 1}),
                               operand(2, other, {k, heads, 1, 1}),
@@ -3240,28 +3243,37 @@ TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
   };
   EXPECT_TRUE(accepts(121, Encoding::kF16, 1024));
   EXPECT_TRUE(accepts(121, Encoding::kF16, 8192));
-  // The row threshold: 1..16 take the fused decode vector path on GB10; 17..1,023 lose to unfused.
-  EXPECT_TRUE(accepts(121, Encoding::kF16, 1));
-  EXPECT_TRUE(accepts(121, Encoding::kF16, 4));
-  EXPECT_TRUE(accepts(121, Encoding::kF16, 16));
-  EXPECT_FALSE(accepts(121, Encoding::kF16, 17));
-  EXPECT_FALSE(accepts(121, Encoding::kF16, 1023));
+  // The row threshold: 1..16 take the fused decode vector path on GB10 for F16,
+  // BF16, and F32 weights; 17..1,023 lose to unfused.
+  for (const Encoding w : {Encoding::kF16, Encoding::kBF16, Encoding::kF32}) {
+    EXPECT_TRUE(accepts(121, w, 1));
+    EXPECT_TRUE(accepts(121, w, 4));
+    EXPECT_TRUE(accepts(121, w, 16));
+    EXPECT_FALSE(accepts(121, w, 17));
+    EXPECT_FALSE(accepts(121, w, 1023));
+  }
   // sm_86 (GDN86): from kGdnGateProductsSm86Rows, F16 weights only.
   // (Only where the build carries sm_86 SASS: the native one, not spark-native.)
   EXPECT_EQ(accepts(86, Encoding::kF16, 2048), kg::CompiledFor(86));
   EXPECT_EQ(accepts(86, Encoding::kF16, 8192), kg::CompiledFor(86));
   EXPECT_FALSE(accepts(86, Encoding::kF16, 2047));
   EXPECT_FALSE(accepts(86, Encoding::kF16, 1024));
+  EXPECT_FALSE(accepts(86, Encoding::kBF16, 1));
   EXPECT_FALSE(accepts(86, Encoding::kBF16, 4096));
+  EXPECT_FALSE(accepts(86, Encoding::kF32, 1));
+  EXPECT_FALSE(accepts(86, Encoding::kF32, 4096));
   // Other architectures were not screened.
   EXPECT_FALSE(accepts(89, Encoding::kF16, 4096));
   EXPECT_FALSE(accepts(80, Encoding::kF16, 4096));
-  // BF16 weights (the FP8 checkpoint's) are declined by default.
+  // BF16 and F32 prefill (t > 16) are declined by default.
+  EXPECT_FALSE(accepts(121, Encoding::kBF16, 1024));
   EXPECT_FALSE(accepts(121, Encoding::kBF16, 4096));
+  EXPECT_FALSE(accepts(121, Encoding::kF32, 1024));
+  EXPECT_FALSE(accepts(121, Encoding::kF32, 4096));
   // Mixed weight types are refused.
   EXPECT_FALSE(accepts(121, Encoding::kF16, 4096, Encoding::kBF16));
-  // F32 weights have no kernel.
-  EXPECT_FALSE(accepts(121, Encoding::kF32, 4096));
+  EXPECT_FALSE(accepts(121, Encoding::kBF16, 4, Encoding::kF32));
+  EXPECT_FALSE(accepts(121, Encoding::kF16, 4, Encoding::kF32));
 }
 
 // GDNP3: the gated norm in llmp.gdn.chunk (params.gate) needs z of the

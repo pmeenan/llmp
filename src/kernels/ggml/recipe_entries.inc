@@ -1376,8 +1376,9 @@ LLMP_GGML_RECIPE("llmp.gdn.chunk", llmp::ir::Fused(llmp::ir::FusedKind::kGdnChun
                  ([](LaunchContext& launch, Nodes n) { return RunGdnChunk(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gdn.gate_products", llmp::ir::Fused(llmp::ir::FusedKind::kGdnGateProducts),
-                 "GdnGateProductsKernel<BF16 or F16 weights>: the alpha and beta products of one "
-                 "input on mma.sync (32 rows a block), llmp.gdn.gates' epilogue",
+                 "GdnGateProductsVecKernel<F16/BF16/F32, 1..16 rows, exact F32 x, PDL> and "
+                 "GdnGateProductsKernel<F16/BF16, mma.sync>: alpha and beta products of one "
+                 "input with llmp.gdn.gates' epilogue",
                  1, ([](ConstNodes n) { return CheckGdnGateProducts(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnGateProducts(launch, n[0]); }))
 

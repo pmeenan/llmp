@@ -759,15 +759,17 @@ std::expected<void, KernelFailure> CheckGdnGateProducts(const ggml_tensor* node)
   const auto shaped = [](const ggml_tensor* t, std::int64_t a, std::int64_t b, std::int64_t c) {
     return t->ne[0] == a && t->ne[1] == b && t->ne[2] == c && t->ne[3] == 1;
   };
-  if (!IsF32(x) || (wa->type != GGML_TYPE_BF16 && wa->type != GGML_TYPE_F16) ||
-      wb->type != wa->type || (!IsF32(dt) && dt->type != GGML_TYPE_BF16) || !IsF32(a) ||
-      !IsF32(node) || k % 128 != 0 || heads <= 0 || heads % 4 != 0 || heads > 64 ||
+  const bool valid_w = wa->type == GGML_TYPE_BF16 || wa->type == GGML_TYPE_F16 ||
+                       (wa->type == GGML_TYPE_F32 && t <= 16);
+  if (!IsF32(x) || !valid_w || wb->type != wa->type || (!IsF32(dt) && dt->type != GGML_TYPE_BF16) ||
+      !IsF32(a) || !IsF32(node) || k % 128 != 0 || heads <= 0 || heads % 4 != 0 || heads > 64 ||
       std::cmp_greater(k, kInt32Max) || std::cmp_greater(t, kInt32Max / 2) || x->ne[2] != 1 ||
       x->ne[3] != 1 || !shaped(wa, k, heads, 1) || !shaped(wb, k, heads, 1) ||
       ggml_nelements(dt) != heads || ggml_nelements(a) != heads || !shaped(node, heads, t, 2)) {
     return Rejected(
-        "llmp.gdn.gate_products takes F32 rows [k, t] (k a multiple of 128), BF16 or F16 alpha "
-        "and beta weights [k, heads] (heads a multiple of 4, at most 64), dt_bias and a [heads]");
+        "llmp.gdn.gate_products takes F32 rows [k, t] (k a multiple of 128), BF16, F16, or "
+        "decode (t <= 16) F32 alpha and beta weights [k, heads] (heads a multiple of 4, at most "
+        "64), dt_bias and a [heads]");
   }
   if (x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || !Aligned(x, 16) ||
       !ggml_is_contiguous(wa) || !ggml_is_contiguous(wb) || !Aligned(wa, 16) || !Aligned(wb, 16) ||

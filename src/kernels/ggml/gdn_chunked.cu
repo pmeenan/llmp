@@ -1020,10 +1020,30 @@ __device__ __forceinline__ void Unpack8W(uint4 u, float (&out)[8]) {
   }
 }
 
+template <typename W>
+__device__ __forceinline__ void Load8W(const W* base, int col, float (&out)[8]) {
+  if constexpr (std::is_same_v<W, float>) {
+    const float4* p = reinterpret_cast<const float4*>(base) + (col << 1);
+    const float4 v0 = __ldg(p);
+    const float4 v1 = __ldg(p + 1);
+    out[0] = v0.x;
+    out[1] = v0.y;
+    out[2] = v0.z;
+    out[3] = v0.w;
+    out[4] = v1.x;
+    out[5] = v1.y;
+    out[6] = v1.z;
+    out[7] = v1.w;
+  } else {
+    Unpack8W<W>(__ldg(reinterpret_cast<const uint4*>(base) + col), out);
+  }
+}
+
 // Decode-band fused alpha + beta + gates kernel (1 <= tokens <= 16): one CTA per
 // head (256 threads = 8 warps), streaming wa[h] and wb[h] once across all tokens
 // and reading x once for both products, then applying softplus(alpha + dt_bias)*a
-// and sigmoid(beta) in registers.
+// and sigmoid(beta) in registers. Supports F16, BF16, and F32 weights with exact
+// F32 x and row-invariant reduction across batch sizes 1..16.
 template <typename W, typename D, int kFixedTokens>
 __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProductArgs a) {
   constexpr int kCap = kFixedTokens > 0 ? kFixedTokens : 16;
@@ -1034,10 +1054,12 @@ __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProduc
   const int warp = tid >> 5;
   const int k8 = a.k >> 3;
 
-  const uint4* __restrict__ wa_vec = reinterpret_cast<const uint4*>(
-      static_cast<const W*>(a.wa) + (static_cast<std::int64_t>(h) * a.k));
-  const uint4* __restrict__ wb_vec = reinterpret_cast<const uint4*>(
-      static_cast<const W*>(a.wb) + (static_cast<std::int64_t>(h) * a.k));
+  const W* __restrict__ wa_row =
+      static_cast<const W*>(a.wa) + (static_cast<std::int64_t>(h) * a.k);
+  const W* __restrict__ wb_row =
+      static_cast<const W*>(a.wb) + (static_cast<std::int64_t>(h) * a.k);
+
+  ggml_cuda_pdl_sync();
 
   float sa[kCap];
   float sb[kCap];
@@ -1050,8 +1072,8 @@ __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProduc
   for (int col = tid; col < k8; col += 256) {
     float wa_f[8];
     float wb_f[8];
-    Unpack8W<W>(__ldg(wa_vec + col), wa_f);
-    Unpack8W<W>(__ldg(wb_vec + col), wb_f);
+    Load8W<W>(wa_row, col, wa_f);
+    Load8W<W>(wb_row, col, wb_f);
 #pragma unroll
     for (int r = 0; r < kCap; ++r) {
       if (kFixedTokens == 0 && r >= tokens) break;
@@ -1077,6 +1099,8 @@ __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProduc
       sb[r] = fmaf(x1.w, wb_f[7], sb[r]);
     }
   }
+
+  ggml_cuda_pdl_lc();
 
   __shared__ float sh_a[kCap][8];
   __shared__ float sh_b[kCap][8];
@@ -1116,15 +1140,16 @@ __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProduc
 
 template <typename W, typename D>
 void LaunchGdnGateProductsVec(const GateProductArgs& args, cudaStream_t stream) {
-  const dim3 grid(static_cast<unsigned>(args.heads));
+  const ggml_cuda_kernel_launch_params params(dim3(static_cast<unsigned>(args.heads)), dim3(256),
+                                              0, stream);
   if (args.tokens == 1) {
-    GdnGateProductsVecKernel<W, D, 1><<<grid, 256, 0, stream>>>(args);
+    ggml_cuda_kernel_launch(GdnGateProductsVecKernel<W, D, 1>, params, args);
   } else if (args.tokens == 2) {
-    GdnGateProductsVecKernel<W, D, 2><<<grid, 256, 0, stream>>>(args);
+    ggml_cuda_kernel_launch(GdnGateProductsVecKernel<W, D, 2>, params, args);
   } else if (args.tokens == 4) {
-    GdnGateProductsVecKernel<W, D, 4><<<grid, 256, 0, stream>>>(args);
+    ggml_cuda_kernel_launch(GdnGateProductsVecKernel<W, D, 4>, params, args);
   } else {
-    GdnGateProductsVecKernel<W, D, 0><<<grid, 256, 0, stream>>>(args);
+    ggml_cuda_kernel_launch(GdnGateProductsVecKernel<W, D, 0>, params, args);
   }
 }
 
@@ -1290,6 +1315,12 @@ std::expected<void, KernelFailure> RunGdnGateProducts(LaunchContext& launch, ggm
           LaunchGdnGateProductsVec<__nv_bfloat16, __nv_bfloat16>(args, stream);
         } else {
           LaunchGdnGateProductsVec<__nv_bfloat16, float>(args, stream);
+        }
+      } else if (wa->type == GGML_TYPE_F32) {
+        if (bf16_dt) {
+          LaunchGdnGateProductsVec<float, __nv_bfloat16>(args, stream);
+        } else {
+          LaunchGdnGateProductsVec<float, float>(args, stream);
         }
       } else if (bf16_dt) {
         LaunchGdnGateProductsVec<__half, __nv_bfloat16>(args, stream);

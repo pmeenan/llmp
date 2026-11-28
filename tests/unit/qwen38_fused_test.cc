@@ -1499,6 +1499,119 @@ TEST_F(Qwen38FusedTest, GdnGateProductsAreTheProductsAndTheirGates) {
   }
 }
 
+// Decode-band GdnGateProductsVecKernel (1 <= tokens <= 16) supports F16, BF16,
+// and F32 weights with exact F32 x, and is bit-identical across batch sizes
+// (row-invariant: token r in a multi-token batch matches tokens=1 bit for bit).
+TEST_F(Qwen38FusedTest, GdnGateProductsVecIsBitIdenticalAcrossBatchSizes) {
+  constexpr std::int64_t kK = 5120;
+  constexpr std::int64_t kH = 48;
+  constexpr std::int64_t kMaxT = 16;
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+
+  const std::vector<float> x_all = Normal(401, n(kK * kMaxT));
+  const std::vector<float> wa_f32 = Normal(402, n(kK * kH), 0.02f);
+  const std::vector<float> wb_f32 = Normal(403, n(kK * kH), 0.02f);
+  const std::vector<float> dt_f32 = Normal(404, n(kH), 1.0f);
+  const std::vector<float> a_f32 = Normal(405, n(kH), 0.5f, -1.0f);
+
+  const auto round16 = [](const std::vector<float>& src, bool half) {
+    std::vector<std::uint16_t> bits(src.size());
+    std::vector<float> vals(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+      bits[i] = half ? ggml_fp32_to_fp16(src[i]) : Bf16Bits(src[i]);
+      vals[i] = half ? ggml_fp16_to_fp32(bits[i]) : FromBf16(bits[i]);
+    }
+    return std::pair{std::move(bits), std::move(vals)};
+  };
+
+  for (const ggml_type wt : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+    for (const bool bf16_dt : {false, true}) {
+      std::vector<std::uint16_t> wa16, wb16, dt16;
+      std::vector<float> wa_ref = wa_f32, wb_ref = wb_f32, dt_ref = dt_f32;
+      if (wt != GGML_TYPE_F32) {
+        const bool half = wt == GGML_TYPE_F16;
+        std::tie(wa16, wa_ref) = round16(wa_f32, half);
+        std::tie(wb16, wb_ref) = round16(wb_f32, half);
+      }
+      if (bf16_dt) std::tie(dt16, dt_ref) = round16(dt_f32, false);
+
+      const auto run_batch = [&](std::int64_t tokens, std::int64_t offset) {
+        std::vector<float> x_sub(x_all.begin() + static_cast<std::ptrdiff_t>(offset * kK),
+                                 x_all.begin() + static_cast<std::ptrdiff_t>((offset + tokens) * kK));
+        ggml_tensor* tx = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, tokens), x_sub);
+        ggml_tensor* ta = wt == GGML_TYPE_F32
+                              ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kH), wa_f32)
+                              : Leaf(ggml_new_tensor_2d(c(), wt, kK, kH), wa16);
+        ggml_tensor* tb = wt == GGML_TYPE_F32
+                              ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kH), wb_f32)
+                              : Leaf(ggml_new_tensor_2d(c(), wt, kK, kH), wb16);
+        ggml_tensor* tdt = bf16_dt ? Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_BF16, kH), dt16)
+                                   : Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kH), dt_f32);
+        ggml_tensor* tsa = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kH), a_f32);
+        ggml_tensor* node = kg::GdnGateProducts(c(), tx, ta, tb, tdt, tsa);
+        TensorArena::Bind(node, Allocate(ggml_nbytes(node)));
+        EXPECT_TRUE(kg::CheckGdnGateProducts(node).has_value());
+        EXPECT_TRUE(kg::RunGdnGateProducts(launch(), node).has_value());
+        return Download(node);
+      };
+
+      // Solo reference for each of the 16 tokens.
+      std::vector<float> solo_g(n(kH * kMaxT)), solo_b(n(kH * kMaxT));
+      for (std::int64_t t = 0; t < kMaxT; ++t) {
+        const auto got = run_batch(1, t);
+        std::copy_n(got.begin(), n(kH), solo_g.begin() + static_cast<std::ptrdiff_t>(t * kH));
+        std::copy_n(got.begin() + static_cast<std::ptrdiff_t>(kH), n(kH),
+                    solo_b.begin() + static_cast<std::ptrdiff_t>(t * kH));
+      }
+
+      // Verify FP64 accuracy on F32 weights (F16/BF16 already checked above).
+      if (wt == GGML_TYPE_F32) {
+        std::vector<double> want_g(n(kH * kMaxT)), want_b(n(kH * kMaxT));
+        for (std::int64_t t = 0; t < kMaxT; ++t) {
+          for (std::int64_t h = 0; h < kH; ++h) {
+            double sa = 0.0, sb = 0.0;
+            for (std::int64_t k = 0; k < kK; ++k) {
+              const double xv = x_all[n((t * kK) + k)];
+              sa += xv * wa_ref[n((h * kK) + k)];
+              sb += xv * wb_ref[n((h * kK) + k)];
+            }
+            const double z = sa + dt_ref[n(h)];
+            const double sp = z > 20.0 ? z : std::log1p(std::exp(z));
+            want_g[n((t * kH) + h)] = sp * a_f32[n(h)];
+            want_b[n((t * kH) + h)] = 1.0 / (1.0 + std::exp(-sb));
+          }
+        }
+        EXPECT_LE(Nmse(solo_g, want_g), 1e-10) << "F32 weights decay";
+        EXPECT_LE(Nmse(solo_b, want_b), 1e-10) << "F32 weights beta";
+      }
+
+      // Multi-token batches (2, 4, 7, 16) must match solo bit-for-bit (memcmp == 0).
+      for (const std::int64_t tokens : {2, 4, 7, 16}) {
+        const auto got = run_batch(tokens, 0);
+        const std::size_t plane = n(kH * tokens);
+        ASSERT_EQ(got.size(), plane * 2);
+        EXPECT_EQ(std::memcmp(got.data(), solo_g.data(), plane * sizeof(float)), 0)
+            << "decay mismatch for wt=" << ggml_type_name(wt) << " tokens=" << tokens
+            << " bf16_dt=" << bf16_dt;
+        EXPECT_EQ(std::memcmp(got.data() + plane, solo_b.data(), plane * sizeof(float)), 0)
+            << "beta mismatch for wt=" << ggml_type_name(wt) << " tokens=" << tokens
+            << " bf16_dt=" << bf16_dt;
+      }
+    }
+  }
+
+  // F32 weights are rejected for tiled prefill (tokens > 16).
+  ggml_tensor* tx17 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, 17),
+                           std::vector<float>(n(kK * 17), 0.0f));
+  ggml_tensor* ta_f32 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kH), wa_f32);
+  ggml_tensor* tb_f32 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kH), wb_f32);
+  ggml_tensor* tdt = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kH), dt_f32);
+  ggml_tensor* tsa = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kH), a_f32);
+  ggml_tensor* node17 = kg::GdnGateProducts(c(), tx17, ta_f32, tb_f32, tdt, tsa);
+  TensorArena::Bind(node17, Allocate(ggml_nbytes(node17)));
+  EXPECT_FALSE(kg::CheckGdnGateProducts(node17).has_value());
+}
+
 // Llmpalooza's convolution is the graph's concatenation, ssm_conv, silu and
 // the query and key heads' L2 norms bit for bit, at Qwen3.8's channels
 // (16 + 16 + 48 heads of 128), and within the float bound of FP64.
