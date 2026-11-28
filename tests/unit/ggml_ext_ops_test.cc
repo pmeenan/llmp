@@ -73,6 +73,7 @@
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/shared_q8.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
@@ -3348,6 +3349,86 @@ TEST_F(GgmlExtOpsTest, Bf16IndexedStorePreservesBitsAndUntouchedRows) {
                       static_cast<std::ptrdiff_t>(static_cast<std::size_t>(cells32[row]) * width));
     EXPECT_EQ(Download<std::uint16_t>(destination), expected);
     EXPECT_EQ(Download<std::uint16_t>(source), values);
+  }
+}
+
+TEST_F(GgmlExtOpsTest, GroupedStoresMixedF32AndF16MatchesSeparateBitExact) {
+  // Verify GroupedStores with mixed F32 -> F16 (K) and F16 -> F16 (V) stores
+  // across 4 owners (8 stores total, matching C4 EXL3 attention hoisting)
+  // matches separate SetRows / SetRowsExt bit-for-bit (memcmp == 0), including
+  // strided source views and special FP16 bit patterns (signed zero,
+  // subnormals, infinities, NaN payloads).
+  constexpr std::int64_t kWidth = 128;
+  constexpr std::int64_t kCacheRows = 16;
+  constexpr std::size_t kOwners = 4;
+  constexpr std::array<std::int64_t, kOwners> kOwnerRows = {1, 2, 1, 3};
+  constexpr std::int64_t kTotalRows = 7;
+
+  const std::vector<float> k_src_host = Normal(7711, static_cast<std::size_t>(kWidth * kTotalRows));
+  constexpr std::array<std::uint16_t, 12> kSpecialF16 = {
+      0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x0400,
+      0x3c00, 0xbc00, 0x7c00, 0xfc00, 0x7e01, 0x7d23};
+  std::vector<std::uint16_t> v_src_host(static_cast<std::size_t>(kWidth * kTotalRows));
+  for (std::size_t i = 0; i < v_src_host.size(); ++i) {
+    v_src_host[i] = kSpecialF16[i % kSpecialF16.size()];
+  }
+  const std::vector<std::uint16_t> initial_cache(static_cast<std::size_t>(kWidth * kCacheRows),
+                                                 0x4200);
+
+  ggml_tensor* k_all = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kTotalRows), k_src_host);
+  ggml_tensor* v_all = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, kTotalRows), v_src_host);
+
+  std::vector<ggml_tensor*> grouped_nodes;
+  std::vector<ggml_tensor*> sep_nodes;
+  std::vector<ggml_tensor*> grouped_caches;
+  std::vector<ggml_tensor*> sep_caches;
+  std::int64_t first_row = 0;
+  for (std::size_t s = 0; s < kOwners; ++s) {
+    const std::int64_t r = kOwnerRows[s];
+    std::vector<std::int64_t> ids_host(static_cast<std::size_t>(r));
+    for (std::int64_t i = 0; i < r; ++i) {
+      ids_host[static_cast<std::size_t>(i)] =
+          (static_cast<std::int64_t>(s) * 3 + i * 2) % kCacheRows;
+    }
+    ggml_tensor* ids = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, r), ids_host);
+
+    ggml_tensor* k_slice = ggml_view_2d(
+        c(), k_all, kWidth, r, k_all->nb[1], static_cast<std::size_t>(first_row) * k_all->nb[1]);
+    ggml_tensor* v_slice = ggml_view_2d(
+        c(), v_all, kWidth, r, v_all->nb[1], static_cast<std::size_t>(first_row) * v_all->nb[1]);
+
+    ggml_tensor* k_grp =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, kCacheRows), initial_cache);
+    ggml_tensor* v_grp =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, kCacheRows), initial_cache);
+    ggml_tensor* k_sep =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, kCacheRows), initial_cache);
+    ggml_tensor* v_sep =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, kCacheRows), initial_cache);
+
+    grouped_caches.push_back(k_grp);
+    grouped_caches.push_back(v_grp);
+    sep_caches.push_back(k_sep);
+    sep_caches.push_back(v_sep);
+
+    grouped_nodes.push_back(ggml_set_rows(c(), k_grp, k_slice, ids));
+    grouped_nodes.push_back(ggml_set_rows(c(), v_grp, v_slice, ids));
+    sep_nodes.push_back(ggml_set_rows(c(), k_sep, k_slice, ids));
+    sep_nodes.push_back(ggml_set_rows(c(), v_sep, v_slice, ids));
+    first_row += r;
+  }
+
+  Launched(kg::RunSetRowsGroup(launch(), grouped_nodes), "grouped mixed F32/F16 stores");
+  for (std::size_t i = 0; i < sep_nodes.size(); ++i) {
+    Launched(kg::SetRowsExt(launch(), sep_nodes[i]), "separate set_rows");
+  }
+
+  for (std::size_t i = 0; i < grouped_caches.size(); ++i) {
+    const auto got = Download<std::uint16_t>(grouped_caches[i]);
+    const auto want = Download<std::uint16_t>(sep_caches[i]);
+    ASSERT_EQ(got.size(), want.size()) << "cache " << i;
+    EXPECT_EQ(std::memcmp(got.data(), want.data(), got.size() * sizeof(std::uint16_t)), 0)
+        << "bit-exact mismatch at cache " << i;
   }
 }
 

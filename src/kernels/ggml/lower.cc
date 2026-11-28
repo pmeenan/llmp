@@ -136,7 +136,6 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
       if (split_group(step)) {
         const bool quantized = step.implementation == kSetRowsQuantGroupName;
         const std::string_view grouped = quantized ? kSetRowsQuantGroupName : kSetRowsGroupedName;
-        const std::string_view single = quantized ? kSetRowsQuantName : kSetRowsName;
         for (std::size_t first = 0; first < step.nodes.size();) {
           const auto lane = tag_of(step.nodes[first]);
           auto end = first + 1;
@@ -145,6 +144,10 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
             if (next.lane != lane.lane || next.region != lane.region) break;
             ++end;
           }
+          const std::string_view single =
+              quantized ? kSetRowsQuantName
+                        : (step.nodes[first]->src[0]->type == GGML_TYPE_F32 ? kSetRowsName
+                                                                            : kSetRowsExtName);
           separated.push_back({.operation = llmp::ir::Primitive(llmp::ir::Op::kCacheStore),
                                .implementation = end - first > 1 ? grouped : single,
                                .nodes = {step.nodes.begin() + static_cast<std::ptrdiff_t>(first),

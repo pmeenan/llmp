@@ -3284,7 +3284,7 @@ TEST_F(Dsv4FastTest, LargeVocabQ8AndQ6KR4ColdWeightsBitExact) {
 }
 
 TEST_F(Dsv4FastTest, RoutedIq2XxsVariant8AndSinglePairBitExact) {
-  // Verify routed IQ2_XXS tokens=4 (variant 8: warp r2 w4 p4 with n==1 fast
+  // Verify routed IQ2_XXS tokens=4 (variant 9: warp r1 w4 p4 with n==1 fast
   // path and multi-pair path) is memcmp==0 bit-exact against tokens=1
   // (variant 3: warp r1 w4 p1) for both DSV4-Flash (E=256, U=8) and Bolt-74B
   // (E=240, U=9) routing geometries, both unfused and fused SwiGLU.

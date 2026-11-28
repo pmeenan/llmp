@@ -252,10 +252,15 @@ constexpr std::array<Rule, 1> kFloatTable = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kRope = {{{.operand = 0, .encodings = kF32, .layouts = kDense},
                                         {.operand = 1, .encodings = kI32, .layouts = kDense}}};
-// kCacheStore's (cache, src, idx); grouped_stores' member store's.
+// kCacheStore's (cache, src, idx).
 constexpr std::array<Rule, 3> kF16Store = {{{.operand = 0, .encodings = kF16, .layouts = kDense},
                                             {.operand = 1, .encodings = kF32, .layouts = kDense},
                                             {.operand = 2, .encodings = kI64, .layouts = kDense}}};
+// grouped_stores' member store's (cache, src, idx): F32 or F16 source into F16.
+constexpr std::array<Rule, 3> kF16GroupedStore = {
+    {{.operand = 0, .encodings = kF16, .layouts = kDense},
+     {.operand = 1, .encodings = kF32F16, .layouts = kDense},
+     {.operand = 2, .encodings = kI64, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kFloatStore = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense},
      {.operand = 1, .encodings = kFloats, .layouts = kDense},
@@ -6391,7 +6396,7 @@ const std::array kEntries = {
     Entry{"ggml.set_rows", Cap(P(Op::kCacheStore), kF16Store, &AcceptsAny, true, {}, 1), kBuilt},
     Entry{"ggml.set_rows.ext", Cap(P(Op::kCacheStore), kFloatStore, &AcceptsAny, true), kBuilt},
     Entry{kSetRowsGroupedName,
-          Cap(F(FusedKind::kGroupedStores), kF16Store, &AcceptsAny, true, {}, 0, {},
+          Cap(F(FusedKind::kGroupedStores), kF16GroupedStore, &AcceptsAny, true, {}, 0, {},
               static_cast<std::uint16_t>(kSetRowsGroupMax)),
           kBuilt},
     Entry{"ggml.rope_set_rows.fused",

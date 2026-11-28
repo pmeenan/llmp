@@ -15,14 +15,15 @@
 namespace llmp::kernels::ggml {
 namespace {
 // Index decomposition and conversion follow locked GGML set-rows.cu
-// k_set_rows<float, int64_t, half>; only independent store dispatch is grouped.
+// k_set_rows<float|half, int64_t, half>; only independent store dispatch is grouped.
 struct Store {
-  const float* values;
+  const void* values;
   const std::int64_t* ids;
   half* destination;
   std::uint64_t values_stride[3], ids_stride[3], destination_stride[3];
   uint3 width, rows, planes, ids_planes, ids_batches;
   std::uint32_t total;
+  bool values_f16;
 };
 struct Stores {
   Store entries[kSetRowsGroupMax];
@@ -47,12 +48,18 @@ __global__ void GroupedStores(const __grid_constant__ Stores stores) {
     const auto ids_batch = fastmodulo(batch, s.ids_batches);
     const auto destination_row =
         s.ids[row * s.ids_stride[0] + ids_plane * s.ids_stride[1] + ids_batch * s.ids_stride[2]];
-    const auto* values = s.values + row * s.values_stride[0] + plane * s.values_stride[1] +
-                         batch * s.values_stride[2];
+    const std::uint64_t value_offset =
+        row * s.values_stride[0] + plane * s.values_stride[1] + batch * s.values_stride[2];
     auto* destination = s.destination + destination_row * s.destination_stride[0] +
                         plane * s.destination_stride[1] + batch * s.destination_stride[2];
-    // The primitive's exact conversion, including rounding/NaN/signed zero.
-    destination[column] = ggml_cuda_cast<half>(values[column]);
+    if (s.values_f16) {
+      const auto* values = static_cast<const half*>(s.values) + value_offset;
+      destination[column] = values[column];
+    } else {
+      const auto* values = static_cast<const float*>(s.values) + value_offset;
+      // The primitive's exact conversion, including rounding/NaN/signed zero.
+      destination[column] = ggml_cuda_cast<half>(values[column]);
+    }
   }
   ggml_cuda_pdl_lc();
 }
@@ -69,12 +76,15 @@ std::expected<void, KernelFailure> RunSetRowsGroup(LaunchContext& launch,
     const auto* node = nodes[i];
     const auto* values = node->src[0];
     const auto* ids = node->src[1];
+    const bool values_f16 = values->type == GGML_TYPE_F16;
+    const std::size_t value_elem_bytes = values_f16 ? sizeof(half) : sizeof(float);
     Store& s = stores.entries[i];
-    s.values = static_cast<const float*>(values->data);
+    s.values = values->data;
+    s.values_f16 = values_f16;
     s.ids = static_cast<const std::int64_t*>(ids->data);
     s.destination = static_cast<half*>(node->data);
     for (unsigned d = 0; d < 3; ++d) {
-      s.values_stride[d] = values->nb[d + 1] / sizeof(float);
+      s.values_stride[d] = values->nb[d + 1] / value_elem_bytes;
       s.ids_stride[d] = ids->nb[d] / sizeof(std::int64_t);
       s.destination_stride[d] = node->nb[d + 1] / sizeof(half);
     }

@@ -1785,17 +1785,6 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     joined = b.Reshape(att, Shape({d.vd * d.heads, rows}));
   } else {
     std::vector<ir::TensorId> outputs;
-    for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
-      const SegmentRows& seg = f.step.segments()[s];
-      if (seg.packed) {
-        return std::unexpected("packed stateless segments require fused stateless attention");
-      }
-    const auto slice = [&](ir::TensorId t, std::uint64_t width) {
-      const auto nb = b.tensor(t).nb;
-      const format::Shape shape = Shape({width, seg.rows});
-      return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
-                    std::uint64_t{seg.first_row} * nb[1]);
-    };
     // RingW: a window ring of its window and a bounded slack holds a
     // sub-segment's rows beside each row's window (model::RingSubRows); a
     // longer segment stores, then attends, one sub-segment at a time.
@@ -1803,6 +1792,52 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         cells.ring && cells.chunk == 0 && !d.borrowed && !d.shared && !d.injected && !d.stateless
             ? model::RingSubRows(cells.capacity, d.window)
             : 0U;
+    const auto slice_seg = [&](ir::TensorId t, std::uint64_t width, const SegmentRows& seg) {
+      const auto nb = b.tensor(t).nb;
+      const format::Shape shape = Shape({width, seg.rows});
+      return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
+                    std::uint64_t{seg.first_row} * nb[1]);
+    };
+    // Hoist non-sub-segment K/V stores across segments when there are >= 2
+    // segments with distinct caches so all 2 * C stores per layer are
+    // consecutive and fuse into a single GroupedStores launch.
+    bool hoist_kv_stores =
+        !d.borrowed && !d.stateless && !d.shared && f.step.segments().size() >= 2 &&
+        std::ranges::none_of(f.step.segments(), [&](const SegmentRows& seg) {
+          return seg.packed || (sub != 0 && seg.rows > sub);
+        });
+    if (hoist_kv_stores) {
+      for (std::size_t i = 0; i < f.step.segments().size() && hoist_kv_stores; ++i) {
+        const ir::TensorId ki = f.State(i, 0);
+        const ir::TensorId vi = f.State(i, 1);
+        for (std::size_t j = i + 1; j < f.step.segments().size(); ++j) {
+          const ir::TensorId kj = f.State(j, 0);
+          const ir::TensorId vj = f.State(j, 1);
+          if (ki == kj || ki == vj || vi == kj || vi == vj) {
+            hoist_kv_stores = false;
+            break;
+          }
+        }
+      }
+    }
+    if (hoist_kv_stores) {
+      if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
+      if (!v_rows.valid()) v_rows = b.Reshape(v, Shape({v_width, rows}));
+      for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+        const SegmentRows& seg = f.step.segments()[s];
+        const ir::TensorId store = f.step.StoreCells(s, cells);
+        EmitKvCacheStore(b, f.State(s, 0), slice_seg(k_rows, k_width, seg), store, d.kv_encoding);
+        EmitKvCacheStore(b, f.State(s, 1), slice_seg(v_rows, v_width, seg), store, d.kv_encoding);
+      }
+    }
+    for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+      const SegmentRows& seg = f.step.segments()[s];
+      if (seg.packed) {
+        return std::unexpected("packed stateless segments require fused stateless attention");
+      }
+      const auto slice = [&](ir::TensorId t, std::uint64_t width) {
+        return slice_seg(t, width, seg);
+      };
     // A bidirectional span (an injected image's rows) stays in one
     // sub-segment: the ring's slack holds the widest (model::RingSlackRows'
     // span_rows) and a prompt chunk starts at a span that would cross a
@@ -1856,7 +1891,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       }
       continue;
     }
-    if (!d.borrowed && !d.stateless && !d.shared) {
+    if (!d.borrowed && !d.stateless && !d.shared && !hoist_kv_stores) {
       const ir::TensorId store = f.step.StoreCells(s, cells);
       if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
       EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, k_width), store, d.kv_encoding);
