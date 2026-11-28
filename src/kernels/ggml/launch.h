@@ -267,6 +267,11 @@ class LaunchContext {
   std::uint64_t lane_delays_injected() const { return lane_delays_injected_; }
   std::expected<void, KernelFailure> InjectLaneDelay(std::uint32_t lane, std::uint32_t step);
 
+  // Per-context zero-initialized device arrival counters for fused SSM owner
+  // kernels (self-reset to 0 by the last CTA of each launch; CUDA-graph safe).
+  static constexpr std::size_t kSsmArrivalCounters = 5U * 64U;
+  unsigned int* ssm_arrival_counters() const { return ssm_arrival_counters_; }
+
  private:
   friend class GgmlBackend;
   // Only the backend's non-executing descriptor context changes its loan.
@@ -274,7 +279,8 @@ class LaunchContext {
 
   LaunchContext(int device, providers::DeviceExecution& execution, providers::StreamId stream,
                 providers::NativeStream native, std::unique_ptr<ggml_backend_cuda_context> context,
-                std::unique_ptr<WorkspacePool> pool, Workspace workspace, CublasHandle* cublas);
+                std::unique_ptr<WorkspacePool> pool, Workspace workspace, CublasHandle* cublas,
+                unsigned int* ssm_arrival_counters);
 
   std::expected<void, KernelFailure> Begin(base::Bytes scratch);
   std::expected<void, KernelFailure> End();
@@ -314,6 +320,7 @@ class LaunchContext {
   std::uint64_t lane_delays_injected_ = 0;
   Scoped scoped_;
   std::uint64_t scoped_floor_ = kNoScopedFloor;
+  unsigned int* ssm_arrival_counters_ = nullptr;
 };
 
 }  // namespace llmp::kernels::ggml

@@ -873,6 +873,17 @@ ggml_tensor* SsmOwnersScan(ggml_context* context, ggml_tensor* conv, ggml_tensor
 std::expected<void, KernelFailure> CheckSsmOwnersScan(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmOwnersScan(LaunchContext& launch, ggml_tensor* node);
 
+// llmp.ssm.owners_conv_scan: fused multi-owner 4-tap conv + opt bias + SiLU +
+// Mamba2 SSD recurrence + skip connection with in-place history & state update
+// when rows_per_owner == 1, state_size == 128, and the intermediate conv output
+// has no other reader (paired by lowering only).
+inline constexpr std::string_view kSsmOwnersConvScanName = "llmp.ssm.owners_conv_scan";
+bool SsmOwnersConvScanPairs(const ggml_tensor* conv, const ggml_tensor* scan);
+std::expected<void, KernelFailure> CheckSsmOwnersConvScan(const ggml_tensor* conv,
+                                                          const ggml_tensor* scan);
+std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, ggml_tensor* conv,
+                                                        ggml_tensor* scan);
+
 // llmp.rms_norm_mul_f16: the nodes of ggml.rms_norm_mul.fused (norm, mul) and
 // the ggml.convert of the mul's F32 rows to F16 (copy) that follows it, one
 // launch writing both the mul's F32 rows and the copy's F16 destination with

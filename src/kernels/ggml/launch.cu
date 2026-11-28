@@ -183,6 +183,16 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
       return Rejected("the scratch workspace overlaps the cuBLAS workspace");
     }
   }
+  unsigned int* ssm_arrival_counters = nullptr;
+  const std::size_t counter_bytes = kSsmArrivalCounters * sizeof(unsigned int);
+  if (cudaMalloc(&ssm_arrival_counters, counter_bytes) != cudaSuccess ||
+      cudaMemset(ssm_arrival_counters, 0, counter_bytes) != cudaSuccess) {
+    if (ssm_arrival_counters != nullptr) (void)cudaFree(ssm_arrival_counters);
+    (void)cudaGetLastError();
+    return std::unexpected(KernelFailure{
+        .error = KernelError::kUnknown,
+        .detail = "failed to allocate per-context SSM arrival counters"});
+  }
   auto context = std::make_unique<ggml_backend_cuda_context>(device);
   auto pool = std::make_unique<WorkspacePool>(workspace.base, workspace.size.value());
   context->streams[device][0] = static_cast<cudaStream_t>(native->handle);
@@ -193,8 +203,9 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     context->cublas_handles[device][0] = cublas->native();
     ++cublas->borrowers_;
   }
-  return std::unique_ptr<LaunchContext>(new LaunchContext(
-      device, execution, stream, *native, std::move(context), std::move(pool), workspace, cublas));
+  return std::unique_ptr<LaunchContext>(
+      new LaunchContext(device, execution, stream, *native, std::move(context), std::move(pool),
+                        workspace, cublas, ssm_arrival_counters));
 }
 
 std::expected<void, KernelFailure> LaunchContext::LendCublas(CublasHandle* cublas) {
@@ -246,7 +257,7 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
                              providers::StreamId stream, providers::NativeStream native,
                              std::unique_ptr<ggml_backend_cuda_context> context,
                              std::unique_ptr<WorkspacePool> pool, Workspace workspace,
-                             CublasHandle* cublas)
+                             CublasHandle* cublas, unsigned int* ssm_arrival_counters)
     : id_([] {
         static std::atomic<std::uint64_t> next{1};
         return next.fetch_add(1, std::memory_order_relaxed);
@@ -258,7 +269,8 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
       pool_(std::move(pool)),
       context_(std::move(context)),
       workspace_(workspace),
-      cublas_(cublas) {
+      cublas_(cublas),
+      ssm_arrival_counters_(ssm_arrival_counters) {
   if (const char* env = std::getenv("LLMP_LANE_DELAY_CYCLES"); env != nullptr) {
     lane_delay_cycles_ = std::strtoull(env, nullptr, 10);
   }
@@ -284,6 +296,10 @@ LaunchContext::~LaunchContext() {
     --cublas_->borrowers_;
   }
   ReleaseLanes();
+  if (ssm_arrival_counters_ != nullptr) {
+    (void)cudaFree(ssm_arrival_counters_);
+    ssm_arrival_counters_ = nullptr;
+  }
 }
 
 void LaunchContext::ReleaseLanes() {

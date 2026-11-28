@@ -2111,12 +2111,12 @@ constexpr Schedule kSchedules[] = {
      .variant = 3},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0}) | kKQuants,
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) | kKQuants,
      .rows_multiple = 2,
      .variant = 8},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0}) | kKQuants,
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) | kKQuants,
      .variant = 9},
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
@@ -2383,22 +2383,17 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
       // The configuration a one-token product of this shape takes
       // (SetVecQOneToken): each token's sums are its one-token product's
       // bit for bit. Dense products without a GLU and unbiased routed
-      // MXFP4/IQ2_XXS/Q4_K/Q5_K/Q6_K/Q8_0 products (`tokens >= 2`) take four
-      // tokens a pass, each weight block read once for up to four tokens;
-      // Q2_K and other routed/GLU products keep one token a pass, which
-      // measured faster on GB10 (vecq_bench, four tokens: routed IQ2_XXS
-      // gate+up warp r1 w4 p4 362 against 404 us, routed Q2_K down warp r2 w4
-      // p1 232 against 256 us, routed IQ2_XS gate+up 517 against 677 us, Q5_K
-      // shared gate+up 62 against 84; dense Q8_0 1024x32768 179 against 152,
-      // the Q4_K head 2,059 against 1,845).
+      // MXFP4/IQ2_XXS/Q2_K/Q4_K/Q5_K/Q6_K/Q8_0 products (`tokens >= 2`) take
+      // four tokens a pass, each weight block read once for up to four tokens;
+      // other routed/GLU products keep one token a pass.
       VecQDesc one = a;
       one.tokens = 1;
       variant = DefaultVariant(w->type, one);
       const bool routed_p4 =
           routed && a.tokens >= 2 && a.w_bias == nullptr && a.g_bias == nullptr &&
           (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_IQ2_XXS ||
-           w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K ||
-           w->type == GGML_TYPE_Q8_0);
+           w->type == GGML_TYPE_Q2_K || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
+           w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0);
       if ((!routed && gate == nullptr) || routed_p4) {
         if (!routed && !grouped && gate == nullptr && a.tokens >= 9 && variant == 0 &&
             (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K ||

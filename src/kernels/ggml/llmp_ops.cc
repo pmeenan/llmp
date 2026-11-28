@@ -3873,6 +3873,68 @@ std::expected<void, KernelFailure> CheckSsmOwnersScan(const ggml_tensor* node) {
   return {};
 }
 
+bool SsmOwnersConvScanPairs(const ggml_tensor* conv, const ggml_tensor* scan) {
+  if (conv == nullptr || scan == nullptr || LlmpOpOf(conv) != LlmpOp::kSsmOwnersConv ||
+      LlmpOpOf(scan) != LlmpOp::kSsmOwnersScan || scan->src[0] != conv) {
+    return false;
+  }
+  const std::int32_t conv_owners = LlmpOpInt(conv, 0);
+  const std::int32_t scan_owners = LlmpOpInt(scan, 0);
+  const std::int32_t heads = LlmpOpInt(scan, 1);
+  const std::int32_t head_dim = LlmpOpInt(scan, 2);
+  const std::int32_t state_size = LlmpOpInt(scan, 3);
+  const std::int32_t groups = LlmpOpInt(scan, 4);
+  if (conv_owners <= 0 || conv_owners > kSsmOwnersMax || conv_owners != scan_owners) {
+    return false;
+  }
+  if (conv->ne[1] != conv_owners || state_size != 128 || groups <= 0 || groups > 64 || heads <= 0 ||
+      head_dim <= 0 || heads % groups != 0 ||
+      (static_cast<std::int64_t>(heads) * head_dim) % 4 != 0) {
+    return false;
+  }
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckSsmOwnersConvScan(const ggml_tensor* conv,
+                                                          const ggml_tensor* scan) {
+  if (auto checked = CheckSsmOwnersConv(conv); !checked) return checked;
+  if (auto checked = CheckSsmOwnersScan(scan); !checked) return checked;
+  if (!SsmOwnersConvScanPairs(conv, scan)) {
+    return Rejected(
+        "llmp.ssm.owners_conv_scan requires paired 1-row/owner sk=128 conv and scan");
+  }
+  const int owners = static_cast<int>(LlmpOpInt(conv, 0));
+  const bool has_bias = LlmpOpInt(conv, 1) != 0;
+  const bool fused_dt = (LlmpOpInt(scan, 5) & 1) != 0;
+  const ggml_tensor* xbc = conv->src[0];
+  const ggml_tensor* conv_w = conv->src[1];
+  const ggml_tensor* conv_bias = has_bias ? conv->src[2 + owners] : nullptr;
+  const ggml_tensor* s1 = scan->src[1];
+  const ggml_tensor* s2 = scan->src[2];
+  const ggml_tensor* d_head = scan->src[3];
+  const ggml_tensor* a_head = fused_dt ? scan->src[4 + owners] : nullptr;
+  if (!Disjoint(scan, xbc, false) || !Disjoint(scan, conv_w, false) ||
+      (conv_bias != nullptr && !Disjoint(scan, conv_bias, false))) {
+    return Rejected("llmp.ssm.owners_conv_scan output overlaps conv operand");
+  }
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* h = conv->src[2 + o];
+    const ggml_tensor* st = scan->src[4 + o];
+    if (!Disjoint(scan, h, false) || !Disjoint(h, s1, false) || !Disjoint(h, s2, false) ||
+        !Disjoint(h, d_head, false) || (a_head != nullptr && !Disjoint(h, a_head, false)) ||
+        !Disjoint(st, xbc, false) || !Disjoint(st, conv_w, false) ||
+        (conv_bias != nullptr && !Disjoint(st, conv_bias, false))) {
+      return Rejected("llmp.ssm.owners_conv_scan state/history overlaps operand");
+    }
+    for (int p = 0; p < owners; ++p) {
+      if (!Disjoint(h, scan->src[4 + p], false)) {
+        return Rejected("llmp.ssm.owners_conv_scan history overlaps state");
+      }
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckGatedDeltaNetRect(const ggml_tensor* node) {
   return CheckScanNode(node, LlmpOp::kGatedDeltaNetRect, "llmp.gdn.rect");
 }

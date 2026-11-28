@@ -1653,6 +1653,15 @@ LLMP_GGML_RECIPE("llmp.ssm.owners_scan", llmp::ir::Fused(llmp::ir::FusedKind::kS
                  1, ([](ConstNodes n) { return CheckSsmOwnersScan(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSsmOwnersScan(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kSsmOwnersConvScanName, llmp::ir::Fused(llmp::ir::FusedKind::kSsmOwnersScan),
+                 "SsmOwnersConvScanKernel: fused multi-owner 4-tap conv + opt bias + SiLU + "
+                 "Mamba2 SSD recurrence + skip connection with in-place history & state update; "
+                 "paired by lowering only",
+                 2, ([](ConstNodes n) { return CheckSsmOwnersConvScan(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunSsmOwnersConvScan(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.gdn.rect", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
                  "rectangular gated delta net recurrence over [sk, sv] state per head", 1,
                  ([](ConstNodes n) { return CheckGatedDeltaNetRect(n[0]); }),

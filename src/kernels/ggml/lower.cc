@@ -6121,6 +6121,17 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kDsv4HcPostExpertsNormF16Name, std::move(want), origins); !e) return e;
       continue;
     }
+    if (impl.name == kSsmOwnersConvName && want.size() == 1 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == kSsmOwnersScanName &&
+        same_context(i, i + 1) && wanted[i + 1].size() == 1 &&
+        mul_dead(i, want[0], wanted[i + 1][0]) &&
+        SsmOwnersConvScanPairs(want[0], wanted[i + 1][0])) {
+      const std::array origins{i, i + 1};
+      want.push_back(wanted[i + 1][0]);
+      if (auto e = emit(kSsmOwnersConvScanName, std::move(want), origins); !e) return e;
+      continue;
+    }
     if (impl.capability && !impl.capability->launches.empty()) {
       for (auto* node : want) {
         auto name = auxiliary(node);
@@ -6863,6 +6874,17 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
             for (const auto extra : made.sources())
               if (extra.valid()) reads.push_back(extra);
           }
+        }
+        // A fused SsmOwnersConv+Scan launch also consumes the conv's sources
+        // (xbc, conv_w, conv_bias, histories) at the scan step.
+        if (n.key == ir::Fused(FusedKind::kSsmOwnersScan) &&
+            made.key == ir::Fused(FusedKind::kSsmOwnersConv) &&
+            readers_.at(made.out[0].v).size() == 1 &&
+            !std::ranges::contains(p_.outputs(), made.out[0]) &&
+            !std::ranges::contains(p_.keep(), made.out[0]) && n.nsrc >= 1 &&
+            n.src[0] == made.out[0]) {
+          for (const auto extra : made.sources())
+            if (extra.valid()) reads.push_back(extra);
         }
       }
     }
@@ -9179,6 +9201,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a dual rms norm concat/BF16 pair without its two nodes");
       if (!measuring) valid = CheckDualRmsNormConcatBf16(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kSsmOwnersConvScanName) {
+      if (step.nodes.size() != 2)
+        return Refused("an SSM owners conv/scan pair without its two nodes");
+      if (!measuring) valid = CheckSsmOwnersConvScan(step.nodes[0], step.nodes[1]);
     } else if (step.nodes.size() == 1) {
       const auto* node = step.nodes[0];
       if (!measuring && step.implementation == kGatedDeltaNetLanesName) {

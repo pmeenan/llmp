@@ -111,12 +111,14 @@ inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int6
   const std::int64_t ratio = q_heads / kv_heads;
   if (kd == 192 && vd == 128) return rows == 1 && ratio % 8 == 0 && ratio % 16 != 0;
   if (vd != kd) return false;
-  // Head size 256 at a multiple of 8 (Gemma 4 E2B's 8 over 1) keeps the
-  // group-one tile it ran before: not measured grouped (Q35-C5).
+  // Head size 256 at a multiple of 8 keeps its 1-row path (Gemma 4 E2B's 8 over
+  // 1 group-one tile; DeepSeek-V4 MQA 64 over 1 uses OwnerMqaSplitK at 1 row),
+  // while multi-row verify (rows = 2..8) uses Group = 8 to avoid 8x KV rereads.
   // Head size 512 at a multiple of 8 (Gemma 4 12B/26B-A4B/31B global layers)
   // and head size 256 at GQA 5..7 (Qwen3.8-27B) support 1..8 rows per owner.
   if (rows == 1 && ((kd == 128 && ratio % 8 == 0) || (kd == 64 && ratio > 4))) return true;
-  return (kd == 512 && ratio % 8 == 0) || (kd == 256 && ratio > 4 && ratio % 8 != 0);
+  return (kd == 512 && ratio % 8 == 0) ||
+         (kd == 256 && ratio > 4 && (ratio % 8 != 0 || rows >= 2));
 }
 // Whether the grouped tile's groups are whole (its sinks are read from each
 // group's first head, RE-030).

@@ -2766,7 +2766,7 @@ TEST_F(Dsv4FastTest, Q2KAndIq2XxsDotMultiAndRoutedP4BitExact) {
     // Routed P=4 (variant 8, warp r2 w4 p4) vs P=1 (variant 4, warp r2 w4 p1) with shared experts.
     const auto w_moe_bytes = Quantize(type, kK, kN * kExperts, 930);
     auto* w_moe = Place(ggml_new_tensor_3d(c(), type, kK, kN, kExperts), w_moe_bytes);
-    for (const int tokens : {2, 3, 4}) {
+    for (const int tokens : {2, 3, 4, 16}) {
       const auto x_vals = Normal(940U + static_cast<std::uint64_t>(tokens),
                                  static_cast<std::size_t>(kK * tokens), 0.5f);
       auto* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, tokens), x_vals);
@@ -2779,7 +2779,8 @@ TEST_F(Dsv4FastTest, Q2KAndIq2XxsDotMultiAndRoutedP4BitExact) {
         id_vals[static_cast<std::size_t>(t * kUsed) + 0] = 0;
         id_vals[static_cast<std::size_t>(t * kUsed) + 1] = (t < 3) ? 1 : 5;
         id_vals[static_cast<std::size_t>(t * kUsed) + 2] = (t < 2) ? 2 : 6;
-        id_vals[static_cast<std::size_t>(t * kUsed) + 3] = 7 + t;
+        id_vals[static_cast<std::size_t>(t * kUsed) + 3] =
+            static_cast<std::int32_t>((7 + t) % kExperts);
       }
       auto* ids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), id_vals);
 
