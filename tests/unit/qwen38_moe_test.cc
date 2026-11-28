@@ -887,6 +887,84 @@ TEST_F(Qwen38MoeTest, ExpertMajorProductsMatchTheirPerSlotProducts) {
   }
 }
 
+// Default policy (no override) at T = 1, 2, 4, 6 with explicit m_count = 1, 2,
+// and 3+ shared experts across tokens: every slot's SwiGLU and plain down
+// outputs are memcmp == 0 bit-exact against T = 1 per-slot Gemv.
+TEST_F(Qwen38MoeTest, SharedExpertCountsMatchSingleTokenBitExact) {
+  ToCutlass();
+  ggml_tensor* experts =
+      ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(stride_), kExperts);
+  TensorArena::Bind(experts, slab_);
+  const moe::ExpertLayout l{.ffn = kFfn, .width = kWidth};
+  std::vector<float> gs_h(kExperts);
+  std::vector<float> us_h(kExperts);
+  for (std::int64_t e = 0; e < kExperts; ++e) {
+    gs_h[static_cast<std::size_t>(e)] = 0.9f + (0.01f * static_cast<float>(e));
+    us_h[static_cast<std::size_t>(e)] = 1.1f - (0.01f * static_cast<float>(e));
+  }
+  ggml_tensor* gs = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), gs_h);
+  ggml_tensor* us = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), us_h);
+  for (const std::int64_t t : {1, 2, 4, 6}) {
+    const std::string what = "shared_counts t " + std::to_string(t);
+    const auto x_h = Normal(81 + t, static_cast<std::size_t>(kWidth * t), 1.0f);
+    const auto act_h = Normal(82 + t, static_cast<std::size_t>(kFfn * kUsed * t), 1.0f);
+    // Construct routes with unique (m_count=1), paired (m_count=2), and
+    // 3+-way shared experts across tokens (all valid, distinct per token).
+    std::vector<std::int32_t> routes(static_cast<std::size_t>(kUsed * t));
+    for (std::int64_t r = 0; r < t; ++r) {
+      for (std::int64_t j = 0; j < kUsed; ++j) {
+        std::int32_t e = static_cast<std::int32_t>((3 + (r * kUsed) + j) % kExperts);
+        if (j == 0) {
+          e = 0;  // shared by all t tokens (m_count == t: 1, 2, 4, 6)
+        } else if (j == 1 && r < 2) {
+          e = 1;  // shared by tokens 0 and 1 (m_count == min(t, 2))
+        } else if (j == 2 && r < 3) {
+          e = 2;  // shared by tokens 0, 1, 2 (m_count == min(t, 3))
+        } else if (e <= 2) {
+          e = static_cast<std::int32_t>(3 + j);
+        }
+        routes[static_cast<std::size_t>((r * kUsed) + j)] = e;
+      }
+    }
+    ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, t), x_h);
+    ggml_tensor* act = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kFfn, kUsed, t), act_h);
+    ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), routes);
+    std::vector<ggml_tensor*> outputs = {
+        kg::MoeGemvSwiglu(c(), experts, x, ids, kFfn, gs, us, moe::ExpertLayout::gate_up_codes(),
+                          l.gate_up_scales()),
+        kg::MoeGemv(c(), experts, act, ids, kWidth, 0, kWidth, l.down_codes(), l.down_scales())};
+    for (std::int64_t r = 0; r < t; ++r) {
+      const auto at = [&](const std::vector<float>& v, std::int64_t per) {
+        return std::vector<float>(v.begin() + (r * per), v.begin() + ((r + 1) * per));
+      };
+      ggml_tensor* x1 = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, 1), at(x_h, kWidth));
+      ggml_tensor* act1 =
+          Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kFfn, kUsed, 1), at(act_h, kFfn * kUsed));
+      const std::vector<std::int32_t> ids1_h(routes.begin() + (r * kUsed),
+                                             routes.begin() + ((r + 1) * kUsed));
+      ggml_tensor* ids1 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), ids1_h);
+      outputs.push_back(kg::MoeGemvSwiglu(c(), experts, x1, ids1, kFfn, gs, us,
+                                          moe::ExpertLayout::gate_up_codes(), l.gate_up_scales()));
+      outputs.push_back(kg::MoeGemv(c(), experts, act1, ids1, kWidth, 0, kWidth, l.down_codes(),
+                                    l.down_scales()));
+    }
+    Run(outputs);
+    const auto whole_glu = Download(outputs[0]);
+    const auto whole_down = Download(outputs[1]);
+    for (std::int64_t r = 0; r < t; ++r) {
+      const auto glu = Download(outputs[static_cast<std::size_t>(2 + (2 * r))]);
+      const auto down = Download(outputs[static_cast<std::size_t>(3 + (2 * r))]);
+      const auto glu_at = static_cast<std::size_t>(r * kUsed * kFfn);
+      const auto down_at = static_cast<std::size_t>(r * kUsed * kWidth);
+      ASSERT_EQ(std::memcmp(whole_glu.data() + glu_at, glu.data(), glu.size() * sizeof(float)), 0)
+          << what << ", glu token " << r;
+      ASSERT_EQ(std::memcmp(whole_down.data() + down_at, down.data(), down.size() * sizeof(float)),
+                0)
+          << what << ", down token " << r;
+    }
+  }
+}
+
 // Input-scaled routing (components/moe.cc EmitExperts' scale_expert_input:
 // each slot's input times its weight, the slots summed unweighted) with an
 // ungated shared expert (its product added as it is), the form
