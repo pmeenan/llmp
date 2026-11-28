@@ -262,32 +262,6 @@ __device__ __forceinline__ void CpAsync16(void* to, const void* from) {
   CpAsync16(to, from);
 #endif
 }
-[[maybe_unused]] __device__ __forceinline__ std::uint32_t LoadGlobalEvictFirstU32(
-    const void* ptr, std::uint64_t l2_policy) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  std::uint32_t v = 0U;
-  asm volatile("ld.global.cs.L2::cache_hint.b32 %0, [%1], %2;\n"
-               : "=r"(v)
-               : "l"(ptr), "l"(l2_policy));
-  return v;
-#else
-  (void)l2_policy;
-  return __ldg(reinterpret_cast<const std::uint32_t*>(ptr));
-#endif
-}
-[[maybe_unused]] __device__ __forceinline__ std::uint32_t LoadGlobalEvictFirstU16(
-    const void* ptr, std::uint64_t l2_policy) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  std::uint16_t v = 0U;
-  asm volatile("ld.global.cs.L2::cache_hint.u16 %0, [%1], %2;\n"
-               : "=h"(v)
-               : "l"(ptr), "l"(l2_policy));
-  return static_cast<std::uint32_t>(v);
-#else
-  (void)l2_policy;
-  return __ldg(reinterpret_cast<const unsigned short*>(ptr));
-#endif
-}
 [[maybe_unused]] __device__ __forceinline__ uint4 LoadGlobalEvictFirstU4(const void* ptr,
                                                                          std::uint64_t l2_policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -300,19 +274,6 @@ __device__ __forceinline__ void CpAsync16(void* to, const void* from) {
   (void)l2_policy;
   return __ldg(reinterpret_cast<const uint4*>(ptr));
 #endif
-}
-[[maybe_unused]] __device__ __forceinline__ std::uint32_t AffineScalarBitsStream(
-    const std::uint8_t* at, std::uint8_t elem, bool stream_weights, std::uint64_t l2_policy) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  if (stream_weights) {
-    if (elem == 3U) return LoadGlobalEvictFirstU32(at, l2_policy);
-    return LoadGlobalEvictFirstU16(at, l2_policy);
-  }
-#else
-  (void)stream_weights;
-  (void)l2_policy;
-#endif
-  return AffineScalarBits(at, elem);
 }
 __device__ __forceinline__ void CpAsync16Ca(void* to, const void* from) {
   const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
@@ -914,32 +875,15 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
     const std::uint32_t out = min(n0 + lr, a.outputs - 1U);
     copy_src[i] = p.data + ((first + out) * static_cast<std::uint64_t>(p.row_bytes)) + copy_byte;
   }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const bool stream_weights =
-      (static_cast<std::uint64_t>(a.outputs) * p.row_bytes) > kAffineStreamWeightsBytes;
-  const std::uint64_t l2_evict_policy = stream_weights ? MakeL2EvictFirstPolicy() : 0ULL;
-#else
-  constexpr bool stream_weights = false;
-  constexpr std::uint64_t l2_evict_policy = 0ULL;
-#endif
   const auto issue_codes = [&](std::uint32_t st) {
     const std::uint32_t c0 = c + (st * kStageChunks);
     if (st < stages && c0 + (copy_byte / kAffineChunkBytes) < c_end) {
       std::uint8_t* to = staged + ((st % kStages) * kStageBytes);
       const std::uint64_t k_off = static_cast<std::uint64_t>(c0) * kAffineChunkBytes;
-      if (stream_weights) {
 #pragma unroll
-        for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
-          const std::uint32_t lr = (kCopyRowsPerIter * i) + copy_row;
-          CpAsync16EvictFirst(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)),
-                              copy_src[i] + k_off, l2_evict_policy);
-        }
-      } else {
-#pragma unroll
-        for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
-          const std::uint32_t lr = (kCopyRowsPerIter * i) + copy_row;
-          CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)), copy_src[i] + k_off);
-        }
+      for (std::uint32_t i = 0; i < kTileRows / kCopyRowsPerIter; ++i) {
+        const std::uint32_t lr = (kCopyRowsPerIter * i) + copy_row;
+        CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)), copy_src[i] + k_off);
       }
 #if __CUDA_ARCH__ >= 900
       if ((copy_byte & 127U) == 0U && st + 1U < stages) {
@@ -1051,15 +995,12 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
 #pragma unroll
           for (int s = 0; s < kP; s += 2) {
             const std::uint32_t sp =
-                stream_weights ? LoadGlobalEvictFirstU32(sp_base + (s * 2U), l2_evict_policy)
-                               : __ldg(reinterpret_cast<const std::uint32_t*>(sp_base + (s * 2U)));
+                __ldg(reinterpret_cast<const std::uint32_t*>(sp_base + (s * 2U)));
             gb[r][s].scale = sp & 0xFFFFU;
             gb[r][s + 1].scale = sp >> 16U;
             if (bp_base != nullptr) {
               const std::uint32_t bp =
-                  stream_weights
-                      ? LoadGlobalEvictFirstU32(bp_base + (s * 2U), l2_evict_policy)
-                      : __ldg(reinterpret_cast<const std::uint32_t*>(bp_base + (s * 2U)));
+                  __ldg(reinterpret_cast<const std::uint32_t*>(bp_base + (s * 2U)));
               gb[r][s].extra = bp & 0xFFFFU;
               gb[r][s + 1].extra = bp >> 16U;
             } else {
@@ -4472,18 +4413,17 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
   constexpr std::uint32_t kSumSlots = 16U;
   extern __shared__ __align__(16) std::uint8_t affine_shared[];
 
-  std::uint32_t tile_off[kMaxMultiProjs + 1];
-  tile_off[0] = 0U;
-#pragma unroll
-  for (std::uint32_t i = 0; i < kMaxMultiProjs; ++i) {
-    tile_off[i + 1] =
-        tile_off[i] + (i < a.num_projs ? ((a.outputs[i] + kTileOut - 1U) / kTileOut) : 0U);
-  }
   const std::uint32_t bx = blockIdx.x;
   std::uint32_t proj = 0U;
+  std::uint32_t proj_tile_off = 0U;
+  std::uint32_t acc_tiles = 0U;
 #pragma unroll
-  for (std::uint32_t i = 1U; i < kMaxMultiProjs; ++i) {
-    if (i < a.num_projs && bx >= tile_off[i]) proj = i;
+  for (std::uint32_t i = 0; i < kMaxMultiProjs; ++i) {
+    if (i < a.num_projs && bx >= acc_tiles) {
+      proj = i;
+      proj_tile_off = acc_tiles;
+    }
+    acc_tiles += (i < a.num_projs ? ((a.outputs[i] + kTileOut - 1U) / kTileOut) : 0U);
   }
   const Operand p = a.w[proj];
   const std::uint32_t first = a.first[proj];
@@ -4495,7 +4435,7 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
   const std::uint32_t warp = threadIdx.x >> 5U;
   const std::uint32_t g = lane >> 2U;
   const std::uint32_t q = lane & 3U;
-  const std::uint32_t n0 = ((bx - tile_off[proj]) * kTileOut) + (warp * kTileRows);
+  const std::uint32_t n0 = ((bx - proj_tile_off) * kTileOut) + (warp * kTileRows);
   const std::uint32_t chunks = p.k / kAffineChunk;
   const std::uint32_t pairs = (chunks + 1U) / 2U;
   const auto part_begin = [&](std::uint32_t s) {
@@ -4539,15 +4479,6 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
     copy_src[i] = p.data + ((first + out) * static_cast<std::uint64_t>(p.row_bytes)) + copy_byte;
   }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const bool stream_weights =
-      (static_cast<std::uint64_t>(outputs) * p.row_bytes) > kAffineStreamWeightsBytes;
-  const std::uint64_t l2_evict_policy = stream_weights ? MakeL2EvictFirstPolicy() : 0ULL;
-#else
-  constexpr bool stream_weights = false;
-  constexpr std::uint64_t l2_evict_policy = 0ULL;
-#endif
-
   const std::uint8_t scale_elem = p.scale_type & kAffineScaleElement;
   const bool p_has_zp = (p.scale_type & kAffineZeroPoint) != 0U;
   const bool p_has_zp_buf = p_has_zp && p.biases != nullptr;
@@ -4584,19 +4515,10 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
     if (st < stages && c0 + (copy_byte / kAffineChunkBytes) < c_end) {
       std::uint8_t* const to = staged + ((st % kStages) * kStageBytes);
       const std::uint64_t k_off = static_cast<std::uint64_t>(c0) * kAffineChunkBytes;
-      if (stream_weights) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const std::uint32_t lr = (2U * static_cast<std::uint32_t>(i)) + copy_row;
-          CpAsync16EvictFirst(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)),
-                              copy_src[i] + k_off, l2_evict_policy);
-        }
-      } else {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const std::uint32_t lr = (2U * static_cast<std::uint32_t>(i)) + copy_row;
-          CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)), copy_src[i] + k_off);
-        }
+      for (int i = 0; i < 8; ++i) {
+        const std::uint32_t lr = (2U * static_cast<std::uint32_t>(i)) + copy_row;
+        CpAsync16(to + (lr * kPitch) + (copy_byte ^ AffineSwizzle<kP>(lr)), copy_src[i] + k_off);
       }
       if ((copy_byte & 127U) == 0U && st + 1U < stages) {
         const std::uint32_t c_next = c0 + kStageChunks;
@@ -4652,13 +4574,11 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
         const std::uint64_t z_off = static_cast<std::uint64_t>(gg >> 1U);
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-          gb[r][0].scale = AffineScalarBitsStream(scale_row_ptr[r] + s_off, scale_elem,
-                                                  stream_weights, l2_evict_policy);
+          gb[r][0].scale = AffineScalarBits(scale_row_ptr[r] + s_off, scale_elem);
           if (p_has_zp_buf) {
             gb[r][0].extra = __ldg(bias_row_ptr[r] + z_off);
           } else if (!p_has_zp && bias_row_ptr[r] != nullptr) {
-            gb[r][0].extra = AffineScalarBitsStream(bias_row_ptr[r] + s_off, scale_elem,
-                                                    stream_weights, l2_evict_policy);
+            gb[r][0].extra = AffineScalarBits(bias_row_ptr[r] + s_off, scale_elem);
           } else {
             gb[r][0].extra = 0U;
           }
@@ -4670,15 +4590,11 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
           const std::uint8_t* const sp_base = scale_row_ptr[r] + g_off;
           const std::uint8_t* const bp_base =
               bias_row_ptr[r] != nullptr ? (bias_row_ptr[r] + g_off) : nullptr;
-          const std::uint32_t sp =
-              stream_weights ? LoadGlobalEvictFirstU32(sp_base, l2_evict_policy)
-                             : __ldg(reinterpret_cast<const std::uint32_t*>(sp_base));
+          const std::uint32_t sp = __ldg(reinterpret_cast<const std::uint32_t*>(sp_base));
           gb[r][0].scale = sp & 0xFFFFU;
           gb[r][1].scale = sp >> 16U;
           if (bp_base != nullptr) {
-            const std::uint32_t bp =
-                stream_weights ? LoadGlobalEvictFirstU32(bp_base, l2_evict_policy)
-                               : __ldg(reinterpret_cast<const std::uint32_t*>(bp_base));
+            const std::uint32_t bp = __ldg(reinterpret_cast<const std::uint32_t*>(bp_base));
             gb[r][0].extra = bp & 0xFFFFU;
             gb[r][1].extra = bp >> 16U;
           } else {
