@@ -527,11 +527,13 @@ std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
     if (i > 0 && dec != DecoderOf(g.weights[0].format))
       return Reject("selected vector_multi weights must share affine layout");
     const auto& wp = g.weights[i].format.params;
-    const bool ok_group = wp.group == 64 || (wp.group >= 128 && (wp.group % 128) == 0);
+    const bool ok_group =
+        wp.group == 32 || wp.group == 64 || (wp.group >= 128 && (wp.group % 128) == 0);
     if (wp.bits != 4 || !ok_group)
-      return Reject("selected vector_multi requires 4-bit affine weights with group 64 or >= 128");
-    if (wp.group == 64 && (!g.bf16_input_truncation || wp.f16_activations || wp.zero_point))
-      return Reject("selected vector_multi group=64 requires BF16 bias-mode kBf16F32");
+      return Reject("selected vector_multi requires 4-bit affine weights with group 32, 64 or >= 128");
+    if ((wp.group == 32 || wp.group == 64) &&
+        (!g.bf16_input_truncation || wp.f16_activations || wp.zero_point))
+      return Reject("selected vector_multi group=32/64 requires BF16 bias-mode kBf16F32");
     if (g.weights[i].format.shape.ne[2] != 1 || g.weights[i].format.shape.ne[3] != 1)
       return Reject("selected vector_multi requires 2D weights");
     g.proj_outputs[i] = g.weights[i].format.shape.ne[1];
