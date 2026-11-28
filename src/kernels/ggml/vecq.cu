@@ -834,7 +834,32 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
     // up to 128; one thread's serial scan of them cost more than the
     // short rows' products), keeping them in pair order.
     const int s = static_cast<int>(blockIdx.y);
-    expert = a.ids[((s / a.used) * a.ids_stride) + (s % a.used)];
+    expert = __ldg(&a.ids[((s / a.used) * a.ids_stride) + (s % a.used)]);
+    // Overlap the cold routed expert weight fetch into L2 with warp 0's slot
+    // scan instead of leaving warps 1..W-1 idle until __syncthreads.
+    if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
+      const int kbx0 = stride_id / (qi / vdr);
+      if (expert >= 0 && (!kWarpRows || row0 < nrows) && kbx0 < a.ncols_x / qk) {
+        const int kqs0 = vdr * (stride_id % (qi / vdr));
+        const std::size_t lane_off =
+            (kWarpRows && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS))
+                ? static_cast<std::size_t>(kqs0) * 4U
+                : 0U;
+        const int base = (expert * a.stride_expert) + (row0 * a.stride_row);
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+          if (row0 + i < nrows) {
+            const std::size_t at = (static_cast<std::size_t>(base + (i * a.stride_row) + kbx0) *
+                                    ggml_cuda_type_traits<type>::bs) +
+                                   lane_off;
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+            if constexpr (kGlu) {
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+            }
+          }
+        }
+      }
+    }
     if (threadIdx.y == 0) {
       const int lane = static_cast<int>(threadIdx.x);
       const int total = a.tokens * a.used;
@@ -873,6 +898,82 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   const int blocks_per_row = a.ncols_x / qk;
   const int kbx_offset = (expert * a.stride_expert) + (row0 * a.stride_row);
   const std::uint64_t l2_policy = kColdWeights ? MakeL2EvictFirstPolicy() : 0ULL;
+
+  if constexpr (P > 1 && kWarpRows) {
+    if (n == 1) {
+      // Single-pair routed fast path (88-93% of active experts at C4):
+      // specializes DotMulti<type, 1, R> with zero j < m predication and 1/4
+      // the accumulator / unpacked-grid register footprint, preserving the
+      // exact same dp4a + fmaf K-order (memcmp == 0 bit-identical).
+      const int pr0 = pairs[0];
+      const block_q8_1* y1[1] = {ybase + ((pr0 >> 8) * a.y_token) + ((pr0 & 0xff) * a.y_slot)};
+      float tmp1[1][R] = {};
+      float tmpg1[1][R] = {};
+      for (int kbx = stride_id / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (stride_id % (qi / vdr));
+        if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
+          constexpr int kAheadIters =
+              (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) ? 1 : 2;
+          const int ahead = kbx + (kAheadIters * blocks_per_iter);
+          if (ahead < blocks_per_row) {
+            const std::size_t lane_off =
+                (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)
+                    ? static_cast<std::size_t>(kqs) * 4U
+                    : 0U;
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+              const std::size_t at =
+                  (static_cast<std::size_t>(kbx_offset + (i * a.stride_row) + ahead) *
+                   ggml_cuda_type_traits<type>::bs) +
+                  lane_off;
+              asm volatile("prefetch.global.L2 [%0];" ::"l"(wbase + at));
+              if constexpr (kGlu) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(gbase + at));
+              }
+            }
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+          DotMulti<type, 1, R, kColdWeights>(wbase, y1, kby, kbx_offset + (i * a.stride_row) + kbx,
+                                             kqs, 1, tmp1, i, l2_policy);
+          if constexpr (kGlu) {
+            DotMulti<type, 1, R, kColdWeights>(
+                gbase, y1, kby, kbx_offset + (i * a.stride_row) + kbx, kqs, 1, tmpg1, i, l2_policy);
+          }
+        }
+      }
+      ggml_cuda_pdl_lc();
+      float* dst = dst_base + ((pr0 >> 8) * dst_token) + ((pr0 & 0xff) * a.dst_slot) + row0;
+#pragma unroll
+      for (int i = 0; i < R; ++i) {
+        float up = warp_reduce_sum<32>(tmp1[0][i]);
+        float gate = 0.0f;
+        if constexpr (kGlu) {
+          gate = warp_reduce_sum<32>(tmpg1[0][i]);
+        }
+        if (static_cast<int>(threadIdx.x) == i && row0 + i < nrows) {
+          if constexpr (kBias) {
+            if (a.w_bias != nullptr) {
+              up += a.w_bias[(shared_expert * a.bias_expert) + row0 + i];
+            }
+          }
+          float value = up;
+          if constexpr (kGlu) {
+            if constexpr (kBias) {
+              if (a.g_bias != nullptr) {
+                gate += a.g_bias[(shared_expert * a.bias_expert) + row0 + i];
+              }
+            }
+            value = Glu(a.glu, gate, up, a.limit);
+          }
+          dst[i] = value;
+        }
+      }
+      return;
+    }
+  }
 
   for (int p = 0; p < n; p += P) {
     const int m = min(P, n - p);
@@ -2104,6 +2205,11 @@ constexpr Schedule kSchedules[] = {
     //   On GB10 this beats P=1 by 5-17% across MXFP4, Q4_K and Q8_0 MoEs.
     // - One-token routed products: K-quant GLU and MXFP4 use warp r2 w4 p1 (v4);
     //   other one-token routed products keep block r2 w4 p1 (v2).
+    {.form = SchedForm::kRouted,
+     .tokens_min = 2,
+     .types = Types({GGML_TYPE_IQ2_XXS}),
+     .rows_multiple = 2,
+     .variant = 8},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
      .types = Types({GGML_TYPE_IQ2_XXS}),

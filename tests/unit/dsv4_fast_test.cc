@@ -3283,4 +3283,110 @@ TEST_F(Dsv4FastTest, LargeVocabQ8AndQ6KR4ColdWeightsBitExact) {
   }
 }
 
+TEST_F(Dsv4FastTest, RoutedIq2XxsVariant8AndSinglePairBitExact) {
+  // Verify routed IQ2_XXS tokens=4 (variant 8: warp r2 w4 p4 with n==1 fast
+  // path and multi-pair path) is memcmp==0 bit-exact against tokens=1
+  // (variant 3: warp r1 w4 p1) for both DSV4-Flash (E=256, U=8) and Bolt-74B
+  // (E=240, U=9) routing geometries, both unfused and fused SwiGLU.
+  struct RoutedCase {
+    std::int64_t experts;
+    std::int64_t used;
+    std::int64_t k;
+    std::int64_t n;
+  };
+  constexpr std::array<RoutedCase, 2> cases = {{
+      {256, 8, 1024, 256},  // DSV4-Flash E=256, U=8 (full 8-row CTAs)
+      {240, 9, 1024, 258},  // Bolt-74B E=240, U=9 (even N, partial 8-row CTA tail)
+  }};
+  constexpr std::int64_t kTokens = 4;
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(std::format("IQ2_XXS E={} U={} K={} N={}", tc.experts, tc.used, tc.k, tc.n));
+    const std::size_t expert_bytes =
+        ggml_row_size(GGML_TYPE_IQ2_XXS, tc.k) * static_cast<std::size_t>(tc.n);
+    std::vector<std::uint8_t> up_all(expert_bytes * static_cast<std::size_t>(tc.experts));
+    std::vector<std::uint8_t> gate_all(expert_bytes * static_cast<std::size_t>(tc.experts));
+    // Populate distinct quantized weights for every active expert we will route.
+    // Construct routes with both n == 1 (unique experts) and n >= 2 (shared
+    // across 2, 3, and 4 tokens) so both VecQKernel paths execute in variant 8.
+    std::vector<std::int32_t> routes(static_cast<std::size_t>(tc.used * kTokens));
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      routes[static_cast<std::size_t>(t * tc.used + 0)] = 7;  // shared by all 4 tokens (n == 4)
+      routes[static_cast<std::size_t>(t * tc.used + 1)] =
+          (t < 3) ? 19 : static_cast<std::int32_t>(100 + t);  // n == 3 and n == 1
+      routes[static_cast<std::size_t>(t * tc.used + 2)] =
+          (t % 2 == 0) ? 42 : 43;  // two experts with n == 2
+      for (std::int64_t u = 3; u < tc.used; ++u) {
+        routes[static_cast<std::size_t>(t * tc.used + u)] =
+            static_cast<std::int32_t>((t * tc.used + u) % (tc.experts - 60) + 55);  // unique n == 1
+      }
+    }
+    std::vector<std::int32_t> unique_experts = routes;
+    std::sort(unique_experts.begin(), unique_experts.end());
+    unique_experts.erase(std::unique(unique_experts.begin(), unique_experts.end()),
+                         unique_experts.end());
+    for (const std::int32_t e : unique_experts) {
+      const auto up_e =
+          Quantize(GGML_TYPE_IQ2_XXS, tc.k, tc.n, 9200U + static_cast<std::uint64_t>(e) * 2U);
+      const auto gate_e =
+          Quantize(GGML_TYPE_IQ2_XXS, tc.k, tc.n, 9201U + static_cast<std::uint64_t>(e) * 2U);
+      std::memcpy(up_all.data() + static_cast<std::size_t>(e) * expert_bytes, up_e.data(),
+                  expert_bytes);
+      std::memcpy(gate_all.data() + static_cast<std::size_t>(e) * expert_bytes, gate_e.data(),
+                  expert_bytes);
+    }
+
+    auto* up_w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_IQ2_XXS, tc.k, tc.n, tc.experts), up_all);
+    auto* gate_w =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_IQ2_XXS, tc.k, tc.n, tc.experts), gate_all);
+    const auto x4 = Normal(9300U + static_cast<std::uint64_t>(tc.experts),
+                           static_cast<std::size_t>(tc.k * kTokens), 0.5f);
+    auto* input4 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.k, 1, kTokens), x4);
+    auto* q8_4 = Place(kg::QuantizeQ8(c(), input4));
+    auto* ids4 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, tc.used, kTokens), routes);
+
+    auto* out4_unfused = Place(kg::VecQ(c(), up_w, q8_4, ids4, kTokens, false));
+    auto* out4_glu = Place(
+        kg::VecQ(c(), up_w, q8_4, ids4, kTokens, false, gate_w, kg::VecQGlu::kSwigluClamp, 7.0f));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    Launched(kg::RunQuantizeQ8(launch(), q8_4), "q8 tokens=4");
+    Launched(kg::RunVecQ(launch(), out4_unfused), "iq2_xxs routed unfused tokens=4");
+    Launched(kg::RunVecQ(launch(), out4_glu), "iq2_xxs routed glu tokens=4");
+    const auto got4_unfused = Download(out4_unfused);
+    const auto got4_glu = Download(out4_glu);
+
+    const std::size_t token_elems = static_cast<std::size_t>(tc.n * tc.used);
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      const std::vector<float> xt(x4.begin() + static_cast<std::ptrdiff_t>(t * tc.k),
+                                  x4.begin() + static_cast<std::ptrdiff_t>((t + 1) * tc.k));
+      const std::vector<std::int32_t> rt(
+          routes.begin() + static_cast<std::ptrdiff_t>(t * tc.used),
+          routes.begin() + static_cast<std::ptrdiff_t>((t + 1) * tc.used));
+      auto* input1 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.k, 1, 1), xt);
+      auto* q8_1 = Place(kg::QuantizeQ8(c(), input1));
+      auto* ids1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, tc.used, 1), rt);
+      auto* out1_unfused = Place(kg::VecQ(c(), up_w, q8_1, ids1, 1, false));
+      auto* out1_glu = Place(
+          kg::VecQ(c(), up_w, q8_1, ids1, 1, false, gate_w, kg::VecQGlu::kSwigluClamp, 7.0f));
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      Launched(kg::RunQuantizeQ8(launch(), q8_1), "q8 tokens=1");
+      Launched(kg::RunVecQ(launch(), out1_unfused), "iq2_xxs routed unfused tokens=1");
+      Launched(kg::RunVecQ(launch(), out1_glu), "iq2_xxs routed glu tokens=1");
+      const auto got1_unfused = Download(out1_unfused);
+      const auto got1_glu = Download(out1_glu);
+      ASSERT_EQ(got1_unfused.size(), token_elems);
+      ASSERT_EQ(got1_glu.size(), token_elems);
+      EXPECT_EQ(std::memcmp(got1_unfused.data(),
+                            got4_unfused.data() + static_cast<std::size_t>(t) * token_elems,
+                            token_elems * sizeof(float)),
+                0)
+          << "unfused memcmp mismatch at token " << t;
+      EXPECT_EQ(std::memcmp(got1_glu.data(),
+                            got4_glu.data() + static_cast<std::size_t>(t) * token_elems,
+                            token_elems * sizeof(float)),
+                0)
+          << "glu memcmp mismatch at token " << t;
+    }
+  }
+}
+
 }  // namespace
