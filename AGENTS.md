@@ -324,8 +324,11 @@ review → commit loop, the heavy path, the ground rules in brief.
       is a failed gate. Bound a fast path or fusion only by real architectural
       or measured crossover limits (tile/warp width, SMEM/register/L2 capacity,
       or a measured point where another kernel wins) — never artificially cap it
-      at the highest concurrency or size that happened to be tested (owner,
-      2026-11-28). Paper cuts count (owner, 2026-11-16): by judgement, a
+      at the highest concurrency, size, or subset of shapes/models that happened
+      to be tested. A general improvement should default to enabled across its
+      valid architectural domain; if an untested shape or model regresses,
+      investigate and fix the root cause (or bound by the real crossover) rather
+      than allowlisting only tested cases (owner, 2026-11-28). Paper cuts count (owner, 2026-11-16): by judgement, a
       change whose own part (operator, stage) measures at least 1.05x faster
       may land with a smaller end-to-end gain if no end-to-end cell regresses;
       record both. The policy is generic and driven by measured costs first:
