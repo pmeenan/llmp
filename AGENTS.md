@@ -321,7 +321,11 @@ review → commit loop, the heavy path, the ground rules in brief.
       fusion) runs only where it is at least 1.05x the better baseline (or a
       smaller gain shown by at least 3 runs per arm with non-overlapping
       ranges); elsewhere its policy picks the baseline; running anywhere slower
-      is a failed gate. Paper cuts count (owner, 2026-11-16): by judgement, a
+      is a failed gate. Bound a fast path or fusion only by real architectural
+      or measured crossover limits (tile/warp width, SMEM/register/L2 capacity,
+      or a measured point where another kernel wins) — never artificially cap it
+      at the highest concurrency or size that happened to be tested (owner,
+      2026-11-28). Paper cuts count (owner, 2026-11-16): by judgement, a
       change whose own part (operator, stage) measures at least 1.05x faster
       may land with a smaller end-to-end gain if no end-to-end cell regresses;
       record both. The policy is generic and driven by measured costs first:
