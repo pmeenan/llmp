@@ -219,10 +219,6 @@ Status RunMatrix(const Product& product, MatrixPath path, Stream stream);
 // step program's cuBLAS handle (kernels/ggml/cublas.h), bound to `stream`.
 // Other weights are refused, with nothing queued, as RunMatrix refuses.
 inline constexpr std::uint64_t kDequantSliceBytes = std::uint64_t{64} << 20U;
-// On GB10 (sm_121, 24 MiB L2), keep each dequantized weight slice within half
-// of L2 (12 MiB) so cublasLtMatmul reads the freshly dequantized slice from L2
-// instead of spilling dirty lines to LPDDR5X and re-reading them.
-inline constexpr std::uint64_t kDequantSliceBytesSm121 = std::uint64_t{12} << 20U;
 // The rows from which the planner prefers it to the tile template
 // (implementations.cc), measured on the GB10 (docs/experiments/m35-f11-2a): the
 // smallest measured count (32 to 4096, doubling) from which it is faster in every

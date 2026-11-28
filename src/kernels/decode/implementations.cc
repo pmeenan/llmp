@@ -1148,11 +1148,11 @@ std::string TemplateText(Template t, std::string_view mma) {
     case Template::kDequantGemm:
       return std::format(
           "ConvertInputKernel (the input rounded to {0}, gathered by the input order for "
-          "act-order weights) into the call's scratch, then per slice of at most {1} MiB "
-          "({2} MiB on sm_121) of {0} weight rows DequantRowsKernel (the decoder's F32 values "
-          "rounded once) and one cublasGemmEx (CUBLAS_COMPUTE_32F, F32 output, the step "
-          "program's cuBLAS handle, default math) into the output",
-          mma, kDequantSliceBytes >> 20U, kDequantSliceBytesSm121 >> 20U);
+          "act-order weights) into the call's scratch, then per slice of at most {1} MiB of "
+          "{0} weight rows DequantRowsKernel (the decoder's F32 values rounded once) and one "
+          "cublasGemmEx (CUBLAS_COMPUTE_32F, F32 output, the step program's cuBLAS handle, "
+          "default math) into the output",
+          mma, kDequantSliceBytes >> 20U);
     case Template::kDequantGemmGlu:
       return "AffineDensePipeKernel<kGlu=true>: 256x128x64 fused gate+up+SwiGLU dense MMA pipe "
              "(BF16 or F32 input and output, F32 accumulation, GgmlFastSwiGlu epilogue)";

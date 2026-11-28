@@ -251,8 +251,8 @@ constexpr std::array kDialects{
 // EOS-miss loops (docs/experiments/m35-perf-audit/track2-kokoro-breeze.md).
 constexpr PolicyRule kServingRule{
     .text = "max_decode_rows 16\n"
-            "enable owner_solo_prompts\n"
-            "enable owner_row_invariant\n",
+            "enable owner_row_invariant\n"
+            "enable owner_solo_prompts\n",
     .prompts_alone = true,
 };
 constexpr ServingRecipe kServing{

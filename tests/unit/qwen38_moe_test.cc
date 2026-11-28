@@ -1141,17 +1141,12 @@ TEST_F(Qwen38MoeTest, TheChecksRefuseWhatTheKernelsCannotRun) {
                                          kFfn, 0, (2 * kFfn) - 64,
                                          moe::ExpertLayout::gate_up_codes(), l.gate_up_scales())))
           .has_value());
-  // And the one that fits (plus PlanMoeGemv scratch accounting).
-  ggml_tensor* ok_gemv =
-      place(kg::MoeGemv(c(), bytes(static_cast<std::int64_t>(stride_)), x1, ids1, kFfn, 0,
-                        2 * kFfn, moe::ExpertLayout::gate_up_codes(), l.gate_up_scales()));
-  EXPECT_TRUE(kg::CheckMoeGemv(ok_gemv).has_value());
-  const auto planned_gemv = kg::PlanMoeGemv(launch(), ok_gemv);
-  ASSERT_TRUE(planned_gemv.has_value());
-  const std::uint64_t blocks = static_cast<std::uint64_t>(kWidth / 16);
-  const std::uint64_t want_q8 =
-      (((blocks * 16ULL) + 255ULL) & ~255ULL) + (((blocks * 4ULL) + 255ULL) & ~255ULL);
-  EXPECT_EQ(*planned_gemv, want_q8);
+  // And the one that fits.
+  EXPECT_TRUE(
+      kg::CheckMoeGemv(
+          place(kg::MoeGemv(c(), bytes(static_cast<std::int64_t>(stride_)), x1, ids1, kFfn, 0,
+                            2 * kFfn, moe::ExpertLayout::gate_up_codes(), l.gate_up_scales())))
+          .has_value());
   // The SwiGLU form: scales for every expert, and not for fewer.
   ggml_tensor* scales = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts),
                              std::vector<float>(static_cast<std::size_t>(kExperts), 1.0f));
