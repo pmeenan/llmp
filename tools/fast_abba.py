@@ -1815,6 +1815,8 @@ class DockerVllmServer:
             "-v",
             f"{self.checkpoint_dir}:/ckpt:ro",
             *docker_mounts,
+            "--entrypoint",
+            "",
             self.image,
             "vllm",
             "serve",
