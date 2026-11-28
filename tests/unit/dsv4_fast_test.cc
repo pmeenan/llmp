@@ -1313,7 +1313,8 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
        {GGML_TYPE_IQ3_S, 1024},   {GGML_TYPE_IQ4_XS, 1024}}};
   constexpr float kLimit = 7.0f;
   // Each configuration's rows a block reads together (vecq.cu kVariants).
-  constexpr std::array<std::int64_t, 16> kRows = {1, 1, 2, 1, 2, 4, 1, 2, 2, 1, 4, 1, 4, 4, 2, 1};
+  constexpr std::array<std::int64_t, 18> kRows = {
+      1, 1, 2, 1, 2, 4, 1, 2, 2, 1, 4, 1, 4, 4, 2, 1, 16, 1};
   ASSERT_EQ(kg::VecQVariants(), static_cast<int>(kRows.size()));
   for (const Case& test : cases) {
     for (const std::int64_t nrows : {130, 129}) {
@@ -1425,7 +1426,20 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
             ASSERT_TRUE(Finish());
             // NaN everywhere: an output a configuration does not write shows.
             ASSERT_EQ(cudaMemset(out->data, 0xFF, ggml_nbytes(out)), cudaSuccess);
-            const bool takes = nrows % kRows[static_cast<std::size_t>(v)] == 0;
+            bool takes = nrows % kRows[static_cast<std::size_t>(v)] == 0;
+            if (v == 16) {
+              const bool mma_type = test.type == GGML_TYPE_Q4_K || test.type == GGML_TYPE_Q5_K ||
+                                    test.type == GGML_TYPE_Q6_K;
+              const bool aligned =
+                  test.type == GGML_TYPE_Q6_K
+                      ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0)
+                      : ((reinterpret_cast<std::uintptr_t>(d.w) & 15U) == 0);
+              takes = takes && mma_type && aligned;
+            } else if (v == 17) {
+              const bool p16_type = test.type == GGML_TYPE_Q4_K || test.type == GGML_TYPE_Q5_K ||
+                                    test.type == GGML_TYPE_Q6_K || test.type == GGML_TYPE_Q8_0;
+              takes = takes && p16_type;
+            }
             ASSERT_EQ(kg::LaunchVecQ(test.type, d, v, nullptr), takes) << name;
             if (!takes) {
               continue;
@@ -1558,6 +1572,11 @@ TEST_F(Dsv4FastTest, RoutedExpertsReadOnceMatchPerTokenProducts) {
         d.limit = 7.0f;
         ASSERT_TRUE(Finish());
         ASSERT_EQ(cudaMemset(node->data, 0, ggml_nbytes(node)), cudaSuccess);
+        if (v == 16 || v == 17) {
+          ASSERT_FALSE(kg::LaunchVecQ(test.type, d, v, nullptr))
+              << what << " " << kg::VecQVariantName(v);
+          continue;
+        }
         ASSERT_TRUE(kg::LaunchVecQ(test.type, d, v, nullptr))
             << what << " " << kg::VecQVariantName(v);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -1565,6 +1584,117 @@ TEST_F(Dsv4FastTest, RoutedExpertsReadOnceMatchPerTokenProducts) {
         ASSERT_EQ(cudaMemcpy(variant.data(), node->data, ggml_nbytes(node), cudaMemcpyDeviceToHost),
                   cudaSuccess);
         ExpectNear(variant, want, 1e-9, what + " " + kg::VecQVariantName(v));
+      }
+    }
+  }
+}
+
+// Track 2AM: verify 100% bit-exact row invariance across 1..16 tokens for
+// single-pass 16-row VecQMmaKernel / VecQMmaQ6KKernel (variant 16) and
+// block r1 w4 p16 (variant 17) against 1/4/8-token launches on Q4_K, Q5_K,
+// Q6_K, and Q8_0 (unfused and fused GLU).
+TEST_F(Dsv4FastTest, SinglePass16RowBitExactInvariance) {
+  constexpr std::int64_t kK = 1024;
+  constexpr std::int64_t kN = 128;
+  constexpr std::int64_t kMaxTokens = 16;
+  const std::vector<float> x_all = Normal(777, static_cast<std::size_t>(kK * kMaxTokens));
+  ggml_tensor* x_full = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kMaxTokens), x_all);
+  ggml_tensor* q8_full = Place(kg::QuantizeQ8(c(), x_full));
+  Launched(kg::RunQuantizeQ8(launch(), q8_full), "quantize 16 rows");
+  const int y_row = static_cast<int>((kK + 511) / 512 * 512 / 32);
+
+  for (const ggml_type type :
+       {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+    const std::vector<std::uint8_t> w_bytes = Quantize(type, kK, kN, 801);
+    const std::vector<std::uint8_t> g_bytes = Quantize(type, kK, kN, 802);
+    ggml_tensor* w = Place(ggml_new_tensor_2d(c(), type, kK, kN), w_bytes);
+    ggml_tensor* g = Place(ggml_new_tensor_2d(c(), type, kK, kN), g_bytes);
+    ggml_tensor* out = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kN, kMaxTokens));
+
+    auto run_variant = [&](int variant, int tokens, bool with_glu, int q8_tok_offset) {
+      kg::VecQDesc d;
+      d.w = w->data;
+      d.g = with_glu ? g->data : nullptr;
+      d.y = static_cast<const std::uint8_t*>(q8_full->data) +
+            (static_cast<std::size_t>(q8_tok_offset * y_row) * 36U);
+      d.dst = static_cast<float*>(out->data);
+      d.ncols_x = static_cast<int>(kK);
+      d.nrows = static_cast<int>(kN);
+      d.stride_row = static_cast<int>(w->nb[1] / ggml_type_size(type));
+      d.stride_expert = static_cast<int>(w->nb[2] / ggml_type_size(type));
+      d.y_token = y_row;
+      d.tokens = tokens;
+      d.dst_token = static_cast<int>(kN);
+      d.glu = with_glu ? 3 : 0;  // GeGLU (Gemma 4)
+      d.limit = 0.0f;
+      EXPECT_TRUE(Finish());
+      EXPECT_EQ(cudaMemset(out->data, 0xFF, ggml_nbytes(out)), cudaSuccess);
+      EXPECT_TRUE(kg::LaunchVecQ(type, d, variant, nullptr))
+          << ggml_type_name(type) << " v=" << variant << " t=" << tokens << " glu=" << with_glu;
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<float> got(static_cast<std::size_t>(kN * tokens));
+      EXPECT_EQ(cudaMemcpy(got.data(), out->data, got.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      return got;
+    };
+
+    for (const bool with_glu : {false, true}) {
+      // 1. Variant 17 (block r1 w4 p16) must match variant 0 (block r1 w4 p1)
+      //    and variant 7 (block r2 w4 p4) bit-for-bit across all 16 tokens.
+      std::vector<float> ref_v0(static_cast<std::size_t>(kN * kMaxTokens));
+      for (int t = 0; t < kMaxTokens; ++t) {
+        const auto row = run_variant(0, 1, with_glu, t);
+        std::copy(row.begin(), row.end(),
+                  ref_v0.begin() + static_cast<std::ptrdiff_t>(t * kN));
+      }
+      for (const int tokens : {9, 13, 16}) {
+        const auto got_v17 = run_variant(17, tokens, with_glu, 0);
+        for (int i = 0; i < static_cast<int>(kN) * tokens; ++i) {
+          ASSERT_EQ(std::memcmp(&got_v17[static_cast<std::size_t>(i)],
+                                &ref_v0[static_cast<std::size_t>(i)], sizeof(float)),
+                    0)
+              << ggml_type_name(type) << " v17 vs v0 glu=" << with_glu << " tokens=" << tokens
+              << " idx=" << i << " got=" << got_v17[static_cast<std::size_t>(i)]
+              << " ref=" << ref_v0[static_cast<std::size_t>(i)];
+        }
+      }
+
+      // 2. Variant 16 (VecQMmaKernel / VecQMmaQ6KKernel) at 9, 13, 16 tokens
+      //    must match 4-token (C1) and 8-token (C2) launches bit-for-bit!
+      if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+        const auto ref_c2_lo = run_variant(16, 8, with_glu, 0);
+        const auto ref_c2_hi = run_variant(16, 8, with_glu, 8);
+        const auto ref_c1_0 = run_variant(16, 4, with_glu, 0);
+        const auto ref_c1_3 = run_variant(16, 4, with_glu, 12);
+        for (const int tokens : {9, 13, 16}) {
+          const auto got_c4 = run_variant(16, tokens, with_glu, 0);
+          for (int t = 0; t < tokens; ++t) {
+            const auto& ref_buf = (t < 8) ? ref_c2_lo : ref_c2_hi;
+            const int ref_t = t % 8;
+            for (int r = 0; r < kN; ++r) {
+              const float a = got_c4[static_cast<std::size_t>((t * kN) + r)];
+              const float b = ref_buf[static_cast<std::size_t>((ref_t * kN) + r)];
+              ASSERT_EQ(std::memcmp(&a, &b, sizeof(float)), 0)
+                  << ggml_type_name(type) << " v16(t=" << tokens << ") vs v16(8) glu=" << with_glu
+                  << " tok=" << t << " row=" << r << " got=" << a << " ref=" << b;
+            }
+          }
+          if (tokens == 16) {
+            for (int t = 0; t < 4; ++t) {
+              for (int r = 0; r < kN; ++r) {
+                ASSERT_EQ(std::memcmp(&got_c4[static_cast<std::size_t>((t * kN) + r)],
+                                      &ref_c1_0[static_cast<std::size_t>((t * kN) + r)],
+                                      sizeof(float)),
+                          0);
+                ASSERT_EQ(std::memcmp(&got_c4[static_cast<std::size_t>(((12 + t) * kN) + r)],
+                                      &ref_c1_3[static_cast<std::size_t>((t * kN) + r)],
+                                      sizeof(float)),
+                          0);
+              }
+            }
+          }
+        }
       }
     }
   }

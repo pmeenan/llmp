@@ -1022,18 +1022,22 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   }
 }
 
-// M=16, N=8, K=32 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) kernel for
-// dense Q4_K and Q5_K products at 1..8 tokens (with optional fused GLU).
+// M=16, N=8/16, K=32 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) kernel for
+// dense Q4_K and Q5_K products at 1..16 tokens (with optional fused GLU).
 // Each of 4 warps independently double-buffers 16 rows x 2 contiguous
 // K-super-blocks (288 B/row for Q4_K, 352 B/row for Q5_K) into warp-private,
 // bank-conflict-free padded shared memory via 100%-active 128-bit cp.async.cg
 // (9 vectors/lane for Q4_K, 11 for Q5_K) with zero __syncthreads() in the
-// entire K-loop and L2 prefetch ahead. Fixed 4-warp reduction at the end keeps
-// outputs deterministic and batch-invariant across tokens 1..8.
-template <ggml_type type, bool kGlu>
+// entire K-loop and L2 prefetch ahead. For kMaxTokens=16 (9..16 tokens), two
+// m16n8k32 tiles share each loaded/unpacked weight block in a single weight
+// pass. Fixed 4-warp reduction at the end keeps outputs deterministic and
+// bit-exact row-invariant across tokens 1..16.
+template <ggml_type type, bool kGlu, int kMaxTokens = 8>
 __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K);
+  static_assert(kMaxTokens == 8 || kMaxTokens == 16);
+  constexpr int kNTiles = kMaxTokens / 8;
   constexpr int kBlockBytes = ggml_cuda_type_traits<type>::bs;
   constexpr int kBlockVecs = kBlockBytes / 16;        // 9 (Q4_K) or 11 (Q5_K)
   constexpr int kWarpBlocks = 2;                      // 2 contiguous K-blocks/warp/iter
@@ -1046,7 +1050,7 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
 
   union SmemUnion {
     alignas(16) uint4 w[4][2][16][kRowStrideVecs];
-    float red[4][kGlu ? 2 : 1][16][8];
+    float red[4][kGlu ? 2 : 1][16][kMaxTokens];
   };
   __shared__ SmemUnion smem;
 
@@ -1215,6 +1219,8 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
       const int kby = kbx * (qk / QK8_1);
       float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
       float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f;
+      float sd4 = 0.0f, sd5 = 0.0f, sd6 = 0.0f, sd7 = 0.0f;
+      float sm4 = 0.0f, sm5 = 0.0f, sm6 = 0.0f, sm7 = 0.0f;
 #pragma unroll
       for (int chunk = 0; chunk < 4; ++chunk) {
         const std::uint32_t qA0 = qsA[(8 * chunk) + t];
@@ -1225,25 +1231,6 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
 #pragma unroll
         for (int half_idx = 0; half_idx < 2; ++half_idx) {
           const int sb = (2 * chunk) + half_idx;
-          int b0 = 0, b1 = 0;
-          unsigned ds_bits = 0;
-          if (group < tokens) {
-            const block_q8_1* b8 = ybase + (group * a.y_token) + kby + sb;
-            const int* q8 = reinterpret_cast<const int*>(b8->qs);
-            b0 = q8[t];
-            b1 = q8[t + 4];
-            const half2 ds = b8->ds;
-            ds_bits = *reinterpret_cast<const unsigned*>(&ds);
-          }
-          const unsigned u0 = __shfl_sync(0xFFFFFFFFU, ds_bits, (2 * t) * 4);
-          const unsigned u1 = __shfl_sync(0xFFFFFFFFU, ds_bits, ((2 * t) + 1) * 4);
-          const half2 h0 = *reinterpret_cast<const half2*>(&u0);
-          const half2 h1 = *reinterpret_cast<const half2*>(&u1);
-          const float d8_0 = __low2float(h0);
-          const float s8_0 = __high2float(h0);
-          const float d8_1 = __low2float(h1);
-          const float s8_1 = __high2float(h1);
-
           std::uint32_t a0 = (half_idx == 0 ? qA0 : (qA0 >> 4U)) & 0x0F0F0F0FU;
           std::uint32_t a1 = (half_idx == 0 ? qB0 : (qB0 >> 4U)) & 0x0F0F0F0FU;
           std::uint32_t a2 = (half_idx == 0 ? qA1 : (qA1 >> 4U)) & 0x0F0F0F0FU;
@@ -1254,32 +1241,93 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
             a2 |= ((qhA1 >> sb) & 0x01010101U) << 4U;
             a3 |= ((qhB1 >> sb) & 0x01010101U) << 4U;
           }
-          int d0, d1, d2, d3;
-          asm volatile(
-              "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-              "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-              : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0),
-                "r"(0));
-          sd0 = fmaf(scA[sb], d8_0 * static_cast<float>(d0), sd0);
-          sd1 = fmaf(scA[sb], d8_1 * static_cast<float>(d1), sd1);
-          sd2 = fmaf(scB[sb], d8_0 * static_cast<float>(d2), sd2);
-          sd3 = fmaf(scB[sb], d8_1 * static_cast<float>(d3), sd3);
-          sm0 = fmaf(mnA[sb], s8_0, sm0);
-          sm1 = fmaf(mnA[sb], s8_1, sm1);
-          sm2 = fmaf(mnB[sb], s8_0, sm2);
-          sm3 = fmaf(mnB[sb], s8_1, sm3);
+          {
+            int b0 = 0, b1 = 0;
+            unsigned ds_bits = 0;
+            if (group < tokens) {
+              const block_q8_1* b8 = ybase + (group * a.y_token) + kby + sb;
+              const int* q8 = reinterpret_cast<const int*>(b8->qs);
+              b0 = q8[t];
+              b1 = q8[t + 4];
+              const half2 ds = b8->ds;
+              ds_bits = *reinterpret_cast<const unsigned*>(&ds);
+            }
+            const unsigned u0 = __shfl_sync(0xFFFFFFFFU, ds_bits, (2 * t) * 4);
+            const unsigned u1 = __shfl_sync(0xFFFFFFFFU, ds_bits, ((2 * t) + 1) * 4);
+            const half2 h0 = *reinterpret_cast<const half2*>(&u0);
+            const half2 h1 = *reinterpret_cast<const half2*>(&u1);
+            const float d8_0 = __low2float(h0);
+            const float s8_0 = __high2float(h0);
+            const float d8_1 = __low2float(h1);
+            const float s8_1 = __high2float(h1);
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0),
+                  "r"(0));
+            sd0 = fmaf(scA[sb], d8_0 * static_cast<float>(d0), sd0);
+            sd1 = fmaf(scA[sb], d8_1 * static_cast<float>(d1), sd1);
+            sd2 = fmaf(scB[sb], d8_0 * static_cast<float>(d2), sd2);
+            sd3 = fmaf(scB[sb], d8_1 * static_cast<float>(d3), sd3);
+            sm0 = fmaf(mnA[sb], s8_0, sm0);
+            sm1 = fmaf(mnA[sb], s8_1, sm1);
+            sm2 = fmaf(mnB[sb], s8_0, sm2);
+            sm3 = fmaf(mnB[sb], s8_1, sm3);
+          }
+          if constexpr (kNTiles == 2) {
+            int b0 = 0, b1 = 0;
+            unsigned ds_bits = 0;
+            if (group + 8 < tokens) {
+              const block_q8_1* b8 = ybase + ((group + 8) * a.y_token) + kby + sb;
+              const int* q8 = reinterpret_cast<const int*>(b8->qs);
+              b0 = q8[t];
+              b1 = q8[t + 4];
+              const half2 ds = b8->ds;
+              ds_bits = *reinterpret_cast<const unsigned*>(&ds);
+            }
+            const unsigned u0 = __shfl_sync(0xFFFFFFFFU, ds_bits, (2 * t) * 4);
+            const unsigned u1 = __shfl_sync(0xFFFFFFFFU, ds_bits, ((2 * t) + 1) * 4);
+            const half2 h0 = *reinterpret_cast<const half2*>(&u0);
+            const half2 h1 = *reinterpret_cast<const half2*>(&u1);
+            const float d8_0 = __low2float(h0);
+            const float s8_0 = __high2float(h0);
+            const float d8_1 = __low2float(h1);
+            const float s8_1 = __high2float(h1);
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0),
+                  "r"(0));
+            sd4 = fmaf(scA[sb], d8_0 * static_cast<float>(d0), sd4);
+            sd5 = fmaf(scA[sb], d8_1 * static_cast<float>(d1), sd5);
+            sd6 = fmaf(scB[sb], d8_0 * static_cast<float>(d2), sd6);
+            sd7 = fmaf(scB[sb], d8_1 * static_cast<float>(d3), sd7);
+            sm4 = fmaf(mnA[sb], s8_0, sm4);
+            sm5 = fmaf(mnA[sb], s8_1, sm5);
+            sm6 = fmaf(mnB[sb], s8_0, sm6);
+            sm7 = fmaf(mnB[sb], s8_1, sm7);
+          }
         }
       }
       acc[0] = fmaf(-dminA, sm0, fmaf(dA, sd0, acc[0]));
       acc[1] = fmaf(-dminA, sm1, fmaf(dA, sd1, acc[1]));
       acc[2] = fmaf(-dminB, sm2, fmaf(dB, sd2, acc[2]));
       acc[3] = fmaf(-dminB, sm3, fmaf(dB, sd3, acc[3]));
+      if constexpr (kNTiles == 2) {
+        acc[4] = fmaf(-dminA, sm4, fmaf(dA, sd4, acc[4]));
+        acc[5] = fmaf(-dminA, sm5, fmaf(dA, sd5, acc[5]));
+        acc[6] = fmaf(-dminB, sm6, fmaf(dB, sd6, acc[6]));
+        acc[7] = fmaf(-dminB, sm7, fmaf(dB, sd7, acc[7]));
+      }
     }
   };
 
-  float acc_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc_g[kGlu ? 4 : 1] = {};
+  float acc_w[4 * kNTiles] = {};
+  float acc_g[kGlu ? (4 * kNTiles) : 1] = {};
 
   const int kbx_init = warp * kWarpBlocks;
   if constexpr (!kGlu) {
@@ -1344,26 +1392,42 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
   smem.red[warp][0][group][(2 * t) + 1] = acc_w[1];
   smem.red[warp][0][group + 8][2 * t] = acc_w[2];
   smem.red[warp][0][group + 8][(2 * t) + 1] = acc_w[3];
+  if constexpr (kNTiles == 2) {
+    smem.red[warp][0][group][8 + (2 * t)] = acc_w[4];
+    smem.red[warp][0][group][8 + (2 * t) + 1] = acc_w[5];
+    smem.red[warp][0][group + 8][8 + (2 * t)] = acc_w[6];
+    smem.red[warp][0][group + 8][8 + (2 * t) + 1] = acc_w[7];
+  }
   if constexpr (kGlu) {
     smem.red[warp][1][group][2 * t] = acc_g[0];
     smem.red[warp][1][group][(2 * t) + 1] = acc_g[1];
     smem.red[warp][1][group + 8][2 * t] = acc_g[2];
     smem.red[warp][1][group + 8][(2 * t) + 1] = acc_g[3];
+    if constexpr (kNTiles == 2) {
+      smem.red[warp][1][group][8 + (2 * t)] = acc_g[4];
+      smem.red[warp][1][group][8 + (2 * t) + 1] = acc_g[5];
+      smem.red[warp][1][group + 8][8 + (2 * t)] = acc_g[6];
+      smem.red[warp][1][group + 8][8 + (2 * t) + 1] = acc_g[7];
+    }
   }
   __syncthreads();
 
   const int out_row = tid >> 3;
-  const int out_tok = tid & 7;
-  if (out_tok < tokens) {
-    const float up = smem.red[0][0][out_row][out_tok] + smem.red[1][0][out_row][out_tok] +
-                     smem.red[2][0][out_row][out_tok] + smem.red[3][0][out_row][out_tok];
-    float val = up;
-    if constexpr (kGlu) {
-      const float gate = smem.red[0][1][out_row][out_tok] + smem.red[1][1][out_row][out_tok] +
-                         smem.red[2][1][out_row][out_tok] + smem.red[3][1][out_row][out_tok];
-      val = Glu(a.glu, gate, up, a.limit);
+  const int out_tok_lo = tid & 7;
+#pragma unroll
+  for (int tile = 0; tile < kNTiles; ++tile) {
+    const int out_tok = (tile * 8) + out_tok_lo;
+    if (out_tok < tokens) {
+      const float up = smem.red[0][0][out_row][out_tok] + smem.red[1][0][out_row][out_tok] +
+                       smem.red[2][0][out_row][out_tok] + smem.red[3][0][out_row][out_tok];
+      float val = up;
+      if constexpr (kGlu) {
+        const float gate = smem.red[0][1][out_row][out_tok] + smem.red[1][1][out_row][out_tok] +
+                           smem.red[2][1][out_row][out_tok] + smem.red[3][1][out_row][out_tok];
+        val = Glu(a.glu, gate, up, a.limit);
+      }
+      a.dst[(out_tok * a.dst_token) + row0 + out_row] = val;
     }
-    a.dst[(out_tok * a.dst_token) + row0 + out_row] = val;
   }
 #else
   (void)a;
@@ -1371,17 +1435,21 @@ __launch_bounds__(128, 2) __global__ void VecQMmaKernel(const VecQDesc a) {
 }
 
 // INT8 Tensor Core (mma.sync.m16n8k16.s8) kernel for dense Q6_K products at
-// 1..8 tokens (with optional fused GLU). Each 16-element Q6_K sub-block maps
+// 1..16 tokens (with optional fused GLU). Each 16-element Q6_K sub-block maps
 // 1:1 to an m16n8k16 tile with zero min-subtraction and coalesced 16 B ql/qh
-// reads across lanes t = 0..3. Fixed 4-warp K-reduction keeps outputs
-// deterministic and batch-invariant across tokens 1..8.
-template <bool kGlu>
+// reads across lanes t = 0..3. For kMaxTokens=16 (9..16 tokens), two m16n8k16
+// tiles share each loaded/unpacked Q6_K block in a single weight pass. Fixed
+// 4-warp K-reduction keeps outputs deterministic and bit-exact row-invariant
+// across tokens 1..16.
+template <bool kGlu, int kMaxTokens = 8>
 __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  static_assert(kMaxTokens == 8 || kMaxTokens == 16);
+  constexpr int kNTiles = kMaxTokens / 8;
   constexpr int kBlockBytes = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::bs;  // 210
   constexpr int qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk;           // 256
 
-  __shared__ float red[4][kGlu ? 2 : 1][16][8];
+  __shared__ float red[4][kGlu ? 2 : 1][16][kMaxTokens];
 
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
@@ -1428,6 +1496,7 @@ __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
     const float dA = __half2float(bA->d);
     const float dB = __half2float(bB->d);
     float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
+    float sd4 = 0.0f, sd5 = 0.0f, sd6 = 0.0f, sd7 = 0.0f;
 #pragma unroll
     for (int half_128 = 0; half_128 < 2; ++half_128) {
       const std::uint8_t* qlA = bA->ql + (64 * half_128);
@@ -1464,6 +1533,24 @@ __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
         const float d8_0 = __low2float(*reinterpret_cast<const half2*>(&u0));
         const float d8_1 = __low2float(*reinterpret_cast<const half2*>(&u1));
 
+        int b1_0 = 0, b1_1 = 0;
+        float d8_2 = 0.0f, d8_3 = 0.0f;
+        if constexpr (kNTiles == 2) {
+          unsigned ds_bits1 = 0;
+          if (group + 8 < tokens) {
+            const block_q8_1* b8 = ybase + ((group + 8) * a.y_token) + kby + (4 * half_128) + quad;
+            const int* q8 = reinterpret_cast<const int*>(b8->qs);
+            b1_0 = q8[t];
+            b1_1 = q8[t + 4];
+            const half2 ds = b8->ds;
+            ds_bits1 = *reinterpret_cast<const unsigned*>(&ds);
+          }
+          const unsigned u2 = __shfl_sync(0xFFFFFFFFU, ds_bits1, (2 * t) * 4);
+          const unsigned u3 = __shfl_sync(0xFFFFFFFFU, ds_bits1, ((2 * t) + 1) * 4);
+          d8_2 = __low2float(*reinterpret_cast<const half2*>(&u2));
+          d8_3 = __low2float(*reinterpret_cast<const half2*>(&u3));
+        }
+
         const unsigned ql_shift = (quad >= 2) ? 4U : 0U;
         const unsigned qh_shift = 2U * static_cast<unsigned>(quad);
         const std::uint32_t wA0 = (quad & 1) == 0 ? qlA00 : qlA10;
@@ -1475,34 +1562,62 @@ __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
         {
           const std::uint32_t a0 = pack_q6(wA0, qhA0, ql_shift, qh_shift);
           const std::uint32_t a1 = pack_q6(wB0, qhB0, ql_shift, qh_shift);
-          int d0, d1, d2, d3;
-          asm volatile(
-              "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
-              "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
-              : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-              : "r"(a0), "r"(a1), "r"(b0_0), "r"(0), "r"(0), "r"(0), "r"(0));
           const float scA = static_cast<float>(bA->scales[sb0]);
           const float scB = static_cast<float>(bB->scales[sb0]);
-          sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
-          sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
-          sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
-          sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+          {
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(b0_0), "r"(0), "r"(0), "r"(0), "r"(0));
+            sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
+            sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
+            sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
+            sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+          }
+          if constexpr (kNTiles == 2) {
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(b1_0), "r"(0), "r"(0), "r"(0), "r"(0));
+            sd4 = fmaf(scA, d8_2 * static_cast<float>(d0), sd4);
+            sd5 = fmaf(scA, d8_3 * static_cast<float>(d1), sd5);
+            sd6 = fmaf(scB, d8_2 * static_cast<float>(d2), sd6);
+            sd7 = fmaf(scB, d8_3 * static_cast<float>(d3), sd7);
+          }
         }
         {
           const std::uint32_t a0 = pack_q6(wA1, qhA1, ql_shift, qh_shift);
           const std::uint32_t a1 = pack_q6(wB1, qhB1, ql_shift, qh_shift);
-          int d0, d1, d2, d3;
-          asm volatile(
-              "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
-              "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
-              : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-              : "r"(a0), "r"(a1), "r"(b0_1), "r"(0), "r"(0), "r"(0), "r"(0));
           const float scA = static_cast<float>(bA->scales[sb0 + 1]);
           const float scB = static_cast<float>(bB->scales[sb0 + 1]);
-          sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
-          sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
-          sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
-          sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+          {
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(b0_1), "r"(0), "r"(0), "r"(0), "r"(0));
+            sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
+            sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
+            sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
+            sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+          }
+          if constexpr (kNTiles == 2) {
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(b1_1), "r"(0), "r"(0), "r"(0), "r"(0));
+            sd4 = fmaf(scA, d8_2 * static_cast<float>(d0), sd4);
+            sd5 = fmaf(scA, d8_3 * static_cast<float>(d1), sd5);
+            sd6 = fmaf(scB, d8_2 * static_cast<float>(d2), sd6);
+            sd7 = fmaf(scB, d8_3 * static_cast<float>(d3), sd7);
+          }
         }
       }
     }
@@ -1510,10 +1625,16 @@ __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
     acc[1] = fmaf(dA, sd1, acc[1]);
     acc[2] = fmaf(dB, sd2, acc[2]);
     acc[3] = fmaf(dB, sd3, acc[3]);
+    if constexpr (kNTiles == 2) {
+      acc[4] = fmaf(dA, sd4, acc[4]);
+      acc[5] = fmaf(dA, sd5, acc[5]);
+      acc[6] = fmaf(dB, sd6, acc[6]);
+      acc[7] = fmaf(dB, sd7, acc[7]);
+    }
   };
 
-  float acc_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc_g[kGlu ? 4 : 1] = {};
+  float acc_w[4 * kNTiles] = {};
+  float acc_g[kGlu ? (4 * kNTiles) : 1] = {};
   const auto* w_rowA =
       static_cast<const block_q6_K*>(a.w) + (static_cast<std::size_t>(row0 + group) * a.stride_row);
   const auto* w_rowB = w_rowA + (static_cast<std::size_t>(8) * a.stride_row);
@@ -1550,26 +1671,42 @@ __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
   red[warp][0][group][(2 * t) + 1] = acc_w[1];
   red[warp][0][group + 8][2 * t] = acc_w[2];
   red[warp][0][group + 8][(2 * t) + 1] = acc_w[3];
+  if constexpr (kNTiles == 2) {
+    red[warp][0][group][8 + (2 * t)] = acc_w[4];
+    red[warp][0][group][8 + (2 * t) + 1] = acc_w[5];
+    red[warp][0][group + 8][8 + (2 * t)] = acc_w[6];
+    red[warp][0][group + 8][8 + (2 * t) + 1] = acc_w[7];
+  }
   if constexpr (kGlu) {
     red[warp][1][group][2 * t] = acc_g[0];
     red[warp][1][group][(2 * t) + 1] = acc_g[1];
     red[warp][1][group + 8][2 * t] = acc_g[2];
     red[warp][1][group + 8][(2 * t) + 1] = acc_g[3];
+    if constexpr (kNTiles == 2) {
+      red[warp][1][group][8 + (2 * t)] = acc_g[4];
+      red[warp][1][group][8 + (2 * t) + 1] = acc_g[5];
+      red[warp][1][group + 8][8 + (2 * t)] = acc_g[6];
+      red[warp][1][group + 8][8 + (2 * t) + 1] = acc_g[7];
+    }
   }
   __syncthreads();
 
   const int out_row = tid >> 3;
-  const int out_tok = tid & 7;
-  if (out_tok < tokens) {
-    const float up = red[0][0][out_row][out_tok] + red[1][0][out_row][out_tok] +
-                     red[2][0][out_row][out_tok] + red[3][0][out_row][out_tok];
-    float val = up;
-    if constexpr (kGlu) {
-      const float gate = red[0][1][out_row][out_tok] + red[1][1][out_row][out_tok] +
-                         red[2][1][out_row][out_tok] + red[3][1][out_row][out_tok];
-      val = Glu(a.glu, gate, up, a.limit);
+  const int out_tok_lo = tid & 7;
+#pragma unroll
+  for (int tile = 0; tile < kNTiles; ++tile) {
+    const int out_tok = (tile * 8) + out_tok_lo;
+    if (out_tok < tokens) {
+      const float up = red[0][0][out_row][out_tok] + red[1][0][out_row][out_tok] +
+                       red[2][0][out_row][out_tok] + red[3][0][out_row][out_tok];
+      float val = up;
+      if constexpr (kGlu) {
+        const float gate = red[0][1][out_row][out_tok] + red[1][1][out_row][out_tok] +
+                           red[2][1][out_row][out_tok] + red[3][1][out_row][out_tok];
+        val = Glu(a.glu, gate, up, a.limit);
+      }
+      a.dst[(out_tok * a.dst_token) + row0 + out_row] = val;
     }
-    a.dst[(out_tok * a.dst_token) + row0 + out_row] = val;
   }
 #else
   (void)a;
@@ -1595,7 +1732,8 @@ constexpr Variant kVariants[] = {
     {"block r4 w4 p1", 4, 4, 1, false},   {"block r1 w8 p4", 1, 8, 4, false},
     {"warp r4 w2 p4", 4, 2, 4, true},     {"block r4 w4 p4", 4, 4, 4, false},
     {"block r2 w2 p4", 2, 2, 4, false},   {"block r1 w2 p4", 1, 2, 4, false},
-    {"mma m16n8 w4 p8", 16, 4, 8, false},
+    {"mma m16n8 w4 p16", 16, 4, 16, false},
+    {"block r1 w4 p16", 1, 4, 16, false},
 };
 
 // The four-token sibling of each one-token configuration: the same rows,
@@ -1721,20 +1859,42 @@ void LaunchVariant(const VecQDesc& d, int variant, cudaStream_t stream) {
         const dim3 grid(static_cast<unsigned>(d.nrows / 16), 1U);
         const dim3 block(32U, 4U);
         const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
-        if (d.g != nullptr) {
-          ggml_cuda_kernel_launch(VecQMmaKernel<type, true>, params, d);
+        if (d.tokens <= 8) {
+          if (d.g != nullptr) {
+            ggml_cuda_kernel_launch(VecQMmaKernel<type, true, 8>, params, d);
+          } else {
+            ggml_cuda_kernel_launch(VecQMmaKernel<type, false, 8>, params, d);
+          }
         } else {
-          ggml_cuda_kernel_launch(VecQMmaKernel<type, false>, params, d);
+          if (d.g != nullptr) {
+            ggml_cuda_kernel_launch(VecQMmaKernel<type, true, 16>, params, d);
+          } else {
+            ggml_cuda_kernel_launch(VecQMmaKernel<type, false, 16>, params, d);
+          }
         }
       } else if constexpr (type == GGML_TYPE_Q6_K) {
         const dim3 grid(static_cast<unsigned>(d.nrows / 16), 1U);
         const dim3 block(32U, 4U);
         const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
-        if (d.g != nullptr) {
-          ggml_cuda_kernel_launch(VecQMmaQ6KKernel<true>, params, d);
+        if (d.tokens <= 8) {
+          if (d.g != nullptr) {
+            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<true, 8>, params, d);
+          } else {
+            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<false, 8>, params, d);
+          }
         } else {
-          ggml_cuda_kernel_launch(VecQMmaQ6KKernel<false>, params, d);
+          if (d.g != nullptr) {
+            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<true, 16>, params, d);
+          } else {
+            ggml_cuda_kernel_launch(VecQMmaQ6KKernel<false, 16>, params, d);
+          }
         }
+      }
+      break;
+    case 17:
+      if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                    type == GGML_TYPE_Q8_0) {
+        Launch<type, 1, 4, 16, false>(d, stream);
       }
       break;
     default:
@@ -1866,15 +2026,16 @@ struct Schedule {
 
 // In order; the last row of each form takes the rest.
 constexpr Schedule kSchedules[] = {
-    // GB10 dense Q4_K / Q5_K at 2..8 tokens (multiples of 16 output rows,
-    // K <= 12288 so each 16-row slab stays <= ~110 KiB in L2): m16n8k32 INT8
-    // Tensor-Core kernel with coalesced 128-bit weight loads, prologue linear
-    // L2 prefetch, and fixed 4-warp K-reduction order. Small N (< 8192 unfused
-    // or < 4096 GLU) falls through to avoid 16-row CTA wave-tail overhead.
+    // GB10 dense Q4_K / Q5_K / Q6_K at 2..16 tokens (multiples of 16 output rows,
+    // K <= 12288 so each 16-row slab stays <= ~110 KiB in L2): m16n8k32 / m16n8k16
+    // INT8 Tensor-Core kernel with coalesced 128-bit weight loads, prologue linear
+    // L2 prefetch, single weight pass through 16 tokens, and fixed 4-warp
+    // K-reduction order. Small N (< 8192 unfused or < 4096 GLU) falls through to
+    // avoid 16-row CTA wave-tail overhead.
     {.device = SchedDevice::kGb10,
      .form = SchedForm::kOneSlot,
      .tokens_min = 2,
-     .tokens_max = 8,
+     .tokens_max = 16,
      .types = Types({GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}),
      .passes_max = 6,
      .rows_multiple = 16,
@@ -1912,6 +2073,15 @@ constexpr Schedule kSchedules[] = {
      .tokens_min = 2,
      .tokens_max = 8,
      .variant = 6},
+    // Narrow or long-K GB10 dense K-quants & Q8_0 at 9..16 tokens (C4 verify):
+    // single weight pass across all 16 tokens with 4 warps (bit-exact with
+    // 1-column variant 0 and 2..8-column variant 7 / MMVQ).
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kOneSlot,
+     .tokens_min = 9,
+     .tokens_max = 16,
+     .types = kKQuants | Types({GGML_TYPE_Q8_0}),
+     .variant = 17},
     // Routed GGUF experts at one token: gate and up one row a block (r1
     // w4), down two rows a warp.
     {.form = SchedForm::kRouted,
@@ -2064,7 +2234,14 @@ bool LaunchVecQ(ggml_type type, const VecQDesc& d, int variant, cudaStream_t str
             : ((reinterpret_cast<std::uintptr_t>(d.w) & 15U) == 0 &&
                (d.g == nullptr || (reinterpret_cast<std::uintptr_t>(d.g) & 15U) == 0));
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || !mma_type || d.ids != nullptr ||
-        d.used != 1 || d.tokens < 1 || d.tokens > 8 || !aligned) {
+        d.used != 1 || d.tokens < 1 || d.tokens > 16 || !aligned) {
+      return false;
+    }
+  }
+  if (variant == 17) {
+    const bool p16_type = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                          type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0;
+    if (!p16_type || d.ids != nullptr || d.used != 1 || d.tokens < 1 || d.tokens > 16) {
       return false;
     }
   }
@@ -2223,7 +2400,13 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
            w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K ||
            w->type == GGML_TYPE_Q8_0);
       if ((!routed && gate == nullptr) || routed_p4) {
-        variant = FourTokenSibling(variant);
+        if (!routed && !grouped && gate == nullptr && a.tokens >= 9 && variant == 0 &&
+            (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K ||
+             w->type == GGML_TYPE_Q8_0)) {
+          variant = 17;
+        } else {
+          variant = FourTokenSibling(variant);
+        }
       }
     }
     if (!LaunchVecQ(w->type, a, variant, context.stream())) {

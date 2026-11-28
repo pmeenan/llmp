@@ -941,12 +941,13 @@ bool Routed(const ex::CapabilityQuery& q) {
   const ex::OperandFormat* w = Operand(q, 0);
   return w != nullptr && MmvqRouted(w->encoding, q.arch, q.rows);
 }
-// Wide dense Q6_K projections (LM heads) on GB10 at 2..8 rows use
-// llmp.vecq.dense (VecQMmaQ6KKernel, +7.5-8.1% over MMVQ on 5120x248320).
+// Wide dense Q6_K projections (LM heads) on GB10 at 2..16 rows use
+// llmp.vecq.dense (VecQMmaQ6KKernel, +7.5-8.1% over MMVQ on 5120x248320,
+// single weight pass through 16 rows).
 bool UsesWideQ6KMma(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   return !q.row_invariant && q.device_class == "sm_121" && w != nullptr &&
-         w->encoding == Encoding::kQ6_K && q.rows >= 2 && q.rows <= 8 && q.n >= 32768 &&
+         w->encoding == Encoding::kQ6_K && q.rows >= 2 && q.rows <= 16 && q.n >= 32768 &&
          (q.n % 16) == 0 && q.k <= 8192;
 }
 
@@ -5075,9 +5076,12 @@ bool VecQGluFormula(const ex::CapabilityQuery& q) {
 // What the kernel computes; which of it and GGML's MMVQ runs a shape is
 // measured rank data (measured_ranks.h). Dense products hand off to tensor-core
 // ggml.mul_mat.mmq outside the MMVQ row band (Routed(q), up to 8 rows on GB10;
-// routed experts in AcceptsVecQRouted still use up to kVecQMaxTokens = 16).
+// GB10 K-quants stay on single-pass llmp.vecq through 16 rows via
+// MmvqPreparedExtended(q) & MaxVecQRows(q)=16; routed experts in
+// AcceptsVecQRouted use up to kVecQMaxRoutedTokens = 32).
 bool AcceptsVecQ(const ex::CapabilityQuery& q) {
-  return VecQ(q) && VecQGluFormula(q) && Routed(q) && q.rows >= 1 && q.rows <= MaxVecQRows(q);
+  return VecQ(q) && VecQGluFormula(q) && (Routed(q) || MmvqPreparedExtended(q)) && q.rows >= 1 &&
+         q.rows <= MaxVecQRows(q);
 }
 // Routed: its (token, slot) pairs within the kernel's 256 (up to 32 tokens for
 // C4 speculative verify parity with C1/C2).

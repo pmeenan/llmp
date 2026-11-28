@@ -221,8 +221,9 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
   AddMmvqRows(out, format::Encoding::kQ8_0, 5, 8);
   // Q4_K and Q5_K at 2..8 rows use llmp.vecq.dense (VecQMmaKernel on wide shapes).
   AddMmvqRows(out, format::Encoding::kQ6_K, 2, 8);
-  // Keep C2 (16) and C4 (32) speculative verify of K-quants on GB10 on
-  // 8-row-chunked dp4a prepared MMVQ to match C1 (1, 8) and plain C2/C4 (2, 4).
+  // Keep C4+ (17..32) speculative verify of K-quants on GB10 on 8-row-chunked
+  // dp4a prepared MMVQ; 9..16 rows use single-pass llmp.vecq.dense /
+  // llmp.vecq.glu (VecQMmaKernel / VecQMmaQ6KKernel / block r1 w4 p16).
   for (const auto encoding :
        {format::Encoding::kQ4_K, format::Encoding::kQ5_K, format::Encoding::kQ6_K}) {
     out.push_back({.device_class = std::string(kMmvqGb10.device_class),
@@ -232,7 +233,7 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
                    .op = ir::Primitive(ir::Op::kMatMul),
                    .encoding = encoding,
                    .layout = format::Layout::kGgmlBlocks,
-                   .rows_min = 9,
+                   .rows_min = 17,
                    .rows_max = 32,
                    .implementation = "llmp.mmvq.prepared",
                    .rank = 0,

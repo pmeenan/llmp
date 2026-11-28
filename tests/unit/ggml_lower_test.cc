@@ -943,15 +943,21 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
                                      [&](std::size_t i) { return registry.at(i).name == name; });
         };
         // What the kernel computes is not a speed preference within the dense
-        // vector band (MmvqRouted); past it, dense VecQ yields to tensor-core MMQ.
-        const bool dense_vec = kg::MmvqRouted(encoding, arch, rows);
+        // vector band (MmvqRouted); past it, dense VecQ yields to tensor-core MMQ,
+        // except GB10 K-quants at 9..16 rows which stay on single-pass llmp.vecq.
+        const bool gb10_kquant = gb10 && (encoding == Encoding::kQ4_K ||
+                                          encoding == Encoding::kQ5_K ||
+                                          encoding == Encoding::kQ6_K);
+        const bool dense_vec =
+            kg::MmvqRouted(encoding, arch, rows) || (gb10_kquant && rows > 8 && rows <= 16);
         EXPECT_EQ(has("llmp.vecq.dense"), dense_vec);
-        if (!dense_vec) {
-          const bool extended_prepared =
-              gb10 && rows > 8 && rows <= 32 &&
-              (encoding == Encoding::kQ4_K || encoding == Encoding::kQ5_K ||
-               encoding == Encoding::kQ6_K);
+        if (!kg::MmvqRouted(encoding, arch, rows)) {
+          const bool extended_prepared = gb10_kquant && rows > 8 && rows <= 32;
           EXPECT_EQ(has("llmp.mmvq.prepared"), extended_prepared);
+          if (gb10_kquant && rows > 8 && rows <= 16) {
+            ASSERT_FALSE(candidates().empty());
+            EXPECT_EQ(registry.at(candidates().front()).name, "llmp.vecq.dense");
+          }
           continue;
         }
         const bool mmvq = gb10 && MmvqBand(encoding, rows);
@@ -1017,13 +1023,14 @@ TEST(GgmlLowerTest, MeasuredRanksPlanMmvqProductsAndSeparateGlus) {
         separate += name == "ggml.swiglu";
       }
       if (!kg::MmvqRouted(encoding, kGb10, rows)) {
-        const bool extended_prepared = rows > 8 && rows <= 32 &&
-                                       (encoding == Encoding::kQ4_K ||
-                                        encoding == Encoding::kQ5_K || encoding == Encoding::kQ6_K);
+        const bool kquant = encoding == Encoding::kQ4_K || encoding == Encoding::kQ5_K ||
+                            encoding == Encoding::kQ6_K;
+        const bool single_pass_vecq = kquant && rows > 8 && rows <= 16;
+        const bool extended_prepared = kquant && rows > 16 && rows <= 32;
         EXPECT_EQ(upstream, extended_prepared ? 3U : 0U);
-        EXPECT_EQ(mmq, extended_prepared ? 0U : 3U);
-        EXPECT_EQ(vecq, 0U);
-        EXPECT_EQ(separate, 1U);
+        EXPECT_EQ(mmq, (single_pass_vecq || extended_prepared) ? 0U : 3U);
+        EXPECT_EQ(vecq, single_pass_vecq ? 2U : 0U);
+        EXPECT_EQ(separate, single_pass_vecq ? 0U : 1U);
       } else {
         const bool mmvq = MmvqBand(encoding, rows), split = SplitGluBand(encoding, rows);
         EXPECT_EQ(upstream, mmvq ? (split ? 3U : 1U) : 0U);
