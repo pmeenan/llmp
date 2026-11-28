@@ -783,12 +783,17 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const bool bf16_output = p.y_bf16 != nullptr;
   if (bf16_input && (f16 || id == DecoderId::kAffinePermuted))
     return Refused("dequant gemm: BF16 input requires BF16 activations and non-permuted weight");
-  const bool nvfp4_pipe_ok =
-      !f16 && (id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
-      Nvfp4DensePipeFits(*op) && AffineDeviceArch() == 121;
+  // Measured on GB10 (t2v_bench_aarch64): DequantKernel + cublasGemmEx beats
+  // Nvfp4DensePipeKernel by 1.12-1.22x at M=4096 (15.96 vs 17.93 ms on
+  // 4096x6144x24576; 20.81 vs 24.02 ms on 4096x8192x24576), so keep dense
+  // weight-only NVFP4 on Dequant+cuBLAS (with direct BF16 output) while routed
+  // MoE keeps the 2.11-2.25x faster BM=128 Nvfp4GroupedPipeKernel.
+  const bool nvfp4_pipe_ok = false;
   const bool bf16_out_ok =
       !f16 &&
-      (id == DecoderId::kAffineSplit || id == DecoderId::kNvfp4GgmlBlocks || nvfp4_pipe_ok);
+      (id == DecoderId::kAffineSplit || id == DecoderId::kNvfp4GgmlBlocks ||
+       ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
+        Nvfp4DensePipeFits(*op) && AffineDeviceArch() == 121));
   if (bf16_output && !bf16_out_ok)
     return Refused(
         "dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine or NVFP4");
