@@ -14,10 +14,8 @@
 // configuration adapts NVIDIA CUTLASS 4.7.1 example 79a under BSD-3-Clause
 // (LICENSES/BSD-3-Clause.txt, NOTICE).
 
-#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -92,33 +90,26 @@ constexpr int kSwizzle = 8;
 struct Device {
   int id = 0;
   int sms = 0;
-  int major = 0;
 };
 Device DeviceOf() {
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0) return {};
   if (device >= 64) {
     int sms = 0;
-    int major = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-        sms <= 0 ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess)
-      return {.id = device, .sms = 0, .major = 0};
-    return {.id = device, .sms = sms, .major = major};
+        sms <= 0)
+      return {.id = device, .sms = 0};
+    return {.id = device, .sms = sms};
   }
   static std::atomic<int> sms_cache[64]{};
-  static std::atomic<int> major_cache[64]{};
   int sms = sms_cache[device].load(std::memory_order_relaxed);
-  int major = major_cache[device].load(std::memory_order_relaxed);
-  if (sms == 0 || major == 0) {
+  if (sms == 0) {
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-        sms <= 0 ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess)
-      return {.id = device, .sms = 0, .major = 0};
+        sms <= 0)
+      return {.id = device, .sms = 0};
     sms_cache[device].store(sms, std::memory_order_relaxed);
-    major_cache[device].store(major, std::memory_order_relaxed);
   }
-  return {.id = device, .sms = sms, .major = major};
+  return {.id = device, .sms = sms};
 }
 
 template <class C>
@@ -175,181 +166,12 @@ int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }
 
-// Narrow-M (1 <= m <= 4) W4A4 block-scaled vector kernel: eliminates CUTLASS's
-// 128-row TMA tile padding waste on decode (e.g. down_proj 17408 -> 5120 at
-// M=1..4) while executing the exact same SM120 hardware instruction
-// (mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3)
-// in the exact same K order and F32 epilogue, with cold-weight L2::evict_first
-// streaming and RE-069-safe PDL. Zero workspace, zero SMEM, bit-identical to
-// CUTLASS W4A4.
-constexpr int kNarrowMaxM = 4;
-constexpr int kNarrowWarps = 2;
-
-__device__ __forceinline__ std::uint32_t LoadU32EvictFirst(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  std::uint32_t v;
-  asm volatile("ld.global.cs.L2::256B.b32 %0, [%1];" : "=r"(v) : "l"(ptr));
-  return v;
-#else
-  return *reinterpret_cast<const std::uint32_t*>(ptr);
-#endif
-}
-
-template <bool kResidual, bool kBf16Out>
-__global__ void __launch_bounds__(kNarrowWarps * 32)
-    Nvfp4BlockScaledVectorKernel(int m, int n, int k, const std::uint8_t* a,
-                                 const std::uint8_t* a_scales, const std::uint8_t* b,
-                                 const std::uint8_t* b_scales, const float* alpha, const float* c,
-                                 std::int64_t ldc, void* d, std::int64_t ldd, bool cold) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  cudaGridDependencySynchronize();
-  asm volatile("" : : : "memory");
-
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int n0 = ((static_cast<int>(blockIdx.x) * kNarrowWarps) + warp) * 16;
-  if (n0 >= n) {
-    cudaTriggerProgrammaticLaunchCompletion();
-    return;
-  }
-
-  const int group = lane >> 2;  // 0..7
-  const int qk = lane & 3;      // 0..3
-  const int r0 = n0 + group;
-  const int r1 = r0 + 8;
-  const int r_sf = n0 + group + (8 * (lane & 1));
-  const bool r0_ok = r0 < n;
-  const bool r1_ok = r1 < n;
-  const bool rsf_ok = r_sf < n;
-  const bool a_ok = group < m;
-
-  const std::uint64_t row_bytes = static_cast<std::uint64_t>(k) / 2U;
-  const std::uint64_t blocks = static_cast<std::uint64_t>(k) / kBlock;
-  const int k_chunks = k / 64;
-  const std::uint8_t* b_row0 = r0_ok ? b + (static_cast<std::uint64_t>(r0) * row_bytes) : nullptr;
-  const std::uint8_t* b_row1 = r1_ok ? b + (static_cast<std::uint64_t>(r1) * row_bytes) : nullptr;
-  const std::uint8_t* a_row = a_ok ? a + (static_cast<std::uint64_t>(group) * row_bytes) : nullptr;
-
-  float d0 = 0.0f;
-  float d1 = 0.0f;
-  float d2 = 0.0f;
-  float d3 = 0.0f;
-
-  constexpr std::uint16_t kZero = 0;
-  for (int k64 = 0; k64 < k_chunks; ++k64) {
-    const std::uint64_t col_off = static_cast<std::uint64_t>(k64) * 32U;
-    const std::uint64_t blk0 = static_cast<std::uint64_t>(k64) * 4U;
-    std::uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-    std::uint32_t sfa0 = 0;
-    if (cold) {
-      if (r0_ok) {
-        a0 = LoadU32EvictFirst(b_row0 + col_off + (qk * 4));
-        a2 = LoadU32EvictFirst(b_row0 + col_off + 16 + (qk * 4));
-      }
-      if (r1_ok) {
-        a1 = LoadU32EvictFirst(b_row1 + col_off + (qk * 4));
-        a3 = LoadU32EvictFirst(b_row1 + col_off + 16 + (qk * 4));
-      }
-      if (rsf_ok) {
-        sfa0 = LoadU32EvictFirst(b_scales +
-                                 AtomOffset(static_cast<std::uint64_t>(r_sf), blk0, blocks));
-      }
-    } else {
-      if (r0_ok) {
-        a0 = *reinterpret_cast<const std::uint32_t*>(b_row0 + col_off + (qk * 4));
-        a2 = *reinterpret_cast<const std::uint32_t*>(b_row0 + col_off + 16 + (qk * 4));
-      }
-      if (r1_ok) {
-        a1 = *reinterpret_cast<const std::uint32_t*>(b_row1 + col_off + (qk * 4));
-        a3 = *reinterpret_cast<const std::uint32_t*>(b_row1 + col_off + 16 + (qk * 4));
-      }
-      if (rsf_ok) {
-        sfa0 = *reinterpret_cast<const std::uint32_t*>(
-            b_scales + AtomOffset(static_cast<std::uint64_t>(r_sf), blk0, blocks));
-      }
-    }
-    std::uint32_t b0 = 0, b1 = 0, sfb0 = 0;
-    if (a_ok) {
-      b0 = *reinterpret_cast<const std::uint32_t*>(a_row + col_off + (qk * 4));
-      b1 = *reinterpret_cast<const std::uint32_t*>(a_row + col_off + 16 + (qk * 4));
-      sfb0 = *reinterpret_cast<const std::uint32_t*>(
-          a_scales + AtomOffset(static_cast<std::uint64_t>(group), blk0, blocks));
-    }
-    asm volatile(
-        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1."
-        "f32.ue4m3 "
-        "{%0, %1, %2, %3},"
-        "{%4, %5, %6, %7},"
-        "{%8, %9},"
-        "{%10, %11, %12, %13},"
-        "{%14},"
-        "{%15, %16},"
-        "{%17},"
-        "{%18, %19};\n"
-        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(d0), "f"(d1), "f"(d2), "f"(d3),
-          "r"(sfa0), "h"(kZero), "h"(kZero), "r"(sfb0), "h"(kZero), "h"(kZero));
-  }
-
-  cudaTriggerProgrammaticLaunchCompletion();
-
-  const int m0 = qk * 2;
-  const int m1 = m0 + 1;
-  const auto store = [&](int row_m, int col_n, float acc_val) {
-    float val = __fmul_rn(alpha[row_m], acc_val);
-    if constexpr (kResidual) {
-      val = __fadd_rn(val, c[(static_cast<std::int64_t>(row_m) * ldc) + col_n]);
-    }
-    if constexpr (kBf16Out) {
-      static_cast<__nv_bfloat16*>(d)[(static_cast<std::int64_t>(row_m) * ldd) + col_n] =
-          __float2bfloat16_rn(val);
-    } else {
-      static_cast<float*>(d)[(static_cast<std::int64_t>(row_m) * ldd) + col_n] = val;
-    }
-  };
-  if (m0 < m) {
-    if (r0_ok) store(m0, r0, d0);
-    if (r1_ok) store(m0, r1, d2);
-  }
-  if (m1 < m) {
-    if (r0_ok) store(m1, r0, d1);
-    if (r1_ok) store(m1, r1, d3);
-  }
-#endif
-}
-
-template <bool kResidual, bool kBf16Out>
-int LaunchNarrowVector(const Gemm& g, cudaStream_t stream) {
-  const dim3 grid(static_cast<unsigned>((g.n + (kNarrowWarps * 16) - 1) / (kNarrowWarps * 16)));
-  const dim3 block(kNarrowWarps * 32);
-  const bool cold = (static_cast<std::uint64_t>(g.n) * (static_cast<std::uint64_t>(g.k) / 2U)) >
-                    (4ULL << 20);
-  auto fn = Nvfp4BlockScaledVectorKernel<kResidual, kBf16Out>;
-  cudaLaunchAttribute attr{};
-  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr.val.programmaticStreamSerializationAllowed = 1;
-  cudaLaunchConfig_t config{};
-  config.gridDim = grid;
-  config.blockDim = block;
-  config.stream = stream;
-  config.attrs = &attr;
-  config.numAttrs = 1;
-  const cudaError_t err = cudaLaunchKernelEx(
-      &config, fn, g.m, g.n, g.k, static_cast<const std::uint8_t*>(g.a),
-      static_cast<const std::uint8_t*>(g.a_scales), static_cast<const std::uint8_t*>(g.b),
-      static_cast<const std::uint8_t*>(g.b_scales), g.alpha, g.c, g.ldc, g.d, g.ldd, cold);
-  return err == cudaSuccess ? 0 : -static_cast<int>(err);
-}
-
 }  // namespace
 
 bool Available() { return true; }
 
 std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out) {
   if (residual && bf16_out) return 0;
-  if (m >= 1 && m <= kNarrowMaxM && k > 0 && k % static_cast<int>(kKMultiple) == 0 && n > 0 &&
-      n % 4 == 0)
-    return 0;
   const Device dev = DeviceOf();
   static const float kAny = 0.0F;
   const Gemm g{.m = m,
@@ -372,13 +194,6 @@ int Run(const Gemm& gemm, void* stream) {
   if (gemm.c != nullptr && gemm.bf16_out) return 1;
   if (gemm.bf16_out && (gemm.n % 8 != 0 || gemm.ldd % 8 != 0)) return 1;
   auto* s = static_cast<cudaStream_t>(stream);
-  if (gemm.m >= 1 && gemm.m <= kNarrowMaxM && gemm.k > 0 &&
-      gemm.k % static_cast<int>(kKMultiple) == 0 && gemm.n > 0 && gemm.n % 4 == 0) {
-    if (dev.major < 12) return 1;
-    if (gemm.c != nullptr) return LaunchNarrowVector<true, false>(gemm, s);
-    return gemm.bf16_out ? LaunchNarrowVector<false, true>(gemm, s)
-                         : LaunchNarrowVector<false, false>(gemm, s);
-  }
   if (gemm.c != nullptr) return RunOf<Residual>(gemm, dev, s);
   return gemm.bf16_out ? RunOf<PlainBf16>(gemm, dev, s) : RunOf<Plain>(gemm, dev, s);
 }

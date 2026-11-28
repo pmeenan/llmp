@@ -690,7 +690,7 @@ TEST_F(Fp4GemmTest, Bf16OutputAndBf16GluMatchF32Reference) {
   constexpr std::uint64_t rows = 65;
   const DeviceWeight w = Weight(k, n, 1, rng);
   // 1. Plain FP4 GEMM BF16 output matches F32 output rounded to BF16 RNE
-  // across both narrow-M (1..4, Nvfp4BlockScaledVectorKernel) and wide-M (65).
+  // across both narrow-M (1..4) and wide-M (65).
   for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{4}, rows}) {
     SCOPED_TRACE(std::format("bf16 out rows {}", r));
     const float* x = Upload(Values(k * r, rng));
