@@ -1260,6 +1260,67 @@ TEST_F(DecodeGpuTest, AffineDensePipeMatchesTileAndSupportsBf16InOut) {
   }
 }
 
+TEST_F(DecodeGpuTest, ConvertInputPermutedMatchesScalarAcrossSmallAndLargeK) {
+  for (const bool f16 : {false, true}) {
+    // Exercises small K (default SMEM), unaligned K (scalar SMEM path),
+    // Llama-70B K=8192 (16 KiB SMEM) and K=28672 (56 KiB opt-in SMEM),
+    // and K=65536 (> 99 KiB SMEM, falling back to ConvertInputKernel).
+    for (const std::uint32_t k : {128U, 131U, 8192U, 28672U, 65536U}) {
+      const std::uint32_t rows = (k >= 28672U) ? 4U : 7U;
+      SCOPED_TRACE(std::format("f16={} k={} rows={}", f16, k, rows));
+      const Inputs x = MakeInputs(rows, k, rng_);
+      std::vector<std::uint32_t> order(k);
+      std::iota(order.begin(), order.end(), 0U);
+      std::shuffle(order.begin(), order.end(), rng_);
+      // Exercise out-of-bounds order entries (must write +0.0).
+      order[0] = k;
+      order[k - 1U] = k + 7U;
+      if (k > 19U) order[17] = k + 1U;
+
+      // Build reference by permuting on the host and running unpermuted ConvertInput.
+      std::vector<float> x_perm_host(static_cast<std::size_t>(rows) * k);
+      for (std::uint32_t t = 0U; t < rows; ++t) {
+        const float* xr = x.row(t);
+        float* dst = x_perm_host.data() + (static_cast<std::size_t>(t) * k);
+        for (std::uint32_t i = 0U; i < k; ++i) {
+          dst[i] = order[i] < k ? xr[order[i]] : 0.0F;
+        }
+      }
+      const Buffer d_x_perm(x_perm_host);
+      const Buffer d_order(order);
+      const std::size_t out_bytes = static_cast<std::size_t>(rows) * k * sizeof(std::uint16_t);
+      const Buffer d_ref(out_bytes);
+      const Buffer d_got(out_bytes);
+
+      ASSERT_TRUE(decode::LaunchConvertInput({.x = d_x_perm.as<float>(),
+                                              .rows = rows,
+                                              .x_stride = k,
+                                              .k = k,
+                                              .order = nullptr,
+                                              .out = d_ref.as<void>(),
+                                              .f16 = f16},
+                                             nullptr)
+                      .has_value());
+      ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                              .rows = rows,
+                                              .x_stride = x.stride,
+                                              .k = k,
+                                              .order = d_order.as<std::uint32_t>(),
+                                              .out = d_got.as<void>(),
+                                              .f16 = f16},
+                                             nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto ref = d_ref.Get<std::uint16_t>();
+      const auto got = d_got.Get<std::uint16_t>();
+      ASSERT_EQ(got.size(), ref.size());
+      ASSERT_EQ(std::memcmp(got.data(), ref.data(), out_bytes), 0)
+          << "permuted ConvertInput not bit-identical to scalar reference";
+    }
+  }
+}
+
 TEST_F(DecodeGpuTest, AffineDensePipeWideMTileMatchesTileAndLargeShape) {
   if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
   // Exercises BM=256 (rows >= 512 and grid_m * grid_n >= 96: 3 * 36 = 108 blocks)

@@ -6639,6 +6639,18 @@ __global__ void __launch_bounds__(256) GatherPairsKernel(const GatherPairsArgs a
   }
 }
 
+__device__ __forceinline__ uint4 LoadDequantCode128(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  uint4 out;
+  asm volatile("ld.global.cs.L2::256B.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+               : "l"(ptr));
+  return out;
+#else
+  return __ldcs(reinterpret_cast<const uint4*>(ptr));
+#endif
+}
+
 template <class T>
 __global__ void __launch_bounds__(256)
     DequantAffine4RowsKernel(const DequantRowsArgs a, const std::uint32_t group_shift,
@@ -6675,9 +6687,9 @@ __global__ void __launch_bounds__(256)
                            scale_elem),
           scale_elem);
     }
-    const uint4 codes = __ldg(reinterpret_cast<const uint4*>(
+    const uint4 codes = LoadDequantCode128(
         a.w.data + (static_cast<std::uint64_t>(row) * a.w.row_bytes) +
-        (static_cast<std::uint64_t>(tx) << 4U)));
+        (static_cast<std::uint64_t>(tx) << 4U));
     const std::uint32_t words[4] = {codes.x, codes.y, codes.z, codes.w};
     auto* const dst = reinterpret_cast<uint4*>(out + (static_cast<std::uint64_t>(r) * a.w.k) +
                                                (static_cast<std::uint64_t>(tx) << 5U));
@@ -6871,6 +6883,82 @@ __global__ void __launch_bounds__(256) DequantRowsKernel(const DequantRowsArgs a
 }
 
 template <class T>
+__global__ void __launch_bounds__(256) ConvertInputPermutedKernel(const ConvertInputArgs a) {
+  extern __shared__ std::uint16_t smem[];
+  auto* const out = static_cast<T*>(a.out);
+  const bool vec4_in = (a.k & 3U) == 0U && (a.x_stride & 3U) == 0U &&
+                       ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) == 0U);
+  const bool vec8_out = (a.k & 7U) == 0U &&
+                        ((reinterpret_cast<std::uintptr_t>(a.order) & 15U) == 0U) &&
+                        ((reinterpret_cast<std::uintptr_t>(out) & 15U) == 0U);
+  for (std::uint32_t t = blockIdx.x; t < a.rows; t += gridDim.x) {
+    const float* const x = a.x + (static_cast<std::uint64_t>(t) * a.x_stride);
+    if (vec4_in) {
+      const std::uint32_t n4 = a.k >> 2U;
+      const auto* const x4 = reinterpret_cast<const float4*>(x);
+      auto* const s2 = reinterpret_cast<uint2*>(smem);
+      for (std::uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = __ldg(x4 + i);
+        s2[i] = make_uint2(decode::PackPair<T>(v.x, v.y), decode::PackPair<T>(v.z, v.w));
+      }
+    } else {
+      for (std::uint32_t i = threadIdx.x; i < a.k; i += blockDim.x) {
+        const T v = FromFloat<T>(__ldg(x + i));
+        std::uint16_t bits = 0U;
+        std::memcpy(&bits, &v, sizeof(bits));
+        smem[i] = bits;
+      }
+    }
+    __syncthreads();
+    T* const o = out + (static_cast<std::uint64_t>(t) * a.k);
+    if (vec8_out) {
+      const std::uint32_t n8 = a.k >> 3U;
+      const auto* const ord4 = reinterpret_cast<const uint4*>(a.order);
+      auto* const o4 = reinterpret_cast<uint4*>(o);
+      const auto load_s = [&](std::uint32_t c) -> std::uint32_t {
+        return c < a.k ? static_cast<std::uint32_t>(smem[c]) : 0U;
+      };
+      for (std::uint32_t i = threadIdx.x; i < n8; i += blockDim.x) {
+        const uint4 ord0 = __ldg(ord4 + (i * 2U));
+        const uint4 ord1 = __ldg(ord4 + (i * 2U) + 1U);
+        const std::uint32_t p0 = load_s(ord0.x) | (load_s(ord0.y) << 16U);
+        const std::uint32_t p1 = load_s(ord0.z) | (load_s(ord0.w) << 16U);
+        const std::uint32_t p2 = load_s(ord1.x) | (load_s(ord1.y) << 16U);
+        const std::uint32_t p3 = load_s(ord1.z) | (load_s(ord1.w) << 16U);
+        o4[i] = make_uint4(p0, p1, p2, p3);
+      }
+    } else {
+      auto* const o16 = reinterpret_cast<std::uint16_t*>(o);
+      for (std::uint32_t i = threadIdx.x; i < a.k; i += blockDim.x) {
+        const std::uint32_t c = __ldg(a.order + i);
+        o16[i] = c < a.k ? smem[c] : std::uint16_t{0};
+      }
+    }
+    if (t + gridDim.x < a.rows) __syncthreads();
+  }
+}
+
+template <class T>
+std::uint32_t ConvertPermutedOptin() {
+  static std::atomic<int> cache[16] = {};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return 0U;
+  if (device < 16) {
+    const int v = cache[device].load(std::memory_order_relaxed);
+    if (v != 0) return v > 0 ? static_cast<std::uint32_t>(v) : 0U;
+  }
+  int optin = 0;
+  const bool ok =
+      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
+          cudaSuccess &&
+      optin > 0 &&
+      cudaFuncSetAttribute(ConvertInputPermutedKernel<T>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, optin) == cudaSuccess;
+  if (device < 16) cache[device].store(ok ? optin : -1, std::memory_order_relaxed);
+  return ok ? static_cast<std::uint32_t>(optin) : 0U;
+}
+
+template <class T>
 __global__ void __launch_bounds__(256) ConvertInputKernel(const ConvertInputArgs a) {
   T* out = static_cast<T*>(a.out);
   const bool vec4 = a.order == nullptr && (a.k & 3U) == 0U && (a.x_stride & 3U) == 0U &&
@@ -6963,12 +7051,28 @@ Status LaunchDequantRows(const DequantRowsArgs& a, Stream stream) {
 
 Status LaunchConvertInput(const ConvertInputArgs& a, Stream stream) {
   if (a.k == 0 || a.rows == 0) return {};
+  auto* s = static_cast<cudaStream_t>(stream);
+  if (a.order != nullptr) {
+    const std::uint64_t smem_bytes = static_cast<std::uint64_t>(a.k) * sizeof(std::uint16_t);
+    const std::uint32_t max_smem =
+        a.f16 ? ConvertPermutedOptin<__half>() : ConvertPermutedOptin<__nv_bfloat16>();
+    if (smem_bytes <= max_smem) {
+      const unsigned grid_x = min(a.rows, 65535U);
+      if (a.f16) {
+        ConvertInputPermutedKernel<__half>
+            <<<grid_x, 256, static_cast<std::size_t>(smem_bytes), s>>>(a);
+      } else {
+        ConvertInputPermutedKernel<__nv_bfloat16>
+            <<<grid_x, 256, static_cast<std::size_t>(smem_bytes), s>>>(a);
+      }
+      return Launched("llmp.decode.convert_input");
+    }
+  }
   const bool vec4 = a.order == nullptr && (a.k & 3U) == 0U && (a.x_stride & 3U) == 0U &&
                     ((reinterpret_cast<std::uintptr_t>(a.x) & 15U) == 0U) &&
                     ((reinterpret_cast<std::uintptr_t>(a.out) & 7U) == 0U);
   const std::uint32_t items = vec4 ? (a.k >> 2U) : a.k;
   const dim3 grid(min((items + 255U) / 256U, 64U), min(a.rows, 65535U));
-  auto* s = static_cast<cudaStream_t>(stream);
   if (a.f16) {
     ConvertInputKernel<__half><<<grid, 256, 0, s>>>(a);
   } else {

@@ -749,7 +749,9 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
 
 std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs) {
   if (k == 0 || outputs == 0) return 0;
-  const std::uint64_t fit = std::max<std::uint64_t>(kDequantSliceBytes / (k * 2) / 64 * 64, 64);
+  const std::uint64_t slice_bytes =
+      AffineDeviceArch() == 121U ? kDequantSliceBytesSm121 : kDequantSliceBytes;
+  const std::uint64_t fit = std::max<std::uint64_t>(slice_bytes / (k * 2) / 64 * 64, 64);
   return std::min(outputs, fit);
 }
 std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
