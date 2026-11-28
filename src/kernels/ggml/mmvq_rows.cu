@@ -1677,27 +1677,17 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
                          int device, cudaStream_t stream) {
   constexpr int kBlockSize = 256;
   if (k >= 256 && (k & 15) == 0 && (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U) {
-    auto launch_pdl = [&](auto out_rows_tag) {
-      constexpr int kOutRows = decltype(out_rows_tag)::value;
-      const unsigned int blocks = static_cast<unsigned int>((n + kOutRows - 1) / kOutRows);
-      if (k <= 1024) {
-        LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, kOutRows, 64>, blocks, 64,
-                               device, stream, weights, input, dst, k, n);
-      } else if (k < 4096) {
-        LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, kOutRows, 128>, blocks, 128,
-                               device, stream, weights, input, dst, k, n);
-      } else {
-        LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, kOutRows, 256>, blocks, 256,
-                               device, stream, weights, input, dst, k, n);
-      }
-    };
     if constexpr (kRows >= 2 && kRows <= 4) {
       if (n >= 2048) {
-        launch_pdl(std::integral_constant<int, 4>{});
+        LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize>,
+                               static_cast<unsigned int>((n + 3) / 4), kBlockSize, device, stream,
+                               weights, input, dst, k, n);
         return;
       }
     }
-    launch_pdl(std::integral_constant<int, 2>{});
+    LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 2, kBlockSize>,
+                           static_cast<unsigned int>((n + 1) / 2), kBlockSize, device, stream,
+                           weights, input, dst, k, n);
     return;
   }
   if ((n & 7) == 0 && n >= 32768 && k >= 4096) {

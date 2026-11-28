@@ -828,10 +828,9 @@ constexpr int kExpertGemvOutputs = kGlu ? kExpertGemvRows / 2 : kExpertGemvRows;
 
 // Whether a wave of `tokens` tokens, each choosing `used` of `experts`,
 // takes the expert-major form: from 2 tokens on (C2/C4 decode and multi-token
-// verify waves), GemvExperts caches quantized x in dynamic SMEM whenever 3
-// CTAs/SM fit in the 48 KiB default SMEM budget (or for >4 tokens up to
-// kGemvMaxSmemBytes) and deduplicates shared experts across tokens instead of
-// Gemv's evict-first loads preventing L2 reuse.
+// verify waves), GemvExperts uses 0 B dynamic SMEM for <= 4 tokens and
+// deduplicates shared experts across tokens instead of Gemv's evict-first
+// loads preventing L2 reuse.
 constexpr std::int64_t kMoeGemvExpertMajorTokens = 2;
 constexpr double kMoeGemvSharedReads = 0.05;
 // LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS (ops_ext.h): 0 this policy.
@@ -1762,8 +1761,7 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
   if (auto checked = CheckMoeGemv(node); !checked) {
     return checked;
   }
-  const std::size_t block_smem = ggml_cuda_info().devices[launch.device()].smpb;
-  return launch.Run(base::Bytes(0), [node, block_smem](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const bool sep_scales = IsMoeGemvSeparateScales(node);
     const bool relu2 = IsMoeGemvRelu2(node);
     const bool glu = IsMoeGemvSwiglu(node);
@@ -1823,19 +1821,20 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
       const int max_m = std::min<int>(static_cast<int>(expert_grid.y),
                                       pair_tokens ? 2 : (small_match ? 4 : kMatched));
       const std::size_t smem = static_cast<std::size_t>(max_m) * per_x_smem;
-      const bool use_smem =
-          (3U * smem <= block_smem) || (!small_match && smem <= kGemvMaxSmemBytes);
+      const bool use_smem = !small_match && smem <= kGemvMaxSmemBytes;
       const ggml_cuda_kernel_launch_params p(tiled, dim3(256), use_smem ? smem : 0,
                                              context.stream());
       auto launch_experts = [&](auto glu_tag, auto tile_tag, auto match_tag) {
         constexpr bool kG = decltype(glu_tag)::value;
         constexpr int kT = decltype(tile_tag)::value;
         constexpr int kM = decltype(match_tag)::value;
-        if (use_smem) {
-          ggml_cuda_kernel_launch(GemvExperts<kG, kT, kM, true>, p, a);
-        } else {
-          ggml_cuda_kernel_launch(GemvExperts<kG, kT, kM, false>, p, a);
+        if constexpr (kM > 4) {
+          if (use_smem) {
+            ggml_cuda_kernel_launch(GemvExperts<kG, kT, kM, true>, p, a);
+            return;
+          }
         }
+        ggml_cuda_kernel_launch(GemvExperts<kG, kT, kM, false>, p, a);
       };
       if (glu) {
         if (single_tile) {
