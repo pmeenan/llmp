@@ -216,9 +216,10 @@ struct Args {
   // kRows: the ids, and a flag set when one is outside the weight.
   const std::int32_t* ids = nullptr;
   std::int32_t* bad = nullptr;
-  // kVectorGlu and kGroupedGlu: ir::GluKind's value and kSwiGluClamp's limit.
+  // kVectorGlu and kGroupedGlu: ir::GluKind's value and kSwiGluClamp/kSwiGluSoftcap limits.
   std::uint8_t glu = 0;
   float limit = 0.0f;
+  float up_limit = 0.0f;
   // kGroupedGlu (NVFP4 ungated kRelu2): optional per-group F32 scalar scale
   // (length `experts_count`), applied after RowScale and before ReLU^2.
   const float* up_scale = nullptr;

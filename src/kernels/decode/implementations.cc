@@ -1032,13 +1032,16 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
   if (w.encoding == DecoderEncoding(DecoderId::kAffineSplit) &&
       w.layout == DecoderLayout(DecoderId::kAffineSplit))
     return true;
+  if (w.encoding == Encoding::kMxfp8 &&
+      (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms))
+    return true;
   return w.encoding == Encoding::kNvfp4 &&
          (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms);
 }
 // fused.mul_mat_id_glu (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T])
-// -> [F, U, T] (Q35FUSE): one format for both weights, an unswapped SwiGLU
-// (affine) or ungated Relu2 (NVFP4), the grouped product's geometry, and only
-// where screened (GroupedGluScreened).
+// -> [F, U, T] (Q35FUSE): one format for both weights, an unswapped GLU
+// (affine SwiGLU, MXFP8 SwiGLU/SwiGluSoftcap, or NVFP4 ungated Relu2), the
+// grouped product's geometry, and only where screened (GroupedGluScreened).
 bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
   if (Operand(q, 5) != nullptr) return false;
@@ -1055,8 +1058,17 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (!gate || !up || !x || !ids) return false;
   if (!GroupedGluScreened(*gate, q.arch)) return false;
   const bool is_nvfp4 = gate->encoding == Encoding::kNvfp4;
-  if (is_nvfp4 ? (p.glu.kind != ir::GluKind::kRelu2) : (p.glu.kind != ir::GluKind::kSwiGlu))
-    return false;
+  const bool is_mxfp8 = gate->encoding == Encoding::kMxfp8;
+  const bool glu_ok = [&] {
+    if (is_nvfp4) return p.glu.kind == ir::GluKind::kRelu2;
+    if (is_mxfp8) {
+      if (p.glu.kind == ir::GluKind::kSwiGlu) return true;
+      return p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.limit) &&
+             p.glu.limit > 0.0f && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f;
+    }
+    return p.glu.kind == ir::GluKind::kSwiGlu;
+  }();
+  if (!glu_ok) return false;
   if (up_scale != nullptr) {
     if (!is_nvfp4 || up_scale->encoding != Encoding::kF32 || up_scale->layout != Layout::kDense ||
         !Packed(*up_scale, 4))
@@ -1082,8 +1094,12 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
        up->params.group != gate->params.group || up->params.zero_point != gate->params.zero_point ||
        up->params.symmetric != gate->params.symmetric))
     return false;
+  const DecoderId gate_decoder =
+      is_mxfp8 ? (gate->layout == Layout::kScaleAtoms ? DecoderId::kMxfp8Atoms
+                                                      : DecoderId::kMxfp8Split)
+               : DecoderId::kAffineSplit;
   if (!is_nvfp4 && ids->ne[1] < kGroupedGluMinRows &&
-      GroupedVectorRows(DecoderId::kAffineSplit, static_cast<std::uint32_t>(gate->ne[0])) == 0)
+      GroupedVectorRows(gate_decoder, static_cast<std::uint32_t>(gate->ne[0])) == 0)
     return false;
   if (gate->ne[2] > 4096 || gate->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 ||
       ids->ne[3] != 1 || x->ne[0] != gate->ne[0] || x->ne[1] != ids->ne[1] ||
@@ -1478,6 +1494,7 @@ const std::vector<Declared>& Table() {
         // only (AcceptsGroupedGlu: GroupedGluScreened); RunGroupedGlu takes
         // any MMA decoder but act-order for a screen to declare it.
         if (static_cast<Template>(j) == Template::kGroupedGlu && id != DecoderId::kAffineSplit &&
+            id != DecoderId::kMxfp8Split && id != DecoderId::kMxfp8Atoms &&
             id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
           continue;
         if ((static_cast<Template>(j) == Template::kFp4Gemm ||

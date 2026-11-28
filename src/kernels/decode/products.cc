@@ -1934,16 +1934,34 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   if (!(p.format == p.up_format)) return Refused("grouped glu: the gate and up formats differ");
   static_assert(static_cast<std::uint8_t>(ir::GluKind::kRelu2) == 7U,
                 "decode_nvfp4.cu LaunchNvfp4GroupedGlu checks a.glu == 7U for kRelu2");
+  static_assert(static_cast<std::uint8_t>(ir::GluKind::kSwiGluSoftcap) == 5U,
+                "templates.cuh Glu checks kind == 5 for kSwiGluSoftcap");
   const bool nvfp4_relu2 = (*id == DecoderId::kNvfp4Split || *id == DecoderId::kNvfp4Atoms) &&
                            p.glu == static_cast<std::uint8_t>(ir::GluKind::kRelu2);
+  const bool glu_ok = [&] {
+    if (nvfp4_relu2) return true;
+    switch (static_cast<ir::GluKind>(p.glu)) {
+      case ir::GluKind::kSwiGlu:
+      case ir::GluKind::kGeGluErf:
+      case ir::GluKind::kGeGluTanh:
+        return true;
+      case ir::GluKind::kSwiGluClamp:
+        return std::isfinite(p.limit) && p.limit > 0.0f;
+      case ir::GluKind::kSwiGluSoftcap:
+        return std::isfinite(p.limit) && p.limit > 0.0f && std::isfinite(p.up_limit) &&
+               p.up_limit > 0.0f;
+      default:
+        return false;
+    }
+  }();
   const bool vector_rows = (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= 4;
-  if ((!nvfp4_relu2 && p.glu != 0) || (nvfp4_relu2 && p.rows_hint < kGroupedGluMinRows) ||
+  if (!glu_ok || (nvfp4_relu2 && p.rows_hint < kGroupedGluMinRows) ||
       (!nvfp4_relu2 && !vector_rows && p.rows_hint < kGroupedGluMinRows) ||
       p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)) ||
       (p.up_scale != nullptr && (!nvfp4_relu2 || !Aligned(p.up_scale, alignof(float)))))
     return Refused(
-        std::format("grouped glu: SwiGLU (or NVFP4 Relu2) from {} rows (or 1-4 vector rows) with "
-                    "an up table",
+        std::format("grouped glu: supported GLU (or NVFP4 Relu2) from {} rows (or 1-4 vector rows) "
+                    "with an up table",
                     kGroupedGluMinRows));
   const std::uint64_t k = p.format.shape.ne[0];
   const std::uint64_t n = p.format.shape.ne[1];
@@ -2022,6 +2040,8 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.rows = vector_rows ? static_cast<std::uint32_t>(p.rows_hint) : 0U;
   a.grouped_vector = p.force_vector;
   a.glu = p.glu;
+  a.limit = p.limit;
+  a.up_limit = p.up_limit;
   a.up_scale = p.up_scale;
   const auto launch = LauncherFor(*id, Template::kGroupedGlu);
   if (launch == nullptr) return Refused("grouped glu: the decoder has no GLU pipe");

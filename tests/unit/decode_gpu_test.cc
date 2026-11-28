@@ -7556,4 +7556,116 @@ TEST_F(DecodeGpuTest, AffineGroupedPipeBm128TileListBitExactOn512Experts) {
   }
 }
 
+TEST_F(DecodeGpuTest, Mxfp8GroupedGluSwiGluSoftcapMatchesSeparate) {
+  constexpr std::uint64_t kExperts = 4;
+  constexpr std::uint64_t kUsed = 2;
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kOut = 128;
+  constexpr float kGateCap = 20.0f;
+  constexpr float kUpCap = 20.0f;
+
+  std::vector<std::unique_ptr<DeviceWeight>> gate_w;
+  std::vector<std::unique_ptr<DeviceWeight>> up_w;
+  std::vector<decode::Operand> h_gate;
+  std::vector<decode::Operand> h_up;
+  gate_w.reserve(kExperts);
+  up_w.reserve(kExperts);
+  for (std::uint64_t e = 0; e < kExperts; ++e) {
+    gate_w.push_back(Upload(MakeWeight(DecoderId::kMxfp8Split, kK, kOut, 1, rng_)));
+    up_w.push_back(Upload(MakeWeight(DecoderId::kMxfp8Split, kK, kOut, 1, rng_)));
+    h_gate.push_back(*decode::OperandOf(gate_w.back()->weight()));
+    h_up.push_back(*decode::OperandOf(up_w.back()->weight()));
+  }
+  const Buffer d_gate(h_gate);
+  const Buffer d_up(h_up);
+
+  // Verify both vector decode rows (1, 2, 4) and 64-row pipe tiles (20).
+  for (const std::uint64_t tokens : {1ULL, 2ULL, 4ULL, 20ULL}) {
+    const bool vec_mode = tokens <= 4ULL;
+    const Inputs x = MakeInputs(tokens, kK, rng_);
+    std::vector<std::vector<std::int32_t>> by_e_rows(kExperts);
+    std::vector<std::vector<std::int32_t>> by_e_out(kExperts);
+    for (std::uint64_t t = 0; t < tokens; ++t) {
+      for (std::uint64_t s = 0; s < kUsed; ++s) {
+        const std::uint64_t e = (t * 3 + s) % kExperts;
+        by_e_rows[e].push_back(static_cast<std::int32_t>(t));
+        by_e_out[e].push_back(static_cast<std::int32_t>((t * kUsed) + s));
+      }
+    }
+    std::vector<std::int32_t> offsets(kExperts + 1, 0);
+    std::vector<std::int32_t> pair_rows;
+    std::vector<std::int32_t> pair_out;
+    for (std::uint64_t e = 0; e < kExperts; ++e) {
+      offsets[e + 1] = offsets[e] + static_cast<std::int32_t>(by_e_rows[e].size());
+      pair_rows.insert(pair_rows.end(), by_e_rows[e].begin(), by_e_rows[e].end());
+      pair_out.insert(pair_out.end(), by_e_out[e].begin(), by_e_out[e].end());
+    }
+    const Buffer d_offsets(offsets);
+    const Buffer d_rows(pair_rows);
+    const Buffer d_out(pair_out);
+
+    const std::uint64_t pairs = pair_rows.size();
+    const Buffer y_gate(pairs * kOut * sizeof(float));
+    const Buffer y_up(pairs * kOut * sizeof(float));
+    const Buffer y_glu(pairs * kOut * sizeof(float));
+
+    decode::GroupedProduct base{};
+    base.format = gate_w[0]->weight().format;
+    base.experts = d_gate.as<decode::Operand>();
+    base.experts_count = kExperts;
+    base.first = 0;
+    base.outputs = kOut;
+    base.offsets = d_offsets.as<std::int32_t>();
+    base.pair_rows = d_rows.as<std::int32_t>();
+    base.pair_out = d_out.as<std::int32_t>();
+    base.pairs = pairs;
+    base.x = x.device->as<float>();
+    base.x_rows = tokens;
+    base.x_stride = x.stride;
+    base.y = y_gate.as<float>();
+    base.y_rows = pairs;
+    base.y_stride = kOut;
+    base.rows_hint = tokens;
+    base.force_vector = vec_mode;
+    base.tile_form = vec_mode ? 0U : 2U;
+
+    ASSERT_TRUE(decode::RunGrouped(base, nullptr).has_value());
+    auto up_p = base;
+    up_p.experts = d_up.as<decode::Operand>();
+    up_p.y = y_up.as<float>();
+    ASSERT_TRUE(decode::RunGrouped(up_p, nullptr).has_value());
+
+    auto glu_p = base;
+    glu_p.y = y_glu.as<float>();
+    glu_p.up_experts = d_up.as<decode::Operand>();
+    glu_p.up_format = up_w[0]->weight().format;
+    glu_p.glu = static_cast<std::uint8_t>(ir::GluKind::kSwiGluSoftcap);
+    glu_p.limit = kGateCap;
+    glu_p.up_limit = kUpCap;
+    const auto r_glu = decode::RunGroupedGlu(glu_p, nullptr);
+    ASSERT_TRUE(r_glu.has_value()) << r_glu.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto gv = y_gate.Get<float>();
+    const auto uv = y_up.Get<float>();
+    const auto got = y_glu.Get<float>();
+    ASSERT_EQ(got.size(), gv.size());
+    const float inv_g = 1.0f / kGateCap;
+    const float inv_u = 1.0f / kUpCap;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const float sig = 1.0f / (1.0f + std::exp(-gv[i]));
+      const float gc = kGateCap * std::tanh(gv[i] * inv_g);
+      const float uc = kUpCap * std::tanh(uv[i] * inv_u);
+      const float want = (gc * sig) * uc;
+      EXPECT_NEAR(got[i], want, (1e-5f * std::abs(want)) + 1e-6f)
+          << "tokens=" << tokens << " i=" << i;
+    }
+
+    // Invalid softcap limits are refused.
+    auto bad = glu_p;
+    bad.up_limit = 0.0f;
+    EXPECT_FALSE(decode::RunGroupedGlu(bad, nullptr).has_value());
+  }
+}
+
 }  // namespace

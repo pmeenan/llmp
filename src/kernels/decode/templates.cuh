@@ -93,8 +93,9 @@ __device__ __forceinline__ float WarpSum(float v) {
 
 __device__ __forceinline__ float Silu(float g) { return g / (1.0f + expf(-g)); }
 
-// ir::GluKind: kSwiGlu 0, kGeGluErf 1, kGeGluTanh 2, kSwiGluClamp 3.
-__device__ __forceinline__ float Glu(std::uint8_t kind, float g, float u, float limit) {
+// ir::GluKind: kSwiGlu 0, kGeGluErf 1, kGeGluTanh 2, kSwiGluClamp 3, kSwiGluSoftcap 5.
+__device__ __forceinline__ float Glu(std::uint8_t kind, float g, float u, float limit,
+                                     float up_limit = 0.0f) {
   switch (kind) {
     case 1:
       return 0.5f * g * (1.0f + erff(g * 0.70710678118654752f)) * u;
@@ -104,6 +105,12 @@ __device__ __forceinline__ float Glu(std::uint8_t kind, float g, float u, float 
       const float gc = fminf(g, limit);
       const float uc = fminf(fmaxf(u, -limit), limit);
       return Silu(gc) * uc;
+    }
+    case 5: {
+      const float sig = 1.0f / (1.0f + expf(-g));
+      const float gc = limit * tanhf(g * (1.0f / limit));
+      const float uc = up_limit * tanhf(u * (1.0f / up_limit));
+      return (gc * sig) * uc;
     }
     default:
       return Silu(g) * u;
@@ -1449,11 +1456,20 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorKernel(con
 
 __device__ __forceinline__ float GgmlFastSwiGlu(float g, float u);
 
-// Fused gate + up + SwiGLU over a resident expert worklist at 1 to 4 decode
+__device__ __forceinline__ float GroupedGluEval(const Args& a, float g, float u) {
+  if (a.glu == 0U) return GgmlFastSwiGlu(g, u);
+  return Glu(a.glu, g, u, a.limit, a.up_limit);
+}
+
+constexpr bool SupportedGroupedGlu(std::uint8_t glu) {
+  return glu == 0U || glu == 1U || glu == 2U || glu == 3U || glu == 5U;
+}
+
+// Fused gate + up + GLU over a resident expert worklist at 1 to 4 decode
 // tokens: each warp reads x once per segment for both weights and writes
-// GgmlFastSwiGlu(gate, up), bit-identical to separate GroupedVectorKernel
-// launches followed by GGML SwiGLU.
-template <class D, int Cols>
+// GroupedGluEval(a, gate, up), bit-identical to separate GroupedVectorKernel
+// launches followed by the GLU.
+template <class D, int Cols, int kGluMode = -1>
 __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(const Args a) {
   const std::uint32_t e = blockIdx.y;
   const Operand w = a.experts[e];
@@ -1534,7 +1550,15 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(
         out = static_cast<std::uint32_t>(po);
       }
       if (lane == 0 && out < a.y_rows) {
-        a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = GgmlFastSwiGlu(gs, us);
+        float val;
+        if constexpr (kGluMode == 0) {
+          val = GgmlFastSwiGlu(gs, us);
+        } else if constexpr (kGluMode == 5) {
+          val = Glu(5U, gs, us, a.limit, a.up_limit);
+        } else {
+          val = GroupedGluEval(a, gs, us);
+        }
+        a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = val;
       }
     }
   }
@@ -2067,7 +2091,7 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
       }
       if (out >= a.y_rows) return;
       a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] =
-          GgmlFastSwiGlu(gs * RowScale(w, a.first + n), us * RowScale(w2, a.first2 + n));
+          GroupedGluEval(a, gs * RowScale(w, a.first + n), us * RowScale(w2, a.first2 + n));
     };
 #pragma unroll
     for (int mt = 0; mt < kMt; ++mt) {
@@ -2623,9 +2647,15 @@ Status LaunchGroupedVectorForm(const Args& a, Stream stream) {
 
 template <class D, int Cols>
 Status LaunchGroupedVectorGluForm(const Args& a, Stream stream) {
-  GroupedVectorGluKernel<D, Cols>
-      <<<dim3(Blocks(a.outputs, kGroupedVecWarps), a.experts_count), kGroupedVecWarps * 32, 0,
-         static_cast<cudaStream_t>(stream)>>>(a);
+  const dim3 grid(Blocks(a.outputs, kGroupedVecWarps), a.experts_count);
+  auto* const s = static_cast<cudaStream_t>(stream);
+  if (a.glu == 0U) {
+    GroupedVectorGluKernel<D, Cols, 0><<<grid, kGroupedVecWarps * 32, 0, s>>>(a);
+  } else if (a.glu == 5U) {
+    GroupedVectorGluKernel<D, Cols, 5><<<grid, kGroupedVecWarps * 32, 0, s>>>(a);
+  } else {
+    GroupedVectorGluKernel<D, Cols, -1><<<grid, kGroupedVecWarps * 32, 0, s>>>(a);
+  }
   return Launched("llmp.decode.grouped_glu");
 }
 
@@ -2667,7 +2697,7 @@ Status LaunchGrouped(const Args& a, Stream stream) {
 // decoders are refused, with nothing queued.
 template <class D>
 Status LaunchGroupedGlu(const Args& a, Stream stream) {
-  if (a.rows >= 1 && a.rows <= 4 && a.experts2 != nullptr && a.glu == 0 &&
+  if (a.rows >= 1 && a.rows <= 4 && a.experts2 != nullptr && SupportedGroupedGlu(a.glu) &&
       (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()))) {
     if (a.rows == 1) return LaunchGroupedVectorGluForm<D, 1>(a, stream);
     if (a.rows == 2) return LaunchGroupedVectorGluForm<D, 2>(a, stream);
@@ -2678,8 +2708,8 @@ Status LaunchGroupedGlu(const Args& a, Stream stream) {
     (void)stream;
     return std::unexpected("grouped glu: the decoder has no MMA form");
   } else {
-    if (a.tile_rows != 64 || a.experts2 == nullptr || a.glu != 0)
-      return std::unexpected("grouped glu: 64-row tiles, an up table and a SwiGLU only");
+    if (a.tile_rows != 64 || a.experts2 == nullptr || !SupportedGroupedGlu(a.glu))
+      return std::unexpected("grouped glu: 64-row tiles, an up table and a supported GLU only");
     GroupedPipeKernel<D, true><<<dim3(Blocks(a.outputs, kPipeN / 2), a.experts_count,
                                       GroupedPipeSplit(a.pairs, a.experts_count)),
                                  kPipeThreads, 0, static_cast<cudaStream_t>(stream)>>>(a);

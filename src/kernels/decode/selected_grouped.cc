@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -684,6 +685,8 @@ class ResidentCall final : public SelectedCall {
 struct GluGeometry {
   Geometry gate, up;
   std::uint8_t glu = 0;
+  float limit = 0.0f;
+  float up_limit = 0.0f;
   TensorRef up_scale;
   std::uint64_t up_scale_bytes = 0;
 };
@@ -751,6 +754,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                        .up_experts = up_,
                        .up_format = one,
                        .glu = geometry_.glu,
+                       .limit = geometry_.limit,
+                       .up_limit = geometry_.up_limit,
                        .up_scale = route_.second_scales_out},
                       stream.handle);
     if (!result) return fail(result.error());
@@ -882,9 +887,16 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
   const auto dec = DecoderOf(inputs[0].desc.format);
   const bool nvfp4_relu2 = (dec == DecoderId::kNvfp4Split || dec == DecoderId::kNvfp4Atoms) &&
                            p.glu.kind == ir::GluKind::kRelu2;
-  if ((!nvfp4_relu2 && p.glu.kind != ir::GluKind::kSwiGlu) || p.glu.swapped || p.scale_input ||
-      p.hidden != inputs[0].desc.ne(1))
-    return Reject("grouped GLU takes an unswapped SwiGLU (or NVFP4 Relu2) over the gate's outputs");
+  const bool supported_glu =
+      nvfp4_relu2 || p.glu.kind == ir::GluKind::kSwiGlu || p.glu.kind == ir::GluKind::kGeGluErf ||
+      p.glu.kind == ir::GluKind::kGeGluTanh ||
+      (p.glu.kind == ir::GluKind::kSwiGluClamp && std::isfinite(p.glu.limit) &&
+       p.glu.limit > 0.0f) ||
+      (p.glu.kind == ir::GluKind::kSwiGluSoftcap && std::isfinite(p.glu.limit) &&
+       p.glu.limit > 0.0f && std::isfinite(p.glu.up_limit) && p.glu.up_limit > 0.0f);
+  if (!supported_glu || p.glu.swapped || p.scale_input || p.hidden != inputs[0].desc.ne(1))
+    return Reject(
+        "grouped GLU takes a supported unswapped GLU (or NVFP4 Relu2) over the gate's outputs");
   auto gate = ShapeOf(inputs[0], inputs[2], inputs[3], outputs[0], true);
   if (!gate) return std::unexpected(gate.error());
   auto up = ShapeOf(inputs[1], inputs[2], inputs[3], outputs[0], true);
@@ -910,6 +922,8 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
   return GluGeometry{.gate = *gate,
                      .up = *up,
                      .glu = static_cast<std::uint8_t>(p.glu.kind),
+                     .limit = p.glu.limit,
+                     .up_limit = p.glu.up_limit,
                      .up_scale = up_scale,
                      .up_scale_bytes = up_scale_bytes};
 }
@@ -922,7 +936,7 @@ class ResidentSource final : public SelectedSource {
     hash.Update(
         "direct-weight-parts;device-route-worklist;compact-active-experts;"
         "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair;"
-        "nvfp4-relu2-up-scale");
+        "nvfp4-relu2-up-scale;mxfp8-glu-softcap");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));

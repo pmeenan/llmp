@@ -14110,4 +14110,131 @@ TEST_F(GgmlExtOpsTest, SsmChunkFusedDtMatchesUnfused) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, BlockMixMultiCtaSmemAndTanhGateMixPdlMatchReference) {
+  constexpr float kEps = 1e-6f;
+  auto block_mix_ref = [](const std::vector<float>& entries, const std::vector<float>& partial,
+                          const std::vector<float>& queries, std::size_t w, std::size_t n_entries,
+                          std::size_t q, std::size_t rows) {
+    const std::size_t total_n = n_entries + (partial.empty() ? 0U : 1U);
+    std::vector<double> out(w * q * rows, 0.0);
+    const double inv_w = 1.0 / static_cast<double>(w);
+    const double inv_sqrt_w = 1.0 / std::sqrt(static_cast<double>(w));
+    for (std::size_t r = 0; r < rows; ++r) {
+      std::vector<double> inv_rms(total_n, 0.0);
+      std::vector<std::vector<double>> dots(q, std::vector<double>(total_n));
+      auto entry_at = [&](std::size_t i, std::size_t c) -> double {
+        if (i < n_entries) {
+          return static_cast<double>(entries[((r * n_entries) + i) * w + c]);
+        }
+        return static_cast<double>(partial[(r * w) + c]);
+      };
+      for (std::size_t i = 0; i < total_n; ++i) {
+        double ss = 0.0;
+        for (std::size_t c = 0; c < w; ++c) {
+          const double x = entry_at(i, c);
+          ss += x * x;
+          for (std::size_t k = 0; k < q; ++k) {
+            dots[k][i] += x * static_cast<double>(queries[(k * w) + c]);
+          }
+        }
+        inv_rms[i] = 1.0 / std::sqrt((ss * inv_w) + kEps);
+      }
+      std::vector<std::vector<double>> w_eff(q, std::vector<double>(total_n));
+      for (std::size_t k = 0; k < q; ++k) {
+        double m = -1e300;
+        std::vector<double> sc(total_n);
+        for (std::size_t i = 0; i < total_n; ++i) {
+          sc[i] = dots[k][i] * inv_rms[i] * inv_sqrt_w;
+          m = std::max(m, sc[i]);
+        }
+        double sum = 0.0;
+        for (std::size_t i = 0; i < total_n; ++i) sum += std::exp(sc[i] - m);
+        for (std::size_t i = 0; i < total_n; ++i) {
+          w_eff[k][i] = (std::exp(sc[i] - m) / sum) * inv_rms[i];
+        }
+      }
+      for (std::size_t k = 0; k < q; ++k) {
+        for (std::size_t c = 0; c < w; ++c) {
+          double acc = 0.0;
+          for (std::size_t i = 0; i < total_n; ++i) {
+            acc += w_eff[k][i] * entry_at(i, c);
+          }
+          out[(((r * q) + k) * w) + c] = acc;
+        }
+      }
+    }
+    return out;
+  };
+
+  // Inkling width w=2304, n_entries=5 + partial (total_n=6): exercises the
+  // 4-CTA cluster path on sm_90+ (rows <= 4) and opt-in SMEM on sm_86+, plus
+  // rows=6 (non-cluster) for bit-exact row-invariance.
+  constexpr std::size_t kW = 2304;
+  constexpr std::size_t kN = 5;
+  constexpr std::size_t kMaxRows = 6;
+  const std::vector<float> e_all = Normal(17001, kW * kN * kMaxRows, 0.8f);
+  const std::vector<float> p_all = Normal(17002, kW * kMaxRows, 0.8f);
+  for (const std::size_t q : {std::size_t{1}, std::size_t{3}}) {
+    const std::vector<float> qv = Normal(17010U + q, kW * q, 0.5f);
+    std::vector<float> row0_ref_bits;
+    for (const std::size_t rows :
+         {std::size_t{6}, std::size_t{4}, std::size_t{2}, std::size_t{1}}) {
+      const std::vector<float> e_sub(e_all.begin(),
+                                     e_all.begin() + static_cast<std::ptrdiff_t>(kW * kN * rows));
+      const std::vector<float> p_sub(p_all.begin(),
+                                     p_all.begin() + static_cast<std::ptrdiff_t>(kW * rows));
+      ggml_tensor* te = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                                 static_cast<std::int64_t>(kN),
+                                                 static_cast<std::int64_t>(rows)),
+                              e_sub);
+      ggml_tensor* tq = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                                 static_cast<std::int64_t>(q)),
+                              qv);
+      ggml_tensor* tp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                                 static_cast<std::int64_t>(rows)),
+                              p_sub);
+      ggml_tensor* out = Place(kg::BlockMix(c(), te, tq, kEps, tp));
+      ASSERT_TRUE(kg::CheckBlockMix(out));
+      Launched(kg::RunBlockMix(launch(), out), "block_mix");
+      const auto got = Download(out);
+      const auto want = block_mix_ref(e_sub, p_sub, qv, kW, kN, q, rows);
+      ExpectNmse(got, want, 1e-10, "block_mix w=2304");
+      const std::size_t row0_elems = kW * q;
+      if (row0_ref_bits.empty()) {
+        row0_ref_bits.assign(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(row0_elems));
+      } else {
+        for (std::size_t i = 0; i < row0_elems; ++i) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got[i]),
+                    std::bit_cast<std::uint32_t>(row0_ref_bits[i]))
+              << "block_mix row-invariance mismatch q=" << q << " rows=" << rows << " i=" << i;
+        }
+      }
+    }
+  }
+
+  // TanhGateMix PDL: both vec4 (n=4608) and scalar tail (n=37).
+  for (const std::int64_t n : {std::int64_t{4608}, std::int64_t{37}}) {
+    const auto sz_n = static_cast<std::size_t>(n);
+    const std::vector<float> xv = Normal(17100U + sz_n, sz_n, 1.0f);
+    const std::vector<float> mv = Normal(17200U + sz_n, sz_n, 1.0f);
+    const std::vector<float> fv = Normal(17300U + sz_n, sz_n, 1.0f);
+    const std::vector<float> gv = Normal(17400U + sz_n, sz_n, 1.0f);
+    ggml_tensor* tx = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, n), xv);
+    ggml_tensor* tm = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, n), mv);
+    ggml_tensor* tf = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, n), fv);
+    ggml_tensor* tg = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, n), gv);
+    ggml_tensor* out = Place(kg::TanhGateMix(c(), tx, tm, tf, tg));
+    ASSERT_TRUE(kg::CheckTanhGateMix(out));
+    Launched(kg::RunTanhGateMix(launch(), out), "tanh_gate_mix");
+    const auto got = Download(out);
+    std::vector<double> want(sz_n);
+    for (std::size_t i = 0; i < sz_n; ++i) {
+      want[i] = (static_cast<double>(xv[i]) -
+                 std::tanh(static_cast<double>(fv[i])) * static_cast<double>(xv[i])) +
+                std::tanh(static_cast<double>(gv[i])) * static_cast<double>(mv[i]);
+    }
+    ExpectNmse(got, want, 1e-11, "tanh_gate_mix");
+  }
+}
+
 }  // namespace
