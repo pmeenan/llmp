@@ -6366,6 +6366,7 @@ TEST(PlannerPatternCoverageTest, GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOw
 TEST(PlannerPatternCoverageTest, GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence) {
   auto implementations = Everything();
   implementations.push_back(Fake("t.chunk", Any(ir::Fused(FusedKind::kGdnChunk))));
+  implementations.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
   const auto registry = Registry(std::move(implementations));
   constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
   for (const bool grouped : {false, true}) {
@@ -6452,6 +6453,7 @@ TEST(PlannerPatternCoverageTest, GdnChunkFoldsAPrefillConvolutionIntoTheRecurren
 TEST(PlannerPatternCoverageTest, GdnChunkGateFoldsTheGatedNormIntoTheRecurrence) {
   auto implementations = Everything();
   implementations.push_back(Fake("t.chunk", Any(ir::Fused(FusedKind::kGdnChunk))));
+  implementations.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
   const auto registry = Registry(std::move(implementations));
   constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
   for (const bool silu : {false, true}) {
@@ -6527,6 +6529,7 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul) 
     return impl.operation == ir::Primitive(Op::kMatMul);
   });
   implementations.push_back(Fake("t.chunk", Any(ir::Fused(FusedKind::kGdnChunk))));
+  implementations.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
   ex::Implementation mm_bf16 = Fake("t.mm.bf16", Any(ir::Primitive(Op::kMatMul)));
   mm_bf16.capability->product_arithmetic = [](const ex::CapabilityQuery&) {
     return ir::ProductArithmetic::kBf16F32;
@@ -6587,6 +6590,91 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul) 
       }
     }
     EXPECT_TRUE(saw_bf16_chunk);
+    EXPECT_TRUE(saw_bf16_mm);
+  }
+}
+
+TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesMultiOwnerConcatTree) {
+  auto implementations = Everything();
+  std::erase_if(implementations, [](const ex::Implementation& impl) {
+    return impl.operation == ir::Primitive(Op::kMatMul);
+  });
+  implementations.push_back(Fake("t.chunk", Any(ir::Fused(FusedKind::kGdnChunk))));
+  implementations.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
+  ex::Implementation mm_bf16 = Fake("t.mm.bf16", Any(ir::Primitive(Op::kMatMul)));
+  mm_bf16.capability->product_arithmetic = [](const ex::CapabilityQuery&) {
+    return ir::ProductArithmetic::kBf16F32;
+  };
+  implementations.push_back(std::move(mm_bf16));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
+  for (const std::size_t owners : {std::size_t{2}, std::size_t{4}, std::size_t{6}, std::size_t{9}}) {
+    SCOPED_TRACE(std::format("owners {}", owners));
+    ir::Builder b;
+    const TensorId w = b.Weight(F32({4, ch}), W(0));
+    const TensorId nw = b.Weight(F32({d}), W(1));
+    const TensorId wo = b.Weight(F32({d * hv, d}), W(2));
+    const ir::GdnChunkParams cp{
+        .conv = {.eps = 1e-6F, .scale = 0.5F, .qk_channels = 2 * hk * d, .head = d},
+        .gate = 2,
+        .norm_eps = 1e-5F};
+    std::vector<TensorId> flats;
+    flats.reserve(owners);
+    for (std::size_t s = 0; s < owners; ++s) {
+      const TensorId r = b.Input(F32({ch, n}));
+      const TensorId gate = b.Input(F32({1, hv, n, 1}));
+      const TensorId beta = b.Input(F32({1, hv, n, 1}));
+      const TensorId zin = b.Input(F32({d, hv, n, 1}));
+      const TensorId history =
+          b.State(F32({3 * ch, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>(2 * s)});
+      const TensorId state = b.State(
+          F32({d * d * hv, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * s) + 1)});
+      const ir::Outputs ran = b.Fused(
+          FusedKind::kGdnChunk,
+          std::array{r, history, w, gate, beta, b.Reshape(state, ir::ShapeOf({d, d, hv, 1})), zin,
+                     nw},
+          cp);
+      flats.push_back(b.Reshape(ran[0], ir::ShapeOf({d * hv, n})));
+      b.Output(ran[1]);
+    }
+    // Join with an 8-ary chunked concat tree (matches JoinSegmentOutputs).
+    std::vector<TensorId> level = std::move(flats);
+    while (level.size() > 1) {
+      std::vector<TensorId> next;
+      for (std::size_t first = 0; first < level.size(); first += 8) {
+        const std::size_t end = std::min(first + 8, level.size());
+        TensorId acc = level[first];
+        for (std::size_t k = first + 1; k < end; ++k) acc = b.Concat(acc, level[k], 1);
+        next.push_back(acc);
+      }
+      level = std::move(next);
+    }
+    const TensorId proj = b.MatMul(wo, level.front());
+    b.Output(proj);
+    const auto g = Finish(b);
+    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    auto rewritten =
+        ApplyPatternTable(std::span(FindPattern("gdn_chunk_bf16_out"), 1), g, view, nullptr);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    EXPECT_EQ(std::ranges::count(rewritten->applied, "gdn_chunk_bf16_out", &Applied::pattern), 1);
+    std::size_t bf16_chunks = 0;
+    std::size_t bf16_concats = 0;
+    bool saw_bf16_mm = false;
+    for (const ir::Node& node : rewritten->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kGdnChunk)) {
+        EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding, Encoding::kBF16);
+        ++bf16_chunks;
+      } else if (node.key == ir::Primitive(Op::kConcat)) {
+        EXPECT_EQ(rewritten->graph.tensor(node.out[0]).format.encoding, Encoding::kBF16);
+        ++bf16_concats;
+      } else if (node.key == ir::Primitive(Op::kMatMul)) {
+        saw_bf16_mm =
+            rewritten->graph.tensor(node.src[1]).format.encoding == Encoding::kBF16 &&
+            node.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kBf16F32;
+      }
+    }
+    EXPECT_EQ(bf16_chunks, owners);
+    EXPECT_EQ(bf16_concats, owners - 1);
     EXPECT_TRUE(saw_bf16_mm);
   }
 }

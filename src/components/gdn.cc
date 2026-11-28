@@ -60,6 +60,7 @@
 #include <string_view>
 #include <vector>
 
+#include "components/attention_core.h"
 #include "components/component.h"
 #include "components/defs.h"
 #include "components/step.h"
@@ -391,9 +392,20 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     b.SetJoined();
   }
   // The recurrence's inputs, its run and its state's store, per owner; the
-  // gates' products are joined (made at the first owner's).
+  // gates' products are joined (made at the first owner's). When several owners
+  // share a wave with at least one multi-row segment (prefill or mixed), emit
+  // each owner's gated output norm right after its recurrence so gdn_chunk_gate
+  // and gdn_chunk_bf16_out fire per owner, then join the 2-D [d*hv, n] outputs
+  // along dim 1 (fusable into one llmp.concat_rows pass). All-1-row decode
+  // waves keep the dim-2 concat before the norm so gdn_owners fuses the cohort.
+  const bool per_owner_gate =
+      f.stream_needed && !one &&
+      std::ranges::any_of(segments, [](const SegmentRows& seg) { return seg.rows > 1; });
+  const ir::UnaryFn gate_fn =
+      in.params.Name("output_gate") == "silu" ? ir::UnaryFn::kSilu : ir::UnaryFn::kSigmoid;
   ir::TensorId gate{};
   ir::TensorId beta{};
+  ir::TensorId z{};
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
@@ -433,6 +445,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       gate = b.Reshape(gate, Shape({1, d.hv, rows, 1}));
       beta = b.Unary(b.Reshape(b.MatMul(w(kBeta), in_stream), Shape({1, d.hv, rows, 1})),
                      ir::UnaryFn::kSigmoid);
+      if (per_owner_gate) {
+        z = b.Reshape(b.MatMul(w(kGate), in_stream), Shape({d.d, d.hv, rows, 1}));
+      }
     }
     b.SetOwner(static_cast<std::uint8_t>(s));
     if (seg_verify) {
@@ -450,19 +465,28 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.d * d.hv, 1}));
       b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
     }
-    outputs.push_back(ran[0]);
+    if (per_owner_gate) {
+      const ir::TensorId normed = b.Mul(b.RmsNorm(ran[0], d.eps), w(kNorm));
+      const ir::TensorId gated = b.Mul(normed, b.Unary(rows_of(z, s, 2), gate_fn));
+      outputs.push_back(b.Reshape(gated, Shape({d.d * d.hv, n})));
+    } else {
+      outputs.push_back(ran[0]);
+    }
     b.SetJoined();
   }
   if (!f.stream_needed) return FragmentOut{.stream = x};
-  ir::TensorId out = outputs.front();
-  for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
-  // The gated norm: each head's RMS norm times the weight and its declared gate.
-  const ir::TensorId normed = b.Mul(b.RmsNorm(out, d.eps), w(kNorm));
-  const ir::TensorId z = b.Reshape(b.MatMul(w(kGate), in_stream), Shape({d.d, d.hv, rows, 1}));
-  const ir::TensorId gated =
-      b.Mul(normed, b.Unary(z, in.params.Name("output_gate") == "silu" ? ir::UnaryFn::kSilu
-                                                                       : ir::UnaryFn::kSigmoid));
-  ir::TensorId projected = b.MatMul(w(kOutput), b.Reshape(gated, Shape({d.d * d.hv, rows})));
+  ir::TensorId projected{};
+  if (per_owner_gate) {
+    projected = b.MatMul(w(kOutput), JoinSegmentOutputs(b, outputs));
+  } else {
+    ir::TensorId out = outputs.front();
+    for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
+    // The gated norm: each head's RMS norm times the weight and its declared gate.
+    const ir::TensorId normed = b.Mul(b.RmsNorm(out, d.eps), w(kNorm));
+    z = b.Reshape(b.MatMul(w(kGate), in_stream), Shape({d.d, d.hv, rows, 1}));
+    const ir::TensorId gated = b.Mul(normed, b.Unary(z, gate_fn));
+    projected = b.MatMul(w(kOutput), b.Reshape(gated, Shape({d.d * d.hv, rows})));
+  }
   if (d.placement == "sandwich") {
     projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));
   }

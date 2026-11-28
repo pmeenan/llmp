@@ -3002,6 +3002,27 @@ TEST(ComponentsQwen38Test, FoldedParametersForwardAsTheirRawDerivations) {
   // head's), the MTP embedding's two (twice) and A.
   EXPECT_GE(roles, 12U);
 }
+TEST(ComponentsQwen38Test, MultiOwnerGdnPrefillAndJoinSegmentOutputsMatchReference) {
+  const std::array<std::uint64_t, 2> cells{1, 1};
+  auto ref = Gdn();
+  ref.params.push_back(P("output_gate", N("silu")));
+  std::ranges::sort(ref.params, {}, &Param::name);
+  auto in = MakeInstance(ref, kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in) << (in ? "" : in.error());
+  for (const std::size_t owners : {std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{5},
+                                   std::size_t{8}, std::size_t{9}}) {
+    SCOPED_TRACE(std::format("owners {}", owners));
+    Step step;
+    step.shape.segments.reserve(owners);
+    for (std::size_t s = 0; s < owners; ++s) {
+      step.shape.segments.push_back(Seg(static_cast<std::uint8_t>(s),
+                                        static_cast<std::uint32_t>(2 + (s % 3)), 0, 256, 1));
+    }
+    const std::vector<Step> steps{std::move(step)};
+    Compare(*in, GdnFormats(Encoding::kF32), cells, steps, kTolerance, kTolerance, {}, kGdnRanges);
+  }
+}
+
 TEST(ComponentsQwen38Test, PromptRowsFollowActualF32MaskGeometry) {
   auto target = TargetSpec(Sources().modelopt_cutlass, fx::Form::kCutlass);
   ASSERT_TRUE(target) << target.error();

@@ -12262,6 +12262,30 @@ TEST_F(GgmlExtOpsTest, ConcatRowsAndConcatBf16MatchReference) {
   for (std::size_t i = 0; i < expected.size(); ++i) {
     EXPECT_EQ(got_bf16[i].bits, ggml_fp32_to_bf16(expected[i]).bits) << "bf16 i=" << i;
   }
+
+  // BF16 -> BF16 single-pass concat (both vectorized width % 8 == 0 and scalar fallback).
+  for (const std::int64_t bw : {std::int64_t{256}, std::int64_t{258}}) {
+    std::vector<ggml_tensor*> bsegs(4);
+    std::vector<ggml_bf16_t> bexpected;
+    for (std::size_t s = 0; s < 4; ++s) {
+      std::vector<ggml_bf16_t> host(static_cast<std::size_t>(bw * seg_rows[s]));
+      for (std::size_t i = 0; i < host.size(); ++i) {
+        host[i] = ggml_fp32_to_bf16(static_cast<float>((i * 5 + s * 17) % 23 - 11) * 0.25f);
+      }
+      bexpected.insert(bexpected.end(), host.begin(), host.end());
+      bsegs[s] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, bw, seg_rows[s]), host);
+    }
+    auto* bc0 = Place(ggml_concat(c(), bsegs[0], bsegs[1], 1));
+    auto* bc1 = Place(ggml_concat(c(), bc0, bsegs[2], 1));
+    auto* bc2 = Place(ggml_concat(c(), bc1, bsegs[3], 1));
+    const std::array<ggml_tensor*, 3> bf16_in_nodes{bc0, bc1, bc2};
+    ASSERT_TRUE(kg::RunConcatRows(launch(), bf16_in_nodes, false).has_value());
+    const auto got = Download<ggml_bf16_t>(bc2);
+    ASSERT_EQ(got.size(), bexpected.size());
+    for (std::size_t i = 0; i < bexpected.size(); ++i) {
+      EXPECT_EQ(got[i].bits, bexpected[i].bits) << "bf16_in width=" << bw << " i=" << i;
+    }
+  }
 }
 
 TEST_F(GgmlExtOpsTest, NormAddNormBf16MatchesSeparateOps) {

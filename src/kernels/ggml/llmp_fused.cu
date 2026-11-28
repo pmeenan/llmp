@@ -3174,7 +3174,7 @@ std::expected<void, KernelFailure> RunRmsNormScaleMulBf16(LaunchContext& launch,
 }
 
 struct ConcatSegs {
-  const float* src[8];
+  const void* src[8];
   std::int64_t row_off[8];
   std::int64_t row_end[8];
   int count;
@@ -3208,7 +3208,7 @@ __global__ void __launch_bounds__(256)
   int s = 0;
   while (s + 1 < segs.count && row >= segs.row_end[s]) ++s;
   const std::int64_t local_row = row - segs.row_off[s];
-  const float* in = segs.src[s] + local_row * width;
+  const float* in = static_cast<const float*>(segs.src[s]) + local_row * width;
   if constexpr (kBf16) {
     auto* out = static_cast<nv_bfloat16*>(dst) + row * width;
     for (int i = static_cast<int>(threadIdx.x); i < width; i += 256) {
@@ -3222,31 +3222,66 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+__global__ void __launch_bounds__(256)
+    ConcatRowsBf16Vec8Kernel(ConcatSegs segs, void* __restrict__ dst, int n8) {
+  const std::int64_t row = blockIdx.x;
+  int s = 0;
+  while (s + 1 < segs.count && row >= segs.row_end[s]) ++s;
+  const std::int64_t local_row = row - segs.row_off[s];
+  const auto* in8 = reinterpret_cast<const uint4*>(segs.src[s]) + local_row * n8;
+  auto* out8 = reinterpret_cast<uint4*>(dst) + row * n8;
+  for (int i = static_cast<int>(threadIdx.x); i < n8; i += 256) {
+    out8[i] = in8[i];
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    ConcatRowsBf16ScalarKernel(ConcatSegs segs, void* __restrict__ dst, int width) {
+  const std::int64_t row = blockIdx.x;
+  int s = 0;
+  while (s + 1 < segs.count && row >= segs.row_end[s]) ++s;
+  const std::int64_t local_row = row - segs.row_off[s];
+  const auto* in = static_cast<const std::uint16_t*>(segs.src[s]) + local_row * width;
+  auto* out = static_cast<std::uint16_t*>(dst) + row * width;
+  for (int i = static_cast<int>(threadIdx.x); i < width; i += 256) {
+    out[i] = in[i];
+  }
+}
+
 std::expected<void, KernelFailure> RunConcatRows(LaunchContext& launch,
                                                  std::span<ggml_tensor* const> nodes, bool bf16) {
   if (auto checked = CheckConcatRows(nodes, bf16); !checked) return checked;
   const std::size_t concats = bf16 ? nodes.size() - 1 : nodes.size();
+  const bool in_bf16 = nodes[0]->type == GGML_TYPE_BF16;
   ConcatSegs segs{};
   segs.count = static_cast<int>(concats + 1);
   std::int64_t off = 0;
-  bool vec4 = (nodes[0]->ne[0] % 4 == 0);
+  bool vec = in_bf16 ? (nodes[0]->ne[0] % 8 == 0) : (nodes[0]->ne[0] % 4 == 0);
   const auto add_seg = [&](int idx, const ggml_tensor* t) {
-    segs.src[idx] = static_cast<const float*>(t->data);
+    segs.src[idx] = t->data;
     segs.row_off[idx] = off;
     off += t->ne[1];
     segs.row_end[idx] = off;
-    vec4 = vec4 && ((reinterpret_cast<std::uintptr_t>(t->data) & 15U) == 0);
+    vec = vec && ((reinterpret_cast<std::uintptr_t>(t->data) & 15U) == 0);
   };
   add_seg(0, nodes[0]->src[0]);
   for (std::size_t k = 0; k < concats; ++k) add_seg(static_cast<int>(k + 1), nodes[k]->src[1]);
   ggml_tensor* dst = nodes.back();
-  const std::uintptr_t dst_align = bf16 ? 7U : 15U;
-  vec4 = vec4 && ((reinterpret_cast<std::uintptr_t>(dst->data) & dst_align) == 0);
+  const std::uintptr_t dst_align = (!in_bf16 && bf16) ? 7U : 15U;
+  vec = vec && ((reinterpret_cast<std::uintptr_t>(dst->data) & dst_align) == 0);
   const int width = static_cast<int>(dst->ne[0]);
   const unsigned rows = static_cast<unsigned>(dst->ne[1]);
-  return launch.Run(base::Bytes(0), [segs, dst, bf16, vec4, width,
+  return launch.Run(base::Bytes(0), [segs, dst, in_bf16, bf16, vec, width,
                                      rows](ggml_backend_cuda_context& ctx) {
-    if (vec4) {
+    if (in_bf16) {
+      if (vec) {
+        ConcatRowsBf16Vec8Kernel<<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width >> 3);
+      } else {
+        ConcatRowsBf16ScalarKernel<<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width);
+      }
+      return;
+    }
+    if (vec) {
       if (bf16) {
         ConcatRowsVec4Kernel<true><<<rows, 256, 0, ctx.stream()>>>(segs, dst->data, width >> 2);
       } else {

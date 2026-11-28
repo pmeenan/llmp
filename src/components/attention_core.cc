@@ -213,11 +213,28 @@ double LogScaleRef(std::int64_t position, double floor, double alpha) {
 }
 
 ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> outputs) {
-  ir::TensorId joined = outputs.front();
-  for (std::size_t s = 1; s < outputs.size(); ++s) {
-    joined = b.Concat(joined, outputs[s], 1);
+  if (outputs.size() == 1) return outputs.front();
+  // lower.cc fuses a left-folded chain of up to 7 consecutive dim-1 concats
+  // (8 segments) into one single-pass llmp.concat_rows / llmp.concat_bf16
+  // kernel. For <= 8 segments, emit one left-folded chain; for > 8 segments,
+  // group into chunks of up to 8 so each chunk fuses to one pass and combine
+  // the chunk outputs recursively (O(S log_8 S) instead of O(S^2)).
+  constexpr std::size_t kMaxFusedSegments = 8;
+  std::vector<ir::TensorId> level(outputs.begin(), outputs.end());
+  while (level.size() > 1) {
+    std::vector<ir::TensorId> next;
+    next.reserve((level.size() + kMaxFusedSegments - 1) / kMaxFusedSegments);
+    for (std::size_t first = 0; first < level.size(); first += kMaxFusedSegments) {
+      const std::size_t end = std::min(first + kMaxFusedSegments, level.size());
+      ir::TensorId acc = level[first];
+      for (std::size_t s = first + 1; s < end; ++s) {
+        acc = b.Concat(acc, level[s], 1);
+      }
+      next.push_back(acc);
+    }
+    level = std::move(next);
   }
-  return joined;
+  return level.front();
 }
 
 ir::TensorId EmitHadamardRows(ir::Builder& b, StepContext& step, ir::TensorId t, std::uint64_t n) {

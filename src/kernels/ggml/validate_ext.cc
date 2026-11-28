@@ -2336,22 +2336,27 @@ bool ConcatRowsPairs(std::span<const ggml_tensor* const> nodes, bool bf16) {
   const std::size_t concats = bf16 ? nodes.size() - 1 : nodes.size();
   const ggml_tensor* first = nodes[0];
   if (first == nullptr || first->op != GGML_OP_CONCAT || first->op_params[0] != 1 ||
-      first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first) || first->ne[2] != 1 ||
-      first->ne[3] != 1)
+      !ggml_is_contiguous(first) || first->ne[2] != 1 || first->ne[3] != 1)
     return false;
+  const ggml_type elem_type = first->type;
+  if (bf16) {
+    if (elem_type != GGML_TYPE_F32) return false;
+  } else if (elem_type != GGML_TYPE_F32 && elem_type != GGML_TYPE_BF16) {
+    return false;
+  }
   const std::int64_t width = first->ne[0];
   if (width < 1 || width > INT32_MAX) return false;
   const auto leaf_ok = [&](const ggml_tensor* t) {
-    return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == width &&
+    return t != nullptr && t->type == elem_type && ggml_is_contiguous(t) && t->ne[0] == width &&
            t->ne[1] >= 1 && t->ne[2] == 1 && t->ne[3] == 1;
   };
   if (!leaf_ok(first->src[0]) || !leaf_ok(first->src[1])) return false;
   std::int64_t total_rows = first->src[0]->ne[1] + first->src[1]->ne[1];
   for (std::size_t k = 1; k < concats; ++k) {
     const ggml_tensor* c = nodes[k];
-    if (c == nullptr || c->op != GGML_OP_CONCAT || c->op_params[0] != 1 ||
-        c->type != GGML_TYPE_F32 || !ggml_is_contiguous(c) || c->ne[0] != width || c->ne[2] != 1 ||
-        c->ne[3] != 1 || c->src[0] != nodes[k - 1] || !leaf_ok(c->src[1]))
+    if (c == nullptr || c->op != GGML_OP_CONCAT || c->op_params[0] != 1 || c->type != elem_type ||
+        !ggml_is_contiguous(c) || c->ne[0] != width || c->ne[2] != 1 || c->ne[3] != 1 ||
+        c->src[0] != nodes[k - 1] || !leaf_ok(c->src[1]))
       return false;
     total_rows += c->src[1]->ne[1];
   }
@@ -2369,7 +2374,7 @@ bool ConcatRowsPairs(std::span<const ggml_tensor* const> nodes, bool bf16) {
 std::expected<void, KernelFailure> CheckConcatRows(std::span<const ggml_tensor* const> nodes,
                                                    bool bf16) {
   if (!ConcatRowsPairs(nodes, bf16))
-    return Rejected("llmp.concat_rows/bf16 requires a contiguous 2-D dim-1 F32 concat chain");
+    return Rejected("llmp.concat_rows/bf16 requires a contiguous 2-D dim-1 F32/BF16 concat chain");
   const std::size_t concats = bf16 ? nodes.size() - 1 : nodes.size();
   for (std::size_t k = 0; k < concats; ++k) {
     if (auto checked = CheckConcat(nodes[k]); !checked) return checked;

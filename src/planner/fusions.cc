@@ -2515,56 +2515,222 @@ std::optional<Match> GdnChunkGateMatch(const MatchContext& c, NodeId anchor) {
   return b.Finish({{anchor, 0}}, std::move(emit));
 }
 
-// gdn_chunk_bf16_out (round 3): a gated kGdnChunk whose F32 output feeds only
-// a MatMul (through optional Reshapes) whose incumbent already rounds its input
-// to BF16 RNE writes BF16 directly from the chunked kernel's gated-norm epilogue,
-// eliminating the standalone F32->BF16 ConvertInputKernel and halving epilogue
-// write traffic (bit-identical: both round F32 -> BF16 RNE).
-std::optional<Match> GdnChunkBf16OutMatch(const MatchContext& c, NodeId anchor) {
-  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kGdnChunk) || c.taken(anchor))
-    return std::nullopt;
-  const ir::Node& ch = c.node(anchor);
-  if (ch.nsrc != 8 || ch.nout != 2 || c.external(ch.out[0])) return std::nullopt;
-  const auto params = ch.Params<ir::GdnChunkParams>();
-  if (params.gate == 0) return std::nullopt;
-  const ir::TensorDesc& out0 = c.tensor(ch.out[0]);
-  if (out0.format.encoding != Encoding::kF32 || !ir::IsContiguous(out0)) return std::nullopt;
+namespace {
 
-  // Walk single-reader Reshape chain to a single MatMul consumer.
+struct GdnChunkBf16Chain {
+  std::vector<NodeId> chunks;
   std::vector<NodeId> reshapes;
-  TensorId cur = ch.out[0];
+  std::vector<NodeId> concats;
   NodeId mm_id{};
-  for (int depth = 0; depth < 4; ++depth) {
+  TensorId mm_input{};
+};
+
+// Collect one or more gated kGdnChunk nodes feeding a single MatMul (or
+// kMatMulAdd when `allow_matmul_add` is true) through optional Reshapes and an
+// optional Concat tree/chain of arbitrary arity.
+std::optional<GdnChunkBf16Chain> CollectGdnChunkBf16Chain(const MatchContext& c, NodeId anchor,
+                                                          bool allow_matmul_add) {
+  const auto valid_chunk = [&](NodeId id) {
+    if (!id.valid() || c.node(id).key != ir::Fused(FusedKind::kGdnChunk) || c.taken(id))
+      return false;
+    const ir::Node& ch = c.node(id);
+    if (ch.nsrc != 8 || ch.nout != 2 || c.external(ch.out[0])) return false;
+    if (ch.Params<ir::GdnChunkParams>().gate == 0) return false;
+    const ir::TensorDesc& out0 = c.tensor(ch.out[0]);
+    return out0.format.encoding == Encoding::kF32 && ir::IsContiguous(out0);
+  };
+  if (!valid_chunk(anchor)) return std::nullopt;
+
+  // Walk forward from `anchor` through single-reader Reshape/Concat nodes to
+  // find the consuming MatMul (or kMatMulAdd).
+  std::vector<NodeId> forward_reshapes;
+  bool saw_concat = false;
+  TensorId cur = c.node(anchor).out[0];
+  NodeId mm_id{};
+  const std::size_t limit = c.graph().nodes().size();
+  for (std::size_t step = 0; step < limit; ++step) {
     const auto reader = Only(c, cur);
     if (!reader || c.taken(*reader)) return std::nullopt;
     const ir::Node& rn = c.node(*reader);
     if (rn.key == Prim(Op::kReshape) && rn.nsrc == 1 && rn.src[0] == cur &&
         !c.external(rn.out[0])) {
-      reshapes.push_back(*reader);
+      if (!saw_concat) forward_reshapes.push_back(*reader);
       cur = rn.out[0];
       continue;
     }
-    if (rn.key == Prim(Op::kMatMul) && rn.nsrc == 2 && rn.src[1] == cur && Weight(c, rn.src[0])) {
+    if (rn.key == Prim(Op::kConcat) && rn.nsrc == 2 && (rn.src[0] == cur || rn.src[1] == cur) &&
+        !c.external(rn.out[0]) && c.tensor(rn.out[0]).format.encoding == Encoding::kF32 &&
+        ir::IsContiguous(c.tensor(rn.out[0]))) {
+      saw_concat = true;
+      cur = rn.out[0];
+      continue;
+    }
+    const bool is_mm = (rn.key == Prim(Op::kMatMul) && rn.nsrc == 2) ||
+                       (allow_matmul_add && rn.key == ir::Fused(FusedKind::kMatMulAdd) &&
+                        rn.nsrc == 3 && rn.src[2] != cur);
+    if (is_mm && rn.src[1] == cur && Weight(c, rn.src[0])) {
       mm_id = *reader;
       break;
     }
     return std::nullopt;
   }
   if (!mm_id.valid()) return std::nullopt;
-  const ir::Node& mm = c.node(mm_id);
+
+  GdnChunkBf16Chain chain;
+  chain.mm_id = mm_id;
+  chain.mm_input = cur;
+  if (!saw_concat) {
+    chain.chunks.push_back(anchor);
+    chain.reshapes = std::move(forward_reshapes);
+    return chain;
+  }
+
+  // Multi-owner: walk backward from `mm_input` through the Concat/Reshape tree
+  // and verify that every leaf is a valid gated kGdnChunk.
+  std::set<NodeId> seen;
+  std::vector<std::pair<TensorId, NodeId>> stack{{cur, mm_id}};
+  while (!stack.empty()) {
+    const auto [tid, consumer] = stack.back();
+    stack.pop_back();
+    if (!tid.valid() || c.external(tid) || Only(c, tid) != std::optional<NodeId>{consumer})
+      return std::nullopt;
+    const NodeId prod = Made(c, tid);
+    if (!prod.valid() || c.taken(prod) || !seen.insert(prod).second) return std::nullopt;
+    const ir::Node& pn = c.node(prod);
+    if (pn.key == Prim(Op::kReshape) && pn.nsrc == 1 && pn.out[0] == tid) {
+      chain.reshapes.push_back(prod);
+      stack.emplace_back(pn.src[0], prod);
+    } else if (pn.key == Prim(Op::kConcat) && pn.nsrc == 2 && pn.out[0] == tid &&
+               c.tensor(tid).format.encoding == Encoding::kF32 && ir::IsContiguous(c.tensor(tid))) {
+      chain.concats.push_back(prod);
+      stack.emplace_back(pn.src[0], prod);
+      stack.emplace_back(pn.src[1], prod);
+    } else if (valid_chunk(prod) && pn.out[0] == tid) {
+      chain.chunks.push_back(prod);
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (chain.chunks.empty()) return std::nullopt;
+  return chain;
+}
+
+bool CheckGdnChunkBf16Candidates(const MatchContext& c, const GdnChunkBf16Chain& chain) {
+  for (const NodeId ch_id : chain.chunks) {
+    const ir::Node& ch = c.node(ch_id);
+    ir::TensorDesc out0_bf16 = c.tensor(ch.out[0]);
+    out0_bf16.format.encoding = Encoding::kBF16;
+    out0_bf16.nb = ir::NaturalStrides(out0_bf16.format);
+    const std::array<const ir::TensorDesc*, 2> od = {&out0_bf16, &c.tensor(ch.out[1])};
+    if (!Has(c, ch.key, Descs(c, ch.sources()), od, ch.params)) return false;
+  }
+  for (const NodeId cat_id : chain.concats) {
+    const ir::Node& cat = c.node(cat_id);
+    auto to_bf16 = [&](TensorId t) {
+      ir::TensorDesc d = c.tensor(t);
+      d.format.encoding = Encoding::kBF16;
+      d.nb = ir::NaturalStrides(d.format);
+      d.view_of = {};
+      d.view_offset = 0;
+      return d;
+    };
+    const ir::TensorDesc s0 = to_bf16(cat.src[0]);
+    const ir::TensorDesc s1 = to_bf16(cat.src[1]);
+    const ir::TensorDesc o0 = to_bf16(cat.out[0]);
+    const std::array<const ir::TensorDesc*, 2> s = {&s0, &s1};
+    const std::array<const ir::TensorDesc*, 1> o = {&o0};
+    if (!Has(c, Prim(Op::kConcat), s, o, cat.params)) return false;
+  }
+  return true;
+}
+
+std::optional<Match> FinishGdnChunkBf16Chain(const MatchContext& c, const GdnChunkBf16Chain& chain,
+                                             std::optional<ir::ProductParams> override_mm_params) {
+  Building b(c);
+  std::vector<NodeId> ordered;
+  ordered.reserve(chain.chunks.size() + chain.reshapes.size() + chain.concats.size() + 1);
+  for (const NodeId id : chain.chunks) {
+    if (!b.Add(id)) return std::nullopt;
+    ordered.push_back(id);
+  }
+  for (const NodeId id : chain.reshapes) {
+    if (!b.Add(id)) return std::nullopt;
+    ordered.push_back(id);
+  }
+  for (const NodeId id : chain.concats) {
+    if (!b.Add(id)) return std::nullopt;
+    ordered.push_back(id);
+  }
+  if (!b.Add(chain.mm_id)) return std::nullopt;
+  ordered.push_back(chain.mm_id);
+
+  std::vector<TensorId> outs;
+  outs.reserve(chain.chunks.size() + 1);
+  for (const NodeId id : chain.chunks) outs.push_back(c.node(id).out[1]);
+  outs.push_back(c.node(chain.mm_id).out[0]);
+  if (!b.Closed(outs)) return std::nullopt;
+
+  std::ranges::sort(ordered);
+  std::vector<std::pair<NodeId, int>> places;
+  places.reserve(ordered.size());
+  for (std::size_t i = 0; i < ordered.size(); ++i) {
+    places.emplace_back(ordered[i], static_cast<int>(i));
+  }
+
+  auto emit = [ordered = std::move(ordered), override_mm_params](RewriteContext& r, int id) {
+    const ir::Graph& gr = r.original();
+    ir::Builder& bl = r.builder();
+    const NodeId nid = ordered.at(static_cast<std::size_t>(id));
+    const ir::Node& q = gr.node(nid);
+    ContextOf(r, q);
+    if (q.key == ir::Fused(FusedKind::kGdnChunk)) {
+      std::array<TensorId, 8> src{};
+      for (std::size_t i = 0; i < 8; ++i) src[i] = r.Map(q.src[i]);
+      ir::TensorDesc out0_bf16 = gr.tensor(q.out[0]);
+      out0_bf16.format.encoding = Encoding::kBF16;
+      out0_bf16.nb = ir::NaturalStrides(out0_bf16.format);
+      const std::array<ir::TensorDesc, 2> req = {out0_bf16, gr.tensor(q.out[1])};
+      const ir::Outputs out = bl.Emit(q.key, q.params, src, req);
+      r.Set(q.out[0], out[0]);
+      r.Set(q.out[1], out[1]);
+      return;
+    }
+    if (q.key == Prim(Op::kReshape)) {
+      r.Set(q.out[0], bl.Reshape(r.Map(q.src[0]), gr.tensor(q.out[0]).shape()));
+      return;
+    }
+    if (q.key == Prim(Op::kConcat)) {
+      r.Set(q.out[0], bl.Concat(r.Map(q.src[0]), r.Map(q.src[1]), q.Params<ir::ConcatParams>().dim));
+      return;
+    }
+    std::array<TensorId, 3> src{};
+    for (std::size_t i = 0; i < q.nsrc; ++i) src[i] = r.Map(q.src[i]);
+    const std::array<ir::TensorDesc, 1> req = {gr.tensor(q.out[0])};
+    const ir::ParamBytes params =
+        override_mm_params ? ir::ToBytes(*override_mm_params) : q.params;
+    r.Set(q.out[0], bl.Emit(q.key, params, std::span(src).first(q.nsrc), req)[0]);
+  };
+  return b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
+}
+
+}  // namespace
+
+// gdn_chunk_bf16_out (round 3): one or more gated kGdnChunk nodes whose F32
+// outputs feed only a MatMul (through optional Reshapes and Concat joins) whose
+// incumbent already rounds its input to BF16 RNE write BF16 directly from each
+// chunked kernel's gated-norm epilogue, eliminating the standalone F32->BF16
+// ConvertInputKernel and halving epilogue/concat traffic (bit-identical: both
+// round F32 -> BF16 RNE).
+std::optional<Match> GdnChunkBf16OutMatch(const MatchContext& c, NodeId anchor) {
+  auto chain = CollectGdnChunkBf16Chain(c, anchor, /*allow_matmul_add=*/false);
+  if (!chain) return std::nullopt;
+  const ir::Node& mm = c.node(chain->mm_id);
   if (c.view().IncumbentArithmetic(c.graph(), mm) != ir::ProductArithmetic::kBf16F32) {
     return std::nullopt;
   }
+  if (!CheckGdnChunkBf16Candidates(c, *chain)) return std::nullopt;
 
-  ir::TensorDesc out0_bf16 = out0;
-  out0_bf16.format.encoding = Encoding::kBF16;
-  out0_bf16.nb = ir::NaturalStrides(out0_bf16.format);
-  {
-    const std::array<const ir::TensorDesc*, 2> od = {&out0_bf16, &c.tensor(ch.out[1])};
-    if (!Has(c, ch.key, Descs(c, ch.sources()), od, ch.params)) return std::nullopt;
-  }
-
-  ir::TensorDesc mm_in_bf16 = c.tensor(cur);
+  ir::TensorDesc mm_in_bf16 = c.tensor(chain->mm_input);
   mm_in_bf16.format.encoding = Encoding::kBF16;
   mm_in_bf16.nb = ir::NaturalStrides(mm_in_bf16.format);
   mm_in_bf16.view_of = {};
@@ -2576,103 +2742,24 @@ std::optional<Match> GdnChunkBf16OutMatch(const MatchContext& c, NodeId anchor) 
     const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(mm.out[0])};
     if (!Has(c, Prim(Op::kMatMul), s, o, ir::ToBytes(mm_params))) return std::nullopt;
   }
-
-  Building b(c);
-  if (!b.Add(anchor)) return std::nullopt;
-  for (const NodeId r : reshapes) {
-    if (!b.Add(r)) return std::nullopt;
-  }
-  if (!b.Add(mm_id)) return std::nullopt;
-  const std::array<TensorId, 2> outs = {ch.out[1], mm.out[0]};
-  if (!b.Closed(outs)) return std::nullopt;
-
-  std::vector<std::pair<NodeId, int>> places;
-  places.emplace_back(anchor, 0);
-  for (std::size_t i = 0; i < reshapes.size(); ++i) {
-    places.emplace_back(reshapes[i], static_cast<int>(i + 1));
-  }
-  places.emplace_back(mm_id, static_cast<int>(reshapes.size() + 1));
-
-  auto emit = [anchor, out0_bf16, reshapes = std::move(reshapes), mm_id, mm_params](
-                  RewriteContext& r, int id) {
-    const ir::Graph& gr = r.original();
-    ir::Builder& bl = r.builder();
-    if (id == 0) {
-      const ir::Node& q = gr.node(anchor);
-      ContextOf(r, q);
-      std::array<TensorId, 8> src{};
-      for (std::size_t i = 0; i < 8; ++i) src[i] = r.Map(q.src[i]);
-      const std::array<ir::TensorDesc, 2> req = {out0_bf16, gr.tensor(q.out[1])};
-      const ir::Outputs out = bl.Emit(q.key, q.params, src, req);
-      r.Set(q.out[0], out[0]);
-      r.Set(q.out[1], out[1]);
-      return;
-    }
-    if (static_cast<std::size_t>(id) <= reshapes.size()) {
-      const ir::Node& q = gr.node(reshapes.at(static_cast<std::size_t>(id - 1)));
-      ContextOf(r, q);
-      r.Set(q.out[0], bl.Reshape(r.Map(q.src[0]), gr.tensor(q.out[0]).shape()));
-      return;
-    }
-    const ir::Node& q = gr.node(mm_id);
-    ContextOf(r, q);
-    const std::array<TensorId, 2> src = {r.Map(q.src[0]), r.Map(q.src[1])};
-    const std::array<ir::TensorDesc, 1> req = {gr.tensor(q.out[0])};
-    r.Set(q.out[0], bl.Emit(q.key, ir::ToBytes(mm_params), src, req)[0]);
-  };
-  return b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
+  return FinishGdnChunkBf16Chain(c, *chain, mm_params);
 }
 
-// gdn_chunk_bf16_out_fp8 (round 3): a gated kGdnChunk whose F32 output feeds
-// only a declared-FP8 MatMul or fused.mul_mat_add (through optional Reshapes)
-// writes BF16 directly from the chunked kernel's gated-norm epilogue into
-// fp8::QuantizeBf16, halving the GDN-to-out_proj DRAM traffic (D-126).
+// gdn_chunk_bf16_out_fp8 (round 3): one or more gated kGdnChunk nodes whose F32
+// outputs feed only a declared-FP8 MatMul or fused.mul_mat_add (through
+// optional Reshapes and Concat joins) write BF16 directly from each chunked
+// kernel's gated-norm epilogue into fp8::QuantizeBf16, halving the GDN-to-
+// out_proj DRAM traffic (D-126).
 std::optional<Match> GdnChunkBf16OutFp8Match(const MatchContext& c, NodeId anchor) {
-  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kGdnChunk) || c.taken(anchor))
-    return std::nullopt;
-  const ir::Node& ch = c.node(anchor);
-  if (ch.nsrc != 8 || ch.nout != 2 || c.external(ch.out[0])) return std::nullopt;
-  const auto params = ch.Params<ir::GdnChunkParams>();
-  if (params.gate == 0) return std::nullopt;
-  const ir::TensorDesc& out0 = c.tensor(ch.out[0]);
-  if (out0.format.encoding != Encoding::kF32 || !ir::IsContiguous(out0)) return std::nullopt;
-
-  std::vector<NodeId> reshapes;
-  TensorId cur = ch.out[0];
-  NodeId mm_id{};
-  for (int depth = 0; depth < 4; ++depth) {
-    const auto reader = Only(c, cur);
-    if (!reader || c.taken(*reader)) return std::nullopt;
-    const ir::Node& rn = c.node(*reader);
-    if (rn.key == Prim(Op::kReshape) && rn.nsrc == 1 && rn.src[0] == cur &&
-        !c.external(rn.out[0])) {
-      reshapes.push_back(*reader);
-      cur = rn.out[0];
-      continue;
-    }
-    if (((rn.key == Prim(Op::kMatMul) && rn.nsrc == 2) ||
-         (rn.key == ir::Fused(FusedKind::kMatMulAdd) && rn.nsrc == 3 && rn.src[2] != cur)) &&
-        rn.src[1] == cur && Weight(c, rn.src[0])) {
-      mm_id = *reader;
-      break;
-    }
-    return std::nullopt;
-  }
-  if (!mm_id.valid()) return std::nullopt;
-  const ir::Node& mm = c.node(mm_id);
+  auto chain = CollectGdnChunkBf16Chain(c, anchor, /*allow_matmul_add=*/true);
+  if (!chain) return std::nullopt;
+  const ir::Node& mm = c.node(chain->mm_id);
   const auto& wd = c.tensor(mm.src[0]);
   if (wd.format.encoding != Encoding::kFp8Scaled || !wd.format.params.fp8_inputs)
     return std::nullopt;
+  if (!CheckGdnChunkBf16Candidates(c, *chain)) return std::nullopt;
 
-  ir::TensorDesc out0_bf16 = out0;
-  out0_bf16.format.encoding = Encoding::kBF16;
-  out0_bf16.nb = ir::NaturalStrides(out0_bf16.format);
-  {
-    const std::array<const ir::TensorDesc*, 2> od = {&out0_bf16, &c.tensor(ch.out[1])};
-    if (!Has(c, ch.key, Descs(c, ch.sources()), od, ch.params)) return std::nullopt;
-  }
-
-  ir::TensorDesc mm_in_bf16 = c.tensor(cur);
+  ir::TensorDesc mm_in_bf16 = c.tensor(chain->mm_input);
   if (mm_in_bf16.ne(0) % 8 != 0) return std::nullopt;
   mm_in_bf16.format.encoding = Encoding::kBF16;
   mm_in_bf16.nb = ir::NaturalStrides(mm_in_bf16.format);
@@ -2684,53 +2771,8 @@ std::optional<Match> GdnChunkBf16OutFp8Match(const MatchContext& c, NodeId ancho
     const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(mm.out[0])};
     if (!Has(c, mm.key, std::span(s).first(mm.nsrc), o, mm.params)) return std::nullopt;
   }
-
-  Building b(c);
-  if (!b.Add(anchor)) return std::nullopt;
-  for (const NodeId r : reshapes) {
-    if (!b.Add(r)) return std::nullopt;
-  }
-  if (!b.Add(mm_id)) return std::nullopt;
-  const std::array<TensorId, 2> outs = {ch.out[1], mm.out[0]};
-  if (!b.Closed(outs)) return std::nullopt;
-
-  std::vector<std::pair<NodeId, int>> places;
-  places.emplace_back(anchor, 0);
-  for (std::size_t i = 0; i < reshapes.size(); ++i) {
-    places.emplace_back(reshapes[i], static_cast<int>(i + 1));
-  }
-  places.emplace_back(mm_id, static_cast<int>(reshapes.size() + 1));
-
-  auto emit = [anchor, out0_bf16, reshapes = std::move(reshapes), mm_id](RewriteContext& r,
-                                                                         int id) {
-    const ir::Graph& gr = r.original();
-    ir::Builder& bl = r.builder();
-    if (id == 0) {
-      const ir::Node& q = gr.node(anchor);
-      ContextOf(r, q);
-      std::array<TensorId, 8> src{};
-      for (std::size_t i = 0; i < 8; ++i) src[i] = r.Map(q.src[i]);
-      const std::array<ir::TensorDesc, 2> req = {out0_bf16, gr.tensor(q.out[1])};
-      const ir::Outputs out = bl.Emit(q.key, q.params, src, req);
-      r.Set(q.out[0], out[0]);
-      r.Set(q.out[1], out[1]);
-      return;
-    }
-    if (static_cast<std::size_t>(id) <= reshapes.size()) {
-      const ir::Node& q = gr.node(reshapes.at(static_cast<std::size_t>(id - 1)));
-      ContextOf(r, q);
-      r.Set(q.out[0], bl.Reshape(r.Map(q.src[0]), gr.tensor(q.out[0]).shape()));
-      return;
-    }
-    const ir::Node& q = gr.node(mm_id);
-    ContextOf(r, q);
-    std::array<TensorId, 3> src{};
-    for (std::size_t i = 0; i < q.nsrc; ++i) src[i] = r.Map(q.src[i]);
-    const std::array<ir::TensorDesc, 1> req = {gr.tensor(q.out[0])};
-    r.Set(q.out[0], bl.Emit(q.key, q.params, std::span(src).first(q.nsrc), req)[0]);
-  };
-  auto match = b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
-  if (match) match->numerical_sites = {mm_id};
+  auto match = FinishGdnChunkBf16Chain(c, *chain, std::nullopt);
+  if (match) match->numerical_sites = {chain->mm_id};
   return match;
 }
 

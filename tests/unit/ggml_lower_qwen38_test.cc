@@ -990,15 +990,15 @@ TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
   }
 }
 
-// GDNP3's gated norm in the recurrence (gdn_chunk_gate) fires only where one
-// owner is alone in the wave and has at least kGdnChunkGateRows rows: with
-// several owners the layer concatenates their rows before the norm
-// (gdn.cc), and below the threshold the unfused pair wins. Where it fires
-// the layer has no llmp.gdn.norm_gate of its own; otherwise the count is
-// what disabling the pattern leaves.
+// GDNP3's gated norm in the recurrence (gdn_chunk_gate) fires for every owner
+// with at least kGdnChunkGateRows rows (both single-owner and multi-owner
+// prefill waves); below the threshold the unfused pair wins. Where every owner
+// meets the threshold, the layer has no llmp.gdn.norm_gate of its own and
+// gdn_chunk_bf16_out fuses all owners' gated chunks through the dim-1 Concat
+// join into the BF16-rounding out_proj.
 TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
   const ex::Registry registry = PlanningRegistry();
-  constexpr std::uint32_t kRowsCap = 2048;
+  constexpr std::uint32_t kRowsCap = 6144;
   const auto lower = [&](const Import& im, const std::vector<std::uint32_t>& owner_rows,
                          bool fuse) {
     Case c{.kind = Kind::kHead, .past = 0, .rows = owner_rows[0]};
@@ -1026,13 +1026,20 @@ TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
     return n;
   };
   bool fused_anywhere = false;
+  bool fused_multi_owner = false;
   for (const fx::Form form : {fx::Form::kCutlass, fx::Form::kGgmlExperts, fx::Form::kGguf}) {
     Import im = ImportOf(form);
     im.layouts.clear();
     im.layouts.push_back(co::StageLayoutUniform(*im.spec, 0, kContext, kRowsCap, kExtent) |
                          Must(__LINE__));
     const std::vector<std::vector<std::uint32_t>> waves = {
-        {1024}, {2048}, {1023}, {1024, 1024}, {1024, 64}};
+        {1024},
+        {2048},
+        {1023},
+        {1024, 1024},
+        {1024, 64},
+        {1024, 1024, 1024, 1024},
+        {1024, 1024, 1024, 1024, 1024, 1024}};
     for (const auto& owner_rows : waves) {
       SCOPED_TRACE(
           std::format("{} owners {} first {}", FormName(form), owner_rows.size(), owner_rows[0]));
@@ -1041,17 +1048,26 @@ TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
       ASSERT_TRUE(on.lowered.has_value());
       ASSERT_TRUE(off.lowered.has_value());
       EXPECT_FALSE(std::ranges::contains(off.applied, "gdn_chunk_gate"));
-      const bool alone_and_long = owner_rows.size() == 1 && owner_rows[0] >= 1024;
+      const bool any_long =
+          std::ranges::any_of(owner_rows, [](std::uint32_t r) { return r >= 1024; });
+      const bool all_long =
+          std::ranges::all_of(owner_rows, [](std::uint32_t r) { return r >= 1024; });
       const bool applied = std::ranges::contains(on.applied, "gdn_chunk_gate");
-      if (!alone_and_long) {
+      if (!any_long) {
         EXPECT_FALSE(applied);
         EXPECT_EQ(norm_gates(on), norm_gates(off));
         continue;
       }
       if (applied) {
         fused_anywhere = true;
-        EXPECT_EQ(norm_gates(on), 0U);
         EXPECT_GT(norm_gates(off), 0U);
+        if (all_long) {
+          EXPECT_EQ(norm_gates(on), 0U);
+          if (owner_rows.size() >= 2) fused_multi_owner = true;
+        } else {
+          EXPECT_LT(norm_gates(on), norm_gates(off));
+          EXPECT_GT(norm_gates(on), 0U);
+        }
       } else {
         // A norm that writes MXFP8 rows, or reads through other
         // reshapes, keeps its own kernel.
@@ -1060,6 +1076,7 @@ TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
     }
   }
   EXPECT_TRUE(fused_anywhere);
+  EXPECT_TRUE(fused_multi_owner);
 }
 
 // A verify's commit (components/step.h BuildCommit) of k of its rows, one
