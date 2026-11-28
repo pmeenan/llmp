@@ -6806,6 +6806,133 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup64Bf16MatchesSeparate) {
   run_g64(2048, 4, {10240, 5120, 48, 32}, {0, 0, 0, 0}, {10240, 5120, 48, 32}, {1, 2, 4}, false);
 }
 
+TEST_F(DecodeGpuTest, AffineSmallGridOwnInputMatchesPrepared) {
+  // Track 2BE: small-grid (< 16 CTAs) BF16 affine projections skip
+  // AffinePrepareKernel and run AffineVectorKernel<..., kAffineInputOwn>,
+  // matching the prepared ring path bit-for-bit (memcmp == 0) for group=32
+  // and group=64.
+  constexpr std::uint64_t kK = 1024;
+  for (const std::uint32_t group : {32U, 64U}) {
+    for (const std::uint64_t n : {std::uint64_t{48}, std::uint64_t{64}, std::uint64_t{512}}) {
+      auto w = Upload(MakeWeight(DecoderId::kAffineSplit, kK, n, 1, rng_, false, 2, group, 4, false));
+      const std::uint64_t scratch_bytes =
+          std::max<std::uint64_t>(decode::AffineVectorScratch(w->weight().format, kK, 4, false),
+                                  4096);
+      const Buffer scratch(scratch_bytes);
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+        SCOPED_TRACE(std::format("group={} n={} rows={}", group, n, rows));
+        const Inputs x = MakeInputs(rows, kK, rng_);
+        Buffer y_own(rows * n * sizeof(float));
+        Buffer y_prep(rows * n * sizeof(float));
+
+        decode::Product sp{};
+        sp.weight = w->weight();
+        sp.first = 0;
+        sp.outputs = n;
+        sp.x = x.device->as<float>();
+        sp.rows = rows;
+        sp.x_stride = x.stride;
+        sp.y_stride = n;
+        sp.scratch = scratch.as<void>();
+        sp.scratch_bytes = scratch_bytes;
+        sp.vector_path = decode::VectorPath::kTiles;
+        sp.vector_split = 1;
+        sp.vector_cluster = 1;
+        sp.bf16_input_truncation = true;
+
+        sp.y = y_own.as<float>();
+        sp.vector_input = 0;  // grid.x <= 8 < 16 => single_part_prepared == false => kAffineInputOwn
+        auto s_own = decode::RunVector(sp, nullptr);
+        ASSERT_TRUE(s_own.has_value()) << s_own.error();
+
+        sp.y = y_prep.as<float>();
+        sp.vector_input = 2;  // force AffinePrepareKernel + kAffineInputRing
+        auto s_prep = decode::RunVector(sp, nullptr);
+        ASSERT_TRUE(s_prep.has_value()) << s_prep.error();
+
+        const auto a = y_own.Get<float>();
+        const auto b = y_prep.Get<float>();
+        ASSERT_EQ(a.size(), b.size());
+        EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0);
+      }
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, AffineClusterMultiGroup32Bf16MatchesSeparate) {
+  // Track 2BE: exercises non-persistent AffineClusterMultiKernel<__nv_bfloat16, 4, true>
+  // for group=32 BF16 bias-mode sibling projections (2 and 3 projections,
+  // rows=1, 2, 4) matching separate LaunchAffineVector calls bit-for-bit.
+  const auto run_g32 = [&](std::uint64_t k, std::uint32_t num_projs,
+                           std::array<std::uint64_t, 4> full_ns,
+                           std::array<std::uint64_t, 4> firsts,
+                           std::array<std::uint64_t, 4> outs,
+                           std::initializer_list<std::uint64_t> row_counts) {
+    std::array<std::unique_ptr<DeviceWeight>, 4> ws;
+    for (std::uint32_t i = 0; i < num_projs; ++i) {
+      ws[i] = Upload(
+          MakeWeight(DecoderId::kAffineSplit, k, full_ns[i], 1, rng_, false, 2, 32, 4, false));
+    }
+    const std::uint64_t scratch_bytes =
+        std::max<std::uint64_t>(
+            decode::AffineMultiVectorScratch(ws[0]->weight().format, k, 4, num_projs), 4096);
+    const Buffer scratch(scratch_bytes);
+    for (const std::uint64_t rows : row_counts) {
+      SCOPED_TRACE(std::format("k={} projs={} rows={}", k, num_projs, rows));
+      const Inputs x = MakeInputs(rows, k, rng_);
+      std::array<std::unique_ptr<Buffer>, 4> y_sep;
+      std::array<std::unique_ptr<Buffer>, 4> y_multi;
+      decode::MultiProduct mp;
+      mp.num_projs = num_projs;
+      mp.x = x.device->as<float>();
+      mp.rows = rows;
+      mp.x_stride = x.stride;
+      mp.scratch = scratch.as<void>();
+      mp.scratch_bytes = scratch_bytes;
+      mp.bf16_input_truncation = true;
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        y_sep[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+        y_multi[i] = std::make_unique<Buffer>(rows * outs[i] * sizeof(float));
+        decode::Product sp{};
+        sp.weight = ws[i]->weight();
+        sp.first = firsts[i];
+        sp.outputs = outs[i];
+        sp.x = x.device->as<float>();
+        sp.rows = rows;
+        sp.x_stride = x.stride;
+        sp.y = y_sep[i]->as<float>();
+        sp.y_stride = outs[i];
+        sp.scratch = scratch.as<void>();
+        sp.scratch_bytes = scratch_bytes;
+        sp.vector_path = arch_ == 121 ? decode::VectorPath::kTiles : decode::VectorPath::kAutoRows;
+        if (arch_ == 121) {
+          sp.vector_split = 1;
+          sp.vector_cluster = 1;
+        }
+        sp.bf16_input_truncation = true;
+        auto s = decode::RunVector(sp, nullptr);
+        ASSERT_TRUE(s.has_value()) << s.error();
+        mp.weights[i] = ws[i]->weight();
+        mp.first[i] = firsts[i];
+        mp.outputs[i] = outs[i];
+        mp.y[i] = y_multi[i]->as<float>();
+        mp.y_stride[i] = outs[i];
+      }
+      auto ms = decode::RunVectorMulti(mp, nullptr);
+      ASSERT_TRUE(ms.has_value()) << ms.error();
+      for (std::uint32_t i = 0; i < num_projs; ++i) {
+        const auto a = y_sep[i]->Get<float>();
+        const auto b = y_multi[i]->Get<float>();
+        ASSERT_EQ(a.size(), b.size());
+        EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0)
+            << "proj=" << i;
+      }
+    }
+  };
+  run_g32(1024, 2, {512, 48, 0, 0}, {0, 0, 0, 0}, {512, 48, 0, 0}, {1, 2, 4});
+  run_g32(1024, 3, {512, 135, 32, 0}, {0, 16, 0, 0}, {512, 119, 32, 0}, {1, 2, 4});
+}
+
 TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
   // Exercises fused act-order gather+prepare (AffinePrepareKernel with order),
   // single-part BF16/F16 zero-point decode, shared & distinct GLU orders, and

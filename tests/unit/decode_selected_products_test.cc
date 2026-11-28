@@ -858,6 +858,71 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
   EXPECT_EQ((*add_call)->scratch_bytes(), (*vec_call)->scratch_bytes());
 }
 
+TEST(DecodeSelectedProducts, AffineGroup32SiblingProductsSelectedAsVectorMulti) {
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+
+  const auto make_weight = [](std::uint64_t k, std::uint64_t n, std::uint32_t group,
+                              bool zero_point) {
+    fmt::TensorFormat w{.encoding = fmt::Encoding::kAffine,
+                        .layout = fmt::Layout::kSplit,
+                        .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+    w.params.bits = 4;
+    w.params.group = group;
+    w.params.scale = fmt::AffineScale::kBF16;
+    w.params.zero_point = zero_point;
+    w.params.f16_activations = false;
+    return w;
+  };
+  const auto plan_multi = [&](std::uint32_t group, bool zero_point, ir::ProductArithmetic arith,
+                              std::uint64_t rows, bool expect_plan = true) -> std::string {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({1024, rows})));
+    const ir::ProductParams params{.accumulate = ir::Accumulate::kF32, .arithmetic = arith};
+    const auto w0 =
+        b.Weight(make_weight(1024, 512, group, zero_point), ir::WeightRef{.role = 0});
+    const auto w1 =
+        b.Weight(make_weight(1024, 256, group, zero_point), ir::WeightRef{.role = 1});
+    const auto w2 =
+        b.Weight(make_weight(1024, 48, group, zero_point), ir::WeightRef{.role = 2});
+    b.Output(b.MatMul(w0, x, params));
+    b.Output(b.MatMul(w1, x, params));
+    b.Output(b.MatMul(w2, x, params));
+    auto g = std::move(b).Finish();
+    EXPECT_TRUE(g) << (g ? "" : g.error().detail);
+    if (!g) return {};
+    pl::Policy policy;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+    if (expect_plan) EXPECT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    if (!plan) return {};
+    for (const auto& step : plan->steps) {
+      for (const auto id : step.nodes) {
+        if (plan->graph.node(id).key == ir::Fused(ir::FusedKind::kPreparedProducts)) {
+          return std::string(registry.at(step.implementation).name);
+        }
+      }
+    }
+    return {};
+  };
+
+  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+    EXPECT_EQ(plan_multi(32, false, ir::ProductArithmetic::kBf16F32, r),
+              "llmp.decode.vector_multi.affine.split.rows")
+        << "group=32 rows=" << r;
+  }
+  // Group=32 zero-point or non-Bf16F32 arithmetic must not be accepted as vector_multi.
+  EXPECT_EQ(plan_multi(32, true, ir::ProductArithmetic::kBf16F32, 4, false), "");
+  EXPECT_EQ(plan_multi(32, false, ir::ProductArithmetic::kImplementation, 4), "");
+}
+
 // FP8P: a block-FP8 weight whose checkpoint declares FP8 activations takes
 // llmp.decode.fp8_gemm.fp8_scaled.split from kFp8GemmMinRows on the GB10 only
 // where the stage's policy names it (product declared_fp8_inputs, which the

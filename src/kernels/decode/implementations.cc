@@ -929,7 +929,9 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
   if (x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !ProductRows(*x) ||
       x->ne[0] != q.k || x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1)
     return false;
-  const auto ok_group = [](std::uint32_t g) { return g == 64U || (g >= 128U && (g % 128U) == 0U); };
+  const auto ok_group = [](std::uint32_t g) {
+    return g == 32U || g == 64U || (g >= 128U && (g % 128U) == 0U);
+  };
   if (w0->encoding != Encoding::kAffine ||
       (w0->layout != Layout::kSplit && w0->layout != Layout::kPermutedSplit) ||
       w0->params.bits != 4 || !ok_group(w0->params.group) || (q.k % w0->params.group) != 0U ||
@@ -948,7 +950,7 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
       return false;
     }
   }
-  if (w0->params.group == 64U &&
+  if ((w0->params.group == 32U || w0->params.group == 64U) &&
       (arith != ir::ProductArithmetic::kBf16F32 || w0->params.f16_activations ||
        w0->params.zero_point))
     return false;

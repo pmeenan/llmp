@@ -2397,8 +2397,9 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
     return std::nullopt;
   const auto& w0 = c.tensor(first.src[0]);
   const bool ok_group =
-      (w0.format.params.group == 64 && !w0.format.params.zero_point &&
-       !w0.format.params.f16_activations && p0.arithmetic == ir::ProductArithmetic::kBf16F32) ||
+      ((w0.format.params.group == 32 || w0.format.params.group == 64) &&
+       !w0.format.params.zero_point && !w0.format.params.f16_activations &&
+       p0.arithmetic == ir::ProductArithmetic::kBf16F32) ||
       (w0.format.params.group >= 128 && (w0.format.params.group % 128) == 0);
   if (w0.format.encoding != format::Encoding::kAffine ||
       (w0.format.layout != format::Layout::kSplit &&

@@ -3702,7 +3702,9 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
     // For single-part BF16 (kParts == 1) on non-tiny projections, prefer prepared
     // ring input across all decode batch sizes (eliminates per-block convert()
     // and extra __syncthreads() while keeping 2 blocks/SM and SMEM-staged inputs).
-    const bool single_part_prepared = std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, Half1>;
+    const bool single_part_prepared =
+        (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, Half1>) &&
+        (static_cast<std::uint64_t>(grid.x) * cluster >= 16U);
     const bool prepared =
         a.vector_input != 1U && a.prepared != nullptr &&
         (a.vector_input != 0U || single_part_prepared ||
@@ -4813,16 +4815,16 @@ __global__ void __launch_bounds__(kPersistWarps * 32, kPersistBlocksPerSm)
 }
 
 // Non-persistent cluster-split-K multi-projection kernel for 2-4 sibling
-// 4-bit affine projections (kP == 1 for group >= 128, kP == 2 for group == 64;
-// zero-point or bias-mode kOffset) sharing one prepared single-part (Half1 or
-// BF16) input (e.g. Q/K/V/gate or GDN QKV/gate/beta/alpha): ~92-reg
-// AffineVectorKernel loop + DSMEM cluster reduction, zero ws_ready spin-waits
-// and 1 AffinePrepareKernel (with fused act-order gather when permuted) for
-// all projections.
+// 4-bit affine projections (kP == 1 for group >= 128, kP == 2 for group == 64,
+// kP == 4 for group == 32; zero-point or bias-mode kOffset) sharing one
+// prepared single-part (Half1 or BF16) input (e.g. Q/K/V/gate or GDN
+// QKV/gate/beta/alpha): ~92-reg AffineVectorKernel loop + DSMEM cluster
+// reduction, zero ws_ready spin-waits and 1 AffinePrepareKernel (with fused
+// act-order gather when permuted) for all projections.
 template <class T, int kP = 1, bool kOffset = false>
 __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(const MultiArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  static_assert(kP == 1 || kP == 2, "AffineClusterMultiKernel supports kP = 1 or 2");
+  static_assert(kP == 1 || kP == 2 || kP == 4, "AffineClusterMultiKernel supports kP = 1, 2, or 4");
   constexpr int kStages = kAffineStages;
   constexpr std::uint32_t kStageChunks = kAffineStageChunks;
   constexpr std::uint32_t kTileRows = 16U;
@@ -4905,7 +4907,7 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
   const bool p_has_zp_buf = p_has_zp && p.biases != nullptr;
   const std::uint64_t p_zero_row = (((p.k / p.group) * 4U) + 7U) / 8U;
   const bool pair16 =
-      (kP >= 2) && (scale_elem != 3U) && !p_has_zp &&
+      (kP == 2) && (scale_elem != 3U) && !p_has_zp &&
       ((reinterpret_cast<std::uintptr_t>(p.scales) & 3U) == 0U) &&
       ((p.scale_row_bytes & 3U) == 0U) &&
       (p.biases == nullptr || ((reinterpret_cast<std::uintptr_t>(p.biases) & 3U) == 0U));
@@ -7695,8 +7697,9 @@ Status LaunchAffineVectorMulti(const MultiArgs& a, Stream stream) {
       } else if (use_bf16 && groups == 1U) {
         ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 1, true>(ma, device.sms, s, orders,
                                                                  num_orders);
-      } else if (use_bf16 && shared_order && groups == 4U) {
-        ok = TryLaunchAffinePersistentMulti<__nv_bfloat16, 4, true>(ma, device.sms, s, order0);
+      } else if (use_bf16 && groups == 4U) {
+        ok = TryLaunchAffineClusterMulti<__nv_bfloat16, 4, true>(ma, device.sms, s, orders,
+                                                                 num_orders);
       } else if (offset && shared_order && groups != 2U) {
         ok = groups == 1U
                  ? TryLaunchAffinePersistentMulti<__half, 1, true>(ma, device.sms, s, order0)
