@@ -471,9 +471,8 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
       float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       for (int i = 0; i < total_n; ++i) {
-        const float4 x = sh_e4[(static_cast<std::int64_t>(i * iters) + iter) *
-                                   kBlockMixClusterThreads +
-                               tid];
+        const float4 x =
+            sh_e4[(static_cast<std::int64_t>(i * iters) + iter) * kBlockMixClusterThreads + tid];
         {
           const float wf = st.w_eff[0][i];
           acc0.x += wf * x.x;
@@ -1574,21 +1573,44 @@ namespace {
 // bits between splits, never within a fixed composition.
 constexpr int kSampleThreads = 1024;
 constexpr int kSampleWarps = kSampleThreads / 32;
-constexpr int kSampleUnroll = 8;      // loads in flight a lane
+constexpr int kSampleUnroll = 4;      // loads in flight a lane
 constexpr int kSampleMassCopies = 8;  // per-lane copies against contention
 constexpr unsigned kFullMask = 0xffffffffU;
 
+struct SampleBlockSummary {
+  double sum;
+  float best;
+  int best_index;
+  float second;
+  int second_index;
+  unsigned finite;
+  unsigned bad;
+};
+
 struct SampleShared {
-  unsigned long long mass[kSampleMassCopies][256];
+  union {
+    unsigned long long mass[kSampleMassCopies][256];
+    struct {
+      float val[kSampleWarps][kSampleTopMost];
+      int id[kSampleWarps][kSampleTopMost];
+    } warp_top;
+  } scratch;
   unsigned int count[256];
   unsigned long long scan[kSampleWarps];
   double sums[kSampleWarps];
   float best[kSampleWarps];
   int best_index[kSampleWarps];
+  float second[kSampleWarps];
+  int second_index[kSampleWarps];
+  unsigned warp_finite[kSampleWarps];
+  unsigned warp_bad[kSampleWarps];
+  SampleBlockSummary summary;
+  SampleBlockSummary global_summary;
+  double lse;
   unsigned long long select[2];
   // The token, and the top pairs gathered (T6a-3).
   int token;
-  unsigned pairs;
+  unsigned rank_out;
   int pair_id[kSampleTopMost];
   float pair_logit[kSampleTopMost];
   // A cluster's exchange (XM6): each block's value of a reduction, in one
@@ -1689,16 +1711,51 @@ __device__ double SampleUniform(const std::int32_t* p) {
   return static_cast<double>(bits) * 0x1.0p-53;
 }
 
-// Block sums in a fixed order (every thread reads the warps' in order).
+// Block sums in a fixed order (thread 0 sums the warps' totals in order and
+// broadcasts via scratch[0]).
 template <typename T>
 __device__ T SampleBlockSum(T v, T* scratch) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(kFullMask, v, o);
   __syncthreads();
   if ((threadIdx.x & 31U) == 0) scratch[threadIdx.x >> 5U] = v;
   __syncthreads();
-  T total = 0;
-  for (int i = 0; i < kSampleWarps; ++i) total += scratch[i];
-  return total;
+  if (threadIdx.x == 0) {
+    T total = 0;
+    for (int i = 0; i < kSampleWarps; ++i) total += scratch[i];
+    scratch[0] = total;
+  }
+  __syncthreads();
+  return scratch[0];
+}
+
+__device__ __forceinline__ void MergeTop2(float& b0, int& i0, float& b1, int& i1, float ov0,
+                                          int oi0, float ov1, int oi1) {
+  if (ov0 > b0 || (ov0 == b0 && oi0 < i0)) {
+    if (b0 > ov1 || (b0 == ov1 && i0 < oi1)) {
+      b1 = b0;
+      i1 = i0;
+    } else {
+      b1 = ov1;
+      i1 = oi1;
+    }
+    b0 = ov0;
+    i0 = oi0;
+  } else if (oi0 != i0 && (ov0 > b1 || (ov0 == b1 && oi0 < i1))) {
+    b1 = ov0;
+    i1 = oi0;
+  }
+}
+
+__device__ __forceinline__ void InsertSortedPair(float* vals, int* ids, unsigned count, float cv,
+                                                 int ci) {
+  unsigned pos = count - 1U;
+  while (pos > 0U && (vals[pos - 1U] < cv || (vals[pos - 1U] == cv && ids[pos - 1U] > ci))) {
+    vals[pos] = vals[pos - 1U];
+    ids[pos] = ids[pos - 1U];
+    --pos;
+  }
+  vals[pos] = cv;
+  ids[pos] = ci;
 }
 
 template <int kCluster>
@@ -1716,14 +1773,16 @@ __global__ void __launch_bounds__(kSampleThreads)
   const unsigned lane = tid & 31U;
   const unsigned warp = tid >> 5U;
   const unsigned below = (1U << lane) - 1U;  // the lanes before this one
-  // Each warp of the row's blocks owns a contiguous segment, read 32
-  // consecutive logits at a time (coalesced): ID order is the block's, the
-  // segment's, then the lane's.
+  // Each warp of the row's blocks owns a contiguous segment (multiple of 128
+  // floats = 32 float4s so aligned rows stay 16-byte aligned at every warp's
+  // start), read 32 consecutive logits at a time in ID-order walks and 4
+  // floats at a time in order-independent passes.
   constexpr int kRowWarps = kSampleWarps * kCluster;
-  const int seg = (((n + kRowWarps - 1) / kRowWarps) + 31) / 32 * 32;
+  const int seg = (((n + kRowWarps - 1) / kRowWarps) + 127) / 128 * 128;
   const int wbegin = min(n, static_cast<int>((rank * kSampleWarps) + warp) * seg);
   const int wend = min(n, wbegin + seg);
   const float ninf = NegativeInfinity();
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(row) & 15U) == 0;
   const auto at = [&](int base) {
     return base + static_cast<int>(lane) < wend ? row[base + static_cast<int>(lane)] : ninf;
   };
@@ -1736,6 +1795,43 @@ __global__ void __launch_bounds__(kSampleThreads)
       for (int u = 0; u < kSampleUnroll; ++u) v[u] = at(base + (u * 32));
 #pragma unroll
       for (int u = 0; u < kSampleUnroll; ++u) fn(v[u], base + (u * 32));
+    }
+  };
+  // Order-independent vectorized walk over [wbegin, wend), calling fn(v, idx)
+  // for every element in the warp's segment.
+  const auto walk_vec = [&](auto&& fn) {
+    int scalar_from = wbegin;
+    if (aligned) {
+      const int quads = (wend - wbegin) / 4;
+      const auto* q = reinterpret_cast<const float4*>(row + wbegin);
+      constexpr int kVecUnroll = 2;
+      constexpr int kVecStep = 32 * kVecUnroll;
+      int base = 0;
+      for (; base + kVecStep <= quads; base += kVecStep) {
+        float4 f[kVecUnroll];
+#pragma unroll
+        for (int u = 0; u < kVecUnroll; ++u) f[u] = q[base + (u * 32) + static_cast<int>(lane)];
+#pragma unroll
+        for (int u = 0; u < kVecUnroll; ++u) {
+          const int idx = wbegin + (4 * (base + (u * 32) + static_cast<int>(lane)));
+          fn(f[u].x, idx);
+          fn(f[u].y, idx + 1);
+          fn(f[u].z, idx + 2);
+          fn(f[u].w, idx + 3);
+        }
+      }
+      for (int j = base + static_cast<int>(lane); j < quads; j += 32) {
+        const float4 f = q[j];
+        const int idx = wbegin + (4 * j);
+        fn(f.x, idx);
+        fn(f.y, idx + 1);
+        fn(f.z, idx + 2);
+        fn(f.w, idx + 3);
+      }
+      scalar_from = wbegin + (4 * quads);
+    }
+    for (int i = scalar_from + static_cast<int>(lane); i < wend; i += 32) {
+      fn(row[i], i);
     }
   };
   // The cluster's exchange: each block's two words (a block total) in this
@@ -1781,77 +1877,178 @@ __global__ void __launch_bounds__(kSampleThreads)
   };
   if (tid == 0) s.found = -1;
 
-  // 1. Maximum, its first index, the finite count, refusals.
+  const auto top = static_cast<std::uint32_t>(p[11]);
+
+  // 1+2. Single vectorized pass: maximum (and 2nd highest when top == 2),
+  // online natural logsumexp, finite count, and refusals.
+  const bool track_second = (top == 2U);
   float best = ninf;
   int best_index = 0x7fffffff;
+  float second = ninf;
+  int second_index = 0x7fffffff;
+  float lane_sum = 0.0F;
   unsigned finite = 0;
   unsigned bad = 0;
-  walk([&](float v, int base) {
+  walk_vec([&](float v, int idx) {
     bad |= static_cast<unsigned>(isnan(v)) | static_cast<unsigned>(v == -ninf);
-    finite += static_cast<unsigned>(v > ninf);
-    if (v > best) {
-      best = v;
-      best_index = base + static_cast<int>(lane);
+    if (v > ninf) {
+      ++finite;
+      if (v > best) {
+        if (track_second) {
+          second = best;
+          second_index = best_index;
+        }
+        lane_sum = (best > ninf ? lane_sum * __expf(best - v) : 0.0F) + 1.0F;
+        best = v;
+        best_index = idx;
+      } else {
+        if (v == best && idx < best_index) {
+          if (track_second) {
+            second = best;
+            second_index = best_index;
+          }
+          best_index = idx;
+        } else if (track_second && (v > second || (v == second && idx < second_index))) {
+          second = v;
+          second_index = idx;
+        }
+        lane_sum += __expf(v - best);
+      }
     }
   });
+  // Warp reduction: top-1 (or top-2), rescaled FP32 sum, finite count, bad.
+  float w_best = best;
+  int w_best_idx = best_index;
+  float w_second = second;
+  int w_second_idx = second_index;
   for (int o = 16; o > 0; o >>= 1) {
-    const float ov = __shfl_xor_sync(kFullMask, best, o);
-    const int oi = __shfl_xor_sync(kFullMask, best_index, o);
-    if (ov > best || (ov == best && oi < best_index)) {
-      best = ov;
-      best_index = oi;
+    const float ov0 = __shfl_xor_sync(kFullMask, w_best, o);
+    const int oi0 = __shfl_xor_sync(kFullMask, w_best_idx, o);
+    if (track_second) {
+      const float ov1 = __shfl_xor_sync(kFullMask, w_second, o);
+      const int oi1 = __shfl_xor_sync(kFullMask, w_second_idx, o);
+      MergeTop2(w_best, w_best_idx, w_second, w_second_idx, ov0, oi0, ov1, oi1);
+    } else if (ov0 > w_best || (ov0 == w_best && oi0 < w_best_idx)) {
+      w_best = ov0;
+      w_best_idx = oi0;
     }
   }
+  float scaled_sum = best > ninf ? lane_sum * __expf(best - w_best) : 0.0F;
+  for (int o = 16; o > 0; o >>= 1) {
+    scaled_sum += __shfl_xor_sync(kFullMask, scaled_sum, o);
+    finite += __shfl_xor_sync(kFullMask, finite, o);
+  }
+  const unsigned w_bad = static_cast<unsigned>(__any_sync(kFullMask, bad != 0U));
   if (lane == 0) {
-    s.best[warp] = best;
-    s.best_index[warp] = best_index;
+    s.best[warp] = w_best;
+    s.best_index[warp] = w_best_idx;
+    if (track_second) {
+      s.second[warp] = w_second;
+      s.second_index[warp] = w_second_idx;
+    }
+    s.sums[warp] = static_cast<double>(scaled_sum);
+    s.warp_finite[warp] = finite;
+    s.warp_bad[warp] = w_bad;
   }
   __syncthreads();
-  best = s.best[0];
-  best_index = s.best_index[0];
-  for (int i = 1; i < kSampleWarps; ++i) {
-    if (s.best[i] > best || (s.best[i] == best && s.best_index[i] < best_index)) {
-      best = s.best[i];
-      best_index = s.best_index[i];
+  // Block reduction in warp 0; thread 0 sums the 32 warp sums in double in
+  // fixed warp order.
+  if (tid < static_cast<unsigned>(kSampleWarps)) {
+    float b_best = s.best[tid];
+    int b_best_idx = s.best_index[tid];
+    float b_second = track_second ? s.second[tid] : ninf;
+    int b_second_idx = track_second ? s.second_index[tid] : 0x7fffffff;
+    unsigned b_finite = s.warp_finite[tid];
+    const unsigned b_bad = static_cast<unsigned>(__any_sync(kFullMask, s.warp_bad[tid] != 0U));
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov0 = __shfl_xor_sync(kFullMask, b_best, o);
+      const int oi0 = __shfl_xor_sync(kFullMask, b_best_idx, o);
+      if (track_second) {
+        const float ov1 = __shfl_xor_sync(kFullMask, b_second, o);
+        const int oi1 = __shfl_xor_sync(kFullMask, b_second_idx, o);
+        MergeTop2(b_best, b_best_idx, b_second, b_second_idx, ov0, oi0, ov1, oi1);
+      } else if (ov0 > b_best || (ov0 == b_best && oi0 < b_best_idx)) {
+        b_best = ov0;
+        b_best_idx = oi0;
+      }
+      b_finite += __shfl_xor_sync(kFullMask, b_finite, o);
+    }
+    if (tid == 0) {
+      double b_sum = 0.0;
+      for (int i = 0; i < kSampleWarps; ++i) {
+        if (s.best[i] > ninf) {
+          b_sum += s.sums[i] * static_cast<double>(expf(s.best[i] - b_best));
+        }
+      }
+      s.summary = SampleBlockSummary{.sum = b_sum,
+                                     .best = b_best,
+                                     .best_index = b_best_idx,
+                                     .second = b_second,
+                                     .second_index = b_second_idx,
+                                     .finite = b_finite,
+                                     .bad = b_bad};
     }
   }
   if (kCluster > 1) {
-    const float mine = best;
-    const int mine_index = best_index;
-    exchange(__float_as_uint(mine), static_cast<std::uint32_t>(mine_index),
-             [&](unsigned r, unsigned long long w0, unsigned long long w1) {
-               const float v = __uint_as_float(static_cast<std::uint32_t>(w0));
-               const auto i = static_cast<int>(static_cast<std::uint32_t>(w1));
-               if (r == 0) {
-                 best = v;
-                 best_index = i;
-               } else if (v > best || (v == best && i < best_index)) {
-                 best = v;
-                 best_index = i;
-               }
-             });
-  }
-  bad = SampleBlockSum(bad, reinterpret_cast<unsigned*>(s.scan));
-  finite = SampleBlockSum(finite, reinterpret_cast<unsigned*>(s.scan));
-  if (kCluster > 1) {
-    const unsigned mine_bad = bad;
-    const unsigned mine_finite = finite;
-    exchange(mine_bad, mine_finite, [&](unsigned r, unsigned long long w0, unsigned long long w1) {
-      if (r == 0) {
-        bad = 0;
-        finite = 0;
+    Blocks::Sync();
+    if (tid == 0) {
+      const SampleBlockSummary* m0 = Blocks::At(&s.summary, 0U);
+      float g_best = m0->best;
+      int g_best_index = m0->best_index;
+      float g_second = m0->second;
+      int g_second_index = m0->second_index;
+      unsigned g_finite = m0->finite;
+      unsigned g_bad = m0->bad;
+      for (unsigned r = 1; r < static_cast<unsigned>(kCluster); ++r) {
+        const SampleBlockSummary* m = Blocks::At(&s.summary, r);
+        if (track_second) {
+          MergeTop2(g_best, g_best_index, g_second, g_second_index, m->best, m->best_index,
+                    m->second, m->second_index);
+        } else if (m->best > g_best || (m->best == g_best && m->best_index < g_best_index)) {
+          g_best = m->best;
+          g_best_index = m->best_index;
+        }
+        g_finite += m->finite;
+        g_bad |= m->bad;
       }
-      bad |= static_cast<unsigned>(w0);
-      finite += static_cast<unsigned>(w1);
-    });
+      if (rank == 0) {
+        double total_sum = 0.0;
+        for (unsigned r = 0; r < static_cast<unsigned>(kCluster); ++r) {
+          const SampleBlockSummary* m = Blocks::At(&s.summary, r);
+          if (m->best > ninf) {
+            total_sum += m->sum * static_cast<double>(expf(m->best - g_best));
+          }
+        }
+        s.lse = static_cast<double>(g_best) + log(total_sum);
+      }
+      s.global_summary = SampleBlockSummary{.sum = 0.0,
+                                            .best = g_best,
+                                            .best_index = g_best_index,
+                                            .second = g_second,
+                                            .second_index = g_second_index,
+                                            .finite = g_finite,
+                                            .bad = g_bad};
+    }
+    __syncthreads();
+  } else {
+    __syncthreads();
+    if (tid == 0) {
+      s.lse = static_cast<double>(s.summary.best) + log(s.summary.sum);
+      s.global_summary = s.summary;
+    }
+    __syncthreads();
   }
+
+  best = s.global_summary.best;
+  best_index = s.global_summary.best_index;
+  finite = s.global_summary.finite;
+  bad = s.global_summary.bad;
 
   const float temperature = __int_as_float(p[0]);
   const auto top_k = static_cast<std::uint32_t>(p[1]);
   const float top_p = __int_as_float(p[2]);
   const float min_p = __int_as_float(p[3]);
   const int forced = p[10] < 0 ? -1 : p[10];
-  const auto top = static_cast<std::uint32_t>(p[11]);
   const bool valid = isfinite(temperature) && temperature >= 0.0F && !isnan(top_p) &&
                      top_p > 0.0F && top_p <= 1.0F && !isnan(min_p) && min_p >= 0.0F &&
                      min_p <= 1.0F && top <= static_cast<std::uint32_t>(kSampleTopMost) &&
@@ -1871,15 +2068,6 @@ __global__ void __launch_bounds__(kSampleThreads)
     return;
   }
 
-  // 2. The natural logsumexp: float sums a lane (a few hundred terms each;
-  // the GB10's FP64 is slow), double across the lanes, then the blocks.
-  float lane_sum = 0;
-  walk([&](float v, int /*base*/) {
-    if (v > ninf) lane_sum += expf(v - best);
-  });
-  double sum = SampleBlockSum(static_cast<double>(lane_sum), s.sums);
-  if (kCluster > 1) sum = row_sum(sum);
-  const double lse = static_cast<double>(best) + log(sum);
   // The row's exclusive prefix of a per-warp count, in block then warp
   // order, and the row's total.
   struct Prefix {
@@ -2035,7 +2223,7 @@ __global__ void __launch_bounds__(kSampleThreads)
       std::uint32_t mask = 0;
       for (int shift = 24; shift >= 0; shift -= 8) {
         for (unsigned i = tid; i < kSampleMassCopies * 256; i += kSampleThreads) {
-          (&s.mass[0][0])[i] = 0;
+          (&s.scratch.mass[0][0])[i] = 0;
         }
         __syncthreads();
         unsigned long long seen = kb.before;
@@ -2044,18 +2232,18 @@ __global__ void __launch_bounds__(kSampleThreads)
           const unsigned long long f = kept(v, seen, w);
           const std::uint32_t bits = __float_as_uint(w);
           if (f != 0 && (bits & mask) == prefix) {
-            atomicAdd(
-                &s.mass[lane % kSampleMassCopies][(bits >> static_cast<unsigned>(shift)) & 255U],
-                f);
+            atomicAdd(&s.scratch.mass[lane % kSampleMassCopies]
+                                     [(bits >> static_cast<unsigned>(shift)) & 255U],
+                      f);
           }
         });
         __syncthreads();
         if (tid < 256) {
-          unsigned long long m = s.mass[0][tid];
-          for (int c = 1; c < kSampleMassCopies; ++c) m += s.mass[c][tid];
-          s.mass[0][tid] = m;
+          unsigned long long m = s.scratch.mass[0][tid];
+          for (int c = 1; c < kSampleMassCopies; ++c) m += s.scratch.mass[c][tid];
+          s.scratch.mass[0][tid] = m;
         }
-        row_digits(&s.mass[0][0]);
+        row_digits(&s.scratch.mass[0][0]);
         if (tid == 0) {
           unsigned long long cumulative = 0;
           int d = 255;
@@ -2150,76 +2338,145 @@ __global__ void __launch_bounds__(kSampleThreads)
   unsigned rank_out = 0;
   const unsigned count = top < finite ? top : finite;
   if (top != 0) {
-    unsigned above = 0;
-    walk([&](float v, int /*base*/) { above += static_cast<unsigned>(v > logit); });
-    above = SampleBlockSum(above, reinterpret_cast<unsigned*>(s.scan));
-    if (kCluster > 1) above = row_sum(above);
-    rank_out = 1 + above;
-    if (count == 1) {
+    const bool need_above = (logit < best);
+    if (count == 1U || (count == 2U && track_second)) {
+      if (need_above) {
+        unsigned above = 0;
+        walk_vec([&](float v, int /*idx*/) { above += static_cast<unsigned>(v > logit); });
+        above = SampleBlockSum(above, s.warp_finite);
+        if (kCluster > 1) above = row_sum(above);
+        rank_out = 1U + above;
+      } else {
+        rank_out = 1U;
+      }
       if (tid == 0 && rank == 0) {
         s.pair_id[0] = best_index;
         s.pair_logit[0] = best;
+        if (count == 2U) {
+          s.pair_id[1] = s.global_summary.second_index;
+          s.pair_logit[1] = s.global_summary.second;
+        }
+        s.rank_out = rank_out;
       }
     } else {
-      // Every finite logit when there are no more than asked for, else the
-      // count-th highest's boundary.
-      const bool bounded = count < finite;
-      Boundary tb{};
-      if (bounded) tb = select(count);
-      if (tid == 0) s.pairs = 0;
+      // Single vectorized pass for top > 2 (or count > 2): each warp maintains
+      // its exact top-`count` in s.scratch.warp_top (unioned with
+      // s.scratch.mass) and simultaneously counts `above` when needed.
       __syncthreads();
-      unsigned long long seen = tb.before;
-      walk([&](float v, int base) {
-        const bool keep = bounded ? within(tb, v, seen) : v > ninf;
-        if (keep) {
-          const unsigned at_pair = atomicAdd(&s.pairs, 1U);
-          if (at_pair < static_cast<unsigned>(kSampleTopMost)) {
-            s.pair_id[at_pair] = base + static_cast<int>(lane);
-            s.pair_logit[at_pair] = v;
+      if (lane < count) {
+        s.scratch.warp_top.val[warp][lane] = ninf;
+        s.scratch.warp_top.id[warp][lane] = 0x7fffffff;
+      }
+      __syncwarp(kFullMask);
+      float cutoff = ninf;
+      int cutoff_id = 0x7fffffff;
+      unsigned above = 0;
+      const auto push_warp_top = [&](float v, int idx) {
+        const bool cand = (v > ninf) && (v > cutoff || (v == cutoff && idx < cutoff_id));
+        unsigned mask = __ballot_sync(kFullMask, cand);
+        while (mask != 0U) {
+          const int src = __ffs(static_cast<int>(mask)) - 1;
+          mask &= mask - 1U;
+          const float cv = __shfl_sync(kFullMask, v, src);
+          const int ci = __shfl_sync(kFullMask, idx, src);
+          if (cv > cutoff || (cv == cutoff && ci < cutoff_id)) {
+            float new_cutoff = cutoff;
+            int new_cutoff_id = cutoff_id;
+            if (lane == 0U) {
+              InsertSortedPair(s.scratch.warp_top.val[warp], s.scratch.warp_top.id[warp], count, cv,
+                               ci);
+              new_cutoff = s.scratch.warp_top.val[warp][count - 1U];
+              new_cutoff_id = s.scratch.warp_top.id[warp][count - 1U];
+            }
+            cutoff = __shfl_sync(kFullMask, new_cutoff, 0);
+            cutoff_id = __shfl_sync(kFullMask, new_cutoff_id, 0);
           }
         }
-      });
+      };
+      int scalar_from = wbegin;
+      if (aligned) {
+        const int quads = (wend - wbegin) / 4;
+        const auto* q = reinterpret_cast<const float4*>(row + wbegin);
+        for (int base = 0; base < quads; base += 32) {
+          const int j = base + static_cast<int>(lane);
+          const bool ok = j < quads;
+          const float4 f = ok ? q[j] : make_float4(ninf, ninf, ninf, ninf);
+          const int idx = wbegin + (4 * j);
+          if (need_above && ok) {
+            above += static_cast<unsigned>(f.x > logit) + static_cast<unsigned>(f.y > logit) +
+                     static_cast<unsigned>(f.z > logit) + static_cast<unsigned>(f.w > logit);
+          }
+          push_warp_top(f.x, idx);
+          push_warp_top(f.y, idx + 1);
+          push_warp_top(f.z, idx + 2);
+          push_warp_top(f.w, idx + 3);
+        }
+        scalar_from = wbegin + (4 * quads);
+      }
+      for (int base = scalar_from; base < wend; base += 32) {
+        const int idx = base + static_cast<int>(lane);
+        const float v = idx < wend ? row[idx] : ninf;
+        if (need_above) above += static_cast<unsigned>(v > logit);
+        push_warp_top(v, idx);
+      }
+      if (need_above) {
+        for (int o = 16; o > 0; o >>= 1) above += __shfl_xor_sync(kFullMask, above, o);
+        if (lane == 0U) s.warp_finite[warp] = above;
+      }
       __syncthreads();
+      if (tid == 0U) {
+        for (unsigned k = 0; k < count; ++k) {
+          s.pair_logit[k] = s.scratch.warp_top.val[0][k];
+          s.pair_id[k] = s.scratch.warp_top.id[0][k];
+        }
+        for (unsigned w = 1; w < static_cast<unsigned>(kSampleWarps); ++w) {
+          for (unsigned k = 0; k < count; ++k) {
+            const float cv = s.scratch.warp_top.val[w][k];
+            const int ci = s.scratch.warp_top.id[w][k];
+            if (!(cv > ninf)) break;
+            const float tv = s.pair_logit[count - 1U];
+            const int ti = s.pair_id[count - 1U];
+            if (!(cv > tv || (cv == tv && ci < ti))) break;
+            InsertSortedPair(s.pair_logit, s.pair_id, count, cv, ci);
+          }
+        }
+        unsigned block_above = 0;
+        if (need_above) {
+          for (int i = 0; i < kSampleWarps; ++i) block_above += s.warp_finite[i];
+        }
+        s.rank_out = block_above;
+      }
       if (kCluster > 1) {
-        // The row keeps `count` in all; the first block gathers every
-        // block's (ranks after its own), then sorts them.
         Blocks::Sync();
-        if (rank == 0 && tid == 0) {
-          unsigned have = s.pairs < static_cast<unsigned>(kSampleTopMost)
-                              ? s.pairs
-                              : static_cast<unsigned>(kSampleTopMost);
+        if (rank == 0U && tid == 0U) {
+          unsigned total_above = s.rank_out;
           for (unsigned r = 1; r < static_cast<unsigned>(kCluster); ++r) {
-            const unsigned theirs = *Blocks::At(&s.pairs, r);
+            total_above += *Blocks::At(&s.rank_out, r);
+            const float* vals = Blocks::At(&s.pair_logit[0], r);
             const int* ids = Blocks::At(&s.pair_id[0], r);
-            const float* logits = Blocks::At(&s.pair_logit[0], r);
-            for (unsigned i = 0; i < theirs && have < static_cast<unsigned>(kSampleTopMost); ++i) {
-              s.pair_id[have] = ids[i];
-              s.pair_logit[have] = logits[i];
-              ++have;
+            for (unsigned k = 0; k < count; ++k) {
+              const float cv = vals[k];
+              const int ci = ids[k];
+              if (!(cv > ninf)) break;
+              const float tv = s.pair_logit[count - 1U];
+              const int ti = s.pair_id[count - 1U];
+              if (!(cv > tv || (cv == tv && ci < ti))) break;
+              InsertSortedPair(s.pair_logit, s.pair_id, count, cv, ci);
             }
           }
+          s.rank_out = 1U + total_above;
         }
-      }
-      if (rank == 0 && tid == 0) {
-        // At most kSampleTopMost: an insertion sort, more likely first.
-        for (unsigned i = 1; i < count; ++i) {
-          const int id = s.pair_id[i];
-          const float v = s.pair_logit[i];
-          unsigned j = i;
-          for (; j > 0 &&
-                 (s.pair_logit[j - 1] < v || (s.pair_logit[j - 1] == v && s.pair_id[j - 1] > id));
-               --j) {
-            s.pair_id[j] = s.pair_id[j - 1];
-            s.pair_logit[j] = s.pair_logit[j - 1];
-          }
-          s.pair_id[j] = id;
-          s.pair_logit[j] = v;
-        }
+      } else if (tid == 0U) {
+        s.rank_out = 1U + s.rank_out;
       }
     }
+  } else if (tid == 0U && rank == 0U) {
+    s.rank_out = 0U;
   }
   __syncthreads();
   if (rank == 0) {
+    const double lse = s.lse;
+    const unsigned final_rank = s.rank_out;
     const auto bits = static_cast<unsigned long long>(__double_as_longlong(lse));
     for (unsigned i = tid; i < static_cast<unsigned>(kSampleRecordWords); i += kSampleThreads) {
       std::int32_t word = 0;
@@ -2227,7 +2484,7 @@ __global__ void __launch_bounds__(kSampleThreads)
       if (i == 2) word = __float_as_int(static_cast<float>(static_cast<double>(logit) - lse));
       if (i == 3) word = __float_as_int(static_cast<float>(lse));
       if (i == 4) word = __float_as_int(logit);
-      if (i == 5) word = static_cast<std::int32_t>(rank_out);
+      if (i == 5) word = static_cast<std::int32_t>(final_rank);
       if (i == 6) word = static_cast<std::int32_t>(top != 0 ? count : 0U);
       if (i == 8) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits));
       if (i == 9) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits >> 32U));
@@ -2821,11 +3078,10 @@ __global__ void __launch_bounds__(256)
   const std::int64_t r = blockIdx.x;
   const float* ra = a + r * w;
   const float* rb = b + r * w;
-  const bool vec4 = ((w & 3) == 0) &&
-                    (((reinterpret_cast<std::uintptr_t>(a) |
-                       reinterpret_cast<std::uintptr_t>(b)) &
-                      15U) == 0) &&
-                    ((reinterpret_cast<std::uintptr_t>(out) & (kBf16Out ? 7U : 15U)) == 0);
+  const bool vec4 =
+      ((w & 3) == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(a) | reinterpret_cast<std::uintptr_t>(b)) & 15U) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(out) & (kBf16Out ? 7U : 15U)) == 0);
   const int w4 = w >> 2;
   const bool reg_cache = vec4 && (w4 <= 256 * kCacheVecs);
   float4 xa_reg[kCacheVecs];
@@ -3055,77 +3311,76 @@ std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tenso
   const auto& dev_info = ggml_cuda_info().devices[device];
   const std::size_t max_smem = dev_info.smpb;
   const std::size_t max_smem_optin = dev_info.smpbo;
-  return launch.Run(base::Bytes(0), [node, device, max_smem,
-                                     max_smem_optin](ggml_backend_cuda_context& context) {
-    const bool cluster_ok = BlockMixClusterPdlSupported(device);
-    const ggml_tensor* entries = node->src[0];
-    const ggml_tensor* queries = node->src[1];
-    const ggml_tensor* partial = node->src[2];
-    const int w = static_cast<int>(entries->ne[0]);
-    const int n_entries = static_cast<int>(entries->ne[1]);
-    const int total_n = n_entries + (partial != nullptr ? 1 : 0);
-    const int rows = static_cast<int>(entries->ne[2]);
-    const int q = static_cast<int>(queries->ne[1]);
-    const float eps = LlmpOpFloat(node, 0);
-    const std::int64_t e_s1 = static_cast<std::int64_t>(entries->nb[1] / sizeof(float));
-    const std::int64_t e_s2 = static_cast<std::int64_t>(entries->nb[2] / sizeof(float));
-    const std::uintptr_t align_mask =
-        reinterpret_cast<std::uintptr_t>(entries->data) |
-        reinterpret_cast<std::uintptr_t>(queries->data) |
-        reinterpret_cast<std::uintptr_t>(node->data) |
-        (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial->data) : 0U);
-    const bool vec4 =
-        ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) && ((align_mask & 15U) == 0);
-    const int w4 = w >> 2;
-    const int cluster_iters = (w4 + 255) >> 8;
-    const std::size_t cluster_smem = static_cast<std::size_t>(total_n) *
-                                     static_cast<std::size_t>(cluster_iters) *
-                                     static_cast<std::size_t>(kBlockMixClusterThreads) *
-                                     sizeof(float4);
-    if (cluster_ok && vec4 && rows <= 4 && w4 >= 256 &&
-        (cluster_smem + sizeof(BlockMixClusterSmem)) <= max_smem) {
-      cudaLaunchConfig_t config{};
-      config.gridDim = dim3(static_cast<unsigned>(rows) * kBlockMixCluster);
-      config.blockDim = dim3(kBlockMixClusterThreads);
-      config.dynamicSmemBytes = cluster_smem;
-      config.stream = context.stream();
-      cudaLaunchAttribute attrs[2]{};
-      attrs[0].id = cudaLaunchAttributeClusterDimension;
-      attrs[0].val.clusterDim = {kBlockMixCluster, 1, 1};
-      unsigned num_attrs = 1;
+  return launch.Run(
+      base::Bytes(0), [node, device, max_smem, max_smem_optin](ggml_backend_cuda_context& context) {
+        const bool cluster_ok = BlockMixClusterPdlSupported(device);
+        const ggml_tensor* entries = node->src[0];
+        const ggml_tensor* queries = node->src[1];
+        const ggml_tensor* partial = node->src[2];
+        const int w = static_cast<int>(entries->ne[0]);
+        const int n_entries = static_cast<int>(entries->ne[1]);
+        const int total_n = n_entries + (partial != nullptr ? 1 : 0);
+        const int rows = static_cast<int>(entries->ne[2]);
+        const int q = static_cast<int>(queries->ne[1]);
+        const float eps = LlmpOpFloat(node, 0);
+        const std::int64_t e_s1 = static_cast<std::int64_t>(entries->nb[1] / sizeof(float));
+        const std::int64_t e_s2 = static_cast<std::int64_t>(entries->nb[2] / sizeof(float));
+        const std::uintptr_t align_mask =
+            reinterpret_cast<std::uintptr_t>(entries->data) |
+            reinterpret_cast<std::uintptr_t>(queries->data) |
+            reinterpret_cast<std::uintptr_t>(node->data) |
+            (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial->data) : 0U);
+        const bool vec4 =
+            ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) && ((align_mask & 15U) == 0);
+        const int w4 = w >> 2;
+        const int cluster_iters = (w4 + 255) >> 8;
+        const std::size_t cluster_smem =
+            static_cast<std::size_t>(total_n) * static_cast<std::size_t>(cluster_iters) *
+            static_cast<std::size_t>(kBlockMixClusterThreads) * sizeof(float4);
+        if (cluster_ok && vec4 && rows <= 4 && w4 >= 256 &&
+            (cluster_smem + sizeof(BlockMixClusterSmem)) <= max_smem) {
+          cudaLaunchConfig_t config{};
+          config.gridDim = dim3(static_cast<unsigned>(rows) * kBlockMixCluster);
+          config.blockDim = dim3(kBlockMixClusterThreads);
+          config.dynamicSmemBytes = cluster_smem;
+          config.stream = context.stream();
+          cudaLaunchAttribute attrs[2]{};
+          attrs[0].id = cudaLaunchAttributeClusterDimension;
+          attrs[0].val.clusterDim = {kBlockMixCluster, 1, 1};
+          unsigned num_attrs = 1;
 #if defined(GGML_CUDA_USE_PDL)
-      if (ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void*>(BlockMixClusterKernel))) {
-        attrs[num_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attrs[num_attrs].val.programmaticStreamSerializationAllowed = 1;
-        ++num_attrs;
-      }
+          if (ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void*>(BlockMixClusterKernel))) {
+            attrs[num_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attrs[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+            ++num_attrs;
+          }
 #endif
-      config.attrs = attrs;
-      config.numAttrs = num_attrs;
-      CUDA_CHECK(cudaLaunchKernelEx(
-          &config, BlockMixClusterKernel, static_cast<const float*>(entries->data),
-          static_cast<const float*>(queries->data),
-          partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
-          static_cast<float*>(node->data), w, n_entries, total_n, q, e_s1, e_s2, eps));
-      return;
-    }
-    const std::size_t need_smem =
-        static_cast<std::size_t>(total_n) * static_cast<std::size_t>(w) * sizeof(float);
-    bool use_smem = false;
-    if (vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem) {
-      use_smem = true;
-    } else if (vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem_optin) {
-      use_smem = BlockMixOptInSmem(device, need_smem);
-    }
-    const std::size_t smem_bytes = use_smem ? need_smem : 0U;
-    ggml_cuda_kernel_launch(
-        BlockMixKernel,
-        ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(rows)), dim3(256), smem_bytes,
-                                       context.stream()),
-        static_cast<const float*>(entries->data), static_cast<const float*>(queries->data),
-        partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
-        static_cast<float*>(node->data), w, n_entries, total_n, q, e_s1, e_s2, eps, use_smem);
-  });
+          config.attrs = attrs;
+          config.numAttrs = num_attrs;
+          CUDA_CHECK(cudaLaunchKernelEx(
+              &config, BlockMixClusterKernel, static_cast<const float*>(entries->data),
+              static_cast<const float*>(queries->data),
+              partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
+              static_cast<float*>(node->data), w, n_entries, total_n, q, e_s1, e_s2, eps));
+          return;
+        }
+        const std::size_t need_smem =
+            static_cast<std::size_t>(total_n) * static_cast<std::size_t>(w) * sizeof(float);
+        bool use_smem = false;
+        if (vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem) {
+          use_smem = true;
+        } else if (vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem_optin) {
+          use_smem = BlockMixOptInSmem(device, need_smem);
+        }
+        const std::size_t smem_bytes = use_smem ? need_smem : 0U;
+        ggml_cuda_kernel_launch(
+            BlockMixKernel,
+            ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(rows)), dim3(256), smem_bytes,
+                                           context.stream()),
+            static_cast<const float*>(entries->data), static_cast<const float*>(queries->data),
+            partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
+            static_cast<float*>(node->data), w, n_entries, total_n, q, e_s1, e_s2, eps, use_smem);
+      });
 }
 
 std::expected<void, KernelFailure> RunWriteSlots(LaunchContext& launch, ggml_tensor* node) {
@@ -3220,11 +3475,11 @@ std::expected<void, KernelFailure> RunDualRmsNormConcat(LaunchContext& launch, g
     const int w = static_cast<int>(a->ne[0]);
     const int rows = static_cast<int>(a->ne[1]);
     const float eps = LlmpOpFloat(node, 0);
-    ggml_cuda_kernel_launch(
-        DualRmsNormConcatKernel<false>,
-        ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(rows)), dim3(256), 0,
-                                       context.stream()),
-        static_cast<const float*>(a->data), static_cast<const float*>(b->data), node->data, w, eps);
+    ggml_cuda_kernel_launch(DualRmsNormConcatKernel<false>,
+                            ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(rows)),
+                                                           dim3(256), 0, context.stream()),
+                            static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+                            node->data, w, eps);
   });
 }
 
@@ -3237,11 +3492,11 @@ std::expected<void, KernelFailure> RunDualRmsNormConcatBf16(LaunchContext& launc
     const int w = static_cast<int>(a->ne[0]);
     const int rows = static_cast<int>(a->ne[1]);
     const float eps = LlmpOpFloat(dual, 0);
-    ggml_cuda_kernel_launch(
-        DualRmsNormConcatKernel<true>,
-        ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(rows)), dim3(256), 0,
-                                       context.stream()),
-        static_cast<const float*>(a->data), static_cast<const float*>(b->data), bf16->data, w, eps);
+    ggml_cuda_kernel_launch(DualRmsNormConcatKernel<true>,
+                            ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(rows)),
+                                                           dim3(256), 0, context.stream()),
+                            static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+                            bf16->data, w, eps);
   });
 }
 

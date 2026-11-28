@@ -2120,7 +2120,7 @@ TEST_F(GgmlOpsTest, SampleRowsScoresForcedTokensAndTopPairs) {
     SamplingParams params;
     std::int32_t forced = -1;
     std::uint32_t top = 0;
-    int shape = 0;  // 0 spread, 1 ties, 2 a short finite row, 3 bad forced
+    int shape = 0;  // 0 spread, 1 ties, 2 a short finite row, 3 bad forced, 4 two finite
     int status = 0;
   };
   const std::vector<Case> cases = {
@@ -2129,11 +2129,16 @@ TEST_F(GgmlOpsTest, SampleRowsScoresForcedTokensAndTopPairs) {
       {.params = {.temperature = 0}, .forced = 99, .top = 20},
       {.params = {.temperature = 0}, .forced = 500, .top = 0},
       {.params = {.temperature = 0}, .forced = 3, .top = 20, .shape = 1},
+      {.params = {.temperature = 0}, .top = 2},
+      {.params = {.temperature = 0}, .top = 2, .shape = 1},
+      {.params = {.temperature = 0.7F, .top_p = 0.95F}, .top = 2},
+      {.params = {.temperature = 0.7F, .top_k = 40, .top_p = 0.95F}, .top = 2, .shape = 1},
       {.params = {.temperature = 0}, .top = 5},
       {.params = {.temperature = 0.7F, .top_p = 0.95F}, .top = 5},
       {.params = {.temperature = 1.3F, .top_k = 50, .top_p = 0.9F}, .top = 20, .shape = 1},
       {.params = {.temperature = 1}, .top = 20, .shape = 2},
       {.params = {.temperature = 0}, .forced = 12, .top = 5, .shape = 2},
+      {.params = {.temperature = 0}, .top = 5, .shape = 4},
       {.params = {.temperature = 0}, .forced = 5, .top = 5, .shape = 3, .status = 2},
       {.params = {.temperature = 0}, .forced = static_cast<std::int32_t>(kVocab), .status = 3},
       {.params = {.temperature = 0}, .top = 21, .status = 3},
@@ -2152,6 +2157,11 @@ TEST_F(GgmlOpsTest, SampleRowsScoresForcedTokensAndTopPairs) {
       for (std::size_t i = 0; i < 9; ++i) row[(i * 3001) + 12] = static_cast<float>(i % 4);
     }
     if (cases[r].shape == 3) row[5] = kNegInf;
+    if (cases[r].shape == 4) {
+      std::ranges::fill(row, kNegInf);
+      row[42] = 3.5F;
+      row[100'003] = 7.25F;
+    }
     std::ranges::copy(row, host.begin() + static_cast<std::ptrdiff_t>(r * kHeadWidth));
     logical.push_back(std::move(row));
     const auto packed = llmp::execution::PackSampleRow(
@@ -2646,7 +2656,8 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
   int major = 0, minor = 0;
   ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
   ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
-  const Bytes lt_bytes = llmp::kernels::ggml::CublasHandle::UpstreamWorkspace((100 * major) + (10 * minor));
+  const Bytes lt_bytes =
+      llmp::kernels::ggml::CublasHandle::UpstreamWorkspace((100 * major) + (10 * minor));
   void* lt_ws = nullptr;
   ASSERT_EQ(cudaMalloc(&lt_ws, lt_bytes.value()), cudaSuccess);
   malloced_.push_back(lt_ws);
@@ -2701,7 +2712,8 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
         sq += v * v;
       }
       mean /= static_cast<double>(kD);
-      const double inv = 1.0 / std::sqrt(std::max(0.0, sq / static_cast<double>(kD) - mean * mean) + 1e-5);
+      const double inv =
+          1.0 / std::sqrt(std::max(0.0, sq / static_cast<double>(kD) - mean * mean) + 1e-5);
       for (std::int64_t d = 0; d < kD; ++d) {
         const double ref = (hx[static_cast<std::size_t>(r * kD + d)] - mean) * inv *
                                hw[static_cast<std::size_t>(d)] +
@@ -2765,8 +2777,9 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
     auto* fc2_erf = Place(Memory::kCudaMalloc, ggml_mul_mat(c, w2, gelu_erf));
     auto* add2_erf = Place(Memory::kCudaMalloc, ggml_add(c, fc2_erf, b2));
     Launched(llmp::kernels::ggml::MulMatCublas(*launch, fc1_raw), "fc1_raw");
-    Launched(llmp::kernels::ggml::RunBiasGeluMulMatBias(*launch, add1_erf, gelu_erf, fc2_erf, add2_erf),
-             "bias_gelu_mul_mat_bias");
+    Launched(
+        llmp::kernels::ggml::RunBiasGeluMulMatBias(*launch, add1_erf, gelu_erf, fc2_erf, add2_erf),
+        "bias_gelu_mul_mat_bias");
 
     auto* fc1_m = Place(Memory::kCudaMalloc, ggml_mul_mat(c, w1, x));
     auto* add1_m = Place(Memory::kCudaMalloc, ggml_add(c, fc1_m, b1));
@@ -2787,12 +2800,14 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
         double acc = hb1[static_cast<std::size_t>(m)];
         for (std::int64_t k = 0; k < kK; ++k) {
           acc += static_cast<double>(ggml_fp16_to_fp32(hw1[static_cast<std::size_t>(m * kK + k)])) *
-                 static_cast<double>(ggml_fp16_to_fp32(ggml_fp32_to_fp16(hx[static_cast<std::size_t>(n * kK + k)])));
+                 static_cast<double>(ggml_fp16_to_fp32(
+                     ggml_fp32_to_fp16(hx[static_cast<std::size_t>(n * kK + k)])));
         }
         const std::size_t idx = static_cast<std::size_t>(n * kM1 + m);
         EXPECT_NEAR(got_mm1[idx], static_cast<float>(acc), 5e-3f);
         h_erf[idx] = 0.5 * acc * (1.0 + std::erf(acc * 0.7071067811865475));
-        h_tanh[idx] = 0.5 * acc * (1.0 + std::tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)));
+        h_tanh[idx] =
+            0.5 * acc * (1.0 + std::tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)));
       }
     }
     for (std::int64_t n = 0; n < kN; ++n) {
@@ -2800,7 +2815,8 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
         double acc_e = hb2[static_cast<std::size_t>(m)];
         double acc_t = hb2[static_cast<std::size_t>(m)];
         for (std::int64_t k = 0; k < kM1; ++k) {
-          const double w = static_cast<double>(ggml_fp16_to_fp32(hw2[static_cast<std::size_t>(m * kM1 + k)]));
+          const double w =
+              static_cast<double>(ggml_fp16_to_fp32(hw2[static_cast<std::size_t>(m * kM1 + k)]));
           acc_e += w * h_erf[static_cast<std::size_t>(n * kM1 + k)];
           acc_t += w * h_tanh[static_cast<std::size_t>(n * kM1 + k)];
         }
@@ -2827,7 +2843,8 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
       for (std::int64_t t = 0; t < kT; ++t) {
         for (std::int64_t d = 0; d < kD; ++d) {
           const float ref = hsrc[static_cast<std::size_t>((t * kH + h) * kD + d)];
-          const float actual = ggml_fp16_to_fp32(got[static_cast<std::size_t>((h * kT + t) * kD + d)]);
+          const float actual =
+              ggml_fp16_to_fp32(got[static_cast<std::size_t>((h * kT + t) * kD + d)]);
           EXPECT_NEAR(actual, ref, 1e-3f);
         }
       }
@@ -2837,10 +2854,12 @@ TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
     constexpr std::int64_t kR = 64, kC = 48;
     const auto hbase = make_vec(kR * kC, 1.0f, 0.1f);
     const auto hres = make_vec(kC * kR, 0.8f, -0.2f);
-    auto* base = Place(Memory::kCudaMalloc, ggml_new_tensor_4d(c, GGML_TYPE_F32, kR, kC, 1, 1), hbase);
+    auto* base =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_4d(c, GGML_TYPE_F32, kR, kC, 1, 1), hbase);
     auto* perm1 = ggml_permute(c, base, 2, 0, 1, 3);  // [kC, 1, kR, 1]
     auto* t1 = Place(Memory::kCudaMalloc, ggml_cont(c, perm1));
-    auto* res = Place(Memory::kCudaMalloc, ggml_new_tensor_4d(c, GGML_TYPE_F32, kC, 1, kR, 1), hres);
+    auto* res =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_4d(c, GGML_TYPE_F32, kC, 1, kR, 1), hres);
     auto* add = Place(Memory::kCudaMalloc, ggml_add(c, res, t1));
     auto* perm2 = ggml_permute(c, add, 1, 2, 0, 3);  // [kR, kC, 1, 1]
     auto* t2 = Place(Memory::kCudaMalloc, ggml_cont(c, perm2));
