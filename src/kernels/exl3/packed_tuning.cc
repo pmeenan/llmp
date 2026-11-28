@@ -384,7 +384,14 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
 
 bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan) {
   if (arch != 121) return false;
-  if (plan.config == 0) return plan.blocks < n / GemvColumns(0);
+  if (plan.config == 0) {
+    // Decline narrow GEMV when it spills across multiple waves (blocks < n/32),
+    // or on 4-bit long-K mid-narrow outputs (k >= 4096, 512 <= n < 1024, e.g.
+    // 4864x896 at 28 blocks on 48 SMs) where split-K 48-block GEMM beats narrow
+    // GEMV by 1.14-1.17x across rows 1..4 on GB10 (while n <= 256 keeps GEMV to
+    // avoid heavy split-K reduction overhead).
+    return plan.blocks < n / GemvColumns(0) || (bits == 4 && k >= 4096 && n >= 512 && n < 1024);
+  }
   return (bits == 2 && k >= 5120) || (bits == 4 && k >= 4096 && n >= 12288);
 }
 

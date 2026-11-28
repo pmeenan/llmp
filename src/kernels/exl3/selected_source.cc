@@ -1574,9 +1574,11 @@ bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
 class Source final : public kernels::SelectedSource {
  public:
   Source(FrozenCache cache, std::optional<GemvCapacity> capacity,
-         std::optional<PackedCapacity> defaults, bool generic = false)
+         std::optional<PackedCapacity> defaults, bool generic = false,
+         bool device_gemv_declines = false)
       : cache_(cache),
         generic_(generic),
+        device_gemv_declines_(device_gemv_declines),
         capacity_(capacity),
         defaults_(defaults),
         canonical_(exl3::Implementations()),
@@ -2086,7 +2088,11 @@ class Source final : public kernels::SelectedSource {
   std::optional<GemvPlan> Gemv(format::Codebook codebook, int rows, int k, int n, int bits,
                                Output output) const {
     if (!capacity_) return {};
-    return GemvPlanAt(*capacity_, codebook, rows, k, n, bits, output);
+    auto plan = GemvPlanAt(*capacity_, codebook, rows, k, n, bits, output);
+    if (plan && device_gemv_declines_ && DeviceDeclinesGemv(capacity_->arch, bits, k, n, *plan)) {
+      return std::nullopt;
+    }
+    return plan;
   }
   std::uint64_t persistent_bytes() const override { return kPersistent; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }
@@ -2683,6 +2689,7 @@ class Source final : public kernels::SelectedSource {
   base::Sha256Digest identity_{};
   FrozenCache cache_;
   bool generic_ = false;
+  bool device_gemv_declines_ = false;
   std::optional<GemvCapacity> capacity_;
   std::optional<PackedCapacity> defaults_;
   std::vector<execution::Implementation> canonical_;
@@ -2780,7 +2787,9 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Devic
        {FrozenCache::k40G, FrozenCache::k45G, FrozenCache::k40O, FrozenCache::k45O}) {
     // G profiles retain their measured GEMM-only routing; occupancy facts
     // still identify their actual device and prevent borrowing 48-SM pins.
-    sources.push_back(std::make_shared<Source>(cache, *gemv, std::nullopt));
+    // O profiles respect DeviceDeclinesGemv so GB10-declined shapes (e.g.
+    // 896x4864, 4864x896) route to GEMM rather than slower narrow GEMV.
+    sources.push_back(std::make_shared<Source>(cache, *gemv, std::nullopt, false, true));
   }
   sources.push_back(std::make_shared<Source>(FrozenCache::k45O, *gemv, *packed, true));
   return kernels::CompositeSelectedSource(std::move(sources));

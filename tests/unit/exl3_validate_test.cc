@@ -280,6 +280,10 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1536, 1536, narrow_waves));  // 48 of 48
   EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 17408, 5120, narrow_waves));
   EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 896, 4864, narrow_waves));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 4864, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 6656, 256, {.config = 0, .blocks = 8}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 128, {.config = 0, .blocks = 4}));
   EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 5120, 17408, wide));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 4096, 17408, wide));  // below the screened k
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 151936, wide));

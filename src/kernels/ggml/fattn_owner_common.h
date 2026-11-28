@@ -115,7 +115,7 @@ inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int6
   // group-one tile it ran before: not measured grouped (Q35-C5).
   // Head size 512 at a multiple of 8 (Gemma 4 12B/26B-A4B/31B global layers)
   // and head size 256 at GQA 5..7 (Qwen3.8-27B) support 1..8 rows per owner.
-  if (rows == 1 && (kd == 128 || kd == 64) && ratio % 8 == 0) return true;
+  if (rows == 1 && ((kd == 128 && ratio % 8 == 0) || (kd == 64 && ratio > 4))) return true;
   return (kd == 512 && ratio % 8 == 0) || (kd == 256 && ratio > 4 && ratio % 8 != 0);
 }
 // Whether the grouped tile's groups are whole (its sinks are read from each
@@ -208,7 +208,8 @@ inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t
   // to 4,096 cells, 1.02x/1.09x at 8,192, 0.86x with one owner at 8,192
   // among short ones; measured to 4 owners.
   const bool head =
-      kd == 128 || ((kd == 256 || (kd == 192 && vd == 128)) && cohort <= kOwnerScaledMaxCohortD256);
+      kd == 128 ||
+      ((kd == 64 || kd == 256 || (kd == 192 && vd == 128)) && cohort <= kOwnerScaledMaxCohortD256);
   return mma_compiled && rows == 1 && head && cells > 0 && cells <= kOwnerScaledMaxCells &&
          cohort >= 2 && cohort <= kOwnerScaledMaxCohort &&
          (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap) ||

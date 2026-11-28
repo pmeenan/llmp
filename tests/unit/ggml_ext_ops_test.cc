@@ -11175,7 +11175,13 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_TRUE(kg::CheckOwnerCommonShape(shape));
   // Where scaled owners pay: the grouped decode tile only.
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 4));
-  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 64, 8, 0.0F, true, 1280, 4));  // unmeasured
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 64, 8, 0.0F, true, 1280, 4));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 1024, 2));   // D64 GQA7 C2
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 4096, 4));   // D64 GQA7 C4
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 8192, 4));  // >4096 cells
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 1024, 5));  // >4 owners
+  EXPECT_TRUE(kg::OwnerCommonGroupedDecode(64, 64, 1, 14, 2, 0.0F));               // D64 GQA7
+  EXPECT_FALSE(kg::OwnerCommonGroupedWhole(14, 2));                                // partial group
   EXPECT_FALSE(
       kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, false, 1280, 4));        // runtime kernel
   EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 32, 8, 0.0F, true, 1280, 4));  // GQA 4
