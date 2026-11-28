@@ -1695,6 +1695,80 @@ TEST_F(Qwen38FastTest, TheRouterTakesAnF32GateRow) {
   }
 }
 
+// 4-warp MoeRouterKernel (E >= 256, tokens <= 16) matches 1-warp (tokens > 16)
+// with identical expert ids and exact lowest-index tie-breaking across warp
+// boundaries for both kPerWarp == 4 (E = 256, 512) and kPerWarp == 8 (E = 1024).
+TEST_F(Qwen38FastTest, TheFourWarpRouterMatchesOneWarpAndBreaksTiesDeterministically) {
+  constexpr std::int64_t used = 10;
+  for (const std::int64_t experts : {256, 512, 1024}) {
+    constexpr std::int64_t t_fast = 4;
+    constexpr std::int64_t t_ref = 17;  // > 16 -> 1-warp MoeRouterKernel
+    auto logits_ref = Normal(71 + static_cast<std::uint64_t>(experts),
+                             static_cast<std::size_t>(experts * t_ref), 2.0f);
+    // Token 0: exact ties across all 4 warps' slices and within warps.
+    for (std::int64_t e = 0; e < experts; ++e) {
+      logits_ref[static_cast<std::size_t>(e)] = -5.0f;
+    }
+    const std::int64_t stride = experts / 4;
+    for (int w = 0; w < 4; ++w) {
+      logits_ref[static_cast<std::size_t>((w * stride) + 3)] = 3.0f;
+      logits_ref[static_cast<std::size_t>((w * stride) + 35)] = 3.0f;
+      logits_ref[static_cast<std::size_t>((w * stride) + 1)] = 1.5f;
+    }
+    const auto x_ref =
+        Normal(72 + static_cast<std::uint64_t>(experts), static_cast<std::size_t>(kWidth * t_ref));
+    const auto gate_b = ToBf16(Normal(73, kWidth, 0.05f));
+    const std::vector<float> logits_fast(
+        logits_ref.begin(), logits_ref.begin() + static_cast<std::ptrdiff_t>(experts * t_fast));
+    const std::vector<float> x_fast(x_ref.begin(),
+                                    x_ref.begin() + static_cast<std::ptrdiff_t>(kWidth * t_fast));
+    ggml_tensor* l_fast =
+        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, experts, t_fast), logits_fast);
+    ggml_tensor* x_t_fast = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, t_fast), x_fast);
+    ggml_tensor* l_ref = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, experts, t_ref), logits_ref);
+    ggml_tensor* x_t_ref = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, t_ref), x_ref);
+    ggml_tensor* gate_row = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_BF16, kWidth), gate_b);
+    ggml_tensor* r_fast = kg::MoeRouter(c(), l_fast, x_t_fast, gate_row, used);
+    ggml_tensor* r_ref = kg::MoeRouter(c(), l_ref, x_t_ref, gate_row, used);
+    Run({r_fast, r_ref});
+    const auto fast_blob = Download<std::int32_t>(r_fast);
+    const auto ref_blob = Download<std::int32_t>(r_ref);
+    const kg::MoeRouterLayout lf{.used = used, .t = t_fast};
+    const kg::MoeRouterLayout lr{.used = used, .t = t_ref};
+    // Expert ids must be bit-identical (memcmp == 0) across all t_fast tokens.
+    ASSERT_EQ(std::memcmp(fast_blob.data(), ref_blob.data(),
+                          static_cast<std::size_t>(used * t_fast) * sizeof(std::int32_t)),
+              0)
+        << "experts " << experts;
+    // Verify lowest-index tie-breaking explicitly on token 0.
+    const std::array<std::int32_t, 10> want_ties = {3,
+                                                    35,
+                                                    static_cast<std::int32_t>(stride + 3),
+                                                    static_cast<std::int32_t>(stride + 35),
+                                                    static_cast<std::int32_t>((2 * stride) + 3),
+                                                    static_cast<std::int32_t>((2 * stride) + 35),
+                                                    static_cast<std::int32_t>((3 * stride) + 3),
+                                                    static_cast<std::int32_t>((3 * stride) + 35),
+                                                    1,
+                                                    static_cast<std::int32_t>(stride + 1)};
+    for (std::size_t j = 0; j < want_ties.size(); ++j) {
+      EXPECT_EQ(fast_blob[j], want_ties[j]) << "experts " << experts << " pick " << j;
+    }
+    std::vector<float> wf(static_cast<std::size_t>(used * t_fast));
+    std::vector<float> wr(static_cast<std::size_t>(used * t_fast));
+    std::memcpy(wf.data(), fast_blob.data() + (lf.weights() / 4), wf.size() * 4);
+    std::memcpy(wr.data(), ref_blob.data() + (lr.weights() / 4), wr.size() * 4);
+    std::vector<double> wr_d(wr.begin(), wr.end());
+    ExpectNear(wf, wr_d, 1e-12, "4-warp weights E=" + std::to_string(experts));
+    std::vector<float> gf(static_cast<std::size_t>(t_fast));
+    std::vector<float> gr(static_cast<std::size_t>(t_fast));
+    std::memcpy(gf.data(), fast_blob.data() + (lf.gate() / 4), gf.size() * 4);
+    std::memcpy(gr.data(), ref_blob.data() + (lr.gate() / 4), gr.size() * 4);
+    std::vector<double> gr_d(gr.begin(), gr.end());
+    ExpectNear(gf, gr_d, 1e-11, "4-warp gate E=" + std::to_string(experts));
+  }
+}
+
 TEST_F(Qwen38FastTest, GatedDeltaNetTakesBf16RowsAndQuantizesItsGate) {
   constexpr std::int64_t d = 128;
   constexpr std::int64_t heads = 48;

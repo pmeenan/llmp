@@ -2598,6 +2598,142 @@ __global__ void __launch_bounds__(kRouterWarps * 32)
   }
 }
 
+// 4-warp-per-token specialization of MoeRouterKernel for wide expert counts
+// (E >= 256, slots >= 8) and small batches (tokens <= 16): splits the expert
+// slots across 4 warps (kPerWarp <= 4 or 8 regs/lane), reduces max/sum and
+// each top-k pick across warps in shared memory with the exact same lowest-id
+// tie-breaking, and cooperates across all 128 threads on the shared gate dot.
+template <typename GateRow, int kPerWarp>
+__global__ void __launch_bounds__(128)
+    MoeRouter4WarpKernel(const float* __restrict__ logits, const float4* __restrict__ x,
+                         const GateRow* __restrict__ gate_row, std::int32_t* __restrict__ ids,
+                         float* __restrict__ weights, float* __restrict__ gate, int slots, int used,
+                         int width4) {
+  ggml_cuda_pdl_lc();
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const std::int64_t t = static_cast<std::int64_t>(blockIdx.x);
+  const float* l = logits + (t * slots * 32);
+
+  __shared__ float sh_max[4];
+  __shared__ float sh_sum[4];
+  __shared__ float sh_best[2][4];
+  __shared__ int sh_idx[2][4];
+
+  float p[kPerWarp];
+  float most = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < kPerWarp; ++i) {
+    const int s = (warp * kPerWarp) + i;
+    p[i] = s < slots ? l[(32 * s) + lane] : -INFINITY;
+    most = fmaxf(most, p[i]);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, offset, 32));
+  }
+  if (lane == 0) {
+    sh_max[warp] = most;
+  }
+  __syncthreads();
+  most = fmaxf(fmaxf(sh_max[0], sh_max[1]), fmaxf(sh_max[2], sh_max[3]));
+
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kPerWarp; ++i) {
+    const int s = (warp * kPerWarp) + i;
+    p[i] = s < slots ? expf(p[i] - most) : -1.0f;
+    sum += s < slots ? p[i] : 0.0f;
+  }
+  sum = WarpSum(sum);
+  if (lane == 0) {
+    sh_sum[warp] = sum;
+  }
+  __syncthreads();
+  const float inverse = 1.0f / ((sh_sum[0] + sh_sum[1]) + (sh_sum[2] + sh_sum[3]));
+
+#pragma unroll
+  for (int i = 0; i < kPerWarp; ++i) {
+    const int s = (warp * kPerWarp) + i;
+    const float q = p[i] * inverse;
+    p[i] = s < slots ? (q >= 0.0f ? q : 0.0f) : -1.0f;
+  }
+
+  float mine = 0.0f;  // warp 0, lane j: the j-th pick's probability
+  float picked = 0.0f;
+  for (int j = 0; j < used; ++j) {
+    float best = -1.0f;
+    int index = 0x7fffffff;
+#pragma unroll
+    for (int i = 0; i < kPerWarp; ++i) {
+      if (p[i] > best) {
+        best = p[i];
+        index = (32 * ((warp * kPerWarp) + i)) + lane;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float b = __shfl_xor_sync(0xffffffffu, best, offset, 32);
+      const int bi = __shfl_xor_sync(0xffffffffu, index, offset, 32);
+      if (b > best || (b == best && bi < index)) {
+        best = b;
+        index = bi;
+      }
+    }
+    const int buf = j & 1;
+    if (lane == 0) {
+      sh_best[buf][warp] = best;
+      sh_idx[buf][warp] = index;
+    }
+    __syncthreads();
+    float gbest = sh_best[buf][0];
+    int gidx = sh_idx[buf][0];
+#pragma unroll
+    for (int w = 1; w < 4; ++w) {
+      const float b = sh_best[buf][w];
+      const int bi = sh_idx[buf][w];
+      if (b > gbest || (b == gbest && bi < gidx)) {
+        gbest = b;
+        gidx = bi;
+      }
+    }
+    if ((gidx % 32) == lane) {
+      const int w_slot = (gidx / 32) - (warp * kPerWarp);
+#pragma unroll
+      for (int i = 0; i < kPerWarp; ++i) {
+        if (i == w_slot) {
+          p[i] = -1.0f;
+        }
+      }
+    }
+    if (warp == 0) {
+      if (lane == j) {
+        mine = gbest;
+      }
+      if (lane == 0) {
+        ids[(t * used) + j] = gidx;
+      }
+      picked += gbest;
+    }
+  }
+  if (warp == 0 && lane < used) {
+    weights[(t * used) + lane] = mine / fmaxf(picked, 6.103515625e-5f);
+  }
+  float dot = 0.0f;
+  for (int c4 = tid; c4 < width4; c4 += 128) {
+    dot += Dot4(x[(t * width4) + c4], GateRow4(gate_row, c4));
+  }
+  dot = WarpSum(dot);
+  if (lane == 0) {
+    sh_max[warp] = dot;
+  }
+  __syncthreads();
+  if (warp == 0 && lane == 0) {
+    gate[t] = (sh_max[0] + sh_max[1]) + (sh_max[2] + sh_max[3]);
+  }
+}
+
 // Each intermediate rounds as its own GGML F32 node. This file has
 // GGML's fast-math flags; expf/log1pf and the 20.0 threshold are unary.cu's
 // op_softplus (log1pf since llama.cpp v0.9.0, 74bca3950), including their FTZ
@@ -5163,15 +5299,30 @@ std::expected<void, KernelFailure> RunMoeRouter(LaunchContext& launch, ggml_tens
     const int tokens = LlmpOpInt(node, 2);
     const MoeRouterLayout layout{.used = used, .t = tokens};
     auto* blob = static_cast<std::uint8_t*>(node->data);
+    const int slots = experts / 32;
     const auto launch_with = [&](const auto* gate_row) {
-      MoeRouterKernel<<<static_cast<unsigned>((tokens + kRouterWarps - 1) / kRouterWarps),
-                        kRouterWarps * 32, 0, context.stream()>>>(
-          static_cast<const float*>(node->src[0]->data),
-          static_cast<const float4*>(node->src[1]->data), gate_row,
-          reinterpret_cast<std::int32_t*>(blob + MoeRouterLayout::ids()),
-          reinterpret_cast<float*>(blob + layout.weights()),
-          reinterpret_cast<float*>(blob + layout.gate()), tokens, experts / 32, used,
-          LlmpOpInt(node, 3) / 4);
+      using GateRow = std::remove_const_t<std::remove_pointer_t<decltype(gate_row)>>;
+      auto* ids = reinterpret_cast<std::int32_t*>(blob + MoeRouterLayout::ids());
+      auto* weights = reinterpret_cast<float*>(blob + layout.weights());
+      auto* gate = reinterpret_cast<float*>(blob + layout.gate());
+      const auto* logits = static_cast<const float*>(node->src[0]->data);
+      const auto* x = static_cast<const float4*>(node->src[1]->data);
+      const int width4 = LlmpOpInt(node, 3) / 4;
+      if (slots >= 8 && tokens <= 16) {
+        if (slots <= 16) {
+          MoeRouter4WarpKernel<GateRow, 4>
+              <<<static_cast<unsigned>(tokens), 128, 0, context.stream()>>>(
+                  logits, x, gate_row, ids, weights, gate, slots, used, width4);
+        } else {
+          MoeRouter4WarpKernel<GateRow, 8>
+              <<<static_cast<unsigned>(tokens), 128, 0, context.stream()>>>(
+                  logits, x, gate_row, ids, weights, gate, slots, used, width4);
+        }
+      } else {
+        MoeRouterKernel<<<static_cast<unsigned>((tokens + kRouterWarps - 1) / kRouterWarps),
+                          kRouterWarps * 32, 0, context.stream()>>>(
+            logits, x, gate_row, ids, weights, gate, tokens, slots, used, width4);
+      }
     };
     if (node->src[2]->type == GGML_TYPE_BF16) {
       launch_with(static_cast<const uint2*>(node->src[2]->data));
