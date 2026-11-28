@@ -410,6 +410,10 @@ struct ModelSettings {
   // cannot distinguish equal fallback-valued prefixes that hide different
   // calibrated widths. Internal dependency metadata, not another setting.
   std::size_t wave_costs_override_count = 0;
+  // Whether this model's GGUF verify path is D-092 exact-verify qualified
+  // (Gemma 3 4B, Gemma 4 26B-A4B and 31B): greedy speculative cohorts keep
+  // uniform verify-mode attention rather than mixing explored kPlain waves.
+  bool exact_verify_qualified = false;
   // A probe's charge by width from 1 (0: measured in service), recorded or
   // configured; it holds until the service's own first charged pair.
   Setting<std::vector<double>> probe_charges;

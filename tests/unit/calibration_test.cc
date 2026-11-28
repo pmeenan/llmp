@@ -1422,4 +1422,31 @@ TEST(Calibration, FullWaveCostPrefixIncludesWidthEightAndInvalidWidthsStayUnchan
   }
 }
 
+TEST(Calibration, ExactVerifyQualifiedGreedySkipsPlainWaveInjection) {
+  llmp::config::ModelEntry entry;
+  entry.name = "gemma4-26b-mtp";
+  llmp::runtime::ArtifactFacts facts;
+  facts.architecture = "gemma4";
+  facts.container = "gguf";
+  facts.context_ceiling = 262144U;
+  facts.attention_head_dims = {256U, 512U};
+  facts.drafter_architecture = "mtp";
+  const auto resolved = llmp::runtime::ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(resolved.has_value());
+  EXPECT_TRUE(resolved->exact_verify_qualified);
+
+  WaveMode counted = CountedWaveMode(*resolved);
+  WaveExploration explore;
+  // Greedy speculative cohorts at C1/C2/C4 must never have kPlain injected
+  // mid-request on an uncalibrated exact-verify-qualified GGUF model.
+  for (const std::uint32_t width : {1U, 2U, 4U}) {
+    for (std::size_t i = 0; i < 2 * CalibrationSamples::kSamples; ++i) {
+      const auto chosen =
+          explore.Choose(counted.Choose(width), width, /*sampled=*/false, *resolved, Calibration{});
+      EXPECT_EQ(chosen, WaveChoice::kSpeculative) << "width=" << width << " wave=" << i;
+      explore.Ran(width, chosen, true);
+    }
+  }
+}
+
 }  // namespace

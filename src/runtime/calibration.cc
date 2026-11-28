@@ -692,6 +692,13 @@ execution::AdaptiveWaveMode::Mode WaveCostExploration::Choose(
       width > execution::AdaptiveWaveMode::kMaxWidth) {
     return selected;
   }
+  // On exact-verify-qualified GGUF models (Gemma 3/4), rows == 1 (kPlain) runs
+  // Split-K FlashDecoding whereas rows == 2..8 (kSpeculative) runs Tensor-Core
+  // MMA; injecting kPlain mid-request into a greedy speculative cohort breaks
+  // C1..C4 greedy determinism (greedy_ok). Keep speculative waves uniform.
+  if (settings.exact_verify_qualified && selected == Mode::kSpeculative) {
+    return selected;
+  }
   const std::size_t cost = width - 1;
   return Choose(selected, width,
                 cost >= settings.wave_costs_override_count && cost < known.wave_costs.size() &&

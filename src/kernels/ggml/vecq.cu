@@ -1713,6 +1713,608 @@ __launch_bounds__(128, 2) __global__ void VecQMmaQ6KKernel(const VecQDesc a) {
 #endif
 }
 
+// Ballot-deduplicated M=16, N=8, K=32 INT8 Tensor-Core (mma.sync.aligned.m16n8k32)
+// kernel for routed Q4_K and Q5_K MoE products (unfused or fused GLU).
+// Warp 0 scans all (token, slot) pairs via __ballot_sync so only the first
+// pair naming each active expert computes all pairs sharing that expert, in
+// chunks of 8 pairs per single weight pass (no upper token cap). Fixed 4-warp
+// K-reduction keeps every (token, slot) sum 100% bit-identical across token
+// counts (D-092 row-invariant).
+template <ggml_type type, bool kGlu>
+__launch_bounds__(128, 2) __global__ void VecQMmaRoutedKernel(const VecQDesc a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K);
+  constexpr int kBlockBytes = ggml_cuda_type_traits<type>::bs;
+  constexpr int kBlockVecs = kBlockBytes / 16;        // 9 (Q4_K) or 11 (Q5_K)
+  constexpr int kWarpBlocks = 2;                      // 2 contiguous K-blocks/warp/iter
+  constexpr int kRowVecs = kWarpBlocks * kBlockVecs;  // 18 (Q4_K) or 22 (Q5_K)
+  constexpr int kRowStrideVecs = kRowVecs + 1;        // 0 bank conflicts
+  constexpr int kVecsPerLane = kBlockVecs;
+  constexpr int qk = ggml_cuda_type_traits<type>::qk;  // 256
+
+  union SmemUnion {
+    alignas(16) uint4 w[4][2][16][kRowStrideVecs];
+    float red[4][kGlu ? 2 : 1][16][8];
+  };
+  __shared__ SmemUnion smem;
+  __shared__ std::uint16_t pairs[kMaxPairs];
+  __shared__ int count;
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int tid = (warp * 32) + lane;
+  const int row0 = 16 * static_cast<int>(blockIdx.x);
+
+  // Wait for upstream producer (PDL) before reading ids, y, or weights.
+  ggml_cuda_pdl_sync();
+
+  const int s = static_cast<int>(blockIdx.y);
+  const int expert = a.ids[((s / a.used) * a.ids_stride) + (s % a.used)];
+  if (warp == 0) {
+    const int total = a.tokens * a.used;
+    int n = 0;
+    bool owner = true;
+    for (int base = 0; base < total && owner; base += 32) {
+      const int s2 = base + lane;
+      const int t_idx = s2 / a.used;
+      const int k_idx = s2 % a.used;
+      const bool match = s2 < total && a.ids[(t_idx * a.ids_stride) + k_idx] == expert;
+      const unsigned ballot = __ballot_sync(0xffffffffU, match);
+      if (n == 0 && ballot != 0) {
+        owner = base + __ffs(static_cast<int>(ballot)) - 1 == s;
+      }
+      if (owner && match) {
+        pairs[n + __popc(ballot & ((1U << lane) - 1U))] =
+            static_cast<std::uint16_t>((t_idx << 8) | k_idx);
+      }
+      n += __popc(ballot);
+    }
+    if (lane == 0) {
+      count = owner ? n : 0;
+    }
+  }
+  __syncthreads();
+  const int n = count;
+  if (n == 0) {
+    return;
+  }
+
+  const int blocks_per_row = a.ncols_x / qk;
+  const std::size_t row_bytes = static_cast<std::size_t>(a.stride_row) * kBlockBytes;
+  const std::size_t expert_bytes =
+      static_cast<std::size_t>(expert) * static_cast<std::size_t>(a.stride_expert) * kBlockBytes;
+  const auto* w_exp = static_cast<const char*>(a.w) + expert_bytes;
+  const auto* g_exp = kGlu ? (static_cast<const char*>(a.g) + expert_bytes) : nullptr;
+  const auto* ybase = static_cast<const block_q8_1*>(a.y);
+
+  const int group = lane >> 2;  // 0..7
+  const int t = lane & 3;       // 0..3
+
+  std::size_t lane_off_bytes[kVecsPerLane];
+  std::uint32_t saddr_b0[kVecsPerLane];
+  std::uint32_t saddr_b1[kVecsPerLane];
+  int lane_v[kVecsPerLane];
+#pragma unroll
+  for (int i = 0; i < kVecsPerLane; ++i) {
+    const int idx = (i * 32) + lane;
+    const int r = idx / kRowVecs;
+    const int v = idx - (r * kRowVecs);
+    lane_v[i] = v;
+    lane_off_bytes[i] =
+        (static_cast<std::size_t>(row0 + r) * row_bytes) + (static_cast<std::size_t>(v) * 16U);
+    saddr_b0[i] = static_cast<std::uint32_t>(__cvta_generic_to_shared(&smem.w[warp][0][r][v]));
+    saddr_b1[i] = static_cast<std::uint32_t>(__cvta_generic_to_shared(&smem.w[warp][1][r][v]));
+  }
+
+  auto issue_warp_load = [&](int buf, const char* mat_base, int kbx) {
+    const char* k_base = mat_base + (static_cast<std::size_t>(kbx) * kBlockBytes);
+    const std::uint32_t* saddr = (buf == 0) ? saddr_b0 : saddr_b1;
+    const bool full = (kbx + 1) < blocks_per_row;
+    if (full) {
+#pragma unroll
+      for (int i = 0; i < kVecsPerLane; ++i) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                     :
+                     : "r"(saddr[i]), "l"(k_base + lane_off_bytes[i])
+                     : "memory");
+      }
+    } else if (kbx < blocks_per_row) {
+#pragma unroll
+      for (int i = 0; i < kVecsPerLane; ++i) {
+        if (lane_v[i] < kBlockVecs) {
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                       :
+                       : "r"(saddr[i]), "l"(k_base + lane_off_bytes[i])
+                       : "memory");
+        }
+      }
+    }
+    asm volatile("cp.async.commit_group;\n" : : : "memory");
+  };
+
+  auto prefetch_ahead = [&](const char* mat_base, int kbx) {
+    if constexpr (PrefetchesOnDevice(type)) {
+      if (kbx < blocks_per_row) {
+        const int r = lane & 15;
+        const int line_off = (lane >> 4) * 128;
+        const std::size_t at =
+            ((static_cast<std::size_t>(row0 + r) * a.stride_row + static_cast<std::size_t>(kbx)) *
+             kBlockBytes) +
+            line_off;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(mat_base + at));
+      }
+    }
+  };
+
+  auto unpack_scales = [](const std::uint8_t* sc_ptr, float (&sc)[8], float (&mn)[8]) {
+    const auto* s32 = reinterpret_cast<const std::uint32_t*>(sc_ptr);
+    const std::uint32_t w0 = s32[0];
+    const std::uint32_t w1 = s32[1];
+    const std::uint32_t w2 = s32[2];
+    sc[0] = static_cast<float>(w0 & 63U);
+    sc[1] = static_cast<float>((w0 >> 8U) & 63U);
+    sc[2] = static_cast<float>((w0 >> 16U) & 63U);
+    sc[3] = static_cast<float>((w0 >> 24U) & 63U);
+    mn[0] = static_cast<float>(w1 & 63U);
+    mn[1] = static_cast<float>((w1 >> 8U) & 63U);
+    mn[2] = static_cast<float>((w1 >> 16U) & 63U);
+    mn[3] = static_cast<float>((w1 >> 24U) & 63U);
+    sc[4] = static_cast<float>((w2 & 0x0FU) | (((w0 >> 6U) & 0x03U) << 4U));
+    sc[5] = static_cast<float>(((w2 >> 8U) & 0x0FU) | (((w0 >> 14U) & 0x03U) << 4U));
+    sc[6] = static_cast<float>(((w2 >> 16U) & 0x0FU) | (((w0 >> 22U) & 0x03U) << 4U));
+    sc[7] = static_cast<float>(((w2 >> 24U) & 0x0FU) | (((w0 >> 30U) & 0x03U) << 4U));
+    mn[4] = static_cast<float>(((w2 >> 4U) & 0x0FU) | (((w1 >> 6U) & 0x03U) << 4U));
+    mn[5] = static_cast<float>(((w2 >> 12U) & 0x0FU) | (((w1 >> 14U) & 0x03U) << 4U));
+    mn[6] = static_cast<float>(((w2 >> 20U) & 0x0FU) | (((w1 >> 22U) & 0x03U) << 4U));
+    mn[7] = static_cast<float>(((w2 >> 28U) & 0x0FU) | (((w1 >> 30U) & 0x03U) << 4U));
+  };
+
+  const int kbx_init = warp * kWarpBlocks;
+  for (int p = 0; p < n; p += 8) {
+    const int m = min(8, n - p);
+    const block_q8_1* y_col = nullptr;
+    if (group < m) {
+      const int pr = static_cast<int>(pairs[p + group]);
+      y_col = ybase + ((pr >> 8) * a.y_token) + ((pr & 0xff) * a.y_slot);
+    }
+
+    auto compute_warp_tile = [&](int buf, int kbx0, float* acc) {
+#pragma unroll
+      for (int sub = 0; sub < kWarpBlocks; ++sub) {
+        const int kbx = kbx0 + sub;
+        if (kbx >= blocks_per_row) {
+          continue;
+        }
+        const auto* ptrA =
+            reinterpret_cast<const std::uint8_t*>(smem.w[warp][buf][group]) + (sub * kBlockBytes);
+        const auto* ptrB = reinterpret_cast<const std::uint8_t*>(smem.w[warp][buf][group + 8]) +
+                           (sub * kBlockBytes);
+
+        const half2 dmA = *reinterpret_cast<const half2*>(ptrA);
+        const half2 dmB = *reinterpret_cast<const half2*>(ptrB);
+        const float dA = __low2float(dmA);
+        const float dminA = __high2float(dmA);
+        const float dB = __low2float(dmB);
+        const float dminB = __high2float(dmB);
+
+        float scA[8], mnA[8], scB[8], mnB[8];
+        unpack_scales(ptrA + 4, scA, mnA);
+        unpack_scales(ptrB + 4, scB, mnB);
+
+        std::uint32_t qhA0 = 0, qhA1 = 0, qhB0 = 0, qhB1 = 0;
+        const std::uint32_t* qsA = nullptr;
+        const std::uint32_t* qsB = nullptr;
+        if constexpr (type == GGML_TYPE_Q5_K) {
+          const auto* qhA = reinterpret_cast<const std::uint32_t*>(ptrA + 16);
+          const auto* qhB = reinterpret_cast<const std::uint32_t*>(ptrB + 16);
+          qhA0 = qhA[t];
+          qhA1 = qhA[t + 4];
+          qhB0 = qhB[t];
+          qhB1 = qhB[t + 4];
+          qsA = reinterpret_cast<const std::uint32_t*>(ptrA + 48);
+          qsB = reinterpret_cast<const std::uint32_t*>(ptrB + 48);
+        } else {
+          qsA = reinterpret_cast<const std::uint32_t*>(ptrA + 16);
+          qsB = reinterpret_cast<const std::uint32_t*>(ptrB + 16);
+        }
+
+        const int kby = kbx * (qk / QK8_1);
+        float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
+        float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f;
+#pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+          const std::uint32_t qA0 = qsA[(8 * chunk) + t];
+          const std::uint32_t qA1 = qsA[(8 * chunk) + t + 4];
+          const std::uint32_t qB0 = qsB[(8 * chunk) + t];
+          const std::uint32_t qB1 = qsB[(8 * chunk) + t + 4];
+
+#pragma unroll
+          for (int half_idx = 0; half_idx < 2; ++half_idx) {
+            const int sb = (2 * chunk) + half_idx;
+            std::uint32_t a0 = (half_idx == 0 ? qA0 : (qA0 >> 4U)) & 0x0F0F0F0FU;
+            std::uint32_t a1 = (half_idx == 0 ? qB0 : (qB0 >> 4U)) & 0x0F0F0F0FU;
+            std::uint32_t a2 = (half_idx == 0 ? qA1 : (qA1 >> 4U)) & 0x0F0F0F0FU;
+            std::uint32_t a3 = (half_idx == 0 ? qB1 : (qB1 >> 4U)) & 0x0F0F0F0FU;
+            if constexpr (type == GGML_TYPE_Q5_K) {
+              a0 |= ((qhA0 >> sb) & 0x01010101U) << 4U;
+              a1 |= ((qhB0 >> sb) & 0x01010101U) << 4U;
+              a2 |= ((qhA1 >> sb) & 0x01010101U) << 4U;
+              a3 |= ((qhB1 >> sb) & 0x01010101U) << 4U;
+            }
+            int b0 = 0, b1 = 0;
+            unsigned ds_bits = 0;
+            if (y_col != nullptr) {
+              const block_q8_1* b8 = y_col + kby + sb;
+              const int* q8 = reinterpret_cast<const int*>(b8->qs);
+              b0 = q8[t];
+              b1 = q8[t + 4];
+              const half2 ds = b8->ds;
+              ds_bits = *reinterpret_cast<const unsigned*>(&ds);
+            }
+            const unsigned u0 = __shfl_sync(0xFFFFFFFFU, ds_bits, (2 * t) * 4);
+            const unsigned u1 = __shfl_sync(0xFFFFFFFFU, ds_bits, ((2 * t) + 1) * 4);
+            const half2 h0 = *reinterpret_cast<const half2*>(&u0);
+            const half2 h1 = *reinterpret_cast<const half2*>(&u1);
+            const float d8_0 = __low2float(h0);
+            const float s8_0 = __high2float(h0);
+            const float d8_1 = __low2float(h1);
+            const float s8_1 = __high2float(h1);
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0),
+                  "r"(0));
+            sd0 = fmaf(scA[sb], d8_0 * static_cast<float>(d0), sd0);
+            sd1 = fmaf(scA[sb], d8_1 * static_cast<float>(d1), sd1);
+            sd2 = fmaf(scB[sb], d8_0 * static_cast<float>(d2), sd2);
+            sd3 = fmaf(scB[sb], d8_1 * static_cast<float>(d3), sd3);
+            sm0 = fmaf(mnA[sb], s8_0, sm0);
+            sm1 = fmaf(mnA[sb], s8_1, sm1);
+            sm2 = fmaf(mnB[sb], s8_0, sm2);
+            sm3 = fmaf(mnB[sb], s8_1, sm3);
+          }
+        }
+        acc[0] = fmaf(-dminA, sm0, fmaf(dA, sd0, acc[0]));
+        acc[1] = fmaf(-dminA, sm1, fmaf(dA, sd1, acc[1]));
+        acc[2] = fmaf(-dminB, sm2, fmaf(dB, sd2, acc[2]));
+        acc[3] = fmaf(-dminB, sm3, fmaf(dB, sd3, acc[3]));
+      }
+    };
+
+    float acc_w[4] = {};
+    float acc_g[kGlu ? 4 : 1] = {};
+
+    if constexpr (!kGlu) {
+      if (kbx_init < blocks_per_row) {
+        issue_warp_load(0, w_exp, kbx_init);
+      }
+      int cur = 0;
+      for (int kbx = kbx_init; kbx < blocks_per_row; kbx += 4 * kWarpBlocks) {
+        const int next_kbx = kbx + (4 * kWarpBlocks);
+        const int next_buf = cur ^ 1;
+        if (p == 0) {
+          prefetch_ahead(w_exp, kbx + (8 * kWarpBlocks));
+        }
+        if (next_kbx < blocks_per_row) {
+          issue_warp_load(next_buf, w_exp, next_kbx);
+          asm volatile("cp.async.wait_group 1;\n" : : : "memory");
+        } else {
+          asm volatile("cp.async.wait_group 0;\n" : : : "memory");
+        }
+        __syncwarp();
+        compute_warp_tile(cur, kbx, acc_w);
+        __syncwarp();
+        cur = next_buf;
+      }
+    } else {
+      if (kbx_init < blocks_per_row) {
+        issue_warp_load(0, w_exp, kbx_init);
+        issue_warp_load(1, g_exp, kbx_init);
+      }
+      for (int kbx = kbx_init; kbx < blocks_per_row; kbx += 4 * kWarpBlocks) {
+        const int next_kbx = kbx + (4 * kWarpBlocks);
+        if (p == 0) {
+          prefetch_ahead(w_exp, next_kbx);
+        }
+        asm volatile("cp.async.wait_group 1;\n" : : : "memory");
+        __syncwarp();
+        compute_warp_tile(0, kbx, acc_w);
+        __syncwarp();
+        if (next_kbx < blocks_per_row) {
+          issue_warp_load(0, w_exp, next_kbx);
+          if (p == 0) {
+            prefetch_ahead(g_exp, next_kbx);
+          }
+          asm volatile("cp.async.wait_group 1;\n" : : : "memory");
+        } else {
+          asm volatile("cp.async.wait_group 0;\n" : : : "memory");
+        }
+        __syncwarp();
+        compute_warp_tile(1, kbx, acc_g);
+        if (next_kbx < blocks_per_row) {
+          __syncwarp();
+          issue_warp_load(1, g_exp, next_kbx);
+        }
+      }
+    }
+
+    if (p + 8 >= n) {
+      ggml_cuda_pdl_lc();
+    }
+
+    __syncthreads();
+    smem.red[warp][0][group][2 * t] = acc_w[0];
+    smem.red[warp][0][group][(2 * t) + 1] = acc_w[1];
+    smem.red[warp][0][group + 8][2 * t] = acc_w[2];
+    smem.red[warp][0][group + 8][(2 * t) + 1] = acc_w[3];
+    if constexpr (kGlu) {
+      smem.red[warp][1][group][2 * t] = acc_g[0];
+      smem.red[warp][1][group][(2 * t) + 1] = acc_g[1];
+      smem.red[warp][1][group + 8][2 * t] = acc_g[2];
+      smem.red[warp][1][group + 8][(2 * t) + 1] = acc_g[3];
+    }
+    __syncthreads();
+
+    const int out_row = tid >> 3;
+    const int out_col = tid & 7;
+    if (out_col < m) {
+      const float up = smem.red[0][0][out_row][out_col] + smem.red[1][0][out_row][out_col] +
+                       smem.red[2][0][out_row][out_col] + smem.red[3][0][out_row][out_col];
+      float val = up;
+      if constexpr (kGlu) {
+        const float gate = smem.red[0][1][out_row][out_col] + smem.red[1][1][out_row][out_col] +
+                           smem.red[2][1][out_row][out_col] + smem.red[3][1][out_row][out_col];
+        val = Glu(a.glu, gate, up, a.limit);
+      }
+      const int pr = static_cast<int>(pairs[p + out_col]);
+      a.dst[((pr >> 8) * a.dst_token) + ((pr & 0xff) * a.dst_slot) + row0 + out_row] = val;
+    }
+    if (p + 8 < n) {
+      __syncthreads();
+    }
+  }
+#else
+  (void)a;
+#endif
+}
+
+// Ballot-deduplicated M=16, N=8, K=16 INT8 Tensor-Core (mma.sync.aligned.m16n8k16)
+// kernel for routed Q6_K MoE products (unfused or fused GLU).
+template <bool kGlu>
+__launch_bounds__(128, 2) __global__ void VecQMmaRoutedQ6KKernel(const VecQDesc a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kBlockBytes = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::bs;  // 210
+  constexpr int qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk;           // 256
+
+  __shared__ float red[4][kGlu ? 2 : 1][16][8];
+  __shared__ std::uint16_t pairs[kMaxPairs];
+  __shared__ int count;
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int tid = (warp * 32) + lane;
+  const int row0 = 16 * static_cast<int>(blockIdx.x);
+
+  ggml_cuda_pdl_sync();
+
+  const int s = static_cast<int>(blockIdx.y);
+  const int expert = a.ids[((s / a.used) * a.ids_stride) + (s % a.used)];
+  if (warp == 0) {
+    const int total = a.tokens * a.used;
+    int n = 0;
+    bool owner = true;
+    for (int base = 0; base < total && owner; base += 32) {
+      const int s2 = base + lane;
+      const int t_idx = s2 / a.used;
+      const int k_idx = s2 % a.used;
+      const bool match = s2 < total && a.ids[(t_idx * a.ids_stride) + k_idx] == expert;
+      const unsigned ballot = __ballot_sync(0xffffffffU, match);
+      if (n == 0 && ballot != 0) {
+        owner = base + __ffs(static_cast<int>(ballot)) - 1 == s;
+      }
+      if (owner && match) {
+        pairs[n + __popc(ballot & ((1U << lane) - 1U))] =
+            static_cast<std::uint16_t>((t_idx << 8) | k_idx);
+      }
+      n += __popc(ballot);
+    }
+    if (lane == 0) {
+      count = owner ? n : 0;
+    }
+  }
+  __syncthreads();
+  const int n = count;
+  if (n == 0) {
+    return;
+  }
+
+  const int blocks_per_row = a.ncols_x / qk;
+  const auto* ybase = static_cast<const block_q8_1*>(a.y);
+  const int group = lane >> 2;  // 0..7
+  const int t = lane & 3;       // 0..3
+
+  const std::size_t exp_blocks =
+      static_cast<std::size_t>(expert) * static_cast<std::size_t>(a.stride_expert);
+  const auto* w_exp_bytes = static_cast<const char*>(a.w) + (exp_blocks * kBlockBytes);
+  const auto* g_exp_bytes = kGlu ? (static_cast<const char*>(a.g) + (exp_blocks * kBlockBytes))
+                                 : nullptr;
+  const auto* w_rowA = static_cast<const block_q6_K*>(a.w) + exp_blocks +
+                       (static_cast<std::size_t>(row0 + group) * a.stride_row);
+  const auto* w_rowB = w_rowA + (static_cast<std::size_t>(8) * a.stride_row);
+  const auto* g_rowA = kGlu ? (static_cast<const block_q6_K*>(a.g) + exp_blocks +
+                               (static_cast<std::size_t>(row0 + group) * a.stride_row))
+                            : nullptr;
+  const auto* g_rowB = kGlu ? (g_rowA + (static_cast<std::size_t>(8) * a.stride_row)) : nullptr;
+
+  auto pack_q6 = [](std::uint32_t ql_w, std::uint32_t qh_w, unsigned ql_shift,
+                    unsigned qh_shift) -> std::uint32_t {
+    const std::uint32_t u =
+        ((ql_w >> ql_shift) & 0x0F0F0F0FU) | (((qh_w >> qh_shift) & 0x03030303U) << 4U);
+    const std::uint32_t neg = (u & 0x20202020U) ^ 0x20202020U;
+    return (u & 0x1F1F1F1FU) | (neg * 7U);
+  };
+
+  for (int p = 0; p < n; p += 8) {
+    const int m = min(8, n - p);
+    const block_q8_1* y_col = nullptr;
+    if (group < m) {
+      const int pr = static_cast<int>(pairs[p + group]);
+      y_col = ybase + ((pr >> 8) * a.y_token) + ((pr & 0xff) * a.y_slot);
+    }
+
+    auto compute_block = [&](const block_q6_K* bA, const block_q6_K* bB, int kby, float* acc) {
+      const float dA = __half2float(bA->d);
+      const float dB = __half2float(bB->d);
+      float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
+#pragma unroll
+      for (int half_128 = 0; half_128 < 2; ++half_128) {
+        const std::uint8_t* qlA = bA->ql + (64 * half_128);
+        const std::uint8_t* qlB = bB->ql + (64 * half_128);
+        const std::uint8_t* qhA = bA->qh + (32 * half_128);
+        const std::uint8_t* qhB = bB->qh + (32 * half_128);
+        const std::uint32_t qhA0 = static_cast<std::uint32_t>(get_int_b2(qhA, t));
+        const std::uint32_t qhA1 = static_cast<std::uint32_t>(get_int_b2(qhA + 16, t));
+        const std::uint32_t qhB0 = static_cast<std::uint32_t>(get_int_b2(qhB, t));
+        const std::uint32_t qhB1 = static_cast<std::uint32_t>(get_int_b2(qhB + 16, t));
+        const std::uint32_t qlA00 = static_cast<std::uint32_t>(get_int_b2(qlA, t));
+        const std::uint32_t qlA01 = static_cast<std::uint32_t>(get_int_b2(qlA + 16, t));
+        const std::uint32_t qlA10 = static_cast<std::uint32_t>(get_int_b2(qlA + 32, t));
+        const std::uint32_t qlA11 = static_cast<std::uint32_t>(get_int_b2(qlA + 48, t));
+        const std::uint32_t qlB00 = static_cast<std::uint32_t>(get_int_b2(qlB, t));
+        const std::uint32_t qlB01 = static_cast<std::uint32_t>(get_int_b2(qlB + 16, t));
+        const std::uint32_t qlB10 = static_cast<std::uint32_t>(get_int_b2(qlB + 32, t));
+        const std::uint32_t qlB11 = static_cast<std::uint32_t>(get_int_b2(qlB + 48, t));
+
+#pragma unroll
+        for (int quad = 0; quad < 4; ++quad) {
+          int b0_0 = 0, b0_1 = 0;
+          unsigned ds_bits = 0;
+          if (y_col != nullptr) {
+            const block_q8_1* b8 = y_col + kby + (4 * half_128) + quad;
+            const int* q8 = reinterpret_cast<const int*>(b8->qs);
+            b0_0 = q8[t];
+            b0_1 = q8[t + 4];
+            const half2 ds = b8->ds;
+            ds_bits = *reinterpret_cast<const unsigned*>(&ds);
+          }
+          const unsigned u0 = __shfl_sync(0xFFFFFFFFU, ds_bits, (2 * t) * 4);
+          const unsigned u1 = __shfl_sync(0xFFFFFFFFU, ds_bits, ((2 * t) + 1) * 4);
+          const float d8_0 = __low2float(*reinterpret_cast<const half2*>(&u0));
+          const float d8_1 = __low2float(*reinterpret_cast<const half2*>(&u1));
+
+          const unsigned ql_shift = (quad >= 2) ? 4U : 0U;
+          const unsigned qh_shift = 2U * static_cast<unsigned>(quad);
+          const std::uint32_t wA0 = (quad & 1) == 0 ? qlA00 : qlA10;
+          const std::uint32_t wA1 = (quad & 1) == 0 ? qlA01 : qlA11;
+          const std::uint32_t wB0 = (quad & 1) == 0 ? qlB00 : qlB10;
+          const std::uint32_t wB1 = (quad & 1) == 0 ? qlB01 : qlB11;
+
+          const int sb0 = (8 * half_128) + (2 * quad);
+          {
+            const std::uint32_t a0 = pack_q6(wA0, qhA0, ql_shift, qh_shift);
+            const std::uint32_t a1 = pack_q6(wB0, qhB0, ql_shift, qh_shift);
+            const float scA = static_cast<float>(bA->scales[sb0]);
+            const float scB = static_cast<float>(bB->scales[sb0]);
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(b0_0), "r"(0), "r"(0), "r"(0), "r"(0));
+            sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
+            sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
+            sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
+            sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+          }
+          {
+            const std::uint32_t a0 = pack_q6(wA1, qhA1, ql_shift, qh_shift);
+            const std::uint32_t a1 = pack_q6(wB1, qhB1, ql_shift, qh_shift);
+            const float scA = static_cast<float>(bA->scales[sb0 + 1]);
+            const float scB = static_cast<float>(bB->scales[sb0 + 1]);
+            int d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(b0_1), "r"(0), "r"(0), "r"(0), "r"(0));
+            sd0 = fmaf(scA, d8_0 * static_cast<float>(d0), sd0);
+            sd1 = fmaf(scA, d8_1 * static_cast<float>(d1), sd1);
+            sd2 = fmaf(scB, d8_0 * static_cast<float>(d2), sd2);
+            sd3 = fmaf(scB, d8_1 * static_cast<float>(d3), sd3);
+          }
+        }
+      }
+      acc[0] = fmaf(dA, sd0, acc[0]);
+      acc[1] = fmaf(dA, sd1, acc[1]);
+      acc[2] = fmaf(dB, sd2, acc[2]);
+      acc[3] = fmaf(dB, sd3, acc[3]);
+    };
+
+    float acc_w[4] = {};
+    float acc_g[kGlu ? 4 : 1] = {};
+    for (int kbx = warp; kbx < blocks_per_row; kbx += 4) {
+      if constexpr (PrefetchesOnDevice(GGML_TYPE_Q6_K)) {
+        if (p == 0 && kbx + 4 < blocks_per_row) {
+          const int r = lane & 15;
+          const int line_off = (lane >> 4) * 128;
+          const std::size_t at = ((static_cast<std::size_t>(row0 + r) * a.stride_row +
+                                   static_cast<std::size_t>(kbx + 4)) *
+                                  kBlockBytes) +
+                                 line_off;
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(w_exp_bytes + at));
+          if constexpr (kGlu) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(g_exp_bytes + at));
+          }
+        }
+      }
+      const int kby = kbx * (qk / QK8_1);
+      compute_block(w_rowA + kbx, w_rowB + kbx, kby, acc_w);
+      if constexpr (kGlu) {
+        compute_block(g_rowA + kbx, g_rowB + kbx, kby, acc_g);
+      }
+    }
+
+    if (p + 8 >= n) {
+      ggml_cuda_pdl_lc();
+    }
+
+    red[warp][0][group][2 * t] = acc_w[0];
+    red[warp][0][group][(2 * t) + 1] = acc_w[1];
+    red[warp][0][group + 8][2 * t] = acc_w[2];
+    red[warp][0][group + 8][(2 * t) + 1] = acc_w[3];
+    if constexpr (kGlu) {
+      red[warp][1][group][2 * t] = acc_g[0];
+      red[warp][1][group][(2 * t) + 1] = acc_g[1];
+      red[warp][1][group + 8][2 * t] = acc_g[2];
+      red[warp][1][group + 8][(2 * t) + 1] = acc_g[3];
+    }
+    __syncthreads();
+
+    const int out_row = tid >> 3;
+    const int out_col = tid & 7;
+    if (out_col < m) {
+      const float up = red[0][0][out_row][out_col] + red[1][0][out_row][out_col] +
+                       red[2][0][out_row][out_col] + red[3][0][out_row][out_col];
+      float val = up;
+      if constexpr (kGlu) {
+        const float gate = red[0][1][out_row][out_col] + red[1][1][out_row][out_col] +
+                           red[2][1][out_row][out_col] + red[3][1][out_row][out_col];
+        val = Glu(a.glu, gate, up, a.limit);
+      }
+      const int pr = static_cast<int>(pairs[p + out_col]);
+      a.dst[((pr >> 8) * a.dst_token) + ((pr & 0xff) * a.dst_slot) + row0 + out_row] = val;
+    }
+    if (p + 8 < n) {
+      __syncthreads();
+    }
+  }
+#else
+  (void)a;
+#endif
+}
+
 struct Variant {
   const char* name;
   int rows;
@@ -1734,6 +2336,7 @@ constexpr Variant kVariants[] = {
     {"block r2 w2 p4", 2, 2, 4, false},   {"block r1 w2 p4", 1, 2, 4, false},
     {"mma m16n8 w4 p16", 16, 4, 16, false},
     {"block r1 w4 p16", 1, 4, 16, false},
+    {"mma routed m16n8 w4", 16, 4, 8, false},
 };
 
 // The four-token sibling of each one-token configuration: the same rows,
@@ -1896,6 +2499,29 @@ void LaunchVariant(const VecQDesc& d, int variant, cudaStream_t stream) {
       if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
                     type == GGML_TYPE_Q8_0) {
         Launch<type, 1, 4, 16, false>(d, stream);
+      }
+      break;
+    case 18:
+      if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        const dim3 grid(static_cast<unsigned>(d.nrows / 16),
+                        static_cast<unsigned>(d.used * d.tokens));
+        const dim3 block(32U, 4U);
+        const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+        if (d.g != nullptr) {
+          ggml_cuda_kernel_launch(VecQMmaRoutedKernel<type, true>, params, d);
+        } else {
+          ggml_cuda_kernel_launch(VecQMmaRoutedKernel<type, false>, params, d);
+        }
+      } else if constexpr (type == GGML_TYPE_Q6_K) {
+        const dim3 grid(static_cast<unsigned>(d.nrows / 16),
+                        static_cast<unsigned>(d.used * d.tokens));
+        const dim3 block(32U, 4U);
+        const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+        if (d.g != nullptr) {
+          ggml_cuda_kernel_launch(VecQMmaRoutedQ6KKernel<true>, params, d);
+        } else {
+          ggml_cuda_kernel_launch(VecQMmaRoutedQ6KKernel<false>, params, d);
+        }
       }
       break;
     default:
@@ -2112,14 +2738,28 @@ constexpr Schedule kSchedules[] = {
      .tokens_max = 1,
      .types = Types({GGML_TYPE_IQ2_XXS}),
      .variant = 3},
+    // GB10 routed Q4_K / Q5_K / Q6_K at >= 2 tokens (multiples of 16 output rows):
+    // ballot-deduplicated m16n8k32 / m16n8k16 INT8 Tensor-Core kernel reading
+    // each active expert once per 8-pair chunk with fixed 4-warp K-reduction
+    // (bit-exact D-092 row-invariant across token counts).
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kRouted,
+     .tokens_min = 2,
+     .types = kKQuants,
+     .rows_multiple = 16,
+     .variant = 18},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) | kKQuants,
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_IQ4_NL,
+                     GGML_TYPE_IQ4_XS}) |
+              kKQuants,
      .rows_multiple = 2,
      .variant = 8},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) | kKQuants,
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_IQ4_NL,
+                     GGML_TYPE_IQ4_XS}) |
+              kKQuants,
      .variant = 9},
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
@@ -2179,10 +2819,12 @@ int DefaultVariant(ggml_type type, const VecQDesc& d) {
         (has_bias && r.variant >= 0 && kVariants[r.variant].pass != 1)) {
       continue;
     }
-    if (r.variant == 16) {
-      const int min_rows = (type == GGML_TYPE_Q6_K)
-                               ? 32768
-                               : ((d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192);
+    if (r.variant == 16 || r.variant == 18) {
+      const int min_rows = (r.variant == 18)
+                               ? 16
+                               : ((type == GGML_TYPE_Q6_K)
+                                      ? 32768
+                                      : ((d.g != nullptr || type == GGML_TYPE_Q5_K) ? 4096 : 8192));
       const bool aligned =
           (type == GGML_TYPE_Q6_K)
               ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0 &&
@@ -2245,6 +2887,21 @@ bool LaunchVecQ(ggml_type type, const VecQDesc& d, int variant, cudaStream_t str
     const bool p16_type = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
                           type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0;
     if (!p16_type || d.ids != nullptr || d.used != 1 || d.tokens < 1 || d.tokens > 16) {
+      return false;
+    }
+  }
+  if (variant == 18) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool mma_type =
+        type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    const bool aligned =
+        (type == GGML_TYPE_Q6_K)
+            ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0 &&
+               (d.g == nullptr || (reinterpret_cast<std::uintptr_t>(d.g) & 1U) == 0))
+            : ((reinterpret_cast<std::uintptr_t>(d.w) & 15U) == 0 &&
+               (d.g == nullptr || (reinterpret_cast<std::uintptr_t>(d.g) & 15U) == 0));
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || !mma_type || d.ids == nullptr ||
+        d.used < 1 || d.tokens < 1 || d.used * d.tokens > kMaxPairs || !aligned) {
       return false;
     }
   }
@@ -2396,7 +3053,8 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
           routed && a.tokens >= 2 && a.w_bias == nullptr && a.g_bias == nullptr &&
           (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_IQ2_XXS ||
            w->type == GGML_TYPE_Q2_K || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
-           w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0);
+           w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_IQ4_NL ||
+           w->type == GGML_TYPE_IQ4_XS);
       if ((!routed && gate == nullptr) || routed_p4) {
         if (!routed && !grouped && gate == nullptr && a.tokens >= 9 && variant == 0 &&
             (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K ||

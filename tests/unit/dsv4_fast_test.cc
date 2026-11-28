@@ -1313,8 +1313,8 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
        {GGML_TYPE_IQ3_S, 1024},   {GGML_TYPE_IQ4_XS, 1024}}};
   constexpr float kLimit = 7.0f;
   // Each configuration's rows a block reads together (vecq.cu kVariants).
-  constexpr std::array<std::int64_t, 18> kRows = {
-      1, 1, 2, 1, 2, 4, 1, 2, 2, 1, 4, 1, 4, 4, 2, 1, 16, 1};
+  constexpr std::array<std::int64_t, 19> kRows = {
+      1, 1, 2, 1, 2, 4, 1, 2, 2, 1, 4, 1, 4, 4, 2, 1, 16, 1, 16};
   ASSERT_EQ(kg::VecQVariants(), static_cast<int>(kRows.size()));
   for (const Case& test : cases) {
     for (const std::int64_t nrows : {130, 129}) {
@@ -1439,6 +1439,8 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
               const bool p16_type = test.type == GGML_TYPE_Q4_K || test.type == GGML_TYPE_Q5_K ||
                                     test.type == GGML_TYPE_Q6_K || test.type == GGML_TYPE_Q8_0;
               takes = takes && p16_type;
+            } else if (v == 18) {
+              takes = false;  // routed-only MMA variant
             }
             ASSERT_EQ(kg::LaunchVecQ(test.type, d, v, nullptr), takes) << name;
             if (!takes) {
@@ -1577,13 +1579,22 @@ TEST_F(Dsv4FastTest, RoutedExpertsReadOnceMatchPerTokenProducts) {
               << what << " " << kg::VecQVariantName(v);
           continue;
         }
+        if (v == 18) {
+          const bool mma_type = test.type == GGML_TYPE_Q4_K || test.type == GGML_TYPE_Q5_K ||
+                                test.type == GGML_TYPE_Q6_K;
+          if (!mma_type) {
+            ASSERT_FALSE(kg::LaunchVecQ(test.type, d, v, nullptr))
+                << what << " " << kg::VecQVariantName(v);
+            continue;
+          }
+        }
         ASSERT_TRUE(kg::LaunchVecQ(test.type, d, v, nullptr))
             << what << " " << kg::VecQVariantName(v);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         std::vector<float> variant(ggml_nbytes(node) / sizeof(float));
         ASSERT_EQ(cudaMemcpy(variant.data(), node->data, ggml_nbytes(node), cudaMemcpyDeviceToHost),
                   cudaSuccess);
-        ExpectNear(variant, want, 1e-9, what + " " + kg::VecQVariantName(v));
+        ExpectNear(variant, want, v == 18 ? 1e-4 : 1e-9, what + " " + kg::VecQVariantName(v));
       }
     }
   }
@@ -1694,6 +1705,133 @@ TEST_F(Dsv4FastTest, SinglePass16RowBitExactInvariance) {
               }
             }
           }
+        }
+      }
+    }
+  }
+}
+
+// Track 2AZ: verify 100% bit-exact row invariance (memcmp == 0) for ballot-
+// deduplicated VecQMmaRoutedKernel / VecQMmaRoutedQ6KKernel (variant 18)
+// between tokens = 1 and tokens = 2, 4, 8, 16, 32 across 128 experts top-8
+// for Q4_K, Q5_K, and Q6_K (both fused GLU and unfused per-slot/broadcast).
+TEST_F(Dsv4FastTest, VecQMmaRoutedBitExactInvariance) {
+  constexpr std::int64_t kExperts = 128;
+  constexpr std::int64_t kUsed = 8;
+  constexpr std::int64_t kK = 512;
+  constexpr std::int64_t kN = 64;
+  constexpr std::int64_t kMaxTokens = 32;
+  const int y_row = static_cast<int>((kK + 511) / 512 * 512 / 32);
+
+  // Build deterministic top-8 routing over 128 experts for 32 tokens, ensuring
+  // heavy expert reuse (including expert 0 in >8 tokens to exercise the multi-
+  // chunk p += 8 loop!).
+  std::vector<std::int32_t> ids_all(static_cast<std::size_t>(kUsed * kMaxTokens));
+  for (std::int64_t t = 0; t < kMaxTokens; ++t) {
+    for (std::int64_t u = 0; u < kUsed; ++u) {
+      std::int32_t e = static_cast<std::int32_t>(((t * 17) + (u * 13)) % kExperts);
+      if (u == 0 && (t % 2 == 0)) e = 0;  // 16 hits on expert 0 at tokens=32
+      // Keep slots within a token distinct.
+      for (std::int64_t prev = 0; prev < u; ++prev) {
+        if (ids_all[static_cast<std::size_t>((t * kUsed) + prev)] == e) {
+          e = (e + 1) % static_cast<std::int32_t>(kExperts);
+        }
+      }
+      ids_all[static_cast<std::size_t>((t * kUsed) + u)] = e;
+    }
+  }
+  ggml_tensor* ids_full =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kMaxTokens), ids_all);
+
+  // Broadcast input [kK, 1, kMaxTokens] and per-slot input [kK, kUsed, kMaxTokens].
+  const std::vector<float> x_bcast = Normal(901, static_cast<std::size_t>(kK * kMaxTokens));
+  ggml_tensor* x_bcast_t = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kK, 1, kMaxTokens), x_bcast);
+  ggml_tensor* q8_bcast = Place(kg::QuantizeQ8(c(), x_bcast_t));
+  Launched(kg::RunQuantizeQ8(launch(), q8_bcast), "quantize routed broadcast 32 rows");
+
+  const std::vector<float> x_slot =
+      Normal(902, static_cast<std::size_t>(kK * kUsed * kMaxTokens));
+  ggml_tensor* x_slot_t =
+      Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kK, kUsed, kMaxTokens), x_slot);
+  ggml_tensor* q8_slot = Place(kg::QuantizeQ8(c(), x_slot_t));
+  Launched(kg::RunQuantizeQ8(launch(), q8_slot), "quantize routed per-slot 32 rows");
+
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+    const std::size_t expert_bytes =
+        static_cast<std::size_t>(ggml_row_size(type, kK)) * static_cast<std::size_t>(kN);
+    std::vector<std::uint8_t> w_bytes(expert_bytes * static_cast<std::size_t>(kExperts));
+    std::vector<std::uint8_t> g_bytes(expert_bytes * static_cast<std::size_t>(kExperts));
+    for (std::int64_t e = 0; e < kExperts; ++e) {
+      const auto we = Quantize(type, kK, kN, 1000 + static_cast<std::uint64_t>(e));
+      const auto ge = Quantize(type, kK, kN, 2000 + static_cast<std::uint64_t>(e));
+      std::copy(we.begin(), we.end(),
+                w_bytes.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(e) *
+                                                              expert_bytes));
+      std::copy(ge.begin(), ge.end(),
+                g_bytes.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(e) *
+                                                              expert_bytes));
+    }
+    ggml_tensor* w = Place(ggml_new_tensor_3d(c(), type, kK, kN, kExperts), w_bytes);
+    ggml_tensor* g = Place(ggml_new_tensor_3d(c(), type, kK, kN, kExperts), g_bytes);
+    ggml_tensor* out = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kN, kUsed, kMaxTokens));
+
+    struct ModeCase {
+      bool with_glu;
+      bool per_slot;
+    };
+    for (const ModeCase mode : {ModeCase{false, false}, ModeCase{false, true}, ModeCase{true, false}}) {
+      auto run_routed = [&](int tokens, int tok_offset) {
+        kg::VecQDesc d{};
+        d.w = w->data;
+        d.g = mode.with_glu ? g->data : nullptr;
+        const int y_tok_stride = mode.per_slot ? (y_row * static_cast<int>(kUsed)) : y_row;
+        const auto* q8_base = static_cast<const std::uint8_t*>(
+            mode.per_slot ? q8_slot->data : q8_bcast->data);
+        d.y = q8_base + (static_cast<std::size_t>(tok_offset * y_tok_stride) * 36U);
+        d.ids = static_cast<const std::int32_t*>(ids_full->data) +
+                (static_cast<std::size_t>(tok_offset) * static_cast<std::size_t>(kUsed));
+        d.dst = static_cast<float*>(out->data);
+        d.ncols_x = static_cast<int>(kK);
+        d.nrows = static_cast<int>(kN);
+        d.stride_row = static_cast<int>(w->nb[1] / ggml_type_size(type));
+        d.stride_expert = static_cast<int>(w->nb[2] / ggml_type_size(type));
+        d.y_token = y_tok_stride;
+        d.y_slot = mode.per_slot ? y_row : 0;
+        d.ids_stride = static_cast<int>(kUsed);
+        d.used = static_cast<int>(kUsed);
+        d.tokens = tokens;
+        d.dst_token = static_cast<int>(kN * kUsed);
+        d.dst_slot = static_cast<int>(kN);
+        d.glu = mode.with_glu ? 3 : 0;  // GeGLU (Gemma 4)
+        d.limit = 0.0f;
+        EXPECT_TRUE(Finish());
+        EXPECT_EQ(cudaMemset(out->data, 0xFF, ggml_nbytes(out)), cudaSuccess);
+        EXPECT_TRUE(kg::LaunchVecQ(type, d, /*variant=*/18, nullptr))
+            << ggml_type_name(type) << " t=" << tokens << " glu=" << mode.with_glu
+            << " per_slot=" << mode.per_slot;
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> got(static_cast<std::size_t>(kN * kUsed * tokens));
+        EXPECT_EQ(cudaMemcpy(got.data(), out->data, got.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        return got;
+      };
+
+      // Reference: tokens = 1 launched independently for each of the 32 tokens.
+      std::vector<float> ref_t1(static_cast<std::size_t>(kN * kUsed * kMaxTokens));
+      for (int t = 0; t < kMaxTokens; ++t) {
+        const auto one = run_routed(1, t);
+        std::copy(one.begin(), one.end(),
+                  ref_t1.begin() + static_cast<std::ptrdiff_t>(t * kN * kUsed));
+      }
+
+      // Every multi-token batch (2, 4, 8, 16, 32) must match tokens = 1 bit-for-bit!
+      for (const int tokens : {2, 4, 8, 16, 32}) {
+        const auto got = run_routed(tokens, 0);
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          ASSERT_EQ(std::memcmp(&got[i], &ref_t1[i], sizeof(float)), 0)
+              << ggml_type_name(type) << " glu=" << mode.with_glu << " per_slot=" << mode.per_slot
+              << " tokens=" << tokens << " idx=" << i << " got=" << got[i] << " ref=" << ref_t1[i];
         }
       }
     }

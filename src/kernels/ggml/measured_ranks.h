@@ -265,21 +265,15 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
 // and row counts, end to end: no Q8_1 preparation takes them there
 // (planner/fusions.cc RoutedMeasuredIncumbent). Every other routed product
 // that numerical evidence grants the preparation keeps llmp.vecq.experts.
-// XM7 (docs/experiments/m35-xm7/README.md, prereg-speed-landing.json):
-//  - Q4_K 2816 x 1408 (Gemma 4 26B-A4B's gate_up), rows 2-8: in the three
-//    timed configurations (4 slots with history-copy drafts, 4 with the
-//    assistant drafter, 8 with history-copy drafts) no cell reached 1.05x
-//    outside the step times' run-to-run bimodality (the assistant's C2 read
-//    0.85x main's median with the preparation and 0.84x again with this cell
-//    and main's own plans), so the product keeps MMVQ (a speed-only feature
-//    runs only where it wins).
+// XM7's Q4_K 2816 x 1408 rows 2-8 cell was retired by Track 2AZ: ballot-
+// deduplicated VecQMmaRoutedKernel (variant 18) runs C1/C2/C4 routed K-quants
+// in a single Tensor-Core pass with bit-exact D-092 row invariance across
+// token counts.
 struct RoutedMmvqCell {
   format::Encoding encoding;
   std::uint64_t k, n, rows_min, rows_max;
 };
-inline constexpr std::array kRoutedMmvqGb10{
-    RoutedMmvqCell{format::Encoding::kQ4_K, 2816, 1408, 2, 8},
-};
+inline constexpr std::array<RoutedMmvqCell, 0> kRoutedMmvqGb10{};
 inline std::vector<execution::DeviceMeasuredRank> MeasuredRoutedMmvqRanks() {
   std::vector<execution::DeviceMeasuredRank> out;
   out.reserve(kRoutedMmvqGb10.size());

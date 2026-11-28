@@ -1382,11 +1382,13 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   // m35-vq-verify-equivalence), needs a speculative verify, and its row
   // products take at most kExactVerifyRows columns (kernels/ggml's
   // kRowInvariantColumns).
+  s.exact_verify_qualified =
+      recipe.exact_verify_qualified && qualified_class && facts.container == "gguf";
   if (s.exact_verify.value) {
     constexpr std::uint32_t kExactVerifyRows = 8;
     // qualified_class: the measured head sizes, and no per-layer side inputs
     // or KV-shared attention (Gemma 4 E2B/E4B, unproved).
-    if (!recipe.exact_verify_qualified || !qualified_class || facts.container != "gguf")
+    if (!s.exact_verify_qualified)
       return Error(std::format(
           "exact_verify is qualified only where its verify rows were proved equal to one-row "
           "decodes bit for bit (Gemma 3 4B, Gemma 4 26B-A4B and 31B GGUF stores), and this {} {} "
