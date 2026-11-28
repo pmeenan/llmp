@@ -186,7 +186,7 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   // GB10 (sm_121) only: other devices (the RTX 3080 Ti, sm_86) keep the smallest-work choice below
   // until a screen measures them.
   int tile16 = 0;
-  if (capacity.arch == 121) {
+  if (capacity.arch >= 120) {
     constexpr int kMinColumnTiles = 16;
     constexpr int kWideTieColumnTiles = 24;
     // Wider tile (shape 4 = 16x16x512) on area tie with shape 3 (16x32x256):
@@ -383,7 +383,7 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
 }
 
 bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan) {
-  if (arch != 121) return false;
+  if (arch < 120) return false;
   if (plan.config == 0) {
     // Decline narrow GEMV when it spills across multiple waves (blocks < n/32),
     // or on 4-bit long-K mid-narrow outputs (k >= 4096, 512 <= n < 1024, e.g.
@@ -409,17 +409,17 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
       upstream && !DeviceDeclinesGemv(arch, bits, k, n, *upstream)) {
     return upstream;
   }
-  if (arch == 121 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&
+  if (arch >= 120 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&
       wide_coresident > 0) {
     const int groups = n / GemvColumns(1);
     if (groups >= wide_coresident / 2 && groups <= wide_coresident) {
       return GemvPlan{.config = 1, .blocks = groups};
     }
   }
-  // On GB10, 4-bit mul1 large decode products with n in [5120, 10240] and
+  // On Blackwell (sm_120+), 4-bit mul1 large decode products with n in [5120, 10240] and
   // max(k, n) >= 10240 (e.g. 17408x5120, 5120x10240) run faster on wide GEMV
   // (80-96 co-resident blocks) than on 48-block shape-3 GEMM across rows 1..4.
-  if (arch == 121 && codebook == format::Codebook::kMul1 && !half_bit && bits == 4 &&
+  if (arch >= 120 && codebook == format::Codebook::kMul1 && !half_bit && bits == 4 &&
       std::max(k, n) >= 10240 && n >= 5120 && n <= 10240 && wide_coresident > 0) {
     const int groups = n / GemvColumns(1);
     const int blocks = std::min(groups, wide_coresident);

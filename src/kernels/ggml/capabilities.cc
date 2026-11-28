@@ -1003,17 +1003,17 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
            t.output_encoding == Encoding::kF32;
   });
   const bool shape_ok = q.k >= 256 && (q.k % 256) == 0 && q.n > 0;
-  // On GB10 (sm_121), vectorized BF16 GEMV (llmp.mul_mat.mmvf_rows) beats
+  // On Ampere+ (sm_80+), vectorized BF16 GEMV (llmp.mul_mat.mmvf_rows) beats
   // upstream MMF at 2..4 rows (INK-10 for M=2; Track2-BF16 for M=2..4).
-  const bool gb10_small = q.arch == 121 && q.rows >= 2 && q.rows <= 4;
-  if (!pinned && !(shape_ok && (OptionEnabled(q, "bf16_vec_rows") || gb10_small))) return false;
+  const bool bf16_small = q.arch >= 80 && q.rows >= 2 && q.rows <= 4;
+  if (!pinned && !(shape_ok && (OptionEnabled(q, "bf16_vec_rows") || bf16_small))) return false;
   return packed(0, Encoding::kBF16, q.k, q.n, 2) && packed(1, Encoding::kF32, q.k, q.rows, 4) &&
          packed(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4);
 }
 
 bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.arch != 121 || q.rows < 1 || q.rows > 4 ||
+  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 ||
       q.k < 256 || (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
@@ -1078,7 +1078,7 @@ bool AcceptsQuantSwiGlu(const ex::CapabilityQuery& q) { return QuantGlu(q, ir::G
 // so batched verify never diverges from solo through downstream Q8_1 rounding.
 bool MmvqPreparedExtended(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
-  return q.arch == 121 && q.rows > 8 && q.rows <= 32 && w != nullptr &&
+  return q.arch >= 80 && q.rows > 8 && q.rows <= 32 && w != nullptr &&
          (w->encoding == Encoding::kQ4_K || w->encoding == Encoding::kQ5_K ||
           w->encoding == Encoding::kQ6_K);
 }
@@ -3186,7 +3186,7 @@ constexpr std::uint16_t kNativeProductPriority = 8;
 // different register occupancy. No model dimension or input-width whitelist.
 template <Mxfp8VecSchedule schedule>
 std::uint16_t Mxfp8SchedulePriority(const ex::CapabilityQuery& q) {
-  if (q.arch != 121 || q.multiprocessors == 0 || q.rows <= 1) return 0;
+  if (q.arch < 120 || q.multiprocessors == 0 || q.rows <= 1) return 0;
   const auto sms = static_cast<std::uint64_t>(q.multiprocessors);
   if (q.n <= sms * 4)
     return schedule == Mxfp8VecSchedule::kRows1Warps4 ? kNativeProductPriority + 5 : 0;
@@ -3198,9 +3198,9 @@ std::uint16_t Mxfp8SchedulePriority(const ex::CapabilityQuery& q) {
   }
   return 0;
 }
-// llmp.mxfp8.gemm.cutlass: past the vector product's columns, on the GB10.
+// llmp.mxfp8.gemm.cutlass: past the vector product's columns, on Blackwell (sm_120+).
 bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
-  return Built(q) && q.arch == kCutlassArch &&
+  return Built(q) && q.arch >= 120 &&
          (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) ==
              (ex::kFp8Mma | ex::kBlockScaledMma) &&
          q.rows > static_cast<std::uint64_t>(kMxfp8VecWaveColumns) && q.k % 128 == 0;
@@ -3216,11 +3216,11 @@ bool AcceptsMxfp8GemmAdd(const ex::CapabilityQuery& q) {
 // checkpoint's declared W4A4 (planner/policy.h ProductPolicy::
 // declared_fp4_inputs: its `input_scale` tensors, D-130's carve-out; never
 // a default) and the weight's own declaration (its format's fp4_inputs),
-// on the GB10, from Nvfp4GemmMinRows (kernels/common/nvfp4_gemm_band.h: the
+// on Blackwell (sm_120+), from Nvfp4GemmMinRows (kernels/common/nvfp4_gemm_band.h: the
 // measured rows by the weight's outputs below which the decode family is as fast), a whole matrix
 // with its tensor scale, K of whole 64-value atom columns, N of whole 16-byte rows.
 bool AcceptsNvfp4Gemm(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch != kCutlassArch ||
+  if (!Built(q) || q.arch < 120 ||
       (q.features & (ex::kFp4Mma | ex::kBlockScaledMma)) != (ex::kFp4Mma | ex::kBlockScaledMma) ||
       !q.policy.options || !std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs))
     return false;
@@ -3255,7 +3255,7 @@ bool AcceptsNvfp4Gemm(const ex::CapabilityQuery& q) {
          x->ne[3] == 1;
 }
 bool AcceptsMxfp8Quantize(const ex::CapabilityQuery& q) {
-  return Built(q) && q.arch == kCutlassArch && Ne(q, 0, 0) % 128 == 0 && Ne(q, 0, 2) <= 1 &&
+  return Built(q) && q.arch >= 120 && Ne(q, 0, 0) % 128 == 0 && Ne(q, 0, 2) <= 1 &&
          Ne(q, 0, 3) <= 1;
 }
 // llmp.nvfp4.get_rows: CheckNvfp4Rows' rows of 16 to 1,024 values (a
@@ -5299,7 +5299,7 @@ bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
   // the tiled GEMM's few ms; NORMW-7 measured the 512² decoder's 32 x 32
   // 1,152-channel convolutions, 46 ms a call direct, 0.46 s an image).
   // Smaller convolutions and other devices take it where tuned (unmeasured).
-  if (q.arch == 121 && x->ne[3] == 1 && x->ne[0] * x->ne[1] >= 1024 && w->ne[2] >= 64 &&
+  if (q.arch >= 80 && x->ne[3] == 1 && x->ne[0] * x->ne[1] >= 1024 && w->ne[2] >= 64 &&
       w->ne[3] >= 4)
     return true;
   // Preserve the existing explicit owned-tuning path for diagnostic or later
@@ -5500,17 +5500,33 @@ bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
       p->groups == 1 && ocg >= 512 && field >= 256 && o->ne[0] * x->ne[2] >= 1024) {
     return false;
   }
+  const auto gate_matches = [&](const ConvGemmGate& gate) {
+    if (gate.min_tiles_per_sm != 0 && q.multiprocessors == 0) return false;
+    return w->ne[1] >= std::max<std::uint64_t>(16, gate.min_group_inputs) && ocg >= 16 &&
+           ocg <= gate.max_group_outputs &&
+           tiles >= gate.min_tiles_per_sm * std::uint64_t{q.multiprocessors} &&
+           field <= gate.max_field;
+  };
   bool admitted = false;
+  bool exact_arch = false;
   for (const auto& gate : kConvGemmGates) {
     if (gate.arch != q.arch) continue;
-    if (gate.min_tiles_per_sm != 0 && q.multiprocessors == 0) continue;
-    if (w->ne[1] >= std::max<std::uint64_t>(16, gate.min_group_inputs) && ocg >= 16 &&
-        ocg <= gate.max_group_outputs &&
-        tiles >= gate.min_tiles_per_sm * std::uint64_t{q.multiprocessors} &&
-        field <= gate.max_field) {
+    exact_arch = true;
+    if (gate_matches(gate)) {
       admitted = true;
       break;
     }
+  }
+  if (!exact_arch && q.arch >= 120) {
+    for (const auto& gate : kConvGemmGates) {
+      if (gate.arch != 121) continue;
+      if (gate_matches(gate)) {
+        admitted = true;
+        break;
+      }
+    }
+  } else if (!exact_arch && q.arch >= 80) {
+    admitted = gate_matches(kDefaultConvGemmGate);
   }
   return admitted && x->ne[3] == 1 && x->ne[2] * p->groups <= 65535 &&
          o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&

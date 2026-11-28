@@ -1433,15 +1433,15 @@ TEST(GgmlSpatialTest, TiledDefaultQualificationKeepsPhysicalShapeDeviceAndFormat
                               .n = 1152,
                               .arch = 121,
                               .params = std::as_bytes(std::span(&params, 1))};
-    for (const auto arch : {86U, 121U}) {
+    for (const auto arch : {75U, 86U, 121U}) {
       query.arch = arch;
-      if (arch != 121) {
+      if (arch < 80) {
         EXPECT_FALSE(kg::CapabilityOf(kg::kConv2dTiledF32)->accepts(query));
-        continue;  // This build need not contain any implementation for arch86.
+        continue;
       }
       const auto candidates = ex::Candidates(*registry, query);
-      ASSERT_FALSE(candidates.empty());
-      const bool qualified = arch == 121 && dims[2] == 1 && dims[0] * dims[1] >= 1024;
+      if (candidates.empty()) continue;  // This build need not contain this arch (e.g. cpu preset).
+      const bool qualified = dims[2] == 1 && dims[0] * dims[1] >= 1024;
       EXPECT_EQ(registry->at(candidates.front()).name,
                 qualified ? kg::kConv2dTiledF32 : std::string_view("ggml.conv2d.f32"));
     }

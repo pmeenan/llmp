@@ -494,11 +494,35 @@ TEST(NumericalEvidenceScopeTest, AJoinNeedsTheComponentAndRoleInTheRecordsScope)
                                      "q", fm::Encoding::kQ8_0, device));
   EXPECT_FALSE(rt::EvidenceJoinsSite(record, rt::NumericalPipeline::kLlm, site, "attention.dense",
                                      "q", fm::Encoding::kQ4_0, device));
-  auto other = device;
-  other.arch = 86;
+  // Precision-equivalent CUDA architectures (sm_80+ for I16) generalize;
+  // pre-Ampere (sm_75) and non-CUDA devices still do not join.
+  for (const auto& [cls, arch, sms] :
+       std::array<std::tuple<const char*, std::uint32_t, std::uint32_t>, 3>{
+           {{"sm_86", 86, 80}, {"sm_90", 90, 132}, {"sm_120", 120, 170}}}) {
+    auto eq = device;
+    eq.device_class = cls;
+    eq.device_model = "unseen GPU";
+    eq.arch = arch;
+    eq.multiprocessors = sms;
+    EXPECT_TRUE(rt::EvidenceJoinsSite(record, rt::NumericalPipeline::kLlm, site, "attention.dense",
+                                      "q", fm::Encoding::kQ8_0, eq));
+  }
+  auto turing = device;
+  turing.device_class = "sm_75";
+  turing.arch = 75;
   EXPECT_FALSE(rt::EvidenceJoinsSite(record, rt::NumericalPipeline::kLlm, site, "attention.dense",
-                                     "q", fm::Encoding::kQ8_0, other));
-  // No scope, no grant.
+                                     "q", fm::Encoding::kQ8_0, turing));
+  // Explicit exclusion hook blocks a specific (component, role) even under
+  // generalize_scope = true.
+  static constexpr std::array<std::string_view, 1> kExcludedRole{"k"};
+  static constexpr std::array kExcludedScope{
+      rt::NumericalEvidenceScope{"attention.dense", kExcludedRole}};
+  record.generalize_scope = true;
+  record.excluded_scope = kExcludedScope;
+  EXPECT_TRUE(joins("attention.dense", "q"));
+  EXPECT_FALSE(joins("attention.dense", "k"));
+  EXPECT_TRUE(joins("attention.mqa", "q"));
+  // No scope (no provenance), no grant.
   record.scope = {};
   EXPECT_FALSE(joins("attention.dense", "q"));
 }
@@ -625,11 +649,11 @@ TEST_F(ComponentAdmissionTest, MissingDeviceOrEncodingEvidenceKeepsExactPathWith
   for (const auto mutation : {0, 1, 2, 3}) {
     auto device = NumericalDevice();
     if (mutation == 0) {
-      device.device_class = "sm_86";
-      device.arch = 86;
+      device.device_class = "sm_75";
+      device.arch = 75;
     }
-    if (mutation == 1) device.device_model = "another device";
-    if (mutation == 2) device.multiprocessors = 1;
+    if (mutation == 1) device.device_class = "cpu";
+    if (mutation == 2) device.multiprocessors = 0;
     if (mutation == 3) device = {};
     auto facts = rt::AdmittedNumerics(model, source, origins, semantic,
                                       {.context = 8192, .slots = 4}, 0, device, funder);
@@ -792,10 +816,9 @@ TEST(ComponentAdmissionModelOptTest, ServingNumericsUseOwnedFactsAndPayerInstead
   EXPECT_FALSE(bind(token));
 }
 
-// ORN-DEC: an owner-scoped record (four owners' 4,096-row chunks) grants its
-// measured rows at any slot count. A twelve-slot server keeps the four-slot
-// grants (it lost every one, so its solo steps ran the exact paths); a
-// two-slot server's grants are its own two owners' rows.
+// Generalized D-126: an owner-scoped record's row-local arithmetic generalizes
+// across any owners >= 1 and any rows_per_owner >= 1 (no artificial C4 / 4096
+// ceiling), so 2, 4, 8, and 12-slot servers all receive unbounded row grants.
 TEST(ComponentAdmissionModelOptTest, OwnerScopedNumericsGrantTheirMeasuredRowsAtAnySlotCount) {
   const auto fixture = llmp::test_support::qwen38::NativeModelOpt();
   const auto origins = llmp::test_support::qwen38::ModelOptOrigins();
@@ -806,21 +829,21 @@ TEST(ComponentAdmissionModelOptTest, OwnerScopedNumericsGrantTheirMeasuredRowsAt
     return rt::AdmittedNumerics(fixture.model, fixture.source, origins, fixture.model.Digest(),
                                 {.context = 8192, .slots = slots}, 0, table);
   };
-  const auto four = bind(4), twelve = bind(12), two = bind(2);
-  ASSERT_TRUE(four && *four && twelve && *twelve && two && *two);
+  const auto two = bind(2), four = bind(4), eight = bind(8), twelve = bind(12);
+  ASSERT_TRUE(two && *two && four && *four && eight && *eight && twelve && *twelve);
+  EXPECT_EQ((*eight)->entries().size(), (*four)->entries().size());
+  EXPECT_EQ((*eight)->digest(), (*four)->digest());
   EXPECT_EQ((*twelve)->entries().size(), (*four)->entries().size());
   EXPECT_EQ((*twelve)->digest(), (*four)->digest());
+  EXPECT_EQ((*two)->entries().size(), (*four)->entries().size());
+  EXPECT_EQ((*two)->digest(), (*four)->digest());
   EXPECT_GT(std::ranges::count((*twelve)->entries(),
                                llmp::planner::NumericalChange::kNvfp4ExpertIntermediates,
                                &llmp::planner::NumericalQualification::change),
             0);
-  ASSERT_EQ((*two)->entries().size(), (*four)->entries().size());
-  for (std::size_t i = 0; i < (*four)->entries().size(); ++i) {
-    const auto& wide = (*four)->entries()[i];
-    const auto& narrow = (*two)->entries()[i];
-    EXPECT_EQ(narrow.change, wide.change);
-    EXPECT_EQ(narrow.min_rows, 1U);
-    EXPECT_EQ(narrow.max_rows * 2, wide.max_rows);
+  for (const auto& entry : (*twelve)->entries()) {
+    EXPECT_EQ(entry.min_rows, 1U);
+    EXPECT_EQ(entry.max_rows, std::numeric_limits<std::uint64_t>::max());
   }
 }
 
@@ -948,7 +971,10 @@ TEST(ComponentAdmissionModelOptTest, GdnMxfp8ResultRoundingReachesTheRegisteredR
         auto result = pl::ApplyPatternTable(std::span(pattern, 1), *graph, selection, nullptr);
         ASSERT_TRUE(result) << (result ? "" : result.error().detail);
         ASSERT_TRUE(result->dropped.empty());
-        const bool rounded = role != "output" && refusal == 0;
+        // Generalized D-126: 16,385 rows (beyond 4 * 4096) now receives the
+        // owner-scoped BF16 rounding grant, while wrong stage (1) and wrong
+        // device arch (2) still refuse.
+        const bool rounded = role != "output" && (refusal == 0 || refusal == 3);
         EXPECT_EQ(result->applied.size(), rounded ? 1U : 0U);
         for (const auto id : {product, shaped}) {
           const auto mapped = result->tensors.at(id.v);
@@ -1118,7 +1144,12 @@ TEST(ComponentAdmissionImageTest, NumericalContractsRequireDeclaredSiteStageDevi
   auto sm86 = NumericalDevice();
   sm86.device_class = "sm_86";
   sm86.arch = 86;
-  for (const auto& device : {sm86, llmp::planner::DeviceFacts{}}) {
+  auto sm86_ok = bind(sm86);
+  ASSERT_TRUE(sm86_ok && *sm86_ok);
+  auto sm75 = sm86;
+  sm75.device_class = "sm_75";
+  sm75.arch = 75;
+  for (const auto& device : {sm75, llmp::planner::DeviceFacts{}}) {
     auto absent = bind(device);
     ASSERT_TRUE(absent);
     EXPECT_FALSE(*absent);
@@ -1240,8 +1271,16 @@ TEST(ComponentAdmissionTypedTest, TowerAttentionGrantsTf32OnGb10Only) {
     sm86.arch = 86;
     sm86.multiprocessors = 80;
     const auto discrete = rt::AdmittedTypedNumerics(source, *graph, spec, 0, sm86, funder);
-    ASSERT_TRUE(discrete);
-    EXPECT_FALSE(*discrete);
+    ASSERT_TRUE(discrete && *discrete);
+    ASSERT_EQ((*discrete)->entries().size(), 1U);
+    EXPECT_EQ((*discrete)->entries()[0].change, pl::NumericalChange::kTf32Attention);
+    EXPECT_EQ((*discrete)->entries()[0].arch, 86U);
+    auto sm75 = sm86;
+    sm75.device_class = "sm_75";
+    sm75.arch = 75;
+    const auto turing = rt::AdmittedTypedNumerics(source, *graph, spec, 0, sm75, funder);
+    ASSERT_TRUE(turing);
+    EXPECT_FALSE(*turing);
   }
   // No source identity, no grants.
   const auto spec = tower(static_cast<std::int64_t>(kHeads));
@@ -1319,8 +1358,15 @@ TEST(ComponentAdmissionTypedTest, SpeechAttentionGrantsD64OnGb10Only) {
   sm86.multiprocessors = 80;
   const auto speech_sm86 = rt::AdmittedTypedNumerics(source, *graph64, spec64, 0, sm86, funder,
                                                      rt::NumericalPipeline::kSpeech);
-  ASSERT_TRUE(speech_sm86);
-  EXPECT_FALSE(*speech_sm86);
+  ASSERT_TRUE(speech_sm86 && *speech_sm86);
+  EXPECT_EQ((*speech_sm86)->entries()[0].arch, 86U);
+  auto sm75 = sm86;
+  sm75.device_class = "sm_75";
+  sm75.arch = 75;
+  const auto speech_sm75 = rt::AdmittedTypedNumerics(source, *graph64, spec64, 0, sm75, funder,
+                                                     rt::NumericalPipeline::kSpeech);
+  ASSERT_TRUE(speech_sm75);
+  EXPECT_FALSE(*speech_sm75);
 
   // D-126 kGeluTanhApprox on activation.elementwise: granted for kSpeech on GB10 only.
   sp::ModelSpec gelu_spec{.pipeline = sp::PipelineKind::kSpeech};
@@ -1355,8 +1401,12 @@ TEST(ComponentAdmissionTypedTest, SpeechAttentionGrantsD64OnGb10Only) {
 
   const auto sm86_gelu = rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0, sm86, funder,
                                                    rt::NumericalPipeline::kSpeech);
-  ASSERT_TRUE(sm86_gelu) << sm86_gelu.error();
-  EXPECT_FALSE(*sm86_gelu);
+  ASSERT_TRUE(sm86_gelu && *sm86_gelu);
+  EXPECT_EQ((*sm86_gelu)->entries()[0].arch, 86U);
+  const auto sm75_gelu = rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0, sm75, funder,
+                                                   rt::NumericalPipeline::kSpeech);
+  ASSERT_TRUE(sm75_gelu) << sm75_gelu.error();
+  EXPECT_FALSE(*sm75_gelu);
 }
 
 TEST(ComponentAdmissionImageTest, SpatialProjectionAcceptsValidBlockLinearSource) {
@@ -1384,8 +1434,14 @@ TEST(ComponentAdmissionImageTest, AttentionTuningNeedsDeviceEvidenceAndActualAlg
   EXPECT_TRUE(rt::HasImageAttentionEvidence(gb10, 128));
   EXPECT_FALSE(rt::HasImageAttentionEvidence(gb10, 64));
   EXPECT_FALSE(rt::HasImageAttentionEvidence(gb10, 256));
-  gb10.arch = 86;
-  EXPECT_FALSE(rt::HasImageAttentionEvidence(gb10, 128));
+  auto sm86 = gb10;
+  sm86.device_class = "sm_86";
+  sm86.arch = 86;
+  EXPECT_TRUE(rt::HasImageAttentionEvidence(sm86, 128));
+  auto sm75 = gb10;
+  sm75.device_class = "sm_75";
+  sm75.arch = 75;
+  EXPECT_FALSE(rt::HasImageAttentionEvidence(sm75, 128));
   EXPECT_FALSE(rt::HasImageAttentionEvidence({}, 128));
 }
 
@@ -2466,8 +2522,7 @@ TEST(ComponentAdmissionModelOptTest, EquivalentScaleDeclarationsHaveTheSameStruc
       if (grant.change == llmp::planner::NumericalChange::kBf16HyperConnectionIntermediates) {
         hc = true;
         EXPECT_EQ(grant.max_k, independent.stages[0].stream.width);
-        EXPECT_EQ(grant.max_rows,
-                  std::uint64_t{4096} * slots * independent.stages[0].stream.streams);
+        EXPECT_EQ(grant.max_rows, std::numeric_limits<std::uint64_t>::max());
         EXPECT_TRUE(grant.exact_dimensions);
       }
       experts |= grant.change == llmp::planner::NumericalChange::kNvfp4ExpertIntermediates;
@@ -2856,14 +2911,40 @@ TEST_F(ComponentAdmissionTest, I16ProjectionUsesIndependentEvidenceAndSeparateRo
                                                                                 : record->digest));
     EXPECT_LE(grant.max_rows, 15U);
   }
+  // Precision-equivalent CUDA architectures (sm_80+ for I16) generalize across
+  // device_model, multiprocessors, and arch >= 80; pre-Ampere and non-CUDA do not.
+  for (const auto& [cls, arch, sms] :
+       std::array<std::tuple<const char*, std::uint32_t, std::uint32_t>, 3>{
+           {{"sm_86", 86, 80}, {"sm_90", 90, 132}, {"sm_120", 120, 170}}}) {
+    auto device = NumericalDevice();
+    device.device_class = cls;
+    device.device_model = "another model";
+    device.arch = arch;
+    device.multiprocessors = sms;
+    EXPECT_TRUE(rt::EvidenceDeviceMatches(*record, device));
+  }
   for (unsigned wrong = 0; wrong < 4; ++wrong) {
     auto device = NumericalDevice();
-    if (wrong == 0) device.arch = 86;
-    if (wrong == 1) device.device_class = "sm_86";
-    if (wrong == 2) device.device_model = "another model";
-    if (wrong == 3) device.multiprocessors = 47;
+    if (wrong == 0) device.arch = 75;
+    if (wrong == 1) device.device_class = "cpu";
+    if (wrong == 2) device.arch = 0;
+    if (wrong == 3) device.multiprocessors = 0;
     EXPECT_FALSE(rt::EvidenceDeviceMatches(*record, device));
   }
+  // Blackwell-only changes (FP4 / MXFP8) require arch >= 120.
+  const auto nvfp4_rec = std::ranges::find(table, pl::NumericalChange::kNvfp4ExpertIntermediates,
+                                           &rt::ComponentNumericalEvidence::change);
+  ASSERT_NE(nvfp4_rec, table.end());
+  auto sm90 = NumericalDevice();
+  sm90.device_class = "sm_90";
+  sm90.arch = 90;
+  sm90.multiprocessors = 132;
+  EXPECT_FALSE(rt::EvidenceDeviceMatches(*nvfp4_rec, sm90));
+  auto sm120 = NumericalDevice();
+  sm120.device_class = "sm_120";
+  sm120.arch = 120;
+  sm120.multiprocessors = 170;
+  EXPECT_TRUE(rt::EvidenceDeviceMatches(*nvfp4_rec, sm120));
 }
 
 // D3a-h: DeepSeek V4's Q8_0 attention.mqa products take the block32 signed-16
@@ -2993,7 +3074,7 @@ std::set<std::pair<std::string, std::string>> Tf32Roles(
     if (grant.change != pl::NumericalChange::kTf32ProductInput) continue;
     EXPECT_EQ(llmp::base::ToHex(grant.evidence), own->digest);
     EXPECT_EQ(grant.min_rows, 1U);
-    EXPECT_EQ(grant.max_rows, 4U * 4096U);
+    EXPECT_EQ(grant.max_rows, std::numeric_limits<std::uint64_t>::max());
     const co::Instance* instance = nullptr;
     for (const auto& layer : instances.layers)
       for (const auto& candidate : layer)
@@ -3093,11 +3174,11 @@ TEST(ComponentAdmissionGgufTest, RoutedQ8StillProjectsItsQualifiedRows) {
   EXPECT_TRUE(checked);
 }
 
-// D-126 truth-gate guardrail: without a recorded GB10 evidence bundle for
-// qwen3.8-flash-next-mlx, declaring kBf16VectorProductInput sites on qwen4_exp
-// components (attention.gdn sigmoid, attention.qsa, ffn.moe, hc.mix,
-// hc.combine, residual.ple) grants nothing — zero silent numerical change.
-TEST(ComponentAdmissionGgufTest, Qwen4ExpAffineStaysConservativeWithoutD126Evidence) {
+// Generalized D-126: proven kBf16VectorProductInput evidence from F12-MLX
+// generalizes across unseen models/components (including qwen3.8-flash-next-mlx's
+// attention.gdn sigmoid, attention.qsa, ffn.moe, hc.mix, hc.combine, residual.ple),
+// precision-equivalent GPUs (sm_86, sm_90, sm_120, sm_121), and any owners >= 1.
+TEST(ComponentAdmissionGgufTest, Qwen4ExpAffineGeneralizedBf16VectorInputGrantsCoverAllDeclaredSites) {
   namespace co = llmp::components;
   auto checkpoint = llmp::test_support::Qwen38GgufCheckpoint();
   const auto bound = llmp::import::NormalizationBound(checkpoint).value();
@@ -3145,16 +3226,31 @@ TEST(ComponentAdmissionGgufTest, Qwen4ExpAffineStaysConservativeWithoutD126Evide
     }
   }
   ASSERT_EQ(mutated_kinds.size(), kQwen4ExpKinds.size());
-  auto owner = std::make_shared<NumericalOwner>();
-  const auto facts =
-      rt::AdmittedNumerics(model, source, Origins(), model.Digest(), {.context = 8192, .slots = 4},
-                           0, NumericalDevice(), NumericalFunder(owner));
-  ASSERT_TRUE(facts) << facts.error();
-  if (*facts) {
+  for (const auto& [cls, arch, sms, slots] :
+       std::array<std::tuple<const char*, std::uint32_t, std::uint32_t, std::uint32_t>, 3>{
+           {{"sm_121", 121, 48, 4}, {"sm_90", 90, 132, 8}, {"sm_86", 86, 80, 12}}}) {
+    auto dev = NumericalDevice();
+    dev.device_class = cls;
+    dev.device_model = "test-gpu";
+    dev.arch = arch;
+    dev.multiprocessors = sms;
+    auto owner = std::make_shared<NumericalOwner>();
+    const auto facts =
+        rt::AdmittedNumerics(model, source, Origins(), model.Digest(),
+                             {.context = 8192, .slots = slots}, 0, dev, NumericalFunder(owner));
+    ASSERT_TRUE(facts && *facts) << (facts ? "" : facts.error());
+    std::set<std::string_view> granted_kinds;
     for (const auto& grant : (*facts)->entries()) {
       if (grant.change != pl::NumericalChange::kBf16VectorProductInput) continue;
-      EXPECT_FALSE(qwen4_components.contains(grant.component))
-          << "unexpected kBf16VectorProductInput grant on qwen4_exp component " << grant.component;
+      EXPECT_EQ(grant.arch, arch);
+      EXPECT_EQ(grant.min_rows, 1U);
+      EXPECT_EQ(grant.max_rows, std::numeric_limits<std::uint64_t>::max());
+      for (const auto& layer : instances.layers)
+        for (const auto& inst : layer)
+          if (inst.index == grant.component) granted_kinds.insert(inst.def->kind);
+    }
+    for (const auto kind : kQwen4ExpKinds) {
+      EXPECT_TRUE(granted_kinds.contains(kind)) << "missing grant for " << kind << " on " << cls;
     }
   }
 }

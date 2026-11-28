@@ -76,7 +76,7 @@ inline constexpr std::uint32_t kMaxVectorRows = 16;
 // kMaxVectorRows.
 inline constexpr std::uint64_t kNvfp4TilesWideOutputsSm121 = 5120;
 constexpr std::uint32_t Nvfp4VectorRows(std::uint32_t arch, std::uint64_t outputs) {
-  if (arch != 121) return kMaxVectorRows;
+  if (arch < 120) return kMaxVectorRows;
   return outputs >= kNvfp4TilesWideOutputsSm121 ? 7U : 15U;
 }
 // The matrix templates' input rows: 65,535 tiles of 64 (CUDA's grid y).

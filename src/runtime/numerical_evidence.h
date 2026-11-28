@@ -71,20 +71,35 @@ struct ComponentNumericalEvidence {
   // covers only those (a component and role several mappings share, measured
   // on one of them); empty: any shape of the scoped sites.
   std::span<const NumericalEvidenceShape> weight_shapes{};
+  // Explicit exclusion hooks for investigated numerical defects: matching
+  // (component, role) or (k, n) shapes never receive a grant from this record.
+  std::span<const NumericalEvidenceScope> excluded_scope{};
+  std::span<const NumericalEvidenceShape> excluded_weight_shapes{};
+  // When true, a proven component-level recipe generalizes to any component
+  // and role declaring the same (pipeline, change, semantic, encoding) site
+  // unless listed in excluded_scope; `scope` remains recorded as provenance.
+  bool generalize_scope = false;
 };
 // NOLINTEND(readability-redundant-member-init)
 
 std::span<const ComponentNumericalEvidence> ComponentNumericalEvidenceTable();
 // Prepared D-126 component/role scopes for qwen4_exp MLX affine BF16 vector
-// decode (not yet attached to any ComponentNumericalEvidence record until a
-// real GB10 quality gate report is recorded).
+// decode.
 std::span<const NumericalEvidenceScope> Qwen4ExpBf16VectorInputScope();
 std::span<const NumericalEvidenceScope> Qwen4ExpGdnSigmoidBf16VectorInputScope();
 std::span<const NumericalEvidenceScope> Qwen4ExpSelectedBf16VectorInputScope();
+// Minimum precision-equivalent CUDA SM architecture (major * 10 + minor) for a
+// numerical change: 120 (Blackwell) for FP4/MXFP8 block-scaled MMA, 80 (Ampere+)
+// for BF16/TF32/F16/I16/Q8/GELU.
+std::uint32_t MinArchForNumericalChange(ir::NumericalChange change);
 bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t head_dim);
 bool EvidenceDeviceMatches(const ComponentNumericalEvidence& evidence,
                            const planner::DeviceFacts& device);
-// Whether the record's scope lists this component kind and weight role (an
+// Whether the record explicitly excludes this component kind and weight role
+// (an excluded entry with empty roles excludes every role of that component).
+bool EvidenceExcludesScope(const ComponentNumericalEvidence& evidence, std::string_view component,
+                           std::string_view role);
+// Whether the record's scope covers this component kind and weight role (an
 // empty role: an activation-only site of that component).
 bool EvidenceScopeCovers(const ComponentNumericalEvidence& evidence, std::string_view component,
                          std::string_view role);

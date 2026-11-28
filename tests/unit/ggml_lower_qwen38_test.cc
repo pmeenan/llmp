@@ -591,7 +591,7 @@ std::string_view FrozenPlacements(fx::Form form) {
     case fx::Form::kGgmlExperts:
       return "01073535dc03994bddb63d2d3d42932bf6e391483820c771fd51b76298750c6c";
     case fx::Form::kGguf:
-      return "cbdac2ce0bdf7b2eea2227f3c86eab0d1f34732b8c8dd4bdf9b06bb1c32da713";
+      return "f3d359adec572b226cb0a9db8fae4f366efdbc9e3160ecdfff9f38b70350fc64";
   }
   return "";
 }

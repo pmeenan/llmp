@@ -1018,6 +1018,22 @@ facts, which the target's programs carry beside their own; neither stage's
 facts ever qualify the other's weights
 ([D3a-h remainder](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12)).
 
+**Amended (Track 2AW, 2026-11-28, at the owner's direction).** Proven
+component-level numerical evidence generalizes across precision-equivalent CUDA
+architectures (`arch >= 80` for BF16/TF32/F16/I16/Q8/GELU; `arch >= 120` for
+Blackwell FP4/MXFP8 block-scaled MMA), any `owners >= 1` and
+`rows_per_owner >= 1` for row-local owner-scoped records, and unseen
+models/components declaring the same `(pipeline, change, semantic, encoding)`
+site (`generalize_scope = true`). Original report digests, measured device
+facts, and scopes stay recorded as provenance. Investigated numerical defects
+(e.g. dense `Q8_0` requantization, `attention.mqa` compressor I16,
+gpt-oss/DeepSeek V4 TF32) are enforced via explicit exclusions
+(`excluded_scope`, `excluded_weight_shapes`, or non-generalized scope) rather
+than blocking unseen models, GPUs, or concurrency levels by default. Hardware
+capability/generation checks (`arch >= 80` / `arch >= 120` / feature bits and
+capability-based default gates) replace exact `arch == 121` allowlists across
+kernel dispatch.
+
 ## D-125: Architecture-owned normalization and stored execution semantics (2026-10-21, status: accepted at the owner's direction; amends D-109, D-113 and D-120)
 
 **Decision.** An architecture mapping owns its source dialects as well as its

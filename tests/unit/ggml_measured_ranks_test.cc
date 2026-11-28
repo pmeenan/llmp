@@ -225,23 +225,32 @@ TEST(GgmlMeasuredRanksTest, RetiringDenseQ8MmvqPreservesPreparedAndOtherEncoding
   }
 }
 
-// The implicit conv1d GEMM's per-device gates (DevThresh): measured devices
-// only, each with its own bounds; another architecture keeps the
-// decomposition.
-TEST(GgmlMeasuredRanksTest, ConvGemmGatesNameOnlyMeasuredDevices) {
+// The implicit conv1d GEMM's per-device gates: measured devices keep their own
+// bounds, unlisted Ampere+ devices inherit the capability-based default gate,
+// unlisted Blackwell (sm_120+) devices inherit the Blackwell gate, and pre-Ampere
+// architectures keep the decomposition.
+TEST(GgmlMeasuredRanksTest, ConvGemmGatesInheritCapabilityDefaultsForUnlistedCudaDevices) {
   using llmp::kernels::ggml::ConvGemmGateFor;
   const auto* gb10 = ConvGemmGateFor(121);
   ASSERT_NE(gb10, nullptr);
   EXPECT_EQ(gb10->max_field, 896U);
   EXPECT_EQ(gb10->max_group_outputs, UINT64_MAX);
   EXPECT_EQ(gb10->min_group_inputs, 16U);
+  const auto* sm120 = ConvGemmGateFor(120);
+  ASSERT_NE(sm120, nullptr);
+  EXPECT_EQ(sm120->max_field, 896U);
+  EXPECT_EQ(sm120->max_group_outputs, UINT64_MAX);
   const auto* sm86 = ConvGemmGateFor(86);
   ASSERT_NE(sm86, nullptr);
   EXPECT_EQ(sm86->max_field, 896U);
   EXPECT_EQ(sm86->max_group_outputs, 384U);
   EXPECT_EQ(sm86->min_group_inputs, 32U);
-  EXPECT_EQ(ConvGemmGateFor(89), nullptr);
-  EXPECT_EQ(ConvGemmGateFor(120), nullptr);
+  const auto* sm89 = ConvGemmGateFor(89);
+  ASSERT_NE(sm89, nullptr);
+  EXPECT_EQ(sm89->max_field, 896U);
+  EXPECT_EQ(sm89->max_group_outputs, 384U);
+  EXPECT_EQ(sm89->min_group_inputs, 32U);
+  EXPECT_EQ(ConvGemmGateFor(75), nullptr);
 }
 // The RTX 3080 Ti's MMVQ bands (DevThresh): 2 to 8 columns on exactly that
 // device's facts; one column, and another sm_86 model, keep llmp.vecq.

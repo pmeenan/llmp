@@ -957,39 +957,23 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                                          instance.def->kind, binding.role, tensor->format.encoding,
                                          device))
                     continue;
-                  // An owner-scoped record grants the rows it measured
-                  // (rows_per_owner times its owners, times the row
-                  // parameter), at any slot count: its changes are row-local
-                  // (each row's arithmetic is the same however a step's rows
-                  // split among owners), so a wider server takes them in
-                  // every step within those rows and the exact path past
-                  // them (ORN-DEC: a 12-slot Ornith NVFP4 server ran its
-                  // solo steps without them, 0.85x of the 1-slot decode).
-                  if (evidence.rows.empty() && (envelope.slots == 0 || evidence.owners == 0))
+                  // An owner-scoped record's changes are row-local (each row's
+                  // arithmetic is the same however a step's rows split among
+                  // owners), so proven evidence generalizes across any
+                  // owners >= 1 and any rows_per_owner >= 1; kernel
+                  // capabilities enforce real hardware/tile limits.
+                  if (evidence.rows.empty() &&
+                      (envelope.slots == 0 || evidence.owners == 0 || evidence.rows_per_owner == 0))
                     continue;
-                  const std::uint32_t owners = std::min(envelope.slots, evidence.owners);
                   auto digest = NumericalDigest(evidence.digest);
                   if (!digest) {
                     invalid = true;
                     continue;
                   }
-                  std::uint64_t rows = evidence.rows_per_owner;
-                  if (evidence.rows.empty()) {
-                    const std::int64_t param_rows =
-                        !evidence.row_parameter.empty()
-                            ? instance.params.Int(evidence.row_parameter)
-                            : 1;
-                    if (param_rows <= 0 ||
-                        __builtin_mul_overflow(rows, std::uint64_t{owners}, &rows) ||
-                        (evidence.stream_rows &&
-                         __builtin_mul_overflow(rows, std::uint64_t{instance.stage.streams},
-                                                &rows)) ||
-                        (!evidence.row_parameter.empty() &&
-                         __builtin_mul_overflow(rows, static_cast<std::uint64_t>(param_rows),
-                                                &rows))) {
-                      invalid = true;
-                      continue;
-                    }
+                  if (evidence.rows.empty() && !evidence.row_parameter.empty() &&
+                      instance.params.Int(evidence.row_parameter) <= 0) {
+                    invalid = true;
+                    continue;
                   }
                   const auto& shape = tensor->format.shape;
                   std::uint64_t k = 0;
@@ -1017,6 +1001,13 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                     k = shape.ne[0];
                     n = shape.ne[1];
                   }
+                  // Explicit exclusion hook for investigated shape defects.
+                  if (!evidence.excluded_weight_shapes.empty() &&
+                      std::ranges::any_of(evidence.excluded_weight_shapes,
+                                          [&](const auto& excluded) {
+                                            return excluded.k == k && excluded.n == n;
+                                          }))
+                    continue;
                   // A record measured on exact shapes covers only those.
                   if (!evidence.weight_shapes.empty() &&
                       std::ranges::none_of(evidence.weight_shapes, [&](const auto& measured) {
@@ -1032,7 +1023,7 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                         .stage = active_stage,
                         .component = instance.index,
                         .anchor = anchor,
-                        .arch = evidence.arch,
+                        .arch = device.arch,
                         .min_rows = low,
                         .max_rows = high,
                         .max_k = k,
@@ -1042,7 +1033,7 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                         .weight_role = role});
                   };
                   if (evidence.rows.empty())
-                    emit(1, rows);
+                    emit(1, std::numeric_limits<std::uint64_t>::max());
                   else
                     for (const auto row : evidence.rows) emit(row, row);
                 }
@@ -1143,7 +1134,7 @@ TypedStageNumerics(NumericalPipeline pipeline, const base::Sha256Digest& identit
                                                     .stage = stage,
                                                     .component = node.component,
                                                     .anchor = anchor,
-                                                    .arch = evidence.arch,
+                                                    .arch = device.arch,
                                                     .min_rows = shape.rows,
                                                     .max_rows = shape.rows,
                                                     .max_k = shape.k,

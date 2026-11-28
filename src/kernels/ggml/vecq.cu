@@ -1788,8 +1788,9 @@ void Launch(const VecQDesc& d, cudaStream_t stream) {
   if (d.g != nullptr) {
     ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows, false>, params, d);
   } else {
-    if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && !kWarpRows && W == 4 &&
-                  (R == 4 || R == 1) && (P == 1 || P == 4)) {
+    if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K ||
+                   type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0) &&
+                  !kWarpRows && W == 4 && (R == 4 || R == 1) && (P == 1 || P == 4)) {
       using base::operator""_MiB;
       const base::Bytes weight_bytes(static_cast<std::uint64_t>(d.nrows) *
                                      static_cast<std::uint64_t>(d.stride_row) *
@@ -2040,14 +2041,16 @@ constexpr Schedule kSchedules[] = {
      .passes_max = 6,
      .rows_multiple = 16,
      .variant = 16},
-    // Large Q8_0 / Q6_K single-token dense projections (e.g. 262K-vocab
-    // lm_head): 4 rows per CTA with 4 warps (variant 10: block r4 w4 p1) cuts
-    // CTA count and Q8_1 activation reads by 4x while preserving the exact
-    // 4-warp K-reduction order of variant 0 / variant 7 / variant 13.
+    // Large Q8_0 / Q6_K / Q5_K / Q4_K / Q4_0 single-token dense projections
+    // (e.g. 262K-vocab lm_head): 4 rows per CTA with 4 warps (variant 10:
+    // block r4 w4 p1 + evict_first) cuts CTA count and Q8_1 activation reads
+    // by 4x while preserving the exact 4-warp K-reduction order of variant 0 /
+    // variant 7 / variant 13.
     {.device = SchedDevice::kAny,
      .form = SchedForm::kOneSlot,
      .tokens_max = 1,
-     .types = Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K}),
+     .types = Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K,
+                     GGML_TYPE_Q4_0}),
      .glu = SchedGlu::kWithout,
      .rows_multiple = 4,
      .rows_min = 65536,
@@ -2153,7 +2156,7 @@ constexpr Schedule kSchedules[] = {
 bool OnGb10() {
   const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
   return GGML_CUDA_CC_IS_NVIDIA(cc) &&
-         ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_DGX_SPARK;
+         ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_BLACKWELL;
 }
 
 int DefaultVariant(ggml_type type, const VecQDesc& d) {

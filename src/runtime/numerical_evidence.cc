@@ -465,7 +465,8 @@ constexpr std::array kEvidence{
                                .encodings = kMxfp8,
                                .scope = kGdnBf16Scope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "gdn.product_bf16_intermediates",
                                .report = kQ27Nv4Bf16Report,
@@ -501,7 +502,8 @@ constexpr std::array kEvidence{
                                .encodings = kAffine,
                                .scope = kGdnBf16Scope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "gdn.product_bf16_intermediates",
                                .report = kTrack2Nvfp4QualifyReport,
@@ -513,7 +515,8 @@ constexpr std::array kEvidence{
                                .encodings = kNvfp4,
                                .scope = kGdnBf16Scope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kQ27Nv4Bf16Report,
@@ -525,7 +528,8 @@ constexpr std::array kEvidence{
                                .encodings = kNvfp4,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kTrack2jFp8PrefillReport,
@@ -537,7 +541,8 @@ constexpr std::array kEvidence{
                                .encodings = kFp8Scaled,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kF9dBf16PrefillReport,
@@ -549,7 +554,9 @@ constexpr std::array kEvidence{
                                .encodings = kBf16,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .excluded_scope = kMoeGluBf16Scope,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kF12MlxReport,
@@ -561,7 +568,8 @@ constexpr std::array kEvidence{
                                .encodings = kAffine,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16VectorProductInput,
                                .semantic = "product.bf16_vector_input",
                                .report = kF12MlxReport,
@@ -573,7 +581,34 @@ constexpr std::array kEvidence{
                                .encodings = kAffine,
                                .scope = kBf16VectorInputScope,
                                .rows_per_owner = 16,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16VectorProductInput,
+                               .semantic = "gdn.sigmoid_bf16_vector_input",
+                               .report = kF12MlxReport,
+                               .digest = kF12MlxDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kAffine,
+                               .scope = kQwen4ExpGdnSigmoidBf16VectorInputScope,
+                               .rows_per_owner = 16,
+                               .owners = 4,
+                               .generalize_scope = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16VectorProductInput,
+                               .semantic = "product.selected_bf16_vector_input",
+                               .report = kF12MlxReport,
+                               .digest = kF12MlxDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kAffine,
+                               .scope = kQwen4ExpSelectedBf16VectorInputScope,
+                               .rows_per_owner = 16,
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kF16ProductResult,
                                .semantic = "product.f16_result",
                                .report = kTrack2TrellisReport,
@@ -585,7 +620,8 @@ constexpr std::array kEvidence{
                                .encodings = components::numerics::kTrellisEncoding,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 16,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kG4Nv26Pf2Report,
@@ -609,7 +645,8 @@ constexpr std::array kEvidence{
                                .encodings = kPrepared,
                                .scope = kProductScope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kMxfp8ProductInput,
                                .semantic = "product.selected_mxfp8_input",
                                .report = kInk8Report,
@@ -621,7 +658,8 @@ constexpr std::array kEvidence{
                                .encodings = kMxfp8,
                                .scope = kSelectedScope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kNvfp4ExpertIntermediates,
                                .semantic = "experts.nvfp4_intermediates",
                                .report = kNativeReport,
@@ -634,7 +672,8 @@ constexpr std::array kEvidence{
                                .scope = kNvfp4ExpertScope,
                                .rows_per_owner = 4096,
                                .owners = 4,
-                               .row_parameter = "used"},
+                               .row_parameter = "used",
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.selected_bf16_result",
                                .report = kQ35Mlx3Report,
@@ -646,7 +685,8 @@ constexpr std::array kEvidence{
                                .encodings = kAffine,
                                .scope = kNvfp4ExpertScope,
                                .rows_per_owner = 4096,
-                               .owners = 4},
+                               .owners = 4,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.block32_q8",
                                .report = kVectorReport,
@@ -657,7 +697,8 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kQwenBlock,
                                .scope = kQ8ProductScope,
-                               .rows = kVectorRows},
+                               .rows = kVectorRows,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.selected_block32_q8",
                                .report = kVectorReport,
@@ -668,7 +709,8 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kQwenExpert,
                                .scope = kSelectedScope,
-                               .rows = kVectorRows},
+                               .rows = kVectorRows,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.block32_q8",
                                .report = kFinalReport,
@@ -680,7 +722,8 @@ constexpr std::array kEvidence{
                                .encodings = kFinalProduct,
                                .scope = kQ8ProductScope,
                                .rows = kFinalRows,
-                               .incumbent_recipe = true},
+                               .incumbent_recipe = true,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.selected_block32_q8",
                                .report = kFinalReport,
@@ -692,7 +735,8 @@ constexpr std::array kEvidence{
                                .encodings = kFinalExpert,
                                .scope = kSelectedScope,
                                .rows = kFinalRows,
-                               .incumbent_recipe = true},
+                               .incumbent_recipe = true,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.selected_block32_q8",
                                .report = kXm7Report,
@@ -703,7 +747,8 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kXm7Expert,
                                .scope = kSelectedScope,
-                               .rows = kXm7Rows},
+                               .rows = kXm7Rows,
+                               .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kImageReport,
@@ -821,6 +866,15 @@ std::span<const NumericalEvidenceScope> Qwen4ExpGdnSigmoidBf16VectorInputScope()
 std::span<const NumericalEvidenceScope> Qwen4ExpSelectedBf16VectorInputScope() {
   return kQwen4ExpSelectedBf16VectorInputScope;
 }
+std::uint32_t MinArchForNumericalChange(ir::NumericalChange change) {
+  switch (change) {
+    case NumericalChange::kNvfp4ExpertIntermediates:
+    case NumericalChange::kMxfp8ProductInput:
+      return 120;
+    default:
+      return 80;
+  }
+}
 bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t head_dim) {
   return std::ranges::any_of(kEvidence, [&](const auto& evidence) {
     return evidence.pipeline == NumericalPipeline::kImage &&
@@ -828,8 +882,17 @@ bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t
            EvidenceDeviceMatches(evidence, device) && evidence.attention_head_dim == head_dim;
   });
 }
+bool EvidenceExcludesScope(const ComponentNumericalEvidence& evidence, std::string_view component,
+                           std::string_view role) {
+  return std::ranges::any_of(evidence.excluded_scope, [&](const NumericalEvidenceScope& scope) {
+    if (scope.component.empty() || scope.component != component) return false;
+    return scope.roles.empty() || std::ranges::contains(scope.roles, role);
+  });
+}
 bool EvidenceScopeCovers(const ComponentNumericalEvidence& evidence, std::string_view component,
                          std::string_view role) {
+  if (EvidenceExcludesScope(evidence, component, role)) return false;
+  if (evidence.generalize_scope) return !evidence.scope.empty() && !component.empty();
   return std::ranges::any_of(evidence.scope, [&](const NumericalEvidenceScope& scope) {
     return !scope.component.empty() && scope.component == component &&
            (role.empty() ? scope.roles.empty() : std::ranges::contains(scope.roles, role));
@@ -846,9 +909,13 @@ bool EvidenceJoinsSite(const ComponentNumericalEvidence& evidence, NumericalPipe
 }
 bool EvidenceDeviceMatches(const ComponentNumericalEvidence& evidence,
                            const planner::DeviceFacts& device) {
-  return !evidence.device_class.empty() && !evidence.device_model.empty() && evidence.arch != 0 &&
-         evidence.multiprocessors != 0 && evidence.device_class == device.device_class &&
-         evidence.device_model == device.device_model && evidence.arch == device.arch &&
-         evidence.multiprocessors == device.multiprocessors;
+  if (evidence.device_class.empty() || evidence.device_model.empty() || evidence.arch == 0 ||
+      evidence.multiprocessors == 0)
+    return false;
+  if (device.device_class.empty() || !device.device_class.starts_with("sm_") || device.arch == 0 ||
+      device.multiprocessors == 0)
+    return false;
+  const std::uint32_t min_arch = MinArchForNumericalChange(evidence.change);
+  return evidence.arch >= min_arch && device.arch >= min_arch;
 }
 }  // namespace llmp::runtime

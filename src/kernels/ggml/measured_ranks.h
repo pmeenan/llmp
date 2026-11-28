@@ -75,9 +75,18 @@ inline constexpr std::array kConvGemmGates{
                  .max_group_outputs = 384,
                  .min_group_inputs = 32},
 };
+inline constexpr ConvGemmGate kDefaultConvGemmGate{
+    .arch = 80,
+    .min_tiles_per_sm = 0,
+    .max_field = 896,
+    .max_group_outputs = 384,
+    .min_group_inputs = 32,
+};
 constexpr const ConvGemmGate* ConvGemmGateFor(std::uint32_t arch) {
   for (const auto& gate : kConvGemmGates)
     if (gate.arch == arch) return &gate;
+  if (arch >= 120) return &kConvGemmGates[0];
+  if (arch >= 80) return &kDefaultConvGemmGate;
   return nullptr;
 }
 

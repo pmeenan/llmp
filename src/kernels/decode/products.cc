@@ -807,7 +807,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       !f16 &&
       (id == DecoderId::kAffineSplit || id == DecoderId::kNvfp4GgmlBlocks ||
        ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
-        Nvfp4DensePipeFits(*op) && AffineDeviceArch() == 121));
+        Nvfp4DensePipeFits(*op) && AffineDeviceArch() >= 80));
   if (bf16_output && !bf16_out_ok)
     return Refused(
         "dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine or NVFP4");
@@ -1076,13 +1076,13 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
     return Refused("dequant gemm glu: rows or outputs out of range");
   const bool f16_zp = p.gate.format.params.f16_activations && p.up.format.params.f16_activations &&
                       AffineDensePipeF16ZpFits(*gop) && AffineDensePipeF16ZpFits(*uop) &&
-                      AffineDeviceArch() == 121;
+                      AffineDeviceArch() >= 80;
   const bool bf16_bias = !p.gate.format.params.f16_activations &&
                          !p.up.format.params.f16_activations && AffineDensePipeFits(*gop) &&
-                         AffineDensePipeFits(*uop) && AffineDeviceArch() == 121;
+                         AffineDensePipeFits(*uop) && AffineDeviceArch() >= 80;
   if (!f16_zp && !bf16_bias)
     return Refused(
-        "dequant gemm glu: requires 4-bit bias-mode BF16 or zero-point F16 affine on sm_121");
+        "dequant gemm glu: requires 4-bit bias-mode BF16 or zero-point F16 affine on sm_80+");
   const bool bf16_in = p.x_bf16 != nullptr;
   const bool bf16_out = p.y_bf16 != nullptr;
   if (f16_zp && (bf16_in || bf16_out))

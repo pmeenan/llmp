@@ -944,17 +944,17 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
         };
         // What the kernel computes is not a speed preference within the dense
         // vector band (MmvqRouted); past it, dense VecQ yields to tensor-core MMQ,
-        // except GB10 K-quants at 9..16 rows which stay on single-pass llmp.vecq.
-        const bool gb10_kquant = gb10 && (encoding == Encoding::kQ4_K ||
-                                          encoding == Encoding::kQ5_K ||
-                                          encoding == Encoding::kQ6_K);
+        // except Ampere+ K-quants at 9..16 rows which stay on single-pass llmp.vecq.
+        const bool extended_kquant =
+            arch >= 80 && (encoding == Encoding::kQ4_K || encoding == Encoding::kQ5_K ||
+                           encoding == Encoding::kQ6_K);
         const bool dense_vec =
-            kg::MmvqRouted(encoding, arch, rows) || (gb10_kquant && rows > 8 && rows <= 16);
+            kg::MmvqRouted(encoding, arch, rows) || (extended_kquant && rows > 8 && rows <= 16);
         EXPECT_EQ(has("llmp.vecq.dense"), dense_vec);
         if (!kg::MmvqRouted(encoding, arch, rows)) {
-          const bool extended_prepared = gb10_kquant && rows > 8 && rows <= 32;
+          const bool extended_prepared = extended_kquant && rows > 8 && rows <= 32;
           EXPECT_EQ(has("llmp.mmvq.prepared"), extended_prepared);
-          if (gb10_kquant && rows > 8 && rows <= 16) {
+          if (extended_kquant && rows > 8 && rows <= 16) {
             ASSERT_FALSE(candidates().empty());
             EXPECT_EQ(registry.at(candidates().front()).name, "llmp.vecq.dense");
           }

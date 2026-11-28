@@ -291,7 +291,8 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 4096, 8192, wide));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 3, 5120, 17408, wide));
   EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 2, 17408, 5120, narrow_waves));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(120, 2, 5120, 17408, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(90, 2, 5120, 17408, wide));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(120, 2, 5120, 17408, wide));
 
   // DeviceGemvPlan on GB10 admits single-wave wide GEMV (config 1) for 2/4 bpw
   // decode projections where n % 512 != 0 (so shape 4 cannot run).

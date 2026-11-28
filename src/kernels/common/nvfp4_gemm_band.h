@@ -61,7 +61,7 @@ constexpr std::uint64_t Nvfp4GemmMinRows(std::uint64_t outputs,
 inline bool Nvfp4DeclaredGemmTakes(const execution::CapabilityQuery& q,
                                    const execution::OperandFormat& w) {
   constexpr std::uint32_t kFeatures = execution::kFp4Mma | execution::kBlockScaledMma;
-  return q.arch == 121 && (q.features & kFeatures) == kFeatures && q.policy.options &&
+  return q.arch >= 120 && (q.features & kFeatures) == kFeatures && q.policy.options &&
          std::ranges::contains(*q.policy.options, execution::kDeclaredFp4Inputs) &&
          w.encoding == format::Encoding::kNvfp4 &&
          (w.layout == format::Layout::kSplit || w.layout == format::Layout::kScaleAtoms) &&

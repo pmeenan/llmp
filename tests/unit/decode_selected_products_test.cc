@@ -536,8 +536,9 @@ TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled)
   EXPECT_TRUE(accepts(121, false));  // Q35-DQ re-gate
   EXPECT_TRUE(accepts(121, false, fmt::Encoding::kBF16));
   EXPECT_FALSE(accepts(121, true));
-  EXPECT_FALSE(accepts(86, false));
-  EXPECT_FALSE(accepts(86, false, fmt::Encoding::kBF16));
+  EXPECT_TRUE(accepts(86, false));
+  EXPECT_TRUE(accepts(86, false, fmt::Encoding::kBF16));
+  EXPECT_FALSE(accepts(75, false));
   EXPECT_FALSE(accepts(0, false));
 }
 

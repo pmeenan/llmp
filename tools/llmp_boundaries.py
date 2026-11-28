@@ -170,7 +170,7 @@ DIMENSION_TABLE_FILES = frozenset({
 })
 
 HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
-    72, 75, 80, 90, 95, 96, 100, 112, 121, 126, 127, 128, 136, 144, 160, 192,
+    72, 75, 80, 90, 95, 96, 100, 112, 120, 121, 126, 127, 128, 136, 144, 160, 192,
     255, 256, 288, 320, 511, 512, 700, 800, 870, 890, 900, 1023, 1024,
     1200, 1210, 2048, 4096, 8192, 10000, 16384, 32768, 64512, 65535, 65536,
     88576, 101376, 131072, 16777216,
@@ -233,7 +233,6 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/device/float_formats.cuh": {
         0x7FC00000: "F32 quiet NaN bit pattern",
         0xC8643210: "E2M1 magnitudes times two (0 1 2 3 4 6 8 12), one nibble each",
-        120: "F32 exponent bias 127 less the E4M3 bias 7",
         0x00400000: "F32 bit pattern of 2^-127 (the E8M0 code 0)",
     },
     "src/kernels/ggml/attention_f32.cu": {
