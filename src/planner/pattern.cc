@@ -2550,9 +2550,9 @@ void TrellisSiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_
 // fused.rms_norm_mul(x, w) + fused.prepare_fp{8,4}_rows(y) into one launch.
 // When y has no reader besides prepare and prepared products (and is not a
 // graph output, and x stays unwritten until the last product), elide y and
-// point the products' raw-x dependency at x. When the only other reader is a
-// single Convert(y -> BF16) (and x stays unwritten until the last product),
-// fold that Convert into the second output as BF16 (emit_norm=true,
+// point the products' raw-x dependency at x. When the only other readers are
+// Convert(y -> BF16) nodes (and x stays unwritten until the last product),
+// fold those Converts into the second output as BF16 (emit_norm=true,
 // norm_bf16=true). Otherwise emit both payload and normed F32 rows.
 struct RmsNormPrepareKind {
   FusedKind prepare;
@@ -2570,7 +2570,7 @@ constexpr RmsNormPrepareKind kNormPrepFp4{FusedKind::kPrepareFp4Rows,
 struct RmsNormPrepareDetail final : MatchDetail {
   NodeId norm_id{};
   NodeId prep_id{};
-  NodeId bf16_conv_id{};
+  std::vector<NodeId> bf16_convs;
 };
 
 template <const RmsNormPrepareKind& K>
@@ -2603,7 +2603,7 @@ std::optional<Match> RmsNormPrepareMatch(const MatchContext& c, NodeId anchor) {
   const TensorId payload = prep.out[0];
   bool emit_norm = c.external(y);
   NodeId last_reader = anchor;
-  NodeId sole_bf16_conv{};
+  std::vector<NodeId> bf16_convs;
   bool other_non_conv = false;
   for (const auto reader : c.readers(y)) {
     if (reader > last_reader) last_reader = reader;
@@ -2613,13 +2613,13 @@ std::optional<Match> RmsNormPrepareMatch(const MatchContext& c, NodeId anchor) {
         reader_node.src[1] == y && reader_node.src[2] == payload)
       continue;
     emit_norm = true;
-    if (!c.external(y) && !sole_bf16_conv.valid() && !c.taken(reader) &&
-        reader_node.key == Prim(Op::kConvert) && reader_node.nsrc == 1 && reader_node.nout == 1 &&
+    if (!c.external(y) && !c.taken(reader) && reader_node.key == Prim(Op::kConvert) &&
+        reader_node.nsrc == 1 && reader_node.nout == 1 &&
         c.tensor(reader_node.out[0]).format.encoding == format::Encoding::kBF16 &&
         c.tensor(reader_node.out[0]).format.layout == format::Layout::kDense &&
         ir::IsContiguous(c.tensor(reader_node.out[0])) &&
         c.tensor(reader_node.out[0]).shape().ne == xd.shape().ne) {
-      sole_bf16_conv = reader;
+      bf16_convs.push_back(reader);
     } else {
       other_non_conv = true;
     }
@@ -2633,8 +2633,8 @@ std::optional<Match> RmsNormPrepareMatch(const MatchContext& c, NodeId anchor) {
   }
   if (!emit_norm && x_written) emit_norm = true;
   bool norm_bf16 = false;
-  if (emit_norm && sole_bf16_conv.valid() && !other_non_conv && !x_written) {
-    // Verify no write clash on x or w before sole_bf16_conv (the norm runs at norm_id).
+  if (emit_norm && !bf16_convs.empty() && !other_non_conv && !x_written) {
+    // Verify no write clash on x or w before bf16_convs (the norm runs at norm_id).
     norm_bf16 = true;
   }
   const ir::NormPrepareParams params{
@@ -2652,21 +2652,21 @@ std::optional<Match> RmsNormPrepareMatch(const MatchContext& c, NodeId anchor) {
   auto detail = std::make_shared<RmsNormPrepareDetail>();
   detail->norm_id = norm_id;
   detail->prep_id = anchor;
-  if (norm_bf16) detail->bf16_conv_id = sole_bf16_conv;
+  if (norm_bf16) detail->bf16_convs = bf16_convs;
   Match m;
   m.nodes = {norm_id, anchor};
   if (norm_bf16) {
-    m.nodes.push_back(sole_bf16_conv);
+    m.nodes.insert(m.nodes.end(), bf16_convs.begin(), bf16_convs.end());
     std::ranges::sort(m.nodes);
     if (!KeepsOrder(c, m)) {
-      // Fall back to keeping sole_bf16_conv separate.
+      // Fall back to keeping bf16_convs separate.
       const ir::NormPrepareParams f32_params{
           .eps = norm.Params<ir::NormParams>().eps, .emit_norm = true, .norm_bf16 = false};
       const std::array<const ir::TensorDesc*, 2> f32_out{&c.tensor(payload), &c.tensor(y)};
       if (!c.view().NextCandidate(ir::Fused(K.fused), src, f32_out, ir::ToBytes(f32_params),
                                   std::nullopt))
         return std::nullopt;
-      detail->bf16_conv_id = {};
+      detail->bf16_convs.clear();
       m.nodes = {norm_id, anchor};
       m.sources = {x, w};
       m.params = ir::ToBytes(f32_params);
@@ -2693,8 +2693,10 @@ void RmsNormPrepareRewrite(RewriteContext& c, const Match& m, std::size_t index)
   const auto outs = c.builder().FusedBytes(K.fused, source, m.params, {});
   c.Set(prep.out[0], outs[0]);
   if (params.emit_norm && params.norm_bf16) {
-    const auto& conv = c.original().node(detail.bf16_conv_id);
-    c.Set(conv.out[0], outs[1]);
+    for (const NodeId conv_id : detail.bf16_convs) {
+      const auto& conv = c.original().node(conv_id);
+      c.Set(conv.out[0], outs[1]);
+    }
     c.Set(norm.out[0], c.Map(m.sources[0]));
   } else {
     c.Set(norm.out[0], params.emit_norm ? outs[1] : c.Map(m.sources[0]));

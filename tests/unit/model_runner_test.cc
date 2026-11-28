@@ -4027,6 +4027,51 @@ TEST_F(PrefillTest, OnlyAFullNextChunkIsRecordedAhead) {
   }
 }
 
+TEST_F(PrefillTest, FinalChunkContinuationCapturesAndPreparesAheadWhenNonSpeculative) {
+  auto composer = en::WaveComposer::Make(Caps(), kContext, 256);
+  ASSERT_TRUE(composer);
+  const std::array<en::PrefillUnit, 1> units{{{.current = ::Prefill(0, 60, 4),
+                                               .work = {},
+                                               .next = {},
+                                               .prompt_end = 64,
+                                               .remaining = 16,
+                                               .generation_expected = true}}};
+  {
+    en::PrefillOrchestrator prefill(*runner_, *composer, {});
+    auto ahead = prefill.Predict(units, {}, {}, std::array<std::size_t, 1>{0});
+    ASSERT_TRUE(ahead) << ts::Failed(ahead).value_or("");
+    ASSERT_FALSE(ahead->shapes().empty());
+    EXPECT_TRUE(ahead->capture_ahead);
+    EXPECT_TRUE(ahead->prepare);
+  }
+  {
+    en::PrefillOrchestrator prefill(*runner_, *composer,
+                                    {.capture_ahead = false, .prepare_ahead = false});
+    auto ahead = prefill.Predict(units, {}, {}, std::array<std::size_t, 1>{0});
+    ASSERT_TRUE(ahead) << ts::Failed(ahead).value_or("");
+    EXPECT_FALSE(ahead->capture_ahead);
+    EXPECT_FALSE(ahead->prepare);
+  }
+  {
+    en::PrefillOrchestrator prefill(*runner_, *composer, {});
+    const en::PrefillContinuation spec{.speculate = true, .verify_rows = 4, .min_verify_rows = 1};
+    auto ahead = prefill.Predict(units, {}, spec, std::array<std::size_t, 1>{0});
+    ASSERT_TRUE(ahead) << ts::Failed(ahead).value_or("");
+    EXPECT_FALSE(ahead->capture_ahead);
+    EXPECT_FALSE(ahead->prepare);
+  }
+  {
+    en::PrefillOrchestrator prefill(*runner_, *composer, {});
+    auto no_gen = units;
+    no_gen[0].remaining = 0;
+    auto ahead = prefill.Predict(no_gen, {}, {}, std::array<std::size_t, 1>{0});
+    ASSERT_TRUE(ahead) << ts::Failed(ahead).value_or("");
+    EXPECT_TRUE(ahead->shapes().empty());
+    EXPECT_FALSE(ahead->capture_ahead);
+    EXPECT_FALSE(ahead->prepare);
+  }
+}
+
 TEST_F(PrefillTest, CanonicalSourceBoundaryReplacesFamilySpecificOffsets) {
   source_->options().specialization = [](const en::SpecializationRequest& request)
       -> std::expected<en::SpecializationChange, en::SpecializationError> {

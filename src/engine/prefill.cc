@@ -557,9 +557,12 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
           : options_.lookahead;
   if (options_.lookahead > 0)
     builds = std::max<std::uint32_t>(builds, static_cast<std::uint32_t>(catch_up_end));
-  return runner_.Predict(inventory, builds,
-                         has_prompt_future && options_.capture_ahead && next_full,
-                         has_prompt_future && options_.prepare_ahead);
+  const bool continuation_ahead =
+      !has_prompt_future && predict_continuation && !continuation.speculate && !inventory.empty();
+  return runner_.Predict(
+      inventory, builds,
+      options_.capture_ahead && ((has_prompt_future && next_full) || continuation_ahead),
+      options_.prepare_ahead && (has_prompt_future || continuation_ahead));
 }
 
 PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {

@@ -8466,6 +8466,34 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
       EXPECT_EQ(std::ranges::count(Names(folded, bf16_reg), "t.norm_prep"), 1);
       EXPECT_EQ(std::ranges::count(Names(folded, bf16_reg), "t.convert"), 0);
     }
+    // Multiple Convert(y -> BF16) readers (e.g. GDN alpha & beta) also fold into norm_bf16.
+    {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto x = b.Input(F32({256, 64}));
+      const auto nw = b.Input(F32({256}));
+      const auto y = b.Mul(b.RmsNorm(x, 1e-6f), nw);
+      format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
+                             .layout = Layout::kSplit,
+                             .stacked = 1,
+                             .shape = ir::ShapeOf({256, 128})};
+      f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+      f.params.fp8_inputs = true;
+      b.Output(b.MatMul(b.Weight(f, W(0)), y));
+      b.Output(b.MatMul(b.Weight(f, W(1)), y));
+      b.Output(b.Convert(y, Encoding::kBF16));
+      b.Output(b.Convert(y, Encoding::kBF16));
+      const auto folded = PlanOf(Finish(b), bf16_reg, policy);
+      EXPECT_EQ(std::ranges::count(Names(folded, bf16_reg), "t.norm_prep"), 1);
+      EXPECT_EQ(std::ranges::count(Names(folded, bf16_reg), "t.convert"), 0);
+      const auto norm_it = std::ranges::find_if(folded.graph.nodes(), [](const ir::Node& n) {
+        return n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8);
+      });
+      ASSERT_NE(norm_it, folded.graph.nodes().end());
+      const auto np = norm_it->Params<ir::NormPrepareParams>();
+      EXPECT_TRUE(np.emit_norm);
+      EXPECT_TRUE(np.norm_bf16);
+    }
   }
   // glu_product also matches Mul(up, Unary(gate, kSigmoid)) [+ residual].
   {

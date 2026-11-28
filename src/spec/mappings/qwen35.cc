@@ -431,12 +431,17 @@ constexpr std::array kQwen35Policies = {
     PolicyRule{.container = "safetensors",
                .text = kDensePolicies[0].text,
                .prompts_alone = false,
-               .joined_prompt_rows = 4096},
+               .joined_prompt_rows = 4096,
+               .common_read = true},
     PolicyRule{.container = "mlx",
                .text = kDensePolicies[0].text,
                .prompts_alone = false,
-               .joined_prompt_rows = 4096},
-    PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 2048},
+               .joined_prompt_rows = 4096,
+               .common_read = true},
+    PolicyRule{.text = kDensePolicies[0].text,
+               .prompts_alone = false,
+               .joined_prompt_rows = 2048,
+               .common_read = true},
 };
 
 constexpr Mapping kQwen35Mapping{
