@@ -130,9 +130,16 @@ std::expected<void, KernelFailure> CheckMulMatIdQPairGlu(const ggml_tensor* up,
                                                          const ggml_tensor* gate,
                                                          const ggml_tensor* glu);
 float MulMatIdQPairGluLimit(const ggml_tensor* glu);
-// And the Q2_K down product of that activation, whose input the pair's
-// write-back already quantized (D2S6 Q8_1 MMQ blocks in the activation's bytes).
+// And the down product of a pre-quantized activation write-back: either Q2_K
+// reading a pair's D2S6 Q8_1 MMQ blocks, or a D4-layout product reading an
+// ungated IQ2_XXS relu2 write-back's D4 Q8_1 MMQ blocks.
 bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* glu);
+// Ungated IQ2_XXS compact routed up-projection followed by llmp.relu2, fused
+// to write D4 Q8_1 MMQ blocks directly into the relu2 tensor's bytes.
+bool IsMulMatIdQCompactRelu2(const ggml_tensor* up);
+bool MulMatIdQCompactRelu2Fits(const ggml_tensor* up, const ggml_tensor* act);
+std::expected<void, KernelFailure> CheckMulMatIdQCompactRelu2(const ggml_tensor* up,
+                                                              const ggml_tensor* act);
 // Experimental: two dense MMQ products of one block-quantized type (Q8_0,
 // the K-quants, the IQ types; not FP4) and one F32 activation, which then
 // share one Q8_1 quantization of it (each product's own, identically).

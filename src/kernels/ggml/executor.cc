@@ -96,6 +96,10 @@ DeviceChoices DeviceChoicesOf(const LaunchContext& launch) {
           [&launch](const ggml_tensor* up, const ggml_tensor* gate) {
             return MulMatIdQPairGluSupported(launch, up, gate);
           },
+      .compact_relu2_q8_fits =
+          [&launch](const ggml_tensor* up) {
+            return MulMatIdQCompactRelu2Q8Supported(launch, up);
+          },
       .quant_glu_fusible =
           [&launch](const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* glu) {
             return MulMatVecQGluFusible(launch, gate, up, glu);
@@ -262,6 +266,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      [](const LaunchContext& launch, const PlanStep& step) {
        return PlanMulMatIdQPair(launch, step.nodes[0], step.nodes[1], true);
      }},
+    {kMulMatIdQCompactRelu2Q8, &First<&PlanMulMatIdQCompactRelu2Q8>},
     {kMulMatIdQCompact, &First<&PlanMulMatIdQCompact>},
     {kMulMatIdQCompactPrequant, &First<&PlanMulMatIdQCompact>},
     {kMulMatIdQ2D2r, &First<&PlanMulMatIdQ2D2r>},

@@ -782,10 +782,19 @@ LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu_q8", llmp::ir::Primitive(llmp::ir
                    return MulMatIdQPairGluQ8(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_compact_relu2_q8",
+                 llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+                 "compact IQ2_XXS occupancy-two J64 expert product with fused relu2 and D4 Q8_1 "
+                 "write-back at sorted columns",
+                 2, ([](ConstNodes n) { return CheckMulMatIdQCompactRelu2(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatIdQCompactRelu2Q8(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_compact_prequant",
                  llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
-                 "compact Q2_K MMQ over the pair write-back's D2S6 input, unquantized here "
-                 "(experimental)",
+                 "compact MMQ over a pre-quantized Q8_1 activation write-back (D2S6 or D4), "
+                 "unquantized here",
                  1, ([](ConstNodes n) { return CheckMulMatIdQCompactPrequant(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return MulMatIdQCompactPrequant(launch, n[0]);

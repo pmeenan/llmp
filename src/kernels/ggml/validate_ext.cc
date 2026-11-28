@@ -379,20 +379,112 @@ float MulMatIdQPairGluLimit(const ggml_tensor* glu) {
   return limit;
 }
 
+namespace {
+
+bool IsMmqD4Type(ggml_type t) {
+  switch (t) {
+    case GGML_TYPE_Q2_0:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q8_0:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+bool IsMulMatIdQCompactRelu2(const ggml_tensor* up) {
+  if (up == nullptr || up->op != GGML_OP_MUL_MAT_ID || up->src[0] == nullptr ||
+      up->src[1] == nullptr || up->src[2] == nullptr) {
+    return false;
+  }
+  const auto* weights = up->src[0];
+  const auto* source = up->src[1];
+  const auto* ids = up->src[2];
+  const std::int64_t tokens = source->ne[2];
+  if (weights->type != GGML_TYPE_IQ2_XXS || weights->ne[0] < 256 ||
+      weights->ne[0] % 256 != 0 || weights->ne[1] < 128 || weights->ne[1] % 128 != 0 ||
+      weights->ne[2] < 1 || weights->ne[2] > 1024 || weights->ne[3] != 1 ||
+      source->ne[0] != weights->ne[0] || source->ne[1] != 1 ||
+      tokens < kDsv4StagePairMinRows || tokens > kDsv4StageMaxRows || source->ne[3] != 1 ||
+      ids->ne[0] < 1 || ids->ne[0] >= 1024 || ids->ne[0] > weights->ne[2] ||
+      ids->ne[1] != tokens || ids->ne[2] != 1 || ids->ne[3] != 1) {
+    return false;
+  }
+  const std::int64_t ntj = (((tokens * ids->ne[0]) + 63) / 64) + weights->ne[2];
+  return ntj <= 65535 && IsF32(source) && IsF32(up) && AllPacked({source, up});
+}
+
+bool MulMatIdQCompactRelu2Fits(const ggml_tensor* up, const ggml_tensor* act) {
+  if (act == nullptr || act->op != GGML_OP_CUSTOM || LlmpOpOf(act) != LlmpOp::kRelu2 ||
+      act->src[0] != up || act->view_src != nullptr || !IsMulMatIdQCompactRelu2(up)) {
+    return false;
+  }
+  return IsF32(act) && ggml_are_same_shape(act, up) && AllPacked({act, up});
+}
+
+std::expected<void, KernelFailure> CheckMulMatIdQCompactRelu2(const ggml_tensor* up,
+                                                              const ggml_tensor* act) {
+  if (!MulMatIdQCompactRelu2Fits(up, act)) {
+    return Rejected("not a compact IQ2_XXS expert product followed by its packed F32 llmp.relu2");
+  }
+  if (auto checked = CheckMulMatIdQCompact(up); !checked) {
+    return checked;
+  }
+  if (auto checked = CheckRelu2(act); !checked) {
+    return checked;
+  }
+  if (!Bound(act) || !AllSane({act}) || !AllCurrent({act}) || !Aligned(act, 16)) {
+    return Rejected("the relu2 activation is not a bound aligned tensor");
+  }
+  for (const ggml_tensor* other :
+       std::initializer_list<const ggml_tensor*>{up, up->src[0], up->src[1], up->src[2]}) {
+    if (!Disjoint(act, other, false)) {
+      return Rejected("the relu2 activation overlaps the up product or its operands");
+    }
+  }
+  return {};
+}
+
 bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* glu) {
   if (down == nullptr || glu == nullptr || down->op != GGML_OP_MUL_MAT_ID || down->src[1] != glu ||
-      down->src[0] == nullptr || down->src[2] == nullptr || glu->src[1] == nullptr ||
-      down->src[2] != glu->src[1]->src[2] || down->src[0]->type != GGML_TYPE_Q2_K ||
-      glu->src[1]->src[0] == nullptr || glu->src[1]->src[0]->type != GGML_TYPE_IQ2_XXS ||
-      !MulMatIdQPairGluFits(glu->src[1], glu->src[0], glu)) {
-    // The quantizing write-back is the IQ2_XXS pair's (mul_mat_q_glu.cuh).
+      down->src[0] == nullptr || down->src[2] == nullptr) {
+    return false;
+  }
+  const ggml_tensor* up = nullptr;
+  if (glu->op == GGML_OP_GLU) {
+    if (glu->src[1] == nullptr || down->src[2] != glu->src[1]->src[2] ||
+        down->src[0]->type != GGML_TYPE_Q2_K || glu->src[1]->src[0] == nullptr ||
+        glu->src[1]->src[0]->type != GGML_TYPE_IQ2_XXS ||
+        !MulMatIdQPairGluFits(glu->src[1], glu->src[0], glu)) {
+      return false;
+    }
+    up = glu->src[1];
+  } else if (glu->op == GGML_OP_CUSTOM && LlmpOpOf(glu) == LlmpOp::kRelu2) {
+    if (glu->src[0] == nullptr || down->src[2] != glu->src[0]->src[2] ||
+        down->op_params[3] != 0 || !IsMmqD4Type(down->src[0]->type) ||
+        !MulMatIdQCompactRelu2Fits(glu->src[0], glu)) {
+      return false;
+    }
+    up = glu->src[0];
+  } else {
     return false;
   }
   const std::int64_t tokens = glu->ne[2];
   return tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows &&
          down->src[0]->ne[0] >= 256 && down->src[0]->ne[0] % 256 == 0 &&
          down->src[0]->ne[0] == glu->ne[0] && down->src[0]->ne[1] >= 128 &&
-         down->src[0]->ne[1] % 128 == 0 && down->src[0]->ne[2] == glu->src[1]->src[0]->ne[2] &&
+         down->src[0]->ne[1] % 128 == 0 && down->src[0]->ne[2] == up->src[0]->ne[2] &&
          down->src[0]->ne[3] == 1 && glu->ne[1] == down->src[2]->ne[0] && glu->ne[2] == tokens &&
          glu->ne[3] == 1 && IsF32(glu) && AllPacked({glu, down});
 }
@@ -433,7 +525,7 @@ std::expected<void, KernelFailure> CheckMulMatQPairDense(const ggml_tensor* a,
 std::expected<void, KernelFailure> CheckMulMatIdQCompactPrequant(const ggml_tensor* down) {
   if (down == nullptr || down->src[1] == nullptr ||
       !MulMatIdQCompactPrequantFits(down, down->src[1])) {
-    return Rejected("not the Q2_K down product of a pair activation write-back");
+    return Rejected("not the down product of a prequantized activation write-back");
   }
   return CheckMulMatIdQCompact(down);
 }

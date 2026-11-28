@@ -219,6 +219,13 @@ bool MulMatIdQPairGluSupported(const LaunchContext& launch, const ggml_tensor* u
 // product's D2S6 input, which MulMatIdQCompactPrequant reads unquantized.
 std::expected<void, KernelFailure> MulMatIdQPairGluQ8(LaunchContext& launch, ggml_tensor* up,
                                                       ggml_tensor* gate, ggml_tensor* glu);
+// Ungated compact IQ2_XXS routed up-projection fused with llmp.relu2 and D4
+// Q8_1 quantization directly into `act`'s bytes for MulMatIdQCompactPrequant.
+std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQCompactRelu2Q8(const LaunchContext& launch,
+                                                                        const ggml_tensor* up);
+bool MulMatIdQCompactRelu2Q8Supported(const LaunchContext& launch, const ggml_tensor* up);
+std::expected<void, KernelFailure> MulMatIdQCompactRelu2Q8(LaunchContext& launch, ggml_tensor* up,
+                                                           ggml_tensor* act);
 std::expected<void, KernelFailure> MulMatIdQCompactPrequant(LaunchContext& launch,
                                                             ggml_tensor* down);
 // Experimental: two dense products of one quantized type and one

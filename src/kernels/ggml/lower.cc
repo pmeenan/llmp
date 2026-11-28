@@ -3965,7 +3965,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
   if (std::ranges::contains(out_.keep, nullptr)) return Refused("an output was not made");
   const auto& products = plan_.products;
   std::optional<detail::GraphReadIndex> reads;
-  if (products.pair_experts && products.compact_experts && products.pair_glu) {
+  if (products.compact_experts && products.pair_glu) {
     const auto index_bytes = detail::GraphReadIndex::ScratchBytes(out_.nodes, out_.keep);
     if (!index_bytes || *index_bytes > options_.index_scratch_limit)
       return Refused("selected recipe reader index exceeds its funded allowance");
@@ -6215,6 +6215,33 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                             {node, second}, origins);
               !e)
             return e;
+          continue;
+        }
+      }
+      if (s.group == kMulMatIdGroupName && products.compact_experts && products.pair_glu &&
+          products.pair_glu_q8 && (*name == kMulMatIdQ || *name == kMulMatIdQCompact) &&
+          device_.compact_relu2_q8_fits && device_.compact_relu2_q8_fits(node)) {
+        auto* act =
+            i + 1 < wanted.size() && wanted[i + 1].size() == 1 ? wanted[i + 1][0] : nullptr;
+        auto* down =
+            i + 2 < wanted.size() && wanted[i + 2].size() == 1 ? wanted[i + 2][0] : nullptr;
+        const auto down_name =
+            down && down->op == GGML_OP_MUL_MAT_ID
+                ? product(down)
+                : std::expected<std::string_view, KernelFailure>{kMulMatIdVecQ};
+        const bool relu2_q8_ok = act && !consumed[i + 1] && plan_.steps[i + 1].lane == s.lane &&
+                                 MulMatIdQCompactRelu2Fits(node, act) &&
+                                 reads->OnlyReader(node, act) && down &&
+                                 same_group(i + 2, kMulMatIdGroupName, s.lane) &&
+                                 down->op == GGML_OP_MUL_MAT_ID && down_name &&
+                                 (*down_name == kMulMatIdQ || *down_name == kMulMatIdQCompact) &&
+                                 MulMatIdQCompactPrequantFits(down, act) &&
+                                 CheckMulMatIdQCompact(down) && reads->OnlyReader(act, down);
+        if (relu2_q8_ok) {
+          const std::array up_origins{i, i + 1};
+          if (auto e = emit(kMulMatIdQCompactRelu2Q8, {node, act}, up_origins); !e) return e;
+          const std::array down_origin{i + 2};
+          if (auto e = emit(kMulMatIdQCompactPrequant, {down}, down_origin); !e) return e;
           continue;
         }
       }

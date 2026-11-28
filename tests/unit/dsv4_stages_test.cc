@@ -1086,11 +1086,95 @@ TEST_F(Dsv4StagesTest, TheIq2PairWritesItsActivationAndTheDownProductsInputExact
   }
 }
 
+TEST_F(Dsv4StagesTest, Iq2CompactRelu2Q8MatchesSeparateRelu2AndCompactDown) {
+  if (ComputeCapability() < 800) {
+    GTEST_SKIP() << "the IQ2_XXS compact relu2 Q8 kernel requires Ampere or newer";
+  }
+  // Bolt-74B Puzzle LatentMoE geometry: >256 experts (320), 9 active, latent
+  // width 1024, expert hidden 1536, ungated relu2, IQ2_XXS up and down.
+  constexpr std::int64_t kInner = 1024;
+  constexpr std::int64_t kHidden = 1536;
+  constexpr std::int64_t kExperts = 320;
+  constexpr std::int64_t kUsed = 9;
+  for (const std::int64_t kTokens : {std::int64_t{260}, std::int64_t{512}}) {
+    SCOPED_TRACE(std::format("IQ2_XXS relu2 Q8, {} tokens", kTokens));
+    auto* up_w =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_IQ2_XXS, kInner, kHidden, kExperts),
+              RandomBlocks(GGML_TYPE_IQ2_XXS, kInner, kHidden * kExperts, 441, {0}, 1.0f / 1024));
+    auto* down_w =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_IQ2_XXS, kHidden, kInner, kExperts),
+              RandomBlocks(GGML_TYPE_IQ2_XXS, kHidden, kInner * kExperts, 442, {0}, 1.0f / 1024));
+    auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, 1, kTokens),
+                    Normal(443, N(kInner * kTokens)));
+    std::vector<std::int32_t> ids;
+    std::mt19937 random(444);  // NOLINT(bugprone-random-generator-seed): reproducible
+    std::vector<std::int32_t> experts(N(kExperts));
+    std::ranges::iota(experts, 0);
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      std::shuffle(experts.begin(), experts.end(), random);
+      if (t % 3 == 0) {
+        std::iter_swap(experts.begin(), std::ranges::find(experts, 11));
+      }
+      ids.insert(ids.end(), experts.begin(), experts.begin() + kUsed);
+    }
+    auto* routes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+    auto* up = Place(ggml_mul_mat_id(c(), up_w, x, routes));
+    auto* act = Place(kg::Relu2(c(), up));
+    auto* down = Place(ggml_mul_mat_id(c(), down_w, act, routes));
+
+    ASSERT_TRUE(kg::IsMulMatIdQCompactRelu2(up));
+    ASSERT_TRUE(kg::MulMatIdQCompactRelu2Fits(up, act));
+    ASSERT_TRUE(kg::MulMatIdQCompactRelu2Q8Supported(launch(), up));
+    ASSERT_TRUE(kg::MulMatIdQCompactPrequantFits(down, act));
+    ASSERT_TRUE(kg::CheckMulMatIdQCompactRelu2(up, act).has_value());
+    ASSERT_TRUE(kg::CheckMulMatIdQCompactPrequant(down).has_value());
+
+    // Reference unfused path: compact up -> llmp.relu2 -> compact down.
+    Launched(kg::MulMatIdQCompact(launch(), up), "compact up");
+    Launched(kg::RunRelu2(launch(), act), "relu2");
+    Launched(kg::MulMatIdQCompact(launch(), down), "compact down");
+    const auto want_down = Download(down);
+    ASSERT_TRUE(std::ranges::all_of(want_down, [](float v) { return std::isfinite(v); }));
+    ASSERT_TRUE(std::ranges::any_of(want_down, [](float v) { return v != 0.0f; }));
+
+    // Fused path: MulMatIdQCompactRelu2Q8 -> MulMatIdQCompactPrequant.
+    const auto up_scratch = kg::PlanMulMatIdQCompactRelu2Q8(launch(), up);
+    ASSERT_TRUE(up_scratch.has_value());
+    const auto down_scratch = kg::PlanMulMatIdQCompact(launch(), down);
+    ASSERT_TRUE(down_scratch.has_value());
+    Poison(up);
+    Poison(act);
+    Poison(down);
+    launch().ResetScratchPeak();
+    Launched(kg::MulMatIdQCompactRelu2Q8(launch(), up, act), "compact relu2 Q8");
+    EXPECT_LE(launch().scratch_peak().value(), *up_scratch);
+    launch().ResetScratchPeak();
+    Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequantized D4 down");
+    EXPECT_LE(launch().scratch_peak().value(), *down_scratch);
+    ExpectSameBytes(Download(down), want_down, "down over the relu2 D4 Q8 write-back");
+
+    // Refusal controls: aliased act, below token floor, and non-D4 down type.
+    auto alias = *act;
+    alias.data = x->data;
+    EXPECT_FALSE(kg::CheckMulMatIdQCompactRelu2(up, &alias).has_value());
+    auto* fewer =
+        ggml_view_3d(c(), x, kInner, 1, kg::kDsv4StagePairMinRows - 1, x->nb[1], x->nb[2], 0);
+    auto* fewer_routes =
+        ggml_view_2d(c(), routes, kUsed, kg::kDsv4StagePairMinRows - 1, routes->nb[1], 0);
+    auto* small_up = Place(ggml_mul_mat_id(c(), up_w, fewer, fewer_routes));
+    auto* small_act = Place(kg::Relu2(c(), small_up));
+    EXPECT_FALSE(kg::MulMatIdQCompactRelu2Fits(small_up, small_act));
+    auto* q4k_w = ggml_new_tensor_3d(c(), GGML_TYPE_Q4_K, kHidden, kInner, kExperts);
+    auto* q4k_down = ggml_mul_mat_id(c(), q4k_w, act, routes);
+    EXPECT_FALSE(kg::MulMatIdQCompactPrequantFits(q4k_down, act));
+  }
+}
+
 TEST_F(Dsv4StagesTest, TheRegistryDeclaresAndBindsTheStageImplementations) {
   const std::vector<llmp::execution::Implementation> declared = kg::Implementations();
   const auto registry = llmp::execution::Registry::Create(declared).value();
 
-  const std::array<std::tuple<std::string_view, llmp::ir::OpKey, std::size_t>, 9> expected = {{
+  const std::array<std::tuple<std::string_view, llmp::ir::OpKey, std::size_t>, 10> expected = {{
       {kg::kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert), 1},
       {kg::kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm), 1},
       {kg::kDsv4HcPostNormF16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcNormPost), 2},
@@ -1100,6 +1184,7 @@ TEST_F(Dsv4StagesTest, TheRegistryDeclaresAndBindsTheStageImplementations) {
       {kg::kMulMatQPairDense, llmp::ir::Primitive(llmp::ir::Op::kMatMul), 2},
       {kg::kMulMatIdQPairGlu, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 3},
       {kg::kMulMatIdQPairGluQ8, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 3},
+      {kg::kMulMatIdQCompactRelu2Q8, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 2},
       {kg::kMulMatIdQCompactPrequant, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 1},
   }};
   for (const auto& [name, operation, arity] : expected) {

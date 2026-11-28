@@ -54,6 +54,9 @@ struct DeviceChoices {
   // The device condition of pair_glu (below) for an (up, gate) pair: ops_ext.h
   // MulMatIdQPairGluSupported. Without it, the write-back pair is never planned.
   std::function<bool(const ggml_tensor*, const ggml_tensor*)> pair_glu_fits = nullptr;
+  // The device condition for ungated IQ2_XXS relu2 Q8_1 write-back: ops_ext.h
+  // MulMatIdQCompactRelu2Q8Supported.
+  std::function<bool(const ggml_tensor*)> compact_relu2_q8_fits = nullptr;
   // A speculative verify's plan (D-092): every matrix product of up to
   // kRowsMaxColumns columns (tokens) runs a row-invariant implementation
   // (the quantized ones llmp.mul_mat*.mmvq_rows, the float ones MMVF),
@@ -219,6 +222,8 @@ inline constexpr std::string_view kMulMatIdQCompact = "llmp.mul_mat_id.mmq_compa
 inline constexpr std::string_view kMulMatIdQPairCompact = "llmp.mul_mat_id.mmq_pair_compact";
 inline constexpr std::string_view kMulMatIdQPairGlu = "llmp.mul_mat_id.mmq_pair_glu";
 inline constexpr std::string_view kMulMatIdQPairGluQ8 = "llmp.mul_mat_id.mmq_pair_glu_q8";
+inline constexpr std::string_view kMulMatIdQCompactRelu2Q8 =
+    "llmp.mul_mat_id.mmq_compact_relu2_q8";
 inline constexpr std::string_view kMulMatIdQCompactPrequant =
     "llmp.mul_mat_id.mmq_compact_prequant";
 inline constexpr std::string_view kMulMatIdQ2D2r = "llmp.mul_mat_id.q2_d2r";

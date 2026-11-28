@@ -21,6 +21,13 @@ namespace llmp::kernels::ggml {
 cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& args,
                                const float* gate, float limit, void* q8, cudaStream_t stream);
 
+// The occupancy-two J64 compact IQ2_XXS product of `args`, whose write-back
+// applies relu2(x) = max(x, 0)^2 and quantizes directly into `q8` as the
+// downstream expert product's D4 Q8_1 MMQ input at each sorted column
+// (args.ncols_y columns per 128-value block).
+cudaError_t LaunchIq2CompactRelu2Q8(ggml_backend_cuda_context& ctx, const mmq_args& args, void* q8,
+                                    cudaStream_t stream);
+
 }  // namespace llmp::kernels::ggml
 
 #endif  // LLMP_KERNELS_GGML_MUL_MAT_Q_GLU_CUH_
