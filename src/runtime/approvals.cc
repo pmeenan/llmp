@@ -2844,6 +2844,15 @@ constexpr std::array kApprovals{
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kSlower},
+    // Qwen2.5-0.5B-Instruct EXL3 4.5 bpw (Track2AG-Qwen25-05B-EXL3-45-Qualify,
+    // t1-q25-exl3-c36d65ef @ c36d65ef on spark,
+    // docs/experiments/m35-perf-audit/track2ag-qwen25-05b-exl3-45-qualify.md):
+    // D-142 n=4 interleaved ABBA vs ExLlamaV3 v1.6.6 (--equiv-bound 0.01,
+    // greedy_ok=true): QUALIFIED (8 faster, 1 parity, 0 slower: 8k_c1_prefill
+    // 1.0422x, 8k_c1_decode 1.1615x, 8k_c1_wall 1.1220x, 1k_c1_decode 1.2967x,
+    // 1k_c1_wall 1.2242x, 1k_c2_decode 1.1047x, 1k_c2_wall 1.1139x,
+    // 1k_c4_decode 1.0057x [0.9925, 1.0192] 1-sided LB 0.9959x parity,
+    // 1k_c4_wall 1.0354x).
     Approval{.name = "qwen2.5-0.5b-instruct-exl3-4.5bpw",
              .label = "Qwen2.5 EXL3 4.5",
              .architecture = "qwen2",
@@ -2854,7 +2863,7 @@ constexpr std::array kApprovals{
              .spec = "7d52f0cb668ef4a6e29ddad3d11c8cb482ee98e8646e095d9906a3397a941477",
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Llama 3.2 1B Q8_0 (Track1-Q8-Post81b12a79, track1-q8-qual3 on spark-b,
     // docs/experiments/m35-perf-audit/track1-q8-post81b12a79.md): D-142 qualified
     // (8/8 faster, 0 slower, 0 unresolved, greedy_ok=true, cache_n_violations=0)
