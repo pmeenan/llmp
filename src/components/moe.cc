@@ -1401,6 +1401,7 @@ const ComponentDef& FfnMoe() {
   static constexpr std::array<std::string_view, 1> kTf32ProductRoles{"router"};
   static constexpr std::array<std::string_view, 3> kI16ProductRoles{"gate", "up", "down"};
   static constexpr std::array<std::string_view, 2> kBf16GluRoles{"gate", "up"};
+  static constexpr std::array<std::string_view, 4> kBf16VectorRoles{"gate", "up", "down", "router"};
   static constexpr std::array kBf16ResultEncodings{format::Encoding::kF32, format::Encoding::kF16,
                                                    format::Encoding::kBF16,
                                                    format::Encoding::kNvfp4};
@@ -1453,7 +1454,7 @@ const ComponentDef& FfnMoe() {
       NumericalSite{.semantic = "product.bf16_vector_input",
                     .change = ir::NumericalChange::kBf16VectorProductInput,
                     .anchors = numerics::kProductAnchors,
-                    .roles = kNumericalProductRoles,
+                    .roles = kBf16VectorRoles,
                     .encodings = numerics::kAffineEncoding},
       NumericalSite{.semantic = "product.selected_bf16_vector_input",
                     .change = ir::NumericalChange::kBf16VectorProductInput,

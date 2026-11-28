@@ -994,12 +994,12 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                     }
                     k = shape.ne[1];
                   } else {
-                    if (shape.rank < 2) {
+                    if (shape.rank < 1) {
                       invalid = true;
                       continue;
                     }
                     k = shape.ne[0];
-                    n = shape.ne[1];
+                    n = shape.rank >= 2 ? shape.ne[1] : 1;
                   }
                   // Explicit exclusion hook for investigated shape defects.
                   if (!evidence.excluded_weight_shapes.empty() &&
