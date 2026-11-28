@@ -684,7 +684,26 @@ class ResidentCall final : public SelectedCall {
 struct GluGeometry {
   Geometry gate, up;
   std::uint8_t glu = 0;
+  TensorRef up_scale;
+  std::uint64_t up_scale_bytes = 0;
 };
+std::expected<void, Failure> CheckUpScale(const GluGeometry& g) {
+  if (!g.up_scale) return {};
+  const auto sc = g.up_scale.facts();
+  const auto y = g.gate.y.facts();
+  if (!sc.current || !sc.extent || !sc.contiguous || !AddressOf(sc) || AddressOf(sc) % 4 ||
+      sc.bytes > UINT64_MAX - AddressOf(sc) || sc.type != StorageType::kF32 ||
+      sc.bytes != g.up_scale_bytes)
+    return Reject("grouped GLU up_scale binding is not current and packed");
+  const auto experts = g.gate.format.shape.ne[2];
+  const bool shape_e = std::cmp_equal(sc.ne[0], experts) && sc.ne[1] == 1;
+  const bool shape_1e = sc.ne[0] == 1 && std::cmp_equal(sc.ne[1], experts);
+  if ((!shape_e && !shape_1e) || sc.ne[2] != 1 || sc.ne[3] != 1)
+    return Reject("grouped GLU up_scale extent changed");
+  if (AddressOf(y) < AddressOf(sc) + sc.bytes && AddressOf(sc) < AddressOf(y) + y.bytes)
+    return Reject("grouped GLU output overlaps up_scale");
+  return {};
+}
 class ResidentGluBoundCall final : public BoundSelectedCall {
  public:
   ResidentGluBoundCall(ResidentRuntime& r, GluGeometry g, ResidentRoute route,
@@ -696,6 +715,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
       return Reject("resident grouped GLU runtime or stream differs");
     if (auto parts = Parts(g); !parts) return std::unexpected(parts.error());
     if (auto parts = Parts(geometry_.up); !parts) return std::unexpected(parts.error());
+    if (auto ok = CheckUpScale(geometry_); !ok) return std::unexpected(ok.error());
     const auto fail = [&](std::string detail) -> std::expected<void, Failure> {
       runtime_.failed = true;
       return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = std::move(detail)});
@@ -730,7 +750,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                        .by_rows = g.by_rows,
                        .up_experts = up_,
                        .up_format = one,
-                       .glu = geometry_.glu},
+                       .glu = geometry_.glu,
+                       .up_scale = route_.second_scales_out},
                       stream.handle);
     if (!result) return fail(result.error());
     return {};
@@ -746,10 +767,15 @@ class ResidentGluCall final : public SelectedCall {
  public:
   ResidentGluCall(const SelectedSource* owner, GluGeometry geometry, base::Sha256Digest identity)
       : SelectedCall(owner), geometry_(geometry), identity_(identity) {}
-  // ScratchOf's regions, then the up weight's compact descriptors.
+  // ScratchOf's regions, then the up weight's compact descriptors, then
+  // optional compacted up_scale floats.
   std::uint64_t up_offset() const { return ScratchOf(geometry_.gate).bytes; }
-  std::uint64_t scratch_bytes() const override {
+  std::uint64_t up_scale_offset() const {
     return up_offset() + Align256(ScratchOf(geometry_.gate).groups * sizeof(Operand));
+  }
+  std::uint64_t scratch_bytes() const override {
+    return up_scale_offset() +
+           (geometry_.up_scale ? Align256(ScratchOf(geometry_.gate).groups * sizeof(float)) : 0U);
   }
   std::uint64_t host_bytes() const override {
     return 8192 + (2 * geometry_.gate.format.shape.ne[2] * sizeof(Operand));
@@ -772,6 +798,7 @@ class ResidentGluCall final : public SelectedCall {
     if (!t) return std::unexpected(t.error());
     const auto u = TableOf(geometry_.up);
     if (!u) return std::unexpected(u.error());
+    if (auto ok = CheckUpScale(geometry_); !ok) return std::unexpected(ok.error());
     const std::uint64_t experts = g.format.shape.ne[2];
     if (geometry_.up.format.shape.ne[2] != experts)
       return Reject("resident grouped GLU weights differ in experts");
@@ -821,6 +848,13 @@ class ResidentGluCall final : public SelectedCall {
                 ? reinterpret_cast<std::uint32_t*>(workspace.base + scratch.tile_count)
                 : nullptr,
         .tile_m = scratch.tile_m,
+        .second_scale_src =
+            geometry_.up_scale ? static_cast<const float*>(DataOf(geometry_.up_scale)) : nullptr,
+        .second_scales_out =
+            geometry_.up_scale
+                // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                ? reinterpret_cast<float*>(workspace.base + up_scale_offset())
+                : nullptr,
         .work_counts =
             scratch.work_counts != 0
                 // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
@@ -837,12 +871,12 @@ class ResidentGluCall final : public SelectedCall {
   GluGeometry geometry_;
   base::Sha256Digest identity_;
 };
-// (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T]) -> y [F, U, T].
+// (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T][, up_scale [E] or [1, E]]) -> y [F, U, T].
 std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
                                              std::span<const SelectedOperand> inputs,
                                              std::span<const SelectedOperand> outputs) {
-  if (n.key != ir::Fused(ir::FusedKind::kMatMulIdGlu) || n.nsrc != 4 || n.nout != 1 ||
-      inputs.size() != 4 || outputs.size() != 1)
+  if (n.key != ir::Fused(ir::FusedKind::kMatMulIdGlu) || (n.nsrc != 4 && n.nsrc != 5) ||
+      n.nout != 1 || inputs.size() != n.nsrc || outputs.size() != 1)
     return Reject("grouped GLU selection needs one fused mul_mat_id_glu");
   const auto p = n.Params<ir::MoeExpertsParams>();
   const auto dec = DecoderOf(inputs[0].desc.format);
@@ -857,7 +891,27 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
   if (!up) return std::unexpected(up.error());
   if (!(gate->format == up->format) || DecoderOf(gate->format) == DecoderId::kAffinePermuted)
     return Reject("grouped GLU gate and up differ in format, or are act-order");
-  return GluGeometry{.gate = *gate, .up = *up, .glu = static_cast<std::uint8_t>(p.glu.kind)};
+  TensorRef up_scale;
+  std::uint64_t up_scale_bytes = 0;
+  if (n.nsrc == 5) {
+    if (!nvfp4_relu2) return Reject("grouped GLU up_scale requires NVFP4 Relu2");
+    const auto& sc = inputs[4];
+    const auto experts = gate->format.shape.ne[2];
+    const bool shape_e = sc.desc.ne(0) == experts && sc.desc.ne(1) == 1;
+    const bool shape_1e = sc.desc.ne(0) == 1 && sc.desc.ne(1) == experts;
+    if (sc.desc.format.encoding != format::Encoding::kF32 ||
+        sc.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(sc.desc) ||
+        !sc.parts.empty() || !sc.tensor || (!shape_e && !shape_1e) || sc.desc.ne(2) != 1 ||
+        sc.desc.ne(3) != 1)
+      return Reject("grouped GLU up_scale must be contiguous F32 [experts] or [1, experts]");
+    up_scale = sc.tensor;
+    up_scale_bytes = experts * sizeof(float);
+  }
+  return GluGeometry{.gate = *gate,
+                     .up = *up,
+                     .glu = static_cast<std::uint8_t>(p.glu.kind),
+                     .up_scale = up_scale,
+                     .up_scale_bytes = up_scale_bytes};
 }
 class ResidentSource final : public SelectedSource {
  public:
@@ -867,7 +921,8 @@ class ResidentSource final : public SelectedSource {
     hash.Update("llmp-native-split-resident-group-v1");
     hash.Update(
         "direct-weight-parts;device-route-worklist;compact-active-experts;"
-        "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair");
+        "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair;"
+        "nvfp4-relu2-up-scale");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));

@@ -1002,7 +1002,8 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
 // where screened (GroupedGluScreened).
 bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
-  if (Operand(q, 4) != nullptr || Operand(q, 5) != nullptr) return false;
+  if (Operand(q, 5) != nullptr) return false;
+  const auto* up_scale = Operand(q, 4);
   ir::MoeExpertsParams p{};
   if (q.params.size() < sizeof(p)) return false;
   std::memcpy(&p, q.params.data(), sizeof(p));
@@ -1017,6 +1018,11 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   const bool is_nvfp4 = gate->encoding == Encoding::kNvfp4;
   if (is_nvfp4 ? (p.glu.kind != ir::GluKind::kRelu2) : (p.glu.kind != ir::GluKind::kSwiGlu))
     return false;
+  if (up_scale != nullptr) {
+    if (!is_nvfp4 || up_scale->encoding != Encoding::kF32 || up_scale->layout != Layout::kDense ||
+        !Packed(*up_scale, 4))
+      return false;
+  }
   const bool bf16_x = x->encoding == Encoding::kBF16;
   const bool bf16_out = out && out->encoding == Encoding::kBF16;
   if (is_nvfp4 && !Nvfp4GroupedPipeArch(*gate, q.arch)) return false;
@@ -1026,6 +1032,11 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (up->encoding != gate->encoding || up->layout != gate->layout || up->ne != gate->ne ||
       p.hidden != gate->ne[1])
     return false;
+  if (up_scale != nullptr && up_scale->ne[0] != 0) {
+    const bool shape_e = up_scale->ne[0] == gate->ne[2] && up_scale->ne[1] == 1;
+    const bool shape_1e = up_scale->ne[0] == 1 && up_scale->ne[1] == gate->ne[2];
+    if ((!shape_e && !shape_1e) || up_scale->ne[2] != 1 || up_scale->ne[3] != 1) return false;
+  }
   if (is_nvfp4 && ids->ne[1] < kGroupedGluMinRows) return false;
   if (!is_nvfp4 && (bf16_x || bf16_out) &&
       (ids->ne[1] < kGroupedGluMinRows || up->params.bits != gate->params.bits ||

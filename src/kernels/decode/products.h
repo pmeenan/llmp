@@ -432,10 +432,13 @@ struct GroupedProduct {
   void* scratch = nullptr;  // act-order experts: PermutedGroupedScratch bytes
   std::uint64_t scratch_bytes = 0;
   // RunGroupedGlu: the up weight's experts (slot for slot with `experts`, of
-  // up_format, the gate's decoder and shape) and the GLU (ir::GluKind).
+  // up_format, the gate's decoder and shape), the GLU (ir::GluKind), and an
+  // optional per-group F32 scalar scale applied before kRelu2 (length
+  // `experts_count`).
   const Operand* up_experts = nullptr;
   format::TensorFormat up_format{};
   std::uint8_t glu = 0;
+  const float* up_scale = nullptr;
 };
 Status RunGrouped(const GroupedProduct& product, Stream stream);
 

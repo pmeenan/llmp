@@ -1925,7 +1925,8 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   const bool vector_rows = (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= 4;
   if ((!nvfp4_relu2 && p.glu != 0) || (nvfp4_relu2 && p.rows_hint < kGroupedGluMinRows) ||
       (!nvfp4_relu2 && !vector_rows && p.rows_hint < kGroupedGluMinRows) ||
-      p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)))
+      p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)) ||
+      (p.up_scale != nullptr && (!nvfp4_relu2 || !Aligned(p.up_scale, alignof(float)))))
     return Refused(
         std::format("grouped glu: SwiGLU (or NVFP4 Relu2) from {} rows (or 1-4 vector rows) with "
                     "an up table",
@@ -2007,6 +2008,7 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.rows = vector_rows ? static_cast<std::uint32_t>(p.rows_hint) : 0U;
   a.grouped_vector = p.force_vector;
   a.glu = p.glu;
+  a.up_scale = p.up_scale;
   const auto launch = LauncherFor(*id, Template::kGroupedGlu);
   if (launch == nullptr) return Refused("grouped glu: the decoder has no GLU pipe");
   return launch(a, stream);

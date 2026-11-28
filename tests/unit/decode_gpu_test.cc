@@ -6890,6 +6890,82 @@ TEST_F(DecodeGpuTest, Nvfp4GroupedPipeWideAndRelu2) {
             static_cast<std::uint16_t>((f_bits + 0x7FFFU + lsb) >> 16U);
         ASSERT_EQ(got_r2_bf16[i], expected_bf16) << "grouped kRelu2 BF16 bit-mismatch at " << i;
       }
+
+      // Track 2AD: Fused kRelu2 with per-expert up_scale (both F32 and BF16 out)
+      // must be bit-exact against (TileKernel * up_scale[e]) -> relu2 -> f32/bf16.
+      const std::vector<float> host_up_scale = {0.75F, -1.25F, 2.5F, 0.375F};
+      const Buffer dev_up_scale(host_up_scale);
+      const Buffer y_scaled_f32(pairs * kOut * sizeof(float));
+      ASSERT_TRUE(decode::RunGroupedGlu({.format = one,
+                                         .experts = dev_ops.as<decode::Operand>(),
+                                         .experts_count = kExperts,
+                                         .first = kFirstRow,
+                                         .outputs = kOut,
+                                         .offsets = dev_offsets.as<std::int32_t>(),
+                                         .pair_rows = dev_pair_rows.as<std::int32_t>(),
+                                         .pair_out = dev_pair_out.as<std::int32_t>(),
+                                         .pairs = pairs,
+                                         .x = x.device->as<float>(),
+                                         .x_rows = pairs,
+                                         .x_stride = x.stride,
+                                         .y = y_scaled_f32.as<float>(),
+                                         .y_rows = pairs,
+                                         .y_stride = kOut,
+                                         .rows_hint = 64,
+                                         .up_experts = dev_ops.as<decode::Operand>(),
+                                         .up_format = one,
+                                         .glu = static_cast<std::uint8_t>(ir::GluKind::kRelu2),
+                                         .up_scale = dev_up_scale.as<float>()},
+                                        nullptr)
+                      .has_value());
+      const Buffer y_scaled_bf16(pairs * kOut * sizeof(std::uint16_t));
+      ASSERT_TRUE(decode::RunGroupedGlu({.format = one,
+                                         .experts = dev_ops.as<decode::Operand>(),
+                                         .experts_count = kExperts,
+                                         .first = kFirstRow,
+                                         .outputs = kOut,
+                                         .offsets = dev_offsets.as<std::int32_t>(),
+                                         .pair_rows = dev_pair_rows.as<std::int32_t>(),
+                                         .pair_out = dev_pair_out.as<std::int32_t>(),
+                                         .pairs = pairs,
+                                         .x = x.device->as<float>(),
+                                         .x_rows = pairs,
+                                         .x_stride = x.stride,
+                                         .y_bf16 = y_scaled_bf16.as<void>(),
+                                         .y_rows = pairs,
+                                         .y_stride = kOut,
+                                         .rows_hint = 64,
+                                         .up_experts = dev_ops.as<decode::Operand>(),
+                                         .up_format = one,
+                                         .glu = static_cast<std::uint8_t>(ir::GluKind::kRelu2),
+                                         .up_scale = dev_up_scale.as<float>()},
+                                        nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto got_sc_f32 = y_scaled_f32.Get<float>();
+      const auto got_sc_bf16 = y_scaled_bf16.Get<std::uint16_t>();
+      for (std::uint64_t e = 0; e < kExperts; ++e) {
+        const float sc = host_up_scale[e];
+        for (std::uint64_t p = e * pairs_per_expert; p < (e + 1) * pairs_per_expert; ++p) {
+          const std::uint64_t out_row = static_cast<std::uint64_t>(pair_out[p]);
+          for (std::uint64_t col = 0; col < kOut; ++col) {
+            const std::size_t idx = static_cast<std::size_t>((out_row * kOut) + col);
+            const float v = ref[idx] * sc;
+            const float r = v > 0.0F ? v : 0.0F;
+            const float expected_r2 = r * r;
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got_sc_f32[idx]),
+                      std::bit_cast<std::uint32_t>(expected_r2))
+                << "grouped scaled kRelu2 F32 bit-mismatch at expert=" << e << " idx=" << idx;
+            const std::uint32_t f_bits = std::bit_cast<std::uint32_t>(expected_r2);
+            const std::uint32_t lsb = (f_bits >> 16U) & 1U;
+            const std::uint16_t expected_bf16 =
+                static_cast<std::uint16_t>((f_bits + 0x7FFFU + lsb) >> 16U);
+            ASSERT_EQ(got_sc_bf16[idx], expected_bf16)
+                << "grouped scaled kRelu2 BF16 bit-mismatch at expert=" << e << " idx=" << idx;
+          }
+        }
+      }
     }
   }
 }

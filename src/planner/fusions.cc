@@ -4758,15 +4758,26 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
     return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
            params.arithmetic == ir::ProductArithmetic::kImplementation;
   };
-  // Ungated routed ReLU^2: MatMulId(up, Reshape(x), ids) -> Unary(kRelu) -> Mul(r, r)
-  // fused into kMatMulIdGlu(up, up, x, ids, kRelu2) with optional BF16 output directly
-  // into down's MatMulId (bit-identical to separate MatMulId + Relu2 + BF16 rounding).
+  // Ungated routed ReLU^2: MatMulId(up, Reshape(x), ids) -> [Mul(Gathered(up_scale))] ->
+  // Unary(kRelu) -> Mul(r, r) fused into kMatMulIdGlu(up, up, x, ids[, up_scale], kRelu2) with
+  // optional BF16 output directly into down's MatMulId (bit-identical to separate MatMulId +
+  // [Mul(up_scale)] + Relu2 + BF16 rounding).
   if (Is(c, anchor, Op::kMul) && gl.nsrc == 2 && gl.src[0] == gl.src[1]) {
     const NodeId relu = Made(c, gl.src[0]);
     if (!Is(c, relu, Op::kUnary) || c.taken(relu) ||
         c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu)
       return std::nullopt;
-    const NodeId pu = Made(c, c.node(relu).src[0]);
+    NodeId pu = Made(c, c.node(relu).src[0]);
+    NodeId mu{};
+    std::optional<Gathered> gu;
+    if (Is(c, pu, Op::kMul) && !c.taken(pu)) {
+      mu = pu;
+      const NodeId prod = Made(c, c.node(mu).src[0]);
+      if (!Is(c, prod, Op::kMatMulId) || c.taken(prod)) return std::nullopt;
+      gu = GatheredAt(c, c.node(mu).src[1], c.node(prod).src[2]);
+      if (!gu) return std::nullopt;
+      pu = prod;
+    }
     if (!Is(c, pu, Op::kMatMulId) || c.taken(pu)) return std::nullopt;
     const ir::Node& un = c.node(pu);
     if (!default_product(un) || RoutedMeasuredIncumbent(c, un)) return std::nullopt;
@@ -4780,13 +4791,16 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
       if (rd != pu) return std::nullopt;
     Building b(c);
     if (!b.Add({pu, relu, anchor, reshape})) return std::nullopt;
+    if (gu && !b.Add({gu->rs, gu->rp, gu->gr, mu})) return std::nullopt;
     const std::array<TensorId, 1> outs = {gl.out[0]};
     if (!b.Closed(outs)) return std::nullopt;
     const ir::MoeExpertsParams params{
         .glu = ir::GluParams{.kind = ir::GluKind::kRelu2},
         .hidden = static_cast<std::uint32_t>(c.tensor(un.out[0]).ne(0))};
-    const std::array<TensorId, 4> s = {un.src[0], un.src[0], x, un.src[2]};
-    const auto sd = Descs(c, s);
+    const std::array<TensorId, 5> s = {un.src[0], un.src[0], x, un.src[2],
+                                       gu ? gu->scale : TensorId{}};
+    const std::size_t nsrc = gu ? 5U : 4U;
+    const auto sd = Descs(c, std::span<const TensorId>(s.data(), nsrc));
     const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
     if (const auto down_opt = OnlyOf(c, outs[0], Op::kMatMulId); down_opt) {
       const ir::Node& dn = c.node(*down_opt);
@@ -4805,18 +4819,21 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
             Has(c, Prim(Op::kMatMulId), d_sd, d_o, dn.params)) {
           Building bd(c);
           const std::array<TensorId, 1> d_outs = {dn.out[0]};
-          if (bd.Add({pu, relu, anchor, reshape, *down_opt}) && bd.Closed(d_outs)) {
+          const bool added = bd.Add({pu, relu, anchor, reshape, *down_opt}) &&
+                             (!gu || bd.Add({gu->rs, gu->rp, gu->gr, mu}));
+          if (added && bd.Closed(d_outs)) {
             const NodeId down_id = *down_opt;
-            auto emit_bf16 = [anchor, down_id, s, params, y_bf16](RewriteContext& r, int id) {
+            auto emit_bf16 = [anchor, down_id, s, nsrc, params, y_bf16](RewriteContext& r, int id) {
               const ir::Graph& g = r.original();
               ir::Builder& bl = r.builder();
               if (id == 0) {
                 ContextOf(r, g.node(anchor));
-                const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]),
-                                                     r.Map(s[3])};
+                std::array<TensorId, 5> src{};
+                for (std::size_t i = 0; i < nsrc; ++i) src[i] = r.Map(s[i]);
                 const std::array<ir::TensorDesc, 1> req = {y_bf16};
-                r.local().assign(1, bl.Emit(ir::Fused(FusedKind::kMatMulIdGlu), ir::ToBytes(params),
-                                            src, req)[0]);
+                r.local().assign(
+                    1, bl.Emit(ir::Fused(FusedKind::kMatMulIdGlu), ir::ToBytes(params),
+                               std::span<const TensorId>(src.data(), nsrc), req)[0]);
                 return;
               }
               const ir::Node& q = g.node(down_id);
@@ -4834,8 +4851,11 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
     auto emit = [=](RewriteContext& r, int) {
       const ir::Graph& g = r.original();
       ContextOf(r, g.node(anchor));
-      const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3])};
-      r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
+      std::array<TensorId, 5> src{};
+      for (std::size_t i = 0; i < nsrc; ++i) src[i] = r.Map(s[i]);
+      r.Set(g.node(anchor).out[0],
+            r.builder().Fused(FusedKind::kMatMulIdGlu,
+                              std::span<const TensorId>(src.data(), nsrc), params)[0]);
     };
     return b.Finish({{anchor, 0}}, std::move(emit));
   }
@@ -5184,8 +5204,11 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
     };
     return b.Finish({{anchor, 0}}, std::move(emit));
   }
-  const std::array<const ir::TensorDesc*, 4> s = {&c.tensor(n.src[0]), &c.tensor(n.src[1]),
-                                                  &c.tensor(rounded), &c.tensor(n.src[3])};
+  std::vector<const ir::TensorDesc*> s;
+  s.reserve(n.nsrc);
+  for (std::size_t i = 0; i < n.nsrc; ++i) {
+    s.push_back(i == 2 ? &c.tensor(rounded) : &c.tensor(n.src[i]));
+  }
   const std::array<const ir::TensorDesc*, 1> o = {&od};
   if (!Has(c, n.key, s, o, n.params)) {
     return std::nullopt;
@@ -5196,8 +5219,11 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
     const ir::Graph& g = r.original();
     const ir::Node& q = g.node(anchor);
     ContextOf(r, q);
-    const std::array<TensorId, 4> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.Map(rounded),
-                                         r.Map(q.src[3])};
+    std::vector<TensorId> src;
+    src.reserve(q.nsrc);
+    for (std::size_t i = 0; i < q.nsrc; ++i) {
+      src.push_back(i == 2 ? r.Map(rounded) : r.Map(q.src[i]));
+    }
     const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
     r.Set(q.out[0], r.builder().Emit(q.key, q.params, src, req)[0]);
   };
@@ -5270,8 +5296,11 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
                                                       &rounded};
       if (c.view().HasCandidate(q.key, s, o, q.params)) products.push_back(r);
     } else {
-      const std::array<const ir::TensorDesc*, 4> s = {&c.tensor(q.src[0]), &c.tensor(q.src[1]),
-                                                      &rounded, &c.tensor(q.src[3])};
+      std::vector<const ir::TensorDesc*> s;
+      s.reserve(q.nsrc);
+      for (std::size_t i = 0; i < q.nsrc; ++i) {
+        s.push_back(i == 2 ? &rounded : &c.tensor(q.src[i]));
+      }
       if (c.view().HasCandidate(q.key, s, o, q.params)) products.push_back(r);
     }
   }
@@ -5329,8 +5358,11 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
       const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.local()[0]};
       r.Set(q.out[0], b.Emit(q.key, q.params, src, req)[0]);
     } else {
-      const std::array<TensorId, 4> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.local()[0],
-                                           r.Map(q.src[3])};
+      std::vector<TensorId> src;
+      src.reserve(q.nsrc);
+      for (std::size_t i = 0; i < q.nsrc; ++i) {
+        src.push_back(i == 2 ? r.local()[0] : r.Map(q.src[i]));
+      }
       r.Set(q.out[0], b.Emit(q.key, q.params, src, req)[0]);
     }
   };

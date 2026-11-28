@@ -478,6 +478,8 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
   const Operand& w_fmt = use_up_table ? a.w2 : a.w;
   const std::uint32_t first_row = use_up_table ? a.first2 : a.first;
   if (w.k != w_fmt.k || w.rows != w_fmt.rows) return;
+  const float up_sc =
+      (kEpilogue == Nvfp4Epilogue::kRelu2 && a.up_scale != nullptr) ? __ldg(a.up_scale + e) : 1.0f;
 
   const std::uint32_t steps = w.k / kNvPipeBK;
   const std::uint32_t k_blocks = w.k / kNvfp4Block;
@@ -685,8 +687,9 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
       }
       return (out < a.y_rows) ? static_cast<std::int64_t>(out) : -1;
     };
-    auto apply_epilogue = [](float v) -> float {
+    auto apply_epilogue = [&](float v) -> float {
       if constexpr (kEpilogue == Nvfp4Epilogue::kRelu2) {
+        if (a.up_scale != nullptr) v *= up_sc;
         const float r = v > 0.0f ? v : 0.0f;
         return r * r;
       } else {

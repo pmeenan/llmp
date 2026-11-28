@@ -73,6 +73,11 @@ struct ResidentRoute {
   GroupedTileDesc* tile_descs = nullptr;
   std::uint32_t* tile_count = nullptr;
   std::uint32_t tile_m = 0;
+  // Optional per-expert F32 scalar scale for the second weight (ungated kRelu2
+  // up_scale, length `experts`), compacted slot-for-slot into `second_scales_out`
+  // (length `groups`). Both pointers must be set together or both null.
+  const float* second_scale_src = nullptr;
+  float* second_scales_out = nullptr;
   // Optional device scratch of 2 * experts I32 entries used by the multi-CTA
   // histogram + scatter path when used * tokens > kMultiCtaRouteMinPairs.
   std::int32_t* work_counts = nullptr;

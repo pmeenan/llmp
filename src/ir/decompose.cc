@@ -2457,6 +2457,14 @@ Outputs DecomposeMatMulIdGlu(D& d, const ParamBytes& params) {
   const TensorId x = b.Reshape(d.Packed(d.s(2)), S(xt.ne(0), 1, xt.ne(1)));
   if (p.glu.kind == GluKind::kRelu2) {
     TensorId up = b.MatMulId(d.s(1), x, d.s(3));
+    if (d.s(4).valid()) {
+      TensorId sc = d.s(4);
+      const TensorDesc& st = d.t(sc);
+      if (st.ne(0) == 1 && st.ne(1) > 1 && st.ne(2) == 1 && st.ne(3) == 1) {
+        sc = b.Reshape(d.Packed(sc), S(st.ne(1)));
+      }
+      up = b.Mul(up, ScaleRows(d, sc, d.s(3)));
+    }
     if (d.s(5).valid()) {
       const std::array<TensorId, 3> bs{up, d.s(5), d.s(3)};
       up = b.Fused(FusedKind::kAddId, bs)[0];

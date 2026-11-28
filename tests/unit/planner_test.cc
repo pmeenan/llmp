@@ -8040,6 +8040,76 @@ TEST(PlannerPatternCoverageTest, GroupedGluTakesOnlyBothRoutedProductsOfOneInput
   }
 }
 
+// Track 2AD: grouped_glu matches scaled ungated ReLU^2 (MatMulId -> Mul(Gathered(up_scale)) ->
+// Relu -> Mul(r, r)) with BF16 output directly into down's MatMulId, winning over moe_glu when
+// kMatMulIdGlu accepts the 5-source form and falling back to moe_glu otherwise.
+TEST(PlannerPatternCoverageTest, GroupedGluMatchesScaledUngatedRelu2WithBf16Output) {
+  auto id_cap = Any(ir::Primitive(Op::kMatMulId));
+  id_cap.product_arithmetic = +[](const ex::CapabilityQuery&) {
+    return ir::ProductArithmetic::kBf16F32;
+  };
+  auto fused_cap = Any(ir::Fused(FusedKind::kMatMulIdGlu));
+  fused_cap.shape.min_rows = 17;
+  auto moe_glu_cap = Any(ir::Fused(FusedKind::kMoeGlu));
+
+  const auto registry = Registry({
+      Fake("t.id", id_cap),
+      Fake("t.fused", fused_cap),
+      Fake("t.moe_glu", moe_glu_cap),
+      Fake("t.mul", Any(ir::Primitive(Op::kMul))),
+      Fake("t.unary", Any(ir::Primitive(Op::kUnary))),
+      Fake("t.get_rows", Any(ir::Primitive(Op::kGetRows))),
+      Fake("t.repeat", Any(ir::Primitive(Op::kRepeat))),
+      Fake("t.reshape", Any(ir::Primitive(Op::kReshape))),
+  });
+  const auto build_graph = [](std::uint64_t rows) {
+    ir::Builder b;
+    b.SetOwner(0);
+    constexpr std::uint64_t kExperts = 4;
+    const auto x = b.Input(F32({64, rows}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, rows})));
+    const auto up_scale = b.Input(F32({kExperts}));
+    const auto in = b.Reshape(x, ir::ShapeOf({64, 1, rows}));
+    const format::TensorFormat f_up{.encoding = Encoding::kF16,
+                                    .layout = Layout::kDense,
+                                    .stacked = 1,
+                                    .shape = ir::ShapeOf({64, 32, kExperts})};
+    const format::TensorFormat f_down{.encoding = Encoding::kF16,
+                                      .layout = Layout::kDense,
+                                      .stacked = 1,
+                                      .shape = ir::ShapeOf({32, 64, kExperts})};
+    const auto up = b.MatMulId(b.Weight(f_up, W(0)), in, ids);
+    const auto table = b.Repeat(b.Reshape(up_scale, ir::ShapeOf({1, kExperts, 1})),
+                                ir::ShapeOf({1, kExperts, rows}));
+    const auto scaled = b.Mul(up, b.GetRows(table, ids));
+    const auto r = b.Unary(scaled, ir::UnaryFn::kRelu);
+    const auto act = b.Mul(r, r);
+    b.Output(b.MatMulId(b.Weight(f_down, W(1)), act, ids));
+    return Finish(b);
+  };
+
+  const Policy policy;
+  // Prefill rows (>= 17): grouped_glu wins over moe_glu and emits BF16 into down's MatMulId.
+  const auto prefill = PlanOf(build_graph(64), registry, policy);
+  EXPECT_EQ(std::ranges::count(Patterns(prefill), "grouped_glu"), 1);
+  EXPECT_EQ(std::ranges::count(Patterns(prefill), "moe_glu"), 0);
+  EXPECT_EQ(std::ranges::count(Names(prefill, registry), "t.fused"), 1);
+  bool saw_bf16_glu_with_scale = false;
+  for (const auto& n : prefill.graph.nodes()) {
+    if (n.key == ir::Fused(FusedKind::kMatMulIdGlu)) {
+      EXPECT_EQ(n.nsrc, 5U);
+      EXPECT_EQ(prefill.graph.tensor(n.out[0]).format.encoding, Encoding::kBF16);
+      saw_bf16_glu_with_scale = true;
+    }
+  }
+  EXPECT_TRUE(saw_bf16_glu_with_scale);
+
+  // Decode rows (< 17): grouped_glu declines and moe_glu still matches.
+  const auto decode = PlanOf(build_graph(4), registry, policy);
+  EXPECT_EQ(std::ranges::count(Patterns(decode), "grouped_glu"), 0);
+  EXPECT_EQ(std::ranges::count(Patterns(decode), "moe_glu"), 1);
+}
+
 TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandidates) {
   constexpr std::uint32_t kMinRows = 32;
   const auto fp8_weight = +[](const ex::CapabilityQuery& q) {

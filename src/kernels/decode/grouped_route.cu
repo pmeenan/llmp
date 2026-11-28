@@ -108,6 +108,7 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
       r.second_descriptors[c] = MovedOperand(r.second_first, r.second_data_pitch,
                                              r.second_scales_pitch, r.second_tensor_scale_pitch,
                                              r.second_biases_pitch, r.second_input_order_pitch, e);
+    if (r.second_scales_out != nullptr) r.second_scales_out[c] = r.second_scale_src[e];
     if (emit_tiles) {
       const auto cnt = static_cast<std::uint32_t>(count[e]);
       for (std::uint32_t off = 0; off < cnt; off += r.tile_m) {
@@ -125,6 +126,7 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     r.offsets[g] = total;
     r.descriptors[g] = Operand{};
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
+    if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
   }
   if (threadIdx.x == 0) {
     r.offsets[r.groups] = total;
@@ -217,6 +219,7 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
                                              r.second_scales_pitch, r.second_tensor_scale_pitch,
                                              r.second_biases_pitch, r.second_input_order_pitch, e);
     }
+    if (r.second_scales_out != nullptr) r.second_scales_out[c] = r.second_scale_src[e];
     if (emit_tiles) {
       const auto ucnt = static_cast<std::uint32_t>(cnt);
       for (std::uint32_t off = 0; off < ucnt; off += r.tile_m) {
@@ -234,6 +237,7 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
     r.offsets[g] = total;
     r.descriptors[g] = Operand{};
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
+    if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
   }
   if (threadIdx.x == 0) {
     r.offsets[r.groups] = total;
@@ -269,7 +273,8 @@ Status PrepareResidentRoute(const ResidentRoute& r, Stream stream) {
       r.pair_rows == nullptr || r.pair_out == nullptr ||
       ((r.y != nullptr || r.y_bf16 != nullptr) && r.y_stride < r.y_outputs) ||
       ((r.tile_descs != nullptr) != (r.tile_count != nullptr)) ||
-      (r.tile_descs != nullptr && r.tile_m == 0))
+      (r.tile_descs != nullptr && r.tile_m == 0) ||
+      ((r.second_scale_src != nullptr) != (r.second_scales_out != nullptr)))
     return std::unexpected(std::format("grouped route: {} experts, {} used of {} tokens, {} groups",
                                        r.experts, r.used, r.tokens, r.groups));
   auto* const s = static_cast<cudaStream_t>(stream);

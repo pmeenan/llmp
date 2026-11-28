@@ -216,6 +216,9 @@ struct Args {
   // kVectorGlu and kGroupedGlu: ir::GluKind's value and kSwiGluClamp's limit.
   std::uint8_t glu = 0;
   float limit = 0.0f;
+  // kGroupedGlu (NVFP4 ungated kRelu2): optional per-group F32 scalar scale
+  // (length `experts_count`), applied after RowScale and before ReLU^2.
+  const float* up_scale = nullptr;
   // kVectorGlu: the up weight's input rows (x_stride apart), or null for x.
   const float* x2 = nullptr;
   // kVector and kVectorGlu: the affine products' path, and a forced split-K
