@@ -3059,11 +3059,26 @@ Outputs DecomposeGdnStep(D& d, const ParamBytes& params) {
   }
   // An F16 or Q16_0 state (components/gdn.cc's state_encoding) widens for the
   // recurrence; its store rounds the new state back.
+  TensorId q_in = d.s(0);
+  TensorId k_in = d.s(1);
+  if (p.grouped && q.ne(1) != v.ne(1)) {
+    if (!d.check(q.ne(1) != 0 && v.ne(1) % q.ne(1) == 0, GraphError::kShape,
+                 "grouped key heads dividing value heads")) {
+      return {};
+    }
+    const auto grouped = [&](TensorId t) {
+      const TensorId one = b.Cont(t, S(q.ne(0), 1, q.ne(1), q.ne(2)));
+      return b.Reshape(b.Repeat(one, S(q.ne(0), v.ne(1) / q.ne(1), q.ne(1), q.ne(2))),
+                       S(q.ne(0), v.ne(1), q.ne(2), 1));
+    };
+    q_in = grouped(q_in);
+    k_in = grouped(k_in);
+  }
   TensorId state = b.Reshape(d.Packed(d.s(5)), S(q.ne(0), v.ne(0), v.ne(1), 1));
   if (st.format.encoding == format::Encoding::kF16 ||
       st.format.encoding == format::Encoding::kQ16_0)
     state = b.Convert(state, format::Encoding::kF32);
-  const Outputs ran = b.GatedDeltaNet(d.s(0), d.s(1), d.s(2), d.s(3), d.s(4), state);
+  const Outputs ran = b.GatedDeltaNet(q_in, k_in, d.s(2), d.s(3), d.s(4), state);
   if (!p.write || !b.ok()) {
     return One(ran[0]);
   }

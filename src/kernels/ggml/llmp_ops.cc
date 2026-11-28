@@ -897,10 +897,10 @@ ggml_tensor* GdnGates(ggml_context* context, ggml_tensor* alpha, ggml_tensor* be
 
 ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool write_state,
-                     bool state_only) {
+                     bool state_only, bool grouped) {
   return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], v->ne[2], 1},
                          {q, k, v, g, beta, state}, kTagGdnStep.data()),
-                  {write_state ? 0 : 1, (write_state && state_only) ? 1 : 0});
+                  {write_state ? 0 : 1, (write_state && state_only) ? 1 : 0, grouped ? 1 : 0});
 }
 
 ggml_tensor* Q16_0Decode(ggml_context* context, ggml_tensor* src) {

@@ -1891,6 +1891,65 @@ std::optional<Match> GdnStepMatch(const MatchContext& c, NodeId anchor) {
   if (!b.Add({sr, anchor}) || (widen.valid() && !b.Add(widen))) {
     return std::nullopt;
   }
+  // Optional single-reader Cont [d, 1, hk, n] -> Repeat [d, H / hk, hk, n] ->
+  // Reshape [d, H, n, 1] (components/gdn.cc GroupedKeys) on both q and k:
+  // unwrap when both reach contiguous-row [d, hk, n, 1] views with identical
+  // strides (AcceptsGdnStep's q_op->memory->nb == k_op->memory->nb).
+  TensorId q_src = gd.src[0];
+  TensorId k_src = gd.src[1];
+  bool grouped = false;
+  {
+    const ir::TensorDesc& vd = c.tensor(gd.src[2]);
+    const std::uint64_t head = vd.ne(0);
+    const std::uint64_t hv = vd.ne(1);
+    const std::uint64_t n = vd.ne(2);
+    struct Unwrapped {
+      TensorId src{};
+      std::array<NodeId, 3> nodes{};
+    };
+    const auto unwrap = [&](TensorId t) -> std::optional<Unwrapped> {
+      const NodeId rs = Made(c, t);
+      if (!Is(c, rs, Op::kReshape) || Only(c, t) != anchor || c.taken(rs) ||
+          c.tensor(t).shape().ne != ir::ShapeOf({head, hv, n, 1}).ne) {
+        return std::nullopt;
+      }
+      const TensorId rep_out = c.node(rs).src[0];
+      const NodeId rep = Made(c, rep_out);
+      if (!Is(c, rep, Op::kRepeat) || Only(c, rep_out) != rs || c.taken(rep)) {
+        return std::nullopt;
+      }
+      const TensorId cont_out = c.node(rep).src[0];
+      const NodeId cont = Made(c, cont_out);
+      if (!Is(c, cont, Op::kCont) || Only(c, cont_out) != rep || c.taken(cont)) {
+        return std::nullopt;
+      }
+      const TensorId base = c.node(cont).src[0];
+      const ir::TensorDesc& bd = c.tensor(base);
+      const std::uint64_t hk = bd.ne(1);
+      if (hk == 0 || hv <= hk || hv % hk != 0 || bd.format.encoding != Encoding::kF32 ||
+          bd.format.layout != format::Layout::kDense ||
+          bd.shape().ne != ir::ShapeOf({head, hk, n, 1}).ne || bd.nb[0] != sizeof(float) ||
+          bd.view_offset % sizeof(float) != 0 ||
+          c.tensor(cont_out).shape().ne != ir::ShapeOf({head, 1, hk, n}).ne ||
+          c.tensor(rep_out).shape().ne != ir::ShapeOf({head, hv / hk, hk, n}).ne) {
+        return std::nullopt;
+      }
+      return Unwrapped{.src = base, .nodes = {cont, rep, rs}};
+    };
+    if (vd.ne(3) == 1) {
+      const auto uq = unwrap(gd.src[0]);
+      const auto uk = unwrap(gd.src[1]);
+      if (uq && uk && uq->nodes[2] != uk->nodes[2] &&
+          c.tensor(uq->src).shape().ne == c.tensor(uk->src).shape().ne &&
+          c.tensor(uq->src).nb == c.tensor(uk->src).nb &&
+          b.Add({uq->nodes[0], uq->nodes[1], uq->nodes[2], uk->nodes[0], uk->nodes[1],
+                 uk->nodes[2]})) {
+        q_src = uq->src;
+        k_src = uk->src;
+        grouped = true;
+      }
+    }
+  }
   NodeId store{};
   TensorId idx{};
   if (const auto rs = OnlyOf(c, gd.out[1], Op::kReshape)) {
@@ -1917,8 +1976,8 @@ std::optional<Match> GdnStepMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const bool state_only = write && c.readers(gd.out[0]).empty() && !c.external(gd.out[0]);
-  const ir::GdnStepParams params{.write = write, .state_only = state_only};
-  std::array<TensorId, 7> src{gd.src[0], gd.src[1], gd.src[2], gd.src[3], gd.src[4], state, idx};
+  const ir::GdnStepParams params{.write = write, .state_only = state_only, .grouped = grouped};
+  std::array<TensorId, 7> src{q_src, k_src, gd.src[2], gd.src[3], gd.src[4], state, idx};
   const std::size_t source_count = write ? 7 : 6;
   std::array<const ir::TensorDesc*, 7> source_descs{};
   for (std::size_t i = 0; i < source_count; ++i) source_descs[i] = &c.tensor(src[i]);
@@ -2125,14 +2184,17 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     if (!st.Params<ir::GdnStepParams>().write || st.nsrc != 7 ||
         st.src[2] != c.node(qkv[2]).out[0] || st.src[6] != idx)
       return std::nullopt;
+    const bool step_grouped = st.Params<ir::GdnStepParams>().grouped;
     for (std::size_t i = 0; i < 2; ++i) {
       const TensorId view = c.node(qkv[i]).out[0];
       if (st.src[i] == view) {
         if (only(view) != step) return std::nullopt;
-        if (grouped == 1) return std::nullopt;
-        grouped = 0;
+        const int mode = (step_grouped && hv != hk) ? 1 : 0;
+        if (grouped != -1 && grouped != mode) return std::nullopt;
+        grouped = mode;
         continue;
       }
+      if (step_grouped) return std::nullopt;
       // Cont [d, 1, hk, n], Repeat [d, H / hk, hk, n], Reshape [d, H, n, 1].
       const NodeId cont = only(view);
       const NodeId rep = Is(c, cont, Op::kCont) ? only(c.node(cont).out[0]) : NodeId{};

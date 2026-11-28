@@ -1789,7 +1789,8 @@ Checked ValidateNormPrepare(const Ctx& c) {
 Checked ValidateGdnStep(const Ctx& c) {
   LLMP_TRY(Bool(c, 0));
   LLMP_TRY(Bool(c, 1));
-  LLMP_TRY(Zero(c, 2, 2));
+  LLMP_TRY(Bool(c, 2));
+  LLMP_TRY(Zero(c, 3, 1));
   const auto p = c.params<GdnStepParams>();
   if (p.state_only && !p.write) {
     return Fail(GraphError::kParams, c, "state_only requires write");

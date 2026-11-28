@@ -54,6 +54,7 @@
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
+#include "kernels/ggml/measured_ranks.h"
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
@@ -4490,4 +4491,49 @@ TEST(GgmlLowerQwen38Test, D256Gqa2SingleRowLowersToVec256ForF32QParity) {
     }
   }
   EXPECT_TRUE(found_vec_d256);
+}
+
+TEST(GgmlLowerQwen38Test, WideQ6KAt2To16RowsSelectsVecQDenseOverMmvq) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  const auto reg = ex::Registry::Create(std::move(impls), kg::MeasuredRanks());
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  pl::DeviceFacts gb10 = Gb10();
+  gb10.device_model = "NVIDIA GB10";
+  gb10.multiprocessors = 48;
+
+  const auto planned_matmul = [&](std::uint64_t k, std::uint64_t n, std::uint64_t rows,
+                                  const pl::Policy& policy) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const llmp::format::TensorFormat w_fmt{
+        .encoding = Encoding::kQ6_K, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({k, n})};
+    const auto w = b.Weight(w_fmt, {.role = 0, .layer = 0});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({k, rows})));
+    b.Output(b.MatMul(w, x));
+    auto graph = std::move(b).Finish();
+    EXPECT_TRUE(graph.has_value());
+    auto plan = pl::Plan(graph->Clone(), *reg, gb10, policy);
+    EXPECT_TRUE(plan.has_value()) << plan.error().detail;
+    if (!plan.has_value()) return std::string{};
+    for (const auto& step : plan->steps) {
+      if (!step.nodes.empty() &&
+          plan->graph.node(step.nodes.front()).key == ir::Primitive(ir::Op::kMatMul)) {
+        return reg->at(step.implementation).name;
+      }
+    }
+    return std::string{};
+  };
+
+  pl::Policy vecq_policy{};
+  vecq_policy.numerical_candidates.push_back(pl::NumericalChange::kQ8VectorReduction);
+  for (const std::uint64_t rows : {7ULL, 8ULL}) {
+    SCOPED_TRACE(std::format("rows={}", rows));
+    EXPECT_EQ(planned_matmul(5120, 248320, rows, vecq_policy), "llmp.vecq.dense");
+    EXPECT_EQ(planned_matmul(5120, 5120, rows, vecq_policy), "llmp.mmvq.prepared");
+    EXPECT_EQ(planned_matmul(5120, 248320, rows, pl::Policy{}), "ggml.mul_mat.mmvq");
+    EXPECT_EQ(planned_matmul(5120, 5120, rows, pl::Policy{}), "llmp.mmvq.prepared");
+  }
 }

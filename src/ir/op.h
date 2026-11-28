@@ -889,7 +889,8 @@ struct GdnHistoryParams {
 struct GdnStepParams {
   bool write = false;
   bool state_only = false;
-  std::array<std::uint8_t, 2> reserved{};
+  bool grouped = false;
+  std::uint8_t reserved = 0;
 };
 
 // The owner cohort's convolution (kGdnOwnersConv): each owner's kGdnConv

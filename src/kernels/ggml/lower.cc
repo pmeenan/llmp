@@ -7759,8 +7759,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           ggml_reshape_4d(c_, src(5), state_ne0, static_cast<std::int64_t>(v.ne(0)),
                           static_cast<std::int64_t>(v.ne(1)), 1);
       Node(state, id);
-      ggml_tensor* t =
-          GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write, p.state_only);
+      ggml_tensor* t = GdnStep(c_, src(0), src(1), src(2), src(3), src(4), state, p.write,
+                               p.state_only, p.grouped);
       Node(t, id);
       set(0, t);
       if (p.write) {

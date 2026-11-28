@@ -6316,6 +6316,80 @@ TEST(PlannerPatternCoverageTest, GdnStepTakesAQ16_0StatesWidening) {
   CheckMatcherRewrites("gdn_step", graph, registry);
 }
 
+TEST(PlannerPatternCoverageTest, GdnStepElidesGroupedKeysForVerifyAndCommit) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.cont", Any(ir::Primitive(Op::kCont))));
+  implementations.push_back(Fake("test.repeat", Any(ir::Primitive(Op::kRepeat))));
+  implementations.push_back(Fake("test.gdn_step", Any(ir::Fused(FusedKind::kGdnStep))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kD = 128, kHk = 4, kHv = 12;
+  constexpr std::uint64_t kCh = ((2 * kHk) + kHv) * kD;
+  constexpr std::uint64_t kE = sizeof(float);
+  for (const std::uint64_t rows : {1ULL, 8ULL}) {
+    for (const bool write : {false, true}) {
+      for (const int mutation : {0, 1, 2}) {
+        // mutation 0: matched GroupedKeys (elided, grouped=true)
+        // mutation 1: stride mismatch between q and k (not elided, grouped=false)
+        // mutation 2: extra reader on q's Repeat output (not elided, grouped=false)
+        SCOPED_TRACE(std::format("rows={} write={} mutation={}", rows, write, mutation));
+        ir::Builder b;
+        const auto conv = b.Input(F32({kCh, rows}));
+        const std::array<std::uint64_t, 4> nb{kE, kD * kE, kCh * kE, kCh * rows * kE};
+        const auto q_view = b.View(conv, ir::ShapeOf({kD, kHk, rows, 1}), nb, 0);
+        const auto k_view = mutation == 1
+                                ? b.Input(F32({kD, kHk, rows, 1}))
+                                : b.View(conv, ir::ShapeOf({kD, kHk, rows, 1}), nb, kHk * kD * kE);
+        const auto v_view = b.View(conv, ir::ShapeOf({kD, kHv, rows, 1}), nb, 2 * kHk * kD * kE);
+        const auto grouped = [&](TensorId t, bool leak_repeat) {
+          const auto one = b.Cont(t, ir::ShapeOf({kD, 1, kHk, rows}));
+          const auto rep = b.Repeat(one, ir::ShapeOf({kD, kHv / kHk, kHk, rows}));
+          if (leak_repeat) b.Output(rep);
+          return b.Reshape(rep, ir::ShapeOf({kD, kHv, rows, 1}));
+        };
+        const auto q = grouped(q_view, mutation == 2);
+        const auto k = grouped(k_view, false);
+        const auto g = b.Input(F32({1, kHv, rows, 1}));
+        const auto beta = b.Input(F32({1, kHv, rows, 1}));
+        const auto state = b.State(F32({kD * kD * kHv, 1}), ir::StateRef{.tensor = 1});
+        const auto shaped = b.Reshape(state, ir::ShapeOf({kD, kD, kHv, 1}));
+        const auto step = b.GatedDeltaNet(q, k, v_view, g, beta, shaped);
+        if (write) {
+          const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+          b.CacheStore(state, b.Reshape(step[1], ir::ShapeOf({kD * kD * kHv, 1})), idx);
+        }
+        b.Output(step[0]);
+        auto graph = Finish(b);
+        CheckRegisteredRewrite("gdn_step", graph, registry, true);
+        if (mutation == 0) CheckMatcherRewrites("gdn_step", graph, registry);
+        const auto plan = Plan(graph.Clone(), registry, DeviceFacts{}, {});
+        ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+        const ir::Node* fused = nullptr;
+        std::size_t conts = 0, repeats = 0;
+        for (const ir::Node& n : plan->graph.nodes()) {
+          if (n.key == ir::Fused(FusedKind::kGdnStep)) fused = &n;
+          if (n.key == ir::Primitive(Op::kCont)) ++conts;
+          if (n.key == ir::Primitive(Op::kRepeat)) ++repeats;
+        }
+        ASSERT_NE(fused, nullptr);
+        const auto p = fused->Params<ir::GdnStepParams>();
+        EXPECT_EQ(p.write, write);
+        EXPECT_EQ(p.grouped, mutation == 0);
+        if (mutation == 0) {
+          EXPECT_EQ(conts, 0U);
+          EXPECT_EQ(repeats, 0U);
+          EXPECT_EQ(plan->graph.tensor(fused->src[0]).ne(1), kHk);
+          EXPECT_EQ(plan->graph.tensor(fused->src[1]).ne(1), kHk);
+        } else {
+          EXPECT_EQ(conts, 2U);
+          EXPECT_EQ(repeats, 2U);
+          EXPECT_EQ(plan->graph.tensor(fused->src[0]).ne(1), kHv);
+          EXPECT_EQ(plan->graph.tensor(fused->src[1]).ne(1), kHv);
+        }
+      }
+    }
+  }
+}
+
 // gdn_owners: one Gated DeltaNet layer's decode chains as round 0 leaves
 // them (gdn_conv's and gdn_step's), per owner, become the owner cohort's
 // two kernels (groups of kGdnOwnersMax), tiled and key-grouped; a chain

@@ -5788,7 +5788,7 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
 bool AcceptsAny(const ex::CapabilityQuery& q) { return Built(q); }
 bool AcceptsPrepared(const ex::CapabilityQuery& q) {
   if (!Built(q) || !(Routed(q) || MmvqPreparedExtended(q))) return false;
-  if (!Routed(q) && UsesWideQ6KMma(q)) return false;
+  if (UsesWideQ6KMma(q)) return false;
   return true;
 }
 

@@ -799,7 +799,7 @@ std::expected<void, KernelFailure> CheckGdnGates(const ggml_tensor* node);
 // the arithmetic F32's): F32 [128, heads, t], the attention output.
 ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state, bool write_state = true,
-                     bool state_only = false);
+                     bool state_only = false, bool grouped = false);
 std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node);
 // The most owners an owner cohort's node takes (ir::kGdnOwnersMax).
 inline constexpr int kGdnOwnersMax = 7;

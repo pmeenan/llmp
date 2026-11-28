@@ -1023,14 +1023,16 @@ __global__ void __launch_bounds__(128)
                      const float* __restrict__ beta, const TState* state_in,
                      float* __restrict__ dst, TState* state_out, int heads, int qk_heads,
                      int tokens, int sv, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
-                     std::int64_t sv2, std::int64_t sb1, std::int64_t sb2, float scale) {
+                     std::int64_t sv2, std::int64_t sb1, std::int64_t sb2, float scale,
+                     bool grouped = false) {
   // A programmatic dependent after it (the next product) may launch now and
   // fetch its weights; it waits for this kernel before reading its output.
   ggml_cuda_pdl_lc();
   const int h = static_cast<int>(blockIdx.x);
-  GdnColumns<kColumns, kSk, TState, kNeedOutput>(q, k, v, g, beta, state_in, dst, state_out, h,
-                                                 h % qk_heads, heads, tokens, sv, sq1, sq2, sv1,
-                                                 sv2, sb1, sb2, scale);
+  const int hq = grouped ? h / (heads / qk_heads) : h % qk_heads;
+  GdnColumns<kColumns, kSk, TState, kNeedOutput>(q, k, v, g, beta, state_in, dst, state_out, h, hq,
+                                                 heads, tokens, sv, sq1, sq2, sv1, sv2, sb1, sb2,
+                                                 scale);
 }
 
 // An owner cohort's states (llmp.gdn.owners_step: F32 or F16) or
@@ -4722,6 +4724,7 @@ std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor
     // A commit's step (LlmpOpInt 1 == 1) writes only the state and skips q/attn.
     const bool write = LlmpOpInt(node, 0) != 1;
     const bool state_only = write && LlmpOpInt(node, 1) == 1;
+    const bool grouped = LlmpOpInt(node, 2) == 1;
     const dim3 block(32, 4);
     const dim3 grid(static_cast<unsigned>(heads), kS / (4 * kGdnColumns));
     const auto launch_with = [&](auto* state) {
@@ -4732,7 +4735,8 @@ std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor
             static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
             static_cast<const float*>(beta->data), state, static_cast<float*>(node->data), state,
             heads, static_cast<int>(q->ne[1]), tokens, kS, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]),
-            f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]), 1.0f / sqrtf(static_cast<float>(kS)));
+            f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]), 1.0f / sqrtf(static_cast<float>(kS)),
+            grouped);
       } else {
         GdnColumnsKernel<kGdnColumns, 128, TState, true><<<grid, block, 0, context.stream()>>>(
             static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
@@ -4740,7 +4744,7 @@ std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor
             static_cast<const float*>(beta->data), state, static_cast<float*>(node->data),
             write ? state : nullptr, heads, static_cast<int>(q->ne[1]), tokens, kS, f(q->nb[1]),
             f(q->nb[2]), f(v->nb[1]), f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]),
-            1.0f / sqrtf(static_cast<float>(kS)));
+            1.0f / sqrtf(static_cast<float>(kS)), grouped);
       }
     };
     if (node->src[5]->type == GGML_TYPE_F16) {
