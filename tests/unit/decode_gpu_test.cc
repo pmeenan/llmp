@@ -1181,6 +1181,117 @@ TEST_F(DecodeGpuTest, DequantGemmGgmlNvfp4SupportsBf16OutputAndHeuristicLt) {
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
 
+TEST_F(DecodeGpuTest, DequantGemmPermutedSplitBf16IoAndBalancedSlice) {
+  EXPECT_EQ(decode::DequantGemmSlice(28672, 8192), 1024U);
+  EXPECT_EQ(decode::DequantGemmSlice(8192, 28672), 4096U);
+  EXPECT_EQ(decode::DequantGemmSlice(8192, 1024), 1024U);
+
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+  constexpr std::uint64_t kTestRows = 1024;
+  constexpr std::uint64_t kOut = 256;
+  for (const std::uint64_t kK : {std::uint64_t{8192}, std::uint64_t{28672}}) {
+    SCOPED_TRACE(std::format("k={} rows={} out={}", kK, kTestRows, kOut));
+    HostWeight host = MakeWeight(DecoderId::kAffinePermuted, kK, kOut, 1, rng_,
+                                 /*tensor_scale=*/false, /*stacked=*/1, 128, 128,
+                                 /*zero_point=*/true, /*group=*/128);
+    host.format.params.f16_activations = false;
+    const auto w = Upload(host);
+
+    // Build BF16-representable inputs so F32 -> BF16 conversion in the F32 path
+    // is exact, making BF16-input RunDequantGemm bit-identical to F32-input.
+    std::vector<float> x_f32_host(kTestRows * kK);
+    std::vector<std::uint16_t> x_bf16_host(kTestRows * kK);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    for (std::size_t i = 0; i < x_f32_host.size(); ++i) {
+      const float v = dist(rng_);
+      const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+      const std::uint16_t bf = static_cast<std::uint16_t>(bits >> 16U);
+      x_bf16_host[i] = bf;
+      x_f32_host[i] = std::bit_cast<float>(static_cast<std::uint32_t>(bf) << 16U);
+    }
+    const Buffer x_f32(x_f32_host);
+    const Buffer x_bf16(x_bf16_host);
+    const Buffer y_ref_f32(kTestRows * kOut * sizeof(float));
+    const Buffer y_bf16_in_f32_out(kTestRows * kOut * sizeof(float));
+    const Buffer y_bf16_in_bf16_out(kTestRows * kOut * sizeof(std::uint16_t));
+    const Buffer y_f32_in_bf16_out(kTestRows * kOut * sizeof(std::uint16_t));
+
+    const std::uint64_t need =
+        decode::DequantGemmScratch(kK, kOut, kTestRows, /*bf16_input=*/true, /*permuted=*/true);
+    ASSERT_EQ(need, decode::DequantGemmScratch(kK, kOut, kTestRows, /*bf16_input=*/false,
+                                               /*permuted=*/true));
+    const Buffer scratch(need);
+
+    // 1. Reference: F32 input -> F32 output.
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w->weight(),
+                                        .first = 0,
+                                        .outputs = kOut,
+                                        .x = x_f32.as<float>(),
+                                        .rows = kTestRows,
+                                        .x_stride = kK,
+                                        .y = y_ref_f32.as<float>(),
+                                        .y_stride = kOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = need},
+                                       blas, nullptr)
+                    .has_value());
+    // 2. BF16 input -> F32 output (must be bit-exact with #1).
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w->weight(),
+                                        .first = 0,
+                                        .outputs = kOut,
+                                        .rows = kTestRows,
+                                        .x_stride = kK,
+                                        .y = y_bf16_in_f32_out.as<float>(),
+                                        .y_stride = kOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = need,
+                                        .x_bf16 = x_bf16.as<void>()},
+                                       blas, nullptr)
+                    .has_value());
+    // 3. F32 input -> BF16 output.
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w->weight(),
+                                        .first = 0,
+                                        .outputs = kOut,
+                                        .x = x_f32.as<float>(),
+                                        .rows = kTestRows,
+                                        .x_stride = kK,
+                                        .y_stride = kOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = need,
+                                        .y_bf16 = y_f32_in_bf16_out.as<void>()},
+                                       blas, nullptr)
+                    .has_value());
+    // 4. BF16 input -> BF16 output (must be bit-exact with #3).
+    ASSERT_TRUE(decode::RunDequantGemm({.weight = w->weight(),
+                                        .first = 0,
+                                        .outputs = kOut,
+                                        .rows = kTestRows,
+                                        .x_stride = kK,
+                                        .y_stride = kOut,
+                                        .scratch = scratch.as<void>(),
+                                        .scratch_bytes = need,
+                                        .x_bf16 = x_bf16.as<void>(),
+                                        .y_bf16 = y_bf16_in_bf16_out.as<void>()},
+                                       blas, nullptr)
+                    .has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto got_ref = y_ref_f32.Get<float>();
+    const auto got_bf16_in = y_bf16_in_f32_out.Get<float>();
+    const auto got_f32_bf16 = y_f32_in_bf16_out.Get<std::uint16_t>();
+    const auto got_bf16_bf16 = y_bf16_in_bf16_out.Get<std::uint16_t>();
+    for (std::size_t i = 0; i < got_ref.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got_bf16_in[i]),
+                std::bit_cast<std::uint32_t>(got_ref[i]))
+          << "BF16 input F32 output mismatch at " << i;
+      ASSERT_EQ(got_bf16_bf16[i], got_f32_bf16[i]) << "BF16 input BF16 output mismatch at " << i;
+    }
+  }
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
+}
+
 TEST_F(DecodeGpuTest, AffineDensePipeMatchesTileAndSupportsBf16InOut) {
   if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
   for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {

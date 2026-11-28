@@ -7392,6 +7392,89 @@ std::uint32_t ConvertPermutedOptin() {
   return ok ? static_cast<std::uint32_t>(optin) : 0U;
 }
 
+__global__ void __launch_bounds__(256) PermuteBf16InputKernel(const PermuteBf16InputArgs a) {
+  extern __shared__ std::uint16_t smem[];
+  const auto* const in = static_cast<const std::uint16_t*>(a.x);
+  auto* const out = static_cast<std::uint16_t*>(a.out);
+  const bool vec8_in = (a.k & 7U) == 0U && ((reinterpret_cast<std::uintptr_t>(in) & 15U) == 0U);
+  const bool vec8_out = (a.k & 7U) == 0U &&
+                        ((reinterpret_cast<std::uintptr_t>(a.order) & 15U) == 0U) &&
+                        ((reinterpret_cast<std::uintptr_t>(out) & 15U) == 0U);
+  for (std::uint32_t t = blockIdx.x; t < a.rows; t += gridDim.x) {
+    const std::uint16_t* const x = in + (static_cast<std::uint64_t>(t) * a.k);
+    if (vec8_in) {
+      const std::uint32_t n8 = a.k >> 3U;
+      const auto* const x4 = reinterpret_cast<const uint4*>(x);
+      auto* const s4 = reinterpret_cast<uint4*>(smem);
+      for (std::uint32_t i = threadIdx.x; i < n8; i += blockDim.x) {
+        s4[i] = __ldg(x4 + i);
+      }
+    } else {
+      for (std::uint32_t i = threadIdx.x; i < a.k; i += blockDim.x) {
+        smem[i] = __ldg(x + i);
+      }
+    }
+    __syncthreads();
+    std::uint16_t* const o = out + (static_cast<std::uint64_t>(t) * a.k);
+    if (vec8_out) {
+      const std::uint32_t n8 = a.k >> 3U;
+      const auto* const ord4 = reinterpret_cast<const uint4*>(a.order);
+      auto* const o4 = reinterpret_cast<uint4*>(o);
+      const auto load_s = [&](std::uint32_t c) -> std::uint32_t {
+        return c < a.k ? static_cast<std::uint32_t>(smem[c]) : 0U;
+      };
+      for (std::uint32_t i = threadIdx.x; i < n8; i += blockDim.x) {
+        const uint4 ord0 = __ldg(ord4 + (i * 2U));
+        const uint4 ord1 = __ldg(ord4 + (i * 2U) + 1U);
+        const std::uint32_t p0 = load_s(ord0.x) | (load_s(ord0.y) << 16U);
+        const std::uint32_t p1 = load_s(ord0.z) | (load_s(ord0.w) << 16U);
+        const std::uint32_t p2 = load_s(ord1.x) | (load_s(ord1.y) << 16U);
+        const std::uint32_t p3 = load_s(ord1.z) | (load_s(ord1.w) << 16U);
+        o4[i] = make_uint4(p0, p1, p2, p3);
+      }
+    } else {
+      for (std::uint32_t i = threadIdx.x; i < a.k; i += blockDim.x) {
+        const std::uint32_t c = __ldg(a.order + i);
+        o[i] = c < a.k ? smem[c] : std::uint16_t{0};
+      }
+    }
+    if (t + gridDim.x < a.rows) __syncthreads();
+  }
+}
+
+std::uint32_t PermuteBf16Optin() {
+  static std::atomic<int> cache[16] = {};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return 0U;
+  if (device < 16) {
+    const int v = cache[device].load(std::memory_order_relaxed);
+    if (v != 0) return v > 0 ? static_cast<std::uint32_t>(v) : 0U;
+  }
+  int optin = 0;
+  const bool ok =
+      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
+          cudaSuccess &&
+      optin > 0 &&
+      cudaFuncSetAttribute(PermuteBf16InputKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           optin) == cudaSuccess;
+  if (device < 16) cache[device].store(ok ? optin : -1, std::memory_order_relaxed);
+  return ok ? static_cast<std::uint32_t>(optin) : 0U;
+}
+
+__global__ void __launch_bounds__(256) PermuteBf16InputDirectKernel(const PermuteBf16InputArgs a) {
+  const auto* const in = static_cast<const std::uint16_t*>(a.x);
+  auto* const out = static_cast<std::uint16_t*>(a.out);
+  for (std::uint32_t t = blockIdx.y; t < a.rows; t += gridDim.y) {
+    const std::uint16_t* const x = in + (static_cast<std::uint64_t>(t) * a.k);
+    std::uint16_t* const o = out + (static_cast<std::uint64_t>(t) * a.k);
+    for (std::uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x; i < a.k;
+         i += gridDim.x * blockDim.x) {
+      const std::uint32_t c = __ldg(a.order + i);
+      o[i] = c < a.k ? __ldg(x + c) : std::uint16_t{0};
+    }
+  }
+}
+
 template <class T>
 __global__ void __launch_bounds__(256) ConvertInputKernel(const ConvertInputArgs a) {
   T* out = static_cast<T*>(a.out);
@@ -7513,6 +7596,22 @@ Status LaunchConvertInput(const ConvertInputArgs& a, Stream stream) {
     ConvertInputKernel<__nv_bfloat16><<<grid, 256, 0, s>>>(a);
   }
   return Launched("llmp.decode.convert_input");
+}
+
+Status LaunchPermuteBf16Input(const PermuteBf16InputArgs& a, Stream stream) {
+  if (a.k == 0 || a.rows == 0) return {};
+  if (a.order == nullptr) return std::unexpected("permute_bf16_input: null order");
+  auto* s = static_cast<cudaStream_t>(stream);
+  const std::uint64_t smem_bytes = static_cast<std::uint64_t>(a.k) * sizeof(std::uint16_t);
+  const std::uint32_t max_smem = PermuteBf16Optin();
+  if (smem_bytes <= max_smem) {
+    const unsigned grid_x = min(a.rows, 65535U);
+    PermuteBf16InputKernel<<<grid_x, 256, static_cast<std::size_t>(smem_bytes), s>>>(a);
+  } else {
+    const dim3 grid(min((a.k + 255U) / 256U, 64U), min(a.rows, 65535U));
+    PermuteBf16InputDirectKernel<<<grid, 256, 0, s>>>(a);
+  }
+  return Launched("llmp.decode.permute_bf16_input");
 }
 
 Status LaunchGatherColumns(const GatherColumnsArgs& a, Stream stream) {

@@ -1992,4 +1992,84 @@ TEST(DecodeSelectedProductsGpuTest, ExplicitI16PreparedActivationBindsCurrentPai
     EXPECT_TRUE(execution.DestroyStream(stream));
   }
 }
+
+// Track 2AY: kPermutedSplit BF16 zero-point affine supports bf16_inputs,
+// bf16_x + bf16_y + kBf16F32, allocates permuted input scratch, and balances
+// DequantGemmSlice evenly across slices.
+TEST(DecodeSelectedProducts, PermutedSplitBf16IoAndBalancedSlice) {
+  EXPECT_EQ(de::DequantGemmSlice(28672, 8192), 1024U);
+  EXPECT_EQ(de::DequantGemmSlice(8192, 28672), 4096U);
+  EXPECT_EQ(de::DequantGemmSlice(8192, 1024), 1024U);
+  EXPECT_EQ(de::DequantGemmSlice(28672, 1024), 1024U);
+  // Permuted BF16 input still allocates the permuted input scratch buffer.
+  EXPECT_GT(de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/true, /*permuted=*/true),
+            de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/true, /*permuted=*/false));
+  EXPECT_EQ(de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/true, /*permuted=*/true),
+            de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/false, /*permuted=*/true));
+
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+
+  fmt::TensorFormat w{.encoding = fmt::Encoding::kAffine,
+                      .layout = fmt::Layout::kPermutedSplit,
+                      .stacked = 1,
+                      .shape = {.ne = {2048, 1024, 1, 1}, .rank = 2}};
+  w.params.bits = 4;
+  w.params.group = 128;
+  w.params.scale = fmt::AffineScale::kBF16;
+  w.params.zero_point = true;
+  w.params.f16_activations = false;
+  ir::Builder b;
+  const auto x =
+      b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({2048, de::kDequantGemmMinRows})));
+  const auto w0 = b.Weight(w, ir::WeightRef{.role = 0});
+  const auto w1 = b.Weight(w, ir::WeightRef{.role = 1});
+  const auto y0 = b.MatMul(w0, x);
+  const auto y1 = b.MatMul(w1, x);
+  b.Output(b.Add(y0, y1));
+  auto g = std::move(b).Finish();
+  ASSERT_TRUE(g) << g.error().detail;
+  pl::Policy policy;
+  pl::Canonicalize(policy);
+  const auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+  ASSERT_TRUE(plan) << plan.error().detail;
+  EXPECT_TRUE(std::ranges::any_of(plan->applied,
+                                  [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+  int permuted_dequant = 0;
+  for (const auto& step : plan->steps) {
+    if (registry.at(step.implementation).name == "llmp.decode.dequant_gemm.affine.permuted_split")
+      ++permuted_dequant;
+  }
+  EXPECT_EQ(permuted_dequant, 2);
+
+  // Lowering kPermutedSplit kDequantGemm with BF16 input + BF16 output + kBf16F32.
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto prod_impls = (*source)->Implementations();
+  const auto it = std::ranges::find(prod_impls, "llmp.decode.dequant_gemm.affine.permuted_split",
+                                    &ex::Implementation::name);
+  ASSERT_NE(it, prod_impls.end());
+  auto arena = kg::TensorArena::Create(16);
+  ASSERT_TRUE(arena);
+  auto* c = arena->context();
+  auto rw = RawWeight(c, w, 0x100000);
+  std::array inputs{rw, Activation(c, ir::ShapeOf({2048, de::kDequantGemmMinRows}),
+                                   fmt::Encoding::kBF16, GGML_TYPE_BF16, 0x1000000)};
+  std::array outputs{Activation(c, ir::ShapeOf({1024, de::kDequantGemmMinRows}),
+                                fmt::Encoding::kBF16, GGML_TYPE_BF16, 0x2000000)};
+  ir::Node node;
+  node.key = ir::Primitive(ir::Op::kMatMul);
+  node.nsrc = 2;
+  node.nout = 1;
+  node.SetParams(ir::ProductParams{.arithmetic = ir::ProductArithmetic::kBf16F32});
+  auto call = (*source)->Lower(*it, node, inputs, outputs);
+  ASSERT_TRUE(call) << call.error().detail;
+  EXPECT_EQ((*call)->scratch_bytes(),
+            de::DequantGemmScratch(2048, 1024, de::kDequantGemmMinRows, true, true));
+  EXPECT_EQ((*call)->launches(), 3U);  // 1 permute + 1 slice * (dequant + gemm)
+}
 }  // namespace

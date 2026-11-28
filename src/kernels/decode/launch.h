@@ -359,6 +359,17 @@ struct ConvertInputArgs {
 };
 Status LaunchConvertInput(const ConvertInputArgs& args, Stream stream);
 
+// An act-order BF16 input permutation: out[t, i] = x[t, order[i]] (0 where
+// order[i] >= k), both contiguous BF16 rows of k elements.
+struct PermuteBf16InputArgs {
+  const void* x = nullptr;
+  std::uint32_t rows = 0;
+  std::uint32_t k = 0;
+  const std::uint32_t* order = nullptr;
+  void* out = nullptr;
+};
+Status LaunchPermuteBf16Input(const PermuteBf16InputArgs& args, Stream stream);
+
 // y[t, j] = sum_i w[j, i] x[t, i] for t < m, j < n, with w and x row-major
 // F16 or BF16 (K a row) and y F32 (or y_bf16 BF16 when y is null) with row
 // pitch ldy: one cublasGemmEx, CUBLAS_COMPUTE_32F, on `blas` (a cublasHandle_t

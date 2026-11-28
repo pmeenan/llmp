@@ -231,8 +231,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.k = g.weight.format.shape.ne[0];
   g.outputs = g.weight.format.shape.ne[1];
 
-  const bool bf16_x = ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations &&
-                        DecoderOf(g.weight.format) != DecoderId::kAffinePermuted) ||
+  const bool bf16_x = ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations) ||
                        tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
                        tmpl == Template::kFp8Gemm || tmpl == Template::kFp8GemmAdd) &&
                       x.desc.format.encoding == format::Encoding::kBF16;
@@ -271,11 +270,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   const bool bf16_y_dequant =
       tmpl == Template::kDequantGemm && y.desc.format.encoding == format::Encoding::kBF16 &&
       !g.weight.format.params.f16_activations &&
-      ((DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
-        !g.weight.format.params.zero_point && g.weight.format.params.bits == 4 &&
-        (g.weight.format.params.group == 32 ||
-         (g.weight.format.params.group >= 64 && (g.weight.format.params.group % 64) == 0)) &&
-        (g.k % 64) == 0) ||
+      (((DecoderOf(g.weight.format) == DecoderId::kAffineSplit ||
+         DecoderOf(g.weight.format) == DecoderId::kAffinePermuted) &&
+        !g.weight.format.params.tensor_scale) ||
        DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks ||
        ((DecoderOf(g.weight.format) == DecoderId::kNvfp4Split ||
          DecoderOf(g.weight.format) == DecoderId::kNvfp4Atoms) &&
@@ -298,8 +295,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
         g.k >= (1ULL << 30) || g.outputs >= (1ULL << 31) || g.batches2 != 1 || g.batches3 != 1 ||
         g.weight.format.shape.ne[2] != 1 || g.weight.format.shape.ne[3] != 1)
       return Reject("I16 product requires its explicit arithmetic and ordinary 2D Q8 geometry");
-  } else if (tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations &&
-             DecoderOf(g.weight.format) != DecoderId::kAffinePermuted) {
+  } else if (tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations) {
     if (arithmetic != ir::ProductArithmetic::kImplementation &&
         arithmetic != ir::ProductArithmetic::kBf16F32)
       return Reject("dequant GEMM supports only implementation or BF16-F32 arithmetic");
@@ -882,10 +878,11 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return (g->k / 32) * g->rows * sizeof(i16::I16Block);
-    // The prefill GEMM (F11-2a): the rounded input (unless already BF16) and one decoded slice.
+    // The prefill GEMM (F11-2a): the rounded (or permuted) input and one decoded slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm)
-      return DequantGemmScratch(g->k, g->outputs, g->rows, g->x_type == StorageType::kBF16);
+      return DequantGemmScratch(g->k, g->outputs, g->rows, g->x_type == StorageType::kBF16,
+                                DecoderOf(g->weight.format) == DecoderId::kAffinePermuted);
     // The block-FP8 prefill GEMM (FP8P): the quantized input, its scales and
     // CUTLASS's workspace.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp8Template(g->tmpl))
@@ -955,11 +952,14 @@ class Call final : public SelectedCall {
       return 2;
     if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
       return DecoderOf(g->weights[0].format) == DecoderId::kAffinePermuted ? 3U * g->num_projs : 2U;
-    // The input's conversion (skipped for BF16 input), then a decode and a GEMM per slice.
+    // The input's conversion or permutation (skipped for non-permuted BF16 input), then a decode
+    // and a GEMM per slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm) {
       const std::uint64_t slice = std::max<std::uint64_t>(DequantGemmSlice(g->k, g->outputs), 1);
-      const std::uint64_t conv = g->x_type == StorageType::kBF16 ? 0U : 1U;
+      const bool skip_input = g->x_type == StorageType::kBF16 &&
+                              DecoderOf(g->weight.format) != DecoderId::kAffinePermuted;
+      const std::uint64_t conv = skip_input ? 0U : 1U;
       return (conv + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
     }
     // The input's quantization and the GEMM (prepared rows: the GEMM).

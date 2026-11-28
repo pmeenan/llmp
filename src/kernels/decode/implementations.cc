@@ -239,8 +239,7 @@ bool AffineGroupedPipeArch(const execution::OperandFormat& w, std::uint32_t arch
 constexpr bool kGgmlNvfp4DequantGemm = true;
 ir::ProductArithmetic DequantGemmArithmetic(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
-  if (!w || w->params.f16_activations || w->layout == Layout::kPermutedSplit)
-    return ir::ProductArithmetic::kImplementation;
+  if (!w || w->params.f16_activations) return ir::ProductArithmetic::kImplementation;
   return ir::ProductArithmetic::kBf16F32;
 }
 bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
@@ -260,7 +259,8 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   }
   const bool bf16_y_ok =
       w != nullptr &&
-      ((w->encoding == Encoding::kAffine && w->layout == Layout::kSplit &&
+      ((w->encoding == Encoding::kAffine &&
+        (w->layout == Layout::kSplit || w->layout == Layout::kPermutedSplit) &&
         !w->params.f16_activations && !w->params.tensor_scale) ||
        (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm && q.arch >= 80 &&
         !w->params.f16_activations) ||
@@ -274,7 +274,7 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   if (bf16_io && !bf16_y && q.rows <= kMaxVectorRows) return false;
   if (bf16_io) {
     if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
-    if (!w || w->params.f16_activations || w->layout == Layout::kPermutedSplit) return false;
+    if (!w || w->params.f16_activations) return false;
     if (!x || x->ne[0] == 0 || w->ne[0] == 0) return true;
     const bool bf16_x = x->encoding == Encoding::kBF16;
     if (bf16_x ? !Packed(*x, 2) : !ProductRows(*x)) return false;
@@ -1380,11 +1380,7 @@ Declared Declare(const Bound& b) {
       d.rule_count = 2;
       break;
     case Template::kDequantGemm:
-      d.rules = {WeightRule(0, b.gate),
-                 DenseRule(1, b.gate == DecoderId::kAffinePermuted
-                                  ? std::span<const Encoding>(kF32)
-                                  : std::span<const Encoding>(kF32OrBf16)),
-                 {}};
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), {}};
       d.rule_count = 2;
       break;
     case Template::kDequantGemmGlu:

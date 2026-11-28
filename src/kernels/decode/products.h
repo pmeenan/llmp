@@ -227,7 +227,7 @@ inline constexpr std::uint64_t kDequantSliceBytes = std::uint64_t{64} << 20U;
 inline constexpr std::uint32_t kDequantGemmMinRows = 512;
 std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs);
 std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                                 bool bf16_input = false);
+                                 bool bf16_input = false, bool permuted = false);
 Status RunDequantGemm(const Product& product, void* blas, Stream stream);
 
 // Prefill-sized block-FP8 products of a weight whose checkpoint declares FP8

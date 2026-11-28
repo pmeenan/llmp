@@ -764,11 +764,16 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
 std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs) {
   if (k == 0 || outputs == 0) return 0;
   const std::uint64_t fit = std::max<std::uint64_t>(kDequantSliceBytes / (k * 2) / 64 * 64, 64);
-  return std::min(outputs, fit);
+  if (outputs <= fit) return outputs;
+  const std::uint64_t slices = (outputs + fit - 1) / fit;
+  const std::uint64_t per_slice = (outputs + slices - 1) / slices;
+  const std::uint64_t balanced = ((per_slice + 127) / 128) * 128;
+  return std::min(fit, balanced);
 }
 std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                                 bool bf16_input) {
-  const std::uint64_t input = bf16_input ? 0U : (((rows * k * 2) + 255) / 256 * 256);
+                                 bool bf16_input, bool permuted) {
+  const std::uint64_t input =
+      (bf16_input && !permuted) ? 0U : (((rows * k * 2) + 255) / 256 * 256);
   return input + (DequantGemmSlice(k, outputs) * k * 2);
 }
 
@@ -795,8 +800,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     return Refused("dequant gemm: NVFP4, Q1_0 and PQ2_0 decode to BF16 only");
   const bool bf16_input = p.x_bf16 != nullptr;
   const bool bf16_output = p.y_bf16 != nullptr;
-  if (bf16_input && (f16 || id == DecoderId::kAffinePermuted))
-    return Refused("dequant gemm: BF16 input requires BF16 activations and non-permuted weight");
+  if (bf16_input && f16) return Refused("dequant gemm: BF16 input requires BF16 activations");
   // Measured on GB10 (t2v_bench_aarch64): DequantKernel + cublasGemmEx beats
   // Nvfp4DensePipeKernel by 1.12-1.22x at M=4096 (15.96 vs 17.93 ms on
   // 4096x6144x24576; 20.81 vs 24.02 ms on 4096x8192x24576), so keep dense
@@ -805,12 +809,12 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const bool nvfp4_pipe_ok = false;
   const bool bf16_out_ok =
       !f16 &&
-      (id == DecoderId::kAffineSplit || id == DecoderId::kNvfp4GgmlBlocks ||
+      (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted ||
+       id == DecoderId::kNvfp4GgmlBlocks ||
        ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
         Nvfp4DensePipeFits(*op) && AffineDeviceArch() >= 80));
   if (bf16_output && !bf16_out_ok)
-    return Refused(
-        "dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine or NVFP4");
+    return Refused("dequant gemm: BF16 output requires BF16 affine or NVFP4");
   if (bf16_input) {
     if (!Aligned(p.x_bf16, 16) || p.x_stride != op->k)
       return Refused("dequant gemm: BF16 input is null, misaligned or strided");
@@ -946,7 +950,9 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       return LaunchAffineDensePipeF16Zp(a, stream);
     }
   }
-  const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows, bf16_input);
+  const bool permuted = id == DecoderId::kAffinePermuted;
+  const bool skip_input_scratch = bf16_input && !permuted;
+  const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows, bf16_input, permuted);
   const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
   const std::uint64_t x_span_bytes = bf16_input ? (p.rows * op->k * 2) : (p.rows * p.x_stride * 4);
   const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
@@ -957,9 +963,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       !ok)
     return ok;
   auto* base = static_cast<std::byte*>(p.scratch);
-  const void* x = bf16_input ? p.x_bf16 : static_cast<const void*>(base);
-  void* w = bf16_input ? static_cast<void*>(base)
-                       : static_cast<void*>(base + ((((p.rows * op->k * 2) + 255) / 256) * 256));
+  const void* x = skip_input_scratch ? p.x_bf16 : static_cast<const void*>(base);
+  void* w = skip_input_scratch
+                ? static_cast<void*>(base)
+                : static_cast<void*>(base + ((((p.rows * op->k * 2) + 255) / 256) * 256));
   const std::uint64_t slice = DequantGemmSlice(op->k, p.outputs);
   // Every slice's GEMM checks as the first's (the last is narrower).
   if (auto ok = CheckGemm({.blas = blas,
@@ -1006,16 +1013,26 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     a.y_stride = p.y_stride;
     return LaunchIq1DensePipe(a, stream);
   }
-  if (!bf16_input) {
-    if (auto ok = LaunchConvertInput(
-            {.x = p.x,
-             .rows = static_cast<std::uint32_t>(p.rows),
-             .x_stride = p.x_stride,
-             .k = op->k,
-             .order = id == DecoderId::kAffinePermuted ? op->input_order : nullptr,
-             .out = base,
-             .f16 = f16},
-            stream);
+  if (bf16_input) {
+    if (permuted) {
+      if (auto ok = LaunchPermuteBf16Input({.x = p.x_bf16,
+                                            .rows = static_cast<std::uint32_t>(p.rows),
+                                            .k = op->k,
+                                            .order = op->input_order,
+                                            .out = base},
+                                           stream);
+          !ok)
+        return ok;
+    }
+  } else {
+    if (auto ok = LaunchConvertInput({.x = p.x,
+                                      .rows = static_cast<std::uint32_t>(p.rows),
+                                      .x_stride = p.x_stride,
+                                      .k = op->k,
+                                      .order = permuted ? op->input_order : nullptr,
+                                      .out = base,
+                                      .f16 = f16},
+                                     stream);
         !ok)
       return ok;
   }
