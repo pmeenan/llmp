@@ -1482,7 +1482,14 @@ checks passed, with the coverage accounting described there.
   0 hard); C1 decode 21.4 / 19.4 tok/s, −0.9% / +3.6% against llama.cpp
   with the same file. Not approved or published; their 8K gate, greedy
   equality and C2/C4 are not run.
-- **Status:** served with its target (component engine); D-gate passed.
+- **Status:** served with its target (component engine); **performance-qualified**
+  (`kQualified`, D-142, `spark`, 2026-11-28, `qual-4ff064b8-qwen-spec-abba3`,
+  `4ff064b8`, `n=4` interleaved ABBA vs `llama.cpp v1.0.0`,
+  [report](experiments/m35-perf-audit/track2ap-mtp-qwen38-27b-qualify.md)):
+  `c1_decode` `26.06` vs `25.35` (`1.0282×`, faster), `c2_decode` `46.08` vs
+  `38.67` (`1.2190×`, 1-sided 95% LB `1.0437×`, parity), `c4_decode` `70.21` vs
+  `64.11` (`1.0957×`, faster), walls `1.0990×` / `1.2602×` / `1.1971×` (all
+  faster), `greedy_ok=true`, `cache_n_violations=0`.
 
 ## Qwen3.5 Dense and MoE MLX — `qwen3.8-27b-mlx` approved for serving (not performance-qualified); `Qwen3.6-35B-A3B MLX` open
 

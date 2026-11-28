@@ -3036,7 +3036,7 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-27b-q4_k_m",
              .mapping = &spec::mappings::Qwen35MtpMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Its DFlash2 drafter (P2b, `llmp import --component dflash2 --target`):
     // five conv-wrapped blocks over the target's injected features and a
     // candidate selector, composed with the approved target above; the
