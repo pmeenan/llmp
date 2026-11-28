@@ -1036,6 +1036,78 @@ def run_abba(
             cache_n_violations += 1
             raise
 
+    def _write_checkpoint(b_idx: int) -> None:
+        """Persist completed blocks atomically after each block so timeouts never lose work."""
+        if not completed_blocks:
+            return
+        cp_payload, cp_raw = _build_gate_payload(
+            cfg=cfg, depths=depths, completed_blocks=completed_blocks, cells=eval_cells
+        )
+        cp_gate = pg.evaluate_gate(
+            cp_payload,
+            equiv_bound_override=cfg.equiv_bound,
+            confidence=cfg.confidence,
+        )
+        cp_enriched: list[dict[str, Any]] = []
+        for cell_res in cp_gate.cells:
+            lv, rv = cp_raw.get(cell_res.name, ([], []))
+            ls = _stats(lv)
+            rs = _stats(rv)
+            entry = cell_res.to_dict()
+            entry.update(
+                {
+                    "llmp_mean": ls["mean"],
+                    "llmp_std": ls["std"],
+                    "llmp_min": ls["min"],
+                    "llmp_max": ls["max"],
+                    "ref_mean": rs["mean"],
+                    "ref_std": rs["std"],
+                    "ref_min": rs["min"],
+                    "ref_max": rs["max"],
+                }
+            )
+            cp_enriched.append(entry)
+        cp_greedy_failures = [
+            f"{a['arm_label']} c{bc['cell']}"
+            for a in all_arms
+            if a["engine"] == "llmp"
+            for bc in a["batch"]
+            if bc["greedy_ok"] is False
+        ]
+        cp_summary: dict[str, Any] = {
+            "model": cfg.model,
+            "reference": cfg.reference,
+            "mode": resolved_mode,
+            "split_phases": split_phases,
+            "model_size_gib": model_size_gib,
+            "dual_limit_gib": cfg.dual_limit_gib,
+            "blocks_planned": cfg.blocks,
+            "blocks_completed": len(completed_blocks),
+            "early_stopped": False,
+            "early_stop_reasons": [],
+            "greedy_ok": len(cp_greedy_failures) == 0,
+            "greedy_failures": cp_greedy_failures,
+            "cache_n_violations": cache_n_violations,
+            "verdict": (
+                "QUALIFIED"
+                if cp_gate.verdict == "QUALIFIED" and cache_n_violations == 0
+                else "NOT_QUALIFIED"
+            ),
+            "gate_verdict": cp_gate.verdict,
+            "cells": cp_enriched,
+            "parity_gate": cp_gate.to_dict(),
+            "parity_gate_input": cp_payload,
+            "arms": all_arms,
+        }
+        tmp_path = out_dir / "checkpoint.json.tmp"
+        tmp_path.write_text(json.dumps(cp_summary, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, out_dir / "checkpoint.json")
+        ratios = " ".join(f"{c['name']}={c['ratio']:.4f}x({c['status']})" for c in cp_enriched)
+        print(
+            f"[fast_abba] block {b_idx}/{cfg.blocks} done: verdict={cp_summary['verdict']} {ratios}",
+            flush=True,
+        )
+
     def _run_dual_phase(
         *,
         phase_name: str,
@@ -1242,6 +1314,7 @@ def run_abba(
                 completed_blocks.append(
                     {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
                 )
+                _write_checkpoint(b_idx)
                 if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
                     payload_b1, _ = _build_gate_payload(
                         cfg=cfg,
@@ -1317,6 +1390,7 @@ def run_abba(
                 completed_blocks.append(
                     {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
                 )
+                _write_checkpoint(b_idx)
                 if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
                     payload_b1, _ = _build_gate_payload(
                         cfg=cfg,
