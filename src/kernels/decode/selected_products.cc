@@ -901,7 +901,8 @@ class Call final : public SelectedCall {
     // Affine decode products: an act-order weight's input gathered by the
     // order (D-133), then the tensor-core form's prepared input (F11-2d),
     // reused by every batch in turn on the call's stream.
-    if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && g->tmpl == Template::kVector)
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && (g->tmpl == Template::kVector || g->tmpl == Template::kVectorAdd))
       return AffineVectorScratch(g->weight.format, g->k, g->rows, false);
     if (const auto* g = std::get_if<GluGeometry>(&geometry_); g && g->tmpl == Template::kVectorGlu)
       return AffineVectorScratch(g->gate.format, g->k, g->rows, true);
@@ -916,10 +917,10 @@ class Call final : public SelectedCall {
       return PermutedGluScratch(g->k, g->rows);
     return 0;
   }
-  // An affine weight's vector or vector_glu product (AffineVectorScratch).
+  // An affine weight's vector, vector_add, or vector_glu product (AffineVectorScratch).
   bool affine_vector() const {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
-      return g->tmpl == Template::kVector &&
+      return (g->tmpl == Template::kVector || g->tmpl == Template::kVectorAdd) &&
              AffineVectorScratch(g->weight.format, g->k, g->rows, false) != 0;
     if (const auto* g = std::get_if<MultiGeometry>(&geometry_))
       return AffineMultiVectorScratch(g->weights[0].format, g->k, g->rows, g->num_projs) != 0;

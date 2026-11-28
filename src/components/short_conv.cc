@@ -119,25 +119,40 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const auto segments = f.step.segments();
   const bool verify = f.step.phase() == planner::Phase::kVerify;
   const bool fused_ok =
-      !segments.empty() && segments.size() <= ir::kShortConvOwnersMax && !verify &&
+      !segments.empty() && !verify &&
       std::ranges::all_of(segments, [&](const SegmentRows& s) {
         return s.origin_phase != planner::Phase::kVerify && s.rows == segments[0].rows;
       });
   if (fused_ok) {
-    std::vector<ir::TensorId> srcs;
-    srcs.reserve(4 + segments.size());
-    srcs.push_back(x);
-    srcs.push_back(w);
-    srcs.push_back(f.step.StateRow());
-    srcs.push_back(ir::TensorId{});
-    for (std::size_t s = 0; s < segments.size(); ++s) {
-      srcs.push_back(f.State(s, 0));
+    const std::uint64_t seg_rows = segments[0].rows;
+    ir::TensorId joined{};
+    for (std::size_t first = 0; first < segments.size(); first += ir::kShortConvOwnersMax) {
+      const std::size_t count = std::min(ir::kShortConvOwnersMax, segments.size() - first);
+      ir::TensorId x_chunk = x;
+      if (count < segments.size()) {
+        const ir::TensorDesc xd = Desc(b, x);
+        const format::Shape shape = Shape({d.width, count * seg_rows});
+        x_chunk = b.View(x, shape,
+                         ViewStrides(xd.nb[0], xd.nb[1], xd.nb[1] * count * seg_rows, shape),
+                         first * seg_rows * xd.nb[1]);
+      }
+      std::vector<ir::TensorId> srcs;
+      srcs.reserve(4 + count);
+      srcs.push_back(x_chunk);
+      srcs.push_back(w);
+      srcs.push_back(f.step.StateRow());
+      srcs.push_back(ir::TensorId{});
+      for (std::size_t o = 0; o < count; ++o) {
+        srcs.push_back(f.State(first + o, 0));
+      }
+      const ir::ShortConvParams params{.scale = d.scale,
+                                       .dynamic_heads = 0,
+                                       .owners = static_cast<std::uint8_t>(count),
+                                       .residual = static_cast<std::uint8_t>(d.residual ? 1 : 0)};
+      const ir::TensorId out = b.Fused(ir::FusedKind::kShortConv, srcs, params)[0];
+      joined = joined.valid() ? b.Concat(joined, out, 1) : out;
     }
-    const ir::ShortConvParams params{.scale = d.scale,
-                                     .dynamic_heads = 0,
-                                     .owners = static_cast<std::uint8_t>(segments.size()),
-                                     .residual = static_cast<std::uint8_t>(d.residual ? 1 : 0)};
-    return FragmentOut{.stream = b.Fused(ir::FusedKind::kShortConv, srcs, params)[0]};
+    return FragmentOut{.stream = joined};
   }
   const ir::TensorId x3 = b.Reshape(x, Shape({d.width, rows, 1}));
   const auto rows_of = [&](std::size_t s) {

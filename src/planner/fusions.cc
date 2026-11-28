@@ -6759,7 +6759,7 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
                      c.tensor(seg0->xbc_seg).view_offset == 0;
   const TensorId xbc_root = multi ? c.node(xbc_view0).src[0] : seg0->xbc_seg;
   const std::uint64_t owners = multi ? c.tensor(xbc_root).ne(1) : 1;
-  if (owners == 0 || owners > ir::kSsmOwnersMax) return std::nullopt;
+  if (owners == 0) return std::nullopt;
 
   std::vector<Mamba2Segment> segs;
   segs.reserve(owners);
@@ -6896,47 +6896,74 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
     dt_gate.reset();
   }
 
-  const ir::SsmOwnersConvParams conv_p{
-      .owners = static_cast<std::uint32_t>(owners),
-      .has_bias = seg0->conv_bias.valid(),
-  };
-  ir::SsmOwnersScanParams scan_p{
-      .owners = static_cast<std::uint32_t>(owners),
-      .heads = static_cast<std::uint32_t>(seg0->heads),
-      .head_dim = static_cast<std::uint32_t>(seg0->head_dim),
-      .state_size = static_cast<std::uint32_t>(seg0->state_size),
-      .groups = static_cast<std::uint32_t>(seg0->groups),
-  };
-
-  // Capability checks for both cohort kernels.
+  // Chunk owners into groups of ir::kSsmOwnersMax (5, the kMaxSources = 11
+  // arity limit for kSsmOwnersScan's 6 fixed sources + 5 owner states), so any
+  // cohort size gets fused owner conv + scan nodes.
+  constexpr std::uint64_t kGroup = ir::kSsmOwnersMax;
   const std::uint64_t conv_ch = c.tensor(xbc_root).ne(0);
-  const ir::TensorDesc conv_out_d = DenseDesc(Encoding::kF32, {conv_ch, owners});
-  {
-    std::array<const ir::TensorDesc*, 9> cs{};
-    cs[0] = &c.tensor(xbc_root);
+  const auto slice_desc = [](const ir::TensorDesc& td, std::size_t dim, std::uint64_t count) {
+    ir::TensorDesc out = td;
+    out.format.shape.ne.at(dim) = count;
+    for (std::size_t d = dim + 1; d < out.nb.size(); ++d) {
+      out.nb.at(d) = out.nb.at(d - 1) * out.format.shape.ne.at(d - 1);
+    }
+    return out;
+  };
+  for (std::uint64_t first = 0; first < owners; first += kGroup) {
+    const std::uint64_t count = std::min(kGroup, owners - first);
+    const ir::SsmOwnersConvParams conv_p{
+        .owners = static_cast<std::uint32_t>(count),
+        .has_bias = seg0->conv_bias.valid(),
+    };
+    const ir::TensorDesc xbc_chunk = slice_desc(c.tensor(xbc_root), 1, count);
+    const ir::TensorDesc conv_out_d = DenseDesc(Encoding::kF32, {conv_ch, count});
+    std::array<const ir::TensorDesc*, 4 + ir::kSsmOwnersMax> cs{};
+    cs[0] = count == owners ? &c.tensor(xbc_root) : &xbc_chunk;
     cs[1] = &c.tensor(seg0->conv_w);
     cs[2] = &c.tensor(seg0->idx);
     cs[3] = seg0->conv_bias.valid() ? &c.tensor(seg0->conv_bias) : nullptr;
-    for (std::uint64_t o = 0; o < owners; ++o) cs[4 + o] = &c.tensor(segs[o].hist_state);
+    for (std::uint64_t o = 0; o < count; ++o) cs[4 + o] = &c.tensor(segs[first + o].hist_state);
     const std::array<const ir::TensorDesc*, 1> co{&conv_out_d};
-    if (!Has(c, ir::Fused(FusedKind::kSsmOwnersConv), std::span(cs).first(4 + owners), co,
+    if (!Has(c, ir::Fused(FusedKind::kSsmOwnersConv), std::span(cs).first(4 + count), co,
              ir::ToBytes(conv_p))) {
       return std::nullopt;
     }
   }
-  const auto check_scan_cap = [&](const ir::SsmOwnersScanParams& sp, TensorId s1, TensorId s2,
+  const auto check_scan_cap = [&](const ir::SsmOwnersScanParams& base_sp, TensorId s1, TensorId s2,
                                   TensorId a_head) {
-    std::array<const ir::TensorDesc*, 11> ss{};
-    ss[0] = &conv_out_d;
-    ss[1] = &c.tensor(s1);
-    ss[2] = &c.tensor(s2);
-    ss[3] = &c.tensor(seg0->d_w);
-    ss[4] = &c.tensor(seg0->idx);
-    ss[5] = a_head.valid() ? &c.tensor(a_head) : nullptr;
-    for (std::uint64_t o = 0; o < owners; ++o) ss[6 + o] = &c.tensor(segs[o].rec_state);
-    const std::array<const ir::TensorDesc*, 1> so{&c.tensor(c.node(final_node).out[0])};
-    return Has(c, ir::Fused(FusedKind::kSsmOwnersScan), std::span(ss).first(6 + owners), so,
-               ir::ToBytes(sp));
+    for (std::uint64_t first = 0; first < owners; first += kGroup) {
+      const std::uint64_t count = std::min(kGroup, owners - first);
+      ir::SsmOwnersScanParams sp = base_sp;
+      sp.owners = static_cast<std::uint32_t>(count);
+      const ir::TensorDesc conv_out_d = DenseDesc(Encoding::kF32, {conv_ch, count});
+      const ir::TensorDesc s1_chunk = slice_desc(c.tensor(s1), sp.fused_dt ? 1 : 2, count);
+      const ir::TensorDesc s2_chunk =
+          sp.fused_dt ? c.tensor(s2) : slice_desc(c.tensor(s2), 2, count);
+      const ir::TensorDesc scan_out_d =
+          DenseDesc(Encoding::kF32, {seg0->head_dim, seg0->heads, count, 1});
+      std::array<const ir::TensorDesc*, 6 + ir::kSsmOwnersMax> ss{};
+      ss[0] = &conv_out_d;
+      ss[1] = count == owners ? &c.tensor(s1) : &s1_chunk;
+      ss[2] = (count == owners || sp.fused_dt) ? &c.tensor(s2) : &s2_chunk;
+      ss[3] = &c.tensor(seg0->d_w);
+      ss[4] = &c.tensor(seg0->idx);
+      ss[5] = a_head.valid() ? &c.tensor(a_head) : nullptr;
+      for (std::uint64_t o = 0; o < count; ++o) ss[6 + o] = &c.tensor(segs[first + o].rec_state);
+      const std::array<const ir::TensorDesc*, 1> so{
+          count == owners ? &c.tensor(c.node(final_node).out[0]) : &scan_out_d};
+      if (!Has(c, ir::Fused(FusedKind::kSsmOwnersScan), std::span(ss).first(6 + count), so,
+               ir::ToBytes(sp))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  ir::SsmOwnersScanParams scan_p{
+      .owners = 0,
+      .heads = static_cast<std::uint32_t>(seg0->heads),
+      .head_dim = static_cast<std::uint32_t>(seg0->head_dim),
+      .state_size = static_cast<std::uint32_t>(seg0->state_size),
+      .groups = static_cast<std::uint32_t>(seg0->groups),
   };
   bool use_fused_dt = false;
   if (dt_gate) {
@@ -6969,10 +6996,10 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   }
   if (!b.Closed(outs)) return std::nullopt;
 
-  std::array<TensorId, ir::kSsmOwnersMax> hist_states{};
-  std::array<TensorId, ir::kSsmOwnersMax> rec_states{};
-  std::array<NodeId, ir::kSsmOwnersMax> hist_stores{};
-  std::array<NodeId, ir::kSsmOwnersMax> rec_stores{};
+  std::vector<TensorId> hist_states(owners);
+  std::vector<TensorId> rec_states(owners);
+  std::vector<NodeId> hist_stores(owners);
+  std::vector<NodeId> rec_stores(owners);
   for (std::uint64_t o = 0; o < owners; ++o) {
     hist_states[o] = segs[o].hist_state;
     rec_states[o] = segs[o].rec_state;
@@ -6987,31 +7014,64 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   const TensorId scan_s2 = use_fused_dt ? dt_gate->dt_bias : dt_root;
   const TensorId scan_a_head = use_fused_dt ? dt_gate->a_head : TensorId{};
 
-  auto emit = [=](RewriteContext& r, int) {
+  auto emit = [final_node, xbc_root, conv_w, conv_bias, d_w, idx, scan_s1, scan_s2, scan_a_head,
+               scan_p, use_fused_dt, owners, hist_states = std::move(hist_states),
+               rec_states = std::move(rec_states), hist_stores = std::move(hist_stores),
+               rec_stores = std::move(rec_stores)](RewriteContext& r, int) {
     const ir::Graph& gr = r.original();
     ContextOf(r, gr.node(final_node));
     ir::Builder& bb = r.builder();
-    std::array<TensorId, 9> csrc{};
-    csrc[0] = r.Map(xbc_root);
-    csrc[1] = r.Map(conv_w);
-    csrc[2] = r.Map(idx);
-    csrc[3] = conv_bias.valid() ? r.Map(conv_bias) : TensorId{};
-    for (std::uint64_t o = 0; o < owners; ++o) csrc[4 + o] = r.Map(hist_states[o]);
-    const TensorId conv_out =
-        bb.Fused(FusedKind::kSsmOwnersConv, std::span(csrc).first(4 + owners), conv_p)[0];
+    const TensorId xbc_all = r.Map(xbc_root);
+    const TensorId cw_m = r.Map(conv_w);
+    const TensorId idx_m = r.Map(idx);
+    const TensorId cb_m = conv_bias.valid() ? r.Map(conv_bias) : TensorId{};
+    const TensorId s1_all = r.Map(scan_s1);
+    const TensorId s2_all = r.Map(scan_s2);
+    const TensorId dw_m = r.Map(d_w);
+    const TensorId ah_m = scan_a_head.valid() ? r.Map(scan_a_head) : TensorId{};
+    TensorId joined{};
+    for (std::uint64_t first = 0; first < owners; first += ir::kSsmOwnersMax) {
+      const std::uint64_t count = std::min<std::uint64_t>(ir::kSsmOwnersMax, owners - first);
+      const auto slice = [&](TensorId t, std::size_t dim) {
+        if (count == owners) return t;
+        const ir::TensorDesc td = bb.tensor(t);
+        format::Shape shape = td.shape();
+        shape.ne.at(dim) = count;
+        auto nb = td.nb;
+        for (std::size_t d = dim + 1; d < nb.size(); ++d) {
+          nb.at(d) = nb.at(d - 1) * shape.ne.at(d - 1);
+        }
+        return bb.View(t, shape, nb, first * td.nb.at(dim));
+      };
+      const ir::SsmOwnersConvParams cp{
+          .owners = static_cast<std::uint32_t>(count),
+          .has_bias = conv_bias.valid(),
+      };
+      std::array<TensorId, 4 + ir::kSsmOwnersMax> csrc{};
+      csrc[0] = slice(xbc_all, 1);
+      csrc[1] = cw_m;
+      csrc[2] = idx_m;
+      csrc[3] = cb_m;
+      for (std::uint64_t o = 0; o < count; ++o) csrc[4 + o] = r.Map(hist_states[first + o]);
+      const TensorId conv_out =
+          bb.Fused(FusedKind::kSsmOwnersConv, std::span(csrc).first(4 + count), cp)[0];
 
-    std::array<TensorId, 11> ssrc{};
-    ssrc[0] = conv_out;
-    ssrc[1] = r.Map(scan_s1);
-    ssrc[2] = r.Map(scan_s2);
-    ssrc[3] = r.Map(d_w);
-    ssrc[4] = r.Map(idx);
-    ssrc[5] = scan_a_head.valid() ? r.Map(scan_a_head) : TensorId{};
-    for (std::uint64_t o = 0; o < owners; ++o) ssrc[6 + o] = r.Map(rec_states[o]);
-    const TensorId scan_out =
-        bb.Fused(FusedKind::kSsmOwnersScan, std::span(ssrc).first(6 + owners), scan_p)[0];
+      ir::SsmOwnersScanParams sp = scan_p;
+      sp.owners = static_cast<std::uint32_t>(count);
+      std::array<TensorId, 6 + ir::kSsmOwnersMax> ssrc{};
+      ssrc[0] = conv_out;
+      ssrc[1] = slice(s1_all, use_fused_dt ? 1 : 2);
+      ssrc[2] = use_fused_dt ? s2_all : slice(s2_all, 2);
+      ssrc[3] = dw_m;
+      ssrc[4] = idx_m;
+      ssrc[5] = ah_m;
+      for (std::uint64_t o = 0; o < count; ++o) ssrc[6 + o] = r.Map(rec_states[first + o]);
+      const TensorId scan_out =
+          bb.Fused(FusedKind::kSsmOwnersScan, std::span(ssrc).first(6 + count), sp)[0];
+      joined = joined.valid() ? bb.Concat(joined, scan_out, 2) : scan_out;
+    }
 
-    r.Set(gr.node(final_node).out[0], scan_out);
+    r.Set(gr.node(final_node).out[0], joined);
     for (std::uint64_t o = 0; o < owners; ++o) {
       r.Set(gr.node(hist_stores[o]).out[0], r.Map(hist_states[o]));
       r.Set(gr.node(rec_stores[o]).out[0], r.Map(rec_states[o]));

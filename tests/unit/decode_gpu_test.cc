@@ -1617,6 +1617,95 @@ TEST_F(DecodeGpuTest, AffineFastVectorMatchesF32ReferenceAndIsRowInvariant) {
   }
 }
 
+TEST_F(DecodeGpuTest, AffineVectorAddMatchesSeparateAcrossRows) {
+  // Verify kAffineSplit RunVector with fused residual (+ c) across the full
+  // vector row range (1..16) for both BF16 bias-mode and zero-point F16 weights,
+  // out-of-place and in-place (y == c).
+  constexpr std::uint64_t kCols = 1024;
+  constexpr std::uint64_t kTotalOut = 149;
+  constexpr std::uint64_t kStartOut = 7;
+  constexpr std::uint64_t kOut = 135;
+  for (const bool zero_point : {false, true}) {
+    const std::uint16_t group = zero_point ? 128U : 64U;
+    const auto wg = Upload(MakeWeight(DecoderId::kAffineSplit, kCols, kTotalOut, 1, rng_, false, 2,
+                                      128, 128, zero_point, group));
+    for (const std::uint64_t rows :
+         {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}, std::uint64_t{6}, std::uint64_t{8},
+          std::uint64_t{12}, std::uint64_t{16}}) {
+      SCOPED_TRACE(std::format("zero_point={} rows={}", zero_point, rows));
+      const Inputs x = MakeInputs(rows, kCols, rng_);
+      const Inputs c_in = MakeInputs(rows, kOut, rng_);
+      const std::uint64_t prep_bytes = decode::AffinePreparedBytes(kCols, rows, 1);
+      const Buffer prep(prep_bytes);
+      const Buffer y_plain(rows * kOut * sizeof(float));
+      const Buffer y_res(rows * kOut * sizeof(float));
+      const Buffer y_inplace(c_in.host);
+
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = kStartOut,
+                                     .outputs = kOut,
+                                     .x = x.device->as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x.stride,
+                                     .y = y_plain.as<float>(),
+                                     .y_stride = kOut,
+                                     .scratch = prep.as<void>(),
+                                     .scratch_bytes = prep_bytes,
+                                     .vector_path = decode::VectorPath::kAutoRows,
+                                     .bf16_input_truncation = !zero_point},
+                                    nullptr)
+                      .has_value());
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = kStartOut,
+                                     .outputs = kOut,
+                                     .x = x.device->as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x.stride,
+                                     .y = y_res.as<float>(),
+                                     .y_stride = kOut,
+                                     .scratch = prep.as<void>(),
+                                     .scratch_bytes = prep_bytes,
+                                     .vector_path = decode::VectorPath::kAutoRows,
+                                     .c = c_in.device->as<float>(),
+                                     .c_stride = kOut,
+                                     .bf16_input_truncation = !zero_point},
+                                    nullptr)
+                      .has_value());
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = kStartOut,
+                                     .outputs = kOut,
+                                     .x = x.device->as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x.stride,
+                                     .y = y_inplace.as<float>(),
+                                     .y_stride = kOut,
+                                     .scratch = prep.as<void>(),
+                                     .scratch_bytes = prep_bytes,
+                                     .vector_path = decode::VectorPath::kAutoRows,
+                                     .c = y_inplace.as<float>(),
+                                     .c_stride = kOut,
+                                     .bf16_input_truncation = !zero_point},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto plain = y_plain.Get<float>();
+      const auto res = y_res.Get<float>();
+      const auto inpl = y_inplace.Get<float>();
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        for (std::uint64_t j = 0; j < kOut; ++j) {
+          const std::size_t idx = static_cast<std::size_t>((r * kOut) + j);
+          const float want = plain[idx] + c_in.host[idx];
+          const float tol = 1e-4F * std::max(1.0F, std::fabs(want));
+          ASSERT_NEAR(res[idx], want, tol) << "row=" << r << " col=" << j;
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(inpl[idx]), std::bit_cast<std::uint32_t>(res[idx]))
+              << "in-place residual not bit-exact at row=" << r << " col=" << j;
+        }
+      }
+    }
+  }
+}
+
 TEST_F(DecodeGpuTest, AffineBf16OffsetM1MatchesF32AndAffineVector) {
   // Track 2AU (Rank 7): direct-register M=1 AffineBf16OffsetM1Kernel &
   // AffineBf16OffsetM1MultiKernel covering kPlain, kGlu, kResidual (out-of-place

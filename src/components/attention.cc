@@ -1159,26 +1159,49 @@ ir::TensorId EmitKvConv(Fragment& f, const Dims& d, ir::TensorId product, std::u
   const auto segments = f.step.segments();
   const bool verify = f.step.phase() == planner::Phase::kVerify;
   const bool fused_ok =
-      !segments.empty() && segments.size() <= ir::kShortConvOwnersMax && !verify &&
+      !segments.empty() && !verify &&
       std::ranges::all_of(segments, [&](const SegmentRows& s) {
         return s.origin_phase != planner::Phase::kVerify && s.rows == segments[0].rows;
       });
   if (fused_ok) {
-    std::vector<ir::TensorId> srcs;
-    srcs.reserve(4 + segments.size());
-    srcs.push_back(product);
-    srcs.push_back(taps);
-    srcs.push_back(f.step.StateRow());
-    srcs.push_back(coefficients);
-    for (std::size_t s = 0; s < segments.size(); ++s) {
-      srcs.push_back(f.State(s, tensor));
+    const std::uint64_t seg_rows = segments[0].rows;
+    ir::TensorId joined{};
+    for (std::size_t first = 0; first < segments.size(); first += ir::kShortConvOwnersMax) {
+      const std::size_t count = std::min(ir::kShortConvOwnersMax, segments.size() - first);
+      ir::TensorId prod_chunk = product;
+      ir::TensorId coeff_chunk = coefficients;
+      if (count < segments.size()) {
+        const ir::TensorDesc pd = Desc(b, product);
+        const format::Shape pshape = Shape({width, count * seg_rows});
+        prod_chunk = b.View(product, pshape,
+                            ViewStrides(pd.nb[0], pd.nb[1], pd.nb[1] * count * seg_rows, pshape),
+                            first * seg_rows * pd.nb[1]);
+        if (coefficients.valid()) {
+          const ir::TensorDesc cd = Desc(b, coefficients);
+          const format::Shape cshape = Shape({d.kv_conv, heads, count * seg_rows});
+          coeff_chunk = b.View(coefficients, cshape,
+                               ViewStrides(cd.nb[0], cd.nb[1], cd.nb[2], cshape),
+                               first * seg_rows * cd.nb[2]);
+        }
+      }
+      std::vector<ir::TensorId> srcs;
+      srcs.reserve(4 + count);
+      srcs.push_back(prod_chunk);
+      srcs.push_back(taps);
+      srcs.push_back(f.step.StateRow());
+      srcs.push_back(coeff_chunk);
+      for (std::size_t o = 0; o < count; ++o) {
+        srcs.push_back(f.State(first + o, tensor));
+      }
+      const ir::ShortConvParams params{
+          .scale = d.kv_conv_scale,
+          .dynamic_heads = coefficients.valid() ? static_cast<std::uint32_t>(heads) : 0U,
+          .owners = static_cast<std::uint8_t>(count),
+          .residual = static_cast<std::uint8_t>(d.kv_conv_residual ? 1 : 0)};
+      const ir::TensorId out = b.Fused(ir::FusedKind::kShortConv, srcs, params)[0];
+      joined = joined.valid() ? b.Concat(joined, out, 1) : out;
     }
-    const ir::ShortConvParams params{
-        .scale = d.kv_conv_scale,
-        .dynamic_heads = coefficients.valid() ? static_cast<std::uint32_t>(heads) : 0U,
-        .owners = static_cast<std::uint8_t>(segments.size()),
-        .residual = static_cast<std::uint8_t>(d.kv_conv_residual ? 1 : 0)};
-    return b.Fused(ir::FusedKind::kShortConv, srcs, params)[0];
+    return joined;
   }
   const auto rows_of = [&](ir::TensorId t, std::size_t s, std::uint64_t ne0, std::uint64_t ne1) {
     if (segments.size() == 1) return t;

@@ -307,8 +307,8 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // prepared; nv4bias: the GLU form); + 1 the affine split fused prefill
   // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED); + 2 the affine split and
   // permuted_split merged sibling projections (kVectorMulti); + 2 Q1_0 and
-  // PQ2_0 prepared Q8 products (kPreparedQ8Product); + 1 affine split M=1
-  // fused residual (kVectorAdd.rows, Track 2AU).
+  // PQ2_0 prepared Q8 products (kPreparedQ8Product); + 1 affine split
+  // fused residual (kVectorAdd.rows, 1..kMaxVectorRows).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
                 2 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
@@ -352,7 +352,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // prefill SwiGLU, F12-MLX-SPEED) and its mixed GLU, and
   // affine.permuted_split's five (D-133), and each one's vector and vector_glu tiles by rows
   // (DevThresh), plus affine.split's merged sibling projections (kVectorMulti)
-  // and M=1 fused residual (kVectorAdd.rows, Track 2AU).
+  // and fused residual (kVectorAdd.rows, 1..kMaxVectorRows).
   EXPECT_EQ((*affine_source)->Implementations().size(), 19U);
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
@@ -767,6 +767,94 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
   for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
     EXPECT_EQ(plan_impl(fp8, r, true, false), "llmp.decode.vector_add.fp8_scaled.split");
   }
+
+  // Zero-point affine split gets fused vector_add across 1..16 rows (and not 17).
+  fmt::TensorFormat affine_zp{.encoding = fmt::Encoding::kAffine,
+                              .layout = fmt::Layout::kSplit,
+                              .shape = {.ne = {5120, 5120, 1, 1}, .rank = 2}};
+  affine_zp.params.bits = 4;
+  affine_zp.params.group = 128;
+  affine_zp.params.scale = fmt::AffineScale::kBF16;
+  affine_zp.params.zero_point = true;
+  affine_zp.params.f16_activations = false;
+  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4},
+                                std::uint64_t{8}, std::uint64_t{12}, std::uint64_t{16}}) {
+    EXPECT_EQ(plan_impl(affine_zp, r, true, false), "llmp.decode.vector_add.affine.split.rows")
+        << "zp rows=" << r;
+  }
+  EXPECT_NE(plan_impl(affine_zp, 17, true, false), "llmp.decode.vector_add.affine.split.rows");
+
+  // MLX 4-bit bias-mode BF16 affine split gets fused vector_add at rows=1
+  // (AffineBf16OffsetM1Kernel) and leaves rows=2..16 unfused so Round 1's
+  // bf16_vector_product can seal kBf16F32 (1-part BF16 MMA) without regressing
+  // to 2-part F16.
+  fmt::TensorFormat affine_mlx{.encoding = fmt::Encoding::kAffine,
+                               .layout = fmt::Layout::kSplit,
+                               .shape = {.ne = {5120, 5120, 1, 1}, .rank = 2}};
+  affine_mlx.params.bits = 4;
+  affine_mlx.params.group = 64;
+  affine_mlx.params.scale = fmt::AffineScale::kBF16;
+  affine_mlx.params.zero_point = false;
+  affine_mlx.params.f16_activations = false;
+  EXPECT_EQ(plan_impl(affine_mlx, 1, true, false), "llmp.decode.vector_add.affine.split.rows");
+  for (const std::uint64_t r :
+       {std::uint64_t{2}, std::uint64_t{4}, std::uint64_t{8}, std::uint64_t{16}}) {
+    EXPECT_EQ(plan_impl(affine_mlx, r, true, false), "") << "mlx rows=" << r;
+  }
+
+  // Lowering llmp.decode.vector_add.affine.split.rows reserves the same
+  // non-zero AffineVectorScratch workspace as llmp.decode.vector.affine.split.rows.
+  auto source = de::ProductsSelectedSource(fmt::Encoding::kAffine);
+  ASSERT_TRUE(source);
+  const auto src_impls = (*source)->Implementations();
+  const auto vec_at =
+      std::ranges::find(src_impls, "llmp.decode.vector.affine.split.rows", &ex::Implementation::name);
+  const auto vec_add_at = std::ranges::find(
+      src_impls, "llmp.decode.vector_add.affine.split.rows", &ex::Implementation::name);
+  ASSERT_NE(vec_at, src_impls.end());
+  ASSERT_NE(vec_add_at, src_impls.end());
+  auto arena = std::move(*kg::TensorArena::Create(16));
+  auto* ctx = arena.context();
+  constexpr std::uint64_t kWsK = 512, kWsN = 64, kWsRows = 4;
+  kg::SelectedOperand ws_w{};
+  ws_w.desc.format = affine_zp;
+  ws_w.desc.format.shape = {.ne = {kWsK, kWsN, 1, 1}, .rank = 2};
+  ws_w.parts = {{Role::kCodes, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, kWsK / 2, kWsN))},
+                {Role::kBlockScales,
+                 kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (kWsK / 128) * 2, kWsN))},
+                {Role::kZeros,
+                 kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (kWsK / 128) / 2, kWsN))}};
+  for (std::size_t i = 0; i < ws_w.parts.size(); ++i) {
+    kg::TensorArena::Bind(kg::TensorOf(ws_w.parts[i].tensor), 0x100000ULL + (i * 0x10000ULL));
+  }
+  ws_w.tensor = ws_w.parts[0].tensor;
+  kg::SelectedOperand ws_x{};
+  ws_x.desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({kWsK, kWsRows}));
+  ws_x.desc.nb = ir::NaturalStrides(ws_x.desc.format);
+  ws_x.tensor = kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWsK, kWsRows));
+  kg::TensorArena::Bind(kg::TensorOf(ws_x.tensor), 0x200000ULL);
+  kg::SelectedOperand ws_y{};
+  ws_y.desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({kWsN, kWsRows}));
+  ws_y.desc.nb = ir::NaturalStrides(ws_y.desc.format);
+  ws_y.tensor = kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWsN, kWsRows));
+  kg::TensorArena::Bind(kg::TensorOf(ws_y.tensor), 0x300000ULL);
+  ir::Node vec_node{};
+  vec_node.key = ir::Primitive(ir::Op::kMatMul);
+  vec_node.nsrc = 2;
+  vec_node.nout = 1;
+  ir::Node add_node{};
+  add_node.key = ir::Fused(ir::FusedKind::kMatMulAdd);
+  add_node.nsrc = 3;
+  add_node.nout = 1;
+  const std::array<kg::SelectedOperand, 2> vec_inputs{ws_w, ws_x};
+  const std::array<kg::SelectedOperand, 3> add_inputs{ws_w, ws_x, ws_y};
+  const std::array<kg::SelectedOperand, 1> ws_outputs{ws_y};
+  auto vec_call = (*source)->Lower(*vec_at, vec_node, vec_inputs, ws_outputs);
+  auto add_call = (*source)->Lower(*vec_add_at, add_node, add_inputs, ws_outputs);
+  ASSERT_TRUE(vec_call) << vec_call.error().detail;
+  ASSERT_TRUE(add_call) << add_call.error().detail;
+  EXPECT_GT((*add_call)->scratch_bytes(), 0U);
+  EXPECT_EQ((*add_call)->scratch_bytes(), (*vec_call)->scratch_bytes());
 }
 
 // FP8P: a block-FP8 weight whose checkpoint declares FP8 activations takes

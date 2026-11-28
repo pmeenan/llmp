@@ -198,22 +198,16 @@ inline bool OwnerCommonGroupOneDecodeLoses(std::int64_t kd, std::int64_t vd, std
   return ratio >= kOwnerGroupOneLosesMinRatio && ratio <= kOwnerGroupOneLosesMaxRatio;
 }
 inline constexpr std::int64_t kOwnerScaledMaxCells = 4096;
-// The most requests a step joins this way: measured to 8 (two nodes of
-// four: 1.23x); wider cohorts keep their per-request attention.
-inline constexpr std::int64_t kOwnerScaledMaxCohort = 8;
-inline constexpr std::int64_t kOwnerScaledMaxCohortD256 = 4;
 inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                   std::int64_t q_heads, std::int64_t kv_heads, float softcap,
                                   bool mma_compiled, std::int64_t cells, std::int64_t cohort) {
-  // Head size 256 (Q35-C5, docs/experiments/m35-q35c5; Qwen3.8-27B's 24 over
-  // 4, llmp_attention_precision owners): 1.18x to 1.84x at 2 and 4 owners up
-  // to 4,096 cells, 1.02x/1.09x at 8,192, 0.86x with one owner at 8,192
-  // among short ones; measured to 4 owners.
-  const bool head =
-      kd == 128 ||
-      ((kd == 64 || kd == 256 || (kd == 192 && vd == 128)) && cohort <= kOwnerScaledMaxCohortD256);
+  // OwnerAttentionMatch chunks any cohort >= 2 into groups of up to 4 owners
+  // (OwnerCohortCarrierValid enforces the uint8_t cohort <= 255 parameter bound);
+  // kOwnerScaledMaxCells (4,096) is the measured crossover where solo grouped
+  // MMA catches up at 8,192 cells.
+  const bool head = kd == 128 || kd == 64 || kd == 256 || (kd == 192 && vd == 128);
   return mma_compiled && rows == 1 && head && cells > 0 && cells <= kOwnerScaledMaxCells &&
-         cohort >= 2 && cohort <= kOwnerScaledMaxCohort &&
+         cohort >= 2 &&
          (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap) ||
           OwnerCommonGrouped16Decode(kd, vd, rows, q_heads, kv_heads, softcap));
 }

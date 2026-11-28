@@ -830,6 +830,22 @@ bool AcceptsVectorAdd(const execution::CapabilityQuery& q) {
   product.operands = std::span(operands).first(count);
   return Base(product);
 }
+// For kAffineSplit kVectorAdd: 4-bit bias-mode BF16 affine weights use
+// Round 1's bf16_vector_product (kBf16F32 -> 1-part BF16 MMA) at rows = 2..16;
+// because kMatMulAdd carries no ProductParams (param_bytes == 0), stealing
+// rows > 1 in Round 0 would regress C2..C16 to 2-part F16. Keep rows = 1
+// (direct-register F32 AffineBf16OffsetM1Kernel) for 4-bit bias-mode BF16 and
+// allow the full 1..kMaxVectorRows band for all other affine split weights
+// (zero-point GPTQ/AWQ/F16, F16-activation, etc.).
+bool AcceptsAffineVectorAdd(const execution::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  if (q.rows > 1 && w != nullptr && w->ne[0] != 0 && w->encoding == Encoding::kAffine &&
+      w->layout == Layout::kSplit && !w->params.f16_activations && !w->params.zero_point &&
+      w->params.bits == 4) {
+    return false;
+  }
+  return AcceptsVectorAdd<&AcceptsVector>(q);
+}
 // Only an explicitly sealed ordinary product can select this approximate recipe.
 // In particular, default and shape-only queries must never acquire it.
 bool AcceptsI16(const execution::CapabilityQuery& q) {
@@ -1620,8 +1636,9 @@ Implementation Declaration(const Declared& d) {
       break;
     case Template::kVectorAdd:
       c.op = operation = ir::Fused(ir::FusedKind::kMatMulAdd);
-      c.shape.max_rows = (d.bound.gate == DecoderId::kAffineSplit) ? 1U : kMaxVectorRows;
-      c.accepts = &AcceptsVectorAdd<&AcceptsVector>;
+      c.shape.max_rows = kMaxVectorRows;
+      c.accepts = d.bound.gate == DecoderId::kAffineSplit ? &AcceptsAffineVectorAdd
+                                                          : &AcceptsVectorAdd<&AcceptsVector>;
       c.priority = 3;
       break;
     case Template::kVectorI16:

@@ -11173,13 +11173,15 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_FALSE(kg::CheckOwnerCommonShape(shape));
   shape.scale = 1.0F;
   EXPECT_TRUE(kg::CheckOwnerCommonShape(shape));
-  // Where scaled owners pay: the grouped decode tile only.
+  // Where scaled owners pay: the grouped decode tile for any cohort >= 2 (chunked
+  // into 4-owner carrier nodes by OwnerAttentionMatch) up to 4,096 cells.
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 4));
   EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 64, 8, 0.0F, true, 1280, 4));
   EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 1024, 2));   // D64 GQA7 C2
   EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 4096, 4));   // D64 GQA7 C4
   EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 8192, 4));  // >4096 cells
-  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 1024, 5));  // >4 owners
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 1024, 5));   // C5 chunked
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(64, 64, 1, 14, 2, 0.0F, true, 1024, 12));  // C12 chunked
   EXPECT_TRUE(kg::OwnerCommonGroupedDecode(64, 64, 1, 14, 2, 0.0F));               // D64 GQA7
   EXPECT_FALSE(kg::OwnerCommonGroupedWhole(14, 2));                                // partial group
   EXPECT_FALSE(
@@ -11188,11 +11190,15 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 28, 4, 0.0F, true, 1280, 4));  // GQA 7
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 2, 64, 8, 0.0F, true, 1280, 4));  // two rows
   EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 64, 8, 0.0F, true, 1280, 4));  // D256
-  // Qwen3.8-27B's D256 24 over 4 (Q35-C5): to 4 owners and 4,096 cells.
+  // Qwen3.8-27B's D256 24 over 4 (Q35-C5): any cohort >= 2 up to 4,096 cells.
   EXPECT_TRUE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 4096, 4));
   EXPECT_TRUE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 2));
   EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 8192, 4));
-  EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 5));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 5));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 8));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 16));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(192, 128, 1, 64, 4, 0.0F, true, 1024, 8));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(192, 128, 1, 64, 4, 0.0F, true, 1024, 12));
   EXPECT_TRUE(kg::OwnerCommonGroupedDecode(256, 256, 1, 24, 4, 0.0F));
   EXPECT_TRUE(kg::OwnerCommonGroupedDecode(256, 256, 4, 24, 4, 0.0F));  // Qwen3.8-27B verify
   EXPECT_TRUE(kg::OwnerCommonGroupedDecode(256, 256, 8, 24, 4, 0.0F));  // Qwen3.8-27B DFlash2
@@ -11243,7 +11249,9 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4096, 4));
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4352, 4));  // long reads
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 8));
-  EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 12));  // cohort
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 12));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 16));
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 1));  // lone owner
   shape.softcap = 0.0F;
   for (const float bad : {0.0F, -1.0F, std::numeric_limits<float>::infinity(),
                           std::numeric_limits<float>::quiet_NaN()}) {
