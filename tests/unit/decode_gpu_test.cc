@@ -1590,7 +1590,17 @@ TEST_F(DecodeGpuTest, AffineFastVectorMatchesF32ReferenceAndIsRowInvariant) {
         const float gtol = 2.0e-3F * std::max(1.0F, std::fabs(gref[i]));
         ASSERT_NEAR(gfast[i], gref[i], gtol) << "glu mismatch at " << i;
       }
-      if (rows == 1) {
+      // Track 2AU: group == 64 at rows == 1 dispatches to direct-register exact-F32
+      // AffineBf16OffsetM1Kernel under kAutoRows (non-row-invariant); rows == 2..4
+      // stay on AffineVectorKernel and remain bit-invariant with each other.
+      if (group == 64 && rows == 1) {
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+          ASSERT_NEAR(fast[i], ref[i], 1e-4F * std::max(1.0F, std::fabs(ref[i])))
+              << "m1 plain mismatch at " << i;
+          ASSERT_NEAR(gfast[i], gref[i], 1e-4F * std::max(1.0F, std::fabs(gref[i])))
+              << "m1 glu mismatch at " << i;
+        }
+      } else if ((group == 64 && rows == 2) || (group != 64 && rows == 1)) {
         row0_plain_c1.assign(fast.begin(), fast.begin() + kOut);
         row0_glu_c1.assign(gfast.begin(), gfast.begin() + kOut);
       } else {
@@ -1601,6 +1611,185 @@ TEST_F(DecodeGpuTest, AffineFastVectorMatchesF32ReferenceAndIsRowInvariant) {
           ASSERT_EQ(std::bit_cast<std::uint32_t>(gfast[j]),
                     std::bit_cast<std::uint32_t>(row0_glu_c1[j]))
               << "glu row0 not bit-invariant at " << j;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, AffineBf16OffsetM1MatchesF32AndAffineVector) {
+  // Track 2AU (Rank 7): direct-register M=1 AffineBf16OffsetM1Kernel &
+  // AffineBf16OffsetM1MultiKernel covering kPlain, kGlu, kResidual (out-of-place
+  // and in-place y == c), N tails, K multiples of 64/128, and qwen3.8-27b-mlx
+  // shapes (5120x17408, 17408x5120, 6144x5120, 5120x6144).
+  struct Shape {
+    std::uint64_t k;
+    std::uint64_t n_total;
+    std::uint64_t first;
+    std::uint64_t out;
+    bool test_glu;
+    bool test_tiles;
+  };
+  const Shape shapes[] = {
+      {.k = 64, .n_total = 17, .first = 1, .out = 15, .test_glu = true, .test_tiles = false},
+      {.k = 128, .n_total = 49, .first = 1, .out = 48, .test_glu = true, .test_tiles = true},
+      {.k = 192, .n_total = 19, .first = 2, .out = 17, .test_glu = true, .test_tiles = false},
+      {.k = 512, .n_total = 5, .first = 1, .out = 3, .test_glu = true, .test_tiles = true},
+      {.k = 512, .n_total = 3, .first = 1, .out = 1, .test_glu = true, .test_tiles = true},
+      {.k = 2560, .n_total = 149, .first = 7, .out = 135, .test_glu = true, .test_tiles = true},
+      // Real qwen3.8-27b-mlx shapes:
+      {.k = 5120, .n_total = 17408, .first = 0, .out = 17408, .test_glu = true, .test_tiles = true},
+      {.k = 17408, .n_total = 5120, .first = 0, .out = 5120, .test_glu = false, .test_tiles = true},
+      {.k = 6144, .n_total = 5120, .first = 0, .out = 5120, .test_glu = false, .test_tiles = true},
+      {.k = 5120, .n_total = 6144, .first = 0, .out = 6144, .test_glu = false, .test_tiles = true},
+  };
+  for (const Shape& s : shapes) {
+    SCOPED_TRACE(std::format("K={} N={} first={}", s.k, s.out, s.first));
+    const auto wg = Upload(
+        MakeWeight(DecoderId::kAffineSplit, s.k, s.n_total, 1, rng_, false, 2, 128, 128, false, 64));
+    const Inputs x = MakeInputs(1, s.k, rng_);
+    const Inputs c_in = MakeInputs(1, s.out, rng_);
+    const Buffer y_f32(s.out * sizeof(float));
+    const Buffer y_m1(s.out * sizeof(float));
+    const Buffer y_res(s.out * sizeof(float));
+    const Buffer y_inplace(c_in.host);
+
+    ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                   .first = s.first,
+                                   .outputs = s.out,
+                                   .x = x.device->as<float>(),
+                                   .rows = 1,
+                                   .x_stride = x.stride,
+                                   .y = y_f32.as<float>(),
+                                   .y_stride = s.out,
+                                   .vector_path = decode::VectorPath::kF32},
+                                  nullptr)
+                    .has_value());
+    // Zero prepared scratch: confirms AffineBf16OffsetM1Kernel runs without AffinePrepareKernel.
+    ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                   .first = s.first,
+                                   .outputs = s.out,
+                                   .x = x.device->as<float>(),
+                                   .rows = 1,
+                                   .x_stride = x.stride,
+                                   .y = y_m1.as<float>(),
+                                   .y_stride = s.out,
+                                   .vector_path = decode::VectorPath::kAutoRows,
+                                   .bf16_input_truncation = true},
+                                  nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                   .first = s.first,
+                                   .outputs = s.out,
+                                   .x = x.device->as<float>(),
+                                   .rows = 1,
+                                   .x_stride = x.stride,
+                                   .y = y_res.as<float>(),
+                                   .y_stride = s.out,
+                                   .vector_path = decode::VectorPath::kAutoRows,
+                                   .c = c_in.device->as<float>(),
+                                   .c_stride = s.out,
+                                   .bf16_input_truncation = true},
+                                  nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                   .first = s.first,
+                                   .outputs = s.out,
+                                   .x = x.device->as<float>(),
+                                   .rows = 1,
+                                   .x_stride = x.stride,
+                                   .y = y_inplace.as<float>(),
+                                   .y_stride = s.out,
+                                   .vector_path = decode::VectorPath::kAutoRows,
+                                   .c = y_inplace.as<float>(),
+                                   .c_stride = s.out,
+                                   .bf16_input_truncation = true},
+                                  nullptr)
+                    .has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto ref = y_f32.Get<float>();
+    const auto m1 = y_m1.Get<float>();
+    const auto res = y_res.Get<float>();
+    const auto inpl = y_inplace.Get<float>();
+    const float k_scale = std::sqrt(std::max(1.0F, static_cast<float>(s.k) / 1024.0F));
+    for (std::uint64_t j = 0; j < s.out; ++j) {
+      const float tol = 1e-4F * k_scale * std::max(1.0F, std::fabs(ref[j]));
+      ASSERT_NEAR(m1[j], ref[j], tol) << "plain mismatch at " << j;
+      const float want_res = ref[j] + c_in.host[j];
+      const float rtol = 1e-4F * k_scale * std::max(1.0F, std::fabs(want_res));
+      ASSERT_NEAR(res[j], want_res, rtol) << "residual mismatch at " << j;
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(inpl[j]), std::bit_cast<std::uint32_t>(res[j]))
+          << "in-place residual not bit-exact at " << j;
+    }
+
+    if (s.test_tiles) {
+      const std::uint64_t prep_bytes = decode::AffinePreparedBytes(s.k, 1, 1);
+      const Buffer prep(prep_bytes);
+      const Buffer y_tiles(s.out * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = s.first,
+                                     .outputs = s.out,
+                                     .x = x.device->as<float>(),
+                                     .rows = 1,
+                                     .x_stride = x.stride,
+                                     .y = y_tiles.as<float>(),
+                                     .y_stride = s.out,
+                                     .scratch = prep.as<void>(),
+                                     .scratch_bytes = prep_bytes,
+                                     .vector_path = decode::VectorPath::kTiles},
+                                    nullptr)
+                      .has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto tiles = y_tiles.Get<float>();
+      for (std::uint64_t j = 0; j < s.out; ++j) {
+        const float tol = 2e-4F * k_scale * std::max(1.0F, std::fabs(tiles[j]));
+        ASSERT_NEAR(m1[j], tiles[j], tol) << "vs kTiles mismatch at " << j;
+      }
+    }
+
+    if (s.test_glu) {
+      const auto wu = Upload(
+          MakeWeight(DecoderId::kAffineSplit, s.k, s.n_total, 1, rng_, false, 2, 128, 128, false,
+                     64));
+      for (const ir::GluKind kind : {ir::GluKind::kSwiGlu, ir::GluKind::kGeGluTanh}) {
+        const Buffer yg_ref(s.out * sizeof(float));
+        const Buffer yg_m1(s.out * sizeof(float));
+        ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                          .gate_first = s.first,
+                                          .up = wu->weight(),
+                                          .up_first = s.first,
+                                          .outputs = s.out,
+                                          .glu = {.kind = kind},
+                                          .x = x.device->as<float>(),
+                                          .rows = 1,
+                                          .x_stride = x.stride,
+                                          .y = yg_ref.as<float>(),
+                                          .y_stride = s.out,
+                                          .vector_path = decode::VectorPath::kF32},
+                                         nullptr)
+                        .has_value());
+        ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                          .gate_first = s.first,
+                                          .up = wu->weight(),
+                                          .up_first = s.first,
+                                          .outputs = s.out,
+                                          .glu = {.kind = kind},
+                                          .x = x.device->as<float>(),
+                                          .rows = 1,
+                                          .x_stride = x.stride,
+                                          .y = yg_m1.as<float>(),
+                                          .y_stride = s.out,
+                                          .vector_path = decode::VectorPath::kAutoRows,
+                                          .bf16_input_truncation = true},
+                                         nullptr)
+                        .has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gref = yg_ref.Get<float>();
+        const auto gm1 = yg_m1.Get<float>();
+        for (std::uint64_t j = 0; j < s.out; ++j) {
+          const float tol = 3e-3F * k_scale * std::max(1.0F, std::fabs(gref[j]));
+          ASSERT_NEAR(gm1[j], gref[j], tol) << "glu mismatch at " << j;
         }
       }
     }
@@ -6364,8 +6553,10 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup64Bf16MatchesSeparate) {
         sp.y_stride = outs[i];
         sp.scratch = scratch.as<void>();
         sp.scratch_bytes = scratch_bytes;
-        sp.vector_path = (arch_ == 121) ? decode::VectorPath::kTiles : decode::VectorPath::kAutoRows;
-        if (require_bit_exact && arch_ == 121) {
+        const bool m1_direct = (rows == 1 && decoder == DecoderId::kAffineSplit);
+        sp.vector_path =
+            (arch_ == 121 && !m1_direct) ? decode::VectorPath::kTiles : decode::VectorPath::kAutoRows;
+        if (require_bit_exact && arch_ == 121 && !m1_direct) {
           sp.vector_split = 1;
           sp.vector_cluster = 1;
         }

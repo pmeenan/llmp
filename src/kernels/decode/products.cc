@@ -439,7 +439,7 @@ Status RunVector(const Product& p, Stream stream) {
     const bool supports_c =
         id == DecoderId::kFp8ScaledSplit || id == DecoderId::kMxfp8Split ||
         id == DecoderId::kMxfp8Atoms || id == DecoderId::kNvfp4Split ||
-        id == DecoderId::kNvfp4Atoms;
+        id == DecoderId::kNvfp4Atoms || id == DecoderId::kAffineSplit;
     if (!supports_c) {
       return Refused("vector: residual epilogue unsupported for this decoder");
     }

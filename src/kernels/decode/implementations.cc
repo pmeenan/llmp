@@ -1518,10 +1518,17 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kPreparedQ8Product) &&
             id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
-        if (static_cast<Template>(j) == Template::kVectorAdd && id != DecoderId::kFp8ScaledSplit &&
-            id != DecoderId::kMxfp8Split && id != DecoderId::kMxfp8Atoms &&
-            id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
-          continue;
+        if (static_cast<Template>(j) == Template::kVectorAdd) {
+          if (id == DecoderId::kAffineSplit) {
+            t.push_back(
+                Declare({.tmpl = Template::kVectorAdd, .gate = id, .up = id, .by_rows = true}));
+            continue;
+          }
+          if (id != DecoderId::kFp8ScaledSplit && id != DecoderId::kMxfp8Split &&
+              id != DecoderId::kMxfp8Atoms && id != DecoderId::kNvfp4Split &&
+              id != DecoderId::kNvfp4Atoms)
+            continue;
+        }
         if (static_cast<Template>(j) == Template::kVectorMulti) {
           if (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) {
             t.push_back(
@@ -1613,7 +1620,7 @@ Implementation Declaration(const Declared& d) {
       break;
     case Template::kVectorAdd:
       c.op = operation = ir::Fused(ir::FusedKind::kMatMulAdd);
-      c.shape.max_rows = kMaxVectorRows;
+      c.shape.max_rows = (d.bound.gate == DecoderId::kAffineSplit) ? 1U : kMaxVectorRows;
       c.accepts = &AcceptsVectorAdd<&AcceptsVector>;
       c.priority = 3;
       break;

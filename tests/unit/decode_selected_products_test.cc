@@ -307,10 +307,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // prepared; nv4bias: the GLU form); + 1 the affine split fused prefill
   // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED); + 2 the affine split and
   // permuted_split merged sibling projections (kVectorMulti); + 2 Q1_0 and
-  // PQ2_0 prepared Q8 products (kPreparedQ8Product).
+  // PQ2_0 prepared Q8 products (kPreparedQ8Product); + 1 affine split M=1
+  // fused residual (kVectorAdd.rows, Track 2AU).
   ASSERT_EQ(implementations.size(),
             static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
-                2 - no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
+                2 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_add.affine.split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.q1_0.ggml_blocks"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.prepare_q8_rows.q1_0.ggml_blocks"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.pq2_0.ggml_blocks"));
@@ -349,8 +351,9 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // affine.split's six templates (with the prefill GEMM, F11-2a, and fused
   // prefill SwiGLU, F12-MLX-SPEED) and its mixed GLU, and
   // affine.permuted_split's five (D-133), and each one's vector and vector_glu tiles by rows
-  // (DevThresh), plus affine.split's merged sibling projections (kVectorMulti).
-  EXPECT_EQ((*affine_source)->Implementations().size(), 18U);
+  // (DevThresh), plus affine.split's merged sibling projections (kVectorMulti)
+  // and M=1 fused residual (kVectorAdd.rows, Track 2AU).
+  EXPECT_EQ((*affine_source)->Implementations().size(), 19U);
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.permuted_split"));
