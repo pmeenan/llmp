@@ -594,8 +594,9 @@ struct PleMixLayout {
                  static_cast<std::uint64_t>(rows) * sizeof(float));
   }
   std::uint64_t gate() const {
-    return Align(normalized() + (static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hc) *
-                                 static_cast<std::uint64_t>(rows) * sizeof(float)));
+    return Align(normalized() +
+                 (static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hc) *
+                  static_cast<std::uint64_t>(rows) * sizeof(float)));
   }
   std::uint64_t bytes() const {
     return Align(gate() + (static_cast<std::uint64_t>(hc) * static_cast<std::uint64_t>(rows) *
@@ -943,8 +944,17 @@ inline constexpr std::string_view kAddRmsNormMulBf16ElideName = "llmp.add_rms_no
 inline constexpr std::string_view kAddRmsNormMulF16Name = "llmp.add_rms_norm_mul_f16";
 inline constexpr std::string_view kAddRmsNormMulF16ElideName = "llmp.add_rms_norm_mul_f16.elide";
 
-// Q35-MLX-PF4: llmp.sigmoid_mul: pair ggml.unary (sigmoid) + ggml.mul
+// Q35-MLX-PF4 / t2bk: llmp.sigmoid_mul: pair ggml.unary (sigmoid) + ggml.mul
 // (when sigmoid has mul as its sole reader) into one vectorized float4 launch.
+// Also accepts a 2D-collapsible row-contiguous F32 view for the sigmoid gate
+// (e.g. interleaved [q, gate] output from Q projection), eliminating the
+// 100 MB cudaMemcpy2DAsync per full-attention layer.
+struct Strided2dF32 {
+  std::int64_t row_elems = 0;
+  std::int64_t rows = 0;
+  std::size_t pitch = 0;
+};
+std::optional<Strided2dF32> CollapseStrided2dF32(const ggml_tensor* t);
 bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul);
 std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const ggml_tensor* mul);
 std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_tensor* sig,

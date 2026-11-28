@@ -412,12 +412,11 @@ bool IsMulMatIdQCompactRelu2(const ggml_tensor* up) {
   const auto* source = up->src[1];
   const auto* ids = up->src[2];
   const std::int64_t tokens = source->ne[2];
-  if (weights->type != GGML_TYPE_IQ2_XXS || weights->ne[0] < 256 ||
-      weights->ne[0] % 256 != 0 || weights->ne[1] < 128 || weights->ne[1] % 128 != 0 ||
-      weights->ne[2] < 1 || weights->ne[2] > 1024 || weights->ne[3] != 1 ||
-      source->ne[0] != weights->ne[0] || source->ne[1] != 1 ||
-      tokens < kDsv4StagePairMinRows || tokens > kDsv4StageMaxRows || source->ne[3] != 1 ||
-      ids->ne[0] < 1 || ids->ne[0] >= 1024 || ids->ne[0] > weights->ne[2] ||
+  if (weights->type != GGML_TYPE_IQ2_XXS || weights->ne[0] < 256 || weights->ne[0] % 256 != 0 ||
+      weights->ne[1] < 128 || weights->ne[1] % 128 != 0 || weights->ne[2] < 1 ||
+      weights->ne[2] > 1024 || weights->ne[3] != 1 || source->ne[0] != weights->ne[0] ||
+      source->ne[1] != 1 || tokens < kDsv4StagePairMinRows || tokens > kDsv4StageMaxRows ||
+      source->ne[3] != 1 || ids->ne[0] < 1 || ids->ne[0] >= 1024 || ids->ne[0] > weights->ne[2] ||
       ids->ne[1] != tokens || ids->ne[2] != 1 || ids->ne[3] != 1) {
     return false;
   }
@@ -471,9 +470,8 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
     }
     up = glu->src[1];
   } else if (glu->op == GGML_OP_CUSTOM && LlmpOpOf(glu) == LlmpOp::kRelu2) {
-    if (glu->src[0] == nullptr || down->src[2] != glu->src[0]->src[2] ||
-        down->op_params[3] != 0 || !IsMmqD4Type(down->src[0]->type) ||
-        !MulMatIdQCompactRelu2Fits(glu->src[0], glu)) {
+    if (glu->src[0] == nullptr || down->src[2] != glu->src[0]->src[2] || down->op_params[3] != 0 ||
+        !IsMmqD4Type(down->src[0]->type) || !MulMatIdQCompactRelu2Fits(glu->src[0], glu)) {
       return false;
     }
     up = glu->src[0];
@@ -2223,6 +2221,28 @@ std::expected<void, KernelFailure> CheckAddSoftplusMul(const ggml_tensor* add,
   return {};
 }
 
+std::optional<Strided2dF32> CollapseStrided2dF32(const ggml_tensor* t) {
+  if (t == nullptr || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) return std::nullopt;
+  int dims = 0;
+  std::int64_t ne[4] = {1, 1, 1, 1};
+  std::size_t nb[4] = {sizeof(float), 0, 0, 0};
+  for (int d = 0; d < 4; ++d) {
+    if (t->ne[d] > 1) {
+      if (dims > 0 && t->nb[d] == static_cast<std::size_t>(ne[dims - 1]) * nb[dims - 1]) {
+        ne[dims - 1] *= t->ne[d];
+      } else {
+        ne[dims] = t->ne[d];
+        nb[dims] = t->nb[d];
+        ++dims;
+      }
+    }
+  }
+  if (dims != 2 || nb[0] != sizeof(float) || (nb[1] % sizeof(float)) != 0 ||
+      nb[1] < static_cast<std::size_t>(ne[0]) * sizeof(float))
+    return std::nullopt;
+  return Strided2dF32{.row_elems = ne[0], .rows = ne[1], .pitch = nb[1]};
+}
+
 bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul) {
   if (sig == nullptr || mul == nullptr || sig->op != GGML_OP_UNARY ||
       ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
@@ -2230,18 +2250,30 @@ bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul) {
     return false;
   const ggml_tensor* g = sig->src[0];
   const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
-  return g != nullptr && x != nullptr && g->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
-         sig->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && ggml_is_contiguous(g) &&
-         ggml_is_contiguous(x) && ggml_is_contiguous(mul) && ggml_are_same_shape(g, x) &&
-         ggml_are_same_shape(x, mul) && ggml_nelements(mul) > 0 && ggml_nelements(mul) <= INT32_MAX;
+  if (g == nullptr || x == nullptr || g->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+      sig->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+      !ggml_is_contiguous(mul) || !ggml_are_same_shape(x, mul) || ggml_nelements(mul) <= 0 ||
+      ggml_nelements(mul) > INT32_MAX)
+    return false;
+  if (ggml_is_contiguous(g) && ggml_are_same_shape(g, x)) return true;
+  return CollapseStrided2dF32(g).has_value() && ggml_nelements(g) == ggml_nelements(x);
 }
 
 std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const ggml_tensor* mul) {
-  if (auto checked = CheckUnary(sig); !checked) return checked;
+  if (sig == nullptr || mul == nullptr)
+    return Rejected("llmp.sigmoid_mul requires sigmoid and mul nodes");
+  const ggml_tensor* g = sig->src[0];
+  if (g != nullptr && ggml_is_contiguous(g)) {
+    if (auto checked = CheckUnary(sig); !checked) return checked;
+  } else {
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+        !detail::IsF32(sig) || !detail::IsF32(g) || !detail::Bound(g) || !detail::AllSane({g}) ||
+        !detail::Current(g) || !detail::Aligned(g, sizeof(float)))
+      return Rejected("llmp.sigmoid_mul strided gate requires a bound aligned F32 view");
+  }
   if (auto checked = CheckBinary(mul, GGML_OP_MUL); !checked) return checked;
   if (!SigmoidMulPairs(sig, mul))
-    return Rejected("llmp.sigmoid_mul requires contiguous F32 sigmoid and mul of matching shape");
-  const ggml_tensor* g = sig->src[0];
+    return Rejected("llmp.sigmoid_mul requires contiguous or 2D-strided F32 sigmoid and mul");
   const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
   if (detail::Overlap(mul, g) || detail::Overlap(mul, x))
     return Rejected("llmp.sigmoid_mul output overlaps an operand");
@@ -2270,9 +2302,8 @@ std::expected<void, KernelFailure> CheckSigmoidMulBf16(const ggml_tensor* sig,
 
 bool DualRmsNormConcatBf16Pairs(const ggml_tensor* dual, const ggml_tensor* bf16) {
   return dual != nullptr && bf16 != nullptr && LlmpOpOf(dual) == LlmpOp::kDualRmsNormConcat &&
-         LlmpOpOf(bf16) == LlmpOp::kBf16 && bf16->src[0] == dual &&
-         bf16->type == GGML_TYPE_BF16 && ggml_is_contiguous(bf16) &&
-         ggml_are_same_shape(bf16, dual);
+         LlmpOpOf(bf16) == LlmpOp::kBf16 && bf16->src[0] == dual && bf16->type == GGML_TYPE_BF16 &&
+         ggml_is_contiguous(bf16) && ggml_are_same_shape(bf16, dual);
 }
 
 std::expected<void, KernelFailure> CheckDualRmsNormConcatBf16(const ggml_tensor* dual,

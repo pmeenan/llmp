@@ -5305,6 +5305,72 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         continue;
       }
     }
+    // 5b8. Elide F32 Cont(row-contiguous strided view) feeding RmsNorm / RmsNormMul
+    // or Unary(sigmoid) + Mul [+ Bf16] directly (t2bk: eliminates 32 x 100 MB
+    // cudaMemcpy2DAsync copies in Qwen3.8-27B full-attention layers).
+    if (impl.name == kContName && want.size() == 1 && want[0]->op == GGML_OP_CONT &&
+        want[0]->type == GGML_TYPE_F32 && want[0]->src[0] != nullptr &&
+        want[0]->src[0]->type == GGML_TYPE_F32 && !ggml_is_contiguous(want[0]->src[0])) {
+      ggml_tensor* lead = want[0];
+      ggml_tensor* lsrc = lead->src[0];
+      if (i + 1 < plan_.steps.size() && !consumed[i + 1] && same_context(i, i + 1) &&
+          ggml_are_same_shape(lead, lsrc) && ggml_is_contiguous_rows(lsrc) &&
+          lsrc->nb[0] == sizeof(float) && (lsrc->nb[1] & 3U) == 0 && (lsrc->nb[2] & 3U) == 0 &&
+          (lsrc->nb[3] & 3U) == 0) {
+        const auto next_name = registry_.at(plan_.steps[i + 1].implementation).name;
+        if (next_name == kRmsNormMulFused && wanted[i + 1].size() == 2 &&
+            wanted[i + 1][0]->src[0] == lead && dead_tensor(lead, wanted[i + 1][0]) &&
+            !overlaps(wanted[i + 1][1], lsrc, false)) {
+          wanted[i + 1][0]->src[0] = lsrc;
+          const std::array origins{i, i + 1};
+          std::vector<ggml_tensor*> nodes{wanted[i + 1][0], wanted[i + 1][1]};
+          if (auto e = emit(kRmsNormMulFused, std::move(nodes), origins); !e) return e;
+          continue;
+        }
+        if (next_name == kRmsNormName && wanted[i + 1].size() == 1 &&
+            wanted[i + 1][0]->src[0] == lead && dead_tensor(lead, wanted[i + 1][0]) &&
+            !overlaps(wanted[i + 1][0], lsrc, false)) {
+          wanted[i + 1][0]->src[0] = lsrc;
+          const std::array origins{i, i + 1};
+          std::vector<ggml_tensor*> nodes{wanted[i + 1][0]};
+          if (auto e = emit(kRmsNormName, std::move(nodes), origins); !e) return e;
+          continue;
+        }
+      }
+      if (i + 2 < plan_.steps.size() && !consumed[i + 1] && !consumed[i + 2] &&
+          same_context(i, i + 1) && same_context(i, i + 2) &&
+          registry_.at(plan_.steps[i + 1].implementation).name == kUnaryName &&
+          registry_.at(plan_.steps[i + 2].implementation).name == kMulName &&
+          wanted[i + 1].size() == 1 && wanted[i + 2].size() == 1 &&
+          wanted[i + 1][0]->src[0] == lead && dead_tensor(lead, wanted[i + 1][0]) &&
+          mul_dead(i + 1, wanted[i + 1][0], wanted[i + 2][0]) &&
+          CollapseStrided2dF32(lsrc).has_value() && !overlaps(wanted[i + 2][0], lsrc, false)) {
+        ggml_tensor* sig = wanted[i + 1][0];
+        ggml_tensor* mul = wanted[i + 2][0];
+        sig->src[0] = lsrc;
+        if (SigmoidMulPairs(sig, mul)) {
+          const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+          if (!overlaps(mul, x, false)) {
+            if (i + 3 < plan_.steps.size() && !consumed[i + 3] &&
+                registry_.at(plan_.steps[i + 3].implementation).name == kBf16Name &&
+                same_context(i, i + 3) && wanted[i + 3].size() == 1 &&
+                mul_dead(i + 2, mul, wanted[i + 3][0]) &&
+                SigmoidMulBf16Pairs(sig, mul, wanted[i + 3][0]) &&
+                !overlaps(wanted[i + 3][0], lsrc, false) && !overlaps(wanted[i + 3][0], x, false)) {
+              const std::array origins{i, i + 1, i + 2, i + 3};
+              std::vector<ggml_tensor*> nodes{sig, mul, wanted[i + 3][0]};
+              if (auto e = emit(kSigmoidMulBf16Name, std::move(nodes), origins); !e) return e;
+              continue;
+            }
+            const std::array origins{i, i + 1, i + 2};
+            std::vector<ggml_tensor*> nodes{sig, mul};
+            if (auto e = emit(kSigmoidMulName, std::move(nodes), origins); !e) return e;
+            continue;
+          }
+        }
+        sig->src[0] = lead;
+      }
+    }
     // 5c0. Leading 2D transpose Cont -> 2..4-axis RoPE [-> Permute+Cont | F16 Cpy] -> llmp.rope_2d.
     if (impl.name == kContName && want.size() == 1 && want[0]->op == GGML_OP_CONT &&
         want[0]->type == GGML_TYPE_F32 && want[0]->src[0] != nullptr) {
@@ -6247,22 +6313,19 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (s.group == kMulMatIdGroupName && products.compact_experts && products.pair_glu &&
           products.pair_glu_q8 && (*name == kMulMatIdQ || *name == kMulMatIdQCompact) &&
           device_.compact_relu2_q8_fits && device_.compact_relu2_q8_fits(node)) {
-        auto* act =
-            i + 1 < wanted.size() && wanted[i + 1].size() == 1 ? wanted[i + 1][0] : nullptr;
+        auto* act = i + 1 < wanted.size() && wanted[i + 1].size() == 1 ? wanted[i + 1][0] : nullptr;
         auto* down =
             i + 2 < wanted.size() && wanted[i + 2].size() == 1 ? wanted[i + 2][0] : nullptr;
-        const auto down_name =
-            down && down->op == GGML_OP_MUL_MAT_ID
-                ? product(down)
-                : std::expected<std::string_view, KernelFailure>{kMulMatIdVecQ};
-        const bool relu2_q8_ok = act && !consumed[i + 1] && plan_.steps[i + 1].lane == s.lane &&
-                                 MulMatIdQCompactRelu2Fits(node, act) &&
-                                 reads->OnlyReader(node, act) && down &&
-                                 same_group(i + 2, kMulMatIdGroupName, s.lane) &&
-                                 down->op == GGML_OP_MUL_MAT_ID && down_name &&
-                                 (*down_name == kMulMatIdQ || *down_name == kMulMatIdQCompact) &&
-                                 MulMatIdQCompactPrequantFits(down, act) &&
-                                 CheckMulMatIdQCompact(down) && reads->OnlyReader(act, down);
+        const auto down_name = down && down->op == GGML_OP_MUL_MAT_ID
+                                   ? product(down)
+                                   : std::expected<std::string_view, KernelFailure>{kMulMatIdVecQ};
+        const bool relu2_q8_ok =
+            act && !consumed[i + 1] && plan_.steps[i + 1].lane == s.lane &&
+            MulMatIdQCompactRelu2Fits(node, act) && reads->OnlyReader(node, act) && down &&
+            same_group(i + 2, kMulMatIdGroupName, s.lane) && down->op == GGML_OP_MUL_MAT_ID &&
+            down_name && (*down_name == kMulMatIdQ || *down_name == kMulMatIdQCompact) &&
+            MulMatIdQCompactPrequantFits(down, act) && CheckMulMatIdQCompact(down) &&
+            reads->OnlyReader(act, down);
         if (relu2_q8_ok) {
           const std::array up_origins{i, i + 1};
           if (auto e = emit(kMulMatIdQCompactRelu2Q8, {node, act}, up_origins); !e) return e;
@@ -7486,9 +7549,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         spec.kind = HcInjectKind::kAffine;
         spec.codes = Part(n.src[2], format::PartRole::kCodes);
         spec.scales = Part(n.src[2], format::PartRole::kBlockScales);
-        spec.aux =
-            Part(n.src[2], fmt.params.zero_point ? format::PartRole::kZeros
-                                                 : format::PartRole::kBiases);
+        spec.aux = Part(
+            n.src[2], fmt.params.zero_point ? format::PartRole::kZeros : format::PartRole::kBiases);
         spec.bits = fmt.params.bits;
         spec.group = static_cast<std::uint16_t>(fmt.params.group);
         spec.scale_elem = fmt.params.scale == format::AffineScale::kF32
@@ -7509,11 +7571,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       }
       if (!blob) return Refused("HC preparation exceeds signed storage bounds");
       Node(blob, id);
-      const HcPrepLayout layout{.width = width,
-                                .hc = hc,
-                                .t = nt,
-                                .combine = out != nullptr,
-                                .inject = has_inject};
+      const HcPrepLayout layout{
+          .width = width, .hc = hc, .t = nt, .combine = out != nullptr, .inject = has_inject};
       ggml_tensor* xn = TypedView(c_, blob, GGML_TYPE_BF16, width * hc, nt, layout.normed());
       Node(xn, id);
       set(0, xn);

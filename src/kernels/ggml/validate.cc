@@ -60,8 +60,8 @@ std::expected<void, KernelFailure> CheckNormSource(const ggml_tensor* norm) {
   if (AnyEmpty({norm, norm->src[0]}) || !Extent(norm->src[0])) {
     return Rejected("rms_norm over an empty or unmeasurable tensor");
   }
-  if (!ggml_are_same_shape(norm, norm->src[0]) || !Packed(norm->src[0])) {
-    return Rejected("rms_norm over a packed F32 tensor of its own shape");
+  if (!ggml_are_same_shape(norm, norm->src[0]) || !ggml_is_contiguous_rows(norm->src[0])) {
+    return Rejected("rms_norm over a row-contiguous F32 tensor of its own shape");
   }
   // The kernels index with 32-bit arithmetic, and step a row's column
   // index by up to 1,024 past its last element (norm.cu).
@@ -350,7 +350,8 @@ std::expected<void, KernelFailure> CheckRmsNorm(const ggml_tensor* norm) {
   if (!Bound(norm) || !ggml_is_contiguous(norm) || !Aligned(norm, sizeof(float))) {
     return Rejected("rms_norm writes an aligned, contiguous F32 tensor");
   }
-  if (!AllCurrent({norm, norm->src[0]}) || !Disjoint(norm, norm->src[0], /*in_place=*/true)) {
+  if (!AllCurrent({norm, norm->src[0]}) ||
+      !Disjoint(norm, norm->src[0], /*in_place=*/Packed(norm->src[0]))) {
     return Rejected("a stale view, or an output overlapping the input other than in place");
   }
   return {};
@@ -399,7 +400,7 @@ std::expected<void, KernelFailure> CheckRmsNormMul(const ggml_tensor* norm,
     return Rejected("the weight shares the norm's storage, which the fused kernel never writes");
   }
   if (!AllCurrent({norm, norm->src[0], mul, weight}) ||
-      !Disjoint(mul, norm->src[0], /*in_place=*/true) ||
+      !Disjoint(mul, norm->src[0], /*in_place=*/Packed(norm->src[0])) ||
       !Disjoint(mul, weight, /*in_place=*/true)) {
     return Rejected("a stale view, or a product overlapping an operand other than in place");
   }

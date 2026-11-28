@@ -402,12 +402,11 @@ struct Case {
 };
 // K covers the two-pass quantization below 16,384 and past 32,768 and the
 // one-pass kernel between (fp4_quant.cu).
-constexpr std::array kCases = {Case{1024, 512, 1, 1024},    Case{17408, 768, 1, 17408},
-                               Case{5120, 132, 2, 5120},    Case{17408, 768, 3, 17408},
-                               Case{17408, 768, 4, 17408},  Case{1024, 512, 33, 1024},
-                               Case{5120, 1024, 300, 5184}, Case{12288, 256, 65, 12288},
-                               Case{17408, 768, 129, 17408}, Case{36864, 128, 7, 36864},
-                               Case{256, 128, 4097, 256}};
+constexpr std::array kCases = {
+    Case{1024, 512, 1, 1024},    Case{17408, 768, 1, 17408},  Case{5120, 132, 2, 5120},
+    Case{17408, 768, 3, 17408},  Case{17408, 768, 4, 17408},  Case{1024, 512, 33, 1024},
+    Case{5120, 1024, 300, 5184}, Case{12288, 256, 65, 12288}, Case{17408, 768, 129, 17408},
+    Case{36864, 128, 7, 36864},  Case{256, 128, 4097, 256}};
 
 TEST_F(Fp4GemmTest, PlainResidualAndPreparedAreTheGgmlGemm) {
   if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
@@ -771,8 +770,7 @@ TEST_F(Fp4GemmTest, Bf16OutputAndBf16GluMatchF32Reference) {
 TEST_F(Fp4GemmTest, RmsNormPrepareFp4MatchesSeparateNormAndPrepare) {
   if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
   std::mt19937 rng(91);
-  for (const std::uint64_t k :
-       {std::uint64_t{256}, std::uint64_t{5120}, std::uint64_t{12288}}) {
+  for (const std::uint64_t k : {std::uint64_t{256}, std::uint64_t{5120}, std::uint64_t{12288}}) {
     constexpr std::uint64_t rows = 33;
     constexpr float eps = 1e-6F;
     const auto x_host = Values(k * rows, rng);
@@ -867,6 +865,63 @@ TEST_F(Fp4GemmTest, DecodeQuantizeBitExactAgainstReference) {
         }
       }
     }
+  }
+}
+
+TEST_F(Fp4GemmTest, OnePassQuantizeAndGluBf16AreBitExactAtK16384AndK17408) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(131);
+  constexpr std::uint64_t rows = 20;
+  for (const std::uint64_t k : {std::uint64_t{16384}, std::uint64_t{17408}}) {
+    SCOPED_TRACE(std::format("k {}", k));
+    auto gate_raw = Values(k * rows, rng);
+    auto up_raw = Values(k * rows, rng);
+    // Inject an all-zero 16-element block in row 0 to exercise the zero-block fast path.
+    for (std::size_t i = 32; i < 48; ++i) {
+      gate_raw[i] = 0.0f;
+      up_raw[i] = 0.0f;
+    }
+    std::vector<std::uint16_t> gate_b(gate_raw.size()), up_b(up_raw.size());
+    std::vector<float> gate_f(gate_raw.size()), up_f(up_raw.size());
+    for (std::size_t i = 0; i < gate_raw.size(); ++i) {
+      gate_b[i] = FloatToBf16Rne(gate_raw[i]);
+      up_b[i] = FloatToBf16Rne(up_raw[i]);
+      gate_f[i] = Bf16ToFloat(gate_b[i]);
+      up_f[i] = Bf16ToFloat(up_b[i]);
+    }
+    const float* d_gate_f = Upload(gate_f);
+    const float* d_up_f = Upload(up_f);
+    const std::uint16_t* d_gate_b = Upload(gate_b);
+    const std::uint16_t* d_up_b = Upload(up_b);
+    const fp4::RowsLayout ql{.k = k, .rows = rows};
+    const auto poison = std::vector<std::uint8_t>(ql.bytes(), 0xA5);
+    auto* d_f32 = Upload(poison);
+    auto* d_bf16 = Upload(poison);
+    ASSERT_EQ(
+        fp4::GluQuantize(llmp::kernels::decode::fp8::GluForm::kSwiGlu, 0.0f, 0.0f, d_gate_f, k,
+                         d_up_f, k, static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(k),
+                         nullptr, d_f32 + ql.codes(), d_f32 + ql.scales(),
+                         reinterpret_cast<float*>(d_f32 + ql.row_scales()), nullptr),
+        0);
+    ASSERT_EQ(fp4::GluQuantizeBf16(llmp::kernels::decode::fp8::GluForm::kSwiGlu, 0.0f, 0.0f,
+                                   d_gate_b, k, d_up_b, k, static_cast<std::uint32_t>(rows),
+                                   static_cast<std::uint32_t>(k), nullptr, d_bf16 + ql.codes(),
+                                   d_bf16 + ql.scales(),
+                                   reinterpret_cast<float*>(d_bf16 + ql.row_scales()), nullptr),
+              0);
+    const auto got_f32 = Get<std::uint8_t>(d_f32, ql.bytes());
+    const auto got_bf16 = Get<std::uint8_t>(d_bf16, ql.bytes());
+    EXPECT_EQ(
+        std::memcmp(got_f32.data() + ql.codes(), got_bf16.data() + ql.codes(), rows * (k / 2)), 0)
+        << "codes mismatch";
+    EXPECT_EQ(
+        std::memcmp(got_f32.data() + ql.scales(), got_bf16.data() + ql.scales(), ql.scale_bytes()),
+        0)
+        << "scales mismatch";
+    EXPECT_EQ(std::memcmp(got_f32.data() + ql.row_scales(), got_bf16.data() + ql.row_scales(),
+                          fp4::PaddedRows(rows) * 4),
+              0)
+        << "row_scales mismatch";
   }
 }
 

@@ -1653,7 +1653,8 @@ TEST_F(GgmlOpsValidateTest, TransformerPostPlanFusionsValidateAndRejectInvalidOp
     auto* fc2_erf = Bound(ggml_mul_mat(context(), w2, gelu_erf));
     auto* add2_erf = Bound(ggml_add(context(), fc2_erf, b2));
     EXPECT_TRUE(kg::CheckBiasGeluMulMatBias(add1, gelu_erf, fc2_erf, add2_erf).has_value());
-    // MlpGeluF16 must reject GELU_ERF (D-126 requires explicit kGeluTanhApprox -> GGML_UNARY_OP_GELU).
+    // MlpGeluF16 must reject GELU_ERF (D-126 requires explicit kGeluTanhApprox ->
+    // GGML_UNARY_OP_GELU).
     Rejected(kg::CheckMlpGeluF16(fc1, add1, gelu_erf, fc2_erf, add2_erf));
 
     auto* gelu_tanh = Bound(ggml_gelu(context(), add1));
@@ -1694,6 +1695,47 @@ TEST_F(GgmlOpsValidateTest, TransformerPostPlanFusionsValidateAndRejectInvalidOp
     auto* self_t2 = Bound(ggml_cont(context(), ggml_permute(context(), self_add, 1, 2, 0, 3)));
     Rejected(kg::CheckTransposeAddTranspose(t1, self_add, self_t2));
   }
+}
+
+TEST_F(GgmlValidateTest, StridedRmsNormAndStridedSigmoidMulValidation) {
+  namespace kg = llmp::kernels::ggml;
+  // Interleaved [q(256), gate(256)] per head across 24 heads, 4 rows.
+  constexpr std::int64_t kDim = 256;
+  constexpr std::int64_t kNumHeads = 24;
+  constexpr std::int64_t kRows = 4;
+  ggml_tensor* q_full = F32(kDim * 2 * kNumHeads, kRows);
+  ggml_tensor* q_view = ggml_view_3d(context(), q_full, kDim, kNumHeads, kRows, kDim * 2 * 4,
+                                     kDim * 2 * kNumHeads * 4, 0);
+  ggml_tensor* q_norm = Bound(ggml_rms_norm(context(), q_view, 1e-6f));
+  ggml_tensor* w = F32(kDim);
+  EXPECT_TRUE(CheckRmsNorm(q_norm).has_value());
+  EXPECT_TRUE(CheckRmsNormMul(q_norm, Bound(ggml_mul(context(), q_norm, w))).has_value());
+  // In-place RmsNorm on a strided view must be rejected.
+  ggml_tensor* in_place_strided = ggml_rms_norm(context(), q_view, 1e-6f);
+  TensorArena::Bind(in_place_strided, reinterpret_cast<std::uintptr_t>(q_view->data));
+  Rejected(CheckRmsNorm(in_place_strided));
+
+  // Strided 2D-collapsible gate into SigmoidMul.
+  ggml_tensor* gate_view = ggml_view_3d(context(), q_full, kDim, kNumHeads, kRows, kDim * 2 * 4,
+                                        kDim * 2 * kNumHeads * 4, kDim * 4);
+  const auto collapsed = kg::CollapseStrided2dF32(gate_view);
+  ASSERT_TRUE(collapsed.has_value());
+  EXPECT_EQ(collapsed->row_elems, kDim);
+  EXPECT_EQ(collapsed->rows, kNumHeads * kRows);
+  EXPECT_EQ(collapsed->pitch, static_cast<std::size_t>(kDim * 2 * 4));
+  ggml_tensor* sig = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_F32, kDim * kNumHeads, kRows));
+  sig->op = GGML_OP_UNARY;
+  sig->op_params[0] = static_cast<std::int32_t>(GGML_UNARY_OP_SIGMOID);
+  sig->src[0] = gate_view;
+  ggml_tensor* att = F32(kDim * kNumHeads, kRows);
+  ggml_tensor* mul = Bound(ggml_mul(context(), att, sig));
+  EXPECT_TRUE(kg::SigmoidMulPairs(sig, mul));
+  EXPECT_TRUE(kg::CheckSigmoidMul(sig, mul).has_value());
+  // Overlapping output with q_full must be rejected.
+  const auto old_mul = mul->data;
+  TensorArena::Bind(mul, reinterpret_cast<std::uintptr_t>(q_full->data));
+  Rejected(kg::CheckSigmoidMul(sig, mul));
+  TensorArena::Bind(mul, reinterpret_cast<std::uintptr_t>(old_mul));
 }
 
 }  // namespace

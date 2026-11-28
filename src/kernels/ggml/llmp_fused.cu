@@ -1848,8 +1848,8 @@ __device__ __forceinline__ float4 HcLoadInject4(const HcInjectDevice& w, int m, 
     const int g = col / w.group;
     const std::int64_t sr = static_cast<std::int64_t>(m) * w.scale_row_bytes;
     const std::int64_t eb = w.scale_elem == 3 ? 4 : 2;
-    const float s = HcDecodeAffineElem(w.scales, sr + (static_cast<std::int64_t>(g) * eb),
-                                       w.scale_elem);
+    const float s =
+        HcDecodeAffineElem(w.scales, sr + (static_cast<std::int64_t>(g) * eb), w.scale_elem);
     float b = 0.0f;
     std::int32_t z = 0;
     if (w.zero_point) {
@@ -2806,6 +2806,78 @@ __global__ void SigmoidMulBf16ScalarKernel(const float* __restrict__ x, const fl
   const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i < n) {
     dst[i] = __float2bfloat16(x[i] * Sigmoid(g[i]));
+  }
+}
+
+__global__ void SigmoidMulStrided2dVec4Kernel(const float4* x, const char* g_base, float4* dst,
+                                              std::int64_t row_w4, std::int64_t rows,
+                                              std::size_t g_pitch) {
+  ggml_cuda_pdl_sync();
+  for (std::int64_t r = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+       r < rows; r += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+    const auto* gr =
+        reinterpret_cast<const float4*>(g_base + (static_cast<std::size_t>(r) * g_pitch));
+    const std::int64_t row_off = r * row_w4;
+    for (std::int64_t c = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         c < row_w4; c += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+      const float4 xv = x[row_off + c];
+      const float4 gv = gr[c];
+      dst[row_off + c] = make_float4(xv.x * Sigmoid(gv.x), xv.y * Sigmoid(gv.y),
+                                     xv.z * Sigmoid(gv.z), xv.w * Sigmoid(gv.w));
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
+__global__ void SigmoidMulStrided2dScalarKernel(const float* __restrict__ x,
+                                                const char* __restrict__ g_base,
+                                                float* __restrict__ dst, std::int64_t row_elems,
+                                                std::int64_t rows, std::size_t g_pitch) {
+  for (std::int64_t r = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+       r < rows; r += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+    const auto* gr =
+        reinterpret_cast<const float*>(g_base + (static_cast<std::size_t>(r) * g_pitch));
+    const std::int64_t row_off = r * row_elems;
+    for (std::int64_t c = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         c < row_elems; c += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+      dst[row_off + c] = x[row_off + c] * Sigmoid(gr[c]);
+    }
+  }
+}
+
+__global__ void SigmoidMulBf16Strided2dVec4Kernel(const float4* __restrict__ x,
+                                                  const char* __restrict__ g_base,
+                                                  uint2* __restrict__ dst, std::int64_t row_w4,
+                                                  std::int64_t rows, std::size_t g_pitch) {
+  for (std::int64_t r = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+       r < rows; r += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+    const auto* gr =
+        reinterpret_cast<const float4*>(g_base + (static_cast<std::size_t>(r) * g_pitch));
+    const std::int64_t row_off = r * row_w4;
+    for (std::int64_t c = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         c < row_w4; c += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+      const float4 xv = x[row_off + c];
+      const float4 gv = gr[c];
+      dst[row_off + c] = ToBf16x4(make_float4(xv.x * Sigmoid(gv.x), xv.y * Sigmoid(gv.y),
+                                              xv.z * Sigmoid(gv.z), xv.w * Sigmoid(gv.w)));
+    }
+  }
+}
+
+__global__ void SigmoidMulBf16Strided2dScalarKernel(const float* __restrict__ x,
+                                                    const char* __restrict__ g_base,
+                                                    nv_bfloat16* __restrict__ dst,
+                                                    std::int64_t row_elems, std::int64_t rows,
+                                                    std::size_t g_pitch) {
+  for (std::int64_t r = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+       r < rows; r += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+    const auto* gr =
+        reinterpret_cast<const float*>(g_base + (static_cast<std::size_t>(r) * g_pitch));
+    const std::int64_t row_off = r * row_elems;
+    for (std::int64_t c = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         c < row_elems; c += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+      dst[row_off + c] = __float2bfloat16(x[row_off + c] * Sigmoid(gr[c]));
+    }
   }
 }
 
@@ -5032,10 +5104,39 @@ std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_ten
   return launch.Run(base::Bytes(0), [sig, mul](ggml_backend_cuda_context& context) {
     const ggml_tensor* g = sig->src[0];
     const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
-    const std::int64_t n = ggml_nelements(mul);
     const auto* xp = static_cast<const float*>(x->data);
-    const auto* gp = static_cast<const float*>(g->data);
     auto* dst = static_cast<float*>(mul->data);
+    if (!ggml_is_contiguous(g)) {
+      const auto s2d = CollapseStrided2dF32(g).value();
+      const auto* gb = static_cast<const char*>(g->data);
+      const bool vec4 =
+          (s2d.row_elems & 3) == 0 && (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
+          (reinterpret_cast<std::uintptr_t>(gb) & 15U) == 0 &&
+          (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0 && (s2d.pitch & 15U) == 0;
+      if (vec4) {
+        const std::int64_t row_w4 = s2d.row_elems >> 2;
+        const unsigned bx = row_w4 <= 32 ? 32U : 64U;
+        const unsigned by = 256U / bx;
+        const dim3 grid(
+            static_cast<unsigned>((row_w4 + bx - 1) / bx),
+            static_cast<unsigned>(std::min<std::int64_t>((s2d.rows + by - 1) / by, 65535)));
+        const ggml_cuda_kernel_launch_params params(grid, dim3(bx, by), 0, context.stream());
+        ggml_cuda_kernel_launch(SigmoidMulStrided2dVec4Kernel, params,
+                                reinterpret_cast<const float4*>(xp), gb,
+                                reinterpret_cast<float4*>(dst), row_w4, s2d.rows, s2d.pitch);
+      } else {
+        const unsigned bx = s2d.row_elems <= 32 ? 32U : 64U;
+        const unsigned by = 256U / bx;
+        const dim3 grid(
+            static_cast<unsigned>((s2d.row_elems + bx - 1) / bx),
+            static_cast<unsigned>(std::min<std::int64_t>((s2d.rows + by - 1) / by, 65535)));
+        SigmoidMulStrided2dScalarKernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+            xp, gb, dst, s2d.row_elems, s2d.rows, s2d.pitch);
+      }
+      return;
+    }
+    const std::int64_t n = ggml_nelements(mul);
+    const auto* gp = static_cast<const float*>(g->data);
     if ((n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
         (reinterpret_cast<std::uintptr_t>(gp) & 15U) == 0 &&
         (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
@@ -5058,10 +5159,38 @@ std::expected<void, KernelFailure> RunSigmoidMulBf16(LaunchContext& launch, ggml
   return launch.Run(base::Bytes(0), [sig, mul, bf16](ggml_backend_cuda_context& context) {
     const ggml_tensor* g = sig->src[0];
     const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
-    const std::int64_t n = ggml_nelements(bf16);
     const auto* xp = static_cast<const float*>(x->data);
-    const auto* gp = static_cast<const float*>(g->data);
     auto* dst = static_cast<nv_bfloat16*>(bf16->data);
+    if (!ggml_is_contiguous(g)) {
+      const auto s2d = CollapseStrided2dF32(g).value();
+      const auto* gb = static_cast<const char*>(g->data);
+      const bool vec4 = (s2d.row_elems & 3) == 0 &&
+                        (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
+                        (reinterpret_cast<std::uintptr_t>(gb) & 15U) == 0 &&
+                        (reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0 && (s2d.pitch & 15U) == 0;
+      if (vec4) {
+        const std::int64_t row_w4 = s2d.row_elems >> 2;
+        const unsigned bx = row_w4 <= 32 ? 32U : 64U;
+        const unsigned by = 256U / bx;
+        const dim3 grid(
+            static_cast<unsigned>((row_w4 + bx - 1) / bx),
+            static_cast<unsigned>(std::min<std::int64_t>((s2d.rows + by - 1) / by, 65535)));
+        SigmoidMulBf16Strided2dVec4Kernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+            reinterpret_cast<const float4*>(xp), gb, reinterpret_cast<uint2*>(dst), row_w4,
+            s2d.rows, s2d.pitch);
+      } else {
+        const unsigned bx = s2d.row_elems <= 32 ? 32U : 64U;
+        const unsigned by = 256U / bx;
+        const dim3 grid(
+            static_cast<unsigned>((s2d.row_elems + bx - 1) / bx),
+            static_cast<unsigned>(std::min<std::int64_t>((s2d.rows + by - 1) / by, 65535)));
+        SigmoidMulBf16Strided2dScalarKernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+            xp, gb, dst, s2d.row_elems, s2d.rows, s2d.pitch);
+      }
+      return;
+    }
+    const std::int64_t n = ggml_nelements(bf16);
+    const auto* gp = static_cast<const float*>(g->data);
     if ((n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
         (reinterpret_cast<std::uintptr_t>(gp) & 15U) == 0 &&
         (reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0) {
@@ -5119,7 +5248,8 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
   if (!HcPrepVectorExtents(static_cast<std::uint64_t>(layout.width),
                            static_cast<std::uint64_t>(layout.hc),
                            static_cast<std::uint64_t>(layout.t))) {
-    return launch.Run(base::Bytes(0), [node, layout, next, inject_q](ggml_backend_cuda_context& context) {
+    return launch.Run(base::Bytes(0), [node, layout, next,
+                                       inject_q](ggml_backend_cuda_context& context) {
       auto* blob = static_cast<std::uint8_t*>(node->data);
       const auto* x = static_cast<const float*>(node->src[0]->data);
       const auto* norm = static_cast<const float*>(node->src[1]->data);
@@ -5147,95 +5277,92 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
   const bool clusters = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_HOPPER;
   const bool quant_inject =
       inject_kind != HcInjectKind::kNone && inject_kind != HcInjectKind::kBf16;
-  return launch.Run(
-      base::Bytes(0),
-      [node, clusters, next, inject_q, quant_inject](ggml_backend_cuda_context& context) {
-        const HcPrepLayout l{.width = LlmpOpInt(node, 0),
-                             .hc = LlmpOpInt(node, 1),
-                             .t = LlmpOpInt(node, 2),
-                             .combine = LlmpOpInt(node, 3) == 1,
-                             .inject = LlmpOpInt(node, 4) == 1};
-        auto* blob = static_cast<std::uint8_t*>(node->data);
-        const auto* x = static_cast<const float4*>(node->src[0]->data);
-        const auto* norm = static_cast<const float4*>(node->src[1]->data);
-        const auto* inject = (l.inject && !quant_inject)
-                                 ? static_cast<const uint2*>(node->src[2]->data)
-                                 : static_cast<const uint2*>(nullptr);
-        const auto* out = l.combine ? static_cast<const float4*>(node->src[next]->data)
-                                    : static_cast<const float4*>(nullptr);
-        const auto* logits_in = l.combine ? static_cast<const float*>(node->src[next + 1]->data)
-                                          : static_cast<const float*>(nullptr);
-        auto* streams = reinterpret_cast<float4*>(blob + HcPrepLayout::streams());
-        auto* normed = reinterpret_cast<uint2*>(blob + l.normed());
-        auto* logits = reinterpret_cast<float*>(blob + l.logits());
-        const int width = static_cast<int>(l.width);
-        const int hc = static_cast<int>(l.hc);
-        const float eps = LlmpOpFloat(node, 5);
-        const float inv_hc = 1.0f / static_cast<float>(hc);
-        cudaStream_t s = context.stream();
-        if (l.t <= kHcPrepClusterTokens && clusters) {
-          const int per = ((width / 4) + kHcPrepCluster - 1) / kHcPrepCluster;
-          cudaLaunchConfig_t config{};
-          config.gridDim = dim3(kHcPrepCluster, static_cast<unsigned>(l.t));
-          config.blockDim = dim3(static_cast<unsigned>((per + 31) / 32 * 32));
-          config.stream = s;
-          cudaLaunchAttribute attribute{};
-          attribute.id = cudaLaunchAttributeClusterDimension;
-          attribute.val.clusterDim.x = kHcPrepCluster;
-          attribute.val.clusterDim.y = 1;
-          attribute.val.clusterDim.z = 1;
-          config.attrs = &attribute;
-          config.numAttrs = 1;
-          const auto go = [&](auto kernel) {
-            CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, x, norm, inject, inject_q, out,
-                                          logits_in, streams, normed, logits, width, hc, eps,
-                                          inv_hc));
-          };
-          if (l.combine && l.inject) {
-            quant_inject ? go(HcPrepClusterKernel<true, true, true>)
-                         : go(HcPrepClusterKernel<true, true, false>);
-          } else if (l.combine) {
-            go(HcPrepClusterKernel<true, false, false>);
-          } else if (l.inject) {
-            quant_inject ? go(HcPrepClusterKernel<false, true, true>)
-                         : go(HcPrepClusterKernel<false, true, false>);
-          } else {
-            go(HcPrepClusterKernel<false, false, false>);
-          }
-          return;
-        }
-        const auto threads = static_cast<unsigned>(((width / 4) + 31) / 32 * 32);
-        const auto grid = static_cast<unsigned>(l.t);
-        if (l.combine && l.inject) {
-          if (quant_inject) {
-            HcPrepKernel<true, true, true><<<grid, threads, 0, s>>>(
-                x, norm, inject, inject_q, out, logits_in, streams, normed, logits, width, hc, eps,
-                inv_hc);
-          } else {
-            HcPrepKernel<true, true, false><<<grid, threads, 0, s>>>(
-                x, norm, inject, inject_q, out, logits_in, streams, normed, logits, width, hc, eps,
-                inv_hc);
-          }
-        } else if (l.combine) {
-          HcPrepKernel<true, false, false><<<grid, threads, 0, s>>>(
-              x, norm, inject, inject_q, out, logits_in, streams, normed, logits, width, hc, eps,
-              inv_hc);
-        } else if (l.inject) {
-          if (quant_inject) {
-            HcPrepKernel<false, true, true><<<grid, threads, 0, s>>>(
-                x, norm, inject, inject_q, out, logits_in, streams, normed, logits, width, hc, eps,
-                inv_hc);
-          } else {
-            HcPrepKernel<false, true, false><<<grid, threads, 0, s>>>(
-                x, norm, inject, inject_q, out, logits_in, streams, normed, logits, width, hc, eps,
-                inv_hc);
-          }
-        } else {
-          HcPrepKernel<false, false, false><<<grid, threads, 0, s>>>(
-              x, norm, inject, inject_q, out, logits_in, streams, normed, logits, width, hc, eps,
-              inv_hc);
-        }
-      });
+  return launch.Run(base::Bytes(0), [node, clusters, next, inject_q,
+                                     quant_inject](ggml_backend_cuda_context& context) {
+    const HcPrepLayout l{.width = LlmpOpInt(node, 0),
+                         .hc = LlmpOpInt(node, 1),
+                         .t = LlmpOpInt(node, 2),
+                         .combine = LlmpOpInt(node, 3) == 1,
+                         .inject = LlmpOpInt(node, 4) == 1};
+    auto* blob = static_cast<std::uint8_t*>(node->data);
+    const auto* x = static_cast<const float4*>(node->src[0]->data);
+    const auto* norm = static_cast<const float4*>(node->src[1]->data);
+    const auto* inject = (l.inject && !quant_inject) ? static_cast<const uint2*>(node->src[2]->data)
+                                                     : static_cast<const uint2*>(nullptr);
+    const auto* out = l.combine ? static_cast<const float4*>(node->src[next]->data)
+                                : static_cast<const float4*>(nullptr);
+    const auto* logits_in = l.combine ? static_cast<const float*>(node->src[next + 1]->data)
+                                      : static_cast<const float*>(nullptr);
+    auto* streams = reinterpret_cast<float4*>(blob + HcPrepLayout::streams());
+    auto* normed = reinterpret_cast<uint2*>(blob + l.normed());
+    auto* logits = reinterpret_cast<float*>(blob + l.logits());
+    const int width = static_cast<int>(l.width);
+    const int hc = static_cast<int>(l.hc);
+    const float eps = LlmpOpFloat(node, 5);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    cudaStream_t s = context.stream();
+    if (l.t <= kHcPrepClusterTokens && clusters) {
+      const int per = ((width / 4) + kHcPrepCluster - 1) / kHcPrepCluster;
+      cudaLaunchConfig_t config{};
+      config.gridDim = dim3(kHcPrepCluster, static_cast<unsigned>(l.t));
+      config.blockDim = dim3(static_cast<unsigned>((per + 31) / 32 * 32));
+      config.stream = s;
+      cudaLaunchAttribute attribute{};
+      attribute.id = cudaLaunchAttributeClusterDimension;
+      attribute.val.clusterDim.x = kHcPrepCluster;
+      attribute.val.clusterDim.y = 1;
+      attribute.val.clusterDim.z = 1;
+      config.attrs = &attribute;
+      config.numAttrs = 1;
+      const auto go = [&](auto kernel) {
+        CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, x, norm, inject, inject_q, out, logits_in,
+                                      streams, normed, logits, width, hc, eps, inv_hc));
+      };
+      if (l.combine && l.inject) {
+        quant_inject ? go(HcPrepClusterKernel<true, true, true>)
+                     : go(HcPrepClusterKernel<true, true, false>);
+      } else if (l.combine) {
+        go(HcPrepClusterKernel<true, false, false>);
+      } else if (l.inject) {
+        quant_inject ? go(HcPrepClusterKernel<false, true, true>)
+                     : go(HcPrepClusterKernel<false, true, false>);
+      } else {
+        go(HcPrepClusterKernel<false, false, false>);
+      }
+      return;
+    }
+    const auto threads = static_cast<unsigned>(((width / 4) + 31) / 32 * 32);
+    const auto grid = static_cast<unsigned>(l.t);
+    if (l.combine && l.inject) {
+      if (quant_inject) {
+        HcPrepKernel<true, true, true><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
+                                                                logits_in, streams, normed, logits,
+                                                                width, hc, eps, inv_hc);
+      } else {
+        HcPrepKernel<true, true, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
+                                                                 logits_in, streams, normed, logits,
+                                                                 width, hc, eps, inv_hc);
+      }
+    } else if (l.combine) {
+      HcPrepKernel<true, false, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
+                                                                logits_in, streams, normed, logits,
+                                                                width, hc, eps, inv_hc);
+    } else if (l.inject) {
+      if (quant_inject) {
+        HcPrepKernel<false, true, true><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
+                                                                 logits_in, streams, normed, logits,
+                                                                 width, hc, eps, inv_hc);
+      } else {
+        HcPrepKernel<false, true, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
+                                                                  logits_in, streams, normed,
+                                                                  logits, width, hc, eps, inv_hc);
+      }
+    } else {
+      HcPrepKernel<false, false, false><<<grid, threads, 0, s>>>(x, norm, inject, inject_q, out,
+                                                                 logits_in, streams, normed, logits,
+                                                                 width, hc, eps, inv_hc);
+    }
+  });
 }
 
 std::expected<void, KernelFailure> RunHcLo(LaunchContext& launch, ggml_tensor* node) {
