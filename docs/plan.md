@@ -43,6 +43,9 @@ pressure and failure at M8; performance and the remaining decoding modes at
 M9; and the remaining product scope with the first tagged release at M10.
 On 2026-10-08 the owner inserted M3.6, one engine of shared components,
 ahead of M3.5's remaining work, which was parked until M3.6 exited (done 2026-10-17, D-107; see the [M3.6 record](m36-record.md)).
+On 2026-11-28 the owner inserted M3.7, hardware-roofline optimizations,
+between M3.5 and M4 to pursue post-D-142 performance headroom measured against
+GB10's physical bandwidth and compute ceilings before starting two-Spark work.
 Each milestone leaves a usable, testable result. None has a promised date.
 
 | Milestone | Result | Needs |
@@ -52,7 +55,8 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3 Single-Spark fast swap | DeepSeek V4 Flash, Qwen3.8 Flash Next and Qwen-Image-2.1 swap A→B→A on one Spark, aiming at ~10 s to first token, as correct, fast and lean as their references | M2 |
 | M3.5 Model families | The core engine runs the major open model families, MoE and dense (Gemma, Llama, MiMo and the other top-tier families), each correct, as fast as its reference and flat with context, before the system is built around it; image, video and audio file inputs on the models that take them, decision models over the Jev API, and image, video and speech generation routes (D-101) | M3; parked 2026-10-08, resumed on M3.6's exit |
 | M3.6 Engine components | One engine of shared components over llmpalooza's own graph IR: the format layer, one runner and serving adapter, the native importer, every current model migrated within 1% of its current speed, and capability-driven optimization/normalization without checkpoint pins (D-107 to D-110, D-123); `done` (2026-10-17, R14–R19 completed 2026-10-20), see the [record](m36-record.md) | M3 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.5 |
+| M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10 bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, Band-A byte reduction) | M3.5 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.7 |
 | M5 One resident model | Importer, verifier, the three client protocols plus the Gemini API and code completion, TLS and management on the small fixtures | M4 |
 | M6 First useful product | A→B→A with partial retention; switching policy chosen from measurement | M5 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M6 |
@@ -4660,13 +4664,81 @@ package.
 on concurrent models and a shared pageable workspace; M9 takes the
 optimization leads.
 
+## M3.7 — Hardware-roofline optimizations  `pending`
+
+Goal: move beyond "beat every reference engine" (D-142) by pushing shared
+components, kernels, and scheduling toward GB10's physical hardware limits
+(`245 GB/s` sustained / `273 GB/s` peak LPDDR5X; `100 / 200 / 400 TFLOPS`
+BF16 / FP8-INT8 / NVFP4 Tensor-Core ceilings), and exploring byte-reduction
+approaches where models are already bandwidth-saturated. Every optimization
+lands in shared components, patterns, or kernels (D-107) and defaults to
+enabled across its valid architectural domain (Rule 11).
+
+**Entry:** M3.5 exit (all supported models D-142 qualified), guided by the
+retroactive Layer-1 GB10 roofline baseline
+([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md))
+and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
+`tools/fast_abba.py` (`539590c3`).
+
+**Scope (workstreams ordered by fleet-wide hardware headroom):**
+
+- [ ] **W1 — Persistent grouped-GEMM MoE prefill across formats (NVFP4, GGUF, EXL3):**
+  Baseline `prefill_8k` across 20+ MoE models sits at `18.5–65.1 TFLOPS`
+  (`7%–34%` of tier peak) even where `llmp` already beats references by
+  `1.2×–2.1×`. Investigate and build persistent grouped-GEMM MoE prefill with
+  dynamic tile scheduling across all active experts in one launch, fused
+  SwiGLU/ReLU² activation epilogues, and minimal token scatter/gather across
+  NVFP4, GGUF (`MMQ`), and EXL3 decoders.
+- [ ] **W2 — EXL3 MoE & low-bpw decode efficiency:**
+  Dense 4.0 bpw EXL3 already reaches `87%–89%` sustained LPDDR5X BW, while
+  2–3 bpw and MoE EXL3 drop to `63.6%–75.3%` (`45%–52.5%` on 0.5B). Fuse
+  router + grouped EXL3 `gate_up+GLU` + `down` with PDL and reduce
+  Hadamard/trellis unpack register pressure and launch overhead to lift low-bpw
+  and MoE EXL3 toward `85%+` sustained BW.
+- [ ] **W3 — Ultra-low-bit & high-concurrency (C4+) decode scaling:**
+  Close the `-12 to -26 pp` C4 bandwidth drop seen on `Q1_0`/`PQ2_0`
+  (`52.7%–66.3%` at C4), sparse NVFP4/IQ2/IQ3 MoE (`58.2%–60.3%` at C4), and
+  small models: warp-tiled / MMA `M=4+` `Q1_0`/`PQ2_0` kernels, zero-SMEM /
+  low-occupancy-free MoE GEMV at `T >= 2`, and fused recurrent/SSM/GDN gate
+  launches across arbitrary concurrency (`C >= 4`).
+- [ ] **W4 — Dense NVFP4 & GGUF prefill compute utilization:**
+  Dense BF16/FP8 prefills reach `81–122 TFLOPS`, while dense NVFP4 (`29%–40%`
+  of 400 TF) and GGUF Q4/Q8 (`31%–44%` of 200 TF) leave over half of GB10's
+  FP4/INT8 Tensor Cores idle. Fuse GLU into FP4/Q8_1 activation quantization
+  and fuse residual-add (`MatMulAdd`) into prefill GEMM epilogues.
+- [ ] **W5 — MLX/affine `M=1` polish & `ncu` hardware-counter audits:**
+  Push remaining Band B/C affine & MLX models into Band A (`≥85%` sustained
+  BW) and run targeted non-timed `ncu` DRAM-sector / SM-compute audits on any
+  remaining `<65%` Band C outlier to separate physical limits (L2/ALU/latency)
+  from scheduling, launch, or occupancy gaps.
+- [ ] **W6 — Band-A byte-reduction & scheduling exploration:**
+  For models already saturated at `≥85%` sustained LPDDR5X BW (20+ dense and
+  large MoE models in the baseline), explore approaches that reduce bytes read
+  per token or overlap independent work: broader speculative-decoding coverage
+  (MTP/DFlash/DSpark/prompt-lookup), quality-neutral KV/activation compression
+  modes, and cross-component PDL/stream overlap across attention, recurrent
+  state, and MoE.
+
+**Exit criteria:**
+
+- Every workstream W1–W6 has recorded before/after GB10 Layer-1 roofline
+  (`eff_bw_gb_s`, `%` sustained LPDDR5X, `eff_tflops`, `%` tier peak) and
+  Layer-2 telemetry across representative models of each affected format and
+  architecture, with zero D-142 or quality regressions.
+- MoE prefill compute utilization and Band-C decode bandwidth efficiency show
+  measured, reproducible gains across multiple formats; any remaining `<65%`
+  Band-C outlier has an `ncu`-verified physical explanation recorded in
+  `docs/optimization-inventory.md`.
+- Updated `docs/optimization-inventory.md` and `docs/model-support.md` reflect
+  the new post-D-142 baselines before M4 entry.
+
 ## M4 — Two-Spark fast full swap  `pending`
 
 Goal: the same cycle for models too big for one Spark, sharded across both.
 Each node holds its shard on disk, and the conductor loads both shards at
 once.
 
-**Entry:** M3.5 exit (M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
+**Entry:** M3.7 exit (M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
 decided ([artifact-format.md](artifact-format.md#deliberately-open); moved
 from M8's entry), and each model's checkpoint, recipe and baselines are
 pinned and audited as in M3. That decision includes the partitioning
