@@ -2797,8 +2797,13 @@ C1 dec `1.1178×/1.1301×`, C1 wall `1.0650×/1.0798×`) and remain `slower` on 
   `cache_n_violations=0`, `91.8–94.0%` sustained GB10 LPDDR5X BW) against `vLLM 0.1.dev20073` in
   `n=4` swap ABBA `cb8f45b3-abba-llama70b` on `spark-b`
   ([Track 2AY W4A16 qualification report](experiments/m35-perf-audit/track2ay-llama70b-w4a16-qualify.md)).
-  **D-142 re-test (GPTQ, 2026-11-25):** `llama-3.3-70b-instruct-gptq` (`Layout::kPermutedSplit`
-  act-order) remains `kSlower` pending its Track 2AY `n=4` swap ABBA (`cb8f45b3-abba-gptq`).
+  **D-142 performance-qualified (GPTQ, 2026-11-28):** `llama-3.3-70b-instruct-gptq` (`kQualified`,
+  Track 2AY `PermuteBf16InputKernel` + BF16 I/O + balanced `8×1024` `DequantGemmSlice`) passes all
+  **8/8 cells reproducibly `faster`** (`prefill_8k 1.1997×`, `decode_8k 1.0231×`, `c1/c2/c4_decode
+  1.0175×/1.0152×/1.0109×`, `c1/c2/c4_wall 1.0083×/1.0168×/1.0563×`, `greedy_ok=true`,
+  `cache_n_violations=0`, `91.6–94.1%` sustained GB10 LPDDR5X BW) against `vLLM 0.1.dev20073` in
+  `n=4` swap ABBA `cb8f45b3-abba-gptq` on `spark`
+  ([Track 2AY GPTQ qualification report](experiments/m35-perf-audit/track2ay-llama70b-gptq-qualify.md)).
   NORMW-2 (2026-11-20): the three artifacts re-imported under the same IDs with their 161 norms widened to F32
   (contents `7f235cdb…` compressed-tensors, `d173eebd…` AWQ, `7107b5f8…` GPTQ; spec digests unchanged, so the pins above hold),
   dumps byte-identical to the earlier imports, AWQ 8K prefill and C1/C2/C4 0.997-1.001x

@@ -2968,7 +2968,7 @@ constexpr std::array kApprovals{
              .spec = "37a8cdf7b94ae6c50050c4a1479d0b3a7fb515dc6aa375ad1bd6754a79b41b6d",
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "llama-3.3-70b-instruct-w4a16",
              .label = "Llama 3.3 70B W4A16",
              .architecture = "llama",
