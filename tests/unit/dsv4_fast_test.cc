@@ -2678,15 +2678,19 @@ TEST_F(Dsv4FastTest, Q2KAndIq2XxsDotMultiAndRoutedP4BitExact) {
       }
       const auto want = Download(ref_t);
 
-      // Default schedule (RunVecQ -> routed_p4 variant 8) must match P=1 bit-for-bit.
-      auto* got_t = Place(kg::VecQ(c(), w_moe, q8, ids, tokens, false));
-      Launched(kg::RunVecQ(launch(), got_t), "routed p4 default");
-      const auto got = Download(got_t);
-      ASSERT_EQ(got.size(), want.size());
-      for (std::size_t i = 0; i < want.size(); ++i) {
-        EXPECT_EQ(std::bit_cast<std::uint32_t>(got[i]), std::bit_cast<std::uint32_t>(want[i]))
-            << "routed bit-exact mismatch type=" << ggml_type_name(type) << " tokens=" << tokens
-            << " idx=" << i;
+      // Default schedule (RunVecQ) must match P=1 (variant 4) bit-for-bit,
+      // both without and with SetVecQOneToken (owner_row_invariant).
+      for (const bool one_token : {false, true}) {
+        auto* got_t = Place(kg::VecQ(c(), w_moe, q8, ids, tokens, false));
+        if (one_token) kg::SetVecQOneToken(got_t);
+        Launched(kg::RunVecQ(launch(), got_t), "routed default");
+        const auto got = Download(got_t);
+        ASSERT_EQ(got.size(), want.size());
+        for (std::size_t i = 0; i < want.size(); ++i) {
+          EXPECT_EQ(std::bit_cast<std::uint32_t>(got[i]), std::bit_cast<std::uint32_t>(want[i]))
+              << "routed bit-exact mismatch type=" << ggml_type_name(type) << " tokens=" << tokens
+              << " one_token=" << one_token << " idx=" << i;
+        }
       }
     }
   }
