@@ -57,16 +57,15 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
 // the packed GEMM at DefaultGemmPlan takes it. Measured on the GB10 (sm_121)
 // only (slice X3K2, docs/experiments/m35-x3k2/, 1-8 rows, mcg and mul1):
 // - the narrow configuration (32 outputs a block) where its grid spans more
-//   than one co-resident wave (plan.blocks < n / 32): the GEMM ran
-//   1.08-1.45x faster on every such product screened (2 bpw from 2,048
-//   outputs; 3-4 bpw at k 896-2,048 from 2,048 outputs), where upstream's
-//   envelope was measured on other GPUs; within one wave the GEMV is kept
-//   (6,656 x 256, 2,048 x 1,024: 1.1-1.3x faster than the GEMM);
+//   than one co-resident wave (plan.blocks < n / 32), or on 4-bit mid-narrow
+//   outputs (512 <= n < 1024) when k >= 4096 (all rows) or rows >= 4 with
+//   k >= 896 (e.g. 896x896 O-proj at C4, where 28-block narrow GEMV leaves
+//   20/48 SMs idle while 48-block shape-2 GEMM fills all 48 SMs);
 // - the wide configuration at 2 bpw from k 5,120 (the screened range): the
 //   GEMM ran 1.012-1.20x faster at 10,240-21,504 outputs. At 3-4 bpw the wide
 //   configuration is kept (896 x 151,936: 1.09x faster than the GEMM).
 // Other devices keep upstream's heuristic.
-bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan);
+bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int rows, int k, int n, const GemvPlan& plan);
 // Device-aware GEMV plan for the generic EXL3 source: keeps upstream's plan
 // where DeviceDeclinesGemv allows it, and on GB10 (sm_121) additionally admits
 // single-wave wide GEMV (config 1, 64 columns/block, zero split-K locks) for

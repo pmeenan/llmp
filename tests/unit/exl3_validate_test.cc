@@ -214,6 +214,15 @@ TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
                                                      896, 4864, 4, exl3::Output::kF32);
   ASSERT_TRUE(multi_solo.has_value());
   EXPECT_LE(exl3::kTileM.at(static_cast<std::size_t>(multi_solo->shape)), 16);
+  // At rows = 4 (C4, which misses the {1, 2, 8, 16} frozen autotune buckets),
+  // DefaultMultiGemmPlan splits 48 co-resident blocks across concurrency = 2
+  // (24 blocks/matrix) whenever slices >= resident / 2.
+  const auto multi_c4 = exl3::DefaultMultiGemmPlan(llmp::format::Codebook::kMcg, capacity, 4, 896,
+                                                   4864, 4, exl3::Output::kF32);
+  ASSERT_TRUE(multi_c4.has_value());
+  EXPECT_EQ(multi_c4->shape, 3);
+  EXPECT_EQ(multi_c4->blocks, 24);
+  EXPECT_EQ(multi_c4->concurrency, 2);
 }
 
 // The 16-row tile of a single product (D2f-1c, X3K2): the largest tile with
@@ -275,24 +284,28 @@ TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
   const exl3::GemvPlan narrow_one_wave{.config = 0, .blocks = 32};
   const exl3::GemvPlan narrow_waves{.config = 0, .blocks = 48};
   const exl3::GemvPlan wide{.config = 1, .blocks = 96};
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 5120, 1024, narrow_one_wave));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 6656, 256, {.config = 0, .blocks = 8}));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1536, 1536, narrow_waves));  // 48 of 48
-  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 17408, 5120, narrow_waves));
-  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 896, 4864, narrow_waves));
-  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 4864, 896, {.config = 0, .blocks = 28}));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 6656, 256, {.config = 0, .blocks = 8}));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 896, {.config = 0, .blocks = 28}));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 128, {.config = 0, .blocks = 4}));
-  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 5120, 17408, wide));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 4096, 17408, wide));  // below the screened k
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 151936, wide));
-  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 4096, 12288, wide));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 4096, 8192, wide));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 3, 5120, 17408, wide));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 2, 17408, 5120, narrow_waves));
-  EXPECT_FALSE(exl3::DeviceDeclinesGemv(90, 2, 5120, 17408, wide));
-  EXPECT_TRUE(exl3::DeviceDeclinesGemv(120, 2, 5120, 17408, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 5120, 1024, narrow_one_wave));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 1, 6656, 256, {.config = 0, .blocks = 8}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 1536, 1536, narrow_waves));  // 48 of 48
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 1, 17408, 5120, narrow_waves));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 1, 896, 4864, narrow_waves));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 1, 4864, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 6656, 256, {.config = 0, .blocks = 8}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 896, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 2, 896, 896, {.config = 0, .blocks = 28}));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 4, 896, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 4, 4, 896, 896, {.config = 0, .blocks = 28}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 896, 128, {.config = 0, .blocks = 4}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 4, 896, 128, {.config = 0, .blocks = 4}));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 1, 5120, 17408, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 1, 4096, 17408, wide));  // below the screened k
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 896, 151936, wide));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 1, 4096, 12288, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1, 4096, 8192, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 3, 1, 5120, 17408, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 2, 1, 17408, 5120, narrow_waves));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(90, 2, 1, 5120, 17408, wide));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(120, 2, 1, 5120, 17408, wide));
 
   // DeviceGemvPlan on GB10 admits single-wave wide GEMV (config 1) for 2/4 bpw
   // decode projections where n % 512 != 0 (so shape 4 cannot run).

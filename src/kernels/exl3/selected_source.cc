@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <expected>
 #include <format>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,7 +57,15 @@ Failure Convert(const KernelFailure& failure) {
 // A descriptor's current address (0 for an empty reference).
 std::uint64_t Address(const TensorRef& tensor) { return tensor ? AddressOf(tensor.facts()) : 0; }
 std::uint64_t Align(std::uint64_t bytes) { return (bytes + 255U) / 256U * 256U; }
-constexpr std::uint64_t kPersistent = (kLockBytes + 255U) / 256U * 256U;
+constexpr std::uint64_t kLocksAligned = (kLockBytes + 255U) / 256U * 256U;
+constexpr std::uint64_t kMultiTableSlotBytes = 64U;
+constexpr std::uint32_t kMultiTableSlots = 4096U;
+constexpr std::uint64_t kSiblingTableSlotBytes = kSiblingTablesBytes;
+constexpr std::uint32_t kSiblingTableSlots = 1024U;
+constexpr std::uint64_t kPersistentTablesBytes =
+    (kMultiTableSlots * kMultiTableSlotBytes) + (kSiblingTableSlots * kSiblingTableSlotBytes);
+static_assert(kPersistentTablesBytes == (2ULL << 20));
+constexpr std::uint64_t kPersistent = kLocksAligned + kPersistentTablesBytes;
 
 class Runtime final : public SelectedLaunch {
  public:
@@ -71,21 +80,24 @@ class Runtime final : public SelectedLaunch {
         sms_(sms) {}
   bool faulted() const override { return launch && launch->faulted(); }
   // Capture opt-in for the dense decode calls (Call kinds kGemm, kGemv,
-  // kMulti, kBias, with or without the F32 input conversion) and the fused
-  // decode MoE (kCoop, slice D2f-2c): each queues only kernels on the owned
-  // stream with operands fixed at Bind (the multi-GEMM's pointer table is a
-  // kernel argument; the fused MoE's prepare kernel takes its operands by
-  // value and rebuilds its tables, routing and zeroed counters on every
-  // replay), and the occupancy queries are host-only and cached. Never
-  // after a fault, never off the driver thread. The lock area's deferred
-  // zeroing is never recorded: the first eager run or BeforeReplay queues
-  // it (XM3c), so a plan bound before any EXL3 run is captured too. The
-  // per-pair routed, grouped, fused prefill and reconstruction calls stay
-  // uncaptured.
+  // kMulti, kSibling, kBias, with or without the F32 input conversion) and the
+  // fused decode MoE (kCoop, slice D2f-2c): each queues only kernels on the
+  // owned stream with operands fixed at Bind (kMulti and kSibling pointer
+  // tables live in non-aliased persistent slots populated once before eager
+  // execution or BeforeReplay, never re-written on replay; the fused MoE's
+  // prepare kernel takes its operands by value and rebuilds its tables, routing
+  // and zeroed counters on every replay), and the occupancy queries are
+  // host-only and cached. Never after a fault, never off the driver thread. The
+  // lock area's deferred zeroing and persistent pointer-table initialization
+  // are never recorded: the first eager run or BeforeReplay queues them (XM3c),
+  // so a plan bound before any EXL3 run is captured too. The per-pair routed,
+  // grouped, fused prefill and reconstruction calls stay uncaptured.
   bool capturable(const kernels::SelectedCall& call) const override;
   std::expected<void, Failure> BeforeReplay() override {
     if (!launch) return {};
     if (auto ready = launch->Initialize(); !ready) return std::unexpected(Convert(ready.error()));
+    if (auto flushed = FlushPendingTables(/*require_not_capturing=*/true); !flushed)
+      return std::unexpected(flushed.error());
     return {};
   }
   // Bind runs on the owning device driver, before submission/capture. Lower
@@ -102,6 +114,114 @@ class Runtime final : public SelectedLaunch {
     launch = std::move(*made);
     return {};
   }
+  // Content-addressed, immutable-for-Runtime-lifetime persistent table slots.
+  // SelectedLaunch outlives every Bound call and every Recorded CUDA graph, so
+  // slots are never recycled while Runtime is live; identical Bind() payloads
+  // deduplicate to the same device address with no extra table writes.
+  std::optional<std::uint64_t> AllocateMultiTable(const std::array<std::uint64_t, 6>& words) {
+    const std::scoped_lock lock(table_mutex_);
+    if (const auto found = multi_tables_.find(words); found != multi_tables_.end()) {
+      return found->second;
+    }
+    if (next_multi_slot_ >= kMultiTableSlots) {
+      return std::nullopt;
+    }
+    const std::uint32_t slot = next_multi_slot_++;
+    const std::uint64_t addr = locks_ + kLocksAligned + (slot * kMultiTableSlotBytes);
+    multi_tables_.emplace(words, addr);
+    pending_writes_.push_back(
+        PendingTableWrite{.addr = addr, .is_sibling = false, .multi_words = words});
+    return addr;
+  }
+  std::optional<std::uint64_t> AllocateSiblingTable(const SiblingLinearOperands& operands,
+                                                    const SiblingPlan& plan) {
+    SiblingTableKey key{
+        .count = operands.count,
+        .bits = operands.weights[0].bits,
+        .half_bit = operands.weights[0].half_bit,
+        .output = operands.output,
+    };
+    for (int i = 0; i < operands.count; ++i) {
+      const auto idx = static_cast<std::size_t>(i);
+      key.trellis[idx] = operands.weights[idx].trellis;
+      key.suh[idx] = operands.weights[idx].suh;
+      key.svh[idx] = operands.weights[idx].svh;
+      key.y[idx] = operands.y[idx];
+      key.full_n[idx] = operands.weights[idx].n;
+      key.slice_n[idx] = plan.slice_n[idx];
+      key.slice_count[idx] = plan.slice_count[idx];
+    }
+    const std::scoped_lock lock(table_mutex_);
+    if (const auto found = sibling_tables_.find(key); found != sibling_tables_.end()) {
+      return found->second;
+    }
+    if (next_sibling_slot_ >= kSiblingTableSlots) {
+      return std::nullopt;
+    }
+    const std::uint32_t slot = next_sibling_slot_++;
+    const std::uint64_t base = locks_ + kLocksAligned + (kMultiTableSlots * kMultiTableSlotBytes);
+    const std::uint64_t addr = base + (slot * kSiblingTableSlotBytes);
+    sibling_tables_.emplace(key, addr);
+    PendingTableWrite pending{
+        .addr = addr, .is_sibling = true, .sibling = operands, .sibling_plan = plan};
+    pending.sibling.tables = addr;
+    pending_writes_.push_back(std::move(pending));
+    return addr;
+  }
+  // Flushes any pending persistent pointer-table writes on the owned stream.
+  // Never writes into a CUDA graph capture: if `require_not_capturing` is true
+  // (BeforeReplay), refuses inside a capture; otherwise leaves writes pending
+  // until BeforeReplay or the next eager Run. Returns whether any work was queued.
+  std::expected<bool, Failure> FlushPendingTables(bool require_not_capturing) {
+    {
+      const std::scoped_lock lock(table_mutex_);
+      if (pending_writes_.empty()) return false;
+    }
+    if (!launch) return Reject("EXL3 launch context is not initialized");
+    if (!launch->on_owner_thread()) {
+      return Reject("an EXL3 launch context is used only on its device driver's thread");
+    }
+    if (launch->faulted()) {
+      return Reject("the launch context faulted earlier; its stream awaits recovery");
+    }
+    auto* const cuda_stream = static_cast<cudaStream_t>(stream().handle);
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (const cudaError_t queried = cudaStreamIsCapturing(cuda_stream, &status);
+        queried != cudaSuccess) {
+      (void)cudaGetLastError();
+      return std::unexpected(Failure{
+          .error = kernels::KernelError::kUnknown,
+          .detail = std::string("reading the stream's capture state failed: ") +
+                    cudaGetErrorString(queried)});
+    }
+    if (status != cudaStreamCaptureStatusNone) {
+      if (require_not_capturing) {
+        return Reject("EXL3 persistent pointer tables cannot be initialized inside a capture");
+      }
+      return false;
+    }
+    std::vector<PendingTableWrite> writes;
+    {
+      const std::scoped_lock lock(table_mutex_);
+      writes.swap(pending_writes_);
+    }
+    bool queued = false;
+    for (const auto& write : writes) {
+      std::expected<void, KernelFailure> res =
+          write.is_sibling ? launch->PrepareSiblingTables(write.sibling, write.sibling_plan)
+                           : launch->WritePointerTable(write.addr, write.multi_words);
+      if (queued) res = launch->AfterQueued(std::move(res));
+      if (!res) {
+        if (!queued) {
+          const std::scoped_lock lock(table_mutex_);
+          pending_writes_.insert(pending_writes_.begin(), writes.begin(), writes.end());
+        }
+        return std::unexpected(Convert(res.error()));
+      }
+      queued = true;
+    }
+    return queued;
+  }
   std::unique_ptr<LaunchContext> launch;
   std::unique_ptr<ReconGemm> gemm;
   int grouped_blocks = -1;
@@ -109,11 +229,38 @@ class Runtime final : public SelectedLaunch {
   int heavy_blocks_gu = -1, heavy_blocks_d = -1;
 
  private:
+  struct SiblingTableKey {
+    std::array<std::uint64_t, kMaxSiblings> trellis{};
+    std::array<std::uint64_t, kMaxSiblings> suh{};
+    std::array<std::uint64_t, kMaxSiblings> svh{};
+    std::array<std::uint64_t, kMaxSiblings> y{};
+    std::array<int, kMaxSiblings> full_n{};
+    std::array<int, kMaxSiblings> slice_n{};
+    std::array<int, kMaxSiblings> slice_count{};
+    int count = 0;
+    int bits = 0;
+    bool half_bit = false;
+    Output output = Output::kF16;
+    auto operator<=>(const SiblingTableKey&) const = default;
+  };
+  struct PendingTableWrite {
+    std::uint64_t addr = 0;
+    bool is_sibling = false;
+    std::array<std::uint64_t, 6> multi_words{};
+    SiblingLinearOperands sibling{};
+    SiblingPlan sibling_plan{};
+  };
   int device_;
   providers::DeviceExecution& execution_;
   providers::StreamId stream_;
   std::uint64_t locks_;
   int sms_;
+  std::mutex table_mutex_;
+  std::uint32_t next_multi_slot_ = 0;
+  std::uint32_t next_sibling_slot_ = 0;
+  std::map<std::array<std::uint64_t, 6>, std::uint64_t> multi_tables_;
+  std::map<SiblingTableKey, std::uint64_t> sibling_tables_;
+  std::vector<PendingTableWrite> pending_writes_;
 };
 
 enum class Kind : std::uint8_t {
@@ -150,13 +297,27 @@ class Bound final : public BoundSelectedCall {
         ran = kernel_.Run(*runtime_.launch, linear, gemv, 0);
         break;
       case Kind::kMulti:
-        ran = runtime_.launch->WritePointerTable(multi.trellis_table, multi.written);
-        if (ran) {
-          ran = runtime_.launch->AfterQueued(kernel_.Run(*runtime_.launch, multi, multi_plan));
+        if (persistent_table_ != 0) {
+          auto flushed = runtime_.FlushPendingTables(/*require_not_capturing=*/false);
+          if (!flushed) return std::unexpected(flushed.error());
+          ran = kernel_.Run(*runtime_.launch, multi, multi_plan);
+          if (*flushed) ran = runtime_.launch->AfterQueued(std::move(ran));
+        } else {
+          ran = runtime_.launch->WritePointerTable(multi.trellis_table, multi.written);
+          if (ran) {
+            ran = runtime_.launch->AfterQueued(kernel_.Run(*runtime_.launch, multi, multi_plan));
+          }
         }
         break;
       case Kind::kSibling:
-        ran = runtime_.launch->SiblingGemm(sibling, sibling_plan);
+        if (persistent_table_ != 0) {
+          auto flushed = runtime_.FlushPendingTables(/*require_not_capturing=*/false);
+          if (!flushed) return std::unexpected(flushed.error());
+          ran = runtime_.launch->SiblingGemm(sibling, sibling_plan, /*prepare_tables=*/false);
+          if (*flushed) ran = runtime_.launch->AfterQueued(std::move(ran));
+        } else {
+          ran = runtime_.launch->SiblingGemm(sibling, sibling_plan, /*prepare_tables=*/true);
+        }
         break;
       case Kind::kRouted:
         ran = kernel_.Run(*runtime_.launch, routed, multi_plan);
@@ -203,6 +364,7 @@ class Bound final : public BoundSelectedCall {
                       self.heavy_blocks_d, stream, queued);
   }
   std::uint64_t convert_x = 0, convert_y = 0, convert_elements = 0;
+  std::uint64_t persistent_table_ = 0;
   MultiLinearOperands multi{};
   SiblingLinearOperands sibling{};
   RoutedLinearOperands routed{};
@@ -764,6 +926,10 @@ class Call final : public SelectedCall {
         bound->sibling.y[idx] = Address(sibling_y[idx]);
       }
       bound->sibling_plan = sibling_plan;
+      if (const auto slot = runtime.AllocateSiblingTable(bound->sibling, sibling_plan)) {
+        bound->sibling.tables = *slot;
+        bound->persistent_table_ = *slot;
+      }
       auto resident =
           runtime.launch->MultiGemmCoresident(codebook, bits, sibling_plan.shape, output, half_bit);
       if (!resident) return std::unexpected(Convert(resident.error()));
@@ -802,12 +968,18 @@ class Call final : public SelectedCall {
                               static_cast<std::uint64_t>(OutputBytes(output));
       if (Address(y) + one_output < Address(y) || Address(second_y) != Address(y) + one_output)
         return Reject("paired EXL3 results are not adjacent in their declared placement");
+      const auto written = MultiGemmTables(weights, second);
+      std::uint64_t table_base = scratch.base;
+      if (const auto slot = runtime.AllocateMultiTable(written)) {
+        table_base = *slot;
+        bound->persistent_table_ = *slot;
+      }
       bound->multi = {.first = weights,
                       .second = second,
-                      .trellis_table = scratch.base,
-                      .suh_table = scratch.base + 16,
-                      .svh_table = scratch.base + 32,
-                      .written = MultiGemmTables(weights, second),
+                      .trellis_table = table_base,
+                      .suh_table = table_base + 16,
+                      .svh_table = table_base + 32,
+                      .written = written,
                       .x = Address(x),
                       .a_had = scratch.base + 256,
                       .y = Address(y),
@@ -2089,7 +2261,8 @@ class Source final : public kernels::SelectedSource {
                                Output output) const {
     if (!capacity_) return {};
     auto plan = GemvPlanAt(*capacity_, codebook, rows, k, n, bits, output);
-    if (plan && device_gemv_declines_ && DeviceDeclinesGemv(capacity_->arch, bits, k, n, *plan)) {
+    if (plan && device_gemv_declines_ &&
+        DeviceDeclinesGemv(capacity_->arch, bits, rows, k, n, *plan)) {
       return std::nullopt;
     }
     return plan;

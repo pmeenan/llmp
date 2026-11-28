@@ -234,7 +234,7 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     // passes (upstream's exl3_gemm_shape_compat).
     if (kTileM[at] > 16 && (!row_tiles || rows <= kTileM[at] / 2)) continue;
     const int slices = (k / kTileK[at]) * (n / kTileN[at]);
-    const int concurrency = (multi && slices * 2 <= counts[at - 1] && counts[at - 1] >= 2) ? 2 : 1;
+    const int concurrency = (multi && counts[at - 1] >= 2 && slices >= counts[at - 1] / 2) ? 2 : 1;
     const int blocks = std::min({counts[at - 1] / concurrency, slices, INT32_MAX / slices});
     if (blocks <= 0) continue;
     // Every pass over the rows reads and decodes the whole weight matrix
@@ -272,7 +272,7 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
   const auto& counts =
       capacity
           .multi[output == Output::kF32 ? 1 : 0][static_cast<std::size_t>(rate - rates.begin())];
-  const int concurrency = (slices * 2 <= counts[at - 1] && counts[at - 1] >= 2) ? 2 : 1;
+  const int concurrency = (counts[at - 1] >= 2 && slices >= counts[at - 1] / 2) ? 2 : 1;
   return MultiGemmPlan{r->shape, r->blocks, concurrency};
 }
 
@@ -382,15 +382,18 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
   return best;
 }
 
-bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan) {
+bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int rows, int k, int n,
+                        const GemvPlan& plan) {
   if (arch < 120) return false;
   if (plan.config == 0) {
     // Decline narrow GEMV when it spills across multiple waves (blocks < n/32),
-    // or on 4-bit long-K mid-narrow outputs (k >= 4096, 512 <= n < 1024, e.g.
-    // 4864x896 at 28 blocks on 48 SMs) where split-K 48-block GEMM beats narrow
-    // GEMV by 1.14-1.17x across rows 1..4 on GB10 (while n <= 256 keeps GEMV to
-    // avoid heavy split-K reduction overhead).
-    return plan.blocks < n / GemvColumns(0) || (bits == 4 && k >= 4096 && n >= 512 && n < 1024);
+    // or on 4-bit mid-narrow outputs (512 <= n < 1024, e.g. 28 blocks on 48 SMs)
+    // when k >= 4096 (e.g. 4864x896 across rows 1..4) or at rows >= 4 with
+    // k >= 896 (e.g. 896x896 O-proj at C4, leaving 20/48 SMs idle in narrow
+    // GEMV while 48-block shape-2 Tensor Core GEMM fills all 48 SMs; rows < 4
+    // and n <= 256 keep GEMV to avoid split-K reduction overhead).
+    return plan.blocks < n / GemvColumns(0) ||
+           (bits == 4 && n >= 512 && n < 1024 && (k >= 4096 || (rows >= 4 && k >= 896)));
   }
   return (bits == 2 && k >= 5120) || (bits == 4 && k >= 4096 && n >= 12288);
 }
@@ -406,7 +409,7 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
   const auto cc = UpstreamCcClass(static_cast<int>(arch / 10), static_cast<int>(arch % 10));
   if (const auto upstream = UpstreamGemvPlan(cc, rows, k, n, bits, UpstreamCodebook(codebook),
                                              narrow_coresident, wide_coresident, half_bit);
-      upstream && !DeviceDeclinesGemv(arch, bits, k, n, *upstream)) {
+      upstream && !DeviceDeclinesGemv(arch, bits, rows, k, n, *upstream)) {
     return upstream;
   }
   if (arch >= 120 && !half_bit && (bits == 2 || bits == 4) && k >= 8192 && (n % 512) != 0 &&

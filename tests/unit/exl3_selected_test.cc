@@ -1794,6 +1794,7 @@ struct ReplayCase {
   std::uint64_t output_bytes = 0;
   std::uint64_t output_address = 0;
   bool f32_output = false;
+  std::size_t expected_nodes = 0;
 };
 
 // Eager first (the eager run owns the lock area's zeroing), or captured
@@ -1855,6 +1856,10 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
     if (capture_first) EXPECT_FALSE(inside) << "BeforeReplay queued work into a capture";
     std::size_t count = 0;
     ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &count), cudaSuccess);
+    if (test.expected_nodes != 0) {
+      EXPECT_EQ(count, test.expected_nodes)
+          << test.implementation << " recorded unexpected graph node count";
+    }
     std::vector<cudaGraphNode_t> nodes(count);
     ASSERT_EQ(cudaGraphGetNodes(graph, nodes.data(), &count), cudaSuccess);
     for (cudaGraphNode_t node : nodes) {
@@ -2004,7 +2009,44 @@ TEST(Exl3SelectedTest, CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZ
                       .outputs = {first.output, second.output},
                       .output_bytes = 2 * one,
                       .output_address = address,
-                      .f32_output = true};
+                      .f32_output = true,
+                      .expected_nodes = 1};
+      CaptureAndReplayEqualsEager(source, buffers, test, true, capture_first);
+    }
+
+    {
+      SCOPED_TRACE("sibling3-GEMM");
+      DeviceBuffers buffers;
+      auto arena = kg::TensorArena::Create(48).value();
+      constexpr int kRows = 4;
+      constexpr int kN0 = 896, kN1 = 128, kN2 = 128;
+      auto q = Make(arena.context(), kRows, kK, kN0, Encoding::kF32, 4);
+      auto k = Make(arena.context(), kRows, kK, kN1, Encoding::kF32, 4);
+      auto v = Make(arena.context(), kRows, kK, kN2, Encoding::kF32, 4);
+      UploadWeight(buffers, q, 0, 31);
+      UploadWeight(buffers, k, 0, 32);
+      UploadWeight(buffers, v, 0, 33);
+      kg::TensorOf(q.inputs[1].tensor)->data = reinterpret_cast<void*>(
+          buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kK, false, 6)));
+      const std::uint64_t b0 = static_cast<std::uint64_t>(kRows) * kN0 * 4U;
+      const std::uint64_t b1 = static_cast<std::uint64_t>(kRows) * kN1 * 4U;
+      const std::uint64_t b2 = static_cast<std::uint64_t>(kRows) * kN2 * 4U;
+      const auto address = buffers.Take(b0 + b1 + b2);
+      kg::TensorOf(q.output.tensor)->data = reinterpret_cast<void*>(address);
+      kg::TensorOf(k.output.tensor)->data = reinterpret_cast<void*>(address + b0);
+      kg::TensorOf(v.output.tensor)->data = reinterpret_cast<void*>(address + b0 + b1);
+      ir::Node node;
+      node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
+      node.nsrc = 4;
+      node.nout = 3;
+      ReplayCase test{.implementation = "exl3.device.sibling3_linear.mgemm",
+                      .node = node,
+                      .inputs = {q.inputs[0], k.inputs[0], v.inputs[0], q.inputs[1]},
+                      .outputs = {q.output, k.output, v.output},
+                      .output_bytes = b0 + b1 + b2,
+                      .output_address = address,
+                      .f32_output = true,
+                      .expected_nodes = 1};
       CaptureAndReplayEqualsEager(source, buffers, test, true, capture_first);
     }
 
@@ -2044,6 +2086,187 @@ TEST(Exl3SelectedTest, CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZ
       CaptureAndReplayEqualsEager(source, buffers, test, true, capture_first);
     }
   }
+}
+
+// Persistent pointer-table slots are content-addressed and immutable for the
+// lifetime of the SelectedLaunch (Runtime): destroying a Bound after capturing
+// a CUDA graph and binding/running a different Bound on the same launch must
+// not overwrite or alias the first graph's persistent slot.
+TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDifferentRebind) {
+  auto packed = ex::QueryPackedCapacity(0);
+  auto gemv = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(packed) << packed.error();
+  ASSERT_TRUE(gemv) << gemv.error();
+  auto created = ex::SelectedSource(ex::FrozenCache::k40G, *gemv, *packed, true);
+  ASSERT_TRUE(created);
+  const auto source = *created;
+  const auto declarations = source->Implementations();
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto native = execution->Submission(stream).value();
+  const auto cuda_stream = static_cast<cudaStream_t>(native.handle);
+
+  DeviceBuffers buffers;
+  const auto persistent = source->persistent_bytes();
+  const auto locks = buffers.Take(persistent, 0xFF);
+  auto launch = source->Launch(0, *execution, stream, {.base = locks, .bytes = persistent});
+  ASSERT_TRUE(launch);
+
+  const auto download = [&](std::uint64_t address, std::uint64_t bytes) {
+    std::vector<std::uint8_t> host(bytes);
+    EXPECT_EQ(cudaMemcpy(host.data(), reinterpret_cast<const void*>(address), bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return host;
+  };
+
+  const auto verify_survives = [&](std::string_view impl_name, const ir::Node& node,
+                                   std::span<const kg::SelectedOperand> inputs_a,
+                                   std::span<const kg::SelectedOperand> outputs_a,
+                                   std::uint64_t out_a_addr, std::uint64_t out_a_bytes,
+                                   std::span<const kg::SelectedOperand> inputs_b,
+                                   std::span<const kg::SelectedOperand> outputs_b) {
+    SCOPED_TRACE(std::string(impl_name));
+    const auto impl =
+        std::ranges::find(declarations, impl_name, &llmp::execution::Implementation::name);
+    ASSERT_NE(impl, declarations.end());
+
+    auto call_a = source->Lower(*impl, node, inputs_a, outputs_a);
+    ASSERT_TRUE(call_a) << llmp::test_support::Failed(call_a)->detail;
+    const auto scratch_a = buffers.Take((*call_a)->scratch_bytes());
+    auto bound_a = (*call_a)->Bind(*impl, **launch,
+                                   {.base = scratch_a, .bytes = (*call_a)->scratch_bytes()});
+    ASSERT_TRUE(bound_a) << llmp::test_support::Failed(bound_a)->detail;
+
+    // Capture graph A before destroying bound_a.
+    cudaGraph_t graph_a = nullptr;
+    cudaGraphExec_t exec_a = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeRelaxed), cudaSuccess);
+    ASSERT_TRUE((*bound_a)->Run(native));
+    ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph_a), cudaSuccess);
+    std::size_t node_count = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph_a, nullptr, &node_count), cudaSuccess);
+    EXPECT_EQ(node_count, 1U);
+    ASSERT_EQ(cudaGraphInstantiate(&exec_a, graph_a, nullptr, nullptr, 0), cudaSuccess);
+
+    // Run eager A as ground truth, then destroy bound_a.
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(out_a_addr), 0xFF, out_a_bytes, cuda_stream),
+              cudaSuccess);
+    ASSERT_TRUE((*bound_a)->Run(native));
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    const auto eager_a = download(out_a_addr, out_a_bytes);
+    bound_a->reset();
+
+    // Bind and run a completely different call B on the same Runtime.
+    auto call_b = source->Lower(*impl, node, inputs_b, outputs_b);
+    ASSERT_TRUE(call_b) << llmp::test_support::Failed(call_b)->detail;
+    const auto scratch_b = buffers.Take((*call_b)->scratch_bytes());
+    auto bound_b = (*call_b)->Bind(*impl, **launch,
+                                   {.base = scratch_b, .bytes = (*call_b)->scratch_bytes()});
+    ASSERT_TRUE(bound_b) << llmp::test_support::Failed(bound_b)->detail;
+    ASSERT_TRUE((*bound_b)->Run(native));
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+
+    // Replaying graph A must still reproduce eager_a bit-for-bit.
+    ASSERT_TRUE((*launch)->BeforeReplay());
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(out_a_addr), 0xFF, out_a_bytes, cuda_stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec_a, cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    EXPECT_EQ(download(out_a_addr, out_a_bytes), eager_a);
+
+    EXPECT_EQ(cudaGraphExecDestroy(exec_a), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph_a), cudaSuccess);
+    bound_b->reset();
+  };
+
+  constexpr int kK = 896, kN = 896;
+  // 1. Multi-GEMM case
+  {
+    auto arena = kg::TensorArena::Create(64).value();
+    constexpr int kRows = 2;
+    auto a1 = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
+    auto a2 = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
+    auto b1 = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
+    auto b2 = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
+    UploadWeight(buffers, a1, 0, 41);
+    UploadWeight(buffers, a2, 0, 42);
+    UploadWeight(buffers, b1, 0, 43);
+    UploadWeight(buffers, b2, 0, 44);
+    kg::TensorOf(a1.inputs[1].tensor)->data = reinterpret_cast<void*>(
+        buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kK, false, 11)));
+    kg::TensorOf(b1.inputs[1].tensor)->data = reinterpret_cast<void*>(
+        buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kK, false, 12)));
+    const std::uint64_t one = static_cast<std::uint64_t>(kRows) * kN * 4U;
+    const auto out_a = buffers.Take(2 * one);
+    const auto out_b = buffers.Take(2 * one);
+    kg::TensorOf(a1.output.tensor)->data = reinterpret_cast<void*>(out_a);
+    kg::TensorOf(a2.output.tensor)->data = reinterpret_cast<void*>(out_a + one);
+    kg::TensorOf(b1.output.tensor)->data = reinterpret_cast<void*>(out_b);
+    kg::TensorOf(b2.output.tensor)->data = reinterpret_cast<void*>(out_b + one);
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
+    node.nsrc = 3;
+    node.nout = 2;
+    const std::array in_a{a1.inputs[0], a2.inputs[0], a1.inputs[1]};
+    const std::array out_ops_a{a1.output, a2.output};
+    const std::array in_b{b1.inputs[0], b2.inputs[0], b1.inputs[1]};
+    const std::array out_ops_b{b1.output, b2.output};
+    verify_survives("exl3.device.multi_linear.mgemm", node, in_a, out_ops_a, out_a, 2 * one, in_b,
+                    out_ops_b);
+  }
+
+  // 2. Sibling3-GEMM case
+  {
+    auto arena = kg::TensorArena::Create(96).value();
+    constexpr int kRows = 4;
+    constexpr int kN0 = 896, kN1 = 128, kN2 = 128;
+    auto qa = Make(arena.context(), kRows, kK, kN0, Encoding::kF32, 4);
+    auto ka = Make(arena.context(), kRows, kK, kN1, Encoding::kF32, 4);
+    auto va = Make(arena.context(), kRows, kK, kN2, Encoding::kF32, 4);
+    auto qb = Make(arena.context(), kRows, kK, kN0, Encoding::kF32, 4);
+    auto kb = Make(arena.context(), kRows, kK, kN1, Encoding::kF32, 4);
+    auto vb = Make(arena.context(), kRows, kK, kN2, Encoding::kF32, 4);
+    UploadWeight(buffers, qa, 0, 51);
+    UploadWeight(buffers, ka, 0, 52);
+    UploadWeight(buffers, va, 0, 53);
+    UploadWeight(buffers, qb, 0, 54);
+    UploadWeight(buffers, kb, 0, 55);
+    UploadWeight(buffers, vb, 0, 56);
+    kg::TensorOf(qa.inputs[1].tensor)->data = reinterpret_cast<void*>(
+        buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kK, false, 13)));
+    kg::TensorOf(qb.inputs[1].tensor)->data = reinterpret_cast<void*>(
+        buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kK, false, 14)));
+    const std::uint64_t b0 = static_cast<std::uint64_t>(kRows) * kN0 * 4U;
+    const std::uint64_t b1 = static_cast<std::uint64_t>(kRows) * kN1 * 4U;
+    const std::uint64_t b2 = static_cast<std::uint64_t>(kRows) * kN2 * 4U;
+    const auto out_a = buffers.Take(b0 + b1 + b2);
+    const auto out_b = buffers.Take(b0 + b1 + b2);
+    kg::TensorOf(qa.output.tensor)->data = reinterpret_cast<void*>(out_a);
+    kg::TensorOf(ka.output.tensor)->data = reinterpret_cast<void*>(out_a + b0);
+    kg::TensorOf(va.output.tensor)->data = reinterpret_cast<void*>(out_a + b0 + b1);
+    kg::TensorOf(qb.output.tensor)->data = reinterpret_cast<void*>(out_b);
+    kg::TensorOf(kb.output.tensor)->data = reinterpret_cast<void*>(out_b + b0);
+    kg::TensorOf(vb.output.tensor)->data = reinterpret_cast<void*>(out_b + b0 + b1);
+    ir::Node node;
+    node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
+    node.nsrc = 4;
+    node.nout = 3;
+    const std::array in_a{qa.inputs[0], ka.inputs[0], va.inputs[0], qa.inputs[1]};
+    const std::array out_ops_a{qa.output, ka.output, va.output};
+    const std::array in_b{qb.inputs[0], kb.inputs[0], vb.inputs[0], qb.inputs[1]};
+    const std::array out_ops_b{qb.output, kb.output, vb.output};
+    verify_survives("exl3.device.sibling3_linear.mgemm", node, in_a, out_ops_a, out_a, b0 + b1 + b2,
+                    in_b, out_ops_b);
+  }
+
+  const auto fence = execution->Record(stream).value();
+  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  EXPECT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_TRUE(execution->Release(fence));
+  launch->reset();
+  EXPECT_TRUE(execution->DestroyStream(stream));
 }
 
 }  // namespace

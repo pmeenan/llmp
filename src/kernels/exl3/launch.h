@@ -102,9 +102,15 @@ class LaunchContext {
                                                const MultiGemmPlan& plan);
   // Variable-width / column-sliced sibling products (2 or 3 weights sharing one
   // F16 input, e.g. Q/K/V or gate/up) in one cooperative exl3_mgemm_kernel
-  // launch using size_n_list, c_list, n_stride_list and had_src_list.
+  // launch using size_n_list, c_list, n_stride_list and had_src_list. When
+  // `prepare_tables` is false, the caller guarantees `operands.tables` has
+  // already been populated in stream order (e.g. persistent per-Bound tables).
   std::expected<void, KernelFailure> SiblingGemm(const SiblingLinearOperands& operands,
-                                                 const SiblingPlan& plan);
+                                                 const SiblingPlan& plan,
+                                                 bool prepare_tables = true);
+  // Populates `operands.tables` on this context's stream for a sibling GEMM.
+  std::expected<void, KernelFailure> PrepareSiblingTables(const SiblingLinearOperands& operands,
+                                                          const SiblingPlan& plan);
   // exl3_mgemm_kernel at `plan`, cooperatively, for routed MoE expert
   // products (Op::kMatMulId): prepares the device pointer tables (and
   // optional F32->F16 or token-broadcast input scratch) on this stream,

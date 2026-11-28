@@ -456,8 +456,22 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
       kGemmSharedMemory, static_cast<cudaStream_t>(*stream))));
 }
 
+std::expected<void, KernelFailure> LaunchContext::PrepareSiblingTables(
+    const SiblingLinearOperands& o, const SiblingPlan& plan) {
+  if (o.count < 2 || o.count > kMaxSiblings || plan.slices < 2 || plan.slices > kMaxSiblingSlices ||
+      o.tables == 0 || (o.tables % 16U) != 0U) {
+    return Rejected("invalid sibling EXL3 table arguments");
+  }
+  auto stream = Begin();
+  if (!stream) {
+    return std::unexpected(stream.error());
+  }
+  return End(LaunchPrepareSiblingTables(*stream, o, plan));
+}
+
 std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinearOperands& o,
-                                                              const SiblingPlan& plan) {
+                                                              const SiblingPlan& plan,
+                                                              bool prepare_tables) {
   const Weights& w0 = o.weights[0];
   auto coresident = MultiGemmCoresident(w0.codebook, w0.bits, plan.shape, o.output, w0.half_bit);
   if (!coresident) {
@@ -468,7 +482,7 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
   }
   const void* kernel = llmp_exl3::MultiGemmKernel(
       UpstreamCodebook(w0.codebook), w0.bits, plan.shape, o.output == Output::kF32, w0.half_bit);
-  {
+  if (prepare_tables) {
     auto stream = Begin();
     if (!stream) {
       return std::unexpected(stream.error());
@@ -479,7 +493,8 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
   }
   auto stream = Begin();
   if (!stream) {
-    return AfterQueued(std::unexpected(stream.error()));
+    return prepare_tables ? AfterQueued(std::unexpected(stream.error()))
+                          : std::unexpected(stream.error());
   }
   void* a = Pointer(o.x);
   void* b_list = Pointer(o.tables + 0ULL);
@@ -507,10 +522,11 @@ std::expected<void, KernelFailure> LaunchContext::SiblingGemm(const SiblingLinea
   auto args = Arguments(a, b_list, c, size_m, size_k, size_n, locks, suh_list, a_had, svh_list,
                         indices, weights, bszm_in, bszm_out, min_index, max_index, num_tokens,
                         size_n_list, c_list, n_stride_list, had_src_list, num_had_src);
-  return AfterQueued(End(Launched(cudaLaunchCooperativeKernel(
+  auto launched = End(Launched(cudaLaunchCooperativeKernel(
       kernel, dim3(static_cast<unsigned>(plan.blocks), 1, static_cast<unsigned>(plan.slices)),
       dim3(static_cast<unsigned>(kBlockDim.at(static_cast<std::size_t>(plan.shape)))), args.data(),
-      kGemmSharedMemory, static_cast<cudaStream_t>(*stream)))));
+      kGemmSharedMemory, static_cast<cudaStream_t>(*stream))));
+  return prepare_tables ? AfterQueued(std::move(launched)) : launched;
 }
 
 std::expected<void, KernelFailure> LaunchContext::RoutedGemm(const RoutedLinearOperands& o,
