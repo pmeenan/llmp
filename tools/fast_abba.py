@@ -122,6 +122,8 @@ class BenchConfig:
     near_tie_margin: float = DEFAULT_NEAR_TIE_MARGIN
     no_solo: bool = False
     ignore_eos: bool = False
+    skip_speed: bool = False
+    skip_batch: bool = False
     equiv_bound: float | None = None
     confidence: float = 0.95
     request_timeout_s: float = 3600.0
@@ -802,6 +804,168 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_screen_markdown_summary(summary: dict[str, Any]) -> str:
+    """Format clean Markdown summary table for an `--llmp-only` screen run."""
+    cfg = summary["config"]
+    greedy_str = (
+        "skipped" if summary["greedy_ok"] is None else str(summary["greedy_ok"]).lower()
+    )
+    lines: list[str] = [
+        f"## LLMP-Only Screen Summary: `{summary['model']}`",
+        "",
+        f"- **Mode:** `llmp_only` (`skip_speed={str(summary['skip_speed']).lower()}`, "
+        f"`skip_batch={str(summary['skip_batch']).lower()}`)",
+        f"- **Workload:** `depths={cfg['depths']}`, `cells={cfg['cells']}`, "
+        f"`prompt={cfg['prompt']}`, `gen={cfg['gen']}`, `gen_long={cfg['gen_long']}`, "
+        f"`repeats={cfg['repeats']}`",
+        f"- **Controls:** `greedy_ok={greedy_str}`",
+        f"- **Verdict:** **`{summary['verdict']}`**",
+        "",
+        "| Cell | Phase | `llmp` mean ± std | Min | Max |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    for cell in summary["cells"]:
+        mean_s = f"{cell['mean']:.2f} ± {cell['std']:.2f}"
+        lines.append(
+            f"| `{cell['name']}` | {cell['phase']} | {mean_s} | "
+            f"{cell['min']:.2f} | {cell['max']:.2f} |"
+        )
+    if summary["greedy_failures"]:
+        lines.append("")
+        lines.append("### Greedy batch failures")
+        for fail in summary["greedy_failures"]:
+            lines.append(f"- {fail}")
+    return "\n".join(lines)
+
+
+def run_llmp_only(
+    *,
+    cfg: BenchConfig,
+    ids: list[int],
+    llmp_server: EngineServer,
+    out_dir: pathlib.Path,
+) -> dict[str, Any]:
+    """Run a lightweight single-arm (`llmp_1`) screening pass without a reference server."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    depths = (
+        ()
+        if cfg.skip_speed
+        else effective_depths(
+            cfg.depths,
+            max_context=cfg.max_context,
+            gen=cfg.gen,
+            gen_long=cfg.gen_long,
+        )
+    )
+    eval_cells = () if cfg.skip_batch else cfg.cells
+    run_speed = not cfg.skip_speed and bool(depths)
+    run_batch = not cfg.skip_batch and bool(eval_cells)
+    if not run_speed and not run_batch:
+        raise ValueError(
+            "llmp-only screen has no workload to run (both speed and batch skipped/empty)"
+        )
+
+    arm_dir = out_dir / "llmp_1"
+    arm_dir.mkdir(parents=True, exist_ok=True)
+    llmp_started = False
+    try:
+        base = llmp_server.start(arm_dir)
+        llmp_started = True
+        warmup_engine(
+            llmp_server.api,
+            base,
+            llmp_server.model,
+            ids,
+            depths if run_speed else (),
+            cfg.prompt if run_batch else 0,
+            timeout_s=cfg.request_timeout_s,
+        )
+        arm = run_arm_workload(
+            api=llmp_server.api,
+            base=base,
+            model=llmp_server.model,
+            ids=ids,
+            cfg=cfg,
+            depths=depths,
+            arm_label="llmp_1",
+            run_speed=run_speed,
+            run_batch=run_batch,
+        )
+        arm["engine"] = "llmp"
+    finally:
+        if llmp_started:
+            llmp_server.stop()
+
+    use_slope = bool(cfg.gen_long and cfg.gen_long > cfg.gen)
+    raw_metrics = _extract_arm_metrics(arm, use_slope)
+    specs = _cell_specs(depths, eval_cells)
+
+    screen_cells: list[dict[str, Any]] = []
+    metrics_summary: dict[str, float] = {}
+    for name, phase, metric, _required in specs:
+        vals = [float(v) for v in raw_metrics.get(name, ())]
+        if not vals:
+            continue
+        st = _stats(vals)
+        mean_val = st["mean"]
+        assert mean_val is not None
+        metrics_summary[name] = mean_val
+        screen_cells.append(
+            {
+                "name": name,
+                "phase": phase,
+                "metric": metric,
+                "mean": mean_val,
+                "std": st["std"],
+                "min": st["min"],
+                "max": st["max"],
+                "values": vals,
+            }
+        )
+
+    greedy_failures: list[str] = []
+    greedy_checks: list[bool] = []
+    for bcell in arm["batch"]:
+        if bcell["greedy_ok"] is not None:
+            greedy_checks.append(bool(bcell["greedy_ok"]))
+            if bcell["greedy_ok"] is False:
+                greedy_failures.append(f"{arm['arm_label']} c{bcell['cell']}")
+    greedy_ok: bool | None = (len(greedy_failures) == 0) if greedy_checks else None
+
+    summary: dict[str, Any] = {
+        "model": cfg.model,
+        "mode": "llmp_only",
+        "llmp_only": True,
+        "skip_speed": cfg.skip_speed,
+        "skip_batch": cfg.skip_batch,
+        "blocks_planned": 1,
+        "blocks_completed": 1,
+        "greedy_ok": greedy_ok,
+        "greedy_failures": greedy_failures,
+        "verdict": "SCREEN_ONLY",
+        "config": {
+            "depths": list(depths),
+            "cells": list(eval_cells),
+            "prompt": cfg.prompt,
+            "gen": cfg.gen,
+            "gen_long": cfg.gen_long,
+            "repeats": cfg.repeats,
+        },
+        "metrics": metrics_summary,
+        "cells": screen_cells,
+        "arms": [arm],
+    }
+    summary.update(metrics_summary)
+
+    (out_dir / "screen_summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    (out_dir / "screen_summary.md").write_text(
+        format_screen_markdown_summary(summary) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
 def run_abba(
     *,
     cfg: BenchConfig,
@@ -818,12 +982,23 @@ def run_abba(
     out_dir.mkdir(parents=True, exist_ok=True)
     resolved_mode = resolve_mode(cfg.mode, model_size_gib, cfg.dual_limit_gib)
     split_phases = resolve_split_phases(cfg.split_phases, ref_server.api, resolved_mode)
-    depths = effective_depths(
-        cfg.depths,
-        max_context=cfg.max_context,
-        gen=cfg.gen,
-        gen_long=cfg.gen_long,
+    depths = (
+        ()
+        if cfg.skip_speed
+        else effective_depths(
+            cfg.depths,
+            max_context=cfg.max_context,
+            gen=cfg.gen,
+            gen_long=cfg.gen_long,
+        )
     )
+    eval_cells = () if cfg.skip_batch else cfg.cells
+    run_speed = not cfg.skip_speed and bool(depths)
+    run_batch = not cfg.skip_batch and bool(eval_cells)
+    if not run_speed and not run_batch:
+        raise ValueError(
+            "no workload to run (both speed and batch skipped/empty)"
+        )
 
     completed_blocks: list[dict[str, Any]] = []
     all_arms: list[dict[str, Any]] = []
@@ -839,8 +1014,8 @@ def run_abba(
         base: str,
         label: str,
         *,
-        run_speed: bool = True,
-        run_batch: bool = True,
+        run_speed: bool = run_speed,
+        run_batch: bool = run_batch,
     ) -> dict[str, Any]:
         nonlocal cache_n_violations
         try:
@@ -970,7 +1145,7 @@ def run_abba(
         speed_blocks: list[dict[str, Any]] = []
         batch_blocks: list[dict[str, Any]] = []
 
-        if depths:
+        if run_speed:
             speed_blocks, early_stopped, early_stop_reasons = _run_dual_phase(
                 phase_name="speed",
                 phase_llmp=llmp_server,
@@ -983,7 +1158,7 @@ def run_abba(
                 eval_cells=(),
             )
 
-        if not early_stopped and cfg.cells:
+        if not early_stopped and run_batch:
             batch_blocks, early_stopped, early_stop_reasons = _run_dual_phase(
                 phase_name="batch",
                 phase_llmp=llmp_batch_server or llmp_server,
@@ -993,7 +1168,7 @@ def run_abba(
                 warm_depths=(),
                 warm_prompt=cfg.prompt,
                 eval_depths=(),
-                eval_cells=cfg.cells,
+                eval_cells=eval_cells,
             )
 
         total_blk = max(len(speed_blocks), len(batch_blocks))
@@ -1011,7 +1186,7 @@ def run_abba(
             )
 
         phase_blocks = {"speed": len(speed_blocks), "batch": len(batch_blocks)}
-        if depths and cfg.cells:
+        if run_speed and run_batch:
             blocks_completed_override = (
                 min(len(speed_blocks), len(batch_blocks))
                 if batch_blocks
@@ -1038,8 +1213,8 @@ def run_abba(
                 llmp_base,
                 llmp_server.model,
                 ids,
-                depths,
-                cfg.prompt,
+                depths if run_speed else (),
+                cfg.prompt if run_batch else 0,
                 timeout_s=cfg.request_timeout_s,
             )
             warmup_engine(
@@ -1047,8 +1222,8 @@ def run_abba(
                 ref_base,
                 ref_server.model,
                 ids,
-                depths,
-                cfg.prompt,
+                depths if run_speed else (),
+                cfg.prompt if run_batch else 0,
                 timeout_s=cfg.request_timeout_s,
             )
 
@@ -1069,7 +1244,10 @@ def run_abba(
                 )
                 if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
                     payload_b1, _ = _build_gate_payload(
-                        cfg=cfg, depths=depths, completed_blocks=completed_blocks
+                        cfg=cfg,
+                        depths=depths,
+                        completed_blocks=completed_blocks,
+                        cells=eval_cells,
                     )
                     gate_b1 = pg.evaluate_gate(
                         payload_b1,
@@ -1123,8 +1301,8 @@ def run_abba(
                             active_base,
                             srv.model,
                             ids,
-                            depths,
-                            cfg.prompt,
+                            depths if run_speed else (),
+                            cfg.prompt if run_batch else 0,
                             timeout_s=cfg.request_timeout_s,
                         )
                     assert active_srv is not None
@@ -1141,7 +1319,10 @@ def run_abba(
                 )
                 if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
                     payload_b1, _ = _build_gate_payload(
-                        cfg=cfg, depths=depths, completed_blocks=completed_blocks
+                        cfg=cfg,
+                        depths=depths,
+                        completed_blocks=completed_blocks,
+                        cells=eval_cells,
                     )
                     gate_b1 = pg.evaluate_gate(
                         payload_b1,
@@ -1161,7 +1342,7 @@ def run_abba(
                 active_srv.stop()
 
     payload, raw_by_cell = _build_gate_payload(
-        cfg=cfg, depths=depths, completed_blocks=completed_blocks
+        cfg=cfg, depths=depths, completed_blocks=completed_blocks, cells=eval_cells
     )
     gate_result = pg.evaluate_gate(
         payload,
@@ -1227,13 +1408,15 @@ def run_abba(
         "gate_verdict": gate_result.verdict,
         "config": {
             "depths": list(depths),
-            "cells": list(cfg.cells),
+            "cells": list(eval_cells),
             "prompt": cfg.prompt,
             "gen": cfg.gen,
             "gen_long": cfg.gen_long,
             "repeats": cfg.repeats,
             "fail_fast": cfg.fail_fast,
             "split_phases": cfg.split_phases,
+            "skip_speed": cfg.skip_speed,
+            "skip_batch": cfg.skip_batch,
             "equiv_bound": cfg.equiv_bound,
             "confidence": cfg.confidence,
         },
@@ -1681,10 +1864,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runtime-env", action="append", default=[], help="Extra NAME=VALUE env for llmp-runtime.")
 
     # Reference server
-    parser.add_argument("--ref-engine", choices=["llama", "vllm"], required=True, help="Reference engine.")
+    parser.add_argument("--ref-engine", choices=["llama", "vllm"], default=None,
+                        help="Reference engine (required unless --llmp-only is set).")
     parser.add_argument("--ref-label", default="", help="Reference label for report (default: engine version).")
     parser.add_argument("--ref-image", default="", help="Docker image override for reference server.")
-    parser.add_argument("--checkpoint", type=pathlib.Path, required=True, help="GGUF file (llama) or HF dir (vllm).")
+    parser.add_argument("--checkpoint", type=pathlib.Path, default=None,
+                        help="GGUF file (llama) or HF dir (vllm) (required unless --llmp-only is set).")
     parser.add_argument("--ref-port", type=int, default=18928, help="Loopback port for reference server.")
     parser.add_argument("--ref-context", type=int, default=0, help="Reference context override (0 = --context).")
     parser.add_argument("--ref-batch-context", type=int, default=DEFAULT_REF_BATCH_CONTEXT,
@@ -1703,7 +1888,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--ref-extra-arg", action="append", default=[], help="Extra argument for reference server.")
 
-    # Scheduling & fail-fast controls
+    # Screening & scheduling controls
+    parser.add_argument("--llmp-only", action="store_true",
+                        help="Lightweight single-engine screening pass (1 arm llmp_1, no reference, verdict=SCREEN_ONLY).")
+    parser.add_argument("--skip-speed", action="store_true",
+                        help="Skip single-stream speed depths (prefill/decode).")
+    parser.add_argument("--skip-batch", action="store_true",
+                        help="Skip concurrent batch cells.")
     parser.add_argument("--mode", choices=["auto", "dual", "swap"], default="auto",
                         help="Execution mode: auto (<= dual-limit-gib -> dual), dual, or swap.")
     parser.add_argument("--split-phases", choices=["auto", "always", "never"], default="auto",
@@ -1746,6 +1937,38 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _make_llmp_server_from_args(
+    args: argparse.Namespace,
+    *,
+    context: int,
+    slots: int,
+) -> LlmpRuntimeServer:
+    runtime_env = dict(item.split("=", 1) for item in args.runtime_env)
+    return LlmpRuntimeServer(
+        runtime=args.runtime.resolve(),
+        store=args.store.resolve(),
+        artifact=args.artifact,
+        model=args.model,
+        port=args.llmp_port,
+        context=context,
+        slots=slots,
+        prefill_chunk=args.chunk,
+        kv_encoding=args.kv_encoding,
+        runtime_env=runtime_env,
+    )
+
+
+def build_llmp_server_from_args(args: argparse.Namespace) -> LlmpRuntimeServer:
+    """Construct the single `LlmpRuntimeServer` handle used by `--llmp-only` mode."""
+    ctx = (
+        min(args.context, args.max_context)
+        if args.max_context is not None
+        else args.context
+    )
+    slots = 1 if args.skip_batch else args.slots
+    return _make_llmp_server_from_args(args, context=ctx, slots=slots)
+
+
 def build_servers_from_args(
     args: argparse.Namespace,
     *,
@@ -1753,7 +1976,6 @@ def build_servers_from_args(
     split_phases: bool,
 ) -> tuple[EngineServer, EngineServer, EngineServer | None, EngineServer | None]:
     """Construct primary (and optional Phase 2 batch) EngineServer handles from CLI args."""
-    runtime_env = dict(item.split("=", 1) for item in args.runtime_env)
     speed_ctx = (
         min(args.context, args.max_context)
         if args.max_context is not None
@@ -1767,18 +1989,7 @@ def build_servers_from_args(
     )
 
     def _make_llmp(context: int, slots: int) -> LlmpRuntimeServer:
-        return LlmpRuntimeServer(
-            runtime=args.runtime.resolve(),
-            store=args.store.resolve(),
-            artifact=args.artifact,
-            model=args.model,
-            port=args.llmp_port,
-            context=context,
-            slots=slots,
-            prefill_chunk=args.chunk,
-            kv_encoding=args.kv_encoding,
-            runtime_env=runtime_env,
-        )
+        return _make_llmp_server_from_args(args, context=context, slots=slots)
 
     def _make_ref(context: int, slots: int) -> EngineServer:
         if args.ref_engine == "llama":
@@ -1834,8 +2045,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    ref_label = args.ref_label or (
-        "llama.cpp v1.0.0" if args.ref_engine == "llama" else "vLLM v0.33.0"
+    if args.skip_speed and args.skip_batch:
+        parser.error("cannot combine --skip-speed and --skip-batch")
+    if not args.llmp_only:
+        if not args.ref_engine:
+            parser.error("--ref-engine is required unless --llmp-only is set")
+        if args.checkpoint is None:
+            parser.error("--checkpoint is required unless --llmp-only is set")
+
+    ref_label = (
+        "llmp-only"
+        if args.llmp_only
+        else (
+            args.ref_label
+            or ("llama.cpp v1.0.0" if args.ref_engine == "llama" else "vLLM v0.33.0")
+        )
     )
     cfg = BenchConfig(
         model=args.model,
@@ -1843,7 +2067,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode=args.mode,
         split_phases=args.split_phases,
         dual_limit_gib=args.dual_limit_gib,
-        blocks=args.blocks,
+        blocks=1 if args.llmp_only else args.blocks,
         repeats=args.repeats,
         depths=_parse_int_csv(args.depths),
         max_context=args.max_context,
@@ -1855,9 +2079,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         near_tie_margin=args.near_tie_margin,
         no_solo=args.no_solo,
         ignore_eos=args.ignore_eos,
+        skip_speed=args.skip_speed,
+        skip_batch=args.skip_batch,
         equiv_bound=args.equiv_bound if (args.equiv_bound is not None and args.equiv_bound > 0.0) else None,
         confidence=args.confidence,
     )
+
+    ids = read_ids(args.ids)
+    if args.llmp_only:
+        llmp_srv = build_llmp_server_from_args(args)
+        summary = run_llmp_only(
+            cfg=cfg,
+            ids=ids,
+            llmp_server=llmp_srv,
+            out_dir=args.out,
+        )
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(format_screen_markdown_summary(summary))
+        return 0
 
     artifact_dir = args.store / args.artifact
     model_size_gib = estimate_model_size_gib(
@@ -1877,7 +2118,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.no_drop_caches
         else make_drop_caches_fn(shlex.split(args.drop_caches_cmd))
     )
-    ids = read_ids(args.ids)
     summary = run_abba(
         cfg=cfg,
         ids=ids,

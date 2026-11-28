@@ -1039,5 +1039,312 @@ class FastAbbaExecutionTests(unittest.TestCase):
         self.assertEqual(tracker.cross_engine_overlaps, 0)
 
 
+class LlmpOnlyScreenTests(unittest.TestCase):
+    def test_parser_defaults_and_llmp_only_optional_ref_flags(self) -> None:
+        parser = fa.build_parser()
+        args = parser.parse_args(
+            [
+                "--llmp-only",
+                "--model",
+                "test-model",
+                "--ids",
+                "/tmp/ids.i32",
+                "--out",
+                "/tmp/out",
+                "--runtime",
+                "/tmp/llmp-runtime",
+                "--store",
+                "/tmp/store",
+                "--artifact",
+                "art-1",
+            ]
+        )
+        self.assertTrue(args.llmp_only)
+        self.assertFalse(args.skip_speed)
+        self.assertFalse(args.skip_batch)
+        self.assertIsNone(args.ref_engine)
+        self.assertIsNone(args.checkpoint)
+        self.assertEqual(args.ref_image, "")
+
+        srv_full = fa.build_llmp_server_from_args(args)
+        self.assertEqual((srv_full.slots, srv_full.context), (4, 16384))
+
+        args_skip_batch = parser.parse_args(
+            [
+                "--llmp-only",
+                "--skip-batch",
+                "--model",
+                "test-model",
+                "--ids",
+                "/tmp/ids.i32",
+                "--out",
+                "/tmp/out",
+                "--runtime",
+                "/tmp/llmp-runtime",
+                "--store",
+                "/tmp/store",
+                "--artifact",
+                "art-1",
+                "--max-context",
+                "8192",
+            ]
+        )
+        srv_speed = fa.build_llmp_server_from_args(args_skip_batch)
+        self.assertEqual((srv_speed.slots, srv_speed.context), (1, 8192))
+
+        args_skip_speed = parser.parse_args(
+            [
+                "--llmp-only",
+                "--skip-speed",
+                "--cells",
+                "4",
+                "--model",
+                "test-model",
+                "--ids",
+                "/tmp/ids.i32",
+                "--out",
+                "/tmp/out",
+                "--runtime",
+                "/tmp/llmp-runtime",
+                "--store",
+                "/tmp/store",
+                "--artifact",
+                "art-1",
+            ]
+        )
+        srv_batch = fa.build_llmp_server_from_args(args_skip_speed)
+        self.assertEqual((srv_batch.slots, srv_batch.context), (4, 16384))
+
+    def test_llmp_only_full_screen_cli_and_schema(self) -> None:
+        tracker = _OverlapTracker()
+        llmp = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.002,
+            tok_s=500.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ids_path = root / "ids.i32"
+            ids = _make_ids(16384)
+            ids_path.write_bytes(struct.pack(f"<{len(ids)}i", *ids))
+            out_dir = root / "screen_full"
+
+            with (
+                unittest.mock.patch.object(fa, "LlmpRuntimeServer", return_value=llmp) as llmp_cls,
+                unittest.mock.patch.object(fa, "DockerLlamaServer") as llama_cls,
+                unittest.mock.patch.object(fa, "DockerVllmServer") as vllm_cls,
+            ):
+                rc = fa.main(
+                    [
+                        "--llmp-only",
+                        "--model",
+                        "test-model",
+                        "--ids",
+                        str(ids_path),
+                        "--out",
+                        str(out_dir),
+                        "--runtime",
+                        str(root / "llmp-runtime"),
+                        "--store",
+                        str(root / "store"),
+                        "--artifact",
+                        "art-1",
+                        "--depths",
+                        "8192",
+                        "--cells",
+                        "1,2,4",
+                        "--prompt",
+                        "32",
+                        "--gen",
+                        "4",
+                        "--gen-long",
+                        "8",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            llmp_cls.assert_called_once()
+            llama_cls.assert_not_called()
+            vllm_cls.assert_not_called()
+            self.assertEqual(llmp.start_count, 1)
+            self.assertEqual(llmp.stop_count, 1)
+            self.assertEqual(llmp.start_run_dirs, [out_dir / "llmp_1"])
+            self.assertEqual(tracker.running_servers, set())
+
+            summary_path = out_dir / "screen_summary.json"
+            md_path = out_dir / "screen_summary.md"
+            self.assertTrue(summary_path.is_file())
+            self.assertTrue(md_path.is_file())
+            self.assertFalse((out_dir / "summary.json").exists())
+
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            md = md_path.read_text(encoding="utf-8")
+            self.assertEqual(summary["verdict"], "SCREEN_ONLY")
+            self.assertNotIn("QUALIFIED", summary_path.read_text(encoding="utf-8"))
+            self.assertNotIn("QUALIFIED", md)
+            self.assertEqual(summary["blocks_planned"], 1)
+            self.assertEqual(summary["blocks_completed"], 1)
+            self.assertEqual(len(summary["arms"]), 1)
+            self.assertEqual(summary["arms"][0]["arm_label"], "llmp_1")
+            self.assertTrue(summary["greedy_ok"])
+            for key in (
+                "prefill_8k",
+                "decode_8k",
+                "c1_decode",
+                "c2_decode",
+                "c4_decode",
+                "c1_wall_tok_s",
+                "c2_wall_tok_s",
+                "c4_wall_tok_s",
+            ):
+                self.assertIn(key, summary)
+                self.assertGreater(summary[key], 0.0)
+                self.assertIn(key, md)
+
+    def test_llmp_only_skip_batch_runs_only_speed(self) -> None:
+        tracker = _OverlapTracker()
+        llmp = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.002,
+            tok_s=500.0,
+        )
+        cfg = fa.BenchConfig(
+            model="test-model",
+            reference="llmp-only",
+            depths=(8192,),
+            cells=(1, 2, 4),
+            prompt=32,
+            gen=4,
+            gen_long=8,
+            skip_batch=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "screen_speed_only"
+            summary = fa.run_llmp_only(
+                cfg=cfg,
+                ids=_make_ids(16384),
+                llmp_server=llmp,
+                out_dir=out_dir,
+            )
+            self.assertEqual(llmp.start_count, 1)
+            self.assertEqual(llmp.stop_count, 1)
+            self.assertEqual(summary["verdict"], "SCREEN_ONLY")
+            self.assertIsNone(summary["greedy_ok"])
+            self.assertEqual(summary["arms"][0]["batch"], [])
+            self.assertEqual(len(summary["arms"][0]["speed"]), 1)
+            # Warmup(8192) + gen=1, gen=4, gen=8 at depth=8192 -> 4 requests total.
+            self.assertEqual([len(r["prompt"]) for r in llmp.requests_seen], [8192, 8192, 8192, 8192])
+            self.assertIn("prefill_8k", summary)
+            self.assertIn("decode_8k", summary)
+            self.assertNotIn("c1_decode", summary)
+            self.assertNotIn("c4_wall_tok_s", summary)
+
+    def test_llmp_only_skip_speed_with_specific_cell(self) -> None:
+        tracker = _OverlapTracker()
+        llmp = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.002,
+            tok_s=500.0,
+        )
+        cfg = fa.BenchConfig(
+            model="test-model",
+            reference="llmp-only",
+            depths=(8192,),
+            cells=(4,),
+            prompt=32,
+            gen=4,
+            gen_long=8,
+            skip_speed=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "screen_c4_only"
+            summary = fa.run_llmp_only(
+                cfg=cfg,
+                ids=_make_ids(16384),
+                llmp_server=llmp,
+                out_dir=out_dir,
+            )
+            self.assertEqual(llmp.start_count, 1)
+            self.assertEqual(llmp.stop_count, 1)
+            self.assertEqual(summary["verdict"], "SCREEN_ONLY")
+            self.assertTrue(summary["greedy_ok"])
+            self.assertEqual(summary["arms"][0]["speed"], [])
+            self.assertEqual([c["cell"] for c in summary["arms"][0]["batch"]], [4])
+            # All requests (warmup + solo + c4) used prompt len 32, never 8192.
+            self.assertTrue(all(len(r["prompt"]) == 32 for r in llmp.requests_seen))
+            self.assertIn("c4_decode", summary)
+            self.assertIn("c4_wall_tok_s", summary)
+            self.assertNotIn("prefill_8k", summary)
+            self.assertNotIn("decode_8k", summary)
+            self.assertNotIn("c1_decode", summary)
+            self.assertNotIn("c2_decode", summary)
+
+    def test_main_requires_ref_without_llmp_only_and_rejects_skip_both(self) -> None:
+        base_args = [
+            "--model",
+            "test-model",
+            "--ids",
+            "/tmp/ids.i32",
+            "--out",
+            "/tmp/out",
+            "--runtime",
+            "/tmp/llmp-runtime",
+            "--store",
+            "/tmp/store",
+            "--artifact",
+            "art-1",
+        ]
+        with self.assertRaises(SystemExit) as cm1:
+            fa.main(base_args)
+        self.assertEqual(cm1.exception.code, 2)
+
+        with self.assertRaises(SystemExit) as cm2:
+            fa.main(base_args + ["--llmp-only", "--skip-speed", "--skip-batch"])
+        self.assertEqual(cm2.exception.code, 2)
+
+    def test_llmp_only_stops_server_on_exception(self) -> None:
+        tracker = _OverlapTracker()
+        llmp = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.002,
+            tok_s=500.0,
+        )
+        cfg = fa.BenchConfig(
+            model="test-model",
+            reference="llmp-only",
+            depths=(64,),
+            cells=(1,),
+            prompt=32,
+            gen=4,
+            gen_long=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(
+                fa, "run_arm_workload", side_effect=RuntimeError("screen boom")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "screen boom"):
+                    fa.run_llmp_only(
+                        cfg=cfg,
+                        ids=_make_ids(1024),
+                        llmp_server=llmp,
+                        out_dir=pathlib.Path(tmp) / "screen_err",
+                    )
+        self.assertEqual(llmp.start_count, 1)
+        self.assertEqual(llmp.stop_count, 1)
+        self.assertEqual(tracker.running_servers, set())
+
+
 if __name__ == "__main__":
     unittest.main()
