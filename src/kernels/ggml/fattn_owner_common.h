@@ -120,6 +120,16 @@ inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int6
   return (kd == 512 && ratio % 8 == 0) ||
          (kd == 256 && ratio > 4 && (ratio % 8 != 0 || rows >= 2));
 }
+// Multi-row MQA Split-K (D = 512, kv_heads = 1, q_heads = 64, rows = 1..4,
+// no softcap, optional sinks): allows multi-row speculative verify with sinks
+// in FlashAttnOwnerRootsCommon and single-owner FlashAttnMma.
+inline bool OwnerCommonMqaMultiRowEligible(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                           std::int64_t q_heads, std::int64_t kv_heads,
+                                           float softcap) {
+  return kd == 512 && vd == 512 && rows >= 1 && rows <= 4 && q_heads == 64 && kv_heads == 1 &&
+         softcap == 0.0F;
+}
+
 // Whether the grouped tile's groups are whole (its sinks are read from each
 // group's first head, RE-030).
 inline bool OwnerCommonGroupedWhole(std::int64_t q_heads, std::int64_t kv_heads) {

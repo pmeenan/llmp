@@ -202,6 +202,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x0F0F0F0F: "GGML Q4_K/Q5_K/Q6_K packed 4-byte low-nibble bitmask for INT8 MMA",
         0x01010101: "GGML Q5_K packed 4-byte 5th-bit mask for m16n8k32 INT8 MMA",
         0x03030303: "GGML Q6_K packed 4-byte high-2-bit mask for m16n8k16 INT8 MMA",
+        0x04040404: "GGML Q3_K packed 4-byte 3rd-bit mask and -4 zero-point bias (vecdotq.cuh)",
         0x20202020: "GGML Q6_K packed 4-byte sign-bit mask (q6 - 32) for m16n8k16 INT8 MMA",
         0x1F1F1F1F: "GGML Q6_K packed 4-byte low-5-bit magnitude mask for m16n8k16 INT8 MMA",
     },

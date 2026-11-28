@@ -191,7 +191,9 @@ std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwn
   // runtime fallback has no sink term and refuses them.
   if (in.sinks != nullptr) {
     if (!s.mma_compiled) return Rejected("owner common attention sinks need the MMA kernel");
-    if (s.rows != 1) return Rejected("owner common attention sinks are qualified at decode only");
+    if (s.rows != 1 &&
+        !OwnerCommonMqaMultiRowEligible(s.kd, s.vd, s.rows, s.q_heads, s.kv_heads, s.softcap))
+      return Rejected("owner common attention sinks are qualified at decode only");
     if (!Shape(
             in.sinks, GGML_TYPE_F32, {static_cast<std::uint64_t>(s.q_heads), 1, 1, 1},
             {4, static_cast<std::uint64_t>(s.q_heads) * 4,

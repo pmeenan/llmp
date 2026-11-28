@@ -741,11 +741,12 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMma(const LaunchCont
     }
     auto sp = PlanFlashAttnSingleMqaSplitK(launch, node);
     if (!sp) return std::unexpected(sp.error());
+    const int rows = static_cast<int>(node->src[0]->ne[1]);
     FlashAttnMmaPlan plan{};
     plan.head = static_cast<int>(node->src[0]->ne[0]);
-    plan.group = 16;
-    plan.columns = 1;
-    plan.blocks = sp->parallel_blocks * 4;
+    plan.group = rows > 1 ? 8 : 16;
+    plan.columns = rows;
+    plan.blocks = sp->parallel_blocks * (rows > 1 ? 8 : 4);
     plan.scratch = sp->scratch;
     return plan;
   }

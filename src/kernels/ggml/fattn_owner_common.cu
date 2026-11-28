@@ -1784,12 +1784,16 @@ void QueueGroupSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
 // KV buffer), each KV cell is staged into SMEM once and reused for both Q*K^T
 // and P*V, cutting DRAM KV reads by 4x-16x and filling all 48 GB10 SMs at C1/C4.
 inline constexpr int kMqaHeadTile = 16;
-inline constexpr int kMqaHeadTiles = 4;  // 64 / 16
+inline constexpr int kMqaHeadTiles = 4;    // 64 / 16 (rows == 1)
+inline constexpr int kMqaMrHeadTile = 8;   // 8 warps * 1 head/warp (rows == 2..4, D == 512)
+inline constexpr int kMqaMrHeadTiles = 8;  // 64 / 8
 
 inline bool OwnerMqaSplitKEligible(const FlashAttnOwners& in) {
   const std::int64_t d = in.q->ne[0];
-  if ((d != 256 && d != 512) || in.v[0]->ne[0] != d || in.q->ne[1] != 1 ||
-      in.logit_softcap != 0.0F || in.mask == nullptr) {
+  const std::int64_t rows = in.q->ne[1];
+  const bool row_ok = (d == 512) ? (rows >= 1 && rows <= 4) : (rows == 1);
+  if ((d != 256 && d != 512) || in.v[0]->ne[0] != d || !row_ok || in.logit_softcap != 0.0F ||
+      in.mask == nullptr || in.mask->ne[1] < rows) {
     return false;
   }
   if (in.k[0]->ne[2] != 1 || in.q->ne[2] != 64) {
@@ -1797,6 +1801,8 @@ inline bool OwnerMqaSplitKEligible(const FlashAttnOwners& in) {
   }
   if ((in.k[0]->nb[1] & 15) != 0 || (in.k[0]->nb[2] & 15) != 0 || (in.v[0]->nb[1] & 15) != 0 ||
       (in.v[0]->nb[2] & 15) != 0 || (in.q->nb[2] & 7) != 0 || (in.q->nb[3] & 7) != 0 ||
+      (rows > 1 &&
+       ((in.q->nb[1] & 7) != 0 || (in.mask->nb[1] & 7) != 0 || (in.output->nb[2] & 15) != 0)) ||
       (in.owner_count > 1 && (in.mask->nb[3] & 7) != 0) || (in.output->nb[1] & 15) != 0 ||
       (in.output->nb[3] & 15) != 0) {
     return false;
@@ -1818,11 +1824,12 @@ inline bool OwnerMqaSplitKEligible(const FlashAttnOwners& in) {
   return true;
 }
 
-inline int MqaSplitKCount(int nsm, int owners, int cells, int head_dim) {
+inline int MqaSplitKCount(int nsm, int owners, int cells, int head_dim,
+                          int head_tiles = kMqaHeadTiles) {
   // Keep per-owner split count owner-invariant across C1..C4 so every owner
   // executes the exact same Split-K reduction boundaries.
   const int owners_eff = (owners <= 4) ? 1 : owners;
-  const int tiles = std::max(1, kMqaHeadTiles * owners_eff);
+  const int tiles = std::max(1, head_tiles * owners_eff);
   const int target = (head_dim == 512) ? nsm : (nsm * 2);
   const int max_splits = (head_dim == 512) ? 24 : 32;
   const int by_cells = std::max(1, cells / kGroup4SplitBatch);
@@ -2285,21 +2292,493 @@ __global__ void __launch_bounds__(256, 2) flash_attn_owner_mqa_splitk_f16(
   }
 }
 
+template <int D, bool KEqV, bool Bounded>
+__global__ void __launch_bounds__(256, 1) flash_attn_owner_mqa_splitk_mr_f16(
+    const char* q_ptr, llmp_fattn_owner::OwnerRootBases<Bounded> bases, const char* mask_ptr,
+    const float* sinks_ptr, const int* range_ptr, float* dst_ptr, float* partial_o,
+    float2* partial_ml, float scale, int splits, int cells, int rows, std::int32_t q_nb1,
+    std::int32_t q_nb2, std::int32_t q_nb3, std::int32_t k_nb1, std::int32_t v_nb1,
+    std::int32_t mask_nb1, std::int32_t mask_nb3, std::int32_t dst_nb1, std::int32_t dst_nb2,
+    std::int32_t dst_nb3) {
+  constexpr int kMaxRows = 4;
+  constexpr int kVec4PerLane = D / 256;            // 2 (D=512)
+  constexpr int kHalf2PerLane = kVec4PerLane * 4;  // 8
+  constexpr int kHalf2PerRow = D / 2;
+  constexpr int kUint4PerRow = D / 8;  // 64 (D=512)
+  constexpr int kStages = 3;
+  constexpr int kToks = 4;
+  constexpr int kRowsPerStage = KEqV ? kToks : (kToks * 2);
+  constexpr float kLog2E = 1.44269504088896340736f;
+
+  ggml_cuda_pdl_sync();
+
+  const int split_id = static_cast<int>(blockIdx.x);
+  const int head_tile = static_cast<int>(blockIdx.y);  // 0..7
+  const int owner = static_cast<int>(blockIdx.z);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);  // 0..7
+  const int tid = (warp * 32) + lane;              // 0..255
+
+  const int actual_cells = [&]() {
+    if constexpr (Bounded) {
+      return min(cells, bases.cells[owner]);
+    } else {
+      return cells;
+    }
+  }();
+
+  const char* mask_owner = mask_ptr + (static_cast<std::int64_t>(owner) * mask_nb3);
+  const auto mask_row_at = [&](int r) -> const half* {
+    return reinterpret_cast<const half*>(mask_owner + (static_cast<std::int64_t>(r) * mask_nb1));
+  };
+
+  int c_begin = 0;
+  int c_end = actual_cells;
+  if (range_ptr != nullptr) {
+    const int packed = range_ptr[owner];
+    c_begin = llmp_fattn_owner::OwnerRangeStart(packed) * kGroup4SplitBatch;
+    c_end = min(llmp_fattn_owner::OwnerRangeEnd(packed) * kGroup4SplitBatch, actual_cells);
+    if (c_begin > c_end) c_begin = c_end;
+  } else {
+    const int granules = (actual_cells + kGroup4SplitBatch - 1) / kGroup4SplitBatch;
+    const auto granule_live = [&](int g0) -> unsigned {
+      const int g = g0 + lane;
+      int any = 0;
+      if (g < granules) {
+        const int c0 = g * kGroup4SplitBatch;
+        const int lim = min(actual_cells - c0, kGroup4SplitBatch);
+        const int h2_count = lim >> 1;
+        for (int r = 0; r < rows && !any; ++r) {
+          const half* mrow = mask_row_at(r);
+          const half2* mh2 = reinterpret_cast<const half2*>(mrow);
+          for (int j = 0; j < h2_count && !any; ++j) {
+            const float2 mv = __half22float2(mh2[(c0 >> 1) + j]);
+            any |= !(isinf(mv.x) && isinf(mv.y));
+          }
+          if (!any && (lim & 1) != 0) {
+            any = !isinf(__half2float(mrow[c0 + lim - 1]));
+          }
+        }
+      }
+      return __ballot_sync(0xFFFFFFFFU, any);
+    };
+    int g_start = granules;
+    for (int g0 = 0; g0 < granules; g0 += 32) {
+      if (const unsigned bm = granule_live(g0)) {
+        g_start = g0 + __ffs(bm) - 1;
+        break;
+      }
+    }
+    int g_end = 0;
+    if (g_start < granules) {
+      for (int g0 = ((granules - 1) / 32) * 32; g0 >= 0; g0 -= 32) {
+        if (const unsigned bm = granule_live(g0)) {
+          g_end = g0 + 32 - __clz(bm);
+          break;
+        }
+      }
+    }
+    c_begin = g_start * kGroup4SplitBatch;
+    c_end = min(g_end * kGroup4SplitBatch, actual_cells);
+  }
+  const int total_vis = max(0, c_end - c_begin);
+  const int vis_tiles = (total_vis + 15) / 16;
+  const int my_begin = min(c_end, c_begin + (((vis_tiles * split_id) / splits) * 16));
+  const int my_end = min(c_end, c_begin + (((vis_tiles * (split_id + 1)) / splits) * 16));
+
+  const int q_head = (head_tile * kMqaMrHeadTile) + warp;
+  const char* q_head_base = q_ptr + (static_cast<std::int64_t>(owner) * q_nb3) +
+                            (static_cast<std::int64_t>(q_head) * q_nb2);
+  const float effective_scale = scale * kLog2E;
+
+  half2 q_h2[kMaxRows][kHalf2PerLane];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) {
+    if (r < rows) {
+      const float2* q_row =
+          reinterpret_cast<const float2*>(q_head_base + (static_cast<std::int64_t>(r) * q_nb1));
+#pragma unroll
+      for (int v = 0; v < kVec4PerLane; ++v) {
+        const int base_h2 = (v * 128) + (lane * 4);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          q_h2[r][(v * 4) + i] = __float22half2_rn(q_row[base_h2 + i]);
+        }
+      }
+    }
+  }
+
+  float2 o[kMaxRows][kHalf2PerLane];
+  float m[kMaxRows];
+  float l[kMaxRows];
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) {
+#pragma unroll
+    for (int i = 0; i < kHalf2PerLane; ++i) {
+      o[r][i] = make_float2(0.0f, 0.0f);
+    }
+    m[r] = -INFINITY;
+    l[r] = 0.0f;
+  }
+
+  const char* k_head = bases.k[owner];
+  const char* v_head = bases.v[owner];
+
+  std::uint64_t l2_evict_policy = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_evict_policy));
+#endif
+
+  __shared__ uint4 smem[kStages][kRowsPerStage][kUint4PerRow];
+
+  auto tok_any_visible = [&](int c_tok) -> bool {
+    if (c_tok >= my_end) return false;
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (r < rows && __half2float(mask_row_at(r)[c_tok]) != -INFINITY) return true;
+    }
+    return false;
+  };
+
+  auto prefetch_quad = [&](int stage, int c0) {
+    const int load_row = tid >> 6;  // 0..3
+    const int load_vec = tid & 63;  // 0..63
+    if constexpr (KEqV) {
+      const int c_tok = c0 + load_row;
+      if (tok_any_visible(c_tok)) {
+        const char* gptr = k_head + (static_cast<std::int64_t>(c_tok) * k_nb1) + (load_vec * 16);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const std::uint32_t sptr =
+            static_cast<std::uint32_t>(__cvta_generic_to_shared(&smem[stage][load_row][load_vec]));
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sptr),
+                     "l"(gptr), "l"(l2_evict_policy));
+#else
+        smem[stage][load_row][load_vec] = *reinterpret_cast<const uint4*>(gptr);
+#endif
+      }
+    } else {
+      const bool load_is_v = (load_row >= 2);
+      const int load_tok_off = load_row & 1;
+      const char* load_base = (load_is_v ? v_head : k_head) + (load_vec * 16);
+      const std::int64_t load_stride = load_is_v ? v_nb1 : k_nb1;
+      const int smem_base_row = load_is_v ? (kToks + load_tok_off) : load_tok_off;
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int c_tok = c0 + (sub * 2) + load_tok_off;
+        if (tok_any_visible(c_tok)) {
+          const char* gptr = load_base + (static_cast<std::int64_t>(c_tok) * load_stride);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+          const std::uint32_t sptr = static_cast<std::uint32_t>(
+              __cvta_generic_to_shared(&smem[stage][smem_base_row + (sub * 2)][load_vec]));
+          asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sptr),
+                       "l"(gptr), "l"(l2_evict_policy));
+#else
+          smem[stage][smem_base_row + (sub * 2)][load_vec] = *reinterpret_cast<const uint4*>(gptr);
+#endif
+        }
+      }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n");
+#endif
+  };
+
+  auto dot_all_smem = [&](const uint4* row, float (&d_out)[kMaxRows]) {
+    float d[kMaxRows] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int v = 0; v < kVec4PerLane; ++v) {
+      const uint4 kv = row[(v * 32) + lane];
+      half2 h2[4];
+      memcpy(h2, &kv, 16);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(h2[i]);
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+          if (r < rows) {
+            const float2 qf = __half22float2(q_h2[r][(v * 4) + i]);
+            d[r] = fmaf(qf.x, f.x, d[r]);
+            d[r] = fmaf(qf.y, f.y, d[r]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+      for (int r = 0; r < kMaxRows; ++r) {
+        if (r < rows) {
+          d[r] += __shfl_xor_sync(0xFFFFFFFFU, d[r], offset);
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      d_out[r] = d[r] * effective_scale;
+    }
+  };
+
+  auto acc_v_all_smem = [&](const uint4* row, const float (&p)[kMaxRows],
+                            const bool (&active)[kMaxRows]) {
+#pragma unroll
+    for (int v = 0; v < kVec4PerLane; ++v) {
+      const uint4 vv = row[(v * 32) + lane];
+      half2 h2[4];
+      memcpy(h2, &vv, 16);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(h2[i]);
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+          if (active[r]) {
+            o[r][(v * 4) + i].x = fmaf(p[r], f.x, o[r][(v * 4) + i].x);
+            o[r][(v * 4) + i].y = fmaf(p[r], f.y, o[r][(v * 4) + i].y);
+          }
+        }
+      }
+    }
+  };
+
+  const int n_iters = (max(0, my_end - my_begin) + kToks - 1) / kToks;
+  if (n_iters > 0) {
+    prefetch_quad(0, my_begin);
+    for (int it = 0; it < n_iters; ++it) {
+      const int cur = it % kStages;
+      const int c0 = my_begin + (it * kToks);
+      if (it + 1 < n_iters) {
+        prefetch_quad((it + 1) % kStages, c0 + kToks);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 1;\n" : : : "memory");
+#endif
+      } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;\n" : : : "memory");
+#endif
+      }
+      __syncthreads();
+
+      bool all_zero_mask = ((c0 & 3) == 0 && c0 + 3 < my_end);
+      if (all_zero_mask) {
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+          if (r < rows && (*reinterpret_cast<const std::uint64_t*>(mask_row_at(r) + c0)) != 0ULL) {
+            all_zero_mask = false;
+          }
+        }
+      }
+
+      if (all_zero_mask) {
+        float s[kMaxRows][kToks];
+        float m4[kMaxRows] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+#pragma unroll
+        for (int t = 0; t < kToks; ++t) {
+          float dt[kMaxRows];
+          dot_all_smem(smem[cur][t], dt);
+#pragma unroll
+          for (int r = 0; r < kMaxRows; ++r) {
+            if (r < rows) {
+              s[r][t] = dt[r];
+              m4[r] = (isnan(m4[r]) || isnan(dt[r])) ? NAN : fmaxf(m4[r], dt[r]);
+            }
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+          if (r < rows) {
+            const float m_new = (isnan(m[r]) || isnan(m4[r])) ? NAN : fmaxf(m[r], m4[r]);
+            if (m_new != m[r] || isnan(m_new)) {
+              const float a =
+                  (m[r] == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m[r] - m_new);
+#pragma unroll
+              for (int i = 0; i < kHalf2PerLane; ++i) {
+                o[r][i].x *= a;
+                o[r][i].y *= a;
+              }
+              l[r] *= a;
+              m[r] = m_new;
+            }
+          }
+        }
+        bool all_active[kMaxRows];
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) all_active[r] = (r < rows);
+#pragma unroll
+        for (int t = 0; t < kToks; ++t) {
+          float w[kMaxRows] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+          for (int r = 0; r < kMaxRows; ++r) {
+            if (r < rows) {
+              w[r] = (s[r][t] == -INFINITY && m[r] == -INFINITY) ? 0.0f : exp2f(s[r][t] - m[r]);
+              l[r] += w[r];
+            }
+          }
+          acc_v_all_smem(smem[cur][KEqV ? t : (kToks + t)], w, all_active);
+        }
+      } else {
+        float mv[kMaxRows][kToks];
+        bool tok_vis[kToks] = {false, false, false, false};
+        bool any = false;
+#pragma unroll
+        for (int t = 0; t < kToks; ++t) {
+#pragma unroll
+          for (int r = 0; r < kMaxRows; ++r) {
+            const float v =
+                (r < rows && c0 + t < my_end) ? __half2float(mask_row_at(r)[c0 + t]) : -INFINITY;
+            mv[r][t] = v;
+            if (v != -INFINITY) {
+              tok_vis[t] = true;
+              any = true;
+            }
+          }
+        }
+        if (any) {
+          float s[kMaxRows][kToks];
+          float m4[kMaxRows] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+#pragma unroll
+          for (int t = 0; t < kToks; ++t) {
+            if (tok_vis[t]) {
+              float dt[kMaxRows];
+              dot_all_smem(smem[cur][t], dt);
+#pragma unroll
+              for (int r = 0; r < kMaxRows; ++r) {
+                if (mv[r][t] != -INFINITY) {
+                  s[r][t] = dt[r] + (mv[r][t] * kLog2E);
+                  m4[r] = (isnan(m4[r]) || isnan(s[r][t])) ? NAN : fmaxf(m4[r], s[r][t]);
+                } else {
+                  s[r][t] = -INFINITY;
+                }
+              }
+            } else {
+#pragma unroll
+              for (int r = 0; r < kMaxRows; ++r) s[r][t] = -INFINITY;
+            }
+          }
+#pragma unroll
+          for (int r = 0; r < kMaxRows; ++r) {
+            if (r < rows) {
+              const float m_new = (isnan(m[r]) || isnan(m4[r])) ? NAN : fmaxf(m[r], m4[r]);
+              if (m_new != m[r] || isnan(m_new)) {
+                const float a =
+                    (m[r] == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m[r] - m_new);
+#pragma unroll
+                for (int i = 0; i < kHalf2PerLane; ++i) {
+                  o[r][i].x *= a;
+                  o[r][i].y *= a;
+                }
+                l[r] *= a;
+                m[r] = m_new;
+              }
+            }
+          }
+#pragma unroll
+          for (int t = 0; t < kToks; ++t) {
+            if (tok_vis[t]) {
+              float w[kMaxRows] = {0.0f, 0.0f, 0.0f, 0.0f};
+              bool active[kMaxRows];
+#pragma unroll
+              for (int r = 0; r < kMaxRows; ++r) {
+                active[r] = (mv[r][t] != -INFINITY);
+                if (active[r]) {
+                  w[r] = (s[r][t] == -INFINITY && m[r] == -INFINITY) ? 0.0f : exp2f(s[r][t] - m[r]);
+                  l[r] += w[r];
+                }
+              }
+              acc_v_all_smem(smem[cur][KEqV ? t : (kToks + t)], w, active);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (splits == 1) {
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (r < rows) {
+        float final_scale = 0.0f;
+        bool bad = isnan(m[r]) || isnan(l[r]);
+        if (sinks_ptr != nullptr) {
+          const float sink_e = sinks_ptr[q_head];
+          const float sink_l2 = (sink_e == -INFINITY) ? -INFINITY : (sink_e * kLog2E);
+          const float m_new = (isnan(m[r]) || isnan(sink_l2)) ? NAN : fmaxf(m[r], sink_l2);
+          const float old_scale =
+              (m[r] == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(m[r] - m_new);
+          const float sink_scale =
+              (sink_l2 == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(sink_l2 - m_new);
+          const float den = fmaf(l[r], old_scale, sink_scale);
+          bad = bad || isnan(m_new) || isnan(den);
+          final_scale = (den > 0.0f) ? (old_scale / den) : 0.0f;
+        } else {
+          final_scale = (l[r] > 0.0f) ? (1.0f / l[r]) : 0.0f;
+        }
+        float2* out = reinterpret_cast<float2*>(reinterpret_cast<char*>(dst_ptr) +
+                                                (static_cast<std::int64_t>(owner) * dst_nb3) +
+                                                (static_cast<std::int64_t>(r) * dst_nb2) +
+                                                (static_cast<std::int64_t>(q_head) * dst_nb1));
+#pragma unroll
+        for (int v = 0; v < kVec4PerLane; ++v) {
+          const int base_h2 = (v * 128) + (lane * 4);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 ov = o[r][(v * 4) + i];
+            out[base_h2 + i] =
+                bad ? make_float2(NAN, NAN) : make_float2(ov.x * final_scale, ov.y * final_scale);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  ggml_cuda_pdl_lc();
+#pragma unroll
+  for (int r = 0; r < kMaxRows; ++r) {
+    if (r < rows) {
+      const std::size_t slot =
+          ((((static_cast<std::size_t>(owner) * static_cast<std::size_t>(rows)) +
+             static_cast<std::size_t>(r)) *
+            64U) +
+           static_cast<std::size_t>(q_head)) *
+              static_cast<std::size_t>(splits) +
+          static_cast<std::size_t>(split_id);
+      if (lane == 0) {
+        partial_ml[slot] = make_float2(m[r], l[r]);
+      }
+      float2* o_dst = reinterpret_cast<float2*>(partial_o) + (slot * kHalf2PerRow);
+#pragma unroll
+      for (int v = 0; v < kVec4PerLane; ++v) {
+        const int base_h2 = (v * 128) + (lane * 4);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          o_dst[base_h2 + i] = o[r][(v * 4) + i];
+        }
+      }
+    }
+  }
+}
+
 template <int D>
-__global__ void __launch_bounds__(D / 4) flash_attn_owner_mqa_reduce_f16(
-    const float* partial_o, const float2* partial_ml, const float* sinks_ptr, float* dst_ptr,
-    int splits, std::int32_t dst_nb1, std::int32_t dst_nb3) {
+__global__ void __launch_bounds__(D / 4)
+    flash_attn_owner_mqa_reduce_f16(const float* partial_o, const float2* partial_ml,
+                                    const float* sinks_ptr, float* dst_ptr, int splits, int rows,
+                                    std::int32_t dst_nb1, std::int32_t dst_nb2,
+                                    std::int32_t dst_nb3) {
   constexpr int kFloat4PerRow = D / 4;
   constexpr float kLog2E = 1.44269504088896340736f;
 
   ggml_cuda_pdl_sync();
 
   const int q_head = static_cast<int>(blockIdx.x);  // 0..63
+  const int row = static_cast<int>(blockIdx.y);     // 0..rows-1
   const int owner = static_cast<int>(blockIdx.z);
   const int d4 = static_cast<int>(threadIdx.x);
 
   const std::size_t base_slot =
-      ((static_cast<std::size_t>(owner) * 64U) + static_cast<std::size_t>(q_head)) *
+      ((((static_cast<std::size_t>(owner) * static_cast<std::size_t>(rows)) +
+         static_cast<std::size_t>(row)) *
+        64U) +
+       static_cast<std::size_t>(q_head)) *
       static_cast<std::size_t>(splits);
 
   float m_max = -INFINITY;
@@ -2339,9 +2818,9 @@ __global__ void __launch_bounds__(D / 4) flash_attn_owner_mqa_reduce_f16(
 
   const bool bad = isnan(m_max) || isnan(l_sum);
   const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-  float4* out = reinterpret_cast<float4*>(reinterpret_cast<char*>(dst_ptr) +
-                                          (static_cast<std::int64_t>(owner) * dst_nb3) +
-                                          (static_cast<std::int64_t>(q_head) * dst_nb1));
+  float4* out = reinterpret_cast<float4*>(
+      reinterpret_cast<char*>(dst_ptr) + (static_cast<std::int64_t>(owner) * dst_nb3) +
+      (static_cast<std::int64_t>(row) * dst_nb2) + (static_cast<std::int64_t>(q_head) * dst_nb1));
   out[d4] = bad ? make_float4(NAN, NAN, NAN, NAN)
                 : make_float4(o_sum.x * inv_l, o_sum.y * inv_l, o_sum.z * inv_l, o_sum.w * inv_l);
   ggml_cuda_pdl_lc();
@@ -2373,9 +2852,11 @@ void QueueMqaSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
                     LaunchContext::Scoped scoped) {
   auto stream = ctx.stream();
   const int owners = static_cast<int>(in.owner_count);
+  const int rows = static_cast<int>(in.q->ne[1]);
   const int cells = static_cast<int>(in.mask->ne[0]);
   const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-  const int splits = MqaSplitKCount(nsm, owners, cells, D);
+  const int head_tiles = (rows > 1) ? kMqaMrHeadTiles : kMqaHeadTiles;
+  const int splits = MqaSplitKCount(nsm, owners, cells, D, head_tiles);
 
   const int* range_ptr = nullptr;
   if (scoped.bytes != 0) {
@@ -2383,11 +2864,22 @@ void QueueMqaSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
     if (!scoped.ready) {
       const ggml_cuda_kernel_launch_params mask_launch(dim3(1U, static_cast<unsigned>(owners), 1U),
                                                        dim3(32U, 1U, 1U), 0, stream);
-      ggml_cuda_kernel_launch(llmp_fattn_owner::owner_mask_range<1>, mask_launch,
-                              static_cast<const half2*>(in.mask->data), scoped_range, cells,
-                              kGroup4SplitBatch,
-                              static_cast<std::int64_t>(in.mask->nb[1] / sizeof(half2)),
-                              static_cast<std::int64_t>(in.mask->nb[3] / sizeof(half2)));
+      const auto launch_range = [&]<int Columns>() {
+        ggml_cuda_kernel_launch(llmp_fattn_owner::owner_mask_range<Columns>, mask_launch,
+                                static_cast<const half2*>(in.mask->data), scoped_range, cells,
+                                kGroup4SplitBatch,
+                                static_cast<std::int64_t>(in.mask->nb[1] / sizeof(half2)),
+                                static_cast<std::int64_t>(in.mask->nb[3] / sizeof(half2)));
+      };
+      if (rows == 1) {
+        launch_range.template operator()<1>();
+      } else if (rows == 2) {
+        launch_range.template operator()<2>();
+      } else if (rows == 3) {
+        launch_range.template operator()<3>();
+      } else {
+        launch_range.template operator()<4>();
+      }
       CUDA_CHECK(cudaGetLastError());
     }
     range_ptr = scoped_range;
@@ -2396,8 +2888,8 @@ void QueueMqaSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
   ggml_cuda_pool_alloc<float> partial_o(ctx.pool());
   ggml_cuda_pool_alloc<float2> partial_ml(ctx.pool());
   if (splits > 1) {
-    const std::size_t slots =
-        static_cast<std::size_t>(owners) * 64U * static_cast<std::size_t>(splits);
+    const std::size_t slots = static_cast<std::size_t>(owners) * static_cast<std::size_t>(rows) *
+                              64U * static_cast<std::size_t>(splits);
     partial_o.alloc(slots * static_cast<std::size_t>(D));
     partial_ml.alloc(slots);
   }
@@ -2414,38 +2906,65 @@ void QueueMqaSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
   const auto* v = in.v[0];
   const float* sinks_ptr = in.sinks != nullptr ? static_cast<const float*>(in.sinks->data) : nullptr;
   const ggml_cuda_kernel_launch_params splitk_params(
-      dim3(static_cast<unsigned>(splits), static_cast<unsigned>(kMqaHeadTiles),
+      dim3(static_cast<unsigned>(splits), static_cast<unsigned>(head_tiles),
            static_cast<unsigned>(owners)),
       dim3(32U, 8U, 1U), 0, stream);
-  if (k_eq_v) {
-    ggml_cuda_kernel_launch(
-        flash_attn_owner_mqa_splitk_f16<D, true, Bounded>, splitk_params,
-        static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
-        sinks_ptr, range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr,
-        in.scale, splits, cells, static_cast<std::int32_t>(in.q->nb[2]),
-        static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(k->nb[1]),
-        static_cast<std::int32_t>(v->nb[1]), static_cast<std::int32_t>(in.mask->nb[3]),
-        static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
-  } else {
-    ggml_cuda_kernel_launch(
-        flash_attn_owner_mqa_splitk_f16<D, false, Bounded>, splitk_params,
-        static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
-        sinks_ptr, range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr,
-        in.scale, splits, cells, static_cast<std::int32_t>(in.q->nb[2]),
-        static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(k->nb[1]),
-        static_cast<std::int32_t>(v->nb[1]), static_cast<std::int32_t>(in.mask->nb[3]),
-        static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
+  if (rows == 1) {
+    if (k_eq_v) {
+      ggml_cuda_kernel_launch(
+          flash_attn_owner_mqa_splitk_f16<D, true, Bounded>, splitk_params,
+          static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
+          sinks_ptr, range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr,
+          in.scale, splits, cells, static_cast<std::int32_t>(in.q->nb[2]),
+          static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(k->nb[1]),
+          static_cast<std::int32_t>(v->nb[1]), static_cast<std::int32_t>(in.mask->nb[3]),
+          static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
+    } else {
+      ggml_cuda_kernel_launch(
+          flash_attn_owner_mqa_splitk_f16<D, false, Bounded>, splitk_params,
+          static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
+          sinks_ptr, range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr,
+          in.scale, splits, cells, static_cast<std::int32_t>(in.q->nb[2]),
+          static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(k->nb[1]),
+          static_cast<std::int32_t>(v->nb[1]), static_cast<std::int32_t>(in.mask->nb[3]),
+          static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
+    }
+  } else if constexpr (D == 512) {
+    if (k_eq_v) {
+      ggml_cuda_kernel_launch(
+          flash_attn_owner_mqa_splitk_mr_f16<512, true, Bounded>, splitk_params,
+          static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
+          sinks_ptr, range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr,
+          in.scale, splits, cells, rows, static_cast<std::int32_t>(in.q->nb[1]),
+          static_cast<std::int32_t>(in.q->nb[2]), static_cast<std::int32_t>(in.q->nb[3]),
+          static_cast<std::int32_t>(k->nb[1]), static_cast<std::int32_t>(v->nb[1]),
+          static_cast<std::int32_t>(in.mask->nb[1]), static_cast<std::int32_t>(in.mask->nb[3]),
+          static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[2]),
+          static_cast<std::int32_t>(in.output->nb[3]));
+    } else {
+      ggml_cuda_kernel_launch(
+          flash_attn_owner_mqa_splitk_mr_f16<512, false, Bounded>, splitk_params,
+          static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
+          sinks_ptr, range_ptr, static_cast<float*>(in.output->data), partial_o.ptr, partial_ml.ptr,
+          in.scale, splits, cells, rows, static_cast<std::int32_t>(in.q->nb[1]),
+          static_cast<std::int32_t>(in.q->nb[2]), static_cast<std::int32_t>(in.q->nb[3]),
+          static_cast<std::int32_t>(k->nb[1]), static_cast<std::int32_t>(v->nb[1]),
+          static_cast<std::int32_t>(in.mask->nb[1]), static_cast<std::int32_t>(in.mask->nb[3]),
+          static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[2]),
+          static_cast<std::int32_t>(in.output->nb[3]));
+    }
   }
   CUDA_CHECK(cudaGetLastError());
 
   if (splits > 1) {
     const ggml_cuda_kernel_launch_params reduce_params(
-        dim3(64U, 1U, static_cast<unsigned>(owners)), dim3(static_cast<unsigned>(D / 4), 1U, 1U), 0,
-        stream);
-    ggml_cuda_kernel_launch(
-        flash_attn_owner_mqa_reduce_f16<D>, reduce_params, partial_o.ptr, partial_ml.ptr, sinks_ptr,
-        static_cast<float*>(in.output->data), splits, static_cast<std::int32_t>(in.output->nb[1]),
-        static_cast<std::int32_t>(in.output->nb[3]));
+        dim3(64U, static_cast<unsigned>(rows), static_cast<unsigned>(owners)),
+        dim3(static_cast<unsigned>(D / 4), 1U, 1U), 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_owner_mqa_reduce_f16<D>, reduce_params, partial_o.ptr,
+                            partial_ml.ptr, sinks_ptr, static_cast<float*>(in.output->data), splits,
+                            rows, static_cast<std::int32_t>(in.output->nb[1]),
+                            static_cast<std::int32_t>(in.output->nb[2]),
+                            static_cast<std::int32_t>(in.output->nb[3]));
     CUDA_CHECK(cudaGetLastError());
   }
 }
@@ -3096,19 +3615,22 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   if (OwnerMqaSplitKEligible(in)) {
     OwnerCommonPlan plan;
     const int owners = static_cast<int>(in.owner_count);
+    const int rows = static_cast<int>(in.q->ne[1]);
     const int cells = static_cast<int>(in.mask->ne[0]);
     const int d = static_cast<int>(in.q->ne[0]);
-    const int splits = MqaSplitKCount(device.nsm, owners, cells, d);
+    const int head_tiles = (rows > 1) ? kMqaMrHeadTiles : kMqaHeadTiles;
+    const int splits = MqaSplitKCount(device.nsm, owners, cells, d, head_tiles);
     plan.gqa = 64;
-    plan.group = kMqaHeadTile;
-    plan.columns = 1;
+    plan.group = (rows > 1) ? kMqaMrHeadTile : kMqaHeadTile;
+    plan.columns = rows;
     plan.query_tiles = 1;
     plan.kv_tiles = (cells + kGroup4SplitBatch - 1) / kGroup4SplitBatch;
-    plan.tiles = kMqaHeadTiles * owners;
+    plan.tiles = head_tiles * owners;
     plan.blocks = splits * plan.tiles;
     if (splits > 1) {
-      const std::uint64_t slots =
-          static_cast<std::uint64_t>(owners) * 64ULL * static_cast<std::uint64_t>(splits);
+      const std::uint64_t slots = static_cast<std::uint64_t>(owners) *
+                                  static_cast<std::uint64_t>(rows) * 64ULL *
+                                  static_cast<std::uint64_t>(splits);
       plan.scratch = round(slots * static_cast<std::uint64_t>(d) * sizeof(float)) +
                      round(slots * sizeof(float2));
     } else {
@@ -3256,7 +3778,7 @@ std::optional<ScopedKey> FlashAttnOwnersCommonScoped(const LaunchContext& launch
   const int cells = static_cast<int>(in->mask->ne[0]);
   const bool splitk = (OwnerD128SplitKGroup(*in) != 0) || (OwnerD256SplitKGroup(*in) != 0) ||
                       OwnerMqaSplitKEligible(*in);
-  const int columns = splitk ? 1 : plan->columns;
+  const int columns = splitk ? static_cast<int>(in->q->ne[1]) : plan->columns;
   const int query_tiles = splitk ? 1 : plan->query_tiles;
   const int granule =
       splitk ? kD128SplitBatch
@@ -3446,7 +3968,8 @@ std::optional<ScopedKey> SingleGroupSplitKScopedKey(const FlashAttnOwners& in) {
       .source = mask->view_src != nullptr ? mask->view_src : mask,
       .shape = {static_cast<std::int64_t>(mask->view_src != nullptr ? mask->view_offs : 0),
                 static_cast<std::int64_t>(mask->nb[1]), static_cast<std::int64_t>(mask->nb[3]),
-                cells, 1, 1, 1, static_cast<std::int64_t>(kGroup4SplitBatch) << 1},
+                cells, 1, 1, static_cast<std::int64_t>(in.q->ne[1]),
+                static_cast<std::int64_t>(kGroup4SplitBatch) << 1},
       .bytes = sizeof(int)};
 }
 
@@ -3614,10 +4137,12 @@ std::optional<FlashAttnOwners> SingleMqaInputs(const ggml_tensor* node) {
   const ggml_tensor* sinks = node->src[4];
   if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr) return std::nullopt;
   const std::int64_t d = q->ne[0];
-  if ((d != 256 && d != 512) || q->ne[1] != 1 || q->ne[2] != 64 || q->ne[3] != 1 ||
-      k->ne[0] != d || v->ne[0] != d || k->ne[2] != 1 || v->ne[2] != 1 || k->ne[3] != 1 ||
-      v->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[1] < 1 || mask->ne[3] != 1 ||
-      k->ne[1] != mask->ne[0] || v->ne[1] != mask->ne[0] || mask->ne[0] < 1)
+  const std::int64_t rows = q->ne[1];
+  const bool row_ok = (d == 512) ? (rows >= 1 && rows <= 4) : (rows == 1);
+  if ((d != 256 && d != 512) || !row_ok || q->ne[2] != 64 || q->ne[3] != 1 || k->ne[0] != d ||
+      v->ne[0] != d || k->ne[2] != 1 || v->ne[2] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+      mask->ne[2] != 1 || mask->ne[1] < rows || mask->ne[3] != 1 || k->ne[1] != mask->ne[0] ||
+      v->ne[1] != mask->ne[0] || mask->ne[0] < 1)
     return std::nullopt;
   if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
       mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32)
@@ -3663,13 +4188,16 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnSingleMqaSplitK(
   const auto& device = ggml_cuda_info().devices[launch.device()];
   const int cells = static_cast<int>(in->mask->ne[0]);
   const int d = static_cast<int>(in->q->ne[0]);
-  const int splits = MqaSplitKCount(device.nsm, 1, cells, d);
+  const int rows = static_cast<int>(in->q->ne[1]);
+  const int head_tiles = (rows > 1) ? kMqaMrHeadTiles : kMqaHeadTiles;
+  const int splits = MqaSplitKCount(device.nsm, 1, cells, d, head_tiles);
   const auto round = [](std::uint64_t n) { return (n + 255) / 256 * 256; };
   FlashAttnPlan plan{};
-  plan.columns_per_block = 1;
+  plan.columns_per_block = rows;
   plan.parallel_blocks = splits;
   if (splits > 1) {
-    const std::uint64_t slots = 64ULL * static_cast<std::uint64_t>(splits);
+    const std::uint64_t slots =
+        static_cast<std::uint64_t>(rows) * 64ULL * static_cast<std::uint64_t>(splits);
     plan.scratch = round(slots * static_cast<std::uint64_t>(d) * sizeof(float)) +
                    round(slots * sizeof(float2));
   }

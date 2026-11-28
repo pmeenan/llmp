@@ -2060,8 +2060,10 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   // are real heads' (RE-030; fattn_owner_common.cu).
   if (a.sinks) {
     const auto* sinks = Operand(q, static_cast<std::uint8_t>(2 + (2 * p->owners)));
-    // Decode rows only: the multirow (prompt) tiles with sinks are not qualified.
-    if (!shape.mma_compiled || rows != 1 || sinks == nullptr ||
+    const bool mqa_mr = OwnerCommonMqaMultiRowEligible(kd, vd, rows, q_heads, kv_heads, a.softcap);
+    // Decode rows only (plus MQA D=512 multi-row verify): other multirow tiles with sinks are not
+    // qualified.
+    if (!shape.mma_compiled || (rows != 1 && !mqa_mr) || sinks == nullptr ||
         (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, a.softcap) &&
          !OwnerCommonGroupedWhole(q_heads, kv_heads)) ||
         sinks->encoding != Encoding::kF32 || sinks->layout != Layout::kDense ||
