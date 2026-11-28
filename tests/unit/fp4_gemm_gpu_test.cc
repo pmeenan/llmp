@@ -811,4 +811,63 @@ TEST_F(Fp4GemmTest, RmsNormPrepareFp4MatchesSeparateNormAndPrepare) {
   }
 }
 
+TEST_F(Fp4GemmTest, DecodeQuantizeBitExactAgainstReference) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(107);
+  for (const std::uint64_t k :
+       {std::uint64_t{2112}, std::uint64_t{5120}, std::uint64_t{17408}, std::uint64_t{28672}}) {
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4},
+                                     std::uint64_t{8}, std::uint64_t{16}}) {
+      for (const std::uint64_t stride : {k, k + 64}) {
+        SCOPED_TRACE(std::format("k {} rows {} stride {}", k, rows, stride));
+        // Reference: prepend `rows` identical rows into a 32-row batch (> kDecodeMaxRows)
+        // so RunFp4Prepare uses the single-CTA QuantizeRowsOnePass / QuantizeRowsKernel path.
+        constexpr std::uint64_t kRefRows = 32;
+        auto x_ref_host = Values(stride * kRefRows, rng);
+        const float* d_x = Upload(x_ref_host);
+        const std::uint64_t dec_bytes = ir::Fp4PreparedBytes(k, rows);
+        const std::uint64_t ref_bytes = ir::Fp4PreparedBytes(k, kRefRows);
+        ASSERT_NE(dec_bytes, 0U);
+        ASSERT_NE(ref_bytes, 0U);
+        // Poison output buffers to ensure padded rows are explicitly zeroed.
+        const auto poison_dec = std::vector<std::uint8_t>(dec_bytes, 0xA5);
+        auto* d_dec = Upload(poison_dec);
+        auto* d_ref = reinterpret_cast<std::uint8_t*>(Allocate(ref_bytes));
+        ASSERT_TRUE(
+            decode::RunFp4Prepare(d_x, rows, stride, k, d_dec, dec_bytes, nullptr).has_value());
+        ASSERT_TRUE(
+            decode::RunFp4Prepare(d_x, kRefRows, stride, k, d_ref, ref_bytes, nullptr).has_value());
+        const auto dec = Get<std::uint8_t>(d_dec, dec_bytes);
+        const auto ref = Get<std::uint8_t>(d_ref, ref_bytes);
+        const fp4::RowsLayout ql_dec{.k = k, .rows = rows};
+        const fp4::RowsLayout ql_ref{.k = k, .rows = kRefRows};
+        // 1. Codes: bit-exact for all active rows.
+        const std::uint64_t code_bytes = rows * (k / 2);
+        EXPECT_EQ(std::memcmp(dec.data(), ref.data(), code_bytes), 0) << "codes mismatch";
+        // 2. Scales: bit-exact for all active rows, zero for all padded rows.
+        const std::uint64_t blocks = k / fp4::kBlock;
+        const std::uint64_t padded = fp4::PaddedRows(rows);
+        for (std::uint64_t t = 0; t < padded; ++t) {
+          for (std::uint64_t b = 0; b < blocks; ++b) {
+            const std::uint64_t off = fp4::AtomOffset(t, b, blocks);
+            const std::uint8_t got = dec[ql_dec.scales() + off];
+            const std::uint8_t want = t < rows ? ref[ql_ref.scales() + off] : 0U;
+            ASSERT_EQ(got, want) << "scale mismatch at row=" << t << " block=" << b;
+          }
+        }
+        // 3. Row scales: bit-exact for active rows, 0.0f for padded rows.
+        for (std::uint64_t t = 0; t < padded; ++t) {
+          std::uint32_t got_bits = 0;
+          std::uint32_t want_bits = 0;
+          std::memcpy(&got_bits, dec.data() + ql_dec.row_scales() + (t * 4), 4);
+          if (t < rows) {
+            std::memcpy(&want_bits, ref.data() + ql_ref.row_scales() + (t * 4), 4);
+          }
+          ASSERT_EQ(got_bits, want_bits) << "row_scale mismatch at row=" << t;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

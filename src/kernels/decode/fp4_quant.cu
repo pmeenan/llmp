@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 
 #include "kernels/decode/fp4_gemm.h"
 
@@ -597,6 +598,84 @@ __global__ void __launch_bounds__(kOnePassThreads)
 #endif
 }
 
+// Multi-CTA-per-row decode quantization for Plain inputs at small row counts
+// (rows <= kDecodeMaxRows, k >= kDecodeMinK): splits each active row's K / 16
+// blocks across ceil((K / 16) / kDecodeThreads) 1-warp CTAs so every SM
+// quantizes disjoint blocks in parallel (1 block/thread) instead of
+// serializing K / 16 scale searches on a single SM. Each active CTA reduces
+// the same order-free row amax from L2 (no __shared__, no __syncthreads) and
+// runs the exact same QuantizeBlock, producing bit-identical codes, scales and
+// row scales to QuantizeRowsOnePass / QuantizeRowsKernel. Padded rows
+// [rows, PaddedRows(rows)) are zeroed concurrently in the same launch.
+constexpr unsigned kDecodeThreads = 32;
+constexpr std::uint32_t kDecodeMaxRows = 16;
+constexpr std::uint32_t kDecodeMinK = 2048;
+
+__global__ void __launch_bounds__(kDecodeThreads)
+    QuantizeRowsDecode(Plain src, int rows, int ctas_per_row,
+                       const float* __restrict__ tensor_scale, std::uint8_t* __restrict__ codes,
+                       std::uint8_t* __restrict__ scales, float* __restrict__ out, int k) {
+#if defined(LLMP_FP4_DEVICE)
+  PdlSync();
+  const int nblocks = k / kSub;
+  const auto blocks = static_cast<std::uint64_t>(nblocks);
+  const int active_ctas = rows * ctas_per_row;
+  const int bid = static_cast<int>(blockIdx.x);
+  if (bid >= active_ctas) {
+    const int t = rows + (bid - active_ctas);
+    PdlLc();
+    if (threadIdx.x == 0) {
+      out[t] = 0.0f;
+    }
+    const int nquads = nblocks / 4;
+    for (int q = static_cast<int>(threadIdx.x); q < nquads; q += static_cast<int>(kDecodeThreads)) {
+      const std::uint64_t off =
+          AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(q * 4), blocks);
+      *reinterpret_cast<std::uint32_t*>(scales + off) = 0U;
+    }
+    return;
+  }
+  const int t = bid / ctas_per_row;
+  const int chunk = bid - (t * ctas_per_row);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = k / 4;
+  float amax = 0.0f;
+  for (int i4 = tid; i4 < n4; i4 += static_cast<int>(kDecodeThreads)) {
+    const float4 v = src.Load(t, i4 * 4);
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
+  }
+  const float row_scale = amax / (6.0f * 448.0f);
+  const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  const int b = (chunk * static_cast<int>(kDecodeThreads)) + tid;
+  float vals[kSub];
+  if (b < nblocks) {
+#pragma unroll
+    for (int i = 0; i < kSub; i += 4) {
+      const float4 v = src.Load(t, (b * kSub) + i);
+      vals[i] = v.x;
+      vals[i + 1] = v.y;
+      vals[i + 2] = v.z;
+      vals[i + 3] = v.w;
+    }
+  }
+  PdlLc();
+  if (chunk == 0 && tid == 0) {
+    out[t] = tensor_scale != nullptr ? row_scale * *tensor_scale : row_scale;
+  }
+  if (b < nblocks) {
+    uint2 c;
+    const std::uint8_t scale = QuantizeBlock(vals, inv, c);
+    *reinterpret_cast<uint2*>(codes + (static_cast<std::int64_t>(t) * (k / 2)) + (b * 8)) = c;
+    scales[AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b), blocks)] =
+        scale;
+  }
+#endif
+}
+
 __global__ void AlphaKernel(const float* row_scales, const float* __restrict__ tensor_scale,
                             std::uint32_t padded, float* __restrict__ alpha) {
   PdlSync();
@@ -627,9 +706,25 @@ int LaunchOnePass(const Src& src, std::uint32_t rows, std::uint32_t k, const flo
 constexpr std::uint32_t kOnePassMaxPer = 4;
 static_assert(kOnePassThreads * kOnePassMaxPer * kBlock == kOnePassMaxK);
 
+int LaunchDecode(const Plain& src, std::uint32_t rows, std::uint32_t k, const float* tensor_scale,
+                 void* codes, void* scales, float* out, void* stream) {
+  const std::uint32_t nblocks = k / kBlock;
+  const std::uint32_t ctas_per_row = (nblocks + kDecodeThreads - 1U) / kDecodeThreads;
+  const auto total_ctas = static_cast<unsigned>((rows * ctas_per_row) + (PaddedRows(rows) - rows));
+  return LaunchPdl(QuantizeRowsDecode, dim3(total_ctas), dim3(kDecodeThreads), 0,
+                   static_cast<cudaStream_t>(stream), src, static_cast<int>(rows),
+                   static_cast<int>(ctas_per_row), tensor_scale, static_cast<std::uint8_t*>(codes),
+                   static_cast<std::uint8_t*>(scales), out, static_cast<int>(k));
+}
+
 template <class Src>
 int Launch(const Src& src, std::uint32_t rows, std::uint32_t k, const float* tensor_scale,
            void* codes, void* scales, float* out, void* stream) {
+  if constexpr (std::is_same_v<Src, Plain>) {
+    if (rows <= kDecodeMaxRows && k >= kDecodeMinK) {
+      return LaunchDecode(src, rows, k, tensor_scale, codes, scales, out, stream);
+    }
+  }
   const std::uint32_t nblocks = k / kBlock;
   // One pass only over the measured long rows (fp4_gemm.h kOnePassMinK):
   // at shorter k a row's second read hits the cache and the two-pass
