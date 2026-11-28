@@ -83,7 +83,11 @@ TEST(ImportMlxNormalizeTest, NativeSplitPartsValidateAcrossCompleteTarget) {
   ASSERT_TRUE(resolved) << resolved.error();
   const auto& mapping = resolved->mapping;
   for (const auto& fold : mapping.folds) {
-    EXPECT_TRUE(fold.imported);
+    if (fold.container == "mlx" && fold.fold == "norm.plus_one") {
+      EXPECT_FALSE(fold.imported);
+    } else {
+      EXPECT_TRUE(fold.imported);
+    }
     if (fold.container == f.source.container)
       EXPECT_TRUE(std::ranges::contains(f.source.folds, fold.fold));
   }
@@ -362,22 +366,25 @@ TEST(ImportMlxNormalizeModelsTest,
   auto plan = Normalize(std::move(*checkpoint), limits);
   ASSERT_TRUE(plan) << plan.error().ToString();
   EXPECT_EQ(plan->canonical().tensors.size(), 2954U);
-  // The head reorder, then the parameter folds by role (as ModelOpt's): the
-  // zero-centered norms' 1 + w and A's -exp(A_log) in F32; each folded
-  // member's route writes twice its BF16 source's bytes, every other one
-  // as many as it reads.
-  ASSERT_EQ(plan->planned_folds().size(), 3U);
-  EXPECT_EQ(plan->planned_folds()[1].fold, "norm.plus_one");
-  EXPECT_EQ(plan->planned_folds()[1].outputs.size(), 148U);
-  EXPECT_EQ(plan->planned_folds()[2].fold, "ssm.a_neg_exp");
-  EXPECT_EQ(plan->planned_folds()[2].outputs.size(), 36U);
+  // The head reorder and A's -exp(A_log) in F32 (norm.plus_one is already
+  // folded in the MLX checkpoint, matching Qwen3.5 MLX, so the importer must
+  // NOT apply norm.plus_one a second time; instead WidenUndeclaredParameters
+  // widens the 148 BF16 norm weights to F32 with identity).
+  ASSERT_EQ(plan->planned_folds().size(), 2U);
+  EXPECT_EQ(plan->planned_folds()[0].fold, "gdn.value_heads_tiled");
+  EXPECT_EQ(plan->planned_folds()[1].fold, "ssm.a_neg_exp");
+  EXPECT_EQ(plan->planned_folds()[1].outputs.size(), 36U);
   EXPECT_EQ(plan->canonical().folds,
+            (std::vector<std::string>{"gdn.value_heads_tiled", "ssm.a_neg_exp"}));
+  ASSERT_FALSE(plan->spec().stages.empty());
+  EXPECT_EQ(plan->spec().stages[0].folds,
             (std::vector<std::string>{"gdn.value_heads_tiled", "norm.plus_one", "ssm.a_neg_exp"}));
   // Beyond the derived folds, the import widens (identity, BF16 -> F32) every
   // f32_read per-channel parameter no fold covers (WidenUndeclaredParameters):
-  // the 36 GDN layers' gated-norm weights `ssm_norm.weight` (128 elements),
-  // and, since NORMW-3 (RE-088), their head-permuted `ssm_dt.bias` vectors
-  // (rank 1, at most 8,192 elements, reordered and widened in one step).
+  // the 148 already-folded norm weights, the 36 GDN layers' gated-norm weights
+  // `ssm_norm.weight` (128 elements), and, since NORMW-3 (RE-088), their
+  // head-permuted `ssm_dt.bias` vectors (rank 1, at most 8,192 elements,
+  // reordered and widened in one step).
   std::size_t folded_members = 0;
   std::size_t widened_norm = 0;
   std::size_t widened_dt_bias = 0;
@@ -397,7 +404,7 @@ TEST(ImportMlxNormalizeModelsTest,
   }
   EXPECT_EQ(widened_norm, 36U);
   EXPECT_EQ(widened_dt_bias, 36U);
-  // 148 norm.plus_one + 36 ssm.a_neg_exp + 36 ssm_norm + 36 ssm_dt.bias.
+  // 148 identity-widened MLX norms + 36 ssm.a_neg_exp + 36 ssm_norm + 36 ssm_dt.bias.
   EXPECT_EQ(folded_members, 148U + 36U + 36U + 36U);
   // Source provenance retains config.json's dialect; the artifact uses the
   // mapping's canonical architecture.
@@ -505,10 +512,40 @@ TEST(ImportMlxNormalizeModelsTest, RealStagedCheckpointNormalizesMlxDrafter) {
   EXPECT_EQ(plan->canonical().architecture, "qwen4exp-mtp");
   EXPECT_EQ(plan->canonical().container, "mlx");
   EXPECT_EQ(plan->canonical().tensors.size(), 76U);
-  EXPECT_EQ(plan->canonical().folds, std::vector<std::string>{"norm.plus_one"});
+  EXPECT_TRUE(plan->canonical().folds.empty());
+  EXPECT_TRUE(plan->planned_folds().empty());
   ASSERT_EQ(plan->spec().stages.size(), 2U);
   EXPECT_EQ(plan->spec().stages[0].role, spec::StageRole::kTarget);
   EXPECT_EQ(plan->spec().stages[1].role, spec::StageRole::kDrafter);
+  EXPECT_EQ(plan->spec().stages[1].folds, std::vector<std::string>{"norm.plus_one"});
+}
+
+TEST(ImportMlxNormalizeTest, Qwen38MlxDialectAssertsNormPlusOneWithoutImporterFold) {
+  for (const auto* mapping :
+       {&spec::mappings::Qwen38Mapping(), &spec::mappings::Qwen38MtpMapping()}) {
+    bool saw_mlx = false;
+    bool saw_safetensors = false;
+    for (const auto& dialect : mapping->dialects) {
+      if (dialect.container == "mlx") {
+        saw_mlx = true;
+        const auto it = std::ranges::find_if(dialect.folds, [](const auto& r) {
+          return r.fold == "norm.plus_one" && r.container == "mlx";
+        });
+        ASSERT_NE(it, dialect.folds.end());
+        EXPECT_FALSE(it->imported)
+            << "MLX already stores 1 + w; importer must not double-fold norm.plus_one";
+      } else if (dialect.container == "safetensors") {
+        saw_safetensors = true;
+        const auto it = std::ranges::find_if(dialect.folds, [](const auto& r) {
+          return r.fold == "norm.plus_one" && r.container == "safetensors";
+        });
+        ASSERT_NE(it, dialect.folds.end());
+        EXPECT_TRUE(it->imported);
+      }
+    }
+    EXPECT_TRUE(saw_mlx);
+    EXPECT_TRUE(saw_safetensors);
+  }
 }
 
 TEST(ImportMlxNormalizeTest, Qwen35DenseAndMoeMlxSynthesizeAndValidateSplitParts) {

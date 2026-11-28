@@ -2378,7 +2378,7 @@ llmp_gtest(gemma4_small_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;
 add_executable(import_mlx_normalize_test import_mlx_normalize_test.cc)
 target_link_libraries(import_mlx_normalize_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact llmp_runtime llmp_json)
 if(LLMP_CUDA)
-  target_link_libraries(import_mlx_normalize_test PRIVATE llmp_decode_selected)
+  target_link_libraries(import_mlx_normalize_test PRIVATE llmp_decode_selected llmp_cublaslt)
   target_compile_definitions(import_mlx_normalize_test PRIVATE LLMP_HAS_CUDA=1)
   llmp_cublas_runpath(import_mlx_normalize_test)
 endif()

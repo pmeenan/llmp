@@ -578,6 +578,12 @@ TEST(NumericalEvidenceScopeTest, Qwen4ExpBf16VectorInputScopesMatchDeclaredSites
   check_scope(rt::Qwen4ExpBf16VectorInputScope(), "product.bf16_vector_input");
   check_scope(rt::Qwen4ExpGdnSigmoidBf16VectorInputScope(), "gdn.sigmoid_bf16_vector_input");
   check_scope(rt::Qwen4ExpSelectedBf16VectorInputScope(), "product.selected_bf16_vector_input");
+  // Rank-1 shared_gate is not a matrix product and must be excluded from ffn.moe scope.
+  for (const auto& entry : rt::Qwen4ExpBf16VectorInputScope()) {
+    if (entry.component == "ffn.moe") {
+      EXPECT_FALSE(std::ranges::contains(entry.roles, "shared_gate"));
+    }
+  }
 }
 
 // The three accepted I16 reports are scoped to exactly the roles their

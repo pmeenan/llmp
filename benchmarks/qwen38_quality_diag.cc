@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
         const auto& paged = *model->runner().stage_weights()[s].weights;
         for (std::uint32_t i = 0; i < paged.artifact().resources().size(); ++i) {
           const auto& res = paged.artifact().resources()[i];
-          if (res.name.contains("norm") && res.format &&
+          if (res.name.contains("norm") && !res.name.ends_with(".ssm_norm.weight") && res.format &&
               res.format->encoding == llmp::format::Encoding::kF32) {
             std::uint64_t dev_ptr = paged.resource_address(i);
             std::vector<float> buf(res.bytes.value() / sizeof(float));

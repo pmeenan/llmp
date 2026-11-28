@@ -277,8 +277,9 @@ constexpr std::array kBf16VectorInputScope{
 // separate from kBf16VectorInputScope (which belongs to kF12MlxReport on
 // Qwen3.8-27B-MLX-4bit) so qwen3.8-flash-next-mlx receives no grant until its
 // own GB10 D-126 quality gate report is recorded.
+constexpr std::array<std::string_view, 4> kMoeMatrixProducts{"gate", "up", "down", "router"};
 constexpr std::array kQwen4ExpBf16VectorInputScope{
-    Scope{"attention.qsa", Roles(kQsaProducts)}, Scope{"ffn.moe", Roles(kMoeProducts)},
+    Scope{"attention.qsa", Roles(kQsaProducts)}, Scope{"ffn.moe", Roles(kMoeMatrixProducts)},
     Scope{"hc.mix", Roles(kHcProducts)}, Scope{"hc.combine", Roles(kHcInject)},
     Scope{"residual.ple", Roles(kPle)}};
 constexpr std::array kQwen4ExpGdnSigmoidBf16VectorInputScope{

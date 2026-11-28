@@ -1814,7 +1814,6 @@ TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
   constexpr std::int64_t width = 256;
   constexpr std::int64_t hc = 4;
   constexpr std::int64_t wide = width * hc;
-  constexpr int group = 64;
   const auto to_bf16 = [](float v) -> std::uint16_t {
     std::uint32_t u = std::bit_cast<std::uint32_t>(v);
     const std::uint32_t lsb = (u >> 16U) & 1U;
@@ -1838,22 +1837,23 @@ TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
                   : std::bit_cast<float>(0x00400000U);
   };
 
-  for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}, std::int64_t{65}}) {
-    SCOPED_TRACE(rows);
-    const auto seed_r = static_cast<std::uint64_t>(rows);
-    const auto x_host = Normal(101U + seed_r, static_cast<std::size_t>(wide * rows));
-    const auto norm_host = Normal(202U + seed_r, static_cast<std::size_t>(wide), 0.2f, 1.0f);
-    const auto out_host = Normal(303U + seed_r, static_cast<std::size_t>(width * rows));
-    const auto lin_host = Normal(404U + seed_r, static_cast<std::size_t>(hc * rows));
+  // 1) Affine 4-bit bias-mode (group=32 and group=64, BF16 scales/biases) vs exact BF16 dequant.
+  for (const int group : {32, 64}) {
+    SCOPED_TRACE(group);
+    for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}, std::int64_t{65}}) {
+      SCOPED_TRACE(rows);
+      const auto seed_r = static_cast<std::uint64_t>(rows) + static_cast<std::uint64_t>(group);
+      const auto x_host = Normal(101U + seed_r, static_cast<std::size_t>(wide * rows));
+      const auto norm_host = Normal(202U + seed_r, static_cast<std::size_t>(wide), 0.2f, 1.0f);
+      const auto out_host = Normal(303U + seed_r, static_cast<std::size_t>(width * rows));
+      const auto lin_host = Normal(404U + seed_r, static_cast<std::size_t>(hc * rows));
 
-    // 1) Affine 4-bit bias-mode (group=64, BF16 scales/biases) vs exact BF16 dequant.
-    {
       const std::int64_t groups = wide / group;
       std::vector<std::uint8_t> codes(static_cast<std::size_t>((wide / 2) * hc));
       std::vector<std::uint16_t> scales(static_cast<std::size_t>(groups * hc));
       std::vector<std::uint16_t> biases(static_cast<std::size_t>(groups * hc));
       std::vector<std::uint16_t> bf16_ref(static_cast<std::size_t>(wide * hc));
-      std::mt19937 rng(static_cast<std::uint32_t>(505 + rows));
+      std::mt19937 rng(static_cast<std::uint32_t>(505 + rows + group));
       for (std::int64_t m = 0; m < hc; ++m) {
         for (std::int64_t g = 0; g < groups; ++g) {
           // Power-of-two scales & exact BF16 biases so s * q + b is exact in BF16.
@@ -1890,7 +1890,7 @@ TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
                             .scales = s_t,
                             .aux = b_t,
                             .bits = 4,
-                            .group = group,
+                            .group = static_cast<std::uint16_t>(group),
                             .scale_elem = 2,
                             .zero_point = false};
       ggml_tensor* q_blob = kg::HcPrepQuantized(c(), x, norm, spec, out, lin, kEps);
@@ -1907,6 +1907,15 @@ TEST_F(Qwen38FusedTest, HcPrepQuantizedInjectMatchesBf16) {
       std::memcpy(q_logits.data(), q_bytes.data() + l.logits(), q_logits.size() * 4);
       ExpectSame(q_logits, ref_logits, "HcPrep kAffine logits vs BF16");
     }
+  }
+
+  for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}, std::int64_t{65}}) {
+    SCOPED_TRACE(rows);
+    const auto seed_r = static_cast<std::uint64_t>(rows);
+    const auto x_host = Normal(101U + seed_r, static_cast<std::size_t>(wide * rows));
+    const auto norm_host = Normal(202U + seed_r, static_cast<std::size_t>(wide), 0.2f, 1.0f);
+    const auto out_host = Normal(303U + seed_r, static_cast<std::size_t>(width * rows));
+    const auto lin_host = Normal(404U + seed_r, static_cast<std::size_t>(hc * rows));
 
     // 2) MXFP8 split vs exact BF16 dequant (E4M3 * E8M0 is exact in BF16).
     {
