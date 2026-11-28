@@ -6137,6 +6137,85 @@ TEST(PlannerPatternCoverageTest, ProductAddTakesASoleSameShapeResidual) {
   }
 }
 
+// Round 1: a prepared MXFP8 product (produced by round 0's mxfp8_inputs) fused
+// with its sole same-shape residual add in either operand order.
+TEST(PlannerPatternCoverageTest, PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual) {
+  auto implementations = Everything();
+  implementations.push_back(
+      Fake("test.prepared_product_add", Any(ir::Fused(FusedKind::kMatMulAdd))));
+  const auto registry = Registry(std::move(implementations));
+  const format::TensorFormat mxfp8_weight{
+      .encoding = Encoding::kMxfp8, .layout = Layout::kScaleAtoms, .shape = ir::ShapeOf({256, 64})};
+  for (unsigned mutation = 0; mutation != 6; ++mutation) {
+    ir::Builder b;
+    const auto x = b.Input(F32({256, 32}));
+    const auto prepared = b.Prepare(x, Encoding::kMxfp8, Layout::kScaleAtoms);
+    const auto w = b.Weight(
+        mutation == 5 ? ir::Dense(Encoding::kF16, ir::ShapeOf({256, 64})) : mxfp8_weight, W(0));
+    ir::ProductParams params;
+    if (mutation == 1) params.accumulate = ir::Accumulate::kF32;
+    const auto product = b.MatMul(w, prepared, params);
+    const auto residual = b.Input(F32({64, mutation == 2 ? 1U : 32U}));
+    // GGML's add broadcasts its second operand: the narrower residual goes second.
+    b.Output(mutation == 2 || mutation == 4 ? b.Add(product, residual) : b.Add(residual, product));
+    if (mutation == 3) b.Output(product);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("prepared_product_add", graph, registry, mutation == 0 || mutation == 4);
+    if (mutation == 0) CheckMatcherRewrites("prepared_product_add", graph, registry);
+  }
+  // Without a MatMulAdd implementation, prepared_product_add refuses.
+  {
+    const auto no_fused_registry = Registry(Everything());
+    ir::Builder b;
+    const auto x = b.Input(F32({256, 32}));
+    const auto prepared = b.Prepare(x, Encoding::kMxfp8, Layout::kScaleAtoms);
+    const auto w = b.Weight(mxfp8_weight, W(0));
+    const auto product = b.MatMul(w, prepared);
+    const auto residual = b.Input(F32({64, 32}));
+    b.Output(b.Add(residual, product));
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("prepared_product_add", graph, no_fused_registry, false);
+  }
+  // End-to-end two-round firing: round 0 (mxfp8_inputs) prepares the input, then
+  // round 1 (prepared_product_add) fuses the prepared product with its residual.
+  {
+    ex::Capability prepared_add_cap = Any(ir::Fused(FusedKind::kMatMulAdd));
+    prepared_add_cap.accepts = +[](const ex::CapabilityQuery& q) {
+      return q.operands.size() >= 3 && q.operands[0].encoding == Encoding::kMxfp8 &&
+             q.operands[1].encoding == Encoding::kMxfp8 &&
+             q.operands[1].layout == Layout::kScaleAtoms &&
+             q.operands[2].encoding == Encoding::kF32;
+    };
+    const auto two_round_registry = Registry({
+        Fake("test.prepare", Any(ir::Primitive(Op::kPrepare))),
+        Fake("test.product", Any(ir::Primitive(Op::kMatMul))),
+        Fake("test.add", Any(ir::Primitive(Op::kAdd))),
+        Fake("test.mxfp8_gemm_add", prepared_add_cap),
+    });
+    for (const bool observed_product : {false, true}) {
+      ir::Builder b;
+      b.SetComponent(1);
+      const auto x = b.Input(F32({256, 32}));
+      const auto w = b.Weight(mxfp8_weight, W(0));
+      const auto product = b.MatMul(w, x);
+      const auto residual = b.Input(F32({64, 32}));
+      b.Output(b.Add(residual, product));
+      if (observed_product) b.Output(product);
+      auto graph = Finish(b);
+      const std::array changes{NumericalChange::kMxfp8ProductInput};
+      Policy policy = FixtureNumericalPolicy(graph, {}, changes);
+      policy.enabled = {"mxfp8_inputs", "prepared_product_add"};
+      Canonicalize(policy);
+      const SelectionView view(two_round_registry, kDevice, policy, false, false);
+      const auto planned = ApplyPatternTable(llmp::planner::Patterns(), graph, view, nullptr);
+      ASSERT_TRUE(planned) << planned.error().detail;
+      EXPECT_TRUE(std::ranges::contains(planned->applied, "mxfp8_inputs", &Applied::pattern));
+      EXPECT_EQ(std::ranges::contains(planned->applied, "prepared_product_add", &Applied::pattern),
+                !observed_product);
+    }
+  }
+}
+
 TEST(PlannerPatternCoverageTest, GdnNormGatePreservesGateFunctionAndNormReaders) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.norm_gate", Any(ir::Fused(FusedKind::kNormGate))));
@@ -9438,6 +9517,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.GluProductTakesItsPrivateGluAndResidual"},
       {"product_add", "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual",
        "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual"},
+      {"prepared_product_add",
+       "PlannerPatternCoverageTest.PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual",
+       "PlannerPatternCoverageTest.PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual"},
       {"rope_store", "PlannerPatternTest.ARotationStoredWhole",
        "PlannerPatternTest.ARotationStoredWhole"},
       {"rms_norm_mul", "PlannerPatternTest.NormAndItsWeightFuse",
@@ -9504,6 +9586,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.PairedAndFloatingGluPreserveSharedInputAndVisibleProducts"},
       {"glu_product", "PlannerPatternCoverageTest.GluProductTakesItsPrivateGluAndResidual"},
       {"product_add", "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual"},
+      {"prepared_product_add",
+       "PlannerPatternCoverageTest.PreparedProductAddFusesPreparedMxfp8ProductWithSoleResidual"},
       {"gdn_conv", "PlannerPatternTest.GdnHistoryChecksStandaloneCommitTail"},
       {"gdn_gates", "PlannerPatternCoverageTest.GdnGatesRequireVerifyAndSoftplus"},
       {"gdn_gate_products", "PlannerPatternCoverageTest.GdnGateProductsTakeBothProductsOfOneInput"},
