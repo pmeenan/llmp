@@ -373,6 +373,7 @@ class FastAbbaExecutionTests(unittest.TestCase):
             "gen": 4,
             "gen_long": 8,
             "fail_fast": 0.96,
+            "telemetry": False,
         }
         base.update(overrides)
         return fa.BenchConfig(**base)
@@ -1344,6 +1345,489 @@ class LlmpOnlyScreenTests(unittest.TestCase):
         self.assertEqual(llmp.start_count, 1)
         self.assertEqual(llmp.stop_count, 1)
         self.assertEqual(tracker.running_servers, set())
+
+
+def _write_mock_dense_artifact(artifact_dir: pathlib.Path, *, fp8_inputs: bool = False) -> None:
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "format": "llmp-artifact",
+        "format_version": 1,
+        "model": {"architecture": "qwen2", "container": "safetensors", "expert_count": 0},
+    }
+    fmt_params = {"fp8_inputs": True, "block_rows": 128, "block_cols": 128} if fp8_inputs else {}
+    enc = "fp8_scaled" if fp8_inputs else "q4_k"
+    index = {
+        "format": "llmp-index",
+        "format_version": 1,
+        "resources": [
+            {
+                "name": "token_embd.weight",
+                "bytes": 200_000_000,
+                "access": "rows",
+                "part": "data",
+                "format": {"encoding": "bf16", "layout": "dense", "ne": [4096, 25000], "params": {}, "stacked": 1},
+            },
+            {
+                "name": "blk.0.attn_q.weight",
+                "bytes": 1_000_000_000,
+                "part": "codes",
+                "format": {"encoding": enc, "layout": "split", "ne": [4096, 250_000], "params": fmt_params, "stacked": 1},
+            },
+            {
+                "name": "blk.0.attn_q.weight_scale",
+                "bytes": 50_000_000,
+                "part": "block_scales",
+                "format": {"encoding": enc, "layout": "split", "ne": [4096, 250_000], "params": fmt_params, "stacked": 1},
+            },
+            {
+                "name": "output.weight",
+                "bytes": 950_000_000,
+                "part": "data",
+                "format": {"encoding": "bf16", "layout": "dense", "ne": [4096, 125_000], "params": {}, "stacked": 1},
+            },
+        ],
+        "expert_arrays": [],
+    }
+    spec = {
+        "pipeline": "llm",
+        "stages": [
+            {
+                "role": "target",
+                "layers": [
+                    [
+                        {
+                            "kind": "attention.dense",
+                            "params": {
+                                "heads": 32,
+                                "kv_heads": 8,
+                                "key_dim": 128,
+                                "value_dim": 128,
+                                "window": 0,
+                            },
+                        }
+                    ]
+                    for _ in range(32)
+                ],
+            }
+        ],
+    }
+    (artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (artifact_dir / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    (artifact_dir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+
+
+def _write_mock_moe_artifact(artifact_dir: pathlib.Path) -> None:
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "format": "llmp-artifact",
+        "format_version": 1,
+        "model": {"architecture": "qwen4exp", "container": "safetensors", "expert_count": 64},
+    }
+    index = {
+        "format": "llmp-index",
+        "format_version": 1,
+        "resources": [
+            {
+                "name": "per_layer_token_embd.weight",
+                "bytes": 28_800_000_000,
+                "access": "rows",
+                "part": "data",
+                "format": {"encoding": "u8", "layout": "dense", "ne": [90, 320_000_000], "params": {}, "stacked": 1},
+            },
+            {
+                "name": "blk.0.attn_q.weight",
+                "bytes": 1_000_000_000,
+                "part": "codes",
+                "format": {"encoding": "nvfp4", "layout": "split", "ne": [2000, 500_000], "params": {"fp4_inputs": True}, "stacked": 1},
+            },
+        ],
+        "expert_arrays": [
+            {
+                "name": "blk.0.ffn_gate_up_exps.codes",
+                "layer": 0,
+                "count": 64,
+                "slice_bytes": 200_000_000,
+                "part": "codes",
+                "format": {"encoding": "nvfp4", "layout": "scale_atoms", "ne": [2000, 100_000], "params": {"fp4_inputs": True}, "stacked": 2},
+            },
+            {
+                "name": "blk.0.ffn_gate_up_exps.scales",
+                "layer": 0,
+                "count": 64,
+                "slice_bytes": 50_000_000,
+                "part": "block_scales",
+                "format": {"encoding": "nvfp4", "layout": "scale_atoms", "ne": [2000, 100_000], "params": {"fp4_inputs": True}, "stacked": 2},
+            },
+        ],
+    }
+    # Hybrid: 4 full KV-cache layers + 12 recurrent GDN layers + MoE (E=64, top_k=8)
+    layers: list[list[dict[str, Any]]] = []
+    for i in range(16):
+        attn = (
+            {
+                "kind": "attention.dense",
+                "params": {"heads": 16, "kv_heads": 4, "key_dim": 128, "value_dim": 128, "window": 0},
+            }
+            if i % 4 == 3
+            else {"kind": "attention.gdn", "params": {"k_heads": 16, "v_heads": 32}}
+        )
+        moe = {"kind": "ffn.moe", "params": {"experts": 64, "used": 8}}
+        layers.append([attn, moe])
+    spec = {"pipeline": "llm", "stages": [{"role": "target", "layers": layers}]}
+    (artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (artifact_dir / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    (artifact_dir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+
+
+class RooflineAndTelemetryTests(unittest.TestCase):
+    def test_dense_manifest_parsing_and_roofline_math(self) -> None:
+        hw = fa.HardwareCeilings()  # GB10 default: 273.0 peak, 242.0 sustained, 100 BF16
+        with tempfile.TemporaryDirectory() as tmp:
+            art = pathlib.Path(tmp) / "dense_art"
+            _write_mock_dense_artifact(art, fp8_inputs=False)
+
+            geom = fa.inspect_artifact_geometry(art, kv_encoding="f16")
+            assert geom is not None
+            self.assertFalse(geom.is_moe)
+            self.assertEqual(geom.architecture, "qwen2")
+            # Shared weights = 1.0G + 0.05G + 0.95G = 2.0 GB (row table 200M excluded from active shared)
+            self.assertEqual(geom.shared_weight_bytes, 2_000_000_000)
+            self.assertEqual(geom.row_table_bytes, 200_000_000)
+            self.assertEqual(geom.weight_bytes, 2_200_000_000)
+            # Multi-part block_scales must NOT double-count params:
+            # 4096*250_000 (codes) + 4096*125_000 (data) = 1_536_000_000
+            self.assertEqual(geom.active_params, 1_536_000_000.0)
+            self.assertEqual(geom.compute_precision, "bf16")
+            # 32 layers * 2 * 8 kv_heads * 128 head_dim * 2B = 131,072 B/tok
+            self.assertEqual(geom.n_kv_layers, 32)
+            self.assertAlmostEqual(geom.kv_bytes_per_tok, 131_072.0, places=3)
+
+            # Decode at C=1, depth=8192, 50 tok/s:
+            # bytes = 2.0e9 + 131072 * 8192 = 3,073,741,824 B -> * 50 / 1e9 = 153.6870912 GB/s
+            d8k = fa.compute_decode_roofline(
+                geom=geom, hw=hw, decode_tok_s=50.0, concurrency=1, depth=8192
+            )
+            expected_8k_bw = (2_000_000_000.0 + 131_072.0 * 8192.0) * 50.0 / 1e9
+            self.assertAlmostEqual(d8k["eff_bw_gb_s"], expected_8k_bw, places=6)
+            self.assertAlmostEqual(d8k["bw_pct_peak"], 100.0 * expected_8k_bw / 273.0, places=4)
+            self.assertAlmostEqual(
+                d8k["bw_pct_sustained"], 100.0 * expected_8k_bw / 242.0, places=4
+            )
+
+            # Dense C=4 decode at depth=1088 (1024 + 128/2), total decode_tok_s=160 (step_rate=40):
+            # Weights read ONCE per step (2.0e9), KV read for 4 seqs (4 * 131072 * 1088)
+            dc4 = fa.compute_decode_roofline(
+                geom=geom, hw=hw, decode_tok_s=160.0, concurrency=4, depth=1088.0
+            )
+            expected_c4_bw = (2_000_000_000.0 + 4.0 * 131_072.0 * 1088.0) * (160.0 / 4.0) / 1e9
+            self.assertAlmostEqual(dc4["eff_bw_gb_s"], expected_c4_bw, places=6)
+
+            # Prefill at depth=8192, 2000 tok/s:
+            # 2 * active_params + 32 * 32 * (128 + 128) * 8192
+            p8k = fa.compute_prefill_roofline(
+                geom=geom, hw=hw, prefill_tok_s=2000.0, depth=8192.0
+            )
+            expected_attn_flops = 32.0 * 32.0 * 256.0 * 8192.0
+            expected_tflops = (2.0 * 1_536_000_000.0 + expected_attn_flops) * 2000.0 / 1e12
+            self.assertAlmostEqual(p8k["eff_tflops"], expected_tflops, places=6)
+            self.assertAlmostEqual(p8k["tflops_pct_peak"], expected_tflops, places=4)  # 100 TFLOPS peak
+
+            # kv_encoding=fp8 halves KV bytes per token
+            geom_fp8_kv = fa.inspect_artifact_geometry(art, kv_encoding="fp8")
+            assert geom_fp8_kv is not None
+            self.assertAlmostEqual(geom_fp8_kv.kv_bytes_per_tok, 65_536.0, places=3)
+
+            # Declared fp8_inputs selects FP8 ceiling (200 TFLOPS)
+            art_fp8 = pathlib.Path(tmp) / "dense_fp8"
+            _write_mock_dense_artifact(art_fp8, fp8_inputs=True)
+            geom_fp8 = fa.inspect_artifact_geometry(art_fp8, kv_encoding="f16")
+            assert geom_fp8 is not None
+            self.assertEqual(geom_fp8.compute_precision, "fp8")
+            p_fp8 = fa.compute_prefill_roofline(
+                geom=geom_fp8, hw=hw, prefill_tok_s=2000.0, depth=8192.0
+            )
+            self.assertEqual(p_fp8["peak_tflops"], 200.0)
+            self.assertAlmostEqual(p_fp8["tflops_pct_peak"], 100.0 * p_fp8["eff_tflops"] / 200.0, places=4)
+
+    def test_moe_manifest_parsing_and_expected_unique_experts_math(self) -> None:
+        hw = fa.HardwareCeilings()
+        with tempfile.TemporaryDirectory() as tmp:
+            art = pathlib.Path(tmp) / "moe_art"
+            _write_mock_moe_artifact(art)
+            geom = fa.inspect_artifact_geometry(art, kv_encoding="f16")
+            assert geom is not None
+            self.assertTrue(geom.is_moe)
+            self.assertEqual(geom.num_experts, 64)
+            self.assertEqual(geom.top_k, 8)
+            self.assertEqual(geom.shared_weight_bytes, 1_000_000_000)
+            # 64 * (200M + 50M) = 16.0 GB expert weights
+            self.assertEqual(geom.expert_weight_bytes_total, 16_000_000_000)
+            self.assertEqual(geom.row_table_bytes, 28_800_000_000)
+            # Hybrid: only 4 KV layers counted, 12 GDN recurrent layers excluded from KV bytes
+            self.assertEqual(geom.n_kv_layers, 4)
+            self.assertEqual(geom.n_recurrent_layers, 12)
+            # 4 * 2 * 4 * 128 * 2B = 8192 B/tok
+            self.assertAlmostEqual(geom.kv_bytes_per_tok, 8192.0, places=3)
+            self.assertEqual(geom.compute_precision, "fp4")
+
+            # Active weights at C=1: shared (1G) + (8/64) * 16G = 3.0 GB
+            self.assertAlmostEqual(geom.active_weight_bytes_at_concurrency(1), 3_000_000_000.0, places=2)
+            # Active weights at C=2: unique = 64 * (1 - (56/64)^2) = 15.0 experts -> 1G + (15/64)*16G = 4.75 GB
+            expected_c2_w = 1_000_000_000.0 + (64.0 * (1.0 - (56.0 / 64.0) ** 2) / 64.0) * 16_000_000_000.0
+            self.assertAlmostEqual(geom.active_weight_bytes_at_concurrency(2), expected_c2_w, places=2)
+            # Active weights at C=4: unique = 64 * (1 - (56/64)^4)
+            expected_c4_w = 1_000_000_000.0 + (64.0 * (1.0 - (56.0 / 64.0) ** 4) / 64.0) * 16_000_000_000.0
+            self.assertAlmostEqual(geom.active_weight_bytes_at_concurrency(4), expected_c4_w, places=2)
+
+            # Decode roofline at C=4
+            dc4 = fa.compute_decode_roofline(
+                geom=geom, hw=hw, decode_tok_s=100.0, concurrency=4, depth=1088.0
+            )
+            expected_bw = (expected_c4_w + 4.0 * 8192.0 * 1088.0) * (100.0 / 4.0) / 1e9
+            self.assertAlmostEqual(dc4["eff_bw_gb_s"], expected_bw, places=6)
+
+            # Prefill uses FP4 ceiling (400 TFLOPS) and active_params = shared + (8/64)*expert_params
+            expected_active_params = 2000 * 500_000 + (8.0 / 64.0) * (64 * 2000 * 100_000)
+            self.assertAlmostEqual(geom.active_params, expected_active_params, places=2)
+            p = fa.compute_prefill_roofline(geom=geom, hw=hw, prefill_tok_s=5000.0, depth=1024.0)
+            self.assertEqual(p["peak_tflops"], 400.0)
+            self.assertEqual(p["compute_precision"], "fp4")
+
+    def test_artifact_geometry_graceful_degradation(self) -> None:
+        self.assertIsNone(fa.inspect_artifact_geometry(None))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self.assertIsNone(fa.inspect_artifact_geometry(root / "does_not_exist"))
+
+            # Artifact without spec.json still parses weight_bytes and notes KV=0
+            no_spec = root / "no_spec"
+            no_spec.mkdir()
+            (no_spec / "manifest.json").write_text(
+                json.dumps({"model": {"architecture": "dense", "expert_count": 0}}),
+                encoding="utf-8",
+            )
+            (no_spec / "index.json").write_text(
+                json.dumps(
+                    {
+                        "resources": [
+                            {
+                                "name": "w",
+                                "bytes": 4_000_000_000,
+                                "part": "data",
+                                "format": {"encoding": "bf16", "ne": [2000, 1_000_000], "params": {}},
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            geom = fa.inspect_artifact_geometry(no_spec)
+            assert geom is not None
+            self.assertEqual(geom.weight_bytes, 4_000_000_000)
+            self.assertEqual(geom.kv_bytes_per_tok, 0.0)
+            self.assertTrue(any("spec.json absent" in n for n in geom.notes))
+
+    def test_nvidia_smi_csv_parsing_na_fields_and_window_slicing(self) -> None:
+        lines = [
+            "2026/11/28 11:12:30.000, 95, 2400, 52.5, 61",
+            "2026/11/28 11:12:30.500, [N/A], 2415, [Not Supported], 62",
+            "2026/11/28 11:12:31.000, 99, 2430, 55.5, 63",
+            "2026/11/28 11:12:31.500, 10, 1200, 15.0, 55",
+            "malformed line",
+            "",
+        ]
+        samples = [
+            s
+            for s in (fa.parse_nvidia_smi_csv_line(line) for line in lines)
+            if s is not None
+        ]
+        self.assertEqual(len(samples), 4)
+        self.assertEqual(samples[0].gpu_util_pct, 95.0)
+        self.assertIsNone(samples[1].gpu_util_pct)
+        self.assertEqual(samples[1].sm_clock_mhz, 2415.0)
+        self.assertIsNone(samples[1].power_w)
+        self.assertEqual(samples[1].temp_c, 62.0)
+
+        t0 = fa.parse_nvidia_smi_timestamp("2026/11/28 11:12:30.000")
+        t1 = fa.parse_nvidia_smi_timestamp("2026/11/28 11:12:31.000")
+        assert t0 is not None and t1 is not None
+        sliced = fa.slice_telemetry_samples(samples, t0, t1)
+        self.assertEqual(len(sliced), 3)
+
+        agg = fa.summarize_telemetry_samples(sliced)
+        self.assertEqual(agg["sample_count"], 3)
+        self.assertAlmostEqual(agg["gpu_util_pct"]["mean"], 97.0, places=4)
+        self.assertEqual(agg["gpu_util_pct"]["min"], 95.0)
+        self.assertEqual(agg["gpu_util_pct"]["max"], 99.0)
+        self.assertAlmostEqual(agg["sm_clock_mhz"]["mean"], 2415.0, places=4)
+        self.assertAlmostEqual(agg["power_w"]["mean"], 54.0, places=4)
+        self.assertAlmostEqual(agg["temp_c"]["mean"], 62.0, places=4)
+
+    def test_hardware_ceilings_gpu_name_resolution(self) -> None:
+        gb10 = fa.hardware_ceilings_for_gpu_name("NVIDIA GB10")
+        self.assertEqual(gb10.bw_peak_gb_s, 273.0)
+        self.assertEqual(gb10.bw_sustained_gb_s, 242.0)
+        self.assertEqual(gb10.fp4_tflops, 400.0)
+
+        rtx = fa.hardware_ceilings_for_gpu_name("NVIDIA GeForce RTX 3080 Ti")
+        self.assertEqual(rtx.bw_peak_gb_s, 912.4)
+
+        default = fa.hardware_ceilings_for_gpu_name(None)
+        self.assertEqual(default.gpu_name, "NVIDIA GB10")
+
+    def test_llmp_only_and_abba_emit_roofline_and_telemetry_in_json_and_md(self) -> None:
+        class _FakeSampler(fa.GpuTelemetrySampler):
+            def __init__(self) -> None:
+                super().__init__(interval_ms=500)
+                self.started = False
+                self.stopped = False
+
+            def start(self) -> bool:
+                self.started = True
+                return True
+
+            def stop(self) -> list[fa.TelemetrySample]:
+                self.stopped = True
+                now = time.monotonic()
+                # Emit samples densely across the last 2 seconds so every cell window hits.
+                return [
+                    fa.TelemetrySample(
+                        ts=now - i * 0.002,
+                        gpu_util_pct=96.0,
+                        sm_clock_mhz=2410.0,
+                        power_w=51.5,
+                        temp_c=60.0,
+                    )
+                    for i in range(1000)
+                ]
+
+        created_samplers: list[_FakeSampler] = []
+
+        def _factory() -> fa.GpuTelemetrySampler:
+            s = _FakeSampler()
+            created_samplers.append(s)
+            return s
+
+        tracker = _OverlapTracker()
+        llmp = _MockEngineServer(
+            engine_key="llmp",
+            api="llmp",
+            model="test-model",
+            tracker=tracker,
+            prefill_s=0.005,
+            tok_s=300.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            art = root / "dense_art"
+            _write_mock_dense_artifact(art)
+            cfg = fa.BenchConfig(
+                model="test-model",
+                reference="llmp-only",
+                depths=(64,),
+                cells=(1, 2),
+                prompt=32,
+                gen=4,
+                gen_long=8,
+                telemetry=True,
+            )
+            out_dir = root / "screen_roofline"
+            summary = fa.run_llmp_only(
+                cfg=cfg,
+                ids=_make_ids(4096),
+                llmp_server=llmp,
+                out_dir=out_dir,
+                artifact_dir=art,
+                kv_encoding="f16",
+                hardware_ceilings=fa.HardwareCeilings(),
+                telemetry_factory=_factory,
+            )
+            self.assertEqual(len(created_samplers), 1)
+            self.assertTrue(created_samplers[0].started)
+            self.assertTrue(created_samplers[0].stopped)
+
+            self.assertIn("roofline", summary)
+            self.assertIn("prefill_64", summary["roofline"]["cells"])
+            self.assertIn("decode_64", summary["roofline"]["cells"])
+            self.assertIn("c2_decode", summary["roofline"]["cells"])
+            self.assertIn("telemetry", summary)
+            self.assertIn("decode_64", summary["telemetry"]["cells"])
+
+            md = (out_dir / "screen_summary.md").read_text(encoding="utf-8")
+            self.assertIn("### Roofline & Telemetry", md)
+            self.assertIn("GB/s", md)
+            self.assertIn("TFLOPS", md)
+            self.assertIn("2410 MHz", md)
+
+            # Full ABBA run emits both llmp and ref roofline + telemetry in summary.json & summary.md.
+            ref = _MockEngineServer(
+                engine_key="ref",
+                api="llmp",
+                model="test-model",
+                tracker=tracker,
+                prefill_s=0.020,
+                tok_s=100.0,
+            )
+            abba_dir = root / "abba_roofline"
+            abba_cfg = fa.BenchConfig(
+                model="test-model",
+                reference="vLLM v0.33.0",
+                mode="dual",
+                blocks=1,
+                depths=(64,),
+                cells=(1, 2),
+                prompt=32,
+                gen=4,
+                gen_long=8,
+                fail_fast=0.0,
+                telemetry=True,
+            )
+            abba_summary = fa.run_abba(
+                cfg=abba_cfg,
+                ids=_make_ids(4096),
+                llmp_server=llmp,
+                ref_server=ref,
+                out_dir=abba_dir,
+                model_size_gib=10.0,
+                artifact_dir=art,
+                kv_encoding="f16",
+                hardware_ceilings=fa.HardwareCeilings(),
+                telemetry_factory=_factory,
+            )
+            self.assertEqual(len(created_samplers), 5)  # 1 screen + 4 ABBA arms
+            self.assertTrue(all(s.stopped for s in created_samplers))
+            self.assertIn("roofline", abba_summary)
+            self.assertIn("llmp", abba_summary["roofline"]["cells"]["decode_64"])
+            self.assertIn("ref", abba_summary["roofline"]["cells"]["decode_64"])
+            self.assertIn("telemetry", abba_summary)
+            self.assertIn("llmp", abba_summary["telemetry"]["cells"]["decode_64"])
+            self.assertIn("ref", abba_summary["telemetry"]["cells"]["decode_64"])
+            abba_md = (abba_dir / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("### Roofline & Telemetry", abba_md)
+            self.assertIn("| `decode_64` | `llmp` |", abba_md)
+            self.assertIn("| `decode_64` | `ref` |", abba_md)
+
+    def test_telemetry_sampler_degrades_when_nvidia_smi_missing(self) -> None:
+        sampler = fa.GpuTelemetrySampler()
+        with unittest.mock.patch("subprocess.Popen", side_effect=FileNotFoundError("no nvidia-smi")):
+            self.assertFalse(sampler.start())
+        self.assertEqual(sampler.stop(), [])
+
+    def test_no_telemetry_flag_in_parser(self) -> None:
+        parser = fa.build_parser()
+        base = [
+            "--llmp-only",
+            "--model", "m",
+            "--ids", "/tmp/ids.i32",
+            "--out", "/tmp/out",
+            "--runtime", "/tmp/rt",
+            "--store", "/tmp/store",
+            "--artifact", "art",
+        ]
+        args_default = parser.parse_args(base)
+        self.assertFalse(args_default.no_telemetry)
+        args_disabled = parser.parse_args(base + ["--no-telemetry"])
+        self.assertTrue(args_disabled.no_telemetry)
 
 
 if __name__ == "__main__":

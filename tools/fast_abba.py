@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import json
 import math
 import os
@@ -127,6 +128,741 @@ class BenchConfig:
     equiv_bound: float | None = None
     confidence: float = 0.95
     request_timeout_s: float = 3600.0
+    telemetry: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Zero-Overhead Analytical Roofline
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class HardwareCeilings:
+    """Hardware memory-bandwidth and compute ceilings for roofline analysis."""
+
+    gpu_name: str = "NVIDIA GB10"
+    bw_peak_gb_s: float = 273.0
+    bw_sustained_gb_s: float = 242.0  # M0 measured GB10 device-VMM scan (docs/environment.md)
+    bf16_tflops: float = 100.0
+    fp8_tflops: float = 200.0
+    fp4_tflops: float = 400.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+# Known GPU ceilings keyed by lowercase substring matched against nvidia-smi GPU name.
+_KNOWN_GPU_CEILINGS: tuple[tuple[str, HardwareCeilings], ...] = (
+    (
+        "gb10",
+        HardwareCeilings(
+            gpu_name="NVIDIA GB10",
+            bw_peak_gb_s=273.0,
+            bw_sustained_gb_s=242.0,
+            bf16_tflops=100.0,
+            fp8_tflops=200.0,
+            fp4_tflops=400.0,
+        ),
+    ),
+    (
+        "3080 ti",
+        HardwareCeilings(
+            gpu_name="NVIDIA GeForce RTX 3080 Ti",
+            bw_peak_gb_s=912.4,
+            bw_sustained_gb_s=800.0,
+            bf16_tflops=136.0,
+            fp8_tflops=136.0,
+            fp4_tflops=136.0,
+        ),
+    ),
+)
+
+
+def hardware_ceilings_for_gpu_name(gpu_name: str | None) -> HardwareCeilings:
+    """Resolve hardware ceilings from a GPU name, defaulting to NVIDIA GB10."""
+    if gpu_name:
+        cleaned = gpu_name.strip()
+        lower = cleaned.lower()
+        for needle, ceilings in _KNOWN_GPU_CEILINGS:
+            if needle in lower:
+                return dataclasses.replace(ceilings, gpu_name=cleaned)
+        return HardwareCeilings(gpu_name=cleaned)
+    return HardwareCeilings()
+
+
+def detect_hardware_ceilings() -> HardwareCeilings:
+    """Auto-detect GPU ceilings via `nvidia-smi --query-gpu=name`, defaulting to GB10."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                name = line.strip()
+                if name:
+                    return hardware_ceilings_for_gpu_name(name)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return HardwareCeilings()
+
+
+@dataclasses.dataclass(frozen=True)
+class AttnLayerGeometry:
+    """Per-layer KV-cache and attention FLOPs geometry extracted from spec.json."""
+
+    kind: str
+    heads: int
+    kv_heads: int
+    key_dim: int
+    value_dim: int
+    kv_bytes_per_tok: float
+    window: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class ArtifactGeometry:
+    """Analytical model geometry parsed from a v1 llmpalooza artifact directory."""
+
+    architecture: str
+    weight_bytes: int
+    shared_weight_bytes: int
+    expert_weight_bytes_total: int
+    row_table_bytes: int
+    shared_params: int
+    expert_params_total: int
+    active_params: float
+    total_params: int
+    num_experts: int
+    top_k: int
+    kv_encoding: str
+    kv_elem_bytes: float
+    kv_bytes_per_tok: float
+    n_kv_layers: int
+    n_recurrent_layers: int
+    attn_layers: tuple[AttnLayerGeometry, ...]
+    compute_precision: str = "bf16"  # "bf16", "fp8", or "fp4"
+    notes: tuple[str, ...] = ()
+
+    @property
+    def is_moe(self) -> bool:
+        return self.num_experts > 0 and self.expert_weight_bytes_total > 0
+
+    def active_weight_bytes_at_concurrency(self, concurrency: int) -> float:
+        """Expected weight bytes read from memory in one decode step at concurrency C."""
+        c = max(int(concurrency), 1)
+        if not self.is_moe:
+            return float(self.shared_weight_bytes)
+        e = self.num_experts
+        k = self.top_k if self.top_k > 0 else 1
+        k = min(k, e)
+        unique_experts = e * (1.0 - ((e - k) / float(e)) ** c)
+        return float(self.shared_weight_bytes) + (unique_experts / float(e)) * float(
+            self.expert_weight_bytes_total
+        )
+
+    def kv_bytes_at_depth(self, depth: float) -> float:
+        """Total KV-cache bytes read per sequence at context depth `depth`."""
+        d = max(float(depth), 0.0)
+        if self.attn_layers:
+            total = 0.0
+            for layer in self.attn_layers:
+                eff_d = min(d, float(layer.window)) if layer.window > 0 else d
+                total += layer.kv_bytes_per_tok * eff_d
+            return total
+        return self.kv_bytes_per_tok * d
+
+    def attn_flops_per_tok_at_depth(self, depth: float) -> float:
+        """Causal self-attention FLOPs per token at prefill depth `depth`."""
+        d = max(float(depth), 0.0)
+        if not self.attn_layers or d <= 0.0:
+            return 0.0
+        total = 0.0
+        for layer in self.attn_layers:
+            if layer.heads <= 0 or (layer.key_dim <= 0 and layer.value_dim <= 0):
+                continue
+            eff_d = min(d, float(layer.window)) if layer.window > 0 else d
+            # Causal QK^T (heads * key_dim * eff_d) + AV (heads * value_dim * eff_d).
+            total += float(layer.heads) * float(layer.key_dim + layer.value_dim) * eff_d
+        return total
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "architecture": self.architecture,
+            "is_moe": self.is_moe,
+            "num_experts": self.num_experts,
+            "top_k": self.top_k,
+            "weight_bytes": self.weight_bytes,
+            "shared_weight_bytes": self.shared_weight_bytes,
+            "expert_weight_bytes_total": self.expert_weight_bytes_total,
+            "row_table_bytes": self.row_table_bytes,
+            "shared_params": self.shared_params,
+            "expert_params_total": self.expert_params_total,
+            "active_params": self.active_params,
+            "total_params": self.total_params,
+            "kv_encoding": self.kv_encoding,
+            "kv_elem_bytes": self.kv_elem_bytes,
+            "kv_bytes_per_tok": self.kv_bytes_per_tok,
+            "n_kv_layers": self.n_kv_layers,
+            "n_recurrent_layers": self.n_recurrent_layers,
+            "compute_precision": self.compute_precision,
+            "notes": list(self.notes),
+        }
+
+
+def kv_encoding_elem_bytes(kv_encoding: str) -> float:
+    """Return KV cache element byte size for a `--kv-encoding` string."""
+    enc = (kv_encoding or "f16").strip().lower()
+    if enc in ("f32", "fp32"):
+        return 4.0
+    if enc in ("f16", "fp16", "bf16"):
+        return 2.0
+    if enc in ("fp8", "f8_e4m3", "f8_e5m2", "q8_0", "q8"):
+        return 1.0
+    if enc in ("q4_0", "q4_1", "q4", "fp4"):
+        return 0.5
+    return 2.0
+
+
+def _prod_ne(ne: Any) -> int:
+    if not isinstance(ne, list) or not ne:
+        return 0
+    prod = 1
+    for dim in ne:
+        if not isinstance(dim, int) or dim <= 0:
+            return 0
+        prod *= dim
+    return prod
+
+
+def _classify_compute_precision(encoding: str, params: dict[str, Any]) -> str:
+    enc = encoding.lower()
+    if enc == "nvfp4" and bool(params.get("fp4_inputs")):
+        return "fp4"
+    if enc == "mxfp8" or (enc in ("fp8_scaled", "f8_e4m3") and bool(params.get("fp8_inputs"))):
+        return "fp8"
+    return "bf16"
+
+
+def inspect_artifact_geometry(
+    artifact_dir: pathlib.Path | None,
+    *,
+    kv_encoding: str = "f16",
+) -> ArtifactGeometry | None:
+    """Parse model weight/param/KV geometry from a v1 llmpalooza artifact directory.
+
+    Degrades gracefully (returns None) if the directory or required index/manifest
+    files are missing or unreadable.
+    """
+    if artifact_dir is None:
+        return None
+    try:
+        manifest_path = artifact_dir / "manifest.json"
+        index_path = artifact_dir / "index.json"
+        if not manifest_path.is_file() or not index_path.is_file():
+            return None
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+
+    if not isinstance(manifest, dict) or not isinstance(index, dict):
+        return None
+
+    notes: list[str] = []
+    model_meta = manifest.get("model") if isinstance(manifest.get("model"), dict) else {}
+    architecture = str(model_meta.get("architecture") or "unknown")
+    num_experts = int(model_meta.get("expert_count") or 0)
+
+    shared_weight_bytes = 0
+    row_table_bytes = 0
+    shared_params = 0
+    precision_bytes: dict[str, int] = {"bf16": 0, "fp8": 0, "fp4": 0}
+
+    resources = index.get("resources")
+    if isinstance(resources, list):
+        for res in resources:
+            if not isinstance(res, dict):
+                continue
+            b = int(res.get("bytes") or 0)
+            is_row_table = res.get("access") == "rows"
+            if is_row_table:
+                row_table_bytes += b
+            else:
+                shared_weight_bytes += b
+            fmt = res.get("format") if isinstance(res.get("format"), dict) else {}
+            part = str(res.get("part") or "data")
+            if not is_row_table and part in ("data", "codes"):
+                elems = _prod_ne(fmt.get("ne"))
+                shared_params += elems
+                enc = str(fmt.get("encoding") or "")
+                params = fmt.get("params") if isinstance(fmt.get("params"), dict) else {}
+                prec = _classify_compute_precision(enc, params)
+                precision_bytes[prec] += b
+
+    expert_weight_bytes_total = 0
+    expert_params_total = 0
+    expert_arrays = index.get("expert_arrays")
+    if isinstance(expert_arrays, list):
+        for arr in expert_arrays:
+            if not isinstance(arr, dict):
+                continue
+            count = int(arr.get("count") or 0)
+            if count > num_experts:
+                num_experts = count
+            slice_b = int(arr.get("slice_bytes") or 0)
+            total_b = count * slice_b
+            expert_weight_bytes_total += total_b
+            fmt = arr.get("format") if isinstance(arr.get("format"), dict) else {}
+            part = str(arr.get("part") or "data")
+            if part in ("data", "codes"):
+                elems = _prod_ne(fmt.get("ne"))
+                expert_params_total += count * elems
+                enc = str(fmt.get("encoding") or "")
+                params = fmt.get("params") if isinstance(fmt.get("params"), dict) else {}
+                prec = _classify_compute_precision(enc, params)
+                precision_bytes[prec] += total_b
+
+    weight_bytes = shared_weight_bytes + expert_weight_bytes_total + row_table_bytes
+    if weight_bytes <= 0:
+        return None
+
+    compute_precision = max(precision_bytes.items(), key=lambda kv: kv[1])[0]
+    kv_elem_bytes = kv_encoding_elem_bytes(kv_encoding)
+
+    # Parse spec.json for top_k and per-layer attention/KV geometry.
+    top_k = 0
+    attn_layers: list[AttnLayerGeometry] = []
+    n_recurrent_layers = 0
+    spec_path = artifact_dir / "spec.json"
+    if spec_path.is_file():
+        try:
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            spec = None
+            notes.append("spec.json unreadable; KV cache and MoE top_k unavailable")
+        if isinstance(spec, dict) and isinstance(spec.get("stages"), list):
+            stages = [s for s in spec["stages"] if isinstance(s, dict)]
+            target_stage = next((s for s in stages if s.get("role") == "target"), None)
+            if target_stage is None and stages:
+                target_stage = stages[0]
+            if target_stage is not None and isinstance(target_stage.get("layers"), list):
+                for layer in target_stage["layers"]:
+                    if not isinstance(layer, list):
+                        continue
+                    for comp in layer:
+                        if not isinstance(comp, dict):
+                            continue
+                        kind = str(comp.get("kind") or "")
+                        cparams = comp.get("params") if isinstance(comp.get("params"), dict) else {}
+                        if kind == "ffn.moe":
+                            if top_k <= 0:
+                                used_val = cparams.get("used", cparams.get("top_k", 0))
+                                if isinstance(used_val, int) and used_val > 0:
+                                    top_k = used_val
+                            if num_experts <= 0:
+                                exp_val = cparams.get("experts", 0)
+                                if isinstance(exp_val, int) and exp_val > 0:
+                                    num_experts = exp_val
+                        elif kind in ("attention.dense", "attention.qsa"):
+                            kv_heads = int(cparams.get("kv_heads") or 0)
+                            heads = int(cparams.get("heads") or kv_heads)
+                            key_dim = int(cparams.get("key_dim") or cparams.get("head_dim") or 0)
+                            value_dim = int(cparams.get("value_dim") or key_dim)
+                            window = int(cparams.get("window") or 0)
+                            if kv_heads > 0 and key_dim > 0:
+                                kv_b = float(kv_heads) * float(key_dim + value_dim) * kv_elem_bytes
+                                attn_layers.append(
+                                    AttnLayerGeometry(
+                                        kind=kind,
+                                        heads=heads,
+                                        kv_heads=kv_heads,
+                                        key_dim=key_dim,
+                                        value_dim=value_dim,
+                                        kv_bytes_per_tok=kv_b,
+                                        window=window,
+                                    )
+                                )
+                        elif kind == "attention.mla":
+                            heads = int(cparams.get("heads") or 0)
+                            kv_lora = int(cparams.get("kv_lora_rank") or 0)
+                            qk_rope = int(cparams.get("qk_rope_dim") or 0)
+                            key_dim = int(cparams.get("key_dim") or (kv_lora + qk_rope))
+                            value_dim = int(cparams.get("value_dim") or kv_lora)
+                            window = int(cparams.get("window") or 0)
+                            if kv_lora > 0:
+                                kv_b = float(kv_lora + qk_rope) * kv_elem_bytes
+                                attn_layers.append(
+                                    AttnLayerGeometry(
+                                        kind=kind,
+                                        heads=heads,
+                                        kv_heads=1,
+                                        key_dim=key_dim,
+                                        value_dim=value_dim,
+                                        kv_bytes_per_tok=kv_b,
+                                        window=window,
+                                    )
+                                )
+                        elif kind == "attention.mqa":
+                            heads = int(cparams.get("heads") or 0)
+                            key_dim = int(cparams.get("key_dim") or cparams.get("head_dim") or 0)
+                            value_dim = int(cparams.get("value_dim") or key_dim)
+                            window = int(cparams.get("window") or 0)
+                            if key_dim > 0:
+                                kv_b = float(key_dim + value_dim) * kv_elem_bytes
+                                attn_layers.append(
+                                    AttnLayerGeometry(
+                                        kind=kind,
+                                        heads=heads,
+                                        kv_heads=1,
+                                        key_dim=key_dim,
+                                        value_dim=value_dim,
+                                        kv_bytes_per_tok=kv_b,
+                                        window=window,
+                                    )
+                                )
+                        elif kind in ("attention.gdn", "attention.mamba2", "attention.kda"):
+                            n_recurrent_layers += 1
+    else:
+        notes.append("spec.json absent; KV cache bytes set to 0")
+
+    if num_experts > 0 and expert_weight_bytes_total > 0 and top_k <= 0:
+        top_k = 1
+        notes.append("MoE top_k absent from spec.json; defaulted to 1")
+
+    total_params = shared_params + expert_params_total
+    if num_experts > 0 and expert_params_total > 0 and top_k > 0:
+        active_params = float(shared_params) + (float(min(top_k, num_experts)) / float(num_experts)) * float(
+            expert_params_total
+        )
+    else:
+        active_params = float(shared_params)
+
+    kv_bytes_per_tok = sum(layer.kv_bytes_per_tok for layer in attn_layers)
+    if not attn_layers and "spec.json absent; KV cache bytes set to 0" not in notes:
+        notes.append("no KV-cache attention layers found in spec.json; KV bytes set to 0")
+
+    return ArtifactGeometry(
+        architecture=architecture,
+        weight_bytes=weight_bytes,
+        shared_weight_bytes=shared_weight_bytes,
+        expert_weight_bytes_total=expert_weight_bytes_total,
+        row_table_bytes=row_table_bytes,
+        shared_params=shared_params,
+        expert_params_total=expert_params_total,
+        active_params=active_params,
+        total_params=total_params,
+        num_experts=num_experts,
+        top_k=top_k,
+        kv_encoding=kv_encoding,
+        kv_elem_bytes=kv_elem_bytes,
+        kv_bytes_per_tok=kv_bytes_per_tok,
+        n_kv_layers=len(attn_layers),
+        n_recurrent_layers=n_recurrent_layers,
+        attn_layers=tuple(attn_layers),
+        compute_precision=compute_precision,
+        notes=tuple(notes),
+    )
+
+
+def compute_decode_roofline(
+    *,
+    geom: ArtifactGeometry,
+    hw: HardwareCeilings,
+    decode_tok_s: float,
+    concurrency: int,
+    depth: float,
+) -> dict[str, Any]:
+    """Compute analytical effective decode memory bandwidth (GB/s and % ceiling)."""
+    c = max(int(concurrency), 1)
+    active_weight_b = geom.active_weight_bytes_at_concurrency(c)
+    kv_b = geom.kv_bytes_at_depth(depth)
+    bytes_per_step = active_weight_b + float(c) * kv_b
+    step_rate = float(decode_tok_s) / float(c)
+    eff_bw_gb_s = (bytes_per_step * step_rate) / 1e9
+    return {
+        "phase": "decode",
+        "concurrency": c,
+        "depth": depth,
+        "active_weight_bytes": active_weight_b,
+        "kv_bytes_per_seq": kv_b,
+        "eff_bw_gb_s": eff_bw_gb_s,
+        "bw_pct_peak": (100.0 * eff_bw_gb_s / hw.bw_peak_gb_s) if hw.bw_peak_gb_s > 0 else 0.0,
+        "bw_pct_sustained": (
+            (100.0 * eff_bw_gb_s / hw.bw_sustained_gb_s) if hw.bw_sustained_gb_s > 0 else 0.0
+        ),
+    }
+
+
+def compute_prefill_roofline(
+    *,
+    geom: ArtifactGeometry,
+    hw: HardwareCeilings,
+    prefill_tok_s: float,
+    depth: float,
+) -> dict[str, Any]:
+    """Compute analytical effective prefill compute (TFLOPS and % peak ceiling)."""
+    attn_flops_per_tok = geom.attn_flops_per_tok_at_depth(depth)
+    flops_per_tok = 2.0 * geom.active_params + attn_flops_per_tok
+    eff_tflops = (flops_per_tok * float(prefill_tok_s)) / 1e12
+    if geom.compute_precision == "fp4":
+        peak_tflops = hw.fp4_tflops
+    elif geom.compute_precision == "fp8":
+        peak_tflops = hw.fp8_tflops
+    else:
+        peak_tflops = hw.bf16_tflops
+    return {
+        "phase": "prefill",
+        "depth": depth,
+        "flops_per_tok": flops_per_tok,
+        "attn_flops_per_tok": attn_flops_per_tok,
+        "compute_precision": geom.compute_precision,
+        "peak_tflops": peak_tflops,
+        "eff_tflops": eff_tflops,
+        "tflops_pct_peak": (100.0 * eff_tflops / peak_tflops) if peak_tflops > 0 else 0.0,
+    }
+
+
+def _build_roofline_summary(
+    *,
+    geom: ArtifactGeometry,
+    hw: HardwareCeilings,
+    cfg: BenchConfig,
+    depths: Sequence[int],
+    eval_cells: Sequence[int],
+    engine_cell_means: dict[str, dict[str, float | None]],
+) -> dict[str, Any]:
+    """Compute roofline section for summary.json / screen_summary.json."""
+    depth_by_label = {depth_label(d): d for d in depths}
+    batch_depth = float(cfg.prompt) + float(cfg.gen) / 2.0
+    cells_out: dict[str, dict[str, Any]] = {}
+
+    for d in depths:
+        lbl = depth_label(d)
+        p_name = f"prefill_{lbl}"
+        d_name = f"decode_{lbl}"
+        p_entry: dict[str, Any] = {}
+        d_entry: dict[str, Any] = {}
+        for eng, means in engine_cell_means.items():
+            pv = means.get(p_name)
+            if pv is not None and pv > 0.0:
+                p_entry[eng] = compute_prefill_roofline(
+                    geom=geom, hw=hw, prefill_tok_s=pv, depth=float(d)
+                )
+            dv = means.get(d_name)
+            if dv is not None and dv > 0.0:
+                d_entry[eng] = compute_decode_roofline(
+                    geom=geom, hw=hw, decode_tok_s=dv, concurrency=1, depth=float(d)
+                )
+        if p_entry:
+            cells_out[p_name] = p_entry
+        if d_entry:
+            cells_out[d_name] = d_entry
+
+    for c in eval_cells:
+        c_name = f"c{c}_decode"
+        c_entry: dict[str, Any] = {}
+        for eng, means in engine_cell_means.items():
+            cv = means.get(c_name)
+            if cv is not None and cv > 0.0:
+                c_entry[eng] = compute_decode_roofline(
+                    geom=geom, hw=hw, decode_tok_s=cv, concurrency=c, depth=batch_depth
+                )
+        if c_entry:
+            cells_out[c_name] = c_entry
+
+    _ = depth_by_label
+    return {
+        "hardware": hw.to_dict(),
+        "model": geom.to_dict(),
+        "cells": cells_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: Lightweight Persistent nvidia-smi Telemetry Sampler (2 Hz)
+# ---------------------------------------------------------------------------
+
+DEFAULT_TELEMETRY_INTERVAL_MS = 500
+
+
+@dataclasses.dataclass(frozen=True)
+class TelemetrySample:
+    """One parsed GPU telemetry sample from `nvidia-smi`."""
+
+    ts: float
+    gpu_util_pct: float | None = None
+    sm_clock_mhz: float | None = None
+    power_w: float | None = None
+    temp_c: float | None = None
+
+
+def _parse_optional_float(raw: str) -> float | None:
+    s = raw.strip()
+    if not s or s.startswith("[") or s.upper() in ("N/A", "NA", "NONE", "NOT SUPPORTED"):
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def parse_nvidia_smi_timestamp(raw: str) -> float | None:
+    """Parse an `nvidia-smi` CSV timestamp string (`YYYY/MM/DD HH:MM:SS.fff`) to epoch seconds."""
+    s = raw.strip()
+    if not s:
+        return None
+    for fmt in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(s, fmt).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_nvidia_smi_csv_line(
+    line: str,
+    *,
+    ts_override: float | None = None,
+) -> TelemetrySample | None:
+    """Parse one `nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.current.sm,power.draw,temperature.gpu` CSV line."""
+    text = line.strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) < 5:
+        return None
+    ts = ts_override if ts_override is not None else parse_nvidia_smi_timestamp(parts[0])
+    if ts is None:
+        return None
+    return TelemetrySample(
+        ts=float(ts),
+        gpu_util_pct=_parse_optional_float(parts[1]),
+        sm_clock_mhz=_parse_optional_float(parts[2]),
+        power_w=_parse_optional_float(parts[3]),
+        temp_c=_parse_optional_float(parts[4]),
+    )
+
+
+def slice_telemetry_samples(
+    samples: Sequence[TelemetrySample],
+    start_ts: float,
+    end_ts: float,
+) -> list[TelemetrySample]:
+    """Return samples whose timestamp falls within `[start_ts, end_ts]`."""
+    return [s for s in samples if start_ts <= s.ts <= end_ts]
+
+
+def summarize_telemetry_samples(samples: Sequence[TelemetrySample]) -> dict[str, Any]:
+    """Aggregate mean/min/max for GPU util, SM clock, power, and temperature."""
+
+    def _agg(values: list[float]) -> dict[str, float | None]:
+        if not values:
+            return {"mean": None, "min": None, "max": None}
+        return {
+            "mean": statistics.fmean(values),
+            "min": min(values),
+            "max": max(values),
+        }
+
+    return {
+        "sample_count": len(samples),
+        "gpu_util_pct": _agg([s.gpu_util_pct for s in samples if s.gpu_util_pct is not None]),
+        "sm_clock_mhz": _agg([s.sm_clock_mhz for s in samples if s.sm_clock_mhz is not None]),
+        "power_w": _agg([s.power_w for s in samples if s.power_w is not None]),
+        "temp_c": _agg([s.temp_c for s in samples if s.temp_c is not None]),
+    }
+
+
+class GpuTelemetrySampler:
+    """Persistent `nvidia-smi -lms 500` subprocess sampler (1 process per arm, 2 Hz)."""
+
+    def __init__(self, interval_ms: int = DEFAULT_TELEMETRY_INTERVAL_MS) -> None:
+        self.interval_ms = max(int(interval_ms), 50)
+        self._proc: subprocess.Popen[str] | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._samples: list[TelemetrySample] = []
+
+    def start(self) -> bool:
+        """Spawn the persistent `nvidia-smi` subprocess; returns False if unavailable."""
+        cmd = [
+            "nvidia-smi",
+            "--query-gpu=timestamp,utilization.gpu,clocks.current.sm,power.draw,temperature.gpu",
+            "--format=csv,noheader,nounits",
+            "-lms",
+            str(self.interval_ms),
+        ]
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError:
+            self._proc = None
+            return False
+
+        def _reader() -> None:
+            proc = self._proc
+            if proc is None or proc.stdout is None:
+                return
+            try:
+                for line in proc.stdout:
+                    now_ts = time.monotonic()
+                    sample = parse_nvidia_smi_csv_line(line, ts_override=now_ts)
+                    if sample is not None:
+                        with self._lock:
+                            self._samples.append(sample)
+            except (OSError, ValueError):
+                pass
+
+        self._thread = threading.Thread(target=_reader, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> list[TelemetrySample]:
+        """Terminate `nvidia-smi` cleanly and return all collected samples."""
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with self._lock:
+            return list(self._samples)
+
+    def samples(self) -> list[TelemetrySample]:
+        with self._lock:
+            return list(self._samples)
 
 
 def effective_depths(
@@ -486,156 +1222,195 @@ def run_arm_workload(
     arm_label: str,
     run_speed: bool = True,
     run_batch: bool = True,
+    telemetry_factory: Callable[[], GpuTelemetrySampler] | None = None,
+    telemetry_samples_out: dict[str, list[TelemetrySample]] | None = None,
 ) -> dict[str, Any]:
     """Execute speed and/or batch workloads for a single arm against one running server."""
     started = time.monotonic()
+    sampler: GpuTelemetrySampler | None = None
+    if cfg.telemetry:
+        sampler = telemetry_factory() if telemetry_factory is not None else GpuTelemetrySampler()
+        if not sampler.start():
+            sampler = None
+
+    cell_windows: dict[str, list[tuple[float, float]]] = {}
     speed_rows: list[dict[str, Any]] = []
-    if run_speed:
-        for depth in depths:
-            for r in range(cfg.repeats):
-                start_idx = r * STRIDE
-                prompt = ids[start_idx : start_idx + depth]
-                if len(prompt) != depth:
-                    raise ValueError(
-                        f"not enough token IDs ({len(ids)}) for depth={depth} repeat={r} "
-                        f"(need {start_idx + depth})"
-                    )
-                one = complete(
-                    api,
-                    base,
-                    model,
-                    prompt,
-                    1,
-                    ignore_eos=cfg.ignore_eos,
-                    timeout_s=cfg.request_timeout_s,
-                    context_label=f"{arm_label}:speed_d{depth}_r{r}_1",
-                )
-                full = complete(
-                    api,
-                    base,
-                    model,
-                    prompt,
-                    cfg.gen,
-                    ignore_eos=cfg.ignore_eos,
-                    timeout_s=cfg.request_timeout_s,
-                    context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen}",
-                )
-                denom = max(full["wall"] - one["wall"], 1e-9)
-                decode_tok_s = max(full["count"] - 1, 1) / denom
-                row: dict[str, Any] = {
-                    "depth": depth,
-                    "repeat": r,
-                    "prefill_s": one["wall"],
-                    "prefill_tok_s": depth / max(one["wall"], 1e-9),
-                    "gen_wall_s": full["wall"],
-                    "tokens": full["count"],
-                    "decode_tok_s": decode_tok_s,
-                    "timings": full.get("timings"),
-                }
-                if cfg.gen_long and cfg.gen_long > cfg.gen:
-                    longer = complete(
+    batch_cells: list[dict[str, Any]] = []
+
+    try:
+        if run_speed:
+            for depth in depths:
+                lbl = depth_label(depth)
+                for r in range(cfg.repeats):
+                    start_idx = r * STRIDE
+                    prompt = ids[start_idx : start_idx + depth]
+                    if len(prompt) != depth:
+                        raise ValueError(
+                            f"not enough token IDs ({len(ids)}) for depth={depth} repeat={r} "
+                            f"(need {start_idx + depth})"
+                        )
+                    t_p0 = time.monotonic()
+                    one = complete(
                         api,
                         base,
                         model,
                         prompt,
-                        cfg.gen_long,
+                        1,
                         ignore_eos=cfg.ignore_eos,
                         timeout_s=cfg.request_timeout_s,
-                        context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen_long}",
+                        context_label=f"{arm_label}:speed_d{depth}_r{r}_1",
                     )
-                    slope_denom = max(longer["wall"] - full["wall"], 1e-9)
-                    slope_tokens = max(longer["count"] - full["count"], 1)
-                    row["decode_slope_tok_s"] = slope_tokens / slope_denom
-                    row["gen_long_wall_s"] = longer["wall"]
-                    row["tokens_long"] = longer["count"]
-                speed_rows.append(row)
+                    t_p1 = time.monotonic()
+                    cell_windows.setdefault(f"prefill_{lbl}", []).append((t_p0, t_p1))
 
-    batch_cells: list[dict[str, Any]] = []
-    if run_batch and cfg.cells:
-        max_cell = max(cfg.cells)
-        prompts = [ids[i * STRIDE : i * STRIDE + cfg.prompt] for i in range(max_cell)]
-        for i, p in enumerate(prompts):
-            if len(p) != cfg.prompt:
-                raise ValueError(
-                    f"not enough token IDs ({len(ids)}) for batch prompt[{i}] len={cfg.prompt}"
-                )
-        solo = (
-            []
-            if cfg.no_solo
-            else [
-                complete(
+                    t_d0 = time.monotonic()
+                    full = complete(
+                        api,
+                        base,
+                        model,
+                        prompt,
+                        cfg.gen,
+                        ignore_eos=cfg.ignore_eos,
+                        timeout_s=cfg.request_timeout_s,
+                        context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen}",
+                    )
+                    t_d1 = time.monotonic()
+                    denom = max(full["wall"] - one["wall"], 1e-9)
+                    decode_tok_s = max(full["count"] - 1, 1) / denom
+                    row: dict[str, Any] = {
+                        "depth": depth,
+                        "repeat": r,
+                        "prefill_s": one["wall"],
+                        "prefill_tok_s": depth / max(one["wall"], 1e-9),
+                        "gen_wall_s": full["wall"],
+                        "tokens": full["count"],
+                        "decode_tok_s": decode_tok_s,
+                        "timings": full.get("timings"),
+                    }
+                    if cfg.gen_long and cfg.gen_long > cfg.gen:
+                        longer = complete(
+                            api,
+                            base,
+                            model,
+                            prompt,
+                            cfg.gen_long,
+                            ignore_eos=cfg.ignore_eos,
+                            timeout_s=cfg.request_timeout_s,
+                            context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen_long}",
+                        )
+                        t_d1 = time.monotonic()
+                        slope_denom = max(longer["wall"] - full["wall"], 1e-9)
+                        slope_tokens = max(longer["count"] - full["count"], 1)
+                        row["decode_slope_tok_s"] = slope_tokens / slope_denom
+                        row["gen_long_wall_s"] = longer["wall"]
+                        row["tokens_long"] = longer["count"]
+                    cell_windows.setdefault(f"decode_{lbl}", []).append((t_d0, t_d1))
+                    speed_rows.append(row)
+
+        if run_batch and cfg.cells:
+            max_cell = max(cfg.cells)
+            prompts = [ids[i * STRIDE : i * STRIDE + cfg.prompt] for i in range(max_cell)]
+            for i, p in enumerate(prompts):
+                if len(p) != cfg.prompt:
+                    raise ValueError(
+                        f"not enough token IDs ({len(ids)}) for batch prompt[{i}] len={cfg.prompt}"
+                    )
+            solo = (
+                []
+                if cfg.no_solo
+                else [
+                    complete(
+                        api,
+                        base,
+                        model,
+                        p,
+                        cfg.gen,
+                        probs=True,
+                        ignore_eos=cfg.ignore_eos,
+                        timeout_s=cfg.request_timeout_s,
+                        context_label=f"{arm_label}:batch_solo_{i}",
+                    )
+                    for i, p in enumerate(prompts)
+                ]
+            )
+            for cell in cfg.cells:
+                wall1, _ = together(
                     api,
                     base,
                     model,
-                    p,
-                    cfg.gen,
-                    probs=True,
+                    prompts[:cell],
+                    1,
+                    probs=False,
                     ignore_eos=cfg.ignore_eos,
                     timeout_s=cfg.request_timeout_s,
-                    context_label=f"{arm_label}:batch_solo_{i}",
+                    context_label=f"{arm_label}:batch_c{cell}_1",
                 )
-                for i, p in enumerate(prompts)
-            ]
-        )
-        for cell in cfg.cells:
-            wall1, _ = together(
-                api,
-                base,
-                model,
-                prompts[:cell],
-                1,
-                probs=False,
-                ignore_eos=cfg.ignore_eos,
-                timeout_s=cfg.request_timeout_s,
-                context_label=f"{arm_label}:batch_c{cell}_1",
-            )
-            wall, results = together(
-                api,
-                base,
-                model,
-                prompts[:cell],
-                cfg.gen,
-                probs=not cfg.no_solo,
-                ignore_eos=cfg.ignore_eos,
-                timeout_s=cfg.request_timeout_s,
-                context_label=f"{arm_label}:batch_c{cell}_gen{cfg.gen}",
-            )
-            decode_tokens = sum(max(r["count"] - 1, 0) for r in results)
-            total_tokens = sum(r["count"] for r in results)
-            decode_denom = max(wall - wall1, 1e-9)
-            greedy: list[dict[str, Any]] = []
-            if solo:
-                for i, r in enumerate(results):
-                    info = _check_parting(
-                        r["tokens"] or [],
-                        solo[i]["tokens"] or [],
-                        solo[i]["margins"] or [],
-                        cfg.near_tie_margin,
-                    )
-                    greedy.append({"request": i, **info})
-            greedy_ok: bool | None = (
-                all(g["equal"] or g["near_tie"] for g in greedy) if solo else None
-            )
-            batch_cells.append(
-                {
-                    "cell": cell,
-                    "prefill_wall_s": wall1,
-                    "wall_s": wall,
-                    "tokens": decode_tokens,
-                    "total_tokens": total_tokens,
-                    "decode_tok_s": max(decode_tokens, 1) / decode_denom,
-                    "wall_tok_s": max(total_tokens, 1) / max(wall, 1e-9),
-                    "greedy_ok": greedy_ok,
-                    "greedy": greedy,
-                }
-            )
+                t_c0 = time.monotonic()
+                wall, results = together(
+                    api,
+                    base,
+                    model,
+                    prompts[:cell],
+                    cfg.gen,
+                    probs=not cfg.no_solo,
+                    ignore_eos=cfg.ignore_eos,
+                    timeout_s=cfg.request_timeout_s,
+                    context_label=f"{arm_label}:batch_c{cell}_gen{cfg.gen}",
+                )
+                t_c1 = time.monotonic()
+                cell_windows.setdefault(f"c{cell}_decode", []).append((t_c0, t_c1))
 
-    return {
+                decode_tokens = sum(max(r["count"] - 1, 0) for r in results)
+                total_tokens = sum(r["count"] for r in results)
+                decode_denom = max(wall - wall1, 1e-9)
+                greedy: list[dict[str, Any]] = []
+                if solo:
+                    for i, r in enumerate(results):
+                        info = _check_parting(
+                            r["tokens"] or [],
+                            solo[i]["tokens"] or [],
+                            solo[i]["margins"] or [],
+                            cfg.near_tie_margin,
+                        )
+                        greedy.append({"request": i, **info})
+                greedy_ok: bool | None = (
+                    all(g["equal"] or g["near_tie"] for g in greedy) if solo else None
+                )
+                batch_cells.append(
+                    {
+                        "cell": cell,
+                        "prefill_wall_s": wall1,
+                        "wall_s": wall,
+                        "tokens": decode_tokens,
+                        "total_tokens": total_tokens,
+                        "decode_tok_s": max(decode_tokens, 1) / decode_denom,
+                        "wall_tok_s": max(total_tokens, 1) / max(wall, 1e-9),
+                        "greedy_ok": greedy_ok,
+                        "greedy": greedy,
+                    }
+                )
+    finally:
+        collected_samples = sampler.stop() if sampler is not None else []
+
+    arm_result: dict[str, Any] = {
         "arm_label": arm_label,
         "duration_s": time.monotonic() - started,
         "speed": speed_rows,
         "batch": batch_cells,
     }
+    if collected_samples:
+        arm_telemetry: dict[str, Any] = {}
+        for cell_name, windows in cell_windows.items():
+            sliced: list[TelemetrySample] = []
+            for t0, t1 in windows:
+                sliced.extend(slice_telemetry_samples(collected_samples, t0, t1))
+            if sliced:
+                arm_telemetry[cell_name] = summarize_telemetry_samples(sliced)
+                if telemetry_samples_out is not None:
+                    telemetry_samples_out.setdefault(cell_name, []).extend(sliced)
+        if arm_telemetry:
+            arm_result["telemetry"] = arm_telemetry
+    return arm_result
 
 
 def _extract_arm_metrics(arm: dict[str, Any], use_slope: bool) -> dict[str, list[float]]:
@@ -742,6 +1517,110 @@ def _stats(vals: Sequence[float]) -> dict[str, float | None]:
     return {"mean": mean, "std": std, "min": min(vals), "max": max(vals)}
 
 
+def _format_roofline_telemetry_markdown(
+    summary: dict[str, Any],
+    *,
+    engines: Sequence[str],
+) -> list[str]:
+    """Format concise 'Roofline & Telemetry' Markdown section when data is present."""
+    roofline = summary.get("roofline")
+    telemetry = summary.get("telemetry")
+    if not roofline and not telemetry:
+        return []
+
+    rf_cells = roofline.get("cells", {}) if isinstance(roofline, dict) else {}
+    tl_cells = telemetry.get("cells", {}) if isinstance(telemetry, dict) else {}
+    ordered_cells: list[str] = []
+    for cell in summary.get("cells", []):
+        cname = cell["name"]
+        if cname in rf_cells or cname in tl_cells:
+            ordered_cells.append(cname)
+    for cname in list(rf_cells.keys()) + list(tl_cells.keys()):
+        if cname not in ordered_cells:
+            ordered_cells.append(cname)
+
+    lines: list[str] = ["", "### Roofline & Telemetry", ""]
+    if isinstance(roofline, dict):
+        hw = roofline.get("hardware", {})
+        mdl = roofline.get("model", {})
+        if hw:
+            lines.append(
+                f"- **Hardware:** `{hw.get('gpu_name', 'unknown')}` "
+                f"(peak `{hw.get('bw_peak_gb_s', 0.0):.1f} GB/s`, "
+                f"sustained `{hw.get('bw_sustained_gb_s', 0.0):.1f} GB/s`, "
+                f"BF16 `{hw.get('bf16_tflops', 0.0):.0f}` / "
+                f"FP8 `{hw.get('fp8_tflops', 0.0):.0f}` / "
+                f"FP4 `{hw.get('fp4_tflops', 0.0):.0f} TFLOPS`)"
+            )
+        if mdl:
+            wb_gb = float(mdl.get("weight_bytes", 0)) / 1e9
+            act_b = float(mdl.get("active_params", 0.0)) / 1e9
+            kv_kib = float(mdl.get("kv_bytes_per_tok", 0.0)) / 1024.0
+            if mdl.get("is_moe"):
+                sh_gb = float(mdl.get("shared_weight_bytes", 0)) / 1e9
+                ex_gb = float(mdl.get("expert_weight_bytes_total", 0)) / 1e9
+                moe_desc = (
+                    f" (`{sh_gb:.2f} GB` shared, `{ex_gb:.2f} GB` experts, "
+                    f"`E={mdl.get('num_experts', 0)}`, `top_k={mdl.get('top_k', 0)}`)"
+                )
+            else:
+                moe_desc = " (dense)"
+            lines.append(
+                f"- **Model:** `{wb_gb:.2f} GB` weights{moe_desc}, "
+                f"`{act_b:.2f}B` active params, "
+                f"`{kv_kib:.1f} KiB/tok` KV (`{mdl.get('kv_encoding', 'f16')}`, "
+                f"`{mdl.get('n_kv_layers', 0)}` KV layers)"
+            )
+            notes = mdl.get("notes") or []
+            if notes:
+                lines.append(f"- **Roofline notes:** {'; '.join(str(n) for n in notes)}")
+
+    if not ordered_cells:
+        return lines
+
+    lines.append("")
+    lines.append(
+        "| Cell | Engine | Eff. BW / Compute | % Ceiling | GPU Util | SM Clock | Power | Temp |"
+    )
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+
+    def _fmt_metric(tl: dict[str, Any] | None, key: str, fmt: str) -> str:
+        if not isinstance(tl, dict):
+            return "-"
+        entry = tl.get(key)
+        if not isinstance(entry, dict) or entry.get("mean") is None:
+            return "-"
+        return fmt.format(entry["mean"])
+
+    for cname in ordered_cells:
+        rf_for_cell = rf_cells.get(cname, {})
+        tl_for_cell = tl_cells.get(cname, {})
+        for eng in engines:
+            rf_e = rf_for_cell.get(eng) if isinstance(rf_for_cell, dict) else None
+            tl_e = tl_for_cell.get(eng) if isinstance(tl_for_cell, dict) else None
+            if rf_e is None and tl_e is None:
+                continue
+            if isinstance(rf_e, dict) and rf_e.get("phase") == "prefill":
+                eff_s = f"{rf_e['eff_tflops']:.1f} TFLOPS"
+                prec_lbl = str(rf_e.get("compute_precision", "bf16")).upper()
+                pct_s = f"{rf_e['tflops_pct_peak']:.1f}% {prec_lbl}"
+            elif isinstance(rf_e, dict) and rf_e.get("phase") == "decode":
+                eff_s = f"{rf_e['eff_bw_gb_s']:.1f} GB/s"
+                pct_s = f"{rf_e['bw_pct_sustained']:.1f}% sust ({rf_e['bw_pct_peak']:.1f}% pk)"
+            else:
+                eff_s = "-"
+                pct_s = "-"
+            util_s = _fmt_metric(tl_e, "gpu_util_pct", "{:.0f}%")
+            clk_s = _fmt_metric(tl_e, "sm_clock_mhz", "{:.0f} MHz")
+            pwr_s = _fmt_metric(tl_e, "power_w", "{:.1f} W")
+            tmp_s = _fmt_metric(tl_e, "temp_c", "{:.0f}°C")
+            lines.append(
+                f"| `{cname}` | `{eng}` | {eff_s} | {pct_s} | "
+                f"{util_s} | {clk_s} | {pwr_s} | {tmp_s} |"
+            )
+    return lines
+
+
 def format_markdown_summary(summary: dict[str, Any]) -> str:
     """Format canonical D-142 Markdown summary table."""
     lines: list[str] = []
@@ -791,6 +1670,7 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
             f"| `{cell['name']}` | {cell['phase']} | {l_s} | {r_s} | "
             f"{ratio_s} | {ci_s} | {spread_s} | `{cell['status']}` |"
         )
+    lines.extend(_format_roofline_telemetry_markdown(summary, engines=("llmp", "ref")))
     if summary["parity_gate"]["reasons"]:
         lines.append("")
         lines.append("### Blocking findings (D-142)")
@@ -830,6 +1710,7 @@ def format_screen_markdown_summary(summary: dict[str, Any]) -> str:
             f"| `{cell['name']}` | {cell['phase']} | {mean_s} | "
             f"{cell['min']:.2f} | {cell['max']:.2f} |"
         )
+    lines.extend(_format_roofline_telemetry_markdown(summary, engines=("llmp",)))
     if summary["greedy_failures"]:
         lines.append("")
         lines.append("### Greedy batch failures")
@@ -838,12 +1719,46 @@ def format_screen_markdown_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _build_telemetry_summary(
+    samples_by_engine_cell: dict[str, dict[str, list[TelemetrySample]]],
+    *,
+    interval_ms: int = DEFAULT_TELEMETRY_INTERVAL_MS,
+) -> dict[str, Any] | None:
+    """Aggregate collected TelemetrySample lists into summary['telemetry']."""
+    all_cell_names: list[str] = []
+    for eng_cells in samples_by_engine_cell.values():
+        for cname in eng_cells:
+            if cname not in all_cell_names:
+                all_cell_names.append(cname)
+    if not all_cell_names:
+        return None
+    cells_out: dict[str, dict[str, Any]] = {}
+    for cname in all_cell_names:
+        cell_entry: dict[str, Any] = {}
+        for eng, eng_cells in samples_by_engine_cell.items():
+            samples = eng_cells.get(cname)
+            if samples:
+                cell_entry[eng] = summarize_telemetry_samples(samples)
+        if cell_entry:
+            cells_out[cname] = cell_entry
+    if not cells_out:
+        return None
+    return {
+        "sample_interval_ms": interval_ms,
+        "cells": cells_out,
+    }
+
+
 def run_llmp_only(
     *,
     cfg: BenchConfig,
     ids: list[int],
     llmp_server: EngineServer,
     out_dir: pathlib.Path,
+    artifact_dir: pathlib.Path | None = None,
+    kv_encoding: str = "f16",
+    hardware_ceilings: HardwareCeilings | None = None,
+    telemetry_factory: Callable[[], GpuTelemetrySampler] | None = None,
 ) -> dict[str, Any]:
     """Run a lightweight single-arm (`llmp_1`) screening pass without a reference server."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -867,6 +1782,7 @@ def run_llmp_only(
 
     arm_dir = out_dir / "llmp_1"
     arm_dir.mkdir(parents=True, exist_ok=True)
+    telemetry_samples: dict[str, list[TelemetrySample]] = {}
     llmp_started = False
     try:
         base = llmp_server.start(arm_dir)
@@ -890,6 +1806,8 @@ def run_llmp_only(
             arm_label="llmp_1",
             run_speed=run_speed,
             run_batch=run_batch,
+            telemetry_factory=telemetry_factory,
+            telemetry_samples_out=telemetry_samples,
         )
         arm["engine"] = "llmp"
     finally:
@@ -950,11 +1868,29 @@ def run_llmp_only(
             "gen": cfg.gen,
             "gen_long": cfg.gen_long,
             "repeats": cfg.repeats,
+            "telemetry": cfg.telemetry,
         },
         "metrics": metrics_summary,
         "cells": screen_cells,
         "arms": [arm],
     }
+
+    geom = inspect_artifact_geometry(artifact_dir, kv_encoding=kv_encoding)
+    if geom is not None:
+        hw = hardware_ceilings or detect_hardware_ceilings()
+        summary["roofline"] = _build_roofline_summary(
+            geom=geom,
+            hw=hw,
+            cfg=cfg,
+            depths=depths,
+            eval_cells=eval_cells,
+            engine_cell_means={"llmp": {k: float(v) for k, v in metrics_summary.items()}},
+        )
+
+    tl_summary = _build_telemetry_summary({"llmp": telemetry_samples})
+    if tl_summary is not None:
+        summary["telemetry"] = tl_summary
+
     summary.update(metrics_summary)
 
     (out_dir / "screen_summary.json").write_text(
@@ -977,6 +1913,10 @@ def run_abba(
     drop_caches_fn: Callable[[], None] | None = None,
     llmp_batch_server: EngineServer | None = None,
     ref_batch_server: EngineServer | None = None,
+    artifact_dir: pathlib.Path | None = None,
+    kv_encoding: str = "f16",
+    hardware_ceilings: HardwareCeilings | None = None,
+    telemetry_factory: Callable[[], GpuTelemetrySampler] | None = None,
 ) -> dict[str, Any]:
     """Execute interleaved ABBA (A -> B -> B -> A x N) in dual or swap mode."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1002,6 +1942,7 @@ def run_abba(
 
     completed_blocks: list[dict[str, Any]] = []
     all_arms: list[dict[str, Any]] = []
+    telemetry_by_engine: dict[str, dict[str, list[TelemetrySample]]] = {"llmp": {}, "ref": {}}
     early_stopped = False
     early_stop_reasons: list[str] = []
     cache_n_violations = 0
@@ -1029,6 +1970,8 @@ def run_abba(
                 arm_label=label,
                 run_speed=run_speed,
                 run_batch=run_batch,
+                telemetry_factory=telemetry_factory,
+                telemetry_samples_out=telemetry_by_engine[engine_key],
             )
             arm["engine"] = engine_key
             return arm
@@ -1493,6 +2436,7 @@ def run_abba(
             "skip_batch": cfg.skip_batch,
             "equiv_bound": cfg.equiv_bound,
             "confidence": cfg.confidence,
+            "telemetry": cfg.telemetry,
         },
         "cells": enriched_cells,
         "parity_gate": gate_result.to_dict(),
@@ -1501,6 +2445,24 @@ def run_abba(
     }
     if phase_blocks is not None:
         summary["phase_blocks"] = phase_blocks
+
+    geom = inspect_artifact_geometry(artifact_dir, kv_encoding=kv_encoding)
+    if geom is not None:
+        hw = hardware_ceilings or detect_hardware_ceilings()
+        llmp_means = {c["name"]: c["llmp_mean"] for c in enriched_cells}
+        ref_means = {c["name"]: c["ref_mean"] for c in enriched_cells}
+        summary["roofline"] = _build_roofline_summary(
+            geom=geom,
+            hw=hw,
+            cfg=cfg,
+            depths=depths,
+            eval_cells=eval_cells,
+            engine_cell_means={"llmp": llmp_means, "ref": ref_means},
+        )
+
+    tl_summary = _build_telemetry_summary(telemetry_by_engine)
+    if tl_summary is not None:
+        summary["telemetry"] = tl_summary
 
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
@@ -2009,6 +2971,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "(default: 0.01 per D-142 2026-11-26 amendment; <= 0 disables).")
     parser.add_argument("--confidence", type=float, default=0.95,
                         help="Confidence level for Student-t intervals (default: 0.95).")
+    parser.add_argument(
+        "--no-telemetry",
+        action="store_true",
+        help="Disable persistent nvidia-smi GPU telemetry sampling (default: enabled).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
     return parser
 
@@ -2159,6 +3126,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_batch=args.skip_batch,
         equiv_bound=args.equiv_bound if (args.equiv_bound is not None and args.equiv_bound > 0.0) else None,
         confidence=args.confidence,
+        telemetry=not args.no_telemetry,
+    )
+
+    artifact_arg_path = pathlib.Path(args.artifact)
+    artifact_dir = (
+        artifact_arg_path if artifact_arg_path.is_dir() else (args.store / args.artifact)
     )
 
     ids = read_ids(args.ids)
@@ -2169,6 +3142,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ids=ids,
             llmp_server=llmp_srv,
             out_dir=args.out,
+            artifact_dir=artifact_dir,
+            kv_encoding=args.kv_encoding,
         )
         if args.json:
             print(json.dumps(summary, indent=2))
@@ -2176,7 +3151,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(format_screen_markdown_summary(summary))
         return 0
 
-    artifact_dir = args.store / args.artifact
     model_size_gib = estimate_model_size_gib(
         [artifact_dir, args.checkpoint],
         override_gib=args.model_size_gib,
@@ -2204,6 +3178,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_dir=args.out,
         model_size_gib=model_size_gib,
         drop_caches_fn=drop_fn,
+        artifact_dir=artifact_dir,
+        kv_encoding=args.kv_encoding,
     )
 
     if args.json:
