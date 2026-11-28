@@ -1253,6 +1253,10 @@ std::expected<void, KernelFailure> RunMxfp8MoeSwizzle(LaunchContext& launch, ggm
 std::expected<void, KernelFailure> RunMxfp8MoeGemm(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8MoeUnsort(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeCombineSorted(LaunchContext& launch, ggml_tensor* node);
+// The vector product draws its pre-quantized Q8_1 activations from the pool:
+// PlanMoeGemv's bytes.
+std::expected<std::uint64_t, KernelFailure> PlanMoeGemv(const LaunchContext& launch,
+                                                        const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor* node);
 
 // Qwen3.8's fast path (D-085: speed
