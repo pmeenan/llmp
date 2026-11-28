@@ -793,7 +793,7 @@ bool AcceptsW4A8(const execution::CapabilityQuery& q) {
       return true;
     }
     return !q.row_invariant && q.arch == 121 && q.op != ir::Fused(ir::FusedKind::kMatMulGlu) &&
-           q.rows <= 2 && w != nullptr && w->ne[0] != 0 && w->layout == Layout::kScaleAtoms &&
+           q.rows <= 4 && w != nullptr && w->ne[0] != 0 && w->layout == Layout::kScaleAtoms &&
            w->ne[0] > kNvfp4AtomsVectorMaxK && w->ne[1] >= kNvfp4GemmWideOutputs;
   }
 }

@@ -746,15 +746,15 @@ TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
                          .shape = {.ne = {17408, 5120, 1, 1}, .rank = 2}};
   down.params.tensor_scale = true;
   down.params.fp4_inputs = true;
-  EXPECT_EQ(plan_impl(down, 1, false, true), "llmp.decode.vector.nvfp4.scale_atoms.w4a4");
-  EXPECT_EQ(plan_impl(down, 2, false, true), "llmp.decode.vector.nvfp4.scale_atoms.w4a4");
-  EXPECT_EQ(plan_impl(down, 1, true, true), "llmp.decode.vector_add.nvfp4.scale_atoms.w4a4");
-  EXPECT_EQ(plan_impl(down, 2, true, true), "llmp.decode.vector_add.nvfp4.scale_atoms.w4a4");
+  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+                                std::uint64_t{4}}) {
+    EXPECT_EQ(plan_impl(down, r, false, true), "llmp.decode.vector.nvfp4.scale_atoms.w4a4");
+    EXPECT_EQ(plan_impl(down, r, true, true), "llmp.decode.vector_add.nvfp4.scale_atoms.w4a4");
+  }
   const std::string gemm_name =
       de::fp4::Available() ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
                            : std::string(kg::kNvfp4GemmName);
-  EXPECT_EQ(plan_impl(down, 3, false, true), gemm_name);
-  EXPECT_EQ(plan_impl(down, 4, false, true), gemm_name);
+  EXPECT_EQ(plan_impl(down, 5, false, true), gemm_name);
 
   fmt::TensorFormat fp8{.encoding = fmt::Encoding::kFp8Scaled,
                         .layout = fmt::Layout::kSplit,

@@ -225,73 +225,67 @@ __device__ __forceinline__ void Column(const Operand& p, const std::uint8_t* con
       }
     }
   } else {
-    uint4 raw[kOuts][2];
-#pragma unroll
-  for (int o = 0; o < kOuts; ++o) {
-    const auto* q = reinterpret_cast<const uint4*>(code[o] + (static_cast<std::uint64_t>(c) * 32U));
-    raw[o][0] = cold ? LoadStream128(q) : __ldg(q);
-    raw[o][1] = cold ? LoadStream128(q + 1) : __ldg(q + 1);
-  }
-  float sw[kOuts][4];
-  if constexpr (Atoms) {
-    // Byte 4 · o + b of the 16 at the warp's row slot: row r + 32 · o, block b.
-    uint4 line;
-    if constexpr (Staged) {
-      line = staged[(c * kWarps) + (threadIdx.x >> 5U)];
-    } else {
-      const auto* sp = scale[0] + (static_cast<std::uint64_t>(c) * kAtomBytes);
-      line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
+    // Stream each output row's codes/scales through 16 int registers instead of
+    // 64 so Cols=4 stays <= 128 registers (2 blocks/SM) with STACK:0 while
+    // keeping the exact same dp4a/fmaf order per (o, t). Quantized activations
+    // are small and L1-hot across the four output rows.
+    std::uint32_t atom_words[4] = {};
+    if constexpr (Atoms) {
+      // Byte 4 · o + b of the 16 at the warp's row slot: row r + 32 · o, block b.
+      uint4 line;
+      if constexpr (Staged) {
+        line = staged[(c * kWarps) + (threadIdx.x >> 5U)];
+      } else {
+        const auto* sp = scale[0] + (static_cast<std::uint64_t>(c) * kAtomBytes);
+        line = cold ? LoadStream128(sp) : __ldg(reinterpret_cast<const uint4*>(sp));
+      }
+      atom_words[0] = line.x;
+      atom_words[1] = line.y;
+      atom_words[2] = line.z;
+      atom_words[3] = line.w;
     }
-    const std::uint32_t words[4] = {line.x, line.y, line.z, line.w};
-#pragma unroll
-    for (int o = 0; o < kOuts; ++o)
-#pragma unroll
-      for (int b = 0; b < 4; ++b) sw[o][b] = Ue4m3((words[o] >> (8 * b)) & 0xFFU);
-  } else {
 #pragma unroll
     for (int o = 0; o < kOuts; ++o) {
-      const std::uint32_t word = __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
+      const auto* q =
+          reinterpret_cast<const uint4*>(code[o] + (static_cast<std::uint64_t>(c) * 32U));
+      const uint4 r0 = cold ? LoadStream128(q) : __ldg(q);
+      const uint4 r1 = cold ? LoadStream128(q + 1) : __ldg(q + 1);
+      const std::uint32_t sword =
+          Atoms ? atom_words[o] : __ldg(reinterpret_cast<const std::uint32_t*>(scale[o]) + c);
+      float sw[4];
 #pragma unroll
-      for (int b = 0; b < 4; ++b) sw[o][b] = Ue4m3((word >> (8 * b)) & 0xFFU);
-    }
-  }
-  int w[kOuts][16];
+      for (int b = 0; b < 4; ++b) sw[b] = Ue4m3((sword >> (8 * b)) & 0xFFU);
+      const std::uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+      int w[16];
 #pragma unroll
-  for (int o = 0; o < kOuts; ++o) {
-    const std::uint32_t words[8] = {raw[o][0].x, raw[o][0].y, raw[o][0].z, raw[o][0].w,
-                                    raw[o][1].x, raw[o][1].y, raw[o][1].z, raw[o][1].w};
+      for (int i = 0; i < 8; ++i) {
+        w[2 * i] = Fp4x4(words[i]);
+        w[(2 * i) + 1] = Fp4x4(words[i] >> 16U);
+      }
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      w[o][2 * i] = Fp4x4(words[i]);
-      w[o][(2 * i) + 1] = Fp4x4(words[i] >> 16U);
-    }
-  }
+      for (int t = 0; t < Cols; ++t) {
+        if (static_cast<std::uint32_t>(t) < a.rows) {
+          // Coherent loads (no __ldg) so PDL never hoists producer-written
+          // quantized activations ahead of DecodePdlSync() (RE-069).
+          const auto* xr = reinterpret_cast<const uint4*>(
+              a.xq + (static_cast<std::uint64_t>(t) * k) + (static_cast<std::uint64_t>(c) * kColumn));
+          uint4 xv[4];
 #pragma unroll
-  for (int t = 0; t < Cols; ++t) {
-    if (static_cast<std::uint32_t>(t) < a.rows) {
-      // Coherent loads (no __ldg) so PDL never hoists producer-written
-      // quantized activations ahead of DecodePdlSync() (RE-069).
-      const auto* xr = reinterpret_cast<const uint4*>(a.xq + (static_cast<std::uint64_t>(t) * k) +
-                                                      (static_cast<std::uint64_t>(c) * kColumn));
-      uint4 xv[4];
+          for (int i = 0; i < 4; ++i) xv[i] = xr[i];
+          const float4 xs = *reinterpret_cast<const float4*>(
+              a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
+          const float sx[4] = {xs.x, xs.y, xs.z, xs.w};
 #pragma unroll
-      for (int i = 0; i < 4; ++i) xv[i] = xr[i];
-      const float4 xs = *reinterpret_cast<const float4*>(
-          a.xs + (static_cast<std::uint64_t>(t) * (k / kNvfp4Block)) + (c * 4U));
-      const float sx[4] = {xs.x, xs.y, xs.z, xs.w};
-#pragma unroll
-      for (int o = 0; o < kOuts; ++o) {
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-          int sum = __dp4a(w[o][4 * b], static_cast<int>(xv[b].x), 0);
-          sum = __dp4a(w[o][(4 * b) + 1], static_cast<int>(xv[b].y), sum);
-          sum = __dp4a(w[o][(4 * b) + 2], static_cast<int>(xv[b].z), sum);
-          sum = __dp4a(w[o][(4 * b) + 3], static_cast<int>(xv[b].w), sum);
-          acc[o][t] = fmaf(static_cast<float>(sum), sw[o][b] * sx[b], acc[o][t]);
+          for (int b = 0; b < 4; ++b) {
+            int sum = __dp4a(w[4 * b], static_cast<int>(xv[b].x), 0);
+            sum = __dp4a(w[(4 * b) + 1], static_cast<int>(xv[b].y), sum);
+            sum = __dp4a(w[(4 * b) + 2], static_cast<int>(xv[b].z), sum);
+            sum = __dp4a(w[(4 * b) + 3], static_cast<int>(xv[b].w), sum);
+            acc[o][t] = fmaf(static_cast<float>(sum), sw[b] * sx[b], acc[o][t]);
+          }
         }
       }
     }
-  }
   }
 }
 
