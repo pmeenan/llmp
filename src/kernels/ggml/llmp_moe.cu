@@ -1821,7 +1821,7 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
       const int max_m = std::min<int>(static_cast<int>(expert_grid.y),
                                       pair_tokens ? 2 : (small_match ? 4 : kMatched));
       const std::size_t smem = static_cast<std::size_t>(max_m) * per_x_smem;
-      const std::size_t block_smem = ggml_cuda_info().devices[context.device()].smpb;
+      const std::size_t block_smem = ggml_cuda_info().devices[context.device].smpb;
       const bool use_smem =
           (3U * smem <= block_smem) || (!small_match && smem <= kGemvMaxSmemBytes);
       const ggml_cuda_kernel_launch_params p(tiled, dim3(256), use_smem ? smem : 0,
