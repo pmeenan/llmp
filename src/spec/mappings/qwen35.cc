@@ -432,6 +432,10 @@ constexpr std::array kQwen35Policies = {
                .text = kDensePolicies[0].text,
                .prompts_alone = false,
                .joined_prompt_rows = 4096},
+    PolicyRule{.container = "mlx",
+               .text = kDensePolicies[0].text,
+               .prompts_alone = false,
+               .joined_prompt_rows = 4096},
     PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 2048},
 };
 

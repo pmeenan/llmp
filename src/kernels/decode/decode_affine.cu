@@ -1140,10 +1140,9 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
               const float sv = __uint_as_float(bits.scale << 16U);
               const float bv = (p.biases != nullptr) ? __uint_as_float(bits.extra << 16U) : 0.0f;
               // kMagic (128.0f) + 8.0f = 136.0f so (128 + q) - 136 = q - 8.
-              constexpr float kBiasCentre = Element2<__nv_bfloat16>::kMagicValue + 8.0f;
               gv[r] = {.s = sv,
                        .o = fmaf(8.0f, sv, bv),
-                       .centre = decode::PackPair<__nv_bfloat16>(kBiasCentre, kBiasCentre)};
+                       .centre = Element2<__nv_bfloat16>::kMagic | 8U | (8U << 16U)};
             } else {
               gv[r] = AffineGroupOf<T>(p, bits, group_of(cc, s));
             }
@@ -3511,11 +3510,18 @@ std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
   const auto fits = [&](std::uint32_t c) {
     if (c == 1U) return true;
     // Cluster 8 pays 7 cross-SM DSMEM reads; require >= 4 stages/block (16 chunks)
-    // for Half1 and zero-point BF16 so short-K projections (K=8192) stay on
-    // cluster 2 while long-K projections (K>=16384, e.g. down_proj) eliminate
-    // their wave tail.
-    if ((std::is_same_v<T, Half1> || (std::is_same_v<T, __nv_bfloat16> && !kOffset)) && c >= 8U)
+    // for single-part Half1 and BF16 (both zero-point and bias-mode kOffset) so
+    // short-K projections (K=6144/8192) stay on cluster 1..2 with direct-register
+    // epilogue while long-K projections (K>=16384, e.g. down_proj) eliminate
+    // their wave tail. For bias-mode BF16 (MLX g64), also require >= 3 stages/block
+    // (12 chunks) for cluster 4 so wide-N/short-K projections (e.g. gate_up K=5120
+    // with 544 CTAs already filling 5.7 waves) do not multiply CTA & DSMEM sync
+    // overhead by 4x with only 2.5 stages/block.
+    if ((std::is_same_v<T, Half1> || std::is_same_v<T, __nv_bfloat16>) && c >= 8U)
       return chunks >= c * split * 16U;
+    if constexpr (std::is_same_v<T, __nv_bfloat16> && kOffset) {
+      if (c >= 4U) return chunks >= c * split * 12U;
+    }
     return chunks >= c * split * 4U;
   };
   const std::uint32_t max_cluster =
@@ -4676,10 +4682,9 @@ __global__ void __launch_bounds__(kAffineWarps * 32) AffineClusterMultiKernel(co
                   const float sv = __uint_as_float(bits.scale << 16U);
                   const float bv =
                       (p.biases != nullptr) ? __uint_as_float(bits.extra << 16U) : 0.0f;
-                  constexpr float kBiasCentre = Element2<__nv_bfloat16>::kMagicValue + 8.0f;
                   gv[r] = {.s = sv,
                            .o = fmaf(8.0f, sv, bv),
-                           .centre = decode::PackPair<__nv_bfloat16>(kBiasCentre, kBiasCentre)};
+                           .centre = Element2<__nv_bfloat16>::kMagic | 8U | (8U << 16U)};
                 } else {
                   gv[r] = AffineGroupOf<T>(p, bits, gg);
                 }
