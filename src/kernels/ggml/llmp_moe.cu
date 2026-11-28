@@ -1821,18 +1821,18 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
       const int max_m = std::min<int>(static_cast<int>(expert_grid.y),
                                       pair_tokens ? 2 : (small_match ? 4 : kMatched));
       const std::size_t smem = static_cast<std::size_t>(max_m) * per_x_smem;
-      const bool use_smem = !small_match && smem <= kGemvMaxSmemBytes;
+      const std::size_t block_smem = ggml_cuda_info().devices[context.device()].smpb;
+      const bool use_smem =
+          (3U * smem <= block_smem) || (!small_match && smem <= kGemvMaxSmemBytes);
       const ggml_cuda_kernel_launch_params p(tiled, dim3(256), use_smem ? smem : 0,
                                              context.stream());
       auto launch_experts = [&](auto glu_tag, auto tile_tag, auto match_tag) {
         constexpr bool kG = decltype(glu_tag)::value;
         constexpr int kT = decltype(tile_tag)::value;
         constexpr int kM = decltype(match_tag)::value;
-        if constexpr (kM > 4) {
-          if (use_smem) {
-            ggml_cuda_kernel_launch(GemvExperts<kG, kT, kM, true>, p, a);
-            return;
-          }
+        if (use_smem) {
+          ggml_cuda_kernel_launch(GemvExperts<kG, kT, kM, true>, p, a);
+          return;
         }
         ggml_cuda_kernel_launch(GemvExperts<kG, kT, kM, false>, p, a);
       };
