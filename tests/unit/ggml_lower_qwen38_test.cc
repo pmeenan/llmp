@@ -1358,10 +1358,11 @@ TEST(GgmlLowerQwen38Test, DeclaredW4a4SelectsTheNvfp4GemmOnlyWhereItIsNamed) {
   // checkpoint's W4A16 linear) keeps the W4A16 products.
   EXPECT_NE(chosen(2048, true, Layout::kSplit, true, Gb10(), false), gemm);
   // From N 5120 the W4A4 GEMM takes a declared weight from 4 rows on (K 5120
-  // N 5120), not at 3; stored scale_atoms with K > 8192 and N >= 5120 take it
-  // from 1 row so C1..C4 stay on the same W4A4 precision.
+  // N 5120), not at 3; stored scale_atoms with K > 8192 and N >= 5120 take
+  // W4A8Kernel<kFp4> at 1..2 rows and the CUTLASS W4A4 GEMM from 3 rows so
+  // C1..C4 stay on the same W4A4 precision.
   EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120), 4U);
-  EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120, Layout::kScaleAtoms, 21504), 1U);
+  EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120, Layout::kScaleAtoms, 21504), 3U);
   EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120, Layout::kScaleAtoms, 5120), 5U);
   EXPECT_EQ(chosen(4, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);
   EXPECT_NE(chosen(3, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);

@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <format>
 #include <string>
@@ -25,15 +26,29 @@ namespace {
 
 namespace q = nvfp4q;
 
+__device__ __forceinline__ void Fp4QuantPdlSync() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+  asm volatile("" : : : "memory");
+}
+
+__device__ __forceinline__ void Fp4QuantPdlLc() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 // An E2M1 code (low nibble) as int8 2 · value.
 __device__ __forceinline__ std::uint32_t Twice(std::uint32_t code) {
   const std::uint32_t m = (0xC8643210U >> ((code & 7U) * 4U)) & 15U;
   return ((code & 8U) != 0 ? (0U - m) : m) & 0xFFU;
 }
 
-__global__ void QuantizeFp4(const float* __restrict__ x, std::uint64_t x_stride, int k,
+__global__ void QuantizeFp4(const float* x, std::uint64_t x_stride, int k,
                             std::int8_t* __restrict__ xq, float* __restrict__ xs,
                             float* __restrict__ xf) {
+  Fp4QuantPdlSync();
   __shared__ float warp_amax[32];
   const auto t = static_cast<std::uint64_t>(blockIdx.y);
   const float* row = x + (t * x_stride);
@@ -69,6 +84,7 @@ __global__ void QuantizeFp4(const float* __restrict__ x, std::uint64_t x_stride,
     xs[(t * static_cast<std::uint64_t>(blocks)) + static_cast<std::uint64_t>(b)] =
         2.0f * q::Ue4m3ToFp32(scale);
   }
+  Fp4QuantPdlLc();
 }
 
 }  // namespace
@@ -82,8 +98,45 @@ Status QuantizeNvfp4W4A8Fp4(const float* x, std::uint64_t x_stride, std::uint64_
   constexpr unsigned kThreads = 256;
   const dim3 grid(static_cast<unsigned>((k / 16U + kThreads - 1U) / kThreads),
                   static_cast<unsigned>(rows));
-  QuantizeFp4<<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-      x, x_stride, static_cast<int>(k), xq, xs, xf);
+  auto* s = static_cast<cudaStream_t>(stream);
+  int device = -1;
+  bool pdl = false;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < 64) {
+    static std::atomic<int> cache[64] = {};
+    const int cached = cache[device].load(std::memory_order_relaxed);
+    if (cached != 0) {
+      pdl = cached == 2;
+    } else {
+      cudaFuncAttributes attr{};
+      int major = 0;
+      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                cudaSuccess &&
+            major >= 9 && cudaFuncGetAttributes(&attr, QuantizeFp4) == cudaSuccess &&
+            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
+    }
+  }
+  const int ki = static_cast<int>(k);
+  if (pdl) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = dim3(kThreads);
+    config.dynamicSmemBytes = 0;
+    config.stream = s;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    const cudaError_t launched = cudaLaunchKernelEx(&config, QuantizeFp4, x, x_stride, ki, xq, xs,
+                                                    xf);
+    if (launched != cudaSuccess) {
+      return std::unexpected(
+          std::format("nvfp4 w4a8 fp4 quantization launch: {}", cudaGetErrorString(launched)));
+    }
+  } else {
+    QuantizeFp4<<<grid, kThreads, 0, s>>>(x, x_stride, ki, xq, xs, xf);
+  }
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess)
     return std::unexpected(std::format("nvfp4 w4a8 fp4 quantization: {}", cudaGetErrorString(e)));

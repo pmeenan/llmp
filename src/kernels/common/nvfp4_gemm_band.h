@@ -36,16 +36,18 @@ inline constexpr std::uint64_t kNvfp4GemmWideOutputs = 5120;
 // the W4A4 GEMM at 4 rows (qwen27 gate/up 459 vs 485 us, lm_head 3,087 vs
 // 3,211 us, llama70 gate/up 1,146 vs 1,251 us; GB10), while past 8,192 the
 // GEMM wins (qwen27 down 217 vs 229 us, llama70 down 636 vs 1,106 us).
-// For stored scale atoms with K > 8,192 and N >= 5,120, run the W4A4 GEMM
-// from 1 row so C1..C4 decode stays on the same W4A4 precision instead of
-// switching from W4A16 (C1..C3) to 4-bit activations (C4).
+// For stored scale atoms with K > 8,192 and N >= 5,120: rows 1..2 take
+// W4A8Kernel<W4A8Input::kFp4> (exact declared-W4A4, 218.3 us vs CUTLASS
+// 253.2 us on 5120x17408 at M=2), and rows >= 3 take the CUTLASS W4A4 GEMM,
+// keeping C1..C4 decode on the same W4A4 precision without padding M=1..2
+// into 128-row TMA tiles.
 inline constexpr std::uint64_t kNvfp4AtomsVectorMaxK = 8192;
 constexpr std::uint64_t Nvfp4GemmMinRows(std::uint64_t outputs,
                                          format::Layout layout = format::Layout::kSplit,
                                          std::uint64_t k = 0) {
   if (layout == format::Layout::kScaleAtoms && k > kNvfp4AtomsVectorMaxK &&
       outputs >= kNvfp4GemmWideOutputs) {
-    return 1U;
+    return 3U;
   }
   if (layout == format::Layout::kScaleAtoms && k != 0 && k <= kNvfp4AtomsVectorMaxK) return 5U;
   return outputs >= kNvfp4GemmWideOutputs ? 4U : 5U;

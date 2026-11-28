@@ -435,6 +435,18 @@ Status RunVector(const Product& p, Stream stream) {
       a.gather_scratch = static_cast<float*>(p.scratch);
     }
   }
+  if (p.c != nullptr) {
+    const bool supports_c =
+        id == DecoderId::kFp8ScaledSplit || id == DecoderId::kMxfp8Split ||
+        id == DecoderId::kMxfp8Atoms || id == DecoderId::kNvfp4Split ||
+        id == DecoderId::kNvfp4Atoms;
+    if (!supports_c) {
+      return Refused("vector: residual epilogue unsupported for this decoder");
+    }
+    if (p.rows > 1 && p.c_stride < p.outputs) {
+      return Refused("vector: residual row stride shorter than outputs");
+    }
+  }
   a.w = *op;
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
@@ -443,6 +455,8 @@ Status RunVector(const Product& p, Stream stream) {
   a.x_stride = p.x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
+  a.c = p.c;
+  a.c_stride = p.c_stride;
   a.vector_path = p.vector_path;
   a.vector_split = p.vector_split;
   a.vector_cluster = p.vector_cluster;

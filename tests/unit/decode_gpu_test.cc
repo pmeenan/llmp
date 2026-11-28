@@ -2472,6 +2472,69 @@ TEST_F(DecodeGpuTest, Nvfp4IntegerProductsAreBoundedAndRowInvariant) {
   }
 }
 
+TEST_F(DecodeGpuTest, VectorAndW4A8ResidualEpilogueMatchesSeparateAdd) {
+  constexpr std::uint64_t k = 1024;
+  std::normal_distribution<float> normal(0.0f, 1.5f);
+  for (const DecoderId id : {DecoderId::kFp8ScaledSplit, DecoderId::kMxfp8Split,
+                             DecoderId::kMxfp8Atoms, DecoderId::kNvfp4Split,
+                             DecoderId::kNvfp4Atoms}) {
+    const std::uint64_t n = id == DecoderId::kFp8ScaledSplit ? 1024 : 256;
+    const auto w = Upload(MakeWeight(id, k, n, 1, rng_, id == DecoderId::kNvfp4Split ||
+                                                            id == DecoderId::kNvfp4Atoms,
+                                     1));
+    for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+      std::vector<float> x_h(k * r), c_h(n * r);
+      for (auto& v : x_h) v = normal(rng_);
+      for (auto& v : c_h) v = normal(rng_);
+      const Buffer x(x_h), c(c_h);
+      const Buffer y_plain(n * r * 4), y_fused(n * r * 4);
+      decode::Product plain{.weight = w->weight(),
+                            .outputs = n,
+                            .x = x.as<float>(),
+                            .rows = r,
+                            .x_stride = k,
+                            .y = y_plain.as<float>(),
+                            .y_stride = n};
+      ASSERT_TRUE(decode::RunVector(plain, nullptr).has_value());
+      decode::Product fused = plain;
+      fused.y = y_fused.as<float>();
+      fused.c = c.as<float>();
+      fused.c_stride = n;
+      ASSERT_TRUE(decode::RunVector(fused, nullptr).has_value());
+      const auto got_plain = y_plain.Get<float>();
+      const auto got_fused = y_fused.Get<float>();
+      for (std::size_t i = 0; i < got_fused.size(); ++i) {
+        const float expected = got_plain[i] + c_h[i];
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_fused[i]),
+                  std::bit_cast<std::uint32_t>(expected))
+            << decode::DecoderName(id) << " rows=" << r << " idx=" << i;
+      }
+      if (id == DecoderId::kNvfp4Atoms && r <= 2) {
+        const std::uint64_t sb = decode::Nvfp4W4A8Scratch(k, r);
+        const Buffer scratch(sb);
+        const Buffer y_w4_plain(n * r * 4), y_w4_fused(n * r * 4);
+        decode::Product wp = plain;
+        wp.y = y_w4_plain.as<float>();
+        wp.scratch = scratch.as<void>();
+        wp.scratch_bytes = sb;
+        ASSERT_TRUE(decode::RunNvfp4W4A8(wp, decode::W4A8Input::kFp4, nullptr).has_value());
+        decode::Product wf = wp;
+        wf.y = y_w4_fused.as<float>();
+        wf.c = c.as<float>();
+        wf.c_stride = n;
+        ASSERT_TRUE(decode::RunNvfp4W4A8(wf, decode::W4A8Input::kFp4, nullptr).has_value());
+        const auto w4p = y_w4_plain.Get<float>();
+        const auto w4f = y_w4_fused.Get<float>();
+        for (std::size_t i = 0; i < w4f.size(); ++i) {
+          const float expected = w4p[i] + c_h[i];
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(w4f[i]), std::bit_cast<std::uint32_t>(expected))
+              << "w4a8 fp4 rows=" << r << " idx=" << i;
+        }
+      }
+    }
+  }
+}
+
 TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
   struct Case {
     DecoderId gate;

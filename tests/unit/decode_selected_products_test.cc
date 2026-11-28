@@ -309,8 +309,8 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // permuted_split merged sibling projections (kVectorMulti); + 2 Q1_0 and
   // PQ2_0 prepared Q8 products (kPreparedQ8Product).
   ASSERT_EQ(implementations.size(),
-            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 1 + 2 + 2 -
-                no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
+            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 + 4 + 4 + 8 + 9 + 1 + 2 +
+                2 - no_mma + (de::fp8::Available() ? 4 : 0) + (de::fp4::Available() ? 4 : 0));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.q1_0.ggml_blocks"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.prepare_q8_rows.q1_0.ggml_blocks"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.prepared_q8_product.pq2_0.ggml_blocks"));
@@ -365,13 +365,14 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // input), and the declared-W4A4 GEMM's plain, residual, prepared and GLU
   // forms over scale atoms (NV4P, nv4bias), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 3U + 8U + (de::fp4::Available() ? 4U : 0U));
+            4U * 4U + 2U + 3U + 8U + 6U + (de::fp4::Available() ? 4U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
+  EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_add.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_glu.nvfp4.split.w4a8"));
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
-  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U + (de::fp8::Available() ? 4U : 0U));
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 5U + (de::fp8::Available() ? 4U : 0U));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));
@@ -703,6 +704,68 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
   }
 }
 
+TEST(DecodeSelectedProducts, Nvfp4W4A4DownProjAndVectorAddPlannerSelection) {
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+  const auto plan_impl = [&](const fmt::TensorFormat& w, std::uint64_t rows, bool with_add,
+                             bool declared_fp4) -> std::string {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({w.shape.ne[0], rows})));
+    const auto wt = b.Weight(w, ir::WeightRef{});
+    auto out = b.MatMul(wt, x);
+    if (with_add) {
+      const auto res = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({w.shape.ne[1], rows})));
+      out = b.Add(out, res);
+    }
+    b.Output(out);
+    auto g = std::move(b).Finish();
+    if (!g) return {};
+    pl::Policy policy;
+    policy.products.declared_fp4_inputs = declared_fp4;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+    if (!plan) return {};
+    const auto target_key =
+        with_add ? ir::Fused(ir::FusedKind::kMatMulAdd) : ir::Primitive(ir::Op::kMatMul);
+    for (const auto& step : plan->steps)
+      for (const auto id : step.nodes)
+        if (plan->graph.node(id).key == target_key)
+          return std::string(registry.at(step.implementation).name);
+    return {};
+  };
+
+  fmt::TensorFormat down{.encoding = fmt::Encoding::kNvfp4,
+                         .layout = fmt::Layout::kScaleAtoms,
+                         .shape = {.ne = {17408, 5120, 1, 1}, .rank = 2}};
+  down.params.tensor_scale = true;
+  down.params.fp4_inputs = true;
+  EXPECT_EQ(plan_impl(down, 1, false, true), "llmp.decode.vector.nvfp4.scale_atoms.w4a4");
+  EXPECT_EQ(plan_impl(down, 2, false, true), "llmp.decode.vector.nvfp4.scale_atoms.w4a4");
+  EXPECT_EQ(plan_impl(down, 1, true, true), "llmp.decode.vector_add.nvfp4.scale_atoms.w4a4");
+  EXPECT_EQ(plan_impl(down, 2, true, true), "llmp.decode.vector_add.nvfp4.scale_atoms.w4a4");
+  const std::string gemm_name =
+      de::fp4::Available() ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
+                           : std::string(kg::kNvfp4GemmName);
+  EXPECT_EQ(plan_impl(down, 3, false, true), gemm_name);
+  EXPECT_EQ(plan_impl(down, 4, false, true), gemm_name);
+
+  fmt::TensorFormat fp8{.encoding = fmt::Encoding::kFp8Scaled,
+                        .layout = fmt::Layout::kSplit,
+                        .shape = {.ne = {5120, 5120, 1, 1}, .rank = 2}};
+  fp8.params.block_rows = 5120;
+  fp8.params.block_cols = 5120;
+  for (const std::uint64_t r : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
+    EXPECT_EQ(plan_impl(fp8, r, true, false), "llmp.decode.vector_add.fp8_scaled.split");
+  }
+}
+
 // FP8P: a block-FP8 weight whose checkpoint declares FP8 activations takes
 // llmp.decode.fp8_gemm.fp8_scaled.split from kFp8GemmMinRows on the GB10 only
 // where the stage's policy names it (product declared_fp8_inputs, which the
@@ -834,9 +897,13 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
     EXPECT_TRUE(fused(rows, false, false).empty());
     EXPECT_TRUE(fused(rows, true, true).empty());
   }
-  // Below kFp8FusedMinRows (the screen: some shapes short of 1.05x there) the
+  // At decode rows (<= 16), the zero-SMEM register vector_add epilogue fuses
+  // the residual; in the GEMM band below kFp8FusedMinRows (32..512), the
   // separate GLU, quantization, GEMM and add stay.
-  for (const std::uint64_t rows : {std::uint64_t{16}, std::uint64_t{32}, std::uint64_t{512}})
+  EXPECT_EQ(fused(16, true, false),
+            (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
+                                      "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));
+  for (const std::uint64_t rows : {std::uint64_t{32}, std::uint64_t{512}})
     EXPECT_TRUE(fused(rows, true, false).empty()) << rows;
 }
 

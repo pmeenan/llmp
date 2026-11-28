@@ -7,7 +7,7 @@
 // builds), for sm_121a, with a per-row alpha in the epilogue
 // (PerRowLinCombPerRowBiasEltAct, no bias, identity) and an F32 output:
 // kernels/ggml/nvfp4_cutlass.cu's configuration (tile 128 x 128 x 256,
-// ping-pong, tiles swizzled 8 along N from 4,096 rows), so the same sums.
+// ping-pong, tiles swizzled 8 along N from 1,024 rows), so the same sums.
 // With a residual the epilogue's source is C at beta 1: D = 1 · C +
 // (alpha · acc + 0), each step one F32 rounding, the product's value then
 // the add's; without one beta is 0 and the source is not read. The CUTLASS kernel collective
@@ -82,9 +82,9 @@ using Plain = Config<void, cutlass::gemm::PersistentScheduler, float>;
 using PlainBf16 = Config<void, cutlass::gemm::PersistentScheduler, cutlass::bfloat16_t>;
 using Residual = Config<float, void, float>;
 
-// The rows past which the tiles are swizzled in groups along N, so that a
-// wave's tiles share A and B rows in L2 (nvfp4_cutlass.cu's).
-constexpr int kSwizzleRows = 4096;
+// The rows from which the tiles are swizzled in groups along N, so that a
+// wave's tiles share A and B rows in L2 (M >= 1,024 gives >= 8 M-tiles).
+constexpr int kSwizzleRows = 1024;
 constexpr int kSwizzle = 8;
 
 struct Device {
@@ -143,9 +143,8 @@ typename C::Op::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
   fusion.beta = g.c != nullptr ? 1.0f : 0.0f;
   arguments.hw_info.device_id = dev.id;
   arguments.hw_info.sm_count = dev.sms;
-  // Swizzle 8 along N from 4,096 rows (measured in NV4-SPEED: 2.12-2.36x on
-  // Qwen3.8-27B and Llama 3.3 70B down_proj, 1.81x on 70B gate_proj at 4,096
-  // rows; neutral or slower below 4,096).
+  // Swizzle 8 along N from 1,024 rows (>= 8 M-tiles of 128) so 1K/2K/4K+
+  // prefills share A and B tiles in L2.
   if (m >= kSwizzleRows) {
     arguments.scheduler.max_swizzle_size = kSwizzle;
     arguments.scheduler.raster_order = cutlass::gemm::kernel::detail::RasterOrderOptions::AlongN;

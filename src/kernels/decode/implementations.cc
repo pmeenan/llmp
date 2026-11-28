@@ -122,7 +122,8 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "vector_glu_q8",
      "prepare_q8_rows",
      "prepared_q8_product",
-     "vector_multi"};
+     "vector_multi",
+     "vector_add"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -787,9 +788,47 @@ bool AcceptsW4A8(const execution::CapabilityQuery& q) {
     return w->layout == Layout::kSplit && q.rows >= 3 &&
            q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]) && !Nvfp4DeclaredGemmTakes(q, *w);
   } else {
-    return q.row_invariant && std::ranges::contains(options, execution::kDeclaredFp4Inputs) &&
-           std::ranges::contains(options, execution::kDeclaredFp4Decode);
+    if (!std::ranges::contains(options, execution::kDeclaredFp4Inputs)) return false;
+    if (q.row_invariant && std::ranges::contains(options, execution::kDeclaredFp4Decode)) {
+      return true;
+    }
+    return !q.row_invariant && q.arch == 121 && q.op != ir::Fused(ir::FusedKind::kMatMulGlu) &&
+           q.rows <= 2 && w != nullptr && w->ne[0] != 0 && w->layout == Layout::kScaleAtoms &&
+           w->ne[0] > kNvfp4AtomsVectorMaxK && w->ne[1] >= kNvfp4GemmWideOutputs;
   }
+}
+
+template <bool (*Base)(const execution::CapabilityQuery&)>
+bool AcceptsVectorAdd(const execution::CapabilityQuery& q) {
+  if (q.op != ir::Fused(ir::FusedKind::kMatMulAdd) || q.rows == 0 || q.rows > kMaxVectorRows) {
+    return false;
+  }
+  auto product = q;
+  product.op = ir::Primitive(ir::Op::kMatMul);
+  std::array<execution::OperandFormat, ir::kMaxSources + ir::kMaxOutputs> operands{};
+  std::size_t count = 0;
+  const execution::OperandFormat* residual = nullptr;
+  for (const auto& o : q.operands) {
+    if (o.operand == 2) {
+      residual = &o;
+      continue;
+    }
+    if (count == operands.size()) return false;
+    operands[count++] = o;
+  }
+  if (residual == nullptr) return false;
+  if (residual->encoding != Encoding::kF32 || residual->layout != Layout::kDense ||
+      !Packed(*residual, 4))
+    return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  if (x != nullptr && x->ne[0] != 0 && (x->ne[2] != 1 || x->ne[3] != 1)) return false;
+  if (w != nullptr && w->ne[0] != 0 && x != nullptr && x->ne[0] != 0 && residual->ne[0] != 0 &&
+      residual->ne != std::array{w->ne[1], x->ne[1], std::uint64_t{1}, std::uint64_t{1}}) {
+    return false;
+  }
+  product.operands = std::span(operands).first(count);
+  return Base(product);
 }
 // Only an explicitly sealed ordinary product can select this approximate recipe.
 // In particular, default and shape-only queries must never acquire it.
@@ -1117,6 +1156,9 @@ std::string TemplateText(Template t, std::string_view mma) {
     case Template::kVectorMulti:
       return "AffinePrepareKernel + AffinePersistentMultiKernel: 2-3 sibling 4-bit affine "
              "projections sharing one prepared input and one persistent stream-K grid (2 CTAs/SM)";
+    case Template::kVectorAdd:
+      return "VectorKernel / VectorOutsKernel / StagedAtomsKernel with register + c residual "
+             "epilogue (fused.mul_mat_add: zero extra SMEM, exact F32 add)";
     case Template::kMatrix:
       return std::format(
           "TileKernel<D, 16|64 rows, mma>: 64 outputs by 16 or 64 rows a block of 128 threads, "
@@ -1189,7 +1231,7 @@ std::string TemplateText(Template t, std::string_view mma) {
              "16 values' E4M3 scale searched as GGML's quantize_mmq_nvfp4, -use_fast_math as "
              "llmp.nvfp4.gemm.cutlass's) into the call's scratch, then CUTLASS 4.8.1's SM120 "
              "block-scaled NVFP4 GEMM (tile 128 x 128 x 256 ping-pong, tiles swizzled 8 along N "
-             "past 4,096 rows, F32 PerRowLinCombPerRowBiasEltAct epilogue: the row scale times "
+             "from 1,024 rows, F32 PerRowLinCombPerRowBiasEltAct epilogue: the row scale times "
              "the tensor scale), llmp.nvfp4.gemm.cutlass's arithmetic bit for bit";
     case Template::kFp4GluGemm:
       return "QuantizeRowsKernel over GGML's CUDA GLU formula of gate and up (fused.glu_mul_mat, "
@@ -1330,7 +1372,8 @@ Declared Declare(const Bound& b) {
       d.rule_count = 3;
       break;
     case Template::kFp4GemmAdd:
-      // (w, x, b): AcceptsFp4Gemm checks the rest.
+    case Template::kVectorAdd:
+      // (w, x, b): AcceptsFp4Gemm / AcceptsVectorAdd checks the rest.
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32)};
       d.rule_count = 3;
       break;
@@ -1458,6 +1501,10 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kPreparedQ8Product) &&
             id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
+        if (static_cast<Template>(j) == Template::kVectorAdd && id != DecoderId::kFp8ScaledSplit &&
+            id != DecoderId::kMxfp8Split && id != DecoderId::kMxfp8Atoms &&
+            id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
+          continue;
         if (static_cast<Template>(j) == Template::kVectorMulti) {
           if (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) {
             t.push_back(
@@ -1483,7 +1530,7 @@ const std::vector<Declared>& Table() {
     }
     // The NVFP4 integer forms (XM8c, AcceptsW4A8).
     for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms})
-      for (const Template tmpl : {Template::kVector, Template::kVectorGlu})
+      for (const Template tmpl : {Template::kVector, Template::kVectorAdd, Template::kVectorGlu})
         for (const W4A8Input input : {W4A8Input::kInt8, W4A8Input::kFp4})
           t.push_back(Declare({.tmpl = tmpl, .gate = id, .up = id, .w4a8 = input}));
     return t;
@@ -1546,6 +1593,12 @@ Implementation Declaration(const Declared& d) {
       c.shape.k_multiple = 512;
       c.accepts = &AcceptsVectorMulti;
       c.priority = 4;
+      break;
+    case Template::kVectorAdd:
+      c.op = operation = ir::Fused(ir::FusedKind::kMatMulAdd);
+      c.shape.max_rows = kMaxVectorRows;
+      c.accepts = &AcceptsVectorAdd<&AcceptsVector>;
+      c.priority = 3;
       break;
     case Template::kVectorI16:
       c.op = ir::Primitive(ir::Op::kMatMul);
@@ -1697,7 +1750,7 @@ Implementation Declaration(const Declared& d) {
       // docs/experiments/m35-nv4p operator screen); the GLU form (with or
       // without the residual) from kFp4GluMinRows (nv4bias); prepare and prepared split the plain
       // form at its quantization, so that the products of one input share one. CUTLASS's tile does
-      // not depend on the rows, but its swizzle does past 4,096 rows: not row-invariant (verify
+      // not depend on the rows, but its swizzle does from 1,024 rows: not row-invariant (verify
       // plans keep the vector kernels). sm_121a's FP4 MMA only.
       switch (d.bound.tmpl) {
         case Template::kFp4Gemm:
@@ -1806,8 +1859,14 @@ Implementation Declaration(const Declared& d) {
   }
   // Ahead of the F32 vector forms wherever AcceptsW4A8 takes the rows.
   if (d.bound.w4a8) {
-    c.accepts = *d.bound.w4a8 == W4A8Input::kInt8 ? &AcceptsW4A8<W4A8Input::kInt8>
-                                                  : &AcceptsW4A8<W4A8Input::kFp4>;
+    if (d.bound.tmpl == Template::kVectorAdd) {
+      c.accepts = *d.bound.w4a8 == W4A8Input::kInt8
+                      ? &AcceptsVectorAdd<&AcceptsW4A8<W4A8Input::kInt8>>
+                      : &AcceptsVectorAdd<&AcceptsW4A8<W4A8Input::kFp4>>;
+    } else {
+      c.accepts = *d.bound.w4a8 == W4A8Input::kInt8 ? &AcceptsW4A8<W4A8Input::kInt8>
+                                                    : &AcceptsW4A8<W4A8Input::kFp4>;
+    }
     c.priority = static_cast<std::uint16_t>(c.priority + 8U);
   }
   // Ahead of the row-blind declaration wherever a plan need not be

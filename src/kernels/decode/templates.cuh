@@ -623,7 +623,14 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
           const float us = WarpSum(acc[1][o][t]);
           out = Glu(a.glu, out, us * RowScale(a.w2, a.first2 + n[o]), a.limit);
         }
-        if (lane == 0) a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
+        if (lane == 0) {
+          if constexpr (Regions == 1) {
+            if (a.c != nullptr) {
+              out += a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]];
+            }
+          }
+          a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
+        }
       }
     }
   }
@@ -696,7 +703,11 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
     if (static_cast<std::uint32_t>(t) < a.rows) {
       const float s = WarpSum(acc[t]);
       if (lane == 0) {
-        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = s * scale;
+        float out = s * scale;
+        if (a.c != nullptr) {
+          out += a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n];
+        }
+        a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
       }
     }
   }
@@ -1324,7 +1335,11 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       if (static_cast<std::uint32_t>(t) < a.rows) {
         const float s = WarpSum(acc[o][t]);
         if (lane == 0 && n < a.outputs) {
-          a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = s * scale;
+          float out = s * scale;
+          if (a.c != nullptr) {
+            out += a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n];
+          }
+          a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
         }
       }
     }
@@ -2127,9 +2142,9 @@ inline Status Launched(const char* what) {
 
 inline unsigned Blocks(std::uint32_t count, std::uint32_t per) { return (count + per - 1) / per; }
 
-template <typename KernelFn>
+template <typename KernelFn, typename... KernelArgs>
 Status LaunchWithPdl(KernelFn fn, dim3 grid, dim3 block, std::size_t smem, cudaStream_t s,
-                     const Args& a, const char* what) {
+                     const char* what, const KernelArgs&... args) {
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
   int device = -1;
   bool pdl = false;
@@ -2159,15 +2174,21 @@ Status LaunchWithPdl(KernelFn fn, dim3 grid, dim3 block, std::size_t smem, cudaS
     config.stream = s;
     config.attrs = &attr;
     config.numAttrs = 1;
-    const cudaError_t launched = cudaLaunchKernelEx(&config, fn, a);
+    const cudaError_t launched = cudaLaunchKernelEx(&config, fn, args...);
     if (launched != cudaSuccess) {
       return std::unexpected(std::string(what) + " launch: " + cudaGetErrorString(launched));
     }
     return Launched(what);
   }
 #endif
-  fn<<<grid, block, smem, s>>>(a);
+  fn<<<grid, block, smem, s>>>(args...);
   return Launched(what);
+}
+
+template <typename KernelFn>
+Status LaunchWithPdl(KernelFn fn, dim3 grid, dim3 block, std::size_t smem, cudaStream_t s,
+                     const Args& a, const char* what) {
+  return LaunchWithPdl(fn, grid, block, smem, s, what, a);
 }
 
 template <class D, int Cols, class Schedule, bool Pipelined>
@@ -2250,8 +2271,8 @@ inline bool VectorOutsDevice() {
 template <class D, int Cols>
 constexpr std::uint32_t VectorOutsWarps(std::uint32_t outputs) {
   if constexpr (Cols == 4 || std::is_same_v<D, AffineSplit> || std::is_same_v<D, Mxfp8Split> ||
-                std::is_same_v<D, Mxfp8Atoms>) {
-    // Narrow matrices (e.g. N=256..2048 at Outs=4) underfill 48 SMs at 8
+                std::is_same_v<D, Mxfp8Atoms> || std::is_same_v<D, Fp8ScaledSplit>) {
+    // Narrow matrices (e.g. N=256..2048 at Outs=2..4) underfill 48 SMs at 8
     // warps/block (16..64 blocks -> wave-tail imbalance). 2 warps/block for
     // N <= 2048 and 4 warps/block above keep 32..512+ blocks with full
     // warp-level occupancy.
@@ -2476,7 +2497,8 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
     constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
     constexpr std::uint32_t kMinBlocks =
         (std::is_same_v<D, AffineSplit> || std::is_same_v<D, Q8_0Blocks> ||
-         std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms>)
+         std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms> ||
+         std::is_same_v<D, Fp8ScaledSplit>)
             ? 32U
         : Cols == 4 ? kVectorOutsMinBlocksCols4
                     : kVectorOutsMinBlocks;

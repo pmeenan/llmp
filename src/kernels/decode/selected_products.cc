@@ -195,7 +195,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   // XM1 / NV4P / Q1_0 Q8: (w, x, prepare_*_rows(x)).
   const bool fp8_rows = PreparedFlatRows(tmpl);
   const bool glu = tmpl == Template::kFp8GluGemm || tmpl == Template::kFp4GluGemm;
-  const bool add = tmpl == Template::kFp8GemmAdd || tmpl == Template::kFp4GemmAdd;
+  const bool add =
+      tmpl == Template::kFp8GemmAdd || tmpl == Template::kFp4GemmAdd || tmpl == Template::kVectorAdd;
   if (glu || add) {
     // XM4: (w, gate, up[, b]) and (w, x, b).
     if (node.key !=
@@ -255,7 +256,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.batches2 = x.desc.ne(2);
   g.batches3 = x.desc.ne(3);
 
-  if (tmpl == Template::kVector || tmpl == Template::kVectorQ8 ||
+  if (tmpl == Template::kVector || tmpl == Template::kVectorAdd || tmpl == Template::kVectorQ8 ||
       tmpl == Template::kPreparedQ8Product || tmpl == Template::kVectorI16 ||
       tmpl == Template::kPreparedI16Product) {
     if (g.rows < 1 || g.rows > kMaxVectorRows)
@@ -332,12 +333,14 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
       return Reject("selected FP8 GEMM fusions take one batch of rows");
     // An F32 (or BF16 for FP4 GLU) operand of `like`'s shape.
     const auto extra = [&](const SelectedOperand& o, const ir::TensorDesc& like, bool allow_bf16,
+                           bool require_float4_stride,
                            ExtraActivation& out) -> std::expected<void, Failure> {
       const bool is_bf16 = allow_bf16 && o.desc.format.encoding == format::Encoding::kBF16;
+      const bool ok_layout =
+          (is_bf16 || !require_float4_stride) ? ir::IsContiguous(o.desc) : InputRows(o.desc);
       if ((!is_bf16 && o.desc.format.encoding != format::Encoding::kF32) ||
           o.desc.format.layout != format::Layout::kDense || !o.parts.empty() || !o.tensor ||
-          o.desc.shape().ne != like.shape().ne ||
-          (is_bf16 ? !ir::IsContiguous(o.desc) : !InputRows(o.desc)))
+          o.desc.shape().ne != like.shape().ne || !ok_layout)
         return Reject("selected GEMM operand must match its partner's shape and encoding");
       out.ref = o.tensor;
       out.type = is_bf16 ? StorageType::kBF16 : StorageType::kF32;
@@ -348,6 +351,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
       out.nb = f.nb;
       if (is_bf16) {
         out.bytes = ir::Elements(o.desc.shape()) * sizeof(std::uint16_t);
+      } else if (!require_float4_stride) {
+        out.bytes = ir::Elements(o.desc.shape()) * sizeof(float);
       } else {
         std::array<std::uint64_t, 4> ne{};
         for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::uint64_t>(f.ne[d]);
@@ -362,15 +367,16 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
       if (g.glu.swapped ||
           static_cast<std::uint8_t>(g.glu.kind) > static_cast<std::uint8_t>(max_kind))
         return Reject("selected FP8 GLU GEMM requires a GLU of two sources");
-      if (auto ok = extra(inputs[2], x.desc, bf16_x, g.up); !ok) return std::unexpected(ok.error());
+      if (auto ok = extra(inputs[2], x.desc, bf16_x, true, g.up); !ok)
+        return std::unexpected(ok.error());
       if ((g.up.type == StorageType::kBF16) != bf16_x)
         return Reject("selected FP4 GLU GEMM gate and up encodings must match");
     }
     if (add || inputs.size() == 4) {
-      if (auto ok = extra(inputs.back(), y.desc, false, g.c); !ok)
+      if (auto ok = extra(inputs.back(), y.desc, false, GemmTemplate(tmpl), g.c); !ok)
         return std::unexpected(ok.error());
-      if (g.c.nb[0] != sizeof(float) || g.c.nb[1] % 16 != 0)
-        return Reject("selected FP8 GEMM residual rows must be packed float4s");
+      if (g.c.nb[0] != sizeof(float) || (GemmTemplate(tmpl) && g.c.nb[1] % 16 != 0))
+        return Reject("selected product residual rows must be packed F32");
     }
   }
   if (fp8_rows) {
@@ -620,7 +626,8 @@ std::optional<std::array<const void*, 2>> CurrentExtras(const SingleGeometry& g)
     if (!e.ref) continue;
     const auto f = e.ref.facts();
     if (!f.current || !f.extent || f.type != e.type || f.ne != e.ne || f.nb != e.nb ||
-        f.bytes < e.bytes || *f.extent < e.bytes || AddressOf(f) % 16 != 0)
+        f.bytes < e.bytes || *f.extent < e.bytes ||
+        AddressOf(f) % (GemmTemplate(g.tmpl) ? 16 : 4) != 0)
       return std::nullopt;
     out[i] = f.data;
   }
@@ -723,9 +730,9 @@ class BoundCall final : public BoundSelectedCall {
                               stream.handle);
           } else if (g.tmpl == Template::kPreparedI16Product) {
             status = i16::RunPrepared(p, g.prepared.facts().data, g.p_bytes, stream.handle);
-          } else if (g.tmpl == Template::kVector && w4a8_) {
+          } else if ((g.tmpl == Template::kVector || g.tmpl == Template::kVectorAdd) && w4a8_) {
             status = RunNvfp4W4A8(p, *w4a8_, stream.handle);
-          } else if (g.tmpl == Template::kVector) {
+          } else if (g.tmpl == Template::kVector || g.tmpl == Template::kVectorAdd) {
             status = RunVector(p, stream.handle);
           } else if (g.tmpl == Template::kVectorQ8) {
             status = RunVectorQ8(p, stream.handle);
@@ -1184,8 +1191,9 @@ class Source final : public SelectedSource {
     const auto bound = decode::Bind(implementation);
     if (!bound) return Reject("product declaration has no decoder");
     if (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
-        bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kPreparedQ8Product ||
-        bound->tmpl == Template::kVectorI16 || PreparedGemm(bound->tmpl)) {
+        bound->tmpl == Template::kVectorAdd || bound->tmpl == Template::kVectorQ8 ||
+        bound->tmpl == Template::kPreparedQ8Product || bound->tmpl == Template::kVectorI16 ||
+        PreparedGemm(bound->tmpl)) {
       auto geom = ShapeSingle(bound->tmpl, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->weight.format) != bound->gate)
@@ -1266,12 +1274,12 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
     const auto bound = decode::Bind(impl);
     if (bound &&
         (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
-         bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kPreparedQ8Product ||
-         bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu ||
-         bound->tmpl == Template::kVectorGluQ8 || bound->tmpl == Template::kVectorMulti ||
-         bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma ||
-         bound->tmpl == Template::kDequantGemm || bound->tmpl == Template::kDequantGemmGlu ||
-         GemmTemplate(bound->tmpl)) &&
+         bound->tmpl == Template::kVectorAdd || bound->tmpl == Template::kVectorQ8 ||
+         bound->tmpl == Template::kPreparedQ8Product || bound->tmpl == Template::kVectorI16 ||
+         bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
+         bound->tmpl == Template::kVectorMulti || bound->tmpl == Template::kMatrix ||
+         bound->tmpl == Template::kMatrixFma || bound->tmpl == Template::kDequantGemm ||
+         bound->tmpl == Template::kDequantGemmGlu || GemmTemplate(bound->tmpl)) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);
     }
