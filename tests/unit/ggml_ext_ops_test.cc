@@ -78,6 +78,7 @@
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
+#include "kernels/ggml/vecq.h"
 #include "model/host_mask.h"
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
@@ -11303,12 +11304,15 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_TRUE(kg::OwnerCommonGroupedDecode(256, 256, 8, 64, 1, 0.0F));  // DSV4 8-row verify Group=8
   EXPECT_FALSE(kg::OwnerCommonGroupedDecode(256, 256, 9, 64, 1, 0.0F));
   EXPECT_TRUE(kg::OwnerCommonGroupedWhole(64, 1));
+  EXPECT_TRUE(kg::OwnerCommonGrouped2Decode(256, 256, 1, 32, 16, 0.0F));  // Gemma 4 31B 1-row
+  EXPECT_TRUE(kg::OwnerCommonGrouped2Decode(512, 512, 1, 16, 8, 0.0F));
   EXPECT_TRUE(kg::OwnerCommonGrouped2Decode(256, 256, 4, 32, 16, 0.0F));  // Gemma 4 31B sliding
   EXPECT_TRUE(kg::OwnerCommonGrouped2Decode(256, 256, 8, 16, 8, 0.0F));   // Gemma 4 26B sliding
   EXPECT_TRUE(kg::OwnerCommonGrouped2Decode(512, 512, 2, 16, 8, 0.0F));
-  EXPECT_FALSE(kg::OwnerCommonGrouped2Decode(256, 256, 1, 32, 16, 0.0F));  // 1-row uses SplitK
+  EXPECT_FALSE(kg::OwnerCommonGrouped2Decode(256, 256, 0, 32, 16, 0.0F));
   EXPECT_FALSE(kg::OwnerCommonGrouped2Decode(256, 256, 9, 32, 16, 0.0F));
   EXPECT_FALSE(kg::OwnerCommonGrouped2Decode(256, 256, 4, 32, 16, 30.0F));
+  EXPECT_EQ(kg::OwnerCommonGrouped2Columns(1), 4);
   EXPECT_EQ(kg::OwnerCommonGrouped2Columns(2), 4);
   EXPECT_EQ(kg::OwnerCommonGrouped2Columns(4), 4);
   EXPECT_EQ(kg::OwnerCommonGrouped2Columns(5), 8);
@@ -14395,6 +14399,259 @@ TEST_F(GgmlExtOpsTest, BlockMixMultiCtaSmemAndTanhGateMixPdlMatchReference) {
                 std::tanh(static_cast<double>(gv[i])) * static_cast<double>(mv[i]);
     }
     ExpectNmse(got, want, 1e-11, "tanh_gate_mix");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, OwnerCommonGrouped2OneRowFourOwnersMatchesReference) {
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  if (arch < 80) GTEST_SKIP() << "owner common requires sm_80+";
+  constexpr int kD = 256;
+  constexpr int kRows = 1;
+  constexpr int kHeads = 8;
+  constexpr int kKvHeads = 4;  // GQA = 2
+  constexpr int kOwners = 4;
+  constexpr int kCells = 512;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+
+  ASSERT_TRUE(kg::OwnerCommonGrouped2Decode(kD, kD, kRows, kHeads, kKvHeads, 0.0F));
+  ASSERT_EQ(kg::OwnerCommonGrouped2Columns(kRows), 4);
+
+  auto host_ref = [](const std::vector<float>& q, const std::vector<ggml_fp16_t>& k,
+                     const std::vector<ggml_fp16_t>& v, const std::vector<ggml_fp16_t>& mask,
+                     const std::vector<float>* sinks, int d, int heads, int kv_heads, int cells,
+                     float s_scale) {
+    const int gqa = heads / kv_heads;
+    std::vector<float> out(static_cast<std::size_t>(d * heads), 0.0F);
+    for (int h = 0; h < heads; ++h) {
+      const int kvh = h / gqa;
+      double m = -std::numeric_limits<double>::infinity();
+      std::vector<double> scores(static_cast<std::size_t>(cells),
+                                 -std::numeric_limits<double>::infinity());
+      for (int ci = 0; ci < cells; ++ci) {
+        const float mv = ggml_fp16_to_fp32(mask[static_cast<std::size_t>(ci)]);
+        if (std::isinf(mv) && mv < 0.0F) continue;
+        double dot = 0.0;
+        for (int i = 0; i < d; ++i) {
+          const double qv =
+              static_cast<double>(q[(static_cast<std::size_t>(h) * static_cast<std::size_t>(d)) +
+                                    static_cast<std::size_t>(i)]);
+          const double kv = static_cast<double>(ggml_fp16_to_fp32(
+              k[(((static_cast<std::size_t>(ci) * static_cast<std::size_t>(kv_heads)) +
+                  static_cast<std::size_t>(kvh)) *
+                 static_cast<std::size_t>(d)) +
+                static_cast<std::size_t>(i)]));
+          dot += qv * kv;
+        }
+        const double s = (dot * static_cast<double>(s_scale)) + static_cast<double>(mv);
+        scores[static_cast<std::size_t>(ci)] = s;
+        if (s > m) m = s;
+      }
+      if (sinks != nullptr) {
+        m = std::max(m, static_cast<double>((*sinks)[static_cast<std::size_t>(h)]));
+      }
+      double l = (sinks != nullptr && std::isfinite(m))
+                     ? std::exp(static_cast<double>((*sinks)[static_cast<std::size_t>(h)]) - m)
+                     : 0.0;
+      std::vector<double> acc(static_cast<std::size_t>(d), 0.0);
+      if (std::isfinite(m)) {
+        for (int ci = 0; ci < cells; ++ci) {
+          if (!std::isfinite(scores[static_cast<std::size_t>(ci)])) continue;
+          const double p = std::exp(scores[static_cast<std::size_t>(ci)] - m);
+          l += p;
+          for (int i = 0; i < d; ++i) {
+            acc[static_cast<std::size_t>(i)] +=
+                p * static_cast<double>(ggml_fp16_to_fp32(
+                        v[(((static_cast<std::size_t>(ci) * static_cast<std::size_t>(kv_heads)) +
+                            static_cast<std::size_t>(kvh)) *
+                           static_cast<std::size_t>(d)) +
+                          static_cast<std::size_t>(i)]));
+          }
+        }
+      }
+      const double inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+      for (int i = 0; i < d; ++i) {
+        out[(static_cast<std::size_t>(h) * static_cast<std::size_t>(d)) +
+            static_cast<std::size_t>(i)] =
+            static_cast<float>(acc[static_cast<std::size_t>(i)] * inv_l);
+      }
+    }
+    return out;
+  };
+
+  constexpr std::size_t kOwnerElems =
+      static_cast<std::size_t>(kD) * static_cast<std::size_t>(kHeads);
+  const auto q_vals = Normal(17501U, kOwnerElems * static_cast<std::size_t>(kOwners), 0.35F);
+  auto* q_c4 = ggml_new_tensor_4d(c(), GGML_TYPE_F32, kD, kRows, kHeads, kOwners);
+  q_c4->nb[0] = sizeof(float);
+  q_c4->nb[1] = static_cast<std::size_t>(kD * kHeads) * sizeof(float);
+  q_c4->nb[2] = static_cast<std::size_t>(kD) * sizeof(float);
+  q_c4->nb[3] = kOwnerElems * sizeof(float);
+  const auto q_c4_addr = Allocate(q_vals.size() * sizeof(float));
+  ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(q_c4_addr), q_vals.data(),
+                       q_vals.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  TensorArena::Bind(q_c4, q_c4_addr);
+
+  std::vector<std::vector<ggml_fp16_t>> k_owners(kOwners);
+  std::vector<std::vector<ggml_fp16_t>> v_owners(kOwners);
+  std::vector<ggml_tensor*> k_tensors(kOwners);
+  std::vector<ggml_tensor*> v_tensors(kOwners);
+  std::vector<float> mask_all(static_cast<std::size_t>(kCells * 32 * kOwners),
+                              -std::numeric_limits<float>::infinity());
+  constexpr std::array<int, 4> kVisLens = {137, 271, 389, 503};
+  for (std::size_t o = 0; o < static_cast<std::size_t>(kOwners); ++o) {
+    k_owners[o] =
+        Halves(Normal(17520U + (o * 31U), static_cast<std::size_t>(kD * kKvHeads * kCells), 0.25F));
+    v_owners[o] =
+        Halves(Normal(17560U + (o * 37U), static_cast<std::size_t>(kD * kKvHeads * kCells), 0.25F));
+    auto bind_kv = [&](const std::vector<ggml_fp16_t>& buf) {
+      auto* t = ggml_new_tensor_4d(c(), GGML_TYPE_F16, kD, kCells, kKvHeads, 1);
+      t->nb[0] = sizeof(ggml_fp16_t);
+      t->nb[1] = static_cast<std::size_t>(kD * kKvHeads) * sizeof(ggml_fp16_t);
+      t->nb[2] = static_cast<std::size_t>(kD) * sizeof(ggml_fp16_t);
+      t->nb[3] = static_cast<std::size_t>(kD * kKvHeads * kCells) * sizeof(ggml_fp16_t);
+      const auto addr = Allocate(buf.size() * sizeof(ggml_fp16_t));
+      EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(addr), buf.data(),
+                           buf.size() * sizeof(ggml_fp16_t), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      TensorArena::Bind(t, addr);
+      return t;
+    };
+    k_tensors[o] = bind_kv(k_owners[o]);
+    v_tensors[o] = bind_kv(v_owners[o]);
+    for (int ci = 0; ci < kVisLens[o]; ++ci) {
+      mask_all[(o * 32U * static_cast<std::size_t>(kCells)) + static_cast<std::size_t>(ci)] = 0.0F;
+    }
+  }
+  const auto mask_f16 = Halves(mask_all);
+  auto* m_c4 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kCells, 32, 1, kOwners), mask_f16);
+  const std::vector<float> sink_vals = Normal(17600U, static_cast<std::size_t>(kHeads), 0.5F);
+  auto* sinks_t = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kHeads), sink_vals);
+
+  // Test both without sinks (Split-K Group=2) and with sinks (MMA Group=2, Columns=4
+  // via OwnerCommonGrouped2Decode at rows=1).
+  for (const bool with_sinks : {false, true}) {
+    SCOPED_TRACE(with_sinks ? "with_sinks (MMA Group=2 Columns=4)" : "no_sinks (SplitK Group=2)");
+    auto* out_c4 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kD, kHeads, kRows, kOwners));
+    kg::FlashAttnOwners in_c4{};
+    in_c4.q = q_c4;
+    in_c4.mask = m_c4;
+    in_c4.sinks = with_sinks ? sinks_t : nullptr;
+    in_c4.output = out_c4;
+    in_c4.logical_cohort = kOwners;
+    in_c4.owner_count = kOwners;
+    in_c4.scale = scale;
+    for (std::size_t o = 0; o < static_cast<std::size_t>(kOwners); ++o) {
+      in_c4.k[o] = k_tensors[o];
+      in_c4.v[o] = v_tensors[o];
+    }
+    auto plan_c4 = kg::PlanFlashAttnOwnersCommon(launch(), in_c4);
+    ASSERT_TRUE(plan_c4) << plan_c4.error().detail;
+    EXPECT_EQ(plan_c4->group, 2);
+    EXPECT_EQ(plan_c4->columns, with_sinks ? 4 : 1);
+    EXPECT_EQ(plan_c4->query_tiles, 1);
+    Launched(kg::FlashAttnOwnerRootsCommon(launch(), in_c4), "grouped2 1-row c4");
+    const auto got_c4 = Download(out_c4);
+
+    for (std::size_t o = 0; o < static_cast<std::size_t>(kOwners); ++o) {
+      std::vector<float> qo(q_vals.begin() + static_cast<std::ptrdiff_t>(o * kOwnerElems),
+                            q_vals.begin() + static_cast<std::ptrdiff_t>((o + 1U) * kOwnerElems));
+      std::vector<ggml_fp16_t> mo(
+          mask_f16.begin() +
+              static_cast<std::ptrdiff_t>(o * 32U * static_cast<std::size_t>(kCells)),
+          mask_f16.begin() +
+              static_cast<std::ptrdiff_t>((o * 32U + 1U) * static_cast<std::size_t>(kCells)));
+      const auto want =
+          host_ref(qo, k_owners[o], v_owners[o], mo, with_sinks ? &sink_vals : nullptr, kD, kHeads,
+                   kKvHeads, kCells, scale);
+      float max_diff = 0.0F;
+      for (std::size_t i = 0; i < want.size(); ++i) {
+        const float g = got_c4[(o * kOwnerElems) + i];
+        ASSERT_TRUE(std::isfinite(g));
+        max_diff = std::max(max_diff, std::fabs(g - want[i]));
+      }
+      EXPECT_LE(max_diff, 1e-3F) << "owner=" << o << " with_sinks=" << with_sinks;
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, VecQVariant13WideRowsBitExactAcrossTokens) {
+  constexpr int kK = 256;
+  constexpr int kRows = 65536;  // >= 65536 and > 4 MiB in Q8_0 (~17.8 MiB) -> kColdWeights=true
+  constexpr int kMaxTokens = 8;
+  const Quantized weights = Quantize(GGML_TYPE_Q8_0, kK, kRows, 17701U);
+  const std::vector<float> x = Normal(17702U, static_cast<std::size_t>(kK * kMaxTokens), 0.5F);
+
+  ggml_tensor* w = Place(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, kK, kRows), weights.bytes);
+  ggml_tensor* x_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kMaxTokens), x);
+  ggml_tensor* q8 = Place(kg::QuantizeQ8(c(), x_t));
+  Launched(kg::RunQuantizeQ8(launch(), q8), "quantize q8 for vecq variant 13");
+
+  const int q8_blocks_per_tok = kK / 32;  // QK8_1 == 32
+  const int w_blocks_per_row = kK / 32;   // QK8_0 == 32
+
+  // Compute per-token 1-token reference with variant 10 (block r4 w4 p1 + evict_first).
+  std::vector<float> ref_all(static_cast<std::size_t>(kRows * kMaxTokens));
+  ggml_tensor* dst1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kRows, 1));
+  for (int t = 0; t < kMaxTokens; ++t) {
+    kg::VecQDesc d1{};
+    d1.w = w->data;
+    d1.y = static_cast<const std::uint8_t*>(q8->data) +
+           static_cast<std::size_t>(t) * ggml_row_size(GGML_TYPE_Q8_1, kK);
+    d1.dst = static_cast<float*>(dst1->data);
+    d1.ncols_x = kK;
+    d1.nrows = kRows;
+    d1.stride_row = w_blocks_per_row;
+    d1.y_token = q8_blocks_per_tok;
+    d1.used = 1;
+    d1.tokens = 1;
+    d1.dst_token = kRows;
+    ASSERT_TRUE(kg::LaunchVecQ(GGML_TYPE_Q8_0, d1, /*variant=*/10, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto tok_out = Download(dst1);
+    std::copy(tok_out.begin(), tok_out.end(),
+              ref_all.begin() + static_cast<std::ptrdiff_t>(t * kRows));
+  }
+
+  // Verify variant 13 (block r4 w4 p4 + evict_first) is bit-exact with variant 10
+  // across tokens = 1..8, plus variant 7 (R=2, P=4) and variant 17 (R=1, P=16).
+  ggml_tensor* dst_n = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kRows, kMaxTokens));
+  for (int tokens = 1; tokens <= kMaxTokens; ++tokens) {
+    kg::VecQDesc dn{};
+    dn.w = w->data;
+    dn.y = q8->data;
+    dn.dst = static_cast<float*>(dst_n->data);
+    dn.ncols_x = kK;
+    dn.nrows = kRows;
+    dn.stride_row = w_blocks_per_row;
+    dn.y_token = q8_blocks_per_tok;
+    dn.used = 1;
+    dn.tokens = tokens;
+    dn.dst_token = kRows;
+    ASSERT_TRUE(kg::LaunchVecQ(GGML_TYPE_Q8_0, dn, /*variant=*/13, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got = Download(dst_n);
+    const std::size_t elems = static_cast<std::size_t>(kRows) * static_cast<std::size_t>(tokens);
+    EXPECT_EQ(std::memcmp(got.data(), ref_all.data(), elems * sizeof(float)), 0)
+        << "variant 13 vs variant 10 bit-exact mismatch at tokens=" << tokens;
+  }
+  for (const int variant : {7, 17}) {
+    kg::VecQDesc dn{};
+    dn.w = w->data;
+    dn.y = q8->data;
+    dn.dst = static_cast<float*>(dst_n->data);
+    dn.ncols_x = kK;
+    dn.nrows = kRows;
+    dn.stride_row = w_blocks_per_row;
+    dn.y_token = q8_blocks_per_tok;
+    dn.used = 1;
+    dn.tokens = kMaxTokens;
+    dn.dst_token = kRows;
+    ASSERT_TRUE(kg::LaunchVecQ(GGML_TYPE_Q8_0, dn, variant, nullptr));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got = Download(dst_n);
+    EXPECT_EQ(std::memcmp(got.data(), ref_all.data(), ref_all.size() * sizeof(float)), 0)
+        << "variant " << variant << " vs variant 10 bit-exact mismatch at tokens=" << kMaxTokens;
   }
 }
 

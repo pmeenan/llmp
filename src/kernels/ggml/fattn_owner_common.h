@@ -146,14 +146,14 @@ inline bool OwnerCommonGrouped4Decode(std::int64_t kd, std::int64_t vd, std::int
 }
 
 // Group-2 tile (Group = 2; Columns = 4 for rows <= 4, Columns = 8 for rows <= 8)
-// for head sizes 256 and 512 at GQA ratio 2 and 2..8 rows per owner (no softcap):
+// for head sizes 256 and 512 at GQA ratio 2 and 1..8 rows per owner (no softcap):
 // reads each KV head's cells once for its two query heads instead of twice over
 // in the group-one tile (e.g. Gemma 4 26B-A4B and 31B sliding layers during
-// multi-row speculative verify; 1-row decode uses OwnerD256SplitKGroup).
+// multi-owner 1-row draft/decode fallback and multi-row speculative verify).
 inline int OwnerCommonGrouped2Columns(std::int64_t rows) { return rows <= 4 ? 4 : 8; }
 inline bool OwnerCommonGrouped2Decode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                       std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
-  if (vd != kd || rows < 2 || rows > 8 || softcap != 0.0F || kv_heads <= 0 ||
+  if (vd != kd || rows < 1 || rows > 8 || softcap != 0.0F || kv_heads <= 0 ||
       q_heads % kv_heads != 0)
     return false;
   const std::int64_t ratio = q_heads / kv_heads;

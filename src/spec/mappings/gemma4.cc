@@ -327,6 +327,7 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 512},
@@ -336,6 +337,7 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 512},
@@ -343,6 +345,7 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 512},
@@ -353,6 +356,7 @@ constexpr std::array kPolicies = {
                        "compact_expert_min_rows 1024\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 1024},
@@ -363,6 +367,7 @@ constexpr std::array kPolicies = {
                        "compact_expert_min_rows 1024\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 1024},
@@ -371,6 +376,7 @@ constexpr std::array kPolicies = {
                        "compact_expert_min_rows 1024\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false},
     PolicyRule{.gate = kPolicyExperts,
@@ -380,6 +386,7 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 256},
@@ -390,6 +397,7 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 256},
@@ -398,6 +406,7 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
+               .common_read = true,
                .prefill_lookahead = 1,
                .capture_ahead = false},
 };
@@ -961,7 +970,9 @@ constexpr std::array kAssistantReads = {
 // gemma4_assistant.cc: no target fusion is inherited).
 constexpr std::array kAssistantPolicies = {
     PolicyRule{.text = "max_decode_rows 16\n"
-                       ""},
+                       "vector_rows 16\n"
+                       "disable owner_padded_reads\n",
+               .common_read = true},
 };
 
 // Anchored on its target's tapped features, borrowing its target's state:

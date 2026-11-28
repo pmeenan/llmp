@@ -1676,7 +1676,10 @@ TEST(MappingTest, Gemma4AssistantComposesWithItsTarget) {
     }
     const auto policy = DefaultPolicy(mappings::Gemma4AssistantMapping(), *values);
     ASSERT_TRUE(policy.has_value());
-    EXPECT_EQ(*policy, "max_decode_rows 16\n");
+    EXPECT_EQ(*policy,
+              "max_decode_rows 16\n"
+              "vector_rows 16\n"
+              "disable owner_padded_reads\n");
     // A second assistant of the same name is refused, and so is a weight
     // of a stage the spec has not.
     EXPECT_FALSE(ComposeDrafter(*spec, mappings::Gemma4Mapping(),

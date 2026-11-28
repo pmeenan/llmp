@@ -1889,14 +1889,13 @@ void Launch(const VecQDesc& d, cudaStream_t stream) {
   if (d.g != nullptr) {
     ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows, false>, params, d);
   } else {
-    if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K ||
-                   type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0) &&
-                  !kWarpRows && W == 4 && (R == 4 || R == 1) && (P == 1 || P == 4)) {
+    if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && !kWarpRows && W == 4 &&
+                  (R == 4 || R == 1) && (P == 1 || P == 4 || P == 16)) {
       using base::operator""_MiB;
       const base::Bytes weight_bytes(static_cast<std::uint64_t>(d.nrows) *
                                      static_cast<std::uint64_t>(d.stride_row) *
                                      static_cast<std::uint64_t>(ggml_cuda_type_traits<type>::bs));
-      if (d.ids == nullptr && weight_bytes > 4_MiB) {
+      if (d.ids == nullptr && d.tokens <= P && weight_bytes > 4_MiB) {
         ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, false, false, true>, params, d);
         return;
       }
@@ -2150,12 +2149,26 @@ constexpr Schedule kSchedules[] = {
     {.device = SchedDevice::kAny,
      .form = SchedForm::kOneSlot,
      .tokens_max = 1,
-     .types = Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K,
-                     GGML_TYPE_Q4_0}),
+     .types =
+         Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0}),
      .glu = SchedGlu::kWithout,
      .rows_multiple = 4,
      .rows_min = 65536,
      .variant = 10},
+    // Multi-token sibling (2..8 tokens) for wide dense projections (e.g. 262K
+    // lm_head in multi-owner C2/C4 draft/decode): 4 rows per CTA with 4 warps
+    // and 4 tokens per pass (variant 13: block r4 w4 p4 + evict_first),
+    // preserving the exact 4-warp K-reduction tree of variant 0 / 7 / 10.
+    {.device = SchedDevice::kGb10,
+     .form = SchedForm::kOneSlot,
+     .tokens_min = 2,
+     .tokens_max = 8,
+     .types =
+         Types({GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0}),
+     .glu = SchedGlu::kWithout,
+     .rows_multiple = 4,
+     .rows_min = 65536,
+     .variant = 13},
     // The GB10's one-column dense products: four warps a row (variant 0), matching
     // the 4-warp reduction order of multi-column VecQ (variant 7) and MMVQ at
     // 2..4 columns so C1/C2/C4 stay bit-exact through downstream Q8_1 quantizations.
@@ -2218,10 +2231,7 @@ constexpr Schedule kSchedules[] = {
      .types = Types({GGML_TYPE_Q2_K}),
      .rows_multiple = 2,
      .variant = 4},
-    {.form = SchedForm::kRouted,
-     .tokens_max = 1,
-     .types = Types({GGML_TYPE_Q2_K}),
-     .variant = 3},
+    {.form = SchedForm::kRouted, .tokens_max = 1, .types = Types({GGML_TYPE_Q2_K}), .variant = 3},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
      .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) | kKQuants,
