@@ -13635,8 +13635,11 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecBf16MatchesReferenceAndIsRowInvariant) {
     std::int64_t rows;
   };
   // Covers kOutRows=2 (M=1,2,8; N<2048; N=1 and odd N tail), kOutRows=4 (M=3,4; N>=2048;
-  // non-mult-4 N), and 128-bit fallback (K%16==8).
+  // non-mult-4 N), kBlockSize=64 (K<=1024), kBlockSize=128 (1024<K<4096), kBlockSize=256
+  // (K>=4096), and 128-bit fallback (K%16==8).
   for (const Case tc : {Case{256, 1, 4}, Case{264, 129, 4}, Case{512, 257, 1}, Case{512, 257, 4},
+                        Case{1024, 257, 1}, Case{1024, 257, 2}, Case{1024, 2049, 4},
+                        Case{2688, 257, 1}, Case{2688, 257, 2}, Case{2688, 2049, 4},
                         Case{5376, 2049, 3}, Case{5376, 2049, 4}, Case{512, 256, 8}}) {
     SCOPED_TRACE(std::format("BF16 K{} N{} M{}", tc.k, tc.n, tc.rows));
     const auto w_f32 = Normal(static_cast<std::uint64_t>(1700 + tc.rows + tc.n),

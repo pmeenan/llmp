@@ -6795,12 +6795,25 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   if (!seg0 || seg0->rows != 1) return std::nullopt;
 
   // Determine whether this is a lone owner or a multi-owner cohort sharing xbc/gate/dt.
+  // In real Mamba2 graphs, round-0 cancel_view collapses rows_of(xbc, o, 1) onto proj
+  // ([tot, owners]) at view_offset = d_inner * 4 + o * tot * 4, so detect multi-owner
+  // cohorts from gate_seg's view of [1, heads, owners, 1] and a strided view of proj_root.
+  const std::uint64_t conv_ch = c.tensor(seg0->xbc_seg).ne(0);
   const NodeId xbc_view0 = Made(c, seg0->xbc_seg);
-  const bool multi = Is(c, xbc_view0, Op::kView) && c.tensor(c.node(xbc_view0).src[0]).ne(1) > 1 &&
-                     c.tensor(c.node(xbc_view0).src[0]).ne(0) == c.tensor(seg0->xbc_seg).ne(0) &&
-                     c.tensor(seg0->xbc_seg).view_offset == 0;
+  const NodeId gv0 = Made(c, seg0->gate_seg);
+  const bool multi =
+      Is(c, gv0, Op::kView) && c.tensor(seg0->gate_seg).view_offset == 0 &&
+      c.tensor(c.node(gv0).src[0]).ne(2) > 1 && Is(c, xbc_view0, Op::kView) &&
+      c.tensor(c.node(xbc_view0).src[0]).ne(1) == c.tensor(c.node(gv0).src[0]).ne(2) &&
+      c.tensor(c.node(xbc_view0).src[0]).nb[0] == 4 && c.tensor(seg0->xbc_seg).nb[0] == 4 &&
+      c.tensor(seg0->xbc_seg).nb[1] == c.tensor(c.node(xbc_view0).src[0]).nb[1] &&
+      c.tensor(seg0->xbc_seg).view_offset % 4 == 0 &&
+      c.tensor(seg0->xbc_seg).view_offset + (conv_ch * 4) <=
+          c.tensor(c.node(xbc_view0).src[0]).nb[1];
   const TensorId xbc_root = multi ? c.node(xbc_view0).src[0] : seg0->xbc_seg;
   const std::uint64_t owners = multi ? c.tensor(xbc_root).ne(1) : 1;
+  const std::uint64_t row_stride = c.tensor(xbc_root).nb[1];
+  const std::uint64_t base_xbc_offset = multi ? c.tensor(seg0->xbc_seg).view_offset : 0;
   if (owners == 0) return std::nullopt;
 
   std::vector<Mamba2Segment> segs;
@@ -6811,27 +6824,28 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   TensorId gate_root = seg0->gate_seg;
   TensorId dt_root = seg0->dt_seg;
   if (multi) {
-    const NodeId gv0 = Made(c, seg0->gate_seg);
     const NodeId dv0 = Made(c, seg0->dt_seg);
-    if (!Is(c, gv0, Op::kView) || !Is(c, dv0, Op::kView) ||
-        c.tensor(seg0->gate_seg).view_offset != 0 || c.tensor(seg0->dt_seg).view_offset != 0) {
+    if (!Is(c, dv0, Op::kView) || c.tensor(seg0->dt_seg).view_offset != 0) {
       return std::nullopt;
     }
     gate_root = c.node(gv0).src[0];
     dt_root = c.node(dv0).src[0];
     if (!b.Add({xbc_view0, gv0, dv0})) return std::nullopt;
     // Find the remaining owners' xbc views in order o = 1..owners-1.
+    // proj_root also has sibling views for z and dt_raw; skip non-matching readers.
     std::vector<NodeId> xbc_views(owners);
     xbc_views[0] = xbc_view0;
     const ir::TensorDesc& xrd = c.tensor(xbc_root);
     for (const NodeId r : c.readers(xbc_root)) {
-      if (!Is(c, r, Op::kView)) return std::nullopt;
+      if (!Is(c, r, Op::kView)) continue;
       const ir::TensorDesc& vd = c.tensor(c.node(r).out[0]);
-      if (vd.ne(0) != xrd.ne(0) || vd.ne(1) != 1 || vd.ne(2) != 1 || vd.ne(3) != 1 ||
-          vd.nb[0] != xrd.nb[0] || vd.nb[1] != xrd.nb[1] || vd.view_offset % xrd.nb[1] != 0) {
-        return std::nullopt;
+      if (vd.ne(0) != conv_ch || vd.ne(1) != 1 || vd.ne(2) != 1 || vd.ne(3) != 1 ||
+          vd.nb[0] != xrd.nb[0] || vd.nb[1] != row_stride ||
+          vd.view_offset < base_xbc_offset ||
+          (vd.view_offset - base_xbc_offset) % row_stride != 0) {
+        continue;
       }
-      const std::uint64_t o = vd.view_offset / xrd.nb[1];
+      const std::uint64_t o = (vd.view_offset - base_xbc_offset) / row_stride;
       if (o >= owners || (o == 0 && r != xbc_view0) || (o > 0 && xbc_views[o].valid())) {
         return std::nullopt;
       }
@@ -6942,7 +6956,8 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   // arity limit for kSsmOwnersScan's 6 fixed sources + 5 owner states), so any
   // cohort size gets fused owner conv + scan nodes.
   constexpr std::uint64_t kGroup = ir::kSsmOwnersMax;
-  const std::uint64_t conv_ch = c.tensor(xbc_root).ne(0);
+  const bool xbc_needs_view =
+      multi && (c.tensor(xbc_root).ne(0) != conv_ch || base_xbc_offset != 0);
   const auto slice_desc = [](const ir::TensorDesc& td, std::size_t dim, std::uint64_t count) {
     ir::TensorDesc out = td;
     out.format.shape.ne.at(dim) = count;
@@ -6957,10 +6972,13 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
         .owners = static_cast<std::uint32_t>(count),
         .has_bias = seg0->conv_bias.valid(),
     };
-    const ir::TensorDesc xbc_chunk = slice_desc(c.tensor(xbc_root), 1, count);
+    ir::TensorDesc xbc_chunk = c.tensor(xbc_root);
+    xbc_chunk.format.shape = ir::ShapeOf({conv_ch, count});
+    xbc_chunk.nb = {4, row_stride, row_stride * count, row_stride * count};
+    xbc_chunk.view_offset = base_xbc_offset + (first * row_stride);
     const ir::TensorDesc conv_out_d = DenseDesc(Encoding::kF32, {conv_ch, count});
     std::array<const ir::TensorDesc*, 4 + ir::kSsmOwnersMax> cs{};
-    cs[0] = count == owners ? &c.tensor(xbc_root) : &xbc_chunk;
+    cs[0] = (!xbc_needs_view && count == owners) ? &c.tensor(xbc_root) : &xbc_chunk;
     cs[1] = &c.tensor(seg0->conv_w);
     cs[2] = &c.tensor(seg0->idx);
     cs[3] = seg0->conv_bias.valid() ? &c.tensor(seg0->conv_bias) : nullptr;
@@ -7057,8 +7075,9 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   const TensorId scan_a_head = use_fused_dt ? dt_gate->a_head : TensorId{};
 
   auto emit = [final_node, xbc_root, conv_w, conv_bias, d_w, idx, scan_s1, scan_s2, scan_a_head,
-               scan_p, use_fused_dt, owners, hist_states = std::move(hist_states),
-               rec_states = std::move(rec_states), hist_stores = std::move(hist_stores),
+               scan_p, use_fused_dt, owners, conv_ch, row_stride, base_xbc_offset, xbc_needs_view,
+               hist_states = std::move(hist_states), rec_states = std::move(rec_states),
+               hist_stores = std::move(hist_stores),
                rec_stores = std::move(rec_stores)](RewriteContext& r, int) {
     const ir::Graph& gr = r.original();
     ContextOf(r, gr.node(final_node));
@@ -7090,7 +7109,13 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
           .has_bias = conv_bias.valid(),
       };
       std::array<TensorId, 4 + ir::kSsmOwnersMax> csrc{};
-      csrc[0] = slice(xbc_all, 1);
+      if (xbc_needs_view || count < owners) {
+        csrc[0] = bb.View(xbc_all, ir::ShapeOf({conv_ch, count}),
+                          {4, row_stride, row_stride * count, row_stride * count},
+                          base_xbc_offset + (first * row_stride));
+      } else {
+        csrc[0] = xbc_all;
+      }
       csrc[1] = cw_m;
       csrc[2] = idx_m;
       csrc[3] = cb_m;
