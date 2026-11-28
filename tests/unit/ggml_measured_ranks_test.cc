@@ -316,9 +316,7 @@ TEST(GgmlMeasuredRanksTest, RoutedMmvqCellsMatchOnlyTheirShapeRowsAndDevice) {
   };
   for (const std::uint64_t rows : {1U, 2U, 5U, 8U, 9U}) {
     SCOPED_TRACE(rows);
-    // Track 2AZ retired the XM7 Q4_K 2816x1408 rows 2-8 MMVQ override so C1/C2/C4
-    // all run ballot-deduplicated VecQMmaRoutedKernel (llmp.vecq.experts).
-    EXPECT_FALSE(rank(2816, 1408, rows, 121).has_value());
+    EXPECT_EQ(rank(2816, 1408, rows, 121).has_value(), rows >= 2 && rows <= 8);
     EXPECT_FALSE(rank(4096, 4096, rows, 121).has_value());  // Mistral Small 4's gate_up
     EXPECT_FALSE(rank(2048, 512, rows, 121).has_value());   // Ornith's gate, up
     EXPECT_FALSE(rank(2816, 1408, rows, 86).has_value());
