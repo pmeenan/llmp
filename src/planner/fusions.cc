@@ -4430,7 +4430,8 @@ std::optional<Match> PreparedInputs(
     if (arithmetic != ir::ProductArithmetic::kImplementation) {
       // Sharing a preparation requires the selected incumbent's complete
       // arithmetic fact, not a candidate for a different prepared algorithm.
-      if (q.key != Prim(Op::kMatMul) || c.view().IncumbentArithmetic(c.graph(), q) != arithmetic)
+      if ((q.key != Prim(Op::kMatMul) && q.key != Prim(Op::kMatMulId)) ||
+          c.view().IncumbentArithmetic(c.graph(), q) != arithmetic)
         continue;
       auto product = q.Params<ir::ProductParams>();
       // A qualified numerical recipe must reach its own candidate selection,

@@ -794,6 +794,103 @@ TEST(GgmlLowerTest, MmvqSharingRequiresCanonicalQuantizerAndOriginalReduction) {
   }
 }
 
+TEST(GgmlLowerTest, Iq2XxsAndQ2KUnlockVecQViaIncumbentArithmeticWithoutD126) {
+  const auto registry = PlanningRegistry();
+  const pl::Policy policy{};  // Zero D-126 numerical qualifications.
+  const pl::SelectionView view(registry, Gb10(), policy, false, false);
+  const auto has_step = [&](const auto& plan, std::string_view name) {
+    return std::ranges::any_of(plan.steps, [&](const pl::Selected& step) {
+      return registry.at(step.implementation).name == name;
+    });
+  };
+
+  for (const auto enc : {llmp::format::Encoding::kIQ2_XXS, llmp::format::Encoding::kQ2_K}) {
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}}) {
+      // 1) Routed Op::kMatMulId with Reshape(x, [K, 1, T]) input (as ffn.moe emits).
+      {
+        ir::Builder builder;
+        const auto w_gate = builder.Weight({.encoding = enc,
+                                            .layout = llmp::format::Layout::kGgmlBlocks,
+                                            .shape = ir::ShapeOf({1024, 256, 32})},
+                                           {.component = 1, .role = 0});
+        const auto w_up = builder.Weight({.encoding = enc,
+                                          .layout = llmp::format::Layout::kGgmlBlocks,
+                                          .shape = ir::ShapeOf({1024, 256, 32})},
+                                         {.component = 1, .role = 1});
+        const auto x =
+            builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1024, rows})));
+        const auto ids =
+            builder.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({8, rows})));
+        const auto x3d = builder.Reshape(x, ir::ShapeOf({1024, 1, rows}));
+        const auto g = builder.MatMulId(w_gate, x3d, ids);
+        const auto u = builder.MatMulId(w_up, x3d, ids);
+        builder.Output(g);
+        builder.Output(u);
+        auto graph = std::move(builder).Finish();
+        ASSERT_TRUE(graph);
+        EXPECT_EQ(view.IncumbentArithmetic(*graph, graph->node(graph->producer(g))),
+                  ir::ProductArithmetic::kBlock32Q8SumF32);
+        auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy);
+        ASSERT_TRUE(plan);
+        EXPECT_TRUE(has_step(*plan, "llmp.q8_1"));
+        EXPECT_TRUE(has_step(*plan, "llmp.vecq.experts"));
+        EXPECT_FALSE(has_step(*plan, "ggml.mul_mat_id.mmvq"));
+      }
+
+      // 2) Dense Op::kMatMul (e.g. shared experts) sharing input x.
+      {
+        ir::Builder builder;
+        const auto w_gate = builder.Weight({.encoding = enc,
+                                            .layout = llmp::format::Layout::kGgmlBlocks,
+                                            .shape = ir::ShapeOf({1024, 256})},
+                                           {.component = 1, .role = 0});
+        const auto w_up = builder.Weight({.encoding = enc,
+                                          .layout = llmp::format::Layout::kGgmlBlocks,
+                                          .shape = ir::ShapeOf({1024, 256})},
+                                         {.component = 1, .role = 1});
+        const auto x =
+            builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1024, rows})));
+        const auto g = builder.MatMul(w_gate, x);
+        const auto u = builder.MatMul(w_up, x);
+        builder.Output(g);
+        builder.Output(u);
+        auto graph = std::move(builder).Finish();
+        ASSERT_TRUE(graph);
+        EXPECT_EQ(view.IncumbentArithmetic(*graph, graph->node(graph->producer(g))),
+                  ir::ProductArithmetic::kBlock32Q8SumF32);
+        auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy);
+        ASSERT_TRUE(plan);
+        EXPECT_TRUE(has_step(*plan, "llmp.q8_1"));
+        EXPECT_TRUE(has_step(*plan, "llmp.vecq.dense"));
+        EXPECT_FALSE(has_step(*plan, "ggml.mul_mat.mmvq"));
+      }
+    }
+  }
+
+  // 3) Negative control: unqualified routed Q5_1 does NOT claim kBlock32Q8SumF32
+  //    and stays on ggml.mul_mat_id.mmvq (no D-126 bypass for non-IQ2_XXS/Q2_K).
+  {
+    ir::Builder builder;
+    const auto w = builder.Weight({.encoding = llmp::format::Encoding::kQ5_1,
+                                   .layout = llmp::format::Layout::kGgmlBlocks,
+                                   .shape = ir::ShapeOf({1024, 256, 32})},
+                                  {});
+    const auto x = builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1024, 4})));
+    const auto ids = builder.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({8, 4})));
+    const auto x3d = builder.Reshape(x, ir::ShapeOf({1024, 1, 4}));
+    const auto out = builder.MatMulId(w, x3d, ids);
+    builder.Output(out);
+    auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph);
+    EXPECT_EQ(view.IncumbentArithmetic(*graph, graph->node(graph->producer(out))),
+              ir::ProductArithmetic::kImplementation);
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy);
+    ASSERT_TRUE(plan);
+    EXPECT_FALSE(has_step(*plan, "llmp.vecq.experts"));
+    EXPECT_TRUE(has_step(*plan, "ggml.mul_mat_id.mmvq"));
+  }
+}
+
 TEST(GgmlLowerTest, GroupedVecQRejectsUnknownPhysicalAndArithmeticContracts) {
   const auto registry = PlanningRegistry();
   const pl::Policy policy{};

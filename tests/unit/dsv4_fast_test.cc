@@ -3389,4 +3389,103 @@ TEST_F(Dsv4FastTest, RoutedIq2XxsVariant8AndSinglePairBitExact) {
   }
 }
 
+TEST_F(Dsv4FastTest, Iq2XxsAndQ2KVecQMatchesMmvqBitExact) {
+  // Verify zero-D-126 kBlock32Q8SumF32 arithmetic identity:
+  // 1) Routed ggml.mul_mat_id.mmvq (mul_mat_vec_q_moe) vs llmp.q8_1 +
+  //    llmp.vecq.experts (variants 3/4/8/9, 1 warp / 32 lanes per row) is
+  //    memcmp==0 bit-exact for IQ2_XXS and Q2_K at tokens=1 and tokens=4,
+  //    for both even and odd N.
+  // 2) Dense ggml.mul_mat.mmvq (mul_mat_vec_q, 4 warps) vs llmp.q8_1 +
+  //    llmp.vecq.dense (variants 0/2/6/7, 4 warps) is memcmp==0 bit-exact
+  //    for IQ2_XXS and Q2_K at tokens=1 and tokens=4.
+  constexpr std::int64_t kExperts = 32;
+  constexpr std::int64_t kUsed = 8;
+  constexpr std::int64_t kK = 1024;
+  for (const ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K}) {
+    for (const std::int64_t n : {std::int64_t{256}, std::int64_t{257}}) {
+      const bool odd_n = (n % 2) != 0;
+      for (const std::int64_t tokens : {std::int64_t{1}, std::int64_t{4}}) {
+        SCOPED_TRACE(std::format("type={} N={} tokens={}", ggml_type_name(type), n, tokens));
+        const std::size_t expert_bytes =
+            ggml_row_size(type, kK) * static_cast<std::size_t>(n);
+        std::vector<std::uint8_t> weights_all(expert_bytes * static_cast<std::size_t>(kExperts));
+        std::vector<std::int32_t> routes(static_cast<std::size_t>(kUsed * tokens));
+        for (std::int64_t t = 0; t < tokens; ++t) {
+          routes[static_cast<std::size_t>(t * kUsed + 0)] = 3;
+          routes[static_cast<std::size_t>(t * kUsed + 1)] = (t % 2 == 0) ? 7 : 8;
+          for (std::int64_t u = 2; u < kUsed; ++u) {
+            routes[static_cast<std::size_t>(t * kUsed + u)] =
+                static_cast<std::int32_t>((t * kUsed + u) % (kExperts - 10) + 10);
+          }
+        }
+        std::vector<std::int32_t> unique_experts = routes;
+        std::sort(unique_experts.begin(), unique_experts.end());
+        unique_experts.erase(std::unique(unique_experts.begin(), unique_experts.end()),
+                             unique_experts.end());
+        for (const std::int32_t e : unique_experts) {
+          const auto we = Quantize(type, kK, n, 9400U + static_cast<std::uint64_t>(e) * 3U);
+          std::memcpy(weights_all.data() + static_cast<std::size_t>(e) * expert_bytes, we.data(),
+                      expert_bytes);
+        }
+
+        // Routed Op::kMatMulId: ggml.mul_mat_id.mmvq (or guarded mmvq_rows for
+        // odd N) vs llmp.q8_1 + llmp.vecq.experts (variants 3/4/8/9).
+        auto* w3d = Place(ggml_new_tensor_3d(c(), type, kK, n, kExperts), weights_all);
+        kg::MarkRowPaddingReadable(w3d);
+        const auto x_data = Normal(9500U + static_cast<std::uint64_t>(tokens),
+                                   static_cast<std::size_t>(kK * tokens), 0.5f);
+        auto* x3d = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kK, 1, tokens), x_data);
+        auto* ids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), routes);
+        auto* ref_routed = Place(ggml_mul_mat_id(c(), w3d, x3d, ids));
+        auto* q8_routed = Place(kg::QuantizeQ8(c(), x3d));
+        auto* got_routed = Place(kg::VecQ(c(), w3d, q8_routed, ids, tokens, false));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        if (odd_n) {
+          const auto plan_r = kg::PlanMulMatVecQRows(launch(), ref_routed);
+          ASSERT_TRUE(plan_r.has_value()) << plan_r.error().detail;
+          Launched(kg::MulMatVecQRows(launch(), ref_routed), "mmvq_rows routed");
+        } else {
+          const auto plan_r = kg::PlanMulMatVecQ(launch(), ref_routed);
+          ASSERT_TRUE(plan_r.has_value()) << plan_r.error().detail;
+          Launched(kg::MulMatVecQ(launch(), ref_routed), "mmvq routed");
+        }
+        Launched(kg::RunQuantizeQ8(launch(), q8_routed), "q8 routed");
+        Launched(kg::RunVecQ(launch(), got_routed), "vecq routed");
+        const auto ref_r = Download(ref_routed);
+        const auto got_r = Download(got_routed);
+        ASSERT_EQ(ref_r.size(), got_r.size());
+        EXPECT_EQ(std::memcmp(ref_r.data(), got_r.data(), ref_r.size() * sizeof(float)), 0)
+            << "routed mmvq vs vecq memcmp mismatch";
+
+        // Dense Op::kMatMul: ggml.mul_mat.mmvq (or guarded mmvq_rows for odd N)
+        // vs llmp.q8_1 + llmp.vecq.dense.
+        const auto w2d_bytes = Quantize(type, kK, n, 9600U + static_cast<std::uint64_t>(n));
+        auto* w2d = Place(ggml_new_tensor_2d(c(), type, kK, n), w2d_bytes);
+        kg::MarkRowPaddingReadable(w2d);
+        auto* x2d = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, tokens), x_data);
+        auto* ref_dense = Place(ggml_mul_mat(c(), w2d, x2d));
+        auto* q8_dense = Place(kg::QuantizeQ8(c(), x2d));
+        auto* got_dense = Place(kg::VecQ(c(), w2d, q8_dense, nullptr, tokens, false));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        if (odd_n) {
+          const auto plan_d = kg::PlanMulMatVecQRows(launch(), ref_dense);
+          ASSERT_TRUE(plan_d.has_value()) << plan_d.error().detail;
+          Launched(kg::MulMatVecQRows(launch(), ref_dense), "mmvq_rows dense");
+        } else {
+          const auto plan_d = kg::PlanMulMatVecQ(launch(), ref_dense);
+          ASSERT_TRUE(plan_d.has_value()) << plan_d.error().detail;
+          Launched(kg::MulMatVecQ(launch(), ref_dense), "mmvq dense");
+        }
+        Launched(kg::RunQuantizeQ8(launch(), q8_dense), "q8 dense");
+        Launched(kg::RunVecQ(launch(), got_dense), "vecq dense");
+        const auto ref_d = Download(ref_dense);
+        const auto got_d = Download(got_dense);
+        ASSERT_EQ(ref_d.size(), got_d.size());
+        EXPECT_EQ(std::memcmp(ref_d.data(), got_d.data(), ref_d.size() * sizeof(float)), 0)
+            << "dense mmvq vs vecq memcmp mismatch";
+      }
+    }
+  }
+}
+
 }  // namespace

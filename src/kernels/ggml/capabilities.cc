@@ -5967,10 +5967,36 @@ ir::ProductArithmetic FloatProductArithmetic(const ex::CapabilityQuery& q) {
 }
 
 // Both ordinary MMVQ and its explicit Prepare use quantize_row_q8_1_cuda:
+bool IsIq2Q2VecQDenseEquivalent(const ex::CapabilityQuery& q, Encoding encoding) {
+  if (encoding != Encoding::kIQ2_XXS && encoding != Encoding::kQ2_K) return false;
+  // On GB10 (arch == 121), mmvq (nwarps=4 for rows 1..8) and VecQKernel
+  // (variant 0 at 1 row, variant 7/6 at 2..8 rows, W=4) share the exact same
+  // 4-warp K-stride and shared-memory reduction order. On Ampere+ non-GB10
+  // GPUs (MMVQ_PARAMETERS_GENERIC, arch >= 80), mmvq uses nwarps=4 for rows
+  // 1..4 and VecQ uses W=4 (variant 0/2) when passes < 8 (lanes = (K/256)*8).
+  if (q.arch == 121) return true;
+  const std::uint64_t lanes = (q.k / 256) * 8;
+  const std::uint64_t passes = (lanes + 127) / 128;
+  return q.arch >= 80 && q.rows <= 4 && passes < 8;
+}
+
+bool PackedGgmlOperand(const ex::OperandFormat& operand, std::uint64_t bytes, std::uint64_t inner) {
+  if (!operand.memory || operand.memory->nb[0] != bytes) return false;
+  std::uint64_t stride = bytes * inner;
+  for (std::size_t axis = 1; axis < 4; ++axis) {
+    if (operand.memory->nb[axis] != stride ||
+        __builtin_mul_overflow(stride, operand.ne[axis], &stride))
+      return false;
+  }
+  return true;
+}
+
 // 32-value max-abs blocks, FP16 scale/sum, signed int8 rounded values and
 // zero-filled padding to 512 values. The prepared product calls the original
-// ggml_cuda_op_mul_mat_vec_q with that exact padded stride. MMQ and VecQ
-// have different packing/reduction recipes and deliberately do not claim it.
+// ggml_cuda_op_mul_mat_vec_q with that exact padded stride (or, for IQ2_XXS and
+// Q2_K where VecQKernel shares the exact same 4-warp K-stride and reduction
+// order as mul_mat_vec_q, llmp.vecq.dense). MMQ and other VecQ encodings have
+// different packing/reduction recipes and deliberately do not claim it.
 ir::ProductArithmetic Q8ProductArithmetic(const ex::CapabilityQuery& q) {
   const auto* weight = Operand(q, 0);
   const auto* input = Operand(q, 1);
@@ -5980,7 +6006,8 @@ ir::ProductArithmetic Q8ProductArithmetic(const ex::CapabilityQuery& q) {
   if (q.op != ir::Primitive(Op::kMatMul) || !Built(q) || !weight || !input || !output || !params ||
       params->hint != ir::ProductHint::kNone || q.k == 0 || q.k > INT32_MAX - 511 || q.k % 32 ||
       q.rows == 0 || q.rows > 8 || weight->layout != Layout::kGgmlBlocks ||
-      !std::ranges::contains(kPreparedWeights, weight->encoding) ||
+      (!std::ranges::contains(kPreparedWeights, weight->encoding) &&
+       !IsIq2Q2VecQDenseEquivalent(q, weight->encoding)) ||
       weight->ne != std::array<std::uint64_t, 4>{q.k, q.n, 1, 1} ||
       input->ne != std::array<std::uint64_t, 4>{q.k, q.rows, 1, 1} ||
       output->ne != std::array<std::uint64_t, 4>{q.n, q.rows, 1, 1} ||
@@ -5991,25 +6018,72 @@ ir::ProductArithmetic Q8ProductArithmetic(const ex::CapabilityQuery& q) {
     return unknown;
   const auto& info = format::Info(weight->encoding);
   if (!info.ggml || q.k % info.ggml->block_elements) return unknown;
-  const auto packed = [](const ex::OperandFormat& operand, std::uint64_t bytes,
-                         std::uint64_t inner) {
-    if (operand.memory->nb[0] != bytes) return false;
-    std::uint64_t stride = bytes * inner;
-    for (std::size_t axis = 1; axis < 4; ++axis) {
-      if (operand.memory->nb[axis] != stride ||
-          __builtin_mul_overflow(stride, operand.ne[axis], &stride))
-        return false;
-    }
-    return true;
-  };
-  if (!packed(*weight, info.ggml->block_bytes, q.k / info.ggml->block_elements)) return unknown;
+  if (!PackedGgmlOperand(*weight, info.ggml->block_bytes, q.k / info.ggml->block_elements))
+    return unknown;
   if (input->encoding == Encoding::kF32 && input->layout == Layout::kDense &&
-      packed(*input, sizeof(float), q.k))
+      PackedGgmlOperand(*input, sizeof(float), q.k))
     return ir::ProductArithmetic::kBlock32Q8SumF32;
   // Logical Q8_1 row strides describe unpadded blocks; the owned Prepare
   // lowering authenticates and funds the complete physical padded rows.
   if (input->encoding == Encoding::kQ8_1 && input->layout == Layout::kGgmlBlocks &&
-      packed(*input, 36, q.k / 32))
+      PackedGgmlOperand(*input, 36, q.k / 32))
+    return ir::ProductArithmetic::kBlock32Q8SumF32;
+  return unknown;
+}
+
+// llmp.vecq.dense only claims kBlock32Q8SumF32 for IQ2_XXS and Q2_K, where its
+// 4-warp schedule is bit-identical to ggml.mul_mat.mmvq (keeping kPreparedWeights
+// on llmp.mmvq.prepared).
+ir::ProductArithmetic Q8VecQDenseArithmetic(const ex::CapabilityQuery& q) {
+  const auto* weight = Operand(q, 0);
+  const auto* input = Operand(q, 1);
+  if (!weight || !input || input->encoding != Encoding::kQ8_1 ||
+      !IsIq2Q2VecQDenseEquivalent(q, weight->encoding))
+    return ir::ProductArithmetic::kImplementation;
+  return Q8ProductArithmetic(q);
+}
+
+// Routed IQ2_XXS and Q2_K: upstream ggml.mul_mat_id.mmvq (mul_mat_vec_q_moe,
+// 1 warp / 32 lanes per row for all tokens >= 1 under GGML_LLMP) and
+// llmp.vecq.experts (kWarpRows=true variants 3/4/8/9, 1 warp / 32 lanes per row
+// over the exact same quantize_row_q8_1_cuda blocks and vec_dot_*_q8_1 arithmetic)
+// are bit-identical.
+ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
+  const auto* weight = Operand(q, 0);
+  const auto* input = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  const auto* output = Operand(q, ex::kOutputOperand);
+  const auto params = ParamsOf<ir::ProductParams>(q);
+  constexpr auto unknown = ir::ProductArithmetic::kImplementation;
+  if (q.op != ir::Primitive(Op::kMatMulId) || !Built(q) || !weight || !input || !ids || !output ||
+      !params || params->hint != ir::ProductHint::kNone || q.k == 0 || q.k > INT32_MAX - 511 ||
+      q.k % 32 != 0 || q.rows == 0 || weight->layout != Layout::kGgmlBlocks ||
+      (weight->encoding != Encoding::kIQ2_XXS && weight->encoding != Encoding::kQ2_K) ||
+      weight->ne[0] != q.k || weight->ne[1] != q.n || weight->ne[2] == 0 || weight->ne[3] != 1 ||
+      ids->encoding != Encoding::kI32 || ids->layout != Layout::kDense || ids->ne[0] == 0 ||
+      ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1 || input->ne[0] != q.k ||
+      (input->ne[1] != 1 && input->ne[1] != ids->ne[0]) || input->ne[2] != q.rows ||
+      input->ne[3] != 1 || output->encoding != Encoding::kF32 ||
+      output->layout != Layout::kDense ||
+      output->ne != std::array<std::uint64_t, 4>{q.n, ids->ne[0], q.rows, 1} || !weight->memory ||
+      weight->memory->is_view || weight->memory->view_offset != 0 || !input->memory ||
+      input->memory->view_offset != 0 || !ids->memory || ids->memory->view_offset != 0 ||
+      !PackedOf(output, sizeof(float)))
+    return unknown;
+  const bool sparse_gb10_verify = q.arch == 121 && weight->ne[2] >= 32 && q.rows <= 32;
+  const bool vector_routed =
+      sparse_gb10_verify || (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
+  if (!vector_routed) return unknown;
+  const auto& info = format::Info(weight->encoding);
+  if (!info.ggml || q.k % info.ggml->block_elements != 0) return unknown;
+  if (!PackedGgmlOperand(*weight, info.ggml->block_bytes, q.k / info.ggml->block_elements) ||
+      !PackedGgmlOperand(*ids, sizeof(std::int32_t), ids->ne[0]))
+    return unknown;
+  if (input->encoding == Encoding::kF32 && input->layout == Layout::kDense &&
+      PackedGgmlOperand(*input, sizeof(float), q.k))
+    return ir::ProductArithmetic::kBlock32Q8SumF32;
+  if (input->encoding == Encoding::kQ8_1 && input->layout == Layout::kGgmlBlocks &&
+      PackedGgmlOperand(*input, 36, q.k / 32))
     return ir::ProductArithmetic::kBlock32Q8SumF32;
   return unknown;
 }
@@ -6075,6 +6149,7 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
     if ((group == "ggml.mul_mat" && (accepts == &AcceptsMmvq || accepts == &AcceptsQuantRows)) ||
         accepts == &AcceptsPrepared)
       result.product_arithmetic = &Q8ProductArithmetic;
+    if (accepts == &AcceptsVecQ) result.product_arithmetic = &Q8VecQDenseArithmetic;
     // Only the float product group's cuBLAS route computes TF32 (G5).
     if (group == "ggml.mul_mat" && accepts == &AcceptsFloatProduct)
       result.product_arithmetic = &FloatProductArithmetic;
@@ -6082,6 +6157,12 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
   if (op.op == Op::kMatMulId && accepts == &AcceptsMxfp8Experts) {
     result.product_arithmetic =
         +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kMxfp8F32; };
+  }
+  if (op.op == Op::kMatMulId &&
+      ((group == "ggml.mul_mat_id" &&
+        ((accepts == &AcceptsAny && priority == 1) || accepts == &AcceptsQuantRows)) ||
+       accepts == &AcceptsVecQRouted)) {
+    result.product_arithmetic = &Q8RoutedProductArithmetic;
   }
   return result;
 }
