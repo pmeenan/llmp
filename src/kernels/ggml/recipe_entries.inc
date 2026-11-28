@@ -167,6 +167,14 @@ LLMP_GGML_RECIPE(kSigmoidMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kMul),
                    return RunSigmoidMulBf16(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE(kDualRmsNormConcatBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "DualRmsNormConcatKernel<true>: llmp.dual_rms_norm_concat + llmp.bf16 in one "
+                 "register-cached pass when F32 intermediate is dead; paired by lowering only",
+                 2, ([](ConstNodes n) { return CheckDualRmsNormConcatBf16(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunDualRmsNormConcatBf16(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE(kRmsNormScaleMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "RmsNormScaleMulBf16Kernel: ggml.rms_norm + ggml.scale + ggml.mul directly into "
                  "RN BF16 when intermediates have no other reader; paired by lowering only",

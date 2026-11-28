@@ -954,6 +954,13 @@ std::expected<void, KernelFailure> RunSigmoidMulBf16(LaunchContext& launch, ggml
                                                      ggml_tensor* mul, ggml_tensor* bf16);
 inline constexpr std::string_view kSigmoidMulBf16Name = "llmp.sigmoid_mul_bf16";
 
+bool DualRmsNormConcatBf16Pairs(const ggml_tensor* dual, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckDualRmsNormConcatBf16(const ggml_tensor* dual,
+                                                              const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunDualRmsNormConcatBf16(LaunchContext& launch,
+                                                            ggml_tensor* dual, ggml_tensor* bf16);
+inline constexpr std::string_view kDualRmsNormConcatBf16Name = "llmp.dual_rms_norm_concat_bf16";
+
 bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
                               const ggml_tensor* mul, const ggml_tensor* bf16);
 std::expected<void, KernelFailure> CheckRmsNormScaleMulBf16(const ggml_tensor* norm,

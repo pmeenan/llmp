@@ -6100,6 +6100,18 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kSigmoidMulName, std::move(want), origins); !e) return e;
       continue;
     }
+    if (impl.name == kDualRmsNormConcatName && want.size() == 1 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] && registry_.at(plan_.steps[i + 1].implementation).name == kBf16Name &&
+        same_context(i, i + 1) && wanted[i + 1].size() == 1 &&
+        mul_dead(i, want[0], wanted[i + 1][0]) &&
+        DualRmsNormConcatBf16Pairs(want[0], wanted[i + 1][0]) &&
+        !overlaps(wanted[i + 1][0], want[0]->src[0], false) &&
+        !overlaps(wanted[i + 1][0], want[0]->src[1], false)) {
+      const std::array origins{i, i + 1};
+      want.push_back(wanted[i + 1][0]);
+      if (auto e = emit(kDualRmsNormConcatBf16Name, std::move(want), origins); !e) return e;
+      continue;
+    }
     if (impl.name == kDsv4CombineName && want.size() == 2 && i + 1 < plan_.steps.size() &&
         registry_.at(plan_.steps[i + 1].implementation).name == kDsv4HcPostNormF16Name &&
         plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 2 &&
@@ -9163,6 +9175,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 3)
         return Refused("a sigmoid/mul/BF16 triple without its three nodes");
       if (!measuring) valid = CheckSigmoidMulBf16(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kDualRmsNormConcatBf16Name) {
+      if (step.nodes.size() != 2)
+        return Refused("a dual rms norm concat/BF16 pair without its two nodes");
+      if (!measuring) valid = CheckDualRmsNormConcatBf16(step.nodes[0], step.nodes[1]);
     } else if (step.nodes.size() == 1) {
       const auto* node = step.nodes[0];
       if (!measuring && step.implementation == kGatedDeltaNetLanesName) {

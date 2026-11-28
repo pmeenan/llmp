@@ -12556,6 +12556,8 @@ TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchRefere
   run_short_conv(64, 1, 4, 4, 2, true, 1.0f / 3.0f);
   // Single-owner prefill > 32 tokens (ShortConvPrefillKernel + ShortConvHistoryTailKernel)
   run_short_conv(64, 64, 1, 4, 2, true, 1.0f / 3.0f);
+  // Wide prefill >= 256 tokens (tile_t = 64 path)
+  run_short_conv(64, 300, 1, 4, 0, true, 0.4472136f);
 
   // SigmoidMulBf16
   constexpr std::int64_t kN = 1024;
@@ -12576,6 +12578,31 @@ TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchRefere
     want_f32[i] = static_cast<double>(xv[i]) / (1.0 + std::exp(-static_cast<double>(gv[i])));
   }
   ExpectNmse(got_f32, want_f32, 1e-4, "sigmoid_mul_bf16");
+
+  // DualRmsNormConcatBf16: bit-identical to DualRmsNormConcat + ToBf16 for both
+  // register-cached (w <= 4096) and uncached (w > 4096) widths.
+  for (const std::int64_t width : {std::int64_t{2304}, std::int64_t{4608}}) {
+    constexpr std::int64_t kRows = 5;
+    const auto elems = static_cast<std::size_t>(width * kRows);
+    const std::vector<float> av = Normal(1250U + static_cast<std::uint64_t>(width), elems, 1.2f);
+    const std::vector<float> bv = Normal(1251U + static_cast<std::uint64_t>(width), elems, 0.9f);
+    ggml_tensor* ta = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, kRows), av);
+    ggml_tensor* tb = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, kRows), bv);
+    ggml_tensor* dual = Place(kg::DualRmsNormConcat(c(), ta, tb, 1e-6f));
+    ggml_tensor* ref_bf16 = Place(kg::ToBf16(c(), dual));
+    ggml_tensor* fused_bf16 = Place(kg::ToBf16(c(), dual));
+    ASSERT_TRUE(kg::CheckDualRmsNormConcat(dual));
+    ASSERT_TRUE(kg::CheckDualRmsNormConcatBf16(dual, fused_bf16));
+    Launched(kg::RunDualRmsNormConcat(launch(), dual), "dual_rms_norm_concat ref");
+    Launched(kg::RunBf16(launch(), ref_bf16), "bf16 ref");
+    Launched(kg::RunDualRmsNormConcatBf16(launch(), dual, fused_bf16), "dual_rms_norm_concat_bf16");
+    const auto want_bits = Download<ggml_bf16_t>(ref_bf16);
+    const auto got_bits = Download<ggml_bf16_t>(fused_bf16);
+    ASSERT_EQ(got_bits.size(), want_bits.size());
+    for (std::size_t i = 0; i < want_bits.size(); ++i) {
+      ASSERT_EQ(got_bits[i].bits, want_bits[i].bits) << "width=" << width << " idx=" << i;
+    }
+  }
 }
 
 TEST_F(GgmlExtOpsTest, Relu2CoversVec4ScalarTailViewsSpecialValuesAndRefusesOverlap) {

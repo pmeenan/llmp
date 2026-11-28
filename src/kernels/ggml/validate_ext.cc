@@ -2268,6 +2268,25 @@ std::expected<void, KernelFailure> CheckSigmoidMulBf16(const ggml_tensor* sig,
   return {};
 }
 
+bool DualRmsNormConcatBf16Pairs(const ggml_tensor* dual, const ggml_tensor* bf16) {
+  return dual != nullptr && bf16 != nullptr && LlmpOpOf(dual) == LlmpOp::kDualRmsNormConcat &&
+         LlmpOpOf(bf16) == LlmpOp::kBf16 && bf16->src[0] == dual &&
+         bf16->type == GGML_TYPE_BF16 && ggml_is_contiguous(bf16) &&
+         ggml_are_same_shape(bf16, dual);
+}
+
+std::expected<void, KernelFailure> CheckDualRmsNormConcatBf16(const ggml_tensor* dual,
+                                                              const ggml_tensor* bf16) {
+  if (auto checked = CheckDualRmsNormConcat(dual); !checked) return checked;
+  if (auto checked = CheckBf16(bf16); !checked) return checked;
+  if (!DualRmsNormConcatBf16Pairs(dual, bf16))
+    return Rejected(
+        "llmp.dual_rms_norm_concat_bf16 requires llmp.dual_rms_norm_concat followed by llmp.bf16");
+  if (detail::Overlap(bf16, dual->src[0]) || detail::Overlap(bf16, dual->src[1]))
+    return Rejected("llmp.dual_rms_norm_concat_bf16 output overlaps an operand");
+  return {};
+}
+
 bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
                               const ggml_tensor* mul, const ggml_tensor* bf16) {
   if (norm == nullptr || scale == nullptr || mul == nullptr || bf16 == nullptr ||

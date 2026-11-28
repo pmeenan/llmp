@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <format>
 #include <mutex>
@@ -2523,9 +2524,20 @@ __global__ void __launch_bounds__(256) WriteSlotsInPlaceScalarKernel2D(
   }
 }
 
+__device__ __forceinline__ uint2 PackBf16x4(float x, float y, float z, float w) {
+  const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(x, y));
+  const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(z, w));
+  uint2 out;
+  std::memcpy(&out.x, &lo, sizeof(out.x));
+  std::memcpy(&out.y, &hi, sizeof(out.y));
+  return out;
+}
+
+template <bool kBf16Out>
 __global__ void __launch_bounds__(256)
     DualRmsNormConcatKernel(const float* __restrict__ a, const float* __restrict__ b,
-                            float* __restrict__ out, int w, float eps) {
+                            void* __restrict__ out, int w, float eps) {
+  constexpr int kCacheVecs = 4;  // 4 float4s/thread * 256 threads = 4096 floats
   __shared__ float warp_a[8];
   __shared__ float warp_b[8];
   __shared__ float inv_a;
@@ -2537,15 +2549,34 @@ __global__ void __launch_bounds__(256)
   const std::int64_t r = blockIdx.x;
   const float* ra = a + r * w;
   const float* rb = b + r * w;
-  float* ro = out + r * (2 * w);
-  const std::uintptr_t align_mask = reinterpret_cast<std::uintptr_t>(a) |
-                                    reinterpret_cast<std::uintptr_t>(b) |
-                                    reinterpret_cast<std::uintptr_t>(out);
-  const bool vec4 = ((w & 3) == 0) && ((align_mask & 15U) == 0);
+  const bool vec4 = ((w & 3) == 0) &&
+                    (((reinterpret_cast<std::uintptr_t>(a) |
+                       reinterpret_cast<std::uintptr_t>(b)) &
+                      15U) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(out) & (kBf16Out ? 7U : 15U)) == 0);
+  const int w4 = w >> 2;
+  const bool reg_cache = vec4 && (w4 <= 256 * kCacheVecs);
+  float4 xa_reg[kCacheVecs];
+  float4 xb_reg[kCacheVecs];
+
   float ss_a = 0.0f;
   float ss_b = 0.0f;
-  if (vec4) {
-    const int w4 = w >> 2;
+  if (reg_cache) {
+    const auto* ra4 = reinterpret_cast<const float4*>(ra);
+    const auto* rb4 = reinterpret_cast<const float4*>(rb);
+#pragma unroll
+    for (int i = 0; i < kCacheVecs; ++i) {
+      const int c = tid + i * 256;
+      if (c < w4) {
+        const float4 xa = ra4[c];
+        const float4 xb = rb4[c];
+        xa_reg[i] = xa;
+        xb_reg[i] = xb;
+        ss_a += xa.x * xa.x + xa.y * xa.y + xa.z * xa.z + xa.w * xa.w;
+        ss_b += xb.x * xb.x + xb.y * xb.y + xb.z * xb.z + xb.w * xb.w;
+      }
+    }
+  } else if (vec4) {
     const auto* ra4 = reinterpret_cast<const float4*>(ra);
     const auto* rb4 = reinterpret_cast<const float4*>(rb);
     for (int c = tid; c < w4; c += 256) {
@@ -2572,6 +2603,7 @@ __global__ void __launch_bounds__(256)
   if (tid == 0) {
     float ta = 0.0f;
     float tb = 0.0f;
+#pragma unroll
     for (int wp = 0; wp < 8; ++wp) {
       ta += warp_a[wp];
       tb += warp_b[wp];
@@ -2583,21 +2615,65 @@ __global__ void __launch_bounds__(256)
   __syncthreads();
   const float sa = inv_a;
   const float sb = inv_b;
-  if (vec4) {
-    const int w4 = w >> 2;
+  if (reg_cache) {
+    if constexpr (kBf16Out) {
+      auto* ro2 = reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(out) + r * (2 * w));
+#pragma unroll
+      for (int i = 0; i < kCacheVecs; ++i) {
+        const int c = tid + i * 256;
+        if (c < w4) {
+          const float4 xa = xa_reg[i];
+          const float4 xb = xb_reg[i];
+          ro2[c] = PackBf16x4(xa.x * sa, xa.y * sa, xa.z * sa, xa.w * sa);
+          ro2[w4 + c] = PackBf16x4(xb.x * sb, xb.y * sb, xb.z * sb, xb.w * sb);
+        }
+      }
+    } else {
+      auto* ro4 = reinterpret_cast<float4*>(static_cast<float*>(out) + r * (2 * w));
+#pragma unroll
+      for (int i = 0; i < kCacheVecs; ++i) {
+        const int c = tid + i * 256;
+        if (c < w4) {
+          const float4 xa = xa_reg[i];
+          const float4 xb = xb_reg[i];
+          ro4[c] = make_float4(xa.x * sa, xa.y * sa, xa.z * sa, xa.w * sa);
+          ro4[w4 + c] = make_float4(xb.x * sb, xb.y * sb, xb.z * sb, xb.w * sb);
+        }
+      }
+    }
+  } else if (vec4) {
     const auto* ra4 = reinterpret_cast<const float4*>(ra);
     const auto* rb4 = reinterpret_cast<const float4*>(rb);
-    auto* ro4 = reinterpret_cast<float4*>(ro);
-    for (int c = tid; c < w4; c += 256) {
-      const float4 xa = ra4[c];
-      const float4 xb = rb4[c];
-      ro4[c] = make_float4(xa.x * sa, xa.y * sa, xa.z * sa, xa.w * sa);
-      ro4[w4 + c] = make_float4(xb.x * sb, xb.y * sb, xb.z * sb, xb.w * sb);
+    if constexpr (kBf16Out) {
+      auto* ro2 = reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(out) + r * (2 * w));
+      for (int c = tid; c < w4; c += 256) {
+        const float4 xa = ra4[c];
+        const float4 xb = rb4[c];
+        ro2[c] = PackBf16x4(xa.x * sa, xa.y * sa, xa.z * sa, xa.w * sa);
+        ro2[w4 + c] = PackBf16x4(xb.x * sb, xb.y * sb, xb.z * sb, xb.w * sb);
+      }
+    } else {
+      auto* ro4 = reinterpret_cast<float4*>(static_cast<float*>(out) + r * (2 * w));
+      for (int c = tid; c < w4; c += 256) {
+        const float4 xa = ra4[c];
+        const float4 xb = rb4[c];
+        ro4[c] = make_float4(xa.x * sa, xa.y * sa, xa.z * sa, xa.w * sa);
+        ro4[w4 + c] = make_float4(xb.x * sb, xb.y * sb, xb.z * sb, xb.w * sb);
+      }
     }
   } else {
-    for (int c = tid; c < w; c += 256) {
-      ro[c] = ra[c] * sa;
-      ro[w + c] = rb[c] * sb;
+    if constexpr (kBf16Out) {
+      auto* ro = static_cast<__nv_bfloat16*>(out) + r * (2 * w);
+      for (int c = tid; c < w; c += 256) {
+        ro[c] = __float2bfloat16_rn(ra[c] * sa);
+        ro[w + c] = __float2bfloat16_rn(rb[c] * sb);
+      }
+    } else {
+      auto* ro = static_cast<float*>(out) + r * (2 * w);
+      for (int c = tid; c < w; c += 256) {
+        ro[c] = ra[c] * sa;
+        ro[w + c] = rb[c] * sb;
+      }
     }
   }
 }
@@ -2753,9 +2829,22 @@ std::expected<void, KernelFailure> RunDualRmsNormConcat(LaunchContext& launch, g
     const int w = static_cast<int>(a->ne[0]);
     const int rows = static_cast<int>(a->ne[1]);
     const float eps = LlmpOpFloat(node, 0);
-    DualRmsNormConcatKernel<<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
-        static_cast<const float*>(a->data), static_cast<const float*>(b->data),
-        static_cast<float*>(node->data), w, eps);
+    DualRmsNormConcatKernel<false><<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
+        static_cast<const float*>(a->data), static_cast<const float*>(b->data), node->data, w, eps);
+  });
+}
+
+std::expected<void, KernelFailure> RunDualRmsNormConcatBf16(LaunchContext& launch,
+                                                            ggml_tensor* dual, ggml_tensor* bf16) {
+  if (auto checked = CheckDualRmsNormConcatBf16(dual, bf16); !checked) return checked;
+  return launch.Run(base::Bytes(0), [dual, bf16](ggml_backend_cuda_context& context) {
+    const ggml_tensor* a = dual->src[0];
+    const ggml_tensor* b = dual->src[1];
+    const int w = static_cast<int>(a->ne[0]);
+    const int rows = static_cast<int>(a->ne[1]);
+    const float eps = LlmpOpFloat(dual, 0);
+    DualRmsNormConcatKernel<true><<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
+        static_cast<const float*>(a->data), static_cast<const float*>(b->data), bf16->data, w, eps);
   });
 }
 
@@ -2911,14 +3000,14 @@ template <bool kDynamic, bool kResidual>
 __global__ void __launch_bounds__(256)
     ShortConvPrefillKernel(const float* __restrict__ x, const float* __restrict__ taps,
                            const float* __restrict__ coeffs, ShortConvHistPtrs hists,
-                           float* __restrict__ out, int width, int n, int tiles_per_owner,
-                           int kernel, int heads, int head_dim, float scale) {
+                           float* __restrict__ out, int width, int n, int tile_t,
+                           int tiles_per_owner, int kernel, int heads, int head_dim, float scale) {
   const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
   if (c >= width) return;
   const int o = static_cast<int>(blockIdx.y) / tiles_per_owner;
   const int tile = static_cast<int>(blockIdx.y) % tiles_per_owner;
-  const int t0 = tile * kShortConvTileT;
-  const int t1 = min(t0 + kShortConvTileT, n);
+  const int t0 = tile * tile_t;
+  const int t1 = min(t0 + tile_t, n);
   const int hist_len = kernel - 1;
   const float* hist = hists.ptr[o] + (static_cast<std::int64_t>(c) * hist_len);
   const float* tap_row = taps + (static_cast<std::int64_t>(c) * kernel);
@@ -3049,11 +3138,12 @@ std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tens
             hists, static_cast<float*>(node->data), width, n, kernel, dynamic_heads, head_dim,
             scale);
       } else {
-        const int tiles = (n + kShortConvTileT - 1) / kShortConvTileT;
+        const int tile_t = n >= 256 ? 64 : kShortConvTileT;
+        const int tiles = (n + tile_t - 1) / tile_t;
         const dim3 grid(c_blocks, static_cast<unsigned>(tiles * owners));
         ShortConvPrefillKernel<kDyn, kRes><<<grid, 256, 0, stream>>>(
             static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs,
-            hists, static_cast<float*>(node->data), width, n, tiles, kernel, dynamic_heads,
+            hists, static_cast<float*>(node->data), width, n, tile_t, tiles, kernel, dynamic_heads,
             head_dim, scale);
         const dim3 tail_grid(c_blocks, static_cast<unsigned>(owners));
         ShortConvHistoryTailKernel<<<tail_grid, 256, 0, stream>>>(

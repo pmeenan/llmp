@@ -660,6 +660,28 @@ __device__ __forceinline__ void QuantizeXBlock(const float* __restrict__ x, int 
 // occupancy).
 constexpr std::size_t kGemvMaxSmemBytes = 32768;
 
+__device__ __forceinline__ uint2 LoadExpertCodesEvictFirst(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  uint2 out;
+  asm volatile("ld.global.cs.L2::256B.v2.b32 {%0, %1}, [%2];"
+               : "=r"(out.x), "=r"(out.y)
+               : "l"(ptr));
+  return out;
+#else
+  return __ldcs(reinterpret_cast<const uint2*>(ptr));
+#endif
+}
+
+__device__ __forceinline__ std::uint8_t LoadExpertScaleEvictFirst(const std::uint8_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  std::uint32_t out;
+  asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(out) : "l"(ptr));
+  return static_cast<std::uint8_t>(out);
+#else
+  return __ldcs(ptr);
+#endif
+}
+
 // One warp kGemvRows weight rows of one slot, as GGML's MMVQ computes an
 // NVFP4 product (vec_dot_nvfp4_q8_1): each lane its 16-value blocks of x,
 // quantized to 8 bits once for the rows (a scale a block), the codes
@@ -730,13 +752,14 @@ __global__ void __launch_bounds__(256) Gemv(GemvArgs a) {
     for (int r = 0; r < kRows; ++r) {
       // A short last group rereads its last row; the up rows are n further.
       const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
-      qs[r] = *reinterpret_cast<const uint2*>(codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) +
-                                              (b * 8));
+      qs[r] = LoadExpertCodesEvictFirst(codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) +
+                                        (b * 8));
       const auto srow = row0 + static_cast<std::uint64_t>(rr);
-      ss[r] = a.split_scales
-                  ? scales[(srow * static_cast<std::uint64_t>(blocks)) + static_cast<std::uint64_t>(b)]
-                  : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
-                                         static_cast<std::uint64_t>(blocks))];
+      ss[r] = LoadExpertScaleEvictFirst(
+          a.split_scales
+              ? scales + (srow * static_cast<std::uint64_t>(blocks)) + static_cast<std::uint64_t>(b)
+              : scales + moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                       static_cast<std::uint64_t>(blocks)));
     }
     int4 xq;
     float d;
@@ -829,28 +852,6 @@ bool MoeGemvExpertMajor(std::int64_t experts, std::int64_t used, std::int64_t to
   if (const int forced = moe_gemv_major_tokens_override; forced > 0) return tokens >= forced;
   return tokens >= kMoeGemvExpertMajorTokens ||
          MoeGemvSharedReads(experts, used, tokens) >= kMoeGemvSharedReads;
-}
-
-__device__ __forceinline__ uint2 LoadExpertCodesEvictFirst(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
-  uint2 out;
-  asm volatile("ld.global.cs.L2::256B.v2.b32 {%0, %1}, [%2];"
-               : "=r"(out.x), "=r"(out.y)
-               : "l"(ptr));
-  return out;
-#else
-  return __ldcs(reinterpret_cast<const uint2*>(ptr));
-#endif
-}
-
-__device__ __forceinline__ std::uint8_t LoadExpertScaleEvictFirst(const std::uint8_t* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
-  std::uint32_t out;
-  asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(out) : "l"(ptr));
-  return static_cast<std::uint8_t>(out);
-#else
-  return __ldcs(ptr);
-#endif
 }
 
 template <bool kGlu, int kTiles, int kMaxMatched, bool kSmemX>

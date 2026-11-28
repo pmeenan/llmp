@@ -12,7 +12,7 @@
 //   C a multiple of tile.block_n, sm_80+): FA2 CuTe MMA forward kernel
 //   (fa2::LaunchBiased) with step-scoped mask tile classification.
 // - Decode / small-R D == Dv == 128 (aligned F16 or F32 K/V, F16 or F32 mask):
-//   GQA-grouped 4-warp/CTA online-softmax kernel (sharing K/V/mask/cell_pos
+//   GQA-grouped 8-warp/CTA online-softmax kernel (sharing K/V/mask/cell_pos
 //   loads across up to 4 query heads per KV head) with 32-cell ballot mask
 //   skipping and split-KV when groups * R < 2 * SMs.
 // - Generic fallback (any other D, Dv <= 512 or unaligned strides): 1-warp/head
@@ -41,8 +41,8 @@ namespace {
 
 constexpr std::uint64_t kBlock = 256;
 constexpr int kFa2BiasedMinRows = 32;
-constexpr int kDecodeWarps = 4;
-constexpr int kMaxSplits = 16;
+constexpr int kDecodeWarps = 8;
+constexpr int kMaxSplits = 32;
 constexpr int kDecodeDim = 128;
 constexpr int kPartialMaxOffset = kDecodeDim;
 constexpr int kPartialSumOffset = kDecodeDim + 1;
@@ -162,13 +162,13 @@ int DecodeSplits(int device, const ggml_tensor* node) {
   const std::int64_t heads = node->src[0]->ne[2];
   const std::int64_t cells = node->src[1]->ne[1];
   const int gqa = DecodeGqaGroup(node);
-  if (cells < 256) return 1;
+  if (cells < 512) return 1;
   const int nsm = ggml_cuda_info().devices[device].nsm;
   const std::int64_t total_groups = rows * (heads / gqa);
   const std::int64_t target_blocks = std::int64_t{2} * nsm;
   if (total_groups >= target_blocks) return 1;
   const int want = static_cast<int>((target_blocks + total_groups - 1) / total_groups);
-  const int max_by_c = static_cast<int>(cells / 128);
+  const int max_by_c = static_cast<int>(cells / (kDecodeWarps * 32));
   return std::max(1, std::min({want, max_by_c, kMaxSplits}));
 }
 
@@ -229,13 +229,16 @@ __device__ __forceinline__ float4 LoadVec4(const T* base, int lane) {
   }
 }
 
-// Fast GQA-grouped 128-dim online-softmax kernel: 4 warps (128 threads) per
+// Fast GQA-grouped 128-dim online-softmax kernel: 8 warps (256 threads) per
 // (split, head_group, row). Reads K, V, mask and cell_pos once for all kGqa
-// query heads sharing the same KV head, uses 32-cell ballot mask skipping,
-// hardware __expf, and branch-free rescale skipping when score <= row_max.
+// query heads sharing the same KV head, hoists 32-cell mask and cell_pos loads
+// via warp ballot/shuffle, software-pipelines K/V loads on full-active chunks
+// (with a zero-rel fast path when no cell in the 32-cell chunk falls within
+// rel_extent), and uses PDL + split-KV.
 template <typename KvT, typename MaskT, int kGqa>
 __global__ void __launch_bounds__(kDecodeWarps * 32)
     BiasedAttnDecode128Kernel(const __grid_constant__ KernelArgs p) {
+  ggml_cuda_pdl_sync();
   const int split = static_cast<int>(blockIdx.x);
   const int group_idx = static_cast<int>(blockIdx.y);
   const int head0 = group_idx * kGqa;
@@ -293,67 +296,149 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
     acc[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
 
+  auto accum_no_rel = [&](const float4 k4, const float4 v4, const float m_val) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
+      dot = WarpSum(dot);
+      const float score = dot + m_val;
+      if (isfinite(score)) {
+        if (score > row_max[g]) {
+          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
+          row_max[g] = score;
+          row_sum[g] = row_sum[g] * rescale + 1.0f;
+          acc[g].x = acc[g].x * rescale + v4.x;
+          acc[g].y = acc[g].y * rescale + v4.y;
+          acc[g].z = acc[g].z * rescale + v4.z;
+          acc[g].w = acc[g].w * rescale + v4.w;
+        } else {
+          const float prob = __expf(score - row_max[g]);
+          row_sum[g] += prob;
+          acc[g].x += prob * v4.x;
+          acc[g].y += prob * v4.y;
+          acc[g].z += prob * v4.z;
+          acc[g].w += prob * v4.w;
+        }
+      }
+    }
+  };
+
+  auto accum_with_rel = [&](const float4 k4, const float4 v4, const float m_val, const bool in_rel,
+                            const std::int64_t dist) {
+    float rp_lane = 0.0f;
+    if (in_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim) {
+      rp_lane = __ldg(p.rel_proj + dist * p.rel_proj_extent +
+                      static_cast<std::int64_t>(lane) * p.rel_proj_dim);
+    }
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
+      if (in_rel && has_rel_proj) {
+        if (p.rel_dim <= 32) {
+          dot += rel_s[g] * rp_lane;
+        } else {
+          for (int k = lane; k < p.rel_dim; k += 32) {
+            dot += rel_base[g][static_cast<std::int64_t>(k) * p.rel_dist] *
+                   __ldg(p.rel_proj + dist * p.rel_proj_extent +
+                         static_cast<std::int64_t>(k) * p.rel_proj_dim);
+          }
+        }
+      }
+      dot = WarpSum(dot);
+      float score = dot + m_val;
+      if (in_rel && !has_rel_proj) score += rel_base[g][dist * p.rel_dist];
+      if (isfinite(score)) {
+        if (score > row_max[g]) {
+          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
+          row_max[g] = score;
+          row_sum[g] = row_sum[g] * rescale + 1.0f;
+          acc[g].x = acc[g].x * rescale + v4.x;
+          acc[g].y = acc[g].y * rescale + v4.y;
+          acc[g].z = acc[g].z * rescale + v4.z;
+          acc[g].w = acc[g].w * rescale + v4.w;
+        } else {
+          const float prob = __expf(score - row_max[g]);
+          row_sum[g] += prob;
+          acc[g].x += prob * v4.x;
+          acc[g].y += prob * v4.y;
+          acc[g].z += prob * v4.z;
+          acc[g].w += prob * v4.w;
+        }
+      }
+    }
+  };
+
   for (int c0 = c_start + warp * 32; c0 < c_end; c0 += kDecodeWarps * 32) {
     const int c_lane = c0 + lane;
     const float m_lane = c_lane < c_end ? LoadScalar(mask_row_ptr + c_lane) : -INFINITY;
     unsigned active = __ballot_sync(0xffffffffu, isfinite(m_lane));
-    while (active != 0U) {
-      const int bit = __ffs(static_cast<int>(active)) - 1;
-      active &= (active - 1U);
-      const int c = c0 + bit;
-      const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
+    if (active == 0U) continue;
 
-      const float4 k4 = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c) * p.k_cell, lane);
-      const float4 v4 = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c) * p.v_cell, lane);
+    int cp_lane = -1;
+    unsigned rel_mask = 0U;
+    if (has_rel) {
+      cp_lane = c_lane < c_end ? p.cell_pos[static_cast<std::int64_t>(c_lane) * p.cell_pos_stride]
+                               : -1;
+      const std::int64_t d_lane = static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
+      rel_mask = __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < p.rel_extent);
+    }
 
-      std::int64_t dist = -1;
-      bool in_rel = false;
-      if (has_rel) {
-        const int cp = p.cell_pos[static_cast<std::int64_t>(c) * p.cell_pos_stride];
-        dist = static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp);
-        in_rel = cp >= 0 && dist >= 0 && dist < p.rel_extent;
-      }
-
-      float rp_lane = 0.0f;
-      if (in_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim) {
-        rp_lane = p.rel_proj[dist * p.rel_proj_extent +
-                             static_cast<std::int64_t>(lane) * p.rel_proj_dim];
-      }
-
-#pragma unroll
-      for (int g = 0; g < kGqa; ++g) {
-        float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
-        if (in_rel && has_rel_proj) {
-          if (p.rel_dim <= 32) {
-            dot += rel_s[g] * rp_lane;
-          } else {
-            for (int k = lane; k < p.rel_dim; k += 32) {
-              dot += rel_base[g][static_cast<std::int64_t>(k) * p.rel_dist] *
-                     p.rel_proj[dist * p.rel_proj_extent +
-                                static_cast<std::int64_t>(k) * p.rel_proj_dim];
-            }
-          }
+    if (~active == 0U && rel_mask == 0U) {
+      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * p.k_cell, lane);
+      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * p.v_cell, lane);
+      for (int bit = 0; bit < 32; ++bit) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
+        float4 k4_nxt;
+        float4 v4_nxt;
+        if (bit + 1 < 32) {
+          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.k_cell, lane);
+          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.v_cell, lane);
         }
-        dot = WarpSum(dot);
-        float score = dot + m_val;
-        if (in_rel && !has_rel_proj) score += rel_base[g][dist * p.rel_dist];
-        if (isfinite(score)) {
-          if (score > row_max[g]) {
-            const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
-            row_max[g] = score;
-            row_sum[g] = row_sum[g] * rescale + 1.0f;
-            acc[g].x = acc[g].x * rescale + v4.x;
-            acc[g].y = acc[g].y * rescale + v4.y;
-            acc[g].z = acc[g].z * rescale + v4.z;
-            acc[g].w = acc[g].w * rescale + v4.w;
-          } else {
-            const float prob = __expf(score - row_max[g]);
-            row_sum[g] += prob;
-            acc[g].x += prob * v4.x;
-            acc[g].y += prob * v4.y;
-            acc[g].z += prob * v4.z;
-            acc[g].w += prob * v4.w;
-          }
+        accum_no_rel(k4_cur, v4_cur, m_val);
+        if (bit + 1 < 32) {
+          k4_cur = k4_nxt;
+          v4_cur = v4_nxt;
+        }
+      }
+    } else if (~active == 0U) {
+      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * p.k_cell, lane);
+      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * p.v_cell, lane);
+      for (int bit = 0; bit < 32; ++bit) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
+        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
+        const std::int64_t dist =
+            in_rel ? (static_cast<std::int64_t>(qpos) -
+                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
+                   : -1;
+        float4 k4_nxt;
+        float4 v4_nxt;
+        if (bit + 1 < 32) {
+          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.k_cell, lane);
+          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.v_cell, lane);
+        }
+        accum_with_rel(k4_cur, v4_cur, m_val, in_rel, dist);
+        if (bit + 1 < 32) {
+          k4_cur = k4_nxt;
+          v4_cur = v4_nxt;
+        }
+      }
+    } else {
+      while (active != 0U) {
+        const int bit = __ffs(static_cast<int>(active)) - 1;
+        active &= (active - 1U);
+        const int c = c0 + bit;
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
+        const float4 k4 = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c) * p.k_cell, lane);
+        const float4 v4 = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c) * p.v_cell, lane);
+        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
+        const std::int64_t dist =
+            in_rel ? (static_cast<std::int64_t>(qpos) -
+                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
+                   : -1;
+        if (in_rel) {
+          accum_with_rel(k4, v4, m_val, true, dist);
+        } else {
+          accum_no_rel(k4, v4, m_val);
         }
       }
     }
@@ -409,12 +494,14 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
         gacc.z *= f_acc;
         gacc.w *= f_acc;
       }
+      if (g == kGqa - 1) ggml_cuda_pdl_lc();
       const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
       float* out_ptr = p.out + static_cast<std::int64_t>(row) * p.out_row +
                        static_cast<std::int64_t>(head) * p.out_head;
       reinterpret_cast<float4*>(out_ptr)[lane] =
           make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
     } else {
+      if (g == kGqa - 1) ggml_cuda_pdl_lc();
       const std::int64_t slot =
           (static_cast<std::int64_t>(row) * p.heads + head) * p.splits + split;
       float* dst = p.partials + slot * kPartialStride;
@@ -429,6 +516,7 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
 
 __global__ void __launch_bounds__(32)
     BiasedAttnCombine128Kernel(const __grid_constant__ KernelArgs p) {
+  ggml_cuda_pdl_sync();
   const int head = static_cast<int>(blockIdx.x);
   const int row = static_cast<int>(blockIdx.y);
   const int lane = static_cast<int>(threadIdx.x);
@@ -464,6 +552,7 @@ __global__ void __launch_bounds__(32)
     gacc.z *= f_acc;
     gacc.w *= f_acc;
   }
+  ggml_cuda_pdl_lc();
   const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
   float* out_ptr = p.out + static_cast<std::int64_t>(row) * p.out_row +
                    static_cast<std::int64_t>(head) * p.out_head;
@@ -581,23 +670,25 @@ void LaunchDecodeOrGeneric(const KernelArgs& args, bool fast_128, int gqa, cudaS
   if (fast_128) {
     const dim3 grid(static_cast<unsigned>(args.splits), static_cast<unsigned>(args.heads / gqa),
                     static_cast<unsigned>(args.rows));
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(kDecodeWarps * 32), 0, stream);
     switch (gqa) {
       case 4:
-        BiasedAttnDecode128Kernel<KvT, MaskT, 4><<<grid, kDecodeWarps * 32, 0, stream>>>(args);
+        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 4>, lp, args);
         break;
       case 3:
-        BiasedAttnDecode128Kernel<KvT, MaskT, 3><<<grid, kDecodeWarps * 32, 0, stream>>>(args);
+        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 3>, lp, args);
         break;
       case 2:
-        BiasedAttnDecode128Kernel<KvT, MaskT, 2><<<grid, kDecodeWarps * 32, 0, stream>>>(args);
+        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 2>, lp, args);
         break;
       default:
-        BiasedAttnDecode128Kernel<KvT, MaskT, 1><<<grid, kDecodeWarps * 32, 0, stream>>>(args);
+        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 1>, lp, args);
         break;
     }
     if (args.splits > 1) {
       const dim3 cgrid(static_cast<unsigned>(args.heads), static_cast<unsigned>(args.rows), 1);
-      BiasedAttnCombine128Kernel<<<cgrid, 32, 0, stream>>>(args);
+      const ggml_cuda_kernel_launch_params cp(cgrid, dim3(32), 0, stream);
+      ggml_cuda_kernel_launch(BiasedAttnCombine128Kernel, cp, args);
     }
   } else {
     const dim3 grid(static_cast<unsigned>(args.heads), static_cast<unsigned>(args.rows), 1);
