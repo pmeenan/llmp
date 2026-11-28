@@ -2979,7 +2979,7 @@ constexpr std::array kApprovals{
              .spec = "37a8cdf7b94ae6c50050c4a1479d0b3a7fb515dc6aa375ad1bd6754a79b41b6d",
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen3.8-27B Q4_K_M, the dense hybrid (F1): its envelope the Q-gate's
     // (docs/experiments/m35-qwen38-27b/README.md): twelve owners, the
     // trained context.
