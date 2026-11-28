@@ -245,22 +245,6 @@ constexpr std::array kDialects{
                   .ignored_tensor_prefixes = kIgnoredPrefixes},
 };
 
-// Solo prompt prefill (~25 tokens, <0.3 ms) and row-invariant multi-owner
-// decode keep C1, C2, and C4 backbone trajectories bit-identical, preventing
-// cuBLAS BF16 batch-size rounding from flipping near-tie frames into greedy
-// EOS-miss loops (docs/experiments/m35-perf-audit/track2-kokoro-breeze.md).
-constexpr PolicyRule kServingRule{
-    .text = "max_decode_rows 16\n"
-            "enable owner_row_invariant\n"
-            "enable owner_solo_prompts\n",
-    .prompts_alone = true,
-};
-constexpr ServingRecipe kServing{
-    .family = "Breeze",
-    .name = "Breeze",
-    .serving_rule = &kServingRule,
-};
-
 constexpr Mapping kMapping{
     .architecture = "breeze",
     .version = 1,
@@ -270,7 +254,6 @@ constexpr Mapping kMapping{
     .slots = kSlots,
     .tensors = kTensors,
     .params = kParams,
-    .serving = &kServing,
     .containers = kContainers,
     .extended_components = true,
     .dialects = kDialects,
