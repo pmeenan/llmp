@@ -838,8 +838,6 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
     VectorOutsKernel(const Args a) {
   static_assert(Outs >= 1 && Cols > 1 && Depth >= 1);
   static_assert(Warps == 2 || Warps == 4 || Warps == kVectorWarps);
-  constexpr bool kCoopX = (Cols == 4);
-  __shared__ __align__(16) float4 smem_x[kCoopX ? (Cols * kCoopXTileVec4) : 1];
   DecodePdlSync();
   if (a.outputs == 0U) {
     DecodePdlLc();
@@ -848,12 +846,9 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
   const std::uint32_t lane = threadIdx.x & 31U;
   constexpr std::uint32_t warps = static_cast<std::uint32_t>(Warps);
   const std::uint32_t n0 = ((blockIdx.x * warps) + (threadIdx.x >> 5U)) * Outs;
-  const bool active = n0 < a.outputs;
-  if constexpr (!kCoopX) {
-    if (!active) {
-      DecodePdlLc();
-      return;
-    }
+  if (n0 >= a.outputs) {
+    DecodePdlLc();
+    return;
   }
   const bool cold = (static_cast<std::uint64_t>(a.outputs) * a.w.row_bytes) > kColdWeightBytes;
   const std::uint32_t segs = a.w.k / kSegment;
@@ -869,63 +864,18 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
 #pragma unroll
     for (int t = 0; t < Cols; ++t) acc[o][t] = 0.0f;
   }
-  const auto load_x_tile = [&](std::uint32_t tile_seg0) {
-    if constexpr (kCoopX) {
-      const std::uint32_t k0 = tile_seg0 * kSegment;
-      const std::uint32_t rem_vec4 =
-          (a.w.k > k0) ? min(static_cast<std::uint32_t>(kCoopXTileVec4), (a.w.k - k0) >> 2U) : 0U;
-      constexpr std::uint32_t kTotalVec4 = Cols * kCoopXTileVec4;
-      constexpr std::uint32_t kThreads = Warps * 32U;
-#pragma unroll
-      for (std::uint32_t idx = threadIdx.x; idx < kTotalVec4; idx += kThreads) {
-        const std::uint32_t t = idx >> 8U;
-        const std::uint32_t f4 = idx & 255U;
-        if (t < a.rows && f4 < rem_vec4) {
-          const auto* src = reinterpret_cast<const float4*>(
-              a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + k0);
-          smem_x[(t * kCoopXTileVec4) + SwizzleX4(f4)] = src[f4];
-        }
-      }
-      __syncthreads();
-    }
+  const auto read_x4 = [&](int t, std::uint32_t s, int q) -> float4 {
+    return *(reinterpret_cast<const float4*>(a.x + (static_cast<std::uint64_t>(t) * a.x_stride) +
+                                             (s * kSegment)) +
+             q);
   };
-  const auto read_x4 = [&](int t, std::uint32_t s, std::uint32_t local_seg, int q) -> float4 {
-    if constexpr (kCoopX) {
-      const std::uint32_t f4 = (local_seg * 4U) + static_cast<std::uint32_t>(q);
-      return smem_x[(static_cast<std::uint32_t>(t) * kCoopXTileVec4) + SwizzleX4(f4)];
-    } else {
-      return *(reinterpret_cast<const float4*>(a.x + (static_cast<std::uint64_t>(t) * a.x_stride) +
-                                               (s * kSegment)) +
-               q);
-    }
-  };
-  const auto run_tiles = [&](auto&& step) {
-    if constexpr (kCoopX) {
-      for (std::uint32_t tile_seg0 = 0; tile_seg0 < segs; tile_seg0 += kCoopXTileSegs) {
-        if (tile_seg0 > 0U) __syncthreads();
-        load_x_tile(tile_seg0);
-#pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-          const std::uint32_t local_seg = (static_cast<std::uint32_t>(pass) * 32U) + lane;
-          const std::uint32_t s = tile_seg0 + local_seg;
-          if (active && s < segs) {
-            step(s, local_seg);
-          }
-        }
-      }
-    } else {
-      for (std::uint32_t s = lane; s < segs; s += 32U) {
-        step(s, 0U);
-      }
-    }
-  };
-  const auto accumulate = [&](std::uint32_t s, std::uint32_t local_seg, const Values(&w)[Outs]) {
+  const auto accumulate = [&](std::uint32_t s, const Values(&w)[Outs]) {
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (static_cast<std::uint32_t>(t) < a.rows) {
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
-          const float4 x = read_x4(t, s, local_seg, q);
+          const float4 x = read_x4(t, s, q);
 #pragma unroll
           for (int o = 0; o < Outs; ++o) {
             float acc_s = acc[o][t];
@@ -940,10 +890,11 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
     }
   };
   if constexpr (std::is_same_v<D, Fp8ScaledSplit> && Depth == 1) {
-    // Low-register FP8 path: keep packed uint4 codes (16 regs for Outs=4
-    // instead of 64 floats) and unpack 4 values at a time per x float4 chunk,
-    // hoisting per-tensor / per-projection scales out of the k loop. Exact
-    // same fmaf sequence per (o, t), bit for bit.
+    // Low-register 2-stage pipelined FP8 path: keep packed uint4 codes (2
+    // stages ahead: seg+32, seg+64; 128 B/lane in flight for Outs=4) and
+    // unpack 4 values at a time per x float4 chunk, hoisting per-tensor /
+    // per-projection scales out of the k loop. Exact same fmaf sequence per
+    // (o, t), bit for bit.
     const std::uint32_t per_projection = a.w.rows_per_scale;
     const std::uint32_t block_rows = a.w.scale_row_bytes;
     const std::uint32_t block_cols = a.w.pad;
@@ -951,54 +902,50 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
     const bool block128 = (!per_tensor && block_rows == 128U && block_cols == 128U &&
                            (per_projection & 127U) == 0U && (a.w.k & 127U) == 0U);
     if (per_tensor || block128) {
-      const std::uint8_t* wdata[Outs];
-      const float* wscale_row[Outs];
-      float tensor_s[Outs];
       const std::uint32_t grid_cols = a.w.k >> 7U;
+      const auto* const scales_f = reinterpret_cast<const float*>(a.w.scales);
+      const auto load_fp8 = [&](int o, std::uint32_t s) -> uint4 {
+        const std::uint8_t* ptr = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.k) +
+                                  (static_cast<std::uint64_t>(s) * kSegment);
+        return cold ? LoadStream128(ptr) : __ldg(reinterpret_cast<const uint4*>(ptr));
+      };
+      uint4 cur_raw[Outs];
+      uint4 nxt1_raw[Outs];
+      if (lane < segs) {
 #pragma unroll
-      for (int o = 0; o < Outs; ++o) {
-        wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.k);
-        if (per_tensor) {
-          const std::uint32_t proj = row[o] < per_projection ? 0U : (row[o] / per_projection);
-          tensor_s[o] = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
-          wscale_row[o] = nullptr;
-        } else {
-          tensor_s[o] = 0.0f;
-          wscale_row[o] = reinterpret_cast<const float*>(a.w.scales) +
-                          (static_cast<std::uint64_t>(row[o] >> 7U) * grid_cols);
+        for (int o = 0; o < Outs; ++o) cur_raw[o] = load_fp8(o, lane);
+        if (lane + 32U < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) nxt1_raw[o] = load_fp8(o, lane + 32U);
         }
       }
-      uint4 cur_raw[Outs];
-      float cur_sc[Outs];
-      if (active && lane < segs) {
-        const std::uint32_t init_col_blk = (lane * kSegment) >> 7U;
+      for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
+        const std::uint32_t pref_seg = seg + 64U;
+        uint4 nxt2_raw[Outs];
+        if (pref_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) nxt2_raw[o] = load_fp8(o, pref_seg);
+        }
+        const std::uint32_t col_blk = (seg * kSegment) >> 7U;
+        float cur_sc[Outs];
 #pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          const std::uint8_t* ptr = wdata[o] + (static_cast<std::uint64_t>(lane) * kSegment);
-          cur_raw[o] = cold ? LoadStream128(ptr) : Load16(ptr);
-          cur_sc[o] = per_tensor ? tensor_s[o] : __ldg(wscale_row[o] + init_col_blk);
-        }
-      }
-      run_tiles([&](std::uint32_t seg, std::uint32_t local_seg) {
-        const std::uint32_t next_seg = seg + 32U;
-        uint4 nxt_raw[Outs];
-        float nxt_sc[Outs];
-        if (next_seg < segs) {
-          const std::uint32_t nxt_col_blk = (next_seg * kSegment) >> 7U;
-#pragma unroll
-          for (int o = 0; o < Outs; ++o) {
-            const std::uint8_t* ptr = wdata[o] + (static_cast<std::uint64_t>(next_seg) * kSegment);
-            nxt_raw[o] = cold ? LoadStream128(ptr) : Load16(ptr);
-            nxt_sc[o] = per_tensor ? tensor_s[o] : __ldg(wscale_row[o] + nxt_col_blk);
+          if (per_tensor) {
+            const std::uint32_t proj = row[o] < per_projection ? 0U : (row[o] / per_projection);
+            cur_sc[o] = __ldg(&scales_f[proj]);
+          } else {
+            const std::uint64_t sidx =
+                (static_cast<std::uint64_t>(row[o] >> 7U) * grid_cols) + col_blk;
+            cur_sc[o] = __ldg(&scales_f[sidx]);
           }
         }
-#pragma unroll
+#pragma unroll 1
         for (int q = 0; q < 4; ++q) {
           float4 xv[Cols];
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
-              xv[t] = read_x4(t, seg, local_seg, q);
+              xv[t] = read_x4(t, seg, q);
             }
           }
 #pragma unroll
@@ -1021,36 +968,59 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
             }
           }
         }
-        if (next_seg < segs) {
+        if (seg + 32U < segs) {
 #pragma unroll
-          for (int o = 0; o < Outs; ++o) {
-            cur_raw[o] = nxt_raw[o];
-            cur_sc[o] = nxt_sc[o];
-          }
+          for (int o = 0; o < Outs; ++o) cur_raw[o] = nxt1_raw[o];
         }
-      });
+        if (pref_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) nxt1_raw[o] = nxt2_raw[o];
+        }
+      }
     } else {
-      run_tiles([&](std::uint32_t seg, std::uint32_t local_seg) {
+      const std::uint32_t grid_rows =
+          (per_projection / block_rows) + (per_projection % block_rows != 0U);
+      const std::uint32_t grid_cols = (a.w.k / block_cols) + (a.w.k % block_cols != 0U);
+      const bool aligned_cols = (block_cols & (kSegment - 1U)) == 0U;
+      for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
+        const std::uint32_t col0 = seg * kSegment;
+#pragma unroll
         for (int o = 0; o < Outs; ++o) {
-          Values wo;
-          D::Load(a.w, row[o], seg, wo);
+          const uint4 raw = Load16(a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.k) + col0);
+          const std::uint32_t proj = row[o] < per_projection ? 0U : (row[o] / per_projection);
+          const std::uint32_t local_row = row[o] - (proj * per_projection);
+          const std::uint32_t grid_row = (proj * grid_rows) + (local_row / block_rows);
+          const float* row_scales = reinterpret_cast<const float*>(a.w.scales) +
+                                    (static_cast<std::uint64_t>(grid_row) * grid_cols);
+#pragma unroll 1
+          for (int q = 0; q < 4; ++q) {
+            const std::uint32_t word = q == 0 ? raw.x : (q == 1 ? raw.y : (q == 2 ? raw.z : raw.w));
+            float w4[4];
+            if (aligned_cols) {
+              UnpackE4m3x4(word, __ldg(row_scales + (col0 / block_cols)), w4);
+            } else {
+              UnpackE4m3x4(word, 1.0f, w4);
+              const std::uint32_t c0 = col0 + (static_cast<std::uint32_t>(q) * 4U);
 #pragma unroll
-          for (int t = 0; t < Cols; ++t) {
-            if (static_cast<std::uint32_t>(t) < a.rows) {
+              for (int i = 0; i < 4; ++i) {
+                w4[i] *= __ldg(row_scales + ((c0 + static_cast<std::uint32_t>(i)) / block_cols));
+              }
+            }
 #pragma unroll
-              for (int q = 0; q < 4; ++q) {
-                const float4 x = read_x4(t, seg, local_seg, q);
+            for (int t = 0; t < Cols; ++t) {
+              if (static_cast<std::uint32_t>(t) < a.rows) {
+                const float4 x = read_x4(t, seg, q);
                 float s = acc[o][t];
-                s = fmaf(wo[4 * q], x.x, s);
-                s = fmaf(wo[(4 * q) + 1], x.y, s);
-                s = fmaf(wo[(4 * q) + 2], x.z, s);
-                s = fmaf(wo[(4 * q) + 3], x.w, s);
+                s = fmaf(w4[0], x.x, s);
+                s = fmaf(w4[1], x.y, s);
+                s = fmaf(w4[2], x.z, s);
+                s = fmaf(w4[3], x.w, s);
                 acc[o][t] = s;
               }
             }
           }
         }
-      });
+      }
     }
   } else if constexpr ((std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms>) &&
                        Depth == 1) {
@@ -1075,7 +1045,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
     };
     uint4 cur_raw[Outs];
     float cur_sc[Outs];
-    if (active && lane < segs) {
+    if (lane < segs) {
 #pragma unroll
       for (int o = 0; o < Outs; ++o) {
         const std::uint8_t* ptr = wdata[o] + (lane * 16U);
@@ -1083,7 +1053,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
         cur_sc[o] = load_scale(o, lane);
       }
     }
-    run_tiles([&](std::uint32_t seg, std::uint32_t local_seg) {
+    for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
       const std::uint32_t next_seg = seg + 32U;
       uint4 nxt_raw[Outs];
       float nxt_sc[Outs];
@@ -1101,7 +1071,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
 #pragma unroll
         for (int t = 0; t < Cols; ++t) {
           if (static_cast<std::uint32_t>(t) < a.rows) {
-            xv[t] = read_x4(t, seg, local_seg, q);
+            xv[t] = read_x4(t, seg, q);
           }
         }
 #pragma unroll
@@ -1131,7 +1101,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
           cur_sc[o] = nxt_sc[o];
         }
       }
-    });
+    }
   } else if constexpr (std::is_same_v<D, Q8_0Blocks> && Depth == 1) {
     // Low-register double-buffered Q8_0 path: keep packed uint4 int8 codes
     // (16 regs for Outs=4 instead of 64 floats) and float scales, sharing
@@ -1162,11 +1132,11 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
     };
     uint4 cur_q[Outs];
     float cur_d[Outs];
-    if (active && lane < segs) {
+    if (lane < segs) {
 #pragma unroll
       for (int o = 0; o < Outs; ++o) load_q8(wdata[o], lane, cur_q[o], cur_d[o]);
     }
-    run_tiles([&](std::uint32_t seg, std::uint32_t local_seg) {
+    for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
       const std::uint32_t next_seg = seg + 32U;
       uint4 nxt_q[Outs];
       float nxt_d[Outs];
@@ -1180,7 +1150,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
 #pragma unroll
         for (int t = 0; t < Cols; ++t) {
           if (static_cast<std::uint32_t>(t) < a.rows) {
-            xv[t] = read_x4(t, seg, local_seg, q);
+            xv[t] = read_x4(t, seg, q);
           }
         }
 #pragma unroll
@@ -1212,68 +1182,72 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
           cur_d[o] = nxt_d[o];
         }
       }
-    });
+    }
   } else if constexpr (std::is_same_v<D, Nvfp4Split>) {
+    static_assert(Outs <= 4);
     // Low-register 2-stage pipelined NVFP4 split path: keep packed uint2 codes
     // and UE4M3 scale byte in registers with 2 stages ahead (seg+32, seg+64;
     // 64 B/lane in flight for Outs=4), hardware FP8->F16 UE4M3 decode, and
     // unpack 4 values per x float4 chunk. Exact same fmaf order per (o, t).
-    const std::uint8_t* wdata[Outs];
-    const std::uint8_t* wscale[Outs];
     const std::uint64_t nblocks = a.w.k / kNvfp4Block;
-#pragma unroll
-    for (int o = 0; o < Outs; ++o) {
-      wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes);
-      wscale[o] = a.w.scales + (static_cast<std::uint64_t>(row[o]) * nblocks);
-    }
-    uint2 cur_c[Outs];
-    std::uint32_t cur_s[Outs];
-    uint2 nxt1_c[Outs];
-    std::uint32_t nxt1_s[Outs];
-    if (active && lane < segs) {
+    const auto load_nvfp4_code = [&](int o, std::uint32_t s) -> uint2 {
+      const std::uint8_t* ptr =
+          a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes) + (s * 8U);
+      return cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
+    };
+    const auto load_nvfp4_scales = [&](std::uint32_t s) -> std::uint32_t {
+      std::uint32_t packed = 0U;
 #pragma unroll
       for (int o = 0; o < Outs; ++o) {
-        const std::uint8_t* ptr = wdata[o] + (lane * 8U);
-        cur_c[o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
-        cur_s[o] = cold ? LoadStream8(wscale[o] + lane) : Byte(wscale[o] + lane);
+        const std::uint32_t sb =
+            __ldg(a.w.scales + (static_cast<std::uint64_t>(row[o]) * nblocks) + s);
+        packed |= sb << (8U * static_cast<std::uint32_t>(o));
       }
+      return packed;
+    };
+    uint2 cur_c[Outs];
+    std::uint32_t cur_s = 0U;
+    uint2 nxt1_c[Outs];
+    std::uint32_t nxt1_s = 0U;
+    if (lane < segs) {
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) cur_c[o] = load_nvfp4_code(o, lane);
+      cur_s = load_nvfp4_scales(lane);
       if (lane + 32U < segs) {
 #pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          const std::uint8_t* ptr = wdata[o] + ((lane + 32U) * 8U);
-          nxt1_c[o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
-          nxt1_s[o] = cold ? LoadStream8(wscale[o] + lane + 32U) : Byte(wscale[o] + lane + 32U);
-        }
+        for (int o = 0; o < Outs; ++o) nxt1_c[o] = load_nvfp4_code(o, lane + 32U);
+        nxt1_s = load_nvfp4_scales(lane + 32U);
       }
     }
-    run_tiles([&](std::uint32_t seg, std::uint32_t local_seg) {
+    for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
       const std::uint32_t pref_seg = seg + 64U;
       uint2 nxt2_c[Outs];
-      std::uint32_t nxt2_s[Outs];
+      std::uint32_t nxt2_s = 0U;
       if (pref_seg < segs) {
 #pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          const std::uint8_t* ptr = wdata[o] + (pref_seg * 8U);
-          nxt2_c[o] = cold ? LoadStream64(ptr) : __ldg(reinterpret_cast<const uint2*>(ptr));
-          nxt2_s[o] = cold ? LoadStream8(wscale[o] + pref_seg) : Byte(wscale[o] + pref_seg);
-        }
+        for (int o = 0; o < Outs; ++o) nxt2_c[o] = load_nvfp4_code(o, pref_seg);
+        nxt2_s = load_nvfp4_scales(pref_seg);
       }
 #if defined(LLMP_PRECISION_E2M1_CVT)
       __half2 sc[Outs];
 #pragma unroll
-      for (int o = 0; o < Outs; ++o) sc[o] = Ue4m3Half2(cur_s[o]);
+      for (int o = 0; o < Outs; ++o) {
+        sc[o] = Ue4m3Half2((cur_s >> (8U * static_cast<std::uint32_t>(o))) & 0xFFU);
+      }
 #else
       float sc[Outs];
 #pragma unroll
-      for (int o = 0; o < Outs; ++o) sc[o] = Ue4m3(cur_s[o]);
+      for (int o = 0; o < Outs; ++o) {
+        sc[o] = Ue4m3((cur_s >> (8U * static_cast<std::uint32_t>(o))) & 0xFFU);
+      }
 #endif
-#pragma unroll
+#pragma unroll 1
       for (int q = 0; q < 4; ++q) {
         float4 xv[Cols];
 #pragma unroll
         for (int t = 0; t < Cols; ++t) {
           if (static_cast<std::uint32_t>(t) < a.rows) {
-            xv[t] = read_x4(t, seg, local_seg, q);
+            xv[t] = read_x4(t, seg, q);
           }
         }
 #pragma unroll
@@ -1306,19 +1280,15 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
       }
       if (seg + 32U < segs) {
 #pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          cur_c[o] = nxt1_c[o];
-          cur_s[o] = nxt1_s[o];
-        }
+        for (int o = 0; o < Outs; ++o) cur_c[o] = nxt1_c[o];
+        cur_s = nxt1_s;
       }
       if (pref_seg < segs) {
 #pragma unroll
-        for (int o = 0; o < Outs; ++o) {
-          nxt1_c[o] = nxt2_c[o];
-          nxt1_s[o] = nxt2_s[o];
-        }
+        for (int o = 0; o < Outs; ++o) nxt1_c[o] = nxt2_c[o];
+        nxt1_s = nxt2_s;
       }
-    });
+    }
   } else if constexpr (std::is_same_v<D, AffineSplit> && Depth == 1) {
     // Low-register 4-bit affine path: keep packed uint2 codes (8 regs for
     // Outs=4 instead of 64 floats), hoist format metadata out of the k loop,
@@ -1333,7 +1303,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
       const std::uint32_t gshift =
           pow2_group ? (static_cast<std::uint32_t>(__ffs(a.w.group) - 1) - 4U) : 0U;
       constexpr std::uint32_t kMagic = 0x64006400U;
-      run_tiles([&](std::uint32_t seg, std::uint32_t local_seg) {
+      for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
         const std::uint32_t g = pow2_group ? (seg >> gshift) : ((seg * kSegment) / a.w.group);
         uint2 raw[Outs];
         float sc[Outs];
@@ -1393,7 +1363,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
 #pragma unroll
           for (int t = 0; t < Cols; ++t) {
             if (static_cast<std::uint32_t>(t) < a.rows) {
-              xv[t] = read_x4(t, seg, local_seg, q);
+              xv[t] = read_x4(t, seg, q);
             }
           }
 #pragma unroll
@@ -1439,86 +1409,41 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
             }
           }
         }
-      });
+      }
     } else {
-      run_tiles([&](std::uint32_t seg, std::uint32_t local_seg) {
+      for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
         Values w[Outs];
 #pragma unroll
         for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], seg, w[o]);
-        accumulate(seg, local_seg, w);
-      });
+        accumulate(seg, w);
+      }
     }
   } else {
     // Depth: a lane's next segments' weights loaded before any is summed (the
     // pipelined form's), each row's sums still in k order.
-    if constexpr (kCoopX) {
-      for (std::uint32_t tile_seg0 = 0; tile_seg0 < segs; tile_seg0 += kCoopXTileSegs) {
-        if (tile_seg0 > 0U) __syncthreads();
-        load_x_tile(tile_seg0);
-        if (!active) continue;
-        if constexpr (Depth == 2) {
-          if (tile_seg0 + 32U + lane < segs) {
-            Values w[2][Outs];
+    std::uint32_t seg = lane;
+    if constexpr (Depth > 1) {
+      for (; seg + (32U * (Depth - 1)) < segs; seg += 32U * Depth) {
+        Values w[Depth][Outs];
 #pragma unroll
-            for (int u = 0; u < 2; ++u) {
+        for (int u = 0; u < Depth; ++u) {
 #pragma unroll
-              for (int o = 0; o < Outs; ++o)
-                D::Load(a.w, row[o], tile_seg0 + (32U * static_cast<std::uint32_t>(u)) + lane,
-                        w[u][o]);
-            }
-#pragma unroll
-            for (int u = 0; u < 2; ++u) {
-              const std::uint32_t local_seg = (32U * static_cast<std::uint32_t>(u)) + lane;
-              accumulate(tile_seg0 + local_seg, local_seg, w[u]);
-            }
-          } else if (tile_seg0 + lane < segs) {
-            Values w[Outs];
-#pragma unroll
-            for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], tile_seg0 + lane, w[o]);
-            accumulate(tile_seg0 + lane, lane, w);
-          }
-        } else {
-#pragma unroll
-          for (int pass = 0; pass < 2; ++pass) {
-            const std::uint32_t local_seg = (static_cast<std::uint32_t>(pass) * 32U) + lane;
-            const std::uint32_t s = tile_seg0 + local_seg;
-            if (s < segs) {
-              Values w[Outs];
-#pragma unroll
-              for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], s, w[o]);
-              accumulate(s, local_seg, w);
-            }
-          }
+          for (int o = 0; o < Outs; ++o)
+            D::Load(a.w, row[o], seg + (32U * static_cast<std::uint32_t>(u)), w[u][o]);
         }
+#pragma unroll
+        for (int u = 0; u < Depth; ++u)
+          accumulate(seg + (32U * static_cast<std::uint32_t>(u)), w[u]);
       }
-    } else {
-      std::uint32_t seg = lane;
-      if constexpr (Depth > 1) {
-        for (; seg + (32U * (Depth - 1)) < segs; seg += 32U * Depth) {
-          Values w[Depth][Outs];
+    }
+    for (; seg < segs; seg += 32U) {
+      Values w[Outs];
 #pragma unroll
-          for (int u = 0; u < Depth; ++u) {
-#pragma unroll
-            for (int o = 0; o < Outs; ++o)
-              D::Load(a.w, row[o], seg + (32U * static_cast<std::uint32_t>(u)), w[u][o]);
-          }
-#pragma unroll
-          for (int u = 0; u < Depth; ++u)
-            accumulate(seg + (32U * static_cast<std::uint32_t>(u)), 0U, w[u]);
-        }
-      }
-      for (; seg < segs; seg += 32U) {
-        Values w[Outs];
-#pragma unroll
-        for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], seg, w[o]);
-        accumulate(seg, 0U, w);
-      }
+      for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], seg, w[o]);
+      accumulate(seg, w);
     }
   }
   DecodePdlLc();
-  if constexpr (kCoopX) {
-    if (!active) return;
-  }
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
     const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
@@ -2639,14 +2564,6 @@ Status LaunchStagedAtoms(const Args& a, Stream stream) {
                          block, AtomPadDiagnostic(), s, a, what);
   }
   const std::uint64_t scale_bytes = StagedBytes<D>(a.w.k, kSpan, Regions);
-  if constexpr (Cols == 4 && Depth <= 2) {
-    if ((Regions == 1 || a.x2 == nullptr || a.x2 == a.x) &&
-        (scale_bytes + kCoopXBytes) <= BlockSharedBytes()) {
-      return LaunchWithPdl(StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth, true, true>,
-                           grid, block, static_cast<std::size_t>(scale_bytes + kCoopXBytes), s, a,
-                           what);
-    }
-  }
   return LaunchWithPdl(StagedAtomsKernel<D, kSpan, Cols, Outs, Regions, Depth, true, false>, grid,
                        block, static_cast<std::size_t>(scale_bytes), s, a, what);
 }
