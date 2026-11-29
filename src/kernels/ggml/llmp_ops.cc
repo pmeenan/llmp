@@ -25,6 +25,7 @@
 #include "kernels/ggml/outa.h"
 #include "kernels/ggml/qhead.h"
 #include "kernels/ggml/rounded_index_score.h"
+#include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
@@ -4985,6 +4986,74 @@ std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
   }
   if (!Disjoint(node, blocks, false)) {
     return Rejected("llmp.qsa.pool's marker overlaps the block keys");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckQsaOwnersPoolStore(
+    std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 4 || (nodes.size() & 1U) != 0U) {
+    return Rejected("llmp.qsa.owners_pool_store needs 2..16 store/pool pairs");
+  }
+  const std::size_t n = nodes.size() / 2;
+  if (n < 2 || n > kQsaOwnersPoolStoreMax) {
+    return Rejected("llmp.qsa.owners_pool_store supports 2..16 owners");
+  }
+  const auto stores = nodes.first(n);
+  const auto pools = nodes.subspan(n, n);
+  if (auto checked = CheckSetRowsGroup(stores); !checked) return checked;
+  if (auto checked = CheckQsaPoolSchedule(pools[0], false); !checked) return checked;
+  const int d = LlmpOpInt(pools[0], 0);
+  const int ratio = LlmpOpInt(pools[0], 1);
+  const float eps = LlmpOpFloat(pools[0], 3);
+  const float theta_scale = LlmpOpFloat(pools[0], 4);
+  const ggml_tensor* weight0 = pools[0]->src[2];
+  for (std::size_t i = 0; i < n; ++i) {
+    const ggml_tensor* st = stores[i];
+    const ggml_tensor* pl = pools[i];
+    if (i > 0) {
+      if (auto checked = CheckQsaPoolSchedule(pl, false); !checked) return checked;
+    }
+    if (LlmpOpInt(pl, 0) != d || LlmpOpInt(pl, 1) != ratio || LlmpOpInt(pl, 2) != 1 ||
+        LlmpOpFloat(pl, 3) != eps || LlmpOpFloat(pl, 4) != theta_scale ||
+        pl->src[2]->data != weight0->data) {
+      return Rejected(
+          "llmp.qsa.owners_pool_store requires matching 1-row QsaPool parameters and weight");
+    }
+    const ggml_tensor* values = st->src[0];
+    const ggml_tensor* ids = st->src[1];
+    if (st->type != GGML_TYPE_F32 || values->type != GGML_TYPE_F32 || values->ne[0] != d ||
+        values->ne[1] != 1 || values->ne[2] != 1 || values->ne[3] != 1 ||
+        values->nb[0] != sizeof(float) || ids->ne[0] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 ||
+        ids->ne[3] != 1 || (ids->type != GGML_TYPE_I64 && ids->type != GGML_TYPE_I32)) {
+      return Rejected("llmp.qsa.owners_pool_store requires 1-row F32 raw-key stores");
+    }
+    const ggml_tensor* raw = pl->src[0];
+    if (raw->data != st->data || raw->nb[1] != st->nb[1]) {
+      return Rejected("llmp.qsa.owners_pool_store requires each pool to read its paired store");
+    }
+  }
+  for (std::size_t a = 0; a < n; ++a) {
+    const ggml_tensor* out_raw_a = stores[a];
+    const ggml_tensor* out_blk_a = pools[a]->src[1];
+    const ggml_tensor* out_mrk_a = pools[a];
+    for (std::size_t b = a + 1; b < n; ++b) {
+      if (!Disjoint(out_blk_a, pools[b]->src[1], false) || !Disjoint(out_blk_a, stores[b], false) ||
+          !Disjoint(out_raw_a, pools[b]->src[1], false) || !Disjoint(out_mrk_a, pools[b], false) ||
+          !Disjoint(out_mrk_a, pools[b]->src[1], false) || !Disjoint(out_mrk_a, stores[b], false) ||
+          !Disjoint(out_blk_a, pools[b], false) || !Disjoint(out_raw_a, pools[b], false)) {
+        return Rejected("llmp.qsa.owners_pool_store outputs overlap across owners");
+      }
+    }
+    for (std::size_t b = 0; b < n; ++b) {
+      for (const ggml_tensor* in_t :
+           {stores[b]->src[0], stores[b]->src[1], pools[b]->src[2], pools[b]->src[3]}) {
+        if (!Disjoint(out_raw_a, in_t, false) || !Disjoint(out_blk_a, in_t, false) ||
+            !Disjoint(out_mrk_a, in_t, false)) {
+          return Rejected("llmp.qsa.owners_pool_store output overlaps an input");
+        }
+      }
+    }
   }
   return {};
 }

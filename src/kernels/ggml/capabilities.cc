@@ -2151,9 +2151,13 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   // A group-one decode joins owners only where that pays: nowhere measured.
   if (OwnerCommonGroupOneDecodeLoses(kd, vd, rows, q_heads, kv_heads, a.softcap)) return false;
 
+  const std::int64_t padded_mask_rows = (rows + 31) / 32 * 32;
+  const bool exact_mask =
+      mask->ne[1] == 1 &&
+      OwnerCommonExactDecodeMaskSupported(kd, vd, rows, q_heads, kv_heads, a.softcap, a.sinks);
   if (query->ne[3] != p->owners ||
-      static_cast<std::int64_t>(mask->ne[1]) != (rows + 31) / 32 * 32 || mask->ne[2] != 1 ||
-      mask->ne[3] != p->owners)
+      (static_cast<std::int64_t>(mask->ne[1]) != padded_mask_rows && !exact_mask) ||
+      mask->ne[2] != 1 || mask->ne[3] != p->owners)
     return false;
 
   if (query->encoding != Encoding::kF32 || query->layout != Layout::kDense ||

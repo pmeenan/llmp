@@ -363,12 +363,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   // rewrites what earlier steps stored for the blocks they completed, and
   // an implementation may write only the blocks this step completes
   // (llmp.qsa.pool). The selection reads the keys from the cache.
-  std::vector<ir::TensorId> block_keys(segments.size());
+  std::vector<ir::TensorId> stored(segments.size());
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId mine = rows_of(raw, s);
     const ir::TensorId cells = f.step.StoreCells(s, index_cells);
-    const ir::TensorId stored = b.CacheStore(f.State(s, kCacheIndex), mine, cells);
+    stored[s] = b.CacheStore(f.State(s, kCacheIndex), mine, cells);
+    b.SetJoined();
+  }
+  std::vector<ir::TensorId> block_keys(segments.size());
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId blocks_state = f.State(s, kCacheBlocks);
     const CellKey block_cells{.capacity = Desc(b, blocks_state).ne(1),
                               .block = static_cast<std::uint32_t>(d.ratio)};
@@ -378,7 +383,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     const format::Shape cells_shape = Shape({d.idim, blocks * d.ratio});
     const ir::TensorId read =
-        b.View(stored, cells_shape, ViewStrides(4, d.idim * 4, 0, cells_shape), 0);
+        b.View(stored[s], cells_shape, ViewStrides(4, d.idim * 4, 0, cells_shape), 0);
     ir::TensorId keys = b.Pool(
         read, {}, {.ratio = static_cast<std::uint32_t>(d.ratio), .kind = ir::PoolKind::kMean});
     keys = EmitHeadNorm(b, keys, d.eps, w(kIndexerKNorm));

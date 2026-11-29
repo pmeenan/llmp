@@ -4566,6 +4566,100 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       }
       if (emitted_sconv_prep) continue;
     }
+    // Fuse batched 1-row QSA raw-key cache stores (llmp.set_rows.grouped) with
+    // their immediately following N consecutive llmp.qsa.pool steps into one
+    // llmp.qsa.owners_pool_store PDL launch (1 warp per owner).
+    if (impl.name == kSetRowsGroupedName && want.size() >= 2 &&
+        want.size() <= kQsaOwnersPoolStoreMax) {
+      const std::size_t n = want.size();
+      std::vector<ggml_tensor*> chain(want.begin(), want.end());
+      std::vector<std::size_t> origins{i};
+      std::size_t cur = i;
+      bool matched = true;
+      for (std::size_t k = 0; k < n; ++k) {
+        const auto nxt = next_real(cur);
+        if (!nxt || wanted[*nxt].size() != 1 ||
+            registry_.at(plan_.steps[*nxt].implementation).name != kQsaPoolName) {
+          matched = false;
+          break;
+        }
+        chain.push_back(wanted[*nxt][0]);
+        origins.push_back(*nxt);
+        cur = *nxt;
+      }
+      if (matched) {
+        const auto storage_offset = [](const ggml_tensor* t) {
+          std::size_t off = 0;
+          while (t && t->view_src) {
+            off += t->view_offs;
+            t = t->view_src;
+          }
+          return off;
+        };
+        const ggml_tensor* pool0 = chain[n];
+        const int d = LlmpOpInt(pool0, 0);
+        const int ratio = LlmpOpInt(pool0, 1);
+        const float eps = LlmpOpFloat(pool0, 3);
+        const float theta_scale = LlmpOpFloat(pool0, 4);
+        const ggml_tensor* weight0 = pool0->src[2];
+        const ggml_tensor* weight0_root = storage(weight0);
+        const std::size_t weight0_off = storage_offset(weight0);
+        bool ok = d >= 64 && d <= 512 && (d % 32 == 0) && ratio >= 1 && ratio <= 32 &&
+                  std::isfinite(eps) && eps >= 0.0F && std::isfinite(theta_scale) &&
+                  weight0 != nullptr;
+        for (std::size_t k = 0; k < n && ok; ++k) {
+          const ggml_tensor* st = chain[k];
+          const ggml_tensor* pl = chain[n + k];
+          if (st->op != GGML_OP_SET_ROWS || st->type != GGML_TYPE_F32 || st->src[0] == nullptr ||
+              st->src[1] == nullptr || st->src[0]->type != GGML_TYPE_F32 ||
+              st->src[0]->ne[0] != d || st->src[0]->ne[1] != 1 || st->src[0]->ne[2] != 1 ||
+              st->src[0]->ne[3] != 1 || st->src[0]->nb[0] != sizeof(float) ||
+              st->src[1]->ne[0] != 1 || st->src[1]->ne[1] != 1 || st->src[1]->ne[2] != 1 ||
+              st->src[1]->ne[3] != 1 ||
+              (st->src[1]->type != GGML_TYPE_I64 && st->src[1]->type != GGML_TYPE_I32) ||
+              pl->op != GGML_OP_CUSTOM || LlmpOpOf(pl) != LlmpOp::kQsaPool ||
+              LlmpOpInt(pl, 0) != d || LlmpOpInt(pl, 1) != ratio || LlmpOpInt(pl, 2) != 1 ||
+              LlmpOpFloat(pl, 3) != eps || LlmpOpFloat(pl, 4) != theta_scale ||
+              pl->src[0] == nullptr || pl->src[1] == nullptr || pl->src[2] == nullptr ||
+              pl->src[3] == nullptr || storage(pl->src[0]) != storage(st) ||
+              storage_offset(pl->src[0]) != storage_offset(st) || pl->src[0]->nb[1] != st->nb[1] ||
+              storage(pl->src[2]) != weight0_root || storage_offset(pl->src[2]) != weight0_off) {
+            ok = false;
+          }
+        }
+        for (std::size_t a = 0; a < n && ok; ++a) {
+          const ggml_tensor* out_raw_a = chain[a];
+          const ggml_tensor* out_blk_a = chain[n + a]->src[1];
+          const ggml_tensor* out_mrk_a = chain[n + a];
+          for (std::size_t b = a + 1; b < n && ok; ++b) {
+            if (overlaps(out_raw_a, chain[b], false) ||
+                overlaps(out_blk_a, chain[n + b]->src[1], false) ||
+                overlaps(out_blk_a, chain[b], false) ||
+                overlaps(out_raw_a, chain[n + b]->src[1], false) ||
+                overlaps(out_mrk_a, chain[n + b], false) ||
+                overlaps(out_mrk_a, chain[n + b]->src[1], false) ||
+                overlaps(out_mrk_a, chain[b], false) || overlaps(out_blk_a, chain[n + b], false) ||
+                overlaps(out_raw_a, chain[n + b], false)) {
+              ok = false;
+            }
+          }
+          for (std::size_t b = 0; b < n && ok; ++b) {
+            for (const ggml_tensor* in_t :
+                 {chain[b]->src[0], chain[b]->src[1], chain[n + b]->src[2], chain[n + b]->src[3]}) {
+              if (overlaps(out_raw_a, in_t, false) || overlaps(out_blk_a, in_t, false) ||
+                  overlaps(out_mrk_a, in_t, false)) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        }
+        if (ok) {
+          if (auto e = emit(kQsaOwnersPoolStoreName, std::move(chain), origins); !e) return e;
+          continue;
+        }
+      }
+    }
     // Fuse [ggml.rms_norm] -> [ggml.mul(head_weight)] -> llmp.l2_clip ->
     // [ggml.scale(post_scale)] -> [ggml.mul(row_scale)] into one L2ClipKernel pass.
     if (want.size() == 1 &&
@@ -9995,6 +10089,14 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (!measuring) {
         std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
         valid = CheckShortConvKvPrep(cnodes);
+      }
+    } else if (step.implementation == kQsaOwnersPoolStoreName) {
+      if (step.nodes.size() < 4 || step.nodes.size() > 2 * kQsaOwnersPoolStoreMax ||
+          (step.nodes.size() & 1U) != 0U)
+        return Refused("a qsa-owners-pool-store step without 2..16 store/pool pairs");
+      if (!measuring) {
+        std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+        valid = CheckQsaOwnersPoolStore(cnodes);
       }
     } else if (step.implementation == kRmsNormMulMoeQuantizeName) {
       if (step.nodes.size() != 3)

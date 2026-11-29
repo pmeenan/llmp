@@ -474,6 +474,7 @@ inline int OwnerD256SplitKGroup(const FlashAttnOwners& in) {
   }
   const std::int64_t ratio = in.q->ne[2] / kv_heads;
   if (d == 512 && ratio == 8) return 8;
+  if (d == 256 && ratio == 12) return 12;
   if (d == 256 && ratio == 6) return 6;
   if (ratio == 4) return 4;
   if (ratio == 2) return 2;
@@ -487,13 +488,15 @@ inline int GroupSplitKCount(int nsm, int kvheads, int owners, int cells, int hea
   const int owners_eff = (head_dim == 256 && group == 2 && owners <= 4) ? 2 : owners;
   const int tiles = std::max(1, kvheads * owners_eff);
   // Target ~1 block/SM (8 warps/SM, 24 KiB 3-stage 4-token SMEM) for D=512
-  // Group=8, ~10 warps/SM across the 2-owner canonical cohort (5 warps/SM at
+  // Group=8, ~2 blocks/SM (24 warps/SM, 0 SMEM) for D=256 Group=12,
+  // ~10 warps/SM across the 2-owner canonical cohort (5 warps/SM at
   // C1, 10 at C2, 20 at C4) for the 1-warp-both-heads D=256 Group=2 kernel,
   // and ~4 blocks/SM otherwise; snap splits to a multiple of
   // nsm / gcd(nsm, tiles) for zero wave tail.
-  const int target = (head_dim == 512 && group == 8)   ? nsm
-                     : (head_dim == 256 && group == 2) ? (nsm * 10)
-                                                       : (nsm * 4);
+  const int target = (head_dim == 512 && group == 8)    ? nsm
+                     : (head_dim == 256 && group == 12) ? (nsm * 2)
+                     : (head_dim == 256 && group == 2)  ? (nsm * 10)
+                                                        : (nsm * 4);
   const int max_splits = (head_dim == 512 && group == 8) ? 48 : kGroup4MaxSplits;
   const int by_cells = std::max(1, cells / kGroup4SplitBatch);
   const int limit = std::min(max_splits, by_cells);
@@ -629,8 +632,16 @@ __global__ void __launch_bounds__(256, 2) flash_attn_owner_d512_g8_splitk_f16(
   float m = -INFINITY;
   float l = 0.0f;
 
-  const char* k_head = bases.k[owner] + (static_cast<std::int64_t>(kv_head) * k_nb2);
-  const char* v_head = bases.v[owner] + (static_cast<std::int64_t>(kv_head) * v_nb2);
+  const char* k_base = (owner == 0)   ? bases.k[0]
+                       : (owner == 1) ? bases.k[1]
+                       : (owner == 2) ? bases.k[2]
+                                      : bases.k[3];
+  const char* v_base = (owner == 0)   ? bases.v[0]
+                       : (owner == 1) ? bases.v[1]
+                       : (owner == 2) ? bases.v[2]
+                                      : bases.v[3];
+  const char* k_head = k_base + (static_cast<std::int64_t>(kv_head) * k_nb2);
+  const char* v_head = v_base + (static_cast<std::int64_t>(kv_head) * v_nb2);
 
   std::uint64_t l2_evict_policy = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -850,7 +861,7 @@ __device__ __forceinline__ uint4 LoadUint4L2Stream(const uint4* ptr, std::uint64
 }
 
 template <int D, int Group, bool Softcap, bool Bounded>
-__global__ void __launch_bounds__(Group * 32, (D == 512 && Group >= 8) ? 2 : (Group <= 4 ? 6 : 4))
+__global__ void __launch_bounds__(Group * 32, (Group >= 8) ? 2 : (Group <= 4 ? 6 : 4))
     flash_attn_owner_group_splitk_f16(
         const char* q_ptr, llmp_fattn_owner::OwnerRootBases<Bounded> bases, const char* mask_ptr,
         const int* range_ptr, float* dst_ptr, float* partial_o, float2* partial_ml, float scale,
@@ -971,8 +982,16 @@ __global__ void __launch_bounds__(Group * 32, (D == 512 && Group >= 8) ? 2 : (Gr
   float m = -INFINITY;
   float l = 0.0f;
 
-  const char* k_head = bases.k[owner] + (static_cast<std::int64_t>(kv_head) * k_nb2);
-  const char* v_head = bases.v[owner] + (static_cast<std::int64_t>(kv_head) * v_nb2);
+  const char* k_base = (owner == 0)   ? bases.k[0]
+                       : (owner == 1) ? bases.k[1]
+                       : (owner == 2) ? bases.k[2]
+                                      : bases.k[3];
+  const char* v_base = (owner == 0)   ? bases.v[0]
+                       : (owner == 1) ? bases.v[1]
+                       : (owner == 2) ? bases.v[2]
+                                      : bases.v[3];
+  const char* k_head = k_base + (static_cast<std::int64_t>(kv_head) * k_nb2);
+  const char* v_head = v_base + (static_cast<std::int64_t>(kv_head) * v_nb2);
 
   std::uint64_t l2_evict_policy = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1277,7 +1296,9 @@ __global__ void __launch_bounds__(128)
         reinterpret_cast<std::uintptr_t>(partial_ml + base_slot + static_cast<std::size_t>(splits));
     if (ml_start == reinterpret_cast<std::uintptr_t>(partial_ml + base_slot)) {
       for (std::uintptr_t p = ml_start; p + 128U <= ml_end; p += 128U) {
-        asm volatile("discard.global.L2 [%0], 128;" : : "l"(reinterpret_cast<const void*>(p))
+        asm volatile("discard.global.L2 [%0], 128;"
+                     :
+                     : "l"(reinterpret_cast<const void*>(p))
                      : "memory");
       }
     }
@@ -1408,8 +1429,16 @@ __global__ void __launch_bounds__(32, 12) flash_attn_owner_d256_g2_splitk_f16(
   float m1 = -INFINITY;
   float l1 = 0.0f;
 
-  const char* k_head = bases.k[owner] + (static_cast<std::int64_t>(kv_head) * k_nb2);
-  const char* v_head = bases.v[owner] + (static_cast<std::int64_t>(kv_head) * v_nb2);
+  const char* k_base = (owner == 0)   ? bases.k[0]
+                       : (owner == 1) ? bases.k[1]
+                       : (owner == 2) ? bases.k[2]
+                                      : bases.k[3];
+  const char* v_base = (owner == 0)   ? bases.v[0]
+                       : (owner == 1) ? bases.v[1]
+                       : (owner == 2) ? bases.v[2]
+                                      : bases.v[3];
+  const char* k_head = k_base + (static_cast<std::int64_t>(kv_head) * k_nb2);
+  const char* v_head = v_base + (static_cast<std::int64_t>(kv_head) * v_nb2);
 
   std::uint64_t l2_evict_policy = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1780,10 +1809,10 @@ void QueueGroupSplitK(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
         dim3(static_cast<unsigned>(Group), static_cast<unsigned>(kvheads),
              static_cast<unsigned>(owners)),
         dim3(static_cast<unsigned>(D / 4), 1U, 1U), 0, stream);
-    ggml_cuda_kernel_launch(
-        flash_attn_owner_group_reduce_f16<D, Group>, reduce_params, partial_o.ptr, partial_ml.ptr,
-        static_cast<float*>(in.output->data), kvheads, splits,
-        static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[3]));
+    ggml_cuda_kernel_launch(flash_attn_owner_group_reduce_f16<D, Group>, reduce_params,
+                            partial_o.ptr, partial_ml.ptr, static_cast<float*>(in.output->data),
+                            kvheads, splits, static_cast<std::int32_t>(in.output->nb[1]),
+                            static_cast<std::int32_t>(in.output->nb[3]));
     CUDA_CHECK(cudaGetLastError());
   }
 }
@@ -1858,12 +1887,15 @@ inline int MqaSplitKCount(int nsm, int owners, int cells, int head_dim,
 }
 
 template <int D, bool KEqV, bool Bounded>
-__global__ void __launch_bounds__(256, 2) flash_attn_owner_mqa_splitk_f16(
-    const char* q_ptr, llmp_fattn_owner::OwnerRootBases<Bounded> bases, const char* mask_ptr,
-    const float* sinks_ptr, const int* range_ptr, float* dst_ptr, float* partial_o,
-    float2* partial_ml, float scale, int splits, int cells, std::int32_t q_nb2, std::int32_t q_nb3,
-    std::int32_t k_nb1, std::int32_t v_nb1, std::int32_t mask_nb3, std::int32_t dst_nb1,
-    std::int32_t dst_nb3) {
+__global__ void __launch_bounds__(256, 2)
+    flash_attn_owner_mqa_splitk_f16(const char* q_ptr,
+                                    llmp_fattn_owner::OwnerRootBases<Bounded> bases,
+                                    const char* mask_ptr, const float* sinks_ptr,
+                                    const int* range_ptr, float* dst_ptr, float* partial_o,
+                                    float2* partial_ml, float scale, int splits, int cells,
+                                    std::int32_t q_nb2, std::int32_t q_nb3, std::int32_t k_nb1,
+                                    std::int32_t v_nb1, std::int32_t mask_nb3, std::int32_t dst_nb1,
+                                    std::int32_t dst_nb3) {
   constexpr int kVec4PerLane = D / 256;            // 1 (D=256) or 2 (D=512)
   constexpr int kHalf2PerLane = kVec4PerLane * 4;  // 4 or 8
   constexpr int kHalf2PerRow = D / 2;
@@ -2010,8 +2042,8 @@ __global__ void __launch_bounds__(256, 2) flash_attn_owner_mqa_splitk_f16(
         if (valid) {
           const char* gptr = k_head + (static_cast<std::int64_t>(c_tok) * k_nb1) + (load_vec * 16);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-          const std::uint32_t sptr =
-              static_cast<std::uint32_t>(__cvta_generic_to_shared(&smem[stage][load_row][load_vec]));
+          const std::uint32_t sptr = static_cast<std::uint32_t>(
+              __cvta_generic_to_shared(&smem[stage][load_row][load_vec]));
           asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sptr),
                        "l"(gptr), "l"(l2_evict_policy));
 #else
@@ -2033,11 +2065,12 @@ __global__ void __launch_bounds__(256, 2) flash_attn_owner_mqa_splitk_f16(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const std::uint32_t sptr = static_cast<std::uint32_t>(
                 __cvta_generic_to_shared(&smem[stage][smem_base_row + (sub * 2)][load_vec]));
-            asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(
-                             sptr),
-                         "l"(gptr), "l"(l2_evict_policy));
+            asm volatile(
+                "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sptr),
+                "l"(gptr), "l"(l2_evict_policy));
 #else
-            smem[stage][smem_base_row + (sub * 2)][load_vec] = *reinterpret_cast<const uint4*>(gptr);
+            smem[stage][smem_base_row + (sub * 2)][load_vec] =
+                *reinterpret_cast<const uint4*>(gptr);
 #endif
           }
         }
@@ -2055,9 +2088,9 @@ __global__ void __launch_bounds__(256, 2) flash_attn_owner_mqa_splitk_f16(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const std::uint32_t sptr = static_cast<std::uint32_t>(
                 __cvta_generic_to_shared(&smem[stage][load_row][load_vec]));
-            asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(
-                             sptr),
-                         "l"(gptr), "l"(l2_evict_policy));
+            asm volatile(
+                "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sptr),
+                "l"(gptr), "l"(l2_evict_policy));
 #else
             smem[stage][load_row][load_vec] = *reinterpret_cast<const uint4*>(gptr);
 #endif
@@ -2072,8 +2105,8 @@ __global__ void __launch_bounds__(256, 2) flash_attn_owner_mqa_splitk_f16(
                              (static_cast<std::int64_t>(c_tok) * (load_is_v ? v_nb1 : k_nb1)) +
                              (load_vec * 16);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-          const std::uint32_t sptr =
-              static_cast<std::uint32_t>(__cvta_generic_to_shared(&smem[stage][load_row][load_vec]));
+          const std::uint32_t sptr = static_cast<std::uint32_t>(
+              __cvta_generic_to_shared(&smem[stage][load_row][load_vec]));
           asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sptr),
                        "l"(gptr), "l"(l2_evict_policy));
 #else
@@ -2280,8 +2313,8 @@ __global__ void __launch_bounds__(256, 2) flash_attn_owner_mqa_splitk_f16(
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const float2 ov = oreg[(v * 4) + i];
-          out[base_h2 + i] = bad ? make_float2(NAN, NAN)
-                                 : make_float2(ov.x * final_scale, ov.y * final_scale);
+          out[base_h2 + i] =
+              bad ? make_float2(NAN, NAN) : make_float2(ov.x * final_scale, ov.y * final_scale);
         }
       }
     };
@@ -3197,8 +3230,16 @@ __global__ void __launch_bounds__(32 * Group) flash_attn_owner_d128_splitk_f16(
   float m = -INFINITY;
   float l = 0.0f;
 
-  const char* k_head = bases.k[owner] + (static_cast<std::int64_t>(kv_head) * k_nb2);
-  const char* v_head = bases.v[owner] + (static_cast<std::int64_t>(kv_head) * v_nb2);
+  const char* k_base = (owner == 0)   ? bases.k[0]
+                       : (owner == 1) ? bases.k[1]
+                       : (owner == 2) ? bases.k[2]
+                                      : bases.k[3];
+  const char* v_base = (owner == 0)   ? bases.v[0]
+                       : (owner == 1) ? bases.v[1]
+                       : (owner == 2) ? bases.v[2]
+                                      : bases.v[3];
+  const char* k_head = k_base + (static_cast<std::int64_t>(kv_head) * k_nb2);
+  const char* v_head = v_base + (static_cast<std::int64_t>(kv_head) * v_nb2);
 
   auto dot_uint2 = [&](uint2 kv) -> float {
     half2 h2[2];
@@ -3751,9 +3792,8 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
     plan.columns = 1;
   } else if (OwnerGrouped(in)) {
     plan.group = kOwnerGroup;
-    plan.columns = (in.q->ne[0] == 256 || in.q->ne[0] == 512)
-                       ? OwnerCommonGrouped8Columns(in.q->ne[1])
-                       : 1;
+    plan.columns =
+        (in.q->ne[0] == 256 || in.q->ne[0] == 512) ? OwnerCommonGrouped8Columns(in.q->ne[1]) : 1;
   } else if (OwnerGrouped4(in)) {
     plan.group = 4;
     plan.columns = OwnerCommonGrouped4Columns(in.q->ne[1]);
@@ -3765,6 +3805,9 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
     plan.columns = in.q->ne[1] <= 8 ? 8 : 32;
   }
   plan.query_tiles = static_cast<int>((in.q->ne[1] + plan.columns - 1) / plan.columns);
+  if (in.mask->ne[1] < plan.columns) {
+    return Rejected("owner common MMA mask has fewer rows than its query tile");
+  }
   plan.gqa = static_cast<int>(in.q->ne[2] / in.k[0]->ne[2]);
   // A tile reads its heads' sinks from its first head (RE-030): whole groups only.
   if (in.sinks != nullptr && plan.gqa % plan.group != 0)
@@ -3968,7 +4011,9 @@ std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& laun
         }
       };
       if (in.q->ne[0] == 256) {
-        if (d256_group == 6) {
+        if (d256_group == 12) {
+          launch_d256.template operator()<256, 12>();
+        } else if (d256_group == 6) {
           launch_d256.template operator()<256, 6>();
         } else if (d256_group == 4) {
           launch_d256.template operator()<256, 4>();

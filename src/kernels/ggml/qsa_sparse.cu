@@ -205,6 +205,115 @@ __global__ void __launch_bounds__(32)
   }
 }
 
+struct QsaOwnerPoolStoreEntry {
+  const float* values;
+  const void* ids;
+  float* raw_cache;
+  __nv_bfloat16* blocks_cache;
+  const std::int32_t* positions;
+  std::int64_t raw_row;
+  int cells;
+  int n_blocks;
+  bool ids_i32;
+};
+
+struct QsaOwnersPoolStoreArgs {
+  QsaOwnerPoolStoreEntry entries[kQsaOwnersPoolStoreMax];
+  const float* weight;
+  int d;
+  int ratio;
+  float eps;
+  float theta_scale;
+};
+static_assert(sizeof(QsaOwnersPoolStoreArgs) <= 4096);
+
+// Batched multi-owner 1-row raw-key cache store fused with completed-block
+// QsaPoolKernel: one warp per owner writes its 1-row F32 raw key into
+// raw_cache[dst_row] and, when that position completes a ratio-cell block,
+// immediately pools, norms, rotates and writes the BF16 block key in place.
+// Each lane writes and reads the same column indices (32 * j + lane), so CUDA
+// per-thread memory order preserves bit-for-bit identity with k_set_rows +
+// QsaPoolKernel with zero barriers or scratch.
+__global__ void __launch_bounds__(32)
+    QsaOwnersPoolStoreKernel(const __grid_constant__ QsaOwnersPoolStoreArgs args) {
+  ggml_cuda_pdl_sync();
+  const unsigned owner = blockIdx.x;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int d = args.d;
+  float* __restrict__ raw_cache = args.entries[owner].raw_cache;
+  const std::int64_t raw_row = args.entries[owner].raw_row;
+  {
+    const float* __restrict__ values = args.entries[owner].values;
+    const void* __restrict__ ids = args.entries[owner].ids;
+    const std::int64_t dst_row =
+        args.entries[owner].ids_i32
+            ? static_cast<std::int64_t>(*static_cast<const std::int32_t*>(ids))
+            : *static_cast<const std::int64_t*>(ids);
+    float* store_dst = raw_cache + (dst_row * raw_row);
+    for (int i = lane; i < d; i += 32) {
+      store_dst[i] = values[i];
+    }
+  }
+
+  const int first = args.entries[owner].positions[0];
+  if (first < 0) {
+    ggml_cuda_pdl_lc();
+    return;
+  }
+  const int ratio = args.ratio;
+  const int b = first / ratio;
+  const std::int64_t end = static_cast<std::int64_t>(first) + 1;
+  const int cells = args.entries[owner].cells;
+  const int n_blocks = args.entries[owner].n_blocks;
+  if (b >= end / ratio || b >= n_blocks ||
+      (static_cast<std::int64_t>(b) + 1) * ratio > static_cast<std::int64_t>(cells)) {
+    ggml_cuda_pdl_lc();
+    return;
+  }
+  const int slots = d / 32;
+  const float theta = static_cast<float>(static_cast<std::int64_t>(b) * ratio) *
+                      powf(args.theta_scale, static_cast<float>(lane));
+  const float c = cosf(theta);
+  const float sn = sinf(theta);
+  const float inverse = 1.0f / static_cast<float>(ratio);
+  const float* src = raw_cache + (static_cast<std::int64_t>(b) * ratio * raw_row);
+  float v[kPoolSlots];
+  float sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kPoolSlots; ++j) {
+    v[j] = 0.0f;
+    if (j < slots) {
+      const int i = (32 * j) + lane;
+      float s = src[i];
+      for (int k = 1; k < ratio; ++k) {
+        s += src[(k * raw_row) + i];
+      }
+      v[j] = s * inverse;
+    }
+    sum = fmaf(v[j], v[j], sum);
+  }
+  const float s = rsqrtf(fmaf(WarpSum(sum), 1.0f / static_cast<float>(d), args.eps));
+  const float* __restrict__ weight = args.weight;
+#pragma unroll
+  for (int j = 0; j < kPoolSlots; ++j) {
+    if (j < slots) {
+      v[j] = (v[j] * s) * weight[(32 * j) + lane];
+    }
+  }
+  const float x0 = v[0];
+  const float x1 = v[1];
+  v[0] = (x0 * c) - (x1 * sn);
+  v[1] = (x0 * sn) + (x1 * c);
+  __nv_bfloat16* dst = args.entries[owner].blocks_cache + (static_cast<std::int64_t>(b) * d);
+#pragma unroll
+  for (int j = 0; j < kPoolSlots; ++j) {
+    if (j < slots) {
+      dst[(32 * j) + lane] = __float2bfloat16_rn(v[j]);
+    }
+  }
+  ggml_cuda_pdl_lc();
+}
+
 // A streaming reduction uses no head-sized register array or dynamic shared
 // memory. Rereading a mean preserves the primitive's cell addition order and
 // avoids allocating a temporary whose lifetime would cross graph capture.
@@ -1433,6 +1542,43 @@ std::expected<void, KernelFailure> RunQsaPool(LaunchContext& launch, ggml_tensor
                             static_cast<const float*>(node->src[2]->data),
                             static_cast<const std::int32_t*>(node->src[3]->data), t, d, ratio,
                             LlmpOpFloat(node, 3), LlmpOpFloat(node, 4));
+  });
+}
+
+std::expected<void, KernelFailure> RunQsaOwnersPoolStore(LaunchContext& launch,
+                                                         std::span<ggml_tensor* const> nodes) {
+  std::array<const ggml_tensor*, 2 * kQsaOwnersPoolStoreMax> checked{};
+  if (nodes.size() > checked.size()) return CheckQsaOwnersPoolStore({});
+  std::copy(nodes.begin(), nodes.end(), checked.begin());
+  if (auto r = CheckQsaOwnersPoolStore({checked.data(), nodes.size()}); !r) return r;
+  const std::size_t n = nodes.size() / 2;
+  const ggml_tensor* pool0 = nodes[n];
+  QsaOwnersPoolStoreArgs args{};
+  args.weight = static_cast<const float*>(pool0->src[2]->data);
+  args.d = LlmpOpInt(pool0, 0);
+  args.ratio = LlmpOpInt(pool0, 1);
+  args.eps = LlmpOpFloat(pool0, 3);
+  args.theta_scale = LlmpOpFloat(pool0, 4);
+  for (std::size_t i = 0; i < n; ++i) {
+    const ggml_tensor* st = nodes[i];
+    const ggml_tensor* pl = nodes[n + i];
+    const ggml_tensor* raw = pl->src[0];
+    const ggml_tensor* blocks = pl->src[1];
+    QsaOwnerPoolStoreEntry& e = args.entries[i];
+    e.values = static_cast<const float*>(st->src[0]->data);
+    e.ids = st->src[1]->data;
+    e.raw_cache = static_cast<float*>(st->data);
+    e.blocks_cache = static_cast<__nv_bfloat16*>(blocks->data);
+    e.positions = static_cast<const std::int32_t*>(pl->src[3]->data);
+    e.raw_row = static_cast<std::int64_t>(raw->nb[1] / sizeof(float));
+    e.cells = static_cast<int>(raw->ne[1]);
+    e.n_blocks = static_cast<int>(blocks->ne[1]);
+    e.ids_i32 = st->src[1]->type == GGML_TYPE_I32;
+  }
+  const unsigned owners = static_cast<unsigned>(n);
+  return launch.Run(base::Bytes(0), [args, owners](ggml_backend_cuda_context& context) {
+    const ggml_cuda_kernel_launch_params params(dim3(owners), dim3(32), 0, context.stream());
+    ggml_cuda_kernel_launch(QsaOwnersPoolStoreKernel, params, args);
   });
 }
 

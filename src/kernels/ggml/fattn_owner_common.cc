@@ -211,7 +211,11 @@ std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwn
   const auto qr_out = static_cast<std::uint64_t>(s.vd * s.q_heads * 4);
   const auto kr = static_cast<std::uint64_t>(s.kd * s.kv_heads * 2);
   const auto vr = static_cast<std::uint64_t>(s.vd * s.kv_heads * 2);
-  const auto mr = static_cast<std::uint64_t>((s.rows + 31) / 32 * 32);
+  const auto padded_mr = static_cast<std::uint64_t>((s.rows + 31) / 32 * 32);
+  const bool exact_mask = in.mask->ne[1] == 1 && OwnerCommonExactDecodeMaskSupported(
+                                                     s.kd, s.vd, s.rows, s.q_heads, s.kv_heads,
+                                                     s.softcap, in.sinks != nullptr);
+  const auto mr = exact_mask ? std::uint64_t{1} : padded_mr;
 
   if (!Shape(in.q, GGML_TYPE_F32,
              {static_cast<std::uint64_t>(s.kd), static_cast<std::uint64_t>(s.rows),

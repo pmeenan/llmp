@@ -13580,14 +13580,16 @@ TEST_F(GgmlExtOpsTest, OwnerCommonD256GroupSplitKDecodeMatchesFp64) {
     std::int64_t cells;
     float softcap;
     int expected_group;
+    std::int64_t mask_rows;
   };
-  for (const Case tc :
-       {Case{8, 4, 4, 512, 0.0F, 2}, Case{8, 4, 4, 512, 50.0F, 2}, Case{16, 4, 2, 256, 0.0F, 4},
-        Case{24, 4, 4, 512, 0.0F, 6}, Case{24, 4, 4, 512, 50.0F, 6}}) {
-    SCOPED_TRACE(std::format("H{} KV{} O{} C{} SC{} G{}", tc.heads, tc.kv_heads, tc.owners,
-                             tc.cells, tc.softcap, tc.expected_group));
+  for (const Case tc : {Case{8, 4, 4, 512, 0.0F, 2, 32}, Case{8, 4, 4, 512, 50.0F, 2, 32},
+                        Case{16, 4, 2, 256, 0.0F, 4, 32}, Case{24, 4, 4, 512, 0.0F, 6, 32},
+                        Case{24, 4, 4, 512, 50.0F, 6, 32}, Case{24, 2, 4, 512, 0.0F, 12, 1},
+                        Case{24, 2, 4, 512, 0.0F, 12, 32}}) {
+    SCOPED_TRACE(std::format("H{} KV{} O{} C{} SC{} G{} MR{}", tc.heads, tc.kv_heads, tc.owners,
+                             tc.cells, tc.softcap, tc.expected_group, tc.mask_rows));
     constexpr std::int64_t d = 256;
-    constexpr std::int64_t mask_rows = 32;
+    const std::int64_t mask_rows = tc.mask_rows;
     const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
     const float scale = tc.softcap > 0.0F ? 1.0F : (1.0F / std::sqrt(static_cast<float>(d)));
 

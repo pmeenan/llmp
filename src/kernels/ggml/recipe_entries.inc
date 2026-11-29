@@ -1734,6 +1734,11 @@ LLMP_GGML_RECIPE("llmp.qsa.pool", llmp::ir::Primitive(llmp::ir::Op::kRope),
                  1, ([](ConstNodes n) { return CheckQsaPoolSchedule(n[0], false); }),
                  ([](LaunchContext& launch, Nodes n) { return RunQsaPool(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kQsaOwnersPoolStoreName, llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "QsaOwnersPoolStoreKernel: batched multi-owner 1-row raw-key cache store fused "
+                 "with completed-block QsaPoolKernel in one warp per owner; zero scratch",
+                 0, (&CheckQsaOwnersPoolStore), (&RunQsaOwnersPoolStore))
+
 LLMP_GGML_RECIPE("llmp.qsa.prep.streaming", llmp::ir::Primitive(llmp::ir::Op::kRope),
                  "QsaPrepStreamingKernel: streaming warp RMS reduction and weighted IMROPE", 1,
                  ([](ConstNodes n) { return CheckQsaPrepSchedule(n[0], true); }),

@@ -117,8 +117,7 @@ inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int6
   // Head size 512 at a multiple of 8 (Gemma 4 12B/26B-A4B/31B global layers)
   // and head size 256 at GQA 5..7 (Qwen3.8-27B) support 1..8 rows per owner.
   if (rows == 1 && ((kd == 128 && ratio % 8 == 0) || (kd == 64 && ratio > 4))) return true;
-  return (kd == 512 && ratio % 8 == 0) ||
-         (kd == 256 && ratio > 4 && (ratio % 8 != 0 || rows >= 2));
+  return (kd == 512 && ratio % 8 == 0) || (kd == 256 && ratio > 4 && (ratio % 8 != 0 || rows >= 2));
 }
 // Multi-row MQA Split-K (D = 512, kv_heads = 1, q_heads = 64, rows = 1..4,
 // no softcap, optional sinks): allows multi-row speculative verify with sinks
@@ -220,6 +219,31 @@ inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t
          cohort >= 2 &&
          (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap) ||
           OwnerCommonGrouped16Decode(kd, vd, rows, q_heads, kv_heads, softcap));
+}
+
+// Whether a 1-row decode mask may carry exact height 1 (instead of 32-row
+// padded): safe whenever the dispatched pre-pass and attention kernel read
+// only row 0 (columns == 1), such as QSA layers (exact_masks = true).
+inline bool OwnerCommonExactDecodeMaskSupported(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                                std::int64_t q_heads, std::int64_t kv_heads,
+                                                float softcap, bool has_sinks) {
+  if (rows != 1 || kv_heads <= 0 || q_heads <= 0 || q_heads % kv_heads != 0) return false;
+  if (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap) ||
+      OwnerCommonGrouped16Decode(kd, vd, rows, q_heads, kv_heads, softcap)) {
+    return true;
+  }
+  if (has_sinks) return false;
+  const std::int64_t ratio = q_heads / kv_heads;
+  if (kd == 128 && vd == 128 && softcap == 0.0F && (ratio == 2 || ratio == 4 || ratio == 8)) {
+    return true;
+  }
+  if ((kd == 256 || kd == 512) && vd == kd &&
+      (softcap == 0.0F || (softcap >= 1.0F && softcap <= 1e6F)) &&
+      (ratio == 2 || ratio == 4 || (kd == 256 && (ratio == 6 || ratio == 12)) ||
+       (kd == 512 && ratio == 8))) {
+    return true;
+  }
+  return false;
 }
 
 std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape& shape);

@@ -3456,6 +3456,90 @@ TEST_F(Qwen38FastTest, QsaPoolWritesTheBlocksAChunkCompletes) {
   check({1, 2, 3}, "a step");
 }
 
+// Batched multi-owner QsaOwnersPoolStore matches per-owner SetRows + QsaPool
+// bit-for-bit across both non-completing and block-completing positions.
+TEST_F(Qwen38FastTest, QsaOwnersPoolStoreMatchesUnfusedBitForBit) {
+  constexpr std::int64_t d = 128;
+  constexpr std::int64_t ratio = 4;
+  constexpr std::int64_t cells = 256;
+  constexpr std::int64_t n_blocks = cells / ratio;
+  constexpr float base = 10000000.0f;
+  const float theta_scale = std::pow(base, -2.0f / 64.0f);
+  auto norm_h = Normal(73, d, 0.2f);
+  for (float& v : norm_h) v += 1.0f;
+  ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), norm_h);
+  constexpr std::uint16_t kUntouched = 0x1234;
+
+  for (const std::size_t owners : {2U, 4U}) {
+    SCOPED_TRACE(std::format("owners={}", owners));
+    // Mix non-completing (5, 10) and block-completing (15, 23) decode positions.
+    const std::array<std::int64_t, 4> pos_of = {15, 5, 23, 10};
+    std::vector<ggml_tensor*> ref_raw(owners), ref_blk(owners);
+    std::vector<ggml_tensor*> got_raw(owners), got_blk(owners);
+    std::vector<ggml_tensor*> stores(owners), pools(owners);
+    for (std::size_t o = 0; o < owners; ++o) {
+      const auto raw_init =
+          Normal(static_cast<std::uint32_t>(80 + o), static_cast<std::size_t>(d * cells), 2.0f);
+      const auto val_h =
+          Normal(static_cast<std::uint32_t>(90 + o), static_cast<std::size_t>(d), 2.0f);
+      const std::vector<std::uint16_t> blk_init(static_cast<std::size_t>(d * n_blocks), kUntouched);
+      const std::int64_t p = pos_of[o];
+      const std::vector<std::int64_t> id_h = {p};
+      std::vector<std::int32_t> pos_h(4, static_cast<std::int32_t>(p));
+
+      ref_raw[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_init);
+      ref_blk[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), blk_init);
+      got_raw[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, cells), raw_init);
+      got_blk[o] = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, n_blocks), blk_init);
+
+      ggml_tensor* val = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d, 1), val_h);
+      ggml_tensor* id = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I64, 1), id_h);
+      ggml_tensor* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4), pos_h);
+
+      // Reference: per-owner set_rows then QsaPool.
+      ggml_tensor* ref_st = ggml_set_rows(c(), ref_raw[o], val, id);
+      ref_st->data = ref_raw[o]->data;
+      ggml_tensor* ref_pl =
+          kg::QsaPool(c(), ref_st, ref_blk[o], norm, pos, ratio, kEps, theta_scale);
+      Run({ref_st, ref_pl});
+
+      // Batched: fused QsaOwnersPoolStore.
+      ggml_tensor* got_st = ggml_set_rows(c(), got_raw[o], val, id);
+      got_st->data = got_raw[o]->data;
+      ggml_tensor* got_pl =
+          kg::QsaPool(c(), got_st, got_blk[o], norm, pos, ratio, kEps, theta_scale);
+      TensorArena::Bind(got_pl, Allocate(ggml_nbytes(got_pl)));
+      stores[o] = got_st;
+      pools[o] = got_pl;
+    }
+    std::vector<ggml_tensor*> fused_nodes;
+    fused_nodes.insert(fused_nodes.end(), stores.begin(), stores.end());
+    fused_nodes.insert(fused_nodes.end(), pools.begin(), pools.end());
+    std::vector<const ggml_tensor*> cnodes(fused_nodes.begin(), fused_nodes.end());
+    ASSERT_TRUE(kg::CheckQsaOwnersPoolStore(cnodes).has_value());
+    kg::GraphPlan plan;
+    const auto at = registry_->Find(kg::kQsaOwnersPoolStoreName);
+    ASSERT_TRUE(at.has_value());
+    plan.steps.push_back({.operation = registry_->at(*at).operation,
+                          .implementation = kg::kQsaOwnersPoolStoreName,
+                          .nodes = fused_nodes});
+    auto bound = kg::BoundGraph::Bind(*registry_, plan);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    ASSERT_TRUE(bound->Run(launch()).has_value());
+
+    for (std::size_t o = 0; o < owners; ++o) {
+      const auto ref_r = Download<std::uint32_t>(ref_raw[o]);
+      const auto got_r = Download<std::uint32_t>(got_raw[o]);
+      EXPECT_EQ(std::memcmp(ref_r.data(), got_r.data(), ref_r.size() * sizeof(std::uint32_t)), 0)
+          << "raw_cache mismatch for owner " << o;
+      const auto ref_b = Download<std::uint16_t>(ref_blk[o]);
+      const auto got_b = Download<std::uint16_t>(got_blk[o]);
+      EXPECT_EQ(std::memcmp(ref_b.data(), got_b.data(), ref_b.size() * sizeof(std::uint16_t)), 0)
+          << "blocks_cache mismatch for owner " << o;
+    }
+  }
+}
+
 namespace {
 
 std::uint32_t HostOrderKey(float f) {

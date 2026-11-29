@@ -902,6 +902,7 @@ TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
     std::vector<Wave> waves = {
         {.owners = {{40, 1}, {7000, 1}}},
         {.owners = {{40, 1}, {41, 1}, {42, 1}, {7000, 1}}, .kind = Kind::kToken},
+        {.owners = {{1024, 1}, {1025, 1}, {1026, 1}, {1150, 1}}, .kind = Kind::kToken},
         {.owners = {{0, 37}, {100, 37}}},
         {.owners = {{0, 100}, {3000, 5}}},
         {.owners = {{0, 64}, {64, 64}}, .kind = Kind::kStateOnly},
@@ -965,6 +966,18 @@ TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
           EXPECT_EQ(ops[kg::LlmpOp::kGdnStep], 0U);
           EXPECT_EQ(ops[kg::LlmpOp::kGdnHistory], 0U);
           EXPECT_TRUE(std::ranges::contains(l.applied, "gdn_owners"));
+          std::map<std::string_view, std::size_t> step_counts;
+          for (const auto& step : l.lowered->plan.steps) ++step_counts[step.implementation];
+          EXPECT_EQ(step_counts[kg::kQsaOwnersPoolStoreName], 12U);
+          EXPECT_EQ(step_counts[kg::kQsaPoolName], 0U);
+          const bool all_dense_qsa = std::ranges::all_of(shape.segments, [&](const pl::Segment& s) {
+            return s.read_cells <=
+                   fam::Qwen38Flash().indexer_budget + fam::Qwen38Flash().indexer_ratio - 1;
+          });
+          if (all_dense_qsa) {
+            EXPECT_TRUE(std::ranges::contains(l.applied, "owner_attention"));
+            EXPECT_EQ(step_counts["llmp.flash_attn.owner_roots.mma_common"], 12U);
+          }
           // Disabled by name, the per-owner forms remain.
           pl::Policy off = im.policy;
           off.disabled.emplace_back("gdn_owners");

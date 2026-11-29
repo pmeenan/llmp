@@ -4306,7 +4306,9 @@ struct OwnerPlan final : MatchDetail {
     // Its head sizes and KV heads (layers differ: Gemma 4's local and
     // global ones).
     std::uint64_t kd = 0, vd = 0, kv_heads = 0;
-    std::vector<TensorId> k, v;       // each owner's cache view [D, Hk, C_o]
+    bool direct_kv = false;
+    std::vector<TensorId> k,
+        v;  // each owner's cache view [D, Hk, C_o] (or [D, C_o, Hk] if direct_kv)
     std::vector<int> k_tail, v_tail;  // into tails, or -1
     TensorId sinks{};                 // the layer's per-head sinks [H] (F4a), or none
     ir::AttnParams attn{};  // the layer's attention params (layers may differ in window/sinks)
@@ -4342,7 +4344,8 @@ struct OwnerAttention {
   std::array<NodeId, 6> views{};  // q view, q permute, k view, k permute, v view, v permute
   NodeId rows{};                  // the reshape of its result
   TensorId q{};                   // the joined queries
-  TensorId k{}, v{};              // the cache views [D, Hk, C_o]
+  TensorId k{}, v{};              // the cache views [D, Hk, C_o] (or [D, C_o, Hk] if direct_kv)
+  bool direct_kv = false;
   TensorId mask{};
   TensorId sinks{};
   std::uint8_t owner = 0;
@@ -4378,9 +4381,34 @@ std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id)
     }
     return p.src[0];
   };
+  const auto direct_cache_view = [&](TensorId t, NodeId reader,
+                                     NodeId& view) -> std::optional<TensorId> {
+    if (c.OnlyReader(t) != reader) {
+      return std::nullopt;
+    }
+    view = c.graph().producer(t);
+    if (c.node(view).key != Prim(Op::kView) || c.taken(view)) {
+      return std::nullopt;
+    }
+    const ir::TensorDesc& d = c.tensor(t);
+    if (d.format.encoding != format::Encoding::kF16 || d.format.layout != format::Layout::kDense ||
+        !d.is_view() || d.view_offset != 0 || d.ne(3) != 1 || d.nb[0] != 2 ||
+        d.nb[2] != d.ne(0) * 2 || d.nb[1] != d.ne(0) * d.ne(2) * 2 ||
+        c.producer(d.view_of).key != Prim(Op::kState)) {
+      return std::nullopt;
+    }
+    return t;
+  };
   const auto qv = permuted_view(a.src[0], id, o.views[0], o.views[1]);
-  const auto kv = permuted_view(a.src[1], id, o.views[2], o.views[3]);
-  const auto vv = permuted_view(a.src[2], id, o.views[4], o.views[5]);
+  auto kv = permuted_view(a.src[1], id, o.views[2], o.views[3]);
+  auto vv = permuted_view(a.src[2], id, o.views[4], o.views[5]);
+  if (!kv && !vv) {
+    o.views[3] = NodeId{};
+    o.views[5] = NodeId{};
+    kv = direct_cache_view(a.src[1], id, o.views[2]);
+    vv = direct_cache_view(a.src[2], id, o.views[4]);
+    o.direct_kv = kv.has_value() && vv.has_value();
+  }
   if (!qv || !kv || !vv) {
     return std::nullopt;
   }
@@ -4458,8 +4486,10 @@ bool OwnerNodesImplemented(const MatchContext& c, const OwnerPlan& plan, bool bo
       for (const auto* caches : {&layer.k, &layer.v}) {
         for (std::uint32_t o = first; o < first + active; ++o) {
           const ir::TensorDesc& view = c.tensor(caches->at(o));
+          const std::uint64_t kv_cells = layer.direct_kv ? view.ne(1) : view.ne(2);
+          const std::uint64_t kv_heads = layer.direct_kv ? view.ne(2) : view.ne(1);
           add(DescOf(view.format.encoding,
-                     {view.ne(0), bounded ? view.ne(2) : kind.cells, view.ne(1), 1}));
+                     {view.ne(0), bounded ? kv_cells : kind.cells, kv_heads, 1}));
         }
       }
       if (layer.sinks.valid()) add(DescOf(format::Encoding::kF32, {plan.heads}));
@@ -4562,7 +4592,8 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
     layer.component = a0.component;
     layer.kd = q.ne(0);
     layer.vd = c.tensor(first->v).ne(0);
-    layer.kv_heads = c.tensor(first->k).ne(1);
+    layer.direct_kv = first->direct_kv;
+    layer.kv_heads = first->direct_kv ? c.tensor(first->k).ne(2) : c.tensor(first->k).ne(1);
     layer.sinks = first->sinks;
     layer.attn = attn;
     std::vector<TensorId> masks;
@@ -4571,16 +4602,22 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
       const ir::TensorDesc& k = c.tensor(o.k);
       const ir::TensorDesc& v = c.tensor(o.v);
       const ir::TensorDesc& mask = c.tensor(o.mask);
-      if (o.query_rows != plan->rows || k.ne(0) != layer.kd || v.ne(0) != layer.vd ||
-          k.ne(1) != layer.kv_heads || v.ne(1) != layer.kv_heads || k.ne(2) != mask.ne(0) ||
-          v.ne(2) != mask.ne(0) ||
+      const std::uint64_t k_heads = o.direct_kv ? k.ne(2) : k.ne(1);
+      const std::uint64_t v_heads = o.direct_kv ? v.ne(2) : v.ne(1);
+      const std::uint64_t k_cells = o.direct_kv ? k.ne(1) : k.ne(2);
+      const std::uint64_t v_cells = o.direct_kv ? v.ne(1) : v.ne(2);
+      if (o.direct_kv != layer.direct_kv || o.query_rows != plan->rows || k.ne(0) != layer.kd ||
+          v.ne(0) != layer.vd || k_heads != layer.kv_heads || v_heads != layer.kv_heads ||
+          k_cells != mask.ne(0) || v_cells != mask.ne(0) ||
           !same_attn(layer.attn, c.node(o.attention).Params<ir::AttnParams>())) {
         return std::nullopt;
       }
       layer.k.push_back(o.k);
       layer.v.push_back(o.v);
       masks.push_back(o.mask);
-      group.insert(group.end(), o.views.begin(), o.views.end());
+      for (const NodeId vid : o.views) {
+        if (vid.valid()) group.push_back(vid);
+      }
       group.push_back(o.attention);
       group.push_back(o.rows);
     }
@@ -4905,7 +4942,15 @@ void OwnerRewrite(RewriteContext& c, const Match& m, std::size_t index) {
         const ir::TensorDesc& view = c.original().tensor(values ? layer.v[o] : layer.k[o]);
         const int tail = values ? layer.v_tail[o] : layer.k_tail[o];
         b.SetOwner(static_cast<std::uint8_t>(o));
-        TensorId cache = b.View(c.Map(view.view_of), view.shape(), view.nb, view.view_offset);
+        TensorId cache{};
+        if (layer.direct_kv) {
+          const format::Shape cell_shape = ir::ShapeOf({view.ne(0), view.ne(2), view.ne(1)});
+          const format::TensorFormat cell_fmt = ir::Dense(view.format.encoding, cell_shape);
+          cache = b.View(c.Map(view.view_of), cell_shape, ir::NaturalStrides(cell_fmt),
+                         view.view_offset);
+        } else {
+          cache = b.View(c.Map(view.view_of), view.shape(), view.nb, view.view_offset);
+        }
         if (tail >= 0) {
           cache = b.Concat(cache, c.local().at(kinds + static_cast<std::size_t>(tail)), 2);
         }

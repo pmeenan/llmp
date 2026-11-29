@@ -2088,7 +2088,11 @@ ggml_tensor* QsaTopK(ggml_context* context, ggml_tensor* q, ggml_tensor* blocks,
 // one share per token's head (PlanQsaAttn).
 ggml_tensor* QsaAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* cells, float scale);
+inline constexpr std::string_view kQsaOwnersPoolStoreName = "llmp.qsa.owners_pool_store";
+inline constexpr std::size_t kQsaOwnersPoolStoreMax = 16;
 std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckQsaOwnersPoolStore(
+    std::span<const ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> CheckQsaTopK(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckQsaAttn(const ggml_tensor* node);
 // Scratch bytes: the keys of every token's blocks, and past one tile the
@@ -2096,6 +2100,8 @@ std::expected<void, KernelFailure> CheckQsaAttn(const ggml_tensor* node);
 std::uint64_t PlanQsaTopK(const ggml_tensor* node);
 std::uint64_t PlanQsaAttn(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunQsaPool(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunQsaOwnersPoolStore(LaunchContext& launch,
+                                                         std::span<ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor* node);
 
