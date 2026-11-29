@@ -6739,6 +6739,23 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           GdnOwnersStepNormGatePairs(want[0], wanted[*next][0])) {
         ggml_tensor* const st_step = want[0];
         ggml_tensor* const ng = wanted[*next][0];
+        auto same_storage = [&](const ggml_tensor* a, const ggml_tensor* b) -> bool {
+          if (a == nullptr || b == nullptr) return false;
+          const ggml_tensor* sa = storage(a);
+          const ggml_tensor* sb = storage(b);
+          if (sa == sb) return true;
+          auto holder_of = [&](const ggml_tensor* r) -> TensorId {
+            const auto it =
+                std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
+            if (it == made_.end()) return {};
+            const TensorId tid{static_cast<std::uint32_t>(it - made_.begin())};
+            const TensorId h = Within(tid);
+            return h.valid() ? h : tid;
+          };
+          const TensorId ha = holder_of(sa);
+          const TensorId hb = holder_of(sb);
+          return ha.valid() && ha == hb;
+        };
         bool disjoint = !same_storage(ng, st_step->src[0]) && !same_storage(ng, st_step->src[1]) &&
                         !same_storage(ng, st_step->src[2]);
         const int owners = LlmpOpInt(st_step, 1);
