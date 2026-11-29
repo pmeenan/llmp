@@ -457,6 +457,10 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     if (stage == 0 && injecting != UINT16_MAX) {
       stage_policy->injected_numerical = stage_numerics[injecting];
       stage_policy->injected_stage = injecting;
+    } else if (stage > 0 && !stage_numerics.empty() &&
+               hold.spec.stages[stage].role == spec::StageRole::kDrafter) {
+      stage_policy->injected_numerical = stage_numerics[0];
+      stage_policy->injected_stage = 0;
     }
     auto made = engine::ComponentStepSource::Create(
         {.spec = &hold.spec,

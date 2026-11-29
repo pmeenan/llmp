@@ -993,6 +993,25 @@ TEST_F(GgmlOpsValidateTest, GroupedStoresRequireWholeCrossStoreIndependence) {
   source->ne[1] = old_shape;
 }
 
+TEST_F(GgmlOpsValidateTest, GroupedStoresAcceptF32AndI32IdsAndRejectF16IntoF32) {
+  namespace kg = llmp::kernels::ggml;
+  auto* f32_i64 = ggml_set_rows(context(), F32(64, 16), F32(64, 7), Typed(GGML_TYPE_I64, 7));
+  auto* f32_i32 = ggml_set_rows(context(), F32(48, 16), F32(48, 7), Typed(GGML_TYPE_I32, 7));
+  auto* f16_f32_i32 =
+      ggml_set_rows(context(), Typed(GGML_TYPE_F16, 32, 16), F32(32, 7), Typed(GGML_TYPE_I32, 7));
+  auto* f16_f16_i32 = ggml_set_rows(context(), Typed(GGML_TYPE_F16, 32, 16),
+                                    Typed(GGML_TYPE_F16, 32, 7), Typed(GGML_TYPE_I32, 7));
+  std::array<const ggml_tensor*, 4> mixed{f32_i64, f32_i32, f16_f32_i32, f16_f16_i32};
+  EXPECT_TRUE(kg::CheckSetRowsGroup(mixed));
+  // F16 -> F32 and BF16 -> BF16 are rejected by grouping.
+  auto* f16_into_f32 =
+      ggml_set_rows(context(), F32(32, 16), Typed(GGML_TYPE_F16, 32, 7), Typed(GGML_TYPE_I64, 7));
+  auto* bf16_store = ggml_set_rows(context(), Typed(GGML_TYPE_BF16, 32, 16),
+                                   Typed(GGML_TYPE_BF16, 32, 7), Typed(GGML_TYPE_I64, 7));
+  Rejected(kg::CheckSetRowsForGrouping(f16_into_f32));
+  Rejected(kg::CheckSetRowsForGrouping(bf16_store));
+}
+
 TEST_F(GgmlOpsValidateTest, SetRowsWritesF32RowsIntoF16AtI64Indices) {
   ggml_tensor* cache = Typed(GGML_TYPE_F16, kKvWidth, kCells);
   ggml_tensor* values = F32(kKvWidth, 4);

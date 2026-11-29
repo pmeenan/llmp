@@ -3435,6 +3435,71 @@ TEST_F(GgmlExtOpsTest, GroupedStoresMixedF32AndF16MatchesSeparateBitExact) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, GroupedStoresF32AndI32IdsMatchSeparateBitExact) {
+  constexpr std::int64_t kWidthA = 128;
+  constexpr std::int64_t kWidthB = 48;
+  constexpr std::int64_t kCacheRows = 16;
+  constexpr std::int64_t kRows = 7;
+
+  std::vector<std::uint32_t> f32_bits(static_cast<std::size_t>(kWidthA * kRows));
+  constexpr std::array<std::uint32_t, 8> kSpecialF32 = {0x00000000U, 0x80000000U, 0x00000001U,
+                                                        0x3f800000U, 0xbf800000U, 0x7f800000U,
+                                                        0xff800000U, 0x7fc01234U};
+  for (std::size_t i = 0; i < f32_bits.size(); ++i) {
+    f32_bits[i] = kSpecialF32[i % kSpecialF32.size()] ^ static_cast<std::uint32_t>(i < 8 ? 0 : i);
+  }
+  const std::vector<float> f32_small = Normal(9901, static_cast<std::size_t>(kWidthB * kRows));
+  const std::vector<std::uint32_t> init_f32_a(static_cast<std::size_t>(kWidthA * kCacheRows),
+                                              0x42424242U);
+  const std::vector<std::uint32_t> init_f32_b(static_cast<std::size_t>(kWidthB * kCacheRows),
+                                              0x41414141U);
+  const std::vector<std::uint16_t> init_f16(static_cast<std::size_t>(kWidthB * kCacheRows), 0x4200);
+  const std::vector<std::int64_t> ids64_host = {15, 2, 9, 0, 11, 4, 7};
+  const std::vector<std::int32_t> ids32_host = {14, 1, 8, 3, 12, 5, 6};
+
+  ggml_tensor* src_f32_a = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidthA, kRows), f32_bits);
+  ggml_tensor* src_f32_b = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidthB, kRows), f32_small);
+  ggml_tensor* ids64 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, kRows), ids64_host);
+  ggml_tensor* ids32 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kRows), ids32_host);
+
+  ggml_tensor* dst_f32_i64_grp =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidthA, kCacheRows), init_f32_a);
+  ggml_tensor* dst_f32_i64_sep =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidthA, kCacheRows), init_f32_a);
+  ggml_tensor* dst_f32_i32_grp =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidthB, kCacheRows), init_f32_b);
+  ggml_tensor* dst_f32_i32_sep =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidthB, kCacheRows), init_f32_b);
+  ggml_tensor* dst_f16_i32_grp =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidthB, kCacheRows), init_f16);
+  ggml_tensor* dst_f16_i32_sep =
+      Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidthB, kCacheRows), init_f16);
+
+  std::array<ggml_tensor*, 3> grouped{ggml_set_rows(c(), dst_f32_i64_grp, src_f32_a, ids64),
+                                      ggml_set_rows(c(), dst_f32_i32_grp, src_f32_b, ids32),
+                                      ggml_set_rows(c(), dst_f16_i32_grp, src_f32_b, ids32)};
+  std::array<ggml_tensor*, 3> separate{ggml_set_rows(c(), dst_f32_i64_sep, src_f32_a, ids64),
+                                       ggml_set_rows(c(), dst_f32_i32_sep, src_f32_b, ids32),
+                                       ggml_set_rows(c(), dst_f16_i32_sep, src_f32_b, ids32)};
+
+  Launched(kg::RunSetRowsGroup(launch(), grouped), "grouped F32/F16 + I64/I32 stores");
+  for (ggml_tensor* node : separate) {
+    Launched(kg::SetRowsExt(launch(), node), "separate set_rows_ext");
+  }
+
+  const auto got_a = Download<std::uint32_t>(dst_f32_i64_grp);
+  const auto want_a = Download<std::uint32_t>(dst_f32_i64_sep);
+  EXPECT_EQ(std::memcmp(got_a.data(), want_a.data(), got_a.size() * sizeof(std::uint32_t)), 0);
+
+  const auto got_b = Download<std::uint32_t>(dst_f32_i32_grp);
+  const auto want_b = Download<std::uint32_t>(dst_f32_i32_sep);
+  EXPECT_EQ(std::memcmp(got_b.data(), want_b.data(), got_b.size() * sizeof(std::uint32_t)), 0);
+
+  const auto got_c = Download<std::uint16_t>(dst_f16_i32_grp);
+  const auto want_c = Download<std::uint16_t>(dst_f16_i32_sep);
+  EXPECT_EQ(std::memcmp(got_c.data(), want_c.data(), got_c.size() * sizeof(std::uint16_t)), 0);
+}
+
 // ---- Qwen3.8's linear attention ----
 
 TEST_F(GgmlExtOpsTest, CausalConvolutionMatchesTheReference) {

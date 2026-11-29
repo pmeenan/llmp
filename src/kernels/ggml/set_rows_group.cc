@@ -36,9 +36,13 @@ std::expected<void, KernelFailure> CheckSetRowsForGrouping(const ggml_tensor* no
     total *= static_cast<std::uint64_t>(dimension);
   }
   if (auto checked = CheckSetRowsExt(node); !checked) return checked;
-  if (node->type != GGML_TYPE_F16 || node->src[1]->type != GGML_TYPE_I64 ||
-      (node->src[0]->type != GGML_TYPE_F32 && node->src[0]->type != GGML_TYPE_F16))
-    return detail::Rejected("set_rows group expects F32 or F16 values into F16 rows at I64 ids");
+  const bool valid_types = (node->type == GGML_TYPE_F16 && (node->src[0]->type == GGML_TYPE_F32 ||
+                                                            node->src[0]->type == GGML_TYPE_F16)) ||
+                           (node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32);
+  const bool valid_ids = node->src[1]->type == GGML_TYPE_I64 || node->src[1]->type == GGML_TYPE_I32;
+  if (!valid_types || !valid_ids)
+    return detail::Rejected(
+        "set_rows group expects F32/F16 into F16 or F32 into F32 rows at I32 or I64 ids");
   return {};
 }
 std::expected<void, KernelFailure> CheckSetRowsGroup(std::span<const ggml_tensor* const> nodes) {

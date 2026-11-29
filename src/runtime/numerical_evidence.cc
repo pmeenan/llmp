@@ -112,7 +112,8 @@ constexpr std::array kWideQ6KHeadRows{
     std::uint64_t{10}, std::uint64_t{11}, std::uint64_t{12}, std::uint64_t{13},
     std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kFinalRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
-                                std::uint64_t{4}, std::uint64_t{5}};
+                                std::uint64_t{4}, std::uint64_t{5}, std::uint64_t{6},
+                                std::uint64_t{7}, std::uint64_t{8}};
 constexpr std::string_view kFinalReport = "docs/experiments/m36-final/README.md";
 // XM7: the routed (selected-expert) products of the K-quant block types the
 // served MoE GGUFs store (Mistral Small 4 UD-Q4_K_XL gate_up Q4_K and down

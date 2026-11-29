@@ -885,8 +885,10 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     facts = policy_.injected_numerical.get();
     stage = policy_.injected_stage;
   }
+  const std::uint16_t component =
+      (stage != policy_.active_stage && weight) ? weight->reference.component : node.component;
   for (const auto& entry : facts->entries()) {
-    if (entry.change != change || entry.stage != stage || entry.component != node.component ||
+    if (entry.change != change || entry.stage != stage || entry.component != component ||
         entry.anchor != anchor || entry.arch != device_.arch || shape.rows < entry.min_rows ||
         shape.rows > entry.max_rows)
       continue;
@@ -894,7 +896,7 @@ std::optional<NumericalQualification> SelectionView::Qualification(
       // Follow this product's weight operand, never its sibling's binding or
       // another dependency branch. Stage, component and role all authenticate.
       if (!weight || weight->reference.stage != entry.stage ||
-          weight->reference.component != node.component ||
+          weight->reference.component != entry.component ||
           (entry.weight_role != UINT16_MAX && weight->reference.role != entry.weight_role))
         continue;
     }

@@ -15,15 +15,17 @@
 namespace llmp::kernels::ggml {
 namespace {
 // Index decomposition and conversion follow locked GGML set-rows.cu
-// k_set_rows<float|half, int64_t, half>; only independent store dispatch is grouped.
+// k_set_rows<float|half, int32_t|int64_t, float|half>; only independent store dispatch is grouped.
 struct Store {
   const void* values;
-  const std::int64_t* ids;
-  half* destination;
+  const void* ids;
+  void* destination;
   std::uint64_t values_stride[3], ids_stride[3], destination_stride[3];
   uint3 width, rows, planes, ids_planes, ids_batches;
   std::uint32_t total;
   bool values_f16;
+  bool dst_f32;
+  bool ids_i32;
 };
 struct Stores {
   Store entries[kSetRowsGroupMax];
@@ -46,17 +48,27 @@ __global__ void GroupedStores(const __grid_constant__ Stores stores) {
     const auto batch = split.x;
     const auto ids_plane = fastmodulo(plane, s.ids_planes);
     const auto ids_batch = fastmodulo(batch, s.ids_batches);
-    const auto destination_row =
-        s.ids[row * s.ids_stride[0] + ids_plane * s.ids_stride[1] + ids_batch * s.ids_stride[2]];
+    const std::uint64_t ids_offset =
+        row * s.ids_stride[0] + ids_plane * s.ids_stride[1] + ids_batch * s.ids_stride[2];
+    const std::int64_t destination_row =
+        s.ids_i32 ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(s.ids)[ids_offset])
+                  : static_cast<const std::int64_t*>(s.ids)[ids_offset];
     const std::uint64_t value_offset =
         row * s.values_stride[0] + plane * s.values_stride[1] + batch * s.values_stride[2];
-    auto* destination = s.destination + destination_row * s.destination_stride[0] +
-                        plane * s.destination_stride[1] + batch * s.destination_stride[2];
-    if (s.values_f16) {
+    const std::uint64_t dst_offset =
+        static_cast<std::uint64_t>(destination_row) * s.destination_stride[0] +
+        plane * s.destination_stride[1] + batch * s.destination_stride[2];
+    if (s.dst_f32) {
+      const auto* values = static_cast<const float*>(s.values) + value_offset;
+      auto* destination = static_cast<float*>(s.destination) + dst_offset;
+      destination[column] = values[column];
+    } else if (s.values_f16) {
       const auto* values = static_cast<const half*>(s.values) + value_offset;
+      auto* destination = static_cast<half*>(s.destination) + dst_offset;
       destination[column] = values[column];
     } else {
       const auto* values = static_cast<const float*>(s.values) + value_offset;
+      auto* destination = static_cast<half*>(s.destination) + dst_offset;
       // The primitive's exact conversion, including rounding/NaN/signed zero.
       destination[column] = ggml_cuda_cast<half>(values[column]);
     }
@@ -77,16 +89,22 @@ std::expected<void, KernelFailure> RunSetRowsGroup(LaunchContext& launch,
     const auto* values = node->src[0];
     const auto* ids = node->src[1];
     const bool values_f16 = values->type == GGML_TYPE_F16;
+    const bool dst_f32 = node->type == GGML_TYPE_F32;
+    const bool ids_i32 = ids->type == GGML_TYPE_I32;
     const std::size_t value_elem_bytes = values_f16 ? sizeof(half) : sizeof(float);
+    const std::size_t ids_elem_bytes = ids_i32 ? sizeof(std::int32_t) : sizeof(std::int64_t);
+    const std::size_t dst_elem_bytes = dst_f32 ? sizeof(float) : sizeof(half);
     Store& s = stores.entries[i];
     s.values = values->data;
     s.values_f16 = values_f16;
-    s.ids = static_cast<const std::int64_t*>(ids->data);
-    s.destination = static_cast<half*>(node->data);
+    s.dst_f32 = dst_f32;
+    s.ids_i32 = ids_i32;
+    s.ids = ids->data;
+    s.destination = node->data;
     for (unsigned d = 0; d < 3; ++d) {
       s.values_stride[d] = values->nb[d + 1] / value_elem_bytes;
-      s.ids_stride[d] = ids->nb[d] / sizeof(std::int64_t);
-      s.destination_stride[d] = node->nb[d + 1] / sizeof(half);
+      s.ids_stride[d] = ids->nb[d] / ids_elem_bytes;
+      s.destination_stride[d] = node->nb[d + 1] / dst_elem_bytes;
     }
     s.width = init_fastdiv_values(static_cast<std::uint32_t>(values->ne[0]));
     s.rows = init_fastdiv_values(static_cast<std::uint32_t>(values->ne[1]));

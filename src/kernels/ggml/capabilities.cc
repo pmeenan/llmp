@@ -256,11 +256,12 @@ constexpr std::array<Rule, 2> kRope = {{{.operand = 0, .encodings = kF32, .layou
 constexpr std::array<Rule, 3> kF16Store = {{{.operand = 0, .encodings = kF16, .layouts = kDense},
                                             {.operand = 1, .encodings = kF32, .layouts = kDense},
                                             {.operand = 2, .encodings = kI64, .layouts = kDense}}};
-// grouped_stores' member store's (cache, src, idx): F32 or F16 source into F16.
-constexpr std::array<Rule, 3> kF16GroupedStore = {
-    {{.operand = 0, .encodings = kF16, .layouts = kDense},
+// grouped_stores' member store's (cache, src, idx): F32/F16 into F16 or F32 into F32,
+// at I32 or I64 ids (AcceptsGroupedStore rejects F16 into F32).
+constexpr std::array<Rule, 3> kGroupedStore = {
+    {{.operand = 0, .encodings = kF32F16, .layouts = kDense},
      {.operand = 1, .encodings = kF32F16, .layouts = kDense},
-     {.operand = 2, .encodings = kI64, .layouts = kDense}}};
+     {.operand = 2, .encodings = kIds, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kFloatStore = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense},
      {.operand = 1, .encodings = kFloats, .layouts = kDense},
@@ -939,6 +940,14 @@ bool AcceptsNormAdd(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::NormParams>(q);
   return Built(q) && q.k > 0 && q.k <= std::numeric_limits<int>::max() && p &&
          std::isfinite(p->eps) && p->eps >= 0;
+}
+
+bool AcceptsGroupedStore(const ex::CapabilityQuery& q) {
+  const ex::OperandFormat* dst = Operand(q, 0);
+  const ex::OperandFormat* src = Operand(q, 1);
+  if (!Built(q) || dst == nullptr || src == nullptr) return false;
+  return dst->encoding == Encoding::kF16 ||
+         (dst->encoding == Encoding::kF32 && src->encoding == Encoding::kF32);
 }
 
 // Upstream's MMVQ for the product (the weights are operand 0).
@@ -6398,7 +6407,7 @@ const std::array kEntries = {
     Entry{"ggml.set_rows", Cap(P(Op::kCacheStore), kF16Store, &AcceptsAny, true, {}, 1), kBuilt},
     Entry{"ggml.set_rows.ext", Cap(P(Op::kCacheStore), kFloatStore, &AcceptsAny, true), kBuilt},
     Entry{kSetRowsGroupedName,
-          Cap(F(FusedKind::kGroupedStores), kF16GroupedStore, &AcceptsAny, true, {}, 0, {},
+          Cap(F(FusedKind::kGroupedStores), kGroupedStore, &AcceptsGroupedStore, true, {}, 0, {},
               static_cast<std::uint16_t>(kSetRowsGroupMax)),
           kBuilt},
     Entry{"ggml.rope_set_rows.fused",

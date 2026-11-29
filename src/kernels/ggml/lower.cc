@@ -144,10 +144,11 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
             if (next.lane != lane.lane || next.region != lane.region) break;
             ++end;
           }
+          const bool f16_i64_f32 = step.nodes[first]->type == GGML_TYPE_F16 &&
+                                   step.nodes[first]->src[0]->type == GGML_TYPE_F32 &&
+                                   step.nodes[first]->src[1]->type == GGML_TYPE_I64;
           const std::string_view single =
-              quantized ? kSetRowsQuantName
-                        : (step.nodes[first]->src[0]->type == GGML_TYPE_F32 ? kSetRowsName
-                                                                            : kSetRowsExtName);
+              quantized ? kSetRowsQuantName : (f16_i64_f32 ? kSetRowsName : kSetRowsExtName);
           separated.push_back({.operation = llmp::ir::Primitive(llmp::ir::Op::kCacheStore),
                                .implementation = end - first > 1 ? grouped : single,
                                .nodes = {step.nodes.begin() + static_cast<std::ptrdiff_t>(first),
@@ -6668,12 +6669,43 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     }
   }
   const auto ir_end = gp.steps.size();
+  const bool can_group_stores = registry_.Find(kSetRowsGroupedName).has_value();
+  std::vector<ggml_tensor*> pending_stores;
+  const auto flush_stores = [&]() -> std::expected<void, KernelFailure> {
+    if (pending_stores.empty()) return {};
+    if (pending_stores.size() >= 2) {
+      if (auto e = emit(kSetRowsGroupedName, std::move(pending_stores), {}); !e) return e;
+    } else {
+      auto name = auxiliary(pending_stores.front());
+      if (!name) return std::unexpected(name.error());
+      if (auto e = emit(*name, std::move(pending_stores), {}); !e) return e;
+    }
+    pending_stores.clear();
+    return {};
+  };
   for (auto* node : out_.nodes) {
     if (!extra_.contains(node)) continue;
+    const bool groupable_store =
+        can_group_stores && node->op == GGML_OP_SET_ROWS && node->src[0] != nullptr &&
+        node->src[1] != nullptr &&
+        ((node->type == GGML_TYPE_F16 &&
+          (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_F16)) ||
+         (node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32)) &&
+        (node->src[1]->type == GGML_TYPE_I64 || node->src[1]->type == GGML_TYPE_I32) &&
+        !std::cmp_greater(ggml_nelements(node->src[0]), std::numeric_limits<std::uint32_t>::max());
+    if (groupable_store) {
+      pending_stores.push_back(node);
+      if (pending_stores.size() == kSetRowsGroupMax) {
+        if (auto e = flush_stores(); !e) return e;
+      }
+      continue;
+    }
+    if (auto e = flush_stores(); !e) return e;
     auto name = auxiliary(node);
     if (!name) return std::unexpected(name.error());
     if (auto e = emit(*name, {node}, {}); !e) return e;
   }
+  if (auto e = flush_stores(); !e) return e;
   if (auto checked = CheckOwnerRecipes(gp); !checked) return checked;
   if (auto checked = CheckSelectedHcRecipe(gp); !checked) return checked;
   // The prologue's steps (StepPlan::prologue): the lowered steps whose
@@ -8961,6 +8993,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
 std::expected<void, KernelFailure> Lowering::MakeSaves() {
   if (!in_.token) return {};
   out_.saves.reserve(in_.token->step.saves.size());
+  struct PendingSave {
+    ggml_tensor* buffer;
+    ggml_tensor* packed;
+    ggml_tensor* rows;
+    std::int64_t width;
+    std::int64_t n;
+  };
+  std::vector<PendingSave> pending;
+  pending.reserve(in_.token->step.saves.size());
   for (const co::CommitSave& s : in_.token->step.saves) {
     const TensorId planned = plan_.tensors.at(s.tensor.v);
     const TensorId rows_input = s.rows.valid() ? plan_.tensors.at(s.rows.v) : TensorId{};
@@ -8986,12 +9027,7 @@ std::expected<void, KernelFailure> Lowering::MakeSaves() {
       out_.nodes.push_back(packed);
       extra_.insert(packed);
     }
-    ggml_tensor* flat = ggml_reshape_2d(c_, packed, width, n);
-    ggml_tensor* store = ggml_set_rows(c_, buffer, flat, rows);
-    out_.nodes.push_back(flat);
-    out_.nodes.push_back(store);
-    extra_.insert(store);
-    out_.keep.push_back(store);
+    pending.push_back({buffer, packed, rows, width, n});
     out_.saves.push_back({.tensor = buffer,
                           .source = planned,
                           .packed = packed,
@@ -8999,6 +9035,14 @@ std::expected<void, KernelFailure> Lowering::MakeSaves() {
                           .component = s.component,
                           .what = s.what,
                           .segment = s.segment});
+  }
+  for (const PendingSave& p : pending) {
+    ggml_tensor* flat = ggml_reshape_2d(c_, p.packed, p.width, p.n);
+    ggml_tensor* store = ggml_set_rows(c_, p.buffer, flat, p.rows);
+    out_.nodes.push_back(flat);
+    out_.nodes.push_back(store);
+    extra_.insert(store);
+    out_.keep.push_back(store);
   }
   return {};
 }

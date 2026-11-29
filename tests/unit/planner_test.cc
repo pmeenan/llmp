@@ -1016,6 +1016,82 @@ TEST(PlannerPolicyTest, InjectedStageFactsQualifyOnlyThatStagesWeights) {
   EXPECT_FALSE(qualify(injected, 1));
 }
 
+TEST(PlannerPolicyTest, ForeignStageWeightMatchesWeightOwnerComponent) {
+  const auto target_source = base::Sha256{}.Update("target lm_head receipts").Finish();
+  const auto drafter_source = base::Sha256{}.Update("drafter receipts").Finish();
+  const auto semantic = base::Sha256{}.Update("composed dflash2 spec").Finish();
+  const NumericalQualification target_head{
+      .change = NumericalChange::kQ8VectorReduction,
+      .evidence = base::Sha256{}.Update("target head evidence").Finish(),
+      .source = target_source,
+      .semantic = semantic,
+      .stage = 0,
+      .component = 130,
+      .anchor = ir::Primitive(Op::kMatMul),
+      .arch = 121,
+      .min_rows = 6,
+      .max_rows = 16,
+      .max_k = 64,
+      .max_n = 32,
+      .exact_dimensions = true,
+      .incumbent_recipe = true,
+      .weight_role = 0};
+  const NumericalQualification drafter_own{
+      .change = NumericalChange::kQ8VectorReduction,
+      .evidence = base::Sha256{}.Update("drafter own evidence").Finish(),
+      .source = drafter_source,
+      .semantic = semantic,
+      .stage = 1,
+      .component = 12,
+      .anchor = ir::Primitive(Op::kMatMul),
+      .arch = 121,
+      .min_rows = 6,
+      .max_rows = 16,
+      .max_k = 64,
+      .max_n = 32,
+      .exact_dimensions = true,
+      .incumbent_recipe = true,
+      .weight_role = 0};
+  const auto target =
+      NumericalQualifications::Bind(std::array{target_head}, target_source, semantic);
+  const auto drafter =
+      NumericalQualifications::Bind(std::array{drafter_own}, drafter_source, semantic);
+  ASSERT_TRUE(target && drafter);
+  const auto registry = Registry();
+  const auto qualify = [&](const Policy& policy, std::uint16_t node_component,
+                           std::uint16_t weight_stage, std::uint16_t weight_component,
+                           std::uint16_t weight_role) {
+    ir::Builder builder;
+    builder.SetComponent(node_component);
+    auto ref = W(weight_role);
+    ref.stage = weight_stage;
+    ref.component = weight_component;
+    const auto weight = builder.Weight(Q8(64, 32), ref);
+    const auto input = builder.Input(F32({64U, 7U}));
+    const auto output = builder.MatMul(weight, input);
+    builder.Output(output);
+    const auto graph = Finish(builder);
+    const SelectionView view(registry, kDevice, policy, false, false);
+    return view.Qualification(target_head.change, graph, graph.node(graph.producer(output)));
+  };
+  Policy alone{.numerical = *drafter, .active_stage = 1};
+  EXPECT_FALSE(qualify(alone, 12, 0, 130, 0));
+  Policy with_target = alone;
+  with_target.injected_numerical = *target;
+  with_target.injected_stage = 0;
+  // Drafter node.component=12 using target's shared weight (stage=0, component=130) qualifies.
+  ASSERT_TRUE(qualify(with_target, 12, 0, 130, 0));
+  EXPECT_EQ(qualify(with_target, 12, 0, 130, 0)->evidence, target_head.evidence);
+  // Foreign weight with unauthenticated component or role is rejected.
+  EXPECT_FALSE(qualify(with_target, 12, 0, 12, 0));
+  EXPECT_FALSE(qualify(with_target, 12, 0, 131, 0));
+  EXPECT_FALSE(qualify(with_target, 12, 0, 130, 1));
+  // Active stage's own weight still authenticates against node.component.
+  ASSERT_TRUE(qualify(with_target, 12, 1, 12, 0));
+  EXPECT_EQ(qualify(with_target, 12, 1, 12, 0)->evidence, drafter_own.evidence);
+  EXPECT_FALSE(qualify(with_target, 13, 1, 12, 0));
+}
+
 TEST(PlannerPolicyTest, ScalarIncumbentCannotAuthorizeMoreRowsOtherRolesOrGeometry) {
   const auto source = base::Sha256{}.Update("exact scalar checkpoint receipts").Finish();
   const auto semantic = base::Sha256{}.Update("exact scalar admitted spec").Finish();
