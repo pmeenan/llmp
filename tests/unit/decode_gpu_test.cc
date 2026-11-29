@@ -8354,9 +8354,12 @@ TEST_F(DecodeGpuTest, AffineBf16OffsetM1Group32And64MatchesFp64) {
       {.group = 32, .k = 1024, .n_total = 2064, .first = 7, .out = 2048},
       {.group = 32, .k = 2048, .n_total = 2055, .first = 3, .out = 2051},
       {.group = 32, .k = 1024, .n_total = 4105, .first = 3, .out = 4100},
+      {.group = 64, .k = 64, .n_total = 19, .first = 2, .out = 17},
       {.group = 64, .k = 192, .n_total = 49, .first = 1, .out = 48},
-      {.group = 64, .k = 2048, .n_total = 2064, .first = 8, .out = 2048},
       {.group = 64, .k = 1024, .n_total = 4105, .first = 5, .out = 4100},
+      {.group = 64, .k = 2048, .n_total = 2064, .first = 8, .out = 2048},
+      {.group = 64, .k = 5120, .n_total = 137, .first = 3, .out = 131},
+      {.group = 64, .k = 17408, .n_total = 73, .first = 3, .out = 67},
   };
   for (const Case& c : cases) {
     SCOPED_TRACE(std::format("group={} k={} out={}", c.group, c.k, c.out));
@@ -8368,6 +8371,10 @@ TEST_F(DecodeGpuTest, AffineBf16OffsetM1Group32And64MatchesFp64) {
     const Inputs res = MakeInputs(1, c.out, rng_);
     const Buffer y_plain(c.out * sizeof(float));
     const Buffer y_res(c.out * sizeof(float));
+    const Buffer y_res_inplace(c.out * sizeof(float));
+    ASSERT_EQ(cudaMemcpy(y_res_inplace.as<float>(), res.device->as<float>(), c.out * sizeof(float),
+                         cudaMemcpyDeviceToDevice),
+              cudaSuccess);
     const Buffer y_glu(c.out * sizeof(float));
     const Buffer y_m0(c.out * sizeof(float));
     const Buffer y_m1(c.out * sizeof(float));
@@ -8394,6 +8401,20 @@ TEST_F(DecodeGpuTest, AffineBf16OffsetM1Group32And64MatchesFp64) {
                                    .y_stride = c.out,
                                    .vector_path = decode::VectorPath::kAutoRows,
                                    .c = res.device->as<float>(),
+                                   .c_stride = c.out,
+                                   .bf16_input_truncation = true},
+                                  nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                   .first = c.first,
+                                   .outputs = c.out,
+                                   .x = x.device->as<float>(),
+                                   .rows = 1,
+                                   .x_stride = x.stride,
+                                   .y = y_res_inplace.as<float>(),
+                                   .y_stride = c.out,
+                                   .vector_path = decode::VectorPath::kAutoRows,
+                                   .c = y_res_inplace.as<float>(),
                                    .c_stride = c.out,
                                    .bf16_input_truncation = true},
                                   nullptr)
@@ -8434,11 +8455,13 @@ TEST_F(DecodeGpuTest, AffineBf16OffsetM1Group32And64MatchesFp64) {
 
     const auto gp = y_plain.Get<float>();
     const auto gr = y_res.Get<float>();
+    const auto gri = y_res_inplace.Get<float>();
     const auto gg = y_glu.Get<float>();
     const auto gm0 = y_m0.Get<float>();
     const auto gm1 = y_m1.Get<float>();
-    // Multi must match plain bit-for-bit.
+    // Multi must match plain bit-for-bit; in-place y==c must match out-of-place residual.
     EXPECT_EQ(std::memcmp(gp.data(), gm0.data(), c.out * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(gr.data(), gri.data(), c.out * sizeof(float)), 0);
 
     const double tol = Tolerance(DecoderId::kAffineSplit, false, c.k);
     for (std::uint64_t j = 0; j < c.out; ++j) {
