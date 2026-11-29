@@ -4356,161 +4356,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                      leaf.second.kind == InputKind::kMaskF32);
            }) == 1;
   };
-  struct GdnFusedGates {
-    std::size_t add_idx = 0;
-    std::size_t sp_idx = 0;
-    std::size_t mul_idx = 0;
-    std::size_t sig_idx = 0;
-    std::size_t ng_idx = 0;
-  };
-  std::unordered_map<std::size_t, GdnFusedGates> gdn_fused_gates;
-  std::vector<bool> reserved_for_gdn(plan_.steps.size(), false);
-  {
-    const auto region_of_pre = [&](std::size_t k) {
-      return std::ranges::find_if(
-          plan_.regions, [k](const planner::Region& r) { return r.first <= k && k <= r.last; });
-    };
-    const auto same_context_pre = [&](std::size_t a, std::size_t b) {
-      return plan_.steps[a].lane == plan_.steps[b].lane &&
-             std::ranges::contains(plan_.prologue, a) == std::ranges::contains(plan_.prologue, b) &&
-             region_of_pre(a) == region_of_pre(b);
-    };
-    const auto same_storage_pre = [&](const ggml_tensor* a, const ggml_tensor* b) -> bool {
-      if (a == nullptr || b == nullptr) return false;
-      const ggml_tensor* sa = storage(a);
-      const ggml_tensor* sb = storage(b);
-      if (sa == sb) return true;
-      auto holder_of = [&](const ggml_tensor* r) -> TensorId {
-        const auto it = std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
-        if (it == made_.end()) return {};
-        const TensorId tid{static_cast<std::uint32_t>(it - made_.begin())};
-        const TensorId h = Within(tid);
-        return h.valid() ? h : tid;
-      };
-      const TensorId ha = holder_of(sa);
-      const TensorId hb = holder_of(sb);
-      return ha.valid() && ha == hb;
-    };
-    const auto dead_for_pre = [&](const ggml_tensor* t, const ggml_tensor* consumer) -> bool {
-      if (t == nullptr || t->view_src != nullptr) return false;
-      const ggml_tensor* st = storage(t);
-      for (const ggml_tensor* k : out_.keep) {
-        if (storage(k) == st) return false;
-      }
-      for (const TensorId o : p_.outputs()) {
-        if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == st) return false;
-      }
-      for (const TensorId k : p_.keep()) {
-        if (made_.at(k.v) != nullptr && storage(made_.at(k.v)) == st) return false;
-      }
-      for (const auto& step_nodes : wanted) {
-        for (const ggml_tensor* n : step_nodes) {
-          if (n == nullptr || n == consumer || storage(n) == st) continue;
-          for (const auto* s_node : n->src) {
-            if (storage(s_node) == st) return false;
-          }
-          if (storage(n->view_src) == st) return false;
-        }
-      }
-      return true;
-    };
-    for (std::size_t i = 0; i < plan_.steps.size(); ++i) {
-      if (wanted[i].size() != 1 ||
-          registry_.at(plan_.steps[i].implementation).name != kGdnOwnersStepName) {
-        continue;
-      }
-      std::optional<std::size_t> next_ng;
-      for (std::size_t k = i + 1; k < plan_.steps.size(); ++k) {
-        if (!same_context_pre(i, k)) break;
-        if (wanted[k].empty()) continue;
-        next_ng = k;
-        break;
-      }
-      if (!next_ng || wanted[*next_ng].size() != 1 ||
-          registry_.at(plan_.steps[*next_ng].implementation).name != kGdnNormGateName) {
-        continue;
-      }
-      ggml_tensor* const st_step = wanted[i][0];
-      ggml_tensor* const ng = wanted[*next_ng][0];
-      if (!dead_for_pre(st_step, ng) || !GdnOwnersStepNormGatePairs(st_step, ng)) continue;
-
-      const ggml_tensor* g_st = storage(st_step->src[1]);
-      const ggml_tensor* b_st = storage(st_step->src[2]);
-      std::optional<std::size_t> add_idx;
-      std::optional<std::size_t> sig_idx;
-      for (std::size_t k = i; k-- > 0;) {
-        if (!same_context_pre(k, i)) break;
-        if (reserved_for_gdn[k] || wanted[k].size() != 1) continue;
-        const auto kn = registry_.at(plan_.steps[k].implementation).name;
-        if (!sig_idx && kn == kUnaryName && storage(wanted[k][0]) == b_st &&
-            wanted[k][0]->op == GGML_OP_UNARY &&
-            ggml_get_unary_op(wanted[k][0]) == GGML_UNARY_OP_SIGMOID) {
-          sig_idx = k;
-        }
-        if (!add_idx && k >= 2 && kn == kMulName && storage(wanted[k][0]) == g_st &&
-            !reserved_for_gdn[k - 1] && !reserved_for_gdn[k - 2] && same_context_pre(k - 2, i) &&
-            same_context_pre(k - 1, i) && wanted[k - 1].size() == 1 && wanted[k - 2].size() == 1 &&
-            registry_.at(plan_.steps[k - 2].implementation).name == kAddName &&
-            registry_.at(plan_.steps[k - 1].implementation).name == kUnaryName) {
-          add_idx = k - 2;
-        }
-        if (add_idx && sig_idx) break;
-      }
-      if (!add_idx || !sig_idx) continue;
-      ggml_tensor* const add = wanted[*add_idx][0];
-      ggml_tensor* const sp = wanted[*add_idx + 1][0];
-      ggml_tensor* const mul = wanted[*add_idx + 2][0];
-      ggml_tensor* const sig = wanted[*sig_idx][0];
-      if (!dead_for_pre(add, sp) || !dead_for_pre(sp, mul) || !dead_for_pre(mul, st_step) ||
-          !dead_for_pre(sig, st_step) ||
-          !GdnOwnersStepNormGateGatesPairs(add, sp, mul, sig, st_step, ng)) {
-        continue;
-      }
-      const ggml_tensor* alpha = add->src[0];
-      const ggml_tensor* dt_bias = add->src[1];
-      const ggml_tensor* ssm_a = mul->src[0] == sp ? mul->src[1] : mul->src[0];
-      const ggml_tensor* beta_raw = sig->src[0];
-      // Verify gate inputs are not overwritten between their original step and i.
-      bool safe = !same_storage_pre(ng, st_step->src[0]) && !same_storage_pre(ng, alpha) &&
-                  !same_storage_pre(ng, dt_bias) && !same_storage_pre(ng, ssm_a) &&
-                  !same_storage_pre(ng, beta_raw) && !same_storage_pre(ng, mul) &&
-                  !same_storage_pre(ng, sig);
-      const int owners = LlmpOpInt(st_step, 0);
-      for (int o = 0; safe && o < owners; ++o) {
-        const ggml_tensor* st = st_step->src[3 + o];
-        safe = !same_storage_pre(ng, st) && !same_storage_pre(st, ng->src[1]) &&
-               !same_storage_pre(st, ng->src[2]) && !same_storage_pre(st, alpha) &&
-               !same_storage_pre(st, dt_bias) && !same_storage_pre(st, ssm_a) &&
-               !same_storage_pre(st, beta_raw);
-      }
-      for (std::size_t m = std::min(*add_idx, *sig_idx); safe && m < i; ++m) {
-        if (m == *add_idx || m == *add_idx + 1 || m == *add_idx + 2 || m == *sig_idx) continue;
-        for (const ggml_tensor* wt : wanted[m]) {
-          if (m > *add_idx && (same_storage_pre(wt, alpha) || same_storage_pre(wt, dt_bias) ||
-                               same_storage_pre(wt, ssm_a))) {
-            safe = false;
-            break;
-          }
-          if (m > *sig_idx && same_storage_pre(wt, beta_raw)) {
-            safe = false;
-            break;
-          }
-        }
-      }
-      if (!safe) continue;
-      reserved_for_gdn[*add_idx] = true;
-      reserved_for_gdn[*add_idx + 1] = true;
-      reserved_for_gdn[*add_idx + 2] = true;
-      reserved_for_gdn[*sig_idx] = true;
-      gdn_fused_gates[i] = GdnFusedGates{.add_idx = *add_idx,
-                                         .sp_idx = *add_idx + 1,
-                                         .mul_idx = *add_idx + 2,
-                                         .sig_idx = *sig_idx,
-                                         .ng_idx = *next_ng};
-    }
-  }
   for (std::size_t i = 0; i < plan_.steps.size(); ++i) {
-    if (consumed[i] || reserved_for_gdn[i]) continue;
+    if (consumed[i]) continue;
     const auto& s = plan_.steps[i];
     const auto& impl = registry_.at(s.implementation);
     auto want = wanted[i];
@@ -4581,10 +4428,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       return true;
     };
     // Helper: advance past empty structural or already-consumed steps in the same context.
-    // Stop at steps reserved for a later GDN gate fusion so forward fusions cannot claim them.
     const auto next_real = [&](std::size_t from) -> std::optional<std::size_t> {
       for (std::size_t k = from + 1; k < plan_.steps.size(); ++k) {
-        if (!same_context(from, k) || reserved_for_gdn[k]) return std::nullopt;
+        if (!same_context(from, k)) return std::nullopt;
         if (consumed[k] || wanted[k].empty()) continue;
         return k;
       }
@@ -6981,23 +6827,6 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       continue;
     }
     if (impl.name == kGdnOwnersStepName && want.size() == 1) {
-      if (const auto git = gdn_fused_gates.find(i); git != gdn_fused_gates.end()) {
-        const GdnFusedGates& fg = git->second;
-        if (!consumed[fg.add_idx] && !consumed[fg.sp_idx] && !consumed[fg.mul_idx] &&
-            !consumed[fg.sig_idx] && !consumed[fg.ng_idx]) {
-          const std::array origins{fg.add_idx, fg.sp_idx, fg.mul_idx, fg.sig_idx, i, fg.ng_idx};
-          std::vector<ggml_tensor*> fused_nodes{wanted[fg.add_idx][0],
-                                                wanted[fg.sp_idx][0],
-                                                wanted[fg.mul_idx][0],
-                                                wanted[fg.sig_idx][0],
-                                                want[0],
-                                                wanted[fg.ng_idx][0]};
-          if (auto e = emit(kGdnOwnersStepNormGateGatesName, std::move(fused_nodes), origins); !e) {
-            return e;
-          }
-          continue;
-        }
-      }
       if (const auto next = next_real(i);
           next && registry_.at(plan_.steps[*next].implementation).name == kGdnNormGateName &&
           wanted[*next].size() == 1 && dead_tensor(want[0], wanted[*next][0]) &&
@@ -10452,12 +10281,6 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("a GDN owners step/norm_gate pair without its two nodes");
       if (!measuring) valid = CheckGdnOwnersStepNormGate(step.nodes[0], step.nodes[1]);
-    } else if (step.implementation == kGdnOwnersStepNormGateGatesName) {
-      if (step.nodes.size() != 6)
-        return Refused("a GDN owners step/norm_gate/gates fusion without its six nodes");
-      if (!measuring)
-        valid = CheckGdnOwnersStepNormGateGates(step.nodes[0], step.nodes[1], step.nodes[2],
-                                                step.nodes[3], step.nodes[4], step.nodes[5]);
     } else if (step.implementation == kBlockMixRmsNormName ||
                step.implementation == kBlockMixRmsNormElideName ||
                step.implementation == kBlockMixRmsNormBf16ElideName) {
