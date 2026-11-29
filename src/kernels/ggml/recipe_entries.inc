@@ -488,6 +488,12 @@ LLMP_GGML_RECIPE(kRope2dName, llmp::ir::Primitive(llmp::ir::Op::kRope),
                                     has_lead ? n.front() : nullptr);
                  }))
 
+LLMP_GGML_RECIPE(kQkvBiasRopeName, llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "QkvBiasRopeKernel: fused Q/K optional 1D bias + optional F16->F32 convert + "
+                 "single-axis RoPE paired with optional V 1D bias add; paired by lowering",
+                 0, ([](ConstNodes n) { return CheckQkvBiasRope(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunQkvBiasRope(launch, n); }))
+
 LLMP_GGML_RECIPE(kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
                  "HcNormF16Kernel: native 1024-thread flat RMS reduction and F32 scale, then RN "
                  "F16 rows (or the F32 rows) for the HC mix product (experimental)",

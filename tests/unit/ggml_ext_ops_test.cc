@@ -4920,6 +4920,167 @@ TEST_F(GgmlExtOpsTest, RopeNdTransposeInMatchesFp64) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, QkvBiasRopeMatchesUnfused) {
+  // 1. 7-node EXL3 Qwen2.5-0.5B C4 shape: F16 bias + F16->F32 convert + NEOX RoPE (Q & K)
+  //    plus F16 V bias add, compared directly against unfused GGML ops.
+  {
+    constexpr std::int64_t kD = 64, kHq = 14, kHk = 2, kT = 4;
+    const auto q_in_f32 = Normal(701, static_cast<std::size_t>(kD * kHq * kT));
+    const auto q_bias_f32 = Normal(702, static_cast<std::size_t>(kD * kHq));
+    const auto k_in_f32 = Normal(703, static_cast<std::size_t>(kD * kHk * kT));
+    const auto k_bias_f32 = Normal(704, static_cast<std::size_t>(kD * kHk));
+    const auto v_in_f32 = Normal(705, static_cast<std::size_t>(kD * kHk * kT));
+    const auto v_bias_f32 = Normal(706, static_cast<std::size_t>(kD * kHk));
+    const std::vector<std::int32_t> pos{0, 17, 128, 1025};
+
+    ggml_tensor* tq_in =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kD * kHq, kT), Halves(q_in_f32));
+    ggml_tensor* tq_bias =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_F16, kD * kHq), Halves(q_bias_f32));
+    ggml_tensor* tk_in =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kD * kHk, kT), Halves(k_in_f32));
+    ggml_tensor* tk_bias =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_F16, kD * kHk), Halves(k_bias_f32));
+    ggml_tensor* tv_in =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kD * kHk, kT), Halves(v_in_f32));
+    ggml_tensor* tv_bias =
+        Place(ggml_new_tensor_1d(c(), GGML_TYPE_F16, kD * kHk), Halves(v_bias_f32));
+    ggml_tensor* tpos = Place<std::int32_t>(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kT), pos);
+
+    // Unfused reference path.
+    ggml_tensor* rq_add = Place(ggml_add(c(), tq_in, tq_bias));
+    ggml_tensor* rq_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kD * kHq, kT));
+    ggml_tensor* rq_conv = ggml_cpy(c(), rq_add, rq_dst);
+    ggml_tensor* rq_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), rq_conv, kD, kHq, kT), tpos, nullptr, kD,
+                            GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* rk_add = Place(ggml_add(c(), tk_in, tk_bias));
+    ggml_tensor* rk_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kD * kHk, kT));
+    ggml_tensor* rk_conv = ggml_cpy(c(), rk_add, rk_dst);
+    ggml_tensor* rk_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), rk_conv, kD, kHk, kT), tpos, nullptr, kD,
+                            GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* rv_add = Place(ggml_add(c(), tv_in, tv_bias));
+
+    Launched(kg::Add(launch(), rq_add), "ref q_add");
+    Launched(kg::Convert(launch(), rq_conv), "ref q_conv");
+    Launched(kg::RopeExt(launch(), rq_rope), "ref q_rope");
+    Launched(kg::Add(launch(), rk_add), "ref k_add");
+    Launched(kg::Convert(launch(), rk_conv), "ref k_conv");
+    Launched(kg::RopeExt(launch(), rk_rope), "ref k_rope");
+    Launched(kg::Add(launch(), rv_add), "ref v_add");
+
+    const std::vector<float> ref_q = Download(rq_rope);
+    const std::vector<float> ref_k = Download(rk_rope);
+    const std::vector<ggml_fp16_t> ref_v = Download<ggml_fp16_t>(rv_add);
+
+    // Fused 7-node path.
+    ggml_tensor* fq_add = Place(ggml_add(c(), tq_in, tq_bias));
+    ggml_tensor* fq_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kD * kHq, kT));
+    ggml_tensor* fq_conv = ggml_cpy(c(), fq_add, fq_dst);
+    ggml_tensor* fq_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), fq_conv, kD, kHq, kT), tpos, nullptr, kD,
+                            GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* fk_add = Place(ggml_add(c(), tk_in, tk_bias));
+    ggml_tensor* fk_dst = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kD * kHk, kT));
+    ggml_tensor* fk_conv = ggml_cpy(c(), fk_add, fk_dst);
+    ggml_tensor* fk_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), fk_conv, kD, kHk, kT), tpos, nullptr, kD,
+                            GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* fv_add = Place(ggml_add(c(), tv_in, tv_bias));
+
+    std::array<ggml_tensor*, 7> fused_nodes{fq_add,  fq_conv, fv_add, fk_add,
+                                            fk_conv, fq_rope, fk_rope};
+    Launched(kg::RunQkvBiasRope(launch(), fused_nodes), "fused qkv_bias_rope 7-node");
+
+    const std::vector<float> got_q = Download(fq_rope);
+    const std::vector<float> got_k = Download(fk_rope);
+    const std::vector<ggml_fp16_t> got_v = Download<ggml_fp16_t>(fv_add);
+
+    ASSERT_EQ(got_q.size(), ref_q.size());
+    ASSERT_EQ(got_k.size(), ref_k.size());
+    ASSERT_EQ(got_v.size(), ref_v.size());
+    for (std::size_t i = 0; i < got_q.size(); ++i) EXPECT_NEAR(got_q[i], ref_q[i], 1e-5f);
+    for (std::size_t i = 0; i < got_k.size(); ++i) EXPECT_NEAR(got_k[i], ref_k[i], 1e-5f);
+    for (std::size_t i = 0; i < got_v.size(); ++i) EXPECT_EQ(got_v[i], ref_v[i]);
+  }
+
+  // 2. 5-node F32 biased Q+K+V with partial normal RoPE (n_dims < head_dim), plus
+  //    2-node unbiased Q+K RoPE pair.
+  {
+    constexpr std::int64_t kD = 96, kDims = 64, kHq = 8, kHk = 2, kT = 5;
+    const auto q_in = Normal(711, static_cast<std::size_t>(kD * kHq * kT));
+    const auto q_bias = Normal(712, static_cast<std::size_t>(kD * kHq));
+    const auto k_in = Normal(713, static_cast<std::size_t>(kD * kHk * kT));
+    const auto k_bias = Normal(714, static_cast<std::size_t>(kD * kHk));
+    const auto v_in = Normal(715, static_cast<std::size_t>(kD * kHk * kT));
+    const auto v_bias = Normal(716, static_cast<std::size_t>(kD * kHk));
+    const std::vector<std::int32_t> pos{3, 19, 42, 77, 512};
+
+    ggml_tensor* tq_in = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kD * kHq, kT), q_in);
+    ggml_tensor* tq_bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kD * kHq), q_bias);
+    ggml_tensor* tk_in = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kD * kHk, kT), k_in);
+    ggml_tensor* tk_bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kD * kHk), k_bias);
+    ggml_tensor* tv_in = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kD * kHk, kT), v_in);
+    ggml_tensor* tv_bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kD * kHk), v_bias);
+    ggml_tensor* tpos = Place<std::int32_t>(ggml_new_tensor_1d(c(), GGML_TYPE_I32, kT), pos);
+
+    ggml_tensor* rq_add = Place(ggml_add(c(), tq_in, tq_bias));
+    ggml_tensor* rq_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), rq_add, kD, kHq, kT), tpos, nullptr, kDims,
+                            GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* rk_add = Place(ggml_add(c(), tk_in, tk_bias));
+    ggml_tensor* rk_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), rk_add, kD, kHk, kT), tpos, nullptr, kDims,
+                            GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* rv_add = Place(ggml_add(c(), tv_in, tv_bias));
+
+    Launched(kg::Add(launch(), rq_add), "ref f32 q_add");
+    Launched(kg::RopeExt(launch(), rq_rope), "ref f32 q_rope");
+    Launched(kg::Add(launch(), rk_add), "ref f32 k_add");
+    Launched(kg::RopeExt(launch(), rk_rope), "ref f32 k_rope");
+    Launched(kg::Add(launch(), rv_add), "ref f32 v_add");
+
+    const std::vector<float> ref_q = Download(rq_rope);
+    const std::vector<float> ref_k = Download(rk_rope);
+    const std::vector<float> ref_v = Download(rv_add);
+
+    ggml_tensor* fq_add = Place(ggml_add(c(), tq_in, tq_bias));
+    ggml_tensor* fq_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), fq_add, kD, kHq, kT), tpos, nullptr, kDims,
+                            GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* fk_add = Place(ggml_add(c(), tk_in, tk_bias));
+    ggml_tensor* fk_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), fk_add, kD, kHk, kT), tpos, nullptr, kDims,
+                            GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* fv_add = Place(ggml_add(c(), tv_in, tv_bias));
+
+    std::array<ggml_tensor*, 5> fused5{fq_add, fv_add, fk_add, fq_rope, fk_rope};
+    Launched(kg::RunQkvBiasRope(launch(), fused5), "fused qkv_bias_rope 5-node");
+
+    const std::vector<float> got_q = Download(fq_rope);
+    const std::vector<float> got_k = Download(fk_rope);
+    const std::vector<float> got_v = Download(fv_add);
+    for (std::size_t i = 0; i < got_q.size(); ++i) EXPECT_NEAR(got_q[i], ref_q[i], 1e-5f);
+    for (std::size_t i = 0; i < got_k.size(); ++i) EXPECT_NEAR(got_k[i], ref_k[i], 1e-5f);
+    for (std::size_t i = 0; i < got_v.size(); ++i) EXPECT_EQ(got_v[i], ref_v[i]);
+
+    // 2-node unbiased Q+K RoPE pair.
+    ggml_tensor* uq_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), rq_add, kD, kHq, kT), tpos, nullptr, kDims,
+                            GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    ggml_tensor* uk_rope =
+        Place(ggml_rope_ext(c(), ggml_reshape_3d(c(), rk_add, kD, kHk, kT), tpos, nullptr, kDims,
+                            GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    std::array<ggml_tensor*, 2> fused2{uq_rope, uk_rope};
+    Launched(kg::RunQkvBiasRope(launch(), fused2), "fused qkv_bias_rope 2-node");
+    const std::vector<float> got_uq = Download(uq_rope);
+    const std::vector<float> got_uk = Download(uk_rope);
+    for (std::size_t i = 0; i < got_uq.size(); ++i) EXPECT_NEAR(got_uq[i], ref_q[i], 1e-5f);
+    for (std::size_t i = 0; i < got_uk.size(); ++i) EXPECT_NEAR(got_uk[i], ref_k[i], 1e-5f);
+  }
+}
+
 // A causal prompt chunk of 1,024 rows or more over 256-padded cells takes the
 // mask pre-pass, which reads whole query tiles; the framework pads masks to 32
 // rows (components/step.h kMaskRowAlign). Where the 64-row tiles' tail would

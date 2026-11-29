@@ -7210,4 +7210,176 @@ std::expected<void, KernelFailure> RunConcatVec4(LaunchContext& launch, ggml_ten
   });
 }
 
+namespace {
+
+struct QkvBiasRopeArgs {
+  const void* q_in;
+  const void* q_bias;
+  float* q_out;
+  const void* k_in;
+  const void* k_bias;
+  float* k_out;
+  const void* v_in;
+  const void* v_bias;
+  void* v_out;
+  const std::int32_t* pos;
+  const float* freqs;
+  int head_dim;
+  int n_dims;
+  int n_offs;
+  int hq;
+  int hk;
+  int v_dim;
+  int q_blocks;
+  int qk_blocks;
+  int v_blocks_per_row;
+  float theta_scale;
+  float freq_scale;
+  bool q_f16;
+  bool k_f16;
+  bool v_f16;
+};
+
+__device__ __forceinline__ float LoadBiasRopeVal(const void* in, const void* bias, bool is_f16,
+                                                 std::int64_t idx, int b_idx) {
+  if (is_f16) {
+    __half x = static_cast<const __half*>(in)[idx];
+    if (bias != nullptr) x = __hadd(x, static_cast<const __half*>(bias)[b_idx]);
+    return __half2float(x);
+  }
+  float x = static_cast<const float*>(in)[idx];
+  if (bias != nullptr) x += static_cast<const float*>(bias)[b_idx];
+  return x;
+}
+
+template <bool kNeox>
+__global__ void __launch_bounds__(256)
+    QkvBiasRopeKernel(const __grid_constant__ QkvBiasRopeArgs args) {
+  const int bid = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (bid < args.qk_blocks) {
+    const bool is_k = bid >= args.q_blocks;
+    const int local_bid = is_k ? (bid - args.q_blocks) : bid;
+    const int heads = is_k ? args.hk : args.hq;
+    const int h = local_bid % heads;
+    const int t = local_bid / heads;
+    const void* in = is_k ? args.k_in : args.q_in;
+    const void* bias = is_k ? args.k_bias : args.q_bias;
+    float* out = is_k ? args.k_out : args.q_out;
+    const bool is_f16 = is_k ? args.k_f16 : args.q_f16;
+    const std::int64_t head_base = (static_cast<std::int64_t>(t) * heads + h) * args.head_dim;
+    const int bias_base = h * args.head_dim;
+    const int pairs = args.n_dims >> 1;
+    const float pos_f = static_cast<float>(args.pos[t]);
+    for (int pr = tid; pr < pairs; pr += static_cast<int>(blockDim.x)) {
+      const int i0 = kNeox ? (args.n_offs + pr) : (args.n_offs + (2 * pr));
+      const int i1 = kNeox ? (i0 + pairs) : (i0 + 1);
+      const float x0 = LoadBiasRopeVal(in, bias, is_f16, head_base + i0, bias_base + i0);
+      const float x1 = LoadBiasRopeVal(in, bias, is_f16, head_base + i1, bias_base + i1);
+      const float ff = args.freqs != nullptr ? args.freqs[pr] : 1.0f;
+      const float theta_base = pos_f * powf(args.theta_scale, static_cast<float>(pr));
+      const float theta = (theta_base / ff) * args.freq_scale;
+      const float sin_t = sinf(theta);
+      const float cos_t = cosf(theta);
+      out[head_base + i0] = (x0 * cos_t) - (x1 * sin_t);
+      out[head_base + i1] = (x0 * sin_t) + (x1 * cos_t);
+    }
+    if (args.n_dims < args.head_dim) {
+      for (int c = tid; c < args.head_dim; c += static_cast<int>(blockDim.x)) {
+        if (c < args.n_offs || c >= args.n_offs + args.n_dims) {
+          out[head_base + c] = LoadBiasRopeVal(in, bias, is_f16, head_base + c, bias_base + c);
+        }
+      }
+    }
+    return;
+  }
+  const int v_bid = bid - args.qk_blocks;
+  const int t = v_bid / args.v_blocks_per_row;
+  const int chunk = v_bid % args.v_blocks_per_row;
+  const int base_c = chunk * (static_cast<int>(blockDim.x) * 2);
+  const std::int64_t row_base = static_cast<std::int64_t>(t) * args.v_dim;
+#pragma unroll
+  for (int step = 0; step < 2; ++step) {
+    const int c = base_c + (step * static_cast<int>(blockDim.x)) + tid;
+    if (c < args.v_dim) {
+      if (args.v_f16) {
+        const __half x = static_cast<const __half*>(args.v_in)[row_base + c];
+        const __half b = static_cast<const __half*>(args.v_bias)[c];
+        static_cast<__half*>(args.v_out)[row_base + c] = __hadd(x, b);
+      } else {
+        const float x = static_cast<const float*>(args.v_in)[row_base + c];
+        const float b = static_cast<const float*>(args.v_bias)[c];
+        static_cast<float*>(args.v_out)[row_base + c] = x + b;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunQkvBiasRope(LaunchContext& launch,
+                                                  std::span<ggml_tensor* const> nodes) {
+  std::array<const ggml_tensor*, 7> cnodes{};
+  if (nodes.size() > cnodes.size()) return CheckQkvBiasRope({});
+  for (std::size_t i = 0; i < nodes.size(); ++i) cnodes[i] = nodes[i];
+  const std::span<const ggml_tensor* const> cspan(cnodes.data(), nodes.size());
+  if (auto checked = CheckQkvBiasRope(cspan); !checked) return checked;
+  const auto parsed = ParseQkvBiasRope(cspan);
+  if (!parsed) return CheckQkvBiasRope(cspan);
+  const ggml_tensor* qr = parsed->q_rope;
+  const ggml_tensor* kr = parsed->k_rope;
+  const ggml_tensor* va = parsed->v_add;
+  const int rows = static_cast<int>(qr->ne[2]);
+  const int n_dims = static_cast<int>(qr->op_params[1]);
+  const int pairs = n_dims >> 1;
+  const int threads = std::clamp(((pairs + 31) / 32) * 32, 32, 256);
+  const int q_blocks = static_cast<int>(qr->ne[1]) * rows;
+  const int k_blocks = kr != nullptr ? static_cast<int>(kr->ne[1]) * rows : 0;
+  const int v_dim = va != nullptr ? static_cast<int>(parsed->v_in->ne[0]) : 0;
+  const int v_blocks_per_row = va != nullptr ? ((v_dim + (threads * 2) - 1) / (threads * 2)) : 0;
+  const unsigned total_blocks =
+      static_cast<unsigned>(q_blocks + k_blocks + (v_blocks_per_row * rows));
+  float freq_base = 10000.0f;
+  float freq_scale = 1.0f;
+  std::memcpy(&freq_base, qr->op_params + 5, sizeof(float));
+  std::memcpy(&freq_scale, qr->op_params + 6, sizeof(float));
+  const bool neox = qr->op_params[2] == GGML_ROPE_TYPE_NEOX;
+  QkvBiasRopeArgs args{};
+  args.q_in = parsed->q_in->data;
+  args.q_bias = parsed->q_bias != nullptr ? parsed->q_bias->data : nullptr;
+  args.q_out = static_cast<float*>(qr->data);
+  args.k_in = kr != nullptr ? parsed->k_in->data : nullptr;
+  args.k_bias = parsed->k_bias != nullptr ? parsed->k_bias->data : nullptr;
+  args.k_out = kr != nullptr ? static_cast<float*>(kr->data) : nullptr;
+  args.v_in = va != nullptr ? parsed->v_in->data : nullptr;
+  args.v_bias = parsed->v_bias != nullptr ? parsed->v_bias->data : nullptr;
+  args.v_out = va != nullptr ? va->data : nullptr;
+  args.pos = static_cast<const std::int32_t*>(qr->src[1]->data);
+  args.freqs = qr->src[2] != nullptr ? static_cast<const float*>(qr->src[2]->data) : nullptr;
+  args.head_dim = static_cast<int>(qr->ne[0]);
+  args.n_dims = n_dims;
+  args.n_offs = static_cast<int>(qr->op_params[15]);
+  args.hq = static_cast<int>(qr->ne[1]);
+  args.hk = kr != nullptr ? static_cast<int>(kr->ne[1]) : 0;
+  args.v_dim = v_dim;
+  args.q_blocks = q_blocks;
+  args.qk_blocks = q_blocks + k_blocks;
+  args.v_blocks_per_row = v_blocks_per_row;
+  args.theta_scale = std::pow(freq_base, -2.0f / static_cast<float>(n_dims));
+  args.freq_scale = freq_scale;
+  args.q_f16 = parsed->q_conv != nullptr;
+  args.k_f16 = parsed->k_conv != nullptr;
+  args.v_f16 = va != nullptr && va->type == GGML_TYPE_F16;
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    if (neox) {
+      QkvBiasRopeKernel<true>
+          <<<total_blocks, static_cast<unsigned>(threads), 0, ctx.stream()>>>(args);
+    } else {
+      QkvBiasRopeKernel<false>
+          <<<total_blocks, static_cast<unsigned>(threads), 0, ctx.stream()>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
 }  // namespace llmp::kernels::ggml

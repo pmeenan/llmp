@@ -2234,6 +2234,7 @@ inline constexpr std::string_view kMulAddLnModShiftName = "llmp.mul_add_ln_mod_s
 inline constexpr std::string_view kClampRmsNormName = "llmp.clamp_rms_norm";
 inline constexpr std::string_view kGluClampBf16Name = "llmp.glu_clamp_bf16";
 inline constexpr std::string_view kRope2dName = "llmp.rope_2d";
+inline constexpr std::string_view kQkvBiasRopeName = "llmp.qkv_bias_rope";
 
 bool LayerNormAffinePairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* add);
 std::expected<void, KernelFailure> CheckLayerNormAffine(const ggml_tensor* norm,
@@ -2404,6 +2405,29 @@ std::expected<void, KernelFailure> CheckRope2d(const ggml_tensor* r1, const ggml
                                                const ggml_tensor* cont = nullptr);
 std::expected<void, KernelFailure> RunRope2d(LaunchContext& launch, ggml_tensor* r1,
                                              ggml_tensor* r2, ggml_tensor* cont = nullptr);
+
+// Fused Q/K optional 1D bias + optional F16->F32 convert + single-axis RoPE
+// paired with optional V 1D bias add in one launch (llmp.qkv_bias_rope).
+struct QkvBiasRopeNodes {
+  const ggml_tensor* q_rope = nullptr;
+  const ggml_tensor* q_conv = nullptr;
+  const ggml_tensor* q_add = nullptr;
+  const ggml_tensor* q_in = nullptr;
+  const ggml_tensor* q_bias = nullptr;
+  const ggml_tensor* k_rope = nullptr;
+  const ggml_tensor* k_conv = nullptr;
+  const ggml_tensor* k_add = nullptr;
+  const ggml_tensor* k_in = nullptr;
+  const ggml_tensor* k_bias = nullptr;
+  const ggml_tensor* v_add = nullptr;
+  const ggml_tensor* v_in = nullptr;
+  const ggml_tensor* v_bias = nullptr;
+};
+std::optional<QkvBiasRopeNodes> ParseQkvBiasRope(std::span<const ggml_tensor* const> nodes);
+bool QkvBiasRopePairs(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckQkvBiasRope(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunQkvBiasRope(LaunchContext& launch,
+                                                  std::span<ggml_tensor* const> nodes);
 
 }  // namespace llmp::kernels::ggml
 

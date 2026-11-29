@@ -4049,4 +4049,260 @@ std::expected<void, KernelFailure> CheckMulAddLnModShift(const ggml_tensor* mul,
   return {};
 }
 
+namespace {
+
+const ggml_tensor* UnwrapContigReshape(const ggml_tensor* t) {
+  while (t != nullptr && t->op == GGML_OP_RESHAPE && t->view_offs == 0 && t->src[0] != nullptr)
+    t = t->src[0];
+  return t;
+}
+
+bool Split1dBiasAdd(const ggml_tensor* add, std::int64_t rows, const ggml_tensor*& in_out,
+                    const ggml_tensor*& bias_out) {
+  if (add == nullptr || add->op != GGML_OP_ADD || add->src[0] == nullptr ||
+      add->src[1] == nullptr || !ggml_is_contiguous(add))
+    return false;
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  if (a->type != add->type || b->type != add->type || !ggml_is_contiguous(a) ||
+      !ggml_is_contiguous(b))
+    return false;
+  const auto match_pair = [&](const ggml_tensor* x, const ggml_tensor* bias) {
+    return x->ne[0] > 0 && x->ne[1] == rows && x->ne[2] == 1 && x->ne[3] == 1 &&
+           bias->ne[0] == x->ne[0] && bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1 &&
+           ggml_are_same_shape(add, x);
+  };
+  if (match_pair(a, b)) {
+    in_out = a;
+    bias_out = b;
+    return true;
+  }
+  if (match_pair(b, a)) {
+    in_out = b;
+    bias_out = a;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::optional<QkvBiasRopeNodes> ParseQkvBiasRope(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 2 || nodes.size() > 7) return std::nullopt;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (nodes[i] == nullptr) return std::nullopt;
+    for (std::size_t j = i + 1; j < nodes.size(); ++j) {
+      if (nodes[i] == nodes[j]) return std::nullopt;
+    }
+  }
+  std::array<bool, 7> used{};
+  auto find_in = [&](const ggml_tensor* t) -> std::optional<std::size_t> {
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+      if (!used[i] && nodes[i] == t) return i;
+    }
+    return std::nullopt;
+  };
+  QkvBiasRopeNodes parsed{};
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (nodes[i]->op == GGML_OP_ROPE) {
+      if (parsed.q_rope == nullptr) {
+        parsed.q_rope = nodes[i];
+        used[i] = true;
+      } else if (parsed.k_rope == nullptr) {
+        parsed.k_rope = nodes[i];
+        used[i] = true;
+      } else {
+        return std::nullopt;
+      }
+    }
+  }
+  if (parsed.q_rope == nullptr) return std::nullopt;
+  auto trace_branch = [&](const ggml_tensor* rope, const ggml_tensor*& conv,
+                          const ggml_tensor*& add, const ggml_tensor*& in,
+                          const ggml_tensor*& bias) -> bool {
+    const ggml_tensor* cur = UnwrapContigReshape(rope->src[0]);
+    if (cur == nullptr) return false;
+    if (const auto ci = find_in(cur); ci && nodes[*ci]->op == GGML_OP_CPY) {
+      conv = nodes[*ci];
+      used[*ci] = true;
+      cur = UnwrapContigReshape(conv->src[0]);
+      if (cur == nullptr) return false;
+    }
+    if (const auto ai = find_in(cur); ai && nodes[*ai]->op == GGML_OP_ADD) {
+      add = nodes[*ai];
+      used[*ai] = true;
+      if (!Split1dBiasAdd(add, rope->ne[2], in, bias)) return false;
+      return true;
+    }
+    in = cur;
+    bias = nullptr;
+    return true;
+  };
+  if (!trace_branch(parsed.q_rope, parsed.q_conv, parsed.q_add, parsed.q_in, parsed.q_bias))
+    return std::nullopt;
+  if (parsed.k_rope != nullptr &&
+      !trace_branch(parsed.k_rope, parsed.k_conv, parsed.k_add, parsed.k_in, parsed.k_bias))
+    return std::nullopt;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (used[i]) continue;
+    if (nodes[i]->op != GGML_OP_ADD || parsed.v_add != nullptr) return std::nullopt;
+    parsed.v_add = nodes[i];
+    used[i] = true;
+    if (!Split1dBiasAdd(parsed.v_add, parsed.q_rope->ne[2], parsed.v_in, parsed.v_bias))
+      return std::nullopt;
+  }
+  const std::array<const ggml_tensor*, 4> inters{parsed.q_add, parsed.q_conv, parsed.k_add,
+                                                 parsed.k_conv};
+  const std::array<const ggml_tensor*, 6> leaves{parsed.q_in,   parsed.k_in,   parsed.v_in,
+                                                 parsed.q_bias, parsed.k_bias, parsed.v_bias};
+  for (const ggml_tensor* inter : inters) {
+    if (inter == nullptr) continue;
+    for (const ggml_tensor* leaf : leaves) {
+      if (leaf == inter) return std::nullopt;
+    }
+  }
+  return parsed;
+}
+
+bool QkvBiasRopePairs(std::span<const ggml_tensor* const> nodes) {
+  const auto parsed = ParseQkvBiasRope(nodes);
+  if (!parsed) return false;
+  const auto check_rope_branch = [&](const ggml_tensor* rope, const ggml_tensor* conv,
+                                     const ggml_tensor* add, const ggml_tensor* in) -> bool {
+    if (rope == nullptr || rope->op != GGML_OP_ROPE || rope->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(rope) || rope->ne[3] != 1 || rope->ne[0] <= 0 ||
+        (rope->ne[0] % 2) != 0 || rope->ne[1] <= 0 || rope->ne[2] <= 0)
+      return false;
+    const ggml_tensor* x = rope->src[0];
+    if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+        !ggml_are_same_shape(rope, x))
+      return false;
+    const ggml_tensor* pos = rope->src[1];
+    if (pos == nullptr || pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) ||
+        pos->ne[0] != rope->ne[2])
+      return false;
+    const std::int32_t n_dims = rope->op_params[1];
+    const std::int32_t mode = rope->op_params[2];
+    const std::int32_t n_offs = rope->op_params[15];
+    if ((mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_NORMAL) || n_dims <= 0 ||
+        (n_dims % 2) != 0 || n_offs < 0 || (n_offs % 2) != 0 || n_offs + n_dims > rope->ne[0] ||
+        rope->op_params[11] != 0 || rope->op_params[12] != 0)
+      return false;
+    const float freq_base = detail::ParamF32(rope, 5);
+    const float freq_scale = detail::ParamF32(rope, 6);
+    if (!std::isfinite(freq_base) || !(freq_base > 0.0f) || !std::isfinite(freq_scale) ||
+        !(freq_scale > 0.0f) || detail::ParamF32(rope, 7) != 0.0f ||
+        detail::ParamF32(rope, 8) != 1.0f)
+      return false;
+    if (const ggml_tensor* freqs = rope->src[2]; freqs != nullptr) {
+      if (freqs->type != GGML_TYPE_F32 || !ggml_is_contiguous(freqs) ||
+          freqs->ne[0] != (n_dims / 2))
+        return false;
+    }
+    const ggml_type expect_in = conv != nullptr ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    if (conv != nullptr) {
+      if (conv->op != GGML_OP_CPY || conv->type != GGML_TYPE_F32 || !ggml_is_contiguous(conv) ||
+          conv->src[0] == nullptr || conv->src[0]->type != GGML_TYPE_F16 ||
+          !ggml_is_contiguous(conv->src[0]) || ggml_nelements(conv) != ggml_nelements(rope))
+        return false;
+    }
+    if (add != nullptr) {
+      if (add->type != expect_in || in->ne[0] != rope->ne[0] * rope->ne[1]) return false;
+    } else {
+      if (in == nullptr || in->type != expect_in || !ggml_is_contiguous(in) ||
+          ggml_nelements(in) != ggml_nelements(rope))
+        return false;
+    }
+    return true;
+  };
+  if (!check_rope_branch(parsed->q_rope, parsed->q_conv, parsed->q_add, parsed->q_in)) return false;
+  const ggml_tensor* qr = parsed->q_rope;
+  if (parsed->k_rope != nullptr) {
+    if (!check_rope_branch(parsed->k_rope, parsed->k_conv, parsed->k_add, parsed->k_in))
+      return false;
+    const ggml_tensor* kr = parsed->k_rope;
+    if (kr->ne[0] != qr->ne[0] || kr->ne[2] != qr->ne[2] || kr->src[1] != qr->src[1] ||
+        kr->src[2] != qr->src[2] || kr->op_params[1] != qr->op_params[1] ||
+        kr->op_params[2] != qr->op_params[2] || kr->op_params[15] != qr->op_params[15] ||
+        detail::ParamF32(kr, 5) != detail::ParamF32(qr, 5) ||
+        detail::ParamF32(kr, 6) != detail::ParamF32(qr, 6))
+      return false;
+  }
+  if (parsed->v_add != nullptr) {
+    if ((parsed->v_add->type != GGML_TYPE_F16 && parsed->v_add->type != GGML_TYPE_F32) ||
+        parsed->v_in->ne[0] > 0x7FFFFFFF)
+      return false;
+  }
+  const std::int64_t rows = qr->ne[2];
+  const std::int64_t head_dim = qr->ne[0];
+  const std::int64_t pairs = qr->op_params[1] / 2;
+  const std::int64_t threads = std::clamp<std::int64_t>(((pairs + 31) / 32) * 32, 32, 256);
+  const std::int64_t q_blocks = qr->ne[1] * rows;
+  const std::int64_t k_blocks = parsed->k_rope != nullptr ? parsed->k_rope->ne[1] * rows : 0;
+  const std::int64_t v_blocks_per_row =
+      parsed->v_add != nullptr ? ((parsed->v_in->ne[0] + (threads * 2) - 1) / (threads * 2)) : 0;
+  const std::int64_t total_blocks = q_blocks + k_blocks + (v_blocks_per_row * rows);
+  if (head_dim > 0x7FFFFFFF || total_blocks <= 0 || total_blocks > 0x7FFFFFFF) return false;
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckQkvBiasRope(std::span<const ggml_tensor* const> nodes) {
+  const auto parsed = ParseQkvBiasRope(nodes);
+  if (!parsed) return Rejected("llmp.qkv_bias_rope requires 2 to 7 matched Q/K/V bias/rope nodes");
+  for (const ggml_tensor* n : nodes) {
+    if (n->op == GGML_OP_ADD) {
+      if (auto checked = CheckBinary(n, GGML_OP_ADD); !checked) return checked;
+    } else if (n->op == GGML_OP_CPY) {
+      if (auto checked = CheckConvert(n); !checked) return std::unexpected(checked.error());
+    } else if (n->op == GGML_OP_ROPE) {
+      if (auto checked = CheckRopeExt(n); !checked) return checked;
+    }
+  }
+  if (!QkvBiasRopePairs(nodes))
+    return Rejected("llmp.qkv_bias_rope operands do not satisfy fused bias+rope geometry");
+  const ggml_tensor* q_out = parsed->q_rope;
+  const ggml_tensor* k_out = parsed->k_rope;
+  const ggml_tensor* v_out = parsed->v_add;
+  if (k_out != nullptr && detail::Overlap(q_out, k_out))
+    return Rejected("llmp.qkv_bias_rope Q and K outputs overlap");
+  if (v_out != nullptr && detail::Overlap(q_out, v_out))
+    return Rejected("llmp.qkv_bias_rope Q and V outputs overlap");
+  if (k_out != nullptr && v_out != nullptr && detail::Overlap(k_out, v_out))
+    return Rejected("llmp.qkv_bias_rope K and V outputs overlap");
+  const std::array<const ggml_tensor*, 3> outs{q_out, k_out, v_out};
+  const std::array<const ggml_tensor*, 5> shared_in{parsed->q_rope->src[1], parsed->q_rope->src[2],
+                                                    parsed->q_bias, parsed->k_bias, parsed->v_bias};
+  for (const ggml_tensor* out : outs) {
+    if (out == nullptr) continue;
+    for (const ggml_tensor* s : shared_in) {
+      if (s != nullptr && detail::Overlap(out, s))
+        return Rejected("llmp.qkv_bias_rope output overlaps pos/freq/bias input");
+    }
+  }
+  const auto check_in_alias = [&](const ggml_tensor* out, const ggml_tensor* own_in,
+                                  bool allow_inplace, const ggml_tensor* other1,
+                                  const ggml_tensor* other2) -> std::expected<void, KernelFailure> {
+    if (out == nullptr) return {};
+    if (own_in != nullptr && detail::Overlap(out, own_in) &&
+        (!allow_inplace || out->data != own_in->data))
+      return Rejected("llmp.qkv_bias_rope output overlaps its own input");
+    if (other1 != nullptr && detail::Overlap(out, other1))
+      return Rejected("llmp.qkv_bias_rope output overlaps another branch's input");
+    if (other2 != nullptr && detail::Overlap(out, other2))
+      return Rejected("llmp.qkv_bias_rope output overlaps another branch's input");
+    return {};
+  };
+  if (auto ok = check_in_alias(q_out, parsed->q_in, parsed->q_conv == nullptr, parsed->k_in,
+                               parsed->v_in);
+      !ok)
+    return ok;
+  if (auto ok = check_in_alias(k_out, parsed->k_in, parsed->k_conv == nullptr, parsed->q_in,
+                               parsed->v_in);
+      !ok)
+    return ok;
+  if (auto ok = check_in_alias(v_out, parsed->v_in, true, parsed->q_in, parsed->k_in); !ok)
+    return ok;
+  return {};
+}
+
 }  // namespace llmp::kernels::ggml
