@@ -3560,6 +3560,9 @@ constexpr std::array kApprovals{
     // Re-imported self-contained (SelfArt, 2026-11-16), its model type the
     // checkpoint's own (`qwen4_exp`, a dialect of this mapping); its payload
     // byte for byte the earlier import's.
+    // First official D-142 n=3 swap ABBA vs TensorFold 0.6.6 (spark-b, 7a936484-mlx-abba3
+    // @ 7a936484, greedy_ok=true, cache_n_violations=0): NOT_QUALIFIED (pf8k 0.6899x,
+    // dec8k 0.8826x, c1 0.8526x, c2 0.9574x unresolved, c4 0.8346x).
     Approval{.name = "qwen3.8-flash-next-mlx",
              .label = "Qwen3.8 MLX",
              .architecture = "qwen4exp",
@@ -3575,7 +3578,7 @@ constexpr std::array kApprovals{
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
              .mapping = &spec::mappings::Qwen38Mapping,
-             .performance = PerformanceStatus::kUnmeasured},
+             .performance = PerformanceStatus::kSlower},
     // Its mapping deliberately has no policy rules: the engine's default
     // outside the shared route's own recipe.
     // Track 2U D-142 n=4 swap ABBA vs llama.cpp v1.0.0 (spark, t1-dsv4-q2k-662bc6a5-r2 @ 662bc6a5,
@@ -4495,13 +4498,17 @@ constexpr std::array kKokoro82mComponents{
 };
 
 constexpr std::array kSpeechApprovals{
+    // D-142 n=4 interleaved ABBA (spark-b, breeze-9159009e-abba @ 9159009e, 8 distinct prompts
+    // at checkpoint-default sampling T=0.9 top_k=50 rep_pen=1.1, 0 runaways across 192 utterances)
+    // vs llmp-tts-reference:20261103: QUALIFIED (6/6 faster: c1/c2/c4 inv_rtf 1.6030x/1.7927x/
+    // 2.7722x, c1/c2/c4 wall_s 1.5283x/1.7060x/2.6209x).
     SpeechApproval{.name = "breeze-tts-2",
                    .label = "BreezeTTS2",
                    .architecture = "BreezeTTSSpeechPipeline",
                    .sources = {},
                    .spec = "4bb7bcc8177ba545dde0c7e43234b234916ad05b98864b1d1db2082add23860a",
                    .components = kBreezeTts2Components,
-                   .performance = PerformanceStatus::kUnresolved},
+                   .performance = PerformanceStatus::kQualified},
     SpeechApproval{.name = "qwen3-tts-12hz-0.6b-customvoice",
                    .label = "Qwen3TTS06B",
                    .architecture = "Qwen3TTSSpeechPipeline",
