@@ -17,7 +17,7 @@ constexpr std::array kI16Rows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{
 constexpr std::array kAdditionalI16Rows{std::uint64_t{5}, std::uint64_t{6}, std::uint64_t{7}};
 constexpr std::array kFurtherI16Rows{std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11},
                                      std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14},
-                                     std::uint64_t{15}};
+                                     std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kF32{Encoding::kF32};
 constexpr std::array kBf16{Encoding::kBF16};
 constexpr std::array kMxfp8{Encoding::kMxfp8};
@@ -122,14 +122,15 @@ constexpr std::string_view kFinalReport = "docs/experiments/m36-final/README.md"
 // same GGUF within its own spread. Not dense products, not other types. Speed
 // decides where the preparation runs: Gemma 4 26B's Q4_K gate_up keeps GGML's
 // MMVQ by a measured routed rank cell (kernels/ggml/measured_ranks.h).
-constexpr std::array kXm7Expert{Encoding::kQ4_K, Encoding::kQ5_K};
-// Rows 2 to 8 only: at one row the measured A/B (Mistral Small 4 C1 0.999x)
+constexpr std::array kXm7Expert{Encoding::kQ4_K, Encoding::kQ5_K, Encoding::kQ5_1};
+// Rows 2 to 16: at one row the measured A/B (Mistral Small 4 C1 0.999x)
 // is no win over GGML MMVQ, so a speed-only feature does not take it
-// (AGENTS.md rule 11); row 1 stays on ggml.mul_mat_id.mmvq. Q5_1 (Gemma 4
-// 26B down) is not granted: no cell reached 1.05x (README section 2).
-constexpr std::array kXm7Rows{std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{4},
-                              std::uint64_t{5}, std::uint64_t{6}, std::uint64_t{7},
-                              std::uint64_t{8}};
+// (AGENTS.md rule 11); row 1 stays on ggml.mul_mat_id.mmvq. Rows 9..16 and
+// Q5_1 unlock P=4 warp-rows expert deduplication at C4 verify (rows = 16).
+constexpr std::array kXm7Rows{
+    std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},  std::uint64_t{5},  std::uint64_t{6},
+    std::uint64_t{7},  std::uint64_t{8},  std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11},
+    std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::string_view kXm7Report =
     "docs/experiments/m35-xm7/selected-q8-quality-evidence.json";
 constexpr std::string_view kXm7Digest =
@@ -222,9 +223,10 @@ constexpr std::string_view kTrack2Gemma4PleTf32Digest =
 // arithmetic measured at one and four rows (and DSpark's draft/verify rows)
 // is the arithmetic of each listed row.
 constexpr std::array kAllI16Rows{
-    std::uint64_t{1},  std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},  std::uint64_t{5},
-    std::uint64_t{6},  std::uint64_t{7},  std::uint64_t{8},  std::uint64_t{9},  std::uint64_t{10},
-    std::uint64_t{11}, std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14}, std::uint64_t{15}};
+    std::uint64_t{1},  std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},
+    std::uint64_t{5},  std::uint64_t{6},  std::uint64_t{7},  std::uint64_t{8},
+    std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11}, std::uint64_t{12},
+    std::uint64_t{13}, std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
 // The pre-D3a-h reports (the native audit, the Qwen GGUF vector record, the
 // final M3.6 record, the image record) predate component roles: each states an
 // encoding/semantic domain, and U4 (D-126,

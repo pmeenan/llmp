@@ -1845,7 +1845,7 @@ TEST_P(NativeGemmaAdmissionTest, ChoosesExactProfileAndEnvelopeRecipeWithoutChec
   EXPECT_EQ(rule->joined_prompt_rows, 0U);
   const std::string_view expected_text = gemma3             ? "max_decode_rows 16\n"
                                          : GetParam() == 26 ? "max_decode_rows 16\n"
-                                                              "compact_expert_min_rows 1024\n"
+                                                              "compact_expert_min_rows 64\n"
                                                               "enable owner_solo_prompts\n"
                                                               "disable owner_padded_reads\n"
                                                             : "max_decode_rows 16\n"
@@ -2297,7 +2297,7 @@ TEST(ComponentAdmissionDrafterTest, InjectFcI16GrantComesFromItsOwnScopedRecord)
       continue;
     EXPECT_EQ(grant.stage, 1);
     EXPECT_EQ(llmp::base::ToHex(grant.evidence), own->digest);
-    EXPECT_LE(grant.max_rows, 15U);
+    EXPECT_LE(grant.max_rows, 16U);
     roles.insert(std::string(inject.def->roles[grant.weight_role].name));
   }
   EXPECT_EQ(roles, (std::set<std::string>{"fc"}));
@@ -2848,9 +2848,10 @@ TEST_F(ComponentAdmissionTest, I16ProjectionUsesIndependentEvidenceAndSeparateRo
   for (const auto& grant : (*facts)->entries()) {
     if (grant.change != pl::NumericalChange::kBlock32I16ProductInput) continue;
     EXPECT_EQ(grant.min_rows, grant.max_rows);
-    EXPECT_TRUE(std::ranges::contains(std::array{1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 6ULL, 7ULL, 8ULL,
-                                                 9ULL, 10ULL, 11ULL, 12ULL, 13ULL, 14ULL, 15ULL},
-                                      grant.min_rows));
+    EXPECT_TRUE(
+        std::ranges::contains(std::array{1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 6ULL, 7ULL, 8ULL, 9ULL,
+                                         10ULL, 11ULL, 12ULL, 13ULL, 14ULL, 15ULL, 16ULL},
+                              grant.min_rows));
     EXPECT_TRUE(grant.exact_dimensions);
     EXPECT_EQ(grant.anchor, llmp::ir::Primitive(llmp::ir::Op::kMatMul));
     EXPECT_EQ(grant.stage, 0);
@@ -2901,7 +2902,7 @@ TEST_F(ComponentAdmissionTest, I16ProjectionUsesIndependentEvidenceAndSeparateRo
   EXPECT_EQ(std::vector(further->encodings.begin(), further->encodings.end()),
             std::vector(record->encodings.begin(), record->encodings.end()));
   EXPECT_EQ(std::vector(further->rows.begin(), further->rows.end()),
-            (std::vector<std::uint64_t>{9, 10, 11, 12, 13, 14, 15}));
+            (std::vector<std::uint64_t>{9, 10, 11, 12, 13, 14, 15, 16}));
   EXPECT_EQ(further->digest, "dfb7f434c8f6ab8d0a367702df3020b809fade640783ee28f8762f14acb2fc90");
   for (const auto& grant : (*facts)->entries()) {
     if (grant.change != pl::NumericalChange::kBlock32I16ProductInput) continue;
@@ -2909,7 +2910,7 @@ TEST_F(ComponentAdmissionTest, I16ProjectionUsesIndependentEvidenceAndSeparateRo
               grant.min_rows >= 9 ? further->digest
                                   : (grant.min_rows >= 5 && grant.min_rows <= 7 ? additional->digest
                                                                                 : record->digest));
-    EXPECT_LE(grant.max_rows, 15U);
+    EXPECT_LE(grant.max_rows, 16U);
   }
   // Precision-equivalent CUDA architectures (sm_80+ for I16) generalize across
   // device_model, multiprocessors, and arch >= 80; pre-Ampere and non-CUDA do not.
@@ -2986,7 +2987,7 @@ TEST(ComponentAdmissionDsv4Test, MqaI16GrantsComeFromTheirOwnScopedRecord) {
     const auto role = std::string(instance.def->roles[grant.weight_role].name);
     EXPECT_EQ(llmp::base::ToHex(grant.evidence), own->digest) << role;
     EXPECT_EQ(grant.min_rows, grant.max_rows);
-    EXPECT_LE(grant.max_rows, 15U);
+    EXPECT_LE(grant.max_rows, 16U);
     roles.insert(role);
   }
   // The checkpoint's Q8_0 attention roles (attn_q_a is Q5_K/Q6_K here,

@@ -1291,6 +1291,119 @@ TEST_F(Dsv4FastTest, GemmaQ51DownJoinsTopEightStridedDuplicateRoutesExactly) {
   }
 }
 
+TEST_F(Dsv4FastTest, Q51RoutedVecQVariant8And9BitExact) {
+  constexpr std::int64_t k = 704, experts = 32, used = 8;
+  const std::int64_t y_row = (k + 511) / 512 * 512 / 32;
+  const std::size_t type_size = static_cast<std::size_t>(ggml_type_size(GGML_TYPE_Q5_1));
+  const auto values = Normal(709, static_cast<std::size_t>(k * used * 16));
+  struct Shape {
+    std::int64_t n;
+    int p4_variant;
+    int p1_variant;
+  };
+  for (const Shape& shape : {Shape{2816, 8, 4}, Shape{129, 9, 3}}) {
+    auto* w = ggml_new_tensor_3d(c(), GGML_TYPE_Q5_1, k, shape.n, experts);
+    const auto raw =
+        Quantize(GGML_TYPE_Q5_1, k, shape.n * experts, 710U + static_cast<std::uint64_t>(shape.n));
+    const std::size_t slice = w->nb[2];
+    const std::size_t unit = std::lcm(type_size, std::size_t{256});
+    const std::size_t tail = ggml_row_size(GGML_TYPE_Q5_1, 512);
+    w->nb[2] = (slice + tail + unit - 1) / unit * unit;
+    w->nb[3] = w->nb[2] * experts;
+    std::vector<std::uint8_t> padded(ggml_nbytes(w) + tail, 0);
+    for (std::size_t e = 0; e < static_cast<std::size_t>(experts); ++e) {
+      std::memcpy(padded.data() + e * w->nb[2], raw.data() + e * slice, slice);
+    }
+    TensorArena::Bind(w, Allocate(padded.size()));
+    ASSERT_EQ(cudaMemcpy(w->data, padded.data(), padded.size(), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    kg::MarkRowPaddingReadable(w);
+
+    for (const std::int64_t tokens : {4, 16}) {
+      std::vector<std::int32_t> routes(static_cast<std::size_t>(used * tokens));
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        for (std::int64_t u = 0; u < used; ++u) {
+          // Deliberately reuse experts across tokens so P=4 hits partial and full passes.
+          routes[static_cast<std::size_t>((t * used) + u)] =
+              static_cast<std::int32_t>(((t % 5) * 2 + u) % experts);
+        }
+      }
+      auto* ids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, used, tokens), routes);
+      auto* input = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, used, tokens),
+                          std::vector<float>(values.begin(), values.begin() + k * used * tokens));
+      auto* q8 = Place(kg::QuantizeQ8(c(), input));
+      Launched(kg::RunQuantizeQ8(launch(), q8), "Q5_1 routed P=4 quantize");
+
+      auto* out_p4 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, shape.n, used, tokens));
+      auto* out_p1 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, shape.n, used, tokens));
+      auto* out_def = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, shape.n, used, tokens));
+
+      kg::VecQDesc d;
+      d.w = w->data;
+      d.y = q8->data;
+      d.ids = static_cast<const std::int32_t*>(ids->data);
+      d.ncols_x = static_cast<int>(k);
+      d.nrows = static_cast<int>(shape.n);
+      d.stride_row = static_cast<int>(w->nb[1] / type_size);
+      d.stride_expert = static_cast<int>(w->nb[2] / type_size);
+      d.y_token = static_cast<int>(y_row * used);
+      d.y_slot = static_cast<int>(y_row);
+      d.ids_stride = static_cast<int>(ids->nb[1] / sizeof(std::int32_t));
+      d.used = static_cast<int>(used);
+      d.tokens = static_cast<int>(tokens);
+      d.dst_token = static_cast<int>(out_p4->nb[2] / sizeof(float));
+      d.dst_slot = static_cast<int>(out_p4->nb[1] / sizeof(float));
+
+      d.dst = static_cast<float*>(out_p4->data);
+      ASSERT_TRUE(kg::LaunchVecQ(GGML_TYPE_Q5_1, d, shape.p4_variant, nullptr));
+      d.dst = static_cast<float*>(out_p1->data);
+      ASSERT_TRUE(kg::LaunchVecQ(GGML_TYPE_Q5_1, d, shape.p1_variant, nullptr));
+      d.dst = static_cast<float*>(out_def->data);
+      ASSERT_TRUE(kg::LaunchVecQ(GGML_TYPE_Q5_1, d, -1, nullptr));
+      ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+      const auto got_p4 = Download(out_p4);
+      const auto got_p1 = Download(out_p1);
+      const auto got_def = Download(out_def);
+      EXPECT_EQ(std::memcmp(got_p4.data(), got_p1.data(), got_p4.size() * sizeof(float)), 0)
+          << "Q5_1 n=" << shape.n << " tokens=" << tokens << " variant " << shape.p4_variant
+          << " vs " << shape.p1_variant;
+      EXPECT_EQ(std::memcmp(got_def.data(), got_p4.data(), got_p4.size() * sizeof(float)), 0)
+          << "Q5_1 n=" << shape.n << " tokens=" << tokens << " default vs variant "
+          << shape.p4_variant;
+
+      if (shape.n % 2 == 0) {
+        if (tokens <= 8) {
+          auto* mmvq = Place(ggml_mul_mat_id(c(), w, input, ids));
+          Launched(kg::MulMatVecQ(launch(), mmvq), "Q5_1 routed MmvqMoe reference");
+          const auto ref = Download(mmvq);
+          EXPECT_EQ(std::memcmp(got_p4.data(), ref.data(), got_p4.size() * sizeof(float)), 0)
+              << "Q5_1 n=" << shape.n << " tokens=" << tokens << " variant " << shape.p4_variant
+              << " vs MmvqMoe";
+        } else {
+          // Upstream MMVQ only selects routed MMVQ up to 8 tokens; compare each
+          // token against single-token MmvqMoe bit-for-bit.
+          for (std::int64_t t = 0; t < tokens; ++t) {
+            auto* solo_in = Leaf(GGML_TYPE_F32, {k, used, 1, 1},
+                                 Address(input) + static_cast<std::uint64_t>(t) * input->nb[2]);
+            auto* solo_ids = Leaf(GGML_TYPE_I32, {used, 1, 1, 1},
+                                  Address(ids) + static_cast<std::uint64_t>(t) * ids->nb[1]);
+            auto* mmvq = Place(ggml_mul_mat_id(c(), w, solo_in, solo_ids));
+            Launched(kg::MulMatVecQ(launch(), mmvq), "Q5_1 routed solo MmvqMoe reference");
+            const auto ref = Download(mmvq);
+            EXPECT_EQ(std::memcmp(got_p4.data() + static_cast<std::size_t>(t * used * shape.n),
+                                  ref.data(), ref.size() * sizeof(float)),
+                      0)
+                << "Q5_1 n=" << shape.n << " tokens=" << tokens << " token=" << t << " variant "
+                << shape.p4_variant << " vs MmvqMoe";
+          }
+        }
+      }
+    }
+  }
+}
+
 // Every launch configuration on every weight type, dense, with and without
 // the GLU, at row counts that leave a warp-form grid's last block partly
 // past the rows (130) or that only one-row configurations take (129), and

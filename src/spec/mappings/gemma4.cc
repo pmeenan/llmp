@@ -296,10 +296,10 @@ constexpr auto kParams = Concat(kBaseParams, GgufAttentionParams<false>("attenti
 // (26B-A4B at stock's matched 1,024 rows, where its MoE arithmetic reproduces
 // stock's tokens, docs/experiments/gemma26-production; 31B at 256), which
 // serving takes unless a setting overrides it. On the MoE profile
-// (`kPolicyExperts`), `compact_expert_min_rows 1024` activates compact expert
+// (`kPolicyExperts`), `compact_expert_min_rows 64` activates compact expert
 // MMQ (`llmp.mul_mat_id.mmq_pair_compact` and `llmp.mul_mat_id.mmq_compact`)
-// at the 1,024-row prompt chunk (-5.27% 8K TTFT, +4.38% wall throughput, bit-
-// identical output; docs/experiments/m35-u7c-schedule-products/README.md).
+// from 64-row prefill chunks upward (-5.27% 8K TTFT, +4.38% wall throughput,
+// bit-identical output; docs/experiments/m35-u7c-schedule-products/README.md).
 // Inside the envelope, prompt chunks join in prefill (slice J2,
 // docs/experiments/m35-j2-gemma4-joined): no joined-step row cap, since
 // none measured beat the unbounded step (at most four 1,024-row chunks on
@@ -353,7 +353,7 @@ constexpr std::array kPolicies = {
                .max_context = 4096,
                .max_slots = 2,
                .text = "max_decode_rows 16\n"
-                       "compact_expert_min_rows 1024\n"
+                       "compact_expert_min_rows 64\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
                .common_read = true,
@@ -364,7 +364,7 @@ constexpr std::array kPolicies = {
                .max_context = 8192,
                .max_slots = 4,
                .text = "max_decode_rows 16\n"
-                       "compact_expert_min_rows 1024\n"
+                       "compact_expert_min_rows 64\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
                .common_read = true,
@@ -373,7 +373,7 @@ constexpr std::array kPolicies = {
                .prefill_chunk = 1024},
     PolicyRule{.gate = kPolicyExperts,
                .text = "max_decode_rows 16\n"
-                       "compact_expert_min_rows 1024\n"
+                       "compact_expert_min_rows 64\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
                .common_read = true,

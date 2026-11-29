@@ -544,12 +544,12 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
         EXPECT_EQ(fused(kg::kGemmaRouteName), pairs);
         EXPECT_EQ(fused(kg::kGemmaReduceName), pairs);
         if (size == 26) {
-          EXPECT_EQ(ir_.policy.products.compact_expert_min_rows, 1024U);
-          if (c.ir.rows() >= 1024) {
+          EXPECT_EQ(ir_.policy.products.compact_expert_min_rows, 64U);
+          if (c.ir.rows() >= 64) {
             // narrow_final narrows the last layer's FFN to c.ir.outputs() rows (or
-            // drops it when state_only), so the 29 preceding layers run at 1,024 rows.
+            // drops it when state_only), so the 29 preceding layers run at >= 64 rows.
             const std::ptrdiff_t compact_layers =
-                c.state_only || c.ir.outputs() < 1024 ? p.layers - 1 : p.layers;
+                c.state_only || c.ir.outputs() < 64 ? p.layers - 1 : p.layers;
             EXPECT_EQ(fused(kg::kMulMatIdQCompact), 2 * compact_layers);
           }
         }
