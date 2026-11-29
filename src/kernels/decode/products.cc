@@ -874,8 +874,12 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // runs for all 4-bit bias-mode BF16 affine dense prefill shapes on sm_121.
   // When the caller passes F32 input and scratch, convert x once to BF16 so
   // every CTA streams BF16 via cp.async.cg instead of re-reading F32.
-  const bool affine_dense_pipe_rows_ok = p.rows < 1024U || op->group == 32U || op->k < 4096U ||
-                                         p.outputs < 4096U || p.outputs >= 65536U;
+  // Allow DequantAffine4Rows + cuBLAS at rows >= 512, 128 <= outputs < 65536
+  // for group 32 and 64 (k >= 64); keep AffineDensePipeKernel for smaller shapes.
+  const bool affine_dense_pipe_rows_ok = p.rows < 512U || p.outputs < 128U || p.outputs >= 65536U ||
+                                         op->k < 64U ||
+                                         (op->group != 32U && op->group != 64U &&
+                                          (p.rows < 1024U || op->k < 4096U || p.outputs < 4096U));
   if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
       AffineDeviceArch() == 121 && affine_dense_pipe_rows_ok) {
     const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
@@ -1935,6 +1939,42 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     a.x_rows = static_cast<std::uint32_t>(p.pairs);
     use = DecoderId::kAffineSplit;
   }
+  if (*id == DecoderId::kAffineSplit && !bf16_in && a.tile_rows == 64 && a.rows == 0 &&
+      PipeTaken(a.tile_form, true, AffineDeviceArch() == 121) && AffineDensePipeFits(a.w) &&
+      p.x_rows > 0 && p.x != nullptr && Aligned(p.x, 16) && (p.x_stride % 4U) == 0U &&
+      p.x_stride >= k) {
+    const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
+    const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+    const std::uint64_t y_span_bytes =
+        p.y_rows * p.y_stride * (bf16_out ? std::uint64_t{2} : std::uint64_t{4});
+    if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, x_bf16_bytes, p.x, p.x_rows * p.x_stride * 4U) &&
+        Apart(p.scratch, x_bf16_bytes, y_span, y_span_bytes) &&
+        Apart(p.scratch, x_bf16_bytes, p.experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, x_bf16_bytes, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
+        Apart(p.scratch, x_bf16_bytes, p.pair_rows, p.pairs * sizeof(std::int32_t)) &&
+        (p.pair_out == nullptr ||
+         Apart(p.scratch, x_bf16_bytes, p.pair_out, p.pairs * sizeof(std::int32_t))) &&
+        (p.tile_descs == nullptr ||
+         (Apart(p.scratch, x_bf16_bytes, p.tile_descs,
+                MaxGroupedTiles(p.pairs, p.experts_count, p.tile_m) * sizeof(GroupedTileDesc)) &&
+          Apart(p.scratch, x_bf16_bytes, p.tile_count, sizeof(std::uint32_t))))) {
+      if (auto ok = LaunchConvertInput({.x = p.x,
+                                        .rows = static_cast<std::uint32_t>(p.x_rows),
+                                        .x_stride = p.x_stride,
+                                        .k = static_cast<std::uint32_t>(k),
+                                        .order = nullptr,
+                                        .out = p.scratch,
+                                        .f16 = false},
+                                       stream);
+          !ok) {
+        return ok;
+      }
+      a.x = nullptr;
+      a.x_bf16 = p.scratch;
+      a.x_stride = k;
+    }
+  }
   return LauncherFor(use, Template::kGrouped)(a, stream);
 }
 
@@ -2059,6 +2099,42 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.limit = p.limit;
   a.up_limit = p.up_limit;
   a.up_scale = p.up_scale;
+  if (*id == DecoderId::kAffineSplit && !bf16_in && a.tile_rows == 64 && a.rows == 0 &&
+      a.glu == 0 && AffineDensePipeFits(a.w) && p.x_rows > 0 && p.x != nullptr &&
+      Aligned(p.x, 16) && (p.x_stride % 4U) == 0U && p.x_stride >= k) {
+    const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
+    const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+    const std::uint64_t y_span_bytes =
+        p.y_rows * p.y_stride * (bf16_out ? std::uint64_t{2} : std::uint64_t{4});
+    if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, x_bf16_bytes, p.x, p.x_rows * p.x_stride * 4U) &&
+        Apart(p.scratch, x_bf16_bytes, y_span, y_span_bytes) &&
+        Apart(p.scratch, x_bf16_bytes, p.experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, x_bf16_bytes, p.up_experts, p.experts_count * sizeof(Operand)) &&
+        Apart(p.scratch, x_bf16_bytes, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
+        Apart(p.scratch, x_bf16_bytes, p.pair_rows, p.pairs * sizeof(std::int32_t)) &&
+        (p.pair_out == nullptr ||
+         Apart(p.scratch, x_bf16_bytes, p.pair_out, p.pairs * sizeof(std::int32_t))) &&
+        (p.tile_descs == nullptr ||
+         (Apart(p.scratch, x_bf16_bytes, p.tile_descs,
+                MaxGroupedTiles(p.pairs, p.experts_count, p.tile_m) * sizeof(GroupedTileDesc)) &&
+          Apart(p.scratch, x_bf16_bytes, p.tile_count, sizeof(std::uint32_t))))) {
+      if (auto ok = LaunchConvertInput({.x = p.x,
+                                        .rows = static_cast<std::uint32_t>(p.x_rows),
+                                        .x_stride = p.x_stride,
+                                        .k = static_cast<std::uint32_t>(k),
+                                        .order = nullptr,
+                                        .out = p.scratch,
+                                        .f16 = false},
+                                       stream);
+          !ok) {
+        return ok;
+      }
+      a.x = nullptr;
+      a.x_bf16 = p.scratch;
+      a.x_stride = k;
+    }
+  }
   const auto launch = LauncherFor(*id, Template::kGroupedGlu);
   if (launch == nullptr) return Refused("grouped glu: the decoder has no GLU pipe");
   return launch(a, stream);

@@ -368,7 +368,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     history[s] = b.Reshape(f.State(s, 0), Shape({hist, ch, 1}));
     b.SetJoined();
   }
-  const ir::TensorId qkv = b.Reshape(b.MatMul(w(kQkv), in_stream), Shape({ch, rows, 1}));
+  const ir::TensorId qkv_raw = b.MatMul(w(kQkv), in_stream);
+  const ir::TensorId alpha_raw = b.MatMul(w(kAlpha), in_stream);
+  const ir::TensorId beta_raw = b.MatMul(w(kBeta), in_stream);
+  const ir::TensorId z_raw = f.stream_needed ? b.MatMul(w(kGate), in_stream) : ir::TensorId{};
+  const ir::TensorId qkv = b.Reshape(qkv_raw, Shape({ch, rows, 1}));
   // Each owner's convolution input: its history, then its rows transposed
   // into packed rows; the new history its last `hist` columns.
   std::vector<ir::TensorId> inputs(segments.size());
@@ -440,13 +444,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     b.SetJoined();
     if (!gate.valid()) {
-      const ir::TensorId alpha = b.Reshape(b.MatMul(w(kAlpha), in_stream), Shape({d.hv, rows, 1}));
+      const ir::TensorId alpha = b.Reshape(alpha_raw, Shape({d.hv, rows, 1}));
       gate = b.Mul(b.Unary(b.Add(alpha, w(kDtBias)), ir::UnaryFn::kSoftplus), w(kA));
       gate = b.Reshape(gate, Shape({1, d.hv, rows, 1}));
-      beta = b.Unary(b.Reshape(b.MatMul(w(kBeta), in_stream), Shape({1, d.hv, rows, 1})),
-                     ir::UnaryFn::kSigmoid);
+      beta = b.Unary(b.Reshape(beta_raw, Shape({1, d.hv, rows, 1})), ir::UnaryFn::kSigmoid);
       if (per_owner_gate) {
-        z = b.Reshape(b.MatMul(w(kGate), in_stream), Shape({d.d, d.hv, rows, 1}));
+        z = b.Reshape(z_raw, Shape({d.d, d.hv, rows, 1}));
       }
     }
     b.SetOwner(static_cast<std::uint8_t>(s));
@@ -483,7 +486,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
     // The gated norm: each head's RMS norm times the weight and its declared gate.
     const ir::TensorId normed = b.Mul(b.RmsNorm(out, d.eps), w(kNorm));
-    z = b.Reshape(b.MatMul(w(kGate), in_stream), Shape({d.d, d.hv, rows, 1}));
+    z = b.Reshape(z_raw, Shape({d.d, d.hv, rows, 1}));
     const ir::TensorId gated = b.Mul(normed, b.Unary(z, gate_fn));
     projected = b.MatMul(w(kOutput), b.Reshape(gated, Shape({d.d * d.hv, rows})));
   }

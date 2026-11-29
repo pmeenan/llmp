@@ -444,8 +444,9 @@ struct ResidentScratch {
   std::uint32_t tile_m = 0;
   std::uint64_t work_counts = 0;
   std::uint64_t gather = 0, gather_bytes = 0;  // an act-order weight's gathered rows (D-133)
+  std::uint64_t x_bf16 = 0, x_bf16_bytes = 0;  // pre-converted BF16 input for AffineGroupedPipe
 };
-ResidentScratch ScratchOf(const Geometry& g) {
+ResidentScratch ScratchOf(const Geometry& g, bool allow_x_bf16 = true) {
   ResidentScratch s;
   const std::uint64_t pairs = g.used * g.tokens;
   const std::uint64_t experts = g.format.shape.ne[2];
@@ -463,6 +464,15 @@ ResidentScratch ScratchOf(const Geometry& g) {
       s.bytes = s.tile_descs + Align256(max_tiles * sizeof(GroupedTileDesc));
       s.tile_count = s.bytes;
       s.bytes = s.tile_count + Align256(sizeof(std::uint32_t));
+    }
+    if (allow_x_bf16 && !g.x_bf16 && g.format.params.bits == 4 && !g.format.params.zero_point &&
+        !g.format.params.f16_activations &&
+        (g.format.params.group == 32U ||
+         (g.format.params.group >= 64U && (g.format.params.group % 64U) == 0U)) &&
+        (g.format.shape.ne[0] % 64U) == 0U) {
+      s.x_bf16 = s.bytes;
+      s.x_bf16_bytes = g.tokens * g.lanes * g.format.shape.ne[0] * sizeof(std::uint16_t);
+      s.bytes = s.x_bf16 + Align256(s.x_bf16_bytes);
     }
   }
   if (pairs > kMultiCtaRouteMinPairs) {
@@ -598,7 +608,8 @@ class ResidentCall final : public SelectedCall {
   }
   std::uint64_t launches() const override {
     const auto s = ScratchOf(geometry_);
-    return (s.work_counts != 0 ? 3U : 1U) + (s.gather_bytes != 0 ? 1U : 0U) + 1U;
+    return (s.work_counts != 0 ? 3U : 1U) + (s.gather_bytes != 0 ? 1U : 0U) +
+           (s.x_bf16_bytes != 0 ? 1U : 0U) + 1U;
   }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
@@ -662,13 +673,18 @@ class ResidentCall final : public SelectedCall {
       return Reject("resident grouped input is neither a row a token nor a row a slot");
     Geometry bound = g;
     bound.by_rows = native->by_rows;
-    return std::make_unique<ResidentBoundCall>(
-        static_cast<ResidentRuntime&>(launch), bound, route,
+    void* const call_scratch =
         scratch.gather_bytes
             // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
             ? reinterpret_cast<void*>(workspace.base + scratch.gather)
-            : nullptr,
-        scratch.gather_bytes);
+            : (scratch.x_bf16_bytes
+                   // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+                   ? reinterpret_cast<void*>(workspace.base + scratch.x_bf16)
+                   : nullptr);
+    const std::uint64_t call_scratch_bytes =
+        scratch.gather_bytes ? scratch.gather_bytes : scratch.x_bf16_bytes;
+    return std::make_unique<ResidentBoundCall>(static_cast<ResidentRuntime&>(launch), bound, route,
+                                               call_scratch, call_scratch_bytes);
   }
 
  private:
@@ -710,8 +726,13 @@ std::expected<void, Failure> CheckUpScale(const GluGeometry& g) {
 class ResidentGluBoundCall final : public BoundSelectedCall {
  public:
   ResidentGluBoundCall(ResidentRuntime& r, GluGeometry g, ResidentRoute route,
-                       Operand* up_descriptors)
-      : runtime_(r), geometry_(g), route_(route), up_(up_descriptors) {}
+                       Operand* up_descriptors, void* x_bf16_scratch, std::uint64_t x_bf16_bytes)
+      : runtime_(r),
+        geometry_(g),
+        route_(route),
+        up_(up_descriptors),
+        x_bf16_scratch_(x_bf16_scratch),
+        x_bf16_bytes_(x_bf16_bytes) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_.gate;
     if (runtime_.failed || stream.handle != runtime_.stream().handle)
@@ -751,6 +772,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                        .y_stride = g.format.shape.ne[1],
                        .rows_hint = g.tokens,
                        .by_rows = g.by_rows,
+                       .scratch = x_bf16_scratch_,
+                       .scratch_bytes = x_bf16_bytes_,
                        .up_experts = up_,
                        .up_format = one,
                        .glu = geometry_.glu,
@@ -767,6 +790,8 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
   GluGeometry geometry_;
   ResidentRoute route_;
   Operand* up_ = nullptr;
+  void* x_bf16_scratch_ = nullptr;
+  std::uint64_t x_bf16_bytes_ = 0;
 };
 class ResidentGluCall final : public SelectedCall {
  public:
@@ -774,26 +799,28 @@ class ResidentGluCall final : public SelectedCall {
       : SelectedCall(owner), geometry_(geometry), identity_(identity) {}
   // ScratchOf's regions, then the up weight's compact descriptors, then
   // optional compacted up_scale floats.
-  std::uint64_t up_offset() const { return ScratchOf(geometry_.gate).bytes; }
+  ResidentScratch base_scratch() const { return ScratchOf(geometry_.gate, geometry_.glu == 0); }
+  std::uint64_t up_offset() const { return base_scratch().bytes; }
   std::uint64_t up_scale_offset() const {
-    return up_offset() + Align256(ScratchOf(geometry_.gate).groups * sizeof(Operand));
+    return up_offset() + Align256(base_scratch().groups * sizeof(Operand));
   }
   std::uint64_t scratch_bytes() const override {
     return up_scale_offset() +
-           (geometry_.up_scale ? Align256(ScratchOf(geometry_.gate).groups * sizeof(float)) : 0U);
+           (geometry_.up_scale ? Align256(base_scratch().groups * sizeof(float)) : 0U);
   }
   std::uint64_t host_bytes() const override {
     return 8192 + (2 * geometry_.gate.format.shape.ne[2] * sizeof(Operand));
   }
   std::uint64_t launches() const override {
-    return ScratchOf(geometry_.gate).work_counts != 0 ? 4U : 2U;
+    const auto s = base_scratch();
+    return (s.work_counts != 0 ? 4U : 2U) + (s.x_bf16_bytes != 0 ? 1U : 0U);
   }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
       SelectedWorkspace workspace) const override {
     const auto native = decode::Bind(implementation);
     const auto& g = geometry_.gate;
-    const auto scratch = ScratchOf(g);
+    const auto scratch = base_scratch();
     if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
         !native || native->tmpl != Template::kGroupedGlu || DecoderOf(g.format) != native->gate ||
         workspace.base == 0 || workspace.base % 256 || workspace.bytes < scratch_bytes() ||
@@ -868,8 +895,13 @@ class ResidentGluCall final : public SelectedCall {
     if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
     GluGeometry bound_geometry = geometry_;
     bound_geometry.gate.by_rows = native->by_rows;
-    return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch),
-                                                  bound_geometry, route, up);
+    return std::make_unique<ResidentGluBoundCall>(
+        static_cast<ResidentRuntime&>(launch), bound_geometry, route, up,
+        scratch.x_bf16_bytes
+            // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t
+            ? reinterpret_cast<void*>(workspace.base + scratch.x_bf16)
+            : nullptr,
+        scratch.x_bf16_bytes);
   }
 
  private:

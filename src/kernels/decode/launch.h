@@ -91,8 +91,8 @@ inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
   // MLX affine routed experts at 1 to 4 decode tokens: compact active-expert
   // GroupedVectorKernel / AffineGroupedVectorKernel avoids 16-row MMA padding
-  // for both gate/up (K >= 512) and down projections (K >= 512, 64-aligned).
-  if (decoder == DecoderId::kAffineSplit && k >= 512U && (k % 64U) == 0U) return 4U;
+  // for both gate/up and down projections (K >= 64, 64-aligned).
+  if (decoder == DecoderId::kAffineSplit && k >= 64U && (k % 64U) == 0U) return 4U;
   // MXFP8 routed experts (both split and scale_atoms) at 1 to 4 decode tokens:
   // warp-per-row F32 vector kernel avoids 16-row BF16 MMA tile padding.
   if (decoder == DecoderId::kMxfp8Split || decoder == DecoderId::kMxfp8Atoms) return 4U;

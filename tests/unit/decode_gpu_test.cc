@@ -8353,8 +8353,10 @@ TEST_F(DecodeGpuTest, AffineBf16OffsetM1Group32And64MatchesFp64) {
       {.group = 32, .k = 192, .n_total = 49, .first = 1, .out = 48},
       {.group = 32, .k = 1024, .n_total = 2064, .first = 7, .out = 2048},
       {.group = 32, .k = 2048, .n_total = 2055, .first = 3, .out = 2051},
+      {.group = 32, .k = 1024, .n_total = 4105, .first = 3, .out = 4100},
       {.group = 64, .k = 192, .n_total = 49, .first = 1, .out = 48},
       {.group = 64, .k = 2048, .n_total = 2064, .first = 8, .out = 2048},
+      {.group = 64, .k = 1024, .n_total = 4105, .first = 5, .out = 4100},
   };
   for (const Case& c : cases) {
     SCOPED_TRACE(std::format("group={} k={} out={}", c.group, c.k, c.out));
@@ -8464,7 +8466,8 @@ TEST_F(DecodeGpuTest, AffineGroupedVectorMultiTokenMatchesFp64) {
   constexpr std::uint32_t kExperts = 4;
   constexpr std::uint64_t kOut = 67;  // odd output count to cover tail lane
   for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {
-    for (const std::uint64_t kK : {std::uint64_t{512}, std::uint64_t{1024}}) {
+    for (const std::uint64_t kK :
+         {std::uint64_t{320}, std::uint64_t{512}, std::uint64_t{768}, std::uint64_t{1024}}) {
       for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{4}}) {
         SCOPED_TRACE(std::format("group={} k={} rows={}", group, kK, rows));
         std::vector<std::unique_ptr<DeviceWeight>> gate_w;
@@ -8566,6 +8569,106 @@ TEST_F(DecodeGpuTest, AffineGroupedVectorMultiTokenMatchesFp64) {
         }
       }
     }
+  }
+}
+
+TEST_F(DecodeGpuTest, AffineGroupedPipePreConvertMatchesF32BitExact) {
+  // Track 2CE: verifies RunGrouped and RunGroupedGlu pre-convert F32 inputs to
+  // BF16 in transient scratch before AffineGroupedPipeKernel<..., kBf16In=true>,
+  // matching the inline F32->BF16 path bit-for-bit (memcmp == 0).
+  constexpr std::uint32_t kExperts = 3;
+  constexpr std::uint64_t kK = 512;
+  constexpr std::uint64_t kOut = 128;
+  constexpr std::uint64_t kTokens = 32;
+  for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {
+    SCOPED_TRACE(std::format("group={}", group));
+    std::vector<std::unique_ptr<DeviceWeight>> gate_w;
+    std::vector<std::unique_ptr<DeviceWeight>> up_w;
+    std::vector<decode::Operand> gate_ops;
+    std::vector<decode::Operand> up_ops;
+    for (std::uint32_t e = 0; e < kExperts; ++e) {
+      gate_w.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, kK, kOut, 1, rng_, false, 2, 128,
+                                         128, false, group)));
+      up_w.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, kK, kOut, 1, rng_, false, 2, 128,
+                                       128, false, group)));
+      auto gop = decode::OperandOf(gate_w.back()->weight());
+      auto uop = decode::OperandOf(up_w.back()->weight());
+      ASSERT_TRUE(gop.has_value() && uop.has_value());
+      gate_ops.push_back(*gop);
+      up_ops.push_back(*uop);
+    }
+    const Buffer d_gate(gate_ops);
+    const Buffer d_up(up_ops);
+    const Inputs x = MakeInputs(kTokens, kK, rng_);
+
+    std::vector<std::int32_t> offsets(kExperts + 1, 0);
+    std::vector<std::int32_t> pair_rows;
+    std::vector<std::int32_t> pair_out;
+    for (std::uint32_t e = 0; e < kExperts; ++e) {
+      offsets[e] = static_cast<std::int32_t>(pair_rows.size());
+      for (std::uint64_t t = 0; t < kTokens; ++t) {
+        if ((t + e) % kExperts == 0 || e == 0) {
+          pair_rows.push_back(static_cast<std::int32_t>(t));
+          pair_out.push_back(static_cast<std::int32_t>(pair_rows.size() - 1));
+        }
+      }
+    }
+    offsets[kExperts] = static_cast<std::int32_t>(pair_rows.size());
+    const std::uint64_t pairs = pair_rows.size();
+    const Buffer d_offsets(offsets);
+    const Buffer d_rows(pair_rows);
+    const Buffer d_out(pair_out);
+    const Buffer y_f32(pairs * kOut * sizeof(float));
+    const Buffer y_pre(pairs * kOut * sizeof(float));
+    const Buffer y_glu_f32(pairs * kOut * sizeof(float));
+    const Buffer y_glu_pre(pairs * kOut * sizeof(float));
+    const std::uint64_t scratch_bytes = kTokens * kK * sizeof(std::uint16_t);
+    const Buffer scratch(scratch_bytes);
+
+    decode::GroupedProduct gp{};
+    gp.format = gate_w[0]->weight().format;
+    gp.experts = d_gate.as<decode::Operand>();
+    gp.experts_count = kExperts;
+    gp.outputs = kOut;
+    gp.offsets = d_offsets.as<std::int32_t>();
+    gp.pair_rows = d_rows.as<std::int32_t>();
+    gp.pair_out = d_out.as<std::int32_t>();
+    gp.pairs = pairs;
+    gp.x = x.device->as<float>();
+    gp.x_rows = kTokens;
+    gp.x_stride = x.stride;
+    gp.y = y_f32.as<float>();
+    gp.y_rows = pairs;
+    gp.y_stride = kOut;
+    gp.rows_hint = kTokens;
+    gp.tile_form = 2;  // force AffineGroupedPipeKernel on non-sm_121 too
+    ASSERT_TRUE(decode::RunGrouped(gp, nullptr).has_value());
+
+    gp.y = y_pre.as<float>();
+    gp.scratch = scratch.as<void>();
+    gp.scratch_bytes = scratch_bytes;
+    ASSERT_TRUE(decode::RunGrouped(gp, nullptr).has_value());
+
+    gp.up_experts = d_up.as<decode::Operand>();
+    gp.up_format = up_w[0]->weight().format;
+    gp.glu = static_cast<std::uint8_t>(ir::GluKind::kSwiGlu);
+    gp.y = y_glu_f32.as<float>();
+    gp.scratch = nullptr;
+    gp.scratch_bytes = 0;
+    ASSERT_TRUE(decode::RunGroupedGlu(gp, nullptr).has_value());
+
+    gp.y = y_glu_pre.as<float>();
+    gp.scratch = scratch.as<void>();
+    gp.scratch_bytes = scratch_bytes;
+    ASSERT_TRUE(decode::RunGroupedGlu(gp, nullptr).has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto g_f32 = y_f32.Get<float>();
+    const auto g_pre = y_pre.Get<float>();
+    const auto glu_f32 = y_glu_f32.Get<float>();
+    const auto glu_pre = y_glu_pre.Get<float>();
+    EXPECT_EQ(std::memcmp(g_f32.data(), g_pre.data(), pairs * kOut * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(glu_f32.data(), glu_pre.data(), pairs * kOut * sizeof(float)), 0);
   }
 }
 
