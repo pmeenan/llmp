@@ -936,6 +936,21 @@ std::expected<void, KernelFailure> CheckGdnOwnersStepNormGate(const ggml_tensor*
 std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launch,
                                                             ggml_tensor* step,
                                                             ggml_tensor* norm_gate);
+// Fused multi-owner 1-token GDN gates (add + softplus + mul for decay g,
+// sigmoid for beta) + recurrence + gated output RMSNorm (F32, BF16, or MXFP8).
+inline constexpr std::string_view kGdnOwnersStepNormGateGatesName =
+    "llmp.gdn.owners_step_norm_gate_gates";
+bool GdnOwnersStepNormGateGatesPairs(const ggml_tensor* add, const ggml_tensor* sp,
+                                     const ggml_tensor* mul, const ggml_tensor* sig,
+                                     const ggml_tensor* step, const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> CheckGdnOwnersStepNormGateGates(
+    const ggml_tensor* add, const ggml_tensor* sp, const ggml_tensor* mul, const ggml_tensor* sig,
+    const ggml_tensor* step, const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> RunGdnOwnersStepNormGateGates(LaunchContext& launch,
+                                                                 ggml_tensor* add, ggml_tensor* sp,
+                                                                 ggml_tensor* mul, ggml_tensor* sig,
+                                                                 ggml_tensor* step,
+                                                                 ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 

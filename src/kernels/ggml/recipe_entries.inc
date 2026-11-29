@@ -1658,6 +1658,18 @@ LLMP_GGML_RECIPE(kGdnOwnersStepNormGateName, llmp::ir::Fused(llmp::ir::FusedKind
                    return RunGdnOwnersStepNormGate(launch, n[0], n[1]);
                  }))
 
+LLMP_GGML_RECIPE(kGdnOwnersStepNormGateGatesName, llmp::ir::Fused(llmp::ir::FusedKind::kNormGate),
+                 "GdnOwnersStepNormGateKernel with fused decay (add+softplus+mul) and beta "
+                 "(sigmoid) gates + multi-owner 1-token GDN recurrence + gated output RMSNorm "
+                 "(F32, BF16, or MXFP8); paired by lowering only",
+                 6,
+                 ([](ConstNodes n) {
+                   return CheckGdnOwnersStepNormGateGates(n[0], n[1], n[2], n[3], n[4], n[5]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGdnOwnersStepNormGateGates(launch, n[0], n[1], n[2], n[3], n[4], n[5]);
+                 }))
+
 LLMP_GGML_RECIPE(kQ16_0DecodeName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Q16_0DecodeKernel: decode 128-element symmetric 16-bit blocks (FP32 scale + 128 "
                  "I16) to F32",
