@@ -891,8 +891,8 @@ std::expected<std::unique_ptr<GgmlBackend>, std::string> GgmlBackend::Create(
     int device, providers::DeviceExecution& execution, providers::StreamId stream,
     CublasHandle* cublas, GgmlBackendOptions options) {
   const auto lanes = options.lanes;
-  if (lanes.count != 0 && lanes.count != kMaxLanes)
-    return std::unexpected("the backend needs zero lanes or four");
+  if (lanes.count > kMaxLanes)
+    return std::unexpected("the backend supports at most four lanes");
   std::unique_ptr<GgmlBackend> backend(new GgmlBackend(device, execution, stream, cublas, options));
   if (options.lower.selected_source && options.lower.selected_source != options.selected.get())
     return std::unexpected("the selected lowering and owned source differ");
