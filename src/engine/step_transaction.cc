@@ -1393,32 +1393,56 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
     return t && (t->pending_prefetch_plan.has_value() || t->prefetch_ahead.active());
   });
   meanwhile = (funded || any_row_prefetch) ? std::function<void()>([this, &frame, funded] {
-    for (auto& table : runner_.row_tables_) {
-      if (table && table->prefetch_ahead.active()) {
-        if (table->prefetch_ahead.Pump()) {
-          table->prefetch_ready = true;
+    const auto pump_prefetches = [&]() {
+      for (auto& table : runner_.row_tables_) {
+        if (table && table->prefetch_ahead.active()) {
+          if (table->prefetch_ahead.Pump()) {
+            table->prefetch_ready =
+                table->prefetch_ahead.Wait(std::chrono::milliseconds{0}).has_value();
+            if (!table->prefetch_ready) {
+              table->prefetch_age = 0;
+            }
+          }
         }
       }
+    };
+    pump_prefetches();
+    if (funded) {
+      for (std::size_t k = 0; k < lookahead_->count; ++k) {
+        auto& slot = lookahead_->slots[k];
+        if (!slot.build || !slot.future) continue;
+        const bool built =
+            slot.future->Build([&]() -> std::expected<std::unique_ptr<StepPlanned>, std::string> {
+              auto program =
+                  runner_.source_->Build(*slot.build, runner_.AddressesFor(*slot.build, false));
+              if (!program) return std::unexpected(std::move(program.error()));
+              if (!*program) return Error("lookahead source returned no program");
+              auto planned = std::make_unique<StepPlanned>();
+              planned->program = std::move(*program);
+              if (PlannedHostBytes(*planned) <= slot.future->allowance())
+                planned->program->ConstructionPaid();
+              return planned;
+            });
+        runner_.lookahead_.built += built;
+        frame.report.built_ahead += built;
+        runner_.lookahead_.build_seconds += slot.future->seconds();
+        pump_prefetches();
+      }
     }
-    if (!funded) return;
-    for (std::size_t k = 0; k < lookahead_->count; ++k) {
-      auto& slot = lookahead_->slots[k];
-      if (!slot.build || !slot.future) continue;
-      const bool built =
-          slot.future->Build([&]() -> std::expected<std::unique_ptr<StepPlanned>, std::string> {
-            auto program =
-                runner_.source_->Build(*slot.build, runner_.AddressesFor(*slot.build, false));
-            if (!program) return std::unexpected(std::move(program.error()));
-            if (!*program) return Error("lookahead source returned no program");
-            auto planned = std::make_unique<StepPlanned>();
-            planned->program = std::move(*program);
-            if (PlannedHostBytes(*planned) <= slot.future->allowance())
-              planned->program->ConstructionPaid();
-            return planned;
-          });
-      runner_.lookahead_.built += built;
-      frame.report.built_ahead += built;
-      runner_.lookahead_.build_seconds += slot.future->seconds();
+    // Drain upcoming-chunk PLE prefetches into the alternate landing while the
+    // current chunk executes on the GPU (ring depth is <= 256, while a 4096-token
+    // chunk can require thousands of NVMe reads).
+    for (auto& table : runner_.row_tables_) {
+      if (!table || !table->prefetch_ahead.active()) continue;
+      if (auto loaded = table->prefetch_ahead.Wait(runner_.config_.row_read_stall); loaded) {
+        table->prefetch_ready = true;
+      } else {
+        table->prefetch_ready = false;
+        table->prefetch_age = 0;
+        if (table->storage->in_flight() != 0) {
+          table->reads_unproven = true;
+        }
+      }
     }
   })
                                            : std::function<void()>{};
@@ -1710,7 +1734,11 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
         table.prefetch_ahead.Begin(*table.storage, fd, table.prefetched_plan,
                                    table.prefetch_landing());
         if (table.prefetch_ahead.Pump()) {
-          table.prefetch_ready = true;
+          table.prefetch_ready =
+              table.prefetch_ahead.Wait(std::chrono::milliseconds{0}).has_value();
+          if (!table.prefetch_ready) {
+            table.prefetch_age = 0;
+          }
         }
       } else {
         table.pending_prefetch_plan.reset();
@@ -2332,21 +2360,22 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
         plan->landing_bytes > PleLandingBound(table->capacity, table->table.row_bytes)) {
       continue;
     }
-    if (table->prefetch_ahead.active() || table->prefetch_ready || table->read_ahead.active()) {
-      if (!table->prefetch_ready || table->prefetched_plan.reads != plan->reads) {
-        table->pending_prefetch_plan = std::move(*plan);
-      }
+    // Queue the upcoming chunk's plan as pending so the current step's
+    // PrepareFutureState starts it into the alternate prefetch landing right
+    // after the current step's own reads finish, and the step's `meanwhile`
+    // hook drives it to completion while the current chunk runs on the GPU.
+    // Starting prefetch_ahead here (before the current step) would occupy the
+    // table's ring and force the current step to synchronously wait for the
+    // upcoming chunk's reads before starting its own.
+    if (table->prefetch_ready && table->prefetched_plan.reads == plan->reads) {
+      table->pending_prefetch_plan.reset();
       continue;
     }
-    table->pending_prefetch_plan.reset();
-    table->prefetched_plan = std::move(*plan);
-    table->prefetch_ready = false;
-    table->prefetch_age = 0;
-    table->prefetch_ahead.Begin(*table->storage, fd, table->prefetched_plan,
-                                table->prefetch_landing());
-    if (table->prefetch_ahead.Pump()) {
-      table->prefetch_ready = true;
+    if (table->prefetch_ahead.active() && table->prefetched_plan.reads == plan->reads) {
+      table->pending_prefetch_plan.reset();
+      continue;
     }
+    table->pending_prefetch_plan = std::move(*plan);
   }
 }
 

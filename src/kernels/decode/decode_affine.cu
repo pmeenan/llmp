@@ -5918,6 +5918,11 @@ inline std::uint32_t GroupedPipeSplitM(std::uint32_t pairs, std::uint32_t expert
   return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(tiles, 1, 32));
 }
 
+__device__ __forceinline__ std::uint32_t SplatBf16Half(std::uint32_t word, bool hi) {
+  const std::uint32_t h = hi ? (word >> 16U) : (word & 0xFFFFU);
+  return h | (h << 16U);
+}
+
 __device__ __forceinline__ std::uint32_t AffineDecodePairBf16(std::uint32_t byte_val,
                                                               std::uint32_t s2_bits,
                                                               std::uint32_t b2_bits) {
@@ -5942,15 +5947,35 @@ __device__ __forceinline__ std::uint32_t AffineDecodePairBf16(std::uint32_t byte
 #endif
 }
 
-template <int kBM, bool kGlu, bool kBf16In = false, bool kBf16Out = false>
+template <int kBM, int kStages, bool kBf16Scale>
+constexpr std::uint32_t AffineGroupedPipeSharedBytes() {
+  return static_cast<std::uint32_t>((kStages * kBM * kAfPipeBK * sizeof(__nv_bfloat16)) +
+                                    (kStages * kAfPipeBN * kAfPipeCodeStride) +
+                                    (kStages * kAfPipeBN * (kBf16Scale ? 1 : 2) * sizeof(uint2)));
+}
+
+template <int kBM, int kStages, bool kGlu, bool kBf16In = false, bool kBf16Scale = true,
+          bool kBf16Out = false>
 __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
     AffineGroupedPipeKernel(const Args a) {
-  constexpr int kStages = (kBM == 128) ? 2 : 3;
   constexpr int kMt = (kBM / 2) / 16;  // 4 (64 M-rows/warp) for BM=128, 2 (32 M-rows/warp) for 64
   constexpr int kNt = 4;               // 32 N-cols/warp (4 warps along N)
-  __shared__ __align__(16) __nv_bfloat16 as[kStages][kBM * kAfPipeBK];
-  __shared__ __align__(16) std::uint8_t b_codes[kStages][kAfPipeBN * kAfPipeCodeStride];
-  __shared__ __align__(16) uint2 b_sb[kStages][kAfPipeBN * 2];
+  constexpr int kSbRowStride = kBf16Scale ? 1 : 2;
+  extern __shared__ __align__(16) std::uint8_t grouped_smem[];
+  auto* const as_base = reinterpret_cast<__nv_bfloat16*>(grouped_smem);
+  std::uint8_t* const b_codes_base =
+      grouped_smem + (kStages * kBM * kAfPipeBK * sizeof(__nv_bfloat16));
+  auto* const b_sb_base =
+      reinterpret_cast<uint2*>(b_codes_base + (kStages * kAfPipeBN * kAfPipeCodeStride));
+  const auto as_stage = [&](int stage) -> __nv_bfloat16* {
+    return as_base + (stage * kBM * kAfPipeBK);
+  };
+  const auto bc_stage = [&](int stage) -> std::uint8_t* {
+    return b_codes_base + (stage * kAfPipeBN * kAfPipeCodeStride);
+  };
+  const auto sb_stage = [&](int stage) -> uint2* {
+    return b_sb_base + (stage * kAfPipeBN * kSbRowStride);
+  };
 
   const bool use_tiles = (a.tile_descs != nullptr && a.tile_count != nullptr &&
                           a.tile_m == static_cast<std::uint32_t>(kBM));
@@ -6035,7 +6060,8 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
 
     const std::uint32_t steps = w.k / kAfPipeBK;
     const bool grp32 = (w.group == 32U);
-    const Operand& bw = b_up ? w2 : w;
+    const bool active_wm = (wm == 0U) || ((end - m0) > static_cast<std::uint32_t>(kBM / 2));
+    const Operand bw = b_up ? w2 : w;
     const std::uint8_t* const b_data_base =
         bw.data + (static_cast<std::uint64_t>(b_row) * bw.row_bytes) + (half * 16U);
     const bool b_aligned16 =
@@ -6044,11 +6070,9 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
     const std::uint64_t b_scale_row =
         static_cast<std::uint64_t>(b_row) * static_cast<std::uint64_t>(bw.scale_row_bytes);
     const std::uint32_t b_elem_bytes = (b_elem == 3U) ? 4U : 2U;
-    const bool use_bf16_scale = ((w.scale_type & kAffineScaleElement) == 2U) &&
-                                (!kGlu || ((w2.scale_type & kAffineScaleElement) == 2U));
+    const std::uint8_t* const sb_ptr = (half == 0U) ? bw.scales : bw.biases;
     const bool sb_vec8 =
-        use_bf16_scale && (bw.group == 64U || bw.group == 32U) &&
-        ((bw.scale_row_bytes & 15U) == 0U) &&
+        kBf16Scale && (bw.group == 64U || bw.group == 32U) && ((bw.scale_row_bytes & 15U) == 0U) &&
         ((reinterpret_cast<std::uintptr_t>(bw.scales) & 15U) == 0U) &&
         (bw.biases == nullptr || ((reinterpret_cast<std::uintptr_t>(bw.biases) & 15U) == 0U));
     const float* xrow[kARowsF32];
@@ -6080,13 +6104,14 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
       }
     }
 
-    uint4 s_cache = make_uint4(0U, 0U, 0U, 0U);
-    uint4 b_cache = make_uint4(0U, 0U, 0U, 0U);
+    // half == 0 caches 8 BF16 scales; half == 1 caches 8 BF16 biases (4 regs/thread, 2x fewer
+    // grp32 loads). Issued in issue_async and consumed in commit_sb after the current stage's MMAs.
+    uint4 sb_cache = make_uint4(0U, 0U, 0U, 0U);
 
-    auto issue_loads = [&](std::uint32_t st, int stage) {
+    auto issue_async = [&](std::uint32_t st, int stage) {
       const std::uint32_t k0 = st * kAfPipeBK;
       // 1. B raw 4-bit codes via cp.async.cg into XOR-swizzled smem.
-      std::uint8_t* const b_dst = b_codes[stage] + (br * kAfPipeCodeStride) + (swz_half * 16U);
+      std::uint8_t* const b_dst = bc_stage(stage) + (br * kAfPipeCodeStride) + (swz_half * 16U);
       if (b_live) {
         const std::uint8_t* const b_src = b_data_base + (st * 32U);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -6108,7 +6133,7 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
         *reinterpret_cast<uint4*>(b_dst) = make_uint4(0U, 0U, 0U, 0U);
       }
       // 2. A tile into XOR-swizzled smem.
-      __nv_bfloat16* const a_stage = as[stage];
+      __nv_bfloat16* const a_stage = as_stage(stage);
       if constexpr (kBf16In) {
 #pragma unroll
         for (int i = 0; i < kARowsBf16; ++i) {
@@ -6142,50 +6167,66 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       CpAsyncCommit();
 #endif
-      // 3. B scales & biases (cached 8 groups at a time via uint4 when BF16 g32/g64, direct uint2).
-      uint2* const sb_dst = b_sb[stage];
-      if (grp32 || half == 0U) {
-        if (b_live) {
-          if (use_bf16_scale) {
-            const bool vec8_ok =
-                sb_vec8 && (grp32 ? (((st & ~3U) + 4U) <= steps) : (((st & ~7U) + 8U) <= steps));
-            if (vec8_ok) {
-              const std::uint32_t reload = grp32 ? (st & 3U) : (st & 7U);
-              if (reload == 0U) {
-                const std::uint64_t at =
-                    b_scale_row + (static_cast<std::uint64_t>(grp32 ? (st * 2U) : st) * 2U);
-                s_cache = __ldg(reinterpret_cast<const uint4*>(bw.scales + at));
-                if (bw.biases != nullptr) {
-                  b_cache = __ldg(reinterpret_cast<const uint4*>(bw.biases + at));
-                }
-              }
-              const std::uint32_t idx = grp32 ? (((st & 3U) * 2U) + half) : (st & 7U);
-              const std::uint32_t widx = idx >> 1U;
-              const std::uint32_t shift = (idx & 1U) * 16U;
-              const std::uint32_t sw = (widx == 0U)   ? s_cache.x
-                                       : (widx == 1U) ? s_cache.y
-                                       : (widx == 2U) ? s_cache.z
-                                                      : s_cache.w;
-              const std::uint32_t bw_bits = (widx == 0U)   ? b_cache.x
-                                            : (widx == 1U) ? b_cache.y
-                                            : (widx == 2U) ? b_cache.z
-                                                           : b_cache.w;
-              const std::uint32_t s_bits = (sw >> shift) & 0xFFFFU;
-              const std::uint32_t b_bits =
-                  (bw.biases != nullptr) ? ((bw_bits >> shift) & 0xFFFFU) : 0U;
-              sb_dst[(br * 2U) + half] =
-                  make_uint2(s_bits | (s_bits << 16U), b_bits | (b_bits << 16U));
-            } else {
-              const std::uint32_t grp = (k0 + (half * 32U)) / bw.group;
+      // 3. Issue non-blocking 8-group scale/bias uint4 load (overlaps with current stage's MMAs).
+      if constexpr (kBf16Scale) {
+        if (b_live && sb_ptr != nullptr) {
+          const bool vec8_ok =
+              sb_vec8 && (grp32 ? (((st & ~3U) + 4U) <= steps) : (((st & ~7U) + 8U) <= steps));
+          if (vec8_ok) {
+            const std::uint32_t reload = grp32 ? (st & 3U) : (st & 7U);
+            if (reload == 0U) {
               const std::uint64_t at =
-                  b_scale_row + (static_cast<std::uint64_t>(grp) * b_elem_bytes);
-              const std::uint32_t s_bits = AffineScalarBits(bw.scales + at, b_elem);
-              const std::uint32_t b_bits =
-                  (bw.biases != nullptr) ? AffineScalarBits(bw.biases + at, b_elem) : 0U;
-              sb_dst[(br * 2U) + half] =
-                  make_uint2(s_bits | (s_bits << 16U), b_bits | (b_bits << 16U));
+                  b_scale_row + (static_cast<std::uint64_t>(grp32 ? (st * 2U) : st) * 2U);
+              sb_cache = __ldg(reinterpret_cast<const uint4*>(sb_ptr + at));
+            }
+          }
+        }
+      }
+    };
+
+    auto commit_sb = [&](std::uint32_t st, int stage) {
+      const std::uint32_t k0 = st * kAfPipeBK;
+      uint2* const sb_dst = sb_stage(stage);
+      if constexpr (kBf16Scale) {
+        std::uint32_t packed = 0U;
+        if (b_live && sb_ptr != nullptr) {
+          const bool vec8_ok =
+              sb_vec8 && (grp32 ? (((st & ~3U) + 4U) <= steps) : (((st & ~7U) + 8U) <= steps));
+          if (vec8_ok) {
+            if (grp32) {
+              const std::uint32_t widx = st & 3U;
+              packed = (widx == 0U)   ? sb_cache.x
+                       : (widx == 1U) ? sb_cache.y
+                       : (widx == 2U) ? sb_cache.z
+                                      : sb_cache.w;
+            } else {
+              const std::uint32_t idx = st & 7U;
+              const std::uint32_t widx = idx >> 1U;
+              const std::uint32_t sw = (widx == 0U)   ? sb_cache.x
+                                       : (widx == 1U) ? sb_cache.y
+                                       : (widx == 2U) ? sb_cache.z
+                                                      : sb_cache.w;
+              packed = SplatBf16Half(sw, (idx & 1U) != 0U);
             }
           } else {
+            if (grp32) {
+              const std::uint32_t g0 = k0 / 32U;
+              const std::uint64_t at0 = b_scale_row + (static_cast<std::uint64_t>(g0) * 2U);
+              const std::uint32_t v0 = AffineScalarBits(sb_ptr + at0, 2U);
+              const std::uint32_t v1 = AffineScalarBits(sb_ptr + at0 + 2U, 2U);
+              packed = v0 | (v1 << 16U);
+            } else {
+              const std::uint32_t grp = k0 / bw.group;
+              const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * 2U);
+              const std::uint32_t v0 = AffineScalarBits(sb_ptr + at, 2U);
+              packed = v0 | (v0 << 16U);
+            }
+          }
+        }
+        reinterpret_cast<std::uint32_t*>(sb_dst)[(br * 2U) + half] = packed;
+      } else {
+        if (grp32 || half == 0U) {
+          if (b_live) {
             const std::uint32_t grp = (k0 + (half * 32U)) / bw.group;
             const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * b_elem_bytes);
             const float sv = AffineScalar(AffineScalarBits(bw.scales + at, b_elem), b_elem);
@@ -6193,9 +6234,9 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
                                  ? AffineScalar(AffineScalarBits(bw.biases + at, b_elem), b_elem)
                                  : 0.0f;
             sb_dst[(br * 2U) + half] = make_uint2(__float_as_uint(sv), __float_as_uint(bv));
+          } else {
+            sb_dst[(br * 2U) + half] = make_uint2(0U, 0U);
           }
-        } else {
-          sb_dst[(br * 2U) + half] = make_uint2(0U, 0U);
         }
       }
     };
@@ -6212,7 +6253,8 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) {
       if (static_cast<std::uint32_t>(s) < steps) {
-        issue_loads(static_cast<std::uint32_t>(s), s);
+        issue_async(static_cast<std::uint32_t>(s), s);
+        commit_sb(static_cast<std::uint32_t>(s), s);
       } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         CpAsyncCommit();
@@ -6226,76 +6268,105 @@ __global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
 #endif
       __syncthreads();
       const std::uint32_t nxt_st = st + static_cast<std::uint32_t>(kStages - 1);
+      const int nxt_stage = static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages));
       if (nxt_st < steps) {
-        issue_loads(nxt_st, static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages)));
+        issue_async(nxt_st, nxt_stage);
       } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         CpAsyncCommit();
 #endif
       }
 
-      const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
-      const __nv_bfloat16* const a_cur = as[cur];
-      const std::uint8_t* const bc_cur = b_codes[cur];
-      const uint2* const sb_cur = b_sb[cur];
+      if (active_wm) {
+        const int cur = static_cast<int>(st % static_cast<std::uint32_t>(kStages));
+        const __nv_bfloat16* const a_cur = as_stage(cur);
+        const std::uint8_t* const bc_cur = bc_stage(cur);
+        const uint2* const sb_cur = sb_stage(cur);
 
-      uint2 sb[kNt];
-#pragma unroll
-      for (int nt = 0; nt < kNt; ++nt) {
-        sb[nt] = sb_cur[(row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U];
-      }
-
-#pragma unroll
-      for (int kk = 0; kk < kAfPipeBK; kk += 16) {
-        if (grp32 && kk == 32) {
-#pragma unroll
-          for (int nt = 0; nt < kNt; ++nt) {
-            sb[nt] = sb_cur[((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U) + 1U];
-          }
-        }
-        const std::uint32_t s_c8 = ((static_cast<std::uint32_t>(kk) >> 3U) + lane_c8) ^ lane_r7;
-        std::uint32_t af[2][4];
-        LdMatrix4(af[0], a_cur + (a_row_base * kAfPipeBK) + (s_c8 * 8U));
-        const std::uint32_t boff = ((static_cast<std::uint32_t>(kk) >> 1U) + q) ^ b_swz;
-        std::uint32_t b0[kNt];
-        std::uint32_t b1[kNt];
+        uint2 sb_raw[kNt];
+        uint2 sb[kNt];
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) {
-          const std::uint32_t bidx =
-              ((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * kAfPipeCodeStride) + boff;
-          const std::uint32_t p0 = bc_cur[bidx];
-          const std::uint32_t p1 = bc_cur[bidx + 4U];
-          if (use_bf16_scale) {
-            b0[nt] = AffineDecodePairBf16(p0, sb[nt].x, sb[nt].y);
-            b1[nt] = AffineDecodePairBf16(p1, sb[nt].x, sb[nt].y);
+          if constexpr (kBf16Scale) {
+            sb_raw[nt] = sb_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)];
+            sb[nt] = grp32 ? make_uint2(SplatBf16Half(sb_raw[nt].x, false),
+                                        SplatBf16Half(sb_raw[nt].y, false))
+                           : sb_raw[nt];
           } else {
-            const float sx = __uint_as_float(sb[nt].x);
-            const float sy = __uint_as_float(sb[nt].y);
-            b0[nt] = decode::PackPair<__nv_bfloat16>(fmaf(sx, static_cast<float>(p0 & 15U), sy),
-                                                     fmaf(sx, static_cast<float>(p0 >> 4U), sy));
-            b1[nt] = decode::PackPair<__nv_bfloat16>(fmaf(sx, static_cast<float>(p1 & 15U), sy),
-                                                     fmaf(sx, static_cast<float>(p1 >> 4U), sy));
+            sb[nt] = sb_cur[(row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U];
           }
         }
+
+        std::uint32_t af[2][4];
+        {
+          const std::uint32_t s_c8_0 = lane_c8 ^ lane_r7;
+          LdMatrix4(af[0], a_cur + (a_row_base * kAfPipeBK) + (s_c8_0 * 8U));
+        }
+
 #pragma unroll
-        for (int mt = 0; mt < kMt; ++mt) {
-          if (mt + 1 < kMt) {
-            LdMatrix4(af[(mt + 1) & 1],
-                      a_cur +
-                          ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kAfPipeBK) +
-                          (s_c8 * 8U));
+        for (int kk = 0; kk < kAfPipeBK; kk += 16) {
+          if (grp32 && kk == 32) {
+#pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) {
+              if constexpr (kBf16Scale) {
+                sb[nt] = make_uint2(SplatBf16Half(sb_raw[nt].x, true),
+                                    SplatBf16Half(sb_raw[nt].y, true));
+              } else {
+                sb[nt] = sb_cur[((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U) + 1U];
+              }
+            }
           }
+          const std::uint32_t s_c8 = ((static_cast<std::uint32_t>(kk) >> 3U) + lane_c8) ^ lane_r7;
+          const std::uint32_t s_c8_nxt =
+              ((static_cast<std::uint32_t>(kk + 16) >> 3U) + lane_c8) ^ lane_r7;
+          const std::uint32_t boff = ((static_cast<std::uint32_t>(kk) >> 1U) + q) ^ b_swz;
+          std::uint32_t b0[kNt];
+          std::uint32_t b1[kNt];
 #pragma unroll
           for (int nt = 0; nt < kNt; ++nt) {
-            Mma<__nv_bfloat16>(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
+            const std::uint32_t bidx =
+                ((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * kAfPipeCodeStride) + boff;
+            const std::uint32_t p0 = bc_cur[bidx];
+            const std::uint32_t p1 = bc_cur[bidx + 4U];
+            if constexpr (kBf16Scale) {
+              b0[nt] = AffineDecodePairBf16(p0, sb[nt].x, sb[nt].y);
+              b1[nt] = AffineDecodePairBf16(p1, sb[nt].x, sb[nt].y);
+            } else {
+              const float sx = __uint_as_float(sb[nt].x);
+              const float sy = __uint_as_float(sb[nt].y);
+              b0[nt] = decode::PackPair<__nv_bfloat16>(fmaf(sx, static_cast<float>(p0 & 15U), sy),
+                                                       fmaf(sx, static_cast<float>(p0 >> 4U), sy));
+              b1[nt] = decode::PackPair<__nv_bfloat16>(fmaf(sx, static_cast<float>(p1 & 15U), sy),
+                                                       fmaf(sx, static_cast<float>(p1 >> 4U), sy));
+            }
+          }
+#pragma unroll
+          for (int mt = 0; mt < kMt; ++mt) {
+            if (mt + 1 < kMt) {
+              LdMatrix4(
+                  af[(mt + 1) & 1],
+                  a_cur + ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kAfPipeBK) +
+                      (s_c8 * 8U));
+            } else if (kk + 16 < kAfPipeBK) {
+              LdMatrix4(af[(mt + 1) & 1], a_cur + (a_row_base * kAfPipeBK) + (s_c8_nxt * 8U));
+            }
+#pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) {
+              Mma<__nv_bfloat16>(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
+            }
           }
         }
+      }
+
+      if (nxt_st < steps) {
+        commit_sb(nxt_st, nxt_stage);
       }
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     CpAsyncWait<0>();
 #endif
     __syncthreads();
+    if (!active_wm) continue;
 
     // Epilogue: hoist pair_out lookup per row and write packed pairs where aligned.
     auto out_row = [&](std::uint32_t r) -> std::int64_t {
@@ -6387,9 +6458,10 @@ bool AffineGroupedPipeFits(const Operand& w) {
 }
 
 // Q35-MLX-PF4 / F12-MLX-SPEED: 4-bit bias-mode BF16 affine dense prefill MMA kernel.
-// 256x128x64 STAGES=2 (128x32/warp, 76 KiB smem, MT=8/NT=4, double-buffered af[2][4])
-// for large M (rows >= 512) and 128x128x64 STAGES=4 (64x32/warp, 88 KiB smem) for
-// smaller M, with conflict-free XOR-swizzled A and B codes, direct-to-MMA HFMA2/F32
+// 256x128x64 STAGES=2 (128x32/warp, 74 KiB smem, MT=8/NT=4, double-buffered af[2][4])
+// for large M (rows >= 512) and 128x128x64 STAGES=4 (64x32/warp, 84 KiB smem) for
+// smaller M, with conflict-free XOR-swizzled A and B codes, overlapped half-split
+// uint4 scale/bias cache, cross-kk LdMatrix4 pipelining, direct-to-MMA HFMA2/F32
 // decode, and L2-sized M-group swizzle.
 inline constexpr int kAfDenseBM = 128;
 inline constexpr int kAfDenseBMWide = 256;
@@ -6398,11 +6470,11 @@ inline constexpr int kAfDenseBK = 64;
 inline constexpr int kAfDenseThreads = 256;
 inline constexpr int kAfDenseCodeStride = 32;
 
-template <int kBM, int kBN, int kStages>
+template <int kBM, int kBN, int kStages, bool kBf16Scale = true>
 constexpr std::uint32_t AffineDensePipeSharedBytes() {
   return static_cast<std::uint32_t>((kStages * kBM * kAfDenseBK * sizeof(__nv_bfloat16)) +
                                     (kStages * kBN * kAfDenseCodeStride) +
-                                    (kStages * kBN * 2 * sizeof(uint2)));
+                                    (kStages * kBN * (kBf16Scale ? 1 : 2) * sizeof(uint2)));
 }
 
 template <int kBM, int kBN, int kStages, bool kBf16In, bool kBf16Scale, bool kBf16Out,
@@ -6411,6 +6483,7 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kMt = (kBM / 2) / 16;  // 8 (128 rows/warp) or 4 (64 rows/warp)
   constexpr int kNt = (kBN / 4) / 8;   // 4 (32 cols/warp)
+  constexpr int kSbRowStride = kBf16Scale ? 1 : 2;
   extern __shared__ __align__(16) std::uint8_t dense_smem[];
   auto* const as_base = reinterpret_cast<__nv_bfloat16*>(dense_smem);
   std::uint8_t* const b_codes_base =
@@ -6423,7 +6496,9 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
   const auto bc_stage = [&](int stage) -> std::uint8_t* {
     return b_codes_base + (stage * kBN * kAfDenseCodeStride);
   };
-  const auto sb_stage = [&](int stage) -> uint2* { return b_sb_base + (stage * kBN * 2); };
+  const auto sb_stage = [&](int stage) -> uint2* {
+    return b_sb_base + (stage * kBN * kSbRowStride);
+  };
 
   const Operand& w = a.w;
   const std::uint32_t grid_n = gridDim.x;
@@ -6485,14 +6560,14 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
               : nullptr;
   const std::uint64_t a_stride32 = static_cast<std::uint64_t>(32U) * a.x_stride;
 
-  // Coalesced 8-group scale/bias cache for 16-byte-aligned BF16 group-32/64 weights
-  // (reduces scale/bias global load transactions by 8x and avoids stalling cp.async).
+  // half == 0 caches 8 BF16 scales; half == 1 caches 8 BF16 biases (4 regs/thread, 2x fewer
+  // grp32 loads). Issued in issue_async and consumed in commit_sb after the current stage's MMAs.
+  const std::uint8_t* const sb_ptr = (half == 0U) ? bw.scales : bw.biases;
   const bool sb_vec8 =
       kBf16Scale && (bw.group == 64U || bw.group == 32U) && ((bw.scale_row_bytes & 15U) == 0U) &&
       ((reinterpret_cast<std::uintptr_t>(bw.scales) & 15U) == 0U) &&
       (bw.biases == nullptr || ((reinterpret_cast<std::uintptr_t>(bw.biases) & 15U) == 0U));
-  uint4 s_cache = make_uint4(0U, 0U, 0U, 0U);
-  uint4 b_cache = make_uint4(0U, 0U, 0U, 0U);
+  uint4 sb_cache = make_uint4(0U, 0U, 0U, 0U);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   const bool stream_b =
       (static_cast<std::uint64_t>(a.outputs) * bw.row_bytes) > kAffineStreamWeightsBytes;
@@ -6502,7 +6577,7 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
   constexpr std::uint64_t l2_evict_policy = 0ULL;
 #endif
 
-  auto issue_loads = [&](std::uint32_t st, int stage) {
+  auto issue_async = [&](std::uint32_t st, int stage) {
     const std::uint32_t k0 = st * kAfDenseBK;
     // 1. B raw 4-bit codes via cp.async.cg (XOR-swizzled by (br >> 2) & 1 for 0 bank conflicts).
     const std::uint32_t swz_half = half ^ ((br >> 2U) & 1U);
@@ -6568,51 +6643,67 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
       }
     }
     CpAsyncCommit();
-    // 3. B scales & biases (cached 8 groups at a time via uint4 in registers, 0 stack spill).
+    // 3. Issue non-blocking 8-group scale/bias uint4 load (overlapped with current stage's MMAs).
+    if constexpr (kBf16Scale) {
+      if (b_live && sb_ptr != nullptr) {
+        const bool vec8_ok =
+            sb_vec8 && (grp32 ? (((st & ~3U) + 4U) <= steps) : (((st & ~7U) + 8U) <= steps));
+        if (vec8_ok) {
+          const std::uint32_t reload = grp32 ? (st & 3U) : (st & 7U);
+          if (reload == 0U) {
+            const std::uint64_t at =
+                b_scale_row + (static_cast<std::uint64_t>(grp32 ? (st * 2U) : st) * 2U);
+            sb_cache = stream_b ? LoadGlobalEvictFirstU4(sb_ptr + at, l2_evict_policy)
+                                : __ldg(reinterpret_cast<const uint4*>(sb_ptr + at));
+          }
+        }
+      }
+    }
+  };
+
+  auto commit_sb = [&](std::uint32_t st, int stage) {
+    const std::uint32_t k0 = st * kAfDenseBK;
     uint2* const sb_dst = sb_stage(stage);
-    if (grp32 || half == 0U) {
-      if (b_live) {
-        if constexpr (kBf16Scale) {
-          const bool vec8_ok =
-              sb_vec8 && (grp32 ? (((st & ~3U) + 4U) <= steps) : (((st & ~7U) + 8U) <= steps));
-          if (vec8_ok) {
-            const std::uint32_t reload = grp32 ? (st & 3U) : (st & 7U);
-            if (reload == 0U) {
-              const std::uint64_t at =
-                  b_scale_row + (static_cast<std::uint64_t>(grp32 ? (st * 2U) : st) * 2U);
-              s_cache = stream_b ? LoadGlobalEvictFirstU4(bw.scales + at, l2_evict_policy)
-                                 : __ldg(reinterpret_cast<const uint4*>(bw.scales + at));
-              if (bw.biases != nullptr) {
-                b_cache = stream_b ? LoadGlobalEvictFirstU4(bw.biases + at, l2_evict_policy)
-                                   : __ldg(reinterpret_cast<const uint4*>(bw.biases + at));
-              }
-            }
-            const std::uint32_t idx = grp32 ? (((st & 3U) * 2U) + half) : (st & 7U);
-            const std::uint32_t widx = idx >> 1U;
-            const std::uint32_t shift = (idx & 1U) * 16U;
-            const std::uint32_t sw = (widx == 0U)   ? s_cache.x
-                                     : (widx == 1U) ? s_cache.y
-                                     : (widx == 2U) ? s_cache.z
-                                                    : s_cache.w;
-            const std::uint32_t bw_bits = (widx == 0U)   ? b_cache.x
-                                          : (widx == 1U) ? b_cache.y
-                                          : (widx == 2U) ? b_cache.z
-                                                         : b_cache.w;
-            const std::uint32_t s_bits = (sw >> shift) & 0xFFFFU;
-            const std::uint32_t b_bits =
-                (bw.biases != nullptr) ? ((bw_bits >> shift) & 0xFFFFU) : 0U;
-            sb_dst[(br * 2U) + half] =
-                make_uint2(s_bits | (s_bits << 16U), b_bits | (b_bits << 16U));
+    if constexpr (kBf16Scale) {
+      std::uint32_t packed = 0U;
+      if (b_live && sb_ptr != nullptr) {
+        const bool vec8_ok =
+            sb_vec8 && (grp32 ? (((st & ~3U) + 4U) <= steps) : (((st & ~7U) + 8U) <= steps));
+        if (vec8_ok) {
+          if (grp32) {
+            const std::uint32_t widx = st & 3U;
+            packed = (widx == 0U)   ? sb_cache.x
+                     : (widx == 1U) ? sb_cache.y
+                     : (widx == 2U) ? sb_cache.z
+                                    : sb_cache.w;
           } else {
-            const std::uint32_t grp = (k0 + (half * 32U)) / bw.group;
-            const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * b_elem_bytes);
-            const std::uint32_t s_bits = AffineScalarBits(bw.scales + at, b_elem);
-            const std::uint32_t b_bits =
-                (bw.biases != nullptr) ? AffineScalarBits(bw.biases + at, b_elem) : 0U;
-            sb_dst[(br * 2U) + half] =
-                make_uint2(s_bits | (s_bits << 16U), b_bits | (b_bits << 16U));
+            const std::uint32_t idx = st & 7U;
+            const std::uint32_t widx = idx >> 1U;
+            const std::uint32_t sw = (widx == 0U)   ? sb_cache.x
+                                     : (widx == 1U) ? sb_cache.y
+                                     : (widx == 2U) ? sb_cache.z
+                                                    : sb_cache.w;
+            packed = SplatBf16Half(sw, (idx & 1U) != 0U);
           }
         } else {
+          if (grp32) {
+            const std::uint32_t g0 = k0 / 32U;
+            const std::uint64_t at0 = b_scale_row + (static_cast<std::uint64_t>(g0) * 2U);
+            const std::uint32_t v0 = AffineScalarBits(sb_ptr + at0, 2U);
+            const std::uint32_t v1 = AffineScalarBits(sb_ptr + at0 + 2U, 2U);
+            packed = v0 | (v1 << 16U);
+          } else {
+            const std::uint32_t grp = k0 / bw.group;
+            const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * 2U);
+            const std::uint32_t v0 = AffineScalarBits(sb_ptr + at, 2U);
+            packed = v0 | (v0 << 16U);
+          }
+        }
+      }
+      reinterpret_cast<std::uint32_t*>(sb_dst)[(br * 2U) + half] = packed;
+    } else {
+      if (grp32 || half == 0U) {
+        if (b_live) {
           const std::uint32_t grp = (k0 + (half * 32U)) / bw.group;
           const std::uint64_t at = b_scale_row + (static_cast<std::uint64_t>(grp) * b_elem_bytes);
           const std::uint32_t s_bits = AffineScalarBits(bw.scales + at, b_elem);
@@ -6621,9 +6712,9 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
           const float sv = AffineScalar(s_bits, b_elem);
           const float bv = (bw.biases != nullptr) ? AffineScalar(b_bits, b_elem) : 0.0f;
           sb_dst[(br * 2U) + half] = make_uint2(__float_as_uint(sv), __float_as_uint(bv));
+        } else {
+          sb_dst[(br * 2U) + half] = make_uint2(0U, 0U);
         }
-      } else {
-        sb_dst[(br * 2U) + half] = make_uint2(0U, 0U);
       }
     }
   };
@@ -6640,7 +6731,8 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
 #pragma unroll
   for (int s = 0; s < kStages - 1; ++s) {
     if (static_cast<std::uint32_t>(s) < steps) {
-      issue_loads(static_cast<std::uint32_t>(s), s);
+      issue_async(static_cast<std::uint32_t>(s), s);
+      commit_sb(static_cast<std::uint32_t>(s), s);
     } else {
       CpAsyncCommit();
     }
@@ -6656,8 +6748,9 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
     CpAsyncWait<kStages - 2>();
     __syncthreads();
     const std::uint32_t nxt_st = st + static_cast<std::uint32_t>(kStages - 1);
+    const int nxt_stage = static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages));
     if (nxt_st < steps) {
-      issue_loads(nxt_st, static_cast<int>(nxt_st % static_cast<std::uint32_t>(kStages)));
+      issue_async(nxt_st, nxt_stage);
     } else {
       CpAsyncCommit();
     }
@@ -6667,10 +6760,24 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
     const std::uint8_t* const bc_cur = bc_stage(cur);
     const uint2* const sb_cur = sb_stage(cur);
 
+    uint2 sb_raw[kNt];
     uint2 sb[kNt];
 #pragma unroll
     for (int nt = 0; nt < kNt; ++nt) {
-      sb[nt] = sb_cur[(row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U];
+      if constexpr (kBf16Scale) {
+        sb_raw[nt] = sb_cur[row_b_base + (static_cast<std::uint32_t>(nt) * 8U)];
+        sb[nt] = grp32 ? make_uint2(SplatBf16Half(sb_raw[nt].x, false),
+                                    SplatBf16Half(sb_raw[nt].y, false))
+                       : sb_raw[nt];
+      } else {
+        sb[nt] = sb_cur[(row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U];
+      }
+    }
+
+    std::uint32_t af[2][4];
+    {
+      const std::uint32_t s_c8_0 = lane_c8 ^ lane_r7;
+      LdMatrix4(af[0], a_cur + (a_row_base * kAfDenseBK) + (s_c8_0 * 8U));
     }
 
 #pragma unroll
@@ -6678,12 +6785,17 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
       if (grp32 && kk == 32) {
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) {
-          sb[nt] = sb_cur[((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U) + 1U];
+          if constexpr (kBf16Scale) {
+            sb[nt] =
+                make_uint2(SplatBf16Half(sb_raw[nt].x, true), SplatBf16Half(sb_raw[nt].y, true));
+          } else {
+            sb[nt] = sb_cur[((row_b_base + (static_cast<std::uint32_t>(nt) * 8U)) * 2U) + 1U];
+          }
         }
       }
       const std::uint32_t s_c8 = ((static_cast<std::uint32_t>(kk) >> 3U) + lane_c8) ^ lane_r7;
-      std::uint32_t af[2][4];
-      LdMatrix4(af[0], a_cur + (a_row_base * kAfDenseBK) + (s_c8 * 8U));
+      const std::uint32_t s_c8_nxt =
+          ((static_cast<std::uint32_t>(kk + 16) >> 3U) + lane_c8) ^ lane_r7;
       const std::uint32_t boff = ((static_cast<std::uint32_t>(kk) >> 1U) + q) ^ b_swz;
       std::uint32_t b0[kNt];
       std::uint32_t b1[kNt];
@@ -6712,12 +6824,18 @@ __global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(cons
                     a_cur +
                         ((a_row_base + (static_cast<std::uint32_t>(mt + 1) * 16U)) * kAfDenseBK) +
                         (s_c8 * 8U));
+        } else if (kk + 16 < kAfDenseBK) {
+          LdMatrix4(af[(mt + 1) & 1], a_cur + (a_row_base * kAfDenseBK) + (s_c8_nxt * 8U));
         }
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) {
           Mma<__nv_bfloat16>(c[mt][nt], af[mt & 1], b0[nt], b1[nt]);
         }
       }
+    }
+
+    if (nxt_st < steps) {
+      commit_sb(nxt_st, nxt_stage);
     }
   }
   CpAsyncWait<0>();
@@ -7527,7 +7645,7 @@ bool LaunchAffineDensePipeInst(const Args& a, cudaStream_t s) {
     if (v < 0) return false;
     if (v > 0) ok = true;
   }
-  constexpr std::uint32_t kSmem = AffineDensePipeSharedBytes<kBM, kBN, kStages>();
+  constexpr std::uint32_t kSmem = AffineDensePipeSharedBytes<kBM, kBN, kStages, kBf16Scale>();
   if (!ok) {
     int optin = 0;
     ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
@@ -7562,6 +7680,34 @@ Status LaunchAffineDensePipeKind(const Args& a, bool wide_m, cudaStream_t s) {
   return std::unexpected("dense pipe: device lacks required shared memory");
 }
 
+template <int kBM, int kStages, bool kGlu, bool kBf16In, bool kBf16Scale, bool kBf16Out>
+bool LaunchAffineGroupedPipeKernelInst(const Args& a, dim3 grid, cudaStream_t s) {
+  static std::atomic<int> cache[16] = {};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+  bool ok = false;
+  if (device < 16) {
+    const int v = cache[device].load(std::memory_order_relaxed);
+    if (v < 0) return false;
+    if (v > 0) ok = true;
+  }
+  constexpr std::uint32_t kSmem = AffineGroupedPipeSharedBytes<kBM, kStages, kBf16Scale>();
+  if (!ok) {
+    int optin = 0;
+    ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
+             cudaSuccess &&
+         static_cast<std::uint32_t>(optin) >= kSmem &&
+         cudaFuncSetAttribute(
+             AffineGroupedPipeKernel<kBM, kStages, kGlu, kBf16In, kBf16Scale, kBf16Out>,
+             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)) == cudaSuccess;
+    if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
+  }
+  if (!ok) return false;
+  AffineGroupedPipeKernel<kBM, kStages, kGlu, kBf16In, kBf16Scale, kBf16Out>
+      <<<grid, kAfPipeThreads, kSmem, s>>>(a);
+  return true;
+}
+
 template <bool kGlu, bool kBf16In, bool kBf16Out>
 void LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
   constexpr std::uint32_t kOutTile = kGlu ? (kAfPipeBN / 2) : kAfPipeBN;
@@ -7569,6 +7715,8 @@ void LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
   const bool wide_m = (tile_m == kAffineGroupedPipeBMWide);
   const bool use_tiles = (a.tile_descs != nullptr && a.tile_count != nullptr && a.tile_m == tile_m);
   const std::uint32_t n_blocks = Blocks(a.outputs, kOutTile);
+  const bool bf16_scale = (a.w.scale_type & kAffineScaleElement) == 2U &&
+                          (!kGlu || (a.w2.scale_type & kAffineScaleElement) == 2U);
   if (wide_m) {
     const dim3 grid =
         use_tiles
@@ -7580,8 +7728,16 @@ void LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
             : dim3(n_blocks, GroupedPipeSplitM(a.pairs, a.experts_count, kAfPipeBMWide),
                    a.experts_count);
     if (grid.y == 0) return;
-    AffineGroupedPipeKernel<kAfPipeBMWide, kGlu, kBf16In, kBf16Out>
-        <<<grid, kAfPipeThreads, 0, s>>>(a);
+    if (bf16_scale) {
+      if (!LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 4, kGlu, kBf16In, true, kBf16Out>(
+              a, grid, s)) {
+        (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, true, kBf16Out>(
+            a, grid, s);
+      }
+    } else {
+      (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, false, kBf16Out>(
+          a, grid, s);
+    }
   } else {
     const dim3 grid =
         use_tiles
@@ -7591,7 +7747,13 @@ void LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
                    1U)
             : dim3(n_blocks, GroupedPipeSplit(a.pairs, a.experts_count), a.experts_count);
     if (grid.y == 0) return;
-    AffineGroupedPipeKernel<kAfPipeBM, kGlu, kBf16In, kBf16Out><<<grid, kAfPipeThreads, 0, s>>>(a);
+    if (bf16_scale) {
+      (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, true, kBf16Out>(a, grid,
+                                                                                           s);
+    } else {
+      (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, false, kBf16Out>(a, grid,
+                                                                                            s);
+    }
   }
 }
 
