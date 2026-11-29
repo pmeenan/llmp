@@ -569,12 +569,14 @@ __global__ void __launch_bounds__(256)
 }
 
 // Fast 256-thread single-pass register-cached PDL Add + RMSNorm + Mul for
-// 16-byte-aligned F32 rows of width 1028..8192 (2 <= kVpt <= 8).
+// 16-byte-aligned F32 rows of width 1028..8192 (2 <= kVpt <= 8). Preloads
+// static weights before ggml_cuda_pdl_sync() (or alongside a4/b4 when dynamic)
+// so weight fetch latency overlaps the prior kernel / reduction.
 template <int kVpt>
 __global__ void __launch_bounds__(256)
     AddRmsNormMulVec256Kernel(const float* a, const float* b, const float* weight, float* add_dst,
                               float* mul_dst, int width, std::int64_t a_row, std::int64_t b_row,
-                              float eps) {
+                              float eps, bool preload_weight) {
   ggml_cuda_pdl_lc();
   __shared__ float s_sum[8];
   const std::int64_t row = blockIdx.x;
@@ -586,6 +588,17 @@ __global__ void __launch_bounds__(256)
   auto* h4 = reinterpret_cast<float4*>(add_dst + (row * width));
   auto* m4 = reinterpret_cast<float4*>(mul_dst + (row * width));
 
+  float4 wv[kVpt];
+  if (preload_weight) {
+#pragma unroll
+    for (int k = 0; k < kVpt; ++k) {
+      const int i = tid + (k * 256);
+      if (i < n4) {
+        wv[k] = w4[i];
+      }
+    }
+  }
+
   ggml_cuda_pdl_sync();
 
   float4 hv[kVpt];
@@ -596,6 +609,9 @@ __global__ void __launch_bounds__(256)
     if (i < n4) {
       const float4 av = a4[i];
       const float4 bv = b4[i];
+      if (!preload_weight) {
+        wv[k] = w4[i];
+      }
       const float4 h = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
       hv[k] = h;
       h4[i] = h;
@@ -624,7 +640,7 @@ __global__ void __launch_bounds__(256)
   for (int k = 0; k < kVpt; ++k) {
     const int i = tid + (k * 256);
     if (i < n4) {
-      const float4 w = w4[i];
+      const float4 w = wv[k];
       m4[i] = make_float4((scale * hv[k].x) * w.x, (scale * hv[k].y) * w.y, (scale * hv[k].z) * w.z,
                           (scale * hv[k].w) * w.w);
     }
@@ -3699,34 +3715,36 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
         const auto* wp = static_cast<const float*>(weight->data);
         auto* hp = static_cast<float*>(add->data);
         auto* mp = static_cast<float*>(mul->data);
+        const bool preload_weight = weight->op == GGML_OP_NONE && weight->view_src == nullptr &&
+                                    (weight->flags & GGML_TENSOR_FLAG_INPUT) == 0;
         switch (vpt) {
           case 2:
             ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<2>, lp, ap, bp, wp, hp, mp, width,
-                                    a_row, b_row, eps);
+                                    a_row, b_row, eps, preload_weight);
             return;
           case 3:
             ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<3>, lp, ap, bp, wp, hp, mp, width,
-                                    a_row, b_row, eps);
+                                    a_row, b_row, eps, preload_weight);
             return;
           case 4:
             ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<4>, lp, ap, bp, wp, hp, mp, width,
-                                    a_row, b_row, eps);
+                                    a_row, b_row, eps, preload_weight);
             return;
           case 5:
             ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<5>, lp, ap, bp, wp, hp, mp, width,
-                                    a_row, b_row, eps);
+                                    a_row, b_row, eps, preload_weight);
             return;
           case 6:
             ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<6>, lp, ap, bp, wp, hp, mp, width,
-                                    a_row, b_row, eps);
+                                    a_row, b_row, eps, preload_weight);
             return;
           case 7:
             ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<7>, lp, ap, bp, wp, hp, mp, width,
-                                    a_row, b_row, eps);
+                                    a_row, b_row, eps, preload_weight);
             return;
           case 8:
             ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<8>, lp, ap, bp, wp, hp, mp, width,
-                                    a_row, b_row, eps);
+                                    a_row, b_row, eps, preload_weight);
             return;
           default:
             break;
