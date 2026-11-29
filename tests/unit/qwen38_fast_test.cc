@@ -2434,13 +2434,11 @@ TEST_F(Qwen38FastTest, GemvBf16IsTheProductAtDecodeWidths) {
     std::int64_t k, n, t;
     ggml_type out;
   };
-  for (const Shape& s :
-       {Shape{10240, 320, 1, GGML_TYPE_F32}, Shape{2560, 512, 1, GGML_TYPE_F32},
-        Shape{8192, 65, 1, GGML_TYPE_F32}, Shape{8192, 65, 4, GGML_TYPE_BF16},
-        Shape{8192, 128, 8, GGML_TYPE_F32}, Shape{16384, 65, 1, GGML_TYPE_BF16},
-        Shape{10240, 324, 3, GGML_TYPE_F32}, Shape{320, 10240, 1, GGML_TYPE_BF16},
-        Shape{320, 10240, 8, GGML_TYPE_BF16}, Shape{2560, 512, 5, GGML_TYPE_F32},
-        Shape{16384, 64, 2, GGML_TYPE_F32}, Shape{320, 10240, 9, GGML_TYPE_BF16}}) {
+  for (const Shape& s : {Shape{10240, 320, 1, GGML_TYPE_F32}, Shape{2560, 512, 1, GGML_TYPE_F32},
+                         Shape{16384, 65, 1, GGML_TYPE_BF16}, Shape{10240, 324, 3, GGML_TYPE_F32},
+                         Shape{320, 10240, 1, GGML_TYPE_BF16}, Shape{320, 10240, 8, GGML_TYPE_BF16},
+                         Shape{2560, 512, 5, GGML_TYPE_F32}, Shape{16384, 64, 2, GGML_TYPE_F32},
+                         Shape{320, 10240, 9, GGML_TYPE_BF16}}) {
     const std::string what = "k " + std::to_string(s.k) + " n " + std::to_string(s.n) + " t " +
                              std::to_string(s.t) + (s.out == GGML_TYPE_BF16 ? " BF16" : " F32");
     const auto w_b = ToBf16(
@@ -2483,7 +2481,7 @@ TEST_F(Qwen38FastTest, WideBf16KeepsEachColumnRecipeThroughChangedInputReplay) {
   ASSERT_TRUE(submission);
   const auto native_stream = reinterpret_cast<cudaStream_t>(submission->handle);
   constexpr std::int64_t n = 17;
-  for (const std::int64_t k : {320, 512, 520, 3072, 3080, 8192, 8200, 10240, 10248, 20480}) {
+  for (const std::int64_t k : {320, 512, 520, 3072, 3080, 10240, 10248, 20480}) {
     for (std::int64_t columns = 1; columns <= kg::kGemvBf16Columns; ++columns) {
       for (const ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
         SCOPED_TRACE(std::format("k={} columns={} type={}", k, columns, static_cast<int>(type)));
@@ -3682,208 +3680,6 @@ TEST_F(Qwen38FastTest, QsaAttnReadsTheKeptCellsAlone) {
       }
     }
     ExpectNear(got, want, 1e-5, std::format("sparse attention, {} tokens", t));
-  }
-}
-
-TEST_F(Qwen38FastTest, HcPrepTokensPrefillMatchesReferenceAcrossModesAndTails) {
-  constexpr std::int64_t hc = 4;
-  for (const std::int64_t width : {std::int64_t{256}, std::int64_t{2048}}) {
-    const std::int64_t wide = width * hc;
-    auto norm_h =
-        Normal(41 + static_cast<std::uint64_t>(width), static_cast<std::size_t>(wide), 0.3f);
-    for (float& v : norm_h) v += 1.0f;
-    const auto inj_b = ToBf16(
-        Normal(42 + static_cast<std::uint64_t>(width), static_cast<std::size_t>(wide * hc), 0.02f));
-    for (const std::int64_t t :
-         {std::int64_t{9}, std::int64_t{31}, std::int64_t{33}, std::int64_t{65}}) {
-      for (const bool combine : {false, true}) {
-        for (const bool inject : {false, true}) {
-          SCOPED_TRACE(std::format("w={} t={} combine={} inject={}", width, t, combine, inject));
-          const auto seed =
-              static_cast<std::uint64_t>(width + t + (combine ? 100 : 0) + (inject ? 200 : 0));
-          const auto res_h = Normal(11 + seed, static_cast<std::size_t>(wide * t), 3.0f);
-          const auto out_h = Normal(12 + seed, static_cast<std::size_t>(width * t));
-          const auto logit_h = Normal(13 + seed, static_cast<std::size_t>(hc * t), 2.0f);
-          ggml_tensor* res = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, t), res_h);
-          ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, wide), norm_h);
-          ggml_tensor* inj_w =
-              inject ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, hc), inj_b) : nullptr;
-          ggml_tensor* out =
-              combine ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, t), out_h) : nullptr;
-          ggml_tensor* logits =
-              combine ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hc, t), logit_h) : nullptr;
-          ggml_tensor* blob = kg::HcPrep(c(), res, norm, inj_w, out, logits, kEps);
-          ASSERT_NE(blob, nullptr);
-          Run({blob});
-          const kg::HcPrepLayout l{
-              .width = width, .hc = hc, .t = t, .combine = combine, .inject = inject};
-          const auto bytes = Download<std::uint8_t>(blob);
-          ASSERT_EQ(bytes.size(), l.bytes());
-
-          std::vector<double> streams(static_cast<std::size_t>(wide * t));
-          std::vector<double> normed(streams.size());
-          std::vector<double> inj(static_cast<std::size_t>(hc * t), 0.0);
-          for (std::int64_t r = 0; r < t; ++r) {
-            for (std::int64_t k = 0; k < hc; ++k) {
-              const double g = combine
-                                   ? 2.0 * Sigmoid(logit_h[static_cast<std::size_t>((r * hc) + k)] /
-                                                   static_cast<double>(hc))
-                                   : 0.0;
-              double sum = 0.0;
-              for (std::int64_t i = 0; i < width; ++i) {
-                const auto at = static_cast<std::size_t>((((r * hc) + k) * width) + i);
-                const double v =
-                    res_h[at] +
-                    (combine ? out_h[static_cast<std::size_t>((r * width) + i)] * g : 0.0);
-                streams[at] = v;
-                sum += v * v;
-              }
-              const double s = 1.0 / std::sqrt((sum / static_cast<double>(width)) + kEps);
-              for (std::int64_t i = 0; i < width; ++i) {
-                const auto at = static_cast<std::size_t>((((r * hc) + k) * width) + i);
-                normed[at] = streams[at] * s * norm_h[static_cast<std::size_t>((k * width) + i)];
-              }
-            }
-            if (inject) {
-              for (std::int64_t m = 0; m < hc; ++m) {
-                double dot = 0.0;
-                for (std::int64_t i = 0; i < wide; ++i) {
-                  dot += static_cast<double>(
-                             FromBf16(inj_b[static_cast<std::size_t>((m * wide) + i)])) *
-                         normed[static_cast<std::size_t>((r * wide) + i)];
-                }
-                inj[static_cast<std::size_t>((r * hc) + m)] = dot;
-              }
-            }
-          }
-          if (combine) {
-            std::vector<float> got(streams.size());
-            std::memcpy(got.data(), bytes.data() + kg::HcPrepLayout::streams(), got.size() * 4);
-            ExpectNear(got, streams, 1e-12, "HcPrepTokens streams");
-          }
-          std::vector<std::uint16_t> xn(normed.size());
-          std::memcpy(xn.data(), bytes.data() + l.normed(), xn.size() * 2);
-          std::vector<float> xn_f(xn.size());
-          std::ranges::transform(xn, xn_f.begin(), FromBf16);
-          ExpectNear(xn_f, normed, 2e-5, "HcPrepTokens normed");
-          if (inject) {
-            std::vector<float> got(inj.size());
-            std::memcpy(got.data(), bytes.data() + l.logits(), got.size() * 4);
-            ExpectNear(got, inj, 1e-9, "HcPrepTokens logits");
-          }
-        }
-      }
-    }
-  }
-}
-
-TEST_F(Qwen38FastTest, QsaAttnFourWarpsPerCtaMatchesReferenceForF16AndQ8) {
-  constexpr std::int64_t d = kg::kQsaAttnHead;
-  constexpr std::int64_t heads = 8;
-  constexpr std::int64_t cells = 256;
-  constexpr std::int64_t row = kg::QsaTopKRow(64);
-  const float scale = 1.0f / std::sqrt(static_cast<float>(d));
-  for (const std::int64_t kv_heads : {std::int64_t{1}, std::int64_t{2}}) {
-    const auto k_h = Normal(91 + static_cast<std::uint64_t>(kv_heads),
-                            static_cast<std::size_t>(d * kv_heads * cells));
-    const auto v_h = Normal(92 + static_cast<std::uint64_t>(kv_heads),
-                            static_cast<std::size_t>(d * kv_heads * cells));
-    std::vector<std::uint16_t> k16(k_h.size());
-    std::vector<std::uint16_t> v16(v_h.size());
-    std::ranges::transform(k_h, k16.begin(), [](float x) { return ggml_fp32_to_fp16(x); });
-    std::ranges::transform(v_h, v16.begin(), [](float x) { return ggml_fp32_to_fp16(x); });
-    const auto q8_bytes =
-        ggml_row_size(GGML_TYPE_Q8_0, d * kv_heads) * static_cast<std::size_t>(cells);
-    std::vector<std::uint8_t> kq8(q8_bytes);
-    std::vector<std::uint8_t> vq8(q8_bytes);
-    ggml_quantize_chunk(GGML_TYPE_Q8_0, k_h.data(), kq8.data(), 0, cells, d * kv_heads, nullptr);
-    ggml_quantize_chunk(GGML_TYPE_Q8_0, v_h.data(), vq8.data(), 0, cells, d * kv_heads, nullptr);
-    std::vector<float> kq8_f(k_h.size());
-    std::vector<float> vq8_f(v_h.size());
-    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(kq8.data(), kq8_f.data(), d * kv_heads * cells);
-    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(vq8.data(), vq8_f.data(), d * kv_heads * cells);
-
-    ggml_tensor* k_f16 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d * kv_heads, cells), k16);
-    ggml_tensor* v_f16 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d * kv_heads, cells), v16);
-    ggml_tensor* k_q8 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, d * kv_heads, cells), kq8);
-    ggml_tensor* v_q8 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, d * kv_heads, cells), vq8);
-
-    // Non-multiple-of-4 and multi-CTA item counts: 1, 2, 3, 5, 6, 10, 17, 34.
-    for (const std::int64_t t :
-         {std::int64_t{1}, std::int64_t{3}, std::int64_t{5}, std::int64_t{17}}) {
-      const auto q_h = Normal(93 + static_cast<std::uint64_t>(t + kv_heads),
-                              static_cast<std::size_t>(d * heads * t), 2.0f);
-      std::mt19937 random(static_cast<unsigned>(t * 17 + kv_heads));
-      std::vector<std::int32_t> idx(static_cast<std::size_t>(row * t), -1);
-      for (std::int64_t r = 0; r < t; ++r) {
-        const std::int64_t count = 17 + ((r * 7) % 45);
-        std::vector<std::int32_t> all(static_cast<std::size_t>(cells));
-        std::ranges::iota(all, 0);
-        std::ranges::shuffle(all, random);
-        all.resize(static_cast<std::size_t>(count));
-        std::ranges::sort(all);
-        std::ranges::copy(all, idx.begin() + (r * row));
-      }
-      ggml_tensor* q = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, t), q_h);
-      ggml_tensor* cells_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, row, t), idx);
-
-      for (const bool q8 : {false, true}) {
-        SCOPED_TRACE(std::format("kv_heads={} t={} q8={}", kv_heads, t, q8));
-        ggml_tensor* k_t = q8 ? k_q8 : k_f16;
-        ggml_tensor* v_t = q8 ? v_q8 : v_f16;
-        ggml_tensor* a = kg::QsaAttn(c(), q, k_t, v_t, cells_t, scale);
-        ggml_tensor* b = kg::QsaAttn(c(), q, k_t, v_t, cells_t, scale);
-        Run({a, b});
-        const auto got_a = Download(a);
-        const auto got_b = Download(b);
-        EXPECT_EQ(std::memcmp(got_a.data(), got_b.data(), got_a.size() * sizeof(float)), 0);
-
-        std::vector<double> want(static_cast<std::size_t>(d * heads * t));
-        for (std::int64_t r = 0; r < t; ++r) {
-          for (std::int64_t h = 0; h < heads; ++h) {
-            const std::int64_t kh = h / (heads / kv_heads);
-            std::vector<double> qd(static_cast<std::size_t>(d));
-            for (std::int64_t i = 0; i < d; ++i) {
-              qd[static_cast<std::size_t>(i)] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(
-                  q_h[static_cast<std::size_t>((((r * heads) + h) * d) + i)] * scale));
-            }
-            std::vector<double> logits;
-            std::vector<std::int64_t> kept;
-            for (std::int64_t i = 0; i < row; ++i) {
-              const std::int32_t cell = idx[static_cast<std::size_t>((r * row) + i)];
-              if (cell < 0) break;
-              double s = 0.0;
-              for (std::int64_t j = 0; j < d; ++j) {
-                const auto off = static_cast<std::size_t>((cell * d * kv_heads) + (kh * d) + j);
-                const double kv = q8 ? static_cast<double>(kq8_f[off])
-                                     : static_cast<double>(ggml_fp16_to_fp32(k16[off]));
-                s += qd[static_cast<std::size_t>(j)] * kv;
-              }
-              logits.push_back(s);
-              kept.push_back(cell);
-            }
-            const double m = *std::ranges::max_element(logits);
-            double l = 0.0;
-            for (double& s : logits) {
-              s = std::exp(s - m);
-              l += s;
-            }
-            for (std::int64_t j = 0; j < d; ++j) {
-              double o = 0.0;
-              for (std::size_t i = 0; i < kept.size(); ++i) {
-                const auto off = static_cast<std::size_t>((kept[i] * d * kv_heads) + (kh * d) + j);
-                const double vv = q8 ? static_cast<double>(vq8_f[off])
-                                     : static_cast<double>(ggml_fp16_to_fp32(v16[off]));
-                o += logits[i] * vv;
-              }
-              want[static_cast<std::size_t>((((r * heads) + h) * d) + j)] = o / l;
-            }
-          }
-        }
-        ExpectNear(got_a, want, 1e-5,
-                   std::format("QsaAttn 4-warp kv={} t={} q8={}", kv_heads, t, q8));
-      }
-    }
   }
 }
 

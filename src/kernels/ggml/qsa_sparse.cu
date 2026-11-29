@@ -892,48 +892,40 @@ constexpr int kHead = static_cast<int>(kQsaAttnHead);
 constexpr int kAttnStride = kHead + 8;  // halves a shared row: 528 bytes
 constexpr int kHeadSteps = kHead / 16;
 constexpr std::size_t kAttnShared = static_cast<std::size_t>(2) * kGather * kAttnStride * 2;
-constexpr int kAttnWarps = 4;
-constexpr std::size_t kAttnBlockShared = static_cast<std::size_t>(kAttnWarps) * kAttnShared;
 
-// A warp a work item (kAttnWarps warps a block): token r's KV head kh (its
-// query heads the rows of one 16-row tile) over one share of its cells. Each
-// gather of 16 cells loads K and V rows into shared memory (cp.async, the next
-// gather's K while this one's V is used and its V while the next K is),
-// S = Q K^T, the online softmax per head, O += P V. One share writes the
-// output; several write partial results that QsaAttnCombineKernel sums in
-// share order.
+// A warp a work item: token r's KV head kh (its query heads the rows of one
+// 16-row tile) over one share of its cells. Each gather of 16 cells loads K
+// and V rows into shared memory (cp.async, the next gather's K while this
+// one's V is used and its V while the next K is), S = Q K^T, the online
+// softmax per head, O += P V. One share writes the output; several write
+// partial results that QsaAttnCombineKernel sums in share order.
 template <bool kQuantized>
-__global__ void __launch_bounds__(kAttnWarps * 32)
+__global__ void __launch_bounds__(32)
     QsaAttnKernel(const float* __restrict__ q, const char* __restrict__ k,
                   const char* __restrict__ v, std::int64_t kv_row_bytes, int cells,
                   const std::int32_t* __restrict__ idx, int row, float* __restrict__ out,
-                  float* __restrict__ partial, int heads, int kv_heads, int shares, float scale,
-                  int total_items) {
+                  float* __restrict__ partial, int heads, int kv_heads, int shares, float scale) {
   extern __shared__ __align__(16) __half gathered[];
-  const int warp_id = static_cast<int>(threadIdx.x) / 32;
-  const int lane = static_cast<int>(threadIdx.x) % 32;
-  const int item0 = (static_cast<int>(blockIdx.x) * kAttnWarps) + warp_id;
-  if (item0 >= total_items) {
-    return;
-  }
-  __half* kbuf = gathered + (static_cast<std::size_t>(warp_id) * 2 * kGather * kAttnStride);
-  __half* vbuf = kbuf + (kGather * kAttnStride);
+  __half* kbuf = gathered;
+  __half* vbuf = gathered + (kGather * kAttnStride);
+  const int lane = static_cast<int>(threadIdx.x);
   const int g = lane / 4;
   const int tig = lane % 4;
-  const int share = item0 % shares;
-  const int kh = (item0 / shares) % kv_heads;
-  const int r0 = item0 / (shares * kv_heads);
+  const int item = static_cast<int>(blockIdx.x);
+  const int share = item % shares;
+  const int kh = (item / shares) % kv_heads;
+  const int r = item / (shares * kv_heads);
   const int group = heads / kv_heads;
   const int gathers = row / kGather;
   const int per = (gathers + shares - 1) / shares;
   const int c0 = share * per;
   const int c1 = min(gathers, c0 + per);
-  const std::int32_t* list = idx + (static_cast<std::int64_t>(r0) * row);
+  const std::int32_t* list = idx + (static_cast<std::int64_t>(r) * row);
 
   // The query heads, scaled, as F16 A fragments for every k-step.
   const float* qrow =
       q +
-      (((static_cast<std::int64_t>(r0) * heads) + (static_cast<std::int64_t>(kh) * group)) * kHead);
+      (((static_cast<std::int64_t>(r) * heads) + (static_cast<std::int64_t>(kh) * group)) * kHead);
   const auto qpair = [&](int h, int col) -> std::uint32_t {
     if (h >= group) {
       return 0U;
@@ -967,12 +959,13 @@ __global__ void __launch_bounds__(kAttnWarps * 32)
   // cache (the -1 past a token's cells) is zeros.
   const auto gather = [&](int c, __half* buf, const char* base) {
     const int mine = lane < kGather ? list[(c * kGather) + lane] : -1;
-    if constexpr (kQuantized) {
-#pragma unroll 1
-      for (int i = 0; i < kGather; ++i) {
-        const int cell = __shfl_sync(kFull, mine, i);
+#pragma unroll
+    for (int i = 0; i < kGather; ++i) {
+      const int cell = __shfl_sync(kFull, mine, i);
+      const bool valid = cell >= 0 && cell < cells;
+      if constexpr (kQuantized) {
         uint4 packed{0, 0, 0, 0};
-        if (cell >= 0 && cell < cells) {
+        if (valid) {
           const auto* b = reinterpret_cast<const block_q8_0*>(
                               base + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
                           (kh * (kHead / 32)) + (lane / 4);
@@ -984,13 +977,8 @@ __global__ void __launch_bounds__(kAttnWarps * 32)
           packed.w = PackHalf2(static_cast<float>(qs[6]) * d, static_cast<float>(qs[7]) * d);
         }
         *reinterpret_cast<uint4*>(buf + (i * kAttnStride) + (lane * 8)) = packed;
-      }
-    } else {
-      const auto* base_f16 = reinterpret_cast<const __half*>(base);
-#pragma unroll
-      for (int i = 0; i < kGather; ++i) {
-        const int cell = __shfl_sync(kFull, mine, i);
-        const bool valid = cell >= 0 && cell < cells;
+      } else {
+        const auto* base_f16 = reinterpret_cast<const __half*>(base);
         CopyAsync16(buf + (i * kAttnStride) + (lane * 8),
                     valid ? reinterpret_cast<const __half*>(
                                 base + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
@@ -998,6 +986,8 @@ __global__ void __launch_bounds__(kAttnWarps * 32)
                           : base_f16,
                     valid);
       }
+    }
+    if constexpr (!kQuantized) {
       CopyCommit();
     }
   };
@@ -1112,9 +1102,6 @@ __global__ void __launch_bounds__(kAttnWarps * 32)
     CopyWait<0>();
   }
   if (shares == 1) {
-    const int item =
-        (static_cast<int>(blockIdx.x) * kAttnWarps) + (static_cast<int>(threadIdx.x) / 32);
-    const int r = item / kv_heads;
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
     const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
     float* dst =
@@ -1135,8 +1122,6 @@ __global__ void __launch_bounds__(kAttnWarps * 32)
     return;
   }
   // The share's partial result: each head's max and sum, then its output.
-  const int item =
-      (static_cast<int>(blockIdx.x) * kAttnWarps) + (static_cast<int>(threadIdx.x) / 32);
   float* part = partial + (static_cast<std::int64_t>(item) * group * (2 + kHead));
   if (tig == 0) {
     if (g < group) {
@@ -1485,30 +1470,6 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
   if (auto checked = CheckQsaAttn(node); !checked) {
     return checked;
   }
-  const int heads_check = LlmpOpInt(node, 0);
-  const int kv_heads_check = LlmpOpInt(node, 1);
-  const int d_check = static_cast<int>(node->src[0]->ne[0]);
-  if (d_check == kHead && (heads_check / kv_heads_check) <= 16) {
-    // Four warps per CTA take 66 KiB of dynamic shared memory (past 48 KiB).
-    static PerDeviceOnce raised;
-    cudaError_t attn_shared = cudaSuccess;
-    if (!raised.Ensure(launch.device(), [&attn_shared] {
-          attn_shared =
-              cudaFuncSetAttribute(QsaAttnKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(kAttnBlockShared));
-          if (attn_shared == cudaSuccess) {
-            attn_shared = cudaFuncSetAttribute(QsaAttnKernel<false>,
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                               static_cast<int>(kAttnBlockShared));
-          }
-          if (attn_shared == cudaSuccess) return true;
-          (void)cudaGetLastError();
-          return false;
-        })) {
-      return Refused(std::string("the attention's shared memory: ") +
-                     cudaGetErrorString(attn_shared));
-    }
-  }
   const std::uint64_t scratch = PlanQsaAttn(node);
   return launch.Run(base::Bytes(scratch), [node, scratch](ggml_backend_cuda_context& context) {
     const ggml_tensor* k = node->src[1];
@@ -1528,19 +1489,18 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
     auto* out = static_cast<float*>(node->data);
     if (legacy_mma) {
       const std::int64_t items = static_cast<std::int64_t>(t) * kv_heads * shares;
-      const unsigned blocks = Blocks(items, kAttnWarps);
       if (k->type == GGML_TYPE_Q8_0) {
-        QsaAttnKernel<true><<<blocks, kAttnWarps * 32, kAttnBlockShared, context.stream()>>>(
+        QsaAttnKernel<true><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
             static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
             static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
             static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4), static_cast<int>(items));
+            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
       } else {
-        QsaAttnKernel<false><<<blocks, kAttnWarps * 32, kAttnBlockShared, context.stream()>>>(
+        QsaAttnKernel<false><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
             static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
             static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
             static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4), static_cast<int>(items));
+            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
       }
       if (shares > 1) {
         QsaAttnCombineKernel<<<static_cast<unsigned>(t * heads), kHead, 0, context.stream()>>>(
