@@ -993,6 +993,21 @@ inline constexpr std::string_view kAddRmsNormMulBf16ElideName = "llmp.add_rms_no
 inline constexpr std::string_view kAddRmsNormMulF16Name = "llmp.add_rms_norm_mul_f16";
 inline constexpr std::string_view kAddRmsNormMulF16ElideName = "llmp.add_rms_norm_mul_f16.elide";
 
+// llmp.rms_norm_mul_vec256 / llmp.rms_norm_vec256: 256-thread single-pass
+// register-cached PDL RMSNorm (+ optional weight mul) for 16-byte-aligned 2-D
+// F32 rows of width 1028..8192 (4-float aligned), replacing GGML's 512/1024-
+// thread rms_norm_f32 launch with an 8-warp reduction; bit-exact across rows.
+bool RmsNormMulVec256Pairs(const ggml_tensor* norm, const ggml_tensor* mul);
+std::expected<void, KernelFailure> CheckRmsNormMulVec256(const ggml_tensor* norm,
+                                                         const ggml_tensor* mul);
+std::expected<void, KernelFailure> RunRmsNormMulVec256(LaunchContext& launch, ggml_tensor* norm,
+                                                       ggml_tensor* mul);
+bool RmsNormVec256Pairs(const ggml_tensor* norm);
+std::expected<void, KernelFailure> CheckRmsNormVec256(const ggml_tensor* norm);
+std::expected<void, KernelFailure> RunRmsNormVec256(LaunchContext& launch, ggml_tensor* norm);
+inline constexpr std::string_view kRmsNormMulVec256Name = "llmp.rms_norm_mul_vec256";
+inline constexpr std::string_view kRmsNormVec256Name = "llmp.rms_norm_vec256";
+
 // llmp.block_mix_rms_norm / .elide / _bf16.elide: pair llmp.block.mix with its
 // immediately-following ggml.rms_norm / ggml.rms_norm_mul.fused (and optional
 // llmp.bf16) for 1..4 queries in one launch, eliminating intermediate DRAM

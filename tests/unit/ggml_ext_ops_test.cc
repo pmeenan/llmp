@@ -15568,4 +15568,171 @@ TEST_F(GgmlExtOpsTest, BlockMixRmsNormMatchesStandalone) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, RmsNormVec256MatchesReferenceAndIsRowInvariant) {
+  constexpr float kEps = 1e-6f;
+  // Cover every kVpt in [2..8], both exact multiples of 1024 and non-multiples.
+  for (const std::int64_t width :
+       {std::int64_t{1028}, std::int64_t{1536}, std::int64_t{2048}, std::int64_t{2560},
+        std::int64_t{3072}, std::int64_t{4096}, std::int64_t{5120}, std::int64_t{6144},
+        std::int64_t{7168}, std::int64_t{8192}}) {
+    const auto w_u = static_cast<std::size_t>(width);
+    const std::vector<float> xv_full = Normal(2401, w_u * 16U, 1.5f);
+    const std::vector<float> wv = Normal(2402, w_u, 1.0f);
+    std::vector<float> solo_mul_row0;
+    for (const std::int64_t rows :
+         {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}, std::int64_t{16}}) {
+      SCOPED_TRACE(std::format("mul width={} rows={}", width, rows));
+      const std::vector<float> xv(xv_full.begin(),
+                                  xv_full.begin() + static_cast<std::ptrdiff_t>(width * rows));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), xv);
+      ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), wv);
+
+      ggml_tensor* ref_norm = Place(ggml_rms_norm(c(), tx, kEps));
+      ggml_tensor* ref_mul = Place(ggml_mul(c(), ref_norm, tw));
+      Launched(kg::RmsNormMul(launch(), ref_norm, ref_mul), "ref_rms_norm_mul");
+      const auto want = Download(ref_mul);
+
+      ggml_tensor* norm = Place(ggml_rms_norm(c(), tx, kEps));
+      ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+      ASSERT_TRUE(kg::RmsNormMulVec256Pairs(norm, mul));
+      ASSERT_TRUE(kg::CheckRmsNormMulVec256(norm, mul));
+      Launched(kg::RunRmsNormMulVec256(launch(), norm, mul), "rms_norm_mul_vec256");
+      const auto got = Download(mul);
+      ASSERT_EQ(got.size(), want.size());
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        ASSERT_NEAR(got[i], want[i], 1e-5f) << "i=" << i;
+      }
+      if (rows == 1) {
+        solo_mul_row0 = got;
+      } else {
+        for (std::size_t i = 0; i < w_u; ++i) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got[i]),
+                    std::bit_cast<std::uint32_t>(solo_mul_row0[i]))
+              << "row0 bit-exact invariance mismatch at i=" << i;
+        }
+      }
+    }
+  }
+
+  // Unweighted RmsNormVec256 + exact in-place + row invariance.
+  for (const std::int64_t width : {std::int64_t{1536}, std::int64_t{5120}, std::int64_t{8192}}) {
+    const auto w_u = static_cast<std::size_t>(width);
+    const std::vector<float> xv_full = Normal(2410, w_u * 4U, 1.5f);
+    std::vector<float> solo_row0;
+    for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}}) {
+      SCOPED_TRACE(std::format("unweighted width={} rows={}", width, rows));
+      const std::vector<float> xv(xv_full.begin(),
+                                  xv_full.begin() + static_cast<std::ptrdiff_t>(width * rows));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), xv);
+      ggml_tensor* ref_norm = Place(ggml_rms_norm(c(), tx, kEps));
+      Launched(kg::RmsNorm(launch(), ref_norm), "ref_rms_norm");
+      const auto want = Download(ref_norm);
+
+      ggml_tensor* norm = Place(ggml_rms_norm(c(), tx, kEps));
+      ASSERT_TRUE(kg::RmsNormVec256Pairs(norm));
+      ASSERT_TRUE(kg::CheckRmsNormVec256(norm));
+      Launched(kg::RunRmsNormVec256(launch(), norm), "rms_norm_vec256");
+      const auto got = Download(norm);
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        ASSERT_NEAR(got[i], want[i], 1e-5f) << "i=" << i;
+      }
+      if (rows == 1) {
+        solo_row0 = got;
+      } else {
+        for (std::size_t i = 0; i < w_u; ++i) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got[i]),
+                    std::bit_cast<std::uint32_t>(solo_row0[i]))
+              << "unweighted row0 bit-exact invariance mismatch at i=" << i;
+        }
+      }
+
+      // Exact in-place unweighted norm.
+      ggml_tensor* tx_ip = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), xv);
+      ggml_tensor* norm_ip = ggml_rms_norm(c(), tx_ip, kEps);
+      norm_ip->data = tx_ip->data;
+      ASSERT_TRUE(kg::CheckRmsNormVec256(norm_ip));
+      Launched(kg::RunRmsNormVec256(launch(), norm_ip), "rms_norm_vec256 in-place");
+      const auto got_ip = Download(norm_ip);
+      for (std::size_t i = 0; i < got_ip.size(); ++i) {
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_ip[i]), std::bit_cast<std::uint32_t>(got[i]))
+            << "in-place mismatch at i=" << i;
+      }
+    }
+  }
+
+  // Exact in-place weighted norm + rejection of out-of-range widths and weight overlap.
+  {
+    constexpr std::int64_t kW = 5120;
+    constexpr std::int64_t kR = 4;
+    const std::vector<float> xv = Normal(2420, static_cast<std::size_t>(kW * kR), 1.5f);
+    const std::vector<float> wv = Normal(2421, static_cast<std::size_t>(kW), 1.0f);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kR), xv);
+    ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kW), wv);
+    ggml_tensor* norm = Place(ggml_rms_norm(c(), tx, kEps));
+    ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+    Launched(kg::RunRmsNormMulVec256(launch(), norm, mul), "vec256 out-of-place");
+    const auto want_ip = Download(mul);
+
+    ggml_tensor* tx2 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kW, kR), xv);
+    ggml_tensor* norm2 = Place(ggml_rms_norm(c(), tx2, kEps));
+    ggml_tensor* mul2 = ggml_mul(c(), norm2, tw);
+    mul2->data = tx2->data;
+    ASSERT_TRUE(kg::CheckRmsNormMulVec256(norm2, mul2));
+    Launched(kg::RunRmsNormMulVec256(launch(), norm2, mul2), "vec256 in-place");
+    const auto got_ip = Download(mul2);
+    for (std::size_t i = 0; i < got_ip.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got_ip[i]), std::bit_cast<std::uint32_t>(want_ip[i]))
+          << "mul in-place mismatch at i=" << i;
+    }
+
+    // Weight overlap rejected.
+    ggml_tensor* bad_mul = ggml_mul(c(), norm, tw);
+    bad_mul->data = tw->data;
+    EXPECT_EQ(FailedCode(kg::CheckRmsNormMulVec256(norm, bad_mul)), KernelError::kRejected);
+
+    // Out-of-range widths rejected.
+    for (const std::int64_t bad_w : {std::int64_t{1024}, std::int64_t{8196}, std::int64_t{5122}}) {
+      ggml_tensor* bx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, bad_w, 1));
+      ggml_tensor* bw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, bad_w));
+      ggml_tensor* bn = Place(ggml_rms_norm(c(), bx, kEps));
+      ggml_tensor* bm = Place(ggml_mul(c(), bn, bw));
+      EXPECT_FALSE(kg::RmsNormVec256Pairs(bn));
+      EXPECT_FALSE(kg::RmsNormMulVec256Pairs(bn, bm));
+    }
+  }
+
+  // AddRmsNormMul Vec256 path row-invariance across rows=1, 2, 4 at width=5120 and 8192.
+  for (const std::int64_t width : {std::int64_t{5120}, std::int64_t{8192}}) {
+    const auto w_u = static_cast<std::size_t>(width);
+    const std::vector<float> av_full = Normal(2430, w_u * 4U, 1.5f);
+    const std::vector<float> bv_full = Normal(2431, w_u * 4U, 1.5f);
+    const std::vector<float> wv = Normal(2432, w_u, 1.0f);
+    std::vector<float> solo_mul;
+    for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}}) {
+      SCOPED_TRACE(std::format("add_rms_norm_mul width={} rows={}", width, rows));
+      const std::vector<float> av(av_full.begin(),
+                                  av_full.begin() + static_cast<std::ptrdiff_t>(width * rows));
+      const std::vector<float> bv(bv_full.begin(),
+                                  bv_full.begin() + static_cast<std::ptrdiff_t>(width * rows));
+      ggml_tensor* ta = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), av);
+      ggml_tensor* tb = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), bv);
+      ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), wv);
+      ggml_tensor* add = Place(ggml_add(c(), ta, tb));
+      ggml_tensor* norm = Place(ggml_rms_norm(c(), add, kEps));
+      ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+      Launched(kg::RunAddRmsNormMul(launch(), add, norm, mul), "add_rms_norm_mul_vec256");
+      const auto got_mul = Download(mul);
+      if (rows == 1) {
+        solo_mul = got_mul;
+      } else {
+        for (std::size_t i = 0; i < w_u; ++i) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got_mul[i]),
+                    std::bit_cast<std::uint32_t>(solo_mul[i]))
+              << "add_rms_norm_mul row0 bit-exact invariance mismatch at i=" << i;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

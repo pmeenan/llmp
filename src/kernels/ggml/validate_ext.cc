@@ -2101,6 +2101,70 @@ std::expected<void, KernelFailure> CheckAddRmsNormMul(const ggml_tensor* add,
   return {};
 }
 
+namespace {
+
+bool AlignedViewOffs16(const ggml_tensor* t) {
+  std::size_t total_offs = 0;
+  for (const ggml_tensor* cur = t; cur != nullptr; cur = cur->view_src) {
+    total_offs += cur->view_offs;
+  }
+  return (total_offs & 15U) == 0;
+}
+
+}  // namespace
+
+bool RmsNormVec256Pairs(const ggml_tensor* norm) {
+  if (norm == nullptr || norm->op != GGML_OP_RMS_NORM || norm->type != GGML_TYPE_F32) return false;
+  const ggml_tensor* x = norm->src[0];
+  return x != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(norm) &&
+         ggml_are_same_shape(norm, x) && x->nb[0] == sizeof(float) && (x->nb[1] & 15U) == 0 &&
+         AlignedViewOffs16(x) && x->ne[2] == 1 && x->ne[3] == 1 && x->ne[1] >= 1 &&
+         x->ne[1] <= INT32_MAX && x->ne[0] > 1024 && x->ne[0] <= 8192 && (x->ne[0] & 3) == 0;
+}
+
+std::expected<void, KernelFailure> CheckRmsNormVec256(const ggml_tensor* norm) {
+  if (auto checked = CheckRmsNorm(norm); !checked) return checked;
+  if (!RmsNormVec256Pairs(norm))
+    return Rejected("llmp.rms_norm_vec256 requires 16-byte-aligned 2-D F32 width 1028..8192");
+  const ggml_tensor* x = norm->src[0];
+  if (!detail::Aligned(x, 16) || !detail::Aligned(norm, 16))
+    return Rejected("llmp.rms_norm_vec256 requires 16-byte aligned operands");
+  if (detail::Overlap(norm, x) && (norm->data != x->data || norm->nb[1] != x->nb[1]))
+    return Rejected("llmp.rms_norm_vec256 output partially overlaps input");
+  return {};
+}
+
+bool RmsNormMulVec256Pairs(const ggml_tensor* norm, const ggml_tensor* mul) {
+  if (norm == nullptr || mul == nullptr || norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL ||
+      (mul->src[0] == norm) == (mul->src[1] == norm))
+    return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  return x != nullptr && weight != nullptr && x->type == GGML_TYPE_F32 &&
+         weight->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
+         mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) && ggml_are_same_shape(mul, norm) &&
+         x->nb[0] == sizeof(float) && (x->nb[1] & 15U) == 0 && AlignedViewOffs16(x) &&
+         x->ne[2] == 1 && x->ne[3] == 1 && x->ne[1] >= 1 && x->ne[1] <= INT32_MAX &&
+         x->ne[0] > 1024 && x->ne[0] <= 8192 && (x->ne[0] & 3) == 0 && weight->ne[0] == x->ne[0] &&
+         ggml_nelements(weight) == weight->ne[0] && weight->nb[0] == sizeof(float) &&
+         AlignedViewOffs16(weight);
+}
+
+std::expected<void, KernelFailure> CheckRmsNormMulVec256(const ggml_tensor* norm,
+                                                         const ggml_tensor* mul) {
+  if (auto checked = CheckRmsNormMul(norm, mul); !checked) return checked;
+  if (!RmsNormMulVec256Pairs(norm, mul))
+    return Rejected("llmp.rms_norm_mul_vec256 requires 16-byte-aligned 2-D F32 width 1028..8192");
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (!detail::Aligned(x, 16) || !detail::Aligned(weight, 16) || !detail::Aligned(mul, 16))
+    return Rejected("llmp.rms_norm_mul_vec256 requires 16-byte aligned operands");
+  if (detail::Overlap(mul, weight) ||
+      (detail::Overlap(mul, x) && (mul->data != x->data || mul->nb[1] != x->nb[1])))
+    return Rejected("llmp.rms_norm_mul_vec256 output overlaps an operand");
+  return {};
+}
+
 bool AddRmsNormMulBf16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
                             const ggml_tensor* bf16) {
   if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD ||

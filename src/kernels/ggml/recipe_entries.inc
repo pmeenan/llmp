@@ -113,6 +113,20 @@ LLMP_GGML_RECIPE(kAddRmsNormMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
                    return RunAddRmsNormMul(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE(kRmsNormMulVec256Name, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMul),
+                 "RmsNormVec256Kernel<true>: 256-thread single-pass register-cached PDL "
+                 "rms_norm_mul for 16-byte-aligned F32 widths 1028..8192; paired by lowering only",
+                 2, ([](ConstNodes n) { return CheckRmsNormMulVec256(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulVec256(launch, n[0], n[1]);
+                 }))
+
+LLMP_GGML_RECIPE(kRmsNormVec256Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
+                 "RmsNormVec256Kernel<false>: 256-thread single-pass register-cached PDL "
+                 "rms_norm for 16-byte-aligned F32 widths 1028..8192; paired by lowering only",
+                 1, ([](ConstNodes n) { return CheckRmsNormVec256(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunRmsNormVec256(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kAddRmsNormMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "AddRmsNormMulBf16Kernel<true>: ggml.add + ggml.rms_norm_mul.fused + llmp.bf16 "
                  "in one launch, writing F32 sum, F32 mul and BF16 rows; paired by lowering only",

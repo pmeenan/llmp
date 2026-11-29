@@ -481,6 +481,134 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+// Fast 256-thread single-pass register-cached PDL RMSNorm (+ optional weight mul)
+// for packed 16-byte-aligned F32 rows of width 1028..8192 (n4 = 257..2048,
+// 2 <= kVpt <= 8 float4s per thread). Uses 8-warp static-SMEM reduction and
+// coherent weight loads (RE-069 PDL safety); bit-exact across any batch size.
+template <bool kHasWeight, int kVpt>
+__global__ void __launch_bounds__(256)
+    RmsNormVec256Kernel(const float* x, const float* weight, float* dst, int width,
+                        std::int64_t x_row, float eps) {
+  ggml_cuda_pdl_lc();
+  __shared__ float s_sum[8];
+  const std::int64_t row = blockIdx.x;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = width >> 2;
+  const auto* x4 = reinterpret_cast<const float4*>(x + (row * x_row));
+  const auto* w4 = reinterpret_cast<const float4*>(weight);
+  auto* dst4 = reinterpret_cast<float4*>(dst + (row * width));
+
+  ggml_cuda_pdl_sync();
+
+  float4 xv[kVpt];
+  float ss = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kVpt; ++k) {
+    const int i = tid + (k * 256);
+    if (i < n4) {
+      const float4 v = x4[i];
+      xv[k] = v;
+      ss = fmaf(v.x, v.x, ss);
+      ss = fmaf(v.y, v.y, ss);
+      ss = fmaf(v.z, v.z, ss);
+      ss = fmaf(v.w, v.w, ss);
+    }
+  }
+
+  ss = WarpSum(ss);
+  const int lane = tid & 31;
+  if (lane == 0) {
+    s_sum[tid >> 5] = ss;
+  }
+  __syncthreads();
+
+  float total = s_sum[lane & 7];
+#pragma unroll
+  for (int offset = 4; offset >= 1; offset >>= 1) {
+    total += __shfl_xor_sync(0xffffffffu, total, offset);
+  }
+  const float scale = rsqrtf(fmaf(total, 1.0f / static_cast<float>(width), eps));
+
+#pragma unroll
+  for (int k = 0; k < kVpt; ++k) {
+    const int i = tid + (k * 256);
+    if (i < n4) {
+      float4 out;
+      if constexpr (kHasWeight) {
+        const float4 w = w4[i];
+        out = make_float4((scale * xv[k].x) * w.x, (scale * xv[k].y) * w.y, (scale * xv[k].z) * w.z,
+                          (scale * xv[k].w) * w.w);
+      } else {
+        out = make_float4(scale * xv[k].x, scale * xv[k].y, scale * xv[k].z, scale * xv[k].w);
+      }
+      dst4[i] = out;
+    }
+  }
+}
+
+// Fast 256-thread single-pass register-cached PDL Add + RMSNorm + Mul for
+// 16-byte-aligned F32 rows of width 1028..8192 (2 <= kVpt <= 8).
+template <int kVpt>
+__global__ void __launch_bounds__(256)
+    AddRmsNormMulVec256Kernel(const float* a, const float* b, const float* weight, float* add_dst,
+                              float* mul_dst, int width, std::int64_t a_row, std::int64_t b_row,
+                              float eps) {
+  ggml_cuda_pdl_lc();
+  __shared__ float s_sum[8];
+  const std::int64_t row = blockIdx.x;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n4 = width >> 2;
+  const auto* a4 = reinterpret_cast<const float4*>(a + (row * a_row));
+  const auto* b4 = reinterpret_cast<const float4*>(b + (row * b_row));
+  const auto* w4 = reinterpret_cast<const float4*>(weight);
+  auto* h4 = reinterpret_cast<float4*>(add_dst + (row * width));
+  auto* m4 = reinterpret_cast<float4*>(mul_dst + (row * width));
+
+  ggml_cuda_pdl_sync();
+
+  float4 hv[kVpt];
+  float ss = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kVpt; ++k) {
+    const int i = tid + (k * 256);
+    if (i < n4) {
+      const float4 av = a4[i];
+      const float4 bv = b4[i];
+      const float4 h = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+      hv[k] = h;
+      h4[i] = h;
+      ss = fmaf(h.x, h.x, ss);
+      ss = fmaf(h.y, h.y, ss);
+      ss = fmaf(h.z, h.z, ss);
+      ss = fmaf(h.w, h.w, ss);
+    }
+  }
+
+  ss = WarpSum(ss);
+  const int lane = tid & 31;
+  if (lane == 0) {
+    s_sum[tid >> 5] = ss;
+  }
+  __syncthreads();
+
+  float total = s_sum[lane & 7];
+#pragma unroll
+  for (int offset = 4; offset >= 1; offset >>= 1) {
+    total += __shfl_xor_sync(0xffffffffu, total, offset);
+  }
+  const float scale = rsqrtf(fmaf(total, 1.0f / static_cast<float>(width), eps));
+
+#pragma unroll
+  for (int k = 0; k < kVpt; ++k) {
+    const int i = tid + (k * 256);
+    if (i < n4) {
+      const float4 w = w4[i];
+      m4[i] = make_float4((scale * hv[k].x) * w.x, (scale * hv[k].y) * w.y, (scale * hv[k].z) * w.z,
+                          (scale * hv[k].w) * w.w);
+    }
+  }
+}
+
 template <bool kWriteMul, int kCastKind = 1>
 __global__ void __launch_bounds__(kNormThreads)
     AddRmsNormMulBf16ScalarKernel(const float* a, const float* b, const float* __restrict__ weight,
@@ -3123,6 +3251,47 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
           static_cast<float*>(mul->data), nullptr, width, a_row, b_row, eps, order);
     };
     if (vec_ok) {
+      if (width > 1024 && width <= 8192) {
+        const ggml_cuda_kernel_launch_params lp(dim3(grid), dim3(256), 0, ctx.stream());
+        const int vpt = ((width >> 2) + 255) >> 8;
+        const auto* ap = static_cast<const float*>(a->data);
+        const auto* bp = static_cast<const float*>(b->data);
+        const auto* wp = static_cast<const float*>(weight->data);
+        auto* hp = static_cast<float*>(add->data);
+        auto* mp = static_cast<float*>(mul->data);
+        switch (vpt) {
+          case 2:
+            ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<2>, lp, ap, bp, wp, hp, mp, width,
+                                    a_row, b_row, eps);
+            return;
+          case 3:
+            ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<3>, lp, ap, bp, wp, hp, mp, width,
+                                    a_row, b_row, eps);
+            return;
+          case 4:
+            ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<4>, lp, ap, bp, wp, hp, mp, width,
+                                    a_row, b_row, eps);
+            return;
+          case 5:
+            ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<5>, lp, ap, bp, wp, hp, mp, width,
+                                    a_row, b_row, eps);
+            return;
+          case 6:
+            ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<6>, lp, ap, bp, wp, hp, mp, width,
+                                    a_row, b_row, eps);
+            return;
+          case 7:
+            ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<7>, lp, ap, bp, wp, hp, mp, width,
+                                    a_row, b_row, eps);
+            return;
+          case 8:
+            ggml_cuda_kernel_launch(AddRmsNormMulVec256Kernel<8>, lp, ap, bp, wp, hp, mp, width,
+                                    a_row, b_row, eps);
+            return;
+          default:
+            break;
+        }
+      }
       if (order.block == 32) {
         launch_pdl.template operator()<32>();
         return;
@@ -3146,6 +3315,73 @@ std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_
         static_cast<const float*>(a->data), static_cast<const float*>(b->data),
         static_cast<const float*>(weight->data), static_cast<float*>(add->data),
         static_cast<float*>(mul->data), nullptr, width, a_row, b_row, eps, order);
+  });
+}
+
+namespace {
+
+template <bool kHasWeight>
+void LaunchRmsNormVec256(ggml_backend_cuda_context& ctx, const float* x, const float* weight,
+                         float* dst, unsigned grid, int width, std::int64_t x_row, float eps) {
+  const ggml_cuda_kernel_launch_params lp(dim3(grid), dim3(256), 0, ctx.stream());
+  const int vpt = ((width >> 2) + 255) >> 8;
+  switch (vpt) {
+    case 2:
+      ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 2>, lp, x, weight, dst, width, x_row,
+                              eps);
+      return;
+    case 3:
+      ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 3>, lp, x, weight, dst, width, x_row,
+                              eps);
+      return;
+    case 4:
+      ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 4>, lp, x, weight, dst, width, x_row,
+                              eps);
+      return;
+    case 5:
+      ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 5>, lp, x, weight, dst, width, x_row,
+                              eps);
+      return;
+    case 6:
+      ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 6>, lp, x, weight, dst, width, x_row,
+                              eps);
+      return;
+    case 7:
+      ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 7>, lp, x, weight, dst, width, x_row,
+                              eps);
+      return;
+    case 8:
+      ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 8>, lp, x, weight, dst, width, x_row,
+                              eps);
+      return;
+    default:
+      break;
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunRmsNormVec256(LaunchContext& launch, ggml_tensor* norm) {
+  if (auto checked = CheckRmsNormVec256(norm); !checked) return checked;
+  return launch.Run(base::Bytes(0), [norm](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* x = norm->src[0];
+    LaunchRmsNormVec256<false>(ctx, static_cast<const float*>(x->data), nullptr,
+                               static_cast<float*>(norm->data), static_cast<unsigned>(x->ne[1]),
+                               static_cast<int>(x->ne[0]),
+                               static_cast<std::int64_t>(x->nb[1] / sizeof(float)), NormEps(norm));
+  });
+}
+
+std::expected<void, KernelFailure> RunRmsNormMulVec256(LaunchContext& launch, ggml_tensor* norm,
+                                                       ggml_tensor* mul) {
+  if (auto checked = CheckRmsNormMulVec256(norm, mul); !checked) return checked;
+  return launch.Run(base::Bytes(0), [norm, mul](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* x = norm->src[0];
+    const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    LaunchRmsNormVec256<true>(
+        ctx, static_cast<const float*>(x->data), static_cast<const float*>(weight->data),
+        static_cast<float*>(mul->data), static_cast<unsigned>(x->ne[1]), static_cast<int>(x->ne[0]),
+        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), NormEps(norm));
   });
 }
 

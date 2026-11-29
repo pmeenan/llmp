@@ -5640,7 +5640,14 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           }
           const std::array origins{i, i + 1};
           std::vector<ggml_tensor*> nodes{wanted[i + 1][0], wanted[i + 1][1]};
-          if (auto e = emit(kRmsNormMulFused, std::move(nodes), origins); !e) return e;
+          const ggml_tensor* weight =
+              nodes[1]->src[0] == nodes[0] ? nodes[1]->src[1] : nodes[1]->src[0];
+          const std::string_view recipe = RmsNormMulVec256Pairs(nodes[0], nodes[1]) &&
+                                                  !overlaps(nodes[1], weight, false) &&
+                                                  !overlaps(nodes[1], lsrc, true)
+                                              ? kRmsNormMulVec256Name
+                                              : kRmsNormMulFused;
+          if (auto e = emit(recipe, std::move(nodes), origins); !e) return e;
           continue;
         }
         if (next_name == kRmsNormName && wanted[i + 1].size() == 1 &&
@@ -5649,7 +5656,10 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           wanted[i + 1][0]->src[0] = lsrc;
           const std::array origins{i, i + 1};
           std::vector<ggml_tensor*> nodes{wanted[i + 1][0]};
-          if (auto e = emit(kRmsNormName, std::move(nodes), origins); !e) return e;
+          const std::string_view recipe =
+              RmsNormVec256Pairs(nodes[0]) && !overlaps(nodes[0], lsrc, true) ? kRmsNormVec256Name
+                                                                              : kRmsNormName;
+          if (auto e = emit(recipe, std::move(nodes), origins); !e) return e;
           continue;
         }
       }
@@ -6735,6 +6745,19 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           }
         }
       }
+    }
+    if (impl.name == kRmsNormMulFused && want.size() == 2 &&
+        RmsNormMulVec256Pairs(want[0], want[1])) {
+      const ggml_tensor* weight = want[1]->src[0] == want[0] ? want[1]->src[1] : want[1]->src[0];
+      if (!overlaps(want[1], weight, false) && !overlaps(want[1], want[0]->src[0], true)) {
+        if (auto e = emit(kRmsNormMulVec256Name, std::move(want), one); !e) return e;
+        continue;
+      }
+    }
+    if (impl.name == kRmsNormName && want.size() == 1 && RmsNormVec256Pairs(want[0]) &&
+        !overlaps(want[0], want[0]->src[0], true)) {
+      if (auto e = emit(kRmsNormVec256Name, std::move(want), one); !e) return e;
+      continue;
     }
     if (impl.capability && !impl.capability->launches.empty()) {
       for (auto* node : want) {
@@ -9884,6 +9907,12 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kAddRmsNormMulName) {
       if (step.nodes.size() != 3) return Refused("an add/norm fusion without its three nodes");
       if (!measuring) valid = CheckAddRmsNormMul(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kRmsNormMulVec256Name) {
+      if (step.nodes.size() != 2) return Refused("a vec256 rms_norm_mul without its two nodes");
+      if (!measuring) valid = CheckRmsNormMulVec256(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kRmsNormVec256Name) {
+      if (step.nodes.size() != 1) return Refused("a vec256 rms_norm without its node");
+      if (!measuring) valid = CheckRmsNormVec256(step.nodes[0]);
     } else if (step.implementation == kAddRmsNormMulBf16Name ||
                step.implementation == kAddRmsNormMulBf16ElideName) {
       if (step.nodes.size() != 4)
