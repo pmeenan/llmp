@@ -190,9 +190,8 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     if (s.packed &&
         (shape.stage != 0 || shape.phase != pl::Phase::kPrefill || s.past != 0 || s.greedy ||
          s.embeds || s.spans || s.origin_phase || !slots_.layout(shape.stage).items.empty())) {
-      return Error(
-          std::format("slot {}'s packed sequences require a stateless target prefill segment",
-                      s.slot));
+      return Error(std::format(
+          "slot {}'s packed sequences require a stateless target prefill segment", s.slot));
     }
     // A stage that reads frozen reads the cells before its rows only.
     const std::uint64_t covers = Frozen(shape.stage) ? s.past : std::uint64_t{s.past} + s.rows;
@@ -1245,20 +1244,51 @@ Status ModelRunner::SetupRowTables() {
             memory_.Map(held.slots, "row-table slots", slot_bytes, catalog::MemoryClass::kWeights);
         !mapped)
       return mapped;
-    auto landing =
-        memory_.PinnedAligned(PleLandingBound(held.capacity, held.table.row_bytes), kPleBlock);
-    if (!landing) return Error(landing.error());
-    held.landing_allocation = landing->allocation;
-    held.landing = landing->data;
-    if (Address(held.landing) % kPleBlock != 0)
+    const std::uint64_t landing_bytes = PleLandingBound(held.capacity, held.table.row_bytes);
+    const std::uint64_t table_bytes = held.table.rows * held.table.row_bytes;
+    std::uint64_t cache_bytes =
+        PleBlockCacheBytes(table_bytes, node_.budget().value(), config_.row_tables.size());
+    std::uint64_t two_landings = 0;
+    if (__builtin_mul_overflow(landing_bytes, std::uint64_t{2}, &two_landings))
+      return Error("a row table's landing size overflows");
+    std::uint64_t total_buffer_bytes = two_landings;
+    if (cache_bytes > 0 && __builtin_add_overflow(two_landings, cache_bytes, &total_buffer_bytes)) {
+      cache_bytes = 0;
+      total_buffer_bytes = two_landings;
+    }
+    auto buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock);
+    if (!buffer && cache_bytes > 0) {
+      // Fall back without the block cache when a tight node budget cannot fit it.
+      cache_bytes = 0;
+      total_buffer_bytes = two_landings;
+      buffer = memory_.PinnedAligned(total_buffer_bytes, kPleBlock);
+    }
+    if (!buffer) return Error(buffer.error());
+    held.buffer_allocation = buffer->allocation;
+    held.buffer_base = buffer->data;
+    if (Address(held.buffer_base) % kPleBlock != 0)
       return Error("a row table's landing is not aligned");
-    auto prefetch_landing =
-        memory_.PinnedAligned(PleLandingBound(held.capacity, held.table.row_bytes), kPleBlock);
-    if (!prefetch_landing) return Error(prefetch_landing.error());
-    held.prefetch_landing_allocation = prefetch_landing->allocation;
-    held.prefetch_landing = prefetch_landing->data;
-    if (Address(held.prefetch_landing) % kPleBlock != 0)
-      return Error("a row table's prefetch landing is not aligned");
+    held.landing_bytes = landing_bytes;
+    held.landing_offset = 0;
+    held.prefetch_landing_offset = landing_bytes;
+    held.cache_offset = two_landings;
+    if (cache_bytes > 0) {
+      held.block_cache.Init(held.buffer_base + held.cache_offset, held.cache_offset, cache_bytes);
+    }
+    if (held.storage) {
+      constexpr std::uint64_t kMaxRegSegment = std::uint64_t{1} << 30U;
+      std::vector<providers::IoSegment> segments;
+      segments.reserve(2);
+      if (landing_bytes > 0 && landing_bytes <= kMaxRegSegment) {
+        segments.push_back({.memory = held.buffer_base + held.landing_offset,
+                            .length = static_cast<std::uint32_t>(landing_bytes)});
+        segments.push_back({.memory = held.buffer_base + held.prefetch_landing_offset,
+                            .length = static_cast<std::uint32_t>(landing_bytes)});
+      }
+      if (!segments.empty()) {
+        [[maybe_unused]] const auto registered = held.storage->RegisterBuffers(segments);
+      }
+    }
     auto sources = memory_.Pinned(source_bytes);
     if (!sources) return Error(sources.error());
     held.sources = static_cast<std::uint64_t*>(*sources);
@@ -1471,15 +1501,17 @@ Status ModelRunner::Release() {
     table->prefetch_ahead.Cancel();
     table->prefetch_ready = false;
     table->pending_prefetch_plan.reset();
-    const std::array<void*, 2> landings{table->landing_allocation,
-                                        table->prefetch_landing_allocation};
+    table->block_cache.Reset();
+    const std::array<void*, 1> landings{table->buffer_allocation};
     if (node_.RetireRing(std::move(table->storage), landings)) {
       problems.emplace_back("row-table reads remain in flight; their landing and ring are kept");
     }
-    table->landing_allocation = nullptr;
-    table->landing = nullptr;
-    table->prefetch_landing_allocation = nullptr;
-    table->prefetch_landing = nullptr;
+    table->buffer_allocation = nullptr;
+    table->buffer_base = nullptr;
+    table->landing_bytes = 0;
+    table->landing_offset = 0;
+    table->prefetch_landing_offset = 0;
+    table->cache_offset = 0;
   }
   memory_.ReleaseMappings(problems);
   slots_.Release(node_.memory(), problems);

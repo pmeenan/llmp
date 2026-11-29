@@ -576,7 +576,7 @@ Status StepTransaction::PrepareBatch(
         !add(bytes, program.inputs().size(), sizeof(std::vector<std::int32_t>) + sizeof(RunCopy)) ||
         !add(bytes, program.outputs().size(), sizeof(RunCopy)) ||
         !add(bytes, feature_copies + carry_ports + tap_copies, sizeof(RunCopy)) ||
-        !add(bytes, row_plans, sizeof(Frame::RowRead) + (3 * kAllocatorMetadata)) ||
+        !add(bytes, row_plans, sizeof(Frame::RowRead) + (4 * kAllocatorMetadata)) ||
         !add(bytes, side_inputs, kAllocatorMetadata) || !add(bytes, 1, side_bytes) ||
         !add(bytes, 1, retained_rows) || !add(bytes, 10, kAllocatorMetadata))
       return Error("batch frame/transaction metadata extent overflows");
@@ -1046,9 +1046,8 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         std::array<std::span<const std::uint32_t>, Frame::kOwners> packed{};
         for (std::size_t i = 0; i < shape.segments.size(); ++i)
           packed[i] = request.work[i].packed_lengths;
-        return step_inputs::WriteSequenceBounds(shape,
-                                                std::span(packed).first(shape.segments.size()),
-                                                out);
+        return step_inputs::WriteSequenceBounds(
+            shape, std::span(packed).first(shape.segments.size()), out);
       }
       case kn::InputKind::kEmbeds:
         if (joined || !shape.segments[segment].embeds) return Error("injected rows of no segment");
@@ -1547,12 +1546,14 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
       [[maybe_unused]] const auto finished = transaction.FinishPreparations();
       return Refused("row-table reads have unproven completion", false);
     }
-    if (table.prefetch_ready && table.prefetch_landing != nullptr &&
+    table.step_used_cache = false;
+    table.step_from_prefetch = false;
+    if (table.prefetch_ready && table.prefetch_landing() != nullptr &&
         table.prefetched_plan.reads == read.plan.reads) {
-      std::swap(table.landing, table.prefetch_landing);
-      std::swap(table.landing_allocation, table.prefetch_landing_allocation);
+      std::swap(table.landing_offset, table.prefetch_landing_offset);
       table.prefetch_ready = false;
       table.prefetch_age = 0;
+      table.step_from_prefetch = true;
     } else {
       if (table.prefetch_ready) {
         if (table.pending_prefetch_plan.has_value() || table.prefetch_age >= 1) {
@@ -1562,7 +1563,18 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
           ++table.prefetch_age;
         }
       }
-      table.read_ahead.Begin(*table.storage, fd, read.plan, table.landing);
+      if (table.block_cache.enabled()) {
+        auto resolved = table.block_cache.ResolvePlan(table.table, read.plan, table.landing_offset,
+                                                      table.landing_bytes, table.resolved_step);
+        if (resolved) {
+          table.step_used_cache = true;
+          table.read_ahead.Begin(*table.storage, fd, table.resolved_step.reads, table.landing());
+        } else {
+          table.read_ahead.Begin(*table.storage, fd, read.plan, table.landing());
+        }
+      } else {
+        table.read_ahead.Begin(*table.storage, fd, read.plan, table.landing());
+      }
     }
   }
   const auto drain_read_aheads = [&]() -> bool {
@@ -1654,10 +1666,21 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
       const bool drained = transaction.FinishPreparations().has_value();
       return Refused(loaded.error(), drained && reads_ok && !table.reads_unproven);
     }
-    std::ranges::copy(read.plan.sources, table.sources);
-    *table.count = static_cast<std::uint32_t>(read.plan.sources.size());
+    if (table.step_used_cache) {
+      table.block_cache.CommitStep(table.resolved_step, table.landing());
+      std::ranges::copy(table.resolved_step.sources, table.sources);
+      *table.count = static_cast<std::uint32_t>(table.resolved_step.sources.size());
+    } else {
+      if (table.step_from_prefetch && table.block_cache.enabled()) {
+        table.block_cache.WarmFromLanding(table.prefetched_plan.reads, table.landing());
+      }
+      for (std::size_t i = 0; i < read.plan.sources.size(); ++i) {
+        table.sources[i] = table.landing_offset + read.plan.sources[i];
+      }
+      *table.count = static_cast<std::uint32_t>(read.plan.sources.size());
+    }
     if (!table.prefetch_ready && table.pending_prefetch_plan.has_value() &&
-        table.prefetch_landing != nullptr && !table.reads_unproven &&
+        table.prefetch_landing() != nullptr && !table.reads_unproven &&
         table.storage->in_flight() == 0) {
       const int fd =
           runner_.config_.weights[table.config.weight.stage].weights->shard_fd(table.shard);
@@ -1666,7 +1689,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
         table.pending_prefetch_plan.reset();
         table.prefetch_age = 0;
         table.prefetch_ahead.Begin(*table.storage, fd, table.prefetched_plan,
-                                   table.prefetch_landing);
+                                   table.prefetch_landing());
         if (table.prefetch_ahead.Pump()) {
           table.prefetch_ready = true;
         }
@@ -1804,7 +1827,7 @@ void StepTransaction::Queue(Frame& frame) {
         for (const RowRead& read : row_reads) {
           const ModelRunner::RowTableState& table = *read.table;
           if (!kernels::paging::GatherPleRows(
-                  table.landing, table.sources, table.count,
+                  table.buffer_base, table.sources, table.count,
                   static_cast<std::uint32_t>(read.plan.slots.size()),
                   static_cast<std::uint32_t>(table.table.row_bytes),
                   static_cast<std::byte*>(support::Pointer(table.slots.base)), native.handle)) {
@@ -2286,7 +2309,7 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
     auto plan =
         PlanPleRows(table->table, ids, PleLandingBound(table->capacity, table->table.row_bytes),
                     table->capacity);
-    if (!plan || plan->reads.empty() || table->prefetch_landing == nullptr ||
+    if (!plan || plan->reads.empty() || table->prefetch_landing() == nullptr ||
         plan->landing_bytes > PleLandingBound(table->capacity, table->table.row_bytes)) {
       continue;
     }
@@ -2301,7 +2324,7 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
     table->prefetch_ready = false;
     table->prefetch_age = 0;
     table->prefetch_ahead.Begin(*table->storage, fd, table->prefetched_plan,
-                                table->prefetch_landing);
+                                table->prefetch_landing());
     if (table->prefetch_ahead.Pump()) {
       table->prefetch_ready = true;
     }
@@ -2383,10 +2406,11 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
 
   const PlanStep protection;
   std::vector<ModelRunner::Plans::Entry*> entries(k, nullptr);
-  std::vector<std::vector<std::uint64_t>> head_out_addr(k, std::vector<std::uint64_t>(seg_count, 0));
+  std::vector<std::vector<std::uint64_t>> head_out_addr(k,
+                                                        std::vector<std::uint64_t>(seg_count, 0));
   std::vector<std::vector<std::uint64_t>> tok_in_addr(k, std::vector<std::uint64_t>(seg_count, 0));
-  std::vector<std::vector<std::uint64_t>> feat_out_bytes(
-      k, std::vector<std::uint64_t>(seg_count, 0));
+  std::vector<std::vector<std::uint64_t>> feat_out_bytes(k,
+                                                         std::vector<std::uint64_t>(seg_count, 0));
   for (std::size_t p = 0; p < k; ++p) {
     auto planned = runner.Planned(passes[p].shape);
     if (!planned) return fallback();
@@ -2448,9 +2472,8 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
       total_tok_bytes > runner.outputs_staging_bytes_) {
     return fallback();
   }
-  const bool use_dev_relay =
-      runner.carry_.base != 0 && runner.carry_.bytes > runner.carry_used_ &&
-      total_tok_bytes <= runner.carry_.bytes - runner.carry_used_;
+  const bool use_dev_relay = runner.carry_.base != 0 && runner.carry_.bytes > runner.carry_used_ &&
+                             total_tok_bytes <= runner.carry_.bytes - runner.carry_used_;
   const std::uint64_t relay_dev_base = use_dev_relay ? runner.carry_.base + runner.carry_used_ : 0;
 
   // Stage all k passes' host inputs into disjoint 256-byte-aligned slices of
@@ -2572,13 +2595,12 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         const std::uint64_t row_bytes = in.bytes / seg_count;
         for (std::size_t s = 0; s < seg_count; ++s) {
           if (passes[p].work[s].feature.kind != FeatureFrom::Kind::kCarry ||
-              feat_out_bytes[p - 1][s] != row_bytes ||
-              row_bytes > runner.carry_bytes_.at(stage)) {
+              feat_out_bytes[p - 1][s] != row_bytes || row_bytes > runner.carry_bytes_.at(stage)) {
             return fallback();
           }
-          pass_features[p].push_back(
-              {in.device_address + (s * row_bytes),
-               runner.CarryAddress(shape.segments[s].slot, stage), row_bytes});
+          pass_features[p].push_back({in.device_address + (s * row_bytes),
+                                      runner.CarryAddress(shape.segments[s].slot, stage),
+                                      row_bytes});
         }
       }
     }
@@ -2630,8 +2652,8 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
       min_past = std::min(min_past, passes[p].shape.segments[s].past);
     }
     if (auto recorded = runner.slots_.RecordWrite(slot, min_past); !recorded) {
-      return std::unexpected(
-          ChainedDraftError{.fallback = false, .refusal = {.what = recorded.error(), .slot = slot}});
+      return std::unexpected(ChainedDraftError{
+          .fallback = false, .refusal = {.what = recorded.error(), .slot = slot}});
     }
   }
   for (std::size_t s = 0; s < seg_count; ++s) {
@@ -2686,9 +2708,9 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         const Copies empty_inputs;
         for (std::size_t p = 0; p < k; ++p) {
           for (const auto& [to, from, bytes] : pass_features[p]) {
-            const auto copied = providers::CopyAsync(native, support::Pointer(to),
-                                                     support::Pointer(from), bytes,
-                                                     providers::CopyKind::kDeviceToDevice);
+            const auto copied =
+                providers::CopyAsync(native, support::Pointer(to), support::Pointer(from), bytes,
+                                     providers::CopyKind::kDeviceToDevice);
             if (!copied.ok()) {
               failure = std::format("a chained draft's features: {}", copied.text());
               unknown = true;
@@ -2697,9 +2719,8 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
             copies_queued = true;
           }
           for (const auto& [to, bytes, at] : pass_h2d[p]) {
-            const auto copied =
-                providers::CopyAsync(native, support::Pointer(to), staging + at, bytes,
-                                     providers::CopyKind::kHostToDevice);
+            const auto copied = providers::CopyAsync(native, support::Pointer(to), staging + at,
+                                                     bytes, providers::CopyKind::kHostToDevice);
             if (!copied.ok()) {
               failure = std::format("a chained draft's inputs: {}", copied.text());
               unknown = true;
@@ -2713,15 +2734,14 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
             for (std::size_t s = 0; s < seg_count; ++s) {
               const std::uint64_t elem_off = prev_offset + (s * sizeof(std::int32_t));
               const auto copied =
-                  use_dev_relay
-                      ? providers::CopyAsync(native, support::Pointer(tok_in_addr[p][s]),
-                                             support::Pointer(relay_dev_base + elem_off),
-                                             sizeof(std::int32_t),
-                                             providers::CopyKind::kDeviceToDevice)
-                      : providers::CopyAsync(native, support::Pointer(tok_in_addr[p][s]),
-                                             runner.outputs_staging_ + elem_off,
-                                             sizeof(std::int32_t),
-                                             providers::CopyKind::kHostToDevice);
+                  use_dev_relay ? providers::CopyAsync(native, support::Pointer(tok_in_addr[p][s]),
+                                                       support::Pointer(relay_dev_base + elem_off),
+                                                       sizeof(std::int32_t),
+                                                       providers::CopyKind::kDeviceToDevice)
+                                : providers::CopyAsync(native, support::Pointer(tok_in_addr[p][s]),
+                                                       runner.outputs_staging_ + elem_off,
+                                                       sizeof(std::int32_t),
+                                                       providers::CopyKind::kHostToDevice);
               if (!copied.ok()) {
                 failure = std::format("a chained draft's token relay: {}", copied.text());
                 unknown = true;
@@ -2754,15 +2774,14 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
           for (std::size_t s = 0; s < seg_count; ++s) {
             const std::uint64_t elem_off = cur_offset + (s * sizeof(std::int32_t));
             const auto copied =
-                use_dev_relay
-                    ? providers::CopyAsync(native, support::Pointer(relay_dev_base + elem_off),
-                                           support::Pointer(head_out_addr[p][s]),
-                                           sizeof(std::int32_t),
-                                           providers::CopyKind::kDeviceToDevice)
-                    : providers::CopyAsync(native, runner.outputs_staging_ + elem_off,
-                                           support::Pointer(head_out_addr[p][s]),
-                                           sizeof(std::int32_t),
-                                           providers::CopyKind::kDeviceToHost);
+                use_dev_relay ? providers::CopyAsync(
+                                    native, support::Pointer(relay_dev_base + elem_off),
+                                    support::Pointer(head_out_addr[p][s]), sizeof(std::int32_t),
+                                    providers::CopyKind::kDeviceToDevice)
+                              : providers::CopyAsync(native, runner.outputs_staging_ + elem_off,
+                                                     support::Pointer(head_out_addr[p][s]),
+                                                     sizeof(std::int32_t),
+                                                     providers::CopyKind::kDeviceToHost);
             if (!copied.ok()) {
               failure = std::format("a chained draft's token save: {}", copied.text());
               unknown = true;
@@ -2770,9 +2789,9 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
             }
           }
           for (const auto& [to, from, bytes] : pass_carries[p]) {
-            const auto copied = providers::CopyAsync(native, support::Pointer(to),
-                                                     support::Pointer(from), bytes,
-                                                     providers::CopyKind::kDeviceToDevice);
+            const auto copied =
+                providers::CopyAsync(native, support::Pointer(to), support::Pointer(from), bytes,
+                                     providers::CopyKind::kDeviceToDevice);
             if (!copied.ok()) {
               failure = std::format("a chained draft's carried features: {}", copied.text());
               unknown = true;
@@ -2782,10 +2801,9 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         }
 
         if (use_dev_relay) {
-          const auto copied = providers::CopyAsync(native, runner.outputs_staging_,
-                                                   support::Pointer(relay_dev_base),
-                                                   total_tok_bytes,
-                                                   providers::CopyKind::kDeviceToHost);
+          const auto copied = providers::CopyAsync(
+              native, runner.outputs_staging_, support::Pointer(relay_dev_base), total_tok_bytes,
+              providers::CopyKind::kDeviceToHost);
           if (!copied.ok()) {
             failure = std::format("a chained draft's token readback: {}", copied.text());
             unknown = true;

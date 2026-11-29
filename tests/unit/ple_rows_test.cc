@@ -46,10 +46,13 @@ namespace {
 using llmp::engine::DeviceRowMailboxHeader;
 using llmp::engine::DeviceRowMailboxView;
 using llmp::engine::kPleBlock;
+using llmp::engine::kPleDefaultCacheBytes;
 using llmp::engine::kPleMaxRead;
 using llmp::engine::kPleStall;
 using llmp::engine::MeasurePleRowReuse;
 using llmp::engine::PlanPleRows;
+using llmp::engine::PleBlockCache;
+using llmp::engine::PleBlockCacheBytes;
 using llmp::engine::PleLandingBound;
 using llmp::engine::PleRowPlan;
 using llmp::engine::PleRowReadAhead;
@@ -961,4 +964,253 @@ TEST(PleRowsTest, WideRowsFitTheirRowBlocksBound) {
   }
   EXPECT_EQ(llmp::engine::PleRowBlocks(90), 2U);
   EXPECT_EQ(PleLandingBound(7, 1), PleLandingBound(7, 90));
+}
+
+namespace {
+
+// Helper: executes a cached step against `file` in a contiguous [landing | cache]
+// buffer (mirroring RowTableState's layout), returning the StepPlan and asserting
+// every lookup's bytes match `file` verbatim.
+PleBlockCache::StepPlan RunCachedStepAndVerify(PleBlockCache& cache, const PleTable& table,
+                                               std::span<const std::byte> file,
+                                               std::span<const std::int32_t> lookups,
+                                               std::byte* buffer_base, std::uint64_t landing_offset,
+                                               std::uint64_t landing_capacity) {
+  const auto plan = PlanPleRows(table, lookups, landing_capacity, lookups.size());
+  EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error());
+  PleBlockCache::StepPlan step;
+  const auto resolved = cache.ResolvePlan(table, *plan, landing_offset, landing_capacity, step);
+  EXPECT_TRUE(resolved.has_value()) << (resolved ? "" : resolved.error());
+  std::byte* landing = buffer_base + landing_offset;
+  // Poison landing before reads land so any stale read would be caught immediately.
+  std::memset(landing, 0xEE, landing_capacity);
+  for (const auto& read : step.reads) {
+    EXPECT_EQ(read.file_offset % kPleBlock, 0U);
+    EXPECT_EQ(read.length % kPleBlock, 0U);
+    EXPECT_LE(read.landing + read.length, landing_capacity);
+    std::memcpy(landing + read.landing, file.data() + read.file_offset, read.length);
+  }
+  cache.CommitStep(step, landing);
+  EXPECT_EQ(step.sources.size(), plan->distinct_rows.size());
+  for (std::size_t i = 0; i < lookups.size(); ++i) {
+    const auto slot = static_cast<std::size_t>(plan->slots[i]);
+    EXPECT_LT(slot, step.sources.size());
+    const std::uint64_t src = step.sources[slot];
+    const std::uint64_t at =
+        table.file_offset + (static_cast<std::uint64_t>(lookups[i]) * table.row_bytes);
+    EXPECT_EQ(std::memcmp(buffer_base + src, file.data() + at, table.row_bytes), 0)
+        << "lookup " << i << " row " << lookups[i];
+  }
+  return step;
+}
+
+}  // namespace
+
+TEST(PleRowsTest, BlockCacheSizingScalesWithBudgetAndTable) {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  // Spark budget (111 GiB), 28.8 GB PLE table -> full 128 MiB default cache.
+  EXPECT_EQ(PleBlockCacheBytes(28ULL * kGiB, 111ULL * kGiB, 1), kPleDefaultCacheBytes);
+  // Small test budget (128 MiB) -> 1/64 = 2 MiB.
+  EXPECT_EQ(PleBlockCacheBytes(28ULL * kGiB, 128ULL * kMiB, 1), 2ULL * kMiB);
+  // Multiple tables share the budget cleanly.
+  EXPECT_EQ(PleBlockCacheBytes(28ULL * kGiB, 128ULL * kMiB, 2), 1ULL * kMiB);
+  // Tiny budget (< 64 * 16 KiB = 1 MiB) -> cache cleanly disabled (0 bytes).
+  EXPECT_EQ(PleBlockCacheBytes(28ULL * kGiB, 512ULL * 1024, 1), 0U);
+  // Table smaller than default cache -> capped to power-of-2 sets <= table size.
+  EXPECT_EQ(PleBlockCacheBytes(3ULL * kMiB, 111ULL * kGiB, 1), 2ULL * kMiB);
+  // Zero table bytes -> 0.
+  EXPECT_EQ(PleBlockCacheBytes(0, 111ULL * kGiB, 1), 0U);
+}
+
+TEST(PleRowsTest, BlockCacheHitEliminatesReadsAndMatchesUncachedBytes) {
+  const PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  constexpr std::uint64_t kLandingCap = PleLandingBound(64, 90);
+  constexpr std::uint64_t kCacheBytes = 256ULL << 10U;  // 64 blocks = 16 sets x 4 ways
+  std::vector<std::byte> buf(kLandingCap + kCacheBytes);
+
+  PleBlockCache cache;
+  cache.Init(buf.data() + kLandingCap, kLandingCap, kCacheBytes);
+  ASSERT_TRUE(cache.enabled());
+  EXPECT_EQ(cache.capacity_bytes(), kCacheBytes);
+
+  const std::vector<std::int32_t> lookups = {0, 1, 2, 500, 1000, 5000, 20000, 500};
+  // Step 1: cold cache -> misses and populates cache.
+  const auto step1 =
+      RunCachedStepAndVerify(cache, table, file, lookups, buf.data(), 0, kLandingCap);
+  EXPECT_EQ(step1.cache_hits, 0U);
+  EXPECT_EQ(step1.cache_misses, 7U);
+  EXPECT_FALSE(step1.reads.empty());
+
+  // Step 2: identical lookups -> 100% cache hit, zero PleReads, all sources point into cache!
+  const auto step2 =
+      RunCachedStepAndVerify(cache, table, file, lookups, buf.data(), 0, kLandingCap);
+  EXPECT_EQ(step2.cache_hits, 7U);
+  EXPECT_EQ(step2.cache_misses, 0U);
+  EXPECT_TRUE(step2.reads.empty());
+  EXPECT_EQ(step2.landing_bytes, 0U);
+  for (const std::uint64_t src : step2.sources) {
+    // Every single-block hit points directly into the cache region [kLandingCap, ...).
+    EXPECT_GE(src, kLandingCap);
+    EXPECT_LT(src, kLandingCap + kCacheBytes);
+  }
+}
+
+TEST(PleRowsTest, BlockCacheHandlesMultiBlockAndWideRows) {
+  // Part 1: 90-byte rows that specifically cross a 4-KiB block boundary.
+  {
+    const PleTable table = Table();
+    const auto file = Pattern(table.file_bytes);
+    std::vector<std::int32_t> crossing_rows;
+    for (std::uint64_t r = 0; r < table.rows && crossing_rows.size() < 8; ++r) {
+      const std::uint64_t start = table.file_offset + (r * table.row_bytes);
+      if (start / kPleBlock != (start + table.row_bytes - 1) / kPleBlock) {
+        crossing_rows.push_back(static_cast<std::int32_t>(r));
+      }
+    }
+    ASSERT_EQ(crossing_rows.size(), 8U);
+
+    const std::uint64_t landing_cap = PleLandingBound(crossing_rows.size(), 90);
+    constexpr std::uint64_t kCacheBytes = 256ULL << 10U;
+    std::vector<std::byte> buf(landing_cap + kCacheBytes);
+    PleBlockCache cache;
+    cache.Init(buf.data() + landing_cap, landing_cap, kCacheBytes);
+
+    // First step: misses, reads 2 blocks per crossing row and caches both blocks.
+    const auto step1 =
+        RunCachedStepAndVerify(cache, table, file, crossing_rows, buf.data(), 0, landing_cap);
+    EXPECT_EQ(step1.cache_hits, 0U);
+    EXPECT_EQ(step1.cache_misses, crossing_rows.size());
+    EXPECT_FALSE(step1.reads.empty());
+
+    // Second step: all crossing rows hit via multi-block assembly -> ZERO disk reads!
+    const auto step2 =
+        RunCachedStepAndVerify(cache, table, file, crossing_rows, buf.data(), 0, landing_cap);
+    EXPECT_EQ(step2.cache_hits, crossing_rows.size());
+    EXPECT_EQ(step2.cache_misses, 0U);
+    EXPECT_TRUE(step2.reads.empty());
+    EXPECT_EQ(step2.assembled_hits.size(), crossing_rows.size());
+  }
+
+  // Part 2: Wide rows (> 4 KiB, e.g. Gemma 4 E4B 11,424-byte Q8_0 rows spanning 3-4 blocks).
+  {
+    constexpr std::uint64_t kWideRow = 11424;
+    const PleTable wide{.fd = -1,
+                        .file_offset = (4096 * 3) + 100,
+                        .rows = 64,
+                        .row_bytes = kWideRow,
+                        .chunk_file_offset = 4096 * 3,
+                        .file_bytes = (4096 * 3) + 100 + (64 * kWideRow) + 4096};
+    const auto file = Pattern(wide.file_bytes);
+    const std::vector<std::int32_t> lookups = {0, 5, 17, 63};
+    const std::uint64_t landing_cap = PleLandingBound(lookups.size(), kWideRow);
+    constexpr std::uint64_t kCacheBytes = 512ULL << 10U;
+    std::vector<std::byte> buf(landing_cap + kCacheBytes);
+    PleBlockCache cache;
+    cache.Init(buf.data() + landing_cap, landing_cap, kCacheBytes);
+
+    const auto step1 =
+        RunCachedStepAndVerify(cache, wide, file, lookups, buf.data(), 0, landing_cap);
+    EXPECT_EQ(step1.cache_misses, lookups.size());
+    EXPECT_FALSE(step1.reads.empty());
+
+    const auto step2 =
+        RunCachedStepAndVerify(cache, wide, file, lookups, buf.data(), 0, landing_cap);
+    EXPECT_EQ(step2.cache_hits, lookups.size());
+    EXPECT_EQ(step2.cache_misses, 0U);
+    EXPECT_TRUE(step2.reads.empty());
+    EXPECT_EQ(step2.assembled_hits.size(), lookups.size());
+  }
+}
+
+TEST(PleRowsTest, BlockCacheSameStepSetConflictNeverCorruptsInFlightReads) {
+  const PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  // Single-set cache (1 set x 4 ways = 16 KiB): EVERY block hashes to set 0!
+  constexpr std::uint64_t kCacheBytes = PleBlockCache::kWays * kPleBlock;
+  const std::uint64_t landing_cap = PleLandingBound(32, 90);
+  std::vector<std::byte> buf(landing_cap + kCacheBytes);
+  PleBlockCache cache;
+  cache.Init(buf.data() + landing_cap, landing_cap, kCacheBytes);
+  ASSERT_EQ(cache.num_sets(), 1U);
+  ASSERT_EQ(cache.num_blocks(), PleBlockCache::kWays);
+
+  // Pick 12 rows in 12 distinct single-block 4-KiB blocks (all map to set 0).
+  std::vector<std::int32_t> rows;
+  for (std::uint64_t b = 0; b < 12; ++b) {
+    const auto r = static_cast<std::int32_t>((b * 2 * kPleBlock) / 90) + 1;
+    const std::uint64_t start = table.file_offset + (static_cast<std::uint64_t>(r) * 90);
+    ASSERT_EQ(start / kPleBlock, (start + 89) / kPleBlock);
+    rows.push_back(r);
+  }
+
+  // Step 1: Warm all 4 ways of set 0 with rows[0..3].
+  const std::vector<std::int32_t> warm(rows.begin(), rows.begin() + 4);
+  const auto s1 = RunCachedStepAndVerify(cache, table, file, warm, buf.data(), 0, landing_cap);
+  EXPECT_EQ(s1.cache_misses, 4U);
+
+  // Step 2: Request all 4 cached rows[0..3] (hits!) PLUS 8 uncached rows[4..11] (misses!)
+  // in the SAME step, all mapping to set 0. CommitStep must NEVER overwrite ways 0..3
+  // because step 2's sources[0..3] point into cache ways 0..3!
+  const auto s2 = RunCachedStepAndVerify(cache, table, file, rows, buf.data(), 0, landing_cap);
+  EXPECT_EQ(s2.cache_hits, 4U);
+  EXPECT_EQ(s2.cache_misses, 8U);
+  EXPECT_GE(cache.total_skipped_pinned(), 8U);
+
+  // Step 3: Request 2 cached rows[0..1] + 6 uncached rows[4..9] in set 0.
+  // Ways holding rows[0..1] stay pinned; the other 2 ways accept 2 misses; remaining 4 skip.
+  const std::vector<std::int32_t> mix = {rows[0], rows[1], rows[4], rows[5],
+                                         rows[6], rows[7], rows[8], rows[9]};
+  const auto s3 = RunCachedStepAndVerify(cache, table, file, mix, buf.data(), 0, landing_cap);
+  EXPECT_EQ(s3.cache_hits, 2U);
+  EXPECT_EQ(s3.cache_misses, 6U);
+
+  // Step 4: Request 8 misses in set 0 with 0 hits -> 4 fill the set, 4 skip, all 8 read cleanly.
+  const std::vector<std::int32_t> all_miss(rows.begin() + 4, rows.end());
+  const auto s4 = RunCachedStepAndVerify(cache, table, file, all_miss, buf.data(), 0, landing_cap);
+  EXPECT_EQ(s4.sources.size(), 8U);
+}
+
+TEST(PleRowsTest, BlockCacheEvictionLruAndWarmFromLandingAcrossThousandsOfLookups) {
+  const PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  // Small cache: 8 sets x 4 ways = 32 blocks (128 KiB) to force heavy LRU eviction.
+  constexpr std::uint64_t kCacheBytes = 8 * PleBlockCache::kWays * kPleBlock;
+  constexpr std::size_t kMaxStepLookups = 64;
+  const std::uint64_t landing_cap = PleLandingBound(kMaxStepLookups, 90);
+  std::vector<std::byte> buf(landing_cap + kCacheBytes);
+  PleBlockCache cache;
+  cache.Init(buf.data() + landing_cap, landing_cap, kCacheBytes);
+
+  // First test WarmFromLanding (matched prefetch path).
+  const std::vector<std::int32_t> prefetched = {10, 100, 200, 300};
+  const auto prefetch_plan = PlanPleRows(table, prefetched, landing_cap, prefetched.size());
+  ASSERT_TRUE(prefetch_plan.has_value());
+  for (const auto& read : prefetch_plan->reads) {
+    std::memcpy(buf.data() + read.landing, file.data() + read.file_offset, read.length);
+  }
+  cache.WarmFromLanding(prefetch_plan->reads, buf.data());
+  const auto after_warm =
+      RunCachedStepAndVerify(cache, table, file, prefetched, buf.data(), 0, landing_cap);
+  EXPECT_EQ(after_warm.cache_hits, prefetched.size());
+  EXPECT_TRUE(after_warm.reads.empty());
+
+  // Now run 200 steps x 16 lookups (3,200 lookups) with a hot working set + cold tail
+  // to stress LRU replacement, multi-block rows, and eviction accounting.
+  std::mt19937 rng(2026);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::uniform_int_distribution<std::int32_t> hot(0, 600);  // ~13 blocks, fits in 32-block cache
+  std::uniform_int_distribution<std::int32_t> cold(0, static_cast<std::int32_t>(table.rows) - 1);
+  std::uniform_int_distribution<int> pct(0, 99);
+
+  for (int step_idx = 0; step_idx < 200; ++step_idx) {
+    std::vector<std::int32_t> lookups(16);
+    for (std::int32_t& l : lookups) {
+      l = (pct(rng) < 75) ? hot(rng) : cold(rng);
+    }
+    (void)RunCachedStepAndVerify(cache, table, file, lookups, buf.data(), 0, landing_cap);
+  }
+  EXPECT_GT(cache.total_hits(), 1000U);
+  EXPECT_GT(cache.total_evictions(), 100U);
+  EXPECT_GT(cache.total_insertions(), 100U);
 }

@@ -31,11 +31,14 @@
 #define LLMP_ENGINE_PLE_ROWS_H_
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -71,6 +74,8 @@ struct PleRead {
 struct PleRowPlan {
   // For each lookup (the chunk's ple_rows, in order), its row slot.
   std::vector<std::int32_t> slots;
+  // Sorted distinct row IDs, one per slot (`distinct_rows.size() == sources.size()`).
+  std::vector<std::int32_t> distinct_rows;
   // For each slot, where its row starts in the landing.
   std::vector<std::uint64_t> sources;
   std::vector<PleRead> reads;
@@ -82,6 +87,7 @@ struct PleRowPlan {
 
 inline constexpr std::uint64_t kPleBlock = 4096;
 inline constexpr std::uint64_t kPleMaxRead = std::uint64_t{64} << 10U;
+inline constexpr std::uint64_t kPleDefaultCacheBytes = std::uint64_t{128} << 20U;  // 128 MiB
 
 // Plans a chunk's rows. Refused if a row is outside the table, the table's
 // placement is not 4 KiB-aligned where it must be, or the reads need more
@@ -96,7 +102,7 @@ std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
 // PlanPleRows reserves these exact maxima once (distinct IDs, read index,
 // slots, sources and reads); no per-step arbitrary descriptor limit.
 inline constexpr std::uint64_t kPleRetainedBytesPerLookup =
-    sizeof(std::int32_t) + sizeof(std::uint64_t) + sizeof(PleRead);
+    (2 * sizeof(std::int32_t)) + sizeof(std::uint64_t) + sizeof(PleRead);
 inline constexpr std::uint64_t kPleScratchBytesPerLookup =
     sizeof(std::int32_t) + sizeof(std::size_t);
 
@@ -139,6 +145,136 @@ constexpr bool RowTableFitsResident(std::uint64_t owner_bytes, std::uint64_t nod
   const std::uint64_t cap = ((node_budget / 3U) * 2U) + (((node_budget % 3U) * 2U) / 3U);
   return owner_bytes <= cap;
 }
+
+// Computes a catalog-paid 4-KiB block cache size (power-of-2 number of 4-way
+// sets of kPleBlock blocks) bounded by kPleDefaultCacheBytes, the table's own
+// size, and 1/64 of the node's memory budget (split across `table_count` row
+// tables). Returns 0 when the budget cannot fit even one 4-way set (16 KiB).
+constexpr std::uint64_t PleBlockCacheBytes(std::uint64_t table_bytes, std::uint64_t node_budget,
+                                           std::size_t table_count = 1) {
+  constexpr std::uint64_t kMinSetBytes = 4 * kPleBlock;  // 16 KiB (1 set x 4 ways)
+  if (table_bytes == 0 || table_count == 0) return 0;
+  std::uint64_t limit = kPleDefaultCacheBytes;
+  const std::uint64_t table_rounded =
+      table_bytes > std::numeric_limits<std::uint64_t>::max() - (kMinSetBytes - 1)
+          ? std::numeric_limits<std::uint64_t>::max()
+          : ((table_bytes + kMinSetBytes - 1) / kMinSetBytes) * kMinSetBytes;
+  if (table_rounded < limit) limit = table_rounded;
+  if (node_budget > 0) {
+    const std::uint64_t budget_share = (node_budget / 64U) / table_count;
+    if (budget_share < limit) limit = budget_share;
+  }
+  if (limit < kMinSetBytes) return 0;
+  const std::uint64_t sets = limit / kMinSetBytes;
+  return std::bit_floor(sets) * kMinSetBytes;
+}
+
+// Catalog-paid, 4-way set-associative 4-KiB block cache over caller-owned
+// pinned host memory (D-004/D-006: zero uncataloged OS page cache).
+//
+// Single-block cache hits point `sources[slot]` directly into the cache region
+// (zero O_DIRECT reads, zero io_uring syscalls, zero CPU copies). Multi-block
+// rows whose blocks are all resident are assembled into the step's landing
+// buffer with zero disk I/O. Cache misses emit merged 4-KiB direct reads into
+// the step's landing buffer and are inserted into the cache on CommitStep(),
+// never evicting any way pinned by the current step's hits.
+class PleBlockCache {
+ public:
+  static constexpr std::size_t kWays = 4;
+
+  struct AssembledHit {
+    std::uint64_t landing_offset = 0;  // relative to the step's landing buffer
+    std::uint64_t file_offset = 0;     // exact row start in file
+    std::uint64_t row_bytes = 0;
+  };
+
+  struct StepPlan {
+    std::vector<PleRead> reads;          // miss reads only; `landing` relative to step's landing
+    std::vector<std::uint64_t> sources;  // per distinct slot; relative to buffer_base
+    std::vector<AssembledHit> assembled_hits;
+    std::uint64_t landing_bytes = 0;  // total bytes of `reads`
+    std::uint64_t cache_hits = 0;     // distinct rows served entirely from cache
+    std::uint64_t cache_misses = 0;   // distinct rows requiring a disk read
+  };
+
+  PleBlockCache() = default;
+
+  // Initializes the cache over caller-owned, kPleBlock-aligned pinned memory
+  // `data` located at `base_offset` from the GatherPleRows base pointer.
+  // `bytes` is rounded down to a power-of-2 number of `kWays`-way sets of
+  // `kPleBlock` blocks; if `< kWays * kPleBlock`, the cache is disabled.
+  void Init(std::byte* data, std::uint64_t base_offset, std::uint64_t bytes);
+
+  // Invalidates all cached blocks and detaches from backing memory.
+  void Reset();
+
+  // Invalidates all cached blocks while keeping the backing memory.
+  void Clear();
+
+  bool enabled() const noexcept { return num_sets_ > 0 && data_ != nullptr; }
+  std::uint64_t capacity_bytes() const noexcept {
+    return static_cast<std::uint64_t>(num_sets_) * kWays * kPleBlock;
+  }
+  std::size_t num_sets() const noexcept { return num_sets_; }
+  std::size_t num_blocks() const noexcept { return num_sets_ * kWays; }
+
+  // Resolves `plan` against the cache for the upcoming step. All cache ways
+  // referenced by hits in this step are pinned until the next ResolvePlan() or
+  // WarmFromLanding() call, so CommitStep() will never evict a way that
+  // GatherPleRows is about to read.
+  std::expected<void, std::string> ResolvePlan(const PleTable& table, const PleRowPlan& plan,
+                                               std::uint64_t landing_base_offset,
+                                               std::uint64_t landing_capacity, StepPlan& out,
+                                               std::uint64_t max_read = kPleMaxRead);
+
+  // Call after `step.reads` have landed in `landing` (before GatherPleRows):
+  // 1. Copies any `step.assembled_hits` from pinned cache blocks into `landing`.
+  // 2. Inserts all 4-KiB blocks from `step.reads` into the cache, skipping any
+  //    set whose `kWays` ways are all pinned by this step.
+  void CommitStep(const StepPlan& step, std::byte* landing);
+
+  // Warms the cache from a completed uncached read (e.g. a matched prefetch
+  // landing) where no cache ways are referenced by the current step's sources.
+  void WarmFromLanding(std::span<const PleRead> reads, const std::byte* landing);
+
+  std::uint64_t total_hits() const noexcept { return total_hits_; }
+  std::uint64_t total_misses() const noexcept { return total_misses_; }
+  std::uint64_t total_insertions() const noexcept { return total_insertions_; }
+  std::uint64_t total_evictions() const noexcept { return total_evictions_; }
+  std::uint64_t total_skipped_pinned() const noexcept { return total_skipped_pinned_; }
+
+ private:
+  struct Entry {
+    static constexpr std::uint64_t kInvalid = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t tag = kInvalid;
+    std::uint64_t last_used = 0;
+  };
+
+  struct SlotResolution {
+    enum class Kind : std::uint8_t { kCacheHit, kAssembledHit, kMiss };
+    Kind kind = Kind::kMiss;
+    std::uint64_t value = 0;  // cache offset (kCacheHit), assembled index (kAssembledHit), or read
+                              // index (kMiss)
+  };
+
+  std::size_t SetOf(std::uint64_t block_offset) const noexcept;
+  std::optional<std::size_t> FindSlot(std::uint64_t block_offset) const noexcept;
+  void InsertReads(std::span<const PleRead> reads, const std::byte* landing, bool respect_pin);
+
+  std::byte* data_ = nullptr;
+  std::uint64_t base_offset_ = 0;
+  std::size_t num_sets_ = 0;
+  unsigned set_bits_ = 0;
+  std::vector<Entry> entries_;
+  std::vector<SlotResolution> scratch_;
+  std::uint64_t clock_ = 0;
+  std::uint64_t step_start_clock_ = 0;
+  std::uint64_t total_hits_ = 0;
+  std::uint64_t total_misses_ = 0;
+  std::uint64_t total_insertions_ = 0;
+  std::uint64_t total_evictions_ = 0;
+  std::uint64_t total_skipped_pinned_ = 0;
+};
 
 // How long ReadPleRows waits for reads that make no progress.
 inline constexpr std::chrono::milliseconds kPleStall{30000};
@@ -188,6 +324,8 @@ class PleRowReadAhead {
   // reads are copied: `plan` may go once Begin returns, reads in flight or
   // not.
   void Begin(providers::Storage& storage, int fd, const PleRowPlan& plan, std::byte* landing);
+  void Begin(providers::Storage& storage, int fd, std::span<const PleRead> reads,
+             std::byte* landing);
 
   // Non-blocking progress pump: harvests any ready completions and submits
   // additional queued reads while ring depth allows. Returns true when all

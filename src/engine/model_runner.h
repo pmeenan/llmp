@@ -916,10 +916,22 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     std::uint32_t shard = 0;
     std::uint64_t capacity = 0;
     Mapped slots;
-    void* landing_allocation = nullptr;  // raw owner retained if a read stalls
-    std::byte* landing = nullptr;
-    void* prefetch_landing_allocation = nullptr;
-    std::byte* prefetch_landing = nullptr;
+    // Single contiguous pinned allocation holding:
+    //   [0, landing_bytes)                      : landing buffer A
+    //   [landing_bytes, 2 * landing_bytes)      : landing buffer B (prefetch)
+    //   [2 * landing_bytes, 2 * landing_bytes + cache_bytes) : 4-KiB block cache
+    // All offsets written into `sources` are relative to `buffer_base` so
+    // GatherPleRows reads directly from either the active landing or the cache.
+    void* buffer_allocation = nullptr;  // raw owner retained if a read stalls
+    std::byte* buffer_base = nullptr;
+    std::uint64_t landing_bytes = 0;
+    std::uint64_t landing_offset = 0;
+    std::uint64_t prefetch_landing_offset = 0;
+    std::uint64_t cache_offset = 0;
+    PleBlockCache block_cache;
+    PleBlockCache::StepPlan resolved_step;
+    bool step_used_cache = false;
+    bool step_from_prefetch = false;
     std::uint64_t* sources = nullptr;
     std::uint32_t* count = nullptr;
     std::unique_ptr<providers::Storage> storage;
@@ -933,6 +945,13 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     // reuse the ring or the landing until their completions are harvested.
     // Only that harvest proves them (SettleRowReads), never a stream fence.
     bool reads_unproven = false;
+
+    std::byte* landing() const noexcept {
+      return buffer_base != nullptr ? buffer_base + landing_offset : nullptr;
+    }
+    std::byte* prefetch_landing() const noexcept {
+      return buffer_base != nullptr ? buffer_base + prefetch_landing_offset : nullptr;
+    }
   };
   std::vector<std::unique_ptr<RowTableState>> row_tables_;
   // Every slot's carried features (by slot, then stage: carry_offset_ and
@@ -941,7 +960,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::vector<std::uint64_t> carry_offset_, carry_bytes_;
   std::uint64_t carry_stride_ = 0;
   std::uint64_t carry_used_ = 0;
-  std::vector<std::uint32_t> carry_rows_;              // by slot, then stage
+  std::vector<std::uint32_t> carry_rows_;  // by slot, then stage
   std::uint64_t chained_drafts_ = 0;
   std::vector<TapRows> tap_rows_, previous_tap_rows_;  // per-row taps; by slot, then stage
   std::vector<bool> frozen_;                           // by stage

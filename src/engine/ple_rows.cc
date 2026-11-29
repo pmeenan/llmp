@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <thread>
@@ -118,7 +120,316 @@ std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
     plan.sources.push_back(read.landing + (start - read.file_offset));
   }
   plan.useful_bytes = distinct.size() * table.row_bytes;
+  plan.distinct_rows = std::move(distinct);
   return plan;
+}
+
+namespace {
+
+constexpr std::uint64_t kAlign16 = 16;
+
+std::uint64_t AlignUp16(std::uint64_t v) { return (v + (kAlign16 - 1)) & ~(kAlign16 - 1); }
+
+}  // namespace
+
+void PleBlockCache::Init(std::byte* data, std::uint64_t base_offset, std::uint64_t bytes) {
+  Reset();
+  constexpr std::uint64_t kSetBytes = kWays * kPleBlock;
+  if (data == nullptr || bytes < kSetBytes) {
+    return;
+  }
+  const std::uint64_t sets = std::bit_floor(bytes / kSetBytes);
+  if (sets == 0 || sets > std::numeric_limits<std::size_t>::max() / kWays) {
+    return;
+  }
+  data_ = data;
+  base_offset_ = base_offset;
+  num_sets_ = static_cast<std::size_t>(sets);
+  set_bits_ = static_cast<unsigned>(std::countr_zero(sets));
+  entries_.assign(num_sets_ * kWays, Entry{});
+  clock_ = 0;
+  step_start_clock_ = 0;
+}
+
+void PleBlockCache::Reset() {
+  data_ = nullptr;
+  base_offset_ = 0;
+  num_sets_ = 0;
+  set_bits_ = 0;
+  entries_.clear();
+  scratch_.clear();
+  clock_ = 0;
+  step_start_clock_ = 0;
+}
+
+void PleBlockCache::Clear() {
+  std::ranges::fill(entries_, Entry{});
+  clock_ = 0;
+  step_start_clock_ = 0;
+}
+
+std::size_t PleBlockCache::SetOf(std::uint64_t block_offset) const noexcept {
+  if (set_bits_ == 0) {
+    return 0;
+  }
+  const std::uint64_t block_idx = block_offset / kPleBlock;
+  // Fibonacci hashing spreads both sequential and power-of-2 strided blocks.
+  return static_cast<std::size_t>((block_idx * 0x9e3779b97f4a7c15ULL) >> (64U - set_bits_));
+}
+
+std::optional<std::size_t> PleBlockCache::FindSlot(std::uint64_t block_offset) const noexcept {
+  if (num_sets_ == 0) {
+    return std::nullopt;
+  }
+  const std::size_t base = SetOf(block_offset) * kWays;
+  for (std::size_t w = 0; w < kWays; ++w) {
+    if (entries_[base + w].tag == block_offset) {
+      return base + w;
+    }
+  }
+  return std::nullopt;
+}
+
+std::expected<void, std::string> PleBlockCache::ResolvePlan(const PleTable& table,
+                                                            const PleRowPlan& plan,
+                                                            std::uint64_t landing_base_offset,
+                                                            std::uint64_t landing_capacity,
+                                                            StepPlan& out, std::uint64_t max_read) {
+  if (!enabled()) {
+    return Error("block cache is not initialized");
+  }
+  if (table.row_bytes == 0 || table.rows == 0 || max_read < 2 * kPleBlock ||
+      max_read % kPleBlock != 0 || max_read > std::numeric_limits<std::uint32_t>::max()) {
+    return Error("an n-gram table the block cache cannot address");
+  }
+  out.reads.clear();
+  out.sources.clear();
+  out.assembled_hits.clear();
+  out.landing_bytes = 0;
+  out.cache_hits = 0;
+  out.cache_misses = 0;
+
+  const std::size_t n = plan.distinct_rows.size();
+  if (n == 0) {
+    return {};
+  }
+
+  // Advance the step pin threshold so every hit in this step gets
+  // `last_used >= step_start_clock_`, protecting it from eviction in CommitStep.
+  step_start_clock_ = clock_ + 1;
+
+  scratch_.clear();
+  scratch_.resize(n);
+
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::int32_t row_id = plan.distinct_rows[i];
+    if (row_id < 0 || std::cmp_greater_equal(row_id, table.rows)) {
+      return Error(std::format("n-gram row {} is outside the table's {} rows", row_id, table.rows));
+    }
+    const std::uint64_t start =
+        table.file_offset + (static_cast<std::uint64_t>(row_id) * table.row_bytes);
+    const std::uint64_t a = Down(start, kPleBlock);
+    std::uint64_t rounded_end = 0;
+    if (__builtin_add_overflow(start + table.row_bytes, kPleBlock - 1, &rounded_end)) {
+      return Error("an n-gram row's rounded end overflows");
+    }
+    const std::uint64_t b = Down(rounded_end, kPleBlock);
+    if (b - a > max_read) {
+      return Error("an n-gram row's block span exceeds the maximum direct read");
+    }
+    if (b > table.file_bytes) {
+      return Error("an n-gram row's blocks pass the end of its group's stored range");
+    }
+
+    if (b - a == kPleBlock) {
+      if (const auto slot = FindSlot(a); slot.has_value()) {
+        entries_[*slot].last_used = ++clock_;
+        const std::uint64_t cache_off =
+            base_offset_ + (static_cast<std::uint64_t>(*slot) * kPleBlock) + (start - a);
+        scratch_[i] = {.kind = SlotResolution::Kind::kCacheHit, .value = cache_off};
+        ++out.cache_hits;
+        ++total_hits_;
+        continue;
+      }
+    } else {
+      // Multi-block row: hit only if every block in [a, b) is currently cached.
+      bool all_cached = true;
+      for (std::uint64_t blk = a; blk < b; blk += kPleBlock) {
+        if (!FindSlot(blk).has_value()) {
+          all_cached = false;
+          break;
+        }
+      }
+      if (all_cached) {
+        for (std::uint64_t blk = a; blk < b; blk += kPleBlock) {
+          const auto slot = FindSlot(blk);
+          if (slot.has_value()) {
+            entries_[*slot].last_used = ++clock_;
+          }
+        }
+        const std::uint64_t hit_idx = out.assembled_hits.size();
+        out.assembled_hits.push_back(
+            {.landing_offset = 0, .file_offset = start, .row_bytes = table.row_bytes});
+        scratch_[i] = {.kind = SlotResolution::Kind::kAssembledHit, .value = hit_idx};
+        ++out.cache_hits;
+        ++total_hits_;
+        continue;
+      }
+    }
+
+    // Cache miss: merge [a, b) into out.reads (ascending file order).
+    ++out.cache_misses;
+    ++total_misses_;
+    if (!out.reads.empty()) {
+      PleRead& back = out.reads.back();
+      const std::uint64_t back_end = back.file_offset + back.length;
+      if (a <= back_end && std::max(b, back_end) - back.file_offset <= max_read) {
+        back.length = std::max(b, back_end) - back.file_offset;
+        scratch_[i] = {.kind = SlotResolution::Kind::kMiss, .value = out.reads.size() - 1};
+        continue;
+      }
+    }
+    out.reads.push_back({.file_offset = a, .length = b - a, .landing = 0});
+    scratch_[i] = {.kind = SlotResolution::Kind::kMiss, .value = out.reads.size() - 1};
+  }
+
+  for (PleRead& read : out.reads) {
+    read.landing = out.landing_bytes;
+    if (__builtin_add_overflow(out.landing_bytes, read.length, &out.landing_bytes)) {
+      return Error("the n-gram rows' landing size overflows");
+    }
+  }
+  if (out.landing_bytes > landing_capacity) {
+    return Error(std::format("the n-gram rows' reads need {} bytes, more than the landing's {}",
+                             out.landing_bytes, landing_capacity));
+  }
+
+  // Place assembled multi-block cache hits in the unused tail of the landing
+  // buffer (16-byte aligned for GatherPleRows's vectorized copy path).
+  std::uint64_t assembled_cursor = out.landing_bytes;
+  const std::uint64_t assembled_stride = AlignUp16(table.row_bytes);
+  for (AssembledHit& hit : out.assembled_hits) {
+    if (assembled_cursor > landing_capacity ||
+        table.row_bytes > landing_capacity - assembled_cursor) {
+      return Error("assembled multi-block cache hits exceed landing capacity");
+    }
+    hit.landing_offset = assembled_cursor;
+    if (__builtin_add_overflow(assembled_cursor, assembled_stride, &assembled_cursor)) {
+      assembled_cursor = landing_capacity + 1;
+    }
+  }
+
+  out.sources.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const SlotResolution& res = scratch_[i];
+    switch (res.kind) {
+      case SlotResolution::Kind::kCacheHit:
+        out.sources.push_back(res.value);
+        break;
+      case SlotResolution::Kind::kAssembledHit:
+        out.sources.push_back(landing_base_offset + out.assembled_hits[res.value].landing_offset);
+        break;
+      case SlotResolution::Kind::kMiss: {
+        const PleRead& read = out.reads[res.value];
+        const std::uint64_t start =
+            table.file_offset +
+            (static_cast<std::uint64_t>(plan.distinct_rows[i]) * table.row_bytes);
+        out.sources.push_back(landing_base_offset + read.landing + (start - read.file_offset));
+        break;
+      }
+    }
+  }
+  return {};
+}
+
+void PleBlockCache::CommitStep(const StepPlan& step, std::byte* landing) {
+  if (!enabled() || landing == nullptr) {
+    return;
+  }
+  // Phase 1: Assemble multi-block cache hits into `landing` while all hit ways
+  // are still pinned (before any miss insertions touch the cache).
+  for (const AssembledHit& hit : step.assembled_hits) {
+    std::uint64_t remaining = hit.row_bytes;
+    std::uint64_t file_pos = hit.file_offset;
+    std::byte* dst = landing + hit.landing_offset;
+    while (remaining > 0) {
+      const std::uint64_t blk = Down(file_pos, kPleBlock);
+      const std::uint64_t off_in_blk = file_pos - blk;
+      const std::uint64_t chunk = std::min(remaining, kPleBlock - off_in_blk);
+      const std::optional<std::size_t> slot = FindSlot(blk);
+      if (slot.has_value()) {
+        std::memcpy(dst, data_ + (*slot * kPleBlock) + off_in_blk, chunk);
+      }
+      dst += chunk;
+      file_pos += chunk;
+      remaining -= chunk;
+    }
+  }
+  // Phase 2: Insert newly read 4-KiB blocks from `landing` into the cache,
+  // skipping any set whose kWays ways are all pinned by this step.
+  InsertReads(step.reads, landing, /*respect_pin=*/true);
+}
+
+void PleBlockCache::WarmFromLanding(std::span<const PleRead> reads, const std::byte* landing) {
+  if (!enabled() || landing == nullptr || reads.empty()) {
+    return;
+  }
+  step_start_clock_ = clock_ + 1;
+  InsertReads(reads, landing, /*respect_pin=*/true);
+}
+
+void PleBlockCache::InsertReads(std::span<const PleRead> reads, const std::byte* landing,
+                                bool respect_pin) {
+  for (const PleRead& read : reads) {
+    for (std::uint64_t off = 0; off < read.length; off += kPleBlock) {
+      const std::uint64_t blk = read.file_offset + off;
+      const std::size_t base = SetOf(blk) * kWays;
+
+      // Skip if already present (e.g. duplicate block across a max_read split,
+      // or a block of a multi-block miss that was already cached).
+      bool present = false;
+      for (std::size_t w = 0; w < kWays; ++w) {
+        if (entries_[base + w].tag == blk) {
+          if (!respect_pin || entries_[base + w].last_used < step_start_clock_) {
+            entries_[base + w].last_used = ++clock_;
+          }
+          present = true;
+          break;
+        }
+      }
+      if (present) {
+        continue;
+      }
+
+      std::optional<std::size_t> victim;
+      std::uint64_t best_lru = std::numeric_limits<std::uint64_t>::max();
+      for (std::size_t w = 0; w < kWays; ++w) {
+        const Entry& e = entries_[base + w];
+        if (e.tag == Entry::kInvalid) {
+          victim = base + w;
+          break;
+        }
+        if (respect_pin && e.last_used >= step_start_clock_) {
+          continue;
+        }
+        if (e.last_used < best_lru) {
+          best_lru = e.last_used;
+          victim = base + w;
+        }
+      }
+      if (!victim.has_value()) {
+        ++total_skipped_pinned_;
+        continue;
+      }
+      if (entries_[*victim].tag != Entry::kInvalid) {
+        ++total_evictions_;
+      }
+      std::memcpy(data_ + (*victim * kPleBlock), landing + read.landing + off, kPleBlock);
+      entries_[*victim].tag = blk;
+      entries_[*victim].last_used = ++clock_;
+      ++total_insertions_;
+    }
+  }
 }
 
 std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
@@ -184,9 +495,14 @@ std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
 
 void PleRowReadAhead::Begin(providers::Storage& storage, int fd, const PleRowPlan& plan,
                             std::byte* landing) {
+  Begin(storage, fd, plan.reads, landing);
+}
+
+void PleRowReadAhead::Begin(providers::Storage& storage, int fd, std::span<const PleRead> reads,
+                            std::byte* landing) {
   storage_ = &storage;
   fd_ = fd;
-  reads_.assign(plan.reads.begin(), plan.reads.end());
+  reads_.assign(reads.begin(), reads.end());
   landing_ = landing;
   next_ = 0;
   in_flight_ = 0;
