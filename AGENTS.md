@@ -186,6 +186,10 @@ review → commit loop, the heavy path, the ground rules in brief.
    bound `--equiv-bound 0.01` for `n >= 3` with `ci_high >= 1.000` and 95%
    one-sided lower bound `>= 0.990×`, owner 2026-11-26; no offsetting, serving
    approval tracked separately from performance qualification; `tools/parity_gate.py`).
+   `>= 1.000×` is the qualification floor, not the optimization target: push
+   shared kernels toward hardware-roofline limits and fix all clear
+   hardware-headroom bottlenecks from a profile in one sweep rather than
+   targeting bare break-even (owner, 2026-11-29; M3.7).
    Iterate with targeted kernel/operator measurements on the pipeline part
    being worked on before running full end-to-end comparisons (D-142).
    Quick sanity checks stay cheap (D-085's 10-minute rule). Bounds are your
@@ -317,7 +321,10 @@ review → commit loop, the heavy path, the ground rules in brief.
       Performance qualification requires `>= 1.000×` on prefill and decode
       separately against the fastest applicable reference (no offsetting,
       interleaved ABBA runs; serving approval tracked separately from
-      performance qualification). A speed-only feature (speculation, fast path,
+      performance qualification). `>= 1.000×` is the floor we never stop below,
+      not the target — optimize shared kernels for hardware-roofline speed (M3.7),
+      fixing all clear profile bottlenecks in one pass rather than aiming for
+      break-even (owner, 2026-11-29). A speed-only feature (speculation, fast path,
       fusion) runs only where it is at least 1.05x the better baseline (or a
       smaller gain shown by at least 3 runs per arm with non-overlapping
       ranges); elsewhere its policy picks the baseline; running anywhere slower

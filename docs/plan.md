@@ -4688,7 +4688,9 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
   `1.2×–2.1×`. Investigate and build persistent grouped-GEMM MoE prefill with
   dynamic tile scheduling across all active experts in one launch, fused
   SwiGLU/ReLU² activation epilogues, and minimal token scatter/gather across
-  NVFP4, GGUF (`MMQ`), and EXL3 decoders.
+  NVFP4, GGUF (`MMQ`), and EXL3 decoders (also audit lossless grouped-MoE and
+  dispatch ideas from Apache-2.0 `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold`
+  patches `0029`/`0030`).
 - [ ] **W2 — EXL3 MoE & low-bpw decode efficiency:**
   Dense 4.0 bpw EXL3 already reaches `87%–89%` sustained LPDDR5X BW, while
   2–3 bpw and MoE EXL3 drop to `63.6%–75.3%` (`45%–52.5%` on 0.5B). Fuse
@@ -4704,20 +4706,28 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 - [ ] **W4 — Dense NVFP4 & GGUF prefill compute utilization:**
   Dense BF16/FP8 prefills reach `81–122 TFLOPS`, while dense NVFP4 (`29%–40%`
   of 400 TF) and GGUF Q4/Q8 (`31%–44%` of 200 TF) leave over half of GB10's
-  FP4/INT8 Tensor Cores idle. Fuse GLU into FP4/Q8_1 activation quantization
-  and fuse residual-add (`MatMulAdd`) into prefill GEMM epilogues.
+  FP4/INT8 Tensor Cores idle. Fuse GLU into FP4/Q8_1 activation quantization,
+  fuse residual-add (`MatMulAdd`) into prefill GEMM epilogues, and audit
+  lossless BF16/NVFP4 prefill attention & epilogue improvements (e.g. Apache-2.0
+  `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold` patches `0015`/`0022`).
 - [ ] **W5 — MLX/affine `M=1` polish & `ncu` hardware-counter audits:**
   Push remaining Band B/C affine & MLX models into Band A (`≥85%` sustained
   BW) and run targeted non-timed `ncu` DRAM-sector / SM-compute audits on any
   remaining `<65%` Band C outlier to separate physical limits (L2/ALU/latency)
   from scheduling, launch, or occupancy gaps.
-- [ ] **W6 — Band-A byte-reduction & scheduling exploration:**
+- [ ] **W6 — Band-A byte-reduction, opt-in quality/speed modes & scheduling exploration:**
   For models already saturated at `≥85%` sustained LPDDR5X BW (20+ dense and
   large MoE models in the baseline), explore approaches that reduce bytes read
-  per token or overlap independent work: broader speculative-decoding coverage
-  (MTP/DFlash/DSpark/prompt-lookup), quality-neutral KV/activation compression
-  modes, and cross-component PDL/stream overlap across attention, recurrent
-  state, and MoE.
+  per token or overlap independent work:
+  - Broader speculative-decoding coverage: MTP, DFlash/DFlash2 (including
+    Inkling-2-Mini DFlash2 alongside native DSpark), DSpark, and prompt-lookup.
+  - Per-alias opt-in quality/speed modes (strictly off by default per D-108 /
+    D-085): `fp8` KV cache across attention backends, opt-in FP8 attention
+    projections and prompt attention (matching the quality/speed tradeoffs in
+    `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold` `0016`/`0019`), and
+    quality-neutral KV/activation compression modes.
+  - Cross-component PDL/stream overlap across attention, recurrent state, and
+    MoE.
 
 **Exit criteria:**
 
