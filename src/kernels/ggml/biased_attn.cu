@@ -144,7 +144,7 @@ bool FastDecode128(const ggml_tensor* node) {
   if (q->ne[0] != kDecodeDim || v->ne[0] != kDecodeDim) return false;
   const std::size_t kv_sz = k->type == GGML_TYPE_F16 ? sizeof(half) : sizeof(float);
   const std::size_t m_sz = mask->type == GGML_TYPE_F16 ? sizeof(half) : sizeof(float);
-  const std::size_t kv_vec_align = k->type == GGML_TYPE_F16 ? 8 : 16;
+  constexpr std::size_t kv_vec_align = 16;
   return q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 &&
          PtrAligned(q, 16) && k->nb[0] == kv_sz && k->nb[1] % kv_vec_align == 0 &&
          k->nb[2] % kv_vec_align == 0 && PtrAligned(k, kv_vec_align) && v->nb[0] == kv_sz &&
@@ -270,24 +270,61 @@ struct DecodeReduceSmem {
   float4 acc[kDecodeWarps][kGqa][32];
 };
 
-template <int kGqa>
+constexpr int kPrefetchCells = 4;
+
+template <typename KvT>
+struct DecodeKvStage {
+  // F32 KV path uses register prefetch; no SMEM staging needed.
+};
+
+template <>
+struct DecodeKvStage<half> {
+  // 2 stages x 4 warps x 4 cells x {K, V} x 16 uint4 (256 B/cell) = 16 KiB.
+  alignas(16) uint4 buf[2][kDecodeWarps][kPrefetchCells][2][16];
+};
+
+template <typename KvT, int kGqa>
 union DecodeSmem {
   struct {
     float4 q[kGqa][32];
     float rel[kGqa][32];
+    DecodeKvStage<KvT> kv;
   } qr;
   DecodeReduceSmem<kGqa> red;
 };
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void CpAsyncCg16Evict(void* smem_dst, const void* gmem_src,
+                                                 std::uint64_t l2_policy) {
+  const std::uint32_t sptr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sptr),
+               "l"(gmem_src), "l"(l2_policy));
+}
+
+__device__ __forceinline__ void CpAsyncCommit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int kPending>
+__device__ __forceinline__ void CpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending) : "memory");
+}
+
+__device__ __forceinline__ void PrefetchL2(const void* ptr) {
+  asm volatile("prefetch.global.L2 [%0];\n" ::"l"(ptr));
+}
+#endif
 
 // Fast GQA-grouped 128-dim online-softmax loop: 4 warps (128 threads) per
 // (split, head_group, row). Reads K, V, mask, cell_pos, and rel_proj once for
 // all kGqa query heads sharing the same KV head, hoists 32-cell mask/cell_pos
 // loads via warp ballot (slicing 8 cells per warp so 32-cell splits keep all 4
-// warps active), uses log2-scaled scores with exp2f, and software-pipelines
-// compact K/V loads on full-active sub-chunks.
+// warps active), uses log2-scaled scores with exp2f, and double-buffers K/V
+// tiles via 16-byte cp.async.cg (with L2::evict_first + next-chunk L2 prefetch)
+// on full-active sub-chunks.
 template <typename KvT, typename MaskT, int kGqa>
 __device__ __forceinline__ void Decode128Loop(
-    DecodeSmem<kGqa>& smem, const float* q_base, std::int64_t q_row_s, std::int64_t q_head_s,
+    DecodeSmem<KvT, kGqa>& smem, const float* q_base, std::int64_t q_row_s, std::int64_t q_head_s,
     const KvT* k_head_ptr, std::int64_t k_cell_s, const KvT* v_head_ptr, std::int64_t v_cell_s,
     const MaskT* mask_row_ptr, const float* rel_table, std::int64_t rel_dist_s,
     std::int64_t rel_head_s, std::int64_t rel_row_s, const float* rel_proj,
@@ -454,6 +491,13 @@ __device__ __forceinline__ void Decode128Loop(
     }
   };
 
+  constexpr bool kUseCpAsync = std::is_same_v<KvT, half>;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr bool kHaveCpAsync = kUseCpAsync;
+#else
+  constexpr bool kHaveCpAsync = false;
+#endif
+
   const int bit_base = warp * 8;
   for (int c0 = c_start; c0 < c_end; c0 += 32) {
     const int c_lane = c0 + lane;
@@ -474,50 +518,163 @@ __device__ __forceinline__ void Decode128Loop(
     }
 
     if (warp_active == 0xFFu && warp_rel == 0U) {
-      const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
-      const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
-      RawT k_cur = LoadRaw4(k_ptr, lane);
-      RawT v_cur = LoadRaw4(v_ptr, lane);
-#pragma unroll 1
-      for (int j = 0; j < 8; ++j) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
-        RawT k_nxt;
-        RawT v_nxt;
-        if (j + 1 < 8) {
-          k_ptr += k_cell_s;
-          v_ptr += v_cell_s;
-          k_nxt = LoadRaw4(k_ptr, lane);
-          v_nxt = LoadRaw4(v_ptr, lane);
+      if constexpr (kHaveCpAsync) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const int is_v = lane >> 4;
+        const int vec16 = lane & 15;
+        const char* src_base =
+            reinterpret_cast<const char*>(is_v ? v_head_ptr : k_head_ptr) + (vec16 * 16);
+        const std::int64_t src_stride =
+            (is_v ? v_cell_s : k_cell_s) * static_cast<std::int64_t>(sizeof(KvT));
+        std::uint64_t l2_policy = 0;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_policy));
+        const int c_base = c0 + bit_base;
+#pragma unroll
+        for (int s = 0; s < kPrefetchCells; ++s) {
+          CpAsyncCg16Evict(&smem.qr.kv.buf[0][warp][s][is_v][vec16],
+                           src_base + static_cast<std::int64_t>(c_base + s) * src_stride,
+                           l2_policy);
         }
-        accum_no_rel(k_cur, v_cur, m_val);
-        if (j + 1 < 8) {
-          k_cur = k_nxt;
-          v_cur = v_nxt;
+        CpAsyncCommit();
+#pragma unroll
+        for (int s = 0; s < kPrefetchCells; ++s) {
+          CpAsyncCg16Evict(
+              &smem.qr.kv.buf[1][warp][s][is_v][vec16],
+              src_base + static_cast<std::int64_t>(c_base + kPrefetchCells + s) * src_stride,
+              l2_policy);
+        }
+        CpAsyncCommit();
+        CpAsyncWait<1>();
+        __syncwarp();
+#pragma unroll 1
+        for (int j = 0; j < kPrefetchCells; ++j) {
+          const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
+          const RawT k_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[0][warp][j][0])[lane];
+          const RawT v_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[0][warp][j][1])[lane];
+          accum_no_rel(k_raw, v_raw, m_val);
+        }
+        CpAsyncWait<0>();
+        __syncwarp();
+        if (c_base + 32 + kPrefetchCells - 1 < c_end && (lane & 7) == 0) {
+#pragma unroll
+          for (int s = 0; s < kPrefetchCells; ++s) {
+            PrefetchL2(src_base + static_cast<std::int64_t>(c_base + 32 + s) * src_stride);
+          }
+        }
+#pragma unroll 1
+        for (int j = 0; j < kPrefetchCells; ++j) {
+          const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + kPrefetchCells + j);
+          const RawT k_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[1][warp][j][0])[lane];
+          const RawT v_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[1][warp][j][1])[lane];
+          accum_no_rel(k_raw, v_raw, m_val);
+        }
+#endif
+      } else {
+        const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
+        const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
+        RawT k_cur = LoadRaw4(k_ptr, lane);
+        RawT v_cur = LoadRaw4(v_ptr, lane);
+#pragma unroll 1
+        for (int j = 0; j < 8; ++j) {
+          const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
+          RawT k_nxt;
+          RawT v_nxt;
+          if (j + 1 < 8) {
+            k_ptr += k_cell_s;
+            v_ptr += v_cell_s;
+            k_nxt = LoadRaw4(k_ptr, lane);
+            v_nxt = LoadRaw4(v_ptr, lane);
+          }
+          accum_no_rel(k_cur, v_cur, m_val);
+          if (j + 1 < 8) {
+            k_cur = k_nxt;
+            v_cur = v_nxt;
+          }
         }
       }
     } else if (warp_active == 0xFFu && warp_rel == 0xFFu && fast_rel_proj) {
-      const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
-      const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
-      RawT k_cur = LoadRaw4(k_ptr, lane);
-      RawT v_cur = LoadRaw4(v_ptr, lane);
-#pragma unroll 1
-      for (int j = 0; j < 8; ++j) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
-        const std::int64_t dist =
-            static_cast<std::int64_t>(qpos) -
-            static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit_base + j));
-        RawT k_nxt;
-        RawT v_nxt;
-        if (j + 1 < 8) {
-          k_ptr += k_cell_s;
-          v_ptr += v_cell_s;
-          k_nxt = LoadRaw4(k_ptr, lane);
-          v_nxt = LoadRaw4(v_ptr, lane);
+      if constexpr (kHaveCpAsync) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const int is_v = lane >> 4;
+        const int vec16 = lane & 15;
+        const char* src_base =
+            reinterpret_cast<const char*>(is_v ? v_head_ptr : k_head_ptr) + (vec16 * 16);
+        const std::int64_t src_stride =
+            (is_v ? v_cell_s : k_cell_s) * static_cast<std::int64_t>(sizeof(KvT));
+        std::uint64_t l2_policy = 0;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(l2_policy));
+        const int c_base = c0 + bit_base;
+#pragma unroll
+        for (int s = 0; s < kPrefetchCells; ++s) {
+          CpAsyncCg16Evict(&smem.qr.kv.buf[0][warp][s][is_v][vec16],
+                           src_base + static_cast<std::int64_t>(c_base + s) * src_stride,
+                           l2_policy);
         }
-        accum_fast_rel(k_cur, v_cur, m_val, dist);
-        if (j + 1 < 8) {
-          k_cur = k_nxt;
-          v_cur = v_nxt;
+        CpAsyncCommit();
+#pragma unroll
+        for (int s = 0; s < kPrefetchCells; ++s) {
+          CpAsyncCg16Evict(
+              &smem.qr.kv.buf[1][warp][s][is_v][vec16],
+              src_base + static_cast<std::int64_t>(c_base + kPrefetchCells + s) * src_stride,
+              l2_policy);
+        }
+        CpAsyncCommit();
+        CpAsyncWait<1>();
+        __syncwarp();
+#pragma unroll 1
+        for (int j = 0; j < kPrefetchCells; ++j) {
+          const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
+          const std::int64_t dist =
+              static_cast<std::int64_t>(qpos) -
+              static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit_base + j));
+          const RawT k_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[0][warp][j][0])[lane];
+          const RawT v_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[0][warp][j][1])[lane];
+          accum_fast_rel(k_raw, v_raw, m_val, dist);
+        }
+        CpAsyncWait<0>();
+        __syncwarp();
+        if (c_base + 32 + kPrefetchCells - 1 < c_end && (lane & 7) == 0) {
+#pragma unroll
+          for (int s = 0; s < kPrefetchCells; ++s) {
+            PrefetchL2(src_base + static_cast<std::int64_t>(c_base + 32 + s) * src_stride);
+          }
+        }
+#pragma unroll 1
+        for (int j = 0; j < kPrefetchCells; ++j) {
+          const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + kPrefetchCells + j);
+          const std::int64_t dist =
+              static_cast<std::int64_t>(qpos) -
+              static_cast<std::int64_t>(
+                  __shfl_sync(0xffffffffu, cp_lane, bit_base + kPrefetchCells + j));
+          const RawT k_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[1][warp][j][0])[lane];
+          const RawT v_raw = reinterpret_cast<const RawT*>(smem.qr.kv.buf[1][warp][j][1])[lane];
+          accum_fast_rel(k_raw, v_raw, m_val, dist);
+        }
+#endif
+      } else {
+        const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
+        const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
+        RawT k_cur = LoadRaw4(k_ptr, lane);
+        RawT v_cur = LoadRaw4(v_ptr, lane);
+#pragma unroll 1
+        for (int j = 0; j < 8; ++j) {
+          const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
+          const std::int64_t dist =
+              static_cast<std::int64_t>(qpos) -
+              static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit_base + j));
+          RawT k_nxt;
+          RawT v_nxt;
+          if (j + 1 < 8) {
+            k_ptr += k_cell_s;
+            v_ptr += v_cell_s;
+            k_nxt = LoadRaw4(k_ptr, lane);
+            v_nxt = LoadRaw4(v_ptr, lane);
+          }
+          accum_fast_rel(k_cur, v_cur, m_val, dist);
+          if (j + 1 < 8) {
+            k_cur = k_nxt;
+            v_cur = v_nxt;
+          }
         }
       }
     } else {
@@ -546,7 +703,7 @@ __device__ __forceinline__ void Decode128Loop(
     }
   }
 
-  if constexpr (kStageQInSmem) __syncthreads();
+  if constexpr (kStageQInSmem || kUseCpAsync) __syncthreads();
 
 #pragma unroll
   for (int g = 0; g < kGqa; ++g) {
@@ -704,7 +861,7 @@ __device__ __forceinline__ void Combine128Core(const float* partials, std::int64
 }
 
 template <typename KvT, typename MaskT, int kGqa>
-__global__ void __launch_bounds__(kDecodeWarps * 32)
+__global__ void __launch_bounds__(kDecodeWarps * 32, 3)
     BiasedAttnDecode128Kernel(const __grid_constant__ KernelArgs p) {
   ggml_cuda_pdl_sync();
   const int split = static_cast<int>(blockIdx.x);
@@ -713,7 +870,7 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
   const int row = static_cast<int>(blockIdx.z);
   const int kv_head = head0 / (p.heads / p.kv_heads);
 
-  __shared__ DecodeSmem<kGqa> smem;
+  __shared__ DecodeSmem<KvT, kGqa> smem;
   Decode128Loop<KvT, MaskT, kGqa>(
       smem, p.q, p.q_row, p.q_head,
       static_cast<const KvT*>(p.k) + static_cast<std::int64_t>(kv_head) * p.k_head, p.k_cell,
@@ -926,7 +1083,7 @@ struct OwnerKernelArgs {
 };
 
 template <typename KvT, typename MaskT, int kGqa>
-__global__ void __launch_bounds__(kDecodeWarps * 32)
+__global__ void __launch_bounds__(kDecodeWarps * 32, 3)
     BiasedAttnOwnerDecode128Kernel(const __grid_constant__ OwnerKernelArgs p) {
   ggml_cuda_pdl_sync();
   const int split = static_cast<int>(blockIdx.x);
@@ -942,7 +1099,7 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
   }
 
   const int kv_head = head0 / (p.heads / p.kv_heads);
-  __shared__ DecodeSmem<kGqa> smem;
+  __shared__ DecodeSmem<KvT, kGqa> smem;
   Decode128Loop<KvT, MaskT, kGqa>(
       smem, p.q[o], p.q_row[o], p.q_head[o],
       static_cast<const KvT*>(p.k[o]) + static_cast<std::int64_t>(kv_head) * p.k_head[o],

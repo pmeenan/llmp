@@ -358,6 +358,59 @@ std::expected<void, KernelFailure> CheckFusedL2Clip(std::span<const ggml_tensor*
 std::expected<void, KernelFailure> RunFusedL2Clip(LaunchContext& launch,
                                                   std::span<ggml_tensor* const> nodes);
 
+// llmp.short_conv_kv_prep: fuses 1 or 2 decode-length llmp.short_conv nodes
+// (n <= 32, 1..6 owners, no addend), each with an optional per-head post-op
+// (llmp.l2_clip or ggml.rms_norm), and their per-owner GGML_OP_SET_ROWS cache
+// stores into one CUDA launch without materializing intermediate buffers.
+inline constexpr std::string_view kShortConvKvPrepName = "llmp.short_conv_kv_prep";
+inline constexpr std::size_t kShortConvKvPrepMaxSides = 2;
+inline constexpr std::size_t kShortConvKvPrepMaxOwners = 6;
+inline constexpr std::size_t kShortConvKvPrepMaxNodes =
+    kShortConvKvPrepMaxSides * (2 + kShortConvKvPrepMaxOwners);
+
+enum class ShortConvPostKind : std::uint8_t {
+  kNone = 0,
+  kL2Clip = 1,
+  kRmsNorm = 2,
+};
+
+struct ShortConvKvPrepSide {
+  const ggml_tensor* conv = nullptr;
+  const ggml_tensor* post = nullptr;
+  const ggml_tensor* x = nullptr;
+  const ggml_tensor* taps = nullptr;
+  const ggml_tensor* coeffs = nullptr;
+  std::array<const ggml_tensor*, kShortConvKvPrepMaxOwners> hists{};
+  std::array<const ggml_tensor*, kShortConvKvPrepMaxOwners> caches{};
+  std::array<const ggml_tensor*, kShortConvKvPrepMaxOwners> ids{};
+  int width = 0;
+  int n = 0;
+  int owners = 0;
+  int kernel = 0;
+  int heads = 0;
+  int head_dim = 0;
+  float scale = 1.0F;
+  float post_eps = 0.0F;
+  float post_threshold = 0.0F;
+  ShortConvPostKind post_kind = ShortConvPostKind::kNone;
+  bool dynamic = false;
+  bool residual = false;
+  bool dst_f32 = false;
+  bool ids_i32 = false;
+};
+
+struct ShortConvKvPrepSpec {
+  int sides = 0;
+  std::array<ShortConvKvPrepSide, kShortConvKvPrepMaxSides> side{};
+};
+
+std::expected<ShortConvKvPrepSpec, KernelFailure> ParseShortConvKvPrep(
+    std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckShortConvKvPrep(
+    std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunShortConvKvPrep(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes);
+
 // llmp.relu2 (ir kRelu2): elementwise max(x, 0)^2 for packed F32.
 ggml_tensor* Relu2(ggml_context* context, ggml_tensor* x);
 std::expected<void, KernelFailure> CheckRelu2(const ggml_tensor* node);

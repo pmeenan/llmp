@@ -5244,4 +5244,112 @@ TEST(GgmlLowerTest, StridedGateContFusesIntoSigmoidMulBf16) {
   }
 }
 
+TEST(GgmlLowerTest, Track2DDShortConvKvPrepLowering) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+
+  // Test both static (sliding) and dynamic (global) K/V ShortConv + L2Clip/RmsNorm + CacheStore
+  // for 1 owner (C1) and 2 owners (C2).
+  for (const bool dynamic : {false, true}) {
+    for (const std::uint64_t owners : {std::uint64_t{1}, std::uint64_t{2}}) {
+      ir::Builder b;
+      b.SetOwner(0);
+      constexpr std::uint64_t kDim = 128;
+      constexpr std::uint64_t kHeads = 2;
+      constexpr std::uint64_t kWidth = kDim * kHeads;
+      constexpr std::uint64_t kKernel = 4;
+      constexpr std::uint64_t kN = 1;
+      const std::uint64_t total = owners * kN;
+      constexpr std::uint64_t kCap = 64;
+
+      const auto kx = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kWidth, total})));
+      const auto vx = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kWidth, total})));
+      const auto ktaps = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kKernel, kWidth})));
+      const auto vtaps = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kKernel, kWidth})));
+      const auto state_row = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+      const ir::TensorId kcoeffs =
+          dynamic ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kKernel, kHeads, total})))
+                  : ir::TensorId{};
+      const ir::TensorId vcoeffs =
+          dynamic ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kKernel, kHeads, total})))
+                  : ir::TensorId{};
+
+      std::vector<ir::TensorId> khists, vhists, kcaches, vcaches, store_ids;
+      for (std::uint64_t o = 0; o < owners; ++o) {
+        khists.push_back(b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({(kKernel - 1) * kWidth, 1}))));
+        vhists.push_back(b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({(kKernel - 1) * kWidth, 1}))));
+        kcaches.push_back(b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kWidth, kCap}))));
+        vcaches.push_back(b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kWidth, kCap}))));
+        store_ids.push_back(b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kN}))));
+      }
+
+      const ir::ShortConvParams sp{
+          .scale = dynamic ? 0.33333334f : 0.4472136f,
+          .dynamic_heads = dynamic ? static_cast<std::uint32_t>(kHeads) : 0U,
+          .owners = static_cast<std::uint8_t>(owners),
+          .residual = 1};
+      std::vector<ir::TensorId> ksrcs{kx, ktaps, state_row, kcoeffs, ir::TensorId{}};
+      std::vector<ir::TensorId> vsrcs{vx, vtaps, state_row, vcoeffs, ir::TensorId{}};
+      for (std::uint64_t o = 0; o < owners; ++o) {
+        ksrcs.push_back(khists[o]);
+        vsrcs.push_back(vhists[o]);
+      }
+      const auto k_conv = b.Fused(ir::FusedKind::kShortConv, ksrcs, sp)[0];
+      const auto v_conv = b.Fused(ir::FusedKind::kShortConv, vsrcs, sp)[0];
+
+      const auto v_norm = b.RmsNorm(b.Reshape(v_conv, ir::ShapeOf({kDim, kHeads, total})), 1e-6f);
+      const auto k_clip =
+          b.Fused(ir::FusedKind::kL2Clip,
+                  std::array{b.Reshape(k_conv, ir::ShapeOf({kDim, kHeads, total}))},
+                  ir::L2ClipParams{.threshold = 22.627417f, .eps = 1e-6f})[0];
+
+      const auto k_rows = b.Reshape(k_clip, ir::ShapeOf({kWidth, total}));
+      const auto v_rows = b.Reshape(v_norm, ir::ShapeOf({kWidth, total}));
+      const auto knb = b.tensor(k_rows).nb;
+      const auto vnb = b.tensor(v_rows).nb;
+      for (std::uint64_t o = 0; o < owners; ++o) {
+        const auto sshape = ir::ShapeOf({kWidth, kN});
+        const auto ks = b.View(k_rows, sshape, {knb[0], knb[1], knb[1] * kN, knb[1] * kN},
+                               o * kN * knb[1]);
+        const auto vs = b.View(v_rows, sshape, {vnb[0], vnb[1], vnb[1] * kN, vnb[1] * kN},
+                               o * kN * vnb[1]);
+        b.Output(b.CacheStore(kcaches[o], ks, store_ids[o]));
+        b.Output(b.CacheStore(vcaches[o], vs, store_ids[o]));
+      }
+
+      auto built = std::move(b).Finish();
+      ASSERT_TRUE(built) << "dynamic=" << dynamic << " owners=" << owners;
+      const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+      ASSERT_TRUE(plan) << plan.error().detail;
+      const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), {}};
+      auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, Device());
+      ASSERT_TRUE(lowered) << lowered.error().detail;
+
+      const auto fused_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+        return s.implementation == kg::kShortConvKvPrepName;
+      });
+      const auto sconv_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+        return s.implementation == kg::kShortConvName;
+      });
+      const auto clip_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+        return s.implementation == kg::kL2ClipName;
+      });
+      const auto norm_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+        return s.implementation == kg::kRmsNormName;
+      });
+      const auto store_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+        return s.implementation == "llmp.set_rows.grouped" ||
+               s.implementation == kg::kSetRowsName || s.implementation == kg::kSetRowsExtName;
+      });
+      EXPECT_EQ(fused_steps, 1) << "dynamic=" << dynamic << " owners=" << owners;
+      EXPECT_EQ(sconv_steps, 0) << "dynamic=" << dynamic << " owners=" << owners;
+      EXPECT_EQ(clip_steps, 0) << "dynamic=" << dynamic << " owners=" << owners;
+      EXPECT_EQ(norm_steps, 0) << "dynamic=" << dynamic << " owners=" << owners;
+      EXPECT_EQ(store_steps, 0) << "dynamic=" << dynamic << " owners=" << owners;
+    }
+  }
+}
+
 }  // namespace

@@ -4444,6 +4444,129 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return made_.at(k.v) == nullptr || storage(made_.at(k.v)) != storage(t);
       });
     };
+    // Fuse decode K/V llmp.short_conv (1 or 2 sides, n <= 32, no addend) +
+    // optional per-head llmp.l2_clip / ggml.rms_norm + per-owner set_rows
+    // cache stores into one ShortConvKvPrepKernel launch with PDL.
+    if (impl.name == kShortConvName && want.size() == 1 &&
+        LlmpOpInt(want[0], 4) == 0 &&
+        (want[0]->ne[1] / std::max(1, LlmpOpInt(want[0], 1))) <= 32) {
+      const auto dead_outside = [&](const ggml_tensor* t,
+                                    const std::vector<ggml_tensor*>& internal) {
+        if (t == nullptr || t->view_src != nullptr) return false;
+        for (const ggml_tensor* k : out_.keep) {
+          if (storage(k) == t) return false;
+        }
+        for (const TensorId o : p_.outputs()) {
+          if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == storage(t)) return false;
+        }
+        for (const TensorId k : p_.keep()) {
+          if (made_.at(k.v) != nullptr && storage(made_.at(k.v)) == storage(t)) return false;
+        }
+        for (const auto& step_nodes : wanted) {
+          for (const ggml_tensor* n : step_nodes) {
+            if (n == nullptr || std::ranges::contains(internal, n)) continue;
+            for (const auto* s_node : n->src) {
+              if (storage(s_node) == t) return false;
+            }
+            if (storage(n->view_src) == t) return false;
+          }
+        }
+        return true;
+      };
+      const auto second_conv = [&]() -> std::optional<std::size_t> {
+        const auto nxt = next_real(i);
+        if (!nxt || wanted[*nxt].size() != 1) return std::nullopt;
+        if (registry_.at(plan_.steps[*nxt].implementation).name != kShortConvName) {
+          return std::nullopt;
+        }
+        const ggml_tensor* c2 = wanted[*nxt][0];
+        if (LlmpOpInt(c2, 4) != 0 || (c2->ne[1] / std::max(1, LlmpOpInt(c2, 1))) > 32) {
+          return std::nullopt;
+        }
+        return nxt;
+      }();
+      bool emitted_sconv_prep = false;
+      const int max_try = second_conv ? 2 : 1;
+      for (int try_sides = max_try; try_sides >= 1 && !emitted_sconv_prep; --try_sides) {
+        std::vector<ggml_tensor*> chain{want[0]};
+        std::vector<std::size_t> origins{i};
+        std::size_t cur = i;
+        int expected_stores = LlmpOpInt(want[0], 1);
+        if (try_sides == 2) {
+          chain.push_back(wanted[*second_conv][0]);
+          origins.push_back(*second_conv);
+          cur = *second_conv;
+          expected_stores += LlmpOpInt(wanted[*second_conv][0], 1);
+        }
+        for (int p_idx = 0; p_idx < try_sides; ++p_idx) {
+          const auto nxt = next_real(cur);
+          if (!nxt || wanted[*nxt].size() != 1) break;
+          const auto nxt_name = registry_.at(plan_.steps[*nxt].implementation).name;
+          if (nxt_name != kL2ClipName && nxt_name != kRmsNormName) break;
+          ggml_tensor* cand = wanted[*nxt][0];
+          const ggml_tensor* src_root = storage(cand->src[0]);
+          const bool consumes_ours =
+              src_root == chain[0] || (try_sides == 2 && src_root == chain[1]);
+          if (!consumes_ours) break;
+          chain.push_back(cand);
+          origins.push_back(*nxt);
+          cur = *nxt;
+        }
+        int collected_stores = 0;
+        while (collected_stores < expected_stores) {
+          const auto nxt = next_real(cur);
+          if (!nxt || wanted[*nxt].empty()) break;
+          const auto nxt_name = registry_.at(plan_.steps[*nxt].implementation).name;
+          if (nxt_name != kSetRowsGroupedName && nxt_name != kSetRowsName &&
+              nxt_name != kSetRowsExtName) {
+            break;
+          }
+          if (collected_stores + static_cast<int>(wanted[*nxt].size()) > expected_stores) break;
+          for (ggml_tensor* sr : wanted[*nxt]) {
+            chain.push_back(sr);
+            ++collected_stores;
+          }
+          origins.push_back(*nxt);
+          cur = *nxt;
+        }
+        if (collected_stores != expected_stores) continue;
+        std::vector<const ggml_tensor*> cnodes(chain.begin(), chain.end());
+        auto parsed = ParseShortConvKvPrep(cnodes);
+        if (!parsed) continue;
+        const ShortConvKvPrepSpec& spec = *parsed;
+        bool ok = true;
+        std::vector<const ggml_tensor*> in_ts;
+        std::vector<const ggml_tensor*> out_ts;
+        for (int s_idx = 0; s_idx < spec.sides && ok; ++s_idx) {
+          const ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(s_idx)];
+          if (!dead_outside(side.conv, chain)) ok = false;
+          if (side.post != nullptr && !dead_outside(side.post, chain)) ok = false;
+          in_ts.push_back(side.x);
+          in_ts.push_back(side.taps);
+          if (side.coeffs != nullptr) in_ts.push_back(side.coeffs);
+          for (int o = 0; o < side.owners; ++o) {
+            in_ts.push_back(side.ids[static_cast<std::size_t>(o)]);
+            out_ts.push_back(side.hists[static_cast<std::size_t>(o)]);
+            out_ts.push_back(side.caches[static_cast<std::size_t>(o)]);
+          }
+        }
+        for (std::size_t a = 0; a < out_ts.size() && ok; ++a) {
+          for (std::size_t b_idx = a + 1; b_idx < out_ts.size() && ok; ++b_idx) {
+            if (overlaps(out_ts[a], out_ts[b_idx], false)) ok = false;
+          }
+          for (const ggml_tensor* in_t : in_ts) {
+            if (overlaps(out_ts[a], in_t, false)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (!ok) continue;
+        if (auto e = emit(kShortConvKvPrepName, std::move(chain), origins); !e) return e;
+        emitted_sconv_prep = true;
+      }
+      if (emitted_sconv_prep) continue;
+    }
     // Fuse [ggml.rms_norm] -> [ggml.mul(head_weight)] -> llmp.l2_clip ->
     // [ggml.scale(post_scale)] -> [ggml.mul(row_scale)] into one L2ClipKernel pass.
     if (want.size() == 1 &&
@@ -9790,6 +9913,13 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (!measuring) {
         std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
         valid = CheckFusedL2Clip(cnodes);
+      }
+    } else if (step.implementation == kShortConvKvPrepName) {
+      if (step.nodes.size() < 2 || step.nodes.size() > kShortConvKvPrepMaxNodes)
+        return Refused("a short-conv-kv-prep step without 2..16 nodes");
+      if (!measuring) {
+        std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+        valid = CheckShortConvKvPrep(cnodes);
       }
     } else if (step.implementation == kRmsNormMulMoeQuantizeName) {
       if (step.nodes.size() != 3)

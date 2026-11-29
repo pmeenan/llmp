@@ -7033,6 +7033,337 @@ std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node) {
   return {};
 }
 
+std::expected<ShortConvKvPrepSpec, KernelFailure> ParseShortConvKvPrep(
+    std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 2 || nodes.size() > kShortConvKvPrepMaxNodes) {
+    return std::unexpected(Rejected("short_conv_kv_prep requires 2..16 nodes").error());
+  }
+  for (const ggml_tensor* n : nodes) {
+    if (n == nullptr) return std::unexpected(Rejected("null short_conv_kv_prep node").error());
+  }
+
+  auto root_and_offset = [](const ggml_tensor* t) -> std::pair<const ggml_tensor*, std::size_t> {
+    std::size_t off = 0;
+    while (t != nullptr && t->view_src != nullptr) {
+      off += t->view_offs;
+      t = t->view_src;
+    }
+    return {t, off};
+  };
+
+  ShortConvKvPrepSpec spec{};
+  std::size_t idx = 0;
+  // 1 or 2 leading llmp.short_conv nodes.
+  while (idx < nodes.size() && spec.sides < static_cast<int>(kShortConvKvPrepMaxSides) &&
+         LlmpOpOf(nodes[idx]) == LlmpOp::kShortConv) {
+    const ggml_tensor* conv = nodes[idx++];
+    const float scale = LlmpOpFloat(conv, 0);
+    const int owners = LlmpOpInt(conv, 1);
+    const int dynamic_heads = LlmpOpInt(conv, 2);
+    const int residual = LlmpOpInt(conv, 3);
+    const int has_addend = LlmpOpInt(conv, 4);
+    if (!std::isfinite(scale) || owners < 1 ||
+        owners > static_cast<int>(kShortConvKvPrepMaxOwners) || dynamic_heads < 0 ||
+        (residual != 0 && residual != 1) || has_addend != 0) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep requires 1..6 owners, no addend, finite scale").error());
+    }
+    const int expected_args = 2 + owners + (dynamic_heads > 0 ? 1 : 0);
+    if (conv->op != GGML_OP_CUSTOM || conv->src[expected_args - 1] == nullptr) {
+      return std::unexpected(Rejected("short_conv_kv_prep malformed short_conv args").error());
+    }
+    const ggml_tensor* x = conv->src[0];
+    const ggml_tensor* taps = conv->src[1];
+    if (x == nullptr || taps == nullptr || AnyEmpty({conv, x, taps}) || !AllSane({conv, x, taps}) ||
+        !IsF32(conv) || !IsF32(x) || !IsF32(taps) || !Packed(conv) || !Packed(x) || !Packed(taps)) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep requires packed F32 x/taps/out").error());
+    }
+    const std::int64_t width = x->ne[0];
+    const std::int64_t total = x->ne[1];
+    const std::int64_t kernel = taps->ne[0];
+    if (width <= 0 || total <= 0 || total % owners != 0 || x->ne[2] != 1 || x->ne[3] != 1 ||
+        !Shaped(conv, width, total, 1) || !Shaped(taps, kernel, width, 1) || kernel < 2 ||
+        kernel > 8) {
+      return std::unexpected(Rejected("short_conv_kv_prep unsupported short_conv shape").error());
+    }
+    const std::int64_t n = total / owners;
+    if (n <= 0 || n > 32) {
+      return std::unexpected(Rejected("short_conv_kv_prep requires 1 <= n <= 32").error());
+    }
+    const ggml_tensor* coeffs = dynamic_heads > 0 ? conv->src[2 + owners] : nullptr;
+    if (dynamic_heads > 0) {
+      if (coeffs == nullptr || AnyEmpty({coeffs}) || !AllSane({coeffs}) || !IsF32(coeffs) ||
+          !Packed(coeffs) || !Shaped(coeffs, kernel, dynamic_heads, total) ||
+          width % dynamic_heads != 0) {
+        return std::unexpected(Rejected("short_conv_kv_prep invalid dynamic coeffs").error());
+      }
+    }
+    const std::int64_t hist_elems = (kernel - 1) * width;
+    ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(spec.sides++)];
+    side.conv = conv;
+    side.x = x;
+    side.taps = taps;
+    side.coeffs = coeffs;
+    side.width = static_cast<int>(width);
+    side.n = static_cast<int>(n);
+    side.owners = owners;
+    side.kernel = static_cast<int>(kernel);
+    side.heads = dynamic_heads > 0 ? dynamic_heads : 1;
+    side.head_dim = static_cast<int>(width) / side.heads;
+    side.scale = scale;
+    side.dynamic = dynamic_heads > 0;
+    side.residual = residual != 0;
+    for (int o = 0; o < owners; ++o) {
+      const ggml_tensor* h = conv->src[2 + o];
+      if (h == nullptr || AnyEmpty({h}) || !AllSane({h}) || !IsF32(h) || !Packed(h) ||
+          ggml_nelements(h) != hist_elems) {
+        return std::unexpected(Rejected("short_conv_kv_prep invalid history tensor").error());
+      }
+      side.hists[static_cast<std::size_t>(o)] = h;
+    }
+  }
+  if (spec.sides == 0) {
+    return std::unexpected(Rejected("short_conv_kv_prep requires at least one short_conv").error());
+  }
+
+  // Optional post-ops (llmp.l2_clip or ggml.rms_norm), at most one per side, in any order.
+  while (idx < nodes.size()) {
+    const ggml_tensor* n = nodes[idx];
+    const bool is_clip = LlmpOpOf(n) == LlmpOp::kL2Clip;
+    const bool is_rms = n->op == GGML_OP_RMS_NORM;
+    if (!is_clip && !is_rms) break;
+    const ggml_tensor* src = n->src[0];
+    if (src == nullptr || AnyEmpty({n, src}) || !AllSane({n, src}) || !IsF32(n) || !IsF32(src) ||
+        !Packed(n) || !Packed(src) || !ggml_are_same_shape(n, src) || n->ne[3] != 1) {
+      return std::unexpected(Rejected("short_conv_kv_prep post-op must be packed F32").error());
+    }
+    const auto [src_root, src_off] = root_and_offset(src);
+    if (src_off != 0) {
+      return std::unexpected(Rejected("short_conv_kv_prep post-op view offset must be 0").error());
+    }
+    int matched_side = -1;
+    for (int s = 0; s < spec.sides; ++s) {
+      if (spec.side[static_cast<std::size_t>(s)].conv == src_root) {
+        matched_side = s;
+        break;
+      }
+    }
+    if (matched_side < 0) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep post-op does not consume a matched short_conv").error());
+    }
+    ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(matched_side)];
+    if (side.post != nullptr) {
+      return std::unexpected(Rejected("short_conv_kv_prep duplicate post-op for side").error());
+    }
+    const std::int64_t head_dim = n->ne[0];
+    const std::int64_t heads = n->ne[1];
+    const std::int64_t total_rows = n->ne[2];
+    if (head_dim <= 0 || head_dim > 512 || heads <= 0 ||
+        head_dim * heads != static_cast<std::int64_t>(side.width) ||
+        total_rows != static_cast<std::int64_t>(side.owners) * side.n) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep post-op shape incompatible with short_conv").error());
+    }
+    if (side.dynamic && heads != side.heads) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep dynamic heads mismatch post-op heads").error());
+    }
+    if (is_clip) {
+      const float threshold = LlmpOpFloat(n, 0);
+      const float eps = LlmpOpFloat(n, 1);
+      if (!std::isfinite(threshold) || threshold <= 0.0F || !std::isfinite(eps) || eps < 0.0F) {
+        return std::unexpected(Rejected("short_conv_kv_prep invalid l2_clip params").error());
+      }
+      side.post_kind = ShortConvPostKind::kL2Clip;
+      side.post_threshold = threshold;
+      side.post_eps = eps;
+    } else {
+      float eps = 0.0F;
+      std::memcpy(&eps, n->op_params, sizeof(float));
+      if (!std::isfinite(eps) || eps < 0.0F) {
+        return std::unexpected(Rejected("short_conv_kv_prep invalid rms_norm eps").error());
+      }
+      side.post_kind = ShortConvPostKind::kRmsNorm;
+      side.post_eps = eps;
+    }
+    side.post = n;
+    side.heads = static_cast<int>(heads);
+    side.head_dim = static_cast<int>(head_dim);
+    ++idx;
+  }
+
+  // If a side has no post-op, ensure head_dim <= 512 by splitting width into chunks if needed.
+  for (int s = 0; s < spec.sides; ++s) {
+    ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(s)];
+    if (side.post == nullptr && side.head_dim > 512) {
+      if (!side.dynamic && side.width % 128 == 0) {
+        side.head_dim = 128;
+        side.heads = side.width / 128;
+      } else {
+        return std::unexpected(
+            Rejected("short_conv_kv_prep head_dim exceeds 512 without post-op").error());
+      }
+    }
+  }
+
+  // Remaining nodes must be the exact set of GGML_OP_SET_ROWS stores for all (side, owner) pairs.
+  int expected_stores = 0;
+  for (int s = 0; s < spec.sides; ++s) {
+    expected_stores += spec.side[static_cast<std::size_t>(s)].owners;
+  }
+  if (static_cast<int>(nodes.size() - idx) != expected_stores) {
+    return std::unexpected(
+        Rejected("short_conv_kv_prep store count does not match total owners").error());
+  }
+
+  for (; idx < nodes.size(); ++idx) {
+    const ggml_tensor* sr = nodes[idx];
+    if (sr->op != GGML_OP_SET_ROWS || sr->src[0] == nullptr || sr->src[1] == nullptr) {
+      return std::unexpected(Rejected("short_conv_kv_prep trailing node must be set_rows").error());
+    }
+    const ggml_tensor* vals = sr->src[0];
+    const ggml_tensor* ids = sr->src[1];
+    if (AnyEmpty({sr, vals, ids}) || !AllSane({sr, vals, ids}) || !IsF32(vals) || !Packed(vals) ||
+        vals->ne[2] != 1 || vals->ne[3] != 1 || sr->ne[2] != 1 || sr->ne[3] != 1) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep set_rows requires 2D packed F32 values").error());
+    }
+    if (sr->type != GGML_TYPE_F16 && sr->type != GGML_TYPE_F32) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep cache must be F16 or F32").error());
+    }
+    const std::size_t dst_elem = sr->type == GGML_TYPE_F32 ? sizeof(float) : sizeof(ggml_fp16_t);
+    if (sr->nb[0] != dst_elem || sr->nb[1] % dst_elem != 0) {
+      return std::unexpected(Rejected("short_conv_kv_prep cache row must be contiguous").error());
+    }
+    if (ids->type != GGML_TYPE_I32 && ids->type != GGML_TYPE_I64) {
+      return std::unexpected(Rejected("short_conv_kv_prep ids must be I32 or I64").error());
+    }
+    const std::size_t ids_elem =
+        ids->type == GGML_TYPE_I32 ? sizeof(std::int32_t) : sizeof(std::int64_t);
+    if (ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != ids_elem) {
+      return std::unexpected(Rejected("short_conv_kv_prep ids must be 1D contiguous").error());
+    }
+
+    const auto [val_root, val_off] = root_and_offset(vals);
+    int matched_side = -1;
+    for (int s = 0; s < spec.sides; ++s) {
+      const ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(s)];
+      const ggml_tensor* expected_src = side.post != nullptr ? side.post : side.conv;
+      if (val_root == expected_src) {
+        matched_side = s;
+        break;
+      }
+    }
+    if (matched_side < 0) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep set_rows values do not come from matched side").error());
+    }
+    ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(matched_side)];
+    if (vals->ne[0] != side.width || vals->ne[1] != side.n || sr->ne[0] != side.width ||
+        ids->ne[0] != side.n) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep set_rows shape mismatch").error());
+    }
+    const std::size_t owner_bytes =
+        static_cast<std::size_t>(side.n) * static_cast<std::size_t>(side.width) * sizeof(float);
+    if (val_off % owner_bytes != 0) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep set_rows value offset not owner-aligned").error());
+    }
+    const std::size_t owner = val_off / owner_bytes;
+    if (owner >= static_cast<std::size_t>(side.owners) || side.caches[owner] != nullptr) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep invalid or duplicate owner store").error());
+    }
+    const bool dst_f32 = sr->type == GGML_TYPE_F32;
+    const bool ids_i32 = ids->type == GGML_TYPE_I32;
+    bool first_store = true;
+    for (int o = 0; o < side.owners; ++o) {
+      if (side.caches[static_cast<std::size_t>(o)] != nullptr) {
+        first_store = false;
+        break;
+      }
+    }
+    if (first_store) {
+      side.dst_f32 = dst_f32;
+      side.ids_i32 = ids_i32;
+    } else if (side.dst_f32 != dst_f32 || side.ids_i32 != ids_i32) {
+      return std::unexpected(
+          Rejected("short_conv_kv_prep owner stores must share cache and id types").error());
+    }
+    side.caches[owner] = sr;
+    side.ids[owner] = ids;
+  }
+
+  for (int s = 0; s < spec.sides; ++s) {
+    const ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(s)];
+    for (int o = 0; o < side.owners; ++o) {
+      if (side.caches[static_cast<std::size_t>(o)] == nullptr) {
+        return std::unexpected(
+            Rejected("short_conv_kv_prep missing owner store").error());
+      }
+    }
+  }
+  return spec;
+}
+
+std::expected<void, KernelFailure> CheckShortConvKvPrep(
+    std::span<const ggml_tensor* const> nodes) {
+  auto parsed = ParseShortConvKvPrep(nodes);
+  if (!parsed) return std::unexpected(parsed.error());
+  const ShortConvKvPrepSpec& spec = *parsed;
+
+  // Collect all read-only inputs and all mutable outputs (histories + caches) across all sides.
+  std::vector<const ggml_tensor*> inputs;
+  std::vector<const ggml_tensor*> outputs;
+  inputs.reserve(16);
+  outputs.reserve(24);
+  for (int s = 0; s < spec.sides; ++s) {
+    const ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(s)];
+    if (!AllCurrent({side.x, side.taps}) || !Aligned(side.x, 4) || !Aligned(side.taps, 4)) {
+      return Rejected("short_conv_kv_prep stale or unaligned x/taps");
+    }
+    inputs.push_back(side.x);
+    inputs.push_back(side.taps);
+    if (side.coeffs != nullptr) {
+      if (!AllCurrent({side.coeffs}) || !Aligned(side.coeffs, 4)) {
+        return Rejected("short_conv_kv_prep stale or unaligned coeffs");
+      }
+      inputs.push_back(side.coeffs);
+    }
+    const std::size_t dst_align = side.dst_f32 ? 4 : 2;
+    const std::size_t id_align = side.ids_i32 ? 4 : 8;
+    for (int o = 0; o < side.owners; ++o) {
+      const ggml_tensor* h = side.hists[static_cast<std::size_t>(o)];
+      const ggml_tensor* c = side.caches[static_cast<std::size_t>(o)];
+      const ggml_tensor* id = side.ids[static_cast<std::size_t>(o)];
+      if (!AllCurrent({h, c, id}) || !Aligned(h, 4) || !Aligned(c, dst_align) ||
+          !Aligned(id, id_align)) {
+        return Rejected("short_conv_kv_prep stale or unaligned history/cache/ids");
+      }
+      inputs.push_back(id);
+      outputs.push_back(h);
+      outputs.push_back(c);
+    }
+  }
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    for (std::size_t j = i + 1; j < outputs.size(); ++j) {
+      if (!Disjoint(outputs[i], outputs[j], false)) {
+        return Rejected("short_conv_kv_prep outputs (histories/caches) overlap");
+      }
+    }
+    for (const ggml_tensor* in : inputs) {
+      if (!Disjoint(outputs[i], in, false)) {
+        return Rejected("short_conv_kv_prep output overlaps input");
+      }
+    }
+  }
+  return {};
+}
+
 ggml_tensor* BiasedAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                         ggml_tensor* mask, ggml_tensor* rel_table, ggml_tensor* q_pos,
                         ggml_tensor* cell_pos, ggml_tensor* row_sinks, float scale,
@@ -7287,7 +7618,7 @@ std::expected<void, KernelFailure> CheckOwnerBiasedAttn(std::span<const ggml_ten
     return Rejected("grouped biased attention output shape or row count outside decode contract");
   }
   const std::size_t kv_sz = kv_type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
-  const std::size_t kv_vec_align = kv_type == GGML_TYPE_F16 ? 8 : 16;
+  constexpr std::size_t kv_vec_align = 16;
   const std::size_t m_sz = mask_type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
   const bool has_rel = (flags0 & 1) != 0;
   const bool has_sinks = (flags0 & 2) != 0;

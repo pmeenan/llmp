@@ -1941,6 +1941,12 @@ LLMP_GGML_RECIPE(kShortConvName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv
                  1, ([](ConstNodes n) { return CheckShortConv(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunShortConv(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kShortConvKvPrepName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv),
+                 "fused decode K/V short_conv + optional l2_clip/rms_norm + set_rows cache store "
+                 "in one launch with PDL; paired by lowering",
+                 0, ([](ConstNodes n) { return CheckShortConvKvPrep(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunShortConvKvPrep(launch, n); }))
+
 LLMP_GGML_RECIPE(kDynamicConvName, llmp::ir::Fused(llmp::ir::FusedKind::kDynamicConv),
                  "fused grouped causal dynamic convolution side within uniform segments", 1,
                  ([](ConstNodes n) { return CheckDynamicConv(n[0]); }),

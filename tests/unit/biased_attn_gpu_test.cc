@@ -136,6 +136,7 @@ struct Inputs {
 
 struct Ran {
   std::set<std::string> implementations;
+  std::set<std::string> lowered_implementations;
   std::vector<float> device;
   std::vector<float> reference;
 };
@@ -199,6 +200,9 @@ std::expected<Ran, std::string> RunWithRegistry(const ir::Graph& graph, const In
   addresses.activation_bytes = bytes;
   auto lowered = kg::LowerStep({*plan, io, addresses}, registry, choices);
   if (!lowered) return std::unexpected("lower: " + lowered.error().detail);
+  for (const auto& step : lowered->plan.steps) {
+    ran.lowered_implementations.insert(std::string(step.implementation));
+  }
   for (const kn::InputSlot& slot : lowered->inputs) {
     const auto staged_bytes = exec->Bytes(slot.tensor);
     if (staged_bytes.size() != slot.bytes) return std::unexpected("an input slot's size differs");
@@ -704,6 +708,228 @@ TEST(BiasedAttnGpuTest, OwnerBiasedGroupedBitIdenticalToSolo) {
                           grouped->device.size() * sizeof(float)),
               0)
         << "seed=" << tc.seed << " owners=" << tc.owners;
+  }
+}
+
+TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
+  struct PrepCase {
+    std::uint64_t head_dim = 128;
+    std::uint64_t heads = 2;
+    std::uint64_t kernel = 4;
+    std::uint64_t owners = 2;
+    std::uint64_t n = 2;
+    bool dynamic = false;
+    Encoding cache_enc = Encoding::kF16;
+    std::uint32_t seed = 701;
+  };
+  const std::array<PrepCase, 4> cases = {{
+      {.head_dim = 128, .heads = 2, .kernel = 4, .owners = 1, .n = 1, .dynamic = false, .cache_enc = Encoding::kF16, .seed = 701},
+      {.head_dim = 128, .heads = 2, .kernel = 4, .owners = 2, .n = 2, .dynamic = true, .cache_enc = Encoding::kF16, .seed = 702},
+      {.head_dim = 64, .heads = 2, .kernel = 3, .owners = 2, .n = 2, .dynamic = true, .cache_enc = Encoding::kF32, .seed = 703},
+      {.head_dim = 128, .heads = 2, .kernel = 4, .owners = 2, .n = 1, .dynamic = false, .cache_enc = Encoding::kF32, .seed = 704},
+  }};
+
+  for (const auto& tc : cases) {
+    std::mt19937 rng(tc.seed);
+    std::uniform_real_distribution<float> dist(-1.5F, 1.5F);
+    auto rand_vec = [&](std::size_t count) {
+      std::vector<float> v(count);
+      for (float& x : v) x = dist(rng);
+      return v;
+    };
+
+    const std::uint64_t width = tc.head_dim * tc.heads;
+    const std::uint64_t total = tc.owners * tc.n;
+    const std::uint64_t hist_len = tc.kernel - 1;
+    constexpr std::uint64_t kCap = 16;
+    const float scale = tc.dynamic ? 0.33333334F : 0.4472136F;
+    constexpr float kClip = 5.0F;
+    constexpr float kEps = 1e-6F;
+
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto kx = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, total})));
+    const auto vx = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, total})));
+    const auto ktaps = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.kernel, width})));
+    const auto vtaps = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.kernel, width})));
+    const auto state_row = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+    const ir::TensorId kcoeffs =
+        tc.dynamic ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.kernel, tc.heads, total})))
+                   : ir::TensorId{};
+    const ir::TensorId vcoeffs =
+        tc.dynamic ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.kernel, tc.heads, total})))
+                   : ir::TensorId{};
+
+    std::vector<ir::TensorId> khists, vhists, kcaches, vcaches, store_ids;
+    for (std::uint64_t o = 0; o < tc.owners; ++o) {
+      khists.push_back(b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hist_len * width, 1}))));
+      vhists.push_back(b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hist_len * width, 1}))));
+      kcaches.push_back(b.Input(ir::Dense(tc.cache_enc, ir::ShapeOf({width, kCap}))));
+      vcaches.push_back(b.Input(ir::Dense(tc.cache_enc, ir::ShapeOf({width, kCap}))));
+      store_ids.push_back(b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({tc.n}))));
+    }
+
+    const ir::ShortConvParams sp{
+        .scale = scale,
+        .dynamic_heads = tc.dynamic ? static_cast<std::uint32_t>(tc.heads) : 0U,
+        .owners = static_cast<std::uint8_t>(tc.owners),
+        .residual = 1};
+    std::vector<ir::TensorId> ksrcs{kx, ktaps, state_row, kcoeffs, ir::TensorId{}};
+    std::vector<ir::TensorId> vsrcs{vx, vtaps, state_row, vcoeffs, ir::TensorId{}};
+    for (std::uint64_t o = 0; o < tc.owners; ++o) {
+      ksrcs.push_back(khists[o]);
+      vsrcs.push_back(vhists[o]);
+    }
+    const auto k_conv = b.Fused(ir::FusedKind::kShortConv, ksrcs, sp)[0];
+    const auto v_conv = b.Fused(ir::FusedKind::kShortConv, vsrcs, sp)[0];
+    const auto v_norm =
+        b.RmsNorm(b.Reshape(v_conv, ir::ShapeOf({tc.head_dim, tc.heads, total})), kEps);
+    const auto k_clip =
+        b.Fused(ir::FusedKind::kL2Clip,
+                std::array{b.Reshape(k_conv, ir::ShapeOf({tc.head_dim, tc.heads, total}))},
+                ir::L2ClipParams{.threshold = kClip, .eps = kEps})[0];
+
+    const auto k_rows = b.Reshape(k_clip, ir::ShapeOf({width, total}));
+    const auto v_rows = b.Reshape(v_norm, ir::ShapeOf({width, total}));
+    const auto knb = b.tensor(k_rows).nb;
+    const auto vnb = b.tensor(v_rows).nb;
+    std::vector<ir::TensorId> kstored, vstored;
+    for (std::uint64_t o = 0; o < tc.owners; ++o) {
+      const auto sshape = ir::ShapeOf({width, tc.n});
+      const auto ks = b.View(k_rows, sshape, {knb[0], knb[1], knb[1] * tc.n, knb[1] * tc.n},
+                             o * tc.n * knb[1]);
+      const auto vs = b.View(v_rows, sshape, {vnb[0], vnb[1], vnb[1] * tc.n, vnb[1] * tc.n},
+                             o * tc.n * vnb[1]);
+      kstored.push_back(b.CacheStore(kcaches[o], ks, store_ids[o]));
+      vstored.push_back(b.CacheStore(vcaches[o], vs, store_ids[o]));
+    }
+    auto to_f32_flat = [&](ir::TensorId t) {
+      const ir::TensorId f = tc.cache_enc == Encoding::kF32 ? t : b.Convert(t, Encoding::kF32);
+      return b.Reshape(f, ir::ShapeOf({width * kCap}));
+    };
+    // Concatenate all caches (cast to F32) and updated histories into one output for verification.
+    ir::TensorId out = to_f32_flat(kstored[0]);
+    out = b.Concat(out, to_f32_flat(vstored[0]), 0);
+    out = b.Concat(out, b.Reshape(khists[0], ir::ShapeOf({hist_len * width})), 0);
+    out = b.Concat(out, b.Reshape(vhists[0], ir::ShapeOf({hist_len * width})), 0);
+    for (std::uint64_t o = 1; o < tc.owners; ++o) {
+      out = b.Concat(out, to_f32_flat(kstored[o]), 0);
+      out = b.Concat(out, to_f32_flat(vstored[o]), 0);
+      out = b.Concat(out, b.Reshape(khists[o], ir::ShapeOf({hist_len * width})), 0);
+      out = b.Concat(out, b.Reshape(vhists[o], ir::ShapeOf({hist_len * width})), 0);
+    }
+    b.Output(out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    const auto kx_v = rand_vec(width * total);
+    const auto vx_v = rand_vec(width * total);
+    const auto ktaps_v = rand_vec(tc.kernel * width);
+    const auto vtaps_v = rand_vec(tc.kernel * width);
+    const auto kcoeffs_v = tc.dynamic ? rand_vec(tc.kernel * tc.heads * total) : std::vector<float>{};
+    const auto vcoeffs_v = tc.dynamic ? rand_vec(tc.kernel * tc.heads * total) : std::vector<float>{};
+
+    Inputs bind;
+    bind.values.push_back({kx, kx_v});
+    bind.values.push_back({vx, vx_v});
+    bind.values.push_back({ktaps, ktaps_v});
+    bind.values.push_back({vtaps, vtaps_v});
+    bind.ints.push_back({state_row, {0}});
+    if (tc.dynamic) {
+      bind.values.push_back({kcoeffs, kcoeffs_v});
+      bind.values.push_back({vcoeffs, vcoeffs_v});
+    }
+    std::vector<std::vector<float>> kh_init, vh_init;
+    std::vector<std::vector<std::int64_t>> ids_init;
+    for (std::uint64_t o = 0; o < tc.owners; ++o) {
+      kh_init.push_back(rand_vec(hist_len * width));
+      vh_init.push_back(rand_vec(hist_len * width));
+      std::vector<std::int64_t> ids(tc.n);
+      for (std::uint64_t t = 0; t < tc.n; ++t) ids[t] = static_cast<std::int64_t>((o * 4 + t + 3) % kCap);
+      ids_init.push_back(ids);
+      bind.values.push_back({khists[o], kh_init[o]});
+      bind.values.push_back({vhists[o], vh_init[o]});
+      bind.values.push_back({kcaches[o], std::vector<float>(width * kCap, 0.0F)});
+      bind.values.push_back({vcaches[o], std::vector<float>(width * kCap, 0.0F)});
+      bind.ints.push_back({store_ids[o], ids});
+    }
+
+    auto res = RunWithRegistry(*graph, bind, Gpu::Instance().registry(), false);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_TRUE(res->lowered_implementations.contains("llmp.short_conv_kv_prep"))
+        << "seed=" << tc.seed;
+    EXPECT_FALSE(res->lowered_implementations.contains(std::string(kg::kShortConvName)))
+        << "seed=" << tc.seed;
+
+    // Compute FP32 CPU reference and compare every cache element and history element.
+    auto ref_side = [&](const std::vector<float>& x_v, const std::vector<float>& taps_v,
+                        const std::vector<float>& coeffs_v, std::vector<std::vector<float>> hists_v,
+                        bool is_clip) {
+      std::vector<std::vector<float>> caches_v(tc.owners, std::vector<float>(width * kCap, 0.0F));
+      for (std::uint64_t o = 0; o < tc.owners; ++o) {
+        for (std::uint64_t t = 0; t < tc.n; ++t) {
+          const std::uint64_t gt = o * tc.n + t;
+          std::vector<float> y(width, 0.0F);
+          for (std::uint64_t c = 0; c < width; ++c) {
+            const std::uint64_t h = c / tc.head_dim;
+            const float xv = x_v[gt * width + c];
+            float sum = 0.0F;
+            for (std::uint64_t j = 0; j < hist_len; ++j) {
+              float w = taps_v[c * tc.kernel + j];
+              if (tc.dynamic) w += coeffs_v[((gt * tc.heads + h) * tc.kernel) + (tc.kernel - 1 - j)];
+              sum = std::fma(w, hists_v[o][c * hist_len + j], sum);
+            }
+            float w_cur = taps_v[c * tc.kernel + hist_len];
+            if (tc.dynamic) w_cur += coeffs_v[((gt * tc.heads + h) * tc.kernel)];
+            sum = std::fma(w_cur, xv, sum);
+            sum += xv;
+            y[c] = sum * scale;
+            for (std::uint64_t j = 0; j + 1 < hist_len; ++j) {
+              hists_v[o][c * hist_len + j] = hists_v[o][c * hist_len + j + 1];
+            }
+            hists_v[o][c * hist_len + hist_len - 1] = xv;
+          }
+          for (std::uint64_t h = 0; h < tc.heads; ++h) {
+            double ss = 0.0;
+            for (std::uint64_t d = 0; d < tc.head_dim; ++d) {
+              const float v = y[h * tc.head_dim + d];
+              ss += static_cast<double>(v) * static_cast<double>(v);
+            }
+            const float inv =
+                is_clip ? (1.0F / std::max(1.0F, (std::sqrt(static_cast<float>(ss)) + kEps) / kClip))
+                        : (1.0F / std::sqrt(static_cast<float>(ss) / static_cast<float>(tc.head_dim) + kEps));
+            const std::uint64_t dst_row = static_cast<std::uint64_t>(ids_init[o][t]);
+            for (std::uint64_t d = 0; d < tc.head_dim; ++d) {
+              caches_v[o][dst_row * width + h * tc.head_dim + d] = y[h * tc.head_dim + d] * inv;
+            }
+          }
+        }
+      }
+      return std::pair{std::move(caches_v), std::move(hists_v)};
+    };
+    const auto [ref_kc, ref_kh] = ref_side(kx_v, ktaps_v, kcoeffs_v, kh_init, true);
+    const auto [ref_vc, ref_vh] = ref_side(vx_v, vtaps_v, vcoeffs_v, vh_init, false);
+
+    std::size_t off = 0;
+    const float cache_tol = tc.cache_enc == Encoding::kF16 ? 2e-3F : 1e-5F;
+    for (std::uint64_t o = 0; o < tc.owners; ++o) {
+      for (std::size_t i = 0; i < width * kCap; ++i) {
+        EXPECT_NEAR(res->device[off + i], ref_kc[o][i], cache_tol) << "K cache seed=" << tc.seed << " o=" << o << " i=" << i;
+      }
+      off += width * kCap;
+      for (std::size_t i = 0; i < width * kCap; ++i) {
+        EXPECT_NEAR(res->device[off + i], ref_vc[o][i], cache_tol) << "V cache seed=" << tc.seed << " o=" << o << " i=" << i;
+      }
+      off += width * kCap;
+      for (std::size_t i = 0; i < hist_len * width; ++i) {
+        EXPECT_FLOAT_EQ(res->device[off + i], ref_kh[o][i]) << "K hist seed=" << tc.seed << " o=" << o << " i=" << i;
+      }
+      off += hist_len * width;
+      for (std::size_t i = 0; i < hist_len * width; ++i) {
+        EXPECT_FLOAT_EQ(res->device[off + i], ref_vh[o][i]) << "V hist seed=" << tc.seed << " o=" << o << " i=" << i;
+      }
+      off += hist_len * width;
+    }
   }
 }
 

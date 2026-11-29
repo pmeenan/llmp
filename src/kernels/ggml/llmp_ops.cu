@@ -5482,6 +5482,282 @@ std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tens
   });
 }
 
+namespace {
+
+struct ShortConvPrepSideArgs {
+  const float* x = nullptr;
+  const float* taps = nullptr;
+  const float* coeffs = nullptr;
+  float* hists[kShortConvKvPrepMaxOwners] = {};
+  void* caches[kShortConvKvPrepMaxOwners] = {};
+  const void* ids[kShortConvKvPrepMaxOwners] = {};
+  std::int64_t cache_stride[kShortConvKvPrepMaxOwners] = {};
+  int width = 0;
+  int n = 0;
+  int owners = 0;
+  int kernel = 0;
+  int heads = 0;
+  int head_dim = 0;
+  float scale = 1.0f;
+  float post_eps = 0.0f;
+  float post_threshold = 0.0f;
+  std::uint8_t post_kind = 0;
+  bool dynamic = false;
+  bool residual = false;
+  bool dst_f32 = false;
+  bool ids_i32 = false;
+};
+
+struct ShortConvPrepArgs {
+  ShortConvPrepSideArgs side[kShortConvKvPrepMaxSides];
+};
+
+static_assert(sizeof(ShortConvPrepArgs) <= 4096);
+
+__device__ __forceinline__ float ComputeShortConv4(float xv, float4 w, float h0, float h1, float h2,
+                                                   float c0, float c1, float c2, float c3,
+                                                   bool dynamic, bool residual, float scale) {
+  float sum = 0.0f;
+  if (dynamic) {
+    sum = fmaf(w.x + c3, h0, sum);
+    sum = fmaf(w.y + c2, h1, sum);
+    sum = fmaf(w.z + c1, h2, sum);
+    sum = fmaf(w.w + c0, xv, sum);
+  } else {
+    sum = fmaf(w.x, h0, sum);
+    sum = fmaf(w.y, h1, sum);
+    sum = fmaf(w.z, h2, sum);
+    sum = fmaf(w.w, xv, sum);
+  }
+  if (residual) sum += xv;
+  return __fmul_rn(sum, scale);
+}
+
+__device__ __forceinline__ float PostOpScale(float ss, int head_dim, std::uint8_t post_kind,
+                                             float post_eps, float post_threshold) {
+  if (post_kind == static_cast<std::uint8_t>(ShortConvPostKind::kL2Clip)) {
+    const float over = fmaxf(1.0f, __fdiv_rn(sqrtf(ss) + post_eps, post_threshold));
+    return __fdiv_rn(1.0f, over);
+  }
+  if (post_kind == static_cast<std::uint8_t>(ShortConvPostKind::kRmsNorm)) {
+    return rsqrtf((ss / static_cast<float>(head_dim)) + post_eps);
+  }
+  return 1.0f;
+}
+
+__global__ void __launch_bounds__(32)
+    ShortConvKvPrepKernel(const __grid_constant__ ShortConvPrepArgs args) {
+  ggml_cuda_pdl_sync();
+  const ShortConvPrepSideArgs& s = args.side[blockIdx.y];
+  const int oh = static_cast<int>(blockIdx.x);
+  if (oh >= s.owners * s.heads) {
+    ggml_cuda_pdl_lc();
+    return;
+  }
+  const int o = oh / s.heads;
+  const int h = oh - (o * s.heads);
+  const int lane = static_cast<int>(threadIdx.x);
+  const std::int64_t base_t = static_cast<std::int64_t>(o) * s.n;
+
+  const bool fast_128_k4 =
+      s.head_dim == 128 && s.kernel == 4 &&
+      ((reinterpret_cast<std::uintptr_t>(s.x) & 15U) == 0U) &&
+      ((reinterpret_cast<std::uintptr_t>(s.taps) & 15U) == 0U) &&
+      (s.cache_stride[o] % 4 == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(s.caches[o]) & (s.dst_f32 ? 15U : 7U)) == 0U);
+
+  if (fast_128_k4) {
+    const int c_base = (h * 128) + (lane * 4);
+    float* hptr = s.hists[o] + (static_cast<std::int64_t>(c_base) * 3);
+    const float4* taps4 = reinterpret_cast<const float4*>(s.taps) + c_base;
+    const float4 w0 = taps4[0];
+    const float4 w1 = taps4[1];
+    const float4 w2 = taps4[2];
+    const float4 w3 = taps4[3];
+    float h0_0 = hptr[0], h0_1 = hptr[1], h0_2 = hptr[2];
+    float h1_0 = hptr[3], h1_1 = hptr[4], h1_2 = hptr[5];
+    float h2_0 = hptr[6], h2_1 = hptr[7], h2_2 = hptr[8];
+    float h3_0 = hptr[9], h3_1 = hptr[10], h3_2 = hptr[11];
+
+    for (int t = 0; t < s.n; ++t) {
+      const std::int64_t gt = base_t + t;
+      const float4 xv =
+          reinterpret_cast<const float4*>(s.x + (gt * s.width) + (h * 128))[lane];
+      float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+      if (s.dynamic) {
+        const float* crow = s.coeffs + (((gt * s.heads) + h) * 4);
+        c0 = crow[0];
+        c1 = crow[1];
+        c2 = crow[2];
+        c3 = crow[3];
+      }
+      float y0 = ComputeShortConv4(xv.x, w0, h0_0, h0_1, h0_2, c0, c1, c2, c3, s.dynamic,
+                                   s.residual, s.scale);
+      float y1 = ComputeShortConv4(xv.y, w1, h1_0, h1_1, h1_2, c0, c1, c2, c3, s.dynamic,
+                                   s.residual, s.scale);
+      float y2 = ComputeShortConv4(xv.z, w2, h2_0, h2_1, h2_2, c0, c1, c2, c3, s.dynamic,
+                                   s.residual, s.scale);
+      float y3 = ComputeShortConv4(xv.w, w3, h3_0, h3_1, h3_2, c0, c1, c2, c3, s.dynamic,
+                                   s.residual, s.scale);
+      h0_0 = h0_1;
+      h0_1 = h0_2;
+      h0_2 = xv.x;
+      h1_0 = h1_1;
+      h1_1 = h1_2;
+      h1_2 = xv.y;
+      h2_0 = h2_1;
+      h2_1 = h2_2;
+      h2_2 = xv.z;
+      h3_0 = h3_1;
+      h3_1 = h3_2;
+      h3_2 = xv.w;
+
+      if (s.post_kind != static_cast<std::uint8_t>(ShortConvPostKind::kNone)) {
+        const float ss = WarpSum32((y0 * y0) + (y1 * y1) + (y2 * y2) + (y3 * y3));
+        const float inv = PostOpScale(ss, 128, s.post_kind, s.post_eps, s.post_threshold);
+        y0 *= inv;
+        y1 *= inv;
+        y2 *= inv;
+        y3 *= inv;
+      }
+
+      const std::int64_t dst_row =
+          s.ids_i32 ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(s.ids[o])[t])
+                    : static_cast<const std::int64_t*>(s.ids[o])[t];
+      if (t + 1 == s.n) ggml_cuda_pdl_lc();
+      if (s.dst_f32) {
+        float* dst = static_cast<float*>(s.caches[o]) + (dst_row * s.cache_stride[o]) + (h * 128);
+        reinterpret_cast<float4*>(dst)[lane] = make_float4(y0, y1, y2, y3);
+      } else {
+        half* dst = static_cast<half*>(s.caches[o]) + (dst_row * s.cache_stride[o]) + (h * 128);
+        const half2 h01 = make_half2(ggml_cuda_cast<half>(y0), ggml_cuda_cast<half>(y1));
+        const half2 h23 = make_half2(ggml_cuda_cast<half>(y2), ggml_cuda_cast<half>(y3));
+        uint2 packed;
+        memcpy(&packed.x, &h01, 4);
+        memcpy(&packed.y, &h23, 4);
+        reinterpret_cast<uint2*>(dst)[lane] = packed;
+      }
+    }
+    hptr[0] = h0_0;
+    hptr[1] = h0_1;
+    hptr[2] = h0_2;
+    hptr[3] = h1_0;
+    hptr[4] = h1_1;
+    hptr[5] = h1_2;
+    hptr[6] = h2_0;
+    hptr[7] = h2_1;
+    hptr[8] = h2_2;
+    hptr[9] = h3_0;
+    hptr[10] = h3_1;
+    hptr[11] = h3_2;
+    return;
+  }
+
+  // General path: arbitrary kernel (2..8) and head_dim (1..512), zero stack spills.
+  __shared__ float smem_y[512];
+  const int hist_len = s.kernel - 1;
+  for (int t = 0; t < s.n; ++t) {
+    const std::int64_t gt = base_t + t;
+    const float* crow = s.dynamic ? (s.coeffs + (((gt * s.heads) + h) * s.kernel)) : nullptr;
+    float ss = 0.0f;
+    for (int d = lane; d < s.head_dim; d += 32) {
+      const int c = (h * s.head_dim) + d;
+      const float xv = s.x[(gt * s.width) + c];
+      const float* tap_row = s.taps + (static_cast<std::int64_t>(c) * s.kernel);
+      float* hist = s.hists[o] + (static_cast<std::int64_t>(c) * hist_len);
+      float sum = 0.0f;
+      if (s.dynamic) {
+        for (int j = 0; j < hist_len; ++j) {
+          sum = fmaf(tap_row[j] + crow[s.kernel - 1 - j], hist[j], sum);
+        }
+        sum = fmaf(tap_row[hist_len] + crow[0], xv, sum);
+      } else {
+        for (int j = 0; j < hist_len; ++j) {
+          sum = fmaf(tap_row[j], hist[j], sum);
+        }
+        sum = fmaf(tap_row[hist_len], xv, sum);
+      }
+      if (s.residual) sum += xv;
+      const float y = __fmul_rn(sum, s.scale);
+      for (int j = 0; j < hist_len - 1; ++j) hist[j] = hist[j + 1];
+      hist[hist_len - 1] = xv;
+      ss += y * y;
+      smem_y[d] = y;
+    }
+    float inv = 1.0f;
+    if (s.post_kind != static_cast<std::uint8_t>(ShortConvPostKind::kNone)) {
+      inv = PostOpScale(WarpSum32(ss), s.head_dim, s.post_kind, s.post_eps, s.post_threshold);
+    }
+    const std::int64_t dst_row =
+        s.ids_i32 ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(s.ids[o])[t])
+                  : static_cast<const std::int64_t*>(s.ids[o])[t];
+    if (t + 1 == s.n) ggml_cuda_pdl_lc();
+    for (int d = lane; d < s.head_dim; d += 32) {
+      const float v = smem_y[d] * inv;
+      const int c = (h * s.head_dim) + d;
+      if (s.dst_f32) {
+        static_cast<float*>(s.caches[o])[(dst_row * s.cache_stride[o]) + c] = v;
+      } else {
+        static_cast<half*>(s.caches[o])[(dst_row * s.cache_stride[o]) + c] =
+            ggml_cuda_cast<half>(v);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunShortConvKvPrep(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes) {
+  std::array<const ggml_tensor*, kShortConvKvPrepMaxNodes> cnodes{};
+  if (nodes.size() > cnodes.size()) return CheckShortConvKvPrep({});
+  for (std::size_t i = 0; i < nodes.size(); ++i) cnodes[i] = nodes[i];
+  const auto cspan = std::span<const ggml_tensor* const>(cnodes.data(), nodes.size());
+  if (auto checked = CheckShortConvKvPrep(cspan); !checked) return checked;
+  auto parsed = ParseShortConvKvPrep(cspan);
+  if (!parsed) return std::unexpected(parsed.error());
+  const ShortConvKvPrepSpec spec = *parsed;
+
+  ShortConvPrepArgs args{};
+  unsigned max_blocks_x = 0;
+  for (int s = 0; s < spec.sides; ++s) {
+    const ShortConvKvPrepSide& src = spec.side[static_cast<std::size_t>(s)];
+    ShortConvPrepSideArgs& dst = args.side[static_cast<std::size_t>(s)];
+    dst.x = static_cast<const float*>(src.x->data);
+    dst.taps = static_cast<const float*>(src.taps->data);
+    dst.coeffs = src.coeffs != nullptr ? static_cast<const float*>(src.coeffs->data) : nullptr;
+    dst.width = src.width;
+    dst.n = src.n;
+    dst.owners = src.owners;
+    dst.kernel = src.kernel;
+    dst.heads = src.heads;
+    dst.head_dim = src.head_dim;
+    dst.scale = src.scale;
+    dst.post_eps = src.post_eps;
+    dst.post_threshold = src.post_threshold;
+    dst.post_kind = static_cast<std::uint8_t>(src.post_kind);
+    dst.dynamic = src.dynamic;
+    dst.residual = src.residual;
+    dst.dst_f32 = src.dst_f32;
+    dst.ids_i32 = src.ids_i32;
+    const std::size_t dst_elem = src.dst_f32 ? sizeof(float) : sizeof(half);
+    for (int o = 0; o < src.owners; ++o) {
+      const auto oi = static_cast<std::size_t>(o);
+      dst.hists[oi] = static_cast<float*>(src.hists[oi]->data);
+      dst.caches[oi] = src.caches[oi]->data;
+      dst.ids[oi] = src.ids[oi]->data;
+      dst.cache_stride[oi] = static_cast<std::int64_t>(src.caches[oi]->nb[1] / dst_elem);
+    }
+    max_blocks_x = std::max(max_blocks_x, static_cast<unsigned>(src.owners * src.heads));
+  }
+  const unsigned sides = static_cast<unsigned>(spec.sides);
+  return launch.Run(base::Bytes(0), [args, max_blocks_x, sides](ggml_backend_cuda_context& ctx) {
+    const auto params = ggml_cuda_kernel_launch_params(dim3(max_blocks_x, sides), dim3(32), 0,
+                                                       ctx.stream());
+    ggml_cuda_kernel_launch(ShortConvKvPrepKernel, params, args);
+  });
+}
+
 std::expected<void, KernelFailure> RunCausalMask(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckCausalMask(node); !checked) return checked;
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
