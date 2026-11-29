@@ -6758,7 +6758,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         };
         bool disjoint = !same_storage(ng, st_step->src[0]) && !same_storage(ng, st_step->src[1]) &&
                         !same_storage(ng, st_step->src[2]);
-        const int owners = LlmpOpInt(st_step, 1);
+        const int owners = LlmpOpInt(st_step, 0);
         for (int o = 0; disjoint && o < owners; ++o) {
           const ggml_tensor* st = st_step->src[3 + o];
           disjoint = !same_storage(ng, st) && !same_storage(st, ng->src[1]) &&
