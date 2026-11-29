@@ -2577,6 +2577,153 @@ void Bf16SiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t i
   }
 }
 
+// Two small BF16/F16 sibling prefill projections sharing one large dense
+// BF16/F16 input (e.g. GDN alpha and beta reading a 40 MB normed activation)
+// stacked into one Concat(w0, w1, dim=1) + MatMul + two Cont(View) outputs so
+// the large input is read from DRAM once instead of twice.
+std::optional<Match> Bf16StackedSiblingsMatch(const MatchContext& c, NodeId anchor) {
+  const auto& first = c.node(anchor);
+  if (first.key != Prim(Op::kMatMul) || c.taken(anchor) || c.view().row_invariant() ||
+      first.nsrc != 2 || first.nout != 1) {
+    return std::nullopt;
+  }
+  const auto p0 = first.Params<ir::ProductParams>();
+  if ((p0.accumulate != ir::Accumulate::kDefault && p0.accumulate != ir::Accumulate::kF32) ||
+      p0.hint != ir::ProductHint::kNone || p0.arithmetic == ir::ProductArithmetic::kTf32F32 ||
+      p0.reserved != decltype(p0.reserved){} ||
+      p0.arithmetic_reserved != decltype(p0.arithmetic_reserved){}) {
+    return std::nullopt;
+  }
+  const TensorId x = first.src[1];
+  const auto& xd = c.tensor(x);
+  const auto enc = xd.format.encoding;
+  if ((enc != format::Encoding::kBF16 && enc != format::Encoding::kF16) ||
+      xd.format.layout != format::Layout::kDense || !ir::IsContiguous(xd) || xd.ne(0) == 0 ||
+      xd.ne(1) < 256 || xd.ne(2) != 1 || xd.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const TensorId w0 = first.src[0];
+  const auto& w0d = c.tensor(w0);
+  if (w0d.format.encoding != enc || w0d.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(w0d) || w0d.ne(0) != xd.ne(0) || w0d.ne(1) == 0 || w0d.ne(2) != 1 ||
+      w0d.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const auto& out0d = c.tensor(first.out[0]);
+  if (out0d.format.encoding != format::Encoding::kF32 ||
+      out0d.format.layout != format::Layout::kDense || !ir::IsContiguous(out0d)) {
+    return std::nullopt;
+  }
+  const std::uint64_t k = xd.ne(0);
+  const std::uint64_t rows = xd.ne(1);
+  const TensorId x_root = c.graph().root(x);
+  const TensorId w0_root = c.graph().root(w0);
+  for (const NodeId reader : c.readers(x)) {
+    if (reader <= anchor || c.taken(reader)) continue;
+    const auto& second = c.node(reader);
+    if (second.key != Prim(Op::kMatMul) || second.nsrc != 2 || second.nout != 1 ||
+        second.src[1] != x) {
+      continue;
+    }
+    const auto p1 = second.Params<ir::ProductParams>();
+    if (p1.hint != p0.hint || p1.arithmetic != p0.arithmetic || p1.accumulate != p0.accumulate ||
+        p1.reserved != p0.reserved || p1.arithmetic_reserved != p0.arithmetic_reserved) {
+      continue;
+    }
+    const TensorId w1 = second.src[0];
+    const auto& w1d = c.tensor(w1);
+    const auto& out1d = c.tensor(second.out[0]);
+    if (w1d.format.encoding != enc || w1d.format.layout != format::Layout::kDense ||
+        !ir::IsContiguous(w1d) || w1d.ne(0) != k || w1d.ne(1) == 0 || w1d.ne(2) != 1 ||
+        w1d.ne(3) != 1 || out1d.format.encoding != format::Encoding::kF32 ||
+        out1d.format.layout != format::Layout::kDense || !ir::IsContiguous(out1d)) {
+      continue;
+    }
+    const std::uint64_t n_tot = w0d.ne(1) + w1d.ne(1);
+    // Bandwidth crossover: saving one read of x (2*K*rows bytes) must exceed
+    // 2x the weight Concat (4*K*N_tot bytes) + output Cont (8*N_tot*rows bytes)
+    // traffic, i.e. K*rows >= 2*N_tot*(K + 2*rows).
+    if (n_tot > 256 || k * rows < 2U * n_tot * (k + 2U * rows)) {
+      continue;
+    }
+    const TensorId w1_root = c.graph().root(w1);
+    bool write_clash = false;
+    for (std::uint32_t i = anchor.v + 1; i < reader.v; ++i) {
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
+        if (root == x_root || root == w0_root || root == w1_root) write_clash = true;
+      });
+      if (write_clash) break;
+    }
+    if (write_clash) continue;
+    if (std::ranges::any_of(c.readers(first.out[0]), [&](NodeId r) { return r < reader; })) {
+      continue;
+    }
+    Match match;
+    match.nodes = {anchor, reader};
+    if (!KeepsOrder(c, match)) continue;
+    ir::TensorDesc w01d;
+    w01d.format.encoding = enc;
+    w01d.format.layout = format::Layout::kDense;
+    w01d.format.shape = ir::ShapeOf({k, n_tot});
+    w01d.nb = ir::NaturalStrides(w01d.format);
+    ir::TensorDesc y01d;
+    y01d.format.encoding = format::Encoding::kF32;
+    y01d.format.layout = format::Layout::kDense;
+    y01d.format.shape = ir::ShapeOf({n_tot, rows});
+    y01d.nb = ir::NaturalStrides(y01d.format);
+    ir::TensorDesc v0d;
+    v0d.format.encoding = format::Encoding::kF32;
+    v0d.format.layout = format::Layout::kDense;
+    v0d.format.shape = ir::ShapeOf({w0d.ne(1), rows});
+    v0d.nb = {4U, n_tot * 4U, n_tot * rows * 4U, n_tot * rows * 4U};
+    ir::TensorDesc v1d = v0d;
+    v1d.format.shape = ir::ShapeOf({w1d.ne(1), rows});
+    const std::array<const ir::TensorDesc*, 2> cat_src{&w0d, &w1d};
+    const std::array<const ir::TensorDesc*, 1> cat_out{&w01d};
+    const std::array<const ir::TensorDesc*, 2> mm_src{&w01d, &xd};
+    const std::array<const ir::TensorDesc*, 1> mm_out{&y01d};
+    const std::array<const ir::TensorDesc*, 1> c0_src{&v0d};
+    const std::array<const ir::TensorDesc*, 1> c0_out{&out0d};
+    const std::array<const ir::TensorDesc*, 1> c1_src{&v1d};
+    const std::array<const ir::TensorDesc*, 1> c1_out{&out1d};
+    if (!c.view().NextCandidate(Prim(Op::kConcat), cat_src, cat_out,
+                                ir::ToBytes(ir::ConcatParams{.dim = 1}), std::nullopt) ||
+        !c.view().NextCandidate(Prim(Op::kMatMul), mm_src, mm_out, ir::ToBytes(p0), std::nullopt) ||
+        !c.view().NextCandidate(Prim(Op::kCont), c0_src, c0_out, {}, std::nullopt) ||
+        !c.view().NextCandidate(Prim(Op::kCont), c1_src, c1_out, {}, std::nullopt)) {
+      continue;
+    }
+    match.sources = {w0, w1, x};
+    match.params = ir::ToBytes(p0);
+    return match;
+  }
+  return std::nullopt;
+}
+
+void Bf16StackedSiblingsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  if (index + 1 != m.nodes.size()) return;
+  const auto& first = c.original().node(m.nodes[0]);
+  const auto& second = c.original().node(m.nodes[1]);
+  ContextOf(c, second);
+  ir::ProductParams p0{};
+  std::memcpy(&p0, m.params.data(), sizeof(p0));
+  const TensorId w0 = c.Map(m.sources[0]);
+  const TensorId w1 = c.Map(m.sources[1]);
+  const TensorId x = c.Map(m.sources[2]);
+  const std::uint64_t n0 = c.original().tensor(first.src[0]).ne(1);
+  const std::uint64_t n1 = c.original().tensor(second.src[0]).ne(1);
+  const std::uint64_t n_tot = n0 + n1;
+  const std::uint64_t rows = c.original().tensor(first.src[1]).ne(1);
+  const TensorId w01 = c.builder().Concat(w0, w1, 1);
+  const TensorId y01 = c.builder().MatMul(w01, x, p0);
+  const std::array<std::uint64_t, 4> strides{4U, n_tot * 4U, n_tot * rows * 4U, n_tot * rows * 4U};
+  const TensorId o0 = c.builder().Cont(c.builder().View(y01, ir::ShapeOf({n0, rows}), strides, 0U));
+  const TensorId o1 =
+      c.builder().Cont(c.builder().View(y01, ir::ShapeOf({n1, rows}), strides, n0 * 4U));
+  c.Set(first.out[0], o0);
+  c.Set(second.out[0], o1);
+}
+
 // Two or three trellis sibling decode projections sharing one F16 input
 // (e.g. Q/K/V or small/mid gate/up) merged into one FusedKind::kPreparedProducts
 // launch (column-sliced multi-GEMM).
@@ -2696,8 +2843,6 @@ struct RmsNormPrepareDetail final : MatchDetail {
   NodeId norm_id{};
   NodeId prep_id{};
   std::vector<NodeId> bf16_convs;
-  std::array<NodeId, 2> bf16_projs{};
-  bool fused_bf16_projs = false;
 };
 
 template <const RmsNormPrepareKind& K>
@@ -2764,91 +2909,6 @@ std::optional<Match> RmsNormPrepareMatch(const MatchContext& c, NodeId anchor) {
     // Verify no write clash on x or w before bf16_convs (the norm runs at norm_id).
     norm_bf16 = true;
   }
-  // If every reader of the BF16-converted norm output is one of exactly two
-  // small BF16 MatMuls (e.g. GDN alpha/beta, N0+N1 <= 128, prefill rows >= 64),
-  // fuse them into kRmsNormPrepareFp8 so the 40 MB BF16 normed buffer is never
-  // written or read.
-  if (K.fused == FusedKind::kRmsNormPrepareFp8 && norm_bf16 && xd.ne(1) >= 64) {
-    std::vector<NodeId> projs;
-    bool ok = true;
-    for (const NodeId conv_id : bf16_convs) {
-      const TensorId ct = c.node(conv_id).out[0];
-      if (c.external(ct)) {
-        ok = false;
-        break;
-      }
-      for (const NodeId r : c.readers(ct)) {
-        const auto& rn = c.node(r);
-        if (c.taken(r) || rn.key != Prim(Op::kMatMul) || rn.nsrc != 2 || rn.src[1] != ct) {
-          ok = false;
-          break;
-        }
-        const auto rp = rn.Params<ir::ProductParams>();
-        if ((rp.accumulate != ir::Accumulate::kDefault && rp.accumulate != ir::Accumulate::kF32) ||
-            rp.hint != ir::ProductHint::kNone || rp.arithmetic == ir::ProductArithmetic::kTf32F32) {
-          ok = false;
-          break;
-        }
-        const auto& rw = c.tensor(rn.src[0]);
-        const auto& ro = c.tensor(rn.out[0]);
-        if (rw.format.encoding != format::Encoding::kBF16 ||
-            rw.format.layout != format::Layout::kDense || !ir::IsContiguous(rw) ||
-            rw.ne(0) != xd.ne(0) || rw.ne(1) == 0 || rw.ne(1) % 8 != 0 || rw.ne(2) != 1 ||
-            rw.ne(3) != 1 || ro.format.encoding != format::Encoding::kF32 ||
-            ro.format.layout != format::Layout::kDense || !ir::IsContiguous(ro) ||
-            c.graph().producer(rn.src[0]) >= norm_id) {
-          ok = false;
-          break;
-        }
-        projs.push_back(r);
-      }
-      if (!ok) break;
-    }
-    if (ok && projs.size() == 2 && projs[0] != projs[1]) {
-      const auto& p0 = c.node(projs[0]);
-      const auto& p1 = c.node(projs[1]);
-      const TensorId w0 = p0.src[0];
-      const TensorId w1 = p1.src[0];
-      const auto& w0d = c.tensor(w0);
-      const auto& w1d = c.tensor(w1);
-      const NodeId max_p = std::max(projs[0], projs[1]);
-      bool write_clash = false;
-      for (std::uint32_t i = norm_id.v + 1; i < max_p.v; ++i) {
-        ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
-          if (root == c.graph().root(x) || root == c.graph().root(w) ||
-              root == c.graph().root(w0) || root == c.graph().root(w1))
-            write_clash = true;
-        });
-        if (write_clash) break;
-      }
-      if (!write_clash && w0d.ne(1) + w1d.ne(1) <= 128) {
-        const ir::NormPrepareParams projs_params{
-            .eps = norm.Params<ir::NormParams>().eps, .emit_norm = false, .norm_bf16 = false};
-        const std::array<const ir::TensorDesc*, 4> src4{&xd, &wd, &w0d, &w1d};
-        const std::array<const ir::TensorDesc*, 3> out3{&c.tensor(payload), &c.tensor(p0.out[0]),
-                                                        &c.tensor(p1.out[0])};
-        if (c.view().NextCandidate(ir::Fused(K.fused), src4, out3, ir::ToBytes(projs_params),
-                                   std::nullopt)) {
-          Match mp;
-          mp.nodes = {norm_id, anchor, projs[0], projs[1]};
-          mp.nodes.insert(mp.nodes.end(), bf16_convs.begin(), bf16_convs.end());
-          std::ranges::sort(mp.nodes);
-          if (KeepsOrder(c, mp)) {
-            auto detail = std::make_shared<RmsNormPrepareDetail>();
-            detail->norm_id = norm_id;
-            detail->prep_id = anchor;
-            detail->bf16_convs = bf16_convs;
-            detail->bf16_projs = {projs[0], projs[1]};
-            detail->fused_bf16_projs = true;
-            mp.sources = {x, w, w0, w1};
-            mp.params = ir::ToBytes(projs_params);
-            mp.detail = std::move(detail);
-            return mp;
-          }
-        }
-      }
-    }
-  }
   const ir::NormPrepareParams params{
       .eps = norm.Params<ir::NormParams>().eps, .emit_norm = emit_norm, .norm_bf16 = norm_bf16};
   ir::TensorDesc norm_out = c.tensor(y);
@@ -2901,19 +2961,6 @@ void RmsNormPrepareRewrite(RewriteContext& c, const Match& m, std::size_t index)
   ContextOf(c, norm);
   ir::NormPrepareParams params{};
   std::memcpy(&params, m.params.data(), sizeof(params));
-  if (detail.fused_bf16_projs) {
-    const std::array source{c.Map(m.sources[0]), c.Map(m.sources[1]), c.Map(m.sources[2]),
-                            c.Map(m.sources[3])};
-    const auto outs = c.builder().FusedBytes(K.fused, source, m.params, {});
-    c.Set(prep.out[0], outs[0]);
-    c.Set(c.original().node(detail.bf16_projs[0]).out[0], outs[1]);
-    c.Set(c.original().node(detail.bf16_projs[1]).out[0], outs[2]);
-    c.Set(norm.out[0], c.Map(m.sources[0]));
-    for (const NodeId conv_id : detail.bf16_convs) {
-      c.Set(c.original().node(conv_id).out[0], c.Map(m.sources[0]));
-    }
-    return;
-  }
   const std::array source{c.Map(m.sources[0]), c.Map(m.sources[1])};
   const auto outs = c.builder().FusedBytes(K.fused, source, m.params, {});
   c.Set(prep.out[0], outs[0]);
@@ -5165,6 +5212,13 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &Bf16SiblingProductsRewrite,
             .round = 2},
+    Pattern{.name = "bf16_stacked_siblings",
+            .result = ir::Primitive(Op::kMatMul),
+            .anchors = kProductAnchors,
+            .match = &Bf16StackedSiblingsMatch,
+            .own_checks = true,
+            .rewrite = &Bf16StackedSiblingsRewrite,
+            .round = 4},
     Pattern{.name = "rms_norm_prepare_fp8",
             .result = ir::Fused(FusedKind::kRmsNormPrepareFp8),
             .anchors = kFusedAnchors,
@@ -6001,8 +6055,9 @@ std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
   auto current = ApplyRoundDropping(graph, view, shape, state_spans, 0, preserve, table);
   if (!current) return current;
   // Round 2 consumes explicit arithmetic sealed and qualified by round 1;
-  // round 3 fuses rms_norm_mul into round 2's prepare_fp8_rows.
-  for (std::uint8_t round = 1; round <= 3; ++round) {
+  // round 3 fuses rms_norm_mul into round 2's prepare_fp8_rows;
+  // round 4 stacks small BF16/F16 prefill siblings sharing round 3's norm output.
+  for (std::uint8_t round = 1; round <= 4; ++round) {
     if (std::ranges::none_of(table, [&](const Pattern& p) {
           return p.kind == PatternKind::kRewrite && p.round == round &&
                  !Disabled(view.policy(), p.name);

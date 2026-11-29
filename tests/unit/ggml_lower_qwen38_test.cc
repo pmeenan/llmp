@@ -3710,8 +3710,8 @@ TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {
     std::uint64_t padding;
   };
   const std::array cases{Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 1, 3},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 2, 7},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 4, 7},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 2, 15},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 4, 15},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 5, 7},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 8, 7},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 9, 31},

@@ -820,47 +820,54 @@ __device__ __forceinline__ void Decode16(const uint4 q, float out[16]) {
   }
 }
 
-__device__ __forceinline__ std::uint64_t MakeL2EvictFirstPolicy() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  std::uint64_t policy = 0ULL;
-  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-  return policy;
-#else
-  return 0ULL;
-#endif
-}
+struct alignas(32) Mxfp8Block32 {
+  std::uint32_t w[8];
+};
 
-__device__ __forceinline__ uint4 LoadNoAllocEvictFirst128(const uint4* ptr, std::uint64_t policy) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  uint4 out;
-  asm volatile(
-      "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 "
-      "{%0, %1, %2, %3}, [%4], %5;"
-      : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
-      : "l"(ptr), "l"(policy));
-  return out;
+__device__ __forceinline__ Mxfp8Block32 LoadMxfp8Block32(const std::uint8_t* ptr, bool aligned32) {
+  Mxfp8Block32 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  if (aligned32) {
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(out.w[0]), "=r"(out.w[1]), "=r"(out.w[2]), "=r"(out.w[3]), "=r"(out.w[4]),
+          "=r"(out.w[5]), "=r"(out.w[6]), "=r"(out.w[7])
+        : "l"(ptr));
+    return out;
+  }
 #else
-  (void)policy;
-  return __ldg(ptr);
+  (void)aligned32;
 #endif
+  const auto* p = reinterpret_cast<const uint4*>(ptr);
+  const uint4 a = __ldg(p);
+  const uint4 b = __ldg(p + 1);
+  out.w[0] = a.x;
+  out.w[1] = a.y;
+  out.w[2] = a.z;
+  out.w[3] = a.w;
+  out.w[4] = b.x;
+  out.w[5] = b.y;
+  out.w[6] = b.z;
+  out.w[7] = b.w;
+  return out;
 }
 
 // kRows output rows a warp, each row's arithmetic the one-row-a-warp
-// product's: lane l takes the row's 16-code vectors l, l + 32, ...; each
-// vector is half of one 32-code block, so its dot product is scaled by its
-// block's scale before it joins the lane's sum; then the warp sums. A lane
-// loads its vectors of x once for the warp's rows, so several columns cost
-// less L1 traffic (a speculative verify's rows); the outputs do not depend
-// on kRows.
+// product's: lane l takes the row's 32-code MXFP8 blocks l, l + 32, ...; each
+// 32-byte block has one E8m0 scale, so its 32-term dot product is scaled once
+// before it joins the lane's sum; then the warp sums. A lane loads its vectors
+// of x once for the warp's rows, so several columns cost less L1 traffic (a
+// speculative verify's rows); the outputs do not depend on kRows or kColumns.
 //
 // Launched as a programmatic dependent (PDL, as DeepSeek's llmp.vecq): the
-// weights depend on no earlier kernel, so each lane's first vector of its
-// rows is loaded into registers while the kernel before drains; it then waits
-// for that kernel before reading x, and lets the next launch once its
+// weights depend on no earlier kernel, so each lane's first 32-byte block of
+// its rows is loaded into registers while the kernel before drains; it then
+// waits for that kernel before reading x, and lets the next launch once its
 // weights are read. (x and y are not __restrict__: PDL and restrict are
 // mutually exclusive, GGML's GGML_CUDA_RESTRICT.)
 template <int kColumns, int kRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32, (kColumns <= 4 && kRows <= 2 ? 6 : 1))
+__global__ void __launch_bounds__(kWarps * 32, (kWarps == 4 && kColumns <= 4 ? 4 : 1))
     Mxfp8Gemv(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
               const float* x, float* y, int n, int k, int x_stride, bool atoms) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
@@ -870,20 +877,18 @@ __global__ void __launch_bounds__(kWarps * 32, (kColumns <= 4 && kRows <= 2 ? 6 
     return;
   }
   const int rows = min(kRows, n - row0);
-  const int vectors = k / 16;
   const int blocks = k / 32;
-  const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
-  uint4 cur_q[kRows];
+  const bool aligned32 = (reinterpret_cast<std::uintptr_t>(codes) & 31U) == 0U;
+  Mxfp8Block32 cur_q[kRows];
   std::uint8_t cur_s[kRows];
-  if (lane < vectors) {
+  if (lane < blocks) {
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
       // A short last group rereads its last row (not written).
       const int row = row0 + min(r, rows - 1);
       const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
-      cur_q[r] = LoadNoAllocEvictFirst128(
-          reinterpret_cast<const uint4*>(w + (static_cast<std::int64_t>(lane) * 16)), evict_policy);
-      cur_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, lane / 2, blocks, atoms));
+      cur_q[r] = LoadMxfp8Block32(w + (static_cast<std::int64_t>(lane) * 32), aligned32);
+      cur_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, lane, blocks, atoms));
     }
   }
   ggml_cuda_pdl_sync();
@@ -895,66 +900,149 @@ __global__ void __launch_bounds__(kWarps * 32, (kColumns <= 4 && kRows <= 2 ? 6 
       sum[r][c] = 0.0f;
     }
   }
-  for (int v = lane; v < vectors; v += 32) {
-    const int next_v = v + 32;
-    uint4 nxt_q[kRows];
-    std::uint8_t nxt_s[kRows];
-    if (next_v < vectors) {
+  for (int b = lane; b < blocks; b += 32) {
+    const int next_b = b + 32;
+    if constexpr (kRows <= 2 && kColumns <= 4) {
+      Mxfp8Block32 nxt_q[kRows];
+      std::uint8_t nxt_s[kRows];
+      if (next_b < blocks) {
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        const int row = row0 + min(r, rows - 1);
-        const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
-        nxt_q[r] = LoadNoAllocEvictFirst128(
-            reinterpret_cast<const uint4*>(w + (static_cast<std::int64_t>(next_v) * 16)),
-            evict_policy);
-        nxt_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, next_v / 2, blocks, atoms));
-      }
-    }
-    float dot[kRows][kColumns];
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        dot[r][c] = 0.0f;
-      }
-    }
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      float4 xq[kColumns];
-#pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        const float4* xv = reinterpret_cast<const float4*>(
-            x + (static_cast<std::int64_t>(c) * x_stride) + (v * 16));
-        xq[c] = xv[q];
-      }
-#pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        const std::uint32_t word =
-            q == 0 ? cur_q[r].x : (q == 1 ? cur_q[r].y : (q == 2 ? cur_q[r].z : cur_q[r].w));
-        const float2 lo = E4m3x2(static_cast<std::uint16_t>(word & 0xffffu));
-        const float2 hi = E4m3x2(static_cast<std::uint16_t>(word >> 16));
-#pragma unroll
-        for (int c = 0; c < kColumns; ++c) {
-          dot[r][c] = fmaf(lo.x, xq[c].x, dot[r][c]);
-          dot[r][c] = fmaf(lo.y, xq[c].y, dot[r][c]);
-          dot[r][c] = fmaf(hi.x, xq[c].z, dot[r][c]);
-          dot[r][c] = fmaf(hi.y, xq[c].w, dot[r][c]);
+        for (int r = 0; r < kRows; ++r) {
+          const int row = row0 + min(r, rows - 1);
+          const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
+          nxt_q[r] = LoadMxfp8Block32(w + (static_cast<std::int64_t>(next_b) * 32), aligned32);
+          nxt_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, next_b, blocks, atoms));
         }
       }
-    }
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      const float scale = E8m0(cur_s[r]);
-#pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        sum[r][c] = fmaf(dot[r][c], scale, sum[r][c]);
-      }
-    }
-    if (next_v < vectors) {
+      float dot[kRows][kColumns];
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
-        cur_q[r] = nxt_q[r];
-        cur_s[r] = nxt_s[r];
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          dot[r][c] = 0.0f;
+        }
+      }
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        float4 xq[kColumns];
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          const float4* xv = reinterpret_cast<const float4*>(
+              x + (static_cast<std::int64_t>(c) * x_stride) + (b * 32));
+          xq[c] = xv[q];
+        }
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          const std::uint32_t word = cur_q[r].w[q];
+          const float2 lo = E4m3x2(static_cast<std::uint16_t>(word & 0xffffu));
+          const float2 hi = E4m3x2(static_cast<std::uint16_t>(word >> 16));
+#pragma unroll
+          for (int c = 0; c < kColumns; ++c) {
+            dot[r][c] = fmaf(lo.x, xq[c].x, dot[r][c]);
+            dot[r][c] = fmaf(lo.y, xq[c].y, dot[r][c]);
+            dot[r][c] = fmaf(hi.x, xq[c].z, dot[r][c]);
+            dot[r][c] = fmaf(hi.y, xq[c].w, dot[r][c]);
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const float scale = E8m0(cur_s[r]);
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          sum[r][c] = fmaf(dot[r][c], scale, sum[r][c]);
+        }
+      }
+      if (next_b < blocks) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          cur_q[r] = nxt_q[r];
+          cur_s[r] = nxt_s[r];
+        }
+      }
+    } else {
+      float dot[kRows][kColumns];
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          dot[r][c] = 0.0f;
+        }
+      }
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        if constexpr (kColumns <= 4) {
+          float4 xq[kColumns];
+#pragma unroll
+          for (int c = 0; c < kColumns; ++c) {
+            const float4* xv = reinterpret_cast<const float4*>(
+                x + (static_cast<std::int64_t>(c) * x_stride) + (b * 32));
+            xq[c] = xv[q];
+          }
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            const std::uint32_t word = cur_q[r].w[q];
+            const float2 lo = E4m3x2(static_cast<std::uint16_t>(word & 0xffffu));
+            const float2 hi = E4m3x2(static_cast<std::uint16_t>(word >> 16));
+#pragma unroll
+            for (int c = 0; c < kColumns; ++c) {
+              dot[r][c] = fmaf(lo.x, xq[c].x, dot[r][c]);
+              dot[r][c] = fmaf(lo.y, xq[c].y, dot[r][c]);
+              dot[r][c] = fmaf(hi.x, xq[c].z, dot[r][c]);
+              dot[r][c] = fmaf(hi.y, xq[c].w, dot[r][c]);
+            }
+          }
+        } else {
+#pragma unroll
+          for (int c0 = 0; c0 < kColumns; c0 += 4) {
+            constexpr int kStep = 4;
+            float4 xq[kStep];
+#pragma unroll
+            for (int dc = 0; dc < kStep; ++dc) {
+              if (c0 + dc < kColumns) {
+                const float4* xv = reinterpret_cast<const float4*>(
+                    x + (static_cast<std::int64_t>(c0 + dc) * x_stride) + (b * 32));
+                xq[dc] = xv[q];
+              }
+            }
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+              const std::uint32_t word = cur_q[r].w[q];
+              const float2 lo = E4m3x2(static_cast<std::uint16_t>(word & 0xffffu));
+              const float2 hi = E4m3x2(static_cast<std::uint16_t>(word >> 16));
+#pragma unroll
+              for (int dc = 0; dc < kStep; ++dc) {
+                if (c0 + dc < kColumns) {
+                  dot[r][c0 + dc] = fmaf(lo.x, xq[dc].x, dot[r][c0 + dc]);
+                  dot[r][c0 + dc] = fmaf(lo.y, xq[dc].y, dot[r][c0 + dc]);
+                  dot[r][c0 + dc] = fmaf(hi.x, xq[dc].z, dot[r][c0 + dc]);
+                  dot[r][c0 + dc] = fmaf(hi.y, xq[dc].w, dot[r][c0 + dc]);
+                }
+              }
+            }
+          }
+        }
+      }
+      float scale[kRows];
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        scale[r] = E8m0(cur_s[r]);
+      }
+      if (next_b < blocks) {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          const int row = row0 + min(r, rows - 1);
+          const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
+          cur_q[r] = LoadMxfp8Block32(w + (static_cast<std::int64_t>(next_b) * 32), aligned32);
+          cur_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, next_b, blocks, atoms));
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          sum[r][c] = fmaf(dot[r][c], scale[r], sum[r][c]);
+        }
       }
     }
   }
@@ -978,12 +1066,12 @@ __global__ void __launch_bounds__(kWarps * 32, (kColumns <= 4 && kRows <= 2 ? 6 
 
 // Mxfp8Gemv's wide form, for a wave's shared products of 9 to kColumns
 // columns (`columns` at run time): each output's arithmetic is Mxfp8Gemv's
-// (lane l takes the row's 16-code vectors l, l + 32, ..., the same 16-term
+// (lane l takes the row's 32-code blocks l, l + 32, ..., the same 32-term
 // dot product, scale and warp sum). The block stages x in shared memory a
-// chunk of 32 vectors (512 values) at a time, every column, so each x value
-// is read from L2 once a block rather than once a warp; each lane's 16
-// values are padded to 20 floats so its four 16-byte reads do not conflict.
-// Columns past `columns` repeat the last column and are not written.
+// half-block (16 values per lane, 512 values per column) at a time so shared
+// memory stays at 40 KiB; each lane's 16 values are padded to 20 floats so
+// its four 16-byte reads do not conflict. Columns past `columns` repeat the
+// last column and are not written.
 constexpr int kWideLaneStride = 20;  // floats a lane's 16 values take
 
 template <int kColumns, int kRows, int kWarps>
@@ -998,11 +1086,13 @@ __global__ void __launch_bounds__(kWarps * 32)
   const bool active = row0 < n;
   const int rows = active ? min(kRows, n - row0) : 1;
   const int first = active ? row0 : 0;
+  const int blocks = k / 32;
+  const bool aligned32 = (reinterpret_cast<std::uintptr_t>(codes) & 31U) == 0U;
 #pragma unroll
   for (int r = 0; r < kRows; ++r) {
     const std::uint8_t* w = codes + (static_cast<std::int64_t>(first + min(r, rows - 1)) * k);
-    for (int v = lane; active && v < min(k / 16, 64); v += 32) {
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(w + (static_cast<std::int64_t>(v) * 16)));
+    for (int b = lane; active && b < min(blocks, 32); b += 32) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(w + (static_cast<std::int64_t>(b) * 32)));
     }
   }
   ggml_cuda_pdl_sync();
@@ -1014,69 +1104,86 @@ __global__ void __launch_bounds__(kWarps * 32)
       sum[r][c] = 0.0f;
     }
   }
-  const int vectors = k / 16;
-  for (int base = 0; base < vectors; base += 32) {
-    // This chunk's codes first, in flight during the staging.
-    const int v = base + lane;
-    uint4 q[kRows];
+  for (int base = 0; base < blocks; base += 32) {
+    const int b = base + lane;
+    Mxfp8Block32 blk[kRows];
     std::uint8_t sb[kRows];
-    if (active && v < vectors) {
+    if (active && b < blocks) {
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
         const int row = row0 + min(r, rows - 1);
-        q[r] = *reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
-                                               (static_cast<std::int64_t>(v) * 16));
-        sb[r] = scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)];
+        blk[r] = LoadMxfp8Block32(
+            codes + (static_cast<std::int64_t>(row) * k) + (static_cast<std::int64_t>(b) * 32),
+            aligned32);
+        sb[r] = __ldg(scales + Mxfp8ScaleOffset(row, b, blocks, atoms));
       }
     }
-    // Stage this chunk's vectors of every column: float4 j of the chunk is
-    // value 4j..4j+3, of vector j / 4.
-    const int chunk_vectors = min(32, vectors - base);
-    for (int i = static_cast<int>(threadIdx.x); i < kColumns * chunk_vectors * 4;
-         i += kWarps * 32) {
-      const int c = i / (chunk_vectors * 4);
-      const int j = i % (chunk_vectors * 4);
-      const int col = min(c, columns - 1);
-      const float4 a =
-          *reinterpret_cast<const float4*>(x + (static_cast<std::int64_t>(col) * x_stride) +
-                                           (static_cast<std::int64_t>(base) * 16) + (j * 4));
-      *reinterpret_cast<float4*>(&xs[c][((j / 4) * kWideLaneStride) + ((j % 4) * 4)]) = a;
-    }
-    __syncthreads();
-    if (active && v < vectors) {
-      // Each row's weights decoded once (Decode16), then columns outer,
-      // rows inner: each column's x is read from shared memory once.
-      float wf[kRows][16];
-      float scale[kRows];
+    float dot[kRows][kColumns];
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        Decode16(q[r], wf[r]);
-        scale[r] = E8m0(sb[r]);
-      }
+    for (int r = 0; r < kRows; ++r) {
 #pragma unroll
       for (int c = 0; c < kColumns; ++c) {
-        const float4* xv = reinterpret_cast<const float4*>(&xs[c][lane * kWideLaneStride]);
-        float xc[16];
+        dot[r][c] = 0.0f;
+      }
+    }
+    const int chunk_blocks = min(32, blocks - base);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float4 a = xv[i];
-          xc[4 * i + 0] = a.x;
-          xc[4 * i + 1] = a.y;
-          xc[4 * i + 2] = a.z;
-          xc[4 * i + 3] = a.w;
-        }
+    for (int half = 0; half < 2; ++half) {
+      // Stage half-block `half` (16 floats per block) for every column.
+      for (int i = static_cast<int>(threadIdx.x); i < kColumns * chunk_blocks * 4;
+           i += kWarps * 32) {
+        const int c = i / (chunk_blocks * 4);
+        const int j = i % (chunk_blocks * 4);
+        const int blk_idx = j / 4;
+        const int q4 = j % 4;
+        const int col = min(c, columns - 1);
+        const float4 a = *reinterpret_cast<const float4*>(
+            x + (static_cast<std::int64_t>(col) * x_stride) +
+            (static_cast<std::int64_t>(base + blk_idx) * 32) + (half * 16) + (q4 * 4));
+        *reinterpret_cast<float4*>(&xs[c][(blk_idx * kWideLaneStride) + (q4 * 4)]) = a;
+      }
+      __syncthreads();
+      if (active && b < blocks) {
+        float wf[kRows][16];
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
-          float dot = 0.0f;
+          const uint4 hw = make_uint4(blk[r].w[half * 4 + 0], blk[r].w[half * 4 + 1],
+                                      blk[r].w[half * 4 + 2], blk[r].w[half * 4 + 3]);
+          Decode16(hw, wf[r]);
+        }
 #pragma unroll
-          for (int i = 0; i < 16; ++i) {
-            dot = fmaf(wf[r][i], xc[i], dot);
+        for (int c = 0; c < kColumns; ++c) {
+          const float4* xv = reinterpret_cast<const float4*>(&xs[c][lane * kWideLaneStride]);
+          float xc[16];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float4 a = xv[i];
+            xc[4 * i + 0] = a.x;
+            xc[4 * i + 1] = a.y;
+            xc[4 * i + 2] = a.z;
+            xc[4 * i + 3] = a.w;
           }
-          sum[r][c] = fmaf(dot, scale[r], sum[r][c]);
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+              dot[r][c] = fmaf(wf[r][i], xc[i], dot[r][c]);
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (active && b < blocks) {
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const float scale = E8m0(sb[r]);
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          sum[r][c] = fmaf(dot[r][c], scale, sum[r][c]);
         }
       }
     }
-    __syncthreads();
   }
   ggml_cuda_pdl_lc();
   if (!active) {
@@ -1112,6 +1219,8 @@ __global__ void __launch_bounds__(kWarps * 32)
     return;
   }
   const int rows = min(kRows, n - row0);
+  const int blocks = k / 32;
+  const bool aligned32 = (reinterpret_cast<std::uintptr_t>(codes) & 31U) == 0U;
   ggml_cuda_pdl_sync();
   float sum[kRows][kColumns];
 #pragma unroll
@@ -1121,40 +1230,44 @@ __global__ void __launch_bounds__(kWarps * 32)
       sum[r][c] = 0.0f;
     }
   }
-  const int vectors = k / 16;
-  for (int v = lane; v < vectors; v += 32) {
-    float wf[kRows][16];
+  for (int b = lane; b < blocks; b += 32) {
+    Mxfp8Block32 blk[kRows];
     float scale[kRows];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
       const int row = row0 + min(r, rows - 1);
-      Decode16(*reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
-                                               (static_cast<std::int64_t>(v) * 16)),
-               wf[r]);
-      scale[r] = E8m0(scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)]);
+      blk[r] = LoadMxfp8Block32(
+          codes + (static_cast<std::int64_t>(row) * k) + (static_cast<std::int64_t>(b) * 32),
+          aligned32);
+      scale[r] = E8m0(__ldg(scales + Mxfp8ScaleOffset(row, b, blocks, atoms)));
     }
-#pragma unroll
+#pragma unroll 1
     for (int c = 0; c < kColumns; ++c) {
       const int col = min(c, columns - 1);
       const float4* xv = reinterpret_cast<const float4*>(
-          x + (static_cast<std::int64_t>(col) * x_stride) + (v * 16));
-      float xc[16];
+          x + (static_cast<std::int64_t>(col) * x_stride) + (b * 32));
+      float dot[kRows];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float4 a = xv[i];
-        xc[4 * i + 0] = a.x;
-        xc[4 * i + 1] = a.y;
-        xc[4 * i + 2] = a.z;
-        xc[4 * i + 3] = a.w;
+      for (int r = 0; r < kRows; ++r) {
+        dot[r] = 0.0f;
+      }
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        const float4 a = xv[q];
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          const std::uint32_t word = blk[r].w[q];
+          const float2 lo = E4m3x2(static_cast<std::uint16_t>(word & 0xffffu));
+          const float2 hi = E4m3x2(static_cast<std::uint16_t>(word >> 16));
+          dot[r] = fmaf(lo.x, a.x, dot[r]);
+          dot[r] = fmaf(lo.y, a.y, dot[r]);
+          dot[r] = fmaf(hi.x, a.z, dot[r]);
+          dot[r] = fmaf(hi.y, a.w, dot[r]);
+        }
       }
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
-        float dot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          dot = fmaf(wf[r][i], xc[i], dot);
-        }
-        sum[r][c] = fmaf(dot, scale[r], sum[r][c]);
+        sum[r][c] = fmaf(dot[r], scale[r], sum[r][c]);
       }
     }
   }
@@ -1557,7 +1670,7 @@ void LaunchGemv(const ggml_tensor* node, cudaStream_t stream, Mxfp8VecSchedule s
     default:
       break;
   }
-  constexpr int kRows = kColumns == 1 ? 1 : 2;
+  constexpr int kRows = kColumns == 1 ? 1 : (kColumns <= 4 ? 4 : 2);
   LaunchGemvSchedule<kColumns, kRows, 4>(node, stream);
 }
 

@@ -400,6 +400,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_q8_inputs", kElidesNothing},
     {"affine_sibling_products", kElidesNothing},
     {"bf16_sibling_products", kElidesNothing},
+    {"bf16_stacked_siblings", kElidesNothing},
     {"trellis_sibling_products", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
     {"rms_norm_prepare_fp4", kNotWired},
@@ -9749,6 +9750,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"bf16_sibling_products",
        "PlannerPatternCoverageTest.Bf16SiblingProductsMergesTwoToSixDecodeProjs",
        "PlannerPatternCoverageTest.Bf16SiblingProductsMergesTwoToSixDecodeProjs"},
+      {"bf16_stacked_siblings",
+       "PlannerPatternCoverageTest.Bf16StackedSiblingsStacksSmallPrefillProjs",
+       "PlannerPatternCoverageTest.Bf16StackedSiblingsStacksSmallPrefillProjs"},
       {"trellis_sibling_products",
        "PlannerPatternCoverageTest.TrellisSiblingProductsMergesTwoOrThreeTrellisDecodeProjs",
        "PlannerPatternCoverageTest.TrellisSiblingProductsMergesTwoOrThreeTrellisDecodeProjs"},
@@ -10964,6 +10968,71 @@ TEST(PlannerPatternCoverageTest, Bf16SiblingProductsMergesTwoToSixDecodeProjs) {
   }
   const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
   const auto ok_graph = make_siblings(pair, 2);
+  const MatchContext ri_ctx(ok_graph, ri_view);
+  for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {
+    if (ok_graph.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
+      EXPECT_FALSE(pat->match(ri_ctx, ir::NodeId{i}));
+    }
+  }
+}
+
+TEST(PlannerPatternCoverageTest, Bf16StackedSiblingsStacksSmallPrefillProjs) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.bf16_mm", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
+  implementations.push_back(Fake("t.cont", Any(ir::Primitive(Op::kCont))));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto make_pair = [](std::uint64_t n0, std::uint64_t n1, std::uint64_t rows,
+                            std::uint64_t k = 5120, Encoding enc = Encoding::kBF16) {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(enc, ir::ShapeOf({k, rows})));
+    const auto w0 = b.Weight(ir::Dense(enc, ir::ShapeOf({k, n0})), W(0));
+    const auto w1 = b.Weight(ir::Dense(enc, ir::ShapeOf({k, n1})), W(1));
+    const auto y0 = b.MatMul(w0, x);
+    const auto y1 = b.MatMul(w1, x);
+    b.Output(y0);
+    b.Output(y1);
+    return Finish(b);
+  };
+
+  // GDN alpha/beta prefill shape (K=5120, N0=48, N1=48, rows=512 and 4096) stacks into 1 MatMul.
+  for (const std::uint64_t rows : {512ULL, 4096ULL}) {
+    const auto planned = PlanOf(make_pair(48, 48, rows), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "bf16_stacked_siblings", &Applied::pattern), 1);
+    std::size_t matmuls = 0;
+    std::size_t concats = 0;
+    for (const auto& n : planned.graph.nodes()) {
+      if (n.key == ir::Primitive(Op::kMatMul)) {
+        EXPECT_EQ(planned.graph.tensor(n.out[0]).ne(0), 96U);
+        EXPECT_EQ(planned.graph.tensor(n.out[0]).ne(1), rows);
+        ++matmuls;
+      } else if (n.key == ir::Primitive(Op::kConcat)) {
+        ++concats;
+      }
+    }
+    EXPECT_EQ(matmuls, 1U);
+    EXPECT_EQ(concats, 1U);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+
+  // Refusals: rows < 256, below bandwidth crossover (rows=256 with N=128+128), N0+N1 > 256,
+  // F32 operands, and row_invariant=true.
+  const auto pat = FindPattern("bf16_stacked_siblings");
+  ASSERT_NE(pat, nullptr);
+  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  for (const auto& bad :
+       std::array{make_pair(48, 48, 64), make_pair(128, 128, 256), make_pair(160, 160, 4096),
+                  make_pair(48, 48, 4096, 5120, Encoding::kF32)}) {
+    const MatchContext ctx(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i) {
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
+        EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
+      }
+    }
+  }
+  const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
+  const auto ok_graph = make_pair(48, 48, 4096);
   const MatchContext ri_ctx(ok_graph, ri_view);
   for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {
     if (ok_graph.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
