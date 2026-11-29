@@ -88,9 +88,9 @@ constexpr std::string_view kLibraryAsserts = "no libstdc++ assertions";
 #define LLMP_GGML_NORM_RECIPE(NAME, VARIANT, CHECK, RUN) \
   {.name = (NAME), .variant = (VARIANT), .check = (CHECK), .run = (RUN)},
 #define LLMP_GGML_RECIPE(NAME, KEY, VARIANT, ARITY, CHECK, RUN)
-constexpr std::array<RmsNormMulKernel::Entry, 2> kRmsNormMul = {{
+constexpr std::array kRmsNormMul = std::to_array<RmsNormMulKernel::Entry>({
 #include "kernels/ggml/recipe_entries.inc"
-}};
+});
 #undef LLMP_GGML_RECIPE
 #undef LLMP_GGML_NORM_RECIPE
 
