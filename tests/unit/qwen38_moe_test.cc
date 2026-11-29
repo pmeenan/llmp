@@ -1266,8 +1266,8 @@ TEST_F(Qwen38MoeTest, UngatedRelu2GemvAndGroupedGemmMatchFp64) {
   ToCutlass();
   const moe::ExpertLayout l{.ffn = kFfn, .width = kWidth};
   auto make_part = [&](std::uint64_t per_expert_bytes, std::uint64_t offset) {
-    ggml_tensor* t =
-        ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(per_expert_bytes), kExperts);
+    ggml_tensor* t = ggml_new_tensor_2d(c(), GGML_TYPE_I8,
+                                        static_cast<std::int64_t>(per_expert_bytes), kExperts);
     t->nb[1] = stride_;
     t->nb[2] = stride_ * static_cast<std::uint64_t>(kExperts);
     t->nb[3] = t->nb[2];
@@ -1377,7 +1377,7 @@ TEST_F(Qwen38MoeTest, PrequantAndShortKTileGroupingBitExact) {
     std::int64_t k;
     std::int64_t n;
   };
-  for (const Shape s : {Shape{512, 2048}, Shape{2688, 512}}) {
+  for (const Shape s : {Shape{512, 2048}, Shape{1856, 512}, Shape{2688, 512}}) {
     const std::size_t codes_per_e = static_cast<std::size_t>(s.n * (s.k / 2));
     const std::size_t scales_per_e = static_cast<std::size_t>(s.n * (s.k / 16));
     std::vector<std::int8_t> codes_h(codes_per_e * static_cast<std::size_t>(kExperts));
@@ -1433,10 +1433,14 @@ TEST_F(Qwen38MoeTest, PrequantAndShortKTileGroupingBitExact) {
 
         const auto planned = kg::PlanMoeGemv(launch(), whole);
         ASSERT_TRUE(planned.has_value()) << planned.error().detail;
-        const std::uint64_t expected_scratch = t >= 2 ? static_cast<std::uint64_t>(x_ne1 * t) *
-                                                            static_cast<std::uint64_t>(s.k / 16) *
-                                                            (sizeof(int4) + sizeof(float))
-                                                      : 0ULL;
+        const auto align16 = [](std::uint64_t v) { return (v + 15ULL) & ~15ULL; };
+        const std::uint64_t x_blocks =
+            static_cast<std::uint64_t>(x_ne1 * t) * static_cast<std::uint64_t>(s.k / 16);
+        const std::uint64_t slots = static_cast<std::uint64_t>(kUsed * t);
+        const std::uint64_t expected_scratch =
+            t >= 2 ? (align16(x_blocks * sizeof(int4)) + align16(x_blocks * sizeof(float)) + 16ULL +
+                      align16(slots * 24ULL))
+                   : 0ULL;
         EXPECT_EQ(*planned, expected_scratch);
 
         const auto got = Download(whole);
