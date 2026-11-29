@@ -424,6 +424,37 @@ TEST(BiasedAttnGpuTest, GenericFallbackArbitraryShapeAndF32Kv) {
 TEST(BiasedAttnGpuTest, FactoredRelProjDecodePrefillAndGeneric) {
   RunCase({.rows = 1, .cells = 256, .rel_extent = 128, .rel_dim = 16, .seed = 501});
   RunCase({.rows = 2, .cells = 1024, .rel_extent = 512, .rel_dim = 16, .window = 512, .seed = 502});
+  // Inkling-2-Mini 9:1 GQA (18 Q / 2 KV) at 1K and 8K context lengths.
+  RunCase({.rows = 1,
+           .cells = 1024,
+           .heads = 18,
+           .kv_heads = 2,
+           .rel_extent = 1024,
+           .rel_dim = 16,
+           .seed = 507});
+  RunCase({.rows = 1,
+           .cells = 8192,
+           .heads = 18,
+           .kv_heads = 2,
+           .rel_extent = 1024,
+           .rel_dim = 16,
+           .window = 4096,
+           .seed = 508});
+  // 8:1 GQA (16 Q / 2 KV) and 6:1 GQA (12 Q / 2 KV) decode paths.
+  RunCase({.rows = 1,
+           .cells = 1024,
+           .heads = 16,
+           .kv_heads = 2,
+           .rel_extent = 512,
+           .rel_dim = 16,
+           .seed = 509});
+  RunCase({.rows = 1,
+           .cells = 1024,
+           .heads = 12,
+           .kv_heads = 2,
+           .rel_extent = 512,
+           .rel_dim = 16,
+           .seed = 510});
   RunCase({.rows = 128,
            .cells = 512,
            .rel_extent = 256,
@@ -485,9 +516,9 @@ TEST(BiasedAttnGpuTest, OwnerBiasedGroupedBitIdenticalToSolo) {
     bool has_sinks = true;
     std::uint32_t seed = 601;
   };
-  const std::array<OwnerCase, 3> cases = {{
+  const std::array<OwnerCase, 4> cases = {{
       // 4 owners with mixed cells/splits (256 -> splits=1, 2048/512/1536 -> splits>1),
-      // factored rel_states + rel_proj + row_sinks (Inkling-2-Mini C4 shape).
+      // factored rel_states + rel_proj + row_sinks.
       {.owners = 4,
        .seg_rows = 1,
        .cells = {256, 2048, 512, 1536},
@@ -498,6 +529,17 @@ TEST(BiasedAttnGpuTest, OwnerBiasedGroupedBitIdenticalToSolo) {
        .has_rel = true,
        .has_sinks = true,
        .seed = 601},
+      // 4 owners Inkling-2-Mini 9:1 GQA (18 Q / 2 KV) with mixed cells/splits.
+      {.owners = 4,
+       .seg_rows = 1,
+       .cells = {256, 1024, 2048, 4096},
+       .heads = 18,
+       .kv_heads = 2,
+       .rel_dim = 16,
+       .rel_extent = 1024,
+       .has_rel = true,
+       .has_sinks = true,
+       .seed = 604},
       // 2 owners with seg_rows=2, precomputed rel_table, no sinks.
       {.owners = 2,
        .seg_rows = 2,

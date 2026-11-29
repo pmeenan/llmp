@@ -12,9 +12,10 @@
 //   C a multiple of tile.block_n, sm_80+): FA2 CuTe MMA forward kernel
 //   (fa2::LaunchBiased) with step-scoped mask tile classification.
 // - Decode / small-R D == Dv == 128 (aligned F16 or F32 K/V, F16 or F32 mask):
-//   GQA-grouped 8-warp/CTA online-softmax kernel (sharing K/V/mask/cell_pos
-//   loads across up to 4 query heads per KV head) with 32-cell ballot mask
-//   skipping and split-KV when groups * R < 2 * SMs.
+//   GQA-grouped 4-warp/CTA online-softmax kernel (sharing K/V/mask/cell_pos/
+//   rel_proj loads across up to 9 query heads per KV head) with 32-cell ballot
+//   mask skipping (8 cells/warp), log2 exp2f softmax, and split-KV when
+//   groups * R < 2 * SMs.
 // - Generic fallback (any other D, Dv <= 512 or unaligned strides): 1-warp/head
 //   online-softmax kernel supporting arbitrary element strides.
 
@@ -43,12 +44,14 @@ namespace {
 
 constexpr std::uint64_t kBlock = 256;
 constexpr int kFa2BiasedMinRows = 32;
-constexpr int kDecodeWarps = 8;
-constexpr int kMaxSplits = 32;
+constexpr int kDecodeWarps = 4;
+constexpr int kCombineWarps = 4;
+constexpr int kMaxSplits = 64;
 constexpr int kDecodeDim = 128;
 constexpr int kPartialMaxOffset = kDecodeDim;
 constexpr int kPartialSumOffset = kDecodeDim + 1;
 constexpr int kPartialStride = kDecodeDim + 4;  // 16-byte aligned for float4 partials
+constexpr float kLog2E = 1.4426950408889634f;
 
 int Capability(int device) { return ggml_cuda_info().devices[device].cc / 10; }
 
@@ -152,6 +155,9 @@ bool FastDecode128(const ggml_tensor* node) {
 
 int DecodeGqaGroup(const ggml_tensor* node) {
   const std::int64_t ratio = node->src[0]->ne[2] / node->src[1]->ne[2];
+  if (ratio % 9 == 0) return 9;
+  if (ratio % 8 == 0) return 8;
+  if (ratio % 6 == 0) return 6;
   if (ratio % 4 == 0) return 4;
   if (ratio % 3 == 0) return 3;
   if (ratio % 2 == 0) return 2;
@@ -169,9 +175,17 @@ int DecodeSplits(int device, const ggml_tensor* node) {
   const std::int64_t total_groups = rows * (heads / gqa);
   const std::int64_t target_blocks = std::int64_t{2} * nsm;
   if (total_groups >= target_blocks) return 1;
-  const int want = static_cast<int>((target_blocks + total_groups - 1) / total_groups);
-  const int max_by_c = static_cast<int>(cells / (kDecodeWarps * 32));
-  return std::max(1, std::min({want, max_by_c, kMaxSplits}));
+  const int want_2x = static_cast<int>((target_blocks + total_groups - 1) / total_groups);
+  const int want_1x =
+      static_cast<int>((static_cast<std::int64_t>(nsm) + total_groups - 1) / total_groups);
+  const int max_by_c = static_cast<int>(cells / 32);
+  int chosen = max_by_c;
+  if (max_by_c >= want_2x) {
+    chosen = want_2x;
+  } else if (max_by_c >= want_1x) {
+    chosen = want_1x;
+  }
+  return std::max(1, std::min(chosen, kMaxSplits));
 }
 
 struct KernelArgs {
@@ -218,75 +232,141 @@ __device__ __forceinline__ float LoadScalar(const T* p) {
 }
 
 template <typename T>
-__device__ __forceinline__ float4 LoadVec4(const T* base, int lane) {
+struct RawVec4 {
+  using type = float4;
+};
+
+template <>
+struct RawVec4<half> {
+  using type = uint2;
+};
+
+template <typename T>
+__device__ __forceinline__ typename RawVec4<T>::type LoadRaw4(const T* base, int lane) {
   if constexpr (std::is_same_v<T, half>) {
-    const uint2 raw = reinterpret_cast<const uint2*>(base)[lane];
+    return __ldg(reinterpret_cast<const uint2*>(base) + lane);
+  } else {
+    return __ldg(reinterpret_cast<const float4*>(base) + lane);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ float4 UnpackVec4(typename RawVec4<T>::type raw) {
+  if constexpr (std::is_same_v<T, half>) {
     const half2 lo = *reinterpret_cast<const half2*>(&raw.x);
     const half2 hi = *reinterpret_cast<const half2*>(&raw.y);
     const float2 f0 = __half22float2(lo);
     const float2 f1 = __half22float2(hi);
     return make_float4(f0.x, f0.y, f1.x, f1.y);
   } else {
-    return reinterpret_cast<const float4*>(base)[lane];
+    return raw;
   }
 }
 
-// Fast GQA-grouped 128-dim online-softmax kernel: 8 warps (256 threads) per
-// (split, head_group, row). Reads K, V, mask and cell_pos once for all kGqa
-// query heads sharing the same KV head, hoists 32-cell mask and cell_pos loads
-// via warp ballot/shuffle, software-pipelines K/V loads on full-active chunks
-// (with a zero-rel fast path when no cell in the 32-cell chunk falls within
-// rel_extent), and uses PDL + split-KV.
+template <int kGqa>
+struct DecodeReduceSmem {
+  float max_val[kDecodeWarps][kGqa];
+  float sum_val[kDecodeWarps][kGqa];
+  float4 acc[kDecodeWarps][kGqa][32];
+};
+
+template <int kGqa>
+union DecodeSmem {
+  struct {
+    float4 q[kGqa][32];
+    float rel[kGqa][32];
+  } qr;
+  DecodeReduceSmem<kGqa> red;
+};
+
+// Fast GQA-grouped 128-dim online-softmax loop: 4 warps (128 threads) per
+// (split, head_group, row). Reads K, V, mask, cell_pos, and rel_proj once for
+// all kGqa query heads sharing the same KV head, hoists 32-cell mask/cell_pos
+// loads via warp ballot (slicing 8 cells per warp so 32-cell splits keep all 4
+// warps active), uses log2-scaled scores with exp2f, and software-pipelines
+// compact K/V loads on full-active sub-chunks.
 template <typename KvT, typename MaskT, int kGqa>
-__global__ void __launch_bounds__(kDecodeWarps * 32)
-    BiasedAttnDecode128Kernel(const __grid_constant__ KernelArgs p) {
-  ggml_cuda_pdl_sync();
-  const int split = static_cast<int>(blockIdx.x);
-  const int group_idx = static_cast<int>(blockIdx.y);
-  const int head0 = group_idx * kGqa;
-  const int row = static_cast<int>(blockIdx.z);
+__device__ __forceinline__ void Decode128Loop(
+    DecodeSmem<kGqa>& smem, const float* q_base, std::int64_t q_row_s, std::int64_t q_head_s,
+    const KvT* k_head_ptr, std::int64_t k_cell_s, const KvT* v_head_ptr, std::int64_t v_cell_s,
+    const MaskT* mask_row_ptr, const float* rel_table, std::int64_t rel_dist_s,
+    std::int64_t rel_head_s, std::int64_t rel_row_s, const float* rel_proj,
+    std::int64_t rel_proj_dim, std::int64_t rel_proj_extent, int rel_dim, int rel_extent,
+    const std::int32_t* q_pos, std::int64_t q_pos_stride, const std::int32_t* cell_pos,
+    std::int64_t cell_pos_stride, int row, int head0, int cells, int split, int splits,
+    float scale) {
+  using RawT = typename RawVec4<KvT>::type;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int kv_head = head0 / (p.heads / p.kv_heads);
+  const float q_scale = scale * kLog2E;
 
-  float4 q4[kGqa];
+  const bool has_rel = rel_table != nullptr;
+  const bool has_rel_proj = rel_proj != nullptr;
+  const bool fast_rel_proj = has_rel && has_rel_proj && rel_dim <= 32;
+  const int qpos = has_rel ? q_pos[static_cast<std::int64_t>(row) * q_pos_stride] : 0;
+
+  constexpr bool kStageQInSmem = kGqa > 4;
+
+  float4 q4_reg[kStageQInSmem ? 1 : kGqa];
+  float rel_s_reg[kStageQInSmem ? 1 : kGqa];
+  if constexpr (kStageQInSmem) {
+    for (int g = warp; g < kGqa; g += kDecodeWarps) {
+      const float* q_ptr = q_base + static_cast<std::int64_t>(row) * q_row_s +
+                           static_cast<std::int64_t>(head0 + g) * q_head_s;
+      float4 v = reinterpret_cast<const float4*>(q_ptr)[lane];
+      v.x *= q_scale;
+      v.y *= q_scale;
+      v.z *= q_scale;
+      v.w *= q_scale;
+      smem.qr.q[g][lane] = v;
+      if (fast_rel_proj && lane < rel_dim) {
+        const float* rb = rel_table + static_cast<std::int64_t>(head0 + g) * rel_head_s +
+                          static_cast<std::int64_t>(row) * rel_row_s;
+        smem.qr.rel[g][lane] = rb[static_cast<std::int64_t>(lane) * rel_dist_s] * kLog2E;
+      } else {
+        smem.qr.rel[g][lane] = 0.0f;
+      }
+    }
+    __syncthreads();
+  } else {
 #pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
-    const float* q_ptr = p.q + static_cast<std::int64_t>(row) * p.q_row +
-                         static_cast<std::int64_t>(head0 + g) * p.q_head;
-    float4 v = reinterpret_cast<const float4*>(q_ptr)[lane];
-    v.x *= p.scale;
-    v.y *= p.scale;
-    v.z *= p.scale;
-    v.w *= p.scale;
-    q4[g] = v;
+    for (int g = 0; g < kGqa; ++g) {
+      const float* q_ptr = q_base + static_cast<std::int64_t>(row) * q_row_s +
+                           static_cast<std::int64_t>(head0 + g) * q_head_s;
+      float4 v = reinterpret_cast<const float4*>(q_ptr)[lane];
+      v.x *= q_scale;
+      v.y *= q_scale;
+      v.z *= q_scale;
+      v.w *= q_scale;
+      q4_reg[g] = v;
+      if (fast_rel_proj && lane < rel_dim) {
+        const float* rb = rel_table + static_cast<std::int64_t>(head0 + g) * rel_head_s +
+                          static_cast<std::int64_t>(row) * rel_row_s;
+        rel_s_reg[g] = rb[static_cast<std::int64_t>(lane) * rel_dist_s] * kLog2E;
+      } else {
+        rel_s_reg[g] = 0.0f;
+      }
+    }
   }
 
-  const auto* k_head_ptr =
-      static_cast<const KvT*>(p.k) + static_cast<std::int64_t>(kv_head) * p.k_head;
-  const auto* v_head_ptr =
-      static_cast<const KvT*>(p.v) + static_cast<std::int64_t>(kv_head) * p.v_head;
-  const auto* mask_row_ptr =
-      static_cast<const MaskT*>(p.mask) + static_cast<std::int64_t>(row) * p.mask_row;
+  auto load_q = [&](int g) -> float4 {
+    if constexpr (kStageQInSmem) {
+      return smem.qr.q[g][lane];
+    } else {
+      return q4_reg[g];
+    }
+  };
+  auto load_rel_s = [&](int g) -> float {
+    if constexpr (kStageQInSmem) {
+      return smem.qr.rel[g][lane];
+    } else {
+      return rel_s_reg[g];
+    }
+  };
 
-  const bool has_rel = p.rel_table != nullptr;
-  const bool has_rel_proj = p.rel_proj != nullptr;
-  const int qpos = has_rel ? p.q_pos[static_cast<std::int64_t>(row) * p.q_pos_stride] : 0;
-  const float* rel_base[kGqa];
-  float rel_s[kGqa];
-#pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
-    rel_base[g] = has_rel ? p.rel_table + static_cast<std::int64_t>(head0 + g) * p.rel_head +
-                                static_cast<std::int64_t>(row) * p.rel_row
-                          : nullptr;
-    rel_s[g] = (has_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim)
-                   ? rel_base[g][static_cast<std::int64_t>(lane) * p.rel_dist]
-                   : 0.0f;
-  }
-
-  const int c_start = static_cast<int>((static_cast<std::int64_t>(p.cells) * split) / p.splits);
-  const int c_end = static_cast<int>((static_cast<std::int64_t>(p.cells) * (split + 1)) / p.splits);
+  const int c_start = static_cast<int>((static_cast<std::int64_t>(cells) * split) / splits);
+  const int c_end = static_cast<int>((static_cast<std::int64_t>(cells) * (split + 1)) / splits);
 
   float row_max[kGqa];
   float row_sum[kGqa];
@@ -298,186 +378,213 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
     acc[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
 
-  auto accum_no_rel = [&](const float4 k4, const float4 v4, const float m_val) {
-#pragma unroll
-    for (int g = 0; g < kGqa; ++g) {
-      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
-      dot = WarpSum(dot);
-      const float score = dot + m_val;
-      if (isfinite(score)) {
-        if (score > row_max[g]) {
-          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
-          row_max[g] = score;
-          row_sum[g] = row_sum[g] * rescale + 1.0f;
-          acc[g].x = acc[g].x * rescale + v4.x;
-          acc[g].y = acc[g].y * rescale + v4.y;
-          acc[g].z = acc[g].z * rescale + v4.z;
-          acc[g].w = acc[g].w * rescale + v4.w;
-        } else {
-          const float prob = __expf(score - row_max[g]);
-          row_sum[g] += prob;
-          acc[g].x += prob * v4.x;
-          acc[g].y += prob * v4.y;
-          acc[g].z += prob * v4.z;
-          acc[g].w += prob * v4.w;
-        }
+  auto update_softmax = [&](int g, float score, const float4 v4) {
+    if (isfinite(score)) {
+      if (score > row_max[g]) {
+        const float rescale = row_max[g] == -INFINITY ? 0.0f : exp2f(row_max[g] - score);
+        row_max[g] = score;
+        row_sum[g] = row_sum[g] * rescale + 1.0f;
+        acc[g].x = acc[g].x * rescale + v4.x;
+        acc[g].y = acc[g].y * rescale + v4.y;
+        acc[g].z = acc[g].z * rescale + v4.z;
+        acc[g].w = acc[g].w * rescale + v4.w;
+      } else {
+        const float prob = exp2f(score - row_max[g]);
+        row_sum[g] += prob;
+        acc[g].x += prob * v4.x;
+        acc[g].y += prob * v4.y;
+        acc[g].z += prob * v4.z;
+        acc[g].w += prob * v4.w;
       }
     }
   };
 
-  auto accum_with_rel = [&](const float4 k4, const float4 v4, const float m_val, const bool in_rel,
-                            const std::int64_t dist) {
-    float rp_lane = 0.0f;
-    if (in_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim) {
-      rp_lane = __ldg(p.rel_proj + dist * p.rel_proj_extent +
-                      static_cast<std::int64_t>(lane) * p.rel_proj_dim);
-    }
+  auto accum_no_rel = [&](const RawT k_raw, const RawT v_raw, const float m_val) {
+    const float4 k4 = UnpackVec4<KvT>(k_raw);
+    const float4 v4 = UnpackVec4<KvT>(v_raw);
 #pragma unroll
     for (int g = 0; g < kGqa; ++g) {
-      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
-      if (in_rel && has_rel_proj) {
-        if (p.rel_dim <= 32) {
-          dot += rel_s[g] * rp_lane;
-        } else {
-          for (int k = lane; k < p.rel_dim; k += 32) {
-            dot += rel_base[g][static_cast<std::int64_t>(k) * p.rel_dist] *
-                   __ldg(p.rel_proj + dist * p.rel_proj_extent +
-                         static_cast<std::int64_t>(k) * p.rel_proj_dim);
-          }
+      const float4 qv = load_q(g);
+      float dot = qv.x * k4.x + qv.y * k4.y + qv.z * k4.z + qv.w * k4.w;
+      dot = WarpSum(dot);
+      update_softmax(g, dot + m_val, v4);
+    }
+  };
+
+  auto accum_fast_rel = [&](const RawT k_raw, const RawT v_raw, const float m_val,
+                            const std::int64_t dist) {
+    const float4 k4 = UnpackVec4<KvT>(k_raw);
+    const float4 v4 = UnpackVec4<KvT>(v_raw);
+    const float rp_lane = lane < rel_dim ? __ldg(rel_proj + dist * rel_proj_extent +
+                                                 static_cast<std::int64_t>(lane) * rel_proj_dim)
+                                         : 0.0f;
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+      const float4 qv = load_q(g);
+      float dot = qv.x * k4.x + qv.y * k4.y + qv.z * k4.z + qv.w * k4.w;
+      dot = fmaf(load_rel_s(g), rp_lane, dot);
+      dot = WarpSum(dot);
+      update_softmax(g, dot + m_val, v4);
+    }
+  };
+
+  auto accum_slow_rel = [&](const RawT k_raw, const RawT v_raw, const float m_val,
+                            const std::int64_t dist) {
+    const float4 k4 = UnpackVec4<KvT>(k_raw);
+    const float4 v4 = UnpackVec4<KvT>(v_raw);
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+      const float4 qv = load_q(g);
+      float dot = qv.x * k4.x + qv.y * k4.y + qv.z * k4.z + qv.w * k4.w;
+      const float* rb = rel_table + static_cast<std::int64_t>(head0 + g) * rel_head_s +
+                        static_cast<std::int64_t>(row) * rel_row_s;
+      if (has_rel_proj) {
+        float rb_sum = 0.0f;
+        for (int k = lane; k < rel_dim; k += 32) {
+          rb_sum += rb[static_cast<std::int64_t>(k) * rel_dist_s] *
+                    __ldg(rel_proj + dist * rel_proj_extent +
+                          static_cast<std::int64_t>(k) * rel_proj_dim);
         }
+        dot += rb_sum * kLog2E;
       }
       dot = WarpSum(dot);
       float score = dot + m_val;
-      if (in_rel && !has_rel_proj) score += rel_base[g][dist * p.rel_dist];
-      if (isfinite(score)) {
-        if (score > row_max[g]) {
-          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
-          row_max[g] = score;
-          row_sum[g] = row_sum[g] * rescale + 1.0f;
-          acc[g].x = acc[g].x * rescale + v4.x;
-          acc[g].y = acc[g].y * rescale + v4.y;
-          acc[g].z = acc[g].z * rescale + v4.z;
-          acc[g].w = acc[g].w * rescale + v4.w;
-        } else {
-          const float prob = __expf(score - row_max[g]);
-          row_sum[g] += prob;
-          acc[g].x += prob * v4.x;
-          acc[g].y += prob * v4.y;
-          acc[g].z += prob * v4.z;
-          acc[g].w += prob * v4.w;
-        }
-      }
+      if (!has_rel_proj) score += rb[dist * rel_dist_s] * kLog2E;
+      update_softmax(g, score, v4);
     }
   };
 
-  for (int c0 = c_start + warp * 32; c0 < c_end; c0 += kDecodeWarps * 32) {
+  const int bit_base = warp * 8;
+  for (int c0 = c_start; c0 < c_end; c0 += 32) {
     const int c_lane = c0 + lane;
-    const float m_lane = c_lane < c_end ? LoadScalar(mask_row_ptr + c_lane) : -INFINITY;
-    unsigned active = __ballot_sync(0xffffffffu, isfinite(m_lane));
-    if (active == 0U) continue;
+    const float m_lane = c_lane < c_end ? LoadScalar(mask_row_ptr + c_lane) * kLog2E : -INFINITY;
+    const unsigned active = __ballot_sync(0xffffffffu, isfinite(m_lane));
+    unsigned warp_active = (active >> bit_base) & 0xFFu;
+    if (warp_active == 0U) continue;
 
     int cp_lane = -1;
-    unsigned rel_mask = 0U;
+    unsigned warp_rel = 0U;
     if (has_rel) {
-      cp_lane =
-          c_lane < c_end ? p.cell_pos[static_cast<std::int64_t>(c_lane) * p.cell_pos_stride] : -1;
+      cp_lane = c_lane < c_end ? cell_pos[static_cast<std::int64_t>(c_lane) * cell_pos_stride] : -1;
       const std::int64_t d_lane =
           static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
-      rel_mask = __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < p.rel_extent);
+      const unsigned rel_mask =
+          __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < rel_extent);
+      warp_rel = (rel_mask >> bit_base) & 0xFFu;
     }
 
-    if (~active == 0U && rel_mask == 0U) {
-      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * p.k_cell, lane);
-      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * p.v_cell, lane);
-      for (int bit = 0; bit < 32; ++bit) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
-        float4 k4_nxt;
-        float4 v4_nxt;
-        if (bit + 1 < 32) {
-          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.k_cell, lane);
-          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.v_cell, lane);
+    if (warp_active == 0xFFu && warp_rel == 0U) {
+      const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
+      const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
+      RawT k_cur = LoadRaw4(k_ptr, lane);
+      RawT v_cur = LoadRaw4(v_ptr, lane);
+#pragma unroll 1
+      for (int j = 0; j < 8; ++j) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
+        RawT k_nxt;
+        RawT v_nxt;
+        if (j + 1 < 8) {
+          k_ptr += k_cell_s;
+          v_ptr += v_cell_s;
+          k_nxt = LoadRaw4(k_ptr, lane);
+          v_nxt = LoadRaw4(v_ptr, lane);
         }
-        accum_no_rel(k4_cur, v4_cur, m_val);
-        if (bit + 1 < 32) {
-          k4_cur = k4_nxt;
-          v4_cur = v4_nxt;
+        accum_no_rel(k_cur, v_cur, m_val);
+        if (j + 1 < 8) {
+          k_cur = k_nxt;
+          v_cur = v_nxt;
         }
       }
-    } else if (~active == 0U) {
-      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * p.k_cell, lane);
-      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * p.v_cell, lane);
-      for (int bit = 0; bit < 32; ++bit) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
-        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
+    } else if (warp_active == 0xFFu && warp_rel == 0xFFu && fast_rel_proj) {
+      const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
+      const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
+      RawT k_cur = LoadRaw4(k_ptr, lane);
+      RawT v_cur = LoadRaw4(v_ptr, lane);
+#pragma unroll 1
+      for (int j = 0; j < 8; ++j) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
         const std::int64_t dist =
-            in_rel ? (static_cast<std::int64_t>(qpos) -
-                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
-                   : -1;
-        float4 k4_nxt;
-        float4 v4_nxt;
-        if (bit + 1 < 32) {
-          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.k_cell, lane);
-          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * p.v_cell, lane);
+            static_cast<std::int64_t>(qpos) -
+            static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit_base + j));
+        RawT k_nxt;
+        RawT v_nxt;
+        if (j + 1 < 8) {
+          k_ptr += k_cell_s;
+          v_ptr += v_cell_s;
+          k_nxt = LoadRaw4(k_ptr, lane);
+          v_nxt = LoadRaw4(v_ptr, lane);
         }
-        accum_with_rel(k4_cur, v4_cur, m_val, in_rel, dist);
-        if (bit + 1 < 32) {
-          k4_cur = k4_nxt;
-          v4_cur = v4_nxt;
+        accum_fast_rel(k_cur, v_cur, m_val, dist);
+        if (j + 1 < 8) {
+          k_cur = k_nxt;
+          v_cur = v_nxt;
         }
       }
     } else {
-      while (active != 0U) {
-        const int bit = __ffs(static_cast<int>(active)) - 1;
-        active &= (active - 1U);
+      while (warp_active != 0U) {
+        const int j = __ffs(static_cast<int>(warp_active)) - 1;
+        warp_active &= (warp_active - 1U);
+        const int bit = bit_base + j;
         const int c = c0 + bit;
         const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
-        const float4 k4 = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c) * p.k_cell, lane);
-        const float4 v4 = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c) * p.v_cell, lane);
-        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
-        const std::int64_t dist =
-            in_rel ? (static_cast<std::int64_t>(qpos) -
-                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
-                   : -1;
-        if (in_rel) {
-          accum_with_rel(k4, v4, m_val, true, dist);
+        const RawT k_raw = LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
+        const RawT v_raw = LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+        const bool in_rel = ((warp_rel >> j) & 1U) != 0U;
+        if (!in_rel) {
+          accum_no_rel(k_raw, v_raw, m_val);
         } else {
-          accum_no_rel(k4, v4, m_val);
+          const std::int64_t dist =
+              static_cast<std::int64_t>(qpos) -
+              static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit));
+          if (fast_rel_proj) {
+            accum_fast_rel(k_raw, v_raw, m_val, dist);
+          } else {
+            accum_slow_rel(k_raw, v_raw, m_val, dist);
+          }
         }
       }
     }
   }
 
-  __shared__ float s_max[kDecodeWarps][kGqa];
-  __shared__ float s_sum[kDecodeWarps][kGqa];
-  __shared__ float4 s_acc[kDecodeWarps][kGqa][32];
+  if constexpr (kStageQInSmem) __syncthreads();
 
 #pragma unroll
   for (int g = 0; g < kGqa; ++g) {
     if (lane == 0) {
-      s_max[warp][g] = row_max[g];
-      s_sum[warp][g] = row_sum[g];
+      smem.red.max_val[warp][g] = row_max[g];
+      smem.red.sum_val[warp][g] = row_sum[g];
     }
-    s_acc[warp][g][lane] = acc[g];
+    smem.red.acc[warp][g][lane] = acc[g];
   }
   __syncthreads();
+}
 
-  if (warp != 0) return;
+template <int kGqa>
+__device__ __forceinline__ void Decode128Epilogue(const DecodeReduceSmem<kGqa>& red,
+                                                  const float* row_sinks, std::int64_t sink_head_s,
+                                                  std::int64_t sink_row_s, float* out_base,
+                                                  std::int64_t out_row_s, std::int64_t out_head_s,
+                                                  float* partials, std::int64_t partial_slot_base,
+                                                  int row, int out_row, int head0, int heads,
+                                                  int split, int splits) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
 
-#pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
+  for (int g = warp; g < kGqa; g += kDecodeWarps) {
     const int head = head0 + g;
     float gmax = -INFINITY;
 #pragma unroll
-    for (int w = 0; w < kDecodeWarps; ++w) gmax = fmaxf(gmax, s_max[w][g]);
+    for (int w = 0; w < kDecodeWarps; ++w) gmax = fmaxf(gmax, red.max_val[w][g]);
 
     float gsum = 0.0f;
     float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
     for (int w = 0; w < kDecodeWarps; ++w) {
-      if (s_max[w][g] > -INFINITY) {
-        const float f = __expf(s_max[w][g] - gmax);
-        gsum += s_sum[w][g] * f;
-        const float4 a = s_acc[w][g][lane];
+      if (red.max_val[w][g] > -INFINITY) {
+        const float f = exp2f(red.max_val[w][g] - gmax);
+        gsum += red.sum_val[w][g] * f;
+        const float4 a = red.acc[w][g][lane];
         gacc.x += a.x * f;
         gacc.y += a.y * f;
         gacc.z += a.z * f;
@@ -485,13 +592,14 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
       }
     }
 
-    if (p.splits == 1) {
-      if (p.row_sinks != nullptr) {
-        const float sink = p.row_sinks[static_cast<std::int64_t>(head) * p.sink_head +
-                                       static_cast<std::int64_t>(row) * p.sink_row];
+    if (splits == 1) {
+      if (row_sinks != nullptr) {
+        const float sink = row_sinks[static_cast<std::int64_t>(head) * sink_head_s +
+                                     static_cast<std::int64_t>(row) * sink_row_s] *
+                           kLog2E;
         const float joined = gmax == -INFINITY ? sink : fmaxf(gmax, sink);
-        const float f_acc = gmax == -INFINITY ? 0.0f : __expf(gmax - joined);
-        gsum = gsum * f_acc + __expf(sink - joined);
+        const float f_acc = gmax == -INFINITY ? 0.0f : exp2f(gmax - joined);
+        gsum = gsum * f_acc + exp2f(sink - joined);
         gacc.x *= f_acc;
         gacc.y *= f_acc;
         gacc.z *= f_acc;
@@ -499,15 +607,15 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
       }
       if (g == kGqa - 1) ggml_cuda_pdl_lc();
       const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
-      float* out_ptr = p.out + static_cast<std::int64_t>(row) * p.out_row +
-                       static_cast<std::int64_t>(head) * p.out_head;
+      float* out_ptr = out_base + static_cast<std::int64_t>(out_row) * out_row_s +
+                       static_cast<std::int64_t>(head) * out_head_s;
       reinterpret_cast<float4*>(out_ptr)[lane] =
           make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
     } else {
       if (g == kGqa - 1) ggml_cuda_pdl_lc();
       const std::int64_t slot =
-          (static_cast<std::int64_t>(row) * p.heads + head) * p.splits + split;
-      float* dst = p.partials + slot * kPartialStride;
+          partial_slot_base + (static_cast<std::int64_t>(row) * heads + head) * splits + split;
+      float* dst = partials + slot * kPartialStride;
       reinterpret_cast<float4*>(dst)[lane] = gacc;
       if (lane == 0) {
         dst[kPartialMaxOffset] = gmax;
@@ -517,39 +625,71 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
   }
 }
 
-__global__ void __launch_bounds__(32)
-    BiasedAttnCombine128Kernel(const __grid_constant__ KernelArgs p) {
-  ggml_cuda_pdl_sync();
-  const int head = static_cast<int>(blockIdx.x);
-  const int row = static_cast<int>(blockIdx.y);
-  const int lane = static_cast<int>(threadIdx.x);
-  const std::int64_t base_slot = (static_cast<std::int64_t>(row) * p.heads + head) * p.splits;
+__device__ __forceinline__ void Combine128Core(const float* partials, std::int64_t base_slot,
+                                               int splits, const float* row_sinks,
+                                               std::int64_t sink_head_s, std::int64_t sink_row_s,
+                                               float* out_base, std::int64_t out_row_s,
+                                               std::int64_t out_head_s, int head, int row,
+                                               int out_row) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+
+  __shared__ float s_wmax[kCombineWarps];
+  __shared__ float s_wsum[kCombineWarps];
+  __shared__ float4 s_wacc[kCombineWarps][32];
+
+  float wmax = -INFINITY;
+  for (int s = warp; s < splits; s += kCombineWarps) {
+    wmax = fmaxf(wmax, partials[(base_slot + s) * kPartialStride + kPartialMaxOffset]);
+  }
+  if (lane == 0) s_wmax[warp] = wmax;
+  __syncthreads();
 
   float gmax = -INFINITY;
-  for (int s = 0; s < p.splits; ++s) {
-    gmax = fmaxf(gmax, p.partials[(base_slot + s) * kPartialStride + kPartialMaxOffset]);
-  }
-  float gsum = 0.0f;
-  float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  for (int s = 0; s < p.splits; ++s) {
-    const float* src = p.partials + (base_slot + s) * kPartialStride;
+#pragma unroll
+  for (int w = 0; w < kCombineWarps; ++w) gmax = fmaxf(gmax, s_wmax[w]);
+
+  float wsum = 0.0f;
+  float4 wacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  for (int s = warp; s < splits; s += kCombineWarps) {
+    const float* src = partials + (base_slot + s) * kPartialStride;
     const float smax = src[kPartialMaxOffset];
     if (smax > -INFINITY) {
-      const float f = __expf(smax - gmax);
-      gsum += src[kPartialSumOffset] * f;
+      const float f = exp2f(smax - gmax);
+      wsum += src[kPartialSumOffset] * f;
       const float4 a = reinterpret_cast<const float4*>(src)[lane];
-      gacc.x += a.x * f;
-      gacc.y += a.y * f;
-      gacc.z += a.z * f;
-      gacc.w += a.w * f;
+      wacc.x += a.x * f;
+      wacc.y += a.y * f;
+      wacc.z += a.z * f;
+      wacc.w += a.w * f;
     }
   }
-  if (p.row_sinks != nullptr) {
-    const float sink = p.row_sinks[static_cast<std::int64_t>(head) * p.sink_head +
-                                   static_cast<std::int64_t>(row) * p.sink_row];
+  if (lane == 0) s_wsum[warp] = wsum;
+  s_wacc[warp][lane] = wacc;
+  __syncthreads();
+
+  if (warp != 0) return;
+
+  float gsum = 0.0f;
+  float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+  for (int w = 0; w < kCombineWarps; ++w) {
+    gsum += s_wsum[w];
+    const float4 a = s_wacc[w][lane];
+    gacc.x += a.x;
+    gacc.y += a.y;
+    gacc.z += a.z;
+    gacc.w += a.w;
+  }
+
+  if (row_sinks != nullptr) {
+    const float sink = row_sinks[static_cast<std::int64_t>(head) * sink_head_s +
+                                 static_cast<std::int64_t>(row) * sink_row_s] *
+                       kLog2E;
     const float joined = gmax == -INFINITY ? sink : fmaxf(gmax, sink);
-    const float f_acc = gmax == -INFINITY ? 0.0f : __expf(gmax - joined);
-    gsum = gsum * f_acc + __expf(sink - joined);
+    const float f_acc = gmax == -INFINITY ? 0.0f : exp2f(gmax - joined);
+    gsum = gsum * f_acc + exp2f(sink - joined);
     gacc.x *= f_acc;
     gacc.y *= f_acc;
     gacc.z *= f_acc;
@@ -557,10 +697,43 @@ __global__ void __launch_bounds__(32)
   }
   ggml_cuda_pdl_lc();
   const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
-  float* out_ptr = p.out + static_cast<std::int64_t>(row) * p.out_row +
-                   static_cast<std::int64_t>(head) * p.out_head;
+  float* out_ptr = out_base + static_cast<std::int64_t>(out_row) * out_row_s +
+                   static_cast<std::int64_t>(head) * out_head_s;
   reinterpret_cast<float4*>(out_ptr)[lane] =
       make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
+}
+
+template <typename KvT, typename MaskT, int kGqa>
+__global__ void __launch_bounds__(kDecodeWarps * 32)
+    BiasedAttnDecode128Kernel(const __grid_constant__ KernelArgs p) {
+  ggml_cuda_pdl_sync();
+  const int split = static_cast<int>(blockIdx.x);
+  const int group_idx = static_cast<int>(blockIdx.y);
+  const int head0 = group_idx * kGqa;
+  const int row = static_cast<int>(blockIdx.z);
+  const int kv_head = head0 / (p.heads / p.kv_heads);
+
+  __shared__ DecodeSmem<kGqa> smem;
+  Decode128Loop<KvT, MaskT, kGqa>(
+      smem, p.q, p.q_row, p.q_head,
+      static_cast<const KvT*>(p.k) + static_cast<std::int64_t>(kv_head) * p.k_head, p.k_cell,
+      static_cast<const KvT*>(p.v) + static_cast<std::int64_t>(kv_head) * p.v_head, p.v_cell,
+      static_cast<const MaskT*>(p.mask) + static_cast<std::int64_t>(row) * p.mask_row, p.rel_table,
+      p.rel_dist, p.rel_head, p.rel_row, p.rel_proj, p.rel_proj_dim, p.rel_proj_extent, p.rel_dim,
+      p.rel_extent, p.q_pos, p.q_pos_stride, p.cell_pos, p.cell_pos_stride, row, head0, p.cells,
+      split, p.splits, p.scale);
+  Decode128Epilogue<kGqa>(smem.red, p.row_sinks, p.sink_head, p.sink_row, p.out, p.out_row,
+                          p.out_head, p.partials, 0, row, row, head0, p.heads, split, p.splits);
+}
+
+__global__ void __launch_bounds__(kCombineWarps * 32)
+    BiasedAttnCombine128Kernel(const __grid_constant__ KernelArgs p) {
+  ggml_cuda_pdl_sync();
+  const int head = static_cast<int>(blockIdx.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const std::int64_t base_slot = (static_cast<std::int64_t>(row) * p.heads + head) * p.splits;
+  Combine128Core(p.partials, base_slot, p.splits, p.row_sinks, p.sink_head, p.sink_row, p.out,
+                 p.out_row, p.out_head, head, row, row);
 }
 
 // Generic warp-per-(head, row) online-softmax kernel for arbitrary D, Dv <= 512
@@ -675,6 +848,15 @@ void LaunchDecodeOrGeneric(const KernelArgs& args, bool fast_128, int gqa, cudaS
                     static_cast<unsigned>(args.rows));
     const ggml_cuda_kernel_launch_params lp(grid, dim3(kDecodeWarps * 32), 0, stream);
     switch (gqa) {
+      case 9:
+        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 9>, lp, args);
+        break;
+      case 8:
+        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 8>, lp, args);
+        break;
+      case 6:
+        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 6>, lp, args);
+        break;
       case 4:
         ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 4>, lp, args);
         break;
@@ -690,7 +872,7 @@ void LaunchDecodeOrGeneric(const KernelArgs& args, bool fast_128, int gqa, cudaS
     }
     if (args.splits > 1) {
       const dim3 cgrid(static_cast<unsigned>(args.heads), static_cast<unsigned>(args.rows), 1);
-      const ggml_cuda_kernel_launch_params cp(cgrid, dim3(32), 0, stream);
+      const ggml_cuda_kernel_launch_params cp(cgrid, dim3(kCombineWarps * 32), 0, stream);
       ggml_cuda_kernel_launch(BiasedAttnCombine128Kernel, cp, args);
     }
   } else {
@@ -759,301 +941,28 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
     return;
   }
 
-  const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
   const int kv_head = head0 / (p.heads / p.kv_heads);
-
-  const float* q_base = p.q[o];
-  const std::int64_t q_row_s = p.q_row[o];
-  const std::int64_t q_head_s = p.q_head[o];
-  float4 q4[kGqa];
-#pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
-    const float* q_ptr = q_base + static_cast<std::int64_t>(row) * q_row_s +
-                         static_cast<std::int64_t>(head0 + g) * q_head_s;
-    float4 v = reinterpret_cast<const float4*>(q_ptr)[lane];
-    v.x *= p.scale;
-    v.y *= p.scale;
-    v.z *= p.scale;
-    v.w *= p.scale;
-    q4[g] = v;
-  }
-
-  const std::int64_t k_cell_s = p.k_cell[o];
-  const std::int64_t v_cell_s = p.v_cell[o];
-  const auto* k_head_ptr =
-      static_cast<const KvT*>(p.k[o]) + static_cast<std::int64_t>(kv_head) * p.k_head[o];
-  const auto* v_head_ptr =
-      static_cast<const KvT*>(p.v[o]) + static_cast<std::int64_t>(kv_head) * p.v_head[o];
-  const auto* mask_row_ptr =
-      static_cast<const MaskT*>(p.mask[o]) + static_cast<std::int64_t>(row) * p.mask_row[o];
-
-  const float* rel_table_o = p.rel_table[o];
-  const bool has_rel = rel_table_o != nullptr;
-  const bool has_rel_proj = p.rel_proj != nullptr;
-  const std::int64_t rel_dist_s = p.rel_dist[o];
-  const std::int64_t rel_head_s = p.rel_head[o];
-  const std::int64_t rel_row_s = p.rel_row[o];
-  const std::int32_t* cell_pos_o = p.cell_pos[o];
-  const std::int64_t cell_pos_stride_s = p.cell_pos_stride[o];
-  const int qpos = has_rel ? p.q_pos[o][static_cast<std::int64_t>(row) * p.q_pos_stride[o]] : 0;
-  const float* rel_base[kGqa];
-  float rel_s[kGqa];
-#pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
-    rel_base[g] = has_rel ? rel_table_o + static_cast<std::int64_t>(head0 + g) * rel_head_s +
-                                static_cast<std::int64_t>(row) * rel_row_s
-                          : nullptr;
-    rel_s[g] = (has_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim)
-                   ? rel_base[g][static_cast<std::int64_t>(lane) * rel_dist_s]
-                   : 0.0f;
-  }
-
-  const int o_cells = p.cells[o];
-  const int c_start = static_cast<int>((static_cast<std::int64_t>(o_cells) * split) / o_splits);
-  const int c_end = static_cast<int>((static_cast<std::int64_t>(o_cells) * (split + 1)) / o_splits);
-
-  float row_max[kGqa];
-  float row_sum[kGqa];
-  float4 acc[kGqa];
-#pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
-    row_max[g] = -INFINITY;
-    row_sum[g] = 0.0f;
-    acc[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  }
-
-  auto accum_no_rel = [&](const float4 k4, const float4 v4, const float m_val) {
-#pragma unroll
-    for (int g = 0; g < kGqa; ++g) {
-      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
-      dot = WarpSum(dot);
-      const float score = dot + m_val;
-      if (isfinite(score)) {
-        if (score > row_max[g]) {
-          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
-          row_max[g] = score;
-          row_sum[g] = row_sum[g] * rescale + 1.0f;
-          acc[g].x = acc[g].x * rescale + v4.x;
-          acc[g].y = acc[g].y * rescale + v4.y;
-          acc[g].z = acc[g].z * rescale + v4.z;
-          acc[g].w = acc[g].w * rescale + v4.w;
-        } else {
-          const float prob = __expf(score - row_max[g]);
-          row_sum[g] += prob;
-          acc[g].x += prob * v4.x;
-          acc[g].y += prob * v4.y;
-          acc[g].z += prob * v4.z;
-          acc[g].w += prob * v4.w;
-        }
-      }
-    }
-  };
-
-  auto accum_with_rel = [&](const float4 k4, const float4 v4, const float m_val, const bool in_rel,
-                            const std::int64_t dist) {
-    float rp_lane = 0.0f;
-    if (in_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim) {
-      rp_lane = __ldg(p.rel_proj + dist * p.rel_proj_extent +
-                      static_cast<std::int64_t>(lane) * p.rel_proj_dim);
-    }
-#pragma unroll
-    for (int g = 0; g < kGqa; ++g) {
-      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
-      if (in_rel && has_rel_proj) {
-        if (p.rel_dim <= 32) {
-          dot += rel_s[g] * rp_lane;
-        } else {
-          for (int k = lane; k < p.rel_dim; k += 32) {
-            dot += rel_base[g][static_cast<std::int64_t>(k) * rel_dist_s] *
-                   __ldg(p.rel_proj + dist * p.rel_proj_extent +
-                         static_cast<std::int64_t>(k) * p.rel_proj_dim);
-          }
-        }
-      }
-      dot = WarpSum(dot);
-      float score = dot + m_val;
-      if (in_rel && !has_rel_proj) score += rel_base[g][dist * rel_dist_s];
-      if (isfinite(score)) {
-        if (score > row_max[g]) {
-          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
-          row_max[g] = score;
-          row_sum[g] = row_sum[g] * rescale + 1.0f;
-          acc[g].x = acc[g].x * rescale + v4.x;
-          acc[g].y = acc[g].y * rescale + v4.y;
-          acc[g].z = acc[g].z * rescale + v4.z;
-          acc[g].w = acc[g].w * rescale + v4.w;
-        } else {
-          const float prob = __expf(score - row_max[g]);
-          row_sum[g] += prob;
-          acc[g].x += prob * v4.x;
-          acc[g].y += prob * v4.y;
-          acc[g].z += prob * v4.z;
-          acc[g].w += prob * v4.w;
-        }
-      }
-    }
-  };
-
-  for (int c0 = c_start + warp * 32; c0 < c_end; c0 += kDecodeWarps * 32) {
-    const int c_lane = c0 + lane;
-    const float m_lane = c_lane < c_end ? LoadScalar(mask_row_ptr + c_lane) : -INFINITY;
-    unsigned active = __ballot_sync(0xffffffffu, isfinite(m_lane));
-    if (active == 0U) continue;
-
-    int cp_lane = -1;
-    unsigned rel_mask = 0U;
-    if (has_rel) {
-      cp_lane =
-          c_lane < c_end ? cell_pos_o[static_cast<std::int64_t>(c_lane) * cell_pos_stride_s] : -1;
-      const std::int64_t d_lane =
-          static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
-      rel_mask = __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < p.rel_extent);
-    }
-
-    if (~active == 0U && rel_mask == 0U) {
-      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s, lane);
-      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s, lane);
-      for (int bit = 0; bit < 32; ++bit) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
-        float4 k4_nxt;
-        float4 v4_nxt;
-        if (bit + 1 < 32) {
-          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * k_cell_s, lane);
-          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * v_cell_s, lane);
-        }
-        accum_no_rel(k4_cur, v4_cur, m_val);
-        if (bit + 1 < 32) {
-          k4_cur = k4_nxt;
-          v4_cur = v4_nxt;
-        }
-      }
-    } else if (~active == 0U) {
-      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s, lane);
-      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s, lane);
-      for (int bit = 0; bit < 32; ++bit) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
-        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
-        const std::int64_t dist =
-            in_rel ? (static_cast<std::int64_t>(qpos) -
-                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
-                   : -1;
-        float4 k4_nxt;
-        float4 v4_nxt;
-        if (bit + 1 < 32) {
-          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * k_cell_s, lane);
-          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * v_cell_s, lane);
-        }
-        accum_with_rel(k4_cur, v4_cur, m_val, in_rel, dist);
-        if (bit + 1 < 32) {
-          k4_cur = k4_nxt;
-          v4_cur = v4_nxt;
-        }
-      }
-    } else {
-      while (active != 0U) {
-        const int bit = __ffs(static_cast<int>(active)) - 1;
-        active &= (active - 1U);
-        const int c = c0 + bit;
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
-        const float4 k4 = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
-        const float4 v4 = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
-        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
-        const std::int64_t dist =
-            in_rel ? (static_cast<std::int64_t>(qpos) -
-                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
-                   : -1;
-        if (in_rel) {
-          accum_with_rel(k4, v4, m_val, true, dist);
-        } else {
-          accum_no_rel(k4, v4, m_val);
-        }
-      }
-    }
-  }
-
-  __shared__ float s_max[kDecodeWarps][kGqa];
-  __shared__ float s_sum[kDecodeWarps][kGqa];
-  __shared__ float4 s_acc[kDecodeWarps][kGqa][32];
-
-#pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
-    if (lane == 0) {
-      s_max[warp][g] = row_max[g];
-      s_sum[warp][g] = row_sum[g];
-    }
-    s_acc[warp][g][lane] = acc[g];
-  }
-  __syncthreads();
-
-  if (warp != 0) return;
-
-  const float* row_sinks_o = p.row_sinks[o];
-  const std::int64_t sink_head_s = p.sink_head[o];
-  const std::int64_t sink_row_s = p.sink_row[o];
-  const std::int64_t partial_base = p.partial_slot_base[o];
-
-#pragma unroll
-  for (int g = 0; g < kGqa; ++g) {
-    const int head = head0 + g;
-    float gmax = -INFINITY;
-#pragma unroll
-    for (int w = 0; w < kDecodeWarps; ++w) gmax = fmaxf(gmax, s_max[w][g]);
-
-    float gsum = 0.0f;
-    float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-    for (int w = 0; w < kDecodeWarps; ++w) {
-      if (s_max[w][g] > -INFINITY) {
-        const float f = __expf(s_max[w][g] - gmax);
-        gsum += s_sum[w][g] * f;
-        const float4 a = s_acc[w][g][lane];
-        gacc.x += a.x * f;
-        gacc.y += a.y * f;
-        gacc.z += a.z * f;
-        gacc.w += a.w * f;
-      }
-    }
-
-    if (o_splits == 1) {
-      if (row_sinks_o != nullptr) {
-        const float sink = row_sinks_o[static_cast<std::int64_t>(head) * sink_head_s +
-                                       static_cast<std::int64_t>(row) * sink_row_s];
-        const float joined = gmax == -INFINITY ? sink : fmaxf(gmax, sink);
-        const float f_acc = gmax == -INFINITY ? 0.0f : __expf(gmax - joined);
-        gsum = gsum * f_acc + __expf(sink - joined);
-        gacc.x *= f_acc;
-        gacc.y *= f_acc;
-        gacc.z *= f_acc;
-        gacc.w *= f_acc;
-      }
-      if (g == kGqa - 1) ggml_cuda_pdl_lc();
-      const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
-      float* out_ptr = p.out + static_cast<std::int64_t>(global_row) * p.out_row +
-                       static_cast<std::int64_t>(head) * p.out_head;
-      reinterpret_cast<float4*>(out_ptr)[lane] =
-          make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
-    } else {
-      if (g == kGqa - 1) ggml_cuda_pdl_lc();
-      const std::int64_t slot =
-          partial_base + (static_cast<std::int64_t>(row) * p.heads + head) * o_splits + split;
-      float* dst = p.partials + slot * kPartialStride;
-      reinterpret_cast<float4*>(dst)[lane] = gacc;
-      if (lane == 0) {
-        dst[kPartialMaxOffset] = gmax;
-        dst[kPartialSumOffset] = gsum;
-      }
-    }
-  }
+  __shared__ DecodeSmem<kGqa> smem;
+  Decode128Loop<KvT, MaskT, kGqa>(
+      smem, p.q[o], p.q_row[o], p.q_head[o],
+      static_cast<const KvT*>(p.k[o]) + static_cast<std::int64_t>(kv_head) * p.k_head[o],
+      p.k_cell[o],
+      static_cast<const KvT*>(p.v[o]) + static_cast<std::int64_t>(kv_head) * p.v_head[o],
+      p.v_cell[o],
+      static_cast<const MaskT*>(p.mask[o]) + static_cast<std::int64_t>(row) * p.mask_row[o],
+      p.rel_table[o], p.rel_dist[o], p.rel_head[o], p.rel_row[o], p.rel_proj, p.rel_proj_dim,
+      p.rel_proj_extent, p.rel_dim, p.rel_extent, p.q_pos[o], p.q_pos_stride[o], p.cell_pos[o],
+      p.cell_pos_stride[o], row, head0, p.cells[o], split, o_splits, p.scale);
+  Decode128Epilogue<kGqa>(smem.red, p.row_sinks[o], p.sink_head[o], p.sink_row[o], p.out, p.out_row,
+                          p.out_head, p.partials, p.partial_slot_base[o], row, global_row, head0,
+                          p.heads, split, o_splits);
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(kCombineWarps * 32)
     BiasedAttnOwnerCombine128Kernel(const __grid_constant__ OwnerKernelArgs p) {
   ggml_cuda_pdl_sync();
   const int head = static_cast<int>(blockIdx.x);
   const int global_row = static_cast<int>(blockIdx.y);
-  const int lane = static_cast<int>(threadIdx.x);
   const int o = global_row / p.seg_rows;
   const int row = global_row - o * p.seg_rows;
   const int o_splits = p.splits[o];
@@ -1063,43 +972,8 @@ __global__ void __launch_bounds__(32)
   }
   const std::int64_t base_slot =
       p.partial_slot_base[o] + (static_cast<std::int64_t>(row) * p.heads + head) * o_splits;
-
-  float gmax = -INFINITY;
-  for (int s = 0; s < o_splits; ++s) {
-    gmax = fmaxf(gmax, p.partials[(base_slot + s) * kPartialStride + kPartialMaxOffset]);
-  }
-  float gsum = 0.0f;
-  float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  for (int s = 0; s < o_splits; ++s) {
-    const float* src = p.partials + (base_slot + s) * kPartialStride;
-    const float smax = src[kPartialMaxOffset];
-    if (smax > -INFINITY) {
-      const float f = __expf(smax - gmax);
-      gsum += src[kPartialSumOffset] * f;
-      const float4 a = reinterpret_cast<const float4*>(src)[lane];
-      gacc.x += a.x * f;
-      gacc.y += a.y * f;
-      gacc.z += a.z * f;
-      gacc.w += a.w * f;
-    }
-  }
-  if (p.row_sinks[o] != nullptr) {
-    const float sink = p.row_sinks[o][static_cast<std::int64_t>(head) * p.sink_head[o] +
-                                      static_cast<std::int64_t>(row) * p.sink_row[o]];
-    const float joined = gmax == -INFINITY ? sink : fmaxf(gmax, sink);
-    const float f_acc = gmax == -INFINITY ? 0.0f : __expf(gmax - joined);
-    gsum = gsum * f_acc + __expf(sink - joined);
-    gacc.x *= f_acc;
-    gacc.y *= f_acc;
-    gacc.z *= f_acc;
-    gacc.w *= f_acc;
-  }
-  ggml_cuda_pdl_lc();
-  const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
-  float* out_ptr = p.out + static_cast<std::int64_t>(global_row) * p.out_row +
-                   static_cast<std::int64_t>(head) * p.out_head;
-  reinterpret_cast<float4*>(out_ptr)[lane] =
-      make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
+  Combine128Core(p.partials, base_slot, o_splits, p.row_sinks[o], p.sink_head[o], p.sink_row[o],
+                 p.out, p.out_row, p.out_head, head, row, global_row);
 }
 
 template <typename KvT, typename MaskT>
@@ -1109,6 +983,15 @@ void LaunchOwnerDecode(const OwnerKernelArgs& args, int max_splits, int gqa, cud
                   static_cast<unsigned>(total_rows));
   const ggml_cuda_kernel_launch_params lp(grid, dim3(kDecodeWarps * 32), 0, stream);
   switch (gqa) {
+    case 9:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 9>, lp, args);
+      break;
+    case 8:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 8>, lp, args);
+      break;
+    case 6:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 6>, lp, args);
+      break;
     case 4:
       ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 4>, lp, args);
       break;
@@ -1124,7 +1007,7 @@ void LaunchOwnerDecode(const OwnerKernelArgs& args, int max_splits, int gqa, cud
   }
   if (max_splits > 1) {
     const dim3 cgrid(static_cast<unsigned>(args.heads), static_cast<unsigned>(total_rows), 1);
-    const ggml_cuda_kernel_launch_params cp(cgrid, dim3(32), 0, stream);
+    const ggml_cuda_kernel_launch_params cp(cgrid, dim3(kCombineWarps * 32), 0, stream);
     ggml_cuda_kernel_launch(BiasedAttnOwnerCombine128Kernel, cp, args);
   }
 }
