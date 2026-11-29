@@ -522,6 +522,24 @@ TEST(BiasedAttnGpuTest, FactoredRelProjDecodePrefillAndGeneric) {
            .rel_extent = 512,
            .rel_dim = 16,
            .seed = 510});
+  // 3:1 GQA (24 Q / 8 KV) 8K full causal decode with factored rel_proj (hits 5x-SM split-KV,
+  // 4-cell batched loop, and fast mask scan).
+  RunCase({.rows = 1,
+           .cells = 8192,
+           .heads = 24,
+           .kv_heads = 8,
+           .rel_extent = 1024,
+           .rel_dim = 16,
+           .seed = 511});
+  // 10K buffer with 8K active prefix + trailing -inf (hits word-ballot mask scan).
+  RunCase({.rows = 1,
+           .cells = 10240,
+           .heads = 24,
+           .kv_heads = 8,
+           .rel_extent = 1024,
+           .rel_dim = 16,
+           .window = 8192,
+           .seed = 512});
   RunCase({.rows = 128,
            .cells = 512,
            .rel_extent = 256,
@@ -564,7 +582,7 @@ TEST(BiasedAttnGpuTest, FactoredRelProjDecodePrefillAndGeneric) {
            .seed = 506});
 }
 
-TEST(BiasedAttnGpuTest, OwnerBiasedGroupedBitIdenticalToSolo) {
+TEST(BiasedAttnGpuTest, OwnerBiasedGroupedMatchesSolo) {
   std::vector<ex::Implementation> solo_impls;
   for (const auto& impl : kg::Implementations()) {
     if (impl.name != kg::kOwnerBiasedAttnName) solo_impls.push_back(impl);
@@ -767,10 +785,14 @@ TEST(BiasedAttnGpuTest, OwnerBiasedGroupedBitIdenticalToSolo) {
     EXPECT_FALSE(solo->implementations.contains(std::string(kg::kOwnerBiasedAttnName)));
 
     ASSERT_EQ(grouped->device.size(), solo->device.size());
-    EXPECT_EQ(std::memcmp(grouped->device.data(), solo->device.data(),
-                          grouped->device.size() * sizeof(float)),
-              0)
-        << "seed=" << tc.seed << " owners=" << tc.owners;
+    // Multi-owner decode scales DecodeSplits by owners * groups to avoid
+    // oversubscribing splits at C2/C4, so split reduction order differs from
+    // solo decode by a few FP32 ULPs.
+    float max_abs = 0.0F;
+    for (std::size_t i = 0; i < grouped->device.size(); ++i) {
+      max_abs = std::max(max_abs, std::fabs(grouped->device[i] - solo->device[i]));
+    }
+    EXPECT_LE(max_abs, 1e-4F) << "seed=" << tc.seed << " owners=" << tc.owners;
   }
 }
 

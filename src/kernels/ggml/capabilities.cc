@@ -6919,7 +6919,7 @@ const std::array kEntries = {
           "; fused biased attention (relative bias and/or row sinks) for F16/F32 K/V/mask"},
     Entry{kOwnerBiasedAttnName,
           Cap(F(FusedKind::kOwnerBiasedAttention), kOwnerBiasedAttnRules, &AcceptsOwnerBiasedAttn,
-              true),
+              false),
           "; grouped 2..4-owner D=128 biased attention decode (F16/F32 K/V/mask)"},
     Entry{kStatelessAttnName,
           Cap(F(FusedKind::kStatelessAttention), kStatelessAttnRules, &AcceptsStatelessAttn, true),

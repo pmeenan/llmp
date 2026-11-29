@@ -50,9 +50,6 @@ constexpr int kMaxSplits = 64;
 constexpr int kDecodeDim = 128;
 constexpr int kActiveScanMaxCells = 16384;
 constexpr int kActiveScanMaxChunks = kActiveScanMaxCells / 32;
-constexpr int kPartialMaxOffset = kDecodeDim;
-constexpr int kPartialSumOffset = kDecodeDim + 1;
-constexpr int kPartialStride = kDecodeDim + 4;  // 16-byte aligned for float4 partials
 constexpr float kLog2E = 1.4426950408889634f;
 
 int Capability(int device) { return ggml_cuda_info().devices[device].cc / 10; }
@@ -62,6 +59,15 @@ bool PtrAligned(const ggml_tensor* t, std::size_t align) {
 }
 
 std::uint64_t Align256(std::uint64_t bytes) { return (bytes + kBlock - 1) / kBlock * kBlock; }
+
+std::uint64_t PartialAccBytes(std::uint64_t total_slots) {
+  return Align256(total_slots * static_cast<std::uint64_t>(kDecodeDim) * sizeof(float));
+}
+
+std::uint64_t PartialTotalBytes(std::uint64_t total_slots) {
+  if (total_slots == 0) return 0;
+  return Align256(PartialAccBytes(total_slots) + total_slots * sizeof(float2));
+}
 
 struct BiasedTensors {
   const ggml_tensor* q = nullptr;
@@ -166,7 +172,7 @@ int DecodeGqaGroup(const ggml_tensor* node) {
   return 1;
 }
 
-int DecodeSplits(int device, const ggml_tensor* node) {
+int DecodeSplits(int device, const ggml_tensor* node, int owner_count = 1) {
   if (!FastDecode128(node)) return 1;
   const std::int64_t rows = node->src[0]->ne[1];
   const std::int64_t heads = node->src[0]->ne[2];
@@ -174,17 +180,21 @@ int DecodeSplits(int device, const ggml_tensor* node) {
   const int gqa = DecodeGqaGroup(node);
   if (cells < 512) return 1;
   const int nsm = ggml_cuda_info().devices[device].nsm;
-  const std::int64_t total_groups = rows * (heads / gqa);
-  const std::int64_t target_4x = std::int64_t{4} * nsm;
-  if (total_groups >= target_4x) return 1;
-  const int want_4x = static_cast<int>((target_4x + total_groups - 1) / total_groups);
+  const std::int64_t total_groups = rows * (heads / gqa) * owner_count;
+  // Long contexts (cells >= 4096) with low-register F16 GQA <= 3 fit 5 CTAs/SM
+  // on sm_121a; targeting 5 * nsm puts 20 warps/SM in flight in one full wave.
+  const bool fit_5x =
+      owner_count == 1 && cells >= 4096 && gqa <= 3 && node->src[1]->type == GGML_TYPE_F16;
+  const std::int64_t target_hi = std::int64_t{fit_5x ? 5 : 4} * nsm;
+  if (total_groups >= target_hi) return 1;
+  const int want_hi = static_cast<int>((target_hi + total_groups - 1) / total_groups);
   const int want_2x = static_cast<int>((std::int64_t{2} * nsm + total_groups - 1) / total_groups);
   const int want_1x =
       static_cast<int>((static_cast<std::int64_t>(nsm) + total_groups - 1) / total_groups);
   const int max_by_c = static_cast<int>(cells / 32);
   int chosen = max_by_c;
-  if (max_by_c >= want_4x) {
-    chosen = want_4x;
+  if (max_by_c >= want_hi) {
+    chosen = want_hi;
   } else if (max_by_c >= want_2x) {
     chosen = want_2x;
   } else if (max_by_c >= want_1x) {
@@ -205,6 +215,7 @@ struct KernelArgs {
   const float* row_sinks = nullptr;
   float* out = nullptr;
   float* partials = nullptr;
+  float2* partial_ms = nullptr;
   std::int64_t q_d = 0, q_row = 0, q_head = 0;
   std::int64_t k_d = 0, k_cell = 0, k_head = 0;
   std::int64_t v_d = 0, v_cell = 0, v_head = 0;
@@ -227,12 +238,20 @@ __device__ __forceinline__ float WarpSum(float v) {
   return v;
 }
 
+__device__ __forceinline__ float WarpMax(float v) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, mask));
+  }
+  return v;
+}
+
 template <typename T>
 __device__ __forceinline__ float LoadScalar(const T* p) {
   if constexpr (std::is_same_v<T, half>) {
-    return __half2float(*p);
+    return __half2float(__ldg(p));
   } else {
-    return *p;
+    return __ldg(p);
   }
 }
 
@@ -246,12 +265,44 @@ struct RawVec4<half> {
   using type = uint2;
 };
 
+__device__ __forceinline__ std::uint64_t MakeL2EvictFirstPolicy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  std::uint64_t policy = 0;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+  return policy;
+#else
+  return 0;
+#endif
+}
+
 template <typename T>
-__device__ __forceinline__ typename RawVec4<T>::type LoadRaw4(const T* base, int lane) {
+__device__ __forceinline__ typename RawVec4<T>::type LoadRaw4Stream(const T* base, int lane,
+                                                                    std::uint64_t l2_policy) {
   if constexpr (std::is_same_v<T, half>) {
-    return __ldg(reinterpret_cast<const uint2*>(base) + lane);
+    const uint2* ptr = reinterpret_cast<const uint2*>(base) + lane;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 out;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.b32 {%0, %1}, [%2], %3;"
+                 : "=r"(out.x), "=r"(out.y)
+                 : "l"(ptr), "l"(l2_policy));
+    return out;
+#else
+    (void)l2_policy;
+    return __ldg(ptr);
+#endif
   } else {
-    return __ldg(reinterpret_cast<const float4*>(base) + lane);
+    const float4* ptr = reinterpret_cast<const float4*>(base) + lane;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float4 out;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=f"(out.x), "=f"(out.y), "=f"(out.z), "=f"(out.w)
+        : "l"(ptr), "l"(l2_policy));
+    return out;
+#else
+    (void)l2_policy;
+    return __ldg(ptr);
+#endif
   }
 }
 
@@ -279,6 +330,8 @@ template <int kGqa>
 union DecodeSmem {
   struct {
     std::uint8_t chunk_active[kActiveScanMaxChunks];
+    std::uint8_t warp_all[kDecodeWarps];
+    std::uint32_t active_words[kActiveScanMaxChunks / 32];
     int bounds[4];
   } scan;
   struct {
@@ -312,6 +365,7 @@ __device__ __forceinline__ void Decode128Loop(
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const float q_scale = scale * kLog2E;
+  const std::uint64_t l2_policy = MakeL2EvictFirstPolicy();
 
   int p0_start = 0;
   int p0_end = 0;
@@ -322,72 +376,113 @@ __device__ __forceinline__ void Decode128Loop(
     p0_end = static_cast<int>((static_cast<std::int64_t>(cells) * (split + 1)) / splits);
   } else {
     const int n_chunks = (cells + 31) >> 5;
+    bool warp_all = true;
     for (int ch = warp; ch < n_chunks; ch += kDecodeWarps) {
       const int c = (ch << 5) + lane;
       const bool fin = c < cells && isfinite(LoadScalar(mask_row_ptr + c));
       const unsigned any = __any_sync(0xffffffffu, fin);
+      warp_all = warp_all && (any != 0U);
       if (lane == 0) smem.scan.chunk_active[ch] = any ? 1U : 0U;
     }
+    if (lane == 0) smem.scan.warp_all[warp] = warp_all ? 1U : 0U;
     __syncthreads();
-    if (tid == 0) {
-      int first_ch = -1;
-      int last_ch = -1;
-      int best_gap_len = 0;
-      int best_gap_s = 0;
-      int best_gap_e = 0;
-      int cur_gap_s = -1;
-      for (int ch = 0; ch < n_chunks; ++ch) {
-        if (smem.scan.chunk_active[ch] != 0U) {
-          if (first_ch < 0) first_ch = ch;
-          if (cur_gap_s >= 0) {
-            const int gap_len = ch - cur_gap_s;
-            if (gap_len > best_gap_len) {
-              best_gap_len = gap_len;
-              best_gap_s = cur_gap_s;
-              best_gap_e = ch;
+    if (smem.scan.warp_all[0] && smem.scan.warp_all[1] && smem.scan.warp_all[2] &&
+        smem.scan.warp_all[3]) {
+      p0_start = static_cast<int>((static_cast<std::int64_t>(cells) * split) / splits);
+      p0_end = static_cast<int>((static_cast<std::int64_t>(cells) * (split + 1)) / splits);
+    } else {
+      if (warp == 0) {
+        const int n_words = (n_chunks + 31) >> 5;
+        for (int w = 0; w < n_words; ++w) {
+          const int ch = (w << 5) + lane;
+          const unsigned bits =
+              __ballot_sync(0xffffffffu, ch < n_chunks && smem.scan.chunk_active[ch] != 0U);
+          if (lane == 0) smem.scan.active_words[w] = bits;
+        }
+        if (lane == 0) {
+          int first_ch = -1;
+          int last_ch = -1;
+          int best_gap_len = 0;
+          int best_gap_s = 0;
+          int best_gap_e = 0;
+          int cur_gap_s = -1;
+          for (int w = 0; w < n_words; ++w) {
+            const unsigned bits = smem.scan.active_words[w];
+            const int base = w << 5;
+            const int wlen = min(32, n_chunks - base);
+            const unsigned full_word = wlen == 32 ? 0xFFFFFFFFu : ((1U << wlen) - 1U);
+            if (bits == full_word) {
+              if (first_ch < 0) first_ch = base;
+              if (cur_gap_s >= 0) {
+                const int gap_len = base - cur_gap_s;
+                if (gap_len > best_gap_len) {
+                  best_gap_len = gap_len;
+                  best_gap_s = cur_gap_s;
+                  best_gap_e = base;
+                }
+                cur_gap_s = -1;
+              }
+              last_ch = base + wlen - 1;
+            } else if (bits == 0U) {
+              if (first_ch >= 0 && cur_gap_s < 0) cur_gap_s = base;
+            } else {
+              for (int b = 0; b < wlen; ++b) {
+                const int ch = base + b;
+                if (((bits >> b) & 1U) != 0U) {
+                  if (first_ch < 0) first_ch = ch;
+                  if (cur_gap_s >= 0) {
+                    const int gap_len = ch - cur_gap_s;
+                    if (gap_len > best_gap_len) {
+                      best_gap_len = gap_len;
+                      best_gap_s = cur_gap_s;
+                      best_gap_e = ch;
+                    }
+                    cur_gap_s = -1;
+                  }
+                  last_ch = ch;
+                } else if (first_ch >= 0 && cur_gap_s < 0) {
+                  cur_gap_s = ch;
+                }
+              }
             }
-            cur_gap_s = -1;
           }
-          last_ch = ch;
-        } else if (first_ch >= 0 && cur_gap_s < 0) {
-          cur_gap_s = ch;
+          if (first_ch < 0) {
+            smem.scan.bounds[0] = 0;
+            smem.scan.bounds[1] = 0;
+            smem.scan.bounds[2] = 0;
+            smem.scan.bounds[3] = 0;
+          } else {
+            const int lo = first_ch << 5;
+            const int hi = min((last_ch + 1) << 5, cells);
+            if (best_gap_len > 0) {
+              smem.scan.bounds[0] = lo;
+              smem.scan.bounds[1] = best_gap_s << 5;
+              smem.scan.bounds[2] = best_gap_e << 5;
+              smem.scan.bounds[3] = hi;
+            } else {
+              smem.scan.bounds[0] = lo;
+              smem.scan.bounds[1] = hi;
+              smem.scan.bounds[2] = hi;
+              smem.scan.bounds[3] = hi;
+            }
+          }
         }
       }
-      if (first_ch < 0) {
-        smem.scan.bounds[0] = 0;
-        smem.scan.bounds[1] = 0;
-        smem.scan.bounds[2] = 0;
-        smem.scan.bounds[3] = 0;
-      } else {
-        const int lo = first_ch << 5;
-        const int hi = min((last_ch + 1) << 5, cells);
-        if (best_gap_len > 0) {
-          smem.scan.bounds[0] = lo;
-          smem.scan.bounds[1] = best_gap_s << 5;
-          smem.scan.bounds[2] = best_gap_e << 5;
-          smem.scan.bounds[3] = hi;
-        } else {
-          smem.scan.bounds[0] = lo;
-          smem.scan.bounds[1] = hi;
-          smem.scan.bounds[2] = hi;
-          smem.scan.bounds[3] = hi;
-        }
-      }
+      __syncthreads();
+      const int lo = smem.scan.bounds[0];
+      const int b0 = smem.scan.bounds[1];
+      const int a1 = smem.scan.bounds[2];
+      const int hi = smem.scan.bounds[3];
+      const int len0 = b0 - lo;
+      const int len1 = hi - a1;
+      const int total = len0 + len1;
+      const int u_start = static_cast<int>((static_cast<std::int64_t>(total) * split) / splits);
+      const int u_end = static_cast<int>((static_cast<std::int64_t>(total) * (split + 1)) / splits);
+      p0_start = lo + min(u_start, len0);
+      p0_end = lo + min(u_end, len0);
+      p1_start = a1 + max(0, u_start - len0);
+      p1_end = a1 + max(0, u_end - len0);
     }
-    __syncthreads();
-    const int lo = smem.scan.bounds[0];
-    const int b0 = smem.scan.bounds[1];
-    const int a1 = smem.scan.bounds[2];
-    const int hi = smem.scan.bounds[3];
-    const int len0 = b0 - lo;
-    const int len1 = hi - a1;
-    const int total = len0 + len1;
-    const int u_start = static_cast<int>((static_cast<std::int64_t>(total) * split) / splits);
-    const int u_end = static_cast<int>((static_cast<std::int64_t>(total) * (split + 1)) / splits);
-    p0_start = lo + min(u_start, len0);
-    p0_end = lo + min(u_end, len0);
-    p1_start = a1 + max(0, u_start - len0);
-    p1_end = a1 + max(0, u_end - len0);
     __syncthreads();
   }
 
@@ -546,6 +641,112 @@ __device__ __forceinline__ void Decode128Loop(
                                  ? (rel_proj + static_cast<std::int64_t>(lane) * rel_proj_dim)
                                  : nullptr;
 
+  auto run_full_no_rel = [&](int c0, int n, float m_lane) {
+    const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s;
+    const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s;
+    if constexpr (kGqa <= 3) {
+      const bool zero_mask = __all_sync(0xffffffffu, lane >= n || m_lane == 0.0f);
+      int j = 0;
+#pragma unroll 1
+      for (; j + 3 < n; j += 4) {
+        const RawT k0 = LoadRaw4Stream(k_ptr, lane, l2_policy);
+        const RawT k1 = LoadRaw4Stream(k_ptr + k_cell_s, lane, l2_policy);
+        const RawT k2 = LoadRaw4Stream(k_ptr + 2 * k_cell_s, lane, l2_policy);
+        const RawT k3 = LoadRaw4Stream(k_ptr + 3 * k_cell_s, lane, l2_policy);
+        const RawT v0 = LoadRaw4Stream(v_ptr, lane, l2_policy);
+        const RawT v1 = LoadRaw4Stream(v_ptr + v_cell_s, lane, l2_policy);
+        const RawT v2 = LoadRaw4Stream(v_ptr + 2 * v_cell_s, lane, l2_policy);
+        const RawT v3 = LoadRaw4Stream(v_ptr + 3 * v_cell_s, lane, l2_policy);
+        k_ptr += 4 * k_cell_s;
+        v_ptr += 4 * v_cell_s;
+
+        float s[kGqa][4];
+        auto dot_k = [&](const RawT k_raw, int u) {
+          const float mv = zero_mask ? 0.0f : __shfl_sync(0xffffffffu, m_lane, j + u);
+          const float4 k4 = UnpackVec4<KvT>(k_raw);
+#pragma unroll
+          for (int g = 0; g < kGqa; ++g) {
+            const float4 qv = load_q(g);
+            const float d = fmaf(qv.x, k4.x, fmaf(qv.y, k4.y, fmaf(qv.z, k4.z, qv.w * k4.w)));
+            s[g][u] = WarpSum(d) + mv;
+          }
+        };
+        dot_k(k0, 0);
+        dot_k(k1, 1);
+        dot_k(k2, 2);
+        dot_k(k3, 3);
+
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+          const float m4 = fmaxf(fmaxf(s[g][0], s[g][1]), fmaxf(s[g][2], s[g][3]));
+          if (m4 > row_max[g]) {
+            const float alpha = row_max[g] == -INFINITY ? 0.0f : exp2f(row_max[g] - m4);
+            row_max[g] = m4;
+            row_sum[g] *= alpha;
+            acc[g].x *= alpha;
+            acc[g].y *= alpha;
+            acc[g].z *= alpha;
+            acc[g].w *= alpha;
+          }
+          const float rm = row_max[g];
+          const float p0 = exp2f(s[g][0] - rm);
+          const float p1 = exp2f(s[g][1] - rm);
+          const float p2 = exp2f(s[g][2] - rm);
+          const float p3 = exp2f(s[g][3] - rm);
+          s[g][0] = p0;
+          s[g][1] = p1;
+          s[g][2] = p2;
+          s[g][3] = p3;
+          row_sum[g] += (p0 + p1) + (p2 + p3);
+        }
+
+        auto acc_v = [&](const RawT v_raw, int u) {
+          const float4 v4 = UnpackVec4<KvT>(v_raw);
+#pragma unroll
+          for (int g = 0; g < kGqa; ++g) {
+            const float pg = s[g][u];
+            acc[g].x = fmaf(pg, v4.x, acc[g].x);
+            acc[g].y = fmaf(pg, v4.y, acc[g].y);
+            acc[g].z = fmaf(pg, v4.z, acc[g].z);
+            acc[g].w = fmaf(pg, v4.w, acc[g].w);
+          }
+        };
+        acc_v(v0, 0);
+        acc_v(v1, 1);
+        acc_v(v2, 2);
+        acc_v(v3, 3);
+      }
+      for (; j < n; ++j) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+        const RawT k_raw = LoadRaw4Stream(k_ptr, lane, l2_policy);
+        const RawT v_raw = LoadRaw4Stream(v_ptr, lane, l2_policy);
+        k_ptr += k_cell_s;
+        v_ptr += v_cell_s;
+        accum_no_rel(k_raw, v_raw, m_val);
+      }
+    } else {
+      RawT k_cur = LoadRaw4Stream(k_ptr, lane, l2_policy);
+      RawT v_cur = LoadRaw4Stream(v_ptr, lane, l2_policy);
+#pragma unroll 1
+      for (int j = 0; j < n; ++j) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+        RawT k_nxt;
+        RawT v_nxt;
+        if (j + 1 < n) {
+          k_ptr += k_cell_s;
+          v_ptr += v_cell_s;
+          k_nxt = LoadRaw4Stream(k_ptr, lane, l2_policy);
+          v_nxt = LoadRaw4Stream(v_ptr, lane, l2_policy);
+        }
+        accum_no_rel(k_cur, v_cur, m_val);
+        if (j + 1 < n) {
+          k_cur = k_nxt;
+          v_cur = v_nxt;
+        }
+      }
+    }
+  };
+
 #pragma unroll 1
   for (int seg = 0; seg < 2; ++seg) {
     const int seg_start = seg == 0 ? p0_start : p1_start;
@@ -565,101 +766,156 @@ __device__ __forceinline__ void Decode128Loop(
 
       if constexpr (kRelMode == 0) {
         if (warp_active == full_mask) {
-          const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s;
-          const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s;
-          RawT k_cur = LoadRaw4(k_ptr, lane);
-          RawT v_cur = LoadRaw4(v_ptr, lane);
-#pragma unroll 1
-          for (int j = 0; j < n; ++j) {
-            const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
-            RawT k_nxt;
-            RawT v_nxt;
-            if (j + 1 < n) {
-              k_ptr += k_cell_s;
-              v_ptr += v_cell_s;
-              k_nxt = LoadRaw4(k_ptr, lane);
-              v_nxt = LoadRaw4(v_ptr, lane);
-            }
-            accum_no_rel(k_cur, v_cur, m_val);
-            if (j + 1 < n) {
-              k_cur = k_nxt;
-              v_cur = v_nxt;
-            }
-          }
+          run_full_no_rel(c0, n, m_lane);
         } else {
           while (warp_active != 0U) {
             const int j = __ffs(static_cast<int>(warp_active)) - 1;
             warp_active &= (warp_active - 1U);
             const int c = c0 + j;
             const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
-            const RawT k_raw = LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
-            const RawT v_raw = LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+            const RawT k_raw = LoadRaw4Stream(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s,
+                                              lane, l2_policy);
+            const RawT v_raw = LoadRaw4Stream(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s,
+                                              lane, l2_policy);
             accum_no_rel(k_raw, v_raw, m_val);
           }
         }
       } else {
         const int cp_lane =
-            lane < n ? cell_pos[static_cast<std::int64_t>(c_lane) * cell_pos_stride] : -1;
+            lane < n ? __ldg(cell_pos + static_cast<std::int64_t>(c_lane) * cell_pos_stride) : -1;
         const std::int64_t d_lane =
             static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
         const unsigned warp_rel =
             __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < rel_extent);
 
         if (warp_active == full_mask && warp_rel == 0U) {
-          const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s;
-          const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s;
-          RawT k_cur = LoadRaw4(k_ptr, lane);
-          RawT v_cur = LoadRaw4(v_ptr, lane);
-#pragma unroll 1
-          for (int j = 0; j < n; ++j) {
-            const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
-            RawT k_nxt;
-            RawT v_nxt;
-            if (j + 1 < n) {
-              k_ptr += k_cell_s;
-              v_ptr += v_cell_s;
-              k_nxt = LoadRaw4(k_ptr, lane);
-              v_nxt = LoadRaw4(v_ptr, lane);
-            }
-            accum_no_rel(k_cur, v_cur, m_val);
-            if (j + 1 < n) {
-              k_cur = k_nxt;
-              v_cur = v_nxt;
-            }
-          }
+          run_full_no_rel(c0, n, m_lane);
         } else if constexpr (kRelMode == 1) {
           if (warp_active == full_mask && warp_rel == full_mask) {
             const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s;
             const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s;
-            RawT k_cur = LoadRaw4(k_ptr, lane);
-            RawT v_cur = LoadRaw4(v_ptr, lane);
-            const int dist0 = qpos - __shfl_sync(0xffffffffu, cp_lane, 0);
-            float rp_cur =
-                rp_lane_ptr != nullptr
-                    ? __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist0) * rel_proj_extent)
-                    : 0.0f;
+            if constexpr (kGqa <= 3) {
+              const bool zero_mask = __all_sync(0xffffffffu, lane >= n || m_lane == 0.0f);
+              int j = 0;
 #pragma unroll 1
-            for (int j = 0; j < n; ++j) {
-              const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
-              RawT k_nxt;
-              RawT v_nxt;
-              float rp_nxt = 0.0f;
-              if (j + 1 < n) {
+              for (; j + 3 < n; j += 4) {
+                const RawT k0 = LoadRaw4Stream(k_ptr, lane, l2_policy);
+                const RawT k1 = LoadRaw4Stream(k_ptr + k_cell_s, lane, l2_policy);
+                const RawT k2 = LoadRaw4Stream(k_ptr + 2 * k_cell_s, lane, l2_policy);
+                const RawT k3 = LoadRaw4Stream(k_ptr + 3 * k_cell_s, lane, l2_policy);
+                const RawT v0 = LoadRaw4Stream(v_ptr, lane, l2_policy);
+                const RawT v1 = LoadRaw4Stream(v_ptr + v_cell_s, lane, l2_policy);
+                const RawT v2 = LoadRaw4Stream(v_ptr + 2 * v_cell_s, lane, l2_policy);
+                const RawT v3 = LoadRaw4Stream(v_ptr + 3 * v_cell_s, lane, l2_policy);
+                k_ptr += 4 * k_cell_s;
+                v_ptr += 4 * v_cell_s;
+
+                float s[kGqa][4];
+                auto dot_k = [&](const RawT k_raw, int u) {
+                  const float mv = zero_mask ? 0.0f : __shfl_sync(0xffffffffu, m_lane, j + u);
+                  const int du = qpos - __shfl_sync(0xffffffffu, cp_lane, j + u);
+                  const float rp_u =
+                      rp_lane_ptr != nullptr
+                          ? __ldg(rp_lane_ptr + static_cast<std::int64_t>(du) * rel_proj_extent)
+                          : 0.0f;
+                  const float4 k4 = UnpackVec4<KvT>(k_raw);
+#pragma unroll
+                  for (int g = 0; g < kGqa; ++g) {
+                    const float4 qv = load_q(g);
+                    float d = fmaf(qv.x, k4.x, fmaf(qv.y, k4.y, fmaf(qv.z, k4.z, qv.w * k4.w)));
+                    d = fmaf(load_rel_s(g), rp_u, d);
+                    s[g][u] = WarpSum(d) + mv;
+                  }
+                };
+                dot_k(k0, 0);
+                dot_k(k1, 1);
+                dot_k(k2, 2);
+                dot_k(k3, 3);
+
+#pragma unroll
+                for (int g = 0; g < kGqa; ++g) {
+                  const float m4 = fmaxf(fmaxf(s[g][0], s[g][1]), fmaxf(s[g][2], s[g][3]));
+                  if (m4 > row_max[g]) {
+                    const float alpha = row_max[g] == -INFINITY ? 0.0f : exp2f(row_max[g] - m4);
+                    row_max[g] = m4;
+                    row_sum[g] *= alpha;
+                    acc[g].x *= alpha;
+                    acc[g].y *= alpha;
+                    acc[g].z *= alpha;
+                    acc[g].w *= alpha;
+                  }
+                  const float rm = row_max[g];
+                  const float p0 = exp2f(s[g][0] - rm);
+                  const float p1 = exp2f(s[g][1] - rm);
+                  const float p2 = exp2f(s[g][2] - rm);
+                  const float p3 = exp2f(s[g][3] - rm);
+                  s[g][0] = p0;
+                  s[g][1] = p1;
+                  s[g][2] = p2;
+                  s[g][3] = p3;
+                  row_sum[g] += (p0 + p1) + (p2 + p3);
+                }
+
+                auto acc_v = [&](const RawT v_raw, int u) {
+                  const float4 v4 = UnpackVec4<KvT>(v_raw);
+#pragma unroll
+                  for (int g = 0; g < kGqa; ++g) {
+                    const float pg = s[g][u];
+                    acc[g].x = fmaf(pg, v4.x, acc[g].x);
+                    acc[g].y = fmaf(pg, v4.y, acc[g].y);
+                    acc[g].z = fmaf(pg, v4.z, acc[g].z);
+                    acc[g].w = fmaf(pg, v4.w, acc[g].w);
+                  }
+                };
+                acc_v(v0, 0);
+                acc_v(v1, 1);
+                acc_v(v2, 2);
+                acc_v(v3, 3);
+              }
+              for (; j < n; ++j) {
+                const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+                const RawT k_raw = LoadRaw4Stream(k_ptr, lane, l2_policy);
+                const RawT v_raw = LoadRaw4Stream(v_ptr, lane, l2_policy);
                 k_ptr += k_cell_s;
                 v_ptr += v_cell_s;
-                k_nxt = LoadRaw4(k_ptr, lane);
-                v_nxt = LoadRaw4(v_ptr, lane);
-                const int dist_nxt = qpos - __shfl_sync(0xffffffffu, cp_lane, j + 1);
-                if (rp_lane_ptr != nullptr) {
-                  rp_nxt =
-                      __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist_nxt) * rel_proj_extent);
-                }
+                const int dist = qpos - __shfl_sync(0xffffffffu, cp_lane, j);
+                const float rp_lane =
+                    rp_lane_ptr != nullptr
+                        ? __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist) * rel_proj_extent)
+                        : 0.0f;
+                accum_fast_rel(k_raw, v_raw, m_val, rp_lane);
               }
-              accum_fast_rel(k_cur, v_cur, m_val, rp_cur);
-              if (j + 1 < n) {
-                k_cur = k_nxt;
-                v_cur = v_nxt;
-                rp_cur = rp_nxt;
+            } else {
+              RawT k_cur = LoadRaw4Stream(k_ptr, lane, l2_policy);
+              RawT v_cur = LoadRaw4Stream(v_ptr, lane, l2_policy);
+              const int dist0 = qpos - __shfl_sync(0xffffffffu, cp_lane, 0);
+              float rp_cur =
+                  rp_lane_ptr != nullptr
+                      ? __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist0) * rel_proj_extent)
+                      : 0.0f;
+#pragma unroll 1
+              for (int j = 0; j < n; ++j) {
+                const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+                RawT k_nxt;
+                RawT v_nxt;
+                float rp_nxt = 0.0f;
+                if (j + 1 < n) {
+                  k_ptr += k_cell_s;
+                  v_ptr += v_cell_s;
+                  k_nxt = LoadRaw4Stream(k_ptr, lane, l2_policy);
+                  v_nxt = LoadRaw4Stream(v_ptr, lane, l2_policy);
+                  const int dist_nxt = qpos - __shfl_sync(0xffffffffu, cp_lane, j + 1);
+                  if (rp_lane_ptr != nullptr) {
+                    rp_nxt =
+                        __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist_nxt) * rel_proj_extent);
+                  }
+                }
+                accum_fast_rel(k_cur, v_cur, m_val, rp_cur);
+                if (j + 1 < n) {
+                  k_cur = k_nxt;
+                  v_cur = v_nxt;
+                  rp_cur = rp_nxt;
+                }
               }
             }
           } else {
@@ -668,10 +924,10 @@ __device__ __forceinline__ void Decode128Loop(
               warp_active &= (warp_active - 1U);
               const int c = c0 + j;
               const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
-              const RawT k_raw =
-                  LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
-              const RawT v_raw =
-                  LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+              const RawT k_raw = LoadRaw4Stream(
+                  k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane, l2_policy);
+              const RawT v_raw = LoadRaw4Stream(
+                  v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane, l2_policy);
               if (((warp_rel >> j) & 1U) == 0U) {
                 accum_no_rel(k_raw, v_raw, m_val);
               } else {
@@ -690,8 +946,10 @@ __device__ __forceinline__ void Decode128Loop(
             warp_active &= (warp_active - 1U);
             const int c = c0 + j;
             const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
-            const RawT k_raw = LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
-            const RawT v_raw = LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+            const RawT k_raw = LoadRaw4Stream(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s,
+                                              lane, l2_policy);
+            const RawT v_raw = LoadRaw4Stream(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s,
+                                              lane, l2_policy);
             if (((warp_rel >> j) & 1U) == 0U) {
               accum_no_rel(k_raw, v_raw, m_val);
             } else {
@@ -718,13 +976,11 @@ __device__ __forceinline__ void Decode128Loop(
 }
 
 template <int kGqa>
-__device__ __forceinline__ void Decode128Epilogue(const DecodeReduceSmem<kGqa>& red,
-                                                  const float* row_sinks, std::int64_t sink_head_s,
-                                                  std::int64_t sink_row_s, float* out_base,
-                                                  std::int64_t out_row_s, std::int64_t out_head_s,
-                                                  float* partials, std::int64_t partial_slot_base,
-                                                  int row, int out_row, int head0, int heads,
-                                                  int split, int splits) {
+__device__ __forceinline__ void Decode128Epilogue(
+    const DecodeReduceSmem<kGqa>& red, const float* row_sinks, std::int64_t sink_head_s,
+    std::int64_t sink_row_s, float* out_base, std::int64_t out_row_s, std::int64_t out_head_s,
+    float* partials, float2* partial_ms, std::int64_t partial_slot_base, int row, int out_row,
+    int head0, int heads, int split, int splits) {
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -773,54 +1029,49 @@ __device__ __forceinline__ void Decode128Epilogue(const DecodeReduceSmem<kGqa>& 
       if (g == kGqa - 1) ggml_cuda_pdl_lc();
       const std::int64_t slot =
           partial_slot_base + (static_cast<std::int64_t>(row) * heads + head) * splits + split;
-      float* dst = partials + slot * kPartialStride;
+      float* dst = partials + slot * kDecodeDim;
       reinterpret_cast<float4*>(dst)[lane] = gacc;
       if (lane == 0) {
-        dst[kPartialMaxOffset] = gmax;
-        dst[kPartialSumOffset] = gsum;
+        partial_ms[slot] = make_float2(gmax, gsum);
       }
     }
   }
 }
 
-__device__ __forceinline__ void Combine128Core(const float* partials, std::int64_t base_slot,
-                                               int splits, const float* row_sinks,
-                                               std::int64_t sink_head_s, std::int64_t sink_row_s,
-                                               float* out_base, std::int64_t out_row_s,
-                                               std::int64_t out_head_s, int head, int row,
-                                               int out_row) {
+__device__ __forceinline__ void Combine128Core(const float* partials, const float2* partial_ms,
+                                               std::int64_t base_slot, int splits,
+                                               const float* row_sinks, std::int64_t sink_head_s,
+                                               std::int64_t sink_row_s, float* out_base,
+                                               std::int64_t out_row_s, std::int64_t out_head_s,
+                                               int head, int row, int out_row) {
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
 
-  __shared__ float s_wmax[kCombineWarps];
   __shared__ float s_wsum[kCombineWarps];
   __shared__ float4 s_wacc[kCombineWarps][32];
 
-  float wmax = -INFINITY;
-  for (int s = warp; s < splits; s += kCombineWarps) {
-    wmax = fmaxf(wmax, partials[(base_slot + s) * kPartialStride + kPartialMaxOffset]);
+  // Every warp finds gmax in parallel across lanes over contiguous float2
+  // (max, sum) entries without needing a block barrier.
+  float lmax = -INFINITY;
+  for (int s = lane; s < splits; s += 32) {
+    lmax = fmaxf(lmax, __ldg(partial_ms + base_slot + s).x);
   }
-  if (lane == 0) s_wmax[warp] = wmax;
-  __syncthreads();
-
-  float gmax = -INFINITY;
-#pragma unroll
-  for (int w = 0; w < kCombineWarps; ++w) gmax = fmaxf(gmax, s_wmax[w]);
+  const float gmax = WarpMax(lmax);
 
   float wsum = 0.0f;
   float4 wacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   for (int s = warp; s < splits; s += kCombineWarps) {
-    const float* src = partials + (base_slot + s) * kPartialStride;
-    const float smax = src[kPartialMaxOffset];
-    if (smax > -INFINITY) {
-      const float f = exp2f(smax - gmax);
-      wsum += src[kPartialSumOffset] * f;
-      const float4 a = reinterpret_cast<const float4*>(src)[lane];
-      wacc.x += a.x * f;
-      wacc.y += a.y * f;
-      wacc.z += a.z * f;
-      wacc.w += a.w * f;
+    const float2 ms = __ldg(partial_ms + base_slot + s);
+    if (ms.x > -INFINITY) {
+      const float f = exp2f(ms.x - gmax);
+      wsum += ms.y * f;
+      const float* src = partials + (base_slot + s) * kDecodeDim;
+      const float4 a = __ldg(reinterpret_cast<const float4*>(src) + lane);
+      wacc.x = fmaf(a.x, f, wacc.x);
+      wacc.y = fmaf(a.y, f, wacc.y);
+      wacc.z = fmaf(a.z, f, wacc.z);
+      wacc.w = fmaf(a.w, f, wacc.w);
     }
   }
   if (lane == 0) s_wsum[warp] = wsum;
@@ -885,7 +1136,8 @@ __global__ void __launch_bounds__(kDecodeWarps * 32, kSoloDecodeMinBlocks<KvT, k
       p.rel_extent, p.q_pos, p.q_pos_stride, p.cell_pos, p.cell_pos_stride, row, head0, p.cells,
       split, p.splits, p.scale);
   Decode128Epilogue<kGqa>(smem.red, p.row_sinks, p.sink_head, p.sink_row, p.out, p.out_row,
-                          p.out_head, p.partials, 0, row, row, head0, p.heads, split, p.splits);
+                          p.out_head, p.partials, p.partial_ms, 0, row, row, head0, p.heads, split,
+                          p.splits);
 }
 
 __global__ void __launch_bounds__(kCombineWarps * 32)
@@ -894,8 +1146,8 @@ __global__ void __launch_bounds__(kCombineWarps * 32)
   const int head = static_cast<int>(blockIdx.x);
   const int row = static_cast<int>(blockIdx.y);
   const std::int64_t base_slot = (static_cast<std::int64_t>(row) * p.heads + head) * p.splits;
-  Combine128Core(p.partials, base_slot, p.splits, p.row_sinks, p.sink_head, p.sink_row, p.out,
-                 p.out_row, p.out_head, head, row, row);
+  Combine128Core(p.partials, p.partial_ms, base_slot, p.splits, p.row_sinks, p.sink_head,
+                 p.sink_row, p.out, p.out_row, p.out_head, head, row, row);
 }
 
 // Generic warp-per-(head, row) online-softmax kernel for arbitrary D, Dv <= 512
@@ -1068,6 +1320,7 @@ struct OwnerKernelArgs {
   const float* rel_proj = nullptr;
   float* out = nullptr;
   float* partials = nullptr;
+  float2* partial_ms = nullptr;
   std::int64_t q_row[kMaxBiasedOwners] = {};
   std::int64_t q_head[kMaxBiasedOwners] = {};
   std::int64_t k_cell[kMaxBiasedOwners] = {};
@@ -1130,8 +1383,8 @@ __global__ void __launch_bounds__(kDecodeWarps * 32, kOwnerDecodeMinBlocks<KvT, 
       p.rel_proj_extent, p.rel_dim, p.rel_extent, p.q_pos[o], p.q_pos_stride[o], p.cell_pos[o],
       p.cell_pos_stride[o], row, head0, p.cells[o], split, o_splits, p.scale);
   Decode128Epilogue<kGqa>(smem.red, p.row_sinks[o], p.sink_head[o], p.sink_row[o], p.out, p.out_row,
-                          p.out_head, p.partials, p.partial_slot_base[o], row, global_row, head0,
-                          p.heads, split, o_splits);
+                          p.out_head, p.partials, p.partial_ms, p.partial_slot_base[o], row,
+                          global_row, head0, p.heads, split, o_splits);
 }
 
 __global__ void __launch_bounds__(kCombineWarps * 32)
@@ -1148,8 +1401,8 @@ __global__ void __launch_bounds__(kCombineWarps * 32)
   }
   const std::int64_t base_slot =
       p.partial_slot_base[o] + (static_cast<std::int64_t>(row) * p.heads + head) * o_splits;
-  Combine128Core(p.partials, base_slot, o_splits, p.row_sinks[o], p.sink_head[o], p.sink_row[o],
-                 p.out, p.out_row, p.out_head, head, row, global_row);
+  Combine128Core(p.partials, p.partial_ms, base_slot, o_splits, p.row_sinks[o], p.sink_head[o],
+                 p.sink_row[o], p.out, p.out_row, p.out_head, head, row, global_row);
 }
 
 template <typename KvT, typename MaskT, int kRelMode>
@@ -1239,8 +1492,7 @@ std::expected<std::uint64_t, KernelFailure> PlanBiasedAttn(const LaunchContext& 
   if (splits <= 1) return 0;
   const std::uint64_t rows = static_cast<std::uint64_t>(node->src[0]->ne[1]);
   const std::uint64_t heads = static_cast<std::uint64_t>(node->src[0]->ne[2]);
-  return Align256(static_cast<std::uint64_t>(splits) * rows * heads *
-                  static_cast<std::uint64_t>(kPartialStride) * sizeof(float));
+  return PartialTotalBytes(static_cast<std::uint64_t>(splits) * rows * heads);
 }
 
 std::optional<ScopedKey> BiasedAttnScoped(const LaunchContext& launch, const ggml_tensor* node) {
@@ -1350,7 +1602,13 @@ std::expected<void, KernelFailure> RunBiasedAttn(LaunchContext& launch, ggml_ten
     args.v = b.v->data;
     args.mask = b.mask->data;
     args.out = static_cast<float*>(node->data);
-    args.partials = splits > 1 ? reinterpret_cast<float*>(partials.get()) : nullptr;
+    if (splits > 1) {
+      const std::uint64_t total_slots = static_cast<std::uint64_t>(splits) *
+                                        static_cast<std::uint64_t>(b.q->ne[1]) *
+                                        static_cast<std::uint64_t>(b.q->ne[2]);
+      args.partials = reinterpret_cast<float*>(partials.get());
+      args.partial_ms = reinterpret_cast<float2*>(partials.get() + PartialAccBytes(total_slots));
+    }
     args.q_d = static_cast<std::int64_t>(b.q->nb[0] / sizeof(float));
     args.q_row = static_cast<std::int64_t>(b.q->nb[1] / sizeof(float));
     args.q_head = static_cast<std::int64_t>(b.q->nb[2] / sizeof(float));
@@ -1420,15 +1678,14 @@ std::expected<std::uint64_t, KernelFailure> PlanOwnerBiasedAttn(
   const OwnerBiasedChain chain = ExtractOwnerBiasedChain(nodes);
   std::uint64_t total_slots = 0;
   for (int o = 0; o < chain.owners; ++o) {
-    const int s = DecodeSplits(launch.device(), chain.want[o]);
+    const int s = DecodeSplits(launch.device(), chain.want[o], chain.owners);
     if (s > 1) {
       total_slots += static_cast<std::uint64_t>(s) *
                      static_cast<std::uint64_t>(chain.want[o]->src[0]->ne[1]) *
                      static_cast<std::uint64_t>(chain.want[o]->src[0]->ne[2]);
     }
   }
-  if (total_slots == 0) return 0;
-  return Align256(total_slots * static_cast<std::uint64_t>(kPartialStride) * sizeof(float));
+  return PartialTotalBytes(total_slots);
 }
 
 std::expected<void, KernelFailure> RunOwnerBiasedAttn(LaunchContext& launch,
@@ -1444,7 +1701,7 @@ std::expected<void, KernelFailure> RunOwnerBiasedAttn(LaunchContext& launch,
   int max_splits = 1;
   std::int64_t cursor = 0;
   for (int o = 0; o < chain.owners; ++o) {
-    const int s = DecodeSplits(launch.device(), chain.want[o]);
+    const int s = DecodeSplits(launch.device(), chain.want[o], chain.owners);
     const auto oi = static_cast<std::size_t>(o);
     splits[oi] = s;
     max_splits = std::max(max_splits, s);
@@ -1457,7 +1714,8 @@ std::expected<void, KernelFailure> RunOwnerBiasedAttn(LaunchContext& launch,
 
   ggml_tensor* out = nodes.back();
   const std::uint64_t bytes = *scratch;
-  return launch.Run(base::Bytes(bytes), [chain, out, bytes, gqa, max_splits, splits,
+  const std::uint64_t total_slots = static_cast<std::uint64_t>(cursor);
+  return launch.Run(base::Bytes(bytes), [chain, out, bytes, total_slots, gqa, max_splits, splits,
                                          slot_base](ggml_backend_cuda_context& context) {
     ggml_cuda_pool_alloc<std::uint8_t> partials(context.pool());
     if (max_splits > 1) partials.alloc(bytes);
@@ -1468,7 +1726,10 @@ std::expected<void, KernelFailure> RunOwnerBiasedAttn(LaunchContext& launch,
 
     OwnerKernelArgs args;
     args.out = static_cast<float*>(out->data);
-    args.partials = max_splits > 1 ? reinterpret_cast<float*>(partials.get()) : nullptr;
+    if (max_splits > 1) {
+      args.partials = reinterpret_cast<float*>(partials.get());
+      args.partial_ms = reinterpret_cast<float2*>(partials.get() + PartialAccBytes(total_slots));
+    }
     args.out_head = kDecodeDim;
     args.out_row = static_cast<std::int64_t>(out->nb[1] / sizeof(float));
     args.owners = chain.owners;
