@@ -246,7 +246,8 @@ struct Case {
   Encoding mask_enc = Encoding::kF16;
   bool has_rel = true;
   bool has_sinks = true;
-  int window = 0;  // 0 => causal, >0 => sliding window
+  int window = 0;      // 0 => causal, >0 => sliding window
+  int ring_shift = 0;  // >0 => circular ring positions (active window starts at ring_shift)
   bool all_masked_last_row = false;
   float max_abs_tol = 3e-3F;
   std::uint32_t seed = 42;
@@ -307,12 +308,31 @@ void RunCase(const Case& tc) {
 
   std::vector<std::int64_t> qpos_vals(tc.rows);
   std::vector<std::int64_t> cpos_vals(tc.cells);
-  const std::int64_t base_pos =
-      static_cast<std::int64_t>(tc.cells > tc.rows ? tc.cells - tc.rows : 0);
-  for (std::uint64_t r = 0; r < tc.rows; ++r)
-    qpos_vals[r] = base_pos + static_cast<std::int64_t>(r);
-  for (std::uint64_t c = 0; c < tc.cells; ++c) {
-    cpos_vals[c] = (c % 53 == 7) ? -1 : static_cast<std::int64_t>(c);
+  if (tc.ring_shift > 0 && tc.window > 0) {
+    // Circular SWA ring: active positions [qpos - window + 1, qpos] live at
+    // cells [(ring_shift + i) % cells] for i in [0, window); remaining cells
+    // hold stale positions outside the window so their mask entries are -inf.
+    const std::int64_t base_q = 8192;
+    for (std::uint64_t r = 0; r < tc.rows; ++r) {
+      qpos_vals[r] = base_q + static_cast<std::int64_t>(r);
+    }
+    const std::int64_t oldest_active = base_q - tc.window + 1;
+    for (std::uint64_t c = 0; c < tc.cells; ++c) {
+      const std::uint64_t offset =
+          (c + tc.cells - (static_cast<std::uint64_t>(tc.ring_shift) % tc.cells)) % tc.cells;
+      cpos_vals[c] = offset < static_cast<std::uint64_t>(tc.window)
+                         ? oldest_active + static_cast<std::int64_t>(offset)
+                         : oldest_active - static_cast<std::int64_t>(tc.cells) +
+                               static_cast<std::int64_t>(offset);
+    }
+  } else {
+    const std::int64_t base_pos =
+        static_cast<std::int64_t>(tc.cells > tc.rows ? tc.cells - tc.rows : 0);
+    for (std::uint64_t r = 0; r < tc.rows; ++r)
+      qpos_vals[r] = base_pos + static_cast<std::int64_t>(r);
+    for (std::uint64_t c = 0; c < tc.cells; ++c) {
+      cpos_vals[c] = (c % 53 == 7) ? -1 : static_cast<std::int64_t>(c);
+    }
   }
 
   std::vector<float> mask_vals(tc.cells * mrows, -std::numeric_limits<float>::infinity());
@@ -370,6 +390,49 @@ TEST(BiasedAttnGpuTest, Decode128SingleSplitAndMultiSplit) {
            .window = 512,
            .all_masked_last_row = true,
            .seed = 103});
+}
+
+TEST(BiasedAttnGpuTest, Decode128WrappedSwaRingMasks) {
+  // 50% -inf SWA ring with interior active window [512..1536) (leading + trailing -inf).
+  RunCase({.rows = 1,
+           .cells = 2048,
+           .heads = 24,
+           .kv_heads = 8,
+           .rel_extent = 1024,
+           .rel_dim = 16,
+           .window = 1024,
+           .ring_shift = 512,
+           .seed = 151});
+  // 50% -inf wrapped SWA ring with active intervals [0..512) + [1536..2048) (interior -inf gap).
+  RunCase({.rows = 1,
+           .cells = 2048,
+           .heads = 24,
+           .kv_heads = 8,
+           .rel_extent = 1024,
+           .rel_dim = 16,
+           .window = 1024,
+           .ring_shift = 1536,
+           .seed = 152});
+  // Non-32-aligned wrapped SWA ring [0..493) + [1517..2048) with 9:1 GQA and no rel bias.
+  RunCase({.rows = 1,
+           .cells = 2048,
+           .heads = 18,
+           .kv_heads = 2,
+           .has_rel = false,
+           .has_sinks = true,
+           .window = 1024,
+           .ring_shift = 1517,
+           .seed = 153});
+  // Wrapped SWA ring with precomputed rel_table (kRelMode == 2).
+  RunCase({.rows = 1,
+           .cells = 2048,
+           .heads = 24,
+           .kv_heads = 8,
+           .rel_extent = 1024,
+           .rel_dim = 0,
+           .window = 1024,
+           .ring_shift = 1536,
+           .seed = 154});
 }
 
 TEST(BiasedAttnGpuTest, DecodeRelOnlyAndSinksOnly) {
@@ -723,10 +786,38 @@ TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
     std::uint32_t seed = 701;
   };
   const std::array<PrepCase, 4> cases = {{
-      {.head_dim = 128, .heads = 2, .kernel = 4, .owners = 1, .n = 1, .dynamic = false, .cache_enc = Encoding::kF16, .seed = 701},
-      {.head_dim = 128, .heads = 2, .kernel = 4, .owners = 2, .n = 2, .dynamic = true, .cache_enc = Encoding::kF16, .seed = 702},
-      {.head_dim = 64, .heads = 2, .kernel = 3, .owners = 2, .n = 2, .dynamic = true, .cache_enc = Encoding::kF32, .seed = 703},
-      {.head_dim = 128, .heads = 2, .kernel = 4, .owners = 2, .n = 1, .dynamic = false, .cache_enc = Encoding::kF32, .seed = 704},
+      {.head_dim = 128,
+       .heads = 2,
+       .kernel = 4,
+       .owners = 1,
+       .n = 1,
+       .dynamic = false,
+       .cache_enc = Encoding::kF16,
+       .seed = 701},
+      {.head_dim = 128,
+       .heads = 2,
+       .kernel = 4,
+       .owners = 2,
+       .n = 2,
+       .dynamic = true,
+       .cache_enc = Encoding::kF16,
+       .seed = 702},
+      {.head_dim = 64,
+       .heads = 2,
+       .kernel = 3,
+       .owners = 2,
+       .n = 2,
+       .dynamic = true,
+       .cache_enc = Encoding::kF32,
+       .seed = 703},
+      {.head_dim = 128,
+       .heads = 2,
+       .kernel = 4,
+       .owners = 2,
+       .n = 1,
+       .dynamic = false,
+       .cache_enc = Encoding::kF32,
+       .seed = 704},
   }};
 
   for (const auto& tc : cases) {
@@ -796,10 +887,10 @@ TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
     std::vector<ir::TensorId> kstored, vstored;
     for (std::uint64_t o = 0; o < tc.owners; ++o) {
       const auto sshape = ir::ShapeOf({width, tc.n});
-      const auto ks = b.View(k_rows, sshape, {knb[0], knb[1], knb[1] * tc.n, knb[1] * tc.n},
-                             o * tc.n * knb[1]);
-      const auto vs = b.View(v_rows, sshape, {vnb[0], vnb[1], vnb[1] * tc.n, vnb[1] * tc.n},
-                             o * tc.n * vnb[1]);
+      const auto ks =
+          b.View(k_rows, sshape, {knb[0], knb[1], knb[1] * tc.n, knb[1] * tc.n}, o * tc.n * knb[1]);
+      const auto vs =
+          b.View(v_rows, sshape, {vnb[0], vnb[1], vnb[1] * tc.n, vnb[1] * tc.n}, o * tc.n * vnb[1]);
       kstored.push_back(b.CacheStore(kcaches[o], ks, store_ids[o]));
       vstored.push_back(b.CacheStore(vcaches[o], vs, store_ids[o]));
     }
@@ -826,8 +917,10 @@ TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
     const auto vx_v = rand_vec(width * total);
     const auto ktaps_v = rand_vec(tc.kernel * width);
     const auto vtaps_v = rand_vec(tc.kernel * width);
-    const auto kcoeffs_v = tc.dynamic ? rand_vec(tc.kernel * tc.heads * total) : std::vector<float>{};
-    const auto vcoeffs_v = tc.dynamic ? rand_vec(tc.kernel * tc.heads * total) : std::vector<float>{};
+    const auto kcoeffs_v =
+        tc.dynamic ? rand_vec(tc.kernel * tc.heads * total) : std::vector<float>{};
+    const auto vcoeffs_v =
+        tc.dynamic ? rand_vec(tc.kernel * tc.heads * total) : std::vector<float>{};
 
     Inputs bind;
     bind.values.push_back({kx, kx_v});
@@ -845,7 +938,8 @@ TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
       kh_init.push_back(rand_vec(hist_len * width));
       vh_init.push_back(rand_vec(hist_len * width));
       std::vector<std::int64_t> ids(tc.n);
-      for (std::uint64_t t = 0; t < tc.n; ++t) ids[t] = static_cast<std::int64_t>((o * 4 + t + 3) % kCap);
+      for (std::uint64_t t = 0; t < tc.n; ++t)
+        ids[t] = static_cast<std::int64_t>((o * 4 + t + 3) % kCap);
       ids_init.push_back(ids);
       bind.values.push_back({khists[o], kh_init[o]});
       bind.values.push_back({vhists[o], vh_init[o]});
@@ -876,7 +970,8 @@ TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
             float sum = 0.0F;
             for (std::uint64_t j = 0; j < hist_len; ++j) {
               float w = taps_v[c * tc.kernel + j];
-              if (tc.dynamic) w += coeffs_v[((gt * tc.heads + h) * tc.kernel) + (tc.kernel - 1 - j)];
+              if (tc.dynamic)
+                w += coeffs_v[((gt * tc.heads + h) * tc.kernel) + (tc.kernel - 1 - j)];
               sum = std::fma(w, hists_v[o][c * hist_len + j], sum);
             }
             float w_cur = taps_v[c * tc.kernel + hist_len];
@@ -896,8 +991,10 @@ TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
               ss += static_cast<double>(v) * static_cast<double>(v);
             }
             const float inv =
-                is_clip ? (1.0F / std::max(1.0F, (std::sqrt(static_cast<float>(ss)) + kEps) / kClip))
-                        : (1.0F / std::sqrt(static_cast<float>(ss) / static_cast<float>(tc.head_dim) + kEps));
+                is_clip
+                    ? (1.0F / std::max(1.0F, (std::sqrt(static_cast<float>(ss)) + kEps) / kClip))
+                    : (1.0F /
+                       std::sqrt(static_cast<float>(ss) / static_cast<float>(tc.head_dim) + kEps));
             const std::uint64_t dst_row = static_cast<std::uint64_t>(ids_init[o][t]);
             for (std::uint64_t d = 0; d < tc.head_dim; ++d) {
               caches_v[o][dst_row * width + h * tc.head_dim + d] = y[h * tc.head_dim + d] * inv;
@@ -914,19 +1011,23 @@ TEST(BiasedAttnGpuTest, ShortConvKvPrepMatchesReference) {
     const float cache_tol = tc.cache_enc == Encoding::kF16 ? 2e-3F : 1e-5F;
     for (std::uint64_t o = 0; o < tc.owners; ++o) {
       for (std::size_t i = 0; i < width * kCap; ++i) {
-        EXPECT_NEAR(res->device[off + i], ref_kc[o][i], cache_tol) << "K cache seed=" << tc.seed << " o=" << o << " i=" << i;
+        EXPECT_NEAR(res->device[off + i], ref_kc[o][i], cache_tol)
+            << "K cache seed=" << tc.seed << " o=" << o << " i=" << i;
       }
       off += width * kCap;
       for (std::size_t i = 0; i < width * kCap; ++i) {
-        EXPECT_NEAR(res->device[off + i], ref_vc[o][i], cache_tol) << "V cache seed=" << tc.seed << " o=" << o << " i=" << i;
+        EXPECT_NEAR(res->device[off + i], ref_vc[o][i], cache_tol)
+            << "V cache seed=" << tc.seed << " o=" << o << " i=" << i;
       }
       off += width * kCap;
       for (std::size_t i = 0; i < hist_len * width; ++i) {
-        EXPECT_FLOAT_EQ(res->device[off + i], ref_kh[o][i]) << "K hist seed=" << tc.seed << " o=" << o << " i=" << i;
+        EXPECT_FLOAT_EQ(res->device[off + i], ref_kh[o][i])
+            << "K hist seed=" << tc.seed << " o=" << o << " i=" << i;
       }
       off += hist_len * width;
       for (std::size_t i = 0; i < hist_len * width; ++i) {
-        EXPECT_FLOAT_EQ(res->device[off + i], ref_vh[o][i]) << "V hist seed=" << tc.seed << " o=" << o << " i=" << i;
+        EXPECT_FLOAT_EQ(res->device[off + i], ref_vh[o][i])
+            << "V hist seed=" << tc.seed << " o=" << o << " i=" << i;
       }
       off += hist_len * width;
     }

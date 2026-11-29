@@ -48,6 +48,8 @@ constexpr int kDecodeWarps = 4;
 constexpr int kCombineWarps = 4;
 constexpr int kMaxSplits = 64;
 constexpr int kDecodeDim = 128;
+constexpr int kActiveScanMaxCells = 16384;
+constexpr int kActiveScanMaxChunks = kActiveScanMaxCells / 32;
 constexpr int kPartialMaxOffset = kDecodeDim;
 constexpr int kPartialSumOffset = kDecodeDim + 1;
 constexpr int kPartialStride = kDecodeDim + 4;  // 16-byte aligned for float4 partials
@@ -173,14 +175,17 @@ int DecodeSplits(int device, const ggml_tensor* node) {
   if (cells < 512) return 1;
   const int nsm = ggml_cuda_info().devices[device].nsm;
   const std::int64_t total_groups = rows * (heads / gqa);
-  const std::int64_t target_blocks = std::int64_t{2} * nsm;
-  if (total_groups >= target_blocks) return 1;
-  const int want_2x = static_cast<int>((target_blocks + total_groups - 1) / total_groups);
+  const std::int64_t target_4x = std::int64_t{4} * nsm;
+  if (total_groups >= target_4x) return 1;
+  const int want_4x = static_cast<int>((target_4x + total_groups - 1) / total_groups);
+  const int want_2x = static_cast<int>((std::int64_t{2} * nsm + total_groups - 1) / total_groups);
   const int want_1x =
       static_cast<int>((static_cast<std::int64_t>(nsm) + total_groups - 1) / total_groups);
   const int max_by_c = static_cast<int>(cells / 32);
   int chosen = max_by_c;
-  if (max_by_c >= want_2x) {
+  if (max_by_c >= want_4x) {
+    chosen = want_4x;
+  } else if (max_by_c >= want_2x) {
     chosen = want_2x;
   } else if (max_by_c >= want_1x) {
     chosen = want_1x;
@@ -273,6 +278,10 @@ struct DecodeReduceSmem {
 template <int kGqa>
 union DecodeSmem {
   struct {
+    std::uint8_t chunk_active[kActiveScanMaxChunks];
+    int bounds[4];
+  } scan;
+  struct {
     float4 q[kGqa][32];
     float rel[kGqa][32];
   } qr;
@@ -280,12 +289,15 @@ union DecodeSmem {
 };
 
 // Fast GQA-grouped 128-dim online-softmax loop: 4 warps (128 threads) per
-// (split, head_group, row). Reads K, V, mask, cell_pos, and rel_proj once for
-// all kGqa query heads sharing the same KV head, hoists 32-cell mask/cell_pos
-// loads via warp ballot (slicing 8 cells per warp so 32-cell splits keep all 4
-// warps active), uses log2-scaled scores with exp2f, and software-pipelines
-// compact K/V loads on full-active sub-chunks.
-template <typename KvT, typename MaskT, int kGqa>
+// (split, head_group, row). Template-specialized on kRelMode (0 = no relative
+// bias, 1 = fast factored rel_proj with rel_dim <= 32, 2 = general rel_table /
+// rel_dim > 32) to eliminate dead register pressure. For split-KV, scans the
+// mask at 32-cell chunk granularity to exclude leading/trailing and largest
+// interior -inf gaps (e.g. wrapped SWA ring slack) so all splits share active
+// cells evenly. Each warp processes a contiguous quarter of its split's active
+// interval(s) in 32-cell pipelined chunks, prefetching K/V (and rel_proj in
+// kRelMode == 1) across cells.
+template <typename KvT, typename MaskT, int kGqa, int kRelMode>
 __device__ __forceinline__ void Decode128Loop(
     DecodeSmem<kGqa>& smem, const float* q_base, std::int64_t q_row_s, std::int64_t q_head_s,
     const KvT* k_head_ptr, std::int64_t k_cell_s, const KvT* v_head_ptr, std::int64_t v_cell_s,
@@ -301,15 +313,90 @@ __device__ __forceinline__ void Decode128Loop(
   const int warp = tid >> 5;
   const float q_scale = scale * kLog2E;
 
-  const bool has_rel = rel_table != nullptr;
-  const bool has_rel_proj = rel_proj != nullptr;
-  const bool fast_rel_proj = has_rel && has_rel_proj && rel_dim <= 32;
-  const int qpos = has_rel ? q_pos[static_cast<std::int64_t>(row) * q_pos_stride] : 0;
+  int p0_start = 0;
+  int p0_end = 0;
+  int p1_start = 0;
+  int p1_end = 0;
+  if (splits <= 1 || cells > kActiveScanMaxCells) {
+    p0_start = static_cast<int>((static_cast<std::int64_t>(cells) * split) / splits);
+    p0_end = static_cast<int>((static_cast<std::int64_t>(cells) * (split + 1)) / splits);
+  } else {
+    const int n_chunks = (cells + 31) >> 5;
+    for (int ch = warp; ch < n_chunks; ch += kDecodeWarps) {
+      const int c = (ch << 5) + lane;
+      const bool fin = c < cells && isfinite(LoadScalar(mask_row_ptr + c));
+      const unsigned any = __any_sync(0xffffffffu, fin);
+      if (lane == 0) smem.scan.chunk_active[ch] = any ? 1U : 0U;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int first_ch = -1;
+      int last_ch = -1;
+      int best_gap_len = 0;
+      int best_gap_s = 0;
+      int best_gap_e = 0;
+      int cur_gap_s = -1;
+      for (int ch = 0; ch < n_chunks; ++ch) {
+        if (smem.scan.chunk_active[ch] != 0U) {
+          if (first_ch < 0) first_ch = ch;
+          if (cur_gap_s >= 0) {
+            const int gap_len = ch - cur_gap_s;
+            if (gap_len > best_gap_len) {
+              best_gap_len = gap_len;
+              best_gap_s = cur_gap_s;
+              best_gap_e = ch;
+            }
+            cur_gap_s = -1;
+          }
+          last_ch = ch;
+        } else if (first_ch >= 0 && cur_gap_s < 0) {
+          cur_gap_s = ch;
+        }
+      }
+      if (first_ch < 0) {
+        smem.scan.bounds[0] = 0;
+        smem.scan.bounds[1] = 0;
+        smem.scan.bounds[2] = 0;
+        smem.scan.bounds[3] = 0;
+      } else {
+        const int lo = first_ch << 5;
+        const int hi = min((last_ch + 1) << 5, cells);
+        if (best_gap_len > 0) {
+          smem.scan.bounds[0] = lo;
+          smem.scan.bounds[1] = best_gap_s << 5;
+          smem.scan.bounds[2] = best_gap_e << 5;
+          smem.scan.bounds[3] = hi;
+        } else {
+          smem.scan.bounds[0] = lo;
+          smem.scan.bounds[1] = hi;
+          smem.scan.bounds[2] = hi;
+          smem.scan.bounds[3] = hi;
+        }
+      }
+    }
+    __syncthreads();
+    const int lo = smem.scan.bounds[0];
+    const int b0 = smem.scan.bounds[1];
+    const int a1 = smem.scan.bounds[2];
+    const int hi = smem.scan.bounds[3];
+    const int len0 = b0 - lo;
+    const int len1 = hi - a1;
+    const int total = len0 + len1;
+    const int u_start = static_cast<int>((static_cast<std::int64_t>(total) * split) / splits);
+    const int u_end = static_cast<int>((static_cast<std::int64_t>(total) * (split + 1)) / splits);
+    p0_start = lo + min(u_start, len0);
+    p0_end = lo + min(u_end, len0);
+    p1_start = a1 + max(0, u_start - len0);
+    p1_end = a1 + max(0, u_end - len0);
+    __syncthreads();
+  }
+
+  const int qpos = kRelMode != 0 ? q_pos[static_cast<std::int64_t>(row) * q_pos_stride] : 0;
 
   constexpr bool kStageQInSmem = kGqa > 4;
 
   float4 q4_reg[kStageQInSmem ? 1 : kGqa];
-  float rel_s_reg[kStageQInSmem ? 1 : kGqa];
+  float rel_s_reg[(kStageQInSmem || kRelMode != 1) ? 1 : kGqa];
   if constexpr (kStageQInSmem) {
     for (int g = warp; g < kGqa; g += kDecodeWarps) {
       const float* q_ptr = q_base + static_cast<std::int64_t>(row) * q_row_s +
@@ -320,12 +407,14 @@ __device__ __forceinline__ void Decode128Loop(
       v.z *= q_scale;
       v.w *= q_scale;
       smem.qr.q[g][lane] = v;
-      if (fast_rel_proj && lane < rel_dim) {
-        const float* rb = rel_table + static_cast<std::int64_t>(head0 + g) * rel_head_s +
-                          static_cast<std::int64_t>(row) * rel_row_s;
-        smem.qr.rel[g][lane] = rb[static_cast<std::int64_t>(lane) * rel_dist_s] * kLog2E;
-      } else {
-        smem.qr.rel[g][lane] = 0.0f;
+      if constexpr (kRelMode == 1) {
+        if (lane < rel_dim) {
+          const float* rb = rel_table + static_cast<std::int64_t>(head0 + g) * rel_head_s +
+                            static_cast<std::int64_t>(row) * rel_row_s;
+          smem.qr.rel[g][lane] = rb[static_cast<std::int64_t>(lane) * rel_dist_s] * kLog2E;
+        } else {
+          smem.qr.rel[g][lane] = 0.0f;
+        }
       }
     }
     __syncthreads();
@@ -340,12 +429,14 @@ __device__ __forceinline__ void Decode128Loop(
       v.z *= q_scale;
       v.w *= q_scale;
       q4_reg[g] = v;
-      if (fast_rel_proj && lane < rel_dim) {
-        const float* rb = rel_table + static_cast<std::int64_t>(head0 + g) * rel_head_s +
-                          static_cast<std::int64_t>(row) * rel_row_s;
-        rel_s_reg[g] = rb[static_cast<std::int64_t>(lane) * rel_dist_s] * kLog2E;
-      } else {
-        rel_s_reg[g] = 0.0f;
+      if constexpr (kRelMode == 1) {
+        if (lane < rel_dim) {
+          const float* rb = rel_table + static_cast<std::int64_t>(head0 + g) * rel_head_s +
+                            static_cast<std::int64_t>(row) * rel_row_s;
+          rel_s_reg[g] = rb[static_cast<std::int64_t>(lane) * rel_dist_s] * kLog2E;
+        } else {
+          rel_s_reg[g] = 0.0f;
+        }
       }
     }
   }
@@ -358,15 +449,14 @@ __device__ __forceinline__ void Decode128Loop(
     }
   };
   auto load_rel_s = [&](int g) -> float {
-    if constexpr (kStageQInSmem) {
+    if constexpr (kRelMode != 1) {
+      return 0.0f;
+    } else if constexpr (kStageQInSmem) {
       return smem.qr.rel[g][lane];
     } else {
       return rel_s_reg[g];
     }
   };
-
-  const int c_start = static_cast<int>((static_cast<std::int64_t>(cells) * split) / splits);
-  const int c_end = static_cast<int>((static_cast<std::int64_t>(cells) * (split + 1)) / splits);
 
   float row_max[kGqa];
   float row_sum[kGqa];
@@ -412,12 +502,9 @@ __device__ __forceinline__ void Decode128Loop(
   };
 
   auto accum_fast_rel = [&](const RawT k_raw, const RawT v_raw, const float m_val,
-                            const std::int64_t dist) {
+                            const float rp_lane) {
     const float4 k4 = UnpackVec4<KvT>(k_raw);
     const float4 v4 = UnpackVec4<KvT>(v_raw);
-    const float rp_lane = lane < rel_dim ? __ldg(rel_proj + dist * rel_proj_extent +
-                                                 static_cast<std::int64_t>(lane) * rel_proj_dim)
-                                         : 0.0f;
 #pragma unroll
     for (int g = 0; g < kGqa; ++g) {
       const float4 qv = load_q(g);
@@ -432,6 +519,7 @@ __device__ __forceinline__ void Decode128Loop(
                             const std::int64_t dist) {
     const float4 k4 = UnpackVec4<KvT>(k_raw);
     const float4 v4 = UnpackVec4<KvT>(v_raw);
+    const bool has_rel_proj = rel_proj != nullptr;
 #pragma unroll
     for (int g = 0; g < kGqa; ++g) {
       const float4 qv = load_q(g);
@@ -454,92 +542,162 @@ __device__ __forceinline__ void Decode128Loop(
     }
   };
 
-  const int bit_base = warp * 8;
-  for (int c0 = c_start; c0 < c_end; c0 += 32) {
-    const int c_lane = c0 + lane;
-    const float m_lane = c_lane < c_end ? LoadScalar(mask_row_ptr + c_lane) * kLog2E : -INFINITY;
-    const unsigned active = __ballot_sync(0xffffffffu, isfinite(m_lane));
-    unsigned warp_active = (active >> bit_base) & 0xFFu;
-    if (warp_active == 0U) continue;
+  const float* rp_lane_ptr = (kRelMode == 1 && lane < rel_dim)
+                                 ? (rel_proj + static_cast<std::int64_t>(lane) * rel_proj_dim)
+                                 : nullptr;
 
-    int cp_lane = -1;
-    unsigned warp_rel = 0U;
-    if (has_rel) {
-      cp_lane = c_lane < c_end ? cell_pos[static_cast<std::int64_t>(c_lane) * cell_pos_stride] : -1;
-      const std::int64_t d_lane =
-          static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
-      const unsigned rel_mask =
-          __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < rel_extent);
-      warp_rel = (rel_mask >> bit_base) & 0xFFu;
-    }
+#pragma unroll 1
+  for (int seg = 0; seg < 2; ++seg) {
+    const int seg_start = seg == 0 ? p0_start : p1_start;
+    const int seg_end = seg == 0 ? p0_end : p1_end;
+    const int seg_len = seg_end - seg_start;
+    if (seg_len <= 0) continue;
+    const int w_start = seg_start + (seg_len * warp) / kDecodeWarps;
+    const int w_end = seg_start + (seg_len * (warp + 1)) / kDecodeWarps;
 
-    if (warp_active == 0xFFu && warp_rel == 0U) {
-      const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
-      const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
-      RawT k_cur = LoadRaw4(k_ptr, lane);
-      RawT v_cur = LoadRaw4(v_ptr, lane);
+    for (int c0 = w_start; c0 < w_end; c0 += 32) {
+      const int n = min(32, w_end - c0);
+      const int c_lane = c0 + lane;
+      const float m_lane = lane < n ? LoadScalar(mask_row_ptr + c_lane) * kLog2E : -INFINITY;
+      unsigned warp_active = __ballot_sync(0xffffffffu, isfinite(m_lane));
+      if (warp_active == 0U) continue;
+      const unsigned full_mask = n == 32 ? 0xFFFFFFFFu : ((1U << n) - 1U);
+
+      if constexpr (kRelMode == 0) {
+        if (warp_active == full_mask) {
+          const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s;
+          const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s;
+          RawT k_cur = LoadRaw4(k_ptr, lane);
+          RawT v_cur = LoadRaw4(v_ptr, lane);
 #pragma unroll 1
-      for (int j = 0; j < 8; ++j) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
-        RawT k_nxt;
-        RawT v_nxt;
-        if (j + 1 < 8) {
-          k_ptr += k_cell_s;
-          v_ptr += v_cell_s;
-          k_nxt = LoadRaw4(k_ptr, lane);
-          v_nxt = LoadRaw4(v_ptr, lane);
-        }
-        accum_no_rel(k_cur, v_cur, m_val);
-        if (j + 1 < 8) {
-          k_cur = k_nxt;
-          v_cur = v_nxt;
-        }
-      }
-    } else if (warp_active == 0xFFu && warp_rel == 0xFFu && fast_rel_proj) {
-      const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * k_cell_s;
-      const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0 + bit_base) * v_cell_s;
-      RawT k_cur = LoadRaw4(k_ptr, lane);
-      RawT v_cur = LoadRaw4(v_ptr, lane);
-#pragma unroll 1
-      for (int j = 0; j < 8; ++j) {
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit_base + j);
-        const std::int64_t dist =
-            static_cast<std::int64_t>(qpos) -
-            static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit_base + j));
-        RawT k_nxt;
-        RawT v_nxt;
-        if (j + 1 < 8) {
-          k_ptr += k_cell_s;
-          v_ptr += v_cell_s;
-          k_nxt = LoadRaw4(k_ptr, lane);
-          v_nxt = LoadRaw4(v_ptr, lane);
-        }
-        accum_fast_rel(k_cur, v_cur, m_val, dist);
-        if (j + 1 < 8) {
-          k_cur = k_nxt;
-          v_cur = v_nxt;
-        }
-      }
-    } else {
-      while (warp_active != 0U) {
-        const int j = __ffs(static_cast<int>(warp_active)) - 1;
-        warp_active &= (warp_active - 1U);
-        const int bit = bit_base + j;
-        const int c = c0 + bit;
-        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
-        const RawT k_raw = LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
-        const RawT v_raw = LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
-        const bool in_rel = ((warp_rel >> j) & 1U) != 0U;
-        if (!in_rel) {
-          accum_no_rel(k_raw, v_raw, m_val);
+          for (int j = 0; j < n; ++j) {
+            const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+            RawT k_nxt;
+            RawT v_nxt;
+            if (j + 1 < n) {
+              k_ptr += k_cell_s;
+              v_ptr += v_cell_s;
+              k_nxt = LoadRaw4(k_ptr, lane);
+              v_nxt = LoadRaw4(v_ptr, lane);
+            }
+            accum_no_rel(k_cur, v_cur, m_val);
+            if (j + 1 < n) {
+              k_cur = k_nxt;
+              v_cur = v_nxt;
+            }
+          }
         } else {
-          const std::int64_t dist =
-              static_cast<std::int64_t>(qpos) -
-              static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit));
-          if (fast_rel_proj) {
-            accum_fast_rel(k_raw, v_raw, m_val, dist);
+          while (warp_active != 0U) {
+            const int j = __ffs(static_cast<int>(warp_active)) - 1;
+            warp_active &= (warp_active - 1U);
+            const int c = c0 + j;
+            const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+            const RawT k_raw = LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
+            const RawT v_raw = LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+            accum_no_rel(k_raw, v_raw, m_val);
+          }
+        }
+      } else {
+        const int cp_lane =
+            lane < n ? cell_pos[static_cast<std::int64_t>(c_lane) * cell_pos_stride] : -1;
+        const std::int64_t d_lane =
+            static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
+        const unsigned warp_rel =
+            __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < rel_extent);
+
+        if (warp_active == full_mask && warp_rel == 0U) {
+          const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s;
+          const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s;
+          RawT k_cur = LoadRaw4(k_ptr, lane);
+          RawT v_cur = LoadRaw4(v_ptr, lane);
+#pragma unroll 1
+          for (int j = 0; j < n; ++j) {
+            const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+            RawT k_nxt;
+            RawT v_nxt;
+            if (j + 1 < n) {
+              k_ptr += k_cell_s;
+              v_ptr += v_cell_s;
+              k_nxt = LoadRaw4(k_ptr, lane);
+              v_nxt = LoadRaw4(v_ptr, lane);
+            }
+            accum_no_rel(k_cur, v_cur, m_val);
+            if (j + 1 < n) {
+              k_cur = k_nxt;
+              v_cur = v_nxt;
+            }
+          }
+        } else if constexpr (kRelMode == 1) {
+          if (warp_active == full_mask && warp_rel == full_mask) {
+            const KvT* k_ptr = k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s;
+            const KvT* v_ptr = v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s;
+            RawT k_cur = LoadRaw4(k_ptr, lane);
+            RawT v_cur = LoadRaw4(v_ptr, lane);
+            const int dist0 = qpos - __shfl_sync(0xffffffffu, cp_lane, 0);
+            float rp_cur =
+                rp_lane_ptr != nullptr
+                    ? __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist0) * rel_proj_extent)
+                    : 0.0f;
+#pragma unroll 1
+            for (int j = 0; j < n; ++j) {
+              const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+              RawT k_nxt;
+              RawT v_nxt;
+              float rp_nxt = 0.0f;
+              if (j + 1 < n) {
+                k_ptr += k_cell_s;
+                v_ptr += v_cell_s;
+                k_nxt = LoadRaw4(k_ptr, lane);
+                v_nxt = LoadRaw4(v_ptr, lane);
+                const int dist_nxt = qpos - __shfl_sync(0xffffffffu, cp_lane, j + 1);
+                if (rp_lane_ptr != nullptr) {
+                  rp_nxt =
+                      __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist_nxt) * rel_proj_extent);
+                }
+              }
+              accum_fast_rel(k_cur, v_cur, m_val, rp_cur);
+              if (j + 1 < n) {
+                k_cur = k_nxt;
+                v_cur = v_nxt;
+                rp_cur = rp_nxt;
+              }
+            }
           } else {
-            accum_slow_rel(k_raw, v_raw, m_val, dist);
+            while (warp_active != 0U) {
+              const int j = __ffs(static_cast<int>(warp_active)) - 1;
+              warp_active &= (warp_active - 1U);
+              const int c = c0 + j;
+              const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+              const RawT k_raw =
+                  LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
+              const RawT v_raw =
+                  LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+              if (((warp_rel >> j) & 1U) == 0U) {
+                accum_no_rel(k_raw, v_raw, m_val);
+              } else {
+                const int dist = qpos - __shfl_sync(0xffffffffu, cp_lane, j);
+                const float rp_lane =
+                    rp_lane_ptr != nullptr
+                        ? __ldg(rp_lane_ptr + static_cast<std::int64_t>(dist) * rel_proj_extent)
+                        : 0.0f;
+                accum_fast_rel(k_raw, v_raw, m_val, rp_lane);
+              }
+            }
+          }
+        } else {
+          while (warp_active != 0U) {
+            const int j = __ffs(static_cast<int>(warp_active)) - 1;
+            warp_active &= (warp_active - 1U);
+            const int c = c0 + j;
+            const float m_val = __shfl_sync(0xffffffffu, m_lane, j);
+            const RawT k_raw = LoadRaw4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
+            const RawT v_raw = LoadRaw4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+            if (((warp_rel >> j) & 1U) == 0U) {
+              accum_no_rel(k_raw, v_raw, m_val);
+            } else {
+              const int dist = qpos - __shfl_sync(0xffffffffu, cp_lane, j);
+              accum_slow_rel(k_raw, v_raw, m_val, static_cast<std::int64_t>(dist));
+            }
           }
         }
       }
@@ -703,8 +861,12 @@ __device__ __forceinline__ void Combine128Core(const float* partials, std::int64
       make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
 }
 
-template <typename KvT, typename MaskT, int kGqa>
-__global__ void __launch_bounds__(kDecodeWarps * 32)
+template <typename KvT, int kGqa, int kRelMode>
+constexpr int kSoloDecodeMinBlocks =
+    (kRelMode == 2 || std::is_same_v<KvT, float>) ? 2 : (kGqa <= 3 ? 5 : 4);
+
+template <typename KvT, typename MaskT, int kGqa, int kRelMode>
+__global__ void __launch_bounds__(kDecodeWarps * 32, kSoloDecodeMinBlocks<KvT, kGqa, kRelMode>)
     BiasedAttnDecode128Kernel(const __grid_constant__ KernelArgs p) {
   ggml_cuda_pdl_sync();
   const int split = static_cast<int>(blockIdx.x);
@@ -714,7 +876,7 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
   const int kv_head = head0 / (p.heads / p.kv_heads);
 
   __shared__ DecodeSmem<kGqa> smem;
-  Decode128Loop<KvT, MaskT, kGqa>(
+  Decode128Loop<KvT, MaskT, kGqa, kRelMode>(
       smem, p.q, p.q_row, p.q_head,
       static_cast<const KvT*>(p.k) + static_cast<std::int64_t>(kv_head) * p.k_head, p.k_cell,
       static_cast<const KvT*>(p.v) + static_cast<std::int64_t>(kv_head) * p.v_head, p.v_cell,
@@ -841,34 +1003,45 @@ __global__ void __launch_bounds__(32)
   }
 }
 
+template <typename KvT, typename MaskT, int kRelMode>
+void LaunchDecode128Rel(const KernelArgs& args, const ggml_cuda_kernel_launch_params& lp, int gqa) {
+  switch (gqa) {
+    case 9:
+      ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 9, kRelMode>, lp, args);
+      break;
+    case 8:
+      ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 8, kRelMode>, lp, args);
+      break;
+    case 6:
+      ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 6, kRelMode>, lp, args);
+      break;
+    case 4:
+      ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 4, kRelMode>, lp, args);
+      break;
+    case 3:
+      ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 3, kRelMode>, lp, args);
+      break;
+    case 2:
+      ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 2, kRelMode>, lp, args);
+      break;
+    default:
+      ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 1, kRelMode>, lp, args);
+      break;
+  }
+}
+
 template <typename KvT, typename MaskT>
 void LaunchDecodeOrGeneric(const KernelArgs& args, bool fast_128, int gqa, cudaStream_t stream) {
   if (fast_128) {
     const dim3 grid(static_cast<unsigned>(args.splits), static_cast<unsigned>(args.heads / gqa),
                     static_cast<unsigned>(args.rows));
     const ggml_cuda_kernel_launch_params lp(grid, dim3(kDecodeWarps * 32), 0, stream);
-    switch (gqa) {
-      case 9:
-        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 9>, lp, args);
-        break;
-      case 8:
-        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 8>, lp, args);
-        break;
-      case 6:
-        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 6>, lp, args);
-        break;
-      case 4:
-        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 4>, lp, args);
-        break;
-      case 3:
-        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 3>, lp, args);
-        break;
-      case 2:
-        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 2>, lp, args);
-        break;
-      default:
-        ggml_cuda_kernel_launch(BiasedAttnDecode128Kernel<KvT, MaskT, 1>, lp, args);
-        break;
+    if (args.rel_table == nullptr) {
+      LaunchDecode128Rel<KvT, MaskT, 0>(args, lp, gqa);
+    } else if (args.rel_proj != nullptr && args.rel_dim <= 32) {
+      LaunchDecode128Rel<KvT, MaskT, 1>(args, lp, gqa);
+    } else {
+      LaunchDecode128Rel<KvT, MaskT, 2>(args, lp, gqa);
     }
     if (args.splits > 1) {
       const dim3 cgrid(static_cast<unsigned>(args.heads), static_cast<unsigned>(args.rows), 1);
@@ -925,8 +1098,11 @@ struct OwnerKernelArgs {
   float scale = 1.0f;
 };
 
-template <typename KvT, typename MaskT, int kGqa>
-__global__ void __launch_bounds__(kDecodeWarps * 32)
+template <typename KvT, int kRelMode>
+constexpr int kOwnerDecodeMinBlocks = (kRelMode == 2 || std::is_same_v<KvT, float>) ? 2 : 4;
+
+template <typename KvT, typename MaskT, int kGqa, int kRelMode>
+__global__ void __launch_bounds__(kDecodeWarps * 32, kOwnerDecodeMinBlocks<KvT, kRelMode>)
     BiasedAttnOwnerDecode128Kernel(const __grid_constant__ OwnerKernelArgs p) {
   ggml_cuda_pdl_sync();
   const int split = static_cast<int>(blockIdx.x);
@@ -943,7 +1119,7 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
 
   const int kv_head = head0 / (p.heads / p.kv_heads);
   __shared__ DecodeSmem<kGqa> smem;
-  Decode128Loop<KvT, MaskT, kGqa>(
+  Decode128Loop<KvT, MaskT, kGqa, kRelMode>(
       smem, p.q[o], p.q_row[o], p.q_head[o],
       static_cast<const KvT*>(p.k[o]) + static_cast<std::int64_t>(kv_head) * p.k_head[o],
       p.k_cell[o],
@@ -976,34 +1152,46 @@ __global__ void __launch_bounds__(kCombineWarps * 32)
                  p.out, p.out_row, p.out_head, head, row, global_row);
 }
 
+template <typename KvT, typename MaskT, int kRelMode>
+void LaunchOwnerDecodeRel(const OwnerKernelArgs& args, const ggml_cuda_kernel_launch_params& lp,
+                          int gqa) {
+  switch (gqa) {
+    case 9:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 9, kRelMode>, lp, args);
+      break;
+    case 8:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 8, kRelMode>, lp, args);
+      break;
+    case 6:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 6, kRelMode>, lp, args);
+      break;
+    case 4:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 4, kRelMode>, lp, args);
+      break;
+    case 3:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 3, kRelMode>, lp, args);
+      break;
+    case 2:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 2, kRelMode>, lp, args);
+      break;
+    default:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 1, kRelMode>, lp, args);
+      break;
+  }
+}
+
 template <typename KvT, typename MaskT>
 void LaunchOwnerDecode(const OwnerKernelArgs& args, int max_splits, int gqa, cudaStream_t stream) {
   const int total_rows = args.owners * args.seg_rows;
   const dim3 grid(static_cast<unsigned>(max_splits), static_cast<unsigned>(args.heads / gqa),
                   static_cast<unsigned>(total_rows));
   const ggml_cuda_kernel_launch_params lp(grid, dim3(kDecodeWarps * 32), 0, stream);
-  switch (gqa) {
-    case 9:
-      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 9>, lp, args);
-      break;
-    case 8:
-      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 8>, lp, args);
-      break;
-    case 6:
-      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 6>, lp, args);
-      break;
-    case 4:
-      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 4>, lp, args);
-      break;
-    case 3:
-      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 3>, lp, args);
-      break;
-    case 2:
-      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 2>, lp, args);
-      break;
-    default:
-      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 1>, lp, args);
-      break;
+  if (args.rel_table[0] == nullptr) {
+    LaunchOwnerDecodeRel<KvT, MaskT, 0>(args, lp, gqa);
+  } else if (args.rel_proj != nullptr && args.rel_dim <= 32) {
+    LaunchOwnerDecodeRel<KvT, MaskT, 1>(args, lp, gqa);
+  } else {
+    LaunchOwnerDecodeRel<KvT, MaskT, 2>(args, lp, gqa);
   }
   if (max_splits > 1) {
     const dim3 cgrid(static_cast<unsigned>(args.heads), static_cast<unsigned>(total_rows), 1);
