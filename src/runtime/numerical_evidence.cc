@@ -101,11 +101,11 @@ constexpr std::array kVectorRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64
 // Dense and selected-expert role inventories are deliberately separate.
 constexpr std::array kFinalProduct{Encoding::kQ4_K, Encoding::kQ5_K, Encoding::kQ6_K};
 constexpr std::array kFinalExpert{Encoding::kIQ2_XS, Encoding::kIQ3_XXS, Encoding::kMxfp4};
-constexpr std::array kFinalProductRows{
-    std::uint64_t{1},  std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},
-    std::uint64_t{5},  std::uint64_t{6},  std::uint64_t{7},  std::uint64_t{8},
-    std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11}, std::uint64_t{12},
-    std::uint64_t{13}, std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
+constexpr std::array kWideQ6KHead{Encoding::kQ6_K};
+constexpr std::array kWideQ6KHeadRows{
+    std::uint64_t{6},  std::uint64_t{7},  std::uint64_t{8},  std::uint64_t{9},
+    std::uint64_t{10}, std::uint64_t{11}, std::uint64_t{12}, std::uint64_t{13},
+    std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kFinalRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
                                 std::uint64_t{4}, std::uint64_t{5}};
 constexpr std::string_view kFinalReport = "docs/experiments/m36-final/README.md";
@@ -266,6 +266,7 @@ constexpr std::array kQ8ProductScope{Scope{"attention.dense", Roles(kDenseProduc
                                      Scope{"hc.mix", Roles(kHcProducts)},
                                      Scope{"hc.combine", Roles(kHcInject)},
                                      Scope{"residual.ple", Roles(kPle)}};
+constexpr std::array kHeadLinearScope{Scope{"head.linear", Roles(kHeadProducts)}};
 constexpr std::array kSelectedScope{Scope{"ffn.moe", Roles(kExperts)}};
 constexpr std::array kNvfp4ExpertScope{Scope{"ffn.moe", Roles(kDownExperts)}};
 constexpr std::array kHcNormScope{Scope{"hc.mix", Roles(kHcNorm)}};
@@ -726,9 +727,25 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kFinalProduct,
                                .scope = kQ8ProductScope,
-                               .rows = kFinalProductRows,
+                               .rows = kFinalRows,
                                .incumbent_recipe = true,
                                .generalize_scope = true},
+    // Narrow speculative-row grant strictly for wide Q6_K head.linear (lm_head)
+    // where VecQMmaQ6KKernel (Tensor Core) runs at rows 6..16 without pulling
+    // body Q4_K/Q5_K/Q6_K layers off Tensor-Core mul_mat_q onto scalar VecQ.
+    ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
+                               .semantic = "product.block32_q8",
+                               .report = kFinalReport,
+                               .digest = kFinalNumericalEvidence,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kWideQ6KHead,
+                               .scope = kHeadLinearScope,
+                               .rows = kWideQ6KHeadRows,
+                               .incumbent_recipe = true,
+                               .generalize_scope = false},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.selected_block32_q8",
                                .report = kFinalReport,
