@@ -1054,6 +1054,39 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // how many have so far.
   bool direct() const { return settings_.direct_steps; }
   std::uint64_t direct_steps() const { return direct_steps_; }
+
+  // A direct job submitted onto an open request whose completion fence has not
+  // yet been awaited. Used for 1-step-ahead pipelined graph submission so the
+  // next step's CPU launch overlaps with the current step's GPU execution.
+  struct PendingJob {
+    std::uint32_t stream = 0;
+    std::uint64_t request_id = 0;
+    bool active = false;
+    std::chrono::steady_clock::time_point called{};
+    providers::FenceId fence{};
+    bool has_fence = false;
+    bool queued = false;
+    scheduler::JobResult result = scheduler::JobResult::kNotStarted;
+    bool valid() const { return active; }
+  };
+
+  // True when `stream` has an open healthy request covering `closure` and
+  // direct steps are enabled.
+  bool CanSubmitDirect(std::uint32_t stream, const catalog::Closure& closure) const;
+
+  // Submits `job` directly on `stream`'s open request and records its fence
+  // without waiting. The caller must pass the returned PendingJob to
+  // AwaitDirectJob before ending the request.
+  std::expected<PendingJob, std::string> SubmitDirectJob(const catalog::Closure& closure,
+                                                         scheduler::DeviceJob job,
+                                                         std::string_view what,
+                                                         std::uint32_t stream = 0);
+
+  // Waits for a PendingJob submitted by SubmitDirectJob to retire on the
+  // device, releases its fence, and decrements the request's external count.
+  Status AwaitDirectJob(PendingJob& pending, std::string_view what,
+                        const std::function<void()>& meanwhile = {},
+                        JobReport* report = nullptr);
   // One-shot host callback invoked on the driver thread immediately after the
   // next DirectStep queues its GPU work and records its fence (while the GPU
   // executes). Used to overlap host bookkeeping (such as streaming token

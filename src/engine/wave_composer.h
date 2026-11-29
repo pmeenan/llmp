@@ -251,7 +251,8 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
                    std::span<const PendingWork> pending, std::span<const SegmentWork> work,
                    bool advance = true, const AheadFor& ahead = {},
                    std::span<const StepAuthorization> authorization = {},
-                   const PromptBatch& batch = {}, const WaveReadback& readback = {});
+                   const PromptBatch& batch = {}, const WaveReadback& readback = {},
+                   const StepRequest::PipelineHint* pipeline = nullptr);
 
 }  // namespace llmp::engine
 

@@ -455,6 +455,14 @@ struct StepRequest {
   PromptBatch batch{};  // opaque owned preflight, independent of execution permissions
   // Its greedy owners' head rows read back on request (none: never).
   const HeadRowReadback* readback = nullptr;
+  // Optional 1-step-ahead pipelined graph launch hint for plain decode steps.
+  struct PipelineHint {
+    bool enabled = false;
+    std::uint32_t vocab_size = 0;
+    std::span<const std::int32_t> stop_tokens{};
+    std::array<std::span<const std::int32_t>, 16> next_sample{};
+  };
+  PipelineHint pipeline{};
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -624,6 +632,13 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // is extended atomically; clean capacity refusal preserves its old closure.
   Status PrepareStep(const planner::StepShape& shape);
   std::expected<StepReport, StepRefusal> RunStep(const StepRequest& request);
+  void CancelPipelined();
+  Status DrainPipelined(bool discard_if_ran = false);
+  bool HasPendingPipeline() const {
+    return pipelined_.has_value() || completed_pipelined_.has_value();
+  }
+  std::uint64_t pipelined_hits() const { return pipelined_hits_; }
+  std::uint64_t pipelined_skips() const { return pipelined_skips_; }
   std::expected<ChainedDraftReport, ChainedDraftError> RunChainedDraft(
       std::span<const ChainedDraftPass> passes);
   std::uint64_t chained_drafts() const { return chained_drafts_; }
@@ -890,6 +905,48 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::uint64_t inputs_staging_bytes_ = 0;
   std::byte* outputs_staging_ = nullptr;
   std::uint64_t outputs_staging_bytes_ = 0;
+  // 1-step-ahead pipelined decode resources (ping-pong slot 1 + device guard).
+  struct PipeHostControl {
+    std::array<providers::ConditionalRelayParams, 2> params{};
+    std::array<std::uint32_t, 2> ran_flag{};
+    std::array<std::atomic<std::uint32_t>, 2> cancel_flag{};
+  };
+  PipeHostControl* pipe_host_ctrl_ = nullptr;
+  std::array<std::uint64_t, 2> pipe_cancel_dev_addr_{};
+  std::byte* pipe_inputs_ = nullptr;
+  std::uint64_t pipe_inputs_bytes_ = 0;
+  std::byte* pipe_outputs_ = nullptr;
+  std::uint64_t pipe_outputs_bytes_ = 0;
+  Mapped pipe_dev_ctrl_;
+  struct PipelinedStep {
+    planner::StepShape shape{};
+    Plans::Entry* entry = nullptr;
+    std::uint8_t staging_slot = 0;
+    bool advance = true;
+    PagedNode::PendingJob pending{};
+    Copies outputs;
+    std::array<std::uint64_t, 16> segment_output_bytes{};
+    std::uint64_t joined_output_bytes = 0;
+    bool has_expected_tokens = false;
+    std::array<std::int32_t, 16> expected_tokens{};
+    std::array<std::vector<std::int32_t>, 16> staged_sample{};
+  };
+  struct CompletedPipelinedStep {
+    planner::StepShape shape{};
+    bool advance = true;
+    std::vector<std::byte> output_bytes;
+    std::array<std::uint64_t, 16> segment_output_bytes{};
+    std::uint64_t joined_output_bytes = 0;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> output_layout;
+    bool has_expected_tokens = false;
+    std::array<std::int32_t, 16> expected_tokens{};
+    std::array<std::vector<std::int32_t>, 16> staged_sample{};
+  };
+  void QuarantinePipelineShape(const planner::StepShape& shape);
+  std::optional<PipelinedStep> pipelined_;
+  std::optional<CompletedPipelinedStep> completed_pipelined_;
+  std::uint64_t pipelined_hits_ = 0;
+  std::uint64_t pipelined_skips_ = 0;
   bool retains_head_rows_ = false;      // Setup's: HeadRowReadback works
   std::uint64_t hidden_row_bytes_ = 0;  // Setup's: hidden_row_bytes()
   std::uint64_t embeds_row_bytes_ = 0;  // Setup's: embeds_row_bytes()

@@ -380,6 +380,16 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       return std::unexpected(StepFailure{.detail = "routed program refuses whole-step Record"});
     return launch.Capture(stream, body);
   }
+  std::expected<std::unique_ptr<Recorded>, StepFailure> RecordConditional(
+      StepLaunch& launch, providers::NativeStream stream,
+      const providers::ConditionalRelayParams* params_dev,
+      const StepLaunch::Body& body) const override {
+    if (!capturable())
+      return std::unexpected(StepFailure{.detail = "selected program is not capturable"});
+    if (!lowered_.routing.empty())
+      return std::unexpected(StepFailure{.detail = "routed program refuses whole-step Record"});
+    return launch.CaptureConditional(stream, params_dev, body);
+  }
   std::expected<void, StepFailure> Current(StepLaunch& launch,
                                            providers::NativeStream stream) const {
     if (lowered_.routing.empty() || !bound_ || *launch_ == nullptr || &launch != *launch_ ||
@@ -589,6 +599,36 @@ std::expected<std::unique_ptr<Recorded>, StepFailure> GgmlStepLaunch::Capture(
     }
     return {};
   });
+  if (!captured) return std::unexpected(Failure(captured.error()));
+  return std::make_unique<GgmlRecorded>(this, generation_, std::move(*captured));
+}
+
+std::expected<std::unique_ptr<Recorded>, StepFailure> GgmlStepLaunch::CaptureConditional(
+    providers::NativeStream stream, const providers::ConditionalRelayParams* params_dev,
+    const Body& body) {
+  if (private_eager_ || retired())
+    return std::unexpected(StepFailure{.detail = "private or retired launch refuses capture"});
+  if ((active_ && *active_ != this) || (current_generation_ && *current_generation_ != generation_))
+    return std::unexpected(StepFailure{.detail = "the declared launch was retired"});
+  if (owner_) {
+    if (auto ready = owner_->Ready(); !ready)
+      return std::unexpected(StepFailure{.detail = ready.error()});
+  }
+  if (auto same = SameStream(*launch_, stream); !same) return std::unexpected(same.error());
+  if (selected_ && selected_->faulted())
+    return std::unexpected(StepFailure{.detail = "selected native source has faulted"});
+  auto captured = launch_->CaptureConditional(
+      params_dev, [&](LaunchContext&) -> std::expected<void, KernelFailure> {
+        auto recorded = body();
+        if (!recorded) {
+          return std::unexpected(
+              KernelFailure{.error = recorded.error().error == StepError::kUnknown
+                                         ? KernelError::kUnknown
+                                         : KernelError::kRejected,
+                            .detail = recorded.error().detail});
+        }
+        return {};
+      });
   if (!captured) return std::unexpected(Failure(captured.error()));
   return std::make_unique<GgmlRecorded>(this, generation_, std::move(*captured));
 }

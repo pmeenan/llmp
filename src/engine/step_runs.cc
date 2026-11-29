@@ -273,16 +273,31 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureInto(
     StepPlanRuns& runs, const Copies& inputs,
     const std::function<bool(providers::NativeStream)>& between, const kn::StepProgram& program,
     std::span<const RunCopy> outputs, GraphStats& stats, providers::NativeStream native,
-    bool warm) const {
+    bool warm, const providers::ConditionalRelayParams* conditional_params_dev) const {
   RecordingNote note = Before();
   const std::size_t free_before =
       providers::QueryDeviceMemory().value_or(providers::DeviceMemoryInfo{}).free;
   // A capture runs on the CPU, seconds for a large plan, inside a device
   // job: these beats reach the driver's pulse (D-102, D-106).
   (void)base::Pulse();
-  auto captured = program.Record(*launch_, native, [&]() -> std::expected<void, kn::StepFailure> {
-    return Record(inputs, between, program, outputs, native, warm);
-  });
+  bool captured_conditional = false;
+  std::expected<std::unique_ptr<kn::Recorded>, kn::StepFailure> captured;
+  if (conditional_params_dev != nullptr && !between && !warm &&
+      providers::SupportsConditionalReplay()) {
+    captured = program.RecordConditional(
+        *launch_, native, conditional_params_dev,
+        [&]() -> std::expected<void, kn::StepFailure> { return program.Run(*launch_, native); });
+    if (captured) {
+      captured_conditional = true;
+    } else if (captured.error().error == kn::StepError::kUnknown) {
+      return std::unexpected(std::move(captured.error()));
+    }
+  }
+  if (!captured_conditional) {
+    captured = program.Record(*launch_, native, [&]() -> std::expected<void, kn::StepFailure> {
+      return Record(inputs, between, program, outputs, native, warm);
+    });
+  }
   (void)base::Pulse();
   const std::size_t free_after =
       providers::QueryDeviceMemory().value_or(providers::DeviceMemoryInfo{}).free;
@@ -300,6 +315,7 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureInto(
     runs.seconds = recorded.capture_seconds() + recorded.instantiate_seconds();
     runs.measured_bytes = free_before > free_after ? free_before - free_after : 0;
     runs.graph = std::move(*captured);
+    runs.conditional = captured_conditional;
     runs.copies = inputs;
     return true;
   }
@@ -315,7 +331,8 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureInto(
 std::expected<bool, kn::StepFailure> StepRuns::CaptureAhead(
     StepPlanRuns& runs, const Copies& inputs, const kn::StepProgram& program,
     std::span<const RunCopy> outputs, GraphStats& stats, providers::NativeStream native,
-    const std::function<bool(providers::NativeStream)>& between, bool warm) const {
+    const std::function<bool(providers::NativeStream)>& between, bool warm,
+    const providers::ConditionalRelayParams* conditional_params_dev) const {
   if (program.routed() || runs.has_routed_graph())
     return std::unexpected(
         kn::StepFailure{.detail = "ordinary capture refuses routed programs or recordings"});
@@ -323,7 +340,8 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureAhead(
       runs.ahead_refused) {
     return false;
   }
-  auto captured = CaptureInto(runs, inputs, between, program, outputs, stats, native, warm);
+  auto captured = CaptureInto(runs, inputs, between, program, outputs, stats, native, warm,
+                              conditional_params_dev);
   if (captured && !*captured) {
     // A plan never yet run may refuse what a capture beside its run would
     // not: leave that path open.
@@ -337,7 +355,8 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
                            const std::function<bool(providers::NativeStream)>& between,
                            const kn::StepProgram& program, std::span<const RunCopy> outputs,
                            bool capture, GraphStats& stats, providers::NativeStream native,
-                           bool warm) const {
+                           bool warm,
+                           const providers::ConditionalRelayParams* conditional_params_dev) const {
   StepQueued q;
   if (program.routed() || runs.has_routed_graph()) {
     q.result = std::unexpected(
@@ -349,7 +368,7 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
         kn::StepFailure{.error = kn::StepError::kRejected, .detail = "no launch is bound"});
     return q;
   }
-  if (graphs_ && runs.graph) {
+  if (graphs_ && runs.graph && !runs.conditional) {
     // What the recording copies must be where the host staged it.
     if (&inputs != &runs.copies && inputs != runs.copies) {
       q.result = std::unexpected(
@@ -374,7 +393,8 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
     if (!q.result) return q;
   }
   if (capture) {
-    auto captured = CaptureInto(runs, inputs, between, program, outputs, stats, native, warm);
+    auto captured = CaptureInto(runs, inputs, between, program, outputs, stats, native, warm,
+                                conditional_params_dev);
     if (!captured) {
       q.result = std::unexpected(std::move(captured.error()));
       return q;
@@ -390,6 +410,63 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
   ++runs.eager_runs;
   q.before = true;
   q.result = Record(inputs, between, program, outputs, native, warm, &q.program_unknown);
+  return q;
+}
+
+StepQueued StepRuns::QueueConditional(const StepPlanRuns& runs, const Copies& inputs,
+                                      const std::byte* staging,
+                                      const providers::ConditionalRelayParams* params_host,
+                                      std::uint64_t params_dev_addr,
+                                      std::span<const RunCopy> outputs,
+                                      std::uint64_t ran_flag_dev_addr,
+                                      std::uint32_t* ran_flag_host,
+                                      providers::NativeStream native) const {
+  StepQueued q;
+  if (launch_ == nullptr || !runs.graph || !runs.conditional || params_host == nullptr ||
+      params_dev_addr == 0) {
+    q.result = std::unexpected(
+        kn::StepFailure{.error = kn::StepError::kRejected,
+                        .detail = "conditional replay requires a bound conditional recording"});
+    return q;
+  }
+  q.path = RunPath::kReplayed;
+  q.before = true;
+  for (const auto& [to, bytes, at] : inputs) {
+    if (const providers::DeviceStatus copied = providers::CopyAsync(
+            native, Pointer(to), staging + at, bytes, providers::CopyKind::kHostToDevice);
+        !copied.ok()) {
+      q.result = std::unexpected(Unknown(std::format("a conditional input copy: {}", copied.text())));
+      return q;
+    }
+  }
+  if (const providers::DeviceStatus copied = providers::CopyAsync(
+          native, Pointer(params_dev_addr), params_host, sizeof(providers::ConditionalRelayParams),
+          providers::CopyKind::kHostToDevice);
+      !copied.ok()) {
+    q.result = std::unexpected(Unknown(std::format("a conditional guard copy: {}", copied.text())));
+    return q;
+  }
+  q.result = launch_->Launch(native, *runs.graph);
+  if (!q.result) return q;
+  for (const auto& [to, from, bytes] : outputs) {
+    if (const providers::DeviceStatus copied = providers::CopyAsync(
+            native, Pointer(to), Pointer(from), bytes, providers::CopyKind::kDeviceToHost);
+        !copied.ok()) {
+      q.result =
+          std::unexpected(Unknown(std::format("a conditional output copy: {}", copied.text())));
+      return q;
+    }
+  }
+  if (ran_flag_host != nullptr && ran_flag_dev_addr != 0) {
+    if (const providers::DeviceStatus copied = providers::CopyAsync(
+            native, ran_flag_host, Pointer(ran_flag_dev_addr), sizeof(std::uint32_t),
+            providers::CopyKind::kDeviceToHost);
+        !copied.ok()) {
+      q.result =
+          std::unexpected(Unknown(std::format("a conditional ran-flag copy: {}", copied.text())));
+      return q;
+    }
+  }
   return q;
 }
 

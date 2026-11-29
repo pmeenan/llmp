@@ -85,6 +85,12 @@ class StepTransaction {
   std::expected<void, StepRefusal> Validate(const StepRequest& request) const;
   std::expected<void, StepRefusal> ValidateAuthorization(
       const StepRequest& request, std::span<const StepAuthorization> authorization) const;
+  static bool TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Plans::Entry& entry,
+                                    const planner::StepShape& cur_shape,
+                                    const StepRequest& cur_request, std::uint8_t next_slot);
+  static void RecordProducedTokensForNextPipeline(ModelRunner& runner,
+                                                  const kernels::StepProgram& program,
+                                                  const Copies& outputs, std::size_t seg_count);
 
   ModelRunner& runner_;
   HostPayment frame_payment_;

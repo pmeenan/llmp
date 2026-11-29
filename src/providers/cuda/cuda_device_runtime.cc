@@ -276,6 +276,17 @@ std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
   return pointer;
 }
 
+std::expected<std::uint64_t, DeviceStatus> PinnedDeviceAddress(void* pointer) {
+  if (pointer == nullptr) {
+    return Failed(cudaErrorInvalidValue);
+  }
+  void* dev_ptr = nullptr;
+  if (const cudaError_t r = cudaHostGetDevicePointer(&dev_ptr, pointer, 0); r != cudaSuccess) {
+    return Failed(r);
+  }
+  return reinterpret_cast<std::uint64_t>(dev_ptr);
+}
+
 void FreePinned(void* pointer) {
   if (pointer != nullptr) {
     UnregisterPinnedRange(pointer);

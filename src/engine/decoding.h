@@ -224,6 +224,11 @@ struct DecodeWork {
   // plans instead of lowering one per composition (HDraft-b). A filler row is
   // judged like a draft: the target's own greedy token decides it.
   bool fill_verify = false;
+  // Optional 1-step-ahead pipelined graph launch hint for plain decode.
+  bool pipeline_next = false;
+  std::uint32_t pipeline_vocab_size = 0;
+  std::span<const std::int32_t> pipeline_stop_tokens{};
+  std::span<const std::int32_t> pipeline_next_sample{};
 };
 
 // One slot's prompt rows just committed (a prefill chunk), for its

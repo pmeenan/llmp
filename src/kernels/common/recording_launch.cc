@@ -62,6 +62,34 @@ std::expected<std::unique_ptr<Recorded>, StepFailure> RecordingLaunch::Capture(
   return std::make_unique<RecordedWork>(this, std::move(*ended), capture, Since(ended_at));
 }
 
+std::expected<std::unique_ptr<Recorded>, StepFailure> RecordingLaunch::CaptureConditional(
+    providers::NativeStream stream, const providers::ConditionalRelayParams* params_dev,
+    const Body& body) {
+  const auto started = std::chrono::steady_clock::now();
+  if (const providers::DeviceStatus begun = providers::BeginRecording(stream); !begun.ok()) {
+    (void)providers::TakeLastError();
+    return std::unexpected(StepFailure{.error = StepError::kRejected,
+                                       .detail = std::format("recording: {}", begun.text())});
+  }
+  auto recorded = body();
+  const double capture = Since(started);
+  const auto ended_at = std::chrono::steady_clock::now();
+  auto ended = providers::EndRecordingConditional(stream, params_dev);
+  if (!recorded) {
+    (void)providers::TakeLastError();
+    return std::unexpected(std::move(recorded.error()));
+  }
+  if (!ended) {
+    (void)providers::TakeLastError();
+    return std::unexpected(
+        StepFailure{.error = StepError::kRejected,
+                    .detail = std::format("ending the conditional recording: {}",
+                                          ended.error().text())});
+  }
+  ++captures_;
+  return std::make_unique<RecordedWork>(this, std::move(*ended), capture, Since(ended_at));
+}
+
 std::expected<void, StepFailure> RecordingLaunch::Launch(providers::NativeStream stream,
                                                          const Recorded& recorded) {
   if (recorded.owner() != this) {

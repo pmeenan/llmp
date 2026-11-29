@@ -363,7 +363,7 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
                    std::span<const PendingWork> pending, std::span<const SegmentWork> work,
                    bool advance, const AheadFor& ahead,
                    std::span<const StepAuthorization> authorization, const PromptBatch& batch,
-                   const WaveReadback& readback) {
+                   const WaveReadback& readback, const StepRequest::PipelineHint* pipeline) {
   WaveReport report;
   report.outcomes.resize(pending.size());
   for (std::size_t i = 0; i < pending.size(); ++i) {
@@ -449,6 +449,14 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
                   std::expected<std::span<const std::byte>, std::string> logits) {
                 readback.take(indices[s], row, std::move(logits));
               }};
+      StepRequest::PipelineHint step_pipeline{};
+      if (pipeline != nullptr && pipeline->enabled && composition.steps.size() == 1 &&
+          indices.size() == pending.size()) {
+        step_pipeline = *pipeline;
+        for (std::size_t s = 0; s < indices.size() && s < step_pipeline.next_sample.size(); ++s) {
+          step_pipeline.next_sample[s] = pipeline->next_sample[indices[s]];
+        }
+      }
       const StepRequest request{.shape = composed.shape,
                                 .work = segments,
                                 .step_bytes = {},
@@ -460,7 +468,8 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
                                     }(),
                                 .authorization = permits,
                                 .batch = batch,
-                                .readback = readback.want && readback.take ? &readbacks : nullptr};
+                                .readback = readback.want && readback.take ? &readbacks : nullptr,
+                                .pipeline = step_pipeline};
       auto ran = runner.RunStep(request);
       if (ran) {
         std::uint32_t rows = 0;

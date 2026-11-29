@@ -163,6 +163,7 @@ class RecordedWork {
 
   bool valid() const { return executable_ != nullptr; }
   void* executable() const { return executable_; }
+  void* ReleaseExecutable() { return std::exchange(executable_, nullptr); }
   void Reset();
 
  private:
@@ -177,9 +178,43 @@ DeviceStatus BeginRecording(NativeStream stream);
 std::expected<RecordedWork, DeviceStatus> EndRecording(NativeStream stream);
 DeviceStatus Replay(const RecordedWork& work, NativeStream stream);
 
+// Device-side conditional guard + token relay for 1-step-ahead pipelined
+// decode. Executed on the device at the start of a conditional recording:
+// - mode == 0 (always run): writes *ran_flag_dev = 1 and runs the body.
+// - mode == 1 (check & relay): checks cancel_flag_host == 0 and, for every
+//   segment, verifies sample status == 0 (when sampled), 0 <= token < vocab,
+//   and token not in stop_tokens. If all pass, copies each segment's token
+//   from head_out_dev[s] to token_in_dev[s], writes *ran_flag_dev = 1, and
+//   runs the body; otherwise writes *ran_flag_dev = 0 and skips the body
+//   completely (leaving KV cache and recurrent state untouched).
+struct ConditionalRelayParams {
+  static constexpr std::uint32_t kMaxSegments = 16;
+  static constexpr std::uint32_t kMaxStopTokens = 32;
+
+  std::uint32_t mode = 0;  // 0 = always run, 1 = check & relay
+  std::uint32_t segment_count = 0;
+  std::uint32_t stop_count = 0;
+  std::uint32_t vocab_size = 0;
+  std::uint64_t ran_flag_dev = 0;
+  std::uint64_t cancel_flag_host = 0;
+  std::array<std::uint64_t, kMaxSegments> head_out_dev{};
+  std::array<std::uint64_t, kMaxSegments> token_in_dev{};
+  std::array<std::uint8_t, kMaxSegments> sampled{};
+  std::array<std::int32_t, kMaxStopTokens> stop_tokens{};
+};
+
+bool SupportsConditionalReplay();
+// Ends the recording and wraps it in a device-conditional node guarded by
+// `*params_dev` (device memory populated before each Replay).
+std::expected<RecordedWork, DeviceStatus> EndRecordingConditional(
+    NativeStream stream, const ConditionalRelayParams* params_dev,
+    std::size_t* nodes_out = nullptr);
+
 // ---- pinned host memory, which the device reads and writes in place
 
 std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes);
+// Device-accessible address for a pointer returned by AllocatePinned.
+std::expected<std::uint64_t, DeviceStatus> PinnedDeviceAddress(void* pointer);
 // Once nothing queued reads or writes it.
 void FreePinned(void* pointer);
 

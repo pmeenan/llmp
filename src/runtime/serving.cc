@@ -1810,6 +1810,7 @@ Status Server::EndRequestBranches(Llm& model) {
   if (!started_ || torn_down_ || resident_ != &model) {
     return Error("a retiring request cohort does not own the resident model");
   }
+  if (auto drained = model.DrainPipelined(/*discard_if_ran=*/false); !drained) return drained;
   const auto stream = model.paged().stream();
   // A proven failed job or state helper can already have ended its request.
   // The caller must separately prove that no work still borrows its owners.

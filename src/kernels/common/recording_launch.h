@@ -25,6 +25,9 @@ class RecordingLaunch final : public StepLaunch {
  public:
   std::expected<std::unique_ptr<Recorded>, StepFailure> Capture(providers::NativeStream stream,
                                                                 const Body& body) override;
+  std::expected<std::unique_ptr<Recorded>, StepFailure> CaptureConditional(
+      providers::NativeStream stream, const providers::ConditionalRelayParams* params_dev,
+      const Body& body) override;
   std::expected<void, StepFailure> Launch(providers::NativeStream stream,
                                           const Recorded& recorded) override;
   // Captures and replays made through it.

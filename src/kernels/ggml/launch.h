@@ -63,6 +63,10 @@
 #include "kernels/ggml/tensors.h"
 #include "providers/device_execution.h"
 
+namespace llmp::providers {
+struct ConditionalRelayParams;
+}
+
 struct ggml_backend_cuda_context;
 struct CUgraphExec_st;  // cudaGraphExec_t's
 
@@ -222,6 +226,16 @@ class LaunchContext {
     return EndCapture(std::move(recorded));
   }
 
+  template <typename Record>
+  std::expected<CapturedGraph, KernelFailure> CaptureConditional(
+      const providers::ConditionalRelayParams* params_dev, Record&& record) {
+    if (auto begun = BeginCapture(); !begun) {
+      return std::unexpected(begun.error());
+    }
+    std::expected<void, KernelFailure> recorded = std::forward<Record>(record)(*this);
+    return EndCaptureConditional(std::move(recorded), params_dev);
+  }
+
   // Queues one replay of `graph`, which this context captured: one
   // operation on the stream. Refused, with nothing queued, if another
   // context captured it or the context is faulted; kUnknown if the launch
@@ -305,6 +319,9 @@ class LaunchContext {
   std::expected<void, KernelFailure> BeginCapture();
   std::expected<CapturedGraph, KernelFailure> EndCapture(
       std::expected<void, KernelFailure> recorded);
+  std::expected<CapturedGraph, KernelFailure> EndCaptureConditional(
+      std::expected<void, KernelFailure> recorded,
+      const providers::ConditionalRelayParams* params_dev);
 
   std::uint64_t id_;  // what its graphs record as their owner
   int device_;

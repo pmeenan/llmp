@@ -236,6 +236,83 @@ std::expected<RecordedWork, DeviceStatus> EndRecording(NativeStream stream) {
   return RecordedWork(nullptr, recording->release());
 }
 
+bool SupportsConditionalReplay() { return true; }
+
+std::expected<RecordedWork, DeviceStatus> EndRecordingConditional(
+    NativeStream stream, const ConditionalRelayParams* params_dev, std::size_t* nodes_out) {
+  auto inner = FakeDeviceExecution::EndRecording(stream);
+  if (!inner) {
+    return Failed(RuntimeError::kRecording);
+  }
+  if (params_dev == nullptr) {
+    return Failed(RuntimeError::kInvalidValue);
+  }
+  if (nodes_out != nullptr) {
+    *nodes_out = (*inner)->size() + 2;
+  }
+  auto shared_inner = std::shared_ptr<FakeDeviceExecution::Recording>(std::move(*inner));
+  auto wrapper = std::make_unique<FakeDeviceExecution::Recording>();
+  wrapper->push_back([params_dev, shared_inner = std::move(shared_inner)]() {
+    std::uint32_t should_run = 1;
+    if (params_dev->mode != 0) {
+      if (params_dev->cancel_flag_host != 0) {
+        const auto* cancel =
+            reinterpret_cast<const std::atomic<std::uint32_t>*>(params_dev->cancel_flag_host);
+        if (cancel->load(std::memory_order_acquire) != 0) {
+          should_run = 0;
+        }
+      }
+      if (should_run != 0) {
+        const std::uint32_t segs =
+            std::min(params_dev->segment_count, ConditionalRelayParams::kMaxSegments);
+        const std::uint32_t stops =
+            std::min(params_dev->stop_count, ConditionalRelayParams::kMaxStopTokens);
+        const std::uint32_t vocab = params_dev->vocab_size;
+        std::array<std::int32_t, ConditionalRelayParams::kMaxSegments> relayed{};
+        for (std::uint32_t s = 0; s < segs; ++s) {
+          if (params_dev->head_out_dev[s] == 0 || params_dev->token_in_dev[s] == 0) {
+            should_run = 0;
+            break;
+          }
+          const auto* head = reinterpret_cast<const std::int32_t*>(params_dev->head_out_dev[s]);
+          const std::int32_t token = head[0];
+          if (params_dev->sampled[s] != 0 && head[1] != 0) {
+            should_run = 0;
+            break;
+          }
+          if (token < 0 || (vocab != 0 && static_cast<std::uint32_t>(token) >= vocab)) {
+            should_run = 0;
+            break;
+          }
+          for (std::uint32_t k = 0; k < stops; ++k) {
+            if (token == params_dev->stop_tokens[k]) {
+              should_run = 0;
+              break;
+            }
+          }
+          if (should_run == 0) break;
+          relayed[s] = token;
+        }
+        if (should_run != 0) {
+          for (std::uint32_t s = 0; s < segs; ++s) {
+            auto* dst = reinterpret_cast<std::int32_t*>(params_dev->token_in_dev[s]);
+            *dst = relayed[s];
+          }
+        }
+      }
+    }
+    if (params_dev->ran_flag_dev != 0) {
+      *reinterpret_cast<std::uint32_t*>(params_dev->ran_flag_dev) = should_run;
+    }
+    if (should_run != 0) {
+      for (FakeDeviceExecution::HostWork& step : *shared_inner) {
+        step();
+      }
+    }
+  });
+  return RecordedWork(nullptr, wrapper.release());
+}
+
 DeviceStatus Replay(const RecordedWork& work, NativeStream stream) {
   if (!work.valid()) {
     return Fail(RuntimeError::kInvalidValue);
@@ -285,6 +362,13 @@ std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
     return Failed(RuntimeError::kNoMemory);
   }
   return pointer;
+}
+
+std::expected<std::uint64_t, DeviceStatus> PinnedDeviceAddress(void* pointer) {
+  if (pointer == nullptr) {
+    return Failed(RuntimeError::kInvalidValue);
+  }
+  return reinterpret_cast<std::uint64_t>(pointer);
 }
 
 void FreePinned(void* pointer) {

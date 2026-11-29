@@ -68,6 +68,7 @@
 #include "kernels/ggml/tensors.h"
 #include "paged_node.h"
 #include "paged_programs.h"
+#include "providers/device_runtime.h"
 #include "scheduler/commands.h"
 #include "scheduler/scheduler.h"
 
@@ -1378,6 +1379,361 @@ TEST_F(CudaGraphTest, SelectedCallOnLaneOneMatchesSingleLaneAndReplaysCapturedGr
   ASSERT_EQ(cudaMemset(sum->data, 0, ggml_nbytes(sum)), cudaSuccess);
   const std::vector<float> dual_graph = run_and_read(*bound_dual, true);
   EXPECT_EQ(std::memcmp(ref.data(), dual_graph.data(), ref.size() * sizeof(float)), 0);
+}
+
+TEST(CudaConditionalGraphTest, GuardAndRelaySemanticsOnDevice) {
+  ASSERT_TRUE(llmp::providers::SupportsConditionalReplay());
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  const llmp::providers::NativeStream native{.handle = stream};
+
+  // Device buffers: params, ran_flag, head_out[2] (2x int32 each for sampled),
+  // token_in[2], state_sentinel_src (0x12345678), state_sentinel_dst (written
+  // ONLY when the conditional body executes!).
+  llmp::providers::ConditionalRelayParams* params_dev = nullptr;
+  std::uint32_t* ran_flag_dev = nullptr;
+  std::int32_t* head_out_dev = nullptr;
+  std::int32_t* token_in_dev = nullptr;
+  std::uint32_t* state_src_dev = nullptr;
+  std::uint32_t* state_dst_dev = nullptr;
+  ASSERT_EQ(cudaMalloc(&params_dev, sizeof(*params_dev)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&ran_flag_dev, sizeof(*ran_flag_dev)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&head_out_dev, 4 * sizeof(std::int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&token_in_dev, 2 * sizeof(std::int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&state_src_dev, sizeof(std::uint32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&state_dst_dev, sizeof(std::uint32_t)), cudaSuccess);
+
+  auto cancel_pinned = llmp::providers::AllocatePinned(sizeof(std::uint32_t));
+  ASSERT_TRUE(cancel_pinned.has_value());
+  auto* cancel_host = static_cast<std::uint32_t*>(*cancel_pinned);
+  *cancel_host = 0;
+  auto cancel_dev = llmp::providers::PinnedDeviceAddress(cancel_host);
+  ASSERT_TRUE(cancel_dev.has_value());
+
+  const std::uint32_t kMutated = 0x12345678U;
+  ASSERT_EQ(cudaMemcpy(state_src_dev, &kMutated, sizeof(kMutated), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  // Capture body: copies state_src_dev -> state_dst_dev.
+  ASSERT_TRUE(llmp::providers::BeginRecording(native).ok());
+  ASSERT_EQ(cudaMemcpyAsync(state_dst_dev, state_src_dev, sizeof(std::uint32_t),
+                            cudaMemcpyDeviceToDevice, stream),
+            cudaSuccess);
+  std::size_t nodes = 0;
+  auto recorded = llmp::providers::EndRecordingConditional(native, params_dev, &nodes);
+  ASSERT_TRUE(recorded.has_value()) << recorded.error().text();
+  EXPECT_GE(nodes, 3U);
+
+  const auto run_case = [&](const llmp::providers::ConditionalRelayParams& params,
+                            std::uint32_t& out_ran, std::uint32_t& out_state,
+                            std::array<std::int32_t, 2>& out_tokens) {
+    ASSERT_EQ(cudaMemsetAsync(state_dst_dev, 0, sizeof(std::uint32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(token_in_dev, 0, 2 * sizeof(std::int32_t), stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(params_dev, &params, sizeof(params), cudaMemcpyHostToDevice, stream),
+              cudaSuccess);
+    ASSERT_TRUE(llmp::providers::Replay(*recorded, native).ok());
+    ASSERT_EQ(cudaMemcpyAsync(&out_ran, ran_flag_dev, sizeof(out_ran), cudaMemcpyDeviceToHost,
+                              stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(&out_state, state_dst_dev, sizeof(out_state), cudaMemcpyDeviceToHost,
+                              stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(out_tokens.data(), token_in_dev, 2 * sizeof(std::int32_t),
+                              cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  };
+
+  auto base_params = [&]() {
+    llmp::providers::ConditionalRelayParams p{};
+    p.mode = 1;
+    p.segment_count = 1;
+    p.stop_count = 2;
+    p.vocab_size = 1000;
+    p.ran_flag_dev = reinterpret_cast<std::uint64_t>(ran_flag_dev);
+    p.cancel_flag_host = *cancel_dev;
+    p.head_out_dev[0] = reinterpret_cast<std::uint64_t>(head_out_dev);
+    p.head_out_dev[1] = reinterpret_cast<std::uint64_t>(head_out_dev + 2);
+    p.token_in_dev[0] = reinterpret_cast<std::uint64_t>(token_in_dev);
+    p.token_in_dev[1] = reinterpret_cast<std::uint64_t>(token_in_dev + 1);
+    p.stop_tokens[0] = 2;    // EOS
+    p.stop_tokens[1] = 500;  // EOT
+    return p;
+  };
+
+  std::uint32_t ran = 0;
+  std::uint32_t state = 0;
+  std::array<std::int32_t, 2> relayed{};
+
+  // 1. mode = 0 (always run): executes body even if head_out holds EOS.
+  {
+    const std::array<std::int32_t, 4> heads{2, 0, 0, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    auto p = base_params();
+    p.mode = 0;
+    run_case(p, ran, state, relayed);
+    EXPECT_EQ(ran, 1U);
+    EXPECT_EQ(state, kMutated);
+  }
+
+  // 2. mode = 1, normal token (42): relays token and executes body.
+  {
+    const std::array<std::int32_t, 4> heads{42, 0, 0, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    run_case(base_params(), ran, state, relayed);
+    EXPECT_EQ(ran, 1U);
+    EXPECT_EQ(state, kMutated);
+    EXPECT_EQ(relayed[0], 42);
+  }
+
+  // 3. mode = 1, EOS token (2): SKIPS body completely (state == 0)!
+  {
+    const std::array<std::int32_t, 4> heads{2, 0, 0, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    run_case(base_params(), ran, state, relayed);
+    EXPECT_EQ(ran, 0U);
+    EXPECT_EQ(state, 0U);
+    EXPECT_EQ(relayed[0], 0);
+  }
+
+  // 4. mode = 1, host cancel_flag = 1: SKIPS body completely!
+  {
+    const std::array<std::int32_t, 4> heads{42, 0, 0, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    *cancel_host = 1;
+    run_case(base_params(), ran, state, relayed);
+    *cancel_host = 0;
+    EXPECT_EQ(ran, 0U);
+    EXPECT_EQ(state, 0U);
+  }
+
+  // 5. mode = 1, sampled segment with status != 0: SKIPS body completely!
+  {
+    const std::array<std::int32_t, 4> heads{42, 1 /*error status*/, 0, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    auto p = base_params();
+    p.sampled[0] = 1;
+    run_case(p, ran, state, relayed);
+    EXPECT_EQ(ran, 0U);
+    EXPECT_EQ(state, 0U);
+  }
+
+  // 6. mode = 1, out-of-vocab token (1000): SKIPS body completely!
+  {
+    const std::array<std::int32_t, 4> heads{1000, 0, 0, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    run_case(base_params(), ran, state, relayed);
+    EXPECT_EQ(ran, 0U);
+    EXPECT_EQ(state, 0U);
+  }
+
+  // 7. mode = 1, C2 multi-segment: seg 0 normal (42), seg 1 EOT (500) -> SKIPS!
+  {
+    const std::array<std::int32_t, 4> heads{42, 0, 500, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    auto p = base_params();
+    p.segment_count = 2;
+    run_case(p, ran, state, relayed);
+    EXPECT_EQ(ran, 0U);
+    EXPECT_EQ(state, 0U);
+  }
+
+  // 8. mode = 1, C2 multi-segment: both normal (42, 77) -> relays both & executes!
+  {
+    const std::array<std::int32_t, 4> heads{42, 0, 77, 0};
+    ASSERT_EQ(cudaMemcpy(head_out_dev, heads.data(), sizeof(heads), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    auto p = base_params();
+    p.segment_count = 2;
+    run_case(p, ran, state, relayed);
+    EXPECT_EQ(ran, 1U);
+    EXPECT_EQ(state, kMutated);
+    EXPECT_EQ(relayed[0], 42);
+    EXPECT_EQ(relayed[1], 77);
+  }
+
+  recorded->Reset();
+  llmp::providers::FreePinned(cancel_host);
+  (void)cudaFree(params_dev);
+  (void)cudaFree(ran_flag_dev);
+  (void)cudaFree(head_out_dev);
+  (void)cudaFree(token_in_dev);
+  (void)cudaFree(state_src_dev);
+  (void)cudaFree(state_dst_dev);
+  (void)cudaStreamDestroy(stream);
+}
+
+TEST(CudaConditionalGraphTest, PipelinedConditionalGraphEliminatesInterStepGap) {
+  ASSERT_TRUE(llmp::providers::SupportsConditionalReplay());
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  const llmp::providers::NativeStream native{.handle = stream};
+
+  // Build a 1,400-node CUDA graph (~inkling-2-mini's 1,423 nodes) of small D2D
+  // copies so each step executes ~1-2 ms on GPU.
+  constexpr int kNodes = 1400;
+  constexpr std::size_t kBufBytes = 64 * 1024;
+  void* buf_a = nullptr;
+  void* buf_b = nullptr;
+  llmp::providers::ConditionalRelayParams* params_dev = nullptr;
+  std::uint32_t* ran_flag_dev = nullptr;
+  std::int32_t* head_out_dev = nullptr;
+  std::int32_t* token_in_dev = nullptr;
+  ASSERT_EQ(cudaMalloc(&buf_a, kBufBytes), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&buf_b, kBufBytes), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&params_dev, sizeof(*params_dev)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&ran_flag_dev, sizeof(*ran_flag_dev)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&head_out_dev, sizeof(std::int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&token_in_dev, sizeof(std::int32_t)), cudaSuccess);
+  const std::int32_t kNormalTok = 42;
+  ASSERT_EQ(cudaMemcpy(head_out_dev, &kNormalTok, sizeof(kNormalTok), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  // Capture plain graph (baseline) and conditional graph (pipelined).
+  ASSERT_TRUE(llmp::providers::BeginRecording(native).ok());
+  for (int i = 0; i < kNodes; ++i) {
+    ASSERT_EQ(cudaMemcpyAsync((i & 1) ? buf_a : buf_b, (i & 1) ? buf_b : buf_a, kBufBytes,
+                              cudaMemcpyDeviceToDevice, stream),
+              cudaSuccess);
+  }
+  auto plain_graph = llmp::providers::EndRecording(native);
+  ASSERT_TRUE(plain_graph.has_value()) << plain_graph.error().text();
+
+  ASSERT_TRUE(llmp::providers::BeginRecording(native).ok());
+  for (int i = 0; i < kNodes; ++i) {
+    ASSERT_EQ(cudaMemcpyAsync((i & 1) ? buf_a : buf_b, (i & 1) ? buf_b : buf_a, kBufBytes,
+                              cudaMemcpyDeviceToDevice, stream),
+              cudaSuccess);
+  }
+  auto cond_graph = llmp::providers::EndRecordingConditional(native, params_dev);
+  ASSERT_TRUE(cond_graph.has_value()) << cond_graph.error().text();
+
+  auto pinned_ctrl = llmp::providers::AllocatePinned(2 * sizeof(llmp::providers::ConditionalRelayParams) +
+                                                     3 * sizeof(std::uint32_t));
+  ASSERT_TRUE(pinned_ctrl.has_value());
+  auto* params_host = static_cast<llmp::providers::ConditionalRelayParams*>(*pinned_ctrl);
+  auto* ran_host = reinterpret_cast<std::uint32_t*>(params_host + 2);
+  auto* cancel_host = ran_host + 2;
+  *cancel_host = 0;
+  auto cancel_dev = llmp::providers::PinnedDeviceAddress(cancel_host);
+  ASSERT_TRUE(cancel_dev.has_value());
+  for (int s = 0; s < 2; ++s) {
+    params_host[s] = llmp::providers::ConditionalRelayParams{};
+    params_host[s].mode = 1;
+    params_host[s].segment_count = 1;
+    params_host[s].stop_count = 1;
+    params_host[s].vocab_size = 1000;
+    params_host[s].ran_flag_dev = reinterpret_cast<std::uint64_t>(ran_flag_dev);
+    params_host[s].cancel_flag_host = *cancel_dev;
+    params_host[s].head_out_dev[0] = reinterpret_cast<std::uint64_t>(head_out_dev);
+    params_host[s].token_in_dev[0] = reinterpret_cast<std::uint64_t>(token_in_dev);
+    params_host[s].stop_tokens[0] = 2;
+  }
+
+  constexpr std::size_t kPipeSteps = 30;
+  std::array<cudaEvent_t, kPipeSteps> start_ev{};
+  std::array<cudaEvent_t, kPipeSteps> end_ev{};
+  for (std::size_t i = 0; i < kPipeSteps; ++i) {
+    ASSERT_EQ(cudaEventCreate(&start_ev[i]), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&end_ev[i]), cudaSuccess);
+  }
+
+  // Simulated 250 us host inter-step work (Settle+Publish+Apply+Prepare+Stage).
+  const auto host_work = []() {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(250);
+    while (std::chrono::steady_clock::now() < until) {
+    }
+  };
+
+  // Warmup both graphs.
+  ASSERT_TRUE(llmp::providers::Replay(*plain_graph, native).ok());
+  ASSERT_EQ(cudaMemcpyAsync(params_dev, &params_host[0], sizeof(params_host[0]),
+                            cudaMemcpyHostToDevice, stream),
+            cudaSuccess);
+  ASSERT_TRUE(llmp::providers::Replay(*cond_graph, native).ok());
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  // 1. Baseline (unpipelined): Launch -> Record -> Sync -> host_work -> next Launch.
+  const auto base_t0 = std::chrono::steady_clock::now();
+  for (std::size_t i = 0; i < kPipeSteps; ++i) {
+    ASSERT_EQ(cudaEventRecord(start_ev[i], stream), cudaSuccess);
+    ASSERT_TRUE(llmp::providers::Replay(*plain_graph, native).ok());
+    ASSERT_EQ(cudaEventRecord(end_ev[i], stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(end_ev[i]), cudaSuccess);
+    host_work();
+  }
+  const double base_wall_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - base_t0).count();
+  double base_gap_ms = 0.0;
+  for (std::size_t i = 1; i < kPipeSteps; ++i) {
+    float gap = 0.0F;
+    ASSERT_EQ(cudaEventElapsedTime(&gap, end_ev[i - 1], start_ev[i]), cudaSuccess);
+    base_gap_ms += gap;
+  }
+  base_gap_ms /= static_cast<double>(kPipeSteps - 1);
+
+  // 2. Pipelined: queue step i+1 BEFORE syncing step i!
+  const auto pipe_t0 = std::chrono::steady_clock::now();
+  const auto submit_cond = [&](std::size_t i) {
+    const std::size_t slot = i & 1U;
+    ASSERT_EQ(cudaEventRecord(start_ev[i], stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(params_dev, &params_host[slot], sizeof(params_host[slot]),
+                              cudaMemcpyHostToDevice, stream),
+              cudaSuccess);
+    ASSERT_TRUE(llmp::providers::Replay(*cond_graph, native).ok());
+    ASSERT_EQ(cudaMemcpyAsync(&ran_host[slot], ran_flag_dev, sizeof(std::uint32_t),
+                              cudaMemcpyDeviceToHost, stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(end_ev[i], stream), cudaSuccess);
+  };
+  submit_cond(0);
+  for (std::size_t i = 0; i < kPipeSteps; ++i) {
+    if (i + 1 < kPipeSteps) {
+      submit_cond(i + 1);
+    }
+    ASSERT_EQ(cudaEventSynchronize(end_ev[i]), cudaSuccess);
+    EXPECT_EQ(ran_host[i & 1U], 1U);
+    host_work();
+  }
+  const double pipe_wall_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pipe_t0).count();
+  double pipe_gap_ms = 0.0;
+  for (std::size_t i = 1; i < kPipeSteps; ++i) {
+    float gap = 0.0F;
+    ASSERT_EQ(cudaEventElapsedTime(&gap, end_ev[i - 1], start_ev[i]), cudaSuccess);
+    pipe_gap_ms += gap;
+  }
+  pipe_gap_ms /= static_cast<double>(kPipeSteps - 1);
+
+  std::println("1400-node graph ({} steps): baseline gap={:.3f} ms/step (wall={:.2f} ms), "
+               "pipelined gap={:.3f} ms/step (wall={:.2f} ms)",
+               kPipeSteps, base_gap_ms, base_wall_ms, pipe_gap_ms, pipe_wall_ms);
+
+  // Pipelining must eliminate almost the entire inter-step GPU idle gap!
+  EXPECT_LT(pipe_gap_ms, 0.05);
+  EXPECT_LT(pipe_gap_ms, base_gap_ms * 0.25);
+
+  for (std::size_t i = 0; i < kPipeSteps; ++i) {
+    (void)cudaEventDestroy(start_ev[i]);
+    (void)cudaEventDestroy(end_ev[i]);
+  }
+  plain_graph->Reset();
+  cond_graph->Reset();
+  llmp::providers::FreePinned(*pinned_ctrl);
+  (void)cudaFree(buf_a);
+  (void)cudaFree(buf_b);
+  (void)cudaFree(params_dev);
+  (void)cudaFree(ran_flag_dev);
+  (void)cudaFree(head_out_dev);
+  (void)cudaFree(token_in_dev);
+  (void)cudaStreamDestroy(stream);
 }
 
 }  // namespace

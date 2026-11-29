@@ -733,6 +733,33 @@ Status ModelRunner::Setup() {
   inputs_staging_ = *in;
   outputs_staging_ = static_cast<std::byte*>(*out);
   programs_.runs().SetStaging(inputs_staging_, inputs_staging_bytes_);
+  if (config_.graphs && providers::SupportsConditionalReplay()) {
+    const std::uint64_t pipe_in_bytes =
+        Round(std::min<std::uint64_t>(inputs_staging_bytes_, std::uint64_t{2} * 1024 * 1024), 256);
+    const std::uint64_t pipe_out_bytes =
+        Round(std::min<std::uint64_t>(outputs_staging_bytes_, 4096), 256);
+    const std::uint64_t ctrl_bytes = Round(sizeof(PipeHostControl), 256);
+    auto pipe_in = memory_.Pinned(pipe_in_bytes);
+    auto pipe_out = memory_.Pinned(pipe_out_bytes);
+    auto pipe_ctrl = memory_.Pinned(ctrl_bytes);
+    if (pipe_in && pipe_out && pipe_ctrl) {
+      auto dev_mapped =
+          memory_.Map(pipe_dev_ctrl_, "the model's pipeline guard", 1024, catalog::MemoryClass::kRuntime);
+      if (dev_mapped) {
+        auto* ctrl = new (*pipe_ctrl) PipeHostControl{};
+        auto cancel_dev0 = providers::PinnedDeviceAddress(&ctrl->cancel_flag[0]);
+        auto cancel_dev1 = providers::PinnedDeviceAddress(&ctrl->cancel_flag[1]);
+        if (cancel_dev0 && cancel_dev1) {
+          pipe_host_ctrl_ = ctrl;
+          pipe_cancel_dev_addr_ = {*cancel_dev0, *cancel_dev1};
+          pipe_inputs_ = static_cast<std::byte*>(*pipe_in);
+          pipe_inputs_bytes_ = pipe_in_bytes;
+          pipe_outputs_ = static_cast<std::byte*>(*pipe_out);
+          pipe_outputs_bytes_ = pipe_out_bytes;
+        }
+      }
+    }
+  }
   if (auto carried = SetupCarry(carry); !carried) return carried;
   setup_ = true;
   return {};
@@ -761,6 +788,14 @@ std::uint64_t ModelRunner::CarryAddress(std::uint32_t slot, std::size_t stage) c
 }
 
 void ModelRunner::ForgetCarry(std::uint32_t slot) {
+  if (completed_pipelined_) {
+    for (const auto& seg : completed_pipelined_->shape.segments) {
+      if (seg.slot == slot) {
+        completed_pipelined_.reset();
+        break;
+      }
+    }
+  }
   for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
     const std::size_t at = (std::size_t{slot} * slots_.stages()) + stage;
     if (at < carry_rows_.size()) carry_rows_[at] = 0;
@@ -1437,7 +1472,95 @@ bool ModelRunner::SettleRowReads(RowTableState& table) {
   return true;
 }
 
+void ModelRunner::QuarantinePipelineShape(const pl::StepShape& shape) {
+  if (shape.segments.empty()) return;
+  std::array<std::uint32_t, 16> owners{};
+  const std::size_t n = std::min(shape.segments.size(), owners.size());
+  for (std::size_t i = 0; i < n; ++i) owners[i] = shape.segments[i].slot;
+  slots_.QuarantineOwners(std::span(owners).first(n));
+}
+
+void ModelRunner::CancelPipelined() {
+  if (pipe_host_ctrl_ != nullptr) {
+    pipe_host_ctrl_->cancel_flag[0].store(1, std::memory_order_release);
+    pipe_host_ctrl_->cancel_flag[1].store(1, std::memory_order_release);
+  }
+}
+
+Status ModelRunner::DrainPipelined(bool discard_if_ran) {
+  if (discard_if_ran && completed_pipelined_) {
+    if (!closing_ && !released_) {
+      QuarantinePipelineShape(completed_pipelined_->shape);
+    }
+    completed_pipelined_.reset();
+  }
+  if (!pipelined_) return {};
+  CancelPipelined();
+  PipelinedStep cur = std::move(*pipelined_);
+  pipelined_.reset();
+  JobReport report;
+  Status awaited = node_.AwaitDirectJob(cur.pending, "draining a pipelined model step", {}, &report);
+  if (pipe_host_ctrl_ != nullptr) {
+    pipe_host_ctrl_->cancel_flag[cur.staging_slot].store(0, std::memory_order_release);
+  }
+  if (!awaited) {
+    if (!closing_ && !released_) {
+      QuarantinePipelineShape(cur.shape);
+    }
+    return awaited;
+  }
+  const bool ran =
+      pipe_host_ctrl_ != nullptr && pipe_host_ctrl_->ran_flag[cur.staging_slot] != 0;
+  if (!ran) {
+    ++pipelined_skips_;
+    return {};
+  }
+  if (discard_if_ran) {
+    // The guarded step already mutated device state (e.g. SSM/GDN/conv1d/KV)
+    // and its output is being discarded: quarantine owners so they can never
+    // be double-stepped or reused with stale cursor state.
+    if (!closing_ && !released_) {
+      QuarantinePipelineShape(cur.shape);
+    }
+    return {};
+  }
+  CompletedPipelinedStep completed;
+  completed.shape = std::move(cur.shape);
+  completed.advance = cur.advance;
+  completed.segment_output_bytes = cur.segment_output_bytes;
+  completed.joined_output_bytes = cur.joined_output_bytes;
+  completed.has_expected_tokens = cur.has_expected_tokens;
+  completed.expected_tokens = cur.expected_tokens;
+  completed.staged_sample = std::move(cur.staged_sample);
+  std::uint64_t total = 0;
+  const auto& program = *cur.entry->planned->program;
+  completed.output_layout.reserve(program.outputs().size());
+  for (std::size_t i = 0; i < program.outputs().size(); ++i) {
+    const auto& out_slot = program.outputs()[i];
+    completed.output_layout.emplace_back(out_slot.segment, out_slot.bytes);
+    total += out_slot.bytes;
+  }
+  completed.output_bytes.resize(static_cast<std::size_t>(total));
+  std::size_t offset = 0;
+  for (std::size_t i = 0; i < program.outputs().size(); ++i) {
+    const auto& out_slot = program.outputs()[i];
+    if (out_slot.bytes == 0) continue;
+    const auto* from = support::Pointer(cur.outputs[i][0]);
+    std::memcpy(completed.output_bytes.data() + offset, from,
+                static_cast<std::size_t>(out_slot.bytes));
+    offset += static_cast<std::size_t>(out_slot.bytes);
+  }
+  completed_pipelined_ = std::move(completed);
+  return {};
+}
+
 void ModelRunner::ClearAfterFence(const FenceProof& proof) {
+  // Stream is already fenced, so any pending pipelined job's fence is complete:
+  // drain it to release the fence and decrement open.channel.external cleanly.
+  if (pipelined_) {
+    (void)DrainPipelined(/*discard_if_ran=*/true);
+  }
+  completed_pipelined_.reset();
   step_flight_.Clear(proof);
   routed_flight_.Clear(proof);
   for (auto& table : row_tables_) {
@@ -1479,6 +1602,10 @@ Status ModelRunner::Release() {
   // unproven here was never fenced, and keeps everything it uses.
   if (flights_unproven())
     return Error("an unproven step or route retains the runner until its stream is fenced");
+  if (auto drained = DrainPipelined(/*discard_if_ran=*/true); !drained) {
+    return Error("an unproven pipelined step retains the runner until its stream is fenced: " +
+                 drained.error());
+  }
   released_ = true;
   // A ring's stalled reads that landed since are harvested: then it goes.
   for (auto& table : row_tables_) {
@@ -1529,6 +1656,7 @@ Status ModelRunner::Release() {
 
 void ModelRunner::DropPlans() {
   if (!batch_active_ && !flights_unproven()) {
+    (void)DrainPipelined(/*discard_if_ran=*/false);
     ForgetCompletedRouting();
     plans_.Clear();
     shared_.clear();

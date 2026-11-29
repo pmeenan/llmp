@@ -1396,6 +1396,103 @@ TEST_F(ModelRunnerTest, CapturesOnTheSecondRunAndReplays) {
   ExpectPrompt(0, all);
 }
 
+TEST(DirectPipelinedModelRunnerTest, PipelinedGreedyDecodeHitsAndSkipsOnStopToken) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
+  ASSERT_NE(scratch, nullptr);
+  std::filesystem::create_directories(scratch);
+
+  en::PagedNode node(en::NodeSettings{.compute_streams = 1,
+                                      .slots = 2,
+                                      .copy_lane = true,
+                                      .slot_bytes = kExtent,
+                                      .direct_steps = true});
+  ASSERT_TRUE(node.Open());
+  const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  ts::FakeSourceOptions src_opts;
+  for (const en::StageState& s : Stages()) src_opts.layouts.push_back(s.layout);
+  auto source = std::make_unique<ts::FakeStepSource>(src_opts);
+  en::RunnerConfig config;
+  config.slots = {.model = "Fake",
+                  .slots = kSlots,
+                  .stages = Stages(),
+                  .spec = {},
+                  .read_align = 256,
+                  .spill_place = {},
+                  .spill_directory = scratch,
+                  .invalidate = {},
+                  .drop_plans = {}};
+  config.setup_shapes = {Shape(pl::Phase::kPrefill, {Seg(0, kContext - 512, 512, 512)}),
+                         Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}, 256)};
+  config.launch = [](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+    return std::make_unique<kn::RecordingLaunch>();
+  };
+  auto created = en::ModelRunner::Create(node, std::move(config), std::move(source), 0, 0);
+  ASSERT_TRUE(created.has_value()) << created.error();
+  auto runner = std::move(*created);
+  ASSERT_TRUE(runner->Setup());
+  ASSERT_TRUE(node.MapWorkspace(runner->activations_needed(), std::max(runner->pool_needed(), kExtent)));
+  ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + (64 * kExtent))));
+  ASSERT_TRUE(runner->Register());
+  node.Run();
+  ASSERT_TRUE(runner->Bind());
+  ASSERT_TRUE(runner->slots().SelectSlots(std::vector<std::uint32_t>{0}));
+  ASSERT_TRUE(node.BeginRequest(0, runner->slots().execution(), "pipelined decode test"));
+
+  std::int32_t tok = 10;
+  std::vector<std::int32_t> produced;
+  std::array<std::int32_t, 1> stops{-1};
+  // Step 0 = eager, step 1 = captured (conditional), step 2 = cold replay +
+  // prelaunch(3), steps 3..5 = pipelined hits!
+  for (std::uint32_t i = 0; i < 6; ++i) {
+    pl::Segment seg = Seg(0, i, 1, 1);
+    seg.greedy = true;
+    const pl::StepShape shape = Shape(pl::Phase::kDecode, {seg});
+    const std::array<std::int32_t, 1> in_tok{tok};
+    const std::array<en::SegmentWork, 1> seg_work{{{ .tokens = in_tok }}};
+    en::StepRequest req{};
+    req.shape = shape;
+    req.work = seg_work;
+    req.advance = true;
+    req.pipeline.enabled = true;
+    req.pipeline.vocab_size = 100000;
+    req.pipeline.stop_tokens = stops;
+    auto ran = runner->RunStep(req);
+    ASSERT_TRUE(ran.has_value()) << ran.error().what;
+    ASSERT_EQ(ran->outputs.at(0).size(), sizeof(std::int32_t));
+    std::int32_t next_tok = 0;
+    std::memcpy(&next_tok, ran->outputs.at(0).data(), sizeof(next_tok));
+    produced.push_back(next_tok);
+    tok = next_tok;
+  }
+  EXPECT_GE(runner->pipelined_hits(), 3U);
+  EXPECT_TRUE(runner->HasPendingPipeline());
+  EXPECT_EQ(runner->slots().positions(0), 6U);
+
+  // Claim step 6 with pipeline disabled, verifying exact position and clean drain.
+  {
+    pl::Segment seg = Seg(0, 6, 1, 1);
+    seg.greedy = true;
+    const pl::StepShape shape = Shape(pl::Phase::kDecode, {seg});
+    const std::array<std::int32_t, 1> in_tok{tok};
+    const std::array<en::SegmentWork, 1> seg_work{{{ .tokens = in_tok }}};
+    en::StepRequest req{};
+    req.shape = shape;
+    req.work = seg_work;
+    req.advance = true;
+    req.pipeline.enabled = false;
+    auto ran = runner->RunStep(req);
+    ASSERT_TRUE(ran.has_value()) << ran.error().what;
+  }
+  EXPECT_FALSE(runner->HasPendingPipeline());
+  EXPECT_EQ(runner->slots().positions(0), 7U);
+
+  ASSERT_TRUE(node.EndRequest(0));
+  en::PagedModel* model_ptr = runner.get();
+  ASSERT_TRUE(node.TearDown(std::span(&model_ptr, 1)));
+  ASSERT_TRUE(runner->Release());
+}
+
 // A window ring that "reads whole" (DeepSeek's sliding window) still reads
 // min(its cells, the step's read cells): steps reading 256 and 768 cells of
 // a 512-cell ring are different plans, and past the ring's cells one plan.

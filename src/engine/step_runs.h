@@ -39,6 +39,7 @@
 #include "kernels/common/routed_program.h"
 #include "kernels/common/step_program.h"
 #include "providers/device_execution.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::engine {
 
@@ -54,6 +55,7 @@ struct StepPlanRuns {
   // Prediction may request the next routed program's first real use to
   // record its segments. This is no routing or residency authority.
   bool capture_on_use = false;
+  bool conditional = false;  // `graph` is a conditional graph wrapping only program.Run
   std::unique_ptr<kernels::Recorded> graph;
   std::vector<std::unique_ptr<kernels::RoutedRecording>> routed_graphs;
   std::vector<std::uint8_t> routed_uncapturable;
@@ -75,6 +77,7 @@ struct StepPlanRuns {
   // Destroys the recording, only between jobs (nothing in flight replays it).
   void DropGraph() {
     graph.reset();
+    conditional = false;
     for (auto& segment : routed_graphs) segment.reset();
     routed_uncapturable.clear();
     uncapturable = false;
@@ -188,7 +191,18 @@ class StepRuns {
                    const std::function<bool(providers::NativeStream)>& between,
                    const kernels::StepProgram& program, std::span<const RunCopy> outputs,
                    bool capture, GraphStats& stats, providers::NativeStream native,
-                   bool warm = false) const;
+                   bool warm = false,
+                   const providers::ConditionalRelayParams* conditional_params_dev = nullptr) const;
+  // Replays a conditional graph (`runs.conditional == true`) with explicit
+  // H2D input copies from `staging`, H2D copy of `*params_host` to
+  // `params_dev_addr`, graph launch, D2H output copies, and optional D2H
+  // readback of the 4-byte `ran_flag`.
+  StepQueued QueueConditional(const StepPlanRuns& runs, const Copies& inputs,
+                              const std::byte* staging,
+                              const providers::ConditionalRelayParams* params_host,
+                              std::uint64_t params_dev_addr, std::span<const RunCopy> outputs,
+                              std::uint64_t ran_flag_dev_addr, std::uint32_t* ran_flag_host,
+                              providers::NativeStream native) const;
   // One part of an owned dependency-discovery step. Prefix copies host inputs
   // and the complete route readback; continuation copies final outputs. Only
   // ModelRunner can supply its fresh access token. Both recordings stay in the
@@ -205,7 +219,8 @@ class StepRuns {
   std::expected<bool, kernels::StepFailure> CaptureAhead(
       StepPlanRuns& runs, const Copies& inputs, const kernels::StepProgram& program,
       std::span<const RunCopy> outputs, GraphStats& stats, providers::NativeStream native,
-      const std::function<bool(providers::NativeStream)>& between = {}, bool warm = false) const;
+      const std::function<bool(providers::NativeStream)>& between = {}, bool warm = false,
+      const providers::ConditionalRelayParams* conditional_params_dev = nullptr) const;
 
  private:
   std::expected<void, kernels::StepFailure> Record(
@@ -216,7 +231,8 @@ class StepRuns {
       StepPlanRuns& runs, const Copies& inputs,
       const std::function<bool(providers::NativeStream)>& between,
       const kernels::StepProgram& program, std::span<const RunCopy> outputs, GraphStats& stats,
-      providers::NativeStream native, bool warm = false) const;
+      providers::NativeStream native, bool warm = false,
+      const providers::ConditionalRelayParams* conditional_params_dev = nullptr) const;
   // Reads the host's memory before a recording, and after it counts the
   // recording in `stats` and tells the observer.
   static RecordingNote Before();

@@ -1279,8 +1279,16 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
   // Each device-sampled owner's parameters and key, as Choose keys its
   // draw (the seed, stream 0, the generated token's position).
   std::vector<std::array<std::int32_t, execution::kSampleRowWords>> sample_rows(units.size());
+  std::vector<std::array<std::int32_t, execution::kSampleRowWords>> next_sample_rows(units.size());
+  std::vector<std::vector<std::int32_t>> unit_stops(units.size());
   std::vector<bool> sampled;
   sampled.reserve(units.size());
+  const std::uint32_t vocab_bound = [&]() -> std::uint32_t {
+    const std::uint64_t tok_size = tokenizer_ ? tokenizer_->size() : 0;
+    const std::uint64_t bound =
+        tok_size != 0 ? std::min<std::uint64_t>(logit_width_, tok_size) : logit_width_;
+    return bound <= UINT32_MAX ? static_cast<std::uint32_t>(bound) : 0U;
+  }();
   for (std::size_t i = 0; i < units.size(); ++i) {
     PreparedGeneration& unit = units[i];
     unit.chosen.reset();
@@ -1291,11 +1299,33 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
     greedy.push_back(owner_device);
     sampled.push_back(owner_sampled);
     // A greedy owner whose row is scored (T6a-3) draws at temperature 0.
-    if (owner_sampled)
+    if (owner_sampled) {
       sample_rows[i] = execution::PackSampleRow(
           unit.branch->sampling_.value_or(execution::SamplingParams{.temperature = 0.0F}),
           {.seed = unit.branch->seed_, .stream = 0, .position = unit.step.position + 1}, -1,
           unit.step.device_top);
+      next_sample_rows[i] = execution::PackSampleRow(
+          unit.branch->sampling_.value_or(execution::SamplingParams{.temperature = 0.0F}),
+          {.seed = unit.branch->seed_, .stream = 0, .position = unit.step.position + 2}, -1,
+          unit.step.device_top);
+    }
+    bool can_pipe = owner_device && unit.session != nullptr && !unit.session->pipeline_disabled() &&
+                    unit.step.left > 1 && std::uint64_t{unit.step.position} + 2 <= context_ &&
+                    !unit.step.forced && !unit.step.need_logits && unit.step.device_top == 0 &&
+                    unit.branch->tool_sampling_ == nullptr && unit.branch->rotary_.empty() &&
+                    !speculative_ && vocab_bound != 0;
+    if (can_pipe && unit.session->options_.stop) {
+      unit_stops[i].reserve(stops_.size() + unit.session->options_.extra_stops.size());
+      for (const std::int32_t tok : stops_) unit_stops[i].push_back(tok);
+      for (const std::int32_t tok : unit.session->options_.extra_stops) {
+        if (std::ranges::find(unit_stops[i], tok) == unit_stops[i].end()) {
+          unit_stops[i].push_back(tok);
+        }
+      }
+      if (unit_stops[i].size() > providers::ConditionalRelayParams::kMaxStopTokens) {
+        can_pipe = false;
+      }
+    }
     work.push_back({.slot = Slot(*unit.branch),
                     .history = unit.step.all,
                     .left = std::max<std::uint32_t>(unit.step.left, 1),
@@ -1305,7 +1335,13 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
                     .score = {},
                     .certain = unit.step.certain,
                     .certain_scores = unit.step.need_logits,
-                    .rotary = unit.branch->rotary_});
+                    .rotary = unit.branch->rotary_,
+                    .pipeline_next = can_pipe,
+                    .pipeline_vocab_size = vocab_bound,
+                    .pipeline_stop_tokens = unit_stops[i],
+                    .pipeline_next_sample =
+                        owner_sampled ? std::span<const std::int32_t>(next_sample_rows[i])
+                                      : std::span<const std::int32_t>{}});
   }
   const en::DecodeReport report = plain_->Step(work);
   for (std::size_t i = 0; i < units.size(); ++i) {

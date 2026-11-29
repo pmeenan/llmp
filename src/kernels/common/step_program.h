@@ -43,6 +43,9 @@
 #include "ir/graph.h"
 #include "providers/device_execution.h"
 
+namespace llmp::providers {
+struct ConditionalRelayParams;
+}
 namespace llmp::components {
 struct HostInputDef;
 }
@@ -342,6 +345,14 @@ class StepLaunch {
   // work.
   virtual std::expected<std::unique_ptr<Recorded>, StepFailure> Capture(
       providers::NativeStream stream, const Body& body) = 0;
+  // Like Capture, but wraps the recorded work in a device-conditional IF node
+  // guarded by `*params_dev` (providers::ConditionalRelayParams).
+  virtual std::expected<std::unique_ptr<Recorded>, StepFailure> CaptureConditional(
+      providers::NativeStream /*stream*/, const providers::ConditionalRelayParams* /*params_dev*/,
+      const Body& /*body*/) {
+    return std::unexpected(StepFailure{.error = StepError::kRejected,
+                                       .detail = "conditional capture is not supported"});
+  }
   // One replay of `recorded` on `stream`.
   virtual std::expected<void, StepFailure> Launch(providers::NativeStream stream,
                                                   const Recorded& recorded) = 0;
@@ -539,6 +550,11 @@ class StepProgram {
       StepLaunch& launch, providers::NativeStream stream, const StepLaunch::Body& body) const {
     return launch.Capture(stream, body);
   }
+  virtual std::expected<std::unique_ptr<Recorded>, StepFailure> RecordConditional(
+      StepLaunch& launch, providers::NativeStream stream,
+      const providers::ConditionalRelayParams* params_dev, const StepLaunch::Body& body) const {
+    return launch.CaptureConditional(stream, params_dev, body);
+  }
 
  private:
   ExecutionResources resources_;
@@ -621,6 +637,12 @@ class ForwardingStepProgram : public StepProgram {
       StepLaunch& launch, providers::NativeStream stream,
       const StepLaunch::Body& body) const override {
     return program_->Record(launch, stream, body);
+  }
+  std::expected<std::unique_ptr<Recorded>, StepFailure> RecordConditional(
+      StepLaunch& launch, providers::NativeStream stream,
+      const providers::ConditionalRelayParams* params_dev,
+      const StepLaunch::Body& body) const override {
+    return program_->RecordConditional(launch, stream, params_dev, body);
   }
 
  protected:

@@ -834,10 +834,16 @@ Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool
 void Llm::GenerationSession::Cancel() {
   base::Check(!finished_ && !prepared_, "cancelling a generation away from a completed boundary");
   out_.cancelled = true;
+  if (model_.runner_) {
+    model_.runner_->CancelPipelined();
+  }
 }
 
 void Llm::GenerationSession::Close() {
   base::Check(branch_.generation_session_ == this, "a generation lost its branch ownership");
+  if (model_.runner_) {
+    (void)model_.runner_->DrainPipelined(/*discard_if_ran=*/true);
+  }
   branch_.generation_session_ = nullptr;
   branch_.sampling_.reset();
   branch_.tool_sampling_ = nullptr;

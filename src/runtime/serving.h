@@ -1538,6 +1538,10 @@ class Llm : public Served {
     // Once done or cancelled, settles and publishes history once. An Error
     // retains the runner's completion/lifetime obligations, not retirement proof.
     Status Finish();
+    // Disables 1-step-ahead pipelined graph launch for this session (e.g.,
+    // when string stop sequences require host inspection before the next step).
+    void SetDisablePipeline(bool disable) { disable_pipeline_ = disable; }
+    bool pipeline_disabled() const { return disable_pipeline_; }
 
    private:
     friend class Llm;
@@ -1570,6 +1574,7 @@ class Llm : public Served {
     bool speculative_ = false;  // the prepared step speculates (Llm::SpeculatesFrom)
     bool initialized_ = false, publishing_ = false;
     bool finished_ = false;
+    bool disable_pipeline_ = false;
     // This request's identity among the process's (a run's members,
     // AdaptiveWaveMode::Shaped): never reused, unlike its address or slot.
     static inline std::atomic<std::uint64_t> next_policy_serial_{0};
@@ -1592,6 +1597,9 @@ class Llm : public Served {
   // still run), for the caller to retry or end (GenerationSession::PrepareStep).
   Status RunGenerationWave(std::span<GenerationSession* const> sessions,
                            bool defer_capacity = false);
+  Status DrainPipelined(bool discard_if_ran = false) {
+    return runner_ ? runner_->DrainPipelined(discard_if_ran) : Status{};
+  }
   static bool supports_generation_waves() { return true; }
   // Immutable live-owner bound after runner setup. Native branch identifiers
   // may be sparse; capacity limits simultaneous owners, not their slot IDs.

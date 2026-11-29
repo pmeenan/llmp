@@ -744,12 +744,539 @@ Status StepTransaction::PrepareBatch(
   return runner.node_.ApplyRequestExtension(data.extension, over_budget);
 }
 
+bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Plans::Entry& entry,
+                                            const pl::StepShape& cur_shape,
+                                            const StepRequest& cur_request,
+                                            std::uint8_t next_slot) {
+  if (!cur_request.pipeline.enabled || !cur_request.advance) return false;
+  if (cur_shape.stage != 0 || cur_shape.phase != pl::Phase::kDecode) return false;
+  if (runner.pipe_dev_ctrl_.base == 0 || runner.pipe_host_ctrl_ == nullptr) return false;
+  if (!entry.runs[0].conditional || !entry.runs[0].graph) return false;
+  if (runner.slots_.stages() != 1 || !runner.row_tables_.empty()) return false;
+  if (cur_request.readback != nullptr || cur_request.batch) return false;
+  const std::size_t seg_count = cur_shape.segments.size();
+  if (seg_count == 0 || seg_count > providers::ConditionalRelayParams::kMaxSegments) return false;
+  if (cur_request.pipeline.stop_tokens.size() > providers::ConditionalRelayParams::kMaxStopTokens) {
+    return false;
+  }
+  if (cur_request.work.size() != seg_count) return false;
+  pl::StepShape next_shape = cur_shape;
+  for (std::size_t i = 0; i < seg_count; ++i) {
+    const pl::Segment& seg = cur_shape.segments[i];
+    const SegmentWork& w = cur_request.work[i];
+    if (seg.rows != 1 || seg.outputs != 1 || !seg.want_head || !seg.greedy || seg.hidden ||
+        seg.hidden_logits || seg.embeds || seg.spans || seg.packed ||
+        seg.origin_phase.has_value() || !w.rotary.empty() || !w.bytes.empty() ||
+        !w.injected.empty() || !w.side.empty() || !w.writes.empty() || !w.spans.empty() ||
+        !w.packed_lengths.empty()) {
+      return false;
+    }
+    if (seg.sampled &&
+        cur_request.pipeline.next_sample[i].size() != execution::kSampleRowWords) {
+      return false;
+    }
+    const std::uint32_t next_past = seg.past + 1;
+    // Crossing a read_cells bucket boundary requires a different plan/graph.
+    if (next_past + 1 > seg.read_cells) return false;
+    next_shape.segments[i].past = next_past;
+  }
+  // Verify the next step maps to the exact same cached plan & conditional graph.
+  auto next_key = runner.KeyOf(next_shape);
+  if (!next_key || *next_key != entry.key) return false;
+  if (!runner.node_.CanSubmitDirect(runner.stream_, runner.slots_.execution())) return false;
+  // Verify VMM backing for next_shape is already resident (no blocking page-in).
+  const auto& layout = runner.slots_.layout(0);
+  for (const pl::Segment& seg : next_shape.segments) {
+    const std::uint32_t through = std::max(seg.past + seg.rows, seg.read_cells);
+    auto count = model::UsedRangeCount(layout, through, next_shape.read_align);
+    if (!count) return false;
+    std::vector<model::StateRange> used(*count);
+    if (!model::UsedThroughInto(layout, through, next_shape.read_align, used)) return false;
+    std::vector<LiveState::Range> ranges;
+    ranges.reserve(*count);
+    for (const auto& r : used) {
+      ranges.push_back({.region = 0, .offset = r.offset, .bytes = r.bytes});
+    }
+    if (!runner.slots_.live(seg.slot, 0).CheckUsed(ranges)) return false;
+  }
+
+  const auto& program = *entry.planned->program;
+  if (program.routed() != nullptr || entry.planned->positioned) return false;
+
+  // Collect head output and token input device addresses.
+  std::array<std::uint64_t, providers::ConditionalRelayParams::kMaxSegments> head_out_dev{};
+  std::array<std::uint64_t, providers::ConditionalRelayParams::kMaxSegments> head_out_bytes{};
+  std::array<std::uint64_t, providers::ConditionalRelayParams::kMaxSegments> token_in_dev{};
+  std::array<std::uint8_t, providers::ConditionalRelayParams::kMaxSegments> sampled_flags{};
+  std::array<std::uint64_t, 16> seg_out_bytes{};
+  std::uint64_t joined_out_bytes = 0;
+  for (const kn::OutputSlot& out : program.outputs()) {
+    if (out.kind == kn::OutputKind::kConfidence || out.kind == kn::OutputKind::kHidden ||
+        out.kind == kn::OutputKind::kFeatures) {
+      return false;
+    }
+    if (out.segment == ir::kJoinedSegment) {
+      joined_out_bytes += out.bytes;
+    } else if (out.segment < seg_count) {
+      seg_out_bytes[out.segment] += out.bytes;
+    } else {
+      return false;
+    }
+    if (out.kind == kn::OutputKind::kHead) {
+      if (out.segment >= seg_count) return false;
+      const bool is_sampled = next_shape.segments[out.segment].sampled;
+      const std::uint64_t expected_bytes =
+          is_sampled ? std::uint64_t{execution::kSampleRecordWords} * sizeof(std::int32_t)
+                     : sizeof(std::int32_t);
+      if (out.bytes != expected_bytes) return false;
+      head_out_dev[out.segment] = out.device_address;
+      head_out_bytes[out.segment] = out.bytes;
+      sampled_flags[out.segment] = is_sampled ? 1 : 0;
+    }
+  }
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    if (head_out_dev[s] == 0) return false;
+  }
+
+  auto* const staging_base =
+      next_slot == 0 ? static_cast<std::byte*>(runner.inputs_staging_) : runner.pipe_inputs_;
+  const std::uint64_t staging_cap =
+      next_slot == 0 ? runner.inputs_staging_bytes_ : runner.pipe_inputs_bytes_;
+  auto* const out_base = next_slot == 0 ? runner.outputs_staging_ : runner.pipe_outputs_;
+  const std::uint64_t out_cap =
+      next_slot == 0 ? runner.outputs_staging_bytes_ : runner.pipe_outputs_bytes_;
+  if (staging_base == nullptr || out_base == nullptr) return false;
+
+  // Stage all inputs EXCEPT kTokens into next_slot's staging buffer.
+  Copies next_inputs;
+  next_inputs.reserve(program.inputs().size());
+  std::uint64_t cursor = 0;
+  for (const kn::InputSlot& in : program.inputs()) {
+    switch (in.kind) {
+      case kn::InputKind::kFeatures:
+      case kn::InputKind::kSideRows:
+      case kn::InputKind::kEmbeds:
+      case kn::InputKind::kEmbedRows:
+      case kn::InputKind::kSpanEnds:
+      case kn::InputKind::kSequenceBounds:
+      case kn::InputKind::kSegmentBytes:
+      case kn::InputKind::kStepBytes:
+        return false;
+      case kn::InputKind::kTokens:
+        if (in.segment == ir::kJoinedSegment) {
+          if (in.bytes != seg_count * sizeof(std::int32_t)) return false;
+          for (std::size_t s = 0; s < seg_count; ++s) {
+            token_in_dev[s] = in.device_address + (s * sizeof(std::int32_t));
+          }
+        } else {
+          if (in.segment >= seg_count || in.bytes != sizeof(std::int32_t)) return false;
+          token_in_dev[in.segment] = in.device_address;
+        }
+        continue;  // Relayed on device by GuardAndRelayKernel.
+      default:
+        break;
+    }
+    // Guard against any H2D input aliasing head_out_dev.
+    for (std::size_t s = 0; s < seg_count; ++s) {
+      if (in.device_address < head_out_dev[s] + head_out_bytes[s] &&
+          head_out_dev[s] < in.device_address + in.bytes) {
+        return false;
+      }
+    }
+    if (cursor > staging_cap || in.bytes > staging_cap - cursor) return false;
+    auto out = std::span(staging_base + cursor, in.bytes);
+    const bool joined = in.segment == ir::kJoinedSegment;
+    std::expected<void, std::string> filled;
+    switch (in.kind) {
+      case kn::InputKind::kPositions: {
+        std::array<std::span<const RotaryGrid>, 16> rotary{};
+        std::array<std::span<const std::uint32_t>, 16> packed{};
+        filled = step_inputs::WritePositions(in, next_shape, std::span(rotary).first(seg_count),
+                                             out, std::span(packed).first(seg_count));
+        break;
+      }
+      case kn::InputKind::kSampleRows: {
+        if (!joined) return false;
+        components::InputValueSink values(out, sizeof(std::int32_t), true);
+        static const auto greedy_row =
+            execution::PackSampleRow({.temperature = 0.0F}, execution::SamplingKey{});
+        for (std::size_t i = 0; i < seg_count; ++i) {
+          if (next_shape.segments[i].sampled) {
+            for (const auto w : cur_request.pipeline.next_sample[i]) values.push_back(w);
+          } else {
+            for (const auto w : greedy_row) values.push_back(w);
+          }
+        }
+        filled = values.Finish();
+        break;
+      }
+      case kn::InputKind::kBlockPositions:
+      case kn::InputKind::kOutputRows:
+      case kn::InputKind::kStoreCells:
+      case kn::InputKind::kMask:
+      case kn::InputKind::kMaskF32:
+      case kn::InputKind::kVisibleCells:
+      case kn::InputKind::kCellPositions:
+      case kn::InputKind::kHostComputed:
+      case kn::InputKind::kHadamard:
+      case kn::InputKind::kHadamardSigns:
+        if (in.commit_save || in.spans) return false;
+        filled = step_inputs::WriteComputed(in, next_shape, out);
+        break;
+      default:
+        return false;
+    }
+    if (!filled) return false;
+    next_inputs.push_back({in.device_address, in.bytes, cursor});
+    cursor += support::Round(in.bytes, 256);
+  }
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    if (token_in_dev[s] == 0) return false;
+  }
+
+  auto next_outputs = ModelRunner::OutputCopies(program, out_base, out_cap);
+  if (!next_outputs) return false;
+
+  auto& params = runner.pipe_host_ctrl_->params[next_slot];
+  params = providers::ConditionalRelayParams{};
+  params.mode = 1;  // check & relay
+  params.segment_count = static_cast<std::uint32_t>(seg_count);
+  params.stop_count = static_cast<std::uint32_t>(cur_request.pipeline.stop_tokens.size());
+  params.vocab_size = cur_request.pipeline.vocab_size;
+  params.ran_flag_dev = runner.pipe_dev_ctrl_.base + 512;
+  params.cancel_flag_host = runner.pipe_cancel_dev_addr_[next_slot];
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    params.head_out_dev[s] = head_out_dev[s];
+    params.token_in_dev[s] = token_in_dev[s];
+    params.sampled[s] = sampled_flags[s];
+  }
+  for (std::size_t k = 0; k < cur_request.pipeline.stop_tokens.size(); ++k) {
+    params.stop_tokens[k] = cur_request.pipeline.stop_tokens[k];
+  }
+  runner.pipe_host_ctrl_->ran_flag[next_slot] = 0;
+  runner.pipe_host_ctrl_->cancel_flag[next_slot].store(0, std::memory_order_release);
+
+  auto submitted = runner.node_.SubmitDirectJob(
+      runner.slots_.execution(),
+      [&](providers::NativeStream native) {
+        const providers::ScopedSubmitRegion submit_guard;
+        const StepQueued q = runner.programs_.runs().QueueConditional(
+            entry.runs[0], next_inputs, staging_base, &params, runner.pipe_dev_ctrl_.base,
+            *next_outputs, runner.pipe_dev_ctrl_.base + 512,
+            &runner.pipe_host_ctrl_->ran_flag[next_slot], native);
+        if (!q.result) {
+          return q.result.error().error == kn::StepError::kUnknown ? sc::JobResult::kUnknown
+                                                                   : sc::JobResult::kFailed;
+        }
+        return sc::JobResult::kQueued;
+      },
+      "a pipelined model step", runner.stream_);
+  if (!submitted) return false;
+
+  std::array<std::vector<std::int32_t>, 16> staged_sample{};
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    if (next_shape.segments[s].sampled) {
+      staged_sample[s].assign(cur_request.pipeline.next_sample[s].begin(),
+                              cur_request.pipeline.next_sample[s].end());
+    }
+  }
+  runner.pipelined_.emplace(ModelRunner::PipelinedStep{
+      .shape = std::move(next_shape),
+      .entry = &entry,
+      .staging_slot = next_slot,
+      .advance = cur_request.advance,
+      .pending = *submitted,
+      .outputs = std::move(*next_outputs),
+      .segment_output_bytes = seg_out_bytes,
+      .joined_output_bytes = joined_out_bytes,
+      .has_expected_tokens = false,
+      .expected_tokens = {},
+      .staged_sample = std::move(staged_sample),
+  });
+  return true;
+}
+
+bool SameExactShape(const pl::StepShape& a, const pl::StepShape& b) {
+  if (a != b) return false;
+  for (std::size_t i = 0; i < a.segments.size(); ++i) {
+    if (a.segments[i].past != b.segments[i].past) return false;
+  }
+  return true;
+}
+
+bool ShapesOverlapSlots(const pl::StepShape& a, const pl::StepShape& b) {
+  for (const auto& sa : a.segments) {
+    for (const auto& sb : b.segments) {
+      if (sa.slot == sb.slot) return true;
+    }
+  }
+  return false;
+}
+
+bool MatchesPipelinedWork(const StepRequest& request, bool has_expected_tokens,
+                          const std::array<std::int32_t, 16>& expected_tokens,
+                          const std::array<std::vector<std::int32_t>, 16>& staged_sample) {
+  if (!request.step_bytes.empty() || !request.side_rows.empty() ||
+      request.work.size() != request.shape.segments.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < request.shape.segments.size(); ++i) {
+    const pl::Segment& seg = request.shape.segments[i];
+    const SegmentWork& w = request.work[i];
+    if (!w.rotary.empty() || !w.bytes.empty() || !w.injected.empty() || !w.side.empty() ||
+        !w.writes.empty() || !w.spans.empty() || !w.packed_lengths.empty()) {
+      return false;
+    }
+    if (w.tokens.size() != 1) return false;
+    if (has_expected_tokens && w.tokens[0] != expected_tokens[i]) return false;
+    if (seg.sampled) {
+      if (!std::ranges::equal(w.sample, staged_sample[i])) return false;
+    } else if (!w.sample.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void StepTransaction::RecordProducedTokensForNextPipeline(ModelRunner& runner,
+                                                          const kn::StepProgram& program,
+                                                          const Copies& outputs,
+                                                          std::size_t seg_count) {
+  if (!runner.pipelined_ || runner.pipelined_->shape.segments.size() != seg_count) return;
+  std::array<std::int32_t, 16> tokens{};
+  std::array<bool, 16> found{};
+  for (std::size_t i = 0; i < program.outputs().size(); ++i) {
+    const auto& slot = program.outputs()[i];
+    if (slot.kind == kn::OutputKind::kHead && slot.segment < seg_count &&
+        slot.bytes >= sizeof(std::int32_t)) {
+      std::int32_t tok = 0;
+      std::memcpy(&tok, support::Pointer(outputs[i][0]), sizeof(tok));
+      tokens[slot.segment] = tok;
+      found[slot.segment] = true;
+    }
+  }
+  for (std::size_t s = 0; s < seg_count; ++s) {
+    if (!found[s]) return;
+  }
+  runner.pipelined_->expected_tokens = tokens;
+  runner.pipelined_->has_expected_tokens = true;
+}
+
 std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& request) {
   if (ran_ || (batch_ && (!batch_.data_->Matches(batch_index_, request.shape) ||
                           !PreparedInputsMatch(request))))
     return Refused("a transaction runs once within its live batch boundary");
   ran_ = true;
   const PlanStep protection;
+
+  // Fast path A: claim an already-completed pipelined step (drained earlier).
+  if (runner_.completed_pipelined_) {
+    const bool matches =
+        !batch_ && request.readback == nullptr &&
+        SameExactShape(runner_.completed_pipelined_->shape, request.shape) &&
+        runner_.completed_pipelined_->advance == request.advance &&
+        MatchesPipelinedWork(request, runner_.completed_pipelined_->has_expected_tokens,
+                             runner_.completed_pipelined_->expected_tokens,
+                             runner_.completed_pipelined_->staged_sample);
+    if (matches) {
+      if (auto valid = Validate(request); !valid) return std::unexpected(valid.error());
+      if (auto auth = ValidateAuthorization(request, authorization()); !auth) {
+        return std::unexpected(auth.error());
+      }
+      auto completed = std::move(*runner_.completed_pipelined_);
+      runner_.completed_pipelined_.reset();
+      for (std::size_t i = 0; i < request.shape.segments.size(); ++i) {
+        const auto* permit = authorization().empty() ? nullptr : &authorization()[i];
+        if (auto allowed = runner_.CheckAdmission(request.shape.segments[i], request.shape.stage,
+                                                  request.advance, permit);
+            !allowed) {
+          runner_.QuarantinePipelineShape(completed.shape);
+          return std::unexpected(allowed.error());
+        }
+      }
+      if (auto places = runner_.slots_.CheckPlaces(); !places) {
+        runner_.QuarantinePipelineShape(completed.shape);
+        return Refused(places.error());
+      }
+      bool over_budget = false;
+      auto owned = HostOutputs::Allocate(
+          runner_.node_,
+          std::span(completed.segment_output_bytes).first(request.shape.segments.size()),
+          completed.joined_output_bytes, &over_budget);
+      if (!owned) {
+        runner_.QuarantinePipelineShape(completed.shape);
+        return std::unexpected(
+            StepRefusal{.what = owned.error(), .capacity_refused = over_budget});
+      }
+      StepReport report;
+      report.path = RunPath::kReplayed;
+      report.outputs = std::move(*owned);
+      report.joined = report.outputs.joined();
+      std::array<std::size_t, Frame::kOwners> copied{};
+      std::size_t joined_copied = 0;
+      std::size_t src_off = 0;
+      for (const auto& [seg, bytes] : completed.output_layout) {
+        if (bytes == 0) continue;
+        const bool joined = seg == ir::kJoinedSegment;
+        auto buf = joined ? report.joined : report.outputs.at(seg);
+        auto& dst_off = joined ? joined_copied : copied[seg];
+        auto to = buf.Writable();
+        std::memcpy(to.data() + dst_off, completed.output_bytes.data() + src_off,
+                    static_cast<std::size_t>(bytes));
+        dst_off += static_cast<std::size_t>(bytes);
+        src_off += static_cast<std::size_t>(bytes);
+      }
+      if (request.advance) {
+        std::array<std::pair<std::uint32_t, std::uint32_t>, Frame::kOwners> positions{};
+        for (std::size_t i = 0; i < request.shape.segments.size(); ++i) {
+          positions[i] = {request.shape.segments[i].slot,
+                          request.shape.segments[i].past + request.shape.segments[i].rows};
+        }
+        if (auto published = runner_.slots_.SetPositions(
+                std::span(positions).first(request.shape.segments.size()));
+            !published) {
+          runner_.QuarantinePipelineShape(completed.shape);
+          return Refused(published.error(), false);
+        }
+      }
+      ++runner_.pipelined_hits_;
+      Count(runner_.graph_stats_, RunPath::kReplayed);
+      return report;
+    }
+    // Only discard/quarantine if the incoming request touches any slot whose
+    // device state was already stepped by completed_pipelined_. Disjoint slots
+    // (e.g. a new request's prefill on slot 1) leave slot 0's result intact.
+    if (ShapesOverlapSlots(runner_.completed_pipelined_->shape, request.shape)) {
+      runner_.QuarantinePipelineShape(runner_.completed_pipelined_->shape);
+      runner_.completed_pipelined_.reset();
+    }
+  }
+
+  // Fast path B: claim an in-flight pipelined step that was pre-launched during
+  // the previous step's GPU execution, and pre-launch step t+1 behind it!
+  if (runner_.pipelined_) {
+    const bool matches =
+        !batch_ && request.readback == nullptr &&
+        SameExactShape(runner_.pipelined_->shape, request.shape) &&
+        runner_.pipelined_->advance == request.advance &&
+        MatchesPipelinedWork(request, runner_.pipelined_->has_expected_tokens,
+                             runner_.pipelined_->expected_tokens,
+                             runner_.pipelined_->staged_sample);
+    if (matches) {
+      if (auto valid = Validate(request); !valid) {
+        (void)runner_.DrainPipelined(/*discard_if_ran=*/false);
+        return std::unexpected(valid.error());
+      }
+      if (auto auth = ValidateAuthorization(request, authorization()); !auth) {
+        (void)runner_.DrainPipelined(/*discard_if_ran=*/false);
+        return std::unexpected(auth.error());
+      }
+      bool admission_ok = true;
+      for (std::size_t i = 0; i < request.shape.segments.size(); ++i) {
+        const auto* permit = authorization().empty() ? nullptr : &authorization()[i];
+        if (!runner_.CheckAdmission(request.shape.segments[i], request.shape.stage, request.advance,
+                                    permit)) {
+          admission_ok = false;
+          break;
+        }
+      }
+      if (admission_ok && runner_.slots_.CheckPlaces()) {
+        auto cur = std::move(*runner_.pipelined_);
+        runner_.pipelined_.reset();
+        // Only pre-launch step t+1 if step t has not been cancelled!
+        const bool cur_cancelled =
+            runner_.pipe_host_ctrl_ != nullptr &&
+            runner_.pipe_host_ctrl_->cancel_flag[cur.staging_slot].load(
+                std::memory_order_acquire) != 0;
+        if (!cur_cancelled) {
+          (void)TryPrelaunchPipelined(runner_, *cur.entry, cur.shape, request,
+                                      static_cast<std::uint8_t>(1U - cur.staging_slot));
+        }
+        JobReport job_report;
+        Status awaited =
+            runner_.node_.AwaitDirectJob(cur.pending, "a pipelined model step", {}, &job_report);
+        if (!awaited) {
+          (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+          runner_.QuarantinePipelineShape(cur.shape);
+          return Refused(awaited.error(), false);
+        }
+        const bool ran = runner_.pipe_host_ctrl_ != nullptr &&
+                         runner_.pipe_host_ctrl_->ran_flag[cur.staging_slot] != 0;
+        if (ran) {
+          const auto& program = *cur.entry->planned->program;
+          RecordProducedTokensForNextPipeline(runner_, program, cur.outputs,
+                                              request.shape.segments.size());
+          bool over_budget = false;
+          auto owned = HostOutputs::Allocate(
+              runner_.node_,
+              std::span(cur.segment_output_bytes).first(request.shape.segments.size()),
+              cur.joined_output_bytes, &over_budget);
+          if (!owned) {
+            (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+            runner_.QuarantinePipelineShape(cur.shape);
+            return std::unexpected(
+                StepRefusal{.what = owned.error(), .capacity_refused = over_budget});
+          }
+          StepReport report;
+          report.path = RunPath::kReplayed;
+          report.outputs = std::move(*owned);
+          report.joined = report.outputs.joined();
+          std::array<std::size_t, Frame::kOwners> copied{};
+          std::size_t joined_copied = 0;
+          for (std::size_t i = 0; i < program.outputs().size(); ++i) {
+            const auto& slot = program.outputs()[i];
+            if (slot.bytes == 0) continue;
+            const auto* from = support::Pointer(cur.outputs[i][0]);
+            const bool joined = slot.segment == ir::kJoinedSegment;
+            auto buf = joined ? report.joined : report.outputs.at(slot.segment);
+            auto& offset = joined ? joined_copied : copied[slot.segment];
+            auto to = buf.Writable();
+            std::memcpy(to.data() + offset, from, static_cast<std::size_t>(slot.bytes));
+            offset += static_cast<std::size_t>(slot.bytes);
+          }
+          if (request.advance) {
+            std::array<std::pair<std::uint32_t, std::uint32_t>, Frame::kOwners> positions{};
+            for (std::size_t i = 0; i < request.shape.segments.size(); ++i) {
+              positions[i] = {request.shape.segments[i].slot,
+                              request.shape.segments[i].past + request.shape.segments[i].rows};
+            }
+            if (auto published = runner_.slots_.SetPositions(
+                    std::span(positions).first(request.shape.segments.size()));
+                !published) {
+              (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+              runner_.QuarantinePipelineShape(cur.shape);
+              return Refused(published.error(), false);
+            }
+          }
+          ++runner_.pipelined_hits_;
+          Count(runner_.graph_stats_, RunPath::kReplayed);
+          return report;
+        }
+        // The guard skipped step t (e.g. cancel_flag was set): drain any t+1
+        // and fall through to execute step t normally.
+        ++runner_.pipelined_skips_;
+        (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+      } else {
+        if (auto drained = runner_.DrainPipelined(/*discard_if_ran=*/false); !drained) {
+          return Refused(drained.error(), false);
+        }
+        if (runner_.completed_pipelined_ &&
+            ShapesOverlapSlots(runner_.completed_pipelined_->shape, request.shape)) {
+          runner_.QuarantinePipelineShape(runner_.completed_pipelined_->shape);
+          runner_.completed_pipelined_.reset();
+        }
+      }
+    } else {
+      if (auto drained = runner_.DrainPipelined(/*discard_if_ran=*/false); !drained) {
+        return Refused(drained.error(), false);
+      }
+      if (runner_.completed_pipelined_ &&
+          ShapesOverlapSlots(runner_.completed_pipelined_->shape, request.shape)) {
+        runner_.QuarantinePipelineShape(runner_.completed_pipelined_->shape);
+        runner_.completed_pipelined_.reset();
+      }
+    }
+  }
   Frame ordinary(request);
   auto preflight = std::move(prepared_);
   auto& frame = preflight ? *preflight : ordinary;
@@ -772,6 +1299,9 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
   };
   auto result = execute();
   if (!result) {
+    if (runner_.pipelined_) {
+      (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+    }
     // A prepare phase may have submitted independent work before failing.
     // Its LiveState owner retains an unproven preparation; no frame span is
     // transferred into that owner. Optional builds likewise retire/retain
@@ -1780,6 +2310,79 @@ void StepTransaction::Queue(Frame& frame) {
   using RowRead = Frame::RowRead;
   using Saving = Frame::Saving;
   transaction.Queued();
+  // Cold-start pipelining bootstrap: when replaying a conditional decode graph
+  // on a direct stream with pipeline.enabled, submit step t without waiting,
+  // immediately pre-launch step t+1 behind it on the CPU while step t runs on
+  // the GPU, and then await step t's fence!
+  const bool can_bootstrap_pipeline =
+      !frame.batch && !program.routed() && frame.execution.graphs() && runs.conditional &&
+      runs.graph && request.pipeline.enabled && runner_.pipe_dev_ctrl_.base != 0 &&
+      runner_.pipe_host_ctrl_ != nullptr && row_reads.empty() && saving.empty() && taps->empty() &&
+      features->empty() && carries->empty() && upcoming == nullptr &&
+      runner_.node_.CanSubmitDirect(runner_.stream_, runner_.slots_.execution());
+  if (can_bootstrap_pipeline) {
+    auto& params0 = runner_.pipe_host_ctrl_->params[0];
+    params0 = providers::ConditionalRelayParams{};
+    params0.mode = 0;  // always run
+    params0.ran_flag_dev = runner_.pipe_dev_ctrl_.base + 512;
+    runner_.pipe_host_ctrl_->ran_flag[0] = 0;
+    auto submitted = runner_.node_.SubmitDirectJob(
+        runner_.slots_.execution(),
+        [&](providers::NativeStream native) {
+          const providers::ScopedSubmitRegion submit_guard;
+          for (const pl::Segment& s : shape.segments) {
+            auto owed = runner_.slots_.QueueOwed(s.slot, native);
+            wrote = wrote || owed.wrote;
+            if (!owed.result) {
+              if (owed.wrote || owed.result.error().unknown)
+                frame.prefix_partial[frame.prefix_partial_count++] = s.slot;
+              failure = owed.result.error().detail;
+              unknown = owed.result.error().unknown;
+              return [&]() {
+                if (unknown) return sc::JobResult::kUnknown;
+                return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+              }();
+            }
+            frame.prefix_complete[frame.prefix_complete_count++] = s.slot;
+          }
+          const StepQueued q = frame.execution.QueueConditional(
+              runs, frame.input_copies(), frame.execution.staging(), &params0,
+              runner_.pipe_dev_ctrl_.base, *outputs, runner_.pipe_dev_ctrl_.base + 512,
+              &runner_.pipe_host_ctrl_->ran_flag[0], native);
+          copies_queued = copies_queued || (q.before && !frame.input_copies().empty());
+          own_wrote = own_wrote || q.result.has_value() ||
+                      (!q.result && q.result.error().error == kn::StepError::kUnknown);
+          wrote = wrote || own_wrote;
+          report.path = q.path;
+          if (!q.result) {
+            failure = q.result.error().detail;
+            unknown = q.result.error().error == kn::StepError::kUnknown;
+            frame.own_program_unknown = q.program_unknown;
+            return [&]() {
+              if (unknown) return sc::JobResult::kUnknown;
+              return (wrote || saves_queued || copies_queued) ? sc::JobResult::kFailed
+                                                              : sc::JobResult::kNotStarted;
+            }();
+          }
+          return sc::JobResult::kQueued;
+        },
+        "a model step", runner_.stream_);
+    if (!submitted) {
+      posted = Error(submitted.error());
+      frame.prefix_retirement = job_report.retirement;
+      return;
+    }
+    if (failure.empty()) {
+      // Pre-launch step t+1 onto the stream WHILE step t is executing on GPU!
+      (void)TryPrelaunchPipelined(runner_, entry, shape, request, /*next_slot=*/1);
+    }
+    posted = runner_.node_.AwaitDirectJob(*submitted, "a model step", meanwhile, &job_report);
+    if (!posted) {
+      (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+    }
+    frame.prefix_retirement = job_report.retirement;
+    return;
+  }
   posted = runner_.node_.Job(
       runner_.slots_.execution(),
       [&](providers::NativeStream native) {
@@ -1884,11 +2487,30 @@ void StepTransaction::Queue(Frame& frame) {
           saves_queued = true;
         }
         const GraphStats graphs_before = runner_.graph_stats_;
-        const StepQueued q =
-            program.routed()
-                ? runner_.QueueRoutedPrefix(native)
-                : frame.execution.Queue(runs, frame.input_copies(), {}, program, *outputs, capture,
-                                        runner_.graph_stats_, native);
+        const providers::ConditionalRelayParams* cond_params_dev =
+            (!frame.batch && shape.stage == 0 && shape.phase == pl::Phase::kDecode &&
+             runner_.pipe_dev_ctrl_.base != 0 && providers::SupportsConditionalReplay())
+                ? reinterpret_cast<const providers::ConditionalRelayParams*>(
+                      support::Pointer(runner_.pipe_dev_ctrl_.base))
+                : nullptr;
+        const StepQueued q = [&]() -> StepQueued {
+          if (program.routed()) {
+            return runner_.QueueRoutedPrefix(native);
+          }
+          if (frame.execution.graphs() && runs.conditional && runs.graph &&
+              runner_.pipe_dev_ctrl_.base != 0 && runner_.pipe_host_ctrl_ != nullptr) {
+            auto& params0 = runner_.pipe_host_ctrl_->params[0];
+            params0 = providers::ConditionalRelayParams{};
+            params0.mode = 0;  // always run
+            params0.ran_flag_dev = runner_.pipe_dev_ctrl_.base + 512;
+            return frame.execution.QueueConditional(
+                runs, frame.input_copies(), frame.execution.staging(), &params0,
+                runner_.pipe_dev_ctrl_.base, *outputs, 0, nullptr, native);
+          }
+          return frame.execution.Queue(runs, frame.input_copies(), {}, program, *outputs, capture,
+                                       runner_.graph_stats_, native, /*warm=*/false,
+                                       cond_params_dev);
+        }();
         runner_.AttributeGraphs(graphs_before, ModelRunner::PhaseKey(entry.key.shape));
         // `before` includes input staging. A rejected program promises no
         // program work; copying its inputs cannot quarantine numeric state.
@@ -1921,9 +2543,15 @@ void StepTransaction::Queue(Frame& frame) {
         submit_guard.reset();
         if (upcoming != nullptr) {
           const GraphStats ahead_before = runner_.graph_stats_;
+          const providers::ConditionalRelayParams* ahead_cond_params_dev =
+              (upcoming->key.shape.stage == 0 && upcoming->key.shape.phase == pl::Phase::kDecode &&
+               runner_.pipe_dev_ctrl_.base != 0 && providers::SupportsConditionalReplay())
+                  ? reinterpret_cast<const providers::ConditionalRelayParams*>(
+                        support::Pointer(runner_.pipe_dev_ctrl_.base))
+                  : nullptr;
           auto captured = runner_.programs_.runs().CaptureAhead(
               upcoming->runs[0], upcoming_copies, *upcoming->planned->program, upcoming_outputs,
-              runner_.graph_stats_, native);
+              runner_.graph_stats_, native, {}, /*warm=*/false, ahead_cond_params_dev);
           runner_.AttributeGraphs(ahead_before, ModelRunner::PhaseKey(upcoming->key.shape));
           if (!captured) {
             // This run's work is queued; the capture's fault is the launch's.
@@ -2222,6 +2850,9 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
         !published)
       return refuse_publication(published.error());
   }
+  if (runner_.pipelined_) {
+    RecordProducedTokensForNextPipeline(runner_, program, *outputs, shape.segments.size());
+  }
   if (request.readback != nullptr && request.readback->want && request.readback->take)
     ReadBack(frame);
   if (g_draft_logits_runner == &runner_ && shape.phase == pl::Phase::kDraft &&
@@ -2384,6 +3015,9 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
   const auto fallback = []() -> std::unexpected<ChainedDraftError> {
     return std::unexpected(ChainedDraftError{.fallback = true});
   };
+  if (runner.HasPendingPipeline()) {
+    (void)runner.DrainPipelined(/*discard_if_ran=*/false);
+  }
   if (!runner.bound_ || runner.released_ || runner.closing_ || runner.slots_.faulted() ||
       runner.batch_active_ != nullptr || runner.step_flight_.held() ||
       runner.programs_.runs().launch() == nullptr) {

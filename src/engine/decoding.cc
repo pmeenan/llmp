@@ -445,8 +445,47 @@ DecodeReport DecodingOrchestrator::Single(std::span<const DecodeWork> work, bool
       }
     }
     for (std::size_t j = 0; j < pending.size(); ++j) segments[j].history = work[of[j]].history;
+    StepRequest::PipelineHint pipeline_hint{};
+    std::array<std::int32_t, providers::ConditionalRelayParams::kMaxStopTokens> merged_stops{};
+    std::size_t merged_stop_count = 0;
+    if (!pending.empty() && pending.size() <= pipeline_hint.next_sample.size() &&
+        std::ranges::all_of(of, [&](std::size_t idx) { return work[idx].pipeline_next; })) {
+      bool stops_fit = true;
+      std::uint32_t vocab = work[of[0]].pipeline_vocab_size;
+      for (std::size_t j = 0; j < of.size(); ++j) {
+        const DecodeWork& w = work[of[j]];
+        if (w.pipeline_vocab_size != vocab) {
+          stops_fit = false;
+          break;
+        }
+        pipeline_hint.next_sample[j] = w.pipeline_next_sample;
+        for (const std::int32_t tok : w.pipeline_stop_tokens) {
+          bool dup = false;
+          for (std::size_t k = 0; k < merged_stop_count; ++k) {
+            if (merged_stops[k] == tok) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            if (merged_stop_count >= merged_stops.size()) {
+              stops_fit = false;
+              break;
+            }
+            merged_stops[merged_stop_count++] = tok;
+          }
+        }
+        if (!stops_fit) break;
+      }
+      if (stops_fit) {
+        pipeline_hint.enabled = true;
+        pipeline_hint.vocab_size = vocab;
+        pipeline_hint.stop_tokens = std::span(merged_stops).first(merged_stop_count);
+      }
+    }
     WaveReport wave =
-        RunWave(*runner_, *composer_, pending, segments, true, {}, {}, {}, Readback(pending));
+        RunWave(*runner_, *composer_, pending, segments, true, {}, {}, {}, Readback(pending),
+                pipeline_hint.enabled ? &pipeline_hint : nullptr);
     report.steps = wave.steps;
     for (std::size_t j = 0; j < pending.size(); ++j) {
       DecodeOutcome& out = report.outcomes[of[j]];

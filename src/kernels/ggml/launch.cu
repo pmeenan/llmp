@@ -686,6 +686,60 @@ std::expected<CapturedGraph, KernelFailure> LaunchContext::EndCapture(
   return CapturedGraph(id_, exec, nodes, captured, Since(instantiating));
 }
 
+std::expected<CapturedGraph, KernelFailure> LaunchContext::EndCaptureConditional(
+    std::expected<void, KernelFailure> recorded,
+    const providers::ConditionalRelayParams* params_dev) {
+  auto* const stream = static_cast<cudaStream_t>(native_.handle);
+  const std::int64_t instantiating = Now();
+  std::size_t nodes = 0;
+  auto ended = providers::EndRecordingConditional(native_, params_dev, &nodes);
+  capturing_ = false;
+  const double captured = Since(capture_started_);
+  const std::optional<std::string> launcher = internal::TakeCudaError();
+  const cudaError_t runtime = cudaGetLastError();
+  if (!recorded || !ended || !ended->valid() || launcher || runtime != cudaSuccess) {
+    if (ended) ended->Reset();
+    if (auto native = execution_.Submission(stream_);
+        !native && native.error().error == providers::ProviderError::kUnknown) {
+      faulted_ = true;
+      return std::unexpected(
+          KernelFailure{.error = KernelError::kUnknown,
+                        .detail = "the stream faulted during a capture: " + native.error().detail});
+    }
+    const cudaError_t probe = cudaStreamQuery(stream);
+    (void)cudaGetLastError();
+    if (probe != cudaSuccess && probe != cudaErrorNotReady) {
+      faulted_ = true;
+      return std::unexpected(KernelFailure{
+          .error = KernelError::kUnknown,
+          .detail =
+              std::string("the stream faulted during a capture: ") + cudaGetErrorString(probe)});
+    }
+    faulted_ = false;
+    std::string why;
+    if (!recorded) {
+      why = recorded.error().detail;
+    } else if (launcher) {
+      why = *launcher;
+    } else if (!ended) {
+      why = std::string("EndRecordingConditional: ") + ended.error().text();
+    } else {
+      why = std::string("a call the capture could not hold: ") + cudaGetErrorString(runtime);
+    }
+    return Rejected("the conditional capture failed: " + why);
+  }
+  auto* exec = static_cast<cudaGraphExec_t>(ended->ReleaseExecutable());
+  if (const cudaError_t uploaded = cudaGraphUpload(exec, stream); uploaded != cudaSuccess) {
+    (void)cudaGetLastError();
+    (void)cudaGraphExecDestroy(exec);
+    faulted_ = true;
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kUnknown,
+                      .detail = std::string("cudaGraphUpload: ") + cudaGetErrorString(uploaded)});
+  }
+  return CapturedGraph(id_, exec, nodes, captured, Since(instantiating));
+}
+
 std::expected<void, KernelFailure> LaunchContext::Launch(const CapturedGraph& graph) {
   if (graph.owner_ != id_ || graph.exec_ == nullptr) {
     return Rejected("the graph was captured by another launch context, or moved from");

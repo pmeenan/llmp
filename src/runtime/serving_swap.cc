@@ -716,6 +716,12 @@ struct Server::Activation {
 
   Status PrepareOutgoing() {
     Served& out = *outgoing_model;
+    if (out.llm()) {
+      if (auto drained = static_cast<Llm&>(out).DrainPipelined(/*discard_if_ran=*/false);
+          !drained) {
+        return drained;
+      }
+    }
     // The caller yields only at a completed unit. Release its request even
     // when the incoming closure is cached and no weight victim is needed.
     if (server.node_.InRequest(out.paged().stream())) {

@@ -51,7 +51,7 @@ target_link_libraries(llmp_cuda_device_memory PUBLIC llmp_device_memory llmp_cud
 # (CUDA graphs), pinned host memory and device facts. The runtime's static
 # library comes with the CUDA link of every program that uses it (the
 # engine and its kernels, CMAKE_CUDA_RUNTIME_LIBRARY).
-add_library(llmp_cuda_device_runtime STATIC cuda_device_runtime.cc)
+add_library(llmp_cuda_device_runtime STATIC cuda_device_runtime.cc cuda_conditional_graph.cu)
 target_include_directories(llmp_cuda_device_runtime SYSTEM PRIVATE
                            "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
 target_link_libraries(llmp_cuda_device_runtime PUBLIC llmp_cuda_device_memory

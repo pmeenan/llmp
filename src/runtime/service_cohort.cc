@@ -837,6 +837,7 @@ std::expected<void, std::string> NodeBackend::Advance(
                        !(frame->rendered.tools && frame->rendered.tools->sampling) &&
                        !frame->exchange.Paused() && !frame->exchange.Yielding();
     frame->output.SetDeferDrain(defer);
+    frame->generation_session->SetDisablePipeline(frame->request.stop != nullptr);
   }
   const auto wave_start = Clock::now();
   auto advanced = cohort_model_->RunGenerationWave(sessions, true);

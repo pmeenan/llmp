@@ -1182,6 +1182,209 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
   return Error(std::format("{} failed", what));
 }
 
+bool PagedNode::CanSubmitDirect(std::uint32_t stream, const catalog::Closure& closure) const {
+  if (!settings_.direct_steps || stream >= streams_.size()) return false;
+  const auto found = requests_.find(stream);
+  if (found == requests_.end()) return false;
+  const OpenRequest& open = *found->second;
+  if (open.unproven || open.cancelled || open.done.gone.load()) return false;
+  const bool same_closure = (closure.revision != 0 && closure.revision == open.closure.revision) ||
+                            closure.extents == open.closure.extents;
+  if (same_closure) return true;
+  return std::ranges::all_of(closure.extents, [&open](const auto& extent) {
+    return std::ranges::binary_search(open.closure.extents, extent);
+  });
+}
+
+std::expected<PagedNode::PendingJob, std::string> PagedNode::SubmitDirectJob(
+    const catalog::Closure& closure, sc::DeviceJob job, std::string_view what,
+    std::uint32_t stream) {
+  if (!settings_.direct_steps) {
+    return Error(std::format("{}: direct steps are disabled", what));
+  }
+  if (stream >= streams_.size()) {
+    return Error(std::format("{}: stream {} does not exist", what, stream));
+  }
+  const auto found = requests_.find(stream);
+  if (found == requests_.end()) {
+    return Error(std::format("{}: no open request on stream {}", what, stream));
+  }
+  OpenRequest& open = *found->second;
+  if (open.unproven || open.cancelled || open.done.gone.load()) {
+    auto ended = Ended(
+        stream, what,
+        open.unproven ? "a step of its request never proved its end" : "the request ended");
+    return std::unexpected(ended ? std::string("the request ended") : ended.error());
+  }
+  const bool same_closure = (closure.revision != 0 && closure.revision == open.closure.revision) ||
+                            closure.extents == open.closure.extents;
+  if (!same_closure && !std::ranges::all_of(closure.extents, [&open](const auto& extent) {
+        return std::ranges::binary_search(open.closure.extents, extent);
+      })) {
+    return Error(std::format("{}: its closure is not within {}'s", what, open.what));
+  }
+  const auto called = std::chrono::steady_clock::now();
+  open.channel.external->fetch_add(1, std::memory_order_acq_rel);
+  ++direct_steps_;
+  const providers::StreamId id = streams_[stream];
+  sc::JobResult result = sc::JobResult::kNotStarted;
+  {
+    Waiter wait(*this, what);
+    const auto native = execution_->Submission(id);
+    if (native) {
+      result = job(*native);
+    } else if (native.error().error == providers::ProviderError::kUnknown) {
+      result = sc::JobResult::kUnknown;
+    }
+  }
+  const auto fence = execution_->Record(id);
+  const bool queued = result != sc::JobResult::kNotStarted;
+  if (!fence && queued) {
+    open.unproven = true;
+    ++open.direct_unproven;
+    return Error(
+        std::format("{}: its step's fence could not be recorded: {}", what, fence.error().detail));
+  }
+  PendingJob pending;
+  pending.stream = stream;
+  pending.request_id = open.request;
+  pending.active = true;
+  pending.called = called;
+  pending.has_fence = fence.has_value();
+  if (fence) pending.fence = *fence;
+  pending.queued = queued;
+  pending.result = result;
+  return pending;
+}
+
+Status PagedNode::AwaitDirectJob(PendingJob& pending, std::string_view what,
+                                 const std::function<void()>& meanwhile, JobReport* report) {
+  if (!pending.valid()) {
+    return Error(std::format("{}: awaiting an empty pending job", what));
+  }
+  const std::uint32_t stream = pending.stream;
+  const std::uint64_t request_id = pending.request_id;
+  const auto called = pending.called;
+  const bool has_fence = pending.has_fence;
+  const providers::FenceId fence = pending.fence;
+  const bool queued = pending.queued;
+  const sc::JobResult result = pending.result;
+  pending.active = false;
+  pending.has_fence = false;
+
+  const auto found = requests_.find(stream);
+  OpenRequest* open_ptr =
+      (found != requests_.end() && found->second->request == request_id) ? found->second.get()
+                                                                         : nullptr;
+
+  if (report) {
+    report->retirement =
+        queued ? JobReport::Retirement::kUnproven : JobReport::Retirement::kNotSubmitted;
+  }
+  if (has_fence && threaded()) {
+    if (step_overlap_) {
+      auto overlap = std::exchange(step_overlap_, {});
+      overlap();
+    }
+    if (meanwhile) meanwhile();
+  }
+  const auto spin_ahead = settings_.spin_ahead.value_or(kSpinAhead);
+  base::Expectation& walls = walls_[stream];
+  std::chrono::steady_clock::duration nap = kFirstNap;
+  bool seen = !has_fence;
+  bool cancelled = false;
+  if (has_fence) {
+    Waiter wait(*this, what);
+    std::uint32_t refusals = 0;
+    while (true) {
+      const auto state = execution_->Query(fence);
+      if (state && *state == providers::FenceState::kComplete) {
+        seen = true;
+        break;
+      }
+      if (state) {
+        refusals = 0;
+      } else if (state.error().error == providers::ProviderError::kUnknown ||
+                 ++refusals >= kFenceRefusals) {
+        break;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      switch (wait.Poll(now)) {
+        case WaitVerdict::kCancel:
+          cancelled = true;
+          if (open_ptr != nullptr) Cancel(open_ptr->request);
+          break;
+        case WaitVerdict::kGiveUp:
+          GiveUp(what);
+        case WaitVerdict::kWait:
+          break;
+      }
+      const auto next = walls.Next(now - called, kSpinPast);
+      if (threads_.empty()) {
+        Round();
+      } else if (next && now < called + *next - spin_ahead) {
+        std::this_thread::sleep_until(std::min(called + *next - spin_ahead, now + kDirectNap));
+      } else if (walls.known() && !next) {
+        std::this_thread::sleep_for(kLateSleep);
+      } else if (!walls.known() && now >= called + kFirstSpin) {
+        std::this_thread::sleep_for(nap);
+        nap = std::min<std::chrono::steady_clock::duration>(nap * 2, kDirectNap);
+      } else if (next) {
+        PauseSpin();
+      } else {
+        std::this_thread::yield();
+      }
+    }
+  }
+  if (!seen) {
+    if (open_ptr != nullptr) {
+      open_ptr->unproven = true;
+      ++open_ptr->direct_unproven;
+      if (has_fence) open_ptr->lost_fences.push_back(fence);
+      open_ptr->cancelled = open_ptr->cancelled || cancelled;
+    }
+    if (cancelled) {
+      hang_cancelled_ = true;
+      ++hang_cancels_;
+    }
+    return Error(std::format("{}: its step's end could not be proven", what));
+  }
+  if (report && queued) report->retirement = JobReport::Retirement::kRetired;
+  if (has_fence) {
+    for (std::uint32_t tries = 0; tries < kFenceRefusals; ++tries) {
+      const auto released = execution_->Release(fence);
+      if (released || released.error().error != providers::ProviderError::kFailed) {
+        break;
+      }
+    }
+  }
+  if (open_ptr != nullptr) {
+    open_ptr->channel.external->fetch_sub(1, std::memory_order_acq_rel);
+    if (cancelled) {
+      open_ptr->cancelled = true;
+      wake_.Signal();
+      hang_cancelled_ = true;
+      ++hang_cancels_;
+    }
+  } else {
+    return Error(std::format("{}: its request ended before completion", what));
+  }
+  // Do not feed overlapped pipelined `now - called` into `walls_` (which
+  // measures single-step GPU wall time; overlapped submissions include the
+  // prior step's tail and would skew spin-ahead estimates).
+  switch (result) {
+    case sc::JobResult::kQueued:
+      return {};
+    case sc::JobResult::kNotStarted:
+      return Error(std::format("{} failed: not started", what));
+    case sc::JobResult::kFailed:
+      return Error(std::format("{} failed", what));
+    case sc::JobResult::kUnknown:
+      return Error(std::format("{} failed: its outcome is unknown", what));
+  }
+  return Error(std::format("{} failed", what));
+}
+
 Status PagedNode::EndRequest(std::uint32_t stream) {
   const auto found = requests_.find(stream);
   if (found == requests_.end()) {
