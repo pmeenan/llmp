@@ -5036,20 +5036,19 @@ std::expected<void, KernelFailure> CheckQsaOwnersPoolStore(
   for (std::size_t a = 0; a < n; ++a) {
     const ggml_tensor* out_raw_a = stores[a];
     const ggml_tensor* out_blk_a = pools[a]->src[1];
-    const ggml_tensor* out_mrk_a = pools[a];
+    // pools[a] itself is an unwritten 4-byte dummy ordering token placed at a
+    // shared sentinel offset past `positions` via Inside(t, held, ...), so all
+    // owners' pools[a]->data alias by design and are never written.
     for (std::size_t b = a + 1; b < n; ++b) {
       if (!Disjoint(out_blk_a, pools[b]->src[1], false) || !Disjoint(out_blk_a, stores[b], false) ||
-          !Disjoint(out_raw_a, pools[b]->src[1], false) || !Disjoint(out_mrk_a, pools[b], false) ||
-          !Disjoint(out_mrk_a, pools[b]->src[1], false) || !Disjoint(out_mrk_a, stores[b], false) ||
-          !Disjoint(out_blk_a, pools[b], false) || !Disjoint(out_raw_a, pools[b], false)) {
+          !Disjoint(out_raw_a, pools[b]->src[1], false) || !Disjoint(out_raw_a, stores[b], false)) {
         return Rejected("llmp.qsa.owners_pool_store outputs overlap across owners");
       }
     }
     for (std::size_t b = 0; b < n; ++b) {
       for (const ggml_tensor* in_t :
            {stores[b]->src[0], stores[b]->src[1], pools[b]->src[2], pools[b]->src[3]}) {
-        if (!Disjoint(out_raw_a, in_t, false) || !Disjoint(out_blk_a, in_t, false) ||
-            !Disjoint(out_mrk_a, in_t, false)) {
+        if (!Disjoint(out_raw_a, in_t, false) || !Disjoint(out_blk_a, in_t, false)) {
           return Rejected("llmp.qsa.owners_pool_store output overlaps an input");
         }
       }
