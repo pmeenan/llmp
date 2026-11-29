@@ -820,6 +820,31 @@ __device__ __forceinline__ void Decode16(const uint4 q, float out[16]) {
   }
 }
 
+__device__ __forceinline__ std::uint64_t MakeL2EvictFirstPolicy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  std::uint64_t policy = 0ULL;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  return policy;
+#else
+  return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ uint4 LoadNoAllocEvictFirst128(const uint4* ptr, std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  uint4 out;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 "
+      "{%0, %1, %2, %3}, [%4], %5;"
+      : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+      : "l"(ptr), "l"(policy));
+  return out;
+#else
+  (void)policy;
+  return __ldg(ptr);
+#endif
+}
+
 // kRows output rows a warp, each row's arithmetic the one-row-a-warp
 // product's: lane l takes the row's 16-code vectors l, l + 32, ...; each
 // vector is half of one 32-code block, so its dot product is scaled by its
@@ -829,13 +854,13 @@ __device__ __forceinline__ void Decode16(const uint4 q, float out[16]) {
 // on kRows.
 //
 // Launched as a programmatic dependent (PDL, as DeepSeek's llmp.vecq): the
-// weights depend on no earlier kernel, so each lane's first two vectors of
-// its rows are fetched into L2 while the kernel before drains; it then waits
+// weights depend on no earlier kernel, so each lane's first vector of its
+// rows is loaded into registers while the kernel before drains; it then waits
 // for that kernel before reading x, and lets the next launch once its
 // weights are read. (x and y are not __restrict__: PDL and restrict are
 // mutually exclusive, GGML's GGML_CUDA_RESTRICT.)
 template <int kColumns, int kRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32)
+__global__ void __launch_bounds__(kWarps * 32, (kColumns <= 4 && kRows <= 2 ? 6 : 1))
     Mxfp8Gemv(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
               const float* x, float* y, int n, int k, int x_stride, bool atoms) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
@@ -845,11 +870,20 @@ __global__ void __launch_bounds__(kWarps * 32)
     return;
   }
   const int rows = min(kRows, n - row0);
+  const int vectors = k / 16;
+  const int blocks = k / 32;
+  const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
+  uint4 cur_q[kRows];
+  std::uint8_t cur_s[kRows];
+  if (lane < vectors) {
 #pragma unroll
-  for (int r = 0; r < kRows; ++r) {
-    const std::uint8_t* w = codes + (static_cast<std::int64_t>(row0 + min(r, rows - 1)) * k);
-    for (int v = lane; v < min(k / 16, 64); v += 32) {
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(w + (static_cast<std::int64_t>(v) * 16)));
+    for (int r = 0; r < kRows; ++r) {
+      // A short last group rereads its last row (not written).
+      const int row = row0 + min(r, rows - 1);
+      const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
+      cur_q[r] = LoadNoAllocEvictFirst128(
+          reinterpret_cast<const uint4*>(w + (static_cast<std::int64_t>(lane) * 16)), evict_policy);
+      cur_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, lane / 2, blocks, atoms));
     }
   }
   ggml_cuda_pdl_sync();
@@ -861,38 +895,66 @@ __global__ void __launch_bounds__(kWarps * 32)
       sum[r][c] = 0.0f;
     }
   }
-  const int vectors = k / 16;
   for (int v = lane; v < vectors; v += 32) {
-    float xs[kColumns][16];
+    const int next_v = v + 32;
+    uint4 nxt_q[kRows];
+    std::uint8_t nxt_s[kRows];
+    if (next_v < vectors) {
 #pragma unroll
-    for (int c = 0; c < kColumns; ++c) {
-      const float4* xv =
-          reinterpret_cast<const float4*>(x + static_cast<std::int64_t>(c) * x_stride + v * 16);
+      for (int r = 0; r < kRows; ++r) {
+        const int row = row0 + min(r, rows - 1);
+        const std::uint8_t* w = codes + (static_cast<std::int64_t>(row) * k);
+        nxt_q[r] = LoadNoAllocEvictFirst128(
+            reinterpret_cast<const uint4*>(w + (static_cast<std::int64_t>(next_v) * 16)),
+            evict_policy);
+        nxt_s[r] = __ldg(scales + Mxfp8ScaleOffset(row, next_v / 2, blocks, atoms));
+      }
+    }
+    float dot[kRows][kColumns];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float4 a = xv[i];
-        xs[c][4 * i + 0] = a.x;
-        xs[c][4 * i + 1] = a.y;
-        xs[c][4 * i + 2] = a.z;
-        xs[c][4 * i + 3] = a.w;
+    for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+      for (int c = 0; c < kColumns; ++c) {
+        dot[r][c] = 0.0f;
+      }
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      float4 xq[kColumns];
+#pragma unroll
+      for (int c = 0; c < kColumns; ++c) {
+        const float4* xv = reinterpret_cast<const float4*>(
+            x + (static_cast<std::int64_t>(c) * x_stride) + (v * 16));
+        xq[c] = xv[q];
+      }
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const std::uint32_t word =
+            q == 0 ? cur_q[r].x : (q == 1 ? cur_q[r].y : (q == 2 ? cur_q[r].z : cur_q[r].w));
+        const float2 lo = E4m3x2(static_cast<std::uint16_t>(word & 0xffffu));
+        const float2 hi = E4m3x2(static_cast<std::uint16_t>(word >> 16));
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          dot[r][c] = fmaf(lo.x, xq[c].x, dot[r][c]);
+          dot[r][c] = fmaf(lo.y, xq[c].y, dot[r][c]);
+          dot[r][c] = fmaf(hi.x, xq[c].z, dot[r][c]);
+          dot[r][c] = fmaf(hi.y, xq[c].w, dot[r][c]);
+        }
       }
     }
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-      // A short last group rereads its last row (not written).
-      const int row = row0 + min(r, rows - 1);
-      const std::uint8_t* w = codes + static_cast<std::int64_t>(row) * k;
-      float wf[16];
-      Decode16(*reinterpret_cast<const uint4*>(w + static_cast<std::int64_t>(v) * 16), wf);
-      const float scale = E8m0(scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)]);
+      const float scale = E8m0(cur_s[r]);
 #pragma unroll
       for (int c = 0; c < kColumns; ++c) {
-        float dot = 0.0f;
+        sum[r][c] = fmaf(dot[r][c], scale, sum[r][c]);
+      }
+    }
+    if (next_v < vectors) {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          dot = fmaf(wf[i], xs[c][i], dot);
-        }
-        sum[r][c] = fmaf(dot, scale, sum[r][c]);
+      for (int r = 0; r < kRows; ++r) {
+        cur_q[r] = nxt_q[r];
+        cur_s[r] = nxt_s[r];
       }
     }
   }
@@ -1495,8 +1557,8 @@ void LaunchGemv(const ggml_tensor* node, cudaStream_t stream, Mxfp8VecSchedule s
     default:
       break;
   }
-  constexpr int kRows = kColumns == 1 ? 1 : (kColumns <= 4 ? 4 : 2);
-  LaunchGemvSchedule<kColumns, kRows, 8>(node, stream);
+  constexpr int kRows = kColumns == 1 ? 1 : 2;
+  LaunchGemvSchedule<kColumns, kRows, 4>(node, stream);
 }
 
 }  // namespace

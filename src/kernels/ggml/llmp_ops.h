@@ -578,9 +578,8 @@ constexpr std::uint64_t Mxfp8VecGridPadding(Mxfp8VecSchedule schedule, std::uint
     case Mxfp8VecSchedule::kRows4Warps4:
       return (4 * 4) - 1;
     case Mxfp8VecSchedule::kDefault:
-      if (columns == 1) return (8 * 1) - 1;
-      if (columns <= 4) return (8 * 4) - 1;
-      if (columns <= 8) return (8 * 2) - 1;
+      if (columns == 1) return (4 * 1) - 1;
+      if (columns <= 8) return (4 * 2) - 1;
       if (outputs >= 4096) return (16 * 2) - 1;
       if (outputs >= 256) return (4 * 4) - 1;  // Also 8 * 2 for N >= 2048.
       return (4 * 1) - 1;

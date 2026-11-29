@@ -2294,9 +2294,35 @@ __device__ __forceinline__ void StoreOut(Out* y, std::int64_t at, float v) {
   }
 }
 
-// Both are programmatic dependents (PDL): the weights' loads are issued
-// before the wait for the kernel before, which then only gates x.
-template <int kVpl, typename Out>
+__device__ __forceinline__ std::uint64_t MakeL2EvictFirstPolicy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  std::uint64_t policy = 0ULL;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  return policy;
+#else
+  return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ uint4 LoadNoAllocEvictFirst128(const uint4* ptr, std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  uint4 out;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 "
+      "{%0, %1, %2, %3}, [%4], %5;"
+      : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+      : "l"(ptr), "l"(policy));
+  return out;
+#else
+  (void)policy;
+  return __ldg(ptr);
+#endif
+}
+
+// Both are programmatic dependents (PDL): the first two weight vectors per
+// thread are issued before the wait for the kernel before, which then only
+// gates coherent x loads.
+template <int kCols, typename Out>
 __global__ void __launch_bounds__(256)
     GemvBf16Rows(const uint4* __restrict__ w, const uint4* x, Out* y, int n, int k, int t) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
@@ -2306,28 +2332,41 @@ __global__ void __launch_bounds__(256)
   }
   const int vectors = k / 8;
   const uint4* wr = w + (static_cast<std::int64_t>(row) * vectors);
-  uint4 q[kVpl];
-#pragma unroll
-  for (int i = 0; i < kVpl; ++i) {
-    const int v = lane + (i * 32);
-    if (v < vectors) {
-      q[i] = __ldg(wr + v);
-    }
+  const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
+  uint4 cur_q{};
+  uint4 nxt_q{};
+  if (lane < vectors) {
+    cur_q = LoadNoAllocEvictFirst128(wr + lane, evict_policy);
+  }
+  if (lane + 32 < vectors) {
+    nxt_q = LoadNoAllocEvictFirst128(wr + lane + 32, evict_policy);
   }
   ggml_cuda_pdl_sync();
-  ggml_cuda_pdl_lc();
-  float sum[kGemvBf16Columns];
+  float sum[kCols];
 #pragma unroll
-  for (int c = 0; c < kGemvBf16Columns; ++c) {
+  for (int c = 0; c < kCols; ++c) {
     sum[c] = 0.0f;
-    if (c < t) {
+  }
+  for (int v = lane; v < vectors; v += 32) {
+    uint4 prefetch_q{};
+    const int v_next2 = v + 64;
+    if (v_next2 < vectors) {
+      prefetch_q = LoadNoAllocEvictFirst128(wr + v_next2, evict_policy);
+    }
 #pragma unroll
-      for (int i = 0; i < kVpl; ++i) {
-        const int v = lane + (i * 32);
-        if (v < vectors) {
-          sum[c] = DotBf16x8(q[i], __ldg(x + (static_cast<std::int64_t>(c) * vectors) + v), sum[c]);
-        }
+    for (int c = 0; c < kCols; ++c) {
+      if (kCols <= 2 || c < t) {
+        const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
+        sum[c] = DotBf16x8(cur_q, xv, sum[c]);
       }
+    }
+    cur_q = nxt_q;
+    nxt_q = prefetch_q;
+  }
+  ggml_cuda_pdl_lc();
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    if (kCols <= 2 || c < t) {
       sum[c] = WarpSum(sum[c]);
       if (lane == 0) {
         StoreOut(y, (static_cast<std::int64_t>(c) * n) + row, sum[c]);
@@ -2337,53 +2376,85 @@ __global__ void __launch_bounds__(256)
 }
 
 constexpr int kGemvSplitRows = 2;
-template <int kVpl, typename Out>
+template <int kCols, typename Out>
 __global__ void __launch_bounds__(256)
     GemvBf16Split(const uint4* __restrict__ w, const uint4* x, Out* y, int n, int k, int t) {
   constexpr int kPer = 256 / kGemvSplitRows;  // threads a row
   constexpr int kWarpsPer = kPer / 32;
-  __shared__ float part[kGemvBf16Columns][256 / 32];
+  __shared__ float part[kCols][256 / 32];
   const int sub = static_cast<int>(threadIdx.x) % kPer;
   const int local = static_cast<int>(threadIdx.x) / kPer;
   const int row = (static_cast<int>(blockIdx.x) * kGemvSplitRows) + local;
   const bool live = row < n;
   const int vectors = k / 8;
   const uint4* wr = w + (static_cast<std::int64_t>(live ? row : n - 1) * vectors);
-  uint4 q[kVpl];
-#pragma unroll
-  for (int i = 0; i < kVpl; ++i) {
-    const int v = sub + (i * kPer);
-    if (v < vectors) {
-      q[i] = __ldg(wr + v);
-    }
+  const std::uint64_t evict_policy = MakeL2EvictFirstPolicy();
+  uint4 cur_q{};
+  uint4 nxt_q{};
+  if (sub < vectors) {
+    cur_q = LoadNoAllocEvictFirst128(wr + sub, evict_policy);
+  }
+  if (sub + kPer < vectors) {
+    nxt_q = LoadNoAllocEvictFirst128(wr + sub + kPer, evict_policy);
   }
   ggml_cuda_pdl_sync();
+  float sum[kCols];
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    sum[c] = 0.0f;
+  }
+  for (int v = sub; v < vectors; v += kPer) {
+    uint4 prefetch_q{};
+    const int v_next2 = v + (2 * kPer);
+    if (v_next2 < vectors) {
+      prefetch_q = LoadNoAllocEvictFirst128(wr + v_next2, evict_policy);
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      if (kCols <= 2 || c < t) {
+        const uint4 xv = x[(static_cast<std::int64_t>(c) * vectors) + v];
+        sum[c] = DotBf16x8(cur_q, xv, sum[c]);
+      }
+    }
+    cur_q = nxt_q;
+    nxt_q = prefetch_q;
+  }
   ggml_cuda_pdl_lc();
   const int warp = static_cast<int>(threadIdx.x) / 32;
 #pragma unroll
-  for (int c = 0; c < kGemvBf16Columns; ++c) {
-    if (c < t) {
-      float sum = 0.0f;
-#pragma unroll
-      for (int i = 0; i < kVpl; ++i) {
-        const int v = sub + (i * kPer);
-        if (v < vectors) {
-          sum = DotBf16x8(q[i], __ldg(x + (static_cast<std::int64_t>(c) * vectors) + v), sum);
-        }
-      }
-      sum = WarpSum(sum);
+  for (int c = 0; c < kCols; ++c) {
+    if (kCols <= 2 || c < t) {
+      sum[c] = WarpSum(sum[c]);
       if (threadIdx.x % 32 == 0) {
-        part[c][warp] = sum;
+        part[c][warp] = sum[c];
       }
     }
   }
   __syncthreads();
   if (live && sub < t) {
     float total = 0.0f;
+#pragma unroll
     for (int i = 0; i < kWarpsPer; ++i) {
       total += part[sub][(local * kWarpsPer) + i];
     }
     StoreOut(y, (static_cast<std::int64_t>(sub) * n) + row, total);
+  }
+}
+
+template <int kCols, typename Out>
+void LaunchGemvBf16Cols(const uint4* w, const uint4* x, Out* y, int n, int k, int t,
+                        cudaStream_t s) {
+  const int vectors = k / 8;
+  const auto rows_grid = static_cast<unsigned>((n + 7) / 8);
+  const auto split_grid = static_cast<unsigned>((n + kGemvSplitRows - 1) / kGemvSplitRows);
+  const auto go = [&](auto kernel, unsigned grid) {
+    ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(dim3(grid), dim3(256), 0, s), w,
+                            x, y, n, k, t);
+  };
+  if (vectors <= 32 * 12) {
+    go(GemvBf16Rows<kCols, Out>, rows_grid);
+  } else {
+    go(GemvBf16Split<kCols, Out>, split_grid);
   }
 }
 
@@ -2400,21 +2471,14 @@ void LaunchGemvBf16As(const ggml_tensor* node, cudaStream_t s) {
   const int k = static_cast<int>(node->src[0]->ne[0]);
   const int n = static_cast<int>(node->src[0]->ne[1]);
   const int t = static_cast<int>(node->src[1]->ne[1]);
-  const int vectors = k / 8;
-  const auto rows_grid = static_cast<unsigned>((n + 7) / 8);
-  const auto split_grid = static_cast<unsigned>((n + kGemvSplitRows - 1) / kGemvSplitRows);
-  const auto go = [&](auto kernel, unsigned grid) {
-    ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(dim3(grid), dim3(256), 0, s), w,
-                            x, y, n, k, t);
-  };
-  if (vectors <= 32 * 2) {
-    go(GemvBf16Rows<2, Out>, rows_grid);
-  } else if (vectors <= 32 * 12) {
-    go(GemvBf16Rows<12, Out>, rows_grid);
-  } else if (vectors <= 128 * 10) {
-    go(GemvBf16Split<10, Out>, split_grid);
+  if (t <= 1) {
+    LaunchGemvBf16Cols<1, Out>(w, x, y, n, k, t, s);
+  } else if (t == 2) {
+    LaunchGemvBf16Cols<2, Out>(w, x, y, n, k, t, s);
+  } else if (t <= 4) {
+    LaunchGemvBf16Cols<4, Out>(w, x, y, n, k, t, s);
   } else {
-    go(GemvBf16Split<20, Out>, split_grid);
+    LaunchGemvBf16Cols<8, Out>(w, x, y, n, k, t, s);
   }
 }
 

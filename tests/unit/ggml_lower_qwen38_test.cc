@@ -3709,11 +3709,11 @@ TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {
     std::uint64_t columns;
     std::uint64_t padding;
   };
-  const std::array cases{Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 1, 7},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 2, 31},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 4, 31},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 5, 15},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 8, 15},
+  const std::array cases{Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 1, 3},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 2, 7},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 4, 7},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 5, 7},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 8, 7},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 9, 31},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 16, 31},
                          Case{Schedule::kRows1Warps4, kg::kMxfp8VecR1W4Name, 1, 3},
