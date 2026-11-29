@@ -436,10 +436,9 @@ Status RunVector(const Product& p, Stream stream) {
     }
   }
   if (p.c != nullptr) {
-    const bool supports_c =
-        id == DecoderId::kFp8ScaledSplit || id == DecoderId::kMxfp8Split ||
-        id == DecoderId::kMxfp8Atoms || id == DecoderId::kNvfp4Split ||
-        id == DecoderId::kNvfp4Atoms || id == DecoderId::kAffineSplit;
+    const bool supports_c = id == DecoderId::kFp8ScaledSplit || id == DecoderId::kMxfp8Split ||
+                            id == DecoderId::kMxfp8Atoms || id == DecoderId::kNvfp4Split ||
+                            id == DecoderId::kNvfp4Atoms || id == DecoderId::kAffineSplit;
     if (!supports_c) {
       return Refused("vector: residual epilogue unsupported for this decoder");
     }
@@ -772,8 +771,7 @@ std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs) {
 }
 std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                                  bool bf16_input, bool permuted) {
-  const std::uint64_t input =
-      (bf16_input && !permuted) ? 0U : (((rows * k * 2) + 255) / 256 * 256);
+  const std::uint64_t input = (bf16_input && !permuted) ? 0U : (((rows * k * 2) + 255) / 256 * 256);
   return input + (DequantGemmSlice(k, outputs) * k * 2);
 }
 
@@ -808,11 +806,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // MoE keeps the 2.11-2.25x faster BM=128 Nvfp4GroupedPipeKernel.
   const bool nvfp4_pipe_ok = false;
   const bool bf16_out_ok =
-      !f16 &&
-      (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted ||
-       id == DecoderId::kNvfp4GgmlBlocks ||
-       ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
-        Nvfp4DensePipeFits(*op) && AffineDeviceArch() >= 80));
+      !f16 && (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted ||
+               id == DecoderId::kNvfp4GgmlBlocks ||
+               ((id == DecoderId::kNvfp4Split || id == DecoderId::kNvfp4Atoms) &&
+                Nvfp4DensePipeFits(*op) && AffineDeviceArch() >= 80));
   if (bf16_output && !bf16_out_ok)
     return Refused("dequant gemm: BF16 output requires BF16 affine or NVFP4");
   if (bf16_input) {
@@ -877,8 +874,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // runs for all 4-bit bias-mode BF16 affine dense prefill shapes on sm_121.
   // When the caller passes F32 input and scratch, convert x once to BF16 so
   // every CTA streams BF16 via cp.async.cg instead of re-reading F32.
+  const bool affine_dense_pipe_rows_ok = p.rows < 1024U || op->group == 32U || op->k < 4096U ||
+                                         p.outputs < 4096U || p.outputs >= 65536U;
   if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
-      AffineDeviceArch() == 121 && p.rows < 1024U) {
+      AffineDeviceArch() == 121 && affine_dense_pipe_rows_ok) {
     const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
     std::uint64_t pipe_x_stride = p.x_stride;
     if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {

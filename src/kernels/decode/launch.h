@@ -151,9 +151,8 @@ inline constexpr std::uint32_t kAffineGroupedPipeBMWide = 128;
 inline constexpr std::uint32_t kAffineGroupedPipeWideMean = 48;
 
 constexpr std::uint32_t AffineGroupedPipeTileM(std::uint64_t pairs, std::uint64_t groups) {
-  return (groups != 0 && pairs >= groups * kAffineGroupedPipeWideMean)
-             ? kAffineGroupedPipeBMWide
-             : kAffineGroupedPipeBM;
+  return (groups != 0 && pairs >= groups * kAffineGroupedPipeWideMean) ? kAffineGroupedPipeBMWide
+                                                                       : kAffineGroupedPipeBM;
 }
 
 // The decode products' kernel for a weight the tensor-core form takes
@@ -388,7 +387,8 @@ Status LaunchGemm(const GemmArgs& args, Stream stream);
 // LaunchGemm's checks, queueing nothing.
 Status CheckGemm(const GemmArgs& args, Stream stream);
 
-// Merged sibling 4-bit affine projections sharing one input x (e.g. Q/K/V/gate or QKV/gate/beta/alpha).
+// Merged sibling 4-bit affine projections sharing one input x (e.g. Q/K/V/gate or
+// QKV/gate/beta/alpha).
 inline constexpr std::uint32_t kMaxMultiProjs = 4;
 struct MultiArgs {
   // NOLINTNEXTLINE(modernize-avoid-c-arrays) -- device-read kernel argument struct
@@ -427,6 +427,7 @@ Status LaunchAffineDensePipe(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16Zp(const Args& args, Stream stream);
 Status LaunchAffineDensePipeF16ZpGlu(const Args& args, Stream stream);
 Status LaunchAffineDensePipeGlu(const Args& args, Stream stream);
+Status LaunchAffineGroupedVector(const Args& args, bool glu, Stream stream);
 bool Nvfp4DensePipeFits(const Operand& w);
 Status LaunchNvfp4DensePipe(const Args& args, Stream stream);
 Status LaunchIq1DensePipe(const Args& args, Stream stream);
