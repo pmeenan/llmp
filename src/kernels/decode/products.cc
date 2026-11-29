@@ -876,10 +876,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   // every CTA streams BF16 via cp.async.cg instead of re-reading F32.
   // Allow DequantAffine4Rows + cuBLAS at rows >= 512, 128 <= outputs < 65536
   // for group 32 and 64 (k >= 64); keep AffineDensePipeKernel for smaller shapes.
-  const bool affine_dense_pipe_rows_ok = p.rows < 512U || p.outputs < 128U || p.outputs >= 65536U ||
-                                         op->k < 64U ||
-                                         (op->group != 32U && op->group != 64U &&
-                                          (p.rows < 1024U || op->k < 4096U || p.outputs < 4096U));
+  const bool affine_dense_pipe_rows_ok = p.rows < 1024U || op->group == 32U || op->k < 4096U ||
+                                         p.outputs < 4096U || p.outputs >= 65536U;
   if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
       AffineDeviceArch() == 121 && affine_dense_pipe_rows_ok) {
     const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;

@@ -7234,10 +7234,13 @@ ggml_tensor* Bf16Siblings(ggml_context* context, std::span<ggml_tensor* const> w
   }
   list[static_cast<std::size_t>(count)] = input;
   const std::uint64_t total_bytes = layout.bytes();
-  if (total_bytes == 0 || total_bytes > static_cast<std::uint64_t>(INT32_MAX)) return nullptr;
-  ggml_tensor* node =
-      ggml_custom_4d(context, GGML_TYPE_I8, static_cast<std::int64_t>(total_bytes), 1, 1, 1,
-                     list.data(), count + 1, &LlmpCustomTag, 1, kTagBf16Siblings.data());
+  if (total_bytes == 0 || (total_bytes % sizeof(float)) != 0 ||
+      total_bytes > static_cast<std::uint64_t>(INT32_MAX))
+    return nullptr;
+  ggml_tensor* node = ggml_custom_4d(context, GGML_TYPE_F32,
+                                     static_cast<std::int64_t>(total_bytes / sizeof(float)), 1, 1,
+                                     1, list.data(), count + 1, &LlmpCustomTag, 1,
+                                     kTagBf16Siblings.data());
   return WithInts(node, {count});
 }
 
@@ -7286,10 +7289,10 @@ std::expected<void, KernelFailure> CheckBf16Siblings(const ggml_tensor* node) {
     return Rejected("llmp.mul_mat.bf16_siblings output overlaps input");
   }
   const std::uint64_t needed = layout.bytes();
-  if (node->type != GGML_TYPE_I8 || !ggml_is_contiguous(node) || node->ne[1] != 1 ||
+  if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->ne[1] != 1 ||
       node->ne[2] != 1 || node->ne[3] != 1 || !Aligned(node, 16) || needed == 0 ||
-      needed > static_cast<std::uint64_t>(INT32_MAX) ||
-      static_cast<std::uint64_t>(node->ne[0]) < needed ||
+      (needed % sizeof(float)) != 0 || needed > static_cast<std::uint64_t>(INT32_MAX) ||
+      static_cast<std::uint64_t>(node->ne[0]) * sizeof(float) < needed ||
       total_blocks > static_cast<std::uint64_t>(INT32_MAX)) {
     return Rejected("llmp.mul_mat.bf16_siblings blob layout or bounds invalid");
   }
