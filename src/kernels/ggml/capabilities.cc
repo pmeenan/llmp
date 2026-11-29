@@ -1135,6 +1135,75 @@ bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
   return total_bytes > 0 && total_bytes <= static_cast<std::uint64_t>(INT32_MAX);
 }
 
+bool AcceptsMxfp8Siblings(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  if (!Built(q) || !p || q.row_invariant || q.rows < 1 ||
+      std::cmp_greater(q.rows, kMxfp8VecColumns) || q.k == 0 || (q.k % 32) != 0 ||
+      q.k > INT32_MAX || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
+      !std::ranges::all_of(q.params.subspan(sizeof(*p)),
+                           [](std::byte value) { return value == std::byte{0}; }) ||
+      (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
+      p->hint != ir::ProductHint::kNone || p->reserved[0] || p->reserved[1]) {
+    return false;
+  }
+  std::size_t n_inputs = 0;
+  std::size_t n_outputs = 0;
+  for (const auto& op : q.operands) {
+    if (op.operand >= ex::kOutputOperand) {
+      ++n_outputs;
+    } else {
+      ++n_inputs;
+    }
+  }
+  if (n_outputs < 2 || n_outputs > static_cast<std::size_t>(kMxfp8SiblingsMax) ||
+      n_inputs != n_outputs + 1) {
+    return false;
+  }
+  const auto* x = Operand(q, static_cast<std::uint8_t>(n_outputs));
+  if (!x || x->encoding != Encoding::kF32 || x->layout != Layout::kDense) return false;
+  if (x->ne[0] != 0) {
+    if (x->ne != std::array{q.k, q.rows, std::uint64_t{1}, std::uint64_t{1}} ||
+        !KnownAligned(*x, 16)) {
+      return false;
+    }
+    if (x->memory &&
+        (x->memory->nb[0] != 4 || x->memory->nb[1] % 16 != 0 || x->memory->nb[1] / 4 > INT32_MAX)) {
+      return false;
+    }
+  }
+  Mxfp8SiblingsLayout layout{};
+  layout.rows = static_cast<std::int64_t>(q.rows);
+  layout.count = static_cast<int>(n_outputs);
+  std::uint64_t total_blocks = 0;
+  for (std::size_t i = 0; i < n_outputs; ++i) {
+    const auto* wi = Operand(q, static_cast<std::uint8_t>(i));
+    const auto* oi = Operand(q, static_cast<std::uint8_t>(ex::kOutputOperand + i));
+    if (!wi || wi->encoding != Encoding::kMxfp8) return false;
+    if (wi->layout == Layout::kScaleAtoms) {
+      if (q.k % 128 != 0) return false;
+    } else if (wi->layout != Layout::kSplit) {
+      return false;
+    }
+    if (wi->ne[0] == 0) continue;
+    if (wi->ne[0] != q.k || wi->ne[1] == 0 || wi->ne[2] != 1 || wi->ne[3] != 1 ||
+        (wi->memory && (wi->memory->is_view || wi->memory->view_offset != 0))) {
+      return false;
+    }
+    const std::uint64_t ni = wi->ne[1];
+    if (ni > static_cast<std::uint64_t>(INT32_MAX) - 16U) return false;
+    if (oi && (oi->encoding != Encoding::kF32 || oi->layout != Layout::kDense ||
+               oi->ne != std::array{ni, q.rows, std::uint64_t{1}, std::uint64_t{1}} ||
+               !NativePacked(*oi, 4) || !KnownAligned(*oi, 4))) {
+      return false;
+    }
+    layout.n[i] = static_cast<std::int64_t>(ni);
+    total_blocks += (ni + 3U) / 4U;
+  }
+  if (total_blocks > static_cast<std::uint64_t>(INT32_MAX)) return false;
+  const std::uint64_t total_bytes = layout.bytes();
+  return total_bytes == 0 || total_bytes <= static_cast<std::uint64_t>(INT32_MAX);
+}
+
 bool AcceptsFloatProductFusion(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   // Upstream MMVF's one-column F16 case on NVIDIA: even K and a
@@ -5225,8 +5294,8 @@ bool AcceptsMxfp8ExpertsGemv(const ex::CapabilityQuery& q) {
       n > static_cast<std::uint64_t>(INT32_MAX) || experts == 0 ||
       experts > static_cast<std::uint64_t>(INT32_MAX) || w->ne[3] != 1 || used == 0 ||
       tokens == 0 || tokens > static_cast<std::uint64_t>(kMxfp8MoeGemvMaxTokens) ||
-      used > 65535ULL / tokens || ids->ne[2] != 1 || ids->ne[3] != 1 ||
-      x->ne[0] != k || (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != tokens || x->ne[3] != 1 ||
+      used > 65535ULL / tokens || ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != k ||
+      (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != tokens || x->ne[3] != 1 ||
       out->ne != std::array<std::uint64_t, 4>{n, used, tokens, 1})
     return false;
   if ((x->memory && (!PackedOf(x, 4) || !KnownAligned(*x, 16))) ||
@@ -6523,6 +6592,20 @@ constexpr ex::Capability Bf16SiblingsProduct() {
   return cap;
 }
 
+constexpr std::array<Rule, 4> kMxfp8SiblingsRules = {
+    {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
+     {.operand = 1, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+
+constexpr ex::Capability Mxfp8SiblingsProduct() {
+  auto cap = Cap(ir::Fused(FusedKind::kMxfp8SiblingProducts), kMxfp8SiblingsRules,
+                 &AcceptsMxfp8Siblings, false, {}, 4,
+                 {.min_rows = 1, .max_rows = kMxfp8VecColumns, .k_multiple = 32, .n_multiple = 1});
+  cap.needs_tuning = false;
+  return cap;
+}
+
 constexpr ir::OpKey P(Op op) { return ir::Primitive(op); }
 constexpr ir::OpKey F(FusedKind kind) { return ir::Fused(kind); }
 
@@ -7014,6 +7097,8 @@ const std::array kEntries = {
     Entry{
         kMxfp8MulMatVecName, Cap(P(Op::kMatMul), kMxfp8Vec, &AcceptsMxfp8Vec<>, false, {}, 4),
         "; selectable for the build's SASS architectures: up to 16 columns; concrete grid padding"},
+    Entry{kMxfp8SiblingsName, Mxfp8SiblingsProduct(),
+          "; horizontal sibling MXFP8 multi-projection GEMV with PDL, 2..5 siblings, 1..8 rows"},
     Entry{kMxfp8VecR1W4Name, Mxfp8ScheduleCapability<Mxfp8VecSchedule::kRows1Warps4>(),
           "; narrow products within concrete grid padding; preference from GB10 CTA occupancy"},
     Entry{kMxfp8VecR2W4Name, Mxfp8ScheduleCapability<Mxfp8VecSchedule::kRows2Warps4>(),

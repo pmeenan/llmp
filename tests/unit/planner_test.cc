@@ -400,6 +400,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_q8_inputs", kElidesNothing},
     {"affine_sibling_products", kElidesNothing},
     {"bf16_sibling_products", kElidesNothing},
+    {"mxfp8_sibling_products", kElidesNothing},
     {"bf16_stacked_siblings", kElidesNothing},
     {"trellis_sibling_products", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
@@ -9750,6 +9751,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"bf16_sibling_products",
        "PlannerPatternCoverageTest.Bf16SiblingProductsMergesTwoToSixDecodeProjs",
        "PlannerPatternCoverageTest.Bf16SiblingProductsMergesTwoToSixDecodeProjs"},
+      {"mxfp8_sibling_products",
+       "PlannerPatternCoverageTest.Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs",
+       "PlannerPatternCoverageTest.Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs"},
       {"bf16_stacked_siblings",
        "PlannerPatternCoverageTest.Bf16StackedSiblingsStacksSmallPrefillProjs",
        "PlannerPatternCoverageTest.Bf16StackedSiblingsStacksSmallPrefillProjs"},
@@ -10968,6 +10972,84 @@ TEST(PlannerPatternCoverageTest, Bf16SiblingProductsMergesTwoToSixDecodeProjs) {
   }
   const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
   const auto ok_graph = make_siblings(pair, 2);
+  const MatchContext ri_ctx(ok_graph, ri_view);
+  for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {
+    if (ok_graph.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
+      EXPECT_FALSE(pat->match(ri_ctx, ir::NodeId{i}));
+    }
+  }
+}
+
+TEST(PlannerPatternCoverageTest, Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.mxfp8_mm", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("t.mxfp8_sib", Any(ir::Fused(FusedKind::kMxfp8SiblingProducts))));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto make_siblings = [](std::span<const std::uint64_t> ns, std::uint64_t rows,
+                                std::uint64_t k = 2048,
+                                format::Layout w_layout = format::Layout::kSplit) {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({k, rows})));
+    std::vector<ir::TensorId> ys;
+    for (std::size_t i = 0; i < ns.size(); ++i) {
+      format::TensorFormat wf{};
+      wf.encoding = Encoding::kMxfp8;
+      wf.layout = w_layout;
+      wf.shape = ir::ShapeOf({k, ns[i]});
+      const auto wi = b.Weight(wf, W(static_cast<std::uint16_t>(i)));
+      ys.push_back(b.MatMul(wi, x));
+    }
+    for (const auto y : ys) b.Output(y);
+    return Finish(b);
+  };
+
+  for (const auto layout : {format::Layout::kSplit, format::Layout::kScaleAtoms}) {
+    for (const std::vector<std::uint64_t>& ns :
+         {std::vector<std::uint64_t>{6144, 4096}, std::vector<std::uint64_t>{4096, 1024, 1024},
+          std::vector<std::uint64_t>{512, 512, 256, 256, 128}}) {
+      for (const std::uint64_t rows : {1ULL, 4ULL, 8ULL}) {
+        const auto planned = PlanOf(make_siblings(ns, rows, 2048, layout), registry);
+        ASSERT_EQ(std::ranges::count(planned.applied, "mxfp8_sibling_products", &Applied::pattern),
+                  1);
+        std::size_t fused_count = 0;
+        for (const auto& n : planned.graph.nodes()) {
+          if (n.key == ir::Fused(FusedKind::kMxfp8SiblingProducts)) {
+            EXPECT_EQ(n.nout, ns.size());
+            EXPECT_EQ(n.nsrc, ns.size() + 1);
+            ++fused_count;
+          }
+        }
+        EXPECT_EQ(fused_count, 1U);
+        EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+      }
+    }
+  }
+
+  // Refusals: rows > 8, non-MXFP8 weights, and row_invariant.
+  const auto pat = FindPattern("mxfp8_sibling_products");
+  ASSERT_NE(pat, nullptr);
+  const std::array<std::uint64_t, 2> pair{512, 256};
+  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  const auto make_bf16_pair = [&]() {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2048, 2})));
+    const auto w0 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2048, 512})), W(0));
+    const auto w1 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2048, 256})), W(1));
+    b.Output(b.MatMul(w0, x));
+    b.Output(b.MatMul(w1, x));
+    return Finish(b);
+  };
+  for (const auto& bad : std::array{make_siblings(pair, 9), make_bf16_pair()}) {
+    const MatchContext ctx(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i) {
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
+        EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
+      }
+    }
+  }
+  const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
+  const auto ok_graph = make_siblings(pair, 4);
   const MatchContext ri_ctx(ok_graph, ri_view);
   for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {
     if (ok_graph.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {

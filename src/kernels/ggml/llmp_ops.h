@@ -96,6 +96,7 @@ namespace llmp::kernels::ggml {
 enum class LlmpOp : std::uint8_t {
   kNone,
   kMxfp8MulMatVec,
+  kMxfp8Siblings,
   kNvfp4Rows,
   kArgmax,
   kHcCombine,
@@ -1362,6 +1363,7 @@ class LaunchContext;
 std::expected<void, KernelFailure> RunMxfp8MulMatVec(
     LaunchContext& launch, ggml_tensor* node,
     Mxfp8VecSchedule schedule = Mxfp8VecSchedule::kDefault);
+std::expected<void, KernelFailure> RunMxfp8Siblings(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunNvfp4Rows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunQRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunArgmax(LaunchContext& launch, ggml_tensor* node);
@@ -2606,6 +2608,35 @@ struct Bf16SiblingsLayout {
 ggml_tensor* Bf16Siblings(ggml_context* context, std::span<ggml_tensor* const> weights,
                           ggml_tensor* input);
 std::expected<void, KernelFailure> CheckBf16Siblings(const ggml_tensor* node);
+
+// Horizontal sibling MXFP8 multi-projection fusion (Track 2DF): 2..5
+// projections sharing one F32 input packed into one 256-byte-aligned F32 blob
+// (2 * 5 + 1 = 11 <= GGML_MAX_SRC).
+inline constexpr int kMxfp8SiblingsMax = 5;
+
+struct Mxfp8SiblingsLayout {
+  std::array<std::int64_t, kMxfp8SiblingsMax> n{};
+  std::int64_t rows = 0;
+  int count = 0;
+
+  static constexpr std::uint64_t Align(std::uint64_t bytes) {
+    return (bytes + 255U) & ~std::uint64_t{255U};
+  }
+  std::uint64_t offset(int index) const {
+    std::uint64_t off = 0;
+    for (int i = 0; i < index; ++i) {
+      off += Align(static_cast<std::uint64_t>(n[static_cast<std::size_t>(i)]) *
+                   static_cast<std::uint64_t>(rows) * sizeof(float));
+    }
+    return off;
+  }
+  std::uint64_t bytes() const { return offset(count); }
+};
+
+ggml_tensor* Mxfp8Siblings(ggml_context* context, std::span<ggml_tensor* const> codes,
+                           std::span<ggml_tensor* const> scales, ggml_tensor* input,
+                           std::uint32_t atoms_mask);
+std::expected<void, KernelFailure> CheckMxfp8Siblings(const ggml_tensor* node);
 
 }  // namespace llmp::kernels::ggml
 

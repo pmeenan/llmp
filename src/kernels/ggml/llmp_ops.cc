@@ -160,6 +160,7 @@ constinit std::array kTagDsv4Compress = std::to_array("llmp.mqa.compress");
 constinit std::array kTagGdnStep = std::to_array("llmp.gdn.step");
 constinit std::array kTagSinkhorn = std::to_array("llmp.hc.sinkhorn");
 constinit std::array kTagBf16Siblings = std::to_array("llmp.bf16_siblings");
+constinit std::array kTagMxfp8Siblings = std::to_array("llmp.mxfp8_siblings");
 constinit std::array kTagGdnGates = std::to_array("llmp.gdn.gates");
 constinit std::array kTagGdnOwnersConv = std::to_array("llmp.gdn.owners_conv");
 constinit std::array kTagQ16_0Decode = std::to_array("llmp.q16_0.decode");
@@ -367,6 +368,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagStatelessAttn.data(), LlmpOp::kStatelessAttn},
       {kTagSelect.data(), LlmpOp::kSelect},
       {kTagBf16Siblings.data(), LlmpOp::kBf16Siblings},
+      {kTagMxfp8Siblings.data(), LlmpOp::kMxfp8Siblings},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
       {kTagDsv4SparseMask.data(), LlmpOp::kDsv4SparseMask},
@@ -7837,6 +7839,104 @@ std::expected<void, KernelFailure> CheckBf16Siblings(const ggml_tensor* node) {
       static_cast<std::uint64_t>(node->ne[0]) * sizeof(float) < needed ||
       total_blocks > static_cast<std::uint64_t>(INT32_MAX)) {
     return Rejected("llmp.mul_mat.bf16_siblings blob layout or bounds invalid");
+  }
+  return {};
+}
+
+ggml_tensor* Mxfp8Siblings(ggml_context* context, std::span<ggml_tensor* const> codes,
+                           std::span<ggml_tensor* const> scales, ggml_tensor* input,
+                           std::uint32_t atoms_mask) {
+  if (!context || !input || codes.size() < 2 || codes.size() > kMxfp8SiblingsMax ||
+      scales.size() != codes.size()) {
+    return nullptr;
+  }
+  const int count = static_cast<int>(codes.size());
+  if (input->type != GGML_TYPE_F32 || input->ne[0] <= 0 || (input->ne[0] % 32) != 0 ||
+      input->ne[1] < 1 || input->ne[1] > kMxfp8VecColumns || input->ne[2] != 1 ||
+      input->ne[3] != 1) {
+    return nullptr;
+  }
+  Mxfp8SiblingsLayout layout{};
+  layout.rows = input->ne[1];
+  layout.count = count;
+  std::array<ggml_tensor*, GGML_MAX_SRC> list{};
+  for (int i = 0; i < count; ++i) {
+    ggml_tensor* c = codes[static_cast<std::size_t>(i)];
+    ggml_tensor* s = scales[static_cast<std::size_t>(i)];
+    if (!c || !s || c->type != GGML_TYPE_I8 || s->type != GGML_TYPE_I8 ||
+        c->ne[0] != input->ne[0] || c->ne[1] <= 0 || c->ne[2] != 1 || c->ne[3] != 1) {
+      return nullptr;
+    }
+    layout.n[static_cast<std::size_t>(i)] = c->ne[1];
+    list[static_cast<std::size_t>(i)] = c;
+    list[static_cast<std::size_t>(count + i)] = s;
+  }
+  list[static_cast<std::size_t>(2 * count)] = input;
+  const std::uint64_t total_bytes = layout.bytes();
+  if (total_bytes == 0 || (total_bytes % sizeof(float)) != 0 ||
+      total_bytes > static_cast<std::uint64_t>(INT32_MAX)) {
+    return nullptr;
+  }
+  ggml_tensor* node = ggml_custom_4d(
+      context, GGML_TYPE_F32, static_cast<std::int64_t>(total_bytes / sizeof(float)), 1, 1, 1,
+      list.data(), (2 * count) + 1, &LlmpCustomTag, 1, kTagMxfp8Siblings.data());
+  return WithInts(node, {count, static_cast<std::int32_t>(atoms_mask)});
+}
+
+std::expected<void, KernelFailure> CheckMxfp8Siblings(const ggml_tensor* node) {
+  if (!node) return Rejected("null mxfp8_siblings node");
+  const int count = static_cast<int>(LlmpOpInt(node, 0));
+  const auto atoms_mask = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
+  if (count < 2 || count > kMxfp8SiblingsMax) {
+    return Rejected("llmp.mxfp8.mul_mat_vec_siblings requires 2..5 sibling matrices");
+  }
+  if ((atoms_mask >> count) != 0U) {
+    return Rejected("llmp.mxfp8.mul_mat_vec_siblings invalid atoms_mask");
+  }
+  if (auto checked = CheckCustom(node, LlmpOp::kMxfp8Siblings, (2 * count) + 1); !checked) {
+    return checked;
+  }
+  const ggml_tensor* x = node->src[2 * count];
+  if (!Bound(node) || !Bound(x) || AnyEmpty({node, x}) || !AllSane({node, x}) ||
+      !AllCurrent({node, x})) {
+    return Rejected("unbound, empty, or stale mxfp8_siblings operands");
+  }
+  if (!IsF32(x) || !Matrix2d(x) || x->ne[0] <= 0 || (x->ne[0] % 32) != 0 || x->ne[1] < 1 ||
+      x->ne[1] > kMxfp8VecColumns || x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
+      !Aligned(x, 16) || std::cmp_greater(x->nb[1] / sizeof(float), kInt32Max)) {
+    return Rejected("llmp.mxfp8.mul_mat_vec_siblings requires 16B-aligned F32 [K, 1..8]");
+  }
+  Mxfp8SiblingsLayout layout{};
+  layout.rows = x->ne[1];
+  layout.count = count;
+  std::uint64_t total_blocks = 0;
+  for (int i = 0; i < count; ++i) {
+    const ggml_tensor* codes = node->src[i];
+    const ggml_tensor* scales = node->src[count + i];
+    const bool atoms = ((atoms_mask >> i) & 1U) != 0U;
+    if (auto checked = CheckMxfp8Weights(codes, scales, atoms); !checked) {
+      return checked;
+    }
+    if (codes->ne[0] != x->ne[0]) {
+      return Rejected("llmp.mxfp8.mul_mat_vec_siblings sibling K mismatch");
+    }
+    if (!AllCurrent({codes, scales}) || !Disjoint(node, codes, false) ||
+        !Disjoint(node, scales, false)) {
+      return Rejected("llmp.mxfp8.mul_mat_vec_siblings stale view or output overlaps weights");
+    }
+    layout.n[static_cast<std::size_t>(i)] = codes->ne[1];
+    total_blocks += (static_cast<std::uint64_t>(codes->ne[1]) + 3U) / 4U;
+  }
+  if (!Disjoint(node, x, false)) {
+    return Rejected("llmp.mxfp8.mul_mat_vec_siblings output overlaps input");
+  }
+  const std::uint64_t needed = layout.bytes();
+  if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->ne[1] != 1 ||
+      node->ne[2] != 1 || node->ne[3] != 1 || !Aligned(node, 16) || needed == 0 ||
+      (needed % sizeof(float)) != 0 || needed > static_cast<std::uint64_t>(INT32_MAX) ||
+      static_cast<std::uint64_t>(node->ne[0]) * sizeof(float) < needed ||
+      total_blocks > static_cast<std::uint64_t>(INT32_MAX)) {
+    return Rejected("llmp.mxfp8.mul_mat_vec_siblings blob layout or bounds invalid");
   }
   return {};
 }

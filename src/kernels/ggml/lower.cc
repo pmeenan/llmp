@@ -7458,6 +7458,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kSsmOwnersConv:
     case FusedKind::kSsmOwnersScan:
     case FusedKind::kBf16SiblingProducts:
+    case FusedKind::kMxfp8SiblingProducts:
       return true;
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
@@ -9001,6 +9002,41 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       }
       return {};
     }
+    case FusedKind::kMxfp8SiblingProducts: {
+      const std::size_t count = n.nout;
+      if (count < 2 || count > static_cast<std::size_t>(kMxfp8SiblingsMax) || n.nsrc != count + 1) {
+        return Refused("mxfp8_sibling_products arity out of bounds");
+      }
+      std::array<ggml_tensor*, kMxfp8SiblingsMax> codes{};
+      std::array<ggml_tensor*, kMxfp8SiblingsMax> scales{};
+      Mxfp8SiblingsLayout layout{};
+      layout.rows = static_cast<std::int64_t>(desc(count).ne(1));
+      layout.count = static_cast<int>(count);
+      std::uint32_t atoms_mask = 0;
+      for (std::size_t i = 0; i < count; ++i) {
+        codes[i] = Part(n.src[i], format::PartRole::kCodes);
+        scales[i] = Part(n.src[i], format::PartRole::kBlockScales);
+        if (codes[i] == nullptr || scales[i] == nullptr) {
+          return Refused("mxfp8_sibling_products missing codes or scales part");
+        }
+        if (desc(i).format.layout == format::Layout::kScaleAtoms) {
+          atoms_mask |= (std::uint32_t{1} << i);
+        }
+        layout.n[i] = static_cast<std::int64_t>(desc(i).ne(1));
+      }
+      ggml_tensor* blob = Mxfp8Siblings(c_, std::span(codes).first(count),
+                                        std::span(scales).first(count), src(count), atoms_mask);
+      if (!blob) return Refused("mxfp8_sibling_products exceeds storage bounds");
+      Node(blob, id);
+      placed_root_[n.out[0].v] = blob;
+      for (std::size_t i = 0; i < count; ++i) {
+        ggml_tensor* out = TypedView(c_, blob, GGML_TYPE_F32, layout.n[i], layout.rows,
+                                     layout.offset(static_cast<int>(i)));
+        Node(out, id);
+        set(i, out);
+      }
+      return {};
+    }
     case FusedKind::kDupUpAdd: {
       const auto p = n.Params<ir::DupUpParams>();
       ggml_tensor* t = DupUpAdd(c_, src(0), src(1), p.factor_t);
@@ -10463,6 +10499,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         if (&graph == &g_) return true;
         return planned_implementation(graph, n) == kMulMatBf16Siblings;
       }
+      if (n.key == ir::Fused(FusedKind::kMxfp8SiblingProducts)) {
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == kMxfp8SiblingsName;
+      }
       if (n.key != ir::Primitive(n.key.op)) return false;
       if (n.key.op == Op::kPrepare) {
         if (n.nsrc != 1 || n.nout != 1 || !n.src[0].valid() || !n.out[0].valid()) return false;
@@ -11143,7 +11183,8 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kGdnGateProducts) ||
       n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
       n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kGdnChunk) ||
-      n.key == ir::Fused(FusedKind::kBf16SiblingProducts) || SelectedRoutePlane(graph, n) != 0 ||
+      n.key == ir::Fused(FusedKind::kBf16SiblingProducts) ||
+      n.key == ir::Fused(FusedKind::kMxfp8SiblingProducts) || SelectedRoutePlane(graph, n) != 0 ||
       DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
   // In-place stream slot update: when every other reader of r (and its views)
@@ -11358,6 +11399,20 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
         return UINT64_MAX;
       }
       Bf16SiblingsLayout layout{};
+      layout.rows = static_cast<std::int64_t>(rows(count).ne(1));
+      layout.count = static_cast<int>(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        layout.n[i] = static_cast<std::int64_t>(rows(i).ne(1));
+      }
+      return layout.bytes();
+    }
+    if (made.key == ir::Fused(FusedKind::kMxfp8SiblingProducts)) {
+      const std::size_t count = made.nout;
+      if (count < 2 || count > static_cast<std::size_t>(kMxfp8SiblingsMax) ||
+          made.nsrc != count + 1) {
+        return UINT64_MAX;
+      }
+      Mxfp8SiblingsLayout layout{};
       layout.rows = static_cast<std::int64_t>(rows(count).ne(1));
       layout.count = static_cast<int>(count);
       for (std::size_t i = 0; i < count; ++i) {

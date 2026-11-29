@@ -1170,6 +1170,13 @@ LLMP_GGML_RECIPE("llmp.mxfp8.mul_mat_vec", llmp::ir::Primitive(llmp::ir::Op::kMa
                  1, ([](ConstNodes n) { return CheckMxfp8MulMatVec(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8MulMatVec(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.mxfp8.mul_mat_vec_siblings",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kMxfp8SiblingProducts),
+                 "Mxfp8GemvSiblings<columns 1-8, rows 1/2/4, warps 4>: horizontal sibling MXFP8 "
+                 "multi-projection GEMV with PDL (bit-identical to llmp.mxfp8.mul_mat_vec)",
+                 1, ([](ConstNodes n) { return CheckMxfp8Siblings(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8Siblings(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.mxfp8.mul_mat_vec.r1_w4", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "Mxfp8Gemv<columns 1-8, rows 1, warps 4>; ordered F32 sums and PDL; "
                  "GB10 CTA-occupancy preference, all valid K/N; schedule policy v1",

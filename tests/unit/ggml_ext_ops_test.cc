@@ -70,6 +70,7 @@
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
+#include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
@@ -15320,6 +15321,126 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
             << "bf16_siblings bit-exact mismatch case=" << ci << " sibling=" << i
             << " n=" << sc.ns[i] << " rows=" << rows;
       }
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, Mxfp8SiblingsBitExactVsStandalone) {
+  struct SiblingCase {
+    std::int64_t k;
+    std::vector<std::int64_t> ns;
+    std::uint32_t atoms_mask;
+  };
+  const std::vector<SiblingCase> cases = {
+      {.k = 2048, .ns = {512, 256}, .atoms_mask = 0U},
+      {.k = 2048, .ns = {1024, 256, 256}, .atoms_mask = 0b111U},
+      {.k = 1024, .ns = {128, 17, 64, 96, 33}, .atoms_mask = 0b10101U},
+  };
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& sc = cases[ci];
+    const std::size_t m = sc.ns.size();
+    std::vector<ggml_tensor*> codes_list(m, nullptr);
+    std::vector<ggml_tensor*> scales_list(m, nullptr);
+    const std::int64_t blocks = sc.k / 32;
+    for (std::size_t i = 0; i < m; ++i) {
+      const bool atoms = ((sc.atoms_mask >> i) & 1U) != 0U;
+      const auto n = sc.ns[i];
+      std::vector<std::int8_t> codes(static_cast<std::size_t>(sc.k * n));
+      for (std::size_t idx = 0; idx < codes.size(); ++idx) {
+        const auto raw = static_cast<std::uint8_t>((idx * 37U + ci * 13U + i * 7U) & 0x77U);
+        codes[idx] = static_cast<std::int8_t>(raw);
+      }
+      codes_list[i] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, sc.k, n), codes);
+      if (atoms) {
+        const std::uint64_t swiz_bytes = kg::mxfp8::SwizzledScaleBytes(
+            static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(sc.k));
+        std::vector<std::int8_t> swiz(swiz_bytes);
+        for (std::size_t idx = 0; idx < swiz.size(); ++idx) {
+          swiz[idx] = static_cast<std::int8_t>(120 + ((idx + i * 5U) % 15U));
+        }
+        scales_list[i] = Place(
+            ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(swiz_bytes)), swiz);
+      } else {
+        std::vector<std::int8_t> sc_raw(static_cast<std::size_t>(blocks * n));
+        for (std::size_t idx = 0; idx < sc_raw.size(); ++idx) {
+          sc_raw[idx] = static_cast<std::int8_t>(120 + ((idx + i * 3U) % 15U));
+        }
+        scales_list[i] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, blocks, n), sc_raw);
+      }
+    }
+    const std::vector<float> x_all =
+        Normal(34000U + ci * 100U, static_cast<std::size_t>(sc.k * 8), 0.5f);
+    for (const std::int64_t rows : {1, 2, 3, 4, 8}) {
+      std::vector<float> xr(x_all.begin(), x_all.begin() + (sc.k * rows));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, sc.k, rows), xr);
+      ggml_tensor* blob = Place(kg::Mxfp8Siblings(c(), codes_list, scales_list, tx, sc.atoms_mask));
+      ASSERT_NE(blob, nullptr);
+      ASSERT_TRUE(kg::CheckMxfp8Siblings(blob).has_value());
+      Launched(kg::RunMxfp8Siblings(launch(), blob), "mxfp8_siblings");
+      kg::Mxfp8SiblingsLayout layout{};
+      layout.rows = rows;
+      layout.count = static_cast<int>(m);
+      for (std::size_t i = 0; i < m; ++i) layout.n[i] = sc.ns[i];
+      for (std::size_t i = 0; i < m; ++i) {
+        ggml_tensor* view = ggml_view_2d(c(), blob, sc.ns[i], rows,
+                                         static_cast<std::size_t>(sc.ns[i]) * sizeof(float),
+                                         layout.offset(static_cast<int>(i)));
+        view->type = GGML_TYPE_F32;
+        view->nb[0] = sizeof(float);
+        view->nb[1] = static_cast<std::size_t>(sc.ns[i]) * sizeof(float);
+        view->nb[2] = view->nb[1] * static_cast<std::size_t>(rows);
+        view->nb[3] = view->nb[2];
+        view->data = static_cast<char*>(blob->data) + view->view_offs;
+        const auto got = Download(view);
+        const bool atoms = ((sc.atoms_mask >> i) & 1U) != 0U;
+        ggml_tensor* ref = Place(kg::Mxfp8MulMatVec(c(), codes_list[i], scales_list[i], tx, atoms));
+        ASSERT_TRUE(kg::CheckMxfp8MulMatVec(ref).has_value());
+        Launched(kg::RunMxfp8MulMatVec(launch(), ref), "mxfp8_vec_ref");
+        const auto want = Download(ref);
+        ASSERT_EQ(got.size(), want.size());
+        EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0)
+            << "mxfp8_siblings bit-exact mismatch case=" << ci << " sibling=" << i
+            << " n=" << sc.ns[i] << " rows=" << rows;
+      }
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, MulMatBf16VecLargeNWarpPdlMatchesReferenceAndIsRowInvariant) {
+  constexpr std::int64_t k = 2048;
+  constexpr std::int64_t n = 16384;
+  const std::vector<float> wf = Normal(35001U, static_cast<std::size_t>(k * n), 0.05f);
+  std::vector<ggml_bf16_t> wb(wf.size());
+  for (std::size_t i = 0; i < wf.size(); ++i) wb[i] = ggml_fp32_to_bf16(wf[i]);
+  ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, k, n), wb);
+  const std::vector<float> x_all = Normal(35002U, static_cast<std::size_t>(k * 4), 0.5f);
+  std::vector<float> c1_cols;
+  for (std::int64_t col = 0; col < 4; ++col) {
+    std::vector<float> x1(x_all.begin() + col * k, x_all.begin() + (col + 1) * k);
+    ggml_tensor* tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 1), x1);
+    ggml_tensor* dst1 = Place(ggml_mul_mat(c(), tw, tx1));
+    ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst1).has_value());
+    Launched(kg::MulMatBf16Vec(launch(), dst1), "bf16_vec_large_n_c1");
+    const auto got1 = Download(dst1);
+    c1_cols.insert(c1_cols.end(), got1.begin(), got1.end());
+  }
+  ggml_tensor* tx4 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 4), x_all);
+  ggml_tensor* dst4 = Place(ggml_mul_mat(c(), tw, tx4));
+  ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst4).has_value());
+  Launched(kg::MulMatBf16Vec(launch(), dst4), "bf16_vec_large_n_c4");
+  const auto got4 = Download(dst4);
+  ASSERT_EQ(got4.size(), c1_cols.size());
+  EXPECT_EQ(std::memcmp(got4.data(), c1_cols.data(), got4.size() * sizeof(float)), 0)
+      << "bf16_vec large-N warp PDL C1 vs C4 bit-exact mismatch";
+  // Check first 16 rows against FP64 reference.
+  for (std::int64_t col = 0; col < 4; ++col) {
+    for (std::int64_t r = 0; r < 16; ++r) {
+      double acc = 0.0;
+      for (std::int64_t i = 0; i < k; ++i) {
+        acc += static_cast<double>(ggml_bf16_to_fp32(wb[static_cast<std::size_t>(r * k + i)])) *
+               static_cast<double>(x_all[static_cast<std::size_t>(col * k + i)]);
+      }
+      EXPECT_NEAR(got4[static_cast<std::size_t>(col * n + r)], static_cast<float>(acc), 1e-3f);
     }
   }
 }

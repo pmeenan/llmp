@@ -1632,12 +1632,11 @@ __device__ __forceinline__ Mxfp8Block32 LoadMxfp8Block32(const std::uint8_t* ptr
 // weights are read. (x and y are not __restrict__: PDL and restrict are
 // mutually exclusive, GGML's GGML_CUDA_RESTRICT.)
 template <int kColumns, int kRows, int kWarps>
-__global__ void __launch_bounds__(kWarps * 32, (kWarps == 4 && kColumns <= 4 ? 4 : 1))
-    Mxfp8Gemv(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-              const float* x, float* y, int n, int k, int x_stride, bool atoms) {
+__device__ __forceinline__ void Mxfp8GemvBody(const std::uint8_t* __restrict__ codes,
+                                              const std::uint8_t* __restrict__ scales,
+                                              const float* x, float* y, int n, int k, int x_stride,
+                                              bool atoms, int row0) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
-  const int row0 =
-      ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
   if (row0 >= n) {
     return;
   }
@@ -1827,6 +1826,48 @@ __global__ void __launch_bounds__(kWarps * 32, (kWarps == 4 && kColumns <= 4 ? 4
       }
     }
   }
+}
+
+template <int kColumns, int kRows, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32, (kWarps == 4 && kColumns <= 4 ? 4 : 1))
+    Mxfp8Gemv(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
+              const float* x, float* y, int n, int k, int x_stride, bool atoms) {
+  const int row0 =
+      ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
+  Mxfp8GemvBody<kColumns, kRows, kWarps>(codes, scales, x, y, n, k, x_stride, atoms, row0);
+}
+
+struct Mxfp8SiblingDesc {
+  const std::uint8_t* codes;
+  const std::uint8_t* scales;
+  float* dst;
+  int n;
+  int block_start;
+  int atoms;
+};
+
+struct Mxfp8SiblingsKernelParams {
+  Mxfp8SiblingDesc items[kMxfp8SiblingsMax];
+  int count;
+};
+
+template <int kColumns, int kRows, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32, (kWarps == 4 && kColumns <= 4 && kRows <= 2
+                                                    ? 4
+                                                    : (kWarps == 4 && kColumns <= 2 ? 3 : 2)))
+    Mxfp8GemvSiblings(__grid_constant__ const Mxfp8SiblingsKernelParams params, const float* x,
+                      int k, int x_stride) {
+  const int bid = static_cast<int>(blockIdx.x);
+  int sib = 0;
+#pragma unroll
+  for (int i = 1; i < kMxfp8SiblingsMax; ++i) {
+    if (i < params.count && bid >= params.items[i].block_start) sib = i;
+  }
+  const Mxfp8SiblingDesc& d = params.items[sib];
+  const int local_bid = bid - d.block_start;
+  const int row0 = ((local_bid * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
+  Mxfp8GemvBody<kColumns, kRows, kWarps>(d.codes, d.scales, x, d.dst, d.n, k, x_stride,
+                                         d.atoms != 0, row0);
 }
 
 // Mxfp8Gemv's wide form, for a wave's shared products of 9 to kColumns
@@ -2479,6 +2520,106 @@ std::expected<void, KernelFailure> RunMxfp8MulMatVec(LaunchContext& launch, ggml
         } else {
           LaunchGemvWideColumns<16>(node, stream);
         }
+        break;
+    }
+  });
+}
+
+namespace {
+
+template <int kColumns, int kRows, int kWarps>
+void LaunchMxfp8SiblingsSchedule(const ggml_tensor* node, cudaStream_t stream) {
+  const int count = static_cast<int>(LlmpOpInt(node, 0));
+  const auto atoms_mask = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
+  const ggml_tensor* x = node->src[2 * count];
+  const int k = static_cast<int>(x->ne[0]);
+  const int x_stride = static_cast<int>(x->nb[1] / sizeof(float));
+  const int per_block = kWarps * kRows;
+  Mxfp8SiblingsLayout layout{};
+  layout.rows = x->ne[1];
+  layout.count = count;
+  Mxfp8SiblingsKernelParams params{};
+  params.count = count;
+  auto* base = static_cast<std::uint8_t*>(node->data);
+  int block_cursor = 0;
+  for (int i = 0; i < count; ++i) {
+    const ggml_tensor* codes = node->src[i];
+    const ggml_tensor* scales = node->src[count + i];
+    const int n = static_cast<int>(codes->ne[1]);
+    layout.n[static_cast<std::size_t>(i)] = n;
+    params.items[i] = Mxfp8SiblingDesc{
+        .codes = static_cast<const std::uint8_t*>(codes->data),
+        .scales = static_cast<const std::uint8_t*>(scales->data),
+        .dst = reinterpret_cast<float*>(base + layout.offset(i)),
+        .n = n,
+        .block_start = block_cursor,
+        .atoms = (((atoms_mask >> i) & 1U) != 0U) ? 1 : 0,
+    };
+    block_cursor += (n + per_block - 1) / per_block;
+  }
+  const dim3 grid(static_cast<unsigned>(block_cursor));
+  ggml_cuda_kernel_launch(Mxfp8GemvSiblings<kColumns, kRows, kWarps>,
+                          ggml_cuda_kernel_launch_params(grid, dim3(kWarps * 32), 0, stream),
+                          params, static_cast<const float*>(x->data), k, x_stride);
+}
+
+template <int kColumns>
+void LaunchMxfp8SiblingsForCols(const ggml_tensor* node, cudaStream_t stream, std::uint64_t total_n,
+                                std::uint64_t sms) {
+  if constexpr (kColumns == 1) {
+    LaunchMxfp8SiblingsSchedule<kColumns, 1, 4>(node, stream);
+  } else if constexpr (kColumns <= 4) {
+    if (sms > 0 && total_n <= sms * 4U) {
+      LaunchMxfp8SiblingsSchedule<kColumns, 1, 4>(node, stream);
+    } else if (sms > 0 && total_n <= sms * 16U) {
+      LaunchMxfp8SiblingsSchedule<kColumns, 2, 4>(node, stream);
+    } else {
+      LaunchMxfp8SiblingsSchedule<kColumns, 4, 4>(node, stream);
+    }
+  } else {
+    LaunchMxfp8SiblingsSchedule<kColumns, 2, 4>(node, stream);
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunMxfp8Siblings(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckMxfp8Siblings(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const int count = static_cast<int>(LlmpOpInt(node, 0));
+    const ggml_tensor* x = node->src[2 * count];
+    std::uint64_t total_n = 0;
+    for (int i = 0; i < count; ++i) {
+      total_n += static_cast<std::uint64_t>(node->src[i]->ne[1]);
+    }
+    const auto sms = static_cast<std::uint64_t>(ggml_cuda_info().devices[context.device].nsm);
+    cudaStream_t stream = context.stream();
+    switch (x->ne[1]) {
+      case 1:
+        LaunchMxfp8SiblingsForCols<1>(node, stream, total_n, sms);
+        break;
+      case 2:
+        LaunchMxfp8SiblingsForCols<2>(node, stream, total_n, sms);
+        break;
+      case 3:
+        LaunchMxfp8SiblingsForCols<3>(node, stream, total_n, sms);
+        break;
+      case 4:
+        LaunchMxfp8SiblingsForCols<4>(node, stream, total_n, sms);
+        break;
+      case 5:
+        LaunchMxfp8SiblingsForCols<5>(node, stream, total_n, sms);
+        break;
+      case 6:
+        LaunchMxfp8SiblingsForCols<6>(node, stream, total_n, sms);
+        break;
+      case 7:
+        LaunchMxfp8SiblingsForCols<7>(node, stream, total_n, sms);
+        break;
+      default:
+        LaunchMxfp8SiblingsForCols<8>(node, stream, total_n, sms);
         break;
     }
   });

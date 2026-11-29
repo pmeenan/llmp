@@ -337,6 +337,10 @@ LLMP_FUSED(kPreparedProducts, "prepared_products", sizeof(ProductParams), 2, 5, 
 // F32 input x, lowered into a single vector-product launch (Track 2CH).
 LLMP_FUSED(kBf16SiblingProducts, "bf16_sibling_products", sizeof(ProductParams), 3, 9, InferFused,
            ValidateNone, kFixed, kWhole, true, DecomposePreparedProducts, kDecomposition, 0, -1, -1)
+// (w0, w1, ..., w_{M-1}, x): 2..5 MXFP8 sibling products wi · x sharing one
+// F32 input x, lowered into a single vector-product launch (Track 2DF).
+LLMP_FUSED(kMxfp8SiblingProducts, "mxfp8_sibling_products", sizeof(ProductParams), 3, 6, InferFused,
+           ValidateNone, kFixed, kWhole, true, DecomposePreparedProducts, kDecomposition, 0, -1, -1)
 
 // (x, w, z): NormGateParams: rms_norm(x) · w · sigmoid(z) or SiLU(z)
 LLMP_FUSED(kNormGate, "norm_gate", sizeof(NormGateParams), 3, 3, InferFused, ValidateNone, kFixed,
