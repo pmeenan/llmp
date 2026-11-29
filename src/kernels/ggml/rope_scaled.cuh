@@ -158,9 +158,19 @@ __global__ void __launch_bounds__(128)
   const int n4 = static_cast<int>(ne0 >> 2);
 
   float sum = 0.0f;
-  for (int i = tid; i < n4; i += 128) {
-    const float4 v = x4[i];
-    sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  float4 cached_x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const bool single_pass = (n4 <= 128);
+  if (single_pass) {
+    if (tid < n4) {
+      cached_x = x4[tid];
+      sum = cached_x.x * cached_x.x + cached_x.y * cached_x.y + cached_x.z * cached_x.z +
+            cached_x.w * cached_x.w;
+    }
+  } else {
+    for (int i = tid; i < n4; i += 128) {
+      const float4 v = x4[i];
+      sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
@@ -169,7 +179,7 @@ __global__ void __launch_bounds__(128)
   const float total = warp_sum[0] + warp_sum[1] + warp_sum[2] + warp_sum[3];
   const float norm_scale = rsqrtf((total / static_cast<float>(ne0)) + eps);
   for (int i = tid; i < n4; i += 128) {
-    const float4 xv = x4[i];
+    const float4 xv = single_pass ? cached_x : x4[i];
     const float4 wv = w4[i];
     s4[i] = make_float4(norm_scale * xv.x * wv.x, norm_scale * xv.y * wv.y,
                         norm_scale * xv.z * wv.z, norm_scale * xv.w * wv.w);
@@ -178,11 +188,22 @@ __global__ void __launch_bounds__(128)
 
   const int pairs = n_dims / 2;
   const int active_pairs = rotated_dims >= 0 ? rotated_dims / 2 : pairs;
-  for (int c = tid; c < static_cast<int>(ne0); c += 128) {
-    const int relative = c - n_offs;
-    if (relative < 0 || relative >= n_dims ||
-        (neox ? relative % pairs : relative / 2) >= active_pairs) {
-      dst_row[c] = s_row[c];
+  const bool dst_vec4 = (reinterpret_cast<std::uintptr_t>(dst_row) & 15U) == 0U;
+  if (dst_vec4 && (n_offs & 3) == 0 && (n_dims & 3) == 0 && active_pairs == pairs) {
+    auto* dst4 = reinterpret_cast<float4*>(dst_row);
+    for (int i = tid; i < n4; i += 128) {
+      const int c = i << 2;
+      if (c < n_offs || c >= n_offs + n_dims) {
+        dst4[i] = s4[i];
+      }
+    }
+  } else {
+    for (int c = tid; c < static_cast<int>(ne0); c += 128) {
+      const int relative = c - n_offs;
+      if (relative < 0 || relative >= n_dims ||
+          (neox ? relative % pairs : relative / 2) >= active_pairs) {
+        dst_row[c] = s_row[c];
+      }
     }
   }
   const float pos = static_cast<float>(pos_data[i2]);

@@ -150,8 +150,8 @@ const execution::OperandFormat* Operand(const execution::CapabilityQuery& q, std
 std::uint16_t Q8VectorPriority(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  return q.arch >= 80 && q.rows <= 4 && w && x && w->ne[2] == 1 && w->ne[3] == 1 &&
-                 x->ne[2] == 1 && x->ne[3] == 1
+  return q.arch >= 80 && q.rows <= 4 && w && x && w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 &&
+                 x->ne[3] == 1
              ? 16
              : 3;
 }
@@ -258,16 +258,15 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
       return false;
   }
   const bool bf16_y_ok =
-      w != nullptr &&
-      ((w->encoding == Encoding::kAffine &&
-        (w->layout == Layout::kSplit || w->layout == Layout::kPermutedSplit) &&
-        !w->params.f16_activations && !w->params.tensor_scale) ||
-       (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm && q.arch >= 80 &&
-        !w->params.f16_activations) ||
-       (q.arch >= 80 && w->encoding == Encoding::kNvfp4 &&
-        (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms) &&
-        !w->params.f16_activations && q.rows >= kDequantGemmMinRows &&
-        (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
+      w != nullptr && ((w->encoding == Encoding::kAffine &&
+                        (w->layout == Layout::kSplit || w->layout == Layout::kPermutedSplit) &&
+                        !w->params.f16_activations && !w->params.tensor_scale) ||
+                       (w->layout == Layout::kGgmlNvfp4Blocks && kGgmlNvfp4DequantGemm &&
+                        q.arch >= 80 && !w->params.f16_activations) ||
+                       (q.arch >= 80 && w->encoding == Encoding::kNvfp4 &&
+                        (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms) &&
+                        !w->params.f16_activations && q.rows >= kDequantGemmMinRows &&
+                        (w->ne[0] == 0 || (w->ne[0] % 64) == 0)));
   if (bf16_y && !bf16_y_ok) return false;
   const bool bf16_io = (x != nullptr && x->encoding == Encoding::kBF16) || bf16_y;
   if (!bf16_io && q.rows < kDequantGemmMinRows) return false;
@@ -437,6 +436,15 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
     if (glu) {
       const bool bf16_glu = (Plain == &AcceptsFp4Plain || Plain == &AcceptsFp8Plain) &&
                             gate != nullptr && gate->encoding == Encoding::kBF16;
+      const bool strided_head_gate =
+          Plain == &AcceptsFp8Plain && gate != nullptr && up != nullptr && dense_f32(*up) &&
+          gate->encoding == Encoding::kF32 && gate->layout == Layout::kDense && gate->ne[0] != 0 &&
+          gate->ne[0] != up->ne[0] && gate->ne[0] % fp8::kGroup == 0 && gate->ne[3] == 1 &&
+          up->ne[2] == 1 && up->ne[3] == 1 && gate->ne[0] * gate->ne[1] == up->ne[0] &&
+          gate->ne[2] == up->ne[1] && gate->memory && gate->memory->nb[0] == 4 &&
+          gate->memory->nb[1] >= gate->ne[0] * 4 && gate->memory->nb[1] % 16 == 0 &&
+          gate->memory->nb[2] % 16 == 0 &&
+          (gate->ne[2] <= 1 || gate->memory->nb[2] >= gate->ne[1] * gate->memory->nb[1]);
       if (bf16_glu) {
         if (!dense_bf16(*gate) || up == nullptr || !dense_bf16(*up) ||
             (gate->ne[0] && up->ne != gate->ne))
@@ -451,6 +459,14 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
               mem->nb[2] = mem->nb[2] * 2;
               mem->nb[3] = mem->nb[3] * 2;
             }
+          }
+        }
+      } else if (strided_head_gate) {
+        // Rewrite product's gate operand to match `up` (2D contiguous F32) for Plain() checks.
+        for (std::size_t i = 0; i < count; ++i) {
+          if (operands[i].operand == 1) {
+            operands[i] = *up;
+            operands[i].operand = 1;
           }
         }
       } else if (up == nullptr || !dense_f32(*up) || (gate && gate->ne[0] && up->ne != gate->ne)) {
@@ -685,6 +701,41 @@ bool AcceptsRmsNormPrepare(const execution::CapabilityQuery& q) {
   return true;
 }
 bool AcceptsRmsNormPrepareFp8(const execution::CapabilityQuery& q) {
+  const auto* w0 = Operand(q, 2);
+  const auto* w1 = Operand(q, 3);
+  if (w0 != nullptr || w1 != nullptr) {
+    if (w0 == nullptr || w1 == nullptr || q.arch < 80 || q.rows < 64) return false;
+    if (q.params.size() >= sizeof(ir::NormPrepareParams)) {
+      ir::NormPrepareParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.emit_norm || p.norm_bf16) return false;
+    }
+    const auto* y0 = Operand(q, execution::kOutputOperand + 1);
+    const auto* y1 = Operand(q, execution::kOutputOperand + 2);
+    const auto ok_w = [&](const execution::OperandFormat& w) {
+      return w.encoding == Encoding::kBF16 && w.layout == Layout::kDense && Packed(w, 2) &&
+             w.ne[0] == q.k && w.ne[1] > 0 && w.ne[1] % 8 == 0 && w.ne[2] == 1 && w.ne[3] == 1;
+    };
+    const auto ok_y = [&](const execution::OperandFormat* y, std::uint64_t n) {
+      return y == nullptr || y->ne[0] == 0 ||
+             (y->encoding == Encoding::kF32 && y->layout == Layout::kDense && Packed(*y, 4) &&
+              y->ne == std::array{n, q.rows, std::uint64_t{1}, std::uint64_t{1}});
+    };
+    if (!ok_w(*w0) || !ok_w(*w1) || w0->ne[1] + w1->ne[1] > 128 || !ok_y(y0, w0->ne[1]) ||
+        !ok_y(y1, w1->ne[1]))
+      return false;
+    // Validate base (x, norm_w, payload) by stripping extra operands.
+    auto base_q = q;
+    std::array<execution::OperandFormat, 4> base_ops{};
+    std::size_t cnt = 0;
+    for (const auto& o : q.operands) {
+      if (o.operand == 0 || o.operand == 1 || o.operand == execution::kOutputOperand) {
+        if (cnt < base_ops.size()) base_ops[cnt++] = o;
+      }
+    }
+    base_q.operands = std::span(base_ops).first(cnt);
+    return AcceptsRmsNormPrepare<&Fp8Payload, &execution::kDeclaredFp8Inputs>(base_q);
+  }
   return AcceptsRmsNormPrepare<&Fp8Payload, &execution::kDeclaredFp8Inputs>(q);
 }
 bool AcceptsRmsNormPrepareFp4(const execution::CapabilityQuery& q) {
@@ -1113,9 +1164,9 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
        up->params.symmetric != gate->params.symmetric))
     return false;
   const DecoderId gate_decoder =
-      is_mxfp8 ? (gate->layout == Layout::kScaleAtoms ? DecoderId::kMxfp8Atoms
-                                                      : DecoderId::kMxfp8Split)
-               : DecoderId::kAffineSplit;
+      is_mxfp8
+          ? (gate->layout == Layout::kScaleAtoms ? DecoderId::kMxfp8Atoms : DecoderId::kMxfp8Split)
+          : DecoderId::kAffineSplit;
   if (!is_nvfp4 && ids->ne[1] < kGroupedGluMinRows &&
       GroupedVectorRows(gate_decoder, static_cast<std::uint32_t>(gate->ne[0])) == 0)
     return false;
@@ -1464,13 +1515,12 @@ Declared Declare(const Bound& b) {
       d.rule_count = 2;
       break;
     case Template::kGroupedGlu:
-      d.rules = {
-          WeightRule(0, b.gate), WeightRule(1, b.gate),
-          DenseRule(2, (b.gate == DecoderId::kAffineSplit || b.gate == DecoderId::kNvfp4Split ||
-                        b.gate == DecoderId::kNvfp4Atoms)
-                           ? std::span<const Encoding>(kF32OrBf16)
-                           : std::span<const Encoding>(kF32)),
-          DenseRule(3, kI32)};
+      d.rules = {WeightRule(0, b.gate), WeightRule(1, b.gate),
+                 DenseRule(2, (b.gate == DecoderId::kAffineSplit ||
+                               b.gate == DecoderId::kNvfp4Split || b.gate == DecoderId::kNvfp4Atoms)
+                                  ? std::span<const Encoding>(kF32OrBf16)
+                                  : std::span<const Encoding>(kF32)),
+                 DenseRule(3, kI32)};
       d.rule_count = 4;
       break;
     case Template::kCount:

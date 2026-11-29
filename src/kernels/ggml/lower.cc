@@ -2688,7 +2688,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
                                               implementation.name.contains(".sibling")));
   const bool dual_norm = (n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8) ||
                           n.key == ir::Fused(FusedKind::kRmsNormPrepareFp4)) &&
-                         n.nout == 2;
+                         (n.nout == 2 || n.nout == 3);
   const bool multi_separate = dual_norm || separate_products;
   if ((!paired && !multi_separate && n.nout != 1) || n.nsrc > GGML_MAX_SRC)
     return Refused("unsupported selected-source output count");
@@ -5557,6 +5557,17 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             wanted[i + 1][0]->src[0] == lead && dead_tensor(lead, wanted[i + 1][0]) &&
             !overlaps(wanted[i + 1][1], lsrc, false)) {
           wanted[i + 1][0]->src[0] = lsrc;
+          if (i + 2 < plan_.steps.size() && !consumed[i + 2] && same_context(i, i + 2) &&
+              (registry_.at(plan_.steps[i + 2].implementation).name == kRopeName ||
+               registry_.at(plan_.steps[i + 2].implementation).name == kRopeExtName) &&
+              wanted[i + 2].size() == 1 && mul_dead(i + 1, wanted[i + 1][1], wanted[i + 2][0]) &&
+              RmsNormMulRopeScaledPairs(wanted[i + 1][0], wanted[i + 1][1], wanted[i + 2][0]) &&
+              !overlaps(wanted[i + 2][0], lsrc, false)) {
+            const std::array origins{i, i + 1, i + 2};
+            std::vector<ggml_tensor*> nodes{wanted[i + 1][0], wanted[i + 1][1], wanted[i + 2][0]};
+            if (auto e = emit(kRmsNormMulRopeScaledName, std::move(nodes), origins); !e) return e;
+            continue;
+          }
           const std::array origins{i, i + 1};
           std::vector<ggml_tensor*> nodes{wanted[i + 1][0], wanted[i + 1][1]};
           if (auto e = emit(kRmsNormMulFused, std::move(nodes), origins); !e) return e;

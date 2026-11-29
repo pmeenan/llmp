@@ -137,6 +137,10 @@ struct Product {
   // + c (rows at c_stride floats, apart from y), added in the epilogue.
   const float* up = nullptr;
   std::uint64_t up_stride = 0;
+  // Optional 3D interleaved head layout for F32 GLU gate (`x`): [x_head_dim, heads, rows]
+  // with head pitch x_head_stride (floats) and row pitch x_stride (floats).
+  std::uint32_t x_head_dim = 0;
+  std::uint64_t x_head_stride = 0;
   ir::GluParams glu{};
   const float* c = nullptr;
   std::uint64_t c_stride = 0;
@@ -291,6 +295,13 @@ Status RunRmsNormFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_
                             const float* weight, float eps, std::uint64_t k, void* payload,
                             std::uint64_t payload_bytes, void* normed, bool norm_bf16,
                             Stream stream);
+// Fused rms_norm(x, eps) * weight + RunFp8Prepare + two small BF16 linear
+// projections (e.g. GDN alpha/beta) without materializing normed BF16 rows.
+Status RunRmsNormFp8PrepareBf16Projs(const float* x, std::uint64_t rows, std::uint64_t x_stride,
+                                     const float* weight, float eps, std::uint64_t k, void* payload,
+                                     std::uint64_t payload_bytes, const void* w0, std::uint64_t n0,
+                                     const void* w1, std::uint64_t n1, float* y0, float* y1,
+                                     Stream stream);
 
 // Prefill-sized NVFP4 products of a weight whose checkpoint declares FP4
 // activations (format::EncodingParams::fp4_inputs with its tensor scale, in

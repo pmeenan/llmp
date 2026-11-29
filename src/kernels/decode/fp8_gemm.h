@@ -101,7 +101,8 @@ enum class GluForm : std::uint8_t {
 };
 int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
                 std::uint64_t gate_stride, const float* up, std::uint64_t up_stride,
-                std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream);
+                std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream,
+                std::uint32_t gate_head_dim = 0, std::uint64_t gate_head_stride = 0);
 // Same as GluQuantize over BF16 gate and up (16-byte aligned, strides in BF16
 // elements, multiples of 8).
 int GluQuantizeBf16(GluForm form, float limit, float alpha, const void* gate,
@@ -116,6 +117,15 @@ int GluQuantizeBf16(GluForm form, float limit, float alpha, const void* gate,
 int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight, float eps,
                     std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* normed,
                     bool norm_bf16, void* stream);
+
+// Fused rms_norm(x, eps) * weight -> E4M3 codes/scales + two small BF16
+// linear projections y0 = normed_bf16 @ w0^T, y1 = normed_bf16 @ w1^T without
+// materializing normed_bf16 in global memory. Requires k % 128 == 0,
+// n0 > 0, n1 > 0, n0 % 8 == 0, n1 % 8 == 0, n0 + n1 <= 128, and SM >= 80.
+int RmsNormQuantizeBf16Projs(const float* x, std::uint64_t x_stride, const float* weight, float eps,
+                             std::uint32_t rows, std::uint32_t k, void* codes, float* scales,
+                             const void* w0, std::uint32_t n0, const void* w1, std::uint32_t n1,
+                             float* y0, float* y1, void* stream);
 
 }  // namespace llmp::kernels::decode::fp8
 

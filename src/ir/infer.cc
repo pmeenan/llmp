@@ -772,6 +772,28 @@ Out InferRmsNormPrepareFp8(const Ctx& c) {
   r.out[0] = Fresh(S(bytes), Encoding::kU8);
   r.float_result[0] = false;
   r.nout = 1;
+  if (c.src(2) != nullptr || c.src(3) != nullptr) {
+    LLMP_TRY(Want(c.src(2) != nullptr && c.src(3) != nullptr && !p.emit_norm && !p.norm_bf16, c,
+                  "rms_norm_prepare_fp8 with BF16 projections requires 2 weights and "
+                  "emit_norm=false"));
+    const auto& w0 = *c.src(2);
+    const auto& w1 = *c.src(3);
+    LLMP_TRY(Want(w0.format.encoding == Encoding::kBF16 &&
+                      w0.format.layout == format::Layout::kDense && IsContiguous(w0) &&
+                      w0.ne(0) == x.ne(0) && w0.ne(1) > 0 && w0.ne(2) == 1 && w0.ne(3) == 1 &&
+                      w1.format.encoding == Encoding::kBF16 &&
+                      w1.format.layout == format::Layout::kDense && IsContiguous(w1) &&
+                      w1.ne(0) == x.ne(0) && w1.ne(1) > 0 && w1.ne(2) == 1 && w1.ne(3) == 1,
+                  c,
+                  "rms_norm_prepare_fp8 extra projections require contiguous 2D BF16 weights "
+                  "matching K"));
+    r.out[1] = Fresh(S(w0.ne(1), x.ne(1)), Encoding::kF32);
+    r.float_result[1] = true;
+    r.out[2] = Fresh(S(w1.ne(1), x.ne(1)), Encoding::kF32);
+    r.float_result[2] = true;
+    r.nout = 3;
+    return r;
+  }
   if (p.emit_norm) {
     r.out[1] = Fresh(x.shape(), p.norm_bf16 ? Encoding::kBF16 : Encoding::kF32);
     r.float_result[1] = true;

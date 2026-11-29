@@ -2696,6 +2696,8 @@ struct RmsNormPrepareDetail final : MatchDetail {
   NodeId norm_id{};
   NodeId prep_id{};
   std::vector<NodeId> bf16_convs;
+  std::array<NodeId, 2> bf16_projs{};
+  bool fused_bf16_projs = false;
 };
 
 template <const RmsNormPrepareKind& K>
@@ -2762,6 +2764,91 @@ std::optional<Match> RmsNormPrepareMatch(const MatchContext& c, NodeId anchor) {
     // Verify no write clash on x or w before bf16_convs (the norm runs at norm_id).
     norm_bf16 = true;
   }
+  // If every reader of the BF16-converted norm output is one of exactly two
+  // small BF16 MatMuls (e.g. GDN alpha/beta, N0+N1 <= 128, prefill rows >= 64),
+  // fuse them into kRmsNormPrepareFp8 so the 40 MB BF16 normed buffer is never
+  // written or read.
+  if (K.fused == FusedKind::kRmsNormPrepareFp8 && norm_bf16 && xd.ne(1) >= 64) {
+    std::vector<NodeId> projs;
+    bool ok = true;
+    for (const NodeId conv_id : bf16_convs) {
+      const TensorId ct = c.node(conv_id).out[0];
+      if (c.external(ct)) {
+        ok = false;
+        break;
+      }
+      for (const NodeId r : c.readers(ct)) {
+        const auto& rn = c.node(r);
+        if (c.taken(r) || rn.key != Prim(Op::kMatMul) || rn.nsrc != 2 || rn.src[1] != ct) {
+          ok = false;
+          break;
+        }
+        const auto rp = rn.Params<ir::ProductParams>();
+        if ((rp.accumulate != ir::Accumulate::kDefault && rp.accumulate != ir::Accumulate::kF32) ||
+            rp.hint != ir::ProductHint::kNone || rp.arithmetic == ir::ProductArithmetic::kTf32F32) {
+          ok = false;
+          break;
+        }
+        const auto& rw = c.tensor(rn.src[0]);
+        const auto& ro = c.tensor(rn.out[0]);
+        if (rw.format.encoding != format::Encoding::kBF16 ||
+            rw.format.layout != format::Layout::kDense || !ir::IsContiguous(rw) ||
+            rw.ne(0) != xd.ne(0) || rw.ne(1) == 0 || rw.ne(1) % 8 != 0 || rw.ne(2) != 1 ||
+            rw.ne(3) != 1 || ro.format.encoding != format::Encoding::kF32 ||
+            ro.format.layout != format::Layout::kDense || !ir::IsContiguous(ro) ||
+            c.graph().producer(rn.src[0]) >= norm_id) {
+          ok = false;
+          break;
+        }
+        projs.push_back(r);
+      }
+      if (!ok) break;
+    }
+    if (ok && projs.size() == 2 && projs[0] != projs[1]) {
+      const auto& p0 = c.node(projs[0]);
+      const auto& p1 = c.node(projs[1]);
+      const TensorId w0 = p0.src[0];
+      const TensorId w1 = p1.src[0];
+      const auto& w0d = c.tensor(w0);
+      const auto& w1d = c.tensor(w1);
+      const NodeId max_p = std::max(projs[0], projs[1]);
+      bool write_clash = false;
+      for (std::uint32_t i = norm_id.v + 1; i < max_p.v; ++i) {
+        ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
+          if (root == c.graph().root(x) || root == c.graph().root(w) ||
+              root == c.graph().root(w0) || root == c.graph().root(w1))
+            write_clash = true;
+        });
+        if (write_clash) break;
+      }
+      if (!write_clash && w0d.ne(1) + w1d.ne(1) <= 128) {
+        const ir::NormPrepareParams projs_params{
+            .eps = norm.Params<ir::NormParams>().eps, .emit_norm = false, .norm_bf16 = false};
+        const std::array<const ir::TensorDesc*, 4> src4{&xd, &wd, &w0d, &w1d};
+        const std::array<const ir::TensorDesc*, 3> out3{&c.tensor(payload), &c.tensor(p0.out[0]),
+                                                        &c.tensor(p1.out[0])};
+        if (c.view().NextCandidate(ir::Fused(K.fused), src4, out3, ir::ToBytes(projs_params),
+                                   std::nullopt)) {
+          Match mp;
+          mp.nodes = {norm_id, anchor, projs[0], projs[1]};
+          mp.nodes.insert(mp.nodes.end(), bf16_convs.begin(), bf16_convs.end());
+          std::ranges::sort(mp.nodes);
+          if (KeepsOrder(c, mp)) {
+            auto detail = std::make_shared<RmsNormPrepareDetail>();
+            detail->norm_id = norm_id;
+            detail->prep_id = anchor;
+            detail->bf16_convs = bf16_convs;
+            detail->bf16_projs = {projs[0], projs[1]};
+            detail->fused_bf16_projs = true;
+            mp.sources = {x, w, w0, w1};
+            mp.params = ir::ToBytes(projs_params);
+            mp.detail = std::move(detail);
+            return mp;
+          }
+        }
+      }
+    }
+  }
   const ir::NormPrepareParams params{
       .eps = norm.Params<ir::NormParams>().eps, .emit_norm = emit_norm, .norm_bf16 = norm_bf16};
   ir::TensorDesc norm_out = c.tensor(y);
@@ -2814,6 +2901,19 @@ void RmsNormPrepareRewrite(RewriteContext& c, const Match& m, std::size_t index)
   ContextOf(c, norm);
   ir::NormPrepareParams params{};
   std::memcpy(&params, m.params.data(), sizeof(params));
+  if (detail.fused_bf16_projs) {
+    const std::array source{c.Map(m.sources[0]), c.Map(m.sources[1]), c.Map(m.sources[2]),
+                            c.Map(m.sources[3])};
+    const auto outs = c.builder().FusedBytes(K.fused, source, m.params, {});
+    c.Set(prep.out[0], outs[0]);
+    c.Set(c.original().node(detail.bf16_projs[0]).out[0], outs[1]);
+    c.Set(c.original().node(detail.bf16_projs[1]).out[0], outs[2]);
+    c.Set(norm.out[0], c.Map(m.sources[0]));
+    for (const NodeId conv_id : detail.bf16_convs) {
+      c.Set(c.original().node(conv_id).out[0], c.Map(m.sources[0]));
+    }
+    return;
+  }
   const std::array source{c.Map(m.sources[0]), c.Map(m.sources[1])};
   const auto outs = c.builder().FusedBytes(K.fused, source, m.params, {});
   c.Set(prep.out[0], outs[0]);
@@ -3733,6 +3833,39 @@ std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
       return std::nullopt;
     params = ir::GluParams{.kind = ir::GluKind::kSigmoidMul};
     prefix = {sig, glu};
+    // If `gate` is a Cont of a 3D strided F32 head view [vd, heads, rows]
+    // (e.g. interleaved Q+gate projection), try absorbing Cont directly so
+    // fp8_glu_gemm reads the strided gate without a D2D copy.
+    if (const NodeId cont_id = c.graph().producer(gate);
+        cont_id.valid() && !c.taken(cont_id) && c.node(cont_id).key == Prim(Op::kCont) &&
+        c.OnlyReader(gate) == sig && c.node(cont_id).nsrc == 1) {
+      const TensorId raw_gate = c.node(cont_id).src[0];
+      const auto& rgd = c.tensor(raw_gate);
+      const auto& ud = c.tensor(up);
+      if (rgd.format.encoding == format::Encoding::kF32 &&
+          rgd.format.layout == format::Layout::kDense && !ir::IsContiguous(rgd) && rgd.ne(3) == 1 &&
+          ud.ne(2) == 1 && ud.ne(3) == 1 && rgd.ne(0) > 0 && rgd.ne(0) * rgd.ne(1) == ud.ne(0) &&
+          rgd.ne(2) == ud.ne(1) && rgd.nb[0] == sizeof(float) &&
+          rgd.nb[1] >= rgd.ne(0) * sizeof(float) && rgd.nb[1] % 16 == 0 && rgd.nb[2] % 16 == 0 &&
+          (rgd.ne(2) <= 1 || rgd.nb[2] >= rgd.ne(1) * rgd.nb[1]) &&
+          c.graph().root(raw_gate) != c.graph().root(up)) {
+        const auto residual = ResidualOf(c, p.out[0]);
+        if (residual) {
+          std::vector<NodeId> nodes{cont_id, sig, glu, anchor, residual->add};
+          const std::array sources{p.src[0], raw_gate, up, residual->b};
+          if (auto m = Fusion(c, nodes, sources, params);
+              m && Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources,
+                               c.node(residual->add).outputs(), m->params))
+            return m;
+        }
+        std::vector<NodeId> nodes{cont_id, sig, glu, anchor};
+        const std::array sources{p.src[0], raw_gate, up};
+        if (auto m = Fusion(c, nodes, sources, params);
+            m &&
+            Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources, p.outputs(), m->params))
+          return m;
+      }
+    }
   } else {
     return std::nullopt;
   }

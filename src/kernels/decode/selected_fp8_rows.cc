@@ -240,14 +240,21 @@ constexpr NormKind kNormFp4{Template::kRmsNormPrepareFp4, ir::FusedKind::kRmsNor
 struct NormGeometry {
   const NormKind* kind = nullptr;
   TensorRef x, w, prepared, normed;
+  TensorRef w0, w1, y0, y1;
   std::array<std::int64_t, 4> x_ne{}, w_ne{}, p_ne{}, n_ne{};
   std::array<std::uint64_t, 4> x_nb{}, w_nb{}, p_nb{}, n_nb{};
+  std::array<std::int64_t, 4> w0_ne{}, w1_ne{}, y0_ne{}, y1_ne{};
+  std::array<std::uint64_t, 4> w0_nb{}, w1_nb{}, y0_nb{}, y1_nb{};
   std::uint64_t k = 0, rows = 0, x_bytes = 0, w_bytes = 0, p_bytes = 0, n_bytes = 0;
+  std::uint64_t n0 = 0, n1 = 0, w0_bytes = 0, w1_bytes = 0, y0_bytes = 0, y1_bytes = 0;
   float eps = 0.0F;
   bool emit_norm = false;
   bool norm_bf16 = false;
+  bool bf16_projs = false;
   bool Current() const {
-    if (!x || !w || !prepared || (emit_norm && !normed)) return false;
+    if (!x || !w || !prepared || (emit_norm && !normed) ||
+        (bf16_projs && (!w0 || !w1 || !y0 || !y1)))
+      return false;
     const auto a = x.facts();
     const auto wf = w.facts();
     const auto p = prepared.facts();
@@ -279,6 +286,24 @@ struct NormGeometry {
           !apart(AddressOf(p), p.bytes, AddressOf(n), n.bytes))
         return false;
     }
+    if (bf16_projs) {
+      const auto f_w0 = w0.facts();
+      const auto f_w1 = w1.facts();
+      const auto f_y0 = y0.facts();
+      const auto f_y1 = y1.facts();
+      const auto ok_f =
+          [](const TensorFacts& f, StorageType t, const std::array<std::int64_t, 4>& ne,
+             const std::array<std::uint64_t, 4>& nb, std::uint64_t bytes, std::uint64_t align) {
+            return f.current && f.extent && f.type == t && f.contiguous && f.ne == ne &&
+                   f.nb == nb && f.bytes >= bytes && *f.extent >= bytes && AddressOf(f) != 0 &&
+                   AddressOf(f) % align == 0 && f.bytes <= UINT64_MAX - AddressOf(f);
+          };
+      if (!ok_f(f_w0, StorageType::kBF16, w0_ne, w0_nb, w0_bytes, 16) ||
+          !ok_f(f_w1, StorageType::kBF16, w1_ne, w1_nb, w1_bytes, 16) ||
+          !ok_f(f_y0, StorageType::kF32, y0_ne, y0_nb, y0_bytes, 4) ||
+          !ok_f(f_y1, StorageType::kF32, y1_ne, y1_nb, y1_bytes, 4))
+        return false;
+    }
     return true;
   }
 };
@@ -289,11 +314,22 @@ class NormBound final : public BoundSelectedCall {
     if (runtime_.failed || stream.handle != runtime_.stream().handle || !geometry_.Current())
       return Reject("rms_norm prepare stream or current bindings differ");
     const auto& g = geometry_;
-    auto status = g.kind->run(
-        static_cast<const float*>(g.x.facts().data), g.rows,
-        g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float), static_cast<const float*>(g.w.facts().data),
-        g.eps, g.k, g.prepared.facts().data, g.p_bytes,
-        g.emit_norm ? g.normed.facts().data : nullptr, g.norm_bf16, stream.handle);
+    Status status;
+    if (g.bf16_projs) {
+      status = RunRmsNormFp8PrepareBf16Projs(static_cast<const float*>(g.x.facts().data), g.rows,
+                                             g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
+                                             static_cast<const float*>(g.w.facts().data), g.eps,
+                                             g.k, g.prepared.facts().data, g.p_bytes,
+                                             g.w0.facts().data, g.n0, g.w1.facts().data, g.n1,
+                                             static_cast<float*>(g.y0.facts().data),
+                                             static_cast<float*>(g.y1.facts().data), stream.handle);
+    } else {
+      status = g.kind->run(
+          static_cast<const float*>(g.x.facts().data), g.rows,
+          g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
+          static_cast<const float*>(g.w.facts().data), g.eps, g.k, g.prepared.facts().data,
+          g.p_bytes, g.emit_norm ? g.normed.facts().data : nullptr, g.norm_bf16, stream.handle);
+    }
     if (!status) {
       runtime_.failed = true;
       return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = status.error()});
@@ -352,12 +388,15 @@ class NormSource final : public SelectedSource {
       std::span<const SelectedOperand> outputs) const override {
     const auto at =
         std::ranges::find(implementations_, impl.name, &execution::Implementation::name);
+    const bool bf16_projs =
+        kind_.op == ir::FusedKind::kRmsNormPrepareFp8 && node.nsrc == 4 && inputs.size() == 4;
     if (at == implementations_.end() || execution::IdentityOf(*at) != execution::IdentityOf(impl) ||
-        node.key != ir::Fused(kind_.op) || node.nsrc != 2 || inputs.size() != 2)
+        node.key != ir::Fused(kind_.op) || (!bf16_projs && (node.nsrc != 2 || inputs.size() != 2)))
       return Reject("rms_norm prepare declaration or operation differs");
     const auto params = node.Params<ir::NormPrepareParams>();
-    const std::size_t want_out = params.emit_norm ? 2U : 1U;
-    if (node.nout != want_out || outputs.size() != want_out)
+    const std::size_t want_out = bf16_projs ? 3U : (params.emit_norm ? 2U : 1U);
+    if (node.nout != want_out || outputs.size() != want_out ||
+        (bf16_projs && (params.emit_norm || params.norm_bf16)))
       return Reject("rms_norm prepare output count differs");
     const auto& x = inputs[0];
     const auto& w = inputs[1];
@@ -371,6 +410,7 @@ class NormSource final : public SelectedSource {
       return Reject("rms_norm prepare requires positive finite eps");
     g.emit_norm = params.emit_norm;
     g.norm_bf16 = params.norm_bf16;
+    g.bf16_projs = bf16_projs;
     const std::uint64_t p_bytes = kind_.bytes(g.k, g.rows);
     if (x.desc.format.encoding != format::Encoding::kF32 ||
         x.desc.format.layout != format::Layout::kDense || !x.parts.empty() || !w.parts.empty() ||
@@ -404,6 +444,43 @@ class NormSource final : public SelectedSource {
         !match_desc(g.w.facts(), w.desc, g.w_ne, g.w_nb) ||
         !match_desc(g.prepared.facts(), p.desc, g.p_ne, g.p_nb))
       return Reject("rms_norm prepare physical descriptor differs");
+    if (g.bf16_projs) {
+      const auto& w0 = inputs[2];
+      const auto& w1 = inputs[3];
+      const auto& y0 = outputs[1];
+      const auto& y1 = outputs[2];
+      const auto ok_w = [&](const SelectedOperand& op) {
+        return op.parts.empty() && op.tensor &&
+               op.desc.format.encoding == format::Encoding::kBF16 &&
+               op.desc.format.layout == format::Layout::kDense && ir::IsContiguous(op.desc) &&
+               op.desc.ne(0) == g.k && op.desc.ne(1) > 0 && op.desc.ne(1) % 8 == 0 &&
+               op.desc.ne(2) == 1 && op.desc.ne(3) == 1;
+      };
+      const auto ok_y = [&](const SelectedOperand& op, std::uint64_t n) {
+        return op.parts.empty() && op.tensor && op.desc.format.encoding == format::Encoding::kF32 &&
+               op.desc.format.layout == format::Layout::kDense && ir::IsContiguous(op.desc) &&
+               op.desc.shape().ne == ir::ShapeOf({n, g.rows}).ne;
+      };
+      if (!ok_w(w0) || !ok_w(w1) || w0.desc.ne(1) + w1.desc.ne(1) > 128 ||
+          !ok_y(y0, w0.desc.ne(1)) || !ok_y(y1, w1.desc.ne(1)))
+        return Reject(
+            "rms_norm prepare bf16 projs requires contiguous BF16 weights and F32 outputs");
+      g.w0 = w0.tensor;
+      g.w1 = w1.tensor;
+      g.y0 = y0.tensor;
+      g.y1 = y1.tensor;
+      g.n0 = w0.desc.ne(1);
+      g.n1 = w1.desc.ne(1);
+      g.w0_bytes = g.k * g.n0 * 2;
+      g.w1_bytes = g.k * g.n1 * 2;
+      g.y0_bytes = g.rows * g.n0 * 4;
+      g.y1_bytes = g.rows * g.n1 * 4;
+      if (!match_desc(g.w0.facts(), w0.desc, g.w0_ne, g.w0_nb) ||
+          !match_desc(g.w1.facts(), w1.desc, g.w1_ne, g.w1_nb) ||
+          !match_desc(g.y0.facts(), y0.desc, g.y0_ne, g.y0_nb) ||
+          !match_desc(g.y1.facts(), y1.desc, g.y1_ne, g.y1_nb))
+        return Reject("rms_norm prepare bf16 projs physical descriptor differs");
+    }
     if (g.emit_norm) {
       const auto& n = outputs[1];
       const auto want_enc = g.norm_bf16 ? format::Encoding::kBF16 : format::Encoding::kF32;

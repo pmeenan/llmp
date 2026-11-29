@@ -340,6 +340,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                : f.Weight(role);
   };
   const ir::TensorId x = f.stream;
+  // Emit alpha/beta weight leaves before input_norm so RmsNormPrepareFp8 can
+  // fuse input_norm + FP8 prepare + alpha/beta without ordering hazards.
+  const ir::TensorId w_alpha = w(kAlpha);
+  const ir::TensorId w_beta = w(kBeta);
   const ir::TensorId in_stream = (d.placement == "pre" || d.placement == "sandwich")
                                      ? b.Mul(b.RmsNorm(x, d.eps), parameters.Norm(kInputNorm))
                                      : x;
@@ -368,9 +372,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     history[s] = b.Reshape(f.State(s, 0), Shape({hist, ch, 1}));
     b.SetJoined();
   }
+  const ir::TensorId alpha_raw = b.MatMul(w_alpha, in_stream);
+  const ir::TensorId beta_raw = b.MatMul(w_beta, in_stream);
   const ir::TensorId qkv_raw = b.MatMul(w(kQkv), in_stream);
-  const ir::TensorId alpha_raw = b.MatMul(w(kAlpha), in_stream);
-  const ir::TensorId beta_raw = b.MatMul(w(kBeta), in_stream);
   const ir::TensorId z_raw = f.stream_needed ? b.MatMul(w(kGate), in_stream) : ir::TensorId{};
   const ir::TensorId qkv = b.Reshape(qkv_raw, Shape({ch, rows, 1}));
   // Each owner's convolution input: its history, then its rows transposed

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "base/sha256.h"
+#include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/nvfp4_w4a8.h"
@@ -71,6 +72,8 @@ struct SingleGeometry : ActivationGeometry {
   ExtraActivation up{};
   ExtraActivation c{};
   ir::GluParams glu{};
+  std::uint32_t x_head_dim = 0;
+  std::uint64_t x_head_stride = 0;
   bool bf16_input_truncation = false;
 };
 bool Fp8Template(Template t) {
@@ -195,8 +198,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   // XM1 / NV4P / Q1_0 Q8: (w, x, prepare_*_rows(x)).
   const bool fp8_rows = PreparedFlatRows(tmpl);
   const bool glu = tmpl == Template::kFp8GluGemm || tmpl == Template::kFp4GluGemm;
-  const bool add =
-      tmpl == Template::kFp8GemmAdd || tmpl == Template::kFp4GemmAdd || tmpl == Template::kVectorAdd;
+  const bool add = tmpl == Template::kFp8GemmAdd || tmpl == Template::kFp4GemmAdd ||
+                   tmpl == Template::kVectorAdd;
   if (glu || add) {
     // XM4: (w, gate, up[, b]) and (w, x, b).
     if (node.key !=
@@ -231,10 +234,18 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.k = g.weight.format.shape.ne[0];
   g.outputs = g.weight.format.shape.ne[1];
 
-  const bool bf16_x = ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations) ||
-                       tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
-                       tmpl == Template::kFp8Gemm || tmpl == Template::kFp8GemmAdd) &&
-                      x.desc.format.encoding == format::Encoding::kBF16;
+  const bool bf16_x =
+      ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations) ||
+       tmpl == Template::kFp4GluGemm || tmpl == Template::kFp8GluGemm ||
+       tmpl == Template::kFp8Gemm || tmpl == Template::kFp8GemmAdd) &&
+      x.desc.format.encoding == format::Encoding::kBF16;
+  const bool strided_head_x =
+      tmpl == Template::kFp8GluGemm && x.desc.format.encoding == format::Encoding::kF32 &&
+      x.desc.format.layout == format::Layout::kDense && x.parts.empty() && x.desc.ne(0) != g.k &&
+      x.desc.ne(0) > 0 && x.desc.ne(0) % fp8::kGroup == 0 && x.desc.ne(0) * x.desc.ne(1) == g.k &&
+      x.desc.ne(3) == 1 && x.desc.nb[0] == sizeof(float) &&
+      x.desc.nb[1] >= x.desc.ne(0) * sizeof(float) && x.desc.nb[1] % 16 == 0 &&
+      x.desc.nb[2] % 16 == 0 && (x.desc.ne(2) <= 1 || x.desc.nb[2] >= x.desc.ne(1) * x.desc.nb[1]);
   if (bf16_x) {
     if (x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
         !x.parts.empty() || x.desc.ne(0) != g.k ||
@@ -242,6 +253,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
           tmpl == Template::kFp8Gemm || tmpl == Template::kFp8GemmAdd) &&
          g.k % 8 != 0))
       return Reject("selected product BF16 input x must be contiguous BF16 matching K");
+  } else if (strided_head_x) {
+    g.x_head_dim = static_cast<std::uint32_t>(x.desc.ne(0));
+    g.x_head_stride = x.desc.nb[1] / sizeof(float);
   } else if (x.desc.format.encoding != format::Encoding::kF32 ||
              x.desc.format.layout != format::Layout::kDense || !InputRows(x.desc) ||
              !x.parts.empty() || x.desc.ne(0) != g.k) {
@@ -251,9 +265,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   const std::uint64_t total_x_elems = ir::Elements(x.desc.shape());
   if (total_x_elems % g.k != 0)
     return Reject("selected product input x elements must be multiple of K");
-  g.rows = x.desc.ne(1);
-  g.batches2 = x.desc.ne(2);
-  g.batches3 = x.desc.ne(3);
+  g.rows = strided_head_x ? x.desc.ne(2) : x.desc.ne(1);
+  g.batches2 = strided_head_x ? 1U : x.desc.ne(2);
+  g.batches3 = strided_head_x ? 1U : x.desc.ne(3);
 
   if (tmpl == Template::kVector || tmpl == Template::kVectorAdd || tmpl == Template::kVectorQ8 ||
       tmpl == Template::kPreparedQ8Product || tmpl == Template::kVectorI16 ||
@@ -267,16 +281,16 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   const bool bf16_y_cutlass = (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
                                tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
                               y.desc.format.encoding == format::Encoding::kBF16;
-  const bool bf16_y_dequant =
-      tmpl == Template::kDequantGemm && y.desc.format.encoding == format::Encoding::kBF16 &&
-      !g.weight.format.params.f16_activations &&
-      (((DecoderOf(g.weight.format) == DecoderId::kAffineSplit ||
-         DecoderOf(g.weight.format) == DecoderId::kAffinePermuted) &&
-        !g.weight.format.params.tensor_scale) ||
-       DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks ||
-       ((DecoderOf(g.weight.format) == DecoderId::kNvfp4Split ||
-         DecoderOf(g.weight.format) == DecoderId::kNvfp4Atoms) &&
-        (g.k % 64) == 0));
+  const bool bf16_y_dequant = tmpl == Template::kDequantGemm &&
+                              y.desc.format.encoding == format::Encoding::kBF16 &&
+                              !g.weight.format.params.f16_activations &&
+                              (((DecoderOf(g.weight.format) == DecoderId::kAffineSplit ||
+                                 DecoderOf(g.weight.format) == DecoderId::kAffinePermuted) &&
+                                !g.weight.format.params.tensor_scale) ||
+                               DecoderOf(g.weight.format) == DecoderId::kNvfp4GgmlBlocks ||
+                               ((DecoderOf(g.weight.format) == DecoderId::kNvfp4Split ||
+                                 DecoderOf(g.weight.format) == DecoderId::kNvfp4Atoms) &&
+                                (g.k % 64) == 0));
   const bool bf16_y = bf16_y_cutlass || bf16_y_dequant;
   if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
       (bf16_y_cutlass && g.outputs % 8 != 0) || y.desc.format.layout != format::Layout::kDense ||
@@ -320,9 +334,13 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     return Reject("selected product activation physical geometry differs");
 
   Remember(g, xf, yf);
+  if (strided_head_x) {
+    g.x_bytes = ((g.rows - 1) * x.desc.nb[2]) + ((x.desc.ne(1) - 1) * x.desc.nb[1]) +
+                (x.desc.ne(0) * sizeof(float));
+  }
   if (!Matches(x.desc, xf) || !Matches(y.desc, yf))
     return Reject("selected product activation dimensions or strides differ");
-  if (x.desc.ne(2) % g.weight.format.shape.ne[2] || x.desc.ne(3) % g.weight.format.shape.ne[3])
+  if (g.batches2 % g.weight.format.shape.ne[2] || g.batches3 % g.weight.format.shape.ne[3])
     return Reject("selected product weight batches do not broadcast to input");
   if (glu || add) {
     if (g.batches2 != 1 || g.batches3 != 1)
@@ -363,7 +381,12 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
       if (g.glu.swapped ||
           static_cast<std::uint8_t>(g.glu.kind) > static_cast<std::uint8_t>(max_kind))
         return Reject("selected FP8 GLU GEMM requires a GLU of two sources");
-      if (auto ok = extra(inputs[2], x.desc, bf16_x, true, g.up); !ok)
+      ir::TensorDesc up_like = x.desc;
+      if (strided_head_x) {
+        up_like.format.shape = ir::ShapeOf({g.k, g.rows});
+        up_like.nb = ir::NaturalStrides(up_like.format);
+      }
+      if (auto ok = extra(inputs[2], up_like, bf16_x, true, g.up); !ok)
         return std::unexpected(ok.error());
       if ((g.up.type == StorageType::kBF16) != bf16_x)
         return Reject("selected FP4 GLU GEMM gate and up encodings must match");
@@ -530,7 +553,8 @@ std::expected<MultiGeometry, Failure> ShapeMulti(const ir::Node& node,
     const bool ok_group =
         wp.group == 32 || wp.group == 64 || (wp.group >= 128 && (wp.group % 128) == 0);
     if (wp.bits != 4 || !ok_group)
-      return Reject("selected vector_multi requires 4-bit affine weights with group 32, 64 or >= 128");
+      return Reject(
+          "selected vector_multi requires 4-bit affine weights with group 32, 64 or >= 128");
     if ((wp.group == 32 || wp.group == 64) &&
         (!g.bf16_input_truncation || wp.f16_activations || wp.zero_point))
       return Reject("selected vector_multi group=32/64 requires BF16 bias-mode kBf16F32");
@@ -677,7 +701,9 @@ class BoundCall final : public BoundSelectedCall {
           const std::byte* x_ptr =
               static_cast<const std::byte*>(x_data) + (b2 * g.x_nb[2]) + (b3 * g.x_nb[3]);
           std::uint64_t x_stride = g.k;
-          if (!bf16_x && g.rows != 1) x_stride = g.x_nb[1] / sizeof(float);
+          if (!bf16_x && g.rows != 1) {
+            x_stride = (g.x_head_stride != 0 ? g.x_nb[2] : g.x_nb[1]) / sizeof(float);
+          }
           Product p{
               .weight = {g.weight.stored_format, std::span(*parts).first(g.weight.count),
                          range.matrix},
@@ -689,6 +715,8 @@ class BoundCall final : public BoundSelectedCall {
               .y = bf16_y ? nullptr : static_cast<float*>(y_data) + (offset * g.outputs),
               .y_stride = g.outputs,
           };
+          p.x_head_dim = g.x_head_dim;
+          p.x_head_stride = g.x_head_stride;
           if (bf16_x) p.x_bf16 = x_ptr;
           if (bf16_y) p.y_bf16 = static_cast<std::byte*>(y_data) + (offset * g.outputs * 2);
           // NOLINTNEXTLINE(performance-no-int-to-ptr) -- device address stored as uint64_t

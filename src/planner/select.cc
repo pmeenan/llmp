@@ -380,8 +380,9 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
       case FusedKind::kPreparedFp4Product:
       case FusedKind::kPreparedQ8Product:
       case FusedKind::kMatMulAdd:
-      case FusedKind::kGluMatMul:  // (w, gate, up[, b]): the GLU's rows are the input's
         return Product(s0, At(sources, 1));
+      case FusedKind::kGluMatMul:  // (w, gate, up[, b]): the GLU's rows are the input's
+        return Product(s0, At(sources, 2) != nullptr ? At(sources, 2) : At(sources, 1));
       case FusedKind::kPrepareI16:
         return s0 == nullptr ? QueryShape{}
                              : QueryShape{.rows = s0->ne(1),

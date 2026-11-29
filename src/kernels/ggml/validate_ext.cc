@@ -2903,14 +2903,18 @@ bool RmsNormMulRopeScaledPairs(const ggml_tensor* norm, const ggml_tensor* mul,
   const bool llama3 = ext_factor < 0.0f && rope->op_params[4] > 0;
   const bool proportional = rope->op_params[11] != 0;
   const bool unrounded_yarn = rope->op_params[12] != 0;
-  if ((!llama3 && !proportional) || unrounded_yarn) return false;
+  if (unrounded_yarn || (!llama3 && !proportional && ext_factor > 0.0f)) return false;
   const ggml_tensor* x = norm->src[0];
   const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
   if (x == nullptr || w == nullptr || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
       mul->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32)
     return false;
   const auto d = x->ne[0];
-  return d > 0 && (d & 3) == 0 && d <= 4096 && x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 &&
+  const int n_dims = rope->op_params[1];
+  const int n_offs = rope->op_params[15];
+  if (n_dims <= 0 || (n_dims & 1) != 0 || n_offs < 0 || n_offs + n_dims > d) return false;
+  return d > 0 && (d & 3) == 0 && d <= 4096 && x->view_offs % 16 == 0 && x->nb[0] == sizeof(float) &&
+         x->nb[1] % 16 == 0 &&
          x->nb[2] % 16 == 0 && x->nb[3] % 16 == 0 && w->ne[0] == d && ggml_nelements(w) == d &&
          w->nb[0] == sizeof(float) && x->ne[0] == rope->ne[0] && x->ne[1] == rope->ne[1] &&
          x->ne[2] == rope->ne[2] && x->ne[3] == rope->ne[3];

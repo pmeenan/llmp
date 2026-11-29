@@ -828,4 +828,128 @@ TEST_F(Fp8GluTest, Bf16QuantizeAndGluQuantizeMatchF32OfBf16Values) {
   }
 }
 
+TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
+  if (Arch() != 121 || !fp8::Available()) GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
+  const auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    const std::uint32_t lsb = (bits >> 16U) & 1U;
+    bits += 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>(bits >> 16U);
+  };
+  const auto from_bf16 = [](std::uint16_t b) -> float {
+    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16U;
+    float v = 0.0F;
+    std::memcpy(&v, &bits, 4);
+    return v;
+  };
+  std::mt19937 rng(91);
+
+  // 1. GluQuantize with 3D interleaved strided gate [head_dim=256, heads=4, rows=19]
+  // inside [2*head_dim, heads, rows] matches contiguous gate bit for bit.
+  {
+    constexpr std::uint32_t kRows = 19, kHeadDim = 256, kHeads = 4;
+    constexpr std::uint32_t kK = kHeadDim * kHeads;
+    constexpr std::uint64_t kHeadStride = 2 * kHeadDim;
+    constexpr std::uint64_t kRowStride = kHeadStride * kHeads;
+    const auto q_full = Values(kRows * kRowStride, rng);
+    const auto up = Values(kRows * kK, rng);
+    std::vector<float> gate_cont(kRows * kK);
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      for (std::uint32_t h = 0; h < kHeads; ++h) {
+        for (std::uint32_t i = 0; i < kHeadDim; ++i) {
+          gate_cont[(r * kK) + (h * kHeadDim) + i] =
+              q_full[(r * kRowStride) + (h * kHeadStride) + kHeadDim + i];
+        }
+      }
+    }
+    const float* dq_full = Upload(q_full);
+    const float* dgate_cont = Upload(gate_cont);
+    const float* dup = Upload(up);
+    const std::size_t code_bytes = static_cast<std::size_t>(kRows) * kK;
+    const std::size_t scale_elems = static_cast<std::size_t>(kRows) * (kK / fp8::kGroup);
+    auto* c_want = reinterpret_cast<std::uint8_t*>(Allocate(code_bytes));
+    auto* s_want = reinterpret_cast<float*>(Allocate(scale_elems * 4));
+    auto* c_got = reinterpret_cast<std::uint8_t*>(Allocate(code_bytes));
+    auto* s_got = reinterpret_cast<float*>(Allocate(scale_elems * 4));
+    ASSERT_EQ(fp8::GluQuantize(fp8::GluForm::kSigmoidMul, 0.0F, 0.0F, dgate_cont, kK, dup, kK,
+                               kRows, kK, c_want, s_want, nullptr),
+              0);
+    ASSERT_EQ(
+        fp8::GluQuantize(fp8::GluForm::kSigmoidMul, 0.0F, 0.0F, dq_full + kHeadDim, kRowStride, dup,
+                         kK, kRows, kK, c_got, s_got, nullptr, kHeadDim, kHeadStride),
+        0);
+    EXPECT_EQ(Get<std::uint8_t>(c_got, code_bytes), Get<std::uint8_t>(c_want, code_bytes));
+    EXPECT_EQ(Get<float>(s_got, scale_elems), Get<float>(s_want, scale_elems));
+  }
+
+  // 2. RmsNormQuantizeBf16Projs (K=5120, rows=71, n0=48, n1=48) matches
+  // RmsNormQuantize codes/scales and exact BF16 matmul for y0/y1.
+  {
+    constexpr std::uint32_t kRows = 71, kK = 5120, kN0 = 48, kN1 = 48;
+    constexpr float kEps = 1e-6F;
+    const auto x = Values(kRows * kK, rng);
+    const auto norm_w = Values(kK, rng);
+    const auto w0_f = Values(kN0 * kK, rng);
+    const auto w1_f = Values(kN1 * kK, rng);
+    std::vector<std::uint16_t> w0_b(w0_f.size()), w1_b(w1_f.size());
+    for (std::size_t i = 0; i < w0_f.size(); ++i) w0_b[i] = to_bf16(w0_f[i]);
+    for (std::size_t i = 0; i < w1_f.size(); ++i) w1_b[i] = to_bf16(w1_f[i]);
+
+    const float* dx = Upload(x);
+    const float* dw = Upload(norm_w);
+    const void* dw0 = Upload(w0_b);
+    const void* dw1 = Upload(w1_b);
+    const std::size_t code_bytes = static_cast<std::size_t>(kRows) * kK;
+    const std::size_t scale_elems = static_cast<std::size_t>(kRows) * (kK / fp8::kGroup);
+    auto* c_ref = reinterpret_cast<std::uint8_t*>(Allocate(code_bytes));
+    auto* s_ref = reinterpret_cast<float*>(Allocate(scale_elems * 4));
+    auto* norm_bf16_ref = reinterpret_cast<std::uint16_t*>(Allocate(code_bytes * 2));
+    auto* c_got = reinterpret_cast<std::uint8_t*>(Allocate(code_bytes));
+    auto* s_got = reinterpret_cast<float*>(Allocate(scale_elems * 4));
+    auto* dy0 = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(kRows) * kN0 * 4));
+    auto* dy1 = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(kRows) * kN1 * 4));
+
+    ASSERT_EQ(fp8::RmsNormQuantize(dx, kK, dw, kEps, kRows, kK, c_ref, s_ref, norm_bf16_ref,
+                                   /*norm_bf16=*/true, nullptr),
+              0);
+    ASSERT_EQ(fp8::RmsNormQuantizeBf16Projs(dx, kK, dw, kEps, kRows, kK, c_got, s_got, dw0, kN0,
+                                            dw1, kN1, dy0, dy1, nullptr),
+              0);
+    const auto norm_b = Get<std::uint16_t>(norm_bf16_ref, code_bytes);
+    const auto sc_ref = Get<float>(s_ref, scale_elems);
+    const auto sc_got = Get<float>(s_got, scale_elems);
+    float max_sc_rel = 0.0F;
+    for (std::size_t i = 0; i < scale_elems; ++i) {
+      max_sc_rel = std::max(
+          max_sc_rel, std::fabs(sc_got[i] - sc_ref[i]) / std::max(1e-7F, std::fabs(sc_ref[i])));
+    }
+    EXPECT_LT(max_sc_rel, 1e-5F);
+
+    const auto y0_got = Get<float>(dy0, static_cast<std::size_t>(kRows) * kN0);
+    const auto y1_got = Get<float>(dy1, static_cast<std::size_t>(kRows) * kN1);
+    double max_err0 = 0.0, max_err1 = 0.0;
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      for (std::uint32_t j = 0; j < kN0; ++j) {
+        double acc = 0.0;
+        for (std::uint32_t c = 0; c < kK; ++c) {
+          acc += static_cast<double>(from_bf16(norm_b[(r * kK) + c])) *
+                 static_cast<double>(from_bf16(w0_b[(j * kK) + c]));
+        }
+        max_err0 = std::max(max_err0, std::fabs(static_cast<double>(y0_got[(r * kN0) + j]) - acc));
+      }
+      for (std::uint32_t j = 0; j < kN1; ++j) {
+        double acc = 0.0;
+        for (std::uint32_t c = 0; c < kK; ++c) {
+          acc += static_cast<double>(from_bf16(norm_b[(r * kK) + c])) *
+                 static_cast<double>(from_bf16(w1_b[(j * kK) + c]));
+        }
+        max_err1 = std::max(max_err1, std::fabs(static_cast<double>(y1_got[(r * kN1) + j]) - acc));
+      }
+    }
+    EXPECT_LT(max_err0, 5e-3);
+    EXPECT_LT(max_err1, 5e-3);
+  }
+}
+
 }  // namespace

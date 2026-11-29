@@ -1282,6 +1282,52 @@ Status RunRmsNormFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_
   return {};
 }
 
+Status RunRmsNormFp8PrepareBf16Projs(const float* x, std::uint64_t rows, std::uint64_t x_stride,
+                                     const float* weight, float eps, std::uint64_t k, void* payload,
+                                     std::uint64_t payload_bytes, const void* w0, std::uint64_t n0,
+                                     const void* w1, std::uint64_t n1, float* y0, float* y1,
+                                     Stream stream) {
+  if (rows == 0 || rows > kMaxMatrixRows || k == 0 || k % fp8::kGroup != 0 ||
+      k > std::numeric_limits<std::uint32_t>::max() || !std::isfinite(eps) || eps < 0.0F)
+    return Refused("rms_norm fp8 prepare bf16 projs: invalid shape or eps");
+  if (n0 == 0 || n1 == 0 || n0 % 8 != 0 || n1 % 8 != 0 || n0 + n1 > 128)
+    return Refused("rms_norm fp8 prepare bf16 projs: invalid projection widths");
+  const std::uint64_t need = ir::Fp8PreparedBytes(k, rows);
+  if (need == 0 || x == nullptr || weight == nullptr || payload == nullptr || w0 == nullptr ||
+      w1 == nullptr || y0 == nullptr || y1 == nullptr || payload_bytes < need ||
+      (rows > 1 && x_stride < k) || reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
+      x_stride % 4 != 0 || reinterpret_cast<std::uintptr_t>(weight) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(payload) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(w0) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(w1) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(y0) % 4 != 0 ||
+      reinterpret_cast<std::uintptr_t>(y1) % 4 != 0)
+    return Refused("rms_norm fp8 prepare bf16 projs: operands must be aligned with valid extents");
+  const std::uint64_t x_bytes = (((rows - 1) * x_stride) + k) * 4;
+  const std::uint64_t w_bytes = k * 4;
+  const std::uint64_t w0_bytes = k * n0 * 2;
+  const std::uint64_t w1_bytes = k * n1 * 2;
+  const std::uint64_t y0_bytes = rows * n0 * 4;
+  const std::uint64_t y1_bytes = rows * n1 * 4;
+  if (!Apart(x, x_bytes, payload, need) || !Apart(weight, w_bytes, payload, need) ||
+      !Apart(w0, w0_bytes, payload, need) || !Apart(w1, w1_bytes, payload, need) ||
+      !Apart(y0, y0_bytes, payload, need) || !Apart(y1, y1_bytes, payload, need) ||
+      !Apart(y0, y0_bytes, y1, y1_bytes) || !Apart(x, x_bytes, y0, y0_bytes) ||
+      !Apart(x, x_bytes, y1, y1_bytes) || !Apart(weight, w_bytes, y0, y0_bytes) ||
+      !Apart(weight, w_bytes, y1, y1_bytes) || !Apart(w0, w0_bytes, y0, y0_bytes) ||
+      !Apart(w0, w0_bytes, y1, y1_bytes) || !Apart(w1, w1_bytes, y0, y0_bytes) ||
+      !Apart(w1, w1_bytes, y1, y1_bytes))
+    return Refused("rms_norm fp8 prepare bf16 projs: outputs overlap inputs or each other");
+  auto* base = static_cast<std::byte*>(payload);
+  if (const int e = fp8::RmsNormQuantizeBf16Projs(
+          x, x_stride, weight, eps, static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(k),
+          base, reinterpret_cast<float*>(base + Round256(rows * k)), w0,
+          static_cast<std::uint32_t>(n0), w1, static_cast<std::uint32_t>(n1), y0, y1, stream);
+      e != 0)
+    return std::unexpected(std::format("rms_norm fp8 prepare bf16 projs: CUDA error {}", e));
+  return {};
+}
+
 namespace {
 static_assert(
     static_cast<int>(fp8::GluForm::kSwiGlu) == static_cast<int>(ir::GluKind::kSwiGlu) &&
@@ -1325,7 +1371,16 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   const auto span = [&](std::uint64_t stride, std::uint64_t width, std::uint64_t elem = 4) {
     return (((p.rows - 1) * stride) + width) * elem;
   };
-  const std::uint64_t x_bytes = span(p.x_stride, op->k, x_elem);
+  const bool strided_head_x = p.x_head_stride != 0;
+  if (strided_head_x) {
+    if (bf16_x || p.up == nullptr || p.prepared_codes != nullptr || p.x_head_dim == 0 ||
+        p.x_head_dim % fp8::kGroup != 0 || op->k % p.x_head_dim != 0 ||
+        p.x_head_stride < p.x_head_dim || p.x_head_stride % 4U != 0)
+      return Refused("fp8 gemm: invalid strided-head GLU gate geometry");
+  }
+  const std::uint64_t x_row_span =
+      strided_head_x ? (((op->k / p.x_head_dim) - 1) * p.x_head_stride + p.x_head_dim) : op->k;
+  const std::uint64_t x_bytes = span(p.x_stride, x_row_span, x_elem);
   const std::uint64_t y_bytes = span(p.y_stride, p.outputs, y_elem);
   if (!Apart(x_ptr, x_bytes, y_ptr, y_bytes))
     return Refused("fp8 gemm: the input overlaps the output");
@@ -1438,10 +1493,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       quantized = fp8::QuantizeBf16(p.x_bf16, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
                                     codes, scales, stream);
     } else if (p.up != nullptr) {
-      quantized =
-          fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, ir::kSwiGluOaiAlpha,
-                           p.x, p.x_stride, p.up, p.up_stride, static_cast<std::uint32_t>(p.rows),
-                           static_cast<std::uint32_t>(op->k), codes, scales, stream);
+      quantized = fp8::GluQuantize(
+          static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, ir::kSwiGluOaiAlpha, p.x, p.x_stride,
+          p.up, p.up_stride, static_cast<std::uint32_t>(p.rows), static_cast<std::uint32_t>(op->k),
+          codes, scales, stream, p.x_head_dim, p.x_head_stride);
     } else {
       quantized = fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k, codes,
                                 scales, stream);
