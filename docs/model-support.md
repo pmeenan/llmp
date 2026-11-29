@@ -954,7 +954,13 @@ and F16 tensors, its MTP depth key (no MTP tensors are imported) and its
 44-entry layer-type list. The file lists no shared-expert clamps
 (`deepseek4.swiglu_clamp_shexp`), so the mapping clamps the shared expert as
 the routed experts (10), as M3's profile served it; its stored spec is
-byte-identical to the UD-Q2_K_XL target's. The v1 artifact's own evidence is
+byte-identical to the UD-Q2_K_XL target's. D-142 ABBA `n=4` (`spark`
+`46d1fdac-ds4-iq2xxs-abba4-r2` vs `llama.cpp v1.0.0`, `--mode swap`,
+`--equiv-bound 0.01`, `greedy_ok=true`, `cache_n_violations=0`): **QUALIFIED
+(`7 faster, 1 parity`)** — `pf8k` `985.46` vs `460.30` (`2.1409×`), `dec8k`
+`20.58` vs `18.35` (`1.1211×`), `c1` `20.20` vs `18.45` (`1.0949×`), `c2`
+`32.82` vs `31.64` (`1.0375×`), `c4` `49.52` vs `48.69` (`1.0172×`, 1-sided
+95% LB `0.9910×`, `parity`), walls `1.1491×–1.1721×`. The v1 artifact's own evidence is
 one frozen-digest smoke test
 (`Dsv4EngineTargetGpu.PublishedIq2xxsMatchesFrozenHeadsStateAndSpill`:
 plain greedy on a 2,560-token prompt; heads, tokens, logit rows and state

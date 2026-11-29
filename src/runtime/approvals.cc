@@ -3622,7 +3622,11 @@ constexpr std::array kApprovals{
     // artifact's initial evidence was its frozen-digest smoke test alone.
     // The scalar incumbent domain below adds its exact same-checkpoint
     // passage/reference evidence; it does not qualify a multirow recipe.
-    // No drafter approval names this target.
+    // No drafter approval names this target. D-142 ABBA n=4 vs llama.cpp v1.0.0
+    // (spark 46d1fdac-ds4-iq2xxs-abba4-r2, mode=swap, --equiv-bound 0.01,
+    // greedy_ok=true, cache_n_violations=0): QUALIFIED (7 faster, 1 parity:
+    // pf8k 2.1409x, dec8k 1.1211x, c1 1.0949x, c2 1.0375x, c4 1.0172x [1-sided
+    // 95% LB 0.9910x], walls 1.1491x-1.1721x).
     Approval{.name = "deepseek-v4-flash-iq2xxs-w2q2k-chat-v2-imatrix-0731",
              .label = "DeepSeek V4 Flash IQ2_XXS",
              .architecture = "deepseek4",
@@ -3635,7 +3639,7 @@ constexpr std::array kApprovals{
              .max_context = 262144,
              .max_slots = 4,
              .policy = ApprovedPolicy::kMappingOrNone,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "dspark-deepseek-v4-flash-0731-q8_0",
              .label = "DSpark",
              .architecture = "dflash",
