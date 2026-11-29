@@ -3255,4 +3255,44 @@ TEST(ComponentAdmissionGgufTest, Qwen4ExpAffineGeneralizedBf16VectorInputGrantsC
   }
 }
 
+TEST(ComponentAdmissionGgufTest, FinalProductQ6KHeadLinearAdmitsSpeculativeRows) {
+  namespace co = llmp::components;
+  auto checkpoint = llmp::test_support::Qwen38GgufCheckpoint();
+  const auto bound = llmp::import::NormalizationBound(checkpoint).value();
+  auto normalized =
+      llmp::import::Normalize(std::move(checkpoint), {bound.metadata_bytes, bound.work_units});
+  ASSERT_TRUE(normalized) << normalized.error().ToString();
+  auto source = normalized->canonical();
+  const auto& model = normalized->spec();
+  const auto instances = co::InstancesOf(model, 0).value();
+  ASSERT_TRUE(instances.output);
+  const auto& head = *instances.output;
+  ASSERT_EQ(head.def->kind, "head.linear");
+  const auto binding = std::ranges::find(head.ref->weights, "weight", &sp::WeightBinding::role);
+  ASSERT_NE(binding, head.ref->weights.end());
+  const auto tensor = std::ranges::find(source.tensors, binding->tensor, &sp::SourceTensor::name);
+  ASSERT_NE(tensor, source.tensors.end());
+  tensor->format.encoding = fm::Encoding::kQ6_K;
+  const auto role = co::RoleIndex(*head.def, "weight").value();
+
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto facts =
+      rt::AdmittedNumerics(model, source, Origins(), model.Digest(), {.context = 8192, .slots = 4},
+                           0, NumericalDevice(), NumericalFunder(owner));
+  ASSERT_TRUE(facts && *facts) << (facts ? "" : facts.error());
+  std::set<std::uint64_t> admitted_rows;
+  for (const auto& grant : (*facts)->entries()) {
+    if (grant.component != head.index || grant.weight_role != role ||
+        grant.change != pl::NumericalChange::kQ8VectorReduction ||
+        grant.anchor != llmp::ir::Primitive(llmp::ir::Op::kMatMul))
+      continue;
+    for (std::uint64_t r = grant.min_rows; r <= grant.max_rows; ++r) admitted_rows.insert(r);
+  }
+  for (const std::uint64_t row : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{7},
+                                  std::uint64_t{8}, std::uint64_t{16}}) {
+    EXPECT_TRUE(admitted_rows.contains(row)) << "head.linear Q6_K missing row " << row;
+  }
+  EXPECT_FALSE(admitted_rows.contains(17));
+}
+
 }  // namespace

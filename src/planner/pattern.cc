@@ -4191,8 +4191,8 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
   if (plan->layers.empty()) {
     return std::nullopt;
   }
-  // The form: one row an owner, each returned, or two owners of equal
-  // rows and reads.
+  // The form: one row an owner (decode), two owners of equal rows and reads
+  // (prefill), or a multi-owner speculative verify cohort of 2..8 rows each.
   const std::uint32_t n = plan->owners;
   const StepShape* shape = c.shape();
   const bool decode = plan->rows == 1 && shape != nullptr && shape->segments.size() == n &&
@@ -4209,7 +4209,12 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
   const Policy& policy = c.view().policy();
   const bool prefill = n == 2 && plan->rows > 1 && Disabled(policy, "owner_solo_prompts") &&
                        std::ranges::all_of(plan->kinds, equal_reads);
-  if (!decode && !prefill) {
+  const bool verify =
+      plan->rows >= 2 && plan->rows <= 8 && shape != nullptr && shape->segments.size() == n &&
+      std::ranges::all_of(shape->segments, [&](const Segment& s) {
+        return s.rows == plan->rows && s.origin_phase.value_or(shape->phase) == Phase::kVerify;
+      });
+  if (!decode && !prefill && !verify) {
     return std::nullopt;
   }
   // The policy's forms (the option patterns).

@@ -101,6 +101,11 @@ constexpr std::array kVectorRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64
 // Dense and selected-expert role inventories are deliberately separate.
 constexpr std::array kFinalProduct{Encoding::kQ4_K, Encoding::kQ5_K, Encoding::kQ6_K};
 constexpr std::array kFinalExpert{Encoding::kIQ2_XS, Encoding::kIQ3_XXS, Encoding::kMxfp4};
+constexpr std::array kFinalProductRows{
+    std::uint64_t{1},  std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},
+    std::uint64_t{5},  std::uint64_t{6},  std::uint64_t{7},  std::uint64_t{8},
+    std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11}, std::uint64_t{12},
+    std::uint64_t{13}, std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kFinalRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
                                 std::uint64_t{4}, std::uint64_t{5}};
 constexpr std::string_view kFinalReport = "docs/experiments/m36-final/README.md";
@@ -721,7 +726,7 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kFinalProduct,
                                .scope = kQ8ProductScope,
-                               .rows = kFinalRows,
+                               .rows = kFinalProductRows,
                                .incumbent_recipe = true,
                                .generalize_scope = true},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,

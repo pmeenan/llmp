@@ -3764,32 +3764,32 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   return plan;
 }
 
-std::optional<ScopedKey> FlashAttnOwnersCommonScoped(const LaunchContext& launch,
-                                                     const ggml_tensor* node) {
-  auto in = FlashAttnOwnersCommonFromNode(const_cast<ggml_tensor*>(node));
-  if (!in) return std::nullopt;
+namespace {
+
+std::optional<ScopedKey> OwnerCommonScopedKey(const LaunchContext& launch,
+                                              const FlashAttnOwners& in) {
   const bool mma =
-      OwnerCommonMmaCompiled(in->q->ne[0], in->v[0]->ne[0], in->mask->ne[0], in->logit_softcap) &&
-      (!in->bounded_roots || AllKvCellsAligned(*in));
+      OwnerCommonMmaCompiled(in.q->ne[0], in.v[0]->ne[0], in.mask->ne[0], in.logit_softcap) &&
+      (!in.bounded_roots || AllKvCellsAligned(in));
   if (!mma) return std::nullopt;
-  auto plan = PlanFlashAttnOwnersCommon(launch, *in);
+  auto plan = PlanFlashAttnOwnersCommon(launch, in);
   if (!plan) return std::nullopt;
-  const int owners = static_cast<int>(in->owner_count);
-  const int cells = static_cast<int>(in->mask->ne[0]);
-  const bool splitk = (OwnerD128SplitKGroup(*in) != 0) || (OwnerD256SplitKGroup(*in) != 0) ||
-                      OwnerMqaSplitKEligible(*in);
-  const int columns = splitk ? static_cast<int>(in->q->ne[1]) : plan->columns;
+  const int owners = static_cast<int>(in.owner_count);
+  const int cells = static_cast<int>(in.mask->ne[0]);
+  const bool splitk = (OwnerD128SplitKGroup(in) != 0) || (OwnerD256SplitKGroup(in) != 0) ||
+                      OwnerMqaSplitKEligible(in);
+  const int columns = splitk ? static_cast<int>(in.q->ne[1]) : plan->columns;
   const int query_tiles = splitk ? 1 : plan->query_tiles;
   const int granule =
       splitk ? kD128SplitBatch
              : ggml_cuda_fattn_mma_get_nbatch_fa(
-                   static_cast<int>(in->q->ne[0]), static_cast<int>(in->v[0]->ne[0]),
+                   static_cast<int>(in.q->ne[0]), static_cast<int>(in.v[0]->ne[0]),
                    plan->columns * plan->group, ggml_cuda_info().devices[launch.device()].cc);
   if (granule <= 0 || cells % granule != 0 ||
       cells / granule > llmp_fattn_owner::kOwnerRangeMaxGranules) {
     return std::nullopt;
   }
-  const ggml_tensor* mask = in->mask;
+  const ggml_tensor* mask = in.mask;
   const std::uint64_t bytes =
       static_cast<std::uint64_t>(query_tiles) * static_cast<std::uint64_t>(owners) * sizeof(int);
   return ScopedKey{
@@ -3798,6 +3798,15 @@ std::optional<ScopedKey> FlashAttnOwnersCommonScoped(const LaunchContext& launch
                 static_cast<std::int64_t>(mask->nb[1]), static_cast<std::int64_t>(mask->nb[3]),
                 cells, query_tiles, owners, columns, static_cast<std::int64_t>(granule) << 1},
       .bytes = bytes};
+}
+
+}  // namespace
+
+std::optional<ScopedKey> FlashAttnOwnersCommonScoped(const LaunchContext& launch,
+                                                     const ggml_tensor* node) {
+  auto in = FlashAttnOwnersCommonFromNode(const_cast<ggml_tensor*>(node));
+  if (!in) return std::nullopt;
+  return OwnerCommonScopedKey(launch, *in);
 }
 
 std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& launch,
@@ -4288,5 +4297,12 @@ std::expected<void, KernelFailure> FlashAttnSingleOwnerCommonVerify(LaunchContex
   const auto in = SingleOwnerCommonVerifyInputs(node);
   if (!in) return Rejected("node is not eligible for single-owner common verify attention");
   return FlashAttnOwnerRootsCommon(launch, *in);
+}
+
+std::optional<ScopedKey> FlashAttnSingleOwnerCommonVerifyScoped(const LaunchContext& launch,
+                                                                const ggml_tensor* node) {
+  const auto in = SingleOwnerCommonVerifyInputs(node);
+  if (!in) return std::nullopt;
+  return OwnerCommonScopedKey(launch, *in);
 }
 }  // namespace llmp::kernels::ggml

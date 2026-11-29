@@ -7652,6 +7652,109 @@ TEST(PlannerPatternTest, OwnerAttentionHybridSwaAndGlobalLayersIsolatePerLayerPa
   EXPECT_EQ(fused_nodes[1]->nsrc, 6U);  // q, mask, 2*k, 2*v (no sink)
 }
 
+TEST(PlannerPatternTest, OwnerAttentionMultiOwnerVerifyFusesEqualAndUnequalKvLengths) {
+  std::vector<ex::Implementation> impls = Everything();
+  impls.push_back(Fake("t.mask", Any(ir::Primitive(Op::kMaskBuild))));
+  impls.push_back(Fake("t.attn", Any(ir::Primitive(Op::kAttention))));
+  impls.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
+  impls.push_back(Fake("t.fill", Any(ir::Primitive(Op::kFill))));
+  impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
+  impls.push_back(Fake("t.pad", Any(ir::Primitive(Op::kPad))));
+  impls.push_back(Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention))));
+  const auto registry = Registry(std::move(impls));
+
+  constexpr std::uint32_t kOwners = 4;
+  constexpr std::uint64_t kRows = 4;
+  constexpr std::uint64_t kD = 4;
+  constexpr std::uint64_t kHeads = 2;
+  const auto build_graph = [&](std::array<std::uint64_t, kOwners> kv_cells, bool with_sinks) {
+    ir::Builder b;
+    b.SetJoined();
+    const auto joined = b.Input(F32({kD, kHeads, kOwners * kRows}));
+    const TensorId sink = with_sinks ? b.Weight(F32({kHeads}), W(0)) : TensorId{};
+    std::array<TensorId, kOwners> masks{}, outs{};
+    for (std::uint8_t owner = 0; owner != kOwners; ++owner) {
+      b.SetOwner(owner);
+      const auto qpos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kRows})));
+      const auto cells = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kv_cells[owner]})));
+      masks[owner] = b.MaskBuild(qpos, cells, kRows, {.exact_rows = false});
+    }
+    const std::uint64_t owner_q_bytes = kD * kHeads * kRows * sizeof(float);
+    for (std::uint8_t owner = 0; owner != kOwners; ++owner) {
+      b.SetOwner(owner);
+      const auto cache_format =
+          ir::Dense(Encoding::kF16, ir::ShapeOf({kD, kHeads, kv_cells[owner]}));
+      const auto k = b.State(cache_format, {.tensor = 0, .segment = owner});
+      const auto v = b.State(cache_format, {.tensor = 1, .segment = owner});
+      const auto qview = b.View(joined, ir::ShapeOf({kD, kHeads, kRows}), b.tensor(joined).nb,
+                                owner * owner_q_bytes);
+      const auto key = b.View(k, ir::ShapeOf({kD, kHeads, kv_cells[owner]}), b.tensor(k).nb, 0);
+      const auto value = b.View(v, ir::ShapeOf({kD, kHeads, kv_cells[owner]}), b.tensor(v).nb, 0);
+      const auto attention = b.Attention(
+          b.Permute(qview, {0, 2, 1, 3}), b.Permute(key, {0, 2, 1, 3}),
+          b.Permute(value, {0, 2, 1, 3}), masks[owner], sink, {.scale = 1.0F, .sinks = with_sinks});
+      outs[owner] = b.Reshape(attention, ir::ShapeOf({kD * kHeads, kRows}));
+    }
+    b.SetJoined();
+    TensorId cat = outs[0];
+    for (std::size_t i = 1; i < kOwners; ++i) cat = b.Concat(cat, outs[i], 1);
+    b.Output(cat);
+    return Finish(b);
+  };
+
+  // Equal KV lengths + sinks in pure kVerify phase.
+  {
+    auto graph = build_graph({8, 8, 8, 8}, true);
+    StepShape shape;
+    shape.phase = Phase::kVerify;
+    for (std::uint8_t i = 0; i < kOwners; ++i) {
+      shape.segments.push_back({.slot = i, .rows = kRows, .outputs = kRows});
+    }
+    const StepPlan planned = PlanOf(graph.Clone(), registry, {}, PlanOptions{.shape = &shape});
+    EXPECT_EQ(std::ranges::count(Patterns(planned), "owner_attention"), 1);
+    std::vector<const ir::Node*> fused_nodes;
+    for (const ir::Node& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kOwnerAttention)) fused_nodes.push_back(&n);
+    }
+    ASSERT_EQ(fused_nodes.size(), 1U);
+    const auto p = fused_nodes[0]->Params<ir::OwnerAttnParams>();
+    EXPECT_EQ(p.owners, kOwners);
+    EXPECT_TRUE(p.attn.sinks);
+    EXPECT_EQ(fused_nodes[0]->nsrc, 2U + (2U * kOwners) + 1U);
+  }
+
+  // Unequal KV lengths with `disable owner_padded_reads` and origin_phase = kVerify.
+  {
+    auto graph = build_graph({4, 8, 4, 12}, false);
+    const Policy policy = ParsePolicy("max_decode_rows 16\ndisable owner_padded_reads\n").value();
+    StepShape shape;
+    shape.phase = Phase::kPrefill;
+    for (std::uint8_t i = 0; i < kOwners; ++i) {
+      shape.segments.push_back(
+          {.slot = i, .rows = kRows, .outputs = kRows, .origin_phase = Phase::kVerify});
+    }
+    const StepPlan planned = PlanOf(graph.Clone(), registry, policy, PlanOptions{.shape = &shape});
+    EXPECT_EQ(std::ranges::count(Patterns(planned), "owner_attention"), 1);
+    std::size_t fused_count = 0;
+    for (const ir::Node& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kOwnerAttention)) ++fused_count;
+    }
+    EXPECT_EQ(fused_count, 1U);
+  }
+
+  // Plain 4-owner prefill (rows = 4) must still not fuse into owner_attention.
+  {
+    auto graph = build_graph({8, 8, 8, 8}, false);
+    StepShape shape;
+    shape.phase = Phase::kPrefill;
+    for (std::uint8_t i = 0; i < kOwners; ++i) {
+      shape.segments.push_back({.slot = i, .rows = kRows, .outputs = 1});
+    }
+    const StepPlan planned = PlanOf(graph.Clone(), registry, {}, PlanOptions{.shape = &shape});
+    EXPECT_EQ(std::ranges::count(Patterns(planned), "owner_attention"), 0);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, OwnerAttentionRequiresCompatibleOwnersAndPrivateQueries) {
   const auto registry = Registry({Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {

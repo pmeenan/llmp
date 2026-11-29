@@ -276,5 +276,7 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnSingleOwnerCommonVeri
     const LaunchContext& launch, const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnSingleOwnerCommonVerify(LaunchContext& launch,
                                                                     ggml_tensor* node);
+std::optional<ScopedKey> FlashAttnSingleOwnerCommonVerifyScoped(const LaunchContext& launch,
+                                                                const ggml_tensor* node);
 }  // namespace llmp::kernels::ggml
 #endif  // LLMP_KERNELS_GGML_FATTN_OWNER_COMMON_H_
