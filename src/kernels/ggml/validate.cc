@@ -278,61 +278,28 @@ std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node) 
   return {};
 }
 
-namespace {
-std::expected<void, KernelFailure> CheckMulMatBf16VecBase(const ggml_tensor* node,
-                                                          std::string_view name) {
+std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
   if (auto checked = CheckMulMatInto(node, node, /*cublas=*/true); !checked) {
     return checked;
   }
   if (Tf32Product(node)) {
-    return Rejected(std::string(name) + " does not accept TF32 accumulation");
+    return Rejected("llmp.mul_mat.bf16_vec does not accept TF32 accumulation");
   }
   const ggml_tensor* weights = node->src[0];
   const ggml_tensor* input = node->src[1];
   if ((weights->type != GGML_TYPE_BF16 && weights->type != GGML_TYPE_F16) ||
       input->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
-    return Rejected(std::string(name) + " takes BF16/F16 weights and F32 activations/output");
+    return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16 weights and F32 activations/output");
   }
   if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || weights->ne[0] % 8 != 0 ||
       weights->ne[2] != 1 || weights->ne[3] != 1 || input->ne[2] != 1 || input->ne[3] != 1 ||
       !ggml_is_contiguous(weights) || !ggml_is_contiguous(input) || !ggml_is_contiguous(node)) {
-    return Rejected(std::string(name) +
-                    " requires 2D contiguous tensors with K%8==0 and 1..32 rows");
+    return Rejected(
+        "llmp.mul_mat.bf16_vec requires 2D contiguous tensors with K%8==0 and 1..32 rows");
   }
   if ((reinterpret_cast<std::uintptr_t>(weights->data) % 16) != 0 ||
       (reinterpret_cast<std::uintptr_t>(input->data) % 16) != 0) {
-    return Rejected(std::string(name) + " requires 16-byte aligned weights and input");
-  }
-  return {};
-}
-}  // namespace
-
-std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
-  if (auto checked = CheckMulMatBf16VecBase(node, "llmp.mul_mat.bf16_vec"); !checked) {
-    return checked;
-  }
-  if (node->src[2] != nullptr) {
-    return Rejected("llmp.mul_mat.bf16_vec does not accept a residual operand");
-  }
-  return {};
-}
-
-std::expected<void, KernelFailure> CheckMulMatAddBf16Vec(const ggml_tensor* node) {
-  if (auto checked = CheckMulMatBf16VecBase(node, "llmp.mul_mat_add.bf16_vec"); !checked) {
-    return checked;
-  }
-  const ggml_tensor* residual = node->src[2];
-  if (residual == nullptr || !IsF32(residual) || !Bound(residual) || ggml_is_empty(residual) ||
-      !AllSane({residual}) || !Current(residual) || !ggml_is_contiguous(residual) ||
-      !Aligned(residual, sizeof(float))) {
-    return Rejected("llmp.mul_mat_add.bf16_vec requires a bound contiguous F32 residual");
-  }
-  if (residual->ne[0] != node->ne[0] || (residual->ne[1] != node->ne[1] && residual->ne[1] != 1) ||
-      residual->ne[2] != 1 || residual->ne[3] != 1) {
-    return Rejected("llmp.mul_mat_add.bf16_vec residual shape must be [n, rows] or [n, 1]");
-  }
-  if (!Disjoint(node, residual, /*in_place=*/residual->ne[1] == node->ne[1])) {
-    return Rejected("llmp.mul_mat_add.bf16_vec output overlaps residual improperly");
+    return Rejected("llmp.mul_mat.bf16_vec requires 16-byte aligned weights and input");
   }
   return {};
 }

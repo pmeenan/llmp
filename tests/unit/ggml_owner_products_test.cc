@@ -1239,38 +1239,4 @@ TEST(GgmlBf16VectorSelectionTest, Bf16Vec128AcceptsSingleRowForBatchParity) {
   }
 }
 
-TEST(GgmlBf16VectorSelectionTest, Bf16Vec128AcceptsSmallKAndPlansFusedProductAdd) {
-  const auto* prod_cap = kg::CapabilityOf(kg::kMulMatBf16Vec);
-  const auto* add_cap = kg::CapabilityOf(kg::kMulMatAddBf16Vec);
-  ASSERT_NE(prod_cap, nullptr);
-  ASSERT_NE(add_cap, nullptr);
-
-  const auto registry = Registry();
-  for (const std::uint64_t k : {64ULL, 2304ULL}) {
-    for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL}) {
-      SCOPED_TRACE("k=" + std::to_string(k) + " rows=" + std::to_string(rows));
-      ir::Builder b;
-      const ir::WeightRef wr{.role = 1};
-      const auto w = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({k, 512})), wr);
-      const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({k, rows})));
-      const auto res = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({512, rows})));
-      const auto prod = b.MatMul(w, x);
-      b.Output(b.Add(res, prod));
-      auto graph = std::move(b).Finish().value();
-
-      const auto planned = pl::Plan(std::move(graph), registry,
-                                    {.device_class = "sm_121", .arch = 121}, pl::Policy{});
-      ASSERT_TRUE(planned.has_value()) << planned.error().detail;
-      bool saw_fused = false;
-      for (const auto& step : planned->steps) {
-        if (step.implementation < registry.size() &&
-            registry.at(step.implementation).name == kg::kMulMatAddBf16Vec) {
-          saw_fused = true;
-        }
-      }
-      EXPECT_TRUE(saw_fused) << "expected product_add to fuse into llmp.mul_mat_add.bf16_vec";
-    }
-  }
-}
-
 }  // namespace

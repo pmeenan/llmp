@@ -6516,14 +6516,6 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             !CheckMulMatBf16Vec(node))
           return Refused("a selected BF16 128-bit vector product left its physical domain");
       }
-      if (impl.name == kMulMatAddBf16Vec) {
-        if (s.nodes.size() != 1 || want.size() != 1)
-          return Refused("a selected BF16 vector product+add has several nodes");
-        const auto& n = p_.node(s.nodes.front());
-        auto* node = want[0];
-        if (n.key != ir::Fused(FusedKind::kMatMulAdd) || !CheckMulMatAddBf16Vec(node))
-          return Refused("a selected BF16 128-bit vector product+add left its physical domain");
-      }
       if (impl.name == kMulMatVecFRows) {
         if (s.nodes.size() != 1 || want.size() != 1)
           return Refused("a selected vector product has several nodes");
@@ -7047,7 +7039,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kMatMulGlu:
       return Selected(id).starts_with("llmp.vecq");
     case FusedKind::kMatMulAdd:
-      return Selected(id) == kMxfp8GemmAddName || Selected(id) == kMulMatAddBf16Vec;
+      return Selected(id) == kMxfp8GemmAddName;
     default:
       return false;
   }
@@ -8870,13 +8862,6 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       return {};
     }
     case FusedKind::kMatMulAdd: {
-      if (Selected(id) == kMulMatAddBf16Vec) {
-        ggml_tensor* t = ggml_mul_mat(c_, src(0), src(1));
-        t->src[2] = src(2);
-        Node(t, id);
-        set(0, t);
-        return {};
-      }
       const ir::TensorDesc& w = desc(0);
       const ir::TensorDesc& x = desc(1);
       if (Selected(id) != kMxfp8GemmAddName || w.format.encoding != Encoding::kMxfp8)
@@ -9857,8 +9842,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kMatMulAdd) || n.key == ir::Fused(FusedKind::kGluMatMul)) {
         const auto selected = planned_implementation(graph, n);
         if (n.key == ir::Fused(FusedKind::kMatMulAdd) &&
-            (selected == kMulMatAddFused || selected == kMxfp8GemmAddName ||
-             selected == kMulMatAddBf16Vec))
+            (selected == kMulMatAddFused || selected == kMxfp8GemmAddName))
           return true;
         return !selected.empty() && options_.selected_source != nullptr &&
                options_.selected_source->Owns(selected);
