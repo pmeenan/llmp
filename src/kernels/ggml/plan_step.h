@@ -377,6 +377,7 @@ inline constexpr std::string_view kMulMatVecQRows = "llmp.mul_mat.mmvq_rows";
 inline constexpr std::string_view kMulMatIdVecQRows = "llmp.mul_mat_id.mmvq_rows";
 inline constexpr std::string_view kMulMatVecFRows = "llmp.mul_mat.mmvf_rows";
 inline constexpr std::string_view kMulMatBf16Vec = "llmp.mul_mat.bf16_vec";
+inline constexpr std::string_view kMulMatBf16Siblings = "llmp.mul_mat.bf16_siblings";
 // The most columns (tokens) a row-invariant product takes (ops_ext.h
 // kRowsMaxColumns).
 inline constexpr std::int64_t kRowInvariantColumns = 32;

@@ -7040,6 +7040,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kSsmChunk:
     case FusedKind::kSsmOwnersConv:
     case FusedKind::kSsmOwnersScan:
+    case FusedKind::kBf16SiblingProducts:
       return true;
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
@@ -8544,6 +8545,31 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kBf16SiblingProducts: {
+      const std::size_t count = n.nout;
+      if (count < 2 || count > static_cast<std::size_t>(kBf16SiblingsMax) || n.nsrc != count + 1) {
+        return Refused("bf16_sibling_products arity out of bounds");
+      }
+      std::array<ggml_tensor*, kBf16SiblingsMax> weights{};
+      Bf16SiblingsLayout layout{};
+      layout.rows = static_cast<std::int64_t>(desc(count).ne(1));
+      layout.count = static_cast<int>(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        weights[i] = src(i);
+        layout.n[i] = static_cast<std::int64_t>(desc(i).ne(1));
+      }
+      ggml_tensor* blob = Bf16Siblings(c_, std::span(weights).first(count), src(count));
+      if (!blob) return Refused("bf16_sibling_products exceeds storage bounds");
+      Node(blob, id);
+      placed_root_[n.out[0].v] = blob;
+      for (std::size_t i = 0; i < count; ++i) {
+        ggml_tensor* out = TypedView(c_, blob, GGML_TYPE_F32, layout.n[i], layout.rows,
+                                     layout.offset(static_cast<int>(i)));
+        Node(out, id);
+        set(i, out);
+      }
+      return {};
+    }
     case FusedKind::kDupUpAdd: {
       const auto p = n.Params<ir::DupUpParams>();
       ggml_tensor* t = DupUpAdd(c_, src(0), src(1), p.factor_t);
@@ -9968,6 +9994,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
                (PackedProductPair(graph, n) || SeparatePreparedProducts(graph, n) ||
                 selected.contains(".sibling"));
       }
+      if (n.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == kMulMatBf16Siblings;
+      }
       if (n.key != ir::Primitive(n.key.op)) return false;
       if (n.key.op == Op::kPrepare) {
         if (n.nsrc != 1 || n.nout != 1 || !n.src[0].valid() || !n.out[0].valid()) return false;
@@ -10648,7 +10678,8 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kGdnGateProducts) ||
       n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
       n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kGdnChunk) ||
-      SelectedRoutePlane(graph, n) != 0 || DirectHcPreCarries(graph, n);
+      n.key == ir::Fused(FusedKind::kBf16SiblingProducts) || SelectedRoutePlane(graph, n) != 0 ||
+      DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
   // In-place stream slot update: when every other reader of r (and its views)
   // is a strict transitive ancestor of kWriteSlots and no written value aliases
@@ -10854,6 +10885,20 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
     }
     if (made.key == ir::Fused(FusedKind::kGdnGateProducts)) {
       return rows(1).ne(1) * rows(0).ne(1) * 2 * sizeof(float);
+    }
+    if (made.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
+      const std::size_t count = made.nout;
+      if (count < 2 || count > static_cast<std::size_t>(kBf16SiblingsMax) ||
+          made.nsrc != count + 1) {
+        return UINT64_MAX;
+      }
+      Bf16SiblingsLayout layout{};
+      layout.rows = static_cast<std::int64_t>(rows(count).ne(1));
+      layout.count = static_cast<int>(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        layout.n[i] = static_cast<std::int64_t>(rows(i).ne(1));
+      }
+      return layout.bytes();
     }
     if (made.key == ir::Fused(FusedKind::kInverseRopeGroupedMatMul)) {
       return t.ne(0) *

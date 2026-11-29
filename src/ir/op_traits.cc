@@ -27,7 +27,7 @@ namespace {
            decompose,                                                                         \
            ReferencePath::ref,                                                                \
            writes,                                                                            \
-           {a0, a1, -1, -1}},
+           {a0, a1, -1, -1, -1, -1, -1, -1}},
 #define LLMP_PRIMITIVE(op, ...) LLMP_TRAITS(Primitive(Op::op), __VA_ARGS__)
 #define LLMP_FUSED(...)
 constexpr auto kPrimitives = std::to_array<OpTraits>({

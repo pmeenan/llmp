@@ -1457,6 +1457,13 @@ LLMP_GGML_RECIPE("llmp.mul_mat.bf16_vec", llmp::ir::Primitive(llmp::ir::Op::kMat
                  1, ([](ConstNodes n) { return CheckMulMatBf16Vec(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatBf16Vec(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.mul_mat.bf16_siblings",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kBf16SiblingProducts),
+                 "Float16Vec256PdlSiblingsKernel: horizontal sibling BF16/F16 256-bit streaming "
+                 "multi-projection GEMV with PDL (bit-identical to llmp.mul_mat.bf16_vec)",
+                 1, ([](ConstNodes n) { return CheckBf16Siblings(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return MulMatBf16Siblings(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.argmax", llmp::ir::Primitive(llmp::ir::Op::kTopK),
                  "ArgmaxKernel<probability>: a block a row, the highest value, the lowest index "
                  "among equals; optionally its softmax probability, a second pass in a fixed "

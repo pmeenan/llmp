@@ -723,7 +723,7 @@ class GgmlBiasedRouteGpu : public ::testing::Test {
   };
   std::unique_ptr<Lifetime> paid;
   void SetUp() override {
-    static_assert(sizeof(ir::Node) <= 192 && sizeof(ir::TensorDesc) <= 160);
+    static_assert(sizeof(ir::Node) <= 208 && sizeof(ir::TensorDesc) <= 160);
     static_assert(sizeof(void*) == 8 && sizeof(std::string) <= 32);
     // The 16-plan fixture allowance absorbs at most 16 KiB above the prior
     // LoweredStep cap, within the existing 128 MiB retained-fixture charge.

@@ -1068,6 +1068,72 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
          packed64(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4, 4);
 }
 
+bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 || q.k < 256 ||
+      (q.k % 16) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
+      !std::ranges::all_of(q.params.subspan(sizeof(*p)),
+                           [](std::byte value) { return value == std::byte{0}; }) ||
+      (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
+      p->hint != ir::ProductHint::kNone || p->arithmetic == ir::ProductArithmetic::kTf32F32 ||
+      p->reserved[0] || p->reserved[1]) {
+    return false;
+  }
+  std::size_t n_inputs = 0;
+  std::size_t n_outputs = 0;
+  for (const auto& op : q.operands) {
+    if (op.operand >= ex::kOutputOperand) {
+      ++n_outputs;
+    } else {
+      ++n_inputs;
+    }
+  }
+  if (n_outputs < 2 || n_outputs > static_cast<std::size_t>(kBf16SiblingsMax) ||
+      n_inputs != n_outputs + 1) {
+    return false;
+  }
+  const auto packed64 = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
+                            std::uint64_t rows, std::uint64_t element, std::uint64_t align) {
+    const auto* op = Operand(q, index);
+    if (!op || op->encoding != encoding || op->layout != Layout::kDense || !op->memory ||
+        op->ne != std::array<std::uint64_t, 4>{columns, rows, 1, 1}) {
+      return false;
+    }
+    std::uint64_t pitch = 0;
+    std::uint64_t bytes = 0;
+    if (__builtin_mul_overflow(columns, element, &pitch) ||
+        __builtin_mul_overflow(pitch, rows, &bytes)) {
+      return false;
+    }
+    const auto& m = *op->memory;
+    return m.nb == std::array<std::uint64_t, 4>{element, pitch, bytes, bytes} &&
+           (m.root_alignment == 0 || (m.root_alignment >= align && m.root_alignment % align == 0)) &&
+           m.view_offset % align == 0;
+  };
+  const auto* w0 = Operand(q, 0);
+  if (!w0 || (w0->encoding != Encoding::kBF16 && w0->encoding != Encoding::kF16)) return false;
+  const Encoding w_enc = w0->encoding;
+  if (!packed64(static_cast<std::uint8_t>(n_outputs), Encoding::kF32, q.k, q.rows, 4, 16)) {
+    return false;
+  }
+  Bf16SiblingsLayout layout{};
+  layout.rows = static_cast<std::int64_t>(q.rows);
+  layout.count = static_cast<int>(n_outputs);
+  for (std::size_t i = 0; i < n_outputs; ++i) {
+    const auto* wi = Operand(q, static_cast<std::uint8_t>(i));
+    if (!wi || wi->ne[1] == 0) return false;
+    const std::uint64_t ni = wi->ne[1];
+    if (!packed64(static_cast<std::uint8_t>(i), w_enc, q.k, ni, 2, 32) ||
+        !packed64(static_cast<std::uint8_t>(ex::kOutputOperand + i), Encoding::kF32, ni, q.rows, 4,
+                  4)) {
+      return false;
+    }
+    layout.n[i] = static_cast<std::int64_t>(ni);
+  }
+  const std::uint64_t total_bytes = layout.bytes();
+  return total_bytes > 0 && total_bytes <= static_cast<std::uint64_t>(INT32_MAX);
+}
+
 bool AcceptsFloatProductFusion(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   // Upstream MMVF's one-column F16 case on NVIDIA: even K and a
@@ -6410,6 +6476,20 @@ constexpr ex::Capability Bf16Vec128Product() {
   return cap;
 }
 
+constexpr std::array<Rule, 4> kBf16SiblingsRules = {
+    {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16OrF16, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+
+constexpr ex::Capability Bf16SiblingsProduct() {
+  auto cap =
+      Cap(ir::Fused(FusedKind::kBf16SiblingProducts), kBf16SiblingsRules, &AcceptsBf16Siblings,
+          false, {}, 4, {.min_rows = 1, .max_rows = 4, .k_multiple = 16, .n_multiple = 1});
+  cap.needs_tuning = false;
+  return cap;
+}
+
 constexpr ir::OpKey P(Op op) { return ir::Primitive(op); }
 constexpr ir::OpKey F(FusedKind kind) { return ir::Fused(kind); }
 
@@ -6619,6 +6699,9 @@ const std::array kEntries = {
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
     Entry{kMulMatBf16Vec, Bf16Vec128Product(),
           "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..4 rows"},
+    Entry{kMulMatBf16Siblings, Bf16SiblingsProduct(),
+          "; horizontal sibling BF16/F16 256-bit streaming multi-projection GEMV with PDL, 2..8 "
+          "siblings, 1..4 rows"},
     Entry{kMulMatVecFRows, Bf16VectorProduct(),
           "; exact output-typed tuning; packed BF16/F32/F32 product, 1..8 physical columns"},
     Entry{"ggml.mul_mat.mmvf",

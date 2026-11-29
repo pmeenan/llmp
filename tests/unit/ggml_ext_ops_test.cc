@@ -15099,4 +15099,74 @@ TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact
   }
 }
 
+TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
+  struct SiblingCase {
+    std::int64_t k;
+    std::vector<std::int64_t> ns;
+    ggml_type w_type;
+  };
+  const std::vector<SiblingCase> cases = {
+      // M = 2 (k < 4096 -> block 128)
+      {.k = 2304, .ns = {2304, 18}, .w_type = GGML_TYPE_BF16},
+      // M = 4 (k >= 4096 -> block 256, mixed small/odd/large n)
+      {.k = 4096, .ns = {1024, 17, 511, 512}, .w_type = GGML_TYPE_BF16},
+      // M = 6 (Inkling-2-Mini sliding attention: wq_du, wv_dv, wk_dv, wr_du, attn_sink_proj, gate)
+      {.k = 2304, .ns = {2304, 256, 256, 1152, 18, 2304}, .w_type = GGML_TYPE_BF16},
+      // M = 6 F16 weights
+      {.k = 2304, .ns = {512, 128, 128, 256, 18, 512}, .w_type = GGML_TYPE_F16},
+  };
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& sc = cases[ci];
+    const std::size_t m = sc.ns.size();
+    std::vector<ggml_tensor*> ws(m, nullptr);
+    for (std::size_t i = 0; i < m; ++i) {
+      const std::size_t elems = static_cast<std::size_t>(sc.k * sc.ns[i]);
+      const std::vector<float> wf = Normal(31000U + ci * 100U + i, elems, 0.1f);
+      if (sc.w_type == GGML_TYPE_BF16) {
+        std::vector<ggml_bf16_t> wb(elems);
+        for (std::size_t e = 0; e < elems; ++e) wb[e] = ggml_fp32_to_bf16(wf[e]);
+        ws[i] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, sc.k, sc.ns[i]), wb);
+      } else {
+        std::vector<ggml_fp16_t> wh(elems);
+        for (std::size_t e = 0; e < elems; ++e) wh[e] = ggml_fp32_to_fp16(wf[e]);
+        ws[i] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, sc.k, sc.ns[i]), wh);
+      }
+    }
+    const std::vector<float> x_all =
+        Normal(32000U + ci * 100U, static_cast<std::size_t>(sc.k * 4), 0.5f);
+    for (const std::int64_t rows : {1, 2, 3, 4}) {
+      std::vector<float> xr(x_all.begin(), x_all.begin() + (sc.k * rows));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, sc.k, rows), xr);
+      ggml_tensor* blob = Place(kg::Bf16Siblings(c(), ws, tx));
+      ASSERT_NE(blob, nullptr);
+      ASSERT_TRUE(kg::CheckBf16Siblings(blob).has_value());
+      Launched(kg::MulMatBf16Siblings(launch(), blob), "bf16_siblings");
+      kg::Bf16SiblingsLayout layout{};
+      layout.rows = rows;
+      layout.count = static_cast<int>(m);
+      for (std::size_t i = 0; i < m; ++i) layout.n[i] = sc.ns[i];
+      for (std::size_t i = 0; i < m; ++i) {
+        ggml_tensor* view = ggml_view_2d(c(), blob, sc.ns[i], rows,
+                                         static_cast<std::size_t>(sc.ns[i]) * sizeof(float),
+                                         layout.offset(static_cast<int>(i)));
+        view->type = GGML_TYPE_F32;
+        view->nb[0] = sizeof(float);
+        view->nb[1] = static_cast<std::size_t>(sc.ns[i]) * sizeof(float);
+        view->nb[2] = view->nb[1] * static_cast<std::size_t>(rows);
+        view->nb[3] = view->nb[2];
+        view->data = static_cast<char*>(blob->data) + view->view_offs;
+        const auto got = Download(view);
+        ggml_tensor* ref = Place(ggml_mul_mat(c(), ws[i], tx));
+        ASSERT_TRUE(kg::CheckMulMatBf16Vec(ref).has_value());
+        Launched(kg::MulMatBf16Vec(launch(), ref), "bf16_vec_ref");
+        const auto want = Download(ref);
+        ASSERT_EQ(got.size(), want.size());
+        EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0)
+            << "bf16_siblings bit-exact mismatch case=" << ci << " sibling=" << i
+            << " n=" << sc.ns[i] << " rows=" << rows;
+      }
+    }
+  }
+}
+
 }  // namespace

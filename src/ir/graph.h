@@ -182,7 +182,9 @@ format::Shape ShapeOf(std::initializer_list<std::uint64_t> ne);
 // Twenty-one since Track 2CB: a four-owner kOwnerBiasedAttention with rel_arg,
 // q_pos, row_sinks, rel_proj and per-owner k, v, mask, cell_pos takes them all.
 inline constexpr std::size_t kMaxSources = 21;
-inline constexpr std::size_t kMaxOutputs = 4;
+// Eight since Track 2CH: horizontal sibling BF16/F16 multi-projection fusion
+// (kBf16SiblingProducts) merges up to 8 shared-input projections into one launch.
+inline constexpr std::size_t kMaxOutputs = 8;
 
 // Whether a node's rows are joined across requests (products, routed
 // experts) or each owner's own (attention over one request's cache,

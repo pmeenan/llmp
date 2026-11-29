@@ -2485,7 +2485,7 @@ Outputs DecomposeInverseRopeGroupedMatMul(D& d, const ParamBytes& params) {
 
 Outputs DecomposePreparedProducts(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(2, 5)) {
+  if (!d.need(2, kMaxOutputs + 1)) {
     return {};
   }
   const ProductParams p = Get<ProductParams>(params);

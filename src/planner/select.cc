@@ -405,6 +405,7 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
                                           .k = s0->ne(0),
                                           .n = ir::Q8PreparedBytes(s0->ne(0), s0->ne(1))};
       case FusedKind::kPreparedProducts:
+      case FusedKind::kBf16SiblingProducts:
         return sources.empty() ? QueryShape{} : Product(s0, sources.back());
       case FusedKind::kStateBankAttention: {
         const ir::TensorDesc* raw = At(sources, 1);

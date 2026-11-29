@@ -61,7 +61,7 @@ struct OpTraits {
   // only when the node actually contains them (gdn_step's optional store).
   // A row names the first two; the rest are -1 (op_traits.cc checks every
   // index against the row's sources).
-  std::array<std::int8_t, 4> aliased_outputs;
+  std::array<std::int8_t, 8> aliased_outputs;
 };
 
 std::span<const OpTraits> PrimitiveTraits();

@@ -1599,6 +1599,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId q{};
   ir::TensorId k_product{};
   ir::TensorId v_product{};
+  ir::TensorId rel_raw{};
+  ir::TensorId row_sink_logits{};
+  ir::TensorId gate_raw{};
   if (d.qkv_fused) {
     const std::uint64_t qkv_dim = (d.heads * q_stride) + (d.kv_heads * d.kd) + (d.kv_heads * d.vd);
     const ir::TensorId qkv = Linear(b, w(kQkv), normalized, qkv_dim);
@@ -1613,11 +1616,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                               ((d.heads * q_stride) + (d.kv_heads * d.kd)) * 4));
   }
   if (!d.qkv_fused) {
-    // Emit Q, V, K projections consecutively on their shared inputs before any
-    // trellis output slicing or bias addition so sibling product patterns (e.g.
-    // affine_sibling_products, trellis_sibling_products) can merge all three
-    // without intervening readers. Keep MatMul+Add adjacent for F16 weights so
-    // float_mul_mat_add (ggml.mul_mat_add.mmvf_fused) still matches each bias.
+    // Emit Q, V, K, relative-bias, row-sink, and separate output-gate
+    // projections consecutively on their shared inputs before any trellis
+    // output slicing, bias addition, or downstream consumers so sibling product
+    // patterns (e.g. affine_sibling_products, trellis_sibling_products,
+    // bf16_sibling_products) can merge them without intervening readers. Keep
+    // MatMul+Add adjacent for F16 weights so float_mul_mat_add
+    // (ggml.mul_mat_add.mmvf_fused) still matches each bias.
     const bool has_kv = !d.borrowed && !d.shared;
     const bool defer_finish =
         (f.stream_needed || has_kv) &&
@@ -1631,6 +1636,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         v_raw = raw_projection(d.kv_tie ? kK : kV, v_input);
         if (!d.kv_tie) k_raw = raw_projection(kK, k_input);
       }
+      if (f.stream_needed && d.relative_bias) rel_raw = b.MatMul(w(kRel), normalized);
+      if (f.stream_needed && d.row_sinks) row_sink_logits = b.MatMul(w(kSinkProj), normalized);
+      if (f.stream_needed && d.separate_output_gate) gate_raw = raw_projection(kGate);
       if (f.stream_needed) q_full = finish_projection(q_raw, kQ, kQBias, d.heads * q_stride);
       if (has_kv) {
         const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
@@ -1733,14 +1741,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   // the [rel_extent, heads, rows] table), and the rows' sink logits, F32 [heads, rows].
   ir::TensorId rel_states{};
   ir::TensorId rel_proj{};
-  ir::TensorId row_sink_logits{};
   if (f.stream_needed && d.relative_bias) {
-    ir::TensorId states =
-        b.Reshape(b.MatMul(w(kRel), normalized), Shape({d.rel_dim, d.heads, rows}));
+    const ir::TensorId rel_prod = rel_raw.valid() ? rel_raw : b.MatMul(w(kRel), normalized);
+    ir::TensorId states = b.Reshape(rel_prod, Shape({d.rel_dim, d.heads, rows}));
     rel_states = EmitClipAndLogScale(f, d, b.Mul(states, w(kRelScale)), d.rel_clip);
     rel_proj = w(kRelProj);
   }
-  if (f.stream_needed && d.row_sinks) row_sink_logits = b.MatMul(w(kSinkProj), normalized);
+  if (f.stream_needed && d.row_sinks && !row_sink_logits.valid())
+    row_sink_logits = b.MatMul(w(kSinkProj), normalized);
   // A segment's (or a RingW sub-segment's: sub_rows its rows) attention
   // with the relative bias at its rows' distances to the cells' positions
   // and its rows' sinks (EmitBiasedSegmentAttention).
@@ -1983,7 +1991,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (d.kv_rotate) joined = EmitHadamardRows(b, f.step, joined, d.rot_v);
   if (d.output_gate) joined = EmitSigmoidOutputGate(b, joined, q_full, d.kd, d.vd, d.heads, rows);
   if (d.separate_output_gate) {
-    const ir::TensorId gate = Linear(b, w(kGate), normalized, d.heads * d.vd);
+    const ir::TensorId gate = gate_raw.valid()
+                                  ? SliceTrellisOutput(b, w(kGate), gate_raw, d.heads * d.vd)
+                                  : Linear(b, w(kGate), normalized, d.heads * d.vd);
     joined = b.Mul(joined, b.Unary(gate, ir::UnaryFn::kSigmoid));
   }
   ir::TensorId projected = Linear(b, w(kOutput), joined, d.width);

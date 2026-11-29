@@ -333,6 +333,10 @@ LLMP_FUSED(kHcNormPost, "hc_norm_post", sizeof(HcNormPostParams), 3, 4, InferFus
 // weights first, as kMatMulGlu's and kMatMulAdd's.
 LLMP_FUSED(kPreparedProducts, "prepared_products", sizeof(ProductParams), 2, 5, InferFused,
            ValidateNone, kFixed, kWhole, true, DecomposePreparedProducts, kDecomposition, 0, -1, -1)
+// (w0, w1, ..., w_{M-1}, x): 2..8 BF16/F16 sibling products wi · x sharing one
+// F32 input x, lowered into a single vector-product launch (Track 2CH).
+LLMP_FUSED(kBf16SiblingProducts, "bf16_sibling_products", sizeof(ProductParams), 3, 9, InferFused,
+           ValidateNone, kFixed, kWhole, true, DecomposePreparedProducts, kDecomposition, 0, -1, -1)
 
 // (x, w, z): NormGateParams: rms_norm(x) · w · sigmoid(z) or SiLU(z)
 LLMP_FUSED(kNormGate, "norm_gate", sizeof(NormGateParams), 3, 3, InferFused, ValidateNone, kFixed,

@@ -399,6 +399,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_fp4_inputs", kElidesNothing},
     {"shared_q8_inputs", kElidesNothing},
     {"affine_sibling_products", kElidesNothing},
+    {"bf16_sibling_products", kElidesNothing},
     {"trellis_sibling_products", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
     {"rms_norm_prepare_fp4", kNotWired},
@@ -9745,6 +9746,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"affine_sibling_products",
        "PlannerPatternCoverageTest.AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs",
        "PlannerPatternCoverageTest.AffineSiblingProductsMergesTwoOrThreeSplitDecodeProjs"},
+      {"bf16_sibling_products",
+       "PlannerPatternCoverageTest.Bf16SiblingProductsMergesTwoToSixDecodeProjs",
+       "PlannerPatternCoverageTest.Bf16SiblingProductsMergesTwoToSixDecodeProjs"},
       {"trellis_sibling_products",
        "PlannerPatternCoverageTest.TrellisSiblingProductsMergesTwoOrThreeTrellisDecodeProjs",
        "PlannerPatternCoverageTest.TrellisSiblingProductsMergesTwoOrThreeTrellisDecodeProjs"},
@@ -10875,6 +10879,96 @@ TEST(PlannerPatternCoverageTest, TrellisSiblingProductsMergesTwoOrThreeTrellisDe
     for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
       if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
         EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
+  }
+}
+
+TEST(PlannerPatternCoverageTest, Bf16SiblingProductsMergesTwoToSixDecodeProjs) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.bf16_mm", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("t.bf16_sib", Any(ir::Fused(FusedKind::kBf16SiblingProducts))));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto make_siblings = [](std::span<const std::uint64_t> ns, std::uint64_t rows,
+                                std::uint64_t k = 2304, Encoding w_enc = Encoding::kBF16,
+                                Encoding x_enc = Encoding::kF32) {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(x_enc, ir::ShapeOf({k, rows})));
+    std::vector<ir::TensorId> ys;
+    for (std::size_t i = 0; i < ns.size(); ++i) {
+      const auto wi =
+          b.Weight(ir::Dense(w_enc, ir::ShapeOf({k, ns[i]})), W(static_cast<std::uint16_t>(i)));
+      ys.push_back(b.MatMul(wi, x));
+    }
+    for (const auto y : ys) b.Output(y);
+    return Finish(b);
+  };
+
+  // M = 2, 4, 6 siblings (including Inkling-2-Mini's 6 sliding projections with n=18) fuse into 1.
+  for (const std::vector<std::uint64_t>& ns :
+       {std::vector<std::uint64_t>{2304, 1152}, std::vector<std::uint64_t>{2304, 256, 256, 2304},
+        std::vector<std::uint64_t>{2304, 256, 256, 1152, 18, 2304}}) {
+    for (const std::uint64_t rows : {1ULL, 4ULL}) {
+      const auto planned = PlanOf(make_siblings(ns, rows), registry);
+      ASSERT_EQ(std::ranges::count(planned.applied, "bf16_sibling_products", &Applied::pattern), 1);
+      std::size_t fused_count = 0;
+      for (const auto& n : planned.graph.nodes()) {
+        if (n.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
+          EXPECT_EQ(n.nout, ns.size());
+          EXPECT_EQ(n.nsrc, ns.size() + 1);
+          ++fused_count;
+        }
+      }
+      EXPECT_EQ(fused_count, 1U);
+      EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+    }
+  }
+
+  // Intervening consumer of sibling 0 splits the group cleanly without breaking order.
+  {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, 2})));
+    const auto w0 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 512})), W(0));
+    const auto w1 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 512})), W(1));
+    const auto w2 = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 512})), W(2));
+    const auto y0 = b.MatMul(w0, x);
+    const auto y1 = b.MatMul(w1, x);
+    const auto s0 = b.Scale(y0, 0.5f);  // consumes y0 before y2
+    const auto y2 = b.MatMul(w2, x);
+    b.Output(s0);
+    b.Output(y1);
+    b.Output(y2);
+    const auto planned = PlanOf(Finish(b), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "bf16_sibling_products", &Applied::pattern), 1);
+    for (const auto& n : planned.graph.nodes()) {
+      if (n.key == ir::Fused(FusedKind::kBf16SiblingProducts)) {
+        EXPECT_EQ(n.nout, 2U);
+      }
+    }
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+
+  // Refusals: rows > 4, F32 weights, K < 256, K not multiple of 16, row_invariant=true.
+  const auto pat = FindPattern("bf16_sibling_products");
+  ASSERT_NE(pat, nullptr);
+  const std::array<std::uint64_t, 2> pair{512, 256};
+  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  for (const auto& bad :
+       std::array{make_siblings(pair, 5), make_siblings(pair, 2, 2304, Encoding::kF32),
+                  make_siblings(pair, 2, 128), make_siblings(pair, 2, 264)}) {
+    const MatchContext ctx(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i) {
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
+        EXPECT_FALSE(pat->match(ctx, ir::NodeId{i}));
+      }
+    }
+  }
+  const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
+  const auto ok_graph = make_siblings(pair, 2);
+  const MatchContext ri_ctx(ok_graph, ri_view);
+  for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {
+    if (ok_graph.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul)) {
+      EXPECT_FALSE(pat->match(ri_ctx, ir::NodeId{i}));
+    }
   }
 }
 

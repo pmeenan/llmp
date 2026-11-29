@@ -5015,4 +5015,49 @@ TEST(GgmlLowerTest, Track2CCRouterBf16VecDualGateAndShortConvAddLowering) {
   }
 }
 
+TEST(GgmlLowerTest, Track2CHBf16SiblingsPlansAndLowersToSingleStep) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  const std::array<std::uint64_t, 6> ns{2304, 256, 256, 1152, 18, 2304};
+  for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, rows})));
+    std::vector<ir::TensorId> ys;
+    std::vector<co::StepWeight> weights;
+    for (std::size_t i = 0; i < ns.size(); ++i) {
+      const ir::WeightRef ref{.component = 1, .role = static_cast<std::uint16_t>(i)};
+      const auto wi = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, ns[i]})), ref);
+      weights.push_back(co::StepWeight{
+          .tensor = wi,
+          .ref = ref,
+          .parts = {{"w" + std::to_string(i), llmp::format::PartRole::kData}},
+      });
+      ys.push_back(b.MatMul(wi, x));
+    }
+    for (const auto y : ys) b.Output(y);
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const auto sib_steps = std::ranges::count_if(plan->steps, [&](const auto& s) {
+      return registry.at(s.implementation).name == kg::kMulMatBf16Siblings;
+    });
+    EXPECT_EQ(sib_steps, 1) << "rows=" << rows;
+    EXPECT_FALSE(std::ranges::any_of(
+        plan->steps,
+        [&](const auto& s) { return registry.at(s.implementation).name == kg::kMulMatBf16Vec; }))
+        << "rows=" << rows;
+    const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), weights};
+    auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    const auto lowered_sib = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+      return s.implementation == kg::kMulMatBf16Siblings;
+    });
+    EXPECT_EQ(lowered_sib, 1) << "rows=" << rows;
+  }
+}
+
 }  // namespace

@@ -2434,6 +2434,14 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
       ir::ForEachWrite(c.graph(), c.node(NodeId{i}),
                        [&](TensorId root) { unwritten = unwritten && root != c.graph().root(x); });
     if (!unwritten) continue;
+    bool blocked_by_consumer = false;
+    for (const TensorId out : outs) {
+      if (std::ranges::any_of(c.readers(out), [&](NodeId r) { return r < reader; })) {
+        blocked_by_consumer = true;
+        break;
+      }
+    }
+    if (blocked_by_consumer) break;
     match.nodes.push_back(reader);
     match.sources.push_back(prod.src[0]);
     outs.push_back(prod.out[0]);
@@ -2457,6 +2465,116 @@ void AffineSiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t
                                               std::span(encodings).first(m.nodes.size()));
   for (std::size_t i = 0; i < m.nodes.size(); ++i)
     c.Set(c.original().node(m.nodes[i]).out[0], outputs[i]);
+}
+
+// Two to eight BF16/F16 sibling decode projections sharing one dense F32 input
+// (e.g. attention Q/V/K/Rel/Sink/Gate or FFN gate/up) merged into one
+// FusedKind::kBf16SiblingProducts launch (bit-identical to standalone
+// llmp.mul_mat.bf16_vec, eliminating per-projection launches and wave tails).
+std::optional<Match> Bf16SiblingProductsMatch(const MatchContext& c, NodeId anchor) {
+  const auto& first = c.node(anchor);
+  if (first.key != Prim(Op::kMatMul) || c.taken(anchor) || c.view().row_invariant()) {
+    return std::nullopt;
+  }
+  const auto p0 = first.Params<ir::ProductParams>();
+  if ((p0.accumulate != ir::Accumulate::kDefault && p0.accumulate != ir::Accumulate::kF32) ||
+      p0.hint != ir::ProductHint::kNone || p0.arithmetic == ir::ProductArithmetic::kTf32F32 ||
+      p0.reserved != decltype(p0.reserved){} ||
+      p0.arithmetic_reserved != decltype(p0.arithmetic_reserved){}) {
+    return std::nullopt;
+  }
+  const auto x = first.src[1];
+  const auto& xd = c.tensor(x);
+  if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(xd) || xd.ne(0) < 256 || (xd.ne(0) % 16U) != 0U || xd.ne(1) < 1 ||
+      xd.ne(1) > 4 || xd.ne(2) != 1 || xd.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const auto& w0 = c.tensor(first.src[0]);
+  const auto w_enc = w0.format.encoding;
+  if ((w_enc != format::Encoding::kBF16 && w_enc != format::Encoding::kF16) ||
+      w0.format.layout != format::Layout::kDense || !ir::IsContiguous(w0) || w0.ne(0) != xd.ne(0) ||
+      w0.ne(1) == 0 || w0.ne(2) != 1 || w0.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const auto& out0 = c.tensor(first.out[0]);
+  if (out0.format.encoding != format::Encoding::kF32 ||
+      out0.format.layout != format::Layout::kDense || !ir::IsContiguous(out0)) {
+    return std::nullopt;
+  }
+  Match match;
+  match.nodes.push_back(anchor);
+  match.sources.push_back(first.src[0]);
+  match.params = ir::ToBytes(p0);
+  std::vector<TensorId> outs{first.out[0]};
+  for (const auto reader : c.readers(x)) {
+    if (reader <= anchor || std::ranges::contains(match.nodes, reader)) continue;
+    if (match.nodes.size() >= ir::kMaxOutputs) break;
+    const auto& prod = c.node(reader);
+    if (c.taken(reader) || prod.key != Prim(Op::kMatMul) || prod.src[1] != x) continue;
+    const auto& outi = c.tensor(prod.out[0]);
+    if (outi.format.encoding != format::Encoding::kF32 ||
+        outi.format.layout != format::Layout::kDense || !ir::IsContiguous(outi)) {
+      continue;
+    }
+    const auto pi = prod.Params<ir::ProductParams>();
+    if (pi.hint != p0.hint || pi.arithmetic != p0.arithmetic || pi.accumulate != p0.accumulate ||
+        pi.reserved != p0.reserved || pi.arithmetic_reserved != p0.arithmetic_reserved) {
+      continue;
+    }
+    const auto& wi = c.tensor(prod.src[0]);
+    if (wi.format.encoding != w_enc || wi.format.layout != format::Layout::kDense ||
+        !ir::IsContiguous(wi) || wi.ne(0) != w0.ne(0) || wi.ne(1) == 0 || wi.ne(2) != 1 ||
+        wi.ne(3) != 1) {
+      continue;
+    }
+    bool unwritten = true;
+    const TensorId x_root = c.graph().root(x);
+    const TensorId w_root = c.graph().root(prod.src[0]);
+    for (std::uint32_t i = anchor.v + 1; i < reader.v; ++i) {
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
+        unwritten = unwritten && root != x_root && root != w_root;
+      });
+    }
+    if (!unwritten) continue;
+    bool blocked_by_consumer = false;
+    for (const TensorId out : outs) {
+      if (std::ranges::any_of(c.readers(out), [&](NodeId r) { return r < reader; })) {
+        blocked_by_consumer = true;
+        break;
+      }
+    }
+    if (blocked_by_consumer) break;
+    match.nodes.push_back(reader);
+    if (!KeepsOrder(c, match)) {
+      match.nodes.pop_back();
+      break;
+    }
+    match.sources.push_back(prod.src[0]);
+    outs.push_back(prod.out[0]);
+  }
+  if (match.nodes.size() < 2) return std::nullopt;
+  match.sources.push_back(x);
+  if (!KeepsOrder(c, match) || !Implemented(c, ir::Fused(FusedKind::kBf16SiblingProducts),
+                                            match.sources, outs, match.params)) {
+    return std::nullopt;
+  }
+  return match;
+}
+
+void Bf16SiblingProductsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  if (index + 1 != m.nodes.size()) return;
+  ContextOf(c, c.original().node(m.nodes.back()));
+  std::array<TensorId, ir::kMaxSources> sources{};
+  for (std::size_t i = 0; i < m.sources.size(); ++i) sources[i] = c.Map(m.sources[i]);
+  std::array<format::Encoding, ir::kMaxOutputs> encodings{};
+  encodings.fill(format::Encoding::kF32);
+  const auto outputs = c.builder().FusedBytes(FusedKind::kBf16SiblingProducts,
+                                              std::span(sources).first(m.sources.size()), m.params,
+                                              std::span(encodings).first(m.nodes.size()));
+  for (std::size_t i = 0; i < m.nodes.size(); ++i) {
+    c.Set(c.original().node(m.nodes[i]).out[0], outputs[i]);
+  }
 }
 
 // Two or three trellis sibling decode projections sharing one F16 input
@@ -2519,6 +2637,14 @@ std::optional<Match> TrellisSiblingProductsMatch(const MatchContext& c, NodeId a
       ir::ForEachWrite(c.graph(), c.node(NodeId{i}),
                        [&](TensorId root) { unwritten = unwritten && root != c.graph().root(x); });
     if (!unwritten) continue;
+    bool blocked_by_consumer = false;
+    for (const TensorId out : outs) {
+      if (std::ranges::any_of(c.readers(out), [&](NodeId r) { return r < reader; })) {
+        blocked_by_consumer = true;
+        break;
+      }
+    }
+    if (blocked_by_consumer) break;
     match.nodes.push_back(reader);
     match.sources.push_back(prod.src[0]);
     outs.push_back(prod.out[0]);
@@ -4898,6 +5024,13 @@ constexpr std::array kPatterns = {
             .match = &AffineSiblingProductsMatch,
             .own_checks = true,
             .rewrite = &AffineSiblingProductsRewrite,
+            .round = 2},
+    Pattern{.name = "bf16_sibling_products",
+            .result = ir::Fused(FusedKind::kBf16SiblingProducts),
+            .anchors = kProductAnchors,
+            .match = &Bf16SiblingProductsMatch,
+            .own_checks = true,
+            .rewrite = &Bf16SiblingProductsRewrite,
             .round = 2},
     Pattern{.name = "rms_norm_prepare_fp8",
             .result = ir::Fused(FusedKind::kRmsNormPrepareFp8),

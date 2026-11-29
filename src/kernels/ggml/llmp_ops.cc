@@ -158,6 +158,7 @@ constinit std::array kTagDsv4HcPre = std::to_array("llmp.hc.weighted_pre");
 constinit std::array kTagDsv4Compress = std::to_array("llmp.mqa.compress");
 constinit std::array kTagGdnStep = std::to_array("llmp.gdn.step");
 constinit std::array kTagSinkhorn = std::to_array("llmp.hc.sinkhorn");
+constinit std::array kTagBf16Siblings = std::to_array("llmp.bf16_siblings");
 constinit std::array kTagGdnGates = std::to_array("llmp.gdn.gates");
 constinit std::array kTagGdnOwnersConv = std::to_array("llmp.gdn.owners_conv");
 constinit std::array kTagQ16_0Decode = std::to_array("llmp.q16_0.decode");
@@ -364,6 +365,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagBiasedAttn.data(), LlmpOp::kBiasedAttn},
       {kTagStatelessAttn.data(), LlmpOp::kStatelessAttn},
       {kTagSelect.data(), LlmpOp::kSelect},
+      {kTagBf16Siblings.data(), LlmpOp::kBf16Siblings},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
       {kTagDsv4SparseMask.data(), LlmpOp::kDsv4SparseMask},
@@ -7202,6 +7204,95 @@ std::expected<void, KernelFailure> CheckSelectedMask(const ggml_tensor* node) {
   }
   if (!Disjoint(node, raw, false) || !Disjoint(node, ids, false))
     return Rejected("a selected mask output overlapping an operand");
+  return {};
+}
+
+ggml_tensor* Bf16Siblings(ggml_context* context, std::span<ggml_tensor* const> weights,
+                          ggml_tensor* input) {
+  if (!context || !input || weights.size() < 2 || weights.size() > kBf16SiblingsMax) {
+    return nullptr;
+  }
+  const int count = static_cast<int>(weights.size());
+  if (input->type != GGML_TYPE_F32 || input->ne[0] < 256 || (input->ne[0] % 16) != 0 ||
+      input->ne[1] < 1 || input->ne[1] > 4 || input->ne[2] != 1 || input->ne[3] != 1) {
+    return nullptr;
+  }
+  Bf16SiblingsLayout layout{};
+  layout.rows = input->ne[1];
+  layout.count = count;
+  const ggml_type w_type = weights[0] ? weights[0]->type : GGML_TYPE_COUNT;
+  if (w_type != GGML_TYPE_BF16 && w_type != GGML_TYPE_F16) return nullptr;
+  std::array<ggml_tensor*, GGML_MAX_SRC> list{};
+  for (int i = 0; i < count; ++i) {
+    ggml_tensor* w = weights[static_cast<std::size_t>(i)];
+    if (!w || w->type != w_type || w->ne[0] != input->ne[0] || w->ne[1] <= 0 || w->ne[2] != 1 ||
+        w->ne[3] != 1) {
+      return nullptr;
+    }
+    layout.n[static_cast<std::size_t>(i)] = w->ne[1];
+    list[static_cast<std::size_t>(i)] = w;
+  }
+  list[static_cast<std::size_t>(count)] = input;
+  const std::uint64_t total_bytes = layout.bytes();
+  if (total_bytes == 0 || total_bytes > static_cast<std::uint64_t>(INT32_MAX)) return nullptr;
+  ggml_tensor* node =
+      ggml_custom_4d(context, GGML_TYPE_I8, static_cast<std::int64_t>(total_bytes), 1, 1, 1,
+                     list.data(), count + 1, &LlmpCustomTag, 1, kTagBf16Siblings.data());
+  return WithInts(node, {count});
+}
+
+std::expected<void, KernelFailure> CheckBf16Siblings(const ggml_tensor* node) {
+  if (!node) return Rejected("null bf16_siblings node");
+  const int count = static_cast<int>(LlmpOpInt(node, 0));
+  if (count < 2 || count > kBf16SiblingsMax) {
+    return Rejected("llmp.mul_mat.bf16_siblings requires 2..8 sibling matrices");
+  }
+  if (auto checked = CheckCustom(node, LlmpOp::kBf16Siblings, count + 1); !checked) {
+    return checked;
+  }
+  const ggml_tensor* input = node->src[count];
+  if (!Bound(node) || !Bound(input) || AnyEmpty({node, input}) || !AllSane({node, input}) ||
+      !AllCurrent({node, input})) {
+    return Rejected("unbound, empty, or stale bf16_siblings operands");
+  }
+  if (input->type != GGML_TYPE_F32 || !ggml_is_contiguous(input) || input->ne[0] < 256 ||
+      (input->ne[0] % 16) != 0 || input->ne[1] < 1 || input->ne[1] > 4 || input->ne[2] != 1 ||
+      input->ne[3] != 1 || !Aligned(input, 16)) {
+    return Rejected("llmp.mul_mat.bf16_siblings requires 16B-aligned contiguous F32 [K, 1..4]");
+  }
+  const ggml_type w_type = node->src[0]->type;
+  if (w_type != GGML_TYPE_BF16 && w_type != GGML_TYPE_F16) {
+    return Rejected("llmp.mul_mat.bf16_siblings requires BF16 or F16 weights");
+  }
+  Bf16SiblingsLayout layout{};
+  layout.rows = input->ne[1];
+  layout.count = count;
+  std::uint64_t total_blocks = 0;
+  for (int i = 0; i < count; ++i) {
+    const ggml_tensor* w = node->src[i];
+    if (!Bound(w) || AnyEmpty({w}) || !AllSane({w}) || !AllCurrent({w}) || w->type != w_type ||
+        !ggml_is_contiguous(w) || w->ne[0] != input->ne[0] || w->ne[1] <= 0 || w->ne[2] != 1 ||
+        w->ne[3] != 1 || !Aligned(w, 32)) {
+      return Rejected(
+          "llmp.mul_mat.bf16_siblings requires 32B-aligned contiguous same-type BF16/F16 weights");
+    }
+    if (!Disjoint(node, w, false)) {
+      return Rejected("llmp.mul_mat.bf16_siblings output overlaps a weight");
+    }
+    layout.n[static_cast<std::size_t>(i)] = w->ne[1];
+    total_blocks += (static_cast<std::uint64_t>(w->ne[1]) + 3U) / 4U;
+  }
+  if (!Disjoint(node, input, false)) {
+    return Rejected("llmp.mul_mat.bf16_siblings output overlaps input");
+  }
+  const std::uint64_t needed = layout.bytes();
+  if (node->type != GGML_TYPE_I8 || !ggml_is_contiguous(node) || node->ne[1] != 1 ||
+      node->ne[2] != 1 || node->ne[3] != 1 || !Aligned(node, 16) || needed == 0 ||
+      needed > static_cast<std::uint64_t>(INT32_MAX) ||
+      static_cast<std::uint64_t>(node->ne[0]) < needed ||
+      total_blocks > static_cast<std::uint64_t>(INT32_MAX)) {
+    return Rejected("llmp.mul_mat.bf16_siblings blob layout or bounds invalid");
+  }
   return {};
 }
 

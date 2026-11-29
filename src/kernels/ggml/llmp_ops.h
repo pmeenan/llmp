@@ -173,6 +173,7 @@ enum class LlmpOp : std::uint8_t {
   kBiasedAttn,
   kStatelessAttn,
   kSelect,
+  kBf16Siblings,
   kRoundedIndexScore,
   kSpatialChannelNorm,
   kGroupNorm,
@@ -2450,6 +2451,33 @@ bool QkvBiasRopePairs(std::span<const ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> CheckQkvBiasRope(std::span<const ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> RunQkvBiasRope(LaunchContext& launch,
                                                   std::span<ggml_tensor* const> nodes);
+
+// Horizontal sibling BF16/F16 multi-projection fusion (Track 2CH): 2..8
+// projections sharing one F32 input packed into one 256-byte-aligned F32 blob.
+inline constexpr int kBf16SiblingsMax = 8;
+
+struct Bf16SiblingsLayout {
+  std::array<std::int64_t, kBf16SiblingsMax> n{};
+  std::int64_t rows = 0;
+  int count = 0;
+
+  static constexpr std::uint64_t Align(std::uint64_t bytes) {
+    return (bytes + 255U) & ~std::uint64_t{255U};
+  }
+  std::uint64_t offset(int index) const {
+    std::uint64_t off = 0;
+    for (int i = 0; i < index; ++i) {
+      off += Align(static_cast<std::uint64_t>(n[static_cast<std::size_t>(i)]) *
+                   static_cast<std::uint64_t>(rows) * sizeof(float));
+    }
+    return off;
+  }
+  std::uint64_t bytes() const { return offset(count); }
+};
+
+ggml_tensor* Bf16Siblings(ggml_context* context, std::span<ggml_tensor* const> weights,
+                          ggml_tensor* input);
+std::expected<void, KernelFailure> CheckBf16Siblings(const ggml_tensor* node);
 
 }  // namespace llmp::kernels::ggml
 

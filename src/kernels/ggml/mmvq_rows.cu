@@ -1773,4 +1773,233 @@ std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_ten
   });
 }
 
+namespace {
+
+struct Bf16SiblingDesc {
+  const void* weights;
+  float* dst;
+  int n;
+  int block_end;
+};
+
+struct Bf16SiblingsKernelParams {
+  Bf16SiblingDesc items[kBf16SiblingsMax];
+  int count;
+};
+
+// Horizontal sibling BF16/F16 256-bit Blackwell streaming GEMV with PDL.
+// Uses the exact same kBlockSize (128 for k < 4096 else 256), K-partition
+// (col16 = tid + m * kBlockSize), LoadFloat16Vec256, AccumulateVec256Chunk,
+// and warp/shared reduction as Float16Vec256PdlKernel so every output element
+// is bit-identical (memcmp == 0) to standalone llmp.mul_mat.bf16_vec.
+template <typename WeightT, int kRows, int kOutRows, int kBlockSize>
+__global__ void __launch_bounds__(kBlockSize)
+    Float16Vec256PdlSiblingsKernel(__grid_constant__ const Bf16SiblingsKernelParams params,
+                                   const float* input, int k) {
+  const int bid = static_cast<int>(blockIdx.x);
+  const void* w_ptr = params.items[0].weights;
+  float* dst = params.items[0].dst;
+  int n = params.items[0].n;
+  int block_start = 0;
+#pragma unroll
+  for (int i = 1; i < kBf16SiblingsMax; ++i) {
+    if (i < params.count && bid >= params.items[i - 1].block_end) {
+      w_ptr = params.items[i].weights;
+      dst = params.items[i].dst;
+      n = params.items[i].n;
+      block_start = params.items[i - 1].block_end;
+    }
+  }
+  const auto* weights = static_cast<const WeightT*>(w_ptr);
+  const int row0 = (bid - block_start) * kOutRows;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ncols16 = k >> 4;
+  const int stride_y4 = k >> 2;
+  const Float16Vec256* x16[kOutRows];
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+    const int rr = (row0 + r < n) ? (row0 + r) : (n - 1);
+    x16[r] = reinterpret_cast<const Float16Vec256*>(weights + static_cast<std::int64_t>(rr) * k);
+  }
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum[kOutRows][kRows];
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
+  }
+
+#if __CUDA_ARCH__ >= 900
+  if (tid < ncols16) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(x16[r] + tid));
+    }
+  }
+  cudaGridDependencySynchronize();
+  asm volatile("" : : : "memory");
+#endif
+
+  for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
+    Float16Vec256 u[kOutRows];
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + col16);
+    AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+  }
+
+#if __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+
+  __shared__ float smem[kOutRows][kRows][kBlockSize / 32];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      float v = sum[r][j];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffU, v, off);
+      if (lane == 0) smem[r][j][warp] = v;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) {
+      if (row0 + r < n) {
+#pragma unroll
+        for (int j = 0; j < kRows; ++j) {
+          float v = (lane < kBlockSize / 32) ? smem[r][j][lane] : 0.0F;
+#pragma unroll
+          for (int off = kBlockSize / 64; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffU, v, off);
+          }
+          if (lane == 0) dst[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+        }
+      }
+    }
+  }
+}
+
+template <typename KernelFn>
+void LaunchFloat16Vec256PdlSiblings(KernelFn fn, unsigned int blocks, unsigned int threads,
+                                    int device, cudaStream_t stream,
+                                    const Bf16SiblingsKernelParams& params, const float* input,
+                                    int k) {
+  bool pdl = false;
+  if (device >= 0) {
+    static std::array<std::atomic<int>, 16> cache{};
+    const auto dev_idx = static_cast<std::size_t>(device);
+    const int cached = device < 16 ? cache[dev_idx].load(std::memory_order_relaxed) : 0;
+    if (cached != 0) {
+      pdl = cached == 2;
+    } else {
+      cudaFuncAttributes attr{};
+      int major = 0;
+      pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                cudaSuccess &&
+            major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+            attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      if (device < 16) cache[dev_idx].store(pdl ? 2 : 1, std::memory_order_relaxed);
+    }
+  }
+  if (pdl) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(blocks);
+    cfg.blockDim = dim3(threads);
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    if (cudaLaunchKernelEx(&cfg, fn, params, input, k) == cudaSuccess) {
+      return;
+    }
+    (void)cudaGetLastError();
+  }
+  fn<<<blocks, threads, 0, stream>>>(params, input, k);
+}
+
+template <typename WeightT, int kRows>
+void LaunchFloat16Vec256SiblingsForRows(const Bf16SiblingsKernelParams& params,
+                                        unsigned int total_blocks, const float* input, int k,
+                                        int device, cudaStream_t stream) {
+  if (k < 4096) {
+    LaunchFloat16Vec256PdlSiblings(Float16Vec256PdlSiblingsKernel<WeightT, kRows, 4, 128>,
+                                   total_blocks, 128, device, stream, params, input, k);
+  } else {
+    LaunchFloat16Vec256PdlSiblings(Float16Vec256PdlSiblingsKernel<WeightT, kRows, 4, 256>,
+                                   total_blocks, 256, device, stream, params, input, k);
+  }
+}
+
+template <typename WeightT>
+void DispatchFloat16Vec256Siblings(const Bf16SiblingsKernelParams& params,
+                                   unsigned int total_blocks, const float* input, int k, int rows,
+                                   int device, cudaStream_t stream) {
+  switch (rows) {
+    case 1:
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 1>(params, total_blocks, input, k, device,
+                                                     stream);
+      break;
+    case 2:
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 2>(params, total_blocks, input, k, device,
+                                                     stream);
+      break;
+    case 3:
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 3>(params, total_blocks, input, k, device,
+                                                     stream);
+      break;
+    default:
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 4>(params, total_blocks, input, k, device,
+                                                     stream);
+      break;
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> MulMatBf16Siblings(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckBf16Siblings(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const int count = static_cast<int>(LlmpOpInt(node, 0));
+    const ggml_tensor* input = node->src[count];
+    const int k = static_cast<int>(input->ne[0]);
+    const int rows = static_cast<int>(input->ne[1]);
+    Bf16SiblingsLayout layout{};
+    layout.rows = rows;
+    layout.count = count;
+    for (int i = 0; i < count; ++i) {
+      layout.n[static_cast<std::size_t>(i)] = node->src[i]->ne[1];
+    }
+    Bf16SiblingsKernelParams params{};
+    params.count = count;
+    auto* base = static_cast<std::byte*>(node->data);
+    int block_cursor = 0;
+    for (int i = 0; i < count; ++i) {
+      const int n = static_cast<int>(node->src[i]->ne[1]);
+      block_cursor += (n + 3) / 4;
+      params.items[i] = Bf16SiblingDesc{
+          .weights = node->src[i]->data,
+          .dst = reinterpret_cast<float*>(base + layout.offset(i)),
+          .n = n,
+          .block_end = block_cursor,
+      };
+    }
+    const auto total_blocks = static_cast<unsigned int>(block_cursor);
+    const auto* x = static_cast<const float*>(input->data);
+    cudaStream_t stream = context.stream();
+    if (node->src[0]->type == GGML_TYPE_F16) {
+      DispatchFloat16Vec256Siblings<half>(params, total_blocks, x, k, rows, context.device, stream);
+    } else {
+      DispatchFloat16Vec256Siblings<nv_bfloat16>(params, total_blocks, x, k, rows, context.device,
+                                                 stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
 }  // namespace llmp::kernels::ggml
