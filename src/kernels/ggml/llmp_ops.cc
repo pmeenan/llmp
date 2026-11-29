@@ -174,6 +174,7 @@ constinit std::array kTagBlockMix = std::to_array("llmp.block.mix");
 constinit std::array kTagWriteSlots = std::to_array("llmp.write.slots");
 constinit std::array kTagDualRmsNormConcat = std::to_array("llmp.dual_rms_norm_concat");
 constinit std::array kTagTanhGateMix = std::to_array("llmp.tanh_gate_mix");
+constinit std::array kTagDualGateProjTanhMix = std::to_array("llmp.dual_gate_proj_tanh_mix");
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
 constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
@@ -355,6 +356,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagWriteSlots.data(), LlmpOp::kWriteSlots},
       {kTagDualRmsNormConcat.data(), LlmpOp::kDualRmsNormConcat},
       {kTagTanhGateMix.data(), LlmpOp::kTanhGateMix},
+      {kTagDualGateProjTanhMix.data(), LlmpOp::kDualGateProjTanhMix},
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
       {kTagRelu2.data(), LlmpOp::kRelu2},
       {kTagShortConv.data(), LlmpOp::kShortConv},
@@ -6566,6 +6568,51 @@ std::expected<void, KernelFailure> CheckTanhGateMix(const ggml_tensor* node) {
   return {};
 }
 
+ggml_tensor* DualGateProjTanhMix(ggml_context* context, ggml_tensor* x, ggml_tensor* m,
+                                 ggml_tensor* down, ggml_tensor* forget_w, ggml_tensor* gain_w) {
+  return Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}, {x, m, down, forget_w, gain_w},
+                kTagDualGateProjTanhMix.data());
+}
+
+std::expected<void, KernelFailure> CheckDualGateProjTanhMix(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kDualGateProjTanhMix, 5); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* m = node->src[1];
+  const ggml_tensor* down = node->src[2];
+  const ggml_tensor* forget_w = node->src[3];
+  const ggml_tensor* gain_w = node->src[4];
+  if (AnyEmpty({node, x, m, down, forget_w, gain_w}) ||
+      !AllSane({node, x, m, down, forget_w, gain_w}) ||
+      !AllCurrent({node, x, m, down, forget_w, gain_w})) {
+    return Rejected("empty, unmeasurable or stale dual_gate_proj_tanh_mix");
+  }
+  const std::int64_t width = x->ne[0];
+  const std::int64_t rows = x->ne[1];
+  const std::int64_t k = down->ne[0];
+  const bool weight_type_ok = forget_w->type == GGML_TYPE_BF16 || forget_w->type == GGML_TYPE_F16 ||
+                              forget_w->type == GGML_TYPE_F32;
+  if (!IsF32(node) || !IsF32(x) || !IsF32(m) || !IsF32(down) || !weight_type_ok ||
+      gain_w->type != forget_w->type || !Shaped(node, width, rows, 1) ||
+      !Shaped(x, width, rows, 1) || !Shaped(m, width, rows, 1) || !Shaped(down, k, rows, 1) ||
+      !Shaped(forget_w, k, width, 1) || !Shaped(gain_w, k, width, 1) || rows < 1 || rows > 4 ||
+      k < 8 || k > 512 || (k % 8) != 0 || std::cmp_greater(width, kInt32Max)) {
+    return Rejected(
+        "dual_gate_proj_tanh_mix requires F32 x/m [W, R], down [K, R] (R in 1..4, K%8==0, "
+        "8<=K<=512), and matching BF16/F16/F32 forget/gain [K, W]");
+  }
+  if (!Packed(node) || !Packed(x) || !Packed(m) || !Packed(down) || !Packed(forget_w) ||
+      !Packed(gain_w) || !Aligned(node, 4) || !Aligned(x, 4) || !Aligned(m, 4) ||
+      !Aligned(down, 4) || !Aligned(forget_w, 16) || !Aligned(gain_w, 16)) {
+    return Rejected("dual_gate_proj_tanh_mix requires packed aligned operands (weights 16B)");
+  }
+  for (const ggml_tensor* s : {x, m, down, forget_w, gain_w}) {
+    if (!Disjoint(node, s, false)) {
+      return Rejected("dual_gate_proj_tanh_mix output overlaps an operand");
+    }
+  }
+  return {};
+}
+
 ggml_tensor* L2Clip(ggml_context* context, ggml_tensor* x, float threshold, float eps) {
   auto* node = Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x},
                       kTagL2Clip.data());
@@ -6623,7 +6670,8 @@ std::expected<void, KernelFailure> CheckRelu2(const ggml_tensor* node) {
 
 ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
                        std::span<ggml_tensor* const> histories, ggml_tensor* coefficients,
-                       float scale, std::uint32_t dynamic_heads, bool residual) {
+                       float scale, std::uint32_t dynamic_heads, bool residual,
+                       ggml_tensor* addend) {
   std::array<ggml_tensor*, GGML_MAX_SRC> tail{};
   std::size_t ntail = 0;
   for (ggml_tensor* h : histories) {
@@ -6634,10 +6682,15 @@ ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
     if (2 + ntail >= GGML_MAX_SRC) return nullptr;
     tail[ntail++] = coefficients;
   }
+  if (addend != nullptr) {
+    if (2 + ntail >= GGML_MAX_SRC) return nullptr;
+    tail[ntail++] = addend;
+  }
   auto* node = CustomWith(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}, {x, taps},
                           std::span<ggml_tensor* const>(tail.data(), ntail), kTagShortConv.data());
-  WithInts(node, {0, static_cast<std::int32_t>(histories.size()),
-                  static_cast<std::int32_t>(dynamic_heads), residual ? 1 : 0});
+  WithInts(node,
+           {0, static_cast<std::int32_t>(histories.size()),
+            static_cast<std::int32_t>(dynamic_heads), residual ? 1 : 0, addend != nullptr ? 1 : 0});
   return WithFloat(node, 0, scale);
 }
 
@@ -6694,11 +6747,13 @@ std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node) {
   const int owners = LlmpOpInt(node, 1);
   const int dynamic_heads = LlmpOpInt(node, 2);
   const int residual = LlmpOpInt(node, 3);
-  if (!std::isfinite(scale) || owners < 1 || owners > 7 || dynamic_heads < 0 ||
-      (residual != 0 && residual != 1)) {
-    return Rejected("short_conv requires 1..7 owners, finite scale, valid dynamic_heads/residual");
+  const int has_addend = LlmpOpInt(node, 4);
+  if (!std::isfinite(scale) || owners < 1 || owners > 6 || dynamic_heads < 0 ||
+      (residual != 0 && residual != 1) || (has_addend != 0 && has_addend != 1)) {
+    return Rejected(
+        "short_conv requires 1..6 owners, finite scale, valid dynamic_heads/residual/addend");
   }
-  const int expected_args = 2 + owners + (dynamic_heads > 0 ? 1 : 0);
+  const int expected_args = 2 + owners + (dynamic_heads > 0 ? 1 : 0) + (has_addend != 0 ? 1 : 0);
   if (auto checked = CheckCustom(node, LlmpOp::kShortConv, expected_args); !checked) return checked;
   const ggml_tensor* x = node->src[0];
   const ggml_tensor* taps = node->src[1];
@@ -6732,6 +6787,17 @@ std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node) {
       return Rejected("short_conv coefficients must be packed F32 [K, H, T] with C % H == 0");
     }
   }
+  const ggml_tensor* addend =
+      has_addend != 0 ? node->src[2 + owners + (dynamic_heads > 0 ? 1 : 0)] : nullptr;
+  if (addend != nullptr) {
+    if (AnyEmpty({addend}) || !AllSane({addend}) || !AllCurrent({addend}) || !IsF32(addend) ||
+        !Shaped(addend, width, total, 1) || !Aligned(addend, 4) || addend->nb[0] != sizeof(float) ||
+        addend->nb[1] < static_cast<std::size_t>(width) * sizeof(float) ||
+        (addend->nb[1] % sizeof(float)) != 0 || !Disjoint(node, addend, false)) {
+      return Rejected(
+          "short_conv addend must be F32 [C, O*n] with contiguous dim 0 and 4B-aligned dim 1");
+    }
+  }
   const std::int64_t hist_elems = (kernel - 1) * width;
   for (int o = 0; o < owners; ++o) {
     const ggml_tensor* h = node->src[2 + o];
@@ -6740,7 +6806,8 @@ std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node) {
       return Rejected("short_conv history must be packed F32 of (K-1)*C elements");
     }
     if (!Disjoint(node, h, false) || !Disjoint(x, h, false) || !Disjoint(taps, h, false) ||
-        (coeffs != nullptr && !Disjoint(coeffs, h, false))) {
+        (coeffs != nullptr && !Disjoint(coeffs, h, false)) ||
+        (addend != nullptr && !Disjoint(addend, h, false))) {
       return Rejected("short_conv history overlaps another operand");
     }
     for (int prev = 0; prev < o; ++prev) {

@@ -497,8 +497,8 @@ enum : std::uint16_t { kQueries, kDown, kForget, kGain };
 constexpr std::array kGateRoles{
     WeightRole{.name = "queries", .encodings = kF32Only},
     WeightRole{.name = "down"},
-    WeightRole{.name = "forget", .encodings = kNormEncodings, .f32_read = true},
-    WeightRole{.name = "gain", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "forget", .encodings = kNormEncodings},
+    WeightRole{.name = "gain", .encodings = kNormEncodings},
 };
 
 struct GateDims {
@@ -556,13 +556,12 @@ std::expected<FragmentOut, std::string> GateEmit(Fragment& f) {
       b.View(table, qs, ViewStrides(td.nb[0], td.nb[1], td.nb[1], qs), d.row * td.nb[1]);
   const ir::TensorId message =
       MixOf(b, Mix(b, Slots(b, f.residual, d.blocks + 1, d.messages), query, d.eps), 0);
-  F32Parameters<kGateRoles.size()> parameters(f);
   const std::array<ir::TensorId, 2> norm_sources{x, message};
   const ir::TensorId normed =
       b.Fused(ir::FusedKind::kDualRmsNormConcat, norm_sources, ir::NormParams{.eps = d.eps}).ids[0];
   const ir::TensorId down = b.MatMul(f.Weight(kDown), normed);
-  const ir::TensorId forget_raw = b.MatMul(parameters.Get(kForget), down);
-  const ir::TensorId gain_raw = b.MatMul(parameters.Get(kGain), down);
+  const ir::TensorId forget_raw = b.MatMul(f.Weight(kForget), down);
+  const ir::TensorId gain_raw = b.MatMul(f.Weight(kGain), down);
   const std::array<ir::TensorId, 4> mix_sources{x, message, forget_raw, gain_raw};
   const ir::TensorId out = b.Fused(ir::FusedKind::kTanhGateMix, mix_sources).ids[0];
   FragmentOut o;

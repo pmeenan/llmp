@@ -165,6 +165,7 @@ enum class LlmpOp : std::uint8_t {
   kWriteSlots,
   kDualRmsNormConcat,
   kTanhGateMix,
+  kDualGateProjTanhMix,
   kL2Clip,
   kRelu2,
   kShortConv,
@@ -294,13 +295,23 @@ ggml_tensor* TanhGateMix(ggml_context* context, ggml_tensor* x, ggml_tensor* m, 
 std::expected<void, KernelFailure> CheckTanhGateMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunTanhGateMix(LaunchContext& launch, ggml_tensor* node);
 
+// llmp.dual_gate_proj_tanh_mix (ir kDualGateProjTanhMix): fused
+// (x - tanh(forget @ down) * x) + tanh(gain @ down) * m for packed F32 x/m [W, R],
+// down [K, R], and packed F32/BF16/F16 forget/gain [K, W] (R in 1..4, K % 8 == 0, K <= 512).
+ggml_tensor* DualGateProjTanhMix(ggml_context* context, ggml_tensor* x, ggml_tensor* m,
+                                 ggml_tensor* down, ggml_tensor* forget_w, ggml_tensor* gain_w);
+std::expected<void, KernelFailure> CheckDualGateProjTanhMix(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDualGateProjTanhMix(LaunchContext& launch, ggml_tensor* node);
+
 // llmp.short_conv (ir kShortConv): causal depthwise short convolution over
-// 1..7 equal-row owners' F32 [C, O * n] rows with taps [K, C], optional
-// dynamic per-head taps [K, H, O * n], optional residual add, output scale,
+// 1..6 equal-row owners' F32 [C, O * n] rows with taps [K, C], optional
+// dynamic per-head taps [K, H, O * n], optional post-scale addend [C, O * n]
+// (contiguous or strided dim 1), optional residual add, output scale,
 // and in-place history updates.
 ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
                        std::span<ggml_tensor* const> histories, ggml_tensor* coefficients,
-                       float scale, std::uint32_t dynamic_heads, bool residual);
+                       float scale, std::uint32_t dynamic_heads, bool residual,
+                       ggml_tensor* addend = nullptr);
 std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tensor* node);
 

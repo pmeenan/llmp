@@ -14881,4 +14881,222 @@ TEST_F(GgmlExtOpsTest, VecQVariant13WideRowsBitExactAcrossTokens) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact) {
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  if (arch < 80) GTEST_SKIP() << "Track 2CC BF16/PDL kernels require sm_80+";
+
+  // 1. Float16Vec256PdlKernel: kBlockSize=128 (k<=3072) & 256 (k>3072), kOutRows=4 (n>=512) & 2.
+  struct VecShape {
+    std::int64_t k;
+    std::int64_t n;
+  };
+  for (const VecShape s : {VecShape{2304, 2304}, VecShape{2304, 128}, VecShape{4096, 2304}}) {
+    const std::size_t w_elems = static_cast<std::size_t>(s.k * s.n);
+    const std::vector<float> wf =
+        Normal(21000U + static_cast<std::size_t>(s.k + s.n), w_elems, 0.1f);
+    std::vector<ggml_bf16_t> wb(w_elems);
+    for (std::size_t i = 0; i < w_elems; ++i) wb[i] = ggml_fp32_to_bf16(wf[i]);
+    const std::vector<float> x_all = Normal(21100U + static_cast<std::size_t>(s.k + s.n),
+                                            static_cast<std::size_t>(s.k * 4), 0.5f);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, s.k, s.n), wb);
+    std::vector<float> row0_ref;
+    for (const std::int64_t rows : {1, 2, 3, 4}) {
+      std::vector<float> xr(x_all.begin(), x_all.begin() + (s.k * rows));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, s.k, rows), xr);
+      ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
+      ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst));
+      Launched(kg::MulMatBf16Vec(launch(), dst), "bf16_vec");
+      const auto got = Download(dst);
+      std::vector<double> want(static_cast<std::size_t>(s.n * rows), 0.0);
+      for (std::int64_t r = 0; r < rows; ++r) {
+        for (std::int64_t o = 0; o < s.n; ++o) {
+          double acc = 0.0;
+          for (std::int64_t j = 0; j < s.k; ++j) {
+            acc +=
+                static_cast<double>(ggml_bf16_to_fp32(wb[static_cast<std::size_t>(o * s.k + j)])) *
+                static_cast<double>(xr[static_cast<std::size_t>(r * s.k + j)]);
+          }
+          want[static_cast<std::size_t>(r * s.n + o)] = acc;
+        }
+      }
+      ExpectNmse(got, want, 1e-11, "bf16_vec");
+      if (rows == 1) {
+        row0_ref = got;
+      } else {
+        EXPECT_EQ(
+            std::memcmp(got.data(), row0_ref.data(), static_cast<std::size_t>(s.n) * sizeof(float)),
+            0)
+            << "bf16_vec C1..C4 bit-exact mismatch k=" << s.k << " n=" << s.n << " rows=" << rows;
+      }
+    }
+  }
+
+  // 2. DualGateProjTanhMix: BF16, F16, F32 weights, width=2304 k=64 and width=37 k=16, rows=1..4.
+  struct GateCase {
+    ggml_type type;
+    std::int64_t width;
+    std::int64_t k;
+  };
+  for (const GateCase gc : {GateCase{GGML_TYPE_BF16, 2304, 64}, GateCase{GGML_TYPE_F16, 2304, 64},
+                            GateCase{GGML_TYPE_F32, 2304, 64}, GateCase{GGML_TYPE_BF16, 37, 16}}) {
+    const std::size_t w_elems = static_cast<std::size_t>(gc.k * gc.width);
+    const std::vector<float> fw_f32 = Normal(22000U + w_elems, w_elems, 0.2f);
+    const std::vector<float> gw_f32 = Normal(22100U + w_elems, w_elems, 0.2f);
+    const std::vector<float> x_all =
+        Normal(22200U + w_elems, static_cast<std::size_t>(gc.width * 4), 1.0f);
+    const std::vector<float> m_all =
+        Normal(22300U + w_elems, static_cast<std::size_t>(gc.width * 4), 1.0f);
+    const std::vector<float> d_all =
+        Normal(22400U + w_elems, static_cast<std::size_t>(gc.k * 4), 0.5f);
+
+    std::vector<float> fw_ref(w_elems);
+    std::vector<float> gw_ref(w_elems);
+    ggml_tensor* tfw = nullptr;
+    ggml_tensor* tgw = nullptr;
+    if (gc.type == GGML_TYPE_BF16) {
+      std::vector<ggml_bf16_t> fb(w_elems);
+      std::vector<ggml_bf16_t> gb(w_elems);
+      for (std::size_t i = 0; i < w_elems; ++i) {
+        fb[i] = ggml_fp32_to_bf16(fw_f32[i]);
+        gb[i] = ggml_fp32_to_bf16(gw_f32[i]);
+        fw_ref[i] = ggml_bf16_to_fp32(fb[i]);
+        gw_ref[i] = ggml_bf16_to_fp32(gb[i]);
+      }
+      tfw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, gc.k, gc.width), fb);
+      tgw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, gc.k, gc.width), gb);
+    } else if (gc.type == GGML_TYPE_F16) {
+      std::vector<ggml_fp16_t> fh(w_elems);
+      std::vector<ggml_fp16_t> gh(w_elems);
+      for (std::size_t i = 0; i < w_elems; ++i) {
+        fh[i] = ggml_fp32_to_fp16(fw_f32[i]);
+        gh[i] = ggml_fp32_to_fp16(gw_f32[i]);
+        fw_ref[i] = ggml_fp16_to_fp32(fh[i]);
+        gw_ref[i] = ggml_fp16_to_fp32(gh[i]);
+      }
+      tfw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, gc.k, gc.width), fh);
+      tgw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, gc.k, gc.width), gh);
+    } else {
+      fw_ref = fw_f32;
+      gw_ref = gw_f32;
+      tfw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, gc.k, gc.width), fw_f32);
+      tgw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, gc.k, gc.width), gw_f32);
+    }
+
+    std::vector<float> row0_ref;
+    for (const std::int64_t rows : {1, 2, 3, 4}) {
+      std::vector<float> xr(x_all.begin(), x_all.begin() + (gc.width * rows));
+      std::vector<float> mr(m_all.begin(), m_all.begin() + (gc.width * rows));
+      std::vector<float> dr(d_all.begin(), d_all.begin() + (gc.k * rows));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, gc.width, rows), xr);
+      ggml_tensor* tm = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, gc.width, rows), mr);
+      ggml_tensor* td = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, gc.k, rows), dr);
+      ggml_tensor* out = Place(kg::DualGateProjTanhMix(c(), tx, tm, td, tfw, tgw));
+      ASSERT_TRUE(kg::CheckDualGateProjTanhMix(out));
+      Launched(kg::RunDualGateProjTanhMix(launch(), out), "dual_gate_proj_tanh_mix");
+      const auto got = Download(out);
+      std::vector<double> want(static_cast<std::size_t>(gc.width * rows));
+      for (std::int64_t r = 0; r < rows; ++r) {
+        for (std::int64_t w = 0; w < gc.width; ++w) {
+          double fdot = 0.0;
+          double gdot = 0.0;
+          for (std::int64_t j = 0; j < gc.k; ++j) {
+            const double dv = static_cast<double>(dr[static_cast<std::size_t>(r * gc.k + j)]);
+            fdot += static_cast<double>(fw_ref[static_cast<std::size_t>(w * gc.k + j)]) * dv;
+            gdot += static_cast<double>(gw_ref[static_cast<std::size_t>(w * gc.k + j)]) * dv;
+          }
+          const std::size_t idx = static_cast<std::size_t>(r * gc.width + w);
+          const double xv = static_cast<double>(xr[idx]);
+          const double mv = static_cast<double>(mr[idx]);
+          want[idx] = (xv - std::tanh(fdot) * xv) + std::tanh(gdot) * mv;
+        }
+      }
+      ExpectNmse(got, want, 1e-11, "dual_gate_proj_tanh_mix");
+      if (rows == 1) {
+        row0_ref = got;
+      } else {
+        EXPECT_EQ(std::memcmp(got.data(), row0_ref.data(),
+                              static_cast<std::size_t>(gc.width) * sizeof(float)),
+                  0)
+            << "dual_gate_proj_tanh_mix C1..C4 bit-exact mismatch width=" << gc.width
+            << " rows=" << rows;
+      }
+    }
+  }
+
+  // 3. ShortConv with contiguous and strided Slot addend: memcmp == 0 vs standalone ShortConv +
+  // Add.
+  struct ConvCase {
+    std::int64_t width;
+    std::int64_t n;
+    std::int64_t owners;
+    bool strided;
+  };
+  for (const ConvCase cc : {ConvCase{256, 4, 2, false}, ConvCase{256, 4, 2, true},
+                            ConvCase{256, 40, 1, false}, ConvCase{256, 40, 1, true}}) {
+    const std::int64_t total = cc.n * cc.owners;
+    const std::int64_t kernel = 4;
+    const std::size_t x_elems = static_cast<std::size_t>(cc.width * total);
+    const std::size_t h_elems = static_cast<std::size_t>((kernel - 1) * cc.width);
+    const std::vector<float> xv = Normal(23000U + x_elems, x_elems, 1.0f);
+    const std::vector<float> wv =
+        Normal(23100U + x_elems, static_cast<std::size_t>(kernel * cc.width), 0.3f);
+    std::vector<std::vector<float>> h_init(static_cast<std::size_t>(cc.owners));
+    for (std::int64_t o = 0; o < cc.owners; ++o) {
+      h_init[static_cast<std::size_t>(o)] =
+          Normal(23200U + static_cast<std::size_t>(o), h_elems, 0.5f);
+    }
+
+    const std::int64_t streams = cc.strided ? 4 : 1;
+    const std::vector<float> add_buf =
+        Normal(23300U + x_elems, static_cast<std::size_t>(cc.width * streams * total), 1.0f);
+
+    // Baseline: standalone ShortConv (no addend) + float add.
+    ggml_tensor* tx0 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, cc.width, total), xv);
+    ggml_tensor* tw0 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kernel, cc.width), wv);
+    std::vector<ggml_tensor*> th0(static_cast<std::size_t>(cc.owners));
+    for (std::int64_t o = 0; o < cc.owners; ++o) {
+      th0[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(h_elems), 1),
+                h_init[static_cast<std::size_t>(o)]);
+    }
+    ggml_tensor* base_out = Place(kg::ShortConv(c(), tx0, tw0, th0, nullptr, 0.75f, 0, true));
+    ASSERT_TRUE(kg::CheckShortConv(base_out));
+    Launched(kg::RunShortConv(launch(), base_out), "short_conv_base");
+    auto expected = Download(base_out);
+    for (std::int64_t r = 0; r < total; ++r) {
+      for (std::int64_t col = 0; col < cc.width; ++col) {
+        const std::size_t dst_i = static_cast<std::size_t>(r * cc.width + col);
+        const std::size_t src_i =
+            cc.strided ? static_cast<std::size_t>((r * streams + 2) * cc.width + col) : dst_i;
+        expected[dst_i] = expected[dst_i] + add_buf[src_i];
+      }
+    }
+
+    // Fused: ShortConv with contiguous or strided Slot addend.
+    ggml_tensor* tx1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, cc.width, total), xv);
+    ggml_tensor* tw1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kernel, cc.width), wv);
+    std::vector<ggml_tensor*> th1(static_cast<std::size_t>(cc.owners));
+    for (std::int64_t o = 0; o < cc.owners; ++o) {
+      th1[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(h_elems), 1),
+                h_init[static_cast<std::size_t>(o)]);
+    }
+    ggml_tensor* addend = nullptr;
+    if (!cc.strided) {
+      addend = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, cc.width, total), add_buf);
+    } else {
+      ggml_tensor* res =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, cc.width, streams, total), add_buf);
+      addend = ggml_view_2d(c(), res, cc.width, total, res->nb[2], 2 * res->nb[1]);
+    }
+    ggml_tensor* fused_out =
+        Place(kg::ShortConv(c(), tx1, tw1, th1, nullptr, 0.75f, 0, true, addend));
+    ASSERT_TRUE(kg::CheckShortConv(fused_out));
+    Launched(kg::RunShortConv(launch(), fused_out), "short_conv_add");
+    const auto got = Download(fused_out);
+    EXPECT_EQ(std::memcmp(got.data(), expected.data(), x_elems * sizeof(float)), 0)
+        << "short_conv_add bit-exact mismatch n=" << cc.n << " strided=" << cc.strided;
+  }
+}
+
 }  // namespace

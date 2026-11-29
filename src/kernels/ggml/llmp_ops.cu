@@ -3245,6 +3245,134 @@ __global__ void __launch_bounds__(256)
   out[i] = (xv - tanhf(fv) * xv) + tanhf(gv) * mv;
 }
 
+template <typename WeightT, int kRows>
+__global__ void __launch_bounds__(256)
+    DualGateProjTanhMixKernel(const float* x, const float* m, const float* down,
+                              const WeightT* forget_w, const WeightT* gain_w,
+                              float* __restrict__ out, int width, int k) {
+  extern __shared__ float s_down[];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int row = (static_cast<int>(blockIdx.x) * 32) + (tid >> 3);
+  const int lane = tid & 7;
+  const bool active = row < width;
+  const int safe_row = active ? row : (width - 1);
+  const std::int64_t row_off = static_cast<std::int64_t>(safe_row) * k;
+
+#if __CUDA_ARCH__ >= 900
+  if (active) {
+    if constexpr (std::is_same_v<WeightT, float>) {
+      if ((lane * 4) < k) {
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(forget_w + row_off + (lane * 4)));
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(gain_w + row_off + (lane * 4)));
+      }
+    } else {
+      if ((lane * 8) < k) {
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(forget_w + row_off + (lane * 8)));
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(gain_w + row_off + (lane * 8)));
+      }
+    }
+  }
+#endif
+
+  ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
+
+  const int total_down = kRows * k;
+  for (int i = tid; i < total_down; i += 256) {
+    s_down[i] = down[i];
+  }
+  __syncthreads();
+
+  float f_sum[kRows];
+  float g_sum[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    f_sum[r] = 0.0f;
+    g_sum[r] = 0.0f;
+  }
+
+  if (active) {
+    if constexpr (std::is_same_v<WeightT, float>) {
+      const auto* fw4 = reinterpret_cast<const float4*>(forget_w + row_off);
+      const auto* gw4 = reinterpret_cast<const float4*>(gain_w + row_off);
+      const int k4 = k >> 2;
+      for (int c4 = lane; c4 < k4; c4 += 8) {
+        const float4 fv = fw4[c4];
+        const float4 gv = gw4[c4];
+        const int base = c4 << 2;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          const float4 dv = *reinterpret_cast<const float4*>(s_down + (r * k) + base);
+          f_sum[r] =
+              fmaf(fv.x, dv.x, fmaf(fv.y, dv.y, fmaf(fv.z, dv.z, fmaf(fv.w, dv.w, f_sum[r]))));
+          g_sum[r] =
+              fmaf(gv.x, dv.x, fmaf(gv.y, dv.y, fmaf(gv.z, dv.z, fmaf(gv.w, dv.w, g_sum[r]))));
+        }
+      }
+    } else {
+      const auto* fw8 = reinterpret_cast<const uint4*>(forget_w + row_off);
+      const auto* gw8 = reinterpret_cast<const uint4*>(gain_w + row_off);
+      const int k8 = k >> 3;
+      const auto unpack = [](unsigned int bits, float& lo, float& hi) {
+        if constexpr (std::is_same_v<WeightT, nv_bfloat16>) {
+          const nv_bfloat162 v = *reinterpret_cast<const nv_bfloat162*>(&bits);
+          const float2 f2 = __bfloat1622float2(v);
+          lo = f2.x;
+          hi = f2.y;
+        } else {
+          const half2 v = *reinterpret_cast<const half2*>(&bits);
+          const float2 f2 = __half22float2(v);
+          lo = f2.x;
+          hi = f2.y;
+        }
+      };
+      for (int c8 = lane; c8 < k8; c8 += 8) {
+        const uint4 fu = fw8[c8];
+        const uint4 gu = gw8[c8];
+        const int base = c8 << 3;
+        float f0, f1, f2, f3, f4, f5, f6, f7;
+        float g0, g1, g2, g3, g4, g5, g6, g7;
+        unpack(fu.x, f0, f1);
+        unpack(fu.y, f2, f3);
+        unpack(fu.z, f4, f5);
+        unpack(fu.w, f6, f7);
+        unpack(gu.x, g0, g1);
+        unpack(gu.y, g2, g3);
+        unpack(gu.z, g4, g5);
+        unpack(gu.w, g6, g7);
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          const float4 d0 = *reinterpret_cast<const float4*>(s_down + (r * k) + base);
+          const float4 d1 = *reinterpret_cast<const float4*>(s_down + (r * k) + base + 4);
+          f_sum[r] = fmaf(f0, d0.x, fmaf(f1, d0.y, fmaf(f2, d0.z, fmaf(f3, d0.w, f_sum[r]))));
+          f_sum[r] = fmaf(f4, d1.x, fmaf(f5, d1.y, fmaf(f6, d1.z, fmaf(f7, d1.w, f_sum[r]))));
+          g_sum[r] = fmaf(g0, d0.x, fmaf(g1, d0.y, fmaf(g2, d0.z, fmaf(g3, d0.w, g_sum[r]))));
+          g_sum[r] = fmaf(g4, d1.x, fmaf(g5, d1.y, fmaf(g6, d1.z, fmaf(g7, d1.w, g_sum[r]))));
+        }
+      }
+    }
+  }
+
+  ggml_cuda_pdl_lc();
+
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    float fv = f_sum[r];
+    float gv = g_sum[r];
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      fv += __shfl_xor_sync(0xffffffffU, fv, off);
+      gv += __shfl_xor_sync(0xffffffffU, gv, off);
+    }
+    if (active && lane == 0) {
+      const std::int64_t idx = (static_cast<std::int64_t>(r) * width) + row;
+      const float xv = x[idx];
+      const float mv = m[idx];
+      out[idx] = (xv - tanhf(fv) * xv) + tanhf(gv) * mv;
+    }
+  }
+}
+
 namespace {
 
 bool BlockMixOptInSmem(int device, std::size_t need_smem) {
@@ -3534,6 +3662,59 @@ std::expected<void, KernelFailure> RunTanhGateMix(LaunchContext& launch, ggml_te
   });
 }
 
+std::expected<void, KernelFailure> RunDualGateProjTanhMix(LaunchContext& launch,
+                                                          ggml_tensor* node) {
+  if (auto checked = CheckDualGateProjTanhMix(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* m = node->src[1];
+    const ggml_tensor* down = node->src[2];
+    const ggml_tensor* forget_w = node->src[3];
+    const ggml_tensor* gain_w = node->src[4];
+    const int width = static_cast<int>(x->ne[0]);
+    const int rows = static_cast<int>(x->ne[1]);
+    const int k = static_cast<int>(down->ne[0]);
+    const dim3 grid(static_cast<unsigned>((width + 31) / 32));
+    const dim3 block(256);
+    const std::size_t smem =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) * sizeof(float);
+    const auto params = ggml_cuda_kernel_launch_params(grid, block, smem, context.stream());
+    const auto dispatch_rows = [&]<typename WeightT>() {
+      const auto* fw = static_cast<const WeightT*>(forget_w->data);
+      const auto* gw = static_cast<const WeightT*>(gain_w->data);
+      const auto* xp = static_cast<const float*>(x->data);
+      const auto* mp = static_cast<const float*>(m->data);
+      const auto* dp = static_cast<const float*>(down->data);
+      auto* op = static_cast<float*>(node->data);
+      switch (rows) {
+        case 1:
+          ggml_cuda_kernel_launch(DualGateProjTanhMixKernel<WeightT, 1>, params, xp, mp, dp, fw, gw,
+                                  op, width, k);
+          break;
+        case 2:
+          ggml_cuda_kernel_launch(DualGateProjTanhMixKernel<WeightT, 2>, params, xp, mp, dp, fw, gw,
+                                  op, width, k);
+          break;
+        case 3:
+          ggml_cuda_kernel_launch(DualGateProjTanhMixKernel<WeightT, 3>, params, xp, mp, dp, fw, gw,
+                                  op, width, k);
+          break;
+        default:
+          ggml_cuda_kernel_launch(DualGateProjTanhMixKernel<WeightT, 4>, params, xp, mp, dp, fw, gw,
+                                  op, width, k);
+          break;
+      }
+    };
+    if (forget_w->type == GGML_TYPE_BF16) {
+      dispatch_rows.template operator()<nv_bfloat16>();
+    } else if (forget_w->type == GGML_TYPE_F16) {
+      dispatch_rows.template operator()<half>();
+    } else {
+      dispatch_rows.template operator()<float>();
+    }
+  });
+}
+
 __global__ void __launch_bounds__(256)
     L2ClipKernel(const float* __restrict__ x, float* __restrict__ out, int dim, std::int64_t rows,
                  float threshold, float eps) {
@@ -3596,7 +3777,7 @@ std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor*
 namespace {
 
 struct ShortConvHistPtrs {
-  float* ptr[7];
+  float* ptr[6];
 };
 
 constexpr int kShortConvMaxK = 8;
@@ -3607,9 +3788,9 @@ constexpr int kShortConvTileT = 16;
 template <bool kDynamic, bool kResidual>
 __global__ void __launch_bounds__(256)
     ShortConvDecodeKernel(const float* __restrict__ x, const float* __restrict__ taps,
-                          const float* __restrict__ coeffs, ShortConvHistPtrs hists,
-                          float* __restrict__ out, int width, int n, int kernel, int heads,
-                          int head_dim, float scale) {
+                          const float* __restrict__ coeffs, const float* __restrict__ addend,
+                          std::int64_t add_stride, ShortConvHistPtrs hists, float* __restrict__ out,
+                          int width, int n, int kernel, int heads, int head_dim, float scale) {
   const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
   if (c >= width) return;
   const int o = static_cast<int>(blockIdx.y);
@@ -3643,7 +3824,11 @@ __global__ void __launch_bounds__(256)
     if constexpr (kResidual) {
       sum += xv;
     }
-    out[(gt * width) + c] = sum * scale;
+    float y = __fmul_rn(sum, scale);
+    if (addend != nullptr) {
+      y = __fadd_rn(y, addend[(gt * add_stride) + c]);
+    }
+    out[(gt * width) + c] = y;
     for (int j = 0; j < hist_len - 1; ++j) win[j] = win[j + 1];
     win[hist_len - 1] = xv;
   }
@@ -3655,7 +3840,8 @@ __global__ void __launch_bounds__(256)
 template <bool kDynamic, bool kResidual>
 __global__ void __launch_bounds__(256)
     ShortConvPrefillKernel(const float* __restrict__ x, const float* __restrict__ taps,
-                           const float* __restrict__ coeffs, ShortConvHistPtrs hists,
+                           const float* __restrict__ coeffs, const float* __restrict__ addend,
+                           std::int64_t add_stride, ShortConvHistPtrs hists,
                            float* __restrict__ out, int width, int n, int tile_t,
                            int tiles_per_owner, int kernel, int heads, int head_dim, float scale) {
   const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
@@ -3698,7 +3884,11 @@ __global__ void __launch_bounds__(256)
     if constexpr (kResidual) {
       sum += xv;
     }
-    out[(gt * width) + c] = sum * scale;
+    float y = __fmul_rn(sum, scale);
+    if (addend != nullptr) {
+      y = __fadd_rn(y, addend[(gt * add_stride) + c]);
+    }
+    out[(gt * width) + c] = y;
     for (int j = 0; j < hist_len - 1; ++j) win[j] = win[j + 1];
     win[hist_len - 1] = xv;
   }
@@ -3774,12 +3964,18 @@ std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tens
     const int owners = LlmpOpInt(node, 1);
     const int dynamic_heads = LlmpOpInt(node, 2);
     const bool residual = LlmpOpInt(node, 3) != 0;
+    const bool has_addend = LlmpOpInt(node, 4) != 0;
     const int width = static_cast<int>(x->ne[0]);
     const int n = static_cast<int>(x->ne[1] / owners);
     const int kernel = static_cast<int>(taps->ne[0]);
     const int head_dim = dynamic_heads > 0 ? (width / dynamic_heads) : 0;
     const float* coeffs =
         dynamic_heads > 0 ? static_cast<const float*>(node->src[2 + owners]->data) : nullptr;
+    const ggml_tensor* addend_t =
+        has_addend ? node->src[2 + owners + (dynamic_heads > 0 ? 1 : 0)] : nullptr;
+    const float* addend = addend_t != nullptr ? static_cast<const float*>(addend_t->data) : nullptr;
+    const std::int64_t add_stride =
+        addend_t != nullptr ? static_cast<std::int64_t>(addend_t->nb[1] / sizeof(float)) : 0;
     ShortConvHistPtrs hists{};
     for (int o = 0; o < owners; ++o) {
       hists.ptr[o] = static_cast<float*>(node->src[2 + o]->data);
@@ -3791,16 +3987,16 @@ std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tens
         const dim3 grid(c_blocks, static_cast<unsigned>(owners));
         ShortConvDecodeKernel<kDyn, kRes><<<grid, 256, 0, stream>>>(
             static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs,
-            hists, static_cast<float*>(node->data), width, n, kernel, dynamic_heads, head_dim,
-            scale);
+            addend, add_stride, hists, static_cast<float*>(node->data), width, n, kernel,
+            dynamic_heads, head_dim, scale);
       } else {
         const int tile_t = n >= 256 ? 64 : kShortConvTileT;
         const int tiles = (n + tile_t - 1) / tile_t;
         const dim3 grid(c_blocks, static_cast<unsigned>(tiles * owners));
         ShortConvPrefillKernel<kDyn, kRes><<<grid, 256, 0, stream>>>(
             static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs,
-            hists, static_cast<float*>(node->data), width, n, tile_t, tiles, kernel, dynamic_heads,
-            head_dim, scale);
+            addend, add_stride, hists, static_cast<float*>(node->data), width, n, tile_t, tiles,
+            kernel, dynamic_heads, head_dim, scale);
         const dim3 tail_grid(c_blocks, static_cast<unsigned>(owners));
         ShortConvHistoryTailKernel<<<tail_grid, 256, 0, stream>>>(
             static_cast<const float*>(x->data), hists, width, n, kernel - 1);

@@ -1672,22 +1672,35 @@ void LaunchFloat16Vec256Pdl(KernelFn fn, unsigned int blocks, unsigned int threa
   fn<<<blocks, threads, 0, stream>>>(weights, input, dst, k, n);
 }
 
+template <typename WeightT, int kRows, int kBlockSize>
+void LaunchFloat16Vec256ForBlock(const WeightT* weights, const float* input, float* dst, int k,
+                                 int n, int device, cudaStream_t stream) {
+  if constexpr (kRows >= 1 && kRows <= 4) {
+    if (n >= 512) {
+      LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize>,
+                             static_cast<unsigned int>((n + 3) / 4), kBlockSize, device, stream,
+                             weights, input, dst, k, n);
+      return;
+    }
+  }
+  LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 2, kBlockSize>,
+                         static_cast<unsigned int>((n + 1) / 2), kBlockSize, device, stream,
+                         weights, input, dst, k, n);
+}
+
 template <typename WeightT, int kRows>
 void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
                          int device, cudaStream_t stream) {
   constexpr int kBlockSize = 256;
   if (k >= 256 && (k & 15) == 0 && (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U) {
-    if constexpr (kRows >= 2 && kRows <= 4) {
-      if (n >= 2048) {
-        LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize>,
-                               static_cast<unsigned int>((n + 3) / 4), kBlockSize, device, stream,
-                               weights, input, dst, k, n);
-        return;
-      }
+    // kBlockSize depends strictly on k (not kRows/kOutRows) so C1..C4 share the
+    // exact same K-reduction tree. A 256-thread block covers 256 * 16 = 4096
+    // elements per pass; below 4096, 128 threads eliminate dead lanes.
+    if (k < 4096) {
+      LaunchFloat16Vec256ForBlock<WeightT, kRows, 128>(weights, input, dst, k, n, device, stream);
+    } else {
+      LaunchFloat16Vec256ForBlock<WeightT, kRows, 256>(weights, input, dst, k, n, device, stream);
     }
-    LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 2, kBlockSize>,
-                           static_cast<unsigned int>((n + 1) / 2), kBlockSize, device, stream,
-                           weights, input, dst, k, n);
     return;
   }
   if ((n & 7) == 0 && n >= 32768 && k >= 4096) {

@@ -6246,6 +6246,180 @@ std::optional<Match> Relu2Match(const MatchContext& c, NodeId anchor) {
   return b.Finish({{anchor, 0}}, std::move(emit));
 }
 
+std::optional<Match> DualGateProjTanhMixMatch(const MatchContext& c, NodeId anchor) {
+  if (c.taken(anchor) || c.node(anchor).key != ir::Fused(FusedKind::kTanhGateMix)) {
+    return std::nullopt;
+  }
+  const ir::Node& tn = c.node(anchor);
+  if (tn.nsrc != 4) return std::nullopt;
+  const TensorId x = tn.src[0];
+  const TensorId m = tn.src[1];
+  const TensorId forget_raw = tn.src[2];
+  const TensorId gain_raw = tn.src[3];
+  const NodeId f_id = Made(c, forget_raw);
+  const NodeId g_id = Made(c, gain_raw);
+  if (f_id == g_id || !Is(c, f_id, Op::kMatMul) || !Is(c, g_id, Op::kMatMul) || c.taken(f_id) ||
+      c.taken(g_id)) {
+    return std::nullopt;
+  }
+  if (Only(c, forget_raw) != anchor || Only(c, gain_raw) != anchor) return std::nullopt;
+  const ir::Node& fn = c.node(f_id);
+  const ir::Node& gn = c.node(g_id);
+  const auto fp = fn.Params<ir::ProductParams>();
+  const auto gp = gn.Params<ir::ProductParams>();
+  const auto ok_params = [](const ir::ProductParams& p) {
+    return (p.accumulate == ir::Accumulate::kDefault || p.accumulate == ir::Accumulate::kF32) &&
+           p.hint == ir::ProductHint::kNone &&
+           p.arithmetic == ir::ProductArithmetic::kImplementation && !p.reserved[0] &&
+           !p.reserved[1];
+  };
+  if (!ok_params(fp) || !ok_params(gp) || fn.src[1] != gn.src[1]) return std::nullopt;
+  const TensorId down = fn.src[1];
+  const TensorId forget_w = fn.src[0];
+  const TensorId gain_w = gn.src[0];
+  if (!Unwritten(c, f_id, anchor, down) || !Unwritten(c, f_id, anchor, forget_w) ||
+      !Unwritten(c, g_id, anchor, down) || !Unwritten(c, g_id, anchor, gain_w)) {
+    return std::nullopt;
+  }
+
+  Building b(c);
+  if (!b.Add({f_id, g_id, anchor})) return std::nullopt;
+  const std::array<TensorId, 1> outs = {tn.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  const std::array<TensorId, 5> s = {x, m, down, forget_w, gain_w};
+  const auto sd = Descs(c, s);
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  if (!Has(c, ir::Fused(FusedKind::kDualGateProjTanhMix), sd, o, {})) return std::nullopt;
+
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(anchor));
+    const std::array<TensorId, 5> src = {r.Map(x), r.Map(m), r.Map(down), r.Map(forget_w),
+                                         r.Map(gain_w)};
+    r.Set(gr.node(anchor).out[0], r.builder().Fused(FusedKind::kDualGateProjTanhMix, src)[0]);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
+std::optional<Match> ShortConvAddMatch(const MatchContext& c, NodeId anchor) {
+  if (c.taken(anchor) || c.node(anchor).key != ir::Fused(FusedKind::kShortConv)) {
+    return std::nullopt;
+  }
+  const ir::Node& conv = c.node(anchor);
+  const auto p = conv.Params<ir::ShortConvParams>();
+  if (p.owners == 0 || p.owners > ir::kShortConvOwnersMax ||
+      conv.nsrc != 5 + std::size_t{p.owners} || conv.src[4].valid()) {
+    return std::nullopt;
+  }
+  const auto add_opt = Only(c, conv.out[0]);
+  if (!add_opt || c.taken(*add_opt)) return std::nullopt;
+  const NodeId add_id = *add_opt;
+  if (!Is(c, add_id, Op::kAdd)) return std::nullopt;
+  const ir::Node& add = c.node(add_id);
+  if (add.nsrc != 2) return std::nullopt;
+  const TensorId other = add.src[0] == conv.out[0] ? add.src[1] : add.src[0];
+  if (!other.valid() || other == conv.out[0]) return std::nullopt;
+
+  const ir::TensorDesc& out_d = c.tensor(conv.out[0]);
+  const std::uint64_t width = out_d.ne(0);
+  const std::uint64_t total = out_d.ne(1);
+  if (out_d.ne(2) != 1 || out_d.ne(3) != 1) return std::nullopt;
+
+  // Optionally unwrap Slot(r, slot) = Reshape(Cont(View(r, [W, 1, R]))) into a
+  // direct strided 2D View(r, [W, R]) so C2..C4 also skip the Cont copy.
+  NodeId unwrap_rs{};
+  NodeId unwrap_ct{};
+  NodeId unwrap_vw{};
+  TensorId view_root{};
+  ir::TensorDesc addend_desc = c.tensor(other);
+  bool emit_strided_view = false;
+
+  const NodeId rs = Made(c, other);
+  if (Is(c, rs, Op::kReshape) && !c.taken(rs) && Only(c, other) == add_id) {
+    const TensorId ct_out = c.node(rs).src[0];
+    const NodeId ct = Made(c, ct_out);
+    if (Is(c, ct, Op::kCont) && !c.taken(ct) && Only(c, ct_out) == rs) {
+      const TensorId vw_out = c.node(ct).src[0];
+      const NodeId vw = Made(c, vw_out);
+      if (Is(c, vw, Op::kView)) {
+        const ir::TensorDesc& vd = c.tensor(vw_out);
+        const TensorId candidate_root = c.node(vw).src[0];
+        if (vd.format.encoding == Encoding::kF32 && vd.format.layout == format::Layout::kDense &&
+            vd.ne(0) == width && vd.ne(1) == 1 && vd.ne(2) == total && vd.ne(3) == 1 &&
+            vd.nb[0] == sizeof(float) && vd.nb[2] >= width * sizeof(float) &&
+            (vd.nb[2] % sizeof(float)) == 0 && Unwritten(c, ct, add_id, candidate_root)) {
+          unwrap_rs = rs;
+          unwrap_ct = ct;
+          if (!c.taken(vw) && Only(c, vw_out) == ct) unwrap_vw = vw;
+          view_root = candidate_root;
+          addend_desc = vd;
+          addend_desc.format.shape = out_d.format.shape;
+          addend_desc.nb = {vd.nb[0], vd.nb[2], vd.nb[2] * total, vd.nb[2] * total};
+          emit_strided_view = true;
+        }
+      }
+    }
+  }
+
+  if (addend_desc.format.encoding != Encoding::kF32 ||
+      addend_desc.format.layout != format::Layout::kDense ||
+      addend_desc.format.shape.ne != out_d.format.shape.ne || addend_desc.nb[0] != sizeof(float) ||
+      addend_desc.nb[1] < width * sizeof(float) || (addend_desc.nb[1] % sizeof(float)) != 0) {
+    return std::nullopt;
+  }
+
+  Building b(c);
+  if (!b.Add({anchor, add_id})) return std::nullopt;
+  if (unwrap_rs.valid() && !b.Add({unwrap_rs, unwrap_ct})) return std::nullopt;
+  if (unwrap_vw.valid() && !b.Add(unwrap_vw)) return std::nullopt;
+  for (std::size_t i = 0; i < 4; ++i) {
+    if (conv.src[i].valid() && !Unwritten(c, anchor, add_id, conv.src[i])) return std::nullopt;
+  }
+  for (std::uint8_t o = 0; o < p.owners; ++o) {
+    if (!Undisturbed(c, b, anchor, add_id, c.graph().root(conv.src[5 + o]))) return std::nullopt;
+  }
+  const std::array<TensorId, 1> outs = {add.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  std::vector<const ir::TensorDesc*> sd(conv.nsrc, nullptr);
+  for (std::size_t i = 0; i < conv.nsrc; ++i) {
+    if (i == 4) {
+      sd[i] = &addend_desc;
+    } else if (conv.src[i].valid()) {
+      sd[i] = &c.tensor(conv.src[i]);
+    }
+  }
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  if (!Has(c, ir::Fused(FusedKind::kShortConv), sd, o, conv.params)) return std::nullopt;
+
+  const auto view_shape = addend_desc.format.shape;
+  const auto view_nb = addend_desc.nb;
+  const std::uint64_t view_offset = addend_desc.view_offset;
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    const ir::Node& orig_conv = gr.node(anchor);
+    ContextOf(r, gr.node(add_id));
+    TensorId addend_id{};
+    if (emit_strided_view) {
+      addend_id = r.builder().View(r.Map(view_root), view_shape, view_nb, view_offset);
+    } else {
+      addend_id = r.Map(other);
+    }
+    std::vector<TensorId> srcs(orig_conv.nsrc);
+    for (std::size_t i = 0; i < orig_conv.nsrc; ++i) {
+      if (i == 4) {
+        srcs[i] = addend_id;
+      } else if (orig_conv.src[i].valid()) {
+        srcs[i] = r.Map(orig_conv.src[i]);
+      }
+    }
+    r.Set(gr.node(add_id).out[0], r.builder().Fused(FusedKind::kShortConv, srcs,
+                                                    orig_conv.Params<ir::ShortConvParams>())[0]);
+  };
+  return b.Finish({{add_id, 0}}, std::move(emit));
+}
+
 std::optional<Match> SsmGateNormMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kRmsNorm) || c.taken(anchor)) return std::nullopt;
   const ir::Node& norm = c.node(anchor);

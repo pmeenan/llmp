@@ -2019,11 +2019,11 @@ Checked ValidateShortConv(const Ctx& c) {
   if (!Finite(p.scale)) {
     return Fail(GraphError::kParams, c, "short_conv requires finite scale");
   }
-  if (p.owners == 0 || p.owners > kShortConvOwnersMax || c.count() != 4 + std::size_t{p.owners}) {
-    return Fail(GraphError::kArity, c, "short_conv requires 1..7 owner histories");
+  if (p.owners == 0 || p.owners > kShortConvOwnersMax || c.count() != 5 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "short_conv requires 1..6 owner histories");
   }
   for (std::size_t o = 0; o < p.owners; ++o) {
-    if (c.src(4 + o) == nullptr) {
+    if (c.src(5 + o) == nullptr) {
       return Fail(GraphError::kArity, c, "short_conv owner history must be present");
     }
   }

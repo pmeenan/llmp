@@ -1071,14 +1071,14 @@ struct L2ClipParams {
 };
 
 // fused.short_conv's (op_traits.inc): causal depthwise short convolution over
-// 1..7 equal-row owners' [C, O * n] rows with static taps [K, C], optional
-// dynamic per-head taps [K, H, O * n], optional residual add, output scale,
-// and in-place history updates.
-inline constexpr std::size_t kShortConvOwnersMax = 7;
+// 1..6 equal-row owners' [C, O * n] rows with static taps [K, C], optional
+// dynamic per-head taps [K, H, O * n], optional post-scale addend [C, O * n],
+// optional residual add, output scale, and in-place history updates.
+inline constexpr std::size_t kShortConvOwnersMax = 6;
 struct ShortConvParams {
   float scale = 1.0f;
   std::uint32_t dynamic_heads = 0;  // 0 = static only
-  std::uint8_t owners = 1;          // 1..7
+  std::uint8_t owners = 1;          // 1..6
   std::uint8_t residual = 0;        // 0 or 1
   std::array<std::uint8_t, 2> reserved{};
 };

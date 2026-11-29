@@ -1185,11 +1185,12 @@ ir::TensorId EmitKvConv(Fragment& f, const Dims& d, ir::TensorId product, std::u
         }
       }
       std::vector<ir::TensorId> srcs;
-      srcs.reserve(4 + count);
+      srcs.reserve(5 + count);
       srcs.push_back(prod_chunk);
       srcs.push_back(taps);
       srcs.push_back(f.step.StateRow());
       srcs.push_back(coeff_chunk);
+      srcs.push_back(ir::TensorId{});
       for (std::size_t o = 0; o < count; ++o) {
         srcs.push_back(f.State(first + o, tensor));
       }

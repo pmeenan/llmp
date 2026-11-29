@@ -2519,7 +2519,7 @@ TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
     const auto h0 = b.State(F32({48, 1}), StateRef{.tensor = 0});
     const auto h1 = b.State(F32({48, 1}), StateRef{.tensor = 1});
     const auto y =
-        b.Fused(FusedKind::kShortConv, std::array{x, taps, idx, TensorId{}, h0, h1},
+        b.Fused(FusedKind::kShortConv, std::array{x, taps, idx, TensorId{}, TensorId{}, h0, h1},
                 ShortConvParams{.scale = 0.5f, .dynamic_heads = 0, .owners = 2, .residual = 1})[0];
     EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 4}).ne);
     b.Output(y);
@@ -2534,14 +2534,35 @@ TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
     const auto taps = b.Weight(F32({4, 32}), WeightRef{.role = 2});
     const auto idx = b.Input(I32({1}));
     const auto coeffs = b.Input(F32({4, 2, 4}));
+    const auto addend = b.Input(F32({32, 4}));
     const auto h0 = b.State(F32({96, 1}), StateRef{.tensor = 0});
     const auto y = b.Fused(
-        FusedKind::kShortConv, std::array{x, taps, idx, coeffs, h0},
+        FusedKind::kShortConv, std::array{x, taps, idx, coeffs, addend, h0},
         ShortConvParams{.scale = 0.33333334f, .dynamic_heads = 2, .owners = 1, .residual = 1})[0];
     EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({32, 4}).ne);
     b.Output(y);
     const auto built = std::move(b).Finish();
     ASSERT_TRUE(built);
+    EXPECT_TRUE(Expand(*built, true));
+  }
+  {
+    Builder b;
+    const auto x = b.Input(F32({64, 2}));
+    const auto m = b.Input(F32({64, 2}));
+    const auto down = b.Input(F32({16, 2}));
+    const auto forget_w = b.Weight(
+        format::TensorFormat{.encoding = format::Encoding::kBF16, .shape = ShapeOf({16, 64})},
+        WeightRef{.role = 1});
+    const auto gain_w = b.Weight(
+        format::TensorFormat{.encoding = format::Encoding::kBF16, .shape = ShapeOf({16, 64})},
+        WeightRef{.role = 2});
+    const auto y =
+        b.Fused(FusedKind::kDualGateProjTanhMix, std::array{x, m, down, forget_w, gain_w})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({64, 2}).ne);
+    b.Output(y);
+    const auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kDualGateProjTanhMix)));
     EXPECT_TRUE(Expand(*built, true));
   }
 }

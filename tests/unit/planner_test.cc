@@ -11184,5 +11184,89 @@ TEST(PlannerTest, OwnerBiasedAttentionMatchesTwoAndFourOwners) {
   }
 }
 
+TEST(PlannerPatternTest, Track2CCDualGateProjTanhMixAndShortConvAddFusions) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.matmul_any", Any(ir::Primitive(Op::kMatMul))));
+  implementations.push_back(Fake("t.tanh_gate_mix", Any(ir::Fused(FusedKind::kTanhGateMix))));
+  ex::Capability dual_cap = Any(ir::Fused(FusedKind::kDualGateProjTanhMix));
+  dual_cap.accepts = [](const ex::CapabilityQuery& q) {
+    const auto it = std::ranges::find(q.operands, 0, &ex::OperandFormat::operand);
+    return it != q.operands.end() && it->ne[1] >= 1 && it->ne[1] <= 4;
+  };
+  implementations.push_back(Fake("t.dual_gate_proj_tanh_mix", dual_cap));
+  implementations.push_back(Fake("t.short_conv", Any(ir::Fused(FusedKind::kShortConv))));
+  const auto registry = Registry(std::move(implementations));
+
+  // Fix 3: DualGateProjTanhMix fuses forget @ down + gain @ down + TanhGateMix at rows=1..4
+  // for both BF16 and F32 weights, and leaves rows=8 unfused for cuBLAS prefill.
+  for (const Encoding w_enc : {Encoding::kBF16, Encoding::kF32}) {
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{8}}) {
+      ir::Builder b;
+      const auto x = b.Input(F32({2304, rows}));
+      const auto m = b.Input(F32({2304, rows}));
+      const auto down = b.Input(F32({64, rows}));
+      const auto forget_w =
+          b.Weight(format::TensorFormat{.encoding = w_enc, .shape = ir::ShapeOf({64, 2304})},
+                   ir::WeightRef{.role = 1});
+      const auto gain_w =
+          b.Weight(format::TensorFormat{.encoding = w_enc, .shape = ir::ShapeOf({64, 2304})},
+                   ir::WeightRef{.role = 2});
+      const auto f_raw = b.MatMul(forget_w, down);
+      const auto g_raw = b.MatMul(gain_w, down);
+      const auto out = b.Fused(FusedKind::kTanhGateMix, std::array{x, m, f_raw, g_raw})[0];
+      b.Output(out);
+      const auto g = Finish(b);
+      const auto planned = PlanOf(g.Clone(), registry);
+      const auto fused_count =
+          std::ranges::count(planned.applied, "dual_gate_proj_tanh_mix", &Applied::pattern);
+      if (rows <= 4) {
+        EXPECT_EQ(fused_count, 1) << "expected fusion for rows=" << rows;
+        EXPECT_EQ(std::ranges::count(planned.graph.nodes(),
+                                     ir::Fused(FusedKind::kDualGateProjTanhMix), &ir::Node::key),
+                  1);
+      } else {
+        EXPECT_EQ(fused_count, 0) << "expected no fusion for prefill rows=" << rows;
+      }
+      EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+    }
+  }
+
+  // Fix 4: ShortConvAddMatch fuses kShortConv -> kAdd for both contiguous carry and
+  // Slot(residual, slot) = Reshape(Cont(View(residual, [W, 1, R]))).
+  for (const bool strided_slot : {false, true}) {
+    ir::Builder b;
+    constexpr std::uint64_t kW = 64;
+    constexpr std::uint64_t kR = 4;
+    const auto x = b.Input(F32({kW, kR}));
+    const auto taps = b.Weight(F32({4, kW}), ir::WeightRef{.role = 1});
+    const auto idx =
+        b.Input(format::TensorFormat{.encoding = Encoding::kI32, .shape = ir::ShapeOf({1})});
+    const auto h0 = b.State(F32({3 * kW, 1}), ir::StateRef{.tensor = 0});
+    const auto conv = b.Fused(
+        FusedKind::kShortConv, std::array{x, taps, idx, ir::TensorId{}, ir::TensorId{}, h0},
+        ir::ShortConvParams{.scale = 0.5f, .dynamic_heads = 0, .owners = 1, .residual = 1})[0];
+    ir::TensorId addend{};
+    if (!strided_slot) {
+      addend = b.Input(F32({kW, kR}));
+    } else {
+      const auto residual = b.Input(F32({kW, 4, kR}));
+      const auto rd = b.tensor(residual);
+      const auto v = b.View(residual, ir::ShapeOf({kW, 1, kR}),
+                            {rd.nb[0], rd.nb[1], rd.nb[2], rd.nb[2] * kR}, 2 * rd.nb[1]);
+      addend = b.Reshape(b.Cont(v), ir::ShapeOf({kW, kR}));
+    }
+    b.Output(b.Add(addend, conv));
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    EXPECT_EQ(std::ranges::count(planned.applied, "short_conv_add", &Applied::pattern), 1)
+        << "strided_slot=" << strided_slot;
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kAdd), &ir::Node::key),
+              0);
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kCont), &ir::Node::key),
+              0);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace llmp::planner

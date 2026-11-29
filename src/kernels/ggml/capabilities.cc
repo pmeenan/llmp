@@ -672,6 +672,14 @@ constexpr std::array<Rule, 5> kTanhGateMixRules = {
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array kF32F16Bf16 = {Encoding::kF32, Encoding::kF16, Encoding::kBF16};
+constexpr std::array<Rule, 6> kDualGateProjTanhMixRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32F16Bf16, .layouts = kDense},
+     {.operand = 4, .encodings = kF32F16Bf16, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kL2ClipRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
@@ -1034,7 +1042,8 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
       (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
-      p->accumulate != ir::Accumulate::kDefault || p->hint != ir::ProductHint::kNone ||
+      (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
+      p->hint != ir::ProductHint::kNone || p->arithmetic == ir::ProductArithmetic::kTf32F32 ||
       p->reserved[0] || p->reserved[1])
     return false;
   const auto packed64 = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
@@ -2261,6 +2270,40 @@ bool AcceptsTanhGateMix(const ex::CapabilityQuery& q) {
                              [](const auto* op) { return !op->memory || PackedOf(op, 4); });
 }
 
+bool AcceptsDualGateProjTanhMix(const ex::CapabilityQuery& q) {
+  const auto* x = Operand(q, 0);
+  const auto* m = Operand(q, 1);
+  const auto* down = Operand(q, 2);
+  const auto* forget_w = Operand(q, 3);
+  const auto* gain_w = Operand(q, 4);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || q.arch < 80 || !x || !m || !down || !forget_w || !gain_w || !out) return false;
+  const std::uint64_t width = x->ne[0];
+  const std::uint64_t rows = x->ne[1];
+  const std::uint64_t k = down->ne[0];
+  if (width == 0 || width > static_cast<std::uint64_t>(INT32_MAX) || rows < 1 || rows > 4 ||
+      k < 8 || k > 512 || (k % 8) != 0 || x->ne[2] != 1 || x->ne[3] != 1 || m->ne != x->ne ||
+      out->ne != x->ne || down->ne != std::array<std::uint64_t, 4>{k, rows, 1, 1} ||
+      forget_w->ne != std::array<std::uint64_t, 4>{k, width, 1, 1} || gain_w->ne != forget_w->ne ||
+      forget_w->encoding != gain_w->encoding) {
+    return false;
+  }
+  const auto weight_packed16 = [](const ex::OperandFormat* op) {
+    if (!op->memory) return true;
+    const std::uint64_t elem = op->encoding == Encoding::kF32 ? 4ULL : 2ULL;
+    const std::uint64_t pitch = op->ne[0] * elem;
+    const std::uint64_t bytes = pitch * op->ne[1];
+    const auto& mem = *op->memory;
+    const bool align_ok =
+        mem.root_alignment == 0 || (mem.root_alignment >= 16 && (mem.root_alignment % 16) == 0);
+    return mem.nb == std::array<std::uint64_t, 4>{elem, pitch, bytes, bytes} && align_ok &&
+           (mem.view_offset % 16) == 0;
+  };
+  return std::ranges::all_of(std::array{x, m, down, out},
+                             [](const auto* op) { return !op->memory || PackedOf(op, 4); }) &&
+         weight_packed16(forget_w) && weight_packed16(gain_w);
+}
+
 bool AcceptsL2Clip(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::L2ClipParams>(q);
   const auto* x = Operand(q, 0);
@@ -2346,9 +2389,22 @@ bool AcceptsShortConv(const ex::CapabilityQuery& q) {
         width % p->dynamic_heads != 0 || (coeffs->memory && !PackedOf(coeffs, 4)))
       return false;
   }
+  if (const auto* addend = Operand(q, 4); addend != nullptr) {
+    if (addend->encoding != Encoding::kF32 || addend->layout != Layout::kDense ||
+        addend->ne != x->ne)
+      return false;
+    if (addend->memory) {
+      const auto& am = *addend->memory;
+      const bool align_ok =
+          am.root_alignment == 0 || (am.root_alignment >= 4 && (am.root_alignment % 4) == 0);
+      if (am.nb[0] != 4 || am.nb[1] < width * 4 || (am.nb[1] % 4) != 0 || !align_ok ||
+          (am.view_offset % 4) != 0)
+        return false;
+    }
+  }
   const std::uint64_t hist_elems = (kernel - 1) * width;
   for (std::uint8_t o = 0; o < p->owners; ++o) {
-    const auto* h = Operand(q, 4 + o);
+    const auto* h = Operand(q, 5 + o);
     if (!h || h->encoding != Encoding::kF32 || h->layout != Layout::kDense ||
         h->ne[0] * h->ne[1] * h->ne[2] * h->ne[3] != hist_elems || (h->memory && !PackedOf(h, 4)))
       return false;
@@ -6636,13 +6692,17 @@ const std::array kEntries = {
     Entry{kTanhGateMixName,
           Cap(F(FusedKind::kTanhGateMix), kTanhGateMixRules, &AcceptsTanhGateMix, true),
           "; fused (x - tanh(f) * x) + tanh(g) * m over matching packed F32 tensors"},
+    Entry{kDualGateProjTanhMixName,
+          Cap(F(FusedKind::kDualGateProjTanhMix), kDualGateProjTanhMixRules,
+              &AcceptsDualGateProjTanhMix, true),
+          "; fused sub-warp dual gate projection (forget/gain @ down) + tanh gate mix"},
     Entry{kL2ClipName, Cap(F(FusedKind::kL2Clip), kL2ClipRules, &AcceptsL2Clip, true),
           "; fused warp-per-row L2 norm clip over packed F32 tensors"},
     Entry{kRelu2Name, Cap(F(FusedKind::kRelu2), kL2ClipRules, &AcceptsRelu2, true),
           "; fused squared-ReLU max(x, 0)^2 over packed F32 tensors"},
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),
           "; fused causal depthwise short convolution with optional dynamic per-head taps, "
-          "residual add, scale, and in-place history updates for 1..7 owners"},
+          "residual add, scale, optional addend, and in-place history updates for 1..6 owners"},
     Entry{kDynamicConvName,
           Cap(F(FusedKind::kDynamicConv), kDynamicConvRules, &AcceptsDynamicConv, true),
           "; fused grouped causal dynamic convolution side within uniform segments"},

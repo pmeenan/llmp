@@ -6522,7 +6522,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         const auto& n = p_.node(s.nodes.front());
         const auto params = n.Params<ir::ProductParams>();
         auto* node = want[0];
-        if (n.key != ir::Primitive(Op::kMatMul) || params.accumulate != ir::Accumulate::kDefault ||
+        if (n.key != ir::Primitive(Op::kMatMul) ||
+            (params.accumulate != ir::Accumulate::kDefault &&
+             params.accumulate != ir::Accumulate::kF32) ||
             params.hint != ir::ProductHint::kNone || params.reserved[0] || params.reserved[1] ||
             !CheckMulMatBf16Vec(node))
           return Refused("a selected BF16 128-bit vector product left its physical domain");
@@ -7063,6 +7065,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kDualRmsNormConcatName;
     case FusedKind::kTanhGateMix:
       return Selected(id) == kTanhGateMixName;
+    case FusedKind::kDualGateProjTanhMix:
+      return Selected(id) == kDualGateProjTanhMixName;
     case FusedKind::kL2Clip:
       return Selected(id) == kL2ClipName;
     case FusedKind::kRelu2:
@@ -8633,6 +8637,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kDualGateProjTanhMix: {
+      ggml_tensor* t = DualGateProjTanhMix(c_, src(0), src(1), src(2), src(3), src(4));
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "dual gate proj tanh mix"); !valid) {
+        return valid;
+      }
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kL2Clip: {
       const auto p = n.Params<ir::L2ClipParams>();
       ggml_tensor* t = L2Clip(c_, src(0), p.threshold, p.eps);
@@ -8660,12 +8673,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     case FusedKind::kShortConv: {
       const auto p = n.Params<ir::ShortConvParams>();
       std::array<ggml_tensor*, ir::kShortConvOwnersMax> histories{};
-      if (p.owners == 0 || p.owners > histories.size() || n.nsrc != 4 + std::size_t{p.owners})
-        return Refused("short_conv requires 1..7 owner histories");
-      for (std::uint8_t o = 0; o < p.owners; ++o) histories[o] = src(4 + o);
+      if (p.owners == 0 || p.owners > histories.size() || n.nsrc != 5 + std::size_t{p.owners})
+        return Refused("short_conv requires 1..6 owner histories");
+      for (std::uint8_t o = 0; o < p.owners; ++o) histories[o] = src(5 + o);
       ggml_tensor* coeffs = n.src[3].valid() ? src(3) : nullptr;
+      ggml_tensor* addend = n.src[4].valid() ? src(4) : nullptr;
       ggml_tensor* t = ShortConv(c_, src(0), src(1), std::span(histories).first(p.owners), coeffs,
-                                 p.scale, p.dynamic_heads, p.residual != 0);
+                                 p.scale, p.dynamic_heads, p.residual != 0, addend);
       if (t == nullptr) return Refused("short_conv beyond its node");
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "short conv"); !valid) return valid;
       Node(t, id);
@@ -9721,6 +9735,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kTanhGateMix:
             valid = CheckTanhGateMix(node);
             break;
+          case LlmpOp::kDualGateProjTanhMix:
+            valid = CheckDualGateProjTanhMix(node);
+            break;
           case LlmpOp::kL2Clip:
             valid = CheckL2Clip(node);
             break;
@@ -9837,8 +9854,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kWeightNorm) || n.key == ir::Fused(FusedKind::kBlockMix) ||
           n.key == ir::Fused(FusedKind::kWriteSlots) ||
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
-          n.key == ir::Fused(FusedKind::kTanhGateMix) || n.key == ir::Fused(FusedKind::kL2Clip) ||
-          n.key == ir::Fused(FusedKind::kRelu2) || n.key == ir::Fused(FusedKind::kShortConv) ||
+          n.key == ir::Fused(FusedKind::kTanhGateMix) ||
+          n.key == ir::Fused(FusedKind::kDualGateProjTanhMix) ||
+          n.key == ir::Fused(FusedKind::kL2Clip) || n.key == ir::Fused(FusedKind::kRelu2) ||
+          n.key == ir::Fused(FusedKind::kShortConv) ||
           n.key == ir::Fused(FusedKind::kDynamicConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention) ||
           n.key == ir::Fused(FusedKind::kOwnerBiasedAttention) ||

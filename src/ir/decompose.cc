@@ -1135,10 +1135,10 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
     return {};
   }
   const auto p = Get<ShortConvParams>(params);
-  const std::size_t owners = d.count() - 4;
-  if (!d.check(p.owners == owners && owners >= 1 && owners <= kShortConvOwnersMax &&
-                   std::isfinite(p.scale) && p.residual <= 1,
-               GraphError::kParams, "short_conv requires 1..7 owners and finite scale")) {
+  const std::size_t owners = d.count() >= 5 ? d.count() - 5 : 0;
+  if (!d.check(d.count() >= 5 && p.owners == owners && owners >= 1 &&
+                   owners <= kShortConvOwnersMax && std::isfinite(p.scale) && p.residual <= 1,
+               GraphError::kParams, "short_conv requires 1..6 owners and finite scale")) {
     return {};
   }
   const TensorDesc xt = d.t(d.s(0));
@@ -1171,6 +1171,15 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
       return {};
     }
   }
+  const bool has_addend = d.s(4).valid();
+  if (has_addend) {
+    const TensorDesc at = d.t(d.s(4));
+    if (!d.check(at.format.encoding == format::Encoding::kF32 && at.ne(0) == width &&
+                     at.ne(1) == total && at.ne(2) == 1 && at.ne(3) == 1,
+                 GraphError::kShape, "short_conv addend must be F32 [C, O*n]")) {
+      return {};
+    }
+  }
   const TensorId x_packed = d.Packed(d.s(0));
   const TensorId x3 = b.Reshape(x_packed, S(width, total, 1));
   const TensorId coeffs_packed = dynamic ? d.Packed(d.s(3)) : TensorId{};
@@ -1181,13 +1190,13 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
   const TensorDesc cd = dynamic ? d.t(coeffs_packed) : TensorDesc{};
   std::vector<TensorId> histories(owners);
   for (std::size_t o = 0; o < owners; ++o) {
-    const TensorDesc hd = d.t(d.s(4 + o));
+    const TensorDesc hd = d.t(d.s(5 + o));
     if (!d.check(hd.format.encoding == format::Encoding::kF32 &&
                      hd.ne(0) * hd.ne(1) * hd.ne(2) * hd.ne(3) == hist * width,
                  GraphError::kShape, "short_conv history must be F32 of (K-1)*C elements")) {
       return {};
     }
-    histories[o] = b.Reshape(d.Packed(d.s(4 + o)), S(hist, width, 1));
+    histories[o] = b.Reshape(d.Packed(d.s(5 + o)), S(hist, width, 1));
   }
   TensorId joined{};
   for (std::size_t o = 0; o < owners; ++o) {
@@ -1202,7 +1211,7 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
     const TensorId tail =
         b.View(input, S(hist, width, 1), Nb{it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
                (it.ne(0) - hist) * it.nb[0]);
-    b.CacheStore(d.s(4 + o), b.Reshape(b.Cont(tail), S(hist * width, 1)), d.s(2));
+    b.CacheStore(d.s(5 + o), b.Reshape(b.Cont(tail), S(hist * width, 1)), d.s(2));
     TensorId y = b.SsmConv(input, d.s(1));
     if (dynamic) {
       const std::uint64_t dim = width / p.dynamic_heads;
@@ -1230,7 +1239,9 @@ Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
     if (p.scale != 1.0f) y = b.Scale(y, p.scale);
     joined = joined.valid() ? b.Concat(joined, y, 1) : y;
   }
-  return One(b.Reshape(joined, S(width, total)));
+  TensorId out = b.Reshape(joined, S(width, total));
+  if (has_addend) out = b.Add(out, d.s(4));
+  return One(out);
 }
 
 Outputs DecomposeDualRmsNormConcat(D& d, const ParamBytes& params) {
@@ -1273,6 +1284,46 @@ Outputs DecomposeTanhGateMix(D& d, const ParamBytes& /*params*/) {
   }
   const TensorId forget = b.Unary(f, UnaryFn::kTanh);
   const TensorId gain = b.Unary(g, UnaryFn::kTanh);
+  return One(b.Add(b.Sub(x, b.Mul(forget, x)), b.Mul(gain, m)));
+}
+
+Outputs DecomposeDualGateProjTanhMix(D& d, const ParamBytes& /*params*/) {
+  if (!d.need(5, 5)) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId x = d.s(0);
+  const TensorId m = d.s(1);
+  const TensorId down = d.s(2);
+  const TensorId forget_w = d.s(3);
+  const TensorId gain_w = d.s(4);
+  const TensorDesc& xd = d.t(x);
+  const TensorDesc& md = d.t(m);
+  const TensorDesc& dd = d.t(down);
+  const TensorDesc& fd = d.t(forget_w);
+  const TensorDesc& gd = d.t(gain_w);
+  const auto is_weight_enc = [](format::Encoding e) {
+    return e == format::Encoding::kBF16 || e == format::Encoding::kF16 ||
+           e == format::Encoding::kF32;
+  };
+  if (!d.check(xd.format.encoding == format::Encoding::kF32 &&
+                   md.format.encoding == format::Encoding::kF32 &&
+                   dd.format.encoding == format::Encoding::kF32 &&
+                   is_weight_enc(fd.format.encoding) && gd.format.encoding == fd.format.encoding &&
+                   xd.ne(0) > 0 && xd.ne(1) > 0 && xd.ne(2) == 1 && xd.ne(3) == 1 &&
+                   md.ne(0) == xd.ne(0) && md.ne(1) == xd.ne(1) && md.ne(2) == 1 && md.ne(3) == 1 &&
+                   dd.ne(0) > 0 && dd.ne(1) == xd.ne(1) && dd.ne(2) == 1 && dd.ne(3) == 1 &&
+                   fd.ne(0) == dd.ne(0) && fd.ne(1) == xd.ne(0) && fd.ne(2) == 1 && fd.ne(3) == 1 &&
+                   gd.ne(0) == dd.ne(0) && gd.ne(1) == xd.ne(0) && gd.ne(2) == 1 && gd.ne(3) == 1,
+               GraphError::kShape,
+               "dual_gate_proj_tanh_mix expects F32 x/m [W, R], down [K, R], and matching "
+               "F32/BF16/F16 forget/gain [K, W]")) {
+    return {};
+  }
+  const TensorId forget_raw = b.MatMul(forget_w, down);
+  const TensorId gain_raw = b.MatMul(gain_w, down);
+  const TensorId forget = b.Unary(forget_raw, UnaryFn::kTanh);
+  const TensorId gain = b.Unary(gain_raw, UnaryFn::kTanh);
   return One(b.Add(b.Sub(x, b.Mul(forget, x)), b.Mul(gain, m)));
 }
 

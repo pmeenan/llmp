@@ -697,17 +697,22 @@ LLMP_FUSED(kDualRmsNormConcat, "dual_rms_norm_concat", sizeof(NormParams), 2, 2,
 // (x [W, R], m [W, R], f [W, R], g [W, R]): (x - tanh(f) * x) + tanh(g) * m: [W, R] F32.
 LLMP_FUSED(kTanhGateMix, "tanh_gate_mix", 0, 4, 4, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeTanhGateMix, kDecomposition, 0, -1, -1)
+// (x [W, R], m [W, R], down [K, R], forget [K, W], gain [K, W]):
+// (x - tanh(forget @ down) * x) + tanh(gain @ down) * m: [W, R] F32.
+LLMP_FUSED(kDualGateProjTanhMix, "dual_gate_proj_tanh_mix", 0, 5, 5, InferFused, ValidateNone,
+           kFixed, kWhole, true, DecomposeDualGateProjTanhMix, kDecomposition, 0, -1, -1)
 // (x [D, ...]): L2ClipParams: x / max(1, (|x| + eps) / threshold) along axis 0: same shape F32.
 LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL2Clip, kFixed,
            kWhole, true, DecomposeL2Clip, kDecomposition, 0, -1, -1)
 // (x): squared ReLU, max(x, 0)^2: same shape F32.
 LLMP_FUSED(kRelu2, "relu2", 0, 1, 1, InferFused, ValidateNone, kFixed, kWhole, true, DecomposeRelu2,
            kDecomposition, 0, -1, -1)
-// (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], hist_0 .. hist_{O-1} [(K - 1) * C,
-// 1]): ShortConvParams: causal depthwise convolution with optional dynamic per-head taps, residual
-// add, scale, and in-place history updates for 1..7 equal-row owners: [C, O * n] F32.
+// (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], addend? [C, O * n], hist_0 ..
+// hist_{O-1} [(K - 1) * C, 1]): ShortConvParams: causal depthwise convolution with optional
+// dynamic per-head taps, residual add, scale, optional post-scale addend, and in-place history
+// updates for 1..6 equal-row owners: [C, O * n] F32.
 LLMP_FUSED(kShortConv, "short_conv", sizeof(ShortConvParams), 3, 11, InferFused, ValidateShortConv,
-           kFixed, kWhole, true, DecomposeShortConv, kDecomposition, 0x7F0, -1, -1)
+           kFixed, kWhole, true, DecomposeShortConv, kDecomposition, 0x7E0, -1, -1)
 // (v [W, R], d [2 * taps * (W/group), R], base [W, taps, 2]): DynamicConvParams:
 // grouped causal convolution within uniform segments of seg_rows rows: [W, R] F32.
 LLMP_FUSED(kDynamicConv, "dynamic_conv", sizeof(DynamicConvParams), 3, 3, InferFused,

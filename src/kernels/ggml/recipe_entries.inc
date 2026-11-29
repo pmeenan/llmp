@@ -1862,6 +1862,14 @@ LLMP_GGML_RECIPE(kTanhGateMixName, llmp::ir::Fused(llmp::ir::FusedKind::kTanhGat
                  ([](ConstNodes n) { return CheckTanhGateMix(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunTanhGateMix(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kDualGateProjTanhMixName,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kDualGateProjTanhMix),
+                 "fused sub-warp dual gate projection (forget/gain @ down) + tanh gate mix", 1,
+                 ([](ConstNodes n) { return CheckDualGateProjTanhMix(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunDualGateProjTanhMix(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  "fused warp-per-row L2 norm clip x / max(1, (|x| + eps) / threshold)", 1,
                  ([](ConstNodes n) { return CheckL2Clip(n[0]); }),

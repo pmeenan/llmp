@@ -4926,4 +4926,93 @@ TEST(GgmlLowerTest, QkvBiasRopeFusesExl3Qwen25C4Sequence) {
   EXPECT_EQ(bound_fused, 1);
 }
 
+TEST(GgmlLowerTest, Track2CCRouterBf16VecDualGateAndShortConvAddLowering) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  // Fix 2: router_f32 (Accumulate::kF32) selects and lowers to llmp.mul_mat.bf16_vec.
+  for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}}) {
+    ir::Builder b;
+    const auto w = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 128})),
+                            ir::WeightRef{.component = 1, .role = 1});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, rows})));
+    b.Output(b.MatMul(w, x, {.accumulate = ir::Accumulate::kF32}));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_TRUE(std::ranges::any_of(
+        plan->steps,
+        [&](const auto& s) { return registry.at(s.implementation).name == kg::kMulMatBf16Vec; }))
+        << "router_f32 BF16 rows=" << rows;
+  }
+
+  // Fix 3: DualGateProjTanhMix selects llmp.dual_gate_proj_tanh_mix at rows=1..4 (BF16 & F32)
+  // and leaves rows=8 unfused for prefill GEMMs.
+  for (const Encoding w_enc : {Encoding::kBF16, Encoding::kF32}) {
+    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{8}}) {
+      ir::Builder b;
+      const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, rows})));
+      const auto m = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, rows})));
+      const auto down = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, rows})));
+      const auto fw = b.Weight(ir::Dense(w_enc, ir::ShapeOf({64, 2304})),
+                               ir::WeightRef{.component = 1, .role = 1});
+      const auto gw = b.Weight(ir::Dense(w_enc, ir::ShapeOf({64, 2304})),
+                               ir::WeightRef{.component = 1, .role = 2});
+      const auto f_raw = b.MatMul(fw, down);
+      const auto g_raw = b.MatMul(gw, down);
+      b.Output(b.Fused(ir::FusedKind::kTanhGateMix, std::array{x, m, f_raw, g_raw})[0]);
+      auto built = std::move(b).Finish();
+      ASSERT_TRUE(built);
+      const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+      ASSERT_TRUE(plan) << plan.error().detail;
+      const bool fused = std::ranges::any_of(plan->steps, [&](const auto& s) {
+        return registry.at(s.implementation).name == kg::kDualGateProjTanhMixName;
+      });
+      EXPECT_EQ(fused, rows <= 4) << "rows=" << rows;
+    }
+  }
+
+  // Fix 4: ShortConvAddMatch fuses kShortConv -> kAdd (contiguous carry & strided Slot view)
+  // under the real GGML CUDA registry.
+  for (const bool strided_slot : {false, true}) {
+    ir::Builder b;
+    constexpr std::uint64_t kW = 64;
+    constexpr std::uint64_t kR = 4;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kR})));
+    const auto taps = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({4, kW})),
+                               ir::WeightRef{.component = 1, .role = 1});
+    const auto idx = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+    const auto h0 =
+        b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({3 * kW, 1})), ir::StateRef{.tensor = 0});
+    const auto conv = b.Fused(
+        ir::FusedKind::kShortConv, std::array{x, taps, idx, ir::TensorId{}, ir::TensorId{}, h0},
+        ir::ShortConvParams{.scale = 0.5f, .dynamic_heads = 0, .owners = 1, .residual = 1})[0];
+    ir::TensorId addend{};
+    if (!strided_slot) {
+      addend = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kR})));
+    } else {
+      const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, 4, kR})));
+      const auto rd = b.tensor(residual);
+      const auto v = b.View(residual, ir::ShapeOf({kW, 1, kR}),
+                            {rd.nb[0], rd.nb[1], rd.nb[2], rd.nb[2] * kR}, 2 * rd.nb[1]);
+      addend = b.Reshape(b.Cont(v), ir::ShapeOf({kW, kR}));
+    }
+    b.Output(b.Add(addend, conv));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_TRUE(std::ranges::any_of(
+        plan->steps,
+        [&](const auto& s) { return registry.at(s.implementation).name == kg::kShortConvName; }))
+        << "strided_slot=" << strided_slot;
+    EXPECT_FALSE(std::ranges::any_of(
+        plan->steps,
+        [&](const auto& s) { return registry.at(s.implementation).name == kg::kAddName; }))
+        << "strided_slot=" << strided_slot;
+  }
+}
+
 }  // namespace
