@@ -871,15 +871,12 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     return LaunchNvfp4DensePipe(a, stream);
   }
   // F12-MLX-SPEED: AffineDensePipeKernel (128x128x64 and 256x128x64 for large M)
-  // runs for all 4-bit bias-mode BF16 affine dense prefill shapes on sm_121.
+  // runs for all 4-bit bias-mode BF16 affine dense prefill shapes on sm_121
+  // (83.5 TFLOPS vs ~71 TFLOPS for DequantAffine4Rows + cuBLAS on group=64).
   // When the caller passes F32 input and scratch, convert x once to BF16 so
   // every CTA streams BF16 via cp.async.cg instead of re-reading F32.
-  // Allow DequantAffine4Rows + cuBLAS at rows >= 512, 128 <= outputs < 65536
-  // for group 32 and 64 (k >= 64); keep AffineDensePipeKernel for smaller shapes.
-  const bool affine_dense_pipe_rows_ok = p.rows < 1024U || op->group == 32U || op->k < 4096U ||
-                                         p.outputs < 4096U || p.outputs >= 65536U;
   if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
-      AffineDeviceArch() == 121 && affine_dense_pipe_rows_ok) {
+      AffineDeviceArch() == 121) {
     const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
     std::uint64_t pipe_x_stride = p.x_stride;
     if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {
