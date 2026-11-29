@@ -2062,10 +2062,10 @@ TEST(DecodeSelectedProductsGpuTest, ExplicitI16PreparedActivationBindsCurrentPai
 // bf16_x + bf16_y + kBf16F32, allocates permuted input scratch, and balances
 // DequantGemmSlice evenly across slices.
 TEST(DecodeSelectedProducts, PermutedSplitBf16IoAndBalancedSlice) {
-  EXPECT_EQ(de::DequantGemmSlice(28672, 8192), 1024U);
-  EXPECT_EQ(de::DequantGemmSlice(8192, 28672), 4096U);
-  EXPECT_EQ(de::DequantGemmSlice(8192, 1024), 1024U);
-  EXPECT_EQ(de::DequantGemmSlice(28672, 1024), 1024U);
+  EXPECT_EQ(de::DequantGemmSlice(28672, 8192), 192U);
+  EXPECT_EQ(de::DequantGemmSlice(8192, 28672), 768U);
+  EXPECT_EQ(de::DequantGemmSlice(8192, 1024), 512U);
+  EXPECT_EQ(de::DequantGemmSlice(28672, 1024), 192U);
   // Permuted BF16 input still allocates the permuted input scratch buffer.
   EXPECT_GT(de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/true, /*permuted=*/true),
             de::DequantGemmScratch(8192, 4096, 512, /*bf16_input=*/true, /*permuted=*/false));

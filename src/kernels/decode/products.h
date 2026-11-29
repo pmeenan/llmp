@@ -222,7 +222,10 @@ Status RunMatrix(const Product& product, MatrixPath path, Stream stream);
 // rows · K elements (rounded up to 256 bytes), then one slice's. `blas` is the
 // step program's cuBLAS handle (kernels/ggml/cublas.h), bound to `stream`.
 // Other weights are refused, with nothing queued, as RunMatrix refuses.
-inline constexpr std::uint64_t kDequantSliceBytes = std::uint64_t{64} << 20U;
+// Cap each dequantized BF16/F16 weight slice to 12 MiB so it stays resident in
+// GB10's 24 MiB L2 cache between LaunchDequantRows and cublasGemmEx instead of
+// spilling to DRAM and re-reading on every slice.
+inline constexpr std::uint64_t kDequantSliceBytes = std::uint64_t{12} << 20U;
 // The rows from which the planner prefers it to the tile template
 // (implementations.cc), measured on the GB10 (docs/experiments/m35-f11-2a): the
 // smallest measured count (32 to 4096, doubling) from which it is faster in every
