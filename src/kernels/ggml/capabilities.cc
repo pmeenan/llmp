@@ -6059,26 +6059,27 @@ ir::ProductArithmetic Q8VecQDenseArithmetic(const ex::CapabilityQuery& q) {
   return Q8ProductArithmetic(q);
 }
 
-// Routed IQ2_XXS and Q2_K: upstream ggml.mul_mat_id.mmvq (mul_mat_vec_q_moe,
-// 1 warp / 32 lanes per row for all tokens >= 1 under GGML_LLMP) and
-// llmp.vecq.experts (kWarpRows=true variants 3/4/8/9, 1 warp / 32 lanes per row
-// over the exact same quantize_row_q8_1_cuda blocks and vec_dot_*_q8_1 arithmetic)
-// are bit-identical.
+// Routed IQ2_XXS and Q2_K: upstream ggml.mul_mat_id.mmvq /
+// ggml.mul_mat_id_glu.mmvq_fused (mul_mat_vec_q_moe, 1 warp / 32 lanes per row
+// for all tokens >= 1 under GGML_LLMP) and llmp.vecq.experts /
+// llmp.vecq.experts_glu (kWarpRows=true variants 3/4/8/9, 1 warp / 32 lanes per
+// row over the exact same quantize_row_q8_1_cuda blocks, vec_dot_*_q8_1
+// arithmetic, and IEEE-754 GLU formulas) are bit-identical.
 ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
-  const auto* weight = Operand(q, 0);
-  const auto* input = Operand(q, 1);
-  const auto* ids = Operand(q, 2);
-  const auto* output = Operand(q, ex::kOutputOperand);
-  const auto params = ParamsOf<ir::ProductParams>(q);
   constexpr auto unknown = ir::ProductArithmetic::kImplementation;
-  if (q.op != ir::Primitive(Op::kMatMulId) || !Built(q) || !weight || !input || !ids || !output ||
-      !params || params->hint != ir::ProductHint::kNone || q.k == 0 || q.k > INT32_MAX - 511 ||
-      q.k % 32 != 0 || q.rows == 0 || weight->layout != Layout::kGgmlBlocks ||
+  const bool glu = q.op == ir::Fused(FusedKind::kMatMulIdGlu);
+  if ((q.op != ir::Primitive(Op::kMatMulId) && !glu) || !Built(q)) return unknown;
+  const auto* weight = Operand(q, 0);
+  const auto* up = glu ? Operand(q, 1) : nullptr;
+  const auto* input = Operand(q, glu ? 2 : 1);
+  const auto* ids = Operand(q, glu ? 3 : 2);
+  const auto* output = Operand(q, ex::kOutputOperand);
+  if (!weight || !input || !ids || !output || q.k == 0 || q.k > INT32_MAX - 511 || q.k % 32 != 0 ||
+      q.rows == 0 || weight->layout != Layout::kGgmlBlocks ||
       (weight->encoding != Encoding::kIQ2_XXS && weight->encoding != Encoding::kQ2_K) ||
       weight->ne[0] != q.k || weight->ne[1] != q.n || weight->ne[2] == 0 || weight->ne[3] != 1 ||
       ids->encoding != Encoding::kI32 || ids->layout != Layout::kDense || ids->ne[0] == 0 ||
       ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1 || input->ne[0] != q.k ||
-      (input->ne[1] != 1 && input->ne[1] != ids->ne[0]) || input->ne[2] != q.rows ||
       input->ne[3] != 1 || output->encoding != Encoding::kF32 ||
       output->layout != Layout::kDense ||
       output->ne != std::array<std::uint64_t, 4>{q.n, ids->ne[0], q.rows, 1} || !weight->memory ||
@@ -6086,13 +6087,37 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
       input->memory->view_offset != 0 || !ids->memory || ids->memory->view_offset != 0 ||
       !PackedOf(output, sizeof(float)))
     return unknown;
-  const bool sparse_gb10_verify = q.arch == 121 && weight->ne[2] >= 32 && q.rows <= 32;
-  const bool vector_routed =
-      sparse_gb10_verify || (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
-  if (!vector_routed) return unknown;
+  if (glu) {
+    const auto params = ParamsOf<ir::MoeExpertsParams>(q);
+    if (!params || params->glu.swapped || params->scale_input || !std::isfinite(params->glu.limit))
+      return unknown;
+    const bool glu_ok =
+        ((params->glu.kind == ir::GluKind::kSwiGlu ||
+          params->glu.kind == ir::GluKind::kGeGluTanh) &&
+         params->glu.limit == 0.0F) ||
+        (params->glu.kind == ir::GluKind::kSwiGluClamp && params->glu.limit > 0.0F) ||
+        (params->glu.kind == ir::GluKind::kSwiGluOai && params->glu.limit == 7.0F);
+    if (!glu_ok || !up || up->encoding != weight->encoding || up->layout != weight->layout ||
+        up->ne != weight->ne || !up->memory || up->memory->is_view ||
+        up->memory->view_offset != 0 || Operand(q, 4) != nullptr || Operand(q, 5) != nullptr ||
+        input->ne[1] != q.rows || input->ne[2] != 1 || q.arch <= 60 || q.rows > 4 ||
+        q.rows > MmvqMmidMaxBatch(weight->encoding, q.arch))
+      return unknown;
+  } else {
+    const auto params = ParamsOf<ir::ProductParams>(q);
+    if (!params || params->hint != ir::ProductHint::kNone ||
+        (input->ne[1] != 1 && input->ne[1] != ids->ne[0]) || input->ne[2] != q.rows)
+      return unknown;
+    const bool sparse_gb10_verify = q.arch == 121 && weight->ne[2] >= 32 && q.rows <= 32;
+    const bool vector_routed =
+        sparse_gb10_verify ||
+        (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
+    if (!vector_routed) return unknown;
+  }
   const auto& info = format::Info(weight->encoding);
   if (!info.ggml || q.k % info.ggml->block_elements != 0) return unknown;
   if (!PackedGgmlOperand(*weight, info.ggml->block_bytes, q.k / info.ggml->block_elements) ||
+      (glu && !PackedGgmlOperand(*up, info.ggml->block_bytes, q.k / info.ggml->block_elements)) ||
       !PackedGgmlOperand(*ids, sizeof(std::int32_t), ids->ne[0]))
     return unknown;
   if (input->encoding == Encoding::kF32 && input->layout == Layout::kDense &&
@@ -6178,6 +6203,10 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
       ((group == "ggml.mul_mat_id" &&
         ((accepts == &AcceptsAny && priority == 1) || accepts == &AcceptsQuantRows)) ||
        accepts == &AcceptsVecQRouted)) {
+    result.product_arithmetic = &Q8RoutedProductArithmetic;
+  }
+  if (op == ir::Fused(FusedKind::kMatMulIdGlu) &&
+      (accepts == &AcceptsMulMatIdVecQGlu || accepts == &AcceptsVecQRouted)) {
     result.product_arithmetic = &Q8RoutedProductArithmetic;
   }
   return result;

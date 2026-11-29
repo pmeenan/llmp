@@ -478,7 +478,8 @@ LLMP_FUSED(kMoeExperts, "moe_experts", sizeof(MoeExpertsParams), 5, 10, InferFus
 // up_bias? [F, E]): MoeExpertsParams: glu(gate[ids] · x + gate_bias[ids],
 // up[ids] · x + up_bias[ids]), [F, U, T].
 LLMP_FUSED(kMatMulIdGlu, "mul_mat_id_glu", sizeof(MoeExpertsParams), 4, 6, InferFused,
-           ValidateMoeParams, kFixed, kWhole, true, DecomposeMatMulIdGlu, kDecomposition, 0, -1, -1)
+           ValidateMatMulIdGlu, kFixed, kWhole, true, DecomposeMatMulIdGlu, kDecomposition, 0, -1,
+           -1)
 // (w [K, N, E], x [K, B1, T], ids [U, T], bias [N, E]): w[ids] · x +
 // bias[ids], [N, U, T].
 LLMP_FUSED(kMatMulIdAdd, "mul_mat_id_add", 0, 4, 4, InferFused, ValidateNone, kFixed, kWhole, true,

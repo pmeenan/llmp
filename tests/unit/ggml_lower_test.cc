@@ -864,11 +864,47 @@ TEST(GgmlLowerTest, Iq2XxsAndQ2KUnlockVecQViaIncumbentArithmeticWithoutD126) {
         EXPECT_TRUE(has_step(*plan, "llmp.vecq.dense"));
         EXPECT_FALSE(has_step(*plan, "ggml.mul_mat.mmvq"));
       }
+
+      // 3) Routed gate + up + SwiGluClamp: Round-0 grouped_glu emits
+      //    kMatMulIdGlu (F32 input) and Round-1 vecq_inputs upgrades it to
+      //    llmp.q8_1 + llmp.vecq.experts_glu via kBlock32Q8SumF32 (zero D-126).
+      {
+        ir::Builder builder;
+        const auto w_gate = builder.Weight({.encoding = enc,
+                                            .layout = llmp::format::Layout::kGgmlBlocks,
+                                            .shape = ir::ShapeOf({1024, 256, 32})},
+                                           {.component = 1, .role = 0});
+        const auto w_up = builder.Weight({.encoding = enc,
+                                          .layout = llmp::format::Layout::kGgmlBlocks,
+                                          .shape = ir::ShapeOf({1024, 256, 32})},
+                                         {.component = 1, .role = 1});
+        const auto x =
+            builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1024, rows})));
+        const auto ids =
+            builder.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({8, rows})));
+        const auto x3d = builder.Reshape(x, ir::ShapeOf({1024, 1, rows}));
+        const auto g = builder.MatMulId(w_gate, x3d, ids);
+        const auto u = builder.MatMulId(w_up, x3d, ids);
+        const auto act =
+            builder.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F});
+        builder.Output(act);
+        auto graph = std::move(builder).Finish();
+        ASSERT_TRUE(graph);
+        auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy);
+        ASSERT_TRUE(plan);
+        EXPECT_TRUE(has_step(*plan, "llmp.q8_1"));
+        EXPECT_TRUE(has_step(*plan, "llmp.vecq.experts_glu"));
+        EXPECT_FALSE(has_step(*plan, "ggml.mul_mat_id_glu.mmvq_fused"));
+        EXPECT_FALSE(has_step(*plan, "ggml.mul_mat_id.mmvq"));
+      }
     }
   }
 
-  // 3) Negative control: unqualified routed Q5_1 does NOT claim kBlock32Q8SumF32
-  //    and stays on ggml.mul_mat_id.mmvq (no D-126 bypass for non-IQ2_XXS/Q2_K).
+  // 4) Negative controls:
+  //    a) Unqualified routed Q5_1 does NOT claim kBlock32Q8SumF32 and stays on
+  //       ggml.mul_mat_id.mmvq / ggml.mul_mat_id_glu.mmvq_fused.
+  //    b) Routed IQ2_XXS gate+up+SwiGluClamp at rows=8 (> mmvq_fused's 4-row
+  //       cap) stays on unfused llmp.vecq.experts (not llmp.vecq.experts_glu).
   {
     ir::Builder builder;
     const auto w = builder.Weight({.encoding = llmp::format::Encoding::kQ5_1,
@@ -888,6 +924,58 @@ TEST(GgmlLowerTest, Iq2XxsAndQ2KUnlockVecQViaIncumbentArithmeticWithoutD126) {
     ASSERT_TRUE(plan);
     EXPECT_FALSE(has_step(*plan, "llmp.vecq.experts"));
     EXPECT_TRUE(has_step(*plan, "ggml.mul_mat_id.mmvq"));
+  }
+  {
+    ir::Builder builder;
+    const auto w_gate = builder.Weight({.encoding = llmp::format::Encoding::kQ5_1,
+                                        .layout = llmp::format::Layout::kGgmlBlocks,
+                                        .shape = ir::ShapeOf({1024, 256, 32})},
+                                       {.component = 1, .role = 0});
+    const auto w_up = builder.Weight({.encoding = llmp::format::Encoding::kQ5_1,
+                                      .layout = llmp::format::Layout::kGgmlBlocks,
+                                      .shape = ir::ShapeOf({1024, 256, 32})},
+                                     {.component = 1, .role = 1});
+    const auto x = builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1024, 4})));
+    const auto ids = builder.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({8, 4})));
+    const auto x3d = builder.Reshape(x, ir::ShapeOf({1024, 1, 4}));
+    const auto g = builder.MatMulId(w_gate, x3d, ids);
+    const auto u = builder.MatMulId(w_up, x3d, ids);
+    const auto act =
+        builder.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F});
+    builder.Output(act);
+    auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph);
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy);
+    ASSERT_TRUE(plan);
+    EXPECT_FALSE(has_step(*plan, "llmp.vecq.experts_glu"));
+    EXPECT_TRUE(has_step(*plan, "ggml.mul_mat_id_glu.mmvq_fused"));
+  }
+  {
+    ir::Builder builder;
+    const auto w_gate = builder.Weight({.encoding = llmp::format::Encoding::kIQ2_XXS,
+                                        .layout = llmp::format::Layout::kGgmlBlocks,
+                                        .shape = ir::ShapeOf({1024, 256, 32})},
+                                       {.component = 1, .role = 0});
+    const auto w_up = builder.Weight({.encoding = llmp::format::Encoding::kIQ2_XXS,
+                                      .layout = llmp::format::Layout::kGgmlBlocks,
+                                      .shape = ir::ShapeOf({1024, 256, 32})},
+                                     {.component = 1, .role = 1});
+    const auto x = builder.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({1024, 8})));
+    const auto ids = builder.Input(ir::Dense(llmp::format::Encoding::kI32, ir::ShapeOf({8, 8})));
+    const auto x3d = builder.Reshape(x, ir::ShapeOf({1024, 1, 8}));
+    const auto g = builder.MatMulId(w_gate, x3d, ids);
+    const auto u = builder.MatMulId(w_up, x3d, ids);
+    const auto act =
+        builder.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F});
+    builder.Output(act);
+    auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph);
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy);
+    ASSERT_TRUE(plan);
+    EXPECT_TRUE(has_step(*plan, "llmp.q8_1"));
+    EXPECT_TRUE(has_step(*plan, "llmp.vecq.experts"));
+    EXPECT_FALSE(has_step(*plan, "llmp.vecq.experts_glu"));
+    EXPECT_FALSE(has_step(*plan, "ggml.mul_mat_id_glu.mmvq_fused"));
   }
 }
 

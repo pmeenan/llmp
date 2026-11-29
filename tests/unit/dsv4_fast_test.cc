@@ -3758,6 +3758,34 @@ TEST_F(Dsv4FastTest, Iq2XxsAndQ2KVecQMatchesMmvqBitExact) {
         ASSERT_EQ(ref_d.size(), got_d.size());
         EXPECT_EQ(std::memcmp(ref_d.data(), got_d.data(), ref_d.size() * sizeof(float)), 0)
             << "dense mmvq vs vecq memcmp mismatch";
+
+        // Routed FusedKind::kMatMulIdGlu: ggml.mul_mat_id_glu.mmvq_fused
+        // (mul_mat_vec_q_moe with use_gate=true, even N) vs llmp.q8_1 +
+        // llmp.vecq.experts_glu (variants 3/4/8 with kGlu=true).
+        if (!odd_n) {
+          std::vector<std::uint8_t> gate_all(expert_bytes * static_cast<std::size_t>(kExperts));
+          for (const std::int32_t e : unique_experts) {
+            const auto wg = Quantize(type, kK, n, 9700U + static_cast<std::uint64_t>(e) * 5U);
+            std::memcpy(gate_all.data() + static_cast<std::size_t>(e) * expert_bytes, wg.data(),
+                        expert_bytes);
+          }
+          auto* gate3d = Place(ggml_new_tensor_3d(c(), type, kK, n, kExperts), gate_all);
+          kg::MarkRowPaddingReadable(gate3d);
+          auto* ref_glu = Place(kg::MmvqMoe(c(), w3d, x2d, ids, gate3d, nullptr, nullptr,
+                                            static_cast<int>(GGML_GLU_OP_SWIGLU_CLAMP), 7.0F));
+          auto* got_glu = Place(kg::VecQ(c(), w3d, q8_dense, ids, tokens, false, gate3d,
+                                         kg::VecQGlu::kSwigluClamp, 7.0F));
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          const auto plan_g = kg::PlanMmvqMoe(launch(), ref_glu);
+          ASSERT_TRUE(plan_g.has_value()) << plan_g.error().detail;
+          Launched(kg::RunMmvqMoe(launch(), ref_glu), "mmvq_moe glu");
+          Launched(kg::RunVecQ(launch(), got_glu), "vecq routed glu");
+          const auto ref_g = Download(ref_glu);
+          const auto got_g = Download(got_glu);
+          ASSERT_EQ(ref_g.size(), got_g.size());
+          EXPECT_EQ(std::memcmp(ref_g.data(), got_g.data(), ref_g.size() * sizeof(float)), 0)
+              << "routed glu mmvq_moe vs vecq memcmp mismatch";
+        }
       }
     }
   }

@@ -4492,19 +4492,32 @@ std::optional<Match> PreparedInputs(
     if (arithmetic != ir::ProductArithmetic::kImplementation) {
       // Sharing a preparation requires the selected incumbent's complete
       // arithmetic fact, not a candidate for a different prepared algorithm.
-      if ((q.key != Prim(Op::kMatMul) && q.key != Prim(Op::kMatMulId)) ||
+      const bool routed_glu = q.key == ir::Fused(FusedKind::kMatMulIdGlu);
+      if ((q.key != Prim(Op::kMatMul) && q.key != Prim(Op::kMatMulId) && !routed_glu) ||
           c.view().IncumbentArithmetic(c.graph(), q) != arithmetic)
         continue;
-      auto product = q.Params<ir::ProductParams>();
-      // A qualified numerical recipe must reach its own candidate selection,
-      // rather than first being sealed to the ordinary incumbent's arithmetic.
-      // Explicit product contracts still constrain every prepared competitor.
-      if (product.arithmetic == ir::ProductArithmetic::kImplementation &&
-          (c.view().Qualification(change, c.graph(), q) ||
-           std::ranges::contains(c.view().policy().numerical_candidates, change)))
-        continue;
-      product.arithmetic = arithmetic;
-      params = ir::ToBytes(product);
+      if (routed_glu) {
+        auto experts = q.Params<ir::MoeExpertsParams>();
+        // A qualified numerical recipe must reach its own candidate selection,
+        // rather than first being sealed to the ordinary incumbent's arithmetic.
+        if (experts.glu.arithmetic == ir::ProductArithmetic::kImplementation &&
+            (c.view().NumericallyQualified(change, c.graph(), q) ||
+             std::ranges::contains(c.view().policy().numerical_candidates, change)))
+          continue;
+        experts.glu.arithmetic = arithmetic;
+        params = ir::ToBytes(experts);
+      } else {
+        auto product = q.Params<ir::ProductParams>();
+        // A qualified numerical recipe must reach its own candidate selection,
+        // rather than first being sealed to the ordinary incumbent's arithmetic.
+        // Explicit product contracts still constrain every prepared competitor.
+        if (product.arithmetic == ir::ProductArithmetic::kImplementation &&
+            (c.view().Qualification(change, c.graph(), q) ||
+             std::ranges::contains(c.view().policy().numerical_candidates, change)))
+          continue;
+        product.arithmetic = arithmetic;
+        params = ir::ToBytes(product);
+      }
     }
     std::array<const ir::TensorDesc*, ir::kMaxSources> s{};
     for (std::size_t i = 0; i < q.nsrc; ++i) {
@@ -4563,9 +4576,15 @@ std::optional<Match> PreparedInputs(
     for (std::size_t i = 0; i < q.nout; ++i) req[i] = g.tensor(q.out[i]);
     ir::ParamBytes params = q.params;
     if (arithmetic != ir::ProductArithmetic::kImplementation) {
-      auto product = q.Params<ir::ProductParams>();
-      product.arithmetic = arithmetic;
-      params = ir::ToBytes(product);
+      if (q.key == ir::Fused(FusedKind::kMatMulIdGlu)) {
+        auto experts = q.Params<ir::MoeExpertsParams>();
+        experts.glu.arithmetic = arithmetic;
+        params = ir::ToBytes(experts);
+      } else {
+        auto product = q.Params<ir::ProductParams>();
+        product.arithmetic = arithmetic;
+        params = ir::ToBytes(product);
+      }
     }
     const ir::Outputs out =
         b.Emit(q.key, params, std::span(src).first(q.nsrc), std::span(req).first(q.nout));
