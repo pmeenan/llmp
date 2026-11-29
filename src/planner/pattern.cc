@@ -4209,12 +4209,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
   const Policy& policy = c.view().policy();
   const bool prefill = n == 2 && plan->rows > 1 && Disabled(policy, "owner_solo_prompts") &&
                        std::ranges::all_of(plan->kinds, equal_reads);
-  const bool verify =
-      plan->rows >= 2 && plan->rows <= 8 && shape != nullptr && shape->segments.size() == n &&
-      std::ranges::all_of(shape->segments, [&](const Segment& s) {
-        return s.rows == plan->rows && s.origin_phase.value_or(shape->phase) == Phase::kVerify;
-      });
-  if (!decode && !prefill && !verify) {
+  if (!decode && !prefill) {
     return std::nullopt;
   }
   // The policy's forms (the option patterns).
