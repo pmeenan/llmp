@@ -2793,6 +2793,9 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-26b-a4b-it-ud-q4_k_m",
              .performance = PerformanceStatus::kSlower},
+    // D-142 n=4 interleaved dual ABBA vs llama.cpp v1.0.0 MTP (spark-b, bcd05d6c-mtp31b-abba4-r2
+    // @ bcd05d6c, greedy_ok=true, cache_n_violations=0): QUALIFIED (6/6 faster: c1 1.0721x,
+    // c2 1.1492x, c4 1.0867x [1.0061, 1.1739], walls 1.1975x/1.2410x/1.2431x).
     Approval{.name = "mtp-gemma-4-31b-it",
              .label = "Gemma31 assistant",
              .architecture = "gemma4-assistant",
@@ -2806,7 +2809,7 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-31b-it-ud-q4_k_xl",
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen2.5 0.5B Instruct (Track1-Qwen25-Small-Sweep, track1-qwen-small-qual-6
     // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
     // D-142 n=5 ABBA, greedy_ok=true, cache_n_violations=0.
