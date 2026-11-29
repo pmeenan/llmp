@@ -4676,7 +4676,9 @@ enabled across its valid architectural domain (Rule 11).
 
 **Entry:** M3.5 exit (all supported models D-142 qualified), guided by the
 retroactive Layer-1 GB10 roofline baseline
-([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md))
+([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)),
+the GB10 SM functional-unit overlap audit
+([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)),
 and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 `tools/fast_abba.py` (`539590c3`).
 
@@ -4685,12 +4687,30 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 - [ ] **W1 — Persistent grouped-GEMM MoE prefill across formats (NVFP4, GGUF, EXL3):**
   Baseline `prefill_8k` across 20+ MoE models sits at `18.5–65.1 TFLOPS`
   (`7%–34%` of tier peak) even where `llmp` already beats references by
-  `1.2×–2.1×`. Investigate and build persistent grouped-GEMM MoE prefill with
-  dynamic tile scheduling across all active experts in one launch, fused
-  SwiGLU/ReLU² activation epilogues, and minimal token scatter/gather across
-  NVFP4, GGUF (`MMQ`), and EXL3 decoders (also audit lossless grouped-MoE and
-  dispatch ideas from Apache-2.0 `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold`
-  patches `0029`/`0030`).
+  `1.2×–2.1×`. Build persistent grouped-GEMM MoE prefill with dynamic tile
+  scheduling across all active experts in one launch, fused SwiGLU/ReLU²
+  activation epilogues, and minimal token scatter/gather across NVFP4, GGUF
+  (`MMQ`), and EXL3 decoders (also audit lossless grouped-MoE and dispatch
+  ideas from Apache-2.0 `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold`
+  patches `0029`/`0030`):
+  - *NVFP4 (`moe_cutlass.cu`):* adaptive `BM=64` vs `BM=128` TMA block-scaled
+    tiles (cutting `37%–87%` zero-padded M-row Tensor Core waste at
+    `M_e = 16..80`) + Ping-Pong consumer epilogue fusion of `SwiGLU`/`ReLU²`
+    (SFU) + dynamic `NVFP4` scale-atom quantization (CUDA/`cvt`), eliminating
+    inter-GEMM BF16 DRAM scatter and quantize passes.
+  - *GGUF `MXFP4`/`NVFP4` MoE (`validate_ext.cc`, `mul_mat_q.cu`):* lift FP4
+    exclusions from `CheckMulMatIdQCompact` (`T07`), `CheckMulMatIdQPair`
+    (`T04`), and `GluPair` (`T09`), and drive `MXFP4` experts on Blackwell
+    `.kind::mxf8f6f4.block_scale` (`E2M1 × E4M3`).
+  - *EXL3 MoE (`heavy_moe.cu`, `grouped_moe.cu`):* replace the two-pass
+    `512 MiB` DRAM `reconstruct_had_batch` + CUTLASS 2.x `Sm80` (`cp.async`)
+    grouped GEMM with warp-specialized `Sm120` TMA + inline or L2-resident
+    (`<= 12 MiB`) trellis+`Hadamard128` unpack overlapped with `mma.sync`.
+  - *GB10 occupancy guardrail (`c82d2bc3` lesson):* keep homogeneous-warp
+    `cp.async`+unpack+MMA pipes at `<= 48 KiB` SMEM and `<= 128` regs
+    (`2 CTAs/SM` on GB10's `101 KiB` SMEM/SM); only drop to `1 CTA/SM`
+    (`49–99 KiB`) with true intra-CTA warp specialization (`named_barrier`
+    Ping-Pong).
 - [ ] **W2 — EXL3 MoE & low-bpw decode efficiency:**
   Dense 4.0 bpw EXL3 already reaches `87%–89%` sustained LPDDR5X BW, while
   2–3 bpw and MoE EXL3 drop to `63.6%–75.3%` (`45%–52.5%` on 0.5B). Fuse
@@ -4706,15 +4726,22 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 - [ ] **W4 — Dense NVFP4 & GGUF prefill compute utilization:**
   Dense BF16/FP8 prefills reach `81–122 TFLOPS`, while dense NVFP4 (`29%–40%`
   of 400 TF) and GGUF Q4/Q8 (`31%–44%` of 200 TF) leave over half of GB10's
-  FP4/INT8 Tensor Cores idle. Fuse GLU into FP4/Q8_1 activation quantization,
-  fuse residual-add (`MatMulAdd`) into prefill GEMM epilogues, and audit
-  lossless BF16/NVFP4 prefill attention & epilogue improvements (e.g. Apache-2.0
-  `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold` patches `0015`/`0022`).
+  FP4/INT8 Tensor Cores idle. Switch `fp4_gemm.cu`'s `Residual` (`ElementC`
+  float/BF16) to `PersistentScheduler` and lower `MatMulAdd` row bounds to
+  measured GB10 crossovers; extend `SwiGLU`+`quantize_mmq_q8_1` and `MMQ`
+  `MatMulAdd` epilogue fusion to GGUF; emit early `PDL`
+  (`cudaTriggerProgrammaticLaunchCompletion` right after the final K-loop MMA)
+  to overlap GEMM epilogue store drain with next-layer `RMSNorm + Quantize`;
+  and audit lossless BF16/NVFP4 prefill attention & epilogue improvements (e.g.
+  Apache-2.0 `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold` patches
+  `0015`/`0022`).
 - [ ] **W5 — MLX/affine `M=1` polish & `ncu` hardware-counter audits:**
   Push remaining Band B/C affine & MLX models into Band A (`≥85%` sustained
-  BW) and run targeted non-timed `ncu` DRAM-sector / SM-compute audits on any
-  remaining `<65%` Band C outlier to separate physical limits (L2/ALU/latency)
-  from scheduling, launch, or occupancy gaps.
+  BW) and run targeted non-timed `ncu` DRAM-sector / SM-compute audits
+  (including SM pipe duty-cycle overlap counters: `sm__pipe_tensor_cycles_active`,
+  `pipe_alu`, `pipe_fma`, `pipe_xu`, and math-throttle vs scoreboard/barrier
+  stalls) on any remaining `<65%` Band C outlier to separate physical limits
+  (L2/ALU/latency) from scheduling, launch, or occupancy gaps.
 - [ ] **W6 — Band-A byte-reduction, opt-in quality/speed modes & scheduling exploration:**
   For models already saturated at `≥85%` sustained LPDDR5X BW (20+ dense and
   large MoE models in the baseline), explore approaches that reduce bytes read
@@ -4726,8 +4753,11 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
     projections and prompt attention (matching the quality/speed tradeoffs in
     `MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold` `0016`/`0019`), and
     quality-neutral KV/activation compression modes.
-  - Cross-component PDL/stream overlap across attention, recurrent state, and
-    MoE.
+  - Cross-component PDL/stream overlap: concurrent graph lanes overlapping
+    ALU/state subgraphs (MoE router/sort, Mamba-2/GDN scans, PLE, KV quant)
+    beside `shared_expert` / `o_proj` Tensor Core GEMMs; scope `FA3`-style
+    SFU+TensorCore Ping-Pong attention strictly to `32K–128K` full-causal
+    prefill (only `3%–15%` of FLOPs at 8K).
 
 **Exit criteria:**
 
