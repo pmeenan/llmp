@@ -1453,10 +1453,17 @@ LLMP_GGML_RECIPE("llmp.mul_mat.mmvf_rows", llmp::ir::Primitive(llmp::ir::Op::kMa
                  ([](LaunchContext& launch, Nodes n) { return MulMatVecFRows(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.mul_mat.bf16_vec", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-                 "Bf16Vec128{One,Two}RowKernel: 128-bit uint4 BF16 weight + float4 F32 activation "
-                 "vector product (64-bit offsets, exact F32 accumulation) for 1..8 rows",
+                 "Float16WarpVecPdlKernel / Float16SubWarpSmallKPdlKernel: warp-cooperative "
+                 "SMEM-x 2-stage pipelined 128-bit uint4 BF16/F16 weight + float4 F32 activation "
+                 "vector product (64-bit offsets, exact F32 accumulation, PDL) for 1..8 rows",
                  1, ([](ConstNodes n) { return CheckMulMatBf16Vec(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatBf16Vec(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat_add.bf16_vec", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
+                 "Float16WarpVecPdlKernel / Float16SubWarpSmallKPdlKernel with fused F32 residual "
+                 "add epilogue (64-bit offsets, exact F32 accumulation, PDL) for 1..4 rows",
+                 1, ([](ConstNodes n) { return CheckMulMatAddBf16Vec(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return MulMatAddBf16Vec(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.argmax", llmp::ir::Primitive(llmp::ir::Op::kTopK),
                  "ArgmaxKernel<probability>: a block a row, the highest value, the lowest index "

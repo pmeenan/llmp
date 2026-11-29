@@ -340,6 +340,11 @@ constexpr std::array<Rule, 3> kFloat16VectorProduct = {
     {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kBf16VectorProductAdd = {
+    {{.operand = 0, .encodings = kBf16, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kQ8Prepare = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kQ8_1, .layouts = kGgml}}};
@@ -1018,8 +1023,8 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
 
 bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 ||
-      q.k < 256 || (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
+  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 || q.k < 64 ||
+      (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
       p->accumulate != ir::Accumulate::kDefault || p->hint != ir::ProductHint::kNone ||
@@ -1043,6 +1048,36 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16)) return false;
   return packed64(0, w->encoding, q.k, q.n, 2, 16) &&
+         packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
+         packed64(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4, 4);
+}
+
+bool AcceptsBf16Vec128Add(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 || q.k < 64 ||
+      (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes)
+    return false;
+  if (!q.params.empty()) {
+    const auto p = ParamsOf<ir::ProductParams>(q);
+    if (!p ||
+        !std::ranges::all_of(q.params.subspan(sizeof(*p)),
+                             [](std::byte value) { return value == std::byte{0}; }) ||
+        p->accumulate != ir::Accumulate::kDefault || p->hint != ir::ProductHint::kNone ||
+        p->reserved[0] || p->reserved[1])
+      return false;
+  }
+  const auto packed64 = [&](std::uint8_t index, Encoding encoding, std::uint64_t columns,
+                            std::uint64_t rows, std::uint64_t element, std::uint64_t align) {
+    const auto* op = Operand(q, index);
+    if (!op || op->encoding != encoding || op->layout != Layout::kDense ||
+        op->ne != std::array<std::uint64_t, 4>{columns, rows, 1, 1})
+      return false;
+    return NativePacked(*op, element) && KnownAligned(*op, align);
+  };
+  const auto* res = Operand(q, 2);
+  if (!res) return false;
+  const bool res_ok =
+      packed64(2, Encoding::kF32, q.n, q.rows, 4, 4) || packed64(2, Encoding::kF32, q.n, 1, 4, 4);
+  return res_ok && packed64(0, Encoding::kBF16, q.k, q.n, 2, 16) &&
          packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
          packed64(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4, 4);
 }
@@ -6206,6 +6241,13 @@ constexpr ex::Capability Bf16Vec128Product() {
   return cap;
 }
 
+constexpr ex::Capability Bf16Vec128ProductAdd() {
+  auto cap = Cap(ir::Fused(FusedKind::kMatMulAdd), kBf16VectorProductAdd, &AcceptsBf16Vec128Add,
+                 false, {}, 4, {.min_rows = 1, .max_rows = 4, .k_multiple = 8, .n_multiple = 1});
+  cap.needs_tuning = false;
+  return cap;
+}
+
 constexpr ir::OpKey P(Op op) { return ir::Primitive(op); }
 constexpr ir::OpKey F(FusedKind kind) { return ir::Fused(kind); }
 
@@ -6413,8 +6455,12 @@ const std::array kEntries = {
           Cap(P(Op::kMatMul), kQuantProduct, &AcceptsQuantRows, true, kMulMatGroup),
           "; a D-092 exact verify's quantized product of 1..32 columns, each with the "
           "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
-    Entry{kMulMatBf16Vec, Bf16Vec128Product(),
-          "; GB10 128-bit vectorized BF16/F32/F32 product (64-bit offsets), 1..4 rows"},
+    Entry{
+        kMulMatBf16Vec, Bf16Vec128Product(),
+        "; GB10 128-bit warp-cooperative SMEM-x BF16/F16/F32 product (64-bit offsets), 1..4 rows"},
+    Entry{kMulMatAddBf16Vec, Bf16Vec128ProductAdd(),
+          "; GB10 128-bit warp-cooperative SMEM-x BF16/F32 product with fused F32 residual add "
+          "(64-bit offsets), 1..4 rows"},
     Entry{kMulMatVecFRows, Bf16VectorProduct(),
           "; exact output-typed tuning; packed BF16/F32/F32 product, 1..8 physical columns"},
     Entry{"ggml.mul_mat.mmvf",

@@ -1738,4 +1738,37 @@ TEST_F(GgmlValidateTest, StridedRmsNormAndStridedSigmoidMulValidation) {
   TensorArena::Bind(mul, reinterpret_cast<std::uintptr_t>(old_mul));
 }
 
+TEST_F(GgmlValidateTest, CheckMulMatAddBf16VecValidatesResidual) {
+  namespace kg = llmp::kernels::ggml;
+  ggml_tensor* w = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_BF16, 64, 256));
+  ggml_tensor* x = F32(64, 4);
+  ggml_tensor* res_same = F32(256, 4);
+  ggml_tensor* res_bcast = F32(256, 1);
+  ggml_tensor* res_bad_rows = F32(256, 2);
+
+  ggml_tensor* mm = Bound(ggml_mul_mat(context(), w, x));
+  EXPECT_TRUE(kg::CheckMulMatBf16Vec(mm).has_value());
+  Rejected(kg::CheckMulMatAddBf16Vec(mm));
+
+  mm->src[2] = res_same;
+  EXPECT_TRUE(kg::CheckMulMatAddBf16Vec(mm).has_value());
+  Rejected(kg::CheckMulMatBf16Vec(mm));
+
+  mm->src[2] = res_bcast;
+  EXPECT_TRUE(kg::CheckMulMatAddBf16Vec(mm).has_value());
+
+  mm->src[2] = res_bad_rows;
+  Rejected(kg::CheckMulMatAddBf16Vec(mm));
+
+  // In-place with matching residual is allowed; in-place with broadcast residual is rejected.
+  const auto old_mm = mm->data;
+  mm->src[2] = res_same;
+  TensorArena::Bind(mm, reinterpret_cast<std::uintptr_t>(res_same->data));
+  EXPECT_TRUE(kg::CheckMulMatAddBf16Vec(mm).has_value());
+  mm->src[2] = res_bcast;
+  TensorArena::Bind(mm, reinterpret_cast<std::uintptr_t>(res_bcast->data));
+  Rejected(kg::CheckMulMatAddBf16Vec(mm));
+  TensorArena::Bind(mm, reinterpret_cast<std::uintptr_t>(old_mm));
+}
+
 }  // namespace

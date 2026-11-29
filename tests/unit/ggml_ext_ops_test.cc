@@ -13984,6 +13984,102 @@ TEST_F(GgmlExtOpsTest, MulMatBf16VecBf16MatchesReferenceAndIsRowInvariant) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, MulMatBf16VecWarpAndSmallKMatchesReference) {
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t rows;
+  };
+  // Covers sub-warp small-K (k=64, inkling-2-mini forget/gain & odd N tail) and
+  // warp-cooperative SMEM-x 2-stage pipelined paths (k=2304, 4096, 4608) across
+  // rows=1..4 with odd N tails and both <4 MiB and >4 MiB (cold-weight evict_first)
+  // matrices.
+  for (const Case tc :
+       {Case{64, 2304, 1}, Case{64, 2304, 2}, Case{64, 2304, 3}, Case{64, 2304, 4},
+        Case{64, 257, 4}, Case{2304, 513, 1}, Case{2304, 513, 2}, Case{2304, 513, 3},
+        Case{2304, 513, 4}, Case{4096, 513, 1}, Case{4096, 513, 4}, Case{4608, 513, 1},
+        Case{4608, 513, 2}, Case{4608, 513, 3}, Case{4608, 513, 4}}) {
+    SCOPED_TRACE(std::format("BF16 warp/smallK K{} N{} M{}", tc.k, tc.n, tc.rows));
+    const auto w_f32 = Normal(static_cast<std::uint64_t>(1800 + tc.k + tc.rows),
+                              static_cast<std::size_t>(tc.k * tc.n));
+    std::vector<ggml_bf16_t> w_bf16(w_f32.size());
+    for (std::size_t i = 0; i < w_f32.size(); ++i) w_bf16[i] = ggml_fp32_to_bf16(w_f32[i]);
+    const auto x_f32 = Normal(static_cast<std::uint64_t>(1810 + tc.k + tc.rows),
+                              static_cast<std::size_t>(tc.k * tc.rows));
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, tc.k, tc.n), w_bf16);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.rows), x_f32);
+    ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
+    ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst).has_value());
+    Launched(kg::MulMatBf16Vec(launch(), dst), "bf16 warp/smallK");
+    const auto got = Download(dst);
+    std::vector<double> want(static_cast<std::size_t>(tc.n * tc.rows), 0.0);
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      for (std::int64_t col = 0; col < tc.n; ++col) {
+        double acc = 0.0;
+        for (std::int64_t i = 0; i < tc.k; ++i) {
+          acc += static_cast<double>(
+                     ggml_bf16_to_fp32(w_bf16[static_cast<std::size_t>(col * tc.k + i)])) *
+                 static_cast<double>(x_f32[static_cast<std::size_t>(r * tc.k + i)]);
+        }
+        want[static_cast<std::size_t>(r * tc.n + col)] = acc;
+      }
+    }
+    ExpectNmse(got, want, 1e-10, "bf16 warp/smallK vs fp64");
+  }
+}
+
+TEST_F(GgmlExtOpsTest, MulMatAddBf16VecMatchesUnfusedMatMulPlusAdd) {
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t rows;
+    bool broadcast;
+  };
+  for (const Case tc : {Case{64, 257, 1, false}, Case{64, 257, 4, false}, Case{64, 257, 4, true},
+                        Case{2304, 513, 1, false}, Case{2304, 513, 3, false},
+                        Case{2304, 513, 4, true}, Case{4096, 513, 4, false}}) {
+    SCOPED_TRACE(
+        std::format("BF16 MatMulAdd K{} N{} M{} bcast={}", tc.k, tc.n, tc.rows, tc.broadcast));
+    const auto w_f32 = Normal(static_cast<std::uint64_t>(1900 + tc.k + tc.rows),
+                              static_cast<std::size_t>(tc.k * tc.n));
+    std::vector<ggml_bf16_t> w_bf16(w_f32.size());
+    for (std::size_t i = 0; i < w_f32.size(); ++i) w_bf16[i] = ggml_fp32_to_bf16(w_f32[i]);
+    const auto x_f32 = Normal(static_cast<std::uint64_t>(1910 + tc.k + tc.rows),
+                              static_cast<std::size_t>(tc.k * tc.rows));
+    const std::int64_t res_rows = tc.broadcast ? 1 : tc.rows;
+    const auto res_f32 = Normal(static_cast<std::uint64_t>(1920 + tc.k + tc.rows),
+                                static_cast<std::size_t>(tc.n * res_rows));
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, tc.k, tc.n), w_bf16);
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.rows), x_f32);
+    ggml_tensor* tres = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.n, res_rows), res_f32);
+
+    // Unfused reference: MulMatBf16Vec + host F32 add.
+    ggml_tensor* mm_unfused = Place(ggml_mul_mat(c(), tw, tx));
+    ASSERT_TRUE(kg::CheckMulMatBf16Vec(mm_unfused).has_value());
+    Launched(kg::MulMatBf16Vec(launch(), mm_unfused), "bf16 unfused");
+    const auto unfused = Download(mm_unfused);
+
+    // Fused: MulMatAddBf16Vec with node->src[2] = tres.
+    ggml_tensor* fused = Place(ggml_mul_mat(c(), tw, tx));
+    fused->src[2] = tres;
+    ASSERT_TRUE(kg::CheckMulMatAddBf16Vec(fused).has_value());
+    EXPECT_FALSE(kg::CheckMulMatBf16Vec(fused).has_value());
+    Launched(kg::MulMatAddBf16Vec(launch(), fused), "bf16 fused matmul_add");
+    const auto got = Download(fused);
+
+    ASSERT_EQ(got.size(), unfused.size());
+    for (std::int64_t r = 0; r < tc.rows; ++r) {
+      const std::int64_t rr = tc.broadcast ? 0 : r;
+      for (std::int64_t col = 0; col < tc.n; ++col) {
+        const float expected = unfused[static_cast<std::size_t>(r * tc.n + col)] +
+                               res_f32[static_cast<std::size_t>(rr * tc.n + col)];
+        EXPECT_EQ(got[static_cast<std::size_t>(r * tc.n + col)], expected)
+            << "mismatch at row=" << r << " col=" << col;
+      }
+    }
+  }
+}
+
 TEST_F(GgmlExtOpsTest, SsmOwnersScanFusedDtMatchesUnfusedAndPdlChain) {
   constexpr std::int64_t kHeads = 8;
   constexpr std::int64_t kHeadDim = 64;

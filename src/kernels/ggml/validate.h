@@ -61,6 +61,7 @@ inline bool Tf32Product(const ggml_tensor* node) {
 inline constexpr std::int64_t kFloatVectorMaxColumns = 32;
 std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMulMatAddBf16Vec(const ggml_tensor* node);
 // The same shape/lifetime checks with cuBLAS's element-aligned operands,
 // rather than MMVF/MMF's paired-load alignment. Also admits F16 activations
 // of F16 weights, read directly as its F16 compute type.
