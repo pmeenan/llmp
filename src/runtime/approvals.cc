@@ -3050,7 +3050,10 @@ constexpr std::array kApprovals{
     // envelope its gates measured (docs/experiments/m35-qwen38-27b-dflash2,
     // prereg-long*.json): draft quality against llama.cpp passes at 32K-192K,
     // and at 262,144 against its F32-K/V, non-flash-attention truth (v4);
-    // greedy equality at twelve owners.
+    // greedy equality at twelve owners. D-142 ABBA n=4 vs llama.cpp v1.0.0
+    // (spark 56f9b8ef-dflash2-abba4-r2, greedy_ok=true, cache_n_violations=0,
+    // --equiv-bound 0.01): 6/6 faster (c1 1.0118x [1.0055, 1.0181] / wall
+    // 1.0816x, c2 1.2220x / wall 1.2601x, c4 1.4881x / wall 1.4196x).
     Approval{.name = "dflash2-qwen3.8-27b-q4_0",
              .label = "Qwen3.8 27B DFlash2",
              .architecture = "dflash2",
@@ -3065,7 +3068,7 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-27b-q4_k_m",
              .mapping = &spec::mappings::Dflash2GgufMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Bonsai-27B Q1_0 and Ternary-Bonsai-27B PQ2_0 (F9b + F9b-SPEED +
     // F9b-C1-SPEED + Track1 post-4cfcd6aa, docs/experiments/m35-f9b/README.md,
     // docs/experiments/m35-f9b-speed/README.md,
