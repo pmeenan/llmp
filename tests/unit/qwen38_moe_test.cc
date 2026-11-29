@@ -1367,4 +1367,91 @@ TEST_F(Qwen38MoeTest, UngatedRelu2GemvAndGroupedGemmMatchFp64) {
   }
 }
 
+// Track 2BY: pre-quantized Q8 inputs, zero-SMEM gate for tokens <= 4, and
+// short-K (k <= 512 -> tiles = 2) tile grouping must be memcmp == 0 bit-exact
+// against T = 1 per-slot Gemv for k = 512 (qwen3.8-flash-next-modelopt down)
+// and k = 2688 (lightning-30b width), for both broadcast (x_slot == 0) and
+// per-slot (x_slot != 0) inputs across m_count = 1, 2, 3, 4.
+TEST_F(Qwen38MoeTest, PrequantAndShortKTileGroupingBitExact) {
+  struct Shape {
+    std::int64_t k;
+    std::int64_t n;
+  };
+  for (const Shape s : {Shape{512, 2048}, Shape{2688, 512}}) {
+    const std::size_t codes_per_e = static_cast<std::size_t>(s.n * (s.k / 2));
+    const std::size_t scales_per_e = static_cast<std::size_t>(s.n * (s.k / 16));
+    std::vector<std::int8_t> codes_h(codes_per_e * static_cast<std::size_t>(kExperts));
+    std::vector<std::int8_t> scales_h(scales_per_e * static_cast<std::size_t>(kExperts));
+    std::mt19937 rng(static_cast<std::uint32_t>(700 + s.k));
+    for (auto& b : codes_h) {
+      b = static_cast<std::int8_t>(rng() & 0xffU);
+    }
+    for (auto& b : scales_h) {
+      b = static_cast<std::int8_t>(0x28U + (rng() % 0x20U));
+    }
+    ggml_tensor* w_codes = Leaf(
+        ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(codes_per_e), kExperts),
+        codes_h);
+    ggml_tensor* w_scales = Leaf(
+        ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(scales_per_e), kExperts),
+        scales_h);
+
+    for (const std::int64_t t : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}}) {
+      for (const bool per_slot_x : {false, true}) {
+        SCOPED_TRACE(std::format("k={} n={} t={} per_slot_x={}", s.k, s.n, t, per_slot_x));
+        const std::int64_t x_ne1 = per_slot_x ? kUsed : 1;
+        const auto x_h = Normal(800 + s.k + t + (per_slot_x ? 17 : 0),
+                                static_cast<std::size_t>(s.k * x_ne1 * t), 1.0f);
+        // Construct routes with explicit m_count = 1, 2, 3, and (at t=4) 4.
+        std::vector<std::int32_t> routes(static_cast<std::size_t>(kUsed * t));
+        for (std::int64_t r = 0; r < t; ++r) {
+          routes[static_cast<std::size_t>(r * kUsed + 0)] = 0;  // shared by all t tokens
+          routes[static_cast<std::size_t>(r * kUsed + 1)] = (r < 2) ? 1 : 2;  // m_count = 2
+          routes[static_cast<std::size_t>(r * kUsed + 2)] = (r < 3) ? 3 : 4;  // m_count = 3 at t=4
+          for (std::int64_t j = 3; j < kUsed; ++j) {
+            routes[static_cast<std::size_t>(r * kUsed + j)] =
+                static_cast<std::int32_t>((5 + (r * 3) + j) % kExperts);
+          }
+        }
+        ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, s.k, x_ne1, t), x_h);
+        ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), routes);
+        ggml_tensor* whole =
+            kg::MoeGemv(c(), w_codes, x, ids, s.n, 0, s.n, 0, 0, w_scales, /*split_scales=*/true);
+
+        std::vector<ggml_tensor*> outputs = {whole};
+        for (std::int64_t r = 0; r < t; ++r) {
+          const std::int64_t per = s.k * x_ne1;
+          const std::vector<float> x1_h(x_h.begin() + (r * per), x_h.begin() + ((r + 1) * per));
+          const std::vector<std::int32_t> ids1_h(routes.begin() + (r * kUsed),
+                                                 routes.begin() + ((r + 1) * kUsed));
+          ggml_tensor* x1 = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, s.k, x_ne1, 1), x1_h);
+          ggml_tensor* ids1 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), ids1_h);
+          outputs.push_back(kg::MoeGemv(c(), w_codes, x1, ids1, s.n, 0, s.n, 0, 0, w_scales,
+                                        /*split_scales=*/true));
+        }
+        Run(outputs);
+
+        const auto planned = kg::PlanMoeGemv(launch(), whole);
+        ASSERT_TRUE(planned.has_value()) << planned.error().detail;
+        const std::uint64_t expected_scratch = t >= 2 ? static_cast<std::uint64_t>(x_ne1 * t) *
+                                                            static_cast<std::uint64_t>(s.k / 16) *
+                                                            (sizeof(int4) + sizeof(float))
+                                                      : 0ULL;
+        EXPECT_EQ(*planned, expected_scratch);
+
+        const auto got = Download(whole);
+        const std::size_t per_tok = static_cast<std::size_t>(kUsed * s.n);
+        for (std::int64_t r = 0; r < t; ++r) {
+          const auto want = Download(outputs[static_cast<std::size_t>(1 + r)]);
+          ASSERT_EQ(want.size(), per_tok);
+          ASSERT_EQ(std::memcmp(got.data() + (static_cast<std::size_t>(r) * per_tok), want.data(),
+                                per_tok * sizeof(float)),
+                    0)
+              << "token " << r << " differed from T=1 per-slot Gemv";
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
