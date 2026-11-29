@@ -1298,11 +1298,12 @@ def warmup_engine(
     depths: Sequence[int],
     prompt_len: int,
     *,
+    cells: Sequence[int] = (),
     timeout_s: float = 3600.0,
 ) -> None:
-    """Run one throwaway 1-token request per distinct depth (using trailing ID window)."""
+    """Warm up prefill, 1-slot decode, and batched decode graphs before timed arms."""
     warm_lengths: list[int] = list(depths)
-    if not warm_lengths and prompt_len > 0:
+    if prompt_len > 0 and prompt_len not in warm_lengths:
         warm_lengths.append(prompt_len)
     for length in warm_lengths:
         if len(ids) < length:
@@ -1312,11 +1313,35 @@ def warmup_engine(
             base,
             model,
             ids[-length:],
-            1,
+            4,
             probs=False,
             timeout_s=timeout_s,
             context_label=f"warmup_{length}",
         )
+    batch_prompt = min(prompt_len if prompt_len > 0 else 64, 64)
+    if batch_prompt > 0 and len(ids) >= batch_prompt:
+        import concurrent.futures
+
+        for c in sorted({int(x) for x in cells if int(x) > 1}):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+                futs = []
+                for j in range(c):
+                    start = max(0, len(ids) - batch_prompt - j * 17)
+                    futs.append(
+                        ex.submit(
+                            complete,
+                            api,
+                            base,
+                            model,
+                            ids[start : start + batch_prompt],
+                            4,
+                            probs=False,
+                            timeout_s=timeout_s,
+                            context_label=f"warmup_c{c}_{j}",
+                        )
+                    )
+                for f in futs:
+                    f.result()
 
 
 def run_arm_workload(
@@ -1968,6 +1993,7 @@ def run_llmp_only(
             ids,
             depths if run_speed else (),
             cfg.prompt if run_batch else 0,
+            cells=eval_cells if run_batch else (),
             timeout_s=cfg.request_timeout_s,
         )
         arm = run_arm_workload(
@@ -2501,6 +2527,7 @@ def run_abba(
                 ids,
                 warm_depths,
                 warm_prompt,
+                cells=eval_cells if run_batch else (),
                 timeout_s=cfg.request_timeout_s,
             )
             warmup_engine(
@@ -2510,6 +2537,7 @@ def run_abba(
                 ids,
                 warm_depths,
                 warm_prompt,
+                cells=eval_cells if run_batch else (),
                 timeout_s=cfg.request_timeout_s,
             )
 
@@ -2674,6 +2702,7 @@ def run_abba(
                     ids,
                     depths if run_speed else (),
                     cfg.prompt if run_batch else 0,
+                    cells=eval_cells if run_batch else (),
                     timeout_s=cfg.request_timeout_s,
                 )
                 warmup_engine(
@@ -2683,6 +2712,7 @@ def run_abba(
                     ids,
                     depths if run_speed else (),
                     cfg.prompt if run_batch else 0,
+                    cells=eval_cells if run_batch else (),
                     timeout_s=cfg.request_timeout_s,
                 )
 
@@ -2811,6 +2841,7 @@ def run_abba(
                                 ids,
                                 depths if run_speed else (),
                                 cfg.prompt if run_batch else 0,
+                                cells=eval_cells if run_batch else (),
                                 timeout_s=warm_timeout,
                             )
                         except BaseException as exc:
