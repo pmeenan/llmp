@@ -3307,6 +3307,116 @@ __global__ void __launch_bounds__(256)
   out[i] = (xv - tanhf(fv) * xv) + tanhf(gv) * mv;
 }
 
+__device__ __forceinline__ uint4 LoadNoAllocEvictFirst128(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL
+  std::uint64_t policy = 0ULL;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+  uint4 out;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 {%0, %1, %2, %3}, [%4], %5;"
+      : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+      : "l"(ptr), "l"(policy));
+  return out;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  uint4 out;
+  asm volatile("ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+               : "l"(ptr));
+  return out;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+template <typename WeightT, int kRows>
+__global__ void __launch_bounds__(256)
+    DualGateProjTanhMixK64Kernel(const float* x, const float* m, const float* down,
+                                 const WeightT* forget_w, const WeightT* gain_w,
+                                 float* __restrict__ out, int width) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int row = (static_cast<int>(blockIdx.x) * 32) + (tid >> 3);
+  const int lane = tid & 7;
+  const bool active = row < width;
+  const int safe_row = active ? row : (width - 1);
+  const std::int64_t row_off = static_cast<std::int64_t>(safe_row) * 64;
+  const auto* fw8 = reinterpret_cast<const uint4*>(forget_w + row_off);
+  const auto* gw8 = reinterpret_cast<const uint4*>(gain_w + row_off);
+
+  // Overlap static weight loads with the preceding kernel before PDL sync.
+  uint4 fu = make_uint4(0U, 0U, 0U, 0U);
+  uint4 gu = make_uint4(0U, 0U, 0U, 0U);
+  if (active) {
+    fu = LoadNoAllocEvictFirst128(fw8 + lane);
+    gu = LoadNoAllocEvictFirst128(gw8 + lane);
+  }
+
+  ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
+
+  float f_sum[kRows];
+  float g_sum[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    f_sum[r] = 0.0f;
+    g_sum[r] = 0.0f;
+  }
+
+  if (active) {
+    const auto unpack = [](unsigned int bits, float& lo, float& hi) {
+      if constexpr (std::is_same_v<WeightT, nv_bfloat16>) {
+        const nv_bfloat162 v = *reinterpret_cast<const nv_bfloat162*>(&bits);
+        const float2 f2 = __bfloat1622float2(v);
+        lo = f2.x;
+        hi = f2.y;
+      } else {
+        const half2 v = *reinterpret_cast<const half2*>(&bits);
+        const float2 f2 = __half22float2(v);
+        lo = f2.x;
+        hi = f2.y;
+      }
+    };
+    float f0, f1, f2, f3, f4, f5, f6, f7;
+    float g0, g1, g2, g3, g4, g5, g6, g7;
+    unpack(fu.x, f0, f1);
+    unpack(fu.y, f2, f3);
+    unpack(fu.z, f4, f5);
+    unpack(fu.w, f6, f7);
+    unpack(gu.x, g0, g1);
+    unpack(gu.y, g2, g3);
+    unpack(gu.z, g4, g5);
+    unpack(gu.w, g6, g7);
+    const int base = lane << 3;
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const float4 d0 = *reinterpret_cast<const float4*>(down + (r * 64) + base);
+      const float4 d1 = *reinterpret_cast<const float4*>(down + (r * 64) + base + 4);
+      f_sum[r] = fmaf(f0, d0.x, fmaf(f1, d0.y, fmaf(f2, d0.z, fmaf(f3, d0.w, f_sum[r]))));
+      f_sum[r] = fmaf(f4, d1.x, fmaf(f5, d1.y, fmaf(f6, d1.z, fmaf(f7, d1.w, f_sum[r]))));
+      g_sum[r] = fmaf(g0, d0.x, fmaf(g1, d0.y, fmaf(g2, d0.z, fmaf(g3, d0.w, g_sum[r]))));
+      g_sum[r] = fmaf(g4, d1.x, fmaf(g5, d1.y, fmaf(g6, d1.z, fmaf(g7, d1.w, g_sum[r]))));
+    }
+  }
+
+  ggml_cuda_pdl_lc();
+
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    float fv = f_sum[r];
+    float gv = g_sum[r];
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      fv += __shfl_xor_sync(0xffffffffU, fv, off);
+      gv += __shfl_xor_sync(0xffffffffU, gv, off);
+    }
+    if (active && lane == 0) {
+      const std::int64_t idx = (static_cast<std::int64_t>(r) * width) + row;
+      const float xv = x[idx];
+      const float mv = m[idx];
+      out[idx] = (xv - tanhf(fv) * xv) + tanhf(gv) * mv;
+    }
+  }
+}
+
 template <typename WeightT, int kRows>
 __global__ void __launch_bounds__(256)
     DualGateProjTanhMixKernel(const float* x, const float* m, const float* down,
@@ -3738,16 +3848,46 @@ std::expected<void, KernelFailure> RunDualGateProjTanhMix(LaunchContext& launch,
     const int k = static_cast<int>(down->ne[0]);
     const dim3 grid(static_cast<unsigned>((width + 31) / 32));
     const dim3 block(256);
+    const auto* xp = static_cast<const float*>(x->data);
+    const auto* mp = static_cast<const float*>(m->data);
+    const auto* dp = static_cast<const float*>(down->data);
+    auto* op = static_cast<float*>(node->data);
+    const auto is_static_weight = [](const ggml_tensor* t) {
+      return t != nullptr && t->op == GGML_OP_NONE && t->view_src == nullptr &&
+             (t->flags & GGML_TENSOR_FLAG_INPUT) == 0;
+    };
+    const bool fast_k64 = is_static_weight(forget_w) && is_static_weight(gain_w) && (k == 64) &&
+                          (forget_w->type != GGML_TYPE_F32) &&
+                          ((reinterpret_cast<std::uintptr_t>(dp) & 15U) == 0);
     const std::size_t smem =
-        static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) * sizeof(float);
+        fast_k64 ? 0U
+                 : static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) * sizeof(float);
     const auto params = ggml_cuda_kernel_launch_params(grid, block, smem, context.stream());
     const auto dispatch_rows = [&]<typename WeightT>() {
       const auto* fw = static_cast<const WeightT*>(forget_w->data);
       const auto* gw = static_cast<const WeightT*>(gain_w->data);
-      const auto* xp = static_cast<const float*>(x->data);
-      const auto* mp = static_cast<const float*>(m->data);
-      const auto* dp = static_cast<const float*>(down->data);
-      auto* op = static_cast<float*>(node->data);
+      if constexpr (!std::is_same_v<WeightT, float>) {
+        if (fast_k64) {
+          switch (rows) {
+            case 1:
+              ggml_cuda_kernel_launch(DualGateProjTanhMixK64Kernel<WeightT, 1>, params, xp, mp, dp,
+                                      fw, gw, op, width);
+              return;
+            case 2:
+              ggml_cuda_kernel_launch(DualGateProjTanhMixK64Kernel<WeightT, 2>, params, xp, mp, dp,
+                                      fw, gw, op, width);
+              return;
+            case 3:
+              ggml_cuda_kernel_launch(DualGateProjTanhMixK64Kernel<WeightT, 3>, params, xp, mp, dp,
+                                      fw, gw, op, width);
+              return;
+            default:
+              ggml_cuda_kernel_launch(DualGateProjTanhMixK64Kernel<WeightT, 4>, params, xp, mp, dp,
+                                      fw, gw, op, width);
+              return;
+          }
+        }
+      }
       switch (rows) {
         case 1:
           ggml_cuda_kernel_launch(DualGateProjTanhMixKernel<WeightT, 1>, params, xp, mp, dp, fw, gw,
@@ -3778,8 +3918,10 @@ std::expected<void, KernelFailure> RunDualGateProjTanhMix(LaunchContext& launch,
 }
 
 __global__ void __launch_bounds__(256)
-    L2ClipKernel(const float* __restrict__ x, float* __restrict__ out, int dim, std::int64_t rows,
-                 float threshold, float eps) {
+    L2ClipKernel(const float* x, float* out, const float* head_weight, const float* row_scale,
+                 int dim, std::int64_t rows, std::int64_t weight_rows, std::int64_t heads,
+                 float threshold, float eps, float rms_eps, float post_scale, bool has_rms_norm,
+                 bool has_post_scale) {
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -3787,37 +3929,181 @@ __global__ void __launch_bounds__(256)
   if (row >= rows) return;
   const float* rx = x + (row * dim);
   float* ro = out + (row * dim);
-  const std::uintptr_t align_mask =
+  const float* rw = (head_weight != nullptr)
+                        ? (head_weight + ((weight_rows == 1 ? 0 : (row % weight_rows)) * dim))
+                        : nullptr;
+  std::uintptr_t align_mask =
       reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(out);
+  if (head_weight != nullptr) align_mask |= reinterpret_cast<std::uintptr_t>(head_weight);
   const bool vec4 = ((dim & 3) == 0) && ((align_mask & 15U) == 0);
-  float ss = 0.0f;
-  if (vec4) {
-    const int d4 = dim >> 2;
-    const auto* rx4 = reinterpret_cast<const float4*>(rx);
-    for (int c = lane; c < d4; c += 32) {
-      const float4 v = rx4[c];
-      ss += (v.x * v.x) + (v.y * v.y) + (v.z * v.z) + (v.w * v.w);
-    }
-  } else {
-    for (int c = lane; c < dim; c += 32) {
-      const float v = rx[c];
-      ss += v * v;
-    }
-  }
-  ss = WarpSum32(ss);
-  const float over = fmaxf(1.0f, __fdiv_rn(sqrtf(ss) + eps, threshold));
-  const float inv = __fdiv_rn(1.0f, over);
+
+  ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
+
+  const float rs = (row_scale != nullptr) ? row_scale[row / heads] : 1.0f;
+
   if (vec4) {
     const int d4 = dim >> 2;
     const auto* rx4 = reinterpret_cast<const float4*>(rx);
     auto* ro4 = reinterpret_cast<float4*>(ro);
+    const auto* rw4 = reinterpret_cast<const float4*>(rw);
+    if (d4 <= 32) {
+      const bool active = lane < d4;
+      float4 v = active ? rx4[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (has_rms_norm) {
+        float rms_ss = (v.x * v.x) + (v.y * v.y) + (v.z * v.z) + (v.w * v.w);
+        rms_ss = WarpSum32(rms_ss);
+        const float rms_inv = rsqrtf((rms_ss / static_cast<float>(dim)) + rms_eps);
+        v.x *= rms_inv;
+        v.y *= rms_inv;
+        v.z *= rms_inv;
+        v.w *= rms_inv;
+      }
+      if (rw4 != nullptr && active) {
+        const float4 w = rw4[lane];
+        v.x *= w.x;
+        v.y *= w.y;
+        v.z *= w.z;
+        v.w *= w.w;
+      }
+      float ss = (v.x * v.x) + (v.y * v.y) + (v.z * v.z) + (v.w * v.w);
+      ss = WarpSum32(ss);
+      const float over = fmaxf(1.0f, __fdiv_rn(sqrtf(ss) + eps, threshold));
+      const float inv = __fdiv_rn(1.0f, over);
+      v.x *= inv;
+      v.y *= inv;
+      v.z *= inv;
+      v.w *= inv;
+      if (has_post_scale) {
+        v.x *= post_scale;
+        v.y *= post_scale;
+        v.z *= post_scale;
+        v.w *= post_scale;
+      }
+      if (row_scale != nullptr) {
+        v.x *= rs;
+        v.y *= rs;
+        v.z *= rs;
+        v.w *= rs;
+      }
+      ggml_cuda_pdl_lc();
+      if (active) ro4[lane] = v;
+      return;
+    }
+    float rms_inv = 1.0f;
+    if (has_rms_norm) {
+      float rms_ss = 0.0f;
+      for (int c = lane; c < d4; c += 32) {
+        const float4 v = rx4[c];
+        rms_ss += (v.x * v.x) + (v.y * v.y) + (v.z * v.z) + (v.w * v.w);
+      }
+      rms_ss = WarpSum32(rms_ss);
+      rms_inv = rsqrtf((rms_ss / static_cast<float>(dim)) + rms_eps);
+    }
+    float ss = 0.0f;
     for (int c = lane; c < d4; c += 32) {
-      const float4 v = rx4[c];
-      ro4[c] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+      float4 v = rx4[c];
+      if (has_rms_norm) {
+        v.x *= rms_inv;
+        v.y *= rms_inv;
+        v.z *= rms_inv;
+        v.w *= rms_inv;
+      }
+      if (rw4 != nullptr) {
+        const float4 w = rw4[c];
+        v.x *= w.x;
+        v.y *= w.y;
+        v.z *= w.z;
+        v.w *= w.w;
+      }
+      ss += (v.x * v.x) + (v.y * v.y) + (v.z * v.z) + (v.w * v.w);
+    }
+    ss = WarpSum32(ss);
+    const float over = fmaxf(1.0f, __fdiv_rn(sqrtf(ss) + eps, threshold));
+    const float inv = __fdiv_rn(1.0f, over);
+    ggml_cuda_pdl_lc();
+    for (int c = lane; c < d4; c += 32) {
+      float4 v = rx4[c];
+      if (has_rms_norm) {
+        v.x *= rms_inv;
+        v.y *= rms_inv;
+        v.z *= rms_inv;
+        v.w *= rms_inv;
+      }
+      if (rw4 != nullptr) {
+        const float4 w = rw4[c];
+        v.x *= w.x;
+        v.y *= w.y;
+        v.z *= w.z;
+        v.w *= w.w;
+      }
+      v.x *= inv;
+      v.y *= inv;
+      v.z *= inv;
+      v.w *= inv;
+      if (has_post_scale) {
+        v.x *= post_scale;
+        v.y *= post_scale;
+        v.z *= post_scale;
+        v.w *= post_scale;
+      }
+      if (row_scale != nullptr) {
+        v.x *= rs;
+        v.y *= rs;
+        v.z *= rs;
+        v.w *= rs;
+      }
+      ro4[c] = v;
     }
   } else {
+    if (dim <= 32) {
+      const bool active = lane < dim;
+      float v = active ? rx[lane] : 0.0f;
+      if (has_rms_norm) {
+        float rms_ss = WarpSum32(v * v);
+        const float rms_inv = rsqrtf((rms_ss / static_cast<float>(dim)) + rms_eps);
+        v *= rms_inv;
+      }
+      if (rw != nullptr && active) v *= rw[lane];
+      float ss = WarpSum32(v * v);
+      const float over = fmaxf(1.0f, __fdiv_rn(sqrtf(ss) + eps, threshold));
+      const float inv = __fdiv_rn(1.0f, over);
+      v *= inv;
+      if (has_post_scale) v *= post_scale;
+      if (row_scale != nullptr) v *= rs;
+      ggml_cuda_pdl_lc();
+      if (active) ro[lane] = v;
+      return;
+    }
+    float rms_inv = 1.0f;
+    if (has_rms_norm) {
+      float rms_ss = 0.0f;
+      for (int c = lane; c < dim; c += 32) {
+        const float v = rx[c];
+        rms_ss += v * v;
+      }
+      rms_ss = WarpSum32(rms_ss);
+      rms_inv = rsqrtf((rms_ss / static_cast<float>(dim)) + rms_eps);
+    }
+    float ss = 0.0f;
     for (int c = lane; c < dim; c += 32) {
-      ro[c] = rx[c] * inv;
+      float v = rx[c];
+      if (has_rms_norm) v *= rms_inv;
+      if (rw != nullptr) v *= rw[c];
+      ss += v * v;
+    }
+    ss = WarpSum32(ss);
+    const float over = fmaxf(1.0f, __fdiv_rn(sqrtf(ss) + eps, threshold));
+    const float inv = __fdiv_rn(1.0f, over);
+    ggml_cuda_pdl_lc();
+    for (int c = lane; c < dim; c += 32) {
+      float v = rx[c];
+      if (has_rms_norm) v *= rms_inv;
+      if (rw != nullptr) v *= rw[c];
+      v *= inv;
+      if (has_post_scale) v *= post_scale;
+      if (row_scale != nullptr) v *= rs;
+      ro[c] = v;
     }
   }
 }
@@ -3830,9 +4116,40 @@ std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor*
     const std::int64_t rows = ggml_nrows(x);
     const float threshold = LlmpOpFloat(node, 0);
     const float eps = LlmpOpFloat(node, 1);
-    L2ClipKernel<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, context.stream()>>>(
-        static_cast<const float*>(x->data), static_cast<float*>(node->data), dim, rows, threshold,
-        eps);
+    const dim3 grid(static_cast<unsigned>((rows + 7) / 8));
+    const dim3 block(256);
+    const auto params = ggml_cuda_kernel_launch_params(grid, block, 0, context.stream());
+    ggml_cuda_kernel_launch(L2ClipKernel, params, static_cast<const float*>(x->data),
+                            static_cast<float*>(node->data), static_cast<const float*>(nullptr),
+                            static_cast<const float*>(nullptr), dim, rows, std::int64_t{0},
+                            std::int64_t{1}, threshold, eps, 0.0f, 1.0f, false, false);
+  });
+}
+
+std::expected<void, KernelFailure> RunFusedL2Clip(LaunchContext& launch,
+                                                  std::span<ggml_tensor* const> nodes) {
+  std::array<const ggml_tensor*, 5> cnodes{};
+  if (nodes.size() > cnodes.size()) return CheckFusedL2Clip({});
+  for (std::size_t i = 0; i < nodes.size(); ++i) cnodes[i] = nodes[i];
+  const auto cspan = std::span<const ggml_tensor* const>(cnodes.data(), nodes.size());
+  if (auto checked = CheckFusedL2Clip(cspan); !checked) return checked;
+  auto parsed = ParseFusedL2Clip(cspan);
+  if (!parsed) return std::unexpected(parsed.error());
+  const FusedL2ClipSpec spec = *parsed;
+  auto* out_tensor = nodes.back();
+  return launch.Run(base::Bytes(0), [spec, out_tensor](ggml_backend_cuda_context& context) {
+    const int dim = static_cast<int>(spec.x->ne[0]);
+    const std::int64_t rows = ggml_nrows(spec.x);
+    const dim3 grid(static_cast<unsigned>((rows + 7) / 8));
+    const dim3 block(256);
+    const auto params = ggml_cuda_kernel_launch_params(grid, block, 0, context.stream());
+    ggml_cuda_kernel_launch(
+        L2ClipKernel, params, static_cast<const float*>(spec.x->data),
+        static_cast<float*>(out_tensor->data),
+        spec.head_weight != nullptr ? static_cast<const float*>(spec.head_weight->data) : nullptr,
+        spec.row_scale != nullptr ? static_cast<const float*>(spec.row_scale->data) : nullptr, dim,
+        rows, spec.weight_rows, spec.heads, spec.threshold, spec.eps, spec.rms_eps, spec.post_scale,
+        spec.has_rms_norm, spec.has_post_scale);
   });
 }
 

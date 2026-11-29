@@ -1888,6 +1888,12 @@ LLMP_GGML_RECIPE(kL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  ([](ConstNodes n) { return CheckL2Clip(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunL2Clip(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFusedL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
+                 "L2ClipKernel: optional rms_norm + head_weight mul + l2_clip + post_scale + "
+                 "row_scale in one pass with PDL; paired by lowering",
+                 0, ([](ConstNodes n) { return CheckFusedL2Clip(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunFusedL2Clip(launch, n); }))
+
 LLMP_GGML_RECIPE(kRelu2Name, llmp::ir::Fused(llmp::ir::FusedKind::kRelu2),
                  "fused float4-vectorized squared ReLU max(x, 0)^2", 1,
                  ([](ConstNodes n) { return CheckRelu2(n[0]); }),

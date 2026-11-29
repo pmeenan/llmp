@@ -6698,6 +6698,160 @@ std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node) {
   return {};
 }
 
+std::expected<FusedL2ClipSpec, KernelFailure> ParseFusedL2Clip(
+    std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 2 || nodes.size() > 5) {
+    return std::unexpected(Rejected("fused_l2_clip requires 2..5 nodes").error());
+  }
+  for (const ggml_tensor* n : nodes) {
+    if (n == nullptr) return std::unexpected(Rejected("null fused_l2_clip node").error());
+  }
+  FusedL2ClipSpec spec{};
+  std::size_t idx = 0;
+  const ggml_tensor* prev = nullptr;
+
+  if (nodes[idx]->op == GGML_OP_RMS_NORM) {
+    const ggml_tensor* norm = nodes[idx++];
+    const ggml_tensor* nx = norm->src[0];
+    if (nx == nullptr || !IsF32(norm) || !IsF32(nx) || !Packed(norm) || !Packed(nx) ||
+        !ggml_are_same_shape(norm, nx)) {
+      return std::unexpected(Rejected("fused_l2_clip rms_norm must be packed F32").error());
+    }
+    float rms_eps = 0.0F;
+    std::memcpy(&rms_eps, norm->op_params, sizeof(float));
+    if (!std::isfinite(rms_eps) || rms_eps < 0.0F) {
+      return std::unexpected(Rejected("fused_l2_clip rms_norm eps invalid").error());
+    }
+    spec.has_rms_norm = true;
+    spec.rms_eps = rms_eps;
+    spec.x = nx;
+    prev = norm;
+  }
+
+  if (idx < nodes.size() && nodes[idx]->op == GGML_OP_MUL) {
+    const ggml_tensor* mul = nodes[idx++];
+    const ggml_tensor* mx = mul->src[0];
+    const ggml_tensor* w = mul->src[1];
+    if (mx == nullptr || w == nullptr || (prev != nullptr && mx != prev) || !IsF32(mul) ||
+        !IsF32(mx) || !IsF32(w) || !Packed(mul) || !Packed(mx) || !Packed(w) ||
+        !ggml_are_same_shape(mul, mx) || w->ne[0] != mul->ne[0]) {
+      return std::unexpected(Rejected("fused_l2_clip pre-mul must be packed F32").error());
+    }
+    std::int64_t weight_rows = 0;
+    if (w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1) {
+      weight_rows = 1;
+    } else if (w->ne[1] == mul->ne[1] && w->ne[2] == 1 && w->ne[3] == 1) {
+      weight_rows = mul->ne[1];
+    } else if (w->ne[1] == mul->ne[1] && w->ne[2] == mul->ne[2] && w->ne[3] == 1) {
+      weight_rows = mul->ne[1] * mul->ne[2];
+    } else if (w->ne[1] == mul->ne[1] && w->ne[2] == mul->ne[2] && w->ne[3] == mul->ne[3]) {
+      weight_rows = ggml_nrows(mul);
+    } else {
+      return std::unexpected(
+          Rejected("fused_l2_clip pre-mul weight broadcast unsupported").error());
+    }
+    if (prev == nullptr) spec.x = mx;
+    spec.head_weight = w;
+    spec.weight_rows = weight_rows;
+    prev = mul;
+  }
+
+  if (idx >= nodes.size()) {
+    return std::unexpected(Rejected("fused_l2_clip missing l2_clip node").error());
+  }
+  const ggml_tensor* clip = nodes[idx++];
+  if (auto checked = CheckCustom(clip, LlmpOp::kL2Clip, 1); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const ggml_tensor* cx = clip->src[0];
+  if (cx == nullptr || (prev != nullptr && cx != prev) || !IsF32(clip) || !IsF32(cx) ||
+      !Packed(clip) || !Packed(cx) || !ggml_are_same_shape(clip, cx)) {
+    return std::unexpected(Rejected("fused_l2_clip clip node must be packed F32").error());
+  }
+  const float threshold = LlmpOpFloat(clip, 0);
+  const float eps = LlmpOpFloat(clip, 1);
+  if (!std::isfinite(threshold) || !(threshold > 0.0F) || !std::isfinite(eps) || eps < 0.0F) {
+    return std::unexpected(Rejected("fused_l2_clip invalid threshold/eps").error());
+  }
+  if (prev == nullptr) spec.x = cx;
+  spec.threshold = threshold;
+  spec.eps = eps;
+  prev = clip;
+
+  if (idx < nodes.size() && nodes[idx]->op == GGML_OP_SCALE) {
+    const ggml_tensor* sc = nodes[idx++];
+    if (sc->src[0] != prev || !IsF32(sc) || !Packed(sc) || !ggml_are_same_shape(sc, prev)) {
+      return std::unexpected(Rejected("fused_l2_clip post-scale must be packed F32").error());
+    }
+    float factor = 0.0F;
+    float bias = 0.0F;
+    std::memcpy(&factor, sc->op_params, sizeof(float));
+    std::memcpy(&bias, reinterpret_cast<const char*>(sc->op_params) + sizeof(float), sizeof(float));
+    if (!std::isfinite(factor) || bias != 0.0F) {
+      return std::unexpected(Rejected("fused_l2_clip post-scale requires zero bias").error());
+    }
+    spec.has_post_scale = true;
+    spec.post_scale = factor;
+    prev = sc;
+  }
+
+  if (idx < nodes.size() && nodes[idx]->op == GGML_OP_MUL) {
+    const ggml_tensor* rmul = nodes[idx++];
+    const ggml_tensor* rs = rmul->src[1];
+    if (rmul->src[0] != prev || rs == nullptr || !IsF32(rmul) || !IsF32(rs) || !Packed(rmul) ||
+        !Packed(rs) || !ggml_are_same_shape(rmul, prev) || prev->ne[3] != 1 || prev->ne[1] < 1 ||
+        rs->ne[0] != 1 || rs->ne[1] != 1 || rs->ne[2] != prev->ne[2] || rs->ne[3] != 1) {
+      return std::unexpected(
+          Rejected("fused_l2_clip post-mul requires [1, 1, rows] F32 row_scale").error());
+    }
+    spec.row_scale = rs;
+    spec.heads = prev->ne[1];
+    prev = rmul;
+  }
+
+  if (idx != nodes.size()) {
+    return std::unexpected(Rejected("fused_l2_clip has unexpected trailing nodes").error());
+  }
+  spec.out = prev;
+  if (spec.x == nullptr || spec.out == nullptr || AnyEmpty({spec.x, spec.out}) ||
+      !AllSane({spec.x, spec.out}) || spec.x->ne[0] < 1 || spec.x->ne[0] > INT32_MAX) {
+    return std::unexpected(Rejected("fused_l2_clip empty or invalid dimensions").error());
+  }
+  if (spec.head_weight != nullptr &&
+      (AnyEmpty({spec.head_weight}) || !AllSane({spec.head_weight}))) {
+    return std::unexpected(Rejected("fused_l2_clip empty or invalid head_weight").error());
+  }
+  if (spec.row_scale != nullptr && (AnyEmpty({spec.row_scale}) || !AllSane({spec.row_scale}))) {
+    return std::unexpected(Rejected("fused_l2_clip empty or invalid row_scale").error());
+  }
+  return spec;
+}
+
+std::expected<void, KernelFailure> CheckFusedL2Clip(std::span<const ggml_tensor* const> nodes) {
+  auto parsed = ParseFusedL2Clip(nodes);
+  if (!parsed) return std::unexpected(parsed.error());
+  const FusedL2ClipSpec& s = *parsed;
+  if (!AllCurrent({s.out, s.x}) || !Aligned(s.out, 4) || !Aligned(s.x, 4)) {
+    return Rejected("fused_l2_clip stale or unaligned input/output");
+  }
+  if (s.head_weight != nullptr && (!AllCurrent({s.head_weight}) || !Aligned(s.head_weight, 4))) {
+    return Rejected("fused_l2_clip stale or unaligned head_weight");
+  }
+  if (s.row_scale != nullptr && (!AllCurrent({s.row_scale}) || !Aligned(s.row_scale, 4))) {
+    return Rejected("fused_l2_clip stale or unaligned row_scale");
+  }
+  if (!Disjoint(s.out, s.x, true)) {
+    return Rejected("fused_l2_clip output partially overlaps input");
+  }
+  if (s.head_weight != nullptr && !Disjoint(s.out, s.head_weight, false)) {
+    return Rejected("fused_l2_clip output overlaps head_weight");
+  }
+  if (s.row_scale != nullptr && !Disjoint(s.out, s.row_scale, false)) {
+    return Rejected("fused_l2_clip output overlaps row_scale");
+  }
+  return {};
+}
+
 ggml_tensor* Relu2(ggml_context* context, ggml_tensor* x) {
   return Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x},
                 kTagRelu2.data());

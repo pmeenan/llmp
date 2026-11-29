@@ -1553,8 +1553,10 @@ __device__ __forceinline__ void AccumulateVec256Chunk(const Float16Vec256 (&u)[k
 }
 
 // 256-bit Blackwell streaming (L1::no_allocate.L2::evict_first.L2::256B.v8.b32)
-// BF16/F16 GEMV with PDL (prefetch.global.L2 before cudaGridDependencySynchronize,
-// coherent non-__restrict__ input loads after RE-069 memory barrier).
+// BF16/F16 GEMV with PDL (pass-0 LoadFloat16Vec256 weight loads overlapped
+// before cudaGridDependencySynchronize when weights are static leaves, 1-stage
+// u_nxt software pipelining for kRows <= 3, and coherent non-__restrict__ input
+// loads after RE-069 memory barrier).
 // Every kOutRows (2 or 4) and kRows (1..8) uses the identical K-partition
 // (col16 = tid + m * kBlockSize) and reduction tree, keeping C1..C4 bit-exact.
 template <typename WeightT, int kRows, int kOutRows, int kBlockSize>
@@ -1579,22 +1581,40 @@ __global__ void __launch_bounds__(kBlockSize)
     for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
   }
 
-#if __CUDA_ARCH__ >= 900
+  Float16Vec256 u[kOutRows];
   if (tid < ncols16) {
 #pragma unroll
-    for (int r = 0; r < kOutRows; ++r) {
-      asm volatile("prefetch.global.L2 [%0];" : : "l"(x16[r] + tid));
-    }
+    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + tid);
   }
+#if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
   asm volatile("" : : : "memory");
 #endif
 
-  for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
-    Float16Vec256 u[kOutRows];
+  // Keep kRows==4 (4x4=16 accumulators + params) <= 128 regs (2+ CTAs/SM):
+  // still overlaps pass-0 weight loads before PDL sync without u_nxt doubling.
+  if constexpr (kRows <= 3) {
+    for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
+      Float16Vec256 u_nxt[kOutRows];
+      const int next_col16 = col16 + kBlockSize;
+      if (next_col16 < ncols16) {
 #pragma unroll
-    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + col16);
-    AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+        for (int r = 0; r < kOutRows; ++r) u_nxt[r] = LoadFloat16Vec256(x16[r] + next_col16);
+      }
+      AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+      if (next_col16 < ncols16) {
+#pragma unroll
+        for (int r = 0; r < kOutRows; ++r) u[r] = u_nxt[r];
+      }
+    }
+  } else {
+    for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
+      if (col16 != tid) {
+#pragma unroll
+        for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + col16);
+      }
+      AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+    }
   }
 
 #if __CUDA_ARCH__ >= 900
@@ -1633,12 +1653,17 @@ __global__ void __launch_bounds__(kBlockSize)
   }
 }
 
+bool IsStaticWeightLeaf(const ggml_tensor* t) {
+  return t != nullptr && t->op == GGML_OP_NONE && t->view_src == nullptr &&
+         (t->flags & GGML_TENSOR_FLAG_INPUT) == 0;
+}
+
 template <typename KernelFn>
 void LaunchFloat16Vec256Pdl(KernelFn fn, unsigned int blocks, unsigned int threads, int device,
-                            cudaStream_t stream, const auto* weights, const float* input,
-                            float* dst, int k, int n) {
+                            cudaStream_t stream, bool allow_pdl, const auto* weights,
+                            const float* input, float* dst, int k, int n) {
   bool pdl = false;
-  if (device >= 0) {
+  if (allow_pdl && device >= 0) {
     static std::array<std::atomic<int>, 16> cache{};
     const auto dev_idx = static_cast<std::size_t>(device);
     const int cached = device < 16 ? cache[dev_idx].load(std::memory_order_relaxed) : 0;
@@ -1674,32 +1699,34 @@ void LaunchFloat16Vec256Pdl(KernelFn fn, unsigned int blocks, unsigned int threa
 
 template <typename WeightT, int kRows, int kBlockSize>
 void LaunchFloat16Vec256ForBlock(const WeightT* weights, const float* input, float* dst, int k,
-                                 int n, int device, cudaStream_t stream) {
+                                 int n, int device, cudaStream_t stream, bool allow_pdl) {
   if constexpr (kRows >= 1 && kRows <= 4) {
     if (n >= 512) {
       LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 4, kBlockSize>,
                              static_cast<unsigned int>((n + 3) / 4), kBlockSize, device, stream,
-                             weights, input, dst, k, n);
+                             allow_pdl, weights, input, dst, k, n);
       return;
     }
   }
   LaunchFloat16Vec256Pdl(Float16Vec256PdlKernel<WeightT, kRows, 2, kBlockSize>,
                          static_cast<unsigned int>((n + 1) / 2), kBlockSize, device, stream,
-                         weights, input, dst, k, n);
+                         allow_pdl, weights, input, dst, k, n);
 }
 
 template <typename WeightT, int kRows>
 void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
-                         int device, cudaStream_t stream) {
+                         int device, cudaStream_t stream, bool allow_pdl) {
   constexpr int kBlockSize = 256;
   if (k >= 256 && (k & 15) == 0 && (reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U) {
     // kBlockSize depends strictly on k (not kRows/kOutRows) so C1..C4 share the
     // exact same K-reduction tree. A 256-thread block covers 256 * 16 = 4096
     // elements per pass; below 4096, 128 threads eliminate dead lanes.
     if (k < 4096) {
-      LaunchFloat16Vec256ForBlock<WeightT, kRows, 128>(weights, input, dst, k, n, device, stream);
+      LaunchFloat16Vec256ForBlock<WeightT, kRows, 128>(weights, input, dst, k, n, device, stream,
+                                                       allow_pdl);
     } else {
-      LaunchFloat16Vec256ForBlock<WeightT, kRows, 256>(weights, input, dst, k, n, device, stream);
+      LaunchFloat16Vec256ForBlock<WeightT, kRows, 256>(weights, input, dst, k, n, device, stream,
+                                                       allow_pdl);
     }
     return;
   }
@@ -1717,7 +1744,7 @@ void LaunchFloat16Vec128(const WeightT* weights, const float* input, float* dst,
 
 template <typename WeightT>
 void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* dst, int k, int n,
-                           int rows, int device, cudaStream_t stream) {
+                           int rows, int device, cudaStream_t stream, bool allow_pdl) {
   constexpr int kChunk = 8;
   for (int col = 0; col < rows; col += kChunk) {
     const int chunk = std::min(kChunk, rows - col);
@@ -1725,28 +1752,36 @@ void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* ds
     float* chunk_dst = dst + (static_cast<std::int64_t>(col) * n);
     switch (chunk) {
       case 1:
-        LaunchFloat16Vec128<WeightT, 1>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 1>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
       case 2:
-        LaunchFloat16Vec128<WeightT, 2>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 2>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
       case 3:
-        LaunchFloat16Vec128<WeightT, 3>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 3>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
       case 4:
-        LaunchFloat16Vec128<WeightT, 4>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 4>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
       case 5:
-        LaunchFloat16Vec128<WeightT, 5>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 5>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
       case 6:
-        LaunchFloat16Vec128<WeightT, 6>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 6>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
       case 7:
-        LaunchFloat16Vec128<WeightT, 7>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 7>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
       default:
-        LaunchFloat16Vec128<WeightT, 8>(weights, chunk_in, chunk_dst, k, n, device, stream);
+        LaunchFloat16Vec128<WeightT, 8>(weights, chunk_in, chunk_dst, k, n, device, stream,
+                                        allow_pdl);
         break;
     }
   }
@@ -1762,13 +1797,14 @@ std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_ten
     const int k = static_cast<int>(node->src[0]->ne[0]);
     const int n = static_cast<int>(node->src[0]->ne[1]);
     const int rows = static_cast<int>(node->src[1]->ne[1]);
+    const bool allow_pdl = IsStaticWeightLeaf(node->src[0]);
     cudaStream_t stream = context.stream();
     if (node->src[0]->type == GGML_TYPE_F16) {
       DispatchFloat16Vec128(static_cast<const half*>(node->src[0]->data), input, dst, k, n, rows,
-                            context.device, stream);
+                            context.device, stream, allow_pdl);
     } else {
       DispatchFloat16Vec128(static_cast<const nv_bfloat16*>(node->src[0]->data), input, dst, k, n,
-                            rows, context.device, stream);
+                            rows, context.device, stream, allow_pdl);
     }
   });
 }
@@ -1829,22 +1865,40 @@ __global__ void __launch_bounds__(kBlockSize)
     for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
   }
 
-#if __CUDA_ARCH__ >= 900
+  Float16Vec256 u[kOutRows];
   if (tid < ncols16) {
 #pragma unroll
-    for (int r = 0; r < kOutRows; ++r) {
-      asm volatile("prefetch.global.L2 [%0];" : : "l"(x16[r] + tid));
-    }
+    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + tid);
   }
+#if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
   asm volatile("" : : : "memory");
 #endif
 
-  for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
-    Float16Vec256 u[kOutRows];
+  // Keep kRows==4 (4x4=16 accumulators + params) <= 128 regs (2+ CTAs/SM):
+  // still overlaps pass-0 weight loads before PDL sync without u_nxt doubling.
+  if constexpr (kRows <= 3) {
+    for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
+      Float16Vec256 u_nxt[kOutRows];
+      const int next_col16 = col16 + kBlockSize;
+      if (next_col16 < ncols16) {
 #pragma unroll
-    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + col16);
-    AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+        for (int r = 0; r < kOutRows; ++r) u_nxt[r] = LoadFloat16Vec256(x16[r] + next_col16);
+      }
+      AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+      if (next_col16 < ncols16) {
+#pragma unroll
+        for (int r = 0; r < kOutRows; ++r) u[r] = u_nxt[r];
+      }
+    }
+  } else {
+    for (int col16 = tid; col16 < ncols16; col16 += kBlockSize) {
+      if (col16 != tid) {
+#pragma unroll
+        for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + col16);
+      }
+      AccumulateVec256Chunk<WeightT, kRows, kOutRows>(u, y4, col16, stride_y4, sum);
+    }
   }
 
 #if __CUDA_ARCH__ >= 900
@@ -1885,11 +1939,11 @@ __global__ void __launch_bounds__(kBlockSize)
 
 template <typename KernelFn>
 void LaunchFloat16Vec256PdlSiblings(KernelFn fn, unsigned int blocks, unsigned int threads,
-                                    int device, cudaStream_t stream,
+                                    int device, cudaStream_t stream, bool allow_pdl,
                                     const Bf16SiblingsKernelParams& params, const float* input,
                                     int k) {
   bool pdl = false;
-  if (device >= 0) {
+  if (allow_pdl && device >= 0) {
     static std::array<std::atomic<int>, 16> cache{};
     const auto dev_idx = static_cast<std::size_t>(device);
     const int cached = device < 16 ? cache[dev_idx].load(std::memory_order_relaxed) : 0;
@@ -1926,36 +1980,36 @@ void LaunchFloat16Vec256PdlSiblings(KernelFn fn, unsigned int blocks, unsigned i
 template <typename WeightT, int kRows>
 void LaunchFloat16Vec256SiblingsForRows(const Bf16SiblingsKernelParams& params,
                                         unsigned int total_blocks, const float* input, int k,
-                                        int device, cudaStream_t stream) {
+                                        int device, cudaStream_t stream, bool allow_pdl) {
   if (k < 4096) {
     LaunchFloat16Vec256PdlSiblings(Float16Vec256PdlSiblingsKernel<WeightT, kRows, 4, 128>,
-                                   total_blocks, 128, device, stream, params, input, k);
+                                   total_blocks, 128, device, stream, allow_pdl, params, input, k);
   } else {
     LaunchFloat16Vec256PdlSiblings(Float16Vec256PdlSiblingsKernel<WeightT, kRows, 4, 256>,
-                                   total_blocks, 256, device, stream, params, input, k);
+                                   total_blocks, 256, device, stream, allow_pdl, params, input, k);
   }
 }
 
 template <typename WeightT>
 void DispatchFloat16Vec256Siblings(const Bf16SiblingsKernelParams& params,
                                    unsigned int total_blocks, const float* input, int k, int rows,
-                                   int device, cudaStream_t stream) {
+                                   int device, cudaStream_t stream, bool allow_pdl) {
   switch (rows) {
     case 1:
-      LaunchFloat16Vec256SiblingsForRows<WeightT, 1>(params, total_blocks, input, k, device,
-                                                     stream);
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 1>(params, total_blocks, input, k, device, stream,
+                                                     allow_pdl);
       break;
     case 2:
-      LaunchFloat16Vec256SiblingsForRows<WeightT, 2>(params, total_blocks, input, k, device,
-                                                     stream);
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 2>(params, total_blocks, input, k, device, stream,
+                                                     allow_pdl);
       break;
     case 3:
-      LaunchFloat16Vec256SiblingsForRows<WeightT, 3>(params, total_blocks, input, k, device,
-                                                     stream);
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 3>(params, total_blocks, input, k, device, stream,
+                                                     allow_pdl);
       break;
     default:
-      LaunchFloat16Vec256SiblingsForRows<WeightT, 4>(params, total_blocks, input, k, device,
-                                                     stream);
+      LaunchFloat16Vec256SiblingsForRows<WeightT, 4>(params, total_blocks, input, k, device, stream,
+                                                     allow_pdl);
       break;
   }
 }
@@ -1972,8 +2026,10 @@ std::expected<void, KernelFailure> MulMatBf16Siblings(LaunchContext& launch, ggm
     Bf16SiblingsLayout layout{};
     layout.rows = rows;
     layout.count = count;
+    bool allow_pdl = true;
     for (int i = 0; i < count; ++i) {
       layout.n[static_cast<std::size_t>(i)] = node->src[i]->ne[1];
+      if (!IsStaticWeightLeaf(node->src[i])) allow_pdl = false;
     }
     Bf16SiblingsKernelParams params{};
     params.count = count;
@@ -1993,10 +2049,11 @@ std::expected<void, KernelFailure> MulMatBf16Siblings(LaunchContext& launch, ggm
     const auto* x = static_cast<const float*>(input->data);
     cudaStream_t stream = context.stream();
     if (node->src[0]->type == GGML_TYPE_F16) {
-      DispatchFloat16Vec256Siblings<half>(params, total_blocks, x, k, rows, context.device, stream);
+      DispatchFloat16Vec256Siblings<half>(params, total_blocks, x, k, rows, context.device, stream,
+                                          allow_pdl);
     } else {
       DispatchFloat16Vec256Siblings<nv_bfloat16>(params, total_blocks, x, k, rows, context.device,
-                                                 stream);
+                                                 stream, allow_pdl);
     }
     CUDA_CHECK(cudaGetLastError());
   });

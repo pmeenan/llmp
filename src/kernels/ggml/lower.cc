@@ -4366,16 +4366,6 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       continue;
     }
     const std::array one{i};
-    // A primitive norm/mul pair is an ordered two-launch recipe, not a new fusion.
-    if (impl.name == kRmsNormName && want.size() == 1 && i + 1 < plan_.steps.size() &&
-        registry_.at(plan_.steps[i + 1].implementation).name == kMulName &&
-        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
-        wanted[i + 1][0]->src[0] == want[0]) {
-      const std::array origins{i, i + 1};
-      want.push_back(wanted[i + 1][0]);
-      if (auto e = emit(kRmsNormMulUnfused, std::move(want), origins); !e) return e;
-      continue;
-    }
     // A fused norm whose F32 rows the next step converts to F16 (a trellis
     // product's input staging, planner trellis_products): one launch writes
     // both results with each recipe's bits (llmp.rms_norm_mul_f16). Never
@@ -4433,6 +4423,103 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return false;
       return true;
     };
+    // Helper: advance past empty structural or already-consumed steps in the same context.
+    const auto next_real = [&](std::size_t from) -> std::optional<std::size_t> {
+      for (std::size_t k = from + 1; k < plan_.steps.size(); ++k) {
+        if (!same_context(from, k)) return std::nullopt;
+        if (consumed[k] || wanted[k].empty()) continue;
+        return k;
+      }
+      return std::nullopt;
+    };
+    const auto dead_tensor = [&](const ggml_tensor* t, const ggml_tensor* consumer) {
+      if (!only_read_by(t, consumer)) return false;
+      for (const TensorId o : p_.outputs())
+        if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == storage(t)) return false;
+      return std::ranges::all_of(p_.keep(), [&](const TensorId k) {
+        return made_.at(k.v) == nullptr || storage(made_.at(k.v)) != storage(t);
+      });
+    };
+    // Fuse [ggml.rms_norm] -> [ggml.mul(head_weight)] -> llmp.l2_clip ->
+    // [ggml.scale(post_scale)] -> [ggml.mul(row_scale)] into one L2ClipKernel pass.
+    if (want.size() == 1 &&
+        (impl.name == kRmsNormName || impl.name == kMulName || impl.name == kL2ClipName)) {
+      std::vector<ggml_tensor*> chain{want[0]};
+      std::vector<std::size_t> origins{i};
+      std::size_t cur = i;
+      bool seen_clip = (impl.name == kL2ClipName);
+      if (!seen_clip) {
+        if (const auto nxt = next_real(cur);
+            nxt && wanted[*nxt].size() == 1 && dead_tensor(chain.back(), wanted[*nxt][0])) {
+          const auto nxt_name = registry_.at(plan_.steps[*nxt].implementation).name;
+          if (impl.name == kRmsNormName && nxt_name == kMulName) {
+            chain.push_back(wanted[*nxt][0]);
+            origins.push_back(*nxt);
+            cur = *nxt;
+            if (const auto nxt2 = next_real(cur);
+                nxt2 && wanted[*nxt2].size() == 1 &&
+                registry_.at(plan_.steps[*nxt2].implementation).name == kL2ClipName &&
+                dead_tensor(chain.back(), wanted[*nxt2][0])) {
+              chain.push_back(wanted[*nxt2][0]);
+              origins.push_back(*nxt2);
+              cur = *nxt2;
+              seen_clip = true;
+            }
+          } else if (nxt_name == kL2ClipName) {
+            chain.push_back(wanted[*nxt][0]);
+            origins.push_back(*nxt);
+            cur = *nxt;
+            seen_clip = true;
+          }
+        }
+      }
+      if (seen_clip) {
+        if (const auto nxt = next_real(cur);
+            nxt && wanted[*nxt].size() == 1 &&
+            registry_.at(plan_.steps[*nxt].implementation).name == kScaleName &&
+            dead_tensor(chain.back(), wanted[*nxt][0])) {
+          std::vector<const ggml_tensor*> probe(chain.begin(), chain.end());
+          probe.push_back(wanted[*nxt][0]);
+          if (ParseFusedL2Clip(probe).has_value()) {
+            chain.push_back(wanted[*nxt][0]);
+            origins.push_back(*nxt);
+            cur = *nxt;
+          }
+        }
+        if (const auto nxt = next_real(cur);
+            nxt && wanted[*nxt].size() == 1 &&
+            registry_.at(plan_.steps[*nxt].implementation).name == kMulName &&
+            dead_tensor(chain.back(), wanted[*nxt][0])) {
+          std::vector<const ggml_tensor*> probe(chain.begin(), chain.end());
+          probe.push_back(wanted[*nxt][0]);
+          if (ParseFusedL2Clip(probe).has_value()) {
+            chain.push_back(wanted[*nxt][0]);
+            origins.push_back(*nxt);
+            cur = *nxt;
+          }
+        }
+        if (chain.size() >= 2) {
+          std::vector<const ggml_tensor*> cnodes(chain.begin(), chain.end());
+          if (auto spec = ParseFusedL2Clip(cnodes);
+              spec && !overlaps(spec->out, spec->x, true) &&
+              (spec->head_weight == nullptr || !overlaps(spec->out, spec->head_weight, false)) &&
+              (spec->row_scale == nullptr || !overlaps(spec->out, spec->row_scale, false))) {
+            if (auto e = emit(kFusedL2ClipName, std::move(chain), origins); !e) return e;
+            continue;
+          }
+        }
+      }
+    }
+    // A primitive norm/mul pair is an ordered two-launch recipe, not a new fusion.
+    if (impl.name == kRmsNormName && want.size() == 1 && i + 1 < plan_.steps.size() &&
+        registry_.at(plan_.steps[i + 1].implementation).name == kMulName &&
+        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
+        wanted[i + 1][0]->src[0] == want[0]) {
+      const std::array origins{i, i + 1};
+      want.push_back(wanted[i + 1][0]);
+      if (auto e = emit(kRmsNormMulUnfused, std::move(want), origins); !e) return e;
+      continue;
+    }
     if (impl.name == "ggml.convert" && want.size() == 1 && BatchBf16ToF32Entry(want[0])) {
       std::vector<ggml_tensor*> chain{want[0]};
       std::vector<std::size_t> origins{i};
@@ -4494,23 +4581,6 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return e;
       continue;
     }
-    // Helper: advance past empty structural or already-consumed steps in the same context.
-    const auto next_real = [&](std::size_t from) -> std::optional<std::size_t> {
-      for (std::size_t k = from + 1; k < plan_.steps.size(); ++k) {
-        if (!same_context(from, k)) return std::nullopt;
-        if (consumed[k] || wanted[k].empty()) continue;
-        return k;
-      }
-      return std::nullopt;
-    };
-    const auto dead_tensor = [&](const ggml_tensor* t, const ggml_tensor* consumer) {
-      if (!only_read_by(t, consumer)) return false;
-      for (const TensorId o : p_.outputs())
-        if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == storage(t)) return false;
-      return std::ranges::all_of(p_.keep(), [&](const TensorId k) {
-        return made_.at(k.v) == nullptr || storage(made_.at(k.v)) != storage(t);
-      });
-    };
     const auto is_cublas_mm = [&](std::size_t idx) -> bool {
       if (wanted[idx].size() != 1) return false;
       const auto& st = plan_.steps[idx];
@@ -9502,6 +9572,13 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (!measuring) {
         std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
         valid = CheckNormAddDualNormBf16(cnodes);
+      }
+    } else if (step.implementation == kFusedL2ClipName) {
+      if (step.nodes.size() < 2 || step.nodes.size() > 5)
+        return Refused("a fused-l2-clip step without 2..5 nodes");
+      if (!measuring) {
+        std::vector<const ggml_tensor*> cnodes(step.nodes.begin(), step.nodes.end());
+        valid = CheckFusedL2Clip(cnodes);
       }
     } else if (step.implementation == kRmsNormMulMoeQuantizeName) {
       if (step.nodes.size() != 3)

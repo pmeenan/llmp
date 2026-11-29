@@ -15169,4 +15169,108 @@ TEST_F(GgmlExtOpsTest, MulMatBf16SiblingsBitExactVsStandalone) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, Track2CQFusedL2ClipBitExact) {
+  // 1. Mul(x, head_weight) -> L2Clip -> [Mul(row_scale)]: memcmp == 0 vs unfused ops.
+  struct ClipCase {
+    std::int64_t dim;
+    std::int64_t heads;
+    std::int64_t rows;
+    float threshold;
+    bool with_row_scale;
+  };
+  for (const ClipCase cc :
+       {ClipCase{128, 18, 1, 22.627417f, false}, ClipCase{128, 18, 4, 22.627417f, false},
+        ClipCase{16, 18, 1, 8.0f, true}, ClipCase{16, 18, 4, 8.0f, true}}) {
+    const std::size_t elems = static_cast<std::size_t>(cc.dim * cc.heads * cc.rows);
+    const std::size_t w_elems = static_cast<std::size_t>(cc.dim * cc.heads);
+    const std::vector<float> xv = Normal(41000U + elems, elems, 3.0f);
+    const std::vector<float> wv = Normal(41100U + w_elems, w_elems, 1.5f);
+    const std::vector<float> rsv =
+        Normal(41200U + static_cast<std::size_t>(cc.rows), static_cast<std::size_t>(cc.rows), 1.0f);
+    ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, cc.dim, cc.heads, cc.rows), xv);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, cc.dim, cc.heads), wv);
+    ggml_tensor* trs = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, 1, cc.rows), rsv);
+
+    // Unfused reference: Mul -> L2Clip [-> Mul(row_scale)].
+    ggml_tensor* ref_mul = Place(ggml_mul(c(), tx, tw));
+    Launched(kg::Mul(launch(), ref_mul), "ref_mul");
+    ggml_tensor* ref_clip = Place(kg::L2Clip(c(), ref_mul, cc.threshold, 1e-6f));
+    Launched(kg::RunL2Clip(launch(), ref_clip), "ref_clip");
+    ggml_tensor* ref_out = ref_clip;
+    if (cc.with_row_scale) {
+      ref_out = Place(ggml_mul(c(), ref_clip, trs));
+      Launched(kg::Mul(launch(), ref_out), "ref_row_mul");
+    }
+    const auto want = Download(ref_out);
+
+    // Fused execution in one L2ClipKernel pass.
+    ggml_tensor* f_mul = Place(ggml_mul(c(), tx, tw));
+    ggml_tensor* f_clip = Place(kg::L2Clip(c(), f_mul, cc.threshold, 1e-6f));
+    std::vector<ggml_tensor*> chain{f_mul, f_clip};
+    if (cc.with_row_scale) {
+      ggml_tensor* f_rmul = Place(ggml_mul(c(), f_clip, trs));
+      chain.push_back(f_rmul);
+    }
+    ASSERT_TRUE(kg::CheckFusedL2Clip(std::span<const ggml_tensor* const>(
+        const_cast<const ggml_tensor* const*>(chain.data()), chain.size())));
+    Launched(kg::RunFusedL2Clip(launch(), chain), "fused_l2_clip");
+    const auto got = Download(chain.back());
+    ASSERT_EQ(got.size(), want.size());
+    EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0)
+        << "fused_l2_clip bit-exact mismatch dim=" << cc.dim << " rows=" << cc.rows
+        << " with_row_scale=" << cc.with_row_scale;
+  }
+
+  // 2. Full chain RmsNorm -> Mul(head_weight) -> L2Clip -> Scale across single-pass (128),
+  //    multi-pass vec4 (192), and scalar fallback (37).
+  for (const std::int64_t dim : {std::int64_t{128}, std::int64_t{192}, std::int64_t{37}}) {
+    constexpr std::int64_t kHeads = 4;
+    constexpr std::int64_t kRows = 2;
+    constexpr float kRmsEps = 1e-6f;
+    constexpr float kThreshold = 4.0f;
+    constexpr float kClipEps = 1e-6f;
+    constexpr float kPostScale = 0.08838835f;
+    const std::size_t elems = static_cast<std::size_t>(dim * kHeads * kRows);
+    const std::size_t w_elems = static_cast<std::size_t>(dim * kHeads);
+    const std::vector<float> xv = Normal(42000U + elems, elems, 2.5f);
+    const std::vector<float> wv = Normal(42100U + w_elems, w_elems, 1.2f);
+    ggml_tensor* tx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, dim, kHeads, kRows), xv);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, dim, kHeads), wv);
+    ggml_tensor* tn = Place(ggml_rms_norm(c(), tx, kRmsEps));
+    ggml_tensor* tm = Place(ggml_mul(c(), tn, tw));
+    ggml_tensor* tc = Place(kg::L2Clip(c(), tm, kThreshold, kClipEps));
+    ggml_tensor* ts = Place(ggml_scale(c(), tc, kPostScale));
+    std::array<ggml_tensor*, 4> chain{tn, tm, tc, ts};
+    std::array<const ggml_tensor*, 4> cchain{tn, tm, tc, ts};
+    ASSERT_TRUE(kg::CheckFusedL2Clip(cchain));
+    Launched(kg::RunFusedL2Clip(launch(), chain), "fused_l2_clip_full");
+    const auto got = Download(ts);
+
+    std::vector<double> want(elems, 0.0);
+    for (std::int64_t r = 0; r < kHeads * kRows; ++r) {
+      const std::int64_t h = r % kHeads;
+      double rms_ss = 0.0;
+      for (std::int64_t i = 0; i < dim; ++i) {
+        const double v = static_cast<double>(xv[static_cast<std::size_t>(r * dim + i)]);
+        rms_ss += v * v;
+      }
+      const double rms_inv = 1.0 / std::sqrt(rms_ss / static_cast<double>(dim) + kRmsEps);
+      std::vector<double> tmp(static_cast<std::size_t>(dim));
+      double ss = 0.0;
+      for (std::int64_t i = 0; i < dim; ++i) {
+        const double v = static_cast<double>(xv[static_cast<std::size_t>(r * dim + i)]) * rms_inv *
+                         static_cast<double>(wv[static_cast<std::size_t>(h * dim + i)]);
+        tmp[static_cast<std::size_t>(i)] = v;
+        ss += v * v;
+      }
+      const double inv = 1.0 / std::max(1.0, (std::sqrt(ss) + kClipEps) / kThreshold);
+      for (std::int64_t i = 0; i < dim; ++i) {
+        want[static_cast<std::size_t>(r * dim + i)] =
+            tmp[static_cast<std::size_t>(i)] * inv * kPostScale;
+      }
+    }
+    ExpectNmse(got, want, 1e-11, "fused_l2_clip_full");
+  }
+}
+
 }  // namespace

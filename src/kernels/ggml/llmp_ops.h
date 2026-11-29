@@ -331,6 +331,33 @@ ggml_tensor* L2Clip(ggml_context* context, ggml_tensor* x, float threshold, floa
 std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor* node);
 
+// llmp.fused_l2_clip: lowering fusion of optional unweighted ggml.rms_norm,
+// optional pre-clip ggml.mul (head/row weight), llmp.l2_clip, optional
+// post-clip ggml.scale (bias == 0), and optional post-clip per-row ggml.mul
+// ([1, 1, rows]) in one register pass with PDL.
+inline constexpr std::string_view kFusedL2ClipName = "llmp.fused_l2_clip";
+
+struct FusedL2ClipSpec {
+  const ggml_tensor* x = nullptr;
+  const ggml_tensor* head_weight = nullptr;
+  const ggml_tensor* row_scale = nullptr;
+  const ggml_tensor* out = nullptr;
+  std::int64_t weight_rows = 0;
+  std::int64_t heads = 1;
+  float threshold = 0.0F;
+  float eps = 0.0F;
+  float rms_eps = 0.0F;
+  float post_scale = 1.0F;
+  bool has_rms_norm = false;
+  bool has_post_scale = false;
+};
+
+std::expected<FusedL2ClipSpec, KernelFailure> ParseFusedL2Clip(
+    std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckFusedL2Clip(std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunFusedL2Clip(LaunchContext& launch,
+                                                  std::span<ggml_tensor* const> nodes);
+
 // llmp.relu2 (ir kRelu2): elementwise max(x, 0)^2 for packed F32.
 ggml_tensor* Relu2(ggml_context* context, ggml_tensor* x);
 std::expected<void, KernelFailure> CheckRelu2(const ggml_tensor* node);

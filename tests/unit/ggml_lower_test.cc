@@ -5060,4 +5060,59 @@ TEST(GgmlLowerTest, Track2CHBf16SiblingsPlansAndLowersToSingleStep) {
   }
 }
 
+TEST(GgmlLowerTest, Track2CQFusedL2ClipLowersToSingleStep) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+
+  // Case 1: Mul(q, q_scale) -> L2Clip(q)
+  // Case 2: RmsNorm(q) -> Mul(q, q_scale) -> L2Clip(q) -> Scale(q)
+  // Case 3: RmsNorm(k) -> L2Clip(k)
+  // Case 4: Mul(rel, rel_scale) -> L2Clip(rel) -> Mul(rel, tau [1, 1, rows])
+  for (const int mode : {1, 2, 3, 4}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const std::uint64_t dim = (mode == 4) ? 16 : 128;
+    const std::uint64_t heads = (mode == 3) ? 2 : 18;
+    const std::uint64_t rows = 4;
+    ir::TensorId t = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({dim, heads, rows})));
+    std::vector<co::StepWeight> weights;
+    if (mode == 2 || mode == 3) {
+      t = b.RmsNorm(t, 1e-6f);
+    }
+    if (mode == 1 || mode == 2 || mode == 4) {
+      const ir::WeightRef ref{.component = 1, .role = 1};
+      const auto w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({dim, heads})), ref);
+      weights.push_back(co::StepWeight{
+          .tensor = w, .ref = ref, .parts = {{"scale", llmp::format::PartRole::kData}}});
+      t = b.Mul(t, w);
+    }
+    t = b.Fused(ir::FusedKind::kL2Clip, std::array{t},
+                ir::L2ClipParams{.threshold = 22.627417f, .eps = 1e-6f})[0];
+    if (mode == 2) {
+      t = b.Scale(t, 0.08838835f);
+    }
+    if (mode == 4) {
+      const auto tau = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 1, rows})));
+      t = b.Mul(t, tau);
+    }
+    b.Output(t);
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), weights};
+    auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, Device());
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    const auto fused_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+      return s.implementation == kg::kFusedL2ClipName;
+    });
+    const auto clip_steps = std::ranges::count_if(
+        lowered->plan.steps, [&](const auto& s) { return s.implementation == kg::kL2ClipName; });
+    EXPECT_EQ(fused_steps, 1) << "mode=" << mode;
+    EXPECT_EQ(clip_steps, 0) << "mode=" << mode;
+  }
+}
+
 }  // namespace
