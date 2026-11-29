@@ -79,7 +79,7 @@ constexpr std::uint64_t kHostRequired = kCompiler + kRetained + kMetadata + kObs
 constexpr std::uint64_t kHost = ((kHostRequired + 2 * kMiB - 1) / (2 * kMiB)) * (2 * kMiB);
 static_assert(kCompiler + kRetained + kMetadata + kObservations <= kHost);
 static_assert(kNodes == 65536 && kTensors == 131072);
-static_assert(sizeof(llmp::ir::Node) <= 160 && sizeof(llmp::ir::TensorDesc) <= 160);
+static_assert(sizeof(llmp::ir::Node) <= 192 && sizeof(llmp::ir::TensorDesc) <= 160);
 static_assert(sizeof(pl::Selected) <= 128);
 static_assert(sizeof(llmp::kernels::ggml::PlanStep) <= 64);
 static_assert(sizeof(std::string) <= 32 && sizeof(en::SlotLifecycle::Range) <= 24);

@@ -685,6 +685,9 @@ constexpr std::array<Rule, 5> kBiasedAttnRules = {
      {.operand = 2, .encodings = kF32F16, .layouts = kDense},
      {.operand = 3, .encodings = kF32F16, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 2> kOwnerBiasedAttnRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 5> kStatelessAttnRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -1027,8 +1030,8 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
 
 bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 ||
-      q.k < 256 || (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
+  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 || q.k < 256 ||
+      (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
       p->accumulate != ir::Accumulate::kDefault || p->hint != ir::ProductHint::kNone ||
@@ -2473,6 +2476,114 @@ bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
   return true;
 }
 
+bool AcceptsOwnerBiasedAttn(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::OwnerBiasedAttnParams>(q);
+  const auto* queries = Operand(q, 0);
+  const auto* rel_arg = Operand(q, 1);
+  const auto* q_pos = Operand(q, 2);
+  const auto* row_sinks = Operand(q, 3);
+  const auto* rel_proj = Operand(q, 4);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !std::isfinite(p->scale) || !(p->scale > 0.0F) || p->owners < 2 ||
+      p->owners > ir::kOwnerBiasedAttnMax || !queries || !out) {
+    return false;
+  }
+  const bool has_rel = rel_arg != nullptr;
+  const bool has_sinks = row_sinks != nullptr;
+  const bool has_rel_proj = rel_proj != nullptr;
+  if ((q_pos != nullptr) != has_rel || (has_rel_proj && !has_rel) || (!has_rel && !has_sinks)) {
+    return false;
+  }
+  using Ne = std::array<std::uint64_t, 4>;
+  const std::uint64_t dim = queries->ne[0];
+  const std::uint64_t heads = queries->ne[1];
+  const std::uint64_t total_rows = queries->ne[2];
+  if (dim != 128 || heads == 0 || heads > 65535 || total_rows == 0 || total_rows > 16 ||
+      total_rows % p->owners != 0 || queries->ne[3] != 1 ||
+      out->ne != Ne{128 * heads, total_rows, 1, 1}) {
+    return false;
+  }
+  const std::uint64_t seg_rows = total_rows / p->owners;
+  auto aligned_strides = [](const ex::OperandFormat* op, std::uint64_t sz) {
+    if (!op->memory) return true;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (op->memory->nb[d] % sz != 0) return false;
+    }
+    return true;
+  };
+  if (queries->memory && (queries->memory->nb[0] != sizeof(float) ||
+                          queries->memory->nb[1] % 16 != 0 || queries->memory->nb[2] % 16 != 0)) {
+    return false;
+  }
+  if (out->memory && !PackedOf(out, sizeof(float))) return false;
+  if (has_rel) {
+    if (rel_arg->encoding != Encoding::kF32 || q_pos->encoding != Encoding::kI32 ||
+        rel_arg->ne[0] == 0 || rel_arg->ne[0] > static_cast<std::uint64_t>(INT32_MAX) ||
+        rel_arg->ne[1] != heads || rel_arg->ne[2] != total_rows || rel_arg->ne[3] != 1 ||
+        q_pos->ne != Ne{total_rows, 1, 1, 1} || !aligned_strides(rel_arg, 4) ||
+        !aligned_strides(q_pos, 4)) {
+      return false;
+    }
+    if (has_rel_proj) {
+      if (rel_proj->encoding != Encoding::kF32 || rel_proj->ne[0] != rel_arg->ne[0] ||
+          rel_proj->ne[0] > 256 || rel_proj->ne[1] == 0 ||
+          rel_proj->ne[1] > static_cast<std::uint64_t>(INT32_MAX) || rel_proj->ne[2] != 1 ||
+          rel_proj->ne[3] != 1 || !aligned_strides(rel_proj, 4)) {
+        return false;
+      }
+    }
+  }
+  if (has_sinks) {
+    if (row_sinks->encoding != Encoding::kF32 || row_sinks->ne != Ne{heads, total_rows, 1, 1} ||
+        !aligned_strides(row_sinks, 4)) {
+      return false;
+    }
+  }
+  const auto* k0 = Operand(q, 5);
+  const auto* m0 = Operand(q, static_cast<std::uint8_t>(5 + 2 * p->owners));
+  if (!k0 || !m0) return false;
+  if (k0->encoding != Encoding::kF16 && k0->encoding != Encoding::kF32) return false;
+  if (m0->encoding != Encoding::kF16 && m0->encoding != Encoding::kF32) return false;
+  const std::uint64_t kv_heads = k0->ne[2];
+  if (kv_heads == 0 || heads % kv_heads != 0) return false;
+  const std::uint64_t kv_sz = k0->encoding == Encoding::kF16 ? 2 : 4;
+  const std::uint64_t kv_vec_align = k0->encoding == Encoding::kF16 ? 8 : 16;
+  const std::uint64_t m_sz = m0->encoding == Encoding::kF16 ? 2 : 4;
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* ko = Operand(q, static_cast<std::uint8_t>(5 + o));
+    const auto* vo = Operand(q, static_cast<std::uint8_t>(5 + p->owners + o));
+    const auto* mo = Operand(q, static_cast<std::uint8_t>(5 + 2 * p->owners + o));
+    if (!ko || !vo || !mo) return false;
+    if (ko->encoding != k0->encoding || vo->encoding != k0->encoding ||
+        mo->encoding != m0->encoding) {
+      return false;
+    }
+    const std::uint64_t cells = ko->ne[1];
+    if (ko->ne[0] != 128 || cells == 0 || cells > static_cast<std::uint64_t>(INT32_MAX) ||
+        ko->ne[2] != kv_heads || ko->ne[3] != 1 || vo->ne != Ne{128, cells, kv_heads, 1} ||
+        mo->ne[0] != cells || mo->ne[1] < seg_rows || mo->ne[2] != 1 || mo->ne[3] != 1) {
+      return false;
+    }
+    if (ko->memory && (ko->memory->nb[0] != kv_sz || ko->memory->nb[1] % kv_vec_align != 0 ||
+                       ko->memory->nb[2] % kv_vec_align != 0)) {
+      return false;
+    }
+    if (vo->memory && (vo->memory->nb[0] != kv_sz || vo->memory->nb[1] % kv_vec_align != 0 ||
+                       vo->memory->nb[2] % kv_vec_align != 0)) {
+      return false;
+    }
+    if (mo->memory && (mo->memory->nb[0] != m_sz || !aligned_strides(mo, m_sz))) return false;
+    if (has_rel) {
+      const auto* cpo = Operand(q, static_cast<std::uint8_t>(5 + 3 * p->owners + o));
+      if (!cpo || cpo->encoding != Encoding::kI32 || cpo->ne != Ne{cells, 1, 1, 1} ||
+          !aligned_strides(cpo, 4)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool AcceptsAdd(const ex::CapabilityQuery& q) {
   const auto* a = Operand(q, 0);
   const auto* b = Operand(q, 1);
@@ -3397,11 +3508,10 @@ bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
          o->params.scale == format::AffineScale::kF16 ||
          o->params.scale == format::AffineScale::kF32) &&
         wide % o->params.group == 0 && (!o->memory || !o->memory->is_view);
-    const bool mxfp8_ok =
-        o->encoding == Encoding::kMxfp8 &&
-        (o->layout == Layout::kSplit || o->layout == Layout::kScaleAtoms) &&
-        wide % (o->layout == Layout::kScaleAtoms ? 128U : 32U) == 0 &&
-        (!o->memory || !o->memory->is_view);
+    const bool mxfp8_ok = o->encoding == Encoding::kMxfp8 &&
+                          (o->layout == Layout::kSplit || o->layout == Layout::kScaleAtoms) &&
+                          wide % (o->layout == Layout::kScaleAtoms ? 128U : 32U) == 0 &&
+                          (!o->memory || !o->memory->is_view);
     if (!bf16_ok && !affine_ok && !mxfp8_ok) return false;
   }
   if (combine &&
@@ -3447,8 +3557,8 @@ bool AcceptsHcCombine(const ex::CapabilityQuery& q) {
 }
 bool AcceptsPleMix(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::PleMixParams>(q);
-  if (!Built(q) || !p || !(p->eps > 0.0F) || !std::isfinite(p->eps) || p->conv < 2 || p->conv > 16 ||
-      p->dil < 1 || p->dil > 16 || p->owners < 1 || p->owners > ir::kPleOwnersMax)
+  if (!Built(q) || !p || !(p->eps > 0.0F) || !std::isfinite(p->eps) || p->conv < 2 ||
+      p->conv > 16 || p->dil < 1 || p->dil > 16 || p->owners < 1 || p->owners > ir::kPleOwnersMax)
     return false;
   const std::uint64_t width = Ne(q, 0, 0);
   const std::uint64_t hc = Ne(q, 0, 1);
@@ -6539,6 +6649,10 @@ const std::array kEntries = {
     Entry{kBiasedAttnName,
           Cap(F(FusedKind::kBiasedAttention), kBiasedAttnRules, &AcceptsBiasedAttn, true),
           "; fused biased attention (relative bias and/or row sinks) for F16/F32 K/V/mask"},
+    Entry{kOwnerBiasedAttnName,
+          Cap(F(FusedKind::kOwnerBiasedAttention), kOwnerBiasedAttnRules, &AcceptsOwnerBiasedAttn,
+              true),
+          "; grouped 2..4-owner D=128 biased attention decode (F16/F32 K/V/mask)"},
     Entry{kStatelessAttnName,
           Cap(F(FusedKind::kStatelessAttention), kStatelessAttnRules, &AcceptsStatelessAttn, true),
           "; fused packed variable-length stateless self-attention over per-row [start, end) "

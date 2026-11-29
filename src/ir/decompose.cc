@@ -1431,6 +1431,116 @@ Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
   return One(b.Cont(b.Permute(product, {0, 2, 1, 3})));
 }
 
+Outputs DecomposeOwnerBiasedAttention(D& d, const ParamBytes& params) {
+  if (!d.need(1, kMaxSources)) {
+    return {};
+  }
+  const auto p = Get<OwnerBiasedAttnParams>(params);
+  if (!d.check(p.owners >= 2 && p.owners <= kOwnerBiasedAttnMax && std::isfinite(p.scale) &&
+                   p.scale > 0.0f,
+               GraphError::kParams,
+               "owner_biased_attention requires 2..4 owners and finite positive scale")) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId q = d.s(0);
+  const TensorId rel_arg = d.s(1);
+  const TensorId q_pos = d.s(2);
+  const TensorId row_sinks = d.s(3);
+  const TensorId rel_proj = d.s(4);
+
+  const bool has_rel = rel_arg.valid();
+  const bool has_sinks = row_sinks.valid();
+  const bool has_rel_proj = rel_proj.valid();
+  const std::size_t expected_sources = 5 + (has_rel ? 4 : 3) * static_cast<std::size_t>(p.owners);
+  if (!d.check(q.valid() && q_pos.valid() == has_rel && (!has_rel_proj || has_rel) &&
+                   (has_rel || has_sinks) && d.count() == expected_sources,
+               GraphError::kArity, "owner_biased_attention source count mismatch")) {
+    return {};
+  }
+  const TensorDesc& qd = d.t(q);
+  const std::uint64_t dim = qd.ne(0);
+  const std::uint64_t heads = qd.ne(1);
+  const std::uint64_t total_rows = qd.ne(2);
+  if (!d.check(qd.format.encoding == format::Encoding::kF32 && qd.ne(3) == 1 && dim > 0 &&
+                   heads > 0 && total_rows > 0 && total_rows % p.owners == 0,
+               GraphError::kShape,
+               "owner_biased_attention expects q F32 [D, H, O*R] divisible by owners")) {
+    return {};
+  }
+  const std::uint64_t seg_rows = total_rows / p.owners;
+  if (!d.check(d.s(5).valid() && d.s(5 + p.owners).valid(), GraphError::kArity,
+               "owner_biased_attention requires valid k0 and v0")) {
+    return {};
+  }
+  const std::uint64_t vdim = d.t(d.s(5 + p.owners)).ne(0);
+  const std::uint64_t kv_heads = d.t(d.s(5)).ne(2);
+  if (has_rel) {
+    const TensorDesc& rd = d.t(rel_arg);
+    const TensorDesc& qpd = d.t(q_pos);
+    if (!d.check(rd.format.encoding == format::Encoding::kF32 && rd.ne(0) > 0 &&
+                     rd.ne(1) == heads && rd.ne(2) == total_rows && rd.ne(3) == 1 &&
+                     qpd.format.encoding == format::Encoding::kI32 && qpd.ne(0) == total_rows &&
+                     qpd.ne(1) == 1 && qpd.ne(2) == 1 && qpd.ne(3) == 1,
+                 GraphError::kShape, "owner_biased_attention rel_arg/q_pos shape mismatch")) {
+      return {};
+    }
+  }
+  if (has_sinks) {
+    const TensorDesc& sd = d.t(row_sinks);
+    if (!d.check(sd.format.encoding == format::Encoding::kF32 && sd.ne(0) == heads &&
+                     sd.ne(1) == total_rows && sd.ne(2) == 1 && sd.ne(3) == 1,
+                 GraphError::kShape, "owner_biased_attention row_sinks shape mismatch")) {
+      return {};
+    }
+  }
+
+  TensorId joined{};
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    const TensorId k_o = d.s(5 + o);
+    const TensorId v_o = d.s(5 + p.owners + o);
+    const TensorId mask_o = d.s(5 + 2 * p.owners + o);
+    const TensorId cpos_o = has_rel ? d.s(5 + 3 * p.owners + o) : TensorId{};
+    if (!d.check(k_o.valid() && v_o.valid() && mask_o.valid() && (!has_rel || cpos_o.valid()) &&
+                     d.t(k_o).ne(2) == kv_heads && d.t(v_o).ne(0) == vdim,
+                 GraphError::kShape, "owner_biased_attention per-owner operand mismatch")) {
+      return {};
+    }
+    const TensorId q_view =
+        b.View(q, S(dim, heads, seg_rows), Nb{qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * seg_rows},
+               std::uint64_t{o} * seg_rows * qd.nb[2]);
+    const TensorId q_o = b.Permute(q_view, {0, 2, 1, 3});
+    TensorId rel_o{};
+    TensorId qpos_o{};
+    if (has_rel) {
+      const TensorDesc& rd = d.t(rel_arg);
+      rel_o = b.View(rel_arg, S(rd.ne(0), heads, seg_rows),
+                     Nb{rd.nb[0], rd.nb[1], rd.nb[2], rd.nb[2] * seg_rows},
+                     std::uint64_t{o} * seg_rows * rd.nb[2]);
+      const TensorDesc& qpd = d.t(q_pos);
+      qpos_o =
+          b.View(q_pos, S(seg_rows),
+                 Nb{qpd.nb[0], qpd.nb[0] * seg_rows, qpd.nb[0] * seg_rows, qpd.nb[0] * seg_rows},
+                 std::uint64_t{o} * seg_rows * qpd.nb[0]);
+    }
+    TensorId sinks_o{};
+    if (has_sinks) {
+      const TensorDesc& sd = d.t(row_sinks);
+      sinks_o = b.View(row_sinks, S(heads, seg_rows),
+                       Nb{sd.nb[0], sd.nb[1], sd.nb[1] * seg_rows, sd.nb[1] * seg_rows},
+                       std::uint64_t{o} * seg_rows * sd.nb[1]);
+    }
+    const std::array<TensorId, 9> srcs{q_o,    k_o,    v_o,     mask_o,  rel_o,
+                                       qpos_o, cpos_o, sinks_o, rel_proj};
+    const std::size_t nsrc = has_rel_proj ? 9 : 8;
+    const TensorId att = b.Fused(FusedKind::kBiasedAttention, std::span(srcs).first(nsrc),
+                                 BiasedAttnParams{.scale = p.scale})[0];
+    const TensorId flat = b.Reshape(att, S(vdim * heads, seg_rows));
+    joined = joined.valid() ? b.Concat(joined, flat, 1) : flat;
+  }
+  return One(joined);
+}
+
 Outputs DecomposeSsmScan(D& d, const ParamBytes& /*params*/) {
   if (!d.need(6, 6)) {
     return {};
@@ -2928,9 +3038,9 @@ Outputs DecomposePleMix(D& d, const ParamBytes& params) {
   const TensorId s =
       b.Scale(b.SumRows(b.Mul(key, query)), 1.0F / std::sqrt(static_cast<float>(width)));
   const TensorId sign = b.Unary(s, UnaryFn::kSgn);
-  const TensorId magnitude = b.Unary(
-      b.Clamp(b.Unary(s, UnaryFn::kAbs), 1e-6F, std::numeric_limits<float>::infinity()),
-      UnaryFn::kSqrt);
+  const TensorId magnitude =
+      b.Unary(b.Clamp(b.Unary(s, UnaryFn::kAbs), 1e-6F, std::numeric_limits<float>::infinity()),
+              UnaryFn::kSqrt);
   const TensorId gate = b.Unary(b.Mul(sign, magnitude), UnaryFn::kSigmoid);
   const TensorId gated = b.Mul(v3, gate);
   TensorId normalized = grouped(b.Reshape(gated, S(hw, rows)), d.s(5));
@@ -2945,10 +3055,9 @@ Outputs DecomposePleMix(D& d, const ParamBytes& params) {
     const TensorId hist_state = d.s(8 + o);
     const TensorId history = b.Reshape(hist_state, S(hist, hw, 1));
     const TensorId mine =
-        owners == 1
-            ? x
-            : b.View(x, S(hw, n, 1), Nb{xt.nb[0], xt.nb[1], xt.nb[1] * n, xt.nb[1] * n},
-                     o * n * xt.nb[1]);
+        owners == 1 ? x
+                    : b.View(x, S(hw, n, 1), Nb{xt.nb[0], xt.nb[1], xt.nb[1] * n, xt.nb[1] * n},
+                             o * n * xt.nb[1]);
     const TensorId padded = b.Concat(history, b.Cont(b.Transpose(mine)), 0);
     if (!b.ok()) return {};
     const TensorDesc pt = d.t(padded);

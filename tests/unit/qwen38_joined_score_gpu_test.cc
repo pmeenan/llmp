@@ -130,9 +130,9 @@ constexpr std::uint64_t kFactoryHostBytes =
     ((kFactoryRequired + 2 * kMiB - 1) / (2 * kMiB)) * (2 * kMiB);
 static_assert(kFactoryRequired <= kFactoryHostBytes && kFactoryHostBytes <= kHostBytes);
 static_assert(ir::Graph::kMaxNodes == 65536 && ir::Graph::kMaxTensors == 131072);
-static_assert(sizeof(ir::Node) <= 160 && sizeof(ir::TensorDesc) <= 160);
+static_assert(sizeof(ir::Node) <= 192 && sizeof(ir::TensorDesc) <= 160);
 static_assert(sizeof(pl::Selected) <= 128);
-static_assert(ir::kMaxSources == 11 && ir::kMaxOutputs == 4);
+static_assert(ir::kMaxSources == 21 && ir::kMaxOutputs == 4);
 static_assert(sizeof(llmp::kernels::ggml::PlanStep) <= 64);
 static_assert(sizeof(std::string) <= 32 && sizeof(en::SlotLifecycle::Range) <= 24);
 static_assert(kShapes * (4096 * (32 + 129) + 64 * 1024) + 2 * 8 * kMiB +

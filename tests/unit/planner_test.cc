@@ -6837,7 +6837,8 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesMultiOwnerConcatTree) {
   implementations.push_back(std::move(mm_bf16));
   const auto registry = Registry(std::move(implementations));
   constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
-  for (const std::size_t owners : {std::size_t{2}, std::size_t{4}, std::size_t{6}, std::size_t{9}}) {
+  for (const std::size_t owners :
+       {std::size_t{2}, std::size_t{4}, std::size_t{6}, std::size_t{9}}) {
     SCOPED_TRACE(std::format("owners {}", owners));
     ir::Builder b;
     const TensorId w = b.Weight(F32({4, ch}), W(0));
@@ -6858,11 +6859,11 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesMultiOwnerConcatTree) {
           b.State(F32({3 * ch, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>(2 * s)});
       const TensorId state = b.State(
           F32({d * d * hv, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * s) + 1)});
-      const ir::Outputs ran = b.Fused(
-          FusedKind::kGdnChunk,
-          std::array{r, history, w, gate, beta, b.Reshape(state, ir::ShapeOf({d, d, hv, 1})), zin,
-                     nw},
-          cp);
+      const ir::Outputs ran =
+          b.Fused(FusedKind::kGdnChunk,
+                  std::array{r, history, w, gate, beta,
+                             b.Reshape(state, ir::ShapeOf({d, d, hv, 1})), zin, nw},
+                  cp);
       flats.push_back(b.Reshape(ran[0], ir::ShapeOf({d * hv, n})));
       b.Output(ran[1]);
     }
@@ -8443,9 +8444,8 @@ TEST(PlannerPatternCoverageTest, GroupedGluTakesOnlyBothRoutedProductsOfOneInput
 // kMatMulIdGlu accepts the 5-source form and falling back to moe_glu otherwise.
 TEST(PlannerPatternCoverageTest, GroupedGluMatchesScaledUngatedRelu2WithBf16Output) {
   auto id_cap = Any(ir::Primitive(Op::kMatMulId));
-  id_cap.product_arithmetic = +[](const ex::CapabilityQuery&) {
-    return ir::ProductArithmetic::kBf16F32;
-  };
+  id_cap.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBf16F32; };
   auto fused_cap = Any(ir::Fused(FusedKind::kMatMulIdGlu));
   fused_cap.shape.min_rows = 17;
   auto moe_glu_cap = Any(ir::Fused(FusedKind::kMoeGlu));
@@ -9661,7 +9661,8 @@ TEST(PlannerPatternCoverageTest, SsmOwnersChunksCohortsPastMaxOwners) {
       auto graph = Finish(b);
 
       const SelectionView view(registry, kDevice, Policy{}, false, false);
-      auto planned = ApplyPatternTable(std::span(FindPattern("ssm_owners"), 1), graph, view, nullptr);
+      auto planned =
+          ApplyPatternTable(std::span(FindPattern("ssm_owners"), 1), graph, view, nullptr);
       ASSERT_TRUE(planned) << planned.error().detail;
       std::vector<std::uint32_t> conv_chunks;
       std::vector<std::uint32_t> scan_chunks;
@@ -9938,6 +9939,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant"},
       {"ple_mix", "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner",
        "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
+      {"owner_biased_attention", "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners",
+       "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -10022,6 +10025,7 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
       {"ple_mix", "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
+      {"owner_biased_attention", "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners"},
   };
   std::vector<std::string> tests;
   const auto* unit = ::testing::UnitTest::GetInstance();
@@ -10918,13 +10922,11 @@ TEST(PlannerPatternTest, HyperConnectionPrepAndFoldInputsFireOnAffineRank16) {
   const TensorId xn = b.Mul(b.Reshape(rms, ir::ShapeOf({hw, rows})), norm);
   const TensorId inject_out = b.MatMul(w_inject, xn);
   const TensorId low = b.Unary(b.Scale(b.MatMul(w_down, xn), 0.25F), ir::UnaryFn::kSilu);
-  const TensorId gated =
-      b.Reshape(b.Mul(xn, b.Unary(b.MatMul(w_up, low), ir::UnaryFn::kSigmoid)),
-                ir::ShapeOf({width, hc, rows}));
+  const TensorId gated = b.Reshape(b.Mul(xn, b.Unary(b.MatMul(w_up, low), ir::UnaryFn::kSigmoid)),
+                                   ir::ShapeOf({width, hc, rows}));
   const std::uint64_t row_bytes = 4 * hw;
-  const TensorId s0 = b.Cont(
-      b.View(gated, ir::ShapeOf({width, rows}), {4, row_bytes, row_bytes * rows, row_bytes * rows},
-             0));
+  const TensorId s0 = b.Cont(b.View(gated, ir::ShapeOf({width, rows}),
+                                    {4, row_bytes, row_bytes * rows, row_bytes * rows}, 0));
   TensorId sum = s0;
   for (std::uint64_t h = 1; h < hc; ++h) {
     const TensorId sh = b.View(gated, ir::ShapeOf({width, rows}),
@@ -10939,8 +10941,8 @@ TEST(PlannerPatternTest, HyperConnectionPrepAndFoldInputsFireOnAffineRank16) {
   b.Output(b.Add(q_out, ffn_out));
 
   const auto g = Finish(b);
-  const auto policy = FixtureNumericalPolicy(
-      g, {}, std::array{NumericalChange::kBf16HyperConnectionIntermediates});
+  const auto policy =
+      FixtureNumericalPolicy(g, {}, std::array{NumericalChange::kBf16HyperConnectionIntermediates});
   const auto planned = PlanOf(g.Clone(), registry, policy);
   ASSERT_EQ(std::ranges::count(planned.applied, "hc_prep", &Applied::pattern), 1);
   ASSERT_GE(std::ranges::count(planned.applied, "hc_fold_inputs", &Applied::pattern), 2);
@@ -11003,8 +11005,8 @@ TEST(PlannerPatternTest, PleMixFusionMatchesSingleAndMultiOwner) {
       t = b.Mul(t, w);
       return b.Reshape(t, ir::ShapeOf({width, hc, rows}));
     };
-    const TensorId v3 = b.Repeat(b.Reshape(value, ir::ShapeOf({width, 1, rows})),
-                                 ir::ShapeOf({width, hc, rows}));
+    const TensorId v3 =
+        b.Repeat(b.Reshape(value, ir::ShapeOf({width, 1, rows})), ir::ShapeOf({width, hc, rows}));
     const TensorId key = grouped(key_raw, norm_key);
     const TensorId query = grouped(residual, norm_query);
     const TensorId s =
@@ -11025,20 +11027,19 @@ TEST(PlannerPatternTest, PleMixFusionMatchesSingleAndMultiOwner) {
       const TensorId mine =
           owners == 1 ? x
                       : b.View(x, ir::ShapeOf({hw, n, 1}),
-                               {xt.nb[0], xt.nb[1], xt.nb[1] * n, xt.nb[1] * n},
-                               o * n * xt.nb[1]);
+                               {xt.nb[0], xt.nb[1], xt.nb[1] * n, xt.nb[1] * n}, o * n * xt.nb[1]);
       const TensorId padded = b.Concat(h_views[o], b.Cont(b.Transpose(mine)), 0);
       const ir::TensorDesc pt = b.tensor(padded);
-      const TensorId tail = b.View(padded, ir::ShapeOf({hist, hw, 1}),
-                                   {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
-                                   (pt.ne(0) - hist) * pt.nb[0]);
+      const TensorId tail =
+          b.View(padded, ir::ShapeOf({hist, hw, 1}), {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
+                 (pt.ne(0) - hist) * pt.nb[0]);
       b.CacheStore(h_states[o], b.Reshape(b.Cont(tail), ir::ShapeOf({hist * hw, 1})), idx);
       TensorId sum{};
       for (std::uint64_t k = 0; k < conv; ++k) {
         const std::uint64_t start = hist - ((conv - 1 - k) * dil);
-        const TensorId shifted = b.Cont(b.Transpose(b.View(
-            padded, ir::ShapeOf({n, hw, 1}), {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
-            start * pt.nb[0])));
+        const TensorId shifted =
+            b.Cont(b.Transpose(b.View(padded, ir::ShapeOf({n, hw, 1}),
+                                      {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]}, start * pt.nb[0])));
         const TensorId wk = b.Reshape(
             b.Cont(b.View(conv_w, ir::ShapeOf({1, hw}),
                           {cwd.nb[0], cwd.nb[1], cwd.nb[1] * hw, cwd.nb[1] * hw}, k * cwd.nb[0])),
@@ -11068,11 +11069,118 @@ TEST(PlannerPatternTest, PleMixFusionMatchesSingleAndMultiOwner) {
     const TensorId res = b.Input(F32({64, 4, 2}));
     const TensorId key_raw = b.Input(F32({256, 2}));
     const TensorId value = b.Input(F32({64, 2}));
-    b.Output(b.Add(res, b.Add(b.Repeat(b.Reshape(value, ir::ShapeOf({64, 1, 2})),
-                                       ir::ShapeOf({64, 4, 2})),
-                              b.Reshape(key_raw, ir::ShapeOf({64, 4, 2})))));
+    b.Output(b.Add(
+        res, b.Add(b.Repeat(b.Reshape(value, ir::ShapeOf({64, 1, 2})), ir::ShapeOf({64, 4, 2})),
+                   b.Reshape(key_raw, ir::ShapeOf({64, 4, 2})))));
     const auto bad = Finish(b);
     CheckRegisteredRewrite("ple_mix", bad, registry, false);
+  }
+}
+
+TEST(PlannerTest, OwnerBiasedAttentionMatchesTwoAndFourOwners) {
+  const auto registry = Registry({
+      Fake("test.biased", Any(ir::Fused(FusedKind::kBiasedAttention))),
+      Fake("test.owner_biased", Any(ir::Fused(FusedKind::kOwnerBiasedAttention))),
+  });
+  for (const std::uint64_t owners : {std::uint64_t{2}, std::uint64_t{4}}) {
+    constexpr std::uint64_t kDim = 128;
+    constexpr std::uint64_t kHeads = 16;
+    constexpr std::uint64_t kKvHeads = 4;
+    constexpr std::uint64_t kSegRows = 1;
+    constexpr std::uint64_t kRelDim = 16;
+    constexpr std::uint64_t kRelExtent = 64;
+    const std::uint64_t total_rows = owners * kSegRows;
+    const std::array<std::uint64_t, 4> cells = {256, 2048, 512, 1536};
+
+    ir::Builder b;
+    const TensorId q = b.Input(F32({kDim, kHeads, total_rows}));
+    const TensorId rel_states = b.Input(F32({kRelDim, kHeads, total_rows}));
+    const TensorId q_pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({total_rows})));
+    const TensorId row_sinks = b.Input(F32({kHeads, total_rows}));
+    const TensorId rel_proj = b.Input(F32({kRelDim, kRelExtent}));
+
+    const ir::TensorDesc qd = b.tensor(q);
+    const ir::TensorDesc rd = b.tensor(rel_states);
+    const ir::TensorDesc qpd = b.tensor(q_pos);
+    const ir::TensorDesc sd = b.tensor(row_sinks);
+    TensorId joined{};
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      const std::uint64_t c = cells[o];
+      const TensorId k_o = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kDim, c, kKvHeads})));
+      const TensorId v_o = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kDim, c, kKvHeads})));
+      const TensorId m_o = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({c, kSegRows})));
+      const TensorId cp_o = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({c})));
+
+      const TensorId q_view =
+          b.View(q, ir::ShapeOf({kDim, kHeads, kSegRows}),
+                 {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * kSegRows}, o * kSegRows * qd.nb[2]);
+      const TensorId q_o = b.Permute(q_view, {0, 2, 1, 3});
+      const TensorId rel_o =
+          b.View(rel_states, ir::ShapeOf({kRelDim, kHeads, kSegRows}),
+                 {rd.nb[0], rd.nb[1], rd.nb[2], rd.nb[2] * kSegRows}, o * kSegRows * rd.nb[2]);
+      const TensorId qp_o =
+          b.View(q_pos, ir::ShapeOf({kSegRows}),
+                 {qpd.nb[0], qpd.nb[0] * kSegRows, qpd.nb[0] * kSegRows, qpd.nb[0] * kSegRows},
+                 o * kSegRows * qpd.nb[0]);
+      const TensorId rs_o = b.View(row_sinks, ir::ShapeOf({kHeads, kSegRows}),
+                                   {sd.nb[0], sd.nb[1], sd.nb[1] * kSegRows, sd.nb[1] * kSegRows},
+                                   o * kSegRows * sd.nb[1]);
+      const std::array<TensorId, 9> srcs{q_o, k_o, v_o, m_o, rel_o, qp_o, cp_o, rs_o, rel_proj};
+      const TensorId att =
+          b.Fused(FusedKind::kBiasedAttention, srcs, ir::BiasedAttnParams{.scale = 0.08838835F})[0];
+      const TensorId flat = b.Reshape(att, ir::ShapeOf({kDim * kHeads, kSegRows}));
+      joined = joined.valid() ? b.Concat(joined, flat, 1) : flat;
+    }
+    b.Output(joined);
+
+    const auto g = Finish(b);
+    const auto planned = PlanOf(g.Clone(), registry);
+    ASSERT_EQ(std::ranges::count(planned.applied, "owner_biased_attention", &Applied::pattern), 1)
+        << "owners=" << owners;
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kOwnerBiasedAttention),
+                                 &ir::Node::key),
+              1);
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kBiasedAttention),
+                                 &ir::Node::key),
+              0);
+    EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kConcat), &ir::Node::key),
+              0);
+    EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+    CheckMatcherRewrites("owner_biased_attention", g, registry);
+  }
+  // Refusal control: mismatched scale across owners refuses owner_biased_attention.
+  {
+    constexpr std::uint64_t kDim = 128;
+    constexpr std::uint64_t kHeads = 16;
+    constexpr std::uint64_t kKvHeads = 4;
+    constexpr std::uint64_t kSegRows = 1;
+    ir::Builder b;
+    const TensorId q = b.Input(F32({kDim, kHeads, 2}));
+    const TensorId row_sinks = b.Input(F32({kHeads, 2}));
+    const ir::TensorDesc qd = b.tensor(q);
+    const ir::TensorDesc sd = b.tensor(row_sinks);
+    TensorId joined{};
+    for (std::uint64_t o = 0; o < 2; ++o) {
+      const TensorId k_o = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kDim, 256, kKvHeads})));
+      const TensorId v_o = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kDim, 256, kKvHeads})));
+      const TensorId m_o = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({256, kSegRows})));
+      const TensorId q_view =
+          b.View(q, ir::ShapeOf({kDim, kHeads, kSegRows}),
+                 {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * kSegRows}, o * kSegRows * qd.nb[2]);
+      const TensorId q_o = b.Permute(q_view, {0, 2, 1, 3});
+      const TensorId rs_o = b.View(row_sinks, ir::ShapeOf({kHeads, kSegRows}),
+                                   {sd.nb[0], sd.nb[1], sd.nb[1] * kSegRows, sd.nb[1] * kSegRows},
+                                   o * kSegRows * sd.nb[1]);
+      const std::array<TensorId, 8> srcs{q_o,        k_o,        v_o,        m_o,
+                                         TensorId{}, TensorId{}, TensorId{}, rs_o};
+      const TensorId att = b.Fused(FusedKind::kBiasedAttention, srcs,
+                                   ir::BiasedAttnParams{.scale = o == 0 ? 0.08838835F : 0.125F})[0];
+      const TensorId flat = b.Reshape(att, ir::ShapeOf({kDim * kHeads, kSegRows}));
+      joined = joined.valid() ? b.Concat(joined, flat, 1) : flat;
+    }
+    b.Output(joined);
+    const auto bad = Finish(b);
+    CheckRegisteredRewrite("owner_biased_attention", bad, registry, false);
   }
 }
 

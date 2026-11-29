@@ -84,7 +84,7 @@ constexpr std::uint64_t kCompilerMinimum = 3584 * kMiB;
 constexpr std::uint64_t kResults = 128 * kMiB;
 static_assert(sizeof(void*) == 8 && sizeof(std::string) <= 32 && sizeof(std::vector<void*>) <= 24);
 static_assert(llmp::ir::Graph::kMaxNodes == 65536 && llmp::ir::Graph::kMaxTensors == 131072);
-static_assert(sizeof(llmp::ir::Node) <= 160 && sizeof(llmp::ir::TensorDesc) <= 160);
+static_assert(sizeof(llmp::ir::Node) <= 192 && sizeof(llmp::ir::TensorDesc) <= 160);
 static_assert(sizeof(llmp::ir::Binding) <= 24 && sizeof(llmp::format::TensorFormat) <= 72);
 static_assert(sizeof(llmp::planner::Selected) <= 128);
 static_assert(sizeof(llmp::planner::Match) + sizeof(void*) <= 256);
@@ -98,7 +98,7 @@ static_assert(sizeof(llmp::execution::OperandMemory) <= 48 &&
               sizeof(llmp::execution::CapabilityQuery) <= 256);
 static_assert(sizeof(llmp::ir::WeightRef) <= 16 && sizeof(llmp::ir::StateRef) <= 16);
 static_assert(llmp::execution::Registry::kMaxImplementations == 1024);
-static_assert(llmp::ir::kMaxSources == 11 && llmp::ir::kMaxOutputs == 4);
+static_assert(llmp::ir::kMaxSources == 21 && llmp::ir::kMaxOutputs == 4);
 // Inherited hard-cap compiler peak plus the source-inventoried serving
 // owners below. The fixture fingerprints are checked before either arm;
 // this fixed allowance is not a general arbitrary-artifact memory claim.

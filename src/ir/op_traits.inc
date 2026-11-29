@@ -679,6 +679,13 @@ LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 3, InferFused, Val
 LLMP_FUSED(kBiasedAttention, "biased_attention", sizeof(BiasedAttnParams), 4, 9, InferFused,
            ValidateBiasedAttention, kFixed, kWhole, true, DecomposeBiasedAttention, kDecomposition,
            0, -1, -1)
+// (q [D, H, O*R], rel_arg? [E|Dr, H, O*R], q_pos? [O*R], row_sinks? [H, O*R],
+// rel_proj? [Dr, E], k0..k_{O-1}, v0..v_{O-1}, mask0..mask_{O-1}[, cell_pos0..cell_pos_{O-1}]):
+// OwnerBiasedAttnParams: 2..4 equal-row owners of biased segment attention
+// joined along axis 1 into F32 [Dv * H, O * R].
+LLMP_FUSED(kOwnerBiasedAttention, "owner_biased_attention", sizeof(OwnerBiasedAttnParams), 1, 21,
+           InferFused, ValidateOwnerBiasedAttention, kFixed, kWhole, true,
+           DecomposeOwnerBiasedAttention, kDecomposition, 0, -1, -1)
 // (r [W, S, R], v0 [W, R], ...): WriteSlotsParams: replace `count` (1..7)
 // slots of r with [W, R] values in one pass (last write wins): [W, S, R] F32.
 LLMP_FUSED(kWriteSlots, "write_slots", sizeof(WriteSlotsParams), 2, 8, InferFused,

@@ -21,11 +21,13 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <expected>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "base/bytes.h"
@@ -377,9 +379,10 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
     int cp_lane = -1;
     unsigned rel_mask = 0U;
     if (has_rel) {
-      cp_lane = c_lane < c_end ? p.cell_pos[static_cast<std::int64_t>(c_lane) * p.cell_pos_stride]
-                               : -1;
-      const std::int64_t d_lane = static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
+      cp_lane =
+          c_lane < c_end ? p.cell_pos[static_cast<std::int64_t>(c_lane) * p.cell_pos_stride] : -1;
+      const std::int64_t d_lane =
+          static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
       rel_mask = __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < p.rel_extent);
     }
 
@@ -696,6 +699,455 @@ void LaunchDecodeOrGeneric(const KernelArgs& args, bool fast_128, int gqa, cudaS
   }
 }
 
+constexpr int kMaxBiasedOwners = 4;
+
+struct OwnerKernelArgs {
+  const float* q[kMaxBiasedOwners] = {};
+  const void* k[kMaxBiasedOwners] = {};
+  const void* v[kMaxBiasedOwners] = {};
+  const void* mask[kMaxBiasedOwners] = {};
+  const float* rel_table[kMaxBiasedOwners] = {};
+  const std::int32_t* q_pos[kMaxBiasedOwners] = {};
+  const std::int32_t* cell_pos[kMaxBiasedOwners] = {};
+  const float* row_sinks[kMaxBiasedOwners] = {};
+  const float* rel_proj = nullptr;
+  float* out = nullptr;
+  float* partials = nullptr;
+  std::int64_t q_row[kMaxBiasedOwners] = {};
+  std::int64_t q_head[kMaxBiasedOwners] = {};
+  std::int64_t k_cell[kMaxBiasedOwners] = {};
+  std::int64_t k_head[kMaxBiasedOwners] = {};
+  std::int64_t v_cell[kMaxBiasedOwners] = {};
+  std::int64_t v_head[kMaxBiasedOwners] = {};
+  std::int64_t mask_row[kMaxBiasedOwners] = {};
+  std::int64_t rel_dist[kMaxBiasedOwners] = {};
+  std::int64_t rel_head[kMaxBiasedOwners] = {};
+  std::int64_t rel_row[kMaxBiasedOwners] = {};
+  std::int64_t q_pos_stride[kMaxBiasedOwners] = {};
+  std::int64_t cell_pos_stride[kMaxBiasedOwners] = {};
+  std::int64_t sink_head[kMaxBiasedOwners] = {};
+  std::int64_t sink_row[kMaxBiasedOwners] = {};
+  std::int64_t partial_slot_base[kMaxBiasedOwners] = {};
+  std::int64_t rel_proj_dim = 0;
+  std::int64_t rel_proj_extent = 0;
+  std::int64_t out_head = 0;
+  std::int64_t out_row = 0;
+  int cells[kMaxBiasedOwners] = {};
+  int splits[kMaxBiasedOwners] = {};
+  int owners = 0;
+  int seg_rows = 0;
+  int heads = 0;
+  int kv_heads = 0;
+  int rel_extent = 0;
+  int rel_dim = 0;
+  float scale = 1.0f;
+};
+
+template <typename KvT, typename MaskT, int kGqa>
+__global__ void __launch_bounds__(kDecodeWarps * 32)
+    BiasedAttnOwnerDecode128Kernel(const __grid_constant__ OwnerKernelArgs p) {
+  ggml_cuda_pdl_sync();
+  const int split = static_cast<int>(blockIdx.x);
+  const int group_idx = static_cast<int>(blockIdx.y);
+  const int head0 = group_idx * kGqa;
+  const int global_row = static_cast<int>(blockIdx.z);
+  const int o = global_row / p.seg_rows;
+  const int row = global_row - o * p.seg_rows;
+  const int o_splits = p.splits[o];
+  if (split >= o_splits) {
+    ggml_cuda_pdl_lc();
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int kv_head = head0 / (p.heads / p.kv_heads);
+
+  const float* q_base = p.q[o];
+  const std::int64_t q_row_s = p.q_row[o];
+  const std::int64_t q_head_s = p.q_head[o];
+  float4 q4[kGqa];
+#pragma unroll
+  for (int g = 0; g < kGqa; ++g) {
+    const float* q_ptr = q_base + static_cast<std::int64_t>(row) * q_row_s +
+                         static_cast<std::int64_t>(head0 + g) * q_head_s;
+    float4 v = reinterpret_cast<const float4*>(q_ptr)[lane];
+    v.x *= p.scale;
+    v.y *= p.scale;
+    v.z *= p.scale;
+    v.w *= p.scale;
+    q4[g] = v;
+  }
+
+  const std::int64_t k_cell_s = p.k_cell[o];
+  const std::int64_t v_cell_s = p.v_cell[o];
+  const auto* k_head_ptr =
+      static_cast<const KvT*>(p.k[o]) + static_cast<std::int64_t>(kv_head) * p.k_head[o];
+  const auto* v_head_ptr =
+      static_cast<const KvT*>(p.v[o]) + static_cast<std::int64_t>(kv_head) * p.v_head[o];
+  const auto* mask_row_ptr =
+      static_cast<const MaskT*>(p.mask[o]) + static_cast<std::int64_t>(row) * p.mask_row[o];
+
+  const float* rel_table_o = p.rel_table[o];
+  const bool has_rel = rel_table_o != nullptr;
+  const bool has_rel_proj = p.rel_proj != nullptr;
+  const std::int64_t rel_dist_s = p.rel_dist[o];
+  const std::int64_t rel_head_s = p.rel_head[o];
+  const std::int64_t rel_row_s = p.rel_row[o];
+  const std::int32_t* cell_pos_o = p.cell_pos[o];
+  const std::int64_t cell_pos_stride_s = p.cell_pos_stride[o];
+  const int qpos = has_rel ? p.q_pos[o][static_cast<std::int64_t>(row) * p.q_pos_stride[o]] : 0;
+  const float* rel_base[kGqa];
+  float rel_s[kGqa];
+#pragma unroll
+  for (int g = 0; g < kGqa; ++g) {
+    rel_base[g] = has_rel ? rel_table_o + static_cast<std::int64_t>(head0 + g) * rel_head_s +
+                                static_cast<std::int64_t>(row) * rel_row_s
+                          : nullptr;
+    rel_s[g] = (has_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim)
+                   ? rel_base[g][static_cast<std::int64_t>(lane) * rel_dist_s]
+                   : 0.0f;
+  }
+
+  const int o_cells = p.cells[o];
+  const int c_start = static_cast<int>((static_cast<std::int64_t>(o_cells) * split) / o_splits);
+  const int c_end = static_cast<int>((static_cast<std::int64_t>(o_cells) * (split + 1)) / o_splits);
+
+  float row_max[kGqa];
+  float row_sum[kGqa];
+  float4 acc[kGqa];
+#pragma unroll
+  for (int g = 0; g < kGqa; ++g) {
+    row_max[g] = -INFINITY;
+    row_sum[g] = 0.0f;
+    acc[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  auto accum_no_rel = [&](const float4 k4, const float4 v4, const float m_val) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
+      dot = WarpSum(dot);
+      const float score = dot + m_val;
+      if (isfinite(score)) {
+        if (score > row_max[g]) {
+          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
+          row_max[g] = score;
+          row_sum[g] = row_sum[g] * rescale + 1.0f;
+          acc[g].x = acc[g].x * rescale + v4.x;
+          acc[g].y = acc[g].y * rescale + v4.y;
+          acc[g].z = acc[g].z * rescale + v4.z;
+          acc[g].w = acc[g].w * rescale + v4.w;
+        } else {
+          const float prob = __expf(score - row_max[g]);
+          row_sum[g] += prob;
+          acc[g].x += prob * v4.x;
+          acc[g].y += prob * v4.y;
+          acc[g].z += prob * v4.z;
+          acc[g].w += prob * v4.w;
+        }
+      }
+    }
+  };
+
+  auto accum_with_rel = [&](const float4 k4, const float4 v4, const float m_val, const bool in_rel,
+                            const std::int64_t dist) {
+    float rp_lane = 0.0f;
+    if (in_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim) {
+      rp_lane = __ldg(p.rel_proj + dist * p.rel_proj_extent +
+                      static_cast<std::int64_t>(lane) * p.rel_proj_dim);
+    }
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+      float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
+      if (in_rel && has_rel_proj) {
+        if (p.rel_dim <= 32) {
+          dot += rel_s[g] * rp_lane;
+        } else {
+          for (int k = lane; k < p.rel_dim; k += 32) {
+            dot += rel_base[g][static_cast<std::int64_t>(k) * rel_dist_s] *
+                   __ldg(p.rel_proj + dist * p.rel_proj_extent +
+                         static_cast<std::int64_t>(k) * p.rel_proj_dim);
+          }
+        }
+      }
+      dot = WarpSum(dot);
+      float score = dot + m_val;
+      if (in_rel && !has_rel_proj) score += rel_base[g][dist * rel_dist_s];
+      if (isfinite(score)) {
+        if (score > row_max[g]) {
+          const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
+          row_max[g] = score;
+          row_sum[g] = row_sum[g] * rescale + 1.0f;
+          acc[g].x = acc[g].x * rescale + v4.x;
+          acc[g].y = acc[g].y * rescale + v4.y;
+          acc[g].z = acc[g].z * rescale + v4.z;
+          acc[g].w = acc[g].w * rescale + v4.w;
+        } else {
+          const float prob = __expf(score - row_max[g]);
+          row_sum[g] += prob;
+          acc[g].x += prob * v4.x;
+          acc[g].y += prob * v4.y;
+          acc[g].z += prob * v4.z;
+          acc[g].w += prob * v4.w;
+        }
+      }
+    }
+  };
+
+  for (int c0 = c_start + warp * 32; c0 < c_end; c0 += kDecodeWarps * 32) {
+    const int c_lane = c0 + lane;
+    const float m_lane = c_lane < c_end ? LoadScalar(mask_row_ptr + c_lane) : -INFINITY;
+    unsigned active = __ballot_sync(0xffffffffu, isfinite(m_lane));
+    if (active == 0U) continue;
+
+    int cp_lane = -1;
+    unsigned rel_mask = 0U;
+    if (has_rel) {
+      cp_lane =
+          c_lane < c_end ? cell_pos_o[static_cast<std::int64_t>(c_lane) * cell_pos_stride_s] : -1;
+      const std::int64_t d_lane =
+          static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
+      rel_mask = __ballot_sync(0xffffffffu, cp_lane >= 0 && d_lane >= 0 && d_lane < p.rel_extent);
+    }
+
+    if (~active == 0U && rel_mask == 0U) {
+      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s, lane);
+      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s, lane);
+      for (int bit = 0; bit < 32; ++bit) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
+        float4 k4_nxt;
+        float4 v4_nxt;
+        if (bit + 1 < 32) {
+          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * k_cell_s, lane);
+          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * v_cell_s, lane);
+        }
+        accum_no_rel(k4_cur, v4_cur, m_val);
+        if (bit + 1 < 32) {
+          k4_cur = k4_nxt;
+          v4_cur = v4_nxt;
+        }
+      }
+    } else if (~active == 0U) {
+      float4 k4_cur = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0) * k_cell_s, lane);
+      float4 v4_cur = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0) * v_cell_s, lane);
+      for (int bit = 0; bit < 32; ++bit) {
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
+        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
+        const std::int64_t dist =
+            in_rel ? (static_cast<std::int64_t>(qpos) -
+                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
+                   : -1;
+        float4 k4_nxt;
+        float4 v4_nxt;
+        if (bit + 1 < 32) {
+          k4_nxt = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * k_cell_s, lane);
+          v4_nxt = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c0 + bit + 1) * v_cell_s, lane);
+        }
+        accum_with_rel(k4_cur, v4_cur, m_val, in_rel, dist);
+        if (bit + 1 < 32) {
+          k4_cur = k4_nxt;
+          v4_cur = v4_nxt;
+        }
+      }
+    } else {
+      while (active != 0U) {
+        const int bit = __ffs(static_cast<int>(active)) - 1;
+        active &= (active - 1U);
+        const int c = c0 + bit;
+        const float m_val = __shfl_sync(0xffffffffu, m_lane, bit);
+        const float4 k4 = LoadVec4(k_head_ptr + static_cast<std::int64_t>(c) * k_cell_s, lane);
+        const float4 v4 = LoadVec4(v_head_ptr + static_cast<std::int64_t>(c) * v_cell_s, lane);
+        const bool in_rel = ((rel_mask >> bit) & 1U) != 0U;
+        const std::int64_t dist =
+            in_rel ? (static_cast<std::int64_t>(qpos) -
+                      static_cast<std::int64_t>(__shfl_sync(0xffffffffu, cp_lane, bit)))
+                   : -1;
+        if (in_rel) {
+          accum_with_rel(k4, v4, m_val, true, dist);
+        } else {
+          accum_no_rel(k4, v4, m_val);
+        }
+      }
+    }
+  }
+
+  __shared__ float s_max[kDecodeWarps][kGqa];
+  __shared__ float s_sum[kDecodeWarps][kGqa];
+  __shared__ float4 s_acc[kDecodeWarps][kGqa][32];
+
+#pragma unroll
+  for (int g = 0; g < kGqa; ++g) {
+    if (lane == 0) {
+      s_max[warp][g] = row_max[g];
+      s_sum[warp][g] = row_sum[g];
+    }
+    s_acc[warp][g][lane] = acc[g];
+  }
+  __syncthreads();
+
+  if (warp != 0) return;
+
+  const float* row_sinks_o = p.row_sinks[o];
+  const std::int64_t sink_head_s = p.sink_head[o];
+  const std::int64_t sink_row_s = p.sink_row[o];
+  const std::int64_t partial_base = p.partial_slot_base[o];
+
+#pragma unroll
+  for (int g = 0; g < kGqa; ++g) {
+    const int head = head0 + g;
+    float gmax = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kDecodeWarps; ++w) gmax = fmaxf(gmax, s_max[w][g]);
+
+    float gsum = 0.0f;
+    float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int w = 0; w < kDecodeWarps; ++w) {
+      if (s_max[w][g] > -INFINITY) {
+        const float f = __expf(s_max[w][g] - gmax);
+        gsum += s_sum[w][g] * f;
+        const float4 a = s_acc[w][g][lane];
+        gacc.x += a.x * f;
+        gacc.y += a.y * f;
+        gacc.z += a.z * f;
+        gacc.w += a.w * f;
+      }
+    }
+
+    if (o_splits == 1) {
+      if (row_sinks_o != nullptr) {
+        const float sink = row_sinks_o[static_cast<std::int64_t>(head) * sink_head_s +
+                                       static_cast<std::int64_t>(row) * sink_row_s];
+        const float joined = gmax == -INFINITY ? sink : fmaxf(gmax, sink);
+        const float f_acc = gmax == -INFINITY ? 0.0f : __expf(gmax - joined);
+        gsum = gsum * f_acc + __expf(sink - joined);
+        gacc.x *= f_acc;
+        gacc.y *= f_acc;
+        gacc.z *= f_acc;
+        gacc.w *= f_acc;
+      }
+      if (g == kGqa - 1) ggml_cuda_pdl_lc();
+      const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
+      float* out_ptr = p.out + static_cast<std::int64_t>(global_row) * p.out_row +
+                       static_cast<std::int64_t>(head) * p.out_head;
+      reinterpret_cast<float4*>(out_ptr)[lane] =
+          make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
+    } else {
+      if (g == kGqa - 1) ggml_cuda_pdl_lc();
+      const std::int64_t slot =
+          partial_base + (static_cast<std::int64_t>(row) * p.heads + head) * o_splits + split;
+      float* dst = p.partials + slot * kPartialStride;
+      reinterpret_cast<float4*>(dst)[lane] = gacc;
+      if (lane == 0) {
+        dst[kPartialMaxOffset] = gmax;
+        dst[kPartialSumOffset] = gsum;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(32)
+    BiasedAttnOwnerCombine128Kernel(const __grid_constant__ OwnerKernelArgs p) {
+  ggml_cuda_pdl_sync();
+  const int head = static_cast<int>(blockIdx.x);
+  const int global_row = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int o = global_row / p.seg_rows;
+  const int row = global_row - o * p.seg_rows;
+  const int o_splits = p.splits[o];
+  if (o_splits <= 1) {
+    ggml_cuda_pdl_lc();
+    return;
+  }
+  const std::int64_t base_slot =
+      p.partial_slot_base[o] + (static_cast<std::int64_t>(row) * p.heads + head) * o_splits;
+
+  float gmax = -INFINITY;
+  for (int s = 0; s < o_splits; ++s) {
+    gmax = fmaxf(gmax, p.partials[(base_slot + s) * kPartialStride + kPartialMaxOffset]);
+  }
+  float gsum = 0.0f;
+  float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  for (int s = 0; s < o_splits; ++s) {
+    const float* src = p.partials + (base_slot + s) * kPartialStride;
+    const float smax = src[kPartialMaxOffset];
+    if (smax > -INFINITY) {
+      const float f = __expf(smax - gmax);
+      gsum += src[kPartialSumOffset] * f;
+      const float4 a = reinterpret_cast<const float4*>(src)[lane];
+      gacc.x += a.x * f;
+      gacc.y += a.y * f;
+      gacc.z += a.z * f;
+      gacc.w += a.w * f;
+    }
+  }
+  if (p.row_sinks[o] != nullptr) {
+    const float sink = p.row_sinks[o][static_cast<std::int64_t>(head) * p.sink_head[o] +
+                                      static_cast<std::int64_t>(row) * p.sink_row[o]];
+    const float joined = gmax == -INFINITY ? sink : fmaxf(gmax, sink);
+    const float f_acc = gmax == -INFINITY ? 0.0f : __expf(gmax - joined);
+    gsum = gsum * f_acc + __expf(sink - joined);
+    gacc.x *= f_acc;
+    gacc.y *= f_acc;
+    gacc.z *= f_acc;
+    gacc.w *= f_acc;
+  }
+  ggml_cuda_pdl_lc();
+  const float inv = (gsum > 0.0f && isfinite(gsum)) ? (1.0f / gsum) : 0.0f;
+  float* out_ptr = p.out + static_cast<std::int64_t>(global_row) * p.out_row +
+                   static_cast<std::int64_t>(head) * p.out_head;
+  reinterpret_cast<float4*>(out_ptr)[lane] =
+      make_float4(gacc.x * inv, gacc.y * inv, gacc.z * inv, gacc.w * inv);
+}
+
+template <typename KvT, typename MaskT>
+void LaunchOwnerDecode(const OwnerKernelArgs& args, int max_splits, int gqa, cudaStream_t stream) {
+  const int total_rows = args.owners * args.seg_rows;
+  const dim3 grid(static_cast<unsigned>(max_splits), static_cast<unsigned>(args.heads / gqa),
+                  static_cast<unsigned>(total_rows));
+  const ggml_cuda_kernel_launch_params lp(grid, dim3(kDecodeWarps * 32), 0, stream);
+  switch (gqa) {
+    case 4:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 4>, lp, args);
+      break;
+    case 3:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 3>, lp, args);
+      break;
+    case 2:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 2>, lp, args);
+      break;
+    default:
+      ggml_cuda_kernel_launch(BiasedAttnOwnerDecode128Kernel<KvT, MaskT, 1>, lp, args);
+      break;
+  }
+  if (max_splits > 1) {
+    const dim3 cgrid(static_cast<unsigned>(args.heads), static_cast<unsigned>(total_rows), 1);
+    const ggml_cuda_kernel_launch_params cp(cgrid, dim3(32), 0, stream);
+    ggml_cuda_kernel_launch(BiasedAttnOwnerCombine128Kernel, cp, args);
+  }
+}
+
+struct OwnerBiasedChain {
+  int owners = 0;
+  const ggml_tensor* want[kMaxBiasedOwners] = {};
+  const ggml_tensor* out = nullptr;
+};
+
+OwnerBiasedChain ExtractOwnerBiasedChain(std::span<const ggml_tensor* const> nodes) {
+  OwnerBiasedChain chain;
+  chain.owners = static_cast<int>((nodes.size() + 1) / 2);
+  chain.out = nodes.back();
+  const ggml_tensor* cur = chain.out;
+  for (int o = chain.owners - 1; o >= 1; --o) {
+    chain.want[o] = cur->src[1]->src[0];
+    cur = cur->src[0];
+  }
+  chain.want[0] = cur->src[0];
+  return chain;
+}
+
 }  // namespace
 
 std::expected<std::uint64_t, KernelFailure> PlanBiasedAttn(const LaunchContext& launch,
@@ -884,6 +1336,130 @@ std::expected<void, KernelFailure> RunBiasedAttn(LaunchContext& launch, ggml_ten
       LaunchDecodeOrGeneric<float, half>(args, fast_128, gqa, context.stream());
     } else {
       LaunchDecodeOrGeneric<float, float>(args, fast_128, gqa, context.stream());
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanOwnerBiasedAttn(
+    const LaunchContext& launch, std::span<const ggml_tensor* const> nodes) {
+  if (auto checked = CheckOwnerBiasedAttn(nodes); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const OwnerBiasedChain chain = ExtractOwnerBiasedChain(nodes);
+  std::uint64_t total_slots = 0;
+  for (int o = 0; o < chain.owners; ++o) {
+    const int s = DecodeSplits(launch.device(), chain.want[o]);
+    if (s > 1) {
+      total_slots += static_cast<std::uint64_t>(s) *
+                     static_cast<std::uint64_t>(chain.want[o]->src[0]->ne[1]) *
+                     static_cast<std::uint64_t>(chain.want[o]->src[0]->ne[2]);
+    }
+  }
+  if (total_slots == 0) return 0;
+  return Align256(total_slots * static_cast<std::uint64_t>(kPartialStride) * sizeof(float));
+}
+
+std::expected<void, KernelFailure> RunOwnerBiasedAttn(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes) {
+  const std::span<const ggml_tensor* const> const_nodes(nodes.data(), nodes.size());
+  auto scratch = PlanOwnerBiasedAttn(launch, const_nodes);
+  if (!scratch) return std::unexpected(scratch.error());
+  const OwnerBiasedChain chain = ExtractOwnerBiasedChain(const_nodes);
+  const int gqa = DecodeGqaGroup(chain.want[0]);
+
+  std::array<int, kMaxBiasedOwners> splits{};
+  std::array<std::int64_t, kMaxBiasedOwners> slot_base{};
+  int max_splits = 1;
+  std::int64_t cursor = 0;
+  for (int o = 0; o < chain.owners; ++o) {
+    const int s = DecodeSplits(launch.device(), chain.want[o]);
+    const auto oi = static_cast<std::size_t>(o);
+    splits[oi] = s;
+    max_splits = std::max(max_splits, s);
+    slot_base[oi] = cursor;
+    if (s > 1) {
+      cursor += static_cast<std::int64_t>(s) * chain.want[o]->src[0]->ne[1] *
+                chain.want[o]->src[0]->ne[2];
+    }
+  }
+
+  ggml_tensor* out = nodes.back();
+  const std::uint64_t bytes = *scratch;
+  return launch.Run(base::Bytes(bytes), [chain, out, bytes, gqa, max_splits, splits,
+                                         slot_base](ggml_backend_cuda_context& context) {
+    ggml_cuda_pool_alloc<std::uint8_t> partials(context.pool());
+    if (max_splits > 1) partials.alloc(bytes);
+
+    const BiasedTensors b0 = Unpack(chain.want[0]);
+    const std::size_t kv_sz = b0.k->type == GGML_TYPE_F16 ? sizeof(half) : sizeof(float);
+    const std::size_t m_sz = b0.mask->type == GGML_TYPE_F16 ? sizeof(half) : sizeof(float);
+
+    OwnerKernelArgs args;
+    args.out = static_cast<float*>(out->data);
+    args.partials = max_splits > 1 ? reinterpret_cast<float*>(partials.get()) : nullptr;
+    args.out_head = kDecodeDim;
+    args.out_row = static_cast<std::int64_t>(out->nb[1] / sizeof(float));
+    args.owners = chain.owners;
+    args.seg_rows = static_cast<int>(b0.q->ne[1]);
+    args.heads = static_cast<int>(b0.q->ne[2]);
+    args.kv_heads = static_cast<int>(b0.k->ne[2]);
+    args.scale = b0.scale;
+    if (b0.rel_proj != nullptr) {
+      args.rel_proj = static_cast<const float*>(b0.rel_proj->data);
+      args.rel_dim = static_cast<int>(b0.rel_proj->ne[0]);
+      args.rel_extent = static_cast<int>(b0.rel_proj->ne[1]);
+      args.rel_proj_dim = static_cast<std::int64_t>(b0.rel_proj->nb[0] / sizeof(float));
+      args.rel_proj_extent = static_cast<std::int64_t>(b0.rel_proj->nb[1] / sizeof(float));
+    } else if (b0.rel_table != nullptr) {
+      args.rel_extent = static_cast<int>(b0.rel_table->ne[0]);
+    }
+
+    for (int o = 0; o < chain.owners; ++o) {
+      const BiasedTensors b = Unpack(chain.want[o]);
+      args.q[o] = static_cast<const float*>(b.q->data);
+      args.k[o] = b.k->data;
+      args.v[o] = b.v->data;
+      args.mask[o] = b.mask->data;
+      args.q_row[o] = static_cast<std::int64_t>(b.q->nb[1] / sizeof(float));
+      args.q_head[o] = static_cast<std::int64_t>(b.q->nb[2] / sizeof(float));
+      args.k_cell[o] = static_cast<std::int64_t>(b.k->nb[1] / kv_sz);
+      args.k_head[o] = static_cast<std::int64_t>(b.k->nb[2] / kv_sz);
+      args.v_cell[o] = static_cast<std::int64_t>(b.v->nb[1] / kv_sz);
+      args.v_head[o] = static_cast<std::int64_t>(b.v->nb[2] / kv_sz);
+      args.mask_row[o] = static_cast<std::int64_t>(b.mask->nb[1] / m_sz);
+      const auto oi = static_cast<std::size_t>(o);
+      args.cells[o] = static_cast<int>(b.k->ne[1]);
+      args.splits[o] = splits[oi];
+      args.partial_slot_base[o] = slot_base[oi];
+      if (b.rel_table != nullptr) {
+        args.rel_table[o] = static_cast<const float*>(b.rel_table->data);
+        args.q_pos[o] = static_cast<const std::int32_t*>(b.q_pos->data);
+        args.cell_pos[o] = static_cast<const std::int32_t*>(b.cell_pos->data);
+        args.rel_dist[o] = static_cast<std::int64_t>(b.rel_table->nb[0] / sizeof(float));
+        args.rel_head[o] = static_cast<std::int64_t>(b.rel_table->nb[1] / sizeof(float));
+        args.rel_row[o] = static_cast<std::int64_t>(b.rel_table->nb[2] / sizeof(float));
+        args.q_pos_stride[o] = static_cast<std::int64_t>(b.q_pos->nb[0] / sizeof(std::int32_t));
+        args.cell_pos_stride[o] =
+            static_cast<std::int64_t>(b.cell_pos->nb[0] / sizeof(std::int32_t));
+      }
+      if (b.row_sinks != nullptr) {
+        args.row_sinks[o] = static_cast<const float*>(b.row_sinks->data);
+        args.sink_head[o] = static_cast<std::int64_t>(b.row_sinks->nb[0] / sizeof(float));
+        args.sink_row[o] = static_cast<std::int64_t>(b.row_sinks->nb[1] / sizeof(float));
+      }
+    }
+
+    const bool kv_f16 = b0.k->type == GGML_TYPE_F16;
+    const bool m_f16 = b0.mask->type == GGML_TYPE_F16;
+    if (kv_f16 && m_f16) {
+      LaunchOwnerDecode<half, half>(args, max_splits, gqa, context.stream());
+    } else if (kv_f16 && !m_f16) {
+      LaunchOwnerDecode<half, float>(args, max_splits, gqa, context.stream());
+    } else if (!kv_f16 && m_f16) {
+      LaunchOwnerDecode<float, half>(args, max_splits, gqa, context.stream());
+    } else {
+      LaunchOwnerDecode<float, float>(args, max_splits, gqa, context.stream());
     }
     CUDA_CHECK(cudaGetLastError());
   });

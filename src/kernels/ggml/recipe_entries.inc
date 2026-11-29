@@ -405,10 +405,11 @@ LLMP_GGML_RECIPE(kConcatSwiGluBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConve
                    return RunConcatSwiGluBf16(launch, n[0], n[1], n[2]);
                  }))
 
-LLMP_GGML_RECIPE(kConcatVec4Name, llmp::ir::Primitive(llmp::ir::Op::kConcat),
-                 "ConcatVec4Kernel: flat float4 vectorized F32 dim 0/1/2 concat; paired by lowering",
-                 1, ([](ConstNodes n) { return CheckConcatVec4(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunConcatVec4(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    kConcatVec4Name, llmp::ir::Primitive(llmp::ir::Op::kConcat),
+    "ConcatVec4Kernel: flat float4 vectorized F32 dim 0/1/2 concat; paired by lowering", 1,
+    ([](ConstNodes n) { return CheckConcatVec4(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunConcatVec4(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kLnModShiftName, llmp::ir::Fused(llmp::ir::FusedKind::kLayerNormModulateSplit),
                  "LayerNormModulateRows4096Kernel + shift [-> BF16]; paired by lowering", 0,
@@ -467,25 +468,23 @@ LLMP_GGML_RECIPE(kRope2dName, llmp::ir::Primitive(llmp::ir::Op::kRope),
                    if (n.size() < 2 || n.size() > 6) return CheckRopeNd({}, nullptr, nullptr);
                    const bool has_lead = n.front() != nullptr && n.front()->op == GGML_OP_CONT;
                    const std::size_t first_rope = has_lead ? 1U : 0U;
-                   const bool has_tail = n.size() > first_rope + 1U && n.back() != nullptr &&
-                                         (n.back()->op == GGML_OP_CONT ||
-                                          n.back()->op == GGML_OP_CPY);
+                   const bool has_tail =
+                       n.size() > first_rope + 1U && n.back() != nullptr &&
+                       (n.back()->op == GGML_OP_CONT || n.back()->op == GGML_OP_CPY);
                    const std::size_t n_ropes = n.size() - first_rope - (has_tail ? 1U : 0U);
-                   return CheckRopeNd(n.subspan(first_rope, n_ropes),
-                                      has_tail ? n.back() : nullptr,
+                   return CheckRopeNd(n.subspan(first_rope, n_ropes), has_tail ? n.back() : nullptr,
                                       has_lead ? n.front() : nullptr);
                  }),
                  ([](LaunchContext& launch, Nodes n) {
                    const bool has_lead =
                        !n.empty() && n.front() != nullptr && n.front()->op == GGML_OP_CONT;
                    const std::size_t first_rope = has_lead ? 1U : 0U;
-                   const bool has_tail = n.size() > first_rope + 1U && n.back() != nullptr &&
-                                         (n.back()->op == GGML_OP_CONT ||
-                                          n.back()->op == GGML_OP_CPY);
+                   const bool has_tail =
+                       n.size() > first_rope + 1U && n.back() != nullptr &&
+                       (n.back()->op == GGML_OP_CONT || n.back()->op == GGML_OP_CPY);
                    const std::size_t n_ropes = n.size() - first_rope - (has_tail ? 1U : 0U);
                    return RunRopeNd(launch, n.subspan(first_rope, n_ropes),
-                                    has_tail ? n.back() : nullptr,
-                                    has_lead ? n.front() : nullptr);
+                                    has_tail ? n.back() : nullptr, has_lead ? n.front() : nullptr);
                  }))
 
 LLMP_GGML_RECIPE(kQkvBiasRopeName, llmp::ir::Primitive(llmp::ir::Op::kRope),
@@ -1889,6 +1888,12 @@ LLMP_GGML_RECIPE(kBiasedAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kBiasedAt
                  "and warp/split-KV online-softmax decode without explicit score materialization",
                  1, ([](ConstNodes n) { return CheckBiasedAttn(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBiasedAttn(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kOwnerBiasedAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kOwnerBiasedAttention),
+                 "grouped 2..4-owner D=128 biased attention decode: one decode + one combine "
+                 "launch writing directly to the joined output, bit-identical to solo decode",
+                 0, ([](ConstNodes n) { return CheckOwnerBiasedAttn(n); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunOwnerBiasedAttn(launch, n); }))
 
 LLMP_GGML_RECIPE(kStatelessAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kStatelessAttention),
                  "fused packed variable-length stateless self-attention over per-row [start, end) "

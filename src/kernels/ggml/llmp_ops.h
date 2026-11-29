@@ -338,6 +338,15 @@ std::expected<std::uint64_t, KernelFailure> PlanBiasedAttn(const LaunchContext& 
                                                            const ggml_tensor* node);
 std::expected<void, KernelFailure> RunBiasedAttn(LaunchContext& launch, ggml_tensor* node);
 
+// llmp.attn.biased.grouped (ir kOwnerBiasedAttention): 2..4 equal-row D=128
+// biased attention decode nodes + their dim-1 concat chain in one decode + one
+// combine launch, bit-identical to solo llmp.attn.biased decode.
+std::expected<void, KernelFailure> CheckOwnerBiasedAttn(std::span<const ggml_tensor* const> nodes);
+std::expected<std::uint64_t, KernelFailure> PlanOwnerBiasedAttn(
+    const LaunchContext& launch, std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> RunOwnerBiasedAttn(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes);
+
 // llmp.attn.stateless (ir kStatelessAttention): packed variable-length
 // stateless self-attention over Q F32[Kd, H, R], K F32[Kd, Hkv, R],
 // V F32[Vd, Hkv, R], and bounds I32[2, R] into packed F32[Vd, H, R].

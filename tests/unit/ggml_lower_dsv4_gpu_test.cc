@@ -723,7 +723,7 @@ class GgmlBiasedRouteGpu : public ::testing::Test {
   };
   std::unique_ptr<Lifetime> paid;
   void SetUp() override {
-    static_assert(sizeof(ir::Node) <= 160 && sizeof(ir::TensorDesc) <= 160);
+    static_assert(sizeof(ir::Node) <= 192 && sizeof(ir::TensorDesc) <= 160);
     static_assert(sizeof(void*) == 8 && sizeof(std::string) <= 32);
     // The 16-plan fixture allowance absorbs at most 16 KiB above the prior
     // LoweredStep cap, within the existing 128 MiB retained-fixture charge.
@@ -4907,16 +4907,15 @@ TEST_F(GgmlLowerDsv4Gpu, SigmoidRoute512ExpertsAccuracyTieBreakAndRefuses1025) {
   ASSERT_TRUE(graph);
 
   const pl::StepShape shape{.segments = {{.rows = kRows, .outputs = 0, .want_head = false}}};
-  auto* step =
-      Lower(std::move(*graph),
-            {{.tensor = input, .kind = co::InputKind::kFeatures},
-             {.tensor = bias_id, .kind = co::InputKind::kFeatures}},
-            shape, nullptr, false, {}, 65536);
+  auto* step = Lower(std::move(*graph),
+                     {{.tensor = input, .kind = co::InputKind::kFeatures},
+                      {.tensor = bias_id, .kind = co::InputKind::kFeatures}},
+                     shape, nullptr, false, {}, 65536);
   ASSERT_NE(step, nullptr);
-  ASSERT_EQ(std::ranges::count_if(
-                step->plan.steps,
-                [](const auto& s) { return s.implementation == kg::kDsv4RouteName; }),
-            1);
+  ASSERT_EQ(
+      std::ranges::count_if(step->plan.steps,
+                            [](const auto& s) { return s.implementation == kg::kDsv4RouteName; }),
+      1);
 
   std::vector<float> logits(static_cast<std::size_t>(kExperts) * kRows);
   std::vector<float> bias(kExperts);

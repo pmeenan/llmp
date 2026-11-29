@@ -1031,6 +1031,18 @@ struct BiasedAttnParams {
   float scale = 1.0f;
 };
 
+inline constexpr std::uint32_t kOwnerBiasedAttnMax = 4;
+
+// fused.owner_biased_attention's (op_traits.inc): 2..4 equal-row owners of
+// biased segment attention over joined Q F32[D, H, O*R], optional joined
+// rel_arg F32[E|Dr, H, O*R], q_pos I32[O*R], row_sinks F32[H, O*R], shared
+// rel_proj F32[Dr, E], and per-owner k_o, v_o, mask_o[, cell_pos_o] ->
+// joined F32[Dv * H, O*R].
+struct OwnerBiasedAttnParams {
+  float scale = 1.0f;
+  std::uint32_t owners = 0;
+};
+
 // fused.stateless_attention's (op_traits.inc): packed variable-length stateless
 // self-attention over contiguous Q F32[Kd, H, R], K F32[Kd, Hkv, R],
 // V F32[Vd, Hkv, R], and per-row segment bounds I32[2, R] ([start, end) per
@@ -1114,27 +1126,26 @@ static_assert(
     kIsParams<CollectiveParams> && kIsParams<NormRopeParams> && kIsParams<OwnerAttnParams> &&
     kIsParams<HcNormPostParams> && kIsParams<DupUpParams> && kIsParams<RelativeWindowAttnParams> &&
     kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<PleMixParams> &&
-    kIsParams<GdnConvParams> &&
-    kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> && kIsParams<GdnOwnersConvParams> &&
-    kIsParams<GdnOwnersStepParams> && kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> &&
-    kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
-    kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> && kIsParams<SpatialNormParams> &&
-    kIsParams<GroupNormParams> && kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> &&
-    kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> && kIsParams<InputParams> &&
-    kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> &&
-    kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> && kIsParams<BlockMixParams> &&
-    kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
-    kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> && kIsParams<SsmGateNormParams> &&
-    kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> && kIsParams<SsmOwnersScanParams> &&
-    kIsParams<FwhtParams>);
+    kIsParams<GdnConvParams> && kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> &&
+    kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> && kIsParams<GdnChunkParams> &&
+    kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> &&
+    kIsParams<MoeExpertsParams> && kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> &&
+    kIsParams<SpatialNormParams> && kIsParams<GroupNormParams> && kIsParams<RopeSectionsParams> &&
+    kIsParams<MaskPackParams> && kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> &&
+    kIsParams<InputParams> && kIsParams<Conv1dParams> && kIsParams<ConvTranspose1dParams> &&
+    kIsParams<PadParams> && kIsParams<LstmParams> && kIsParams<InstanceNormAffineParams> &&
+    kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> && kIsParams<WriteSlotsParams> &&
+    kIsParams<L2ClipParams> && kIsParams<ShortConvParams> && kIsParams<DynamicConvParams> &&
+    kIsParams<SsmGateNormParams> && kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
+    kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
 static_assert(sizeof(DynamicConvParams) == 16);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(PleMixParams) == 16 &&
-              sizeof(GdnConvParams) == 16 &&
-              sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
-              sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnChunkParams) == 24 &&
-              sizeof(SsmGateNormParams) == 8 && sizeof(SsmChunkParams) == 32 &&
-              sizeof(SsmOwnersConvParams) == 8 && sizeof(SsmOwnersScanParams) == 32 &&
+              sizeof(GdnConvParams) == 16 && sizeof(GdnStepParams) == 4 &&
+              sizeof(GdnOwnersConvParams) == 20 && sizeof(GdnOwnersStepParams) == 16 &&
+              sizeof(GdnChunkParams) == 24 && sizeof(SsmGateNormParams) == 8 &&
+              sizeof(SsmChunkParams) == 32 && sizeof(SsmOwnersConvParams) == 8 &&
+              sizeof(SsmOwnersScanParams) == 32 &&
               sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);

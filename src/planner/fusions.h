@@ -61,6 +61,7 @@ std::optional<Match> SsmGateNormBf16OutMatch(const MatchContext& c, ir::NodeId a
 std::optional<Match> Relu2Match(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SsmChunkMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> SsmOwnersMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> OwnerBiasedAttentionMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> InterleavedNormRopeMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MeanPoolNormRopeStoreMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> BlockSparseAttentionMatch(const MatchContext& c, ir::NodeId anchor);

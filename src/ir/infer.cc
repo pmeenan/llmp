@@ -2044,6 +2044,14 @@ Checked ValidateBiasedAttention(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateOwnerBiasedAttention(const Ctx& c) {
+  const auto p = c.params<OwnerBiasedAttnParams>();
+  if (!Finite(p.scale) || !(p.scale > 0.0f) || p.owners < 2 || p.owners > kOwnerBiasedAttnMax) {
+    return Fail(GraphError::kParams, c,
+                "owner_biased_attention requires finite positive scale and 2..4 owners");
+  }
+  return {};
+}
 Checked ValidateStatelessAttention(const Ctx& c) {
   LLMP_TRY(Bool(c, 12));
   LLMP_TRY(Zero(c, 13, 3));

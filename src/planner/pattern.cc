@@ -2396,11 +2396,10 @@ std::optional<Match> AffineSiblingProductsMatch(const MatchContext& c, NodeId an
       xd.ne(3) != 1)
     return std::nullopt;
   const auto& w0 = c.tensor(first.src[0]);
-  const bool ok_group =
-      ((w0.format.params.group == 32 || w0.format.params.group == 64) &&
-       !w0.format.params.zero_point && !w0.format.params.f16_activations &&
-       p0.arithmetic == ir::ProductArithmetic::kBf16F32) ||
-      (w0.format.params.group >= 128 && (w0.format.params.group % 128) == 0);
+  const bool ok_group = ((w0.format.params.group == 32 || w0.format.params.group == 64) &&
+                         !w0.format.params.zero_point && !w0.format.params.f16_activations &&
+                         p0.arithmetic == ir::ProductArithmetic::kBf16F32) ||
+                        (w0.format.params.group >= 128 && (w0.format.params.group % 128) == 0);
   if (w0.format.encoding != format::Encoding::kAffine ||
       (w0.format.layout != format::Layout::kSplit &&
        w0.format.layout != format::Layout::kPermutedSplit) ||
@@ -4708,6 +4707,13 @@ constexpr std::array kPatterns = {
             .result = ir::Fused(FusedKind::kSsmOwnersScan),
             .anchors = kFusedAnchors,
             .match = &fusions::SsmOwnersMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .round = 1},
+    Pattern{.name = "owner_biased_attention",
+            .result = ir::Fused(FusedKind::kOwnerBiasedAttention),
+            .anchors = kFusedAnchors,
+            .match = &fusions::OwnerBiasedAttentionMatch,
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .round = 1},

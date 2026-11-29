@@ -1481,8 +1481,8 @@ ggml_tensor* PleMix(ggml_context* context, ggml_tensor* residual, ggml_tensor* k
                     float eps) {
   static_assert(7 + kPleOwnersMax <= GGML_MAX_SRC);
   if (!residual || !key_raw || !value || !norm_key || !norm_query || !norm_conv || !conv_w ||
-      histories.empty() || histories.size() > static_cast<std::size_t>(kPleOwnersMax) ||
-      conv < 2 || dil < 1 || !std::isfinite(eps) || eps <= 0.0F)
+      histories.empty() || histories.size() > static_cast<std::size_t>(kPleOwnersMax) || conv < 2 ||
+      dil < 1 || !std::isfinite(eps) || eps <= 0.0F)
     return nullptr;
   const std::int64_t width = residual->ne[0];
   const std::int64_t hc = residual->ne[1];
@@ -1505,10 +1505,9 @@ ggml_tensor* PleMix(ggml_context* context, ggml_tensor* residual, ggml_tensor* k
     if (!histories[o]) return nullptr;
     list[7 + o] = histories[o];
   }
-  ggml_tensor* node =
-      ggml_custom_4d(context, GGML_TYPE_I8, static_cast<std::int64_t>(total_bytes), 1, 1, 1,
-                     list.data(), static_cast<int>(7 + histories.size()), &LlmpCustomTag, 1,
-                     kTagPleMix.data());
+  ggml_tensor* node = ggml_custom_4d(context, GGML_TYPE_I8, static_cast<std::int64_t>(total_bytes),
+                                     1, 1, 1, list.data(), static_cast<int>(7 + histories.size()),
+                                     &LlmpCustomTag, 1, kTagPleMix.data());
   WithInts(node, {width, hc, rows, conv, dil, owners, 0});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 24, &eps, sizeof(eps));
   return node;
@@ -1545,8 +1544,8 @@ std::expected<void, KernelFailure> CheckPleMix(const ggml_tensor* node) {
       !Vector(nc, hw) || !IsF32(cw) || !Shaped(cw, conv, hw, 1))
     return Rejected("packed F32 PLE mix operands matching [W, hc, T]");
   const PleMixLayout layout{.width = width, .hc = hc, .rows = rows};
-  if (node->type != GGML_TYPE_I8 || !Shaped(node, static_cast<std::int64_t>(layout.bytes()), 1, 1) ||
-      !Aligned(node, 256))
+  if (node->type != GGML_TYPE_I8 ||
+      !Shaped(node, static_cast<std::int64_t>(layout.bytes()), 1, 1) || !Aligned(node, 256))
     return Rejected("a 256-byte aligned I8 blob for PLE mix");
   if (auto checked = CheckDense(node, {res, key, val, nk, nq, nc, cw}); !checked) return checked;
   for (std::int64_t o = 0; o < owners; ++o) {
@@ -3900,8 +3899,7 @@ std::expected<void, KernelFailure> CheckSsmOwnersConvScan(const ggml_tensor* con
   if (auto checked = CheckSsmOwnersConv(conv); !checked) return checked;
   if (auto checked = CheckSsmOwnersScan(scan); !checked) return checked;
   if (!SsmOwnersConvScanPairs(conv, scan)) {
-    return Rejected(
-        "llmp.ssm.owners_conv_scan requires paired 1-row/owner sk=128 conv and scan");
+    return Rejected("llmp.ssm.owners_conv_scan requires paired 1-row/owner sk=128 conv and scan");
   }
   const int owners = static_cast<int>(LlmpOpInt(conv, 0));
   const bool has_bias = LlmpOpInt(conv, 1) != 0;
@@ -4413,8 +4411,8 @@ ggml_tensor* HcPrepQuantized(ggml_context* context, ggml_tensor* x, ggml_tensor*
   ggml_tensor* node =
       ggml_custom_4d(context, GGML_TYPE_I8, static_cast<std::int64_t>(layout.bytes()), 1, 1, 1,
                      list.data(), static_cast<int>(n), &LlmpCustomTag, 1, kTagHcPrep.data());
-  WithInts(node, {layout.width, layout.hc, layout.t, layout.combine ? 1 : 0, layout.inject ? 1 : 0, 0,
-                  static_cast<std::int64_t>(inject.kind), affine_flags});
+  WithInts(node, {layout.width, layout.hc, layout.t, layout.combine ? 1 : 0, layout.inject ? 1 : 0,
+                  0, static_cast<std::int64_t>(inject.kind), affine_flags});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 20, &eps, sizeof(eps));
   return node;
 }
@@ -6932,6 +6930,142 @@ std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node) {
     if (!IsF32(row_sinks) || !check_tensor(row_sinks, sizeof(float)) ||
         !Shaped(row_sinks, heads, rows, 1)) {
       return Rejected("biased attention row_sinks must be F32 [H, R]");
+    }
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckOwnerBiasedAttn(std::span<const ggml_tensor* const> nodes) {
+  if (nodes.size() < 3 || nodes.size() > 7 || (nodes.size() % 2) == 0) {
+    return Rejected("grouped biased attention expects 2..4 owners and their dim-1 concats");
+  }
+  const std::size_t owners = (nodes.size() + 1) / 2;
+  const ggml_tensor* out = nodes.back();
+  if (out == nullptr || out->op != GGML_OP_CONCAT || !Bound(out) || AnyEmpty({out}) ||
+      !AllSane({out}) || !AllCurrent({out}) || !IsF32(out) || !Packed(out) || !Aligned(out, 16)) {
+    return Rejected("grouped biased attention output must be a 16-aligned packed F32 concat");
+  }
+  std::array<const ggml_tensor*, 4> want{};
+  auto unwrap_reshape = [](const ggml_tensor* t) -> const ggml_tensor* {
+    if (t == nullptr || t->op != GGML_OP_RESHAPE || t->view_offs != 0 || !ggml_is_contiguous(t)) {
+      return nullptr;
+    }
+    const ggml_tensor* src = t->src[0];
+    return (src != nullptr && LlmpOpOf(src) == LlmpOp::kBiasedAttn) ? src : nullptr;
+  };
+  const ggml_tensor* cur = out;
+  for (std::size_t o = owners - 1; o >= 1; --o) {
+    if (cur == nullptr || cur->op != GGML_OP_CONCAT || cur->op_params[0] != 1) {
+      return Rejected("grouped biased attention requires a left-folded dim-1 concat chain");
+    }
+    want[o] = unwrap_reshape(cur->src[1]);
+    if (want[o] == nullptr) {
+      return Rejected("grouped biased attention concat rhs must reshape a biased attention node");
+    }
+    cur = cur->src[0];
+  }
+  want[0] = unwrap_reshape(cur);
+  if (want[0] == nullptr) {
+    return Rejected("grouped biased attention concat lhs must reshape a biased attention node");
+  }
+  // Verify every node in `nodes` is either one of want[0..owners-1] or one of
+  // the owners-1 concats, with no duplicates.
+  std::size_t seen_mask = 0;
+  std::size_t concat_count = 0;
+  for (const ggml_tensor* n : nodes) {
+    if (n == nullptr) return Rejected("null node in grouped biased attention");
+    if (n->op == GGML_OP_CONCAT) {
+      ++concat_count;
+      continue;
+    }
+    bool matched = false;
+    for (std::size_t o = 0; o < owners; ++o) {
+      if (n == want[o] && (seen_mask & (std::size_t{1} << o)) == 0) {
+        seen_mask |= (std::size_t{1} << o);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return Rejected("unexpected node in grouped biased attention step");
+    }
+  }
+  if (concat_count != owners - 1 || seen_mask != ((std::size_t{1} << owners) - 1)) {
+    return Rejected("grouped biased attention node set does not match its concat chain");
+  }
+
+  const float scale0 = LlmpOpFloat(want[0], 0);
+  const int flags0 = LlmpOpInt(want[0], 1);
+  const std::int64_t seg_rows = want[0]->src[0]->ne[1];
+  const std::int64_t heads = want[0]->src[0]->ne[2];
+  const std::int64_t kv_heads = want[0]->src[1]->ne[2];
+  const ggml_type kv_type = want[0]->src[1]->type;
+  const ggml_type mask_type = want[0]->src[3]->type;
+  if (seg_rows * static_cast<std::int64_t>(owners) > 16 ||
+      !Shaped(out, 128 * heads, seg_rows * static_cast<std::int64_t>(owners), 1)) {
+    return Rejected("grouped biased attention output shape or row count outside decode contract");
+  }
+  const std::size_t kv_sz = kv_type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  const std::size_t kv_vec_align = kv_type == GGML_TYPE_F16 ? 8 : 16;
+  const std::size_t m_sz = mask_type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  const bool has_rel = (flags0 & 1) != 0;
+  const bool has_sinks = (flags0 & 2) != 0;
+  const bool has_rel_proj = (flags0 & 4) != 0;
+  const ggml_tensor* rel_proj0 = nullptr;
+  for (std::size_t o = 0; o < owners; ++o) {
+    const ggml_tensor* w = want[o];
+    if (auto checked = CheckBiasedAttn(w); !checked) return checked;
+    if (LlmpOpFloat(w, 0) != scale0 || LlmpOpInt(w, 1) != flags0) {
+      return Rejected("grouped biased attention owners must share scale and flags");
+    }
+    const ggml_tensor* q = w->src[0];
+    const ggml_tensor* k = w->src[1];
+    const ggml_tensor* v = w->src[2];
+    const ggml_tensor* mask = w->src[3];
+    if (q->ne[0] != 128 || v->ne[0] != 128 || q->ne[1] != seg_rows || q->ne[2] != heads ||
+        k->ne[2] != kv_heads || k->type != kv_type || v->type != kv_type ||
+        mask->type != mask_type) {
+      return Rejected(
+          "grouped biased attention owners must match D=Dv=128, rows, heads, and types");
+    }
+    if (q->nb[0] != sizeof(float) || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || !Aligned(q, 16) ||
+        k->nb[0] != kv_sz || k->nb[1] % kv_vec_align != 0 || k->nb[2] % kv_vec_align != 0 ||
+        !Aligned(k, kv_vec_align) || v->nb[0] != kv_sz || v->nb[1] % kv_vec_align != 0 ||
+        v->nb[2] % kv_vec_align != 0 || !Aligned(v, kv_vec_align) || mask->nb[0] != m_sz) {
+      return Rejected("grouped biased attention operands must satisfy FastDecode128 alignment");
+    }
+    if (!Disjoint(out, q, false) || !Disjoint(out, k, false) || !Disjoint(out, v, false) ||
+        !Disjoint(out, mask, false)) {
+      return Rejected("grouped biased attention output overlaps an input");
+    }
+    int idx = 4;
+    if (has_rel) {
+      const ggml_tensor* rt = w->src[idx++];
+      const ggml_tensor* qp = w->src[idx++];
+      const ggml_tensor* cp = w->src[idx++];
+      if (rt->ne[0] != want[0]->src[4]->ne[0] || !Disjoint(out, rt, false) ||
+          !Disjoint(out, qp, false) || !Disjoint(out, cp, false)) {
+        return Rejected("grouped biased attention rel operands mismatch or overlap output");
+      }
+    }
+    if (has_sinks) {
+      const ggml_tensor* rs = w->src[idx++];
+      if (!Disjoint(out, rs, false)) {
+        return Rejected("grouped biased attention row_sinks overlaps output");
+      }
+    }
+    if (has_rel_proj) {
+      const ggml_tensor* rp = w->src[idx++];
+      if (o == 0) {
+        rel_proj0 = rp;
+      } else if (rp->data != rel_proj0->data || rp->ne[0] != rel_proj0->ne[0] ||
+                 rp->ne[1] != rel_proj0->ne[1] || rp->nb[0] != rel_proj0->nb[0] ||
+                 rp->nb[1] != rel_proj0->nb[1]) {
+        return Rejected("grouped biased attention owners must share rel_proj");
+      }
+      if (!Disjoint(out, rp, false)) {
+        return Rejected("grouped biased attention rel_proj overlaps output");
+      }
     }
   }
   return {};

@@ -222,8 +222,7 @@ inline constexpr std::string_view kMulMatIdQCompact = "llmp.mul_mat_id.mmq_compa
 inline constexpr std::string_view kMulMatIdQPairCompact = "llmp.mul_mat_id.mmq_pair_compact";
 inline constexpr std::string_view kMulMatIdQPairGlu = "llmp.mul_mat_id.mmq_pair_glu";
 inline constexpr std::string_view kMulMatIdQPairGluQ8 = "llmp.mul_mat_id.mmq_pair_glu_q8";
-inline constexpr std::string_view kMulMatIdQCompactRelu2Q8 =
-    "llmp.mul_mat_id.mmq_compact_relu2_q8";
+inline constexpr std::string_view kMulMatIdQCompactRelu2Q8 = "llmp.mul_mat_id.mmq_compact_relu2_q8";
 inline constexpr std::string_view kMulMatIdQCompactPrequant =
     "llmp.mul_mat_id.mmq_compact_prequant";
 inline constexpr std::string_view kMulMatIdQ2D2r = "llmp.mul_mat_id.q2_d2r";
@@ -367,6 +366,7 @@ inline constexpr std::string_view kRelu2Name = "llmp.relu2";
 inline constexpr std::string_view kShortConvName = "llmp.short_conv";
 inline constexpr std::string_view kDynamicConvName = "llmp.dynamic_conv";
 inline constexpr std::string_view kBiasedAttnName = "llmp.attn.biased";
+inline constexpr std::string_view kOwnerBiasedAttnName = "llmp.attn.biased.grouped";
 inline constexpr std::string_view kStatelessAttnName = "llmp.attn.stateless";
 inline constexpr const char* kRoundedIndexScoreName = "llmp.rounded_index_score";
 inline constexpr std::string_view kDsv4LidTopKName = "llmp.mqa.lid_topk";

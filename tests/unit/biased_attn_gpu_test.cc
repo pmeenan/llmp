@@ -140,7 +140,8 @@ struct Ran {
   std::vector<float> reference;
 };
 
-std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bind) {
+std::expected<Ran, std::string> RunWithRegistry(const ir::Graph& graph, const Inputs& bind,
+                                                const ex::Registry& registry, bool run_ref = true) {
   auto& gpu = Gpu::Instance();
   Device mem;
   auto exec = kn::reference::Executor::Create(graph);
@@ -151,11 +152,13 @@ std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bi
   for (const auto& [id, ints] : bind.ints) {
     if (!exec->BindInts(id, ints)) return std::unexpected("bind ints");
   }
-  if (auto run = exec->Run(); !run) return std::unexpected("reference: " + run.error().detail);
   Ran ran;
-  auto want = exec->Values(graph.outputs()[0]);
-  if (!want) return std::unexpected("reference output");
-  ran.reference = std::move(*want);
+  if (run_ref) {
+    if (auto run = exec->Run(); !run) return std::unexpected("reference: " + run.error().detail);
+    auto want = exec->Values(graph.outputs()[0]);
+    if (!want) return std::unexpected("reference output");
+    ran.reference = std::move(*want);
+  }
 
   int sms = 0, major = 0, minor = 0;
   if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess ||
@@ -165,7 +168,7 @@ std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bi
   }
   const auto arch = static_cast<std::uint32_t>(10 * major + minor);
   const std::vector<ir::TensorId> staged(graph.inputs().begin(), graph.inputs().end());
-  auto plan = pl::Plan(graph.Clone(), gpu.registry(),
+  auto plan = pl::Plan(graph.Clone(), registry,
                        {.device_class = std::format("sm_{}", arch),
                         .arch = arch,
                         .multiprocessors = static_cast<std::uint32_t>(sms)},
@@ -177,7 +180,7 @@ std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bi
                         .alignment_staged = staged});
   if (!plan) return std::unexpected("plan: " + plan.error().detail);
   for (const auto& step : plan->steps) {
-    ran.implementations.insert(std::string(gpu.registry().at(step.implementation).name));
+    ran.implementations.insert(std::string(registry.at(step.implementation).name));
   }
   const components::GraphBuildIO io{
       .graph = graph, .inputs = graph.inputs(), .outputs = graph.outputs(), .weights = {}};
@@ -188,13 +191,13 @@ std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bi
   addresses.activation_bytes = 0;
   addresses.activation_alignment = 256;
   const auto choices = kg::DeviceChoicesOf(gpu.launch());
-  auto measured = kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
+  auto measured = kg::LowerStep({*plan, io, addresses}, registry, choices);
   if (!measured) return std::unexpected("measure: " + measured.error().detail);
   const std::uint64_t bytes =
       std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
   addresses.activations = mem.Allocate(bytes);
   addresses.activation_bytes = bytes;
-  auto lowered = kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
+  auto lowered = kg::LowerStep({*plan, io, addresses}, registry, choices);
   if (!lowered) return std::unexpected("lower: " + lowered.error().detail);
   for (const kn::InputSlot& slot : lowered->inputs) {
     const auto staged_bytes = exec->Bytes(slot.tensor);
@@ -204,7 +207,7 @@ std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bi
               cudaSuccess);
   }
   EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-  auto bound = kg::BoundGraph::Bind(gpu.registry(), lowered->plan);
+  auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
   if (!bound) return std::unexpected("bind: " + bound.error().detail);
   if (auto run = bound->Run(gpu.launch()); !run) {
     return std::unexpected("run: " + run.error().detail);
@@ -221,6 +224,10 @@ std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bi
   return ran;
 }
 
+std::expected<Ran, std::string> RunBoth(const ir::Graph& graph, const Inputs& bind) {
+  return RunWithRegistry(graph, bind, Gpu::Instance().registry(), true);
+}
+
 struct Case {
   std::uint64_t d = 128;
   std::uint64_t dv = 128;
@@ -229,7 +236,7 @@ struct Case {
   std::uint64_t heads = 24;
   std::uint64_t kv_heads = 8;
   std::uint64_t rel_extent = 64;
-  std::uint64_t rel_dim = 0;  // 0 => precomputed rel_table, >0 => factored rel_states @ rel_proj
+  std::uint64_t rel_dim = 0;    // 0 => precomputed rel_table, >0 => factored rel_states @ rel_proj
   std::uint64_t mask_rows = 0;  // 0 => rows
   Encoding kv_enc = Encoding::kF16;
   Encoding mask_enc = Encoding::kF16;
@@ -278,10 +285,9 @@ void RunCase(const Case& tc) {
   const std::array<ir::TensorId, 9> srcs{q,     k,        v,         mask,    rel_table,
                                          q_pos, cell_pos, row_sinks, rel_proj};
   const std::size_t nsrc = rel_proj.valid() ? 9 : 8;
-  const ir::TensorId out =
-      b.Fused(ir::FusedKind::kBiasedAttention, std::span(srcs).first(nsrc),
-              ir::BiasedAttnParams{.scale = scale})
-          .ids[0];
+  const ir::TensorId out = b.Fused(ir::FusedKind::kBiasedAttention, std::span(srcs).first(nsrc),
+                                   ir::BiasedAttnParams{.scale = scale})
+                               .ids[0];
   b.Output(out);
   auto graph = std::move(b).Finish();
   ASSERT_TRUE(graph.has_value()) << graph.error().detail;
@@ -417,12 +423,7 @@ TEST(BiasedAttnGpuTest, GenericFallbackArbitraryShapeAndF32Kv) {
 
 TEST(BiasedAttnGpuTest, FactoredRelProjDecodePrefillAndGeneric) {
   RunCase({.rows = 1, .cells = 256, .rel_extent = 128, .rel_dim = 16, .seed = 501});
-  RunCase({.rows = 2,
-           .cells = 1024,
-           .rel_extent = 512,
-           .rel_dim = 16,
-           .window = 512,
-           .seed = 502});
+  RunCase({.rows = 2, .cells = 1024, .rel_extent = 512, .rel_dim = 16, .window = 512, .seed = 502});
   RunCase({.rows = 128,
            .cells = 512,
            .rel_extent = 256,
@@ -463,6 +464,205 @@ TEST(BiasedAttnGpuTest, FactoredRelProjDecodePrefillAndGeneric) {
            .all_masked_last_row = true,
            .max_abs_tol = 2e-3F,
            .seed = 506});
+}
+
+TEST(BiasedAttnGpuTest, OwnerBiasedGroupedBitIdenticalToSolo) {
+  std::vector<ex::Implementation> solo_impls;
+  for (const auto& impl : kg::Implementations()) {
+    if (impl.name != kg::kOwnerBiasedAttnName) solo_impls.push_back(impl);
+  }
+  const ex::Registry solo_registry = ex::Registry::Create(std::move(solo_impls)).value();
+
+  struct OwnerCase {
+    std::uint64_t owners = 4;
+    std::uint64_t seg_rows = 1;
+    std::array<std::uint64_t, 4> cells = {256, 2048, 512, 1536};
+    std::uint64_t heads = 16;
+    std::uint64_t kv_heads = 4;
+    std::uint64_t rel_dim = 16;
+    std::uint64_t rel_extent = 512;
+    bool has_rel = true;
+    bool has_sinks = true;
+    std::uint32_t seed = 601;
+  };
+  const std::array<OwnerCase, 3> cases = {{
+      // 4 owners with mixed cells/splits (256 -> splits=1, 2048/512/1536 -> splits>1),
+      // factored rel_states + rel_proj + row_sinks (Inkling-2-Mini C4 shape).
+      {.owners = 4,
+       .seg_rows = 1,
+       .cells = {256, 2048, 512, 1536},
+       .heads = 16,
+       .kv_heads = 4,
+       .rel_dim = 16,
+       .rel_extent = 512,
+       .has_rel = true,
+       .has_sinks = true,
+       .seed = 601},
+      // 2 owners with seg_rows=2, precomputed rel_table, no sinks.
+      {.owners = 2,
+       .seg_rows = 2,
+       .cells = {256, 1536, 0, 0},
+       .heads = 24,
+       .kv_heads = 8,
+       .rel_dim = 0,
+       .rel_extent = 128,
+       .has_rel = true,
+       .has_sinks = false,
+       .seed = 602},
+      // 4 owners sinks-only (no relative bias).
+      {.owners = 4,
+       .seg_rows = 1,
+       .cells = {256, 1024, 384, 2048},
+       .heads = 16,
+       .kv_heads = 4,
+       .rel_dim = 0,
+       .rel_extent = 0,
+       .has_rel = false,
+       .has_sinks = true,
+       .seed = 603},
+  }};
+
+  for (const OwnerCase& tc : cases) {
+    constexpr std::uint64_t kDim = 128;
+    const std::uint64_t total_rows = tc.owners * tc.seg_rows;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kDim));
+
+    ir::Builder b;
+    b.SetOwner(0);
+    const ir::TensorId q =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kDim, tc.heads, total_rows})));
+    const ir::TensorId rel_arg =
+        tc.has_rel
+            ? b.Input(ir::Dense(
+                  Encoding::kF32,
+                  ir::ShapeOf({tc.rel_dim > 0 ? tc.rel_dim : tc.rel_extent, tc.heads, total_rows})))
+            : ir::TensorId{};
+    const ir::TensorId rel_proj =
+        (tc.has_rel && tc.rel_dim > 0)
+            ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.rel_dim, tc.rel_extent})))
+            : ir::TensorId{};
+    const ir::TensorId q_pos =
+        tc.has_rel ? b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({total_rows}))) : ir::TensorId{};
+    const ir::TensorId row_sinks =
+        tc.has_sinks ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.heads, total_rows})))
+                     : ir::TensorId{};
+
+    const ir::TensorDesc qd = b.tensor(q);
+    const ir::TensorDesc rd = tc.has_rel ? b.tensor(rel_arg) : ir::TensorDesc{};
+    const ir::TensorDesc qpd = tc.has_rel ? b.tensor(q_pos) : ir::TensorDesc{};
+    const ir::TensorDesc sd = tc.has_sinks ? b.tensor(row_sinks) : ir::TensorDesc{};
+
+    std::mt19937 rng(tc.seed);
+    std::uniform_real_distribution<float> dist_val(-0.5F, 0.5F);
+    std::uniform_real_distribution<float> dist_bias(-1.5F, 1.5F);
+    auto make_f32 = [&](std::size_t n, auto& d) {
+      std::vector<float> vals(n);
+      for (float& x : vals) x = d(rng);
+      return vals;
+    };
+
+    Inputs bind;
+    bind.values.push_back({q, make_f32(kDim * tc.heads * total_rows, dist_val)});
+    if (tc.has_rel) {
+      if (tc.rel_dim > 0) {
+        bind.values.push_back({rel_arg, make_f32(tc.rel_dim * tc.heads * total_rows, dist_val)});
+        bind.values.push_back({rel_proj, make_f32(tc.rel_dim * tc.rel_extent, dist_val)});
+      } else {
+        bind.values.push_back(
+            {rel_arg, make_f32(tc.rel_extent * tc.heads * total_rows, dist_bias)});
+      }
+    }
+    if (tc.has_sinks) {
+      bind.values.push_back({row_sinks, make_f32(tc.heads * total_rows, dist_bias)});
+    }
+
+    std::vector<std::int64_t> all_qpos(total_rows);
+    ir::TensorId joined{};
+    for (std::uint64_t o = 0; o < tc.owners; ++o) {
+      const std::uint64_t c = tc.cells[o];
+      const ir::TensorId k_raw =
+          b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kDim, tc.kv_heads, c})));
+      const ir::TensorId v_raw =
+          b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kDim, tc.kv_heads, c})));
+      const ir::TensorId mask = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({c, tc.seg_rows})));
+      const ir::TensorId cell_pos =
+          tc.has_rel ? b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({c}))) : ir::TensorId{};
+
+      const ir::TensorId q_view = b.View(q, ir::ShapeOf({kDim, tc.heads, tc.seg_rows}),
+                                         {qd.nb[0], qd.nb[1], qd.nb[2], qd.nb[2] * tc.seg_rows},
+                                         o * tc.seg_rows * qd.nb[2]);
+      const ir::TensorId q_o = b.Permute(q_view, {0, 2, 1, 3});
+      const ir::TensorId k_o = b.Permute(k_raw, {0, 2, 1, 3});
+      const ir::TensorId v_o = b.Permute(v_raw, {0, 2, 1, 3});
+      const ir::TensorId rel_o =
+          tc.has_rel ? b.View(rel_arg,
+                              ir::ShapeOf({tc.rel_dim > 0 ? tc.rel_dim : tc.rel_extent, tc.heads,
+                                           tc.seg_rows}),
+                              {rd.nb[0], rd.nb[1], rd.nb[2], rd.nb[2] * tc.seg_rows},
+                              o * tc.seg_rows * rd.nb[2])
+                     : ir::TensorId{};
+      const ir::TensorId qpos_o = tc.has_rel
+                                      ? b.View(q_pos, ir::ShapeOf({tc.seg_rows}),
+                                               {qpd.nb[0], qpd.nb[0] * tc.seg_rows,
+                                                qpd.nb[0] * tc.seg_rows, qpd.nb[0] * tc.seg_rows},
+                                               o * tc.seg_rows * qpd.nb[0])
+                                      : ir::TensorId{};
+      const ir::TensorId sinks_o =
+          tc.has_sinks
+              ? b.View(row_sinks, ir::ShapeOf({tc.heads, tc.seg_rows}),
+                       {sd.nb[0], sd.nb[1], sd.nb[1] * tc.seg_rows, sd.nb[1] * tc.seg_rows},
+                       o * tc.seg_rows * sd.nb[1])
+              : ir::TensorId{};
+
+      const std::array<ir::TensorId, 9> srcs{q_o,    k_o,      v_o,     mask,    rel_o,
+                                             qpos_o, cell_pos, sinks_o, rel_proj};
+      const std::size_t nsrc = rel_proj.valid() ? 9 : 8;
+      const ir::TensorId att = b.Fused(ir::FusedKind::kBiasedAttention, std::span(srcs).first(nsrc),
+                                       ir::BiasedAttnParams{.scale = scale})[0];
+      const ir::TensorId flat = b.Reshape(att, ir::ShapeOf({kDim * tc.heads, tc.seg_rows}));
+      joined = joined.valid() ? b.Concat(joined, flat, 1) : flat;
+
+      std::vector<std::int64_t> cpos_vals(c);
+      for (std::uint64_t i = 0; i < c; ++i) {
+        cpos_vals[i] = (i % 53 == 7) ? -1 : static_cast<std::int64_t>(i);
+      }
+      const std::int64_t base_pos = static_cast<std::int64_t>(c - tc.seg_rows);
+      std::vector<float> mask_vals(c * tc.seg_rows, -std::numeric_limits<float>::infinity());
+      for (std::uint64_t r = 0; r < tc.seg_rows; ++r) {
+        const std::int64_t qp = base_pos + static_cast<std::int64_t>(r);
+        all_qpos[o * tc.seg_rows + r] = qp;
+        for (std::uint64_t i = 0; i < c; ++i) {
+          if (cpos_vals[i] >= 0 && cpos_vals[i] <= qp) mask_vals[r * c + i] = 0.0F;
+        }
+      }
+      bind.values.push_back({k_raw, make_f32(kDim * tc.kv_heads * c, dist_val)});
+      bind.values.push_back({v_raw, make_f32(kDim * tc.kv_heads * c, dist_val)});
+      bind.values.push_back({mask, std::move(mask_vals)});
+      if (tc.has_rel) bind.ints.push_back({cell_pos, std::move(cpos_vals)});
+    }
+    if (tc.has_rel) bind.ints.push_back({q_pos, std::move(all_qpos)});
+    b.Output(joined);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    auto grouped = RunWithRegistry(*graph, bind, Gpu::Instance().registry(), false);
+    ASSERT_TRUE(grouped.has_value()) << grouped.error();
+    EXPECT_TRUE(grouped->implementations.contains(std::string(kg::kOwnerBiasedAttnName)))
+        << "seed=" << tc.seed << " owners=" << tc.owners;
+    EXPECT_FALSE(grouped->implementations.contains(std::string(kg::kBiasedAttnName)))
+        << "seed=" << tc.seed << " owners=" << tc.owners;
+
+    auto solo = RunWithRegistry(*graph, bind, solo_registry, false);
+    ASSERT_TRUE(solo.has_value()) << solo.error();
+    EXPECT_TRUE(solo->implementations.contains(std::string(kg::kBiasedAttnName)));
+    EXPECT_FALSE(solo->implementations.contains(std::string(kg::kOwnerBiasedAttnName)));
+
+    ASSERT_EQ(grouped->device.size(), solo->device.size());
+    EXPECT_EQ(std::memcmp(grouped->device.data(), solo->device.data(),
+                          grouped->device.size() * sizeof(float)),
+              0)
+        << "seed=" << tc.seed << " owners=" << tc.owners;
+  }
 }
 
 }  // namespace

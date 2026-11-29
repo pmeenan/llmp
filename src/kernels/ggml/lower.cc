@@ -2309,6 +2309,16 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
         return SampleRows(c_, s[0], s[1]);
       }
       break;
+    case Op::kFused:
+      if (n.key.fused == FusedKind::kBiasedAttention) {
+        const auto p = n.Params<ir::BiasedAttnParams>();
+        auto opt = [&](std::size_t i) -> ggml_tensor* {
+          return i < n.nsrc && n.src[i].valid() ? s[i] : nullptr;
+        };
+        return BiasedAttn(c_, s[0], s[1], s[2], s[3], opt(4), opt(5), opt(6), opt(7), p.scale,
+                          opt(8));
+      }
+      break;
     default:
       break;
   }
@@ -9831,6 +9841,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kRelu2) || n.key == ir::Fused(FusedKind::kShortConv) ||
           n.key == ir::Fused(FusedKind::kDynamicConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention) ||
+          n.key == ir::Fused(FusedKind::kOwnerBiasedAttention) ||
           n.key == ir::Fused(FusedKind::kStatelessAttention))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))

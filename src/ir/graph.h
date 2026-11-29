@@ -179,8 +179,9 @@ format::TensorFormat Dense(format::Encoding encoding, const format::Shape& shape
 // A shape of ne (innermost first), rank = ne.size() (at most kMaxDims).
 format::Shape ShapeOf(std::initializer_list<std::uint64_t> ne);
 
-// Eleven since F4a: a four-owner kOwnerAttention with sinks takes them all.
-inline constexpr std::size_t kMaxSources = 11;
+// Twenty-one since Track 2CB: a four-owner kOwnerBiasedAttention with rel_arg,
+// q_pos, row_sinks, rel_proj and per-owner k, v, mask, cell_pos takes them all.
+inline constexpr std::size_t kMaxSources = 21;
 inline constexpr std::size_t kMaxOutputs = 4;
 
 // Whether a node's rows are joined across requests (products, routed

@@ -97,9 +97,7 @@ DeviceChoices DeviceChoicesOf(const LaunchContext& launch) {
             return MulMatIdQPairGluSupported(launch, up, gate);
           },
       .compact_relu2_q8_fits =
-          [&launch](const ggml_tensor* up) {
-            return MulMatIdQCompactRelu2Q8Supported(launch, up);
-          },
+          [&launch](const ggml_tensor* up) { return MulMatIdQCompactRelu2Q8Supported(launch, up); },
       .quant_glu_fusible =
           [&launch](const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* glu) {
             return MulMatVecQGluFusible(launch, gate, up, glu);
@@ -318,6 +316,10 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kFlashAttnMmaGqa2Name, &Attention<&PlanFlashAttnMmaGqa2>},
     {kFlashAttnFa2Name, &First<&PlanFlashAttnFa2>},
     {kBiasedAttnName, &First<&PlanBiasedAttn>},
+    {kOwnerBiasedAttnName,
+     [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       return PlanOwnerBiasedAttn(launch, step.nodes);
+     }},
     {kFlashAttnMmaName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto attention = PlanFlashAttnMma(launch, step.nodes.front(), false);

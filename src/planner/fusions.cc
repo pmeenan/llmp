@@ -641,13 +641,11 @@ bool NeedsRoundedFold(const MatchContext& c, TensorId mixed) {
   for (const NodeId r : c.readers(mixed)) {
     const ir::Node& q = c.node(r);
     if (c.external(q.out[0])) continue;
-    const bool eligible =
-        (q.key == Prim(Op::kMatMul) && q.src[1] == mixed) ||
-        ((q.key == ir::Fused(FusedKind::kMatMulGlu) ||
-          q.key == ir::Fused(FusedKind::kMatMulIdGlu)) &&
-         q.src[2] == mixed);
-    if (eligible &&
-        c.view().IncumbentArithmetic(c.graph(), q) == ir::ProductArithmetic::kBf16F32) {
+    const bool eligible = (q.key == Prim(Op::kMatMul) && q.src[1] == mixed) ||
+                          ((q.key == ir::Fused(FusedKind::kMatMulGlu) ||
+                            q.key == ir::Fused(FusedKind::kMatMulIdGlu)) &&
+                           q.src[2] == mixed);
+    if (eligible && c.view().IncumbentArithmetic(c.graph(), q) == ir::ProductArithmetic::kBf16F32) {
       return true;
     }
   }
@@ -974,31 +972,33 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
 
   // gate = Sigmoid(Mul(Sgn(s), Sqrt(Clamp(Abs(s), 1e-6, +inf))))
   const NodeId gate_n = Made(c, c.node(gated_n).src[1]);
-  if (!Is(c, gate_n, Op::kUnary) || c.node(gate_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSigmoid ||
-      !b.Add(gate_n))
+  if (!Is(c, gate_n, Op::kUnary) ||
+      c.node(gate_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSigmoid || !b.Add(gate_n))
     return std::nullopt;
   const NodeId sm_mul = Made(c, c.node(gate_n).src[0]);
   if (!Is(c, sm_mul, Op::kMul) || !b.Add(sm_mul)) return std::nullopt;
   const NodeId sgn_n = Made(c, c.node(sm_mul).src[0]);
   const NodeId sqrt_n = Made(c, c.node(sm_mul).src[1]);
-  if (!Is(c, sgn_n, Op::kUnary) || c.node(sgn_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSgn ||
-      !Is(c, sqrt_n, Op::kUnary) || c.node(sqrt_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSqrt ||
-      !b.Add({sgn_n, sqrt_n}))
+  if (!Is(c, sgn_n, Op::kUnary) ||
+      c.node(sgn_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSgn ||
+      !Is(c, sqrt_n, Op::kUnary) ||
+      c.node(sqrt_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kSqrt || !b.Add({sgn_n, sqrt_n}))
     return std::nullopt;
   const NodeId clamp_n = Made(c, c.node(sqrt_n).src[0]);
   if (!Is(c, clamp_n, Op::kClamp) || !b.Add(clamp_n)) return std::nullopt;
   const auto cp = c.node(clamp_n).Params<ir::ClampParams>();
   if (cp.min != 1e-6F || !std::isinf(cp.max) || cp.max <= 0.0F) return std::nullopt;
   const NodeId abs_n = Made(c, c.node(clamp_n).src[0]);
-  if (!Is(c, abs_n, Op::kUnary) || c.node(abs_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kAbs ||
-      !b.Add(abs_n))
+  if (!Is(c, abs_n, Op::kUnary) ||
+      c.node(abs_n).Params<ir::UnaryParams>().fn != ir::UnaryFn::kAbs || !b.Add(abs_n))
     return std::nullopt;
   const TensorId s_t = c.node(sgn_n).src[0];
   if (c.node(abs_n).src[0] != s_t) return std::nullopt;
   const NodeId scale_n = Made(c, s_t);
   if (!Is(c, scale_n, Op::kScale) || !b.Add(scale_n)) return std::nullopt;
   const auto sp = c.node(scale_n).Params<ir::ScaleParams>();
-  if (sp.scale != 1.0F / std::sqrt(static_cast<float>(width)) || sp.bias != 0.0F) return std::nullopt;
+  if (sp.scale != 1.0F / std::sqrt(static_cast<float>(width)) || sp.bias != 0.0F)
+    return std::nullopt;
   const NodeId sum_n = Made(c, c.node(scale_n).src[0]);
   if (!Is(c, sum_n, Op::kSumRows) || !b.Add(sum_n)) return std::nullopt;
   const NodeId kq_mul = Made(c, c.node(sum_n).src[0]);
@@ -1029,12 +1029,12 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
   TensorId key_raw{}, norm_key{}, query_in{}, norm_query{};
   float eps_k = 0.0F, eps_q = 0.0F;
   if (!match_grouped(c.node(kq_mul).src[0], key_raw, norm_key, eps_k) ||
-      !match_grouped(c.node(kq_mul).src[1], query_in, norm_query, eps_q) ||
-      query_in != residual || eps_k != eps_q || !(eps_k > 0.0F))
+      !match_grouped(c.node(kq_mul).src[1], query_in, norm_query, eps_q) || query_in != residual ||
+      eps_k != eps_q || !(eps_k > 0.0F))
     return std::nullopt;
   const ir::TensorDesc& kd = c.tensor(key_raw);
-  if (kd.format.encoding != Encoding::kF32 || kd.ne(0) != hw || kd.ne(1) != rows ||
-      kd.ne(2) != 1 || kd.ne(3) != 1)
+  if (kd.format.encoding != Encoding::kF32 || kd.ne(0) != hw || kd.ne(1) != rows || kd.ne(2) != 1 ||
+      kd.ne(3) != 1)
     return std::nullopt;
 
   // conv = Reshape(Cont(SiLU(conv_joined)))
@@ -1254,10 +1254,8 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
     const ir::TensorDesc res_chunk = DenseDesc(Encoding::kF32, {width, hc, chunk_rows});
     const ir::TensorDesc key_chunk = DenseDesc(Encoding::kF32, {hw, chunk_rows});
     const ir::TensorDesc val_chunk = DenseDesc(Encoding::kF32, {width, chunk_rows});
-    const ir::PleMixParams params{.eps = eps_k,
-                                  .conv = conv_taps,
-                                  .dil = dil,
-                                  .owners = static_cast<std::uint32_t>(count)};
+    const ir::PleMixParams params{
+        .eps = eps_k, .conv = conv_taps, .dil = dil, .owners = static_cast<std::uint32_t>(count)};
     std::array<const ir::TensorDesc*, ir::kMaxSources> sd{};
     sd[0] = count == owners ? &c.tensor(residual) : &res_chunk;
     sd[1] = count == owners ? &c.tensor(key_raw) : &key_chunk;
@@ -1268,8 +1266,8 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
     sd[6] = &c.tensor(conv_w);
     sd[7] = &c.tensor(idx_t);
     for (std::size_t o = 0; o < count; ++o) sd[8 + o] = &c.tensor(hist_states[first + o]);
-    const std::array<const ir::TensorDesc*, 1> od = {
-        count == owners ? &c.tensor(outs[0]) : &res_chunk};
+    const std::array<const ir::TensorDesc*, 1> od = {count == owners ? &c.tensor(outs[0])
+                                                                     : &res_chunk};
     if (!Has(c, ir::Fused(FusedKind::kPleMix), std::span(sd).first(8 + count), od,
              ir::ToBytes(params)))
       return std::nullopt;
@@ -1314,10 +1312,8 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
       mapped[6] = cw;
       mapped[7] = idx;
       for (std::size_t o = 0; o < count; ++o) mapped[8 + o] = r.Map(hist_states[first + o]);
-      const ir::PleMixParams params{.eps = eps_k,
-                                    .conv = conv_taps,
-                                    .dil = dil,
-                                    .owners = static_cast<std::uint32_t>(count)};
+      const ir::PleMixParams params{
+          .eps = eps_k, .conv = conv_taps, .dil = dil, .owners = static_cast<std::uint32_t>(count)};
       const TensorId chunk =
           bb.Fused(FusedKind::kPleMix, std::span(mapped).first(8 + count), params)[0];
       joined = joined.valid() ? bb.Concat(joined, chunk, 2) : chunk;
@@ -2762,14 +2758,14 @@ std::optional<Match> FinishGdnChunkBf16Chain(const MatchContext& c, const GdnChu
       return;
     }
     if (q.key == Prim(Op::kConcat)) {
-      r.Set(q.out[0], bl.Concat(r.Map(q.src[0]), r.Map(q.src[1]), q.Params<ir::ConcatParams>().dim));
+      r.Set(q.out[0],
+            bl.Concat(r.Map(q.src[0]), r.Map(q.src[1]), q.Params<ir::ConcatParams>().dim));
       return;
     }
     std::array<TensorId, 3> src{};
     for (std::size_t i = 0; i < q.nsrc; ++i) src[i] = r.Map(q.src[i]);
     const std::array<ir::TensorDesc, 1> req = {gr.tensor(q.out[0])};
-    const ir::ParamBytes params =
-        override_mm_params ? ir::ToBytes(*override_mm_params) : q.params;
+    const ir::ParamBytes params = override_mm_params ? ir::ToBytes(*override_mm_params) : q.params;
     r.Set(q.out[0], bl.Emit(q.key, params, std::span(src).first(q.nsrc), req)[0]);
   };
   return b.Finish(places, std::move(emit), {}, /*allow_bf16_seal=*/true, /*in_place=*/true);
@@ -4909,8 +4905,7 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
     if (!Is(c, reshape, Op::kReshape) || c.taken(reshape)) return std::nullopt;
     const TensorId x = c.node(reshape).src[0];
     const ir::TensorDesc& xd = c.tensor(x);
-    if (xd.format.encoding != Encoding::kF32 || xd.ne(2) != 1 || xd.ne(3) != 1)
-      return std::nullopt;
+    if (xd.format.encoding != Encoding::kF32 || xd.ne(2) != 1 || xd.ne(3) != 1) return std::nullopt;
     for (const NodeId rd : c.readers(c.node(reshape).out[0]))
       if (rd != pu) return std::nullopt;
     Building b(c);
@@ -4955,9 +4950,8 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
                 std::array<TensorId, 5> src{};
                 for (std::size_t i = 0; i < nsrc; ++i) src[i] = r.Map(s[i]);
                 const std::array<ir::TensorDesc, 1> req = {y_bf16};
-                r.local().assign(
-                    1, bl.Emit(ir::Fused(FusedKind::kMatMulIdGlu), ir::ToBytes(params),
-                               std::span<const TensorId>(src.data(), nsrc), req)[0]);
+                r.local().assign(1, bl.Emit(ir::Fused(FusedKind::kMatMulIdGlu), ir::ToBytes(params),
+                                            std::span<const TensorId>(src.data(), nsrc), req)[0]);
                 return;
               }
               const ir::Node& q = g.node(down_id);
@@ -4971,15 +4965,16 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
         }
       }
     }
-    if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) return std::nullopt;
+    if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params)))
+      return std::nullopt;
     auto emit = [=](RewriteContext& r, int) {
       const ir::Graph& g = r.original();
       ContextOf(r, g.node(anchor));
       std::array<TensorId, 5> src{};
       for (std::size_t i = 0; i < nsrc; ++i) src[i] = r.Map(s[i]);
       r.Set(g.node(anchor).out[0],
-            r.builder().Fused(FusedKind::kMatMulIdGlu,
-                              std::span<const TensorId>(src.data(), nsrc), params)[0]);
+            r.builder().Fused(FusedKind::kMatMulIdGlu, std::span<const TensorId>(src.data(), nsrc),
+                              params)[0]);
     };
     return b.Finish({{anchor, 0}}, std::move(emit));
   }
@@ -5254,9 +5249,8 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
   const bool is_matmul = n.key == Prim(Op::kMatMul);
   const bool is_glu = n.key == ir::Fused(FusedKind::kMatMulGlu);
   const bool is_id_glu = n.key == ir::Fused(FusedKind::kMatMulIdGlu);
-  if (c.taken(anchor) ||
-      !(n.key == Prim(Op::kPrepare) || n.key == Prim(Op::kConvert) || is_matmul || is_glu ||
-        is_id_glu)) {
+  if (c.taken(anchor) || !(n.key == Prim(Op::kPrepare) || n.key == Prim(Op::kConvert) ||
+                           is_matmul || is_glu || is_id_glu)) {
     return std::nullopt;
   }
   const TensorId x = is_matmul ? n.src[1] : ((is_glu || is_id_glu) ? n.src[2] : n.src[0]);
@@ -7204,6 +7198,277 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
     }
   };
   return b.Finish({{final_node, 0}}, std::move(emit));
+}
+
+std::optional<Match> OwnerBiasedAttentionMatch(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kBiasedAttention) ||
+      c.taken(anchor)) {
+    return std::nullopt;
+  }
+  const ir::Node& a0 = c.node(anchor);
+  const auto p0 = a0.Params<ir::BiasedAttnParams>();
+  const ir::TensorDesc& q0d = c.tensor(a0.src[0]);
+  const ir::TensorDesc& k0d = c.tensor(a0.src[1]);
+  const ir::TensorDesc& v0d = c.tensor(a0.src[2]);
+  const ir::TensorDesc& m0d = c.tensor(a0.src[3]);
+  const std::uint64_t dim = q0d.ne(0);
+  const std::uint64_t seg_rows = q0d.ne(1);
+  const std::uint64_t heads = q0d.ne(2);
+  const std::uint64_t kv_heads = k0d.ne(2);
+  const std::uint64_t vdim = v0d.ne(0);
+  if (dim != 128 || vdim != 128 || seg_rows == 0 || seg_rows > 8 || heads == 0 || kv_heads == 0 ||
+      heads % kv_heads != 0) {
+    return std::nullopt;
+  }
+  const bool has_rel = a0.source(4).valid();
+  const bool has_sinks = a0.source(7).valid();
+  const bool has_rel_proj = a0.source(8).valid();
+  const TensorId rel_proj = a0.source(8);
+
+  const auto res0 = Only(c, a0.out[0]);
+  if (!res0 || !Is(c, *res0, Op::kReshape)) return std::nullopt;
+  const ir::TensorDesc& r0d = c.tensor(c.node(*res0).out[0]);
+  if (r0d.ne(0) != vdim * heads || r0d.ne(1) != seg_rows || r0d.ne(2) != 1 || r0d.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const auto cat0 = Only(c, c.node(*res0).out[0]);
+  if (!cat0 || !Is(c, *cat0, Op::kConcat) || c.node(*cat0).Params<ir::ConcatParams>().dim != 1 ||
+      c.node(*cat0).src[0] != c.node(*res0).out[0]) {
+    return std::nullopt;
+  }
+
+  struct OwnerSeg {
+    NodeId attn{};
+    NodeId reshape{};
+    NodeId q_perm{};
+    NodeId q_view{};
+    NodeId rel_view{};
+    NodeId qpos_view{};
+    NodeId sinks_view{};
+    TensorId k{};
+    TensorId v{};
+    TensorId mask{};
+    TensorId cell_pos{};
+  };
+
+  std::array<OwnerSeg, ir::kOwnerBiasedAttnMax> segs{};
+  std::array<NodeId, ir::kOwnerBiasedAttnMax - 1> cats{};
+  std::uint32_t owners = 0;
+
+  auto parse_attn = [&](NodeId attn_id, NodeId res_id, OwnerSeg& out) -> bool {
+    if (!attn_id.valid() || c.node(attn_id).key != ir::Fused(FusedKind::kBiasedAttention) ||
+        c.taken(attn_id)) {
+      return false;
+    }
+    const ir::Node& an = c.node(attn_id);
+    const auto ap = an.Params<ir::BiasedAttnParams>();
+    if (ap.scale != p0.scale) return false;
+    const ir::TensorDesc& qd = c.tensor(an.src[0]);
+    const ir::TensorDesc& kd = c.tensor(an.src[1]);
+    const ir::TensorDesc& vd = c.tensor(an.src[2]);
+    const ir::TensorDesc& md = c.tensor(an.src[3]);
+    if (qd.ne(0) != dim || qd.ne(1) != seg_rows || qd.ne(2) != heads || qd.ne(3) != 1 ||
+        kd.ne(0) != dim || kd.ne(2) != kv_heads || kd.ne(3) != 1 ||
+        kd.format.encoding != k0d.format.encoding || vd.ne(0) != vdim || vd.ne(1) != kd.ne(1) ||
+        vd.ne(2) != kv_heads || vd.ne(3) != 1 || vd.format.encoding != v0d.format.encoding ||
+        md.format.encoding != m0d.format.encoding || an.source(4).valid() != has_rel ||
+        an.source(7).valid() != has_sinks || an.source(8).valid() != has_rel_proj ||
+        an.source(8) != rel_proj) {
+      return false;
+    }
+    const ir::TensorDesc& rd = c.tensor(c.node(res_id).out[0]);
+    if (rd.ne(0) != vdim * heads || rd.ne(1) != seg_rows || rd.ne(2) != 1 || rd.ne(3) != 1) {
+      return false;
+    }
+    const NodeId qp = Made(c, an.src[0]);
+    if (!Is(c, qp, Op::kPermute) || Only(c, c.node(qp).out[0]) != attn_id) return false;
+    const auto perm = c.node(qp).Params<ir::PermuteParams>().axes;
+    if (perm != std::array<std::uint8_t, 4>{0, 2, 1, 3}) return false;
+    const NodeId qv = Made(c, c.node(qp).src[0]);
+    if (!Is(c, qv, Op::kView) || Only(c, c.node(qv).out[0]) != qp) return false;
+
+    out.attn = attn_id;
+    out.reshape = res_id;
+    out.q_perm = qp;
+    out.q_view = qv;
+    out.k = an.src[1];
+    out.v = an.src[2];
+    out.mask = an.src[3];
+    if (has_rel) {
+      const NodeId rv = Made(c, an.source(4));
+      const NodeId pv = Made(c, an.source(5));
+      if (!Is(c, rv, Op::kView) || Only(c, c.node(rv).out[0]) != attn_id || !Is(c, pv, Op::kView) ||
+          Only(c, c.node(pv).out[0]) != attn_id) {
+        return false;
+      }
+      out.rel_view = rv;
+      out.qpos_view = pv;
+      out.cell_pos = an.source(6);
+    }
+    if (has_sinks) {
+      const NodeId sv = Made(c, an.source(7));
+      if (!Is(c, sv, Op::kView) || Only(c, c.node(sv).out[0]) != attn_id) return false;
+      out.sinks_view = sv;
+    }
+    return true;
+  };
+
+  if (!parse_attn(anchor, *res0, segs[0])) return std::nullopt;
+  owners = 1;
+
+  NodeId cur_cat = *cat0;
+  while (owners < ir::kOwnerBiasedAttnMax) {
+    const NodeId rhs_res = Made(c, c.node(cur_cat).src[1]);
+    if (!Is(c, rhs_res, Op::kReshape) || Only(c, c.node(rhs_res).out[0]) != cur_cat) break;
+    const NodeId rhs_attn = Made(c, c.node(rhs_res).src[0]);
+    if (Only(c, c.node(rhs_attn).out[0]) != rhs_res) break;
+    if (!parse_attn(rhs_attn, rhs_res, segs[owners])) break;
+    cats[owners - 1] = cur_cat;
+    ++owners;
+    if (owners == ir::kOwnerBiasedAttnMax) break;
+    const auto next_cat = Only(c, c.node(cur_cat).out[0]);
+    if (!next_cat || !Is(c, *next_cat, Op::kConcat) ||
+        c.node(*next_cat).Params<ir::ConcatParams>().dim != 1 ||
+        c.node(*next_cat).src[0] != c.node(cur_cat).out[0]) {
+      break;
+    }
+    cur_cat = *next_cat;
+  }
+  if (owners < 2 || seg_rows * owners > 16) return std::nullopt;
+  const NodeId final_cat = cats[owners - 2];
+
+  const TensorId q_root = c.node(segs[0].q_view).src[0];
+  const ir::TensorDesc& qrd = c.tensor(q_root);
+  const std::uint64_t total_rows = seg_rows * owners;
+  if (qrd.ne(0) != dim || qrd.ne(1) != heads || qrd.ne(2) != total_rows || qrd.ne(3) != 1) {
+    return std::nullopt;
+  }
+  const TensorId rel_root = has_rel ? c.node(segs[0].rel_view).src[0] : TensorId{};
+  const TensorId qpos_root = has_rel ? c.node(segs[0].qpos_view).src[0] : TensorId{};
+  const TensorId sinks_root = has_sinks ? c.node(segs[0].sinks_view).src[0] : TensorId{};
+  if (has_rel) {
+    const ir::TensorDesc& rrd = c.tensor(rel_root);
+    const ir::TensorDesc& prd = c.tensor(qpos_root);
+    if (rrd.ne(1) != heads || rrd.ne(2) != total_rows || rrd.ne(3) != 1 ||
+        prd.ne(0) != total_rows || prd.ne(1) != 1 || prd.ne(2) != 1 || prd.ne(3) != 1) {
+      return std::nullopt;
+    }
+  }
+  if (has_sinks) {
+    const ir::TensorDesc& srd = c.tensor(sinks_root);
+    if (srd.ne(0) != heads || srd.ne(1) != total_rows || srd.ne(2) != 1 || srd.ne(3) != 1) {
+      return std::nullopt;
+    }
+  }
+
+  Building b(c);
+  for (std::uint32_t o = 0; o < owners; ++o) {
+    const OwnerSeg& s = segs[o];
+    const ir::TensorDesc& qvd = c.tensor(c.node(s.q_view).out[0]);
+    if (c.node(s.q_view).src[0] != q_root || qvd.ne(0) != dim || qvd.ne(1) != heads ||
+        qvd.ne(2) != seg_rows || qvd.ne(3) != 1 || qvd.nb[0] != qrd.nb[0] ||
+        qvd.nb[1] != qrd.nb[1] || qvd.nb[2] != qrd.nb[2] ||
+        qvd.view_offset != qrd.view_offset + std::uint64_t{o} * seg_rows * qrd.nb[2]) {
+      return std::nullopt;
+    }
+    if (!b.Add({s.q_view, s.q_perm, s.attn, s.reshape})) return std::nullopt;
+    if (has_rel) {
+      const ir::TensorDesc& rrd = c.tensor(rel_root);
+      const ir::TensorDesc& rvd = c.tensor(c.node(s.rel_view).out[0]);
+      const ir::TensorDesc& prd = c.tensor(qpos_root);
+      const ir::TensorDesc& pvd = c.tensor(c.node(s.qpos_view).out[0]);
+      if (c.node(s.rel_view).src[0] != rel_root || rvd.ne(0) != rrd.ne(0) || rvd.ne(1) != heads ||
+          rvd.ne(2) != seg_rows || rvd.ne(3) != 1 || rvd.nb[0] != rrd.nb[0] ||
+          rvd.nb[1] != rrd.nb[1] || rvd.nb[2] != rrd.nb[2] ||
+          rvd.view_offset != rrd.view_offset + std::uint64_t{o} * seg_rows * rrd.nb[2] ||
+          c.node(s.qpos_view).src[0] != qpos_root || pvd.ne(0) != seg_rows || pvd.ne(1) != 1 ||
+          pvd.ne(2) != 1 || pvd.ne(3) != 1 || pvd.nb[0] != prd.nb[0] ||
+          pvd.view_offset != prd.view_offset + std::uint64_t{o} * seg_rows * prd.nb[0]) {
+        return std::nullopt;
+      }
+      if (!b.Add({s.rel_view, s.qpos_view})) return std::nullopt;
+    }
+    if (has_sinks) {
+      const ir::TensorDesc& srd = c.tensor(sinks_root);
+      const ir::TensorDesc& svd = c.tensor(c.node(s.sinks_view).out[0]);
+      if (c.node(s.sinks_view).src[0] != sinks_root || svd.ne(0) != heads ||
+          svd.ne(1) != seg_rows || svd.ne(2) != 1 || svd.ne(3) != 1 || svd.nb[0] != srd.nb[0] ||
+          svd.nb[1] != srd.nb[1] ||
+          svd.view_offset != srd.view_offset + std::uint64_t{o} * seg_rows * srd.nb[1]) {
+        return std::nullopt;
+      }
+      if (!b.Add(s.sinks_view)) return std::nullopt;
+    }
+    if (!Unwritten(c, s.attn, final_cat, s.k) || !Unwritten(c, s.attn, final_cat, s.v) ||
+        !Unwritten(c, s.attn, final_cat, s.mask) ||
+        (has_rel && !Unwritten(c, s.attn, final_cat, s.cell_pos))) {
+      return std::nullopt;
+    }
+  }
+  for (std::uint32_t i = 0; i + 1 < owners; ++i) {
+    if (!b.Add(cats[i])) return std::nullopt;
+  }
+  if (!Unwritten(c, Made(c, q_root), final_cat, q_root) ||
+      (has_rel && (!Unwritten(c, Made(c, rel_root), final_cat, rel_root) ||
+                   !Unwritten(c, Made(c, qpos_root), final_cat, qpos_root))) ||
+      (has_sinks && !Unwritten(c, Made(c, sinks_root), final_cat, sinks_root)) ||
+      (has_rel_proj && !Unwritten(c, Made(c, rel_proj), final_cat, rel_proj))) {
+    return std::nullopt;
+  }
+
+  const ir::OwnerBiasedAttnParams params{.scale = p0.scale, .owners = owners};
+  const std::size_t nsrc = 5 + (has_rel ? 4 : 3) * static_cast<std::size_t>(owners);
+  std::array<const ir::TensorDesc*, ir::kMaxSources> sd{};
+  sd[0] = &c.tensor(q_root);
+  sd[1] = has_rel ? &c.tensor(rel_root) : nullptr;
+  sd[2] = has_rel ? &c.tensor(qpos_root) : nullptr;
+  sd[3] = has_sinks ? &c.tensor(sinks_root) : nullptr;
+  sd[4] = has_rel_proj ? &c.tensor(rel_proj) : nullptr;
+  for (std::uint32_t o = 0; o < owners; ++o) {
+    sd[5 + o] = &c.tensor(segs[o].k);
+    sd[5 + owners + o] = &c.tensor(segs[o].v);
+    sd[5 + 2 * owners + o] = &c.tensor(segs[o].mask);
+    if (has_rel) sd[5 + 3 * owners + o] = &c.tensor(segs[o].cell_pos);
+  }
+  const std::array<const ir::TensorDesc*, 1> od{&c.tensor(c.node(final_cat).out[0])};
+  if (!Has(c, ir::Fused(FusedKind::kOwnerBiasedAttention), std::span(sd).first(nsrc), od,
+           ir::ToBytes(params))) {
+    return std::nullopt;
+  }
+  if (!b.Closed(std::array{c.node(final_cat).out[0]})) return std::nullopt;
+
+  std::array<TensorId, ir::kOwnerBiasedAttnMax> ks{};
+  std::array<TensorId, ir::kOwnerBiasedAttnMax> vs{};
+  std::array<TensorId, ir::kOwnerBiasedAttnMax> masks{};
+  std::array<TensorId, ir::kOwnerBiasedAttnMax> cpos{};
+  for (std::uint32_t o = 0; o < owners; ++o) {
+    ks[o] = segs[o].k;
+    vs[o] = segs[o].v;
+    masks[o] = segs[o].mask;
+    cpos[o] = segs[o].cell_pos;
+  }
+  auto emit = [final_cat, q_root, rel_root, qpos_root, sinks_root, rel_proj, ks, vs, masks, cpos,
+               has_rel, has_sinks, has_rel_proj, params, nsrc](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(final_cat));
+    ir::Builder& bb = r.builder();
+    std::array<TensorId, ir::kMaxSources> srcs{};
+    srcs[0] = r.Map(q_root);
+    srcs[1] = has_rel ? r.Map(rel_root) : TensorId{};
+    srcs[2] = has_rel ? r.Map(qpos_root) : TensorId{};
+    srcs[3] = has_sinks ? r.Map(sinks_root) : TensorId{};
+    srcs[4] = has_rel_proj ? r.Map(rel_proj) : TensorId{};
+    for (std::uint32_t o = 0; o < params.owners; ++o) {
+      srcs[5 + o] = r.Map(ks[o]);
+      srcs[5 + params.owners + o] = r.Map(vs[o]);
+      srcs[5 + 2 * params.owners + o] = r.Map(masks[o]);
+      if (has_rel) srcs[5 + 3 * params.owners + o] = r.Map(cpos[o]);
+    }
+    const TensorId out =
+        bb.Fused(FusedKind::kOwnerBiasedAttention, std::span(srcs).first(nsrc), params)[0];
+    r.Set(gr.node(final_cat).out[0], out);
+  };
+  return b.Finish({{final_cat, 0}}, std::move(emit));
 }
 
 // ---------------------------------------------------------------- rewrite

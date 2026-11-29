@@ -915,8 +915,8 @@ TEST(IrTest, GdnOwnerCohortsInferValidateAndWriteEveryOwnersState) {
   ASSERT_NE(step_traits, nullptr);
   EXPECT_EQ(conv_traits->written_sources, 0x7F8U);
   EXPECT_EQ(step_traits->written_sources, 0x7F0U);
-  EXPECT_EQ(conv_traits->max_sources, kMaxSources);
-  EXPECT_EQ(step_traits->max_sources, kMaxSources);
+  EXPECT_EQ(conv_traits->max_sources, 11U);
+  EXPECT_EQ(step_traits->max_sources, 11U);
   // Three owners of two rows; heads of 2, one key head, two value heads.
   constexpr std::uint64_t kOwners = 3, kN = 2, kC = 8, kHv = 2;
   const GdnOwnersConvParams conv_p{
