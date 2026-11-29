@@ -15369,4 +15369,203 @@ TEST_F(GgmlExtOpsTest, Track2CQFusedL2ClipBitExact) {
   }
 }
 
+TEST_F(GgmlExtOpsTest, BlockMixRmsNormMatchesStandalone) {
+  constexpr float kMixEps = 1e-6f;
+  constexpr float kNormEps = 1e-5f;
+  constexpr std::size_t kW = 2304;
+  constexpr std::size_t kN = 4;
+  constexpr std::size_t kMaxRows = 5;
+
+  const std::vector<float> e_all = Normal(23101, kW * kN * kMaxRows, 0.8f);
+  const std::vector<float> p_all = Normal(23102, kW * kMaxRows, 0.8f);
+
+  // q = 1: weighted RmsNormMul (emit_mix = false and true), unweighted RmsNorm, and Bf16 elide.
+  {
+    const std::vector<float> qv = Normal(23103, kW, 0.5f);
+    const std::vector<float> wv = Normal(23104, kW, 1.0f);
+    for (const std::size_t rows :
+         {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{5}}) {
+      const std::vector<float> e_sub(e_all.begin(),
+                                     e_all.begin() + static_cast<std::ptrdiff_t>(kW * kN * rows));
+      const std::vector<float> p_sub(p_all.begin(),
+                                     p_all.begin() + static_cast<std::ptrdiff_t>(kW * rows));
+      ggml_tensor* te =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                   static_cast<std::int64_t>(kN), static_cast<std::int64_t>(rows)),
+                e_sub);
+      ggml_tensor* tq =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW), 1), qv);
+      ggml_tensor* tp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                                 static_cast<std::int64_t>(rows)),
+                              p_sub);
+      ggml_tensor* tw =
+          Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW)), wv);
+
+      // Standalone reference: RunBlockMix -> Reshape -> RmsNormMul.
+      ggml_tensor* ref_mix = Place(kg::BlockMix(c(), te, tq, kMixEps, tp));
+      Launched(kg::RunBlockMix(launch(), ref_mix), "ref_block_mix");
+      ggml_tensor* ref_flat = ggml_reshape_2d(c(), ref_mix, static_cast<std::int64_t>(kW),
+                                              static_cast<std::int64_t>(rows));
+      ggml_tensor* ref_norm = Place(ggml_rms_norm(c(), ref_flat, kNormEps));
+      ggml_tensor* ref_mul = Place(ggml_mul(c(), ref_norm, tw));
+      Launched(kg::RmsNormMul(launch(), ref_norm, ref_mul), "ref_rms_norm_mul");
+      const auto want_mix = Download(ref_mix);
+      const auto want_mul = Download(ref_mul);
+
+      for (const bool emit_mix : {false, true}) {
+        const std::vector<float> sentinel(kW * rows, -123.5f);
+        ggml_tensor* mix = Place(kg::BlockMix(c(), te, tq, kMixEps, tp), sentinel);
+        ggml_tensor* flat = ggml_reshape_2d(c(), mix, static_cast<std::int64_t>(kW),
+                                            static_cast<std::int64_t>(rows));
+        ggml_tensor* norm = Place(ggml_rms_norm(c(), flat, kNormEps));
+        ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+        std::array<ggml_tensor*, 3> nodes{mix, norm, mul};
+        std::array<const ggml_tensor*, 3> cnodes{mix, norm, mul};
+        ASSERT_TRUE(kg::CheckBlockMixRmsNorm(cnodes, emit_mix, true));
+        Launched(kg::RunBlockMixRmsNorm(launch(), nodes, emit_mix, true), "block_mix_rms_norm_mul");
+        const auto got_mix = Download(mix);
+        const auto got_mul = Download(mul);
+        for (std::size_t i = 0; i < got_mul.size(); ++i) {
+          ASSERT_NEAR(got_mul[i], want_mul[i], 1e-6f)
+              << "q=1 rows=" << rows << " emit_mix=" << emit_mix << " i=" << i;
+        }
+        if (emit_mix) {
+          for (std::size_t i = 0; i < got_mix.size(); ++i) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got_mix[i]),
+                      std::bit_cast<std::uint32_t>(want_mix[i]))
+                << "emit_mix mismatch rows=" << rows << " i=" << i;
+          }
+        } else {
+          for (std::size_t i = 0; i < got_mix.size(); ++i) {
+            ASSERT_EQ(got_mix[i], -123.5f) << "elided mix was written at i=" << i;
+          }
+        }
+      }
+
+      // Unweighted RmsNorm (emit_mix = false).
+      {
+        ggml_tensor* ref_unw = Place(ggml_rms_norm(c(), ref_flat, kNormEps));
+        Launched(kg::RmsNorm(launch(), ref_unw), "ref_rms_norm");
+        const auto want_unw = Download(ref_unw);
+
+        ggml_tensor* mix = Place(kg::BlockMix(c(), te, tq, kMixEps, tp));
+        ggml_tensor* flat = ggml_reshape_2d(c(), mix, static_cast<std::int64_t>(kW),
+                                            static_cast<std::int64_t>(rows));
+        ggml_tensor* norm = Place(ggml_rms_norm(c(), flat, kNormEps));
+        std::array<ggml_tensor*, 2> nodes{mix, norm};
+        Launched(kg::RunBlockMixRmsNorm(launch(), nodes, false, true), "block_mix_rms_norm_unw");
+        const auto got_unw = Download(norm);
+        for (std::size_t i = 0; i < got_unw.size(); ++i) {
+          ASSERT_NEAR(got_unw[i], want_unw[i], 1e-6f) << "unweighted rows=" << rows << " i=" << i;
+        }
+      }
+
+      // Bf16 elided F32 output.
+      if (rows == 1 || rows == 4) {
+        ggml_tensor* mix = Place(kg::BlockMix(c(), te, tq, kMixEps, tp));
+        ggml_tensor* flat = ggml_reshape_2d(c(), mix, static_cast<std::int64_t>(kW),
+                                            static_cast<std::int64_t>(rows));
+        ggml_tensor* norm = Place(ggml_rms_norm(c(), flat, kNormEps));
+        ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+        ggml_tensor* bf16 = Place(kg::ToBf16(c(), mul));
+        std::array<ggml_tensor*, 4> nodes{mix, norm, mul, bf16};
+        Launched(kg::RunBlockMixRmsNorm(launch(), nodes, false, false),
+                 "block_mix_rms_norm_bf16_elide");
+        const auto raw_bf16 = Download<std::uint16_t>(bf16);
+        ASSERT_EQ(raw_bf16.size(), kW * rows);
+        for (std::size_t i = 0; i < raw_bf16.size(); ++i) {
+          const std::uint32_t bits = static_cast<std::uint32_t>(raw_bf16[i]) << 16;
+          const float got_f = std::bit_cast<float>(bits);
+          ASSERT_NEAR(got_f, want_mul[i], 1e-2f + 1e-2f * std::abs(want_mul[i]))
+              << "bf16 rows=" << rows << " i=" << i;
+        }
+      }
+    }
+  }
+
+  // q = 3 (full-attention Q/K/V): 3 distinct norm weights, rows = 1 and 4, emit_mix false/true.
+  {
+    constexpr std::size_t kQ = 3;
+    const std::vector<float> qv = Normal(23201, kW * kQ, 0.5f);
+    std::array<std::vector<float>, kQ> wv;
+    for (std::size_t k = 0; k < kQ; ++k) wv[k] = Normal(23210U + k, kW, 1.0f);
+    for (const std::size_t rows : {std::size_t{1}, std::size_t{4}}) {
+      const std::vector<float> e_sub(e_all.begin(),
+                                     e_all.begin() + static_cast<std::ptrdiff_t>(kW * kN * rows));
+      const std::vector<float> p_sub(p_all.begin(),
+                                     p_all.begin() + static_cast<std::ptrdiff_t>(kW * rows));
+      ggml_tensor* te =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                   static_cast<std::int64_t>(kN), static_cast<std::int64_t>(rows)),
+                e_sub);
+      ggml_tensor* tq = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                                 static_cast<std::int64_t>(kQ)),
+                              qv);
+      ggml_tensor* tp = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW),
+                                                 static_cast<std::int64_t>(rows)),
+                              p_sub);
+      std::array<ggml_tensor*, kQ> tw{};
+      for (std::size_t k = 0; k < kQ; ++k) {
+        tw[k] = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(kW)), wv[k]);
+      }
+
+      // Reference: standalone BlockMix + Cont(View) + RmsNormMul for each query.
+      ggml_tensor* ref_mix = Place(kg::BlockMix(c(), te, tq, kMixEps, tp));
+      Launched(kg::RunBlockMix(launch(), ref_mix), "ref_block_mix_q3");
+      const auto want_mix = Download(ref_mix);
+      std::array<std::vector<float>, kQ> want_mul;
+      for (std::size_t k = 0; k < kQ; ++k) {
+        ggml_tensor* view =
+            ggml_view_2d(c(), ref_mix, static_cast<std::int64_t>(kW),
+                         static_cast<std::int64_t>(rows), ref_mix->nb[2], k * ref_mix->nb[1]);
+        ggml_tensor* cont = Place(ggml_cont(c(), view));
+        Launched(kg::Cont(launch(), cont), "ref_cont_q3");
+        ggml_tensor* rn = Place(ggml_rms_norm(c(), cont, kNormEps));
+        ggml_tensor* rm = Place(ggml_mul(c(), rn, tw[k]));
+        Launched(kg::RmsNormMul(launch(), rn, rm), "ref_rms_norm_mul_q3");
+        want_mul[k] = Download(rm);
+      }
+
+      for (const bool emit_mix : {false, true}) {
+        ggml_tensor* mix = Place(kg::BlockMix(c(), te, tq, kMixEps, tp));
+        std::array<ggml_tensor*, 1 + 2 * kQ> nodes{};
+        std::array<const ggml_tensor*, 1 + 2 * kQ> cnodes{};
+        nodes[0] = mix;
+        cnodes[0] = mix;
+        std::array<ggml_tensor*, kQ> muls{};
+        for (std::size_t k = 0; k < kQ; ++k) {
+          ggml_tensor* view =
+              ggml_view_2d(c(), mix, static_cast<std::int64_t>(kW), static_cast<std::int64_t>(rows),
+                           mix->nb[2], k * mix->nb[1]);
+          ggml_tensor* cont = Place(ggml_cont(c(), view));
+          ggml_tensor* rn = Place(ggml_rms_norm(c(), cont, kNormEps));
+          ggml_tensor* rm = Place(ggml_mul(c(), rn, tw[k]));
+          nodes[1 + 2 * k] = rn;
+          nodes[2 + 2 * k] = rm;
+          cnodes[1 + 2 * k] = rn;
+          cnodes[2 + 2 * k] = rm;
+          muls[k] = rm;
+        }
+        ASSERT_TRUE(kg::CheckBlockMixRmsNorm(cnodes, emit_mix, true));
+        Launched(kg::RunBlockMixRmsNorm(launch(), nodes, emit_mix, true), "block_mix_rms_norm_q3");
+        for (std::size_t k = 0; k < kQ; ++k) {
+          const auto got = Download(muls[k]);
+          for (std::size_t i = 0; i < got.size(); ++i) {
+            ASSERT_NEAR(got[i], want_mul[k][i], 1e-6f)
+                << "q=3 k=" << k << " rows=" << rows << " emit_mix=" << emit_mix << " i=" << i;
+          }
+        }
+        if (emit_mix) {
+          const auto got_mix = Download(mix);
+          for (std::size_t i = 0; i < got_mix.size(); ++i) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got_mix[i]),
+                      std::bit_cast<std::uint32_t>(want_mix[i]))
+                << "q=3 emit_mix mismatch rows=" << rows << " i=" << i;
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

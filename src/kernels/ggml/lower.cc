@@ -6574,6 +6574,168 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kSsmOwnersConvScanName, std::move(want), origins); !e) return e;
       continue;
     }
+    if (impl.name == kBlockMixName && want.size() == 1 && want[0] != nullptr &&
+        want[0]->src[0] != nullptr && want[0]->src[1] != nullptr) {
+      ggml_tensor* mix = want[0];
+      const std::int64_t w = mix->ne[0];
+      const int q = static_cast<int>(mix->src[1]->ne[1]);
+      const std::int64_t rows = mix->ne[2];
+      if (q >= 1 && q <= 4) {
+        struct QGroup {
+          std::optional<std::size_t> cont_step;
+          ggml_tensor* cont = nullptr;
+          std::optional<std::size_t> norm_step;
+          ggml_tensor* norm = nullptr;
+          ggml_tensor* mul = nullptr;
+          const ggml_tensor* weight = nullptr;
+          std::optional<std::size_t> bf16_step;
+          ggml_tensor* bf16 = nullptr;
+        };
+        std::array<QGroup, 4> groups{};
+        std::vector<std::size_t> origins{i};
+        int matched_norms = 0;
+        std::optional<std::size_t> cur = next_real(i);
+        while (cur && matched_norms < q) {
+          const std::string_view cname = registry_.at(plan_.steps[*cur].implementation).name;
+          if (cname == kContName && wanted[*cur].size() == 1 && wanted[*cur][0] != nullptr &&
+              wanted[*cur][0]->op == GGML_OP_CONT) {
+            const auto qi = BlockMixQueryIndex(mix, wanted[*cur][0]);
+            if (!qi || groups[static_cast<std::size_t>(*qi)].cont_step.has_value() ||
+                groups[static_cast<std::size_t>(*qi)].norm_step.has_value()) {
+              break;
+            }
+            groups[static_cast<std::size_t>(*qi)].cont_step = *cur;
+            groups[static_cast<std::size_t>(*qi)].cont = wanted[*cur][0];
+            origins.push_back(*cur);
+            cur = next_real(*cur);
+            continue;
+          }
+          if ((cname == kRmsNormMulFused && wanted[*cur].size() == 2) ||
+              (cname == kRmsNormName && wanted[*cur].size() == 1)) {
+            ggml_tensor* norm = wanted[*cur][0];
+            ggml_tensor* mul = cname == kRmsNormMulFused ? wanted[*cur][1] : nullptr;
+            if (norm == nullptr || norm->op != GGML_OP_RMS_NORM || norm->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(norm) || norm->ne[0] != w || norm->ne[1] != rows ||
+                norm->ne[2] != 1 || norm->ne[3] != 1) {
+              break;
+            }
+            const auto qi = BlockMixQueryIndex(mix, norm->src[0]);
+            if (!qi || groups[static_cast<std::size_t>(*qi)].norm_step.has_value()) break;
+            auto& g = groups[static_cast<std::size_t>(*qi)];
+            if (g.cont != nullptr && (norm->src[0] != g.cont || !dead_tensor(g.cont, norm))) {
+              break;
+            }
+            if (g.cont == nullptr && norm->src[0] != nullptr && norm->src[0]->op == GGML_OP_CONT) {
+              break;
+            }
+            const ggml_tensor* weight = nullptr;
+            if (mul != nullptr) {
+              if (mul->op != GGML_OP_MUL || (mul->src[0] != norm && mul->src[1] != norm)) break;
+              weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+              if (weight == nullptr || weight->type != GGML_TYPE_F32 || weight->ne[0] != w ||
+                  ggml_nelements(weight) != w || weight->nb[0] != sizeof(float) ||
+                  mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) ||
+                  !ggml_are_same_shape(mul, norm)) {
+                break;
+              }
+            }
+            g.norm_step = *cur;
+            g.norm = norm;
+            g.mul = mul;
+            g.weight = weight;
+            origins.push_back(*cur);
+            ++matched_norms;
+            auto nxt = next_real(*cur);
+            if (mul != nullptr && nxt &&
+                registry_.at(plan_.steps[*nxt].implementation).name == kBf16Name &&
+                wanted[*nxt].size() == 1 && RmsNormMulBf16Pairs(norm, mul, wanted[*nxt][0])) {
+              g.bf16_step = *nxt;
+              g.bf16 = wanted[*nxt][0];
+              origins.push_back(*nxt);
+              nxt = next_real(*nxt);
+            }
+            cur = nxt;
+            continue;
+          }
+          break;
+        }
+        if (matched_norms == q) {
+          bool mix_dead = true;
+          for (const ggml_tensor* k : out_.keep) {
+            if (storage(k) == mix) mix_dead = false;
+          }
+          for (const TensorId o : p_.outputs()) {
+            if (made_.at(o.v) != nullptr && storage(made_.at(o.v)) == mix) mix_dead = false;
+          }
+          for (const TensorId k : p_.keep()) {
+            if (made_.at(k.v) != nullptr && storage(made_.at(k.v)) == mix) mix_dead = false;
+          }
+          for (std::size_t si = 0; mix_dead && si < wanted.size(); ++si) {
+            if (std::ranges::contains(origins, si)) continue;
+            for (const ggml_tensor* n : wanted[si]) {
+              if (n == nullptr) continue;
+              for (const auto* s_node : n->src) {
+                if (storage(s_node) == mix) mix_dead = false;
+              }
+              if (storage(n->view_src) == mix) mix_dead = false;
+            }
+          }
+          const bool emit_mix = !mix_dead;
+          bool any_bf16 = false;
+          bool all_bf16_elide = true;
+          for (int k = 0; k < q; ++k) {
+            const auto& g = groups[static_cast<std::size_t>(k)];
+            if (g.bf16 != nullptr) {
+              any_bf16 = true;
+              if (!mul_dead(*g.norm_step, g.mul, g.bf16)) all_bf16_elide = false;
+            }
+          }
+          const bool emit_f32 = emit_mix || !any_bf16 || !all_bf16_elide;
+          std::array<const ggml_tensor*, 7> inputs{};
+          std::size_t n_inputs = 0;
+          inputs[n_inputs++] = mix->src[0];
+          inputs[n_inputs++] = mix->src[1];
+          if (mix->src[2] != nullptr) inputs[n_inputs++] = mix->src[2];
+          std::array<const ggml_tensor*, 9> outputs{};
+          std::size_t n_outputs = 0;
+          if (emit_mix) outputs[n_outputs++] = mix;
+          for (int k = 0; k < q; ++k) {
+            const auto& g = groups[static_cast<std::size_t>(k)];
+            if (g.weight != nullptr) inputs[n_inputs++] = g.weight;
+            const ggml_tensor* f32_out = g.mul != nullptr ? g.mul : g.norm;
+            if (g.bf16 == nullptr || emit_f32) outputs[n_outputs++] = f32_out;
+            if (g.bf16 != nullptr) outputs[n_outputs++] = g.bf16;
+          }
+          bool safe = true;
+          for (std::size_t oi = 0; safe && oi < n_outputs; ++oi) {
+            for (std::size_t ii = 0; safe && ii < n_inputs; ++ii) {
+              const bool allow_same = mix->src[2] != nullptr && inputs[ii] == mix->src[2] &&
+                                      outputs[oi] != mix && outputs[oi]->type == GGML_TYPE_F32;
+              if (overlaps(outputs[oi], inputs[ii], allow_same)) safe = false;
+            }
+            for (std::size_t oj = oi + 1; safe && oj < n_outputs; ++oj) {
+              if (overlaps(outputs[oi], outputs[oj], false)) safe = false;
+            }
+          }
+          if (safe) {
+            std::vector<ggml_tensor*> fused_nodes;
+            fused_nodes.reserve(1 + static_cast<std::size_t>(q) * 3);
+            fused_nodes.push_back(mix);
+            for (int k = 0; k < q; ++k) {
+              const auto& g = groups[static_cast<std::size_t>(k)];
+              fused_nodes.push_back(g.norm);
+              if (g.mul != nullptr) fused_nodes.push_back(g.mul);
+              if (g.bf16 != nullptr) fused_nodes.push_back(g.bf16);
+            }
+            const std::string_view recipe =
+                !emit_f32 ? kBlockMixRmsNormBf16ElideName
+                          : (emit_mix ? kBlockMixRmsNormName : kBlockMixRmsNormElideName);
+            if (auto e = emit(recipe, std::move(fused_nodes), origins); !e) return e;
+            continue;
+          }
+        }
+      }
+    }
     if (impl.capability && !impl.capability->launches.empty()) {
       for (auto* node : want) {
         auto name = auxiliary(node);
@@ -9753,6 +9915,20 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("an SSM owners conv/scan pair without its two nodes");
       if (!measuring) valid = CheckSsmOwnersConvScan(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kBlockMixRmsNormName ||
+               step.implementation == kBlockMixRmsNormElideName ||
+               step.implementation == kBlockMixRmsNormBf16ElideName) {
+      if (step.nodes.size() < 2 || step.nodes.size() > 13)
+        return Refused("a block_mix/rms_norm fusion without its 2 to 13 nodes");
+      if (!measuring) {
+        std::array<const ggml_tensor*, 13> cnodes{};
+        for (std::size_t r = 0; r < step.nodes.size(); ++r) cnodes[r] = step.nodes[r];
+        const bool emit_mix = step.implementation == kBlockMixRmsNormName;
+        const bool emit_f32 = step.implementation != kBlockMixRmsNormBf16ElideName;
+        valid = CheckBlockMixRmsNorm(
+            std::span<const ggml_tensor* const>(cnodes.data(), step.nodes.size()), emit_mix,
+            emit_f32);
+      }
     } else if (step.nodes.size() == 1) {
       const auto* node = step.nodes[0];
       if (!measuring && step.implementation == kGatedDeltaNetLanesName) {

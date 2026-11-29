@@ -993,6 +993,21 @@ inline constexpr std::string_view kAddRmsNormMulBf16ElideName = "llmp.add_rms_no
 inline constexpr std::string_view kAddRmsNormMulF16Name = "llmp.add_rms_norm_mul_f16";
 inline constexpr std::string_view kAddRmsNormMulF16ElideName = "llmp.add_rms_norm_mul_f16.elide";
 
+// llmp.block_mix_rms_norm / .elide / _bf16.elide: pair llmp.block.mix with its
+// immediately-following ggml.rms_norm / ggml.rms_norm_mul.fused (and optional
+// llmp.bf16) for 1..4 queries in one launch, eliminating intermediate DRAM
+// traffic and separate rms_norm launches.
+std::optional<int> BlockMixQueryIndex(const ggml_tensor* mix, const ggml_tensor* src);
+std::expected<void, KernelFailure> CheckBlockMixRmsNorm(std::span<const ggml_tensor* const> nodes,
+                                                        bool emit_mix, bool emit_f32_with_bf16);
+std::expected<void, KernelFailure> RunBlockMixRmsNorm(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes,
+                                                      bool emit_mix, bool emit_f32_with_bf16);
+inline constexpr std::string_view kBlockMixRmsNormName = "llmp.block_mix_rms_norm";
+inline constexpr std::string_view kBlockMixRmsNormElideName = "llmp.block_mix_rms_norm.elide";
+inline constexpr std::string_view kBlockMixRmsNormBf16ElideName =
+    "llmp.block_mix_rms_norm_bf16.elide";
+
 // Q35-MLX-PF4 / t2bk: llmp.sigmoid_mul: pair ggml.unary (sigmoid) + ggml.mul
 // (when sigmoid has mul as its sole reader) into one vectorized float4 launch.
 // Also accepts a 2D-collapsible row-contiguous F32 view for the sigmoid gate

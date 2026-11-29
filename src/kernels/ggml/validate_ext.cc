@@ -2178,6 +2178,146 @@ std::expected<void, KernelFailure> CheckAddRmsNormMulF16(const ggml_tensor* add,
   return {};
 }
 
+std::optional<int> BlockMixQueryIndex(const ggml_tensor* mix, const ggml_tensor* src) {
+  if (mix == nullptr || src == nullptr || LlmpOpOf(mix) != LlmpOp::kBlockMix) return std::nullopt;
+  const std::int64_t w = mix->ne[0];
+  const std::int64_t q = mix->ne[1];
+  const std::int64_t rows = mix->ne[2];
+  if (q < 1 || q > 4) return std::nullopt;
+  if (src == mix) {
+    return q == 1 ? std::optional<int>(0) : std::nullopt;
+  }
+  const ggml_tensor* cur = src;
+  if (cur->op == GGML_OP_CONT) {
+    if (cur->src[0] == nullptr || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) ||
+        cur->ne[0] != w || cur->ne[1] != rows || cur->ne[2] != 1 || cur->ne[3] != 1) {
+      return std::nullopt;
+    }
+    cur = cur->src[0];
+    if (cur == mix) {
+      return q == 1 ? std::optional<int>(0) : std::nullopt;
+    }
+  }
+  if (cur->type != GGML_TYPE_F32 || cur->ne[0] != w || cur->ne[1] != rows || cur->ne[2] != 1 ||
+      cur->ne[3] != 1 || cur->nb[0] != sizeof(float)) {
+    return std::nullopt;
+  }
+  if (rows > 1 && cur->nb[1] != mix->nb[2]) return std::nullopt;
+  std::size_t offs = 0;
+  const ggml_tensor* root = cur;
+  while (root->view_src != nullptr) {
+    offs += root->view_offs;
+    root = root->view_src;
+    if (root == mix) break;
+  }
+  if (root != mix) return std::nullopt;
+  if (mix->nb[1] == 0 || (offs % mix->nb[1]) != 0) return std::nullopt;
+  const std::size_t idx = offs / mix->nb[1];
+  if (idx >= static_cast<std::size_t>(q)) return std::nullopt;
+  return static_cast<int>(idx);
+}
+
+std::expected<void, KernelFailure> CheckBlockMixRmsNorm(std::span<const ggml_tensor* const> nodes,
+                                                        bool emit_mix, bool emit_f32_with_bf16) {
+  if (nodes.size() < 2) {
+    return Rejected("llmp.block_mix_rms_norm requires a block_mix node and its norm group(s)");
+  }
+  const ggml_tensor* mix = nodes[0];
+  if (auto checked = CheckBlockMix(mix); !checked) return checked;
+  const std::int64_t w = mix->ne[0];
+  const int q = static_cast<int>(mix->ne[1]);
+  const std::int64_t rows = mix->ne[2];
+
+  std::array<const ggml_tensor*, 4> weights{};
+  std::array<const ggml_tensor*, 4> f32_outs{};
+  std::array<const ggml_tensor*, 4> bf16_outs{};
+  std::size_t idx = 1;
+  for (int k = 0; k < q; ++k) {
+    if (idx >= nodes.size() || nodes[idx] == nullptr || nodes[idx]->op != GGML_OP_RMS_NORM) {
+      return Rejected("llmp.block_mix_rms_norm missing rms_norm for query");
+    }
+    const ggml_tensor* norm = nodes[idx++];
+    if (auto checked = CheckRmsNorm(norm); !checked) return checked;
+    const auto q_idx = BlockMixQueryIndex(mix, norm->src[0]);
+    if (!q_idx || *q_idx != k) {
+      return Rejected("llmp.block_mix_rms_norm norm input does not match block_mix query");
+    }
+    if (norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm) || norm->ne[0] != w ||
+        norm->ne[1] != rows || norm->ne[2] != 1 || norm->ne[3] != 1) {
+      return Rejected("llmp.block_mix_rms_norm requires packed 2-D F32 rms_norm");
+    }
+    const ggml_tensor* mul = nullptr;
+    if (idx < nodes.size() && nodes[idx] != nullptr && nodes[idx]->op == GGML_OP_MUL) {
+      mul = nodes[idx++];
+      if (auto checked = CheckRmsNormMul(norm, mul); !checked) return checked;
+      const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+      if (weight == nullptr || weight->type != GGML_TYPE_F32 || weight->ne[0] != w ||
+          ggml_nelements(weight) != w || weight->nb[0] != sizeof(float) ||
+          mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) ||
+          !ggml_are_same_shape(mul, norm)) {
+        return Rejected("llmp.block_mix_rms_norm requires 1-D F32 weight and packed F32 mul");
+      }
+      weights[static_cast<std::size_t>(k)] = weight;
+    }
+    const ggml_tensor* bf16 = nullptr;
+    if (mul != nullptr && idx < nodes.size() && nodes[idx] != nullptr &&
+        LlmpOpOf(nodes[idx]) == LlmpOp::kBf16) {
+      bf16 = nodes[idx++];
+      if (auto checked = CheckRmsNormMulBf16(norm, mul, bf16); !checked) return checked;
+    }
+    const ggml_tensor* f32_out = mul != nullptr ? mul : norm;
+    if (bf16 == nullptr || emit_f32_with_bf16) {
+      f32_outs[static_cast<std::size_t>(k)] = f32_out;
+    }
+    bf16_outs[static_cast<std::size_t>(k)] = bf16;
+  }
+  if (idx != nodes.size()) {
+    return Rejected("llmp.block_mix_rms_norm has trailing unconsumed nodes");
+  }
+
+  std::array<const ggml_tensor*, 7> inputs{};
+  std::size_t n_inputs = 0;
+  inputs[n_inputs++] = mix->src[0];
+  inputs[n_inputs++] = mix->src[1];
+  if (mix->src[2] != nullptr) inputs[n_inputs++] = mix->src[2];
+  for (int k = 0; k < q; ++k) {
+    if (weights[static_cast<std::size_t>(k)] != nullptr) {
+      inputs[n_inputs++] = weights[static_cast<std::size_t>(k)];
+    }
+  }
+
+  std::array<const ggml_tensor*, 9> outputs{};
+  std::size_t n_outputs = 0;
+  if (emit_mix) outputs[n_outputs++] = mix;
+  for (int k = 0; k < q; ++k) {
+    if (f32_outs[static_cast<std::size_t>(k)] != nullptr) {
+      outputs[n_outputs++] = f32_outs[static_cast<std::size_t>(k)];
+    }
+    if (bf16_outs[static_cast<std::size_t>(k)] != nullptr) {
+      outputs[n_outputs++] = bf16_outs[static_cast<std::size_t>(k)];
+    }
+  }
+  for (std::size_t oi = 0; oi < n_outputs; ++oi) {
+    for (std::size_t ii = 0; ii < n_inputs; ++ii) {
+      if (detail::Overlap(outputs[oi], inputs[ii])) {
+        const bool same_partial = mix->src[2] != nullptr && inputs[ii] == mix->src[2] &&
+                                  outputs[oi] != mix && outputs[oi]->type == GGML_TYPE_F32 &&
+                                  outputs[oi]->data == inputs[ii]->data &&
+                                  outputs[oi]->nb[1] == inputs[ii]->nb[1];
+        if (!same_partial) {
+          return Rejected("llmp.block_mix_rms_norm output overlaps an operand");
+        }
+      }
+    }
+    for (std::size_t oj = oi + 1; oj < n_outputs; ++oj) {
+      if (detail::Overlap(outputs[oi], outputs[oj])) {
+        return Rejected("llmp.block_mix_rms_norm outputs overlap each other");
+      }
+    }
+  }
+  return {};
+}
+
 bool AddSoftplusMulPairs(const ggml_tensor* add, const ggml_tensor* sp, const ggml_tensor* mul) {
   if (add == nullptr || sp == nullptr || mul == nullptr || add->op != GGML_OP_ADD ||
       sp->op != GGML_OP_UNARY || ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS ||
@@ -2913,9 +3053,9 @@ bool RmsNormMulRopeScaledPairs(const ggml_tensor* norm, const ggml_tensor* mul,
   const int n_dims = rope->op_params[1];
   const int n_offs = rope->op_params[15];
   if (n_dims <= 0 || (n_dims & 1) != 0 || n_offs < 0 || n_offs + n_dims > d) return false;
-  return d > 0 && (d & 3) == 0 && d <= 4096 && x->view_offs % 16 == 0 && x->nb[0] == sizeof(float) &&
-         x->nb[1] % 16 == 0 &&
-         x->nb[2] % 16 == 0 && x->nb[3] % 16 == 0 && w->ne[0] == d && ggml_nelements(w) == d &&
+  return d > 0 && (d & 3) == 0 && d <= 4096 && x->view_offs % 16 == 0 &&
+         x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0 &&
+         x->nb[3] % 16 == 0 && w->ne[0] == d && ggml_nelements(w) == d &&
          w->nb[0] == sizeof(float) && x->ne[0] == rope->ne[0] && x->ne[1] == rope->ne[1] &&
          x->ne[2] == rope->ne[2] && x->ne[3] == rope->ne[3];
 }

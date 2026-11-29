@@ -5115,4 +5115,87 @@ TEST(GgmlLowerTest, Track2CQFusedL2ClipLowersToSingleStep) {
   }
 }
 
+TEST(GgmlLowerTest, Track2CUBlockMixRmsNormLowersToSingleStep) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const pl::PlanOptions aligned_opts{
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+
+  // Mode 1: BlockMix(q=1) -> Reshape -> RmsNormMul (mix dead -> .elide)
+  // Mode 2: BlockMix(q=1) -> Reshape -> RmsNormMul (mix live -> emit_mix)
+  // Mode 3: BlockMix(q=1) -> Reshape -> RmsNorm (unweighted, mix dead -> .elide)
+  // Mode 4: BlockMix(q=3) -> 3x Cont(View) -> 3x RmsNormMul (rows=4 -> .elide, 0 cont/norm)
+  for (const int mode : {1, 2, 3, 4}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    constexpr std::uint64_t kW = 2304;
+    constexpr std::uint64_t kN = 4;
+    const std::uint64_t q = (mode == 4) ? 3 : 1;
+    const std::uint64_t rows = (mode == 4) ? 4 : 2;
+    const auto entries = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, kN, rows})));
+    const auto partial = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, rows})));
+    std::vector<co::StepWeight> weights;
+    const ir::WeightRef q_ref{.component = 1, .role = 0};
+    const auto queries = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW, q})), q_ref);
+    weights.push_back(co::StepWeight{
+        .tensor = queries, .ref = q_ref, .parts = {{"query", llmp::format::PartRole::kData}}});
+    const auto mix = b.Fused(ir::FusedKind::kBlockMix, std::array{entries, queries, partial},
+                             ir::BlockMixParams{.eps = 1e-6f})[0];
+    if (mode == 4) {
+      const std::uint64_t nb0 = sizeof(float);
+      const std::uint64_t nb1 = kW * nb0;
+      const std::uint64_t nb2 = q * nb1;
+      for (std::uint64_t k = 0; k < q; ++k) {
+        const auto view_shape = ir::ShapeOf({kW, rows});
+        const std::array<std::uint64_t, 4> strides{nb0, nb2, nb2 * rows, nb2 * rows};
+        const auto v = b.View(mix, view_shape, strides, k * nb1);
+        const auto cont = b.Cont(v);
+        const ir::WeightRef w_ref{.component = 2, .role = static_cast<std::uint16_t>(k)};
+        const auto w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), w_ref);
+        weights.push_back(co::StepWeight{
+            .tensor = w, .ref = w_ref, .parts = {{"norm", llmp::format::PartRole::kData}}});
+        const auto normed = b.Mul(b.RmsNorm(cont, 1e-6f), w);
+        b.Output(normed);
+      }
+    } else {
+      const auto flat = b.Reshape(mix, ir::ShapeOf({kW, rows}));
+      ir::TensorId out = b.RmsNorm(flat, 1e-6f);
+      if (mode != 3) {
+        const ir::WeightRef w_ref{.component = 2, .role = 0};
+        const auto w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kW})), w_ref);
+        weights.push_back(co::StepWeight{
+            .tensor = w, .ref = w_ref, .parts = {{"norm", llmp::format::PartRole::kData}}});
+        out = b.Mul(out, w);
+      }
+      b.Output(out);
+      if (mode == 2) b.Output(mix);
+    }
+    // Residual streams (`entries`) stay live across the layer in real models.
+    b.Output(entries);
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << "mode=" << mode;
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+    ASSERT_TRUE(plan) << "mode=" << mode << ": " << plan.error().detail;
+    const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), weights};
+    auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, Device());
+    ASSERT_TRUE(lowered) << "mode=" << mode << ": " << lowered.error().detail;
+
+    const std::string_view want_impl =
+        (mode == 2) ? kg::kBlockMixRmsNormName : kg::kBlockMixRmsNormElideName;
+    const auto fused_steps = std::ranges::count_if(
+        lowered->plan.steps, [&](const auto& s) { return s.implementation == want_impl; });
+    const auto mix_steps = std::ranges::count_if(
+        lowered->plan.steps, [&](const auto& s) { return s.implementation == kg::kBlockMixName; });
+    const auto norm_steps = std::ranges::count_if(lowered->plan.steps, [&](const auto& s) {
+      return s.implementation == kg::kRmsNormMulFused || s.implementation == kg::kRmsNormName;
+    });
+    const auto cont_steps = std::ranges::count_if(
+        lowered->plan.steps, [&](const auto& s) { return s.implementation == kg::kContName; });
+    EXPECT_EQ(fused_steps, 1) << "mode=" << mode;
+    EXPECT_EQ(mix_steps, 0) << "mode=" << mode;
+    EXPECT_EQ(norm_steps, 0) << "mode=" << mode;
+    EXPECT_EQ(cont_steps, 0) << "mode=" << mode;
+  }
+}
+
 }  // namespace

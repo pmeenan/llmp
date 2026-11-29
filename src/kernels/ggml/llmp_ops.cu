@@ -754,6 +754,771 @@ __global__ void __launch_bounds__(256)
   if (!smem) ggml_cuda_pdl_lc();
 }
 
+__device__ __forceinline__ uint2 PackBf16x4(float x, float y, float z, float w) {
+  const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(x, y));
+  const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(z, w));
+  uint2 out;
+  std::memcpy(&out.x, &lo, sizeof(out.x));
+  std::memcpy(&out.y, &hi, sizeof(out.y));
+  return out;
+}
+
+struct BlockMixNormOutputs {
+  const float* weight[4];
+  float* f32_out[4];
+  __nv_bfloat16* bf16_out[4];
+  float norm_eps[4];
+};
+
+struct alignas(8) Bf16x4 {
+  __nv_bfloat162 lo;
+  __nv_bfloat162 hi;
+};
+
+__device__ __forceinline__ void StoreNormVec4(float4 h, float inv_rms, const float* weight,
+                                              float* f32_out, __nv_bfloat16* bf16_out,
+                                              std::int64_t r, int w, int c) {
+  float4 y = make_float4(h.x * inv_rms, h.y * inv_rms, h.z * inv_rms, h.w * inv_rms);
+  if (weight != nullptr) {
+    const float4 wv = reinterpret_cast<const float4*>(weight)[c];
+    y.x *= wv.x;
+    y.y *= wv.y;
+    y.z *= wv.z;
+    y.w *= wv.w;
+  }
+  if (f32_out != nullptr) {
+    reinterpret_cast<float4*>(f32_out + r * w)[c] = y;
+  }
+  if (bf16_out != nullptr) {
+    reinterpret_cast<Bf16x4*>(bf16_out + r * w)[c] = Bf16x4{
+        __float22bfloat162_rn(make_float2(y.x, y.y)), __float22bfloat162_rn(make_float2(y.z, y.w))};
+  }
+}
+
+__device__ __forceinline__ void StoreNormScalar(float h, float inv_rms, const float* weight,
+                                                float* f32_out, __nv_bfloat16* bf16_out,
+                                                std::int64_t r, int w, std::int64_t c) {
+  float y = h * inv_rms;
+  if (weight != nullptr) y *= weight[c];
+  if (f32_out != nullptr) f32_out[r * w + c] = y;
+  if (bf16_out != nullptr) bf16_out[r * w + c] = __float2bfloat16_rn(y);
+}
+
+// 4-CTA cluster variant of BlockMix + RmsNorm(+Mul+Bf16) for small decode batches
+// (rows <= 4): caches entries in dynamic shared memory, computes mixed outputs into
+// sh_e4 (reusing the same shared buffer with max(total_n, q) slots), reduces each
+// output's sum-of-squares across the cluster via DSMEM, and writes normalized
+// F32 and/or BF16 outputs (and optionally the raw mix output when mix_out != nullptr).
+template <bool kMultiQ>
+__global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
+    BlockMixRmsNormClusterKernel(const float* entries, const float* queries, const float* partial,
+                                 float* __restrict__ mix_out, BlockMixNormOutputs norm, int w,
+                                 int n_entries, int total_n, int q, std::int64_t e_s1,
+                                 std::int64_t e_s2, float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  ggml_cuda_pdl_sync();
+  extern __shared__ float4 sh_e4[];
+  __shared__ BlockMixClusterSmem st;
+
+  const auto cluster = cooperative_groups::this_cluster();
+  const unsigned rank = cluster.block_rank();
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int gtid = static_cast<int>(rank) * kBlockMixClusterThreads + tid;
+  const std::int64_t r = static_cast<std::int64_t>(blockIdx.x / kBlockMixCluster);
+  const float inv_w = 1.0f / static_cast<float>(w);
+  const float inv_sqrt_w = rsqrtf(static_cast<float>(w));
+  const int w4 = w >> 2;
+  const int iters = (w4 + 255) >> 8;
+  const std::int64_t e_s1_4 = e_s1 >> 2;
+  const auto* row_e4 = reinterpret_cast<const float4*>(entries + r * e_s2);
+  const auto* row_p4 =
+      partial != nullptr ? reinterpret_cast<const float4*>(partial + r * w) : nullptr;
+  const auto* q4 = reinterpret_cast<const float4*>(queries);
+
+  for (int i = 0; i < total_n; ++i) {
+    const float4* ei = i < n_entries ? row_e4 + static_cast<std::int64_t>(i) * e_s1_4 : row_p4;
+    float4* sh_i = sh_e4 + static_cast<std::int64_t>(i * iters) * kBlockMixClusterThreads;
+    float ss = 0.0f;
+    float dot0 = 0.0f;
+    float dot1 = 0.0f;
+    float dot2 = 0.0f;
+    float dot3 = 0.0f;
+    for (int iter = 0; iter < iters; ++iter) {
+      const int c = gtid + (iter << 8);
+      if (c < w4) {
+        const float4 x = ei[c];
+        sh_i[iter * kBlockMixClusterThreads + tid] = x;
+        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        {
+          const float4 qv = q4[c];
+          dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+        }
+        if constexpr (kMultiQ) {
+          if (q > 1) {
+            const float4 qv = q4[static_cast<std::int64_t>(1) * w4 + c];
+            dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          }
+          if (q > 2) {
+            const float4 qv = q4[static_cast<std::int64_t>(2) * w4 + c];
+            dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          }
+          if (q > 3) {
+            const float4 qv = q4[static_cast<std::int64_t>(3) * w4 + c];
+            dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          }
+        }
+      }
+    }
+    ss = WarpSum32(ss);
+    if (lane == 0) st.warp_ss[warp][i] = ss;
+    {
+      const float d = WarpSum32(dot0);
+      if (lane == 0) st.warp_dot[warp][0][i] = d;
+    }
+    if constexpr (kMultiQ) {
+      if (q > 1) {
+        const float d = WarpSum32(dot1);
+        if (lane == 0) st.warp_dot[warp][1][i] = d;
+      }
+      if (q > 2) {
+        const float d = WarpSum32(dot2);
+        if (lane == 0) st.warp_dot[warp][2][i] = d;
+      }
+      if (q > 3) {
+        const float d = WarpSum32(dot3);
+        if (lane == 0) st.warp_dot[warp][3][i] = d;
+      }
+    }
+  }
+  __syncthreads();
+  cluster.sync();
+
+  if (warp == 0) {
+    float inv_rms_lane = 0.0f;
+    if (lane < total_n) {
+      float total_ss = 0.0f;
+#pragma unroll
+      for (unsigned rk = 0; rk < static_cast<unsigned>(kBlockMixCluster); ++rk) {
+        const auto* peer = cluster.map_shared_rank(&st, rk);
+        total_ss += peer->warp_ss[0][lane];
+        total_ss += peer->warp_ss[1][lane];
+      }
+      inv_rms_lane = rsqrtf(total_ss * inv_w + eps);
+    }
+    const int q_lim = kMultiQ ? q : 1;
+    for (int k = 0; k < q_lim; ++k) {
+      float sc = -INFINITY;
+      if (lane < total_n) {
+        float total_dot = 0.0f;
+#pragma unroll
+        for (unsigned rk = 0; rk < static_cast<unsigned>(kBlockMixCluster); ++rk) {
+          const auto* peer = cluster.map_shared_rank(&st, rk);
+          total_dot += peer->warp_dot[0][k][lane];
+          total_dot += peer->warp_dot[1][k][lane];
+        }
+        sc = (total_dot * inv_rms_lane) * inv_sqrt_w;
+      }
+      float m = sc;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off, 16));
+      const float ex = lane < total_n ? expf(sc - m) : 0.0f;
+      float sum = ex;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off, 16);
+      if (lane < total_n) {
+        st.w_eff[k][lane] = (ex / sum) * inv_rms_lane;
+      }
+    }
+  }
+  cluster.sync();
+
+  auto* row_mix4 = mix_out != nullptr ? reinterpret_cast<float4*>(mix_out + (r * q) * w) : nullptr;
+  float out_ss0 = 0.0f;
+  float out_ss1 = 0.0f;
+  float out_ss2 = 0.0f;
+  float out_ss3 = 0.0f;
+  for (int iter = 0; iter < iters; ++iter) {
+    const int c = gtid + (iter << 8);
+    if (c < w4) {
+      float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int i = 0; i < total_n; ++i) {
+        const float4 x =
+            sh_e4[(static_cast<std::int64_t>(i * iters) + iter) * kBlockMixClusterThreads + tid];
+        {
+          const float wf = st.w_eff[0][i];
+          acc0.x += wf * x.x;
+          acc0.y += wf * x.y;
+          acc0.z += wf * x.z;
+          acc0.w += wf * x.w;
+        }
+        if constexpr (kMultiQ) {
+          if (q > 1) {
+            const float wf = st.w_eff[1][i];
+            acc1.x += wf * x.x;
+            acc1.y += wf * x.y;
+            acc1.z += wf * x.z;
+            acc1.w += wf * x.w;
+          }
+          if (q > 2) {
+            const float wf = st.w_eff[2][i];
+            acc2.x += wf * x.x;
+            acc2.y += wf * x.y;
+            acc2.z += wf * x.z;
+            acc2.w += wf * x.w;
+          }
+          if (q > 3) {
+            const float wf = st.w_eff[3][i];
+            acc3.x += wf * x.x;
+            acc3.y += wf * x.y;
+            acc3.z += wf * x.z;
+            acc3.w += wf * x.w;
+          }
+        }
+      }
+      if (row_mix4 != nullptr) {
+        row_mix4[c] = acc0;
+        if constexpr (kMultiQ) {
+          if (q > 1) row_mix4[static_cast<std::int64_t>(1) * w4 + c] = acc1;
+          if (q > 2) row_mix4[static_cast<std::int64_t>(2) * w4 + c] = acc2;
+          if (q > 3) row_mix4[static_cast<std::int64_t>(3) * w4 + c] = acc3;
+        }
+      }
+      sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid] = acc0;
+      out_ss0 += acc0.x * acc0.x + acc0.y * acc0.y + acc0.z * acc0.z + acc0.w * acc0.w;
+      if constexpr (kMultiQ) {
+        if (q > 1) {
+          sh_e4[(static_cast<std::int64_t>(iters) + iter) * kBlockMixClusterThreads + tid] = acc1;
+          out_ss1 += acc1.x * acc1.x + acc1.y * acc1.y + acc1.z * acc1.z + acc1.w * acc1.w;
+        }
+        if (q > 2) {
+          sh_e4[(static_cast<std::int64_t>(2 * iters) + iter) * kBlockMixClusterThreads + tid] =
+              acc2;
+          out_ss2 += acc2.x * acc2.x + acc2.y * acc2.y + acc2.z * acc2.z + acc2.w * acc2.w;
+        }
+        if (q > 3) {
+          sh_e4[(static_cast<std::int64_t>(3 * iters) + iter) * kBlockMixClusterThreads + tid] =
+              acc3;
+          out_ss3 += acc3.x * acc3.x + acc3.y * acc3.y + acc3.z * acc3.z + acc3.w * acc3.w;
+        }
+      }
+    }
+  }
+  out_ss0 = WarpSum32(out_ss0);
+  if (lane == 0) st.warp_ss[warp][0] = out_ss0;
+  if constexpr (kMultiQ) {
+    if (q > 1) {
+      const float s = WarpSum32(out_ss1);
+      if (lane == 0) st.warp_ss[warp][1] = s;
+    }
+    if (q > 2) {
+      const float s = WarpSum32(out_ss2);
+      if (lane == 0) st.warp_ss[warp][2] = s;
+    }
+    if (q > 3) {
+      const float s = WarpSum32(out_ss3);
+      if (lane == 0) st.warp_ss[warp][3] = s;
+    }
+  }
+  __syncthreads();
+  cluster.sync();
+
+  if (warp == 0) {
+    const int q_lim = kMultiQ ? q : 1;
+    if (lane < q_lim) {
+      float total_ss = 0.0f;
+#pragma unroll
+      for (unsigned rk = 0; rk < static_cast<unsigned>(kBlockMixCluster); ++rk) {
+        const auto* peer = cluster.map_shared_rank(&st, rk);
+        total_ss += peer->warp_ss[0][lane];
+        total_ss += peer->warp_ss[1][lane];
+      }
+      float neps = norm.norm_eps[0];
+      if constexpr (kMultiQ) {
+        if (lane == 1)
+          neps = norm.norm_eps[1];
+        else if (lane == 2)
+          neps = norm.norm_eps[2];
+        else if (lane == 3)
+          neps = norm.norm_eps[3];
+      }
+      st.w_eff[lane][0] = rsqrtf(total_ss * inv_w + neps);
+    }
+  }
+  cluster.sync();
+  ggml_cuda_pdl_lc();
+
+  const float inv0 = st.w_eff[0][0];
+  const float inv1 = kMultiQ ? st.w_eff[1][0] : 0.0f;
+  const float inv2 = kMultiQ ? st.w_eff[2][0] : 0.0f;
+  const float inv3 = kMultiQ ? st.w_eff[3][0] : 0.0f;
+  for (int iter = 0; iter < iters; ++iter) {
+    const int c = gtid + (iter << 8);
+    if (c < w4) {
+      const float4 h0 = sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid];
+      StoreNormVec4(h0, inv0, norm.weight[0], norm.f32_out[0], norm.bf16_out[0], r, w, c);
+      if constexpr (kMultiQ) {
+        if (q > 1) {
+          const float4 h1 =
+              sh_e4[(static_cast<std::int64_t>(iters) + iter) * kBlockMixClusterThreads + tid];
+          StoreNormVec4(h1, inv1, norm.weight[1], norm.f32_out[1], norm.bf16_out[1], r, w, c);
+        }
+        if (q > 2) {
+          const float4 h2 =
+              sh_e4[(static_cast<std::int64_t>(2 * iters) + iter) * kBlockMixClusterThreads + tid];
+          StoreNormVec4(h2, inv2, norm.weight[2], norm.f32_out[2], norm.bf16_out[2], r, w, c);
+        }
+        if (q > 3) {
+          const float4 h3 =
+              sh_e4[(static_cast<std::int64_t>(3 * iters) + iter) * kBlockMixClusterThreads + tid];
+          StoreNormVec4(h3, inv3, norm.weight[3], norm.f32_out[3], norm.bf16_out[3], r, w, c);
+        }
+      }
+    }
+  }
+#else
+  (void)entries;
+  (void)queries;
+  (void)partial;
+  (void)mix_out;
+  (void)norm;
+  (void)w;
+  (void)n_entries;
+  (void)total_n;
+  (void)q;
+  (void)e_s1;
+  (void)e_s2;
+  (void)eps;
+  __trap();
+#endif
+}
+
+template <bool kMultiQ>
+__global__ void __launch_bounds__(256, 2)
+    BlockMixRmsNormKernel(const float* entries, const float* queries, const float* partial,
+                          float* __restrict__ mix_out, BlockMixNormOutputs norm, int w,
+                          int n_entries, int total_n, int q, std::int64_t e_s1, std::int64_t e_s2,
+                          float eps, bool use_smem, bool vec4_ok) {
+  ggml_cuda_pdl_sync();
+  extern __shared__ float4 sh_e4[];
+  __shared__ BlockMixStaticSmem st;
+  auto& warp_ss = st.warp_ss;
+  auto& warp_dot = st.warp_dot;
+  auto& w_eff = st.w_eff;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const std::int64_t r = blockIdx.x;
+  const float inv_w = 1.0f / static_cast<float>(w);
+  const float inv_sqrt_w = rsqrtf(static_cast<float>(w));
+  const float* row_entries = entries + r * e_s2;
+  const float* row_partial = partial != nullptr ? partial + r * w : nullptr;
+  const bool vec4 = vec4_ok;
+  const bool smem = use_smem && vec4;
+
+  if (vec4) {
+    const int w4 = w >> 2;
+    const std::int64_t e_s1_4 = e_s1 >> 2;
+    const auto* row_e4 = reinterpret_cast<const float4*>(row_entries);
+    const auto* row_p4 = reinterpret_cast<const float4*>(row_partial);
+    const auto* q4 = reinterpret_cast<const float4*>(queries);
+    for (int i = 0; i < total_n; ++i) {
+      const float4* ei = i < n_entries ? row_e4 + static_cast<std::int64_t>(i) * e_s1_4 : row_p4;
+      float4* sh_i = smem ? sh_e4 + static_cast<std::int64_t>(i) * w4 : nullptr;
+      float ss = 0.0f;
+      float dot0 = 0.0f;
+      float dot1 = 0.0f;
+      float dot2 = 0.0f;
+      float dot3 = 0.0f;
+      for (int c = tid; c < w4; c += 256) {
+        const float4 x = ei[c];
+        if (smem) sh_i[c] = x;
+        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        {
+          const float4 qv = q4[c];
+          dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+        }
+        if constexpr (kMultiQ) {
+          if (q > 1) {
+            const float4 qv = q4[static_cast<std::int64_t>(1) * w4 + c];
+            dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          }
+          if (q > 2) {
+            const float4 qv = q4[static_cast<std::int64_t>(2) * w4 + c];
+            dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          }
+          if (q > 3) {
+            const float4 qv = q4[static_cast<std::int64_t>(3) * w4 + c];
+            dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          }
+        }
+      }
+      ss = WarpSum32(ss);
+      if (lane == 0) warp_ss[warp][i] = ss;
+      {
+        const float d = WarpSum32(dot0);
+        if (lane == 0) warp_dot[warp][0][i] = d;
+      }
+      if constexpr (kMultiQ) {
+        if (q > 1) {
+          const float d = WarpSum32(dot1);
+          if (lane == 0) warp_dot[warp][1][i] = d;
+        }
+        if (q > 2) {
+          const float d = WarpSum32(dot2);
+          if (lane == 0) warp_dot[warp][2][i] = d;
+        }
+        if (q > 3) {
+          const float d = WarpSum32(dot3);
+          if (lane == 0) warp_dot[warp][3][i] = d;
+        }
+      }
+    }
+  } else {
+    for (int i = 0; i < total_n; ++i) {
+      const float* ei =
+          i < n_entries ? row_entries + static_cast<std::int64_t>(i) * e_s1 : row_partial;
+      float ss = 0.0f;
+      float dot0 = 0.0f;
+      float dot1 = 0.0f;
+      float dot2 = 0.0f;
+      float dot3 = 0.0f;
+      for (std::int64_t c = tid; c < w; c += 256) {
+        const float x = ei[c];
+        ss += x * x;
+        dot0 += x * queries[c];
+        if constexpr (kMultiQ) {
+          if (q > 1) dot1 += x * queries[static_cast<std::int64_t>(1) * w + c];
+          if (q > 2) dot2 += x * queries[static_cast<std::int64_t>(2) * w + c];
+          if (q > 3) dot3 += x * queries[static_cast<std::int64_t>(3) * w + c];
+        }
+      }
+      ss = WarpSum32(ss);
+      if (lane == 0) warp_ss[warp][i] = ss;
+      {
+        const float d = WarpSum32(dot0);
+        if (lane == 0) warp_dot[warp][0][i] = d;
+      }
+      if constexpr (kMultiQ) {
+        if (q > 1) {
+          const float d = WarpSum32(dot1);
+          if (lane == 0) warp_dot[warp][1][i] = d;
+        }
+        if (q > 2) {
+          const float d = WarpSum32(dot2);
+          if (lane == 0) warp_dot[warp][2][i] = d;
+        }
+        if (q > 3) {
+          const float d = WarpSum32(dot3);
+          if (lane == 0) warp_dot[warp][3][i] = d;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    float inv_rms_lane = 0.0f;
+    if (lane < total_n) {
+      float total_ss = 0.0f;
+#pragma unroll
+      for (int wp = 0; wp < 8; ++wp) total_ss += warp_ss[wp][lane];
+      inv_rms_lane = rsqrtf(total_ss * inv_w + eps);
+    }
+    const int q_lim = kMultiQ ? q : 1;
+    for (int k = 0; k < q_lim; ++k) {
+      float sc = -INFINITY;
+      if (lane < total_n) {
+        float total_dot = 0.0f;
+#pragma unroll
+        for (int wp = 0; wp < 8; ++wp) total_dot += warp_dot[wp][k][lane];
+        sc = (total_dot * inv_rms_lane) * inv_sqrt_w;
+      }
+      float m = sc;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off, 16));
+      const float ex = lane < total_n ? expf(sc - m) : 0.0f;
+      float sum = ex;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off, 16);
+      if (lane < total_n) {
+        w_eff[k][lane] = (ex / sum) * inv_rms_lane;
+      }
+    }
+  }
+  __syncthreads();
+
+  float* row_mix = mix_out != nullptr ? mix_out + (r * q) * w : nullptr;
+  float out_ss0 = 0.0f;
+  float out_ss1 = 0.0f;
+  float out_ss2 = 0.0f;
+  float out_ss3 = 0.0f;
+  if (vec4) {
+    const int w4 = w >> 2;
+    const std::int64_t e_s1_4 = e_s1 >> 2;
+    const auto* row_e4 = reinterpret_cast<const float4*>(row_entries);
+    const auto* row_p4 = reinterpret_cast<const float4*>(row_partial);
+    auto* row_mix4 = reinterpret_cast<float4*>(row_mix);
+    for (int c = tid; c < w4; c += 256) {
+      float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int i = 0; i < total_n; ++i) {
+        const float4 x =
+            smem ? sh_e4[static_cast<std::int64_t>(i) * w4 + c]
+                 : (i < n_entries ? row_e4[static_cast<std::int64_t>(i) * e_s1_4 + c] : row_p4[c]);
+        {
+          const float wf = w_eff[0][i];
+          acc0.x += wf * x.x;
+          acc0.y += wf * x.y;
+          acc0.z += wf * x.z;
+          acc0.w += wf * x.w;
+        }
+        if constexpr (kMultiQ) {
+          if (q > 1) {
+            const float wf = w_eff[1][i];
+            acc1.x += wf * x.x;
+            acc1.y += wf * x.y;
+            acc1.z += wf * x.z;
+            acc1.w += wf * x.w;
+          }
+          if (q > 2) {
+            const float wf = w_eff[2][i];
+            acc2.x += wf * x.x;
+            acc2.y += wf * x.y;
+            acc2.z += wf * x.z;
+            acc2.w += wf * x.w;
+          }
+          if (q > 3) {
+            const float wf = w_eff[3][i];
+            acc3.x += wf * x.x;
+            acc3.y += wf * x.y;
+            acc3.z += wf * x.z;
+            acc3.w += wf * x.w;
+          }
+        }
+      }
+      if (row_mix4 != nullptr) {
+        row_mix4[c] = acc0;
+        if constexpr (kMultiQ) {
+          if (q > 1) row_mix4[static_cast<std::int64_t>(1) * w4 + c] = acc1;
+          if (q > 2) row_mix4[static_cast<std::int64_t>(2) * w4 + c] = acc2;
+          if (q > 3) row_mix4[static_cast<std::int64_t>(3) * w4 + c] = acc3;
+        }
+      }
+      if (smem) sh_e4[c] = acc0;
+      out_ss0 += acc0.x * acc0.x + acc0.y * acc0.y + acc0.z * acc0.z + acc0.w * acc0.w;
+      if constexpr (kMultiQ) {
+        if (q > 1) {
+          if (smem) sh_e4[static_cast<std::int64_t>(1) * w4 + c] = acc1;
+          out_ss1 += acc1.x * acc1.x + acc1.y * acc1.y + acc1.z * acc1.z + acc1.w * acc1.w;
+        }
+        if (q > 2) {
+          if (smem) sh_e4[static_cast<std::int64_t>(2) * w4 + c] = acc2;
+          out_ss2 += acc2.x * acc2.x + acc2.y * acc2.y + acc2.z * acc2.z + acc2.w * acc2.w;
+        }
+        if (q > 3) {
+          if (smem) sh_e4[static_cast<std::int64_t>(3) * w4 + c] = acc3;
+          out_ss3 += acc3.x * acc3.x + acc3.y * acc3.y + acc3.z * acc3.z + acc3.w * acc3.w;
+        }
+      }
+    }
+  } else {
+    for (std::int64_t c = tid; c < w; c += 256) {
+      float acc0 = 0.0f;
+      float acc1 = 0.0f;
+      float acc2 = 0.0f;
+      float acc3 = 0.0f;
+      for (int i = 0; i < total_n; ++i) {
+        const float x =
+            i < n_entries ? row_entries[static_cast<std::int64_t>(i) * e_s1 + c] : row_partial[c];
+        acc0 += w_eff[0][i] * x;
+        if constexpr (kMultiQ) {
+          if (q > 1) acc1 += w_eff[1][i] * x;
+          if (q > 2) acc2 += w_eff[2][i] * x;
+          if (q > 3) acc3 += w_eff[3][i] * x;
+        }
+      }
+      if (row_mix != nullptr) {
+        row_mix[c] = acc0;
+        if constexpr (kMultiQ) {
+          if (q > 1) row_mix[static_cast<std::int64_t>(1) * w + c] = acc1;
+          if (q > 2) row_mix[static_cast<std::int64_t>(2) * w + c] = acc2;
+          if (q > 3) row_mix[static_cast<std::int64_t>(3) * w + c] = acc3;
+        }
+      }
+      out_ss0 += acc0 * acc0;
+      if constexpr (kMultiQ) {
+        if (q > 1) out_ss1 += acc1 * acc1;
+        if (q > 2) out_ss2 += acc2 * acc2;
+        if (q > 3) out_ss3 += acc3 * acc3;
+      }
+    }
+  }
+  out_ss0 = WarpSum32(out_ss0);
+  if (lane == 0) warp_ss[warp][0] = out_ss0;
+  if constexpr (kMultiQ) {
+    if (q > 1) {
+      const float s = WarpSum32(out_ss1);
+      if (lane == 0) warp_ss[warp][1] = s;
+    }
+    if (q > 2) {
+      const float s = WarpSum32(out_ss2);
+      if (lane == 0) warp_ss[warp][2] = s;
+    }
+    if (q > 3) {
+      const float s = WarpSum32(out_ss3);
+      if (lane == 0) warp_ss[warp][3] = s;
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int q_lim = kMultiQ ? q : 1;
+    if (lane < q_lim) {
+      float total_ss = 0.0f;
+#pragma unroll
+      for (int wp = 0; wp < 8; ++wp) total_ss += warp_ss[wp][lane];
+      float neps = norm.norm_eps[0];
+      if constexpr (kMultiQ) {
+        if (lane == 1)
+          neps = norm.norm_eps[1];
+        else if (lane == 2)
+          neps = norm.norm_eps[2];
+        else if (lane == 3)
+          neps = norm.norm_eps[3];
+      }
+      warp_dot[0][lane][0] = rsqrtf(total_ss * inv_w + neps);
+    }
+  }
+  __syncthreads();
+  if (smem) ggml_cuda_pdl_lc();
+
+  const float inv0 = warp_dot[0][0][0];
+  const float inv1 = kMultiQ ? warp_dot[0][1][0] : 0.0f;
+  const float inv2 = kMultiQ ? warp_dot[0][2][0] : 0.0f;
+  const float inv3 = kMultiQ ? warp_dot[0][3][0] : 0.0f;
+  if (vec4) {
+    const int w4 = w >> 2;
+    const std::int64_t e_s1_4 = e_s1 >> 2;
+    const auto* row_e4 = reinterpret_cast<const float4*>(row_entries);
+    const auto* row_p4 = reinterpret_cast<const float4*>(row_partial);
+    const auto* row_mix4 = reinterpret_cast<const float4*>(row_mix);
+    for (int c = tid; c < w4; c += 256) {
+      float4 h0;
+      float4 h1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 h2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 h3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (smem) {
+        h0 = sh_e4[c];
+        if constexpr (kMultiQ) {
+          if (q > 1) h1 = sh_e4[static_cast<std::int64_t>(1) * w4 + c];
+          if (q > 2) h2 = sh_e4[static_cast<std::int64_t>(2) * w4 + c];
+          if (q > 3) h3 = sh_e4[static_cast<std::int64_t>(3) * w4 + c];
+        }
+      } else if (row_mix4 != nullptr) {
+        h0 = row_mix4[c];
+        if constexpr (kMultiQ) {
+          if (q > 1) h1 = row_mix4[static_cast<std::int64_t>(1) * w4 + c];
+          if (q > 2) h2 = row_mix4[static_cast<std::int64_t>(2) * w4 + c];
+          if (q > 3) h3 = row_mix4[static_cast<std::int64_t>(3) * w4 + c];
+        }
+      } else {
+        h0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < total_n; ++i) {
+          const float4 x =
+              i < n_entries ? row_e4[static_cast<std::int64_t>(i) * e_s1_4 + c] : row_p4[c];
+          const float wf0 = w_eff[0][i];
+          h0.x += wf0 * x.x;
+          h0.y += wf0 * x.y;
+          h0.z += wf0 * x.z;
+          h0.w += wf0 * x.w;
+          if constexpr (kMultiQ) {
+            if (q > 1) {
+              const float wf = w_eff[1][i];
+              h1.x += wf * x.x;
+              h1.y += wf * x.y;
+              h1.z += wf * x.z;
+              h1.w += wf * x.w;
+            }
+            if (q > 2) {
+              const float wf = w_eff[2][i];
+              h2.x += wf * x.x;
+              h2.y += wf * x.y;
+              h2.z += wf * x.z;
+              h2.w += wf * x.w;
+            }
+            if (q > 3) {
+              const float wf = w_eff[3][i];
+              h3.x += wf * x.x;
+              h3.y += wf * x.y;
+              h3.z += wf * x.z;
+              h3.w += wf * x.w;
+            }
+          }
+        }
+      }
+      StoreNormVec4(h0, inv0, norm.weight[0], norm.f32_out[0], norm.bf16_out[0], r, w, c);
+      if constexpr (kMultiQ) {
+        if (q > 1) {
+          StoreNormVec4(h1, inv1, norm.weight[1], norm.f32_out[1], norm.bf16_out[1], r, w, c);
+        }
+        if (q > 2) {
+          StoreNormVec4(h2, inv2, norm.weight[2], norm.f32_out[2], norm.bf16_out[2], r, w, c);
+        }
+        if (q > 3) {
+          StoreNormVec4(h3, inv3, norm.weight[3], norm.f32_out[3], norm.bf16_out[3], r, w, c);
+        }
+      }
+    }
+  } else {
+    for (std::int64_t c = tid; c < w; c += 256) {
+      float h0 = 0.0f;
+      float h1 = 0.0f;
+      float h2 = 0.0f;
+      float h3 = 0.0f;
+      if (row_mix != nullptr) {
+        h0 = row_mix[c];
+        if constexpr (kMultiQ) {
+          if (q > 1) h1 = row_mix[static_cast<std::int64_t>(1) * w + c];
+          if (q > 2) h2 = row_mix[static_cast<std::int64_t>(2) * w + c];
+          if (q > 3) h3 = row_mix[static_cast<std::int64_t>(3) * w + c];
+        }
+      } else {
+        for (int i = 0; i < total_n; ++i) {
+          const float x =
+              i < n_entries ? row_entries[static_cast<std::int64_t>(i) * e_s1 + c] : row_partial[c];
+          h0 += w_eff[0][i] * x;
+          if constexpr (kMultiQ) {
+            if (q > 1) h1 += w_eff[1][i] * x;
+            if (q > 2) h2 += w_eff[2][i] * x;
+            if (q > 3) h3 += w_eff[3][i] * x;
+          }
+        }
+      }
+      StoreNormScalar(h0, inv0, norm.weight[0], norm.f32_out[0], norm.bf16_out[0], r, w, c);
+      if constexpr (kMultiQ) {
+        if (q > 1) {
+          StoreNormScalar(h1, inv1, norm.weight[1], norm.f32_out[1], norm.bf16_out[1], r, w, c);
+        }
+        if (q > 2) {
+          StoreNormScalar(h2, inv2, norm.weight[2], norm.f32_out[2], norm.bf16_out[2], r, w, c);
+        }
+        if (q > 3) {
+          StoreNormScalar(h3, inv3, norm.weight[3], norm.f32_out[3], norm.bf16_out[3], r, w, c);
+        }
+      }
+    }
+  }
+  if (!smem) ggml_cuda_pdl_lc();
+}
+
 // The entire padded output is initialized. Position data is fresh at replay;
 // invalid positions produce -inf rather than being cast to a large index.
 template <typename Bits>
@@ -3227,15 +3992,6 @@ __global__ void __launch_bounds__(256) WriteSlotsInPlaceScalarKernel2D(
   }
 }
 
-__device__ __forceinline__ uint2 PackBf16x4(float x, float y, float z, float w) {
-  const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(x, y));
-  const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(z, w));
-  uint2 out;
-  std::memcpy(&out.x, &lo, sizeof(out.x));
-  std::memcpy(&out.y, &hi, sizeof(out.y));
-  return out;
-}
-
 template <bool kBf16Out>
 __global__ void __launch_bounds__(256)
     DualRmsNormConcatKernel(const float* a, const float* b, void* __restrict__ out, int w,
@@ -3794,6 +4550,222 @@ std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tenso
             partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
             static_cast<float*>(node->data), w, n_entries, total_n, q, e_s1, e_s2, eps, use_smem);
       });
+}
+
+namespace {
+
+template <bool kMultiQ>
+bool BlockMixRmsNormOptInSmem(int device, std::size_t need_smem) {
+  static std::array<std::atomic<std::size_t>, 64> configured{};
+  static std::mutex mu;
+  if (device < 0 || device >= 64) return false;
+  const auto idx = static_cast<std::size_t>(device);
+  if (configured[idx].load(std::memory_order_acquire) >= need_smem) return true;
+  std::lock_guard<std::mutex> lock(mu);
+  if (configured[idx].load(std::memory_order_relaxed) >= need_smem) return true;
+  if (cudaFuncSetAttribute(BlockMixRmsNormKernel<kMultiQ>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(need_smem)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  configured[idx].store(need_smem, std::memory_order_release);
+  return true;
+}
+
+template <bool kMultiQ>
+bool BlockMixRmsNormClusterPdlSupported(int device) {
+  if (device < 0 || device >= 64) return false;
+  static std::array<std::atomic<int>, 64> cache{};
+  const int cached = cache[static_cast<std::size_t>(device)].load(std::memory_order_relaxed);
+  if (cached != 0) return cached == 2;
+  int major = 0;
+  bool ok = false;
+  const cudaError_t dev_err =
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+  if (dev_err != cudaSuccess) {
+    (void)cudaGetLastError();
+  } else if (major >= 9) {
+    cudaFuncAttributes attr{};
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(kBlockMixCluster);
+    config.blockDim = dim3(kBlockMixClusterThreads);
+    cudaLaunchAttribute cluster_attr{};
+    cluster_attr.id = cudaLaunchAttributeClusterDimension;
+    cluster_attr.val.clusterDim = {kBlockMixCluster, 1, 1};
+    config.attrs = &cluster_attr;
+    config.numAttrs = 1;
+    int active = 0;
+    const cudaError_t queried =
+        cudaOccupancyMaxActiveClusters(&active, BlockMixRmsNormClusterKernel<kMultiQ>, &config);
+    if (queried != cudaSuccess) {
+      (void)cudaGetLastError();
+    } else if (active > 0) {
+      const cudaError_t attr_err =
+          cudaFuncGetAttributes(&attr, BlockMixRmsNormClusterKernel<kMultiQ>);
+      if (attr_err != cudaSuccess) {
+        (void)cudaGetLastError();
+      } else {
+        ok = attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+      }
+    }
+  }
+  cache[static_cast<std::size_t>(device)].store(ok ? 2 : 1, std::memory_order_relaxed);
+  return ok;
+}
+
+template <bool kMultiQ>
+void LaunchBlockMixRmsNorm(ggml_backend_cuda_context& context, int device, std::size_t max_smem,
+                           std::size_t max_smem_optin, const ggml_tensor* mix,
+                           const BlockMixNormOutputs& norm, bool emit_mix, bool vec4) {
+  const ggml_tensor* entries = mix->src[0];
+  const ggml_tensor* queries = mix->src[1];
+  const ggml_tensor* partial = mix->src[2];
+  const int w = static_cast<int>(entries->ne[0]);
+  const int n_entries = static_cast<int>(entries->ne[1]);
+  const int total_n = n_entries + (partial != nullptr ? 1 : 0);
+  const int rows = static_cast<int>(entries->ne[2]);
+  const int q = static_cast<int>(queries->ne[1]);
+  const float eps = LlmpOpFloat(mix, 0);
+  const std::int64_t e_s1 = static_cast<std::int64_t>(entries->nb[1] / sizeof(float));
+  const std::int64_t e_s2 = static_cast<std::int64_t>(entries->nb[2] / sizeof(float));
+  float* mix_out = emit_mix ? static_cast<float*>(mix->data) : nullptr;
+  const int smem_slots = total_n > q ? total_n : q;
+  const int w4 = w >> 2;
+  const int cluster_iters = (w4 + 255) >> 8;
+  const std::size_t cluster_smem =
+      static_cast<std::size_t>(smem_slots) * static_cast<std::size_t>(cluster_iters) *
+      static_cast<std::size_t>(kBlockMixClusterThreads) * sizeof(float4);
+  if (BlockMixRmsNormClusterPdlSupported<kMultiQ>(device) && vec4 && rows <= 4 && w4 >= 256 &&
+      (cluster_smem + sizeof(BlockMixClusterSmem)) <= max_smem) {
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(static_cast<unsigned>(rows) * kBlockMixCluster);
+    config.blockDim = dim3(kBlockMixClusterThreads);
+    config.dynamicSmemBytes = cluster_smem;
+    config.stream = context.stream();
+    cudaLaunchAttribute attrs[2]{};
+    attrs[0].id = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim = {kBlockMixCluster, 1, 1};
+    unsigned num_attrs = 1;
+#if defined(GGML_CUDA_USE_PDL)
+    if (ggml_cuda_kernel_can_use_pdl(
+            reinterpret_cast<const void*>(BlockMixRmsNormClusterKernel<kMultiQ>))) {
+      attrs[num_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attrs[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+      ++num_attrs;
+    }
+#endif
+    config.attrs = attrs;
+    config.numAttrs = num_attrs;
+    CUDA_CHECK(cudaLaunchKernelEx(
+        &config, BlockMixRmsNormClusterKernel<kMultiQ>, static_cast<const float*>(entries->data),
+        static_cast<const float*>(queries->data),
+        partial != nullptr ? static_cast<const float*>(partial->data) : nullptr, mix_out, norm, w,
+        n_entries, total_n, q, e_s1, e_s2, eps));
+    return;
+  }
+  const std::size_t need_smem =
+      static_cast<std::size_t>(smem_slots) * static_cast<std::size_t>(w) * sizeof(float);
+  bool use_smem = false;
+  if (vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem) {
+    use_smem = true;
+  } else if (vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem_optin) {
+    use_smem = BlockMixRmsNormOptInSmem<kMultiQ>(device, need_smem);
+  }
+  const std::size_t smem_bytes = use_smem ? need_smem : 0U;
+  ggml_cuda_kernel_launch(BlockMixRmsNormKernel<kMultiQ>,
+                          ggml_cuda_kernel_launch_params(dim3(static_cast<unsigned>(rows)),
+                                                         dim3(256), smem_bytes, context.stream()),
+                          static_cast<const float*>(entries->data),
+                          static_cast<const float*>(queries->data),
+                          partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
+                          mix_out, norm, w, n_entries, total_n, q, e_s1, e_s2, eps, use_smem, vec4);
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunBlockMixRmsNorm(LaunchContext& launch,
+                                                      std::span<ggml_tensor* const> nodes,
+                                                      bool emit_mix, bool emit_f32_with_bf16) {
+  std::array<const ggml_tensor*, 13> cnodes{};
+  if (nodes.size() > cnodes.size()) {
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kRejected,
+                      .detail = "llmp.block_mix_rms_norm accepts at most 13 nodes"});
+  }
+  for (std::size_t i = 0; i < nodes.size(); ++i) cnodes[i] = nodes[i];
+  if (auto checked =
+          CheckBlockMixRmsNorm(std::span<const ggml_tensor* const>(cnodes.data(), nodes.size()),
+                               emit_mix, emit_f32_with_bf16);
+      !checked) {
+    return checked;
+  }
+
+  const ggml_tensor* mix = nodes[0];
+  const int q = static_cast<int>(mix->ne[1]);
+  BlockMixNormOutputs norm{};
+  std::size_t idx = 1;
+  for (int k = 0; k < q; ++k) {
+    ggml_tensor* n_node = nodes[idx++];
+    float neps = 0.0f;
+    std::memcpy(&neps, n_node->op_params, sizeof(float));
+    norm.norm_eps[k] = neps;
+    ggml_tensor* m_node = nullptr;
+    if (idx < nodes.size() && nodes[idx]->op == GGML_OP_MUL) {
+      m_node = nodes[idx++];
+      const ggml_tensor* w_node = m_node->src[0] == n_node ? m_node->src[1] : m_node->src[0];
+      norm.weight[k] = static_cast<const float*>(w_node->data);
+    }
+    ggml_tensor* b_node = nullptr;
+    if (m_node != nullptr && idx < nodes.size() && LlmpOpOf(nodes[idx]) == LlmpOp::kBf16) {
+      b_node = nodes[idx++];
+      norm.bf16_out[k] = static_cast<__nv_bfloat16*>(b_node->data);
+    }
+    ggml_tensor* f32_node = m_node != nullptr ? m_node : n_node;
+    if (b_node == nullptr || emit_f32_with_bf16) {
+      norm.f32_out[k] = static_cast<float*>(f32_node->data);
+    }
+  }
+
+  const int device = launch.device();
+  const auto& dev_info = ggml_cuda_info().devices[device];
+  const std::size_t max_smem = dev_info.smpb;
+  const std::size_t max_smem_optin = dev_info.smpbo;
+  return launch.Run(base::Bytes(0), [mix, norm, emit_mix, q, device, max_smem,
+                                     max_smem_optin](ggml_backend_cuda_context& context) {
+    const ggml_tensor* entries = mix->src[0];
+    const ggml_tensor* queries = mix->src[1];
+    const ggml_tensor* partial = mix->src[2];
+    const int w = static_cast<int>(entries->ne[0]);
+    const std::int64_t e_s1 = static_cast<std::int64_t>(entries->nb[1] / sizeof(float));
+    const std::int64_t e_s2 = static_cast<std::int64_t>(entries->nb[2] / sizeof(float));
+    std::uintptr_t align16 =
+        reinterpret_cast<std::uintptr_t>(entries->data) |
+        reinterpret_cast<std::uintptr_t>(queries->data) |
+        (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial->data) : 0U) |
+        (emit_mix ? reinterpret_cast<std::uintptr_t>(mix->data) : 0U);
+    std::uintptr_t align8 = 0U;
+    for (int k = 0; k < q; ++k) {
+      if (norm.weight[k] != nullptr) {
+        align16 |= reinterpret_cast<std::uintptr_t>(norm.weight[k]);
+      }
+      if (norm.f32_out[k] != nullptr) {
+        align16 |= reinterpret_cast<std::uintptr_t>(norm.f32_out[k]);
+      }
+      if (norm.bf16_out[k] != nullptr) {
+        align8 |= reinterpret_cast<std::uintptr_t>(norm.bf16_out[k]);
+      }
+    }
+    const bool vec4 = ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) &&
+                      ((align16 & 15U) == 0) && ((align8 & 7U) == 0);
+    if (q == 1) {
+      LaunchBlockMixRmsNorm<false>(context, device, max_smem, max_smem_optin, mix, norm, emit_mix,
+                                   vec4);
+    } else {
+      LaunchBlockMixRmsNorm<true>(context, device, max_smem, max_smem_optin, mix, norm, emit_mix,
+                                  vec4);
+    }
+  });
 }
 
 std::expected<void, KernelFailure> RunWriteSlots(LaunchContext& launch, ggml_tensor* node) {

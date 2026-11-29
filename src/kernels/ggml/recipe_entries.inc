@@ -1858,6 +1858,30 @@ LLMP_GGML_RECIPE(kBlockMixName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
                  1, ([](ConstNodes n) { return CheckBlockMix(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBlockMix(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kBlockMixRmsNormName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
+                 "BlockMixRmsNormKernel: llmp.block.mix + rms_norm(+mul+bf16) in one launch, "
+                 "writing mix and normalized outputs; paired by lowering only",
+                 0, ([](ConstNodes n) { return CheckBlockMixRmsNorm(n, true, true); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunBlockMixRmsNorm(launch, n, true, true);
+                 }))
+
+LLMP_GGML_RECIPE(kBlockMixRmsNormElideName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
+                 "BlockMixRmsNormKernel: llmp.block.mix + rms_norm(+mul+bf16) in one launch, "
+                 "eliding dead mix output; paired by lowering only",
+                 0, ([](ConstNodes n) { return CheckBlockMixRmsNorm(n, false, true); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunBlockMixRmsNorm(launch, n, false, true);
+                 }))
+
+LLMP_GGML_RECIPE(kBlockMixRmsNormBf16ElideName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
+                 "BlockMixRmsNormKernel: llmp.block.mix + rms_norm_mul + llmp.bf16 in one launch, "
+                 "eliding dead mix and F32 mul outputs; paired by lowering only",
+                 0, ([](ConstNodes n) { return CheckBlockMixRmsNorm(n, false, false); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunBlockMixRmsNorm(launch, n, false, false);
+                 }))
+
 LLMP_GGML_RECIPE(kWriteSlotsName, llmp::ir::Fused(llmp::ir::FusedKind::kWriteSlots),
                  "single-pass float4-vectorized slot replacement into [W, S, R] residual streams",
                  1, ([](ConstNodes n) { return CheckWriteSlots(n[0]); }),
