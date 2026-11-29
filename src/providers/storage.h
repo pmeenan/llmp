@@ -93,6 +93,27 @@ class Storage {
   virtual std::size_t in_flight() const = 0;
 
   virtual Submission Submit(const IoRequest& request) = 0;
+  // Submits a batch of requests in order, writing each request's outcome to
+  // `out[i]`. Stops at the first `kNotStarted` (leaving remaining `out`
+  // entries `kNotStarted`) and returns the number of accepted/unknown
+  // submissions. Implementations with a ring (io_uring) prepare every
+  // accepted entry and hand the batch to the kernel in one syscall.
+  virtual std::size_t SubmitBatch(std::span<const IoRequest> requests, std::span<Submission> out) {
+    const std::size_t n = requests.size() < out.size() ? requests.size() : out.size();
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      out[i] = Submission::kNotStarted;
+    }
+    std::size_t submitted = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const Submission result = Submit(requests[i]);
+      out[i] = result;
+      if (result == Submission::kNotStarted) {
+        break;
+      }
+      ++submitted;
+    }
+    return submitted;
+  }
   // Asks for the request with `token` to be cancelled. Not started if
   // there is no such request in flight or no room to ask; the request
   // still completes either way.

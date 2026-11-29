@@ -23,10 +23,22 @@ namespace llmp::engine {
 namespace {
 
 constexpr std::uint64_t kChunk = std::uint64_t{2} << 20U;
+constexpr std::size_t kPleBatchCap = 256;
+constexpr std::uint32_t kIdleSpinBeforeYield = 4096;
 
 using support::Error;
 
 std::uint64_t Down(std::uint64_t v, std::uint64_t to) { return v / to * to; }
+
+inline void PauseCpu() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  asm volatile("yield" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
+}
 
 }  // namespace
 
@@ -42,29 +54,45 @@ std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
       table.rows > (table.file_bytes - table.file_offset) / table.row_bytes) {
     return Error("an n-gram table the row reads cannot address");
   }
-  std::vector<std::int32_t> distinct(rows.begin(), rows.end());
-  for (const std::int32_t r : distinct) {
+  if (rows.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+    return Error("too many n-gram row lookups");
+  }
+  std::vector<std::uint64_t> order;
+  order.reserve(rows.size());
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const std::int32_t r = rows[i];
     if (r < 0 || std::cmp_greater_equal(r, table.rows)) {
       return Error(std::format("n-gram row {} is outside the table's {} rows", r, table.rows));
     }
+    order.push_back((std::uint64_t{static_cast<std::uint32_t>(r)} << 32U) |
+                    static_cast<std::uint32_t>(i));
   }
-  std::ranges::sort(distinct);
-  const auto [end, last] = std::ranges::unique(distinct);
-  distinct.erase(end, last);
+  std::ranges::sort(order);
+
+  PleRowPlan plan;
+  plan.slots.resize(rows.size());
+  std::vector<std::int32_t> distinct;
+  distinct.reserve(rows.size());
+  std::int32_t prev = -1;
+  std::int32_t current_slot = -1;
+  for (const std::uint64_t key : order) {
+    const auto r = static_cast<std::int32_t>(key >> 32U);
+    const auto orig = static_cast<std::size_t>(key & 0xffffffffULL);
+    if (r != prev) {
+      prev = r;
+      current_slot = static_cast<std::int32_t>(distinct.size());
+      distinct.push_back(r);
+    }
+    plan.slots[orig] = current_slot;
+  }
   if (distinct.size() > max_slots ||
       distinct.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
     return Error(std::format("{} distinct n-gram rows, more than the {} row slots", distinct.size(),
                              max_slots));
   }
-  PleRowPlan plan;
-  plan.slots.reserve(rows.size());
-  plan.reads.reserve(rows.size());
-  for (const std::int32_t r : rows) {
-    plan.slots.push_back(
-        static_cast<std::int32_t>(std::ranges::lower_bound(distinct, r) - distinct.begin()));
-  }
+  plan.reads.reserve(distinct.size());
   // Reads over the rows in file order, blocks that touch or overlap merged.
-  std::vector<std::size_t> read_of(rows.size());
+  std::vector<std::size_t> read_of(distinct.size());
   std::int64_t last_chunk = -1;
   for (std::size_t i = 0; i < distinct.size(); ++i) {
     const std::uint64_t start =
@@ -112,7 +140,7 @@ std::expected<PleRowPlan, std::string> PlanPleRows(const PleTable& table,
     return Error(std::format("the n-gram rows' reads need {} bytes, more than the landing's {}",
                              plan.landing_bytes, landing_capacity));
   }
-  plan.sources.reserve(rows.size());
+  plan.sources.reserve(distinct.size());
   for (std::size_t i = 0; i < distinct.size(); ++i) {
     const PleRead& read = plan.reads[read_of[i]];
     const std::uint64_t start =
@@ -253,18 +281,33 @@ std::expected<void, std::string> PleBlockCache::ResolvePlan(const PleTable& tabl
       }
     } else {
       // Multi-block row: hit only if every block in [a, b) is currently cached.
+      constexpr std::size_t kStackSlots = 16;
+      std::array<std::size_t, kStackSlots> found_slots{};
+      const std::uint64_t blk_count = (b - a) / kPleBlock;
       bool all_cached = true;
+      std::size_t found_n = 0;
       for (std::uint64_t blk = a; blk < b; blk += kPleBlock) {
-        if (!FindSlot(blk).has_value()) {
+        const auto slot = FindSlot(blk);
+        if (!slot.has_value()) {
           all_cached = false;
           break;
         }
+        if (found_n < kStackSlots) {
+          found_slots[found_n] = *slot;
+        }
+        ++found_n;
       }
       if (all_cached) {
-        for (std::uint64_t blk = a; blk < b; blk += kPleBlock) {
-          const auto slot = FindSlot(blk);
-          if (slot.has_value()) {
-            entries_[*slot].last_used = ++clock_;
+        if (blk_count <= kStackSlots) {
+          for (std::size_t k = 0; k < found_n; ++k) {
+            entries_[found_slots[k]].last_used = ++clock_;
+          }
+        } else {
+          for (std::uint64_t blk = a; blk < b; blk += kPleBlock) {
+            const auto slot = FindSlot(blk);
+            if (slot.has_value()) {
+              entries_[*slot].last_used = ++clock_;
+            }
           }
         }
         const std::uint64_t hit_idx = out.assembled_hits.size();
@@ -520,20 +563,31 @@ void PleRowReadAhead::SubmitQueued() {
   if (storage_ == nullptr || !failure_.empty()) {
     return;
   }
-  while (next_ < reads_.size() && in_flight_ < storage_->depth()) {
-    const PleRead& read = reads_[next_];
-    const auto submitted = storage_->Submit({.token = next_,
-                                             .kind = providers::IoKind::kRead,
-                                             .fd = fd_,
-                                             .offset = read.file_offset,
-                                             .memory = landing_ + read.landing,
-                                             .length = static_cast<std::uint32_t>(read.length),
-                                             .segments = {}});
-    if (submitted == providers::Submission::kNotStarted) {
+  const std::size_t max_depth = storage_->depth();
+  std::array<providers::IoRequest, kPleBatchCap> requests{};
+  std::array<providers::Submission, kPleBatchCap> results{};
+  while (next_ < reads_.size() && in_flight_ < max_depth) {
+    const std::size_t avail = max_depth - in_flight_;
+    const std::size_t rem = reads_.size() - next_;
+    const std::size_t batch = std::min({avail, rem, kPleBatchCap});
+    for (std::size_t i = 0; i < batch; ++i) {
+      const std::size_t idx = next_ + i;
+      const PleRead& read = reads_[idx];
+      requests[i] = providers::IoRequest{.token = idx,
+                                         .kind = providers::IoKind::kRead,
+                                         .fd = fd_,
+                                         .offset = read.file_offset,
+                                         .memory = landing_ + read.landing,
+                                         .length = static_cast<std::uint32_t>(read.length),
+                                         .segments = {}};
+    }
+    const std::size_t submitted =
+        storage_->SubmitBatch(std::span(requests).first(batch), std::span(results).first(batch));
+    next_ += submitted;
+    in_flight_ += submitted;
+    if (submitted < batch) {
       break;
     }
-    ++next_;
-    ++in_flight_;
   }
 }
 
@@ -545,7 +599,7 @@ bool PleRowReadAhead::Pump() {
     active_ = false;
     return true;
   }
-  std::array<providers::IoCompletion, 64> done{};
+  std::array<providers::IoCompletion, kPleBatchCap> done{};
   const std::size_t got = storage_->Harvest(done, false);
   if (got > 0) {
     progressed_ = std::chrono::steady_clock::now();
@@ -575,7 +629,7 @@ bool PleRowReadAhead::Pump() {
 void PleRowReadAhead::Cancel() {
   next_ = reads_.size();
   if (storage_ != nullptr) {
-    std::array<providers::IoCompletion, 64> done{};
+    std::array<providers::IoCompletion, kPleBatchCap> done{};
     while (storage_->Harvest(done, false) != 0) {
     }
     in_flight_ = storage_->in_flight();
@@ -596,7 +650,8 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     active_ = false;
     return {};
   }
-  std::array<providers::IoCompletion, 64> done{};
+  std::array<providers::IoCompletion, kPleBatchCap> done{};
+  std::uint32_t idle_spins = 0;
   while (next_ < reads_.size() || in_flight_ > 0) {
     SubmitQueued();
     if (in_flight_ == 0) {
@@ -608,13 +663,23 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     }
     const std::size_t got = storage_->Harvest(done, false);
     if (got == 0) {
-      std::this_thread::yield();
-      if (std::chrono::steady_clock::now() - progressed_ > stall) {
-        return support::Error(std::format("{} n-gram row reads made no progress in {} ms",
-                                          in_flight_, stall.count()));
+      ++idle_spins;
+      if (idle_spins < kIdleSpinBeforeYield) {
+        PauseCpu();
+        continue;
+      }
+      if ((idle_spins & 63U) == 0U) {
+        if (std::chrono::steady_clock::now() - progressed_ > stall) {
+          return support::Error(std::format("{} n-gram row reads made no progress in {} ms",
+                                            in_flight_, stall.count()));
+        }
+        std::this_thread::yield();
+      } else {
+        PauseCpu();
       }
       continue;
     }
+    idle_spins = 0;
     progressed_ = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < got; ++i) {
       --in_flight_;

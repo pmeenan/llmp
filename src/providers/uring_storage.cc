@@ -7,7 +7,9 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -55,9 +57,78 @@ std::expected<std::unique_ptr<Storage>, std::error_code> OpenStorage(std::size_t
   return std::unique_ptr<Storage>(std::move(*created));
 }
 
+UringStorage::FlatTokenSet::FlatTokenSet(std::size_t max_entries) {
+  const std::size_t cap = std::bit_ceil(std::max<std::size_t>(max_entries * 2, 16));
+  slots_.assign(cap, kWakeToken);
+  mask_ = cap - 1;
+}
+
+bool UringStorage::FlatTokenSet::contains(std::uint64_t token) const noexcept {
+  if (size_ == 0 || token == kWakeToken) {
+    return false;
+  }
+  std::size_t idx = Hash(token) & mask_;
+  while (true) {
+    const std::uint64_t slot = slots_[idx];
+    if (slot == token) {
+      return true;
+    }
+    if (slot == kWakeToken) {
+      return false;
+    }
+    idx = (idx + 1) & mask_;
+  }
+}
+
+void UringStorage::FlatTokenSet::insert(std::uint64_t token) noexcept {
+  std::size_t idx = Hash(token) & mask_;
+  while (true) {
+    const std::uint64_t slot = slots_[idx];
+    if (slot == token) {
+      return;
+    }
+    if (slot == kWakeToken) {
+      slots_[idx] = token;
+      ++size_;
+      return;
+    }
+    idx = (idx + 1) & mask_;
+  }
+}
+
+void UringStorage::FlatTokenSet::erase(std::uint64_t token) noexcept {
+  if (size_ == 0 || token == kWakeToken) {
+    return;
+  }
+  std::size_t idx = Hash(token) & mask_;
+  while (true) {
+    const std::uint64_t slot = slots_[idx];
+    if (slot == kWakeToken) {
+      return;
+    }
+    if (slot == token) {
+      std::size_t hole = idx;
+      std::size_t cur = (hole + 1) & mask_;
+      while (slots_[cur] != kWakeToken) {
+        const std::size_t home = Hash(slots_[cur]) & mask_;
+        if (((cur - home) & mask_) >= ((cur - hole) & mask_)) {
+          slots_[hole] = slots_[cur];
+          hole = cur;
+        }
+        cur = (cur + 1) & mask_;
+      }
+      slots_[hole] = kWakeToken;
+      --size_;
+      return;
+    }
+    idx = (idx + 1) & mask_;
+  }
+}
+
 UringStorage::UringStorage(platform::IoUring ring, std::size_t depth, int wake_fd)
     : ring_(std::move(ring)),
       depth_(depth),
+      in_flight_(depth),
       scratch_(ring_.completion_entries()),
       wake_fd_(wake_fd) {}
 
@@ -124,37 +195,37 @@ void UringStorage::Enter(unsigned wait_for) {
   }
 }
 
-Submission UringStorage::Submit(const IoRequest& request) {
+bool UringStorage::PrepareOne(const IoRequest& request) {
   if (in_flight_.size() >= depth_ || (request.token & kCancelBit) != 0 ||
       (request.token | kCancelBit) == kWakeToken || in_flight_.contains(request.token) ||
       cancelling_.contains(request.token)) {
-    return Submission::kNotStarted;
+    return false;
   }
   if (!request.segments.empty()) {
     // Vectored: the iovecs stay here until the completion, since the
     // kernel may read them only when it consumes the entry.
     if (request.segments.size() > kMaxSegments) {
-      return Submission::kNotStarted;
+      return false;
     }
     std::vector<iovec> vectors;
     vectors.reserve(request.segments.size());
     std::uint64_t total = 0;
     for (const IoSegment& segment : request.segments) {
       if (segment.memory == nullptr || segment.length == 0) {
-        return Submission::kNotStarted;
+        return false;
       }
       vectors.push_back(iovec{.iov_base = segment.memory, .iov_len = segment.length});
       total += segment.length;
     }
     if (total != request.length) {
-      return Submission::kNotStarted;  // `length` is the segments' sum (storage.h)
+      return false;  // `length` is the segments' sum (storage.h)
     }
     // Kept before the entry is prepared: once prepared, it will reach the
     // kernel. (A token's iovecs go with its completion, and the token is
     // not in flight, so none are kept for it.)
     const auto [kept, inserted] = vectors_.emplace(request.token, std::move(vectors));
     if (!inserted) {
-      return Submission::kNotStarted;
+      return false;
     }
     const auto count = static_cast<unsigned>(kept->second.size());
     const bool prepared = request.kind == IoKind::kRead
@@ -164,13 +235,13 @@ Submission UringStorage::Submit(const IoRequest& request) {
                                                            request.offset, request.token);
     if (!prepared) {
       vectors_.erase(kept);  // the ring had no room: nothing reaches the kernel
-      return Submission::kNotStarted;
+      return false;
     }
     in_flight_.insert(request.token);
-    return Hand();
+    return true;
   }
   if (request.memory == nullptr || request.length == 0) {
-    return Submission::kNotStarted;
+    return false;
   }
   std::optional<std::uint16_t> fixed_index;
   const auto req_addr = reinterpret_cast<std::uintptr_t>(request.memory);
@@ -201,10 +272,38 @@ Submission UringStorage::Submit(const IoRequest& request) {
                                         request.token);
   }
   if (!prepared) {
-    return Submission::kNotStarted;
+    return false;
   }
   in_flight_.insert(request.token);
+  return true;
+}
+
+Submission UringStorage::Submit(const IoRequest& request) {
+  if (!PrepareOne(request)) {
+    return Submission::kNotStarted;
+  }
   return Hand();
+}
+
+std::size_t UringStorage::SubmitBatch(std::span<const IoRequest> requests,
+                                      std::span<Submission> out) {
+  std::ranges::fill(out, Submission::kNotStarted);
+  const std::size_t n = std::min(requests.size(), out.size());
+  std::size_t prepared = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (!PrepareOne(requests[i])) {
+      break;
+    }
+    ++prepared;
+  }
+  if (prepared == 0) {
+    return 0;
+  }
+  const Submission outcome = Hand();
+  for (std::size_t i = 0; i < prepared; ++i) {
+    out[i] = outcome;
+  }
+  return prepared;
 }
 
 std::expected<void, std::error_code> UringStorage::RegisterBuffers(

@@ -143,10 +143,10 @@ std::expected<void, std::string> NgramRows(const Instance& in,
   const auto mult = in.params.Ints("multipliers");
   const auto offsets = in.params.Ints("offsets");
   const auto vocab = in.params.Ints("vocab");
-  if (position >= history.size() || out.size() != NgramHeads(in)) {
+  if (position >= history.size() || out.size() != NgramHeads(in) || n_gram > 16) {
     return std::unexpected("n-gram rows past the history, or of another count");
   }
-  std::vector<std::uint64_t> ctx(n_gram);
+  std::array<std::uint64_t, 16> ctx{};
   ctx[0] = static_cast<std::uint64_t>(history[position]);
   bool cut = false;
   for (std::uint32_t s = 1; s < n_gram; ++s) {

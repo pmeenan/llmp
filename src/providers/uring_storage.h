@@ -21,13 +21,13 @@
 #include <sys/uio.h>
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <span>
 #include <system_error>
 #include <vector>
@@ -61,6 +61,7 @@ class UringStorage final : public Storage {
   std::size_t in_flight() const override { return in_flight_.size() + cancels_in_flight_; }
 
   Submission Submit(const IoRequest& request) override;
+  std::size_t SubmitBatch(std::span<const IoRequest> requests, std::span<Submission> out) override;
   Submission Cancel(std::uint64_t token) override;
   std::size_t Harvest(std::span<IoCompletion> out, bool wait) override;
   void Wake() override;
@@ -76,6 +77,40 @@ class UringStorage final : public Storage {
   // collide with it is refused.
   static constexpr std::uint64_t kWakeToken = ~std::uint64_t{0};
 
+  // Pre-allocated open-addressed token set (load factor <= 0.5, zero per-I/O
+  // heap allocations). `kWakeToken` (~0ULL) is never a valid request token and
+  // serves as the empty sentinel.
+  class FlatTokenSet {
+   public:
+    explicit FlatTokenSet(std::size_t max_entries);
+
+    std::size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    bool contains(std::uint64_t token) const noexcept;
+    void insert(std::uint64_t token) noexcept;
+    void erase(std::uint64_t token) noexcept;
+
+   private:
+    static std::size_t Hash(std::uint64_t token) noexcept {
+      // SplitMix64 finalizer spreads sequential tokens (0, 1, 2, ...).
+      token ^= token >> 30U;
+      token *= 0xbf58476d1ce4e5b9ULL;
+      token ^= token >> 27U;
+      token *= 0x94d049bb133111ebULL;
+      token ^= token >> 31U;
+      return static_cast<std::size_t>(token);
+    }
+
+    std::vector<std::uint64_t> slots_;
+    std::size_t mask_ = 0;
+    std::size_t size_ = 0;
+  };
+
+  // Prepares one SQE and records `request.token` in `in_flight_` without
+  // entering the kernel. Returns false if the request is refused or the SQ
+  // ring is full.
+  bool PrepareOne(const IoRequest& request);
+
   // Arms the wake read unless it is armed; false if the ring has no room.
   bool ArmWake();
   // Adds one to the eventfd, completing the wake read.
@@ -88,7 +123,7 @@ class UringStorage final : public Storage {
 
   platform::IoUring ring_;
   std::size_t depth_;
-  std::set<std::uint64_t> in_flight_;
+  FlatTokenSet in_flight_;
   // A vectored request's iovecs, by token, until its completion.
   std::map<std::uint64_t, std::vector<iovec>> vectors_;
   std::size_t cancels_in_flight_ = 0;

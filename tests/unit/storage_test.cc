@@ -1213,4 +1213,110 @@ TEST_F(UringTest, NoWakeIsLostAmongManyProducers) {
   (void)::close(pipe_fds[1]);
 }
 
+TEST_F(UringTest, SubmitBatchReadsAndHighChurnFlatTokenSet) {
+  constexpr std::size_t kBlocks = 16;
+  ASSERT_EQ(contents_.size(), kBlocks * kAlignment);
+  Buffer dst(kBlocks * kAlignment);
+
+  std::vector<IoRequest> requests;
+  requests.reserve(kBlocks);
+  for (std::size_t i = 0; i < kBlocks; ++i) {
+    requests.push_back(IoRequest{.token = 1000 + i,
+                                 .kind = IoKind::kRead,
+                                 .fd = fd_,
+                                 .offset = i * kAlignment,
+                                 .memory = dst.data + (i * kAlignment),
+                                 .length = static_cast<std::uint32_t>(kAlignment),
+                                 .segments = {}});
+  }
+  std::vector<Submission> outcomes(kBlocks, Submission::kUnknown);
+
+  // storage_ has depth 8: first 8 submit in one batch, remaining 8 kNotStarted.
+  const std::size_t first = storage_->SubmitBatch(requests, outcomes);
+  EXPECT_EQ(first, 8U);
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_NE(outcomes[i], Submission::kNotStarted);
+  }
+  for (std::size_t i = 8; i < kBlocks; ++i) {
+    EXPECT_EQ(outcomes[i], Submission::kNotStarted);
+  }
+
+  std::array<IoCompletion, 16> done{};
+  std::size_t harvested = 0;
+  while (harvested < 8) {
+    const std::size_t n = storage_->Harvest(done, true);
+    for (std::size_t i = 0; i < n; ++i) {
+      EXPECT_EQ(done[i].result, static_cast<std::int64_t>(kAlignment));
+    }
+    harvested += n;
+  }
+  EXPECT_EQ(storage_->in_flight(), 0U);
+
+  // Second wave: remaining 8 blocks.
+  const std::size_t second =
+      storage_->SubmitBatch(std::span(requests).subspan(8), std::span(outcomes).subspan(8));
+  EXPECT_EQ(second, 8U);
+  harvested = 0;
+  while (harvested < 8) {
+    const std::size_t n = storage_->Harvest(done, true);
+    for (std::size_t i = 0; i < n; ++i) {
+      EXPECT_EQ(done[i].result, static_cast<std::int64_t>(kAlignment));
+    }
+    harvested += n;
+  }
+  EXPECT_EQ(storage_->in_flight(), 0U);
+  EXPECT_EQ(std::memcmp(dst.data, contents_.data(), contents_.size()), 0);
+
+  // Exercise repeated insert/erase churn across many distinct token values.
+  for (std::uint64_t round = 0; round < 32; ++round) {
+    std::array<IoRequest, 8> wave{};
+    std::array<Submission, 8> wave_out{};
+    for (std::size_t j = 0; j < wave.size(); ++j) {
+      wave[j] = IoRequest{.token = (round * 100) + j + 1,
+                          .kind = IoKind::kRead,
+                          .fd = fd_,
+                          .offset = (j % kBlocks) * kAlignment,
+                          .memory = dst.data + (j * kAlignment),
+                          .length = static_cast<std::uint32_t>(kAlignment),
+                          .segments = {}};
+    }
+    ASSERT_EQ(storage_->SubmitBatch(wave, wave_out), wave.size());
+    std::size_t got = 0;
+    while (got < wave.size()) {
+      got += storage_->Harvest(done, true);
+    }
+    EXPECT_EQ(storage_->in_flight(), 0U);
+  }
+}
+
+TEST(StorageBatchTest, FakeStorageDefaultSubmitBatchRespectsDepth) {
+  FakeStorage storage(4, static_cast<std::uint32_t>(kAlignment));
+  const std::vector<std::byte> file = Pattern(8 * kAlignment);
+  const int fd = storage.AddFile(file);
+  Buffer dst(8 * kAlignment);
+
+  std::vector<IoRequest> requests;
+  requests.reserve(6);
+  for (std::size_t i = 0; i < 6; ++i) {
+    requests.push_back(IoRequest{.token = i + 1,
+                                 .kind = IoKind::kRead,
+                                 .fd = fd,
+                                 .offset = i * kAlignment,
+                                 .memory = dst.data + (i * kAlignment),
+                                 .length = static_cast<std::uint32_t>(kAlignment),
+                                 .segments = {}});
+  }
+  std::vector<Submission> outcomes(6, Submission::kUnknown);
+  const std::size_t submitted = storage.SubmitBatch(requests, outcomes);
+  EXPECT_EQ(submitted, 4U);
+  EXPECT_EQ(outcomes[0], Submission::kAccepted);
+  EXPECT_EQ(outcomes[3], Submission::kAccepted);
+  EXPECT_EQ(outcomes[4], Submission::kNotStarted);
+  EXPECT_EQ(outcomes[5], Submission::kNotStarted);
+
+  std::array<IoCompletion, 8> done{};
+  EXPECT_EQ(storage.Harvest(done, false), 4U);
+  EXPECT_EQ(std::memcmp(dst.data, file.data(), 4 * kAlignment), 0);
+}
+
 }  // namespace

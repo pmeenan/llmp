@@ -1221,13 +1221,15 @@ Status ModelRunner::SetupRowTables() {
     // of them: its reads always fit the read-aheads' own copies.
     table->read_ahead.Reserve(table->capacity);
     table->prefetch_ahead.Reserve(table->capacity);
+    const std::size_t ring_depth =
+        std::clamp<std::size_t>(static_cast<std::size_t>(table->capacity), 64, 256);
     if (config_.row_storage) {
-      auto ring = config_.row_storage(64);
+      auto ring = config_.row_storage(ring_depth);
       if (!ring || *ring == nullptr)
         return Error(std::format("row-table storage: {}", ring ? "none given" : ring.error()));
       table->storage = std::move(*ring);
     } else {
-      auto ring = providers::OpenStorage(64);
+      auto ring = providers::OpenStorage(ring_depth);
       if (!ring) return Error(std::format("row-table storage: {}", ring.error().message()));
       table->storage = std::move(*ring);
     }

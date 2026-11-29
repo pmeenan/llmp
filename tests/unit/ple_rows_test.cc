@@ -1214,3 +1214,99 @@ TEST(PleRowsTest, BlockCacheEvictionLruAndWarmFromLandingAcrossThousandsOfLookup
   EXPECT_GT(cache.total_evictions(), 100U);
   EXPECT_GT(cache.total_insertions(), 100U);
 }
+
+class BatchCountingStorage final : public llmp::providers::Storage {
+ public:
+  explicit BatchCountingStorage(std::size_t depth) : inner_(depth, kPleBlock) {}
+
+  int AddFile(std::vector<std::byte> contents) { return inner_.AddFile(std::move(contents)); }
+  std::size_t batch_calls() const noexcept { return batch_calls_; }
+  std::size_t max_batch_size() const noexcept { return max_batch_size_; }
+
+  std::size_t depth() const override { return inner_.depth(); }
+  std::size_t in_flight() const override { return inner_.in_flight(); }
+  llmp::providers::Submission Submit(const llmp::providers::IoRequest& request) override {
+    return inner_.Submit(request);
+  }
+  std::size_t SubmitBatch(std::span<const llmp::providers::IoRequest> requests,
+                          std::span<llmp::providers::Submission> out) override {
+    ++batch_calls_;
+    max_batch_size_ = std::max(max_batch_size_, requests.size());
+    return inner_.SubmitBatch(requests, out);
+  }
+  llmp::providers::Submission Cancel(std::uint64_t token) override { return inner_.Cancel(token); }
+  std::size_t Harvest(std::span<llmp::providers::IoCompletion> out, bool wait) override {
+    return inner_.Harvest(out, wait);
+  }
+  void Wake() override { inner_.Wake(); }
+
+ private:
+  llmp::providers::fake::FakeStorage inner_;
+  std::size_t batch_calls_ = 0;
+  std::size_t max_batch_size_ = 0;
+};
+
+TEST(PleRowsTest, ReadAheadSubmits192ColdReadsInOneBatchAtDepth256) {
+  // 600 blocks so 192 lookups spaced 3 blocks apart produce 192 non-adjacent 4-KiB reads.
+  constexpr std::uint64_t kRowBytes = 90;
+  constexpr std::uint64_t kFileBytes = std::uint64_t{600} * kPleBlock;
+  const PleTable table{.fd = -1,
+                       .file_offset = 0,
+                       .rows = kFileBytes / kRowBytes,
+                       .row_bytes = kRowBytes,
+                       .chunk_file_offset = 0,
+                       .file_bytes = kFileBytes};
+  const auto file = Pattern(kFileBytes);
+
+  std::vector<std::int32_t> lookups;
+  lookups.reserve(192);
+  // Pick 192 rows spaced 3 blocks apart, each strictly inside a single 4-KiB block.
+  for (std::uint64_t i = 0; i < 192; ++i) {
+    const std::uint64_t target_byte = (i * 3 * kPleBlock) + 180;
+    lookups.push_back(static_cast<std::int32_t>(target_byte / kRowBytes));
+  }
+  const std::uint64_t landing_cap = PleLandingBound(lookups.size(), kRowBytes);
+  const auto plan = PlanPleRows(table, lookups, landing_cap, lookups.size());
+  ASSERT_TRUE(plan.has_value());
+  ASSERT_EQ(plan->reads.size(), 192U);
+
+  // Depth 256: all 192 reads submit in ONE SubmitBatch call.
+  {
+    BatchCountingStorage storage(256);
+    const int fd = storage.AddFile(file);
+    std::unique_ptr<std::byte, decltype(&std::free)> landing(
+        static_cast<std::byte*>(std::aligned_alloc(kPleBlock, landing_cap)), &std::free);
+    ASSERT_NE(landing, nullptr);
+    PleRowReadAhead ahead;
+    ahead.Reserve(192);
+    ahead.Begin(storage, fd, *plan, landing.get());
+    EXPECT_EQ(storage.batch_calls(), 1U);
+    EXPECT_EQ(storage.max_batch_size(), 192U);
+    const auto waited = ahead.Wait();
+    ASSERT_TRUE(waited.has_value()) << waited.error();
+    EXPECT_EQ(storage.in_flight(), 0U);
+    for (std::size_t i = 0; i < plan->distinct_rows.size(); ++i) {
+      const std::uint64_t expected_off =
+          static_cast<std::uint64_t>(plan->distinct_rows[i]) * kRowBytes;
+      EXPECT_EQ(
+          std::memcmp(landing.get() + plan->sources[i], file.data() + expected_off, kRowBytes), 0);
+    }
+  }
+
+  // Depth 64: 192 reads submit in 3 waves of 64.
+  {
+    BatchCountingStorage storage(64);
+    const int fd = storage.AddFile(file);
+    std::unique_ptr<std::byte, decltype(&std::free)> landing(
+        static_cast<std::byte*>(std::aligned_alloc(kPleBlock, landing_cap)), &std::free);
+    ASSERT_NE(landing, nullptr);
+    PleRowReadAhead ahead;
+    ahead.Reserve(192);
+    ahead.Begin(storage, fd, *plan, landing.get());
+    const auto waited = ahead.Wait();
+    ASSERT_TRUE(waited.has_value()) << waited.error();
+    EXPECT_EQ(storage.batch_calls(), 3U);
+    EXPECT_EQ(storage.max_batch_size(), 64U);
+    EXPECT_EQ(storage.in_flight(), 0U);
+  }
+}
