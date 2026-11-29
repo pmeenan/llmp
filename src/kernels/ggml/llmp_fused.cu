@@ -484,11 +484,13 @@ __global__ void __launch_bounds__(kThreads)
 // Fast 256-thread single-pass register-cached PDL RMSNorm (+ optional weight mul)
 // for packed 16-byte-aligned F32 rows of width 1028..8192 (n4 = 257..2048,
 // 2 <= kVpt <= 8 float4s per thread). Uses 8-warp static-SMEM reduction and
-// coherent weight loads (RE-069 PDL safety); bit-exact across any batch size.
+// coherent weight loads (RE-069 PDL safety); preloads static weights before
+// ggml_cuda_pdl_sync() (or alongside x4 when dynamic) so weight fetch latency
+// overlaps the prior kernel / reduction; bit-exact across any batch size.
 template <bool kHasWeight, int kVpt>
 __global__ void __launch_bounds__(256)
     RmsNormVec256Kernel(const float* x, const float* weight, float* dst, int width,
-                        std::int64_t x_row, float eps) {
+                        std::int64_t x_row, float eps, bool preload_weight) {
   ggml_cuda_pdl_lc();
   __shared__ float s_sum[8];
   const std::int64_t row = blockIdx.x;
@@ -497,6 +499,21 @@ __global__ void __launch_bounds__(256)
   const auto* x4 = reinterpret_cast<const float4*>(x + (row * x_row));
   const auto* w4 = reinterpret_cast<const float4*>(weight);
   auto* dst4 = reinterpret_cast<float4*>(dst + (row * width));
+
+  float4 wv[kHasWeight ? kVpt : 1];
+  if constexpr (kHasWeight) {
+    if (preload_weight) {
+#pragma unroll
+      for (int k = 0; k < kVpt; ++k) {
+        const int i = tid + (k * 256);
+        if (i < n4) {
+          wv[k] = w4[i];
+        }
+      }
+    }
+  } else {
+    (void)preload_weight;
+  }
 
   ggml_cuda_pdl_sync();
 
@@ -508,6 +525,11 @@ __global__ void __launch_bounds__(256)
     if (i < n4) {
       const float4 v = x4[i];
       xv[k] = v;
+      if constexpr (kHasWeight) {
+        if (!preload_weight) {
+          wv[k] = w4[i];
+        }
+      }
       ss = fmaf(v.x, v.x, ss);
       ss = fmaf(v.y, v.y, ss);
       ss = fmaf(v.z, v.z, ss);
@@ -535,7 +557,7 @@ __global__ void __launch_bounds__(256)
     if (i < n4) {
       float4 out;
       if constexpr (kHasWeight) {
-        const float4 w = w4[i];
+        const float4 w = wv[k];
         out = make_float4((scale * xv[k].x) * w.x, (scale * xv[k].y) * w.y, (scale * xv[k].z) * w.z,
                           (scale * xv[k].w) * w.w);
       } else {
@@ -3740,37 +3762,38 @@ namespace {
 
 template <bool kHasWeight>
 void LaunchRmsNormVec256(ggml_backend_cuda_context& ctx, const float* x, const float* weight,
-                         float* dst, unsigned grid, int width, std::int64_t x_row, float eps) {
+                         float* dst, unsigned grid, int width, std::int64_t x_row, float eps,
+                         bool preload_weight) {
   const ggml_cuda_kernel_launch_params lp(dim3(grid), dim3(256), 0, ctx.stream());
   const int vpt = ((width >> 2) + 255) >> 8;
   switch (vpt) {
     case 2:
       ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 2>, lp, x, weight, dst, width, x_row,
-                              eps);
+                              eps, preload_weight);
       return;
     case 3:
       ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 3>, lp, x, weight, dst, width, x_row,
-                              eps);
+                              eps, preload_weight);
       return;
     case 4:
       ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 4>, lp, x, weight, dst, width, x_row,
-                              eps);
+                              eps, preload_weight);
       return;
     case 5:
       ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 5>, lp, x, weight, dst, width, x_row,
-                              eps);
+                              eps, preload_weight);
       return;
     case 6:
       ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 6>, lp, x, weight, dst, width, x_row,
-                              eps);
+                              eps, preload_weight);
       return;
     case 7:
       ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 7>, lp, x, weight, dst, width, x_row,
-                              eps);
+                              eps, preload_weight);
       return;
     case 8:
       ggml_cuda_kernel_launch(RmsNormVec256Kernel<kHasWeight, 8>, lp, x, weight, dst, width, x_row,
-                              eps);
+                              eps, preload_weight);
       return;
     default:
       break;
@@ -3786,7 +3809,8 @@ std::expected<void, KernelFailure> RunRmsNormVec256(LaunchContext& launch, ggml_
     LaunchRmsNormVec256<false>(ctx, static_cast<const float*>(x->data), nullptr,
                                static_cast<float*>(norm->data), static_cast<unsigned>(x->ne[1]),
                                static_cast<int>(x->ne[0]),
-                               static_cast<std::int64_t>(x->nb[1] / sizeof(float)), NormEps(norm));
+                               static_cast<std::int64_t>(x->nb[1] / sizeof(float)), NormEps(norm),
+                               /*preload_weight=*/false);
   });
 }
 
@@ -3796,10 +3820,12 @@ std::expected<void, KernelFailure> RunRmsNormMulVec256(LaunchContext& launch, gg
   return launch.Run(base::Bytes(0), [norm, mul](ggml_backend_cuda_context& ctx) {
     const ggml_tensor* x = norm->src[0];
     const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const bool preload_weight = weight->op == GGML_OP_NONE && weight->view_src == nullptr &&
+                                (weight->flags & GGML_TENSOR_FLAG_INPUT) == 0;
     LaunchRmsNormVec256<true>(
         ctx, static_cast<const float*>(x->data), static_cast<const float*>(weight->data),
         static_cast<float*>(mul->data), static_cast<unsigned>(x->ne[1]), static_cast<int>(x->ne[0]),
-        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), NormEps(norm));
+        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), NormEps(norm), preload_weight);
   });
 }
 

@@ -333,6 +333,8 @@ struct BlockMixClusterSmem {
   float warp_ss[2][16];
   float warp_dot[2][4][16];
   float w_eff[4][16];
+  float out_warp_ss[2][4];
+  float out_inv_rms[4];
 };
 
 constexpr int kBlockMixCluster = 4;
@@ -348,6 +350,7 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
                           float* __restrict__ out, int w, int n_entries, int total_n, int q,
                           std::int64_t e_s1, std::int64_t e_s2, float eps) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  ggml_cuda_pdl_lc();
   ggml_cuda_pdl_sync();
   extern __shared__ float4 sh_e4[];
   __shared__ BlockMixClusterSmem st;
@@ -369,6 +372,45 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
       partial != nullptr ? reinterpret_cast<const float4*>(partial + r * w) : nullptr;
   const auto* q4 = reinterpret_cast<const float4*>(queries);
 
+  // Cache query slices in scalar registers once across all total_n entries when
+  // iters <= 3 (w <= 3072), eliminating redundant global/L1 loads without
+  // dynamic array indexing (0 B stack frame).
+  float4 qv0_0{};
+  float4 qv0_1{};
+  float4 qv0_2{};
+  float4 qv1_0{};
+  float4 qv1_1{};
+  float4 qv1_2{};
+  float4 qv2_0{};
+  float4 qv2_1{};
+  float4 qv2_2{};
+  float4 qv3_0{};
+  float4 qv3_1{};
+  float4 qv3_2{};
+  const bool cache_q = iters <= 3;
+  if (cache_q) {
+    if (gtid < w4) {
+      qv0_0 = q4[gtid];
+      if (q > 1) qv1_0 = q4[static_cast<std::int64_t>(1) * w4 + gtid];
+      if (q > 2) qv2_0 = q4[static_cast<std::int64_t>(2) * w4 + gtid];
+      if (q > 3) qv3_0 = q4[static_cast<std::int64_t>(3) * w4 + gtid];
+    }
+    if (iters >= 2 && (gtid + 256) < w4) {
+      const int c1 = gtid + 256;
+      qv0_1 = q4[c1];
+      if (q > 1) qv1_1 = q4[static_cast<std::int64_t>(1) * w4 + c1];
+      if (q > 2) qv2_1 = q4[static_cast<std::int64_t>(2) * w4 + c1];
+      if (q > 3) qv3_1 = q4[static_cast<std::int64_t>(3) * w4 + c1];
+    }
+    if (iters == 3 && (gtid + 512) < w4) {
+      const int c2 = gtid + 512;
+      qv0_2 = q4[c2];
+      if (q > 1) qv1_2 = q4[static_cast<std::int64_t>(1) * w4 + c2];
+      if (q > 2) qv2_2 = q4[static_cast<std::int64_t>(2) * w4 + c2];
+      if (q > 3) qv3_2 = q4[static_cast<std::int64_t>(3) * w4 + c2];
+    }
+  }
+
   for (int i = 0; i < total_n; ++i) {
     const float4* ei = i < n_entries ? row_e4 + static_cast<std::int64_t>(i) * e_s1_4 : row_p4;
     float4* sh_i = sh_e4 + static_cast<std::int64_t>(i * iters) * kBlockMixClusterThreads;
@@ -384,19 +426,22 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
         sh_i[iter * kBlockMixClusterThreads + tid] = x;
         ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
         {
-          const float4 qv = q4[c];
+          const float4 qv = cache_q ? (iter == 0 ? qv0_0 : (iter == 1 ? qv0_1 : qv0_2)) : q4[c];
           dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
         }
         if (q > 1) {
-          const float4 qv = q4[static_cast<std::int64_t>(1) * w4 + c];
+          const float4 qv = cache_q ? (iter == 0 ? qv1_0 : (iter == 1 ? qv1_1 : qv1_2))
+                                    : q4[static_cast<std::int64_t>(1) * w4 + c];
           dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
         }
         if (q > 2) {
-          const float4 qv = q4[static_cast<std::int64_t>(2) * w4 + c];
+          const float4 qv = cache_q ? (iter == 0 ? qv2_0 : (iter == 1 ? qv2_1 : qv2_2))
+                                    : q4[static_cast<std::int64_t>(2) * w4 + c];
           dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
         }
         if (q > 3) {
-          const float4 qv = q4[static_cast<std::int64_t>(3) * w4 + c];
+          const float4 qv = cache_q ? (iter == 0 ? qv3_0 : (iter == 1 ? qv3_1 : qv3_2))
+                                    : q4[static_cast<std::int64_t>(3) * w4 + c];
           dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
         }
       }
@@ -459,8 +504,7 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
       }
     }
   }
-  cluster.sync();
-  ggml_cuda_pdl_lc();
+  __syncthreads();
 
   auto* row_o4 = reinterpret_cast<float4*>(out + (r * q) * w);
   for (int iter = 0; iter < iters; ++iter) {
@@ -508,6 +552,7 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
       if (q > 3) row_o4[static_cast<std::int64_t>(3) * w4 + c] = acc3;
     }
   }
+  cluster.sync();
 #else
   (void)entries;
   (void)queries;
@@ -816,6 +861,7 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
                                  int n_entries, int total_n, int q, std::int64_t e_s1,
                                  std::int64_t e_s2, float eps) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  ggml_cuda_pdl_lc();
   ggml_cuda_pdl_sync();
   extern __shared__ float4 sh_e4[];
   __shared__ BlockMixClusterSmem st;
@@ -837,6 +883,55 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
       partial != nullptr ? reinterpret_cast<const float4*>(partial + r * w) : nullptr;
   const auto* q4 = reinterpret_cast<const float4*>(queries);
 
+  float4 qv0_0{};
+  float4 qv0_1{};
+  float4 qv0_2{};
+  float4 qv0_3{};
+  float4 qv1_0{};
+  float4 qv1_1{};
+  float4 qv1_2{};
+  float4 qv2_0{};
+  float4 qv2_1{};
+  float4 qv2_2{};
+  float4 qv3_0{};
+  float4 qv3_1{};
+  float4 qv3_2{};
+  const bool cache_q = kMultiQ ? (iters <= 3) : (iters <= 4);
+  if (cache_q) {
+    if (gtid < w4) {
+      qv0_0 = q4[gtid];
+      if constexpr (kMultiQ) {
+        if (q > 1) qv1_0 = q4[static_cast<std::int64_t>(1) * w4 + gtid];
+        if (q > 2) qv2_0 = q4[static_cast<std::int64_t>(2) * w4 + gtid];
+        if (q > 3) qv3_0 = q4[static_cast<std::int64_t>(3) * w4 + gtid];
+      }
+    }
+    if (iters >= 2 && (gtid + 256) < w4) {
+      const int c1 = gtid + 256;
+      qv0_1 = q4[c1];
+      if constexpr (kMultiQ) {
+        if (q > 1) qv1_1 = q4[static_cast<std::int64_t>(1) * w4 + c1];
+        if (q > 2) qv2_1 = q4[static_cast<std::int64_t>(2) * w4 + c1];
+        if (q > 3) qv3_1 = q4[static_cast<std::int64_t>(3) * w4 + c1];
+      }
+    }
+    if (iters >= 3 && (gtid + 512) < w4) {
+      const int c2 = gtid + 512;
+      qv0_2 = q4[c2];
+      if constexpr (kMultiQ) {
+        if (q > 1) qv1_2 = q4[static_cast<std::int64_t>(1) * w4 + c2];
+        if (q > 2) qv2_2 = q4[static_cast<std::int64_t>(2) * w4 + c2];
+        if (q > 3) qv3_2 = q4[static_cast<std::int64_t>(3) * w4 + c2];
+      }
+    }
+    if constexpr (!kMultiQ) {
+      constexpr int kClusterStride = kBlockMixCluster * kBlockMixClusterThreads;
+      if (iters == 4 && (gtid + (3 * kClusterStride)) < w4) {
+        qv0_3 = q4[gtid + (3 * kClusterStride)];
+      }
+    }
+  }
+
   for (int i = 0; i < total_n; ++i) {
     const float4* ei = i < n_entries ? row_e4 + static_cast<std::int64_t>(i) * e_s1_4 : row_p4;
     float4* sh_i = sh_e4 + static_cast<std::int64_t>(i * iters) * kBlockMixClusterThreads;
@@ -852,20 +947,32 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
         sh_i[iter * kBlockMixClusterThreads + tid] = x;
         ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
         {
-          const float4 qv = q4[c];
+          float4 qv;
+          if (cache_q) {
+            if constexpr (!kMultiQ) {
+              qv = iter == 0 ? qv0_0 : (iter == 1 ? qv0_1 : (iter == 2 ? qv0_2 : qv0_3));
+            } else {
+              qv = iter == 0 ? qv0_0 : (iter == 1 ? qv0_1 : qv0_2);
+            }
+          } else {
+            qv = q4[c];
+          }
           dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
         }
         if constexpr (kMultiQ) {
           if (q > 1) {
-            const float4 qv = q4[static_cast<std::int64_t>(1) * w4 + c];
+            const float4 qv = cache_q ? (iter == 0 ? qv1_0 : (iter == 1 ? qv1_1 : qv1_2))
+                                      : q4[static_cast<std::int64_t>(1) * w4 + c];
             dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
           }
           if (q > 2) {
-            const float4 qv = q4[static_cast<std::int64_t>(2) * w4 + c];
+            const float4 qv = cache_q ? (iter == 0 ? qv2_0 : (iter == 1 ? qv2_1 : qv2_2))
+                                      : q4[static_cast<std::int64_t>(2) * w4 + c];
             dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
           }
           if (q > 3) {
-            const float4 qv = q4[static_cast<std::int64_t>(3) * w4 + c];
+            const float4 qv = cache_q ? (iter == 0 ? qv3_0 : (iter == 1 ? qv3_1 : qv3_2))
+                                      : q4[static_cast<std::int64_t>(3) * w4 + c];
             dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
           }
         }
@@ -932,9 +1039,17 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
       }
     }
   }
-  cluster.sync();
+  // Local CTA sync suffices here: Phase 2 reads local st.w_eff and writes
+  // non-aliasing st.out_warp_ss; the cluster.sync() below orders all peer reads
+  // of st.warp_ss/st.warp_dot before exit and publishes st.out_warp_ss.
+  __syncthreads();
 
   auto* row_mix4 = mix_out != nullptr ? reinterpret_cast<float4*>(mix_out + (r * q) * w) : nullptr;
+  float4 acc0_0{};
+  float4 acc0_1{};
+  float4 acc0_2{};
+  float4 acc0_3{};
+  const bool keep_acc0_reg = !kMultiQ && iters <= 4;
   float out_ss0 = 0.0f;
   float out_ss1 = 0.0f;
   float out_ss2 = 0.0f;
@@ -988,7 +1103,23 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
           if (q > 3) row_mix4[static_cast<std::int64_t>(3) * w4 + c] = acc3;
         }
       }
-      sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid] = acc0;
+      if constexpr (!kMultiQ) {
+        if (keep_acc0_reg) {
+          if (iter == 0) {
+            acc0_0 = acc0;
+          } else if (iter == 1) {
+            acc0_1 = acc0;
+          } else if (iter == 2) {
+            acc0_2 = acc0;
+          } else {
+            acc0_3 = acc0;
+          }
+        } else {
+          sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid] = acc0;
+        }
+      } else {
+        sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid] = acc0;
+      }
       out_ss0 += acc0.x * acc0.x + acc0.y * acc0.y + acc0.z * acc0.z + acc0.w * acc0.w;
       if constexpr (kMultiQ) {
         if (q > 1) {
@@ -1009,19 +1140,19 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
     }
   }
   out_ss0 = WarpSum32(out_ss0);
-  if (lane == 0) st.warp_ss[warp][0] = out_ss0;
+  if (lane == 0) st.out_warp_ss[warp][0] = out_ss0;
   if constexpr (kMultiQ) {
     if (q > 1) {
       const float s = WarpSum32(out_ss1);
-      if (lane == 0) st.warp_ss[warp][1] = s;
+      if (lane == 0) st.out_warp_ss[warp][1] = s;
     }
     if (q > 2) {
       const float s = WarpSum32(out_ss2);
-      if (lane == 0) st.warp_ss[warp][2] = s;
+      if (lane == 0) st.out_warp_ss[warp][2] = s;
     }
     if (q > 3) {
       const float s = WarpSum32(out_ss3);
-      if (lane == 0) st.warp_ss[warp][3] = s;
+      if (lane == 0) st.out_warp_ss[warp][3] = s;
     }
   }
   __syncthreads();
@@ -1034,8 +1165,8 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
 #pragma unroll
       for (unsigned rk = 0; rk < static_cast<unsigned>(kBlockMixCluster); ++rk) {
         const auto* peer = cluster.map_shared_rank(&st, rk);
-        total_ss += peer->warp_ss[0][lane];
-        total_ss += peer->warp_ss[1][lane];
+        total_ss += peer->out_warp_ss[0][lane];
+        total_ss += peer->out_warp_ss[1][lane];
       }
       float neps = norm.norm_eps[0];
       if constexpr (kMultiQ) {
@@ -1046,20 +1177,28 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
         else if (lane == 3)
           neps = norm.norm_eps[3];
       }
-      st.w_eff[lane][0] = rsqrtf(total_ss * inv_w + neps);
+      st.out_inv_rms[lane] = rsqrtf(total_ss * inv_w + neps);
     }
   }
-  cluster.sync();
-  ggml_cuda_pdl_lc();
+  __syncthreads();
 
-  const float inv0 = st.w_eff[0][0];
-  const float inv1 = kMultiQ ? st.w_eff[1][0] : 0.0f;
-  const float inv2 = kMultiQ ? st.w_eff[2][0] : 0.0f;
-  const float inv3 = kMultiQ ? st.w_eff[3][0] : 0.0f;
+  const float inv0 = st.out_inv_rms[0];
+  const float inv1 = kMultiQ ? st.out_inv_rms[1] : 0.0f;
+  const float inv2 = kMultiQ ? st.out_inv_rms[2] : 0.0f;
+  const float inv3 = kMultiQ ? st.out_inv_rms[3] : 0.0f;
   for (int iter = 0; iter < iters; ++iter) {
     const int c = gtid + (iter << 8);
     if (c < w4) {
-      const float4 h0 = sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid];
+      float4 h0;
+      if constexpr (!kMultiQ) {
+        if (keep_acc0_reg) {
+          h0 = iter == 0 ? acc0_0 : (iter == 1 ? acc0_1 : (iter == 2 ? acc0_2 : acc0_3));
+        } else {
+          h0 = sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid];
+        }
+      } else {
+        h0 = sh_e4[static_cast<std::int64_t>(iter) * kBlockMixClusterThreads + tid];
+      }
       StoreNormVec4(h0, inv0, norm.weight[0], norm.f32_out[0], norm.bf16_out[0], r, w, c);
       if constexpr (kMultiQ) {
         if (q > 1) {
@@ -1080,6 +1219,7 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
       }
     }
   }
+  cluster.sync();
 #else
   (void)entries;
   (void)queries;
