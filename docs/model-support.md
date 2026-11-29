@@ -2377,7 +2377,7 @@ C1 dec `1.1178×/1.1301×`, C1 wall `1.0650×/1.0798×`) and remain `slower` on 
   - `cf7e8d91` D-142 ABBA sweep on `spark-b` ([report](experiments/m35-perf-audit/track1-nemotron-nvfp4-sweep.md)):
     all three approved Nemotron NVFP4 models remain `PerformanceStatus::kSlower` (`NOT_QUALIFIED (early_stop_block1)`, `greedy_ok=true`, `cache_n_violations=0`):
     `nemotron-3.5-lightning-30b-a3b-nvfp4` (`track1-nemotron-nvfp4-sweep2`, `prefill_8k 0.9264×`, `c4_decode 0.9305×`, `c2_decode 0.9920×`, `decode_8k 1.0479×`, `c1_decode 1.0365×`),
-    `nemotron-3.5-bolt-74b-a9b-24gb` (`track1-nemotron-nvfp4-sweep2`, `prefill_8k 0.9436×`, `decode_8k 1.2099×`, `c1/c2/c4 decode 1.2040×/1.1092×/1.0243×`),
+    `nemotron-3.5-bolt-74b-a9b-24gb` (**`QUALIFIED` post-`992159a7`**, `spark-b`, `992159a7-bolt74b-abba5`, `n=5` swap ABBA vs `vLLM v0.33.0`, `--equiv-bound 0.01`, `greedy_ok=true`, `cache_n_violations=0`: `prefill_8k 1.0900×`, `decode_8k 1.2023×`, `c1/c2/c4 decode 1.1948×/1.1314×/1.0057×` [LB `0.9901×` parity], walls `1.1206×/1.0596×/1.0031×`),
     `nemotron-3-super-120b-a12b-nvfp4` (`track1-nemotron-super-abba`, `c4_decode 0.9311×`, `prefill_8k 1.0418×`, `decode_8k 1.0652×`, `c1/c2 decode 1.0581×/1.0320×`).
   - Mapping/component history:
     ([Mamba2 report](experiments/m35-mla-kda-and-mamba2-components/README.md),

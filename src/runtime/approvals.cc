@@ -3231,10 +3231,12 @@ constexpr std::array kApprovals{
     // (greedy_ok: true C1/C2/C4), and 8/8 D-085 speed cells pass (8K prefill 0.929x,
     // 8K decode 1.132x, 1K C1/C2/C4 decode 1.137x/1.082x/0.945x, wall 1.073x/1.006x/0.911x,
     // peak 24.73 GiB vs 107.05 GiB); envelope C4 at 8,192 context.
-    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED
-    // (early_stop_block1)
-    // due to prefill_8k 0.9436x (< 0.96); decode_8k 1.2099x, c1/c2/c4
-    // decode 1.2040x/1.1092x/1.0243x; greedy_ok=true.
+    // Post-992159a7 (Tracks 2BX + 2BY + 2BZ + 2CM + 2CV) D-142 swap ABBA vs vLLM v0.33.0
+    // (spark-b, 992159a7-bolt74b-abba5, n=5, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0): QUALIFIED (prefill_8k 1.0900x [1.0799, 1.1002],
+    // decode_8k 1.2023x [1.1702, 1.2353], c1 1.1948x [1.1840, 1.2057],
+    // c2 1.1314x [1.1084, 1.1548], c4 1.0057x [0.9854, 1.0263] LB 0.9901x parity,
+    // walls 1.1206x/1.0596x/1.0031x); envelope C4 at 8,192 context.
     Approval{.name = "nemotron-3.5-bolt-74b-a9b-24gb",
              .label = "Nemotron 3.5 Bolt 74B-A9B",
              .architecture = "nemotron_h",
@@ -3249,7 +3251,7 @@ constexpr std::array kApprovals{
              .max_context = kNemotron35Bolt74bContext,
              .max_slots = kNemotron35Bolt74bOwners,
              .mapping = &spec::mappings::NemotronHMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Nemotron 3.5 Lightning 30B-A3B NVFP4 (NB-Lightning + NB-Lightning-SPEED +
     // NB-Lightning-Truth, docs/experiments/m35-nb-lightning/README.md): independent PyTorch/HF
     // BF16-dequant truth (NemotronHForCausalLM, truth_ppl 13.9365) resolves the matched-KV
