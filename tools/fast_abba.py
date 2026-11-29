@@ -3264,8 +3264,17 @@ class DockerVllmServer:
     def build_docker_cmd(self, name: str) -> list[str]:
         """Construct the `docker run` command for `vllm serve`."""
         docker_mounts: list[str] = []
+        cache_env: list[str] = []
         if self.cache_dir is not None:
             docker_mounts.extend(["-v", f"{self.cache_dir}:/tmp/vllm:rw"])
+            cache_env.extend([
+                "-e",
+                "TRITON_CACHE_DIR=/tmp/vllm/triton",
+                "-e",
+                "TORCHINDUCTOR_CACHE_DIR=/tmp/vllm/inductor",
+                "-e",
+                "FLASHINFER_WORKSPACE_BASE=/tmp/vllm/flashinfer",
+            ])
         vllm_args: list[str] = []
         if self.load_format:
             vllm_args.extend(["--load-format", self.load_format])
@@ -3294,6 +3303,7 @@ class DockerVllmServer:
             "HOME=/tmp",
             "-e",
             "VLLM_CACHE_ROOT=/tmp/vllm",
+            *cache_env,
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-v",
@@ -3437,8 +3447,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vllm-gpu-util", type=float, default=None, help="vLLM --gpu-memory-utilization.")
     parser.add_argument(
         "--vllm-load-format",
-        default="",
-        help="Optional vLLM --load-format (e.g. fastsafetensors, instanttensor, auto).",
+        default="instanttensor",
+        help="vLLM --load-format (default: instanttensor; pass '' or auto to disable).",
     )
     parser.add_argument(
         "--vllm-cache-dir",

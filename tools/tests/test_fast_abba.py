@@ -302,7 +302,8 @@ class ModeAndConfigTests(unittest.TestCase):
         self.assertEqual((ref_v.slots, ref_v.context), (4, 16384))
         assert isinstance(ref_v, fa.DockerVllmServer)
         default_cmd = ref_v.build_docker_cmd("test-vllm")
-        self.assertNotIn("--load-format", default_cmd)
+        lf_default_idx = default_cmd.index("--load-format")
+        self.assertEqual(default_cmd[lf_default_idx + 1], "instanttensor")
         self.assertNotIn("/tmp/vllm:rw", " ".join(default_cmd))
 
         # vllm fast-load and persistent compile cache flags propagate cleanly.
@@ -329,6 +330,9 @@ class ModeAndConfigTests(unittest.TestCase):
             self.assertEqual(fast_cmd[lf_idx + 1], "fastsafetensors")
             self.assertIn(f"{pathlib.Path(cache_tmp).resolve()}:/tmp/vllm:rw", fast_cmd)
             self.assertIn("VLLM_CACHE_ROOT=/tmp/vllm", fast_cmd)
+            self.assertIn("TRITON_CACHE_DIR=/tmp/vllm/triton", fast_cmd)
+            self.assertIn("TORCHINDUCTOR_CACHE_DIR=/tmp/vllm/inductor", fast_cmd)
+            self.assertIn("FLASHINFER_WORKSPACE_BASE=/tmp/vllm/flashinfer", fast_cmd)
 
     def test_effective_depths_auto_cap(self) -> None:
         self.assertEqual(
