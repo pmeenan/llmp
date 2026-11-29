@@ -3973,10 +3973,13 @@ std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id)
   const ir::TensorDesc& view = c.tensor(*qv);
   o.q = c.node(o.views[0]).src[0];
   const ir::TensorDesc& q = c.tensor(o.q);
-  if (q.is_view() || !ir::IsContiguous(q) || q.format.encoding != format::Encoding::kF32 ||
-      q.ne(3) != 1 || view.ne(0) != q.ne(0) || view.ne(1) != q.ne(1) || view.ne(3) != 1 ||
-      view.nb[0] != q.nb[0] || view.nb[1] != q.nb[1] || view.nb[2] != q.nb[2] || q.nb[2] == 0 ||
-      view.view_offset % q.nb[2] != 0) {
+  const bool whole_reshape =
+      q.is_view() && c.producer(o.q).key == Prim(Op::kReshape) && q.view_offset == 0 &&
+      ir::Elements(q.shape()) == ir::Elements(c.tensor(c.graph().root(o.q)).shape());
+  if ((q.is_view() && !whole_reshape) || !ir::IsContiguous(q) ||
+      q.format.encoding != format::Encoding::kF32 || q.ne(3) != 1 || view.ne(0) != q.ne(0) ||
+      view.ne(1) != q.ne(1) || view.ne(3) != 1 || view.nb[0] != q.nb[0] || view.nb[1] != q.nb[1] ||
+      view.nb[2] != q.nb[2] || q.nb[2] == 0 || view.view_offset % q.nb[2] != 0) {
     return std::nullopt;
   }
   o.first_row = view.view_offset / q.nb[2];

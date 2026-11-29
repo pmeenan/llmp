@@ -6859,9 +6859,10 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
 
   // Determine whether this is a lone owner or a multi-owner cohort sharing xbc/gate/dt.
   const NodeId xbc_view0 = Made(c, seg0->xbc_seg);
-  const bool multi = Is(c, xbc_view0, Op::kView) && c.tensor(c.node(xbc_view0).src[0]).ne(1) > 1 &&
-                     c.tensor(c.node(xbc_view0).src[0]).ne(0) == c.tensor(seg0->xbc_seg).ne(0) &&
-                     c.tensor(seg0->xbc_seg).view_offset == 0;
+  const bool multi =
+      Is(c, xbc_view0, Op::kView) && c.tensor(c.node(xbc_view0).src[0]).ne(1) > 1 &&
+      c.tensor(c.node(xbc_view0).src[0]).ne(0) == c.tensor(seg0->xbc_seg).ne(0) &&
+      c.tensor(seg0->xbc_seg).view_offset == c.tensor(c.node(xbc_view0).src[0]).view_offset;
   const TensorId xbc_root = multi ? c.node(xbc_view0).src[0] : seg0->xbc_seg;
   const std::uint64_t owners = multi ? c.tensor(xbc_root).ne(1) : 1;
   if (owners == 0) return std::nullopt;
@@ -6891,10 +6892,11 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
       if (!Is(c, r, Op::kView)) return std::nullopt;
       const ir::TensorDesc& vd = c.tensor(c.node(r).out[0]);
       if (vd.ne(0) != xrd.ne(0) || vd.ne(1) != 1 || vd.ne(2) != 1 || vd.ne(3) != 1 ||
-          vd.nb[0] != xrd.nb[0] || vd.nb[1] != xrd.nb[1] || vd.view_offset % xrd.nb[1] != 0) {
+          vd.nb[0] != xrd.nb[0] || xrd.nb[1] == 0 || vd.nb[1] != xrd.nb[1] ||
+          vd.view_offset < xrd.view_offset || (vd.view_offset - xrd.view_offset) % xrd.nb[1] != 0) {
         return std::nullopt;
       }
-      const std::uint64_t o = vd.view_offset / xrd.nb[1];
+      const std::uint64_t o = (vd.view_offset - xrd.view_offset) / xrd.nb[1];
       if (o >= owners || (o == 0 && r != xbc_view0) || (o > 0 && xbc_views[o].valid())) {
         return std::nullopt;
       }
