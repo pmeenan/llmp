@@ -2542,8 +2542,12 @@ constexpr std::array kApprovals{
     // (spark-b, track1-nvfp4-fp8-sweep, n=4, prebuilt 6dc2dc93, --equiv-bound 0.01,
     // greedy_ok=true, cache_n_violations=0): NOT_QUALIFIED (prefill_8k 1.0951x faster;
     // decode_8k 0.9929x, c1_decode 0.9926x, c2_decode 0.9870x unresolved; c4_decode 0.9526x
-    // [0.9323, 0.9733], c2_wall 0.9720x, c4_wall 0.9386x slower); envelope C4 at 8,192 context
-    // as measured.
+    // Post-67c38871 (Tracks 2BZ + 2CL + 2CT) D-142 swap ABBA vs vLLM v0.33.0
+    // (spark-b, 67c38871-q38nv-abba4, n=4, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0): QUALIFIED (6 faster, 2 parity, 0 slower, 0 unresolved:
+    // prefill_8k 1.1527x [1.0914, 1.2176], decode_8k 1.0095x [1.0067, 1.0122],
+    // c1 1.0098x [1.0048, 1.0148], c2 1.0285x [1.0259, 1.0311], c4 1.0103x [0.9995, 1.0211],
+    // walls 1.0055x/1.0190x/1.0019x); envelope C4 at 8,192 context as measured.
     Approval{.name = "qwen3.8-27b-nvfp4",
              .label = "Qwen3.8 27B NVFP4",
              .architecture = "qwen3_5",
@@ -2557,7 +2561,7 @@ constexpr std::array kApprovals{
              .spec = "79798be96ce47552b73f2b1e685de9d9d2e63f63e01a8648444be0a540b98105",
              .max_context = kQwen38DenseNvfp4Context,
              .max_slots = kQwen38DenseNvfp4Owners,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Qwen3.8-27B MLX 4-bit (F12-MLX-SPEED, docs/experiments/m35-f12-mlx/README.md):
     // 8/8 Q-gate PASS against TensorFold cb2ebf05 and BF16 truth (0 hard mismatches
     // vs TensorFold on short & depth, closer to truth on mean |dNLL| than TensorFold);

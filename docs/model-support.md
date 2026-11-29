@@ -2265,7 +2265,7 @@ C1 dec `1.1178×/1.1301×`, C1 wall `1.0650×/1.0798×`) and remain `slower` on 
   and four owners. Re-timed in **F11c-SPEED** (2026-11-23, `main` `2605504b`, `spark`, exclusive `--gpu` job
   `f11c-sp-probe`, ticket 3909) against vLLM v0.33.0: all 5 D-085 cells pass with wide headroom and `greedy_ok: true` at
   C1/C2/C4 (8K prefill `3,069.51/3,125.26 = 0.982x`, 8K decode `12.07/12.14 = 0.995x`, C1/C2/C4
-  `1.002x`/`0.981x`/`0.940x`). Post-`706879cb` D-142 swap ABBA vs `vLLM v0.33.0` (`spark-b`, `track1-nvfp4-fp8-sweep`, `n=4` blocks, `--equiv-bound 0.01`, `greedy_ok=true`, [report](experiments/m35-perf-audit/track1-nvfp4-fp8-sweep.md)): `NOT_QUALIFIED` (`kSlower`: `prefill_8k` `1.0951×` `faster`; `decode_8k` `0.9929×`, `c1_decode` `0.9926×`, `c2_decode` `0.9870×` `unresolved`; `c4_decode` `0.9526×`, `c2_wall_tok_s` `0.9720×`, `c4_wall_tok_s` `0.9386×` `slower`). MLX stays open as above.
+  `1.002x`/`0.981x`/`0.940x`). Post-`67c38871` (Tracks 2BZ + 2CL + 2CT) D-142 swap ABBA vs `vLLM v0.33.0` (`spark-b`, `67c38871-q38nv-abba4`, `n=4` blocks, `--equiv-bound 0.01`, `greedy_ok=true`, `cache_n_violations=0`): **`QUALIFIED` (`6 faster`, `2 parity`, `0 slower`, `0 unresolved`)** — `prefill_8k` `1.1527×` (`3198.76` vs `2775.96`), `decode_8k` `1.0095×`, `c1/c2/c4_decode` `1.0098×`/`1.0285×`/`1.0103×`, `c1/c2/c4_wall` `1.0055×`/`1.0190×`/`1.0019×`. MLX stays open as above.
 
 ## Ornith 1.5 35B-A3B
 
