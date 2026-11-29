@@ -400,7 +400,7 @@ bool PackedProductPair(const ir::Graph& graph, const ir::Node& n) {
 }
 
 bool SeparatePreparedProducts(const ir::Graph& graph, const ir::Node& n) {
-  if (n.key != ir::Fused(FusedKind::kPreparedProducts) || n.nout < 2 || n.nout > 3 ||
+  if (n.key != ir::Fused(FusedKind::kPreparedProducts) || n.nout < 2 || n.nout > 4 ||
       n.nsrc != n.nout + 1)
     return false;
   for (std::size_t i = 0; i < n.nout; ++i) {
