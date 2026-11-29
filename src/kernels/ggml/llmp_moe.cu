@@ -2501,7 +2501,12 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
         .glu_kind = (glu || relu2) ? LlmpOpInt(node, 6) : 0,
         .y = static_cast<float*>(node->data)};
     const auto blocks = static_cast<std::size_t>(a.k / kSub);
-    const bool vec4 = blocks >= static_cast<std::size_t>(kGemvVec4MinBlocks);
+    // Measured on GB10 (aeb3373c): kVec4 (4 blocks/lane) regressed C1/decode_8k
+    // -1.7% to -3.0% across lightning-30b, super-120b, and qwen3.8-fn-mo due to
+    // warp-lane imbalance (quads=29/42) and higher register pressure, while
+    // pre-grouped MoeExpertGroup + hoisted ScaleRowBase on !kVec4 win cleanly.
+    constexpr bool vec4 = false;
+    (void)kGemvVec4MinBlocks;
     const std::size_t per_x_smem = blocks * (sizeof(int4) + sizeof(float));
     if (expert_major) {
       const int slots = static_cast<int>(ids->ne[0] * ids->ne[1]);
