@@ -3649,6 +3649,10 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kMappingOrNone,
              .performance = PerformanceStatus::kQualified},
+    // D-142 qualified (aba96c61-dspark-q8-abba4-r2 on spark, n=4 swap ABBA vs
+    // llama.cpp v1.0.0 --spec-type draft-dspark --spec-draft-n-max 3,
+    // --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0): 6/6 faster
+    // (c1 1.1321x, c2 1.1810x, c4 1.1139x; walls 1.2050x/1.2452x/1.2190x).
     Approval{.name = "dspark-deepseek-v4-flash-0731-q8_0",
              .label = "DSpark",
              .architecture = "dflash",
@@ -3663,7 +3667,7 @@ constexpr std::array kApprovals{
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
              .target = "deepseek-v4-flash-0731-ud-q2_k_xl",
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // EmbeddingGemma-2 (EMB + EMB-SPEED, docs/experiments/m35-emb/README.md): Q-gate PASS
     // (0.999990-0.999998 cosine vs HF FP32, 0 primitive fallbacks); exclusive --gpu speed gate
     // PASS (B=1 3.25x, B=8 2.65x, B=16 2.37x, B=32 1.82x vs HF transformers 5.22.1); envelope
