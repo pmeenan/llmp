@@ -1830,5 +1830,450 @@ class RooflineAndTelemetryTests(unittest.TestCase):
         self.assertTrue(args_disabled.no_telemetry)
 
 
+class ResumeAndBlockTimeoutTests(unittest.TestCase):
+    def _small_cfg(self, **overrides: Any) -> fa.BenchConfig:
+        base: dict[str, Any] = {
+            "model": "test-model",
+            "reference": "llama.cpp v1.0.0",
+            "mode": "swap",
+            "dual_limit_gib": 45.0,
+            "blocks": 3,
+            "repeats": 1,
+            "depths": (64,),
+            "cells": (1, 2),
+            "prompt": 32,
+            "gen": 4,
+            "gen_long": 8,
+            "fail_fast": 0.0,
+            "block_timeout_s": 60.0,
+            "telemetry": False,
+        }
+        base.update(overrides)
+        return fa.BenchConfig(**base)
+
+    def _make_pair(
+        self,
+        tracker: _OverlapTracker,
+        *,
+        ref_api: str = "llama",
+        llmp_prefill_s: float = 0.005,
+        llmp_tok_s: float = 400.0,
+        ref_prefill_s: float = 0.025,
+        ref_tok_s: float = 70.0,
+    ) -> tuple[_MockEngineServer, _MockEngineServer]:
+        return (
+            _MockEngineServer(
+                engine_key="llmp",
+                api="llmp",
+                model="test-model",
+                tracker=tracker,
+                prefill_s=llmp_prefill_s,
+                tok_s=llmp_tok_s,
+            ),
+            _MockEngineServer(
+                engine_key="ref",
+                api=ref_api,
+                model="test-model",
+                tracker=tracker,
+                prefill_s=ref_prefill_s,
+                tok_s=ref_tok_s,
+            ),
+        )
+
+    def test_parser_resume_and_block_timeout_flags(self) -> None:
+        parser = fa.build_parser()
+        base = [
+            "--model", "m",
+            "--ids", "/tmp/ids.i32",
+            "--out", "/tmp/out",
+            "--runtime", "/tmp/rt",
+            "--store", "/tmp/store",
+            "--artifact", "art",
+            "--ref-engine", "llama",
+            "--checkpoint", "/tmp/model.gguf",
+        ]
+        defaults = parser.parse_args(base)
+        self.assertFalse(defaults.resume)
+        self.assertEqual(defaults.block_timeout, fa.DEFAULT_BLOCK_TIMEOUT_S)
+
+        custom = parser.parse_args(base + ["--resume", "--block-timeout", "0"])
+        self.assertTrue(custom.resume)
+        self.assertEqual(custom.block_timeout, 0.0)
+
+        with self.assertRaises(SystemExit):
+            fa.main(base + ["--block-timeout", "-5"])
+        with self.assertRaises(SystemExit):
+            fa.main(base + ["--llmp-only", "--resume"])
+
+    def test_resume_provenance_mismatch_rejected(self) -> None:
+        tracker = _OverlapTracker()
+        ids = _make_ids()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            out_dir = root / "run_prov"
+            llmp1, ref1 = self._make_pair(tracker)
+            prov1 = {
+                "runtime_sha256": "aaa111",
+                "artifact": "art-v1",
+                "ref_engine": "llama",
+                "checkpoint": "/models/m.gguf",
+                "context": 16384,
+                "slots": 4,
+            }
+            fa.run_abba(
+                cfg=self._small_cfg(blocks=1),
+                ids=ids,
+                llmp_server=llmp1,
+                ref_server=ref1,
+                out_dir=out_dir,
+                model_size_gib=60.0,
+                provenance=prov1,
+            )
+
+            # 1. Different runtime binary SHA-256 -> refused, no servers started.
+            llmp2, ref2 = self._make_pair(tracker)
+            prov_bad_bin = dict(prov1, runtime_sha256="bbb222")
+            with self.assertRaisesRegex(fa.ResumeProvenanceError, "runtime_sha256"):
+                fa.run_abba(
+                    cfg=self._small_cfg(blocks=3),
+                    ids=ids,
+                    llmp_server=llmp2,
+                    ref_server=ref2,
+                    out_dir=out_dir,
+                    model_size_gib=60.0,
+                    resume=True,
+                    provenance=prov_bad_bin,
+                )
+            self.assertEqual(llmp2.start_count, 0)
+            self.assertEqual(ref2.start_count, 0)
+
+            # 2. Different --prompt -> refused, no servers started.
+            with self.assertRaisesRegex(fa.ResumeProvenanceError, "prompt"):
+                fa.run_abba(
+                    cfg=self._small_cfg(blocks=3, prompt=64),
+                    ids=ids,
+                    llmp_server=llmp2,
+                    ref_server=ref2,
+                    out_dir=out_dir,
+                    model_size_gib=60.0,
+                    resume=True,
+                    provenance=prov1,
+                )
+            self.assertEqual(llmp2.start_count, 0)
+            self.assertEqual(ref2.start_count, 0)
+
+            # 3. Different ids.i32 content -> refused via ids_sha256.
+            other_ids = list(ids)
+            other_ids[0] ^= 1
+            with self.assertRaisesRegex(fa.ResumeProvenanceError, "ids_sha256"):
+                fa.run_abba(
+                    cfg=self._small_cfg(blocks=3),
+                    ids=other_ids,
+                    llmp_server=llmp2,
+                    ref_server=ref2,
+                    out_dir=out_dir,
+                    model_size_gib=60.0,
+                    resume=True,
+                    provenance=prov1,
+                )
+            self.assertEqual(llmp2.start_count, 0)
+
+            # 4. Different equiv_bound -> refused.
+            with self.assertRaisesRegex(fa.ResumeProvenanceError, "equiv_bound"):
+                fa.run_abba(
+                    cfg=self._small_cfg(blocks=3, equiv_bound=0.05),
+                    ids=ids,
+                    llmp_server=llmp2,
+                    ref_server=ref2,
+                    out_dir=out_dir,
+                    model_size_gib=60.0,
+                    resume=True,
+                    provenance=prov1,
+                )
+            self.assertEqual(llmp2.start_count, 0)
+
+            # 5. Legacy checkpoint without provenance -> refused.
+            cp_path = out_dir / "checkpoint.json"
+            cp_data = json.loads(cp_path.read_text(encoding="utf-8"))
+            cp_data.pop("provenance", None)
+            cp_path.write_text(json.dumps(cp_data), encoding="utf-8")
+            (out_dir / "summary.json").unlink()
+            with self.assertRaisesRegex(fa.ResumeProvenanceError, "no provenance"):
+                fa.run_abba(
+                    cfg=self._small_cfg(blocks=3),
+                    ids=ids,
+                    llmp_server=llmp2,
+                    ref_server=ref2,
+                    out_dir=out_dir,
+                    model_size_gib=60.0,
+                    resume=True,
+                    provenance=prov1,
+                )
+
+    def test_resume_happy_path_swap_and_already_complete(self) -> None:
+        tracker = _OverlapTracker()
+        ids = _make_ids()
+        prov = {
+            "runtime_sha256": "deadbeef",
+            "artifact": "art-1",
+            "ref_engine": "llama",
+            "checkpoint": "/models/m.gguf",
+            "context": 16384,
+            "slots": 4,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "resume_swap"
+            # Initial run: complete Block 1 only.
+            llmp1, ref1 = self._make_pair(tracker)
+            s1 = fa.run_abba(
+                cfg=self._small_cfg(blocks=1),
+                ids=ids,
+                llmp_server=llmp1,
+                ref_server=ref1,
+                out_dir=out_dir,
+                model_size_gib=60.0,
+                provenance=prov,
+            )
+            self.assertEqual(s1["blocks_completed"], 1)
+            self.assertTrue((out_dir / "checkpoint.json").is_file())
+
+            # Resume to N=3: must run ONLY blocks 2 and 3, preserving ABBA order.
+            llmp2, ref2 = self._make_pair(tracker)
+            s3 = fa.run_abba(
+                cfg=self._small_cfg(blocks=3),
+                ids=ids,
+                llmp_server=llmp2,
+                ref_server=ref2,
+                out_dir=out_dir,
+                model_size_gib=60.0,
+                resume=True,
+                provenance=prov,
+            )
+            self.assertEqual(s3["blocks_completed"], 3)
+            self.assertEqual(s3["resumed_from_blocks"], 1)
+            self.assertEqual(s3["verdict"], "QUALIFIED")
+            self.assertEqual([a["engine"] for a in s3["arms"]], ["llmp", "ref", "ref", "llmp"] * 3)
+            self.assertEqual(
+                [a["arm_label"] for a in s3["arms"]],
+                [
+                    "b1_llmp_1", "b1_ref_2", "b1_ref_3", "b1_llmp_4",
+                    "b2_llmp_1", "b2_ref_2", "b2_ref_3", "b2_llmp_4",
+                    "b3_llmp_1", "b3_ref_2", "b3_ref_3", "b3_llmp_4",
+                ],
+            )
+            # Block 1 was NOT re-run in the resumed invocation.
+            self.assertTrue(all("b1_" not in d.name for d in llmp2.start_run_dirs))
+            self.assertTrue(all("b1_" not in d.name for d in ref2.start_run_dirs))
+            for cell in s3["parity_gate_input"]["cells"]:
+                self.assertEqual(len(cell["blocks"]), 3, cell["name"])
+
+            # k >= N: resuming with blocks=3 (or blocks=2) starts ZERO servers and recomputes verdict.
+            llmp3, ref3 = self._make_pair(tracker)
+            s_done = fa.run_abba(
+                cfg=self._small_cfg(blocks=3),
+                ids=ids,
+                llmp_server=llmp3,
+                ref_server=ref3,
+                out_dir=out_dir,
+                model_size_gib=60.0,
+                resume=True,
+                provenance=prov,
+            )
+            self.assertEqual(llmp3.start_count, 0)
+            self.assertEqual(ref3.start_count, 0)
+            self.assertEqual(s_done["blocks_completed"], 3)
+            self.assertEqual(s_done["verdict"], "QUALIFIED")
+
+    def test_resume_split_phases_dual_mode(self) -> None:
+        tracker = _OverlapTracker()
+        ids = _make_ids()
+        prov = {"runtime_sha256": "cafebabe", "artifact": "art-dual"}
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "resume_dual_split"
+            llmp_s1, ref_s1 = self._make_pair(tracker, ref_api="llama")
+            llmp_b1, ref_b1 = self._make_pair(tracker, ref_api="llama")
+            s1 = fa.run_abba(
+                cfg=self._small_cfg(mode="dual", blocks=1),
+                ids=ids,
+                llmp_server=llmp_s1,
+                ref_server=ref_s1,
+                llmp_batch_server=llmp_b1,
+                ref_batch_server=ref_b1,
+                out_dir=out_dir,
+                model_size_gib=10.0,
+                provenance=prov,
+            )
+            self.assertTrue(s1["split_phases"])
+            self.assertEqual(s1["phase_blocks"], {"speed": 1, "batch": 1})
+
+            llmp_s2, ref_s2 = self._make_pair(tracker, ref_api="llama")
+            llmp_b2, ref_b2 = self._make_pair(tracker, ref_api="llama")
+            s3 = fa.run_abba(
+                cfg=self._small_cfg(mode="dual", blocks=3),
+                ids=ids,
+                llmp_server=llmp_s2,
+                ref_server=ref_s2,
+                llmp_batch_server=llmp_b2,
+                ref_batch_server=ref_b2,
+                out_dir=out_dir,
+                model_size_gib=10.0,
+                resume=True,
+                provenance=prov,
+            )
+            self.assertEqual(s3["blocks_completed"], 3)
+            self.assertEqual(s3["resumed_from_blocks"], 1)
+            self.assertEqual(s3["phase_blocks"], {"speed": 3, "batch": 3})
+            self.assertEqual(s3["verdict"], "QUALIFIED")
+            speed_arms = [a for a in s3["arms"] if a.get("phase") == "speed"]
+            batch_arms = [a for a in s3["arms"] if a.get("phase") == "batch"]
+            self.assertEqual([a["engine"] for a in speed_arms], ["llmp", "ref", "ref", "llmp"] * 3)
+            self.assertEqual([a["engine"] for a in batch_arms], ["llmp", "ref", "ref", "llmp"] * 3)
+
+    def test_block_timeout_stops_servers_preserves_completed_blocks_and_resumes(self) -> None:
+        tracker = _OverlapTracker()
+        ids = _make_ids()
+        prov = {"runtime_sha256": "12345678", "artifact": "art-timeout"}
+
+        # Use a mock ref server that stalls on block 2 until the per-block timeout fires.
+        llmp, ref = self._make_pair(tracker)
+        orig_complete = fa.complete
+
+        def slow_on_block2(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            label = kwargs.get("context_label", "")
+            if label.startswith("b2_ref_2"):
+                # Simulate a wedged server hitting the remaining block timeout.
+                timeout_s = float(kwargs.get("timeout_s", 10.0))
+                self.assertLessEqual(timeout_s, 1.5)
+                time.sleep(min(timeout_s, 0.1))
+                raise TimeoutError("timed out")
+            return orig_complete(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "timeout_run"
+            with unittest.mock.patch.object(fa, "complete", side_effect=slow_on_block2):
+                with self.assertRaises(fa.BlockTimeoutError) as ctx:
+                    fa.run_abba(
+                        cfg=self._small_cfg(
+                            mode="dual",
+                            split_phases="never",
+                            blocks=3,
+                            cells=(1,),
+                            no_solo=True,
+                            block_timeout_s=1.5,
+                        ),
+                        ids=ids,
+                        llmp_server=llmp,
+                        ref_server=ref,
+                        out_dir=out_dir,
+                        model_size_gib=10.0,
+                        provenance=prov,
+                    )
+            self.assertEqual(ctx.exception.block_idx, 2)
+            self.assertEqual(ctx.exception.blocks_completed, 1)
+            # Both servers MUST be cleanly terminated on block timeout.
+            self.assertEqual(llmp.start_count, 1)
+            self.assertEqual(llmp.stop_count, 1)
+            self.assertEqual(ref.start_count, 1)
+            self.assertEqual(ref.stop_count, 1)
+            self.assertEqual(tracker.running_servers, set())
+
+            # Block 1 must be atomically persisted in checkpoint.json with no partial Block 2 arms.
+            cp_path = out_dir / "checkpoint.json"
+            self.assertTrue(cp_path.is_file())
+            cp = json.loads(cp_path.read_text(encoding="utf-8"))
+            self.assertEqual(cp["blocks_completed"], 1)
+            self.assertEqual(len(cp["completed_blocks"]), 1)
+            self.assertEqual(len(cp["arms"]), 4)
+            self.assertEqual(cp["provenance"]["runtime_sha256"], "12345678")
+
+            # Resuming after fixing the wedge finishes blocks 2..3 and qualifies!
+            llmp_ok, ref_ok = self._make_pair(tracker)
+            resumed = fa.run_abba(
+                cfg=self._small_cfg(
+                    mode="dual",
+                    split_phases="never",
+                    blocks=3,
+                    cells=(1,),
+                    no_solo=True,
+                    block_timeout_s=60.0,
+                ),
+                ids=ids,
+                llmp_server=llmp_ok,
+                ref_server=ref_ok,
+                out_dir=out_dir,
+                model_size_gib=10.0,
+                resume=True,
+                provenance=prov,
+            )
+            self.assertEqual(resumed["blocks_completed"], 3)
+            self.assertEqual(resumed["resumed_from_blocks"], 1)
+            self.assertEqual(resumed["verdict"], "QUALIFIED")
+
+    def test_cli_main_resume_provenance_sha256_and_block_timeout_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ids_path = root / "ids.i32"
+            ids = _make_ids(512)
+            ids_path.write_bytes(struct.pack(f"<{len(ids)}i", *ids))
+            runtime_path = root / "llmp-runtime"
+            runtime_path.write_bytes(b"binary-v1")
+            ckpt_path = root / "model.gguf"
+            ckpt_path.write_bytes(b"gguf-v1")
+            store_dir = root / "store"
+            (store_dir / "art-1").mkdir(parents=True)
+            out_dir = root / "out"
+
+            base_argv = [
+                "--model", "test-model",
+                "--ids", str(ids_path),
+                "--out", str(out_dir),
+                "--runtime", str(runtime_path),
+                "--store", str(store_dir),
+                "--artifact", "art-1",
+                "--ref-engine", "llama",
+                "--checkpoint", str(ckpt_path),
+                "--mode", "swap",
+                "--blocks", "1",
+                "--depths", "64",
+                "--cells", "1",
+                "--prompt", "32",
+                "--gen", "4",
+                "--gen-long", "8",
+                "--fail-fast", "0",
+                "--no-drop-caches",
+                "--no-telemetry",
+            ]
+            tracker = _OverlapTracker()
+            llmp1, ref1 = self._make_pair(tracker)
+            with unittest.mock.patch.object(
+                fa, "build_servers_from_args", return_value=(llmp1, ref1, None, None)
+            ):
+                rc1 = fa.main(base_argv)
+            # 1 block is unresolved -> exit code 1, checkpoint persisted with runtime_sha256.
+            self.assertEqual(rc1, 1)
+            cp = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+            self.assertEqual(cp["provenance"]["runtime_sha256"], fa.sha256_file(runtime_path))
+
+            # Modify candidate binary -> --resume returns exit code 2 (provenance mismatch).
+            runtime_path.write_bytes(b"binary-v2-different")
+            llmp2, ref2 = self._make_pair(tracker)
+            with unittest.mock.patch.object(
+                fa, "build_servers_from_args", return_value=(llmp2, ref2, None, None)
+            ):
+                rc_mismatch = fa.main(base_argv + ["--resume"])
+            self.assertEqual(rc_mismatch, 2)
+            self.assertEqual(llmp2.start_count, 0)
+
+            # Restore candidate binary and simulate BlockTimeoutError -> exit code 124.
+            runtime_path.write_bytes(b"binary-v1")
+            with unittest.mock.patch.object(
+                fa,
+                "run_abba",
+                side_effect=fa.BlockTimeoutError("timeout", block_idx=2, blocks_completed=1),
+            ):
+                rc_timeout = fa.main(base_argv + ["--resume"])
+            self.assertEqual(rc_timeout, 124)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -74,6 +75,7 @@ DEFAULT_BATCH_CONTEXT = 4096
 DEFAULT_REF_BATCH_CONTEXT = 6144
 DEFAULT_FAIL_FAST = 0.96
 DEFAULT_NEAR_TIE_MARGIN = 0.5
+DEFAULT_BLOCK_TIMEOUT_S = 1800.0
 DEFAULT_DROP_CACHES_CMD = ("sudo", "-n", "/usr/local/sbin/llmp-drop-caches")
 DEFAULT_LLAMA_IMAGE = (
     "ghcr.io/ggml-org/llama.cpp@sha256:"
@@ -86,6 +88,31 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 class CacheViolationError(RuntimeError):
     """Raised immediately when llama-server reports timings.cache_n != 0."""
+
+
+class BlockTimeoutError(RuntimeError):
+    """Raised when a paired ABBA block exceeds `--block-timeout`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        block_idx: int = 0,
+        timeout_s: float = 0.0,
+        elapsed_s: float = 0.0,
+        blocks_completed: int = 0,
+        phase: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.block_idx = block_idx
+        self.timeout_s = timeout_s
+        self.elapsed_s = elapsed_s
+        self.blocks_completed = blocks_completed
+        self.phase = phase
+
+
+class ResumeProvenanceError(ValueError):
+    """Raised when `--resume` finds mismatched or missing provenance/workload metadata."""
 
 
 class EngineServer(Protocol):
@@ -128,6 +155,7 @@ class BenchConfig:
     equiv_bound: float | None = None
     confidence: float = 0.95
     request_timeout_s: float = 3600.0
+    block_timeout_s: float = DEFAULT_BLOCK_TIMEOUT_S
     telemetry: bool = True
 
 
@@ -965,6 +993,86 @@ def read_ids(path: pathlib.Path) -> list[int]:
     return list(struct.unpack(f"<{len(raw) // 4}i", raw))
 
 
+def sha256_file(path: pathlib.Path) -> str:
+    """Return lowercase hex SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_ids(ids: Sequence[int]) -> str:
+    """Return lowercase hex SHA-256 digest of little-endian int32 token IDs."""
+    return hashlib.sha256(struct.pack(f"<{len(ids)}i", *ids)).hexdigest()
+
+
+def validate_resume_provenance(
+    saved: Any,
+    current: dict[str, Any],
+) -> None:
+    """Strictly verify that a persisted checkpoint matches current provenance/workload."""
+    if not isinstance(saved, dict) or not saved:
+        raise ResumeProvenanceError(
+            "cannot --resume: persisted checkpoint has no provenance metadata"
+        )
+    all_keys = sorted(set(saved.keys()) | set(current.keys()))
+    mismatches: list[str] = []
+    for key in all_keys:
+        if key not in saved:
+            mismatches.append(f"{key}: missing in checkpoint (current={current[key]!r})")
+        elif key not in current:
+            mismatches.append(f"{key}: unexpected in checkpoint (saved={saved[key]!r})")
+        elif saved[key] != current[key]:
+            mismatches.append(f"{key}: saved={saved[key]!r} != current={current[key]!r}")
+    if mismatches:
+        raise ResumeProvenanceError(
+            f"cannot --resume: provenance/workload mismatch ({'; '.join(mismatches)})"
+        )
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, (TimeoutError, socket.timeout)
+    ):
+        return True
+    return False
+
+
+def _remaining_block_timeout(
+    *,
+    request_timeout_s: float,
+    block_deadline: float | None,
+    block_started: float,
+    block_timeout_s: float,
+    block_idx: int,
+    blocks_completed: int = 0,
+    phase: str | None = None,
+    context: str = "",
+) -> float:
+    """Return effective timeout for the next request, or raise BlockTimeoutError if expired."""
+    if block_deadline is None:
+        return request_timeout_s
+    now = time.monotonic()
+    remaining = block_deadline - now
+    if remaining <= 0.0:
+        elapsed = now - block_started
+        phase_str = f" phase={phase}" if phase else ""
+        ctx_str = f" ({context})" if context else ""
+        raise BlockTimeoutError(
+            f"block {block_idx}{phase_str} exceeded --block-timeout {block_timeout_s:.1f}s "
+            f"(elapsed {elapsed:.1f}s{ctx_str}); {blocks_completed} completed block(s) persisted",
+            block_idx=block_idx,
+            timeout_s=block_timeout_s,
+            elapsed_s=elapsed,
+            blocks_completed=blocks_completed,
+            phase=phase,
+        )
+    return min(request_timeout_s, remaining)
+
+
 def _port_open(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.2)
@@ -1224,14 +1332,110 @@ def run_arm_workload(
     run_batch: bool = True,
     telemetry_factory: Callable[[], GpuTelemetrySampler] | None = None,
     telemetry_samples_out: dict[str, list[TelemetrySample]] | None = None,
+    block_deadline: float | None = None,
+    block_started: float | None = None,
+    block_idx: int = 0,
+    blocks_completed: int = 0,
+    phase: str | None = None,
 ) -> dict[str, Any]:
     """Execute speed and/or batch workloads for a single arm against one running server."""
     started = time.monotonic()
+    blk_started = started if block_started is None else block_started
     sampler: GpuTelemetrySampler | None = None
     if cfg.telemetry:
         sampler = telemetry_factory() if telemetry_factory is not None else GpuTelemetrySampler()
         if not sampler.start():
             sampler = None
+
+    def _budget(ctx: str) -> float:
+        return _remaining_block_timeout(
+            request_timeout_s=cfg.request_timeout_s,
+            block_deadline=block_deadline,
+            block_started=blk_started,
+            block_timeout_s=cfg.block_timeout_s,
+            block_idx=block_idx,
+            blocks_completed=blocks_completed,
+            phase=phase,
+            context=ctx,
+        )
+
+    def _call_complete(
+        prompt_ids: list[int],
+        gen_n: int,
+        *,
+        probs: bool = False,
+        context_label: str,
+    ) -> dict[str, Any]:
+        req_timeout = _budget(context_label)
+        try:
+            res = complete(
+                api,
+                base,
+                model,
+                prompt_ids,
+                gen_n,
+                probs=probs,
+                ignore_eos=cfg.ignore_eos,
+                timeout_s=req_timeout,
+                context_label=context_label,
+            )
+        except BaseException as exc:
+            if block_deadline is not None and _is_timeout_error(exc):
+                elapsed = time.monotonic() - blk_started
+                phase_str = f" phase={phase}" if phase else ""
+                raise BlockTimeoutError(
+                    f"block {block_idx}{phase_str} timed out during {context_label} "
+                    f"(--block-timeout {cfg.block_timeout_s:.1f}s, elapsed {elapsed:.1f}s); "
+                    f"{blocks_completed} completed block(s) persisted",
+                    block_idx=block_idx,
+                    timeout_s=cfg.block_timeout_s,
+                    elapsed_s=elapsed,
+                    blocks_completed=blocks_completed,
+                    phase=phase,
+                ) from exc
+            raise
+        if block_deadline is not None and time.monotonic() >= block_deadline:
+            _budget(context_label)
+        return res
+
+    def _call_together(
+        prompt_list: list[list[int]],
+        gen_n: int,
+        *,
+        probs: bool,
+        context_label: str,
+    ) -> tuple[float, list[dict[str, Any]]]:
+        req_timeout = _budget(context_label)
+        try:
+            res = together(
+                api,
+                base,
+                model,
+                prompt_list,
+                gen_n,
+                probs=probs,
+                ignore_eos=cfg.ignore_eos,
+                timeout_s=req_timeout,
+                context_label=context_label,
+            )
+        except BaseException as exc:
+            if block_deadline is not None and _is_timeout_error(exc):
+                elapsed = time.monotonic() - blk_started
+                phase_str = f" phase={phase}" if phase else ""
+                raise BlockTimeoutError(
+                    f"block {block_idx}{phase_str} timed out during {context_label} "
+                    f"(--block-timeout {cfg.block_timeout_s:.1f}s, elapsed {elapsed:.1f}s); "
+                    f"{blocks_completed} completed block(s) persisted",
+                    block_idx=block_idx,
+                    timeout_s=cfg.block_timeout_s,
+                    elapsed_s=elapsed,
+                    blocks_completed=blocks_completed,
+                    phase=phase,
+                ) from exc
+            raise
+        if block_deadline is not None and time.monotonic() >= block_deadline:
+            _budget(context_label)
+        return res
 
     cell_windows: dict[str, list[tuple[float, float]]] = {}
     speed_rows: list[dict[str, Any]] = []
@@ -1250,28 +1454,18 @@ def run_arm_workload(
                             f"(need {start_idx + depth})"
                         )
                     t_p0 = time.monotonic()
-                    one = complete(
-                        api,
-                        base,
-                        model,
+                    one = _call_complete(
                         prompt,
                         1,
-                        ignore_eos=cfg.ignore_eos,
-                        timeout_s=cfg.request_timeout_s,
                         context_label=f"{arm_label}:speed_d{depth}_r{r}_1",
                     )
                     t_p1 = time.monotonic()
                     cell_windows.setdefault(f"prefill_{lbl}", []).append((t_p0, t_p1))
 
                     t_d0 = time.monotonic()
-                    full = complete(
-                        api,
-                        base,
-                        model,
+                    full = _call_complete(
                         prompt,
                         cfg.gen,
-                        ignore_eos=cfg.ignore_eos,
-                        timeout_s=cfg.request_timeout_s,
                         context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen}",
                     )
                     t_d1 = time.monotonic()
@@ -1288,14 +1482,9 @@ def run_arm_workload(
                         "timings": full.get("timings"),
                     }
                     if cfg.gen_long and cfg.gen_long > cfg.gen:
-                        longer = complete(
-                            api,
-                            base,
-                            model,
+                        longer = _call_complete(
                             prompt,
                             cfg.gen_long,
-                            ignore_eos=cfg.ignore_eos,
-                            timeout_s=cfg.request_timeout_s,
                             context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen_long}",
                         )
                         t_d1 = time.monotonic()
@@ -1319,42 +1508,27 @@ def run_arm_workload(
                 []
                 if cfg.no_solo
                 else [
-                    complete(
-                        api,
-                        base,
-                        model,
+                    _call_complete(
                         p,
                         cfg.gen,
                         probs=True,
-                        ignore_eos=cfg.ignore_eos,
-                        timeout_s=cfg.request_timeout_s,
                         context_label=f"{arm_label}:batch_solo_{i}",
                     )
                     for i, p in enumerate(prompts)
                 ]
             )
             for cell in cfg.cells:
-                wall1, _ = together(
-                    api,
-                    base,
-                    model,
+                wall1, _ = _call_together(
                     prompts[:cell],
                     1,
                     probs=False,
-                    ignore_eos=cfg.ignore_eos,
-                    timeout_s=cfg.request_timeout_s,
                     context_label=f"{arm_label}:batch_c{cell}_1",
                 )
                 t_c0 = time.monotonic()
-                wall, results = together(
-                    api,
-                    base,
-                    model,
+                wall, results = _call_together(
                     prompts[:cell],
                     cfg.gen,
                     probs=not cfg.no_solo,
-                    ignore_eos=cfg.ignore_eos,
-                    timeout_s=cfg.request_timeout_s,
                     context_label=f"{arm_label}:batch_c{cell}_gen{cfg.gen}",
                 )
                 t_c1 = time.monotonic()
@@ -1902,6 +2076,139 @@ def run_llmp_only(
     return summary
 
 
+def _merge_split_phase_blocks(
+    speed_blocks: Sequence[dict[str, Any]],
+    batch_blocks: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine per-phase speed and batch blocks into paired block dicts."""
+    merged: list[dict[str, Any]] = []
+    total_blk = max(len(speed_blocks), len(batch_blocks))
+    for i in range(total_blk):
+        llmp_arms: list[dict[str, Any]] = []
+        ref_arms: list[dict[str, Any]] = []
+        if i < len(speed_blocks):
+            llmp_arms.extend(speed_blocks[i]["llmp_arms"])
+            ref_arms.extend(speed_blocks[i]["ref_arms"])
+        if i < len(batch_blocks):
+            llmp_arms.extend(batch_blocks[i]["llmp_arms"])
+            ref_arms.extend(batch_blocks[i]["ref_arms"])
+        merged.append({"block": i + 1, "llmp_arms": llmp_arms, "ref_arms": ref_arms})
+    return merged
+
+
+def _arms_from_blocks(blocks: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reconstruct ordered ABBA arms (A, B, B, A per block) from persisted blocks."""
+    arms: list[dict[str, Any]] = []
+    for blk in blocks:
+        llmp_arms = list(blk["llmp_arms"])
+        ref_arms = list(blk["ref_arms"])
+        if len(llmp_arms) == 2 and len(ref_arms) == 2:
+            arms.extend([llmp_arms[0], ref_arms[0], ref_arms[1], llmp_arms[1]])
+        else:
+            arms.extend(llmp_arms)
+            arms.extend(ref_arms)
+    return arms
+
+
+def _validate_persisted_blocks(blocks: Any, *, label: str) -> list[dict[str, Any]]:
+    if not isinstance(blocks, list):
+        raise ResumeProvenanceError(
+            f"cannot --resume: persisted {label} must be a list"
+        )
+    out: list[dict[str, Any]] = []
+    for expected_idx, blk in enumerate(blocks, start=1):
+        if (
+            not isinstance(blk, dict)
+            or blk.get("block") != expected_idx
+            or not isinstance(blk.get("llmp_arms"), list)
+            or not isinstance(blk.get("ref_arms"), list)
+        ):
+            raise ResumeProvenanceError(
+                f"cannot --resume: corrupt block entry at index {expected_idx} in {label}"
+            )
+        out.append(
+            {
+                "block": expected_idx,
+                "llmp_arms": list(blk["llmp_arms"]),
+                "ref_arms": list(blk["ref_arms"]),
+            }
+        )
+    return out
+
+
+def _load_resume_state(
+    out_dir: pathlib.Path,
+    *,
+    expected_provenance: dict[str, Any],
+    split_phases: bool,
+) -> dict[str, Any] | None:
+    """Load and strictly validate persisted block state for `--resume`."""
+    cp_path = out_dir / "checkpoint.json"
+    sum_path = out_dir / "summary.json"
+    candidates: list[tuple[int, pathlib.Path, dict[str, Any]]] = []
+    for path in (cp_path, sum_path):
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ResumeProvenanceError(
+                f"cannot --resume: failed to parse {path}: {exc}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ResumeProvenanceError(
+                f"cannot --resume: expected JSON object in {path}"
+            )
+        has_blocks = (
+            ("speed_blocks" in data or "batch_blocks" in data)
+            if split_phases
+            else ("completed_blocks" in data)
+        )
+        score = int(data.get("blocks_completed") or 0) if has_blocks else -1
+        candidates.append((score, path, data))
+
+    if not candidates:
+        return None
+
+    # Prefer the file with the most completed blocks (tie-break: checkpoint.json first).
+    candidates.sort(key=lambda item: (item[0], 1 if item[1] == cp_path else 0), reverse=True)
+    _, chosen_path, data = candidates[0]
+
+    validate_resume_provenance(data.get("provenance"), expected_provenance)
+
+    cache_n_violations = int(data.get("cache_n_violations") or 0)
+    if split_phases:
+        if "speed_blocks" not in data or "batch_blocks" not in data:
+            raise ResumeProvenanceError(
+                f"cannot --resume: {chosen_path} is missing speed_blocks/batch_blocks"
+            )
+        speed_blocks = _validate_persisted_blocks(data["speed_blocks"], label="speed_blocks")
+        batch_blocks = _validate_persisted_blocks(data["batch_blocks"], label="batch_blocks")
+        all_arms = _arms_from_blocks(speed_blocks) + _arms_from_blocks(batch_blocks)
+        return {
+            "source_path": chosen_path,
+            "speed_blocks": speed_blocks,
+            "batch_blocks": batch_blocks,
+            "completed_blocks": _merge_split_phase_blocks(speed_blocks, batch_blocks),
+            "all_arms": all_arms,
+            "cache_n_violations": cache_n_violations,
+        }
+
+    if "completed_blocks" not in data:
+        raise ResumeProvenanceError(
+            f"cannot --resume: {chosen_path} is missing completed_blocks"
+        )
+    completed_blocks = _validate_persisted_blocks(
+        data["completed_blocks"], label="completed_blocks"
+    )
+    return {
+        "source_path": chosen_path,
+        "completed_blocks": completed_blocks,
+        "all_arms": _arms_from_blocks(completed_blocks),
+        "cache_n_violations": cache_n_violations,
+    }
+
+
 def run_abba(
     *,
     cfg: BenchConfig,
@@ -1917,8 +2224,14 @@ def run_abba(
     kv_encoding: str = "f16",
     hardware_ceilings: HardwareCeilings | None = None,
     telemetry_factory: Callable[[], GpuTelemetrySampler] | None = None,
+    resume: bool = False,
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute interleaved ABBA (A -> B -> B -> A x N) in dual or swap mode."""
+    if not math.isfinite(cfg.block_timeout_s) or cfg.block_timeout_s < 0.0:
+        raise ValueError(
+            f"block_timeout_s must be finite and >= 0, got {cfg.block_timeout_s}"
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     resolved_mode = resolve_mode(cfg.mode, model_size_gib, cfg.dual_limit_gib)
     split_phases = resolve_split_phases(cfg.split_phases, ref_server.api, resolved_mode)
@@ -1940,7 +2253,34 @@ def run_abba(
             "no workload to run (both speed and batch skipped/empty)"
         )
 
+    full_provenance: dict[str, Any] = {
+        "model": cfg.model,
+        "reference": cfg.reference,
+        "mode": resolved_mode,
+        "split_phases": split_phases,
+        "depths": list(depths),
+        "cells": list(eval_cells),
+        "prompt": cfg.prompt,
+        "gen": cfg.gen,
+        "gen_long": cfg.gen_long,
+        "repeats": cfg.repeats,
+        "max_context": cfg.max_context,
+        "no_solo": cfg.no_solo,
+        "ignore_eos": cfg.ignore_eos,
+        "skip_speed": cfg.skip_speed,
+        "skip_batch": cfg.skip_batch,
+        "near_tie_margin": cfg.near_tie_margin,
+        "equiv_bound": cfg.equiv_bound,
+        "confidence": cfg.confidence,
+        "kv_encoding": kv_encoding,
+        "ids_sha256": sha256_ids(ids),
+    }
+    if provenance:
+        full_provenance.update(provenance)
+
     completed_blocks: list[dict[str, Any]] = []
+    speed_blocks: list[dict[str, Any]] = []
+    batch_blocks: list[dict[str, Any]] = []
     all_arms: list[dict[str, Any]] = []
     telemetry_by_engine: dict[str, dict[str, list[TelemetrySample]]] = {"llmp": {}, "ref": {}}
     early_stopped = False
@@ -1948,6 +2288,33 @@ def run_abba(
     cache_n_violations = 0
     phase_blocks: dict[str, int] | None = None
     blocks_completed_override: int | None = None
+    resumed_from_blocks = 0
+
+    if resume:
+        restored = _load_resume_state(
+            out_dir,
+            expected_provenance=full_provenance,
+            split_phases=split_phases,
+        )
+        if restored is not None:
+            all_arms = restored["all_arms"]
+            cache_n_violations = restored["cache_n_violations"]
+            if split_phases:
+                speed_blocks = restored["speed_blocks"]
+                batch_blocks = restored["batch_blocks"]
+                completed_blocks = restored["completed_blocks"]
+                if run_speed and run_batch:
+                    resumed_from_blocks = min(len(speed_blocks), len(batch_blocks))
+                else:
+                    resumed_from_blocks = max(len(speed_blocks), len(batch_blocks))
+            else:
+                completed_blocks = restored["completed_blocks"]
+                resumed_from_blocks = len(completed_blocks)
+            print(
+                f"[fast_abba] resuming from {restored['source_path'].name}: "
+                f"{resumed_from_blocks} completed block(s) loaded (target={cfg.blocks})",
+                flush=True,
+            )
 
     def _run_one_arm(
         engine_key: str,
@@ -1957,6 +2324,11 @@ def run_abba(
         *,
         run_speed: bool = run_speed,
         run_batch: bool = run_batch,
+        block_deadline: float | None = None,
+        block_started: float | None = None,
+        block_idx: int = 0,
+        blocks_completed: int = 0,
+        phase: str | None = None,
     ) -> dict[str, Any]:
         nonlocal cache_n_violations
         try:
@@ -1972,6 +2344,11 @@ def run_abba(
                 run_batch=run_batch,
                 telemetry_factory=telemetry_factory,
                 telemetry_samples_out=telemetry_by_engine[engine_key],
+                block_deadline=block_deadline,
+                block_started=block_started,
+                block_idx=block_idx,
+                blocks_completed=blocks_completed,
+                phase=phase,
             )
             arm["engine"] = engine_key
             return arm
@@ -1979,12 +2356,20 @@ def run_abba(
             cache_n_violations += 1
             raise
 
-    def _write_checkpoint(b_idx: int) -> None:
+    def _write_checkpoint(
+        b_idx: int,
+        *,
+        phase: str | None = None,
+        cur_completed: Sequence[dict[str, Any]] | None = None,
+        cur_speed_blocks: Sequence[dict[str, Any]] | None = None,
+        cur_batch_blocks: Sequence[dict[str, Any]] | None = None,
+    ) -> None:
         """Persist completed blocks atomically after each block so timeouts never lose work."""
-        if not completed_blocks:
+        blocks_to_save = list(completed_blocks if cur_completed is None else cur_completed)
+        if not blocks_to_save:
             return
         cp_payload, cp_raw = _build_gate_payload(
-            cfg=cfg, depths=depths, completed_blocks=completed_blocks, cells=eval_cells
+            cfg=cfg, depths=depths, completed_blocks=blocks_to_save, cells=eval_cells
         )
         cp_gate = pg.evaluate_gate(
             cp_payload,
@@ -2017,6 +2402,16 @@ def run_abba(
             for bc in a["batch"]
             if bc["greedy_ok"] is False
         ]
+        cp_blocks_completed = len(blocks_to_save)
+        if split_phases and cur_speed_blocks is not None and cur_batch_blocks is not None:
+            if run_speed and run_batch:
+                cp_blocks_completed = (
+                    min(len(cur_speed_blocks), len(cur_batch_blocks))
+                    if cur_batch_blocks
+                    else 0
+                )
+            else:
+                cp_blocks_completed = max(len(cur_speed_blocks), len(cur_batch_blocks))
         cp_summary: dict[str, Any] = {
             "model": cfg.model,
             "reference": cfg.reference,
@@ -2025,7 +2420,7 @@ def run_abba(
             "model_size_gib": model_size_gib,
             "dual_limit_gib": cfg.dual_limit_gib,
             "blocks_planned": cfg.blocks,
-            "blocks_completed": len(completed_blocks),
+            "blocks_completed": cp_blocks_completed,
             "early_stopped": False,
             "early_stop_reasons": [],
             "greedy_ok": len(cp_greedy_failures) == 0,
@@ -2037,17 +2432,33 @@ def run_abba(
                 else "NOT_QUALIFIED"
             ),
             "gate_verdict": cp_gate.verdict,
+            "provenance": full_provenance,
+            "completed_blocks": blocks_to_save,
             "cells": cp_enriched,
             "parity_gate": cp_gate.to_dict(),
             "parity_gate_input": cp_payload,
             "arms": all_arms,
         }
+        if split_phases and cur_speed_blocks is not None and cur_batch_blocks is not None:
+            cp_summary["speed_blocks"] = list(cur_speed_blocks)
+            cp_summary["batch_blocks"] = list(cur_batch_blocks)
+            cp_summary["phase_blocks"] = {
+                "speed": len(cur_speed_blocks),
+                "batch": len(cur_batch_blocks),
+            }
         tmp_path = out_dir / "checkpoint.json.tmp"
         tmp_path.write_text(json.dumps(cp_summary, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_path, out_dir / "checkpoint.json")
-        ratios = " ".join(f"{c['name']}={c['ratio']:.4f}x({c['status']})" for c in cp_enriched)
+        ratios = " ".join(
+            f"{c['name']}={c['ratio']:.4f}x({c['status']})"
+            if c["ratio"] is not None
+            else f"{c['name']}=-({c['status']})"
+            for c in cp_enriched
+        )
+        phase_prefix = f"{phase} " if phase else ""
         print(
-            f"[fast_abba] block {b_idx}/{cfg.blocks} done: verdict={cp_summary['verdict']} {ratios}",
+            f"[fast_abba] {phase_prefix}block {b_idx}/{cfg.blocks} done: "
+            f"verdict={cp_summary['verdict']} {ratios}",
             flush=True,
         )
 
@@ -2062,14 +2473,18 @@ def run_abba(
         warm_prompt: int,
         eval_depths: Sequence[int],
         eval_cells: Sequence[int],
+        existing_blocks: Sequence[dict[str, Any]] = (),
+        on_block_done: Callable[[int, list[dict[str, Any]]], None] | None = None,
     ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+        phase_completed: list[dict[str, Any]] = list(existing_blocks)
+        if len(phase_completed) >= cfg.blocks:
+            return phase_completed, False, []
         llmp_dir = out_dir / f"dual_{phase_name}_llmp"
         ref_dir = out_dir / f"dual_{phase_name}_ref"
         llmp_dir.mkdir(parents=True, exist_ok=True)
         ref_dir.mkdir(parents=True, exist_ok=True)
         llmp_started = False
         ref_started = False
-        phase_completed: list[dict[str, Any]] = []
         phase_early_stopped = False
         phase_reasons: list[str] = []
         try:
@@ -2098,9 +2513,14 @@ def run_abba(
                 timeout_s=cfg.request_timeout_s,
             )
 
-            for b_idx in range(1, cfg.blocks + 1):
+            for b_idx in range(len(phase_completed) + 1, cfg.blocks + 1):
+                block_started = time.monotonic()
+                block_deadline = (
+                    block_started + cfg.block_timeout_s if cfg.block_timeout_s > 0.0 else None
+                )
                 blk_llmp: list[dict[str, Any]] = []
                 blk_ref: list[dict[str, Any]] = []
+                blk_arms: list[dict[str, Any]] = []
                 for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
                     label = f"{phase_name}_b{b_idx}_{engine_key}_{step_idx}"
                     if engine_key == "llmp":
@@ -2111,6 +2531,11 @@ def run_abba(
                             label,
                             run_speed=run_speed,
                             run_batch=run_batch,
+                            block_deadline=block_deadline,
+                            block_started=block_started,
+                            block_idx=b_idx,
+                            blocks_completed=len(phase_completed),
+                            phase=phase_name,
                         )
                         arm["phase"] = phase_name
                         blk_llmp.append(arm)
@@ -2122,13 +2547,21 @@ def run_abba(
                             label,
                             run_speed=run_speed,
                             run_batch=run_batch,
+                            block_deadline=block_deadline,
+                            block_started=block_started,
+                            block_idx=b_idx,
+                            blocks_completed=len(phase_completed),
+                            phase=phase_name,
                         )
                         arm["phase"] = phase_name
                         blk_ref.append(arm)
-                    all_arms.append(arm)
+                    blk_arms.append(arm)
+                all_arms.extend(blk_arms)
                 phase_completed.append(
                     {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
                 )
+                if on_block_done is not None:
+                    on_block_done(b_idx, phase_completed)
                 if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
                     payload_b1, _ = _build_gate_payload(
                         cfg=cfg,
@@ -2157,10 +2590,17 @@ def run_abba(
         return phase_completed, phase_early_stopped, phase_reasons
 
     if resolved_mode == "dual" and split_phases:
-        speed_blocks: list[dict[str, Any]] = []
-        batch_blocks: list[dict[str, Any]] = []
-
         if run_speed:
+            def _on_speed_block(b_idx: int, cur_speed: list[dict[str, Any]]) -> None:
+                merged = _merge_split_phase_blocks(cur_speed, batch_blocks)
+                _write_checkpoint(
+                    b_idx,
+                    phase="speed",
+                    cur_completed=merged,
+                    cur_speed_blocks=cur_speed,
+                    cur_batch_blocks=batch_blocks,
+                )
+
             speed_blocks, early_stopped, early_stop_reasons = _run_dual_phase(
                 phase_name="speed",
                 phase_llmp=llmp_server,
@@ -2171,9 +2611,21 @@ def run_abba(
                 warm_prompt=0,
                 eval_depths=depths,
                 eval_cells=(),
+                existing_blocks=speed_blocks,
+                on_block_done=_on_speed_block,
             )
 
         if not early_stopped and run_batch:
+            def _on_batch_block(b_idx: int, cur_batch: list[dict[str, Any]]) -> None:
+                merged = _merge_split_phase_blocks(speed_blocks, cur_batch)
+                _write_checkpoint(
+                    b_idx,
+                    phase="batch",
+                    cur_completed=merged,
+                    cur_speed_blocks=speed_blocks,
+                    cur_batch_blocks=cur_batch,
+                )
+
             batch_blocks, early_stopped, early_stop_reasons = _run_dual_phase(
                 phase_name="batch",
                 phase_llmp=llmp_batch_server or llmp_server,
@@ -2184,21 +2636,12 @@ def run_abba(
                 warm_prompt=cfg.prompt,
                 eval_depths=(),
                 eval_cells=eval_cells,
+                existing_blocks=batch_blocks,
+                on_block_done=_on_batch_block,
             )
 
-        total_blk = max(len(speed_blocks), len(batch_blocks))
-        for i in range(total_blk):
-            llmp_arms: list[dict[str, Any]] = []
-            ref_arms: list[dict[str, Any]] = []
-            if i < len(speed_blocks):
-                llmp_arms.extend(speed_blocks[i]["llmp_arms"])
-                ref_arms.extend(speed_blocks[i]["ref_arms"])
-            if i < len(batch_blocks):
-                llmp_arms.extend(batch_blocks[i]["llmp_arms"])
-                ref_arms.extend(batch_blocks[i]["ref_arms"])
-            completed_blocks.append(
-                {"block": i + 1, "llmp_arms": llmp_arms, "ref_arms": ref_arms}
-            )
+        completed_blocks = _merge_split_phase_blocks(speed_blocks, batch_blocks)
+        total_blk = len(completed_blocks)
 
         phase_blocks = {"speed": len(speed_blocks), "batch": len(batch_blocks)}
         if run_speed and run_batch:
@@ -2210,79 +2653,104 @@ def run_abba(
         else:
             blocks_completed_override = total_blk
     elif resolved_mode == "dual":
-        llmp_dir = out_dir / "dual_llmp"
-        ref_dir = out_dir / "dual_ref"
-        llmp_dir.mkdir(parents=True, exist_ok=True)
-        ref_dir.mkdir(parents=True, exist_ok=True)
-        llmp_started = False
-        ref_started = False
-        try:
-            llmp_base = llmp_server.start(llmp_dir)
-            llmp_started = True
-            ref_base = ref_server.start(ref_dir)
-            ref_started = True
+        if len(completed_blocks) < cfg.blocks:
+            llmp_dir = out_dir / "dual_llmp"
+            ref_dir = out_dir / "dual_ref"
+            llmp_dir.mkdir(parents=True, exist_ok=True)
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            llmp_started = False
+            ref_started = False
+            try:
+                llmp_base = llmp_server.start(llmp_dir)
+                llmp_started = True
+                ref_base = ref_server.start(ref_dir)
+                ref_started = True
 
-            # Sequential warmup: A then B (zero GPU overlap).
-            warmup_engine(
-                llmp_server.api,
-                llmp_base,
-                llmp_server.model,
-                ids,
-                depths if run_speed else (),
-                cfg.prompt if run_batch else 0,
-                timeout_s=cfg.request_timeout_s,
-            )
-            warmup_engine(
-                ref_server.api,
-                ref_base,
-                ref_server.model,
-                ids,
-                depths if run_speed else (),
-                cfg.prompt if run_batch else 0,
-                timeout_s=cfg.request_timeout_s,
-            )
-
-            for b_idx in range(1, cfg.blocks + 1):
-                blk_llmp: list[dict[str, Any]] = []
-                blk_ref: list[dict[str, Any]] = []
-                for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
-                    label = f"b{b_idx}_{engine_key}_{step_idx}"
-                    if engine_key == "llmp":
-                        arm = _run_one_arm("llmp", llmp_server, llmp_base, label)
-                        blk_llmp.append(arm)
-                    else:
-                        arm = _run_one_arm("ref", ref_server, ref_base, label)
-                        blk_ref.append(arm)
-                    all_arms.append(arm)
-                completed_blocks.append(
-                    {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
+                # Sequential warmup: A then B (zero GPU overlap).
+                warmup_engine(
+                    llmp_server.api,
+                    llmp_base,
+                    llmp_server.model,
+                    ids,
+                    depths if run_speed else (),
+                    cfg.prompt if run_batch else 0,
+                    timeout_s=cfg.request_timeout_s,
                 )
-                _write_checkpoint(b_idx)
-                if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
-                    payload_b1, _ = _build_gate_payload(
-                        cfg=cfg,
-                        depths=depths,
-                        completed_blocks=completed_blocks,
-                        cells=eval_cells,
+                warmup_engine(
+                    ref_server.api,
+                    ref_base,
+                    ref_server.model,
+                    ids,
+                    depths if run_speed else (),
+                    cfg.prompt if run_batch else 0,
+                    timeout_s=cfg.request_timeout_s,
+                )
+
+                for b_idx in range(len(completed_blocks) + 1, cfg.blocks + 1):
+                    block_started = time.monotonic()
+                    block_deadline = (
+                        block_started + cfg.block_timeout_s if cfg.block_timeout_s > 0.0 else None
                     )
-                    gate_b1 = pg.evaluate_gate(
-                        payload_b1,
-                        equiv_bound_override=cfg.equiv_bound,
-                        confidence=cfg.confidence,
+                    blk_llmp: list[dict[str, Any]] = []
+                    blk_ref: list[dict[str, Any]] = []
+                    blk_arms: list[dict[str, Any]] = []
+                    for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
+                        label = f"b{b_idx}_{engine_key}_{step_idx}"
+                        if engine_key == "llmp":
+                            arm = _run_one_arm(
+                                "llmp",
+                                llmp_server,
+                                llmp_base,
+                                label,
+                                block_deadline=block_deadline,
+                                block_started=block_started,
+                                block_idx=b_idx,
+                                blocks_completed=len(completed_blocks),
+                            )
+                            blk_llmp.append(arm)
+                        else:
+                            arm = _run_one_arm(
+                                "ref",
+                                ref_server,
+                                ref_base,
+                                label,
+                                block_deadline=block_deadline,
+                                block_started=block_started,
+                                block_idx=b_idx,
+                                blocks_completed=len(completed_blocks),
+                            )
+                            blk_ref.append(arm)
+                        blk_arms.append(arm)
+                    all_arms.extend(blk_arms)
+                    completed_blocks.append(
+                        {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
                     )
-                    early_stop_reasons = _check_block1_fail_fast(
-                        gate_result=gate_b1,
-                        block1_llmp_arms=blk_llmp,
-                        fail_fast=cfg.fail_fast,
-                    )
-                    if early_stop_reasons:
-                        early_stopped = True
-                        break
-        finally:
-            if ref_started:
-                ref_server.stop()
-            if llmp_started:
-                llmp_server.stop()
+                    _write_checkpoint(b_idx)
+                    if b_idx == 1 and cfg.blocks > 1 and cfg.fail_fast > 0.0:
+                        payload_b1, _ = _build_gate_payload(
+                            cfg=cfg,
+                            depths=depths,
+                            completed_blocks=completed_blocks,
+                            cells=eval_cells,
+                        )
+                        gate_b1 = pg.evaluate_gate(
+                            payload_b1,
+                            equiv_bound_override=cfg.equiv_bound,
+                            confidence=cfg.confidence,
+                        )
+                        early_stop_reasons = _check_block1_fail_fast(
+                            gate_result=gate_b1,
+                            block1_llmp_arms=blk_llmp,
+                            fail_fast=cfg.fail_fast,
+                        )
+                        if early_stop_reasons:
+                            early_stopped = True
+                            break
+            finally:
+                if ref_started:
+                    ref_server.stop()
+                if llmp_started:
+                    llmp_server.stop()
     else:
         # Sequential swap mode: one engine at a time, reusing the running
         # server across consecutive same-engine arms (ref->ref within a block
@@ -2293,12 +2761,26 @@ def run_abba(
         active_srv: EngineServer | None = None
         active_base = ""
         try:
-            for b_idx in range(1, cfg.blocks + 1):
+            for b_idx in range(len(completed_blocks) + 1, cfg.blocks + 1):
+                block_started = time.monotonic()
+                block_deadline = (
+                    block_started + cfg.block_timeout_s if cfg.block_timeout_s > 0.0 else None
+                )
                 blk_llmp = []
                 blk_ref = []
+                blk_arms = []
                 for step_idx, engine_key in enumerate(("llmp", "ref", "ref", "llmp"), start=1):
                     label = f"b{b_idx}_{engine_key}_{step_idx}"
                     if engine_key != active_engine:
+                        _remaining_block_timeout(
+                            request_timeout_s=cfg.request_timeout_s,
+                            block_deadline=block_deadline,
+                            block_started=block_started,
+                            block_timeout_s=cfg.block_timeout_s,
+                            block_idx=b_idx,
+                            blocks_completed=len(completed_blocks),
+                            context=f"{label}:start",
+                        )
                         if active_srv is not None:
                             active_srv.stop()
                             active_srv = None
@@ -2312,24 +2794,58 @@ def run_abba(
                         active_base = srv.start(arm_dir)
                         active_srv = srv
                         active_engine = engine_key
-                        warmup_engine(
-                            srv.api,
-                            active_base,
-                            srv.model,
-                            ids,
-                            depths if run_speed else (),
-                            cfg.prompt if run_batch else 0,
-                            timeout_s=cfg.request_timeout_s,
+                        warm_timeout = _remaining_block_timeout(
+                            request_timeout_s=cfg.request_timeout_s,
+                            block_deadline=block_deadline,
+                            block_started=block_started,
+                            block_timeout_s=cfg.block_timeout_s,
+                            block_idx=b_idx,
+                            blocks_completed=len(completed_blocks),
+                            context=f"{label}:warmup",
                         )
+                        try:
+                            warmup_engine(
+                                srv.api,
+                                active_base,
+                                srv.model,
+                                ids,
+                                depths if run_speed else (),
+                                cfg.prompt if run_batch else 0,
+                                timeout_s=warm_timeout,
+                            )
+                        except BaseException as exc:
+                            if block_deadline is not None and _is_timeout_error(exc):
+                                elapsed = time.monotonic() - block_started
+                                raise BlockTimeoutError(
+                                    f"block {b_idx} timed out during {label}:warmup "
+                                    f"(--block-timeout {cfg.block_timeout_s:.1f}s, "
+                                    f"elapsed {elapsed:.1f}s); "
+                                    f"{len(completed_blocks)} completed block(s) persisted",
+                                    block_idx=b_idx,
+                                    timeout_s=cfg.block_timeout_s,
+                                    elapsed_s=elapsed,
+                                    blocks_completed=len(completed_blocks),
+                                ) from exc
+                            raise
                     assert active_srv is not None
-                    arm = _run_one_arm(engine_key, active_srv, active_base, label)
+                    arm = _run_one_arm(
+                        engine_key,
+                        active_srv,
+                        active_base,
+                        label,
+                        block_deadline=block_deadline,
+                        block_started=block_started,
+                        block_idx=b_idx,
+                        blocks_completed=len(completed_blocks),
+                    )
 
                     if engine_key == "llmp":
                         blk_llmp.append(arm)
                     else:
                         blk_ref.append(arm)
-                    all_arms.append(arm)
+                    blk_arms.append(arm)
 
+                all_arms.extend(blk_arms)
                 completed_blocks.append(
                     {"block": b_idx, "llmp_arms": blk_llmp, "ref_arms": blk_ref}
                 )
@@ -2416,6 +2932,7 @@ def run_abba(
             if blocks_completed_override is not None
             else len(completed_blocks)
         ),
+        "resumed_from_blocks": resumed_from_blocks,
         "early_stopped": early_stopped,
         "early_stop_reasons": early_stop_reasons,
         "greedy_ok": greedy_ok,
@@ -2423,6 +2940,8 @@ def run_abba(
         "cache_n_violations": cache_n_violations,
         "verdict": verdict,
         "gate_verdict": gate_result.verdict,
+        "provenance": full_provenance,
+        "completed_blocks": completed_blocks,
         "config": {
             "depths": list(depths),
             "cells": list(eval_cells),
@@ -2436,6 +2955,7 @@ def run_abba(
             "skip_batch": cfg.skip_batch,
             "equiv_bound": cfg.equiv_bound,
             "confidence": cfg.confidence,
+            "block_timeout_s": cfg.block_timeout_s,
             "telemetry": cfg.telemetry,
         },
         "cells": enriched_cells,
@@ -2445,6 +2965,8 @@ def run_abba(
     }
     if phase_blocks is not None:
         summary["phase_blocks"] = phase_blocks
+        summary["speed_blocks"] = speed_blocks
+        summary["batch_blocks"] = batch_blocks
 
     geom = inspect_artifact_geometry(artifact_dir, kv_encoding=kv_encoding)
     if geom is not None:
@@ -2943,6 +3465,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-size-gib", type=float, default=None,
                         help="Explicit model size in GiB for auto mode selection.")
     parser.add_argument("--blocks", type=int, default=3, help="Number of ABBA blocks (default: 3).")
+    parser.add_argument(
+        "--block-timeout",
+        type=float,
+        default=DEFAULT_BLOCK_TIMEOUT_S,
+        help="Per-block wall-clock timeout in seconds (0 disables; default: 1800).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from persisted completed blocks in --out after strict provenance validation.",
+    )
     parser.add_argument("--fail-fast", type=float, default=DEFAULT_FAIL_FAST,
                         help="Early-stop after Block 1 if any required cell ratio < value (0 disables; default: 0.96).")
     parser.add_argument("--drop-caches-cmd", default=" ".join(DEFAULT_DROP_CACHES_CMD),
@@ -3084,12 +3617,56 @@ def build_servers_from_args(
     )
 
 
+def build_cli_provenance(
+    args: argparse.Namespace,
+    *,
+    resolved_mode: str,
+    split_phases: bool,
+) -> dict[str, Any]:
+    """Build strict CLI-level provenance dictionary (including runtime binary SHA-256)."""
+    runtime_path = args.runtime.resolve()
+    if not runtime_path.is_file():
+        raise ResumeProvenanceError(
+            f"candidate runtime binary does not exist: {runtime_path}"
+        )
+    ref_image = args.ref_image or (
+        DEFAULT_LLAMA_IMAGE if args.ref_engine == "llama" else DEFAULT_VLLM_IMAGE
+    )
+    vllm_util = (
+        args.vllm_gpu_util
+        if args.vllm_gpu_util is not None
+        else (0.40 if resolved_mode == "dual" else 0.65)
+    )
+    return {
+        "runtime_sha256": sha256_file(runtime_path),
+        "artifact": args.artifact,
+        "store": str(args.store.resolve()),
+        "ref_engine": args.ref_engine,
+        "ref_image": ref_image,
+        "checkpoint": str(args.checkpoint.resolve()),
+        "context": args.context,
+        "batch_context": args.batch_context,
+        "ref_context": args.ref_context,
+        "ref_batch_context": args.ref_batch_context,
+        "slots": args.slots,
+        "chunk": args.chunk,
+        "runtime_env": sorted(args.runtime_env),
+        "ref_extra_arg": list(args.ref_extra_arg),
+        "vllm_gpu_util": vllm_util if args.ref_engine == "vllm" else None,
+        "vllm_load_format": args.vllm_load_format if args.ref_engine == "vllm" else "",
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.skip_speed and args.skip_batch:
         parser.error("cannot combine --skip-speed and --skip-batch")
+    if args.llmp_only and args.resume:
+        parser.error("cannot combine --llmp-only and --resume")
+    if not math.isfinite(args.block_timeout) or args.block_timeout < 0.0:
+        parser.error("--block-timeout must be finite and >= 0")
     if not args.llmp_only:
         if not args.ref_engine:
             parser.error("--ref-engine is required unless --llmp-only is set")
@@ -3126,6 +3703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_batch=args.skip_batch,
         equiv_bound=args.equiv_bound if (args.equiv_bound is not None and args.equiv_bound > 0.0) else None,
         confidence=args.confidence,
+        block_timeout_s=args.block_timeout,
         telemetry=not args.no_telemetry,
     )
 
@@ -3159,6 +3737,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ref_api = "llama" if args.ref_engine == "llama" else "llmp"
     split_phases = resolve_split_phases(cfg.split_phases, ref_api, resolved_mode)
 
+    try:
+        cli_provenance = build_cli_provenance(
+            args, resolved_mode=resolved_mode, split_phases=split_phases
+        )
+    except ResumeProvenanceError as exc:
+        print(f"[fast_abba] ERROR: {exc}", file=sys.stderr)
+        return 2
+
     llmp_srv, ref_srv, llmp_batch_srv, ref_batch_srv = build_servers_from_args(
         args, resolved_mode=resolved_mode, split_phases=split_phases
     )
@@ -3168,19 +3754,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.no_drop_caches
         else make_drop_caches_fn(shlex.split(args.drop_caches_cmd))
     )
-    summary = run_abba(
-        cfg=cfg,
-        ids=ids,
-        llmp_server=llmp_srv,
-        ref_server=ref_srv,
-        llmp_batch_server=llmp_batch_srv,
-        ref_batch_server=ref_batch_srv,
-        out_dir=args.out,
-        model_size_gib=model_size_gib,
-        drop_caches_fn=drop_fn,
-        artifact_dir=artifact_dir,
-        kv_encoding=args.kv_encoding,
-    )
+    try:
+        summary = run_abba(
+            cfg=cfg,
+            ids=ids,
+            llmp_server=llmp_srv,
+            ref_server=ref_srv,
+            llmp_batch_server=llmp_batch_srv,
+            ref_batch_server=ref_batch_srv,
+            out_dir=args.out,
+            model_size_gib=model_size_gib,
+            drop_caches_fn=drop_fn,
+            artifact_dir=artifact_dir,
+            kv_encoding=args.kv_encoding,
+            resume=args.resume,
+            provenance=cli_provenance,
+        )
+    except ResumeProvenanceError as exc:
+        print(f"[fast_abba] ERROR: {exc}", file=sys.stderr)
+        return 2
+    except BlockTimeoutError as exc:
+        print(f"[fast_abba] BLOCK TIMEOUT: {exc}", file=sys.stderr)
+        return 124
 
     if args.json:
         print(json.dumps(summary, indent=2))
