@@ -1033,14 +1033,13 @@ TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
     im.layouts.clear();
     im.layouts.push_back(co::StageLayoutUniform(*im.spec, 0, kContext, kRowsCap, kExtent) |
                          Must(__LINE__));
-    const std::vector<std::vector<std::uint32_t>> waves = {
-        {1024},
-        {2048},
-        {1023},
-        {1024, 1024},
-        {1024, 64},
-        {1024, 1024, 1024, 1024},
-        {1024, 1024, 1024, 1024, 1024, 1024}};
+    const std::vector<std::vector<std::uint32_t>> waves = {{1024},
+                                                           {2048},
+                                                           {1023},
+                                                           {1024, 1024},
+                                                           {1024, 64},
+                                                           {1024, 1024, 1024, 1024},
+                                                           {1024, 1024, 1024, 1024, 1024, 1024}};
     for (const auto& owner_rows : waves) {
       SCOPED_TRACE(
           std::format("{} owners {} first {}", FormName(form), owner_rows.size(), owner_rows[0]));
@@ -3713,8 +3712,8 @@ TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {
   const std::array cases{Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 1, 7},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 2, 31},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 4, 31},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 5, 15},
-                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 8, 15},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 5, 31},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 8, 31},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 9, 31},
                          Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 16, 31},
                          Case{Schedule::kRows1Warps4, kg::kMxfp8VecR1W4Name, 1, 3},
@@ -3772,8 +3771,20 @@ TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {
       EXPECT_EQ(kg::CheckMxfp8MulMatVec(output, test.schedule).has_value(), !overflow);
     }
   }
-  // Both wide middle classes cover 16 rows despite different row/warp counts.
-  for (const auto columns : {9U, 16U}) {
+  // Default schedule N classes: narrow (<256) uses 1x4; columns 4..8 route
+  // N >= 2048 to the wide staging kernels (8x2, 16x2).
+  for (const auto columns : {2U, 3U}) {
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 255), 3U);
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 256), 31U);
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 4096), 31U);
+  }
+  EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, 4U, 255), 3U);
+  EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, 4U, 256), 31U);
+  EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, 4U, 2047), 31U);
+  EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, 4U, 2048), 15U);
+  EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, 4U, 4095), 15U);
+  EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, 4U, 4096), 31U);
+  for (const auto columns : {5U, 8U, 9U, 16U}) {
     EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 255), 3U);
     EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 256), 15U);
     EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 2047), 15U);

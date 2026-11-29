@@ -883,8 +883,8 @@ __global__ void __launch_bounds__(kWarps * 32)
       const int row = row0 + min(r, rows - 1);
       const std::uint8_t* w = codes + static_cast<std::int64_t>(row) * k;
       float wf[16];
-      Decode16(*reinterpret_cast<const uint4*>(w + static_cast<std::int64_t>(v) * 16), wf);
-      const float scale = E8m0(scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)]);
+      Decode16(__ldg(reinterpret_cast<const uint4*>(w + static_cast<std::int64_t>(v) * 16)), wf);
+      const float scale = E8m0(__ldg(scales + Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)));
 #pragma unroll
       for (int c = 0; c < kColumns; ++c) {
         float dot = 0.0f;
@@ -962,9 +962,9 @@ __global__ void __launch_bounds__(kWarps * 32)
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
         const int row = row0 + min(r, rows - 1);
-        q[r] = *reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
-                                               (static_cast<std::int64_t>(v) * 16));
-        sb[r] = scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)];
+        q[r] = __ldg(reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
+                                                    (static_cast<std::int64_t>(v) * 16)));
+        sb[r] = __ldg(scales + Mxfp8ScaleOffset(row, v / 2, k / 32, atoms));
       }
     }
     // Stage this chunk's vectors of every column: float4 j of the chunk is
@@ -1066,10 +1066,10 @@ __global__ void __launch_bounds__(kWarps * 32)
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
       const int row = row0 + min(r, rows - 1);
-      Decode16(*reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
-                                               (static_cast<std::int64_t>(v) * 16)),
+      Decode16(__ldg(reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
+                                                    (static_cast<std::int64_t>(v) * 16))),
                wf[r]);
-      scale[r] = E8m0(scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)]);
+      scale[r] = E8m0(__ldg(scales + Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)));
     }
 #pragma unroll
     for (int c = 0; c < kColumns; ++c) {
@@ -1462,6 +1462,16 @@ void LaunchGemvWideKernel(K kernel, const ggml_tensor* node, cudaStream_t stream
       static_cast<int>(x->ne[1]), LlmpOpInt(node, 0) == 1);
 }
 
+template <int kColumns>
+void LaunchGemvWideLarge(const ggml_tensor* node, cudaStream_t stream) {
+  const auto n = node->src[0]->ne[1];
+  if (n >= 4096) {
+    LaunchGemvWideKernel<kColumns, 2, 16>(Mxfp8GemvWide<kColumns, 2, 16>, node, stream);
+  } else {
+    LaunchGemvWideKernel<kColumns, 2, 8>(Mxfp8GemvWide<kColumns, 2, 8>, node, stream);
+  }
+}
+
 // 9 to 16 columns: a wave's shared products. Measured on GB10 (16 columns,
 // a microbenchmark of every shape): wide outputs stage x a block, 2 rows a
 // warp (n of 4096 or more 16 warps); small ones read x through L1, 4 rows
@@ -1469,10 +1479,8 @@ void LaunchGemvWideKernel(K kernel, const ggml_tensor* node, cudaStream_t stream
 template <int kColumns>
 void LaunchGemvWideColumns(const ggml_tensor* node, cudaStream_t stream) {
   const auto n = node->src[0]->ne[1];
-  if (n >= 4096) {
-    LaunchGemvWideKernel<kColumns, 2, 16>(Mxfp8GemvWide<kColumns, 2, 16>, node, stream);
-  } else if (n >= 2048) {
-    LaunchGemvWideKernel<kColumns, 2, 8>(Mxfp8GemvWide<kColumns, 2, 8>, node, stream);
+  if (n >= 2048) {
+    LaunchGemvWideLarge<kColumns>(node, stream);
   } else if (n >= 256) {
     LaunchGemvWideKernel<kColumns, 4, 4>(Mxfp8GemvWideRows<kColumns, 4, 4>, node, stream);
   } else {
@@ -1494,6 +1502,19 @@ void LaunchGemv(const ggml_tensor* node, cudaStream_t stream, Mxfp8VecSchedule s
       return;
     default:
       break;
+  }
+  if constexpr (kColumns >= 2) {
+    const auto n = node->src[0]->ne[1];
+    if (n < 256) {
+      LaunchGemvSchedule<kColumns, 1, 4>(node, stream);
+      return;
+    }
+    if constexpr (kColumns >= 4) {
+      if (n >= 2048) {
+        LaunchGemvWideLarge<kColumns == 4 ? 4 : 8>(node, stream);
+        return;
+      }
+    }
   }
   constexpr int kRows = kColumns == 1 ? 1 : (kColumns <= 4 ? 4 : 2);
   LaunchGemvSchedule<kColumns, kRows, 8>(node, stream);

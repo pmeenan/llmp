@@ -399,6 +399,70 @@ TEST_F(Qwen38OpsTest, WideMxfp8ProductsMatchLoneColumnsBitForBit) {
   }
 }
 
+TEST_F(Qwen38OpsTest, Mxfp8Wide4AndNarrowR1W4MatchLoneColumnsBitForBit) {
+  constexpr std::int64_t k = 256;
+  constexpr std::int64_t kStride = k + 12;
+  constexpr std::int64_t kMaxColumns = 8;
+  for (const std::int64_t rows : {std::int64_t{48}, std::int64_t{2048}, std::int64_t{4096}}) {
+    auto arena = kg::TensorArena::Create(128);
+    ASSERT_TRUE(arena.has_value());
+    ggml_context* ctx = arena->context();
+    const auto codes =
+        E4m3Codes(static_cast<std::uint64_t>(rows + 17), static_cast<std::size_t>(k * rows));
+    std::vector<std::uint8_t> split(static_cast<std::size_t>((k / 32) * rows));
+    const std::size_t atom_rows = static_cast<std::size_t>(((rows + 127) / 128) * 128);
+    std::vector<std::uint8_t> atoms(atom_rows * static_cast<std::size_t>(k / 32), 0);
+    std::mt19937 random(static_cast<unsigned>(rows + 99));
+    for (std::int64_t r = 0; r < rows; ++r) {
+      for (std::int64_t b = 0; b < k / 32; ++b) {
+        const auto s = static_cast<std::uint8_t>(120 + (random() % 10));
+        split[static_cast<std::size_t>((r * (k / 32)) + b)] = s;
+        atoms[llmp::format::ScaleAtomOffset(static_cast<std::uint64_t>(r),
+                                            static_cast<std::uint64_t>(b), k / 32)] = s;
+      }
+    }
+    std::vector<float> input(static_cast<std::size_t>(kStride * kMaxColumns));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (float& value : input) value = normal(random);
+
+    auto* wc = Place(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, k, rows), codes);
+    auto* ws = Place(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, k / 32, rows), split);
+    auto* wa = Place(ggml_new_tensor_1d(ctx, GGML_TYPE_I8, static_cast<std::int64_t>(atoms.size())),
+                     atoms);
+    auto* full = Place(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kStride, kMaxColumns), input);
+
+    std::vector<std::uint32_t> want;
+    for (std::int64_t col = 0; col < kMaxColumns; ++col) {
+      auto* x = ggml_view_1d(ctx, full, k, static_cast<std::size_t>(col * kStride) * sizeof(float));
+      auto* y = Place(kg::Mxfp8MulMatVec(ctx, wc, ws, x));
+      ASSERT_TRUE(kg::RunMxfp8MulMatVec(launch(), y).has_value());
+      const auto bits = Download<std::uint32_t>(y);
+      want.insert(want.end(), bits.begin(), bits.end());
+    }
+
+    for (const std::int64_t columns : {2, 4, 5, 8}) {
+      SCOPED_TRACE(std::format("rows={} columns={}", rows, columns));
+      auto* x =
+          ggml_view_2d(ctx, full, k, columns, static_cast<std::size_t>(kStride) * sizeof(float), 0);
+      auto* y_split = Place(kg::Mxfp8MulMatVec(ctx, wc, ws, x));
+      auto* y_atoms = Place(kg::Mxfp8MulMatVec(ctx, wc, wa, x, true));
+      auto* y_r1w4 = Place(kg::Mxfp8MulMatVec(ctx, wc, ws, x));
+      ASSERT_TRUE(kg::RunMxfp8MulMatVec(launch(), y_split).has_value());
+      ASSERT_TRUE(kg::RunMxfp8MulMatVec(launch(), y_atoms).has_value());
+      ASSERT_TRUE(
+          kg::RunMxfp8MulMatVec(launch(), y_r1w4, kg::Mxfp8VecSchedule::kRows1Warps4).has_value());
+      const auto got_split = Download<std::uint32_t>(y_split);
+      const auto got_atoms = Download<std::uint32_t>(y_atoms);
+      const auto got_r1w4 = Download<std::uint32_t>(y_r1w4);
+      const std::size_t expected_bytes = static_cast<std::size_t>(rows * columns) * sizeof(float);
+      ASSERT_EQ(got_split.size() * sizeof(float), expected_bytes);
+      EXPECT_EQ(std::memcmp(got_split.data(), want.data(), expected_bytes), 0);
+      EXPECT_EQ(std::memcmp(got_atoms.data(), want.data(), expected_bytes), 0);
+      EXPECT_EQ(std::memcmp(got_r1w4.data(), want.data(), expected_bytes), 0);
+    }
+  }
+}
+
 // The vector product's refusals: more than 16 columns, k not whole 32-code
 // blocks, activations off their 16-byte alignment.
 TEST_F(Qwen38OpsTest, Mxfp8VectorProductRefusesWhatItCannotRun) {

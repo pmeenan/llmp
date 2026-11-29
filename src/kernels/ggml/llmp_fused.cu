@@ -2056,6 +2056,139 @@ __global__ void __launch_bounds__(1024)
   }
 }
 
+// Prefill form of HcPrepKernel for t > kHcPrepClusterTokens, width % 128 == 0,
+// hc == 4: each warp processes up to kHcPrepTokensPerWarp tokens so norm and
+// inject weights are decoded once per 8 tokens in registers and all reductions
+// use WarpSum shuffles with zero __syncthreads().
+constexpr int kHcPrepTokensWarps = 4;
+constexpr int kHcPrepTokensPerWarp = 8;
+
+template <bool kCombine, bool kInject, bool kQuantInject, int kHc>
+__global__ void __launch_bounds__(kHcPrepTokensWarps * 32)
+    HcPrepTokensKernel(const float4* __restrict__ x, const float4* __restrict__ norm,
+                       const uint2* __restrict__ inject_w, HcInjectDevice inject_q,
+                       const float4* __restrict__ out, const float* __restrict__ logits_in,
+                       float4* __restrict__ streams, uint2* __restrict__ normed,
+                       float* __restrict__ logits, int width, std::int64_t tokens, float eps,
+                       float inv_hc) {
+  const int warp = static_cast<int>(threadIdx.x) / 32;
+  const int lane = static_cast<int>(threadIdx.x) % 32;
+  const std::int64_t t0 =
+      ((static_cast<std::int64_t>(blockIdx.x) * kHcPrepTokensWarps) + warp) * kHcPrepTokensPerWarp;
+  if (t0 >= tokens) {
+    return;
+  }
+  const int nt =
+      static_cast<int>(min(static_cast<std::int64_t>(kHcPrepTokensPerWarp), tokens - t0));
+  const int w4 = width / 4;
+  const float inverse = 1.0f / static_cast<float>(width);
+
+  float inv_rms[kHcPrepTokensPerWarp][kHc];
+#pragma unroll
+  for (int u = 0; u < kHcPrepTokensPerWarp; ++u) {
+    if (u < nt) {
+      const std::int64_t t = t0 + u;
+      const std::int64_t row = t * kHc * w4;
+      float gains[kHc];
+      if constexpr (kCombine) {
+#pragma unroll
+        for (int k = 0; k < kHc; ++k) {
+          gains[k] = 2.0f * Sigmoid(logits_in[(t * kHc) + k] * inv_hc);
+        }
+      }
+      float sums[kHc];
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        sums[k] = 0.0f;
+      }
+      for (int c4 = lane; c4 < w4; c4 += 32) {
+        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if constexpr (kCombine) {
+          o = out[(t * w4) + c4];
+        }
+#pragma unroll
+        for (int k = 0; k < kHc; ++k) {
+          float4 r = x[row + (static_cast<std::int64_t>(k) * w4) + c4];
+          if constexpr (kCombine) {
+            const float g = gains[k];
+            r = make_float4(fmaf(o.x, g, r.x), fmaf(o.y, g, r.y), fmaf(o.z, g, r.z),
+                            fmaf(o.w, g, r.w));
+            streams[row + (static_cast<std::int64_t>(k) * w4) + c4] = r;
+          }
+          sums[k] += Dot4(r, r);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kHc; ++k) {
+        inv_rms[u][k] = rsqrtf(fmaf(WarpSum(sums[k]), inverse, eps));
+      }
+    }
+  }
+
+  float dots[kHcPrepTokensPerWarp][kHc];
+  if constexpr (kInject) {
+#pragma unroll
+    for (int u = 0; u < kHcPrepTokensPerWarp; ++u) {
+#pragma unroll
+      for (int m = 0; m < kHc; ++m) {
+        dots[u][m] = 0.0f;
+      }
+    }
+  }
+  const float4* src = kCombine ? streams : x;
+  for (int c4 = lane; c4 < w4; c4 += 32) {
+#pragma unroll
+    for (int k = 0; k < kHc; ++k) {
+      const float4 w = __ldg(norm + (static_cast<std::int64_t>(k) * w4) + c4);
+      float4 iw[kHc];
+      if constexpr (kInject) {
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          if constexpr (kQuantInject) {
+            iw[m] = HcLoadInject4(inject_q, m, (k * width) + (c4 * 4));
+          } else {
+            const std::int64_t at = (static_cast<std::int64_t>(m) * kHc * w4) +
+                                    (static_cast<std::int64_t>(k) * w4) + c4;
+            iw[m] = Bf16x4(__ldg(inject_w + at));
+          }
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kHcPrepTokensPerWarp; ++u) {
+        if (u < nt) {
+          const std::int64_t row = (t0 + u) * kHc * w4;
+          const float s = inv_rms[u][k];
+          const float4 r = src[row + (static_cast<std::int64_t>(k) * w4) + c4];
+          const float4 xn = make_float4(s * r.x * w.x, s * r.y * w.y, s * r.z * w.z, s * r.w * w.w);
+          normed[row + (static_cast<std::int64_t>(k) * w4) + c4] = ToBf16x4(xn);
+          if constexpr (kInject) {
+#pragma unroll
+            for (int m = 0; m < kHc; ++m) {
+              dots[u][m] += Dot4(xn, iw[m]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if constexpr (kInject) {
+#pragma unroll
+    for (int u = 0; u < kHcPrepTokensPerWarp; ++u) {
+      if (u < nt) {
+        const std::int64_t t = t0 + u;
+#pragma unroll
+        for (int m = 0; m < kHc; ++m) {
+          const float total = WarpSum(dots[u][m]);
+          if (lane == 0) {
+            logits[(t * kHc) + m] = total;
+          }
+        }
+      }
+    }
+  }
+}
+
 // The decode form of HcPrepKernel (up to kHcPrepClusterTokens tokens): one
 // block a token leaves all but one multiprocessor idle for 13-18 us a mix
 // (nsys, spark-b, 2026-09-28), so a token takes a cluster of
@@ -2325,7 +2458,7 @@ __global__ void __launch_bounds__(256)
       for (int i = 0; i < kVpl; ++i) {
         const int v = lane + (i * 32);
         if (v < vectors) {
-          sum[c] = DotBf16x8(q[i], __ldg(x + (static_cast<std::int64_t>(c) * vectors) + v), sum[c]);
+          sum[c] = DotBf16x8(q[i], x[(static_cast<std::int64_t>(c) * vectors) + v], sum[c]);
         }
       }
       sum[c] = WarpSum(sum[c]);
@@ -2368,7 +2501,7 @@ __global__ void __launch_bounds__(256)
       for (int i = 0; i < kVpl; ++i) {
         const int v = sub + (i * kPer);
         if (v < vectors) {
-          sum = DotBf16x8(q[i], __ldg(x + (static_cast<std::int64_t>(c) * vectors) + v), sum);
+          sum = DotBf16x8(q[i], x[(static_cast<std::int64_t>(c) * vectors) + v], sum);
         }
       }
       sum = WarpSum(sum);
@@ -2411,6 +2544,8 @@ void LaunchGemvBf16As(const ggml_tensor* node, cudaStream_t s) {
     go(GemvBf16Rows<2, Out>, rows_grid);
   } else if (vectors <= 32 * 12) {
     go(GemvBf16Rows<12, Out>, rows_grid);
+  } else if (vectors <= 128 * 8) {
+    go(GemvBf16Split<8, Out>, split_grid);
   } else if (vectors <= 128 * 10) {
     go(GemvBf16Split<10, Out>, split_grid);
   } else {
@@ -5196,6 +5331,27 @@ std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor*
                      : go(HcPrepClusterKernel<false, true, false>);
       } else {
         go(HcPrepClusterKernel<false, false, false>);
+      }
+      return;
+    }
+    if (l.t > kHcPrepClusterTokens && width % 128 == 0 && hc == 4) {
+      constexpr int kPerBlock = kHcPrepTokensWarps * kHcPrepTokensPerWarp;
+      const auto grid = static_cast<unsigned>((l.t + kPerBlock - 1) / kPerBlock);
+      const auto go = [&](auto kernel) {
+        kernel<<<grid, kHcPrepTokensWarps * 32, 0, s>>>(x, norm, inject, inject_q, out, logits_in,
+                                                        streams, normed, logits, width, l.t, eps,
+                                                        inv_hc);
+      };
+      if (l.combine && l.inject) {
+        quant_inject ? go(HcPrepTokensKernel<true, true, true, 4>)
+                     : go(HcPrepTokensKernel<true, true, false, 4>);
+      } else if (l.combine) {
+        go(HcPrepTokensKernel<true, false, false, 4>);
+      } else if (l.inject) {
+        quant_inject ? go(HcPrepTokensKernel<false, true, true, 4>)
+                     : go(HcPrepTokensKernel<false, true, false, 4>);
+      } else {
+        go(HcPrepTokensKernel<false, false, false, 4>);
       }
       return;
     }
