@@ -69,13 +69,15 @@ class Builder {
     std::uint16_t component = 0;
     Batch batch = Batch::kJoined;
     std::uint8_t segment = kJoinedSegment;
+    std::uint8_t branch = 0;
     bool operator==(const Context&) const = default;
   };
-  Context context() const { return {component_, batch_, segment_}; }
+  Context context() const { return {component_, batch_, segment_, branch_}; }
   void SetContext(Context context) {
     component_ = context.component;
     batch_ = context.batch;
     segment_ = context.segment;
+    branch_ = context.branch;
   }
   void SetComponent(std::uint16_t component) { component_ = component; }
   void SetOwner(std::uint8_t segment) {
@@ -86,6 +88,8 @@ class Builder {
     batch_ = Batch::kJoined;
     segment_ = kJoinedSegment;
   }
+  void SetBranch(std::uint8_t branch) { branch_ = branch; }
+  std::uint8_t branch() const { return branch_; }
   // Current batch owner; kJoinedSegment denotes the joined context.
   std::uint8_t segment() const { return segment_; }
   bool ok() const { return !error_.has_value(); }
@@ -270,6 +274,7 @@ class Builder {
   std::uint16_t component_ = 0;
   Batch batch_ = Batch::kJoined;
   std::uint8_t segment_ = kJoinedSegment;
+  std::uint8_t branch_ = 0;
   std::optional<VerifyError> error_;
 };
 

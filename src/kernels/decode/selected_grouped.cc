@@ -548,7 +548,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
       : runtime_(r), geometry_(g), route_(route), gather_(gather), gather_bytes_(gather_bytes) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_;
-    if (runtime_.failed || stream.handle != runtime_.stream().handle)
+    if (runtime_.failed || !runtime_.OwnsStream(stream))
       return Reject("resident grouped runtime or stream differs");
     if (auto parts = Parts(g); !parts) return std::unexpected(parts.error());
     const auto fail = [&](std::string detail) -> std::expected<void, Failure> {
@@ -611,6 +611,7 @@ class ResidentCall final : public SelectedCall {
     return (s.work_counts != 0 ? 3U : 1U) + (s.gather_bytes != 0 ? 1U : 0U) +
            (s.x_bf16_bytes != 0 ? 1U : 0U) + 1U;
   }
+  bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
       SelectedWorkspace workspace) const override {
@@ -735,7 +736,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
         x_bf16_bytes_(x_bf16_bytes) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_.gate;
-    if (runtime_.failed || stream.handle != runtime_.stream().handle)
+    if (runtime_.failed || !runtime_.OwnsStream(stream))
       return Reject("resident grouped GLU runtime or stream differs");
     if (auto parts = Parts(g); !parts) return std::unexpected(parts.error());
     if (auto parts = Parts(geometry_.up); !parts) return std::unexpected(parts.error());
@@ -815,6 +816,7 @@ class ResidentGluCall final : public SelectedCall {
     const auto s = base_scratch();
     return (s.work_counts != 0 ? 4U : 2U) + (s.x_bf16_bytes != 0 ? 1U : 0U);
   }
+  bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
       SelectedWorkspace workspace) const override {
@@ -983,6 +985,7 @@ class ResidentSource final : public SelectedSource {
     return std::ranges::any_of(implementations_,
                                [&](const auto& impl) { return impl.name == name; });
   }
+  bool LaneSafe(std::string_view name) const override { return Owns(name); }
   std::uint64_t persistent_bytes() const override { return 0; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }
   std::expected<std::unique_ptr<SelectedCall>, Failure> Lower(

@@ -42,6 +42,11 @@ class CompositeLaunch final : public SelectedLaunch {
                   std::vector<std::unique_ptr<SelectedLaunch>> launches)
       : SelectedLaunch(owner, stream), launches_(std::move(launches)) {}
 
+  void SetLaneStreams(std::span<const providers::NativeStream> lanes) override {
+    SelectedLaunch::SetLaneStreams(lanes);
+    for (auto& child : launches_) child->SetLaneStreams(lanes);
+  }
+
   bool faulted() const override {
     return std::ranges::any_of(launches_, [](const auto& l) { return l->faulted(); });
   }
@@ -79,6 +84,7 @@ class CompositeCall final : public SelectedCall {
     return launch.owner() == owner() &&
            child_call_->capturable(static_cast<const CompositeLaunch&>(launch).Child(child_index_));
   }
+  bool lane_safe() const override { return child_call_->lane_safe(); }
 
   std::optional<SelectedRoute> route() const override { return child_call_->route(); }
   std::uint64_t route_descriptor_bytes() const override {
@@ -141,6 +147,13 @@ class CompositeSource final : public SelectedSource {
 
   bool Owns(std::string_view implementation) const override {
     return std::ranges::any_of(sources_, [&](const auto& s) { return s->Owns(implementation); });
+  }
+
+  bool LaneSafe(std::string_view implementation) const override {
+    for (const auto& s : sources_) {
+      if (s->Owns(implementation)) return s->LaneSafe(implementation);
+    }
+    return false;
   }
 
   std::optional<base::Sha256Digest> ExecutionIdentity() const override {

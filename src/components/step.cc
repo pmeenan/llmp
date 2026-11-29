@@ -336,9 +336,8 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
          (shape.phase != planner::Phase::kPrefill && shape.phase != planner::Phase::kScore))) {
       return Refused("injected rows and bidirectional spans enter a target's prompt rows only");
     }
-    if (s.packed &&
-        (shape.stage != 0 || shape.phase != planner::Phase::kPrefill || s.origin_phase ||
-         s.past != 0 || s.greedy || s.embeds || s.spans)) {
+    if (s.packed && (shape.stage != 0 || shape.phase != planner::Phase::kPrefill ||
+                     s.origin_phase || s.past != 0 || s.greedy || s.embeds || s.spans)) {
       return Refused("packed stateless sequences require a target prefill segment from position 0");
     }
     if (s.past > std::numeric_limits<std::uint32_t>::max() - s.rows) {
@@ -2851,14 +2850,13 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
         ctx.SetComponent(kFrameworkComponent);
         const std::uint64_t width = b.tensor(input->features).ne(0);
         if (width * 4 != c.cell_bytes) {
-          return Refused(std::format("stage {} embedding: injected feature width mismatch",
-                                     drafter.name));
+          return Refused(
+              std::format("stage {} embedding: injected feature width mismatch", drafter.name));
         }
         const auto nb = b.tensor(input->features).nb;
         std::uint64_t first = 0;
         for (std::size_t sg = 0; sg < ctx.segments().size(); ++sg) {
-          const std::uint64_t kept =
-              std::min<std::uint64_t>(ctx.segments()[sg].rows, key.capacity);
+          const std::uint64_t kept = std::min<std::uint64_t>(ctx.segments()[sg].rows, key.capacity);
           const ir::TensorId leaf =
               sb.StateLeaf(d, 0, static_cast<std::uint16_t>(t), c, sg, key.capacity, *item, true);
           const ir::TensorId mine =
@@ -3007,6 +3005,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       GdnPerm perm{};
       ir::Batch batch = ir::Batch::kJoined;
       std::uint8_t segment = ir::kJoinedSegment;
+      std::uint8_t branch = 0;
       auto operator<=>(const RotKey&) const = default;
     };
     std::map<RotKey, ir::TensorId> rot_cache;
@@ -3020,7 +3019,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
 
     for (const ir::Node& n : orig.nodes()) {
       const std::uint8_t seg = n.nout > 0 ? orig.tensor(n.out[0]).segment : ir::kJoinedSegment;
-      nb.SetContext({n.component, n.batch, seg});
+      nb.SetContext({n.component, n.batch, seg, n.branch});
       std::array<ir::TensorId, ir::kMaxSources> srcs{};
       for (std::size_t i = 0; i < n.nsrc; ++i) {
         srcs[i] = n.src[i].valid() ? tmap[n.src[i].v] : ir::TensorId{};
@@ -3037,7 +3036,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
           auto signs_id = get_signs(width);
           if (!signs_id) return std::unexpected(signs_id.error());
           const GdnPerm perm = base_perm[n.src[0].v];
-          const RotKey key{x_in, *signs_id, perm, n.batch, seg};
+          const RotKey key{x_in, *signs_id, perm, n.batch, seg, n.branch};
           if (const auto it = rot_cache.find(key); it != rot_cache.end()) {
             srcs[1] = it->second;
           } else {
@@ -3054,9 +3053,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
               cur = nb.Reshape(cur, xd.shape());
             }
             if (!ir::IsContiguous(nb.tensor(cur))) cur = nb.Cont(cur);
-            const ir::TensorId x_rot =
-                nb.Fwht(cur, *signs_id,
-                        ir::FwhtParams{.block_size = hd.block_size, .signs_after = false});
+            const ir::TensorId x_rot = nb.Fwht(
+                cur, *signs_id, ir::FwhtParams{.block_size = hd.block_size, .signs_after = false});
             rot_cache.emplace(key, x_rot);
             srcs[1] = x_rot;
           }

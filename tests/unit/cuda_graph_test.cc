@@ -53,7 +53,13 @@
 #include "base/bytes.h"
 #include "catalog/catalog.h"
 #include "execution/registry.h"
+#include "format/encoding.h"
+#include "format/layout.h"
 #include "ggml.h"
+#include "ir/graph.h"
+#include "ir/op.h"
+#include "kernels/common/selected_operation.h"
+#include "kernels/decode/selected_products.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
@@ -1162,6 +1168,216 @@ TEST_F(CudaGraphTest, AGraphOfManyKernelsIsOneOperationInItsStream) {
       held, kReplays, kKernels);
   graph.reset();
   (void)cudaFreeHost(flag);
+}
+
+// Multi-stream MoE+shared-expert overlap with a lane-safe BoundSelectedCall on
+// lane 1: single-lane eager, dual-lane eager, and dual-lane CUDA graph capture
+// + replay must agree bit for bit (memcmp == 0).
+TEST_F(CudaGraphTest, SelectedCallOnLaneOneMatchesSingleLaneAndReplaysCapturedGraph) {
+  namespace de = llmp::kernels::decode;
+  namespace ex = llmp::execution;
+  namespace fmt = llmp::format;
+  namespace ir = llmp::ir;
+  namespace kn = llmp::kernels;
+
+  constexpr std::int64_t kDim = 256;
+  const auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source.has_value()) << source.error();
+  const auto source_impls = (*source)->Implementations();
+  const auto selected_it =
+      std::ranges::find(source_impls, "llmp.decode.vector.f16.dense", &ex::Implementation::name);
+  ASSERT_NE(selected_it, source_impls.end());
+  EXPECT_TRUE((*source)->LaneSafe(selected_it->name));
+
+  std::vector<ex::Implementation> impls = kg::Implementations();
+  impls.push_back(*selected_it);
+  auto reg = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  auto arena = kg::TensorArena::Create(16);
+  ASSERT_TRUE(arena.has_value());
+  ggml_context* c = arena->context();
+  ggml_tensor* x = ggml_new_tensor_2d(c, GGML_TYPE_F32, kDim, 1);
+  ggml_tensor* w0 = ggml_new_tensor_2d(c, GGML_TYPE_F16, kDim, kDim);
+  ggml_tensor* w1 = ggml_new_tensor_2d(c, GGML_TYPE_F16, kDim, kDim);
+  ggml_tensor* b0 = ggml_mul_mat(c, w0, x);
+  ggml_tensor* b1 = ggml_mul_mat(c, w1, x);
+  ggml_tensor* sum = ggml_add(c, b0, b1);
+
+  const std::uint64_t base = node_.activations().base;
+  auto place = [offset = std::uint64_t{0}, base](ggml_tensor* t) mutable {
+    offset = (offset + 255ULL) & ~255ULL;
+    const std::uint64_t addr = base + offset;
+    kg::TensorArena::Bind(t, addr);
+    offset += ggml_nbytes(t);
+    return addr;
+  };
+  place(x);
+  place(w0);
+  place(w1);
+  place(b0);
+  place(b1);
+  place(sum);
+
+  // Initialize deterministic host data and upload to device.
+  std::vector<float> hx(kDim);
+  std::vector<ggml_fp16_t> hw0(kDim * kDim);
+  std::vector<ggml_fp16_t> hw1(kDim * kDim);
+  for (std::int64_t i = 0; i < kDim; ++i)
+    hx[static_cast<std::size_t>(i)] = 0.01F * static_cast<float>(i - 120);
+  for (std::int64_t i = 0; i < kDim * kDim; ++i) {
+    hw0[static_cast<std::size_t>(i)] =
+        ggml_fp32_to_fp16(0.005F * static_cast<float>((i % 37) - 18));
+    hw1[static_cast<std::size_t>(i)] =
+        ggml_fp32_to_fp16(0.005F * static_cast<float>((i % 29) - 14));
+  }
+  ASSERT_EQ(cudaMemcpy(x->data, hx.data(), ggml_nbytes(x), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(w0->data, hw0.data(), ggml_nbytes(w0), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(w1->data, hw1.data(), ggml_nbytes(w1), cudaMemcpyHostToDevice), cudaSuccess);
+
+  // Lower branch 1 (`b1`) through the real SelectedSource.
+  ggml_tensor* w1_raw =
+      ggml_new_tensor_1d(c, GGML_TYPE_I8, static_cast<std::int64_t>(ggml_nbytes(w1)));
+  kg::TensorArena::Bind(w1_raw, reinterpret_cast<std::uint64_t>(w1->data));
+  auto make_operand = [&](ggml_tensor* t, fmt::TensorFormat f, ir::Role role) {
+    kn::SelectedOperand op;
+    op.desc.role = role;
+    op.desc.format = f;
+    op.desc.nb = ir::NaturalStrides(f);
+    if (role == ir::Role::kWeight) {
+      op.tensor = kg::Ref(w1_raw);
+      op.parts.push_back({fmt::PartRole::kData, kg::Ref(w1_raw)});
+    } else {
+      op.tensor = kg::Ref(t);
+    }
+    return op;
+  };
+  const fmt::TensorFormat w_fmt{
+      .encoding = fmt::Encoding::kF16,
+      .layout = fmt::Layout::kDense,
+      .shape = ir::ShapeOf({static_cast<std::uint64_t>(kDim), static_cast<std::uint64_t>(kDim)})};
+  const fmt::TensorFormat v_fmt =
+      ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({static_cast<std::uint64_t>(kDim), 1}));
+  ir::Node mm_node;
+  mm_node.key = ir::Primitive(ir::Op::kMatMul);
+  mm_node.nsrc = 2;
+  mm_node.nout = 1;
+  std::array<kn::SelectedOperand, 2> mm_in{make_operand(w1, w_fmt, ir::Role::kWeight),
+                                           make_operand(x, v_fmt, ir::Role::kActivation)};
+  std::array<kn::SelectedOperand, 1> mm_out{make_operand(b1, v_fmt, ir::Role::kActivation)};
+  auto call = (*source)->Lower(*selected_it, mm_node, mm_in, mm_out);
+  ASSERT_TRUE(call.has_value()) << call.error().detail;
+  EXPECT_TRUE((*call)->lane_safe());
+
+  const auto impl_idx = reg->Find(selected_it->name);
+  ASSERT_TRUE(impl_idx.has_value());
+  std::vector<kg::SelectedNode> selected_nodes;
+  selected_nodes.push_back(
+      {.tensor = b1, .implementation = &reg->at(*impl_idx), .call = std::move(*call)});
+
+  kg::GraphPlan single_plan;
+  single_plan.steps = {
+      {.operation = ir::Primitive(ir::Op::kMatMul),
+       .implementation = kg::kMulMatVector,
+       .nodes = {b0},
+       .lane = 0},
+      {.operation = ir::Primitive(ir::Op::kMatMul),
+       .implementation = selected_it->name,
+       .nodes = {b1},
+       .lane = 0},
+      {.operation = ir::Primitive(ir::Op::kAdd),
+       .implementation = kg::kAddName,
+       .nodes = {sum},
+       .lane = 0},
+  };
+
+  kg::GraphPlan dual_plan = single_plan;
+  dual_plan.steps[0].lane = 0;  // routed branch on main stream
+  dual_plan.steps[1].lane = 1;  // shared branch (SelectedCall) on lane 1
+  dual_plan.steps[2].lane = 0;  // join Add after r.last
+  dual_plan.regions = {{.first = 0, .last = 1}};
+
+  auto& launch = a_.launch();
+  auto selected_launch = (*source)->Launch(0, node_.execution(), node_.stream(0), {});
+  ASSERT_TRUE(selected_launch.has_value()) << selected_launch.error().detail;
+
+  const auto run_and_read = [&](const kg::BoundGraph& bound, bool capture) {
+    std::vector<float> out(kDim, 0.0F);
+    std::string err;
+    std::optional<kg::CapturedGraph> cap;
+    const auto status = node_.Job(
+        a_.closure(),
+        [&](llmp::providers::NativeStream) {
+          if (capture) {
+            auto g = launch.Capture([&](kg::LaunchContext& l) { return bound.Run(l); });
+            if (!g) {
+              err = g.error().detail;
+              return sc::JobResult::kNotStarted;
+            }
+            cap.emplace(std::move(*g));
+            if (auto r = launch.Launch(*cap); !r) {
+              err = r.error().detail;
+              return sc::JobResult::kUnknown;
+            }
+            return sc::JobResult::kQueued;
+          }
+          if (auto r = bound.Run(launch); !r) {
+            err = r.error().detail;
+            return sc::JobResult::kNotStarted;
+          }
+          return sc::JobResult::kQueued;
+        },
+        "dual-stream selected run", 0);
+    EXPECT_TRUE(status.has_value()) << (status ? "" : status.error()) << " " << err;
+    EXPECT_TRUE(err.empty()) << err;
+    EXPECT_EQ(cudaMemcpy(out.data(), sum->data, ggml_nbytes(sum), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return out;
+  };
+
+  // 1. Single-lane eager reference.
+  auto bound_single = kg::BoundGraph::Bind(
+      *reg, single_plan, selected_nodes, selected_launch->get(),
+      {.base = launch.workspace().base, .bytes = launch.scratch_size(0).value()});
+  ASSERT_TRUE(bound_single.has_value()) << bound_single.error().detail;
+  const std::vector<float> ref = run_and_read(*bound_single, false);
+
+  // 2. Configure 2 lanes and register lane streams on SelectedLaunch.
+  auto lane_scratch = kg::PlanLaneScratch(launch, dual_plan, selected_nodes);
+  ASSERT_TRUE(lane_scratch.has_value()) << lane_scratch.error().detail;
+  const std::uint64_t each_lane = std::max<std::uint64_t>(*lane_scratch, 4096ULL);
+  const auto cfg_status = node_.Job(
+      a_.closure(),
+      [&](llmp::providers::NativeStream) -> sc::JobResult {
+        return launch.ConfigureLanes(2, Bytes(each_lane)) ? sc::JobResult::kQueued
+                                                          : sc::JobResult::kNotStarted;
+      },
+      "configure 2 lanes", 0);
+  ASSERT_TRUE(cfg_status.has_value()) << cfg_status.error();
+  ASSERT_EQ(launch.lanes(), 2U);
+  const std::array<llmp::providers::NativeStream, 2> lane_streams{
+      {{.handle = launch.StreamOf(1)}, {.handle = launch.StreamOf(2)}}};
+  (*selected_launch)->SetLaneStreams(lane_streams);
+  const std::array<kn::SelectedWorkspace, 2> lane_ws{{
+      {.base = launch.lane_workspace(1).base, .bytes = launch.lane_workspace(1).size.value()},
+      {.base = launch.lane_workspace(2).base, .bytes = launch.lane_workspace(2).size.value()},
+  }};
+
+  auto bound_dual = kg::BoundGraph::Bind(
+      *reg, dual_plan, selected_nodes, selected_launch->get(),
+      {.base = launch.workspace().base, .bytes = launch.scratch_size(0).value()}, lane_ws);
+  ASSERT_TRUE(bound_dual.has_value()) << bound_dual.error().detail;
+  EXPECT_TRUE(bound_dual->has_lanes());
+
+  // 3. Dual-lane eager vs single-lane eager: bit-exact (memcmp == 0).
+  ASSERT_EQ(cudaMemset(sum->data, 0, ggml_nbytes(sum)), cudaSuccess);
+  const std::vector<float> dual_eager = run_and_read(*bound_dual, false);
+  EXPECT_EQ(std::memcmp(ref.data(), dual_eager.data(), ref.size() * sizeof(float)), 0);
+
+  // 4. Dual-lane CUDA graph capture + replay vs single-lane eager: bit-exact (memcmp == 0).
+  ASSERT_EQ(cudaMemset(sum->data, 0, ggml_nbytes(sum)), cudaSuccess);
+  const std::vector<float> dual_graph = run_and_read(*bound_dual, true);
+  EXPECT_EQ(std::memcmp(ref.data(), dual_graph.data(), ref.size() * sizeof(float)), 0);
 }
 
 }  // namespace

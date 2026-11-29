@@ -666,6 +666,13 @@ class Runtime final : public SelectedLaunch {
   void* blas;  // the step program's cuBLAS handle on the stream, or null
 };
 
+bool StreamBound(const ProductGeometry& geometry) {
+  if (const auto* g = std::get_if<SingleGeometry>(&geometry)) {
+    return g->tmpl == Template::kDequantGemm || GemmTemplate(g->tmpl);
+  }
+  return false;
+}
+
 class BoundCall final : public BoundSelectedCall {
  public:
   BoundCall(Runtime& runtime, ProductGeometry geometry, SelectedWorkspace workspace,
@@ -677,7 +684,9 @@ class BoundCall final : public BoundSelectedCall {
         w4a8_(w4a8) {}
 
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
-    if (runtime_.failed || stream.handle != runtime_.stream().handle)
+    const bool valid_stream = StreamBound(geometry_) ? stream.handle == runtime_.stream().handle
+                                                     : runtime_.OwnsStream(stream);
+    if (runtime_.failed || !valid_stream)
       return Reject("selected product cannot run on a failed or foreign stream");
 
     const auto activations =
@@ -891,6 +900,7 @@ class Call final : public SelectedCall {
   Call(const SelectedSource* owner, ProductGeometry geometry, base::Sha256Digest identity,
        std::optional<W4A8Input> w4a8 = std::nullopt)
       : SelectedCall(owner), geometry_(geometry), identity_(identity), w4a8_(w4a8) {}
+  bool lane_safe() const override { return !StreamBound(geometry_); }
   std::uint64_t scratch_bytes() const override {
     // The NVFP4 integer forms (XM8c): the quantized input, its block scales
     // and row factors, reused by every batch in turn on the call's stream.
@@ -1206,6 +1216,13 @@ class Source final : public SelectedSource {
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_,
                                [&](const auto& impl) { return impl.name == name; });
+  }
+  bool LaneSafe(std::string_view name) const override {
+    const auto at = std::ranges::find(implementations_, name, &execution::Implementation::name);
+    if (at == implementations_.end()) return false;
+    const auto bound = decode::Bind(*at);
+    if (!bound) return false;
+    return bound->tmpl != Template::kDequantGemm && !GemmTemplate(bound->tmpl);
   }
   std::uint64_t persistent_bytes() const override { return 0; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }

@@ -256,7 +256,7 @@ class BoundCall final : public BoundSelectedCall {
  public:
   BoundCall(Runtime& runtime, Geometry geometry) : runtime_(runtime), geometry_(geometry) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
-    if (runtime_.failed || stream.handle != runtime_.stream().handle)
+    if (runtime_.failed || !runtime_.OwnsStream(stream))
       return Reject("selected rows cannot run on a failed or foreign stream");
     const auto parts = BindParts(geometry_);
     if (!parts) return std::unexpected(parts.error());
@@ -291,6 +291,7 @@ class Call final : public SelectedCall {
   std::uint64_t scratch_bytes() const override { return 0; }
   std::uint64_t host_bytes() const override { return sizeof(Call) + sizeof(BoundCall) + 128; }
   std::uint64_t launches() const override { return geometry_.batches; }
+  bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
       SelectedWorkspace /*workspace*/) const override {
@@ -327,6 +328,7 @@ class Source final : public SelectedSource {
     return std::ranges::any_of(implementations_,
                                [&](const auto& impl) { return impl.name == name; });
   }
+  bool LaneSafe(std::string_view name) const override { return Owns(name); }
   std::uint64_t persistent_bytes() const override { return 0; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }
   std::expected<std::unique_ptr<SelectedCall>, Failure> Lower(

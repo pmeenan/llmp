@@ -2856,13 +2856,17 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
   if (!*call || (*call)->owner() != options_.selected_source)
     return Refused("a selected-source operation returned another source's call");
   Node(marker, id);
+  std::vector<const ggml_tensor*> extra_outputs;
   for (const auto& output : outputs) {
     ggml_tensor* tensor = TensorOf(output.tensor);
     made_.at(output.id.v) = tensor;
-    if (tensor != marker) Node(tensor, id);
+    if (tensor != marker) {
+      Node(tensor, id);
+      if (tensor->view_src == nullptr) extra_outputs.push_back(tensor);
+    }
   }
   if (paired) placed_root_[n.out[0].v] = marker;
-  out_.selected.push_back({marker, &implementation, std::move(*call)});
+  out_.selected.push_back({marker, &implementation, std::move(*call), std::move(extra_outputs)});
   return {};
 }
 

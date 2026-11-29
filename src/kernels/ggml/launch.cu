@@ -189,9 +189,9 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
       cudaMemset(ssm_arrival_counters, 0, counter_bytes) != cudaSuccess) {
     if (ssm_arrival_counters != nullptr) (void)cudaFree(ssm_arrival_counters);
     (void)cudaGetLastError();
-    return std::unexpected(KernelFailure{
-        .error = KernelError::kUnknown,
-        .detail = "failed to allocate per-context SSM arrival counters"});
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kUnknown,
+                      .detail = "failed to allocate per-context SSM arrival counters"});
   }
   auto context = std::make_unique<ggml_backend_cuda_context>(device);
   auto pool = std::make_unique<WorkspacePool>(workspace.base, workspace.size.value());
@@ -203,9 +203,9 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     context->cublas_handles[device][0] = cublas->native();
     ++cublas->borrowers_;
   }
-  return std::unique_ptr<LaunchContext>(
-      new LaunchContext(device, execution, stream, *native, std::move(context), std::move(pool),
-                        workspace, cublas, ssm_arrival_counters));
+  return std::unique_ptr<LaunchContext>(new LaunchContext(device, execution, stream, *native,
+                                                          std::move(context), std::move(pool),
+                                                          workspace, cublas, ssm_arrival_counters));
 }
 
 std::expected<void, KernelFailure> LaunchContext::LendCublas(CublasHandle* cublas) {
@@ -433,6 +433,21 @@ base::Bytes LaunchContext::scratch_size(std::uint32_t lane) const {
     return base::Bytes(lane <= lanes_.size() ? lane_scratch_ : 0);
   }
   return base::Bytes(workspace_.size.value() - (lane_scratch_ * lanes_.size()));
+}
+
+LaunchContext::Workspace LaunchContext::lane_workspace(std::uint32_t lane) const {
+  if (lane == 0) {
+    return {.base = workspace_.base, .size = scratch_size(0)};
+  }
+  if (lane_source_) {
+    return lane_source_->lane_workspace(lane);
+  }
+  if (lane > lanes_.size()) {
+    return {};
+  }
+  const std::uint64_t start = workspace_.size.value() - (lane_scratch_ * lanes_.size());
+  return {.base = workspace_.base + start + ((lane - 1) * lane_scratch_),
+          .size = base::Bytes(lane_scratch_)};
 }
 
 std::uint64_t LaunchContext::scratch_base() const {

@@ -903,6 +903,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   // immutable gate parameter here so that the replacement never reads a
   // later Convert, including for source-native F16/BF16 gate rows.
   const ir::TensorId shared_gate = d.shared_gate ? w(kSharedGate) : ir::TensorId{};
+  // Tag independent routed (branch 1 -> lane 0) and shared (branch 2 -> lane 1)
+  // paths when a shared expert is present so decode/draft/verify waves can
+  // overlap them in a CUDA-graph-native lane region. Pre-norm (`in`, `dense_in`)
+  // stays before the region and the branch sum stays after it.
+  const std::uint8_t prev_branch = b.branch();
+  const bool tag_branches = d.hidden > 0;
+  if (tag_branches) b.SetBranch(1);
   moe::Routed routed{};
   if (d.dual_router && f.carry.valid()) {
     const std::uint64_t rows = b.tensor(in).ne(1);
@@ -988,6 +995,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // the experts' sum and optional shared expert.
     ir::TensorId out = reduced;
     if (d.hidden > 0) {
+      b.SetBranch(2);
       ir::TensorId shared{};
       if (d.relu2) {
         if (d.ungated) {
@@ -1009,6 +1017,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                        : defs::Linear(b, shared_gate, in, 1);
         shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
       }
+      b.SetBranch(prev_branch);
       out = b.Add(reduced, shared);
     }
     if (d.pre && !d.normed) {
@@ -1016,6 +1025,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     return FragmentOut{.stream = out};
   }
+  const ir::TensorId routed_out = norm(reduced, kRoutedPostNorm);
+  if (tag_branches) b.SetBranch(2);
   ir::TensorId dense{};
   if (d.relu2) {
     const ir::TensorId din = norm(x, kNorm);
@@ -1041,7 +1052,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                    : defs::Linear(b, shared_gate, x, 1);
     shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
   }
-  const ir::TensorId sum = b.Add(shared, norm(reduced, kRoutedPostNorm));
+  if (tag_branches) b.SetBranch(prev_branch);
+  const ir::TensorId sum = b.Add(shared, routed_out);
   return FragmentOut{.stream = b.Add(norm(sum, kPostNorm), x)};
 }
 

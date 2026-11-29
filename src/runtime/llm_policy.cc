@@ -85,8 +85,11 @@ std::expected<LlmServingPolicy, std::string> LlmServingPolicy::Resolve(
                                   result.batching_.max_segments > 1;
   result.batching_.joined_read_align =
       std::max(source.batching.joined_read_align, request.read_align);
-  if (request.wave_lanes && result.batching_.max_segments > 1)
+  if (request.wave_lanes && result.batching_.max_segments > 1) {
     result.lanes_ = {.count = backend.owner_lanes};
+  } else if (source.parallel_branches && backend.owner_lanes >= 1) {
+    result.lanes_ = {.count = 1U};
+  }
   result.device_tokens_ = backend.device_tokens;
   result.device_sampling_ = backend.device_tokens && backend.device_sampling;
   result.indexed_masks_ = source.indexed_masks && backend.indexed_masks;

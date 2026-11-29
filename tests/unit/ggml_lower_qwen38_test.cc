@@ -4578,3 +4578,122 @@ TEST(GgmlLowerQwen38Test, WideQ6KAt2To16RowsSelectsVecQDenseOverMmvq) {
     EXPECT_EQ(planned_matmul(5120, 5120, rows, pl::Policy{}), "llmp.mmvq.prepared");
   }
 }
+
+TEST(GgmlLowerQwen38Test, MoeWithSharedExpertAssignsDualStreamRegionAtSmallRows) {
+  const ex::Registry registry = PlanningRegistry();
+  const Import& im = ImportOf(fx::Form::kGguf);
+  const sp::ModelSpec& spec = *im.spec;
+  const std::vector<std::span<const co::BoundTensor>> tables{im.source.tensors};
+  const std::vector<const md::StateLayoutDerived*> stages{&im.layouts.front()};
+  const std::uint32_t stage = 0;
+
+  for (const std::uint32_t rows : {1U, 4U, 32U}) {
+    SCOPED_TRACE(std::format("rows={}", rows));
+    const pl::StepShape shape{
+        .stage = stage,
+        .phase = rows == 1 ? pl::Phase::kDecode : pl::Phase::kVerify,
+        .segments = {{.slot = 0,
+                      .rows = rows,
+                      .past = 16,
+                      .read_cells = 256,
+                      .outputs = rows,
+                      .want_head = true}},
+    };
+    auto step = co::BuildStep(spec, stage, shape,
+                              {.tensors = tables.at(0),
+                               .state = &im.layouts.front(),
+                               .stages = stages,
+                               .artifacts = tables},
+                              {.narrow = !pl::Disabled(im.policy, "narrow_final")});
+    ASSERT_TRUE(step.has_value()) << step.error();
+
+    // Verify IR branch tags exist on ffn.moe routed (branch 1) and shared (branch 2).
+    bool saw_branch1 = false;
+    bool saw_branch2 = false;
+    pl::LaneTags tags;
+    std::uint32_t region = 0;
+    bool in_branch = false;
+    std::uint16_t last_comp = co::kFrameworkComponent;
+    for (std::uint32_t i = 0; i < step->graph.nodes().size(); ++i) {
+      const auto& node = step->graph.nodes()[i];
+      if (node.branch == 1) saw_branch1 = true;
+      if (node.branch == 2) saw_branch2 = true;
+      if (rows <= 16 && node.component != co::kFrameworkComponent &&
+          node.batch == ir::Batch::kJoined && node.branch != 0) {
+        if (!in_branch || node.component != last_comp) {
+          ++region;
+          in_branch = true;
+          last_comp = node.component;
+        }
+        tags.emplace_back(ir::NodeId{i},
+                          pl::LaneTag{.lane = node.branch == 1 ? std::uint8_t{0} : std::uint8_t{1},
+                                      .region = region});
+      } else if (!ir::IsLeaf(node.key.op) && node.batch == ir::Batch::kJoined && node.branch == 0) {
+        in_branch = false;
+      }
+    }
+    EXPECT_TRUE(saw_branch1);
+    EXPECT_TRUE(saw_branch2);
+
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step->inputs) {
+      if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
+    }
+    pl::PlanOptions opts{.capturable = true,
+                         .staged = staged,
+                         .lanes = std::move(tags),
+                         .written = &kg::WrittenBytes,
+                         .within = &kg::WithinRoot,
+                         .shape = &shape};
+    auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), im.policy, std::move(opts));
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+    if (rows > 16) {
+      EXPECT_TRUE(plan->regions.empty());
+      continue;
+    }
+    ASSERT_FALSE(plan->regions.empty());
+    // Every MoE region must contain lane 0 (routed) and lane 1 (shared) steps,
+    // and the branch join (Add(reduced, shared), possibly fused into hc_combine)
+    // must sit after r.last on lane 0 and consume a lane-1 output.
+    bool saw_region_with_both_lanes = false;
+    bool saw_join_after_region = false;
+    for (const pl::Region& r : plan->regions) {
+      bool has_lane0 = false;
+      bool has_lane1 = false;
+      std::set<ir::TensorId> lane1_outputs;
+      for (std::uint32_t s = r.first; s <= r.last; ++s) {
+        if (plan->steps[s].lane == 0) has_lane0 = true;
+        if (plan->steps[s].lane == 1) {
+          has_lane1 = true;
+          for (const ir::NodeId nid : plan->steps[s].nodes) {
+            for (const ir::TensorId out : plan->graph.node(nid).outputs()) {
+              lane1_outputs.insert(plan->graph.root(out));
+            }
+          }
+        }
+      }
+      if (has_lane0 && has_lane1) {
+        saw_region_with_both_lanes = true;
+        for (std::size_t after_idx = r.last + 1; after_idx < plan->steps.size(); ++after_idx) {
+          const auto& after = plan->steps[after_idx];
+          bool reads_lane1 = false;
+          for (const ir::NodeId nid : after.nodes) {
+            for (const ir::TensorId src : plan->graph.node(nid).sources()) {
+              if (src.valid() && lane1_outputs.contains(plan->graph.root(src))) {
+                reads_lane1 = true;
+              }
+            }
+          }
+          if (reads_lane1) {
+            EXPECT_EQ(after.lane, 0U);
+            saw_join_after_region = true;
+            break;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(saw_region_with_both_lanes);
+    EXPECT_TRUE(saw_join_after_region);
+  }
+}

@@ -389,7 +389,7 @@ if(LLMP_CUDA)
   add_executable(cuda_graph_test cuda_graph_test.cc)
   target_include_directories(cuda_graph_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(cuda_graph_test PRIVATE llmp_paged_node llmp_ggml_kernels)
+  target_link_libraries(cuda_graph_test PRIVATE llmp_paged_node llmp_ggml_kernels llmp_decode_selected)
   llmp_gpu_gtest(cuda_graph_test
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 

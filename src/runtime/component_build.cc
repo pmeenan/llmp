@@ -245,8 +245,22 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
       const ja::Artifact& owner =
           hold.spec.stages.at(row.weight.stage).artifact == 0 ? artifact : *draft_artifact;
       std::uint64_t owner_bytes = 0;
-      for (const auto& res : owner.resources()) owner_bytes += res.bytes.value();
-      if (node_budget > 0 && owner_bytes <= node_budget / 4U) continue;
+      for (const auto& res : owner.resources()) {
+        if (__builtin_add_overflow(owner_bytes, res.bytes.value(), &owner_bytes)) {
+          owner_bytes = std::numeric_limits<std::uint64_t>::max();
+          break;
+        }
+      }
+      for (const auto& arr : owner.expert_arrays()) {
+        std::uint64_t arr_bytes = 0;
+        if (__builtin_mul_overflow(static_cast<std::uint64_t>(arr.count), arr.slice_bytes.value(),
+                                   &arr_bytes) ||
+            __builtin_add_overflow(owner_bytes, arr_bytes, &owner_bytes)) {
+          owner_bytes = std::numeric_limits<std::uint64_t>::max();
+          break;
+        }
+      }
+      if (engine::RowTableFitsResident(owner_bytes, node_budget)) continue;
       std::uint64_t lookups = 0;
       std::uint64_t table = 0;
       std::uint64_t row_bytes = 0;
@@ -1075,11 +1089,26 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         settings.max_slots.value, 1, static_cast<std::uint32_t>(Llm::kMaxBranches));
     const std::uint32_t context = target.context;
     const std::uint32_t chunk = std::max<std::uint32_t>(target.max_rows, 1);
+    const bool has_parallel_branches =
+        std::ranges::any_of(hold->spec.stages, [](const spec::Stage& stage) {
+          return std::ranges::any_of(stage.layers, [](const spec::Layer& layer) {
+            return std::ranges::any_of(layer.components, [](const spec::ComponentRef& c) {
+              if (c.kind != "ffn.moe") return false;
+              const spec::Param* hidden = c.Find("hidden");
+              return hidden != nullptr && std::holds_alternative<std::int64_t>(hidden->value) &&
+                     std::get<std::int64_t>(hidden->value) > 0;
+            });
+          });
+        });
     // One immutable value controls composition, actual lanes and prefill.
     // A setting requests a mechanism; only the admitted components/backend
     // supply support. Neither this value nor a domain creates numerical grants.
     auto serving_policy = LlmServingPolicy::Resolve(
-        {.batching = caps, .context = context, .max_rows = chunk, .indexed_masks = *indexed},
+        {.batching = caps,
+         .context = context,
+         .max_rows = chunk,
+         .indexed_masks = *indexed,
+         .parallel_branches = has_parallel_branches},
         backend_capabilities,
         {.owners = slots,
          .read_align = settings.wave_read_align.value,

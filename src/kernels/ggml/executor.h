@@ -45,8 +45,9 @@ std::expected<std::uint64_t, KernelFailure> PlanScratch(const LaunchContext& lau
                                                         const GraphPlan& plan);
 // The same over the steps of the concurrent lanes (graph_plan.h AssignLanes),
 // each of which draws from a lane's pool; PlanScratch counts the others.
-std::expected<std::uint64_t, KernelFailure> PlanLaneScratch(const LaunchContext& launch,
-                                                            const GraphPlan& plan);
+std::expected<std::uint64_t, KernelFailure> PlanLaneScratch(
+    const LaunchContext& launch, const GraphPlan& plan,
+    std::span<const SelectedNode> selected = {});
 std::expected<std::uint64_t, KernelFailure> PlanScratchOn(const LaunchContext& launch,
                                                           const GraphPlan& plan, bool lanes);
 // The implementations PlanScratchOn plans a pool draw for (one planner each).
@@ -111,11 +112,10 @@ class BoundGraph {
  public:
   // Resolves `plan` against `registry` and binds each step; refused with
   // the registry's rejection, or if a step's nodes fail its host checks.
-  static std::expected<BoundGraph, KernelFailure> Bind(const execution::Registry& registry,
-                                                       const GraphPlan& plan,
-                                                       std::span<const SelectedNode> selected = {},
-                                                       SelectedLaunch* native = nullptr,
-                                                       SelectedWorkspace scratch = {});
+  static std::expected<BoundGraph, KernelFailure> Bind(
+      const execution::Registry& registry, const GraphPlan& plan,
+      std::span<const SelectedNode> selected = {}, SelectedLaunch* native = nullptr,
+      SelectedWorkspace scratch = {}, std::span<const SelectedWorkspace> lane_workspaces = {});
 
   // Runs every step in order on the context's stream, a region's lane steps
   // on the context's lanes (graph_plan.h AssignLanes; on the stream if the
@@ -143,23 +143,27 @@ class BoundGraph {
 
  private:
   friend class GgmlStepProgram;
-  static std::expected<BoundGraph, KernelFailure> BindImpl(const execution::Registry& registry,
-                                                           const GraphPlan& plan,
-                                                           std::span<const SelectedNode> selected,
-                                                           SelectedLaunch* native,
-                                                           SelectedWorkspace scratch, bool routed);
+  static std::expected<BoundGraph, KernelFailure> BindImpl(
+      const execution::Registry& registry, const GraphPlan& plan,
+      std::span<const SelectedNode> selected, SelectedLaunch* native, SelectedWorkspace scratch,
+      std::span<const SelectedWorkspace> lane_workspaces, bool routed);
   std::expected<void, KernelFailure> RunRange(LaunchContext& launch, std::size_t first,
                                               std::size_t end) const;
   bool routed_ = false;
   struct Step {
     std::variant<Kernel, RmsNormMulKernel, std::unique_ptr<BoundSelectedCall>> kernel;
     std::vector<ggml_tensor*> nodes;
+    std::vector<const ggml_tensor*> extra_writes;
     std::uint8_t lane = 0;
     LaunchContext::Scoped scoped;  // zero bytes: none (Scope)
   };
   BoundGraph(execution::BoundPlan bound, std::vector<Step> steps,
              std::vector<GraphPlan::Region> regions)
-      : bound_(std::move(bound)), steps_(std::move(steps)), regions_(std::move(regions)) {}
+      : bound_(std::move(bound)), steps_(std::move(steps)), regions_(std::move(regions)) {
+    for (const Step& step : steps_) {
+      if (step.lane > max_lane_) max_lane_ = step.lane;
+    }
+  }
   std::expected<void, KernelFailure> RunStep(LaunchContext& launch, std::size_t i) const;
   std::expected<void, KernelFailure> RunLanes(LaunchContext& launch) const;
   std::expected<void, KernelFailure> RunLanesRange(LaunchContext& launch, std::size_t first,
@@ -168,6 +172,7 @@ class BoundGraph {
   execution::BoundPlan bound_;
   std::vector<Step> steps_;
   std::vector<GraphPlan::Region> regions_;
+  std::uint8_t max_lane_ = 0;
   std::uint64_t scoped_floor_ = LaunchContext::kNoScopedFloor;
 };
 

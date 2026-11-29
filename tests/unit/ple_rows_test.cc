@@ -308,6 +308,20 @@ TEST(PleRowsTest, OnlyATableLargerThanItsLandingAndSlotsIsPagedByRows) {
   EXPECT_FALSE(RowPagingPays(UINT64_MAX, UINT64_MAX / 4, 1));
 }
 
+TEST(PleRowsTest, RowTableFitsResidentUsesTwoThirdsBudget) {
+  using llmp::engine::RowTableFitsResident;
+  constexpr std::uint64_t kGiB = 1ULL << 30U;
+  constexpr std::uint64_t kSparkBudget = 120ULL * kGiB;  // 2/3 = 80 GiB
+  EXPECT_FALSE(RowTableFitsResident(1ULL * kGiB, 0));
+  // Resources + expert_arrays <= 2/3 budget stays resident in cataloged VMM.
+  EXPECT_TRUE(RowTableFitsResident((50ULL + 28ULL) * kGiB, kSparkBudget));
+  EXPECT_TRUE(RowTableFitsResident(80ULL * kGiB, kSparkBudget));
+  EXPECT_FALSE(RowTableFitsResident((80ULL * kGiB) + 1, kSparkBudget));
+  // Overflow-safe near UINT64_MAX.
+  EXPECT_TRUE(RowTableFitsResident(UINT64_MAX / 2, UINT64_MAX));
+  EXPECT_FALSE(RowTableFitsResident(UINT64_MAX, UINT64_MAX));
+}
+
 // The reads' outcomes, on the storage fake, under the storage lane's rules:
 // an unknown submission is in flight and waited for (its row counts once
 // its completion proves it); a short read or an error refuses the chunk's

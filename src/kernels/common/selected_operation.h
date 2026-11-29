@@ -85,6 +85,18 @@ class SelectedLaunch {
   virtual ~SelectedLaunch() = default;
   const SelectedSource* owner() const { return owner_; }
   providers::NativeStream stream() const { return stream_; }
+  // Registers concurrent lane streams owned by the same LaunchContext so
+  // lane-safe bound calls accept them while still rejecting foreign streams.
+  virtual void SetLaneStreams(std::span<const providers::NativeStream> lanes) {
+    lane_streams_.assign(lanes.begin(), lanes.end());
+  }
+  bool OwnsStream(providers::NativeStream stream) const {
+    if (stream.handle == stream_.handle) return true;
+    for (const providers::NativeStream lane : lane_streams_) {
+      if (lane.handle == stream.handle) return true;
+    }
+    return false;
+  }
   virtual bool faulted() const = 0;
   // Explicit opt-in only when every call queues capture-safe work on the owned
   // stream, with stable borrowed buffers through completed replay. No allocation,
@@ -104,6 +116,7 @@ class SelectedLaunch {
  private:
   const SelectedSource* owner_;
   providers::NativeStream stream_;
+  std::vector<providers::NativeStream> lane_streams_;
 };
 
 // Kernel binding checks identity and every physical operand without queueing
@@ -149,6 +162,9 @@ class SelectedCall {
   virtual bool capturable(const SelectedLaunch& launch) const {
     return launch.owner() == owner() && launch.capturable(*this);
   }
+  // Whether this call can safely execute on a concurrent lane stream (no
+  // stream-bound library handle such as cuBLAS, and no routed dependency).
+  virtual bool lane_safe() const { return false; }
   virtual std::optional<SelectedRoute> route() const { return {}; }
   virtual std::uint64_t route_descriptor_bytes() const { return 0; }
   virtual std::expected<void, KernelFailure> RouteBuffers(SelectedRouteBuffers /*buffers*/) {
@@ -184,6 +200,9 @@ class SelectedSource {
   virtual std::vector<execution::Implementation> Implementations() const = 0;
   virtual std::vector<execution::TunedShape> Tuning(std::uint32_t arch) const = 0;
   virtual bool Owns(std::string_view implementation) const = 0;
+  // Whether `implementation` (owned by this source) can safely run on a
+  // concurrent lane stream (no stream-bound handle or routed dependency).
+  virtual bool LaneSafe(std::string_view /*implementation*/) const { return false; }
   // Required only by an owned declared backend. This binds immutable adapter
   // format/layout, execution preparation and source-read authority in addition
   // to the registry's implementation/build identities. Default is unqualified.

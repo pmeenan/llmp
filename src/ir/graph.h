@@ -200,6 +200,10 @@ struct Node {
   std::uint8_t nout = 0;
   std::uint16_t component = 0;  // the spec component that emitted it
   Batch batch = Batch::kJoined;
+  // Optional concurrent branch tag within a component (0 = untagged; 1 = main
+  // stream branch inside the region, 2..kMaxLanes+1 = secondary lane branch).
+  // Leaves are always 0.
+  std::uint8_t branch = 0;
 
   std::span<const TensorId> sources() const { return std::span(src).first(nsrc); }
   std::span<const TensorId> outputs() const { return std::span(out).first(nout); }

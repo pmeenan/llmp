@@ -64,6 +64,9 @@ struct SelectedNode {
   ggml_tensor* tensor = nullptr;
   const execution::Implementation* implementation = nullptr;
   std::unique_ptr<SelectedCall> call;
+  // Separate non-view outputs beyond `tensor` (multi_separate selected calls)
+  // so concurrent lane ordering tracks their write hazards too.
+  std::vector<const ggml_tensor*> extra_outputs{};
 };
 
 class TensorArena {

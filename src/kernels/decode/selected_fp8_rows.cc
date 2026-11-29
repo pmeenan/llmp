@@ -80,7 +80,7 @@ class Bound final : public BoundSelectedCall {
  public:
   Bound(Runtime& runtime, Geometry geometry) : runtime_(runtime), geometry_(geometry) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
-    if (runtime_.failed || stream.handle != runtime_.stream().handle || !geometry_.Current())
+    if (runtime_.failed || !runtime_.OwnsStream(stream) || !geometry_.Current())
       return Reject("FP8 rows prepare stream or current bindings differ");
     const auto& g = geometry_;
     auto status = g.kind->op == ir::FusedKind::kPrepareQ8Rows
@@ -108,6 +108,7 @@ class Call final : public SelectedCall {
   std::uint64_t scratch_bytes() const override { return 0; }
   std::uint64_t host_bytes() const override { return sizeof(Call) + sizeof(Bound) + 128; }
   std::uint64_t launches() const override { return 1; }
+  bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& impl, SelectedLaunch& launch,
       SelectedWorkspace /*workspace*/) const override {
@@ -140,6 +141,7 @@ class Source final : public SelectedSource {
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_, [&](const auto& i) { return i.name == name; });
   }
+  bool LaneSafe(std::string_view name) const override { return Owns(name); }
   std::uint64_t persistent_bytes() const override { return 0; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }
   std::expected<std::unique_ptr<SelectedCall>, Failure> Lower(
@@ -311,7 +313,7 @@ class NormBound final : public BoundSelectedCall {
  public:
   NormBound(Runtime& runtime, NormGeometry geometry) : runtime_(runtime), geometry_(geometry) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
-    if (runtime_.failed || stream.handle != runtime_.stream().handle || !geometry_.Current())
+    if (runtime_.failed || !runtime_.OwnsStream(stream) || !geometry_.Current())
       return Reject("rms_norm prepare stream or current bindings differ");
     const auto& g = geometry_;
     Status status;
@@ -348,6 +350,7 @@ class NormCall final : public SelectedCall {
   std::uint64_t scratch_bytes() const override { return 0; }
   std::uint64_t host_bytes() const override { return sizeof(NormCall) + sizeof(NormBound) + 128; }
   std::uint64_t launches() const override { return 1; }
+  bool lane_safe() const override { return true; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& impl, SelectedLaunch& launch,
       SelectedWorkspace /*workspace*/) const override {
@@ -380,6 +383,7 @@ class NormSource final : public SelectedSource {
   bool Owns(std::string_view name) const override {
     return std::ranges::any_of(implementations_, [&](const auto& i) { return i.name == name; });
   }
+  bool LaneSafe(std::string_view name) const override { return Owns(name); }
   std::uint64_t persistent_bytes() const override { return 0; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }
   std::expected<std::unique_ptr<SelectedCall>, Failure> Lower(

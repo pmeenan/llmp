@@ -109,9 +109,21 @@ std::expected<std::uint64_t, KernelFailure> PlanScratch(const LaunchContext& lau
   return PlanScratchOn(launch, plan, false);
 }
 
-std::expected<std::uint64_t, KernelFailure> PlanLaneScratch(const LaunchContext& launch,
-                                                            const GraphPlan& plan) {
-  return PlanScratchOn(launch, plan, true);
+std::expected<std::uint64_t, KernelFailure> PlanLaneScratch(
+    const LaunchContext& launch, const GraphPlan& plan, std::span<const SelectedNode> selected) {
+  auto base = PlanScratchOn(launch, plan, true);
+  if (!base) return base;
+  std::uint64_t most = *base;
+  if (!selected.empty()) {
+    for (const PlanStep& step : plan.steps) {
+      if (step.lane == 0 || step.nodes.size() != 1) continue;
+      const auto external = std::ranges::find(selected, step.nodes[0], &SelectedNode::tensor);
+      if (external != selected.end()) {
+        most = std::max(most, external->call->scratch_bytes());
+      }
+    }
+  }
+  return most;
 }
 
 namespace {
@@ -449,10 +461,6 @@ std::expected<StepScoped, KernelFailure> PlanStepScoped(const LaunchContext& lau
                                                         std::span<const std::size_t> cuts) {
   StepScoped out;
   if (!StepScopedEnabled()) return out;
-  // A plan with lane steps gets none: a lane step can run on the stream
-  // (outside a region, or on a context with fewer lanes), drawing scratch
-  // PlanScratch does not count, which the region could not stay above.
-  if (std::ranges::any_of(plan.steps, [](const PlanStep& s) { return s.lane != 0; })) return out;
   struct Open {
     ScopedKey key;
     std::size_t part = 0;
@@ -475,7 +483,9 @@ std::expected<StepScoped, KernelFailure> PlanStepScoped(const LaunchContext& lau
     }
     while (skip < skipped.size() && skipped[skip] < i) ++skip;
     if (skip < skipped.size() && skipped[skip] == i) continue;
-    if (step.lane != 0 || step.nodes.size() != 1) continue;
+    const bool in_region = std::ranges::any_of(
+        plan.regions, [i](const GraphPlan::Region& r) { return i >= r.first && i <= r.last; });
+    if (in_region || step.lane != 0 || step.nodes.size() != 1) continue;
     const ScopedKeyOf key_of = ScopedKeyFor(step.implementation);
     if (key_of == nullptr) continue;
     const std::optional<ScopedKey> key = key_of(launch, step.nodes[0]);
@@ -523,18 +533,17 @@ std::size_t BoundGraph::scoped_steps() const {
       std::ranges::count_if(steps_, [](const Step& s) { return s.scoped.bytes != 0; }));
 }
 
-std::expected<BoundGraph, KernelFailure> BoundGraph::Bind(const execution::Registry& registry,
-                                                          const GraphPlan& plan,
-                                                          std::span<const SelectedNode> selected,
-                                                          SelectedLaunch* native,
-                                                          SelectedWorkspace scratch) {
-  return BindImpl(registry, plan, selected, native, scratch, false);
+std::expected<BoundGraph, KernelFailure> BoundGraph::Bind(
+    const execution::Registry& registry, const GraphPlan& plan,
+    std::span<const SelectedNode> selected, SelectedLaunch* native, SelectedWorkspace scratch,
+    std::span<const SelectedWorkspace> lane_workspaces) {
+  return BindImpl(registry, plan, selected, native, scratch, lane_workspaces, false);
 }
 
 std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
     const execution::Registry& registry, const GraphPlan& plan,
     std::span<const SelectedNode> selected, SelectedLaunch* native, SelectedWorkspace scratch,
-    bool routed) {
+    std::span<const SelectedWorkspace> lane_workspaces, bool routed) {
   const std::vector<execution::Choice> choices = plan.Choices();
   const auto built = execution::Plan::Build(registry, choices);
   if (!built) {
@@ -566,15 +575,28 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
     if (external != selected.end()) {
       if (external->call->route() && !routed)
         return Rejected("routed selected calls require a segmented owned program");
-      if (native == nullptr || native->owner() != external->call->owner() || planned.lane != 0 ||
-          external->implementation != &implementation ||
-          std::ranges::any_of(plan.regions,
-                              [i](const auto& r) { return i >= r.first && i <= r.last; }))
-        return Rejected("a selected-source call has foreign binding or concurrent lanes");
-      auto call = external->call->Bind(implementation, *native, scratch);
+      if (native == nullptr || native->owner() != external->call->owner() ||
+          external->implementation != &implementation)
+        return Rejected("a selected-source call has foreign binding");
+      if (planned.lane != 0 && !external->call->lane_safe())
+        return Rejected("a selected-source call is not lane-safe");
+      SelectedWorkspace call_scratch = scratch;
+      if (planned.lane != 0) {
+        if (planned.lane <= lane_workspaces.size()) {
+          call_scratch = lane_workspaces[planned.lane - 1];
+        } else if (external->call->scratch_bytes() > 0) {
+          return Rejected("a selected-source call is on a lane without workspace");
+        } else {
+          call_scratch = {};
+        }
+      }
+      auto call = external->call->Bind(implementation, *native, call_scratch);
       if (!call) return std::unexpected(call.error());
-      steps.push_back(
-          {.kernel = std::move(*call), .nodes = planned.nodes, .lane = 0, .scoped = {}});
+      steps.push_back({.kernel = std::move(*call),
+                       .nodes = planned.nodes,
+                       .extra_writes = external->extra_outputs,
+                       .lane = planned.lane,
+                       .scoped = {}});
       continue;
     }
     const auto cached = std::ranges::find(wrappers, &implementation, &CachedWrapper::first);
@@ -594,8 +616,11 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
         return Rejected(std::format("step {} ({}): {}{}", i, kernel->name(), checked.error().detail,
                                     Describe(planned.nodes)));
       }
-      steps.push_back(
-          {.kernel = *kernel, .nodes = planned.nodes, .lane = planned.lane, .scoped = {}});
+      steps.push_back({.kernel = *kernel,
+                       .nodes = planned.nodes,
+                       .extra_writes = {},
+                       .lane = planned.lane,
+                       .scoped = {}});
       if (cached == wrappers.end()) wrappers.emplace_back(&implementation, steps.size() - 1);
       continue;
     }
@@ -616,8 +641,11 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
       return Rejected(std::format("step {} ({}) borrows cuBLAS but is on lane {}", i,
                                   kernel->name(), planned.lane));
     }
-    steps.push_back(
-        {.kernel = *kernel, .nodes = planned.nodes, .lane = planned.lane, .scoped = {}});
+    steps.push_back({.kernel = *kernel,
+                     .nodes = planned.nodes,
+                     .extra_writes = {},
+                     .lane = planned.lane,
+                     .scoped = {}});
     if (cached == wrappers.end()) wrappers.emplace_back(&implementation, steps.size() - 1);
   }
   BoundGraph result(std::move(*bound), std::move(steps), plan.regions);
@@ -648,7 +676,7 @@ std::expected<void, KernelFailure> BoundGraph::RunStep(LaunchContext& launch, st
   if (const auto* rms = std::get_if<RmsNormMulKernel>(&step.kernel)) {
     ran = rms->Run(launch, step.nodes[0], step.nodes[1]);
   } else if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&step.kernel)) {
-    ran = (*native)->Run(launch.native_stream());
+    ran = (*native)->Run(launch.active_stream());
   } else if (step.scoped.bytes != 0) {
     launch.SetScoped(step.scoped);
     ran = std::get<Kernel>(step.kernel).Run(launch, step.nodes);
@@ -675,7 +703,7 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
           .error = KernelError::kUnknown,
           .detail = "first attention diagnostic requires an eager single-stream graph"});
   }
-  if (!regions_.empty() && launch.lanes() >= kMaxLanes) {
+  if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_) {
     return RunLanes(launch);
   }
   for (std::size_t i = 0; i < steps_.size(); ++i) {
@@ -687,7 +715,7 @@ std::expected<void, KernelFailure> BoundGraph::Run(LaunchContext& launch) const 
 std::expected<void, KernelFailure> BoundGraph::RunSkipping(
     LaunchContext& launch, std::span<const std::size_t> skip) const {
   if (routed_) return Rejected("routed graph cannot run through the whole-step entry");
-  if (!regions_.empty() && launch.lanes() >= kMaxLanes)
+  if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_)
     return Rejected("a graph with lanes runs whole");
   std::size_t at = 0;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
@@ -704,7 +732,7 @@ std::expected<void, KernelFailure> BoundGraph::RunRange(LaunchContext& launch, s
                                                         std::size_t end) const {
   if (!routed_ || first > end || end > steps_.size())
     return Rejected("invalid owned routed segment");
-  if (!regions_.empty() && launch.lanes() >= kMaxLanes) {
+  if (!regions_.empty() && max_lane_ > 0 && launch.lanes() >= max_lane_) {
     return RunLanesRange(launch, first, end);
   }
   for (auto i = first; i != end; ++i)
@@ -724,7 +752,8 @@ std::expected<void, KernelFailure> BoundGraph::RunLanes(LaunchContext& launch) c
 std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& launch,
                                                              std::size_t first,
                                                              std::size_t end) const {
-  constexpr std::size_t kLanes = LaneOrder::kLanes;
+  const std::uint8_t lane_limit =
+      std::min<std::uint8_t>(max_lane_, static_cast<std::uint8_t>(LaneOrder::kLanes - 1));
   LaneOrder order;
   std::size_t region = 0;
   while (region < regions_.size() && regions_[region].last < first) {
@@ -749,7 +778,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
   // capture requires, whether or not it ran anything).
   const auto close = [&]() -> std::expected<void, KernelFailure> {
     std::expected<void, KernelFailure> joined;
-    for (std::uint8_t lane = 1; lane < kLanes; ++lane) {
+    for (std::uint8_t lane = 1; lane <= lane_limit; ++lane) {
       auto r = wait(0, lane);
       if (!r && (joined || r.error().error == KernelError::kUnknown)) {
         joined = r;
@@ -764,7 +793,7 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
   // tensors take, are the stream's until it opens.
   const auto fork = [&]() -> std::expected<void, KernelFailure> {
     open = true;
-    for (std::uint8_t lane = 1; lane < kLanes; ++lane) {
+    for (std::uint8_t lane = 1; lane <= lane_limit; ++lane) {
       if (auto r = wait(lane, 0); !r) {
         return r;
       }
@@ -783,6 +812,11 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
         if (src != nullptr) {
           reads.push_back(storage(src));
         }
+      }
+    }
+    for (const ggml_tensor* extra : step.extra_writes) {
+      if (extra != nullptr) {
+        writes.push_back(storage(extra));
       }
     }
   };

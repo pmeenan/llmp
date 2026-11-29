@@ -81,6 +81,7 @@ Outputs Builder::Emit(OpKey key, const ParamBytes& params, std::span<const Tenso
   node.nsrc = static_cast<std::uint8_t>(sources.size());
   node.component = component_;
   node.batch = batch_;
+  node.branch = IsLeaf(key.op) ? std::uint8_t{0} : branch_;
   const NodeId id{static_cast<std::uint32_t>(graph_.nodes_.size())};
   Outputs outs;
   for (std::size_t i = 0; i < inferred->nout; ++i) {

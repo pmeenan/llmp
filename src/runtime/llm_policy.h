@@ -24,6 +24,9 @@ struct LlmSourceCapabilities {
   model::Batching batching;
   std::uint32_t context = 0, max_rows = 0;
   bool indexed_masks = false;
+  // True when a stage has parallel-branch components (e.g. ffn.moe with a
+  // shared expert, hidden > 0) that overlap across lanes even at C1.
+  bool parallel_branches = false;
 };
 
 struct LlmPolicyRequest {

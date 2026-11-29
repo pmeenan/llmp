@@ -91,6 +91,29 @@ TEST(LlmServingPolicyTest, DisablingLanesRemovesTheirActualWorkspace) {
   EXPECT_EQ(policy->lanes().count, 0U);
 }
 
+TEST(LlmServingPolicyTest, ParallelBranchesEnableLanesAtAllSegmentCounts) {
+  auto source = Source();
+  source.parallel_branches = true;
+  auto request = Request();
+  request.wave_lanes = false;
+  // C4 (max_segments > 1) without wave_lanes gets 1 secondary lane (2 total streams).
+  const auto multi = rt::LlmServingPolicy::Resolve(source, kBackend, request);
+  ASSERT_TRUE(multi) << multi.error();
+  EXPECT_EQ(multi->lanes().count, 1U);
+  // C1 (owners_alone -> max_segments == 1) also gets 1 secondary lane (2 total streams).
+  request.owners_alone = true;
+  const auto solo = rt::LlmServingPolicy::Resolve(source, kBackend, request);
+  ASSERT_TRUE(solo) << solo.error();
+  EXPECT_EQ(solo->batching().max_segments, 1U);
+  EXPECT_EQ(solo->lanes().count, 1U);
+  // With wave_lanes at max_segments > 1, full owner_lanes (4) is preserved.
+  request.owners_alone = false;
+  request.wave_lanes = true;
+  const auto wave = rt::LlmServingPolicy::Resolve(source, kBackend, request);
+  ASSERT_TRUE(wave) << wave.error();
+  EXPECT_EQ(wave->lanes().count, kBackend.owner_lanes);
+}
+
 TEST(LlmServingPolicyTest, ASettingCannotSupplyAbsentBackendSupport) {
   auto backend = kBackend;
   backend.owner_lanes = 0;

@@ -757,7 +757,8 @@ std::expected<StepPlan, PlanFailure> Plan(ir::Graph primitive, const execution::
   // artifacts imported before WeightRole::f32_read) to the front of the step
   // list so they do not sit between adjacent norm/residual/convert steps and
   // block post-plan fusion (NormAddNorm, ParallelPostNorm, RmsNormMulF16).
-  if (options.lanes.empty() && !steps.empty()) {
+  std::vector<bool> hoisted;
+  if (!steps.empty()) {
     const std::vector<bool> written_roots = WrittenRoots(graph);
     auto is_small_weight_convert = [&](const Selected& s) {
       if (s.nodes.size() != 1) return false;
@@ -774,7 +775,13 @@ std::expected<StepPlan, PlanFailure> Plan(ir::Graph primitive, const execution::
       constexpr std::uint64_t kMaxHoistBytes = 65536;
       return RootBytes(out_desc).value_or(kMaxHoistBytes + 1) <= kMaxHoistBytes;
     };
-    std::ranges::stable_partition(steps, is_small_weight_convert);
+    const auto hoisted_end = std::ranges::stable_partition(steps, is_small_weight_convert).begin();
+    if (hoisted_end != steps.begin()) {
+      hoisted.assign(graph.nodes().size(), false);
+      for (auto it = steps.begin(); it != hoisted_end; ++it) {
+        hoisted[it->nodes[0].v] = true;
+      }
+    }
   }
   // Lane tags follow the primitive nodes into what stands for them.
   LaneTags tags;
@@ -794,6 +801,7 @@ std::expected<StepPlan, PlanFailure> Plan(ir::Graph primitive, const execution::
       }
     }
     for (std::uint32_t j = 0; j < from.size(); ++j) {
+      if (j < hoisted.size() && hoisted[j]) continue;
       const NodeId fn = from[j];
       if (fn.valid() && fn.v < lane_lut.size() && has_lane[fn.v]) {
         tags.emplace_back(NodeId{j}, lane_lut[fn.v]);

@@ -654,27 +654,47 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
   planner::LaneTags lane_tags;
   if (Backend().lanes.count != 0 &&
       (shape.phase == planner::Phase::kDecode || shape.phase == planner::Phase::kVerify ||
-       shape.phase == planner::Phase::kDraft) &&
-      shape.segments.size() > 1) {
+       shape.phase == planner::Phase::kDraft)) {
     std::uint32_t region = 0;
     std::uint16_t last_component = components::kFrameworkComponent;
+    bool in_branch_region = false;
+    std::uint16_t last_branch_component = components::kFrameworkComponent;
+    constexpr std::uint32_t kMaxBranchOverlapRows = 16;
+    const bool allow_branch_lanes = shape.rows() <= kMaxBranchOverlapRows;
     for (std::uint32_t i = 0; i < step->graph.nodes().size(); ++i) {
       const auto& node = step->graph.nodes()[i];
       if (node.component == components::kFrameworkComponent) continue;
-      if (node.batch == ir::Batch::kPerOwner && node.nout > 0) {
+      if (shape.segments.size() > 1 && node.batch == ir::Batch::kPerOwner && node.nout > 0) {
         const auto segment = step->graph.tensor(node.out[0]).segment;
         if (segment != ir::kJoinedSegment) {
           if (node.component != last_component) {
             ++region;
             last_component = node.component;
           }
+          in_branch_region = false;
           lane_tags.emplace_back(
               ir::NodeId{i},
               planner::LaneTag{
                   .lane = static_cast<std::uint8_t>((segment % Backend().lanes.count) + 1),
                   .region = region,
               });
+          continue;
         }
+      }
+      if (allow_branch_lanes && node.batch == ir::Batch::kJoined && node.branch != 0) {
+        if (!in_branch_region || node.component != last_branch_component) {
+          ++region;
+          in_branch_region = true;
+          last_branch_component = node.component;
+          last_component = components::kFrameworkComponent;
+        }
+        const std::uint8_t lane =
+            node.branch == 1
+                ? std::uint8_t{0}
+                : static_cast<std::uint8_t>(((node.branch - 2) % Backend().lanes.count) + 1);
+        lane_tags.emplace_back(ir::NodeId{i}, planner::LaneTag{.lane = lane, .region = region});
+      } else if (!ir::IsLeaf(node.key.op) && node.batch == ir::Batch::kJoined && node.branch == 0) {
+        in_branch_region = false;
       }
     }
   }

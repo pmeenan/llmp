@@ -189,11 +189,18 @@ class LaunchContext {
   }
   // Where the next Run launches: 0, the context's stream, or a lane.
   void SelectLane(std::uint32_t lane);
+  std::uint32_t active_lane() const { return active_; }
+  void* StreamOf(std::uint32_t lane) const;
+  providers::NativeStream active_stream() const {
+    return providers::NativeStream{StreamOf(active_)};
+  }
   // Makes `waiter`'s stream wait for what `on`'s stream has queued so far
   // (0 is the context's stream).
   std::expected<void, KernelFailure> LaneWait(std::uint32_t waiter, std::uint32_t on);
   // The scratch a run on `lane` may draw.
   base::Bytes scratch_size(std::uint32_t lane) const;
+  // The workspace slice reserved for `lane` (0: the main stream's pool).
+  Workspace lane_workspace(std::uint32_t lane) const;
   // Where the next Run's scratch starts: the selected lane's pool, which
   // for a lane is carved from the workspace's end, not its base.
   std::uint64_t scratch_base() const;
@@ -290,7 +297,6 @@ class LaunchContext {
   void ReleaseLanes();
   ggml_backend_cuda_context* ActiveContext();
   WorkspacePool& ActivePool();
-  void* StreamOf(std::uint32_t lane) const;
 
   struct Lane;
   std::expected<void, KernelFailure> BeginCapture();

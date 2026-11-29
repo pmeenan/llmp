@@ -103,12 +103,15 @@ std::expected<StepScoped, KernelFailure> ScopedOf(const LaunchContext& launch,
 }
 
 // Where the buffers start in the stream's pool: above the steps' pool
-// scratch and every selected-source call's (which is then bound to the pool
-// below them, not its whole range).
-std::uint64_t ScopedBaseOf(const LoweredStep& lowered, std::uint64_t scratch) {
+// scratch (including any lane scratch for single-stream fallback) and every
+// selected-source call's (which is then bound to the pool below them, not
+// its whole range).
+std::uint64_t ScopedBaseOf(const LoweredStep& lowered, std::uint64_t scratch,
+                           std::uint64_t lane_scratch) {
+  std::uint64_t base = scratch + lane_scratch;
   for (const auto& selected : lowered.selected)
-    scratch = std::max(scratch, selected.call->scratch_bytes());
-  return StepScopedBase(scratch);
+    base = std::max(base, selected.call->scratch_bytes());
+  return StepScopedBase(base);
 }
 
 }  // namespace
@@ -248,7 +251,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
           .detail = std::format("the step's scratch ({} bytes) exceeds the pool ({} bytes)",
                                 *scratch, context.scratch_size(0).value())});
     }
-    auto lane = PlanLaneScratch(context, plan);
+    auto lane = PlanLaneScratch(context, plan, lowered_.selected);
     if (!lane) return std::unexpected(Failure(lane.error()));
     if (*lane > context.scratch_size(1).value()) {
       return std::unexpected(
@@ -260,13 +263,19 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     // then bound below them); otherwise each step derives its own.
     auto scoped = ScopedOf(context, lowered_);
     if (!scoped) return std::unexpected(Failure(scoped.error()));
-    const std::uint64_t scoped_base = ScopedBaseOf(lowered_, *scratch);
+    const std::uint64_t scoped_base = ScopedBaseOf(lowered_, *scratch, *lane);
     const bool scope =
         scoped->buffers != 0 && scoped_base + scoped->bytes <= context.scratch_size(0).value();
+    std::array<SelectedWorkspace, kMaxLanes> lane_ws{};
+    const std::uint32_t n_lanes = std::min<std::uint32_t>(context.lanes(), kMaxLanes);
+    for (std::uint32_t l = 1; l <= n_lanes; ++l) {
+      const auto w = context.lane_workspace(l);
+      lane_ws[l - 1] = {.base = w.base, .bytes = w.size.value()};
+    }
     auto bound = BoundGraph::BindImpl(
         registry_, plan, lowered_.selected, (*launch_)->selected(),
         {context.workspace().base, scope ? scoped_base : context.scratch_size(0).value()},
-        !lowered_.routing.empty());
+        std::span(lane_ws).first(n_lanes), !lowered_.routing.empty());
     if (!bound) return std::unexpected(Failure(bound.error()));
     if (scope)
       if (auto given = bound->Scope(*scoped, context.workspace().base + scoped_base, scoped_base);
@@ -949,9 +958,12 @@ kernels::StepBackend GgmlBackend::PlainBackend() {
           .lanes = options_.lanes,
           .on_stream =
               [this](std::string_view implementation) {
-                // Selected native calls share the backend's stream and serial
-                // scratch. Independent GGML calls retain declared lane support.
-                if (options_.selected && options_.selected->Owns(implementation)) return true;
+                // Non-lane-safe selected native calls (cuBLAS / GEMM / routed)
+                // stay on the main stream; lane-safe decode calls may run on
+                // concurrent lanes with per-lane workspace slices.
+                if (options_.selected && options_.selected->Owns(implementation)) {
+                  return !options_.selected->LaneSafe(implementation);
+                }
                 const execution::Capability* c = CapabilityOf(implementation);
                 return UsesCublas(implementation) ||
                        (c != nullptr && c->group == CapabilityOf("ggml.mul_mat.cublas")->group);
@@ -1016,6 +1028,14 @@ std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> GgmlBackend::La
     if (lane_scratch_ == 0) return std::unexpected("the backend's lanes were not sized");
     auto configured = (*context)->ConfigureLanes(options_.lanes.count, base::Bytes(lane_scratch_));
     if (!configured) return std::unexpected(configured.error().detail);
+    if (selected) {
+      std::vector<providers::NativeStream> lane_streams;
+      lane_streams.reserve(options_.lanes.count);
+      for (std::uint32_t l = 1; l <= options_.lanes.count; ++l) {
+        lane_streams.push_back(providers::NativeStream{(*context)->StreamOf(l)});
+      }
+      selected->SetLaneStreams(lane_streams);
+    }
   }
   if (declaration_) {
     if (auto ready = declaration_->Ready(); !ready) return std::unexpected(ready.error());
@@ -1076,7 +1096,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::L
   std::uint64_t private_pool = *scratch;
   std::uint64_t lane_scratch = 0;
   if (!lowered->plan.regions.empty()) {
-    auto lane = PlanLaneScratch(*measuring_, lowered->plan);
+    auto lane = PlanLaneScratch(*measuring_, lowered->plan, lowered->selected);
     if (!lane) return std::unexpected(lane.error().detail);
     // This work uses the lane slices carved from the launch pool's tail,
     // which the runner sizes from the widest need it measured (SizeLanes)
@@ -1092,7 +1112,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::L
   auto scoped = ScopedOf(*measuring_, *lowered);
   if (!scoped) return std::unexpected(scoped.error().detail);
   if (scoped->buffers != 0) {
-    const std::uint64_t scoped_end = ScopedBaseOf(*lowered, *scratch) + scoped->bytes;
+    const std::uint64_t scoped_end = ScopedBaseOf(*lowered, *scratch, lane_scratch) + scoped->bytes;
     pool = std::max(pool, scoped_end);
     private_pool = std::max(private_pool, scoped_end);
   }

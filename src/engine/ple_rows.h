@@ -131,6 +131,15 @@ constexpr bool RowPagingPays(std::uint64_t table_bytes, std::uint64_t lookups,
   return table_bytes > cost;
 }
 
+// Whether keeping an artifact's row-addressable table resident in cataloged
+// evictable VMM fits comfortably in the node's memory budget (up to 2/3 of
+// node_budget, leaving >= 1/3 for KV/activations/workspace).
+constexpr bool RowTableFitsResident(std::uint64_t owner_bytes, std::uint64_t node_budget) {
+  if (node_budget == 0) return false;
+  const std::uint64_t cap = ((node_budget / 3U) * 2U) + (((node_budget % 3U) * 2U) / 3U);
+  return owner_bytes <= cap;
+}
+
 // How long ReadPleRows waits for reads that make no progress.
 inline constexpr std::chrono::milliseconds kPleStall{30000};
 
