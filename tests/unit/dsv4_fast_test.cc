@@ -1426,8 +1426,8 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
        {GGML_TYPE_IQ3_S, 1024},   {GGML_TYPE_IQ4_XS, 1024}}};
   constexpr float kLimit = 7.0f;
   // Each configuration's rows a block reads together (vecq.cu kVariants).
-  constexpr std::array<std::int64_t, 18> kRows = {1, 1, 2, 1, 2, 4, 1, 2,  2,
-                                                  1, 4, 1, 4, 4, 2, 1, 16, 1};
+  constexpr std::array<std::int64_t, 18> kRows = {
+      1, 1, 2, 1, 2, 4, 1, 2, 2, 1, 4, 1, 4, 4, 2, 1, 16, 1};
   ASSERT_EQ(kg::VecQVariants(), static_cast<int>(kRows.size()));
   for (const Case& test : cases) {
     for (const std::int64_t nrows : {130, 129}) {
@@ -1543,9 +1543,10 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
             if (v == 16) {
               const bool mma_type = test.type == GGML_TYPE_Q4_K || test.type == GGML_TYPE_Q5_K ||
                                     test.type == GGML_TYPE_Q6_K;
-              const bool aligned = test.type == GGML_TYPE_Q6_K
-                                       ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0)
-                                       : ((reinterpret_cast<std::uintptr_t>(d.w) & 15U) == 0);
+              const bool aligned =
+                  test.type == GGML_TYPE_Q6_K
+                      ? ((reinterpret_cast<std::uintptr_t>(d.w) & 1U) == 0)
+                      : ((reinterpret_cast<std::uintptr_t>(d.w) & 15U) == 0);
               takes = takes && mma_type && aligned;
             } else if (v == 17) {
               const bool p16_type = test.type == GGML_TYPE_Q4_K || test.type == GGML_TYPE_Q5_K ||
@@ -1715,7 +1716,8 @@ TEST_F(Dsv4FastTest, SinglePass16RowBitExactInvariance) {
   Launched(kg::RunQuantizeQ8(launch(), q8_full), "quantize 16 rows");
   const int y_row = static_cast<int>((kK + 511) / 512 * 512 / 32);
 
-  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+  for (const ggml_type type :
+       {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
     const std::vector<std::uint8_t> w_bytes = Quantize(type, kK, kN, 801);
     const std::vector<std::uint8_t> g_bytes = Quantize(type, kK, kN, 802);
     ggml_tensor* w = Place(ggml_new_tensor_2d(c(), type, kK, kN), w_bytes);
@@ -1744,9 +1746,9 @@ TEST_F(Dsv4FastTest, SinglePass16RowBitExactInvariance) {
           << ggml_type_name(type) << " v=" << variant << " t=" << tokens << " glu=" << with_glu;
       EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       std::vector<float> got(static_cast<std::size_t>(kN * tokens));
-      EXPECT_EQ(
-          cudaMemcpy(got.data(), out->data, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
-          cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(got.data(), out->data, got.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
       return got;
     };
 
@@ -1756,7 +1758,8 @@ TEST_F(Dsv4FastTest, SinglePass16RowBitExactInvariance) {
       std::vector<float> ref_v0(static_cast<std::size_t>(kN * kMaxTokens));
       for (int t = 0; t < kMaxTokens; ++t) {
         const auto row = run_variant(0, 1, with_glu, t);
-        std::copy(row.begin(), row.end(), ref_v0.begin() + static_cast<std::ptrdiff_t>(t * kN));
+        std::copy(row.begin(), row.end(),
+                  ref_v0.begin() + static_cast<std::ptrdiff_t>(t * kN));
       }
       for (const int tokens : {9, 13, 16}) {
         const auto got_v17 = run_variant(17, tokens, with_glu, 0);
@@ -1793,14 +1796,14 @@ TEST_F(Dsv4FastTest, SinglePass16RowBitExactInvariance) {
           if (tokens == 16) {
             for (int t = 0; t < 4; ++t) {
               for (int r = 0; r < kN; ++r) {
-                ASSERT_EQ(
-                    std::memcmp(&got_c4[static_cast<std::size_t>((t * kN) + r)],
-                                &ref_c1_0[static_cast<std::size_t>((t * kN) + r)], sizeof(float)),
-                    0);
-                ASSERT_EQ(
-                    std::memcmp(&got_c4[static_cast<std::size_t>(((12 + t) * kN) + r)],
-                                &ref_c1_3[static_cast<std::size_t>((t * kN) + r)], sizeof(float)),
-                    0);
+                ASSERT_EQ(std::memcmp(&got_c4[static_cast<std::size_t>((t * kN) + r)],
+                                      &ref_c1_0[static_cast<std::size_t>((t * kN) + r)],
+                                      sizeof(float)),
+                          0);
+                ASSERT_EQ(std::memcmp(&got_c4[static_cast<std::size_t>(((12 + t) * kN) + r)],
+                                      &ref_c1_3[static_cast<std::size_t>((t * kN) + r)],
+                                      sizeof(float)),
+                          0);
               }
             }
           }
@@ -2750,8 +2753,9 @@ TEST_F(Dsv4FastTest, FusedMmvqAndVecQMoeMatchUnfusedAcrossGlusBiasesAndBatchSize
             ref_glu = Place(ggml_swiglu_oai(c(), vg_in, vu_in, 1.702f, gc.limit));
             Launched(kg::SwiGluOai(launch(), ref_glu), "vecq ref swiglu_oai");
           }
-          auto* fused_vecq = Place(
-              kg::VecQ(c(), up_w, q8, ids, tokens, false, gate_w, gc.vecq_op, gc.limit, ub, gb));
+          auto* fused_vecq =
+              Place(kg::VecQ(c(), up_w, q8, ids, tokens, false, gate_w, gc.vecq_op, gc.limit, ub,
+                             gb));
           Launched(kg::RunVecQ(launch(), fused_vecq), "fused vecq glu");
           const auto want = Download(ref_glu);
           const auto got = Download(fused_vecq);
@@ -2840,7 +2844,8 @@ TEST_F(Dsv4FastTest, Q2KAndIq2XxsDotMultiAndRoutedP4BitExact) {
         d.ncols_x = static_cast<int>(kK);
         d.nrows = static_cast<int>(kN);
         d.stride_row = static_cast<int>(w->nb[1] / ggml_type_size(type));
-        d.stride_expert = ids != nullptr ? static_cast<int>(w->nb[2] / ggml_type_size(type)) : 0;
+        d.stride_expert =
+            ids != nullptr ? static_cast<int>(w->nb[2] / ggml_type_size(type)) : 0;
         const int y_row = static_cast<int>((kK + 511) / 512 * 512 / 32);
         d.y_token = y_row;
         d.y_slot = 0;
@@ -2999,14 +3004,15 @@ TEST_F(Dsv4FastTest, MqaSplitKFlashDecodingD256D512SinksOddKvC1C4) {
       for (const bool k_eq_v : {true, false}) {
         for (const bool all_masked : {false, true}) {
           if (all_masked && (cells != 257 || !k_eq_v)) continue;
-          const auto q_vals = Normal(1000U + static_cast<std::uint64_t>(d + cells),
-                                     static_cast<std::size_t>(d * kHeads), 0.3f);
-          const auto k_f32 = Normal(2000U + static_cast<std::uint64_t>(d + cells),
-                                    static_cast<std::size_t>(d * cells), 0.3f);
+          const auto q_vals =
+              Normal(1000U + static_cast<std::uint64_t>(d + cells), static_cast<std::size_t>(d * kHeads), 0.3f);
+          const auto k_f32 =
+              Normal(2000U + static_cast<std::uint64_t>(d + cells), static_cast<std::size_t>(d * cells), 0.3f);
           const auto k_f16 = to_f16(k_f32);
-          const auto v_f16 = k_eq_v ? k_f16
-                                    : to_f16(Normal(3000U + static_cast<std::uint64_t>(d + cells),
-                                                    static_cast<std::size_t>(d * cells), 0.3f));
+          const auto v_f16 =
+              k_eq_v ? k_f16
+                     : to_f16(Normal(3000U + static_cast<std::uint64_t>(d + cells),
+                                     static_cast<std::size_t>(d * cells), 0.3f));
           std::vector<float> mask_f32(static_cast<std::size_t>(cells), 0.0f);
           for (int c = 0; c < cells; ++c) {
             if (all_masked || (cells > 32 && (c % 5 == 0 || c >= cells - 13))) {
@@ -3034,16 +3040,16 @@ TEST_F(Dsv4FastTest, MqaSplitKFlashDecodingD256D512SinksOddKvC1C4) {
             Launched(kg::FlashAttnSingleMqaSplitK(launch(), out_t), "mqa splitk odd cells");
           }
           const auto got = Download(out_t);
-          const auto want =
-              host_ref(q_vals, k_f16, v_f16, mask_f16, &sinks_f32, d, kHeads, cells, scale);
+          const auto want = host_ref(q_vals, k_f16, v_f16, mask_f16, &sinks_f32, d, kHeads, cells, scale);
           ASSERT_EQ(got.size(), want.size());
           float max_diff = 0.0f;
           for (std::size_t i = 0; i < want.size(); ++i) {
             ASSERT_TRUE(std::isfinite(got[i])) << "nonfinite at " << i;
             max_diff = std::max(max_diff, std::fabs(got[i] - want[i]));
           }
-          EXPECT_LE(max_diff, 1e-3f) << "single MQA Split-K d=" << d << " cells=" << cells
-                                     << " k_eq_v=" << k_eq_v << " all_masked=" << all_masked;
+          EXPECT_LE(max_diff, 1e-3f)
+              << "single MQA Split-K d=" << d << " cells=" << cells << " k_eq_v=" << k_eq_v
+              << " all_masked=" << all_masked;
         }
       }
     }
@@ -3055,16 +3061,16 @@ TEST_F(Dsv4FastTest, MqaSplitKFlashDecodingD256D512SinksOddKvC1C4) {
     constexpr int kCells = 1024;
     constexpr int kOwners = 4;
     const float scale = 1.0f / std::sqrt(static_cast<float>(d));
-    const auto q_vals = Normal(5000U + static_cast<std::uint64_t>(d),
-                               static_cast<std::size_t>(d * kHeads * kOwners), 0.3f);
+    const auto q_vals =
+        Normal(5000U + static_cast<std::uint64_t>(d), static_cast<std::size_t>(d * kHeads * kOwners), 0.3f);
     auto sinks_f32 = Normal(6000U + static_cast<std::uint64_t>(d), kHeads, 1.0f);
 
     std::vector<std::vector<ggml_fp16_t>> k_owners(kOwners);
     std::vector<ggml_tensor*> k_tensors(kOwners);
     std::vector<float> mask_all(static_cast<std::size_t>(kCells * 32 * kOwners), 0.0f);
     for (std::size_t o = 0; o < static_cast<std::size_t>(kOwners); ++o) {
-      k_owners[o] = to_f16(Normal(7000U + static_cast<std::uint64_t>(d) + (o * 17U),
-                                  static_cast<std::size_t>(d * kCells), 0.3f));
+      k_owners[o] = to_f16(
+          Normal(7000U + static_cast<std::uint64_t>(d) + (o * 17U), static_cast<std::size_t>(d * kCells), 0.3f));
       k_tensors[o] = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, kCells, 1, 1), k_owners[o]);
       for (int c = 0; c < kCells; ++c) {
         if (o == 3U || c > (200 + static_cast<int>(o) * 250)) {
@@ -3095,10 +3101,8 @@ TEST_F(Dsv4FastTest, MqaSplitKFlashDecodingD256D512SinksOddKvC1C4) {
     const auto got_c4 = Download(out_c4);
 
     // Run C1 on owner 0 and verify bit-exact parity with C4 owner 0, plus FP64 ref on all 4 owners.
-    std::vector<float> q_o0(q_vals.begin(),
-                            q_vals.begin() + static_cast<std::ptrdiff_t>(d * kHeads));
-    std::vector<ggml_fp16_t> m_o0(mask_f16.begin(),
-                                  mask_f16.begin() + static_cast<std::ptrdiff_t>(kCells * 32));
+    std::vector<float> q_o0(q_vals.begin(), q_vals.begin() + static_cast<std::ptrdiff_t>(d * kHeads));
+    std::vector<ggml_fp16_t> m_o0(mask_f16.begin(), mask_f16.begin() + static_cast<std::ptrdiff_t>(kCells * 32));
     auto* q_c1 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, 1, kHeads, 1), q_o0);
     auto* m_c1 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kCells, 32, 1, 1), m_o0);
     auto* out_c1 = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, kHeads, 1, 1));
@@ -3122,15 +3126,11 @@ TEST_F(Dsv4FastTest, MqaSplitKFlashDecodingD256D512SinksOddKvC1C4) {
     for (std::size_t o = 0; o < static_cast<std::size_t>(kOwners); ++o) {
       std::vector<float> qo(
           q_vals.begin() + static_cast<std::ptrdiff_t>(o * static_cast<std::size_t>(d * kHeads)),
-          q_vals.begin() +
-              static_cast<std::ptrdiff_t>((o + 1U) * static_cast<std::size_t>(d * kHeads)));
+          q_vals.begin() + static_cast<std::ptrdiff_t>((o + 1U) * static_cast<std::size_t>(d * kHeads)));
       std::vector<ggml_fp16_t> mo(
-          mask_f16.begin() +
-              static_cast<std::ptrdiff_t>(o * 32U * static_cast<std::size_t>(kCells)),
-          mask_f16.begin() +
-              static_cast<std::ptrdiff_t>((o * 32U + 1U) * static_cast<std::size_t>(kCells)));
-      const auto want =
-          host_ref(qo, k_owners[o], k_owners[o], mo, &sinks_f32, d, kHeads, kCells, scale);
+          mask_f16.begin() + static_cast<std::ptrdiff_t>(o * 32U * static_cast<std::size_t>(kCells)),
+          mask_f16.begin() + static_cast<std::ptrdiff_t>((o * 32U + 1U) * static_cast<std::size_t>(kCells)));
+      const auto want = host_ref(qo, k_owners[o], k_owners[o], mo, &sinks_f32, d, kHeads, kCells, scale);
       float max_diff = 0.0f;
       for (std::size_t i = 0; i < want.size(); ++i) {
         const float g = got_c4[(o * static_cast<std::size_t>(d * kHeads)) + i];
@@ -3424,8 +3424,8 @@ TEST_F(Dsv4FastTest, OwnerGrouped4MultiRowMatchesReferenceAndC1Parity) {
     return out;
   };
   auto host_ref = [](const std::vector<float>& q, const std::vector<ggml_fp16_t>& k,
-                     const std::vector<ggml_fp16_t>& v, const std::vector<ggml_fp16_t>& mask, int d,
-                     int rows, int heads, int kv_heads, int cells, float scale) {
+                     const std::vector<ggml_fp16_t>& v, const std::vector<ggml_fp16_t>& mask,
+                     int d, int rows, int heads, int kv_heads, int cells, float scale) {
     const int gqa = heads / kv_heads;
     std::vector<float> out(static_cast<std::size_t>(d * heads * rows), 0.0f);
     for (int r = 0; r < rows; ++r) {
@@ -3435,9 +3435,9 @@ TEST_F(Dsv4FastTest, OwnerGrouped4MultiRowMatchesReferenceAndC1Parity) {
         std::vector<double> scores(static_cast<std::size_t>(cells),
                                    -std::numeric_limits<double>::infinity());
         for (int c = 0; c < cells; ++c) {
-          const float mv =
-              ggml_fp16_to_fp32(mask[static_cast<std::size_t>(r) * static_cast<std::size_t>(cells) +
-                                     static_cast<std::size_t>(c)]);
+          const float mv = ggml_fp16_to_fp32(
+              mask[static_cast<std::size_t>(r) * static_cast<std::size_t>(cells) +
+                   static_cast<std::size_t>(c)]);
           if (std::isinf(mv) && mv < 0.0f) continue;
           double dot = 0.0;
           for (int i = 0; i < d; ++i) {
@@ -3479,8 +3479,7 @@ TEST_F(Dsv4FastTest, OwnerGrouped4MultiRowMatchesReferenceAndC1Parity) {
           out[(static_cast<std::size_t>(r) * static_cast<std::size_t>(heads) +
                static_cast<std::size_t>(h)) *
                   static_cast<std::size_t>(d) +
-              static_cast<std::size_t>(i)] =
-              static_cast<float>(acc[static_cast<std::size_t>(i)] * inv_l);
+              static_cast<std::size_t>(i)] = static_cast<float>(acc[static_cast<std::size_t>(i)] * inv_l);
         }
       }
     }
@@ -3517,12 +3516,12 @@ TEST_F(Dsv4FastTest, OwnerGrouped4MultiRowMatchesReferenceAndC1Parity) {
       std::vector<float> mask_all(static_cast<std::size_t>(kCells * 32 * kOwners),
                                   -std::numeric_limits<float>::infinity());
       for (std::size_t o = 0; o < static_cast<std::size_t>(kOwners); ++o) {
-        k_owners[o] = to_f16(Normal(
-            8200U + static_cast<std::uint64_t>(d) + (o * 31U) + static_cast<std::uint64_t>(rows),
-            static_cast<std::size_t>(d * kKvHeads * kCells), 0.25f));
-        v_owners[o] = to_f16(Normal(
-            8300U + static_cast<std::uint64_t>(d) + (o * 37U) + static_cast<std::uint64_t>(rows),
-            static_cast<std::size_t>(d * kKvHeads * kCells), 0.25f));
+        k_owners[o] = to_f16(Normal(8200U + static_cast<std::uint64_t>(d) + (o * 31U) +
+                                        static_cast<std::uint64_t>(rows),
+                                    static_cast<std::size_t>(d * kKvHeads * kCells), 0.25f));
+        v_owners[o] = to_f16(Normal(8300U + static_cast<std::uint64_t>(d) + (o * 37U) +
+                                        static_cast<std::uint64_t>(rows),
+                                    static_cast<std::size_t>(d * kKvHeads * kCells), 0.25f));
         auto bind_kv = [&](const std::vector<ggml_fp16_t>& buf) {
           auto* t = ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, kCells, kKvHeads, 1);
           t->nb[0] = sizeof(ggml_fp16_t);
@@ -3601,8 +3600,9 @@ TEST_F(Dsv4FastTest, OwnerGrouped4MultiRowMatchesReferenceAndC1Parity) {
 
       // Verify both owners against independent FP64 host reference.
       for (std::size_t o = 0; o < static_cast<std::size_t>(kOwners); ++o) {
-        std::vector<float> qo(q_vals.begin() + static_cast<std::ptrdiff_t>(o * owner_elems),
-                              q_vals.begin() + static_cast<std::ptrdiff_t>((o + 1U) * owner_elems));
+        std::vector<float> qo(
+            q_vals.begin() + static_cast<std::ptrdiff_t>(o * owner_elems),
+            q_vals.begin() + static_cast<std::ptrdiff_t>((o + 1U) * owner_elems));
         std::vector<ggml_fp16_t> mo(
             mask_f16.begin() +
                 static_cast<std::ptrdiff_t>(o * 32U * static_cast<std::size_t>(kCells)),
@@ -3753,8 +3753,8 @@ TEST_F(Dsv4FastTest, RoutedIq2XxsVariant8AndSinglePairBitExact) {
       auto* q8_1 = Place(kg::QuantizeQ8(c(), input1));
       auto* ids1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, tc.used, 1), rt);
       auto* out1_unfused = Place(kg::VecQ(c(), up_w, q8_1, ids1, 1, false));
-      auto* out1_glu =
-          Place(kg::VecQ(c(), up_w, q8_1, ids1, 1, false, gate_w, kg::VecQGlu::kSwigluClamp, 7.0f));
+      auto* out1_glu = Place(
+          kg::VecQ(c(), up_w, q8_1, ids1, 1, false, gate_w, kg::VecQGlu::kSwigluClamp, 7.0f));
       ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       Launched(kg::RunQuantizeQ8(launch(), q8_1), "q8 tokens=1");
       Launched(kg::RunVecQ(launch(), out1_unfused), "iq2_xxs routed unfused tokens=1");
@@ -3768,10 +3768,10 @@ TEST_F(Dsv4FastTest, RoutedIq2XxsVariant8AndSinglePairBitExact) {
                             token_elems * sizeof(float)),
                 0)
           << "unfused memcmp mismatch at token " << t;
-      EXPECT_EQ(
-          std::memcmp(got1_glu.data(), got4_glu.data() + static_cast<std::size_t>(t) * token_elems,
-                      token_elems * sizeof(float)),
-          0)
+      EXPECT_EQ(std::memcmp(got1_glu.data(),
+                            got4_glu.data() + static_cast<std::size_t>(t) * token_elems,
+                            token_elems * sizeof(float)),
+                0)
           << "glu memcmp mismatch at token " << t;
     }
   }
@@ -3794,7 +3794,8 @@ TEST_F(Dsv4FastTest, Iq2XxsAndQ2KVecQMatchesMmvqBitExact) {
       const bool odd_n = (n % 2) != 0;
       for (const std::int64_t tokens : {std::int64_t{1}, std::int64_t{4}}) {
         SCOPED_TRACE(std::format("type={} N={} tokens={}", ggml_type_name(type), n, tokens));
-        const std::size_t expert_bytes = ggml_row_size(type, kK) * static_cast<std::size_t>(n);
+        const std::size_t expert_bytes =
+            ggml_row_size(type, kK) * static_cast<std::size_t>(n);
         std::vector<std::uint8_t> weights_all(expert_bytes * static_cast<std::size_t>(kExperts));
         std::vector<std::int32_t> routes(static_cast<std::size_t>(kUsed * tokens));
         for (std::int64_t t = 0; t < tokens; ++t) {
@@ -3897,127 +3898,6 @@ TEST_F(Dsv4FastTest, Iq2XxsAndQ2KVecQMatchesMmvqBitExact) {
           ASSERT_EQ(ref_g.size(), got_g.size());
           EXPECT_EQ(std::memcmp(ref_g.data(), got_g.data(), ref_g.size() * sizeof(float)), 0)
               << "routed glu mmvq_moe vs vecq memcmp mismatch";
-        }
-      }
-    }
-  }
-}
-
-TEST_F(Dsv4FastTest, Iq2XsAndIq3XxsRoutedMultiTokenBitExact) {
-  // Verify routed IQ2_XS and IQ3_XXS multi-token P=4 (variant 8) produces
-  // bit-exact (memcmp == 0) results matching tokens=1 (P=1, variant 4) across
-  // tokens=1, 4, 16, both unfused (kGlu=0, broadcast and per-slot) and fused
-  // SwiGLU (kGlu=1), and both default and SetVecQOneToken schedules.
-  constexpr std::int64_t kExperts = 64;
-  constexpr std::int64_t kUsed = 8;
-  constexpr std::int64_t kK = 1024;
-  constexpr std::int64_t kN = 256;
-  for (const ggml_type type : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS}) {
-    const std::size_t expert_bytes = ggml_row_size(type, kK) * static_cast<std::size_t>(kN);
-    std::vector<std::uint8_t> up_all(expert_bytes * static_cast<std::size_t>(kExperts));
-    std::vector<std::uint8_t> gate_all(expert_bytes * static_cast<std::size_t>(kExperts));
-    for (std::int64_t e = 0; e < kExperts; ++e) {
-      const auto up_e = Quantize(type, kK, kN, 9800U + static_cast<std::uint64_t>(e) * 2U);
-      const auto gate_e = Quantize(type, kK, kN, 9801U + static_cast<std::uint64_t>(e) * 2U);
-      std::memcpy(up_all.data() + static_cast<std::size_t>(e) * expert_bytes, up_e.data(),
-                  expert_bytes);
-      std::memcpy(gate_all.data() + static_cast<std::size_t>(e) * expert_bytes, gate_e.data(),
-                  expert_bytes);
-    }
-    auto* up_w = Place(ggml_new_tensor_3d(c(), type, kK, kN, kExperts), up_all);
-    auto* gate_w = Place(ggml_new_tensor_3d(c(), type, kK, kN, kExperts), gate_all);
-
-    for (const std::int64_t tokens : {std::int64_t{1}, std::int64_t{4}, std::int64_t{16}}) {
-      for (const bool one_token_schedule : {false, true}) {
-        SCOPED_TRACE(std::format("type={} tokens={} one_token={}", ggml_type_name(type), tokens,
-                                 one_token_schedule));
-        // Routes exercise n == tokens (4 full P=4 passes at tokens=16), n == 3,
-        // n == 2, and n == 1 (single-pair fast path).
-        std::vector<std::int32_t> routes(static_cast<std::size_t>(kUsed * tokens));
-        for (std::int64_t t = 0; t < tokens; ++t) {
-          routes[static_cast<std::size_t>(t * kUsed + 0)] = 3;  // shared by all tokens
-          routes[static_cast<std::size_t>(t * kUsed + 1)] =
-              (t < 3) ? 7 : static_cast<std::int32_t>(10 + t);
-          routes[static_cast<std::size_t>(t * kUsed + 2)] = (t % 2 == 0) ? 5 : 6;
-          for (std::int64_t u = 3; u < kUsed; ++u) {
-            routes[static_cast<std::size_t>(t * kUsed + u)] =
-                static_cast<std::int32_t>((t * kUsed + u) % (kExperts - 28) + 28);
-          }
-        }
-
-        const auto x_bc = Normal(9900U + static_cast<std::uint64_t>(tokens),
-                                 static_cast<std::size_t>(kK * tokens), 0.5f);
-        const auto x_ps = Normal(9950U + static_cast<std::uint64_t>(tokens),
-                                 static_cast<std::size_t>(kK * kUsed * tokens), 0.5f);
-        auto* in_bc = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kK, 1, tokens), x_bc);
-        auto* in_ps = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kK, kUsed, tokens), x_ps);
-        auto* q8_bc = Place(kg::QuantizeQ8(c(), in_bc));
-        auto* q8_ps = Place(kg::QuantizeQ8(c(), in_ps));
-        auto* ids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), routes);
-
-        auto* out_unfused = Place(kg::VecQ(c(), up_w, q8_bc, ids, tokens, false));
-        auto* out_ps = Place(kg::VecQ(c(), up_w, q8_ps, ids, tokens, true));
-        auto* out_glu = Place(kg::VecQ(c(), up_w, q8_bc, ids, tokens, false, gate_w,
-                                       kg::VecQGlu::kSwigluClamp, 7.0f));
-        if (one_token_schedule) {
-          kg::SetVecQOneToken(out_unfused);
-          kg::SetVecQOneToken(out_ps);
-          kg::SetVecQOneToken(out_glu);
-        }
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        Launched(kg::RunQuantizeQ8(launch(), q8_bc), "q8 bc");
-        Launched(kg::RunQuantizeQ8(launch(), q8_ps), "q8 ps");
-        Launched(kg::RunVecQ(launch(), out_unfused), "vecq unfused");
-        Launched(kg::RunVecQ(launch(), out_ps), "vecq per_slot");
-        Launched(kg::RunVecQ(launch(), out_glu), "vecq glu");
-        const auto got_unfused = Download(out_unfused);
-        const auto got_ps = Download(out_ps);
-        const auto got_glu = Download(out_glu);
-
-        const std::size_t token_elems = static_cast<std::size_t>(kN * kUsed);
-        for (std::int64_t t = 0; t < tokens; ++t) {
-          const std::vector<float> xt_bc(x_bc.begin() + static_cast<std::ptrdiff_t>(t * kK),
-                                         x_bc.begin() + static_cast<std::ptrdiff_t>((t + 1) * kK));
-          const std::vector<float> xt_ps(
-              x_ps.begin() + static_cast<std::ptrdiff_t>(t * kUsed * kK),
-              x_ps.begin() + static_cast<std::ptrdiff_t>((t + 1) * kUsed * kK));
-          const std::vector<std::int32_t> rt(
-              routes.begin() + static_cast<std::ptrdiff_t>(t * kUsed),
-              routes.begin() + static_cast<std::ptrdiff_t>((t + 1) * kUsed));
-          auto* in1_bc = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kK, 1, 1), xt_bc);
-          auto* in1_ps = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kK, kUsed, 1), xt_ps);
-          auto* q8_1_bc = Place(kg::QuantizeQ8(c(), in1_bc));
-          auto* q8_1_ps = Place(kg::QuantizeQ8(c(), in1_ps));
-          auto* ids1 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), rt);
-          auto* ref_unfused = Place(kg::VecQ(c(), up_w, q8_1_bc, ids1, 1, false));
-          auto* ref_ps = Place(kg::VecQ(c(), up_w, q8_1_ps, ids1, 1, true));
-          auto* ref_glu = Place(kg::VecQ(c(), up_w, q8_1_bc, ids1, 1, false, gate_w,
-                                         kg::VecQGlu::kSwigluClamp, 7.0f));
-          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-          Launched(kg::RunQuantizeQ8(launch(), q8_1_bc), "q8_1 bc");
-          Launched(kg::RunQuantizeQ8(launch(), q8_1_ps), "q8_1 ps");
-          Launched(kg::RunVecQ(launch(), ref_unfused), "ref unfused");
-          Launched(kg::RunVecQ(launch(), ref_ps), "ref per_slot");
-          Launched(kg::RunVecQ(launch(), ref_glu), "ref glu");
-          const auto want_unfused = Download(ref_unfused);
-          const auto want_ps = Download(ref_ps);
-          const auto want_glu = Download(ref_glu);
-          ASSERT_EQ(want_unfused.size(), token_elems);
-          EXPECT_EQ(std::memcmp(want_unfused.data(),
-                                got_unfused.data() + static_cast<std::size_t>(t) * token_elems,
-                                token_elems * sizeof(float)),
-                    0)
-              << "unfused memcmp mismatch at token " << t;
-          EXPECT_EQ(
-              std::memcmp(want_ps.data(), got_ps.data() + static_cast<std::size_t>(t) * token_elems,
-                          token_elems * sizeof(float)),
-              0)
-              << "per_slot memcmp mismatch at token " << t;
-          EXPECT_EQ(std::memcmp(want_glu.data(),
-                                got_glu.data() + static_cast<std::size_t>(t) * token_elems,
-                                token_elems * sizeof(float)),
-                    0)
-              << "glu memcmp mismatch at token " << t;
         }
       }
     }

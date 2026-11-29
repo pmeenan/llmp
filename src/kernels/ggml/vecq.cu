@@ -265,66 +265,39 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const auto* q2 = reinterpret_cast<const std::uint16_t*>(&q2_packed);
     const int ls0 = bq2->scales[kqs / 2] & 0x0F;
     const int ls1 = bq2->scales[kqs / 2] >> 4;
+    int gl[4];
+    int gh[4];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const uint2 grid_pos = (reinterpret_cast<const uint2*>(iq2xs_grid))[q2[l0 / 2] & 0x1FF];
+      const std::uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+      const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+      gl[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
+      const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+      gh[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
     const float dw = __half2float(bq2->d);
-    if constexpr (P == 1) {
-      const block_q8_1* b8 = &y[0][kby] + (kqs / 2);
-      int sumi0 = 0;
-      int sumi1 = 0;
 #pragma unroll
-      for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = (reinterpret_cast<const uint2*>(iq2xs_grid))[q2[l0 / 2] & 0x1FF];
-        const std::uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        const int gl = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        const int gh = __vsub4(grid_pos.y ^ signs1, signs1);
-        const int u0 = get_int_b4(b8->qs, l0 + 0);
-        const int u1 = get_int_b4(b8->qs, l0 + 1);
-        if (l0 < 4) {
-          sumi0 = ggml_cuda_dp4a(gl, u0, sumi0);
-          sumi0 = ggml_cuda_dp4a(gh, u1, sumi0);
-        } else {
-          sumi1 = ggml_cuda_dp4a(gl, u0, sumi1);
-          sumi1 = ggml_cuda_dp4a(gh, u1, sumi1);
-        }
-      }
-      const int sumi = ((sumi0 * ls0) + (sumi1 * ls1) + ((sumi0 + sumi1) / 2)) / 4;
-      const float d = dw * __low2float(b8->ds);
-      acc[0][i] += d * static_cast<float>(sumi);
-    } else {
-      int gl[4];
-      int gh[4];
+    for (int j = 0; j < P; ++j) {
+      if (j < m) {
+        const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
+        int sumi0 = 0;
+        int sumi1 = 0;
 #pragma unroll
-      for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = (reinterpret_cast<const uint2*>(iq2xs_grid))[q2[l0 / 2] & 0x1FF];
-        const std::uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        gl[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        gh[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
-      }
-#pragma unroll
-      for (int j = 0; j < P; ++j) {
-        if (j < m) {
-          const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
-          int sumi0 = 0;
-          int sumi1 = 0;
-#pragma unroll
-          for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int u0 = get_int_b4(b8->qs, l0 + 0);
-            const int u1 = get_int_b4(b8->qs, l0 + 1);
-            if (l0 < 4) {
-              sumi0 = ggml_cuda_dp4a(gl[l0 / 2], u0, sumi0);
-              sumi0 = ggml_cuda_dp4a(gh[l0 / 2], u1, sumi0);
-            } else {
-              sumi1 = ggml_cuda_dp4a(gl[l0 / 2], u0, sumi1);
-              sumi1 = ggml_cuda_dp4a(gh[l0 / 2], u1, sumi1);
-            }
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+          const int u0 = get_int_b4(b8->qs, l0 + 0);
+          const int u1 = get_int_b4(b8->qs, l0 + 1);
+          if (l0 < 4) {
+            sumi0 = ggml_cuda_dp4a(gl[l0 / 2], u0, sumi0);
+            sumi0 = ggml_cuda_dp4a(gh[l0 / 2], u1, sumi0);
+          } else {
+            sumi1 = ggml_cuda_dp4a(gl[l0 / 2], u0, sumi1);
+            sumi1 = ggml_cuda_dp4a(gh[l0 / 2], u1, sumi1);
           }
-          const int sumi = ((sumi0 * ls0) + (sumi1 * ls1) + ((sumi0 + sumi1) / 2)) / 4;
-          const float d = dw * __low2float(b8->ds);
-          acc[j][i] += d * static_cast<float>(sumi);
         }
+        const int sumi = ((sumi0 * ls0) + (sumi1 * ls1) + ((sumi0 + sumi1) / 2)) / 4;
+        const float d = dw * __low2float(b8->ds);
+        acc[j][i] += d * static_cast<float>(sumi);
       }
     }
   } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
@@ -332,51 +305,32 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
     const int2 q3_packed = make_int2(get_int_b2(bq3->qs, kqs), get_int_b2(bq3->qs, kqs + 1));
     const auto* q3 = reinterpret_cast<const std::uint8_t*>(&q3_packed);
     const std::uint32_t aux32 = get_int_b2(bq3->qs, (QK_K / 16) + (kqs / 2));
+    int gl[4];
+    int gh[4];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+      const std::uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+      const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+      gl[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
+      const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+      gh[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
     const int ls = static_cast<int>(aux32 >> 28);
     const float dw = __half2float(bq3->d);
-    if constexpr (P == 1) {
-      const block_q8_1* b8 = &y[0][kby] + (kqs / 2);
-      int sumi = 0;
 #pragma unroll
-      for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
-        const std::uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        const int gl = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        const int gh = __vsub4(grid_pos.y ^ signs1, signs1);
-        sumi = ggml_cuda_dp4a(gl, get_int_b4(b8->qs, l0 + 0), sumi);
-        sumi = ggml_cuda_dp4a(gh, get_int_b4(b8->qs, l0 + 1), sumi);
-      }
-      sumi = ((ls * sumi) + (sumi / 2)) / 2;
-      const float d = dw * __low2float(b8->ds);
-      acc[0][i] += d * static_cast<float>(sumi);
-    } else {
-      int gl[4];
-      int gh[4];
+    for (int j = 0; j < P; ++j) {
+      if (j < m) {
+        const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
+        int sumi = 0;
 #pragma unroll
-      for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
-        const std::uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        gl[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        gh[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
-      }
-#pragma unroll
-      for (int j = 0; j < P; ++j) {
-        if (j < m) {
-          const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
-          int sumi = 0;
-#pragma unroll
-          for (int l0 = 0; l0 < 8; l0 += 2) {
-            sumi = ggml_cuda_dp4a(gl[l0 / 2], get_int_b4(b8->qs, l0 + 0), sumi);
-            sumi = ggml_cuda_dp4a(gh[l0 / 2], get_int_b4(b8->qs, l0 + 1), sumi);
-          }
-          sumi = ((ls * sumi) + (sumi / 2)) / 2;
-          const float d = dw * __low2float(b8->ds);
-          acc[j][i] += d * static_cast<float>(sumi);
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+          sumi = ggml_cuda_dp4a(gl[l0 / 2], get_int_b4(b8->qs, l0 + 0), sumi);
+          sumi = ggml_cuda_dp4a(gh[l0 / 2], get_int_b4(b8->qs, l0 + 1), sumi);
         }
+        sumi = ((ls * sumi) + (sumi / 2)) / 2;
+        const float d = dw * __low2float(b8->ds);
+        acc[j][i] += d * static_cast<float>(sumi);
       }
     }
   } else if constexpr (type == GGML_TYPE_Q4_0) {
@@ -943,7 +897,8 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   // Dense and grouped products name their matrix by grid row y (a
   // group's, at the group stride).
   const int dense_expert = static_cast<int>(blockIdx.y);
-  if (!kColdWeights && PrefetchesBeforeWait() && a.ids == nullptr && (!kWarpRows || row0 < nrows)) {
+  if (!kColdWeights && PrefetchesBeforeWait() && a.ids == nullptr &&
+      (!kWarpRows || row0 < nrows)) {
     const int kbx0 = stride_id / (qi / vdr);
     if (kbx0 < a.ncols_x / qk) {
       const int base = (dense_expert * a.stride_expert) + (row0 * a.stride_row);
@@ -1055,12 +1010,14 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (stride_id % (qi / vdr));
         if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
-          constexpr int kAheadIters = (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) ? 1 : 2;
+          constexpr int kAheadIters =
+              (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) ? 1 : 2;
           const int ahead = kbx + (kAheadIters * blocks_per_iter);
           if (ahead < blocks_per_row) {
-            const std::size_t lane_off = (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)
-                                             ? static_cast<std::size_t>(kqs) * 4U
-                                             : 0U;
+            const std::size_t lane_off =
+                (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)
+                    ? static_cast<std::size_t>(kqs) * 4U
+                    : 0U;
 #pragma unroll
             for (int i = 0; i < R; ++i) {
               const std::size_t at =
@@ -1965,15 +1922,16 @@ struct Variant {
 // The configurations built. The default picks among them by shape
 // (DefaultVariant), from measurements on the GB10 (benchmarks/vecq_bench.cc).
 constexpr Variant kVariants[] = {
-    {"block r1 w4 p1", 1, 4, 1, false},     {"block r1 w8 p1", 1, 8, 1, false},
-    {"block r2 w4 p1", 2, 4, 1, false},     {"warp r1 w4 p1", 1, 4, 1, true},
-    {"warp r2 w4 p1", 2, 4, 1, true},       {"warp r4 w2 p1", 4, 2, 1, true},
-    {"block r1 w4 p4", 1, 4, 4, false},     {"block r2 w4 p4", 2, 4, 4, false},
-    {"warp r2 w4 p4", 2, 4, 4, true},       {"warp r1 w4 p4", 1, 4, 4, true},
-    {"block r4 w4 p1", 4, 4, 1, false},     {"block r1 w8 p4", 1, 8, 4, false},
-    {"warp r4 w2 p4", 4, 2, 4, true},       {"block r4 w4 p4", 4, 4, 4, false},
-    {"block r2 w2 p4", 2, 2, 4, false},     {"block r1 w2 p4", 1, 2, 4, false},
-    {"mma m16n8 w4 p16", 16, 4, 16, false}, {"block r1 w4 p16", 1, 4, 16, false},
+    {"block r1 w4 p1", 1, 4, 1, false},   {"block r1 w8 p1", 1, 8, 1, false},
+    {"block r2 w4 p1", 2, 4, 1, false},   {"warp r1 w4 p1", 1, 4, 1, true},
+    {"warp r2 w4 p1", 2, 4, 1, true},     {"warp r4 w2 p1", 4, 2, 1, true},
+    {"block r1 w4 p4", 1, 4, 4, false},   {"block r2 w4 p4", 2, 4, 4, false},
+    {"warp r2 w4 p4", 2, 4, 4, true},     {"warp r1 w4 p4", 1, 4, 4, true},
+    {"block r4 w4 p1", 4, 4, 1, false},   {"block r1 w8 p4", 1, 8, 4, false},
+    {"warp r4 w2 p4", 4, 2, 4, true},     {"block r4 w4 p4", 4, 4, 4, false},
+    {"block r2 w2 p4", 2, 2, 4, false},   {"block r1 w2 p4", 1, 2, 4, false},
+    {"mma m16n8 w4 p16", 16, 4, 16, false},
+    {"block r1 w4 p16", 1, 4, 16, false},
 };
 
 // The four-token sibling of each one-token configuration: the same rows,
@@ -2378,18 +2336,18 @@ constexpr Schedule kSchedules[] = {
     {.form = SchedForm::kRouted, .tokens_max = 1, .types = Types({GGML_TYPE_Q2_K}), .variant = 3},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
-                     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-                     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL}) |
-              kKQuants,
+     .types =
+         Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0,
+                GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL}) |
+         kKQuants,
      .rows_multiple = 2,
      .variant = 8},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
-                     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-                     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL}) |
-              kKQuants,
+     .types =
+         Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0,
+                GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL}) |
+         kKQuants,
      .variant = 9},
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
@@ -2656,17 +2614,16 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
       // The configuration a one-token product of this shape takes
       // (SetVecQOneToken): each token's sums are its one-token product's
       // bit for bit. Dense products without a GLU and unbiased routed
-      // MXFP4/IQ2_XXS/IQ2_XS/IQ3_XXS/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q4_1/
-      // Q5_0/Q5_1/IQ4_NL products (`tokens >= 2`) take four tokens a pass, each
-      // weight block read once for up to four tokens; other routed/GLU products
-      // keep one token a pass.
+      // MXFP4/IQ2_XXS/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL
+      // products (`tokens >= 2`) take four tokens a pass, each weight block
+      // read once for up to four tokens; other routed/GLU products keep one
+      // token a pass.
       VecQDesc one = a;
       one.tokens = 1;
       variant = DefaultVariant(w->type, one);
       const bool routed_p4 =
           routed && a.tokens >= 2 && a.w_bias == nullptr && a.g_bias == nullptr &&
           (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_IQ2_XXS ||
-           w->type == GGML_TYPE_IQ2_XS || w->type == GGML_TYPE_IQ3_XXS ||
            w->type == GGML_TYPE_Q2_K || w->type == GGML_TYPE_Q3_K || w->type == GGML_TYPE_Q4_K ||
            w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0 ||
            w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_1 || w->type == GGML_TYPE_Q5_0 ||
