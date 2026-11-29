@@ -1033,7 +1033,15 @@ struct Strided2dF32 {
   std::int64_t rows = 0;
   std::size_t pitch = 0;
 };
+struct Strided3dF32 {
+  std::int64_t head_dim = 0;
+  std::int64_t heads = 0;
+  std::int64_t rows = 0;
+  std::size_t head_stride = 0;
+  std::size_t row_stride = 0;
+};
 std::optional<Strided2dF32> CollapseStrided2dF32(const ggml_tensor* t);
+std::optional<Strided3dF32> MatchStrided3dF32(const ggml_tensor* t);
 bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul);
 std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const ggml_tensor* mul);
 std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_tensor* sig,

@@ -12990,6 +12990,65 @@ TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchRefere
     }
   }
 
+  // Track 2DC: 3D strided-head gate (head_dim=256, heads=24, rows=16) for both
+  // Qwen3.8-27B interleaved [q, gate] (nb[2] == heads * nb[1]) and true 3D
+  // padded-row strided views (nb[2] > heads * nb[1]), memcmp == 0 bit-exact.
+  for (const std::int64_t extra_row_heads : {std::int64_t{0}, std::int64_t{4}}) {
+    constexpr std::int64_t kDim = 256;
+    constexpr std::int64_t kHeads = 24;
+    constexpr std::int64_t kRows = 16;
+    const std::int64_t row_floats = (kDim * 2 * kHeads) + (extra_row_heads * kDim);
+    const auto full_elems = static_cast<std::size_t>(row_floats * kRows);
+    const auto att_elems = static_cast<std::size_t>(kDim * kHeads * kRows);
+    const std::vector<float> q_full_v =
+        Normal(1244U + static_cast<std::uint64_t>(extra_row_heads), full_elems, 1.8f);
+    const std::vector<float> att_v =
+        Normal(1245U + static_cast<std::uint64_t>(extra_row_heads), att_elems, 1.3f);
+    ggml_tensor* q_full =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, row_floats, kRows), q_full_v);
+    ggml_tensor* att_t = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kDim * kHeads, kRows), att_v);
+    ggml_tensor* gate_view = ggml_view_3d(c(), q_full, kDim, kHeads, kRows, kDim * 2 * 4,
+                                          static_cast<std::size_t>(row_floats) * 4, kDim * 4);
+    ASSERT_TRUE(kg::MatchStrided3dF32(gate_view).has_value());
+    if (extra_row_heads > 0) {
+      ASSERT_FALSE(kg::CollapseStrided2dF32(gate_view).has_value());
+    }
+    ggml_tensor* gate_cont = Place(ggml_cont_2d(c(), gate_view, kDim * kHeads, kRows));
+    Launched(kg::Cont(launch(), gate_cont), "cont gate_view 3d");
+    ggml_tensor* sig_ref = Place(ggml_sigmoid(c(), gate_cont));
+    ggml_tensor* mul_ref = Place(ggml_mul(c(), att_t, sig_ref));
+    ggml_tensor* bf16_ref = Place(kg::ToBf16(c(), mul_ref));
+
+    ggml_tensor* sig_strided = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kDim * kHeads, kRows));
+    sig_strided->op = GGML_OP_UNARY;
+    sig_strided->op_params[0] = static_cast<std::int32_t>(GGML_UNARY_OP_SIGMOID);
+    sig_strided->src[0] = gate_view;
+    ggml_tensor* mul_strided = Place(ggml_mul(c(), att_t, sig_strided));
+    ggml_tensor* bf16_strided = Place(kg::ToBf16(c(), mul_strided));
+
+    ASSERT_TRUE(kg::CheckSigmoidMul(sig_ref, mul_ref));
+    ASSERT_TRUE(kg::CheckSigmoidMul(sig_strided, mul_strided));
+    Launched(kg::RunSigmoidMul(launch(), sig_ref, mul_ref), "sigmoid_mul 3d ref");
+    Launched(kg::RunSigmoidMul(launch(), sig_strided, mul_strided), "sigmoid_mul 3d strided");
+    const auto want_f = Download<float>(mul_ref);
+    const auto got_f = Download<float>(mul_strided);
+    ASSERT_EQ(got_f.size(), want_f.size());
+    ASSERT_EQ(std::memcmp(got_f.data(), want_f.data(), want_f.size() * sizeof(float)), 0)
+        << "extra_row_heads=" << extra_row_heads;
+
+    ASSERT_TRUE(kg::CheckSigmoidMulBf16(sig_ref, mul_ref, bf16_ref));
+    ASSERT_TRUE(kg::CheckSigmoidMulBf16(sig_strided, mul_strided, bf16_strided));
+    Launched(kg::RunSigmoidMulBf16(launch(), sig_ref, mul_ref, bf16_ref),
+             "sigmoid_mul_bf16 3d ref");
+    Launched(kg::RunSigmoidMulBf16(launch(), sig_strided, mul_strided, bf16_strided),
+             "sigmoid_mul_bf16 3d strided");
+    const auto want_b = Download<ggml_bf16_t>(bf16_ref);
+    const auto got_b = Download<ggml_bf16_t>(bf16_strided);
+    ASSERT_EQ(got_b.size(), want_b.size());
+    ASSERT_EQ(std::memcmp(got_b.data(), want_b.data(), want_b.size() * sizeof(ggml_bf16_t)), 0)
+        << "extra_row_heads=" << extra_row_heads;
+  }
+
   // DualRmsNormConcatBf16: bit-identical to DualRmsNormConcat + ToBf16 for both
   // register-cached (w <= 4096) and uncached (w > 4096) widths.
   for (const std::int64_t width : {std::int64_t{2304}, std::int64_t{4608}}) {

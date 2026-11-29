@@ -5198,4 +5198,50 @@ TEST(GgmlLowerTest, Track2CUBlockMixRmsNormLowersToSingleStep) {
   }
 }
 
+TEST(GgmlLowerTest, StridedGateContFusesIntoSigmoidMulBf16) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const pl::PlanOptions opts{
+      .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
+  constexpr std::uint64_t kHeadDim = 256;
+  constexpr std::uint64_t kHeads = 24;
+  constexpr std::uint64_t kRows = 16;
+  for (const std::uint64_t extra_row_heads : {std::uint64_t{0}, std::uint64_t{4}}) {
+    const std::uint64_t row_floats = (kHeadDim * 2 * kHeads) + (extra_row_heads * kHeadDim);
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q_in = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({row_floats, kRows})));
+    const auto att = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kHeadDim * kHeads, kRows})));
+    // Produce q_full as an activation whose LAST logical consumer is Cont(gate_view),
+    // mirroring Qwen3.8-27B full-attention so logical placement reuses q_full's slot
+    // for mul/bf16. PlacePhysical() must re-place the fused step disjointly.
+    const auto q_full = b.Scale(q_in, 1.0f);
+    const std::uint64_t nb0 = sizeof(float);
+    const std::uint64_t nb1 = kHeadDim * 2 * nb0;
+    const std::uint64_t nb2 = row_floats * nb0;
+    const auto gate_view = b.View(q_full, ir::ShapeOf({kHeadDim, kHeads, kRows}),
+                                  {nb0, nb1, nb2, nb2 * kRows}, kHeadDim * nb0);
+    const auto gate = b.Cont(gate_view, ir::ShapeOf({kHeadDim * kHeads, kRows}));
+    const auto sig = b.Unary(gate, ir::UnaryFn::kSigmoid);
+    const auto mul = b.Mul(att, sig);
+    const auto bf16 = b.Convert(mul, Encoding::kBF16);
+    b.Output(bf16);
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built) << "extra_row_heads=" << extra_row_heads;
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, opts);
+    ASSERT_TRUE(plan) << "extra_row_heads=" << extra_row_heads << ": " << plan.error().detail;
+    const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), {}};
+    auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, {}), registry, Device());
+    ASSERT_TRUE(lowered) << "extra_row_heads=" << extra_row_heads << ": " << lowered.error().detail;
+
+    const auto fused_steps = std::ranges::count_if(lowered->plan.steps, [](const auto& s) {
+      return s.implementation == kg::kSigmoidMulBf16Name;
+    });
+    const auto cont_steps = std::ranges::count_if(
+        lowered->plan.steps, [](const auto& s) { return s.implementation == kg::kContName; });
+    EXPECT_EQ(fused_steps, 1) << "extra_row_heads=" << extra_row_heads;
+    EXPECT_EQ(cont_steps, 0) << "extra_row_heads=" << extra_row_heads;
+  }
+}
+
 }  // namespace

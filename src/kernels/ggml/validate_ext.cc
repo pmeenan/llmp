@@ -2447,6 +2447,23 @@ std::optional<Strided2dF32> CollapseStrided2dF32(const ggml_tensor* t) {
   return Strided2dF32{.row_elems = ne[0], .rows = ne[1], .pitch = nb[1]};
 }
 
+std::optional<Strided3dF32> MatchStrided3dF32(const ggml_tensor* t) {
+  if (t == nullptr || t->type != GGML_TYPE_F32 || t->ne[3] != 1) return std::nullopt;
+  const std::int64_t head_dim = t->ne[0];
+  const std::int64_t heads = t->ne[1];
+  const std::int64_t rows = t->ne[2];
+  if (head_dim <= 0 || (head_dim & 3) != 0 || heads <= 0 || rows <= 0) return std::nullopt;
+  if (t->nb[0] != sizeof(float) || (t->view_offs & 15U) != 0) return std::nullopt;
+  const std::size_t head_bytes = static_cast<std::size_t>(head_dim) * sizeof(float);
+  if (t->nb[1] < head_bytes || (t->nb[1] & 15U) != 0 || (t->nb[2] & 15U) != 0) return std::nullopt;
+  if (rows > 1 && t->nb[2] < static_cast<std::size_t>(heads) * t->nb[1]) return std::nullopt;
+  return Strided3dF32{.head_dim = head_dim,
+                      .heads = heads,
+                      .rows = rows,
+                      .head_stride = t->nb[1],
+                      .row_stride = t->nb[2]};
+}
+
 bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul) {
   if (sig == nullptr || mul == nullptr || sig->op != GGML_OP_UNARY ||
       ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
@@ -2460,7 +2477,8 @@ bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul) {
       ggml_nelements(mul) > INT32_MAX)
     return false;
   if (ggml_is_contiguous(g) && ggml_are_same_shape(g, x)) return true;
-  return CollapseStrided2dF32(g).has_value() && ggml_nelements(g) == ggml_nelements(x);
+  return (CollapseStrided2dF32(g).has_value() || MatchStrided3dF32(g).has_value()) &&
+         ggml_nelements(g) == ggml_nelements(x);
 }
 
 std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const ggml_tensor* mul) {

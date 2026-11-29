@@ -2939,6 +2939,104 @@ __global__ void SigmoidMulBf16Strided2dScalarKernel(const float* __restrict__ x,
   }
 }
 
+__global__ void SigmoidMulStrided3dVec4Kernel(const float4* __restrict__ x,
+                                              const float4* __restrict__ g,
+                                              float4* __restrict__ dst, std::int64_t head_dim4,
+                                              std::int64_t heads, std::int64_t rows,
+                                              std::int64_t head_stride4, std::int64_t row_stride4) {
+  const std::int64_t row_w4 = heads * head_dim4;
+  for (std::int64_t r = static_cast<std::int64_t>(blockIdx.z); r < rows;
+       r += static_cast<std::int64_t>(gridDim.z)) {
+    const std::int64_t g_row = r * row_stride4;
+    const std::int64_t x_row = r * row_w4;
+    for (std::int64_t h = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+         h < heads; h += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+      const std::int64_t g_head = g_row + (h * head_stride4);
+      const std::int64_t x_head = x_row + (h * head_dim4);
+      for (std::int64_t d = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+           d < head_dim4; d += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const float4 xv = x[x_head + d];
+        const float4 gv = g[g_head + d];
+        dst[x_head + d] = make_float4(xv.x * Sigmoid(gv.x), xv.y * Sigmoid(gv.y),
+                                      xv.z * Sigmoid(gv.z), xv.w * Sigmoid(gv.w));
+      }
+    }
+  }
+}
+
+__global__ void SigmoidMulStrided3dScalarKernel(const float* __restrict__ x,
+                                                const char* __restrict__ g_base,
+                                                float* __restrict__ dst, std::int64_t head_dim,
+                                                std::int64_t heads, std::int64_t rows,
+                                                std::size_t head_stride, std::size_t row_stride) {
+  const std::int64_t row_elems = heads * head_dim;
+  for (std::int64_t r = static_cast<std::int64_t>(blockIdx.z); r < rows;
+       r += static_cast<std::int64_t>(gridDim.z)) {
+    const char* g_row = g_base + (static_cast<std::size_t>(r) * row_stride);
+    const std::int64_t x_row = r * row_elems;
+    for (std::int64_t h = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+         h < heads; h += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+      const auto* gh =
+          reinterpret_cast<const float*>(g_row + (static_cast<std::size_t>(h) * head_stride));
+      const std::int64_t x_head = x_row + (h * head_dim);
+      for (std::int64_t d = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+           d < head_dim; d += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        dst[x_head + d] = x[x_head + d] * Sigmoid(gh[d]);
+      }
+    }
+  }
+}
+
+__global__ void SigmoidMulBf16Strided3dVec4Kernel(const float4* __restrict__ x,
+                                                  const float4* __restrict__ g,
+                                                  uint2* __restrict__ dst, std::int64_t head_dim4,
+                                                  std::int64_t heads, std::int64_t rows,
+                                                  std::int64_t head_stride4,
+                                                  std::int64_t row_stride4) {
+  const std::int64_t row_w4 = heads * head_dim4;
+  for (std::int64_t r = static_cast<std::int64_t>(blockIdx.z); r < rows;
+       r += static_cast<std::int64_t>(gridDim.z)) {
+    const std::int64_t g_row = r * row_stride4;
+    const std::int64_t x_row = r * row_w4;
+    for (std::int64_t h = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+         h < heads; h += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+      const std::int64_t g_head = g_row + (h * head_stride4);
+      const std::int64_t x_head = x_row + (h * head_dim4);
+      for (std::int64_t d = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+           d < head_dim4; d += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const float4 xv = x[x_head + d];
+        const float4 gv = g[g_head + d];
+        dst[x_head + d] = ToBf16x4(make_float4(xv.x * Sigmoid(gv.x), xv.y * Sigmoid(gv.y),
+                                               xv.z * Sigmoid(gv.z), xv.w * Sigmoid(gv.w)));
+      }
+    }
+  }
+}
+
+__global__ void SigmoidMulBf16Strided3dScalarKernel(const float* __restrict__ x,
+                                                    const char* __restrict__ g_base,
+                                                    nv_bfloat16* __restrict__ dst,
+                                                    std::int64_t head_dim, std::int64_t heads,
+                                                    std::int64_t rows, std::size_t head_stride,
+                                                    std::size_t row_stride) {
+  const std::int64_t row_elems = heads * head_dim;
+  for (std::int64_t r = static_cast<std::int64_t>(blockIdx.z); r < rows;
+       r += static_cast<std::int64_t>(gridDim.z)) {
+    const char* g_row = g_base + (static_cast<std::size_t>(r) * row_stride);
+    const std::int64_t x_row = r * row_elems;
+    for (std::int64_t h = (static_cast<std::int64_t>(blockIdx.y) * blockDim.y) + threadIdx.y;
+         h < heads; h += static_cast<std::int64_t>(gridDim.y) * blockDim.y) {
+      const auto* gh =
+          reinterpret_cast<const float*>(g_row + (static_cast<std::size_t>(h) * head_stride));
+      const std::int64_t x_head = x_row + (h * head_dim);
+      for (std::int64_t d = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+           d < head_dim; d += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        dst[x_head + d] = __float2bfloat16(x[x_head + d] * Sigmoid(gh[d]));
+      }
+    }
+  }
+}
+
 unsigned Blocks(std::int64_t items, int threads) {
   return static_cast<unsigned>((items + threads - 1) / threads);
 }
@@ -5275,8 +5373,40 @@ std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_ten
     const auto* xp = static_cast<const float*>(x->data);
     auto* dst = static_cast<float*>(mul->data);
     if (!ggml_is_contiguous(g)) {
-      const auto s2d = CollapseStrided2dF32(g).value();
       const auto* gb = static_cast<const char*>(g->data);
+      if (const auto s3d = MatchStrided3dF32(g); s3d.has_value()) {
+        const bool vec4 = (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(gb) & 15U) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0;
+        if (vec4) {
+          const std::int64_t head_dim4 = s3d->head_dim >> 2;
+          const std::int64_t head_stride4 = static_cast<std::int64_t>(s3d->head_stride >> 4);
+          const std::int64_t row_stride4 = static_cast<std::int64_t>(s3d->row_stride >> 4);
+          const unsigned bx = head_dim4 <= 32 ? 32U : (head_dim4 <= 64 ? 64U : 128U);
+          const unsigned by = std::max<unsigned>(
+              1U, std::min<unsigned>(256U / bx, static_cast<unsigned>(s3d->heads)));
+          const dim3 grid(
+              static_cast<unsigned>(std::min<std::int64_t>((head_dim4 + bx - 1) / bx, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>((s3d->heads + by - 1) / by, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>(s3d->rows, 65535)));
+          SigmoidMulStrided3dVec4Kernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+              reinterpret_cast<const float4*>(xp), reinterpret_cast<const float4*>(gb),
+              reinterpret_cast<float4*>(dst), head_dim4, s3d->heads, s3d->rows, head_stride4,
+              row_stride4);
+        } else {
+          const unsigned bx = s3d->head_dim <= 32 ? 32U : 64U;
+          const unsigned by = std::max<unsigned>(
+              1U, std::min<unsigned>(256U / bx, static_cast<unsigned>(s3d->heads)));
+          const dim3 grid(
+              static_cast<unsigned>(std::min<std::int64_t>((s3d->head_dim + bx - 1) / bx, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>((s3d->heads + by - 1) / by, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>(s3d->rows, 65535)));
+          SigmoidMulStrided3dScalarKernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+              xp, gb, dst, s3d->head_dim, s3d->heads, s3d->rows, s3d->head_stride, s3d->row_stride);
+        }
+        return;
+      }
+      const auto s2d = CollapseStrided2dF32(g).value();
       const bool vec4 =
           (s2d.row_elems & 3) == 0 && (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
           (reinterpret_cast<std::uintptr_t>(gb) & 15U) == 0 &&
@@ -5330,8 +5460,40 @@ std::expected<void, KernelFailure> RunSigmoidMulBf16(LaunchContext& launch, ggml
     const auto* xp = static_cast<const float*>(x->data);
     auto* dst = static_cast<nv_bfloat16*>(bf16->data);
     if (!ggml_is_contiguous(g)) {
-      const auto s2d = CollapseStrided2dF32(g).value();
       const auto* gb = static_cast<const char*>(g->data);
+      if (const auto s3d = MatchStrided3dF32(g); s3d.has_value()) {
+        const bool vec4 = (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(gb) & 15U) == 0 &&
+                          (reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0;
+        if (vec4) {
+          const std::int64_t head_dim4 = s3d->head_dim >> 2;
+          const std::int64_t head_stride4 = static_cast<std::int64_t>(s3d->head_stride >> 4);
+          const std::int64_t row_stride4 = static_cast<std::int64_t>(s3d->row_stride >> 4);
+          const unsigned bx = head_dim4 <= 32 ? 32U : (head_dim4 <= 64 ? 64U : 128U);
+          const unsigned by = std::max<unsigned>(
+              1U, std::min<unsigned>(256U / bx, static_cast<unsigned>(s3d->heads)));
+          const dim3 grid(
+              static_cast<unsigned>(std::min<std::int64_t>((head_dim4 + bx - 1) / bx, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>((s3d->heads + by - 1) / by, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>(s3d->rows, 65535)));
+          SigmoidMulBf16Strided3dVec4Kernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+              reinterpret_cast<const float4*>(xp), reinterpret_cast<const float4*>(gb),
+              reinterpret_cast<uint2*>(dst), head_dim4, s3d->heads, s3d->rows, head_stride4,
+              row_stride4);
+        } else {
+          const unsigned bx = s3d->head_dim <= 32 ? 32U : 64U;
+          const unsigned by = std::max<unsigned>(
+              1U, std::min<unsigned>(256U / bx, static_cast<unsigned>(s3d->heads)));
+          const dim3 grid(
+              static_cast<unsigned>(std::min<std::int64_t>((s3d->head_dim + bx - 1) / bx, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>((s3d->heads + by - 1) / by, 65535)),
+              static_cast<unsigned>(std::min<std::int64_t>(s3d->rows, 65535)));
+          SigmoidMulBf16Strided3dScalarKernel<<<grid, dim3(bx, by), 0, context.stream()>>>(
+              xp, gb, dst, s3d->head_dim, s3d->heads, s3d->rows, s3d->head_stride, s3d->row_stride);
+        }
+        return;
+      }
+      const auto s2d = CollapseStrided2dF32(g).value();
       const bool vec4 = (s2d.row_elems & 3) == 0 &&
                         (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
                         (reinterpret_cast<std::uintptr_t>(gb) & 15U) == 0 &&

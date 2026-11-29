@@ -5667,32 +5667,54 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
           continue;
         }
       }
-      if (i + 2 < plan_.steps.size() && !consumed[i + 1] && !consumed[i + 2] &&
-          same_context(i, i + 1) && same_context(i, i + 2) &&
-          registry_.at(plan_.steps[i + 1].implementation).name == kUnaryName &&
-          registry_.at(plan_.steps[i + 2].implementation).name == kMulName &&
-          wanted[i + 1].size() == 1 && wanted[i + 2].size() == 1 &&
-          wanted[i + 1][0]->src[0] == lead && dead_tensor(lead, wanted[i + 1][0]) &&
-          mul_dead(i + 1, wanted[i + 1][0], wanted[i + 2][0]) &&
-          CollapseStrided2dF32(lsrc).has_value() && !overlaps(wanted[i + 2][0], lsrc, false)) {
-        ggml_tensor* sig = wanted[i + 1][0];
-        ggml_tensor* mul = wanted[i + 2][0];
+      if (const auto sig_idx = next_real(i), mul_idx = sig_idx ? next_real(*sig_idx) : std::nullopt;
+          sig_idx && mul_idx &&
+          registry_.at(plan_.steps[*sig_idx].implementation).name == kUnaryName &&
+          registry_.at(plan_.steps[*mul_idx].implementation).name == kMulName &&
+          wanted[*sig_idx].size() == 1 && wanted[*mul_idx].size() == 1 &&
+          wanted[*sig_idx][0]->src[0] == lead && dead_tensor(lead, wanted[*sig_idx][0]) &&
+          mul_dead(*sig_idx, wanted[*sig_idx][0], wanted[*mul_idx][0]) &&
+          (CollapseStrided2dF32(lsrc).has_value() || MatchStrided3dF32(lsrc).has_value())) {
+        // Check structural aliasing only (same storage root or WithinRoot
+        // holder), not pre-fusion plan_.placement.offsets: in the logical
+        // schedule lsrc's root (e.g. interleaved q_full) dies at Cont, so
+        // later outputs (mul, bf16) reuse its scratch slot. PlacePhysical()
+        // re-places the merged physical step so lsrc, x, and the output get
+        // disjoint ranges, and CheckSigmoidMul[Bf16] verifies bound addresses.
+        auto same_storage = [&](const ggml_tensor* a, const ggml_tensor* b) -> bool {
+          if (a == nullptr || b == nullptr) return false;
+          const ggml_tensor* sa = storage(a);
+          const ggml_tensor* sb = storage(b);
+          if (sa == sb) return true;
+          auto holder_of = [&](const ggml_tensor* r) -> TensorId {
+            const auto it =
+                std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
+            if (it == made_.end()) return {};
+            const TensorId tid{static_cast<std::uint32_t>(it - made_.begin())};
+            const TensorId h = Within(tid);
+            return h.valid() ? h : tid;
+          };
+          const TensorId ha = holder_of(sa);
+          const TensorId hb = holder_of(sb);
+          return ha.valid() && ha == hb;
+        };
+        ggml_tensor* sig = wanted[*sig_idx][0];
+        ggml_tensor* mul = wanted[*mul_idx][0];
         sig->src[0] = lsrc;
         if (SigmoidMulPairs(sig, mul)) {
           const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
-          if (!overlaps(mul, x, false)) {
-            if (i + 3 < plan_.steps.size() && !consumed[i + 3] &&
-                registry_.at(plan_.steps[i + 3].implementation).name == kBf16Name &&
-                same_context(i, i + 3) && wanted[i + 3].size() == 1 &&
-                mul_dead(i + 2, mul, wanted[i + 3][0]) &&
-                SigmoidMulBf16Pairs(sig, mul, wanted[i + 3][0]) &&
-                !overlaps(wanted[i + 3][0], lsrc, false) && !overlaps(wanted[i + 3][0], x, false)) {
-              const std::array origins{i, i + 1, i + 2, i + 3};
-              std::vector<ggml_tensor*> nodes{sig, mul, wanted[i + 3][0]};
+          if (!same_storage(mul, lsrc) && !same_storage(mul, x)) {
+            if (const auto bf_idx = next_real(*mul_idx);
+                bf_idx && registry_.at(plan_.steps[*bf_idx].implementation).name == kBf16Name &&
+                wanted[*bf_idx].size() == 1 && mul_dead(*mul_idx, mul, wanted[*bf_idx][0]) &&
+                SigmoidMulBf16Pairs(sig, mul, wanted[*bf_idx][0]) &&
+                !same_storage(wanted[*bf_idx][0], lsrc) && !same_storage(wanted[*bf_idx][0], x)) {
+              const std::array origins{i, *sig_idx, *mul_idx, *bf_idx};
+              std::vector<ggml_tensor*> nodes{sig, mul, wanted[*bf_idx][0]};
               if (auto e = emit(kSigmoidMulBf16Name, std::move(nodes), origins); !e) return e;
               continue;
             }
-            const std::array origins{i, i + 1, i + 2};
+            const std::array origins{i, *sig_idx, *mul_idx};
             std::vector<ggml_tensor*> nodes{sig, mul};
             if (auto e = emit(kSigmoidMulName, std::move(nodes), origins); !e) return e;
             continue;
