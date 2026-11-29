@@ -379,6 +379,15 @@ __device__ __forceinline__ uint4 Load16(const void* ptr) {
   return __ldg(reinterpret_cast<const uint4*>(ptr));
 }
 
+__device__ __forceinline__ void UnpackE4m3x4Raw(std::uint32_t w, float* out) {
+  const float2 lo = precision::E4m3x2(static_cast<std::uint16_t>(w & 0xFFFFU));
+  const float2 hi = precision::E4m3x2(static_cast<std::uint16_t>(w >> 16U));
+  out[0] = lo.x;
+  out[1] = lo.y;
+  out[2] = hi.x;
+  out[3] = hi.y;
+}
+
 __device__ __forceinline__ void UnpackE4m3x4(std::uint32_t w, float s, float* out) {
   const float2 lo = precision::E4m3x2(static_cast<std::uint16_t>(w & 0xFFFFU));
   const float2 hi = precision::E4m3x2(static_cast<std::uint16_t>(w >> 16U));

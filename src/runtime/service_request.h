@@ -205,6 +205,9 @@ class ChatOutput final {
   bool Finish(bool stopped = true);
   bool pending() const;
   bool done() const { return state_->finished; }
+  void SetDeferDrain(bool defer) { state_->defer_drain = defer; }
+  bool deferred_drain() const { return state_->deferred_drain && pending(); }
+  bool has_logprobs() const { return state_->score_top != 0 || state_->rows.has_value(); }
   const std::optional<api::Error>& error() const { return state_->error; }
   struct State {
     State(const tokenizer::Tokenizer& tokenizer, bool reasoning, std::shared_ptr<ChatTools> owner,
@@ -221,6 +224,8 @@ class ChatOutput final {
     tokenizer::StreamDecoder decoder;
     bool thinking = false, any_content = false, finished = false;
     bool decoder_finished = false;
+    bool defer_drain = false;
+    bool deferred_drain = false;
     // The exchange refused an event (the client gone, a deadline, the runtime
     // stopping, a response refusal): the exchange answers for the request, so
     // the parser's resulting cancellation is not an output error.

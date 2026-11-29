@@ -1054,6 +1054,24 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // how many have so far.
   bool direct() const { return settings_.direct_steps; }
   std::uint64_t direct_steps() const { return direct_steps_; }
+  // One-shot host callback invoked on the driver thread immediately after the
+  // next DirectStep queues its GPU work and records its fence (while the GPU
+  // executes). Used to overlap host bookkeeping (such as streaming token
+  // detokenization/JSON drain) with GPU step execution.
+  class ScopedStepOverlap {
+   public:
+    ScopedStepOverlap(PagedNode& node, std::function<void()> callback)
+        : node_(node), previous_(std::exchange(node.step_overlap_, std::move(callback))) {}
+    ScopedStepOverlap(const ScopedStepOverlap&) = delete;
+    ScopedStepOverlap& operator=(const ScopedStepOverlap&) = delete;
+    ScopedStepOverlap(ScopedStepOverlap&&) = delete;
+    ScopedStepOverlap& operator=(ScopedStepOverlap&&) = delete;
+    ~ScopedStepOverlap() { node_.step_overlap_ = std::move(previous_); }
+
+   private:
+    PagedNode& node_;
+    std::function<void()> previous_;
+  };
   // The scheduler's wake flag and the device lane, for tests of the
   // runtime wake (whether they are told to poll ahead of a step's end).
   const base::WakeFlag& wake() const { return wake_; }
@@ -1357,6 +1375,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::vector<StepTimes> times_;  // by compute stream
   std::uint64_t direct_steps_ = 0;
   bool job_active_ = false;  // no acquisition/reclaimer callback from a job's meanwhile hook
+  std::function<void()> step_overlap_;
   // By compute stream: the marks before and after its job.
   std::vector<std::pair<providers::TimingMark, providers::TimingMark>> events_;
 };

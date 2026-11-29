@@ -227,12 +227,11 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     frame->reused = resume->reused;
     if (!frame->FundTokens(false)) {
       frame->retired = true;  // no session or native work borrowed it
-      return std::unexpected(frame->error
-                                 ? *frame->error
-                                 : api::Error{.status = 500,
-                                              .message = "token funding failed",
-                                              .param = {},
-                                              .code = {}});
+      return std::unexpected(
+          frame->error
+              ? *frame->error
+              : api::Error{
+                    .status = 500, .message = "token funding failed", .param = {}, .code = {}});
     }
   }
   // A vision LLM's images: fitted on the host (its rows' storage charged),
@@ -306,21 +305,27 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   // delivered never makes the cohort swap. Selection performs no callbacks;
   // Advance owns emission and any resulting pause/error.
   std::array<scheduler::GatedMember, Llm::kMaxBranches> gated{};
+  const bool resident = server_.resident() == cohort_model_;
   for (std::size_t i = 0; i < work.size(); ++i) {
     const auto& frame = static_cast<const ChatWork&>(*work[i]);
     const bool generated = frame.generation_session && frame.generation_session->done();
     const bool paused = frame.exchange.Paused();
+    // A continuing generation member whose previous step's token output was
+    // deferred overlaps its Drain() with the next GPU decode step instead of
+    // running a separate kOutput pass while the GPU sits idle.
+    const bool overlap_output = resident && frame.stage == ChatWork::Stage::kGeneration &&
+                                !generated && !paused && frame.output.deferred_drain();
     // A generating member whose client is behind waits at its completed
     // step (the schedule skips it): no device work until its client reads,
     // so it alone never swaps the model back in only to pause.
-    gated[i] = {.output = frame.literal == nullptr && (frame.stage == ChatWork::Stage::kOutput ||
-                                                       frame.output.pending() || generated),
-                .device = frame.stage == ChatWork::Stage::kPrompt ||
-                          (frame.stage == ChatWork::Stage::kGeneration && !generated && !paused),
-                .paused = paused};
+    gated[i] = {
+        .output = frame.literal == nullptr && !overlap_output &&
+                  (frame.stage == ChatWork::Stage::kOutput || frame.output.pending() || generated),
+        .device = frame.stage == ChatWork::Stage::kPrompt ||
+                  (frame.stage == ChatWork::Stage::kGeneration && !generated && !paused),
+        .paused = paused};
   }
-  switch (scheduler::GateCohortUnit(std::span(gated).first(work.size()),
-                                    server_.resident() == cohort_model_)) {
+  switch (scheduler::GateCohortUnit(std::span(gated).first(work.size()), resident)) {
     case scheduler::CohortGate::kOutput:
       for (std::size_t i = 0; i < work.size(); ++i) {
         if (gated[i].output && !gated[i].paused)
@@ -464,6 +469,21 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       expected += ExpectedSeconds(Phase::kDecode, frame->model.drafted() ? 4 : 1, frame->floors);
     }
     return api::CooperativeBackend::Unit{.phase = Phase::kDecode, .expected_seconds = expected};
+  }
+  // If we did not select a decode wave (e.g. a prompt is next), drain any
+  // deferred decode output before running that non-decode unit.
+  for (auto* base : work) {
+    auto& frame = static_cast<ChatWork&>(*base);
+    if (frame.output.deferred_drain() && !frame.exchange.Paused()) {
+      selected_output_.push_back(&frame);
+    }
+  }
+  if (!selected_output_.empty()) {
+    selected_prompt_ = nullptr;
+    selected_prefill_count_ = 0;
+    selected_decode_.clear();
+    return api::CooperativeBackend::Unit{
+        .phase = Phase::kDecode, .expected_seconds = 0, .advances_request = false};
   }
   if (prompt == nullptr || !cohort_model_->supports_causal_waves()) selected_decode_.clear();
   if (prompt == nullptr && selected_decode_.empty() &&
@@ -774,13 +794,79 @@ std::expected<void, std::string> NodeBackend::Advance(
   if (sessions.empty()) {
     return {};
   }
+  const bool can_overlap = server_.node().threaded() && server_.node().direct();
+  std::vector<ChatWork*> deferred_drain;
+  for (auto* base : work) {
+    auto& frame = static_cast<ChatWork&>(*base);
+    if (frame.output.deferred_drain() && !frame.exchange.Paused() && !frame.exchange.Yielding()) {
+      deferred_drain.push_back(&frame);
+    }
+  }
+  const auto finish_drain = [](ChatWork* frame) {
+    const bool go = frame->output.Drain();
+    if (frame->output.error()) {
+      frame->error = *frame->output.error();
+    } else if (frame->exchange.Yielding()) {
+      frame->yielding = true;
+    } else if (!go && !frame->exchange.Paused()) {
+      frame->cancelled = true;
+    }
+  };
+  bool overlap_ran = false;
+  auto drain_all_deferred = [&]() {
+    for (ChatWork* frame : deferred_drain) {
+      if (frame->output.deferred_drain()) {
+        finish_drain(frame);
+      }
+    }
+  };
+  std::optional<engine::PagedNode::ScopedStepOverlap> overlap;
+  if (!deferred_drain.empty()) {
+    if (can_overlap) {
+      overlap.emplace(server_.node(), [&]() {
+        overlap_ran = true;
+        drain_all_deferred();
+      });
+    } else {
+      drain_all_deferred();
+    }
+  }
+  for (ChatWork* frame : stepped) {
+    const bool defer = can_overlap && frame->literal == nullptr &&
+                       frame->request.stop == nullptr && !frame->output.has_logprobs() &&
+                       !(frame->rendered.tools && frame->rendered.tools->sampling) &&
+                       !frame->exchange.Paused() && !frame->exchange.Yielding();
+    frame->output.SetDeferDrain(defer);
+  }
   const auto wave_start = Clock::now();
-  if (auto advanced = cohort_model_->RunGenerationWave(sessions, true); !advanced) {
+  auto advanced = cohort_model_->RunGenerationWave(sessions, true);
+  overlap.reset();
+  for (ChatWork* frame : stepped) {
+    frame->output.SetDeferDrain(false);
+  }
+  if (!deferred_drain.empty() && !overlap_ran) {
+    drain_all_deferred();
+  }
+  if (!advanced) {
+    for (ChatWork* frame : stepped) {
+      if (frame->output.deferred_drain() && !frame->exchange.Paused() &&
+          !frame->exchange.Yielding() && !frame->yielding) {
+        finish_drain(frame);
+      }
+    }
     if (server_.node().TakeHangCancelled()) {
       return HangCohort("a generation wave");
     }
     Fail("the native chat generation wave failed: " + advanced.error());
     return advanced;
+  }
+  for (ChatWork* frame : stepped) {
+    if (frame->output.deferred_drain() && !frame->exchange.Paused() &&
+        !frame->exchange.Yielding() && !frame->yielding &&
+        (frame->generation_session->done() || frame->generation_session->refused() ||
+         frame->exchange.Stopped() || frame->terminal())) {
+      finish_drain(frame);
+    }
   }
   if (server_.node().TakeHangCancelled()) {
     return HangCohort("a generation wave");  // a step ended after its request was cancelled

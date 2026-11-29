@@ -266,16 +266,22 @@ std::expected<std::shared_ptr<StepTransaction>, StepRefusal> StepTransaction::Be
 
 std::expected<void, StepRefusal> StepTransaction::Admit(const StepRequest& request) {
   const auto& shape = request.shape;
+  bool needs_widening = true;
   if (shape.segments.size() > 1) {
+    const bool same_align =
+        shape.read_align == 0 || shape.read_align == runner_.slots_.read_align(shape.stage);
+    needs_widening = !same_align;
     for (std::size_t index = 0; index < shape.segments.size(); ++index) {
       pl::Segment own = shape.segments[index];
       own.read_cells = runner_.LoneRead(shape.stage, own.past, own.rows);
+      if (own.read_cells != shape.segments[index].read_cells) needs_widening = true;
       const auto* permit = authorization().empty() ? nullptr : &authorization()[index];
       if (auto admitted = runner_.Admit(own, shape.stage, 0, request.advance, permit); !admitted) {
         return std::unexpected(std::move(admitted.error()));
       }
     }
   }
+  if (!needs_widening) return {};
   for (std::size_t index = 0; index < shape.segments.size(); ++index) {
     const auto& s = shape.segments[index];
     const auto* permit = authorization().empty() ? nullptr : &authorization()[index];
@@ -364,6 +370,8 @@ struct StepTransaction::Frame {
   std::vector<std::vector<std::int32_t>> side_rows;
   std::vector<RowRead> row_reads;
   std::expected<Copies, std::string> copies, outputs, features, carries, taps;
+  const Copies* staged_copies = nullptr;
+  const Copies& input_copies() const { return staged_copies != nullptr ? *staged_copies : *copies; }
   bool capture = false, capture_first = false;
   ModelRunner::Plans::Entry* upcoming = nullptr;
   ModelRunner::Plans::Entry* deferred_recording = nullptr;
@@ -1155,8 +1163,20 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
     }
     return Error("an unknown input kind");
   };
-  copies = frame.execution.Stage(program.inputs(), fill, 0);
-  if (!copies) return Refused(copies.error());
+  auto& runs = entry.runs[0];
+  if (!frame.preflight && !program.routed() && frame.execution.graphs() && runs.has_graph()) {
+    auto reused = frame.execution.StageInto(program.inputs(), runs.copies, fill, 0);
+    if (!reused) return Refused(reused.error());
+    if (*reused) {
+      frame.staged_copies = &runs.copies;
+    } else {
+      copies = frame.execution.Stage(program.inputs(), fill, 0);
+      if (!copies) return Refused(copies.error());
+    }
+  } else {
+    copies = frame.execution.Stage(program.inputs(), fill, 0);
+    if (!copies) return Refused(copies.error());
+  }
   outputs = ModelRunner::OutputCopies(program, frame.output_base, frame.output_bytes);
   if (!outputs) return Refused(outputs.error());
   // A drafter's features, copied in on the device before its run, and its
@@ -1194,7 +1214,6 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
   const auto& request = *frame.request;
   const auto& shape = request.shape;
   auto& entry = *frame.entry;
-  auto& copies = frame.copies;
   auto& capture = frame.capture;
   auto& capture_first = frame.capture_first;
   auto& upcoming = frame.upcoming;
@@ -1295,7 +1314,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
   StepPlanRuns& runs = entry.runs[0];
   // A recording made ahead holds the layout its plan's inputs predicted;
   // one that differs from what was staged is dropped (its charge settles).
-  if (runner_.programs_.runs().graphs() && runs.has_graph() && *copies != runs.copies) {
+  if (runner_.programs_.runs().graphs() && runs.has_graph() &&
+      &frame.input_copies() != &runs.copies && frame.input_copies() != runs.copies) {
     runs.DropGraph();
     ++runner_.lookahead_.dropped_ahead;
   }
@@ -1446,7 +1466,6 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
   auto& program = *entry.planned->program;
   auto& runs = entry.runs[0];
   auto& row_reads = frame.row_reads;
-  auto& copies = frame.copies;
   auto& outputs = frame.outputs;
   auto& carries = frame.carries;
   auto& capture = frame.capture;
@@ -1619,8 +1638,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
 
   std::shared_ptr<ModelRunner::RoutedFlight> prepared_route;
   if (batch_) prepared_route = std::move(batch_.data_->entries[batch_index_].route);
-  if (auto begin = runner_.BeginRouted(program, runs, *copies, *outputs, *carries, capture,
-                                       std::move(prepared_route), batch_);
+  if (auto begin = runner_.BeginRouted(program, runs, frame.input_copies(), *outputs, *carries,
+                                       capture, std::move(prepared_route), batch_);
       !begin) {
     const bool reads_ok = drain_read_aheads();
     return Refused(begin.error(), transaction.FinishPreparations().has_value() && reads_ok);
@@ -1711,7 +1730,6 @@ void StepTransaction::Queue(Frame& frame) {
   auto& program = *entry.planned->program;
   auto& runs = entry.runs[0];
   auto& row_reads = frame.row_reads;
-  auto& copies = frame.copies;
   auto& outputs = frame.outputs;
   auto& features = frame.features;
   auto& carries = frame.carries;
@@ -1802,7 +1820,7 @@ void StepTransaction::Queue(Frame& frame) {
         for (const auto& [to, from, bytes] : *features) {
           std::byte* host = nullptr;
           if (embeds) {
-            for (const auto& [dst, staged, at] : *copies)
+            for (const auto& [dst, staged, at] : frame.input_copies())
               if (to >= dst && bytes <= staged && to - dst <= staged - bytes)
                 host = frame.execution.staging() + at + (to - dst);
             if (host == nullptr) {
@@ -1838,14 +1856,15 @@ void StepTransaction::Queue(Frame& frame) {
           saves_queued = true;
         }
         const GraphStats graphs_before = runner_.graph_stats_;
-        const StepQueued q = program.routed()
-                                 ? runner_.QueueRoutedPrefix(native)
-                                 : frame.execution.Queue(runs, *copies, {}, program, *outputs,
-                                                         capture, runner_.graph_stats_, native);
+        const StepQueued q =
+            program.routed()
+                ? runner_.QueueRoutedPrefix(native)
+                : frame.execution.Queue(runs, frame.input_copies(), {}, program, *outputs, capture,
+                                        runner_.graph_stats_, native);
         runner_.AttributeGraphs(graphs_before, ModelRunner::PhaseKey(entry.key.shape));
         // `before` includes input staging. A rejected program promises no
         // program work; copying its inputs cannot quarantine numeric state.
-        copies_queued = copies_queued || (q.before && !copies->empty());
+        copies_queued = copies_queued || (q.before && !frame.input_copies().empty());
         own_wrote = own_wrote || q.result.has_value() ||
                     (!q.result && q.result.error().error == kn::StepError::kUnknown);
         wrote = wrote || own_wrote;

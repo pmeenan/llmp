@@ -276,7 +276,10 @@ class LaunchContext {
 
   // Per-context zero-initialized device arrival counters for fused SSM owner
   // kernels (self-reset to 0 by the last CTA of each launch; CUDA-graph safe).
+  // Each logical counter slot is padded to a 128-byte (32 uint) cache line so
+  // concurrent (owner, group) CTAs never false-share atomic arrival counters.
   static constexpr std::size_t kSsmArrivalCounters = 5U * 64U;
+  static constexpr std::size_t kSsmArrivalStride = 32U;
   unsigned int* ssm_arrival_counters() const { return ssm_arrival_counters_; }
 
  private:

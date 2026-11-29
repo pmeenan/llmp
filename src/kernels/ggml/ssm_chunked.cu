@@ -484,30 +484,54 @@ __device__ __forceinline__ void EvalFusedDt(float dt_raw, float dt_bias, float a
   gate_out = __fmul_rn(dt, a_head);
 }
 
-__device__ __forceinline__ float4 LoadStateV4EvictFirst(const float* p) {
+__device__ __forceinline__ std::uint64_t CreateEvictFirstPolicy() {
+  std::uint64_t policy = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+#endif
+  return policy;
+}
+
+__device__ __forceinline__ float4 LoadStateV4EvictFirstPolicy(const float* p,
+                                                              std::uint64_t policy) {
   float4 v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  std::uint64_t policy = 0;
-  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
   asm volatile("ld.global.cs.L2::cache_hint.v4.f32 {%0, %1, %2, %3}, [%4], %5;\n"
                : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
                : "l"(p), "l"(policy));
 #else
+  (void)policy;
   v = __ldcs(reinterpret_cast<const float4*>(p));
 #endif
   return v;
 }
 
-__device__ __forceinline__ void StoreStateV4Streaming(float* p, float4 v) {
+__device__ __forceinline__ void StoreStateV4StreamingPolicy(float* p, float4 v,
+                                                            std::uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  std::uint64_t policy = 0;
-  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
   asm volatile("st.global.cs.L2::cache_hint.v4.f32 [%0], {%1, %2, %3, %4}, %5;\n"
                :
                : "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(policy));
 #else
+  (void)policy;
   __stcs(reinterpret_cast<float4*>(p), v);
 #endif
+}
+
+__device__ __forceinline__ float4 LoadStateV4EvictFirst(const float* p) {
+  return LoadStateV4EvictFirstPolicy(p, CreateEvictFirstPolicy());
+}
+
+__device__ __forceinline__ void StoreStateV4Streaming(float* p, float4 v) {
+  StoreStateV4StreamingPolicy(p, v, CreateEvictFirstPolicy());
+}
+
+__device__ __forceinline__ float4 LoadConvW4(const float* conv_w, std::int64_t ch) {
+  const float* p = conv_w + (ch * 4);
+  if ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U) {
+    return __ldg(reinterpret_cast<const float4*>(p));
+  }
+  return make_float4(p[0], p[1], p[2], p[3]);
 }
 
 // ------------------------------------------------------------ SsmGateNorm
@@ -1479,8 +1503,7 @@ struct SsmOwnersConvScanArgs {
   float dt_max;
 };
 
-__global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
-  ggml_cuda_pdl_sync();
+__global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
   const int h0 = static_cast<int>(blockIdx.x) * a.heads_per_cta;
   const int col0 = static_cast<int>(blockIdx.y) * a.sv_per_cta;
   const int col_end = min(col0 + a.sv_per_cta, a.sv);
@@ -1495,37 +1518,39 @@ __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
 
   __shared__ float smem_bc[256];
   __shared__ float smem_x[kSsmConvScanMaxSmemX];
+  __shared__ float smem_y[kSsmConvScanMaxSmemX];
   __shared__ float smem_dt;
   __shared__ float smem_decay;
   __shared__ float smem_d;
   __shared__ int smem_is_last;
 
-  // 1. All 256 threads compute the 128 B channels (0..127) and 128 C channels
-  //    (128..255) for (o, hq) into SMEM, preserving SsmOwnersConvKernel's exact
-  //    fmaf + SiluF32 arithmetic.
+  // 1. Pre-load producer-independent B/C conv weights, bias and prior history
+  //    before waiting on PDL sync so they overlap the upstream projection tail.
   const int bc_ch = (tid < 128) ? (a.d_inner + (hq * 128) + tid)
                                 : (a.d_inner + (a.qk_heads * 128) + (hq * 128) + (tid - 128));
-  const float bw0 = a.conv_w[(static_cast<std::int64_t>(bc_ch) * 4) + 0];
-  const float bw1 = a.conv_w[(static_cast<std::int64_t>(bc_ch) * 4) + 1];
-  const float bw2 = a.conv_w[(static_cast<std::int64_t>(bc_ch) * 4) + 2];
-  const float bw3 = a.conv_w[(static_cast<std::int64_t>(bc_ch) * 4) + 3];
-  const float bbias = a.conv_bias != nullptr ? a.conv_bias[bc_ch] : 0.0f;
+  const float4 bw = LoadConvW4(a.conv_w, static_cast<std::int64_t>(bc_ch));
+  const float bbias = a.conv_bias != nullptr ? __ldg(a.conv_bias + bc_ch) : 0.0f;
   float* bhist = a.histories[o] + (static_cast<std::int64_t>(bc_ch) * 3);
   const float bh0 = bhist[0];
   const float bh1 = bhist[1];
   const float bh2 = bhist[2];
+
+  // Wait for upstream projection (xbc / dt_raw) only right before reading it.
+  ggml_cuda_pdl_sync();
   const float bx = a.xbc[(static_cast<std::int64_t>(o) * a.xbc_stride) + bc_ch];
-  const float br = fmaf(bw3, bx, fmaf(bw2, bh2, fmaf(bw1, bh1, fmaf(bw0, bh0, bbias))));
+  const float br = fmaf(bw.w, bx, fmaf(bw.z, bh2, fmaf(bw.y, bh1, fmaf(bw.x, bh0, bbias))));
   smem_bc[tid] = SiluF32(br);
   __syncthreads();
 
   // Synchronize across all CTAs sharing (o, hq) so the last CTA writes the
   // updated B/C histories after every peer has loaded the prior values.
+  // Each (o, hq) counter sits on its own 128-byte cache line.
   if (tid == 0) {
     if (total_ctas_per_hq == 1) {
       smem_is_last = 1;
     } else {
-      const int slot = (o * a.qk_heads) + hq;
+      const std::size_t slot =
+          static_cast<std::size_t>((o * a.qk_heads) + hq) * LaunchContext::kSsmArrivalStride;
       const unsigned int prev = AtomicIncAcqRelGpu(&a.arrival_counters[slot]);
       if (prev == static_cast<unsigned int>(total_ctas_per_hq - 1)) {
         a.arrival_counters[slot] = 0u;
@@ -1543,33 +1568,18 @@ __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
     bhist[2] = bx;
   }
 
-  // Hoist this lane's B and C float4 vectors into registers once for all
-  // heads and sv columns handled by this CTA.
-  const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
-  const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
-
-  const auto load_state = [&](const float* ptr) -> float4 {
-    if ((reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0) {
-      return LoadStateV4EvictFirst(ptr + (lane * 4));
-    }
-    return make_float4(ptr[(lane * 4) + 0], ptr[(lane * 4) + 1], ptr[(lane * 4) + 2],
-                       ptr[(lane * 4) + 3]);
-  };
-  const auto store_state = [&](float* ptr, float4 st) {
-    if ((reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0) {
-      StoreStateV4Streaming(ptr + (lane * 4), st);
-    } else {
-      ptr[(lane * 4) + 0] = st.x;
-      ptr[(lane * 4) + 1] = st.y;
-      ptr[(lane * 4) + 2] = st.z;
-      ptr[(lane * 4) + 3] = st.w;
-    }
-  };
+  // Hoist the L2 eviction policy and state alignment check once for all heads
+  // and sv columns handled by this CTA. B and C stay in SMEM (128-bit
+  // conflict-free loads) to keep register pressure <= 40 regs/thread with
+  // 0 spills (6 CTAs/SM = 100% occupancy on sm_121).
+  const std::uint64_t evict_policy = CreateEvictFirstPolicy();
+  float* const state_owner = a.states[o];
+  const bool state_aligned = (reinterpret_cast<std::uintptr_t>(state_owner) & 15U) == 0U;
 
   // 2. For each head owned by this CTA (all in the same B/C group hq),
   //    compute all col_count x channels + dt/decay in parallel, then sweep
   //    the sk=128 SSD recurrence across 8 warps with double-buffered state
-  //    loads.
+  //    loads and coalesced output stores.
   for (int hi = 0; hi < a.heads_per_cta; ++hi) {
     if (hi > 0) {
       __syncthreads();
@@ -1577,17 +1587,14 @@ __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
     const int h = h0 + hi;
     if (tid < col_count) {
       const int ch_x = (h * a.sv) + col0 + tid;
-      const float xw0 = a.conv_w[(static_cast<std::int64_t>(ch_x) * 4) + 0];
-      const float xw1 = a.conv_w[(static_cast<std::int64_t>(ch_x) * 4) + 1];
-      const float xw2 = a.conv_w[(static_cast<std::int64_t>(ch_x) * 4) + 2];
-      const float xw3 = a.conv_w[(static_cast<std::int64_t>(ch_x) * 4) + 3];
-      const float xbias = a.conv_bias != nullptr ? a.conv_bias[ch_x] : 0.0f;
+      const float4 xw = LoadConvW4(a.conv_w, static_cast<std::int64_t>(ch_x));
+      const float xbias = a.conv_bias != nullptr ? __ldg(a.conv_bias + ch_x) : 0.0f;
       float* xhist = a.histories[o] + (static_cast<std::int64_t>(ch_x) * 3);
       const float xh0 = xhist[0];
       const float xh1 = xhist[1];
       const float xh2 = xhist[2];
       const float xx = a.xbc[(static_cast<std::int64_t>(o) * a.xbc_stride) + ch_x];
-      const float xr = fmaf(xw3, xx, fmaf(xw2, xh2, fmaf(xw1, xh1, fmaf(xw0, xh0, xbias))));
+      const float xr = fmaf(xw.w, xx, fmaf(xw.z, xh2, fmaf(xw.y, xh1, fmaf(xw.x, xh0, xbias))));
       smem_x[tid] = SiluF32(xr);
       xhist[0] = xh1;
       xhist[1] = xh2;
@@ -1614,47 +1621,74 @@ __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
 
     const float dt_val = smem_dt;
     const float decay = smem_decay;
-    const float d_val = smem_d;
 
     int col_local = warp;
     if (col_local < col_count) {
-      float* state_ptr =
-          a.states[o] + (((static_cast<std::int64_t>(h) * a.sv) + col0 + col_local) * 128);
-      float4 st = load_state(state_ptr);
-      while (col_local < col_count) {
-        const int next_local = col_local + 8;
-        float* next_ptr =
-            (next_local < col_count)
-                ? (a.states[o] +
-                   (((static_cast<std::int64_t>(h) * a.sv) + col0 + next_local) * 128))
-                : nullptr;
-        float4 st_next{};
-        if (next_ptr != nullptr) {
-          st_next = load_state(next_ptr);
-        }
-        const float x_val = smem_x[col_local];
-        const float dtx = dt_val * x_val;
-        st.x = fmaf(bv.x, dtx, st.x * decay);
-        st.y = fmaf(bv.y, dtx, st.y * decay);
-        st.z = fmaf(bv.z, dtx, st.z * decay);
-        st.w = fmaf(bv.w, dtx, st.w * decay);
-        float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+      float* state_ptr = state_owner +
+                         (((static_cast<std::int64_t>(h) * a.sv) + col0 + col_local) * 128) +
+                         (lane * 4);
+      if (state_aligned) {
+        float4 st = LoadStateV4EvictFirstPolicy(state_ptr, evict_policy);
+        while (col_local < col_count) {
+          const int next_local = col_local + 8;
+          float4 st_next{};
+          if (next_local < col_count) {
+            st_next = LoadStateV4EvictFirstPolicy(state_ptr + 1024, evict_policy);
+          }
+          const float dtx = dt_val * smem_x[col_local];
+          const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
+          st.x = fmaf(bv.x, dtx, st.x * decay);
+          st.y = fmaf(bv.y, dtx, st.y * decay);
+          st.z = fmaf(bv.z, dtx, st.z * decay);
+          st.w = fmaf(bv.w, dtx, st.w * decay);
+          const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
+          float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-          acc += __shfl_down_sync(0xffffffffu, acc, off);
+          for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+          }
+          StoreStateV4StreamingPolicy(state_ptr, st, evict_policy);
+          if (lane == 0) {
+            smem_y[col_local] = acc;
+          }
+          col_local = next_local;
+          state_ptr += 1024;
+          st = st_next;
         }
-        store_state(state_ptr, st);
-        if (lane == 0) {
-          const int ch_x = (h * a.sv) + col0 + col_local;
-          a.dst[(static_cast<std::int64_t>(o) * a.d_inner) + ch_x] = fmaf(x_val, d_val, acc);
+      } else {
+        while (col_local < col_count) {
+          float4 st = make_float4(state_ptr[0], state_ptr[1], state_ptr[2], state_ptr[3]);
+          const float dtx = dt_val * smem_x[col_local];
+          const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
+          st.x = fmaf(bv.x, dtx, st.x * decay);
+          st.y = fmaf(bv.y, dtx, st.y * decay);
+          st.z = fmaf(bv.z, dtx, st.z * decay);
+          st.w = fmaf(bv.w, dtx, st.w * decay);
+          const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
+          float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+          }
+          state_ptr[0] = st.x;
+          state_ptr[1] = st.y;
+          state_ptr[2] = st.z;
+          state_ptr[3] = st.w;
+          if (lane == 0) {
+            smem_y[col_local] = acc;
+          }
+          col_local += 8;
+          state_ptr += 1024;
         }
-        col_local = next_local;
-        state_ptr = next_ptr;
-        st = st_next;
       }
     }
+    __syncthreads();
+    if (tid < col_count) {
+      const int ch_x = (h * a.sv) + col0 + tid;
+      a.dst[(static_cast<std::int64_t>(o) * a.d_inner) + ch_x] =
+          fmaf(smem_x[tid], smem_d, smem_y[tid]);
+    }
   }
-  __syncthreads();
   ggml_cuda_pdl_lc();
 }
 
@@ -1907,7 +1941,10 @@ std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, g
       const int total_heads = owners * heads;
       if (total_heads >= 512 && (heads_per_group % 2) == 0) {
         heads_per_cta = 2;
-      } else if (total_heads < 128 && head_dim >= 16) {
+      } else if ((total_heads < 128 && head_dim >= 16) || (total_heads <= 256 && head_dim >= 32)) {
+        // Split sv into 2 tiles so moderate CTA counts (e.g., 256 heads at
+        // C4) fill 48+ SMs with 512 CTAs and low wave-tail imbalance while
+        // keeping 4+ double-buffered iterations per warp.
         sv_tiles = 2;
         sv_per_cta = (head_dim + sv_tiles - 1) / sv_tiles;
       }

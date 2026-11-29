@@ -162,6 +162,13 @@ class StepRuns {
       std::function<std::expected<void, std::string>(std::size_t slot, std::span<std::byte> out)>;
   std::expected<Copies, std::string> Stage(std::span<const kernels::InputSlot> inputs,
                                            const Fill& fill, std::uint64_t base) const;
+  // Stages directly against a previously computed copy layout `expected`
+  // (e.g. a captured graph's `runs.copies`) without allocating a new Copies
+  // vector. Returns false if `expected` does not match the layout `Stage`
+  // would produce, or an error if staging exceeds capacity or `fill` fails.
+  std::expected<bool, std::string> StageInto(std::span<const kernels::InputSlot> inputs,
+                                             const Copies& expected, const Fill& fill,
+                                             std::uint64_t base) const;
   // The input copies Stage would return for `inputs`, staging nothing:
   // what a graph captured ahead of its run copies in.
   std::expected<Copies, std::string> Layout(std::span<const kernels::InputSlot> inputs,

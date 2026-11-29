@@ -79,6 +79,35 @@ std::expected<Copies, std::string> StepRuns::Stage(std::span<const kn::InputSlot
   return copies;
 }
 
+std::expected<bool, std::string> StepRuns::StageInto(std::span<const kn::InputSlot> inputs,
+                                                     const Copies& expected, const Fill& fill,
+                                                     std::uint64_t base) const {
+  std::uint64_t staged = base;
+  std::size_t copy = 0;
+  for (const kn::InputSlot& input : inputs) {
+    if (input.kind == kn::InputKind::kFeatures) continue;
+    if (staged > staging_bytes_ || input.bytes > staging_bytes_ - staged) {
+      return Error("the inputs exceed their staging");
+    }
+    if (copy >= expected.size() || expected[copy][0] != input.device_address ||
+        expected[copy][1] != input.bytes || expected[copy][2] != staged) {
+      return false;
+    }
+    ++copy;
+    staged += Round(input.bytes, 256);
+  }
+  if (copy != expected.size()) return false;
+  copy = 0;
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i].kind == kn::InputKind::kFeatures) continue;
+    const auto& [to, bytes, at] = expected[copy++];
+    if (auto filled = fill(i, std::span(staging_ + at, bytes)); !filled) {
+      return std::unexpected(std::move(filled.error()));
+    }
+  }
+  return true;
+}
+
 std::expected<void, kn::StepFailure> StepRuns::Record(
     const Copies& inputs, const std::function<bool(providers::NativeStream)>& between,
     const kn::StepProgram& program, std::span<const RunCopy> outputs,
@@ -322,7 +351,7 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
   }
   if (graphs_ && runs.graph) {
     // What the recording copies must be where the host staged it.
-    if (inputs != runs.copies) {
+    if (&inputs != &runs.copies && inputs != runs.copies) {
       q.result = std::unexpected(
           kn::StepFailure{.error = kn::StepError::kRejected,
                           .detail = "the inputs' staging differs from the captured graph's"});

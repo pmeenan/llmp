@@ -184,7 +184,7 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     }
   }
   unsigned int* ssm_arrival_counters = nullptr;
-  const std::size_t counter_bytes = kSsmArrivalCounters * sizeof(unsigned int);
+  const std::size_t counter_bytes = kSsmArrivalCounters * kSsmArrivalStride * sizeof(unsigned int);
   if (cudaMalloc(&ssm_arrival_counters, counter_bytes) != cudaSuccess ||
       cudaMemset(ssm_arrival_counters, 0, counter_bytes) != cudaSuccess) {
     if (ssm_arrival_counters != nullptr) (void)cudaFree(ssm_arrival_counters);

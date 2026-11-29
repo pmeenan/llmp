@@ -5,6 +5,19 @@
 #include "providers/device_runtime.h"
 
 namespace llmp::engine {
+namespace {
+
+inline void PauseSpin() noexcept {
+#if defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+  __builtin_ia32_pause();
+#else
+  std::this_thread::yield();
+#endif
+}
+
+}  // namespace
 
 PagedNode::OpenRequest::~OpenRequest() {
   // This invalidates only metadata/holder identity, never certifies native
@@ -799,11 +812,9 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
   // Within the request's lease, exactly: the same entries, or each an
   // extent it holds at the contents it recorded (a whole model's closure
   // compares equal at a fraction of the search's cost).
-  const bool same_closure =
-      (closure.revision != 0 && closure.revision == open.closure.revision) ||
-      closure.extents == open.closure.extents;
-  if (!same_closure &&
-      !std::ranges::all_of(closure.extents, [&open](const auto& extent) {
+  const bool same_closure = (closure.revision != 0 && closure.revision == open.closure.revision) ||
+                            closure.extents == open.closure.extents;
+  if (!same_closure && !std::ranges::all_of(closure.extents, [&open](const auto& extent) {
         return std::ranges::binary_search(open.closure.extents, extent);
       })) {
     return Error(std::format("{}: its closure is not within {}'s", what, open.what));
@@ -1038,7 +1049,13 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
     return Error(
         std::format("{}: its step's fence could not be recorded: {}", what, fence.error().detail));
   }
-  if (meanwhile && fence && threaded()) meanwhile();
+  if (fence && threaded()) {
+    if (step_overlap_) {
+      auto overlap = std::exchange(step_overlap_, {});
+      overlap();
+    }
+    if (meanwhile) meanwhile();
+  }
   // The step's result is the next step's input, and a sleeping thread
   // wakes slowly on the Spark (RE-017): asleep through most of the step,
   // spinning around its likely ends (the last few steps' walls on this
@@ -1090,8 +1107,13 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
         // to back throughout, back off.
         std::this_thread::sleep_for(nap);
         nap = std::min<std::chrono::steady_clock::duration>(nap * 2, kDirectNap);
+      } else if (next) {
+        // Inside the final spin_ahead window before expected GPU completion:
+        // stay on-core instead of calling sched_yield(), which can yield a full
+        // scheduler slice to HTTP/client threads right as the GPU finishes.
+        PauseSpin();
       } else {
-        std::this_thread::yield();  // around a likely end, or none known yet
+        std::this_thread::yield();  // unknown duration, early spin
       }
     }
   }

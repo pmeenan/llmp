@@ -1476,11 +1476,16 @@ bool ChatOutput::Push(std::span<const std::int32_t> fresh) {
   if (!ReserveUnread(fresh.size())) return false;
   state_->unread.assign(fresh.begin(), fresh.end());
   state_->consumed = 0;
+  if (state_->defer_drain) {
+    state_->deferred_drain = !fresh.empty();
+    return true;
+  }
   const bool drained = Drain();
   return drained || (!exchange_.Yielding() && exchange_.Paused());
 }
 
 bool ChatOutput::Drain() {
+  state_->deferred_drain = false;
   if (state_->error || exchange_.Stopped()) return false;
   const auto sink = [this](chat::ToolEvent event) { return Send(std::move(event)); };
   const auto checked = [&](chat::ToolStatus status) {
