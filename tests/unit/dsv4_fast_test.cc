@@ -3357,6 +3357,50 @@ TEST_F(Dsv4FastTest, MqaSplitKMultiRowMatchesReferenceAndC1Parity) {
       EXPECT_EQ(std::bit_cast<std::uint32_t>(got_c4[i]), std::bit_cast<std::uint32_t>(got_c1[i]))
           << "C1 vs C4 multi-row owner-0 bit-exact mismatch idx=" << i;
     }
+
+    // 3. Row-invariance across rows=2, 3, 4: row 0 must be memcmp==0 identical
+    //    when the visible KV range [c_begin, c_end) matches (causal context ~1200).
+    constexpr int kInvCells = 1280;
+    const auto k_inv = to_f16(Normal(9800U, static_cast<std::size_t>(kD * kInvCells), 0.25f));
+    auto* k_inv_t = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kD, kInvCells, 1, 1), k_inv);
+    const auto q_inv_raw = Normal(9801U, static_cast<std::size_t>(kD * kHeads * 4), 0.25f);
+    std::vector<float> row0_ref;
+    for (const int rows : {2, 3, 4}) {
+      std::vector<float> q_sub(q_inv_raw.begin(),
+                               q_inv_raw.begin() + static_cast<std::ptrdiff_t>(kD * kHeads * rows));
+      auto* q_base = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kD, kHeads, rows, 1), q_sub);
+      auto* q_v = ggml_permute(c(), q_base, 0, 2, 1, 3);
+      std::vector<float> mask_inv(static_cast<std::size_t>(kInvCells * 32),
+                                  -std::numeric_limits<float>::infinity());
+      for (int r = 0; r < rows; ++r) {
+        for (int ci = 0; ci <= 1200 + r; ++ci) {
+          mask_inv[static_cast<std::size_t>(r * kInvCells + ci)] = 0.0f;
+        }
+      }
+      auto* m_v =
+          Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kInvCells, 32, 1, 1), to_f16(mask_inv));
+      auto* out_v = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kD, kHeads, rows, 1));
+      kg::FlashAttnOwners in_v{};
+      in_v.q = q_v;
+      in_v.mask = m_v;
+      in_v.sinks = s_t;
+      in_v.k[0] = k_inv_t;
+      in_v.v[0] = k_inv_t;
+      in_v.output = out_v;
+      in_v.logical_cohort = 1;
+      in_v.owner_count = 1;
+      in_v.scale = 1.0f / std::sqrt(static_cast<float>(kD));
+      ASSERT_TRUE(kg::CheckFlashAttnOwnersCommon(in_v).has_value());
+      Launched(kg::FlashAttnOwnerRootsCommon(launch(), in_v), "mqa mr row-invariance");
+      const auto got_v = Download(out_v);
+      const std::size_t row0_elems = static_cast<std::size_t>(kD * kHeads);
+      if (row0_ref.empty()) {
+        row0_ref.assign(got_v.begin(), got_v.begin() + static_cast<std::ptrdiff_t>(row0_elems));
+      } else {
+        EXPECT_EQ(std::memcmp(row0_ref.data(), got_v.data(), row0_elems * sizeof(float)), 0)
+            << "row-0 bit-exact invariance mismatch at rows=" << rows;
+      }
+    }
   }
 }
 
