@@ -3146,6 +3146,11 @@ class DockerLlamaServer:
         self._container_name = name
         ckpt_dir = self.checkpoint.parent
         ckpt_file = self.checkpoint.name
+        has_load_mode = any(
+            a in ("--load-mode", "-lm") or a.startswith("--load-mode=")
+            for a in self.extra_args
+        )
+        load_mode_args = [] if has_load_mode else ["--load-mode", "dio"]
         cmd = [
             "sudo",
             "-n",
@@ -3188,6 +3193,7 @@ class DockerLlamaServer:
             str(self.context),
             "-np",
             str(self.slots),
+            *load_mode_args,
             *self.extra_args,
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
