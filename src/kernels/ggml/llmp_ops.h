@@ -407,8 +407,7 @@ struct ShortConvKvPrepSpec {
 
 std::expected<ShortConvKvPrepSpec, KernelFailure> ParseShortConvKvPrep(
     std::span<const ggml_tensor* const> nodes);
-std::expected<void, KernelFailure> CheckShortConvKvPrep(
-    std::span<const ggml_tensor* const> nodes);
+std::expected<void, KernelFailure> CheckShortConvKvPrep(std::span<const ggml_tensor* const> nodes);
 std::expected<void, KernelFailure> RunShortConvKvPrep(LaunchContext& launch,
                                                       std::span<ggml_tensor* const> nodes);
 
@@ -927,6 +926,16 @@ std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node);
 class LaunchContext;
 std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node);
+// Fused multi-owner 1-token GDN recurrence + gated output RMSNorm (F32, BF16,
+// or MXFP8), paired by lowering when llmp.gdn.owners_step feeds llmp.gdn.norm_gate
+// exclusively with 1 row per owner.
+inline constexpr std::string_view kGdnOwnersStepNormGateName = "llmp.gdn.owners_step_norm_gate";
+bool GdnOwnersStepNormGatePairs(const ggml_tensor* step, const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> CheckGdnOwnersStepNormGate(const ggml_tensor* step,
+                                                              const ggml_tensor* norm_gate);
+std::expected<void, KernelFailure> RunGdnOwnersStepNormGate(LaunchContext& launch,
+                                                            ggml_tensor* step,
+                                                            ggml_tensor* norm_gate);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 

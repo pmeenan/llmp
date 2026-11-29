@@ -149,6 +149,8 @@ __global__ void __launch_bounds__(32)
                   __nv_bfloat16* __restrict__ blocks, int n_blocks,
                   const float* __restrict__ weight, const std::int32_t* __restrict__ positions,
                   int t, int d, int ratio, float eps, float theta_scale) {
+  ggml_cuda_pdl_sync();
+  ggml_cuda_pdl_lc();
   const int lane = static_cast<int>(threadIdx.x);
   const int first = positions[0];
   const int last = positions[t - 1];
@@ -337,23 +339,30 @@ __global__ void QsaScoreGenericKernel(const __nv_bfloat16* __restrict__ q,
 }
 
 // Up to kQsaTopKVecRows tokens: a thread a block, its key read once for
-// every token (their BF16 queries in shared memory as floats), each head's
+// every token (their F32 queries rounded to BF16 on load into shared memory
+// as floats, eliminating the separate QsaQueryBf16Kernel launch), each head's
 // sum in dimension order, the heads' relu scores summed in head order.
+// Specialized for kFixedRows = 1, 2, 4 to avoid allocating 64 accumulator
+// registers when scoring 1..4 decode rows.
 constexpr int kVecThreads = 128;
+template <int kFixedRows>
 __global__ void __launch_bounds__(kVecThreads)
-    QsaScoreVecKernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ blocks,
+    QsaScoreVecKernel(const float* __restrict__ q, const __nv_bfloat16* __restrict__ blocks,
                       const std::int32_t* __restrict__ positions, std::uint32_t* __restrict__ keys,
                       int n_blocks, int t, int ratio) {
-  extern __shared__ float query[];  // [t][4][128]
-  for (int i = static_cast<int>(threadIdx.x); i < t * kQueryValues; i += kVecThreads) {
-    query[i] = __bfloat162float(q[i]);
+  ggml_cuda_pdl_sync();
+  constexpr int kRows = kFixedRows > 0 ? kFixedRows : static_cast<int>(kQsaTopKVecRows);
+  const int rows = kFixedRows > 0 ? kFixedRows : t;
+  extern __shared__ float query[];  // [rows][4][128]
+  for (int i = static_cast<int>(threadIdx.x); i < rows * kQueryValues; i += kVecThreads) {
+    query[i] = __bfloat162float(__float2bfloat16_rn(q[i]));
   }
   __syncthreads();
+  ggml_cuda_pdl_lc();
   const int b = (static_cast<int>(blockIdx.x) * kVecThreads) + static_cast<int>(threadIdx.x);
   if (b >= n_blocks) {
     return;
   }
-  constexpr int kRows = static_cast<int>(kQsaTopKVecRows);
   float acc[kRows][kQsaIndexHeads];
 #pragma unroll
   for (int r = 0; r < kRows; ++r) {
@@ -376,7 +385,7 @@ __global__ void __launch_bounds__(kVecThreads)
     }
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-      if (r < t) {
+      if (kFixedRows > 0 || r < rows) {
 #pragma unroll
         for (int h = 0; h < kQsaIndexHeads; ++h) {
           const float* qh = query + (((r * kQsaIndexHeads) + h) * kQsaIndexDim) + (c * 8);
@@ -390,7 +399,7 @@ __global__ void __launch_bounds__(kVecThreads)
   }
 #pragma unroll
   for (int r = 0; r < kRows; ++r) {
-    if (r < t) {
+    if (kFixedRows > 0 || r < rows) {
       float s = Relu(acc[r][0]);
 #pragma unroll
       for (int h = 1; h < kQsaIndexHeads; ++h) {
@@ -775,6 +784,7 @@ __global__ void __launch_bounds__(kSelectThreads)
                         const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ out,
                         uint2* __restrict__ pairs, std::uint32_t* __restrict__ counts, int n_blocks,
                         int width, int ratio, int row, int candidates) {
+  ggml_cuda_pdl_sync();
   __shared__ std::uint32_t key[kTileWords];
   __shared__ SelectShared s;
   const int tile = static_cast<int>(blockIdx.x);
@@ -788,6 +798,7 @@ __global__ void __launch_bounds__(kSelectThreads)
     key[Padded(i)] = src[i];
   }
   __syncthreads();
+  ggml_cuda_pdl_lc();
   const auto at = [&](int i) { return key[Padded(i)]; };
   const auto weight = [&](int i) { return Visible(b0 + i, pos, ratio); };
   std::uint32_t prefix = 0;
@@ -838,6 +849,7 @@ __global__ void __launch_bounds__(kSelectThreads)
     QsaSelectMergeKernel(const uint2* __restrict__ pairs, const std::uint32_t* __restrict__ counts,
                          const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ out,
                          int tiles, int width, int ratio, int row, int candidates) {
+  ggml_cuda_pdl_sync();
   extern __shared__ __align__(16) unsigned char merge_shared[];
   auto& m = *reinterpret_cast<MergeShared*>(merge_shared);
   const int r = static_cast<int>(blockIdx.x);
@@ -867,6 +879,7 @@ __global__ void __launch_bounds__(kSelectThreads)
   __syncthreads();
   const int n = static_cast<int>(m.offset[tiles]);
   const int pos = positions[r];
+  ggml_cuda_pdl_lc();
   const auto at = [&](int i) { return m.key[Padded(i)]; };
   const auto block = [&](int i) { return static_cast<int>(m.block[Padded(i)]); };
   const auto weight = [&](int i) { return Visible(block(i), pos, ratio); };
@@ -891,26 +904,36 @@ constexpr int kGather = 16;
 constexpr int kHead = static_cast<int>(kQsaAttnHead);
 constexpr int kAttnStride = kHead + 8;  // halves a shared row: 528 bytes
 constexpr int kHeadSteps = kHead / 16;
-constexpr std::size_t kAttnShared = static_cast<std::size_t>(2) * kGather * kAttnStride * 2;
+constexpr int kAttnWarps = 2;
+constexpr int kHalfSteps = kHeadSteps / kAttnWarps;  // 8
+constexpr std::size_t kAttnScoreBytes =
+    static_cast<std::size_t>(kAttnWarps) * 32 * 8 * sizeof(float);  // 2048 B
+constexpr std::size_t kAttnShared =
+    (static_cast<std::size_t>(2) * kGather * kAttnStride * 2) + kAttnScoreBytes;
 
-// A warp a work item: token r's KV head kh (its query heads the rows of one
-// 16-row tile) over one share of its cells. Each gather of 16 cells loads K
-// and V rows into shared memory (cp.async, the next gather's K while this
-// one's V is used and its V while the next K is), S = Q K^T, the online
-// softmax per head, O += P V. One share writes the output; several write
-// partial results that QsaAttnCombineKernel sums in share order.
+// Two cooperating warps (64 threads) per work item: token r's KV head kh
+// (its query heads the rows of one 16-row tile) over one share of its cells.
+// Each warp owns half the head dimension (128 cols: 8 k-steps of QK^T and
+// 16 n-tiles of PV), cutting live registers from 255 to ~115 and doubling
+// warp occupancy and cp.async/MMA issue bandwidth per shared-memory tile.
+// Both warps sum the partial QK^T scores in fixed warp order (warp 0 + warp 1)
+// so online softmax and PV remain deterministic bit for bit.
 template <bool kQuantized>
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(64)
     QsaAttnKernel(const float* __restrict__ q, const char* __restrict__ k,
                   const char* __restrict__ v, std::int64_t kv_row_bytes, int cells,
                   const std::int32_t* __restrict__ idx, int row, float* __restrict__ out,
                   float* __restrict__ partial, int heads, int kv_heads, int shares, float scale) {
+  ggml_cuda_pdl_sync();
   extern __shared__ __align__(16) __half gathered[];
   __half* kbuf = gathered;
   __half* vbuf = gathered + (kGather * kAttnStride);
-  const int lane = static_cast<int>(threadIdx.x);
-  const int g = lane / 4;
-  const int tig = lane % 4;
+  auto* sbuf = reinterpret_cast<float*>(vbuf + (kGather * kAttnStride));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int tig = lane & 3;
   const int item = static_cast<int>(blockIdx.x);
   const int share = item % shares;
   const int kh = (item / shares) % kv_heads;
@@ -922,7 +945,8 @@ __global__ void __launch_bounds__(32)
   const int c1 = min(gathers, c0 + per);
   const std::int32_t* list = idx + (static_cast<std::int64_t>(r) * row);
 
-  // The query heads, scaled, as F16 A fragments for every k-step.
+  // This warp's half of the query heads, scaled, as F16 A fragments.
+  const int col_base = warp * (kHead / 2);
   const float* qrow =
       q +
       (((static_cast<std::int64_t>(r) * heads) + (static_cast<std::int64_t>(kh) * group)) * kHead);
@@ -933,18 +957,19 @@ __global__ void __launch_bounds__(32)
     const float2 x = *reinterpret_cast<const float2*>(qrow + (h * kHead) + col);
     return PackHalf2(x.x * scale, x.y * scale);
   };
-  std::uint32_t qa[kHeadSteps][4];
+  std::uint32_t qa[kHalfSteps][4];
 #pragma unroll
-  for (int kk = 0; kk < kHeadSteps; ++kk) {
-    const int col = (kk * 16) + (2 * tig);
+  for (int kk = 0; kk < kHalfSteps; ++kk) {
+    const int col = col_base + (kk * 16) + (2 * tig);
     qa[kk][0] = qpair(g, col);
     qa[kk][1] = qpair(g + 8, col);
     qa[kk][2] = qpair(g, col + 8);
     qa[kk][3] = qpair(g + 8, col + 8);
   }
-  float o[kHead / 8][4];
+  constexpr int kWarpOutTiles = (kHead / 2) / 8;  // 16
+  float o[kWarpOutTiles][4];
 #pragma unroll
-  for (int nt = 0; nt < kHead / 8; ++nt) {
+  for (int nt = 0; nt < kWarpOutTiles; ++nt) {
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
       o[nt][e] = 0.0f;
@@ -955,12 +980,11 @@ __global__ void __launch_bounds__(32)
   float l0 = 0.0f;
   float l1 = 0.0f;
   const std::int64_t head_offset = static_cast<std::int64_t>(kh) * kHead;
-  // One gather's rows of `base` (K or V) into `buf`; a cell outside the
-  // cache (the -1 past a token's cells) is zeros.
+  // Two warps cooperatively gather 16 rows (warp 0: even rows, warp 1: odd rows).
   const auto gather = [&](int c, __half* buf, const char* base) {
     const int mine = lane < kGather ? list[(c * kGather) + lane] : -1;
 #pragma unroll
-    for (int i = 0; i < kGather; ++i) {
+    for (int i = warp; i < kGather; i += kAttnWarps) {
       const int cell = __shfl_sync(kFull, mine, i);
       const bool valid = cell >= 0 && cell < cells;
       if constexpr (kQuantized) {
@@ -1006,7 +1030,7 @@ __global__ void __launch_bounds__(32)
     if constexpr (!kQuantized) {
       CopyWait<1>();  // this gather's K (its V may still be in flight)
     }
-    __syncwarp();
+    __syncthreads();
     float sc[2][4];
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
@@ -1016,17 +1040,36 @@ __global__ void __launch_bounds__(32)
       }
     }
 #pragma unroll
-    for (int kk = 0; kk < kHeadSteps; ++kk) {
+    for (int kk = 0; kk < kHalfSteps; ++kk) {
       std::uint32_t b[4];
-      Ldmatrix4(b, kbuf + (((lane % 8) + ((lane / 16) * 8)) * kAttnStride) + (kk * 16) +
+      Ldmatrix4(b, kbuf + (((lane % 8) + ((lane / 16) * 8)) * kAttnStride) + col_base + (kk * 16) +
                        (((lane / 8) % 2) * 8));
       MmaF16(sc[0], qa[kk], b[0], b[1]);
       MmaF16(sc[1], qa[kk], b[2], b[3]);
     }
-    __syncwarp();
+    float* my_sc = sbuf + (((warp * 32) + lane) * 8);
+    my_sc[0] = sc[0][0];
+    my_sc[1] = sc[0][1];
+    my_sc[2] = sc[0][2];
+    my_sc[3] = sc[0][3];
+    my_sc[4] = sc[1][0];
+    my_sc[5] = sc[1][1];
+    my_sc[6] = sc[1][2];
+    my_sc[7] = sc[1][3];
+    __syncthreads();
     if (more) {
       gather(c + 1, kbuf, k);
     }
+    const float* sc0 = sbuf + (lane * 8);
+    const float* sc1 = sbuf + ((32 + lane) * 8);
+    sc[0][0] = sc0[0] + sc1[0];
+    sc[0][1] = sc0[1] + sc1[1];
+    sc[0][2] = sc0[2] + sc1[2];
+    sc[0][3] = sc0[3] + sc1[3];
+    sc[1][0] = sc0[4] + sc1[4];
+    sc[1][1] = sc0[5] + sc1[5];
+    sc[1][2] = sc0[6] + sc1[6];
+    sc[1][3] = sc0[7] + sc1[7];
     // Cells past the token's are not attended.
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
@@ -1069,7 +1112,7 @@ __global__ void __launch_bounds__(32)
     m0 = n0;
     m1 = n1;
 #pragma unroll
-    for (int nt = 0; nt < kHead / 8; ++nt) {
+    for (int nt = 0; nt < kWarpOutTiles; ++nt) {
       o[nt][0] *= a0;
       o[nt][1] *= a0;
       o[nt][2] *= a1;
@@ -1084,16 +1127,16 @@ __global__ void __launch_bounds__(32)
         CopyWait<0>();
       }
     }
-    __syncwarp();
+    __syncthreads();
 #pragma unroll
-    for (int np = 0; np < kHead / 16; ++np) {
+    for (int np = 0; np < kHalfSteps; ++np) {
       std::uint32_t b[4];
-      Ldmatrix4Trans(b, vbuf + (((lane % 8) + (((lane / 8) % 2) * 8)) * kAttnStride) + (np * 16) +
-                            ((lane / 16) * 8));
+      Ldmatrix4Trans(b, vbuf + (((lane % 8) + (((lane / 8) % 2) * 8)) * kAttnStride) + col_base +
+                            (np * 16) + ((lane / 16) * 8));
       MmaF16(o[2 * np], pa, b[0], b[1]);
       MmaF16(o[(2 * np) + 1], pa, b[2], b[3]);
     }
-    __syncwarp();
+    __syncthreads();
     if (more) {
       gather(c + 1, vbuf, v);
     }
@@ -1101,6 +1144,7 @@ __global__ void __launch_bounds__(32)
   if constexpr (!kQuantized) {
     CopyWait<0>();
   }
+  ggml_cuda_pdl_lc();
   if (shares == 1) {
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
     const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
@@ -1108,8 +1152,8 @@ __global__ void __launch_bounds__(32)
         out + (((static_cast<std::int64_t>(r) * heads) + (static_cast<std::int64_t>(kh) * group)) *
                kHead);
 #pragma unroll
-    for (int nt = 0; nt < kHead / 8; ++nt) {
-      const int col = (nt * 8) + (2 * tig);
+    for (int nt = 0; nt < kWarpOutTiles; ++nt) {
+      const int col = col_base + (nt * 8) + (2 * tig);
       if (g < group) {
         *reinterpret_cast<float2*>(dst + (g * kHead) + col) =
             make_float2(o[nt][0] * i0, o[nt][1] * i0);
@@ -1123,7 +1167,7 @@ __global__ void __launch_bounds__(32)
   }
   // The share's partial result: each head's max and sum, then its output.
   float* part = partial + (static_cast<std::int64_t>(item) * group * (2 + kHead));
-  if (tig == 0) {
+  if (warp == 0 && tig == 0) {
     if (g < group) {
       part[g] = m0;
       part[group + g] = l0;
@@ -1135,8 +1179,8 @@ __global__ void __launch_bounds__(32)
   }
   float* rows = part + (2 * group);
 #pragma unroll
-  for (int nt = 0; nt < kHead / 8; ++nt) {
-    const int col = (nt * 8) + (2 * tig);
+  for (int nt = 0; nt < kWarpOutTiles; ++nt) {
+    const int col = col_base + (nt * 8) + (2 * tig);
     if (g < group) {
       *reinterpret_cast<float2*>(rows + (g * kHead) + col) = make_float2(o[nt][0], o[nt][1]);
     }
@@ -1151,6 +1195,8 @@ __global__ void __launch_bounds__(32)
 __global__ void __launch_bounds__(kHead)
     QsaAttnCombineKernel(const float* __restrict__ partial, float* __restrict__ out, int heads,
                          int kv_heads, int shares) {
+  ggml_cuda_pdl_sync();
+  ggml_cuda_pdl_lc();
   const int col = static_cast<int>(threadIdx.x);
   const int q = static_cast<int>(blockIdx.x) % heads;  // the query head
   const int r = static_cast<int>(blockIdx.x) / heads;
@@ -1378,12 +1424,15 @@ std::expected<void, KernelFailure> RunQsaPool(LaunchContext& launch, ggml_tensor
     const int d = LlmpOpInt(node, 0);
     const int ratio = LlmpOpInt(node, 1);
     const int t = LlmpOpInt(node, 2);
-    QsaPoolKernel<<<static_cast<unsigned>((t + ratio - 1) / ratio), 32, 0, context.stream()>>>(
-        static_cast<const float*>(raw->data), static_cast<std::int64_t>(raw->nb[1] / sizeof(float)),
-        static_cast<int>(raw->ne[1]), static_cast<__nv_bfloat16*>(blocks->data),
-        static_cast<int>(blocks->ne[1]), static_cast<const float*>(node->src[2]->data),
-        static_cast<const std::int32_t*>(node->src[3]->data), t, d, ratio, LlmpOpFloat(node, 3),
-        LlmpOpFloat(node, 4));
+    const ggml_cuda_kernel_launch_params params(
+        dim3(static_cast<unsigned>((t + ratio - 1) / ratio)), dim3(32), 0, context.stream());
+    ggml_cuda_kernel_launch(QsaPoolKernel, params, static_cast<const float*>(raw->data),
+                            static_cast<std::int64_t>(raw->nb[1] / sizeof(float)),
+                            static_cast<int>(raw->ne[1]), static_cast<__nv_bfloat16*>(blocks->data),
+                            static_cast<int>(blocks->ne[1]),
+                            static_cast<const float*>(node->src[2]->data),
+                            static_cast<const std::int32_t*>(node->src[3]->data), t, d, ratio,
+                            LlmpOpFloat(node, 3), LlmpOpFloat(node, 4));
   });
 }
 
@@ -1426,43 +1475,65 @@ std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor
     auto* query = reinterpret_cast<__nv_bfloat16*>(base + layout.query());
     auto* pairs = reinterpret_cast<uint2*>(base + layout.pairs());
     auto* counts = reinterpret_cast<std::uint32_t*>(base + layout.counts());
+    const auto* q_f32 = static_cast<const float*>(node->src[0]->data);
     const auto* positions = static_cast<const std::int32_t*>(node->src[2]->data);
     const auto* blocks = static_cast<const __nv_bfloat16*>(node->src[1]->data);
     auto* out = static_cast<std::int32_t*>(node->data);
     const cudaStream_t stream = context.stream();
     const std::int64_t values = static_cast<std::int64_t>(t) * layout.d * layout.heads;
-    QsaQueryBf16Kernel<<<Blocks(values, 256), 256, 0, stream>>>(
-        static_cast<const float*>(node->src[0]->data), query, values);
-    if (!layout.legacy_scores()) {
-      QsaScoreGenericKernel<<<dim3(Blocks(n_blocks, 128), static_cast<unsigned>(t)), 128, 0,
-                              stream>>>(query, blocks, positions, keys, n_blocks,
-                                        static_cast<int>(layout.d), static_cast<int>(layout.heads),
-                                        ratio);
-    } else if (t <= kQsaTopKVecRows) {
-      QsaScoreVecKernel<<<Blocks(n_blocks, kVecThreads), kVecThreads,
-                          static_cast<std::size_t>(values) * sizeof(float), stream>>>(
-          query, blocks, positions, keys, n_blocks, t, ratio);
+    if (layout.legacy_scores() && t <= kQsaTopKVecRows) {
+      const ggml_cuda_kernel_launch_params score_params(
+          dim3(Blocks(n_blocks, kVecThreads)), dim3(kVecThreads),
+          static_cast<std::size_t>(values) * sizeof(float), stream);
+      if (t == 1) {
+        ggml_cuda_kernel_launch(QsaScoreVecKernel<1>, score_params, q_f32, blocks, positions, keys,
+                                n_blocks, t, ratio);
+      } else if (t == 2) {
+        ggml_cuda_kernel_launch(QsaScoreVecKernel<2>, score_params, q_f32, blocks, positions, keys,
+                                n_blocks, t, ratio);
+      } else if (t == 4) {
+        ggml_cuda_kernel_launch(QsaScoreVecKernel<4>, score_params, q_f32, blocks, positions, keys,
+                                n_blocks, t, ratio);
+      } else {
+        ggml_cuda_kernel_launch(QsaScoreVecKernel<0>, score_params, q_f32, blocks, positions, keys,
+                                n_blocks, t, ratio);
+      }
     } else {
-      // Enough blocks for every multiprocessor twice: the tokens split
-      // when the blocks are few.
-      const unsigned columns = Blocks(n_blocks, kScoreBlocks);
-      const unsigned groups =
-          std::max(1U, std::min(Blocks(t, kScoreTokens), Blocks(192, static_cast<int>(columns))));
-      const int per = static_cast<int>(Blocks(Blocks(t, static_cast<int>(groups)), kScoreTokens)) *
-                      kScoreTokens;
-      QsaScoreMmaKernel<<<dim3(columns, Blocks(t, per)), 128, kScoreShared, stream>>>(
-          query, blocks, positions, keys, n_blocks, t, ratio, per);
+      QsaQueryBf16Kernel<<<Blocks(values, 256), 256, 0, stream>>>(q_f32, query, values);
+      if (!layout.legacy_scores()) {
+        QsaScoreGenericKernel<<<dim3(Blocks(n_blocks, 128), static_cast<unsigned>(t)), 128, 0,
+                                stream>>>(query, blocks, positions, keys, n_blocks,
+                                          static_cast<int>(layout.d),
+                                          static_cast<int>(layout.heads), ratio);
+      } else {
+        // Enough blocks for every multiprocessor twice: the tokens split
+        // when the blocks are few.
+        const unsigned columns = Blocks(n_blocks, kScoreBlocks);
+        const unsigned groups =
+            std::max(1U, std::min(Blocks(t, kScoreTokens), Blocks(192, static_cast<int>(columns))));
+        const int per =
+            static_cast<int>(Blocks(Blocks(t, static_cast<int>(groups)), kScoreTokens)) *
+            kScoreTokens;
+        QsaScoreMmaKernel<<<dim3(columns, Blocks(t, per)), 128, kScoreShared, stream>>>(
+            query, blocks, positions, keys, n_blocks, t, ratio, per);
+      }
     }
     if (tiles == 1) {
-      QsaSelectTileKernel<true><<<dim3(1, static_cast<unsigned>(t)), kSelectThreads, 0, stream>>>(
-          keys, positions, out, pairs, counts, n_blocks, width, ratio, row, candidates);
+      const ggml_cuda_kernel_launch_params sel_params(dim3(1, static_cast<unsigned>(t)),
+                                                      dim3(kSelectThreads), 0, stream);
+      ggml_cuda_kernel_launch(QsaSelectTileKernel<true>, sel_params, keys, positions, out, pairs,
+                              counts, n_blocks, width, ratio, row, candidates);
       return;
     }
-    QsaSelectTileKernel<false>
-        <<<dim3(static_cast<unsigned>(tiles), static_cast<unsigned>(t)), kSelectThreads, 0,
-           stream>>>(keys, positions, out, pairs, counts, n_blocks, width, ratio, row, candidates);
-    QsaSelectMergeKernel<<<static_cast<unsigned>(t), kSelectThreads, kMergeShared, stream>>>(
-        pairs, counts, positions, out, tiles, width, ratio, row, candidates);
+    const ggml_cuda_kernel_launch_params sel_params(
+        dim3(static_cast<unsigned>(tiles), static_cast<unsigned>(t)), dim3(kSelectThreads), 0,
+        stream);
+    ggml_cuda_kernel_launch(QsaSelectTileKernel<false>, sel_params, keys, positions, out, pairs,
+                            counts, n_blocks, width, ratio, row, candidates);
+    const ggml_cuda_kernel_launch_params merge_params(dim3(static_cast<unsigned>(t)),
+                                                      dim3(kSelectThreads), kMergeShared, stream);
+    ggml_cuda_kernel_launch(QsaSelectMergeKernel, merge_params, pairs, counts, positions, out,
+                            tiles, width, ratio, row, candidates);
   });
 }
 
@@ -1489,22 +1560,28 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
     auto* out = static_cast<float*>(node->data);
     if (legacy_mma) {
       const std::int64_t items = static_cast<std::int64_t>(t) * kv_heads * shares;
+      const ggml_cuda_kernel_launch_params attn_params(
+          dim3(static_cast<unsigned>(items)), dim3(kAttnWarps * 32), kAttnShared, context.stream());
       if (k->type == GGML_TYPE_Q8_0) {
-        QsaAttnKernel<true><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
-            static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
-            static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-            static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+        ggml_cuda_kernel_launch(
+            QsaAttnKernel<true>, attn_params, static_cast<const float*>(node->src[0]->data),
+            static_cast<const char*>(k->data), static_cast<const char*>(node->src[2]->data),
+            static_cast<std::int64_t>(k->nb[1]), static_cast<int>(k->ne[1]),
+            static_cast<const std::int32_t*>(node->src[3]->data), row, out, partial, heads,
+            kv_heads, shares, LlmpOpFloat(node, 4));
       } else {
-        QsaAttnKernel<false><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
-            static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
-            static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-            static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+        ggml_cuda_kernel_launch(
+            QsaAttnKernel<false>, attn_params, static_cast<const float*>(node->src[0]->data),
+            static_cast<const char*>(k->data), static_cast<const char*>(node->src[2]->data),
+            static_cast<std::int64_t>(k->nb[1]), static_cast<int>(k->ne[1]),
+            static_cast<const std::int32_t*>(node->src[3]->data), row, out, partial, heads,
+            kv_heads, shares, LlmpOpFloat(node, 4));
       }
       if (shares > 1) {
-        QsaAttnCombineKernel<<<static_cast<unsigned>(t * heads), kHead, 0, context.stream()>>>(
-            partial, out, heads, kv_heads, shares);
+        const ggml_cuda_kernel_launch_params comb_params(dim3(static_cast<unsigned>(t * heads)),
+                                                         dim3(kHead), 0, context.stream());
+        ggml_cuda_kernel_launch(QsaAttnCombineKernel, comb_params, partial, out, heads, kv_heads,
+                                shares);
       }
     } else {
       const std::int64_t generic_items = static_cast<std::int64_t>(t) * heads * shares;

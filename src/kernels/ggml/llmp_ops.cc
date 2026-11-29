@@ -3545,6 +3545,46 @@ std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node) {
                           kS * kS * heads, true);
 }
 
+bool GdnOwnersStepNormGatePairs(const ggml_tensor* step, const ggml_tensor* norm_gate) {
+  if (step == nullptr || norm_gate == nullptr || LlmpOpOf(step) != LlmpOp::kGdnOwnersStep ||
+      LlmpOpOf(norm_gate) != LlmpOp::kGdnNormGate || norm_gate->src[0] != step) {
+    return false;
+  }
+  const std::int32_t owners = LlmpOpInt(step, 0);
+  if (owners <= 0 || owners > kGdnOwnersMax) return false;
+  const ggml_tensor* conv = step->src[0];
+  if (conv == nullptr || conv->ne[1] != owners) return false;
+  return true;
+}
+
+std::expected<void, KernelFailure> CheckGdnOwnersStepNormGate(const ggml_tensor* step,
+                                                              const ggml_tensor* norm_gate) {
+  if (auto checked = CheckGdnOwnersStep(step); !checked) return checked;
+  if (auto checked = CheckGdnNormGate(norm_gate); !checked) return checked;
+  if (!GdnOwnersStepNormGatePairs(step, norm_gate)) {
+    return Rejected(
+        "llmp.gdn.owners_step_norm_gate requires paired 1-row/owner owners_step and norm_gate");
+  }
+  const int owners = static_cast<int>(LlmpOpInt(step, 0));
+  const ggml_tensor* conv = step->src[0];
+  const ggml_tensor* g = step->src[1];
+  const ggml_tensor* beta = step->src[2];
+  const ggml_tensor* weight = norm_gate->src[1];
+  const ggml_tensor* z = norm_gate->src[2];
+  if (!Disjoint(norm_gate, conv, false) || !Disjoint(norm_gate, g, false) ||
+      !Disjoint(norm_gate, beta, false)) {
+    return Rejected("llmp.gdn.owners_step_norm_gate output overlaps step operand");
+  }
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* st = step->src[3 + o];
+    if (!Disjoint(norm_gate, st, false) || !Disjoint(st, weight, false) ||
+        !Disjoint(st, z, false)) {
+      return Rejected("llmp.gdn.owners_step_norm_gate state overlaps norm_gate operand");
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckQ16_0Decode(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kQ16_0Decode, 1); !checked) return checked;
   const ggml_tensor* src = node->src[0];
@@ -7078,8 +7118,7 @@ std::expected<ShortConvKvPrepSpec, KernelFailure> ParseShortConvKvPrep(
     const ggml_tensor* taps = conv->src[1];
     if (x == nullptr || taps == nullptr || AnyEmpty({conv, x, taps}) || !AllSane({conv, x, taps}) ||
         !IsF32(conv) || !IsF32(x) || !IsF32(taps) || !Packed(conv) || !Packed(x) || !Packed(taps)) {
-      return std::unexpected(
-          Rejected("short_conv_kv_prep requires packed F32 x/taps/out").error());
+      return std::unexpected(Rejected("short_conv_kv_prep requires packed F32 x/taps/out").error());
     }
     const std::int64_t width = x->ne[0];
     const std::int64_t total = x->ne[1];
@@ -7233,8 +7272,7 @@ std::expected<ShortConvKvPrepSpec, KernelFailure> ParseShortConvKvPrep(
           Rejected("short_conv_kv_prep set_rows requires 2D packed F32 values").error());
     }
     if (sr->type != GGML_TYPE_F16 && sr->type != GGML_TYPE_F32) {
-      return std::unexpected(
-          Rejected("short_conv_kv_prep cache must be F16 or F32").error());
+      return std::unexpected(Rejected("short_conv_kv_prep cache must be F16 or F32").error());
     }
     const std::size_t dst_elem = sr->type == GGML_TYPE_F32 ? sizeof(float) : sizeof(ggml_fp16_t);
     if (sr->nb[0] != dst_elem || sr->nb[1] % dst_elem != 0) {
@@ -7266,8 +7304,7 @@ std::expected<ShortConvKvPrepSpec, KernelFailure> ParseShortConvKvPrep(
     ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(matched_side)];
     if (vals->ne[0] != side.width || vals->ne[1] != side.n || sr->ne[0] != side.width ||
         ids->ne[0] != side.n) {
-      return std::unexpected(
-          Rejected("short_conv_kv_prep set_rows shape mismatch").error());
+      return std::unexpected(Rejected("short_conv_kv_prep set_rows shape mismatch").error());
     }
     const std::size_t owner_bytes =
         static_cast<std::size_t>(side.n) * static_cast<std::size_t>(side.width) * sizeof(float);
@@ -7304,16 +7341,14 @@ std::expected<ShortConvKvPrepSpec, KernelFailure> ParseShortConvKvPrep(
     const ShortConvKvPrepSide& side = spec.side[static_cast<std::size_t>(s)];
     for (int o = 0; o < side.owners; ++o) {
       if (side.caches[static_cast<std::size_t>(o)] == nullptr) {
-        return std::unexpected(
-            Rejected("short_conv_kv_prep missing owner store").error());
+        return std::unexpected(Rejected("short_conv_kv_prep missing owner store").error());
       }
     }
   }
   return spec;
 }
 
-std::expected<void, KernelFailure> CheckShortConvKvPrep(
-    std::span<const ggml_tensor* const> nodes) {
+std::expected<void, KernelFailure> CheckShortConvKvPrep(std::span<const ggml_tensor* const> nodes) {
   auto parsed = ParseShortConvKvPrep(nodes);
   if (!parsed) return std::unexpected(parsed.error());
   const ShortConvKvPrepSpec& spec = *parsed;

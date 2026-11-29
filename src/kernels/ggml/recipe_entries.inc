@@ -1649,6 +1649,15 @@ LLMP_GGML_RECIPE("llmp.gdn.owners_step", llmp::ir::Fused(llmp::ir::FusedKind::kG
                  1, ([](ConstNodes n) { return CheckGdnOwnersStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersStep(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kGdnOwnersStepNormGateName, llmp::ir::Fused(llmp::ir::FusedKind::kNormGate),
+                 "GdnOwnersStepNormGateKernel: fused multi-owner 1-token GDN recurrence + gated "
+                 "output RMSNorm (F32, BF16, or MXFP8), 1 CTA per (head, owner); paired by "
+                 "lowering only",
+                 2, ([](ConstNodes n) { return CheckGdnOwnersStepNormGate(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGdnOwnersStepNormGate(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE(kQ16_0DecodeName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "Q16_0DecodeKernel: decode 128-element symmetric 16-bit blocks (FP32 scale + 128 "
                  "I16) to F32",

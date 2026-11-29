@@ -4447,8 +4447,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     // Fuse decode K/V llmp.short_conv (1 or 2 sides, n <= 32, no addend) +
     // optional per-head llmp.l2_clip / ggml.rms_norm + per-owner set_rows
     // cache stores into one ShortConvKvPrepKernel launch with PDL.
-    if (impl.name == kShortConvName && want.size() == 1 &&
-        LlmpOpInt(want[0], 4) == 0 &&
+    if (impl.name == kShortConvName && want.size() == 1 && LlmpOpInt(want[0], 4) == 0 &&
         (want[0]->ne[1] / std::max(1, LlmpOpInt(want[0], 1))) <= 32) {
       const auto dead_outside = [&](const ggml_tensor* t,
                                     const std::vector<ggml_tensor*>& internal) {
@@ -6732,6 +6731,29 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       want.push_back(wanted[i + 1][0]);
       if (auto e = emit(kSsmOwnersConvScanName, std::move(want), origins); !e) return e;
       continue;
+    }
+    if (impl.name == kGdnOwnersStepName && want.size() == 1) {
+      if (const auto next = next_real(i);
+          next && registry_.at(plan_.steps[*next].implementation).name == kGdnNormGateName &&
+          wanted[*next].size() == 1 && dead_tensor(want[0], wanted[*next][0]) &&
+          GdnOwnersStepNormGatePairs(want[0], wanted[*next][0])) {
+        ggml_tensor* const st_step = want[0];
+        ggml_tensor* const ng = wanted[*next][0];
+        bool disjoint = !same_storage(ng, st_step->src[0]) && !same_storage(ng, st_step->src[1]) &&
+                        !same_storage(ng, st_step->src[2]);
+        const int owners = LlmpOpInt(st_step, 1);
+        for (int o = 0; disjoint && o < owners; ++o) {
+          const ggml_tensor* st = st_step->src[3 + o];
+          disjoint = !same_storage(ng, st) && !same_storage(st, ng->src[1]) &&
+                     !same_storage(st, ng->src[2]);
+        }
+        if (disjoint) {
+          const std::array origins{i, *next};
+          want.push_back(ng);
+          if (auto e = emit(kGdnOwnersStepNormGateName, std::move(want), origins); !e) return e;
+          continue;
+        }
+      }
     }
     if (impl.name == kBlockMixName && want.size() == 1 && want[0] != nullptr &&
         want[0]->src[0] != nullptr && want[0]->src[1] != nullptr) {
@@ -10136,6 +10158,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 2)
         return Refused("an SSM owners conv/scan pair without its two nodes");
       if (!measuring) valid = CheckSsmOwnersConvScan(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kGdnOwnersStepNormGateName) {
+      if (step.nodes.size() != 2)
+        return Refused("a GDN owners step/norm_gate pair without its two nodes");
+      if (!measuring) valid = CheckGdnOwnersStepNormGate(step.nodes[0], step.nodes[1]);
     } else if (step.implementation == kBlockMixRmsNormName ||
                step.implementation == kBlockMixRmsNormElideName ||
                step.implementation == kBlockMixRmsNormBf16ElideName) {

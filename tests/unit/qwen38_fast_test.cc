@@ -1917,6 +1917,121 @@ TEST_F(Qwen38FastTest, GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit) {
   }
 }
 
+TEST_F(Qwen38FastTest, GdnOwnersStepNormGateMatchesUnfusedBitForBit) {
+  constexpr std::int64_t d = 128;
+  constexpr std::int64_t hk = 2;
+  constexpr std::int64_t hv = 4;
+  constexpr std::int64_t ch = ((2 * hk) + hv) * d;
+  constexpr std::int64_t owners = 4;
+  std::uint64_t seed = 900;
+
+  const auto encode_q16 = [](const std::vector<float>& f) {
+    const std::size_t n_blocks = f.size() / 128;
+    std::vector<std::int16_t> out(n_blocks * static_cast<std::size_t>(kg::kQ16_0BlockI16), 0);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+      float amax = 0.0f;
+      for (std::size_t i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(f[(b * 128) + i]));
+      const float sc = amax > 1e-30f ? amax / 32767.0f : 0.0f;
+      const float inv = amax > 1e-30f ? 32767.0f / amax : 0.0f;
+      std::int16_t* dst = out.data() + (b * static_cast<std::size_t>(kg::kQ16_0BlockI16));
+      std::memcpy(dst, &sc, sizeof(float));
+      for (std::size_t i = 0; i < 128; ++i) {
+        const float q = std::clamp(std::nearbyint(f[(b * 128) + i] * inv), -32767.0f, 32767.0f);
+        dst[2 + i] = static_cast<std::int16_t>(q);
+      }
+    }
+    return out;
+  };
+
+  for (const int state_kind : {0, 1, 2}) {  // 0: F32, 1: F16, 2: Q16_0
+    for (const ggml_type out_type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_I8}) {
+      for (const bool z_bf16 : {false, true}) {
+        for (const std::int32_t gate_mode : {0, 1}) {  // 0: sigmoid, 1: silu
+          for (const bool grouped : {false, true}) {
+            SCOPED_TRACE(std::format("state={} out={} z_bf16={} gate={} grouped={}", state_kind,
+                                     ggml_type_name(out_type), z_bf16, gate_mode, grouped));
+            arena_ = std::make_unique<TensorArena>(TensorArena::Create(512).value());
+            const auto conv_h = Normal(seed++, static_cast<std::size_t>(ch * owners));
+            auto g_h = Normal(seed++, static_cast<std::size_t>(hv * owners), 0.5f);
+            for (float& v : g_h) v = -std::abs(v);
+            auto beta_h = Normal(seed++, static_cast<std::size_t>(hv * owners));
+            for (float& v : beta_h) v = static_cast<float>(Sigmoid(v));
+            const auto norm_w_h = Normal(seed++, static_cast<std::size_t>(d), 0.5f);
+            const auto z_f = Normal(seed++, static_cast<std::size_t>(d * hv * owners));
+            const auto z_b = ToBf16(z_f);
+
+            std::vector<std::vector<float>> state_h;
+            for (std::int64_t o = 0; o < owners; ++o) {
+              state_h.push_back(Normal(seed++, static_cast<std::size_t>(d * d * hv), 0.1f));
+            }
+            const auto make_state = [&](const std::vector<float>& v) {
+              if (state_kind == 0) {
+                return Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, d, hv), v);
+              }
+              if (state_kind == 1) {
+                std::vector<std::uint16_t> h(v.size());
+                std::ranges::transform(v, h.begin(), [](float x) { return ggml_fp32_to_fp16(x); });
+                return Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, d, hv), h);
+              }
+              return Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_I16, kg::kQ16_0BlockI16, d, hv),
+                          encode_q16(v));
+            };
+
+            ggml_tensor* conv = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, ch, owners), conv_h);
+            ggml_tensor* g = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, owners), g_h);
+            ggml_tensor* beta = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, owners), beta_h);
+            ggml_tensor* norm_w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), norm_w_h);
+            ggml_tensor* z =
+                z_bf16 ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d * hv, owners), z_b)
+                       : Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d * hv, owners), z_f);
+
+            // Unfused: GdnOwnersStep + GdnNormGate.
+            std::vector<ggml_tensor*> ref_states;
+            for (std::int64_t o = 0; o < owners; ++o) {
+              ref_states.push_back(make_state(state_h[static_cast<std::size_t>(o)]));
+            }
+            ggml_tensor* ref_step = kg::GdnOwnersStep(c(), conv, g, beta, ref_states, hk, grouped);
+            ASSERT_NE(ref_step, nullptr);
+            ggml_tensor* ref_ng =
+                kg::GdnNormGate(c(), ref_step, norm_w, z, kEps, out_type, gate_mode);
+            ASSERT_NE(ref_ng, nullptr);
+            TensorArena::Bind(ref_step, Allocate(ggml_nbytes(ref_step)));
+            TensorArena::Bind(ref_ng, Allocate(ggml_nbytes(ref_ng)));
+            // Poison output buffer before running to verify padding scales are zeroed.
+            ASSERT_EQ(cudaMemset(ref_ng->data, 0xA5, ggml_nbytes(ref_ng)), cudaSuccess);
+            ASSERT_TRUE(kg::RunGdnOwnersStep(launch(), ref_step).has_value());
+            ASSERT_TRUE(kg::RunGdnNormGate(launch(), ref_ng).has_value());
+
+            // Fused: GdnOwnersStepNormGate.
+            std::vector<ggml_tensor*> fused_states;
+            for (std::int64_t o = 0; o < owners; ++o) {
+              fused_states.push_back(make_state(state_h[static_cast<std::size_t>(o)]));
+            }
+            ggml_tensor* fused_step =
+                kg::GdnOwnersStep(c(), conv, g, beta, fused_states, hk, grouped);
+            ASSERT_NE(fused_step, nullptr);
+            ggml_tensor* fused_ng =
+                kg::GdnNormGate(c(), fused_step, norm_w, z, kEps, out_type, gate_mode);
+            ASSERT_NE(fused_ng, nullptr);
+            TensorArena::Bind(fused_step, Allocate(ggml_nbytes(fused_step)));
+            TensorArena::Bind(fused_ng, Allocate(ggml_nbytes(fused_ng)));
+            ASSERT_EQ(cudaMemset(fused_ng->data, 0x5A, ggml_nbytes(fused_ng)), cudaSuccess);
+            ASSERT_TRUE(kg::GdnOwnersStepNormGatePairs(fused_step, fused_ng));
+            ASSERT_TRUE(kg::CheckGdnOwnersStepNormGate(fused_step, fused_ng).has_value());
+            ASSERT_TRUE(kg::RunGdnOwnersStepNormGate(launch(), fused_step, fused_ng).has_value());
+
+            EXPECT_EQ(Download<std::uint8_t>(fused_ng), Download<std::uint8_t>(ref_ng));
+            for (std::int64_t o = 0; o < owners; ++o) {
+              EXPECT_EQ(Download<std::uint8_t>(fused_states[static_cast<std::size_t>(o)]),
+                        Download<std::uint8_t>(ref_states[static_cast<std::size_t>(o)]));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 // Decode's history (fewer rows than taps): the old history's last taps then
 // the rows, from F32 and BF16 rows.
 TEST_F(Qwen38FastTest, GdnHistoryShiftsTheOldHistoryForShortChunks) {
