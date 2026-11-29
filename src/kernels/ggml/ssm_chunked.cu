@@ -1445,12 +1445,11 @@ constexpr int kSsmConvScanMaxGroups = 64;
 
 __device__ __forceinline__ unsigned int AtomicIncAcqRelGpu(unsigned int* ptr) {
   unsigned int prev = 0;
-  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
-               : "=r"(prev)
-               : "l"(ptr)
-               : "memory");
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(ptr) : "memory");
   return prev;
 }
+
+constexpr int kSsmConvScanMaxSmemX = 256;
 
 struct SsmOwnersConvScanArgs {
   const float* xbc;
@@ -1469,6 +1468,8 @@ struct SsmOwnersConvScanArgs {
   int qk_heads;
   int sv;
   int d_inner;
+  int heads_per_cta;
+  int sv_per_cta;
   std::int64_t xbc_stride;
   std::int64_t sg1, sg2, sb1, sb2;
   std::int64_t dt_raw_stride;
@@ -1480,17 +1481,23 @@ struct SsmOwnersConvScanArgs {
 
 __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
   ggml_cuda_pdl_sync();
-  const int h = static_cast<int>(blockIdx.x);
-  const int sv_tile = static_cast<int>(blockIdx.y);
+  const int h0 = static_cast<int>(blockIdx.x) * a.heads_per_cta;
+  const int col0 = static_cast<int>(blockIdx.y) * a.sv_per_cta;
+  const int col_end = min(col0 + a.sv_per_cta, a.sv);
+  const int col_count = col_end - col0;
   const int o = static_cast<int>(blockIdx.z);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid / 32;
   const int lane = tid % 32;
-  const int col = (sv_tile * 8) + warp;
-  const int hq = h / (a.heads / a.qk_heads);
-  const int total_ctas_per_hq = (a.heads / a.qk_heads) * static_cast<int>(gridDim.y);
+  const int heads_per_group = a.heads / a.qk_heads;
+  const int hq = h0 / heads_per_group;
+  const int total_ctas_per_hq = (heads_per_group / a.heads_per_cta) * static_cast<int>(gridDim.y);
 
   __shared__ float smem_bc[256];
+  __shared__ float smem_x[kSsmConvScanMaxSmemX];
+  __shared__ float smem_dt;
+  __shared__ float smem_decay;
+  __shared__ float smem_d;
   __shared__ int smem_is_last;
 
   // 1. All 256 threads compute the 128 B channels (0..127) and 128 C channels
@@ -1536,12 +1543,40 @@ __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
     bhist[2] = bx;
   }
 
-  // 2. Each warp computes its unique x channel conv + in-place history update
-  //    and runs the 1-row sk=128 SSD recurrence using SMEM B and C.
-  if (col < a.sv) {
-    const int ch_x = (h * a.sv) + col;
-    float x_val = 0.0f;
-    if (lane == 0) {
+  // Hoist this lane's B and C float4 vectors into registers once for all
+  // heads and sv columns handled by this CTA.
+  const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
+  const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
+
+  const auto load_state = [&](const float* ptr) -> float4 {
+    if ((reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0) {
+      return LoadStateV4EvictFirst(ptr + (lane * 4));
+    }
+    return make_float4(ptr[(lane * 4) + 0], ptr[(lane * 4) + 1], ptr[(lane * 4) + 2],
+                       ptr[(lane * 4) + 3]);
+  };
+  const auto store_state = [&](float* ptr, float4 st) {
+    if ((reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0) {
+      StoreStateV4Streaming(ptr + (lane * 4), st);
+    } else {
+      ptr[(lane * 4) + 0] = st.x;
+      ptr[(lane * 4) + 1] = st.y;
+      ptr[(lane * 4) + 2] = st.z;
+      ptr[(lane * 4) + 3] = st.w;
+    }
+  };
+
+  // 2. For each head owned by this CTA (all in the same B/C group hq),
+  //    compute all col_count x channels + dt/decay in parallel, then sweep
+  //    the sk=128 SSD recurrence across 8 warps with double-buffered state
+  //    loads.
+  for (int hi = 0; hi < a.heads_per_cta; ++hi) {
+    if (hi > 0) {
+      __syncthreads();
+    }
+    const int h = h0 + hi;
+    if (tid < col_count) {
+      const int ch_x = (h * a.sv) + col0 + tid;
       const float xw0 = a.conv_w[(static_cast<std::int64_t>(ch_x) * 4) + 0];
       const float xw1 = a.conv_w[(static_cast<std::int64_t>(ch_x) * 4) + 1];
       const float xw2 = a.conv_w[(static_cast<std::int64_t>(ch_x) * 4) + 2];
@@ -1553,16 +1588,14 @@ __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
       const float xh2 = xhist[2];
       const float xx = a.xbc[(static_cast<std::int64_t>(o) * a.xbc_stride) + ch_x];
       const float xr = fmaf(xw3, xx, fmaf(xw2, xh2, fmaf(xw1, xh1, fmaf(xw0, xh0, xbias))));
-      x_val = SiluF32(xr);
+      smem_x[tid] = SiluF32(xr);
       xhist[0] = xh1;
       xhist[1] = xh2;
       xhist[2] = xx;
     }
-    x_val = __shfl_sync(0xffffffffu, x_val, 0);
-
-    float dt_val = 0.0f;
-    float decay = 0.0f;
-    if (lane == 0) {
+    if (tid == 0) {
+      float dt_val = 0.0f;
+      float decay = 0.0f;
       if (a.fused_dt) {
         float gate_val = 0.0f;
         const float raw = a.gate[(static_cast<std::int64_t>(o) * a.dt_raw_stride) + h];
@@ -1573,41 +1606,52 @@ __global__ void SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
         decay = expf(a.gate[(static_cast<std::int64_t>(o) * a.sg2) + (h * a.sg1)]);
         dt_val = a.dt[(static_cast<std::int64_t>(o) * a.sb2) + (h * a.sb1)];
       }
+      smem_dt = dt_val;
+      smem_decay = decay;
+      smem_d = a.d_head[h];
     }
-    dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
-    decay = __shfl_sync(0xffffffffu, decay, 0);
+    __syncthreads();
 
-    const float dtx = dt_val * x_val;
-    const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
-    const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
-    float* state_ptr = a.states[o] + (((static_cast<std::int64_t>(h) * a.sv) + col) * 128);
-    const bool state_aligned = (reinterpret_cast<std::uintptr_t>(state_ptr) % 16) == 0;
-    float4 st;
-    if (state_aligned) {
-      st = LoadStateV4EvictFirst(state_ptr + (lane * 4));
-    } else {
-      st = make_float4(state_ptr[(lane * 4) + 0], state_ptr[(lane * 4) + 1],
-                       state_ptr[(lane * 4) + 2], state_ptr[(lane * 4) + 3]);
-    }
-    st.x = fmaf(bv.x, dtx, st.x * decay);
-    st.y = fmaf(bv.y, dtx, st.y * decay);
-    st.z = fmaf(bv.z, dtx, st.z * decay);
-    st.w = fmaf(bv.w, dtx, st.w * decay);
-    float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+    const float dt_val = smem_dt;
+    const float decay = smem_decay;
+    const float d_val = smem_d;
+
+    int col_local = warp;
+    if (col_local < col_count) {
+      float* state_ptr =
+          a.states[o] + (((static_cast<std::int64_t>(h) * a.sv) + col0 + col_local) * 128);
+      float4 st = load_state(state_ptr);
+      while (col_local < col_count) {
+        const int next_local = col_local + 8;
+        float* next_ptr =
+            (next_local < col_count)
+                ? (a.states[o] +
+                   (((static_cast<std::int64_t>(h) * a.sv) + col0 + next_local) * 128))
+                : nullptr;
+        float4 st_next{};
+        if (next_ptr != nullptr) {
+          st_next = load_state(next_ptr);
+        }
+        const float x_val = smem_x[col_local];
+        const float dtx = dt_val * x_val;
+        st.x = fmaf(bv.x, dtx, st.x * decay);
+        st.y = fmaf(bv.y, dtx, st.y * decay);
+        st.z = fmaf(bv.z, dtx, st.z * decay);
+        st.w = fmaf(bv.w, dtx, st.w * decay);
+        float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      acc += __shfl_down_sync(0xffffffffu, acc, off);
-    }
-    if (state_aligned) {
-      StoreStateV4Streaming(state_ptr + (lane * 4), st);
-    } else {
-      state_ptr[(lane * 4) + 0] = st.x;
-      state_ptr[(lane * 4) + 1] = st.y;
-      state_ptr[(lane * 4) + 2] = st.z;
-      state_ptr[(lane * 4) + 3] = st.w;
-    }
-    if (lane == 0) {
-      a.dst[(static_cast<std::int64_t>(o) * a.d_inner) + ch_x] = fmaf(x_val, a.d_head[h], acc);
+        for (int off = 16; off > 0; off >>= 1) {
+          acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        store_state(state_ptr, st);
+        if (lane == 0) {
+          const int ch_x = (h * a.sv) + col0 + col_local;
+          a.dst[(static_cast<std::int64_t>(o) * a.d_inner) + ch_x] = fmaf(x_val, d_val, acc);
+        }
+        col_local = next_local;
+        state_ptr = next_ptr;
+        st = st_next;
+      }
     }
   }
   __syncthreads();
@@ -1819,8 +1863,8 @@ std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, g
         .detail = "llmp.ssm.owners_conv_scan missing per-context arrival counters",
     });
   }
-  return launch.Run(
-      base::Bytes(0), [conv, scan, arrival_counters](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [conv, scan,
+                                     arrival_counters](ggml_backend_cuda_context& context) {
     const int owners = static_cast<int>(LlmpOpInt(conv, 0));
     const int has_bias = static_cast<int>(LlmpOpInt(conv, 1));
     const int heads = static_cast<int>(LlmpOpInt(scan, 1));
@@ -1855,12 +1899,30 @@ std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, g
       args.histories[o] = static_cast<float*>(conv->src[2 + o]->data);
       args.states[o] = static_cast<float*>(scan->src[4 + o]->data);
     }
+    const int heads_per_group = heads / groups;
+    int heads_per_cta = 1;
+    int sv_per_cta = head_dim;
+    int sv_tiles = 1;
+    if (head_dim <= kSsmConvScanMaxSmemX) {
+      const int total_heads = owners * heads;
+      if (total_heads >= 512 && (heads_per_group % 2) == 0) {
+        heads_per_cta = 2;
+      } else if (total_heads < 128 && head_dim >= 16) {
+        sv_tiles = 2;
+        sv_per_cta = (head_dim + sv_tiles - 1) / sv_tiles;
+      }
+    } else {
+      sv_per_cta = kSsmConvScanMaxSmemX;
+      sv_tiles = (head_dim + sv_per_cta - 1) / sv_per_cta;
+    }
     args.arrival_counters = arrival_counters;
     args.owners = owners;
     args.heads = heads;
     args.qk_heads = groups;
     args.sv = head_dim;
     args.d_inner = heads * head_dim;
+    args.heads_per_cta = heads_per_cta;
+    args.sv_per_cta = sv_per_cta;
     args.xbc_stride = static_cast<std::int64_t>(xbc->nb[1] / sizeof(float));
     args.sg1 = fused_dt ? 0 : static_cast<std::int64_t>(s1->nb[1] / sizeof(float));
     args.sg2 = fused_dt ? 0 : static_cast<std::int64_t>(s1->nb[2] / sizeof(float));
@@ -1871,7 +1933,7 @@ std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, g
     args.has_dt_clamp = has_dt_clamp;
     args.dt_min = dt_min;
     args.dt_max = dt_max;
-    const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>((head_dim + 7) / 8),
+    const dim3 grid(static_cast<unsigned>(heads / heads_per_cta), static_cast<unsigned>(sv_tiles),
                     static_cast<unsigned>(owners));
     const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, context.stream());
     ggml_cuda_kernel_launch(SsmOwnersConvScanKernel, params, args);

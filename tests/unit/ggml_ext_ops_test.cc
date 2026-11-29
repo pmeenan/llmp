@@ -14409,6 +14409,102 @@ TEST_F(GgmlExtOpsTest, SsmOwnersConvScanFusedMatchesUnfusedBitExact) {
           << "unaligned state bit mismatch at " << i;
     }
   }
+
+  // Verify Nemotron-H packed-head regimes: (heads=64, groups=8, owners=4 ->
+  // heads_per_cta=1, sv_tiles=1) and (heads=128, groups=8, owners=4 ->
+  // heads_per_cta=2, sv_tiles=1) across 2 back-to-back steps.
+  for (const std::int64_t heads : {std::int64_t{64}, std::int64_t{128}}) {
+    constexpr int kOwners = 4;
+    constexpr std::int64_t kDim = 64;
+    constexpr std::int64_t kSk = 128;
+    constexpr std::int64_t kGrps = 8;
+    const std::int64_t inner = heads * kDim;
+    const std::int64_t conv_ch = inner + (2 * kGrps * kSk);
+    const std::int64_t state_elems = kSk * inner;
+    const std::int64_t proj_tot = inner + conv_ch + heads;
+    const std::size_t seed_base = heads == 64 ? 7800 : 7900;
+    SCOPED_TRACE(std::format("packed heads={} groups={} owners={}", heads, kGrps, kOwners));
+
+    const auto cw_v = Normal(seed_base + 1, static_cast<std::size_t>(4 * conv_ch), 0.3f);
+    const auto cb_v = Normal(seed_base + 2, static_cast<std::size_t>(conv_ch), 0.2f);
+    const auto dt_bias_v = Normal(seed_base + 3, static_cast<std::size_t>(heads), 0.5f);
+    auto a_v = Normal(seed_base + 4, static_cast<std::size_t>(heads), 0.5f);
+    for (float& x : a_v) x = -std::fabs(x) - 0.1f;
+    const auto d_v = Normal(seed_base + 5, static_cast<std::size_t>(heads), 0.5f);
+
+    ggml_tensor* t_cw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, conv_ch), cw_v);
+    ggml_tensor* t_cb = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, conv_ch), cb_v);
+    ggml_tensor* t_dt_bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, heads), dt_bias_v);
+    ggml_tensor* t_a = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, heads), a_v);
+    ggml_tensor* t_d = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, heads), d_v);
+
+    std::vector<ggml_tensor*> hist_u(kOwners), state_u(kOwners), hist_f(kOwners), state_f(kOwners);
+    for (int o = 0; o < kOwners; ++o) {
+      const auto h_init = Normal(seed_base + 10 + static_cast<std::size_t>(o),
+                                 static_cast<std::size_t>(3 * conv_ch), 0.4f);
+      const auto s_init = Normal(seed_base + 20 + static_cast<std::size_t>(o),
+                                 static_cast<std::size_t>(state_elems), 0.2f);
+      hist_u[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * conv_ch, 1), h_init);
+      state_u[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, state_elems, 1), s_init);
+      hist_f[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * conv_ch, 1), h_init);
+      state_f[static_cast<std::size_t>(o)] =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, state_elems, 1), s_init);
+    }
+
+    for (int step = 0; step < 2; ++step) {
+      const auto proj_v = Normal(seed_base + 30 + static_cast<std::size_t>(step),
+                                 static_cast<std::size_t>(proj_tot * kOwners), 1.0f);
+      ggml_tensor* t_proj =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, proj_tot, kOwners), proj_v);
+      const std::size_t el = sizeof(float);
+      ggml_tensor* t_xbc =
+          ggml_view_2d(c(), t_proj, conv_ch, kOwners, static_cast<std::size_t>(proj_tot) * el,
+                       static_cast<std::size_t>(inner) * el);
+      ggml_tensor* t_dt_raw =
+          ggml_view_2d(c(), t_proj, heads, kOwners, static_cast<std::size_t>(proj_tot) * el,
+                       static_cast<std::size_t>(inner + conv_ch) * el);
+
+      ggml_tensor* conv_u = Place(kg::SsmOwnersConv(c(), t_xbc, t_cw, t_cb, hist_u));
+      ggml_tensor* scan_u = Place(kg::SsmOwnersScan(c(), conv_u, t_dt_raw, t_dt_bias, t_d, t_a,
+                                                    state_u, heads, kDim, kSk, kGrps,
+                                                    /*fused_dt=*/true));
+      Launched(kg::RunSsmOwnersConv(launch(), conv_u), "packed ref conv");
+      Launched(kg::RunSsmOwnersScan(launch(), scan_u), "packed ref scan");
+
+      ggml_tensor* conv_f = Place(kg::SsmOwnersConv(c(), t_xbc, t_cw, t_cb, hist_f));
+      ggml_tensor* scan_f = Place(kg::SsmOwnersScan(c(), conv_f, t_dt_raw, t_dt_bias, t_d, t_a,
+                                                    state_f, heads, kDim, kSk, kGrps,
+                                                    /*fused_dt=*/true));
+      Launched(kg::RunSsmOwnersConvScan(launch(), conv_f, scan_f), "packed fused conv_scan");
+
+      const auto got_u = Download(scan_u);
+      const auto got_f = Download(scan_f);
+      ASSERT_EQ(got_f.size(), got_u.size());
+      for (std::size_t i = 0; i < got_u.size(); ++i) {
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(got_f[i]), std::bit_cast<std::uint32_t>(got_u[i]))
+            << "step=" << step << " dst bit mismatch at " << i;
+      }
+      for (int o = 0; o < kOwners; ++o) {
+        const auto hu = Download(hist_u[static_cast<std::size_t>(o)]);
+        const auto hf = Download(hist_f[static_cast<std::size_t>(o)]);
+        ASSERT_EQ(hf.size(), hu.size());
+        for (std::size_t i = 0; i < hu.size(); ++i) {
+          EXPECT_EQ(std::bit_cast<std::uint32_t>(hf[i]), std::bit_cast<std::uint32_t>(hu[i]))
+              << "step=" << step << " history bit mismatch owner=" << o << " idx=" << i;
+        }
+        const auto su = Download(state_u[static_cast<std::size_t>(o)]);
+        const auto sf = Download(state_f[static_cast<std::size_t>(o)]);
+        ASSERT_EQ(sf.size(), su.size());
+        for (std::size_t i = 0; i < su.size(); ++i) {
+          EXPECT_EQ(std::bit_cast<std::uint32_t>(sf[i]), std::bit_cast<std::uint32_t>(su[i]))
+              << "step=" << step << " state bit mismatch owner=" << o << " idx=" << i;
+        }
+      }
+    }
+  }
 }
 
 TEST_F(GgmlExtOpsTest, SsmChunkFusedDtMatchesUnfused) {
