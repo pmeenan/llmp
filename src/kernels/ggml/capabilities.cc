@@ -1107,7 +1107,8 @@ bool AcceptsBf16Siblings(const ex::CapabilityQuery& q) {
     }
     const auto& m = *op->memory;
     return m.nb == std::array<std::uint64_t, 4>{element, pitch, bytes, bytes} &&
-           (m.root_alignment == 0 || (m.root_alignment >= align && m.root_alignment % align == 0)) &&
+           (m.root_alignment == 0 ||
+            (m.root_alignment >= align && m.root_alignment % align == 0)) &&
            m.view_offset % align == 0;
   };
   const auto* w0 = Operand(q, 0);
@@ -5200,6 +5201,40 @@ bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
     return false;
   return true;
 }
+bool AcceptsMxfp8ExpertsGemv(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) ||
+      (p && (p->arithmetic != ir::ProductArithmetic::kImplementation ||
+             p->hint != ir::ProductHint::kNone)) ||
+      !w || !x || !ids || !out)
+    return false;
+  if (w->binding.source == ex::OperandSource::kState ||
+      (w->binding.source == ex::OperandSource::kWholeWeight && !w->binding.stored.expert_array))
+    return false;
+  const std::uint64_t k = w->ne[0];
+  const std::uint64_t n = w->ne[1];
+  const std::uint64_t experts = w->ne[2];
+  const std::uint64_t used = ids->ne[0];
+  const std::uint64_t tokens = ids->ne[1];
+  if (k == 0 || k % 32 != 0 || (w->layout == Layout::kScaleAtoms && k % 128 != 0) ||
+      k > static_cast<std::uint64_t>(INT32_MAX) || n == 0 ||
+      n > static_cast<std::uint64_t>(INT32_MAX) || experts == 0 ||
+      experts > static_cast<std::uint64_t>(INT32_MAX) || w->ne[3] != 1 || used == 0 ||
+      tokens == 0 || tokens > static_cast<std::uint64_t>(kMxfp8MoeGemvMaxTokens) ||
+      used > 65535ULL / tokens || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      x->ne[0] != k || (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != tokens || x->ne[3] != 1 ||
+      out->ne != std::array<std::uint64_t, 4>{n, used, tokens, 1})
+    return false;
+  if ((x->memory && (!PackedOf(x, 4) || !KnownAligned(*x, 16))) ||
+      (out->memory && (!PackedOf(out, 4) || !KnownAligned(*out, 4))) ||
+      !ExpertIdsReadable(*ids, used, tokens))
+    return false;
+  return true;
+}
 bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GluParams>(q);
   if (!Built(q) || !p || (p->kind != ir::GluKind::kSwiGlu && p->kind != ir::GluKind::kRelu2) ||
@@ -6312,8 +6347,7 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
       weight->ne[0] != q.k || weight->ne[1] != q.n || weight->ne[2] == 0 || weight->ne[3] != 1 ||
       ids->encoding != Encoding::kI32 || ids->layout != Layout::kDense || ids->ne[0] == 0 ||
       ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1 || input->ne[0] != q.k ||
-      input->ne[3] != 1 || output->encoding != Encoding::kF32 ||
-      output->layout != Layout::kDense ||
+      input->ne[3] != 1 || output->encoding != Encoding::kF32 || output->layout != Layout::kDense ||
       output->ne != std::array<std::uint64_t, 4>{q.n, ids->ne[0], q.rows, 1} || !weight->memory ||
       weight->memory->is_view || weight->memory->view_offset != 0 || !input->memory ||
       input->memory->view_offset != 0 || !ids->memory || ids->memory->view_offset != 0 ||
@@ -6342,8 +6376,7 @@ ir::ProductArithmetic Q8RoutedProductArithmetic(const ex::CapabilityQuery& q) {
       return unknown;
     const bool sparse_gb10_verify = q.arch == 121 && weight->ne[2] >= 32 && q.rows <= 32;
     const bool vector_routed =
-        sparse_gb10_verify ||
-        (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
+        sparse_gb10_verify || (q.rows <= 8 && q.rows <= MmvqMmidMaxBatch(weight->encoding, q.arch));
     if (!vector_routed) return unknown;
   }
   const auto& info = format::Info(weight->encoding);
@@ -7006,6 +7039,11 @@ const std::array kEntries = {
                               {}, 0, kMxfp8ExpertsSteps),
                           ex::kFp8Mma | ex::kBlockScaledMma),
         "; selectable on sm_121 past 16 tokens for MXFP8 expert arrays, K % 128 == 0, N % 4 == 0"},
+    Entry{kMxfp8MoeGemvName,
+          Cap(P(Op::kMatMulId), kMxfp8Experts, &AcceptsMxfp8ExpertsGemv, true, {}, 4,
+              {.min_rows = 1, .max_rows = kMxfp8MoeGemvMaxTokens}),
+          "; selectable for the build's SASS architectures: up to 4 tokens for MXFP8 expert "
+          "arrays (split or scale atoms), exact F32"},
     Entry{kNvfp4GemmName,
           NativeBlockScaled(
               Cap(P(Op::kMatMul), kNvfp4Gemm, &AcceptsNvfp4Gemm, false, {}, 4, {.k_multiple = 64}),

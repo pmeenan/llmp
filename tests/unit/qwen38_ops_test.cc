@@ -787,4 +787,159 @@ TEST_F(Qwen38OpsTest, TensorCoreAttentionAtTwelveQueryHeadsPerKvHead) {
   }
 }
 
+TEST_F(Qwen38OpsTest, Mxfp8MoeGemvMatchesReferenceAndIsRowInvariant) {
+  constexpr std::int64_t kExperts = 8;
+  constexpr std::int64_t kUsed = 4;
+  // Cover non-multiple-of-32 N (70) and Inkling-like N (128), plus both K=256 and K=640.
+  for (const auto [k, n] :
+       std::array<std::pair<std::int64_t, std::int64_t>, 2>{{{256, 70}, {640, 128}}}) {
+    const std::int64_t blocks = k / 32;
+    const auto atom_bytes = static_cast<std::int64_t>(kg::mxfp8::SwizzledScaleBytes(
+        static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)));
+    const std::vector<std::uint8_t> codes = E4m3Codes(static_cast<std::uint64_t>(k * 17 + n),
+                                                      static_cast<std::size_t>(kExperts * n * k));
+    std::vector<std::uint8_t> split_scales(static_cast<std::size_t>(kExperts * n * blocks));
+    std::vector<std::uint8_t> atom_scales(static_cast<std::size_t>(kExperts * atom_bytes), 0);
+    std::mt19937 rng(static_cast<unsigned>(k * 31 + n));
+    for (std::int64_t e = 0; e < kExperts; ++e) {
+      for (std::int64_t r = 0; r < n; ++r) {
+        for (std::int64_t b = 0; b < blocks; ++b) {
+          const auto sc = static_cast<std::uint8_t>(118 + (rng() % 12));
+          split_scales[static_cast<std::size_t>((e * n * blocks) + (r * blocks) + b)] = sc;
+          const auto off = llmp::format::ScaleAtomOffset(static_cast<std::uint64_t>(r),
+                                                         static_cast<std::uint64_t>(b),
+                                                         static_cast<std::uint64_t>(blocks));
+          atom_scales[static_cast<std::size_t>((e * atom_bytes) + static_cast<std::int64_t>(off))] =
+              sc;
+        }
+      }
+    }
+
+    // Craft 4 tokens' routing so experts are hit by 1, 2, 3, and 4 slots simultaneously:
+    // expert 0: 4 slots (t=0,1,2,3); expert 1: 3 slots (t=0,1,2);
+    // expert 2: 2 slots (t=0,1); experts 3..7: 1 slot each.
+    const std::array<std::int32_t, 16> ids4 = {
+        0, 1, 2, 3,  // t = 0
+        0, 1, 2, 4,  // t = 1
+        0, 1, 5, 6,  // t = 2
+        0, 7, 3, 4,  // t = 3 (expert 3 & 4 also hit twice)
+    };
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+
+    for (const bool per_slot : {false, true}) {
+      const std::int64_t x_slots = per_slot ? kUsed : 1;
+      std::vector<float> x4(static_cast<std::size_t>(k * x_slots * 4));
+      for (float& v : x4) v = normal(rng);
+
+      // FP64 reference over all 4 tokens.
+      std::vector<double> ref4(static_cast<std::size_t>(n * kUsed * 4), 0.0);
+      for (std::int64_t t = 0; t < 4; ++t) {
+        for (std::int64_t j = 0; j < kUsed; ++j) {
+          const std::int64_t slot = (t * kUsed) + j;
+          const std::int32_t e = ids4[static_cast<std::size_t>(slot)];
+          const std::int64_t x_idx = per_slot ? slot : t;
+          for (std::int64_t r = 0; r < n; ++r) {
+            double sum = 0.0;
+            for (std::int64_t i = 0; i < k; ++i) {
+              const auto code = codes[static_cast<std::size_t>((e * n * k) + (r * k) + i)];
+              const auto sc = split_scales[static_cast<std::size_t>((e * n * blocks) +
+                                                                    (r * blocks) + (i / 32))];
+              const double scale = std::ldexp(1.0, static_cast<int>(sc) - 127);
+              sum += E4m3(code) * scale * x4[static_cast<std::size_t>((x_idx * k) + i)];
+            }
+            ref4[static_cast<std::size_t>((slot * n) + r)] = sum;
+          }
+        }
+      }
+
+      // Run tokens = 1 for each individual token, then tokens = 2 and tokens = 4,
+      // for both kSplit and kScaleAtoms, checking FP64 reference and bit-exact row invariance.
+      std::vector<float> solo_split(static_cast<std::size_t>(n * kUsed * 4));
+      for (const bool atoms : {false, true}) {
+        const std::string tag =
+            std::format("k={} n={} per_slot={} atoms={}", k, n, per_slot, atoms);
+        ggml_tensor* wc = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, n * k, kExperts), codes);
+        ggml_tensor* ws =
+            atoms
+                ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, atom_bytes, kExperts), atom_scales)
+                : Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, n * blocks, kExperts), split_scales);
+
+        // tokens = 1 (for each of the 4 tokens individually)
+        std::vector<float> out_t1_all(static_cast<std::size_t>(n * kUsed * 4));
+        for (std::int64_t t = 0; t < 4; ++t) {
+          std::vector<float> xt(x4.begin() + (t * x_slots * k),
+                                x4.begin() + ((t + 1) * x_slots * k));
+          std::vector<std::int32_t> idst(ids4.begin() + (t * kUsed),
+                                         ids4.begin() + ((t + 1) * kUsed));
+          ggml_tensor* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, x_slots, 1), xt);
+          ggml_tensor* ids_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), idst);
+          ggml_tensor* y = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x_dev, ids_dev, n, atoms));
+          ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), y).has_value()) << tag << " t=1";
+          const std::vector<float> got = Download(y);
+          std::copy(got.begin(), got.end(), out_t1_all.begin() + (t * kUsed * n));
+        }
+        if (!atoms) {
+          solo_split = out_t1_all;
+        } else {
+          EXPECT_EQ(
+              std::memcmp(out_t1_all.data(), solo_split.data(), solo_split.size() * sizeof(float)),
+              0)
+              << tag << " atoms vs split (t=1)";
+        }
+        ExpectNmse(out_t1_all, ref4, kDefaultNmse, tag + " t=1");
+
+        // tokens = 2
+        {
+          std::vector<float> x2(x4.begin(), x4.begin() + (2 * x_slots * k));
+          std::vector<std::int32_t> ids2(ids4.begin(), ids4.begin() + (2 * kUsed));
+          ggml_tensor* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, x_slots, 2), x2);
+          ggml_tensor* ids_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 2), ids2);
+          ggml_tensor* y = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x_dev, ids_dev, n, atoms));
+          ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), y).has_value()) << tag << " t=2";
+          const std::vector<float> got2 = Download(y);
+          EXPECT_EQ(std::memcmp(got2.data(), solo_split.data(), got2.size() * sizeof(float)), 0)
+              << tag << " t=2 vs t=1 memcmp";
+        }
+
+        // tokens = 4 (exercises m_count = 1, 2, 3, 4 simultaneously)
+        {
+          std::vector<std::int32_t> ids4_vec(ids4.begin(), ids4.end());
+          ggml_tensor* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, x_slots, 4), x4);
+          ggml_tensor* ids_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 4), ids4_vec);
+          ggml_tensor* y = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x_dev, ids_dev, n, atoms));
+          ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), y).has_value()) << tag << " t=4";
+          const std::vector<float> got4 = Download(y);
+          EXPECT_EQ(std::memcmp(got4.data(), solo_split.data(), got4.size() * sizeof(float)), 0)
+              << tag << " t=4 vs t=1 memcmp";
+          ExpectNmse(got4, ref4, kDefaultNmse, tag + " t=4");
+        }
+      }
+    }
+
+    // Out-of-bounds expert id writes quiet NaN; tokens > 4 is rejected.
+    {
+      ggml_tensor* wc = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, n * k, kExperts), codes);
+      ggml_tensor* ws =
+          Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, n * blocks, kExperts), split_scales);
+      std::vector<float> x1(static_cast<std::size_t>(k), 1.0f);
+      std::vector<std::int32_t> bad_ids = {-1, static_cast<std::int32_t>(kExperts), 0, 1};
+      ggml_tensor* x_dev = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, 1, 1), x1);
+      ggml_tensor* ids_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 1), bad_ids);
+      ggml_tensor* y = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x_dev, ids_dev, n, false));
+      ASSERT_TRUE(kg::RunMxfp8MoeGemv(launch(), y).has_value());
+      const std::vector<float> got = Download(y);
+      for (std::int64_t r = 0; r < n; ++r) {
+        EXPECT_TRUE(std::isnan(got[static_cast<std::size_t>(r)]));
+        EXPECT_TRUE(std::isnan(got[static_cast<std::size_t>(n + r)]));
+        EXPECT_TRUE(std::isfinite(got[static_cast<std::size_t>((2 * n) + r)]));
+      }
+      // tokens = 5 must be rejected by CheckMxfp8MoeGemv.
+      ggml_tensor* x5 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, 1, 5));
+      ggml_tensor* ids5 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, 5));
+      ggml_tensor* y5 = Place(kg::Mxfp8MoeGemv(c(), wc, ws, x5, ids5, n, false));
+      EXPECT_FALSE(kg::CheckMxfp8MoeGemv(y5).has_value());
+    }
+  }
+}
+
 }  // namespace

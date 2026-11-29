@@ -1033,14 +1033,13 @@ TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
     im.layouts.clear();
     im.layouts.push_back(co::StageLayoutUniform(*im.spec, 0, kContext, kRowsCap, kExtent) |
                          Must(__LINE__));
-    const std::vector<std::vector<std::uint32_t>> waves = {
-        {1024},
-        {2048},
-        {1023},
-        {1024, 1024},
-        {1024, 64},
-        {1024, 1024, 1024, 1024},
-        {1024, 1024, 1024, 1024, 1024, 1024}};
+    const std::vector<std::vector<std::uint32_t>> waves = {{1024},
+                                                           {2048},
+                                                           {1023},
+                                                           {1024, 1024},
+                                                           {1024, 64},
+                                                           {1024, 1024, 1024, 1024},
+                                                           {1024, 1024, 1024, 1024, 1024, 1024}};
     for (const auto& owner_rows : waves) {
       SCOPED_TRACE(
           std::format("{} owners {} first {}", FormName(form), owner_rows.size(), owner_rows[0]));
@@ -4384,6 +4383,48 @@ TEST(GgmlLowerQwen38Test, Mxfp8ExpertsRequireMxfp8F32AndDeclaredFp8InputsAndExac
                                        .features = features,
                                        .policy = ex::SelectionPolicy{.options = declared_fp8},
                                        .params = mxfp8_params}));
+
+  // llmp.mxfp8.moe.gemv: admitted for tokens <= 4 on both kSplit and kScaleAtoms,
+  // exact F32 (kImplementation, no declared_fp8_inputs needed), on both sm_86 and sm_121.
+  const auto* gemv_cap = kg::CapabilityOf("llmp.mxfp8.moe.gemv");
+  ASSERT_NE(gemv_cap, nullptr);
+  EXPECT_TRUE(gemv_cap->row_invariant);
+  for (const auto layout : {Layout::kSplit, Layout::kScaleAtoms}) {
+    for (const std::uint64_t tokens : {1ULL, 2ULL, 4ULL}) {
+      auto gemv_ops = ops;
+      gemv_ops[0].layout = layout;
+      gemv_ops[1].ne = {kK, 1, tokens, 1};
+      gemv_ops[2].ne = {kUsed, tokens, 1, 1};
+      gemv_ops[3].ne = {kN, kUsed, tokens, 1};
+      for (const std::uint32_t arch : {std::uint32_t{86}, kGb10}) {
+        EXPECT_TRUE(gemv_cap->accepts(
+            ex::CapabilityQuery{.op = ir::Primitive(ir::Op::kMatMulId),
+                                .operands = gemv_ops,
+                                .arch = arch,
+                                .policy = ex::SelectionPolicy{.options = no_options},
+                                .params = default_params}));
+      }
+      // Refused for kMxfp8F32 (W8A8).
+      EXPECT_FALSE(gemv_cap->accepts(
+          ex::CapabilityQuery{.op = ir::Primitive(ir::Op::kMatMulId),
+                              .operands = gemv_ops,
+                              .arch = kGb10,
+                              .policy = ex::SelectionPolicy{.options = declared_fp8},
+                              .params = mxfp8_params}));
+    }
+    // Refused past 4 tokens.
+    auto gemv_ops5 = ops;
+    gemv_ops5[0].layout = layout;
+    gemv_ops5[1].ne = {kK, 1, 5, 1};
+    gemv_ops5[2].ne = {kUsed, 5, 1, 1};
+    gemv_ops5[3].ne = {kN, kUsed, 5, 1};
+    EXPECT_FALSE(
+        gemv_cap->accepts(ex::CapabilityQuery{.op = ir::Primitive(ir::Op::kMatMulId),
+                                              .operands = gemv_ops5,
+                                              .arch = kGb10,
+                                              .policy = ex::SelectionPolicy{.options = no_options},
+                                              .params = default_params}));
+  }
 
   // WrittenBytes returns CUTLASS workspace bytes only for kMxfp8F32, and 0
   // (so scratch sizing uses normal output bytes) for fallback kImplementation.

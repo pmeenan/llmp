@@ -1526,6 +1526,12 @@ LLMP_GGML_RECIPE(kMxfp8MoeUnsortName, llmp::ir::Primitive(llmp::ir::Op::kPermute
                  ([](ConstNodes n) { return CheckMxfp8MoeUnsort(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeUnsort(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kMxfp8MoeGemvName, llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+                 "Mxfp8MoeGemvExperts: expert-major slot-deduplicated MXFP8 decode GEMV over "
+                 "split or scale-atom expert weights, F32 activation and accumulation, 0 B SMEM",
+                 1, ([](ConstNodes n) { return CheckMxfp8MoeGemv(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeGemv(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.nvfp4.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "rows quantized to NVFP4 (row scale amax / (6 * 448), E4M3 block scales searched "
                  "as GGML's quantize_mmq_nvfp4), then CUTLASS 4.8.1 Sm120 block-scaled NVFP4 GEMM, "

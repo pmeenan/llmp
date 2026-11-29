@@ -4220,6 +4220,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return kMxfp8MoeGemmName;
       case LlmpOp::kMxfp8MoeUnsort:
         return kMxfp8MoeUnsortName;
+      case LlmpOp::kMxfp8MoeGemv:
+        return kMxfp8MoeGemvName;
       case LlmpOp::kNvfp4Gemm:
         return kNvfp4GemmName;
       case LlmpOp::kQsaTopK:
@@ -7495,6 +7497,20 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         OwnersAlone(t);
         made_.at(n.out[0].v) = t;
         Node(t, id);
+        return {};
+      }
+      if (impl == kMxfp8MoeGemvName) {
+        const ir::TensorDesc& w = p_.tensor(n.src[0]);
+        ggml_tensor* codes = Part(n.src[0], format::PartRole::kCodes);
+        ggml_tensor* scales = Part(n.src[0], format::PartRole::kBlockScales);
+        if (codes == nullptr || scales == nullptr) {
+          return Refused("MXFP8 expert GEMV requires codes and block-scale expert parts");
+        }
+        ggml_tensor* t =
+            Mxfp8MoeGemv(c_, codes, scales, src(1), src(2), static_cast<std::int64_t>(w.ne(1)),
+                         w.format.layout == format::Layout::kScaleAtoms);
+        Node(t, id);
+        made_.at(n.out[0].v) = t;
         return {};
       }
       if (impl == "llmp.mxfp8.matmul_id.cutlass") {

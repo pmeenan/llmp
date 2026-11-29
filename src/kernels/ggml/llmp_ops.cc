@@ -92,6 +92,7 @@ constinit std::array kTagMxfp8MoeQuantize = std::to_array("llmp.mxfp8.moe.quanti
 constinit std::array kTagMxfp8MoeSwizzle = std::to_array("llmp.mxfp8.moe.swizzle");
 constinit std::array kTagMxfp8MoeGemm = std::to_array("llmp.mxfp8.moe.gemm");
 constinit std::array kTagMxfp8MoeUnsort = std::to_array("llmp.mxfp8.moe.unsort");
+constinit std::array kTagMxfp8MoeGemv = std::to_array("llmp.mxfp8.moe.gemv");
 constinit std::array kTagMoeCombineSorted = std::to_array("llmp.moe.combine_sorted");
 constinit std::array kTagMoeGemv = std::to_array("llmp.moe.gemv");
 constinit std::array kTagGdnConv = std::to_array("llmp.gdn.conv");
@@ -414,6 +415,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagMxfp8MoeSwizzle.data(), LlmpOp::kMxfp8MoeSwizzle},
       {kTagMxfp8MoeGemm.data(), LlmpOp::kMxfp8MoeGemm},
       {kTagMxfp8MoeUnsort.data(), LlmpOp::kMxfp8MoeUnsort},
+      {kTagMxfp8MoeGemv.data(), LlmpOp::kMxfp8MoeGemv},
       {kTagMoeCombineSorted.data(), LlmpOp::kMoeCombineSorted},
       {kTagMoeGemv.data(), LlmpOp::kMoeGemv},
   });
@@ -1188,6 +1190,13 @@ ggml_tensor* Mxfp8MoeUnsort(ggml_context* context, ggml_tensor* d, ggml_tensor* 
   return WithInts(Custom(context, GGML_TYPE_F32, {d->ne[0], r.used, r.tokens, 1}, {d, route},
                          kTagMxfp8MoeUnsort.data()),
                   {r.experts, r.used, r.tokens});
+}
+
+ggml_tensor* Mxfp8MoeGemv(ggml_context* context, ggml_tensor* codes, ggml_tensor* scales,
+                          ggml_tensor* x, ggml_tensor* ids, std::int64_t n, bool atoms) {
+  return WithInts(Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1},
+                         {codes, scales, x, ids}, kTagMxfp8MoeGemv.data()),
+                  {atoms ? 1 : 0});
 }
 
 ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
@@ -3089,6 +3098,55 @@ std::expected<void, KernelFailure> CheckMxfp8MoeUnsort(const ggml_tensor* node) 
     return Rejected("F32 sorted [n, slots] and route into F32 [n, used, tokens]");
   }
   return CheckDense(node, {d, route});
+}
+
+std::expected<void, KernelFailure> CheckMxfp8MoeGemv(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kMxfp8MoeGemv, 4); !checked) return checked;
+  const int atoms_flag = LlmpOpInt(node, 0);
+  if (atoms_flag != 0 && atoms_flag != 1) {
+    return Rejected("MXFP8 expert GEMV expects an atoms flag of 0 or 1");
+  }
+  const bool atoms = atoms_flag == 1;
+  const ggml_tensor* codes = node->src[0];
+  const ggml_tensor* scales = node->src[1];
+  const ggml_tensor* x = node->src[2];
+  const ggml_tensor* ids = node->src[3];
+  const std::int64_t k = x->ne[0];
+  const std::int64_t n = node->ne[0];
+  const std::int64_t experts = codes->ne[1];
+  const std::int64_t used = ids->ne[0];
+  const std::int64_t tokens = ids->ne[1];
+  if (k <= 0 || k % 32 != 0 || (atoms && k % 128 != 0) || std::cmp_greater(k, kInt32Max) ||
+      n <= 0 || std::cmp_greater(n, kInt32Max) || experts <= 0 ||
+      std::cmp_greater(experts, kInt32Max) || used <= 0 || tokens <= 0 ||
+      tokens > kMxfp8MoeGemvMaxTokens ||
+      std::cmp_greater(used, 65535ULL / static_cast<std::uint64_t>(tokens))) {
+    return Rejected("MXFP8 expert GEMV extents out of range");
+  }
+  const std::int64_t req_codes = n * k;
+  const std::int64_t req_scales =
+      atoms ? static_cast<std::int64_t>(mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(n),
+                                                                  static_cast<std::uint64_t>(k)))
+            : n * (k / 32);
+  if (!IsBytes(codes) || codes->ne[0] < req_codes || codes->ne[2] != 1 || codes->ne[3] != 1 ||
+      codes->nb[0] != 1 || codes->nb[1] % 16 != 0 || std::cmp_less(codes->nb[1], req_codes) ||
+      !Aligned(codes, 16) || !IsBytes(scales) || scales->ne[0] < req_scales ||
+      scales->ne[1] != experts || scales->ne[2] != 1 || scales->ne[3] != 1 || scales->nb[0] != 1 ||
+      std::cmp_less(scales->nb[1], req_scales) || !IsF32(x) ||
+      (x->ne[1] != 1 && x->ne[1] != used) || x->ne[2] != tokens || x->ne[3] != 1 || !Packed(x) ||
+      !Aligned(x, 16) || ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      ids->nb[0] != 4 || ids->nb[1] % 4 != 0 || std::cmp_less(ids->nb[1] / 4, used) ||
+      std::cmp_greater(ids->nb[1] / 4, kInt32Max) || !Aligned(ids, 4) || !IsF32(node) ||
+      !Packed(node) || !Aligned(node, 4) || !Shaped(node, n, used, tokens)) {
+    return Rejected(
+        "MXFP8 expert GEMV requires I8 expert codes/scales, packed F32 x, I32 ids, and F32 output");
+  }
+  if (AnyEmpty({node, codes, scales, x, ids}) || !AllSane({node, codes, scales, x, ids}) ||
+      !AllCurrent({node, codes, scales, x, ids}) || !Disjoint(node, codes, false) ||
+      !Disjoint(node, scales, false) || !Disjoint(node, x, false) || !Disjoint(node, ids, false)) {
+    return Rejected("empty, stale, or overlapping MXFP8 expert GEMV");
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
@@ -7237,10 +7295,9 @@ ggml_tensor* Bf16Siblings(ggml_context* context, std::span<ggml_tensor* const> w
   if (total_bytes == 0 || (total_bytes % sizeof(float)) != 0 ||
       total_bytes > static_cast<std::uint64_t>(INT32_MAX))
     return nullptr;
-  ggml_tensor* node = ggml_custom_4d(context, GGML_TYPE_F32,
-                                     static_cast<std::int64_t>(total_bytes / sizeof(float)), 1, 1,
-                                     1, list.data(), count + 1, &LlmpCustomTag, 1,
-                                     kTagBf16Siblings.data());
+  ggml_tensor* node =
+      ggml_custom_4d(context, GGML_TYPE_F32, static_cast<std::int64_t>(total_bytes / sizeof(float)),
+                     1, 1, 1, list.data(), count + 1, &LlmpCustomTag, 1, kTagBf16Siblings.data());
   return WithInts(node, {count});
 }
 

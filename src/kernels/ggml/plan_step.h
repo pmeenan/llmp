@@ -290,6 +290,7 @@ inline constexpr std::string_view kMxfp8MoeQuantizeName = "llmp.mxfp8.moe.quanti
 inline constexpr std::string_view kMxfp8MoeSwizzleName = "llmp.mxfp8.moe.swizzle";
 inline constexpr std::string_view kMxfp8MoeGemmName = "llmp.mxfp8.moe.gemm.cutlass";
 inline constexpr std::string_view kMxfp8MoeUnsortName = "llmp.mxfp8.moe.unsort";
+inline constexpr std::string_view kMxfp8MoeGemvName = "llmp.mxfp8.moe.gemv";
 inline constexpr std::string_view kNvfp4GemmName = "llmp.nvfp4.gemm.cutlass";
 inline constexpr std::string_view kHcPrepName = "llmp.hc.prep";
 inline constexpr std::string_view kGemvBf16InvariantName = "llmp.gemv.bf16.row_invariant";
