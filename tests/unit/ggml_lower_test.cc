@@ -4716,4 +4716,126 @@ TEST(GgmlLowerTest, FusedMmvqMoeEnforcesPerArchMmidMaxBatch) {
   }
 }
 
+TEST(GgmlLowerTest, QkvBiasRopeFusesExl3Qwen25C4Sequence) {
+  using llmp::format::Encoding;
+  constexpr std::uint64_t kRows = 4;
+  constexpr std::uint64_t kHeadDim = 64;
+  constexpr std::uint64_t kQHeads = 14;
+  constexpr std::uint64_t kKvHeads = 2;
+  constexpr std::uint64_t kQDim = kHeadDim * kQHeads;
+  constexpr std::uint64_t kKvDim = kHeadDim * kKvHeads;
+
+  const ex::Registry registry = PlanningRegistry();
+  ir::Builder b;
+  const auto q_src = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kQDim, kRows})));
+  const auto v_src = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kKvDim, kRows})));
+  const auto k_src = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kKvDim, kRows})));
+  const auto pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kRows})));
+  const auto q_bias =
+      b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kQDim})), {.component = 1, .role = 0});
+  const auto k_bias =
+      b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kKvDim})), {.component = 1, .role = 1});
+  const auto v_bias =
+      b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kKvDim})), {.component = 1, .role = 2});
+
+  // Produce F16 Q/V/K activations whose logical lifetimes end at their bias
+  // adds, mirroring TrellisSiblingProducts (exl3_mgemm) on Qwen2.5-0.5B EXL3.
+  const auto q_raw = b.Cont(q_src);
+  const auto v_raw = b.Cont(v_src);
+  const auto k_raw = b.Cont(k_src);
+
+  const auto q_add = b.Add(q_raw, q_bias);
+  const auto q_conv = b.Convert(q_add, Encoding::kF32);
+  const auto v_add = b.Add(v_raw, v_bias);
+  const auto k_add = b.Add(k_raw, k_bias);
+  const auto k_conv = b.Convert(k_add, Encoding::kF32);
+
+  const ir::RopeParams rp{
+      .mode = ir::RopeMode::kNeox, .dims = kHeadDim, .offset = 0, .base = 1000000.0f};
+  const auto q_rope =
+      b.Rope(b.Reshape(q_conv, ir::ShapeOf({kHeadDim, kQHeads, kRows})), pos, {}, rp);
+  const auto v_heads = b.Reshape(v_add, ir::ShapeOf({kHeadDim, kKvHeads, kRows}));
+  const auto k_rope =
+      b.Rope(b.Reshape(k_conv, ir::ShapeOf({kHeadDim, kKvHeads, kRows})), pos, {}, rp);
+
+  b.Output(q_rope);
+  b.Output(k_rope);
+  b.Output(v_heads);
+
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+
+  std::vector<co::StepInput> step_inputs{
+      {.tensor = q_src, .kind = co::InputKind::kTokens, .segment = ir::kJoinedSegment},
+      {.tensor = v_src, .kind = co::InputKind::kTokens, .segment = ir::kJoinedSegment},
+      {.tensor = k_src, .kind = co::InputKind::kTokens, .segment = ir::kJoinedSegment},
+      {.tensor = pos, .kind = co::InputKind::kPositions, .segment = ir::kJoinedSegment},
+  };
+  std::vector<co::StepWeight> step_weights{
+      {.tensor = q_bias,
+       .ref = {.component = 1, .role = 0},
+       .parts = {{"q_bias", llmp::format::PartRole::kData}}},
+      {.tensor = k_bias,
+       .ref = {.component = 1, .role = 1},
+       .parts = {{"k_bias", llmp::format::PartRole::kData}}},
+      {.tensor = v_bias,
+       .ref = {.component = 1, .role = 2},
+       .parts = {{"v_bias", llmp::format::PartRole::kData}}},
+  };
+  const std::vector<ir::TensorId> staged{q_src, v_src, k_src, pos};
+  auto plan = pl::Plan(graph->Clone(), registry, Gb10(), {}, {.staged = staged});
+  ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+
+  const co::StepGraph step{
+      .graph = std::move(*graph),
+      .inputs = std::move(step_inputs),
+      .weights = std::move(step_weights),
+      .state = {},
+  };
+  const pl::StepShape shape{
+      .segments = {{.rows = kRows, .past = 0, .outputs = 0, .want_head = false}}};
+  const kn::Addresses addresses{};
+  auto lowered = kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device());
+  ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+
+  std::size_t qkv_bias_rope_steps = 0;
+  std::size_t add_steps = 0;
+  std::size_t rope_steps = 0;
+  std::size_t f16_to_f32_converts = 0;
+  for (const auto& s : lowered->plan.steps) {
+    if (s.implementation == kg::kQkvBiasRopeName) {
+      ++qkv_bias_rope_steps;
+      EXPECT_EQ(s.nodes.size(), 7U);
+    } else if (s.implementation == kg::kAddName) {
+      ++add_steps;
+    } else if (s.implementation == kg::kRopeName || s.implementation == kg::kRopeExtName) {
+      ++rope_steps;
+    } else if (s.implementation == "ggml.convert" && !s.nodes.empty() &&
+               s.nodes[0]->type == GGML_TYPE_F32) {
+      ++f16_to_f32_converts;
+    }
+  }
+  EXPECT_EQ(qkv_bias_rope_steps, 1U);
+  EXPECT_EQ(add_steps, 0U);
+  EXPECT_EQ(rope_steps, 0U);
+  EXPECT_EQ(f16_to_f32_converts, 0U);
+
+  // Also verify non-measuring bind passes CheckQkvBiasRope on the final
+  // PlacePhysical() addresses (disjoint despite pre-fusion logical reuse).
+  kn::Addresses bound_addresses{};
+  bound_addresses.weight = [](const ir::WeightRef& ref,
+                              llmp::format::PartRole part) -> std::uint64_t {
+    if (part != llmp::format::PartRole::kData || ref.component != 1) return 0;
+    return 0x10000000U + (static_cast<std::uint64_t>(ref.role) * 0x10000U);
+  };
+  bound_addresses.activations = 0x80000000U;
+  bound_addresses.activation_bytes = lowered->extent;
+  auto bound = kg::LowerStep({*plan, step, shape, bound_addresses, 256}, registry, Device());
+  ASSERT_TRUE(bound) << (bound ? "" : bound.error().detail);
+  const auto bound_fused = std::ranges::count_if(bound->plan.steps, [](const auto& s) {
+    return s.implementation == kg::kQkvBiasRopeName && s.nodes.size() == 7U;
+  });
+  EXPECT_EQ(bound_fused, 1);
+}
+
 }  // namespace

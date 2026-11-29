@@ -4679,14 +4679,36 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             if (!QkvBiasRopePairs(cnodes)) return false;
             const auto parsed = ParseQkvBiasRope(cnodes);
             if (!parsed) return false;
-            // Mirror CheckQkvBiasRope's internal overlap rules so lifetime-reused
-            // scratch slots cleanly fall back to a smaller subset or unfused ops.
+            // Check structural aliasing only (same storage root or WithinRoot
+            // holder). Do not query overlaps() against the pre-fusion
+            // plan_.placement.offsets: in the logical schedule q_in/k_in/v_in
+            // die at their bias adds, so later outputs (v_add, k_rope, q_rope)
+            // reuse their scratch slots; PlacePhysical() re-places the merged
+            // physical step so all live inputs and outputs get disjoint ranges,
+            // and CheckQkvBiasRope verifies the final bound addresses.
+            auto same_storage = [&](const ggml_tensor* a, const ggml_tensor* b) -> bool {
+              if (a == nullptr || b == nullptr) return false;
+              const ggml_tensor* sa = storage(a);
+              const ggml_tensor* sb = storage(b);
+              if (sa == sb) return true;
+              auto holder_of = [&](const ggml_tensor* r) -> TensorId {
+                const auto it =
+                    std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
+                if (it == made_.end()) return {};
+                const TensorId tid{static_cast<std::uint32_t>(it - made_.begin())};
+                const TensorId h = Within(tid);
+                return h.valid() ? h : tid;
+              };
+              const TensorId ha = holder_of(sa);
+              const TensorId hb = holder_of(sb);
+              return ha.valid() && ha == hb;
+            };
             const ggml_tensor* q_out = parsed->q_rope;
             const ggml_tensor* k_out = parsed->k_rope;
             const ggml_tensor* v_out = parsed->v_add;
-            if (k_out != nullptr && overlaps(q_out, k_out, false)) return false;
-            if (v_out != nullptr && overlaps(q_out, v_out, false)) return false;
-            if (k_out != nullptr && v_out != nullptr && overlaps(k_out, v_out, false)) return false;
+            if (k_out != nullptr && same_storage(q_out, k_out)) return false;
+            if (v_out != nullptr && same_storage(q_out, v_out)) return false;
+            if (k_out != nullptr && v_out != nullptr && same_storage(k_out, v_out)) return false;
             const std::array<const ggml_tensor*, 3> outs{q_out, k_out, v_out};
             const std::array<const ggml_tensor*, 5> shared_in{
                 parsed->q_rope->src[1], parsed->q_rope->src[2], parsed->q_bias, parsed->k_bias,
@@ -4694,24 +4716,19 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             for (const ggml_tensor* out : outs) {
               if (out == nullptr) continue;
               for (const ggml_tensor* s_in : shared_in) {
-                if (s_in != nullptr && overlaps(out, s_in, false)) return false;
+                if (s_in != nullptr && same_storage(out, s_in)) return false;
               }
             }
-            auto same_start = [&](const ggml_tensor* a, const ggml_tensor* b) -> bool {
-              const auto ra = root_of(a);
-              const auto rb = root_of(b);
-              if (ra && rb) return ra->first == rb->first && a->view_offs == b->view_offs;
-              return !ra && !rb && storage(a) == storage(b) && a->view_offs == b->view_offs;
-            };
             auto branch_alias_ok = [&](const ggml_tensor* out, const ggml_tensor* own_in,
                                        bool allow_inplace, const ggml_tensor* other1,
                                        const ggml_tensor* other2) -> bool {
               if (out == nullptr) return true;
-              if (own_in != nullptr && overlaps(out, own_in, false) &&
-                  (!allow_inplace || !same_start(out, own_in)))
+              if (own_in != nullptr && same_storage(out, own_in) &&
+                  (!allow_inplace || storage(out) != storage(own_in) ||
+                   out->view_offs != own_in->view_offs))
                 return false;
-              if (other1 != nullptr && overlaps(out, other1, false)) return false;
-              if (other2 != nullptr && overlaps(out, other2, false)) return false;
+              if (other1 != nullptr && same_storage(out, other1)) return false;
+              if (other2 != nullptr && same_storage(out, other2)) return false;
               return true;
             };
             if (!branch_alias_ok(q_out, parsed->q_in, parsed->q_conv == nullptr, parsed->k_in,
@@ -4746,19 +4763,16 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
               if (consumed[m] || wanted[m].empty() || std::ranges::contains(cand_origins, m))
                 continue;
               for (const ggml_tensor* wt : wanted[m]) {
-                const ggml_tensor* wst = storage(wt);
                 for (std::size_t r = 0; r < n_reads; ++r) {
-                  if (wst == read_roots[r] || overlaps(wt, read_roots[r], false)) return false;
+                  if (same_storage(wt, read_roots[r])) return false;
                 }
                 for (std::size_t w = 0; w < n_writes; ++w) {
-                  if (wst == write_roots[w] || overlaps(wt, write_roots[w], false)) return false;
+                  if (same_storage(wt, write_roots[w])) return false;
                 }
                 for (int s_i = 0; s_i < GGML_MAX_SRC; ++s_i) {
                   if (wt->src[s_i] == nullptr) continue;
-                  const ggml_tensor* sst = storage(wt->src[s_i]);
                   for (std::size_t w = 0; w < n_writes; ++w) {
-                    if (sst == write_roots[w] || overlaps(wt->src[s_i], write_roots[w], false))
-                      return false;
+                    if (same_storage(wt->src[s_i], write_roots[w])) return false;
                   }
                 }
               }
