@@ -2779,6 +2779,9 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kQualified},
+    // D-142 n=4 interleaved dual ABBA vs llama.cpp v1.0.0 MTP (spark, d8de67b5-mtp26b-abba4
+    // @ d8de67b5, cache_n_violations=0, --equiv-bound 0.01): QUALIFIED (6/6 faster: c1 1.2345x
+    // [1.1916, 1.2789], c2 1.2753x, c4 1.3114x [1.2623, 1.3623], walls 1.2824x/1.3132x/1.3650x).
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
@@ -2792,7 +2795,7 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-26b-a4b-it-ud-q4_k_m",
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // D-142 n=4 interleaved dual ABBA vs llama.cpp v1.0.0 MTP (spark-b, bcd05d6c-mtp31b-abba4-r2
     // @ bcd05d6c, greedy_ok=true, cache_n_violations=0): QUALIFIED (6/6 faster: c1 1.0721x,
     // c2 1.1492x, c4 1.0867x [1.0061, 1.1739], walls 1.1975x/1.2410x/1.2431x).
