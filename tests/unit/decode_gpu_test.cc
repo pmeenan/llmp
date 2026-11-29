@@ -1182,9 +1182,9 @@ TEST_F(DecodeGpuTest, DequantGemmGgmlNvfp4SupportsBf16OutputAndHeuristicLt) {
 }
 
 TEST_F(DecodeGpuTest, DequantGemmPermutedSplitBf16IoAndBalancedSlice) {
-  EXPECT_EQ(decode::DequantGemmSlice(28672, 8192), 192U);
-  EXPECT_EQ(decode::DequantGemmSlice(8192, 28672), 768U);
-  EXPECT_EQ(decode::DequantGemmSlice(8192, 1024), 512U);
+  EXPECT_EQ(decode::DequantGemmSlice(28672, 8192), 1024U);
+  EXPECT_EQ(decode::DequantGemmSlice(8192, 28672), 4096U);
+  EXPECT_EQ(decode::DequantGemmSlice(8192, 1024), 1024U);
 
   cublasHandle_t blas = nullptr;
   ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
