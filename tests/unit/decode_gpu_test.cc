@@ -8745,4 +8745,87 @@ TEST_F(DecodeGpuTest, AffineGroupedPipePreConvertMatchesF32BitExact) {
   }
 }
 
+TEST_F(DecodeGpuTest, AffineDensePipeWideNGroup32AndGluBitExact) {
+  if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
+  // Exercises 128x256x64 kStages=3 (wide_n) for both group=32 and group=64,
+  // plain and fused SwiGLU, with non-multiple-of-8 K steps (K=576 -> 9 steps)
+  // and unaligned M/N tails.
+  constexpr std::uint64_t kK = 576;
+  constexpr std::uint64_t kNTotal = 2326;
+  constexpr std::uint64_t kGateFirst = 5;
+  constexpr std::uint64_t kUpFirst = 9;
+  constexpr std::uint64_t kOut = 2311;
+  constexpr std::uint64_t kTestRows = 899;
+  for (const std::uint32_t group : {32U, 64U}) {
+    const auto wg = Upload(
+        MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+    const auto wu = Upload(
+        MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+    const Inputs x = MakeInputs(kTestRows, kK, rng_);
+    const Buffer x_bf16(kTestRows * kK * sizeof(std::uint16_t));
+    const Buffer y_gate(kTestRows * kOut * sizeof(float));
+    const Buffer y_up(kTestRows * kOut * sizeof(float));
+    const Buffer y_plain(kTestRows * kOut * sizeof(float));
+    const Buffer y_glu(kTestRows * kOut * sizeof(float));
+    ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                            .rows = static_cast<std::uint32_t>(kTestRows),
+                                            .x_stride = x.stride,
+                                            .k = static_cast<std::uint32_t>(kK),
+                                            .out = x_bf16.as<void>(),
+                                            .f16 = false},
+                                           nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunMatrix({.weight = wg->weight(),
+                                   .first = kGateFirst,
+                                   .outputs = kOut,
+                                   .x = x.device->as<float>(),
+                                   .rows = kTestRows,
+                                   .x_stride = x.stride,
+                                   .y = y_gate.as<float>(),
+                                   .y_stride = kOut},
+                                  decode::MatrixPath::kMma, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunMatrix({.weight = wu->weight(),
+                                   .first = kUpFirst,
+                                   .outputs = kOut,
+                                   .x = x.device->as<float>(),
+                                   .rows = kTestRows,
+                                   .x_stride = x.stride,
+                                   .y = y_up.as<float>(),
+                                   .y_stride = kOut},
+                                  decode::MatrixPath::kMma, nullptr)
+                    .has_value());
+    const auto gop = decode::OperandOf(wg->weight());
+    const auto uop = decode::OperandOf(wu->weight());
+    ASSERT_TRUE(gop.has_value() && uop.has_value());
+    decode::Args a;
+    a.w = *gop;
+    a.first = static_cast<std::uint32_t>(kGateFirst);
+    a.outputs = static_cast<std::uint32_t>(kOut);
+    a.rows = static_cast<std::uint32_t>(kTestRows);
+    a.x_bf16 = x_bf16.as<void>();
+    a.x_stride = kK;
+    a.y = y_plain.as<float>();
+    a.y_stride = kOut;
+    ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+    a.w2 = *uop;
+    a.first2 = static_cast<std::uint32_t>(kUpFirst);
+    a.y = y_glu.as<float>();
+    ASSERT_TRUE(decode::LaunchAffineDensePipeGlu(a, nullptr).has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto ref_g = y_gate.Get<float>();
+    const auto ref_u = y_up.Get<float>();
+    const auto got_plain = y_plain.Get<float>();
+    const auto got_glu = y_glu.Get<float>();
+    for (std::size_t i = 0; i < ref_g.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got_plain[i]), std::bit_cast<std::uint32_t>(ref_g[i]))
+          << "wide_n plain mismatch group=" << group << " at " << i;
+      const float expected = (ref_g[i] / (1.0f + std::exp(-ref_g[i]))) * ref_u[i];
+      ASSERT_NEAR(got_glu[i], expected, 1e-3f * (1.0f + std::fabs(expected)))
+          << "wide_n glu mismatch group=" << group << " at " << i;
+    }
+  }
+}
+
 }  // namespace
