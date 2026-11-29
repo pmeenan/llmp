@@ -15089,6 +15089,52 @@ TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact
     }
   }
 
+  // 1b. Float32Vec256PdlKernel: kBlockSize=64 (k<1024), 128 (1024<=k<4096), 256 (k>=4096);
+  // kOutRows=1 (n<512), 2 (512<=n<2048), 4 (n>=2048); rows 1..8 bit-exact row-invariant.
+  for (const VecShape s :
+       {VecShape{512, 128}, VecShape{2688, 128}, VecShape{2688, 512}, VecShape{4096, 2048}}) {
+    const std::size_t w_elems = static_cast<std::size_t>(s.k * s.n);
+    const std::vector<float> wf =
+        Normal(21500U + static_cast<std::size_t>(s.k + s.n), w_elems, 0.1f);
+    const std::vector<float> x_all = Normal(21600U + static_cast<std::size_t>(s.k + s.n),
+                                            static_cast<std::size_t>(s.k * 8), 0.5f);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, s.k, s.n), wf);
+    std::vector<float> row0_ref;
+    for (const std::int64_t rows : {1, 2, 3, 4, 5, 8}) {
+      std::vector<float> xr(x_all.begin(), x_all.begin() + (s.k * rows));
+      ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, s.k, rows), xr);
+      ggml_tensor* dst = Place(ggml_mul_mat(c(), tw, tx));
+      ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst));
+      Launched(kg::MulMatBf16Vec(launch(), dst), "f32_vec");
+      const auto got = Download(dst);
+      std::vector<double> want(static_cast<std::size_t>(s.n * rows), 0.0);
+      for (std::int64_t r = 0; r < rows; ++r) {
+        for (std::int64_t o = 0; o < s.n; ++o) {
+          double acc = 0.0;
+          for (std::int64_t j = 0; j < s.k; ++j) {
+            acc += static_cast<double>(wf[static_cast<std::size_t>(o * s.k + j)]) *
+                   static_cast<double>(xr[static_cast<std::size_t>(r * s.k + j)]);
+          }
+          want[static_cast<std::size_t>(r * s.n + o)] = acc;
+        }
+      }
+      ExpectNmse(got, want, 1e-11, "f32_vec");
+      double max_abs = 0.0;
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        max_abs = std::max(max_abs, std::abs(static_cast<double>(got[i]) - want[i]));
+      }
+      EXPECT_LE(max_abs, 1e-5) << "f32_vec max_abs k=" << s.k << " n=" << s.n << " rows=" << rows;
+      if (rows == 1) {
+        row0_ref = got;
+      } else {
+        EXPECT_EQ(
+            std::memcmp(got.data(), row0_ref.data(), static_cast<std::size_t>(s.n) * sizeof(float)),
+            0)
+            << "f32_vec C1..C8 bit-exact mismatch k=" << s.k << " n=" << s.n << " rows=" << rows;
+      }
+    }
+  }
+
   // 2. DualGateProjTanhMix: BF16, F16, F32 weights, width=2304 k=64 and width=37 k=16, rows=1..4.
   struct GateCase {
     ggml_type type;

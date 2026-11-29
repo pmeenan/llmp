@@ -287,9 +287,10 @@ std::expected<void, KernelFailure> CheckMulMatBf16Vec(const ggml_tensor* node) {
   }
   const ggml_tensor* weights = node->src[0];
   const ggml_tensor* input = node->src[1];
-  if ((weights->type != GGML_TYPE_BF16 && weights->type != GGML_TYPE_F16) ||
+  if ((weights->type != GGML_TYPE_BF16 && weights->type != GGML_TYPE_F16 &&
+       weights->type != GGML_TYPE_F32) ||
       input->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
-    return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16 weights and F32 activations/output");
+    return Rejected("llmp.mul_mat.bf16_vec takes BF16/F16/F32 weights and F32 activations/output");
   }
   if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns || weights->ne[0] % 8 != 0 ||
       weights->ne[2] != 1 || weights->ne[3] != 1 || input->ne[2] != 1 || input->ne[3] != 1 ||

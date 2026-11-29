@@ -1857,6 +1857,270 @@ void DispatchFloat16Vec128(const WeightT* weights, const float* input, float* ds
   }
 }
 
+template <bool kAligned32>
+__device__ __forceinline__ Float16Vec256 LoadFloat32Vec256(const float* ptr) {
+  if constexpr (kAligned32) {
+    return LoadFloat16Vec256(reinterpret_cast<const Float16Vec256*>(ptr));
+  } else {
+    Float16Vec256 out;
+    const auto* p = reinterpret_cast<const uint4*>(ptr);
+    const uint4 a = __ldcs(p);
+    const uint4 b = __ldcs(p + 1);
+    out.v0 = a.x;
+    out.v1 = a.y;
+    out.v2 = a.z;
+    out.v3 = a.w;
+    out.v4 = b.x;
+    out.v5 = b.y;
+    out.v6 = b.z;
+    out.v7 = b.w;
+    return out;
+  }
+}
+
+template <int kRows, int kOutRows>
+__device__ __forceinline__ void AccumulateFloat32Vec256Chunk(const Float16Vec256 (&u)[kOutRows],
+                                                             const float4* y4, int col8,
+                                                             int stride_y4,
+                                                             float (&sum)[kOutRows][kRows]) {
+  if constexpr (kRows <= 4) {
+    auto step = [&](int sub, auto g0, auto g1, auto g2, auto g3) {
+      float4 yv[kRows];
+#pragma unroll
+      for (int j = 0; j < kRows; ++j) {
+        yv[j] = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + sub];
+      }
+#pragma unroll
+      for (int r = 0; r < kOutRows; ++r) {
+        const float w0 = __uint_as_float(g0(u[r]));
+        const float w1 = __uint_as_float(g1(u[r]));
+        const float w2 = __uint_as_float(g2(u[r]));
+        const float w3 = __uint_as_float(g3(u[r]));
+#pragma unroll
+        for (int j = 0; j < kRows; ++j) {
+          sum[r][j] = fmaf(w0, yv[j].x, sum[r][j]);
+          sum[r][j] = fmaf(w1, yv[j].y, sum[r][j]);
+          sum[r][j] = fmaf(w2, yv[j].z, sum[r][j]);
+          sum[r][j] = fmaf(w3, yv[j].w, sum[r][j]);
+        }
+      }
+    };
+    step(
+        0, [](const Float16Vec256& v) { return v.v0; }, [](const Float16Vec256& v) { return v.v1; },
+        [](const Float16Vec256& v) { return v.v2; }, [](const Float16Vec256& v) { return v.v3; });
+    step(
+        1, [](const Float16Vec256& v) { return v.v4; }, [](const Float16Vec256& v) { return v.v5; },
+        [](const Float16Vec256& v) { return v.v6; }, [](const Float16Vec256& v) { return v.v7; });
+  } else {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const float4 ya = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2];
+      const float4 yb = y4[static_cast<std::int64_t>(j) * stride_y4 + col8 * 2 + 1];
+#pragma unroll
+      for (int r = 0; r < kOutRows; ++r) {
+        sum[r][j] = fmaf(__uint_as_float(u[r].v0), ya.x, sum[r][j]);
+        sum[r][j] = fmaf(__uint_as_float(u[r].v1), ya.y, sum[r][j]);
+        sum[r][j] = fmaf(__uint_as_float(u[r].v2), ya.z, sum[r][j]);
+        sum[r][j] = fmaf(__uint_as_float(u[r].v3), ya.w, sum[r][j]);
+        sum[r][j] = fmaf(__uint_as_float(u[r].v4), yb.x, sum[r][j]);
+        sum[r][j] = fmaf(__uint_as_float(u[r].v5), yb.y, sum[r][j]);
+        sum[r][j] = fmaf(__uint_as_float(u[r].v6), yb.z, sum[r][j]);
+        sum[r][j] = fmaf(__uint_as_float(u[r].v7), yb.w, sum[r][j]);
+      }
+    }
+  }
+}
+
+// 256-bit Blackwell streaming (L1::no_allocate.L2::evict_first.L2::256B.v8.b32)
+// FP32 GEMV with PDL (pass-0 weight loads overlapped before
+// cudaGridDependencySynchronize when weights are static leaves, 1-stage u_nxt
+// software pipelining where register pressure allows, and coherent
+// non-__restrict__ input loads after RE-069 memory barrier).
+// kBlockSize depends strictly on k (not kRows or kOutRows), so every kRows
+// (1..8) and kOutRows (1, 2, 4) shares the exact same K-partition and
+// reduction tree, keeping C1..C8 bit-exact.
+template <int kRows, int kOutRows, int kBlockSize, bool kAligned32>
+__global__ void __launch_bounds__(kBlockSize, kBlockSize == 256 ? 2 : 4)
+    Float32Vec256PdlKernel(const float* weights, const float* input, float* __restrict__ dst, int k,
+                           int n) {
+  const int row0 = static_cast<int>(blockIdx.x) * kOutRows;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ncols8 = k >> 3;
+  const int stride_y4 = k >> 2;
+  const float* x8[kOutRows];
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+    const int rr = (row0 + r < n) ? (row0 + r) : (n - 1);
+    x8[r] = weights + static_cast<std::int64_t>(rr) * k;
+  }
+  const auto* y4 = reinterpret_cast<const float4*>(input);
+  float sum[kOutRows][kRows];
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
+  }
+
+  Float16Vec256 u[kOutRows];
+  if (tid < ncols8) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) {
+      u[r] = LoadFloat32Vec256<kAligned32>(x8[r] + static_cast<std::int64_t>(tid) * 8);
+    }
+  }
+#if __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+  asm volatile("" : : : "memory");
+#endif
+
+  if constexpr (kOutRows == 1 || (kOutRows == 2 && kRows <= 4 && kBlockSize <= 128)) {
+    for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
+      Float16Vec256 u_nxt[kOutRows];
+      const int next_col8 = col8 + kBlockSize;
+      if (next_col8 < ncols8) {
+#pragma unroll
+        for (int r = 0; r < kOutRows; ++r) {
+          u_nxt[r] =
+              LoadFloat32Vec256<kAligned32>(x8[r] + static_cast<std::int64_t>(next_col8) * 8);
+        }
+      }
+      AccumulateFloat32Vec256Chunk<kRows, kOutRows>(u, y4, col8, stride_y4, sum);
+      if (next_col8 < ncols8) {
+#pragma unroll
+        for (int r = 0; r < kOutRows; ++r) u[r] = u_nxt[r];
+      }
+    }
+  } else {
+    for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
+      if (col8 != tid) {
+#pragma unroll
+        for (int r = 0; r < kOutRows; ++r) {
+          u[r] = LoadFloat32Vec256<kAligned32>(x8[r] + static_cast<std::int64_t>(col8) * 8);
+        }
+      }
+      AccumulateFloat32Vec256Chunk<kRows, kOutRows>(u, y4, col8, stride_y4, sum);
+    }
+  }
+
+#if __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+
+  __shared__ float smem[kOutRows][kRows][kBlockSize / 32];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int r = 0; r < kOutRows; ++r) {
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      float v = sum[r][j];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffU, v, off);
+      if (lane == 0) smem[r][j][warp] = v;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) {
+      if (row0 + r < n) {
+#pragma unroll
+        for (int j = 0; j < kRows; ++j) {
+          float v = (lane < kBlockSize / 32) ? smem[r][j][lane] : 0.0F;
+#pragma unroll
+          for (int off = kBlockSize / 64; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffU, v, off);
+          }
+          if (lane == 0) dst[static_cast<std::int64_t>(j) * n + row0 + r] = v;
+        }
+      }
+    }
+  }
+}
+
+template <int kRows, int kBlockSize, bool kAligned32>
+void LaunchFloat32Vec256ForBlock(const float* weights, const float* input, float* dst, int k, int n,
+                                 int device, cudaStream_t stream, bool allow_pdl) {
+  if constexpr (kRows >= 1 && kRows <= 4) {
+    if (n >= 2048) {
+      LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 4, kBlockSize, kAligned32>,
+                             static_cast<unsigned int>((n + 3) / 4), kBlockSize, device, stream,
+                             allow_pdl, weights, input, dst, k, n);
+      return;
+    }
+    if (n >= 512) {
+      LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 2, kBlockSize, kAligned32>,
+                             static_cast<unsigned int>((n + 1) / 2), kBlockSize, device, stream,
+                             allow_pdl, weights, input, dst, k, n);
+      return;
+    }
+  }
+  LaunchFloat16Vec256Pdl(Float32Vec256PdlKernel<kRows, 1, kBlockSize, kAligned32>,
+                         static_cast<unsigned int>(n), kBlockSize, device, stream, allow_pdl,
+                         weights, input, dst, k, n);
+}
+
+template <int kRows, bool kAligned32>
+void LaunchFloat32Vec256Aligned(const float* weights, const float* input, float* dst, int k, int n,
+                                int device, cudaStream_t stream, bool allow_pdl) {
+  if (k < 1024) {
+    LaunchFloat32Vec256ForBlock<kRows, 64, kAligned32>(weights, input, dst, k, n, device, stream,
+                                                       allow_pdl);
+  } else if (k < 4096) {
+    LaunchFloat32Vec256ForBlock<kRows, 128, kAligned32>(weights, input, dst, k, n, device, stream,
+                                                        allow_pdl);
+  } else {
+    LaunchFloat32Vec256ForBlock<kRows, 256, kAligned32>(weights, input, dst, k, n, device, stream,
+                                                        allow_pdl);
+  }
+}
+
+template <int kRows>
+void LaunchFloat32Vec256(const float* weights, const float* input, float* dst, int k, int n,
+                         int device, cudaStream_t stream, bool allow_pdl) {
+  if ((reinterpret_cast<std::uintptr_t>(weights) % 32U) == 0U) {
+    LaunchFloat32Vec256Aligned<kRows, true>(weights, input, dst, k, n, device, stream, allow_pdl);
+  } else {
+    LaunchFloat32Vec256Aligned<kRows, false>(weights, input, dst, k, n, device, stream, allow_pdl);
+  }
+}
+
+void DispatchFloat32Vec256(const float* weights, const float* input, float* dst, int k, int n,
+                           int rows, int device, cudaStream_t stream, bool allow_pdl) {
+  constexpr int kChunk = 8;
+  for (int col = 0; col < rows; col += kChunk) {
+    const int chunk = std::min(kChunk, rows - col);
+    const float* chunk_in = input + (static_cast<std::int64_t>(col) * k);
+    float* chunk_dst = dst + (static_cast<std::int64_t>(col) * n);
+    switch (chunk) {
+      case 1:
+        LaunchFloat32Vec256<1>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+      case 2:
+        LaunchFloat32Vec256<2>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+      case 3:
+        LaunchFloat32Vec256<3>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+      case 4:
+        LaunchFloat32Vec256<4>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+      case 5:
+        LaunchFloat32Vec256<5>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+      case 6:
+        LaunchFloat32Vec256<6>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+      case 7:
+        LaunchFloat32Vec256<7>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+      default:
+        LaunchFloat32Vec256<8>(weights, chunk_in, chunk_dst, k, n, device, stream, allow_pdl);
+        break;
+    }
+  }
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_tensor* node) {
@@ -1869,7 +2133,10 @@ std::expected<void, KernelFailure> MulMatBf16Vec(LaunchContext& launch, ggml_ten
     const int rows = static_cast<int>(node->src[1]->ne[1]);
     const bool allow_pdl = IsStaticWeightLeaf(node->src[0]);
     cudaStream_t stream = context.stream();
-    if (node->src[0]->type == GGML_TYPE_F16) {
+    if (node->src[0]->type == GGML_TYPE_F32) {
+      DispatchFloat32Vec256(static_cast<const float*>(node->src[0]->data), input, dst, k, n, rows,
+                            context.device, stream, allow_pdl);
+    } else if (node->src[0]->type == GGML_TYPE_F16) {
       DispatchFloat16Vec128(static_cast<const half*>(node->src[0]->data), input, dst, k, n, rows,
                             context.device, stream, allow_pdl);
     } else {

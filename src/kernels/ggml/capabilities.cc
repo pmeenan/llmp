@@ -337,8 +337,9 @@ constexpr std::array<Rule, 3> kBf16VectorProduct = {
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array kBf16OrF16 = {Encoding::kBF16, Encoding::kF16};
+constexpr std::array kBf16OrF16OrF32 = {Encoding::kBF16, Encoding::kF16, Encoding::kF32};
 constexpr std::array<Rule, 3> kFloat16VectorProduct = {
-    {{.operand = 0, .encodings = kBf16OrF16, .layouts = kDense},
+    {{.operand = 0, .encodings = kBf16OrF16OrF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kQ8Prepare = {
@@ -1038,7 +1039,7 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
 
 bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 4 || q.k < 256 ||
+  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 8 || q.k < 256 ||
       (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
@@ -1062,8 +1063,12 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
            m.root_alignment >= align && m.root_alignment % align == 0 && m.view_offset % align == 0;
   };
   const auto* w = Operand(q, 0);
-  if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16)) return false;
-  return packed64(0, w->encoding, q.k, q.n, 2, 16) &&
+  if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
+             w->encoding != Encoding::kF32))
+    return false;
+  if (w->encoding != Encoding::kF32 && q.rows > 4) return false;
+  const std::uint64_t w_elem = w->encoding == Encoding::kF32 ? 4 : 2;
+  return packed64(0, w->encoding, q.k, q.n, w_elem, 16) &&
          packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
          packed64(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4, 4);
 }
@@ -6577,7 +6582,7 @@ constexpr ex::Capability Bf16VectorProduct() {
 
 constexpr ex::Capability Bf16Vec128Product() {
   auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, false, {},
-                 4, {.min_rows = 1, .max_rows = 4, .k_multiple = 8, .n_multiple = 1});
+                 4, {.min_rows = 1, .max_rows = 8, .k_multiple = 8, .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }

@@ -729,4 +729,54 @@ TEST_F(GgmlPdlOrderTest, MulMatBf16VecReadsInputsOnlyAfterProducerFinishes) {
   }
 }
 
+TEST_F(GgmlPdlOrderTest, MulMatF32VecReadsInputsOnlyAfterProducerFinishes) {
+  struct Case {
+    std::int64_t k;
+    std::int64_t n;
+    std::int64_t rows;
+  };
+  for (const Case tc : {Case{512, 128, 1}, Case{1024, 128, 4}, Case{1024, 512, 4}}) {
+    for (const bool produce_weights : {false, true}) {
+      SCOPED_TRACE(
+          std::format("F32 K{} N{} M{} produce_weights={}", tc.k, tc.n, tc.rows, produce_weights));
+      std::vector<float> w_data(static_cast<std::size_t>(tc.k * tc.n));
+      for (std::size_t i = 0; i < w_data.size(); ++i) {
+        w_data[i] = static_cast<float>(static_cast<int>((i * 29) % 83) - 41) / 32.0f;
+      }
+      std::vector<float> x_data(static_cast<std::size_t>(tc.k * tc.rows));
+      for (std::size_t i = 0; i < x_data.size(); ++i) {
+        x_data[i] = static_cast<float>(static_cast<int>((i * 37) % 97) - 48) / 32.0f;
+      }
+      auto* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.n),
+                       produce_weights ? std::vector<float>{} : w_data);
+      if (produce_weights) ggml_set_input(tw);
+      auto* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.rows),
+                       produce_weights ? x_data : std::vector<float>{});
+      auto* src = produce_weights
+                      ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.n), w_data)
+                      : Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.rows), x_data);
+      auto* dst = Place<float>(ggml_mul_mat(c(), tw, tx));
+      ASSERT_TRUE(kg::CheckMulMatBf16Vec(dst).has_value());
+      ASSERT_TRUE(kg::MulMatBf16Vec(*launch_, dst).has_value());
+      Finish();
+
+      ggml_tensor* target = produce_weights ? tw : tx;
+      ASSERT_EQ(cudaMemset(target->data, 0, ggml_nbytes(target)), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, src, target, kSpinCycles).has_value());
+      ASSERT_TRUE(kg::MulMatBf16Vec(*launch_, dst).has_value());
+      const std::vector<float> after_producer = Download(dst);
+
+      ASSERT_TRUE(kg::MulMatBf16Vec(*launch_, dst).has_value());
+      const std::vector<float> want = Download(dst);
+      ASSERT_EQ(after_producer.size(), want.size());
+      for (std::size_t i = 0; i < after_producer.size(); ++i) {
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(after_producer[i]),
+                  std::bit_cast<std::uint32_t>(want[i]))
+            << "mismatch at element " << i;
+      }
+    }
+  }
+}
+
 }  // namespace

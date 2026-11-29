@@ -4931,7 +4931,8 @@ TEST(GgmlLowerTest, Track2CCRouterBf16VecDualGateAndShortConvAddLowering) {
   const ex::Registry registry = PlanningRegistry();
   const pl::PlanOptions aligned_opts{
       .root_alignment = [](const ir::Graph&, ir::TensorId) -> std::uint64_t { return 256; }};
-  // Fix 2: router_f32 (Accumulate::kF32) selects and lowers to llmp.mul_mat.bf16_vec.
+  // Fix 2: router_f32 (Accumulate::kF32) selects and lowers to llmp.mul_mat.bf16_vec
+  // for both BF16 (rows 1..4) and F32 (rows 1..8) weights.
   for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}}) {
     ir::Builder b;
     const auto w = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({2304, 128})),
@@ -4946,6 +4947,21 @@ TEST(GgmlLowerTest, Track2CCRouterBf16VecDualGateAndShortConvAddLowering) {
         plan->steps,
         [&](const auto& s) { return registry.at(s.implementation).name == kg::kMulMatBf16Vec; }))
         << "router_f32 BF16 rows=" << rows;
+  }
+  for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{8}}) {
+    ir::Builder b;
+    const auto w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({2688, 128})),
+                            ir::WeightRef{.component = 1, .role = 1});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2688, rows})));
+    b.Output(b.MatMul(w, x, {.accumulate = ir::Accumulate::kF32}));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {}, aligned_opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_TRUE(std::ranges::any_of(
+        plan->steps,
+        [&](const auto& s) { return registry.at(s.implementation).name == kg::kMulMatBf16Vec; }))
+        << "router_f32 F32 rows=" << rows;
   }
 
   // Fix 3: DualGateProjTanhMix selects llmp.dual_gate_proj_tanh_mix at rows=1..4 (BF16 & F32)
