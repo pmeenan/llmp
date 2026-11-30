@@ -2567,7 +2567,13 @@ constexpr std::array kApprovals{
     // vs TensorFold on short & depth, closer to truth on mean |dNLL| than TensorFold);
     // 4-slot contamination 0.0; 4/4 D-085 speed PASS (0.910x-0.946x TensorFold,
     // greedy_ok=true at C1/C2/C4 across 3 rounds; slower under D-142); envelope 40,960
-    // context, 4 slots.
+    // context, 4 slots. D-142 interleaved ABBA vs TensorFold
+    // (llmp-tensorfold:cb2ebf0-m35-reference, spark, 22187d14-q27b-mlx-abba4-r4
+    // @ 22187d14, n=4 dual, --equiv-bound 0.01, greedy_ok=true,
+    // cache_n_violations=0): QUALIFIED (8/8 faster: prefill_8k 1.0095x
+    // [1.0046, 1.0144] 1447.04 vs 1433.44, decode_8k 1.0200x 14.42 vs 14.14,
+    // c1 1.0207x 14.81 vs 14.51, c2 1.0183x 28.28 vs 27.78, c4 1.0540x 54.48
+    // vs 51.69, walls 1.0206x/1.0217x/1.0535x).
     Approval{.name = "qwen3.8-27b-mlx",
              .label = "Qwen3.8 27B MLX",
              .architecture = "qwen3_5",
@@ -2580,7 +2586,7 @@ constexpr std::array kApprovals{
              .spec = "213c3bb89f0f21e349de3504315db1f6090d06eb0053b5746f5df31e16aa0fa1",
              .max_context = 40960,
              .max_slots = 4,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 31B EXL3 2.50 bpw mul1 and 3.00 bpw mcg: the first two gates' misses (1-3 of
     // 5,115 hard rows against the truth-spread bounds) stand on their corpora; on the
     // 20-document large-corpus re-gate (20,460 rows, the truth's eager-against-sdpa spread added
