@@ -3803,6 +3803,152 @@ constexpr std::array kQwenImageComponents{
              .policy = ApprovedPolicy::kNone},
 };
 
+constexpr std::array kMingImageSources{
+    SourceReceipt{"mllm/special_tokens_map.json",
+                  "8c383d444e75b12f2643b4695bece7f3dd1d43725d8a26deeb019aa40a8f891d", 879ULL},
+    SourceReceipt{"mllm/tokenizer.json",
+                  "e7ff01708d504f7bf4dbf7f5815adde57bab9a40e7f563ab6ad1acace4464917", 12210709ULL},
+    SourceReceipt{"mllm/tokenizer_config.json",
+                  "861c20bea04c2057362f226658ad9209978ff294b8a95591a0d32f69dbd3fc28", 58759ULL},
+    SourceReceipt{"scheduler/scheduler_config.json",
+                  "79bd98cddf1a60d365f3072d713ffad832239f57c837bba0e9da3cff40bfafc5", 173ULL},
+};
+
+constexpr std::array kMingImageConnectorSources{
+    SourceReceipt{"config.json", "d77f626989d10af81a3293735c1a4d1885ca2f8d72d88cfd05481113187bbc51",
+                  1315ULL},
+    SourceReceipt{"generation_config.json",
+                  "cd5866254bd02b52464b75af06818afa882298a64d30a3819343a4fa4ed16ca9", 242ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "272ddcaee19a442481f3aac317596e6572e402a2a440ff55299ec1314d0f259d",
+                  4996670464ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "4cbecb5693bc3c8809c6ff1c11565714fd625698a5b6257dcc7b2127579a1a96",
+                  1178224960ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "f004b386e07101ea27aebc7eda98f92a88e41c45fa8f51fc49edcb12d6fd199f", 27729ULL},
+};
+
+constexpr std::array kMingImageMllmSources{
+    SourceReceipt{"config.json", "f797c39adcd1624e5bfc94f60d2a86095dc40978f8cf230fcd11ada877c597ea",
+                  5557ULL},
+    SourceReceipt{"model-00001-of-00007.safetensors",
+                  "7cf3d5e41fb13a949e86608409ca1189750aa707c1d15629be96230d676547fb",
+                  4998661520ULL},
+    SourceReceipt{"model-00002-of-00007.safetensors",
+                  "5680a7125f2fe651477965aaa2b6915b86a1c7a29290c352de0aa3b3a024d8af",
+                  4998900968ULL},
+    SourceReceipt{"model-00003-of-00007.safetensors",
+                  "98b2769083e814bdf1fdb70005ac3283319c13a8e0d0e0f9aceb610e3072550c",
+                  4998900968ULL},
+    SourceReceipt{"model-00004-of-00007.safetensors",
+                  "aa782d99765ec843e1ea9760b6f0b274a66a36c761b7de9ee36a1e32485df19d",
+                  4998902480ULL},
+    SourceReceipt{"model-00005-of-00007.safetensors",
+                  "92210b0acbca03b224498f8e1bad0fc17ed1898f38cfc5fead5247cb2bcdc3e3",
+                  4998903352ULL},
+    SourceReceipt{"model-00006-of-00007.safetensors",
+                  "66c4092e8235aabbfc44ff230bce613f7e31a75f0b14fe7a6532e05889d5dd31",
+                  4998903352ULL},
+    SourceReceipt{"model-00007-of-00007.safetensors",
+                  "139c1952cde5680460d02eb1a8ad8d96273f0472afff0460bb39cbbeb43b4692",
+                  4011054224ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "ed43fe42536f78c6178a134db1a83f5f424cb3e39f188699b527055c3288a773", 1464333ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "e63066dde0329df1642c8dd9a269d613307804084d12e0787ccc887839339091", 450ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "8c383d444e75b12f2643b4695bece7f3dd1d43725d8a26deeb019aa40a8f891d", 879ULL},
+    SourceReceipt{"tokenizer.json",
+                  "e7ff01708d504f7bf4dbf7f5815adde57bab9a40e7f563ab6ad1acace4464917", 12210709ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "861c20bea04c2057362f226658ad9209978ff294b8a95591a0d32f69dbd3fc28", 58759ULL},
+};
+
+constexpr std::array kMingImageMlpSources{
+    SourceReceipt{"config.json", "682c34c6c39173b396aa24f444098e495c7b731247d935552dc7d6714154adce",
+                  330ULL},
+    SourceReceipt{"model.safetensors",
+                  "53e47c1ec942749f07025a41be148f5e8364d8587aa2d954969716abe521b77b", 124837576ULL},
+};
+
+constexpr std::array kMingImageTransformerSources{
+    SourceReceipt{"config.json", "9a64223dd9858f5a1120f4593534173b57741bb8ec4bac53f1636058c820abcd",
+                  589ULL},
+    SourceReceipt{"diffusion_pytorch_model-00001-of-00005.safetensors",
+                  "1488ae867d45a4c184fa0df9fde68d8f7bd9c2dea52b611b77fc6bbd685d9d70",
+                  2990953408ULL},
+    SourceReceipt{"diffusion_pytorch_model-00002-of-00005.safetensors",
+                  "6f9441923d41408c74bd3761a34eb4db2c583fc08d5785a2c7f2260c8e17089e",
+                  2924069536ULL},
+    SourceReceipt{"diffusion_pytorch_model-00003-of-00005.safetensors",
+                  "45cbd9a557c20c7ae5d676049b301f4856046be2f802f3e9e7de477c77a35b8c",
+                  2973221624ULL},
+    SourceReceipt{"diffusion_pytorch_model-00004-of-00005.safetensors",
+                  "73c70763356a57d5d3cd04e91e714cb0b86081a3e922b594659b58f2ab49bc90",
+                  2973221616ULL},
+    SourceReceipt{"diffusion_pytorch_model-00005-of-00005.safetensors",
+                  "0c178789512c7f5d45a7b0c1c561f868704cd0fa77d4cb32f8d7ea06b2707781",
+                  448391960ULL},
+    SourceReceipt{"diffusion_pytorch_model.safetensors.index.json",
+                  "21f362456d5f8394b516215521d7de8d44f8353e170043f82d902913eef5a2cc", 48821ULL},
+};
+
+constexpr std::array kMingImageVaeSources{
+    SourceReceipt{"config.json", "8db67ee46bb5810ed819d698a8acfc95936d157fe68b66c9ed16b2d5ea04413e",
+                  411ULL},
+    SourceReceipt{"diffusion_pytorch_model.safetensors",
+                  "06520463778e64dca1039c7447890065ee220bc408d15412182e5c3e06f304f1", 253817336ULL},
+};
+
+constexpr std::array kMingImageComponents{
+    Approval{.name = "ming-image-0.1-design-connector",
+             .label = "MingImage",
+             .architecture = "qwen2",
+             .container = "safetensors",
+             .sources = kMingImageConnectorSources,
+             .tensors = 337,
+             .inventory = "1eb40c00cc3b4703ca1875d10ff3b54f22c5a6300ec2ea97945fbe18985f20ff",
+             .spec = "6f13dcd4dca7d8b0ceeb7c3044ae25810ad88c481fc803dbd5a01417004a27f7",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "ming-image-0.1-design-mllm",
+             .label = "MingImage",
+             .architecture = "bailingmm_moe_v2_lite",
+             .container = "safetensors",
+             .sources = kMingImageMllmSources,
+             .tensors = 315,
+             .inventory = "3ac301e1622bca930a262dcb59a82092d4cd9774c824805be6c0d195cac0397f",
+             .spec = "c40585239f564683356d923248778451b54ee492d285d5692a3da62c3824a9f4",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "ming-image-0.1-design-mlp",
+             .label = "MingImage",
+             .architecture = "MingConditionMlp",
+             .container = "safetensors",
+             .sources = kMingImageMlpSources,
+             .tensors = 8,
+             .inventory = "a54b3f6c6cef3997db33243360f182178f4f6d06737919e646d41090d8f20724",
+             .spec = "bdf5aad9dd840850f091004e69fa6b24003ef8e42bddb036b64fd5f00f00ce5f",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "ming-image-0.1-design-transformer",
+             .label = "MingImage",
+             .architecture = "DiffusionTransformer",
+             .container = "safetensors",
+             .sources = kMingImageTransformerSources,
+             .tensors = 519,
+             .inventory = "fba323db2c2873920a103331ec13cef52a450d6655a0ac22e08a6eba865e3a2a",
+             .spec = "2b2e349c04de66b2884727bb4c5c265d310a65775d694353bb2309b6a8b33570",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "ming-image-0.1-design-vae",
+             .label = "MingImage",
+             .architecture = "AutoencoderKLQwenImage",
+             .container = "safetensors",
+             .sources = kMingImageVaeSources,
+             .tensors = 104,
+             .inventory = "dba6fccb0ef39919a0ae370220f45290e6a77675ad59d50b18496699a4a2b6ac",
+             .spec = "a4dd92f2d5298136211b57f1f13a6b50ec5be8ce409665db1f7988ea40b43ab8",
+             .policy = ApprovedPolicy::kNone},
+};
+
 constexpr std::array kImageApprovals{
     ImageApproval{.name = "qwen-image-2.1",
                   .label = "QwenImage21",
@@ -3810,6 +3956,19 @@ constexpr std::array kImageApprovals{
                   .sources = kQwenImageSources,
                   .spec = "ef266ac1b35803f731982a027d31e3656eb31ddd7fde94f4d549bc70ef70a88a",
                   .components = kQwenImageComponents,
+                  .performance = PerformanceStatus::kQualified},
+    // Track C (C8 Image): Ming-Image-0.1-Design RGBA diffusion pipeline
+    // (spark c8c-ming-qgate1 & c8c-ming-speed-512, spark-b c8c-ming-review-fix):
+    // 1024x1024 RGBA PSNR 30.13 dB / cos 0.9993 vs PyTorch/diffusers, solo warm
+    // 1.121x faster at 512x512 (4.489s vs 5.033s) and 1.155x faster at 1024x1024
+    // (17.137s vs 19.799s), true same-prompt (n=2/4, 42.98 dB) and cross-bucket
+    // mixed-prompt (n=2, 42.76 dB) batching 1.092x-1.116x faster/img.
+    ImageApproval{.name = "ming-image-0.1-design",
+                  .label = "MingImage",
+                  .architecture = "MingImagePipeline",
+                  .sources = kMingImageSources,
+                  .spec = "323ba14b65d395df2b6c15edd78e13c35b63807078af8f497b30ffee6bbd5e20",
+                  .components = kMingImageComponents,
                   .performance = PerformanceStatus::kQualified},
 };
 
