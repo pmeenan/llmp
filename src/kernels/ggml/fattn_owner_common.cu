@@ -4061,10 +4061,12 @@ std::optional<FlashAttnOwners> SingleD256Gqa2Inputs(const ggml_tensor* node) {
   const ggml_tensor* mask = node->src[3];
   if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || node->src[4] != nullptr)
     return std::nullopt;
+  constexpr std::int64_t kMaxSplitKCells =
+      static_cast<std::int64_t>(llmp_fattn_owner::kOwnerRangeMaxGranules) * kGroup4SplitBatch;
   if (q->ne[0] != 256 || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != 256 || v->ne[0] != 256 ||
       k->ne[2] <= 0 || q->ne[2] != 2 * k->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
       mask->ne[3] != 1 || k->ne[1] != mask->ne[0] || v->ne[1] != mask->ne[0] || mask->ne[0] < 256 ||
-      (mask->ne[0] % 256) != 0)
+      mask->ne[0] > kMaxSplitKCells || (mask->ne[0] % 256) != 0)
     return std::nullopt;
   if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
       mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32)
@@ -4117,11 +4119,13 @@ std::optional<FlashAttnOwners> SingleD512Gqa8Inputs(const ggml_tensor* node) {
   const ggml_tensor* mask = node->src[3];
   if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr || node->src[4] != nullptr)
     return std::nullopt;
+  constexpr std::int64_t kMaxSplitKCells =
+      static_cast<std::int64_t>(llmp_fattn_owner::kOwnerRangeMaxGranules) * kGroup4SplitBatch;
   if (q->ne[0] != 512 || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != 512 || v->ne[0] != 512 ||
       k->ne[2] <= 0 || v->ne[2] != k->ne[2] || q->ne[2] != 8 * k->ne[2] || k->ne[3] != 1 ||
       v->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[1] < 1 || mask->ne[3] != 1 ||
       k->ne[1] != mask->ne[0] || v->ne[1] != mask->ne[0] || mask->ne[0] < 256 ||
-      (mask->ne[0] % 256) != 0)
+      mask->ne[0] > kMaxSplitKCells || (mask->ne[0] % 256) != 0)
     return std::nullopt;
   if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
       mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32)
@@ -4265,19 +4269,22 @@ namespace {
 
 std::optional<FlashAttnOwners> SingleMqaInputs(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) return std::nullopt;
+  if (node->op_params[4] != 0) return std::nullopt;  // sparse attention stays on fattn_mma
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
   const ggml_tensor* mask = node->src[3];
   const ggml_tensor* sinks = node->src[4];
   if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr) return std::nullopt;
+  constexpr std::int64_t kMaxSplitKCells =
+      static_cast<std::int64_t>(llmp_fattn_owner::kOwnerRangeMaxGranules) * kGroup4SplitBatch;
   const std::int64_t d = q->ne[0];
   const std::int64_t rows = q->ne[1];
   const bool row_ok = (d == 512) ? (rows >= 1 && rows <= 4) : (rows == 1);
   if ((d != 256 && d != 512) || !row_ok || q->ne[2] != 64 || q->ne[3] != 1 || k->ne[0] != d ||
       v->ne[0] != d || k->ne[2] != 1 || v->ne[2] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
       mask->ne[2] != 1 || mask->ne[1] < rows || mask->ne[3] != 1 || k->ne[1] != mask->ne[0] ||
-      v->ne[1] != mask->ne[0] || mask->ne[0] < 1)
+      v->ne[1] != mask->ne[0] || mask->ne[0] < 1 || mask->ne[0] > kMaxSplitKCells)
     return std::nullopt;
   if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
       mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32)

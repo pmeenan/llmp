@@ -201,10 +201,9 @@ TEST_F(GgmlExl3OpsTest, ConvertRoundsToNearestEvenAndWidensExactly) {
     ASSERT_EQ(halves[i], HalfBits(values[i])) << i << ": " << values[i];
   }
   ASSERT_EQ(events.size(), 1U);
-  EXPECT_EQ(llmp::test_support::NormalizedKernelName(events[0].name),
-            "_Z21cpy_scalar_contiguousIf6__halfEvPKcPcl");
-  EXPECT_EQ(events[0].grid[0], ((rows * width) + 63) / 64);  // the record's [448] at 32 rows
-  EXPECT_EQ(events[0].block[0], 64U);
+  EXPECT_NE(events[0].name.find("F32ToF16ContigVec4Kernel"), std::string::npos) << events[0].name;
+  EXPECT_EQ(events[0].grid[0], (((rows * width) >> 2) + 255) / 256);
+  EXPECT_EQ(events[0].block[0], 256U);
 
   ggml_tensor* back =
       Place<float>(ggml_new_tensor_3d(c, GGML_TYPE_F32, kHead, width / kHead, rows));

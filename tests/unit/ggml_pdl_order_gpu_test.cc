@@ -699,6 +699,7 @@ TEST_F(GgmlPdlOrderTest, MulMatBf16VecReadsInputsOnlyAfterProducerFinishes) {
       }
       auto* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, tc.k, tc.n),
                        produce_weights ? std::vector<ggml_bf16_t>{} : w_data);
+      if (produce_weights) ggml_set_input(tw);
       auto* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, tc.k, tc.rows),
                        produce_weights ? x_data : std::vector<float>{});
       auto* src = produce_weights

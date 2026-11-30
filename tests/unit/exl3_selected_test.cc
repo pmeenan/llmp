@@ -1829,9 +1829,24 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
               cudaSuccess);
     return host;
   };
+  // Tile locks [0..MAX_TILES_C), barrier counters (even words in
+  // [BARRIER_LOCKS_OFFSET..MOE_SCHED_OFFSET)), and MoE scheduler words must
+  // all be 0 after every run; persistent group_barrier sense words (odd words
+  // in [BARRIER_LOCKS_OFFSET..MOE_SCHED_OFFSET)) toggle 0 <-> 1 across runs
+  // when a kernel executes an odd number of group_barrier calls (patch 0014).
   const auto locks_zero = [&] {
     const auto host = download(locks, ex::kLockBytes);
-    return std::ranges::all_of(host, [](std::uint8_t byte) { return byte == 0; });
+    constexpr std::size_t kMaxTilesC = 1024U * 1024U;
+    constexpr std::size_t kMaxBarriers = 1024U;
+    constexpr std::size_t kBarrierEnd = kMaxTilesC + (2U * kMaxBarriers);
+    const std::size_t words = host.size() / sizeof(std::uint32_t);
+    for (std::size_t i = 0; i < words; ++i) {
+      std::uint32_t word = 0;
+      std::memcpy(&word, host.data() + (i * sizeof(std::uint32_t)), sizeof(word));
+      const bool is_sense = i >= kMaxTilesC && i < kBarrierEnd && ((i - kMaxTilesC) & 1U) == 1U;
+      if (is_sense ? (word > 1U) : (word != 0U)) return false;
+    }
+    return true;
   };
   const auto sentinel = std::vector<std::uint8_t>(test.output_bytes, 0xFF);
   const auto run_eager = [&] {

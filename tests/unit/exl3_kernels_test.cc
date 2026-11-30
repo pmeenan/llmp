@@ -28,10 +28,11 @@ using llmp::tests::exl3::RateTables;
 // (docs/experiments/backend-proof-p0/exl3-launch.json): its rate, output
 // type and shape, and its registers per thread under the SDK's NVCC.
 // Registers are the compiler's choice: the record's counts are NVCC
-// 13.4.92's, which this build matched; NVCC 13.5.37 (D-131) gives five
-// shape-2 kernels other counts, all at most 128 like the record's, so a
-// 512-thread shape-2 block still fits the SM's 64K registers. The kernels'
-// sources are unchanged. The record names
+// 13.4.92's, which this build matched; NVCC 13.5.37 (D-131) and patch
+// 0014-llmp-decode-l2-stream-and-barrier.patch (64-bit L2::evict_first policy
+// register on TILEBLOCKS_M == 1 shapes 2 and 4) shift five decode kernels by
+// +1..2 regs; all shape-2 kernels stay at most 128, so a 512-thread shape-2
+// block still fits the SM's 64K registers. The record names
 // exl3_gemm_kernel<bits, false, fp32, 1, SHAPE>, e.g.
 // <4, false, false, 1, 16, 32, 128, 4, 3> is K=4, FP16, shape 2.
 struct RecordedKernel {
@@ -43,18 +44,18 @@ struct RecordedKernel {
 
 constexpr std::array<RecordedKernel, 14> kRecorded{{
     {4, false, 1, 128},
-    {4, false, 2, 125},
+    {4, false, 2, 127},
     {4, false, 3, 128},
-    {4, false, 4, 170},
-    {4, true, 2, 127},
+    {4, false, 4, 172},
+    {4, true, 2, 128},
     {4, true, 3, 128},
     {5, false, 3, 128},
-    {5, false, 4, 172},
+    {5, false, 4, 174},
     {5, true, 2, 126},
     {6, false, 2, 124},
     {6, false, 3, 128},
     {8, false, 1, 128},
-    {8, false, 2, 127},
+    {8, false, 2, 128},
     {8, false, 3, 128},
 }};
 

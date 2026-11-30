@@ -323,6 +323,21 @@ __device__ __forceinline__ float WarpSum32(float v) {
   return v;
 }
 
+__device__ __forceinline__ float BlockMixDot4(float acc, float4 a, float4 b) {
+  acc = fmaf(a.x, b.x, acc);
+  acc = fmaf(a.y, b.y, acc);
+  acc = fmaf(a.z, b.z, acc);
+  acc = fmaf(a.w, b.w, acc);
+  return acc;
+}
+
+__device__ __forceinline__ void BlockMixFma4(float4& acc, float wf, float4 x) {
+  acc.x = fmaf(wf, x.x, acc.x);
+  acc.y = fmaf(wf, x.y, acc.y);
+  acc.z = fmaf(wf, x.z, acc.z);
+  acc.w = fmaf(wf, x.w, acc.w);
+}
+
 struct BlockMixStaticSmem {
   float warp_ss[8][16];
   float warp_dot[8][4][16];
@@ -431,25 +446,25 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
       if (c < w4) {
         const float4 x = ei[c];
         sh_i[iter * kBlockMixClusterThreads + tid] = x;
-        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        ss = BlockMixDot4(ss, x, x);
         {
           const float4 qv = cache_q ? (iter == 0 ? qv0_0 : (iter == 1 ? qv0_1 : qv0_2)) : q4[c];
-          dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot0 = BlockMixDot4(dot0, x, qv);
         }
         if (q > 1) {
           const float4 qv = cache_q ? (iter == 0 ? qv1_0 : (iter == 1 ? qv1_1 : qv1_2))
                                     : q4[static_cast<std::int64_t>(1) * w4 + c];
-          dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot1 = BlockMixDot4(dot1, x, qv);
         }
         if (q > 2) {
           const float4 qv = cache_q ? (iter == 0 ? qv2_0 : (iter == 1 ? qv2_1 : qv2_2))
                                     : q4[static_cast<std::int64_t>(2) * w4 + c];
-          dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot2 = BlockMixDot4(dot2, x, qv);
         }
         if (q > 3) {
           const float4 qv = cache_q ? (iter == 0 ? qv3_0 : (iter == 1 ? qv3_1 : qv3_2))
                                     : q4[static_cast<std::int64_t>(3) * w4 + c];
-          dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot3 = BlockMixDot4(dot3, x, qv);
         }
       }
     }
@@ -525,34 +540,10 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads)
       for (int i = 0; i < total_n; ++i) {
         const float4 x =
             sh_e4[(static_cast<std::int64_t>(i * iters) + iter) * kBlockMixClusterThreads + tid];
-        {
-          const float wf = st.w_eff[0][i];
-          acc0.x += wf * x.x;
-          acc0.y += wf * x.y;
-          acc0.z += wf * x.z;
-          acc0.w += wf * x.w;
-        }
-        if (q > 1) {
-          const float wf = st.w_eff[1][i];
-          acc1.x += wf * x.x;
-          acc1.y += wf * x.y;
-          acc1.z += wf * x.z;
-          acc1.w += wf * x.w;
-        }
-        if (q > 2) {
-          const float wf = st.w_eff[2][i];
-          acc2.x += wf * x.x;
-          acc2.y += wf * x.y;
-          acc2.z += wf * x.z;
-          acc2.w += wf * x.w;
-        }
-        if (q > 3) {
-          const float wf = st.w_eff[3][i];
-          acc3.x += wf * x.x;
-          acc3.y += wf * x.y;
-          acc3.z += wf * x.z;
-          acc3.w += wf * x.w;
-        }
+        BlockMixFma4(acc0, st.w_eff[0][i], x);
+        if (q > 1) BlockMixFma4(acc1, st.w_eff[1][i], x);
+        if (q > 2) BlockMixFma4(acc2, st.w_eff[2][i], x);
+        if (q > 3) BlockMixFma4(acc3, st.w_eff[3][i], x);
       }
       row_o4[c] = acc0;
       if (q > 1) row_o4[static_cast<std::int64_t>(1) * w4 + c] = acc1;
@@ -629,22 +620,22 @@ __global__ void __launch_bounds__(256)
       for (int c = tid; c < w4; c += 256) {
         const float4 x = ei[c];
         if (smem) sh_i[c] = x;
-        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        ss = BlockMixDot4(ss, x, x);
         {
           const float4 qv = q4[c];
-          dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot0 = BlockMixDot4(dot0, x, qv);
         }
         if (q > 1) {
           const float4 qv = q4[static_cast<std::int64_t>(1) * w4 + c];
-          dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot1 = BlockMixDot4(dot1, x, qv);
         }
         if (q > 2) {
           const float4 qv = q4[static_cast<std::int64_t>(2) * w4 + c];
-          dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot2 = BlockMixDot4(dot2, x, qv);
         }
         if (q > 3) {
           const float4 qv = q4[static_cast<std::int64_t>(3) * w4 + c];
-          dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot3 = BlockMixDot4(dot3, x, qv);
         }
       }
       ss = WarpSum32(ss);
@@ -751,34 +742,10 @@ __global__ void __launch_bounds__(256)
         const float4 x =
             smem ? sh_e4[static_cast<std::int64_t>(i) * w4 + c]
                  : (i < n_entries ? row_e4[static_cast<std::int64_t>(i) * e_s1_4 + c] : row_p4[c]);
-        {
-          const float wf = w_eff[0][i];
-          acc0.x += wf * x.x;
-          acc0.y += wf * x.y;
-          acc0.z += wf * x.z;
-          acc0.w += wf * x.w;
-        }
-        if (q > 1) {
-          const float wf = w_eff[1][i];
-          acc1.x += wf * x.x;
-          acc1.y += wf * x.y;
-          acc1.z += wf * x.z;
-          acc1.w += wf * x.w;
-        }
-        if (q > 2) {
-          const float wf = w_eff[2][i];
-          acc2.x += wf * x.x;
-          acc2.y += wf * x.y;
-          acc2.z += wf * x.z;
-          acc2.w += wf * x.w;
-        }
-        if (q > 3) {
-          const float wf = w_eff[3][i];
-          acc3.x += wf * x.x;
-          acc3.y += wf * x.y;
-          acc3.z += wf * x.z;
-          acc3.w += wf * x.w;
-        }
+        BlockMixFma4(acc0, w_eff[0][i], x);
+        if (q > 1) BlockMixFma4(acc1, w_eff[1][i], x);
+        if (q > 2) BlockMixFma4(acc2, w_eff[2][i], x);
+        if (q > 3) BlockMixFma4(acc3, w_eff[3][i], x);
       }
       row_o4[c] = acc0;
       if (q > 1) row_o4[static_cast<std::int64_t>(1) * w4 + c] = acc1;
@@ -959,7 +926,7 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
       if (c < w4) {
         const float4 x = ei[c];
         sh_i[iter * kBlockMixClusterThreads + tid] = x;
-        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        ss = BlockMixDot4(ss, x, x);
         {
           float4 qv;
           if (cache_q) {
@@ -971,23 +938,23 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
           } else {
             qv = q4[c];
           }
-          dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot0 = BlockMixDot4(dot0, x, qv);
         }
         if constexpr (kMultiQ) {
           if (q > 1) {
             const float4 qv = cache_q ? (iter == 0 ? qv1_0 : (iter == 1 ? qv1_1 : qv1_2))
                                       : q4[static_cast<std::int64_t>(1) * w4 + c];
-            dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+            dot1 = BlockMixDot4(dot1, x, qv);
           }
           if (q > 2) {
             const float4 qv = cache_q ? (iter == 0 ? qv2_0 : (iter == 1 ? qv2_1 : qv2_2))
                                       : q4[static_cast<std::int64_t>(2) * w4 + c];
-            dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+            dot2 = BlockMixDot4(dot2, x, qv);
           }
           if (q > 3) {
             const float4 qv = cache_q ? (iter == 0 ? qv3_0 : (iter == 1 ? qv3_1 : qv3_2))
                                       : q4[static_cast<std::int64_t>(3) * w4 + c];
-            dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+            dot3 = BlockMixDot4(dot3, x, qv);
           }
         }
       }
@@ -1078,35 +1045,11 @@ __global__ void __launch_bounds__(kBlockMixClusterThreads, 4)
       for (int i = 0; i < total_n; ++i) {
         const float4 x =
             sh_e4[(static_cast<std::int64_t>(i * iters) + iter) * kBlockMixClusterThreads + tid];
-        {
-          const float wf = st.w_eff[0][i];
-          acc0.x += wf * x.x;
-          acc0.y += wf * x.y;
-          acc0.z += wf * x.z;
-          acc0.w += wf * x.w;
-        }
+        BlockMixFma4(acc0, st.w_eff[0][i], x);
         if constexpr (kMultiQ) {
-          if (q > 1) {
-            const float wf = st.w_eff[1][i];
-            acc1.x += wf * x.x;
-            acc1.y += wf * x.y;
-            acc1.z += wf * x.z;
-            acc1.w += wf * x.w;
-          }
-          if (q > 2) {
-            const float wf = st.w_eff[2][i];
-            acc2.x += wf * x.x;
-            acc2.y += wf * x.y;
-            acc2.z += wf * x.z;
-            acc2.w += wf * x.w;
-          }
-          if (q > 3) {
-            const float wf = st.w_eff[3][i];
-            acc3.x += wf * x.x;
-            acc3.y += wf * x.y;
-            acc3.z += wf * x.z;
-            acc3.w += wf * x.w;
-          }
+          if (q > 1) BlockMixFma4(acc1, st.w_eff[1][i], x);
+          if (q > 2) BlockMixFma4(acc2, st.w_eff[2][i], x);
+          if (q > 3) BlockMixFma4(acc3, st.w_eff[3][i], x);
         }
       }
       if (row_mix4 != nullptr) {
@@ -1295,23 +1238,23 @@ __global__ void __launch_bounds__(256, 2)
       for (int c = tid; c < w4; c += 256) {
         const float4 x = ei[c];
         if (smem) sh_i[c] = x;
-        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        ss = BlockMixDot4(ss, x, x);
         {
           const float4 qv = q4[c];
-          dot0 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+          dot0 = BlockMixDot4(dot0, x, qv);
         }
         if constexpr (kMultiQ) {
           if (q > 1) {
             const float4 qv = q4[static_cast<std::int64_t>(1) * w4 + c];
-            dot1 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+            dot1 = BlockMixDot4(dot1, x, qv);
           }
           if (q > 2) {
             const float4 qv = q4[static_cast<std::int64_t>(2) * w4 + c];
-            dot2 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+            dot2 = BlockMixDot4(dot2, x, qv);
           }
           if (q > 3) {
             const float4 qv = q4[static_cast<std::int64_t>(3) * w4 + c];
-            dot3 += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+            dot3 = BlockMixDot4(dot3, x, qv);
           }
         }
       }
@@ -1430,35 +1373,11 @@ __global__ void __launch_bounds__(256, 2)
         const float4 x =
             smem ? sh_e4[static_cast<std::int64_t>(i) * w4 + c]
                  : (i < n_entries ? row_e4[static_cast<std::int64_t>(i) * e_s1_4 + c] : row_p4[c]);
-        {
-          const float wf = w_eff[0][i];
-          acc0.x += wf * x.x;
-          acc0.y += wf * x.y;
-          acc0.z += wf * x.z;
-          acc0.w += wf * x.w;
-        }
+        BlockMixFma4(acc0, w_eff[0][i], x);
         if constexpr (kMultiQ) {
-          if (q > 1) {
-            const float wf = w_eff[1][i];
-            acc1.x += wf * x.x;
-            acc1.y += wf * x.y;
-            acc1.z += wf * x.z;
-            acc1.w += wf * x.w;
-          }
-          if (q > 2) {
-            const float wf = w_eff[2][i];
-            acc2.x += wf * x.x;
-            acc2.y += wf * x.y;
-            acc2.z += wf * x.z;
-            acc2.w += wf * x.w;
-          }
-          if (q > 3) {
-            const float wf = w_eff[3][i];
-            acc3.x += wf * x.x;
-            acc3.y += wf * x.y;
-            acc3.z += wf * x.z;
-            acc3.w += wf * x.w;
-          }
+          if (q > 1) BlockMixFma4(acc1, w_eff[1][i], x);
+          if (q > 2) BlockMixFma4(acc2, w_eff[2][i], x);
+          if (q > 3) BlockMixFma4(acc3, w_eff[3][i], x);
         }
       }
       if (row_mix4 != nullptr) {

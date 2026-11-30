@@ -808,7 +808,7 @@ TEST_F(GgmlPlanTest, EachSelectionIsExactAcrossMemoryAndCloseToTheReference) {
     candidates +=
         registry.at(i).operation == llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMul) ? 1 : 0;
   }
-  EXPECT_EQ(candidates, 2U);
+  EXPECT_EQ(candidates, 3U);  // ggml.rms_norm_mul.{fused,unfused} and llmp.rms_norm_mul_vec256
   const auto fused = NormPlan(registry, kFused);
   const auto unfused = NormPlan(registry, kUnfused);
   EXPECT_NE(fused.identity(), unfused.identity());

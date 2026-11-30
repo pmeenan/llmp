@@ -1237,22 +1237,26 @@ TEST_F(GgmlOpsPlanMatchTest, PrefillAndDecodeOperationsLaunchAsRecorded) {
     }
 
     // The heads merged back: a 3,584-byte copy at one row (CF/CU 1, HF/HU 2
-    // and 4). Over more rows the recorded plan ran the scalar kernel (3) at
-    // [14n, 1, 1]; Cont now copies an F32 view with contiguous rows by its
-    // own row kernel instead (ops.cu, since b37f763f): a block a 64-value
-    // row, [1, 14, n].
+    // and 4). Over more rows, Cont copies a 16-byte-aligned F32 view with
+    // contiguous dim-0 by Copy4dContigDim0Vec4Kernel (ops.cu): 16x16 float4
+    // threads cover 64 values x 14 heads per z-slice, grid [1, 1, n].
     ggml_tensor* kqv = At(ggml_new_tensor_3d(c, GGML_TYPE_F32, kHead, n, kHeads));
     ggml_tensor* merged = At(ggml_cont_2d(c, ggml_permute(c, kqv, 0, 2, 1, 3), kWidth, n));
     Matches(Record([&] { Launched(llmp::kernels::ggml::Cont(*launch, merged), "cont"); }),
             {n == 1 ? PlanCopy(kWidth * sizeof(float))
-                    : OwnLaunch("Copy3dContigDim0Kernel", {1, U(kHeads), U(n)}, {256, 1, 1})},
+                    : OwnLaunch("Copy4dContigDim0Vec4Kernel", {1, 1, U(n)}, {16, 16, 1})},
             "cont, " + rows);
 
-    // SwiGLU (prefill in every arm; decode unfused, CU 1 and HU 2 and 4).
+    // SwiGLU: decode (n == 1) uses the recorded GGML scalar kernel (28);
+    // multi-row aligned F32 SwiGLU uses GluF32Vec4Kernel (ops.cu) with 256
+    // float4 threads per block (1024 elements/block along ne0) and grid.y = n.
     ggml_tensor* glu = At(ggml_swiglu_split(c, At(ggml_new_tensor_2d(c, GGML_TYPE_F32, kFfn, n)),
                                             At(ggml_new_tensor_2d(c, GGML_TYPE_F32, kFfn, n))));
     Matches(Record([&] { Launched(llmp::kernels::ggml::SwiGlu(*launch, glu), "swiglu"); }),
-            {PlanLaunch(28, {U(((kFfn * n) + 255) / 256), 1, 1}, {256, 1, 1})}, "swiglu, " + rows);
+            {n == 1 ? PlanLaunch(28, {U(((kFfn * n) + 255) / 256), 1, 1}, {256, 1, 1})
+                    : OwnLaunch("GluF32Vec4Kernel", {U((kFfn + 1023) / 1024), U(n), 1},
+                                {256, 1, 1})},
+            "swiglu, " + rows);
     Finish();
   }
   EXPECT_FALSE(launch->faulted());
