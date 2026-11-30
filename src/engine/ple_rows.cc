@@ -651,9 +651,6 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     if (!failure_.empty()) {
       return support::Error(failure_);
     }
-    if (cancelled_) {
-      return support::Error("n-gram row read was cancelled");
-    }
     return {};
   }
   if (storage_ == nullptr) {
