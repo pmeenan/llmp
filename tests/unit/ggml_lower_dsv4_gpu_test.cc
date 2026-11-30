@@ -3644,8 +3644,9 @@ TEST(GgmlRoundedConsumerGpu, DeclaredCountsSelectOneFullMaskAcrossChangedCapture
   ASSERT_TRUE(cublas);
   life->cublas = std::move(*cublas);
   static_cast<void>(llmp::kernels::RegisterBuildKernels());
-  auto backend = kg::GgmlBackend::Create(0, *life->execution, life->stream, nullptr,
-                                         {.lower = {.index_scratch_limit = 1U << 20}});
+  auto backend = kg::GgmlBackend::Create(
+      0, *life->execution, life->stream, nullptr,
+      {.lower = {.index_scratch_limit = 1U << 20}, .selected = nullptr});
   ASSERT_TRUE(backend);
   life->backend = std::move(*backend);
   life->metadata_catalog = std::make_shared<llmp::catalog::Catalog>();
@@ -3883,8 +3884,9 @@ TEST(GgmlGdnHistoryGpu, SelectedTwoOwnerCommitsAndPoisonedChangedInputReplay) {
   ASSERT_TRUE(cublas);
   life->cublas = std::move(*cublas);
   static_cast<void>(llmp::kernels::RegisterBuildKernels());
-  auto backend = kg::GgmlBackend::Create(0, *life->execution, life->stream, nullptr,
-                                         {.lower = {.index_scratch_limit = 1U << 20}});
+  auto backend = kg::GgmlBackend::Create(
+      0, *life->execution, life->stream, nullptr,
+      {.lower = {.index_scratch_limit = 1U << 20}, .selected = nullptr});
   ASSERT_TRUE(backend);
   life->backend = std::move(*backend);
   life->metadata_catalog = std::make_shared<llmp::catalog::Catalog>();
@@ -4400,8 +4402,9 @@ TEST(GgmlRoundedConsumerGpu, RealMappedSourceBuildsAndExecutesItsAttentionPipeli
   ASSERT_TRUE(cublas);
   life->cublas = std::move(*cublas);
   static_cast<void>(llmp::kernels::RegisterBuildKernels());
-  auto backend = kg::GgmlBackend::Create(0, *life->execution, life->stream, nullptr,
-                                         {.lower = {.index_scratch_limit = 1U << 20}});
+  auto backend = kg::GgmlBackend::Create(
+      0, *life->execution, life->stream, nullptr,
+      {.lower = {.index_scratch_limit = 1U << 20}, .selected = nullptr});
   ASSERT_TRUE(backend);
   life->backend = std::move(*backend);
   life->metadata_catalog = std::make_shared<llmp::catalog::Catalog>();
