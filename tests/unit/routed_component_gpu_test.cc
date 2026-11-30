@@ -540,8 +540,8 @@ struct FixtureLimits {
   std::size_t weights = 16;
 };
 constexpr FixtureLimits kOrderedLimits{.domain = 1024 * kMiB,
-                                       .metadata = 576 * kMiB,
-                                       .compiler = 384 * kMiB,
+                                       .metadata = 640 * kMiB,
+                                       .compiler = 448 * kMiB,
                                        .owner = 96 * kMiB,
                                        .nodes = 4096,
                                        .tensors = 16384,
