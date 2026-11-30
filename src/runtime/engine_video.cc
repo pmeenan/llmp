@@ -29,6 +29,8 @@
 #include "base/bytes.h"
 #include "base/sha256.h"
 #include "chat/chat.h"
+#include "chat/image_decode.h"
+#include "chat/image_preprocess.h"
 #include "chat/mp4_encode.h"
 #include "components/spatial.h"
 #include "components/step.h"
@@ -94,13 +96,16 @@ base::Sha256Digest DigestOf(std::string_view tag, std::span<const std::uint64_t>
 
 std::expected<std::vector<md::ImageTensor>, std::string> StoredStageTensors(
     const spec::ModelSpec& model, const spec::Source& source) {
-  if (model.pipeline != spec::PipelineKind::kImage || model.stages.size() != 1 ||
-      model.stages[0].artifact != 0)
-    return Err("stored video component must have one stage on its own artifact");
+  if (model.pipeline != spec::PipelineKind::kImage || model.stages.empty())
+    return Err("stored video component must have at least one stage");
   std::set<std::string> names;
-  spec::EachComponent(model.stages[0], [&](const spec::ComponentRef& component, std::string_view) {
-    for (const auto& binding : component.weights) names.insert(binding.tensor);
-  });
+  for (const auto& stage : model.stages) {
+    if (stage.artifact != 0)
+      return Err("stored video component stage must live on its own artifact");
+    spec::EachComponent(stage, [&](const spec::ComponentRef& component, std::string_view) {
+      for (const auto& binding : component.weights) names.insert(binding.tensor);
+    });
+  }
   std::vector<md::ImageTensor> tensors;
   tensors.reserve(names.size());
   for (const auto& name : names) {
@@ -214,6 +219,7 @@ struct StagedVideo::Impl {
   std::unique_ptr<kernels::DeviceBackend> backend;
   planner::Policy policy;
   std::array<spec::ModelSpec, 3> stored_specs;
+  std::optional<spec::ModelSpec> vae_encoder_spec;
   std::array<std::vector<md::ImageTensor>, 3> source_tensors;
   std::array<std::vector<std::uint32_t>, 3> resource_ids;
   std::array<std::vector<co::BoundTensor>, 3> tables;
@@ -374,6 +380,12 @@ Status StagedVideo::Setup() {
       auto ts = StoredStageTensors(impl->stored_specs[i], *inv);
       if (!ts) return Err(ts.error());
       impl->source_tensors[i] = std::move(*ts);
+      if (i == 2 && impl->stored_specs[i].stages.size() >= 2) {
+        spec::ModelSpec enc_spec{.pipeline = spec::PipelineKind::kImage,
+                                 .stages = {impl->stored_specs[i].stages[1]}};
+        impl->vae_encoder_spec = std::move(enc_spec);
+        impl->stored_specs[i].stages.resize(1);
+      }
     }
     const auto* c = impl->composition->Find(kRoles[i]);
     auto bindings = md::BindImageComponent(impl->source_tensors[i], c->architecture, art);
@@ -523,10 +535,16 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
   };
   if (!execution_ || !impl_) return Err("video engine is not set up");
-  if (input.has_reference_image && input.condition_video_latents.empty()) {
+  const bool want_raw_i2v =
+      input.condition_video_latents.empty() &&
+      (!input.reference_image.empty() || input.has_reference_image);
+  if (want_raw_i2v && input.reference_image.empty()) {
     return BadInput(
-        "MiniMax-H3 image-to-video requires VAE encoder and Qwen3-VL vision weights not present "
-        "in this text-to-video composition");
+        "MiniMax-H3 image-to-video requires reference image bytes or condition_video_latents");
+  }
+  if (want_raw_i2v && !impl_->vae_encoder_spec.has_value()) {
+    return BadInput(
+        "MiniMax-H3 image-to-video requires a composition imported with VAE encoder weights");
   }
   if (input.prompt.empty()) return BadInput("prompt must be non-empty");
   const std::uint32_t width = input.width > 0 ? input.width : 832;
@@ -561,6 +579,169 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   const std::uint32_t n_audio_latents = md::MiniMaxH3AudioLatentFrames(aligned_frames, fps);
   const std::uint32_t n_audio = 2 * n_audio_latents;
   const std::uint64_t seed = input.seed.value_or(42ULL);
+
+  // 0. Optional raw-image I2V encoding: decode PNG/JPEG -> Lanczos resize to
+  // target (width, height) -> ImageNet normalize -> tiled MiniMaxH3VideoEncoder3d
+  // -> DiagonalGaussian posterior sample + latent normalize -> FL2VA anchor latent.
+  std::vector<float> encoded_cond_latents;
+  if (want_raw_i2v) {
+    if (should_continue && !should_continue()) return Err("cancelled");
+    const std::function<bool()> cancelled = [&]() {
+      return should_continue && !should_continue();
+    };
+    const chat::ImageDecodeBounds bounds{
+        .max_bytes = 64ULL << 20U,
+        .max_pixels = 64ULL * 1024ULL * 1024ULL,
+        .max_decode_bytes = 256ULL << 20U,
+    };
+    const chat::ImageDecodeOptions dec_opts{.cancelled = &cancelled};
+    auto decoded = chat::DecodeImage(input.reference_image, bounds, dec_opts);
+    if (!decoded) {
+      if (should_continue && !should_continue()) return Err("cancelled");
+      return BadInput(std::format("decode reference image: {}", decoded.error()));
+    }
+    auto resized = chat::ResizeImage(*decoded, width, height, chat::ResizeFilter::kLanczos);
+    if (!resized) return BadInput(std::format("resize reference image: {}", resized.error()));
+    const auto img_chw = md::MiniMaxH3PreprocessRgb24(resized->rgb, height, width);
+
+    const std::uint32_t spatial_ratio = p.vae.spatial_factor;  // 16
+    const auto enc_y_plan = md::MiniMaxH3SplitTiles(height, 256, 64, spatial_ratio);
+    const auto enc_x_plan = md::MiniMaxH3SplitTiles(width, 256, 64, spatial_ratio);
+    const std::uint32_t tile_h = enc_y_plan.lengths.front();
+    const std::uint32_t tile_w = enc_x_plan.lengths.front();
+    const std::uint32_t tile_h_lat = tile_h / spatial_ratio;
+    const std::uint32_t tile_w_lat = tile_w / spatial_ratio;
+
+    struct EncTileWork {
+      std::size_t row = 0;
+      std::size_t col = 0;
+    };
+    std::vector<EncTileWork> enc_work;
+    enc_work.reserve(enc_y_plan.starts.size() * enc_x_plan.starts.size());
+    for (std::size_t r = 0; r < enc_y_plan.starts.size(); ++r)
+      for (std::size_t c = 0; c < enc_x_plan.starts.size(); ++c)
+        enc_work.push_back({.row = r, .col = c});
+
+    auto pack_enc_tile = [&](const EncTileWork& tw) {
+      const std::uint32_t y0 = enc_y_plan.starts[tw.row];
+      const std::uint32_t x0 = enc_x_plan.starts[tw.col];
+      std::vector<float> tile(std::size_t{3} * tile_h * tile_w, 0.0f);
+      const std::size_t src_plane = std::size_t{height} * width;
+      const std::size_t dst_plane = std::size_t{tile_h} * tile_w;
+      for (std::uint32_t c = 0; c < 3; ++c) {
+        for (std::uint32_t y = 0; y < tile_h; ++y) {
+          const float* src =
+              img_chw.data() + (std::size_t{c} * src_plane) + (std::size_t{y0 + y} * width) + x0;
+          float* dst = tile.data() + (std::size_t{c} * dst_plane) + (std::size_t{y} * tile_w);
+          std::memcpy(dst, src, tile_w * sizeof(float));
+        }
+      }
+      return BytesOfFloats(tile);
+    };
+
+    const std::uint32_t moments_ch = 2 * p.vae.z_dim;
+    std::vector<std::vector<std::vector<float>>> encoded_tiles(
+        enc_y_plan.starts.size(), std::vector<std::vector<float>>(enc_x_plan.starts.size()));
+    {
+      const std::array owners{co::SpatialOwner{0, {tile_w, tile_h, 3, 1}}};
+      struct Keep {
+        std::shared_ptr<std::map<ir::WeightRef, std::uint32_t>> res;
+        std::shared_ptr<const co::SpatialGraph> graph;
+      };
+      auto keep = std::make_shared<Keep>();
+      auto prog = impl_->BuildProgram(2, *impl_->vae_encoder_spec, owners, {},
+                                      format::Encoding::kF32, {std::uint32_t{0}}, {std::nullopt},
+                                      {}, keep->res, keep->graph);
+      if (!prog) return Err(prog.error());
+
+      en::StagedGeometry geom;
+      geom.keep = keep;
+      geom.identity = DigestOf("minimax_h3_vae_enc", std::array<std::uint64_t, 2>{tile_w, tile_h});
+      geom.stages.push_back(std::move(*prog));
+      geom.request.keep = keep;
+      geom.request.whole = true;
+      geom.request.identity = geom.identity;
+      geom.request.layout = geom.identity;
+      geom.request.ports = {
+          en::StagedPort{.format = DenseF32({tile_w, tile_h, 3, 1}),
+                         .initial = pack_enc_tile(enc_work.front())},
+      };
+      geom.request.sequence = {{.stage = 0, .iteration = 0}};
+      if (log_) {
+        log_(std::format("[{:.1f}s] video stage 0a (vae_encoder): building geometry tile={}x{} "
+                         "tiles={}",
+                         elapsed_s(), tile_w, tile_h, enc_work.size()));
+      }
+      if (auto ok = execution_->ReplaceGeometry(std::move(geom)); !ok) return Err(ok.error());
+      if (log_) {
+        log_(std::format("[{:.1f}s] video stage 0a (vae_encoder): running tiles", elapsed_s()));
+      }
+
+      std::size_t wi = 0;
+      std::vector<std::byte> next_tile_bytes;
+      std::string tile_err;
+      const std::size_t want_floats = std::size_t{moments_ch} * tile_h_lat * tile_w_lat;
+      auto on_enc_tile = [&](std::span<const std::byte> observed,
+                             std::vector<en::StagedExecution::LoopPortUpdate>& next_ports) -> bool {
+        const auto* out_f32 = reinterpret_cast<const float*>(observed.data());
+        const std::size_t got_floats = observed.size() / sizeof(float);
+        if (got_floats < want_floats) {
+          tile_err = std::format("vae_encoder tile {} returned {} floats, expected {}", wi,
+                                 got_floats, want_floats);
+          return false;
+        }
+        const EncTileWork& done = enc_work[wi];
+        encoded_tiles[done.row][done.col].assign(out_f32, out_f32 + want_floats);
+        ++wi;
+        if (log_) {
+          log_(std::format("[{:.1f}s] video stage 0a (vae_encoder) tile {}/{} complete", elapsed_s(),
+                           wi, enc_work.size()));
+        }
+        if (wi >= enc_work.size()) return false;
+        next_tile_bytes = pack_enc_tile(enc_work[wi]);
+        next_ports = {{.port = 0, .bytes = next_tile_bytes}};
+        return true;
+      };
+      if (auto ok = execution_->RunLoop(0, on_enc_tile, should_continue); !ok)
+        return Err(ok.error());
+      if (!tile_err.empty()) return Err(std::move(tile_err));
+      if (wi != enc_work.size())
+        return Err(std::format("vae_encoder completed {}/{} tiles", wi, enc_work.size()));
+      if (log_) {
+        log_(std::format("[{:.1f}s] video stage 0a (vae_encoder) complete; evicting weights",
+                         elapsed_s()));
+      }
+      if (auto prev = execution_->weights(); !prev.empty()) {
+        if (auto ev = node_.Evict(std::move(prev)); !ev && log_) {
+          log_(std::format("video stage eviction skipped: {}", ev.error()));
+        }
+      }
+    }
+
+    md::MiniMaxH3TilePlan lat_y_plan;
+    for (std::uint32_t v : enc_y_plan.starts) lat_y_plan.starts.push_back(v / spatial_ratio);
+    for (std::uint32_t v : enc_y_plan.lengths) lat_y_plan.lengths.push_back(v / spatial_ratio);
+    for (std::uint32_t v : enc_y_plan.overlaps) lat_y_plan.overlaps.push_back(v / spatial_ratio);
+    md::MiniMaxH3TilePlan lat_x_plan;
+    for (std::uint32_t v : enc_x_plan.starts) lat_x_plan.starts.push_back(v / spatial_ratio);
+    for (std::uint32_t v : enc_x_plan.lengths) lat_x_plan.lengths.push_back(v / spatial_ratio);
+    for (std::uint32_t v : enc_x_plan.overlaps) lat_x_plan.overlaps.push_back(v / spatial_ratio);
+
+    const auto moments = StitchSpatialTiles(encoded_tiles, moments_ch, /*frames=*/1, lat_y_plan,
+                                            lat_x_plan, h_lat, w_lat);
+    const auto post_noise =
+        RandomNormal(std::size_t{p.vae.z_dim} * h_lat * w_lat, input.keyframe_encode_seed);
+    encoded_cond_latents =
+        md::MiniMaxH3SamplePosterior(moments, p.vae.z_dim, h_lat, w_lat, p.vae.latents_mean,
+                                     p.vae.latents_std, post_noise, /*round_fp16=*/true);
+    if (input.out_condition_video_latents != nullptr) {
+      *input.out_condition_video_latents = encoded_cond_latents;
+    }
+  }
+  const std::span<const float> cond_video_latents =
+      !input.condition_video_latents.empty()
+          ? input.condition_video_latents
+          : std::span<const float>(encoded_cond_latents);
 
   // 1. Tokenize prompt verbatim (no special tokens).
   auto renderer = chat::FindImagePromptRenderer(impl_->family->mapping->prompt);
@@ -652,7 +833,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   if (should_continue && !should_continue()) return Err("cancelled");
   const std::uint32_t video_ch = p.denoiser.in_channels;        // 96
   const std::uint32_t audio_ch = p.denoiser.audio_in_channels;  // 32
-  const bool has_cond_latent = !input.condition_video_latents.empty();
+  const bool has_cond_latent = !cond_video_latents.empty();
   const std::uint32_t n_cond = has_cond_latent ? (gh * gw) : 0U;
   const std::uint32_t n_video_total = n_cond + n_video;
   const std::uint32_t n_t = has_cond_latent ? 3U : 2U;
@@ -667,9 +848,9 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   std::vector<float> cond_rows;
   if (has_cond_latent) {
     const std::size_t cond_need = std::size_t{p.vae.z_dim} * h_lat * w_lat;
-    if (input.condition_video_latents.size() != cond_need) {
+    if (cond_video_latents.size() != cond_need) {
       return BadInput(std::format("condition_video_latents has {} floats, expected {}",
-                                  input.condition_video_latents.size(), cond_need));
+                                  cond_video_latents.size(), cond_need));
     }
     std::vector<float> cond_noise_buf;
     std::span<const float> cond_noise = input.condition_video_noise;
@@ -680,8 +861,8 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
       return BadInput(std::format("condition_video_noise has {} floats, expected {}",
                                   cond_noise.size(), cond_need));
     }
-    const auto noised_cond = md::MiniMaxH3ScaleNoise(input.condition_video_latents, cond_noise,
-                                                     input.keyframe_noise_aug);
+    const auto noised_cond =
+        md::MiniMaxH3ScaleNoise(cond_video_latents, cond_noise, input.keyframe_noise_aug);
     cond_rows =
         md::MiniMaxH3PatchifyVideoLatents(noised_cond, p.vae.z_dim, /*num_frames=*/1, h_lat, w_lat,
                                           p.denoiser.patch_size, p.denoiser.patch_size);

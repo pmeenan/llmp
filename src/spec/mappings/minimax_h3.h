@@ -15,10 +15,14 @@
 #define LLMP_SPEC_MAPPINGS_MINIMAX_H3_H_
 
 #include "spec/image_family.h"
+#include "spec/mapping.h"
+#include "spec/stage_recipe.h"
 
 namespace llmp::spec::mappings {
 
 const ImageMapping& MiniMaxH3Mapping();
+const StageRecipe& MiniMaxH3VaeEncoderRecipe();
+const Mapping& MiniMaxH3VaeEncoderMapping();
 
 }  // namespace llmp::spec::mappings
 

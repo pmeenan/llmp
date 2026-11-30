@@ -944,6 +944,274 @@ const StageRecipe kVaeRecipe{.name = "vae",
                              .expected_outputs = kVaeOutputs};
 
 // ============================================================================
+// 2b. AutoencoderKLMiniMaxH3 Causal3D CNN Encoder stage recipe (single-frame)
+// ============================================================================
+// StageInput: [W, H, 3, 1] F32 (ImageNet-normalized RGB, W/H multiples of 32)
+// Output:     [W/16, H/16, 48, 1] F32 (quant_conv moments: mean[24], logvar[24])
+// Causal 3D conv with temporal_padding=2 on a 1-frame input reads only the last
+// temporal tap of each 5-D [out, in, 3, 3, 3] kernel; spatial padding is
+// reflect (symmetric 1 for resnets/conv_in/conv_out, asymmetric bottom/right 1
+// for stride-2 downsamplers).
+
+constexpr auto kThirtyTwo = I(32);
+constexpr auto kEncInCh = F("in_channels");
+constexpr auto kEncLatentCh = F("latent_channels");
+constexpr auto kEncTwoLatentCh = E(K::kMultiply, kTwo, kEncLatentCh);
+constexpr auto kEncBlockOut = F("block_out_channels");
+constexpr auto kEncLayersPerBlock = F("layers_per_block");
+constexpr auto kEncSpatialFactors = F("spatial_downsample_factors");
+constexpr auto kEncNormGroups = F("norm_num_groups");
+constexpr auto kEncNormEpsRaw = F("norm_eps");
+constexpr auto kEncNormEps = U(K::kFloat32, kEncNormEpsRaw);
+constexpr auto kEncLevels = ex::Size(kEncBlockOut);
+constexpr auto kEncFirstCh = ex::At(kEncBlockOut, 0);
+constexpr auto kEncLastCh = ex::AtBack(kEncBlockOut, 0);
+
+constexpr auto kEncLevel = ex::Idx("level");
+constexpr auto kEncResIdx = ex::Idx("residual");
+constexpr auto kEncLevelZero = E(K::kEqual, kEncLevel, kZero);
+constexpr auto kEncPrevCh = ex::At(kEncBlockOut, "level", -1);
+constexpr auto kEncCin = ex::Select(kEncLevelZero, kEncFirstCh, kEncPrevCh);
+constexpr auto kEncCout = ex::At(kEncBlockOut, "level");
+constexpr auto kEncFirstRes = E(K::kEqual, kEncResIdx, kZero);
+constexpr auto kEncResCin = ex::Select(kEncFirstRes, kEncCin, kEncCout);
+constexpr auto kEncCinEqCout = E(K::kEqual, kEncCin, kEncCout);
+constexpr auto kEncCinDiffers = U(K::kNot, kEncCinEqCout);
+constexpr auto kEncNeedsShortcut = E(K::kAnd, kEncFirstRes, kEncCinDiffers);
+constexpr auto kEncSpatialFactor = ex::At(kEncSpatialFactors, "level");
+constexpr auto kEncHasDown = E(K::kEqual, kEncSpatialFactor, kTwo);
+
+// conv_in: 3 -> 128, 3x3x3 causal, reflect pad 1
+const std::array kEncConvInP{P("in_channels", kEncInCh), P("out_channels", kEncFirstCh),
+                             P("kernel", kThree),        P("padding", kOne),
+                             P("temporal_kernel", kThree), P("reflect", B(true))};
+const std::array kEncConvInDims{kEncFirstCh, kEncInCh, kThree, kThree, kThree};
+const std::array kEncConvInW{W("kernel", "encoder.conv_in.weight", kEncConvInDims),
+                             W("bias", "encoder.conv_in.bias")};
+const RecipeNode kEncConvIn{.name = "enc.conv_in",
+                            .component_kind = "conv.spatial",
+                            .params = kEncConvInP,
+                            .weights = kEncConvInW,
+                            .input = StageInput()};
+
+// Resnet shortcut (1x1x1 conv when residual == 0 and in_channels != out_channels)
+const std::array kEncShortP{P("in_channels", kEncCin), P("out_channels", kEncCout),
+                            P("kernel", kOne), P("padding", kZero), P("temporal_kernel", kOne)};
+const std::array kEncShortDims{kEncCout, kEncCin, kOne, kOne, kOne};
+const std::array kEncShortW{
+    W("kernel", "encoder.down_blocks.{level}.resnets.{residual}.conv_shortcut.weight",
+      kEncShortDims),
+    W("bias", "encoder.down_blocks.{level}.resnets.{residual}.conv_shortcut.bias")};
+const RecipeNode kEncShort{.name = "enc.down.{level}.{residual}.shortcut",
+                           .component_kind = "conv.spatial",
+                           .params = kEncShortP,
+                           .weights = kEncShortW,
+                           .input = Link("enc.down.{level}.{residual}.source"),
+                           .group = RecipeGroupKind::kLayer,
+                           .group_index = kEncLevel};
+const std::array kEncShortSteps{Node(kEncShort)};
+const RecipeIf kEncShortIf{.condition = kEncNeedsShortcut,
+                           .then_steps = kEncShortSteps,
+                           .input = Link("enc.down.{level}.{residual}.stream"),
+                           .then_yield = "enc.down.{level}.{residual}.shortcut",
+                           .else_yield = "enc.down.{level}.{residual}.source",
+                           .yield = "enc.down.{level}.{residual}.skip",
+                           .input_name = "enc.down.{level}.{residual}.source"};
+
+// Resnet body: norm1+silu -> conv1 -> norm2+silu -> conv2 -> residual add
+const std::array kEncN1P{P("channels", kEncResCin), P("groups", kEncNormGroups),
+                         P("eps", kEncNormEps), P("silu", B(true))};
+const std::array kEncN1W{
+    W("weight", "encoder.down_blocks.{level}.resnets.{residual}.norm1.weight"),
+    W("bias", "encoder.down_blocks.{level}.resnets.{residual}.norm1.bias")};
+const RecipeNode kEncN1{.name = "enc.down.{level}.{residual}.norm1",
+                        .component_kind = "norm.group",
+                        .params = kEncN1P,
+                        .weights = kEncN1W,
+                        .input = Link("enc.down.{level}.{residual}.stream"),
+                        .group = RecipeGroupKind::kLayer,
+                        .group_index = kEncLevel};
+
+const std::array kEncC1P{P("in_channels", kEncResCin), P("out_channels", kEncCout),
+                         P("kernel", kThree),          P("padding", kOne),
+                         P("temporal_kernel", kThree), P("reflect", B(true))};
+const std::array kEncC1Dims{kEncCout, kEncResCin, kThree, kThree, kThree};
+const std::array kEncC1W{
+    W("kernel", "encoder.down_blocks.{level}.resnets.{residual}.conv1.weight", kEncC1Dims),
+    W("bias", "encoder.down_blocks.{level}.resnets.{residual}.conv1.bias")};
+const RecipeNode kEncC1{.name = "enc.down.{level}.{residual}.conv1",
+                        .component_kind = "conv.spatial",
+                        .params = kEncC1P,
+                        .weights = kEncC1W,
+                        .input = Link("enc.down.{level}.{residual}.norm1"),
+                        .group = RecipeGroupKind::kLayer,
+                        .group_index = kEncLevel};
+
+const std::array kEncN2P{P("channels", kEncCout), P("groups", kEncNormGroups),
+                         P("eps", kEncNormEps), P("silu", B(true))};
+const std::array kEncN2W{
+    W("weight", "encoder.down_blocks.{level}.resnets.{residual}.norm2.weight"),
+    W("bias", "encoder.down_blocks.{level}.resnets.{residual}.norm2.bias")};
+const RecipeNode kEncN2{.name = "enc.down.{level}.{residual}.norm2",
+                        .component_kind = "norm.group",
+                        .params = kEncN2P,
+                        .weights = kEncN2W,
+                        .input = Link("enc.down.{level}.{residual}.conv1"),
+                        .group = RecipeGroupKind::kLayer,
+                        .group_index = kEncLevel};
+
+const std::array kEncC2P{P("in_channels", kEncCout),   P("out_channels", kEncCout),
+                         P("kernel", kThree),          P("padding", kOne),
+                         P("temporal_kernel", kThree), P("reflect", B(true))};
+const std::array kEncC2Dims{kEncCout, kEncCout, kThree, kThree, kThree};
+const std::array kEncC2W{
+    W("kernel", "encoder.down_blocks.{level}.resnets.{residual}.conv2.weight", kEncC2Dims),
+    W("bias", "encoder.down_blocks.{level}.resnets.{residual}.conv2.bias")};
+const RecipeNode kEncC2{.name = "enc.down.{level}.{residual}.conv2",
+                        .component_kind = "conv.spatial",
+                        .params = kEncC2P,
+                        .weights = kEncC2W,
+                        .input = Link("enc.down.{level}.{residual}.norm2"),
+                        .group = RecipeGroupKind::kLayer,
+                        .group_index = kEncLevel};
+
+const RecipeNode kEncResAdd{.name = "enc.down.{level}.{residual}.out",
+                            .component_kind = "residual.spatial",
+                            .input = Link("enc.down.{level}.{residual}.conv2"),
+                            .auxiliary = Link("enc.down.{level}.{residual}.skip"),
+                            .has_auxiliary = true};
+
+const std::array kEncResBody{
+    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kEncShortIf},
+    Node(kEncN1),
+    Node(kEncC1),
+    Node(kEncN2),
+    Node(kEncC2),
+    Node(kEncResAdd),
+};
+const RecipeRepeat kEncResLoop{.index = "residual",
+                               .count = kEncLayersPerBlock,
+                               .body = kEncResBody,
+                               .input = Link("enc.down.{level}.in"),
+                               .input_name = "enc.down.{level}.{residual}.stream",
+                               .body_yield = "enc.down.{level}.{residual}.out",
+                               .yield = "enc.down.{level}.resnets"};
+
+// Downsampler: stride-2 3x3x3 causal conv with asymmetric reflect pad (0, 1, 0, 1)
+const std::array kEncDownP{P("in_channels", kEncCout),   P("out_channels", kEncCout),
+                           P("kernel", kThree),          P("stride", kTwo),
+                           P("padding", kZero),          P("pad_right", kOne),
+                           P("pad_bottom", kOne),        P("temporal_kernel", kThree),
+                           P("reflect", B(true))};
+const std::array kEncDownW{
+    W("kernel", "encoder.down_blocks.{level}.downsamplers.0.conv.weight", kEncC2Dims),
+    W("bias", "encoder.down_blocks.{level}.downsamplers.0.conv.bias")};
+const RecipeNode kEncDownConv{.name = "enc.down.{level}.downsample",
+                              .component_kind = "conv.spatial",
+                              .params = kEncDownP,
+                              .weights = kEncDownW,
+                              .input = Link("enc.down.{level}.down_in"),
+                              .group = RecipeGroupKind::kLayer,
+                              .group_index = kEncLevel};
+const std::array kEncDownSteps{Node(kEncDownConv)};
+const RecipeIf kEncDownIf{.condition = kEncHasDown,
+                          .then_steps = kEncDownSteps,
+                          .input = Link("enc.down.{level}.resnets"),
+                          .then_yield = "enc.down.{level}.downsample",
+                          .else_yield = "enc.down.{level}.down_in",
+                          .yield = "enc.down.{level}.out",
+                          .input_name = "enc.down.{level}.down_in"};
+
+const std::array kEncLevelBody{
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kEncResLoop},
+    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kEncDownIf},
+};
+const RecipeRepeat kEncDownLoop{.index = "level",
+                                .count = kEncLevels,
+                                .body = kEncLevelBody,
+                                .input = Link("enc.conv_in"),
+                                .input_name = "enc.down.{level}.in",
+                                .body_yield = "enc.down.{level}.out",
+                                .yield = "enc.down.out"};
+
+// Tail: norm_out+silu -> conv_out (1024 -> 48) -> quant_conv (48 -> 48, 1x1x1)
+const std::array kEncNormOutP{P("channels", kEncLastCh), P("groups", kEncNormGroups),
+                              P("eps", kEncNormEps), P("silu", B(true))};
+const std::array kEncNormOutW{W("weight", "encoder.norm_out.weight"),
+                              W("bias", "encoder.norm_out.bias")};
+const RecipeNode kEncNormOut{.name = "enc.norm_out",
+                             .component_kind = "norm.group",
+                             .params = kEncNormOutP,
+                             .weights = kEncNormOutW,
+                             .input = Link("enc.down.out")};
+
+const std::array kEncConvOutP{P("in_channels", kEncLastCh), P("out_channels", kEncTwoLatentCh),
+                              P("kernel", kThree),          P("padding", kOne),
+                              P("temporal_kernel", kThree), P("reflect", B(true))};
+const std::array kEncConvOutDims{kEncTwoLatentCh, kEncLastCh, kThree, kThree, kThree};
+const std::array kEncConvOutW{W("kernel", "encoder.conv_out.weight", kEncConvOutDims),
+                              W("bias", "encoder.conv_out.bias")};
+const RecipeNode kEncConvOut{.name = "enc.conv_out",
+                             .component_kind = "conv.spatial",
+                             .params = kEncConvOutP,
+                             .weights = kEncConvOutW,
+                             .input = Link("enc.norm_out")};
+
+const std::array kEncQuantP{P("in_channels", kEncTwoLatentCh), P("out_channels", kEncTwoLatentCh),
+                            P("kernel", kOne), P("padding", kZero), P("temporal_kernel", kOne)};
+const std::array kEncQuantDims{kEncTwoLatentCh, kEncTwoLatentCh, kOne, kOne, kOne};
+const std::array kEncQuantW{W("kernel", "quant_conv.weight", kEncQuantDims),
+                            W("bias", "quant_conv.bias")};
+const RecipeNode kEncQuant{.name = "enc.quant_conv",
+                           .component_kind = "conv.spatial",
+                           .params = kEncQuantP,
+                           .weights = kEncQuantW,
+                           .input = Link("enc.conv_out")};
+
+const std::array kVaeEncoderSteps{
+    Node(kEncConvIn),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kEncDownLoop},
+    Node(kEncNormOut),
+    Node(kEncConvOut),
+    Node(kEncQuant),
+};
+const RecipeSpatialOperand kVaeEncoderPrimary{
+    .shape = {.width = kThirtyTwo, .height = kThirtyTwo, .channels = kEncInCh, .images = kOne}};
+const std::array kVaeEncoderExports{Link("enc.quant_conv")};
+const std::array kVaeEncoderOutputs{RecipeSpatialShape{
+    .width = kTwo, .height = kTwo, .channels = kEncTwoLatentCh, .images = kOne}};
+
+const StageRecipe kVaeEncoderRecipe{.name = "vae_encoder",
+                                    .role = StageRole::kVae,
+                                    .stream_width = kEncInCh,
+                                    .primary_input = kVaeEncoderPrimary,
+                                    .steps = kVaeEncoderSteps,
+                                    .exports = kVaeEncoderExports,
+                                    .expected_outputs = kVaeEncoderOutputs};
+
+constexpr std::array<std::string_view, 2> kVaeEncoderIgnoredPrefixes{
+    "decoder.",
+    "post_quant_conv.",
+};
+constexpr std::array<AuxiliaryNamespace, 15> kVaeEncoderAuxiliary{
+    AuxiliaryNamespace{"out_channels", "decoder output channels"},
+    AuxiliaryNamespace{"temporal_downsample_factors", "multi-frame temporal stride"},
+    AuxiliaryNamespace{"spatial_padding_mode", "checked by encoder recipe (reflect)"},
+    AuxiliaryNamespace{"decoder_num_layers", "ViT3D decoder config"},
+    AuxiliaryNamespace{"decoder_num_attention_heads", "ViT3D decoder config"},
+    AuxiliaryNamespace{"decoder_attention_head_dim", "ViT3D decoder config"},
+    AuxiliaryNamespace{"decoder_num_register_tokens", "ViT3D decoder config"},
+    AuxiliaryNamespace{"decoder_ffn_mult", "ViT3D decoder config"},
+    AuxiliaryNamespace{"decoder_rope_theta", "ViT3D decoder config"},
+    AuxiliaryNamespace{"decoder_rope_dim_ratio", "ViT3D decoder config"},
+    AuxiliaryNamespace{"decoder_norm_eps", "ViT3D decoder config"},
+    AuxiliaryNamespace{"clip_length", "temporal chunking geometry"},
+    AuxiliaryNamespace{"token_drop", "temporal chunking geometry"},
+    AuxiliaryNamespace{"latents_mean", "host-side latent normalization"},
+    AuxiliaryNamespace{"latents_std", "host-side latent normalization"},
+};
+
+// ============================================================================
 // 3. Component rules, ignored tensors, auxiliary config keys, params & reqs
 // ============================================================================
 
@@ -1177,6 +1445,24 @@ const ImageMapping& MiniMaxH3Mapping() {
       .tokenizer = "tokenizer/tokenizer.json",
       .prompt = "minimax_h3",
       .host_inputs = kHostInputs};
+  return kMapping;
+}
+
+const StageRecipe& MiniMaxH3VaeEncoderRecipe() { return kVaeEncoderRecipe; }
+
+const Mapping& MiniMaxH3VaeEncoderMapping() {
+  static const Mapping kMapping{
+      .architecture = "minimax_h3_vae_encoder",
+      .source_architectures = kVaeArchitectures,
+      .version = 1,
+      .pipeline = PipelineKind::kImage,
+      .role = StageRole::kVae,
+      .stage = "vae_encoder",
+      .stage_recipe = &kVaeEncoderRecipe,
+      .containers = kSafetensorsContainer,
+      .auxiliary = kVaeEncoderAuxiliary,
+      .ignored_tensor_prefixes = kVaeEncoderIgnoredPrefixes,
+  };
   return kMapping;
 }
 

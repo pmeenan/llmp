@@ -16,12 +16,31 @@
 #include <string>
 #include <vector>
 
+#include "artifact/artifact.h"
 #include "artifact/composition.h"
+#include "base/bytes.h"
 #include "base/media.h"
+#include "base/sha256.h"
+#include "chat/image_decode.h"
+#include "chat/image_preprocess.h"
 #include "chat/media_decode.h"
+#include "components/spatial.h"
+#include "components/step.h"
 #include "config/node_config.h"
+#include "engine/device_backend.h"
+#include "engine/expert_slab.h"
+#include "engine/paged_node.h"
+#include "engine/paged_weights.h"
+#include "engine/staged_execution.h"
+#include "format/encoding.h"
+#include "ir/infer.h"
+#include "model/image_pipeline.h"
+#include "model/minimax_h3.h"
+#include "planner/policy.h"
 #include "runtime/engine_video.h"
 #include "runtime/serving.h"
+#include "runtime/serving_support.h"
+#include "spec/stored.h"
 
 namespace llmp {
 namespace {
@@ -272,6 +291,313 @@ TEST(MiniMaxH3GpuTest, RealWeightsT2VMatchesDiffusersReferenceAndEncodesValidMp4
     EXPECT_GT(min_ssim, 0.90);
     EXPECT_GT(min_cos, 0.99);
   }
+}
+
+TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
+  const char* env_store = std::getenv("LLMP_MINIMAX_H3_VAE_ENC_STORE");
+  const char* env_ref = std::getenv("LLMP_MINIMAX_H3_VAE_ENC_REF");
+  const fs::path store = env_store ? fs::path(env_store) : fs::path("/tmp/c8h-minimax-vae-store");
+  const fs::path ref_dir = env_ref ? fs::path(env_ref) : fs::path("/tmp/c8h-minimax-vae-ref");
+
+  fs::path art_path;
+  std::error_code ec;
+  if (fs::is_directory(store, ec)) {
+    for (const auto& entry : fs::directory_iterator(store, ec)) {
+      if (!entry.is_directory()) continue;
+      auto opened = artifact::Artifact::Open(entry.path());
+      if (opened && (opened->model().architecture == "AutoencoderKLMiniMaxH3" ||
+                     opened->model().architecture == "minimax_h3_vae_encoder")) {
+        art_path = entry.path();
+        break;
+      }
+    }
+  }
+  if (art_path.empty()) {
+    GTEST_SKIP() << "no imported minimax_h3_vae_encoder artifact in " << store;
+  }
+  const auto png_bytes = ReadBytesBin(ref_dir / "ref_image.png");
+  const auto ref_moments_tiled = ReadFloatBin(ref_dir / "ref_moments_tiled_f32.bin");
+  const auto ref_moments_256 = ReadFloatBin(ref_dir / "ref_moments_256_f32.bin");
+  if (png_bytes.empty() || ref_moments_tiled.empty() || ref_moments_256.empty()) {
+    GTEST_SKIP() << "missing diffusers VAE encoder reference files in " << ref_dir;
+  }
+
+  // Decode PNG -> Lanczos resize -> ImageNet normalize.
+  const chat::ImageDecodeBounds bounds{.max_bytes = 64ULL << 20U,
+                                       .max_pixels = 64ULL * 1024ULL * 1024ULL,
+                                       .max_decode_bytes = 256ULL << 20U};
+  auto decoded = chat::DecodeImage(png_bytes, bounds);
+  ASSERT_TRUE(decoded.has_value()) << decoded.error();
+  ASSERT_EQ(decoded->width, 384U);
+  ASSERT_EQ(decoded->height, 256U);
+  auto resized = chat::ResizeImage(*decoded, 384U, 256U, chat::ResizeFilter::kLanczos);
+  ASSERT_TRUE(resized.has_value()) << resized.error();
+  const auto img_chw = model::MiniMaxH3PreprocessRgb24(resized->rgb, 256U, 384U);
+
+  auto pw = std::make_unique<engine::PagedWeights>();
+  ASSERT_TRUE(pw->Open(art_path).has_value());
+  const auto& art = pw->artifact();
+  auto stored = spec::StoredSpec(art);
+  ASSERT_TRUE(stored.has_value()) << stored.error();
+  auto inv = spec::SourceOf(art);
+  ASSERT_TRUE(inv.has_value()) << inv.error();
+  ASSERT_TRUE(components::ValidateSpec(*stored, inv->tensors).has_value());
+
+  std::set<std::string> names;
+  spec::EachComponent(stored->stages[0], [&](const spec::ComponentRef& c, std::string_view) {
+    for (const auto& b : c.weights) names.insert(b.tensor);
+  });
+  std::vector<model::ImageTensor> src_tensors;
+  std::vector<components::BoundTensor> table;
+  for (const auto& name : names) {
+    const auto f = std::ranges::find_if(inv->tensors, [&](const spec::SourceTensor& t) {
+      return t.name == name && t.part == format::PartRole::kData;
+    });
+    ASSERT_NE(f, inv->tensors.end()) << name;
+    std::vector<std::uint64_t> sh;
+    for (std::size_t d = 0; d < f->format.shape.rank; ++d)
+      sh.push_back(f->format.shape.ne[f->format.shape.rank - 1 - d]);
+    src_tensors.push_back(
+        {.name = name, .dtype = format::Info(f->format.encoding).name, .shape = sh, .part = f->part});
+    const auto rf = std::ranges::find_if(art.resources(), [&](const auto& r) {
+      return r.format && r.part == format::PartRole::kData &&
+             std::ranges::contains(r.roles, std::string_view(name));
+    });
+    ASSERT_NE(rf, art.resources().end()) << name;
+    table.push_back({.name = name, .format = *rf->format});
+  }
+  auto res_ids = model::BindImageComponent(src_tensors, art.model().architecture, art);
+  ASSERT_TRUE(res_ids.has_value()) << res_ids.error();
+  auto slabs = engine::ExpertSlabsOf(art, 16);
+  ASSERT_TRUE(slabs.has_value()) << slabs.error();
+
+  engine::PagedNode node{{.slot_bytes = engine::kSlabSlotBytes}};
+  ASSERT_TRUE(node.Open().has_value());
+  constexpr std::uint64_t kCap = 1024ULL << 20U;
+  auto allowance = runtime::serving_support::AdmitStartup(node, 65536, kCap);
+  ASSERT_TRUE(allowance.has_value()) << allowance.error();
+  auto construction = std::move(*allowance);
+  auto charge = [&](std::uint64_t bytes) -> bool {
+    return runtime::serving_support::ChargeExecutionMetadata(construction, bytes, &node, kCap);
+  };
+  auto release = [&](std::uint64_t bytes) { construction->Release(bytes); };
+
+  auto backend = engine::CreateDeviceBackend(node, 0, {});
+  ASSERT_TRUE(backend.has_value()) << backend.error();
+  ASSERT_TRUE((*backend)->Declare({}, charge, release).has_value());
+  ASSERT_TRUE((*backend)->FundConstruction(charge, release).has_value());
+
+  const std::uint64_t memo_bytes = 64ULL << 20U;
+  ASSERT_TRUE(charge(memo_bytes));
+  ir::InferenceScope inf(memo_bytes);
+  const std::array<std::span<const components::BoundTensor>, 1> tbl{table};
+  const std::array owners{components::SpatialOwner{0, {256, 256, 3, 1}}};
+  auto graph = components::BuildSpatialStep(*stored, tbl, owners, {charge, release},
+                                            {.links = stored->stages[0].links,
+                                             .reference_buffers = false,
+                                             .input_encoding = format::Encoding::kF32,
+                                             .exports = stored->stages[0].exports,
+                                             .inputs = {},
+                                             .sink_layouts = true,
+                                             .stage = 0});
+  ASSERT_TRUE(graph.has_value()) << graph.error();
+
+  auto res_map = std::make_shared<std::map<ir::WeightRef, std::uint32_t>>();
+  for (const auto& w : graph->weights()) {
+    const auto f = std::ranges::find(src_tensors, w.parts[0].first, &model::ImageTensor::name);
+    ASSERT_NE(f, src_tensors.end());
+    res_map->emplace(w.ref, (*res_ids)[static_cast<std::size_t>(f - src_tensors.begin())]);
+  }
+  struct Keep {
+    std::shared_ptr<std::map<ir::WeightRef, std::uint32_t>> res;
+    std::shared_ptr<const components::SpatialGraph> graph;
+    std::unique_ptr<kernels::DeviceBackend> backend;
+  };
+  auto keep = std::make_shared<Keep>();
+  keep->res = res_map;
+  keep->graph = std::make_shared<const components::SpatialGraph>(std::move(*graph));
+  keep->backend = std::move(*backend);
+  const engine::PagedWeights* pw_raw = pw.get();
+  kernels::Addresses addrs;
+  addrs.weight = [pw_raw, res_map](const ir::WeightRef& ref, format::PartRole part) {
+    const auto at = res_map->find(ref);
+    if (part != format::PartRole::kData || at == res_map->end()) return std::uint64_t{0};
+    return pw_raw->resource_address(at->second);
+  };
+  addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
+
+  auto pack_tile = [&](std::uint32_t x0) {
+    std::vector<float> tile(3ULL * 256ULL * 256ULL, 0.0f);
+    for (std::uint32_t c = 0; c < 3; ++c)
+      for (std::uint32_t y = 0; y < 256; ++y)
+        std::memcpy(tile.data() + (c * 256ULL * 256ULL) + (y * 256ULL),
+                    img_chw.data() + (c * 256ULL * 384ULL) + (y * 384ULL) + x0,
+                    256ULL * sizeof(float));
+    std::vector<std::byte> bytes(tile.size() * sizeof(float));
+    std::memcpy(bytes.data(), tile.data(), bytes.size());
+    return bytes;
+  };
+
+  base::Sha256 h;
+  const std::string_view tag = "minimax_h3_vae_enc_256x256";
+  h.Update(std::as_bytes(std::span(tag.data(), tag.size())));
+  const auto id = h.Finish();
+
+  engine::StagedProgram prog{
+      .graph = keep->graph,
+      .weights = 0,
+      .observation = 0,
+      .compiler_memo_bytes = memo_bytes,
+      .addresses = std::move(addrs),
+      .inputs = {std::uint32_t{0}},
+      .outputs = {std::nullopt},
+      .invariant = {},
+      .pipeline_stage = 0,
+  };
+  engine::StagedRequest req;
+  req.keep = keep;
+  req.whole = true;
+  req.identity = id;
+  req.layout = id;
+  req.ports = {engine::StagedPort{
+      .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({256, 256, 3, 1})),
+      .initial = pack_tile(0)}};
+  req.sequence = {{.stage = 0, .iteration = 0}};
+
+  engine::StagedExecutionParts parts;
+  parts.keep = keep;
+  parts.architecture = "minimax_h3_vae_encoder";
+  parts.construction = construction;
+  parts.geometry_keep = keep;
+  parts.identity = id;
+  parts.backend = std::make_shared<kernels::StepBackend>(keep->backend->Backend());
+  parts.stages.push_back(std::move(prog));
+  parts.request = std::move(req);
+  parts.weights.push_back(
+      {.weights = std::move(pw), .places = std::move(slabs->places), .slabs = std::move(slabs->slabs)});
+  parts.kernel_memory = engine::BackendKernelMemory(*keep->backend, "vae_enc");
+  auto* b_ptr = keep->backend.get();
+  parts.prepare = [b_ptr](std::span<const std::uint64_t> bases) -> std::expected<void, std::string> {
+    if (auto ok = b_ptr->BindWorkspaces(bases); !ok) return std::unexpected(ok.error());
+    return {};
+  };
+  parts.retire = [b_ptr]() { b_ptr->ReleaseWorkspaces(); };
+  parts.launch = [&node, b_ptr]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+    return b_ptr->Launch(
+        {.base = node.pool().base, .size = base::Bytes(node.pool().capacity_bytes)},
+        /*allow_lanes=*/false);
+  };
+
+  auto exec = engine::StagedExecution::Create(node, 0);
+  ASSERT_TRUE(exec.has_value()) << exec.error();
+  struct ExecGuard {
+    engine::PagedNode& n;
+    engine::StagedExecutionOwner& owner;
+    ~ExecGuard() {
+      (void)n.TearDown({});
+      if (owner) (void)owner->Release();
+    }
+  } exec_guard{node, *exec};
+  {
+    auto ok = (*exec)->Setup(std::move(parts));
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+  }
+  {
+    auto ok = node.MapWorkspace((*exec)->activations_needed(), (*exec)->pool_needed(), 0,
+                                /*pageable=*/false);
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+  }
+  {
+    auto ok = node.Start(base::Bytes(16ULL << 30U));
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+  }
+  {
+    auto ok = (*exec)->Register();
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+  }
+  {
+    auto ok = (*exec)->Bind();
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+  }
+  node.Run();
+  {
+    scheduler::AcquireReport rep{};
+    auto ok = node.Acquire((*exec)->everything(), rep, "vae_enc");
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+    auto post = (*exec)->AfterLoad();
+    ASSERT_TRUE(post.has_value()) << post.error();
+  }
+
+  const auto x_plan = model::MiniMaxH3SplitTiles(384, 256, 64, 16);
+  ASSERT_EQ(x_plan.starts.size(), 2U);
+  ASSERT_EQ(x_plan.starts[0], 0U);
+  ASSERT_EQ(x_plan.starts[1], 128U);
+  ASSERT_EQ(x_plan.overlaps[0], 128U);
+
+  std::vector<std::vector<float>> tile_out(2);
+  std::size_t wi = 0;
+  std::vector<std::byte> next_bytes;
+  auto on_tile = [&](std::span<const std::byte> observed,
+                     std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports) -> bool {
+    const auto* f = reinterpret_cast<const float*>(observed.data());
+    tile_out[wi].assign(f, f + (observed.size() / sizeof(float)));
+    ++wi;
+    if (wi >= 2) return false;
+    next_bytes = pack_tile(x_plan.starts[wi]);
+    next_ports = {{.port = 0, .bytes = next_bytes}};
+    return true;
+  };
+  {
+    auto ok = (*exec)->RunLoop(0, on_tile, {});
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+  }
+  {
+    auto td = node.TearDown({});
+    ASSERT_TRUE(td.has_value()) << td.error();
+    auto ok = (*exec)->Release();
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+  }
+
+  // 1. Compare single 256x256 tile against diffusers AutoencoderKLMiniMaxH3._encode(256x256).
+  ASSERT_EQ(tile_out[0].size(), ref_moments_256.size());
+  const double cos_256 = CosineSim(tile_out[0], ref_moments_256);
+  double mse_256 = 0.0, max_abs_256 = 0.0;
+  for (std::size_t i = 0; i < tile_out[0].size(); ++i) {
+    const double d = std::abs(static_cast<double>(tile_out[0][i]) - ref_moments_256[i]);
+    mse_256 += d * d;
+    max_abs_256 = std::max(max_abs_256, d);
+  }
+  const double rms_256 = std::sqrt(mse_256 / static_cast<double>(tile_out[0].size()));
+  std::cout << "[MiniMax-H3 VAE Encoder] 256x256 single tile: cos=" << cos_256
+            << " rms=" << rms_256 << " max_abs=" << max_abs_256 << "\n";
+  EXPECT_GT(cos_256, 0.9999);
+  EXPECT_LT(rms_256, 1e-3);
+
+  // 2. Stitch 2x1 tiles in latent space (overlap = 128/16 = 8 cols) and compare against diffusers tiled _encode.
+  const auto blended_right = model::MiniMaxH3BlendCTHW(tile_out[0], 48, 1, 16, 16, tile_out[1], 1,
+                                                       16, 16, /*blend_extent=*/8, /*dim=*/3);
+  std::vector<float> stitched(48ULL * 16ULL * 24ULL, 0.0f);
+  for (std::uint32_t c = 0; c < 48; ++c) {
+    for (std::uint32_t y = 0; y < 16; ++y) {
+      std::memcpy(stitched.data() + (((c * 16ULL) + y) * 24ULL),
+                  tile_out[0].data() + (((c * 16ULL) + y) * 16ULL), 8ULL * sizeof(float));
+      std::memcpy(stitched.data() + (((c * 16ULL) + y) * 24ULL) + 8ULL,
+                  blended_right.data() + (((c * 16ULL) + y) * 16ULL), 16ULL * sizeof(float));
+    }
+  }
+  ASSERT_EQ(stitched.size(), ref_moments_tiled.size());
+  const double cos_tiled = CosineSim(stitched, ref_moments_tiled);
+  double mse_tiled = 0.0, max_abs_tiled = 0.0;
+  for (std::size_t i = 0; i < stitched.size(); ++i) {
+    const double d = std::abs(static_cast<double>(stitched[i]) - ref_moments_tiled[i]);
+    mse_tiled += d * d;
+    max_abs_tiled = std::max(max_abs_tiled, d);
+  }
+  const double rms_tiled = std::sqrt(mse_tiled / static_cast<double>(stitched.size()));
+  std::cout << "[MiniMax-H3 VAE Encoder] 384x256 tiled: cos=" << cos_tiled
+            << " rms=" << rms_tiled << " max_abs=" << max_abs_tiled << "\n";
+  EXPECT_GT(cos_tiled, 0.9999);
+  EXPECT_LT(rms_tiled, 1e-3);
 }
 
 }  // namespace

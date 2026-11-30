@@ -120,6 +120,23 @@ std::vector<std::uint8_t> MiniMaxH3PostprocessRgb24(std::span<const float> video
                                                     std::uint32_t num_frames, std::uint32_t height,
                                                     std::uint32_t width);
 
+// Converts packed RGB24 [H, W, 3] uint8 to ImageNet-normalized [3, H, W] F32
+// (`(x / 255.0 - imagenet_mean) / imagenet_std`), matching diffusers
+// encode_vae_condition's input convention for AutoencoderKLMiniMaxH3.encode.
+std::vector<float> MiniMaxH3PreprocessRgb24(std::span<const std::uint8_t> rgb24,
+                                            std::uint32_t height, std::uint32_t width);
+
+// Samples (or takes mode when `noise` is empty) from DiagonalGaussian moments
+// [2 * z_dim, H_lat, W_lat] F32, optionally rounds to FP16 matching diffusers
+// encode_vae_condition, and normalizes `(z - latents_mean) / latents_std` into
+// [z_dim, H_lat, W_lat] F32.
+std::vector<float> MiniMaxH3SamplePosterior(std::span<const float> moments_chw, std::uint32_t z_dim,
+                                            std::uint32_t height, std::uint32_t width,
+                                            std::span<const float> latents_mean,
+                                            std::span<const float> latents_std,
+                                            std::span<const float> noise = {},
+                                            bool round_fp16 = true);
+
 }  // namespace llmp::model
 
 #endif  // LLMP_MODEL_MINIMAX_H3_H_

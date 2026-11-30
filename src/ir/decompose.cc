@@ -629,6 +629,11 @@ Outputs Pad(D& d, const PadParams& p) {
   if (!d.need(1, 1)) return {};
   Builder& b = d.b();
   TensorId cur = Values(d, d.s(0));
+  // kReflect views slices of `cur` as activation tensors; materialize a stage
+  // port (`kState`/`kInput`) into scratch once so the views stay in kScratch.
+  if (p.mode == PadMode::kReflect && d.t(cur).role != Role::kActivation) {
+    cur = b.Scale(cur, 1.0f);
+  }
   for (std::size_t axis = 0; axis < 4 && b.ok(); ++axis) {
     const std::uint32_t lo = p.lo.at(axis);
     const std::uint32_t hi = p.hi.at(axis);

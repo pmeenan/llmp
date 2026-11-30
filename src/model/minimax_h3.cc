@@ -469,4 +469,49 @@ std::vector<std::uint8_t> MiniMaxH3PostprocessRgb24(std::span<const float> video
   return rgb;
 }
 
+std::vector<float> MiniMaxH3PreprocessRgb24(std::span<const std::uint8_t> rgb24,
+                                            std::uint32_t height, std::uint32_t width) {
+  const std::size_t plane = static_cast<std::size_t>(height) * width;
+  std::vector<float> chw(plane * 3, 0.0f);
+  if (rgb24.size() < plane * 3) return chw;
+  for (std::size_t pix = 0; pix < plane; ++pix) {
+    for (std::uint32_t ch = 0; ch < 3; ++ch) {
+      const float v = static_cast<float>(rgb24[(pix * 3) + ch]) / 255.0f;
+      chw[(ch * plane) + pix] = (v - kImagenetMean[ch]) / kImagenetStd[ch];
+    }
+  }
+  return chw;
+}
+
+std::vector<float> MiniMaxH3SamplePosterior(std::span<const float> moments_chw, std::uint32_t z_dim,
+                                            std::uint32_t height, std::uint32_t width,
+                                            std::span<const float> latents_mean,
+                                            std::span<const float> latents_std,
+                                            std::span<const float> noise, bool round_fp16) {
+  const std::size_t plane = static_cast<std::size_t>(height) * width;
+  const std::size_t out_count = static_cast<std::size_t>(z_dim) * plane;
+  std::vector<float> out(out_count, 0.0f);
+  if (moments_chw.size() < out_count * 2) return out;
+  const bool sample = noise.size() == out_count;
+  for (std::uint32_t c = 0; c < z_dim; ++c) {
+    const float l_mean = c < latents_mean.size() ? latents_mean[c] : 0.0f;
+    const float l_std = c < latents_std.size() ? latents_std[c] : 1.0f;
+    for (std::size_t pix = 0; pix < plane; ++pix) {
+      const std::size_t idx = (static_cast<std::size_t>(c) * plane) + pix;
+      const float mean = moments_chw[idx];
+      float z = mean;
+      if (sample) {
+        const float logvar = std::clamp(moments_chw[out_count + idx], -30.0f, 20.0f);
+        const float stdv = std::exp(0.5f * logvar);
+        z = mean + (stdv * noise[idx]);
+      }
+      if (round_fp16) {
+        z = static_cast<float>(static_cast<_Float16>(z));
+      }
+      out[idx] = (z - l_mean) / l_std;
+    }
+  }
+  return out;
+}
+
 }  // namespace llmp::model

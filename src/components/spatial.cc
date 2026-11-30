@@ -115,6 +115,10 @@ constexpr std::array kConvParams{
     // With flat_kernel: the flattened patch dimension is channel-last HWC
     // ([k, k, in_channels], channel fastest: Inkling2) instead of CHW.
     ParamSpec{.name = "channel_last", .type = ParamType::kBool, .required = false, .fallback = 0},
+    // Spatial reflect padding (`F.pad(..., mode="reflect")`, MiniMax-H3 VAE
+    // encoder CausalConv3d / Downsample3d) applied to `padding`, `pad_right`
+    // and `pad_bottom` instead of zero padding.
+    ParamSpec{.name = "reflect", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
 // kConv's node budget: a biased convolution is one node; a bias-free
 // patch embedding 8 (or 9 with channel_last) a channel and 4 (ConvEmit).
@@ -153,7 +157,7 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     return std::unexpected("channel_last spatial convolution requires flat_kernel");
   if (in.params.Flag("flat_kernel")) {
     const std::uint64_t per_channel = in.params.Flag("channel_last") ? 9 : 8;
-    if (bias || taps != 0 || in.params.Flag("paired") ||
+    if (bias || taps != 0 || in.params.Flag("paired") || in.params.Flag("reflect") ||
         in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
         in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0 ||
         (ci * per_channel) + 4 > kConvMaxNodes)
@@ -165,6 +169,8 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     if (in.params.Flag("paired"))
       return std::unexpected("a temporal convolution has no second kernel");
     if (in.params.Flag("temporal_conv")) {
+      if (in.params.Flag("reflect"))
+        return std::unexpected("reflect padding is unsupported with temporal_conv");
       if (in.params.Flag("temporal_sum"))
         return std::unexpected("temporal_conv and temporal_sum are mutually exclusive");
       if (!in.params.Flag("temporal_causal") && (taps % 2) == 0)
@@ -183,8 +189,9 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
                        defs::Role(2, {k, k, ci, co})};
   }
   if (!bias) {
-    if (in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0)
-      return std::unexpected("asymmetric padding on spatial convolution requires a bias");
+    if (in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0 ||
+        in.params.Flag("reflect"))
+      return std::unexpected("asymmetric or reflect padding on spatial convolution requires a bias");
     // Without a bias: a patch embedding (ConvEmit), its kernel strided and
     // unpadded, one product a channel within kConv's node budget (8 nodes a
     // channel and 4: three channels, RGB); or any other geometry as one
@@ -221,6 +228,13 @@ std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialSh
   if (__builtin_add_overflow(s.width, (2 * pad) + pad_right, &w) ||
       __builtin_add_overflow(s.height, (2 * pad) + pad_bottom, &h) || w < k || h < k)
     return std::unexpected("spatial convolution padding or kernel is invalid");
+  if (in.params.Flag("reflect")) {
+    const std::uint64_t hi_w = pad + pad_right;
+    const std::uint64_t hi_h = pad + pad_bottom;
+    if ((pad > 0 && pad >= s.width) || (hi_w > 0 && hi_w >= s.width) ||
+        (pad > 0 && pad >= s.height) || (hi_h > 0 && hi_h >= s.height))
+      return std::unexpected("spatial convolution reflect padding must be shorter than input");
+  }
   const bool paired = in.params.Flag("paired");
   if (paired && s.images != 1 && s.images != 2)
     return std::unexpected("paired spatial convolution takes 1 or 2 images");
@@ -407,14 +421,24 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   ir::TensorId conv_input = input;
   const auto pad_right = static_cast<std::uint32_t>(f.instance.params.Int("pad_right"));
   const auto pad_bottom = static_cast<std::uint32_t>(f.instance.params.Int("pad_bottom"));
-  if (!bias && (pad_right != 0 || pad_bottom != 0))
-    return std::unexpected("asymmetric padding on spatial convolution requires a bias");
-  if (pad_right != 0 || pad_bottom != 0) {
+  const bool reflect = f.instance.params.Flag("reflect");
+  if (!bias && (pad_right != 0 || pad_bottom != 0 || reflect))
+    return std::unexpected("asymmetric or reflect padding on spatial convolution requires a bias");
+  ir::Conv2dParams conv_params = params;
+  if (reflect && (params.padding != 0 || pad_right != 0 || pad_bottom != 0)) {
+    ir::PadParams p{};
+    p.mode = ir::PadMode::kReflect;
+    p.lo = {params.padding, params.padding, 0, 0};
+    p.hi = {params.padding + pad_right, params.padding + pad_bottom, 0, 0};
+    conv_input = f.builder.Cont(f.builder.Pad(conv_input, p));
+    conv_params.padding = 0;
+  } else if (pad_right != 0 || pad_bottom != 0) {
     ir::PadParams p{};
     p.hi = {pad_right, pad_bottom, 0, 0};
     conv_input = f.builder.Pad(conv_input, p);
   }
-  if (bias) return SpatialValue{f.builder.Conv2d(kernel, conv_input, f.weights[1], params), *out};
+  if (bias)
+    return SpatialValue{f.builder.Conv2d(kernel, conv_input, f.weights[1], conv_params), *out};
   // Without a bias: a patch embedding (stride the kernel, no padding; a
   // ViT's, Gemma 4's), as the product it is (GGML's conv_2d is im2col and
   // a product too): each input channel's k x k patches gathered as rows
@@ -558,6 +582,13 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
   const bool temporal_conv = io.instance.params.Flag("temporal_conv");
   const bool temporal_causal = io.instance.params.Flag("temporal_causal");
   const bool channel_last = io.instance.params.Flag("channel_last");
+  const bool reflect = io.instance.params.Flag("reflect");
+  const auto reflect_idx = [](std::int64_t j, std::uint64_t n) -> std::int64_t {
+    const auto lim = static_cast<std::int64_t>(n);
+    if (j < 0) return -j;
+    if (j >= lim) return (2 * (lim - 1)) - j;
+    return j;
+  };
   const std::int64_t left_pad = temporal_causal ? static_cast<std::int64_t>(taps - 1)
                                                 : static_cast<std::int64_t>((taps - 1) / 2);
   // Independent scalar cross-correlation in WHCN order; no forced legacy casts.
@@ -569,11 +600,15 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
           for (std::uint64_t ci = 0; ci < io.shape.channels; ++ci)
             for (std::uint64_t ky = 0; ky < k; ++ky)
               for (std::uint64_t kx = 0; kx < k; ++kx) {
-                const auto ix = static_cast<std::int64_t>((x * stride) + kx) - pad;
-                const auto iy = static_cast<std::int64_t>((y * stride) + ky) - pad;
-                if (ix < 0 || iy < 0 || std::cmp_greater_equal(ix, io.shape.width) ||
-                    std::cmp_greater_equal(iy, io.shape.height))
+                std::int64_t ix = static_cast<std::int64_t>((x * stride) + kx) - pad;
+                std::int64_t iy = static_cast<std::int64_t>((y * stride) + ky) - pad;
+                if (reflect) {
+                  ix = reflect_idx(ix, io.shape.width);
+                  iy = reflect_idx(iy, io.shape.height);
+                } else if (ix < 0 || iy < 0 || std::cmp_greater_equal(ix, io.shape.width) ||
+                           std::cmp_greater_equal(iy, io.shape.height)) {
                   continue;
+                }
                 if (temporal_conv) {
                   for (std::uint64_t t = 0; t < taps; ++t) {
                     const std::int64_t raw_n =

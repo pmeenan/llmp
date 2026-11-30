@@ -348,5 +348,42 @@ TEST(MiniMaxH3Test, EncodeMp4MjpegWithPcm16AudioMuxesCleanly) {
   EXPECT_FALSE(bad_len.has_value());
 }
 
+TEST(MiniMaxH3Test, PreprocessRgb24AndSamplePosteriorMatchDiffusers) {
+  const std::vector<std::uint8_t> rgb{0, 128, 255, 64, 192, 32};  // 1x2 RGB24
+  const auto chw = model::MiniMaxH3PreprocessRgb24(rgb, /*height=*/1, /*width=*/2);
+  ASSERT_EQ(chw.size(), 6U);
+  EXPECT_NEAR(chw[0], (0.0f / 255.0f - 0.485f) / 0.229f, 1e-5f);
+  EXPECT_NEAR(chw[2], (128.0f / 255.0f - 0.456f) / 0.224f, 1e-5f);
+  EXPECT_NEAR(chw[4], (255.0f / 255.0f - 0.406f) / 0.225f, 1e-5f);
+  const auto roundtrip = model::MiniMaxH3PostprocessRgb24(chw, /*num_frames=*/1, 1, 2);
+  EXPECT_EQ(roundtrip, rgb);
+
+  // DiagonalGaussian posterior mode & sampled + FP16 round + normalize.
+  const std::vector<float> moments{1.0f, -0.5f, 2.0f, 0.25f, 0.0f, 0.0f, -2.0f, 2.0f};
+  const std::vector<float> mean{0.5f, -0.25f};
+  const std::vector<float> stdv{2.0f, 0.5f};
+  const auto mode = model::MiniMaxH3SamplePosterior(moments, /*z_dim=*/2, 1, 2, mean, stdv, {},
+                                                    /*round_fp16=*/false);
+  ASSERT_EQ(mode.size(), 4U);
+  EXPECT_NEAR(mode[0], (1.0f - 0.5f) / 2.0f, 1e-6f);
+  EXPECT_NEAR(mode[1], (-0.5f - 0.5f) / 2.0f, 1e-6f);
+  EXPECT_NEAR(mode[2], (2.0f - (-0.25f)) / 0.5f, 1e-6f);
+  EXPECT_NEAR(mode[3], (0.25f - (-0.25f)) / 0.5f, 1e-6f);
+
+  const std::vector<float> noise{1.0f, -1.0f, 0.5f, 0.5f};
+  const auto sampled = model::MiniMaxH3SamplePosterior(moments, /*z_dim=*/2, 1, 2, mean, stdv,
+                                                       noise, /*round_fp16=*/true);
+  ASSERT_EQ(sampled.size(), 4U);
+  const float z0 = static_cast<float>(static_cast<_Float16>(1.0f + (1.0f * 1.0f)));
+  EXPECT_NEAR(sampled[0], (z0 - 0.5f) / 2.0f, 1e-6f);
+}
+
+TEST(MiniMaxH3Test, VaeEncoderMappingIsValid) {
+  const auto& mapping = spec::mappings::MiniMaxH3VaeEncoderMapping();
+  EXPECT_EQ(mapping.architecture, "minimax_h3_vae_encoder");
+  ASSERT_NE(mapping.stage_recipe, nullptr);
+  EXPECT_EQ(mapping.stage_recipe->name, "vae_encoder");
+}
+
 }  // namespace
 }  // namespace llmp

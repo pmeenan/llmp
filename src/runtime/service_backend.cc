@@ -1859,11 +1859,6 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
   if (auto* staged_video = dynamic_cast<StagedVideo*>(m); staged_video != nullptr) {
-    if (request.image.has_value() && !request.image->empty()) {
-      return std::unexpected(Failure(
-          400, "image-to-video conditioning is not supported by this text-to-video pipeline",
-          "unsupported_image_conditioning", "image"));
-    }
     if (request.adjusted_width == 0 || request.adjusted_height == 0 ||
         request.adjusted_width % 32U != 0 || request.adjusted_height % 32U != 0) {
       return std::unexpected(Failure(400, "video width and height must be positive multiples of 32",
@@ -1909,6 +1904,11 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
           Failure(499, "video generation cancelled after model swap", "cancelled"));
     }
 
+    std::span<const std::uint8_t> ref_image;
+    if (request.image.has_value() && !request.image->empty()) {
+      ref_image = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(request.image->data()), request.image->size());
+    }
     VideoGenerationInput input{
         .prompt = request.prompt,
         .width = request.adjusted_width,
@@ -1917,7 +1917,9 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
         .fps = fps,
         .num_inference_steps = request.num_inference_steps,
         .seed = seed,
-        .has_reference_image = request.image.has_value() && !request.image->empty(),
+        .has_reference_image = !ref_image.empty(),
+        .reference_image = ref_image,
+        .keyframe_encode_seed = seed,
     };
     std::expected<VideoGenerationOutput, std::string> result =
         std::unexpected(std::string("video generation did not execute"));

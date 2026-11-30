@@ -46,6 +46,7 @@
 #include "spec/mappings/qwen3_tts_codec.h"
 #include "spec/mappings/qwen3_tts_predictor.h"
 #include "spec/mappings/qwen3_tts_speaker.h"
+#include "spec/mappings/minimax_h3.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_inkling.h"
@@ -1842,6 +1843,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::CommandRMapping(),        &mappings::Cohere2Mapping(),
       &mappings::KimiLinearMapping(),      &mappings::DeepSeek2Mapping(),
       &mappings::Mistral4Mapping(),        &mappings::QwenImageVaeMapping(),
+      &mappings::MiniMaxH3VaeEncoderMapping(),
       &mappings::MingTransformerMapping(), &mappings::VisionClipMapping(),
       &mappings::VisionRadioMapping(),     &mappings::VisionInklingMapping(),
       &mappings::AudioClipMapping(),       &mappings::AudioGemma4Mapping(),

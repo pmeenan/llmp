@@ -38,9 +38,12 @@ struct VideoGenerationInput {
   std::uint32_t fps = 24;
   std::uint32_t num_inference_steps = 30;
   std::optional<std::uint64_t> seed = std::nullopt;  // NOLINT(readability-redundant-member-init)
-  // Optional reference image for I2V (refused honestly with 400 when the
-  // composition lacks the VAE encoder and Qwen3-VL vision tower).
+  // Optional reference image for I2V: raw encoded PNG/JPEG bytes (decoded,
+  // resized to target WxH, ImageNet-normalized, and encoded through
+  // MiniMaxH3VideoEncoder3d when condition_video_latents is empty).
   bool has_reference_image = false;
+  std::span<const std::uint8_t> reference_image{};  // NOLINT(readability-redundant-member-init)
+  std::uint64_t keyframe_encode_seed = 42ULL;
   // Optional pre-encoded normalized first-frame keyframe latent for FL2VA I2V
   // conditioning: CTHW [24, 1, H_lat, W_lat] F32 from AutoencoderKLMiniMaxH3.encode.
   std::span<const float> condition_video_latents{};  // NOLINT(readability-redundant-member-init)
@@ -57,6 +60,7 @@ struct VideoGenerationInput {
   std::vector<std::uint8_t>* out_rgb24 = nullptr;
   std::vector<float>* out_prompt_embeds = nullptr;
   std::vector<float>* out_denoised_video_latents = nullptr;
+  std::vector<float>* out_condition_video_latents = nullptr;
 };
 
 struct VideoGenerationOutput {

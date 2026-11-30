@@ -38,6 +38,7 @@
 #include "model/image_pipeline.h"
 #include "spec/image_family.h"
 #include "spec/image_spatial.h"
+#include "spec/mappings/minimax_h3.h"
 
 namespace llmp::import {
 namespace {
@@ -878,7 +879,8 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
     const bool keep_vae_enc =
         rule != mapping.components.end() && rule->stage_role == spec::StageRole::kVae &&
         (comp.architecture == "AutoencoderKLQwenImage21" ||
-         comp.architecture == "qwen_image_vae") &&
+         comp.architecture == "qwen_image_vae" ||
+         comp.architecture == "AutoencoderKLMiniMaxH3") &&
         std::ranges::any_of(comp.tensors,
                             [](const Tensor& t) { return t.name == "encoder.conv_in.weight"; }) &&
         std::ranges::any_of(comp.tensors,
@@ -1208,6 +1210,36 @@ std::expected<ImagePipelinePlan, Error> PlanImagePipeline(const Checkpoint& sour
     std::vector<spec::RecipeExpansion::Tensor> recipe_inventory = std::move(expanded->tensors);
     spec::ModelSpec component_spec = {.pipeline = spec::PipelineKind::kImage,
                                       .stages = {std::move(expanded->stage)}};
+    if (rule.stage_role == spec::StageRole::kVae &&
+        comp->architecture == "AutoencoderKLMiniMaxH3") {
+      const bool has_enc =
+          std::ranges::any_of(comp->tensors,
+                              [](const Tensor& t) { return t.name == "encoder.conv_in.weight"; }) &&
+          std::ranges::any_of(comp->tensors,
+                              [](const Tensor& t) { return t.name == "quant_conv.weight"; });
+      if (has_enc) {
+        auto enc_expanded = ExpandStageRecipe(spec::mappings::MiniMaxH3VaeEncoderRecipe(), *family,
+                                              limits.metadata_bytes, comp->metadata, comp->tensors,
+                                              comp->container);
+        if (!enc_expanded) return Bad("cannot expand MiniMax-H3 VAE encoder stage recipe");
+        expected_tensors.reserve(expected_tensors.size() + enc_expanded->tensors.size());
+        groups.reserve(groups.size() + enc_expanded->tensors.size());
+        recipe_inventory.reserve(recipe_inventory.size() + enc_expanded->tensors.size());
+        for (auto& tensor : enc_expanded->tensors) {
+          expected_tensors.push_back(
+              {.name = tensor.name, .dtype = {}, .shape = tensor.shape, .part = tensor.part});
+          auto group_kind = ComponentGroup::Kind::kGlobal;
+          if (tensor.group == spec::RecipeGroupKind::kTable)
+            group_kind = ComponentGroup::Kind::kTable;
+          else if (tensor.group == spec::RecipeGroupKind::kLayer)
+            group_kind = ComponentGroup::Kind::kLayer;
+          groups.push_back({.kind = group_kind, .layer = tensor.layer});
+          recipe_inventory.push_back(std::move(tensor));
+        }
+        component_spec.stages.push_back(std::move(enc_expanded->stage));
+        ignored_prefixes = {};
+      }
+    }
     spec::Canonicalize(component_spec);
     auto plan = image_pipeline_detail::PlanComponent(*comp, expected_tensors, ignored_tensors,
                                                      component_spec, std::move(groups),
