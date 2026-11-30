@@ -1095,7 +1095,7 @@ __device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const fl
     if (live) {
       const bool valid = amax > 1e-30f && isfinite(amax);
       const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
-      const float inv = valid ? (32767.0f / amax) : 0.0f;
+      const float inv = valid ? __fdiv_rn(32767.0f, amax) : 0.0f;
       if (lane_in_col == 0) {
         __stcs(&head_blks[col].scale, sc);
       }
@@ -1394,7 +1394,7 @@ __global__ void __launch_bounds__(256)
       GdnBlockQ16_0* head_blks = state + (static_cast<std::int64_t>(h) * kS);
       const bool valid = amax > 1e-30f && isfinite(amax);
       const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
-      const float inv = valid ? (32767.0f / amax) : 0.0f;
+      const float inv = valid ? __fdiv_rn(32767.0f, amax) : 0.0f;
       if (lane_in_col == 0) {
         __stcs(&head_blks[col].scale, sc);
       }

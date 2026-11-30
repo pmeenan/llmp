@@ -598,7 +598,7 @@ void Dsv4FastTest::CheckScalarSchedule(ggml_type type, std::int64_t k, std::int6
       ASSERT_FALSE(checked);
       ASSERT_EQ(checked.error().detail,
                 "ordinary prepared MMVQ requires immutable dense weights and exact "
-                "one-to-eight-column input");
+                "one-to-32-column input");
     }
   }
   auto* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, tokens), values);

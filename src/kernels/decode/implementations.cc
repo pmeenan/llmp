@@ -897,15 +897,18 @@ bool AcceptsAffineVectorAdd(const execution::CapabilityQuery& q) {
 // Only an explicitly sealed ordinary product can select this approximate recipe.
 // In particular, default and shape-only queries must never acquire it.
 bool AcceptsI16(const execution::CapabilityQuery& q) {
-  if (!AcceptsVector(q) || q.op != ir::Primitive(ir::Op::kMatMul) ||
-      q.params.size() < sizeof(ir::ProductParams) || q.k == 0 || q.k % 32 || q.rows == 0 ||
-      q.rows > 16)
+  if (q.op != ir::Primitive(ir::Op::kMatMul) || q.params.size() < sizeof(ir::ProductParams) ||
+      q.k == 0 || q.k % 32 || q.rows == 0 || q.rows > 16)
     return false;
   ir::ProductParams p{};
   std::memcpy(&p, q.params.data(), sizeof(p));
   if (p.arithmetic != ir::ProductArithmetic::kBlock32I16F32 ||
       p.accumulate != ir::Accumulate::kDefault || p.hint != ir::ProductHint::kNone)
     return false;
+  p.arithmetic = ir::ProductArithmetic::kImplementation;
+  auto base = q;
+  base.params = std::as_bytes(std::span(&p, 1));
+  if (!AcceptsVector(base)) return false;
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* y = Operand(q, execution::kOutputOperand);

@@ -729,7 +729,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
     for (int t = 0; t < Cols; ++t) {
       if (static_cast<std::uint32_t>(t) < a.rows) {
         const float g = WarpSum(acc[0][o][t]);
-        float out = g * s0;
+        float out = __fmul_rn(g, s0);
         if constexpr (Regions == 2) {
           const float us = WarpSum(acc[1][o][t]);
           out = Glu(a.glu, out, us * RowScale(a.w2, a.first2 + n[o]), a.limit);
@@ -737,7 +737,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Arg
         if (lane == 0) {
           if constexpr (Regions == 1) {
             if (a.c != nullptr) {
-              out += a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]];
+              out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
             }
           }
           a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
@@ -782,26 +782,56 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
       D::Load(a.w, row, seg, w);
     }
   };
-  // Pipelined (K of 8,192 or more): several of a lane's segments are loaded
-  // before any is summed, so more loads are in flight; each row's sum still
-  // takes the segments in k order (the same fmaf sequence, so the same bits
-  // as one segment at a time). Shorter rows measured no gain (D3a-h remainder).
-  constexpr int kDepth = Pipelined && Cols <= 4 ? 4 : 1;
-  std::uint32_t seg = lane;
-  if constexpr (kDepth > 1) {
-    for (; seg + (32U * (kDepth - 1)) < segs; seg += 32U * kDepth) {
-      Values w[kDepth];
-#pragma unroll
-      for (int u = 0; u < kDepth; ++u) load(seg + (32U * static_cast<std::uint32_t>(u)), w[u]);
-#pragma unroll
-      for (int u = 0; u < kDepth; ++u)
-        Accumulate<Cols>(a, seg + (32U * static_cast<std::uint32_t>(u)), w[u], acc, a.x);
-    }
+  bool fp8_per_tensor_outer = false;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
+    fp8_per_tensor_outer =
+        (a.w.rows_per_scale == a.w.scale_row_bytes && a.w.pad >= a.w.k);
   }
-  for (; seg < segs; seg += 32U) {
-    Values w;
-    load(seg, w);
-    Accumulate<Cols>(a, seg, w, acc, a.x);
+#endif
+  if (fp8_per_tensor_outer) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
+      const std::uint8_t* const wdata = a.w.data + (static_cast<std::uint64_t>(row) * a.w.k);
+      for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
+        const uint4 raw = Load16(wdata + (static_cast<std::uint64_t>(seg) * kSegment));
+        Values w;
+        UnpackE4m3x4Raw(raw.x, &w[0]);
+        UnpackE4m3x4Raw(raw.y, &w[4]);
+        UnpackE4m3x4Raw(raw.z, &w[8]);
+        UnpackE4m3x4Raw(raw.w, &w[12]);
+        Accumulate<Cols>(a, seg, w, acc, a.x);
+      }
+      const std::uint32_t proj = row < a.w.rows_per_scale ? 0U : (row / a.w.rows_per_scale);
+      const float tensor_s = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        acc[t] *= tensor_s;
+      }
+    }
+#endif
+  } else {
+    // Pipelined (K of 8,192 or more): several of a lane's segments are loaded
+    // before any is summed, so more loads are in flight; each row's sum still
+    // takes the segments in k order (the same fmaf sequence, so the same bits
+    // as one segment at a time). Shorter rows measured no gain (D3a-h remainder).
+    constexpr int kDepth = Pipelined && Cols <= 4 ? 4 : 1;
+    std::uint32_t seg = lane;
+    if constexpr (kDepth > 1) {
+      for (; seg + (32U * (kDepth - 1)) < segs; seg += 32U * kDepth) {
+        Values w[kDepth];
+#pragma unroll
+        for (int u = 0; u < kDepth; ++u) load(seg + (32U * static_cast<std::uint32_t>(u)), w[u]);
+#pragma unroll
+        for (int u = 0; u < kDepth; ++u)
+          Accumulate<Cols>(a, seg + (32U * static_cast<std::uint32_t>(u)), w[u], acc, a.x);
+      }
+    }
+    for (; seg < segs; seg += 32U) {
+      Values w;
+      load(seg, w);
+      Accumulate<Cols>(a, seg, w, acc, a.x);
+    }
   }
   if constexpr (Schedule::kProgrammatic) {
     Schedule::After();
@@ -814,9 +844,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
     if (static_cast<std::uint32_t>(t) < a.rows) {
       const float s = WarpSum(acc[t]);
       if (lane == 0) {
-        float out = s * scale;
+        float out = __fmul_rn(s, scale);
         if (a.c != nullptr) {
-          out += a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n];
+          out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
         }
         a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
       }
@@ -1707,9 +1737,9 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 4 ? 4 : (Warps == 2 ? 6 :
       if (static_cast<std::uint32_t>(t) < a.rows) {
         const float s = WarpSum(acc[o][t]);
         if (lane == 0 && n < a.outputs) {
-          float out = s * scale;
+          float out = __fmul_rn(s, scale);
           if (a.c != nullptr) {
-            out += a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n];
+            out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n]);
           }
           a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = out;
         }

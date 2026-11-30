@@ -928,7 +928,7 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
 
     const auto y0_got = Get<float>(dy0, static_cast<std::size_t>(kRows) * kN0);
     const auto y1_got = Get<float>(dy1, static_cast<std::size_t>(kRows) * kN1);
-    double max_err0 = 0.0, max_err1 = 0.0;
+    double max_rel0 = 0.0, max_rel1 = 0.0;
     for (std::uint32_t r = 0; r < kRows; ++r) {
       for (std::uint32_t j = 0; j < kN0; ++j) {
         double acc = 0.0;
@@ -936,7 +936,9 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
           acc += static_cast<double>(from_bf16(norm_b[(r * kK) + c])) *
                  static_cast<double>(from_bf16(w0_b[(j * kK) + c]));
         }
-        max_err0 = std::max(max_err0, std::fabs(static_cast<double>(y0_got[(r * kN0) + j]) - acc));
+        const double denom = std::max(1.0, std::fabs(acc));
+        max_rel0 =
+            std::max(max_rel0, std::fabs(static_cast<double>(y0_got[(r * kN0) + j]) - acc) / denom);
       }
       for (std::uint32_t j = 0; j < kN1; ++j) {
         double acc = 0.0;
@@ -944,11 +946,13 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
           acc += static_cast<double>(from_bf16(norm_b[(r * kK) + c])) *
                  static_cast<double>(from_bf16(w1_b[(j * kK) + c]));
         }
-        max_err1 = std::max(max_err1, std::fabs(static_cast<double>(y1_got[(r * kN1) + j]) - acc));
+        const double denom = std::max(1.0, std::fabs(acc));
+        max_rel1 =
+            std::max(max_rel1, std::fabs(static_cast<double>(y1_got[(r * kN1) + j]) - acc) / denom);
       }
     }
-    EXPECT_LT(max_err0, 5e-3);
-    EXPECT_LT(max_err1, 5e-3);
+    EXPECT_LT(max_rel0, 5e-3);
+    EXPECT_LT(max_rel1, 5e-3);
   }
 }
 

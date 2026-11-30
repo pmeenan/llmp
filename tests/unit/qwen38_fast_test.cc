@@ -389,6 +389,8 @@ class Qwen38FastTest : public ::testing::Test {
           return kg::kGdnConvName;
         case kg::LlmpOp::kGdnNormGate:
           return kg::kGdnNormGateName;
+        case kg::LlmpOp::kQ16_0Decode:
+          return kg::kQ16_0DecodeName;
         default:
           return {};
       }
@@ -5058,7 +5060,7 @@ TEST_F(SelectedHcStepProgramTest, LaneConfigurationRefusesPartialFundingAndBindi
     return kg::GgmlBackend::Create(0, *e.execution, e.stream, e.cublas.get(),
                                    {.selected = {}, .lanes = lanes});
   };
-  EXPECT_FALSE(create({.count = 2}));
+  EXPECT_FALSE(create({.count = 5}));
   auto backend = create({.count = 4});
   ASSERT_TRUE(backend);
   // Unsized lanes launch nothing; a size rounds up to whole 256-byte slices.

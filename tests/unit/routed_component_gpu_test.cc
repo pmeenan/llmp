@@ -64,7 +64,7 @@ namespace ts = llmp::test;
 using Role = fmt::PartRole;
 using llmp::base::Bytes;
 constexpr std::uint32_t kWidth = 32, kHead = 64, kExperts = 4, kUsed = 2, kRows = 3, kContext = 256;
-constexpr std::uint64_t kMiB = 1ULL << 20, kDomain = 512 * kMiB, kMetadata = 384 * kMiB;
+constexpr std::uint64_t kMiB = 1ULL << 20, kDomain = 576 * kMiB, kMetadata = 384 * kMiB;
 constexpr std::uint64_t kCompiler = 256 * kMiB, kOwner = 64 * kMiB;
 // Fixed two-component graph emitter, not global IR maxima. Its compiler,
 // temporary copies and native descriptors are prepaid before construction.

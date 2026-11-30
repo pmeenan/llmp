@@ -3222,8 +3222,8 @@ bool TryLaunchAffineBiasVector(const Args& a, Stream stream);
 
 // The F32 vector kernels, for what the tensor-core form does not take.
 template <bool kGlu>
-Status LaunchAffineFallback(const Args& a, Stream stream) {
-  if (TryLaunchAffineBiasVector<kGlu>(a, stream)) {
+Status LaunchAffineFallback(const Args& a, Stream stream, bool allow_bias_vec = true) {
+  if (allow_bias_vec && TryLaunchAffineBiasVector<kGlu>(a, stream)) {
     return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
   }
   if constexpr (kGlu) {
@@ -4800,7 +4800,8 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   // MLX affine weights on ordinary decode (.rows / kAutoRows), gated by D-126
   // NumericalChange::kBf16VectorProductInput (bf16_input_truncation).
   const bool bf16_offset_ok =
-      a.bf16_input_truncation && a.vector_path == VectorPath::kAutoRows &&
+      a.bf16_input_truncation &&
+      (a.vector_path == VectorPath::kAutoRows || a.vector_path == VectorPath::kTiles) &&
       (a.w.scale_type & kAffineF16Tiles) == 0 && AffineOffset(a.w) && groups != 0 && device.mma &&
       a.rows >= 1 && a.rows <= kMaxVectorRows && a.outputs != 0 && x_aligned(a.x, a.order) &&
       (!kGlu || ((a.w2.scale_type & kAffineF16Tiles) == 0 && AffineGroupsPerChunk(a.w2) == groups &&
@@ -4886,7 +4887,7 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   if (!fast) {
     Args fb = a;
     if (auto ok = MaterializePermutedInput<kGlu>(fb, stream); !ok) return ok;
-    return LaunchAffineFallback<kGlu>(fb, stream);
+    return LaunchAffineFallback<kGlu>(fb, stream, !(kGlu && a.order != nullptr));
   }
   // F16 tiles for every model (F11-2d): 2-part prescaled F16 (within 2^-22 of F32).
   return LaunchAffineVectorElement<__half, kGlu>(a, groups, AffineOffset(a.w), device.sms, stream);

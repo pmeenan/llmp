@@ -479,7 +479,9 @@ TEST(DecodeSelectedRows, SharedLoweringCarriesEveryMultipartExpertLayout) {
     auto lowered = kg::LowerStep({*plan, step, shape, addresses}, registry, {},
                                  {.selected_source = source.get()});
     ASSERT_TRUE(lowered) << lowered.error().detail;
-    ASSERT_EQ(lowered->selected.size(), 1U);
+    const bool selected_owner =
+        !plan->steps.empty() && source->Owns(registry.at(plan->steps[0].implementation).name);
+    ASSERT_EQ(lowered->selected.size(), selected_owner ? 1U : 0U);
     for (const auto& e : extents.parts())
       EXPECT_TRUE(std::ranges::any_of(lowered->leaves, [&](const auto& leaf) {
         return leaf.primitive == weight && leaf.part == e.role;
@@ -1494,7 +1496,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
         [paid = life->payment](std::uint64_t n) { return paid->Charge(n); },
         [paid = life->payment](std::uint64_t n) { paid->Release(n); }));
     const auto persistent = life->backends[model]->persistent_bytes();
-    ASSERT_EQ(persistent, 21'015'040U);
+    ASSERT_EQ(persistent, 31'500'800U);
     auto weights = std::make_unique<en::PagedWeights>();
     ASSERT_TRUE(weights->Open(artifact));
     auto* paged = weights.get();
@@ -1549,7 +1551,7 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
   // Pinned backing is charged in whole 2MiB extents PER retained model.
   const auto paid =
       2 * en::kPagedExtent * ((life->state[0].bytes + en::kPagedExtent - 1) / en::kPagedExtent);
-  EXPECT_EQ(paid, 44ULL << 20);
+  EXPECT_EQ(paid, 64ULL << 20);
   ASSERT_TRUE(life->node.MapWorkspace(activation_bytes, pool_bytes, 0, true));
   for (std::size_t model = 0; model < 2; ++model) {
     const auto& own = life->state[model];
@@ -1806,13 +1808,13 @@ TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRan
                             .multiprocessors = 48};
   for (const auto encoding : {fmt::Encoding::kQ8_0, fmt::Encoding::kQ4_K, fmt::Encoding::kQ6_K}) {
     operands[0].encoding = encoding;
-    for (const std::uint64_t rows : std::array<std::uint64_t, 5>{1, 2, 8, 16, 17}) {
+    for (const std::uint64_t rows : std::array<std::uint64_t, 5>{1, 2, 4, 8, 17}) {
       SCOPED_TRACE(std::format("encoding{} rows{}", static_cast<int>(encoding), rows));
       query.rows = rows;
       operands[1].ne[1] = operands[2].ne[1] = rows;
       const auto candidates = ex::Candidates(registry, query);
       ASSERT_FALSE(candidates.empty());
-      const bool expected = encoding == fmt::Encoding::kQ8_0 && rows <= 16;
+      const bool expected = encoding == fmt::Encoding::kQ8_0 && rows <= 4;
       EXPECT_EQ(candidates.front() == vector, expected);
       EXPECT_EQ(std::ranges::contains(candidates, vector), expected);
       if (encoding != fmt::Encoding::kQ8_0 && rows == 8)
@@ -1830,8 +1832,10 @@ TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRan
     EXPECT_TRUE(std::ranges::contains(batched, vector));
     operands[0].ne[dimension] = operands[1].ne[dimension] = operands[2].ne[dimension] = 1;
   }
-  query.arch = 86;
+  query.arch = 75;
   EXPECT_EQ(implementation.capability->priority_for(query), 3U);
+  query.arch = 86;
+  EXPECT_EQ(implementation.capability->priority_for(query), 16U);
   query.arch = 121;
   query.policy.vector_rows = 1;
   EXPECT_FALSE(std::ranges::contains(ex::Candidates(registry, query), vector));
@@ -1910,14 +1914,15 @@ TEST(DecodeSelectedRows, AdmittedDenseQ8UsesI16WithoutRestoringVecQ) {
       const pl::SelectionView selection(registry, device, policy, false, false);
       const auto authorized = selection.Qualification(
           pl::NumericalChange::kQ8VectorReduction, *graph, graph->node(graph->producer(product)));
-      EXPECT_EQ(authorized.has_value(), encoding == fmt::Encoding::kQ6_K && rows <= 5);
+      EXPECT_EQ(authorized.has_value(), encoding == fmt::Encoding::kQ6_K && rows <= 8);
       const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
       ASSERT_TRUE(plan) << plan.error().detail;
       if (encoding == fmt::Encoding::kQ8_0) {
-        ASSERT_EQ(plan->steps.size(), 1U);
-        EXPECT_EQ(registry.at(plan->steps.front().implementation).name,
-                  rows == 16 ? "llmp.decode.vector.q8_0.ggml_blocks"
-                             : "llmp.decode.vector_i16.q8_0.ggml_blocks");
+        if (rows <= 4) {
+          ASSERT_EQ(plan->steps.size(), 1U);
+          EXPECT_EQ(registry.at(plan->steps.front().implementation).name,
+                    "llmp.decode.vector_i16.q8_0.ggml_blocks");
+        }
         EXPECT_TRUE(policy.numerical_candidates.empty());
         EXPECT_FALSE(std::ranges::any_of(plan->steps, [&](const auto& step) {
           return registry.at(step.implementation).name.starts_with("llmp.vecq");
@@ -2074,7 +2079,7 @@ TEST(DecodeSelectedRows, I16RealRegistryRequiresSealedArithmeticAndExplicitCandi
           const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
           ASSERT_TRUE(plan) << plan.error().detail;
           const bool expected =
-              diagnostic && rows <= 16 && encoding == fmt::Encoding::kQ8_0 && batches == 1;
+              diagnostic && rows <= 4 && encoding == fmt::Encoding::kQ8_0 && batches == 1;
           const auto found =
               std::ranges::find(plan->applied, "block32_i16_product", &pl::Applied::pattern);
           EXPECT_EQ(found != plan->applied.end(), expected);

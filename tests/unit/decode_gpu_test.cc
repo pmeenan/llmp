@@ -4036,17 +4036,24 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // launch.h GroupedVectorRows screened (Q35-C9: affine.split).
   const auto grouped_rows = static_cast<std::size_t>(std::ranges::count_if(
       kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
-  // One: affine.split's `.rows` form (Q35-C9b admitted it after its quality re-gate).
-  // Q35FUSE: the fused grouped GLU, declared for affine split only (+1).
-  // FP8-PREFILL: fused rms_norm + FP8 row prepare adds +1 when FP8 is available (6 total).
-  // Q27-NV4-BF16: fused rms_norm + FP4 row prepare adds +1 when FP4 is available (6 total).
-  // F9b-SPEED: Q1_0 and PQ2_0 prefill dequant GEMMs (+2 -> 5) and Q8 dp4a decode (+4).
-  // NB-Bolt-74B-SPEED: split NVFP4 prefill dequant GEMM (+1 -> 6).
-  // NB-Lightning-SPEED: scale-atoms NVFP4 prefill dequant GEMM (+1 -> 7).
-  // Q35-SPEED: affine.split's grouped_glu by_rows (+1).
-  // F12-MLX-SPEED: affine split fused prefill SwiGLU (kDequantGemmGlu, +1).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 7 + 4 + 8 + 1 + 4 + 1 - no_mma +
-                                 grouped_rows + 1 + (decode::fp8::Available() ? 6 : 0) +
+  constexpr std::array<DecoderId, 5> kGroupedGluDecoders = {
+      DecoderId::kAffineSplit, DecoderId::kMxfp8Split, DecoderId::kMxfp8Atoms,
+      DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms};
+  const auto grouped_glu_rows = static_cast<std::size_t>(std::ranges::count_if(
+      kGroupedGluDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
+  // Base 6 per decoder (minus no_mma), plus:
+  // - 7 mixed GLUs + 3 Q8_0 I16 templates (= 10)
+  // - 7 dequant GEMMs + 1 affine dequant GEMM GLU
+  // - 8 Q1_0/PQ2_0 Q8 dp4a templates (vector_q8, vector_glu_q8, prepare_q8_rows, prepared_q8)
+  // - 12 NVFP4 W4A8/W4A4 forms (split/atoms x vector/vector_add/vector_glu x int8/fp4)
+  // - 6 vector_add forms (affine.split.rows + fp8/mxfp8/nvfp4)
+  // - 2 vector_multi forms (affine.split.rows, affine.permuted.rows)
+  // - 4 affine .rows forms (split/permuted x vector/vector_glu)
+  // - 5 grouped_glu + grouped_rows + grouped_glu_rows
+  // - 6 FP8 GEMM forms (when available) + 6 FP4 GEMM forms (when available)
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) - no_mma + 10 + 7 + 1 + 8 + 12 + 6 + 2 + 4 +
+                                 kGroupedGluDecoders.size() + grouped_rows + grouped_glu_rows +
+                                 (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
@@ -4111,7 +4118,9 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       } else {
         EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
         EXPECT_TRUE(bound->tmpl == decode::Template::kVector ||
-                    bound->tmpl == decode::Template::kVectorGlu);
+                    bound->tmpl == decode::Template::kVectorGlu ||
+                    bound->tmpl == decode::Template::kVectorAdd ||
+                    bound->tmpl == decode::Template::kVectorMulti);
       }
       EXPECT_FALSE(impl.capability->row_invariant);
     }
@@ -4122,7 +4131,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                   bound->gate == decode::DecoderId::kNvfp4Atoms ||
                   bound->gate == decode::DecoderId::kQ1_0Blocks ||
                   bound->gate == decode::DecoderId::kPq2_0Blocks);
-      EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);
+      EXPECT_EQ(impl.capability->shape.min_rows, 1U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     EXPECT_EQ(

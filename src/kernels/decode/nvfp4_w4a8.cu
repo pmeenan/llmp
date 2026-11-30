@@ -378,7 +378,7 @@ __global__ void __launch_bounds__(kWarps * 32) W4A8Kernel(const KernelArgs a) {
     const float f = a.xf[t];
 #pragma unroll
     for (int o = 0; o < kOuts; ++o) {
-      const float g = WarpSum(acc[0][o][t]) * (f * RowScale(a.w, a.first + n[o]));
+      const float g = __fmul_rn(WarpSum(acc[0][o][t]), (f * RowScale(a.w, a.first + n[o])));
       float out = g;
       if constexpr (Regions == 2) {
         const float u = WarpSum(acc[1][o][t]) * (f * RowScale(a.w2, a.first2 + n[o]));
@@ -387,7 +387,7 @@ __global__ void __launch_bounds__(kWarps * 32) W4A8Kernel(const KernelArgs a) {
       if (lane == 0 && live[o]) {
         if constexpr (Regions == 1) {
           if (a.c != nullptr) {
-            out += a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]];
+            out = __fadd_rn(out, a.c[(static_cast<std::uint64_t>(t) * a.c_stride) + n[o]]);
           }
         }
         a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;

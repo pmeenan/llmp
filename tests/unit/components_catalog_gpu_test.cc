@@ -131,7 +131,10 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
     const auto& w = graph->weights()[i];
     const auto count = ir::Elements(graph->graph().tensor(w.tensor).shape());
     weights[i].resize(static_cast<std::size_t>(count));
-    for (float& x : weights[i]) x = u(rng);
+    for (float& x : weights[i]) {
+      x = u(rng);
+      if (sc.ref.kind == "denorm.batch" && w.ref.role == 1) x = std::fabs(x) + 0.05F;
+    }
     ASSERT_TRUE(exec->BindValues(w.tensor, weights[i]));
     auto decoded_weights = exec->Values(w.tensor);
     ASSERT_TRUE(decoded_weights.has_value());
@@ -153,6 +156,8 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
 
   std::vector<double> aux_d;
   std::optional<SpatialShape> aux_shape;
+  std::vector<double> carry_d;
+  std::optional<SpatialShape> carry_shape;
   std::vector<std::vector<double>> general_ports;
   if (sc.general) {
     general_ports = test_catalog::BindGeneralPorts(sc, graph->graph(), *exec, rng);
@@ -165,6 +170,16 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
     ASSERT_TRUE(exec->BindValues(aux_id, aux_f));
     aux_d.assign(aux_f.begin(), aux_f.end());
     aux_shape = sc.inputs[0].shape;
+    if (sc.inputs.size() >= 2U) {
+      ASSERT_GE(graph->graph().inputs().size(), 3U);
+      const auto carry_id = graph->graph().inputs()[2];
+      const auto carry_count = ir::Elements(graph->graph().tensor(carry_id).shape());
+      std::vector<float> carry_f(static_cast<std::size_t>(carry_count), 0.0F);
+      for (float& x : carry_f) x = u(rng);
+      ASSERT_TRUE(exec->BindValues(carry_id, carry_f));
+      carry_d.assign(carry_f.begin(), carry_f.end());
+      carry_shape = sc.inputs[1].shape;
+    }
   }
 
   std::map<std::uint32_t, std::vector<std::byte>> input_bytes;
@@ -192,6 +207,8 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
       .output = {},
       .auxiliary = aux_d,
       .auxiliary_shape = aux_shape,
+      .carry = carry_d,
+      .carry_shape = carry_shape,
   };
   if (sc.general) {
     auto want = test_catalog::GeneralSpatialOracle(sc, instance, input_d, general_ports, roles);
@@ -335,6 +352,8 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
           .output = {},
           .auxiliary = aux_d,
           .auxiliary_shape = aux_shape,
+          .carry = carry_d,
+          .carry_shape = carry_shape,
       };
       auto replay_reference = RunSpatialReference(replay_oracle);
       ASSERT_TRUE(replay_reference.has_value()) << replay_reference.error();
@@ -836,18 +855,18 @@ TEST(ComponentsCatalogGpuTest, Mamba2PrefillAndDecodeFusionsMatchIndependentFp64
            {"llmp.ssm.chunk", "llmp.ssm.gate_norm"}, {"llmp.ssm.scan"});
 
   // 3. Single-owner decode (C1, grouped + conv_bias):
-  //    must fuse to llmp.ssm.owners_conv + llmp.ssm.owners_scan + llmp.ssm.gate_norm.
+  //    must fuse to llmp.ssm.owners_conv_scan + llmp.ssm.gate_norm.
   run_case("mamba2-decode-c1", /*groups=*/2, /*conv_bias=*/true,
            {Seg(0, 1, 5, 1, 1)}, /*random_state=*/true,
-           {"llmp.ssm.owners_conv", "llmp.ssm.owners_scan", "llmp.ssm.gate_norm"},
+           {"llmp.ssm.owners_conv_scan", "llmp.ssm.gate_norm"},
            {"llmp.ssm.scan"});
 
   // 4. Multi-owner decode (C4, grouped + conv_bias, distinct states per owner):
-  //    must fuse all 4 owners into one owners_conv + one owners_scan + gate_norm.
+  //    must fuse all 4 owners into one owners_conv_scan + gate_norm.
   run_case("mamba2-decode-c4", /*groups=*/2, /*conv_bias=*/true,
            {Seg(0, 1, 5, 1, 1), Seg(1, 1, 7, 1, 1), Seg(2, 1, 9, 1, 1), Seg(3, 1, 11, 1, 1)},
            /*random_state=*/true,
-           {"llmp.ssm.owners_conv", "llmp.ssm.owners_scan", "llmp.ssm.gate_norm"},
+           {"llmp.ssm.owners_conv_scan", "llmp.ssm.gate_norm"},
            {"llmp.ssm.scan"});
 }
 
