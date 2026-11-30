@@ -858,6 +858,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
       case kn::InputKind::kEmbeds:
       case kn::InputKind::kEmbedRows:
       case kn::InputKind::kSpanEnds:
+      case kn::InputKind::kLayerEmbeds:
       case kn::InputKind::kSequenceBounds:
       case kn::InputKind::kSegmentBytes:
       case kn::InputKind::kStepBytes:
@@ -1603,6 +1604,14 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         if (joined || !shape.segments[segment].spans) return Error("span ends of no segment");
         return step_inputs::WriteSpanEnds(shape.segments[segment], request.work[segment].spans,
                                           out);
+      case kn::InputKind::kLayerEmbeds: {
+        if (!joined) return Error("layer injected rows are the step's");
+        std::array<std::span<const InjectedRows>, Frame::kOwners> injected{};
+        for (std::size_t i = 0; i < shape.segments.size(); ++i)
+          injected[i] = request.work[i].injected;
+        return step_inputs::WriteLayerEmbeds(shape, std::span(injected).first(shape.segments.size()),
+                                             in.component, out);
+      }
       case kn::InputKind::kSideRows: {
         const auto ids = std::span(side_rows[index]);
         if (ids.size_bytes() != out.size()) {
@@ -3120,6 +3129,7 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
         case kn::InputKind::kEmbeds:
         case kn::InputKind::kEmbedRows:
         case kn::InputKind::kSpanEnds:
+        case kn::InputKind::kLayerEmbeds:
         case kn::InputKind::kSampleRows:
         case kn::InputKind::kSequenceBounds:
           return fallback();

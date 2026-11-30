@@ -211,6 +211,16 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                    .qualified = VideoQualified(chat::VideoText::kSeconds, out.width, artifact)};
     }
   }
+  if (const spec::Param* p = first.Find("deepstack_layers"); p != nullptr) {
+    const auto* layers = std::get_if<std::vector<std::int64_t>>(&p->value);
+    if (layers == nullptr || layers->size() > engine::kMaxLayerInject)
+      return Error("image.input's deepstack_layers is invalid or exceeds limit");
+    out.deepstack_layers.reserve(layers->size());
+    for (const std::int64_t l : *layers) {
+      if (l < 0 || l > 1024) return Error("image.input's deepstack_layers index is out of range");
+      out.deepstack_layers.push_back(static_cast<std::uint32_t>(l));
+    }
+  }
   base::Sha256 identity;
   identity.Update("llmp-vision-encoder-v1");
   identity.Update(artifact);
@@ -232,6 +242,10 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                                                out.input.max_tiles_per_side};
     identity.Update("dynamic");
     identity.Update(std::as_bytes(std::span(dynamic)));
+  }
+  if (!out.deepstack_layers.empty()) {
+    identity.Update("deepstack");
+    identity.Update(std::as_bytes(std::span(out.deepstack_layers)));
   }
   identity.Update(out.begin);
   identity.Update(std::string_view("\0", 1));
@@ -575,6 +589,11 @@ Status VisionLlm::Setup() {
           "model {}: its encoder's rows are {} values wide, its injected rows {} bytes (0: the "
           "LLM was not set up for injected rows)",
           name(), parts.contract.width, row));
+    if (!parts.contract.deepstack_layers.empty() &&
+        runner().layer_embeds_count() != parts.contract.deepstack_layers.size())
+      return Error(std::format(
+          "model {}: its encoder exports {} DeepStack layers, but the LLM supports {}", name(),
+          parts.contract.deepstack_layers.size(), runner().layer_embeds_count()));
     if (auto refused = MediaChunkRefusal(parts.contract.spans, media_rows(), parts.contract.rows))
       return Error(std::format("model {}: {}", name(), *refused));
   }
@@ -1268,19 +1287,26 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     half.results->clear();
     if (outputs.size() != 1) return Error("the encoder returned another batch");
     auto& output = outputs.front();
-    // WHCN [w, h, width, 1] (row t = x + w y, value c at t + rows c) to
-    // the prompt's rows, row-major [rows, width].
+    // WHCN [w, h, (1 + D) * width, 1] (row t = x + w y, value c at t + rows c)
+    // to contiguous row-major [rows, width] blocks: main embeddings followed by
+    // each DeepStack slice (D = contract.deepstack_layers.size()).
     const std::uint64_t rows = output.shape.width * output.shape.height;
-    const std::uint64_t width = output.shape.channels;
-    if (rows != image->rows || width != contract.width || output.shape.images != 1 ||
-        output.values.size() != rows * width)
+    const std::uint64_t slices = 1 + contract.deepstack_layers.size();
+    const std::uint64_t total_channels = output.shape.channels;
+    const std::uint64_t width = contract.width;
+    if (rows != image->rows || total_channels != width * slices || output.shape.images != 1 ||
+        output.values.size() != rows * total_channels)
       return Error(std::format("the encoder's output [{}, {}, {}, {}] is not its contract's",
                                output.shape.width, output.shape.height, output.shape.channels,
                                output.shape.images));
     std::vector<float> row_major(output.values.size());
-    for (std::uint64_t r = 0; r < rows; ++r)
-      for (std::uint64_t c = 0; c < width; ++c)
-        row_major[(r * width) + c] = output.values[r + (rows * c)];
+    for (std::uint64_t s = 0; s < slices; ++s) {
+      const std::uint64_t dst_base = s * rows * width;
+      const std::uint64_t src_chan = s * width;
+      for (std::uint64_t r = 0; r < rows; ++r)
+        for (std::uint64_t c = 0; c < width; ++c)
+          row_major[dst_base + (r * width) + c] = output.values[r + (rows * (src_chan + c))];
+    }
     out.push_back(std::move(row_major));
     const auto tower = Nanoseconds(std::chrono::steady_clock::now() - tower_start);
     tower_ns_ += tower;

@@ -1705,7 +1705,7 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
       const std::uint64_t pixels = std::uint64_t{sampling->frame.width} * sampling->frame.height;
       const std::uint64_t temporal = std::max<std::uint64_t>(1, sampling->temporal_patch);
       std::uint64_t each =
-          ((pixels * 3 * temporal) + (std::uint64_t{sampling->rows} * contract.width)) *
+          ((pixels * 3 * temporal) + (std::uint64_t{sampling->rows} * contract.row_values())) *
           sizeof(float);
       if (__builtin_mul_overflow(each, sampling->spans(), &each) ||
           __builtin_add_overflow(plan.held, each, &plan.held))
@@ -1730,7 +1730,7 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
       item_spans = tiles->tile_count;
       const std::uint64_t pixels = std::uint64_t{contract.input.width} * contract.input.height;
       const std::uint64_t per_tile =
-          ((pixels * 3) + (std::uint64_t{contract.rows} * contract.width)) * sizeof(float);
+          ((pixels * 3) + (std::uint64_t{contract.rows} * contract.row_values())) * sizeof(float);
       if (__builtin_mul_overflow(per_tile, item_spans, &each))
         return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
       // Transient RGB buffers live during TileImage: tile_count crops plus the
@@ -1758,7 +1758,7 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
         return std::unexpected(Failure(400, !fitted ? fitted.error() : image_rows.error(),
                                        "invalid_media", "messages"));
       const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
-      each = ((pixels * 3) + (std::uint64_t{*image_rows} * contract.width)) * sizeof(float);
+      each = ((pixels * 3) + (std::uint64_t{*image_rows} * contract.row_values())) * sizeof(float);
     }
     if (__builtin_add_overflow(plan.held, each, &plan.held))
       return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
@@ -1829,7 +1829,8 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
         return Failure(400, std::format("video {}: {}", i, frames.error()), "invalid_media",
                        "messages");
       for (auto& frame : *frames) {
-        rows.emplace_back(std::size_t{frame.rows} * model.contract(frame.encoder).width, 0.0F);
+        rows.emplace_back(std::size_t{frame.rows} * model.contract(frame.encoder).row_values(),
+                          0.0F);
         images.push_back(std::move(frame));
       }
       continue;
@@ -1844,7 +1845,7 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
         return Failure(400, std::format("image {}: {}", i, tiles.error()), "invalid_media",
                        "messages");
       for (auto& tile : *tiles) {
-        rows.emplace_back(std::size_t{tile.rows} * model.contract(tile.encoder).width, 0.0F);
+        rows.emplace_back(std::size_t{tile.rows} * model.contract(tile.encoder).row_values(), 0.0F);
         images.push_back(std::move(tile));
       }
       continue;
@@ -1857,7 +1858,8 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
     if (!fitted)
       return Failure(400, std::format("image {}: {}", i, fitted.error()), "invalid_media",
                      "messages");
-    rows.emplace_back(std::size_t{fitted->rows} * model.contract(fitted->encoder).width, 0.0F);
+    rows.emplace_back(std::size_t{fitted->rows} * model.contract(fitted->encoder).row_values(),
+                      0.0F);
     images.push_back(std::move(*fitted));
   }
   if (images.size() != rendered.media_first.size())

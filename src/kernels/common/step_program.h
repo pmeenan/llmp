@@ -141,6 +141,9 @@ enum class InputKind : std::uint8_t {
   kEmbeds,
   kEmbedRows,
   kSpanEnds,
+  // F32 [width, rows], joined: additive per-layer injected rows (DeepStack),
+  // `component` naming the 0-based index into stage.inject_layers.
+  kLayerEmbeds,
   // I32 [kSampleRowWords, outputs], joined: each output row's device-sampler
   // parameters and key (components/step.h kSampleRows), from a sampled
   // segment's work (engine/model_runner.h SegmentWork::sample), a greedy

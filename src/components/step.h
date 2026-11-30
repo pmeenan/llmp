@@ -395,6 +395,9 @@ enum class InputKind : std::uint8_t {
   kEmbeds,
   kEmbedRows,
   kSpanEnds,
+  // Joined additive per-layer injected rows (DeepStack): F32 [width, rows],
+  // zero at non-media rows, added to the stream after stage.inject_layers[component].
+  kLayerEmbeds,
   // I32 [kSampleRowWords, outputs] (execution/sampling.h PackSampleRow):
   // each output row's sampling parameters and key for the device sampler,
   // the caller's (planner::Segment::sampled; a greedy segment's rows at
@@ -578,6 +581,9 @@ class StepContext {
   // [width, its rows] (kEmbeds), and the step's rows' map (kEmbedRows).
   ir::TensorId Embeds(std::size_t segment, std::uint64_t width);
   ir::TensorId EmbedRows();
+  // Joined additive per-layer injected rows (DeepStack): F32 [width, rows],
+  // `index` into stage.inject_layers.
+  ir::TensorId LayerEmbeds(std::uint32_t index, std::uint64_t width);
   // Segment s's rows' last seen positions (planner::Segment::spans), I32
   // [its rows] (kSpanEnds): its masks' q_end.
   ir::TensorId SpanEnds(std::size_t segment);
@@ -658,7 +664,7 @@ class StepContext {
   std::uint16_t component_ = 0;
   ir::TensorId tokens_{}, positions_{}, output_rows_{}, sample_rows_{}, features_{}, state_row_{},
       embed_rows_{}, sequence_bounds_{};
-  std::map<std::size_t, ir::TensorId> embeds_, span_ends_;
+  std::map<std::size_t, ir::TensorId> embeds_, span_ends_, layer_embeds_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t, std::uint64_t>, ir::TensorId>
       visible_cells_;
   std::map<std::uint8_t, ir::TensorId> sectioned_;

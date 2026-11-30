@@ -396,6 +396,7 @@ constexpr auto kOmniTensorAliases = Aliases(
 
 constexpr std::array kOmniParams = {
     FromKey(kStageSlot, "context", "context_length", kInt),
+    Int(kStageSlot, "inject_layer_count", 3),
     FromKey(kStreamSlot, "width", "embedding_length", kInt),
     Name("attention", "placement", "pre"),
     FromKey("attention", "eps", "attention.layer_norm_rms_epsilon", kReal),

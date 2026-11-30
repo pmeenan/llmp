@@ -689,6 +689,9 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // injected row's bytes (the embedding's width × 4); 0 when none was, so
   // a prompt with injected rows would step unmeasured shapes and is refused.
   std::uint64_t embeds_row_bytes() const { return embeds_row_bytes_; }
+  // Number of mid-layer additive residual injection slices (DeepStack) measured
+  // on stage 0's injected-row shapes (0 for models without mid-layer injection).
+  std::uint32_t layer_embeds_count() const { return layer_embeds_count_; }
   // The most sections a setup-measured target step's positions input has:
   // above 1, the target rotates by multi-section positions (M-RoPE), which
   // a media prompt's grids (SegmentWork::rotary) must place.
@@ -950,6 +953,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   bool retains_head_rows_ = false;      // Setup's: HeadRowReadback works
   std::uint64_t hidden_row_bytes_ = 0;  // Setup's: hidden_row_bytes()
   std::uint64_t embeds_row_bytes_ = 0;  // Setup's: embeds_row_bytes()
+  std::uint32_t layer_embeds_count_ = 0;  // Setup's: layer_embeds_count()
   std::uint32_t rotary_sections_ = 0;   // Setup's: rotary_sections()
   bool reads_block_positions_ = false;  // Setup's: reads_block_positions()
   Mapped snapshots_;                    // every slot's stages' verify snapshots

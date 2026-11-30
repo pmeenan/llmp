@@ -290,6 +290,11 @@ struct Stage {
   // Optional PrismML Hadamard weight rotation (prism.hadamard.*). Serialized
   // in canonical JSON only when present.
   std::optional<Hadamard> hadamard{};
+  // Optional 0-based decoder layer indices after which additive per-layer
+  // visual residuals (DeepStack, e.g. [0, 1, 2] for Qwen3-Omni / Qwen3-VL)
+  // are added to the stream at media-span positions. Sorted, unique; serialized
+  // in canonical JSON only when non-empty.
+  std::vector<std::uint32_t> inject_layers{};
   bool operator==(const Stage&) const = default;
 };
 

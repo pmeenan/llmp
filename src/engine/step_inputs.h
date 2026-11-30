@@ -39,6 +39,12 @@ std::expected<void, std::string> WriteEmbedRows(
 std::expected<void, std::string> WriteSpanEnds(const planner::Segment& segment,
                                                std::span<const RowSpan> spans,
                                                std::span<std::byte> out);
+// Joined additive per-layer injected rows (kernels::InputKind::kLayerEmbeds,
+// F32 [width, total_rows]): copies slice `layer_index` of each segment's
+// injected rows into its prompt positions, leaving all other rows zero.
+std::expected<void, std::string> WriteLayerEmbeds(
+    const planner::StepShape& shape, std::span<const std::span<const InjectedRows>> injected,
+    std::uint32_t layer_index, std::span<std::byte> out);
 
 // A positions input (kernels::InputKind::kPositions): its `sections` copies
 // one after another, each the rows of its segment (or, joined, of every

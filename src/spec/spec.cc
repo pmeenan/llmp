@@ -342,6 +342,15 @@ void WriteStage(std::string& out, const Stage& s) {
     }
     out += '}';
   }
+  if (!s.inject_layers.empty()) {
+    Key(out, "inject_layers", first);
+    out += '[';
+    for (std::size_t i = 0; i < s.inject_layers.size(); ++i) {
+      out += i > 0 ? "," : "";
+      out += std::to_string(s.inject_layers[i]);
+    }
+    out += ']';
+  }
   Key(out, "layers", first);
   out += '[';
   for (std::size_t l = 0; l < s.layers.size(); ++l) {
@@ -685,8 +694,8 @@ std::expected<Stage, std::string> ReadStage(json::Value v, const std::string& wh
   if (auto k = Keys(v, where,
                     {"artifact", "context", "folds", "heads", "layers", "name", "reads", "role",
                      "side", "stream", "taps"},
-                    {"drafting", "embedding", "exports", "hadamard", "links", "sampling",
-                     "scalar_bindings"});
+                    {"drafting", "embedding", "exports", "hadamard", "inject_layers", "links",
+                     "sampling", "scalar_bindings"});
       !k) {
     return std::unexpected(k.error());
   }
@@ -751,6 +760,15 @@ std::expected<Stage, std::string> ReadStage(json::Value v, const std::string& wh
       }
     }
     s.hadamard = std::move(h);
+  }
+  if (const auto iv = v.find("inject_layers")) {
+    const std::string at = where + ".inject_layers";
+    LLMP_SPEC_TRY(arr, Array(*iv, at, 8));
+    s.inject_layers.reserve(arr->size());
+    for (std::size_t i = 0; i < arr->size(); ++i) {
+      LLMP_SPEC_TRY(layer, Unsigned(arr->at(i), std::format("{}[{}]", at, i), kMaxLayers));
+      s.inject_layers.push_back(static_cast<std::uint32_t>(*layer));
+    }
   }
   if (const auto draft = v.find("drafting")) {
     const std::string at = where + ".drafting";
@@ -1244,6 +1262,15 @@ Status CheckStage(const ModelSpec& spec, const Stage& s, const std::string& wher
       }
     }
   }
+  if (!s.inject_layers.empty()) {
+    const std::string at = where + ".inject_layers";
+    if (s.inject_layers.size() > 8) return Refuse(at, "exceeds 8 injection layers");
+    for (std::size_t i = 0; i < s.inject_layers.size(); ++i) {
+      if (s.inject_layers[i] >= s.layers.size()) return Refuse(at, "layer index out of range");
+      if (i > 0 && s.inject_layers[i] <= s.inject_layers[i - 1])
+        return Refuse(at, "must be strictly ascending");
+    }
+  }
   if (s.hadamard) {
     const Hadamard& h = *s.hadamard;
     const std::string at = where + ".hadamard";
@@ -1385,6 +1412,7 @@ void Canonicalize(ModelSpec& spec) {
       return std::tuple<std::string_view, ReadKind, std::string_view>(r.stage, r.kind, r.name);
     });
     std::ranges::sort(s.folds);
+    std::ranges::sort(s.inject_layers);
     if (auto& hd = s.hadamard) {
       std::ranges::sort(hd->weights);
       std::ranges::sort(hd->inverse);

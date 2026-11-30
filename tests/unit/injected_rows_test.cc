@@ -492,4 +492,78 @@ TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
   }
 }
 
+TEST(InjectedRowsTest, MidLayerDeepStackInjectionBuildsInputsStagesAndSplitsAcrossChunks) {
+  auto values = fam::Gemma3Values(fam::Gemma3_4BQat());
+  ASSERT_TRUE(values.has_value());
+  const auto source = llmp::test_support::Gemma3Source();
+  auto spec = llmp::spec::Synthesize(llmp::spec::mappings::Gemma3Mapping(), source, *values);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  spec->stages[0].inject_layers = {0, 1, 2};
+  ASSERT_TRUE(llmp::spec::Validate(*spec));
+  const auto layout = llmp::test_support::StageLayoutUniform(*spec, 0, 4096, 512, 2ULL << 20U);
+  ASSERT_TRUE(layout.has_value());
+  const co::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+
+  pl::StepShape shape{
+      .segments = {{.slot = 0, .rows = 8, .past = 0, .read_cells = 512, .outputs = 1, .embeds = true},
+                   {.slot = 1, .rows = 4, .past = 0, .read_cells = 512, .outputs = 1}}};
+  auto step = co::BuildStep(*spec, 0, shape, bindings);
+  ASSERT_TRUE(step.has_value()) << step.error();
+  EXPECT_EQ(Inputs(*step, co::InputKind::kLayerEmbeds), 3U);
+  std::vector<std::uint16_t> comps;
+  for (const auto& in : step->inputs) {
+    if (in.kind == co::InputKind::kLayerEmbeds) {
+      EXPECT_EQ(in.segment, ir::kJoinedSegment);
+      comps.push_back(in.component);
+    }
+  }
+  EXPECT_EQ(comps, (std::vector<std::uint16_t>{0, 1, 2}));
+
+  // Without embeds: zero kLayerEmbeds inputs.
+  shape.segments[0].embeds = false;
+  auto plain = co::BuildStep(*spec, 0, shape, bindings);
+  ASSERT_TRUE(plain.has_value()) << plain.error();
+  EXPECT_EQ(Inputs(*plain, co::InputKind::kLayerEmbeds), 0U);
+  EXPECT_EQ(Count(plain->graph, ir::Op::kAdd) + 3U, Count(step->graph, ir::Op::kAdd));
+
+  // Staging and chunk splitting with SpansWithin + InjectedRowsPart.
+  shape.segments[0].embeds = true;
+  constexpr std::size_t kWidth = 4;
+  std::vector<float> main_v(3 * kWidth, 1.0F);
+  std::vector<float> ds0(3 * kWidth), ds1(3 * kWidth), ds2(3 * kWidth);
+  for (std::size_t i = 0; i < 3 * kWidth; ++i) {
+    ds0[i] = 10.0F + static_cast<float>(i);
+    ds1[i] = 20.0F + static_cast<float>(i);
+    ds2[i] = 30.0F + static_cast<float>(i);
+  }
+  en::InjectedRows span{.first = 2, .rows = 3, .values = main_v, .layer_count = 3};
+  span.layer_values[0] = ds0;
+  span.layer_values[1] = ds1;
+  span.layer_values[2] = ds2;
+
+  // Split across chunk [3, 8) -> rows [3, 5) of segment (offset 1, rows 2).
+  std::vector<en::InjectedRows> chunk_spans;
+  en::SpansWithin(std::span<const en::InjectedRows>(&span, 1), 3, 5, chunk_spans,
+                  &en::InjectedRowsPart);
+  ASSERT_EQ(chunk_spans.size(), 1U);
+  EXPECT_EQ(chunk_spans[0].first, 0U);
+  EXPECT_EQ(chunk_spans[0].rows, 2U);
+  EXPECT_EQ(chunk_spans[0].layer_count, 3U);
+  EXPECT_EQ(chunk_spans[0].layer_values[0].front(), ds0[kWidth]);
+  EXPECT_EQ(chunk_spans[0].layer_values[2].back(), ds2.back());
+
+  // WriteLayerEmbeds into joined [kWidth, 12] (seg0: 8 rows, seg1: 4 rows).
+  const std::array<std::span<const en::InjectedRows>, 2> per_seg{
+      std::span<const en::InjectedRows>(&span, 1), {}};
+  std::vector<float> staged(12 * kWidth, -1.0F);
+  ASSERT_TRUE(en::step_inputs::WriteLayerEmbeds(
+      shape, per_seg, 1, std::as_writable_bytes(std::span(staged))));
+  for (std::size_t r = 0; r < 12; ++r) {
+    for (std::size_t c = 0; c < kWidth; ++c) {
+      const float expected = (r >= 2 && r < 5) ? ds1[((r - 2) * kWidth) + c] : 0.0F;
+      EXPECT_EQ(staged[(r * kWidth) + c], expected) << "row " << r << " col " << c;
+    }
+  }
+}
+
 }  // namespace

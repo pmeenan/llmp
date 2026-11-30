@@ -15,6 +15,7 @@
 #define LLMP_ENGINE_INJECTED_ROWS_H_
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -39,11 +40,19 @@ struct RowSpan {
 // NOLINTBEGIN(readability-redundant-member-init)
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
 // callers using designated initializers.
+// Maximum per-layer additive residual slices (DeepStack) carried per span.
+inline constexpr std::size_t kMaxLayerInject = 8;
+
 struct InjectedRows {
   std::uint32_t first = 0, rows = 0;
   std::span<const float> values{};
   std::uint64_t device = 0, device_bytes = 0;
   int owner = 0;
+  // Optional per-layer additive residuals (DeepStack): slice k holds F32
+  // [width, rows] (row-major by row), added to the stream after the k-th
+  // configured injection layer (stage.inject_layers[k]).
+  std::array<std::span<const float>, kMaxLayerInject> layer_values{};
+  std::uint8_t layer_count = 0;
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -89,9 +98,19 @@ inline InjectedRows InjectedRowsPart(const InjectedRows& s, std::uint32_t first,
             .owner = s.owner};
   }
   const std::size_t width = s.values.size() / s.rows;
-  return {.first = first,
-          .rows = rows,
-          .values = s.values.subspan(std::size_t{offset} * width, std::size_t{rows} * width)};
+  const std::uint8_t count = std::min<std::uint8_t>(s.layer_count, kMaxLayerInject);
+  InjectedRows part{
+      .first = first,
+      .rows = rows,
+      .values = s.values.subspan(std::size_t{offset} * width, std::size_t{rows} * width),
+      .layer_count = count};
+  for (std::uint8_t k = 0; k < count; ++k) {
+    if (!s.layer_values[k].empty()) {
+      part.layer_values[k] =
+          s.layer_values[k].subspan(std::size_t{offset} * width, std::size_t{rows} * width);
+    }
+  }
+  return part;
 }
 
 // Multi-section rotary positions (M-RoPE: Qwen2-VL's, Qwen3-VL's and the

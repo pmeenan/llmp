@@ -1403,9 +1403,11 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
         break;
       case co::InputKind::kEmbeds:
       case co::InputKind::kEmbedRows:
-      case co::InputKind::kSpanEnds: {
+      case co::InputKind::kSpanEnds:
+      case co::InputKind::kLayerEmbeds: {
         // Injected rows and their spans: staged from the segment's work.
-        const bool joined = input.kind == co::InputKind::kEmbedRows;
+        const bool joined =
+            input.kind == co::InputKind::kEmbedRows || input.kind == co::InputKind::kLayerEmbeds;
         const auto rows = [&]() -> std::uint32_t {
           if (joined) return in_.token->shape.rows();
           if (input.segment < in_.token->shape.segments.size()) {
@@ -1413,16 +1415,21 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
           }
           return 0U;
         }();
-        const bool values = input.kind == co::InputKind::kEmbeds;
+        const bool values =
+            input.kind == co::InputKind::kEmbeds || input.kind == co::InputKind::kLayerEmbeds;
         if ((joined != (input.segment == ir::kJoinedSegment)) || rows == 0 ||
             d.format.encoding != (values ? Encoding::kF32 : Encoding::kI32) ||
             d.shape().ne != (values ? ir::ShapeOf({d.ne(0), rows}) : ir::ShapeOf({rows})).ne)
           return Refused("an injected rows input disagrees with its segment's rows");
-        slot.kind = InputKind::kSpanEnds;
-        if (values) {
+        if (input.kind == co::InputKind::kLayerEmbeds) {
+          slot.kind = InputKind::kLayerEmbeds;
+          slot.component = input.component;
+        } else if (values) {
           slot.kind = InputKind::kEmbeds;
         } else if (joined) {
           slot.kind = InputKind::kEmbedRows;
+        } else {
+          slot.kind = InputKind::kSpanEnds;
         }
         break;
       }

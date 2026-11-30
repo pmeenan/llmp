@@ -398,15 +398,20 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   if (row == 0 || row % sizeof(float) != 0)
     return Error("this model was not set up for injected rows (no such shape was measured)");
   const auto width = static_cast<std::size_t>(row / sizeof(float));
+  const std::size_t ds_count = model_.runner_->layer_embeds_count();
   std::uint64_t end = 0;
   for (const PromptMedia& m : media) {
     if (m.rows == 0 || m.first < end || std::uint64_t{m.first} + m.rows > tokens.size())
       return Error("a media prompt's rows are not sorted, disjoint spans of its tokens");
+    const std::size_t plain_values = std::size_t{m.rows} * width;
+    const std::size_t ds_values = plain_values * (1 + ds_count);
+    const bool host_ok =
+        m.values.size() == plain_values || (ds_count > 0 && m.values.size() == ds_values);
     if (m.device != 0 ? !m.values.empty() || m.device_bytes != std::uint64_t{m.rows} * row
-                      : m.values.size() != std::size_t{m.rows} * width)
+                      : !host_ok)
       return Error(
           std::format("{} media rows need {} values of width {}, given {} ({} device bytes)",
-                      m.rows, std::size_t{m.rows} * width, width, m.values.size(), m.device_bytes));
+                      m.rows, plain_values, width, m.values.size(), m.device_bytes));
     end = std::uint64_t{m.first} + m.rows;
     // The chunk holding a span is raised to it, up to the measured media
     // chunk (media_rows; D-129): only a wider span is refused.
@@ -477,12 +482,20 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   session.media_spans_.reserve(media.size());
   for (const PromptMedia& m : media) {
     MediaKeysOf(m.digest, std::span(session.tokens_).subspan(m.first, m.rows));
-    session.injected_.push_back({.first = m.first,
-                                 .rows = m.rows,
-                                 .values = m.values,
-                                 .device = m.device,
-                                 .device_bytes = m.device_bytes,
-                                 .owner = m.owner});
+    const std::size_t plain_values = std::size_t{m.rows} * width;
+    engine::InjectedRows inj{.first = m.first,
+                             .rows = m.rows,
+                             .values = m.device != 0 ? m.values : m.values.subspan(0, plain_values),
+                             .device = m.device,
+                             .device_bytes = m.device_bytes,
+                             .owner = m.owner};
+    if (m.device == 0 && ds_count > 0 && m.values.size() > plain_values) {
+      inj.layer_count = static_cast<std::uint8_t>(ds_count);
+      for (std::size_t k = 0; k < ds_count; ++k) {
+        inj.layer_values[k] = m.values.subspan((1 + k) * plain_values, plain_values);
+      }
+    }
+    session.injected_.push_back(inj);
     if (m.bidirectional) session.media_spans_.push_back({.first = m.first, .rows = m.rows});
   }
   return opened;

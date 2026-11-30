@@ -207,6 +207,16 @@ constexpr std::array kInputParams{
               .least = 0,
               .most = 16,
               .fallback = 0},
+    // Mid-layer DeepStack residual injection target decoder layer indices
+    // (e.g. [0, 1, 2] for Qwen3-Omni / Qwen3-VL): when non-empty, the
+    // encoder outputs (1 + deepstack_layers.size()) * width channels
+    // (main embeddings followed by each DeepStack slice in order). Data
+    // for serving, no device work.
+    ParamSpec{.name = "deepstack_layers",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 0,
+              .most = 1024},
 };
 constexpr std::array<std::string_view, 3> kMean{"mean_r", "mean_g", "mean_b"};
 constexpr std::array<std::string_view, 3> kStd{"std_r", "std_g", "std_b"};

@@ -102,6 +102,36 @@ std::expected<void, std::string> WriteSpanEnds(const pl::Segment& segment,
   return {};
 }
 
+std::expected<void, std::string> WriteLayerEmbeds(
+    const pl::StepShape& shape, std::span<const std::span<const InjectedRows>> injected,
+    std::uint32_t layer_index, std::span<std::byte> out) {
+  if (injected.size() != shape.segments.size()) return Error("layer injected rows of other segments");
+  const std::uint32_t total = shape.rows();
+  if (total == 0 || out.empty() || out.size() % (std::size_t{total} * sizeof(float)) != 0)
+    return Error("layer injected rows' slot does not hold the step's rows");
+  if (layer_index >= kMaxLayerInject) return Error("layer injected index exceeds kMaxLayerInject");
+  const std::size_t row_bytes = out.size() / total;
+  std::ranges::fill(out, std::byte{0});
+  std::uint32_t base = 0;
+  for (std::size_t s = 0; s < shape.segments.size(); ++s) {
+    const pl::Segment& seg = shape.segments[s];
+    if (!seg.embeds && !injected[s].empty()) return Error("layer injected rows of a plain segment");
+    if (!SortedSpans(injected[s], seg.rows))
+      return Error("layer injected rows are not sorted spans of the rows");
+    for (const InjectedRows& r : injected[s]) {
+      if (layer_index >= r.layer_count || r.layer_values[layer_index].empty()) continue;
+      if (r.layer_values[layer_index].size_bytes() != std::size_t{r.rows} * row_bytes)
+        return Error(std::format("{} layer-{} injected rows of {} bytes each hold {} bytes", r.rows,
+                                 layer_index, row_bytes,
+                                 r.layer_values[layer_index].size_bytes()));
+      std::memcpy(out.data() + (std::size_t{base + r.first} * row_bytes),
+                  r.layer_values[layer_index].data(), r.layer_values[layer_index].size_bytes());
+    }
+    base += seg.rows;
+  }
+  return {};
+}
+
 std::expected<void, std::string> WritePositions(
     const kn::InputSlot& in, const pl::StepShape& shape,
     std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out,

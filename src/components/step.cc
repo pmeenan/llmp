@@ -1320,6 +1320,17 @@ ir::TensorId StepContext::EmbedRows() {
   return embed_rows_;
 }
 
+ir::TensorId StepContext::LayerEmbeds(std::uint32_t index, std::uint64_t width) {
+  if (const auto at = layer_embeds_.find(index); at != layer_embeds_.end()) return at->second;
+  const ir::TensorId id =
+      Input(InputKind::kLayerEmbeds, ir::kJoinedSegment,
+            ir::Dense(format::Encoding::kF32, ir::ShapeOf({width, rows_})), {}, 0,
+            std::format("layer_embeds.{}", index));
+  inputs_.back().component = static_cast<std::uint16_t>(index);
+  layer_embeds_.emplace(index, id);
+  return id;
+}
+
 ir::TensorId StepContext::SpanEnds(std::size_t segment) {
   if (const auto at = span_ends_.find(segment); at != span_ends_.end()) return at->second;
   const ir::TensorId id =
@@ -2577,9 +2588,10 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   std::optional<std::pair<std::size_t, std::size_t>> narrow_at =
       head && options.narrow && !row_final_tap ? NarrowPoint(*instances, hidden && !hidden_logits)
                                                : std::nullopt;
+  const bool has_embeds = std::ranges::any_of(ctx.segments(), &SegmentRows::embeds);
   if (narrow_at) {
     for (std::size_t l = narrow_at->first; l < instances->layers.size(); ++l) {
-      if (layer_tap(l)) {
+      if (layer_tap(l) || (has_embeds && std::ranges::contains(self.inject_layers, l))) {
         narrow_at = std::nullopt;
         break;
       }
@@ -2624,6 +2636,21 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       }
       follow(flow, *out);
       narrowed = narrowed || narrow;
+    }
+    if (has_embeds && !self.inject_layers.empty()) {
+      for (std::size_t k = 0; k < self.inject_layers.size(); ++k) {
+        if (self.inject_layers[k] != l) continue;
+        if (narrowed) return Refused("a layer's injected rows after the step narrowed its rows");
+        ir::Builder& b = sb.b();
+        const std::uint64_t width = b.tensor(flow.stream).ne(0);
+        if (b.tensor(flow.stream).format.encoding != format::Encoding::kF32 ||
+            b.tensor(flow.stream).shape().ne != ir::ShapeOf({width, ctx.rows()}).ne)
+          return Refused("layer injected rows need an F32 [width, rows] stream");
+        b.SetComponent(kFrameworkComponent);
+        b.SetJoined();
+        flow.stream = b.Add(flow.stream, ctx.LayerEmbeds(static_cast<std::uint32_t>(k), width));
+        break;
+      }
     }
     for (const TapWrite& tap : *taps) {
       if (tap.tap.point == spec::TapPoint::kPostFinalNorm || tap.tap.layer != l) continue;
@@ -3421,6 +3448,7 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
     case InputKind::kEmbeds:
     case InputKind::kEmbedRows:
     case InputKind::kSpanEnds:
+    case InputKind::kLayerEmbeds:
       return Refused("injected rows and their spans are the caller's");
     case InputKind::kSideRows:
       return Refused("a side table's rows are the caller's (its source's lookup)");

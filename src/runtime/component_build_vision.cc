@@ -171,8 +171,21 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
           rows > UINT32_MAX)
         return Error("the encoder's largest geometry outputs no image's rows");
     }
-    auto contract = VisionContractOf(stage, artifact->id(), static_cast<std::uint32_t>(rows),
-                                     static_cast<std::uint32_t>(shape.channels));
+    std::uint64_t slices = 1;
+    if (!audio && !stage.layers.empty() && !stage.layers.front().components.empty()) {
+      if (const spec::Param* ds = stage.layers.front().components.front().Find("deepstack_layers");
+          ds != nullptr) {
+        if (const auto* layers = std::get_if<std::vector<std::int64_t>>(&ds->value)) {
+          slices += layers->size();
+        }
+      }
+    }
+    if (shape.channels % slices != 0)
+      return Error(std::format("the encoder's {} output channels do not divide across {} slices",
+                               shape.channels, slices));
+    const auto row_width = static_cast<std::uint32_t>(shape.channels / slices);
+    auto contract =
+        VisionContractOf(stage, artifact->id(), static_cast<std::uint32_t>(rows), row_width);
     if (!contract) return Error(contract.error());
     // A matched A/B's clip wrap in place of the spec's (S2's diagnostic).
     if (audio_wrap_clip && contract->audio) contract->audio_input.wrap_clip = *audio_wrap_clip;

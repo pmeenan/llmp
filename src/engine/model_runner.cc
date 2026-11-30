@@ -648,6 +648,10 @@ Status ModelRunner::Setup() {
         rotary_sections_ = std::max<std::uint32_t>(rotary_sections_, slot.sections);
       if (slot.kind == kn::InputKind::kBlockPositions && shape.stage == 0)
         reads_block_positions_ = true;
+      if (slot.kind == kn::InputKind::kLayerEmbeds && shape.stage == 0) {
+        layer_embeds_count_ = std::max<std::uint32_t>(
+            layer_embeds_count_, static_cast<std::uint32_t>(slot.component) + 1);
+      }
       if (slot.kind != kn::InputKind::kEmbeds || slot.segment >= shape.segments.size()) continue;
       const std::uint64_t row = slot.bytes / shape.segments[slot.segment].rows;
       if (embeds_row_bytes_ != 0 && embeds_row_bytes_ != row)

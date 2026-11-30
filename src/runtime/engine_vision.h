@@ -107,6 +107,15 @@ struct VisionContract {
   // Video as frames of this image input (slice P5; image.input's video_*
   // parameters): frames 0 when the encoder takes no video.
   chat::VideoFrameSpec video{};
+  // Mid-layer DeepStack residual injection target decoder layer indices
+  // (image.input's deepstack_layers, e.g. [0, 1, 2] for Qwen3-Omni). When
+  // non-empty, each encoded image yields (1 + deepstack_layers.size()) *
+  // rows * width floats (main embeddings followed by each DeepStack slice).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<std::uint32_t> deepstack_layers{};
+  std::uint64_t row_values() const {
+    return std::uint64_t{width} * (1 + deepstack_layers.size());
+  }
 };
 
 // The input contract, wrap texts and identity of `stage` (an encoder

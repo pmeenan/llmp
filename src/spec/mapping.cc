@@ -50,6 +50,7 @@
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_inkling.h"
+#include "spec/mappings/vision_qwen_omni.h"
 #include "spec/mappings/vision_radio.h"
 #include "spec/mappings/vision_siglip.h"
 #include "spec/mappings/kokoro.h"
@@ -193,7 +194,7 @@ const SlotRule* FindSlot(const Mapping& m, std::string_view slot) {
 
 // The pseudo-slots' parameters and their types.
 std::optional<ValueType> PseudoParam(std::string_view slot, std::string_view param) {
-  if (slot == kStageSlot && param == "context") {
+  if (slot == kStageSlot && (param == "context" || param == "inject_layer_count")) {
     return ValueType::kInt;
   }
   if (slot == kStreamSlot && (param == "width" || param == "streams")) {
@@ -1523,12 +1524,20 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
   }
   auto width = count(kStreamSlot, "width", 1, kMaxWidth, 0);
   auto streams = count(kStreamSlot, "streams", 1, kMaxStreams, 1);
+  auto inject_count = count(kStageSlot, "inject_layer_count", 0, 8, 0);
   if (!context) return std::unexpected(context.error());
   if (!width) return std::unexpected(width.error());
   if (!streams) return std::unexpected(streams.error());
+  if (!inject_count) return std::unexpected(inject_count.error());
   stage.context = static_cast<std::uint32_t>(*context);
   stage.stream.width = *width;
   stage.stream.streams = static_cast<std::uint32_t>(*streams);
+  if (*inject_count > 0) {
+    if (*inject_count > *layers) return Refuse("stage.inject_layer_count", "exceeds layer count");
+    stage.inject_layers.reserve(static_cast<std::size_t>(*inject_count));
+    for (std::uint64_t l = 0; l < *inject_count; ++l)
+      stage.inject_layers.push_back(static_cast<std::uint32_t>(l));
+  }
   auto softcap = pseudo(kHeadsSlot, "softcap");
   if (!softcap) {
     return std::unexpected(softcap.error());
@@ -1846,6 +1855,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::MiniMaxH3VaeEncoderMapping(),
       &mappings::MingTransformerMapping(), &mappings::VisionClipMapping(),
       &mappings::VisionRadioMapping(),     &mappings::VisionInklingMapping(),
+      &mappings::VisionQwenOmniMapping(),
       &mappings::AudioClipMapping(),       &mappings::AudioGemma4Mapping(),
       &mappings::NemotronHMapping(),       &mappings::GptOssMapping(),
       &mappings::Mimo2Mapping(),           &mappings::Llama4Mapping(),
