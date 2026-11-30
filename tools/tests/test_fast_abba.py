@@ -2278,6 +2278,132 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
                 rc_timeout = fa.main(base_argv + ["--resume"])
             self.assertEqual(rc_timeout, 124)
 
+    def test_zero_additional_tokens_marks_slope_invalid_not_1e9(self) -> None:
+        self.assertIsNone(fa._safe_rate(0, 0.0))
+        self.assertIsNone(fa._safe_rate(0, 0.5))
+        self.assertIsNone(fa._safe_rate(10, 0.0))
+        self.assertIsNone(fa._safe_rate(10, -0.1))
+        self.assertAlmostEqual(fa._safe_rate(10, 0.5), 20.0)
+
+        def fake_complete(api, base, model, prompt_ids, max_tokens, **_kwargs):
+            if max_tokens == 1:
+                return {"wall": 0.10, "count": 1, "tokens": [1], "margins": [1.0]}
+            if max_tokens == 16:
+                return {"wall": 0.50, "count": 8, "tokens": [1] * 8, "margins": [1.0] * 8}
+            # gen_long hits same EOS (0 additional tokens) and finishes slightly faster (delta_t <= 0).
+            return {"wall": 0.49, "count": 8, "tokens": [1] * 8, "margins": [1.0] * 8}
+
+        cfg = fa.BenchConfig(
+            model="eos-test",
+            reference="ref",
+            depths=[32],
+            cells=[],
+            prompt=32,
+            gen=16,
+            gen_long=64,
+            repeats=1,
+            skip_batch=True,
+            telemetry=False,
+        )
+        ids = _make_ids(128)
+        with unittest.mock.patch.object(fa, "complete", side_effect=fake_complete):
+            arm = fa.run_arm_workload(
+                api="llmp",
+                base="http://127.0.0.1:18080",
+                model="eos-test",
+                ids=ids,
+                cfg=cfg,
+                depths=[32],
+                arm_label="llmp_b1",
+                run_speed=True,
+                run_batch=False,
+            )
+        row = arm["speed"][0]
+        self.assertIsNone(row["decode_slope_tok_s"])
+        self.assertIn("decode_slope_invalid_reason", row)
+        metrics = fa._extract_arm_metrics(arm, use_slope=True)
+        self.assertNotIn("decode_32", metrics)
+        self.assertIn("prefill_32", metrics)
+
+    def test_resume_rejects_modified_artifact_and_composition_component(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ids_path = root / "ids.i32"
+            ids = _make_ids(512)
+            ids_path.write_bytes(struct.pack(f"<{len(ids)}i", *ids))
+            runtime_path = root / "llmp-runtime"
+            runtime_path.write_bytes(b"binary-v1")
+            ckpt_path = root / "model.gguf"
+            ckpt_path.write_bytes(b"gguf-v1")
+            store_dir = root / "store"
+            comp_dir = store_dir / "comp-a"
+            comp_dir.mkdir(parents=True)
+            (comp_dir / "manifest.json").write_text('{"format":"llmp-artifact","v":1}\n', encoding="utf-8")
+            (comp_dir / "spec.json").write_text('{"spec":"v1"}\n', encoding="utf-8")
+            art_dir = store_dir / "art-comp"
+            art_dir.mkdir(parents=True)
+            (art_dir / "manifest.json").write_text(
+                json.dumps({"format": "llmp-composition", "components": [{"role": "target", "artifact": "comp-a"}]}),
+                encoding="utf-8",
+            )
+            out_dir = root / "out"
+
+            base_argv = [
+                "--model", "test-model",
+                "--ids", str(ids_path),
+                "--out", str(out_dir),
+                "--runtime", str(runtime_path),
+                "--store", str(store_dir),
+                "--artifact", "art-comp",
+                "--ref-engine", "llama",
+                "--checkpoint", str(ckpt_path),
+                "--mode", "swap",
+                "--blocks", "1",
+                "--depths", "64",
+                "--cells", "1",
+                "--prompt", "32",
+                "--gen", "4",
+                "--gen-long", "8",
+                "--fail-fast", "0",
+                "--no-drop-caches",
+                "--no-telemetry",
+            ]
+            tracker = _OverlapTracker()
+            llmp1, ref1 = self._make_pair(tracker)
+            with unittest.mock.patch.object(
+                fa, "build_servers_from_args", return_value=(llmp1, ref1, None, None)
+            ):
+                rc1 = fa.main(base_argv)
+            self.assertEqual(rc1, 1)
+            cp = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+            orig_seal = cp["provenance"]["artifact_seal"]
+            self.assertEqual(orig_seal, fa.compute_artifact_seal(art_dir, store_dir))
+
+            # Modify component spec.json -> composition seal changes -> --resume returns 2.
+            (comp_dir / "spec.json").write_text('{"spec":"v2-changed"}\n', encoding="utf-8")
+            self.assertNotEqual(orig_seal, fa.compute_artifact_seal(art_dir, store_dir))
+            llmp2, ref2 = self._make_pair(tracker)
+            with unittest.mock.patch.object(
+                fa, "build_servers_from_args", return_value=(llmp2, ref2, None, None)
+            ):
+                rc_comp_mismatch = fa.main(base_argv + ["--resume"])
+            self.assertEqual(rc_comp_mismatch, 2)
+            self.assertEqual(llmp2.start_count, 0)
+
+            # Restore component, modify top-level manifest.json -> --resume returns 2.
+            (comp_dir / "spec.json").write_text('{"spec":"v1"}\n', encoding="utf-8")
+            (art_dir / "manifest.json").write_text(
+                json.dumps({"format": "llmp-composition", "rev": 2, "components": [{"role": "target", "artifact": "comp-a"}]}),
+                encoding="utf-8",
+            )
+            llmp3, ref3 = self._make_pair(tracker)
+            with unittest.mock.patch.object(
+                fa, "build_servers_from_args", return_value=(llmp3, ref3, None, None)
+            ):
+                rc_art_mismatch = fa.main(base_argv + ["--resume"])
+            self.assertEqual(rc_art_mismatch, 2)
+            self.assertEqual(llmp3.start_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

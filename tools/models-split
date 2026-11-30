@@ -55,6 +55,7 @@ import re
 import shlex
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 V1_IDS = REPO / "tests" / "unit" / "data" / "v1_frozen" / "v1-ids.json"
@@ -266,12 +267,30 @@ def junit_path(name: str) -> str:
     return f".cache/llmp/models-split/{name}.xml"
 
 
+def completed_suites(xml: str) -> set[str] | None:
+    """Return suite names that actually ran from CTest JUnit XML, or None if unreadable."""
+    if not xml.strip():
+        return None
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return None
+    ran: set[str] = set()
+    for tc in root.iter("testcase"):
+        name = tc.attrib.get("name")
+        status = tc.attrib.get("status", "run")
+        if name and status not in ("notrun", "disabled"):
+            ran.add(name)
+    return ran
+
+
 def summary(job: Job, tree: str) -> tuple[str, str]:
     """Waits for the job; its outcome (done, incomplete or failed) and its summary.
 
     A job that passed with skipped cases is incomplete: a skip in the models
     set means a missing checkpoint or artifact, so the set did not run whole
-    (RE-053). The cases come from the job's own JUnit file (jobs of one tree
+    (RE-053). A job whose JUnit XML is missing/malformed or omits any selected
+    suite fails. The cases come from the job's own JUnit file (jobs of one tree
     run at once, so LastTest.log is not theirs alone).
     """
     waited = wait_job(job.host, job.name)
@@ -292,11 +311,23 @@ def summary(job: Job, tree: str) -> tuple[str, str]:
     for case in skipped:
         keep.append(f"skipped: {case}" + (f" (expected: {EXPECTED_SKIPS[case]})" if case in EXPECTED_SKIPS
                                           else " (NOT EXPECTED)"))
-    ran = len(re.findall(r"<testcase ", xml))
-    if not xml:
-        keep.append("no JUnit file from this run: skips unknown")
+    completed = completed_suites(xml)
+    missing: list[str] = []
+    if completed is None:
+        keep.append("no valid JUnit file from this run: completed suites and skips unknown")
+        ran = 0
+    else:
+        missing = sorted(set(job.tests) - completed)
+        ran = len(set(job.tests) & completed)
+        if missing:
+            keep.append(f"missing selected suites ({len(missing)}): {', '.join(missing)}")
     keep.append(f"tests run: {ran} of {len(job.tests)} selected")
-    state = "failed" if waited.returncode else ("incomplete" if unexpected or not xml else "done")
+    if waited.returncode or completed is None or missing:
+        state = "failed"
+    elif unexpected:
+        state = "incomplete"
+    else:
+        state = "done"
     return state, "\n".join(keep[-200:]) or waited.stdout
 
 
@@ -344,16 +375,33 @@ def start_or_kill(jobs: list[Job], args, ctest_args: list[str]) -> bool:
 
 def measure(shares: dict[str, list[tuple]], args, ctest_args: list[str]) -> int:
     """Runs each group as its own job (spark-job serializes them) and reports host_peak_used (GiB, rounded up)."""
-    results: dict[str, tuple[str, int | None]] = {}
-
-    def run_host(host: str, share: list[tuple]) -> None:
-        # All queued at once: each declares nearly the whole host (MEASURE_MEM), so spark-job runs them one
-        # at a time and a neighbour's memory in the peak is only what fits beside 100G.
-        started = []
+    planned: dict[str, list[tuple[tuple, Job]]] = {}
+    for host, share in shares.items():
+        host_jobs: list[tuple[tuple, Job]] = []
         for family, members, total in share:
             flags = (["--gpu"] if family[0] in args.exclusive or (is_large(family) and family[3] is not None)
                      else ["--gpu-functional", "--mem", MEASURE_MEM])
             job = Job(host, f"{args.name}-{host}-{family[0]}", [family[0]], members, total, flags)
+            host_jobs.append((family, job))
+        if host_jobs:
+            planned[host] = host_jobs
+
+    if args.dry_run:
+        for host_jobs in planned.values():
+            for _, job in host_jobs:
+                print(f"{job.host}: {job.name}: {','.join(job.groups)}: {len(job.tests)} tests, about "
+                      f"{job.expected / 60:.0f} min, {' '.join(job.flags)}")
+                for name in job.tests:
+                    print(f"  {name}")
+        return 0
+
+    results: dict[str, tuple[str, int | None]] = {}
+
+    def run_host(host: str, host_jobs: list[tuple[tuple, Job]]) -> None:
+        # All queued at once: each declares nearly the whole host (MEASURE_MEM), so spark-job runs them one
+        # at a time and a neighbour's memory in the peak is only what fits beside 100G.
+        started = []
+        for family, job in host_jobs:
             try:
                 start_job(job, args, ctest_args)
                 started.append((family, job))
@@ -370,8 +418,8 @@ def measure(shares: dict[str, list[tuple]], args, ctest_args: list[str]) -> int:
                      f"job failed (exit {waited.returncode}), no JUnit")
             results[family[0]] = (state, math.ceil(peak / (1 << 30)) if peak else None)
 
-    with concurrent.futures.ThreadPoolExecutor(len(shares) or 1) as pool:
-        for fut in [pool.submit(run_host, h, sh) for h, sh in shares.items() if sh]:
+    with concurrent.futures.ThreadPoolExecutor(len(planned) or 1) as pool:
+        for fut in [pool.submit(run_host, h, host_jobs) for h, host_jobs in planned.items()]:
             fut.result()
     ok = True
     for name, (state, peak) in sorted(results.items()):

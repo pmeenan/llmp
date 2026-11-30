@@ -1494,8 +1494,7 @@ def run_arm_workload(
                         context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen}",
                     )
                     t_d1 = time.monotonic()
-                    denom = max(full["wall"] - one["wall"], 1e-9)
-                    decode_tok_s = max(full["count"] - 1, 1) / denom
+                    decode_tok_s = _safe_rate(full["count"] - 1, full["wall"] - one["wall"])
                     row: dict[str, Any] = {
                         "depth": depth,
                         "repeat": r,
@@ -1513,9 +1512,13 @@ def run_arm_workload(
                             context_label=f"{arm_label}:speed_d{depth}_r{r}_gen{cfg.gen_long}",
                         )
                         t_d1 = time.monotonic()
-                        slope_denom = max(longer["wall"] - full["wall"], 1e-9)
-                        slope_tokens = max(longer["count"] - full["count"], 1)
-                        row["decode_slope_tok_s"] = slope_tokens / slope_denom
+                        slope_dt = longer["wall"] - full["wall"]
+                        slope_dtok = longer["count"] - full["count"]
+                        row["decode_slope_tok_s"] = _safe_rate(slope_dtok, slope_dt)
+                        if row["decode_slope_tok_s"] is None:
+                            row["decode_slope_invalid_reason"] = (
+                                f"undefined slope: delta_tok={slope_dtok}, delta_t={slope_dt:.6g}s"
+                            )
                         row["gen_long_wall_s"] = longer["wall"]
                         row["tokens_long"] = longer["count"]
                     cell_windows.setdefault(f"decode_{lbl}", []).append((t_d0, t_d1))
@@ -1561,7 +1564,7 @@ def run_arm_workload(
 
                 decode_tokens = sum(max(r["count"] - 1, 0) for r in results)
                 total_tokens = sum(r["count"] for r in results)
-                decode_denom = max(wall - wall1, 1e-9)
+                batch_decode_tok_s = _safe_rate(decode_tokens, wall - wall1)
                 greedy: list[dict[str, Any]] = []
                 if solo:
                     for i, r in enumerate(results):
@@ -1582,8 +1585,8 @@ def run_arm_workload(
                         "wall_s": wall,
                         "tokens": decode_tokens,
                         "total_tokens": total_tokens,
-                        "decode_tok_s": max(decode_tokens, 1) / decode_denom,
-                        "wall_tok_s": max(total_tokens, 1) / max(wall, 1e-9),
+                        "decode_tok_s": batch_decode_tok_s,
+                        "wall_tok_s": _safe_rate(total_tokens, wall),
                         "greedy_ok": greedy_ok,
                         "greedy": greedy,
                     }
@@ -1612,18 +1615,42 @@ def run_arm_workload(
     return arm_result
 
 
+def _safe_rate(delta_tok: int, delta_t: float) -> float | None:
+    """Return delta_tok / delta_t when both are strictly positive and finite, else None."""
+    if delta_tok <= 0 or not math.isfinite(delta_t) or delta_t <= 0.0:
+        return None
+    rate = float(delta_tok) / float(delta_t)
+    return rate if math.isfinite(rate) and rate > 0.0 else None
+
+
 def _extract_arm_metrics(arm: dict[str, Any], use_slope: bool) -> dict[str, list[float]]:
     """Extract cell_name -> list of observed metric values from one arm."""
     out: dict[str, list[float]] = {}
     for row in arm["speed"]:
         lbl = depth_label(int(row["depth"]))
-        out.setdefault(f"prefill_{lbl}", []).append(float(row["prefill_tok_s"]))
+        prefill_val = row.get("prefill_tok_s")
+        if prefill_val is not None:
+            fval = float(prefill_val)
+            if math.isfinite(fval) and fval > 0.0:
+                out.setdefault(f"prefill_{lbl}", []).append(fval)
         dec_key = "decode_slope_tok_s" if (use_slope and "decode_slope_tok_s" in row) else "decode_tok_s"
-        out.setdefault(f"decode_{lbl}", []).append(float(row[dec_key]))
+        dec_val = row.get(dec_key)
+        if dec_val is not None:
+            fval = float(dec_val)
+            if math.isfinite(fval) and fval > 0.0:
+                out.setdefault(f"decode_{lbl}", []).append(fval)
     for cell_row in arm["batch"]:
         c = int(cell_row["cell"])
-        out.setdefault(f"c{c}_decode", []).append(float(cell_row["decode_tok_s"]))
-        out.setdefault(f"c{c}_wall_tok_s", []).append(float(cell_row["wall_tok_s"]))
+        dec_val = cell_row.get("decode_tok_s")
+        if dec_val is not None:
+            fval = float(dec_val)
+            if math.isfinite(fval) and fval > 0.0:
+                out.setdefault(f"c{c}_decode", []).append(fval)
+        wall_val = cell_row.get("wall_tok_s")
+        if wall_val is not None:
+            fval = float(wall_val)
+            if math.isfinite(fval) and fval > 0.0:
+                out.setdefault(f"c{c}_wall_tok_s", []).append(fval)
     return out
 
 
@@ -2303,6 +2330,8 @@ def run_abba(
     }
     if provenance:
         full_provenance.update(provenance)
+    if artifact_dir is not None and "artifact_seal" not in full_provenance:
+        full_provenance["artifact_seal"] = compute_artifact_seal(artifact_dir)
 
     completed_blocks: list[dict[str, Any]] = []
     speed_blocks: list[dict[str, Any]] = []
@@ -3664,13 +3693,71 @@ def build_servers_from_args(
     )
 
 
+def compute_artifact_seal(
+    artifact_dir: pathlib.Path,
+    store_dir: pathlib.Path | None = None,
+    *,
+    _visited: set[pathlib.Path] | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 content seal for an artifact or composition.
+
+    Captures `content.sha256`, `manifest.json`, `spec.json`, and `index.json`
+    (if present) plus recursive seals for any composition `components` listed in
+    `manifest.json`.
+    """
+    resolved = artifact_dir.resolve()
+    visited = set() if _visited is None else _visited
+    if resolved in visited:
+        return "cycle:" + str(resolved)
+    visited = visited | {resolved}
+
+    record: dict[str, Any] = {"exists": resolved.is_dir()}
+    if resolved.is_dir():
+        for fname in ("content.sha256", "manifest.json", "spec.json", "index.json"):
+            fpath = resolved / fname
+            if fpath.is_file():
+                record[fname] = sha256_file(fpath)
+        manifest_path = resolved / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                manifest = None
+            if isinstance(manifest, dict) and isinstance(manifest.get("components"), list):
+                base_store = store_dir.resolve() if store_dir is not None else resolved.parent
+                comp_seals: list[dict[str, Any]] = []
+                for comp in manifest["components"]:
+                    if not isinstance(comp, dict):
+                        continue
+                    comp_art = comp.get("artifact")
+                    if not isinstance(comp_art, str) or not comp_art:
+                        continue
+                    comp_role = str(comp.get("role") or "")
+                    comp_path = pathlib.Path(comp_art)
+                    comp_dir = comp_path if comp_path.is_dir() else (base_store / comp_art)
+                    comp_seals.append(
+                        {
+                            "role": comp_role,
+                            "artifact": comp_art,
+                            "seal": compute_artifact_seal(
+                                comp_dir, base_store, _visited=visited
+                            ),
+                        }
+                    )
+                comp_seals.sort(key=lambda item: (item["role"], item["artifact"]))
+                record["components"] = comp_seals
+
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def build_cli_provenance(
     args: argparse.Namespace,
     *,
     resolved_mode: str,
     split_phases: bool,
 ) -> dict[str, Any]:
-    """Build strict CLI-level provenance dictionary (including runtime binary SHA-256)."""
+    """Build strict CLI-level provenance dictionary (including runtime binary & artifact seals)."""
     runtime_path = args.runtime.resolve()
     if not runtime_path.is_file():
         raise ResumeProvenanceError(
@@ -3684,10 +3771,16 @@ def build_cli_provenance(
         if args.vllm_gpu_util is not None
         else (0.40 if resolved_mode == "dual" else 0.65)
     )
+    store_resolved = args.store.resolve()
+    artifact_arg_path = pathlib.Path(args.artifact)
+    artifact_dir = (
+        artifact_arg_path if artifact_arg_path.is_dir() else (store_resolved / args.artifact)
+    )
     return {
         "runtime_sha256": sha256_file(runtime_path),
         "artifact": args.artifact,
-        "store": str(args.store.resolve()),
+        "artifact_seal": compute_artifact_seal(artifact_dir, store_resolved),
+        "store": str(store_resolved),
         "ref_engine": args.ref_engine,
         "ref_image": ref_image,
         "checkpoint": str(args.checkpoint.resolve()),

@@ -203,6 +203,11 @@ endfunction()
 # above, so they build under the same toolchain and without exceptions.
 include(cmake/LlmpSources.cmake)
 llmp_sources_add()
+if(TARGET llmp_pdfium)
+  add_compile_definitions(LLMP_MODULE_PDF=1)
+else()
+  add_compile_definitions(LLMP_MODULE_PDF=0)
+endif()
 # GGML's type traits store each row decoder, declared with its block type
 # (`const block_q4_0 *`), as a ggml_to_float_t taking `const void *`, so
 # UBSan's -fsanitize=function refuses every call through them (ours in
@@ -344,7 +349,7 @@ function(llmp_model_group_labels)
   foreach(test IN LISTS ARGN)
     foreach(i RANGE ${last})
       string(JSON match GET "${json}" groups ${i} match)
-      if(match AND test MATCHES "${match}")
+      if(match STREQUAL "" OR test MATCHES "${match}")
         string(JSON name GET "${json}" groups ${i} name)
         string(JSON peak_type TYPE "${json}" groups ${i} peak_gb)
         string(JSON peak GET "${json}" groups ${i} peak_gb)

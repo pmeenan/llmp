@@ -126,12 +126,20 @@ def configured_sdk(preset: str) -> str | None:
     return None
 
 
+def normalize_modules(modules: str) -> str:
+    """Normalize comma- or semicolon-separated --modules to a CMake list."""
+    if modules in ("default", ""):
+        return modules
+    parts = [part.strip() for part in re.split(r"[,;]", modules) if part.strip()]
+    return ";".join(parts)
+
+
 def configure_args(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool,
                    modules: str = "default") -> list[str]:
     args = ["--preset", preset, f"-DLLMP_SDK={sdk.root}"]
     # Explicit either way, so a checked build's setting does not stay in the cache.
     if locked:
-        args += ["-DLLMP_REQUIRE_LOCKED_SOURCES=ON", f"-DLLMP_MODULES={modules}"]
+        args += ["-DLLMP_REQUIRE_LOCKED_SOURCES=ON", f"-DLLMP_MODULES={normalize_modules(modules)}"]
     else:
         args += ["-DLLMP_REQUIRE_LOCKED_SOURCES=OFF"]
     return args + (["--fresh"] if fresh else [])
@@ -192,7 +200,7 @@ def deploy(sdk: sdklib.Sdk, preset: str, host: str, control: str | None) -> str:
                        f"{(result.stderr or result.stdout).strip()}")
     remote_dir = result.stdout.strip().splitlines()[-1]
     excludes = [f"--exclude={pattern}" for pattern in DEPLOY_EXCLUDES]
-    run(["rsync", "-a", "--delete", "-e", shlex.join(ssh_base(control)), *excludes,
+    run(["rsync", "-a", "--copy-unsafe-links", "--delete", "-e", shlex.join(ssh_base(control)), *excludes,
          f"{local}/", f"{host}:{remote_dir}/"])
     log(f"deployed {local} to {host}:{remote_dir}")
     return remote_dir

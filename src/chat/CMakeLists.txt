@@ -26,12 +26,13 @@ if(TARGET llmp_ffmpeg)
   # The `llmp` command decodes no media (it links --as-needed, so it
   # names none of them) and carries no run path.
   target_link_options(llmp_chat INTERFACE
-      "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,llmp>>:LINKER:--enable-new-dtags,-rpath,$ORIGIN/../../lib/llmp>")
+      "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,llmp>>:LINKER:--enable-new-dtags,-rpath,$<IF:$<STREQUAL:$<TARGET_PROPERTY:NAME>,llmp-runtime>,$ORIGIN/../../lib/llmp,$ORIGIN/../../lib/llmp:$ORIGIN/../lib/llmp>>")
   get_target_property(ffmpeg_libdir llmp_ffmpeg LLMP_FFMPEG_LIBDIR)
   get_target_property(ffmpeg_sonames llmp_ffmpeg LLMP_FFMPEG_SONAMES)
   file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/lib/llmp")
+  file(RELATIVE_PATH ffmpeg_rel "${PROJECT_BINARY_DIR}/lib/llmp" "${ffmpeg_libdir}")
   foreach(soname IN LISTS ffmpeg_sonames)
-    file(CREATE_LINK "${ffmpeg_libdir}/${soname}" "${PROJECT_BINARY_DIR}/lib/llmp/${soname}" SYMBOLIC)
+    file(CREATE_LINK "${ffmpeg_rel}/${soname}" "${PROJECT_BINARY_DIR}/lib/llmp/${soname}" SYMBOLIC)
   endforeach()
   set_property(GLOBAL PROPERTY LLMP_FFMPEG_SONAMES "${ffmpeg_sonames}")
 else()

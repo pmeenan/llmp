@@ -125,6 +125,53 @@ class CellClassificationTests(unittest.TestCase):
         self.assertEqual(justified_bound.status, "parity")
         self.assertGreaterEqual(justified_bound.ci_low_one_sided, 0.995)
 
+    def test_two_identical_blocks_never_qualify_as_parity(self) -> None:
+        # Under D-142, --equiv-bound parity requires n >= 3 interleaved blocks.
+        # Two identical blocks have zero sample variance (ci_low_one_sided == 1.0),
+        # so without the n >= 3 guard they would falsely qualify as parity.
+        two_blocks = [
+            pg.BlockSample((100.0,), (100.0,)),
+            pg.BlockSample((100.0,), (100.0,)),
+        ]
+        res2 = pg.evaluate_cell(
+            name="8K_decode",
+            phase="decode",
+            metric="throughput",
+            blocks=two_blocks,
+            equiv_bound=0.01,
+        )
+        self.assertEqual(res2.status, "unresolved")
+        self.assertIn("need >= 3", res2.reason)
+
+        payload2 = {
+            "model": "two-block-test",
+            "equiv_bound": 0.01,
+            "cells": [
+                {
+                    "name": "8K_decode",
+                    "phase": "decode",
+                    "metric": "throughput",
+                    "blocks": [
+                        {"llmp": [100.0], "ref": [100.0]},
+                        {"llmp": [100.0], "ref": [100.0]},
+                    ],
+                }
+            ],
+        }
+        gate2 = pg.evaluate_gate(payload2)
+        self.assertEqual(gate2.verdict, "NOT_QUALIFIED")
+        self.assertEqual(gate2.failing_cells, ("8K_decode",))
+
+        three_blocks = two_blocks + [pg.BlockSample((100.0,), (100.0,))]
+        res3 = pg.evaluate_cell(
+            name="8K_decode",
+            phase="decode",
+            metric="throughput",
+            blocks=three_blocks,
+            equiv_bound=0.01,
+        )
+        self.assertEqual(res3.status, "parity")
+
     def test_latency_direction_inverted(self) -> None:
         # Lower latency is faster: llmp 40ms vs ref 50ms -> ratio 1.25x -> faster.
         fast_blocks = [

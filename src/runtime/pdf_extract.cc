@@ -79,6 +79,7 @@ std::shared_ptr<const chat::PdfExtractor> MakeProcessPdfExtractor(std::filesyste
 }
 
 std::optional<std::filesystem::path> LocatePdfProgram() {
+#if LLMP_MODULE_PDF
   const auto self = platform::RunningExecutablePath();
   if (!self) return std::nullopt;
   const std::filesystem::path dir = self->parent_path();
@@ -86,13 +87,16 @@ std::optional<std::filesystem::path> LocatePdfProgram() {
   for (const auto& candidate : {dir / "llmp-pdf", dir.parent_path() / "pdf" / "llmp-pdf"}) {
     if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
   }
+#endif
   return std::nullopt;
 }
 
 void InstallPdfExtractor() {
+#if LLMP_MODULE_PDF
   if (const auto program = LocatePdfProgram()) {
     chat::RegisterPdfExtractor(MakeProcessPdfExtractor(*program));
   }
+#endif
 }
 
 chat::PdfLimits DerivePdfLimits(const RequestMemory* memory, std::uint64_t input_bytes,

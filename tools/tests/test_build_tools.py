@@ -532,5 +532,30 @@ class RunTargetProcess(unittest.TestCase):
         self.assertEqual(argv[4], "cd /r/x/tests && exec env /r/x/tests/t")
 
 
+class BuildDriverFixes(unittest.TestCase):
+    SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"))
+
+    def test_configure_args_normalizes_comma_separated_modules(self):
+        self.assertEqual(build.normalize_modules("default"), "default")
+        self.assertEqual(build.normalize_modules(""), "")
+        self.assertEqual(build.normalize_modules("media,pdf"), "media;pdf")
+        self.assertEqual(build.normalize_modules("media, pdf ; extra"), "media;pdf;extra")
+        args = build.configure_args(self.SDK, "cpu", fresh=False, locked=True, modules="media,pdf")
+        self.assertIn("-DLLMP_MODULES=media;pdf", args)
+
+    def test_deploy_passes_copy_unsafe_links_to_rsync(self):
+        captured = []
+        with mock.patch.object(build.shutil, "which", return_value="/usr/bin/ok"), \
+                mock.patch.object(build.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, "/home/u/.cache/llmp/deploy/x\n", "")), \
+                mock.patch.object(build, "run", side_effect=lambda cmd, env=None: captured.append(cmd)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            remote = build.deploy(self.SDK, "cross", "spark", None)
+        self.assertEqual(remote, "/home/u/.cache/llmp/deploy/x")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][0], "rsync")
+        self.assertIn("--copy-unsafe-links", captured[0])
+
+
 if __name__ == "__main__":
     unittest.main()

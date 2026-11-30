@@ -366,7 +366,7 @@ def evaluate_cell(
     elif ci_low > 1.0:
         status = "faster"
         reason = f"reproducibly faster: 95% CI [{ci_low:.4f}x, {ci_high:.4f}x] > 1.0000x"
-    elif equiv_bound is not None and ci_low_one_sided >= (1.0 - equiv_bound):
+    elif equiv_bound is not None and n >= 3 and ci_low_one_sided >= (1.0 - equiv_bound):
         status = "parity"
         reason = (
             f"within predeclared equiv_bound={equiv_bound:.4f}: "
@@ -383,6 +383,11 @@ def evaluate_cell(
             reason = (
                 f"inconclusive near 1.0000x: 95% CI [{ci_low:.4f}x, {ci_high:.4f}x] "
                 f"spans 1.0000x with no predeclared equiv_bound{overlap_note}"
+            )
+        elif n < 3:
+            reason = (
+                f"inconclusive: only {n} paired blocks (need >= 3 interleaved blocks "
+                f"for parity under equiv_bound={equiv_bound:.4f})"
             )
         else:
             reason = (

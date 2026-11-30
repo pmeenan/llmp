@@ -127,6 +127,64 @@ class Partition(unittest.TestCase):
         self.assertEqual(split.share_timeout(600), 3600)
         self.assertEqual(split.share_timeout(3300), 7200)
 
+    def test_summary_fails_when_selected_suite_did_not_run(self):
+        job = split.Job("spark", "m-spark-dsv4", ["dsv4"],
+                        ["unit.Dsv4EngineTarget", "unit.Dsv4EngineDspark"], 60.0, ["--gpu"])
+
+        def run_summary(xml: str):
+            def fake_ssh(host, script, check=True):
+                if ".xml" in script:
+                    return mock.Mock(returncode=0, stdout=xml, stderr="")
+                return mock.Mock(returncode=0, stdout="100% tests passed, 0 tests failed out of 1\n", stderr="")
+
+            with mock.patch.object(split, "wait_job", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                    mock.patch.object(split, "job_status", return_value={"log": "/tmp/j.log"}), \
+                    mock.patch.object(split, "ssh", side_effect=fake_ssh):
+                return split.summary(job, "~/src/x")
+
+        # Missing one selected suite completely -> must fail, never "done".
+        partial_xml = '<testsuite tests="1"><testcase name="unit.Dsv4EngineTarget" status="run"/></testsuite>'
+        state, text = run_summary(partial_xml)
+        self.assertEqual(state, "failed")
+        self.assertIn("unit.Dsv4EngineDspark", text)
+
+        # Second suite present with status="notrun" -> must fail.
+        notrun_xml = ('<testsuite tests="2">'
+                      '<testcase name="unit.Dsv4EngineTarget" status="run"/>'
+                      '<testcase name="unit.Dsv4EngineDspark" status="notrun"/>'
+                      '</testsuite>')
+        state2, text2 = run_summary(notrun_xml)
+        self.assertEqual(state2, "failed")
+        self.assertIn("unit.Dsv4EngineDspark", text2)
+
+        # Both selected suites ran -> "done".
+        full_xml = ('<testsuite tests="2">'
+                    '<testcase name="unit.Dsv4EngineTarget" status="run"/>'
+                    '<testcase name="unit.Dsv4EngineDspark" status="run"/>'
+                    '</testsuite>')
+        state3, _ = run_summary(full_xml)
+        self.assertEqual(state3, "done")
+
+    def test_measure_dry_run_starts_no_jobs_and_writes_no_table(self):
+        family = dict((f[0], f) for f in split.FAMILIES)["dsv4"]
+        shares = {"spark": [(family, ["unit.Dsv4EngineTarget"], 120.0)]}
+        args = argparse.Namespace(
+            name="meas", tree="~/src/x", timeout=None,
+            exclusive=[], dry_run=True, write=True,
+        )
+        out = io.StringIO()
+        with mock.patch.object(split, "start_job") as start_job, \
+                mock.patch.object(split, "wait_job") as wait_job, \
+                mock.patch.object(pathlib.Path, "write_text") as write_text, \
+                redirect_stdout(out):
+            rc = split.measure(shares, args, [])
+        self.assertEqual(rc, 0)
+        start_job.assert_not_called()
+        wait_job.assert_not_called()
+        write_text.assert_not_called()
+        self.assertIn("meas-spark-dsv4", out.getvalue())
+        self.assertIn("unit.Dsv4EngineTarget", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
