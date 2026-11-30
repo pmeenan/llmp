@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <ctime>
 #include <format>
+#include <fstream>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -27,9 +28,11 @@
 #include "artifact/json.h"
 #include "artifact/schema.h"
 #include "base/json.h"
+#include "base/sha256.h"
 #include "import/source_mapping.h"
 #include "import/writer.h"
 #include "platform/files.h"
+#include "platform/sockets.h"
 #include "spec/image_family.h"
 #include "spec/mapping.h"
 
@@ -580,17 +583,71 @@ std::expected<fs::path, std::string> Stage(const fs::path& store, const Legacy& 
   return job;
 }
 
-// Moves a store directory into staging and removes it there, so a crash
-// never leaves a partly removed directory under an ID.
-std::expected<void, Error> Discard(const fs::path& store, const std::string& name,
-                                   std::string_view tag) {
-  const auto aside = store / ".staging" / std::format("job-{}-{}", tag, name);
+// Names directly beneath `staging` that some process still holds open or
+// mapped (matches writer.cc's HeldStagingEntries): a running server holding an
+// artifact's directory fd keeps opening weight shards beneath it until closed.
+std::set<std::string> HeldStagingEntries(const fs::path& staging) {
+  std::set<std::string> held;
+  std::error_code error;
+  const auto real = fs::canonical(staging, error);
+  if (error) return held;
+  const std::string prefix = real.string() + '/';
+  const auto take = [&](std::string_view path) {
+    for (auto at = path.find(prefix); at != std::string_view::npos;
+         at = path.find(prefix, at + 1)) {
+      auto rest = path.substr(at + prefix.size());
+      const auto end = rest.find_first_of("/ \n");
+      held.emplace(rest.substr(0, end));
+    }
+  };
+  const fs::directory_iterator end;
+  for (fs::directory_iterator process("/proc", error); !error && process != end;
+       process.increment(error)) {
+    const auto name = process->path().filename().string();
+    if (name.empty() || !std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; }))
+      continue;
+    std::error_code fd_error;
+    for (fs::directory_iterator descriptor(process->path() / "fd", fd_error);
+         !fd_error && descriptor != end; descriptor.increment(fd_error)) {
+      std::error_code link_error;
+      const auto target = fs::read_symlink(descriptor->path(), link_error);
+      if (!link_error) take(target.string());
+    }
+    std::ifstream maps(process->path() / "maps");
+    for (std::string line; std::getline(maps, line);) take(line);
+  }
+  return held;
+}
+
+fs::path UniqueAside(const fs::path& staging, std::string_view prefix) {
+  std::array<std::byte, 8> random{};
+  if (platform::FillRandom(random)) {
+    const auto suffix = base::ToHex(base::Sha256().Update(random).Finish()).substr(0, 16);
+    return staging / std::format("{}-{}", prefix, suffix);
+  }
+  return staging / std::string(prefix);
+}
+
+// Removes a retired staging directory unless a process still holds it open; if
+// held, it stays under `.staging/replaced-*` for the next StoreLock sweep.
+void RetireStagingEntry(const fs::path& staging, const fs::path& aside) {
+  if (HeldStagingEntries(staging).contains(aside.filename().string())) return;
   std::error_code error;
   fs::remove_all(aside, error);
+}
+
+// Moves a store directory into staging and retires it there, so a crash never
+// leaves a partly removed directory under an ID and a running process holding
+// an open directory fd keeps reading it until closed.
+std::expected<void, Error> Discard(const fs::path& store, const std::string& name,
+                                   std::string_view tag) {
+  const auto staging = store / ".staging";
+  const auto aside = UniqueAside(staging, std::format("replaced-{}-{}", tag, name));
   if (::rename((store / name).c_str(), aside.c_str()) != 0)
     return Bad("cannot move a dropped directory aside", name);
+  if (auto ok = SyncDirectory(staging); !ok) return ok;
   if (auto ok = SyncDirectory(store); !ok) return ok;
-  fs::remove_all(aside, error);
+  RetireStagingEntry(staging, aside);
   return {};
 }
 
@@ -660,13 +717,26 @@ Decision Decide(Planner& plan, const std::string& id, std::vector<Legacy*> group
 // Publishes first, then drops: an interruption never loses the kept content.
 std::expected<void, Error> Execute(const fs::path& store, const Decision& decision) {
   std::error_code error;
+  const auto staging = store / ".staging";
   if (decision.winner) {
     const auto& staged = decision.winner->staged;
     const auto target = store / decision.id;
+    fs::path displaced;
     if (decision.replaces) {
       auto exchanged = platform::RenameExchange(staged, target);
-      if (!exchanged) {
+      if (exchanged) {
+        // `staged` now names the displaced older directory; move it to a
+        // unique `replaced-*` entry and defer removal while any process holds it.
+        const auto aside = UniqueAside(staging, "replaced-" + decision.id);
+        if (::rename(staged.c_str(), aside.c_str()) == 0) {
+          displaced = aside;
+        } else {
+          // Leave it as a `job-*` entry for the next StoreLock sweep.
+          displaced = staged;
+        }
+      } else {
         if (exchanged.error() != std::errc::invalid_argument &&
+            exchanged.error() != std::errc::function_not_supported &&
             exchanged.error() != std::errc::operation_not_supported)
           return Bad("cannot replace an older directory of a stable ID", decision.id);
         // No exchange: a crash between leaves the ID absent and the
@@ -678,8 +748,9 @@ std::expected<void, Error> Execute(const fs::path& store, const Decision& decisi
     } else if (!platform::RenameNoReplace(staged, target)) {
       return Bad("cannot publish a resealed directory", decision.id);
     }
+    if (auto ok = SyncDirectory(staging); !ok) return ok;
     if (auto ok = SyncDirectory(store); !ok) return ok;
-    fs::remove_all(staged, error);  // the exchanged older directory, if any
+    if (!displaced.empty()) RetireStagingEntry(staging, displaced);
   }
   // Then every pre-D-138 directory of the ID goes, the winner's included:
   // its files live on as the published directory's hard links.

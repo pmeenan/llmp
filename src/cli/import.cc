@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -329,6 +330,56 @@ std::string Outcome(const import::WriteResult& result, std::FILE* err) {
   return std::format("{} {}\n", result.reused ? "verified" : "published", result.id);
 }
 
+// Records a published composition in the archive catalog when importing from
+// an archive revision (matches `finish` in ImportImpl).
+int RecordPublishedComposition(const std::optional<import::ArchiveInput>& archive,
+                               const import::WriteResult& composition,
+                               const import::Checkpoint& catalog_source, std::FILE* err) {
+  if (!archive) return kExitOk;
+  auto opened = artifact::OpenComposition(composition.path);
+  if (!opened)
+    return Failure(err, {.rule = import::Rule::kIo,
+                         .reason = "published composition could not reopen for catalog recording"});
+  if (auto recorded = import::RecordArchiveImport(*archive, catalog_source, *opened); !recorded) {
+    Print(err,
+          "llmp import: published; catalog event failed: " + recorded.error().ToString() + '\n');
+    return kExitFailure;
+  }
+  return kExitOk;
+}
+
+// When an import reads only a sidecar subset (e.g. mtp.safetensors or
+// joint_head.safetensors) from a multi-file archive variant, appends the
+// sibling variant weight files so catalog recording identifies the variant.
+void AppendArchiveVariantWeights(const import::ArchiveInput& archive,
+                                 const std::vector<import::SourceFile>& read_files,
+                                 std::vector<import::SourceFile>& out_files) {
+  std::set<std::string> rels;
+  std::error_code ec;
+  for (const auto& f : read_files) {
+    const auto resolved = std::filesystem::canonical(f.path, ec);
+    if (ec) continue;
+    const auto rel = resolved.lexically_relative(archive.revision).generic_string();
+    if (!rel.empty() && !rel.starts_with("..")) rels.insert(rel);
+  }
+  for (const auto& variant : archive.variants) {
+    const bool matches = std::ranges::any_of(variant.files, [&](const std::string& name) {
+      return (name.ends_with(".safetensors") || name.ends_with(".pth")) && rels.contains(name);
+    });
+    if (!matches) continue;
+    for (const auto& name : variant.files) {
+      if (!name.ends_with(".safetensors") && !name.ends_with(".pth")) continue;
+      if (rels.contains(name)) continue;
+      const auto entry = archive.files.find(name);
+      if (entry == archive.files.end() || !entry->second.present) continue;
+      const auto full = archive.revision / name;
+      if (!std::filesystem::is_regular_file(full, ec) || ec) continue;
+      out_files.push_back({.name = name, .path = full, .bytes = entry->second.bytes});
+      rels.insert(name);
+    }
+  }
+}
+
 // A speech pipeline (slice P6a-2g): a multi-codebook talker checkpoint's
 // talker (its own mapping), its code predictor (`--component predictor`)
 // and the codec checkpoint's decoder (`--component codec`), each imported
@@ -483,15 +534,46 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
       .variant = std::string(variant),
   });
   if (!composition) return Failure(err, composition.error());
-  return Print(out, Outcome(*composition, err)) ? 0 : kExitFailure;
+  if (!Print(out, Outcome(*composition, err))) return kExitFailure;
+  auto archive = import::FindArchiveInput(source);
+  if (!archive) return Failure(err, archive.error());
+  if (*archive) {
+    auto talker_source = import::SelectArchiveSource(**archive, source);
+    if (!talker_source) return Failure(err, talker_source.error());
+    auto talker_ckpt = import::ReadCheckpoint(*talker_source);
+    if (!talker_ckpt) return Failure(err, talker_ckpt.error());
+    import::Checkpoint catalog_source{};
+    catalog_source.components.push_back(std::move(*talker_ckpt));
+    if (import::ResolvesInside((*archive)->revision, codec)) {
+      auto codec_source = import::SelectArchiveSource(**archive, codec);
+      if (codec_source) {
+        if (auto codec_ckpt = import::ReadCheckpoint(*codec_source); codec_ckpt) {
+          std::error_code ec;
+          const bool in_variant = std::ranges::any_of(codec_ckpt->files, [&](const auto& f) {
+            const auto resolved = std::filesystem::canonical(f.path, ec);
+            if (ec) return false;
+            const auto rel = resolved.lexically_relative((*archive)->revision).generic_string();
+            return rel.ends_with(".safetensors") &&
+                   std::ranges::any_of((*archive)->variants, [&](const auto& v) {
+                     return std::ranges::contains(v.files, rel);
+                   });
+          });
+          if (in_variant) catalog_source.components.push_back(std::move(*codec_ckpt));
+        }
+      }
+    }
+    return RecordPublishedComposition(*archive, *composition, catalog_source, err);
+  }
+  return kExitOk;
 }
 
 // A Whisper checkpoint: its encoder (`--component encoder`) and decoder
 // (`--component decoder`), each imported as a component artifact, composed as a
 // two-stage speech pipeline (slice WH).
 int ImportWhisper(const std::filesystem::path& source, const std::filesystem::path& store,
-                  std::uint64_t metadata, std::string_view variant, std::FILE* out,
-                  std::FILE* err) {
+                  std::uint64_t metadata, std::string_view variant,
+                  const std::optional<import::ArchiveInput>& archive,
+                  const import::Checkpoint& input, std::FILE* out, std::FILE* err) {
   const std::string source_text = source.string();
   const std::string store_text = store.string();
   const std::string mib = std::to_string(metadata >> 20U);
@@ -571,15 +653,24 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
       .variant = std::string(variant),
   });
   if (!composition) return Failure(err, composition.error());
-  return Print(out, Outcome(*composition, err)) ? 0 : kExitFailure;
+  if (!Print(out, Outcome(*composition, err))) return kExitFailure;
+  if (archive) {
+    import::Checkpoint catalog_source{};
+    import::Checkpoint weights_part{};
+    weights_part.files = input.files;
+    catalog_source.components.push_back(std::move(weights_part));
+    return RecordPublishedComposition(archive, *composition, catalog_source, err);
+  }
+  return kExitOk;
 }
 
 // A Kokoro-82M checkpoint: predictor, acoustic, source and generator stages,
 // composed as a four-stage speech pipeline keeping config.json and voices/*.pt
 // verbatim in the composition (slice P6c).
 int ImportKokoro(const std::filesystem::path& source, const std::filesystem::path& store,
-                 std::uint64_t metadata, std::string_view variant, std::FILE* out,
-                 std::FILE* err) {
+                 std::uint64_t metadata, std::string_view variant,
+                 const std::optional<import::ArchiveInput>& archive,
+                 const import::Checkpoint& input, std::FILE* out, std::FILE* err) {
   const std::string source_text = source.string();
   const std::string store_text = store.string();
   const std::string mib = std::to_string(metadata >> 20U);
@@ -696,6 +787,12 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
         return Failure(err, ok.error());
     }
   }
+  std::vector<std::optional<base::Sha256Digest>> kept_expected;
+  if (archive) {
+    auto identities = import::ArchiveFileIdentities(*archive, kept_files);
+    if (!identities) return Failure(err, identities.error());
+    kept_expected = std::move(*identities);
+  }
   const auto& info = base::GetBuildInfo();
   const std::string build =
       info.commit.empty() ? "unknown" : std::string(info.commit) + (info.modified ? ".dirty" : "");
@@ -708,13 +805,22 @@ int ImportKokoro(const std::filesystem::path& source, const std::filesystem::pat
                      {.role = "generator", .artifact = parts[3].id, .architecture = architectures[3]},
                      {.role = "predictor", .artifact = parts[0].id, .architecture = architectures[0]},
                      {.role = "source", .artifact = parts[2].id, .architecture = architectures[2]}},
-      .files = std::move(kept_files),
-      .expected = {},
+      .files = kept_files,
+      .expected = std::move(kept_expected),
       .spec = std::move(composed),
       .variant = std::string(variant),
   });
   if (!composition) return Failure(err, composition.error());
-  return Print(out, Outcome(*composition, err)) ? 0 : kExitFailure;
+  if (!Print(out, Outcome(*composition, err))) return kExitFailure;
+  if (archive) {
+    import::Checkpoint catalog_source{};
+    catalog_source.files = std::move(kept_files);
+    import::Checkpoint weights_part{};
+    weights_part.files = input.files;
+    catalog_source.components.push_back(std::move(weights_part));
+    return RecordPublishedComposition(archive, *composition, catalog_source, err);
+  }
+  return kExitOk;
 }
 }  // namespace
 int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) {
@@ -911,6 +1017,14 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
     });
     if (!composed) return Failure(err, composed.error());
     if (!Print(out, Outcome(*written, err) + Outcome(*composed, err))) return kExitFailure;
+    if (*archive) {
+      import::Checkpoint catalog_source{};
+      import::Checkpoint head_part{};
+      head_part.files = head->files;
+      AppendArchiveVariantWeights(**archive, head->files, head_part.files);
+      catalog_source.components.push_back(std::move(head_part));
+      return RecordPublishedComposition(*archive, *composed, catalog_source, err);
+    }
     return kExitOk;
   }
   std::error_code mtp_ec;
@@ -924,16 +1038,19 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   if (!input) return Failure(err, input.error());
   std::vector<std::optional<base::Sha256Digest>> expected;
   if (*archive) {
-    auto identities = import::ArchiveIdentities(**archive, *input);
+    auto identities = inkling_dspark_sidecar ? import::ArchiveFileIdentities(**archive, input->files)
+                                             : import::ArchiveIdentities(**archive, *input);
     if (!identities) return Failure(err, identities.error());
     expected = std::move(*identities);
   }
   ScopedTempFile dspark_fold_temp;
+  bool dspark_folded = false;
   if (inkling_dspark_sidecar && opened_target.has_value() && target.has_value()) {
     auto folded = FoldDsparkMarkovHead(*opened_target, store / target_id, target->model, store,
                                        *input, dspark_fold_temp);
     if (!folded) return Failure(err, folded.error());
-    if (*folded && !expected.empty()) expected.emplace_back(std::nullopt);
+    dspark_folded = *folded;
+    if (dspark_folded && !expected.empty()) expected.emplace_back(std::nullopt);
   }
   const auto& info = base::GetBuildInfo();
   const std::string build =
@@ -1118,6 +1235,16 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
                                                 .options = plan->options(),
                                                 .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
+    if (inkling_dspark_sidecar && *archive) {
+      import::Checkpoint catalog_source{};
+      for (const auto& f : input->files) {
+        if (dspark_folded && f.name == "markov_fold.bin") continue;
+        catalog_source.files.push_back(f);
+      }
+      AppendArchiveVariantWeights(**archive, catalog_source.files, catalog_source.files);
+      const auto caller = dspark_folded ? std::optional<std::string>("markov_fold.bin") : list_name;
+      return finish(*result, catalog_source, false, true, caller);
+    }
     return finish(*result, *input, false, true, list_name);
   }
   if (!component.empty()) {
@@ -1163,11 +1290,11 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   if (target && (input->container == "safetensors" || input->container == "mlx")) return usage();
   if (input->container == "safetensors" && input->architecture == "whisper") {
     if (target || !reuse.empty()) return usage();
-    return ImportWhisper(source, store, metadata, variant, out, err);
+    return ImportWhisper(source, store, metadata, variant, *archive, *input, out, err);
   }
   if (input->container == "pytorch_zip" && input->architecture == "kokoro") {
     if (target || !reuse.empty()) return usage();
-    return ImportKokoro(source, store, metadata, variant, out, err);
+    return ImportKokoro(source, store, metadata, variant, *archive, *input, out, err);
   }
   if (allow_auto_compose && input->container == "safetensors" && input->architecture == "breeze") {
     if (target || !reuse.empty()) return usage();

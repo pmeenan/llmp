@@ -3176,6 +3176,49 @@ TEST(PytorchZipTest, ParsesSyntheticTensorAndScalar) {
   }
 }
 
+TEST(PytorchZipTest, RejectsMemoizedDictKeysExceedingStringBudget) {
+  // Decode a single 1 MiB string, memoize it, then copy it into dictionary
+  // keys 65 times (66 MiB total > 64 MiB cap) via SETITEM, SETITEMS, and DICT.
+  constexpr std::size_t kKeyBytes = std::size_t{1} << 20U;
+  constexpr std::size_t kRepeats = 65;
+  const std::string big_key(kKeyBytes, 'k');
+
+  for (const char mode : {'s', 'u', 'd'}) {
+    std::vector<std::byte> pkl;
+    AppendText(pkl, "\x80\x02");  // PROTO 2
+    if (mode == 'd') {
+      AppendText(pkl, "(");  // MARK for DICT
+    } else {
+      AppendText(pkl, "}");                   // EMPTY_DICT
+      if (mode == 'u') AppendText(pkl, "(");  // MARK for SETITEMS
+    }
+    // Push 1 MiB string once and memoize at slot 0, then pair with None.
+    AppendText(pkl, "X");  // BINUNICODE
+    Append(pkl, kKeyBytes, 4);
+    AppendText(pkl, big_key);
+    AppendText(pkl, "q");  // BINPUT 0
+    Append(pkl, 0, 1);
+    AppendText(pkl, "N");  // NONE
+    if (mode == 's') AppendText(pkl, "s");
+
+    for (std::size_t i = 1; i < kRepeats; ++i) {
+      AppendText(pkl, "h");  // BINGET 0
+      Append(pkl, 0, 1);
+      AppendText(pkl, "N");  // NONE
+      if (mode == 's') AppendText(pkl, "s");
+    }
+    if (mode == 'u') AppendText(pkl, "u");
+    if (mode == 'd') AppendText(pkl, "d");
+    AppendText(pkl, ".");
+
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", pkl}});
+    const auto ckpt = ParsePytorchZip(zip);
+    ASSERT_FALSE(ckpt.has_value()) << "mode=" << mode;
+    EXPECT_EQ(ckpt.error().rule, Rule::kBounds)
+        << "mode=" << mode << ": " << ckpt.error().ToString();
+  }
+}
+
 // A parsed tensor's dtype views a static name, never the parser's pickle
 // tree, which is gone once ParsePytorchZip returns: a later parse of a
 // different storage type, whose tree takes the freed tree's memory, leaves

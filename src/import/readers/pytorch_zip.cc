@@ -571,7 +571,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         }
         if (auto ok = ChargeItems(span / 2); !ok) return std::unexpected(ok.error());
         for (std::size_t i = mark_pos + 1; i < stack.size(); i += 2) {
-          (*dict)->dict_items().emplace_back(stack[i]->str_val(), stack[i + 1]);
+          const std::string& key_str = stack[i]->str_val();
+          if (auto ok = ChargeString(key_str.size()); !ok) return std::unexpected(ok.error());
+          (*dict)->dict_items().emplace_back(key_str, stack[i + 1]);
         }
         stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(mark_pos), stack.end());
         if (auto ok = Push(std::move(*dict)); !ok) return std::unexpected(ok.error());
@@ -586,7 +588,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "SETITEM without dict on stack", file_index);
         }
         if (auto ok = ChargeItems(1); !ok) return std::unexpected(ok.error());
-        stack.back()->dict_items().emplace_back((*key)->str_val(), *val);
+        const std::string& key_str = (*key)->str_val();
+        if (auto ok = ChargeString(key_str.size()); !ok) return std::unexpected(ok.error());
+        stack.back()->dict_items().emplace_back(key_str, *val);
         break;
       }
       case 'u': {  // SETITEMS
@@ -608,7 +612,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         }
         if (auto ok = ChargeItems(span / 2); !ok) return std::unexpected(ok.error());
         for (std::size_t i = mark_pos; i < stack.size(); i += 2) {
-          stack[dict_idx]->dict_items().emplace_back(stack[i]->str_val(), stack[i + 1]);
+          const std::string& key_str = stack[i]->str_val();
+          if (auto ok = ChargeString(key_str.size()); !ok) return std::unexpected(ok.error());
+          stack[dict_idx]->dict_items().emplace_back(key_str, stack[i + 1]);
         }
         stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(mark_pos - 1), stack.end());
         break;
@@ -897,6 +903,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (!IsAllowlistedGlobal((*mod)->str_val(), (*name)->str_val())) {
           return Fail(Rule::kUnsupported, "PyTorch pickle references a non-allowlisted global",
                       file_index);
+        }
+        if (auto ok = ChargeString((*mod)->str_val().size() + (*name)->str_val().size()); !ok) {
+          return std::unexpected(ok.error());
         }
         auto node = MakeNode(PickleValue::MakeGlobal((*mod)->str_val(), (*name)->str_val()));
         if (!node) return std::unexpected(node.error());

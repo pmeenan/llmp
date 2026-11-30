@@ -3990,5 +3990,623 @@ TEST_F(ImportWriterTest, ResealCliWritesTheMap) {
   EXPECT_EQ(doc->root().find("complete")->kind(), artifact::json::Kind::kTrue);
 }
 
+TEST_F(ImportWriterTest, ResealKeepsDisplacedArtifactOpenUntilReleased) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  const auto store = dir_ / "store";
+  // Existing stable directory at the stable ID, older than the incoming legacy
+  // directory that will replace it.
+  auto stable = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(stable);
+  Backdate(stable->path, 1'000'000'000);
+  auto earlier = artifact::Artifact::Open(stable->path);
+  ASSERT_TRUE(earlier) << test_support::Failed(earlier, &artifact::Error::ToString).value_or("");
+  ASSERT_FALSE(earlier->shards().empty());
+
+  // Newer pre-D-138 directory of the same stable ID with distinct content.
+  auto newer_written = WriteArtifact(*plan, Options("other"));
+  ASSERT_TRUE(newer_written);
+  const auto legacy = MakeLegacy(newer_written->path, [](std::string text) {
+    return Replace(text, R"("name":"llmp-import","options_sha256")",
+                   R"("name":"llmp-import-0","options_sha256")");
+  });
+  std::filesystem::rename(dir_ / "other" / legacy, store / legacy);
+  Backdate(store / legacy, 1'100'000'000);
+
+  auto report = Reseal({.store = store});
+  ASSERT_TRUE(report) << test_support::Failed(report, &Error::ToString).value_or("");
+  EXPECT_EQ(report->resealed, 1U);
+  EXPECT_FALSE(std::filesystem::exists(store / legacy));
+
+  // The newly published directory at the stable ID has the resealed content.
+  auto current = artifact::Artifact::Open(store / stable->id);
+  ASSERT_TRUE(current);
+  EXPECT_EQ(current->converter().name, "llmp-import-0");
+
+  // The already-open displaced artifact keeps opening its weight shards while
+  // held open, and stays retired in `.staging/replaced-*`.
+  EXPECT_TRUE(earlier->OpenShardForDirectRead(0))
+      << "reseal must not delete a displaced artifact while a process holds it";
+  std::size_t retired_count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(store / ".staging")) {
+    if (entry.path().filename().string().starts_with("replaced-")) ++retired_count;
+  }
+  EXPECT_GE(retired_count, 1U);
+
+  // Once released, the next StoreLock sweep reclaims the retired directory.
+  earlier = std::unexpected(artifact::Error{});
+  ASSERT_TRUE(StoreLock::Acquire(store));
+  retired_count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(store / ".staging")) {
+    if (entry.path().filename().string().starts_with("replaced-")) ++retired_count;
+  }
+  EXPECT_EQ(retired_count, 0U);
+}
+
+TEST_F(ImportWriterTest, ArchivedInklingDsparkSidecarImportsThroughCli) {
+  // Build a tiny Inkling 2 target + mtp.safetensors sidecar inside an archive
+  // whose variant includes both the target shard and mtp.safetensors.
+  const auto root = dir_ / "archive";
+  const auto revision = root / "hf/owner/inkling@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const auto store = dir_ / "store";
+
+  constexpr std::string_view kConfig = R"({
+    "dtype": "bfloat16",
+    "architectures": ["Inkling2LoopForConditionalGeneration"],
+    "model_type": "inkling2_loop",
+    "eos_token_id": 2,
+    "text_config": {
+      "model_type": "inkling2_loop_text", "model_max_length": 64, "torch_dtype": "bfloat16",
+      "hidden_size": 16, "num_hidden_layers": 24, "vocab_size": 32,
+      "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 8, "d_rel": 4,
+      "rel_extent": 16, "q_bias": false, "o_bias": false, "log_scaling_n_floor": 16,
+      "log_scaling_alpha": 0.1, "rms_norm_eps": 1e-06, "use_value_norm_no_gamma": true,
+      "qk_l2_clip_threshold": 22.6, "rel_l2_clip_threshold": 8.0,
+      "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+      "sconv_kernel_size": 4, "unpadded_vocab_size": 32, "final_logit_softcapping": 30.0,
+      "swa_head_dim": 8, "swa_num_attention_heads": 2, "swa_num_key_value_heads": 2,
+      "sliding_window_size": 16, "n_layers_per_attn_res_block": 6,
+      "attn_res_normalize_values": true, "n_routed_experts": 2, "num_experts_per_tok": 1,
+      "n_shared_experts": 0, "intermediate_size": 16, "mlp_gate_softcap": 4.0,
+      "mlp_up_softcap": 25.0, "route_scale": 8.0, "use_gate_bias": true,
+      "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 4,
+                      "is_varloop": false}
+    },
+    "mtp_config": {
+      "hidden_size": 16, "num_hidden_layers": 3, "num_attention_heads": 2,
+      "num_key_value_heads": 2, "head_dim": 8, "intermediate_size": 16,
+      "max_position_embeddings": 64, "torch_dtype": "bfloat16", "q_bias": false,
+      "o_bias": false, "rms_norm_eps": 1e-06, "rope_theta": 1000000.0,
+      "local_layer_ids": [0, 2], "sliding_window_size": 16, "block_size": 4,
+      "markov_rank": 8, "markov_head_type": "rnn_hidden", "target_layer_ids": [5, 23, 41, 48]
+    }
+  })";
+
+  std::vector<fixtures::Entry> target_entries;
+  const auto add_t = [&](std::string name, std::string dtype, std::vector<std::uint64_t> shape) {
+    target_entries.push_back(
+        fixtures::E("model.llm." + std::move(name), std::move(dtype), std::move(shape)));
+  };
+  for (int i = 0; i < 23; ++i)
+    add_t(std::format("attn_res.attn_queries.{}", i), "F32",
+          i % 6 == 4 ? std::vector<std::uint64_t>{3, 16} : std::vector<std::uint64_t>{16});
+  for (int i = 0; i < 24; ++i) add_t(std::format("attn_res.mlp_queries.{}", i), "F32", {16});
+  add_t("attn_res.output_query", "F32", {16});
+  add_t("middle_cycle_cross_pass_queries", "F32", {24, 16});
+  add_t("middle_cycle_cross_pass_kv_queries", "F32", {24, 16});
+  add_t("embed.weight", "BF16", {32, 16});
+  add_t("embed_norm.weight", "BF16", {16});
+  add_t("norm.weight", "BF16", {16});
+  add_t("unembed.weight", "BF16", {32, 16});
+  for (int l = 0; l < 24; ++l) {
+    const auto at = [&](std::string_view rest, std::string dtype, std::vector<std::uint64_t> shape) {
+      add_t(std::format("layers.{}.{}", l, rest), std::move(dtype), std::move(shape));
+    };
+    at("attn.attn_sink_proj.weight", "BF16", {2, 16});
+    at("attn.gate_attn.weight", "BF16", {16, 16});
+    at("attn.q_l2_clip.scale", "BF16", {2, 8});
+    at("attn.rel_l2_clip.scale", "BF16", {2, 4});
+    at("attn.rel_logits_proj.proj", "BF16", {4, 16});
+    at("attn.wk_dv.weight", "BF16", {16, 16});
+    at("attn.wo_ud.weight", "BF16", {16, 16});
+    at("attn.wq_du.weight", "BF16", {16, 16});
+    at("attn.wr_du.weight", "BF16", {8, 16});
+    at("attn.wv_dv.weight", "BF16", {16, 16});
+    at("attn_sconv.weight", "BF16", {16, 1, 4});
+    at("mlp_sconv.weight", "BF16", {16, 1, 4});
+    at("mlp_norm.weight", "BF16", {16});
+    at("mlp.gate.bias", "F32", {2});
+    at("mlp.gate.weight", "BF16", {2, 16});
+    if (l % 6 == 5) {
+      for (const char* kv : {"k", "v"}) {
+        at(std::format("attn.{}_sconv.static_w", kv), "BF16", {4, 16});
+        at(std::format("attn.{}_sconv.weight_proj", kv), "BF16", {8, 16});
+      }
+      for (const char* n : {"q", "k", "v"})
+        at(std::format("{}_input_norm.weight", n), "BF16", {16});
+    } else {
+      at("attn.k_sconv.weight", "BF16", {16, 1, 4});
+      at("attn.v_sconv.weight", "BF16", {16, 1, 4});
+      at("attn_norm.weight", "BF16", {16});
+    }
+    at("mlp.experts.w13.weight", "BF16", {2, 32, 16});
+    at("mlp.experts.w2.weight", "BF16", {2, 16, 16});
+    if (l >= 6 && l < 18) {
+      for (const char* c : {"attn", "k", "v", "mlp"}) {
+        at(std::format("controllers.{}.down_weight", c), "BF16", {4, 32});
+        at(std::format("controllers.{}.forget_weight", c), "BF16", {16, 4});
+        at(std::format("controllers.{}.gain_weight", c), "BF16", {16, 4});
+      }
+    }
+  }
+  const auto model_bytes = fixtures::Shard(target_entries);
+
+  std::vector<fixtures::Entry> mtp_entries;
+  const auto add_m = [&](std::string name, std::vector<std::uint64_t> shape) {
+    mtp_entries.push_back(fixtures::E(std::move(name), "BF16", std::move(shape)));
+  };
+  add_m("fuse_weight", {4, 4});
+  add_m("mask_embed", {16});
+  add_m("norm.weight", {16});
+  for (int l = 0; l < 3; ++l) {
+    const auto at = [&](std::string_view rest, std::vector<std::uint64_t> shape) {
+      add_m(std::format("layers.{}.{}", l, rest), std::move(shape));
+    };
+    at("dflare_norm.weight", {16});
+    at("input_layernorm.weight", {16});
+    at("post_attention_layernorm.weight", {16});
+    at("self_attn.q_proj.weight", {16, 16});
+    at("self_attn.k_proj.weight", {16, 16});
+    at("self_attn.v_proj.weight", {16, 16});
+    at("self_attn.o_proj.weight", {16, 16});
+    at("self_attn.q_norm.weight", {8});
+    at("self_attn.k_norm.weight", {8});
+    at("self_attn.k_proj_ctx.weight", {16, 16});
+    at("self_attn.v_proj_ctx.weight", {16, 16});
+    at("self_attn.k_norm_ctx.weight", {8});
+    at("mlp.gate_proj.weight", {16, 16});
+    at("mlp.up_proj.weight", {16, 16});
+    at("mlp.down_proj.weight", {16, 16});
+  }
+  add_m("markov_head.dflare_norm.weight", {16});
+  add_m("markov_head.markov_w1.weight", {32, 8});
+  add_m("markov_head.rnn_proj.weight", {24, 32});
+  add_m("markov_head.rnn_proj.bias", {24});
+  add_m("markov_head.hidden_out.weight", {16, 8});
+  add_m("markov_head.hidden_out.bias", {16});
+  const auto mtp_bytes = fixtures::Shard(mtp_entries);
+
+  const std::vector<std::byte> cfg_bytes(reinterpret_cast<const std::byte*>(kConfig.data()),
+                                         reinterpret_cast<const std::byte*>(kConfig.data()) +
+                                             kConfig.size());
+  Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
+  Write(revision / "config.json", cfg_bytes);
+  Write(revision / "model.safetensors", model_bytes);
+  Write(revision / "mtp.safetensors", mtp_bytes);
+  Write(revision / "llmp-archive.json",
+        std::format(
+            R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/inkling","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}},{{"path":"mtp.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"bf16","files":["model.safetensors","mtp.safetensors"]}}]}})",
+            cfg_bytes.size(), base::ToHex(base::Sha256().Update(cfg_bytes).Finish()),
+            model_bytes.size(), base::ToHex(base::Sha256().Update(model_bytes).Finish()),
+            mtp_bytes.size(), base::ToHex(base::Sha256().Update(mtp_bytes).Finish())));
+
+  // First import the target artifact using a plain (non-archive) copy so we
+  // have a valid --target ID in --store.
+  const auto plain_target = dir_ / "plain_target";
+  Write(plain_target / "config.json", cfg_bytes);
+  Write(plain_target / "model.safetensors", model_bytes);
+  const std::string store_s = store.string();
+  std::string target_id;
+  {
+    const std::string src_s = plain_target.string();
+    const std::array<std::string_view, 4> args{"import", src_s, "--store", store_s};
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    ASSERT_NE(out, nullptr);
+    ASSERT_NE(err, nullptr);
+    const int rc = cli::Run(args, out, err);
+    std::rewind(out);
+    std::rewind(err);
+    std::string out_text, err_text;
+    for (int ch = std::fgetc(out); ch != EOF; ch = std::fgetc(out))
+      out_text.push_back(static_cast<char>(ch));
+    for (int ch = std::fgetc(err); ch != EOF; ch = std::fgetc(err))
+      err_text.push_back(static_cast<char>(ch));
+    std::fclose(out);
+    std::fclose(err);
+    ASSERT_EQ(rc, cli::kExitOk) << err_text;
+    const auto sp = out_text.rfind(' ');
+    ASSERT_NE(sp, std::string::npos) << out_text;
+    target_id = out_text.substr(sp + 1, 64);
+  }
+
+  // Now import the archived Inkling DSpark sidecar through the normal CLI.
+  {
+    const std::string rev_s = revision.string();
+    const std::array<std::string_view, 8> args{"import",      rev_s,    "--store",  store_s,
+                                               "--component", "dspark", "--target", target_id};
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    ASSERT_NE(out, nullptr);
+    ASSERT_NE(err, nullptr);
+    const int rc = cli::Run(args, out, err);
+    std::rewind(err);
+    std::string err_text;
+    for (int ch = std::fgetc(err); ch != EOF; ch = std::fgetc(err))
+      err_text.push_back(static_cast<char>(ch));
+    std::fclose(out);
+    std::fclose(err);
+    ASSERT_EQ(rc, cli::kExitOk) << err_text;
+  }
+
+  // Verify the archive catalog recorded the sidecar import event.
+  std::size_t events = 0;
+  for (const auto& item : std::filesystem::directory_iterator(root / "catalog/events")) {
+    ASSERT_EQ(item.path().extension(), ".json");
+    ++events;
+  }
+  EXPECT_EQ(events, 1U);
+}
+
+TEST_F(ImportWriterTest, ArchivedWhisperCompositionRecordsCatalogEvent) {
+  const auto root = dir_ / "archive";
+  const auto revision = root / "hf/owner/whisper@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const auto store = dir_ / "store";
+
+  constexpr int kMel = 4;
+  constexpr int kD = 8;
+  constexpr int kFfn = 16;
+  constexpr int kVocab = 16;
+  constexpr int kMaxSrc = 4;
+  constexpr int kMaxTgt = 20;
+  const std::string cfg = std::format(
+      R"({{"model_type":"whisper","architectures":["WhisperForConditionalGeneration"],"activation_function":"gelu","scale_embedding":false,"d_model":{},"encoder_layers":1,"decoder_layers":1,"encoder_attention_heads":2,"decoder_attention_heads":2,"encoder_ffn_dim":{},"decoder_ffn_dim":{},"num_mel_bins":{},"max_source_positions":{},"max_target_positions":{},"vocab_size":{},"is_encoder_decoder":true}})",
+      kD, kFfn, kFfn, kMel, kMaxSrc, kMaxTgt, kVocab);
+
+  std::vector<fixtures::Entry> entries;
+  const auto add = [&](std::string name, std::vector<std::uint64_t> shape) {
+    entries.push_back(fixtures::E(std::move(name), "F32", std::move(shape)));
+  };
+  add("model.encoder.conv1.weight", {kD, kMel, 3});
+  add("model.encoder.conv1.bias", {kD});
+  add("model.encoder.conv2.weight", {kD, kD, 3});
+  add("model.encoder.conv2.bias", {kD});
+  add("model.encoder.embed_positions.weight", {kMaxSrc, kD});
+  add("model.encoder.layers.0.self_attn_layer_norm.weight", {kD});
+  add("model.encoder.layers.0.self_attn_layer_norm.bias", {kD});
+  add("model.encoder.layers.0.self_attn.q_proj.weight", {kD, kD});
+  add("model.encoder.layers.0.self_attn.q_proj.bias", {kD});
+  add("model.encoder.layers.0.self_attn.k_proj.weight", {kD, kD});
+  add("model.encoder.layers.0.self_attn.v_proj.weight", {kD, kD});
+  add("model.encoder.layers.0.self_attn.v_proj.bias", {kD});
+  add("model.encoder.layers.0.self_attn.out_proj.weight", {kD, kD});
+  add("model.encoder.layers.0.self_attn.out_proj.bias", {kD});
+  add("model.encoder.layers.0.final_layer_norm.weight", {kD});
+  add("model.encoder.layers.0.final_layer_norm.bias", {kD});
+  add("model.encoder.layers.0.fc1.weight", {kFfn, kD});
+  add("model.encoder.layers.0.fc1.bias", {kFfn});
+  add("model.encoder.layers.0.fc2.weight", {kD, kFfn});
+  add("model.encoder.layers.0.fc2.bias", {kD});
+  add("model.encoder.layer_norm.weight", {kD});
+  add("model.encoder.layer_norm.bias", {kD});
+  add("model.decoder.embed_tokens.weight", {kVocab, kD});
+  add("model.decoder.embed_positions.weight", {kMaxTgt, kD});
+  add("model.decoder.layers.0.self_attn_layer_norm.weight", {kD});
+  add("model.decoder.layers.0.self_attn_layer_norm.bias", {kD});
+  add("model.decoder.layers.0.self_attn.q_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.self_attn.q_proj.bias", {kD});
+  add("model.decoder.layers.0.self_attn.k_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.self_attn.v_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.self_attn.v_proj.bias", {kD});
+  add("model.decoder.layers.0.self_attn.out_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.self_attn.out_proj.bias", {kD});
+  add("model.decoder.layers.0.encoder_attn_layer_norm.weight", {kD});
+  add("model.decoder.layers.0.encoder_attn_layer_norm.bias", {kD});
+  add("model.decoder.layers.0.encoder_attn.q_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.encoder_attn.q_proj.bias", {kD});
+  add("model.decoder.layers.0.encoder_attn.k_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.encoder_attn.v_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.encoder_attn.v_proj.bias", {kD});
+  add("model.decoder.layers.0.encoder_attn.out_proj.weight", {kD, kD});
+  add("model.decoder.layers.0.encoder_attn.out_proj.bias", {kD});
+  add("model.decoder.layers.0.final_layer_norm.weight", {kD});
+  add("model.decoder.layers.0.final_layer_norm.bias", {kD});
+  add("model.decoder.layers.0.fc1.weight", {kFfn, kD});
+  add("model.decoder.layers.0.fc1.bias", {kFfn});
+  add("model.decoder.layers.0.fc2.weight", {kD, kFfn});
+  add("model.decoder.layers.0.fc2.bias", {kD});
+  add("model.decoder.layer_norm.weight", {kD});
+  add("model.decoder.layer_norm.bias", {kD});
+
+  const auto shard_bytes = fixtures::Shard(entries);
+  const std::vector<std::byte> cfg_bytes(reinterpret_cast<const std::byte*>(cfg.data()),
+                                         reinterpret_cast<const std::byte*>(cfg.data()) +
+                                             cfg.size());
+  Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
+  Write(revision / "config.json", cfg_bytes);
+  Write(revision / "model.safetensors", shard_bytes);
+  Write(revision / "llmp-archive.json",
+        std::format(
+            R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/whisper","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"model.safetensors","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[{{"id":"f32","files":["model.safetensors"]}}]}})",
+            cfg_bytes.size(), base::ToHex(base::Sha256().Update(cfg_bytes).Finish()),
+            shard_bytes.size(), base::ToHex(base::Sha256().Update(shard_bytes).Finish())));
+
+  const std::string rev_s = revision.string();
+  const std::string store_s = store.string();
+  const std::array<std::string_view, 4> args{"import", rev_s, "--store", store_s};
+  std::FILE* out = std::tmpfile();
+  std::FILE* err = std::tmpfile();
+  ASSERT_NE(out, nullptr);
+  ASSERT_NE(err, nullptr);
+  const int rc = cli::Run(args, out, err);
+  std::rewind(out);
+  std::rewind(err);
+  std::string out_text, err_text;
+  for (int ch = std::fgetc(out); ch != EOF; ch = std::fgetc(out))
+    out_text.push_back(static_cast<char>(ch));
+  for (int ch = std::fgetc(err); ch != EOF; ch = std::fgetc(err))
+    err_text.push_back(static_cast<char>(ch));
+  std::fclose(out);
+  std::fclose(err);
+  ASSERT_EQ(rc, cli::kExitOk) << err_text;
+
+  // The last published ID printed is the final composition; verify that the
+  // archive catalog contains a `llmp-composition` event for it.
+  bool saw_composition_event = false;
+  for (const auto& item : std::filesystem::directory_iterator(root / "catalog/events")) {
+    ASSERT_EQ(item.path().extension(), ".json");
+    auto file = OpenCheckpointFile(item.path(), 0);
+    ASSERT_TRUE(file);
+    auto text = ReadDocument(*file, 65536, 0);
+    ASSERT_TRUE(text);
+    const auto json = base::json::Parse(*text);
+    ASSERT_TRUE(json);
+    const auto body = json->root().find("body");
+    ASSERT_TRUE(body);
+    const auto art = body->find("artifact");
+    ASSERT_TRUE(art);
+    if (art->find("format")->string() == "llmp-composition") {
+      saw_composition_event = true;
+      EXPECT_EQ(body->find("variant")->string(), "f32");
+    }
+  }
+  EXPECT_TRUE(saw_composition_event) << "composition import omitted from archive catalog";
+}
+
+TEST_F(ImportWriterTest, ArchivedKokoroCompositionVerifiesConfigDigestAndRecordsCatalogEvent) {
+  // Collect every tensor name and expected shape across Kokoro's four stage
+  // recipes directly from the component definitions, then pack them into a
+  // synthetic PyTorch zip sharing one zero-filled HalfStorage.
+  std::map<std::string, std::vector<std::uint64_t>> tensor_shapes;
+  for (const std::string_view comp : {"predictor", "acoustic", "source", "generator"}) {
+    const auto* mapping = FindImportMapping("pytorch_zip", "kokoro", comp);
+    ASSERT_NE(mapping, nullptr) << comp;
+    ASSERT_NE(mapping->stage_recipe, nullptr) << comp;
+    for (const auto& step : mapping->stage_recipe->steps) {
+      ASSERT_EQ(step.kind, spec::RecipeStep::Kind::kNode);
+      const auto* node = step.node;
+      ASSERT_NE(node, nullptr);
+      const auto* def = components::Find(node->component_kind, node->version);
+      ASSERT_NE(def, nullptr) << node->component_kind;
+      spec::ComponentRef ref{.kind = std::string(node->component_kind), .version = node->version};
+      for (const auto& p : node->params) {
+        if (p.value.kind == spec::ExprKind::kText)
+          ref.params.push_back({.name = std::string(p.name), .value = std::string(p.value.name)});
+        else
+          ref.params.push_back({.name = std::string(p.name), .value = p.value.literal});
+      }
+      for (const auto& w : node->weights)
+        ref.weights.push_back({.role = std::string(w.role), .tensor = std::string(w.tensor)});
+      auto params = components::Params::Of(def->params, ref);
+      ASSERT_TRUE(params.has_value()) << node->component_kind << ": " << params.error();
+      components::Instance inst{
+          .def = def, .ref = &ref, .params = *params, .stage = {}, .site = components::Site::kLayer};
+      ASSERT_NE(def->shapes, nullptr) << node->component_kind;
+      auto shapes = def->shapes(inst);
+      ASSERT_TRUE(shapes.has_value()) << node->component_kind << ": " << shapes.error();
+      for (const auto& w : node->weights) {
+        const auto found = std::ranges::find_if(*shapes, [&](const components::RoleShape& rs) {
+          return rs.role < def->roles.size() && def->roles[rs.role].name == w.role;
+        });
+        ASSERT_NE(found, shapes->end()) << node->component_kind << "." << w.role;
+        // Convert innermost-first RoleShape to outermost-first PyTorch dims.
+        std::vector<std::uint64_t> dims;
+        for (std::uint32_t d = found->rank; d-- > 0;) dims.push_back(found->ne[d]);
+        tensor_shapes.try_emplace(std::string(w.tensor), std::move(dims));
+      }
+    }
+  }
+  ASSERT_FALSE(tensor_shapes.empty());
+
+  std::uint64_t total_elems = 0;
+  std::vector<std::uint64_t> offsets;
+  offsets.reserve(tensor_shapes.size());
+  for (const auto& [name, dims] : tensor_shapes) {
+    (void)name;
+    offsets.push_back(total_elems);
+    std::uint64_t n = 1;
+    for (const auto d : dims) n *= d;
+    total_elems += n;
+  }
+
+  // Build data.pkl referencing one HalfStorage ("0") with non-overlapping offsets.
+  std::vector<std::byte> pkl;
+  fixtures::AppendText(pkl, "\x80\x02}(");
+  bool memoized_storage = false;
+  std::size_t tensor_idx = 0;
+  for (const auto& [name, dims] : tensor_shapes) {
+    const std::uint64_t storage_offset = offsets[tensor_idx++];
+    fixtures::AppendText(pkl, "X");
+    fixtures::Append(pkl, name.size(), 4);
+    fixtures::AppendText(pkl, name);
+    fixtures::AppendText(pkl, "ctorch._utils\n_rebuild_tensor_v2\n(");
+    if (!memoized_storage) {
+      fixtures::AppendText(pkl, "(X");
+      fixtures::Append(pkl, 7, 4);
+      fixtures::AppendText(pkl, "storage");
+      fixtures::AppendText(pkl, "ctorch\nHalfStorage\n");
+      fixtures::AppendText(pkl, "X");
+      fixtures::Append(pkl, 1, 4);
+      fixtures::AppendText(pkl, "0");
+      fixtures::AppendText(pkl, "X");
+      fixtures::Append(pkl, 3, 4);
+      fixtures::AppendText(pkl, "cpu");
+      fixtures::AppendText(pkl, "J");
+      fixtures::Append(pkl, total_elems, 4);
+      fixtures::AppendText(pkl, "tQq");
+      fixtures::Append(pkl, 0, 1);
+      memoized_storage = true;
+    } else {
+      fixtures::AppendText(pkl, "h");
+      fixtures::Append(pkl, 0, 1);
+    }
+    fixtures::AppendText(pkl, "J");
+    fixtures::Append(pkl, storage_offset, 4);
+    fixtures::AppendText(pkl, "(");
+    for (const auto d : dims) {
+      fixtures::AppendText(pkl, "J");
+      fixtures::Append(pkl, d, 4);
+    }
+    fixtures::AppendText(pkl, "t(");
+    std::vector<std::uint64_t> strides(dims.size());
+    std::uint64_t stride = 1;
+    for (std::size_t d = dims.size(); d-- > 0;) {
+      strides[d] = stride;
+      stride *= dims[d];
+    }
+    for (const auto st : strides) {
+      fixtures::AppendText(pkl, "J");
+      fixtures::Append(pkl, st, 4);
+    }
+    fixtures::AppendText(pkl, "t\x89" "ccollections\nOrderedDict\n)RtR");
+  }
+  fixtures::AppendText(pkl, "u.");
+
+  auto make_zip = [](const std::vector<std::pair<std::string, std::vector<std::byte>>>& files) {
+    std::vector<std::byte> out;
+    std::vector<std::uint32_t> offsets;
+    for (const auto& [name, data] : files) {
+      offsets.push_back(static_cast<std::uint32_t>(out.size()));
+      fixtures::Append(out, 0x04034b50, 4);
+      fixtures::Append(out, 20, 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 4);
+      fixtures::Append(out, 0, 4);
+      fixtures::Append(out, data.size(), 4);
+      fixtures::Append(out, data.size(), 4);
+      fixtures::Append(out, name.size(), 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::AppendText(out, name);
+      out.insert(out.end(), data.begin(), data.end());
+    }
+    const auto cd_offset = static_cast<std::uint32_t>(out.size());
+    for (std::size_t i = 0; i < files.size(); ++i) {
+      const auto& [name, data] = files[i];
+      fixtures::Append(out, 0x02014b50, 4);
+      fixtures::Append(out, 20, 2);
+      fixtures::Append(out, 20, 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 4);
+      fixtures::Append(out, 0, 4);
+      fixtures::Append(out, data.size(), 4);
+      fixtures::Append(out, data.size(), 4);
+      fixtures::Append(out, name.size(), 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 2);
+      fixtures::Append(out, 0, 4);
+      fixtures::Append(out, offsets[i], 4);
+      fixtures::AppendText(out, name);
+    }
+    const auto cd_size = static_cast<std::uint32_t>(out.size()) - cd_offset;
+    fixtures::Append(out, 0x06054b50, 4);
+    fixtures::Append(out, 0, 2);
+    fixtures::Append(out, 0, 2);
+    fixtures::Append(out, files.size(), 2);
+    fixtures::Append(out, files.size(), 2);
+    fixtures::Append(out, cd_size, 4);
+    fixtures::Append(out, cd_offset, 4);
+    fixtures::Append(out, 0, 2);
+    return out;
+  };
+
+  std::vector<std::byte> storage_bytes(total_elems * 2, std::byte{0});
+  const auto pth_bytes = make_zip({
+      {"archive/data.pkl", pkl},
+      {"archive/data/0", storage_bytes},
+  });
+
+  const std::string good_cfg = R"({"istftnet":{"gen_istft_hop_size":5},"plbert":{"hidden_size":768}})";
+  const std::string bad_cfg  = R"({"istftnet":{"gen_istft_hop_size":6},"plbert":{"hidden_size":768}})";
+  ASSERT_EQ(good_cfg.size(), bad_cfg.size());
+
+  const auto root = dir_ / "archive";
+  const auto revision = root / "hf/owner/kokoro@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const auto store = dir_ / "store";
+  Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
+  Write(revision / "kokoro-v1_0.pth", pth_bytes);
+  Write(revision / "llmp-archive.json",
+        std::format(
+            R"({{"format":"llmp-archive-checkpoint","format_version":1,"origin":"hf","repo":"owner/kokoro","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub":{{}},"files":[{{"path":"config.json","size":{},"git_oid":null,"lfs":false,"sha256":"{}","present":true}},{{"path":"kokoro-v1_0.pth","size":{},"git_oid":null,"lfs":true,"sha256":"{}","present":true}}],"variants":[]}})",
+            good_cfg.size(), base::ToHex(base::Sha256().Update(good_cfg).Finish()),
+            pth_bytes.size(), base::ToHex(base::Sha256().Update(pth_bytes).Finish())));
+
+  // 1. Same-size corrupted config.json must be rejected by archive SHA-256 check.
+  Write(revision / "config.json", bad_cfg);
+  {
+    const std::string rev_s = revision.string(), store_s = store.string();
+    const std::array<std::string_view, 4> args{"import", rev_s, "--store", store_s};
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    ASSERT_NE(out, nullptr);
+    ASSERT_NE(err, nullptr);
+    EXPECT_EQ(cli::Run(args, out, err), cli::kExitFailure);
+    std::fclose(out);
+    std::fclose(err);
+  }
+
+  // 2. Valid config.json succeeds and records a `llmp-composition` catalog event.
+  Write(revision / "config.json", good_cfg);
+  {
+    const std::string rev_s = revision.string(), store_s = store.string();
+    const std::array<std::string_view, 4> args{"import", rev_s, "--store", store_s};
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    ASSERT_NE(out, nullptr);
+    ASSERT_NE(err, nullptr);
+    const int rc = cli::Run(args, out, err);
+    std::rewind(err);
+    std::string err_text;
+    for (int ch = std::fgetc(err); ch != EOF; ch = std::fgetc(err))
+      err_text.push_back(static_cast<char>(ch));
+    std::fclose(out);
+    std::fclose(err);
+    ASSERT_EQ(rc, cli::kExitOk) << err_text;
+  }
+
+  bool saw_composition_event = false;
+  for (const auto& item : std::filesystem::directory_iterator(root / "catalog/events")) {
+    ASSERT_EQ(item.path().extension(), ".json");
+    auto file = OpenCheckpointFile(item.path(), 0);
+    ASSERT_TRUE(file);
+    auto text = ReadDocument(*file, 65536, 0);
+    ASSERT_TRUE(text);
+    const auto json = base::json::Parse(*text);
+    ASSERT_TRUE(json);
+    const auto body = json->root().find("body");
+    ASSERT_TRUE(body);
+    const auto art = body->find("artifact");
+    ASSERT_TRUE(art);
+    if (art->find("format")->string() == "llmp-composition") {
+      saw_composition_event = true;
+      EXPECT_EQ(body->find("variant")->string(), "kokoro-v1_0.pth");
+    }
+  }
+  EXPECT_TRUE(saw_composition_event) << "kokoro composition omitted from archive catalog";
+}
+
 }  // namespace
 }  // namespace llmp::import
