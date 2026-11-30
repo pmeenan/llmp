@@ -885,7 +885,8 @@ TEST(Ltx25Serving, MatchedNoiseAndVideoGeneration) {
     EXPECT_EQ(res.error().status, 400);
   }
 
-  // 2. Matched-noise per-frame PSNR/SSIM/cosine vs independent PyTorch/diffusers oracle.
+  // 2. Matched-noise per-frame PSNR/SSIM/cosine vs independent PyTorch/diffusers oracle (T2V).
+  std::vector<std::uint8_t> t2v_got;
   if (const char* ref_rgb_env =
           std::getenv("LLMP_TEST_LTX25_REF_RGB8");  // NOLINT(concurrency-mt-unsafe)
       ref_rgb_env != nullptr && ref_rgb_env[0] != '\0') {
@@ -933,6 +934,7 @@ TEST(Ltx25Serving, MatchedNoiseAndVideoGeneration) {
     const std::size_t frame_bytes = std::size_t{width} * height * 3U;
     ASSERT_EQ(got.size(), frame_bytes * num_frames);
     ASSERT_EQ(ref.size(), got.size());
+    t2v_got = got;
 
     double min_psnr = INFINITY, min_ssim = 1.0, min_cos = 1.0;
     double sum_psnr = 0.0, sum_ssim = 0.0, sum_cos = 0.0;
@@ -993,6 +995,164 @@ TEST(Ltx25Serving, MatchedNoiseAndVideoGeneration) {
     EXPECT_GE(min_psnr, 19.0);
     EXPECT_GE(min_ssim, 0.90);
     EXPECT_GE(min_cos, 0.990);
+  }
+
+  // 2b. Raw-image I2V matched-noise oracle + /v1/videos I2V MP4 generation.
+  if (const char* i2v_img_env =
+          std::getenv("LLMP_TEST_LTX25_I2V_IMG");  // NOLINT(concurrency-mt-unsafe)
+      i2v_img_env != nullptr && i2v_img_env[0] != '\0') {
+    std::ifstream img_f(i2v_img_env, std::ios::binary);
+    ASSERT_TRUE(img_f) << "cannot open " << i2v_img_env;
+    std::vector<std::uint8_t> img_u8((std::istreambuf_iterator<char>(img_f)),
+                                     std::istreambuf_iterator<char>());
+    ASSERT_FALSE(img_u8.empty());
+
+    if (const char* i2v_ref_env =
+            std::getenv("LLMP_TEST_LTX25_I2V_REF_RGB8");  // NOLINT(concurrency-mt-unsafe)
+        i2v_ref_env != nullptr && i2v_ref_env[0] != '\0') {
+      const char* noise_env =
+          std::getenv("LLMP_TEST_LTX25_NOISE");  // NOLINT(concurrency-mt-unsafe)
+      ASSERT_NE(noise_env, nullptr);
+      auto* m = server->Find("ltx-2.5");
+      ASSERT_NE(m, nullptr);
+      auto* vid = dynamic_cast<rt::Image*>(m);
+      ASSERT_NE(vid, nullptr);
+      const fs::path out_dir = scratch / "i2v_matched_out";
+      ASSERT_TRUE(fs::create_directory(out_dir));
+      ASSERT_EQ(chmod(out_dir.c_str(), 0700), 0);
+      rt::ImageInput i2v_input{
+          .prompt = "A golden retriever running through a sunny meadow, cinematic lighting",
+          .width = width,
+          .height = height,
+          .steps = 8,
+          .num_frames = num_frames,
+          .fps = fps,
+          .noise = fs::path(noise_env),
+          .output = out_dir};
+      i2v_input.reference_images = std::span<const std::vector<std::uint8_t>>(&img_u8, 1);
+      auto prep = vid->PrepareRequest(i2v_input);
+      ASSERT_TRUE(prep) << prep.error();
+      rt::SwapParts swap_parts;
+      auto act = server->Activate(*m, swap_parts);
+      ASSERT_TRUE(act) << act.error();
+      const auto ti0 = std::chrono::steady_clock::now();
+      std::string step_out, frames_sha;
+      auto ran = server->InRequest(*m, [&]() -> llmp::engine::Status {
+        if (auto r = vid->FirstOutput(step_out); !r) return r;
+        return vid->Finish(frames_sha);
+      });
+      const auto ti1 = std::chrono::steady_clock::now();
+      ASSERT_TRUE(ran) << ran.error();
+      const double i2v_s = std::chrono::duration<double>(ti1 - ti0).count();
+
+      std::ifstream got_f(out_dir / "video.rgb8", std::ios::binary);
+      std::ifstream ref_f(i2v_ref_env, std::ios::binary);
+      ASSERT_TRUE(got_f) << "cannot open i2v video.rgb8";
+      ASSERT_TRUE(ref_f) << "cannot open " << i2v_ref_env;
+      std::vector<std::uint8_t> got((std::istreambuf_iterator<char>(got_f)),
+                                    std::istreambuf_iterator<char>());
+      std::vector<std::uint8_t> ref((std::istreambuf_iterator<char>(ref_f)),
+                                    std::istreambuf_iterator<char>());
+      const std::size_t frame_bytes = std::size_t{width} * height * 3U;
+      ASSERT_EQ(got.size(), frame_bytes * num_frames);
+      ASSERT_EQ(ref.size(), got.size());
+
+      double min_psnr = INFINITY, min_ssim = 1.0, min_cos = 1.0;
+      double sum_psnr = 0.0, sum_ssim = 0.0, sum_cos = 0.0;
+      for (std::uint32_t f = 0; f < num_frames; ++f) {
+        const std::size_t off = f * frame_bytes;
+        double sum_sq = 0.0, dot = 0.0, n_g = 0.0, n_r = 0.0, mu_g = 0.0, mu_r = 0.0;
+        for (std::size_t i = 0; i < frame_bytes; ++i) {
+          const double g = got[off + i];
+          const double r = ref[off + i];
+          const double d = g - r;
+          sum_sq += d * d;
+          dot += g * r;
+          n_g += g * g;
+          n_r += r * r;
+          mu_g += g;
+          mu_r += r;
+        }
+        mu_g /= static_cast<double>(frame_bytes);
+        mu_r /= static_cast<double>(frame_bytes);
+        double var_g = 0.0, var_r = 0.0, cov = 0.0;
+        for (std::size_t i = 0; i < frame_bytes; ++i) {
+          const double dg = got[off + i] - mu_g;
+          const double dr = ref[off + i] - mu_r;
+          var_g += dg * dg;
+          var_r += dr * dr;
+          cov += dg * dr;
+        }
+        var_g /= static_cast<double>(frame_bytes);
+        var_r /= static_cast<double>(frame_bytes);
+        cov /= static_cast<double>(frame_bytes);
+        constexpr double kC1 = (0.01 * 255.0) * (0.01 * 255.0);
+        constexpr double kC2 = (0.03 * 255.0) * (0.03 * 255.0);
+        const double ssim = ((2.0 * mu_g * mu_r + kC1) * (2.0 * cov + kC2)) /
+                            ((mu_g * mu_g + mu_r * mu_r + kC1) * (var_g + var_r + kC2));
+        const double mse = sum_sq / static_cast<double>(frame_bytes);
+        const double psnr = mse == 0.0 ? INFINITY : 10.0 * std::log10(255.0 * 255.0 / mse);
+        const double cos = dot / (std::sqrt(n_g) * std::sqrt(n_r) + 1e-12);
+        min_psnr = std::min(min_psnr, psnr);
+        min_ssim = std::min(min_ssim, ssim);
+        min_cos = std::min(min_cos, cos);
+        sum_psnr += psnr;
+        sum_ssim += ssim;
+        sum_cos += cos;
+        std::fprintf(stderr, "  I2V frame %u: PSNR=%.2f dB SSIM=%.4f cos=%.6f\n", f, psnr, ssim,
+                     cos);
+      }
+      std::fprintf(stderr,
+                   "LTX-2.5 I2V matched-noise vs PyTorch ref (%ux%ux%u @ %u fps): "
+                   "mean PSNR=%.2f dB (min=%.2f) mean SSIM=%.4f (min=%.4f) "
+                   "mean cos=%.6f (min=%.6f) time=%.3fs sha=%s\n",
+                   width, height, num_frames, fps, sum_psnr / num_frames, min_psnr,
+                   sum_ssim / num_frames, min_ssim, sum_cos / num_frames, min_cos, i2v_s,
+                   frames_sha.c_str());
+      EXPECT_GE(sum_psnr / num_frames, 20.0);
+      EXPECT_GE(min_psnr, 18.0);
+      EXPECT_GE(min_ssim, 0.90);
+      EXPECT_GE(min_cos, 0.990);
+
+      if (!t2v_got.empty()) {
+        double sum_sq = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          const double d = static_cast<double>(got[i]) - static_cast<double>(t2v_got[i]);
+          sum_sq += d * d;
+        }
+        const double div_mse = sum_sq / static_cast<double>(got.size());
+        const double div_psnr =
+            div_mse == 0.0 ? INFINITY : 10.0 * std::log10(255.0 * 255.0 / div_mse);
+        std::fprintf(stderr, "LTX-2.5 I2V vs T2V divergence: PSNR=%.2f dB (MSE=%.1f)\n", div_psnr,
+                     div_mse);
+        EXPECT_LT(div_psnr, 18.0) << "I2V output did not diverge from T2V!";
+      }
+    }
+
+    // End-to-end /v1/videos I2V MP4 generation via NodeBackend::GenerateVideo.
+    rt::api::VideoJobRequest i2v_req;
+    i2v_req.model = "ltx-2.5";
+    i2v_req.prompt = "A golden retriever running through a sunny meadow, cinematic lighting";
+    i2v_req.adjusted_width = width;
+    i2v_req.adjusted_height = height;
+    i2v_req.num_frames = num_frames;
+    i2v_req.fps = fps;
+    i2v_req.num_inference_steps = 8;
+    i2v_req.seed = 42;
+    i2v_req.image = img_u8;
+    CountingExchange ex_i2v;
+    const auto ti0 = std::chrono::steady_clock::now();
+    auto i2v_mp4 = backend.GenerateVideo(i2v_req, ex_i2v);
+    const auto ti1 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(i2v_mp4) << i2v_mp4.error().message;
+    ASSERT_GT(i2v_mp4->size(), 1024U);
+    const std::string_view sv(reinterpret_cast<const char*>(i2v_mp4->data()), i2v_mp4->size());
+    EXPECT_EQ(sv.substr(4, 4), "ftyp");
+    EXPECT_NE(sv.find("moov"), std::string_view::npos);
+    EXPECT_NE(sv.find("mdat"), std::string_view::npos);
+    std::fprintf(stderr, "LTX-2.5 /v1/videos I2V MP4 (%ux%ux%u): %zu bytes in %.3fs\n", width,
+                 height, num_frames, i2v_mp4->size(),
+                 std::chrono::duration<double>(ti1 - ti0).count());
   }
 
   // 3. End-to-end /v1/videos MP4 generation via NodeBackend::GenerateVideo.

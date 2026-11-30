@@ -1680,8 +1680,9 @@ std::expected<ImageRequest, std::string> ComponentMingImageRequest(
 
 struct Ltx25VideoGeometry {
   std::uint32_t width = 0, height = 0, num_frames = 1, fps = 24;
-  std::uint32_t lat_w = 0, lat_h = 0, lat_t = 0, lat_rows = 0;
+  std::uint32_t lat_w = 0, lat_h = 0, lat_t = 0, lat_rows = 0, frame0_rows = 0;
   std::uint32_t prompt_rows = 0, seq_len = 128, reg_count = 0;
+  bool is_i2v = false;
   std::uint64_t latent_elements = 0, rgb_bytes = 0, variable_bytes = 0;
 };
 
@@ -1706,6 +1707,16 @@ std::expected<Ltx25VideoGeometry, std::string> Ltx25GeometryOf(const ImageGenera
   const std::uint64_t rows = std::uint64_t{g.lat_t} * g.lat_h * g.lat_w;
   if (rows == 0 || rows > UINT32_MAX) return Error("LTX-2.5 latent grid overflows");
   g.lat_rows = static_cast<std::uint32_t>(rows);
+  g.frame0_rows = g.lat_h * g.lat_w;
+  if (!source.condition_images.empty()) {
+    if (source.condition_images.size() != 1U)
+      return Error("LTX-2.5 image-to-video supports exactly one reference image");
+    const auto& cond = source.condition_images.front();
+    if (cond.width != g.width || cond.height != g.height ||
+        cond.vision_rgb.size() != std::uint64_t{g.width} * g.height * 3ULL)
+      return Error("LTX-2.5 reference image dimensions differ from target video geometry");
+    g.is_i2v = true;
+  }
   g.prompt_rows = static_cast<std::uint32_t>(source.prompt.size());
   // Connector pads valid tokens to a multiple of 128 with >= 1 learnable register.
   g.seq_len = ((g.prompt_rows / 128U) + 1U) * 128U;
@@ -1717,14 +1728,18 @@ std::expected<Ltx25VideoGeometry, std::string> Ltx25GeometryOf(const ImageGenera
   if (pixels > std::uint64_t{PTRDIFF_MAX} / (3 * sizeof(float)))
     return Error("LTX-2.5 decoded frame buffer overflows");
   g.rgb_bytes = pixels * 3ULL;
-  g.variable_bytes = (2ULL * g.latent_elements * sizeof(float)) + (2ULL * g.rgb_bytes) + 65536ULL;
+  const std::uint64_t cond_bytes =
+      g.is_i2v ? (std::uint64_t{g.width} * g.height * 3ULL * sizeof(float)) : 0ULL;
+  g.variable_bytes =
+      (2ULL * g.latent_elements * sizeof(float)) + (2ULL * g.rgb_bytes) + cond_bytes + 65536ULL;
   return g;
 }
 
 base::Sha256Digest Ltx25LayoutDigest(const Ltx25VideoGeometry& g) {
   base::Sha256 layout;
-  layout.Update("llmp-ltx25-video-layout-v1");
-  const std::array shape{g.width, g.height, g.num_frames, g.prompt_rows, g.seq_len};
+  layout.Update("llmp-ltx25-video-layout-v2");
+  const std::array shape{g.width,       g.height,  g.num_frames,
+                         g.prompt_rows, g.seq_len, std::uint32_t{g.is_i2v ? 1U : 0U}};
   layout.Update(std::as_bytes(std::span(shape)));
   return layout.Finish();
 }
@@ -1742,8 +1757,8 @@ std::expected<ImageRequest, std::string> ComponentLtx25VideoRequest(
     const std::shared_ptr<en::ExecutionMetadataAllowance>& construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   if (sources.size() != 1) return Error("LTX-2.5 generates one video per staged request");
-  if (!sources.front().condition_images.empty() || sources.front().drop != 0)
-    return Error("LTX-2.5 does not support reference images or prompt drop");
+  if (sources.front().condition_images.size() > 1U || sources.front().drop != 0)
+    return Error("LTX-2.5 supports at most one reference image and no prompt drop");
   auto geom = Ltx25GeometryOf(sources.front(), settings);
   if (!geom) return Error(geom.error());
   const std::uint64_t owner_bytes =
@@ -1767,35 +1782,47 @@ std::expected<ImageRequest, std::string> ComponentLtx25VideoRequest(
   identity.Update(std::as_bytes(std::span(held->source.prompt)));
   identity.Update(std::as_bytes(std::span(held->source.noise)));
   identity.Update(std::as_bytes(std::span(&geom->fps, 1)));
+  if (geom->is_i2v) {
+    identity.Update(std::as_bytes(std::span(held->source.condition_images.front().vision_rgb)));
+  }
   out.identity = identity.Finish();
 
   // Ports:
   // 0: te_out [1, prompt_rows, 4096, 1] F32
   // 1: vid_ctx [1, seq_len, 4096, 1] F32
-  // 2: latents [1, lat_rows, 128, 1] F32 (initialized from BF16 noise, updated in-place 8x)
+  // 2: latents [1, lat_rows, 128, 1] F32 (T2V: initialized from BF16 noise;
+  //    I2V: populated by Stage 4 vae_encoder with encoded frame-0 + tail noise)
   out.ports.push_back(
       {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, geom->prompt_rows, 4096, 1})), 0, {}});
   out.ports.push_back(
       {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, geom->seq_len, 4096, 1})), 0, {}});
   auto& latent = out.ports.emplace_back(ImagePort{
       ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, geom->lat_rows, 128, 1})), 0, {}});
-  latent.initial.resize(std::size_t{geom->lat_rows} * 128U * sizeof(float));
-  for (std::uint32_t r = 0; r < geom->lat_rows; ++r) {
-    for (std::uint32_t c = 0; c < 128U; ++c) {
-      const float val = md::FromBf16(held->source.noise[(std::size_t{r} * 128U) + c]);
-      if (!std::isfinite(val)) return Error("LTX-2.5 source noise is not finite");
-      std::memcpy(latent.initial.data() + (((std::size_t{c} * geom->lat_rows) + r) * sizeof(float)),
-                  &val, sizeof(float));
+  if (!geom->is_i2v) {
+    latent.initial.resize(std::size_t{geom->lat_rows} * 128U * sizeof(float));
+    for (std::uint32_t r = 0; r < geom->lat_rows; ++r) {
+      for (std::uint32_t c = 0; c < 128U; ++c) {
+        const float val = md::FromBf16(held->source.noise[(std::size_t{r} * 128U) + c]);
+        if (!std::isfinite(val)) return Error("LTX-2.5 source noise is not finite");
+        std::memcpy(
+            latent.initial.data() + (((std::size_t{c} * geom->lat_rows) + r) * sizeof(float)), &val,
+            sizeof(float));
+      }
+    }
+  } else {
+    for (const std::uint16_t raw : held->source.noise) {
+      if (!std::isfinite(md::FromBf16(raw))) return Error("LTX-2.5 source noise is not finite");
     }
   }
 
   constexpr auto kSteps = static_cast<std::uint32_t>(md::kLtx25DistilledSigmas.size());
-  out.sequence.reserve(kSteps + 3U);
-  out.sequence.push_back({0, 0});  // text_encoder
-  out.sequence.push_back({1, 0});  // connector
+  out.sequence.reserve(kSteps + (geom->is_i2v ? 4U : 3U));
+  if (geom->is_i2v) out.sequence.push_back({4, 0});  // vae_encoder
+  out.sequence.push_back({0, 0});                    // text_encoder
+  out.sequence.push_back({1, 0});                    // connector
   for (std::uint32_t iter = 0; iter < kSteps; ++iter) out.sequence.push_back({2, iter});
-  out.sequence.push_back({3, 0});  // vae
-  out.first_output = 2;
+  out.sequence.push_back({3, 0});  // vae_decoder
+  out.first_output = geom->is_i2v ? 3U : 2U;
 
   out.fill = [held](const ImageInvocation& inv, std::size_t slot,
                     std::span<std::byte> bytes) -> Status {
@@ -1853,11 +1880,22 @@ std::expected<ImageRequest, std::string> ComponentLtx25VideoRequest(
       return Error("LTX-2.5 connector host input slot differs");
     }
     if (inv.stage == 2) {
-      if (slot == 2 && inv.iteration < kSteps && exact(256)) {
+      if (slot == 2 && inv.iteration < kSteps) {
         const float sigma = md::kLtx25DistilledSigmas[inv.iteration];
         const auto sin_vec = md::Ltx25TimestepSinusoid(256, sigma * 1000.0f);
-        std::memcpy(bytes.data(), sin_vec.data(), bytes.size());
-        return {};
+        if (!g.is_i2v && exact(256)) {
+          std::memcpy(bytes.data(), sin_vec.data(), bytes.size());
+          return {};
+        }
+        if (g.is_i2v && exact(512)) {
+          // WHCN [1, 2, 256, 1]: row 0 = noisy frames (sigma*1000), row 1 = clean frame-0 (t=0).
+          const auto sin_zero = md::Ltx25TimestepSinusoid(256, 0.0f);
+          for (std::uint32_t c = 0; c < 256U; ++c) {
+            put((std::size_t{c} * 2U) + 0U, sin_vec[c]);
+            put((std::size_t{c} * 2U) + 1U, sin_zero[c]);
+          }
+          return {};
+        }
       }
       if (slot == 3 && exact(std::uint64_t{g.lat_rows} * 4096U)) {
         const auto rope =
@@ -1865,14 +1903,42 @@ std::expected<ImageRequest, std::string> ComponentLtx25VideoRequest(
         std::memcpy(bytes.data(), rope.data(), bytes.size());
         return {};
       }
-      if (slot == 4 && inv.iteration < kSteps && exact(1)) {
+      if (slot == 4 && inv.iteration < kSteps) {
         const float s = md::kLtx25DistilledSigmas[inv.iteration];
         const float s_next =
             (inv.iteration + 1U < kSteps) ? md::kLtx25DistilledSigmas[inv.iteration + 1U] : 0.0f;
-        put(0, s_next - s);
-        return {};
+        const float dt = s_next - s;
+        if (!g.is_i2v && exact(1)) {
+          put(0, dt);
+          return {};
+        }
+        if (g.is_i2v && exact(g.lat_rows)) {
+          for (std::uint32_t r = 0; r < g.lat_rows; ++r) {
+            put(r, r < g.frame0_rows ? 0.0f : dt);
+          }
+          return {};
+        }
       }
       return Error("LTX-2.5 denoiser host input slot differs");
+    }
+    if (inv.stage == 4 && g.is_i2v) {
+      if (slot == 0 && exact(std::uint64_t{g.width} * g.height * 3U)) {
+        const auto& rgb = held->source.condition_images.front().vision_rgb;
+        std::memcpy(bytes.data(), rgb.data(), bytes.size());
+        return {};
+      }
+      const std::uint32_t tail_rows = g.lat_rows - g.frame0_rows;
+      if (slot == 1 && tail_rows > 0U && exact(std::uint64_t{tail_rows} * 128U)) {
+        for (std::uint32_t r = 0; r < tail_rows; ++r) {
+          const std::uint32_t src_r = g.frame0_rows + r;
+          for (std::uint32_t c = 0; c < 128U; ++c) {
+            const float val = md::FromBf16(held->source.noise[(std::size_t{src_r} * 128U) + c]);
+            put((std::size_t{c} * tail_rows) + r, val);
+          }
+        }
+        return {};
+      }
+      return Error("LTX-2.5 vae_encoder host input slot differs");
     }
     return Error("LTX-2.5 host input does not match stage recipe");
   };
@@ -1982,9 +2048,110 @@ std::expected<std::pair<spec::ModelSpec, spec::ModelSpec>, std::string> SplitLtx
     dit_st.links.push_back(lk);
   }
   dit_st.layers.push_back(std::move(dit_layer));
+  for (const auto& b : st.scalar_bindings) {
+    if (b.component > split_u16) {
+      dit_st.scalar_bindings.push_back(
+          {.component = static_cast<std::uint16_t>(b.component - split_u16),
+           .parameter = b.parameter,
+           .source = b.source});
+    }
+  }
   dit_st.exports = {static_cast<std::uint16_t>(flat.size() - split)};
   dit.stages.push_back(std::move(dit_st));
   return std::pair{std::move(conn), std::move(dit)};
+}
+
+std::expected<std::pair<std::optional<spec::ModelSpec>, spec::ModelSpec>, std::string>
+SplitLtx25VaeSpec(const spec::ModelSpec& stored, std::uint32_t lat_w, std::uint32_t lat_h,
+                  std::uint32_t lat_t) {
+  if (stored.stages.size() != 1) return Error("LTX-2.5 VAE spec must have one stage");
+  const auto& st = stored.stages[0];
+  std::vector<const spec::ComponentRef*> flat;
+  for (const auto& layer : st.layers)
+    for (const auto& c : layer.components) flat.push_back(&c);
+  if (flat.size() != st.links.size()) return Error("LTX-2.5 VAE spec component/link count differs");
+  std::size_t split = 0;
+  for (; split < flat.size(); ++split) {
+    if (flat[split]->kind == "reshape.spatial") break;
+  }
+  if (split >= flat.size()) return Error("LTX-2.5 VAE spec missing decoder unpack boundary");
+  if (split == 0) {
+    // Legacy decoder-only VAE artifact (T2V works; I2V requires re-import).
+    return std::pair<std::optional<spec::ModelSpec>, spec::ModelSpec>{std::nullopt, stored};
+  }
+
+  spec::ModelSpec enc{.pipeline = spec::PipelineKind::kImage};
+  spec::Stage enc_st{.name = "vae_encoder", .role = spec::StageRole::kVae, .artifact = 0};
+  enc_st.stream = st.stream;
+  enc_st.folds = st.folds;
+  spec::Layer enc_layer;
+  for (std::size_t i = 0; i < split; ++i) {
+    enc_layer.components.push_back(*flat[i]);
+    enc_st.links.push_back(st.links[i]);
+  }
+  // Flatten encoded frame-0 latent [lat_w, lat_h, 128, 1] -> [1, lat_w * lat_h, 128, 1].
+  spec::ComponentRef flatten_ref{.kind = "reshape.spatial", .version = 1};
+  flatten_ref.params.push_back(
+      {.name = "height", .value = static_cast<std::int64_t>(lat_w) * lat_h});
+  flatten_ref.params.push_back({.name = "width", .value = std::int64_t{1}});
+  enc_layer.components.push_back(std::move(flatten_ref));
+  enc_st.links.push_back(spec::GraphLink{.input = static_cast<std::uint16_t>(split)});
+  std::uint16_t enc_out = static_cast<std::uint16_t>(split + 1U);
+  if (lat_t > 1U) {
+    // Concatenate clean frame-0 latent with tail noise on host port H(0) along row axis (axis=1).
+    spec::ComponentRef cat_ref{.kind = "concat.spatial", .version = 1};
+    cat_ref.params.push_back({.name = "axis", .value = std::int64_t{1}});
+    enc_layer.components.push_back(std::move(cat_ref));
+    enc_st.links.push_back(spec::GraphLink{.input = enc_out, .auxiliary_port = std::uint16_t{0}});
+    enc_out = static_cast<std::uint16_t>(split + 2U);
+  }
+  enc_st.layers.push_back(std::move(enc_layer));
+  enc_st.exports = {enc_out};
+  enc.stages.push_back(std::move(enc_st));
+
+  spec::ModelSpec dec{.pipeline = spec::PipelineKind::kImage};
+  spec::Stage dec_st{.name = "vae", .role = spec::StageRole::kVae, .artifact = 0};
+  dec_st.stream = st.stream;
+  dec_st.folds = st.folds;
+  spec::Layer dec_layer;
+  const auto split_u16 = static_cast<std::uint16_t>(split);
+  const auto remap_val = [split_u16](std::uint16_t& v) -> Status {
+    if (v == split_u16) {
+      v = 0;
+      return {};
+    }
+    if (v > split_u16) {
+      v = static_cast<std::uint16_t>(v - split_u16);
+      return {};
+    }
+    return Error("LTX-2.5 VAE decoder references encoder internal node");
+  };
+  for (std::size_t i = split; i < flat.size(); ++i) {
+    dec_layer.components.push_back(*flat[i]);
+    spec::GraphLink lk = st.links[i];
+    if (!lk.input_port) {
+      if (auto r = remap_val(lk.input); !r) return Error(r.error());
+    }
+    if (lk.auxiliary && !lk.auxiliary_port) {
+      if (auto r = remap_val(*lk.auxiliary); !r) return Error(r.error());
+    }
+    if (lk.carry && !lk.carry_port) {
+      if (auto r = remap_val(*lk.carry); !r) return Error(r.error());
+    }
+    dec_st.links.push_back(lk);
+  }
+  dec_st.layers.push_back(std::move(dec_layer));
+  for (const auto& b : st.scalar_bindings) {
+    if (b.component > split_u16) {
+      dec_st.scalar_bindings.push_back(
+          {.component = static_cast<std::uint16_t>(b.component - split_u16),
+           .parameter = b.parameter,
+           .source = b.source});
+    }
+  }
+  dec_st.exports = {static_cast<std::uint16_t>(flat.size() - split)};
+  dec.stages.push_back(std::move(dec_st));
+  return std::pair<std::optional<spec::ModelSpec>, spec::ModelSpec>{std::move(enc), std::move(dec)};
 }
 }  // namespace
 
@@ -3040,11 +3207,11 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
   auto geom_res = Ltx25GeometryOf(request_sources.front(), settings);
   if (!geom_res) return Error(geom_res.error());
   const auto& g = *geom_res;
-  constexpr std::size_t kStageCount = 4;
+  const std::size_t stage_count = g.is_i2v ? 5U : 4U;
 
   std::uint64_t geometry_bytes = 0;
   if (__builtin_add_overflow((2 * sizeof(ImageGeometryOwner)) + (2 * sizeof(ImageGeometry)) +
-                                 (2 * kStageCount * (sizeof(ImageStage) + 256)) + 16384,
+                                 (2 * stage_count * (sizeof(ImageStage) + 256)) + 16384,
                              model->stored_spec_bytes, &geometry_bytes))
     return Error("LTX-2.5 video geometry allowance overflows");
   if (!ChargeExecutionMetadata(construction, geometry_bytes, source->construction_node,
@@ -3065,10 +3232,30 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
 
   auto split = SplitLtx25TransformerSpec(model->stored_specs[1]);
   if (!split) return Error(split.error());
-  auto& [conn_spec, dit_spec] = *split;
+  auto& [conn_spec, dit_raw] = *split;
+  if (g.is_i2v) {
+    const bool has_cond_prefix = std::ranges::any_of(
+        dit_raw.stages[0].scalar_bindings,
+        [](const spec::StageScalarBinding& b) { return b.source == "condition_prefix_rows"; });
+    if (!has_cond_prefix) {
+      return Error(
+          "LTX-2.5 transformer artifact lacks condition_prefix_rows bindings for image-to-video; "
+          "re-import model");
+    }
+  }
+  const std::array<spec::StageScalar, 1> dit_scalars{
+      {{"condition_prefix_rows", g.is_i2v ? g.frame0_rows : 0U}}};
+  auto dit_spec = spec::BindStageScalars(dit_raw, dit_scalars);
+  if (!dit_spec) return Error(dit_spec.error());
+
+  auto vae_split = SplitLtx25VaeSpec(model->stored_specs[2], g.lat_w, g.lat_h, g.lat_t);
+  if (!vae_split) return Error(vae_split.error());
+  auto& [vae_enc_spec, vae_dec_raw] = *vae_split;
+  if (g.is_i2v && !vae_enc_spec.has_value())
+    return Error("LTX-2.5 VAE artifact lacks encoder weights for image-to-video; re-import model");
   const std::array<spec::StageScalar, 2> vae_scalars{
       {{"latent_height", g.lat_h}, {"latent_width", g.lat_w}}};
-  auto vae_spec = spec::BindStageScalars(model->stored_specs[2], vae_scalars);
+  auto vae_spec = spec::BindStageScalars(vae_dec_raw, vae_scalars);
   if (!vae_spec) return Error(vae_spec.error());
 
   struct Planned {
@@ -3079,7 +3266,7 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
     format::Encoding input_encoding = format::Encoding::kF32;
   };
   std::vector<Planned> planned;
-  planned.reserve(kStageCount);
+  planned.reserve(stage_count);
   // Stage 0: Gemma 4 12B text encoder + 49-layer projection
   planned.push_back({.role = 0,
                      .mapping = model->stored_specs[0],
@@ -3105,14 +3292,14 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
                      .input_encoding = format::Encoding::kF32});
   // Stage 2: 48-layer 3D video DiT denoiser (artifact 1)
   planned.push_back({.role = 1,
-                     .mapping = std::move(dit_spec),
+                     .mapping = std::move(*dit_spec),
                      .owners = {{0, {1, g.seq_len, 4096, 1}}},
                      .inputs =
                          {
                              co::SpatialInput{0, 0, {1, g.lat_rows, 128, 1}},
-                             co::SpatialInput{0, 1, {1, 1, 256, 1}},
+                             co::SpatialInput{0, 1, {1, g.is_i2v ? 2U : 1U, 256, 1}},
                              co::SpatialInput{0, 2, {1, g.lat_rows, 4096, 1}},
-                             co::SpatialInput{0, 3, {1, 1, 1, 1}},
+                             co::SpatialInput{0, 3, {1, g.is_i2v ? g.lat_rows : 1U, 1, 1}},
                          },
                      .input_encoding = format::Encoding::kF32});
   // Stage 3: 3D Conv video VAE decoder (artifact 2)
@@ -3121,13 +3308,25 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
                      .owners = {{0, {1, g.lat_rows, 128, 1}}},
                      .inputs = {},
                      .input_encoding = format::Encoding::kF32});
+  if (g.is_i2v) {
+    // Stage 4: 3D Conv video VAE encoder (artifact 2) + optional tail-noise concat
+    std::vector<co::SpatialInput> enc_inputs;
+    if (g.lat_t > 1U) {
+      enc_inputs.push_back(co::SpatialInput{0, 0, {1, g.lat_rows - g.frame0_rows, 128, 1}});
+    }
+    planned.push_back({.role = 2,
+                       .mapping = std::move(*vae_enc_spec),
+                       .owners = {{0, {g.width, g.height, 3, 1}}},
+                       .inputs = std::move(enc_inputs),
+                       .input_encoding = format::Encoding::kF32});
+  }
 
   const auto& source_tensors = model->source_tensors;
-  held->roles.resize(kStageCount);
-  held->resources.resize(kStageCount);
-  held->graphs.resize(kStageCount);
-  held->compiler_memo_bytes.resize(kStageCount);
-  for (std::size_t i = 0; i < kStageCount; ++i) {
+  held->roles.resize(stage_count);
+  held->resources.resize(stage_count);
+  held->graphs.resize(stage_count);
+  held->compiler_memo_bytes.resize(stage_count);
+  for (std::size_t i = 0; i < stage_count; ++i) {
     auto& stage = planned[i];
     const auto role = stage.role;
     held->roles[i] = role;
@@ -3181,7 +3380,7 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
   identity.Update(source->composition->id());
   for (const auto& graph : held->graphs) identity.Update(base::ToHex(graph->graph().Digest()));
   out.request = std::move(*prepared_request);
-  for (std::size_t i = 0; i < kStageCount; ++i) {
+  for (std::size_t i = 0; i < stage_count; ++i) {
     const auto role = held->roles[i];
     ImageStage stage;
     stage.graph = held->graphs[i];
@@ -3215,9 +3414,14 @@ std::expected<ImageGeometry, std::string> ComponentLtx25VideoGeometry(
         stage.outputs = {2};
         stage.invariant = {0, 3};
         break;
-      case 3:  // vae
+      case 3:  // vae_decoder
         stage.inputs = {2};
         stage.outputs = {{}};
+        break;
+      case 4:  // vae_encoder (I2V)
+        stage.inputs = g.lat_t > 1U ? std::vector<std::optional<std::uint32_t>>{{}, {}}
+                                    : std::vector<std::optional<std::uint32_t>>{{}};
+        stage.outputs = {2};
         break;
       default:
         break;
@@ -3892,7 +4096,10 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   }
   if (input.prompt.size() > (UINT64_MAX - 65536) / 16)
     return Error("image prompt working bound overflows");
-  const bool is_edit = !input.reference_images.empty();
+  const bool is_video_i2v = is_video && !input.reference_images.empty();
+  const bool is_edit = !is_video && !input.reference_images.empty();
+  if (is_video_i2v && input.reference_images.size() != 1U)
+    return Error("video image-to-video supports exactly one reference image");
   if (is_edit && (input.reference_images.size() > 10 || owner->edit_render == nullptr ||
                   !owner->image_pad_id.has_value()))
     return Error("image editing is not supported by this image pipeline");
@@ -3970,6 +4177,55 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
         return Error("image prompt padding exceeds available memory");
       request.prompt.resize(max_len, static_cast<std::int32_t>(profile.text.pad_token_id));
     }
+  }
+
+  if (is_video_i2v) {
+    const chat::ImageDecodeBounds decode_bounds{.max_bytes = 32ULL * 1024 * 1024,
+                                                .max_pixels = 4096ULL * 4096ULL,
+                                                .max_decode_bytes = 128ULL * 1024 * 1024};
+    const auto& img_bytes = input.reference_images.front();
+    auto plan = chat::PlanImageDecode(img_bytes, decode_bounds);
+    if (!plan) return Error("reference image header refused: " + plan.error());
+    const std::uint64_t v_pixels = std::uint64_t{width} * height;
+    std::uint64_t resize_peak = 0;
+    std::uint64_t temp_peak = 0;
+    std::uint64_t buf_bytes = 0;
+    if (__builtin_mul_overflow(std::uint64_t{width}, std::uint64_t{plan->decoded_height},
+                               &resize_peak) ||
+        __builtin_mul_overflow(resize_peak, std::uint64_t{3}, &resize_peak) ||
+        __builtin_add_overflow(resize_peak, v_pixels * 3ULL, &resize_peak) ||
+        __builtin_add_overflow(resize_peak, 65536ULL, &resize_peak) ||
+        __builtin_add_overflow(plan->peak_bytes, resize_peak, &temp_peak) ||
+        __builtin_mul_overflow(v_pixels, 3ULL * sizeof(float), &buf_bytes) ||
+        __builtin_add_overflow(buf_bytes, 4096ULL, &buf_bytes))
+      return Error("reference image memory bound overflows");
+    Paid temp_paid(keep->paid.allowance, 0, keep->paid.node, keep->paid.cap);
+    if (!temp_paid.Add(temp_peak))
+      return Error("reference image decode/resize exceeds available memory");
+    if (!keep->paid.Add(buf_bytes))
+      return Error("reference image buffer exceeds available memory");
+    auto decoded = chat::DecodeImage(img_bytes, decode_bounds);
+    if (!decoded) return Error("reference image decode failed: " + decoded.error());
+    const chat::RgbImage* source_img = &*decoded;
+    std::optional<chat::RgbImage> resized;
+    if (decoded->width != width || decoded->height != height) {
+      auto r = chat::ResizeImage(*decoded, width, height, chat::ResizeFilter::kBicubic);
+      if (!r) return Error("reference image resize failed: " + r.error());
+      resized = std::move(*r);
+      source_img = &*resized;
+    }
+    ConditionImageInput cond;
+    cond.width = width;
+    cond.height = height;
+    cond.vision_rgb.resize(v_pixels * 3ULL);
+    for (std::uint64_t i = 0; i < v_pixels; ++i) {
+      cond.vision_rgb[i] = (static_cast<float>(source_img->rgb[(i * 3) + 0]) / 127.5f) - 1.0f;
+      cond.vision_rgb[v_pixels + i] =
+          (static_cast<float>(source_img->rgb[(i * 3) + 1]) / 127.5f) - 1.0f;
+      cond.vision_rgb[(2 * v_pixels) + i] =
+          (static_cast<float>(source_img->rgb[(i * 3) + 2]) / 127.5f) - 1.0f;
+    }
+    request.condition_images.push_back(std::move(cond));
   }
 
   if (is_edit) {

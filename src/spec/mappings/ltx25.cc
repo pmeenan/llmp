@@ -814,11 +814,14 @@ const RecipeNode kDTem{.name = "dit.temb",
                        .weights = kAdaLinW,
                        .input = Link("dit.t2s")};
 
+const std::array kSliceRow0P{P("start", kZero), P("rows", kOne), P("axis", kOne)};
+const RecipeNode kDPTSlice{
+    .name = "dit.pt0", .component_kind = "slice.spatial", .params = kSliceRow0P, .input = H(1)};
 const RecipeNode kDPT1{.name = "dit.pt1",
                        .component_kind = "projection.spatial",
                        .params = kT1P,
                        .weights = kPAda1W,
-                       .input = H(1)};
+                       .input = Link("dit.pt0")};
 const RecipeNode kDPT2{.name = "dit.pt2",
                        .component_kind = "projection.spatial",
                        .params = kT2P,
@@ -837,17 +840,30 @@ const RecipeNode kDPTem{.name = "dit.ptemb",
 // Per-block params (48 blocks)
 const std::array kBias9P{P("cols", kDim), P("rows", kNine)};
 const std::array kBias2P{P("cols", kDim), P("rows", kTwo)};
-const std::array kC9_0{P("quarter", I(0)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_1{P("quarter", I(1)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_2{P("quarter", I(2)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_3{P("quarter", I(3)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_4{P("quarter", I(4)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_5{P("quarter", I(5)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_6{P("quarter", I(6)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_7{P("quarter", I(7)), P("quarters", kNine), P("prefix_rows", kZero)};
-const std::array kC9_8{P("quarter", I(8)), P("quarters", kNine), P("prefix_rows", kZero)};
+const std::array kC9_0{P("quarter", I(0)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_1{P("quarter", I(1)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_2{P("quarter", I(2)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_3{P("quarter", I(3)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_4{P("quarter", I(4)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_5{P("quarter", I(5)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_6{P("quarter", I(6)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_7{P("quarter", I(7)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kC9_8{P("quarter", I(8)), P("quarters", kNine),
+                       P("prefix_rows", kZero, "condition_prefix_rows")};
 const std::array kC2_0{P("quarter", I(0)), P("quarters", kTwo), P("prefix_rows", kZero)};
 const std::array kC2_1{P("quarter", I(1)), P("quarters", kTwo), P("prefix_rows", kZero)};
+const std::array kOutC2_0{P("quarter", I(0)), P("quarters", kTwo),
+                          P("prefix_rows", kZero, "condition_prefix_rows")};
+const std::array kOutC2_1{P("quarter", I(1)), P("quarters", kTwo),
+                          P("prefix_rows", kZero, "condition_prefix_rows")};
 const std::array kAdaptP{P("side", S("scale")), P("eps", kOneE6F32)};
 const std::array kModScaleP{P("side", S("scale"))};
 const std::array kGateResP{P("side", S("gate")), P("tanh", B(false))};
@@ -1273,13 +1289,13 @@ const RecipeNode kOutAda{.name = "dit.out_ada",
                          .input = Link("dit.t2_2")};
 const RecipeNode kOutSh{.name = "dit.out_sh",
                         .component_kind = "condition.rows",
-                        .params = kC2_0,
+                        .params = kOutC2_0,
                         .input = Link("dit.h48"),
                         .auxiliary = Link("dit.out_ada"),
                         .has_auxiliary = true};
 const RecipeNode kOutSc{.name = "dit.out_sc",
                         .component_kind = "condition.rows",
-                        .params = kC2_1,
+                        .params = kOutC2_1,
                         .input = Link("dit.h48"),
                         .auxiliary = Link("dit.out_ada"),
                         .has_auxiliary = true};
@@ -1308,15 +1324,25 @@ const RecipeNode kOutEuler{.name = "dit.out",
                            .has_carry = true};
 
 const std::array kDitSteps{
-    Node(kPatchIn),  Node(kDT1),
-    Node(kDT2),      Node(kDT2s),
-    Node(kDTem),     Node(kDPT1),
-    Node(kDPT2),     Node(kDPT2s),
-    Node(kDPTem),    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kDitLoop},
-    Node(kOutT2Cat), Node(kOutAda),
-    Node(kOutSh),    Node(kOutSc),
-    Node(kOutNs),    Node(kOutN),
-    Node(kOutVel),   Node(kOutEuler),
+    Node(kPatchIn),
+    Node(kDT1),
+    Node(kDT2),
+    Node(kDT2s),
+    Node(kDTem),
+    Node(kDPTSlice),
+    Node(kDPT1),
+    Node(kDPT2),
+    Node(kDPT2s),
+    Node(kDPTem),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kDitLoop},
+    Node(kOutT2Cat),
+    Node(kOutAda),
+    Node(kOutSh),
+    Node(kOutSc),
+    Node(kOutNs),
+    Node(kOutN),
+    Node(kOutVel),
+    Node(kOutEuler),
 };
 const std::array<RecipeSpatialOperand, 4> kDitHostPorts{{
     {.shape = {kOne, kOne, kLatCh, kOne}},
@@ -1416,6 +1442,7 @@ const std::array kImpTransformerSteps{
     Node(kDT2),
     Node(kDT2s),
     Node(kDTem),
+    Node(kDPTSlice),
     Node(kDPT1),
     Node(kDPT2),
     Node(kDPT2s),
@@ -1658,6 +1685,346 @@ const StageRecipe kVaeRecipe{
 };
 
 // ============================================================================
+// Stage 3b: LTX-2.5 Conv 3D Video VAE Encoder (CausalVideoAutoencoder)
+// ============================================================================
+const std::array kVaeEncPatchP{P("stride_t", kOne), P("stride_h", kFour), P("stride_w", kFour),
+                               P("swap_hw", B(true))};
+const RecipeNode kVaeEncPatch{.name = "vae.enc.patch",
+                              .component_kind = "downsample.space_to_depth_3d",
+                              .params = kVaeEncPatchP,
+                              .input = StageInput()};
+const std::array kVaeEncInP{P("in_channels", I(48)),      P("out_channels", I(128)),
+                            P("kernel", kThree),          P("padding", kOne),
+                            P("temporal_kernel", kThree), P("temporal_conv", B(true)),
+                            P("temporal_causal", B(true))};
+const std::array kVaeEncInW{W("kernel", "encoder.conv_in.conv.weight"),
+                            W("bias", "encoder.conv_in.conv.bias")};
+const RecipeNode kVaeEncConvIn{.name = "vae.enc.in",
+                               .component_kind = "conv.spatial",
+                               .params = kVaeEncInP,
+                               .weights = kVaeEncInW,
+                               .input = Link("vae.enc.patch")};
+
+#define LTX_ENC_RES_BLOCK(ID, BLOCK_IDX, CH, COUNT, IN_LINK, YIELD_NAME)                   \
+  const std::array kVaeE##ID##P{P("in_channels", I(CH)),      P("out_channels", I(CH)),    \
+                                P("kernel", kThree),          P("padding", kOne),          \
+                                P("temporal_kernel", kThree), P("temporal_conv", B(true)), \
+                                P("temporal_causal", B(true))};                            \
+  const std::array kVaeE1##ID##W{                                                          \
+      W("kernel", "encoder.down_blocks." #BLOCK_IDX ".res_blocks.{r}.conv1.conv.weight"),  \
+      W("bias", "encoder.down_blocks." #BLOCK_IDX ".res_blocks.{r}.conv1.conv.bias")};     \
+  const std::array kVaeE2##ID##W{                                                          \
+      W("kernel", "encoder.down_blocks." #BLOCK_IDX ".res_blocks.{r}.conv2.conv.weight"),  \
+      W("bias", "encoder.down_blocks." #BLOCK_IDX ".res_blocks.{r}.conv2.conv.bias")};     \
+  const RecipeNode kVaeEN1##ID{.name = "ve." #ID ".{r}.n1",                                \
+                               .component_kind = "norm.pixel",                             \
+                               .params = kVaePixelSiluP,                                   \
+                               .input = Link("ve." #ID ".x")};                             \
+  const RecipeNode kVaeEC1##ID{.name = "ve." #ID ".{r}.c1",                                \
+                               .component_kind = "conv.spatial",                           \
+                               .params = kVaeE##ID##P,                                     \
+                               .weights = kVaeE1##ID##W,                                   \
+                               .input = Link("ve." #ID ".{r}.n1")};                        \
+  const RecipeNode kVaeEN2##ID{.name = "ve." #ID ".{r}.n2",                                \
+                               .component_kind = "norm.pixel",                             \
+                               .params = kVaePixelSiluP,                                   \
+                               .input = Link("ve." #ID ".{r}.c1")};                        \
+  const RecipeNode kVaeEC2##ID{.name = "ve." #ID ".{r}.c2",                                \
+                               .component_kind = "conv.spatial",                           \
+                               .params = kVaeE##ID##P,                                     \
+                               .weights = kVaeE2##ID##W,                                   \
+                               .input = Link("ve." #ID ".{r}.n2")};                        \
+  const RecipeNode kVaeER##ID{.name = "ve." #ID ".{r}.out",                                \
+                              .component_kind = "residual.spatial",                        \
+                              .input = Link("ve." #ID ".x"),                               \
+                              .auxiliary = Link("ve." #ID ".{r}.c2"),                      \
+                              .has_auxiliary = true};                                      \
+  const std::array kVaeEBody##ID{Node(kVaeEN1##ID), Node(kVaeEC1##ID), Node(kVaeEN2##ID),  \
+                                 Node(kVaeEC2##ID), Node(kVaeER##ID)};                     \
+  const RecipeRepeat kVaeELoop##ID{.index = "r",                                           \
+                                   .count = I(COUNT),                                      \
+                                   .start = I(0),                                          \
+                                   .body = kVaeEBody##ID,                                  \
+                                   .input = Link(IN_LINK),                                 \
+                                   .input_name = "ve." #ID ".x",                           \
+                                   .body_yield = "ve." #ID ".{r}.out",                     \
+                                   .yield = (YIELD_NAME)};
+
+LTX_ENC_RES_BLOCK(D0, 0, 128, 4, "vae.enc.in", "vae.enc.d0")
+
+// down_blocks.1: compress_space_res (multiplier=2, stride=(1,2,2), 128 -> 256, conv 128->64, g=2)
+const std::array kS2dSpaceP{P("stride_t", kOne), P("stride_h", kTwo), P("stride_w", kTwo)};
+const std::array kS2dSpaceG2P{P("stride_t", kOne), P("stride_h", kTwo), P("stride_w", kTwo),
+                              P("group_mean", kTwo)};
+const std::array kVaeD1ConvP{P("in_channels", I(128)),     P("out_channels", I(64)),
+                             P("kernel", kThree),          P("padding", kOne),
+                             P("temporal_kernel", kThree), P("temporal_conv", B(true)),
+                             P("temporal_causal", B(true))};
+const std::array kVaeD1ConvW{W("kernel", "encoder.down_blocks.1.conv.conv.weight"),
+                             W("bias", "encoder.down_blocks.1.conv.conv.bias")};
+const RecipeNode kVaeD1Res{.name = "vae.enc.d1.res",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dSpaceG2P,
+                           .input = Link("vae.enc.d0")};
+const RecipeNode kVaeD1Conv{.name = "vae.enc.d1.c",
+                            .component_kind = "conv.spatial",
+                            .params = kVaeD1ConvP,
+                            .weights = kVaeD1ConvW,
+                            .input = Link("vae.enc.d0")};
+const RecipeNode kVaeD1S2d{.name = "vae.enc.d1.s2d",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dSpaceP,
+                           .input = Link("vae.enc.d1.c")};
+const RecipeNode kVaeD1{.name = "vae.enc.d1",
+                        .component_kind = "residual.spatial",
+                        .input = Link("vae.enc.d1.s2d"),
+                        .auxiliary = Link("vae.enc.d1.res"),
+                        .has_auxiliary = true};
+
+LTX_ENC_RES_BLOCK(D2, 2, 256, 6, "vae.enc.d1", "vae.enc.d2")
+
+// down_blocks.3: compress_time_res (multiplier=2, stride=(2,1,1), 256 -> 512, conv 256->256, g=1)
+const std::array kS2dPadT1P{P("stride_t", kOne), P("stride_h", kOne), P("stride_w", kOne),
+                            P("pad_t", kOne)};
+const std::array kS2dTimeP{P("stride_t", kTwo), P("stride_h", kOne), P("stride_w", kOne)};
+const std::array kVaeD3ConvP{P("in_channels", I(256)),     P("out_channels", I(256)),
+                             P("kernel", kThree),          P("padding", kOne),
+                             P("temporal_kernel", kThree), P("temporal_conv", B(true)),
+                             P("temporal_causal", B(true))};
+const std::array kVaeD3ConvW{W("kernel", "encoder.down_blocks.3.conv.conv.weight"),
+                             W("bias", "encoder.down_blocks.3.conv.conv.bias")};
+const RecipeNode kVaeD3Pad{.name = "vae.enc.d3.pad",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dPadT1P,
+                           .input = Link("vae.enc.d2")};
+const RecipeNode kVaeD3Res{.name = "vae.enc.d3.res",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dTimeP,
+                           .input = Link("vae.enc.d3.pad")};
+const RecipeNode kVaeD3Conv{.name = "vae.enc.d3.c",
+                            .component_kind = "conv.spatial",
+                            .params = kVaeD3ConvP,
+                            .weights = kVaeD3ConvW,
+                            .input = Link("vae.enc.d3.pad")};
+const RecipeNode kVaeD3S2d{.name = "vae.enc.d3.s2d",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dTimeP,
+                           .input = Link("vae.enc.d3.c")};
+const RecipeNode kVaeD3{.name = "vae.enc.d3",
+                        .component_kind = "residual.spatial",
+                        .input = Link("vae.enc.d3.s2d"),
+                        .auxiliary = Link("vae.enc.d3.res"),
+                        .has_auxiliary = true};
+
+LTX_ENC_RES_BLOCK(D4, 4, 512, 4, "vae.enc.d3", "vae.enc.d4")
+
+// down_blocks.5: compress_all_res (multiplier=2, stride=(2,2,2), 512 -> 1024, conv 512->128, g=4)
+const std::array kS2dAllP{P("stride_t", kTwo), P("stride_h", kTwo), P("stride_w", kTwo)};
+const std::array kS2dAllG4P{P("stride_t", kTwo), P("stride_h", kTwo), P("stride_w", kTwo),
+                            P("group_mean", kFour)};
+const std::array kVaeD5ConvP{P("in_channels", I(512)),     P("out_channels", I(128)),
+                             P("kernel", kThree),          P("padding", kOne),
+                             P("temporal_kernel", kThree), P("temporal_conv", B(true)),
+                             P("temporal_causal", B(true))};
+const std::array kVaeD5ConvW{W("kernel", "encoder.down_blocks.5.conv.conv.weight"),
+                             W("bias", "encoder.down_blocks.5.conv.conv.bias")};
+const RecipeNode kVaeD5Pad{.name = "vae.enc.d5.pad",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dPadT1P,
+                           .input = Link("vae.enc.d4")};
+const RecipeNode kVaeD5Res{.name = "vae.enc.d5.res",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dAllG4P,
+                           .input = Link("vae.enc.d5.pad")};
+const RecipeNode kVaeD5Conv{.name = "vae.enc.d5.c",
+                            .component_kind = "conv.spatial",
+                            .params = kVaeD5ConvP,
+                            .weights = kVaeD5ConvW,
+                            .input = Link("vae.enc.d5.pad")};
+const RecipeNode kVaeD5S2d{.name = "vae.enc.d5.s2d",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dAllP,
+                           .input = Link("vae.enc.d5.c")};
+const RecipeNode kVaeD5{.name = "vae.enc.d5",
+                        .component_kind = "residual.spatial",
+                        .input = Link("vae.enc.d5.s2d"),
+                        .auxiliary = Link("vae.enc.d5.res"),
+                        .has_auxiliary = true};
+
+LTX_ENC_RES_BLOCK(D6, 6, 1024, 2, "vae.enc.d5", "vae.enc.d6")
+
+// down_blocks.7: compress_all_res (multiplier=1, stride=(2,2,2), 1024 -> 1024, conv 1024->128, g=8)
+const std::array kS2dAllG8P{P("stride_t", kTwo), P("stride_h", kTwo), P("stride_w", kTwo),
+                            P("group_mean", I(8))};
+const std::array kVaeD7ConvP{P("in_channels", I(1024)),    P("out_channels", I(128)),
+                             P("kernel", kThree),          P("padding", kOne),
+                             P("temporal_kernel", kThree), P("temporal_conv", B(true)),
+                             P("temporal_causal", B(true))};
+const std::array kVaeD7ConvW{W("kernel", "encoder.down_blocks.7.conv.conv.weight"),
+                             W("bias", "encoder.down_blocks.7.conv.conv.bias")};
+const RecipeNode kVaeD7Pad{.name = "vae.enc.d7.pad",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dPadT1P,
+                           .input = Link("vae.enc.d6")};
+const RecipeNode kVaeD7Res{.name = "vae.enc.d7.res",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dAllG8P,
+                           .input = Link("vae.enc.d7.pad")};
+const RecipeNode kVaeD7Conv{.name = "vae.enc.d7.c",
+                            .component_kind = "conv.spatial",
+                            .params = kVaeD7ConvP,
+                            .weights = kVaeD7ConvW,
+                            .input = Link("vae.enc.d7.pad")};
+const RecipeNode kVaeD7S2d{.name = "vae.enc.d7.s2d",
+                           .component_kind = "downsample.space_to_depth_3d",
+                           .params = kS2dAllP,
+                           .input = Link("vae.enc.d7.c")};
+const RecipeNode kVaeD7{.name = "vae.enc.d7",
+                        .component_kind = "residual.spatial",
+                        .input = Link("vae.enc.d7.s2d"),
+                        .auxiliary = Link("vae.enc.d7.res"),
+                        .has_auxiliary = true};
+
+LTX_ENC_RES_BLOCK(D8, 8, 1024, 2, "vae.enc.d7", "vae.enc.d8")
+#undef LTX_ENC_RES_BLOCK
+
+const RecipeNode kVaeEncNormOut{.name = "vae.enc.n_out",
+                                .component_kind = "norm.pixel",
+                                .params = kVaePixelSiluP,
+                                .input = Link("vae.enc.d8")};
+const std::array kVaeEncOutP{P("in_channels", I(1024)),    P("out_channels", I(129)),
+                             P("kernel", kThree),          P("padding", kOne),
+                             P("temporal_kernel", kThree), P("temporal_conv", B(true)),
+                             P("temporal_causal", B(true))};
+const std::array kVaeEncOutW{W("kernel", "encoder.conv_out.conv.weight"),
+                             W("bias", "encoder.conv_out.conv.bias")};
+const RecipeNode kVaeEncConvOut{.name = "vae.enc.c_out",
+                                .component_kind = "conv.spatial",
+                                .params = kVaeEncOutP,
+                                .weights = kVaeEncOutW,
+                                .input = Link("vae.enc.n_out")};
+const std::array kVaeEncMeanSliceP{P("start", kZero), P("rows", kLatCh), P("axis", kTwo)};
+const RecipeNode kVaeEncMean{.name = "vae.enc.mean",
+                             .component_kind = "slice.spatial",
+                             .params = kVaeEncMeanSliceP,
+                             .input = Link("vae.enc.c_out")};
+const std::array kVaeEncNormP{P("channels", kLatCh), P("invert", B(true))};
+const RecipeNode kVaeEncOut{.name = "vae.enc.out",
+                            .component_kind = "denorm.stats",
+                            .params = kVaeEncNormP,
+                            .weights = kVaeDenormW,
+                            .input = Link("vae.enc.mean")};
+
+const std::array kVaeEncSteps{
+    Node(kVaeEncPatch),
+    Node(kVaeEncConvIn),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD0},
+    Node(kVaeD1Res),
+    Node(kVaeD1Conv),
+    Node(kVaeD1S2d),
+    Node(kVaeD1),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD2},
+    Node(kVaeD3Pad),
+    Node(kVaeD3Res),
+    Node(kVaeD3Conv),
+    Node(kVaeD3S2d),
+    Node(kVaeD3),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD4},
+    Node(kVaeD5Pad),
+    Node(kVaeD5Res),
+    Node(kVaeD5Conv),
+    Node(kVaeD5S2d),
+    Node(kVaeD5),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD6},
+    Node(kVaeD7Pad),
+    Node(kVaeD7Res),
+    Node(kVaeD7Conv),
+    Node(kVaeD7S2d),
+    Node(kVaeD7),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD8},
+    Node(kVaeEncNormOut),
+    Node(kVaeEncConvOut),
+    Node(kVaeEncMean),
+    Node(kVaeEncOut),
+};
+const std::array<RecipeSpatialShape, 1> kVaeEncExpectedOut{{{kOne, kOne, kLatCh, kOne}}};
+const StageRecipe kVaeEncoderRecipe{
+    .name = "vae_encoder",
+    .role = StageRole::kVae,
+    .artifact = 0,
+    .stream_width = kLatCh,
+    .primary_input = {.shape = {I(32), I(32), kThree, kOne}},
+    .steps = kVaeEncSteps,
+    .expected_outputs = kVaeEncExpectedOut,
+};
+
+// Combined import recipe for `vae` artifact: binds both encoder & decoder weights.
+const RecipeNode kVaeImpUnpack{.name = "vae.unpack",
+                               .component_kind = "reshape.spatial",
+                               .params = kVaeUnpackP,
+                               .input = Link("vae.enc.out")};
+const std::array kVaeImportSteps{
+    Node(kVaeEncPatch),
+    Node(kVaeEncConvIn),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD0},
+    Node(kVaeD1Res),
+    Node(kVaeD1Conv),
+    Node(kVaeD1S2d),
+    Node(kVaeD1),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD2},
+    Node(kVaeD3Pad),
+    Node(kVaeD3Res),
+    Node(kVaeD3Conv),
+    Node(kVaeD3S2d),
+    Node(kVaeD3),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD4},
+    Node(kVaeD5Pad),
+    Node(kVaeD5Res),
+    Node(kVaeD5Conv),
+    Node(kVaeD5S2d),
+    Node(kVaeD5),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD6},
+    Node(kVaeD7Pad),
+    Node(kVaeD7Res),
+    Node(kVaeD7Conv),
+    Node(kVaeD7S2d),
+    Node(kVaeD7),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeELoopD8},
+    Node(kVaeEncNormOut),
+    Node(kVaeEncConvOut),
+    Node(kVaeEncMean),
+    Node(kVaeEncOut),
+    Node(kVaeImpUnpack),
+    Node(kVaeDenorm),
+    Node(kVaeConvIn),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeLoopU0},
+    Node(kVaeU1Conv),
+    Node(kVaeU1D2s),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeLoopU2},
+    Node(kVaeU3Conv),
+    Node(kVaeU3D2s),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeLoopU4},
+    Node(kVaeU5Conv),
+    Node(kVaeU5D2s),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeLoopU6},
+    Node(kVaeU7Conv),
+    Node(kVaeU7D2s),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kVaeLoopU8},
+    Node(kVaeNormOut),
+    Node(kVaeConvOut),
+    Node(kVaeOut),
+};
+const StageRecipe kVaeImportRecipe{
+    .name = "vae",
+    .role = StageRole::kVae,
+    .artifact = 0,
+    .stream_width = kLatCh,
+    .primary_input = {.shape = {I(32), I(32), kThree, kOne}},
+    .steps = kVaeImportSteps,
+    .expected_outputs = kVaeExpectedOut,
+};
+
+// ============================================================================
 // Component rules, ignored weights, config classification, family parameters
 // ============================================================================
 constexpr std::array<std::string_view, 5> kTextIgnoredTensors{
@@ -1836,16 +2203,15 @@ constexpr std::array<AuxiliaryNamespace, 49> kFlowAuxAll{{
 }};
 constexpr std::array<std::string_view, 1> kFlowNullKeys{"num_vector_embeds"};
 
-constexpr std::array<std::string_view, 1> kVaeIgnoredPrefixes{"encoder."};
 constexpr std::array<AuxiliaryNamespace, 14> kVaeAuxAll{{
     {"causal_decoder", "fixed false"},
     {"decoder_base_channels", "fixed 128"},
     {"decoder_blocks", "fixed 9-block conv decoder"},
     {"dims", "fixed 3"},
-    {"encoder_base_channels", "encoder unused"},
-    {"encoder_blocks", "encoder unused"},
-    {"in_channels", "encoder unused"},
-    {"latent_log_var", "encoder unused"},
+    {"encoder_base_channels", "fixed 128"},
+    {"encoder_blocks", "fixed 9-block conv encoder"},
+    {"in_channels", "fixed 3"},
+    {"latent_log_var", "fixed uniform (mean channels 0..127)"},
     {"norm_layer", "fixed pixel_norm"},
     {"normalize_latent_channels", "fixed false"},
     {"scaling_factor", "fixed 1.0"},
@@ -1883,8 +2249,7 @@ constexpr std::array<ImageComponentRule, 3> kComponents{{
      .kinds = kVaeKinds,
      .architectures = kVaeArchitectures,
      .containers = kSafetensorsContainer,
-     .recipe = &kVaeRecipe,
-     .ignored_tensor_prefixes = kVaeIgnoredPrefixes,
+     .recipe = &kVaeImportRecipe,
      .auxiliary = kVaeAuxAll},
 }};
 
@@ -1954,6 +2319,8 @@ constexpr std::array<ImageHostInput, 1> kHostInputs{{
 
 const StageRecipe& Ltx25ConnectorRecipe() { return kConnectorRecipe; }
 const StageRecipe& Ltx25DenoiserRecipe() { return kDenoiserRecipe; }
+const StageRecipe& Ltx25VaeEncoderRecipe() { return kVaeEncoderRecipe; }
+const StageRecipe& Ltx25VaeDecoderRecipe() { return kVaeRecipe; }
 
 const ImageMapping& Ltx25Mapping() {
   static constexpr ImageMapping kMapping{.architecture = "LTX25Pipeline",

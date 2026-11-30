@@ -1029,6 +1029,193 @@ std::expected<void, std::string> D2s3dReference(SpatialRefIO& io) {
 }
 const SpatialOps kD2s3dSpatial{D2s3dShape, D2s3dEmit, D2s3dReference, 28};
 
+// ---------------------------------------------- downsample.space_to_depth_3d
+// Inverse of upsample.depth_to_space_3d over WHCN [W, H, C_in, T]:
+// prepends pad_t copies of frame 0, folds (stride_t, stride_h, stride_w) into
+// channels, and optionally averages consecutive groups of group_mean channels
+// (LTX-2.5 CausalVideoAutoencoder input patchify and SpaceToDepthDownsample).
+constexpr std::array kS2d3dParams{
+    ParamSpec{.name = "stride_t",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 4,
+              .fallback = 1},
+    ParamSpec{.name = "stride_h",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 8,
+              .fallback = 1},
+    ParamSpec{.name = "stride_w",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 8,
+              .fallback = 1},
+    ParamSpec{.name = "pad_t",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 3,
+              .fallback = 0},
+    ParamSpec{.name = "swap_hw",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
+    ParamSpec{.name = "group_mean",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 16,
+              .fallback = 1},
+};
+std::expected<std::vector<RoleShape>, std::string> S2d3dRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("space_to_depth_3d requires a layer");
+  return std::vector<RoleShape>{};
+}
+std::expected<SpatialShape, std::string> S2d3dShape(const Instance& in, SpatialShape shape,
+                                                    std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(shape))
+    return std::unexpected("space_to_depth_3d takes one bounded spatial tensor");
+  const auto st = static_cast<std::uint64_t>(in.params.Int("stride_t"));
+  const auto sh = static_cast<std::uint64_t>(in.params.Int("stride_h"));
+  const auto sw = static_cast<std::uint64_t>(in.params.Int("stride_w"));
+  const auto pad_t = static_cast<std::uint64_t>(in.params.Int("pad_t"));
+  const auto group_mean = static_cast<std::uint64_t>(in.params.Int("group_mean"));
+  const auto t_pad = shape.images + pad_t;
+  const auto factor = st * sh * sw;
+  std::uint64_t c_packed = 0;
+  if (shape.width % sw != 0 || shape.height % sh != 0 || t_pad % st != 0 ||
+      __builtin_mul_overflow(shape.channels, factor, &c_packed) || c_packed % group_mean != 0)
+    return std::unexpected("space_to_depth_3d shape incompatible with strides or group_mean");
+  const SpatialShape packed{shape.width / sw, shape.height / sh, c_packed, t_pad / st};
+  const SpatialShape out{packed.width, packed.height, c_packed / group_mean, packed.images};
+  if (!SpatialElements(packed) || !SpatialElements(out))
+    return std::unexpected("space_to_depth_3d output exceeds bound");
+  return out;
+}
+std::expected<SpatialValue, std::string> S2d3dEmit(SpatialFragment& f) {
+  auto out = S2d3dShape(f.instance, f.shape,
+                        f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty()) return std::unexpected("space_to_depth_3d roles or shape differ");
+  auto& b = f.builder;
+  const auto st = static_cast<std::uint64_t>(f.instance.params.Int("stride_t"));
+  const auto sh = static_cast<std::uint64_t>(f.instance.params.Int("stride_h"));
+  const auto sw = static_cast<std::uint64_t>(f.instance.params.Int("stride_w"));
+  const auto pad_t = static_cast<std::uint64_t>(f.instance.params.Int("pad_t"));
+  const bool swap_hw = f.instance.params.Flag("swap_hw");
+  const auto group_mean = static_cast<std::uint64_t>(f.instance.params.Int("group_mean"));
+  const auto w = f.shape.width;
+  const auto h = f.shape.height;
+  const auto c_in = f.shape.channels;
+  const auto w2 = out->width;
+  const auto h2 = out->height;
+  const auto t_out = out->images;
+  const auto c_out = out->channels;
+  ir::TensorId x = b.Cont(f.input);
+  if (pad_t > 0) {
+    const std::uint64_t frame_bytes = w * h * c_in * 4;
+    const std::array<std::uint64_t, format::kMaxDims> strides{4, w * 4, w * h * 4, frame_bytes};
+    const ir::TensorId first = b.View(x, ir::ShapeOf({w, h, c_in, 1}), strides, 0);
+    ir::TensorId pad = first;
+    for (std::uint64_t i = 1; i < pad_t; ++i) pad = b.Concat(pad, first, 3);
+    x = b.Cont(b.Concat(pad, x, 3));
+  }
+  const auto c1 = st * c_in;
+  if (st > 1) {
+    x = b.Reshape(x, ir::ShapeOf({w * h, c_in, st, t_out}));
+    x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w, h, c1, t_out}));
+  }
+  const auto c2 = sh * c1;
+  if (sh > 1) {
+    x = b.Reshape(x, ir::ShapeOf({w, sh, h2, c1 * t_out}));
+    x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w, h2, c2, t_out}));
+  }
+  const auto c_packed = sw * c2;
+  if (sw > 1) {
+    x = b.Reshape(x, ir::ShapeOf({sw, w2, h2, c2 * t_out}));
+    x = b.Cont(b.Permute(x, {2, 0, 1, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w2, h2, c_packed, t_out}));
+  }
+  if (swap_hw && sh > 1 && sw > 1) {
+    x = b.Reshape(x, ir::ShapeOf({w2 * h2, sw, sh, c1 * t_out}));
+    x = b.Cont(b.Permute(x, {0, 2, 1, 3}));
+    x = b.Reshape(x, ir::ShapeOf({w2, h2, c_packed, t_out}));
+  }
+  if (group_mean > 1) {
+    x = b.Reshape(x, ir::ShapeOf({w2 * h2, group_mean, c_out, t_out}));
+    x = b.Cont(b.Permute(x, {1, 0, 2, 3}));
+    x = b.SumRows(x);
+    x = b.Scale(x, 1.0F / static_cast<float>(group_mean));
+    x = b.Reshape(x, ir::ShapeOf({w2, h2, c_out, t_out}));
+  }
+  return SpatialValue{x, *out};
+}
+std::expected<void, std::string> S2d3dReference(SpatialRefIO& io) {
+  auto out = S2d3dShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  const auto in_elems = SpatialElements(io.shape);
+  if (!out || !elems || !in_elems || io.input.size() != *in_elems)
+    return std::unexpected("space_to_depth_3d reference sizes differ");
+  const auto st = static_cast<std::uint64_t>(io.instance.params.Int("stride_t"));
+  const auto sh = static_cast<std::uint64_t>(io.instance.params.Int("stride_h"));
+  const auto sw = static_cast<std::uint64_t>(io.instance.params.Int("stride_w"));
+  const auto pad_t = static_cast<std::uint64_t>(io.instance.params.Int("pad_t"));
+  const bool swap_hw = io.instance.params.Flag("swap_hw");
+  const auto group_mean = static_cast<std::uint64_t>(io.instance.params.Int("group_mean"));
+  const auto w = io.shape.width;
+  const auto h = io.shape.height;
+  const auto c_in = io.shape.channels;
+  const auto w2 = out->width;
+  const auto h2 = out->height;
+  const auto c_out = out->channels;
+  const auto t_out = out->images;
+  const auto c_packed = c_out * group_mean;
+  std::vector<double> packed(static_cast<std::size_t>(w2 * h2 * c_packed * t_out), 0.0);
+  for (std::uint64_t ot = 0; ot < t_out; ++ot)
+    for (std::uint64_t dt = 0; dt < st; ++dt) {
+      const std::uint64_t pt = (ot * st) + dt;
+      const std::uint64_t ti = pt < pad_t ? 0 : pt - pad_t;
+      for (std::uint64_t ci = 0; ci < c_in; ++ci)
+        for (std::uint64_t oy = 0; oy < h2; ++oy)
+          for (std::uint64_t dy = 0; dy < sh; ++dy)
+            for (std::uint64_t ox = 0; ox < w2; ++ox)
+              for (std::uint64_t dx = 0; dx < sw; ++dx) {
+                const auto cp = swap_hw ? dy + (sh * (dx + (sw * (dt + (st * ci)))))
+                                        : dx + (sw * (dy + (sh * (dt + (st * ci)))));
+                const auto in_idx =
+                    ((ox * sw) + dx) + (w * (((oy * sh) + dy) + (h * (ci + (c_in * ti)))));
+                const auto pack_idx = ox + (w2 * (oy + (h2 * (cp + (c_packed * ot)))));
+                packed[static_cast<std::size_t>(pack_idx)] =
+                    io.input[static_cast<std::size_t>(in_idx)];
+              }
+    }
+  if (group_mean == 1) {
+    io.output = std::move(packed);
+    return {};
+  }
+  io.output.assign(static_cast<std::size_t>(*elems), 0.0);
+  const auto plane = w2 * h2;
+  const double inv_g = 1.0 / static_cast<double>(group_mean);
+  for (std::uint64_t ot = 0; ot < t_out; ++ot)
+    for (std::uint64_t co = 0; co < c_out; ++co)
+      for (std::uint64_t p = 0; p < plane; ++p) {
+        double sum = 0.0;
+        for (std::uint64_t g = 0; g < group_mean; ++g) {
+          const auto cp = g + (group_mean * co);
+          sum += packed[static_cast<std::size_t>(p + (plane * (cp + (c_packed * ot))))];
+        }
+        io.output[static_cast<std::size_t>(p + (plane * (co + (c_out * ot))))] = sum * inv_g;
+      }
+  return {};
+}
+const SpatialOps kS2d3dSpatial{S2d3dShape, S2d3dEmit, S2d3dReference, 32};
+
 // ---------------------------------------------------------------- bias.add
 // Adds a learned 1D or 2D table weight [cols, rows] (rows * cols == channels)
 // along the channel axis of [W, H, C, N] (e.g. LTX-2.5 AdaLN scale_shift_table).
@@ -1087,10 +1274,17 @@ std::expected<void, std::string> BiasAddReference(SpatialRefIO& io) {
 const SpatialOps kBiasAddSpatial{BiasAddShape, BiasAddEmit, BiasAddReference, 5};
 
 // ------------------------------------------------------------- denorm.stats
-// Weight-backed per-channel affine denormalization: x * std + mean on [W, H, C, N]
-// (e.g. LTX-2.5 CausalVideoAutoencoder per_channel_statistics).
+// Weight-backed per-channel affine normalization on [W, H, C, N]:
+//   invert = false: x * std + mean (VAE decoder denormalization)
+//   invert = true:  (x - mean) / std (VAE encoder normalization)
 constexpr std::array kDenormStatsParams{
     ParamSpec{.name = "channels", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "invert",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
 };
 constexpr std::array kDenormStatsRoles{
     WeightRole{.name = "mean", .encodings = kNormEncodings, .f32_read = true},
@@ -1117,6 +1311,9 @@ std::expected<SpatialValue, std::string> DenormStatsEmit(SpatialFragment& f) {
       b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({1, 1, out->channels, 1}));
   const ir::TensorId st =
       b.Reshape(NormScale(b, f.weights[1]), ir::ShapeOf({1, 1, out->channels, 1}));
+  if (f.instance.params.Flag("invert")) {
+    return SpatialValue{b.Div(b.Sub(f.input, mean), st), *out};
+  }
   return SpatialValue{b.Add(b.Mul(f.input, st), mean), *out};
 }
 std::expected<void, std::string> DenormStatsReference(SpatialRefIO& io) {
@@ -1127,14 +1324,16 @@ std::expected<void, std::string> DenormStatsReference(SpatialRefIO& io) {
   if (!out || !elems || io.input.size() != *elems || mean_span.size() != out->channels ||
       std_span.size() != out->channels)
     return std::unexpected("denorm.stats reference sizes differ");
+  const bool invert = io.instance.params.Flag("invert");
   const auto plane = out->width * out->height;
   io.output.resize(io.input.size());
   for (std::uint64_t n = 0; n < out->images; ++n)
     for (std::uint64_t c = 0; c < out->channels; ++c)
       for (std::uint64_t p = 0; p < plane; ++p) {
         const auto idx = p + (plane * (c + (out->channels * n)));
-        io.output[idx] = (io.input[idx] * std_span[static_cast<std::size_t>(c)]) +
-                         mean_span[static_cast<std::size_t>(c)];
+        const double m = mean_span[static_cast<std::size_t>(c)];
+        const double s = std_span[static_cast<std::size_t>(c)];
+        io.output[idx] = invert ? ((io.input[idx] - m) / s) : ((io.input[idx] * s) + m);
       }
   return {};
 }
@@ -1403,6 +1602,17 @@ const ComponentDef& UpsampleDepthToSpace3d() {
       .params = kD2s3dParams,
       .shapes = D2s3dRoles,
       .spatial = &kD2s3dSpatial,
+  };
+  return def;
+}
+
+const ComponentDef& DownsampleSpaceToDepth3d() {
+  static const ComponentDef def{
+      .kind = "downsample.space_to_depth_3d",
+      .version = 1,
+      .params = kS2d3dParams,
+      .shapes = S2d3dRoles,
+      .spatial = &kS2d3dSpatial,
   };
   return def;
 }

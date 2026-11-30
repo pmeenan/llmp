@@ -20,10 +20,12 @@ namespace llmp::spec::mappings {
 
 const ImageMapping& Ltx25Mapping();
 
-// Sub-recipes for runtime staged execution of LTX-2.5's transformer artifact:
-// Stage 1 (connector, runs 1x/video) and Stage 2 (denoiser, runs 8x Euler steps).
+// Sub-recipes for runtime staged execution of LTX-2.5's transformer and VAE
+// artifacts: connector (1x), denoiser (8x Euler), VAE encoder (I2V), VAE decoder.
 const StageRecipe& Ltx25ConnectorRecipe();
 const StageRecipe& Ltx25DenoiserRecipe();
+const StageRecipe& Ltx25VaeEncoderRecipe();
+const StageRecipe& Ltx25VaeDecoderRecipe();
 
 }  // namespace llmp::spec::mappings
 

@@ -919,20 +919,66 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
           .tensors = {BoundTensor{"ba.bias", ir::Dense(Encoding::kF32, ir::ShapeOf({4, 2}))}},
       }},
   });
+  recipes
+      .push_back(
+          {
+              .kind = "denorm.stats",
+              .version = 1,
+              .cases =
+                  {
+                      CatalogSpatialCase{
+                          .label = "f32",
+                          .ref = MakeRef("denorm.stats", 1, {P("channels", I(4))},
+                                         {{.role = "mean", .tensor = "ds.mean"},
+                                          {.role = "std", .tensor = "ds.std"}}),
+                          .owner = SpatialOwner{0, {2, 2, 4, 2}},
+                          .inputs = {},
+                          .links = {},
+                          .tensors =
+                              {BoundTensor{"ds.mean", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))},
+                               BoundTensor{"ds.std", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))}},
+                      },
+                      CatalogSpatialCase{
+                          .label = "f32-invert",
+                          .ref = MakeRef("denorm.stats",
+                                         1, {P("channels", I(4)), P("invert", B(true))},
+                                         {{.role = "mean", .tensor = "ds.mean"},
+                                          {.role = "std", .tensor = "ds.std"}}),
+                          .owner = SpatialOwner{0, {2, 2, 4, 2}},
+                          .inputs = {},
+                          .links = {},
+                          .tensors =
+                              {BoundTensor{"ds.mean", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))},
+                               BoundTensor{"ds.std", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))}},
+                      },
+                  },
+          });
   recipes.push_back({
-      .kind = "denorm.stats",
+      .kind = "downsample.space_to_depth_3d",
       .version = 1,
-      .cases = {CatalogSpatialCase{
-          .label = "f32",
-          .ref =
-              MakeRef("denorm.stats", 1, {P("channels", I(4))},
-                      {{.role = "mean", .tensor = "ds.mean"}, {.role = "std", .tensor = "ds.std"}}),
-          .owner = SpatialOwner{0, {2, 2, 4, 2}},
-          .inputs = {},
-          .links = {},
-          .tensors = {BoundTensor{"ds.mean", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))},
-                      BoundTensor{"ds.std", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))}},
-      }},
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "f32-patch4-swaphw",
+                  .ref = MakeRef("downsample.space_to_depth_3d", 1,
+                                 {P("stride_h", I(4)), P("stride_t", I(1)), P("stride_w", I(4)),
+                                  P("swap_hw", B(true))}),
+                  .owner = SpatialOwner{0, {8, 8, 3, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+              CatalogSpatialCase{
+                  .label = "f32-2x2x2-pad1-gmean4",
+                  .ref = MakeRef("downsample.space_to_depth_3d", 1,
+                                 {P("group_mean", I(4)), P("pad_t", I(1)), P("stride_h", I(2)),
+                                  P("stride_t", I(2)), P("stride_w", I(2))}),
+                  .owner = SpatialOwner{0, {4, 4, 4, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+          },
   });
   recipes.push_back({
       .kind = "gate.heads",
@@ -957,6 +1003,29 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
           .links = {},
           .tensors = {},
       }},
+  });
+  recipes.push_back({
+      .kind = "residual.scaled",
+      .version = 1,
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "f32-scalar",
+                  .ref = MakeRef("residual.scaled", 1, {}),
+                  .owner = SpatialOwner{0, {1, 4, 8, 1}},
+                  .inputs = {SpatialInput{0, 0, {1, 1, 1, 1}}, SpatialInput{0, 1, {1, 4, 8, 1}}},
+                  .links = {spec::GraphLink{.input = 0, .auxiliary_port = 0, .carry_port = 1}},
+                  .tensors = {},
+              },
+              CatalogSpatialCase{
+                  .label = "f32-per-row",
+                  .ref = MakeRef("residual.scaled", 1, {}),
+                  .owner = SpatialOwner{0, {1, 4, 8, 1}},
+                  .inputs = {SpatialInput{0, 0, {1, 4, 1, 1}}, SpatialInput{0, 1, {1, 4, 8, 1}}},
+                  .links = {spec::GraphLink{.input = 0, .auxiliary_port = 0, .carry_port = 1}},
+                  .tensors = {},
+              },
+          },
   });
   recipes.push_back({
       .kind = "rope.split_table",
@@ -2379,6 +2448,8 @@ inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
 
   std::vector<double> aux_d;
   std::optional<SpatialShape> aux_shape;
+  std::vector<double> carry_d;
+  std::optional<SpatialShape> carry_shape;
   if (!sc.inputs.empty()) {
     ASSERT_GE(graph->graph().inputs().size(), 2U);
     const auto aux_id = graph->graph().inputs()[1];
@@ -2390,6 +2461,16 @@ inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
     ASSERT_TRUE(exec->BindValues(aux_id, aux_f));
     aux_d.assign(aux_f.begin(), aux_f.end());
     aux_shape = sc.inputs[0].shape;
+  }
+  if (sc.inputs.size() >= 2U) {
+    ASSERT_GE(graph->graph().inputs().size(), 3U);
+    const auto carry_id = graph->graph().inputs()[2];
+    const auto carry_count = ir::Elements(graph->graph().tensor(carry_id).shape());
+    std::vector<float> carry_f(static_cast<std::size_t>(carry_count), 0.0F);
+    for (float& x : carry_f) x = u(rng);
+    ASSERT_TRUE(exec->BindValues(carry_id, carry_f));
+    carry_d.assign(carry_f.begin(), carry_f.end());
+    carry_shape = sc.inputs[1].shape;
   }
 
   auto ran = exec->Run();
@@ -2410,6 +2491,8 @@ inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
       .output = {},
       .auxiliary = aux_d,
       .auxiliary_shape = aux_shape,
+      .carry = carry_d,
+      .carry_shape = carry_shape,
   };
   // Weights by role where the kernel and bias do not hold them all (a
   // paired convolution's second kernel).

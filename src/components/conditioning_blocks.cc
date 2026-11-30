@@ -673,8 +673,9 @@ std::expected<SpatialShape, std::string> ScaledSpatialShape(const Instance& /*in
                                                             std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
-  if (!auxiliary || *auxiliary != SpatialShape{1, 1, 1, 1})
-    return std::unexpected("scaled residual requires an explicit scalar");
+  if (!auxiliary ||
+      (*auxiliary != SpatialShape{1, 1, 1, 1} && *auxiliary != SpatialShape{1, shape.height, 1, 1}))
+    return std::unexpected("scaled residual requires an explicit scalar or per-row scale");
   return shape;
 }
 
@@ -765,6 +766,31 @@ std::expected<void, std::string> ConditionSpatialReference(SpatialRefIO& io) {
     return RunSpatialStreamReference<>(one);
   });
 }
+std::expected<void, std::string> ScaledSpatialReference(SpatialRefIO& io) {
+  auto out = ValidateSpatialReference(io);
+  if (!out) return std::unexpected(out.error());
+  const auto elems = Count(*out);
+  if (!elems || !io.auxiliary_shape || io.input.size() != *elems || io.carry.size() != *elems ||
+      !io.kernel.empty() || !io.bias.empty())
+    return std::unexpected("scaled residual spatial reference operands differ");
+  const bool per_row = io.auxiliary_shape->height == out->height && out->height > 1;
+  if (io.auxiliary.size() != (per_row ? out->height : 1))
+    return std::unexpected("scaled residual spatial reference scale extent differs");
+  io.output.resize(io.input.size());
+  const auto w = out->width;
+  const auto h = out->height;
+  const auto c = out->channels;
+  for (std::uint64_t n = 0; n < out->images; ++n)
+    for (std::uint64_t ch = 0; ch < c; ++ch)
+      for (std::uint64_t y = 0; y < h; ++y) {
+        const double s = per_row ? io.auxiliary[static_cast<std::size_t>(y)] : io.auxiliary[0];
+        for (std::uint64_t x = 0; x < w; ++x) {
+          const auto idx = static_cast<std::size_t>(x + (w * (y + (h * (ch + (c * n))))));
+          io.output[idx] = io.carry[idx] + (s * io.input[idx]);
+        }
+      }
+  return {};
+}
 const SpatialOps kConditionRowsSpatial{.infer_shape = ConditionSpatialShape,
                                        .emit = EmitSpatialStream<>,
                                        .reference = ConditionSpatialReference,
@@ -779,7 +805,7 @@ const SpatialOps kSliceSpatial{.infer_shape = SliceSpatialShape,
                                .max_nodes = 2};
 const SpatialOps kResidualScaledSpatial{.infer_shape = ScaledSpatialShape,
                                         .emit = EmitSpatialStream<>,
-                                        .reference = RunSpatialStreamReference<false>,
+                                        .reference = ScaledSpatialReference,
                                         .max_nodes = 2,
                                         .needs_carry = true};
 

@@ -62,6 +62,7 @@ const ComponentDef& NormPixel();
 const ComponentDef& BiasAdd();
 const ComponentDef& DenormBatch();
 const ComponentDef& DenormStats();
+const ComponentDef& DownsampleSpaceToDepth3d();
 const ComponentDef& UnpatchifySpatial();
 const ComponentDef& RopeTable();
 const ComponentDef& UpsampleDepthToSpace3d();

@@ -1960,11 +1960,6 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
         Failure(400, std::format("model '{}' does not support video generation", request.model),
                 "invalid_model_type", "model"));
   }
-  if (request.image.has_value() && !request.image->empty()) {
-    return std::unexpected(
-        Failure(400, "image-to-video conditioning is not supported by this text-to-video pipeline",
-                "unsupported_image_conditioning", "image"));
-  }
   if (request.adjusted_width == 0 || request.adjusted_height == 0 ||
       request.adjusted_width % 32U != 0 || request.adjusted_height % 32U != 0) {
     return std::unexpected(Failure(400, "video width and height must be positive multiples of 32",
@@ -2012,6 +2007,9 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
                    .fps = fps,
                    .seed = seed,
                    .output = output_dir};
+  if (request.image.has_value() && !request.image->empty()) {
+    input.reference_images = std::span<const std::vector<std::uint8_t>>(&*request.image, 1);
+  }
   if (auto prepared = video->PrepareRequest(input); !prepared) {
     return std::unexpected(Failure(400, "video request preparation failed: " + prepared.error(),
                                    "invalid_video_request"));

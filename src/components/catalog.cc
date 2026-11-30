@@ -52,6 +52,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::DecisionSummary(),
       &defs::DenormBatch(),
       &defs::DenormStats(),
+      &defs::DownsampleSpaceToDepth3d(),
       &defs::EmbeddingEagle3(),
       &defs::EmbeddingInject(),
       &defs::EmbeddingMtp(),

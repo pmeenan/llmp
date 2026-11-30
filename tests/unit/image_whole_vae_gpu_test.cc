@@ -664,8 +664,50 @@ TEST(Ltx25VaeGpuTest, MatchesDiffusersOracle) {
   const auto& artifact = life->weights.artifact();
   auto stored = sp::StoredSpec(artifact);
   ASSERT_TRUE(stored) << stored.error();
+  // Support both legacy decoder-only and combined encoder+decoder VAE artifacts.
+  sp::ModelSpec dec_spec = *stored;
+  {
+    const auto& st = stored->stages[0];
+    std::vector<const sp::ComponentRef*> flat;
+    for (const auto& layer : st.layers)
+      for (const auto& c : layer.components) flat.push_back(&c);
+    std::size_t split = 0;
+    for (; split < flat.size(); ++split) {
+      if (flat[split]->kind == "reshape.spatial") break;
+    }
+    if (split > 0 && split < flat.size()) {
+      dec_spec = sp::ModelSpec{.pipeline = sp::PipelineKind::kImage};
+      sp::Stage dec_st{.name = "vae", .role = sp::StageRole::kVae, .artifact = 0};
+      dec_st.stream = st.stream;
+      dec_st.folds = st.folds;
+      sp::Layer dec_layer;
+      const auto split_u16 = static_cast<std::uint16_t>(split);
+      auto remap = [split_u16](std::uint16_t& v) {
+        v = (v == split_u16) ? 0 : static_cast<std::uint16_t>(v - split_u16);
+      };
+      for (std::size_t i = split; i < flat.size(); ++i) {
+        dec_layer.components.push_back(*flat[i]);
+        sp::GraphLink lk = st.links[i];
+        if (!lk.input_port) remap(lk.input);
+        if (lk.auxiliary && !lk.auxiliary_port) remap(*lk.auxiliary);
+        if (lk.carry && !lk.carry_port) remap(*lk.carry);
+        dec_st.links.push_back(lk);
+      }
+      dec_st.layers.push_back(std::move(dec_layer));
+      for (const auto& b : st.scalar_bindings) {
+        if (b.component > split_u16) {
+          dec_st.scalar_bindings.push_back(
+              {.component = static_cast<std::uint16_t>(b.component - split_u16),
+               .parameter = b.parameter,
+               .source = b.source});
+        }
+      }
+      dec_st.exports = {static_cast<std::uint16_t>(flat.size() - split)};
+      dec_spec.stages.push_back(std::move(dec_st));
+    }
+  }
   const std::array<sp::StageScalar, 2> scalars{{{"latent_height", 8}, {"latent_width", 8}}};
-  auto bound_spec = sp::BindStageScalars(*stored, scalars);
+  auto bound_spec = sp::BindStageScalars(dec_spec, scalars);
   ASSERT_TRUE(bound_spec) << bound_spec.error();
   auto source = sp::SourceOf(artifact);
   ASSERT_TRUE(source) << source.error();
@@ -805,6 +847,204 @@ TEST(Ltx25VaeGpuTest, MatchesDiffusersOracle) {
                sum_psnr / 9.0, min_psnr, min_cos);
   EXPECT_GE(min_psnr, 25.0);
   EXPECT_GE(min_cos, 0.995);
+  auto retired = life->Retire();
+  ASSERT_TRUE(retired) << Failed(retired).value_or("");
+}
+
+TEST(Ltx25VaeGpuTest, EncoderMatchesDiffusersOracle) {
+  const char* vae_env =
+      std::getenv("LLMP_TEST_LTX25_VAE_ARTIFACT");  // NOLINT(concurrency-mt-unsafe)
+  const char* img_env =
+      std::getenv("LLMP_TEST_LTX25_ENC_IMG_F32");  // NOLINT(concurrency-mt-unsafe)
+  const char* ref_env =
+      std::getenv("LLMP_TEST_LTX25_ENC_REF_F32");  // NOLINT(concurrency-mt-unsafe)
+  if (!vae_env || !vae_env[0] || !img_env || !img_env[0] || !ref_env || !ref_env[0]) {
+    GTEST_SKIP() << "LTX-2.5 VAE encoder oracle env vars not set";
+  }
+  const std::filesystem::path art_path(vae_env);
+  std::ifstream img_f(img_env, std::ios::binary);
+  std::ifstream ref_f(ref_env, std::ios::binary);
+  ASSERT_TRUE(img_f) << "cannot open " << img_env;
+  ASSERT_TRUE(ref_f) << "cannot open " << ref_env;
+  std::string img_str((std::istreambuf_iterator<char>(img_f)), std::istreambuf_iterator<char>());
+  std::string ref_str((std::istreambuf_iterator<char>(ref_f)), std::istreambuf_iterator<char>());
+  ASSERT_EQ(img_str.size(), 256U * 256U * 3U * 4U);
+  ASSERT_EQ(ref_str.size(), 8U * 8U * 128U * 4U);
+
+  std::unique_ptr<Lifetime, Retire> life(new Lifetime);
+  ASSERT_TRUE(life->node.Open());
+  life->opened = true;
+  life->node.SetHostFloor(0);
+  auto avail = llmp::platform::AvailableMemoryBytes();
+  ASSERT_TRUE(avail);
+  auto paid = en::ExecutionMetadataAllowance::Admit(life->node.catalog(), life->node.domain(),
+                                                    512 * kMiB, *avail, 1ULL << 30U);
+  ASSERT_TRUE(paid) << paid.error();
+  life->paid = *paid;
+  ASSERT_TRUE(life->weights.Open(art_path, {}));
+  const auto& artifact = life->weights.artifact();
+  auto stored = sp::StoredSpec(artifact);
+  ASSERT_TRUE(stored) << stored.error();
+
+  // Extract encoder prefix up to vae.unpack (reshape.spatial).
+  const auto& st = stored->stages[0];
+  std::vector<const sp::ComponentRef*> flat;
+  for (const auto& layer : st.layers)
+    for (const auto& c : layer.components) flat.push_back(&c);
+  std::size_t split = 0;
+  for (; split < flat.size(); ++split) {
+    if (flat[split]->kind == "reshape.spatial") break;
+  }
+  ASSERT_GT(split, 0U) << "VAE artifact lacks encoder stage";
+  ASSERT_LT(split, flat.size());
+
+  sp::ModelSpec enc_spec{.pipeline = sp::PipelineKind::kImage};
+  sp::Stage enc_st{.name = "vae_encoder", .role = sp::StageRole::kVae, .artifact = 0};
+  enc_st.stream = st.stream;
+  enc_st.folds = st.folds;
+  sp::Layer enc_layer;
+  for (std::size_t i = 0; i < split; ++i) {
+    enc_layer.components.push_back(*flat[i]);
+    enc_st.links.push_back(st.links[i]);
+  }
+  enc_st.layers.push_back(std::move(enc_layer));
+  enc_st.exports = {static_cast<std::uint16_t>(split)};
+  enc_spec.stages.push_back(std::move(enc_st));
+
+  auto source = sp::SourceOf(artifact);
+  ASSERT_TRUE(source) << source.error();
+  const std::array<std::span<const co::BoundTensor>, 1> tables{source->tensors};
+  const std::array<co::SpatialOwner, 1> owners{{{0, {256, 256, 3, 1}}}};
+  auto graph = co::BuildSpatialStep(enc_spec, tables, owners,
+                                    {[p = life->paid](std::uint64_t n) { return p->Charge(n); },
+                                     [p = life->paid](std::uint64_t n) { p->Release(n); }},
+                                    {.links = enc_spec.stages[0].links,
+                                     .reference_buffers = false,
+                                     .input_encoding = fm::Encoding::kF32,
+                                     .exports = enc_spec.stages[0].exports});
+  ASSERT_TRUE(graph) << graph.error();
+  life->cases[0].graph.emplace(std::move(*graph));
+
+  std::vector<en::GroupPlace> groups(artifact.groups().size(), en::GroupPlace::kDevice);
+  ASSERT_TRUE(life->weights.Reserve(life->node, groups, {}));
+  for (const auto& w : life->cases[0].graph->weights()) {
+    for (const auto& [pname, ppart] : w.parts) {
+      auto id = artifact.FindResource(pname);
+      ASSERT_TRUE(id) << "missing resource " << pname;
+      life->cases[0].bindings[{w.ref, ppart}] = *id;
+    }
+  }
+  ASSERT_TRUE(life->kernels.Create());
+  ASSERT_TRUE(
+      life->kernels->FundConstruction([p = life->paid](std::uint64_t n) { return p->Charge(n); },
+                                      [p = life->paid](std::uint64_t n) { p->Release(n); }));
+  ASSERT_TRUE(life->kernels->Declare(
+      {}, [p = life->paid](std::uint64_t n) { return p->Charge(n); },
+      [p = life->paid](std::uint64_t n) { p->Release(n); }));
+  ASSERT_TRUE(life->kernels.Bind("ltx25 vae enc"));
+  const auto owned = life->kernels->Backend();
+  ASSERT_TRUE(owned.owner && owned.owner->Ready());
+  const auto& table = owned.owner->backend();
+  constexpr std::uint64_t kLtxAct = 512 * kMiB;
+  constexpr std::uint64_t kLtxPool = 128 * kMiB;
+  ASSERT_TRUE(life->node.MapWorkspace(kLtxAct, kLtxPool));
+  auto launch = life->kernels->Launch({life->node.pool().base, Bytes(life->node.pool().bytes)},
+                                      /*allow_lanes=*/false);
+  ASSERT_TRUE(launch) << launch.error();
+  life->launch = std::move(*launch);
+  auto host = life->kernels.Pinned(16 * kMiB);
+  ASSERT_TRUE(host) << host.error();
+  life->host = static_cast<std::byte*>(*host);
+  life->step_runs.SetStaging(life->host, 4 * kMiB);
+  life->step_runs.SetLaunch(life->launch.get());
+
+  auto& item = life->cases[0];
+  en::GraphBuildIO io{item.graph->graph(), item.graph->graph().inputs(),
+                      item.graph->graph().outputs(), item.graph->weights()};
+  kn::Addresses addresses = Addresses(*life, item, false);
+  addresses.activation_bytes = kLtxAct;
+  auto program = en::BuildComponentProgram(
+      io, table, {}, addresses,
+      {.staged = std::vector(io.inputs.begin(), io.inputs.end()),
+       .written = table.written,
+       .within = table.within,
+       .alignment_staged = std::vector(io.inputs.begin(), io.inputs.end())});
+  ASSERT_TRUE(program) << program.error();
+  (*program)->ConstructionPaid();
+  item.program = std::move(*program);
+  ASSERT_TRUE(item.program->Bind(*life->launch));
+  ASSERT_TRUE(life->node.Start(Bytes(4ULL << 30U)));
+  ASSERT_TRUE(life->weights.Register(life->node, 0));
+
+  std::vector<ca::ExtentId> extents = life->kernels.extents();
+  extents.insert(extents.end(), life->node.activations().extents.begin(),
+                 life->node.activations().extents.end());
+  extents.insert(extents.end(), life->node.pool().extents.begin(), life->node.pool().extents.end());
+  const auto wext = life->weights.extents();
+  extents.insert(extents.end(), wext.begin(), wext.end());
+  std::ranges::sort(extents);
+  extents.erase(std::unique(extents.begin(), extents.end()), extents.end());
+  auto closure = life->node.catalog().ClosureOfExtents(extents);
+  ASSERT_TRUE(closure);
+  life->closure = std::move(*closure);
+  life->node.Run();
+
+  const std::uint64_t out_off = 4 * kMiB;
+  auto ran = life->node.WithRequest(0, life->closure, "ltx25 vae enc", [&]() -> en::Status {
+    auto copies = life->step_runs.Stage(
+        item.program->inputs(),
+        [&](std::size_t slot, std::span<std::byte> out) -> en::Status {
+          if (slot != 0 || out.size() != img_str.size()) return Error("slot mismatch");
+          std::memcpy(out.data(), img_str.data(), out.size());
+          return {};
+        },
+        0);
+    if (!copies) return Error(copies.error());
+    const auto& output = item.program->outputs()[0];
+    const std::array<en::RunCopy, 1> outputs{
+        {{en::support::Address(life->host + out_off), output.device_address, output.bytes}}};
+    en::StepQueued queued;
+    auto j = life->node.Job(
+        life->closure,
+        [&](llmp::providers::NativeStream native) {
+          queued = life->step_runs.Queue(item.runs, *copies, {}, *item.program, outputs, false,
+                                         life->stats, native);
+          return queued.result ? sc::JobResult::kQueued : sc::JobResult::kNotStarted;
+        },
+        "ltx25 vae enc run", 0);
+    if (!j) return j;
+    if (!queued.result) return Error(queued.result.error().detail);
+    return {};
+  });
+  ASSERT_TRUE(ran) << ran.error();
+
+  const auto& output = item.program->outputs()[0];
+  ASSERT_EQ(output.bytes, 8U * 8U * 128U * 4U);
+  const auto actual =
+      std::span(reinterpret_cast<const float*>(life->host + out_off), output.bytes / 4);
+  const auto ref = std::span(reinterpret_cast<const float*>(ref_str.data()), ref_str.size() / 4);
+  double dot = 0.0, na = 0.0, nr = 0.0, sum_sq = 0.0, max_abs = 0.0;
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(actual[i])) << "non-finite at " << i;
+    const double a = actual[i];
+    const double r = ref[i];
+    const double d = a - r;
+    dot += a * r;
+    na += a * a;
+    nr += r * r;
+    sum_sq += d * d;
+    max_abs = std::max(max_abs, std::abs(d));
+  }
+  const double cos = dot / (std::sqrt(na) * std::sqrt(nr) + 1e-12);
+  const double rms = std::sqrt(sum_sq / static_cast<double>(actual.size()));
+  const double rel_rms = rms / (std::sqrt(nr / static_cast<double>(actual.size())) + 1e-12);
+  std::fprintf(stderr,
+               "LTX-2.5 VAE Encoder vs diffusers oracle (256x256x1 -> 8x8x128): "
+               "cos=%.6f rms=%.6f rel_rms=%.6f max_abs=%.6f\n",
+               cos, rms, rel_rms, max_abs);
+  EXPECT_GE(cos, 0.999);
+  EXPECT_LE(rel_rms, 0.05);
+
   auto retired = life->Retire();
   ASSERT_TRUE(retired) << Failed(retired).value_or("");
 }
