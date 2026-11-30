@@ -151,6 +151,8 @@ class SelectionView {
                 const Policy& policy, bool row_invariant, bool capturable,
                 StateSpans state_spans = {}, RootAlignment root_alignment = {},
                 ActivationAlignment activation = {});
+  SelectionView(const execution::Registry&, const DeviceFacts&, const Policy&&, bool, bool,
+                StateSpans = {}, RootAlignment = {}, ActivationAlignment = {}) = delete;
 
   // A rewrite's exact map, before the next round queries this view.
   void Forward(const ir::Graph& before, const ir::Graph& after,

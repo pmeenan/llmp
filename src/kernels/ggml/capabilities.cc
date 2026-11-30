@@ -1039,7 +1039,9 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
 
 bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
-  if (!Built(q) || !p || q.row_invariant || q.arch < 80 || q.rows < 1 || q.rows > 8 || q.k < 256 ||
+  const std::uint64_t max_rows =
+      q.row_invariant ? static_cast<std::uint64_t>(kRowInvariantColumns) : 8ULL;
+  if (!Built(q) || !p || q.arch < 80 || q.rows < 1 || q.rows > max_rows || q.k < 256 ||
       (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
       !std::ranges::all_of(q.params.subspan(sizeof(*p)),
                            [](std::byte value) { return value == std::byte{0}; }) ||
@@ -1066,7 +1068,7 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
   if (!w || (w->encoding != Encoding::kBF16 && w->encoding != Encoding::kF16 &&
              w->encoding != Encoding::kF32))
     return false;
-  if (w->encoding != Encoding::kF32 && q.rows > 4) return false;
+  if (!q.row_invariant && w->encoding != Encoding::kF32 && q.rows > 4) return false;
   const std::uint64_t w_elem = w->encoding == Encoding::kF32 ? 4 : 2;
   return packed64(0, w->encoding, q.k, q.n, w_elem, 16) &&
          packed64(1, Encoding::kF32, q.k, q.rows, 4, 16) &&
@@ -1230,8 +1232,13 @@ bool QuantGlu(const ex::CapabilityQuery& q, ir::GluKind kind) {
   const auto g = ParamsOf<ir::GluParams>(q);
   const ex::OperandFormat* gate = Operand(q, 0);
   const ex::OperandFormat* up = Operand(q, 1);
-  return Built(q) && g && g->kind == kind && !g->swapped && q.rows == 1 && q.arch > 60 &&
-         gate != nullptr && up != nullptr && gate->encoding == up->encoding && Routed(q);
+  if (!Built(q) || !g || g->kind != kind || g->swapped || q.arch <= 60 || gate == nullptr ||
+      up == nullptr || gate->encoding != up->encoding)
+    return false;
+  if (q.rows == 1) return Routed(q);
+  return q.row_invariant && q.rows >= 1 &&
+         q.rows <= static_cast<std::uint64_t>(kRowInvariantColumns) &&
+         MmvqRouted(gate->encoding, q.arch, 1);
 }
 bool AcceptsQuantGeGlu(const ex::CapabilityQuery& q) {
   return QuantGlu(q, ir::GluKind::kGeGluTanh);
@@ -6581,8 +6588,11 @@ constexpr ex::Capability Bf16VectorProduct() {
 }
 
 constexpr ex::Capability Bf16Vec128Product() {
-  auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, false, {},
-                 4, {.min_rows = 1, .max_rows = 8, .k_multiple = 8, .n_multiple = 1});
+  auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, true, {},
+                 4, {.min_rows = 1,
+                     .max_rows = static_cast<std::uint32_t>(kRowInvariantColumns),
+                     .k_multiple = 8,
+                     .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }
@@ -6933,15 +6943,15 @@ const std::array kEntries = {
               {.min_rows = 1, .max_rows = 32, .k_multiple = 32}),
           kMmvqText},
     Entry{"ggml.mul_mat_geglu.mmvq_fused",
-          Cap(F(FusedKind::kMatMulGlu), kQuantGlu, &AcceptsQuantGeGlu, false),
+          Cap(F(FusedKind::kMatMulGlu), kQuantGlu, &AcceptsQuantGeGlu, true),
           "; selectable for the build's SASS architectures past Pascal: GELU-tanh of one column "
-          "over gate and up weights of one type, which upstream's ggml_cuda_should_use_mmvq "
-          "takes"},
+          "(or 1..32 columns per-column for D-092 row-invariant plans) over gate and up weights of "
+          "one type, which upstream's ggml_cuda_should_use_mmvq takes"},
     Entry{"ggml.mul_mat_glu.mmvq_fused",
-          Cap(F(FusedKind::kMatMulGlu), kQuantGlu, &AcceptsQuantSwiGlu, false),
+          Cap(F(FusedKind::kMatMulGlu), kQuantGlu, &AcceptsQuantSwiGlu, true),
           "; selectable for the build's SASS architectures past Pascal: SwiGLU of one column "
-          "over gate and up weights of one type, which upstream's ggml_cuda_should_use_mmvq "
-          "takes"},
+          "(or 1..32 columns per-column for D-092 row-invariant plans) over gate and up weights of "
+          "one type, which upstream's ggml_cuda_should_use_mmvq takes"},
     Entry{"ggml.mul_mat_geglu.mmq_fused",
           Cap(F(FusedKind::kMatMulGlu), kQuantMmqGlu, &AcceptsQuantMmqGeGlu, false),
           "; selectable from compute capability 7.5: GELU-tanh fused into MMQ over gate and up "

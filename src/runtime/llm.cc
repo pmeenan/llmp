@@ -437,11 +437,13 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
         "block keys by cell (QSA)");
   if (multi) {
     // 2-D spatial media spans (images/video) carry a grid (grid_w x grid_h == rows).
-    // 1-D sequential media spans (audio: grid_w == 0 && grid_h == 0) advance all
-    // M-RoPE axes sequentially like text tokens, so they add no 2-D rotary grid.
+    // Explicit 1-D sequential media spans (audio/embeddings: sequential == true,
+    // grid_w == 0 && grid_h == 0) advance all M-RoPE axes sequentially like text
+    // tokens, so they add no 2-D rotary grid; a spatial span omitting its grid is
+    // still refused.
     std::size_t grid_count = 0;
     for (const PromptMedia& m : media) {
-      if (m.grid_w == 0 && m.grid_h == 0) continue;
+      if (m.sequential && m.grid_w == 0 && m.grid_h == 0) continue;
       if (m.grid_w == 0 || m.grid_h == 0)
         return Error("this model places media rows by their grid, and a media span states none");
       if (std::uint64_t{m.grid_w} * m.grid_h != m.rows)
@@ -457,7 +459,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
       rotary_paid = std::move(*paid);
       rotary.reserve(grid_count);
       for (const PromptMedia& m : media) {
-        if (m.grid_w == 0 && m.grid_h == 0) continue;
+        if (m.sequential && m.grid_w == 0 && m.grid_h == 0) continue;
         rotary.push_back({.first = m.first, .h = m.grid_h, .w = m.grid_w});
       }
       if (!engine::ValidRotary(rotary)) return Error("a media prompt's grids are not a rotary map");

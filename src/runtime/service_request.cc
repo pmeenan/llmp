@@ -1871,7 +1871,8 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
                      .digest = images[i].digest,
                      .bidirectional = model.contract(images[i].encoder).spans != VisionSpans::kNone,
                      .grid_w = images[i].grid_w,
-                     .grid_h = images[i].grid_h});
+                     .grid_h = images[i].grid_h,
+                     .sequential = model.contract(images[i].encoder).audio});
   return std::nullopt;
 }
 

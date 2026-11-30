@@ -5368,4 +5368,40 @@ TEST(GgmlLowerTest, Track2DDShortConvKvPrepLowering) {
   }
 }
 
+TEST(GgmlLowerTest, AudioGluHalvesSigmoidLowersAndValidates) {
+  const auto registry = PlanningRegistry();
+  for (const std::uint64_t images : {std::uint64_t{1}, std::uint64_t{2}}) {
+    ir::Builder b(64);
+    b.SetOwner(0);
+    constexpr std::uint64_t kW = 95, kH = 1, kC = 1024;
+    const auto x_in =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({kW, kH, kC * 2, images})));
+    const auto x = b.Cont(x_in);
+    const std::uint64_t plane = kW * kH;
+    const std::uint64_t half = plane * kC;
+    const std::uint64_t full = half * 2;
+    const auto shape = ir::ShapeOf({kW, kH, kC, images});
+    const std::uint64_t image_stride = images > 1 ? full * 4 : half * 4;
+    const std::array<std::uint64_t, 4> strides{4, kW * 4, plane * 4, image_stride};
+    auto first = b.View(x, shape, strides, 0);
+    auto second = b.View(x, shape, strides, half * 4);
+    if (images > 1) {
+      first = b.Cont(first);
+      second = b.Cont(second);
+    }
+    b.Output(b.Mul(first, b.Unary(second, ir::UnaryFn::kSigmoid)));
+    auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    const auto plan = pl::Plan(built->Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), {}};
+    kn::Addresses addr{};
+    addr.activations = 0x10000000ULL;
+    addr.activation_bytes = 1ULL << 30U;
+    addr.activation_alignment = 256;
+    auto lowered = kg::LowerStep(kn::LowerInput(*plan, io, addr), registry, Device());
+    ASSERT_TRUE(lowered) << "images=" << images << ": " << lowered.error().detail;
+  }
+}
+
 }  // namespace

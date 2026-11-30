@@ -419,13 +419,19 @@ class Gemma4EnvelopeServingGpu : public Gemma4ServingGpu {
     // insufficient: exact selected-shape workspace admission pays its padding.
     auto* engine = dynamic_cast<rt::Llm*>(model);
     ASSERT_NE(engine, nullptr);
+    const bool common_read = engine->batching_caps().common_read;
+    std::uint64_t widest = 0;
+    for (std::size_t owner = 0; owner < tokens.size(); ++owner) {
+      widest = std::max<std::uint64_t>(widest, ((tokens[owner].size() + 1 + 255) / 256) * 256);
+    }
     bool joined_decode = false;
     engine->runner().plans().ForEach([&](const auto& plan) {
       const auto& shape = plan.key.shape;
       if (shape.phase != llmp::planner::Phase::kDecode || shape.segments.size() != 4) return;
       bool matching = true;
       for (std::size_t owner = 0; owner < tokens.size(); ++owner) {
-        const auto cells = ((tokens[owner].size() + 1 + 255) / 256) * 256;
+        const auto cells =
+            common_read ? widest : (((tokens[owner].size() + 1 + 255) / 256) * 256);
         matching &=
             shape.segments[owner].slot == owner && shape.segments[owner].read_cells == cells;
       }

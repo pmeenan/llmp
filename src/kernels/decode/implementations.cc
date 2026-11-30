@@ -150,8 +150,8 @@ const execution::OperandFormat* Operand(const execution::CapabilityQuery& q, std
 std::uint16_t Q8VectorPriority(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  return q.arch >= 80 && q.rows <= 4 && w && x && w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 &&
-                 x->ne[3] == 1
+  return q.arch >= 80 && (q.rows <= 4 || q.row_invariant) && w && x && w->ne[2] == 1 &&
+                 w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1
              ? 16
              : 3;
 }

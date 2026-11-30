@@ -150,6 +150,10 @@ struct SpatialOps {
                                                           std::optional<SpatialShape>,
                                                           std::optional<SpatialShape>) = nullptr;
   format::Encoding carry_encoding = format::Encoding::kF32;
+  // Optional per-ref / per-instance node bound overrides when a parameter mode
+  // (e.g. block-diagonal masks) needs more nodes than the default mode.
+  std::uint16_t (*max_nodes_ref)(const spec::ComponentRef&) = nullptr;
+  std::uint16_t (*max_nodes_instance)(const Instance&) = nullptr;
 };
 
 // Paid before copies/graph construction. The callbacks retain their actual

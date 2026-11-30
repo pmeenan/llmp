@@ -901,8 +901,23 @@ std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
       if (c + seen > p) io.output[c + (t * p)] = 0.0;
   return {};
 }
-// Up to 12 blocks for block-diagonal masks (~7 nodes/block), or causal/bidirectional.
-const SpatialOps kMask{MaskShape, MaskEmit, MaskReference, 96};
+std::uint16_t MaskMaxNodesRef(const spec::ComponentRef& ref) {
+  if (const spec::Param* p = ref.Find("block_diagonal"); p != nullptr) {
+    if (const auto* flag = std::get_if<bool>(&p->value); flag != nullptr && *flag) return 96;
+  }
+  return 32;
+}
+std::uint16_t MaskMaxNodesInstance(const Instance& in) {
+  return in.params.Flag("block_diagonal") ? 96 : 32;
+}
+// Causal/bidirectional masks need at most 32 nodes; block-diagonal masks up to
+// 12 blocks (~7 nodes/block) override to 96 via max_nodes_ref/instance.
+const SpatialOps kMask{.infer_shape = MaskShape,
+                       .emit = MaskEmit,
+                       .reference = MaskReference,
+                       .max_nodes = 32,
+                       .max_nodes_ref = MaskMaxNodesRef,
+                       .max_nodes_instance = MaskMaxNodesInstance};
 
 // -------------------------------------------------------------------- conv.1d
 

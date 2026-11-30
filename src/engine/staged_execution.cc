@@ -1109,6 +1109,27 @@ Status StagedExecution::CheckRequestBoundary() const {
   return {};
 }
 
+std::expected<bool, std::string> StagedExecution::EvictCachedGeometries() {
+  if (cached_states_.empty()) return false;
+  if (auto ok = CheckRequestBoundary(); !ok) return std::unexpected(ok.error());
+  while (!cached_states_.empty()) {
+    auto& c = cached_states_.front();
+    if (!c->released) {
+      c->plans.Clear();
+      if (auto retired = c->memory.Retire(); !retired) {
+        c->unproven.Mark();
+        c->flight.Retain(c);
+        state_->unproven.Mark();
+        state_->flight.Retain(state_);
+        return std::unexpected(std::format("cached geometry retirement: {}", retired.error()));
+      }
+      c->released = true;
+    }
+    cached_states_.erase(cached_states_.begin());
+  }
+  return true;
+}
+
 Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_lease) {
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       state_->flight.held() ||

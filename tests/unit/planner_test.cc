@@ -6558,7 +6558,8 @@ TEST(PlannerPatternCoverageTest, GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOw
           CheckRegisteredRewrite("gdn_owners", g, registry, matches);
           if (!matches) continue;
           CheckMatcherRewrites("gdn_owners", g, registry);
-          const SelectionView view(registry, kDevice, Policy{}, false, false);
+          const Policy default_policy{};
+          const SelectionView view(registry, kDevice, default_policy, false, false);
           auto rewritten =
               ApplyPatternTable(std::span(FindPattern("gdn_owners"), 1), g, view, nullptr);
           ASSERT_TRUE(rewritten) << rewritten.error().detail;
@@ -6647,7 +6648,8 @@ TEST(PlannerPatternCoverageTest, GdnChunkFoldsAPrefillConvolutionIntoTheRecurren
       CheckRegisteredRewrite("gdn_chunk", g, registry, matches);
       if (!matches) continue;
       CheckMatcherRewrites("gdn_chunk", g, registry);
-      const SelectionView view(registry, kDevice, Policy{}, false, false);
+      const Policy default_policy{};
+      const SelectionView view(registry, kDevice, default_policy, false, false);
       auto rewritten = ApplyPatternTable(std::span(FindPattern("gdn_chunk"), 1), g, view, nullptr);
       ASSERT_TRUE(rewritten) << rewritten.error().detail;
       std::size_t chunks = 0, unfused = 0, histories = 0;
@@ -6726,7 +6728,8 @@ TEST(PlannerPatternCoverageTest, GdnChunkGateFoldsTheGatedNormIntoTheRecurrence)
       CheckRegisteredRewrite("gdn_chunk_gate", g, registry, matches);
       if (!matches) continue;
       CheckMatcherRewrites("gdn_chunk_gate", g, registry);
-      const SelectionView view(registry, kDevice, Policy{}, false, false);
+      const Policy default_policy{};
+      const SelectionView view(registry, kDevice, default_policy, false, false);
       auto rewritten =
           ApplyPatternTable(std::span(FindPattern("gdn_chunk_gate"), 1), g, view, nullptr);
       ASSERT_TRUE(rewritten) << rewritten.error().detail;
@@ -6805,7 +6808,8 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesGatedOutputIntoBf16MatMul) 
     CheckRegisteredRewrite("gdn_chunk_bf16_out", g, registry, matches);
     if (!matches) continue;
     CheckMatcherRewrites("gdn_chunk_bf16_out", g, registry);
-    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    const Policy default_policy{};
+    const SelectionView view(registry, kDevice, default_policy, false, false);
     auto rewritten =
         ApplyPatternTable(std::span(FindPattern("gdn_chunk_bf16_out"), 1), g, view, nullptr);
     ASSERT_TRUE(rewritten) << rewritten.error().detail;
@@ -6885,7 +6889,8 @@ TEST(PlannerPatternCoverageTest, GdnChunkBf16OutFusesMultiOwnerConcatTree) {
     const TensorId proj = b.MatMul(wo, level.front());
     b.Output(proj);
     const auto g = Finish(b);
-    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    const Policy default_policy{};
+    const SelectionView view(registry, kDevice, default_policy, false, false);
     auto rewritten =
         ApplyPatternTable(std::span(FindPattern("gdn_chunk_bf16_out"), 1), g, view, nullptr);
     ASSERT_TRUE(rewritten) << rewritten.error().detail;
@@ -7010,7 +7015,8 @@ TEST(PlannerPatternCoverageTest, SsmGateNormBf16OutFusesOutputIntoBf16MatMul) {
     CheckRegisteredRewrite("ssm_gate_norm_bf16_out", g, registry, matches);
     if (!matches) continue;
     CheckMatcherRewrites("ssm_gate_norm_bf16_out", g, registry);
-    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    const Policy default_policy{};
+    const SelectionView view(registry, kDevice, default_policy, false, false);
     auto rewritten =
         ApplyPatternTable(std::span(FindPattern("ssm_gate_norm_bf16_out"), 1), g, view, nullptr);
     ASSERT_TRUE(rewritten) << rewritten.error().detail;
@@ -7797,7 +7803,8 @@ TEST(PlannerPatternTest, OwnerAttentionAcceptsWholeRootReshapeQueries) {
     auto graph = Finish(b);
     CheckRegisteredRewrite("owner_attention", graph, registry, mode == 0, &shape);
     if (mode == 0) {
-      const SelectionView view(registry, kDevice, Policy{}, false, false);
+      const Policy default_policy{};
+      const SelectionView view(registry, kDevice, default_policy, false, false);
       auto planned =
           ApplyPatternTable(std::span(FindPattern("owner_attention"), 1), graph, view, &shape);
       ASSERT_TRUE(planned) << planned.error().detail;
@@ -9349,7 +9356,8 @@ TEST(PlannerPatternCoverageTest, SsmChunkAbsorbsFusedDtGateAndRefusesObservedDt)
     CheckRegisteredRewrite("ssm_chunk", graph, registry, true);
     CheckMatcherRewrites("ssm_chunk", graph, registry);
 
-    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    const Policy default_policy{};
+    const SelectionView view(registry, kDevice, default_policy, false, false);
     auto planned = ApplyPatternTable(std::span(FindPattern("ssm_chunk"), 1), graph, view, nullptr);
     ASSERT_TRUE(planned) << planned.error().detail;
     int chunk_nodes = 0;
@@ -9444,7 +9452,8 @@ TEST(PlannerPatternCoverageTest, SsmOwnersAbsorbsFusedDtGateMultiOwner) {
     CheckRegisteredRewrite("ssm_owners", graph, registry, true);
     CheckMatcherRewrites("ssm_owners", graph, registry);
 
-    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    const Policy default_policy{};
+    const SelectionView view(registry, kDevice, default_policy, false, false);
     auto planned = ApplyPatternTable(std::span(FindPattern("ssm_owners"), 1), graph, view, nullptr);
     ASSERT_TRUE(planned) << planned.error().detail;
     int scan_nodes = 0;
@@ -9547,7 +9556,8 @@ TEST(PlannerPatternCoverageTest, SsmOwnersMultiOwnerWithNonZeroXbcViewOffset) {
     CheckRegisteredRewrite("ssm_owners", graph, registry, true);
     CheckMatcherRewrites("ssm_owners", graph, registry);
 
-    const SelectionView view(registry, kDevice, Policy{}, false, false);
+    const Policy default_policy{};
+    const SelectionView view(registry, kDevice, default_policy, false, false);
     auto planned = ApplyPatternTable(std::span(FindPattern("ssm_owners"), 1), graph, view, nullptr);
     ASSERT_TRUE(planned) << planned.error().detail;
     int conv_nodes = 0;
@@ -9663,7 +9673,8 @@ TEST(PlannerPatternCoverageTest, SsmOwnersChunksCohortsPastMaxOwners) {
       b.Output(joined);
       auto graph = Finish(b);
 
-      const SelectionView view(registry, kDevice, Policy{}, false, false);
+      const Policy default_policy{};
+      const SelectionView view(registry, kDevice, default_policy, false, false);
       auto planned =
           ApplyPatternTable(std::span(FindPattern("ssm_owners"), 1), graph, view, nullptr);
       ASSERT_TRUE(planned) << planned.error().detail;
@@ -10808,8 +10819,9 @@ TEST(PlannerPatternCoverageTest, AffineSiblingProductsMergesTwoOrThreeSplitDecod
   }
   const auto pat = FindPattern("affine_sibling_products");
   ASSERT_NE(pat, nullptr);
-  const SelectionView view(registry, kDevice, Policy{}, false, false);
-  const SelectionView verify_view(registry, kDevice, Policy{}, true, false);
+  const Policy default_policy{};
+  const SelectionView view(registry, kDevice, default_policy, false, false);
+  const SelectionView verify_view(registry, kDevice, default_policy, true, false);
   // Refusals: row_invariant verify plans, rows > 4, 8-bit weights, K not multiple of 512.
   for (const auto& bad : std::array{make_qkv(8), make_qkv(1, 8), make_qkv(1, 4, {}, 256)}) {
     const MatchContext ctx(bad, view);
@@ -10887,7 +10899,8 @@ TEST(PlannerPatternCoverageTest, TrellisSiblingProductsMergesTwoOrThreeTrellisDe
   }
   const auto pat = FindPattern("trellis_sibling_products");
   ASSERT_NE(pat, nullptr);
-  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  const Policy default_policy{};
+  const SelectionView view(registry, kDevice, default_policy, false, false);
   // Refusals: rows > 16, F32 input instead of F16, K not multiple of 128.
   for (const auto& bad :
        std::array{make_qkv(32), make_qkv(4, 3, 512, Encoding::kF32), make_qkv(4, 3, 192)}) {
@@ -10967,7 +10980,8 @@ TEST(PlannerPatternCoverageTest, Bf16SiblingProductsMergesTwoToSixDecodeProjs) {
   const auto pat = FindPattern("bf16_sibling_products");
   ASSERT_NE(pat, nullptr);
   const std::array<std::uint64_t, 2> pair{512, 256};
-  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  const Policy default_policy{};
+  const SelectionView view(registry, kDevice, default_policy, false, false);
   for (const auto& bad :
        std::array{make_siblings(pair, 5), make_siblings(pair, 2, 2304, Encoding::kF32),
                   make_siblings(pair, 2, 128), make_siblings(pair, 2, 264)}) {
@@ -10978,7 +10992,7 @@ TEST(PlannerPatternCoverageTest, Bf16SiblingProductsMergesTwoToSixDecodeProjs) {
       }
     }
   }
-  const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
+  const SelectionView ri_view(registry, kDevice, default_policy, true, false);
   const auto ok_graph = make_siblings(pair, 2);
   const MatchContext ri_ctx(ok_graph, ri_view);
   for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {
@@ -11038,7 +11052,8 @@ TEST(PlannerPatternCoverageTest, Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs)
   const auto pat = FindPattern("mxfp8_sibling_products");
   ASSERT_NE(pat, nullptr);
   const std::array<std::uint64_t, 2> pair{512, 256};
-  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  const Policy default_policy{};
+  const SelectionView view(registry, kDevice, default_policy, false, false);
   const auto make_bf16_pair = [&]() {
     ir::Builder b;
     const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2048, 2})));
@@ -11056,7 +11071,7 @@ TEST(PlannerPatternCoverageTest, Mxfp8SiblingProductsMergesTwoToFiveDecodeProjs)
       }
     }
   }
-  const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
+  const SelectionView ri_view(registry, kDevice, default_policy, true, false);
   const auto ok_graph = make_siblings(pair, 4);
   const MatchContext ri_ctx(ok_graph, ri_view);
   for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {
@@ -11110,7 +11125,8 @@ TEST(PlannerPatternCoverageTest, Bf16StackedSiblingsStacksSmallPrefillProjs) {
   // F32 operands, and row_invariant=true.
   const auto pat = FindPattern("bf16_stacked_siblings");
   ASSERT_NE(pat, nullptr);
-  const SelectionView view(registry, kDevice, Policy{}, false, false);
+  const Policy default_policy{};
+  const SelectionView view(registry, kDevice, default_policy, false, false);
   for (const auto& bad :
        std::array{make_pair(48, 48, 64), make_pair(128, 128, 256), make_pair(160, 160, 4096),
                   make_pair(48, 48, 4096, 5120, Encoding::kF32)}) {
@@ -11121,7 +11137,7 @@ TEST(PlannerPatternCoverageTest, Bf16StackedSiblingsStacksSmallPrefillProjs) {
       }
     }
   }
-  const SelectionView ri_view(registry, kDevice, Policy{}, true, false);
+  const SelectionView ri_view(registry, kDevice, default_policy, true, false);
   const auto ok_graph = make_pair(48, 48, 4096);
   const MatchContext ri_ctx(ok_graph, ri_view);
   for (std::uint32_t i = 0; i < ok_graph.nodes().size(); ++i) {

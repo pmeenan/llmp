@@ -23,7 +23,7 @@ inline constexpr std::uint32_t kAnchors = 4;
 // record (as the M3 runner laid them out). The preparer opens no artifact:
 // components_qwen38_models_test checks them against components::StageLayout
 // of the published v1 target's stored spec composed with its drafter.
-inline constexpr std::uint64_t kTargetStateBytes = 1182081024;
+inline constexpr std::uint64_t kTargetStateBytes = 1126342656;
 inline constexpr std::uint64_t kMtpStateBytes = 424255488;
 
 // Private benchmark inputs. The continuation is frozen conditioning text;

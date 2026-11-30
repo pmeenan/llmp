@@ -603,6 +603,9 @@ class Llm : public Served {
     std::uint64_t device = 0, device_bytes = 0;
     int owner = 0;
     std::uint32_t grid_w = 0, grid_h = 0;
+    // True for 1-D sequential media spans (e.g. audio, speaker/prompt embeddings)
+    // that intentionally carry no 2-D rotary grid on M-RoPE targets.
+    bool sequential = false;
   };
   // The history's key of row `row` of a media span of `rows` rows under
   // `digest` (a negative ID no token has; MediaKeyRegistry: the span's

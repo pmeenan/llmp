@@ -5102,8 +5102,11 @@ M3.
 - [ ] **Tokenization and output:** D-067 renderers for both fixture
       template hashes on M3's native tokenizer, stop rules and sampling
       (moved to M3), and the tool-call parser (moved to M3.5 by the owner,
-      2026-10-20, with Messages; here it serves the Responses route too);
-      host versus device sampling is settled against D-052's decode
+      2026-10-20, with Messages; here it serves the Responses route too,
+      adds remaining model `ToolCallFormat` registrations such as
+      `inkling-2-mini`, `llama-4-scout` and `command-r7b`, and adds
+      reader-side stray-tool-call rescue on no-tools requests for Inkling 2
+      Mini); host versus device sampling is settled against D-052's decode
       gates.
 - [ ] **Front door** ([M5 surface](client-api-baseline.md#m5-surface)),
       growing from M3's minimal Chat Completions:

@@ -1227,6 +1227,11 @@ Status VisionLlm::InstallBatch(Half& half, std::span<const PipelineOwner> owners
         "lease");
   }
   auto geometry = half.geometry(owners, half.results);
+  if (!geometry) {
+    auto evicted = half.typed->EvictCachedGeometries();
+    if (!evicted) return Error(evicted.error());
+    if (*evicted) geometry = half.geometry(owners, half.results);
+  }
   if (!geometry) return Error(geometry.error());
   if (auto replaced = half.typed->ReplaceGeometry(std::move(*geometry)); !replaced) {
     // Refused for room: the caller may reclaim that geometry's bytes

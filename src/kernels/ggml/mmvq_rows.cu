@@ -282,22 +282,8 @@ constexpr __host__ __device__ int RowsWarps(ggml_type type, RowsTable table, boo
           return 4;
       }
     case kRowsGb10:
-      if (!small_k && halve_iters) {
-        switch (type) {
-          case GGML_TYPE_Q4_0:
-          case GGML_TYPE_Q4_1:
-          case GGML_TYPE_Q5_0:
-          case GGML_TYPE_Q5_1:
-          case GGML_TYPE_Q8_0:
-          case GGML_TYPE_Q4_K:
-          case GGML_TYPE_Q5_K:
-          case GGML_TYPE_Q6_K:
-          case GGML_TYPE_IQ4_NL:
-            return 8;
-          default:
-            break;
-        }
-      }
+      // Matches patched GGML mmvq.cu (0027-llmp-mmvq-gb10-invariance.patch):
+      // uniform 4-warp reduction order across ncols_dst 1..8 on GB10.
       return 4;
     case kRowsRdna2:
       break;
@@ -537,11 +523,82 @@ void LaunchRows(const RowsArgs& a, RowsTable table, int warp_size, cudaStream_t 
       static_cast<uint32_t>(a.stride_sample_dst), static_cast<uint32_t>(a.ids_stride));
 }
 
+// Row-invariant routed MUL_MAT_ID (D-092): matches patched GGML
+// mul_mat_vec_q_moe (0027-llmp-mmvq-gb10-invariance.patch), which runs
+// single-token and multi-token routed products with 1 warp (32 lanes) per row.
+// One row per block ensures partial-row shapes never overread past nrows_x and
+// never touch output stride gaps.
+template <ggml_type type>
+__global__ void MulMatIdVecQRowsKernel(const void* vx_ptr, const void* vy_ptr,
+                                       const int32_t* ids_ptr, float* dst_ptr,
+                                       const uint32_t ncols_x, const uint32_t nrows_x,
+                                       const uint3 nchannels_y, const uint32_t stride_row_x,
+                                       const uint32_t stride_col_y, const uint32_t stride_col_dst,
+                                       const uint32_t stride_channel_x,
+                                       const uint32_t stride_channel_y,
+                                       const uint32_t stride_channel_dst,
+                                       const uint32_t ids_stride) {
+  const void* GGML_CUDA_RESTRICT vx = vx_ptr;
+  const void* GGML_CUDA_RESTRICT vy = vy_ptr;
+  const int32_t* GGML_CUDA_RESTRICT ids = ids_ptr;
+  float* GGML_CUDA_RESTRICT dst = dst_ptr;
+
+  constexpr int qk = ggml_cuda_type_traits<type>::qk;
+  constexpr int qi = ggml_cuda_type_traits<type>::qi;
+  constexpr int vdr = RowsVdr(type);
+  constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+  constexpr VecDot vec_dot_q_cuda = RowsVecDot(type);
+  constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+  const uint32_t row0 = blockIdx.x;
+  if (row0 >= nrows_x) return;
+  const uint32_t channel_dst = blockIdx.y;
+  const uint32_t token = blockIdx.z;
+  const int blocks_per_row_x = ncols_x / qk;
+
+  ggml_cuda_pdl_sync();
+  const uint32_t channel_x = ids[channel_dst + token * ids_stride];
+  const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+
+  const block_q8_1* y =
+      static_cast<const block_q8_1*>(vy) + channel_y * stride_channel_y + token * stride_col_y;
+  const int kbx_offset = channel_x * stride_channel_x + row0 * stride_row_x;
+
+  float tmp = 0.0f;
+  for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    const int kby = kbx * (qk / QK8_1);
+    const int kqs = vdr * (threadIdx.x % (qi / vdr));
+    tmp += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+  }
+  ggml_cuda_pdl_lc();
+
+  tmp = warp_reduce_sum<warp_size>(tmp);
+  if (threadIdx.x == 0) {
+    dst[token * stride_col_dst + channel_dst * stride_channel_dst + row0] = tmp;
+  }
+}
+
+template <ggml_type type>
+void LaunchRoutedRows(const RowsArgs& a, int warp_size, cudaStream_t stream) {
+  const dim3 block_nums(static_cast<unsigned>(a.nrows_x), static_cast<unsigned>(a.nchannels_dst),
+                        static_cast<unsigned>(a.columns));
+  const dim3 block_dims(static_cast<unsigned>(warp_size), 1, 1);
+  const uint3 nchannels_y_fd = init_fastdiv_values(static_cast<uint64_t>(a.nchannels_y));
+  const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
+  ggml_cuda_kernel_launch(
+      MulMatIdVecQRowsKernel<type>, params, a.vx, a.vy, a.ids, a.dst,
+      static_cast<uint32_t>(a.ncols_x), static_cast<uint32_t>(a.nrows_x), nchannels_y_fd,
+      static_cast<uint32_t>(a.stride_row_x), static_cast<uint32_t>(a.stride_col_y),
+      static_cast<uint32_t>(a.stride_col_dst), static_cast<uint32_t>(a.stride_channel_x),
+      static_cast<uint32_t>(a.stride_channel_y), static_cast<uint32_t>(a.stride_channel_dst),
+      static_cast<uint32_t>(a.ids_stride));
+}
+
 template <ggml_type type, bool small_k, bool halve_iters>
 void SwitchColumns(const RowsArgs& a, bool per_token, RowsTable table, int warp_size,
                    cudaStream_t stream) {
   if (per_token) {
-    LaunchRows<type, 1, small_k, halve_iters, true>(a, table, warp_size, stream);
+    LaunchRoutedRows<type>(a, warp_size, stream);
     return;
   }
   constexpr int kChunk = 8;

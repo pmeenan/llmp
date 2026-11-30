@@ -1314,6 +1314,11 @@ Status EnginePipeline::InstallBatch(std::span<const PipelineOwner> owners) {
     return switched ? RefreshClosures() : Status{};
   }
   auto geometry = geometry_(owners, results_);
+  if (!geometry) {
+    auto evicted = typed_->EvictCachedGeometries();
+    if (!evicted) return Error(evicted.error());
+    if (*evicted) geometry = geometry_(owners, results_);
+  }
   if (!geometry) return Error(geometry.error());
   if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced) return replaced;
   return RefreshClosures();
@@ -1354,7 +1359,8 @@ Status EnginePipeline::EncodeMedia(std::span<const PipelineInput> inputs,
            .digest = input.images[k]->digest,
            .bidirectional = vision->contract(input.images[k]->encoder).spans != VisionSpans::kNone,
            .grid_w = input.images[k]->grid_w,
-           .grid_h = input.images[k]->grid_h});
+           .grid_h = input.images[k]->grid_h,
+           .sequential = vision->contract(input.images[k]->encoder).audio});
   }
   // The encoder's geometry may have changed: the pipeline's closures are
   // the union again.
@@ -1788,6 +1794,7 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
             .rows = static_cast<std::uint32_t>(inputs[i].tokens.size()),
             .values = inputs[i].prompt_embeddings,
             .bidirectional = false,
+            .sequential = true,
         };
         media = media_storage[i];
       } else if (first && inputs[i].speaker_row && !inputs[i].speaker_embedding.empty()) {
@@ -1796,6 +1803,7 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
             .rows = 1,
             .values = inputs[i].speaker_embedding,
             .bidirectional = false,
+            .sequential = true,
         };
         media = media_storage[i];
       }
@@ -2080,6 +2088,11 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::RunCombi
       return Error(replaced.error());
   } else {
     auto geometry = combined_geometry_(batch, results_);
+    if (!geometry) {
+      auto evicted = typed_->EvictCachedGeometries();
+      if (!evicted) return Error(evicted.error());
+      if (*evicted) geometry = combined_geometry_(batch, results_);
+    }
     if (!geometry) return Error(geometry.error());
     if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced)
       return Error(replaced.error());
@@ -2116,6 +2129,11 @@ Status EnginePipeline::RunCombinedLoop(
       return Error(replaced.error());
   } else {
     auto geometry = combined_geometry_(batch, results_);
+    if (!geometry) {
+      auto evicted = typed_->EvictCachedGeometries();
+      if (!evicted) return Error(evicted.error());
+      if (*evicted) geometry = combined_geometry_(batch, results_);
+    }
     if (!geometry) return Error(geometry.error());
     if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced)
       return Error(replaced.error());

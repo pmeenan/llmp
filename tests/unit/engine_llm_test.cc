@@ -4056,10 +4056,16 @@ TEST_F(MediaPromptLlmTest, GridsPlaceMediaRowsAndShiftLaterSteps) {
   rt::Llm::PromptMedia b_media{
       .first = 60, .rows = 40, .values = b_values, .digest = {8}, .bidirectional = false};
   rt::Llm::Branch& a = BranchAt(0);
-  // 1-D sequential spans (audio: grid_w == 0 && grid_h == 0) are accepted without a 2-D rotary
-  // grid.
+  // Spatial spans without a grid (sequential == false, grid_w == 0 && grid_h == 0) are refused.
+  EXPECT_FALSE(a.BeginMediaPrompt(prompt, std::array{a_media, b_media})) << "no grid";
+  // Explicit 1-D sequential spans (audio: sequential == true, grid_w == 0 && grid_h == 0) are
+  // accepted without a 2-D rotary grid.
   {
-    auto audio_like = a.BeginMediaPrompt(prompt, std::array{a_media, b_media});
+    auto seq_a = a_media;
+    auto seq_b = b_media;
+    seq_a.sequential = true;
+    seq_b.sequential = true;
+    auto audio_like = a.BeginMediaPrompt(prompt, std::array{seq_a, seq_b});
     ASSERT_TRUE(audio_like) << audio_like.error();
     (*audio_like)->Cancel();
     std::ignore = (*audio_like)->Finish();
@@ -4626,6 +4632,9 @@ class SpeedPolicyProbeTest : public LlmFixture {
     Wave::Costs costs{};
     costs[kWidth2] = cost;
     wave_mode_.emplace(costs);
+    // Keep wall-clock calibration under CPU load from replacing the synthetic
+    // fake-backend cost with host jitter.
+    entry_.overrides["wave_costs"] = std::vector<double>{0.0, cost};
     Start(/*drafters=*/true, /*speculate=*/true);
   }
   const Wave& Policy() const { return rt::LlmTestAccess::WaveMode(*llm_); }

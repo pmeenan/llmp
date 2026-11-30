@@ -211,7 +211,8 @@ std::expected<SpatialValue, std::string> HalvesEmit(SpatialFragment& f) {
   const std::uint64_t full = half * 2;
   const auto x = b.Cont(f.input);
   const auto shape = ir::ShapeOf({out->width, out->height, out->channels, out->images});
-  const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, full * 4};
+  const std::uint64_t image_stride = out->images > 1 ? full * 4 : half * 4;
+  const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, image_stride};
   auto first = b.View(x, shape, strides, 0);
   auto second = b.View(x, shape, strides, half * 4);
   if (out->images > 1) {

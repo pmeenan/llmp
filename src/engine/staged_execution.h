@@ -222,6 +222,10 @@ class StagedExecution final : public PagedModel {
   // True when `layout` is the active geometry or one of the retained inactive
   // geometries (so ReplaceRequest can switch to it without ReplaceGeometry).
   bool HasLayout(const base::Sha256Digest& layout) const;
+  // Retire all retained inactive geometries (at an idle request boundary) to
+  // release their compiler/device metadata before building a new geometry.
+  // Returns true if at least one cached geometry was evicted.
+  std::expected<bool, std::string> EvictCachedGeometries();
   Status FirstOutput(std::string& sha);
   Status Finish(std::string& sha, const std::function<bool()>& should_continue = {});
   // The whole sequence at once (a composite pipeline's typed stages, whose

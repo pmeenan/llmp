@@ -217,12 +217,17 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
   EXPECT_GE(pipelines, 1U);
   EXPECT_EQ(image_components, 3 * pipelines);
   EXPECT_EQ(speech_pipelines, rt::SpeechApprovals().size());
-  std::vector<std::tuple<std::string_view, std::string_view, std::string_view>>
+  std::vector<std::tuple<std::string_view, std::string_view, std::string_view, std::string>>
       unique_speech_components;
   for (const auto& p : rt::SpeechApprovals()) {
     for (const auto& c : p.components) {
+      llmp::base::Sha256 src_hash;
+      for (const auto& s : c.artifact.sources) {
+        src_hash.Update(s.name).Update(":").Update(s.sha256).Update("\n");
+      }
       unique_speech_components.emplace_back(c.artifact.architecture, c.artifact.spec,
-                                            c.artifact.inventory);
+                                            c.artifact.inventory,
+                                            llmp::base::ToHex(src_hash.Finish()));
     }
   }
   std::ranges::sort(unique_speech_components);

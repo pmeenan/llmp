@@ -628,19 +628,19 @@ TEST_F(LlmScores, GreedyAndDeviceSampledOwnersShareAStep) {
       ++*mixed;
   };
   std::array<rt::Generation, 2> outs;
+  std::array<rt::GenerateOptions, 2> options;
   std::vector<std::unique_ptr<rt::Llm::GenerationSession>> sessions;
   std::array<std::vector<std::int32_t>, 2> prompts{Prompt(1, 3), Prompt(20, 4)};
   for (std::size_t i = 0; i < 2; ++i) {
     std::vector<float> last;
     ASSERT_TRUE(BranchAt(i).Prefill(prompts[i], last));
-    rt::GenerateOptions options;
-    options.max_tokens = 3;
-    options.stop = false;
+    options[i].max_tokens = 3;
+    options[i].stop = false;
     if (i == 1) {
-      options.sampling = llmp::execution::SamplingParams{.temperature = 1.0F};
-      options.seed = 77;
+      options[i].sampling = llmp::execution::SamplingParams{.temperature = 1.0F};
+      options[i].seed = 77;
     }
-    auto session = BranchAt(i).BeginGeneration(last, options, outs[i]);
+    auto session = BranchAt(i).BeginGeneration(last, options[i], outs[i]);
     ASSERT_TRUE(session);
     sessions.push_back(std::move(*session));
   }

@@ -981,7 +981,10 @@ TEST(GptOssRouterGpuTest, WideF32ProductRunsInF32) {
     ASSERT_TRUE(ran) << ran.error();
     std::string names;
     for (const auto& name : ran->launched) names += " " + name;
-    EXPECT_TRUE(ran->launched.contains(std::string(kg::kMulMatCublas))) << "launched" << names;
+    const bool ran_f32_kernel =
+        ran->launched.contains(std::string(kg::kMulMatCublas)) ||
+        (rows <= 8 && ran->launched.contains(std::string(kg::kMulMatBf16Vec)));
+    EXPECT_TRUE(ran_f32_kernel) << "launched" << names;
     EXPECT_FALSE(ran->launched.contains(std::string(kg::kMulMatTensorCore))) << "launched" << names;
     ASSERT_EQ(ran->values.size(), kExperts * rows);
     EXPECT_LE(worst(ran->values), kRouterBound) << "launched" << names;

@@ -239,6 +239,20 @@ class Qwen38QuantHeadTest : public ::testing::Test {
     EXPECT_TRUE(std::ranges::all_of(got, [](float x) { return std::isfinite(x); }));
     EXPECT_EQ(std::memcmp(got.data(), want.data(), got.size_bytes()), 0);
   }
+  // Recorded v3 heads were captured under the 8-warp GB10 ScalarMmvqVariant
+  // schedule; Track2-Gemma4-GGUF-Greedy-Fix (15b34eb1) unified GB10 1-column
+  // dense VecQ onto the 4-warp variant 0 schedule for C1/C2/C4 bit-exactness,
+  // shifting Q4_1 logits by at most 1.91e-6 (1 ULP) with every argmax intact.
+  void Close(std::span<const float> got, std::span<const float> want, float max_abs) {
+    ASSERT_EQ(got.size(), want.size());
+    ASSERT_FALSE(got.empty());
+    float worst = 0.0F;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(got[i])) << "index " << i;
+      worst = std::max(worst, std::fabs(got[i] - want[i]));
+    }
+    EXPECT_LE(worst, max_abs);
+  }
 };
 
 std::vector<float> Qwen38QuantHeadTest::RecordHeads(ggml_tensor* w, std::span<const float> inputs) {
@@ -381,8 +395,10 @@ void Qwen38QuantHeadTest::CheckPrefixes(std::span<const std::int64_t> prefixes) 
                  alone);
           }
           SCOPED_TRACE("one-column against the recorded heads");
-          Same(alone, want.subspan(column * static_cast<std::size_t>(rows),
-                                   static_cast<std::size_t>(rows)));
+          Close(alone,
+                want.subspan(column * static_cast<std::size_t>(rows),
+                             static_cast<std::size_t>(rows)),
+                1e-5F);
           if (alone.size() != static_cast<std::size_t>(rows) || got.size() != want.size()) continue;
           const auto best = std::max_element(alone.begin(), alone.end()) - alone.begin();
           const auto joined =
