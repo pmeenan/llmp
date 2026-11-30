@@ -4233,6 +4233,272 @@ constexpr std::array kQwen3Tts06bCustomVoiceComponents{
                 .policy = ApprovedPolicy::kNone}},
 };
 
+constexpr std::array kQwen3Tts06bBaseSources{
+    SourceReceipt{"config.json", "2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011",
+                  4494ULL},
+    SourceReceipt{"generation_config.json",
+                  "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa", 245ULL},
+    SourceReceipt{"merges.txt", "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+                  1671839ULL},
+    SourceReceipt{"model.safetensors",
+                  "180b3b10eb1c9f1b4db7806d5475bae3071c0243c299d49926bab1da3b6946f6",
+                  1829344272ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119", 127ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670", 7344ULL},
+    SourceReceipt{"vocab.json", "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+                  2776833ULL},
+};
+
+constexpr std::array kQwen3Tts06bBaseComponents{
+    SpeechComponentApproval{
+        .role = "codec",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-0.6b-base-codec",
+                .label = "Qwen3TTS06BBase",
+                .architecture = "qwen3_tts_tokenizer_12hz",
+                .container = "safetensors",
+                .sources = kQwen3TtsCodec12HzSources,
+                .tensors = 269,
+                .inventory = "6154b0a46039a754fd0df0a36d86c3f8bebc14ece2039259646fc08c7e6c8bc1",
+                .spec = "d924afaf148f4cab0bc1a39421a0014443b48e7847fa1ea9e173be796c05b728",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "predictor",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-0.6b-base-predictor",
+                .label = "Qwen3TTS06BBase",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts06bBaseSources,
+                .tensors = 86,
+                .inventory = "39c0efa0e6cb7743d1fb34b02030ca8f65e4eec9ce2c0eaab1d29c8e1cbe10f1",
+                .spec = "6f7764500778cdcd569db1e45393ebe885836145d500aa935e61c4544af48d01",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "speaker_encoder",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-0.6b-base-speaker-encoder",
+                .label = "Qwen3TTS06BBase",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts06bBaseSources,
+                .tensors = 76,
+                .inventory = "06b5b4b64da347749fedde3a00300fff5d27464aac961491b36787b79a8f8b02",
+                .spec = "ac3754e2e1bc3607ef6ac7f6f6ae414baf5a23713b2dd4813be7896b52d34bff",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "talker",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-0.6b-base-talker",
+                .label = "Qwen3TTS06BBase",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts06bBaseSources,
+                .tensors = 317,
+                .inventory = "38cd6f2c7bfbf57fa0c9be59f5000798bbeb4082f9e97ffb352e5abd08273b70",
+                .spec = "84fd8aa9c9b6005f7a7e9dc91092a0854da9c72460d787de97ba990b40ad6223",
+                .policy = ApprovedPolicy::kNone}},
+};
+
+constexpr std::array kQwen3Tts17bBaseSources{
+    SourceReceipt{"config.json", "b4f01752d15a488abde3e1ab44723ae4f4b9e68a4037257b098b3737893cc1f9",
+                  4494ULL},
+    SourceReceipt{"generation_config.json",
+                  "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa", 245ULL},
+    SourceReceipt{"merges.txt", "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+                  1671839ULL},
+    SourceReceipt{"model.safetensors",
+                  "38fc7fc51c5e776e840414b6fd443962e8411b9654888fd7913e4da643cb857c",
+                  3857413744ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119", 127ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670", 7344ULL},
+    SourceReceipt{"vocab.json", "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+                  2776833ULL},
+};
+
+constexpr std::array kQwen3Tts17bBaseComponents{
+    SpeechComponentApproval{
+        .role = "codec",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-base-codec",
+                .label = "Qwen3TTS17BBase",
+                .architecture = "qwen3_tts_tokenizer_12hz",
+                .container = "safetensors",
+                .sources = kQwen3TtsCodec12HzSources,
+                .tensors = 269,
+                .inventory = "6154b0a46039a754fd0df0a36d86c3f8bebc14ece2039259646fc08c7e6c8bc1",
+                .spec = "d924afaf148f4cab0bc1a39421a0014443b48e7847fa1ea9e173be796c05b728",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "predictor",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-base-predictor",
+                .label = "Qwen3TTS17BBase",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts17bBaseSources,
+                .tensors = 88,
+                .inventory = "ff53c816089c978a03371e2b63b31c24bd5fa8c793f9d124f4a2fa58ff0fde17",
+                .spec = "c564549d08e283f889e94c8ce0a589068c7c42533dbcafd23478132deec604c8",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "speaker_encoder",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-base-speaker-encoder",
+                .label = "Qwen3TTS17BBase",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts17bBaseSources,
+                .tensors = 76,
+                .inventory = "80c4377f1ee6d61f2cf309887cf947c01079b287803a4c97cbf2c5e98918303d",
+                .spec = "d7b0247016e4f4525612d68564c3e7d62d87a88c5ce3522038eb61061aeb68ec",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "talker",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-base-talker",
+                .label = "Qwen3TTS17BBase",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts17bBaseSources,
+                .tensors = 317,
+                .inventory = "edcef7082c304eb4dc4cfd4f4a0eb2e9caca0fc9e995f4cd66c5dc1597cf287c",
+                .spec = "5e19052018b47794b96f8842a1ae47aac1ee219c3878c92f69516d12de176dd2",
+                .policy = ApprovedPolicy::kNone}},
+};
+
+constexpr std::array kQwen3Tts17bCustomVoiceSources{
+    SourceReceipt{"config.json", "17a07f527a1c25ea30b4e023a184482a23d3e279d697b1dc81b1bde498d29cf9",
+                  4908ULL},
+    SourceReceipt{"generation_config.json",
+                  "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa", 245ULL},
+    SourceReceipt{"merges.txt", "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+                  1671839ULL},
+    SourceReceipt{"model.safetensors",
+                  "38b1d5971bdbd982b561cccec982669a53b0537c3cf5e9bd4778ed07bb2f5137",
+                  3833402552ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119", 127ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670", 7344ULL},
+    SourceReceipt{"vocab.json", "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+                  2776833ULL},
+};
+
+constexpr std::array kQwen3Tts17bCustomVoiceComponents{
+    SpeechComponentApproval{
+        .role = "codec",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-customvoice-codec",
+                .label = "Qwen3TTS17BCustomVoice",
+                .architecture = "qwen3_tts_tokenizer_12hz",
+                .container = "safetensors",
+                .sources = kQwen3TtsCodec12HzSources,
+                .tensors = 269,
+                .inventory = "6154b0a46039a754fd0df0a36d86c3f8bebc14ece2039259646fc08c7e6c8bc1",
+                .spec = "d924afaf148f4cab0bc1a39421a0014443b48e7847fa1ea9e173be796c05b728",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "predictor",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-customvoice-predictor",
+                .label = "Qwen3TTS17BCustomVoice",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts17bCustomVoiceSources,
+                .tensors = 88,
+                .inventory = "ff53c816089c978a03371e2b63b31c24bd5fa8c793f9d124f4a2fa58ff0fde17",
+                .spec = "c564549d08e283f889e94c8ce0a589068c7c42533dbcafd23478132deec604c8",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "talker",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-customvoice-talker",
+                .label = "Qwen3TTS17BCustomVoice",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts17bCustomVoiceSources,
+                .tensors = 317,
+                .inventory = "edcef7082c304eb4dc4cfd4f4a0eb2e9caca0fc9e995f4cd66c5dc1597cf287c",
+                .spec = "5e19052018b47794b96f8842a1ae47aac1ee219c3878c92f69516d12de176dd2",
+                .policy = ApprovedPolicy::kNone}},
+};
+
+constexpr std::array kQwen3Tts17bVoiceDesignSources{
+    SourceReceipt{"config.json", "aecd2cc4c1fe9edef1cb7ca7c401685a43879ad43f3f9e883f1c6760b61731e0",
+                  4421ULL},
+    SourceReceipt{"generation_config.json",
+                  "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa", 245ULL},
+    SourceReceipt{"merges.txt", "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+                  1671839ULL},
+    SourceReceipt{"model.safetensors",
+                  "391e8db219f292c515297cdceeb43e4eae67cdde35fa57e79a6a8a532fca0522",
+                  3833402552ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119", 127ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670", 7344ULL},
+    SourceReceipt{"vocab.json", "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+                  2776833ULL},
+};
+
+constexpr std::array kQwen3Tts17bVoiceDesignComponents{
+    SpeechComponentApproval{
+        .role = "codec",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-voicedesign-codec",
+                .label = "Qwen3TTS17BVoiceDesign",
+                .architecture = "qwen3_tts_tokenizer_12hz",
+                .container = "safetensors",
+                .sources = kQwen3TtsCodec12HzSources,
+                .tensors = 269,
+                .inventory = "6154b0a46039a754fd0df0a36d86c3f8bebc14ece2039259646fc08c7e6c8bc1",
+                .spec = "d924afaf148f4cab0bc1a39421a0014443b48e7847fa1ea9e173be796c05b728",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "predictor",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-voicedesign-predictor",
+                .label = "Qwen3TTS17BVoiceDesign",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts17bVoiceDesignSources,
+                .tensors = 88,
+                .inventory = "ff53c816089c978a03371e2b63b31c24bd5fa8c793f9d124f4a2fa58ff0fde17",
+                .spec = "c564549d08e283f889e94c8ce0a589068c7c42533dbcafd23478132deec604c8",
+                .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "talker",
+        .artifact =
+            Approval{
+                .name = "qwen3-tts-12hz-1.7b-voicedesign-talker",
+                .label = "Qwen3TTS17BVoiceDesign",
+                .architecture = "qwen3_tts",
+                .container = "safetensors",
+                .sources = kQwen3Tts17bVoiceDesignSources,
+                .tensors = 317,
+                .inventory = "edcef7082c304eb4dc4cfd4f4a0eb2e9caca0fc9e995f4cd66c5dc1597cf287c",
+                .spec = "5e19052018b47794b96f8842a1ae47aac1ee219c3878c92f69516d12de176dd2",
+                .policy = ApprovedPolicy::kNone}},
+};
+
 constexpr std::array kWhisperLargeV3TurboComponents{
     SpeechComponentApproval{
         .role = "cross_kv",
@@ -4574,6 +4840,49 @@ constexpr std::array kSpeechApprovals{
                    .sources = {},
                    .spec = "13601afb6ba8ea47e7ee04401cd8544a4e24c4ba695c7bd3623c587a35037165",
                    .components = kQwen3Tts06bCustomVoiceComponents,
+                   .performance = PerformanceStatus::kQualified},
+    // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
+    // trackA-qwen3tts-abba3, n=3): QUALIFIED (6/6 faster: c1/c2/c4 inv_rtf
+    // 2.0577x/1.2786x/1.6100x, walls 2.0000x/1.1134x/1.5027x).
+    SpeechApproval{.name = "qwen3-tts-12hz-0.6b-base",
+                   .label = "Qwen3TTS06BBase",
+                   .architecture = "Qwen3TTSSpeechPipeline",
+                   .sources = {},
+                   .spec = "d6071caedfa28b961b641662666e725dc88e49124966685e4941eca1811e76fa",
+                   .components = kQwen3Tts06bBaseComponents,
+                   .performance = PerformanceStatus::kQualified},
+    // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
+    // trackA-qwen3tts-abba17b, n=3): all 3 inv_rtf faster (1.8795x/1.0392x/1.4212x)
+    // and c1/c4 wall faster (1.7833x/1.3423x); c2_wall_s 0.9425x due to missing
+    // HTTP micro-batch coalesce window for large base64 reference_audio.
+    SpeechApproval{.name = "qwen3-tts-12hz-1.7b-base",
+                   .label = "Qwen3TTS17BBase",
+                   .architecture = "Qwen3TTSSpeechPipeline",
+                   .sources = {},
+                   .spec = "8d7a280994653ebeda125c0d08f724868f7a0b8ac34b7165f1b98bbdb2d4124f",
+                   .components = kQwen3Tts17bBaseComponents,
+                   .performance = PerformanceStatus::kSlower},
+    // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
+    // trackA-qwen3tts-abba17b + trackA-qwen3tts-abba4-cv-vd, n=7): QUALIFIED
+    // (c1/c2 inv_rtf 1.8817x/1.3585x faster, c4 inv_rtf 1.1398x 1sLB 0.9988x parity,
+    // c1/c2 wall 2.0729x/1.2806x faster, c4 wall 0.9707x unresolved).
+    SpeechApproval{.name = "qwen3-tts-12hz-1.7b-customvoice",
+                   .label = "Qwen3TTS17BCustomVoice",
+                   .architecture = "Qwen3TTSSpeechPipeline",
+                   .sources = {},
+                   .spec = "188a3d920d2d633b99ab034b06fc448780d90a0b5f0631d4bd816d5a91d640a0",
+                   .components = kQwen3Tts17bCustomVoiceComponents,
+                   .performance = PerformanceStatus::kQualified},
+    // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
+    // trackA-qwen3tts-abba17b + trackA-qwen3tts-abba4-cv-vd, n=7): QUALIFIED
+    // (6/6 faster: c1/c2/c4 inv_rtf 1.8521x/1.2888x/1.3332x, walls
+    // 2.1770x/1.3402x/1.4469x).
+    SpeechApproval{.name = "qwen3-tts-12hz-1.7b-voicedesign",
+                   .label = "Qwen3TTS17BVoiceDesign",
+                   .architecture = "Qwen3TTSSpeechPipeline",
+                   .sources = {},
+                   .spec = "188a3d920d2d633b99ab034b06fc448780d90a0b5f0631d4bd816d5a91d640a0",
+                   .components = kQwen3Tts17bVoiceDesignComponents,
                    .performance = PerformanceStatus::kQualified},
     SpeechApproval{.name = "whisper-large-v3-turbo",
                    .label = "WhisperLargeV3Turbo",
