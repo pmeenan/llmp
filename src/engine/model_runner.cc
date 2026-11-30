@@ -1457,7 +1457,10 @@ bool ModelRunner::SettleRowReads(RowTableState& table) {
   }
   if (table.prefetch_ahead.active()) {
     if (table.prefetch_ahead.Pump()) {
-      table.prefetch_ready = true;
+      table.prefetch_ready = table.prefetch_ahead.succeeded();
+      if (!table.prefetch_ready) {
+        table.prefetch_age = 0;
+      }
     }
   }
   if (!table.reads_unproven) return true;

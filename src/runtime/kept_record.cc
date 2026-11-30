@@ -645,8 +645,13 @@ std::expected<Record, std::string> Decode(std::string_view text, RequestMemory* 
     r.tokens.reserve(tokens.size());
   }
   for (std::size_t i = 0; i < tokens.size(); ++i) {
-    auto token = Get<std::uint32_t>(tokens.at(i), "a token");
-    if (!token || *token > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+    auto token = GetSigned(tokens.at(i), "a token");
+    // Valid history entries are non-negative token IDs [0, INT32_MAX] or
+    // negative media-row keys [INT32_MIN + 1, -2] (runtime/media_key.cc); -1
+    // and INT32_MIN are never valid.
+    if (!token || *token == -1 ||
+        *token < std::numeric_limits<std::int32_t>::min() + 1 ||
+        *token > std::numeric_limits<std::int32_t>::max()) {
       return Bad("a token is not a token ID");
     }
     r.tokens.push_back(static_cast<std::int32_t>(*token));
@@ -828,7 +833,8 @@ std::expected<void, std::string> Check(Record& r, const Expected& e,
     return Bad("its speculation cursor lies past its tokens");
   }
   if (std::ranges::any_of(r.tokens, [&](std::int32_t t) {
-        return t < 0 || std::cmp_greater_equal(t, e.vocabulary);
+        return t == -1 || t == std::numeric_limits<std::int32_t>::min() ||
+               (t >= 0 && std::cmp_greater_equal(t, e.vocabulary));
       })) {
     return Bad("a token is not in the model's vocabulary");
   }

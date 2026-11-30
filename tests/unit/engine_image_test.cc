@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime/engine_image.h"
+#include "runtime/engine_video.h"
 
 #include <gtest/gtest.h>
 
@@ -197,6 +198,7 @@ struct Life {
   std::vector<en::PagedModel*> entered;
   bool attempted = false;
   kn::PlanRecordSink report_sink;
+  std::size_t retained_geometries = 0;
   Status Start(const std::filesystem::path& scratch, bool bad_port = false,
                bool mapped_weight = false, bool pageable = false) {
     if (auto opened = node.Open(); !opened) return opened;
@@ -303,6 +305,7 @@ struct Life {
         };
       return std::variant<rt::ImageRequest, rt::ImageGeometry>(std::move(request));
     };
+    parts.retained_geometries = retained_geometries;
     auto captured = std::make_shared<std::optional<rt::EngineImageParts>>(std::move(parts));
     llmp::config::ModelEntry entry;
     entry.name = "typed-copy";
@@ -1450,5 +1453,86 @@ TEST(EngineImageInputs, MingScheduleAndPositionsAndRenderer) {
   ASSERT_TRUE(rendered.has_value());
   EXPECT_EQ(rendered->drop_span, 0U);
   EXPECT_NE(rendered->rendered.text.find("detailed thinking off<|role_end|>"), std::string::npos);
+}
+
+TEST_F(EngineImageTest, UnboundedGeometryRetentionExceedsEightWithoutCountCap) {
+  // Verify Rule 11: StagedExecution with kRetainAllGeometries retains > 8
+  // distinct geometries without a hardcoded count cap, while exposing all
+  // retained geometries' plans to pressure-based ReclaimCandidates.
+  life->retained_geometries = en::StagedExecutionParts::kRetainAllGeometries;
+  const auto started = life->Start(path);
+  ASSERT_TRUE(started) << Failed(started).value_or("");
+  std::string output;
+  ASSERT_TRUE(life->image->FirstOutput(output));
+  ASSERT_TRUE(life->image->Finish(output));
+
+  std::vector<llmp::base::Sha256Digest> layouts;
+  layouts.push_back(life->Request(1.F).layout);
+  for (std::uint32_t i = 1; i <= 10; ++i) {
+    auto g = life->Geometry(4 + i, 1, static_cast<float>(i));
+    ASSERT_TRUE(g) << Failed(g).value_or("");
+    layouts.push_back(g->request.layout);
+    ASSERT_TRUE(life->image->ReplaceGeometry(std::move(*g)));
+    ASSERT_TRUE(life->image->FirstOutput(output));
+    ASSERT_TRUE(life->image->Finish(output));
+  }
+  // All 11 geometries (> 8) are retained with zero count-cap evictions, and
+  // their plans are exposed as pressure-reclaimable candidates.
+  std::vector<llmp::memory::ReclaimCandidate> candidates;
+  life->image->ReclaimCandidates(0, false, candidates);
+  EXPECT_GE(candidates.size(), 11U);
+  // Switching back to the very first geometry succeeds without error.
+  auto req0 = life->Request(1.F);
+  EXPECT_EQ(req0.layout, layouts.front());
+  ASSERT_TRUE(life->image->ReplaceRequest(std::move(req0)));
+}
+
+TEST(EngineVideoHelpers, VaeDecodePlanHandlesFiveFramesAndAllValidCounts) {
+  for (std::uint32_t req = 5; req <= 241; ++req) {
+    const std::uint32_t aligned = llmp::model::MiniMaxH3AlignNumFrames(req);
+    const std::uint32_t t_lat = llmp::model::MiniMaxH3VideoLatentFrames(aligned);
+    const auto plan = rt::PlanMiniMaxH3VaeDecode(t_lat);
+    ASSERT_GE(plan.num_chunks, 1U) << "req=" << req << " t_lat=" << t_lat;
+    ASSERT_GE(plan.t_lat_padded, plan.clip_lat_frames) << "req=" << req;
+    const std::uint32_t last_t_end =
+        ((plan.num_chunks - 1) * plan.tokens_chunk_size) + plan.clip_lat_frames;
+    EXPECT_LE(last_t_end, plan.t_lat_padded) << "req=" << req;
+    EXPECT_EQ(plan.total_frames, aligned) << "req=" << req;
+  }
+}
+
+TEST(EngineVideoHelpers, CompilerAllowanceLeaseReleasesAcrossRepeatedBuilds) {
+  constexpr std::uint64_t kCap = 128ULL << 20U;
+  constexpr std::uint64_t kMemo = 64ULL << 20U;
+  llmp::catalog::Catalog cat;
+  const auto domain = cat.AddDomain("video_test");
+  std::uint64_t shortfall = 0;
+  auto admitted =
+      en::ExecutionMetadataAllowance::AdmitInBudget(cat, domain, kCap, kCap * 2, &shortfall);
+  ASSERT_TRUE(admitted.has_value()) << admitted.error();
+  auto allowance = std::move(*admitted);
+  for (int i = 0; i < 30; ++i) {
+    ASSERT_TRUE(allowance->Charge(kMemo)) << "iteration " << i;
+    rt::VideoCompilerAllowanceLease lease(allowance, kMemo);
+    EXPECT_TRUE(static_cast<bool>(lease));
+    EXPECT_EQ(lease.bytes(), kMemo);
+  }
+  EXPECT_EQ(allowance->used(), 0U);
+}
+
+TEST(EngineVideoHelpers, VaeHostBufferEstimateBoundsSingleChunkNotAllChunks) {
+  const auto y_plan = llmp::model::MiniMaxH3SplitTiles(480, 256, 64, 16);
+  const auto x_plan = llmp::model::MiniMaxH3SplitTiles(832, 256, 64, 16);
+  const auto plan_22 = rt::PlanMiniMaxH3VaeDecode(llmp::model::MiniMaxH3VideoLatentFrames(22));
+  const auto plan_241 = rt::PlanMiniMaxH3VaeDecode(
+      llmp::model::MiniMaxH3VideoLatentFrames(llmp::model::MiniMaxH3AlignNumFrames(241)));
+  const std::uint64_t bytes_22 =
+      rt::ComputeMiniMaxH3VaeHostBufferBytes(plan_22, y_plan, x_plan, 3, 480, 832);
+  const std::uint64_t bytes_241 =
+      rt::ComputeMiniMaxH3VaeHostBufferBytes(plan_241, y_plan, x_plan, 3, 480, 832);
+  EXPECT_GT(bytes_22, 0U);
+  const std::uint64_t delta_rgb24 =
+      std::uint64_t{plan_241.total_frames - plan_22.total_frames} * 480U * 832U * 3U;
+  EXPECT_EQ(bytes_241 - bytes_22, delta_rgb24);
 }
 }  // namespace

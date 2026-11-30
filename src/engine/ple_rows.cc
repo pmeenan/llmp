@@ -550,10 +550,13 @@ void PleRowReadAhead::Begin(providers::Storage& storage, int fd, std::span<const
   next_ = 0;
   in_flight_ = 0;
   active_ = true;
+  ok_ = false;
+  cancelled_ = false;
   failure_.clear();
   progressed_ = std::chrono::steady_clock::now();
   if (reads_.empty()) {
     active_ = false;
+    ok_ = true;
     return;
   }
   SubmitQueued();
@@ -597,6 +600,7 @@ bool PleRowReadAhead::Pump() {
   }
   if (storage_ == nullptr) {
     active_ = false;
+    ok_ = false;
     return true;
   }
   std::array<providers::IoCompletion, kPleBatchCap> done{};
@@ -621,12 +625,15 @@ bool PleRowReadAhead::Pump() {
   SubmitQueued();
   if (in_flight_ == 0 && (next_ >= reads_.size() || !failure_.empty())) {
     active_ = false;
+    ok_ = !cancelled_ && failure_.empty();
     return true;
   }
   return false;
 }
 
 void PleRowReadAhead::Cancel() {
+  cancelled_ = true;
+  ok_ = false;
   next_ = reads_.size();
   if (storage_ != nullptr) {
     std::array<providers::IoCompletion, kPleBatchCap> done{};
@@ -644,10 +651,14 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     if (!failure_.empty()) {
       return support::Error(failure_);
     }
+    if (cancelled_) {
+      return support::Error("n-gram row read was cancelled");
+    }
     return {};
   }
   if (storage_ == nullptr) {
     active_ = false;
+    ok_ = false;
     return {};
   }
   std::array<providers::IoCompletion, kPleBatchCap> done{};
@@ -696,8 +707,14 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
   }
   active_ = false;
   if (!failure_.empty()) {
+    ok_ = false;
     return support::Error(failure_);
   }
+  if (cancelled_) {
+    ok_ = false;
+    return support::Error("n-gram row read was cancelled");
+  }
+  ok_ = true;
   return {};
 }
 

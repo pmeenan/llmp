@@ -484,5 +484,33 @@ TEST(CohortAgentWorkloadSimulation, C4WorkloadThroughputFirstOutperformsLegacy) 
   EXPECT_LT(mixed.worst_inter_token_gap_seconds, throughput.worst_inter_token_gap_seconds);
 }
 
+TEST(CohortBatchScheduler, FinishingPromptAndAgedPeerOverBudgetNeverBothSelected) {
+  // Reproduces the service_cohort prefill wave scenario:
+  // NextCohortUnit picks a finishing prompt (index 0) ahead of an aged peer
+  // (index 1), then SelectCompatibleCohortGroup runs with both as candidates
+  // under a budget that fits either alone (6 GiB) but NOT both (12 GiB > 8 GiB).
+  constexpr std::uint64_t kGroup = 0x20U;
+  constexpr std::uint64_t kMemEach = 6ULL << 30U;
+  constexpr std::uint64_t kBudget = 8ULL << 30U;
+  const std::vector<BatchCandidate> candidates = {
+      {.id = 0,
+       .admitted = 0,
+       .compatibility_group = kGroup,
+       .memory_bytes = kMemEach,
+       .waited_seconds = 0.0},
+      {.id = 1,
+       .admitted = 1,
+       .compatibility_group = kGroup,
+       .memory_bytes = kMemEach,
+       .waited_seconds = kDefaultStarvationBoundSeconds + 5.0},
+  };
+  const auto selection = SelectCompatibleCohortGroup(
+      candidates, /*max_batch_size=*/4, kBudget, kDefaultStarvationBoundSeconds);
+  ASSERT_EQ(selection.selected_indices.size(), 1U);
+  EXPECT_EQ(selection.selected_indices[0], 1U);
+  EXPECT_LE(selection.total_memory_bytes, kBudget);
+  EXPECT_TRUE(selection.aged_preemption);
+}
+
 }  // namespace
 }  // namespace llmp::scheduler

@@ -753,7 +753,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
   if (runner.pipe_dev_ctrl_.base == 0 || runner.pipe_host_ctrl_ == nullptr) return false;
   if (!entry.runs[0].conditional || !entry.runs[0].graph) return false;
   if (runner.slots_.stages() != 1 || !runner.row_tables_.empty()) return false;
-  if (cur_request.readback != nullptr || cur_request.batch) return false;
+  if (cur_request.batch) return false;
   const std::size_t seg_count = cur_shape.segments.size();
   if (seg_count == 0 || seg_count > providers::ConditionalRelayParams::kMaxSegments) return false;
   if (cur_request.pipeline.stop_tokens.size() > providers::ConditionalRelayParams::kMaxStopTokens) {
@@ -1063,6 +1063,19 @@ void StepTransaction::RecordProducedTokensForNextPipeline(ModelRunner& runner,
   runner.pipelined_->has_expected_tokens = true;
 }
 
+namespace {
+bool PipelinedReadbackWanted(const StepRequest& request, const StepReport& report) {
+  if (request.readback == nullptr || !request.readback->want) return false;
+  for (std::size_t s = 0; s < request.shape.segments.size(); ++s) {
+    const pl::Segment& seg = request.shape.segments[s];
+    if (!seg.greedy || seg.outputs == 0) continue;
+    const HostBuffer out = report.outputs.at(s);
+    if (request.readback->want(s, std::span(out.data(), out.size())).has_value()) return true;
+  }
+  return false;
+}
+}  // namespace
+
 std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& request) {
   if (ran_ || (batch_ && (!batch_.data_->Matches(batch_index_, request.shape) ||
                           !PreparedInputsMatch(request))))
@@ -1073,7 +1086,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
   // Fast path A: claim an already-completed pipelined step (drained earlier).
   if (runner_.completed_pipelined_) {
     const bool matches =
-        !batch_ && request.readback == nullptr &&
+        !batch_ &&
         SameExactShape(runner_.completed_pipelined_->shape, request.shape) &&
         runner_.completed_pipelined_->advance == request.advance &&
         MatchesPipelinedWork(request, runner_.completed_pipelined_->has_expected_tokens,
@@ -1127,6 +1140,10 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
         dst_off += static_cast<std::size_t>(bytes);
         src_off += static_cast<std::size_t>(bytes);
       }
+      if (PipelinedReadbackWanted(request, report)) {
+        runner_.QuarantinePipelineShape(completed.shape);
+        return Refused("a pipelined step unexpectedly requested head-row readback");
+      }
       if (request.advance) {
         std::array<std::pair<std::uint32_t, std::uint32_t>, Frame::kOwners> positions{};
         for (std::size_t i = 0; i < request.shape.segments.size(); ++i) {
@@ -1157,7 +1174,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
   // the previous step's GPU execution, and pre-launch step t+1 behind it!
   if (runner_.pipelined_) {
     const bool matches =
-        !batch_ && request.readback == nullptr &&
+        !batch_ &&
         SameExactShape(runner_.pipelined_->shape, request.shape) &&
         runner_.pipelined_->advance == request.advance &&
         MatchesPipelinedWork(request, runner_.pipelined_->has_expected_tokens,
@@ -1234,6 +1251,11 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
             auto to = buf.Writable();
             std::memcpy(to.data() + offset, from, static_cast<std::size_t>(slot.bytes));
             offset += static_cast<std::size_t>(slot.bytes);
+          }
+          if (PipelinedReadbackWanted(request, report)) {
+            (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+            runner_.QuarantinePipelineShape(cur.shape);
+            return Refused("a pipelined step unexpectedly requested head-row readback");
           }
           if (request.advance) {
             std::array<std::pair<std::uint32_t, std::uint32_t>, Frame::kOwners> positions{};
@@ -1936,8 +1958,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
       for (auto& table : runner_.row_tables_) {
         if (table && table->prefetch_ahead.active()) {
           if (table->prefetch_ahead.Pump()) {
-            table->prefetch_ready =
-                table->prefetch_ahead.Wait(std::chrono::milliseconds{0}).has_value();
+            table->prefetch_ready = table->prefetch_ahead.succeeded();
             if (!table->prefetch_ready) {
               table->prefetch_age = 0;
             }
@@ -2130,8 +2151,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     }
     table.step_used_cache = false;
     table.step_from_prefetch = false;
-    if (table.prefetch_ready && table.prefetch_landing() != nullptr &&
-        table.prefetched_plan.reads == read.plan.reads) {
+    if (table.prefetch_ready && table.prefetch_ahead.succeeded() &&
+        table.prefetch_landing() != nullptr && table.prefetched_plan.reads == read.plan.reads) {
       std::swap(table.landing_offset, table.prefetch_landing_offset);
       table.prefetch_ready = false;
       table.prefetch_age = 0;
@@ -2273,8 +2294,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
         table.prefetch_ahead.Begin(*table.storage, fd, table.prefetched_plan,
                                    table.prefetch_landing());
         if (table.prefetch_ahead.Pump()) {
-          table.prefetch_ready =
-              table.prefetch_ahead.Wait(std::chrono::milliseconds{0}).has_value();
+          table.prefetch_ready = table.prefetch_ahead.succeeded();
           if (!table.prefetch_ready) {
             table.prefetch_age = 0;
           }
@@ -2709,6 +2729,10 @@ void StepTransaction::ReadBack(Frame& frame) {
     const HostBuffer outputs = frame.report.outputs.at(s);
     const auto wanted = readback.want(s, std::span(outputs.data(), outputs.size()));
     if (!wanted) continue;
+    if (runner_.pipelined_) {
+      runner_.CancelPipelined();
+      (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
+    }
     const auto row = *wanted;
     const auto kept = std::ranges::find_if(
         retained, [&](const kn::OutputSlot& slot) { return slot.segment == s; });

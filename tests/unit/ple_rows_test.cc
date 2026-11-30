@@ -1310,3 +1310,46 @@ TEST(PleRowsTest, ReadAheadSubmits192ColdReadsInOneBatchAtDepth256) {
     EXPECT_EQ(storage.in_flight(), 0U);
   }
 }
+
+TEST(PleRowsTest, ReadAheadPumpTracksSuccessSeparatelyFromCompletion) {
+  PleTable table = Table();
+  const std::vector<std::byte> file = TableBytes(table);
+  const std::vector<std::int32_t> lookups = {0, 1000, 2000};
+  const auto plan =
+      PlanPleRows(table, lookups, PleLandingBound(lookups.size(), 90), lookups.size());
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+
+  auto run_pump = [&](const std::vector<FakeStorage::Script>& scripts) {
+    FakeStorage storage(4, static_cast<std::uint32_t>(kPleBlock));
+    const int fd = storage.AddFile(file);
+    for (const FakeStorage::Script& s : scripts) storage.ScriptNext(s);
+    std::vector<std::byte> landing(plan->landing_bytes + kPleBlock);
+    const auto at = reinterpret_cast<std::uintptr_t>(landing.data());
+    std::byte* aligned = landing.data() + ((kPleBlock - (at % kPleBlock)) % kPleBlock);
+    PleRowReadAhead ahead;
+    ahead.Begin(storage, fd, *plan, aligned);
+    while (!ahead.Pump()) {
+    }
+    EXPECT_FALSE(ahead.active());
+    EXPECT_EQ(storage.in_flight(), 0U);
+    return std::pair{ahead.succeeded(), ahead.Wait(std::chrono::milliseconds{0}).has_value()};
+  };
+
+  const FakeStorage::Script ok{.submission = Submission::kAccepted, .result = std::nullopt};
+  const FakeStorage::Script short_read{.submission = Submission::kAccepted, .result = 100};
+  const FakeStorage::Script io_err{.submission = Submission::kAccepted, .result = -EIO};
+
+  const auto [ok_succ, ok_wait] = run_pump({ok, ok, ok});
+  EXPECT_TRUE(ok_succ);
+  EXPECT_TRUE(ok_wait);
+
+  // Short read: Pump returns true (done), but succeeded() must be false!
+  const auto [short_succ, short_wait] = run_pump({ok, short_read, ok});
+  EXPECT_FALSE(short_succ);
+  EXPECT_FALSE(short_wait);
+
+  // I/O error: Pump returns true (done), but succeeded() must be false!
+  const auto [err_succ, err_wait] = run_pump({ok, io_err, ok});
+  EXPECT_FALSE(err_succ);
+  EXPECT_FALSE(err_wait);
+}

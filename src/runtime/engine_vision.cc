@@ -274,7 +274,8 @@ std::expected<EncoderGrid, std::string> EncoderGridOf(const VisionContract& cont
       *contract.stage, EncoderInputShape(contract, fitted->width, fitted->height));
   if (!out) return Error(out.error());
   const std::uint64_t rows = out->width * out->height;
-  if (out->images != 1 || rows == 0 || rows > contract.rows || out->channels != contract.width)
+  if (out->images != 1 || rows == 0 || rows > contract.rows ||
+      out->channels != contract.row_values())
     return Error(std::format(
         "the encoder's output [{}, {}, {}, {}] for a {} x {} image is not "
         "one image's rows",
@@ -317,7 +318,8 @@ std::expected<std::uint32_t, std::string> AudioRowsOf(const VisionContract& cont
       *contract.stage, EncoderInputShape(contract, contract.audio_input.mel.bins, frames));
   if (!out) return Error(out.error());
   const std::uint64_t rows = out->width * out->height;
-  if (out->images != 1 || rows == 0 || rows > contract.rows || out->channels != contract.width)
+  if (out->images != 1 || rows == 0 || rows > contract.rows ||
+      out->channels != contract.row_values())
     return Error("the encoder's output for an audio window is not its rows");
   return static_cast<std::uint32_t>(rows);
 }
@@ -469,7 +471,8 @@ std::expected<EncoderGrid, std::string> FrameGridOf(const VisionContract& contra
       components::InferSpatialStage(*contract.stage, EncoderInputShape(contract, width, height));
   if (!out) return Error(out.error());
   const std::uint64_t rows = out->width * out->height;
-  if (out->images != 1 || rows == 0 || rows > contract.rows || out->channels != contract.width)
+  if (out->images != 1 || rows == 0 || rows > contract.rows ||
+      out->channels != contract.row_values())
     return Error(
         std::format("a {} x {} frame's encoder output is not one image's rows", width, height));
   return EncoderGrid{.width = static_cast<std::uint32_t>(out->width),
@@ -610,10 +613,10 @@ Status VisionLlm::Setup() {
     half.typed = std::move(*owner);
     half.typed->SetPlanReportSink(plan_report_sink_);
     typed.log = log_;
-    // Retain recent encoder geometries (matching BindPipelineTyped's 8-entry
-    // LRU graph cache) so multi-image requests with distinct image grids switch
-    // geometries without recompiling graphs or reallocating plans.
-    typed.retained_geometries = 8;
+    // Retain encoder geometries without a count cap (Rule 11): multi-image
+    // requests with distinct grids reuse compiled plans/graphs, and memory
+    // pressure reclaims inactive geometries via ReclaimCandidates / evict_cached.
+    typed.retained_geometries = engine::StagedExecutionParts::kRetainAllGeometries;
     if (auto set = half.typed->Setup(static_cast<engine::StagedExecutionParts&&>(typed)); !set)
       return Error(std::format("model {}'s encoder: {}", name(), set.error()));
   }

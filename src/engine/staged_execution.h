@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -139,8 +140,9 @@ struct StagedExecutionParts {
   StagedRequest request;
   bool graphs = true;
   // Inactive geometries retained beside the active one (0: retire on
-  // ReplaceGeometry). Multi-segment pipelines set this so switching segments
-  // reuses mapped ports, compiled plans and captured CUDA graphs.
+  // ReplaceGeometry; kRetainAllGeometries: unbounded retention subject to
+  // memory-pressure eviction and ReclaimCandidates, Rule 11).
+  static constexpr std::size_t kRetainAllGeometries = std::numeric_limits<std::size_t>::max();
   std::size_t retained_geometries = 0;
 };
 

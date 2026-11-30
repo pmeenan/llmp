@@ -1089,7 +1089,7 @@ Status EnginePipeline::SetupOnce() {
   typed_->SetPlanReportSink(plan_report_sink_);
   typed->log = log_;
   if (stages_.typed.size() > 1)
-    typed->retained_geometries = std::max<std::size_t>(stages_.typed.size() * 3, 12);
+    typed->retained_geometries = engine::StagedExecutionParts::kRetainAllGeometries;
   return typed_->Setup(static_cast<engine::StagedExecutionParts&&>(*typed));
 }
 
@@ -2252,7 +2252,7 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
       auto fitted = chat::FitSizeOf(shapes[i].width, shapes[i].height, contract.input);
       if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
       const std::uint64_t each = (((((std::uint64_t{fitted->width} * fitted->height) * 3) +
-                                    (std::uint64_t{image_rows[i]} * contract.width)) *
+                                    (std::uint64_t{image_rows[i]} * contract.row_values())) *
                                    sizeof(float)) +
                                   sizeof(VisionImage));
       if (__builtin_add_overflow(held, each, &held))

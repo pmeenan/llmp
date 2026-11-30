@@ -340,6 +340,7 @@ class PleRowReadAhead {
   void Cancel();
 
   bool active() const noexcept { return active_; }
+  bool succeeded() const noexcept { return ok_; }
   std::size_t in_flight() const noexcept { return in_flight_; }
 
  private:
@@ -350,6 +351,8 @@ class PleRowReadAhead {
   std::size_t next_ = 0;
   std::size_t in_flight_ = 0;
   bool active_ = false;
+  bool ok_ = false;
+  bool cancelled_ = false;
   std::string failure_;
   std::chrono::steady_clock::time_point progressed_;
 

@@ -571,11 +571,25 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     const auto p_group = scheduler::SelectCompatibleCohortGroup(
         prefill_candidates, cohort_model_->prefill_wave_capacity(), mem_budget,
         starvation_bound_seconds_);
-    for (const std::size_t idx : p_group.selected_indices) {
-      if (idx == 0 || idx >= joinable_peers.size()) continue;
-      if (selected_prefill_count_ >= cohort_model_->prefill_wave_capacity()) break;
-      selected_prefill_[selected_prefill_count_++] = joinable_peers[idx];
-      expected += ExpectedSeconds(Phase::kPrefill, joinable_rows[idx], joinable_peers[idx]->floors);
+    if (!p_group.selected_indices.empty()) {
+      selected_prefill_count_ = 0;
+      expected = 0;
+      for (const std::size_t idx : p_group.selected_indices) {
+        if (idx >= joinable_peers.size()) continue;
+        if (selected_prefill_count_ >= cohort_model_->prefill_wave_capacity()) break;
+        selected_prefill_[selected_prefill_count_++] = joinable_peers[idx];
+        expected +=
+            ExpectedSeconds(Phase::kPrefill, joinable_rows[idx], joinable_peers[idx]->floors);
+      }
+      if (selected_prefill_count_ > 0) {
+        prompt = selected_prefill_[0];
+        selected_prompt_ = prompt;
+        auto leader_unit = prompt->prompt_session->NextUnit();
+        if (!leader_unit) {
+          return std::unexpected(leader_unit.error());
+        }
+        unit = *leader_unit;
+      }
     }
   }
   if (unit->phase != Llm::PromptSession::Phase::kChunk) {

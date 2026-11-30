@@ -1050,45 +1050,48 @@ en::DecodingPolicy Llm::Policy() {
     return verdict;
   };
   // A refused device choice's head row, read back right after its step
-  // (DeviceVerdict names it), for the host to choose from.
-  policy.readback = [this](std::uint32_t slot, std::span<const std::int32_t> tokens,
-                           std::span<const std::byte> outputs) -> std::optional<std::uint32_t> {
-    auto branch = this->branch(slot);
-    // A device choice is refused by the tool constraint, or when it is a
-    // padding row past the tokenizer's vocabulary (RE-050), which the
-    // device's argmax over the whole head can pick and the host never does.
-    const auto vocabulary = tokenizer_ ? tokenizer_->size() : 0;
-    if (!head_rows_ || !branch || ((*branch)->tool_sampling_ == nullptr && !PaddedHead()) ||
-        tokens.empty() || outputs.size() != tokens.size() * sizeof(std::int32_t))
-      return std::nullopt;
-    std::vector<std::int32_t> chosen(tokens.size());
-    std::memcpy(chosen.data(), outputs.data(), outputs.size());
-    for (const auto token : chosen)
-      if (token < 0 || std::cmp_greater_equal(token, logit_width_)) return std::nullopt;
-    if ((*branch)->tool_sampling_ == nullptr &&
-        std::ranges::all_of(chosen, [vocabulary](std::int32_t token) {
-          return execution::InVocabulary(token, vocabulary);
-        }))
-      return std::nullopt;
-    std::optional<std::uint32_t> refused;
-    std::ignore = DeviceVerdict(**branch, tokens, chosen, nullptr, &refused);
-    return refused;
-  };
-  policy.read = [this](std::uint32_t slot, std::uint32_t row,
-                       std::expected<std::span<const std::byte>, std::string> logits) {
-    auto& read = read_rows_.at(slot);
-    read.emplace(HeadRow{.row = row});
-    if (!logits) {
-      read->logits = std::unexpected(std::move(logits.error()));
-    } else if (logits->size() != std::size_t{logit_width_} * sizeof(float)) {
-      read->logits = Error(std::format("{}'s head row read back {} bytes, not {} logits", name_,
-                                       logits->size(), logit_width_));
-    } else {
-      read->logits->resize(logit_width_);
-      std::memcpy(read->logits->data(), logits->data(), logits->size());
-    }
-    ++counts_.head_rows;
-  };
+  // (DeviceVerdict names it), for the host to choose from. Only install when
+  // the runner retains head rows so plain models never carry a no-op callback.
+  if (head_rows_) {
+    policy.readback = [this](std::uint32_t slot, std::span<const std::int32_t> tokens,
+                             std::span<const std::byte> outputs) -> std::optional<std::uint32_t> {
+      auto branch = this->branch(slot);
+      // A device choice is refused by the tool constraint, or when it is a
+      // padding row past the tokenizer's vocabulary (RE-050), which the
+      // device's argmax over the whole head can pick and the host never does.
+      const auto vocabulary = tokenizer_ ? tokenizer_->size() : 0;
+      if (!head_rows_ || !branch || ((*branch)->tool_sampling_ == nullptr && !PaddedHead()) ||
+          tokens.empty() || outputs.size() != tokens.size() * sizeof(std::int32_t))
+        return std::nullopt;
+      std::vector<std::int32_t> chosen(tokens.size());
+      std::memcpy(chosen.data(), outputs.data(), outputs.size());
+      for (const auto token : chosen)
+        if (token < 0 || std::cmp_greater_equal(token, logit_width_)) return std::nullopt;
+      if ((*branch)->tool_sampling_ == nullptr &&
+          std::ranges::all_of(chosen, [vocabulary](std::int32_t token) {
+            return execution::InVocabulary(token, vocabulary);
+          }))
+        return std::nullopt;
+      std::optional<std::uint32_t> refused;
+      std::ignore = DeviceVerdict(**branch, tokens, chosen, nullptr, &refused);
+      return refused;
+    };
+    policy.read = [this](std::uint32_t slot, std::uint32_t row,
+                         std::expected<std::span<const std::byte>, std::string> logits) {
+      auto& read = read_rows_.at(slot);
+      read.emplace(HeadRow{.row = row});
+      if (!logits) {
+        read->logits = std::unexpected(std::move(logits.error()));
+      } else if (logits->size() != std::size_t{logit_width_} * sizeof(float)) {
+        read->logits = Error(std::format("{}'s head row read back {} bytes, not {} logits", name_,
+                                         logits->size(), logit_width_));
+      } else {
+        read->logits->resize(logit_width_);
+        std::memcpy(read->logits->data(), logits->data(), logits->size());
+      }
+      ++counts_.head_rows;
+    };
+  }
   // HDraft-b's diagnostic, installed only when its log is set (the service
   // sets it before Setup builds the policies), so a serving model never calls
   // it: per judged unit, the history rule's proposal length at the anchor, the
@@ -1312,8 +1315,8 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
     bool can_pipe = owner_device && unit.session != nullptr && !unit.session->pipeline_disabled() &&
                     unit.step.left > 1 && std::uint64_t{unit.step.position} + 2 <= context_ &&
                     !unit.step.forced && !unit.step.need_logits && unit.step.device_top == 0 &&
-                    unit.branch->tool_sampling_ == nullptr && unit.branch->rotary_.empty() &&
-                    !speculative_ && vocab_bound != 0;
+                    unit.branch->tool_sampling_ == nullptr && !PaddedHead() &&
+                    unit.branch->rotary_.empty() && !speculative_ && vocab_bound != 0;
     if (can_pipe && unit.session->options_.stop) {
       unit_stops[i].reserve(stops_.size() + unit.session->options_.extra_stops.size());
       for (const std::int32_t tok : stops_) unit_stops[i].push_back(tok);

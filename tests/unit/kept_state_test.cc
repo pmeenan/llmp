@@ -527,6 +527,30 @@ TEST(KeptRecord, ARecordReadsBackAsWritten) {
   EXPECT_EQ(checked, r);
 }
 
+TEST(KeptRecord, MultimodalMediaRowKeysRoundTripAndInvalidNegativesRejected) {
+  kept::Record r = Sample();
+  // Negative media-row keys in [INT32_MIN + 1, -2] (from runtime/media_key.cc)
+  // interleaved with normal text token IDs must survive Encode -> Decode -> Check.
+  r.tokens = {10, -2, -1234567, std::numeric_limits<std::int32_t>::min() + 1, 20};
+  r.cursor = 5;
+  r.checkpoints.clear();
+  const std::string text = kept::Encode(r);
+  auto back = kept::Decode(text);
+  ASSERT_TRUE(back.has_value()) << back.error();
+  EXPECT_EQ(back->tokens, r.tokens);
+  auto checked = *back;
+  EXPECT_TRUE(kept::Check(checked, Expect(r)).has_value());
+  EXPECT_EQ(checked.tokens, r.tokens);
+
+  // Sentinel -1 and INT32_MIN are never valid token or media-row IDs.
+  for (const std::int32_t bad_tok : {-1, std::numeric_limits<std::int32_t>::min()}) {
+    kept::Record bad = r;
+    bad.tokens[1] = bad_tok;
+    EXPECT_FALSE(kept::Decode(kept::Encode(bad)).has_value());
+    EXPECT_FALSE(kept::Check(bad, Expect(bad)).has_value());
+  }
+}
+
 // Cut short, edited anywhere (a token, the build, a digit of the digest),
 // or with a field added, the record is refused: its digest says so.
 TEST(KeptRecord, ATamperedOrCutRecordIsRefused) {

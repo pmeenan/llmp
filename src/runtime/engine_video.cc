@@ -209,6 +209,26 @@ std::vector<float> StitchSpatialTiles(const std::vector<std::vector<std::vector<
   return out;
 }
 
+void AppendCthwChunkToRgb24(std::span<const float> chunk_cthw, std::uint32_t chunk_frames,
+                            std::uint32_t copy_frames, std::uint32_t height, std::uint32_t width,
+                            std::uint8_t* dst_rgb24) {
+  constexpr std::array<float, 3> kImagenetMean{0.485f, 0.456f, 0.406f};
+  constexpr std::array<float, 3> kImagenetStd{0.229f, 0.224f, 0.225f};
+  const std::size_t hw = std::size_t{height} * width;
+  const std::size_t src_plane = std::size_t{chunk_frames} * hw;
+  for (std::uint32_t t = 0; t < copy_frames; ++t) {
+    const std::size_t frame_pix_base = std::size_t{t} * hw;
+    for (std::size_t p = 0; p < hw; ++p) {
+      const std::size_t pix = frame_pix_base + p;
+      for (std::uint32_t ch = 0; ch < 3; ++ch) {
+        const float v = (chunk_cthw[(ch * src_plane) + pix] * kImagenetStd[ch]) + kImagenetMean[ch];
+        const float clamped = std::clamp(v, 0.0f, 1.0f);
+        dst_rgb24[(pix * 3) + ch] = static_cast<std::uint8_t>(std::lround(clamped * 255.0f));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 struct StagedVideo::Impl {
@@ -241,6 +261,7 @@ struct StagedVideo::Impl {
       std::shared_ptr<const co::SpatialGraph>& keep_graph) {
     const std::uint64_t memo_bytes = 64ULL << 20U;
     if (!Charge(memo_bytes)) return Err("video graph compiler allowance exhausted");
+    VideoCompilerAllowanceLease memo_lease(construction, memo_bytes);
     ir::InferenceScope inference(memo_bytes);
     const std::array<std::span<const co::BoundTensor>, 1> tbl{tables[role]};
     auto graph =
@@ -268,7 +289,13 @@ struct StagedVideo::Impl {
       res_map->emplace(weight.ref, resource_ids[role][idx]);
     }
     keep_res = std::move(res_map);
-    keep_graph = std::make_shared<const co::SpatialGraph>(std::move(*graph));
+    struct HeldGraph {
+      co::SpatialGraph graph;
+      VideoCompilerAllowanceLease memo;
+    };
+    auto held = std::make_shared<HeldGraph>(
+        HeldGraph{.graph = std::move(*graph), .memo = std::move(memo_lease)});
+    keep_graph = std::shared_ptr<const co::SpatialGraph>(held, &held->graph);
     const en::PagedWeights* pw = weights[role];
     kernels::Addresses addrs;
     addrs.weight = [pw, keep_res](const ir::WeightRef& ref, format::PartRole part) {
@@ -1088,27 +1115,20 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   }
 
   // 5. Stage 2: AutoencoderKLMiniMaxH3 ViT3D decoder (temporal chunks x spatial tiles).
-  const std::uint32_t temporal_ratio = p.vae.temporal_factor;  // 4
-  const std::uint32_t spatial_ratio = p.vae.spatial_factor;    // 16
-  const std::uint32_t clip_length = p.vae.clip_length;         // 17
-  const std::uint32_t token_drop = p.vae.token_drop;           // 3
-  const std::uint32_t frame_pre_padding =
-      (temporal_ratio - (clip_length % temporal_ratio)) % temporal_ratio;                       // 3
-  const std::uint32_t tokens_chunk_size = (clip_length + temporal_ratio - 1) / temporal_ratio;  // 5
-  const std::uint32_t token_overlap =
-      (tokens_chunk_size - (token_drop % tokens_chunk_size)) % tokens_chunk_size;  // 2
-  const std::uint32_t frame_overlap = ((token_overlap * temporal_ratio) > frame_pre_padding)
-                                          ? ((token_overlap * temporal_ratio) - frame_pre_padding)
-                                          : 0U;                               // 5
-  const std::uint32_t chunk_num_frames = tokens_chunk_size * temporal_ratio;  // 20
-  const std::uint32_t clip_lat_frames = tokens_chunk_size + token_overlap;    // 7
-
-  const std::uint32_t num_tokens = t_lat + token_drop;
-  const std::uint32_t pad_tokens =
-      (tokens_chunk_size - (num_tokens % tokens_chunk_size)) % tokens_chunk_size;
-  const std::uint32_t t_lat_padded = t_lat + pad_tokens;
-  const std::uint32_t num_chunks =
-      ((num_tokens + pad_tokens) / tokens_chunk_size) - (token_drop > 0 ? 1U : 0U);
+  const VideoVaeDecodePlan vae_plan = PlanMiniMaxH3VaeDecode(
+      t_lat, p.vae.temporal_factor, p.vae.spatial_factor, p.vae.clip_length, p.vae.token_drop);
+  const std::uint32_t temporal_ratio = vae_plan.temporal_ratio;
+  const std::uint32_t spatial_ratio = vae_plan.spatial_ratio;
+  const std::uint32_t token_drop = vae_plan.token_drop;
+  const std::uint32_t frame_pre_padding = vae_plan.frame_pre_padding;
+  const std::uint32_t tokens_chunk_size = vae_plan.tokens_chunk_size;
+  const std::uint32_t frame_overlap = vae_plan.frame_overlap;
+  const std::uint32_t chunk_num_frames = vae_plan.chunk_num_frames;
+  const std::uint32_t clip_lat_frames = vae_plan.clip_lat_frames;
+  const std::uint32_t clip_pix_frames = vae_plan.clip_pix_frames;
+  const std::uint32_t t_lat_padded = vae_plan.t_lat_padded;
+  const std::uint32_t num_chunks = vae_plan.num_chunks;
+  const std::uint32_t total_frames = vae_plan.total_frames;
 
   std::vector<float> z_pad(std::size_t{p.vae.z_dim} * t_lat_padded * h_lat * w_lat, 0.0f);
   const std::size_t hw_lat = std::size_t{h_lat} * w_lat;
@@ -1142,6 +1162,17 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     for (std::size_t r = 0; r < y_plan.starts.size(); ++r)
       for (std::size_t c = 0; c < x_plan.starts.size(); ++c)
         work.push_back({.chunk = ci, .row = r, .col = c});
+  if (work.empty()) return Err("video VAE decode produced no tiles");
+
+  // Charge peak host buffers (bounded RGB24 output + 1 temporal chunk's tiles +
+  // stitched clip + temporal overlap) through the node's host-memory admission.
+  const std::uint64_t peak_host_bytes = ComputeMiniMaxH3VaeHostBufferBytes(
+      vae_plan, y_plan, x_plan, p.vae.out_channels, height, width);
+  auto host_payment = node_.PrepayHost(peak_host_bytes);
+  if (!host_payment) {
+    return Err(std::format("video host buffers ({} bytes) exceed available memory: {}",
+                           peak_host_bytes, host_payment.error()));
+  }
 
   auto pack_tile = [&](const TileWork& tw) {
     const std::uint32_t t0 = tw.chunk * tokens_chunk_size;
@@ -1163,9 +1194,61 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     return BytesOfFloats(z_tile);
   };
 
-  std::vector<std::vector<std::vector<std::vector<float>>>> decoded_tiles(
-      num_chunks, std::vector<std::vector<std::vector<float>>>(
-                      y_plan.starts.size(), std::vector<std::vector<float>>(x_plan.starts.size())));
+  // 6. Incrementally stitch each temporal chunk directly into bounded uint8 RGB24,
+  // freeing each chunk's float tiles immediately after stitching.
+  const std::size_t hw_pix = std::size_t{height} * width;
+  std::vector<std::uint8_t> rgb24(std::size_t{total_frames} * hw_pix * 3U, 0);
+  std::uint32_t f_cursor = 0;
+  std::vector<float> overlap;
+  std::uint32_t overlap_frames = 0;
+  std::vector<std::vector<std::vector<float>>> chunk_tiles(
+      y_plan.starts.size(), std::vector<std::vector<float>>(x_plan.starts.size()));
+
+  auto slice_frames = [&](std::span<const float> cthw, std::uint32_t total_f, std::uint32_t f0,
+                          std::uint32_t count) {
+    std::vector<float> sub(std::size_t{p.vae.out_channels} * count * hw_pix, 0.0f);
+    for (std::uint32_t c = 0; c < p.vae.out_channels; ++c) {
+      const float* src = cthw.data() + (((std::size_t{c} * total_f) + f0) * hw_pix);
+      float* dst = sub.data() + (std::size_t{c} * count * hw_pix);
+      std::memcpy(dst, src, std::size_t{count} * hw_pix * sizeof(float));
+    }
+    return sub;
+  };
+
+  auto flush_chunk = [&]() {
+    const auto clip = StitchSpatialTiles(chunk_tiles, p.vae.out_channels, clip_pix_frames, y_plan,
+                                         x_plan, height, width);
+    for (auto& row : chunk_tiles) {
+      for (auto& tile : row) {
+        tile.clear();
+        tile.shrink_to_fit();
+      }
+    }
+    const std::uint32_t sub_count = (token_drop > 0 ? 2U : 1U);
+    for (std::uint32_t j = 0; j < sub_count; ++j) {
+      const std::uint32_t f_start = j * chunk_num_frames;
+      const std::uint32_t f_end = std::min(f_start + chunk_num_frames, clip_pix_frames);
+      if (f_end <= f_start + frame_pre_padding) continue;
+      const std::uint32_t keep_f = f_end - f_start - frame_pre_padding;
+      auto chunk = slice_frames(clip, clip_pix_frames, f_start + frame_pre_padding, keep_f);
+      if (j == 0) {
+        if (!overlap.empty() && frame_overlap > 0) {
+          chunk = md::MiniMaxH3BlendCTHW(overlap, p.vae.out_channels, overlap_frames, height, width,
+                                         chunk, keep_f, height, width, frame_overlap, /*dim=*/1);
+        }
+        if (f_cursor < total_frames) {
+          const std::uint32_t copy_f = std::min(keep_f, total_frames - f_cursor);
+          AppendCthwChunkToRgb24(chunk, keep_f, copy_f, height, width,
+                                 rgb24.data() + (std::size_t{f_cursor} * hw_pix * 3U));
+          f_cursor += copy_f;
+        }
+      } else {
+        overlap = std::move(chunk);
+        overlap_frames = keep_f;
+      }
+    }
+  };
+
   {
     const std::vector<float> cls_zero(vae_dim, 0.0f);
     const auto vae_rope = md::MiniMaxH3VaeRopeCosSin(
@@ -1221,9 +1304,12 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
       const auto* out_f32 = reinterpret_cast<const float*>(observed.data());
       const std::span<const float> out_span(out_f32, observed.size() / sizeof(float));
       const TileWork& done = work[wi];
-      decoded_tiles[done.chunk][done.row][done.col] =
+      chunk_tiles[done.row][done.col] =
           md::MiniMaxH3UnpackVaeClip(out_span, vae_seq, clip_lat_frames, tile_h_lat, tile_w_lat,
                                      p.vae.out_channels, temporal_ratio, spatial_ratio);
+      if (done.row + 1 == y_plan.starts.size() && done.col + 1 == x_plan.starts.size()) {
+        flush_chunk();
+      }
       ++wi;
       if (log_) {
         log_(std::format("[{:.1f}s] video stage 2 (vae) tile {}/{} complete", elapsed_s(), wi,
@@ -1245,81 +1331,17 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     }
   }
 
-  // 6. Stitch spatial tiles per temporal chunk, then cross-fade temporal chunks.
-  const std::uint32_t clip_pix_frames = clip_lat_frames * temporal_ratio;
-  std::vector<std::vector<float>> temporal_chunks;
-  std::vector<std::uint32_t> temporal_chunk_lens;
-  std::vector<float> overlap;
-  std::uint32_t overlap_frames = 0;
-  const std::size_t hw_pix = std::size_t{height} * width;
-
-  auto slice_frames = [&](std::span<const float> cthw, std::uint32_t total_f, std::uint32_t f0,
-                          std::uint32_t count) {
-    std::vector<float> sub(std::size_t{p.vae.out_channels} * count * hw_pix, 0.0f);
-    for (std::uint32_t c = 0; c < p.vae.out_channels; ++c) {
-      const float* src = cthw.data() + (((std::size_t{c} * total_f) + f0) * hw_pix);
-      float* dst = sub.data() + (std::size_t{c} * count * hw_pix);
-      std::memcpy(dst, src, std::size_t{count} * hw_pix * sizeof(float));
-    }
-    return sub;
-  };
-
-  for (std::uint32_t ci = 0; ci < num_chunks; ++ci) {
-    const auto clip = StitchSpatialTiles(decoded_tiles[ci], p.vae.out_channels, clip_pix_frames,
-                                         y_plan, x_plan, height, width);
-    const std::uint32_t sub_count = (token_drop > 0 ? 2U : 1U);
-    for (std::uint32_t j = 0; j < sub_count; ++j) {
-      const std::uint32_t f_start = j * chunk_num_frames;
-      const std::uint32_t f_end = std::min(f_start + chunk_num_frames, clip_pix_frames);
-      if (f_end <= f_start + frame_pre_padding) continue;
-      const std::uint32_t keep_f = f_end - f_start - frame_pre_padding;
-      auto chunk = slice_frames(clip, clip_pix_frames, f_start + frame_pre_padding, keep_f);
-      if (j == 0) {
-        if (!overlap.empty() && frame_overlap > 0) {
-          chunk = md::MiniMaxH3BlendCTHW(overlap, p.vae.out_channels, overlap_frames, height, width,
-                                         chunk, keep_f, height, width, frame_overlap, /*dim=*/1);
-        }
-        temporal_chunks.push_back(std::move(chunk));
-        temporal_chunk_lens.push_back(keep_f);
-      } else {
-        overlap = std::move(chunk);
-        overlap_frames = keep_f;
-      }
-    }
-  }
-  if (!overlap.empty()) {
-    temporal_chunks.push_back(std::move(overlap));
-    temporal_chunk_lens.push_back(overlap_frames);
-  }
-
-  std::uint32_t total_frames = 0;
-  for (std::uint32_t n : temporal_chunk_lens) total_frames += n;
-  if (pad_tokens > 0) {
-    const std::uint32_t intra_tail = clip_length % temporal_ratio;
-    std::uint32_t pad_frames = 0;
-    for (std::uint32_t k = 0; k < pad_tokens; ++k) {
-      pad_frames +=
-          (intra_tail != 0 && ((t_lat + k) % tokens_chunk_size) == 0) ? intra_tail : temporal_ratio;
-    }
-    if (pad_frames < total_frames) total_frames -= pad_frames;
-  }
-
-  std::vector<float> video_cthw(std::size_t{p.vae.out_channels} * total_frames * hw_pix, 0.0f);
-  std::uint32_t f_cursor = 0;
-  for (std::size_t ci = 0; ci < temporal_chunks.size() && f_cursor < total_frames; ++ci) {
-    const std::uint32_t copy_f = std::min(temporal_chunk_lens[ci], total_frames - f_cursor);
-    for (std::uint32_t c = 0; c < p.vae.out_channels; ++c) {
-      const float* src =
-          temporal_chunks[ci].data() + (std::size_t{c} * temporal_chunk_lens[ci] * hw_pix);
-      float* dst = video_cthw.data() + (((std::size_t{c} * total_frames) + f_cursor) * hw_pix);
-      std::memcpy(dst, src, std::size_t{copy_f} * hw_pix * sizeof(float));
-    }
+  if (!overlap.empty() && f_cursor < total_frames) {
+    const std::uint32_t copy_f = std::min(overlap_frames, total_frames - f_cursor);
+    AppendCthwChunkToRgb24(overlap, overlap_frames, copy_f, height, width,
+                           rgb24.data() + (std::size_t{f_cursor} * hw_pix * 3U));
     f_cursor += copy_f;
   }
+  overlap.clear();
+  overlap.shrink_to_fit();
 
-  // 7. ImageNet RGB24 postprocess + MP4 encoding.
+  // 7. MP4 encoding.
   if (should_continue && !should_continue()) return Err("cancelled");
-  auto rgb24 = md::MiniMaxH3PostprocessRgb24(video_cthw, total_frames, height, width);
   if (input.out_rgb24 != nullptr) *input.out_rgb24 = rgb24;
   auto mp4 = chat::EncodeMp4Rgb8(rgb24, width, height, total_frames, fps);
   if (!mp4) return Err(std::format("encode MP4: {}", mp4.error()));

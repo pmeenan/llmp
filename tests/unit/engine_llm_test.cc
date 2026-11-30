@@ -4748,4 +4748,56 @@ TEST_F(SpeedPolicyProbeTest, ProbeWaitsForWavesWhoseRepliesCanFillAVerify) {
     End(pair);
   }
 }
+
+// Track 2DS conditional decode prelaunch must actually fire through Llm on
+// normal greedy serving even when the runner retains head rows (so
+// policy.readback is installed for tool-constrained requests on the same Llm).
+TEST_F(EngineLlmTest, ConditionalDecodePrelaunchFiresThroughLlmOnNormalGreedyServing) {
+  native_outputs_ = true;
+  slot_count_ = 2;
+  Start(/*drafters=*/false, /*speculate=*/false);
+  Open({&BranchAt(0), &BranchAt(1)});
+  const std::vector<std::int32_t> prompt{1, 2, 3, 4};
+
+  // Branch 0: reference greedy run with keep_logits=true (no pipelining).
+  rt::Generation ref_out;
+  {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+    rt::GenerateOptions opts;
+    opts.max_tokens = 8;
+    opts.stop = false;
+    opts.keep_logits = true;
+    auto session = BranchAt(0).BeginGeneration(head, opts, ref_out);
+    ASSERT_TRUE(session) << Failed(session).value_or("");
+    while (!(*session)->done()) {
+      std::array<rt::Llm::GenerationSession*, 1> active{session->get()};
+      ASSERT_TRUE(llm_->RunGenerationWave(active));
+    }
+    ASSERT_TRUE((*session)->Finish());
+  }
+  const std::uint64_t hits_before = llm_->runner().pipelined_hits();
+
+  // Branch 1: ordinary greedy serving (no keep_logits, no tool_sampling).
+  rt::Generation pipe_out;
+  {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt, 0, head, reused));
+    rt::GenerateOptions opts;
+    opts.max_tokens = 8;
+    opts.stop = false;
+    auto session = BranchAt(1).BeginGeneration(head, opts, pipe_out);
+    ASSERT_TRUE(session) << Failed(session).value_or("");
+    while (!(*session)->done()) {
+      std::array<rt::Llm::GenerationSession*, 1> active{session->get()};
+      ASSERT_TRUE(llm_->RunGenerationWave(active));
+    }
+    ASSERT_TRUE((*session)->Finish());
+  }
+  EXPECT_EQ(pipe_out.tokens, ref_out.tokens);
+  EXPECT_GT(llm_->runner().pipelined_hits(), hits_before);
+  Close();
+}
 }  // namespace

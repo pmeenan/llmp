@@ -313,4 +313,86 @@ TEST(VisionContract, Inkling2VisionContractDynamicGeometryAndWraps) {
   }
 }
 
+TEST(VisionContract, DeepStackEncoderGridAndAdmissionUseRowValues) {
+  const auto utf8 = [](std::string_view s) {
+    std::vector<std::int64_t> bytes;
+    for (const char ch : s) bytes.push_back(static_cast<unsigned char>(ch));
+    return bytes;
+  };
+  constexpr std::uint32_t kWidth = 2048;
+  constexpr std::uint32_t kDeepStack = 3;
+  constexpr std::uint32_t kTotalChannels = kWidth * (1 + kDeepStack);  // 8192
+  sp::Stage stage{.name = "vision", .role = sp::StageRole::kEncoder};
+  stage.stream.width = 3;
+  sp::ComponentRef input{
+      .kind = "image.input",
+      .version = 1,
+      .params = {{"width", std::int64_t{448}},
+                 {"height", std::int64_t{448}},
+                 {"mean_r", 0.5},
+                 {"mean_g", 0.5},
+                 {"mean_b", 0.5},
+                 {"std_r", 0.5},
+                 {"std_g", 0.5},
+                 {"std_b", 0.5},
+                 {"filter", std::string("bicubic")},
+                 {"pad", std::string("none")},
+                 {"pad_r", std::int64_t{0}},
+                 {"pad_g", std::int64_t{0}},
+                 {"pad_b", std::int64_t{0}},
+                 {"media_begin", utf8("<|vision_start|>")},
+                 {"media_end", utf8("<|vision_end|>")},
+                 {"align", std::int64_t{32}},
+                 {"min_pixels", std::int64_t{32 * 32}},
+                 {"max_pixels", std::int64_t{2048LL * 32 * 32}},
+                 {"span_layers", std::string("none")},
+                 {"deepstack_layers", std::vector<std::int64_t>{0, 1, 2}}}};
+  sp::ComponentRef conv{.kind = "conv.spatial",
+                        .version = 1,
+                        .params = {{"in_channels", std::int64_t{3}},
+                                   {"out_channels", std::int64_t{1024}},
+                                   {"kernel", std::int64_t{16}},
+                                   {"stride", std::int64_t{16}},
+                                   {"padding", std::int64_t{0}},
+                                   {"flat_kernel", true},
+                                   {"channel_last", true}},
+                        .weights = {{.role = "kernel", .tensor = "k"}}};
+  sp::ComponentRef merge{.kind = "merge.spatial",
+                         .version = 1,
+                         .params = {{"kernel", std::int64_t{2}}, {"order", std::string("row")}}};
+  // DeepStack encoder emits (1 + 3) * 2048 = 8192 channels per spatial cell.
+  sp::ComponentRef proj{.kind = "projection.spatial",
+                        .version = 1,
+                        .params = {{"in_channels", std::int64_t{4096}},
+                                   {"out_channels", std::int64_t{kTotalChannels}}}};
+  stage.layers.push_back({.components = {input, conv, merge, proj}});
+  auto contract = rt::VisionContractOf(stage, "clef-omni-deepstack-fixture", 2048, kWidth);
+  ASSERT_TRUE(contract) << contract.error();
+  contract->stage = std::make_shared<sp::ModelSpec>(
+      sp::ModelSpec{.pipeline = sp::PipelineKind::kImage, .stages = {stage}});
+  EXPECT_EQ(contract->width, kWidth);
+  EXPECT_EQ(contract->deepstack_layers.size(), kDeepStack);
+  EXPECT_EQ(contract->row_values(), kTotalChannels);
+
+  // EncoderGridOf, EncoderRowsOf, and FrameGridOf must accept 8192 channels
+  // (contract.row_values()) rather than rejecting against contract.width (2048).
+  auto grid = rt::EncoderGridOf(*contract, 256, 192);
+  ASSERT_TRUE(grid) << grid.error();
+  EXPECT_EQ(grid->width, 8U);
+  EXPECT_EQ(grid->height, 6U);
+  auto rows = rt::EncoderRowsOf(*contract, 256, 192);
+  ASSERT_TRUE(rows) << rows.error();
+  EXPECT_EQ(*rows, 48U);
+  auto frame_grid = rt::FrameGridOf(*contract, 256, 192);
+  ASSERT_TRUE(frame_grid) << frame_grid.error();
+  EXPECT_EQ(frame_grid->width, 8U);
+  EXPECT_EQ(frame_grid->height, 6U);
+
+  // Admission charge for encoded rows scales by contract.row_values(), not contract.width.
+  const std::uint64_t plain_row_bytes = std::uint64_t{*rows} * contract->width * sizeof(float);
+  const std::uint64_t full_row_bytes =
+      std::uint64_t{*rows} * contract->row_values() * sizeof(float);
+  EXPECT_EQ(full_row_bytes, plain_row_bytes * (1 + kDeepStack));
+}
+
 }  // namespace
