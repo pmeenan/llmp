@@ -8985,3 +8985,185 @@ TEST(ApiMediaRoutes, Unsigned64BitSeedsRoundTripAboveInt64Max) {
     EXPECT_FALSE(req->seed.has_value());
   }
 }
+
+TEST(MessagesRequest, ToolResultImageReturns400NotSilentlyDropped) {
+  auto img_res = api::ParseMessagesRequest(
+      R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"q"},
+      {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}]})");
+  ASSERT_FALSE(img_res.has_value());
+  EXPECT_EQ(img_res.error().status, 400);
+  EXPECT_THAT(img_res.error().message, HasSubstr("image content in tool_result is not supported"));
+
+  auto unknown_res = api::ParseMessagesRequest(
+      R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"q"},
+      {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[
+        {"type":"audio","data":"AAAA"}]}]}]})");
+  ASSERT_FALSE(unknown_res.has_value());
+  EXPECT_EQ(unknown_res.error().status, 400);
+  EXPECT_THAT(unknown_res.error().message, HasSubstr("unsupported content block type 'audio'"));
+}
+
+TEST(ApiMediaRoutes, VideoGuidanceScaleRefusedWhenNonDefault) {
+  auto bad_high = api::ParseVideoJobRequest(
+      R"({"model":"minimax-h3","prompt":"ocean waves","guidance_scale":7.5})");
+  ASSERT_FALSE(bad_high.has_value());
+  EXPECT_EQ(bad_high.error().status, 400);
+  EXPECT_EQ(bad_high.error().param, "guidance_scale");
+
+  auto bad_six = api::ParseVideoJobRequest(
+      R"({"model":"ltx-2.5","prompt":"ocean waves","guidance_scale":6.0})");
+  ASSERT_FALSE(bad_six.has_value());
+  EXPECT_EQ(bad_six.error().status, 400);
+  EXPECT_EQ(bad_six.error().param, "guidance_scale");
+
+  auto ok_unit = api::ParseVideoJobRequest(
+      R"({"model":"minimax-h3","prompt":"ocean waves","guidance_scale":1.0})");
+  ASSERT_TRUE(ok_unit.has_value()) << ok_unit.error().message;
+  EXPECT_FLOAT_EQ(ok_unit->guidance_scale, 1.0f);
+
+  auto ok_omitted =
+      api::ParseVideoJobRequest(R"({"model":"minimax-h3","prompt":"ocean waves"})");
+  ASSERT_TRUE(ok_omitted.has_value()) << ok_omitted.error().message;
+}
+
+TEST(ApiMediaRoutes, VideoSpillOversizedMp4DoesNotDisplaceHealthyJobs) {
+  const auto spill_dir = std::filesystem::temp_directory_path() /
+                         std::format("llmp-video-oversized-test-{}", static_cast<long>(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(spill_dir, ec);
+
+  api::VideoJobStore store;
+  store.set_spill_dir(spill_dir);
+  store.set_spill_budget_bytes(1024);
+
+  auto make_job = [&](std::string_view prompt) {
+    api::VideoJobRequest req;
+    req.model = "video";
+    req.prompt = std::string(prompt);
+    auto created = store.CreateJob(std::move(req), /*now_epoch_s=*/1000);
+    EXPECT_TRUE(created.has_value());
+    return created ? created->id : std::string{};
+  };
+
+  const std::string j1 = make_job("first");
+  const std::string j2 = make_job("second");
+  const std::string j3 = make_job("oversized");
+  ASSERT_TRUE(store.StartJob(j1, 1001));
+  ASSERT_TRUE(store.StartJob(j2, 1002));
+  ASSERT_TRUE(store.StartJob(j3, 1003));
+
+  std::vector<std::byte> mp4_1(512, std::byte{0x11});
+  std::vector<std::byte> mp4_2(512, std::byte{0x22});
+  ASSERT_TRUE(store.CompleteJob(j1, mp4_1, 1004));
+  ASSERT_TRUE(store.CompleteJob(j2, mp4_2, 1005));
+  EXPECT_EQ(store.spilled_bytes(), 1024U);
+
+  // Oversized video (2048 > 1024 budget) must fail without evicting j1 or j2.
+  std::vector<std::byte> mp4_big(2048, std::byte{0x33});
+  EXPECT_FALSE(store.CompleteJob(j3, std::move(mp4_big), 1006));
+  EXPECT_EQ(store.spilled_bytes(), 1024U);
+
+  auto s3 = store.GetJob(j3, 1006);
+  ASSERT_TRUE(s3.has_value());
+  EXPECT_EQ(s3->state, api::VideoJobState::kFailed);
+  EXPECT_FALSE(s3->content_available);
+  EXPECT_THAT(s3->error_message, HasSubstr("exceeds video spill budget"));
+
+  auto s1 = store.GetJob(j1, 1006);
+  auto s2 = store.GetJob(j2, 1006);
+  ASSERT_TRUE(s1.has_value());
+  ASSERT_TRUE(s2.has_value());
+  EXPECT_EQ(s1->state, api::VideoJobState::kCompleted);
+  EXPECT_EQ(s2->state, api::VideoJobState::kCompleted);
+  EXPECT_TRUE(s1->content_available);
+  EXPECT_TRUE(s2->content_available);
+
+  auto c1 = store.GetContent(j1, 1006);
+  auto c2 = store.GetContent(j2, 1006);
+  ASSERT_TRUE(c1.has_value());
+  ASSERT_TRUE(c2.has_value());
+  EXPECT_EQ(c1->size(), 512U);
+  EXPECT_EQ(c2->size(), 512U);
+  EXPECT_EQ((*c1)[0], std::byte{0x11});
+  EXPECT_EQ((*c2)[0], std::byte{0x22});
+
+  std::filesystem::remove_all(spill_dir, ec);
+}
+
+TEST(ApiMediaRoutes, MultipartTranscriptionPreservesEmbeddedBoundaryBytes) {
+  // Construct a valid 16 kHz mono WAV whose PCM sample data contains raw
+  // boundary bytes ("--mybound", "\r\n--myboundX", "--mybound--") without
+  // RFC 2046 CRLF-framed delimiter lines.
+  std::vector<float> pcm(4000, 0.0f);
+  auto wav = llmp::base::EncodeWavPcm16(pcm, 16000, 1);
+  ASSERT_TRUE(wav.has_value());
+
+  const std::string boundary = "mybound";
+  const std::string embedded = "--mybound\r\n--myboundXYZ--mybound--extra";
+  ASSERT_GT(wav->size(), 44U + embedded.size() + 16U);
+  std::memcpy(wav->data() + 64U, embedded.data(), embedded.size());
+
+  std::string mp_body;
+  mp_body += "--" + boundary + "\r\n";
+  mp_body += "Content-Disposition: form-data; name=\"model\"\r\n\r\n";
+  mp_body += "whisper\r\n";
+  mp_body += "--" + boundary + "\r\n";
+  mp_body += "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n";
+  mp_body += "Content-Type: audio/wav\r\n\r\n";
+  mp_body.append(reinterpret_cast<const char*>(wav->data()), wav->size());
+  mp_body += "\r\n--" + boundary + "--\r\n";
+
+  auto parsed = api::ParseAudioTranscriptionRequest(
+      mp_body, nullptr, "multipart/form-data; boundary=" + boundary);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  ASSERT_NE(parsed->audio, nullptr);
+  ASSERT_EQ(parsed->audio->size(), wav->size());
+  EXPECT_EQ(*parsed->audio, *wav);
+}
+
+TEST_F(ServerTest, SpilledVideoDownloadRunsOffEventLoopAndServesConcurrentTraffic) {
+  // Non-default guidance_scale is refused immediately with 400 on POST /v1/videos.
+  const std::string bad_gs = Exchange(PostPath(
+      "/v1/videos", R"({"model":"image","prompt":"river","guidance_scale":7.5})"));
+  EXPECT_THAT(bad_gs, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(bad_gs, HasSubstr("guidance_scale"));
+
+  // Missing video content returns 404 via the async load path.
+  const std::string missing =
+      Exchange("GET /v1/videos/video_does_not_exist/content HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  EXPECT_THAT(missing, StartsWith("HTTP/1.1 404 "));
+
+  // Create a video job and verify concurrent GET /v1/models succeeds alongside
+  // GET /v1/videos/{id}/content.
+  const std::string create_raw = Exchange(PostPath(
+      "/v1/videos", R"({"model":"image","prompt":"river","size":"832x480","num_frames":9})"));
+  ASSERT_THAT(create_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto create_doc = json::Parse(BodyOf(create_raw));
+  ASSERT_TRUE(create_doc.has_value());
+  const std::string job_id(In(create_doc->root(), {"id"}).string());
+
+  for (int i = 0; i < 100 && backend_.generate_video_calls.load() == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_GE(backend_.generate_video_calls.load(), 1U);
+
+  std::string content_resp;
+  std::string models_resp;
+  std::thread t_content([&] {
+    content_resp = Exchange(
+        std::format("GET /v1/videos/{}/content HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  });
+  std::thread t_models([&] {
+    models_resp = Exchange("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  });
+  t_content.join();
+  t_models.join();
+
+  EXPECT_THAT(content_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(content_resp, HasSubstr("Content-Type: video/mp4\r\n"));
+  EXPECT_EQ(BodyOf(content_resp), std::string("\x4d\x50\x34\x00", 4));
+  EXPECT_THAT(models_resp, StartsWith("HTTP/1.1 200 OK\r\n"));
+}

@@ -467,6 +467,12 @@ bool VideoJobStore::CompleteJob(std::string_view job_id, std::vector<std::byte> 
       fail(it->second, ttl, "generated video output is empty");
       return false;
     }
+    if (!spill_dir_.empty() && spill_budget_bytes_ > 0 && mp4_bytes.size() > spill_budget_bytes_) {
+      fail(it->second, ttl,
+           std::format("generated video ({} bytes) exceeds video spill budget ({} bytes)",
+                       mp4_bytes.size(), spill_budget_bytes_));
+      return false;
+    }
     spill_dir = spill_dir_;
   }
   // When a spill directory is configured, spill the completed MP4 to disk
@@ -488,6 +494,14 @@ bool VideoJobStore::CompleteJob(std::string_view job_id, std::vector<std::byte> 
     const std::int64_t ttl = it->second.ttl_s > 0 ? it->second.ttl_s : kRetentionSeconds;
     if (!spilled) {
       fail(it->second, ttl, spilled.error());
+      return false;
+    }
+    if (spill_budget_bytes_ > 0 && bytes_written > spill_budget_bytes_) {
+      std::error_code ec;
+      std::filesystem::remove(*spilled, ec);
+      fail(it->second, ttl,
+           std::format("generated video ({} bytes) exceeds video spill budget ({} bytes)",
+                       bytes_written, spill_budget_bytes_));
       return false;
     }
     it->second.content.reset();

@@ -595,4 +595,122 @@ TEST(Cli, McpMediaArgumentHandling) {
   EXPECT_THAT(bogus_res.err, HasSubstr("unexpected argument '--bogus'"));
 }
 
+TEST(McpMedia, Unsigned64BitSeedsAboveInt64MaxPreserved) {
+  constexpr std::uint64_t kHighSeed = (std::uint64_t{1} << 63U) + 1U;
+  constexpr std::uint64_t kMaxSeed = std::numeric_limits<std::uint64_t>::max();
+  llmp::cli::McpMediaOptions options;
+
+  // 1. generate_image preserves 2^63 + 1
+  {
+    std::string captured_body;
+    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
+                                     std::string_view body)
+        -> std::expected<std::pair<int, std::string>, std::string> {
+      captured_body = std::string(body);
+      return std::pair{200, std::string(R"({"data":[{"b64_json":"AA=="}]})")};
+    };
+    const std::string req = std::format(
+        R"({{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{{"name":"generate_image","arguments":{{"prompt":"p","seed":{}}}}}}})",
+        kHighSeed);
+    auto res = llmp::cli::HandleMcpMediaMessage(req, options, mock);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_THAT(*res, HasSubstr(R"("isError":false)"));
+    EXPECT_THAT(captured_body, HasSubstr(std::format(R"("seed":{})", kHighSeed)));
+  }
+
+  // 2. edit_image preserves UINT64_MAX
+  {
+    std::string captured_body;
+    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
+                                     std::string_view body)
+        -> std::expected<std::pair<int, std::string>, std::string> {
+      captured_body = std::string(body);
+      return std::pair{200, std::string(R"({"data":[{"b64_json":"BB=="}]})")};
+    };
+    const std::string req = std::format(
+        R"({{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{{"name":"edit_image","arguments":{{"image":"AA==","prompt":"p","seed":{}}}}}}})",
+        kMaxSeed);
+    auto res = llmp::cli::HandleMcpMediaMessage(req, options, mock);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_THAT(*res, HasSubstr(R"("isError":false)"));
+    EXPECT_THAT(captured_body, HasSubstr(std::format(R"("seed":{})", kMaxSeed)));
+  }
+
+  // 3. generate_video preserves 2^63 + 1
+  {
+    std::string captured_body;
+    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
+                                     std::string_view body)
+        -> std::expected<std::pair<int, std::string>, std::string> {
+      captured_body = std::string(body);
+      return std::pair{200, std::string(R"({"id":"video_1","status":"queued"})")};
+    };
+    const std::string req = std::format(
+        R"({{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{{"name":"generate_video","arguments":{{"prompt":"p","seed":{}}}}}}})",
+        kHighSeed);
+    auto res = llmp::cli::HandleMcpMediaMessage(req, options, mock);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_THAT(*res, HasSubstr(R"("isError":false)"));
+    EXPECT_THAT(captured_body, HasSubstr(std::format(R"("seed":{})", kHighSeed)));
+  }
+
+  // 4. Negative seed is rejected with an error instead of silently turning into 0
+  {
+    llmp::cli::HttpPostFn mock = [&](std::string_view, std::string_view, std::string_view,
+                                     std::string_view)
+        -> std::expected<std::pair<int, std::string>, std::string> {
+      return std::pair{200, std::string(R"({"data":[{"b64_json":"AA=="}]})")};
+    };
+    const std::string req =
+        R"({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"generate_image","arguments":{"prompt":"p","seed":-1}}})";
+    auto res = llmp::cli::HandleMcpMediaMessage(req, options, mock);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_THAT(*res, HasSubstr(R"("isError":true)"));
+    EXPECT_THAT(*res, HasSubstr("unsigned 64-bit integer"));
+  }
+}
+
+TEST(McpMedia, TruncatedHttpBodyOnPrematureEofReturnsError) {
+  int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(server_fd, 0);
+
+  struct sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sin.sin_port = 0;
+  ASSERT_EQ(::bind(server_fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)), 0);
+  ASSERT_EQ(::listen(server_fd, 1), 0);
+
+  socklen_t sin_len = sizeof(sin);
+  ASSERT_EQ(::getsockname(server_fd, reinterpret_cast<struct sockaddr*>(&sin), &sin_len), 0);
+  const int port = ntohs(sin.sin_port);
+
+  std::thread server_thread([server_fd]() {
+    int client_fd = ::accept(server_fd, nullptr, nullptr);
+    if (client_fd >= 0) {
+      char buf[2048];
+      (void)::recv(client_fd, buf, sizeof(buf), 0);
+      // Advertise Content-Length: 1000, send only 10 bytes, then close prematurely.
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 1000\r\n"
+          "Connection: close\r\n\r\n0123456789";
+      (void)::send(client_fd, resp.data(), resp.size(), 0);
+      ::close(client_fd);
+    }
+    ::close(server_fd);
+  });
+
+  llmp::cli::McpMediaOptions options;
+  options.endpoint = std::format("http://127.0.0.1:{}", port);
+
+  const std::string req =
+      R"({"jsonrpc":"2.0","id":88,"method":"tools/call","params":{"name":"generate_speech","arguments":{"input":"hello"}}})";
+  auto res = llmp::cli::HandleMcpMediaMessage(req, options, nullptr);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_THAT(*res, HasSubstr(R"("isError":true)"));
+  EXPECT_THAT(*res, HasSubstr("truncated HTTP response body"));
+
+  server_thread.join();
+}
+
 }  // namespace

@@ -1859,6 +1859,12 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
   if (auto* staged_video = dynamic_cast<StagedVideo*>(m); staged_video != nullptr) {
+    if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f ||
+        (request.guidance_scale != 1.0f && request.guidance_scale != 6.0f)) {
+      return std::unexpected(Failure(
+          400, "guidance_scale is not supported by this unguided video generation pipeline",
+          "unsupported_guidance_scale", "guidance_scale"));
+    }
     if (request.adjusted_width == 0 || request.adjusted_height == 0 ||
         request.adjusted_width % 32U != 0 || request.adjusted_height % 32U != 0) {
       return std::unexpected(Failure(400, "video width and height must be positive multiples of 32",
@@ -1959,6 +1965,15 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     return std::unexpected(
         Failure(400, std::format("model '{}' does not support video generation", request.model),
                 "invalid_model_type", "model"));
+  }
+  if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f ||
+      (request.guidance_scale != 1.0f && request.guidance_scale != 6.0f)) {
+    return std::unexpected(Failure(
+        400,
+        video->uses_preset_guidance()
+            ? "guidance_scale is not supported; this pipeline uses a preset guidance schedule"
+            : "guidance_scale is not supported by this unguided video generation pipeline",
+        "unsupported_guidance_scale", "guidance_scale"));
   }
   if (request.adjusted_width == 0 || request.adjusted_height == 0 ||
       request.adjusted_width % 32U != 0 || request.adjusted_height % 32U != 0) {

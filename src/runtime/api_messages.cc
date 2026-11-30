@@ -624,26 +624,50 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                   } else if (res_content->is_array()) {
                     for (std::size_t k3 = 0; k3 < res_content->size(); ++k3) {
                       const json::Value rblock = res_content->at(k3);
-                      if (rblock.is_object()) {
-                        auto rtype = rblock.find("type");
-                        auto rtext = rblock.find("text");
-                        if (rtype && rtype->is_string() && rtype->string() == "document") {
-                          auto parts =
-                              DocumentBlockParts(rblock, bat + ".content", memory, charge, false);
-                          if (!parts) return std::unexpected(std::move(parts.error()));
-                          for (const chat::DocumentPart& part : *parts) {
-                            if (memory != nullptr && !charge.Add(*memory, part.text.size())) {
-                              return std::unexpected(
-                                  MemoryRefusal(*memory, part.text.size(), "document text"));
-                            }
-                            res_text += part.text;
+                      if (!rblock.is_object()) {
+                        return Bad(std::format("{}.content[{}] must be an object", bat, k3),
+                                   "messages");
+                      }
+                      auto rtype = rblock.find("type");
+                      if (!rtype || !rtype->is_string()) {
+                        return Bad(std::format("{}.content[{}].type must be a string", bat, k3),
+                                   "messages");
+                      }
+                      const std::string_view rt = rtype->string();
+                      if (rt == "document") {
+                        auto parts =
+                            DocumentBlockParts(rblock, bat + ".content", memory, charge, false);
+                        if (!parts) return std::unexpected(std::move(parts.error()));
+                        for (const chat::DocumentPart& part : *parts) {
+                          if (memory != nullptr && !charge.Add(*memory, part.text.size())) {
+                            return std::unexpected(
+                                MemoryRefusal(*memory, part.text.size(), "document text"));
                           }
-                        } else if (rtype && rtype->is_string() && rtype->string() == "text" &&
-                                   rtext && rtext->is_string()) {
-                          res_text += rtext->string();
+                          res_text += part.text;
                         }
+                      } else if (rt == "text") {
+                        auto rtext = rblock.find("text");
+                        if (!rtext || !rtext->is_string()) {
+                          return Bad(std::format("{}.content[{}].text must be a string", bat, k3),
+                                     "messages");
+                        }
+                        res_text += rtext->string();
+                      } else if (rt == "image") {
+                        return Bad(
+                            std::format("{}.content[{}]: image content in tool_result is not "
+                                        "supported",
+                                        bat, k3),
+                            "messages");
+                      } else {
+                        return Bad(
+                            std::format("{}.content[{}]: unsupported content block type '{}' in "
+                                        "tool_result",
+                                        bat, k3, rt),
+                            "messages");
                       }
                     }
+                  } else {
+                    return Bad(bat + ".content must be a string or an array of blocks", "messages");
                   }
                 }
                 conv_messages.push_back(

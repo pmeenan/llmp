@@ -697,26 +697,20 @@ void Server::OnRequest(Connection& c, http::Request request) {
         Refuse(c, Refusal(405, "use GET"), {"Allow: GET"});
         return;
       }
+      // Load video content (potentially a large spilled MP4 on disk) on the
+      // background parse thread so disk I/O never stalls the HTTP event loop.
       std::string_view id = rest.substr(0, rest.size() - 8);
-      auto content = video_jobs_.GetContentResult(id, now, memory_.get());
-      if (!content) {
-        Refuse(c, content.error());
-        return;
-      }
+      auto load = std::make_unique<Parse>();
+      load->connection = c.id;
+      load->channel = channel;
+      load->route = Route::kVideoJob;
+      load->content_type = "llmp/video-content";
+      load->default_model = std::string(id);
       {
-        const std::scoped_lock lock(mutex_);
-        channel->PutHead(200, "video/mp4", content->size());
-        if (content->shared_body) {
-          channel->shared_response = std::move(content->shared_charge);
-          channel->shared_raw_body = std::move(content->shared_body);
-        } else {
-          channel->shared_response = std::make_shared<MemoryCharge>(std::move(content->charge));
-          channel->shared_raw_body =
-              std::make_shared<const std::vector<std::byte>>(std::move(content->body));
-        }
-        channel->PutEnd();
+        const std::scoped_lock lock(parse_mutex_);
+        parse_in_.push_back(std::move(load));
       }
-      Flush(c);
+      parse_ready_.notify_one();
       return;
     }
     std::string_view id = rest;
@@ -827,7 +821,11 @@ void Server::TakeParsed() {
     // The connection may have gone (or moved on) while its body parsed.
     if (auto it = connections_.find(parse->connection);
         it != connections_.end() && !it->second->dead && it->second->channel == parse->channel) {
-      OnParsed(*it->second, *parse);
+      if (parse->content_type == "llmp/video-content") {
+        Flush(*it->second);
+      } else {
+        OnParsed(*it->second, *parse);
+      }
     }
   }
   done.clear();
@@ -912,12 +910,45 @@ void Server::ParseLoop(const std::stop_token& stop) {
       }
     }
     if (parse != nullptr) {
-      parse->denials = memory_->denials();
-      if (parse->Run(*memory_, true)) {
-        run_count_tokens(*parse);
-        hand_back(std::move(parse));
+      if (parse->content_type == "llmp/video-content") {
+        bool gone = false;
+        {
+          const std::scoped_lock lock(mutex_);
+          gone = parse->channel == nullptr || parse->channel->gone;
+        }
+        if (!gone) {
+          const auto now = static_cast<std::int64_t>(std::time(nullptr));
+          auto content = video_jobs_.GetContentResult(parse->default_model, now, memory_.get());
+          {
+            const std::scoped_lock lock(mutex_);
+            if (parse->channel != nullptr && !parse->channel->gone) {
+              if (!content) {
+                parse->channel->PutError(content.error());
+              } else {
+                parse->channel->PutHead(200, "video/mp4", content->size());
+                if (content->shared_body) {
+                  parse->channel->shared_response = std::move(content->shared_charge);
+                  parse->channel->shared_raw_body = std::move(content->shared_body);
+                } else {
+                  parse->channel->shared_response =
+                      std::make_shared<MemoryCharge>(std::move(content->charge));
+                  parse->channel->shared_raw_body =
+                      std::make_shared<const std::vector<std::byte>>(std::move(content->body));
+                }
+                parse->channel->PutEnd();
+              }
+            }
+          }
+          hand_back(std::move(parse));
+        }
       } else {
-        waiting.push_back(std::move(parse));
+        parse->denials = memory_->denials();
+        if (parse->Run(*memory_, true)) {
+          run_count_tokens(*parse);
+          hand_back(std::move(parse));
+        } else {
+          waiting.push_back(std::move(parse));
+        }
       }
     }
     if (!waiting.empty()) {

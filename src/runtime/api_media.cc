@@ -1164,24 +1164,72 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     };
 
     const std::string delim = "--" + std::string(boundary);
-    auto pos = body.find(delim);
-    while (pos != std::string_view::npos) {
-      pos += delim.size();
-      if (pos >= body.size()) break;
-      if (body.substr(pos, 2) == "--") break;  // end boundary
-      if (body.substr(pos, 2) == "\r\n")
-        pos += 2;
-      else if (body[pos] == '\n')
-        pos += 1;
+    // Match RFC 2046 section 5.1.1 delimiter lines: `--boundary` followed by
+    // either `--` (close-delimiter, optional linear whitespace, then CRLF/EOF)
+    // or optional linear whitespace then CRLF. Never match raw boundary bytes
+    // embedded mid-payload.
+    const auto match_boundary_tail = [&](std::size_t idx, bool& is_close,
+                                         std::size_t& after_line) -> bool {
+      std::size_t p = idx + delim.size();
+      if (p + 2 <= body.size() && body[p] == '-' && body[p + 1] == '-') {
+        p += 2;
+        while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+        if (p == body.size()) {
+          is_close = true;
+          after_line = p;
+          return true;
+        }
+        if (p + 2 <= body.size() && body[p] == '\r' && body[p + 1] == '\n') {
+          is_close = true;
+          after_line = p + 2;
+          return true;
+        }
+        return false;
+      }
+      while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+      if (p + 2 <= body.size() && body[p] == '\r' && body[p + 1] == '\n') {
+        is_close = false;
+        after_line = p + 2;
+        return true;
+      }
+      return false;
+    };
 
-      auto next_delim = body.find(delim, pos);
-      if (next_delim == std::string_view::npos) break;
+    const auto find_next_crlf_boundary = [&](std::size_t from, bool& is_close,
+                                             std::size_t& after_line) -> std::size_t {
+      std::size_t search = from;
+      while (search < body.size()) {
+        const auto cand = body.find(delim, search);
+        if (cand == std::string_view::npos) return std::string_view::npos;
+        if (cand >= from + 2 && body[cand - 2] == '\r' && body[cand - 1] == '\n' &&
+            match_boundary_tail(cand, is_close, after_line)) {
+          return cand - 2;  // start of the delimiter's preceding CRLF
+        }
+        search = cand + 1;
+      }
+      return std::string_view::npos;
+    };
 
-      std::string_view part = body.substr(pos, next_delim - pos);
-      if (part.ends_with("\r\n"))
-        part.remove_suffix(2);
-      else if (part.ends_with("\n"))
-        part.remove_suffix(1);
+    bool is_close = false;
+    std::size_t part_start = std::string_view::npos;
+    if (body.starts_with(delim) && match_boundary_tail(0, is_close, part_start)) {
+      if (is_close) part_start = std::string_view::npos;
+    } else {
+      std::size_t after = 0;
+      const auto first = find_next_crlf_boundary(0, is_close, after);
+      if (first != std::string_view::npos && !is_close) {
+        part_start = after;
+      }
+    }
+
+    while (part_start != std::string_view::npos) {
+      bool next_is_close = false;
+      std::size_t next_part_start = std::string_view::npos;
+      const auto next_delim_crlf =
+          find_next_crlf_boundary(part_start, next_is_close, next_part_start);
+      if (next_delim_crlf == std::string_view::npos) break;
+
+      std::string_view part = body.substr(part_start, next_delim_crlf - part_start);
 
       std::string_view headers_part;
       std::string_view payload_part;
@@ -1194,7 +1242,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       } else if (!trim(part).empty()) {
         return Bad("malformed multipart part: missing header terminator", "file");
       } else {
-        pos = next_delim;
+        part_start = next_is_close ? std::string_view::npos : next_part_start;
         continue;
       }
 
@@ -1250,7 +1298,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
         ignored_fields.push_back(std::move(name));
       }
 
-      pos = next_delim;
+      part_start = next_is_close ? std::string_view::npos : next_part_start;
     }
   } else {
     // application/json
@@ -1514,8 +1562,13 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
       request.num_inference_steps = static_cast<std::uint32_t>(*val);
     } else if (key == "guidance_scale") {
       auto val = v.float64();
-      if (!val || *val < 0.0) {
+      if (!val || !std::isfinite(*val) || *val < 0.0) {
         return Bad("guidance_scale must be a non-negative number", "guidance_scale");
+      }
+      if (*val != 1.0) {
+        return Bad(
+            "guidance_scale is not supported by the unguided/distilled video generation pipelines",
+            "guidance_scale");
       }
       request.guidance_scale = static_cast<float>(*val);
     } else if (key == "seed") {

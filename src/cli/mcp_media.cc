@@ -210,8 +210,12 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
   if (auto gs = args.find("guidance_scale"); gs && gs->is_number()) {
     body += std::format(",\"guidance_scale\":{:.3f}", gs->float64().value_or(4.0));
   }
-  if (auto seed = args.find("seed"); seed && seed->is_integer()) {
-    body += ",\"seed\":" + std::to_string(seed->int64().value_or(0));
+  if (auto seed = args.find("seed"); seed && !seed->is_null()) {
+    auto u = seed->uint64();
+    if (!u) {
+      return MakeMcpTextError(id_raw, "seed must be an unsigned 64-bit integer");
+    }
+    body += ",\"seed\":" + std::to_string(*u);
   }
   body += "}";
 
@@ -300,8 +304,12 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
   if (auto gs = args.find("guidance_scale"); gs && gs->is_number()) {
     body += std::format(",\"guidance_scale\":{:.3f}", gs->float64().value_or(4.0));
   }
-  if (auto seed = args.find("seed"); seed && seed->is_integer()) {
-    body += ",\"seed\":" + std::to_string(seed->int64().value_or(0));
+  if (auto seed = args.find("seed"); seed && !seed->is_null()) {
+    auto u = seed->uint64();
+    if (!u) {
+      return MakeMcpTextError(id_raw, "seed must be an unsigned 64-bit integer");
+    }
+    body += ",\"seed\":" + std::to_string(*u);
   }
   body += "}";
 
@@ -484,8 +492,12 @@ std::string HandleGenerateVideo(std::string_view id_raw, const base::json::Value
   if (auto gs = args.find("guidance_scale"); gs && gs->is_number()) {
     body += std::format(",\"guidance_scale\":{:.3f}", gs->float64().value_or(5.0));
   }
-  if (auto seed = args.find("seed"); seed && seed->is_integer()) {
-    body += ",\"seed\":" + std::to_string(seed->int64().value_or(0));
+  if (auto seed = args.find("seed"); seed && !seed->is_null()) {
+    auto u = seed->uint64();
+    if (!u) {
+      return MakeMcpTextError(id_raw, "seed must be an unsigned 64-bit integer");
+    }
+    body += ",\"seed\":" + std::to_string(*u);
   }
   if (auto img = args.find("image"); img && img->is_string()) {
     body += ",\"image\":";
@@ -787,14 +799,27 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     if (HasPrefixNoCase(headers.substr(i), "\ncontent-length:") ||
         (i == 0 && HasPrefixNoCase(headers, "content-length:"))) {
       std::size_t val_start = i + (headers[i] == '\n' ? 16 : 15);
-      while (val_start < headers.size() &&
-             (headers[val_start] == ' ' || headers[val_start] == '\t')) {
+      auto line_end = headers.find('\n', val_start);
+      std::size_t val_end = line_end == std::string_view::npos ? headers.size() : line_end;
+      while (val_start < val_end && (headers[val_start] == ' ' || headers[val_start] == '\t')) {
         ++val_start;
+      }
+      while (val_end > val_start && (headers[val_end - 1] == '\r' || headers[val_end - 1] == ' ' ||
+                                     headers[val_end - 1] == '\t')) {
+        --val_end;
       }
       std::size_t length = 0;
       auto [ptr, err] =
-          std::from_chars(headers.data() + val_start, headers.data() + headers.size(), length);
-      if (err == std::errc()) {
+          std::from_chars(headers.data() + val_start, headers.data() + val_end, length);
+      if (err != std::errc() || ptr != headers.data() + val_end) {
+        return std::unexpected("invalid Content-Length in HTTP response");
+      }
+      if (method != "HEAD" && status_code != 204 && status_code != 304) {
+        if (resp_body.size() < length) {
+          return std::unexpected(
+              std::format("truncated HTTP response body: received {} of {} bytes", resp_body.size(),
+                          length));
+        }
         if (resp_body.size() > length) {
           resp_body = resp_body.substr(0, length);
         }
