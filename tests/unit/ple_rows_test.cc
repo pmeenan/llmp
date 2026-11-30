@@ -1312,8 +1312,10 @@ TEST(PleRowsTest, ReadAheadSubmits192ColdReadsInOneBatchAtDepth256) {
 }
 
 TEST(PleRowsTest, ReadAheadPumpTracksSuccessSeparatelyFromCompletion) {
+  using llmp::providers::Submission;
+  using llmp::providers::fake::FakeStorage;
   PleTable table = Table();
-  const std::vector<std::byte> file = TableBytes(table);
+  const auto file = Pattern(table.file_bytes);
   const std::vector<std::int32_t> lookups = {0, 1000, 2000};
   const auto plan =
       PlanPleRows(table, lookups, PleLandingBound(lookups.size(), 90), lookups.size());

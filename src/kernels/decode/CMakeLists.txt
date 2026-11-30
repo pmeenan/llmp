@@ -38,7 +38,7 @@ if(LLMP_CUDA)
                                                      --diag-suppress=20012)
   target_link_libraries(llmp_decode_kernels PUBLIC llmp_execution llmp_format llmp_ir
                                             PRIVATE llmp_step_common llmp_warnings llmp_cublas
-                                                    llmp_decode_cutlass)
+                                                    llmp_cublaslt llmp_decode_cutlass)
   # Only the packed IQ decoder TU reads ggml-common.h's MIT grid table.
   # Its include directory belongs to the prepared, validated component.
   get_target_property(ggml_project_dir llmp_ggml_base SOURCE_DIR)
