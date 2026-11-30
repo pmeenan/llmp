@@ -6,8 +6,9 @@
 // over shared vision components (D-107):
 //
 // - image.input: dynamic resolution (align = native_patch_size *
-//   adapter_merge_size = 40, mean = 0.5, std = 0.5, bicubic resize, causal in
-//   LLM via `span_layers = "none"`).
+//   adapter_merge_size = 40, min_pixels = 40^2, max_pixels = 4096 * 40^2,
+//   mean = 0.5, std = 0.5, bicubic resize, causal in LLM via
+//   `span_layers = "none"`, wrapped by `<|content_image|>` ... `<|end_message|>`).
 // - conv.spatial (flat_kernel=true, channel_last=true): bias-free 20x20 patch
 //   projection from [1024, 1200] (HWC flattened).
 // - embedding.position (side = posemb_grid_size = 32, corners = "half_pixel"):
@@ -38,6 +39,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "spec/expr.h"
 #include "spec/stage_recipe.h"
@@ -71,6 +73,13 @@ constexpr RecipeStep Node(const RecipeNode& node) {
   return {.kind = RecipeStep::Kind::kNode, .node = &node};
 }
 
+std::vector<std::int64_t> Utf8(std::string_view text) {
+  std::vector<std::int64_t> out;
+  out.reserve(text.size());
+  for (const char ch : text) out.push_back(static_cast<unsigned char>(ch));
+  return out;
+}
+
 // Geometry from config.json.
 constexpr auto kWidth = Key("vision_config.hidden_size");
 constexpr auto kBlocks = Key("vision_config.num_hidden_layers");
@@ -87,10 +96,12 @@ constexpr auto kOne = I(1);
 constexpr auto kTwo = I(2);
 constexpr auto kThree = I(3);
 constexpr auto kDefaultCells = I(12);  // 12 * 40 = 480 default square geometry
+constexpr auto kMaxCells = I(4096);    // up to 2560x2560 (64x64 cells) dynamic serving bound
 
 constexpr auto kAlign = E(K::kMultiply, kPatch, kMerge);
 constexpr auto kDefaultSide = E(K::kMultiply, kAlign, kDefaultCells);
 constexpr auto kMinPixels = E(K::kMultiply, kAlign, kAlign);
+constexpr auto kMaxPixels = E(K::kMultiply, kMinPixels, kMaxCells);
 constexpr auto kPositions = E(K::kMultiply, kPosGrid, kPosGrid);
 constexpr auto kMlpHidden =
     ex::TensorDim("model.visual.backbone.layers.0.mlp.c_fc.weight", 0);
@@ -98,15 +109,18 @@ constexpr auto kMergeSq = E(K::kMultiply, kMerge, kMerge);
 constexpr auto kMergedWidth = E(K::kMultiply, kWidth, kMergeSq);
 
 // ------------------------------------------------------------ input & patch embed
-const std::array kInputP{P("width", kDefaultSide), P("height", kDefaultSide),
-                         P("mean_r", R(0.5)),      P("mean_g", R(0.5)),
-                         P("mean_b", R(0.5)),      P("std_r", R(0.5)),
-                         P("std_g", R(0.5)),       P("std_b", R(0.5)),
-                         P("filter", S("bicubic")), P("pad", S("none")),
-                         P("pad_r", I(0)),         P("pad_g", I(0)),
-                         P("pad_b", I(0)),         P("align", kAlign),
+const RecipeValue kBeginText{.literal = Utf8("<|content_image|>")};
+const RecipeValue kEndText{.literal = Utf8("<|end_message|>")};
+const std::array kInputP{P("width", kDefaultSide),   P("height", kDefaultSide),
+                         P("mean_r", R(0.5)),        P("mean_g", R(0.5)),
+                         P("mean_b", R(0.5)),        P("std_r", R(0.5)),
+                         P("std_g", R(0.5)),         P("std_b", R(0.5)),
+                         P("filter", S("bicubic")),  P("pad", S("none")),
+                         P("pad_r", I(0)),           P("pad_g", I(0)),
+                         P("pad_b", I(0)),           P("media_begin", kBeginText),
+                         P("media_end", kEndText),   P("align", kAlign),
                          P("min_pixels", kMinPixels),
-                         P("max_pixels", I(0)),    P("span_layers", S("none"))};
+                         P("max_pixels", kMaxPixels), P("span_layers", S("none"))};
 const RecipeNode kInput{
     .name = "input", .component_kind = "image.input", .params = kInputP, .input = Input()};
 

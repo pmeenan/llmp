@@ -3,8 +3,9 @@
 
 // The component engine's encoder half of D-129's vision LLM
 // (runtime/engine_vision.h): its installed component artifact admitted
-// (ReadEncoderAdmission: its approval, native inventory and stored spec
-// the pinned ones), its one encoder stage compiled alone by the spatial
+// (ReadEncoderAdmission: structural validation under D-119 plus pinned
+// approval checks when an EncoderApprovals entry names it), its one encoder
+// stage compiled alone by the spatial
 // compiler over a batch's images (a request edge: each image's fitted
 // pixels staged into its owner's port) and lowered by the device backend
 // over its weights in their source encodings. CUDA builds only

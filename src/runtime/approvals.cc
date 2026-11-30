@@ -4042,6 +4042,22 @@ constexpr std::array kEncoderApprovals{
              .spec = "deaafa2dedd073f0593e1cea2d5f6f3e33f4cdfb4625231cc9485967da1f6119",
              .policy = ApprovedPolicy::kNone,
              .performance = PerformanceStatus::kQualified},
+    // Inkling 2 Mini vision tower (INK-VISION + C8B): 23-layer inkling2_vision
+    // BF16 tower (artifact 8c1712e9…), 5/5 aspect-ratio images pass vs FP32
+    // truth (rel_rms <= 0.0105, min_cos >= 0.9993) and end-to-end multimodal
+    // chat Q-gate on GB10 (spark-b, c8b-ink-vlm-gate4 vs llmp-vllm-ink-reference:
+    // 32/32 exact greedy token match on photo.jpg & progressive.jpg with
+    // step0_kl <= 4.7e-11, multi-image step0_top1=True, batched C=2 matches solo).
+    Approval{.name = "inkling2-mini-vision-bf16",
+             .label = "Inkling2Vision",
+             .architecture = "inkling2_loop",
+             .container = "safetensors",
+             .sources = kInkling2MiniNvfp4Sources,
+             .tensors = 422,
+             .inventory = "241ab226124c2b9e941300d4f399059072d714f198f50256de4719dd0c4a915c",
+             .spec = "37f746b79d4fb2cc0c08b8e69603ff764843b5f10ac09e95e230cdbdfbeff36a",
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
 };
 // Approved kSpeech compositions (slices APPR-TTS, APPR-WH, P6c-TF32): Breeze-TTS-2 (P6b: 0.0% WER
 // vs upstream, exclusive --gpu speed gate appr-tts-speed2 on spark: 2.853x wall / 1.581x RTF

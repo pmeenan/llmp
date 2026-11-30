@@ -530,6 +530,10 @@ class ChatTemplate {
   std::vector<std::string> stop_;
   std::size_t max_bytes_ = jinja::Limits{}.max_output_bytes;
   std::size_t max_live_bytes_ = jinja::Limits{}.max_live_bytes;
+  // Trusted control tokens emitted for a `{"type": "image"}` part when this
+  // interpreted template renders structured content lists directly (probed in
+  // ForText). Empty when the template expects flattened kMediaMarker text.
+  std::vector<std::string> structured_image_tokens_;
 };
 
 // A request's or a model's chat_template_kwargs (CTK): a JSON object, held

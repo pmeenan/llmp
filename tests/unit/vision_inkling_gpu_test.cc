@@ -31,7 +31,10 @@
 #include <vector>
 
 #include "artifact_writer.h"
+#include "base/sha256.h"
+#include "runtime/component_admission.h"
 #include "runtime/engine_pipeline.h"
+#include "runtime/engine_vision.h"
 #include "runtime/serving.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
@@ -44,8 +47,8 @@ namespace rt = llmp::runtime;
 namespace sp = llmp::spec;
 
 constexpr std::uint64_t kResultBytes = 64ULL << 20U;
-constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
-constexpr std::uint64_t kTowerCap = 32ULL << 30U;
+constexpr std::uint64_t kSpillCacheBytes = 1ULL << 30U;
+constexpr std::uint64_t kTowerCap = 8ULL << 30U;
 
 struct CloseFile {
   void operator()(std::FILE* file) const {
@@ -271,6 +274,86 @@ TEST(InklingVisionTowerGpu, MatchesHfPyTorchReferenceAcrossAspectRatios) {
     EXPECT_LT(vs_sdpa.rel_rms, 0.081) << c.stem;
     EXPECT_GT(vs_sdpa.min_cosine, 0.964) << c.stem;
     EXPECT_GT(vs_sdpa.mean_cosine, 0.998) << c.stem;
+  }
+}
+
+TEST(InklingVisionTowerGpu, ContractAdmissionAndDynamicAspectRatiosOnGpu) {
+  const char* env_id = std::getenv("LLMP_TEST_INKLING_VISION_ARTIFACT");
+  if (env_id == nullptr || *env_id == '\0') {
+    GTEST_SKIP() << "LLMP_TEST_INKLING_VISION_ARTIFACT not set";
+  }
+  const fs::path published = llmp::test_support::V1Store();
+  std::error_code ec;
+  if (!fs::is_directory(published / env_id, ec)) {
+    GTEST_SKIP() << "artifact " << env_id << " missing in " << published;
+  }
+
+  auto artifact = rt::OpenInstalled(published, std::string(env_id));
+  ASSERT_TRUE(artifact) << artifact.error();
+  auto admitted = rt::ReadEncoderAdmission(*artifact);
+  ASSERT_TRUE(admitted) << admitted.error();
+  auto stored = sp::StoredSpec(*artifact);
+  ASSERT_TRUE(stored) << stored.error();
+  auto source = sp::SourceOf(*artifact);
+  ASSERT_TRUE(source) << source.error();
+  EXPECT_EQ(source->tensors.size(), 422U);
+  EXPECT_EQ(source->container, "safetensors");
+
+  auto contract = rt::VisionContractOf(stored->stages.front(), artifact->id(), 4096, 2304);
+  ASSERT_TRUE(contract) << contract.error();
+  contract->stage = std::make_shared<sp::ModelSpec>(*stored);
+  EXPECT_EQ(contract->begin, "<|content_image|>");
+  EXPECT_EQ(contract->end, "<|end_message|>");
+  EXPECT_EQ(contract->spans, rt::VisionSpans::kNone);
+  EXPECT_EQ(contract->input.align, 40U);
+  EXPECT_EQ(contract->input.min_pixels, 1600U);
+  EXPECT_EQ(contract->input.max_pixels, 4096ULL * 1600ULL);
+
+  TowerHarness h;
+  auto init = h.Init(env_id);
+  ASSERT_TRUE(init) << init.error();
+  auto* pipeline = dynamic_cast<rt::EnginePipeline*>(h.server->Find("vision"));
+  ASSERT_NE(pipeline, nullptr);
+  rt::SwapParts parts;
+  ASSERT_TRUE(h.server->Activate(*pipeline, parts));
+
+  const std::array<ImageCase, 3> cases{{
+      {"small", 120, 80},
+      {"square", 480, 480},
+      {"wide", 640, 480},
+  }};
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.stem);
+    auto grid = rt::EncoderGridOf(*contract, c.width, c.height);
+    ASSERT_TRUE(grid) << grid.error();
+    auto rows = rt::EncoderRowsOf(*contract, c.width, c.height);
+    ASSERT_TRUE(rows) << rows.error();
+    EXPECT_EQ(*rows, (c.width / 40) * (c.height / 40));
+
+    std::vector<float> planes(std::size_t{3} * c.width * c.height, 0.5F);
+    for (std::size_t i = 0; i < planes.size(); ++i) {
+      planes[i] = static_cast<float>((i * 131U) % 256U) / 255.0F;
+    }
+    rt::PipelineInput in;
+    const auto bytes = std::as_bytes(std::span(planes));
+    in.input.assign(bytes.begin(), bytes.end());
+    in.input_rows = static_cast<std::uint32_t>(std::uint64_t{c.width} * c.height);
+    in.input_shape = llmp::components::SpatialShape{c.width, c.height, 3, 1};
+    const std::array one{in};
+    auto ran = pipeline->Run(std::span(one));
+    ASSERT_TRUE(ran) << ran.error();
+    ASSERT_EQ(ran->size(), 1U);
+    const auto& out = (*ran)[0];
+    EXPECT_EQ(out.shape.width, grid->width);
+    EXPECT_EQ(out.shape.height, grid->height);
+    EXPECT_EQ(out.shape.channels, 2304U);
+    ASSERT_EQ(out.values.size(), std::size_t{*rows} * 2304U);
+    double sum_sq = 0.0;
+    for (const float v : out.values) {
+      ASSERT_TRUE(std::isfinite(v));
+      sum_sq += static_cast<double>(v) * v;
+    }
+    EXPECT_GT(sum_sq, 0.0);
   }
 }
 

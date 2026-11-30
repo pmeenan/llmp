@@ -218,9 +218,12 @@ struct ImageAdmission {
   spec::ModelSpec family;
   model::ImageProfile profile;
 };
-// A vision encoder's component artifact (D-129): its approval
-// (EncoderApprovals), its native inventory and its stored spec the pinned
-// ones, its one stage an encoder.
+// A vision/audio encoder's component artifact (D-129, D-119): structurally
+// validated (v1 prerequisites, one encoder stage, admissible native tensor
+// inventory, fold receipts, and ValidateSpec). When an entry in
+// EncoderApprovals names its architecture and sources, its pinned spec digest,
+// tensor count and inventory are also enforced and returned; otherwise nullptr
+// is returned for structural admission (matching ReadComponentAdmission).
 std::expected<const Approval*, std::string> ReadEncoderAdmission(
     const artifact::Artifact& artifact);
 

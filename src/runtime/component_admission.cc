@@ -682,12 +682,30 @@ std::expected<std::uint32_t, std::string> ApprovedDefaultContext(const Approval&
 
 std::expected<const Approval*, std::string> ReadEncoderAdmission(
     const artifact::Artifact& artifact) {
-  const Approval* approval = FindEncoderApproval(artifact.model().architecture, artifact.sources());
-  if (approval == nullptr) return Refused("no approved vision encoder names this artifact");
+  if (auto checked = CheckArtifactPrerequisites(artifact); !checked)
+    return std::unexpected(checked.error());
   auto stored = spec::StoredSpec(artifact);
   if (!stored) return Refused(stored.error());
-  if (stored->stages.size() != 1 || stored->stages.front().role != spec::StageRole::kEncoder)
+  if (stored->stages.size() != 1 || stored->stages.front().role != spec::StageRole::kEncoder ||
+      stored->stages.front().artifact != 0)
     return Refused("a vision encoder's artifact stores one encoder stage");
+  auto source = spec::SourceOf(artifact);
+  if (!source) return Refused(source.error());
+  if (source->tensors.empty() ||
+      std::ranges::any_of(source->tensors, [](const auto& t) { return !Admissible(t); }))
+    return Refused(kRefusedInventory);
+  if (auto folds = components::ValidateFoldReceipts(*stored, 0, *source); !folds)
+    return Refused(folds.error());
+  const std::array<std::span<const spec::SourceTensor>, 1> tables{source->tensors};
+  if (const auto valid = components::ValidateSpec(*stored, tables); !valid)
+    return Refused(valid.error());
+  const Approval* approval = FindEncoderApproval(artifact.model().architecture, artifact.sources());
+  if (approval == nullptr) {
+    // Structural admission (D-119) for vision/audio encoder artifacts whose
+    // stored spec and native tensor inventory validate cleanly, matching
+    // ReadComponentAdmission and ReadImageAdmission.
+    return nullptr;
+  }
   const auto digest = base::ToHex(stored->Digest());
   // One source may hold several encoders (an mmproj's vision and audio
   // towers, each imported as its own component): the approval of these
@@ -710,8 +728,6 @@ std::expected<const Approval*, std::string> ReadEncoderAdmission(
                               }) > 1
             ? " or another tower's of the same file"
             : ""));
-  auto source = spec::SourceOf(artifact);
-  if (!source) return Refused(source.error());
   if (source->tensors.size() != approval->tensors)
     return Refused("the encoder's tensor count differs from its approval");
   if (auto inventory = internal::CheckInventory(*source, *approval); !inventory)

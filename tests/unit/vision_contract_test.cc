@@ -231,4 +231,86 @@ TEST(VisionContract, Llama4ContractTilesImagesWithLlavaUhd) {
   EXPECT_FALSE(llmp::chat::PlanTiles(500, 70000, contract->input).has_value());
 }
 
+TEST(VisionContract, Inkling2VisionContractDynamicGeometryAndWraps) {
+  const auto utf8 = [](std::string_view s) {
+    std::vector<std::int64_t> bytes;
+    for (const char ch : s) bytes.push_back(static_cast<unsigned char>(ch));
+    return bytes;
+  };
+  sp::Stage stage{.name = "vision", .role = sp::StageRole::kEncoder};
+  stage.stream.width = 3;
+  sp::ComponentRef input{.kind = "image.input",
+                         .version = 1,
+                         .params = {{"width", std::int64_t{480}},
+                                    {"height", std::int64_t{480}},
+                                    {"mean_r", 0.5},
+                                    {"mean_g", 0.5},
+                                    {"mean_b", 0.5},
+                                    {"std_r", 0.5},
+                                    {"std_g", 0.5},
+                                    {"std_b", 0.5},
+                                    {"filter", std::string("bicubic")},
+                                    {"pad", std::string("none")},
+                                    {"pad_r", std::int64_t{0}},
+                                    {"pad_g", std::int64_t{0}},
+                                    {"pad_b", std::int64_t{0}},
+                                    {"media_begin", utf8("<|content_image|>")},
+                                    {"media_end", utf8("<|end_message|>")},
+                                    {"align", std::int64_t{40}},
+                                    {"min_pixels", std::int64_t{40 * 40}},
+                                    {"max_pixels", std::int64_t{4096LL * 40 * 40}},
+                                    {"span_layers", std::string("none")}}};
+  sp::ComponentRef conv{.kind = "conv.spatial",
+                        .version = 1,
+                        .params = {{"in_channels", std::int64_t{3}},
+                                   {"out_channels", std::int64_t{1024}},
+                                   {"kernel", std::int64_t{20}},
+                                   {"stride", std::int64_t{20}},
+                                   {"padding", std::int64_t{0}},
+                                   {"flat_kernel", true},
+                                   {"channel_last", true}},
+                        .weights = {{.role = "kernel", .tensor = "k"}}};
+  sp::ComponentRef merge{.kind = "merge.spatial",
+                         .version = 1,
+                         .params = {{"kernel", std::int64_t{2}}, {"order", std::string("row")}}};
+  sp::ComponentRef proj{.kind = "projection.spatial",
+                        .version = 1,
+                        .params = {{"in_channels", std::int64_t{4096}},
+                                   {"out_channels", std::int64_t{2304}}}};
+  stage.layers.push_back({.components = {input, conv, merge, proj}});
+  auto contract = rt::VisionContractOf(stage, "inkling2-vision-fixture", 4096, 2304);
+  ASSERT_TRUE(contract) << contract.error();
+  contract->stage = std::make_shared<sp::ModelSpec>(
+      sp::ModelSpec{.pipeline = sp::PipelineKind::kImage, .stages = {stage}});
+  EXPECT_EQ(contract->begin, "<|content_image|>");
+  EXPECT_EQ(contract->end, "<|end_message|>");
+  EXPECT_EQ(contract->spans, rt::VisionSpans::kNone);
+  EXPECT_EQ(contract->input.align, 40U);
+  EXPECT_EQ(contract->input.min_pixels, 1600U);
+  EXPECT_EQ(contract->input.max_pixels, 4096ULL * 1600ULL);
+  EXPECT_EQ(contract->video.frames, 0U);
+  // Causal image spans can cross chunk boundaries cleanly.
+  EXPECT_FALSE(rt::MediaChunkRefusal(contract->spans, 64, 4096).has_value());
+
+  struct Case {
+    std::uint32_t w, h, gw, gh;
+  };
+  const std::array<Case, 5> cases{{
+      {480, 480, 12, 12},
+      {640, 480, 16, 12},
+      {320, 720, 8, 18},
+      {800, 480, 20, 12},
+      {120, 80, 3, 2},
+  }};
+  for (const auto& c : cases) {
+    auto grid = rt::EncoderGridOf(*contract, c.w, c.h);
+    ASSERT_TRUE(grid) << grid.error();
+    EXPECT_EQ(grid->width, c.gw);
+    EXPECT_EQ(grid->height, c.gh);
+    auto rows = rt::EncoderRowsOf(*contract, c.w, c.h);
+    ASSERT_TRUE(rows) << rows.error();
+    EXPECT_EQ(*rows, c.gw * c.gh);
+  }
+}
+
 }  // namespace

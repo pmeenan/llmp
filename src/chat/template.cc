@@ -90,8 +90,26 @@ std::vector<std::pair<std::string, jinja::Input>> Variables(const Conversation& 
     }
     std::vector<std::pair<std::string, Input>> fields;
     fields.emplace_back("role", Input::String(RoleName(m.role)));
-    fields.emplace_back("content",
-                        m.content.text() ? Input::String(*m.content.text()) : Input::None());
+    if (const auto* parts = m.content.parts()) {
+      std::vector<Input> items;
+      items.reserve(parts->size());
+      for (const MessagePart& part : *parts) {
+        if (const auto* t = std::get_if<TextPart>(&part)) {
+          items.push_back(
+              Input::Map({{"type", Input::String("text")}, {"text", Input::String(t->text)}}));
+        } else if (std::holds_alternative<ImagePart>(part)) {
+          items.push_back(Input::Map({{"type", Input::String("image")}}));
+        } else if (std::holds_alternative<AudioPart>(part)) {
+          items.push_back(Input::Map({{"type", Input::String("audio")}}));
+        } else if (std::holds_alternative<VideoPart>(part)) {
+          items.push_back(Input::Map({{"type", Input::String("video")}}));
+        }
+      }
+      fields.emplace_back("content", Input::List(std::move(items)));
+    } else {
+      fields.emplace_back("content",
+                          m.content.text() ? Input::String(*m.content.text()) : Input::None());
+    }
     if (name_only && m.role == Role::kTool && calls_owner != nullptr) {
       if (!result_name.empty())
         fields.emplace_back("tool_call_id", Input::String(key(result_name)));
@@ -581,22 +599,114 @@ TokenFacts TokenFacts::From(const tokenizer::Tokenizer& tokenizer) {
   return facts;
 }
 
-std::expected<Rendered, Error> RenderInterpreted(const jinja::Template& program,
-                                                 const Conversation& conversation,
-                                                 const TokenFacts& tokens,
-                                                 const std::optional<jinja::CivilTime>& now,
-                                                 jinja::Budget budget,
-                                                 bool tool_association_name_only) {
+std::expected<Rendered, Error> RenderInterpretedImpl(const jinja::Template& program,
+                                                     const Conversation& conversation,
+                                                     const TokenFacts& tokens,
+                                                     const std::optional<jinja::CivilTime>& now,
+                                                     jinja::Budget budget,
+                                                     bool tool_association_name_only,
+                                                     bool keep_structured);
+
+// Probed trusted control tokens emitted by an interpreted template for a
+// `{"type": "image"}` part in a structured `message.content` list (e.g.
+// Inkling 2's `<|message_user|><|content_image|><|unused_200054|><|end_message|>`).
+// Returns empty if the template does not render structured image parts or emits
+// non-control text in the inserted block.
+std::vector<std::string> ProbeStructuredImage(const jinja::Template& program,
+                                              const TokenFacts& tokens, jinja::Usage& spent) {
+  const auto b1 = ProbeBudget(spent);
+  if (!b1) return {};
+  constexpr std::string_view kProbe = "PROBE-IMG-TEXT";
+  Conversation c_text;
+  c_text.messages = {Message{
+      .role = Role::kUser,
+      .content = Content(std::vector<MessagePart>{TextPart{std::string(kProbe)}})}};
+  c_text.add_generation_prompt = false;
+  auto r_text = RenderInterpretedImpl(program, c_text, tokens, kProbeTime, *b1, false, true);
+  if (!r_text || r_text->text.find(kProbe) == std::string::npos) return {};
+
+  const auto b2 = ProbeBudget(spent);
+  if (!b2) return {};
+  Conversation c_img;
+  c_img.messages = {Message{.role = Role::kUser,
+                            .content = Content(std::vector<MessagePart>{
+                                ImagePart{"image/png", "data:image/png;base64,AA=="},
+                                TextPart{std::string(kProbe)}})}};
+  c_img.add_generation_prompt = false;
+  auto r_img = RenderInterpretedImpl(program, c_img, tokens, kProbeTime, *b2, false, true);
+  if (!r_img || r_img->text.find(kProbe) == std::string::npos) return {};
+  if (r_img->text.size() <= r_text->text.size()) return {};
+
+  std::size_t pfx = 0;
+  while (pfx < r_text->text.size() && r_text->text[pfx] == r_img->text[pfx]) ++pfx;
+  // Snap pfx back to the start of any control token it splits (e.g.
+  // `<|content_text|>` vs `<|content_image|>` sharing `<|content_`).
+  for (const auto& s : r_img->specials) {
+    if (s.offset < pfx && pfx < s.offset + s.length) {
+      pfx = s.offset;
+      break;
+    }
+  }
+  std::size_t sfx = 0;
+  while (pfx + sfx < r_text->text.size() &&
+         r_text->text[r_text->text.size() - 1 - sfx] ==
+             r_img->text[r_img->text.size() - 1 - sfx]) {
+    ++sfx;
+  }
+  const std::size_t diff_begin = pfx;
+  std::size_t diff_end = r_img->text.size() - sfx;
+  for (const auto& s : r_img->specials) {
+    if (s.offset < diff_end && diff_end < s.offset + s.length) {
+      diff_end = s.offset + s.length;
+      break;
+    }
+  }
+  if (diff_end <= diff_begin) return {};
+  // Require the entire inserted image block to be contiguous trusted control tokens.
+  std::vector<std::string> emitted;
+  std::size_t covered = diff_begin;
+  for (const auto& s : r_img->specials) {
+    if (s.offset + s.length <= diff_begin) continue;
+    if (s.offset >= diff_end) break;
+    if (s.offset != covered || s.offset + s.length > diff_end) return {};
+    emitted.emplace_back(r_img->text, s.offset, s.length);
+    covered = s.offset + s.length;
+  }
+  return covered == diff_end ? emitted : std::vector<std::string>{};
+}
+
+bool MatchesStructuredWrap(std::span<const std::string> tokens, std::string_view begin,
+                           std::string_view end) {
+  if (begin.empty() || end.empty() || tokens.size() < 2) return false;
+  for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
+    if (tokens[i] != begin) continue;
+    if (tokens[i + 1] == end) return true;
+    if (i + 2 < tokens.size() && tokens[i + 2] == end) return true;
+  }
+  return false;
+}
+
+std::expected<Rendered, Error> RenderInterpretedImpl(const jinja::Template& program,
+                                                     const Conversation& conversation,
+                                                     const TokenFacts& tokens,
+                                                     const std::optional<jinja::CivilTime>& now,
+                                                     jinja::Budget budget,
+                                                     bool tool_association_name_only,
+                                                     bool keep_structured) {
   // Direct interpretation preserves the pinned source template semantics.
   // Serving resolves legacy associations before reaching this boundary; only
-  // structured parts need projection here.
-  if (std::ranges::any_of(conversation.messages,
-                          [](const auto& message) { return message.content.parts() != nullptr; })) {
+  // structured parts need projection here unless the caller preserved them for
+  // a structured-content template.
+  if (!keep_structured &&
+      std::ranges::any_of(conversation.messages, [](const auto& message) {
+        return message.content.parts() != nullptr;
+      })) {
     auto projected = ProjectContent(conversation);
     if (!projected) {
       return std::unexpected(projected.error());
     }
-    return RenderInterpreted(program, *projected, tokens, now, budget, tool_association_name_only);
+    return RenderInterpretedImpl(program, *projected, tokens, now, budget,
+                                 tool_association_name_only, false);
   }
 
   // The scan for control tokens is charged to the rendering's work: to a
@@ -656,6 +766,16 @@ std::expected<Rendered, Error> RenderInterpreted(const jinja::Template& program,
   out.text = std::move(rendered->text);
   out.boundaries = std::move(rendered->boundaries);
   return out;
+}
+
+std::expected<Rendered, Error> RenderInterpreted(const jinja::Template& program,
+                                                 const Conversation& conversation,
+                                                 const TokenFacts& tokens,
+                                                 const std::optional<jinja::CivilTime>& now,
+                                                 jinja::Budget budget,
+                                                 bool tool_association_name_only) {
+  return RenderInterpretedImpl(program, conversation, tokens, now, budget,
+                               tool_association_name_only, false);
 }
 
 bool ProbeEquivalent(const Template& native, const jinja::Template& program,
@@ -750,6 +870,7 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
     return t;
   }
   t.how_ = How::kInterpreted;
+  t.structured_image_tokens_ = ProbeStructuredImage(*t.program_, t.tokens_, probes);
   if (const PinnedStops* pinned = PinnedStopsFor(t.sha256_)) {
     for (const std::string_view s : pinned->tokens) {
       if (!s.empty()) t.stop_.emplace_back(s);
@@ -1036,6 +1157,117 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
   return out;
 }
 
+// Expand trusted template-emitted image slots `[begin, (optional placeholder),
+// end]` into `begin`, `rows` placeholder specials, and `end` for interpreted
+// templates that render structured `{"type": "image"}` content lists directly.
+// Because `in.specials` only contains trusted template control tokens, literal
+// wrap tokens inside untrusted user text are never matched.
+std::expected<Rendered, Error> ExpandStructuredMedia(Rendered in,
+                                                     const Conversation::MediaRender& media) {
+  const auto refuse = [](std::string_view reason) {
+    return std::unexpected(Error{.rule = Rule::kUnsupported, .reason = reason});
+  };
+  if (media.begin.empty() || media.end.empty())
+    return refuse("the vision model names no text around an image");
+  const auto span_text = [&](const tokenizer::SpecialSpan& s) {
+    return std::string_view(in.text).substr(s.offset, s.length);
+  };
+  struct Slot {
+    std::size_t begin_idx = 0;
+    std::size_t end_idx = 0;
+  };
+  std::vector<Slot> slots;
+  for (std::size_t i = 0; i < in.specials.size();) {
+    if (span_text(in.specials[i]) == media.begin) {
+      const std::size_t after_begin = in.specials[i].offset + in.specials[i].length;
+      if (i + 1 < in.specials.size() && in.specials[i + 1].offset == after_begin &&
+          span_text(in.specials[i + 1]) == media.end) {
+        slots.push_back({.begin_idx = i, .end_idx = i + 1});
+        i += 2;
+        continue;
+      }
+      if (i + 2 < in.specials.size() && in.specials[i + 1].offset == after_begin &&
+          in.specials[i + 2].offset == in.specials[i + 1].offset + in.specials[i + 1].length &&
+          span_text(in.specials[i + 2]) == media.end) {
+        slots.push_back({.begin_idx = i, .end_idx = i + 2});
+        i += 3;
+        continue;
+      }
+    }
+    ++i;
+  }
+  std::vector<std::size_t> first_span(slots.size() + 1, 0);
+  if (!media.spans.empty() && media.spans.size() != slots.size())
+    return refuse("structured image rendering count disagrees with media parts");
+  for (std::size_t m = 0; m < slots.size(); ++m) {
+    const std::size_t spans = media.spans.empty() ? 1 : media.spans[m];
+    if (spans == 0) return refuse("a media part takes no spans");
+    first_span[m + 1] = first_span[m] + spans;
+  }
+  if (first_span[slots.size()] != media.rows.size())
+    return refuse("structured image rendering count disagrees with media spans");
+
+  const std::string_view placeholder = media.begin;
+  std::size_t added = 0;
+  for (std::size_t m = 0; m < slots.size(); ++m) {
+    for (std::size_t span = first_span[m]; span < first_span[m + 1]; ++span) {
+      const std::uint64_t rows = media.rows[span];
+      if (rows == 0) return refuse("a media span takes no rows");
+      if (__builtin_add_overflow(added, rows * placeholder.size(), &added))
+        return refuse("the images' rows overflow the rendering");
+    }
+  }
+  Rendered out;
+  out.boundaries = std::move(in.boundaries);
+  out.text.reserve(in.text.size() + added);
+  out.specials.reserve(in.specials.size() + added);
+  std::size_t from = 0;
+  std::size_t next_special = 0;
+  const auto copy_specials_until = [&](std::size_t stop_idx) {
+    while (next_special < stop_idx) {
+      auto special = in.specials[next_special++];
+      special.offset = special.offset - from + out.text.size();
+      out.specials.push_back(special);
+    }
+  };
+  const auto mark = [&](std::string_view text) {
+    out.specials.push_back({.offset = out.text.size(), .length = text.size()});
+    out.text.append(text);
+  };
+  std::vector<std::pair<std::size_t, std::size_t>> moved;
+  for (std::size_t m = 0; m < slots.size(); ++m) {
+    const auto& slot = slots[m];
+    const std::size_t slot_begin_off = in.specials[slot.begin_idx].offset;
+    const std::size_t slot_end_off =
+        in.specials[slot.end_idx].offset + in.specials[slot.end_idx].length;
+    copy_specials_until(slot.begin_idx);
+    moved.emplace_back(from, out.text.size());
+    out.text.append(in.text, from, slot_begin_off - from);
+    mark(media.begin);
+    for (std::size_t span = first_span[m]; span < first_span[m + 1]; ++span) {
+      out.media.push_back(out.specials.size());
+      for (std::uint32_t r = 0; r < media.rows[span]; ++r) mark(placeholder);
+    }
+    mark(media.end);
+    from = slot_end_off;
+    next_special = slot.end_idx + 1;
+  }
+  copy_specials_until(in.specials.size());
+  moved.emplace_back(from, out.text.size());
+  out.text.append(std::string_view{in.text}.substr(from));
+  for (auto& boundary : out.boundaries) {
+    std::size_t shift_from = 0;
+    std::size_t shift_to = 0;
+    for (const auto& [input, output] : moved)
+      if (input <= boundary.offset) {
+        shift_from = input;
+        shift_to = output;
+      }
+    boundary.offset = boundary.offset - shift_from + shift_to;
+  }
+  return out;
+}
+
 }  // namespace
 
 std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversation,
@@ -1048,6 +1280,50 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
                                     conversation.media != nullptr && conversation.media->mixed);
     if (!projected) {
       return std::unexpected(projected.error());
+    }
+    if (conversation.media != nullptr && program_ != nullptr &&
+        (native_ == nullptr || !conversation.template_variables.empty()) &&
+        !conversation.media->audio && !conversation.media->video && !conversation.media->mixed &&
+        conversation.media->part_wraps.empty() && !conversation.media->wrap_outer &&
+        conversation.media->span_text.empty() && !conversation.media->wrap_clip &&
+        MatchesStructuredWrap(structured_image_tokens_, conversation.media->begin,
+                              conversation.media->end)) {
+      bool has_structured_images = false;
+      for (std::size_t i = 0;
+           i < projected->messages.size() && i < conversation.messages.size(); ++i) {
+        const auto* orig_parts = conversation.messages[i].content.parts();
+        if (orig_parts == nullptr || !projected->messages[i].tool_calls.empty()) continue;
+        if (std::ranges::any_of(*orig_parts, [](const MessagePart& p) {
+              return std::holds_alternative<ImagePart>(p);
+            })) {
+          has_structured_images = true;
+          break;
+        }
+      }
+      if (has_structured_images) {
+        Conversation structured = std::move(*projected);
+        for (std::size_t i = 0;
+             i < structured.messages.size() && i < conversation.messages.size(); ++i) {
+          const auto* orig_parts = conversation.messages[i].content.parts();
+          if (orig_parts == nullptr || !structured.messages[i].tool_calls.empty()) continue;
+          if (std::ranges::any_of(*orig_parts, [](const MessagePart& p) {
+                return std::holds_alternative<ImagePart>(p);
+              })) {
+            structured.messages[i].content = conversation.messages[i].content;
+          }
+        }
+        auto rendered = RenderInterpretedImpl(
+            *program_, structured, tokens_, now,
+            jinja::Budget{.max_steps = 0,
+                          .max_work_bytes = 0,
+                          .usage = nullptr,
+                          .cancelled = cancelled,
+                          .max_live_bytes = conversation.max_live_bytes,
+                          .max_output_bytes = conversation.max_render_bytes},
+            native_ != nullptr && native_->tool_association_name_only, /*keep_structured=*/true);
+        if (!rendered) return rendered;
+        return ExpandStructuredMedia(std::move(*rendered), *conversation.media);
+      }
     }
     auto rendered = Render(*projected, now, cancelled);
     if (!rendered || conversation.media == nullptr) return rendered;
