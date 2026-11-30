@@ -743,8 +743,9 @@ __global__ void InstanceNormAffineKernel(const float* __restrict__ x, const floa
   constexpr int kWarps = 8;  // 256 threads
   __shared__ double warp_sum[kWarps];
   __shared__ double warp_sq[kWarps];
+  __shared__ float s_mean;
   __shared__ float s_scale;
-  __shared__ float s_shift;
+  __shared__ float s_beta;
 
   const int row_idx = static_cast<int>(blockIdx.x);
   const int c = row_idx % channels;
@@ -805,26 +806,28 @@ __global__ void InstanceNormAffineKernel(const float* __restrict__ x, const floa
       const double var = fmax((tq * inv_n) - (dmean * dmean), 0.0);
       const float inv_std = rsqrtf(static_cast<float>(var) + eps);
       const float scale = (gamma_bias + gb[c]) * inv_std;
+      s_mean = static_cast<float>(mean);
       s_scale = scale;
-      s_shift = gb[channels + c] - (static_cast<float>(mean) * scale);
+      s_beta = gb[channels + c];
     }
   }
   __syncthreads();
+  const float mean = s_mean;
   const float scale = s_scale;
-  const float shift = s_shift;
+  const float beta = s_beta;
 
-  // Pass 2: normalize + affine.
+  // Pass 2: center x first so large-mean constant channels preserve beta.
   if (vec4) {
     const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
     float4* __restrict__ o4 = reinterpret_cast<float4*>(out_row);
     for (int i = tid; i < t4; i += static_cast<int>(blockDim.x)) {
       const float4 v = r4[i];
-      o4[i] = make_float4(fmaf(v.x, scale, shift), fmaf(v.y, scale, shift),
-                          fmaf(v.z, scale, shift), fmaf(v.w, scale, shift));
+      o4[i] = make_float4(fmaf(v.x - mean, scale, beta), fmaf(v.y - mean, scale, beta),
+                          fmaf(v.z - mean, scale, beta), fmaf(v.w - mean, scale, beta));
     }
   } else {
     for (int i = tid; i < t_len; i += static_cast<int>(blockDim.x)) {
-      out_row[i] = fmaf(row[i], scale, shift);
+      out_row[i] = fmaf(row[i] - mean, scale, beta);
     }
   }
 }

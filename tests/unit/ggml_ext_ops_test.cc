@@ -10607,8 +10607,27 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
       bad.logit_softcap = cap_bad;
       EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
     }
+    for (const std::uint32_t bad_owners : {0U, 5U, 64U}) {
+      bad = *inputs;
+      bad.owner_count = bad_owners;
+      EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    }
     ASSERT_TRUE(run(**paid));
     Finish();
+  }
+}
+
+TEST(GgmlExtOpsCheckTest, CheckFlashAttnOwnersCommonRejectsOutOfRangeOwnerCount) {
+  ggml_tensor dummy{};
+  kg::FlashAttnOwners bad{};
+  bad.q = &dummy;
+  bad.mask = &dummy;
+  bad.output = &dummy;
+  bad.k[0] = &dummy;
+  bad.v[0] = &dummy;
+  for (const std::uint32_t bad_owners : {0U, 5U, 1024U}) {
+    bad.owner_count = bad_owners;
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad)) << bad_owners;
   }
 }
 

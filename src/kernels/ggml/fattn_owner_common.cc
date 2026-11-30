@@ -149,6 +149,8 @@ std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape&
 }
 
 std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwners& in) {
+  if (in.owner_count < 1 || in.owner_count > in.k.size())
+    return Rejected("owner common attention requires 1 to 4 owners");
   if (!in.q || !in.mask || !in.k[0] || !in.v[0] || !in.output || in.output->view_src)
     return Rejected("owner common attention requires valid operands and unaliased output");
 

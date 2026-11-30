@@ -1791,4 +1791,74 @@ TEST_F(GgmlCublasTest, Tf32ProductsRunTf32OnlyWhereAsked) {
   EXPECT_FALSE(llmp::kernels::ggml::CheckMulMat(yh).has_value());
 }
 
+// Regression test: small F32 GEMMs (m <= 256, n <= 32, even k) with 4-byte-only
+// aligned views must not dispatch to MMVF (which loads float2 and faults on
+// 4-byte alignment); they must fall back cleanly to cublasSgemm.
+TEST_F(GgmlCublasTest, SmallF32GemmWithFourByteAlignedViewsFallsBackToCublas) {
+  auto arena = TensorArena::Create(16).value();
+  ggml_context* context = arena.context();
+  constexpr std::int64_t kInner = 64;
+  constexpr std::int64_t kOut = 16;
+  constexpr std::int64_t kColumns = 8;
+
+  std::vector<float> wv(static_cast<std::size_t>(kInner * kOut));
+  std::vector<float> xv(static_cast<std::size_t>(kInner * kColumns));
+  for (std::size_t i = 0; i < wv.size(); ++i) {
+    wv[i] = static_cast<float>(static_cast<int>((i * 37U + 11U) % 200U) - 100) * 0.01f;
+  }
+  for (std::size_t i = 0; i < xv.size(); ++i) {
+    xv[i] = static_cast<float>(static_cast<int>((i * 53U + 7U) % 200U) - 100) * 0.01f;
+  }
+
+  // Allocate backing buffers with 1 extra leading float so views at byte offset
+  // 4 have address % 8 == 4 (valid 4-byte F32 alignment, not 8-byte aligned).
+  ggml_tensor* w_base = ggml_new_tensor_1d(context, GGML_TYPE_F32, (kInner * kOut) + 1);
+  ggml_tensor* x_base = ggml_new_tensor_1d(context, GGML_TYPE_F32, (kInner * kColumns) + 1);
+  TensorArena::Bind(w_base, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(w_base))));
+  TensorArena::Bind(x_base, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(x_base))));
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(w_base->data) % 8U, 0U);
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(x_base->data) % 8U, 0U);
+
+  std::vector<float> w_padded(1, 0.0f);
+  w_padded.insert(w_padded.end(), wv.begin(), wv.end());
+  std::vector<float> x_padded(1, 0.0f);
+  x_padded.insert(x_padded.end(), xv.begin(), xv.end());
+  Upload(reinterpret_cast<std::uintptr_t>(w_base->data), w_padded.data(), ggml_nbytes(w_base));
+  Upload(reinterpret_cast<std::uintptr_t>(x_base->data), x_padded.data(), ggml_nbytes(x_base));
+
+  ggml_tensor* w_view =
+      ggml_view_2d(context, w_base, kInner, kOut, static_cast<std::size_t>(kInner) * 4U, 4U);
+  ggml_tensor* x_view =
+      ggml_view_2d(context, x_base, kInner, kColumns, static_cast<std::size_t>(kInner) * 4U, 4U);
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(w_view->data) % 8U, 4U);
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(x_view->data) % 8U, 4U);
+
+  ggml_tensor* y = ggml_mul_mat(context, w_view, x_view);
+  TensorArena::Bind(y, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(y))));
+
+  auto handle = Handle();
+  auto launch = Launcher(handle.get());
+  const auto plan = llmp::kernels::ggml::PlanMulMatCublas(*launch, y);
+  ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+  EXPECT_EQ(plan->gemm, CublasGemm::kSgemm);
+  const auto ran = llmp::kernels::ggml::MulMatCublas(*launch, y);
+  ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+  Finish();
+
+  const std::vector<float> got = Download(reinterpret_cast<std::uintptr_t>(y->data),
+                                          static_cast<std::size_t>(kOut * kColumns));
+  double worst = 0.0;
+  for (std::size_t c = 0; c < static_cast<std::size_t>(kColumns); ++c) {
+    for (std::size_t o = 0; o < static_cast<std::size_t>(kOut); ++o) {
+      double acc = 0.0;
+      for (std::size_t i = 0; i < static_cast<std::size_t>(kInner); ++i) {
+        acc += static_cast<double>(wv[(o * static_cast<std::size_t>(kInner)) + i]) *
+               static_cast<double>(xv[(c * static_cast<std::size_t>(kInner)) + i]);
+      }
+      worst = std::max(worst, std::fabs(static_cast<double>(got[(c * static_cast<std::size_t>(kOut)) + o]) - acc));
+    }
+  }
+  EXPECT_LT(worst, 1e-4);
+}
+
 }  // namespace

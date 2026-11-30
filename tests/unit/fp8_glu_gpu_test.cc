@@ -952,4 +952,115 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
   }
 }
 
+// Regression test: FP8 GLU capability selection must reject kSwiGluSoftcap
+// (enum value 5, sitting below kSigmoidMul = 6) so the planner falls back
+// cleanly instead of selecting an unsupported FP8 quantizer form.
+TEST_F(Fp8GluTest, PlannerRejectsSwiGluSoftcapForFp8GluGemm) {
+  if (!fp8::Available()) GTEST_SKIP() << "FP8 GEMM not compiled";
+  const auto all = decode::Implementations();
+  const auto at = std::ranges::find(all, std::string_view{"llmp.decode.fp8_glu_gemm.fp8_scaled.split"},
+                                    &llmp::execution::Implementation::name);
+  ASSERT_NE(at, all.end());
+  ASSERT_NE(at->capability->accepts, nullptr);
+
+  format::EncodingParams w_params{.block_rows = 128, .block_cols = 128};
+  w_params.fp8_inputs = true;
+  const std::array<llmp::execution::OperandFormat, 4> operands{{
+      {.operand = 0,
+       .stacked = 1,
+       .encoding = Encoding::kFp8Scaled,
+       .layout = Layout::kSplit,
+       .params = w_params,
+       .ne = {256, 256, 1, 1}},
+      {.operand = 1,
+       .encoding = Encoding::kF32,
+       .layout = Layout::kDense,
+       .ne = {256, 128, 1, 1}},
+      {.operand = 2,
+       .encoding = Encoding::kF32,
+       .layout = Layout::kDense,
+       .ne = {256, 128, 1, 1}},
+      {.operand = llmp::execution::kOutputOperand,
+       .encoding = Encoding::kF32,
+       .layout = Layout::kDense,
+       .ne = {256, 128, 1, 1}},
+  }};
+  const std::array<std::string_view, 1> policy_opts{llmp::execution::kDeclaredFp8Inputs};
+
+  const auto query_kind = [&](ir::GluKind kind) {
+    ir::GluParams p{.kind = kind, .limit = 7.0f, .up_limit = 7.0f};
+    std::array<std::byte, sizeof(p)> raw{};
+    std::memcpy(raw.data(), &p, sizeof(p));
+    llmp::execution::CapabilityQuery q{};
+    q.op = ir::Fused(ir::FusedKind::kGluMatMul);
+    q.arch = 121;
+    q.operands = operands;
+    q.params = raw;
+    q.rows = 128;
+    q.policy.options = policy_opts;
+    return at->capability->accepts(q);
+  };
+
+  EXPECT_TRUE(query_kind(ir::GluKind::kSwiGlu));
+  EXPECT_TRUE(query_kind(ir::GluKind::kSigmoidMul));
+  EXPECT_FALSE(query_kind(ir::GluKind::kSwiGluSoftcap));
+}
+
+// Regression test: per-tensor-scaled W8A8 FP8 GEMM must reject non-128-multiple
+// output widths (e.g., N = 144) so activation quantization stays uniform across
+// every output channel instead of mixing E4M3 and unquantized MMA on the tail.
+TEST_F(Fp8GluTest, Fp8GemmRejectsNon128MultipleOutputsForUniformPrecision) {
+  if (!fp8::Available()) GTEST_SKIP() << "FP8 GEMM not compiled";
+  const auto make_format = [](std::uint64_t k, std::uint64_t n) {
+    format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
+                           .layout = Layout::kSplit,
+                           .stacked = 1,
+                           .shape = ir::ShapeOf({k, n})};
+    f.params = format::EncodingParams{
+        .block_rows = static_cast<std::uint32_t>(n),
+        .block_cols = static_cast<std::uint32_t>(k),
+    };
+    f.params.fp8_inputs = true;
+    return f;
+  };
+  EXPECT_FALSE(decode::Fp8GemmFits(make_format(256, 144), 0, 144));
+  EXPECT_TRUE(decode::Fp8GemmFits(make_format(256, 256), 0, 256));
+
+  const auto all = decode::Implementations();
+  const auto at = std::ranges::find(all, std::string_view{"llmp.decode.fp8_gemm.fp8_scaled.split"},
+                                    &llmp::execution::Implementation::name);
+  ASSERT_NE(at, all.end());
+  ASSERT_NE(at->capability->accepts, nullptr);
+
+  const std::array<std::string_view, 1> policy_opts{llmp::execution::kDeclaredFp8Inputs};
+  const auto accepts_n = [&](std::uint64_t n) {
+    const auto f = make_format(256, n);
+    const std::array<llmp::execution::OperandFormat, 3> operands{{
+        {.operand = 0,
+         .stacked = 1,
+         .encoding = f.encoding,
+         .layout = f.layout,
+         .params = f.params,
+         .ne = {256, n, 1, 1}},
+        {.operand = 1,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {256, 128, 1, 1}},
+        {.operand = llmp::execution::kOutputOperand,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {n, 128, 1, 1}},
+    }};
+    llmp::execution::CapabilityQuery q{};
+    q.op = ir::Primitive(ir::Op::kMatMul);
+    q.arch = 121;
+    q.operands = operands;
+    q.rows = 128;
+    q.policy.options = policy_opts;
+    return at->capability->accepts(q);
+  };
+  EXPECT_FALSE(accepts_n(144));
+  EXPECT_TRUE(accepts_n(256));
+}
+
 }  // namespace

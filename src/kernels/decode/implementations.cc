@@ -415,10 +415,10 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
       if (q.params.size() < sizeof(ir::GluParams)) return false;
       ir::GluParams p{};
       std::memcpy(&p, q.params.data(), sizeof(p));
-      const auto max_kind =
-          Plain == &AcceptsFp8Plain ? ir::GluKind::kSigmoidMul : ir::GluKind::kSwiGluOai;
-      if (p.swapped || static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(max_kind))
-        return false;
+      const bool kind_ok =
+          static_cast<std::uint8_t>(p.kind) <= static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
+          (Plain == &AcceptsFp8Plain && p.kind == ir::GluKind::kSigmoidMul);
+      if (p.swapped || !kind_ok) return false;
       product.params = {};
     }
     // A GLU product with no residual is the GLU form's; the add form needs one.
@@ -562,10 +562,7 @@ bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
     return false;
   const auto* w = Operand(q, 0);
   if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
-  const auto* y = Operand(q, execution::kOutputOperand);
-  if (w->ne[1] % fp8::kGroup != 0 &&
-      (w->ne[1] < fp8::kGroup || bf16_x || (y != nullptr && y->encoding == Encoding::kBF16)))
-    return false;
+  if (w->ne[1] % fp8::kGroup != 0) return false;
   format::TensorFormat f{.encoding = w->encoding, .params = w->params, .layout = w->layout};
   f.shape = ir::ShapeOf({w->ne[0], w->ne[1]});
   f.stacked = w->stacked;

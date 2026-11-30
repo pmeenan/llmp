@@ -913,5 +913,45 @@ TEST(MediaOpsGpuTest, FusedInstanceNormSnakeWeightNormAndCoopLstmMatchReference)
   }
 }
 
+// Regression test: fused InstanceNormAffine (AdaIN) must center x before
+// scaling so constant large-mean channels preserve small learned beta without
+// catastrophic cancellation.
+TEST(MediaOpsGpuTest, FusedInstanceNormAffinePreservesBetaOnConstantLargeMeanChannel) {
+  using format::Encoding;
+  for (const auto& [name, t] :
+       std::array<std::pair<const char*, std::uint64_t>, 2>{{{"vec4", 64}, {"scalar", 37}}}) {
+    SCOPED_TRACE(name);
+    constexpr std::uint64_t kChannels = 4;
+    constexpr float kBeta = 0.001F;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({t, 1, kChannels, 1})), "x");
+    const auto gb = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2 * kChannels})), "gb");
+    const std::array<ir::TensorId, 2> srcs{x, gb};
+    const auto y = b.Fused(ir::FusedKind::kInstanceNormAffine, srcs,
+                           ir::InstanceNormAffineParams{.eps = 1e-5F, .gamma_bias = 0.0F});
+    b.Output(y[0]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    mc::Bindings bind;
+    bind.values.emplace_back(x, std::vector<float>(t * kChannels, 128.0F));
+    std::vector<float> gb_vals(2 * kChannels, 0.0F);
+    for (std::uint64_t c = 0; c < kChannels; ++c) {
+      gb_vals[c] = 1.0F;              // gamma = 1
+      gb_vals[kChannels + c] = kBeta;  // beta = 0.001
+    }
+    bind.values.emplace_back(gb, std::move(gb_vals));
+
+    auto fused = RunOnGpu(*graph, bind, {});
+    ASSERT_TRUE(fused) << fused.error();
+    EXPECT_TRUE(fused->implementations.contains(std::string(kg::kInstanceNormAffineName)));
+    ASSERT_EQ(fused->values.size(), t * kChannels);
+    for (const float v : fused->values) {
+      EXPECT_NEAR(v, kBeta, 1e-6F);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace llmp

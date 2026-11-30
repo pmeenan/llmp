@@ -1180,17 +1180,16 @@ bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
     return false;
   const std::uint64_t k = f.shape.ne[0];
   const std::uint64_t n = f.shape.ne[1];
-  // An unstacked per-tensor-scaled weight shares one scale across all rows,
-  // so CUTLASS only requires 16-element N alignment (ceil(N/128) scale rows).
-  const std::uint64_t n_align = (tensor_scaled && f.stacked == 1) ? 16U : kBlock;
+  // Require whole 128-row blocks so activation quantization is uniform across
+  // all output channels (no mixed E4M3/MMA tail).
   if (k == 0 || k % kBlock != 0 || n % f.stacked != 0 || outputs < kBlock ||
-      outputs % n_align != 0 || first > n || outputs > n - first ||
+      outputs % kBlock != 0 || first > n || outputs > n - first ||
       k > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
       outputs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return false;
   // Each stacked projection whole block rows, so that row r's scales are
   // grid row r / 128 throughout; the slice from a block row.
-  return (n / f.stacked) % n_align == 0 && first % n_align == 0;
+  return (n / f.stacked) % kBlock == 0 && first % kBlock == 0;
 }
 
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
@@ -1391,8 +1390,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
                p.up_stride % (16 / x_elem) != 0) {
       return Refused("fp8 gemm: up must be 16-byte aligned with valid row stride");
     }
-    if (p.glu.swapped ||
-        static_cast<std::uint8_t>(p.glu.kind) > static_cast<std::uint8_t>(ir::GluKind::kSigmoidMul))
+    const bool glu_kind_ok =
+        static_cast<std::uint8_t>(p.glu.kind) <= static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
+        p.glu.kind == ir::GluKind::kSigmoidMul;
+    if (p.glu.swapped || !glu_kind_ok)
       return Refused("fp8 gemm: the GLU of two sources, of a known kind");
     if (!Apart(up_ptr, span(p.up_stride, op->k, x_elem), y_ptr, y_bytes))
       return Refused("fp8 gemm: the GLU's up overlaps the output");
@@ -1447,19 +1448,14 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     codes = const_cast<void*>(p.prepared_codes);
     scales = const_cast<float*>(p.prepared_scales);
   }
-  const std::uint64_t n_main = (p.outputs / fp8::kGroup) * fp8::kGroup;
-  const std::uint64_t n_tail = p.outputs - n_main;
-  if (n_main == 0 || (n_tail != 0 && (bf16_out || bf16_x || p.c != nullptr || up_ptr != nullptr)))
-    return Refused(
-        "fp8 gemm: non-128-multiple outputs require plain F32 input/output with outputs >= 128");
   // A tensor-scaled weight's grid, filled per call at the scratch's end.
-  const std::uint64_t grid_rows = n_main / fp8::kGroup;
+  const std::uint64_t grid_rows = p.outputs / fp8::kGroup;
   float* grid = tensor_scaled
                     ? reinterpret_cast<float*>(base + need - Round256(grid_rows * grid_cols * 4))
                     : nullptr;
   const fp8::Gemm gemm{
       .m = static_cast<int>(p.rows),
-      .n = static_cast<int>(n_main),
+      .n = static_cast<int>(p.outputs),
       .k = static_cast<int>(op->k),
       .a = codes,
       .a_scales = scales,
@@ -1469,7 +1465,7 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
                       : reinterpret_cast<const float*>(op->scales) + (grid_row * grid_cols),
       .d = y_ptr,
       .ldd = static_cast<std::int64_t>(p.y_stride),
-      .workspace = fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(n_main),
+      .workspace = fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
                                   static_cast<int>(op->k), residual, static_cast<int>(p.gemm_tile),
                                   bf16_out) != 0
                        ? workspace
@@ -1512,17 +1508,6 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   if (const int e = fp8::Run(gemm, stream); e != 0)
     return std::unexpected(
         std::format("fp8 gemm: CUTLASS {} ({})", e > 0 ? "refused" : "failed", e));
-  if (n_tail != 0) {
-    Product tail = p;
-    tail.first = p.first + n_main;
-    tail.outputs = n_tail;
-    tail.y = p.y + n_main;
-    tail.prepared_codes = nullptr;
-    tail.prepared_scales = nullptr;
-    tail.scratch = nullptr;
-    tail.scratch_bytes = 0;
-    if (auto ok = RunMatrix(tail, MatrixPath::kMma, stream); !ok) return ok;
-  }
   return {};
 }
 
