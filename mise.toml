@@ -82,5 +82,5 @@ description = "Stage an archived revision on this Spark's model store, verified,
 run = "python3 tools/stage-model"
 
 [tasks."check:spark"]
-description = "The cross, ASan and TSan builds' tests on a Spark over SSH, GPU tests included (--host is required)"
+description = "The cross, ASan and TSan non-model tests (-LE models|timing) on a Spark over SSH, GPU tests included (--host is required; use test:models for the dual-Spark models sweep)"
 run = "python3 tools/check spark"

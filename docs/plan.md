@@ -56,7 +56,8 @@ Each milestone leaves a usable, testable result. None has a promised date.
 | M3.5 Model families | The core engine runs the major open model families, MoE and dense (Gemma, Llama, MiMo and the other top-tier families), each correct, as fast as its reference and flat with context, before the system is built around it; image, video and audio file inputs on the models that take them, decision models over the Jev API, and image, video and speech generation routes (D-101) | M3; parked 2026-10-08, resumed on M3.6's exit |
 | M3.6 Engine components | One engine of shared components over llmpalooza's own graph IR: the format layer, one runner and serving adapter, the native importer, every current model migrated within 1% of its current speed, and capability-driven optimization/normalization without checkpoint pins (D-107 to D-110, D-123); `done` (2026-10-17, R14–R19 completed 2026-10-20), see the [record](m36-record.md) | M3 |
 | M3.7 Hardware-roofline optimizations | Post-D-142 shared kernel, fusion, scheduling and byte-reduction optimizations driven by measured GB10 bandwidth and Tensor-Core roofline headroom (MoE prefill, EXL3 low-bpw/MoE, ultra-low-bit/C4+ scaling, dense NVFP4/GGUF prefill, Band-A byte reduction) | M3.5 |
-| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.7 |
+| M3.8 Universal modalities & 3D generation | Universal engine coverage across every remaining modality, I/O format and transport: 3D generation (`sam-3d-objects`, SAM 3D Body, TRELLIS/Hunyuan3D), dense vision (SAM 2/3, depth, detection, pose), music/SFX & stem separation, V2V/ControlNet/upscaling, real-time duplex voice-to-voice (WebSocket), multimodal embeddings & rerankers, extended codecs/containers, and time-series/tabular/VLA/molecular models — qualified at `>= 1.000×` reference floor and optimized toward GB10 hardware-roofline limits | M3.7 |
+| M4 Two-Spark fast swap | GLM-5.3 Flash, then DeepSeek v4.1 Flash, sharded over both Sparks in the same cycle, with their image (and GLM's video) inputs | M3.8 |
 | M5 One resident model | Importer, verifier, the three client protocols plus the Gemini API and code completion, TLS and management on the small fixtures | M4 |
 | M6 First useful product | A→B→A with partial retention; switching policy chosen from measurement | M5 |
 | M6a Configured placement | Conductor, enrolled nodes, whole-model placement and routing | M6 |
@@ -4777,13 +4778,97 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
 - Updated `docs/optimization-inventory.md` and `docs/model-support.md` reflect
   the new post-D-142 baselines before M4 entry.
 
+## M3.8 — Universal modalities and 3D generation  `pending`
+
+Goal: make llmpalooza's shared component engine, importers, routes, transports
+and MCP server genuinely universal across every remaining AI modality, input
+and output format, running natively on GB10 without Python in the hot path.
+Because M3.8 runs after M3.7, every newly added model and shared kernel family
+is held to **both** the D-142 `>= 1.000×` fastest-reference qualification floor
+**and** M3.7's GB10 hardware-roofline optimization target (measuring Layer-1
+LPDDR5X bandwidth and Tensor-Core TFLOPs utilization plus Layer-2 telemetry and
+closing clear hardware-headroom bottlenecks in one sweep rather than stopping
+at bare break-even).
+
+**Entry:** M3.7 exit. Checkpoints and licenses are audited at entry (note:
+`facebookresearch/sam-3d-objects` uses Meta's SAM License — never vendor or
+copy upstream code; implement the architecture cleanly in Apache-2.0
+components and import user-provided checkpoints as untrusted prepared artifacts
+per D-002/D-009).
+
+**Scope:**
+
+- [ ] **1. Media & perception modalities:**
+      - **3D generation & reconstruction:** shared sparse-3D / structured-latent
+        decoders, vision + mask/box/point conditioning, multi-stage geometry/pose
+        and texture/refinement DiTs, 3D Gaussian Splat `.ply` export, Marching
+        Cubes / FlexiCubes mesh extraction, UV texture baking, and
+        `.glb`/`.gltf`/`.obj` packaging. Target models include **SAM 3D Objects**
+        (`facebookresearch/sam-3d-objects`, single- and multi-object scenes with
+        pose/layout), **SAM 3D Body**, and pinned open-weight 3D generators (e.g.,
+        TRELLIS / Hunyuan3D / TripoSG), served over an async job route (matching
+        `/v1/videos` job/spill/cancel/download semantics) and the MCP media
+        server.
+      - **Dense vision prediction (segmentation, depth, detection, pose):**
+        shared promptable-mask, dense-prediction and detection components (e.g.,
+        SAM 2/3, Depth Anything V2, GroundingDINO, RT-DETR) taking image/video +
+        point/box/mask/text prompts and returning RLE/PNG masks, 16-bit/F32 depth
+        maps, 2D/3D boxes and keypoints (and feeding object masks directly into
+        SAM 3D Objects).
+      - **Music / SFX generation & audio separation:** non-speech audio DiT +
+        stereo audio VAE and source-separation pipelines (e.g., ACE-Step, Stable
+        Audio, MusicGen, Demucs) taking text/lyrics/BPM/style or source audio and
+        returning stereo 44.1/48 kHz audio or separated stems.
+      - **Video-to-video, ControlNet & image/video restoration:** input-video
+        conditioning on `/v1/videos`, depth/canny/pose/mask conditioning on image
+        and video generation, and super-resolution / frame-interpolation
+        pipelines (e.g., SeedVR2, ESRGAN, RIFE).
+      - **Real-time full-duplex speech-to-speech:** streaming audio-in /
+        audio-out + transcript with barge-in/interruption (e.g., Moshi,
+        Qwen-Omni Talker, OpenAI Realtime API shape).
+      - **Multimodal embeddings & cross-encoder rerankers:** image/audio/video/doc
+        embeddings (SigLIP/CLIP, ColPali, Qwen3-VL-Embed) on `/v1/embeddings` and
+        dedicated cross-encoder reranking (`/v1/rerank`; pulled forward from M10
+        where shared encoder components suffice).
+- [ ] **2. Extended input/output formats & transports:**
+      - **Audio codecs:** MP3, Opus, FLAC, OGG, M4A decode and encode over the
+        existing FFmpeg media module alongside WAV/PCM.
+      - **Image/video containers:** WebP, AVIF, 16-bit PNG, EXR (depth/HDR) and
+        alpha-channel video (WebM VP9/AV1).
+      - **3D inputs:** `.glb`/`.gltf`/`.ply`/point-cloud intake for 3D-aware
+        VLMs and 3D-to-3D retexturing/refinement.
+      - **Bidirectional streaming transport:** WebSocket support for Realtime
+        voice-to-voice and live camera/audio streams.
+- [ ] **3. Specialized non-media domains:**
+      - **Time-series forecasting** (e.g., Chronos, TimesFM, Moirai): numeric
+        series arrays → probabilistic quantile forecast arrays.
+      - **Tabular foundation models** (e.g., TabPFN): typed tables →
+        classification/regression distributions.
+      - **Vision-Language-Action / robotics** (e.g., OpenVLA, π0): multi-camera
+        images + proprioception state → continuous action chunks.
+      - **Scientific / molecular structure** (e.g., ESM, Boltz): sequence/SMILES
+        → `.pdb`/`.cif` 3D coordinates.
+
+**Exit criteria:**
+
+- Every M3.8 target model (including SAM 3D Objects and at least one reference
+  model per modality group in Scope 1–3) imports cleanly as a prepared artifact,
+  passes reference quality gates on real checkpoints against its independent
+  upstream reference, and meets **both** the D-142 `>= 1.000×` fastest-reference
+  floor **and** M3.7's GB10 hardware-roofline efficiency standard (recorded
+  Layer-1 bandwidth/TFLOPs roofline + Layer-2 telemetry, with any `<65%`
+  outlier explained via `ncu` in `docs/optimization-inventory.md`).
+- All new HTTP, async job, WebSocket, and MCP routes pass end-to-end serving,
+  concurrent batching, bounded memory admission, spill-retention, and
+  cancellation tests on GB10.
+
 ## M4 — Two-Spark fast full swap  `pending`
 
 Goal: the same cycle for models too big for one Spark, sharded across both.
 Each node holds its shard on disk, and the conductor loads both shards at
 once.
 
-**Entry:** M3.7 exit (M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
+**Entry:** M3.8 exit (M3.7 exit before 2026-11-30; M3.5 exit before 2026-11-28; M3 exit before 2026-09-29). By entry, model-parallel artifact partitioning is
 decided ([artifact-format.md](artifact-format.md#deliberately-open); moved
 from M8's entry), and each model's checkpoint, recipe and baselines are
 pinned and audited as in M3. That decision includes the partitioning

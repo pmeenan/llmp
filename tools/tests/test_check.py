@@ -56,7 +56,8 @@ class Tiers(unittest.TestCase):
         builds, audit = run.call_args_list[:3], run.call_args_list[3]
         for call, preset in zip(builds, ("cross", "cross-asan", "cross-tsan"), strict=True):
             self.assertEqual([str(a) for a in call.args[0][1:]],
-                             [str(check.BUILD), "test", "--locked", "--fresh", preset, "--host", "s1"])
+                             [str(check.BUILD), "test", "--locked", "--fresh", preset, "--host", "s1",
+                              "--", "-LE", "models|timing"])
         # The SASS audit (RE-069) runs on the host over the deployed cross runtime.
         self.assertEqual(audit.args[0][:2], ["ssh", "s1"])
         self.assertIn("/src/runtime/llmp-runtime", audit.args[0][2])
