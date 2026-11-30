@@ -1,16 +1,16 @@
 {
  "digests": {
   "heads.0": "3a085a3f64cc67ab27d984349519bbe8e9d24f868c36e047544be345df5bf84e",
-  "heads.1": "7673db70f5b15ec73efde7e3c43ad4c13493abb335fa7157d17046370c5b9b12",
-  "history.0": "b7af919ba68050426083d8e746357064c532392058b4719e0f7c42daf89e1ee2",
-  "history.1": "cc73831057a0e96c55d0b56c5241f4b565cea2f25d7f7cdd4b6e7f97e572f7c7",
-  "logits.0": "5a7bccc15e185e8f8e1cd34fd722cbd744a99b9e4bc8d0dfc605c5baaf75cf3f",
-  "logits.1": "867cf6c97b6444a355099b4b51ed4e08733558865602b2b5939a4c0b95123b4a",
-  "state.0": "59b1de260a591abc3cfc71be3f1049ea3fd7bab6b4f335419742e8e5ef309927:14:38",
-  "state.1": "59b1de260a591abc3cfc71be3f1049ea3fd7bab6b4f335419742e8e5ef309927:14:38",
-  "state.2": "9798401031a383c93093298c5080dc0875fab2e4137c5576f31c231c3475701e:22:38",
-  "tokens.0": "504,274,8,198,262,1133,482,10378",
-  "tokens.1": "4884,16924,1238,8,198,262,1133,482"
+  "heads.1": "25ce645d6a05a6aa3c34ada77999ddb5234e0a87729df5294a4abe084eb19fb2",
+  "history.0": "ccb9feacedebdc6c3c095c734b1fb19d8ba96b9d243b82ab32c531f85af3f4a8",
+  "history.1": "f0101e2c861fa01760f9939e1cd03f83b9294146e3e281e20f9b452588835e45",
+  "logits.0": "702a3118b05de321f697cfdde538eca0ec10986025667f12fe69c2e9210a4939",
+  "logits.1": "14b7a90b7a03518f3dbb59e87422f6c05bdf1d565345599688b8b2b2a7ca7a4d",
+  "state.0": "99e7e84c9b939bdc4504ce621ac5be92eb6f876ea6123fd3500a4c8b7e0c1aba:14:38",
+  "state.1": "99e7e84c9b939bdc4504ce621ac5be92eb6f876ea6123fd3500a4c8b7e0c1aba:14:38",
+  "state.2": "80141b69baf9d9361800893cbfb392b86a6b9ae9d924b0acce77887b528fb29f:22:38",
+  "tokens.0": "504,359,49300,837,198,285,638,7626",
+  "tokens.1": "9536,6298,10702,87,16,65,659,681"
  },
  "family": "qwen38_gguf",
  "provenance": "spark-b (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"

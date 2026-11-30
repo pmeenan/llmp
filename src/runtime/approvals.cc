@@ -4473,7 +4473,7 @@ constexpr std::array kQwen3Tts17bBaseSources{
     SourceReceipt{"merges.txt", "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
                   1671839ULL},
     SourceReceipt{"model.safetensors",
-                  "38fc7fc51c5e776e840414b6fd443962e8411b9654888fd7913e4da643cb857c",
+                  "38fc7fc51c5e776e840414b6fd443962e9411b9654888fd7913e4da643cb857c",
                   3857413744ULL},
     SourceReceipt{"preprocessor_config.json",
                   "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119", 127ULL},

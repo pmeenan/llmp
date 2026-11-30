@@ -905,15 +905,28 @@ std::uint64_t AttentionTemporaries(const Instance& in, SpatialShape shape) {
     return std::numeric_limits<std::uint64_t>::max();
   return keys * pixels * heads * images;
 }
+std::uint16_t AttentionMaxNodesRef(const spec::ComponentRef& ref) {
+  for (const std::string_view key : {"rope_axis0", "rope_axis1", "rope_axis2", "rope_axis3"}) {
+    if (const spec::Param* p = ref.Find(key); p != nullptr) {
+      if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0) return 56;
+    }
+  }
+  return 24;
+}
+std::uint16_t AttentionMaxNodesInstance(const Instance& in) {
+  return AttentionRopeAxisCount(AttentionRopeAxes(in)) > 0 ? 56 : 24;
+}
 const SpatialOps kAttention{
     .infer_shape = AttentionShape,
     .emit = AttentionEmit,
     .reference = AttentionReference,
-    .max_nodes = 56,
+    .max_nodes = 24,
     .temporary_values = AttentionTemporaries,
     .optional_carry = true,
     .infer_three = AttentionThree,
     .carry_encoding = format::Encoding::kI32,
+    .max_nodes_ref = AttentionMaxNodesRef,
+    .max_nodes_instance = AttentionMaxNodesInstance,
 };
 
 // ------------------------------------------------------------ attention.cross

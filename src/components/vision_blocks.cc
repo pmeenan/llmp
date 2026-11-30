@@ -1092,9 +1092,12 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
     iota_len = cls_grid;
   }
   const auto iota = IotaF32(b, iota_len);
+  const bool seq_layout = SequenceLayout(f.instance);
   ir::TensorId px{};
   ir::TensorId py{};
-  if (prefix_tokens != 0) {
+  if (seq_layout) {
+    if (f.instance.params.Int("blocks") == 0) px = GridPositions(b, iota, w, h, true);
+  } else if (prefix_tokens != 0) {
     if (!f.auxiliary) {
       return std::unexpected("an axial rotation's operands differ");
     }
@@ -1321,11 +1324,34 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
       }
   return {};
 }
+std::uint16_t RopeMaxNodesRef(const spec::ComponentRef& ref) {
+  if (const spec::Param* p = ref.Find("layout"); p != nullptr) {
+    if (const auto* s = std::get_if<std::string>(&p->value); s != nullptr && *s == "sequence")
+      return 52;
+  }
+  for (const std::string_view key : {"cls_grid", "prefix_tokens"}) {
+    if (const spec::Param* p = ref.Find(key); p != nullptr) {
+      if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0) return 80;
+    }
+  }
+  return 64;
+}
+std::uint16_t RopeMaxNodesInstance(const Instance& in) {
+  if (SequenceLayout(in)) return 52;
+  if (in.params.Int("cls_grid") > 0 || in.params.Int("prefix_tokens") > 0) return 80;
+  return 64;
+}
 // Cont, view, cont, reshape, permute, cont, two rotations (or three
 // concats and one rotation), permute, cont, reshape, and V's view, cont
 // and concat (16); the iota (1 + 2 · 16 at most) and each axis's view,
-// cont, reshape, repeat, reshape, optional scale/fill/concat and convert: 80.
-const SpatialOps kRope{RopeShape, RopeEmit, RopeReference, 80};
+// cont, reshape, repeat, reshape, optional scale/fill/concat and convert:
+// 52 for 1D sequence layout, 64 for standard 2D, 80 with cls_grid/prefix_tokens.
+const SpatialOps kRope{.infer_shape = RopeShape,
+                       .emit = RopeEmit,
+                       .reference = RopeReference,
+                       .max_nodes = 64,
+                       .max_nodes_ref = RopeMaxNodesRef,
+                       .max_nodes_instance = RopeMaxNodesInstance};
 
 // ---------------------------------------------------------------- glu.spatial
 
