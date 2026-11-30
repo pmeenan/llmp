@@ -1122,13 +1122,15 @@ class LlmpOnlyScreenTests(unittest.TestCase):
 
     def test_llmp_only_full_screen_cli_and_schema(self) -> None:
         tracker = _OverlapTracker()
+        # Decode span (3 / 120 = 25 ms) stays well above OS sleep/thread jitter
+        # under heavy check:full load so wall_s > prefill_wall_s reliably.
         llmp = _MockEngineServer(
             engine_key="llmp",
             api="llmp",
             model="test-model",
             tracker=tracker,
-            prefill_s=0.002,
-            tok_s=500.0,
+            prefill_s=0.005,
+            tok_s=120.0,
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -1167,6 +1169,7 @@ class LlmpOnlyScreenTests(unittest.TestCase):
                         "4",
                         "--gen-long",
                         "8",
+                        "--no-telemetry",
                     ]
                 )
 
@@ -1216,8 +1219,8 @@ class LlmpOnlyScreenTests(unittest.TestCase):
             api="llmp",
             model="test-model",
             tracker=tracker,
-            prefill_s=0.002,
-            tok_s=500.0,
+            prefill_s=0.005,
+            tok_s=120.0,
         )
         cfg = fa.BenchConfig(
             model="test-model",
@@ -1228,6 +1231,7 @@ class LlmpOnlyScreenTests(unittest.TestCase):
             gen=4,
             gen_long=8,
             skip_batch=True,
+            telemetry=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = pathlib.Path(tmp) / "screen_speed_only"
@@ -1257,8 +1261,8 @@ class LlmpOnlyScreenTests(unittest.TestCase):
             api="llmp",
             model="test-model",
             tracker=tracker,
-            prefill_s=0.002,
-            tok_s=500.0,
+            prefill_s=0.005,
+            tok_s=120.0,
         )
         cfg = fa.BenchConfig(
             model="test-model",
@@ -1269,6 +1273,7 @@ class LlmpOnlyScreenTests(unittest.TestCase):
             gen=4,
             gen_long=8,
             skip_speed=True,
+            telemetry=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = pathlib.Path(tmp) / "screen_c4_only"
@@ -1334,6 +1339,7 @@ class LlmpOnlyScreenTests(unittest.TestCase):
             prompt=32,
             gen=4,
             gen_long=8,
+            telemetry=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
             with unittest.mock.patch.object(

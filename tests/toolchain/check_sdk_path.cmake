@@ -10,10 +10,13 @@ file(CREATE_LINK "${SDK}" "${TEST_DIR}/sdk with spaces" SYMBOLIC RESULT result)
 if(NOT result STREQUAL "0")
   message(FATAL_ERROR "cannot create the SDK path fixture: ${result}")
 endif()
+# Configure the core profile (-DLLMP_MODULES=): optional third-party modules
+# such as FFmpeg use configure scripts that split flags on whitespace and
+# cannot accept a space-containing --gcc-install-dir.
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -S "${SOURCE_DIR}" -B "${TEST_DIR}/build" -G Ninja --fresh
           "-DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN}" "-DLLMP_SDK=${TEST_DIR}/sdk with spaces"
-          -DLLMP_CUDA=OFF
+          -DLLMP_CUDA=OFF -DLLMP_MODULES=
   OUTPUT_VARIABLE output ERROR_VARIABLE error RESULT_VARIABLE result)
 if(NOT result STREQUAL "0")
   message(FATAL_ERROR "configuration with an SDK path containing spaces failed:\n${output}\n${error}")

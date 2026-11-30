@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # SpeedPolicy-1 speed gate (m35-speedpolicy)
 
 Prereg: prereg.json (bounds unchanged). Rerun on the current binary: one spark-native llmp-runtime per host, built from the

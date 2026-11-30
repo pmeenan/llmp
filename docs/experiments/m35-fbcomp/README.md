@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # FatbinCompress: nvcc `--compress-mode=size` on real models (M3.5, 2026-11-17)
 
 Owner (2026-11-17): "Smaller binaries would be good if there's no runtime impact and minimal
