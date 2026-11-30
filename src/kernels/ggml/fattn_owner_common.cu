@@ -13,6 +13,7 @@
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/fattn_owner_kernel.cuh"
 #include "kernels/ggml/fattn_owner_range.cuh"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_util.h"
 
 namespace llmp::kernels::ggml {
@@ -4110,9 +4111,24 @@ std::optional<ScopedKey> SingleGroupSplitKScopedKey(const FlashAttnOwners& in) {
       .bytes = sizeof(int)};
 }
 
+// Matches fattn_mma.cu's sparse_eligible gate: keep nodes that fattn_mma actually
+// routes to its sparse gather kernel on fattn_mma, while letting dense sliding-window
+// or small-cell nodes with an n_kv_max hint use Split-K.
+bool IsSparseEligible(const ggml_tensor* node) {
+  const std::int32_t n_kv_max = node->op_params[4];
+  if (n_kv_max <= 0) return false;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* mask = node->src[3];
+  if (q == nullptr || k == nullptr || mask == nullptr) return false;
+  const bool any = node->op_params[kFlashAttnSparseParam] == 1;
+  return mask->ne[0] == k->ne[1] && mask->ne[1] >= q->ne[1] &&
+         k->ne[1] >= std::max<std::int64_t>(any ? 0 : 4096, 2LL * n_kv_max);
+}
+
 std::optional<FlashAttnOwners> SingleD512Gqa8Inputs(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) return std::nullopt;
-  if (node->op_params[4] != 0) return std::nullopt;  // sparse attention stays on fattn_mma
+  if (node->op_params[4] < 0 || IsSparseEligible(node)) return std::nullopt;
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
@@ -4269,7 +4285,7 @@ namespace {
 
 std::optional<FlashAttnOwners> SingleMqaInputs(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) return std::nullopt;
-  if (node->op_params[4] != 0) return std::nullopt;  // sparse attention stays on fattn_mma
+  if (node->op_params[4] < 0 || IsSparseEligible(node)) return std::nullopt;
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
@@ -4377,7 +4393,7 @@ std::optional<FlashAttnOwners> SingleOwnerCommonVerifyInputs(const ggml_tensor* 
   if (node == nullptr || node->src[0] == nullptr || node->src[1] == nullptr ||
       node->src[2] == nullptr || node->src[3] == nullptr || node->src[4] != nullptr)
     return std::nullopt;
-  if (node->op_params[4] != 0) return std::nullopt;  // sparse attention stays on fattn_mma
+  if (node->op_params[4] < 0 || IsSparseEligible(node)) return std::nullopt;
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];

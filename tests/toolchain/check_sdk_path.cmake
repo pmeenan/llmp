@@ -6,6 +6,8 @@
 cmake_minimum_required(VERSION 4.4.3)
 
 file(MAKE_DIRECTORY "${TEST_DIR}")
+file(REMOVE_RECURSE "${TEST_DIR}/build")
+file(REMOVE "${TEST_DIR}/sdk with spaces")
 file(CREATE_LINK "${SDK}" "${TEST_DIR}/sdk with spaces" SYMBOLIC RESULT result)
 if(NOT result STREQUAL "0")
   message(FATAL_ERROR "cannot create the SDK path fixture: ${result}")

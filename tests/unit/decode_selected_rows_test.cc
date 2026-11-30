@@ -1814,7 +1814,7 @@ TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRan
       operands[1].ne[1] = operands[2].ne[1] = rows;
       const auto candidates = ex::Candidates(registry, query);
       ASSERT_FALSE(candidates.empty());
-      const bool expected = encoding == fmt::Encoding::kQ8_0 && rows <= 4;
+      const bool expected = encoding == fmt::Encoding::kQ8_0 && rows <= 8;
       EXPECT_EQ(candidates.front() == vector, expected);
       EXPECT_EQ(std::ranges::contains(candidates, vector), expected);
       if (encoding != fmt::Encoding::kQ8_0 && rows == 8)
@@ -1918,7 +1918,7 @@ TEST(DecodeSelectedRows, AdmittedDenseQ8UsesI16WithoutRestoringVecQ) {
       const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
       ASSERT_TRUE(plan) << plan.error().detail;
       if (encoding == fmt::Encoding::kQ8_0) {
-        if (rows <= 4) {
+        if (rows <= 8) {
           ASSERT_EQ(plan->steps.size(), 1U);
           EXPECT_EQ(registry.at(plan->steps.front().implementation).name,
                     "llmp.decode.vector_i16.q8_0.ggml_blocks");
@@ -2079,7 +2079,7 @@ TEST(DecodeSelectedRows, I16RealRegistryRequiresSealedArithmeticAndExplicitCandi
           const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
           ASSERT_TRUE(plan) << plan.error().detail;
           const bool expected =
-              diagnostic && rows <= 4 && encoding == fmt::Encoding::kQ8_0 && batches == 1;
+              diagnostic && rows <= 8 && encoding == fmt::Encoding::kQ8_0 && batches == 1;
           const auto found =
               std::ranges::find(plan->applied, "block32_i16_product", &pl::Applied::pattern);
           EXPECT_EQ(found != plan->applied.end(), expected);

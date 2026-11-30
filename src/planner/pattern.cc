@@ -1379,16 +1379,17 @@ std::optional<Match> I16ProductMatch(const MatchContext& c, NodeId anchor) {
   const auto& w = c.tensor(p.src[0]);
   const auto& x = c.tensor(p.src[1]);
   const auto& y = c.tensor(p.out[0]);
-  // VectorKernel<Q8_0Blocks> runs a single weight pass for 1..4 rows (exact
-  // F32 activations for plain C1/C2/C4 decode); past 4 rows it loops over
-  // 4-row tiles and re-reads weights (2x at 8 rows, 4x at 16 rows), where
-  // llmp.mmvq.prepared (5..8) and tensor-core ggml.mul_mat.mmq (9..16) are
-  // 1.8-2.9x faster on GB10.
+  // Keep I16 activations for 1..8 rows of Q8_0 products (the v0.9.0 Q8_1
+  // activation-requantized dense path fails Gemma 4 26B likelihood scoring at
+  // 6 rows, while past 8 rows tensor-core ggml.mul_mat.mmq is 2.98x faster on
+  // GB10). Row-invariant plans (D-092 exact verify) must match the one-row
+  // decode's arithmetic through 16 rows.
+  const std::uint64_t max_rows = c.view().row_invariant() ? 16U : 8U;
   if (w.format.encoding != format::Encoding::kQ8_0 ||
       w.format.layout != format::Layout::kGgmlBlocks ||
       x.format.encoding != format::Encoding::kF32 || y.format.encoding != format::Encoding::kF32 ||
-      x.ne(1) == 0 || x.ne(1) > 4 || w.ne(0) == 0 || w.ne(0) % 32 || w.ne(2) != 1 || w.ne(3) != 1 ||
-      x.ne(2) != 1 || x.ne(3) != 1)
+      x.ne(1) == 0 || x.ne(1) > max_rows || w.ne(0) == 0 || w.ne(0) % 32 || w.ne(2) != 1 ||
+      w.ne(3) != 1 || x.ne(2) != 1 || x.ne(3) != 1)
     return std::nullopt;
   auto params = p.Params<ir::ProductParams>();
   params.arithmetic = ir::ProductArithmetic::kBlock32I16F32;
@@ -2216,7 +2217,8 @@ std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   const auto x = first.src[1];
   const auto& xd = c.tensor(x);
-  if (xd.ne(0) == 0 || xd.ne(0) % 32 || xd.ne(1) == 0 || xd.ne(1) > 4 || xd.ne(2) != 1 ||
+  const std::uint64_t max_rows = c.view().row_invariant() ? 16U : 8U;
+  if (xd.ne(0) == 0 || xd.ne(0) % 32 || xd.ne(1) == 0 || xd.ne(1) > max_rows || xd.ne(2) != 1 ||
       xd.ne(3) != 1)
     return std::nullopt;
   ir::TensorDesc payload;
