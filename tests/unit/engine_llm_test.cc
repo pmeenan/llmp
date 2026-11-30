@@ -410,6 +410,7 @@ TEST_F(EngineLlmTest, ScoringCapacityBackoffRetriesWholeUntouchedBatchAndPublish
   // for the same 128-extent node budget as device, DMA and owned outputs.
   score_width_ = 1U << 20;
   Start(false, false);
+  node_->SetHostFloor(0);
   const auto prompt = Prompt(kChunk + 5, 9);
   auto& branch = BranchAt(0);
   Open({&branch});
@@ -3335,18 +3336,21 @@ TEST_F(EngineLlmTest, ExactVerifyFillStopsAtTheReadClassTheRealRowsStopBefore) {
   }
   Close();
   const auto built = std::span(source_->built()).subspan(built_before);
-  // Exact verify composes each unit alone: one segment per verify.
+  // Multi-owner exact verify batches peers into one row-invariant verify step.
   const auto wave = [](const auto& b) {
-    return !b.measuring && b.shape.phase == pl::Phase::kVerify && b.shape.segments.size() == 1;
+    return !b.measuring && b.shape.phase == pl::Phase::kVerify;
+  };
+  const auto has_segment = [&](std::uint32_t rows, std::uint32_t past) {
+    return std::ranges::any_of(built, [&](const auto& b) {
+      return wave(b) && std::ranges::any_of(b.shape.segments, [&](const auto& seg) {
+               return seg.rows == rows && seg.past == past;
+             });
+    });
   };
   // The partial request's first verify has three real rows; none is filled to
   // four across the class boundary.
-  EXPECT_TRUE(std::ranges::any_of(built, [&](const auto& b) {
-    return wave(b) && b.shape.segments[0].rows == 3 && b.shape.segments[0].past == kPadding + 23;
-  }));
-  EXPECT_FALSE(std::ranges::any_of(built, [&](const auto& b) {
-    return wave(b) && b.shape.segments[0].rows == 4 && b.shape.segments[0].past == kPadding + 23;
-  }));
+  EXPECT_TRUE(has_segment(3, kPadding + 23));
+  EXPECT_FALSE(has_segment(4, kPadding + 23));
 }
 
 // Kept filler (fill_verify): a head that repeats one token keeps a filled
@@ -4052,8 +4056,16 @@ TEST_F(MediaPromptLlmTest, GridsPlaceMediaRowsAndShiftLaterSteps) {
   rt::Llm::PromptMedia b_media{
       .first = 60, .rows = 40, .values = b_values, .digest = {8}, .bidirectional = false};
   rt::Llm::Branch& a = BranchAt(0);
-  EXPECT_FALSE(a.BeginMediaPrompt(prompt, std::array{a_media, b_media})) << "spans without grids";
+  // 1-D sequential spans (audio: grid_w == 0 && grid_h == 0) are accepted without a 2-D rotary
+  // grid.
+  {
+    auto audio_like = a.BeginMediaPrompt(prompt, std::array{a_media, b_media});
+    ASSERT_TRUE(audio_like) << audio_like.error();
+    (*audio_like)->Cancel();
+    std::ignore = (*audio_like)->Finish();
+  }
   a_media.grid_w = 6;
+  EXPECT_FALSE(a.BeginMediaPrompt(prompt, std::array{a_media, b_media})) << "partial grid";
   a_media.grid_h = 4;
   b_media.grid_w = 5;
   b_media.grid_h = 5;

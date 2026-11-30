@@ -9953,6 +9953,11 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
       {"owner_biased_attention", "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners",
        "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners"},
+      {"dual_gate_proj_tanh_mix",
+       "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions",
+       "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
+      {"short_conv_add", "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions",
+       "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -10038,6 +10043,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
       {"ple_mix", "PlannerPatternTest.PleMixFusionMatchesSingleAndMultiOwner"},
       {"owner_biased_attention", "PlannerTest.OwnerBiasedAttentionMatchesTwoAndFourOwners"},
+      {"dual_gate_proj_tanh_mix",
+       "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
+      {"short_conv_add", "PlannerPatternTest.Track2CCDualGateProjTanhMixAndShortConvAddFusions"},
   };
   std::vector<std::string> tests;
   const auto* unit = ::testing::UnitTest::GetInstance();
@@ -11469,8 +11477,12 @@ TEST(PlannerPatternTest, Track2CCDualGateProjTanhMixAndShortConvAddFusions) {
         EXPECT_EQ(std::ranges::count(planned.graph.nodes(),
                                      ir::Fused(FusedKind::kDualGateProjTanhMix), &ir::Node::key),
                   1);
+        if (w_enc == Encoding::kBF16 && rows == 1)
+          CheckRegisteredRewrite("dual_gate_proj_tanh_mix", g, registry, true);
       } else {
         EXPECT_EQ(fused_count, 0) << "expected no fusion for prefill rows=" << rows;
+        if (w_enc == Encoding::kBF16)
+          CheckRegisteredRewrite("dual_gate_proj_tanh_mix", g, registry, false);
       }
       EXPECT_TRUE(ir::Verify(planned.graph).has_value());
     }
@@ -11510,6 +11522,25 @@ TEST(PlannerPatternTest, Track2CCDualGateProjTanhMixAndShortConvAddFusions) {
     EXPECT_EQ(std::ranges::count(planned.graph.nodes(), ir::Primitive(Op::kCont), &ir::Node::key),
               0);
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());
+    CheckRegisteredRewrite("short_conv_add", g, registry, true);
+  }
+  // Refusal control for short_conv_add: observed conv output prevents folding Add into ShortConv.
+  {
+    ir::Builder b;
+    constexpr std::uint64_t kW = 64;
+    constexpr std::uint64_t kR = 4;
+    const auto x = b.Input(F32({kW, kR}));
+    const auto taps = b.Weight(F32({4, kW}), ir::WeightRef{.role = 1});
+    const auto idx =
+        b.Input(format::TensorFormat{.encoding = Encoding::kI32, .shape = ir::ShapeOf({1})});
+    const auto h0 = b.State(F32({3 * kW, 1}), ir::StateRef{.tensor = 0});
+    const auto conv = b.Fused(
+        FusedKind::kShortConv, std::array{x, taps, idx, ir::TensorId{}, ir::TensorId{}, h0},
+        ir::ShortConvParams{.scale = 0.5f, .dynamic_heads = 0, .owners = 1, .residual = 1})[0];
+    const auto addend = b.Input(F32({kW, kR}));
+    b.Output(b.Add(addend, conv));
+    b.Output(conv);
+    CheckRegisteredRewrite("short_conv_add", Finish(b), registry, false);
   }
 }
 

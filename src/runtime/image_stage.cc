@@ -5,8 +5,9 @@
 #include <algorithm>
 
 namespace llmp::runtime {
-std::array<spec::StageScalar, 5> ImageStageDimensions::Scalars() const {
-  return {{{"joint_rows", std::int64_t{rows} + text_rows},
+std::array<spec::StageScalar, 6> ImageStageDimensions::Scalars() const {
+  return {{{"condition_prefix_rows", condition_prefix_rows},
+           {"joint_rows", std::int64_t{rows} + text_rows},
            {"latent_height", height},
            {"latent_rows", rows},
            {"latent_width", width},
@@ -20,7 +21,7 @@ std::expected<ImageStageDimensions, std::string> ImageStageDimensionsOf(
       geometry.drop >= geometry.prompt_rows)
     return std::unexpected("image stage geometry or prompt/drop is invalid");
   ImageStageDimensions result{geometry.width / factor, geometry.height / factor, 0,
-                              geometry.prompt_rows - geometry.drop};
+                              geometry.prompt_rows - geometry.drop, geometry.condition_prefix_rows};
   const auto rows = std::uint64_t{result.width} * result.height;
   if (rows > UINT32_MAX - result.text_rows || result.width > INT32_MAX || result.height > INT32_MAX)
     return std::unexpected("image stage geometry exceeds row/position representation");

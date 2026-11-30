@@ -15,11 +15,11 @@
 
 namespace llmp::runtime {
 struct ImageStageGeometry {
-  std::uint32_t width = 0, height = 0, prompt_rows = 0, drop = 0;
+  std::uint32_t width = 0, height = 0, prompt_rows = 0, drop = 0, condition_prefix_rows = 0;
 };
 struct ImageStageDimensions {
-  std::uint32_t width = 0, height = 0, rows = 0, text_rows = 0;
-  std::array<spec::StageScalar, 5> Scalars() const;
+  std::uint32_t width = 0, height = 0, rows = 0, text_rows = 0, condition_prefix_rows = 0;
+  std::array<spec::StageScalar, 6> Scalars() const;
 };
 // Geometry facts derive from the stored profile and request, before allocation.
 std::expected<ImageStageDimensions, std::string> ImageStageDimensionsOf(

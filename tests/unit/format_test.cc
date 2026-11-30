@@ -182,12 +182,14 @@ TEST(FormatTest, TablesAreCompleteAndNamed) {
       EXPECT_EQ(info.ggml->block_elements, info.block_elements) << info.name;
     }
   }
-  EXPECT_EQ(format::Encodings().size(), static_cast<std::size_t>(Encoding::kPq2_0) + 1);
+  EXPECT_EQ(format::Encodings().size(), static_cast<std::size_t>(Encoding::kQ16_0) + 1);
   EXPECT_FALSE(format::EncodingByName("Q4_K"));  // names are lower-case
   EXPECT_EQ(format::EncodingByName("q4_k"), Encoding::kQ4_K);
   EXPECT_EQ(format::EncodingByName("pq2_0"), Encoding::kPq2_0);
+  EXPECT_EQ(format::EncodingByName("q16_0"), Encoding::kQ16_0);
   EXPECT_EQ(format::BlockBytes(Encoding::kQ2_0), 18U);
   EXPECT_EQ(format::BlockBytes(Encoding::kPq2_0), 34U);
+  EXPECT_EQ(format::BlockBytes(Encoding::kQ16_0), 260U);
   EXPECT_EQ(format::Info(Encoding::kNvfp4).ggml->block_elements, 64U);
   EXPECT_EQ(format::Info(Encoding::kNvfp4).block_elements, 16U);
   for (std::size_t i = 0; i < format::Layouts().size(); ++i) {
@@ -569,7 +571,7 @@ TEST(FormatTest, LosslessIsExactValueInclusion) {
 TEST(FormatTest, StateEncodingsAreGgmlsAttentionTypes) {
   const std::vector<Encoding> want = {Encoding::kF32,  Encoding::kF16,  Encoding::kBF16,
                                       Encoding::kQ4_0, Encoding::kQ4_1, Encoding::kQ5_0,
-                                      Encoding::kQ5_1, Encoding::kQ8_0};
+                                      Encoding::kQ5_1, Encoding::kQ8_0, Encoding::kQ16_0};
   const auto states = format::StateEncodings();
   EXPECT_EQ(std::vector<Encoding>(states.begin(), states.end()), want);
   for (const format::EncodingInfo& info : format::Encodings()) {
@@ -578,9 +580,9 @@ TEST(FormatTest, StateEncodingsAreGgmlsAttentionTypes) {
     if (!state) {
       continue;
     }
-    // One part, and a GGML type to lower to.
+    // One part; every GGML state encoding has a GGML type, while native q16_0 does not.
     EXPECT_TRUE(info.parts.empty()) << info.name;
-    EXPECT_TRUE(info.ggml.has_value()) << info.name;
+    EXPECT_EQ(info.ggml.has_value(), info.id != Encoding::kQ16_0) << info.name;
     const bool exact_for_f16 = info.id == Encoding::kF16 || info.id == Encoding::kF32;
     EXPECT_EQ(format::Lossless(Encoding::kF16, info.id), exact_for_f16) << info.name;
     EXPECT_EQ(format::Lossless(Encoding::kF32, info.id), info.id == Encoding::kF32) << info.name;

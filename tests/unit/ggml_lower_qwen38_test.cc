@@ -4410,12 +4410,13 @@ TEST(GgmlLowerQwen38Test, Mxfp8ExpertsRequireMxfp8F32AndDeclaredFp8InputsAndExac
       gemv_ops[2].ne = {kUsed, tokens, 1, 1};
       gemv_ops[3].ne = {kN, kUsed, tokens, 1};
       for (const std::uint32_t arch : {std::uint32_t{86}, kGb10}) {
-        EXPECT_TRUE(gemv_cap->accepts(
-            ex::CapabilityQuery{.op = ir::Primitive(ir::Op::kMatMulId),
-                                .operands = gemv_ops,
-                                .arch = arch,
-                                .policy = ex::SelectionPolicy{.options = no_options},
-                                .params = default_params}));
+        EXPECT_EQ(gemv_cap->accepts(
+                      ex::CapabilityQuery{.op = ir::Primitive(ir::Op::kMatMulId),
+                                          .operands = gemv_ops,
+                                          .arch = arch,
+                                          .policy = ex::SelectionPolicy{.options = no_options},
+                                          .params = default_params}),
+                  kg::CompiledFor(arch));
       }
       // Refused for kMxfp8F32 (W8A8).
       EXPECT_FALSE(gemv_cap->accepts(

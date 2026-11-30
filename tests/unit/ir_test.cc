@@ -839,7 +839,7 @@ TEST(IrTest, FusedDescriptorValidatorsRunBeforeDecompositionReadsParameters) {
       {FusedKind::kRoutedExperts, 1, true},
       {FusedKind::kMoeRouter, 1, true},
       {FusedKind::kOwnerAttention, 18, true},
-      {FusedKind::kBlockSparseAttention, 19, false},
+      {FusedKind::kBlockSparseAttention, 19, true},
       {FusedKind::kSpatialChannelNorm, 8, true},
       {FusedKind::kRmsNormMulRopeSections, 10, false},
       {FusedKind::kRopeTable, 10, false},

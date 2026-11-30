@@ -514,7 +514,17 @@ TEST(ComponentsQwen38Test, Qwen4ExpBf16VectorProductSitesApplyToAffineWeightsOnl
   check_def("attention.qsa", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input",
             {"q", "k", "v", "output", "indexer_qk", "indexer_q", "indexer_k"});
   check_def("ffn.moe", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input",
-            {"gate", "up", "down", "router", "shared_gate"});
+            {"gate", "up", "down", "router"});
+  // Rank-1 shared_gate is excluded from product.bf16_vector_input.
+  {
+    const ComponentDef* def = find_def("ffn.moe");
+    ASSERT_NE(def, nullptr);
+    EXPECT_FALSE(std::ranges::any_of(def->numerical, [](const NumericalSite& site) {
+      return site.change == ir::NumericalChange::kBf16VectorProductInput &&
+             site.semantic == "product.bf16_vector_input" &&
+             std::ranges::contains(site.roles, "shared_gate");
+    }));
+  }
   check_def("ffn.moe", ir::Primitive(ir::Op::kMatMulId), "product.selected_bf16_vector_input",
             {"gate_up_experts", "gate_experts", "up_experts", "down_experts"});
   check_def("hc.mix", ir::Primitive(ir::Op::kMatMul), "product.bf16_vector_input",

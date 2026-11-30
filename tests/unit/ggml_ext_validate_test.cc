@@ -153,7 +153,7 @@ TEST_F(GgmlExtValidateTest, GemmaQuantGeGluUsesExactGateViewsAndNoClamp) {
     Refused(kg::CheckVecQ(
         Bound(kg::VecQ(c(), up, q8, ids, rows, false, nullptr, kg::VecQGlu::kGeGlu))));
     Refused(kg::CheckVecQ(
-        Bound(kg::VecQ(c(), up, q8, ids, rows, false, gate, static_cast<kg::VecQGlu>(4)))));
+        Bound(kg::VecQ(c(), up, q8, ids, rows, false, gate, static_cast<kg::VecQGlu>(5)))));
     auto* bad_gate = New(GGML_TYPE_Q8_0, k, ffn, experts);
     Refused(kg::CheckVecQ(
         Bound(kg::VecQ(c(), up, q8, ids, rows, false, bad_gate, kg::VecQGlu::kGeGlu))));
@@ -173,7 +173,7 @@ TEST_F(GgmlExtValidateTest, GemmaQuantGeGluUsesExactGateViewsAndNoClamp) {
   }
   auto* x = New(GGML_TYPE_F32, k, 1, 16);
   auto* q8 = Bound(kg::QuantizeQ8(c(), x));
-  auto* ids = New(GGML_TYPE_I32, 9, 16);
+  auto* ids = New(GGML_TYPE_I32, 17, 16);
   Refused(kg::CheckVecQ(Bound(kg::VecQ(c(), up, q8, ids, 16, false, gate, kg::VecQGlu::kGeGlu))));
 }
 

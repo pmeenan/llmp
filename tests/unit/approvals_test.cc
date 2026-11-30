@@ -280,7 +280,7 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   const rt::Approval* qwen_mlx = rt::FindApprovalNamed("qwen3.8-flash-next-mlx");
   ASSERT_NE(qwen_mlx, nullptr);
-  EXPECT_EQ(qwen_mlx->performance, rt::PerformanceStatus::kUnmeasured);
+  EXPECT_EQ(qwen_mlx->performance, rt::PerformanceStatus::kSlower);
 
   const rt::Approval* llama70_awq = rt::FindApprovalNamed("llama-3.3-70b-instruct-awq");
   ASSERT_NE(llama70_awq, nullptr);
@@ -288,15 +288,17 @@ TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
 
   const rt::Approval* llama70_gptq = rt::FindApprovalNamed("llama-3.3-70b-instruct-gptq");
   ASSERT_NE(llama70_gptq, nullptr);
-  EXPECT_EQ(llama70_gptq->performance, rt::PerformanceStatus::kSlower);
+  EXPECT_EQ(llama70_gptq->performance, rt::PerformanceStatus::kQualified);
 
   const rt::SpeechApproval* kokoro = rt::FindSpeechApprovalNamed("kokoro-82m");
   ASSERT_NE(kokoro, nullptr);
   EXPECT_EQ(kokoro->performance, rt::PerformanceStatus::kQualified);
 
-  ASSERT_EQ(rt::ImageApprovals().size(), 1U);
+  ASSERT_EQ(rt::ImageApprovals().size(), 2U);
   EXPECT_EQ(rt::ImageApprovals()[0].name, "qwen-image-2.1");
   EXPECT_EQ(rt::ImageApprovals()[0].performance, rt::PerformanceStatus::kQualified);
+  EXPECT_EQ(rt::ImageApprovals()[1].name, "ming-image-0.1-design");
+  EXPECT_EQ(rt::ImageApprovals()[1].performance, rt::PerformanceStatus::kQualified);
 }
 
 }  // namespace

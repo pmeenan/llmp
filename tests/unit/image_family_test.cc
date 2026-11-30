@@ -442,7 +442,7 @@ std::pair<std::string, std::string> StageDigests(const llmp::spec::RecipeExpansi
 TEST(ImageFamily, RecipesExpandToTheApprovedComponentSpecs) {
   const auto& family = llmp::test_support::QwenImage();
   const auto& approvals = llmp::runtime::ImageApprovals();
-  ASSERT_EQ(approvals.size(), 1U);
+  ASSERT_EQ(approvals.size(), 2U);
   for (const std::size_t i : {1U, 2U}) {
     const auto& rule = family.mapping->components[i];
     SCOPED_TRACE(rule.role);
@@ -750,7 +750,7 @@ TEST(ImageFamily, AStoredSpecReadsBackOnlyAsTheSchemaAdmits) {
 TEST(ImageFamily, TheFrozenFamilyIsTheApprovedOne) {
   const auto& family = llmp::test_support::QwenImage();
   const auto& approvals = llmp::runtime::ImageApprovals();
-  ASSERT_EQ(approvals.size(), 1U);
+  ASSERT_EQ(approvals.size(), 2U);
   EXPECT_EQ(approvals[0].architecture, family.mapping->architecture);
   EXPECT_EQ(llmp::base::ToHex(family.spec.Digest()), approvals[0].spec);
   // Its tensor lists are its components' approved inventories' sizes.

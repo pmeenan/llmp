@@ -107,10 +107,9 @@ constexpr std::array kFinalExpertRows{
     std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11}, std::uint64_t{12},
     std::uint64_t{13}, std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kWideQ6KHead{Encoding::kQ6_K};
-constexpr std::array kWideQ6KHeadRows{
-    std::uint64_t{6},  std::uint64_t{7},  std::uint64_t{8},  std::uint64_t{9},
-    std::uint64_t{10}, std::uint64_t{11}, std::uint64_t{12}, std::uint64_t{13},
-    std::uint64_t{14}, std::uint64_t{15}, std::uint64_t{16}};
+constexpr std::array kWideQ6KHeadRows{std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11},
+                                      std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14},
+                                      std::uint64_t{15}, std::uint64_t{16}};
 constexpr std::array kFinalRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
                                 std::uint64_t{4}, std::uint64_t{5}, std::uint64_t{6},
                                 std::uint64_t{7}, std::uint64_t{8}};

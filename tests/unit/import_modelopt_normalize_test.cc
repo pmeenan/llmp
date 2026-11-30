@@ -37,9 +37,12 @@ TEST(ImportModelOptNormalizeTest, NativeRelaidTargetValidatesAcrossCompleteTarge
                                              f.source.container);
   ASSERT_TRUE(resolved) << resolved.error();
   const auto& mapping = resolved->mapping;
-  ASSERT_FALSE(mapping.folds.empty());
-  EXPECT_TRUE(
-      std::ranges::all_of(mapping.folds, [](const spec::FoldRule& fold) { return fold.imported; }));
+  ASSERT_TRUE(std::ranges::any_of(mapping.folds, [&](const spec::FoldRule& fold) {
+    return fold.container == f.source.container;
+  }));
+  EXPECT_TRUE(std::ranges::all_of(mapping.folds, [&](const spec::FoldRule& fold) {
+    return fold.container != f.source.container || fold.imported;
+  }));
   // Activation scales select the native rule; structural patterns default
   // on in either form and arithmetic changes still require separate evidence.
   ASSERT_EQ(mapping.policies.size(), 2U);

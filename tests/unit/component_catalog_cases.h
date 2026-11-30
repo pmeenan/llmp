@@ -1632,6 +1632,59 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       }},
   });
   recipes.push_back({
+      .kind = "audio.chunk",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+                    .label = "single",
+                    .ref = MakeRef("audio.chunk", 1, {P("chunk_len", I(4))}),
+                    .owner = SpatialOwner{0, {3, 3, 1, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "padded",
+                    .ref = MakeRef("audio.chunk", 1, {P("chunk_len", I(4))}),
+                    .owner = SpatialOwner{0, {3, 6, 1, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                }},
+  });
+  recipes.push_back({
+      .kind = "audio.unchunk",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("audio.unchunk", 1, {P("chunk_len", I(4)), P("stride", I(2))}),
+          .owner = SpatialOwner{0, {2, 2, 3, 2}},
+          .inputs = {SpatialInput{0, 0, {3, 6, 1, 1}}},
+          .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "embedding.sinusoid",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+                    .label = "f32",
+                    .ref = MakeRef("embedding.sinusoid", 1, {P("channels", I(4))}),
+                    .owner = SpatialOwner{0, {5, 1, 4, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "periodic",
+                    .ref =
+                        MakeRef("embedding.sinusoid", 1, {P("channels", I(4)), P("period", I(3))}),
+                    .owner = SpatialOwner{0, {5, 1, 4, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                }},
+  });
+  recipes.push_back({
       .kind = "fold.channels",
       .version = 1,
       .cases = {CatalogSpatialCase{

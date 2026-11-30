@@ -163,7 +163,7 @@ The [frozen M3 record](m3-record.md) retains all task history, evidence,
 exceptions and later work. Focused workstation, Spark and ARM package
 checks pass; whole shipment tiers remain owed before publishing a package.
 
-## M3.5 — Model families  `in progress`
+## M3.5 — Model families  `done`
 
 **Parked 2026-10-08 for M3.6 (below)**
 (owner, D-107); **resumed on M3.6's exit** (2026-10-17). M3.5's work runs on the component

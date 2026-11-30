@@ -163,7 +163,8 @@ TEST(ImageStage, SuppliesTheWholeRequestScalarVocabulary) {
   }
   ASSERT_EQ(scalars.size(), expected.size());
   for (std::size_t i = 0; i < scalars.size(); ++i) EXPECT_EQ(scalars[i].name, expected[i]);
-  EXPECT_EQ(scalars[0].value, 3 * 2 + 3);  // joint_rows = latent_rows + text_rows
+  EXPECT_EQ(scalars[0].value, 0);          // condition_prefix_rows = 0 by default
+  EXPECT_EQ(scalars[1].value, 3 * 2 + 3);  // joint_rows = latent_rows + text_rows
 }
 
 TEST(ImageStage, BindingMetadataIsValidatedAndChangesStoredIdentity) {
