@@ -3291,11 +3291,14 @@ constexpr std::array kApprovals{
     // Inkling 2 Mini NVFP4 + MXFP8 (INK-4b + INK-10 + APPR-INK,
     // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
     // INK-4b depth 6/6 PASS vs vLLM 8192 & short closer to F32 truth than vLLM;
-    // INK-10 short 7/7 PASS vs PyTorch PR BF16 truth (depth vs vLLM 8192: 3/6 PASS
-    // on PPL +0.3136%, mean |dNLL| 0.12234, hard 97; top-1/top-20/max |dNLL| narrowly
-    // outside INK-4b bounds); all D-085 speed cells PASS vs vLLM (8K prefill c4096
-    // 2,619.8 tok/s = 0.925x, 1K C1 33.44 = 0.931x, C2 49.51 = 0.910x, C4 66.66 =
-    // 1.452x; greedy_ok=true at C1/C2/C4); envelope C4 at 10,240 context.
+    // INK-10 short 7/7 PASS vs PyTorch PR BF16 truth; envelope C4 at 10,240
+    // context. D-142 interleaved ABBA vs vllm-ink
+    // (llmp-vllm-ink-reference:20261120, spark-b, 33d7ea1a-ink-abba4 @ 33d7ea1a,
+    // n=4 dual, --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0):
+    // QUALIFIED (prefill_8k 1.0981x faster 3104.96 vs 2827.74, decode_8k
+    // 1.0091x parity 1sLB 0.9906x 35.70 vs 35.38, c1 1.0068x faster 36.67 vs
+    // 36.43, c2 1.0434x faster 57.36 vs 54.98, c4 1.0167x faster 83.21 vs
+    // 81.84, walls 1.0012x parity / 1.0217x faster / 0.9926x unresolved).
     Approval{.name = "inkling-2-mini",
              .label = "Inkling 2 Mini",
              .architecture = "inkling2_loop",
@@ -3309,7 +3312,7 @@ constexpr std::array kApprovals{
              .max_context = kInkling2MiniContext,
              .max_slots = kInkling2MiniOwners,
              .mapping = &spec::mappings::InklingMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // gpt-oss-20b MXFP4 (GO-20B, docs/experiments/m35-go20b/README.md): quality
     // against llama.cpp v0.6.0 (d8123504) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds;
