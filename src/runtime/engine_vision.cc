@@ -591,6 +591,10 @@ Status VisionLlm::Setup() {
     half.typed = std::move(*owner);
     half.typed->SetPlanReportSink(plan_report_sink_);
     typed.log = log_;
+    // Retain recent encoder geometries (matching BindPipelineTyped's 8-entry
+    // LRU graph cache) so multi-image requests with distinct image grids switch
+    // geometries without recompiling graphs or reallocating plans.
+    typed.retained_geometries = 8;
     if (auto set = half.typed->Setup(static_cast<engine::StagedExecutionParts&&>(typed)); !set)
       return Error(std::format("model {}'s encoder: {}", name(), set.error()));
   }
@@ -1180,10 +1184,18 @@ std::uint64_t VisionLlm::encoder_bytes() const {
 Status VisionLlm::InstallBatch(Half& half, std::span<const PipelineOwner> owners) {
   const bool leased = node_.InRequest(paged().stream());
   const auto layout = half.layout(owners);
-  if (const auto installed = half.typed->request_layout(); installed && *installed == layout) {
+  const auto installed = half.typed->request_layout();
+  if (installed && *installed == layout) {
     auto request = half.request(owners, half.results);
     if (!request) return Error(request.error());
     return half.typed->ReplaceRequest(std::move(*request), leased);
+  }
+  if (!leased && half.typed->HasLayout(layout)) {
+    auto request = half.request(owners, half.results);
+    if (!request) return Error(request.error());
+    if (auto replaced = half.typed->ReplaceRequest(std::move(*request), false); !replaced)
+      return replaced;
+    return RefreshTypedClosure(half);
   }
   if (leased) {
     geometry_refused_ = true;
