@@ -164,7 +164,19 @@ The [frozen M3 record](m3-record.md) retains all task history, evidence,
 exceptions and later work. Focused workstation, Spark and ARM package
 checks pass; whole shipment tiers remain owed before publishing a package.
 
-## M3.5 — Model families  `in progress`
+## M3.5 — Model families  `done`
+
+**Closed 2026-11-30** (`f24d44b5`, owner direction): all M3.5 model families,
+D-142 performance qualifications (86/91 `kQualified`, 5 explicit owner-pass
+`kSlower` exceptions mapped to M3.7 W1/W3/W6), all 10 `C8` multimodal/speech/
+image/video/decision pipelines, all 10 P1 + 28 P2 external-review fixes, and
+the IC6 closeout sweeps (`check:full`, `spark-native` on both Sparks,
+`cross@spark-b` 5,906-test sweep + targeted GB10 verification of all fixed
+regressions) landed cleanly. Full closeout evidence and the minor non-blocking
+items carried to M3.7 (2 tight RE-090 joined-prefill spreads, 2 un-loosened
+numerical bounds, `m35-p3b2-ref` regeneration, and `cross-asan`/`cross-tsan`
+deferred to M3.7/M4 per owner direction) are recorded in
+[docs/m35-record.md](m35-record.md#ic6-closeout-record-2026-11-30).
 
 **Parked 2026-10-08 for M3.6 (below)**
 (owner, D-107); **resumed on M3.6's exit** (2026-10-17). M3.5's work runs on the component

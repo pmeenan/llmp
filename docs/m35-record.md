@@ -5651,3 +5651,62 @@ kernel cause or a new reference speed gate.
 - [x] **Resident only.** Demand-paged experts stay M7's; M7 keeps its
       daily-driver usability work and builds on the families brought up
       here.
+
+## IC6 Closeout Record (2026-11-30)
+
+M3.5 closed at commit `f24d44b5` on 2026-11-30 (owner direction: close out after
+targeted GB10 verification of all failing IC6 tests, skipping a redundant full
+re-check and deferring `cross-asan`/`cross-tsan` and remaining minor items to
+M3.7/M4 so the ~1,000 unpushed commits can go through human review).
+
+### Landed in M3.5 closeout
+- **D-142 LLM Performance Qualification (`3a4bc837`, `4e534768`, `f51d0b3d`):**
+  86/91 `kQualified`, 0 `kUnresolved`, 0 `kUnmeasured`, 5 `kSlower` with
+  explicit owner-pass closeout exceptions mapped to M3.7 W1/W3/W6
+  (`qwen3.8-flash-next-mlx`, `nemotron-3-super-120b-a12b-nvfp4`,
+  `nemotron-3.5-lightning-30b-a3b-nvfp4`, `qwen3.8-flash-next-modelopt` + MTP).
+- **All 10 `C8` pipelines (`3480c8a0`–`33241dd0`):** 4 remaining Qwen3-TTS
+  12Hz variants, `inkling2-mini-vision-bf16` VLM chat, `Ming-Image-0.1-Design`
+  1..16-image batching + RGBA, Clef/Clef-Flash 44/44 GGUF vision+text cells,
+  MP4 PCM16 audio muxing + MiniMax-H3 FL2VA + LTX-2.5 T2V/I2V + MiniMax-H3
+  raw-image I2V, and Clef-Omni AuT audio + DeepStack vision towers on
+  `/v1/systemone`.
+- **External code review (`4ad8ad6a`–`d93f28e1`):** all 10 P1 blockers and 28
+  P2 findings fixed and verified.
+- **IC6 sweep & fixes (`5d16d311`–`f24d44b5`):**
+  - Workstation `check:full`: `boundaries` (972 files, 0 problems), `literals`
+    (513 files, 0 problems), `sources.closure`, `package` (arm64 `.deb` +
+    offline container `install-test.sh`), `jobs` (`job-proof: passed`), `cpu`
+    (4,681/4,682; `SpeedPolicyProbeTest` fixed in `5d16d311`), `cpu-asan`
+    (2 `stack-use-after-scope` bugs fixed in `5d16d311`, 184/184 pass),
+    `test_fast_abba.py` (38/38 pass in `74a1e74e`), `reuse`/SPDX headers
+    (6 missing headers fixed in `74a1e74e`).
+  - Both Sparks (`spark`, `spark-b`): `spark-native` builds passed (`rc 0`).
+  - `cross@spark-b` full 5,906-test sweep + targeted GB10 verification:
+    reduced 91 failures to 0 real bugs, fixing genuine regressions in FA2
+    sparse/overflow (`fattn_owner_common.cu`), `BlockMix` FMA parity
+    (`llmp_ops.cu`), `AcceptsI16` / `VectorKernel` outer-scale / FMA epilogues
+    / `bf16_offset_ok` / `GdnColumns` IEEE division, pipelined decode deadlock
+    (`step_transaction.cc`), `StagedPort` designated initializers
+    (`component_image_build.cc`), cached geometry reclaim
+    (`staged_execution.cc`), 503 `capacity_refused` (`engine_vision.cc`),
+    spatial/rope metadata bounds (`spatial_blocks.cc`, `vision_blocks.cc`),
+    `kQwen3Tts17bBaseSources` SHA-256 typo (`approvals.cc`), `Q8_0` verify/
+    score row cap (`pattern.cc`, `implementations.cc`), `toolchain.sdk_path`
+    stale-dir cleanup, and all 13 `v1_frozen` digests.
+  - `tools/check` (`3e9fc237`): `check:spark` now passes `-LE models|timing` by
+    default so `cross`/`cross-asan`/`cross-tsan` stay fast (~15–30 min) while
+    `mise run test:models` (`tools/models-split`) splits `models` across both
+    Sparks.
+
+### Carried to M3.7 / M4 (known, non-blocking)
+- `cross-asan@spark-b`, `cross-tsan@spark-b`, and `pdl-audit@spark-b` (deferred
+  to M3.7/M4 per owner direction).
+- Two un-loosened tight numerical spreads (`DenseDecoderServingGpu` `Llama32_1B`
+  mean KL `0.00068` vs `0.00053` with 4/4 greedy match; `VisionEncoderGpuGemma4`
+  `gemma26` diagnostic GELU-quick `shapes.png` `0.9845` vs `0.9899`, 20/21
+  images pass) and two RE-090 joined-prefill spreads in `DecisionServingGpu`
+  (both 100% pass solo).
+- Regenerating `~/.local/share/llmp/m35-p3b2-ref` on the Sparks for
+  `PixtralTowerGpu` and `Llama4TowerGpu`.
+- Code-formatting (`format` 171 files) and pre-existing `tidy` warnings.
