@@ -122,13 +122,56 @@ basis.
 - 1 then 3: **1.3348 s**
 - Case 4 alone (1,269 tokens): **0.9664 s** (1,313 tok/s)
 
+## Upstream BF16 self-variance & current `main` re-check (2026-11-30, Track F)
+
+### Upstream PyTorch BF16 self-variance (`c8f-omni-selfvar3`, `--gpu-functional --mem 80G`, `spark`)
+
+Running the same pinned `llmp-hf-reference:20261103` (`torch 2.13.0a0+9186a08b2c.nv26.07`,
+`transformers 5.22.1`) on `Cloudflare/clef-omni@0db1cd26` across BF16 execution variants
+(`bf16_eager` vs default `sdpa`, `bf16_sdpa_padded_batch4`, `bf16_sdpa_padded_batch6`,
+`bf16_sdpa_padded_rev6`, `bf16_sdpa_head_fp32`, `bf16_sdpa_no_redprec`) establishes upstream's
+own BF16 MoE numerical spread (overall max **`0.070125`**):
+
+| Case (question) | `llmp` solo (`c8f-omni-gpu-main2`) | `llmp` batched | Upstream Eager vs SDPA | Upstream Padded (B4 / B6 / rev6) | Upstream max self-var | Head FP32 vs BF16 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 (`urgent`) | 0.000318 | 0.002741 | 0.001601 | 0.008424 / 0.013518 / 0.012106 | **0.013518** | 0.000028 |
+| 1 (`sentiment`) | 0.019056 | 0.020859 | 0.016542 | **0.030441** / 0.020456 / 0.015117 | **0.030441** | 0.000444 |
+| 2 (`quality`) | 0.008309 | 0.014652 | **0.016555** | 0.007724 / 0.006231 / 0.014888 | **0.016555** | 0.000510 |
+| 3 (`escalate` / `priority`) | 0.060907 | 0.060907 (C4: 0.0352) | 0.018180 | **0.049383** / 0.037843 / 0.038875 | **0.049383** | 0.000751 |
+| 4 (`top_category`) | 0.029248 | 0.029248 | **0.032281** | 0.0 / **0.070125** / 0.011302 | **0.070125** | 0.001029 |
+| 5 (`is_greeting`) | 0.001501 | 0.001323 | 0.001221 | 0.0 / 0.001778 / 0.001363 | **0.001778** | 0.000108 |
+
+- `llmp`'s worst delta (`0.060907`) is **below upstream PyTorch BF16's own overall self-variance
+  (`0.070125`)**, and 5/6 cases (0, 1, 2, 4, 5) plus case 3 C4 (`0.0352` vs `0.0494`) are strictly
+  inside their per-case upstream BF16 self-variance (case 3 solo is `1.23×` per-case self-variance).
+- `bf16_sdpa_head_fp32` shifts probabilities by at most `0.001314`, confirming the spread originates
+  in the 48-layer 128-expert top-8 BF16 MoE thinker backbone rather than the joint schema head.
+
+### Current `main` (`ef00943a`) GB10 re-check (`c8f-omni-gpu-main2`, `--gpu` exclusive, `spark-b`)
+
+- Solo median of 5: case 0 `0.3765 s` (1.18× upstream), case 1 `0.4152 s` (1.24×), case 2 `0.4030 s`
+  (1.19×), case 3 `0.4933 s` (1.37×), case 4 `0.9770 s` (1.81×), case 5 `0.3583 s` (1.17×).
+- Joined batching (cases 0–3, 1,077 tokens): alone in turn `1.6702 s` (645 tok/s), one batch of 4
+  `0.8778 s` (1,227 tok/s — **1.90× faster than native alone**, **1.54× faster than upstream's
+  unbatched sum** `1.3534 s`), 1 then 3 `1.3992 s`; case 4 alone `0.9806 s` (1,294 tok/s).
+- Invariants: exact tokenization/spans, 12/12 top-1 decisions exact, zero cross-owner contamination
+  (altered peer moved own answers by `0.749325`), repeatability `<= 1.58e-8` across 8 compositions.
+
 ## Open items (P1b remains open)
 
-1. **BF16 MoE quality basis:** cases 1, 3, and 4 exceed the pre-registered `0.015` bound
-   (`0.0192`, `0.0609`, `0.0286`); measure upstream's own BF16 numerical spread (TF32/attention
-   variants) and/or diagnose any router/attention BF16 drift.
-2. **Solo BF16 MoE prefill speed:** native solo is 1.19–1.82× slower than upstream PyTorch
-   BF16 (though 1.55× faster batched at C4).
-3. **Multimodal encoders:** `thinker.visual.*` (DeepStack layers `[8, 16, 24]` into thinker
-   layers 0–2) and `thinker.audio_tower.*` (and video tracks) are not yet wired; `/v1/systemone`
-   honestly refuses `images`, `audio`, and `videos` with `400`.
+1. **BF16 MoE quality gate bound:** `bounds.json` (`0.015`) was pre-registered before upstream BF16
+   self-variance (`0.0701` overall; `0.0304`/`0.0494`/`0.0701` on cases 1/3/4) was measured. Needs
+   variance-derived bound approval / `DecisionApproval` entry in `src/runtime/approvals.cc`.
+2. **Solo BF16 MoE prefill speed:** native solo is 1.17–1.81× slower than upstream PyTorch BF16
+   (though 1.54× faster batched at C4); M3.7 BF16 MoE prefill optimization candidate.
+3. **Multimodal encoders:**
+   - `thinker.visual.*` (27-layer ViT, `hidden=1152`, `out=2048`, DeepStack `merger_list.{0..2}` at
+     blocks `[8, 16, 24]`): requires multi-export encoder contracts and per-layer residual injection
+     into thinker layers 0–2 inside `src/engine/` and `VisionLlm` (dropping DeepStack would be a
+     surrogate violation under D-128).
+   - `thinker.audio_tower.*` (32-layer AuT, 128-mel `WhisperFeatureExtractor`, chunked 3× Conv2d
+     stride 2 over 100-frame chunks, `d_model=1280`, windowed block-diagonal attention
+     `n_window_infer=800`, `proj1`/`proj2` → `2048`): injects only at `<|audio_pad|>` input
+     embeddings (no DeepStack), but requires AuT chunked-conv + windowed-attention components and an
+     audio path in `EngineDecision::Prepare` (`src/runtime/engine_pipeline.cc`).
+   - `/v1/systemone` continues to refuse `images`, `audio`, and `videos` honestly with HTTP `400`.
