@@ -26,6 +26,7 @@
 #include "format/encoding.h"
 #include "format/tensor_format.h"
 #include "spec/mappings/audio_conformer.h"
+#include "spec/mappings/audio_qwen_omni.h"
 #include "spec/mappings/breeze_tts.h"
 #include "spec/mappings/clef.h"
 #include "spec/mappings/dense.h"
@@ -1857,6 +1858,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::VisionRadioMapping(),     &mappings::VisionInklingMapping(),
       &mappings::VisionQwenOmniMapping(),
       &mappings::AudioClipMapping(),       &mappings::AudioGemma4Mapping(),
+      &mappings::AudioQwenOmniMapping(),
       &mappings::NemotronHMapping(),       &mappings::GptOssMapping(),
       &mappings::Mimo2Mapping(),           &mappings::Llama4Mapping(),
       &mappings::MuseGlimmerMapping(),     &mappings::Eagle3Mapping(),

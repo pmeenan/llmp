@@ -773,14 +773,18 @@ const SpatialOps kScale{ScaleShape, ScaleEmit, ScaleReference, 4};
 // it to every sequence alone, so neither grows with F (slice P6a-2e).
 constexpr std::array kMaskParams{OptionalInt("window", 0, 1 << 30, 0),
                                  OptionalInt("blocks", 0, 1 << 16, 0),
-                                 OptionalFlag("bidirectional")};
+                                 OptionalFlag("bidirectional"),
+                                 OptionalFlag("block_diagonal")};
 constexpr float kHidden = -1.0e30F;
 std::expected<SpatialShape, std::string> MaskShape(const Instance& in, SpatialShape s,
                                                    std::optional<SpatialShape> auxiliary) {
   const std::uint64_t blocks = U(in, "blocks");
   const bool bidirectional = in.params.Flag("bidirectional");
+  const bool block_diagonal = in.params.Flag("block_diagonal");
   if (bidirectional && blocks != 0)
     return std::unexpected("a bidirectional mask does not take blocks");
+  if (block_diagonal && (bidirectional || blocks != 0 || U(in, "window") == 0))
+    return std::unexpected("a block-diagonal mask requires window > 0 without bidirectional/blocks");
   const bool fits = blocks == 0 ? Sequence(s, 0)
                                 : (s.width == 1 || s.height == 1) && s.images == 1 &&
                                       SpatialElements(s) && s.width * s.height % blocks == 0;
@@ -788,6 +792,12 @@ std::expected<SpatialShape, std::string> MaskShape(const Instance& in, SpatialSh
   if (auxiliary || !fits || t == 0 || t > (1U << 24U) || !SpatialElements({2 * t, t, 1, 1}))
     return std::unexpected(blocks == 0 ? "a causal mask reads a sequence [T, 1, C]"
                                        : "a blocked causal mask reads whole blocks of rows");
+  if (block_diagonal) {
+    const std::uint64_t window = U(in, "window");
+    const std::uint64_t n_blocks = (t + window - 1) / window;
+    if (n_blocks > 12)
+      return std::unexpected("a block-diagonal mask exceeds its 12-block node budget");
+  }
   return SpatialShape{t, t, 1, 1};
 }
 std::uint64_t Seen(const Instance& in, std::uint64_t t) {
@@ -824,15 +834,38 @@ ir::TensorId BidirectionalRows(ir::Builder& b, std::uint64_t t, std::uint64_t wi
   return b.Cont(b.View(rows, ir::ShapeOf({t, t}),
                        {4, ((2 * t) - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
 }
+// Block-diagonal bidirectional attention mask (Qwen3-Omni AuT audio encoder):
+// key c of query p visible iff (p / window) == (c / window).
+ir::TensorId BlockDiagonalRows(ir::Builder& b, std::uint64_t t, std::uint64_t window) {
+  if (t <= window) return b.Fill(ir::ShapeOf({t, t}), 0.0F);
+  const std::uint64_t n_blocks = (t + window - 1) / window;
+  ir::TensorId mat{};
+  for (std::uint64_t idx = 0; idx < n_blocks; ++idx) {
+    const std::uint64_t start = idx * window;
+    const std::uint64_t len = std::min(window, t - start);
+    const std::uint64_t after = t - start - len;
+    ir::TensorId row = b.Fill(ir::ShapeOf({len}), 0.0F);
+    if (start > 0) row = b.Concat(b.Fill(ir::ShapeOf({start}), kHidden), row, 0);
+    if (after > 0) row = b.Concat(row, b.Fill(ir::ShapeOf({after}), kHidden), 0);
+    const ir::TensorId strip =
+        b.Repeat(b.Reshape(row, ir::ShapeOf({t, 1})), ir::ShapeOf({t, len}));
+    mat = idx == 0 ? strip : b.Concat(mat, strip, 1);
+  }
+  return mat;
+}
 std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
   auto out = MaskShape(f.instance, f.shape, std::nullopt);
   if (!out || !f.weights.empty() || f.auxiliary || f.carry)
     return std::unexpected("a causal mask's operands differ");
   auto& b = f.builder;
   const std::uint64_t t = out->width;
-  const ir::TensorId mat = f.instance.params.Flag("bidirectional")
-                               ? BidirectionalRows(b, t, U(f.instance, "window"))
-                               : CausalRows(b, t, Seen(f.instance, t));
+  ir::TensorId mat{};
+  if (f.instance.params.Flag("block_diagonal"))
+    mat = BlockDiagonalRows(b, t, U(f.instance, "window"));
+  else if (f.instance.params.Flag("bidirectional"))
+    mat = BidirectionalRows(b, t, U(f.instance, "window"));
+  else
+    mat = CausalRows(b, t, Seen(f.instance, t));
   return SpatialValue{b.Reshape(mat, ir::ShapeOf({t, t, 1, 1})), *out};
 }
 std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
@@ -842,6 +875,13 @@ std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
     return std::unexpected("a causal mask reference's operands differ");
   const std::uint64_t t = out->width;
   io.output.assign(t * t, kHidden);
+  if (io.instance.params.Flag("block_diagonal")) {
+    const std::uint64_t window = U(io.instance, "window");
+    for (std::uint64_t p = 0; p < t; ++p)
+      for (std::uint64_t c = 0; c < t; ++c)
+        if ((p / window) == (c / window)) io.output[c + (t * p)] = 0.0;
+    return {};
+  }
   if (io.instance.params.Flag("bidirectional")) {
     const std::uint64_t window = U(io.instance, "window");
     if (window == 0) {
@@ -861,9 +901,8 @@ std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
       if (c + seen > p) io.output[c + (t * p)] = 0.0;
   return {};
 }
-// Each causal block: three fills, two concats, reshape, repeat, view, cont;
-// then reshapes, repeats, the sum and its cont.
-const SpatialOps kMask{MaskShape, MaskEmit, MaskReference, 32};
+// Up to 12 blocks for block-diagonal masks (~7 nodes/block), or causal/bidirectional.
+const SpatialOps kMask{MaskShape, MaskEmit, MaskReference, 96};
 
 // -------------------------------------------------------------------- conv.1d
 

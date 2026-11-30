@@ -92,11 +92,14 @@ std::expected<AudioInput, std::string> AudioInputOf(const spec::Stage& stage) {
   }
   if (const spec::Param* p = c.Find("style")) {
     const auto* name = std::get_if<std::string>(&p->value);
-    if (name == nullptr ||
-        (*name != "gemma4" && *name != "whisper" && *name != "slaney_magnitude"))
-      return std::unexpected("audio.input's style is not gemma4, whisper or slaney_magnitude");
+    if (name == nullptr || (*name != "gemma4" && *name != "whisper" &&
+                            *name != "slaney_magnitude" && *name != "whisper_unpadded"))
+      return std::unexpected(
+          "audio.input's style is not gemma4, whisper, slaney_magnitude or whisper_unpadded");
     if (*name == "whisper")
       out.mel.style = chat::MelStyle::kWhisper;
+    else if (*name == "whisper_unpadded")
+      out.mel.style = chat::MelStyle::kWhisperUnpadded;
     else if (*name == "slaney_magnitude")
       out.mel.style = chat::MelStyle::kSlaneyMagnitude;
     else

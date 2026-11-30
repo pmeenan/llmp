@@ -436,22 +436,32 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
         "media rows placed by their grids are not implemented for this model: its steps place "
         "block keys by cell (QSA)");
   if (multi) {
+    // 2-D spatial media spans (images/video) carry a grid (grid_w x grid_h == rows).
+    // 1-D sequential media spans (audio: grid_w == 0 && grid_h == 0) advance all
+    // M-RoPE axes sequentially like text tokens, so they add no 2-D rotary grid.
+    std::size_t grid_count = 0;
     for (const PromptMedia& m : media) {
+      if (m.grid_w == 0 && m.grid_h == 0) continue;
       if (m.grid_w == 0 || m.grid_h == 0)
         return Error("this model places media rows by their grid, and a media span states none");
       if (std::uint64_t{m.grid_w} * m.grid_h != m.rows)
         return Error(std::format("a media span's grid {} x {} is not its {} rows", m.grid_w,
                                  m.grid_h, m.rows));
+      ++grid_count;
     }
-    constexpr std::uint64_t kAllocationMetadata = 64;
-    auto paid = model_.node_ref_.PrepayHost(
-        (std::uint64_t{media.size()} * sizeof(engine::RotaryGrid)) + kAllocationMetadata);
-    if (!paid) return Error(std::string(kMediaMetadataRefusal));
-    rotary_paid = std::move(*paid);
-    rotary.reserve(media.size());
-    for (const PromptMedia& m : media)
-      rotary.push_back({.first = m.first, .h = m.grid_h, .w = m.grid_w});
-    if (!engine::ValidRotary(rotary)) return Error("a media prompt's grids are not a rotary map");
+    if (grid_count > 0) {
+      constexpr std::uint64_t kAllocationMetadata = 64;
+      auto paid = model_.node_ref_.PrepayHost(
+          (std::uint64_t{grid_count} * sizeof(engine::RotaryGrid)) + kAllocationMetadata);
+      if (!paid) return Error(std::string(kMediaMetadataRefusal));
+      rotary_paid = std::move(*paid);
+      rotary.reserve(grid_count);
+      for (const PromptMedia& m : media) {
+        if (m.grid_w == 0 && m.grid_h == 0) continue;
+        rotary.push_back({.first = m.first, .h = m.grid_h, .w = m.grid_w});
+      }
+      if (!engine::ValidRotary(rotary)) return Error("a media prompt's grids are not a rotary map");
+    }
   }
   auto opened =
       model_.BeginPrompt(*this, tokens, stable_boundary, fresh, false, false, {}, prefix_boundary);

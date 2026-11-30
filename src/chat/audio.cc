@@ -365,7 +365,8 @@ std::shared_ptr<const WhisperMelPlan> GetWhisperMelPlan(const MelSpec& spec) {
 // Output layout: WHCN [frames, 1, bins, 1] (out[m * frames + t]).
 std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const float> samples,
                                                              const MelSpec& spec) {
-  const std::uint64_t n_samples = spec.window != 0 ? spec.window : samples.size();
+  const bool unpadded = spec.style == MelStyle::kWhisperUnpadded;
+  const std::uint64_t n_samples = (!unpadded && spec.window != 0) ? spec.window : samples.size();
   const std::uint64_t frames = n_samples / spec.hop;
   if (frames == 0) return std::vector<float>{};
   const std::size_t n_fft = spec.fft;
@@ -479,8 +480,12 @@ std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const flo
         mel += fb.weights[j] * power[fb.first + j];
       const double log_v = std::log10(std::max(mel, spec.mel_floor));
       max_val = std::max(max_val, log_v);
-      out[(std::size_t{m} * static_cast<std::size_t>(frames)) + static_cast<std::size_t>(t)] =
-          static_cast<float>(log_v);
+      const std::size_t dst_idx =
+          unpadded ? (static_cast<std::size_t>(t) * static_cast<std::size_t>(spec.bins)) +
+                         std::size_t{m}
+                   : (std::size_t{m} * static_cast<std::size_t>(frames)) +
+                         static_cast<std::size_t>(t);
+      out[dst_idx] = static_cast<float>(log_v);
     }
   }
 
@@ -714,7 +719,9 @@ std::expected<std::vector<float>, std::string> Resample(std::span<const float> s
 }
 
 std::expected<void, std::string> ValidateMelSpec(const MelSpec& s) {
-  const bool pow2_ok = s.style == MelStyle::kWhisper || (s.fft & (s.fft - 1)) == 0;
+  const bool is_whisper =
+      s.style == MelStyle::kWhisper || s.style == MelStyle::kWhisperUnpadded;
+  const bool pow2_ok = is_whisper || (s.fft & (s.fft - 1)) == 0;
   if (s.rate == 0 || s.bins == 0 || s.frame == 0 || s.hop == 0 || s.fft < 2 || s.fft < s.frame ||
       !pow2_ok || s.fft > (1U << 16U) || s.bins > 4096 || !(s.min_hz >= 0) ||
       !(s.max_hz > s.min_hz) || s.max_hz > s.rate / 2.0 || !(s.mel_floor > 0) ||
@@ -722,7 +729,7 @@ std::expected<void, std::string> ValidateMelSpec(const MelSpec& s) {
     return Bad("a log-mel front end outside its bounds");
   if (s.style == MelStyle::kSlaneyMagnitude && s.hop > s.fft)
     return Bad("slaney magnitude log-mel requires hop <= fft");
-  if (s.style == MelStyle::kWhisper) {
+  if (is_whisper) {
     // Bound 2D Cooley-Tukey twiddle tables: max(m_fac, n_fac) <= 1024 keeps
     // twiddle allocation <= 16 MiB and rejects large primes (e.g. 65521).
     std::size_t m_fac = 1;
@@ -748,6 +755,7 @@ std::vector<AudioWindow> AudioWindows(std::uint64_t samples, const MelSpec& spec
 }
 
 std::uint64_t MelFrames(std::uint64_t samples, const MelSpec& spec) {
+  if (spec.style == MelStyle::kWhisperUnpadded) return spec.hop != 0 ? samples / spec.hop : 0;
   if (spec.style == MelStyle::kWhisper) {
     const std::uint64_t n = spec.window != 0 ? spec.window : samples;
     return spec.hop != 0 ? n / spec.hop : 0;
@@ -766,7 +774,8 @@ std::uint64_t MelFrames(std::uint64_t samples, const MelSpec& spec) {
 std::expected<std::vector<float>, std::string> LogMelFeatures(std::span<const float> samples,
                                                               const MelSpec& spec) {
   if (auto ok = ValidateMelSpec(spec); !ok) return std::unexpected(ok.error());
-  if (spec.style == MelStyle::kWhisper) return WhisperLogMel(samples, spec);
+  if (spec.style == MelStyle::kWhisper || spec.style == MelStyle::kWhisperUnpadded)
+    return WhisperLogMel(samples, spec);
   if (spec.style == MelStyle::kSlaneyMagnitude) return SlaneyMagnitudeLogMel(samples, spec);
   const std::uint64_t frames = MelFrames(samples.size(), spec);
   const std::size_t bins = (spec.fft / 2) + 1;

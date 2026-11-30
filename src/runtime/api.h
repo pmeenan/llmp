@@ -283,6 +283,11 @@ struct SystemOneImage {
   std::vector<std::uint8_t> bytes;
 };
 
+struct SystemOneAudio {
+  std::string media_type;
+  std::vector<std::uint8_t> bytes;
+};
+
 struct SystemOneRequest {
   std::string model;
   // The state as sent: a string's text, or (state_json) a JSON value's
@@ -290,9 +295,11 @@ struct SystemOneRequest {
   std::string state;
   bool state_json = false;
   std::vector<SystemOneQuestion> questions;
-  // Its images in order (upstream's record places them after the system
-  // turn's STATE line, before the state); empty: a text record.
+  // Its images and audio clips in order (upstream's record places images then
+  // audio after the system turn's STATE line, before the state); empty: a text
+  // record.
   std::vector<SystemOneImage> images;
+  std::vector<SystemOneAudio> audio;
   std::vector<std::string> ignored;
 };
 

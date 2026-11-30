@@ -8080,19 +8080,30 @@ TEST(DecisionRecord, OptionsFollowUpstreamAndRefuseLevelsOnlyScores) {
   ASSERT_NE(omni_form, nullptr);
   EXPECT_EQ(omni_form->max_length, 64000U);
   EXPECT_TRUE(omni_form->media_after_each);
+  EXPECT_EQ(omni_form->audio_begin, "<|audio_start|>");
+  EXPECT_EQ(omni_form->audio_end, "<|audio_end|>");
+  EXPECT_EQ(omni_form->audio_after, "\n");
+  EXPECT_TRUE(form->audio_begin.empty());
 
-  // /v1/systemone refuses non-empty audio honestly rather than ignoring it.
+  // /v1/systemone parses base64 audio data URLs and refuses malformed/non-audio items.
   auto audio_empty = api::ParseSystemOneRequest(
       R"({"model":"m","state":"x","audio":[],"questions":{"q":{"type":"noul"}}})");
   EXPECT_TRUE(audio_empty.has_value());
+  EXPECT_TRUE(audio_empty->audio.empty());
   auto audio_null = api::ParseSystemOneRequest(
       R"({"model":"m","state":"x","audio":null,"questions":{"q":{"type":"noul"}}})");
   EXPECT_TRUE(audio_null.has_value());
   auto audio_present = api::ParseSystemOneRequest(
       R"({"model":"m","state":"x","audio":["data:audio/wav;base64,AAAA"],"questions":{"q":{"type":"noul"}}})");
-  ASSERT_FALSE(audio_present.has_value());
-  EXPECT_EQ(audio_present.error().status, 400);
-  EXPECT_EQ(audio_present.error().param, "audio");
+  ASSERT_TRUE(audio_present.has_value());
+  ASSERT_EQ(audio_present->audio.size(), 1U);
+  EXPECT_EQ(audio_present->audio[0].media_type, "audio/wav");
+  EXPECT_EQ(audio_present->audio[0].bytes.size(), 3U);
+  auto audio_bad = api::ParseSystemOneRequest(
+      R"({"model":"m","state":"x","audio":["data:image/png;base64,AAAA"],"questions":{"q":{"type":"noul"}}})");
+  ASSERT_FALSE(audio_bad.has_value());
+  EXPECT_EQ(audio_bad.error().status, 400);
+  EXPECT_EQ(audio_bad.error().param, "audio");
 }
 
 // Decisions to one model queued behind a running one join it as one batch

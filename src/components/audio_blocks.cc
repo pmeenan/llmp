@@ -79,7 +79,8 @@ std::uint64_t U(const Instance& in, std::string_view name) {
 // ---------------------------------------------------------------- audio.input
 
 constexpr std::array<std::string_view, 2> kWraps{"window", "clip"};
-constexpr std::array<std::string_view, 3> kStyles{"gemma4", "whisper", "slaney_magnitude"};
+constexpr std::array<std::string_view, 4> kStyles{"gemma4", "whisper", "slaney_magnitude",
+                                                  "whisper_unpadded"};
 constexpr std::array kInputParams{
     Int("bins", 1, 4096),
     Int("rate", 1, 1 << 20),
@@ -528,11 +529,249 @@ const SpatialOps kRelative{.infer_shape = RelativeShape,
                            .max_nodes = 64,
                            .temporary_values = RelativeTemporaries};
 
+// ---------------------------------------------------------------- audio.chunk
+
+constexpr std::array kChunkParams{Int("chunk_len", 1, 65536)};
+std::expected<SpatialShape, std::string> ChunkShape(const Instance& in, SpatialShape s,
+                                                    std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(s) || s.channels != 1 || s.images != 1 || s.width == 0 ||
+      s.height == 0)
+    return std::unexpected("audio.chunk takes one log-mel spectrogram [bins, frames, 1, 1]");
+  const std::uint64_t chunk_len = U(in, "chunk_len");
+  const std::uint64_t chunks = (s.height + chunk_len - 1) / chunk_len;
+  const std::uint64_t chunk_w = std::min(s.height, chunk_len);
+  SpatialShape out{chunk_w, s.width, 1, chunks};
+  if (!SpatialElements(out)) return std::unexpected("audio.chunk output exceeds spatial bounds");
+  return out;
+}
+std::expected<SpatialValue, std::string> ChunkEmit(SpatialFragment& f) {
+  auto out = ChunkShape(f.instance, f.shape, std::nullopt);
+  if (!out || !f.weights.empty() || f.auxiliary || f.carry)
+    return std::unexpected("audio.chunk operands differ");
+  auto& b = f.builder;
+  const std::uint64_t bins = f.shape.width;
+  const std::uint64_t frames = f.shape.height;
+  const std::uint64_t chunk_len = U(f.instance, "chunk_len");
+  // [bins, frames, 1, 1] -> [frames, bins] (time fastest, freq second).
+  auto x = b.Cont(b.Transpose(b.Reshape(b.Cont(f.input), ir::ShapeOf({bins, frames}))));
+  if (out->images == 1) {
+    return SpatialValue{b.Reshape(x, ir::ShapeOf({frames, bins, 1, 1})), *out};
+  }
+  const std::uint64_t padded = out->images * chunk_len;
+  if (padded > frames) {
+    ir::PadParams p{};
+    p.hi = {static_cast<std::uint32_t>(padded - frames), 0, 0, 0};
+    x = b.Pad(x, p);
+  }
+  // [padded, bins] -> [chunk_len, chunks, bins, 1] -> [chunk_len, bins, 1, chunks].
+  const auto split = b.Reshape(x, ir::ShapeOf({chunk_len, out->images, bins, 1}));
+  return SpatialValue{b.Cont(b.Permute(split, {0, 3, 1, 2})), *out};
+}
+std::expected<void, std::string> ChunkReference(SpatialRefIO& io) {
+  auto out = ChunkShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto in_elems = SpatialElements(io.shape);
+  const auto out_elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !in_elems || !out_elems || io.input.size() != *in_elems || !io.kernel.empty() ||
+      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("audio.chunk reference operands differ");
+  const std::uint64_t bins = io.shape.width;
+  const std::uint64_t frames = io.shape.height;
+  const std::uint64_t chunk_w = out->width;
+  io.output.assign(static_cast<std::size_t>(*out_elems), 0.0);
+  for (std::uint64_t c = 0; c < out->images; ++c) {
+    for (std::uint64_t f = 0; f < bins; ++f) {
+      for (std::uint64_t t = 0; t < chunk_w; ++t) {
+        const std::uint64_t src_t = (c * chunk_w) + t;
+        if (src_t < frames) {
+          io.output[t + (chunk_w * (f + (bins * c)))] = io.input[f + (bins * src_t)];
+        }
+      }
+    }
+  }
+  return {};
+}
+const SpatialOps kChunk{ChunkShape, ChunkEmit, ChunkReference, 12};
+
+// -------------------------------------------------------------- audio.unchunk
+
+constexpr std::array kUnchunkParams{Int("chunk_len", 1, 65536), Int("stride", 1, 64)};
+std::expected<SpatialShape, std::string> UnchunkShape(const Instance& in, SpatialShape s,
+                                                      std::optional<SpatialShape> auxiliary) {
+  if (!auxiliary || !SpatialElements(s) || !SpatialElements(*auxiliary) ||
+      auxiliary->channels != 1 || auxiliary->images != 1 || auxiliary->height == 0 ||
+      s.images == 0 || s.width == 0 || s.height == 0 || s.channels == 0)
+    return std::unexpected(
+        "audio.unchunk takes chunked conv features [T_out, F_out, C, chunks] and audio.input");
+  const std::uint64_t chunk_len = U(in, "chunk_len");
+  const std::uint64_t stride = U(in, "stride");
+  const std::uint64_t orig_frames = auxiliary->height;
+  const std::uint64_t expected_chunks = (orig_frames + chunk_len - 1) / chunk_len;
+  const std::uint64_t chunk_out = ((chunk_len - 1) / stride) + 1;
+  const std::uint64_t rem = orig_frames % chunk_len;
+  const std::uint64_t rem_out = rem == 0 ? 0 : ((rem - 1) / stride) + 1;
+  const std::uint64_t expected_w = orig_frames >= chunk_len ? chunk_out : rem_out;
+  if (s.images != expected_chunks || s.width != expected_w)
+    return std::unexpected("audio.unchunk chunk count or width disagrees with audio.input");
+  const std::uint64_t total_valid = ((orig_frames / chunk_len) * chunk_out) + rem_out;
+  if (total_valid == 0 || total_valid > s.images * s.width)
+    return std::unexpected("audio.unchunk valid length out of range");
+  SpatialShape out{total_valid, 1, s.height * s.channels, 1};
+  if (!SpatialElements(out)) return std::unexpected("audio.unchunk output exceeds spatial bounds");
+  return out;
+}
+std::expected<SpatialValue, std::string> UnchunkEmit(SpatialFragment& f) {
+  auto out = UnchunkShape(f.instance, f.shape,
+                          f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty() || !f.auxiliary || f.carry)
+    return std::unexpected("audio.unchunk operands differ");
+  auto& b = f.builder;
+  const auto [t_out, f_out, ch, chunks] = f.shape;
+  const std::uint64_t total_valid = out->width;
+  const std::uint64_t total_ch = out->channels;
+  // [t_out, f_out, ch, chunks] -> [t_out, chunks, f_out, ch] -> [chunks*t_out, 1, f_out*ch, 1].
+  // Memory order has f_out inner and ch outer (ch_idx * f_out + f_idx), matching PyTorch's
+  // permute(0, 3, 1, 2).reshape(b, t, c * f).
+  auto x = b.Reshape(b.Cont(b.Permute(f.input, {0, 2, 3, 1})),
+                     ir::ShapeOf({chunks * t_out, 1, total_ch, 1}));
+  if (total_valid < chunks * t_out) {
+    const std::uint64_t stride_c = chunks * t_out * 4;
+    x = b.Cont(b.View(x, ir::ShapeOf({total_valid, 1, total_ch, 1}),
+                      {4, stride_c, stride_c, stride_c * total_ch}, 0));
+  }
+  return SpatialValue{x, *out};
+}
+std::expected<void, std::string> UnchunkReference(SpatialRefIO& io) {
+  auto out = UnchunkShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto in_elems = SpatialElements(io.shape);
+  const auto out_elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !in_elems || !out_elems || io.input.size() != *in_elems || !io.kernel.empty() ||
+      !io.bias.empty() || !io.carry.empty())
+    return std::unexpected("audio.unchunk reference operands differ");
+  const auto [t_out, f_out, ch, chunks] = io.shape;
+  const std::uint64_t total_valid = out->width;
+  io.output.resize(static_cast<std::size_t>(*out_elems));
+  for (std::uint64_t pos = 0; pos < total_valid; ++pos) {
+    const std::uint64_t b_idx = pos / t_out;
+    const std::uint64_t t_idx = pos % t_out;
+    for (std::uint64_t c_idx = 0; c_idx < ch; ++c_idx) {
+      for (std::uint64_t f_idx = 0; f_idx < f_out; ++f_idx) {
+        const std::uint64_t dst_ch = (c_idx * f_out) + f_idx;
+        io.output[pos + (total_valid * dst_ch)] =
+            io.input[t_idx + (t_out * (f_idx + (f_out * (c_idx + (ch * b_idx)))))];
+      }
+    }
+  }
+  return {};
+}
+const SpatialOps kUnchunk{UnchunkShape, UnchunkEmit, UnchunkReference, 10};
+
+// --------------------------------------------------------- embedding.sinusoid
+
+constexpr std::array kSinusoidParams{
+    Int("channels", 2, 65536),
+    ParamSpec{.name = "timescale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1.0,
+              .most = 1.0e9,
+              .fallback = 10000.0},
+    ParamSpec{.name = "period",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 65536,
+              .fallback = 0},
+};
+std::expected<SpatialShape, std::string> SinusoidShape(const Instance& in, SpatialShape s,
+                                                       std::optional<SpatialShape> auxiliary) {
+  const std::uint64_t ch = U(in, "channels");
+  if (auxiliary || !SpatialElements(s) || s.height != 1 || s.images != 1 || s.width == 0 ||
+      ch % 2 != 0 || s.channels != ch)
+    return std::unexpected(
+        "embedding.sinusoid takes [T, 1, channels, 1] with even channels");
+  return s;
+}
+std::expected<SpatialValue, std::string> SinusoidEmit(SpatialFragment& f) {
+  auto out = SinusoidShape(f.instance, f.shape, std::nullopt);
+  if (!out || !f.weights.empty() || f.auxiliary || f.carry)
+    return std::unexpected("embedding.sinusoid operands differ");
+  auto& b = f.builder;
+  const std::uint64_t t = out->width;
+  const std::uint64_t ch = out->channels;
+  const std::uint64_t half = ch / 2;
+  const std::uint64_t period = U(f.instance, "period");
+  const std::uint64_t p = (period > 0 && period < t) ? period : t;
+  const double increment = std::log(f.instance.params.Real("timescale")) /
+                           static_cast<double>(std::max<std::uint64_t>(half - 1, 1));
+  const auto lanes = Iota(b, std::max(half, p));
+  const auto inv = b.Unary(b.Scale(First(b, lanes, half), static_cast<float>(-increment)),
+                           ir::UnaryFn::kExp);
+  const auto pos = First(b, lanes, p);
+  const auto grid = ir::ShapeOf({p, half});
+  const auto scaled = b.Mul(b.Repeat(b.Reshape(pos, ir::ShapeOf({p, 1})), grid),
+                            b.Repeat(b.Reshape(inv, ir::ShapeOf({1, half})), grid));
+  // [p, ch]: sin in channels 0..half-1, cos in channels half..ch-1.
+  auto table = b.Concat(b.Unary(scaled, ir::UnaryFn::kSin), b.Unary(scaled, ir::UnaryFn::kCos), 1);
+  if (p < t) {
+    const std::uint64_t reps = (t + p - 1) / p;
+    table = b.Reshape(b.Repeat(b.Reshape(table, ir::ShapeOf({p, 1, ch})),
+                               ir::ShapeOf({p, reps, ch})),
+                      ir::ShapeOf({p * reps, ch}));
+    if (p * reps > t) {
+      const std::uint64_t stride = p * reps * 4;
+      table = b.Cont(b.View(table, ir::ShapeOf({t, ch}), {4, stride, stride * ch, stride * ch}, 0));
+    }
+  }
+  const auto emb = b.Reshape(table, ir::ShapeOf({t, 1, ch, 1}));
+  return SpatialValue{b.Add(f.input, emb), *out};
+}
+std::expected<void, std::string> SinusoidReference(SpatialRefIO& io) {
+  auto out = SinusoidShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto elems = SpatialElements(io.shape);
+  if (!out || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("embedding.sinusoid reference operands differ");
+  const std::uint64_t t = out->width;
+  const std::uint64_t ch = out->channels;
+  const std::uint64_t half = ch / 2;
+  const std::uint64_t period = U(io.instance, "period");
+  const double increment = std::log(io.instance.params.Real("timescale")) /
+                           static_cast<double>(std::max<std::uint64_t>(half - 1, 1));
+  io.output.resize(io.input.size());
+  for (std::uint64_t i = 0; i < t; ++i) {
+    const std::uint64_t p = period > 0 ? (i % period) : i;
+    for (std::uint64_t c = 0; c < half; ++c) {
+      const double angle = static_cast<double>(p) * std::exp(-static_cast<double>(c) * increment);
+      io.output[i + (t * c)] = io.input[i + (t * c)] + std::sin(angle);
+      io.output[i + (t * (half + c))] = io.input[i + (t * (half + c))] + std::cos(angle);
+    }
+  }
+  return {};
+}
+const SpatialOps kSinusoid{SinusoidShape, SinusoidEmit, SinusoidReference, 64};
+
 }  // namespace
 
 const ComponentDef& AudioInput() {
   static const ComponentDef def{
       .kind = "audio.input", .params = kInputParams, .shapes = NoRoles, .spatial = &kInput};
+  return def;
+}
+const ComponentDef& AudioChunk() {
+  static const ComponentDef def{
+      .kind = "audio.chunk", .params = kChunkParams, .shapes = NoRoles, .spatial = &kChunk};
+  return def;
+}
+const ComponentDef& AudioUnchunk() {
+  static const ComponentDef def{
+      .kind = "audio.unchunk", .params = kUnchunkParams, .shapes = NoRoles, .spatial = &kUnchunk};
+  return def;
+}
+const ComponentDef& EmbeddingSinusoid() {
+  static const ComponentDef def{.kind = "embedding.sinusoid",
+                                .params = kSinusoidParams,
+                                .shapes = NoRoles,
+                                .spatial = &kSinusoid};
   return def;
 }
 const ComponentDef& FoldChannels() {

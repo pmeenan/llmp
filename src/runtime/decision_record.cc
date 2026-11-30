@@ -226,7 +226,8 @@ std::string RenderPythonJson(json::Value value) {
 std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
     const tokenizer::Tokenizer& tokenizer, const spec::DecisionTemplate& form,
     const api::SystemOneRequest& request, std::uint32_t max_length,
-    std::span<const std::uint32_t> image_rows) {
+    std::span<const std::uint32_t> image_rows,
+    std::span<const std::vector<std::uint32_t>> audio_rows) {
   const tokenizer::EncodeOptions options{.special = tokenizer::SpecialTokens::kParse,
                                          .max_bytes = std::size_t{1} << 30U,
                                          .max_tokens = std::size_t{1} << 30U};
@@ -323,6 +324,38 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
       if (form.media_after_each) append(form.media_after, prefix);
     }
     if (!form.media_after_each) append(form.media_after, prefix);
+  }
+  if (audio_rows.size() != request.audio.size())
+    return Bad("the request's audio clips and their rows differ", "audio");
+  if (!audio_rows.empty()) {
+    if (form.audio_begin.empty())
+      return Bad("this decision model's record takes no audio", "audio");
+    std::vector<std::int32_t> begin;
+    std::vector<std::int32_t> end;
+    append(form.audio_begin, begin);
+    append(form.audio_end, end);
+    if (failed) return std::unexpected(std::move(*failed));
+    if (begin.size() != 1) return Bad("the record's audio placeholder is not one token", "audio");
+    for (const auto& clip_spans : audio_rows) {
+      if (clip_spans.empty()) return Bad("an audio clip takes no rows", "audio");
+      std::uint64_t clip_total = 0;
+      for (const std::uint32_t rows : clip_spans) {
+        if (rows == 0) return Bad("an audio span takes no rows", "audio");
+        clip_total += rows;
+      }
+      if (prefix.size() + begin.size() + end.size() + clip_total > max_length)
+        return Bad(std::format("an audio clip's {} rows exceed the record's {} tokens", clip_total,
+                               max_length),
+                   "audio");
+      prefix.insert(prefix.end(), begin.begin(), begin.end());
+      for (const std::uint32_t rows : clip_spans) {
+        record.media_first.push_back(static_cast<std::uint32_t>(prefix.size()));
+        record.media_rows.push_back(rows);
+        prefix.insert(prefix.end(), rows, begin.front());
+      }
+      prefix.insert(prefix.end(), end.begin(), end.end());
+      append(form.audio_after, prefix);
+    }
   }
   if (request.state_json) {
     std::string rendered;

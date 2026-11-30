@@ -455,6 +455,14 @@ TEST(DecisionHeadTest, Qwen3OmniMoeMappingAndClefOmniTemplateValidate) {
   EXPECT_EQ(omni_form->media_begin, "<|vision_start|>");
   EXPECT_EQ(omni_form->media_end, "<|vision_end|>");
   EXPECT_EQ(omni_form->media_after, "\n");
+  EXPECT_EQ(omni_form->audio_begin, "<|audio_start|>");
+  EXPECT_EQ(omni_form->audio_end, "<|audio_end|>");
+  EXPECT_EQ(omni_form->audio_after, "\n");
+
+  const auto* audio_mapping = sp::FindMapping("qwen3_omni_audio");
+  ASSERT_NE(audio_mapping, nullptr);
+  EXPECT_EQ(audio_mapping->architecture, "qwen3_omni_audio");
+  EXPECT_EQ(audio_mapping->stage, "audio");
 }
 
 TEST(DecisionHeadTest, RealClefOmniCheckpointNormalizesAndReadsDecisionHead) {

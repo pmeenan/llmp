@@ -56,6 +56,12 @@ struct DecisionTemplate {
   // rows in the same texts.
   std::string_view media_begin, media_end, media_after;
   bool media_after_each = false;
+  // A record's audio clips (upstream's AUDIO_PLACEHOLDER * n, its processor
+  // expanding each placeholder to the clip's audio encoder rows): after any
+  // images, before the state, each clip's rows between audio_begin and
+  // audio_end followed by audio_after. Empty audio_begin: the record takes
+  // no audio.
+  std::string_view audio_begin{}, audio_end{}, audio_after{};
   // noul's default criteria (overridden by a request's)
   std::string_view noul_true, noul_false;
   // encode_record's max_length (systemone()'s default): a record is at

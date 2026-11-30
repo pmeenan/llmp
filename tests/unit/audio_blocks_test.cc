@@ -218,5 +218,35 @@ TEST(AudioBlocks, ReluActivation) {
            .owners = {{3, 2, 2, 1}, {5, 1, 1, 1}}});
 }
 
+TEST(AudioBlocks, AudioChunkSplitsAndPadsSpectrogram) {
+  // Single chunk (frames <= chunk_len) and multi-chunk with right-padding.
+  RunCase({.name = "audio.chunk",
+           .component = {.kind = "audio.chunk",
+                         .params = {{"chunk_len", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{6, 3, 1, 1}, {6, 10, 1, 1}}});
+}
+
+TEST(AudioBlocks, SinusoidEmbeddingWithAndWithoutPeriod) {
+  RunCase({.name = "embedding.sinusoid",
+           .component = {.kind = "embedding.sinusoid",
+                         .params = {{"channels", std::int64_t{8}},
+                                    {"period", std::int64_t{5}},
+                                    {"timescale", 10000.0}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 1, 8, 1}, {13, 1, 8, 1}}});
+}
+
+TEST(AudioBlocks, BlockDiagonalMaskPartitionsSequence) {
+  RunCase({.name = "mask.causal",
+           .component = {.kind = "mask.causal",
+                         .params = {{"block_diagonal", true}, {"window", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 1, 2, 1}, {10, 1, 2, 1}}});
+}
+
 }  // namespace
 }  // namespace llmp::components

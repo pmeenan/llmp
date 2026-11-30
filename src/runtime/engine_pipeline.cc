@@ -2176,19 +2176,21 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
   // upstream's max_length, within what the token stage holds.
   const auto context = static_cast<std::uint32_t>(std::min<std::uint64_t>(
       form->max_length, std::max<std::uint64_t>(token()->usable_context(), 1)));
-  const auto refused = [](std::string message) {
+  const auto refused = [](std::string message, std::string param = "images") {
     auto e = DecisionFailure(400, std::move(message), "invalid_request_error");
-    e.param = "images";
+    e.param = std::move(param);
     return std::unexpected(std::move(e));
   };
   // Each image's rows from its header (upstream's processor fits it to its
-  // grid; the native fit is the encoder's image.input contract), so the
-  // record's length is known before any pixel is decoded.
+  // grid; the native fit is the encoder's image.input contract), and each
+  // audio clip's window spans from its header (PlanAudio), so the record's
+  // length is known before any pixel or sample is decoded.
   const VisionLlm* vision = nullptr;
+  if (!request.images.empty() || !request.audio.empty())
+    vision = dynamic_cast<const VisionLlm*>(token());
   std::vector<std::uint32_t> image_rows;
   std::vector<chat::ImageShape> shapes;
   if (!request.images.empty()) {
-    vision = dynamic_cast<const VisionLlm*>(token());
     if (vision == nullptr || vision->image() == nullptr)
       return refused(std::format(
           "model '{}' takes no images (its entry configures no vision encoder)", name()));
@@ -2207,53 +2209,121 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
       image_rows.push_back(*rows);
     }
   }
-  auto record = EncodeDecisionRecord(token()->tokenizer(), *form, request, context, image_rows);
+  std::vector<AudioPlan> audio_plans;
+  std::vector<std::vector<std::uint32_t>> audio_rows;
+  if (!request.audio.empty()) {
+    if (vision == nullptr || vision->audio() == nullptr)
+      return refused(std::format(
+                         "model '{}' takes no audio (its entry configures no audio encoder)",
+                         name()),
+                     "audio");
+    if (form->audio_begin.empty() || vision->audio()->begin != form->audio_begin ||
+        vision->audio()->end != form->audio_end)
+      return refused(
+          std::format("model '{}': its encoder wraps audio in other texts than its record's",
+                      name()),
+          "audio");
+    audio_plans.reserve(request.audio.size());
+    audio_rows.reserve(request.audio.size());
+    for (std::size_t i = 0; i < request.audio.size(); ++i) {
+      auto plan = PlanAudio(*vision->audio(), request.audio[i].bytes);
+      if (!plan) return refused(std::format("audio[{}]: {}", i, plan.error()), "audio");
+      std::vector<std::uint32_t> clip_rows;
+      clip_rows.reserve(plan->spans.size());
+      for (const auto& span : plan->spans) clip_rows.push_back(span.rows);
+      audio_plans.push_back(std::move(*plan));
+      audio_rows.push_back(std::move(clip_rows));
+    }
+  }
+  auto record =
+      EncodeDecisionRecord(token()->tokenizer(), *form, request, context, image_rows, audio_rows);
   if (!record) return std::unexpected(record.error());
   auto need =
       components::DecisionNeeds(static_cast<std::uint32_t>(record->tokens.size()), record->spans);
   if (!need) return std::unexpected(DecisionFailure(400, need.error(), "invalid_request_error"));
   Prepared out{.record = std::move(*record), .need = *need};
   if (vision == nullptr) return out;
-  // What the images hold while the batch runs: each one's fitted pixels and
-  // its encoded rows; and while each decodes, its decode's own peak.
-  const auto& contract = *vision->image();
+  // What the images and audio clips hold while the batch runs: each item's
+  // fitted features and encoded rows; and while each decodes, its decode peak.
   std::uint64_t held = 0;
-  for (std::size_t i = 0; i < shapes.size(); ++i) {
-    auto fitted = chat::FitSizeOf(shapes[i].width, shapes[i].height, contract.input);
-    if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
-    const std::uint64_t each = (((((std::uint64_t{fitted->width} * fitted->height) * 3) +
-                                  (std::uint64_t{image_rows[i]} * contract.width)) *
-                                 sizeof(float)) +
-                                sizeof(VisionImage));
-    if (__builtin_add_overflow(held, each, &held))
-      return std::unexpected(
-          DecisionFailure(413, "the request's images exceed memory", "invalid_request_error"));
+  if (!shapes.empty()) {
+    const auto& contract = *vision->image();
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+      auto fitted = chat::FitSizeOf(shapes[i].width, shapes[i].height, contract.input);
+      if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
+      const std::uint64_t each = (((((std::uint64_t{fitted->width} * fitted->height) * 3) +
+                                    (std::uint64_t{image_rows[i]} * contract.width)) *
+                                   sizeof(float)) +
+                                  sizeof(VisionImage));
+      if (__builtin_add_overflow(held, each, &held))
+        return std::unexpected(
+            DecisionFailure(413, "the request's images exceed memory", "invalid_request_error"));
+    }
   }
-  if (memory != nullptr) {
+  if (!audio_plans.empty()) {
+    const auto& contract = *vision->audio();
+    const auto bins = contract.audio_input.mel.bins;
+    for (const auto& plan : audio_plans) {
+      for (const auto& span : plan.spans) {
+        const std::uint64_t each =
+            ((((std::uint64_t{span.frames} * bins) + (std::uint64_t{span.rows} * contract.width)) *
+              sizeof(float)) +
+             sizeof(VisionImage));
+        if (__builtin_add_overflow(held, each, &held))
+          return std::unexpected(
+              DecisionFailure(413, "the request's audio exceeds memory", "invalid_request_error"));
+      }
+    }
+  }
+  if (memory != nullptr && held > 0) {
     auto charge = std::make_shared<MemoryCharge>();
     if (!charge->Add(*memory, held))
-      return std::unexpected(api::MemoryRefusal(*memory, held, "the request's images"));
+      return std::unexpected(api::MemoryRefusal(
+          *memory, held, request.images.empty() ? "the request's audio" : "the request's images"));
     out.charge = std::move(charge);
   }
-  for (std::size_t i = 0; i < request.images.size(); ++i) {
-    const auto& bytes = request.images[i].bytes;
-    auto plan =
-        chat::PlanImageDecode(bytes,
-                              {.max_bytes = bytes.size(),
-                               .max_pixels = std::numeric_limits<std::uint64_t>::max(),
-                               .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
-                              DecodeOptionsOf(contract, shapes[i].width, shapes[i].height));
-    if (!plan) return refused(std::format("images[{}]: {}", i, plan.error()));
+  std::size_t media_idx = 0;
+  if (!request.images.empty()) {
+    const auto& contract = *vision->image();
+    for (std::size_t i = 0; i < request.images.size(); ++i) {
+      const auto& bytes = request.images[i].bytes;
+      auto plan =
+          chat::PlanImageDecode(bytes,
+                                {.max_bytes = bytes.size(),
+                                 .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+                                 .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
+                                DecodeOptionsOf(contract, shapes[i].width, shapes[i].height));
+      if (!plan) return refused(std::format("images[{}]: {}", i, plan.error()));
+      MemoryCharge decode;
+      if (memory != nullptr && !decode.Add(*memory, plan->peak_bytes))
+        return std::unexpected(api::MemoryRefusal(*memory, plan->peak_bytes, "decoding an image"));
+      auto fitted = vision->Fit(bytes, {.max_bytes = bytes.size(),
+                                        .max_pixels = std::uint64_t{plan->width} * plan->height,
+                                        .max_decode_bytes = plan->peak_bytes});
+      if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
+      if (fitted->rows != out.record.media_rows[media_idx++])
+        return std::unexpected(
+            DecisionFailure(500, "an image's fit differs from its header's rows"));
+      out.images.push_back(std::make_shared<const VisionImage>(std::move(*fitted)));
+    }
+  }
+  for (std::size_t i = 0; i < request.audio.size(); ++i) {
+    const auto& plan = audio_plans[i];
+    const std::uint64_t pcm_peak =
+        (std::max<std::uint64_t>(plan.header.frames, plan.samples) * sizeof(float)) +
+        (plan.samples * sizeof(float));
     MemoryCharge decode;
-    if (memory != nullptr && !decode.Add(*memory, plan->peak_bytes))
-      return std::unexpected(api::MemoryRefusal(*memory, plan->peak_bytes, "decoding an image"));
-    auto fitted = vision->Fit(bytes, {.max_bytes = bytes.size(),
-                                      .max_pixels = std::uint64_t{plan->width} * plan->height,
-                                      .max_decode_bytes = plan->peak_bytes});
-    if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
-    if (fitted->rows != out.record.media_rows[i])
-      return std::unexpected(DecisionFailure(500, "an image's fit differs from its header's rows"));
-    out.images.push_back(std::make_shared<const VisionImage>(std::move(*fitted)));
+    if (memory != nullptr && !decode.Add(*memory, pcm_peak))
+      return std::unexpected(api::MemoryRefusal(*memory, pcm_peak, "decoding an audio clip"));
+    auto fitted = vision->FitAudio(request.audio[i].bytes, plan);
+    if (!fitted) return refused(std::format("audio[{}]: {}", i, fitted.error()), "audio");
+    for (auto& span : *fitted) {
+      if (media_idx >= out.record.media_rows.size() ||
+          span.rows != out.record.media_rows[media_idx++])
+        return std::unexpected(
+            DecisionFailure(500, "an audio span's fit differs from its plan's rows"));
+      out.images.push_back(std::make_shared<const VisionImage>(std::move(span)));
+    }
   }
   return out;
 }

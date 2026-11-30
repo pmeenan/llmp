@@ -59,10 +59,13 @@ std::expected<std::vector<DecisionOption>, api::Error> DecisionOptions(
 // `image_rows`: each of the request's images' encoder rows, in order (its
 // fit's), which upstream counts among the fixed parts; refused when the
 // template takes no images.
+// `audio_rows`: each of the request's audio clips' window-span row counts,
+// in order; refused when the template takes no audio.
 std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
     const tokenizer::Tokenizer& tokenizer, const spec::DecisionTemplate& form,
     const api::SystemOneRequest& request, std::uint32_t max_length,
-    std::span<const std::uint32_t> image_rows = {});
+    std::span<const std::uint32_t> image_rows = {},
+    std::span<const std::vector<std::uint32_t>> audio_rows = {});
 
 // The answers of every question from its options' logits (the record's
 // order): each question's softmax; noul P(true); choice the argmax and

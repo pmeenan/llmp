@@ -371,4 +371,161 @@ TEST_F(AudioEncoderGpu, AWindowDoesNotDependOnItsBatchPeer) {
       << "a window's rows moved with its batch peer";
 }
 
+// Qwen3-Omni AuT audio encoder (`qwen3_omni_audio`, Clef-Omni) GPU Q-gate
+// against upstream PyTorch (`Qwen3OmniMoeAudioEncoder`), driven by env vars:
+//   LLMP_QWEN3_OMNI_AUDIO_STORE: artifact store holding the imported tower
+//   LLMP_QWEN3_OMNI_AUDIO_ID:    64-hex artifact ID of the audio tower
+//   LLMP_QWEN3_OMNI_AUDIO_WAV:   path to a real WAV clip
+//   LLMP_QWEN3_OMNI_AUDIO_REF:   optional path to raw F32 [rows, 2048] PyTorch ref
+TEST(Qwen3OmniAudioGpu, MatchesUpstreamPyTorchAudioTower) {
+  const char* store_env = std::getenv("LLMP_QWEN3_OMNI_AUDIO_STORE");
+  const char* id_env = std::getenv("LLMP_QWEN3_OMNI_AUDIO_ID");
+  const char* wav_env = std::getenv("LLMP_QWEN3_OMNI_AUDIO_WAV");
+  if (store_env == nullptr || id_env == nullptr || wav_env == nullptr) {
+    GTEST_SKIP() << "set LLMP_QWEN3_OMNI_AUDIO_{STORE,ID,WAV} to run Qwen3-Omni AuT GPU Q-gate";
+  }
+  const fs::path store(store_env);
+  const std::string id(id_env);
+  auto artifact = rt::OpenInstalled(store, id);
+  ASSERT_TRUE(artifact) << artifact.error();
+  auto stored = sp::StoredSpec(*artifact);
+  ASSERT_TRUE(stored) << stored.error();
+  ASSERT_EQ(stored->stages.size(), 1U);
+  const sp::Stage stage = stored->stages.front();
+  ASSERT_EQ(stage.role, sp::StageRole::kEncoder);
+  auto contract = rt::AudioInputOf(stage);
+  ASSERT_TRUE(contract) << contract.error();
+  EXPECT_EQ(contract->mel.style, chat::MelStyle::kWhisperUnpadded);
+  EXPECT_EQ(contract->media_begin, "<|audio_start|>");
+  EXPECT_EQ(contract->media_end, "<|audio_end|>");
+
+  // Read WAV bytes, decode, resample to 16 kHz, compute unpadded Whisper log-mel.
+  std::unique_ptr<std::FILE, CloseFile> wf(std::fopen(wav_env, "rb"));
+  ASSERT_NE(wf, nullptr) << "cannot open " << wav_env;
+  std::vector<std::uint8_t> wav_bytes;
+  std::array<std::uint8_t, 65536> buf{};
+  while (const auto n = std::fread(buf.data(), 1, buf.size(), wf.get()))
+    wav_bytes.insert(wav_bytes.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
+  auto decoded = chat::DecodeAudio(wav_bytes);
+  ASSERT_TRUE(decoded) << decoded.error();
+  auto resampled = chat::Resample(decoded->mono, decoded->header.rate, contract->mel.rate);
+  ASSERT_TRUE(resampled) << resampled.error();
+  auto features = chat::LogMelFeatures(*resampled, contract->mel);
+  ASSERT_TRUE(features) << features.error();
+  const std::size_t frames = features->size() / contract->mel.bins;
+  std::printf("qwen3_omni_audio: wav=%s rate=%u->%u samples=%zu frames=%zu\n", wav_env,
+              decoded->header.rate, contract->mel.rate, resampled->size(), frames);
+
+  // Compose the standalone encoder stage in a temporary scratch store.
+  const char* base = std::getenv("LLMP_TEST_SCRATCH");
+  const fs::path root = base != nullptr ? base : ::testing::TempDir();
+  std::error_code ec;
+  fs::create_directories(root, ec);
+  std::string tmp_name = (root / "qwen3-omni-aut-XXXXXX").string();
+  ASSERT_NE(mkdtemp(tmp_name.data()), nullptr);
+  const fs::path scratch(tmp_name);
+  const fs::path run_store = scratch / "store";
+  const fs::path spill = scratch / "spill";
+  const fs::path state = scratch / "state";
+  for (const auto& p : {run_store, spill, state}) {
+    ASSERT_TRUE(fs::create_directory(p));
+    ASSERT_EQ(chmod(p.c_str(), 0700), 0);
+  }
+  fs::create_directory_symlink(store / id, run_store / id);
+
+  sp::ModelSpec spec{.pipeline = sp::PipelineKind::kVideo, .stages = {stage}};
+  spec.stages.front().artifact = 0;
+  sp::Canonicalize(spec);
+  ASSERT_TRUE(sp::Validate(spec)) << sp::Validate(spec).error();
+  llmp::test::CompositionPlan comp;
+  comp.architecture = "Qwen3OmniAudioFixture";
+  comp.components = {{"audio", id, artifact->model().architecture}};
+  comp.spec = sp::ToJson(spec);
+  const auto composed =
+      llmp::test::Publish(run_store, llmp::test::Render(comp)).filename().string();
+
+  cfg::NodeConfig config;
+  cfg::ModelEntry entry;
+  entry.name = "audio";
+  entry.composition = composed;
+  config.models = {entry};
+  cfg::RuntimeRoles roles{};
+  roles.installed = run_store;
+  roles.spill = spill;
+  roles.state = state;
+  rt::ServingOptions opts;
+  opts.diagnostic_budget_cap_bytes = kExecutionCap;
+  opts.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
+  std::unique_ptr<std::FILE, CloseFile> log_file(std::tmpfile());
+  auto server = std::make_unique<rt::Server>(config, roles, opts, log_file.get());
+  auto started = server->Start(true);
+  ASSERT_TRUE(started) << started.error();
+  auto* pipeline = dynamic_cast<rt::EnginePipeline*>(server->Find("audio"));
+  ASSERT_NE(pipeline, nullptr);
+  rt::SwapParts swap_in;
+  auto activated = server->Activate(*pipeline, swap_in);
+  ASSERT_TRUE(activated) << activated.error();
+
+  std::vector<float> feats_to_run = *features;
+  if (const char* fe_env = std::getenv("LLMP_QWEN3_OMNI_AUDIO_FEATS"); fe_env != nullptr) {
+    std::unique_ptr<std::FILE, CloseFile> ff(std::fopen(fe_env, "rb"));
+    ASSERT_NE(ff, nullptr) << "cannot open feats " << fe_env;
+    std::vector<float> ref_f(features->size());
+    const std::size_t got = std::fread(ref_f.data(), sizeof(float), ref_f.size(), ff.get());
+    ASSERT_EQ(got, ref_f.size());
+    const auto fstats = au::Compare(*features, ref_f, contract->mel.bins);
+    std::printf("qwen3_omni_audio mel vs PyTorch: rel_rms=%.6f min_cos=%.6f\n", fstats.rel_rms,
+                fstats.min_cosine);
+    if (std::getenv("LLMP_QWEN3_OMNI_USE_REF_FEATS") != nullptr) feats_to_run = std::move(ref_f);
+  }
+  std::vector<rt::PipelineInput> in{FeaturesInput(feats_to_run, contract->mel.bins)};
+  auto ran1 = pipeline->Run(in);
+  ASSERT_TRUE(ran1) << ran1.error();
+  ASSERT_EQ(ran1->size(), 1U);
+  const std::uint64_t width = (*ran1)[0].shape.channels;
+  const std::uint64_t rows = (*ran1)[0].shape.width;
+  ASSERT_EQ(width, 2048U);
+  ASSERT_GT(rows, 0U);
+  const auto row_major = RowMajor((*ran1)[0].values, width);
+
+  // Bit-reproducibility check.
+  auto ran2 = pipeline->Run(in);
+  ASSERT_TRUE(ran2) << ran2.error();
+  EXPECT_EQ(std::memcmp((*ran1)[0].values.data(), (*ran2)[0].values.data(),
+                        (*ran1)[0].values.size() * sizeof(float)),
+            0)
+      << "qwen3_omni_audio is not bit-reproducible";
+
+  if (const char* ref_env = std::getenv("LLMP_QWEN3_OMNI_AUDIO_REF"); ref_env != nullptr) {
+    std::unique_ptr<std::FILE, CloseFile> rf(std::fopen(ref_env, "rb"));
+    ASSERT_NE(rf, nullptr) << "cannot open ref " << ref_env;
+    std::vector<float> ref(row_major.size());
+    const std::size_t got = std::fread(ref.data(), sizeof(float), ref.size(), rf.get());
+    ASSERT_EQ(got, ref.size()) << "ref float count differs from native rows=" << rows
+                               << " width=" << width;
+    const auto stats = au::Compare(row_major, ref, width);
+    std::printf("qwen3_omni_audio vs PyTorch (%s): rows=%llu width=%llu rel_rms=%.6f min_cos=%.6f\n",
+                wav_env, static_cast<unsigned long long>(rows),
+                static_cast<unsigned long long>(width), stats.rel_rms, stats.min_cosine);
+    for (std::size_t r = 0; r < rows && stats.min_cosine < 0.999; ++r) {
+      double dot = 0, na = 0, nb = 0;
+      for (std::size_t c = 0; c < width; ++c) {
+        const double a = row_major[r * width + c], b = ref[r * width + c];
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+      }
+      const double cos = (na > 0 && nb > 0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+      if (r < 6 || r >= rows - 6 || cos < 0.99)
+        std::printf("  row %2zu: cos=%.6f norm_llmp=%.4f norm_ref=%.4f\n", r, cos, std::sqrt(na),
+                    std::sqrt(nb));
+    }
+    EXPECT_GE(stats.min_cosine, 0.999);
+    EXPECT_LE(stats.rel_rms, 0.05);
+  }
+
+  ASSERT_TRUE(server->TearDown());
+  fs::remove_all(scratch, ec);
+}
+
 }  // namespace

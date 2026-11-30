@@ -241,6 +241,9 @@ std::uint64_t RequestBytes(const SystemOneRequest& request) {
   bytes += request.images.capacity() * sizeof(SystemOneImage);
   for (const SystemOneImage& image : request.images)
     bytes += image.media_type.capacity() + image.bytes.capacity();
+  bytes += request.audio.capacity() * sizeof(SystemOneAudio);
+  for (const SystemOneAudio& clip : request.audio)
+    bytes += clip.media_type.capacity() + clip.bytes.capacity();
   bytes += request.questions.capacity() * sizeof(SystemOneQuestion);
   for (const SystemOneQuestion& q : request.questions) {
     bytes += q.id.capacity() + q.prompt.capacity();

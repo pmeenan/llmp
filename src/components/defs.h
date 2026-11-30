@@ -120,6 +120,9 @@ const ComponentDef& StandardizeChannel();
 const ComponentDef& TokenSpatial();
 // Audio encoders (audio_blocks.cc).
 const ComponentDef& AudioInput();
+const ComponentDef& AudioChunk();
+const ComponentDef& AudioUnchunk();
+const ComponentDef& EmbeddingSinusoid();
 const ComponentDef& FoldChannels();
 const ComponentDef& GluHalves();
 const ComponentDef& ConvDepthwise();

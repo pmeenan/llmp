@@ -111,10 +111,34 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
             {.media_type = std::move(parsed->media_type), .bytes = std::move(parsed->bytes)});
       }
     } else if (key == "audio") {
-      // Upstream's Clef-Omni record audio: not served yet; an empty list is no
-      // audio. Refuse non-empty audio honestly rather than ignoring it (D-128).
-      if (v.is_null() || (v.is_array() && v.size() == 0)) continue;
-      return Bad("audio is not supported on /v1/systemone yet", "audio", "unsupported_media");
+      // Upstream's Clef-Omni record audio: base64 data URLs (or raw base64),
+      // each decoded here within request memory; remote URLs are refused
+      // (D-014). Models without an audio encoder refuse non-empty audio at
+      // Prepare() with HTTP 400.
+      if (v.is_null()) continue;
+      if (!v.is_array()) return Bad("audio must be an array of data URLs", "audio");
+      request.audio.reserve(v.size());
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        const json::Value item = v.at(i);
+        if (!item.is_string() || item.string().empty())
+          return Bad(std::format("audio[{}] must be a base64 data URL", i), "audio");
+        const std::string_view value = item.string();
+        const auto comma = value.find(',');
+        const std::string_view payload =
+            comma == std::string_view::npos ? value : value.substr(comma + 1);
+        if (auto err = ChargeParser(memory, charge, base::Base64DecodedByteBound(payload),
+                                    "a decision audio clip"))
+          return std::unexpected(*err);
+        auto parsed = chat::ParseMediaSource(value, "audio/wav", 0, false);
+        if (!parsed || parsed->bytes.empty())
+          return Bad(std::format("audio[{}] is not a base64 audio clip{}{}", i,
+                                 parsed ? "" : ": ", parsed ? std::string() : parsed.error()),
+                     "audio");
+        if (!parsed->media_type.starts_with("audio/"))
+          return Bad(std::format("audio[{}] is {}, not audio", i, parsed->media_type), "audio");
+        request.audio.push_back(
+            {.media_type = std::move(parsed->media_type), .bytes = std::move(parsed->bytes)});
+      }
     } else if (key == "videos") {
       // Upstream's record videos: not served yet (P5's video input); an
       // empty list is no video.
