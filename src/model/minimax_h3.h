@@ -49,6 +49,16 @@ MiniMaxH3Schedule BuildMiniMaxH3Schedule(std::uint32_t num_inference_steps, floa
 void MiniMaxH3EulerStep(std::span<float> sample, std::span<const float> velocity, float timestep,
                         float sigma, float sigma_next);
 
+// Rectified-flow forward noising (`x_t = t * clean + (1 - t) * noise`), matching
+// diffusers 0.42.1 MiniMaxH3Scheduler.scale_noise for FL2VA keyframe conditioning.
+std::vector<float> MiniMaxH3ScaleNoise(std::span<const float> clean, std::span<const float> noise,
+                                       float timestep);
+
+enum class MiniMaxH3KeyframeAnchor : std::uint8_t {
+  kFirst,
+  kLast,
+};
+
 // Sinusoidal timestep embedding (`flip_sin_to_cos=true`, `downscale_freq_shift=0`)
 // in channel-planar layout [1, N_t, freq_dim, 1].
 std::vector<float> MiniMaxH3TimestepSinusoid(std::span<const float> timesteps,
@@ -56,14 +66,13 @@ std::vector<float> MiniMaxH3TimestepSinusoid(std::span<const float> timesteps,
 
 // 3-axis MM-RoPE cos/sin table for MiniMaxH3Transformer3DModel in channel-planar
 // layout [1, seq_len, 2 * rotary_dim, 1] (first rotary_dim = cos, second = sin),
-// where seq_len = num_text + num_audio_rows + num_video_rows.
-std::vector<float> MiniMaxH3DitRopeCosSin(std::uint32_t num_text, std::uint32_t num_latent_frames,
-                                          std::uint32_t latent_h, std::uint32_t latent_w,
-                                          std::uint32_t num_audio_latents,
-                                          std::uint32_t audio_channels = 2,
-                                          std::uint32_t patch_h = 2, std::uint32_t patch_w = 2,
-                                          std::uint32_t rope_freq_dim = 16,
-                                          float rope_theta = 10000.0f);
+// where seq_len = num_text + num_audio_rows + num_cond_rows + num_video_rows
+// in our stored-spec order `[text | audio | cond_keyframes | target_video]`.
+std::vector<float> MiniMaxH3DitRopeCosSin(
+    std::uint32_t num_text, std::uint32_t num_latent_frames, std::uint32_t latent_h,
+    std::uint32_t latent_w, std::uint32_t num_audio_latents, std::uint32_t audio_channels = 2,
+    std::uint32_t patch_h = 2, std::uint32_t patch_w = 2, std::uint32_t rope_freq_dim = 16,
+    float rope_theta = 10000.0f, std::span<const MiniMaxH3KeyframeAnchor> keyframe_anchors = {});
 
 // 3-axis RoPE cos/sin table for AutoencoderKLMiniMaxH3 ViT3D decoder in
 // channel-planar layout [1, T*H*W + num_suffix, 2 * rotary_dim, 1].

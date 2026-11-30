@@ -255,5 +255,98 @@ TEST(MiniMaxH3Test, VideoJobStoreSpillsMp4ToDiskWithoutPinningRam) {
   std::filesystem::remove_all(spill_dir, ec);
 }
 
+TEST(MiniMaxH3Test, Fl2vaScaleNoiseAndKeyframeAnchorRopeMatchDiffusers) {
+  const std::vector<float> clean{1.0f, -2.0f, 0.5f, 4.0f};
+  const std::vector<float> noise{-0.5f, 1.5f, 2.0f, -1.0f};
+  const auto noised = model::MiniMaxH3ScaleNoise(clean, noise, 0.999f);
+  ASSERT_EQ(noised.size(), clean.size());
+  for (std::size_t i = 0; i < clean.size(); ++i) {
+    EXPECT_NEAR(noised[i], (0.999f * clean[i]) + (0.001f * noise[i]), 1e-6f);
+  }
+  const auto exact_clean = model::MiniMaxH3ScaleNoise(clean, noise, 1.0f);
+  for (std::size_t i = 0; i < clean.size(); ++i) EXPECT_FLOAT_EQ(exact_clean[i], clean[i]);
+
+  // First-frame keyframe anchor: seq = 10 text + 16 audio + 4 cond + 8 video = 38.
+  const std::array<model::MiniMaxH3KeyframeAnchor, 1> first_only{
+      model::MiniMaxH3KeyframeAnchor::kFirst};
+  const auto rope_fl =
+      model::MiniMaxH3DitRopeCosSin(/*num_text=*/10, /*num_latent_frames=*/2, /*latent_h=*/4,
+                                    /*latent_w=*/4, /*num_audio_latents=*/8, /*audio_channels=*/2,
+                                    /*patch_h=*/2, /*patch_w=*/2, /*rope_freq_dim=*/16,
+                                    /*rope_theta=*/10000.0f, first_only);
+  EXPECT_EQ(rope_fl.size(), 38U * 192U);
+  // First-frame conditioning rows (rows 26..29) must match generated frame 0 rows (rows 30..33)
+  // across all 192 cos/sin channels since both sit at temporal coordinate `num_text = 10`.
+  for (std::uint32_t r = 0; r < 4; ++r) {
+    for (std::uint32_t ch = 0; ch < 192; ++ch) {
+      EXPECT_FLOAT_EQ(rope_fl[(26 + r) + (38U * ch)], rope_fl[(30 + r) + (38U * ch)]);
+    }
+  }
+
+  // First + last keyframe anchors: seq = 10 + 16 + 8 + 8 = 42.
+  const std::array<model::MiniMaxH3KeyframeAnchor, 2> both{model::MiniMaxH3KeyframeAnchor::kFirst,
+                                                           model::MiniMaxH3KeyframeAnchor::kLast};
+  const auto rope_both =
+      model::MiniMaxH3DitRopeCosSin(/*num_text=*/10, /*num_latent_frames=*/2, /*latent_h=*/4,
+                                    /*latent_w=*/4, /*num_audio_latents=*/8, /*audio_channels=*/2,
+                                    /*patch_h=*/2, /*patch_w=*/2, /*rope_freq_dim=*/16,
+                                    /*rope_theta=*/10000.0f, both);
+  EXPECT_EQ(rope_both.size(), 42U * 192U);
+  for (float v : rope_both) {
+    ASSERT_TRUE(std::isfinite(v));
+  }
+}
+
+TEST(MiniMaxH3Test, EncodeMp4MjpegWithPcm16AudioMuxesCleanly) {
+  const std::uint32_t w = 64, h = 48, n_frames = 6, fps = 24;
+  std::vector<std::uint8_t> rgb(n_frames * w * h * 3, 128U);
+  // 0.25 s of 32 kHz stereo PCM16 (8000 sample frames * 2 channels).
+  const std::uint32_t sample_rate = 32000;
+  const std::uint16_t channels = 2;
+  const std::uint32_t audio_frames = sample_rate / 4;
+  std::vector<std::int16_t> pcm(audio_frames * channels);
+  for (std::uint32_t i = 0; i < audio_frames; ++i) {
+    const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+    const auto s =
+        static_cast<std::int16_t>(std::sin(2.0 * 3.14159265358979323846 * 440.0 * t) * 16000.0);
+    pcm[(i * 2) + 0] = s;
+    pcm[(i * 2) + 1] = static_cast<std::int16_t>(-s);
+  }
+  auto mp4 = chat::EncodeMp4Rgb8WithPcm16(
+      rgb, w, h, n_frames, fps,
+      chat::Mp4AudioPcm16{.samples = pcm, .sample_rate = sample_rate, .channels = channels}, 95);
+  ASSERT_TRUE(mp4.has_value()) << mp4.error();
+  const std::string_view sv(reinterpret_cast<const char*>(mp4->data()), mp4->size());
+  EXPECT_NE(sv.find("soun"), std::string_view::npos);
+  EXPECT_NE(sv.find("sowt"), std::string_view::npos);
+  EXPECT_NE(sv.find("smhd"), std::string_view::npos);
+
+  const std::span<const std::uint8_t> mp4_u8(reinterpret_cast<const std::uint8_t*>(mp4->data()),
+                                             mp4->size());
+  auto header = base::InspectMp4Header(mp4_u8);
+  ASSERT_TRUE(header.has_value()) << header.error();
+  EXPECT_EQ(header->width, w);
+  EXPECT_EQ(header->height, h);
+  EXPECT_NEAR(header->duration_seconds, 0.25, 0.01);
+
+  auto info = chat::media::InspectVideo(mp4_u8, {.max_pixels = 128 * 128, .max_frames = 32});
+  if (info.has_value()) {
+    EXPECT_EQ(info->width, w);
+    EXPECT_EQ(info->height, h);
+    EXPECT_EQ(info->frames, n_frames);
+  }
+
+  // Invalid audio channel count / misaligned samples are refused cleanly.
+  auto bad_ch = chat::EncodeMp4Rgb8WithPcm16(
+      rgb, w, h, n_frames, fps,
+      chat::Mp4AudioPcm16{.samples = pcm, .sample_rate = sample_rate, .channels = 0}, 95);
+  EXPECT_FALSE(bad_ch.has_value());
+  std::vector<std::int16_t> odd_pcm{1, 2, 3};
+  auto bad_len = chat::EncodeMp4Rgb8WithPcm16(
+      rgb, w, h, n_frames, fps,
+      chat::Mp4AudioPcm16{.samples = odd_pcm, .sample_rate = sample_rate, .channels = 2}, 95);
+  EXPECT_FALSE(bad_len.has_value());
+}
+
 }  // namespace
 }  // namespace llmp

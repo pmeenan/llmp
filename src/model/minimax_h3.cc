@@ -99,6 +99,17 @@ void MiniMaxH3EulerStep(std::span<float> sample, std::span<const float> velocity
   }
 }
 
+std::vector<float> MiniMaxH3ScaleNoise(std::span<const float> clean, std::span<const float> noise,
+                                       float timestep) {
+  const std::size_t n = std::min(clean.size(), noise.size());
+  const float one_minus_t = 1.0f - timestep;
+  std::vector<float> out(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    out[i] = (timestep * clean[i]) + (one_minus_t * noise[i]);
+  }
+  return out;
+}
+
 std::vector<float> MiniMaxH3TimestepSinusoid(std::span<const float> timesteps,
                                              std::uint32_t freq_dim) {
   const std::size_t n_t = timesteps.size();
@@ -118,20 +129,21 @@ std::vector<float> MiniMaxH3TimestepSinusoid(std::span<const float> timesteps,
   return out;
 }
 
-std::vector<float> MiniMaxH3DitRopeCosSin(std::uint32_t num_text, std::uint32_t num_latent_frames,
-                                          std::uint32_t latent_h, std::uint32_t latent_w,
-                                          std::uint32_t num_audio_latents,
-                                          std::uint32_t audio_channels, std::uint32_t patch_h,
-                                          std::uint32_t patch_w, std::uint32_t rope_freq_dim,
-                                          float rope_theta) {
+std::vector<float> MiniMaxH3DitRopeCosSin(
+    std::uint32_t num_text, std::uint32_t num_latent_frames, std::uint32_t latent_h,
+    std::uint32_t latent_w, std::uint32_t num_audio_latents, std::uint32_t audio_channels,
+    std::uint32_t patch_h, std::uint32_t patch_w, std::uint32_t rope_freq_dim, float rope_theta,
+    std::span<const MiniMaxH3KeyframeAnchor> keyframe_anchors) {
   const std::uint32_t grid_h = latent_h / patch_h;
   const std::uint32_t grid_w = latent_w / patch_w;
   const std::uint32_t rows_per_frame = grid_h * grid_w;
   const std::uint32_t num_audio_rows = num_audio_latents * audio_channels;
+  const auto num_cond_rows = static_cast<std::uint32_t>(keyframe_anchors.size()) * rows_per_frame;
   const std::uint32_t num_video_rows = num_latent_frames * rows_per_frame;
-  const std::uint32_t seq_len = num_text + num_audio_rows + num_video_rows;
+  const std::uint32_t seq_len = num_text + num_audio_rows + num_cond_rows + num_video_rows;
 
-  // Build float64 (t, h, w) position_ids
+  // Build float64 (t, h, w) position_ids in stored-spec order:
+  // [text | audio | cond_keyframes | target_video].
   std::vector<std::array<double, 3>> pos(seq_len, {0.0, 0.0, 0.0});
   for (std::uint32_t i = 0; i < num_text; ++i) {
     pos[i][0] = static_cast<double>(i);
@@ -141,7 +153,8 @@ std::vector<float> MiniMaxH3DitRopeCosSin(std::uint32_t num_text, std::uint32_t 
   const auto w_grid = SpatialPositionGrid(latent_w, patch_w, sqrt_area);
 
   const std::uint32_t audio_start = num_text;
-  const std::uint32_t video_start = audio_start + num_audio_rows;
+  const std::uint32_t cond_start = audio_start + num_audio_rows;
+  const std::uint32_t video_start = cond_start + num_cond_rows;
   for (std::uint32_t ch = 0; ch < audio_channels; ++ch) {
     const double w_val = ch == 0 ? w_grid.front() : w_grid.back();
     for (std::uint32_t a = 0; a < num_audio_latents; ++a) {
@@ -149,6 +162,28 @@ std::vector<float> MiniMaxH3DitRopeCosSin(std::uint32_t num_text, std::uint32_t 
       pos[r][0] = static_cast<double>(num_text) + static_cast<double>(a);
       pos[r][1] = 0.0;
       pos[r][2] = w_val;
+    }
+  }
+  double last_anchor_time = static_cast<double>(num_text);
+  if (!keyframe_anchors.empty()) {
+    double spans_sum = 0.0;
+    for (std::uint32_t f = 0; f < num_latent_frames; ++f) {
+      spans_sum += kRopeFrameRescale * static_cast<double>(kRopeFramesPerLatent[f % 5]);
+    }
+    last_anchor_time = static_cast<double>(num_text) + spans_sum - kRopeFrameRescale;
+  }
+  for (std::size_t idx = 0; idx < keyframe_anchors.size(); ++idx) {
+    const double anchor_time = keyframe_anchors[idx] == MiniMaxH3KeyframeAnchor::kFirst
+                                   ? static_cast<double>(num_text)
+                                   : last_anchor_time;
+    const std::uint32_t base = cond_start + (static_cast<std::uint32_t>(idx) * rows_per_frame);
+    for (std::uint32_t y = 0; y < grid_h; ++y) {
+      for (std::uint32_t x = 0; x < grid_w; ++x) {
+        const std::uint32_t r = base + (y * grid_w) + x;
+        pos[r][0] = anchor_time;
+        pos[r][1] = h_grid[y];
+        pos[r][2] = w_grid[x];
+      }
     }
   }
   const auto t_grid = TemporalPositionGrid(num_latent_frames, static_cast<double>(num_text));

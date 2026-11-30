@@ -523,8 +523,10 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
   };
   if (!execution_ || !impl_) return Err("video engine is not set up");
-  if (input.has_reference_image) {
-    return BadInput("MiniMax-H3 image-to-video conditioning is not yet supported");
+  if (input.has_reference_image && input.condition_video_latents.empty()) {
+    return BadInput(
+        "MiniMax-H3 image-to-video requires VAE encoder and Qwen3-VL vision weights not present "
+        "in this text-to-video composition");
   }
   if (input.prompt.empty()) return BadInput("prompt must be non-empty");
   const std::uint32_t width = input.width > 0 ? input.width : 832;
@@ -647,9 +649,14 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   }
 
   // 3. Stage 1: MiniMaxH3Transformer3DModel dual-modality rectified-flow Euler loop.
+  if (should_continue && !should_continue()) return Err("cancelled");
   const std::uint32_t video_ch = p.denoiser.in_channels;        // 96
   const std::uint32_t audio_ch = p.denoiser.audio_in_channels;  // 32
-  const std::uint32_t seq_len = n_text + n_audio + n_video;
+  const bool has_cond_latent = !input.condition_video_latents.empty();
+  const std::uint32_t n_cond = has_cond_latent ? (gh * gw) : 0U;
+  const std::uint32_t n_video_total = n_cond + n_video;
+  const std::uint32_t n_t = has_cond_latent ? 3U : 2U;
+  const std::uint32_t seq_len = n_text + n_audio + n_video_total;
   const std::uint32_t num_steps = steps - 1;
 
   const auto video_sched =
@@ -657,19 +664,53 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   const auto audio_sched =
       md::BuildMiniMaxH3Schedule(steps, static_cast<float>(p.scheduler.audio_shift));
 
-  std::vector<float> video_rows;
+  std::vector<float> cond_rows;
+  if (has_cond_latent) {
+    const std::size_t cond_need = std::size_t{p.vae.z_dim} * h_lat * w_lat;
+    if (input.condition_video_latents.size() != cond_need) {
+      return BadInput(std::format("condition_video_latents has {} floats, expected {}",
+                                  input.condition_video_latents.size(), cond_need));
+    }
+    std::vector<float> cond_noise_buf;
+    std::span<const float> cond_noise = input.condition_video_noise;
+    if (cond_noise.empty()) {
+      cond_noise_buf = RandomNormal(cond_need, seed ^ 0xD1B54A32D192ED03ULL);
+      cond_noise = cond_noise_buf;
+    } else if (cond_noise.size() != cond_need) {
+      return BadInput(std::format("condition_video_noise has {} floats, expected {}",
+                                  cond_noise.size(), cond_need));
+    }
+    const auto noised_cond = md::MiniMaxH3ScaleNoise(input.condition_video_latents, cond_noise,
+                                                     input.keyframe_noise_aug);
+    cond_rows =
+        md::MiniMaxH3PatchifyVideoLatents(noised_cond, p.vae.z_dim, /*num_frames=*/1, h_lat, w_lat,
+                                          p.denoiser.patch_size, p.denoiser.patch_size);
+  }
+
+  std::vector<float> target_video_rows;
   if (!input.init_video_noise.empty()) {
     const std::size_t need = std::size_t{p.vae.z_dim} * t_lat * h_lat * w_lat;
     if (input.init_video_noise.size() != need)
       return BadInput(std::format("init_video_noise has {} floats, expected {}",
                                   input.init_video_noise.size(), need));
-    video_rows =
+    target_video_rows =
         md::MiniMaxH3PatchifyVideoLatents(input.init_video_noise, p.vae.z_dim, t_lat, h_lat, w_lat,
                                           p.denoiser.patch_size, p.denoiser.patch_size);
   } else {
     const auto z_noise = RandomNormal(std::size_t{p.vae.z_dim} * t_lat * h_lat * w_lat, seed);
-    video_rows = md::MiniMaxH3PatchifyVideoLatents(z_noise, p.vae.z_dim, t_lat, h_lat, w_lat,
-                                                   p.denoiser.patch_size, p.denoiser.patch_size);
+    target_video_rows = md::MiniMaxH3PatchifyVideoLatents(
+        z_noise, p.vae.z_dim, t_lat, h_lat, w_lat, p.denoiser.patch_size, p.denoiser.patch_size);
+  }
+
+  // Channel-planar [1, n_cond + n_video, video_ch, 1]: conditioning rows first, then target rows.
+  std::vector<float> video_rows(std::size_t{n_video_total} * video_ch, 0.0f);
+  for (std::uint32_t c = 0; c < video_ch; ++c) {
+    float* dst = video_rows.data() + (std::size_t{n_video_total} * c);
+    if (n_cond > 0) {
+      std::memcpy(dst, cond_rows.data() + (std::size_t{n_cond} * c), n_cond * sizeof(float));
+    }
+    std::memcpy(dst + n_cond, target_video_rows.data() + (std::size_t{n_video} * c),
+                n_video * sizeof(float));
   }
 
   std::vector<float> audio_rows(std::size_t{n_audio} * audio_ch, 0.0f);
@@ -684,40 +725,56 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     audio_rows = RandomNormal(audio_rows.size(), seed ^ 0x9E3779B97F4A7C15ULL);
   }
 
-  // Packed sequence layout: [text (tag=1, t=0) | audio (tag=2, t=1) | video (tag=0, t=0)].
+  // Packed sequence layout:
+  // [text (tag=1, t=0) | audio (tag=2, t=1) | cond (tag=0, t=2) | target_video (tag=0, t=0)].
   std::vector<std::int32_t> adaln_indices(seq_len, 0);
   std::vector<std::int32_t> timestep_indices(seq_len, 0);
+  const auto n_t_i32 = static_cast<std::int32_t>(n_t);
   for (std::uint32_t i = 0; i < n_text; ++i) {
-    adaln_indices[i] = (1 * 2) + 0;
+    adaln_indices[i] = (1 * n_t_i32) + 0;
     timestep_indices[i] = 0;
   }
   for (std::uint32_t i = 0; i < n_audio; ++i) {
-    adaln_indices[n_text + i] = (2 * 2) + 1;
+    adaln_indices[n_text + i] = (2 * n_t_i32) + 1;
     timestep_indices[n_text + i] = 1;
   }
+  for (std::uint32_t i = 0; i < n_cond; ++i) {
+    adaln_indices[n_text + n_audio + i] = (0 * n_t_i32) + 2;
+    timestep_indices[n_text + n_audio + i] = 2;
+  }
   for (std::uint32_t i = 0; i < n_video; ++i) {
-    adaln_indices[n_text + n_audio + i] = (0 * 2) + 0;
-    timestep_indices[n_text + n_audio + i] = 0;
+    adaln_indices[n_text + n_audio + n_cond + i] = (0 * n_t_i32) + 0;
+    timestep_indices[n_text + n_audio + n_cond + i] = 0;
   }
 
+  const std::array<md::MiniMaxH3KeyframeAnchor, 1> first_anchor{
+      md::MiniMaxH3KeyframeAnchor::kFirst};
+  const std::span<const md::MiniMaxH3KeyframeAnchor> anchors =
+      has_cond_latent ? std::span<const md::MiniMaxH3KeyframeAnchor>(first_anchor)
+                      : std::span<const md::MiniMaxH3KeyframeAnchor>{};
   const auto dit_rope = md::MiniMaxH3DitRopeCosSin(
       n_text, t_lat, h_lat, w_lat, n_audio_latents, /*audio_channels=*/2, p.denoiser.patch_size,
-      p.denoiser.patch_size, /*rope_freq_dim=*/16, p.denoiser.rope_theta);
+      p.denoiser.patch_size, /*rope_freq_dim=*/16, p.denoiser.rope_theta, anchors);
 
   auto make_sinusoid_bytes = [&](std::uint32_t step_idx) {
+    if (has_cond_latent) {
+      const float t_cond = std::max(video_sched.timesteps[step_idx], input.keyframe_noise_aug);
+      const std::array<float, 3> ts{video_sched.timesteps[step_idx],
+                                    audio_sched.timesteps[step_idx], t_cond};
+      return BytesOfFloats(md::MiniMaxH3TimestepSinusoid(ts, p.denoiser.timestep_dim));
+    }
     const std::array<float, 2> ts{video_sched.timesteps[step_idx], audio_sched.timesteps[step_idx]};
-    const auto sin_vec = md::MiniMaxH3TimestepSinusoid(ts, p.denoiser.timestep_dim);
-    return BytesOfFloats(sin_vec);
+    return BytesOfFloats(md::MiniMaxH3TimestepSinusoid(ts, p.denoiser.timestep_dim));
   };
 
   {
     const std::uint32_t rotary_dim =
         p.denoiser.rope_axes[0] + p.denoiser.rope_axes[1] + p.denoiser.rope_axes[2];
-    const std::array owners{co::SpatialOwner{0, {1, n_video, video_ch, 1}}};
+    const std::array owners{co::SpatialOwner{0, {1, n_video_total, video_ch, 1}}};
     const std::array inputs{
         co::SpatialInput{0, 0, {1, n_audio, audio_ch, 1}},
         co::SpatialInput{0, 1, {1, n_text, p.denoiser.context, 1}},
-        co::SpatialInput{0, 2, {1, 2, p.denoiser.timestep_dim, 1}},
+        co::SpatialInput{0, 2, {1, n_t, p.denoiser.timestep_dim, 1}},
         co::SpatialInput{0, 3, {1, seq_len, 1, 1}, format::Encoding::kI32},
         co::SpatialInput{0, 4, {1, seq_len, 1, 1}, format::Encoding::kI32},
         co::SpatialInput{0, 5, {1, seq_len, std::uint64_t{2} * rotary_dim, 1}},
@@ -736,22 +793,22 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
 
     en::StagedGeometry geom;
     geom.keep = keep;
-    geom.identity =
-        DigestOf("minimax_h3_dit", std::array<std::uint64_t, 4>{n_text, n_audio, n_video, seq_len});
+    geom.identity = DigestOf("minimax_h3_dit",
+                             std::array<std::uint64_t, 5>{n_text, n_audio, n_cond, n_video, n_t});
     geom.stages.push_back(std::move(*prog));
     geom.request.keep = keep;
     geom.request.whole = true;
     geom.request.identity = geom.identity;
     geom.request.layout = geom.identity;
     geom.request.ports = {
-        en::StagedPort{.format = DenseF32({1, n_video, video_ch, 1}),
+        en::StagedPort{.format = DenseF32({1, n_video_total, video_ch, 1}),
                        .initial = BytesOfFloats(video_rows)},
         en::StagedPort{.format = DenseF32({1, n_audio, audio_ch, 1}),
                        .initial = BytesOfFloats(audio_rows)},
         en::StagedPort{.format = DenseF32({1, n_text, p.denoiser.context, 1}),
                        .initial = std::move(prompt_embeds_bytes),
                        .persistent = true},
-        en::StagedPort{.format = DenseF32({1, 2, p.denoiser.timestep_dim, 1}),
+        en::StagedPort{.format = DenseF32({1, n_t, p.denoiser.timestep_dim, 1}),
                        .initial = make_sinusoid_bytes(0)},
         en::StagedPort{.format = DenseI32({1, seq_len, 1, 1}),
                        .initial = BytesOfInts(adaln_indices),
@@ -767,8 +824,8 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     if (log_) {
       log_(std::format(
           "[{:.1f}s] video stage 1 (transformer): building geometry seq={} (text={} audio={} "
-          "video={})",
-          elapsed_s(), seq_len, n_text, n_audio, n_video));
+          "cond={} video={})",
+          elapsed_s(), seq_len, n_text, n_audio, n_cond, n_video));
     }
     if (auto ok = execution_->ReplaceGeometry(std::move(geom)); !ok) return Err(ok.error());
     if (log_) {
@@ -777,7 +834,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     }
 
     std::uint32_t cur_step = 0;
-    std::vector<float> video_vel(video_rows.size(), 0.0f);
+    std::vector<float> video_vel(target_video_rows.size(), 0.0f);
     std::vector<float> audio_vel(audio_rows.size(), 0.0f);
     std::vector<std::byte> next_video_bytes;
     std::vector<std::byte> next_audio_bytes;
@@ -785,8 +842,9 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     auto on_step = [&](std::span<const std::byte> observed,
                        std::vector<en::StagedExecution::LoopPortUpdate>& next_ports) -> bool {
       const auto* vel = reinterpret_cast<const float*>(observed.data());
+      // Extract only the generated target video rows (leaving conditioning anchor rows untouched).
       for (std::uint32_t c = 0; c < video_ch; ++c) {
-        const float* src = vel + (std::size_t{seq_len} * c) + n_text + n_audio;
+        const float* src = vel + (std::size_t{seq_len} * c) + n_text + n_audio + n_cond;
         float* dst = video_vel.data() + (std::size_t{n_video} * c);
         std::memcpy(dst, src, n_video * sizeof(float));
       }
@@ -795,7 +853,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
         float* dst = audio_vel.data() + (std::size_t{n_audio} * c);
         std::memcpy(dst, src, n_audio * sizeof(float));
       }
-      md::MiniMaxH3EulerStep(video_rows, video_vel, video_sched.timesteps[cur_step],
+      md::MiniMaxH3EulerStep(target_video_rows, video_vel, video_sched.timesteps[cur_step],
                              video_sched.sigmas[cur_step], video_sched.sigmas[cur_step + 1]);
       md::MiniMaxH3EulerStep(audio_rows, audio_vel, audio_sched.timesteps[cur_step],
                              audio_sched.sigmas[cur_step], audio_sched.sigmas[cur_step + 1]);
@@ -805,6 +863,11 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
                          cur_step, num_steps));
       }
       if (cur_step >= num_steps) return false;
+      for (std::uint32_t c = 0; c < video_ch; ++c) {
+        float* dst = video_rows.data() + (std::size_t{n_video_total} * c) + n_cond;
+        std::memcpy(dst, target_video_rows.data() + (std::size_t{n_video} * c),
+                    n_video * sizeof(float));
+      }
       next_video_bytes = BytesOfFloats(video_rows);
       next_audio_bytes = BytesOfFloats(audio_rows);
       next_sin_bytes = make_sinusoid_bytes(cur_step);
@@ -828,8 +891,10 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   }
 
   // 4. Unpatchify & denormalize video latents: z = z * latents_std + latents_mean.
-  std::vector<float> z_cthw = md::MiniMaxH3UnpatchifyVideoLatents(
-      video_rows, p.vae.z_dim, t_lat, h_lat, w_lat, p.denoiser.patch_size, p.denoiser.patch_size);
+  if (should_continue && !should_continue()) return Err("cancelled");
+  std::vector<float> z_cthw =
+      md::MiniMaxH3UnpatchifyVideoLatents(target_video_rows, p.vae.z_dim, t_lat, h_lat, w_lat,
+                                          p.denoiser.patch_size, p.denoiser.patch_size);
   if (input.out_denoised_video_latents != nullptr) {
     *input.out_denoised_video_latents = z_cthw;
   }
@@ -1072,6 +1137,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   }
 
   // 7. ImageNet RGB24 postprocess + MP4 encoding.
+  if (should_continue && !should_continue()) return Err("cancelled");
   auto rgb24 = md::MiniMaxH3PostprocessRgb24(video_cthw, total_frames, height, width);
   if (input.out_rgb24 != nullptr) *input.out_rgb24 = rgb24;
   auto mp4 = chat::EncodeMp4Rgb8(rgb24, width, height, total_frames, fps);

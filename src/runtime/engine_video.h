@@ -37,9 +37,17 @@ struct VideoGenerationInput {
   std::uint32_t num_frames = 0;
   std::uint32_t fps = 24;
   std::uint32_t num_inference_steps = 30;
-  std::optional<std::uint64_t> seed;
-  // Optional reference image for I2V (currently refused honestly until wired).
+  std::optional<std::uint64_t> seed = std::nullopt;  // NOLINT(readability-redundant-member-init)
+  // Optional reference image for I2V (refused honestly with 400 when the
+  // composition lacks the VAE encoder and Qwen3-VL vision tower).
   bool has_reference_image = false;
+  // Optional pre-encoded normalized first-frame keyframe latent for FL2VA I2V
+  // conditioning: CTHW [24, 1, H_lat, W_lat] F32 from AutoencoderKLMiniMaxH3.encode.
+  std::span<const float> condition_video_latents{};  // NOLINT(readability-redundant-member-init)
+  // Optional noise for FL2VA keyframe conditioning augmentation (same size as
+  // condition_video_latents); drawn from seed when empty.
+  std::span<const float> condition_video_noise{};  // NOLINT(readability-redundant-member-init)
+  float keyframe_noise_aug = 0.999f;
   // Optional deterministic noise overrides for matched-noise verification:
   // init_video_noise: CTHW [24, T_lat, H_lat, W_lat] F32.
   // init_audio_noise: [N_audio, 32] row-major F32.

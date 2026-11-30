@@ -159,9 +159,10 @@ class BoxWriter {
 
 }  // namespace
 
-std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
+std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8WithPcm16(
     std::span<const std::uint8_t> rgb8_frames, std::uint32_t width, std::uint32_t height,
-    std::uint32_t num_frames, std::uint32_t fps, int jpeg_quality) {
+    std::uint32_t num_frames, std::uint32_t fps, std::optional<Mp4AudioPcm16> audio,
+    int jpeg_quality) {
   if (width == 0 || height == 0 || num_frames == 0 || fps == 0) {
     return std::unexpected("mp4 encode requires positive width, height, num_frames, and fps");
   }
@@ -172,6 +173,27 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
   if (fps > std::numeric_limits<std::uint32_t>::max() / 1000U ||
       num_frames > std::numeric_limits<std::uint32_t>::max() / 1000U) {
     return std::unexpected("mp4 encode fps or num_frames exceeds 32-bit timescale/duration limit");
+  }
+  const bool has_audio = audio.has_value() && !audio->samples.empty();
+  std::uint32_t audio_sample_frames = 0;
+  std::uint64_t audio_bytes = 0;
+  if (has_audio) {
+    if (audio->channels == 0 || audio->channels > 8) {
+      return std::unexpected("mp4 audio channels must be in [1, 8]");
+    }
+    if (audio->sample_rate == 0 || audio->sample_rate > std::numeric_limits<std::uint16_t>::max()) {
+      return std::unexpected(
+          "mp4 audio sample_rate must be positive and fit in 16.16 fixed-point field");
+    }
+    if ((audio->samples.size() % audio->channels) != 0) {
+      return std::unexpected("mp4 audio sample count must be a multiple of channels");
+    }
+    const std::uint64_t frames64 = audio->samples.size() / audio->channels;
+    if (frames64 > std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected("mp4 audio sample count exceeds 32-bit ISO-BMFF limit");
+    }
+    audio_sample_frames = static_cast<std::uint32_t>(frames64);
+    audio_bytes = static_cast<std::uint64_t>(audio->samples.size()) * sizeof(std::int16_t);
   }
   std::uint64_t pixels = 0;
   std::uint64_t frame_bytes = 0;
@@ -188,24 +210,37 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
 
   std::vector<std::vector<std::uint8_t>> jpegs;
   jpegs.reserve(num_frames);
-  std::uint64_t total_mdat_payload = 0;
+  std::uint64_t video_mdat_payload = 0;
   for (std::uint32_t f = 0; f < num_frames; ++f) {
     auto encoded = EncodeJpegFrame(rgb8_frames.data() + (static_cast<std::size_t>(f) * frame_bytes),
                                    width, height, jpeg_quality);
     if (!encoded) return std::unexpected(encoded.error());
-    if (__builtin_add_overflow(total_mdat_payload, static_cast<std::uint64_t>(encoded->size()),
-                               &total_mdat_payload)) {
+    if (__builtin_add_overflow(video_mdat_payload, static_cast<std::uint64_t>(encoded->size()),
+                               &video_mdat_payload)) {
       return std::unexpected("mp4 encode payload exceeds 64-bit size limit");
     }
     jpegs.push_back(std::move(*encoded));
   }
+  std::uint64_t total_mdat_payload = video_mdat_payload;
+  if (has_audio && __builtin_add_overflow(total_mdat_payload, audio_bytes, &total_mdat_payload)) {
+    return std::unexpected("mp4 encode payload exceeds 64-bit size limit");
+  }
 
   const std::uint32_t timescale = fps * 1000U;
-  const std::uint32_t duration = num_frames * 1000U;
+  const std::uint32_t video_duration = num_frames * 1000U;
+  std::uint32_t audio_movie_duration = 0;
+  if (has_audio) {
+    const std::uint64_t scaled =
+        (static_cast<std::uint64_t>(audio_sample_frames) * timescale + (audio->sample_rate / 2U)) /
+        audio->sample_rate;
+    audio_movie_duration = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(scaled, std::numeric_limits<std::uint32_t>::max()));
+  }
+  const std::uint32_t movie_duration = std::max(video_duration, audio_movie_duration);
   std::uint64_t bits = 0;
   std::uint64_t bits_per_sec_num = 0;
   std::uint32_t avg_bitrate = std::numeric_limits<std::uint32_t>::max();
-  if (!__builtin_mul_overflow(total_mdat_payload, std::uint64_t{8}, &bits) &&
+  if (!__builtin_mul_overflow(video_mdat_payload, std::uint64_t{8}, &bits) &&
       !__builtin_mul_overflow(bits, static_cast<std::uint64_t>(fps), &bits_per_sec_num)) {
     avg_bitrate = static_cast<std::uint32_t>(std::min<std::uint64_t>(
         bits_per_sec_num / num_frames, std::numeric_limits<std::uint32_t>::max()));
@@ -225,6 +260,7 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
 
   // 2. moov (fast-start before mdat; stco patched once moov size is known)
   std::size_t stco_entries_pos = 0;
+  std::size_t audio_stco_pos = 0;
   {
     const auto moov = w.BeginBox("moov");
     // mvhd
@@ -234,16 +270,16 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
       w.U32(0);  // creation_time
       w.U32(0);  // modification_time
       w.U32(timescale);
-      w.U32(duration);
+      w.U32(movie_duration);
       w.U32(0x00010000U);  // rate 1.0
       w.U16(0x0100U);      // volume 1.0
       w.Zeros(10);         // reserved
       w.WriteUnityMatrix();
-      w.Zeros(24);  // pre_defined
-      w.U32(2);     // next_track_ID
+      w.Zeros(24);                 // pre_defined
+      w.U32(has_audio ? 3U : 2U);  // next_track_ID
       w.EndBox(mvhd);
     }
-    // trak
+    // video trak
     {
       const auto trak = w.BeginBox("trak");
       // tkhd
@@ -254,7 +290,7 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
         w.U32(0);            // modification_time
         w.U32(1);            // track_ID
         w.U32(0);            // reserved
-        w.U32(duration);
+        w.U32(video_duration);
         w.Zeros(8);  // reserved
         w.U16(0);    // layer
         w.U16(0);    // alternate_group
@@ -275,7 +311,7 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
           w.U32(0);  // creation_time
           w.U32(0);  // modification_time
           w.U32(timescale);
-          w.U32(duration);
+          w.U32(video_duration);
           w.U16(0x55C4U);  // "und"
           w.U16(0);
           w.EndBox(mdhd);
@@ -409,6 +445,142 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
       }
       w.EndBox(trak);
     }
+    // optional audio trak (16-bit signed little-endian PCM, FourCC 'sowt')
+    if (has_audio) {
+      const auto trak = w.BeginBox("trak");
+      // tkhd
+      {
+        const auto tkhd = w.BeginBox("tkhd");
+        w.U32(0x00000003U);  // version 0, flags = enabled | in_movie
+        w.U32(0);            // creation_time
+        w.U32(0);            // modification_time
+        w.U32(2);            // track_ID
+        w.U32(0);            // reserved
+        w.U32(audio_movie_duration);
+        w.Zeros(8);      // reserved
+        w.U16(0);        // layer
+        w.U16(0);        // alternate_group
+        w.U16(0x0100U);  // volume 1.0 for audio
+        w.U16(0);        // reserved
+        w.WriteUnityMatrix();
+        w.U32(0);  // width
+        w.U32(0);  // height
+        w.EndBox(tkhd);
+      }
+      // mdia
+      {
+        const auto mdia = w.BeginBox("mdia");
+        // mdhd
+        {
+          const auto mdhd = w.BeginBox("mdhd");
+          w.U32(0);  // version 0, flags 0
+          w.U32(0);  // creation_time
+          w.U32(0);  // modification_time
+          w.U32(audio->sample_rate);
+          w.U32(audio_sample_frames);
+          w.U16(0x55C4U);  // "und"
+          w.U16(0);
+          w.EndBox(mdhd);
+        }
+        // hdlr
+        {
+          const auto hdlr = w.BeginBox("hdlr");
+          w.U32(0);  // version 0, flags 0
+          w.U32(0);  // pre_defined
+          w.FourCc("soun");
+          w.Zeros(12);  // reserved
+          static constexpr std::string_view kSoundName = "SoundHandler";
+          for (char c : kSoundName) w.U8(static_cast<std::uint8_t>(c));
+          w.U8(0);
+          w.EndBox(hdlr);
+        }
+        // minf
+        {
+          const auto minf = w.BeginBox("minf");
+          // smhd
+          {
+            const auto smhd = w.BeginBox("smhd");
+            w.U32(0);  // version 0, flags 0
+            w.U16(0);  // balance
+            w.U16(0);  // reserved
+            w.EndBox(smhd);
+          }
+          // dinf -> dref -> url
+          {
+            const auto dinf = w.BeginBox("dinf");
+            const auto dref = w.BeginBox("dref");
+            w.U32(0);  // version 0, flags 0
+            w.U32(1);  // entry_count
+            const auto url = w.BeginBox("url ");
+            w.U32(0x00000001U);  // self-contained
+            w.EndBox(url);
+            w.EndBox(dref);
+            w.EndBox(dinf);
+          }
+          // stbl
+          {
+            const auto stbl = w.BeginBox("stbl");
+            // stsd -> sowt (16-bit signed little-endian PCM)
+            {
+              const auto stsd = w.BeginBox("stsd");
+              w.U32(0);  // version 0, flags 0
+              w.U32(1);  // entry_count
+              const auto sowt = w.BeginBox("sowt");
+              w.Zeros(6);  // reserved
+              w.U16(1);    // data_reference_index
+              w.Zeros(8);  // reserved (version=0, revision=0, vendor=0)
+              w.U16(audio->channels);
+              w.U16(16U);  // sample_size (bits)
+              w.U16(0);    // pre_defined
+              w.U16(0);    // reserved
+              w.U32(audio->sample_rate << 16U);
+              w.EndBox(sowt);
+              w.EndBox(stsd);
+            }
+            // stts
+            {
+              const auto stts = w.BeginBox("stts");
+              w.U32(0);
+              w.U32(1);
+              w.U32(audio_sample_frames);
+              w.U32(1U);
+              w.EndBox(stts);
+            }
+            // stsc
+            {
+              const auto stsc = w.BeginBox("stsc");
+              w.U32(0);
+              w.U32(1);
+              w.U32(1);                    // first_chunk
+              w.U32(audio_sample_frames);  // samples_per_chunk
+              w.U32(1);                    // sample_description_index
+              w.EndBox(stsc);
+            }
+            // stsz (constant sample size = channels * 2 bytes)
+            {
+              const auto stsz = w.BeginBox("stsz");
+              w.U32(0);
+              w.U32(static_cast<std::uint32_t>(audio->channels) * 2U);
+              w.U32(audio_sample_frames);
+              w.EndBox(stsz);
+            }
+            // stco (single chunk offset, patched once moov closes)
+            {
+              const auto stco = w.BeginBox("stco");
+              w.U32(0);
+              w.U32(1);
+              audio_stco_pos = w.size();
+              w.U32(0);
+              w.EndBox(stco);
+            }
+            w.EndBox(stbl);
+          }
+          w.EndBox(minf);
+        }
+        w.EndBox(mdia);
+      }
+      w.EndBox(trak);
+    }
     w.EndBox(moov);
   }
 
@@ -426,8 +598,23 @@ std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
     w.Bytes(jpegs[f]);
     offset += jpegs[f].size();
   }
+  if (has_audio) {
+    w.PatchU32(audio_stco_pos, static_cast<std::uint32_t>(offset));
+    for (const std::int16_t sample : audio->samples) {
+      const auto u = static_cast<std::uint16_t>(sample);
+      w.U8(static_cast<std::uint8_t>(u & 0xFFU));
+      w.U8(static_cast<std::uint8_t>((u >> 8U) & 0xFFU));
+    }
+  }
   w.EndBox(mdat);
   return w.Take();
+}
+
+std::expected<std::vector<std::byte>, std::string> EncodeMp4Rgb8(
+    std::span<const std::uint8_t> rgb8_frames, std::uint32_t width, std::uint32_t height,
+    std::uint32_t num_frames, std::uint32_t fps, int jpeg_quality) {
+  return EncodeMp4Rgb8WithPcm16(rgb8_frames, width, height, num_frames, fps, std::nullopt,
+                                jpeg_quality);
 }
 
 }  // namespace llmp::chat

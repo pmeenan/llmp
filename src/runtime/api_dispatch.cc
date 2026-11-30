@@ -527,6 +527,8 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     if (result.has_value()) {
       completed =
           video_jobs_.CompleteJob(pending.video_job_id, std::move(*result), end_s, memory_.get());
+    } else if (result.error().status == 499) {
+      video_jobs_.CancelJob(pending.video_job_id, end_s);
     } else {
       video_jobs_.FailJob(pending.video_job_id, result.error().message, end_s);
     }

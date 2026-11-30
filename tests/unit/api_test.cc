@@ -3484,6 +3484,13 @@ class FakeBackend final : public api::Backend {
     last_video_height = request.adjusted_height;
     last_video_frames = request.num_frames;
     last_video_fps = request.fps;
+    if (video_should_cancel) {
+      return std::unexpected(api::Error{.status = 499,
+                                        .type = "cancelled",
+                                        .message = "video generation cancelled",
+                                        .param = {},
+                                        .code = "cancelled"});
+    }
     if (video_should_fail || request.model == "fail") {
       return std::unexpected(api::Error{.status = 500,
                                         .type = "server_error",
@@ -3502,6 +3509,7 @@ class FakeBackend final : public api::Backend {
   std::uint32_t last_video_frames = 0;
   std::uint32_t last_video_fps = 0;
   bool video_should_fail = false;
+  bool video_should_cancel = false;
 
   // Set before the server starts.
   api::Exchange::Admission admission{
@@ -7291,6 +7299,24 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   ASSERT_TRUE(fail_status.has_value());
   EXPECT_EQ(fail_status->state, api::VideoJobState::kFailed);
   EXPECT_EQ(fail_status->error_message, "video generation failed");
+
+  // Cancellation path: backend GenerateVideo returns 499 -> job transitions to kCancelled
+  backend_.video_should_fail = false;
+  backend_.video_should_cancel = true;
+  const std::string cancel_raw = Exchange(PostPath("/v1/videos", fail_body));
+  EXPECT_THAT(cancel_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto cancel_doc = json::Parse(BodyOf(cancel_raw));
+  ASSERT_TRUE(cancel_doc.has_value());
+  std::string cancel_job_id = std::string(In(cancel_doc->root(), {"id"}).string());
+  for (int i = 0; i < 200; ++i) {
+    auto st = server_->video_jobs().GetJob(cancel_job_id, std::time(nullptr));
+    if (st && st->state == api::VideoJobState::kCancelled) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto cancel_status = server_->video_jobs().GetJob(cancel_job_id, std::time(nullptr));
+  ASSERT_TRUE(cancel_status.has_value());
+  EXPECT_EQ(cancel_status->state, api::VideoJobState::kCancelled);
+  backend_.video_should_cancel = false;
 }
 
 TEST_F(ServerTest, VideoJobSpillsMp4ToDiskAndServesOverHttp) {
