@@ -191,7 +191,8 @@ en::Status CheckProgram(const SpanCase& item, const kn::StepProgram& program, st
     tiled += bound.at(i).name == "ggml.conv2d.tiled_f32";
     // Every 1x1 convolution is llmp.image.conv1x1's.
     pointwise += bound.at(i).name == "llmp.image.conv1x1";
-    products += bound.at(i).name.starts_with("ggml.mul_mat.");
+    products += bound.at(i).name.starts_with("ggml.mul_mat.") ||
+                bound.at(i).name.starts_with("llmp.mul_mat.");
     // Every channel norm is the planner's spatial_channel_norm.
     norm += bound.at(i).name == "llmp.image.spatial_channel_norm";
     if (bound.at(i).name == "ggml.l2_norm") return Error("a primitive channel norm remains");
@@ -200,7 +201,10 @@ en::Status CheckProgram(const SpanCase& item, const kn::StepProgram& program, st
   if (products != (index == 0 ? 0U : 2U) || (index == 0 && tiled != 0) ||
       conv + tiled != (index == 0 ? 1U : 40U) || pointwise != (index == 0 ? 1U : 6U) ||
       norm != (index == 0 ? 0U : 36U) || softmax != (index == 0 ? 0U : 1U))
-    return Error("complete actual decoder primitive selection");
+    return Error(std::format(
+        "complete actual decoder primitive selection: index={} products={} conv={} tiled={} "
+        "pointwise={} norm={} softmax={}",
+        index, products, conv, tiled, pointwise, norm, softmax));
 
   return {};
 }

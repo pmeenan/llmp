@@ -647,9 +647,12 @@ en::Status ReportKeptPlans(const Lifetime& life, bool resumed) {
       if (count("linear.reconstruct") != 169 || count("bias_add") != 72 || total != 241)
         return std::unexpected("kept reconstruction recipe differs");
     } else if (record.rows != 1 ||
-               count("linear.gemv") != (optimized ? (mixed_rate ? 14 : 120) : 0) ||
-               count("linear.gemm") != (optimized ? (mixed_rate ? 107 : 1) : 121) ||
-               count("multi_linear.mgemm") != 24 || count("bias_add") != 72 || total != 217) {
+               count("linear.gemv") != (optimized ? (mixed_rate ? 14 : 48) : 0) ||
+               count("linear.gemm") != (optimized ? (mixed_rate ? 35 : 1) : 49) ||
+               count("multi_linear.mgemm") != 24 ||
+               std::ranges::count(record.implementations, "exl3.device.sibling3_linear.mgemm") !=
+                   24 ||
+               count("bias_add") != 72 || total != 169) {
       return std::unexpected("kept scalar recipe differs");
     }
     report << "rows=" << record.rows << " bound_plan=" << llmp::base::ToHex(record.identity)
@@ -1563,16 +1566,27 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
         const std::string optimized_prefix = mixed_rate ? "exl3.pinned.45o." : "exl3.pinned.40o.";
         if (optimized && !reference_quality &&
             (std::ranges::count(plan.implementations, optimized_prefix + "linear.gemv") !=
-                 (mixed_rate ? 14 : 120) ||
+                 (mixed_rate ? 14 : 48) ||
              std::ranges::count(plan.implementations, optimized_prefix + "linear.gemm") !=
-                 (mixed_rate ? 107 : 1) ||
+                 (mixed_rate ? 35 : 1) ||
              std::ranges::count(plan.implementations, optimized_prefix + "multi_linear.mgemm") !=
                  24 ||
+             std::ranges::count(plan.implementations, "exl3.device.sibling3_linear.mgemm") != 24 ||
              std::ranges::count(plan.implementations, optimized_prefix + "bias_add") != 72 ||
              std::ranges::count_if(plan.implementations, [](const std::string& name) {
                return name.starts_with("exl3.");
-             }) != 217))
-          return std::unexpected("optimized corpus selected GEMV inventory differs");
+             }) != 169))
+          return std::unexpected(std::format(
+              "optimized corpus selected GEMV inventory differs: gemv={} gemm={} mgemm={} "
+              "sib3={} bias={} exl3={}",
+              std::ranges::count(plan.implementations, optimized_prefix + "linear.gemv"),
+              std::ranges::count(plan.implementations, optimized_prefix + "linear.gemm"),
+              std::ranges::count(plan.implementations, optimized_prefix + "multi_linear.mgemm"),
+              std::ranges::count(plan.implementations, "exl3.device.sibling3_linear.mgemm"),
+              std::ranges::count(plan.implementations, optimized_prefix + "bias_add"),
+              std::ranges::count_if(plan.implementations, [](const std::string& name) {
+                return name.starts_with("exl3.");
+              })));
         if (reference_quality) {
           std::size_t products = 0, biases = 0;
           for (const auto& name : plan.implementations) {
@@ -1590,13 +1604,23 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
             return std::unexpected("reference quality logical EXL3 product/bias coverage differs");
         }
         if (mixed_rate && !optimized &&
-            (std::ranges::count(plan.implementations, "exl3.pinned.45g.linear.gemm") != 121 ||
+            (std::ranges::count(plan.implementations, "exl3.pinned.45g.linear.gemm") != 49 ||
              std::ranges::count(plan.implementations, "exl3.pinned.45g.multi_linear.mgemm") != 24 ||
+             std::ranges::count(plan.implementations, "exl3.device.sibling3_linear.mgemm") != 24 ||
              std::ranges::count(plan.implementations, "exl3.pinned.45g.bias_add") != 72 ||
              std::ranges::count_if(plan.implementations, [](const std::string& name) {
                return name.starts_with("exl3.");
-             }) != 217))
-          return std::unexpected("mixed-rate corpus selected packed inventory differs");
+             }) != 169))
+          return std::unexpected(std::format(
+              "mixed-rate corpus selected packed inventory differs: gemm={} mgemm={} sib3={} "
+              "bias={} exl3={}",
+              std::ranges::count(plan.implementations, "exl3.pinned.45g.linear.gemm"),
+              std::ranges::count(plan.implementations, "exl3.pinned.45g.multi_linear.mgemm"),
+              std::ranges::count(plan.implementations, "exl3.device.sibling3_linear.mgemm"),
+              std::ranges::count(plan.implementations, "exl3.pinned.45g.bias_add"),
+              std::ranges::count_if(plan.implementations, [](const std::string& name) {
+                return name.starts_with("exl3.");
+              })));
         report << "rows=" << plan.rows << " bound_plan=" << llmp::base::ToHex(plan.identity)
                << " run_or_record=" << plan.runs << '\n';
         for (const auto& name : plan.implementations) report << name << '\n';
@@ -1955,11 +1979,17 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                       selected_count != 241)
                     return std::unexpected("EXL3 O lifecycle reconstruction inventory differs");
                 } else if (record.rows == 1) {
-                  if (count("linear.gemv") != (mixed_rate ? 14 : 120) ||
-                      count("linear.gemm") != (mixed_rate ? 107 : 1) ||
-                      count("multi_linear.mgemm") != 24 || count("bias_add") != 72 ||
-                      selected_count != 217)
-                    return std::unexpected("EXL3 O lifecycle scalar inventory differs");
+                  const auto sib3_count = std::ranges::count(
+                      record.implementations, "exl3.device.sibling3_linear.mgemm");
+                  if (count("linear.gemv") != (mixed_rate ? 14 : 48) ||
+                      count("linear.gemm") != (mixed_rate ? 35 : 1) ||
+                      count("multi_linear.mgemm") != 24 || sib3_count != 24 ||
+                      count("bias_add") != 72 || selected_count != 169)
+                    return std::unexpected(std::format(
+                        "EXL3 O lifecycle scalar inventory differs: gemv={} gemm={} mgemm={} "
+                        "sib3={} bias={} exl3={}",
+                        count("linear.gemv"), count("linear.gemm"), count("multi_linear.mgemm"),
+                        sib3_count, count("bias_add"), selected_count));
                 } else {
                   return std::unexpected("EXL3 O lifecycle unexpected selected rows");
                 }
@@ -3291,6 +3321,10 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
       }
 
       // Check MultiGemm row-invariance at batch_rows in {1, 16, 128}.
+      // DefaultMultiGemmPlan may select a different concurrency/split-K block
+      // count than DefaultGemmPlan (Track 2BC), so compare MultiGemm(batch_rows)
+      // bit-for-bit against MultiGemm(1) per row, and check MultiGemm(1) against
+      // solo_y within FP32 reduction rounding.
       const ex::Weights w_pair{.trellis = d_codes,
                                .suh = d_suh,
                                .svh = d_svh,
@@ -3305,6 +3339,45 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
                            mgemm_tables.size() * sizeof(std::uint64_t), cudaMemcpyHostToDevice),
                 cudaSuccess);
       ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+      std::vector<std::vector<float>> mgemm_solo_y(
+          solo_y.size(), std::vector<float>(kRowInvN, 0.0f));
+      {
+        const auto mplan1 =
+            ex::DefaultMultiGemmPlan(var.codebook, *packed_cap, 1, kRowInvK, kRowInvN, var.bits,
+                                     ex::Output::kF32, var.half_bit);
+        ASSERT_TRUE(mplan1.has_value());
+        for (int r = 0; r < static_cast<int>(solo_y.size()); ++r) {
+          const ex::MultiLinearOperands mops1{
+              .first = w_pair,
+              .second = w_pair,
+              .trellis_table = d_mgemm_tables,
+              .suh_table = d_mgemm_tables + 16U,
+              .svh_table = d_mgemm_tables + 32U,
+              .written = mgemm_tables,
+              .x = d_x + static_cast<std::uint64_t>(r * kRowInvK) * sizeof(__half),
+              .a_had = d_a_had,
+              .y = d_y,
+              .output = ex::Output::kF32,
+              .m = 1};
+          auto st = (*raw_ctx)->MultiGemm(mops1, *mplan1);
+          ASSERT_TRUE(st.has_value()) << st.error().detail;
+          ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+          std::vector<float> row_y(2ULL * kRowInvN, 0.0f);
+          ASSERT_EQ(cudaMemcpy(row_y.data(), reinterpret_cast<const void*>(d_y),
+                               row_y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          for (int col = 0; col < kRowInvN; ++col) {
+            ASSERT_EQ(row_y[static_cast<std::size_t>(col)],
+                      row_y[static_cast<std::size_t>(kRowInvN + col)])
+                << "GPU MultiGemm leg mismatch at row=" << r << " col=" << col;
+            ASSERT_NEAR(row_y[static_cast<std::size_t>(col)],
+                        solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)], 1e-4F)
+                << "GPU MultiGemm(1) vs solo Gemm mismatch at row=" << r << " col=" << col;
+            mgemm_solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)] =
+                row_y[static_cast<std::size_t>(col)];
+          }
+        }
+      }
       for (const int batch_rows : {1, 16, 128}) {
         const auto mplan =
             ex::DefaultMultiGemmPlan(var.codebook, *packed_cap, batch_rows, kRowInvK, kRowInvN,
@@ -3334,7 +3407,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
               const std::size_t idx =
                   static_cast<std::size_t>((leg * batch_rows + r) * kRowInvN + col);
               ASSERT_EQ(mgemm_y[idx],
-                        solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)])
+                        mgemm_solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)])
                   << "GPU MultiGemm row-invariance mismatch at leg=" << leg << " row=" << r
                   << " col=" << col << " batch_rows=" << batch_rows;
             }

@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "b9be0e93fead70094179f006ee5da67254a98c292bb44759aefc4a2832cb8c11",
-  "heads.1": "aea86766e0c809647945e70b6753dc5a8c6b570c9cf70833cd535d7905863aa2",
+  "heads.0": "f5f27ef8019a83b636918fd783d5acfc8f398ce3e7ecaa00ea7db1f51db6b39e",
+  "heads.1": "d70e75fac2d7a4541146bb474874aa173e17ed65ff3f3994b4d2756660f285f2",
   "history.0": "28e299c73b382738c810c5eb1d256e2bf4f65f9c96195a548177b6305bf1f13e",
   "history.1": "22050d3b45304e7af0872de20a630bcfb5e50650be32b938fa5f9ff2e65dbbac",
-  "logits.0": "a63556e8d53cab0ec573e9819f435271433dd07828af6cc0a66c1916400bcf4a",
-  "logits.1": "1dc66e73be4699b946e205330efe84a0a91e5a5d33295d410a135c31f41aeae7",
-  "state.0": "06f248055ccb5bbb2879cf34159039273b04293cef748b669fe3df6805869602:2567:35",
-  "state.1": "06f248055ccb5bbb2879cf34159039273b04293cef748b669fe3df6805869602:2567:35",
-  "state.2": "7e5c5a13790d573e035eb91656c249076df6767ce6843e2002cc154f51c49f6e:2575:35",
+  "logits.0": "2d9b82afd6e6a9ce44a33fd075cd9964454dfbd6ecf85584e3307778ff472668",
+  "logits.1": "90a63d61045c0d4c7065f6f33dc59c1ad5c24d4b0afacd269c61866a88e87f10",
+  "state.0": "8dda7598bfe23e5bfe4c9dc199dfaaed12e1eabb0f20271cef71304b949396d3:2567:35",
+  "state.1": "8dda7598bfe23e5bfe4c9dc199dfaaed12e1eabb0f20271cef71304b949396d3:2567:35",
+  "state.2": "f7a6ac0365eed990e84fd08a6e465810d7c5b2d179459d6fa2d395b2a97447e7:2575:35",
   "tokens.0": "223,22,16,23,201,223,128822,201",
   "tokens.1": "3648,303,531,6617,18780,6561,320,4482"
  },
  "family": "dsv4_iq2xxs",
- "provenance": "spark-b, F11-1 on main cb410f9c (G4 F32 P.V attention): F16 cuBLAS products accumulate and write F32 on the GB10 (RE-073); dsv4_iq2xxs passes D3a-h measure at 512-row chunks against main cb410f9c (docs/experiments/m35-f11-llama33-70b/f16-cublas-dsv4iq2-g4-gate.json)"
+ "provenance": "spark-b (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
 }

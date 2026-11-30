@@ -1,14 +1,14 @@
 {
  "backfill_provenance": "Five additional checkpoint keys recorded 2026-10-17 on spark (NVIDIA GB10), accepted baseline80ede618 with diagnostic-only plan recorder; no arithmetic change. Historical-explicit Bridge heldout keys retained independent sealed FP16 full-logit oracle comparisons. selected_default keys use the unchanged mapping recipe, live first-pass full-vocabulary reference and checkpoint/spill/eviction consistency; Q8 additionally requires all24 quantized attention operations. These five pins are baseline80ede618 regression witnesses, not newly claimed historicalM3.6 v0-equivalence or independent selected-default/Q8 quality oracles. Original two control pins and their provenance are unchanged. Raw32record SHA256 d7f334a3c293625ca25d4033653c1c9746c6b248806501eaf9dd5aa4c6b7d717; control decimal IDs SHA256 37e46a2304b5ab5648d0f2b7fdb94224596ed690caaddc1726df27110b585e21, deterministic76-I32LE derivative SHA256 9103929b9f263293d64c46d20bb22937cca01172aa03d76b81707e07e2c5be7a; heldout1040-I64LE source SHA256 6dd8da897821f5615e7796f4d882795faf306a941f050e2eb68b619096e3fb0c. The first recording correctly stopped on legacy key aliasing across explicit-attention and selected-default recipes; the additive selected_default namespace separates those recipes without changing either existing Bridge control value.",
  "digests": {
-  "fused.control.checkpoint_state": "e5a6410f1539424b7187d0f501f15a5df91835b787feef4b6e2a7add33a4f40d:6291456:3",
-  "fused.heldout.checkpoint_state": "8129f263aec3de71ff59e7cb0c4220220f6ac7ea1af31b1333dfebd20d5f676a:12582912:6",
-  "fused.selected_default.control.checkpoint_state": "2eced63c4bd7fef43532a79e2cf52b953e44655e5be3c70e76ba0d3a605589db:6291456:3",
-  "fused.selected_default.control.q8.checkpoint_state": "095e57172be3da0face4ce862000cad9042976fb7e91821ba595bdc1144a3e1c:3342336:2",
-  "fused.selected_default.heldout.checkpoint_state": "188deb5b582748ca257ae25c04a8281b68734aa8922417b2a174f58f0fb13a14:12582912:6",
-  "unfused.control.checkpoint_state": "e5a6410f1539424b7187d0f501f15a5df91835b787feef4b6e2a7add33a4f40d:6291456:3",
-  "unfused.heldout.checkpoint_state": "8129f263aec3de71ff59e7cb0c4220220f6ac7ea1af31b1333dfebd20d5f676a:12582912:6"
+  "fused.control.checkpoint_state": "58fb93083b23b869d168c5d6ebb56ae00e4a81c8f165e39e90e225d5002f69b5:6291456:3",
+  "fused.heldout.checkpoint_state": "b7706c540769b6f23ad0133adb6f2f93028bdd2756d7065f426157ee94a84945:12582912:6",
+  "fused.selected_default.control.checkpoint_state": "22bc3b083e530a78e454eff8c9c305c41d9461d1f744436e47f1021705d135b5:6291456:3",
+  "fused.selected_default.control.q8.checkpoint_state": "766019d78820ed1d3f0f6960b492dc80cb17f920315fde8d0b2fe75f33e9a067:3342336:2",
+  "fused.selected_default.heldout.checkpoint_state": "33a8358bbd98b391786f502f09c7b1aad7a86e18c9bc11ee69d979847f03472a:12582912:6",
+  "unfused.control.checkpoint_state": "58fb93083b23b869d168c5d6ebb56ae00e4a81c8f165e39e90e225d5002f69b5:6291456:3",
+  "unfused.heldout.checkpoint_state": "b7706c540769b6f23ad0133adb6f2f93028bdd2756d7065f426157ee94a84945:12582912:6"
  },
  "family": "qwen2_fp16",
- "provenance": "spark-b, F11-1 on main 2e3d4102: F16 cuBLAS products accumulate and write F32 on the GB10 (RE-073); qwen2_fp16 truth gate passes in FrozenFp16ControlMatchesTheBridge, dsv4_iq2xxs passes docs/experiments/m35-f11-llama33-70b/f16-cublas-dsv4iq2-gate.json"
+ "provenance": "spark (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
 }

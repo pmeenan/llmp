@@ -1906,17 +1906,57 @@ std::uint64_t StagedExecution::plan_floor_bytes() const {
   for (const auto& c : cached_states_) out += c->plan_floor;
   return out;
 }
+namespace {
+// Bit 56 stays below VisionLlm's kHalfMask (bits 59..61) and kTypedCandidate (bit 63).
+constexpr std::uint64_t kCachedGeometryReclaimBit = std::uint64_t{1} << 56U;
+constexpr std::uint64_t kCachedGeometryAddrMask = kCachedGeometryReclaimBit - 1;
+}  // namespace
+
 void StagedExecution::ReclaimCandidates(std::uint32_t owner, bool running,
                                         std::vector<memory::ReclaimCandidate>& out) {
   if (state_ && !state_->unproven.active() && !state_->flight.held() && !state_->released)
     state_->plans.Collect(owner, running, out);
-  for (const auto& c : cached_states_)
-    if (c && !c->unproven.active() && !c->flight.held() && !c->released)
-      c->plans.Collect(owner, false, out);
+  for (const auto& c : cached_states_) {
+    if (!c || c->unproven.active() || c->flight.held() || c->released) continue;
+    c->plans.Collect(owner, false, out);
+    const std::uint64_t bytes = c->memory.mapped_bytes() + c->memory.pinned_bytes();
+    if (bytes > 0) {
+      memory::ReclaimCandidate candidate;
+      candidate.kind = memory::ReclaimKind::kPlan;
+      candidate.owner = owner;
+      candidate.id = kCachedGeometryReclaimBit |
+                     (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(c.get())) &
+                      kCachedGeometryAddrMask);
+      candidate.bytes = bytes;
+      candidate.running = false;
+      out.push_back(candidate);
+    }
+  }
 }
 std::uint64_t StagedExecution::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
   if (state_ && !state_->unproven.active() && !state_->flight.held() && !state_->released) {
     if (const auto freed = state_->plans.Reclaim(kind, id); freed != 0) return freed;
+  }
+  if (kind == memory::ReclaimKind::kPlan && (id & kCachedGeometryReclaimBit) != 0) {
+    const std::uint64_t target = id & kCachedGeometryAddrMask;
+    for (auto it = cached_states_.begin(); it != cached_states_.end(); ++it) {
+      auto& c = *it;
+      if (!c || (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(c.get())) &
+                 kCachedGeometryAddrMask) != target)
+        continue;
+      if (c->unproven.active() || c->flight.held() || c->released) return 0;
+      const std::uint64_t bytes = c->memory.mapped_bytes() + c->memory.pinned_bytes();
+      c->plans.Clear();
+      if (auto retired = c->memory.Retire(); !retired) {
+        c->unproven.Mark();
+        c->flight.Retain(c);
+        return 0;
+      }
+      c->released = true;
+      cached_states_.erase(it);
+      return bytes;
+    }
+    return 0;
   }
   for (const auto& c : cached_states_) {
     if (c && !c->unproven.active() && !c->flight.held() && !c->released) {

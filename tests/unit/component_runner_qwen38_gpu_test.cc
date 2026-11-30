@@ -70,6 +70,7 @@
 #include "engine/paged_weights.h"
 #include "engine/support.h"
 #include "families/qwen.h"
+#include "format/encoding.h"
 #include "model/state_contract.h"
 #include "planner/policy.h"
 #include "planner/step_shape.h"
@@ -230,7 +231,11 @@ pl::StepShape ShapeOf(const Planned& p) {
 // Each wave's outputs by unit (a logits row's or a token's bytes), and at
 // the end each owner's state tensors by name and layer.
 using Outputs = std::vector<std::vector<std::vector<std::byte>>>;
-using States = std::vector<std::map<std::string, std::vector<std::byte>>>;
+struct StateBlob {
+  std::vector<std::byte> bytes;
+  llmp::format::Encoding encoding = llmp::format::Encoding::kF32;
+};
+using States = std::vector<std::map<std::string, StateBlob>>;
 
 template <typename T>
 std::vector<std::byte> Bytes(std::span<const T> values) {
@@ -677,14 +682,14 @@ Component RunScript(Loaded& l, std::span<const Planned> script) {
         for (std::uint32_t s = 0; s < kOwners; ++s) {
           if (past.at(s) == 0) continue;
           std::vector<en::LiveState::Range> ranges;
-          std::vector<std::pair<std::string, std::uint64_t>> names;
+          std::vector<std::tuple<std::string, std::uint64_t, llmp::format::Encoding>> names;
           std::uint64_t total = 0;
           for (const auto& item : l.layout->items) {
             const std::string name = std::format("{}.{}", item.contract.name, item.layer);
             const std::uint64_t used =
                 UsedBytes(item.contract.name, item.contract.cell_bytes, item.bytes, past.at(s));
             ranges.push_back({.region = 0, .offset = item.offset, .bytes = used});
-            names.emplace_back(name, used);
+            names.emplace_back(name, used, item.contract.encoding);
             total += used;
           }
           std::vector<llmp::catalog::ExtentId> host_staging;
@@ -693,8 +698,8 @@ Component RunScript(Loaded& l, std::span<const Planned> script) {
           if (auto x = runner.slots().CopyState(s, *host, ranges, true); !x) return x;
           auto& state = out.states.emplace_back();
           const auto* bytes = static_cast<const std::byte*>(*host);
-          for (const auto& [name, used] : names) {
-            state[name] = {bytes, bytes + used};
+          for (const auto& [name, used, enc] : names) {
+            state[name] = {.bytes = {bytes, bytes + used}, .encoding = enc};
             bytes += used;
           }
           if (auto x = l.node.FreePinned(*host); !x) return x;
@@ -710,11 +715,13 @@ void CompareStates(const States& got, const States& want) {
   ASSERT_EQ(got.size(), want.size());
   for (std::size_t owner = 0; owner < want.size(); ++owner) {
     ASSERT_EQ(got[owner].size(), want[owner].size());
-    for (const auto& [name, bytes] : want[owner]) {
+    for (const auto& [name, blob] : want[owner]) {
       const auto found = got[owner].find(name);
       ASSERT_NE(found, got[owner].end());
-      ASSERT_EQ(found->second.size(), bytes.size());
-      const auto mismatch = std::memcmp(found->second.data(), bytes.data(), bytes.size());
+      ASSERT_EQ(found->second.encoding, blob.encoding);
+      ASSERT_EQ(found->second.bytes.size(), blob.bytes.size());
+      const auto mismatch =
+          std::memcmp(found->second.bytes.data(), blob.bytes.data(), blob.bytes.size());
       EXPECT_EQ(mismatch, 0) << "owner " << owner << " state " << name;
     }
   }
@@ -732,16 +739,58 @@ void CompareStates(const States& got, const States& want) {
 // arithmetic is bit-exact, so must the accepted state be).
 constexpr double kAcceptSpread = 2.0;
 
-double SquaredDistance(std::span<const std::byte> a, std::span<const std::byte> b,
-                       double* norm_sq = nullptr) {
+std::vector<float> DecodeStateValues(const StateBlob& blob) {
+  std::vector<float> out;
+  if (blob.encoding == llmp::format::Encoding::kQ16_0) {
+    constexpr std::size_t kBlockElements = 128;
+    constexpr std::size_t kBlockBytes = sizeof(float) + (kBlockElements * sizeof(std::int16_t));
+    EXPECT_EQ(blob.bytes.size() % kBlockBytes, 0U);
+    const std::size_t blocks = blob.bytes.size() / kBlockBytes;
+    out.reserve(blocks * kBlockElements);
+    for (std::size_t b = 0; b < blocks; ++b) {
+      const std::byte* p = blob.bytes.data() + (b * kBlockBytes);
+      float scale = 0.0F;
+      std::memcpy(&scale, p, sizeof(float));
+      EXPECT_TRUE(std::isfinite(scale)) << "Q16_0 block " << b << " scale";
+      for (std::size_t i = 0; i < kBlockElements; ++i) {
+        std::int16_t q = 0;
+        std::memcpy(&q, p + sizeof(float) + (i * sizeof(std::int16_t)), sizeof(std::int16_t));
+        out.push_back(scale * static_cast<float>(q));
+      }
+    }
+  } else if (blob.encoding == llmp::format::Encoding::kF16) {
+    EXPECT_EQ(blob.bytes.size() % sizeof(_Float16), 0U);
+    const std::size_t count = blob.bytes.size() / sizeof(_Float16);
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      _Float16 h{};
+      std::memcpy(&h, blob.bytes.data() + (i * sizeof(_Float16)), sizeof(_Float16));
+      out.push_back(static_cast<float>(h));
+    }
+  } else {
+    EXPECT_EQ(blob.bytes.size() % sizeof(float), 0U);
+    const std::size_t count = blob.bytes.size() / sizeof(float);
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      float v = 0.0F;
+      std::memcpy(&v, blob.bytes.data() + (i * sizeof(float)), sizeof(float));
+      out.push_back(v);
+    }
+  }
+  return out;
+}
+
+double SquaredDistance(const StateBlob& a, const StateBlob& b, double* norm_sq = nullptr) {
+  EXPECT_EQ(a.encoding, b.encoding);
+  const std::vector<float> va = DecodeStateValues(a);
+  const std::vector<float> vb = DecodeStateValues(b);
+  EXPECT_EQ(va.size(), vb.size());
   double err_sq = 0.0;
   double ref_sq = 0.0;
-  const std::size_t count = std::min(a.size(), b.size()) / sizeof(float);
+  const std::size_t count = std::min(va.size(), vb.size());
   for (std::size_t i = 0; i < count; ++i) {
-    float x = 0.0F;
-    float y = 0.0F;
-    std::memcpy(&x, a.data() + (i * sizeof(float)), sizeof(float));
-    std::memcpy(&y, b.data() + (i * sizeof(float)), sizeof(float));
+    const float x = va[i];
+    const float y = vb[i];
     EXPECT_TRUE(std::isfinite(x) && std::isfinite(y)) << "[" << i << "]";
     const double diff = static_cast<double>(x) - static_cast<double>(y);
     err_sq += diff * diff;
@@ -759,34 +808,36 @@ void CompareAcceptedStates(const States& got, const States& want, const States& 
   ASSERT_EQ(got.size(), single_three.size());
   for (std::size_t owner = 0; owner < want.size(); ++owner) {
     ASSERT_EQ(got[owner].size(), want[owner].size());
-    for (const auto& [name, bytes] : want[owner]) {
+    for (const auto& [name, blob] : want[owner]) {
       const auto found = got[owner].find(name);
       ASSERT_NE(found, got[owner].end()) << name;
-      ASSERT_EQ(found->second.size(), bytes.size()) << name;
+      ASSERT_EQ(found->second.bytes.size(), blob.bytes.size()) << name;
       const auto full = full_three[owner].find(name);
       ASSERT_NE(full, full_three[owner].end()) << name;
       if (name == "ple_conv.2") {
-        EXPECT_EQ(std::memcmp(found->second.data(), bytes.data(), bytes.size()), 0)
+        EXPECT_EQ(std::memcmp(found->second.bytes.data(), blob.bytes.data(), blob.bytes.size()), 0)
             << "owner " << owner << " exact state " << name;
       }
       if (name.starts_with("k.") || name.starts_with("v.") || name.starts_with("indexer_k.")) {
-        EXPECT_LT(found->second.size(), full->second.size()) << name;
-        const std::size_t cell_bytes = bytes.size() / total_positions;
+        EXPECT_LT(found->second.bytes.size(), full->second.bytes.size()) << name;
+        const std::size_t cell_bytes = blob.bytes.size() / total_positions;
         const std::size_t prefix_bytes = cell_bytes * prompt_positions;
-        EXPECT_EQ(std::memcmp(found->second.data(), bytes.data(), prefix_bytes), 0)
+        EXPECT_EQ(std::memcmp(found->second.bytes.data(), blob.bytes.data(), prefix_bytes), 0)
             << "owner " << owner << " prompt prefix " << name;
       }
       if (name.starts_with("conv.") || name.starts_with("recurrent.") || name == "ple_conv.2") {
-        ASSERT_EQ(full->second.size(), bytes.size()) << name;
-        EXPECT_NE(std::memcmp(found->second.data(), full->second.data(), bytes.size()), 0)
+        ASSERT_EQ(full->second.bytes.size(), blob.bytes.size()) << name;
+        EXPECT_NE(std::memcmp(found->second.bytes.data(), full->second.bytes.data(),
+                              blob.bytes.size()),
+                  0)
             << "owner " << owner << " state " << name << " did not roll back unaccepted rows";
       }
       if (name.starts_with("conv.") || name.starts_with("recurrent.")) {
         const auto single = single_three[owner].find(name);
         ASSERT_NE(single, single_three[owner].end()) << name;
-        ASSERT_EQ(single->second.size(), bytes.size()) << name;
+        ASSERT_EQ(single->second.bytes.size(), blob.bytes.size()) << name;
         double ref_sq = 0.0;
-        const double err_sq = SquaredDistance(found->second, bytes, &ref_sq);
+        const double err_sq = SquaredDistance(found->second, blob, &ref_sq);
         const double spread_sq = SquaredDistance(full->second, single->second);
         std::printf(
             "owner %zu %s: accepted against single-row %.6g, verify-three against "

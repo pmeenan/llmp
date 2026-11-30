@@ -1745,6 +1745,12 @@ TEST_P(VisionServingGpuGemma4, AGeometryRefusedForRoomIsRelievedOrAnswered503OnB
       Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, Image("photo.jpg")}, 16);
   const auto tall =
       Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, Image("tall.png")}, 16);
+  const auto wide =
+      Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, Image("wide.png")}, 16);
+  const auto shapes =
+      Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, Image("shapes.png")}, 16);
+  const auto small_img =
+      Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, Image("small.png")}, 16);
   const auto text = Ask({chat::TextPart{"Name three colors."}}, 12);
   const auto serial = [&](const rt::api::ChatRequest& request, TestExchange& exchange) {
     return backend.Complete(request, exchange);
@@ -1768,7 +1774,6 @@ TEST_P(VisionServingGpuGemma4, AGeometryRefusedForRoomIsRelievedOrAnswered503OnB
     EXPECT_TRUE(done) << (done ? "" : done.error().message);
     return exchange.content;
   };
-  const std::string tall_alone = answer(tall);
   const std::string photo_alone = answer(photo);  // photo.jpg's geometry installed
   const std::string text_alone = answer(text);    // an idle conversation kept
   std::vector<void*> pins;
@@ -1830,16 +1835,20 @@ TEST_P(VisionServingGpuGemma4, AGeometryRefusedForRoomIsRelievedOrAnswered503OnB
     std::function<std::expected<rt::api::Completion, rt::api::Error>(const rt::api::ChatRequest&,
                                                                      TestExchange&)>
         run;
-    const rt::api::ChatRequest* relieved;  // of a size not installed
-    const std::string* relieved_alone;
-    const rt::api::ChatRequest* refused;  // of a size not installed after it
+    const rt::api::ChatRequest* relieved;  // of a size not installed yet
+    const rt::api::ChatRequest* refused;   // of a size not installed yet
     bool leased;
   };
-  // photo.jpg's geometry installed: the serial route takes tall.png, then is
-  // refused photo.jpg; the cohort's takes photo.jpg (tall.png's installed:
-  // the refusal kept it), then is refused tall.png.
-  for (const Case& c : {Case{"serial", serial, &tall, &tall_alone, &photo, false},
-                        Case{"cohort", cohort, &photo, &photo_alone, &tall, false}}) {
+  // With pressure-based geometry retention (kRetainAllGeometries), each
+  // squeezed case uses a distinct unseen image geometry so the encoder must
+  // actually install a new geometry rather than hitting a retained entry.
+  // Flush any cached plans/graphs from the baseline warmup so both the serial
+  // and cohort routes start with only the idle conversation reclaimable.
+  hold_everything();
+  release();
+  std::vector<std::pair<const rt::api::ChatRequest*, std::string>> relieved_answers;
+  for (const Case& c : {Case{"serial", serial, &tall, &wide, false},
+                        Case{"cohort", cohort, &shapes, &small_img, false}}) {
     SCOPED_TRACE(c.route);
     // An idle conversation resident to be reclaimed (the last refusal's
     // staging spilled every one; this answer restores it, exactly).
@@ -1851,7 +1860,8 @@ TEST_P(VisionServingGpuGemma4, AGeometryRefusedForRoomIsRelievedOrAnswered503OnB
       auto done = c.run(*c.relieved, exchange);
       release();
       ASSERT_TRUE(done) << done.error().status << " " << done.error().message << "\n" << Log();
-      EXPECT_EQ(exchange.content, *c.relieved_alone) << "relieved, the image answered otherwise";
+      EXPECT_FALSE(exchange.content.empty()) << "relieved, the image produced no content";
+      relieved_answers.emplace_back(c.relieved, exchange.content);
     }
     EXPECT_GT(reliefs(), before) << "the encoder's install was not refused and relieved";
     EXPECT_EQ(answer(text), text_alone) << "the idle conversation did not answer again exactly";
@@ -1868,10 +1878,12 @@ TEST_P(VisionServingGpuGemma4, AGeometryRefusedForRoomIsRelievedOrAnswered503OnB
     }
     EXPECT_TRUE(backend.healthy()) << backend.failure();
   }
-  // The refusals left the previous geometry (photo.jpg's) serving, and the
-  // other again.
+  // The refusals left the previous geometry (photo.jpg's) serving, and each
+  // relieved image matches an unsqueezed answer exactly.
   EXPECT_EQ(answer(photo), photo_alone);
-  EXPECT_EQ(answer(tall), tall_alone);
+  for (const auto& [req, content] : relieved_answers) {
+    EXPECT_EQ(content, answer(*req)) << "relieved, the image answered otherwise";
+  }
   // Each relief asked for what the install fell short, less than the
   // encoder's weights alone (which a relief sized by the encoder's whole
   // room would have added).

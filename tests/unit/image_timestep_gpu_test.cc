@@ -252,7 +252,7 @@ en::Status CheckProgram(const Lifetime& life, const kn::StepProgram& program) {
   if (program.bound()->size() > limit.launches) return Error("bounded selected plan inventory");
   for (std::size_t i = 0; i < program.bound()->size(); ++i) {
     const auto& name = program.bound()->at(i).name;
-    products += name.starts_with("ggml.mul_mat.");
+    products += name.starts_with("ggml.mul_mat.") || name.starts_with("llmp.mul_mat.");
     unary += name == "ggml.unary";
     rope += name == "ggml.rope.ext";
     // The QK norms with their three rotated sections (planner pattern
@@ -270,7 +270,10 @@ en::Status CheckProgram(const Lifetime& life, const kn::StepProgram& program) {
       softmax != (life.flow ? 32U : (life.block ? 1U : 0U)) ||
       glu != (life.flow ? 32U : (life.block ? 1U : 0U)) ||
       norms != (life.flow ? 65U : (life.block ? 2U : 0U)))
-    return Error("complete selected conditioner/block operation inventory differs");
+    return Error(std::format(
+        "complete selected conditioner/block operation inventory differs: "
+        "products={} unary={} rope={} sectioned={} softmax={} glu={} norms={}",
+        products, unary, rope, sectioned, softmax, glu, norms));
   return {};
 }
 en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {

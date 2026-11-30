@@ -1,18 +1,18 @@
 {
  "digests": {
-  "40g.checkpoint_state": "def3f832ec31d6048750b6998d11a9aab63c9b4f3118a5ddf77dd84eac9fed49:6291456:3",
-  "40g.final_state": "7b6fd46e8b7801fb216f6bff94458845bbf370465133370d1176acdac0f1fd2b:6291456:3",
-  "40g.rows": "cecf1ea015be252b38cfa94516e21492765a836bee4da92f6990aacfe28b2d84",
-  "40o.checkpoint_state": "def3f832ec31d6048750b6998d11a9aab63c9b4f3118a5ddf77dd84eac9fed49:6291456:3",
-  "40o.final_state": "f726408c5368a548801f6edcbfd430bd8f0a7740dccfec311fc970a0ac47888f:6291456:3",
-  "40o.rows": "404b5cdf56408a7acdc5c0dfabc4363582bd15bb11d3453b6727dfb3460f1f25",
-  "45g.checkpoint_state": "8b224546c660bfb480a230630bcb84fa8eab290c92321ef2d74007bc8cdadc85:6291456:3",
-  "45g.final_state": "b95add0b23269769b8127ad37345d0a9bb5602dffb6f6fc15f3f268c209e1114:6291456:3",
-  "45g.rows": "49b3b2b8317d48dbceb646b99121d0be07e592d288907e0abdcbea9d5dbeedce",
-  "45o.checkpoint_state": "8b224546c660bfb480a230630bcb84fa8eab290c92321ef2d74007bc8cdadc85:6291456:3",
-  "45o.final_state": "07e4c2841cab3f6b594f03534a4bcd258b44abd3cc49c7029607e764b1bd459b:6291456:3",
-  "45o.rows": "63663d9fecd4a2927a8733c2f856ddbb2095a307bd9e4aee558fea224fd0115b"
+  "40g.checkpoint_state": "a637e050af5a847152c79f3fe3ff296749d32c93d6c41916a0a0b7a1590cf1fd:6291456:3",
+  "40g.final_state": "0c56d93a77a28e498ed827890bd7750d4a1997582ebc5aa3c7e778eea9e4328e:6291456:3",
+  "40g.rows": "4cba096ce23fb8f0e68dfbbf7848b8a48c8e082d20238f115540e47588db3762",
+  "40o.checkpoint_state": "a637e050af5a847152c79f3fe3ff296749d32c93d6c41916a0a0b7a1590cf1fd:6291456:3",
+  "40o.final_state": "e21fc0045974f5b47d37d6bfbfec6abfa4fbcbf7b1e6b2aae2f750069d935cf3:6291456:3",
+  "40o.rows": "0d7e461172b7e9fc3d648ff802a37b219fba3584ea506f84a05d56c5e48f52bb",
+  "45g.checkpoint_state": "d24dc9ba28d354552c825daad22c881629a9a4ea45f139f3bc158e119f97f36b:6291456:3",
+  "45g.final_state": "71b120e436f62d2aaed76f84bf618ed953c3645727ecb0720270d5b7af091dd1:6291456:3",
+  "45g.rows": "053810fafb01fe6e3c91bdb866e4ff07b179b551a4f6e7254f5a8d07132f54fd",
+  "45o.checkpoint_state": "d24dc9ba28d354552c825daad22c881629a9a4ea45f139f3bc158e119f97f36b:6291456:3",
+  "45o.final_state": "54bc225f510dd66fb3bbb509e539dea8716622b415a31fa3ad7f2d37074c7a63:6291456:3",
+  "45o.rows": "74d1f03e4a44a61e081e94e98b14590dd89ce53672c3b42e84a5c4ba42a3d208"
  },
  "family": "qwen2_exl3",
- "provenance": "spark (GB10), main 64b5feb4, 2026-11-17 (RegFix): re-pinned for F9a (3a4ac781), whose D64 non-grouped MMA attention takes upstream's 64-row query tile above 32 rows (was 32), so the 145-row prefill's tiling, and every digest, moved; reverting that one plan line restores all 12 old digests. Quality against ExLlamaV3 (SameFormat40/45IndependentReferenceQuality, 802 targets): mean |dNLL| 4.0 0.004489 (32-row tile 0.004560), 4.5 0.004718 (0.004300); max |dNLL| 4.0 0.034745 (0.034745), 4.5 0.039654 (0.030371); paired over targets, 4.0 favours the 64-row tile by 0.00007 (z -0.4) and 4.5 the 32-row tile by 0.0004 (z 2.4), while the two tilings differ from each other by 0.0044 a target, the size of either's distance to ExLlamaV3: tile-order rounding, no consistent direction, both inside the predeclared bounds (mean 0.0056, max 0.5). Earlier: G4 patch 0022 on main c451c2bd, 2026-11-13, docs/experiments/m35-g4-fa-accumulation/"
+ "provenance": "spark (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
 }

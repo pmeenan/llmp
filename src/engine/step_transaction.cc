@@ -477,6 +477,14 @@ Status StepTransaction::PrepareBatch(
     return Error("batch input preflight needs its unpublished actual work");
   auto& data = *batch.data_;
   auto& runner = *data.owner;
+  // Drain any in-flight pipelined decode step before reserving state or
+  // refreshing request closures: ReserveStateThrough -> RefreshClosures ->
+  // EndRequest waits for all active direct jobs on runner.stream_ to finish.
+  if (runner.pipelined_) {
+    if (auto drained = runner.DrainPipelined(/*discard_if_ran=*/false); !drained) {
+      return drained;
+    }
+  }
   if (!runner.node_.InRequest(runner.stream_)) {
     if (auto opened = runner.node_.BeginRequest(runner.stream_, runner.slots_.execution(),
                                                 "complete batch resources");

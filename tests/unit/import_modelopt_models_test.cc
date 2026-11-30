@@ -667,10 +667,9 @@ TEST(ImportModelOptModelsTest, NormalizesGptOssMxfp4AndExl3Checkpoints) {
 
   // In turboderp/gpt-oss-120b-exl3, hidden_size=2880 is not a multiple of
   // EXL3's 128-element Hadamard tile, so ExLlamaV3 pads trellis linears to
-  // 2944 while leaving dense norms/embeddings/router at 2880. ReadCheckpoint
-  // pairs all EXL3 trellis parts, and Normalize refuses the mixed 2880/2944
-  // residual width because component execution does not pad/slice activations
-  // across EXL3 linears.
+  // 2944 while leaving dense norms/embeddings/router at 2880. GO-EXL3
+  // (padded-width EXL3 products) supports this mixed 2880/2944 residual width,
+  // so ReadCheckpoint, Normalize, and ValidateSpec all succeed.
   constexpr std::string_view kExl3Path =
       "/mnt/llm/checkpoints/hf/turboderp/"
       "gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515";
@@ -682,16 +681,11 @@ TEST(ImportModelOptModelsTest, NormalizesGptOssMxfp4AndExl3Checkpoints) {
     EXPECT_EQ(cp->architecture, "gpt_oss");
     EXPECT_EQ(cp->quantization, "exl3");
     auto plan = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
-    ASSERT_FALSE(plan.has_value());
-    EXPECT_EQ(plan.error().rule, Rule::kContainer);
-    // The refusal is the padded width, not any container problem: the
-    // trellis q_proj is [2944, 4096] where the 2880-wide residual implies
-    // [2880, 4096].
-    const std::string reason = plan.error().ToString();
-    EXPECT_NE(reason.find("normalized tensors do not satisfy their components"), std::string::npos)
-        << reason;
-    EXPECT_NE(reason.find("attention.dense role q is [2944, 4096, 1, 1]"), std::string::npos)
-        << reason;
+    ASSERT_TRUE(plan.has_value()) << "Failed to normalize " << kExl3Path << ": "
+                                  << plan.error().ToString();
+    auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+    EXPECT_TRUE(valid.has_value())
+        << "Failed to validate spec for " << kExl3Path << ": " << valid.error();
   }
 }
 

@@ -1232,7 +1232,16 @@ Status VisionLlm::InstallBatch(Half& half, std::span<const PipelineOwner> owners
     if (!evicted) return Error(evicted.error());
     if (*evicted) geometry = half.geometry(owners, half.results);
   }
-  if (!geometry) return Error(geometry.error());
+  if (!geometry) {
+    const std::string& msg = geometry.error();
+    if (msg.find("was not funded") != std::string::npos ||
+        msg.find("not prepaid") != std::string::npos ||
+        msg.find("over budget") != std::string::npos) {
+      capacity_refused_ = true;
+      refused_geometry_bytes_ = std::max<std::uint64_t>(half.typed->plan_floor_bytes(), 8ULL << 20U);
+    }
+    return Error(msg);
+  }
   if (auto replaced = half.typed->ReplaceGeometry(std::move(*geometry)); !replaced) {
     // Refused for room: the caller may reclaim that geometry's bytes
     // (encoder_bytes) and encode again, as for a stage refused for room.

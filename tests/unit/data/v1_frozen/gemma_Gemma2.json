@@ -1,20 +1,20 @@
 {
  "digests": {
-  "continued.0": "738337441f8cf179c14b56d9d25281f2ff992aabe98d44849ab902166a458e14",
-  "continued.1": "3e2436210ff6eb625bc191b61482f47cbc8b19a2be7a1425f64933d49f918d5b",
-  "heads.0": "e8b7800ea07df492b93d8e73a9f62d2e448e722905febaeef155eda9c1b3da17",
-  "heads.1": "f4f641f3ab0acbbaff95e1e77e9439e833eb04a461ad2b4b5fa37e6e141e2869",
+  "continued.0": "609fbae617e5ed22b36970dac11738e45383d86d3a9e1c42ad1ade76ac9b9c81",
+  "continued.1": "0d9e9a7907a4c66662401b2f9bdef4c39aa6f081157e6af39a9519f792e65cee",
+  "heads.0": "84e6879761f5495ecd86a70f5d9d8eba1a836ab7c5ca178be7aad8b14a840ca6",
+  "heads.1": "bb69762283b5c86c27e598d422a859a00cf6061a97a61c5aaaec644c014a7d7c",
   "history.0": "34934b56a74ca1a5db9d2de7294fcba041f076a3958025a0a2cbb2ad85c53ea7",
   "history.1": "9ce681dc788fcdb6ded77de30e8840533ed5901c1aa90268321dfb245f035a13",
-  "logits.0": "d588bac2362bc331fa76aa0451556ae1589de85ee034eb15c49411f2787b65ce",
-  "logits.1": "ec2a1d929db42be72ddf5751e33a3c9b411c84699ee56ba1bc47a7fa8d7522c6",
-  "resumed.0": "e16436628664e318d44410afff2f0432d6f7d51173a1e90076d5a28a6214dbad",
-  "resumed.1": "7788e31ee470383ef0992e5a1bdef39adaece186723960e47e269570388a7cb6",
-  "state.0": "0ef019dfb6fa0b41ca5fdb7be91a8bfedd486f6191b672017edd77e551c5cba6",
-  "state.1": "f28fc926a9efbf252563bcaed60e9f5490dbc43215ad680ca440157f89c8d30c",
+  "logits.0": "8a96518c2b968498bbc14fc64297e820abfda8ea62ab639da24df454af27c33a",
+  "logits.1": "ebc4faf59ce688a0d247aaa3bd22395878d57213c95e999bdf5d3073353901bd",
+  "resumed.0": "411b43620aaa9209d088fc407e16ea543dc3d4fb8777f196f829c525dd6524cf",
+  "resumed.1": "d417a991ae68a63cc747c6adb9200ff555b1ebe537d52976850424c48079b486",
+  "state.0": "9b216d32d3fd28efa9a20d7489812f158dc973fb8e8904f3e93ed54da9d62969",
+  "state.1": "576f11e19a4bef8b733b49619533a7b6ac6309bc11d0e14fa492d6f41fa0d564",
   "tokens.0": "235322,235279,235313,591",
   "tokens.1": "529,235262,818,5279"
  },
  "family": "gemma_Gemma2",
- "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
+ "provenance": "spark (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
 }

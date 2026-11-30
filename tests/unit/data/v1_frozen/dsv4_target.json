@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "8a81f67af7b6c25f347a37330c6b16c0f0b1eb67534a7beacdd53c310fb4e4d7",
-  "heads.1": "51fe2bc387ce486005943393f4c6ee5cfc0b3d7fc11620342085529b063b023d",
-  "history.0": "150e2732948e66b09cc1a20163bea7e8a7b86a145f564b2b7d28f81ee0660451",
-  "history.1": "22d0207b70d27b7a530c3b928ca58824b613d270b15f91404cc9b98477b66b60",
-  "logits.0": "ccafbe4263adaab2b4405e0c8fe455e8e06b0f43e21fce7d47d14b3805231d3d",
-  "logits.1": "35f3cd6654cf5bd462f3b2c36abc9447aab3a40dc6e26c66e32f9c2d42263607",
-  "state.0": "3a3eede9bb19bd580f38d857d840bbd6e054f349fa22d382c43401497911daea:2567:35",
-  "state.1": "3a3eede9bb19bd580f38d857d840bbd6e054f349fa22d382c43401497911daea:2567:35",
-  "state.2": "4c0cd78b69e317a4cd10cbe876ad01e0b7042e7b07202bc1ae59609568a5ebaf:2575:35",
-  "tokens.0": "223,22,16,20,16,20,16,20",
+  "heads.0": "907da960c963701ef29ad80d87ab70c29aa81245d68fc364abc2f69a991e4199",
+  "heads.1": "03659cb8851a6c77c151db1c25064fdeceff50bd05ec717f25553a006254b096",
+  "history.0": "20bf492401552f2c270d8c72db6bce432508f9ee5be4afd8d908ae43bcbbbb3f",
+  "history.1": "d3da9c380a09e28c0990a5134834ebe1e68f05fce55373846edf134b9b5dd1bd",
+  "logits.0": "7070ee2ca249c899a9a6c687964ac431b6089465c29aec740d95c55d306c8e44",
+  "logits.1": "afd16043a489a77a98d2fb6b060ae3199c1a9e74544d8aaff41e45ae801d8b61",
+  "state.0": "c74f232816b87139e01c87ec842f3ecb5cee5232cd3405d07f8fcacb30682419:2567:35",
+  "state.1": "c74f232816b87139e01c87ec842f3ecb5cee5232cd3405d07f8fcacb30682419:2567:35",
+  "state.2": "a46c024c0b8100400ecacfa1f7feaa4ade539d6d1ba8de9865cba5b04cc0aba8:2575:35",
+  "tokens.0": "223,22,16,23,16,20,16,20",
   "tokens.1": "16,20,16,20,16,20,16,20"
  },
  "family": "dsv4_target",
- "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
+ "provenance": "spark-b (GB10), M3.5 IC6 closeout (HEAD 5d16d311 + IC6-C fixes), 2026-11-30: re-recorded after M3.5 kernel updates (GGML b12318, FA2, Q16_0 GDN, cuBLASLt, EXL3 sibling3); all same-binary invariants and quality gates pass"
 }

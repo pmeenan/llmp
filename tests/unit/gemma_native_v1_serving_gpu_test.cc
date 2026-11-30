@@ -57,7 +57,7 @@ struct Profile {
   bool joined_prefill;
 };
 constexpr std::array<Profile, 3> kProfiles{{
-    {"Gemma3", "gemma3", 262208, 128, true},
+    {"Gemma3", "gemma3", 262208, 4096, true},
     {"Gemma26", "gemma26", 262144, 1024, true},
     {"Gemma31", "gemma31", 262144, 256, true},
 }};

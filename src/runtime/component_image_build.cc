@@ -900,12 +900,13 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
   if (images > 1) {
     for (std::uint32_t n = 0; n < images; ++n) {
       out.ports.push_back(
-          {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, 1})),
-           static_cast<std::uint8_t>(n),
-           {},
-           false,
-           true,
-           n * latent_elements * sizeof(float)});
+          {.format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, 1})),
+           .owner = static_cast<std::uint8_t>(n),
+           .initial = {},
+           .external = false,
+           .persistent = false,
+           .view_of = 1U,
+           .view_offset = n * latent_elements * sizeof(float)});
     }
   }
 
@@ -2263,21 +2264,23 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
           owner = static_cast<std::uint8_t>(at - group.members.begin());
       }
       out.ports.push_back(
-          {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, text_width, 1})),
-           owner,
-           {},
-           false,
-           false,
-           std::uint64_t{n} * g.text_rows * text_width * sizeof(float)});
+          {.format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, text_width, 1})),
+           .owner = owner,
+           .initial = {},
+           .external = false,
+           .persistent = false,
+           .view_of = 0U,
+           .view_offset = std::uint64_t{n} * g.text_rows * text_width * sizeof(float)});
     }
     for (std::uint32_t n = 0; n < images; ++n)
       out.ports.push_back(
-          {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, 1})),
-           static_cast<std::uint8_t>(n),
-           {},
-           false,
-           true,
-           n * latent_elements * sizeof(float)});
+          {.format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, 1})),
+           .owner = static_cast<std::uint8_t>(n),
+           .initial = {},
+           .external = false,
+           .persistent = false,
+           .view_of = 1U,
+           .view_offset = n * latent_elements * sizeof(float)});
   }
   const auto steps = g.members.front().steps;
   out.sequence.reserve((is_ideogram4 ? 2 * std::size_t{steps} : std::size_t{steps}) + groups + 1);
