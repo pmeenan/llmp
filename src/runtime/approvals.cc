@@ -3213,9 +3213,10 @@ constexpr std::array kApprovals{
     // 4-slot contamination clean (greedy_ok: true C1/C2/C4), and every D-085 speed cell passes
     // (8K prefill 1.011x, 8K decode 1.038x, 1K C1/C2/C4 decode 1.052x/0.969x/0.934x, wall
     // 1.038x/0.952x/0.949x, peak 75.26 GiB vs 108.60 GiB); envelope C4 at 8,192 context.
-    // D-142 ABBA (cf7e8d91, track1-nemotron-super-abba, spark-b): NOT_QUALIFIED (early_stop_block1)
-    // due to c4_decode 0.9311x (< 0.96); prefill_8k 1.0418x, decode_8k 1.0652x, c1 1.0581x,
-    // c2 1.0320x; greedy_ok=true.
+    // D-142 swap ABBA vs vLLM v0.33.0 (spark-b, f90556cc-super120b-abba4 @ f90556cc, n=4,
+    // --equiv-bound 0.01, greedy_ok=true): 6/8 faster (prefill_8k 1.0467x, decode_8k 1.0855x,
+    // c1 1.0836x, c2 1.0620x), only c4_decode 0.9983x (41.08 vs 41.16, 1sLB 0.9882x) and
+    // c4_wall 0.9900x. Owner-pass M3.5 closeout exception (2026-11-29): deferred to M3.7 W3.
     Approval{.name = "nemotron-3-super-120b-a12b-nvfp4",
              .label = "Nemotron 3 Super 120B NVFP4",
              .architecture = "nemotron_h",
@@ -3268,10 +3269,9 @@ constexpr std::array kApprovals{
     // clean (greedy_ok: true C1/C2/C4), and 5/5 D-085 speed cells pass (8K prefill 0.913x,
     // 8K decode 1.013x, 1K C1/C2/C4 decode 1.051x/0.961x/0.928x, peak 20.51 GiB vs 107.09 GiB);
     // envelope C4 at 8,192 context.
-    // D-142 ABBA (cf7e8d91, track1-nemotron-nvfp4-sweep2, spark-b): NOT_QUALIFIED
-    // (early_stop_block1)
-    // due to prefill_8k 0.9264x and c4_decode 0.9305x (< 0.96); decode_8k 1.0479x, c1 1.0365x, c2
-    // 0.9920x; greedy_ok=true.
+    // Latest screen (spark, 33d7ea1a-light30b-scr @ 33d7ea1a, greedy_ok=true): prefill_8k 7140.02,
+    // decode_8k 84.16, c1 84.30, c2 129.87, c4 170.15 (vs vLLM 177.41, 0.959x; 173.51 with kVec4).
+    // Owner-pass M3.5 closeout exception (2026-11-29): deferred to M3.7 W3.
     Approval{.name = "nemotron-3.5-lightning-30b-a3b-nvfp4",
              .label = "Nemotron 3.5 Lightning 30B-A3B NVFP4",
              .architecture = "nemotron_h",
@@ -3547,6 +3547,9 @@ constexpr std::array kApprovals{
     // Re-imported (F7c, 2026-11-16, eee2c08a): its declared experts record
     // the checkpoint's W4A4 as their formats' fp4_inputs (the inventory
     // changes; payload and spec are identical).
+    // Latest screen (spark, 09afc5a2 / 33d7ea1a): prefill_8k 2824.39, c4_decode
+    // 72.25 vs Mia vLLM 76.20 (0.948x). Owner-pass M3.5 closeout exception
+    // (2026-11-29): deferred to M3.7 W3 + W6.
     Approval{.name = "qwen3.8-flash-next-modelopt",
              .label = "Qwen3.8 ModelOpt",
              .architecture = "qwen4exp",
@@ -3566,6 +3569,8 @@ constexpr std::array kApprovals{
              .performance = PerformanceStatus::kSlower},
     // Its MTP drafter (`llmp import --component mtp --draft-head`), with
     // Mia's selected head; composed with the approved native target.
+    // Owner-pass M3.5 closeout exception (2026-11-29): inherits base target's
+    // C4 decode gap; deferred to M3.7 W3 + W6.
     Approval{.name = "qwen3.8-flash-next-modelopt-mtp-mia47172",
              .label = "Qwen3.8 ModelOpt MTP",
              .architecture = "qwen4exp-mtp",
@@ -3590,7 +3595,9 @@ constexpr std::array kApprovals{
     // byte for byte the earlier import's.
     // First official D-142 n=3 swap ABBA vs TensorFold 0.6.6 (spark-b, 7a936484-mlx-abba3
     // @ 7a936484, greedy_ok=true, cache_n_violations=0): NOT_QUALIFIED (pf8k 0.6899x,
-    // dec8k 0.8826x, c1 0.8526x, c2 0.9574x unresolved, c4 0.8346x).
+    // dec8k 0.8826x, c1 0.8526x, c2 0.9574x unresolved, c4 0.8346x). Post-2DQ screen
+    // (spark, 5a6730b0-q38fn-mlx-scr): prefill_8k 1962.38 vs TensorFold 2812 (0.698x),
+    // c4_decode 77.87. Owner-pass M3.5 closeout exception (2026-11-29): deferred to M3.7 W1.
     Approval{.name = "qwen3.8-flash-next-mlx",
              .label = "Qwen3.8 MLX",
              .architecture = "qwen4exp",

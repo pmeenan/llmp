@@ -4674,7 +4674,12 @@ approaches where models are already bandwidth-saturated. Every optimization
 lands in shared components, patterns, or kernels (D-107) and defaults to
 enabled across its valid architectural domain (Rule 11).
 
-**Entry:** M3.5 exit (all supported models D-142 qualified), guided by the
+**Entry:** M3.5 exit (**86 / 91** approved models D-142 `kQualified`, plus **5**
+explicit owner-pass closeout exceptions on 2026-11-29 carried directly into M3.7:
+`qwen3.8-flash-next-mlx` prefill `0.698×` → **W1**;
+`nemotron-3-super-120b-a12b-nvfp4` C4 `0.9983×`, `nemotron-3.5-lightning-30b-a3b-nvfp4`
+C4 `0.959×`, and `qwen3.8-flash-next-modelopt` (+ `-mtp-mia47172`) C4 `0.948×` →
+**W3 / W6**), guided by the
 retroactive Layer-1 GB10 roofline baseline
 ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)),
 the GB10 SM functional-unit overlap audit

@@ -27,8 +27,20 @@ drafter (Mia's list) has pinned approval rows and v1 artifacts since
 ([qwen-modelopt-v1](experiments/m36-numerical-audit/qwen-modelopt-v1.md)).
 Its MLX import (`Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80`, its norms
 and A folded as ModelOpt's) has a pinned serving approval row in `approvals.cc`
-and is admitted for serving, but its D-142 performance status is `unmeasured`
-(no serving comparison or speed gate vs TensorFold has run on it yet). Qwen3.8's v0 GGML-experts form has no v1
+and is admitted for serving (`kSlower`, owner-pass M3.5 closeout exception
+2026-11-29 deferred to M3.7 W1).
+
+**M3.5 D-142 Closeout (2026-11-29):** **86 / 91** approved models are officially
+`kQualified` under D-142 (interleaved ABBA `>= 1.000×` per phase or within the
+1% parity bound). The remaining **5 `kSlower`** entries carry an explicit
+**owner-pass M3.5 closeout exception (2026-11-29)** until their underlying
+architectures are addressed in **M3.7**:
+- `nemotron-3-super-120b-a12b-nvfp4` (`c4_decode 0.9983×`, 1sLB `0.9882×`; 6/8 cells `faster` `1.05–1.09×`) → **M3.7 W3**
+- `nemotron-3.5-lightning-30b-a3b-nvfp4` (`c4_decode 170.15` vs vLLM `177.41`, `0.959×`; `prefill_8k`/`decode_8k`/`c1` `faster`) → **M3.7 W3**
+- `qwen3.8-flash-next-modelopt` (`c4_decode 72.25` vs Mia `76.20`, `0.948×`) & `qwen3.8-flash-next-modelopt-mtp-mia47172` → **M3.7 W3 + W6**
+- `qwen3.8-flash-next-mlx` (`prefill_8k 1962.38` vs TensorFold `2812`, `0.698×`; `c4_decode 77.87`) → **M3.7 W1**
+
+Qwen3.8's v0 GGML-experts form has no v1
 import and is no longer served. Qwen-Image-2.1 is served from its v1
 composition (`62497918…`) with its stored family spec (`ef266ac1…`) and
 component `spec.json` files.
