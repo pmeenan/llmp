@@ -279,6 +279,8 @@ constexpr std::array kQwen35Params = {
         .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
     Require("output_gate_type", "swish", true),
     ParamRule{.key = "attn_output_gate", .type = kBool, .value = {.flag = true}, .optional = true},
+    ParamRule{
+        .key = "rope.mrope_interleaved", .type = kBool, .value = {.flag = true}, .optional = true},
 };
 constexpr std::array kQwen35KeyAliases = {
     keys::kOutputGateType,
@@ -362,7 +364,6 @@ constexpr std::array<std::string_view, 21> kQwen35IgnoredTensors{
 // its question-type embedding `token_types.weight`.
 constexpr std::array<std::string_view, 3> kClefIgnoredPrefixes{"decision.", "dec.", "token_types."};
 constexpr std::array kQwen35Requirements = {
-    ScalarRequirement{.key = "rope.mrope_interleaved", .optional = true, .boolean = true},
     ScalarRequirement{
         .key = "ssm.value_head_dim", .equals_key = "ssm.state_size", .optional = true},
 };

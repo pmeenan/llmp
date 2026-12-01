@@ -103,6 +103,9 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
       return ChargeExecutionMetadata(allowance_ptr, bytes, &node, cap);
     };
     source->release = [allowance_ptr](std::uint64_t bytes) { allowance_ptr->Release(bytes); };
+    source->trim = [allowance_ptr, &node] {
+      return serving_support::TrimExecutionMetadata(allowance_ptr, node);
+    };
     source->identity = base::Sha256{}.Update("llmp-vision-encoder").Update(artifact->id()).Finish();
 
     auto backend = en::CreateDeviceBackend(node, static_cast<std::uint32_t>(index));

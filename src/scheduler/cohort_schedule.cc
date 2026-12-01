@@ -130,7 +130,7 @@ CompatibleGroupSelection SelectCompatibleCohortGroup(std::span<const BatchCandid
     if (result.selected_indices.size() >= max_batch_size) {
       break;
     }
-    if (result.total_memory_bytes + candidates[p].memory_bytes <= memory_budget_bytes) {
+    if (candidates[p].memory_bytes <= memory_budget_bytes - result.total_memory_bytes) {
       result.selected_indices.push_back(p);
       result.total_memory_bytes += candidates[p].memory_bytes;
     }

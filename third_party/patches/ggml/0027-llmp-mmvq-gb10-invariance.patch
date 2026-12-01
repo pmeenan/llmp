@@ -16,7 +16,13 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
          const int generic = calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
          // Only worth the wider block when it actually retires the K loop in half the trips (Observation)
          if (ncols_dst == 1 && !small_k && halve_iters) {
-@@ -1167,24 +1175,33 @@
+@@ -1162,29 +1170,40 @@
+         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+         const uint32_t ncols_dst, const uint32_t ids_stride,
+-        const int warp_size, const int nchannels_dst, cudaStream_t stream) {
++        const int warp_size, const int nchannels_dst, const int cc, cudaStream_t stream) {
+ 
+     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
      const int64_t nblocks_rows =
          (static_cast<int64_t>(nrows_x) + rows_per_block - 1) / rows_per_block;
      const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
@@ -38,8 +44,10 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
 -            stride_row_x, stride_col_y, stride_col_dst,
 -            stride_channel_x, stride_channel_y, stride_channel_dst,
 -            ncols_dst, ids_stride);
-+    for (uint32_t col = 0; col < ncols_dst; col += MMVQ_MAX_BATCH_SIZE) {
-+        const uint32_t chunk = (ncols_dst - col) < MMVQ_MAX_BATCH_SIZE ? (ncols_dst - col) : MMVQ_MAX_BATCH_SIZE;
++    const uint32_t max_batch = static_cast<uint32_t>(get_mmvq_mmid_max_batch(type, cc));
++    GGML_ASSERT(max_batch > 0);
++    for (uint32_t col = 0; col < ncols_dst; col += max_batch) {
++        const uint32_t chunk = (ncols_dst - col) < max_batch ? (ncols_dst - col) : max_batch;
 +        const dim3 block_dims(warp_size, chunk);
 +        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 +        const void * vy_chunk = ((const block_q8_1 *) vy) + static_cast<size_t>(col) * stride_col_y;
@@ -65,7 +73,7 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
      }
  }
  
-@@ -1200,7 +1217,11 @@
+@@ -1200,7 +1219,11 @@
          const int requested_device, ggml_cuda_mmvq_dispatch_record * record, const bool execute) {
  
      GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
@@ -77,7 +85,7 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
  
      const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
      const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
-@@ -1279,7 +1300,14 @@
+@@ -1279,16 +1302,23 @@
          return idle * 8 <= iters_wide * 2;
      };
  
@@ -92,7 +100,17 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
          // Multi-token MUL_MAT_ID path - dedicated MoE kernel
          if (record != nullptr) {
              return; // descriptor API is limited to the ordinary dense MMVQ family
-@@ -1557,7 +1585,11 @@
+         }
+         mul_mat_vec_q_moe_launch<type>(
+             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+             stride_row_x, stride_col_y, stride_col_dst,
+             stride_channel_x, stride_channel_y, stride_channel_dst,
+-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
++            ncols_dst, ids_stride, warp_size, nchannels_dst, cc, stream);
+         return;
+     }
+ 
+@@ -1557,7 +1587,11 @@
      GGML_ASSERT(        nb0        == ts_dst);
      GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
  

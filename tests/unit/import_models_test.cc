@@ -1146,6 +1146,7 @@ TEST(ImportMlxModelsTest, DecodesLikeTheNativeCheckpoint) {
       const double scale = std::abs(kernels::reference::Bf16ToF32(sv));
       const double bias = std::abs(kernels::reference::Bf16ToF32(bv));
       const double bound = scale + (15 * scale / 256) + (bias / 256) + 1e-12;
+      ASSERT_TRUE(std::isfinite(got[i]) && std::isfinite(want[i])) << "non-finite at i=" << i;
       worst = std::max(worst, std::abs(static_cast<double>(got[i]) - want[i]) / bound);
     }
     EXPECT_LE(worst, 1.0);
@@ -1577,11 +1578,13 @@ TEST(ImportGenericModelsTest, NativeMathMetadataCannotDisappearIntoAuxiliaryName
                  << " is absent (the NAS model archive, docs/model-archive.md)";
   auto source = ReadCheckpoint(directory);
   ASSERT_TRUE(source) << source.error().ToString();
-  auto ordinary_axes = *source;
-  for (auto& entry : ordinary_axes.metadata)
+  auto non_interleaved = *source;
+  for (auto& entry : non_interleaved.metadata)
     if (entry.key == "text_config.rope_parameters.mrope_interleaved") entry.value = false;
-  auto equivalent_text = Normalize(std::move(ordinary_axes), {4ULL << 30U, 1ULL << 48U});
-  ASSERT_TRUE(equivalent_text) << equivalent_text.error().ToString();
+  // Multimodal qwen3_5 runs interleaved M-RoPE on 3D (t, h, w) media positions, so
+  // mrope_interleaved=false must be refused honestly rather than silently mis-rotated.
+  auto refused_mrope = Normalize(std::move(non_interleaved), {4ULL << 30U, 1ULL << 48U});
+  EXPECT_FALSE(refused_mrope);
   for (const auto& [key, value] : std::vector<MetaEntry>{
            {"text_config.use_bidirectional_attention", true},
            {"text_config.rope_parameters.rope_type", std::string("dynamic")},

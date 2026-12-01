@@ -154,8 +154,8 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           return std::unexpected(*err);
         auto parsed = chat::ParseMediaSource(value, "audio/wav", 0, false);
         if (!parsed || parsed->bytes.empty())
-          return Bad(std::format("audio[{}] is not a base64 audio clip{}{}", i,
-                                 parsed ? "" : ": ", parsed ? std::string() : parsed.error()),
+          return Bad(std::format("audio[{}] is not a base64 audio clip{}{}", i, parsed ? "" : ": ",
+                                 parsed ? std::string() : parsed.error()),
                      "audio");
         if (!parsed->media_type.starts_with("audio/"))
           return Bad(std::format("audio[{}] is {}, not audio", i, parsed->media_type), "audio");
@@ -273,6 +273,9 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
         }
         options_node = val;
       } else if (key == "legend") {
+        if (HasNonFiniteNumber(val)) {
+          return Bad("question legend must not contain non-finite numbers", "legend");
+        }
         legend_node = val;
       } else if (key == "levels") {
         if (val.is_integer()) {

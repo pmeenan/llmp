@@ -92,8 +92,8 @@ constexpr auto kPositions = E(K::kMultiply, kPosSide, kPosSide);
 // Dynamic geometry alignment cell: patch_size * spatial_merge_size = 32.
 constexpr auto kCell = E(K::kMultiply, kPatch, kMerge);
 constexpr auto kCellPixels = E(K::kMultiply, kCell, kCell);
-constexpr auto kLeastCells = I(4);     // 4 cells = 4096 px (~min_pixels 3136)
-constexpr auto kMostCells = I(2304);   // 48x48 cells (matches qwen3vl_merger GB10 bound)
+constexpr auto kLeastCells = I(4);    // 4 cells = 4096 px (~min_pixels 3136)
+constexpr auto kMostCells = I(2304);  // 48x48 cells (matches qwen3vl_merger GB10 bound)
 constexpr auto kMinPixels = E(K::kMultiply, kLeastCells, kCellPixels);
 constexpr auto kMaxPixels = E(K::kMultiply, kMostCells, kCellPixels);
 constexpr auto kFirstSide = E(K::kMultiply, kSixteen, kCell);  // 512x512 warmup geometry
@@ -212,8 +212,7 @@ constexpr RecipeNode LayerNode(std::string_view name, std::string_view kind,
           .group_index = kBlock};
 }
 
-const RecipeNode kLn1 =
-    LayerNode("ln1.{block}", "norm.layer", kLnP, kLn1W, Link("stream.{block}"));
+const RecipeNode kLn1 = LayerNode("ln1.{block}", "norm.layer", kLnP, kLn1W, Link("stream.{block}"));
 const RecipeNode kQkv =
     LayerNode("qkv.{block}", "projection.spatial", kQkvP, kQkvW, Link("ln1.{block}"));
 const RecipeNode kRope =
@@ -240,8 +239,8 @@ const RecipeNode kRes2{.name = "next.{block}",
                        .auxiliary = Link("res1.{block}"),
                        .has_auxiliary = true};
 
-const std::array kBlockSteps{Node(kLn1), Node(kQkv), Node(kRope), Node(kAttend), Node(kProj),
-                             Node(kRes1), Node(kLn2), Node(kFc1), Node(kFc2),    Node(kRes2)};
+const std::array kBlockSteps{Node(kLn1),  Node(kQkv), Node(kRope), Node(kAttend), Node(kProj),
+                             Node(kRes1), Node(kLn2), Node(kFc1),  Node(kFc2),    Node(kRes2)};
 
 const RecipeRepeat kSeg0{.index = "block",
                          .count = kSeg0Count,
@@ -430,49 +429,43 @@ const RecipeNode kCat2{.name = "packed",
                        .has_auxiliary = true};
 
 const std::array kSteps{
-    Node(kInput),
-    Node(kPatches),
-    Node(kPosition),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg0},
-    Node(kDs0Merge),
-    Node(kDs0Ln),
-    Node(kDs0Fc1),
-    Node(kDs0Act),
-    Node(kDs0Fc2),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg1},
-    Node(kDs1Merge),
-    Node(kDs1Ln),
-    Node(kDs1Fc1),
-    Node(kDs1Act),
-    Node(kDs1Fc2),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg2},
-    Node(kDs2Merge),
-    Node(kDs2Ln),
-    Node(kDs2Fc1),
-    Node(kDs2Act),
-    Node(kDs2Fc2),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg3},
-    Node(kMainLn),
-    Node(kMainMerge),
-    Node(kMainFc1),
-    Node(kMainAct),
-    Node(kMainFc2),
-    Node(kCat0),
-    Node(kCat1),
-    Node(kCat2),
+    Node(kInput),    Node(kPatches),
+    Node(kPosition), RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg0},
+    Node(kDs0Merge), Node(kDs0Ln),
+    Node(kDs0Fc1),   Node(kDs0Act),
+    Node(kDs0Fc2),   RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg1},
+    Node(kDs1Merge), Node(kDs1Ln),
+    Node(kDs1Fc1),   Node(kDs1Act),
+    Node(kDs1Fc2),   RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg2},
+    Node(kDs2Merge), Node(kDs2Ln),
+    Node(kDs2Fc1),   Node(kDs2Act),
+    Node(kDs2Fc2),   RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kSeg3},
+    Node(kMainLn),   Node(kMainMerge),
+    Node(kMainFc1),  Node(kMainAct),
+    Node(kMainFc2),  Node(kCat0),
+    Node(kCat1),     Node(kCat2),
 };
 
 const RecipeSpatialOperand kPrimary{
     .shape = {.width = kFirstSide, .height = kFirstSide, .channels = kChannels, .images = kOne}};
 const std::array kOutputs{RecipeSpatialShape{
     .width = kOutSide, .height = kOutSide, .channels = kTotalOutWidth, .images = kOne}};
+constexpr std::array kChecks{
+    RecipeCheck{.key = "thinker_config.vision_config.apply_vit_abs_pos_embed",
+                .kind = RecipeCheck::Kind::kBool,
+                .flag = true},
+    RecipeCheck{.key = "thinker_config.vision_config.hidden_act",
+                .kind = RecipeCheck::Kind::kString,
+                .text = "gelu_pytorch_tanh"},
+};
 const StageRecipe kRecipe{.name = "vision",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
                           .stream_width = kChannels,
                           .primary_input = kPrimary,
                           .steps = kSteps,
-                          .expected_outputs = kOutputs};
+                          .expected_outputs = kOutputs,
+                          .checks = kChecks};
 
 constexpr std::string_view kControl = "omni prompt/audio/vision control token id";
 constexpr std::string_view kHfDefault = "transformers PretrainedConfig default";
@@ -528,8 +521,7 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"thinker_config.vision_config.hidden_act",
                        "gelu_pytorch_tanh bound by recipe"},
     AuxiliaryNamespace{"thinker_config.vision_config.id2label.", kHfDefault},
-    AuxiliaryNamespace{"thinker_config.vision_config.in_chans",
-                       "duplicated in in_channels"},
+    AuxiliaryNamespace{"thinker_config.vision_config.in_chans", "duplicated in in_channels"},
     AuxiliaryNamespace{"thinker_config.vision_config.initializer_range", "training weight init"},
     AuxiliaryNamespace{"thinker_config.vision_config.is_decoder", kHfDefault},
     AuxiliaryNamespace{"thinker_config.vision_config.is_encoder_decoder", kHfDefault},
@@ -573,11 +565,7 @@ constexpr std::array kAuxiliary{
 };
 
 constexpr std::array<std::string_view, 5> kIgnoredPrefixes{
-    "talker.",
-    "code2wav.",
-    "thinker.audio_tower.",
-    "thinker.lm_head.",
-    "thinker.model.",
+    "talker.", "code2wav.", "thinker.audio_tower.", "thinker.lm_head.", "thinker.model.",
 };
 
 const Mapping kMapping{.architecture = "qwen3_omni_vision",

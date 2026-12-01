@@ -236,8 +236,12 @@ std::expected<void, CommitmentError> CommitmentLedger::Retire(GrantId grant) {
   Domain& state = domains_.at(found->domain);
   state.cohort.erase(std::ranges::remove(state.cohort, grant).begin(), state.cohort.end());
   if (state.resumption) {
-    std::vector<GrantId>& resumed = state.resumption->cohort;
-    resumed.erase(std::ranges::remove(resumed, grant).begin(), resumed.end());
+    if (state.resumption->substitute == grant) {
+      state.resumption.reset();
+    } else {
+      std::vector<GrantId>& resumed = state.resumption->cohort;
+      resumed.erase(std::ranges::remove(resumed, grant).begin(), resumed.end());
+    }
   }
   (void)grants_.Erase(grant);
   return {};

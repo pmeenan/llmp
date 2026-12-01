@@ -126,6 +126,20 @@ struct SlotRule {
   // 4's KV-shared layers): the slot is at the layers before them, or
   // (count_above) at them.
   bool count_from_end = false;
+  // kLayer, kSide: per-layer 0/nonzero frequency table of length `layers`
+  // (MiMo-V2's `moe_layer_freq`). May appear beside `count_key` as an
+  // alternative dialect spelling; a source providing both is refused as
+  // conflicting. With `count_above == false`, selects entries == 0; with
+  // `count_above == true`, selects entries != 0.
+  std::string_view freq_key{};
+  // When true, `count_key` is a 1-based periodic cadence step
+  // (`(layer + 1) % step == 0`, default step 1 when absent; Llama 4's
+  // `interleave_moe_layer_step`) rather than a leading/trailing count.
+  // `count_above == true` selects layers matching the cadence; false selects
+  // the others. If `step_layers_key` is also set and present in the source,
+  // its explicit 0-based layer list selects the cadence set.
+  bool count_is_step = false;
+  std::string_view step_layers_key{};
   // kSide: a side input a layer it is at, named "<slot>_<layer>", its
   // tensor rules' {layer} that layer's, read by that layer alone (a table
   // each layer has of its own: DeepSeek V4's token-hash routing).
@@ -724,8 +738,9 @@ struct SourceDialect {
   std::span<const TensorPartOverride> parts{};
   struct SlotSourceOverride {
     std::string_view slot{};
-    std::optional<std::string_view> gate{}, layers_key{}, count_key{}, layers_alias{};
-    std::optional<bool> gate_absent{}, count_above{};
+    std::optional<std::string_view> gate{}, layers_key{}, count_key{}, freq_key{},
+        step_layers_key{}, layers_alias{};
+    std::optional<bool> gate_absent{}, count_above{}, count_is_step{};
     std::optional<std::uint8_t> alias_index_base{};
   };
   std::span<const SlotSourceOverride> slots{};

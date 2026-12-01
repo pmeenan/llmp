@@ -288,8 +288,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
     for (const PromptMedia& m : media) {
       if (m.rows == 0 || m.first < end || std::uint64_t{m.first} + m.rows > tokens.size())
         return Error("a side step's injected rows are not sorted, disjoint spans of its prompt");
-      if (m.bidirectional)
-        return Error("a side step takes causal injected rows only");
+      if (m.bidirectional) return Error("a side step takes causal injected rows only");
       if (m.device != 0 ? !m.values.empty() || m.device_bytes != std::uint64_t{m.rows} * embed_row
                         : m.values.size() != std::size_t{m.rows} * width)
         return Error(std::format("{} injected rows need {} values of width {}, given {}", m.rows,
@@ -2187,7 +2186,6 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             joined_follower = true;
             const bool joined_ok = prefix_transfers_.Join(ticket.ticket_id, &leader_slot);
             if (!joined_ok) {
-              prefix_transfers_.ReleaseFollower(ticket.ticket_id);
               auto cur = std::ranges::find_if(
                   shared_prefix_checkpoints_,
                   [&](const SharedPrefixCheckpoint& x) { return x.handle == target_handle; });
@@ -2306,12 +2304,15 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                 *source_slot == 0 ? default_branch_ : *extra_branches_[*source_slot - 1];
             struct PeerSelectionGuard {
               engine::ModelRunner* runner = nullptr;
+              engine::PagedNode* node = nullptr;
+              std::uint32_t stream = 0;
               std::vector<std::uint32_t> original_slots;
               bool changed = false;
+              bool refreshed = false;
               bool ok = false;
-              PeerSelectionGuard(engine::ModelRunner* r, std::uint32_t count,
-                                 std::uint32_t peer_slot)
-                  : runner(r) {
+              PeerSelectionGuard(engine::ModelRunner* r, engine::PagedNode* n, std::uint32_t s_id,
+                                 std::uint32_t count, std::uint32_t peer_slot)
+                  : runner(r), node(n), stream(s_id) {
                 if (runner == nullptr) return;
                 const engine::SlotMask active_mask = runner->slots().active();
                 if ((active_mask & (engine::SlotMask{1} << peer_slot)) != 0) {
@@ -2327,8 +2328,18 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                 }
                 with_peer.push_back(peer_slot);
                 if (runner->slots().SelectSlots(with_peer)) {
-                  changed = true;
-                  ok = true;
+                  if (node != nullptr && node->InRequest(stream)) {
+                    if (node->TryRefreshRequest(stream, runner->slots().execution())) {
+                      refreshed = true;
+                      changed = true;
+                      ok = true;
+                    } else {
+                      std::ignore = runner->slots().SelectSlots(original_slots);
+                    }
+                  } else {
+                    changed = true;
+                    ok = true;
+                  }
                 }
               }
               PeerSelectionGuard(const PeerSelectionGuard&) = delete;
@@ -2338,9 +2349,13 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               ~PeerSelectionGuard() {
                 if (changed && runner != nullptr) {
                   std::ignore = runner->slots().SelectSlots(original_slots);
+                  if (refreshed && node != nullptr && node->InRequest(stream)) {
+                    std::ignore = node->TryRefreshRequest(stream, runner->slots().execution());
+                  }
                 }
               }
-            } peer_selection{runner_ ? &*runner_ : nullptr, branch_count_, *source_slot};
+            } peer_selection{runner_ ? &*runner_ : nullptr, node_, paged().stream(), branch_count_,
+                             *source_slot};
             if (peer_selection.ok && BranchIdle(leader_branch) &&
                 !leader_branch.HeldByContinuation() && !leader_branch.needs_clear_ &&
                 StateUsableFor(leader_branch) && !SpilledFor(leader_branch) &&
@@ -2431,6 +2446,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                       return Clear(branch, prompt, conversation);
                     }
                   }
+                } else if (StateRefusedFor(branch) && StateUsableFor(branch)) {
+                  return Error(prep.error());
                 }
               }
             }
@@ -2516,11 +2533,15 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       const auto position = static_cast<std::uint32_t>(best_len);
       struct PeerSelectionGuard {
         engine::ModelRunner* runner = nullptr;
+        engine::PagedNode* node = nullptr;
+        std::uint32_t stream = 0;
         std::vector<std::uint32_t> original_slots;
         bool changed = false;
+        bool refreshed = false;
         bool ok = false;
-        PeerSelectionGuard(engine::ModelRunner* r, std::uint32_t count, std::uint32_t peer_slot)
-            : runner(r) {
+        PeerSelectionGuard(engine::ModelRunner* r, engine::PagedNode* n, std::uint32_t s_id,
+                           std::uint32_t count, std::uint32_t peer_slot)
+            : runner(r), node(n), stream(s_id) {
           if (runner == nullptr) return;
           const engine::SlotMask active_mask = runner->slots().active();
           if ((active_mask & (engine::SlotMask{1} << peer_slot)) != 0) {
@@ -2536,8 +2557,18 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           }
           with_peer.push_back(peer_slot);
           if (runner->slots().SelectSlots(with_peer)) {
-            changed = true;
-            ok = true;
+            if (node != nullptr && node->InRequest(stream)) {
+              if (node->TryRefreshRequest(stream, runner->slots().execution())) {
+                refreshed = true;
+                changed = true;
+                ok = true;
+              } else {
+                std::ignore = runner->slots().SelectSlots(original_slots);
+              }
+            } else {
+              changed = true;
+              ok = true;
+            }
           }
         }
         PeerSelectionGuard(const PeerSelectionGuard&) = delete;
@@ -2547,9 +2578,13 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
         ~PeerSelectionGuard() {
           if (changed && runner != nullptr) {
             std::ignore = runner->slots().SelectSlots(original_slots);
+            if (refreshed && node != nullptr && node->InRequest(stream)) {
+              std::ignore = node->TryRefreshRequest(stream, runner->slots().execution());
+            }
           }
         }
-      } peer_selection{runner_ ? &*runner_ : nullptr, branch_count_, *best_slot};
+      } peer_selection{runner_ ? &*runner_ : nullptr, node_, paged().stream(), branch_count_,
+                       *best_slot};
       if (peer_selection.ok && SettleFor(peer) && CursorFor(peer) == position &&
           peer.history_.size() == position) {
         if (auto r = Clear(branch, prompt, conversation); !r) {

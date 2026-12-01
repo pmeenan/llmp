@@ -98,12 +98,16 @@ std::vector<std::uint32_t> ChooseWaveConfidenceBudgets(
   return budgets;
 }
 
+namespace {
+constexpr std::uint32_t kMaxBudgetRows = 65536;
+}  // namespace
+
 std::vector<double> BudgetCostsByTotalRows(
     std::span<const std::pair<std::uint32_t, double>> points) {
   if (points.empty()) return {};
   std::vector<std::pair<std::uint32_t, double>> at(points.begin(), points.end());
   for (const auto& [rows, cost] : at)
-    if (!(cost > 0.0) || !std::isfinite(cost)) return {};
+    if (rows > kMaxBudgetRows || !(cost > 0.0) || !std::isfinite(cost)) return {};
   std::ranges::sort(at);
   for (std::size_t i = 1; i < at.size(); ++i)
     if (at[i].first == at[i - 1].first) return {};
@@ -139,9 +143,9 @@ std::expected<std::vector<std::vector<double>>, std::string> ParseBudgetCostTabl
     std::uint32_t width = 0;
     const std::string_view width_sv =
         (colon != std::string_view::npos) ? part.substr(0, colon) : std::string_view{};
-    if (colon == std::string_view::npos || colon == 0 ||
-        std::from_chars(width_sv.begin(), width_sv.end(), width).ptr != width_sv.end() ||
-        width == 0 || width > max_width || !costs[width].empty())
+    const auto width_res = std::from_chars(width_sv.begin(), width_sv.end(), width);
+    if (colon == std::string_view::npos || colon == 0 || width_res.ec != std::errc{} ||
+        width_res.ptr != width_sv.end() || width == 0 || width > max_width || !costs[width].empty())
       return bad();
     std::vector<std::pair<std::uint32_t, double>> points;
     std::string_view rest = part.substr(colon + 1);
@@ -157,9 +161,11 @@ std::expected<std::vector<std::vector<double>>, std::string> ParseBudgetCostTabl
           (eq != std::string_view::npos) ? point.substr(0, eq) : std::string_view{};
       const std::string_view cost_sv =
           (eq != std::string_view::npos) ? point.substr(eq + 1) : std::string_view{};
+      const auto rows_res = std::from_chars(rows_sv.begin(), rows_sv.end(), rows);
+      const auto cost_res = std::from_chars(cost_sv.begin(), cost_sv.end(), cost);
       if (eq == std::string_view::npos || eq == 0 || cost_sv.empty() ||
-          std::from_chars(rows_sv.begin(), rows_sv.end(), rows).ptr != rows_sv.end() ||
-          std::from_chars(cost_sv.begin(), cost_sv.end(), cost).ptr != cost_sv.end())
+          rows_res.ec != std::errc{} || rows_res.ptr != rows_sv.end() || rows > kMaxBudgetRows ||
+          cost_res.ec != std::errc{} || cost_res.ptr != cost_sv.end())
         return bad();
       points.emplace_back(rows, cost);
     }

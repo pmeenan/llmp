@@ -677,10 +677,10 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       reused =
           model_.ReusePrompt(branch_, tokens_, reused_, fresh_, resume_, go_on, run_.stopped, this);
     if (!reused) {
-      if (defer_capacity && model_.SpilledFor(branch_) && model_.StateRefusedFor(branch_) &&
-          model_.StateUsableFor(branch_)) {
-        // Its spilled state's restore refused for capacity, before any
-        // change: the same unit again once there is room.
+      if (defer_capacity && model_.StateRefusedFor(branch_) && model_.StateUsableFor(branch_)) {
+        // State restore (spilled state, turn checkpoint, or shared-prefix
+        // checkpoint) refused for capacity before completing: retry this unit
+        // once reclaim or peer completion makes room.
         refused_ = true;
         return std::unexpected(reused.error());
       }

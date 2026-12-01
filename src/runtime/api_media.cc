@@ -187,11 +187,12 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
       if (!v.is_string()) {
         return Bad("response_format must be a string", "response_format");
       }
-      if (v.string() == "url") {
-        return Bad("url response_format is not supported; use b64_json", "response_format");
+      if (v.string() == "url" || v.string() == "png") {
+        return Bad(std::format("{} response_format is not supported; use b64_json", v.string()),
+                   "response_format", "unsupported_parameter");
       }
-      if (v.string() != "b64_json" && v.string() != "png") {
-        return Bad("response_format must be 'b64_json' or 'png'", "response_format");
+      if (v.string() != "b64_json") {
+        return Bad("response_format must be 'b64_json'", "response_format");
       }
       if (auto err = ChargeParser(memory, req_charge, v.string().size(), "response_format")) {
         return std::unexpected(*err);
@@ -201,8 +202,12 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
       if (!v.is_string()) {
         return Bad("background must be a string", "background");
       }
-      if (v.string() != "auto" && v.string() != "transparent" && v.string() != "opaque") {
-        return Bad("background must be 'auto', 'transparent', or 'opaque'", "background");
+      if (v.string() == "transparent") {
+        return Bad("background 'transparent' is not supported; use 'auto' or 'opaque'",
+                   "background", "unsupported_parameter");
+      }
+      if (v.string() != "auto" && v.string() != "opaque") {
+        return Bad("background must be 'auto' or 'opaque'", "background");
       }
       if (auto err = ChargeParser(memory, req_charge, v.string().size(), "background")) {
         return std::unexpected(*err);
@@ -1056,50 +1061,100 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     return s;
   };
 
-  if (content_type.contains("multipart/form-data")) {
+  const auto first_semi = content_type.find(';');
+  const std::string_view raw_media_type = trim(
+      first_semi == std::string_view::npos ? content_type : content_type.substr(0, first_semi));
+  std::string media_type;
+  media_type.reserve(raw_media_type.size());
+  for (const char c : raw_media_type) {
+    media_type.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+  }
+
+  if (media_type == "multipart/form-data") {
+    std::string boundary_storage;
     std::string_view boundary;
-    {
-      auto semi = content_type.find(';');
-      while (semi != std::string_view::npos) {
-        std::string_view rest = content_type.substr(semi + 1);
-        auto next_semi = rest.find(';');
-        std::string_view param =
-            trim(next_semi == std::string_view::npos ? rest : rest.substr(0, next_semi));
-        auto eq = param.find('=');
-        if (eq != std::string_view::npos) {
-          std::string_view pkey = trim(param.substr(0, eq));
-          constexpr std::string_view kBoundary = "boundary";
-          bool match = (pkey.size() == kBoundary.size());
-          for (std::size_t i = 0; match && i < kBoundary.size(); ++i) {
-            const char c = pkey[i];
-            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-            if (lower != kBoundary[i]) {
-              match = false;
+    if (first_semi != std::string_view::npos) {
+      std::size_t pos = first_semi + 1;
+      while (pos < content_type.size()) {
+        while (pos < content_type.size() &&
+               (content_type[pos] == ' ' || content_type[pos] == '\t' ||
+                content_type[pos] == '\r' || content_type[pos] == '\n' ||
+                content_type[pos] == ';')) {
+          ++pos;
+        }
+        if (pos >= content_type.size()) break;
+        const std::size_t key_start = pos;
+        while (pos < content_type.size() && content_type[pos] != '=' && content_type[pos] != ';') {
+          ++pos;
+        }
+        const std::string_view pkey = trim(content_type.substr(key_start, pos - key_start));
+        if (pos >= content_type.size() || content_type[pos] != '=') {
+          if (pos < content_type.size()) ++pos;
+          continue;
+        }
+        ++pos;  // skip '='
+        while (pos < content_type.size() &&
+               (content_type[pos] == ' ' || content_type[pos] == '\t' ||
+                content_type[pos] == '\r' || content_type[pos] == '\n')) {
+          ++pos;
+        }
+        constexpr std::string_view kBoundary = "boundary";
+        bool match = (pkey.size() == kBoundary.size());
+        for (std::size_t i = 0; match && i < kBoundary.size(); ++i) {
+          const char c = pkey[i];
+          const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+          if (lower != kBoundary[i]) {
+            match = false;
+          }
+        }
+        if (pos < content_type.size() && content_type[pos] == '"') {
+          ++pos;  // skip opening '"'
+          std::string unquoted;
+          bool closed = false;
+          while (pos < content_type.size()) {
+            if (content_type[pos] == '\\' && pos + 1 < content_type.size()) {
+              unquoted.push_back(content_type[pos + 1]);
+              pos += 2;
+              continue;
             }
+            if (content_type[pos] == '"') {
+              closed = true;
+              ++pos;
+              break;
+            }
+            unquoted.push_back(content_type[pos]);
+            ++pos;
+          }
+          if (!closed) {
+            return Bad(match ? "unterminated quoted boundary in multipart/form-data"
+                             : "unterminated quoted parameter in multipart/form-data",
+                       "content-type");
           }
           if (match) {
-            boundary = trim(param.substr(eq + 1));
+            boundary_storage = std::move(unquoted);
+            boundary = boundary_storage;
             break;
           }
+          const auto next_semi = content_type.find(';', pos);
+          if (next_semi == std::string_view::npos) break;
+          pos = next_semi + 1;
+        } else {
+          const std::size_t val_start = pos;
+          const auto next_semi = content_type.find(';', pos);
+          const std::size_t val_end =
+              next_semi == std::string_view::npos ? content_type.size() : next_semi;
+          const std::string_view val = trim(content_type.substr(val_start, val_end - val_start));
+          if (match) {
+            boundary = val;
+            break;
+          }
+          if (next_semi == std::string_view::npos) break;
+          pos = next_semi + 1;
         }
-        if (next_semi == std::string_view::npos) {
-          break;
-        }
-        semi += 1 + next_semi;
       }
     }
     if (boundary.empty()) {
       return Bad("missing boundary in multipart/form-data", "content-type");
-    }
-    if (boundary.starts_with('"')) {
-      const auto qend = boundary.find('"', 1);
-      if (qend == std::string_view::npos) {
-        return Bad("unterminated quoted boundary in multipart/form-data", "content-type");
-      }
-      boundary = boundary.substr(1, qend - 1);
-    }
-    if (boundary.empty()) {
-      return Bad("empty boundary in multipart/form-data", "content-type");
     }
 
     const auto extract_disposition_name = [&](std::string_view headers) -> std::string {

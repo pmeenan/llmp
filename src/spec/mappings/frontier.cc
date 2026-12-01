@@ -155,6 +155,8 @@ constexpr std::array kGptOssKeyAliases{
     KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
     KeyAlias{"rope_scaling.type", "rope.scaling.type"},
     KeyAlias{"rope_scaling.truncate", "rope.scaling.truncate"},
+    keys::kHiddenAct,
+    keys::kAttentionBias,
 };
 
 // gpt-oss's rotation: rope.scaling.type yarn reads the factor, original
@@ -226,6 +228,8 @@ constexpr std::array kGptOssParams = {
     Flag("moe", "expert_bias", true),
     Name("moe", "router_input", "stream"),
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Require("hidden_act", "silu", true),
+    ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = true}, .optional = true},
 };
 
 #undef LLMP_GPT_OSS_YARN
@@ -233,8 +237,6 @@ constexpr std::array kGptOssParams = {
 constexpr auto kGptOssAuxiliary =
     Concat(kNativeAuxiliary,
            std::array{
-               AuxiliaryNamespace{"attention_bias", "attention projection bias configuration"},
-               AuxiliaryNamespace{"hidden_act", "activation function configuration"},
                AuxiliaryNamespace{"initial_context_length", "initial pre-YaRN context length"},
                AuxiliaryNamespace{"output_router_logits", "router logits diagnostic flag"},
                AuxiliaryNamespace{"router_aux_loss_coef", "training router aux loss coefficient"},
@@ -258,12 +260,14 @@ constexpr std::array kMimo2Slots = {
     SlotRule{.slot = "ffn_dense",
              .site = Site::kLayer,
              .kind = "ffn.glu",
-             .count_key = "leading_dense_block_count"},
+             .count_key = "leading_dense_block_count",
+             .freq_key = "moe_layer_freq"},
     SlotRule{.slot = "moe",
              .site = Site::kLayer,
              .kind = "ffn.moe",
              .count_key = "leading_dense_block_count",
-             .count_above = true},
+             .count_above = true,
+             .freq_key = "moe_layer_freq"},
     SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
     SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
 };
@@ -347,13 +351,25 @@ constexpr std::array kMimo2KeyAliases{
     keys::kKvHeads,
     keys::kHeadDim,
     keys::kRopeTheta,
+    keys::kRopeParametersTheta,
+    keys::kRopeParametersType,
+    KeyAlias{"rope_parameters.type", "rope.scaling.type"},
+    keys::kRopeParametersPartial,
+    keys::kPartialRotary,
     keys::kSlidingWindow,
+    KeyAlias{"attention_chunk_size", "attention.sliding_window"},
+    keys::kHiddenAct,
     keys::kExperts,
     keys::kExpertsUsed,
     keys::kExpertWidth,
     KeyAlias{"n_routed_experts", "expert_count"},
+    KeyAlias{"swa_num_attention_heads", "attention.head_count_swa"},
     KeyAlias{"swa_num_key_value_heads", "attention.head_count_kv_swa"},
+    KeyAlias{"swa_head_dim", "attention.key_length_swa"},
+    KeyAlias{"swa_v_head_dim", "attention.value_length_swa"},
     KeyAlias{"swa_rope_theta", "rope.freq_base_swa"},
+    KeyAlias{"add_full_attention_sink_bias", "add_full_attention_sink_bias"},
+    KeyAlias{"add_swa_attention_sink_bias", "add_swa_attention_sink_bias"},
     KeyAlias{"leading_dense_block_count", "leading_dense_block_count"},
     KeyAlias{"first_k_dense_replace", "leading_dense_block_count"},
     KeyAlias{"layernorm_epsilon", "attention.layer_norm_rms_epsilon"},
@@ -378,17 +394,28 @@ constexpr std::array kMimo2Params = {
     FromKey(kStreamSlot, "width", "embedding_length", kInt),
     Name("attention", "placement", "pre"),
     FromKey("attention", "eps", "attention.layer_norm_rms_epsilon", kReal),
-    FromKey("attention", "heads", "attention.head_count", kInt),
+    FromKey("attention", "heads", "attention.head_count", kInt, Transform::kNone, "f"),
+    FromKey("attention", "heads", "attention.head_count_swa", kInt, Transform::kNone, "s"),
+    FromKey("attention", "heads", "attention.head_count", kInt, Transform::kNone, "s"),
     FromKey("attention", "kv_heads", "attention.head_count_kv", kInt, Transform::kNone, "f"),
     FromKey("attention", "kv_heads", "attention.head_count_kv_swa", kInt, Transform::kNone, "s"),
     Int("attention", "kv_heads", 8, "s"),
-    FromKey("attention", "key_dim", "attention.key_length", kInt),
-    FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, {}, true),
-    FromKey("attention", "value_dim", "attention.key_length", kInt),
+    FromKey("attention", "key_dim", "attention.key_length", kInt, Transform::kNone, "f"),
+    FromKey("attention", "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "s"),
+    FromKey("attention", "key_dim", "attention.key_length", kInt, Transform::kNone, "s"),
+    FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, "f", true),
+    FromKey("attention", "value_dim", "attention.key_length", kInt, Transform::kNone, "f"),
+    FromKey("attention", "value_dim", "attention.value_length_swa", kInt, Transform::kNone, "s",
+            true),
+    FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, "s", true),
+    FromKey("attention", "value_dim", "attention.key_length_swa", kInt, Transform::kNone, "s"),
+    FromKey("attention", "value_dim", "attention.key_length", kInt, Transform::kNone, "s"),
     When(Flag("attention", "padded_v", true), "attention_projection_layout", "fused_qkv"),
     FromKey("attention", "value_scale", "attention.value_scale", kReal, Transform::kNone, {}, true),
     Real("attention", "value_scale", 0.707),
-    FromKey("attention", "scale", "attention.key_length", kReal, Transform::kRsqrt),
+    FromKey("attention", "scale", "attention.key_length", kReal, Transform::kRsqrt, "f"),
+    FromKey("attention", "scale", "attention.key_length_swa", kReal, Transform::kRsqrt, "s"),
+    FromKey("attention", "scale", "attention.key_length", kReal, Transform::kRsqrt, "s"),
     FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "s"),
     Int("attention", "window", 128, "s"),
     Int("attention", "window", 0, "f"),
@@ -428,29 +455,31 @@ constexpr std::array kMimo2Params = {
     RequireInt("expert_group_count", 1, true),
     RequireInt("expert_group_used_count", 1, true),
     RequireInt("expert_shared_count", 0, true),
+    Require("hidden_act", "silu", true),
+    Require("rope.scaling.type", "default", true),
+    RequireReal("rope.partial_rotary_factor", 0.334, true),
     ParamRule{.key = "attention.bias", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.key = "add_full_attention_sink_bias",
+              .type = kBool,
+              .value = {.flag = false},
+              .optional = true},
+    ParamRule{.key = "add_swa_attention_sink_bias",
+              .type = kBool,
+              .value = {.flag = true},
+              .optional = true},
 };
 
 constexpr auto kMimo2Auxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 17> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 8> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
-  out[next++] = AuxiliaryNamespace{"add_full_attention_sink_bias", "sink bias presence"};
-  out[next++] = AuxiliaryNamespace{"add_swa_attention_sink_bias", "sink bias presence"};
-  out[next++] = AuxiliaryNamespace{"attention_chunk_size", "chunked attention size"};
   out[next++] = AuxiliaryNamespace{"audio_end_token_id", "tokenizer audio token"};
   out[next++] = AuxiliaryNamespace{"audio_start_token_id", "tokenizer audio token"};
   out[next++] = AuxiliaryNamespace{"auto_map.", "transformers auto class mapping"};
-  out[next++] = AuxiliaryNamespace{"hidden_act", "activation function"};
   out[next++] = AuxiliaryNamespace{"hybrid_block_size", "hybrid block size"};
   out[next++] = AuxiliaryNamespace{"moe_router_dtype", "router computation dtype"};
   out[next++] = AuxiliaryNamespace{"num_nextn_predict_layers", "MTP next-n prediction layer count"};
-  out[next++] = AuxiliaryNamespace{"partial_rotary_factor", "standard partial RoPE factor (rope_dims = 64)"};
   out[next++] = AuxiliaryNamespace{"processor_config.", "multimodal processor configuration"};
-  out[next++] = AuxiliaryNamespace{"rope_parameters.", "rope parameter block"};
-  out[next++] = AuxiliaryNamespace{"swa_head_dim", "swa head dimension"};
-  out[next++] = AuxiliaryNamespace{"swa_num_attention_heads", "swa attention head count"};
-  out[next++] = AuxiliaryNamespace{"swa_v_head_dim", "swa value head dimension"};
   out[next++] = AuxiliaryNamespace{"vision_model_type", "vision model type"};
   return out;
 }();
@@ -477,9 +506,8 @@ constexpr std::array<std::string_view, 3> kMimo2IgnoredPrefixes{
 //     activations stay within FP16 range, and compensates in the router with
 //     `routed_scaling_factor * 128.0` on layer 47.
 constexpr std::array kMimo2TrellisOverrides{
-    ParamOverride{.slot = "attention",
-                  .param = "value_scale",
-                  .rule = Real("attention", "value_scale", 1.0)},
+    ParamOverride{
+        .slot = "attention", .param = "value_scale", .rule = Real("attention", "value_scale", 1.0)},
     ParamOverride{.slot = "moe",
                   .param = "route_scale",
                   .key = "expert_weights_scale",
@@ -585,12 +613,16 @@ constexpr std::array kLlama4Slots = {
              .site = Site::kLayer,
              .kind = "ffn.glu",
              .count_key = "interleave_moe_layer_step",
-             .count_above = false},
+             .count_above = false,
+             .count_is_step = true,
+             .step_layers_key = "moe_layers"},
     SlotRule{.slot = "moe",
              .site = Site::kLayer,
              .kind = "ffn.moe",
              .count_key = "interleave_moe_layer_step",
-             .count_above = true},
+             .count_above = true,
+             .count_is_step = true,
+             .step_layers_key = "moe_layers"},
     SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
     SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
 };

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include "ir/signal.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/service_request.h"
+#include "runtime/serving_support.h"
 #include "tokenizer/hf.h"
 #include "tokenizer/tokenizer.h"
 
@@ -213,6 +215,7 @@ Status EngineSpeech::Setup() {
   // Bind the ECAPA-TDNN speaker encoder (typed segment 2) when present in the
   // speech composition (P6a-Base).
   voices_.SetEncoders({});
+  ReconcileVoiceCacheCharge();
   if (speaker_audio_input_ && stages().typed.size() >= 3) {
     std::uint32_t enc_dim = 0;
     if (auto doc = base::json::Parse(token_config_); doc && doc->root().is_object()) {
@@ -228,9 +231,9 @@ Status EngineSpeech::Setup() {
       return refuse("the talker's config.json states no valid speaker_encoder_config.enc_dim");
     const std::uint64_t embed_bytes = token()->runner().embeds_row_bytes();
     if (embed_bytes != std::uint64_t{enc_dim} * sizeof(float))
-      return refuse(std::format(
-          "speaker encoder dim ({}) does not match talker embedding width ({})", enc_dim,
-          embed_bytes / sizeof(float)));
+      return refuse(
+          std::format("speaker encoder dim ({}) does not match talker embedding width ({})",
+                      enc_dim, embed_bytes / sizeof(float)));
     auto encoder = std::make_shared<Qwen3TtsSpeakerEncoder>(
         *this, *speaker_audio_input_,
         std::format("qwen3-tts-speaker-ecapa/1:{}", speaker_identity_), enc_dim);
@@ -278,8 +281,8 @@ std::expected<std::vector<float>, std::string> EngineSpeech::RunTextEncoder(
   // transpose to row-major [T, hidden_size] for PromptMedia injection.
   const auto& vals = out->front().values;
   if (vals.size() != std::size_t{t} * width)
-    return std::unexpected(std::format("text encoder output size {} does not match {} x {}",
-                                       vals.size(), t, width));
+    return std::unexpected(
+        std::format("text encoder output size {} does not match {} x {}", vals.size(), t, width));
   std::vector<float> rows(vals.size());
   for (std::size_t pos = 0; pos < t; ++pos) {
     for (std::size_t c = 0; c < width; ++c) {
@@ -393,8 +396,8 @@ Status EngineSpeech::SetupBreeze() {
       if (const auto v = root.find(key); v && v->is_bool()) into = v->boolean();
     };
     const auto real = [&](std::string_view key, float& into, double lo, double hi) {
-      if (const auto v = root.find(key); v && v->float64() && *v->float64() > lo &&
-                                         *v->float64() <= hi)
+      if (const auto v = root.find(key);
+          v && v->float64() && *v->float64() > lo && *v->float64() <= hi)
         into = static_cast<float>(*v->float64());
     };
     const auto count = [&](std::string_view key, std::uint32_t& into, bool pos) {
@@ -420,7 +423,7 @@ Status EngineSpeech::SetupBreeze() {
   rules_.groups = breeze_->groups;
   rules_.eos = static_cast<std::int32_t>(breeze_->audio_vocab_size);  // 2051
   rules_.min_frames = 1;
-  rules_.suppress_first = static_cast<std::int32_t>(breeze_->codec_size);  // 2048
+  rules_.suppress_first = static_cast<std::int32_t>(breeze_->codec_size);      // 2048
   rules_.suppress_end = static_cast<std::int32_t>(breeze_->audio_vocab_size);  // 2051
   rules_.row = [groups = breeze_->groups](std::span<const std::int32_t> codes,
                                           std::span<const std::int32_t>, std::size_t) {
@@ -429,8 +432,8 @@ Status EngineSpeech::SetupBreeze() {
     return out;
   };
   defaults_ = {};
-  stated_code0_ = execution::SamplingParams{
-      .temperature = temperature, .top_k = top_k, .top_p = top_p};
+  stated_code0_ =
+      execution::SamplingParams{.temperature = temperature, .top_k = top_k, .top_p = top_p};
   stated_codes_ = execution::SamplingParams{
       .temperature = dd_temperature, .top_k = dd_top_k, .top_p = dd_top_p};
   if (do_sample) defaults_.code0 = stated_code0_;
@@ -438,6 +441,10 @@ Status EngineSpeech::SetupBreeze() {
   defaults_.repetition_penalty = repetition_penalty;
   max_new_tokens_ = max_new_tokens;
   voices_.SetEncoders({});
+  {
+    const std::scoped_lock lock(voice_reclaim_mutex_);
+    voice_cache_restore_seconds_ = 0.0;
+  }
   serves_ = true;
   why_not_.clear();
   return {};
@@ -493,9 +500,8 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     const std::string_view lang = request.language ? std::string_view(*request.language) : "auto";
     auto british = chat::KokoroSelectEnglishDialect(lang, voice);
     if (!british) {
-      return std::unexpected(
-          Refusal(british.error(), request.language ? "language" : "voice",
-                  "unsupported_parameter"));
+      return std::unexpected(Refusal(british.error(), request.language ? "language" : "voice",
+                                     "unsupported_parameter"));
     }
     const std::string phonemes = chat::KokoroEnglishG2p(request.input, *british);
     auto chunks = chat::KokoroChunkPhonemes(
@@ -542,7 +548,8 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     }
     // Format as uppercase speaker tag `[S0]` + optional `<ins_bos>instruction<ins_eos>` + text.
     std::string spk_tag = "[";
-    for (char ch : spk) spk_tag.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+    for (char ch : spk)
+      spk_tag.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
     spk_tag.push_back(']');
     std::string rendered;
     std::vector<tokenizer::SpecialSpan> spans;
@@ -634,9 +641,8 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     }
     auto header = chat::InspectAudio(*request.reference_audio, 0.0, inspect_bound);
     if (!header)
-      return std::unexpected(
-          Refusal(std::format("invalid reference_audio: {}", header.error()), "reference_audio",
-                  "invalid_media"));
+      return std::unexpected(Refusal(std::format("invalid reference_audio: {}", header.error()),
+                                     "reference_audio", "invalid_media"));
     if (memory != nullptr) {
       if (header->frames > inspect_bound) {
         const std::uint64_t needed =
@@ -652,9 +658,8 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpee
     }
     auto decoded = chat::DecodeAudio(*request.reference_audio, header->frames);
     if (!decoded)
-      return std::unexpected(
-          Refusal(std::format("invalid reference_audio: {}", decoded.error()), "reference_audio",
-                  "invalid_media"));
+      return std::unexpected(Refusal(std::format("invalid reference_audio: {}", decoded.error()),
+                                     "reference_audio", "invalid_media"));
     if (decoded->mono.empty())
       return std::unexpected(
           Refusal("reference_audio has no samples", "reference_audio", "invalid_media"));
@@ -812,9 +817,8 @@ std::expected<void, api::Error> EngineSpeech::ResolveVoice(FrameInput& input,
                                         .param = {},
                                         .code = "cancelled"});
     }
-    const std::uint64_t embed_bytes =
-        static_cast<std::uint64_t>(input.breeze_text_ids.size()) * breeze_->hidden_size *
-        sizeof(float);
+    const std::uint64_t embed_bytes = static_cast<std::uint64_t>(input.breeze_text_ids.size()) *
+                                      breeze_->hidden_size * sizeof(float);
     std::shared_ptr<MemoryCharge> charge;
     MemoryCharge transpose_charge;
     if (memory != nullptr && embed_bytes > 0) {
@@ -884,18 +888,51 @@ std::expected<void, api::Error> EngineSpeech::ResolveVoice(FrameInput& input,
                           __builtin_add_overflow(total_floats, mel_elems, &total_floats) ||
                           __builtin_mul_overflow(total_floats, sizeof(float), &temp_bytes);
     if (overflow) {
-      return std::unexpected(
-          api::MemoryRefusal(*memory, std::numeric_limits<std::uint64_t>::max(),
-                             "speaker encoder buffers"));
+      return std::unexpected(api::MemoryRefusal(*memory, std::numeric_limits<std::uint64_t>::max(),
+                                                "speaker encoder buffers"));
     }
     if (temp_bytes > 0 && !mel_charge.Add(*memory, temp_bytes)) {
       return std::unexpected(api::MemoryRefusal(*memory, temp_bytes, "speaker encoder buffers"));
     }
   }
+  ReconcileVoiceCacheCharge();
+  const std::size_t cached_before = voices_.size();
+  const std::uint64_t bytes_before = voices_.bytes();
+  const auto resolve_start = std::chrono::steady_clock::now();
   auto voice = voices_.Resolve({.pcm = input.reference_pcm,
                                 .sample_rate = input.reference_rate,
                                 .text = input.reference_text});
   if (!voice) return std::unexpected(VoiceFailure(voice.error()));
+  const double resolve_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - resolve_start).count();
+  const std::uint64_t bytes_after = voices_.bytes();
+  if (bytes_after > bytes_before) {
+    const std::uint64_t delta = bytes_after - bytes_before;
+    if (ChargeCache(delta)) {
+      {
+        const std::scoped_lock lock(voice_reclaim_mutex_);
+        voice_cache_charged_bytes_ += delta;
+      }
+      // AskReclaim inside ChargeCache may have reclaimed VoiceCache; release
+      // any charge exceeding the live cached bytes.
+      ReconcileVoiceCacheCharge();
+    } else if (!node().open_for_setup() && node().budget().value() > 0) {
+      // Catalog budget could not admit the cached voice: evict back to the
+      // previously paid size (the current request keeps its shared_ptr).
+      std::ignore = voices_.Trim(bytes_before);
+      ReconcileVoiceCacheCharge();
+    }
+  } else if (bytes_after < bytes_before) {
+    ReconcileVoiceCacheCharge();
+  }
+  {
+    const std::scoped_lock lock(voice_reclaim_mutex_);
+    voice_cache_last_use_ = ++voice_cache_use_tick_;
+    voice_cache_stamp_ = memory::StampUse();
+    if (voices_.size() > cached_before || voice_cache_restore_seconds_ == 0.0) {
+      voice_cache_restore_seconds_ += resolve_seconds;
+    }
+  }
   if (go_on && !go_on()) {
     return std::unexpected(api::Error{.status = 499,
                                       .type = "cancelled",
@@ -1036,18 +1073,6 @@ std::string TrimAscii(std::string_view s) {
   return std::string(s);
 }
 
-std::int32_t ArgMaxLogit(std::span<const float> logits) {
-  std::int32_t best = 0;
-  float best_v = -std::numeric_limits<float>::infinity();
-  for (std::size_t i = 0; i < logits.size(); ++i) {
-    if (logits[i] > best_v) {
-      best_v = logits[i];
-      best = static_cast<std::int32_t>(i);
-    }
-  }
-  return best;
-}
-
 api::Error CancelledError(std::string message) {
   api::Error e;
   e.status = 499;
@@ -1174,7 +1199,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       inspect_bound = std::max<std::uint64_t>(free_bytes / sizeof(float), 1);
     }
     // Inspect WAV header with no decode allocation; compressed clips bound count_only.
-    auto header = chat::InspectAudio(*req.audio, 0, 0, &decode_cancelled);
+    auto header = chat::InspectAudio(*req.audio, 0, inspect_bound, &decode_cancelled);
     if (!header) {
       if (!is_live(r)) {
         out[r] = std::unexpected(CancelledError("transcription cancelled during decode"));
@@ -1183,7 +1208,10 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
       }
       continue;
     }
-    const std::uint64_t decoded_bytes = header->frames * sizeof(float);
+    const std::uint64_t decoded_bytes =
+        header->frames > std::numeric_limits<std::uint64_t>::max() / sizeof(float)
+            ? std::numeric_limits<std::uint64_t>::max()
+            : header->frames * sizeof(float);
     if (memory != nullptr &&
         (header->frames > inspect_bound || !reqs[r].charge.Add(*memory, decoded_bytes))) {
       out[r] = std::unexpected(api::MemoryRefusal(*memory, decoded_bytes, "decoded audio"));
@@ -1423,9 +1451,8 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
         CombinedPortSpec{.shape = {ctrl.max_source_positions, 1, all_cross_ch, 1},
                          .encoding = format::Encoding::kF32,
                          .persistent = true},
-        CombinedPortSpec{.shape = {1, 1, 1, 1},
-                         .encoding = format::Encoding::kI32,
-                         .persistent = false},
+        CombinedPortSpec{
+            .shape = {1, 1, 1, 1}, .encoding = format::Encoding::kI32, .persistent = false},
         CombinedPortSpec{.shape = {1, dec_layers, 1, 1},
                          .encoding = format::Encoding::kI32,
                          .persistent = false},
@@ -1550,6 +1577,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
                 continue;
               }
               std::int32_t next = 0;
+              bool non_finite = false;
               const bool is_first = cw.generated.empty();
               const std::size_t max_id = std::min<std::size_t>(
                   ctrl.vocab_size, static_cast<std::size_t>(ctrl.no_timestamps_token_id) + 1);
@@ -1559,22 +1587,51 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
                 for (std::size_t id = 0; id < ctrl.vocab_size; ++id) {
                   if (suppress[id] || (is_first && begin_suppress[id]) || id >= max_id) {
                     scratch[id] = -std::numeric_limits<float>::infinity();
+                  } else if (!std::isfinite(scratch[id])) {
+                    non_finite = true;
+                    break;
                   }
+                }
+                if (non_finite) {
+                  fail_request(r, ServerError("whisper decoder produced non-finite logits"));
+                  cw.done = true;
+                  continue;
                 }
                 execution::SamplingParams sp{.temperature = reqs[r].temperature};
                 const auto key = execution::SamplingKey(
                     reqs[r].seed, 0,
                     static_cast<std::uint64_t>(cw.pending_prefix.size() + cw.generated.size()));
                 auto drawn = execution::Sample(scratch, sp, key, candidates);
-                next = drawn ? *drawn : ArgMaxLogit(scratch);
+                if (!drawn) {
+                  fail_request(
+                      r, ServerError(std::format("whisper sampling failed: {}",
+                                                 execution::SamplingErrorName(drawn.error()))));
+                  cw.done = true;
+                  continue;
+                }
+                next = *drawn;
               } else {
                 float best_val = -std::numeric_limits<float>::infinity();
+                bool found = false;
                 for (std::size_t id = 0; id < max_id; ++id) {
+                  if (suppress[id] || (is_first && begin_suppress[id])) continue;
                   const float v = raw[id];
-                  if (v > best_val && !suppress[id] && !(is_first && begin_suppress[id])) {
+                  if (!std::isfinite(v)) {
+                    non_finite = true;
+                    break;
+                  }
+                  if (!found || v > best_val) {
                     best_val = v;
                     next = static_cast<std::int32_t>(id);
+                    found = true;
                   }
+                }
+                if (non_finite || !found) {
+                  fail_request(r,
+                               ServerError(non_finite ? "whisper decoder produced non-finite logits"
+                                                      : "whisper decoder had no selectable token"));
+                  cw.done = true;
+                  continue;
                 }
               }
               if (next == ctrl.eos_token_id || cw.pos >= ctrl.max_target_positions) {
@@ -1754,8 +1811,7 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
     for (std::size_t ci = 0; ci < item.kokoro_chunks.size(); ++ci) {
       const auto& chunk = item.kokoro_chunks[ci];
       const auto t_len = static_cast<std::uint32_t>(chunk.input_ids.size());
-      if (t_len < 3 || chunk.phoneme_count == 0 ||
-          chunk.phoneme_count > chat::kKokoroVoiceRows) {
+      if (t_len < 3 || chunk.phoneme_count == 0 || chunk.phoneme_count > chat::kKokoroVoiceRows) {
         valid_chunks = false;
         break;
       }
@@ -1784,10 +1840,15 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
 
   const auto get_istft_bytes = [&](std::uint32_t stft_frames)
       -> std::expected<std::shared_ptr<const std::vector<std::byte>>, std::string> {
-    static std::mutex cache_mu;
-    static std::map<std::uint32_t, std::shared_ptr<const std::vector<std::byte>>> cache;
-    const std::scoped_lock lock(cache_mu);
-    if (const auto it = cache.find(stft_frames); it != cache.end()) return it->second;
+    {
+      const std::scoped_lock lock(kokoro_istft_mutex_);
+      if (const auto it = kokoro_istft_cache_.find(stft_frames); it != kokoro_istft_cache_.end()) {
+        it->second.last_use = ++kokoro_istft_use_tick_;
+        it->second.stamp = memory::StampUse();
+        return it->second.bytes;
+      }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
     auto istft_c =
         ir::MakeIstftConstants(chat::kKokoroStftNfft, chat::kKokoroStftHop, hann, stft_frames);
     if (!istft_c) return std::unexpected(istft_c.error());
@@ -1798,8 +1859,35 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
     packed.insert(packed.end(), istft_c->envelope.begin(), istft_c->envelope.end());
     const auto raw = std::as_bytes(std::span<const float>(packed));
     auto bytes = std::make_shared<std::vector<std::byte>>(raw.begin(), raw.end());
-    if (cache.size() >= 16) cache.erase(cache.begin());
-    cache.emplace(stft_frames, bytes);
+    const double build_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const std::uint64_t size = bytes->size();
+    const bool budgeted = !node().open_for_setup() && node().budget().value() > 0;
+    std::uint64_t charged = 0;
+    if (budgeted) {
+      if (!ChargeCache(size)) return bytes;
+      charged = size;
+    }
+    std::shared_ptr<const std::vector<std::byte>> existing;
+    {
+      const std::scoped_lock lock(kokoro_istft_mutex_);
+      auto [it, inserted] = kokoro_istft_cache_.try_emplace(
+          stft_frames, KokoroIstftEntry{.bytes = bytes,
+                                        .size_bytes = size,
+                                        .charged_bytes = charged,
+                                        .restore_seconds = build_seconds,
+                                        .last_use = ++kokoro_istft_use_tick_,
+                                        .stamp = memory::StampUse()});
+      if (!inserted) {
+        it->second.last_use = ++kokoro_istft_use_tick_;
+        it->second.stamp = memory::StampUse();
+        existing = it->second.bytes;
+      }
+    }
+    if (existing) {
+      ReleaseCache(charged);
+      return existing;
+    }
     return bytes;
   };
 
@@ -2157,7 +2245,50 @@ std::expected<std::vector<std::vector<float>>, std::string> EngineSpeech::Synthe
 
 namespace {
 constexpr std::uint64_t kVoiceCacheCandidate = std::uint64_t{1} << 61U;
+// Kokoro ISTFT constant cache entries (bit 58, below bit 61/62/63).
+constexpr std::uint64_t kKokoroIstftCandidateBit = std::uint64_t{1} << 58U;
+constexpr std::uint64_t kKokoroIstftUpperMask =
+    (std::uint64_t{1} << 63U) | (std::uint64_t{1} << 62U) | kVoiceCacheCandidate;
 }  // namespace
+
+bool EngineSpeech::ChargeCache(std::uint64_t bytes) {
+  if (bytes == 0) return true;
+  const std::uint64_t budget = node().budget().value();
+  if (node().open_for_setup() || budget == 0) return false;
+  if (!cache_allowance_) {
+    std::uint64_t initial = 0;
+    if (__builtin_add_overflow(bytes, engine::ExecutionMetadataAllowance::OverheadBytes(),
+                               &initial)) {
+      return false;
+    }
+    auto admitted = node().AdmitMetadata(initial, budget);
+    if (!admitted) return false;
+    if (!(*admitted)->Charge(bytes)) return false;
+    cache_allowance_ = std::move(*admitted);
+    return true;
+  }
+  return serving_support::ChargeExecutionMetadata(cache_allowance_, bytes, &node(), budget);
+}
+
+void EngineSpeech::ReleaseCache(std::uint64_t bytes) {
+  if (!cache_allowance_ || bytes == 0) return;
+  cache_allowance_->Release(bytes);
+  std::ignore = serving_support::TrimExecutionMetadata(cache_allowance_, node());
+}
+
+void EngineSpeech::ReconcileVoiceCacheCharge() {
+  const std::uint64_t live = voices_.bytes();
+  std::uint64_t excess = 0;
+  {
+    const std::scoped_lock lock(voice_reclaim_mutex_);
+    if (live < voice_cache_charged_bytes_) {
+      excess = voice_cache_charged_bytes_ - live;
+      voice_cache_charged_bytes_ = live;
+    }
+    if (live == 0) voice_cache_restore_seconds_ = 0.0;
+  }
+  ReleaseCache(excess);
+}
 
 void EngineSpeech::ReclaimCandidates(std::uint32_t owner, bool running,
                                      std::vector<memory::ReclaimCandidate>& out) {
@@ -2165,21 +2296,103 @@ void EngineSpeech::ReclaimCandidates(std::uint32_t owner, bool running,
   EnginePipeline::ReclaimCandidates(owner, running, out);
   std::size_t kept = first;
   for (std::size_t i = first; i < out.size(); ++i) {
-    if (out[i].id != kVoiceCacheCandidate) out[kept++] = out[i];
+    const std::uint64_t cid = out[i].id;
+    const bool collides_voice = cid == kVoiceCacheCandidate;
+    const bool collides_istft =
+        (cid & kKokoroIstftUpperMask) == 0 && (cid & kKokoroIstftCandidateBit) != 0;
+    if (!collides_voice && !collides_istft) out[kept++] = out[i];
   }
   out.resize(kept);
-  if (const std::uint64_t voice_bytes = voices_.bytes(); voice_bytes > 0) {
-    out.push_back({.kind = memory::ReclaimKind::kTokenHistory,
-                   .owner = owner,
-                   .id = kVoiceCacheCandidate,
-                   .bytes = voice_bytes,
-                   .running = running});
+  const std::uint64_t voice_bytes = voices_.bytes();
+  {
+    const std::scoped_lock lock(voice_reclaim_mutex_);
+    const std::uint64_t reclaimable = std::min(voice_bytes, voice_cache_charged_bytes_);
+    if (reclaimable > 0) {
+      memory::ReclaimCandidate cand{.kind = memory::ReclaimKind::kTokenHistory,
+                                    .owner = owner,
+                                    .id = kVoiceCacheCandidate,
+                                    .bytes = reclaimable,
+                                    .last_use = voice_cache_last_use_,
+                                    .restore_seconds = voice_cache_restore_seconds_,
+                                    .running = running};
+      if (voice_cache_stamp_.at != std::chrono::steady_clock::time_point{}) {
+        memory::SetUse(cand, voice_cache_stamp_);
+      }
+      out.push_back(cand);
+    }
+  }
+  {
+    const std::scoped_lock lock(kokoro_istft_mutex_);
+    for (const auto& [stft_frames, entry] : kokoro_istft_cache_) {
+      if (!entry.bytes || entry.bytes.use_count() != 1 || entry.charged_bytes == 0) continue;
+      memory::ReclaimCandidate cand{.kind = memory::ReclaimKind::kTokenHistory,
+                                    .owner = owner,
+                                    .id = kKokoroIstftCandidateBit | std::uint64_t{stft_frames},
+                                    .bytes = entry.charged_bytes,
+                                    .last_use = entry.last_use,
+                                    .restore_seconds = entry.restore_seconds,
+                                    .running = running};
+      if (entry.stamp.at != std::chrono::steady_clock::time_point{}) {
+        memory::SetUse(cand, entry.stamp);
+      }
+      out.push_back(cand);
+    }
   }
 }
 
 std::uint64_t EngineSpeech::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
-  if (id == kVoiceCacheCandidate) return voices_.Trim(0);
+  if (kind == memory::ReclaimKind::kTokenHistory && id == kVoiceCacheCandidate) {
+    std::ignore = voices_.Trim(0);
+    std::uint64_t charged = 0;
+    {
+      const std::scoped_lock lock(voice_reclaim_mutex_);
+      charged = std::exchange(voice_cache_charged_bytes_, 0);
+      if (voices_.bytes() == 0) voice_cache_restore_seconds_ = 0.0;
+    }
+    ReleaseCache(charged);
+    return charged;
+  }
+  if (kind == memory::ReclaimKind::kTokenHistory && (id & kKokoroIstftUpperMask) == 0 &&
+      (id & kKokoroIstftCandidateBit) != 0) {
+    const auto stft_frames = static_cast<std::uint32_t>(id & ~kKokoroIstftCandidateBit);
+    std::uint64_t charged = 0;
+    {
+      const std::scoped_lock lock(kokoro_istft_mutex_);
+      const auto it = kokoro_istft_cache_.find(stft_frames);
+      if (it == kokoro_istft_cache_.end() || !it->second.bytes ||
+          it->second.bytes.use_count() != 1) {
+        return 0;
+      }
+      charged = it->second.charged_bytes;
+      kokoro_istft_cache_.erase(it);
+    }
+    ReleaseCache(charged);
+    return charged;
+  }
   return EnginePipeline::Reclaim(kind, id);
+}
+
+void EngineSpeech::DropPlans() {
+  EnginePipeline::DropPlans();
+  std::uint64_t to_release = 0;
+  std::ignore = voices_.Trim(0);
+  {
+    const std::scoped_lock lock(voice_reclaim_mutex_);
+    to_release += std::exchange(voice_cache_charged_bytes_, 0);
+    if (voices_.bytes() == 0) voice_cache_restore_seconds_ = 0.0;
+  }
+  {
+    const std::scoped_lock lock(kokoro_istft_mutex_);
+    for (auto it = kokoro_istft_cache_.begin(); it != kokoro_istft_cache_.end();) {
+      if (it->second.bytes && it->second.bytes.use_count() == 1) {
+        to_release += it->second.charged_bytes;
+        it = kokoro_istft_cache_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  ReleaseCache(to_release);
 }
 
 }  // namespace llmp::runtime

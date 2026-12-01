@@ -279,6 +279,12 @@ source = "xxHash BSD 2-Clause License (Copyright (c) 2012-2026 Yann Collet)"
 when = "Whenever src/base/xxh3.cc is linked (in-memory, checkpoint and spill XXH3 hashing)"
 extract = { file = "repo:packaging/notices/xxHash-BSD-2-Clause.txt" }
 
+[notices.flash-attention]
+text = "FlashAttention-2 BSD-3-Clause copyright and permission notice"
+source = "vllm-project/flash-attention 9cd61de38763d712bb6ce56e2a02cc2bf718c89f LICENSE (src/kernels/ggml/fa2_source.json)"
+when = "Whenever src/kernels/ggml/fa2_prefill_kernels.cu is linked (FA2 prefill attention)"
+extract = { file = "repo:packaging/notices/FlashAttention-BSD-3-Clause.txt" }
+
 [notices.fast-float]
 text = "fast_float's MIT copyright and permission notice"
 source = "libstdc++-v3/src/c++17/fast_float/fast_float.h, lines 11-38, in the GCC 16.2 source (not in the SDK)"

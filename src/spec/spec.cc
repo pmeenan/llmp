@@ -764,6 +764,7 @@ std::expected<Stage, std::string> ReadStage(json::Value v, const std::string& wh
   if (const auto iv = v.find("inject_layers")) {
     const std::string at = where + ".inject_layers";
     LLMP_SPEC_TRY(arr, Array(*iv, at, 8));
+    if (arr->size() == 0) return Refuse(at, "present only when non-empty");
     s.inject_layers.reserve(arr->size());
     for (std::size_t i = 0; i < arr->size(); ++i) {
       LLMP_SPEC_TRY(layer, Unsigned(arr->at(i), std::format("{}[{}]", at, i), kMaxLayers));
@@ -1301,8 +1302,7 @@ Status CheckStage(const ModelSpec& spec, const Stage& s, const std::string& wher
           sg.bits.size() != need_bytes) {
         return Refuse(at + ".signs", "sign width or packed bit length invalid");
       }
-      if (const std::uint64_t rem = sg.width % 8U;
-          rem != 0U && (sg.bits.back() >> rem) != 0U) {
+      if (const std::uint64_t rem = sg.width % 8U; rem != 0U && (sg.bits.back() >> rem) != 0U) {
         return Refuse(at + ".signs", "nonzero trailing padding bits");
       }
     }

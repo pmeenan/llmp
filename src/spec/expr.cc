@@ -513,7 +513,9 @@ class Evaluator {
         const auto x = Number(a);
         const auto y = Number(b);
         if (!x || !y) return Bad("a product of values that are not numbers");
-        return Value(*x * *y);
+        const double p = *x * *y;
+        if (!std::isfinite(p)) return Bad("real recipe product overflows");
+        return Value(p);
       }
       case ExprKind::kQuotient:
       case ExprKind::kProduct:

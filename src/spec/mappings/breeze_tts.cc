@@ -168,13 +168,15 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"head_dim", "top-level BreezeConfig (backbone uses backbone_config)"},
     AuxiliaryNamespace{"hidden_act", "top-level BreezeConfig (backbone uses backbone_config)"},
     AuxiliaryNamespace{"hidden_size", "top-level BreezeConfig (backbone uses backbone_config)"},
-    AuxiliaryNamespace{"intermediate_size", "top-level BreezeConfig (backbone uses backbone_config)"},
+    AuxiliaryNamespace{"intermediate_size",
+                       "top-level BreezeConfig (backbone uses backbone_config)"},
     AuxiliaryNamespace{"max_position_embeddings",
                        "top-level BreezeConfig (backbone uses backbone_config)"},
     AuxiliaryNamespace{"mlp_bias", "top-level BreezeConfig (backbone uses backbone_config)"},
     AuxiliaryNamespace{"num_attention_heads",
                        "top-level BreezeConfig (backbone uses backbone_config)"},
-    AuxiliaryNamespace{"num_hidden_layers", "top-level BreezeConfig (backbone uses backbone_config)"},
+    AuxiliaryNamespace{"num_hidden_layers",
+                       "top-level BreezeConfig (backbone uses backbone_config)"},
     AuxiliaryNamespace{"num_key_value_heads",
                        "top-level BreezeConfig (backbone uses backbone_config)"},
     AuxiliaryNamespace{"rms_norm_eps", "top-level BreezeConfig (backbone uses backbone_config)"},
@@ -486,11 +488,10 @@ const RecipeNode kDown = LayerNode("dd.{g}.{layer}.down", "projection.spatial", 
                                    Link("dd.{g}.{layer}.glu"));
 const RecipeNode kMlpRes =
     Residual("dd.{g}.{layer}.out", "dd.{g}.{layer}.down", "dd.{g}.{layer}.ar");
-const std::array kLayerSteps{Node(kAttnNorm), Node(kQ),      Node(kK),       Node(kV),
-                             Node(kQRope),    Node(kKRope),  Node(kQk),      Node(kQkv),
-                             Node(kAttend),   Node(kO),      Node(kAttnRes), Node(kMlpNorm),
-                             Node(kGate),     Node(kUp),     Node(kGlu),     Node(kDown),
-                             Node(kMlpRes)};
+const std::array kLayerSteps{
+    Node(kAttnNorm), Node(kQ),   Node(kK),      Node(kV),    Node(kQRope),   Node(kKRope),
+    Node(kQk),       Node(kQkv), Node(kAttend), Node(kO),    Node(kAttnRes), Node(kMlpNorm),
+    Node(kGate),     Node(kUp),  Node(kGlu),    Node(kDown), Node(kMlpRes)};
 const RecipeRepeat kLayersRepeat{.index = "layer",
                                  .count = kLayers,
                                  .body = kLayerSteps,
@@ -514,8 +515,7 @@ const RecipeNode kSlice{.name = "dd.{g}.step",
                         .params = kSliceP,
                         .input = Link("dd.{g}.norm")};
 const std::array kHeadP{P("in_channels", kHidden), P("out_channels", kVocab),
-                        P("transposed", kTrue),    P("slices", kOutputHeads),
-                        P("slice", kStep)};
+                        P("transposed", kTrue), P("slices", kOutputHeads), P("slice", kStep)};
 const std::array kHeadW{W("weight", "depth_decoder.codebooks_head.weight")};
 const RecipeNode kHeadNode{.name = "dd.{g}.logits_raw",
                            .component_kind = "projection.spatial",
@@ -607,6 +607,13 @@ const std::array kOutputs{RecipeSpatialShape{.width = kOne,
                                              .height = E(K::kMultiply, kOutputHeads, kFrames),
                                              .channels = E(K::kAdd, kCodecSize, kTwo),
                                              .images = kOne}};
+constexpr std::array kPredictorChecks{
+    RecipeCheck{
+        .key = "depth_decoder_config.mlp_bias", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "depth_decoder_config.rope_scaling.rope_type",
+                .kind = RecipeCheck::Kind::kString,
+                .text = "llama3"},
+};
 const StageRecipe kRecipe{.name = "predictor",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
@@ -614,7 +621,8 @@ const StageRecipe kRecipe{.name = "predictor",
                           .primary_input = kPrimary,
                           .host_ports = kHostPorts,
                           .steps = kSteps,
-                          .expected_outputs = kOutputs};
+                          .expected_outputs = kOutputs,
+                          .checks = kPredictorChecks};
 
 constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"architectures", kBookkeeping},
@@ -771,8 +779,8 @@ constexpr auto kGeluTanh = ex::Select(kIsGeluTanh, kGeluTanhName, kGeluTanhName)
 // Token embedding [1, T, 1, 1] I32 -> [T, 1, 1152, 1] F32 scaled by sqrt(1152).
 constexpr std::string_view kEmbedTable = "text_encoder.embed_tokens.weight";
 constexpr auto kVocabRows = TensorDim(kEmbedTable, 0);
-const std::array kEmbedP{P("codebooks", kOne),     P("index", kZero), P("entries", kVocabRows),
-                         P("dim", kHidden),        P("rows", kFalse), P("normalized", kFalse),
+const std::array kEmbedP{P("codebooks", kOne),   P("index", kZero), P("entries", kVocabRows),
+                         P("dim", kHidden),      P("rows", kFalse), P("normalized", kFalse),
                          P("scale", kEmbedScale)};
 const std::array kEmbedW{W("table", kEmbedTable)};
 const RecipeNode kEmbed{.name = "te.embed",
@@ -881,8 +889,8 @@ const RecipeNode kQRope =
     LayerNode("te.{layer}.qr", "rope.spatial", kQRopeP, {}, Link("te.{layer}.qn"));
 const RecipeNode kKRope =
     LayerNode("te.{layer}.kr", "rope.spatial", kKRopeP, {}, Link("te.{layer}.kn"));
-const RecipeNode kQk = LayerPair("te.{layer}.qk", "concat.spatial", kChannelConcatP,
-                                 "te.{layer}.qr", "te.{layer}.kr");
+const RecipeNode kQk =
+    LayerPair("te.{layer}.qk", "concat.spatial", kChannelConcatP, "te.{layer}.qr", "te.{layer}.kr");
 const RecipeNode kQkv =
     LayerPair("te.{layer}.qkv", "concat.spatial", kChannelConcatP, "te.{layer}.qk", "te.{layer}.v");
 

@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -194,6 +195,7 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
             if (field_end - cur < 8) {
               return Fail(Rule::kContainer, "truncated ZIP64 compressed size", file_index);
             }
+            comp_size = ReadU64Le(bytes.data() + cur);
             cur += 8;
           }
           if (need_offset) {
@@ -213,6 +215,11 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
       }
     }
 
+    if (comp_size != uncomp_size) {
+      return Fail(Rule::kContainer, "ZIP stored entry compressed and uncompressed sizes disagree",
+                  file_index);
+    }
+
     // Path traversal verification
     if (name.starts_with('/') || name.contains("..") || name.contains('\\')) {
       return Fail(Rule::kContainer, "ZIP entry path traversal or invalid path", file_index);
@@ -225,6 +232,10 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
     const std::byte* loc = bytes.data() + local_offset;
     if (ReadU32Le(loc) != 0x04034b50U) {
       return Fail(Rule::kContainer, "invalid ZIP local file header signature", file_index);
+    }
+    if (ReadU16Le(loc + 8) != 0) {
+      return Fail(Rule::kUnsupported, "compressed ZIP local file header is not supported",
+                  file_index);
     }
 
     const std::uint16_t loc_name_len = ReadU16Le(loc + 26);
@@ -533,6 +544,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
     return v;
   };
 
+  bool saw_stop = false;
   while (pos < pkl_bytes.size()) {
     const auto op = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
     switch (op) {
@@ -547,6 +559,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         break;
       }
       case '.': {  // STOP
+        saw_stop = true;
         goto parse_complete;
       }
       case '(': {  // MARK
@@ -1131,18 +1144,25 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
             src_dict = (*state)->tuple_items()[0].get();
           }
           if (src_dict != nullptr) {
-            if (auto ok = ChargeItems(src_dict->dict_items().size()); !ok) {
+            const auto& src_items = src_dict->dict_items();
+            if (auto ok = ChargeItems(src_items.size()); !ok) {
               return std::unexpected(ok.error());
             }
+            for (const auto& entry : src_items) {
+              if (auto ok = ChargeString(entry.first.size()); !ok) {
+                return std::unexpected(ok.error());
+              }
+            }
+            auto& dst_items = (*obj)->dict_items();
             if (src_dict == obj->get()) {
-              auto copy = src_dict->dict_items();
-              (*obj)->dict_items().insert((*obj)->dict_items().end(),
-                                          std::make_move_iterator(copy.begin()),
-                                          std::make_move_iterator(copy.end()));
+              auto copy = src_items;
+              dst_items.reserve(dst_items.size() + copy.size());
+              for (auto& entry : copy) {
+                dst_items.push_back(std::move(entry));
+              }
             } else {
-              (*obj)->dict_items().insert((*obj)->dict_items().end(),
-                                          std::make_move_iterator(src_dict->dict_items().begin()),
-                                          std::make_move_iterator(src_dict->dict_items().end()));
+              dst_items.reserve(dst_items.size() + src_items.size());
+              dst_items.insert(dst_items.end(), src_items.begin(), src_items.end());
             }
           }
         }
@@ -1156,6 +1176,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
   }
 
 parse_complete:
+  if (!saw_stop) {
+    return Fail(Rule::kContainer, "truncated pickle stream missing STOP opcode", file_index);
+  }
   if (stack.empty()) {
     return Fail(Rule::kContainer, "empty pickle stack on completion", file_index);
   }
@@ -1215,7 +1238,11 @@ std::expected<Checkpoint, Error> ParsePytorchZip(std::span<const std::byte> byte
   auto bo_it = entries->find(prefix + "byteorder");
   if (bo_it != entries->end()) {
     const auto& bo_entry = bo_it->second;
-    std::string bo(reinterpret_cast<const char*>(bytes.data() + bo_entry.offset), bo_entry.size);
+    if (bo_entry.size > 64) {
+      return Fail(Rule::kBounds, "PyTorch byteorder entry exceeds maximum size", file_index);
+    }
+    const auto bo_span = bytes.subspan(bo_entry.offset, bo_entry.size);
+    const std::string_view bo(reinterpret_cast<const char*>(bo_span.data()), bo_span.size());
     if (bo.starts_with("big")) {
       return Fail(Rule::kUnsupported, "big-endian PyTorch checkpoints are not supported",
                   file_index);
@@ -1311,27 +1338,33 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
   // Check for config.json to populate metadata and architecture (fail closed).
   constexpr std::uint64_t kConfigMaxBytes = std::uint64_t{1024} * 1024;
   const auto cfg_path = directory / "config.json";
-  auto cfg_file = OpenCheckpointFileIfPresent(cfg_path, kNoItem);
-  if (!cfg_file) {
-    return std::unexpected(cfg_file.error());
+  std::error_code cfg_ec;
+  const auto cfg_status = std::filesystem::symlink_status(cfg_path, cfg_ec);
+  if (cfg_ec && cfg_ec != std::errc::no_such_file_or_directory) {
+    return Fail(Rule::kIo, "cannot stat Kokoro config.json");
   }
-  if (*cfg_file) {
+  if (cfg_status.type() != std::filesystem::file_type::not_found) {
     if (!ResolvesInside(directory, cfg_path)) {
       return Fail(Rule::kEscape, "Kokoro config.json resolves outside source directory");
     }
-    if ((*cfg_file)->bytes > kConfigMaxBytes) {
+    auto cfg_file = OpenCheckpointFile(cfg_path, kNoItem);
+    if (!cfg_file) {
+      return std::unexpected(cfg_file.error());
+    }
+    if (cfg_file->bytes > kConfigMaxBytes) {
       return Fail(Rule::kBounds, "Kokoro config.json exceeds size limit");
     }
-    std::string text(static_cast<std::size_t>((*cfg_file)->bytes), '\0');
-    if (auto ok = ReadExactly((*cfg_file)->fd.get(), 0, std::as_writable_bytes(std::span(text)),
-                              kNoItem);
+    std::string text(static_cast<std::size_t>(cfg_file->bytes), '\0');
+    if (auto ok =
+            ReadExactly(cfg_file->fd.get(), 0, std::as_writable_bytes(std::span(text)), kNoItem);
         !ok) {
       return std::unexpected(ok.error());
     }
-    auto doc = json::Parse(
-        text, json::Limits{.max_bytes = static_cast<std::size_t>(kConfigMaxBytes),
-                           .max_depth = 16,
-                           .max_values = 1024});
+    const auto cfg_digest = base::Sha256().Update(text).Finish();
+    auto doc =
+        json::Parse(text, json::Limits{.max_bytes = static_cast<std::size_t>(kConfigMaxBytes),
+                                       .max_depth = 16,
+                                       .max_values = 1024});
     if (!doc || !doc->root().is_object()) {
       return Fail(Rule::kConfig, "Kokoro config.json is malformed");
     }
@@ -1367,6 +1400,9 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
       const auto key = doc->root().key(i);
       const auto val = doc->root().member(i);
       if (key == "model_type" && val.is_string()) {
+        if (val.string().size() > kMaxArchitecture || !NoControlCharacters(val.string())) {
+          return Fail(Rule::kConfig, "Kokoro config.json has an invalid model_type");
+        }
         model_type = std::string(val.string());
       } else if (key == "istftnet" && val.is_object()) {
         has_istftnet = true;
@@ -1388,6 +1424,14 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
     } else if (has_istftnet && has_plbert) {
       c.architecture = "kokoro";
     }
+    c.files.push_back(SourceFile{
+        .name = "config.json",
+        .path = cfg_path,
+        .bytes = cfg_file->bytes,
+        .device = cfg_file->device,
+        .inode = cfg_file->inode,
+        .parsed = {.bytes = cfg_file->bytes, .sha256 = cfg_digest},
+    });
   }
 
   std::unordered_set<std::string> seen_names;

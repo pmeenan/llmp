@@ -210,18 +210,24 @@ index 0000004..0000005 100644
  #include "demux.h"
  #include "dvdclut.h"
  #include "iamf_parse.h"
-@@ -9197,6 +9198,10 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9197,6 +9198,16 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          return AVERROR_PATCHWELCOME;
      }
      item_count = (version < 2) ? avio_rb16(pb) : avio_rb32(pb);
 +    /* llmpalooza: each item takes at least 6 bytes of the box; refuse a
 +     * count the box cannot hold before allocating for it. */
-+    if (item_count < 0 || (int64_t)item_count * 6 > atom.size)
-+        return AVERROR_INVALIDDATA;
++    {
++        int64_t limit = atom.size;
++        int64_t fsize = avio_size(pb);
++        if (fsize > 0 && fsize < limit)
++            limit = fsize;
++        if (item_count < 0 || limit < 0 || (int64_t)item_count * 6 > limit)
++            return AVERROR_INVALIDDATA;
++    }
  
      heif_item = av_realloc_array(c->heif_item, FFMAX(item_count, c->nb_heif_item), sizeof(*c->heif_item));
      if (!heif_item)
-@@ -9214,6 +9219,10 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9214,6 +9225,10 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          int offset_type = (version > 0) ? avio_rb16(pb) & 0xf : 0;
          int j;
  
@@ -232,18 +238,24 @@ index 0000004..0000005 100644
          if (avio_feof(pb))
              return AVERROR_INVALIDDATA;
          if (offset_type > 1) {
-@@ -9355,6 +9364,10 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9355,6 +9370,16 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      version = avio_r8(pb);
      avio_rb24(pb);  // flags.
      entry_count = version ? avio_rb32(pb) : avio_rb16(pb);
 +    /* llmpalooza: each entry is an 'infe' box of at least 12 bytes; refuse a
 +     * count the box cannot hold before allocating for it. */
-+    if (entry_count < 0 || (int64_t)entry_count * 12 > atom.size)
-+        return AVERROR_INVALIDDATA;
++    {
++        int64_t limit = atom.size;
++        int64_t fsize = avio_size(pb);
++        if (fsize > 0 && fsize < limit)
++            limit = fsize;
++        if (entry_count < 0 || limit < 0 || (int64_t)entry_count * 12 > limit)
++            return AVERROR_INVALIDDATA;
++    }
  
      heif_item = av_realloc_array(c->heif_item, FFMAX(entry_count, c->nb_heif_item), sizeof(*c->heif_item));
      if (!heif_item)
-@@ -9368,6 +9381,9 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9368,6 +9393,9 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      for (i = 0; i < entry_count; i++) {
          MOVAtom infe;
  
@@ -253,15 +265,25 @@ index 0000004..0000005 100644
          infe.size = avio_rb32(pb) - 8;
          infe.type = avio_rl32(pb);
          if (avio_feof(pb)) {
-@@ -9648,6 +9664,7 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9648,6 +9676,17 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      int nb_atoms = 0;
      int version, flags;
      int ret;
 +    int64_t reparsed = 0;
++    int64_t limit = atom.size;
++    int64_t fsize = avio_size(pb);
++    int64_t max_reparsed;
++
++    if (fsize > 0 && fsize < limit)
++        limit = fsize;
++    if (limit < 0)
++        limit = 0;
++    max_reparsed = (limit > (INT64_MAX - (1 << 20)) / 16)
++        ? INT64_MAX : 16 * limit + (1 << 20);
  
      a.size = avio_rb32(pb);
      a.type = avio_rl32(pb);
-@@ -9703,6 +9720,11 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9703,6 +9742,11 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          int item_id = version ? avio_rb32(pb) : avio_rb16(pb);
          int assoc_count = avio_r8(pb);
  
@@ -273,22 +295,22 @@ index 0000004..0000005 100644
          if (avio_feof(pb)) {
              ret = AVERROR_INVALIDDATA;
              goto fail;
-@@ -9720,6 +9742,14 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9720,6 +9764,14 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
                  goto fail;
              }
              ref = &atoms[--index];
 +            /* llmpalooza: every association re-parses its property; bound
 +             * the bytes re-parsed by the box's own size, so a large
 +             * property named many times is refused, not parsed for hours. */
-+            reparsed += ref->size;
-+            if (reparsed > 16 * atom.size + (1 << 20)) {
++            if (ref->size < 0 || ref->size > max_reparsed - reparsed) {
 +                ret = AVERROR_INVALIDDATA;
 +                goto fail;
 +            }
++            reparsed += ref->size;
  
              av_log(c->fc, AV_LOG_TRACE, "ipma: property_index %d, item_id %d, item_type %s\n",
                     index + 1, item_id, av_fourcc2str(ref->type));
-@@ -9893,6 +9923,12 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -9893,6 +9945,12 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          atom.size = INT64_MAX;
      while (total_size <= atom.size - 8) {
          int (*parse)(MOVContext*, AVIOContext*, MOVAtom) = NULL;
@@ -301,7 +323,7 @@ index 0000004..0000005 100644
          a.size = avio_rb32(pb);
          a.type = avio_rl32(pb);
          if (avio_feof(pb))
-@@ -10852,6 +10888,10 @@ static int mov_parse_tiles(AVFormatContext *s)
+@@ -10852,6 +10910,10 @@ static int mov_parse_tiles(AVFormatContext *s)
              int tile_id = grid->tile_id_list[j];
              int k;
  

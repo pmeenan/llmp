@@ -671,8 +671,7 @@ const std::array kFlowOutputs{RecipeSpatialShape{
 
 constexpr std::array<std::int64_t, 3> kFlowPatchSize{1, 2, 2};
 constexpr std::array kFlowChecks{
-    RecipeCheck{
-        .key = "patch_size", .kind = RecipeCheck::Kind::kInts, .ints = kFlowPatchSize},
+    RecipeCheck{.key = "patch_size", .kind = RecipeCheck::Kind::kInts, .ints = kFlowPatchSize},
 };
 const StageRecipe kFlowRecipe{.name = "denoiser",
                               .role = StageRole::kDenoiser,
@@ -946,12 +945,10 @@ const std::array kVaeOutputs{RecipeSpatialShape{
 
 constexpr std::array kVaeChecks{
     RecipeCheck{.key = "in_channels", .kind = RecipeCheck::Kind::kInt, .integer = 3},
-    RecipeCheck{.key = "spatial_downsample_factors",
-                .kind = RecipeCheck::Kind::kIntProduct,
-                .integer = 16},
-    RecipeCheck{.key = "temporal_downsample_factors",
-                .kind = RecipeCheck::Kind::kIntProduct,
-                .integer = 4},
+    RecipeCheck{
+        .key = "spatial_downsample_factors", .kind = RecipeCheck::Kind::kIntProduct, .integer = 16},
+    RecipeCheck{
+        .key = "temporal_downsample_factors", .kind = RecipeCheck::Kind::kIntProduct, .integer = 4},
 };
 const StageRecipe kVaeRecipe{.name = "vae",
                              .role = StageRole::kVae,
@@ -1002,8 +999,8 @@ constexpr auto kEncSpatialFactor = ex::At(kEncSpatialFactors, "level");
 constexpr auto kEncHasDown = E(K::kEqual, kEncSpatialFactor, kTwo);
 
 // conv_in: 3 -> 128, 3x3x3 causal, reflect pad 1
-const std::array kEncConvInP{P("in_channels", kEncInCh), P("out_channels", kEncFirstCh),
-                             P("kernel", kThree),        P("padding", kOne),
+const std::array kEncConvInP{P("in_channels", kEncInCh),   P("out_channels", kEncFirstCh),
+                             P("kernel", kThree),          P("padding", kOne),
                              P("temporal_kernel", kThree), P("reflect", B(true))};
 const std::array kEncConvInDims{kEncFirstCh, kEncInCh, kThree, kThree, kThree};
 const std::array kEncConvInW{W("kernel", "encoder.conv_in.weight", kEncConvInDims),
@@ -1041,9 +1038,8 @@ const RecipeIf kEncShortIf{.condition = kEncNeedsShortcut,
 // Resnet body: norm1+silu -> conv1 -> norm2+silu -> conv2 -> residual add
 const std::array kEncN1P{P("channels", kEncResCin), P("groups", kEncNormGroups),
                          P("eps", kEncNormEps), P("silu", B(true))};
-const std::array kEncN1W{
-    W("weight", "encoder.down_blocks.{level}.resnets.{residual}.norm1.weight"),
-    W("bias", "encoder.down_blocks.{level}.resnets.{residual}.norm1.bias")};
+const std::array kEncN1W{W("weight", "encoder.down_blocks.{level}.resnets.{residual}.norm1.weight"),
+                         W("bias", "encoder.down_blocks.{level}.resnets.{residual}.norm1.bias")};
 const RecipeNode kEncN1{.name = "enc.down.{level}.{residual}.norm1",
                         .component_kind = "norm.group",
                         .params = kEncN1P,
@@ -1069,9 +1065,8 @@ const RecipeNode kEncC1{.name = "enc.down.{level}.{residual}.conv1",
 
 const std::array kEncN2P{P("channels", kEncCout), P("groups", kEncNormGroups),
                          P("eps", kEncNormEps), P("silu", B(true))};
-const std::array kEncN2W{
-    W("weight", "encoder.down_blocks.{level}.resnets.{residual}.norm2.weight"),
-    W("bias", "encoder.down_blocks.{level}.resnets.{residual}.norm2.bias")};
+const std::array kEncN2W{W("weight", "encoder.down_blocks.{level}.resnets.{residual}.norm2.weight"),
+                         W("bias", "encoder.down_blocks.{level}.resnets.{residual}.norm2.bias")};
 const RecipeNode kEncN2{.name = "enc.down.{level}.{residual}.norm2",
                         .component_kind = "norm.group",
                         .params = kEncN2P,
@@ -1118,11 +1113,10 @@ const RecipeRepeat kEncResLoop{.index = "residual",
                                .yield = "enc.down.{level}.resnets"};
 
 // Downsampler: stride-2 3x3x3 causal conv with asymmetric reflect pad (0, 1, 0, 1)
-const std::array kEncDownP{P("in_channels", kEncCout),   P("out_channels", kEncCout),
-                           P("kernel", kThree),          P("stride", kTwo),
-                           P("padding", kZero),          P("pad_right", kOne),
-                           P("pad_bottom", kOne),        P("temporal_kernel", kThree),
-                           P("reflect", B(true))};
+const std::array kEncDownP{
+    P("in_channels", kEncCout), P("out_channels", kEncCout),  P("kernel", kThree),
+    P("stride", kTwo),          P("padding", kZero),          P("pad_right", kOne),
+    P("pad_bottom", kOne),      P("temporal_kernel", kThree), P("reflect", B(true))};
 const std::array kEncDownW{
     W("kernel", "encoder.down_blocks.{level}.downsamplers.0.conv.weight", kEncC2Dims),
     W("bias", "encoder.down_blocks.{level}.downsamplers.0.conv.bias")};
@@ -1189,18 +1183,25 @@ const RecipeNode kEncQuant{.name = "enc.quant_conv",
                            .input = Link("enc.conv_out")};
 
 const std::array kVaeEncoderSteps{
-    Node(kEncConvIn),
-    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kEncDownLoop},
-    Node(kEncNormOut),
-    Node(kEncConvOut),
+    Node(kEncConvIn),  RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kEncDownLoop},
+    Node(kEncNormOut), Node(kEncConvOut),
     Node(kEncQuant),
 };
 const RecipeSpatialOperand kVaeEncoderPrimary{
     .shape = {.width = kThirtyTwo, .height = kThirtyTwo, .channels = kEncInCh, .images = kOne}};
 const std::array kVaeEncoderExports{Link("enc.quant_conv")};
-const std::array kVaeEncoderOutputs{RecipeSpatialShape{
-    .width = kTwo, .height = kTwo, .channels = kEncTwoLatentCh, .images = kOne}};
+const std::array kVaeEncoderOutputs{
+    RecipeSpatialShape{.width = kTwo, .height = kTwo, .channels = kEncTwoLatentCh, .images = kOne}};
 
+constexpr std::array kVaeEncoderChecks{
+    RecipeCheck{.key = "in_channels", .kind = RecipeCheck::Kind::kInt, .integer = 3},
+    RecipeCheck{
+        .key = "spatial_downsample_factors", .kind = RecipeCheck::Kind::kIntProduct, .integer = 16},
+    RecipeCheck{
+        .key = "temporal_downsample_factors", .kind = RecipeCheck::Kind::kIntProduct, .integer = 4},
+    RecipeCheck{
+        .key = "spatial_padding_mode", .kind = RecipeCheck::Kind::kString, .text = "reflect"},
+};
 const StageRecipe kVaeEncoderRecipe{.name = "vae_encoder",
                                     .role = StageRole::kVae,
                                     .stream_width = kEncInCh,
@@ -1208,7 +1209,7 @@ const StageRecipe kVaeEncoderRecipe{.name = "vae_encoder",
                                     .steps = kVaeEncoderSteps,
                                     .exports = kVaeEncoderExports,
                                     .expected_outputs = kVaeEncoderOutputs,
-                                    .checks = kVaeChecks};
+                                    .checks = kVaeEncoderChecks};
 
 constexpr std::array<std::string_view, 2> kVaeEncoderIgnoredPrefixes{
     "decoder.",
@@ -1416,6 +1417,10 @@ constexpr std::array kRequirements{
                      .type = ValueType::kBool,
                      .value = {.flag = false}},
     ImageRequirement{.role = kText, .key = "text_config.hidden_act", .value = {.text = "silu"}},
+    ImageRequirement{.role = kText,
+                     .key = "text_config.rope_scaling.rope_type",
+                     .value = {.text = "default"},
+                     .optional = true},
     ImageRequirement{
         .role = kFlow, .key = "rope_freq_dim", .type = ValueType::kInt, .value = {.integer = 16}},
     ImageRequirement{.role = kVae,

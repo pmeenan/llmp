@@ -550,87 +550,163 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   if (pending.route == Route::kChatImage) {
-    Stream stream(*this, pending, wake_fd, on_wake, started);
-    std::string prompt;
-    for (const auto& message : std::views::reverse(pending.request.messages)) {
-      if (message.role == Role::kUser) {
-        if (message.content.text().has_value()) {
-          prompt = *message.content.text();
-        } else if (const auto* parts = message.content.parts()) {
+    // Batch concurrent chat/completions image generation requests to the same
+    // model (rule 11), matching pending.image_gen.
+    std::deque<Pending> peers;
+    const auto capacity = backend_.ImageBatchCapacity(pending.request.model);
+    std::vector<std::optional<std::string>> peer_recovered;
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+        if (at->route == Route::kChatImage && at->request.model == pending.request.model &&
+            !at->channel->gone) {
+          at->channel->queued = false;
+          running_.push_back(at->channel);
+          at->started = Clock::now();
+          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+          peers.push_back(std::move(*at));
+          at = queue_.erase(at);
+        } else {
+          ++at;
+        }
+      }
+    }
+    for (auto& one : peer_recovered) Recovered(one);
+    std::vector<Pending*> members{&pending};
+    for (auto& peer : peers) members.push_back(&peer);
+
+    std::vector<Pending*> valid_members;
+    std::deque<ImageGenerationRequest> img_reqs;
+    std::deque<Stream> streams;
+    std::vector<const ImageGenerationRequest*> requests;
+    std::vector<Exchange*> exchanges;
+    std::vector<Clock::time_point> starts;
+
+    for (auto* member : members) {
+      std::optional<Error> media_err;
+      for (const auto& message : member->request.messages) {
+        if (const auto* parts = message.content.parts()) {
           for (const auto& part : *parts) {
-            if (const auto* tp = std::get_if<chat::TextPart>(&part)) {
-              prompt += tp->text;
+            if (!std::holds_alternative<chat::TextPart>(part)) {
+              media_err = Error{.status = 400,
+                                .type = "invalid_request_error",
+                                .message =
+                                    "image generation via chat/completions does not support "
+                                    "non-text media parts",
+                                .param = "messages",
+                                .code = "unsupported_content_type"};
+              break;
             }
           }
-        }
-        break;
-      }
-    }
-    if (prompt.empty()) {
-      Error err{.status = 400,
-                .type = "invalid_request_error",
-                .message = "the last user message must contain a text prompt",
-                .param = "messages",
-                .code = "missing_prompt"};
-      Respond(pending, 400, server_detail::kJson, ErrorJson(err));
-      backend_.AfterResponse();
-      Progress(Phase::kIdle, 0);
-      return;
-    }
-
-    ImageGenerationRequest img_req;
-    img_req.model = pending.request.model;
-    img_req.prompt = std::move(prompt);
-    img_req.seed = pending.request.seed;
-    auto result = backend_.GenerateImages(img_req, stream);
-    if (!result) {
-      Respond(pending, result.error().status, server_detail::kJson, ErrorJson(result.error()));
-      backend_.AfterResponse();
-      Progress(Phase::kIdle, 0);
-      return;
-    }
-
-    for (auto& b64 : result->b64_images) {
-      b64.insert(0, "data:image/png;base64,");
-    }
-    const std::size_t image_count = result->b64_images.size();
-
-    if (pending.request.stream) {
-      {
-        const std::scoped_lock lock(mutex_);
-        blocked_ = false;
-        std::erase(running_, pending.channel);
-        channel.PutHead(200, "text/event-stream", std::nullopt);
-        channel.PutBody(std::format(
-            "data: {}\n\n",
-            ChunkJson(channel.id, channel.created, pending.request.model, Delta::kRole, "")));
-        channel.PutBody(
-            std::format("data: {}\n\n", ImageChunkJson(channel.id, channel.created,
-                                                       pending.request.model, result->b64_images)));
-        result->b64_images.clear();
-        result->b64_images.shrink_to_fit();
-        channel.PutBody(std::format("data: {}\n\n",
-                                    ChunkJson(channel.id, channel.created, pending.request.model,
-                                              Delta::kFinish, "", Finish::kStop)));
-        channel.PutBody("data: [DONE]\n\n");
-        channel.PutEnd();
-        channel.unread.Force(*memory_, channel.out.capacity());
-        if (!channel.dirty) {
-          channel.dirty = true;
-          dirty_.push_back(channel.connection);
+          if (media_err) break;
         }
       }
-      WakeIo();
-    } else {
-      Usage usage{};
-      std::string body = CompletionJson(channel.id, channel.created, pending.request.model, "",
-                                        std::nullopt, Finish::kStop, usage, {}, result->b64_images);
-      result->b64_images.clear();
-      result->b64_images.shrink_to_fit();
-      Respond(pending, 200, server_detail::kJson, std::move(body));
+      if (media_err) {
+        Respond(*member, 400, server_detail::kJson, ErrorJson(*media_err));
+        continue;
+      }
+
+      std::string prompt;
+      for (const auto& message : std::views::reverse(member->request.messages)) {
+        if (message.role == Role::kUser) {
+          if (message.content.text().has_value()) {
+            prompt = *message.content.text();
+          } else if (const auto* parts = message.content.parts()) {
+            for (const auto& part : *parts) {
+              if (const auto* tp = std::get_if<chat::TextPart>(&part)) {
+                prompt += tp->text;
+              }
+            }
+          }
+          break;
+        }
+      }
+      if (prompt.empty()) {
+        Error err{.status = 400,
+                  .type = "invalid_request_error",
+                  .message = "the last user message must contain a text prompt",
+                  .param = "messages",
+                  .code = "missing_prompt"};
+        Respond(*member, 400, server_detail::kJson, ErrorJson(err));
+        continue;
+      }
+
+      ImageGenerationRequest img_req;
+      img_req.model = member->request.model;
+      img_req.prompt = std::move(prompt);
+      img_req.seed = member->request.seed;
+      img_reqs.push_back(std::move(img_req));
+      starts.push_back(member->started.value_or(started));
+      streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
+      valid_members.push_back(member);
+      requests.push_back(&img_reqs.back());
+      exchanges.push_back(&streams.back());
     }
-    Log(std::format("request {}: {} 200 (chat_images), {} images, {:.3f} s", channel.id,
-                    pending.request.model, image_count, Seconds(Clock::now() - started)));
+
+    if (!requests.empty()) {
+      auto results = backend_.GenerateImagesBatch(requests, exchanges);
+      for (std::size_t i = 0; i < valid_members.size(); ++i) {
+        auto& member = *valid_members[i];
+        Channel& member_channel = *member.channel;
+        auto result = i < results.size()
+                          ? std::move(results[i])
+                          : std::expected<ImageGenerationResult, Error>(
+                                std::unexpected(server_detail::Refusal(
+                                    500, "the image batch returned no result", "server_error")));
+        if (!result) {
+          Respond(member, result.error().status, server_detail::kJson, ErrorJson(result.error()));
+          Log(std::format("request {}: {} {} (chat_images, a batch of {}), 0 images, {:.3f} s",
+                          member_channel.id, member.request.model, result.error().status,
+                          valid_members.size(), Seconds(Clock::now() - starts[i])));
+          continue;
+        }
+
+        for (auto& b64 : result->b64_images) {
+          b64.insert(0, "data:image/png;base64,");
+        }
+        const std::size_t image_count = result->b64_images.size();
+
+        if (member.request.stream) {
+          {
+            const std::scoped_lock lock(mutex_);
+            blocked_ = false;
+            std::erase(running_, member.channel);
+            member_channel.PutHead(200, "text/event-stream", std::nullopt);
+            member_channel.PutBody(
+                std::format("data: {}\n\n", ChunkJson(member_channel.id, member_channel.created,
+                                                      member.request.model, Delta::kRole, "")));
+            member_channel.PutBody(std::format(
+                "data: {}\n\n", ImageChunkJson(member_channel.id, member_channel.created,
+                                               member.request.model, result->b64_images)));
+            result->b64_images.clear();
+            result->b64_images.shrink_to_fit();
+            member_channel.PutBody(
+                std::format("data: {}\n\n",
+                            ChunkJson(member_channel.id, member_channel.created,
+                                      member.request.model, Delta::kFinish, "", Finish::kStop)));
+            member_channel.PutBody("data: [DONE]\n\n");
+            member_channel.PutEnd();
+            member_channel.unread.Force(*memory_, member_channel.out.capacity());
+            if (!member_channel.dirty) {
+              member_channel.dirty = true;
+              dirty_.push_back(member_channel.connection);
+            }
+          }
+          WakeIo();
+        } else {
+          Usage usage{};
+          std::string body =
+              CompletionJson(member_channel.id, member_channel.created, member.request.model, "",
+                             std::nullopt, Finish::kStop, usage, {}, result->b64_images);
+          result->b64_images.clear();
+          result->b64_images.shrink_to_fit();
+          Respond(member, 200, server_detail::kJson, std::move(body));
+        }
+        Log(std::format("request {}: {} 200 (chat_images, a batch of {}), {} images, {:.3f} s",
+                        member_channel.id, member.request.model, valid_members.size(), image_count,
+                        Seconds(Clock::now() - starts[i])));
+      }
+    }
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;

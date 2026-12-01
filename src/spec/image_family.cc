@@ -649,6 +649,7 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
   bool flow = false;
   bool schedule = false;
   bool vae = false;
+  std::optional<std::uint32_t> uncond_blocks;
   for (std::size_t i = 0; i < spec.stages.size(); ++i) {
     const Stage& stage = spec.stages[i];
     const auto& rule = mapping.components[i];
@@ -760,8 +761,10 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         if (ref.Find("time_embed_dim") != nullptr)
           d.time_embed_dim = integer(ref, "time_embed_dim");
       } else if (ref.kind == kImageUncondFlowKind) {
-        if (flow && integer(ref, "blocks") != p.denoiser.blocks)
-          return Refused("unconditional flow transformer blocks differ from conditional");
+        const auto blocks = integer(ref, "blocks");
+        if (uncond_blocks && *uncond_blocks != blocks)
+          return Refused("unconditional flow transformer blocks disagree");
+        uncond_blocks = blocks;
       } else if (ref.kind == kImageScheduleKind) {
         schedule = true;
         p.scheduler = {
@@ -823,6 +826,8 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
     }
   }
   if (!text || !flow || !schedule || !vae) return Refused("a family kind is missing");
+  if (uncond_blocks && *uncond_blocks != p.denoiser.blocks)
+    return Refused("unconditional flow transformer blocks differ from conditional");
   for (const Stage& stage : spec.stages)
     if (widths && stage.stream.width != WidthOf(stage, p))
       return Refused(std::format("stage {}'s width is not its family's", stage.name));

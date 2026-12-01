@@ -31,6 +31,7 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "cli/cli.h"
+#include "platform/sockets.h"
 
 namespace llmp::cli {
 namespace {
@@ -700,9 +701,12 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     return std::unexpected(std::format("failed to connect to {}:{}", host, port));
   }
 
+  const std::string host_header = host.find(':') != std::string::npos
+                                      ? std::format("[{}]:{}", host, port)
+                                      : std::format("{}:{}", host, port);
   std::string req = std::format(
-      "{} {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: llmp-mcp-media\r\nConnection: close\r\n",
-      method, req_path, host, port);
+      "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: llmp-mcp-media\r\nConnection: close\r\n", method,
+      req_path, host_header);
   if (!content_type.empty()) {
     req.append(std::format("Content-Type: {}\r\n", content_type));
   }
@@ -715,11 +719,18 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
 
   std::size_t total_sent = 0;
   while (total_sent < req.size()) {
-    ssize_t n = ::send(fd, req.data() + total_sent, req.size() - total_sent, 0);
-    if (n <= 0) {
+    ssize_t n = platform::SendNoSignal(fd, req.data() + total_sent, req.size() - total_sent,
+                                       /*wait=*/true);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      const int err = errno;
       ::close(fd);
       return std::unexpected("socket send error: " +
-                             std::error_code(errno, std::generic_category()).message());
+                             std::error_code(err, std::generic_category()).message());
+    }
+    if (n == 0) {
+      ::close(fd);
+      return std::unexpected("socket send error: connection closed");
     }
     total_sent += static_cast<std::size_t>(n);
   }
@@ -729,9 +740,11 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
   while (true) {
     ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
     if (n < 0) {
+      if (errno == EINTR) continue;
+      const int err = errno;
       ::close(fd);
       return std::unexpected("socket recv error: " +
-                             std::error_code(errno, std::generic_category()).message());
+                             std::error_code(err, std::generic_category()).message());
     }
     if (n == 0) break;
     raw.append(buf.data(), static_cast<std::size_t>(n));
@@ -816,9 +829,8 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
       }
       if (method != "HEAD" && status_code != 204 && status_code != 304) {
         if (resp_body.size() < length) {
-          return std::unexpected(
-              std::format("truncated HTTP response body: received {} of {} bytes", resp_body.size(),
-                          length));
+          return std::unexpected(std::format(
+              "truncated HTTP response body: received {} of {} bytes", resp_body.size(), length));
         }
         if (resp_body.size() > length) {
           resp_body = resp_body.substr(0, length);
@@ -879,9 +891,12 @@ std::optional<std::string> HandleMcpMediaMessage(std::string_view line,
     }
     const auto& build_info = base::GetBuildInfo();
     std::string ver = build_info.version.empty() ? "0.1.0" : std::string(build_info.version);
-    std::string res = std::format(
-        R"({{"protocolVersion":"{}","capabilities":{{"tools":{{"listChanged":false}}}},"serverInfo":{{"name":"llmp-mcp-media","version":"{}"}}}})",
-        proto, ver);
+    std::string res = R"({"protocolVersion":)";
+    base::json::AppendQuoted(proto, res);
+    res.append(
+        R"(,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"llmp-mcp-media","version":)");
+    base::json::AppendQuoted(ver, res);
+    res.append("}}");
     return MakeJsonRpcResult(id_raw, res);
   }
 

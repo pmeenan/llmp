@@ -330,13 +330,25 @@ const RecipeSpatialOperand kPrimary{
     .shape = {.width = kFirstSide, .height = kFirstSide, .channels = kChannels, .images = kOne}};
 const std::array kOutputs{RecipeSpatialShape{
     .width = kOutSide, .height = kOutSide, .channels = kOutWidth, .images = kOne}};
+constexpr std::array kChecks{
+    RecipeCheck{.key = "downsample_ratio", .kind = RecipeCheck::Kind::kReal, .real = 0.5},
+    RecipeCheck{.key = "ps_version", .kind = RecipeCheck::Kind::kString, .text = "v2"},
+    RecipeCheck{
+        .key = "vision_config.hidden_act", .kind = RecipeCheck::Kind::kString, .text = "gelu"},
+    RecipeCheck{
+        .key = "vision_config.layerscale_value", .kind = RecipeCheck::Kind::kReal, .real = 1.0},
+    RecipeCheck{.key = "vision_config.qkv_bias", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{
+        .key = "vision_config.use_swiglu_ffn", .kind = RecipeCheck::Kind::kBool, .flag = false},
+};
 const StageRecipe kRecipe{.name = "vision",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
                           .stream_width = kChannels,
                           .primary_input = kPrimary,
                           .steps = kSteps,
-                          .expected_outputs = kOutputs};
+                          .expected_outputs = kOutputs,
+                          .checks = kChecks};
 
 constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"llm_config.", "the language model is another stage"},

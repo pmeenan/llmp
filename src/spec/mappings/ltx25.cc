@@ -538,9 +538,8 @@ constexpr std::array<std::string_view, 6> kTeLayerPattern{
     "sliding_attention", "sliding_attention", "full_attention",
 };
 constexpr std::array kTeChecks{
-    RecipeCheck{.key = "text_config.num_hidden_layers",
-                .kind = RecipeCheck::Kind::kInt,
-                .integer = 48},
+    RecipeCheck{
+        .key = "text_config.num_hidden_layers", .kind = RecipeCheck::Kind::kInt, .integer = 48},
     RecipeCheck{.key = "text_config.hidden_size", .kind = RecipeCheck::Kind::kInt, .integer = 3840},
     RecipeCheck{
         .key = "text_config.num_attention_heads", .kind = RecipeCheck::Kind::kInt, .integer = 16},
@@ -556,6 +555,17 @@ constexpr std::array kTeChecks{
                 .integer = 1},
     RecipeCheck{
         .key = "text_config.use_double_wide_mlp", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{
+        .key = "text_config.attention_k_eq_v", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{
+        .key = "text_config.enable_moe_block", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "text_config.hidden_size_per_layer_input",
+                .kind = RecipeCheck::Kind::kInt,
+                .integer = 0},
+    RecipeCheck{
+        .key = "text_config.num_kv_shared_layers", .kind = RecipeCheck::Kind::kInt, .integer = 0},
+    RecipeCheck{
+        .key = "text_config.sliding_window", .kind = RecipeCheck::Kind::kInt, .integer = 1024},
     RecipeCheck{.key = "text_config.rms_norm_eps", .kind = RecipeCheck::Kind::kReal, .real = 1e-6},
     RecipeCheck{.key = "text_config.rope_parameters.sliding_attention.rope_theta",
                 .kind = RecipeCheck::Kind::kReal,
@@ -2114,8 +2124,7 @@ constexpr std::array kVaeChecks{
     RecipeCheck{
         .key = "normalize_latent_channels", .kind = RecipeCheck::Kind::kBool, .flag = false},
     RecipeCheck{.key = "scaling_factor", .kind = RecipeCheck::Kind::kReal, .real = 1.0},
-    RecipeCheck{
-        .key = "spatial_padding_mode", .kind = RecipeCheck::Kind::kString, .text = "zeros"},
+    RecipeCheck{.key = "spatial_padding_mode", .kind = RecipeCheck::Kind::kString, .text = "zeros"},
     RecipeCheck{.key = "timestep_conditioning", .kind = RecipeCheck::Kind::kBool, .flag = false},
     RecipeCheck{.key = "use_quant_conv", .kind = RecipeCheck::Kind::kBool, .flag = false},
 };

@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -53,11 +54,13 @@
 #include "components/decision_head.h"
 #include "components/spatial.h"
 #include "config/node_config.h"
+#include "engine/execution_contract.h"
 #include "engine/model_runner.h"
 #include "engine/paged_node.h"
 #include "engine/prefill.h"
 #include "engine/staged_execution.h"
 #include "execution/sampling.h"
+#include "memory/reclaim.h"
 #include "planner/policy.h"
 #include "runtime/api.h"
 #include "runtime/audio_input.h"
@@ -311,6 +314,11 @@ struct EnginePipelineTyped : engine::StagedExecutionParts {
       combined_request{};
   std::function<std::expected<engine::StagedGeometry, std::string>(const CombinedBatch&, Results)>
       combined_geometry{};
+  // Reclaim and plan-drop hooks for the typed graph cache (BindPipelineTyped).
+  std::function<void(std::uint32_t owner, bool running, std::vector<memory::ReclaimCandidate>& out)>
+      reclaim_candidates{};
+  std::function<std::uint64_t(memory::ReclaimKind kind, std::uint64_t id)> reclaim{};
+  std::function<void()> drop_plans{};
 };
 // The typed build, after the token stage's Setup (null when the kind has
 // none): its runner holds the weights a typed stage borrows.
@@ -556,6 +564,7 @@ class EnginePipeline : public Served {
   void set_frame_hook(FrameHook hook) { frame_hook_ = std::move(hook); }
 
  protected:
+  engine::PagedNode& node() { return node_; }
   // Runs one typed segment (owners[].segment) over a batch of 1..kMaxSpatialOwners
   // owners, installing/reusing its geometry and returning each owner's output.
   std::expected<std::vector<PipelineOutput>, std::string> RunSegment(
@@ -626,6 +635,10 @@ class EnginePipeline : public Served {
   std::function<std::expected<engine::StagedGeometry, std::string>(const CombinedBatch&,
                                                                    EnginePipelineTyped::Results)>
       combined_geometry_;
+  std::function<void(std::uint32_t, bool, std::vector<memory::ReclaimCandidate>&)>
+      typed_reclaim_candidates_;
+  std::function<std::uint64_t(memory::ReclaimKind, std::uint64_t)> typed_reclaim_;
+  std::function<void()> typed_drop_plans_;
   HiddenExportRun hidden_;
   std::string architecture_;
   kernels::PlanRecordSink plan_report_sink_;
@@ -714,6 +727,7 @@ class EngineSpeech final : public EnginePipeline {
   void ReclaimCandidates(std::uint32_t owner, bool running,
                          std::vector<memory::ReclaimCandidate>& out) override;
   std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id) override;
+  void DropPlans() override;
   // Whether the route is served (the talker's controls read and a codec
   // after its frame loop); `why_not` names what is missing otherwise.
   bool serves() const { return serves_; }
@@ -798,10 +812,20 @@ class EngineSpeech final : public EnginePipeline {
   Status SetupBreeze();
   Status SetupWhisper();
   Status SetupKokoro();
+  bool ChargeCache(std::uint64_t bytes);
+  void ReleaseCache(std::uint64_t bytes);
+  void ReconcileVoiceCacheCharge();
   std::expected<std::vector<std::vector<float>>, std::string> SynthesizeKokoro(
       std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on,
       RequestMemory* memory);
   VoiceCache voices_;
+  std::shared_ptr<engine::ExecutionMetadataAllowance> cache_allowance_;
+  mutable std::mutex voice_reclaim_mutex_;
+  std::uint64_t voice_cache_charged_bytes_ = 0;
+  std::uint64_t voice_cache_use_tick_ = 0;
+  std::uint64_t voice_cache_last_use_ = 0;
+  memory::ReclaimStamp voice_cache_stamp_{};
+  double voice_cache_restore_seconds_ = 0.0;
   bool serves_ = false;
   bool serves_transcription_ = false;
   std::string why_not_ = "the model is not set up";
@@ -812,6 +836,17 @@ class EngineSpeech final : public EnginePipeline {
   std::optional<chat::KokoroVocab> kokoro_;
   std::mutex kokoro_voice_mutex_;
   std::unordered_map<std::string, std::vector<float>> kokoro_voice_cache_;
+  struct KokoroIstftEntry {
+    std::shared_ptr<const std::vector<std::byte>> bytes;
+    std::uint64_t size_bytes = 0;
+    std::uint64_t charged_bytes = 0;
+    double restore_seconds = 0.0;
+    std::uint64_t last_use = 0;
+    memory::ReclaimStamp stamp{};
+  };
+  mutable std::mutex kokoro_istft_mutex_;
+  std::map<std::uint32_t, KokoroIstftEntry> kokoro_istft_cache_;
+  std::uint64_t kokoro_istft_use_tick_ = 0;
   bool kokoro_source_probed_ = false;
   bool kokoro_source_ready_ = false;
   std::array<float, chat::kKokoroHarmonics> kokoro_source_weights_{};

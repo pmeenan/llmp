@@ -84,7 +84,12 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
                          .links = {},
                          .exports = {}};
   auto& components = out.spec.stages[0].layers[0].components;
-  const auto add = [&](ComponentRef component, GraphLink link) {
+  bool component_overflow = false;
+  const auto add = [&](ComponentRef component, GraphLink link) -> std::uint16_t {
+    if (components.size() >= kMaxComponents) {
+      component_overflow = true;
+      return 0;
+    }
     components.push_back(std::move(component));
     out.links.push_back(link);
     return static_cast<std::uint16_t>(components.size());
@@ -161,6 +166,7 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
                               {"input_rows", std::int64_t{rows}}}},
                   {current, {}});
   }
+  if (component_overflow) return std::unexpected("text spec exceeds maximum component count");
   out.exports = {current};
   out.spec.stages[0].links = out.links;
   out.spec.stages[0].exports = out.exports;
@@ -185,7 +191,12 @@ std::expected<SpatialComposition, std::string> ImageVaeEncoderSpec(
                          .links = {},
                          .exports = {}};
   auto& components = out.spec.stages[0].layers[0].components;
-  const auto add = [&](ComponentRef component, GraphLink link) {
+  bool component_overflow = false;
+  const auto add = [&](ComponentRef component, GraphLink link) -> std::uint16_t {
+    if (components.size() >= kMaxComponents) {
+      component_overflow = true;
+      return 0;
+    }
     components.push_back(std::move(component));
     out.links.push_back(link);
     return static_cast<std::uint16_t>(components.size());
@@ -230,8 +241,19 @@ std::expected<SpatialComposition, std::string> ImageVaeEncoderSpec(
   };
 
   std::vector<std::uint32_t> dims;
+  dims.reserve(p.dim_mult.size() + 1);
   dims.push_back(p.base);
-  for (std::uint32_t m : p.dim_mult) dims.push_back(p.base * m);
+  for (std::uint32_t m : p.dim_mult) {
+    std::uint32_t dim = 0;
+    if (m == 0 || __builtin_mul_overflow(p.base, m, &dim))
+      return std::unexpected("VAE encoder channel width overflows");
+    dims.push_back(dim);
+  }
+  std::uint32_t mid_qkv = 0;
+  std::uint32_t two_z = 0;
+  if (__builtin_mul_overflow(dims.back(), std::uint32_t{3}, &mid_qkv) ||
+      __builtin_mul_overflow(p.z_dim, std::uint32_t{2}, &two_z))
+    return std::unexpected("VAE encoder channel width overflows");
 
   std::uint16_t cur = add_conv(0, p.in_channels, dims[0], 3, 1, "encoder.conv_in");
   for (std::size_t i = 0; i < p.dim_mult.size(); ++i) {
@@ -260,32 +282,34 @@ std::expected<SpatialComposition, std::string> ImageVaeEncoderSpec(
   {
     const std::uint16_t attn_in = cur;
     auto h = add_norm(attn_in, mid_c, "encoder.mid_block.attentions.0.norm.gamma", false, 3, 2);
-    h = add_conv(h, mid_c, mid_c * 3, 1, 0, "encoder.mid_block.attentions.0.to_qkv");
+    h = add_conv(h, mid_c, mid_qkv, 1, 0, "encoder.mid_block.attentions.0.to_qkv");
     h = add({.kind = "attention.spatial", .version = 1}, {.input = h});
     h = add_conv(h, mid_c, mid_c, 1, 0, "encoder.mid_block.attentions.0.proj");
     cur = add({.kind = "residual.spatial", .version = 1}, {.input = h, .auxiliary = attn_in});
   }
   cur = add_resnet(cur, mid_c, mid_c, "encoder.mid_block.resnets.1");
   cur = add_norm(cur, mid_c, "encoder.norm_out.gamma", true);
-  cur = add_conv(cur, mid_c, p.z_dim * 2, 3, 1, "encoder.conv_out");
-  cur = add_conv(cur, p.z_dim * 2, p.z_dim * 2, 1, 0, "quant_conv");
+  cur = add_conv(cur, mid_c, two_z, 3, 1, "encoder.conv_out");
+  cur = add_conv(cur, two_z, two_z, 1, 0, "quant_conv");
   // mode(): take the first z_dim channels of [mean, logvar].
   cur = add({.kind = "slice.spatial",
              .version = 1,
              .params = {{"start", std::int64_t{0}},
                         {"rows", std::int64_t{p.z_dim}},
-                        {"input_rows", std::int64_t{p.z_dim} * 2},
+                        {"input_rows", std::int64_t{two_z}},
                         {"axis", std::int64_t{2}}}},
             {.input = cur});
   // Normalize (z - latents_mean) / latents_std via host port 0 ([1/std, -mean/std]).
   cur = add({.kind = "affine.channel", .version = 1}, {.input = cur, .auxiliary_port = 0});
   // Pack latents spatially: [latent_w, latent_h, z_dim, 1] -> [1, latent_h * latent_w, z_dim, 1].
-  cur = add({.kind = "reshape.spatial",
-             .version = 1,
-             .params = {{"width", std::int64_t{1}},
-                        {"height", static_cast<std::int64_t>(latent_rows)}}},
-            {.input = cur});
+  cur = add(
+      {.kind = "reshape.spatial",
+       .version = 1,
+       .params = {{"width", std::int64_t{1}}, {"height", static_cast<std::int64_t>(latent_rows)}}},
+      {.input = cur});
 
+  if (component_overflow)
+    return std::unexpected("VAE encoder spec exceeds maximum component count");
   out.exports = {cur};
   out.spec.stages[0].links = out.links;
   out.spec.stages[0].exports = out.exports;
@@ -295,19 +319,23 @@ std::expected<SpatialComposition, std::string> ImageVaeEncoderSpec(
 }
 
 std::expected<SpatialComposition, std::string> ImageVisionTowerSpec(
-    const model::ImageVisionTowerProfile& p, std::uint32_t grid_height,
-    std::uint32_t grid_width) {
+    const model::ImageVisionTowerProfile& p, std::uint32_t grid_height, std::uint32_t grid_width) {
   if (!p.depth || !p.width || !p.heads || !p.ffn || !p.patch_size || !p.spatial_merge ||
       !p.positions || !p.out_width || !grid_height || !grid_width ||
       grid_height % p.spatial_merge != 0 || grid_width % p.spatial_merge != 0)
     return std::unexpected("vision tower profile or grid dimensions are invalid");
-  const auto side = static_cast<std::uint32_t>(std::lround(std::sqrt(static_cast<double>(p.positions))));
+  const auto side =
+      static_cast<std::uint32_t>(std::lround(std::sqrt(static_cast<double>(p.positions))));
   if (std::uint64_t{side} * side != p.positions)
     return std::unexpected("vision tower position count must be a square");
   const std::uint64_t merged_tokens =
       std::uint64_t{grid_height / p.spatial_merge} * (grid_width / p.spatial_merge);
-  const std::uint64_t merged_width =
-      std::uint64_t{p.width} * p.spatial_merge * p.spatial_merge;
+  std::uint64_t merge_sq = 0;
+  std::uint64_t merged_width = 0;
+  if (__builtin_mul_overflow(std::uint64_t{p.spatial_merge}, std::uint64_t{p.spatial_merge},
+                             &merge_sq) ||
+      __builtin_mul_overflow(std::uint64_t{p.width}, merge_sq, &merged_width))
+    return std::unexpected("vision tower merged width overflows");
 
   Stage stage{.name = "vision", .role = StageRole::kEncoder, .artifact = 0};
   stage.stream.width = p.width;
@@ -316,18 +344,24 @@ std::expected<SpatialComposition, std::string> ImageVisionTowerSpec(
                          .links = {},
                          .exports = {}};
   auto& components = out.spec.stages[0].layers[0].components;
-  const auto add = [&](ComponentRef component, GraphLink link) {
+  bool component_overflow = false;
+  const auto add = [&](ComponentRef component, GraphLink link) -> std::uint16_t {
+    if (components.size() >= kMaxComponents) {
+      component_overflow = true;
+      return 0;
+    }
     components.push_back(std::move(component));
     out.links.push_back(link);
     return static_cast<std::uint16_t>(components.size());
   };
   const auto add_ln = [&](std::uint16_t in, std::uint64_t w, const std::string& pfx) {
-    return add({.kind = "norm.layer",
-                .version = 1,
-                .params = {{"width", static_cast<std::int64_t>(w)}, {"eps", 1e-6}, {"planes", true}},
-                .weights = {{.role = "weight", .tensor = pfx + ".weight"},
-                            {.role = "bias", .tensor = pfx + ".bias"}}},
-               {.input = in});
+    return add(
+        {.kind = "norm.layer",
+         .version = 1,
+         .params = {{"width", static_cast<std::int64_t>(w)}, {"eps", 1e-6}, {"planes", true}},
+         .weights = {{.role = "weight", .tensor = pfx + ".weight"},
+                     {.role = "bias", .tensor = pfx + ".bias"}}},
+        {.input = in});
   };
   const auto add_proj = [&](std::uint16_t in, std::uint64_t ic, std::uint64_t oc,
                             const std::string& pfx, bool gelu = false) {
@@ -377,10 +411,9 @@ std::expected<SpatialComposition, std::string> ImageVisionTowerSpec(
                         {"layout", std::string("vision")},
                         {"qkv", true}}},
             {.input = h});
-    h = add({.kind = "attention.spatial",
-             .version = 1,
-             .params = {{"heads", std::int64_t{p.heads}}}},
-            {.input = h});
+    h = add(
+        {.kind = "attention.spatial", .version = 1, .params = {{"heads", std::int64_t{p.heads}}}},
+        {.input = h});
     h = add_proj(h, p.width, p.width, pfx + ".attn.proj");
     cur = add({.kind = "residual.spatial", .version = 1}, {.input = h, .auxiliary = cur});
     h = add_ln(cur, p.width, pfx + ".norm2");
@@ -430,6 +463,8 @@ std::expected<SpatialComposition, std::string> ImageVisionTowerSpec(
                             {"height", static_cast<std::int64_t>(merged_tokens)}}},
                 {.input = final_h});
 
+  if (component_overflow)
+    return std::unexpected("vision tower spec exceeds maximum component count");
   out.exports.push_back(final_h);
   for (const auto ds : deepstack_exports) out.exports.push_back(ds);
   out.spec.stages[0].links = out.links;
@@ -446,24 +481,27 @@ std::expected<SpatialComposition, std::string> ImageTextEditSpec(
   if (pre_drop_conds.empty()) return ImageTextSpec(p, rows, drop, tensors);
   auto bound = ImageTextSpecBound(p, tensors);
   if (!bound) return std::unexpected(bound.error());
+  const auto active = p.ActiveLayers();
   if (!rows || drop >= rows || !p.width || p.width > 65536 || !p.heads || !p.kv_heads ||
-      p.heads % p.kv_heads || !p.head_dim || p.head_dim > 512 || p.head_dim % 2 ||
-      std::uint64_t{p.heads} * p.head_dim > 65536 || !p.ffn || p.ffn > 65536 || !p.vocab ||
-      !std::isfinite(p.rms_eps) || p.rms_eps <= 0 || p.rms_eps > 1 ||
-      !std::isfinite(p.rope_theta) || p.rope_theta < 1 || p.rope_theta > 1e10)
+      p.heads % p.kv_heads || p.head_dim != 128 || std::uint64_t{p.heads} * p.head_dim > 65536 ||
+      !p.ffn || p.ffn > 65536 || !p.vocab || !std::isfinite(p.rms_eps) || p.rms_eps <= 0 ||
+      p.rms_eps > 1 || !std::isfinite(p.rope_theta) || p.rope_theta < 1 || p.rope_theta > 1e10)
     return std::unexpected("text edit source profile or prompt geometry differs");
   const auto required = model::TextEncoderTensors(p, {});
-  if (tensors.size() < required.size())
+  if (required.size() != (std::uint64_t{active} * kTextTensors) + 1 ||
+      tensors.size() < required.size())
     return std::unexpected("text edit source role inventory differs");
   for (std::size_t i = 0; i < required.size(); ++i)
     if (tensors[i].dtype != "BF16" || tensors[i].shape != required[i].shape)
       return std::unexpected("text edit source role encoding or geometry differs");
-  std::uint32_t prev_end = 0;
+  if (pre_drop_conds.size() > (std::numeric_limits<std::uint16_t>::max() - 2) / 4)
+    return std::unexpected("text edit condition image count exceeds auxiliary port range");
+  std::uint64_t prev_end = 0;
   for (const auto& c : pre_drop_conds) {
-    if (c.merged_tokens == 0 || c.text_slot_start < prev_end ||
-        c.text_slot_start + c.merged_tokens > rows)
+    const std::uint64_t end = std::uint64_t{c.text_slot_start} + c.merged_tokens;
+    if (c.merged_tokens == 0 || c.text_slot_start < prev_end || end > rows)
       return std::unexpected("text edit condition image span lies outside prompt rows");
-    prev_end = c.text_slot_start + c.merged_tokens;
+    prev_end = end;
   }
 
   Stage stage{.name = "text_edit", .role = StageRole::kTextEncoder, .artifact = 0};
@@ -473,7 +511,12 @@ std::expected<SpatialComposition, std::string> ImageTextEditSpec(
                          .links = {},
                          .exports = {}};
   auto& components = out.spec.stages[0].layers[0].components;
-  const auto add = [&](ComponentRef component, GraphLink link) {
+  bool component_overflow = false;
+  const auto add = [&](ComponentRef component, GraphLink link) -> std::uint16_t {
+    if (components.size() >= kMaxComponents) {
+      component_overflow = true;
+      return 0;
+    }
     components.push_back(std::move(component));
     out.links.push_back(link);
     return static_cast<std::uint16_t>(components.size());
@@ -534,7 +577,9 @@ std::expected<SpatialComposition, std::string> ImageTextEditSpec(
     current = *built;
   }
 
-  for (std::uint32_t layer = 0; layer < p.layers; ++layer) {
+  std::vector<std::uint16_t> taps;
+  taps.reserve(p.hidden_layers.size());
+  for (std::uint32_t layer = 0; layer < active; ++layer) {
     using enum model::TextTensor;
     const auto name = [&](model::TextTensor role) { return TextOf(tensors, layer, role).name; };
     current = add({.kind = "attention.dense",
@@ -598,13 +643,32 @@ std::expected<SpatialComposition, std::string> ImageTextEditSpec(
       }
       current = *built;
     }
+    if (std::ranges::contains(p.hidden_layers, layer + 1)) taps.push_back(current);
   }
-  current = add({.kind = "slice.spatial",
-                 .version = 1,
-                 .params = {{"start", std::int64_t{drop}},
-                            {"rows", std::int64_t{rows - drop}},
-                            {"input_rows", std::int64_t{rows}}}},
-                {.input = current});
+  if (!taps.empty()) {
+    if (taps.size() != p.hidden_layers.size())
+      return std::unexpected("text edit hidden_layers taps did not match active layers");
+    current = taps[0];
+    for (std::size_t t = 1; t < taps.size(); ++t) {
+      current = add({.kind = "concat.spatial", .version = 1, .params = {{"axis", std::int64_t{2}}}},
+                    {.input = current, .auxiliary = taps[t]});
+    }
+    if (p.hidden_layer_interleave && taps.size() > 1) {
+      current = add({.kind = "reshape.spatial",
+                     .version = 1,
+                     .params = {{"interleave_groups", static_cast<std::int64_t>(taps.size())}}},
+                    {.input = current});
+    }
+  }
+  if (drop > 0 || p.hidden_layers.empty()) {
+    current = add({.kind = "slice.spatial",
+                   .version = 1,
+                   .params = {{"start", std::int64_t{drop}},
+                              {"rows", std::int64_t{rows - drop}},
+                              {"input_rows", std::int64_t{rows}}}},
+                  {.input = current});
+  }
+  if (component_overflow) return std::unexpected("text edit spec exceeds maximum component count");
   out.exports = {current};
   out.spec.stages[0].links = out.links;
   out.spec.stages[0].exports = out.exports;
@@ -620,19 +684,24 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
   if (!p.blocks || !p.heads || !p.head_dim || !p.width || !p.mlp || !p.in_channels ||
       !p.out_channels || !p.context || !p.timestep_dim || !text_rows || !target_rows)
     return std::unexpected("denoiser edit profile or geometry is invalid");
-  std::uint32_t cursor = 0;
+  if (post_drop_conds.size() > std::numeric_limits<std::uint16_t>::max() - 5)
+    return std::unexpected("denoiser edit condition image count exceeds auxiliary port range");
+  std::uint64_t cursor = 0;
   std::uint64_t prefix_rows = 0;
   for (const auto& c : post_drop_conds) {
-    if (c.merged_tokens == 0 || c.text_slot_start < cursor ||
-        c.text_slot_start + c.merged_tokens > text_rows)
+    const std::uint64_t end = std::uint64_t{c.text_slot_start} + c.merged_tokens;
+    if (c.merged_tokens == 0 || c.text_slot_start < cursor || end > text_rows)
       return std::unexpected("denoiser edit condition image span lies outside text rows");
-    prefix_rows += (c.text_slot_start - cursor);
-    prefix_rows += std::uint64_t{c.latent_height} * c.latent_width;
-    cursor = c.text_slot_start + c.merged_tokens;
+    const std::uint64_t cond_latents = std::uint64_t{c.latent_height} * c.latent_width;
+    if (__builtin_add_overflow(prefix_rows, c.text_slot_start - cursor, &prefix_rows) ||
+        __builtin_add_overflow(prefix_rows, cond_latents, &prefix_rows))
+      return std::unexpected("denoiser edit prefix rows overflow");
+    cursor = end;
   }
-  prefix_rows += (text_rows - cursor);
-  const std::uint64_t joint_rows = prefix_rows + target_rows;
-  if (joint_rows > INT32_MAX) return std::unexpected("denoiser edit joint rows overflow");
+  std::uint64_t joint_rows = 0;
+  if (__builtin_add_overflow(prefix_rows, text_rows - cursor, &prefix_rows) ||
+      __builtin_add_overflow(prefix_rows, target_rows, &joint_rows) || joint_rows > INT32_MAX)
+    return std::unexpected("denoiser edit joint rows overflow");
 
   const auto named = [](std::string_view pattern, std::uint32_t layer) {
     std::string out(pattern);
@@ -655,43 +724,50 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
                          .links = {},
                          .exports = {}};
   auto& components = out.spec.stages[0].layers[0].components;
-  const auto add = [&](ComponentRef component, GraphLink link) {
+  bool component_overflow = false;
+  const auto add = [&](ComponentRef component, GraphLink link) -> std::uint16_t {
+    if (components.size() >= kMaxComponents) {
+      component_overflow = true;
+      return 0;
+    }
     components.push_back(std::move(component));
     out.links.push_back(link);
     return static_cast<std::uint16_t>(components.size());
   };
 
   // Timestep embedding & shared modulation (aux port 1 = timestep sinusoid).
-  const auto t0 = add({.kind = "projection.spatial",
-                       .version = 1,
-                       .params = {{"in_channels", std::int64_t{p.timestep_dim}},
-                                  {"out_channels", std::int64_t{p.width}},
-                                  {"silu", true}},
-                       .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kTime1)}}},
-                      {.input_port = 1});
-  const auto t1 = add({.kind = "projection.spatial",
-                       .version = 1,
-                       .params = {{"in_channels", std::int64_t{p.width}},
-                                  {"out_channels", std::int64_t{p.width}},
-                                  {"silu", true}},
-                       .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kTime2)}}},
-                      {.input = t0});
-  const auto t2 = add({.kind = "projection.spatial",
-                       .version = 1,
-                       .params = {{"in_channels", std::int64_t{p.width}},
-                                  {"out_channels", static_cast<std::int64_t>(std::uint64_t{p.width} * 4)},
-                                  {"silu", false}},
-                       .weights = {{.role = "weight",
-                                    .tensor = global_name(model::DenoiserGlobal::kModulation)}}},
-                      {.input = t1});
-  const auto t3 = add({.kind = "projection.spatial",
-                       .version = 1,
-                       .params = {{"in_channels", std::int64_t{p.width}},
-                                  {"out_channels", std::int64_t{p.width}},
-                                  {"silu", false}},
-                       .weights = {{.role = "weight",
-                                    .tensor = global_name(model::DenoiserGlobal::kNormOut)}}},
-                      {.input = t1});
+  const auto t0 =
+      add({.kind = "projection.spatial",
+           .version = 1,
+           .params = {{"in_channels", std::int64_t{p.timestep_dim}},
+                      {"out_channels", std::int64_t{p.width}},
+                      {"silu", true}},
+           .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kTime1)}}},
+          {.input_port = 1});
+  const auto t1 =
+      add({.kind = "projection.spatial",
+           .version = 1,
+           .params = {{"in_channels", std::int64_t{p.width}},
+                      {"out_channels", std::int64_t{p.width}},
+                      {"silu", true}},
+           .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kTime2)}}},
+          {.input = t0});
+  const auto t2 = add(
+      {.kind = "projection.spatial",
+       .version = 1,
+       .params = {{"in_channels", std::int64_t{p.width}},
+                  {"out_channels", static_cast<std::int64_t>(std::uint64_t{p.width} * 4)},
+                  {"silu", false}},
+       .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kModulation)}}},
+      {.input = t1});
+  const auto t3 =
+      add({.kind = "projection.spatial",
+           .version = 1,
+           .params = {{"in_channels", std::int64_t{p.width}},
+                      {"out_channels", std::int64_t{p.width}},
+                      {"silu", false}},
+           .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kNormOut)}}},
+          {.input = t1});
 
   // Text projection on primary input (0).
   const auto txt_norm =
@@ -745,14 +821,14 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
                   {.input = *joint, .auxiliary = seg});
     }
   };
-  cursor = 0;
+  std::uint32_t splice_cursor = 0;
   for (std::size_t k = 0; k < post_drop_conds.size(); ++k) {
     const auto& c = post_drop_conds[k];
-    if (c.text_slot_start > cursor) {
+    if (c.text_slot_start > splice_cursor) {
       append(add({.kind = "slice.spatial",
                   .version = 1,
-                  .params = {{"start", std::int64_t{cursor}},
-                             {"rows", std::int64_t{c.text_slot_start - cursor}},
+                  .params = {{"start", std::int64_t{splice_cursor}},
+                             {"rows", std::int64_t{c.text_slot_start - splice_cursor}},
                              {"input_rows", std::int64_t{text_rows}}}},
                  {.input = txt_out}));
     }
@@ -766,13 +842,13 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
              .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kImgIn)}}},
             {.input_port = cond_port});
     append(cond_proj);
-    cursor = c.text_slot_start + c.merged_tokens;
+    splice_cursor = c.text_slot_start + c.merged_tokens;
   }
-  if (text_rows > cursor) {
+  if (text_rows > splice_cursor) {
     append(add({.kind = "slice.spatial",
                 .version = 1,
-                .params = {{"start", std::int64_t{cursor}},
-                           {"rows", std::int64_t{text_rows - cursor}},
+                .params = {{"start", std::int64_t{splice_cursor}},
+                           {"rows", std::int64_t{text_rows - splice_cursor}},
                            {"input_rows", std::int64_t{text_rows}}}},
                {.input = txt_out}));
   }
@@ -823,10 +899,9 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
                                        {.role = "q_norm", .tensor = block_name(kQNorm, b)},
                                        {.role = "v", .tensor = block_name(kV, b)}}},
                           {.input = a0, .auxiliary_port = 2, .carry_port = 3});
-    const auto r0 = add({.kind = "residual.gated",
-                         .version = 1,
-                         .params = {{"side", std::string("gate")}}},
-                        {.input = attn, .auxiliary = cond[1], .carry = stream});
+    const auto r0 =
+        add({.kind = "residual.gated", .version = 1, .params = {{"side", std::string("gate")}}},
+            {.input = attn, .auxiliary = cond[1], .carry = stream});
     const auto a1 = add({.kind = "norm.adaptive",
                          .version = 1,
                          .params = {{"side", std::string("scale")}, {"eps", double{p.eps}}}},
@@ -841,10 +916,9 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
                                       {.role = "gate", .tensor = block_name(kGate, b)},
                                       {.role = "up", .tensor = block_name(kProj, b)}}},
                          {.input = a1});
-    stream = add({.kind = "residual.gated",
-                  .version = 1,
-                  .params = {{"side", std::string("gate")}}},
-                 {.input = mlp, .auxiliary = cond[3], .carry = r0});
+    stream =
+        add({.kind = "residual.gated", .version = 1, .params = {{"side", std::string("gate")}}},
+            {.input = mlp, .auxiliary = cond[3], .carry = r0});
   }
 
   const auto img_out = add({.kind = "slice.spatial",
@@ -863,17 +937,19 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
                              .version = 1,
                              .params = {{"side", std::string("scale")}, {"eps", double{p.eps}}}},
                             {.input = img_out, .auxiliary = scale});
-  const auto noise = add({.kind = "projection.spatial",
-                          .version = 1,
-                          .params = {{"in_channels", std::int64_t{p.width}},
-                                     {"out_channels", std::int64_t{p.out_channels}},
-                                     {"gelu", false}},
-                          .weights = {{.role = "weight",
-                                       .tensor = global_name(model::DenoiserGlobal::kProjOut)}}},
-                         {.input = norm_out});
+  const auto noise =
+      add({.kind = "projection.spatial",
+           .version = 1,
+           .params = {{"in_channels", std::int64_t{p.width}},
+                      {"out_channels", std::int64_t{p.out_channels}},
+                      {"gelu", false}},
+           .weights = {{.role = "weight", .tensor = global_name(model::DenoiserGlobal::kProjOut)}}},
+          {.input = norm_out});
   const auto euler = add({.kind = "residual.scaled", .version = 1},
                          {.input = noise, .auxiliary_port = 4, .carry = target_latent});
 
+  if (component_overflow)
+    return std::unexpected("denoiser edit spec exceeds maximum component count");
   out.exports = {noise, euler};
   out.spec.stages[0].links = out.links;
   out.spec.stages[0].exports = out.exports;

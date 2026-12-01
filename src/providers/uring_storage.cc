@@ -313,10 +313,10 @@ std::expected<void, std::error_code> UringStorage::RegisterBuffers(
   }
   if (!registered_buffers_.empty()) {
     auto unreg = ring_.UnregisterBuffers();
-    registered_buffers_.clear();
     if (!unreg) {
       return std::unexpected(unreg.error());
     }
+    registered_buffers_.clear();
   }
   if (buffers.empty()) {
     return {};

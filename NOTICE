@@ -26,10 +26,10 @@ MIT notices of The ds4.c authors (2026), Entrpi (2026), The ggml authors
 (2023-2026), and Marco Palaferri (2026). Its license and attribution are
 recorded in third_party/sources.lock.json and shipped third-party notices.
 
-src/kernels/ggml/moe_cutlass.cu, src/kernels/ggml/mxfp8_cutlass.cu and
-src/kernels/ggml/nvfp4_cutlass.cu adapt the kernel configurations of NVIDIA
-CUTLASS examples 79d, 79c and 79a, Copyright (c) 2017 - 2026 NVIDIA
-CORPORATION & AFFILIATES, under the BSD 3-Clause License
+src/kernels/ggml/moe_cutlass.cu, src/kernels/ggml/mxfp8_cutlass.cu,
+src/kernels/ggml/nvfp4_cutlass.cu and src/kernels/decode/fp4_gemm.cu adapt the
+kernel configurations of NVIDIA CUTLASS examples 79d, 79c and 79a, Copyright
+(c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES, under the BSD 3-Clause License
 (LICENSES/BSD-3-Clause.txt).
 
 src/kernels/decode/fp8_gemm.cu adapts the SM120 blockwise-scaled FP8 GEMM
@@ -99,6 +99,11 @@ the ICU 79.1 common library (third_party/sources.lock.json), Copyright (c)
 1991-2026 Unicode, Inc., under the Unicode License V3 (Unicode-3.0), and
 Copyright (c) 1995-2016 International Business Machines Corporation and others,
 under the IBM ICU License (ICU 1.8.1 to ICU 57.1).
+
+The optional pdf module also links FreeType 2.15.0 (third_party/sources.lock.json)
+under the FreeType License (FTL) and MIT (include/freetype/internal/fthash.h).
+Portions of this software are copyright © 2026 The FreeType Project
+(https://freetype.org).  All rights reserved.
 
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

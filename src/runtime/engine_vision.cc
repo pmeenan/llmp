@@ -46,18 +46,23 @@ bool VideoQualified(chat::VideoText text, std::uint32_t llm_width, std::string_v
     constexpr std::array<std::string_view, 2> kQualifiedQwen3vlArtifacts{
         "2d0e830e04c48163559b8e3a37a3082647446a25a4f026fa05ad5d81c91bb5ad",
         "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d"};
-    return llm_width == 5120 &&
-           std::ranges::find(kQualifiedQwen3vlArtifacts, artifact) !=
-               kQualifiedQwen3vlArtifacts.end();
+    return llm_width == 5120 && std::ranges::find(kQualifiedQwen3vlArtifacts, artifact) !=
+                                    kQualifiedQwen3vlArtifacts.end();
   }
   return false;
 }
 
+// Bit 57 (under bit 63 + half bits 59..61) tags BindPipelineTyped's compiled
+// SpatialGraph cache entries (StagedExecution uses up to bit 56; bit 62 is
+// reserved for EnginePipeline's own typed candidates).
+constexpr std::uint64_t kTypedGraphCacheBit = std::uint64_t{1} << 57U;
 constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 63U;
 // A typed candidate's half (its encoder's index) in bits 59..61: below bit
 // 62, which a pipeline's own typed candidates take (engine_pipeline.cc).
 constexpr unsigned kHalfShift = 59U;
 constexpr std::uint64_t kHalfMask = std::uint64_t{7} << kHalfShift;
+constexpr std::uint64_t kPipelineTypedBit = std::uint64_t{1} << 62U;
+constexpr std::uint64_t kTypedTagMask = kTypedCandidate | kHalfMask | kTypedGraphCacheBit;
 constexpr std::size_t kMaxEncoderHalves = 8;
 
 // image.input's text parameter (UTF-8 bytes, a spec string being a name).
@@ -169,9 +174,8 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                  .fps = opt_real("video_fps", is_seconds ? 2.0 : 0.0),
                  .min_frames = static_cast<std::uint32_t>(
                      std::max<std::int64_t>(0, opt_int("video_min_frames", is_seconds ? 4 : 0))),
-                 .temporal_patch = static_cast<std::uint32_t>(
-                     std::clamp<std::int64_t>(opt_int("video_temporal_patch", is_seconds ? 2 : 1),
-                                              1, 16)),
+                 .temporal_patch = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                     opt_int("video_temporal_patch", is_seconds ? 2 : 1), 1, 16)),
                  .min_pixels = static_cast<std::uint64_t>(
                      std::max<std::int64_t>(0, opt_int("video_min_pixels", is_seconds ? 4096 : 0))),
                  .max_pixels = static_cast<std::uint64_t>(std::max<std::int64_t>(
@@ -233,13 +237,11 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                                             out.input.pad_color[2],
                                             (std::uint64_t{rows} << 32U) | width};
   identity.Update(std::as_bytes(std::span(fields)));
-  if (out.input.align != 0 || out.spans != VisionSpans::kAll ||
-      out.input.max_tiles_per_side != 0) {
+  if (out.input.align != 0 || out.spans != VisionSpans::kAll || out.input.max_tiles_per_side != 0) {
     // A dynamic geometry's fit, tiling, and the rows' layers (P3a-3, P3b-2).
-    const std::array<std::uint64_t, 5> dynamic{out.input.align, out.input.min_pixels,
-                                               out.input.max_pixels,
-                                               static_cast<std::uint64_t>(out.spans),
-                                               out.input.max_tiles_per_side};
+    const std::array<std::uint64_t, 5> dynamic{
+        out.input.align, out.input.min_pixels, out.input.max_pixels,
+        static_cast<std::uint64_t>(out.spans), out.input.max_tiles_per_side};
     identity.Update("dynamic");
     identity.Update(std::as_bytes(std::span(dynamic)));
   }
@@ -608,6 +610,9 @@ Status VisionLlm::Setup() {
     half.layout = std::move(typed.batch_layout);
     half.request = std::move(typed.batch_request);
     half.geometry = std::move(typed.batch_geometry);
+    half.reclaim_candidates = std::move(typed.reclaim_candidates);
+    half.reclaim = std::move(typed.reclaim);
+    half.drop_plans = std::move(typed.drop_plans);
     auto owner = engine::StagedExecution::Create(node_, index_);
     if (!owner) return Error(owner.error());
     half.typed = std::move(*owner);
@@ -779,12 +784,22 @@ void VisionLlm::ReclaimCandidates(std::uint32_t owner, bool running,
   out.resize(kept);
   for (std::size_t h = 0; h < halves_.size(); ++h) {
     if (!halves_[h].typed) continue;
+    const std::uint64_t half_tag = kTypedCandidate | (std::uint64_t{h} << kHalfShift);
     std::vector<memory::ReclaimCandidate> typed;
     halves_[h].typed->ReclaimCandidates(owner, running, typed);
     for (auto& candidate : typed) {
-      if ((candidate.id & (kTypedCandidate | kHalfMask)) != 0) continue;
-      candidate.id |= kTypedCandidate | (std::uint64_t{h} << kHalfShift);
+      if ((candidate.id & (kTypedTagMask | kPipelineTypedBit)) != 0) continue;
+      candidate.id |= half_tag;
       out.push_back(candidate);
+    }
+    if (halves_[h].reclaim_candidates) {
+      std::vector<memory::ReclaimCandidate> cached;
+      halves_[h].reclaim_candidates(owner, running, cached);
+      for (auto& candidate : cached) {
+        if ((candidate.id & (kTypedTagMask | kPipelineTypedBit)) != 0) continue;
+        candidate.id |= half_tag | kTypedGraphCacheBit;
+        out.push_back(candidate);
+      }
     }
   }
 }
@@ -793,7 +808,10 @@ std::uint64_t VisionLlm::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
   if ((id & kTypedCandidate) != 0) {
     const auto h = static_cast<std::size_t>((id & kHalfMask) >> kHalfShift);
     if (h >= halves_.size() || !halves_[h].typed) return 0;
-    return halves_[h].typed->Reclaim(kind, id & ~(kTypedCandidate | kHalfMask));
+    if ((id & kTypedGraphCacheBit) != 0) {
+      return halves_[h].reclaim ? halves_[h].reclaim(kind, id & ~kTypedTagMask) : 0;
+    }
+    return halves_[h].typed->Reclaim(kind, id & ~kTypedTagMask);
   }
   return Llm::Reclaim(kind, id);
 }
@@ -829,15 +847,19 @@ Status VisionLlm::CheckPlaces() {
 }
 void VisionLlm::DropPlans() {
   Llm::DropPlans();
-  for (auto& half : halves_)
+  for (auto& half : halves_) {
     if (half.typed) half.typed->DropPlans();
+    if (half.drop_plans) half.drop_plans();
+  }
 }
 // After the stream's fence (which every half acknowledged as a root of it):
 // the LLM recovered as an LLM is, the encoders' plans dropped.
 Status VisionLlm::RecoverInPlace() {
   if (auto r = Llm::RecoverInPlace(); !r) return r;
-  for (auto& half : halves_)
+  for (auto& half : halves_) {
     if (half.typed) half.typed->DropPlans();
+    if (half.drop_plans) half.drop_plans();
+  }
   return {};
 }
 VisionLlm::MediaTimes VisionLlm::media_times() const {
@@ -1058,9 +1080,9 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
           .rows = sampling.rows,
           .grid_w = grid->width,
           .grid_h = grid->height,
-          .digest = VideoSpanDigest(own, content, own.spans != VisionSpans::kNone,
-                                    std::span(sampling.indices).subspan(span_idx * 2, 2),
-                                    sampling.frame),
+          .digest =
+              VideoSpanDigest(own, content, own.spans != VisionSpans::kNone,
+                              std::span(sampling.indices).subspan(span_idx * 2, 2), sampling.frame),
           .encoder = HalfOf(own)});
       pending_planes.clear();
     }
@@ -1082,7 +1104,8 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
     const std::size_t span_idx = out.size();
     const std::size_t half = pending_planes.size();
     pending_planes.resize(half * 2);
-    std::copy_n(pending_planes.begin(), half, pending_planes.begin() + static_cast<std::ptrdiff_t>(half));
+    std::copy_n(pending_planes.begin(), half,
+                pending_planes.begin() + static_cast<std::ptrdiff_t>(half));
     out.push_back(VisionImage{
         .planes = std::move(pending_planes),
         .pixels = static_cast<std::uint32_t>(pixels),
@@ -1092,9 +1115,9 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
         .rows = sampling.rows,
         .grid_w = grid->width,
         .grid_h = grid->height,
-        .digest = VideoSpanDigest(own, content, own.spans != VisionSpans::kNone,
-                                  std::span(sampling.indices).subspan(span_idx * 2, 2),
-                                  sampling.frame),
+        .digest =
+            VideoSpanDigest(own, content, own.spans != VisionSpans::kNone,
+                            std::span(sampling.indices).subspan(span_idx * 2, 2), sampling.frame),
         .encoder = HalfOf(own)});
   }
   if (out.size() != spans) return Error("the video's frames were not all kept");
@@ -1238,7 +1261,8 @@ Status VisionLlm::InstallBatch(Half& half, std::span<const PipelineOwner> owners
         msg.find("not prepaid") != std::string::npos ||
         msg.find("over budget") != std::string::npos) {
       capacity_refused_ = true;
-      refused_geometry_bytes_ = std::max<std::uint64_t>(half.typed->plan_floor_bytes(), 8ULL << 20U);
+      refused_geometry_bytes_ =
+          std::max<std::uint64_t>(half.typed->plan_floor_bytes(), 8ULL << 20U);
     }
     return Error(msg);
   }

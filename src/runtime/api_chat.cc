@@ -46,7 +46,7 @@ bool NumberIs(const json::Value& v, double value) {
 // A message's content: a string, or owned ordered text/media parts.
 std::expected<chat::Content, Error> Content(const json::Value& content, const std::string& at,
                                             Ignored& ignored, RequestMemory* memory,
-                                            MemoryCharge& charge, bool allow_files) {
+                                            MemoryCharge& charge, Role role) {
   if (content.is_string()) {
     return chat::Content(std::string(content.string()));
   }
@@ -86,6 +86,10 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       }
       text.emplace_back(chat::TextPart{std::string(piece->string())});
     } else if (ptype == "image_url") {
+      if (role != Role::kUser && role != Role::kTool) {
+        return Bad(where + ": image_url parts are only supported in user and tool messages",
+                   where + ".type", "unsupported_content_type");
+      }
       auto img = part.find("image_url");
       std::string_view url_sv;
       chat::ImageDetail detail = chat::ImageDetail::kAuto;
@@ -135,7 +139,7 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       // base64) holding a plain-text document or a PDF (read by llmp-pdf);
       // `file_id` waits for the Files API (rule 11: refused, not guessed at).
       // Only a user's message carries documents, as on the Messages route.
-      if (!allow_files) {
+      if (role != Role::kUser) {
         return Bad(where + ": file parts are only read in user messages", where + ".type",
                    "unsupported_content_type");
       }
@@ -209,6 +213,10 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
         return std::unexpected(std::move(added.error()));
       }
     } else if (ptype == "input_audio") {
+      if (role != Role::kUser) {
+        return Bad(where + ": input_audio parts are only supported in user messages",
+                   where + ".type", "unsupported_content_type");
+      }
       auto aud = part.find("input_audio");
       std::string_view data_sv;
       std::string default_mime = "audio/wav";
@@ -244,6 +252,10 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       text.emplace_back(
           chat::AudioPart{.media_type = std::move(media_type), .source = std::string(data_sv)});
     } else if (ptype == "video_url") {
+      if (role != Role::kUser) {
+        return Bad(where + ": video_url parts are only supported in user messages", where + ".type",
+                   "unsupported_content_type");
+      }
       // vLLM's video part (slice P5): {"type": "video_url", "video_url":
       // {"url": "data:video/mp4;base64,..."}}, inline data only.
       auto vid = part.find("video_url");
@@ -349,7 +361,8 @@ std::expected<chat::ToolUsePart, Error> ParseCall(json::Value value, bool legacy
 
 std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t index,
                                            Ignored& ignored, RequestMemory* memory,
-                                           MemoryCharge& charge) {
+                                           MemoryCharge& charge,
+                                           std::vector<chat::MessagePart>& deferred_tool_images) {
   const std::string at = std::format("messages[{}]", index);
   if (!m.is_object()) return Bad(at + " must be an object", at);
   Message out;
@@ -382,7 +395,7 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
         has_content = true;
         continue;
       }
-      auto text = Content(v, at, ignored, memory, charge, out.role == Role::kUser);
+      auto text = Content(v, at, ignored, memory, charge, out.role);
       if (!text) return std::unexpected(text.error());
       out.content = std::move(*text);
       has_content = true;
@@ -415,10 +428,15 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
   }
   if (!assistant && !has_content) return Bad(at + ".content is required", at + ".content");
   if (out.role == Role::kTool) {
-    if (const auto* parts = out.content.parts()) {
-      for (const auto& part : *parts) {
+    if (auto* parts = out.content.mutable_parts()) {
+      for (auto& part : *parts) {
         if (const auto* tp = std::get_if<chat::TextPart>(&part)) {
           result.text += tp->text;
+        } else if (auto* ip = std::get_if<chat::ImagePart>(&part)) {
+          deferred_tool_images.emplace_back(std::move(*ip));
+        } else {
+          return Bad(at + ".content: unsupported non-text part in tool message", at + ".content",
+                     "unsupported_content_type");
         }
       }
     } else if (out.content.text()) {
@@ -875,12 +893,37 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
         return std::unexpected(MemoryRefusal(*memory, message_bytes, "messages"));
       }
       request.messages.reserve(v.size());
+      std::vector<chat::MessagePart> deferred_tool_images;
+      const auto flush_deferred_tool_images = [&]() -> std::expected<void, Error> {
+        if (deferred_tool_images.empty()) return {};
+        if (memory != nullptr && !charge.Add(*memory, sizeof(Message))) {
+          return std::unexpected(MemoryRefusal(*memory, sizeof(Message), "tool result images"));
+        }
+        request.messages.push_back(
+            Message{.role = Role::kUser,
+                    .content = chat::Content(std::move(deferred_tool_images)),
+                    .reasoning = std::nullopt});
+        deferred_tool_images.clear();
+        return {};
+      };
       for (std::size_t i = 0; i < v.size(); ++i) {
-        auto m = ParseMessage(v.at(i), i, ignored, memory, charge);
+        std::vector<chat::MessagePart> msg_tool_images;
+        auto m = ParseMessage(v.at(i), i, ignored, memory, charge, msg_tool_images);
         if (!m) {
           return std::unexpected(m.error());
         }
+        if (m->role != Role::kTool) {
+          if (auto flushed = flush_deferred_tool_images(); !flushed) {
+            return std::unexpected(std::move(flushed.error()));
+          }
+        }
         request.messages.push_back(std::move(*m));
+        for (auto& img : msg_tool_images) {
+          deferred_tool_images.push_back(std::move(img));
+        }
+      }
+      if (auto flushed = flush_deferred_tool_images(); !flushed) {
+        return std::unexpected(std::move(flushed.error()));
       }
       has_messages = true;
     } else if (std::ranges::find(kKnown, key) == kKnown.end()) {

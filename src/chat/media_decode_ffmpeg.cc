@@ -114,8 +114,10 @@ std::expected<CodecPtr, std::string> OpenDecoder(AVCodecID id, const AVCodecPara
   if (width != 0 && height != 0) {
     // libdav1d takes the bound as an unsigned frame_size_limit (libdav1d.c),
     // where 0 is none: one at 2^32 or past it is refused, not wrapped.
-    const std::uint64_t most = (width + kStrideSlack) * height;
-    if (most >= std::uint64_t{1} << 32)
+    std::uint64_t w_slack = 0;
+    std::uint64_t most = 0;
+    if (__builtin_add_overflow(width, kStrideSlack, &w_slack) ||
+        __builtin_mul_overflow(w_slack, height, &most) || most >= (std::uint64_t{1} << 32))
       return Refused("the image is larger than the decoder takes");
     ctx->max_pixels = static_cast<std::int64_t>(most);
   }
@@ -746,7 +748,22 @@ std::expected<RgbImage, std::string> DecodeSinglePacket(std::span<const std::uin
   if (bytes.size() >
       static_cast<std::size_t>(std::numeric_limits<int>::max()) - AV_INPUT_BUFFER_PADDING_SIZE)
     return Refused("the image is larger than the decoder takes");
-  const std::uint64_t pixels = std::uint64_t{request.width} * request.height;
+  std::uint64_t pixels = 0;
+  std::uint64_t rgb_bytes = 0;
+  if (__builtin_mul_overflow(std::uint64_t{request.width}, std::uint64_t{request.height},
+                             &pixels) ||
+      __builtin_mul_overflow(pixels, std::uint64_t{3}, &rgb_bytes) ||
+      rgb_bytes > std::numeric_limits<std::size_t>::max()) {
+    return Refused("the image's dimensions overflow the RGB output buffer size");
+  }
+  if (request.max_pixels != 0 && pixels > request.max_pixels) {
+    return Refused("the image's pixels exceed the decode pixel bound");
+  }
+  if (request.max_decode_bytes != 0 &&
+      (rgb_bytes > request.max_decode_bytes ||
+       StillPeakBytes(request.width, request.height) > request.max_decode_bytes)) {
+    return Refused("the image's decode size exceeds the decode memory bound");
+  }
   auto ctx = OpenDecoder(id, nullptr, request.width, request.height);
   if (!ctx) return std::unexpected(ctx.error());
   // The decoders read past the data by up to the padding: the one copy of
@@ -762,7 +779,7 @@ std::expected<RgbImage, std::string> DecodeSinglePacket(std::span<const std::uin
       std::cmp_not_equal((*frame)->height, request.height))
     return Refused("the decoded image's size is not its header's");
   RgbImage out{.width = request.width, .height = request.height};
-  out.rgb.resize(static_cast<std::size_t>(pixels) * 3);
+  out.rgb.resize(static_cast<std::size_t>(rgb_bytes));
   if (auto put = ToRgb(frame->get(), out, 0, 0, Upsampling::kBilinear); !put)
     return std::unexpected(put.error());
   return out;
@@ -1051,9 +1068,22 @@ std::string_view SniffVideo(std::span<const std::uint8_t> b) noexcept {
 }
 
 std::uint64_t VideoDecodePeakBytes(std::uint32_t width, std::uint32_t height) noexcept {
-  const std::uint64_t coded = (std::uint64_t{width} + (2 * kCodedSlack) + kStrideSlack) *
-                              (std::uint64_t{height} + (2 * kCodedSlack));
-  return (coded * kMostFrameBytesAPixel * kVideoHeldFrames) + kStillStateBytes;
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t w_pad = 0;
+  std::uint64_t h_pad = 0;
+  std::uint64_t coded = 0;
+  std::uint64_t frame_bytes = 0;
+  std::uint64_t held_bytes = 0;
+  std::uint64_t sum = 0;
+  if (__builtin_add_overflow(std::uint64_t{width}, (2 * kCodedSlack) + kStrideSlack, &w_pad) ||
+      __builtin_add_overflow(std::uint64_t{height}, 2 * kCodedSlack, &h_pad) ||
+      __builtin_mul_overflow(w_pad, h_pad, &coded) ||
+      __builtin_mul_overflow(coded, kMostFrameBytesAPixel, &frame_bytes) ||
+      __builtin_mul_overflow(frame_bytes, kVideoHeldFrames, &held_bytes) ||
+      __builtin_add_overflow(held_bytes, kStillStateBytes, &sum)) {
+    return kMax;
+  }
+  return sum;
 }
 
 std::expected<VideoHeader, std::string> InspectVideo(std::span<const std::uint8_t> bytes,

@@ -32,6 +32,9 @@ std::unexpected<std::string> Error(std::string what) { return std::unexpected(st
 // (the token stage's handles never carry it; one that would is not offered).
 // Bit 62, not 63: a token stage with an encoder (a VisionLlm) names its own
 // encoder's candidates by bit 63 (engine_vision.cc), which pass through.
+// Bit 57 (under bit 62) tags BindPipelineTyped's compiled SpatialGraph cache
+// entries (StagedExecution uses up to bit 56).
+constexpr std::uint64_t kTypedGraphCacheBit = std::uint64_t{1} << 57U;
 constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 62U;
 constexpr std::uint64_t kTokenEncoderCandidate = std::uint64_t{1} << 63U;
 
@@ -154,11 +157,13 @@ base::Sha256Digest TypedLayout(std::span<const PipelineOwner> owners,
       const auto& port = owner.ports[k];
       const std::uint64_t persist =
           (k < owner.persistent_ports.size() && owner.persistent_ports[k]) ? 1ULL : 0ULL;
-      const std::array<std::uint64_t, 7> fields{
-          port.slot,           static_cast<std::uint64_t>(port.encoding),
-          port.shape.width,    port.shape.height,
-          port.shape.channels, port.shape.images,
-          persist};
+      const std::array<std::uint64_t, 7> fields{port.slot,
+                                                static_cast<std::uint64_t>(port.encoding),
+                                                port.shape.width,
+                                                port.shape.height,
+                                                port.shape.channels,
+                                                port.shape.images,
+                                                persist};
       layout.Update(std::as_bytes(std::span(fields)));
     }
     const std::uint64_t ex_map = owner.export_to_port.size();
@@ -421,8 +426,8 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
           // the owner's ports, each staged from its exact bytes (or left empty
           // for persistent device ports whose existing contents are retained).
           port.external = k == 0 && edge.kind == spec::PipelineEdgeKind::kTap;
-          port.persistent =
-              k > 0 && (k - 1) < owners[i].persistent_ports.size() && owners[i].persistent_ports[k - 1];
+          port.persistent = k > 0 && (k - 1) < owners[i].persistent_ports.size() &&
+                            owners[i].persistent_ports[k - 1];
           if (!port.external) {
             auto bytes = DenseBytes(port.format);
             if (!bytes) return Error(bytes.error());
@@ -455,8 +460,8 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
   // workstation (P6a-2h, measured), a fifth of the code predictor's run.
   const std::size_t exports_per_owner = 1 + owners.front().export_to_port.size();
   request.finish =
-      [held, results,
-       exports_per_owner](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
+      [held, results, exports_per_owner](
+          std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
     const auto& graph = *held->graphs.back();
     const auto outputs = graph.graph().outputs();
     const std::size_t n_owners = outputs.size() / exports_per_owner;
@@ -544,21 +549,23 @@ base::Sha256Digest CombinedLayout(const CombinedBatch& batch, const PipelineType
   const std::uint64_t n_ports = batch.ports.size();
   layout.Update(std::as_bytes(std::span(&n_ports, 1)));
   for (const auto& port : batch.ports) {
-    const std::array<std::uint64_t, 6> fields{
-        static_cast<std::uint64_t>(port.encoding),
-        port.shape.width,
-        port.shape.height,
-        port.shape.channels,
-        port.shape.images,
-        port.persistent ? 1ULL : 0ULL};
+    const std::array<std::uint64_t, 6> fields{static_cast<std::uint64_t>(port.encoding),
+                                              port.shape.width,
+                                              port.shape.height,
+                                              port.shape.channels,
+                                              port.shape.images,
+                                              port.persistent ? 1ULL : 0ULL};
     layout.Update(std::as_bytes(std::span(fields)));
   }
   const std::uint64_t n_stages = batch.stages.size();
   layout.Update(std::as_bytes(std::span(&n_stages, 1)));
   for (const auto& s : batch.stages) {
-    const std::array<std::uint64_t, 6> fields{
-        s.segment,          s.rows,          s.input_shape.width,
-        s.input_shape.height, s.input_shape.channels, s.input_shape.images};
+    const std::array<std::uint64_t, 6> fields{s.segment,
+                                              s.rows,
+                                              s.input_shape.width,
+                                              s.input_shape.height,
+                                              s.input_shape.channels,
+                                              s.input_shape.images};
     layout.Update(std::as_bytes(std::span(fields)));
     const std::uint64_t ins = s.input_ports.size();
     layout.Update(std::as_bytes(std::span(&ins, 1)));
@@ -640,17 +647,17 @@ std::expected<std::shared_ptr<CombinedGeometryOwner>, std::string> CombinedGraph
     }
     const auto primary_enc = batch.ports[cs.input_ports[0]].encoding;
     const std::array<std::span<const components::BoundTensor>, 1> tables{source->tables[global]};
-    auto graph = components::BuildSpatialStep(
-        stage, tables, shapes, {source->charge, source->release},
-        {.links = stage.stages.front().links,
-         .reference_buffers = false,
-         .input_encoding = primary_enc,
-         .exports = stage.stages.front().exports,
-         .inputs = extra_ports,
-         .sink_layouts = source->sink_layouts,
-         .stage = static_cast<std::uint16_t>(global),
-         .token_rows = false,
-         .borrowed = borrowed});
+    auto graph =
+        components::BuildSpatialStep(stage, tables, shapes, {source->charge, source->release},
+                                     {.links = stage.stages.front().links,
+                                      .reference_buffers = false,
+                                      .input_encoding = primary_enc,
+                                      .exports = stage.stages.front().exports,
+                                      .inputs = extra_ports,
+                                      .sink_layouts = source->sink_layouts,
+                                      .stage = static_cast<std::uint16_t>(global),
+                                      .token_rows = false,
+                                      .borrowed = borrowed});
     if (!graph) return Error(std::format("combined stage {}: {}", si, graph.error()));
     if (graph->inputs().size() != n * cs.input_ports.size() ||
         graph->outputs().size() != n * cs.output_ports.size())
@@ -696,9 +703,8 @@ std::expected<engine::StagedRequest, std::string> CombinedRequest(
     for (std::size_t p = 0; p < n_ports; ++p) {
       const auto& ps = batch.ports[p];
       engine::StagedPort port{
-          .format = ir::Dense(ps.encoding,
-                              ir::ShapeOf({ps.shape.width, ps.shape.height, ps.shape.channels,
-                                           ps.shape.images})),
+          .format = ir::Dense(ps.encoding, ir::ShapeOf({ps.shape.width, ps.shape.height,
+                                                        ps.shape.channels, ps.shape.images})),
           .owner = static_cast<std::uint8_t>(i),
           .initial = {},
           .external = false,
@@ -724,8 +730,9 @@ std::expected<engine::StagedRequest, std::string> CombinedRequest(
   request.first_output = static_cast<std::uint32_t>(request.sequence.size() - 1);
   request.whole = true;
   const std::uint32_t last_stage = batch.sequence.back();
-  request.finish = [held, results, last_stage,
-                    n](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
+  request.finish =
+      [held, results, last_stage,
+       n](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
     const auto& graph = *held->graphs[last_stage];
     const auto outputs = graph.graph().outputs();
     const auto& out_ports = held->output_ports[last_stage];
@@ -806,6 +813,15 @@ std::expected<engine::StagedGeometry, std::string> CombinedGeometry(
   return out;
 }
 
+std::uint64_t GraphsRetainedBytes(
+    std::span<const std::shared_ptr<const components::SpatialGraph>> graphs) {
+  std::uint64_t total = 0;
+  for (const auto& g : graphs) {
+    if (g) total += g->retained_bytes();
+  }
+  return total;
+}
+
 }  // namespace
 
 void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
@@ -814,25 +830,61 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
   // pipeline's segments compiles nothing: only the request is made again.
   // No count cap (Rule 11 / D-102): graphs are retained until the pipeline is
   // released or reclaimed under memory pressure.
+  struct HeldEntry {
+    std::shared_ptr<TypedGeometryOwner> owner;
+    std::uint64_t id = 0;
+    std::uint64_t bytes = 0;
+    double compile_seconds = 0.0;
+    std::uint64_t last_use = 0;
+    memory::ReclaimStamp stamp{};
+  };
+  struct CombinedEntry {
+    std::shared_ptr<CombinedGeometryOwner> owner;
+    std::uint64_t id = 0;
+    std::uint64_t bytes = 0;
+    double compile_seconds = 0.0;
+    std::uint64_t last_use = 0;
+    memory::ReclaimStamp stamp{};
+  };
   struct Cache {
-    std::vector<std::shared_ptr<TypedGeometryOwner>> held;
-    std::shared_ptr<CombinedGeometryOwner> combined;
+    std::vector<HeldEntry> held;
+    std::optional<CombinedEntry> combined;
     StageCodes codes;
+    std::uint64_t next_id = 1;
+    std::uint64_t use_tick = 0;
     std::shared_ptr<TypedGeometryOwner> Find(const base::Sha256Digest& layout) {
       for (auto it = held.begin(); it != held.end(); ++it) {
-        if (*it && (*it)->layout == layout) {
-          auto hit = std::move(*it);
+        if (it->owner && it->owner->layout == layout) {
+          auto entry = std::move(*it);
           held.erase(it);
-          held.push_back(hit);
+          entry.last_use = ++use_tick;
+          entry.stamp = memory::StampUse();
+          auto hit = entry.owner;
+          held.push_back(std::move(entry));
           return hit;
         }
       }
       return nullptr;
     }
-    void Remember(const std::shared_ptr<TypedGeometryOwner>& owner) {
+    void Remember(const std::shared_ptr<TypedGeometryOwner>& owner, double compile_seconds) {
       if (!owner) return;
       if (Find(owner->layout)) return;
-      held.push_back(owner);
+      held.push_back(HeldEntry{.owner = owner,
+                               .id = next_id++,
+                               .bytes = GraphsRetainedBytes(owner->graphs),
+                               .compile_seconds = compile_seconds,
+                               .last_use = ++use_tick,
+                               .stamp = memory::StampUse()});
+    }
+    void RememberCombined(const std::shared_ptr<CombinedGeometryOwner>& owner,
+                          double compile_seconds) {
+      if (!owner) return;
+      combined = CombinedEntry{.owner = owner,
+                               .id = next_id++,
+                               .bytes = GraphsRetainedBytes(owner->graphs),
+                               .compile_seconds = compile_seconds,
+                               .last_use = ++use_tick,
+                               .stamp = memory::StampUse()};
     }
   };
   auto cache = std::make_shared<Cache>();
@@ -845,13 +897,17 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
     if (auto ok = CheckOwnerCodes(*source, owners, cache->codes); !ok) return Error(ok.error());
     const auto layout = TypedLayout(owners, *source);
     auto held = cache->Find(layout);
+    double compile_seconds = 0.0;
     if (!held) {
+      const auto t0 = std::chrono::steady_clock::now();
       auto built = TypedGraphs(source, owners);
       if (!built) return Error(built.error());
+      compile_seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       held = std::move(*built);
     }
     auto geometry = TypedGeometry(held, owners, results);
-    if (geometry) cache->Remember(held);
+    if (geometry) cache->Remember(held, compile_seconds);
     return geometry;
   };
   out.batch_request = [source, cache](std::span<const PipelineOwner> owners,
@@ -860,9 +916,12 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
     if (auto ok = CheckOwnerCodes(*source, owners, cache->codes); !ok) return Error(ok.error());
     if (auto hit = cache->Find(TypedLayout(owners, *source)))
       return TypedRequest(hit, owners, results);
+    const auto t0 = std::chrono::steady_clock::now();
     auto held = TypedGraphs(source, owners);
     if (!held) return Error(held.error());
-    cache->Remember(*held);
+    const double compile_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    cache->Remember(*held, compile_seconds);
     return TypedRequest(*held, owners, results);
   };
   out.combined_layout = [source](const CombinedBatch& batch) {
@@ -871,20 +930,82 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
   out.combined_geometry = [source, cache](const CombinedBatch& batch,
                                           const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedGeometry, std::string> {
+    const auto t0 = std::chrono::steady_clock::now();
     auto held = CombinedGraphs(source, batch);
     if (!held) return Error(held.error());
+    const double compile_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     auto geometry = CombinedGeometry(*held, batch, results);
-    if (geometry) cache->combined = *held;
+    if (geometry) cache->RememberCombined(*held, compile_seconds);
     return geometry;
   };
   out.combined_request = [source, cache](const CombinedBatch& batch,
                                          const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedRequest, std::string> {
-    if (cache->combined && cache->combined->layout == CombinedLayout(batch, *source))
-      return CombinedRequest(cache->combined, batch, results);
+    if (cache->combined && cache->combined->owner &&
+        cache->combined->owner->layout == CombinedLayout(batch, *source)) {
+      cache->combined->last_use = ++cache->use_tick;
+      cache->combined->stamp = memory::StampUse();
+      return CombinedRequest(cache->combined->owner, batch, results);
+    }
     auto held = CombinedGraphs(source, batch);
     if (!held) return Error(held.error());
     return CombinedRequest(*held, batch, results);
+  };
+  out.reclaim_candidates = [cache](std::uint32_t owner, bool running,
+                                   std::vector<memory::ReclaimCandidate>& candidates) {
+    for (const auto& entry : cache->held) {
+      // Only offer entries not actively pinned by StagedExecution's installed/
+      // retained geometry state so reclaiming actually frees the SpatialGraphs.
+      if (!entry.owner || entry.owner.use_count() != 1 || entry.bytes == 0) continue;
+      memory::ReclaimCandidate cand{.kind = memory::ReclaimKind::kPlan,
+                                    .owner = owner,
+                                    .id = entry.id,
+                                    .bytes = entry.bytes,
+                                    .last_use = entry.last_use,
+                                    .restore_seconds = entry.compile_seconds,
+                                    .running = running};
+      memory::SetUse(cand, entry.stamp);
+      candidates.push_back(cand);
+    }
+    if (cache->combined && cache->combined->owner && cache->combined->owner.use_count() == 1 &&
+        cache->combined->bytes > 0) {
+      const auto& entry = *cache->combined;
+      memory::ReclaimCandidate cand{.kind = memory::ReclaimKind::kPlan,
+                                    .owner = owner,
+                                    .id = entry.id,
+                                    .bytes = entry.bytes,
+                                    .last_use = entry.last_use,
+                                    .restore_seconds = entry.compile_seconds,
+                                    .running = running};
+      memory::SetUse(cand, entry.stamp);
+      candidates.push_back(cand);
+    }
+  };
+  out.reclaim = [source, cache](memory::ReclaimKind kind, std::uint64_t id) -> std::uint64_t {
+    if (kind != memory::ReclaimKind::kPlan) return 0;
+    for (auto it = cache->held.begin(); it != cache->held.end(); ++it) {
+      if (it->id == id) {
+        if (!it->owner || it->owner.use_count() != 1) return 0;
+        const std::uint64_t freed = it->bytes;
+        cache->held.erase(it);
+        if (source->trim) std::ignore = source->trim();
+        return freed;
+      }
+    }
+    if (cache->combined && cache->combined->id == id) {
+      if (!cache->combined->owner || cache->combined->owner.use_count() != 1) return 0;
+      const std::uint64_t freed = cache->combined->bytes;
+      cache->combined.reset();
+      if (source->trim) std::ignore = source->trim();
+      return freed;
+    }
+    return 0;
+  };
+  out.drop_plans = [source, cache]() {
+    cache->held.clear();
+    cache->combined.reset();
+    if (source->trim) std::ignore = source->trim();
   };
 }
 
@@ -1083,6 +1204,9 @@ Status EnginePipeline::SetupOnce() {
   combined_layout_ = std::move(typed->combined_layout);
   combined_request_ = std::move(typed->combined_request);
   combined_geometry_ = std::move(typed->combined_geometry);
+  typed_reclaim_candidates_ = std::move(typed->reclaim_candidates);
+  typed_reclaim_ = std::move(typed->reclaim);
+  typed_drop_plans_ = std::move(typed->drop_plans);
   auto owner = engine::StagedExecution::Create(node_, index_);
   if (!owner) return Error(owner.error());
   typed_ = std::move(*owner);
@@ -1223,15 +1347,32 @@ void EnginePipeline::ReclaimCandidates(std::uint32_t owner, bool running,
     std::vector<memory::ReclaimCandidate> typed;
     typed_->ReclaimCandidates(owner, running, typed);
     for (auto& candidate : typed) {
-      if ((candidate.id & (kTypedCandidate | kTokenEncoderCandidate)) != 0) continue;
+      if ((candidate.id & (kTypedCandidate | kTokenEncoderCandidate | kTypedGraphCacheBit)) != 0)
+        continue;
       candidate.id |= kTypedCandidate;
+      out.push_back(candidate);
+    }
+  }
+  if (typed_reclaim_candidates_) {
+    std::vector<memory::ReclaimCandidate> cached;
+    typed_reclaim_candidates_(owner, running, cached);
+    for (auto& candidate : cached) {
+      if ((candidate.id & (kTypedCandidate | kTokenEncoderCandidate | kTypedGraphCacheBit)) != 0)
+        continue;
+      candidate.id |= (kTypedCandidate | kTypedGraphCacheBit);
       out.push_back(candidate);
     }
   }
 }
 
 std::uint64_t EnginePipeline::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
-  if ((id & kTypedCandidate) != 0) return typed_ ? typed_->Reclaim(kind, id & ~kTypedCandidate) : 0;
+  if ((id & kTypedCandidate) != 0) {
+    if ((id & kTypedGraphCacheBit) != 0) {
+      return typed_reclaim_ ? typed_reclaim_(kind, id & ~(kTypedCandidate | kTypedGraphCacheBit))
+                            : 0;
+    }
+    return typed_ ? typed_->Reclaim(kind, id & ~kTypedCandidate) : 0;
+  }
   return token_ ? token_->Reclaim(kind, id) : 0;
 }
 
@@ -1269,6 +1410,7 @@ Status EnginePipeline::CheckPlaces() {
 void EnginePipeline::DropPlans() {
   if (token_) token_->DropPlans();
   if (typed_) typed_->DropPlans();
+  if (typed_drop_plans_) typed_drop_plans_();
 }
 // After the stream's fence (which both halves acknowledged as roots of it):
 // the token stage recovered as an LLM is, the typed plans dropped.
@@ -1276,6 +1418,7 @@ Status EnginePipeline::RecoverInPlace() {
   if (token_)
     if (auto r = token_->RecoverInPlace(); !r) return r;
   if (typed_) typed_->DropPlans();
+  if (typed_drop_plans_) typed_drop_plans_();
   return {};
 }
 std::string EnginePipeline::extra() const {
@@ -2078,7 +2221,8 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::RunCombi
     return Error("pipeline is not bound for combined execution");
   if (batch.owners == 0 || batch.owners > components::kMaxSpatialOwners || batch.sequence.empty())
     return Error("a combined batch takes 1 to kMaxSpatialOwners owners and a nonempty sequence");
-  if (node_.InRequest(paged().stream())) return Error("a combined run opens its own request leases");
+  if (node_.InRequest(paged().stream()))
+    return Error("a combined run opens its own request leases");
   typed_->ClearCapacityRefusal();
   const auto layout = combined_layout_(batch);
   if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
@@ -2102,7 +2246,8 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::RunCombi
   std::string digest;
   typed_->ClearCapacityRefusal();
   if (auto ran = typed_->Run(digest, go_on); !ran) return Error(ran.error());
-  if (results_->size() != batch.owners) return Error("the combined run returned another batch size");
+  if (results_->size() != batch.owners)
+    return Error("the combined run returned another batch size");
   std::vector<PipelineOutput> out = std::move(*results_);
   results_->clear();
   return out;
@@ -2119,7 +2264,8 @@ Status EnginePipeline::RunCombinedLoop(
   if (batch.owners == 0 || batch.owners > components::kMaxSpatialOwners || batch.sequence.empty() ||
       batch.sequence.back() != loop_stage || !on_step)
     return Error("a combined loop batch has invalid owners, sequence, or callback");
-  if (node_.InRequest(paged().stream())) return Error("a combined loop opens its own request lease");
+  if (node_.InRequest(paged().stream()))
+    return Error("a combined loop opens its own request lease");
   typed_->ClearCapacityRefusal();
   const auto layout = combined_layout_(batch);
   if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
@@ -2231,10 +2377,9 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
   std::vector<std::vector<std::uint32_t>> audio_rows;
   if (!request.audio.empty()) {
     if (vision == nullptr || vision->audio() == nullptr)
-      return refused(std::format(
-                         "model '{}' takes no audio (its entry configures no audio encoder)",
-                         name()),
-                     "audio");
+      return refused(
+          std::format("model '{}' takes no audio (its entry configures no audio encoder)", name()),
+          "audio");
     if (form->audio_begin.empty() || vision->audio()->begin != form->audio_begin ||
         vision->audio()->end != form->audio_end)
       return refused(

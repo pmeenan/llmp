@@ -209,9 +209,11 @@ std::vector<float> StitchSpatialTiles(const std::vector<std::vector<std::vector<
   return out;
 }
 
-void AppendCthwChunkToRgb24(std::span<const float> chunk_cthw, std::uint32_t chunk_frames,
-                            std::uint32_t copy_frames, std::uint32_t height, std::uint32_t width,
-                            std::uint8_t* dst_rgb24) {
+std::expected<void, std::string> AppendCthwChunkToRgb24(std::span<const float> chunk_cthw,
+                                                        std::uint32_t chunk_frames,
+                                                        std::uint32_t copy_frames,
+                                                        std::uint32_t height, std::uint32_t width,
+                                                        std::uint8_t* dst_rgb24) {
   constexpr std::array<float, 3> kImagenetMean{0.485f, 0.456f, 0.406f};
   constexpr std::array<float, 3> kImagenetStd{0.229f, 0.224f, 0.225f};
   const std::size_t hw = std::size_t{height} * width;
@@ -222,11 +224,15 @@ void AppendCthwChunkToRgb24(std::span<const float> chunk_cthw, std::uint32_t chu
       const std::size_t pix = frame_pix_base + p;
       for (std::uint32_t ch = 0; ch < 3; ++ch) {
         const float v = (chunk_cthw[(ch * src_plane) + pix] * kImagenetStd[ch]) + kImagenetMean[ch];
+        if (!std::isfinite(v)) {
+          return std::unexpected("video VAE produced non-finite pixel values");
+        }
         const float clamped = std::clamp(v, 0.0f, 1.0f);
         dst_rgb24[(pix * 3) + ch] = static_cast<std::uint8_t>(std::lround(clamped * 255.0f));
       }
     }
   }
+  return {};
 }
 
 }  // namespace
@@ -562,9 +568,8 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
   };
   if (!execution_ || !impl_) return Err("video engine is not set up");
-  const bool want_raw_i2v =
-      input.condition_video_latents.empty() &&
-      (!input.reference_image.empty() || input.has_reference_image);
+  const bool want_raw_i2v = input.condition_video_latents.empty() &&
+                            (!input.reference_image.empty() || input.has_reference_image);
   if (want_raw_i2v && input.reference_image.empty()) {
     return BadInput(
         "MiniMax-H3 image-to-video requires reference image bytes or condition_video_latents");
@@ -613,9 +618,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
   std::vector<float> encoded_cond_latents;
   if (want_raw_i2v) {
     if (should_continue && !should_continue()) return Err("cancelled");
-    const std::function<bool()> cancelled = [&]() {
-      return should_continue && !should_continue();
-    };
+    const std::function<bool()> cancelled = [&]() { return should_continue && !should_continue(); };
     const chat::ImageDecodeBounds bounds{
         .max_bytes = 64ULL << 20U,
         .max_pixels = 64ULL * 1024ULL * 1024ULL,
@@ -676,9 +679,9 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
         std::shared_ptr<const co::SpatialGraph> graph;
       };
       auto keep = std::make_shared<Keep>();
-      auto prog = impl_->BuildProgram(2, *impl_->vae_encoder_spec, owners, {},
-                                      format::Encoding::kF32, {std::uint32_t{0}}, {std::nullopt},
-                                      {}, keep->res, keep->graph);
+      auto prog =
+          impl_->BuildProgram(2, *impl_->vae_encoder_spec, owners, {}, format::Encoding::kF32,
+                              {std::uint32_t{0}}, {std::nullopt}, {}, keep->res, keep->graph);
       if (!prog) return Err(prog.error());
 
       en::StagedGeometry geom;
@@ -695,9 +698,10 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
       };
       geom.request.sequence = {{.stage = 0, .iteration = 0}};
       if (log_) {
-        log_(std::format("[{:.1f}s] video stage 0a (vae_encoder): building geometry tile={}x{} "
-                         "tiles={}",
-                         elapsed_s(), tile_w, tile_h, enc_work.size()));
+        log_(
+            std::format("[{:.1f}s] video stage 0a (vae_encoder): building geometry tile={}x{} "
+                        "tiles={}",
+                        elapsed_s(), tile_w, tile_h, enc_work.size()));
       }
       if (auto ok = execution_->ReplaceGeometry(std::move(geom)); !ok) return Err(ok.error());
       if (log_) {
@@ -721,8 +725,8 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
         encoded_tiles[done.row][done.col].assign(out_f32, out_f32 + want_floats);
         ++wi;
         if (log_) {
-          log_(std::format("[{:.1f}s] video stage 0a (vae_encoder) tile {}/{} complete", elapsed_s(),
-                           wi, enc_work.size()));
+          log_(std::format("[{:.1f}s] video stage 0a (vae_encoder) tile {}/{} complete",
+                           elapsed_s(), wi, enc_work.size()));
         }
         if (wi >= enc_work.size()) return false;
         next_tile_bytes = pack_enc_tile(enc_work[wi]);
@@ -766,9 +770,8 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     }
   }
   const std::span<const float> cond_video_latents =
-      !input.condition_video_latents.empty()
-          ? input.condition_video_latents
-          : std::span<const float>(encoded_cond_latents);
+      !input.condition_video_latents.empty() ? input.condition_video_latents
+                                             : std::span<const float>(encoded_cond_latents);
 
   // 1. Tokenize prompt verbatim (no special tokens).
   auto renderer = chat::FindImagePromptRenderer(impl_->family->mapping->prompt);
@@ -1215,6 +1218,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
     return sub;
   };
 
+  std::optional<std::string> pixel_error;
   auto flush_chunk = [&]() {
     const auto clip = StitchSpatialTiles(chunk_tiles, p.vae.out_channels, clip_pix_frames, y_plan,
                                          x_plan, height, width);
@@ -1238,8 +1242,13 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
         }
         if (f_cursor < total_frames) {
           const std::uint32_t copy_f = std::min(keep_f, total_frames - f_cursor);
-          AppendCthwChunkToRgb24(chunk, keep_f, copy_f, height, width,
-                                 rgb24.data() + (std::size_t{f_cursor} * hw_pix * 3U));
+          if (auto ok =
+                  AppendCthwChunkToRgb24(chunk, keep_f, copy_f, height, width,
+                                         rgb24.data() + (std::size_t{f_cursor} * hw_pix * 3U));
+              !ok) {
+            pixel_error = std::move(ok.error());
+            return;
+          }
           f_cursor += copy_f;
         }
       } else {
@@ -1309,6 +1318,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
                                      p.vae.out_channels, temporal_ratio, spatial_ratio);
       if (done.row + 1 == y_plan.starts.size() && done.col + 1 == x_plan.starts.size()) {
         flush_chunk();
+        if (pixel_error) return false;
       }
       ++wi;
       if (log_) {
@@ -1321,6 +1331,7 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
       return true;
     };
     if (auto ok = execution_->RunLoop(0, on_tile, should_continue); !ok) return Err(ok.error());
+    if (pixel_error) return Err(*pixel_error);
     if (log_) {
       log_(std::format("[{:.1f}s] video stage 2 (vae) complete; evicting weights", elapsed_s()));
     }
@@ -1333,8 +1344,11 @@ std::expected<VideoGenerationOutput, std::string> StagedVideo::Generate(
 
   if (!overlap.empty() && f_cursor < total_frames) {
     const std::uint32_t copy_f = std::min(overlap_frames, total_frames - f_cursor);
-    AppendCthwChunkToRgb24(overlap, overlap_frames, copy_f, height, width,
-                           rgb24.data() + (std::size_t{f_cursor} * hw_pix * 3U));
+    if (auto ok = AppendCthwChunkToRgb24(overlap, overlap_frames, copy_f, height, width,
+                                         rgb24.data() + (std::size_t{f_cursor} * hw_pix * 3U));
+        !ok) {
+      return Err(ok.error());
+    }
     f_cursor += copy_f;
   }
   overlap.clear();

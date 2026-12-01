@@ -537,6 +537,7 @@ struct Server::Reclamation {
     std::uint64_t got = 0;
     if (c.kind == memory::ReclaimKind::kTokenHistory) {
       std::size_t first = 0;
+      bool matched_history = false;
       const auto prospective = [&]() {
         const auto target = server.token_memory_.used() + token_incoming;
         return ((target / kExtent) + (target % kExtent != 0 ? 1U : 0U)) * kExtent;
@@ -547,6 +548,7 @@ struct Server::Reclamation {
       for (const auto& group : history_groups) {
         const auto& oldest = histories[first];
         if (oldest.owner == c.owner && oldest.slot == c.id) {
+          matched_history = true;
           for (std::size_t i = first; i < group.end; ++i) {
             auto& h = histories[i];
             if (h.branch != spare && h.model->HistoryReclaimable(*h.branch)) {
@@ -557,19 +559,40 @@ struct Server::Reclamation {
         }
         first = group.end;
       }
-      const auto after = prospective();
-      const auto free_after = server.node_.FreeBytes();
-      const auto actual_tokens =
-          charged_before - std::min(charged_before, server.node_.token_charged());
-      // Dropping a history can also release its resident native state. Count
-      // the measured catalog gain once, including overlapping idle victims.
-      got = free_before && free_after && *free_after >= *free_before ? *free_after - *free_before
-                                                                     : actual_tokens;
-      if (token_incoming != 0) {
-        const auto target_drop = before - std::min(before, after);
-        // The incoming allocation can change which rounded boundary matters.
-        // Replace actual token release with the prospective target decrease.
-        got = TokenReclaimCredit(got, actual_tokens, target_drop);
+      if (!matched_history) {
+        // Model-owned kTokenHistory caches (e.g. EngineSpeech's VoiceCache or
+        // Kokoro ISTFT constants) live outside history_groups: credit only the
+        // actual catalog occupancy drop they produce, never raw host-heap bytes.
+        const auto before_charge = Occupancy();
+        std::uint64_t reclaimed = 0;
+        if (c.owner < server.models_.size()) {
+          reclaimed = server.models_[c.owner]->Reclaim(c.kind, c.id);
+        }
+        if (reclaimed != 0) {
+          const SwapPhaseTimer heap_timer(
+              diagnostic ? &server.swap_host_phases_.heap_release_seconds : nullptr);
+          if (diagnostic) ++server.swap_host_phases_.heap_release_calls;
+          platform::ReleaseFreeHeap();
+        }
+        if (before_charge) {
+          const auto after_charge = Occupancy();
+          got = after_charge ? *before_charge - std::min(*before_charge, *after_charge) : 0;
+        }
+      } else {
+        const auto after = prospective();
+        const auto free_after = server.node_.FreeBytes();
+        const auto actual_tokens =
+            charged_before - std::min(charged_before, server.node_.token_charged());
+        // Dropping a history can also release its resident native state. Count
+        // the measured catalog gain once, including overlapping idle victims.
+        got = free_before && free_after && *free_after >= *free_before ? *free_after - *free_before
+                                                                       : actual_tokens;
+        if (token_incoming != 0) {
+          const auto target_drop = before - std::min(before, after);
+          // The incoming allocation can change which rounded boundary matters.
+          // Replace actual token release with the prospective target decrease.
+          got = TokenReclaimCredit(got, actual_tokens, target_drop);
+        }
       }
     } else if (c.kind == memory::ReclaimKind::kIdleState) {
       if (idle_owner == nullptr) {

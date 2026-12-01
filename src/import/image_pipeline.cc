@@ -472,6 +472,9 @@ std::expected<ComponentPlan, Error> PlanComponent(
             found->format.params != format::EncodingParams{} || found->format.stacked != 1 ||
             found->extent.bytes != (*parts)[0].bytes)
           return Bad("a component expert tensor has an inconsistent source format");
+        if (found->scalar_fold || found->scalar_storage || found->affine_pack || found->csf)
+          return Bad("a component expert tensor requires an unsupported source transform",
+                     Rule::kUnsupported);
         if (e == 0) {
           stacked_format = found->format;
           stacked_format.shape.rank = 3;
@@ -553,6 +556,10 @@ std::expected<ComponentPlan, Error> PlanComponent(
         if (!part_tensor || part_tensor->part != part_info.role ||
             part_tensor->format != found->format || part_tensor->extent.bytes != part_info.bytes)
           return Bad("a quantized component tensor's split parts are inconsistent");
+        if (part_tensor->scalar_fold || part_tensor->scalar_storage || part_tensor->affine_pack ||
+            part_tensor->csf)
+          return Bad("a quantized component tensor requires an unsupported source transform",
+                     Rule::kUnsupported);
         const std::string canonical_name =
             part_info.role == format::PartRole::kCodes ? need.name : part_tensor->name;
         canonical.tensors.push_back({.name = canonical_name,
@@ -577,6 +584,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
         found->format.params != format::EncodingParams{} || found->format.stacked != 1 ||
         found->extent.bytes != (*parts)[0].bytes)
       return Bad("a component tensor has an inconsistent source format");
+    if (found->scalar_fold || found->scalar_storage || found->affine_pack || found->csf)
+      return Bad("a component tensor requires an unsupported source transform", Rule::kUnsupported);
     canonical.tensors.push_back({.name = need.name,
                                  .format = found->format,
                                  .part = format::PartRole::kData,
@@ -872,14 +881,16 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
         std::ranges::find(mapping.components, comp.role, &spec::ImageComponentRule::role);
     const auto parts =
         rule != mapping.components.end() ? spec::ImportOf(*rule) : spec::ComponentImport{};
+    const bool visual_ignored = std::ranges::any_of(
+        parts.ignored_tensor_prefixes, [](std::string_view p) { return p == "model.visual."; });
     const bool keep_vision = rule != mapping.components.end() && TextEncoderRule(*rule) &&
+                             !visual_ignored &&
                              std::ranges::any_of(comp.tensors, [](const Tensor& t) {
                                return t.name == "model.visual.patch_embed.proj.weight";
                              });
     const bool keep_vae_enc =
         rule != mapping.components.end() && rule->stage_role == spec::StageRole::kVae &&
-        (comp.architecture == "AutoencoderKLQwenImage21" ||
-         comp.architecture == "qwen_image_vae" ||
+        (comp.architecture == "AutoencoderKLQwenImage21" || comp.architecture == "qwen_image_vae" ||
          comp.architecture == "AutoencoderKLMiniMaxH3") &&
         std::ranges::any_of(comp.tensors,
                             [](const Tensor& t) { return t.name == "encoder.conv_in.weight"; }) &&
@@ -991,36 +1002,16 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
     if (!family && family.error().rule == Rule::kBounds) return std::unexpected(family.error());
     work_units = metadata_bytes;
     if (family) {
-      for (const auto& rule : mapping.components) {
-        if (TextEncoderRule(rule)) {
-          // Its spec's mapping bound, as ImageTextSpec pays it.
-          const auto profile = spec::ImageProfileOf(*family, mapping);
-          if (!profile) return Bad("the family spec does not read back");
-          const auto text_bound = spec::ImageTextSpecBound(profile->text);
-          if (!text_bound) return Bad("cannot bound the text encoder's spec", Rule::kBounds);
-          if (!charge(*text_bound))
-            return Bad("image pipeline text spec exceeds normalization limits", Rule::kBounds);
-          const auto tensors = model::TextEncoderTensors(profile->text, mapping.names.text);
-          if (!spec::ImageTextSpecBound(profile->text, tensors))
-            return Bad("the text encoder's source descriptors exceed their bound", Rule::kBounds);
-          if (__builtin_add_overflow(work_units, std::uint64_t{tensors.size()}, &work_units))
-            return Bad("image pipeline recipe bound overflows", Rule::kBounds);
-          continue;
-        }
-        const auto* recipe = spec::ImportOf(rule).recipe;
-        if (recipe == nullptr) {
-          return Bad("an image component has no mapping-owned stage recipe");
-        }
-        const auto* comp = FindComponent(source, rule.role);
-        if (comp == nullptr) continue;
-        auto preflight = PreflightStageRecipe(*recipe, *family, limits.metadata_bytes,
-                                              comp->metadata, comp->tensors, comp->container);
+      const auto preflight_recipe = [&](const spec::StageRecipe& stage_recipe,
+                                        const Checkpoint& comp) -> std::expected<void, Error> {
+        auto preflight = PreflightStageRecipe(stage_recipe, *family, limits.metadata_bytes,
+                                              comp.metadata, comp.tensors, comp.container);
         if (!preflight) {
           return Bad("image stage recipe exceeds the metadata budget", Rule::kBounds);
         }
         std::uint64_t recipe_work = 0;
         std::uint64_t key_bytes = 0;
-        for (const auto& entry : comp->metadata)
+        for (const auto& entry : comp.metadata)
           if (__builtin_add_overflow(key_bytes,
                                      static_cast<std::uint64_t>(entry.key.size()) +
                                          preflight->max_source_key_bytes + 1,
@@ -1036,6 +1027,69 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
         if (__builtin_add_overflow(metadata_bytes, preflight->metadata_bytes, &metadata_bytes) ||
             __builtin_add_overflow(work_units, recipe_work, &work_units)) {
           return Bad("image pipeline recipe bound overflows", Rule::kBounds);
+        }
+        return {};
+      };
+      for (const auto& rule : mapping.components) {
+        const auto* comp = FindComponent(source, rule.role);
+        if (TextEncoderRule(rule)) {
+          // Its spec's mapping bound, as ImageTextSpec pays it.
+          const auto profile = spec::ImageProfileOf(*family, mapping);
+          if (!profile) return Bad("the family spec does not read back");
+          const auto text_bound = spec::ImageTextSpecBound(profile->text);
+          if (!text_bound) return Bad("cannot bound the text encoder's spec", Rule::kBounds);
+          if (!charge(*text_bound))
+            return Bad("image pipeline text spec exceeds normalization limits", Rule::kBounds);
+          const auto tensors = model::TextEncoderTensors(profile->text, mapping.names.text);
+          if (!spec::ImageTextSpecBound(profile->text, tensors))
+            return Bad("the text encoder's source descriptors exceed their bound", Rule::kBounds);
+          if (__builtin_add_overflow(work_units, std::uint64_t{tensors.size()}, &work_units))
+            return Bad("image pipeline recipe bound overflows", Rule::kBounds);
+          if (comp != nullptr) {
+            const auto parts = spec::ImportOf(rule);
+            const bool visual_ignored =
+                std::ranges::any_of(parts.ignored_tensor_prefixes,
+                                    [](std::string_view p) { return p == "model.visual."; });
+            const bool has_vision =
+                !visual_ignored && std::ranges::any_of(comp->tensors, [](const Tensor& t) {
+                  return t.name == "model.visual.patch_embed.proj.weight";
+                });
+            if (has_vision) {
+              const auto vis = model::VisionTowerTensors(model::ImageVisionTowerProfile{});
+              if (__builtin_add_overflow(work_units, std::uint64_t{vis.size()}, &work_units))
+                return Bad("image pipeline recipe bound overflows", Rule::kBounds);
+            }
+          }
+          continue;
+        }
+        const auto* recipe = spec::ImportOf(rule).recipe;
+        if (recipe == nullptr) {
+          return Bad("an image component has no mapping-owned stage recipe");
+        }
+        if (comp == nullptr) continue;
+        if (auto ok = preflight_recipe(*recipe, *comp); !ok) return std::unexpected(ok.error());
+        const bool has_vae_enc =
+            rule.stage_role == spec::StageRole::kVae &&
+            std::ranges::any_of(
+                comp->tensors,
+                [](const Tensor& t) { return t.name == "encoder.conv_in.weight"; }) &&
+            std::ranges::any_of(comp->tensors,
+                                [](const Tensor& t) { return t.name == "quant_conv.weight"; });
+        if (has_vae_enc && (comp->architecture == "AutoencoderKLQwenImage21" ||
+                            comp->architecture == "qwen_image_vae")) {
+          const auto profile = spec::ImageProfileOf(*family, mapping);
+          if (!profile) return Bad("the family spec does not read back");
+          model::ImageVaeEncoderProfile enc_profile;
+          enc_profile.z_dim = profile->vae.z_dim;
+          enc_profile.dim_mult = profile->vae.dim_mult;
+          enc_profile.res_blocks = profile->vae.res_blocks;
+          const auto enc = model::VaeEncoderTensors(enc_profile);
+          if (__builtin_add_overflow(work_units, std::uint64_t{enc.size()}, &work_units))
+            return Bad("image pipeline recipe bound overflows", Rule::kBounds);
+        }
+        if (has_vae_enc && comp->architecture == "AutoencoderKLMiniMaxH3") {
+          if (auto ok = preflight_recipe(spec::mappings::MiniMaxH3VaeEncoderRecipe(), *comp); !ok)
+            return std::unexpected(ok.error());
         }
       }
     }

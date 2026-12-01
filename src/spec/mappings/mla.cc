@@ -570,7 +570,6 @@ constexpr std::array kMistralGgufAuxiliary = {
     AuxiliaryNamespace{"mistral4.attention.value_length", "MLA value cache width kv_lora_rank"},
     AuxiliaryNamespace{"mistral4.feed_forward_length",
                        "unread dense FFN width on all-MoE Mistral 4"},
-    AuxiliaryNamespace{"mistral4.rope.scaling.type", "YaRN RoPE scaling type"},
 };
 
 constexpr auto kMistralHfTensors = Aliases(
@@ -711,7 +710,6 @@ constexpr auto kMistralHfAuxiliary = Concat(
         AuxiliaryNamespace{"text_config.pad_token_id", "tokenizer padding token id"},
         AuxiliaryNamespace{"text_config.initializer_range", "weight initializer scale"},
         AuxiliaryNamespace{"text_config.use_cache", "transformers generation cache default"},
-        AuxiliaryNamespace{"text_config.sliding_window", "sliding window length (null: none)"},
         AuxiliaryNamespace{"text_config.mlp_bias",
                            "MLP projection biases: a bias tensor no rule reads is refused"},
         AuxiliaryNamespace{"text_config.vocab_size", "vocabulary size stated by embedding table",
@@ -748,8 +746,14 @@ constexpr std::array kMistralGgufCauses{
                          "(mistral4.attention.temperature_scale, which llama.cpp's converter "
                          "omits), which applies past the YaRN original context"},
 };
+constexpr std::array<std::string_view, 2> kMistralHfNullSemantics{
+    "text_config.sliding_window",
+    "sliding_window",
+};
+
 constexpr std::array kMistralGgufParams{
     FromKey(kStageSlot, "context", "context_length", kInt),
+    Require("rope.scaling.type", "yarn", true),
 };
 // llama.cpp's reading of a GGUF that omits a key (the GGUF reference reader):
 // rope_freq_base_train 10000 (llama-model.cpp), expert_weights_norm false
@@ -819,6 +823,7 @@ constexpr SourceDialect Mistral4Dialect(std::string_view architecture, std::stri
       .key_aliases = kMistralHfKeys,
       .auxiliary = kMistralHfAuxiliary,
       .requirements = kMistralGgufRequirements,
+      .null_semantics = kMistralHfNullSemantics,
       .ignored_tensor_prefixes = kMistralHfIgnoredPrefixes,
   };
 }

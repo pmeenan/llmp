@@ -38,7 +38,9 @@
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/inkling.h"
+#include "spec/mappings/kokoro.h"
 #include "spec/mappings/ming_transformer.h"
+#include "spec/mappings/minimax_h3.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
@@ -47,14 +49,12 @@
 #include "spec/mappings/qwen3_tts_codec.h"
 #include "spec/mappings/qwen3_tts_predictor.h"
 #include "spec/mappings/qwen3_tts_speaker.h"
-#include "spec/mappings/minimax_h3.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_inkling.h"
 #include "spec/mappings/vision_qwen_omni.h"
 #include "spec/mappings/vision_radio.h"
 #include "spec/mappings/vision_siglip.h"
-#include "spec/mappings/kokoro.h"
 #include "spec/mappings/whisper.h"
 #include "spec/names.h"
 #include "spec/spec.h"
@@ -703,8 +703,10 @@ bool Exclusive(const SlotRule& a, const SlotRule& b) {
     return true;
   }
   return (!a.gate.empty() && a.gate == b.gate && a.gate_absent != b.gate_absent) ||
-         (!a.count_key.empty() && a.count_key == b.count_key && a.count_above != b.count_above &&
-          a.count_from_end == b.count_from_end);
+         ((!a.count_key.empty() || !a.freq_key.empty()) && a.count_key == b.count_key &&
+          a.freq_key == b.freq_key && a.count_above != b.count_above &&
+          a.count_from_end == b.count_from_end && a.count_is_step == b.count_is_step &&
+          a.step_layers_key == b.step_layers_key);
 }
 
 // The layers a source key names: an integer or a list of integers, each
@@ -813,43 +815,30 @@ class Synthesis {
         }
         at_.emplace(slot.slot, std::move(*at));
       }
-      if (slot.site == Site::kSide && slot.layers_key.empty() && slot.count_key.empty()) {
+      if (slot.site == Site::kSide && slot.layers_key.empty() && slot.count_key.empty() &&
+          slot.freq_key.empty()) {
         // A side input every layer reads.
         std::set<std::uint32_t> at;
         for (std::uint32_t il = 0; il < layers_; ++il) at.insert(il);
         at_.emplace(slot.slot, std::move(at));
       }
-      if (!slot.count_key.empty()) {
+      if (!slot.count_key.empty() || !slot.freq_key.empty()) {
         std::set<std::uint32_t> at;
-        const ParamValue* found = FindValue(m_, values_, slot.count_key);
-        const ParamValue* freq_val = nullptr;
-        if (found == nullptr) {
-          freq_val = FindValue(m_, values_, "moe_layer_freq");
-        } else if (std::holds_alternative<std::vector<std::int64_t>>(*found)) {
-          freq_val = found;
-          found = nullptr;
-        }
-        if (freq_val != nullptr) {
-          if (const auto* is = std::get_if<std::vector<std::int64_t>>(freq_val)) {
-            if (is->size() != layers_) {
-              return Refuse("moe_layer_freq", std::format("table size {} does not match {} layers",
-                                                          is->size(), layers_));
+        const ParamValue* found =
+            slot.count_key.empty() ? nullptr : FindValue(m_, values_, slot.count_key);
+        if (slot.count_is_step) {
+          const ParamValue* explicit_layers =
+              slot.step_layers_key.empty() ? nullptr : FindValue(m_, values_, slot.step_layers_key);
+          if (explicit_layers != nullptr) {
+            if (found != nullptr) {
+              auto parsed = Count(found, slot.count_key, 1, layers_);
+              if (!parsed) return std::unexpected(parsed.error());
             }
+            auto selected = LayersOf(m_, slot.step_layers_key, values_, layers_);
+            if (!selected) return std::unexpected(selected.error());
             for (std::uint32_t il = 0; il < layers_; ++il) {
-              const bool is_moe = (*is)[il] != 0;
-              if (is_moe == slot.count_above) at.insert(il);
-            }
-          } else {
-            return Refuse("moe_layer_freq", "not a list of layer frequencies");
-          }
-        } else if (slot.count_key == "interleave_moe_layer_step") {
-          if (const ParamValue* explicit_moe = FindValue(m_, values_, "moe_layers");
-              explicit_moe != nullptr) {
-            auto moe_set = LayersOf(m_, "moe_layers", values_, layers_);
-            if (!moe_set) return std::unexpected(moe_set.error());
-            for (std::uint32_t il = 0; il < layers_; ++il) {
-              const bool is_moe = moe_set->contains(il);
-              if (is_moe == slot.count_above) at.insert(il);
+              const bool in_set = selected->contains(il);
+              if (in_set == slot.count_above) at.insert(il);
             }
           } else {
             std::uint64_t step = 1;
@@ -859,21 +848,41 @@ class Synthesis {
               step = *parsed;
             }
             for (std::uint32_t il = 0; il < layers_; ++il) {
-              const bool is_moe = ((il + 1) % step) == 0;
-              if (is_moe == slot.count_above) at.insert(il);
+              const bool in_set = ((il + 1) % step) == 0;
+              if (in_set == slot.count_above) at.insert(il);
             }
           }
         } else {
-          std::uint64_t n = 0;
-          if (found != nullptr) {
-            auto count = Count(found, slot.count_key, 0, layers_);
-            if (!count) return std::unexpected(count.error());
-            n = *count;
+          const ParamValue* freq_val =
+              slot.freq_key.empty() ? nullptr : FindValue(m_, values_, slot.freq_key);
+          if (found != nullptr && freq_val != nullptr) {
+            return Refuse(slot.freq_key, std::format("conflicts with {}", slot.count_key));
           }
-          // Counted from the end: the slot's layers are before the last n.
-          const std::uint64_t cut = slot.count_from_end ? layers_ - n : n;
-          for (std::uint32_t il = 0; il < layers_; ++il) {
-            if ((il < cut) != slot.count_above) at.insert(il);
+          if (freq_val != nullptr) {
+            if (const auto* is = std::get_if<std::vector<std::int64_t>>(freq_val)) {
+              if (is->size() != layers_) {
+                return Refuse(slot.freq_key, std::format("table size {} does not match {} layers",
+                                                         is->size(), layers_));
+              }
+              for (std::uint32_t il = 0; il < layers_; ++il) {
+                const bool in_set = (*is)[il] != 0;
+                if (in_set == slot.count_above) at.insert(il);
+              }
+            } else {
+              return Refuse(slot.freq_key, "not a list of layer frequencies");
+            }
+          } else {
+            std::uint64_t n = 0;
+            if (found != nullptr) {
+              auto count = Count(found, slot.count_key, 0, layers_);
+              if (!count) return std::unexpected(count.error());
+              n = *count;
+            }
+            // Counted from the end: the slot's layers are before the last n.
+            const std::uint64_t cut = slot.count_from_end ? layers_ - n : n;
+            for (std::uint32_t il = 0; il < layers_; ++il) {
+              if ((il < cut) != slot.count_above) at.insert(il);
+            }
           }
         }
         at_.emplace(slot.slot, std::move(at));
@@ -890,7 +899,7 @@ class Synthesis {
     // A slot from a later pass is at a stored layer with a visit of it.
     if (s.site == Site::kLayer && s.from_pass >= passes_.at(il)) return false;
     const auto found = at_.find(s.slot);
-    return (s.layers_key.empty() && s.count_key.empty()) ||
+    return (s.layers_key.empty() && s.count_key.empty() && s.freq_key.empty()) ||
            (found != at_.end() && found->second.contains(il));
   }
   const std::set<std::uint32_t>& Layers(std::string_view slot) const {
@@ -1369,7 +1378,8 @@ std::expected<void, std::string> CheckLayerValues(const Mapping& m, const Values
         if (fallback.slot == from.slot && fallback.param == from.param &&
             fallback.layer_types == from.layer_types && fallback.key.empty() &&
             fallback.numerator_key.empty() && fallback.tensor.empty() &&
-            fallback.when_key.empty() && !fallback.when_layer && fallback.type == ValueType::kReal) {
+            fallback.when_key.empty() && !fallback.when_layer &&
+            fallback.type == ValueType::kReal) {
           scalar = fallback.value.real;
           break;
         }
@@ -1840,40 +1850,64 @@ std::optional<std::size_t> ProvenanceIndex(std::span<const AuxiliaryNamespace> k
 }
 
 std::span<const Mapping* const> Mappings() {
-  static const std::array all = {
-      &mappings::Gemma2Mapping(),          &mappings::Gemma3Mapping(),
-      &mappings::Gemma4Mapping(),          &mappings::Gemma4AssistantMapping(),
-      &mappings::EmbeddingGemma2Mapping(), &mappings::Qwen38Mapping(),
-      &mappings::Qwen38MtpMapping(),       &mappings::Dsv4Mapping(),
-      &mappings::DsparkMapping(),          &mappings::Qwen2Mapping(),
-      &mappings::Qwen35Mapping(),          &mappings::Qwen35MoeGgufMapping(),
-      &mappings::ClefBackboneMapping(),    &mappings::Qwen3OmniMoeMapping(),
-      &mappings::LlamaMapping(),
-      &mappings::MistralMapping(),         &mappings::Phi3Mapping(),
-      &mappings::CommandRMapping(),        &mappings::Cohere2Mapping(),
-      &mappings::KimiLinearMapping(),      &mappings::DeepSeek2Mapping(),
-      &mappings::Mistral4Mapping(),        &mappings::QwenImageVaeMapping(),
-      &mappings::MiniMaxH3VaeEncoderMapping(),
-      &mappings::MingTransformerMapping(), &mappings::VisionClipMapping(),
-      &mappings::VisionRadioMapping(),     &mappings::VisionInklingMapping(),
-      &mappings::VisionQwenOmniMapping(),
-      &mappings::AudioClipMapping(),       &mappings::AudioGemma4Mapping(),
-      &mappings::AudioQwenOmniMapping(),
-      &mappings::NemotronHMapping(),       &mappings::GptOssMapping(),
-      &mappings::Mimo2Mapping(),           &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping(),     &mappings::Eagle3Mapping(),
-      &mappings::Dflash2GgufMapping(),     &mappings::Dflash2HfMapping(),
-      &mappings::Inkling2DsparkMapping(),
-      &mappings::Qwen35MtpMapping(),       &mappings::Qwen35MoeMtpMapping(),
-      &mappings::Qwen3TtsCodecMapping(),   &mappings::Qwen3TtsTalkerMapping(),
-      &mappings::Qwen3TtsPredictorMapping(), &mappings::Qwen3TtsSpeakerMapping(),
-      &mappings::BreezeTtsBackboneMapping(), &mappings::BreezeTtsPredictorMapping(),
-      &mappings::BreezeTtsTextEncoderMapping(),
-      &mappings::InklingMapping(),
-      &mappings::KokoroPredictorMapping(), &mappings::KokoroAcousticMapping(),
-      &mappings::KokoroSourceMapping(),    &mappings::KokoroGeneratorMapping(),
-      &mappings::WhisperEncoderMapping(),  &mappings::WhisperCrossKvMapping(),
-      &mappings::WhisperDecoderMapping()};
+  static const std::array all = {&mappings::Gemma2Mapping(),
+                                 &mappings::Gemma3Mapping(),
+                                 &mappings::Gemma4Mapping(),
+                                 &mappings::Gemma4AssistantMapping(),
+                                 &mappings::EmbeddingGemma2Mapping(),
+                                 &mappings::Qwen38Mapping(),
+                                 &mappings::Qwen38MtpMapping(),
+                                 &mappings::Dsv4Mapping(),
+                                 &mappings::DsparkMapping(),
+                                 &mappings::Qwen2Mapping(),
+                                 &mappings::Qwen35Mapping(),
+                                 &mappings::Qwen35MoeGgufMapping(),
+                                 &mappings::ClefBackboneMapping(),
+                                 &mappings::Qwen3OmniMoeMapping(),
+                                 &mappings::LlamaMapping(),
+                                 &mappings::MistralMapping(),
+                                 &mappings::Phi3Mapping(),
+                                 &mappings::CommandRMapping(),
+                                 &mappings::Cohere2Mapping(),
+                                 &mappings::KimiLinearMapping(),
+                                 &mappings::DeepSeek2Mapping(),
+                                 &mappings::Mistral4Mapping(),
+                                 &mappings::QwenImageVaeMapping(),
+                                 &mappings::MiniMaxH3VaeEncoderMapping(),
+                                 &mappings::MingTransformerMapping(),
+                                 &mappings::VisionClipMapping(),
+                                 &mappings::VisionRadioMapping(),
+                                 &mappings::VisionInklingMapping(),
+                                 &mappings::VisionQwenOmniMapping(),
+                                 &mappings::AudioClipMapping(),
+                                 &mappings::AudioGemma4Mapping(),
+                                 &mappings::AudioQwenOmniMapping(),
+                                 &mappings::NemotronHMapping(),
+                                 &mappings::GptOssMapping(),
+                                 &mappings::Mimo2Mapping(),
+                                 &mappings::Llama4Mapping(),
+                                 &mappings::MuseGlimmerMapping(),
+                                 &mappings::Eagle3Mapping(),
+                                 &mappings::Dflash2GgufMapping(),
+                                 &mappings::Dflash2HfMapping(),
+                                 &mappings::Inkling2DsparkMapping(),
+                                 &mappings::Qwen35MtpMapping(),
+                                 &mappings::Qwen35MoeMtpMapping(),
+                                 &mappings::Qwen3TtsCodecMapping(),
+                                 &mappings::Qwen3TtsTalkerMapping(),
+                                 &mappings::Qwen3TtsPredictorMapping(),
+                                 &mappings::Qwen3TtsSpeakerMapping(),
+                                 &mappings::BreezeTtsBackboneMapping(),
+                                 &mappings::BreezeTtsPredictorMapping(),
+                                 &mappings::BreezeTtsTextEncoderMapping(),
+                                 &mappings::InklingMapping(),
+                                 &mappings::KokoroPredictorMapping(),
+                                 &mappings::KokoroAcousticMapping(),
+                                 &mappings::KokoroSourceMapping(),
+                                 &mappings::KokoroGeneratorMapping(),
+                                 &mappings::WhisperEncoderMapping(),
+                                 &mappings::WhisperCrossKvMapping(),
+                                 &mappings::WhisperDecoderMapping()};
   return all;
 }
 
@@ -2059,7 +2093,10 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
     if (override.gate_absent) base->gate_absent = *override.gate_absent;
     if (override.layers_key) base->layers_key = *override.layers_key;
     if (override.count_key) base->count_key = *override.count_key;
+    if (override.freq_key) base->freq_key = *override.freq_key;
+    if (override.step_layers_key) base->step_layers_key = *override.step_layers_key;
     if (override.count_above) base->count_above = *override.count_above;
+    if (override.count_is_step) base->count_is_step = *override.count_is_step;
     if (override.layers_alias) base->layers_alias = *override.layers_alias;
     if (override.alias_index_base) base->alias_index_base = *override.alias_index_base;
   }
@@ -2401,6 +2438,8 @@ std::vector<std::string> SourceKeys(const Mapping& m) {
     add(s.layers_key);
     add(s.layers_alias);
     add(s.count_key);
+    add(s.freq_key);
+    add(s.step_layers_key);
   }
   for (const ParamRule& p : m.params) {
     add(p.key);
@@ -2670,14 +2709,20 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(at, "invalid alternate layer selector or index base");
     // A side input of neither key is every layer's (it must be gated: a
     // checkpoint of the architecture without it has none).
-    if ((s.site == Site::kSide && s.layers_key.empty() && s.count_key.empty() && s.gate.empty()) ||
-        (!s.layers_key.empty() && !s.count_key.empty()) ||
-        (s.count_from_end && s.count_key.empty()) ||
+    const bool has_count_or_freq = !s.count_key.empty() || !s.freq_key.empty();
+    if ((s.site == Site::kSide && s.layers_key.empty() && !has_count_or_freq && s.gate.empty()) ||
+        (!s.layers_key.empty() && has_count_or_freq) ||
+        (s.count_from_end && (s.count_key.empty() || !s.freq_key.empty() || s.count_is_step)) ||
+        (s.count_is_step && (s.count_key.empty() || !s.freq_key.empty())) ||
+        (!s.step_layers_key.empty() &&
+         (!s.count_is_step || !IsText(s.step_layers_key) || s.step_layers_key == s.count_key)) ||
+        (!s.freq_key.empty() && (!IsText(s.freq_key) || s.freq_key == s.count_key ||
+                                 (s.site != Site::kLayer && s.site != Site::kSide))) ||
         (!s.layers_key.empty() &&
          (!IsText(s.layers_key) || (s.site != Site::kLayer && s.site != Site::kSide))) ||
         (!s.count_key.empty() &&
          (!IsText(s.count_key) || (s.site != Site::kLayer && s.site != Site::kSide))) ||
-        (s.count_key.empty() && s.count_above) || (s.per_layer && s.site != Site::kSide)) {
+        (!has_count_or_freq && s.count_above) || (s.per_layer && s.site != Site::kSide)) {
       return Refuse(at,
                     "a side input without its layers' key, one key of its layers, or a layers "
                     "or count key off a layer");
@@ -3245,9 +3290,9 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
       }
       if (r.point == TapPoint::kPostFinalNorm) {
         if (entry != count) {
-          return Refuse(where,
-                        std::format("read {}: {} post-final-norm entry {} != target layers {}",
-                                    r.name, r.layers_key, entry, count));
+          return Refuse(
+              where, std::format("read {}: {} post-final-norm entry {} != target layers {}", r.name,
+                                 r.layers_key, entry, count));
         }
         tap_layer = 0;
       } else {

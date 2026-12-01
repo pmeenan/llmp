@@ -158,7 +158,7 @@ function(_llmp_add_component _llmp_id)
   _llmp_lock_members(_llmp_options components ${_llmp_id} cmake options)
   foreach(_llmp_option IN LISTS _llmp_options)
     if(NOT _llmp_option MATCHES "^[A-Za-z][A-Za-z0-9_]*$"
-       OR _llmp_option MATCHES "^([Cc][Mm][Aa][Kk][Ee]|[Jj][Ii][Tt][Ll][Ll][Mm]|[Ff][Ee][Tt][Cc][Hh][Cc][Oo][Nn][Tt][Ee][Nn][Tt])_"
+       OR _llmp_option MATCHES "^([Cc][Mm][Aa][Kk][Ee]|[Ll][Ll][Mm][Pp]|[Ff][Ee][Tt][Cc][Hh][Cc][Oo][Nn][Tt][Ee][Nn][Tt])_"
        OR _llmp_option MATCHES "^[Bb][Uu][Ii][Ll][Dd]_[Ss][Hh][Aa][Rr][Ee][Dd]_[Ll][Ii][Bb][Ss]$")
       message(FATAL_ERROR "${_llmp_id}: the lock may not set ${_llmp_option}")
     endif()

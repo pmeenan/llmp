@@ -191,8 +191,63 @@ class InTreeUnits(unittest.TestCase):
         self.assertIn("THIRD-PARTY-NOTICES", package.license_pointer("Unicode-3.0"))
         self.assertNotIn("Unicode", package.license_pointer("MIT"))
 
+    def test_license_pointer_never_empty_and_points_to_notices(self):
+        for expr in ("BSD-3-Clause", "BSD-2-Clause", "FTL", "FTL AND MIT", "Zlib", "IJG", "MIT-CMU",
+                     "ICU", "ISC", "BSL-1.0", "BSD-3-Clause AND LicenseRef-AGG-2.3",
+                     "GPL-3.0-or-later WITH GCC-exception-3.1"):
+            with self.subTest(expr=expr):
+                body = package.license_pointer(expr)
+                self.assertTrue(body.strip(), f"empty pointer for {expr}")
+                for line in body.splitlines():
+                    self.assertTrue(line.startswith(" "), f"unindented line for {expr}: {line!r}")
+                if expr != "GPL-3.0-or-later WITH GCC-exception-3.1":
+                    self.assertIn("/usr/share/doc/llmp/THIRD-PARTY-NOTICES", body)
+        self.assertIn("LicenseRef-AGG-2.3", package.license_pointer("BSD-3-Clause AND LicenseRef-AGG-2.3"))
+        self.assertIn("FTL", package.license_pointer("FTL AND MIT"))
+
+    def test_extracted_licensing_infos_collects_product_and_unit_refs(self):
+        infos = package.extracted_licensing_infos([
+            "Apache-2.0",
+            "BSD-3-Clause AND MIT AND LicenseRef-AGG-2.3",
+            "LicenseRef-NVIDIA-CUDA-EULA",
+            "LicenseRef-AGG-2.3",
+        ])
+        self.assertEqual([i["licenseId"] for i in infos],
+                         ["LicenseRef-AGG-2.3", "LicenseRef-NVIDIA-CUDA-EULA"])
+        for info in infos:
+            self.assertIn("THIRD-PARTY-NOTICES", info["extractedText"])
+
     def test_repository_files_are_all_listed(self):
         package.check_in_tree_units()
+
+    def test_unlisted_third_party_copyright_holder_fails_loudly(self):
+        listed = next(iter(package.IN_TREE_UNITS.values()))["files"][0]
+        mixed = "Apache-2.0 AND Unicode-3.0"
+        root = self.tree({listed: mixed})
+        lic_tag = "SPDX-" + "License-Identifier:"
+        copy_tag = "SPDX-" + "FileCopyrightText:"
+        # Core lock component holder (NVIDIA / CUTLASS BSD-3-Clause) is allowed unlisted.
+        cutlass_ok = root / "src/a/cutlass_ok.cu"
+        cutlass_ok.parent.mkdir(parents=True, exist_ok=True)
+        cutlass_ok.write_text(f"// {copy_tag} 2026 llmpalooza contributors\n"
+                              f"// {copy_tag} Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES\n"
+                              f"// {lic_tag} BSD-3-Clause AND Apache-2.0\nint x;\n")
+        package.check_in_tree_units(root)
+        # Unlisted third-party holder (e.g. Tri Dao) under BSD-3-Clause must fail.
+        unlisted_holder = root / "src/a/other_fa.cu"
+        unlisted_holder.write_text(f"// {copy_tag} 2026 llmpalooza contributors\n"
+                                   f"// {copy_tag} 2024 Tri Dao\n"
+                                   f"// {lic_tag} BSD-3-Clause AND Apache-2.0\nint y;\n")
+        with self.assertRaisesRegex(package.PackageError, "Tri Dao"):
+            package.check_in_tree_units(root)
+        unlisted_holder.unlink()
+        # Core lock holder paired with a license that component does not declare must fail.
+        wrong_lic = root / "src/a/wrong_lic.cu"
+        wrong_lic.write_text(f"// {copy_tag} 2026 llmpalooza contributors\n"
+                             f"// {copy_tag} Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES\n"
+                             f"// {lic_tag} MIT AND Apache-2.0\nint z;\n")
+        with self.assertRaisesRegex(package.PackageError, "NVIDIA"):
+            package.check_in_tree_units(root)
 
     def tree(self, files: dict[str, str]) -> pathlib.Path:
         """A synthetic repository root holding files, each with a header declaring its license."""

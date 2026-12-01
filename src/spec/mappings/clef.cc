@@ -363,8 +363,10 @@ constexpr std::array kOmniTensors = {
     TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
     TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
     TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
-    TensorRule{
-        .pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output", .any_part = true},
+    TensorRule{.pattern = names::kAttnOutput.gguf,
+               .slot = "attention",
+               .role = "output",
+               .any_part = true},
     TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "moe", .role = "norm"},
     TensorRule{
         .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
@@ -391,11 +393,11 @@ constexpr std::array kOmniTensors = {
                .any_part = true},
 };
 
-constexpr auto kOmniTensorAliases = Aliases(
-    names::kTokenEmbd, names::kAttnNorm, names::kAttnQ, names::kAttnK, names::kAttnV,
-    names::kAttnQNorm, names::kAttnKNorm, names::kAttnOutput, names::kFfnNorm, names::kFfnGateInp,
-    names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps, names::kOutputNorm,
-    names::kOutput);
+constexpr auto kOmniTensorAliases =
+    Aliases(names::kTokenEmbd, names::kAttnNorm, names::kAttnQ, names::kAttnK, names::kAttnV,
+            names::kAttnQNorm, names::kAttnKNorm, names::kAttnOutput, names::kFfnNorm,
+            names::kFfnGateInp, names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps,
+            names::kOutputNorm, names::kOutput);
 
 constexpr std::array kOmniParams = {
     FromKey(kStageSlot, "context", "context_length", kInt),
@@ -437,13 +439,16 @@ constexpr std::array kOmniParams = {
     ParamRule{
         .key = "use_sliding_window", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "use_qk_norm", .type = kBool, .value = {.flag = true}, .optional = true},
-    ParamRule{.key = "decoder_sparse_step", .type = kInt, .value = {.integer = 1}, .optional = true},
+    ParamRule{
+        .key = "decoder_sparse_step", .type = kInt, .value = {.integer = 1}, .optional = true},
     ParamRule{.key = "shared_expert_intermediate_size",
               .type = kInt,
               .value = {.integer = 0},
               .optional = true},
     ParamRule{
         .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "rope.mrope_interleaved", .type = kBool, .value = {.flag = true}, .optional = true},
 };
 
 constexpr std::array kOmniKeyAliases = {
@@ -471,10 +476,6 @@ constexpr std::array kOmniKeyAliases = {
     KeyAlias{"rope_scaling.mrope_interleaved", "rope.mrope_interleaved"},
     KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
     KeyAlias{"rope_scaling.type", "rope.scaling.type"},
-};
-
-constexpr std::array kOmniRequirements = {
-    ScalarRequirement{.key = "rope.mrope_interleaved", .boolean = true},
 };
 
 constexpr std::array kOmniLists = {
@@ -592,7 +593,6 @@ constexpr std::array kOmniDialects = {
                   .tensor_aliases = kOmniTensorAliases,
                   .key_aliases = kOmniKeyAliases,
                   .auxiliary = kOmniAuxiliary,
-                  .requirements = kOmniRequirements,
                   .semantic = kHfSemantic,
                   .null_semantics = kOmniNulls,
                   .ignored_tensor_prefixes = kOmniIgnoredPrefixes,

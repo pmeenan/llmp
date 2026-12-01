@@ -2178,7 +2178,7 @@ TEST(ApiMediaRoutes, ImageGenerationRequestParsingAndAdjustment) {
   const std::string omni_body =
       R"({"model":"omni-model","prompt":"cat","negative_prompt":"blurry",)"
       R"("num_inference_steps":25,"true_cfg_scale":4.5,"seed":4242,)"
-      R"("background":"transparent","response_format":"b64_json"})";
+      R"("background":"opaque","response_format":"b64_json"})";
   auto parsed_omni = api::ParseImageGenerationRequest(omni_body);
   ASSERT_TRUE(parsed_omni.has_value()) << parsed_omni.error().message;
   EXPECT_EQ(parsed_omni->negative_prompt.value_or(""), "blurry");
@@ -2186,8 +2186,18 @@ TEST(ApiMediaRoutes, ImageGenerationRequestParsingAndAdjustment) {
   EXPECT_FLOAT_EQ(parsed_omni->guidance_scale, 4.5f);
   ASSERT_TRUE(parsed_omni->seed.has_value());
   EXPECT_EQ(*parsed_omni->seed, 4242U);
-  EXPECT_EQ(parsed_omni->background, "transparent");
+  EXPECT_EQ(parsed_omni->background, "opaque");
   EXPECT_EQ(parsed_omni->response_format, "b64_json");
+
+  // Unimplemented background=transparent and response_format=png must refuse honestly (D-128).
+  auto transparent_req = api::ParseImageGenerationRequest(
+      R"({"model":"omni-model","prompt":"cat","background":"transparent"})");
+  ASSERT_FALSE(transparent_req.has_value());
+  EXPECT_EQ(transparent_req.error().status, 400);
+  auto png_req = api::ParseImageGenerationRequest(
+      R"({"model":"omni-model","prompt":"cat","response_format":"png"})");
+  ASSERT_FALSE(png_req.has_value());
+  EXPECT_EQ(png_req.error().status, 400);
 
   // Ming-Image 4-channel RGBA PNG encoding and base64 round-trip header check
   std::vector<std::uint8_t> rgba_pixels(16 * 16 * 4, 128);
@@ -8059,8 +8069,7 @@ TEST(DecisionRecord, RendersJsonAsPythonJsonDumps) {
   // Overflowing float literal must not abort in PythonFloat.
   auto inf_doc = json::Parse(R"({"x": 1e999, "y": -1e999})");
   ASSERT_TRUE(inf_doc);
-  EXPECT_EQ(llmp::runtime::RenderPythonJson(inf_doc->root()),
-            R"({"x":Infinity,"y":-Infinity})");
+  EXPECT_EQ(llmp::runtime::RenderPythonJson(inf_doc->root()), R"({"x":Infinity,"y":-Infinity})");
 }
 
 TEST(DecisionRecord, RejectsNonFiniteSystemOneNumbersAndHandlesSingleChoiceConfidence) {
@@ -9136,8 +9145,7 @@ TEST(ApiMediaRoutes, VideoGuidanceScaleRefusedWhenNonDefault) {
   ASSERT_TRUE(ok_unit.has_value()) << ok_unit.error().message;
   EXPECT_FLOAT_EQ(ok_unit->guidance_scale, 1.0f);
 
-  auto ok_omitted =
-      api::ParseVideoJobRequest(R"({"model":"minimax-h3","prompt":"ocean waves"})");
+  auto ok_omitted = api::ParseVideoJobRequest(R"({"model":"minimax-h3","prompt":"ocean waves"})");
   ASSERT_TRUE(ok_omitted.has_value()) << ok_omitted.error().message;
 }
 
@@ -9228,8 +9236,8 @@ TEST(ApiMediaRoutes, MultipartTranscriptionPreservesEmbeddedBoundaryBytes) {
   mp_body.append(reinterpret_cast<const char*>(wav->data()), wav->size());
   mp_body += "\r\n--" + boundary + "--\r\n";
 
-  auto parsed = api::ParseAudioTranscriptionRequest(
-      mp_body, nullptr, "multipart/form-data; boundary=" + boundary);
+  auto parsed = api::ParseAudioTranscriptionRequest(mp_body, nullptr,
+                                                    "multipart/form-data; boundary=" + boundary);
   ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
   ASSERT_NE(parsed->audio, nullptr);
   ASSERT_EQ(parsed->audio->size(), wav->size());
@@ -9238,8 +9246,8 @@ TEST(ApiMediaRoutes, MultipartTranscriptionPreservesEmbeddedBoundaryBytes) {
 
 TEST_F(ServerTest, SpilledVideoDownloadRunsOffEventLoopAndServesConcurrentTraffic) {
   // Non-default guidance_scale is refused immediately with 400 on POST /v1/videos.
-  const std::string bad_gs = Exchange(PostPath(
-      "/v1/videos", R"({"model":"image","prompt":"river","guidance_scale":7.5})"));
+  const std::string bad_gs = Exchange(
+      PostPath("/v1/videos", R"({"model":"image","prompt":"river","guidance_scale":7.5})"));
   EXPECT_THAT(bad_gs, StartsWith("HTTP/1.1 400 "));
   EXPECT_THAT(bad_gs, HasSubstr("guidance_scale"));
 
@@ -9268,9 +9276,8 @@ TEST_F(ServerTest, SpilledVideoDownloadRunsOffEventLoopAndServesConcurrentTraffi
     content_resp = Exchange(
         std::format("GET /v1/videos/{}/content HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
   });
-  std::thread t_models([&] {
-    models_resp = Exchange("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-  });
+  std::thread t_models(
+      [&] { models_resp = Exchange("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"); });
   t_content.join();
   t_models.join();
 

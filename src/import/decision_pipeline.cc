@@ -3,16 +3,16 @@
 #include "import/decision_pipeline.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
-#include <fstream>
 #include <span>
 #include <string>
+#include <system_error>
 #include <variant>
 #include <vector>
 
 #include "base/sha256.h"
 #include "components/spatial.h"
+#include "import/files.h"
 #include "import/image_pipeline.h"
 #include "import/readers/safetensors.h"
 #include "model/image_pipeline.h"
@@ -42,13 +42,32 @@ bool HasDecisionHead(const std::filesystem::path& directory) {
 std::expected<Checkpoint, Error> ReadDecisionHead(const std::filesystem::path& directory) {
   // The release's own joint_schema_model.py decides the record and head
   // this mapping implements: only the script it was written from imports.
-  std::ifstream script(directory / "joint_schema_model.py", std::ios::binary);
-  if (!script) return Bad("the release holds no joint_schema_model.py", Rule::kFileType);
-  base::Sha256 hash;
-  std::array<char, 65536> buffer{};
-  while (script.read(buffer.data(), buffer.size()) || script.gcount() > 0)
-    hash.Update(std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(script.gcount()))));
-  const std::string digest = base::ToHex(hash.Finish());
+  const auto script_path = directory / "joint_schema_model.py";
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(script_path, ec);
+  if (ec == std::errc::no_such_file_or_directory ||
+      status.type() == std::filesystem::file_type::not_found) {
+    return Bad("the release holds no joint_schema_model.py", Rule::kFileType);
+  }
+  if (ec) {
+    return Bad("cannot stat joint_schema_model.py", Rule::kIo);
+  }
+  if (!ResolvesInside(directory, script_path)) {
+    return Bad("joint_schema_model.py resolves outside source directory", Rule::kEscape);
+  }
+  auto opened = OpenCheckpointFile(script_path, kNoItem);
+  if (!opened) {
+    return std::unexpected(opened.error());
+  }
+  if (opened->bytes > kMaxConfigBytes) {
+    return Bad("joint_schema_model.py exceeds size limit", Rule::kBounds);
+  }
+  std::string text(static_cast<std::size_t>(opened->bytes), '\0');
+  if (auto ok = ReadExactly(opened->fd.get(), 0, std::as_writable_bytes(std::span(text)), kNoItem);
+      !ok) {
+    return std::unexpected(ok.error());
+  }
+  const std::string digest = base::ToHex(base::Sha256().Update(text).Finish());
   std::string_view architecture;
   if (digest == spec::mappings::kClefScriptSha256)
     architecture = kArchitecture;
@@ -158,9 +177,8 @@ std::expected<DecisionPlan, Error> PlanDecisionPipeline(const Checkpoint& head,
   // Its stored spec: the decision spec, the head its second stage (as a
   // drafter's artifact stores its target beside it).
   plan->spec = *composition;
-  plan->mapping_architecture =
-      std::string(omni ? spec::mappings::kClefOmniDecisionArchitecture
-                       : spec::mappings::kClefDecisionArchitecture);
+  plan->mapping_architecture = std::string(omni ? spec::mappings::kClefOmniDecisionArchitecture
+                                                : spec::mappings::kClefDecisionArchitecture);
   plan->mapping_version = 1;
   return DecisionPlan{.head = std::move(*plan), .composition = std::move(*composition)};
 }

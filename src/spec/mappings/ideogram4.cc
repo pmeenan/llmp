@@ -617,7 +617,6 @@ constexpr std::array kTextAuxiliary{
                        "text positions are identical across axes, reducing to 1D NeoX RoPE"},
     AuxiliaryNamespace{"text_config.rope_parameters.mrope_section",
                        "text positions are identical across axes, reducing to 1D NeoX RoPE"},
-    AuxiliaryNamespace{"text_config.rope_parameters.rope_type", "default rotary scaling"},
 };
 constexpr std::array<std::string_view, 1> kTextNullKeys{"text_config.pad_token_id"};
 
@@ -733,12 +732,16 @@ constexpr std::array<ImageParamRule, 41> kParams{{
     {kImageVaeKind, "patch_size", kVae, {}, kVaePatch0},
 }};
 
-constexpr std::array<ImageRequirement, 6> kRequirements{{
+constexpr std::array<ImageRequirement, 7> kRequirements{{
     {.role = kText,
      .key = "text_config.attention_bias",
      .type = ValueType::kBool,
      .value = {.flag = false}},
     {.role = kText, .key = "text_config.hidden_act", .value = {.text = "silu"}},
+    {.role = kText,
+     .key = "text_config.rope_parameters.rope_type",
+     .value = {.text = "default"},
+     .optional = true},
     {.role = kVae, .key = "act_fn", .value = {.text = "silu"}},
     {.role = kVae,
      .key = "mid_block_add_attention",

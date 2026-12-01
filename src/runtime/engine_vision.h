@@ -113,9 +113,7 @@ struct VisionContract {
   // rows * width floats (main embeddings followed by each DeepStack slice).
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::uint32_t> deepstack_layers{};
-  std::uint64_t row_values() const {
-    return std::uint64_t{width} * (1 + deepstack_layers.size());
-  }
+  std::uint64_t row_values() const { return std::uint64_t{width} * (1 + deepstack_layers.size()); }
 };
 
 // The input contract, wrap texts and identity of `stage` (an encoder
@@ -196,8 +194,7 @@ base::Sha256Digest VideoFrameDigest(const VisionContract& contract,
 // A video span's media key (single frame or temporal pair of frames).
 base::Sha256Digest VideoSpanDigest(const VisionContract& contract,
                                    const base::Sha256Digest& content, bool bidirectional,
-                                   std::span<const std::uint64_t> indices,
-                                   chat::FittedSize fitted);
+                                   std::span<const std::uint64_t> indices, chat::FittedSize fitted);
 // The grid of a frame already at `width` x `height` (each side a multiple
 // of the input's align; no fit of its own).
 std::expected<EncoderGrid, std::string> FrameGridOf(const VisionContract& contract,
@@ -397,6 +394,10 @@ class VisionLlm final : public Llm {
     std::function<std::expected<engine::StagedGeometry, std::string>(std::span<const PipelineOwner>,
                                                                      EnginePipelineTyped::Results)>
         geometry;
+    std::function<void(std::uint32_t, bool, std::vector<memory::ReclaimCandidate>&)>
+        reclaim_candidates;
+    std::function<std::uint64_t(memory::ReclaimKind, std::uint64_t)> reclaim;
+    std::function<void()> drop_plans;
     std::vector<TypedExtent> extents;
     std::uint64_t images = 0, batches = 0, under_lease = 0, geometries_retired = 0;
   };

@@ -419,6 +419,13 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
           for (const auto& part : *parts) {
             if (const auto* tp = std::get_if<chat::TextPart>(&part)) {
               text_val.append(tp->text);
+            } else {
+              return std::unexpected(
+                  api::Error{.status = 400,
+                             .type = "invalid_request_error",
+                             .message = "system messages cannot contain non-text content parts",
+                             .param = "messages",
+                             .code = "unsupported_content_type"});
             }
           }
         }

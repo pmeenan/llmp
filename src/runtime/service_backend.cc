@@ -800,7 +800,7 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
   const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
   };
-  auto decided = decision->Decide(batch, records, go_on, &server_.request_memory());
+  auto decided = decision->Decide(batch, records, go_on, memory_.get());
   // The token stage's encoder refused for room (P1c: a record's images; its
   // page-in or a new geometry's install): the node's reclaim order frees
   // what it fell short and the batch runs again, as the chat route's
@@ -813,7 +813,7 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
          first = false) {
       const std::uint64_t needed = vision->encoder_bytes();
       if (server_.RelieveRefusedState(needed, kEncoderRefused) < needed) break;
-      decided = decision->Decide(batch, records, go_on, &server_.request_memory());
+      decided = decision->Decide(batch, records, go_on, memory_.get());
     }
   if (!decided) {
     std::optional<api::Error> hung;
@@ -822,12 +822,19 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
     for (const auto i : live) out[i] = std::unexpected(hung ? *hung : decided.error());
     return out;
   }
+  bool served = false;
   for (std::size_t k = 0; k < live.size(); ++k) {
     const auto i = live[k];
-    out[i] = exchanges[i]->Continue()
-                 ? Result(std::move((*decided)[k]))
-                 : Result(std::unexpected(
-                       Failure(499, "decision cancelled during execution", "cancelled")));
+    if (exchanges[i]->Continue()) {
+      out[i] = Result(std::move((*decided)[k]));
+      served = true;
+    } else {
+      out[i] =
+          Result(std::unexpected(Failure(499, "decision cancelled during execution", "cancelled")));
+    }
+  }
+  if (served && ladder_ != nullptr) {
+    ladder_->Served(m->name());
   }
   return out;
 }
@@ -972,6 +979,7 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
     for (const auto i : live) out[i] = std::unexpected(hung ? *hung : vectors.error());
     return out;
   }
+  bool served = false;
   for (std::size_t k = 0; k < live.size(); ++k) {
     const auto i = live[k];
     if (!exchanges[i]->Continue()) {
@@ -988,6 +996,10 @@ std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedB
       res.embeddings.push_back(std::move((*vectors)[start + j]));
     }
     out[i] = std::move(res);
+    served = true;
+  }
+  if (served && ladder_ != nullptr) {
+    ladder_->Served(m->name());
   }
   return out;
 }
@@ -1119,7 +1131,17 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
 
   std::filesystem::path temp_dir = config_.storage.spill;
   if (temp_dir.empty()) {
-    temp_dir = std::filesystem::temp_directory_path();
+    std::error_code ec;
+    temp_dir = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+      for (std::size_t i = 0; i < members; ++i) {
+        if (live[i]) {
+          out[i] =
+              std::unexpected(Failure(500, "cannot locate temporary directory for image export"));
+        }
+      }
+      return out;
+    }
   }
   std::random_device rd;
   std::mt19937_64 gen(rd());
@@ -1598,13 +1620,27 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   // Resolve cloned voices per request on the active model so a failing,
   // over-budget, or cancelled cloning request never fails healthy peers and
   // preserves its own HTTP status (400 / 413 / 499 / 500).
+  std::optional<api::Error> resolve_hung;
   std::erase_if(live, [&](std::size_t i) {
+    if (resolve_hung) {
+      out[i] = std::unexpected(*resolve_hung);
+      return true;
+    }
     auto resolved = speech->ResolveVoice(
         *prepared[i], [exchange = exchanges[i]] { return exchange->Continue(); }, memory_.get());
     if (resolved) return false;
+    if (server_.node().TakeHangCancelled()) {
+      resolve_hung = RecoverFromHang(*m, std::format("{}'s voice resolution", m->name()));
+      out[i] = std::unexpected(*resolve_hung);
+      return true;
+    }
     out[i] = std::unexpected(std::move(resolved.error()));
     return true;
   });
+  if (resolve_hung) {
+    for (const auto i : live) out[i] = std::unexpected(*resolve_hung);
+    return out;
+  }
   if (live.empty()) return out;
   std::vector<const FrameInput*> batch;
   for (const auto i : live) {
@@ -1677,6 +1713,7 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   // Held while the batch's audio is encoded (each member's waveform and its
   // encoding).
   std::vector<MemoryCharge> charges(live.size());
+  bool served = false;
   for (std::size_t k = 0; k < live.size(); ++k) {
     const auto i = live[k];
     if (!per_audio[k]) {
@@ -1701,18 +1738,32 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
     if (requests[i]->response_format == "pcm") {
       // 16-bit signed little-endian at the model's rate (OpenAI's pcm).
       std::vector<std::uint8_t> pcm(samples.size() * 2);
+      bool finite = true;
       for (std::size_t s = 0; s < samples.size(); ++s) {
+        if (!std::isfinite(samples[s])) {
+          finite = false;
+          break;
+        }
         const float x = std::clamp(samples[s], -1.0F, 1.0F);
         const auto v = static_cast<std::int16_t>(std::lrint(x * 32767.0F));
         pcm[2 * s] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) & 0xFFU);
         pcm[(2 * s) + 1] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) >> 8U);
       }
-      out[i] = std::move(pcm);
+      if (!finite) {
+        out[i] = std::unexpected(
+            Failure(500, "speech synthesis produced non-finite audio samples", "server_error"));
+      } else {
+        out[i] = std::move(pcm);
+      }
     } else {
       out[i] = api::EncodeAudioSpeechWav(samples, speech->sample_rate());
     }
+    if (out[i].has_value()) served = true;
     samples.clear();
     samples.shrink_to_fit();
+  }
+  if (served && ladder_ != nullptr) {
+    ladder_->Served(m->name());
   }
   server_.TouchActivity();
   return out;
@@ -1783,13 +1834,18 @@ NodeBackend::TranscribeAudioBatch(std::span<const api::AudioTranscriptionRequest
     std::optional<api::Error> hung;
     if (server_.node().TakeHangCancelled())
       hung = RecoverFromHang(*model, std::format("{}'s transcription request", model->name()));
+    bool served = false;
     for (std::size_t k = 0; k < live.size(); ++k) {
       const std::size_t i = live[k];
       if (!res[k] && hung && exchanges[i]->Continue()) {
         out[i] = std::unexpected(*hung);
       } else {
+        if (res[k].has_value()) served = true;
         out[i] = std::move(res[k]);
       }
+    }
+    if (served && ladder_ != nullptr) {
+      ladder_->Served(model->name());
     }
     server_.TouchActivity();
     return out;
@@ -1861,9 +1917,9 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
   if (auto* staged_video = dynamic_cast<StagedVideo*>(m); staged_video != nullptr) {
     if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f ||
         (request.guidance_scale != 1.0f && request.guidance_scale != 6.0f)) {
-      return std::unexpected(Failure(
-          400, "guidance_scale is not supported by this unguided video generation pipeline",
-          "unsupported_guidance_scale", "guidance_scale"));
+      return std::unexpected(
+          Failure(400, "guidance_scale is not supported by this unguided video generation pipeline",
+                  "unsupported_guidance_scale", "guidance_scale"));
     }
     if (request.adjusted_width == 0 || request.adjusted_height == 0 ||
         request.adjusted_width % 32U != 0 || request.adjusted_height % 32U != 0) {
@@ -1958,6 +2014,9 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
       }
       return std::unexpected(Failure(500, "video generation failed: " + ran.error()));
     }
+    if (ladder_ != nullptr) {
+      ladder_->Served(m->name());
+    }
     return std::move(result->mp4_bytes);
   }
   auto* video = dynamic_cast<Image*>(m);
@@ -2014,8 +2073,7 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     }
   } abandon{*video};
 
-  const bool explicit_steps =
-      request.num_inference_steps_set || request.num_inference_steps != 30U;
+  const bool explicit_steps = request.num_inference_steps_set || request.num_inference_steps != 30U;
   constexpr std::uint32_t kDefaultComponentVideoSteps = 8U;
   const std::uint32_t effective_steps =
       explicit_steps ? request.num_inference_steps : kDefaultComponentVideoSteps;
@@ -2104,11 +2162,31 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
   abandon.prepared = false;
 
   const auto rgb_path = output_dir / "video.rgb8";
-  const std::uint64_t expected_rgb =
-      std::uint64_t{request.adjusted_width} * request.adjusted_height * request.num_frames * 3ULL;
+  std::uint64_t wh = 0;
+  std::uint64_t pixels = 0;
+  std::uint64_t expected_rgb = 0;
+  std::uint64_t mp4_work = 0;
+  if (__builtin_mul_overflow(std::uint64_t{request.adjusted_width},
+                             std::uint64_t{request.adjusted_height}, &wh) ||
+      __builtin_mul_overflow(wh, std::uint64_t{request.num_frames}, &pixels) ||
+      __builtin_mul_overflow(pixels, std::uint64_t{3}, &expected_rgb) ||
+      expected_rgb > std::numeric_limits<std::size_t>::max() ||
+      expected_rgb > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
+      __builtin_add_overflow(expected_rgb, (expected_rgb / 2U) + 65536U, &mp4_work)) {
+    if (memory_ != nullptr) {
+      return std::unexpected(api::MemoryRefusal(*memory_, std::numeric_limits<std::uint64_t>::max(),
+                                                "generated video frame buffer"));
+    }
+    return std::unexpected(Failure(413, "generated video frame buffer size exceeds memory bounds",
+                                   "request_too_large"));
+  }
+  MemoryCharge video_charge;
+  if (memory_ != nullptr && !video_charge.Add(*memory_, mp4_work)) {
+    return std::unexpected(api::MemoryRefusal(*memory_, mp4_work, "generated video frame buffer"));
+  }
   std::ifstream in(rgb_path, std::ios::binary);
   if (!in) return std::unexpected(Failure(500, "cannot read generated video frame buffer"));
-  std::vector<std::uint8_t> rgb8(expected_rgb);
+  std::vector<std::uint8_t> rgb8(static_cast<std::size_t>(expected_rgb));
   in.read(reinterpret_cast<char*>(rgb8.data()), static_cast<std::streamsize>(expected_rgb));
   if (std::cmp_not_equal(in.gcount(), expected_rgb)) {
     return std::unexpected(Failure(500, "generated video frame buffer is truncated"));
@@ -2117,6 +2195,9 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
                                  request.num_frames, fps);
   if (!mp4) {
     return std::unexpected(Failure(500, "MP4 encoding failed: " + mp4.error()));
+  }
+  if (ladder_ != nullptr) {
+    ladder_->Served(m->name());
   }
   return std::move(*mp4);
 }

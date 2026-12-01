@@ -2112,6 +2112,9 @@ std::expected<std::vector<std::uint8_t>, std::string> EncodeWavPcm16(std::span<c
   WriteUint32Le(out, data_bytes);
 
   for (const float s : samples) {
+    if (!std::isfinite(s)) {
+      return Refused("WAV audio contains non-finite sample");
+    }
     const float clamped = std::clamp(s, -1.0f, 1.0f);
     const auto pcm =
         static_cast<std::int16_t>(std::clamp(std::lrint(clamped * 32767.0f), -32768L, 32767L));

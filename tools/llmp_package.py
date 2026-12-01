@@ -140,7 +140,43 @@ IN_TREE_UNITS = {
         "notice": "xxhash",
         "enters": "Fast in-memory, checkpoint, and spill integrity hashing, src/base/xxh3.{h,cc} (D-054, M3.5)",
     },
+    "flash-attention": {
+        "files": ("src/kernels/ggml/fa2_prefill_kernels.cu",),
+        "headers": (
+            "src/kernels/ggml/fa2_kernel_traits.h",
+            "src/kernels/ggml/fa2_mask.h",
+            "src/kernels/ggml/fa2_namespace_config.h",
+            "src/kernels/ggml/fa2_softmax.h",
+            "src/kernels/ggml/fa2_utils.h",
+        ),
+        "name": "FlashAttention-2 (vllm-project/flash-attention)",
+        "version": "9cd61de38763d712bb6ce56e2a02cc2bf718c89f",
+        "license": "BSD-3-Clause",
+        "copyright": "Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file (Tri Dao); "
+                     "Copyright (c) 2023-2024 Tri Dao",
+        "download": "https://github.com/vllm-project/flash-attention",
+        "notice": "flash-attention",
+        "enters": "FA2 prefill attention forward kernel and headers, src/kernels/ggml/fa2_prefill_kernels.cu and "
+                  "fa2_{kernel_traits,mask,namespace_config,softmax,utils}.h (XM2, src/kernels/ggml/fa2_source.json)",
+    },
 }
+
+# Copyright holders whose notices already ship via a core third_party/sources.lock.json component.
+# Any src/ file naming another third-party copyright holder must be covered by IN_TREE_UNITS (or
+# be an audited Apache-2.0 notice holder below) so its notice reaches THIRD-PARTY-NOTICES.
+CORE_LOCK_HOLDERS: dict[str, tuple[str, ...]] = {
+    "ggml": ("The ggml authors",),
+    "exllamav3": ("Turboderp",),
+    "ds4": ("The ds4.c authors", "Entrpi"),
+    "cutlass": ("NVIDIA CORPORATION & AFFILIATES",),
+    "googletest": ("Google Inc.",),
+    "tomlplusplus": ("Mark Gillard",),
+    "humming": ("humming",),
+    "stb": ("Sean Barrett",),
+    "libjpeg-turbo": ("D. R. Commander", "libjpeg-turbo", "Thomas G. Lane"),
+}
+# Third-party holders whose contributions enter only under Apache-2.0 (covered by LICENSE and NOTICE).
+APACHE_NOTICE_HOLDERS = ("Alibaba Cloud", "contributors to the vLLM project")
 
 
 class PackageError(Exception):
@@ -270,7 +306,26 @@ def license_pointer(expression: str) -> str:
     if re.search(r"(^|[ (])Unicode-3\.0([ )]|$)", expression):
         lines.append(" The Unicode License V3 text, with Unicode, Inc.'s copyright notice, is in")
         lines.append(" /usr/share/doc/llmp/THIRD-PARTY-NOTICES.")
+    tokens = [t for t in re.findall(r"[A-Za-z0-9.+-]+", re.sub(r"\bWITH\s+[A-Za-z0-9.-]+", "", expression))
+              if t not in ("AND", "OR", "WITH")]
+    handled = set(COMMON_LICENSES) | {"LicenseRef-NVIDIA-CUDA-EULA", "MIT", "Unicode-3.0"}
+    other = list(dict.fromkeys(t for t in tokens if t not in handled))
+    if other:
+        lines.append(f" The full license text and copyright notices for {', '.join(other)} are in")
+        lines.append(" /usr/share/doc/llmp/THIRD-PARTY-NOTICES.")
+    if not lines:
+        lines.append(" The full license text and copyright notices are in /usr/share/doc/llmp/THIRD-PARTY-NOTICES.")
     return "\n".join(lines)
+
+
+def extracted_licensing_infos(expressions) -> list[dict[str, str]]:
+    """SPDX 2.3 hasExtractedLicensingInfos entries for every LicenseRef-* in expressions."""
+    refs = sorted({ref for expr in expressions for ref in re.findall(r"LicenseRef-[A-Za-z0-9.-]+", expr)})
+    return [
+        {"licenseId": ref, "name": ref.removeprefix("LicenseRef-"),
+         "extractedText": "See /usr/share/doc/llmp/THIRD-PARTY-NOTICES, which reproduces its terms."}
+        for ref in refs
+    ]
 
 
 def shipped_units(provenance: dict, cuda: bool) -> list[tuple[str, dict]]:
@@ -302,8 +357,9 @@ def built_from(build: pathlib.Path, ninja: pathlib.Path) -> set[pathlib.Path]:
     return {(build / path).resolve() for path in result.stdout.split("\0") if path}
 
 
-# A header's license tag, split so that REUSE does not read this line as one.
+# A header's license and copyright tags, split so that REUSE does not read these lines as tags.
 _LICENSE_TAG = re.compile("SPDX-" + r"License-Identifier:\s*(.*?)\s*(?:\*/|-->)?\s*$")
+_COPYRIGHT_TAG = re.compile("SPDX-" + r"FileCopyrightText:\s*(.*?)\s*(?:\*/|-->)?\s*$")
 
 
 def license_text(path: pathlib.Path) -> str:
@@ -311,6 +367,26 @@ def license_text(path: pathlib.Path) -> str:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as e:
         raise PackageError(f"cannot read {path}: {e}") from None
+
+
+def header_holders(text: str) -> list[str]:
+    return [match[1].strip() for line in text.splitlines()[:headers.HEADER_LINES]
+            if (match := _COPYRIGHT_TAG.search(line)) and match[1].strip()]
+
+
+def declared_holders(path: pathlib.Path) -> list[str]:
+    """The copyright holders declared in path's header or adjacent sidecar."""
+    text = license_text(path)
+    if path.name.endswith(headers.SIDECAR):
+        return header_holders(text)
+    try:
+        style = headers.style_of(path.as_posix(), text.split("\n", 1)[0].encode())
+    except ValueError as e:
+        raise PackageError(str(e)) from None
+    if style is not None:
+        return header_holders(text)
+    sidecar = pathlib.Path(str(path) + headers.SIDECAR)
+    return header_holders(license_text(sidecar)) if sidecar.is_file() else []
 
 
 def header_license(path: pathlib.Path, text: str) -> str | None:
@@ -370,14 +446,19 @@ def check_in_tree_units(root: pathlib.Path = REPO) -> None:
     # Only core components count: an optional module's notices ship in the default profile alone (D-136:
     # FFmpeg's ISC, MIT and BSL-1.0 files), not in every profile that compiles the in-tree file.
     try:
-        recorded = {i for comp in srclib.load_lock(modules=[])["components"].values() if comp["tier"] == "core"
-                    for i in comp["license"]["expression"].split(" AND ")}
+        core_components = {cid: comp for cid, comp in srclib.load_lock(modules=[])["components"].items()
+                           if comp["tier"] == "core"}
     except srclib.SourceError as e:
         raise PackageError(str(e)) from None
+    recorded = {i for comp in core_components.values() for i in comp["license"]["expression"].split(" AND ")}
     recorded |= {i for unit in tomllib.loads(PROVENANCE.read_text())["units"].values() if unit["ships"]
                  for i in re.findall(r"[A-Za-z0-9.+-]+", unit["license"])}
-    unrecorded = ((srclib.CORE_LICENSES & recorded) | {"Apache-2.0"}) - {unit["license"]
-                                                                           for unit in IN_TREE_UNITS.values()}
+    unrecorded = (srclib.CORE_LICENSES & recorded) | {"Apache-2.0"}
+    core_holder_licenses: list[tuple[str, set[str]]] = [
+        (holder_key, set(core_components[cid]["license"]["expression"].split(" AND ")))
+        for cid, holders in CORE_LOCK_HOLDERS.items() if cid in core_components
+        for holder_key in holders
+    ]
     for path in sorted(listed):
         if pathlib.PurePosixPath(path).suffix not in TRANSLATION_UNITS or not (root / path).is_file():
             raise PackageError(f"IN_TREE_UNITS lists {path}, which is not a translation unit in the repository, "
@@ -390,11 +471,27 @@ def check_in_tree_units(root: pathlib.Path = REPO) -> None:
         rel = path.relative_to(root).as_posix()
         declared = declared_license(path)
         ids = set(re.findall(r"[A-Za-z0-9.+-]+", declared or "")) - {"AND", "OR", "WITH"}
-        if (not ids or not ids <= unrecorded) and rel not in allowed:
+        if rel in allowed:
+            if not ids:
+                raise PackageError(f"{rel} declares no license")
+            continue
+        if not ids or not ids <= unrecorded:
             raise PackageError(f"{rel} declares {declared or 'no license'}, beyond the core's licenses (D-017, "
                                "D-091), recorded only in IN_TREE_UNITS or declared by no source-lock component "
                                "or shipped platform unit, and no IN_TREE_UNITS entry lists it (its license and "
                                "notice would not reach the package)")
+        third_party_ids = ids - {"Apache-2.0"}
+        for holder in declared_holders(path):
+            if "llmpalooza contributors" in holder.lower():
+                continue
+            if "Apache-2.0" in ids and any(h in holder for h in APACHE_NOTICE_HOLDERS):
+                continue
+            if any(key in holder and (comp_ids & (third_party_ids or ids))
+                   for key, comp_ids in core_holder_licenses):
+                continue
+            raise PackageError(f"{rel} names third-party copyright holder {holder!r} not covered by any core "
+                               f"source-lock component for {declared}, and no IN_TREE_UNITS entry lists it "
+                               "(its notice would not reach the package)")
 
 
 def in_tree_units(inputs: set[pathlib.Path]) -> list[tuple[str, dict]]:
@@ -607,13 +704,9 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
         "creationInfo": {"created": created, "creators": ["Tool: llmpalooza tools/llmp_package.py"]},
         "packages": packages, "relationships": relationships,
     }
-    refs = sorted({ref for unit in (u for _, u in units) for ref in re.findall(r"LicenseRef-[A-Za-z0-9.-]+",
-                                                                                 unit["license"])})
-    if refs:
-        sbom["hasExtractedLicensingInfos"] = [
-            {"licenseId": ref, "name": ref.removeprefix("LicenseRef-"),
-             "extractedText": "See /usr/share/doc/llmp/THIRD-PARTY-NOTICES, which reproduces its terms."}
-            for ref in refs]
+    extracted = extracted_licensing_infos(distinct)
+    if extracted:
+        sbom["hasExtractedLicensingInfos"] = extracted
     (out / "llmp.spdx.json").write_text(json.dumps(sbom, indent=2) + "\n")
 
     control = {"package": PACKAGE, "version": version["debian"], "architecture": arch,
