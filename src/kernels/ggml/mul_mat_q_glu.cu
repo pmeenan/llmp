@@ -28,15 +28,12 @@ namespace {
 constexpr bool kFallback = false;
 constexpr ggml_prec kPrec = GGML_PREC_Q8;  // the pair quantizes its activations to Q8_1
 
-// The launch the pair's gate product takes: for IQ2_XXS (the community
-// GGUF's gate/up experts) patch 0021's occupancy-two J64 product, for
-// IQ2_XS (UD-Q2_K_XL's) GGML's ordinary J128 product.
+// All Q8_1-activation GLU pair products use occupancy-two J64 on GB10:
+// <= 48 KiB SMEM (including staged Q8_1 prequant write-back) and <= 128 regs.
 template <ggml_type kType>
-constexpr int kJOf = kType == GGML_TYPE_IQ2_XXS ? 64 : 128;
+constexpr int kJOf = 64;
 template <ggml_type kType>
-constexpr int kOccupancyOf =
-    kType == GGML_TYPE_IQ2_XXS ? 2
-                               : ggml_cuda_mmq_get_occupancy(kType, kJOf<kType>, kFallback, kPrec);
+constexpr int kOccupancyOf = 2;
 
 template <ggml_type kType, bool kQ8, int kJ = kJOf<kType>>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
@@ -45,10 +42,11 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
                             const int32_t* __restrict__ ids_dst,
                             const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
                             float* __restrict__ dst, const float* __restrict__ gate,
-                            const float limit, const uint3 blocks_per_ne00, const int nrows_x,
-                            const int stride_row_x, const int ncols_y, const int stride_col_dst,
-                            const uint3 channel_ratio, const int stride_channel_x,
-                            void* __restrict__ q8, const int q8_ncols) {
+                            const ggml_glu_op glu_op, const float limit,
+                            const uint3 blocks_per_ne00, const int nrows_x, const int stride_row_x,
+                            const int ncols_y, const int stride_col_dst, const uint3 channel_ratio,
+                            const int stride_channel_x, void* __restrict__ q8, const int q8_ncols,
+                            const int q8_layout) {
 #if defined(TURING_MMA_AVAILABLE)
   constexpr int warp_size = ggml_cuda_get_physical_warp_size();
   constexpr int nwarps = ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec) / warp_size;
@@ -153,8 +151,8 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
         }
         const int i = i0 + n * tile_C::I + tile_C::get_i(l);
         const int k = ids_dst_shared[j] * stride_col_dst + i;
-        const float a = ggml_cuda_op_swiglu_clamp_single(
-            gate[k], sum[(j0 / tile_C::J + n) * tile_C::ne + l], limit);
+        const float a = ggml_cuda_op_glu_single(
+            glu_op, gate[k], sum[(j0 / tile_C::J + n) * tile_C::ne + l], limit);
         if constexpr (kQ8) {
           stage[(j * ld) + i] = a;
         } else {
@@ -164,58 +162,110 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
     }
   }
   if constexpr (kQ8) {
-    // quantize.cu's quantize_mmq_q8_1<D2S6, false> of each activation
-    // column, written at its sorted (compact) column: each half warp takes
-    // 64 consecutive values, four per lane, as the quantizer's lanes do.
+    // quantize.cu's quantize_mmq_q8_1 of each activation column, written at
+    // its sorted (compact) column: D2S6 (q8_layout == 0, half-warp 64-val
+    // scale / 16-val sum), D4 (q8_layout == 1, quarter-warp 32-val scale), or
+    // DS4 (q8_layout == 2, quarter-warp 32-val scale + sum).
     __syncthreads();
     block_q8_1_mmq* q8_blocks = static_cast<block_q8_1_mmq*>(q8);
     const int lane = static_cast<int>(threadIdx.x);
-    const int half = lane / 16;
-    constexpr int chunks = I / 64;
-    // Every pass covers whole half warps of real (column, chunk) units: no
-    // pass reaches past the tile's kJ staged columns.
-    static_assert((kJ * chunks) % (nwarps * 2) == 0);
-    for (int base = 0; base < kJ * chunks; base += nwarps * 2) {
-      const int u = base + (static_cast<int>(threadIdx.y) * 2) + half;
-      const int j = u / chunks;
-      const int i = ((u % chunks) * 64) + ((lane % 16) * 4);
-      const bool active = j <= tile_y_max_j;
-      const float4 xi = active ? *reinterpret_cast<const float4*>(stage + (j * ld) + i)
-                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      float amax = fabsf(xi.x);
-      amax = fmaxf(amax, fabsf(xi.y));
-      amax = fmaxf(amax, fabsf(xi.z));
-      amax = fmaxf(amax, fabsf(xi.w));
+    if (q8_layout == 0) {
+      const int half = lane / 16;
+      constexpr int chunks = I / 64;
+      static_assert((kJ * chunks) % (nwarps * 2) == 0);
+      for (int base = 0; base < kJ * chunks; base += nwarps * 2) {
+        const int u = base + (static_cast<int>(threadIdx.y) * 2) + half;
+        const int j = u / chunks;
+        const int i = ((u % chunks) * 64) + ((lane % 16) * 4);
+        const bool active = j <= tile_y_max_j;
+        const float4 xi = active ? *reinterpret_cast<const float4*>(stage + (j * ld) + i)
+                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float amax = fabsf(xi.x);
+        amax = fmaxf(amax, fabsf(xi.y));
+        amax = fmaxf(amax, fabsf(xi.z));
+        amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
-      for (int offset = 64 / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-      }
-      const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-      char4 q;
-      q.x = roundf(xi.x * d_inv);
-      q.y = roundf(xi.y * d_inv);
-      q.z = roundf(xi.z * d_inv);
-      q.w = roundf(xi.w * d_inv);
-      const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
-      // The correction sum from the quantized values, d * sum(q), as
-      // upstream's quantizer builds it since llama.cpp v0.9.0 (8fc037672).
-      int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+        for (int offset = 64 / 8; offset > 0; offset >>= 1) {
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        }
+        const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        char4 q;
+        q.x = roundf(xi.x * d_inv);
+        q.y = roundf(xi.y * d_inv);
+        q.z = roundf(xi.z * d_inv);
+        q.w = roundf(xi.w * d_inv);
+        const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
 #pragma unroll
-      for (int offset = 16 / 8; offset > 0; offset >>= 1) {
-        sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+        for (int offset = 16 / 8; offset > 0; offset >>= 1) {
+          sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+        }
+        const float s = d * float(sum_q);
+        if (active) {
+          const int feature = (it * I) + i;
+          const int k_block = feature / QK8_1_MMQ;
+          const int iqs = feature % QK8_1_MMQ;
+          const int64_t ib = (static_cast<int64_t>(k_block) * q8_ncols) + col_low + j;
+          char4* yqs4 = reinterpret_cast<char4*>(q8_blocks[ib].qs);
+          yqs4[iqs / 4] = q;
+          if (iqs % 16 == 0 && iqs < 96) {
+            q8_blocks[ib].d2s6[2 + (iqs / 16)] = s;
+            if (iqs % 64 == 0) {
+              q8_blocks[ib].d2s6[iqs / 64] = d;
+            }
+          }
+        }
       }
-      const float s = d * float(sum_q);
-      if (active) {
-        const int feature = (it * I) + i;
-        const int k_block = feature / QK8_1_MMQ;
-        const int iqs = feature % QK8_1_MMQ;
-        const int64_t ib = (static_cast<int64_t>(k_block) * q8_ncols) + col_low + j;
-        char4* yqs4 = reinterpret_cast<char4*>(q8_blocks[ib].qs);
-        yqs4[iqs / 4] = q;
-        if (iqs % 16 == 0 && iqs < 96) {
-          q8_blocks[ib].d2s6[2 + (iqs / 16)] = s;
-          if (iqs % 64 == 0) {
-            q8_blocks[ib].d2s6[iqs / 64] = d;
+    } else {
+      const int quarter = lane / 8;
+      const int lane_in_q = lane & 7;
+      constexpr int chunks = I / 32;
+      static_assert((kJ * chunks) % (nwarps * 4) == 0);
+      const bool write_ds4 = q8_layout == 2;
+      for (int base = 0; base < kJ * chunks; base += nwarps * 4) {
+        const int u = base + (static_cast<int>(threadIdx.y) * 4) + quarter;
+        const int j = u / chunks;
+        const int i = ((u % chunks) * 32) + (lane_in_q * 4);
+        const bool active = j <= tile_y_max_j;
+        const float4 xi = active ? *reinterpret_cast<const float4*>(stage + (j * ld) + i)
+                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float amax = fabsf(xi.x);
+        amax = fmaxf(amax, fabsf(xi.y));
+        amax = fmaxf(amax, fabsf(xi.z));
+        amax = fmaxf(amax, fabsf(xi.w));
+#pragma unroll
+        for (int offset = 32 / 8; offset > 0; offset >>= 1) {
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        }
+        const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        char4 q;
+        q.x = roundf(xi.x * d_inv);
+        q.y = roundf(xi.y * d_inv);
+        q.z = roundf(xi.z * d_inv);
+        q.w = roundf(xi.w * d_inv);
+        const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
+        float s = 0.0f;
+        if (write_ds4) {
+          int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+          for (int offset = 32 / 8; offset > 0; offset >>= 1) {
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+          }
+          s = d * float(sum_q);
+        }
+        if (active) {
+          const int feature = (it * I) + i;
+          const int k_block = feature / QK8_1_MMQ;
+          const int iqs = feature % QK8_1_MMQ;
+          const int64_t ib = (static_cast<int64_t>(k_block) * q8_ncols) + col_low + j;
+          char4* yqs4 = reinterpret_cast<char4*>(q8_blocks[ib].qs);
+          yqs4[iqs / 4] = q;
+          if (iqs % 32 == 0) {
+            if (write_ds4) {
+              q8_blocks[ib].ds4[iqs / 32] = make_half2(d, s);
+            } else {
+              q8_blocks[ib].d4[iqs / 32] = d;
+            }
           }
         }
       }
@@ -224,21 +274,21 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
   GGML_UNUSED(tile_x_max_i);
 
 #else
-  GGML_UNUSED_VARS(x, y, ids_dst, tile_spec, dst, gate, limit, blocks_per_ne00, nrows_x,
+  GGML_UNUSED_VARS(x, y, ids_dst, tile_spec, dst, gate, glu_op, limit, blocks_per_ne00, nrows_x,
                    stride_row_x, ncols_y, stride_col_dst, channel_ratio, stride_channel_x, q8,
-                   q8_ncols);
+                   q8_ncols, q8_layout);
   NO_DEVICE_CODE;
 #endif  // defined(TURING_MMA_AVAILABLE)
 }
 
 template <ggml_type kType, bool kQ8>
 cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const float* gate,
-                   float limit, void* q8, cudaStream_t stream) {
+                   ggml_glu_op glu_op, float limit, void* q8, int q8_layout, cudaStream_t stream) {
   constexpr int kJ = kJOf<kType>;
   static_cast<void>(ctx);  // the caller's pool holds the tile list
   const int device = ggml_cuda_get_device();
   const int cc = ggml_cuda_info().devices[device].cc;
-  // IQ2 gate/up experts over a prefill chunk of kDsv4StagePairMinRows to
+  // Compact Q8_1 gate/up experts over a prefill chunk of kDsv4StagePairMinRows to
   // kDsv4StageMaxRows tokens (the caller checks the tokens; here the routed
   // rows), over upstream's tile list built for kJ.
   if (cc != GGML_CUDA_CC_DGX_SPARK || args.type_x != kType || args.ncols_x < 256 ||
@@ -246,24 +296,27 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
       args.ncols_dst < kDsv4StagePairMinRows ||
       args.ncols_dst > static_cast<int64_t>(kDsv4StageMaxRows) * args.nchannels_x ||
       args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 64 ||
-      args.nchannels_x > 256 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
+      args.nchannels_x > 1024 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
       args.nsamples_y != 1 || args.ids_dst == nullptr || args.tile_spec == nullptr ||
       args.J_best != kJ || args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x ||
-      args.ntj > 65535) {
+      args.ntj > 65535 || (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) ||
+      (kQ8 && (q8_layout < 0 || q8_layout > 2))) {
     return cudaErrorInvalidValue;
   }
   const int warp_size = ggml_cuda_info().devices[device].warp_size;
   const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(kType, kJ, kFallback, cc, kPrec);
   const int nwarps = config.nthreads / warp_size;
-  const size_t nbytes_shared = mmq_get_nbytes_shared(config, cc);
+  const size_t mmq_shared = mmq_get_nbytes_shared(config, cc);
   const dim3 block_dims(static_cast<unsigned>(warp_size), static_cast<unsigned>(nwarps), 1);
   // The quantizing write-back stages kJ columns of I + 4 floats over the
-  // tiles, after the column ids: they must fit the kernel's shared memory.
+  // tiles, after the column ids: size dynamic SMEM to the max of the MMA tiles
+  // and the staged write-back (both <= 48 KiB at kJ = 64 for 2 CTAs/SM).
   const size_t staged =
       static_cast<size_t>(kJ) * (sizeof(int) + (static_cast<size_t>(config.I + 4) * sizeof(float)));
-  if (kQ8 != (q8 != nullptr) || (kQ8 && staged > nbytes_shared)) {
+  if (kQ8 != (q8 != nullptr)) {
     return cudaErrorInvalidValue;
   }
+  const size_t nbytes_shared = kQ8 && staged > mmq_shared ? staged : mmq_shared;
   CUDA_SET_SHARED_MEMORY_LIMIT((Iq2PairGluUpKernel<kType, kQ8>), static_cast<int>(nbytes_shared));
   const auto nty = static_cast<unsigned>((args.nrows_x + config.I - 1) / config.I);
   const uint3 blocks_per_ne00_fd =
@@ -274,10 +327,10 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   // its expert's row tiles read it.
   const dim3 grid(nty, static_cast<unsigned>(args.ntj), 1);
   Iq2PairGluUpKernel<kType, kQ8><<<grid, block_dims, nbytes_shared, stream>>>(
-      args.x, args.y, args.ids_dst, args.tile_spec, args.dst, gate, limit, blocks_per_ne00_fd,
-      static_cast<int>(args.nrows_x), static_cast<int>(args.stride_row_x),
+      args.x, args.y, args.ids_dst, args.tile_spec, args.dst, gate, glu_op, limit,
+      blocks_per_ne00_fd, static_cast<int>(args.nrows_x), static_cast<int>(args.stride_row_x),
       static_cast<int>(args.ncols_y), static_cast<int>(args.nrows_dst), channel_ratio_fd,
-      static_cast<int>(args.stride_channel_x), q8, static_cast<int>(args.ncols_y));
+      static_cast<int>(args.stride_channel_x), q8, static_cast<int>(args.ncols_y), q8_layout);
   return cudaGetLastError();
 }
 
@@ -658,7 +711,7 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
       args.ncols_dst < kDsv4StagePairMinRows ||
       args.ncols_dst > static_cast<int64_t>(kDsv4StageMaxRows) * args.nchannels_x ||
       args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 32 ||
-      args.nchannels_x > 256 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
+      args.nchannels_x > 1024 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
       args.nsamples_y != 1 || args.ids_dst == nullptr || args.tile_spec == nullptr ||
       args.J_best != kJ || args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x ||
       args.ntj > 65535 || (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP)) {
@@ -691,16 +744,31 @@ cudaError_t LaunchMxfp4Glu(ggml_backend_cuda_context& ctx, const mmq_args& args,
 }  // namespace
 
 cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& args,
-                               const float* gate, float limit, void* q8, cudaStream_t stream) {
-  // The quantizing write-back is the IQ2_XXS pair's alone (validate_ext.h
-  // MulMatIdQCompactPrequantFits).
+                               const float* gate, ggml_glu_op glu_op, float limit, void* q8,
+                               int q8_layout, cudaStream_t stream) {
+  auto launch = [&]<ggml_type kType>() {
+    return q8 != nullptr ? Launch<kType, true>(ctx, args, gate, glu_op, limit, q8, q8_layout,
+                                               stream)
+                         : Launch<kType, false>(ctx, args, gate, glu_op, limit, q8, q8_layout,
+                                                stream);
+  };
   switch (args.type_x) {
     case GGML_TYPE_IQ2_XXS:
-      return q8 != nullptr ? Launch<GGML_TYPE_IQ2_XXS, true>(ctx, args, gate, limit, q8, stream)
-                           : Launch<GGML_TYPE_IQ2_XXS, false>(ctx, args, gate, limit, q8, stream);
+      return launch.template operator()<GGML_TYPE_IQ2_XXS>();
     case GGML_TYPE_IQ2_XS:
-      return q8 != nullptr ? cudaErrorInvalidValue
-                           : Launch<GGML_TYPE_IQ2_XS, false>(ctx, args, gate, limit, q8, stream);
+      return launch.template operator()<GGML_TYPE_IQ2_XS>();
+    case GGML_TYPE_IQ2_S:
+      return launch.template operator()<GGML_TYPE_IQ2_S>();
+    case GGML_TYPE_IQ3_XXS:
+      return launch.template operator()<GGML_TYPE_IQ3_XXS>();
+    case GGML_TYPE_IQ3_S:
+      return launch.template operator()<GGML_TYPE_IQ3_S>();
+    case GGML_TYPE_Q2_K:
+      return launch.template operator()<GGML_TYPE_Q2_K>();
+    case GGML_TYPE_Q3_K:
+      return launch.template operator()<GGML_TYPE_Q3_K>();
+    case GGML_TYPE_Q4_K:
+      return launch.template operator()<GGML_TYPE_Q4_K>();
     default:
       return cudaErrorInvalidValue;
   }

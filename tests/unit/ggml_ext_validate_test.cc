@@ -568,15 +568,21 @@ TEST_F(GgmlExtValidateTest, Iq2OccupancyTwoPairsKeepTheMeasuredGeometryAndOrigin
     EXPECT_TRUE(kg::IsMulMatIdQPairIq2Occ2(a, b)) << tokens;
   }
   EXPECT_TRUE(kg::IsMulMatIdQPairGluPair(first, second));
-  // UD-Q2_K_XL's IQ2_XS gate/up experts write the activation too, over
-  // GGML's ordinary J128 launch (the occupancy-two one is IQ2_XXS's).
-  {
-    const auto [a, b] = pair(GGML_TYPE_IQ2_XS, 4096, 2048, 256, 6, 2947);
+  // IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, Q4_K gate/up experts write the
+  // activation too, up to 1024 experts (the occupancy-two IQ2_XXS-only
+  // IsMulMatIdQPairIq2Occ2 remains IQ2_XXS-specific).
+  for (const auto& [a, b] : {pair(GGML_TYPE_IQ2_XS, 4096, 2048, 256, 6, 2947),
+                             pair(GGML_TYPE_IQ2_S, 2560, 640, 512, 8, 512),
+                             pair(GGML_TYPE_IQ3_XXS, 4096, 2048, 512, 8, 512),
+                             pair(GGML_TYPE_IQ3_S, 2560, 640, 512, 8, 512),
+                             pair(GGML_TYPE_Q2_K, 4096, 2048, 256, 6, 512),
+                             pair(GGML_TYPE_Q3_K, 2048, 1536, 128, 6, 512),
+                             pair(GGML_TYPE_Q4_K, 2048, 1536, 64, 4, 512)}) {
     EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(a, b));
     EXPECT_TRUE(kg::IsMulMatIdQPairGluPair(a, b));
   }
-  for (const auto& [a, b] : {pair(GGML_TYPE_IQ2_S, 4096, 2048, 256, 6, 4096),
-                             pair(GGML_TYPE_IQ3_XXS, 4096, 2048, 256, 6, 4096),
+  for (const auto& [a, b] : {pair(GGML_TYPE_Q8_0, 4096, 2048, 256, 6, 4096),
+                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 1025, 6, 4096),
                              pair(GGML_TYPE_IQ2_XXS, 3000, 2048, 256, 6, 4096),
                              pair(GGML_TYPE_IQ2_XXS, 4096, 3000, 256, 6, 4096),
                              pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 6, 255),

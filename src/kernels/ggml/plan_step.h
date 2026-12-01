@@ -230,6 +230,8 @@ inline constexpr std::string_view kMulMatIdQCompact = "llmp.mul_mat_id.mmq_compa
 inline constexpr std::string_view kMulMatIdQPairCompact = "llmp.mul_mat_id.mmq_pair_compact";
 inline constexpr std::string_view kMulMatIdQPairGlu = "llmp.mul_mat_id.mmq_pair_glu";
 inline constexpr std::string_view kMulMatIdQPairGluQ8 = "llmp.mul_mat_id.mmq_pair_glu_q8";
+inline constexpr std::string_view kMulMatIdQPairGluQ8D4 = "llmp.mul_mat_id.mmq_pair_glu_q8_d4";
+inline constexpr std::string_view kMulMatIdQPairGluQ8Ds4 = "llmp.mul_mat_id.mmq_pair_glu_q8_ds4";
 inline constexpr std::string_view kMulMatIdQCompactRelu2Q8 = "llmp.mul_mat_id.mmq_compact_relu2_q8";
 inline constexpr std::string_view kMulMatIdQCompactPrequant =
     "llmp.mul_mat_id.mmq_compact_prequant";

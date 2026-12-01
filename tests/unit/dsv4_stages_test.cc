@@ -1076,17 +1076,17 @@ TEST_F(Dsv4StagesTest, TheIq2PairWritesItsActivationAndTheDownProductsInputExact
     auto* up = Place(ggml_mul_mat_id(c(), up_w, x, routes));
     auto* glu = Place(ggml_swiglu_clamp(c(), gate, up, limit));
     auto* down = Place(ggml_mul_mat_id(c(), down_w, glu, routes));
-    // IQ2_XXS: the occupancy-two J64 pair and the quantizing write-back;
-    // IQ2_XS: GGML's J128 compact pair and the F32 write-back alone.
+    // Both IQ2_XXS and IQ2_XS now use the occupancy-two J64 pair and support
+    // the D2S6 quantizing write-back into Q2_K down.
     const bool occ2 = kPairType == GGML_TYPE_IQ2_XXS;
     EXPECT_EQ(kg::IsMulMatIdQPairIq2Occ2(up, gate), occ2);
     ASSERT_TRUE(kg::IsMulMatIdQPairGluPair(up, gate));
     ASSERT_TRUE(kg::MulMatIdQPairGluFits(up, gate, glu));
-    ASSERT_EQ(kg::MulMatIdQCompactPrequantFits(down, glu), occ2);
+    ASSERT_TRUE(kg::MulMatIdQCompactPrequantFits(down, glu));
     ASSERT_TRUE(kg::CheckMulMatIdQPairGlu(up, gate, glu).has_value());
-    ASSERT_EQ(kg::CheckMulMatIdQCompactPrequant(down).has_value(), occ2);
+    ASSERT_TRUE(kg::CheckMulMatIdQCompactPrequant(down).has_value());
 
-    // The ordinary compact plan: the occupancy-two pair, the activation, the
+    // The ordinary compact plan: the pair, the activation, the
     // down product with its own quantization.
     Launched(kg::MulMatIdQPair(launch(), gate, up, true), "compact pair");
     Launched(kg::SwiGluClamp(launch(), glu), "SwiGLU clamp");
@@ -1107,21 +1107,17 @@ TEST_F(Dsv4StagesTest, TheIq2PairWritesItsActivationAndTheDownProductsInputExact
     ExpectSameBytes(Download(gate), want_gate, "gate beside the write-back");
     ExpectSameBytes(Download(glu), want_glu, "activation write-back");
 
-    if (occ2) {
-      Poison(glu);
-      Poison(down);
-      launch().ResetScratchPeak();
-      Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu), "quantizing write-back");
-      EXPECT_LE(launch().scratch_peak().value(), *pair_scratch);
-      const auto down_scratch = kg::PlanMulMatIdQCompact(launch(), down);
-      ASSERT_TRUE(down_scratch.has_value());
-      launch().ResetScratchPeak();
-      Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequantized down");
-      EXPECT_LE(launch().scratch_peak().value(), *down_scratch);
-      ExpectSameBytes(Download(down), want_down, "down over the quantizing write-back");
-    } else {
-      EXPECT_FALSE(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu).has_value());
-    }
+    Poison(glu);
+    Poison(down);
+    launch().ResetScratchPeak();
+    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu), "quantizing write-back");
+    EXPECT_LE(launch().scratch_peak().value(), *pair_scratch);
+    const auto down_scratch = kg::PlanMulMatIdQCompact(launch(), down);
+    ASSERT_TRUE(down_scratch.has_value());
+    launch().ResetScratchPeak();
+    Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequantized down");
+    EXPECT_LE(launch().scratch_peak().value(), *down_scratch);
+    ExpectSameBytes(Download(down), want_down, "down over the quantizing write-back");
 
     // An activation over the pair's operands is refused before any launch.
     auto alias = *glu;
@@ -1366,11 +1362,106 @@ TEST_F(Dsv4StagesTest, Mxfp4AndNvfp4ExpertPairAndGluWriteBackMatchSeparateProduc
   }
 }
 
+TEST_F(Dsv4StagesTest, ExtendedGluPairAndPrequantMatchSeparateProducts) {
+  if (ComputeCapability() != 1210) {
+    GTEST_SKIP() << "the compact GLU pair kernels target the GB10";
+  }
+  struct Case {
+    ggml_type up_type;
+    ggml_type down_type;
+    std::int64_t experts;
+    std::int64_t k_in;
+    std::int64_t n_mid;
+    kg::PairGluQ8Layout layout;
+    std::size_t up_scale_a;
+    std::size_t up_scale_b;
+    std::size_t down_scale_a;
+    std::size_t down_scale_b;
+  };
+  constexpr std::size_t kNoSecond = ~std::size_t{0};
+  const std::vector<Case> cases = {
+      {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 512, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond, 0,
+       kNoSecond},
+      {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, 512, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond,
+       0, kNoSecond},
+      {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, 64, 512, 512, kg::PairGluQ8Layout::kD4, 0, kNoSecond, 0,
+       kNoSecond},
+      {GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, 64, 512, 512, kg::PairGluQ8Layout::kD4, 108, kNoSecond, 108,
+       kNoSecond},
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 64, 512, 512, kg::PairGluQ8Layout::kDS4, 0, 2, 0, 2},
+      {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 64, 512, 512, kg::PairGluQ8Layout::kD4, 0, 2, 208,
+       kNoSecond},
+  };
+  constexpr std::int64_t kUsed = 6;
+  constexpr std::int64_t kTokens = kg::kDsv4StagePairMinRows;
+  auto make_blocks = [](ggml_type type, std::int64_t k, std::int64_t rows, std::uint64_t seed,
+                        std::size_t sa, std::size_t sb, float scale) {
+    return sb == kNoSecond ? RandomBlocks(type, k, rows, seed, {sa}, scale)
+                           : RandomBlocks(type, k, rows, seed, {sa, sb}, scale);
+  };
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    const auto seed = static_cast<std::uint32_t>(700 + (ci * 10));
+    auto* gate_w =
+        Place(ggml_new_tensor_3d(c(), tc.up_type, tc.k_in, tc.n_mid, tc.experts),
+              make_blocks(tc.up_type, tc.k_in, tc.n_mid * tc.experts, seed, tc.up_scale_a,
+                          tc.up_scale_b, 1.0f / 1024));
+    auto* up_w =
+        Place(ggml_new_tensor_3d(c(), tc.up_type, tc.k_in, tc.n_mid, tc.experts),
+              make_blocks(tc.up_type, tc.k_in, tc.n_mid * tc.experts, seed + 1, tc.up_scale_a,
+                          tc.up_scale_b, 1.0f / 1024));
+    auto* down_w =
+        Place(ggml_new_tensor_3d(c(), tc.down_type, tc.n_mid, tc.k_in, tc.experts),
+              make_blocks(tc.down_type, tc.n_mid, tc.k_in * tc.experts, seed + 2, tc.down_scale_a,
+                          tc.down_scale_b, 1.0f / 2048));
+    auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.k_in, 1, kTokens),
+                    Normal(seed + 3, N(tc.k_in * kTokens)));
+    std::vector<std::int32_t> ids;
+    std::mt19937 random(seed + 4);  // NOLINT(bugprone-random-generator-seed): reproducible
+    std::vector<std::int32_t> experts(N(tc.experts));
+    std::ranges::iota(experts, 0);
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      std::shuffle(experts.begin(), experts.end(), random);
+      ids.insert(ids.end(), experts.begin(), experts.begin() + kUsed);
+    }
+    auto* routes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+    auto* gate = Place(ggml_mul_mat_id(c(), gate_w, x, routes));
+    auto* up = Place(ggml_mul_mat_id(c(), up_w, x, routes));
+    auto* glu = Place(ggml_swiglu_split(c(), gate, up));
+    auto* down = Place(ggml_mul_mat_id(c(), down_w, glu, routes));
+
+    ASSERT_TRUE(kg::IsMulMatIdQPairGluPair(up, gate)) << ci;
+    ASSERT_TRUE(kg::MulMatIdQPairGluFits(up, gate, glu)) << ci;
+    ASSERT_TRUE(kg::MulMatIdQCompactPrequantFits(down, glu)) << ci;
+
+    Launched(kg::MulMatIdQPair(launch(), gate, up, true), "ref pair");
+    Launched(kg::SwiGlu(launch(), glu), "ref swiglu");
+    Launched(kg::MulMatIdQCompact(launch(), down), "ref compact down");
+    const auto want_gate = Download(gate);
+    const auto want_glu = Download(glu);
+    const auto want_down = Download(down);
+    ASSERT_TRUE(std::ranges::all_of(want_glu, [](float v) { return std::isfinite(v); })) << ci;
+    ASSERT_TRUE(std::ranges::any_of(want_down, [](float v) { return v != 0.0f; })) << ci;
+
+    Poison(gate);
+    Poison(glu);
+    Launched(kg::MulMatIdQPairGlu(launch(), up, gate, glu), "fused pair glu");
+    ExpectSameBytes(Download(gate), want_gate, "fused gate");
+    ExpectSameBytes(Download(glu), want_glu, "fused swiglu");
+
+    Poison(glu);
+    Poison(down);
+    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu, tc.layout), "fused pair glu q8");
+    Launched(kg::MulMatIdQCompactPrequant(launch(), down), "prequantized down");
+    ExpectSameBytes(Download(down), want_down, "prequantized down bytes");
+  }
+}
+
 TEST_F(Dsv4StagesTest, TheRegistryDeclaresAndBindsTheStageImplementations) {
   const std::vector<llmp::execution::Implementation> declared = kg::Implementations();
   const auto registry = llmp::execution::Registry::Create(declared).value();
 
-  const std::array<std::tuple<std::string_view, llmp::ir::OpKey, std::size_t>, 10> expected = {{
+  const std::array<std::tuple<std::string_view, llmp::ir::OpKey, std::size_t>, 12> expected = {{
       {kg::kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert), 1},
       {kg::kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm), 1},
       {kg::kDsv4HcPostNormF16Name, llmp::ir::Fused(llmp::ir::FusedKind::kHcNormPost), 2},
@@ -1380,6 +1471,8 @@ TEST_F(Dsv4StagesTest, TheRegistryDeclaresAndBindsTheStageImplementations) {
       {kg::kMulMatQPairDense, llmp::ir::Primitive(llmp::ir::Op::kMatMul), 2},
       {kg::kMulMatIdQPairGlu, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 3},
       {kg::kMulMatIdQPairGluQ8, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 3},
+      {kg::kMulMatIdQPairGluQ8D4, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 3},
+      {kg::kMulMatIdQPairGluQ8Ds4, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 3},
       {kg::kMulMatIdQCompactRelu2Q8, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 2},
       {kg::kMulMatIdQCompactPrequant, llmp::ir::Primitive(llmp::ir::Op::kMatMulId), 1},
   }};

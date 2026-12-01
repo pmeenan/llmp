@@ -121,6 +121,11 @@ bool IsMulMatIdQPairIq2Occ2(const ggml_tensor* first, const ggml_tensor* second)
 // and the same geometry of IQ2_XS experts (UD-Q2_K_XL), whose products
 // keep GGML's ordinary J128 compact launch.
 bool IsMulMatIdQPairGluPair(const ggml_tensor* first, const ggml_tensor* second);
+bool IsMulMatIdQPairGluQ8Type(ggml_type type);
+// Q8_1 DS layout for a compact prequantized down weight type:
+// 0 = D2S6 (Q2_K), 1 = D4 (IQ2/3/4, Q3_K, Q6_K, Q8_0, Q5_0), 2 = DS4 (Q4_K, Q5_K, Q4_0/1, Q5_1),
+// -1 = unsupported.
+int MulMatIdQCompactPrequantLayout(ggml_type type);
 
 // Experimental (docs/experiments/ds4-prefill-stages): such an IQ2 pair, up then gate,
 // followed by swiglu_clamp(gate, up) of the same packed F32 shape. Fits is

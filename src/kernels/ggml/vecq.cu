@@ -153,6 +153,10 @@ constexpr int kMaxPairs = 256;  // CheckVecQ: used · tokens <= 256
     case GGML_TYPE_MXFP4:
     case GGML_TYPE_Q2_K:
     case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
     case GGML_TYPE_Q3_K:
     case GGML_TYPE_Q4_K:
     case GGML_TYPE_Q5_K:
@@ -163,6 +167,10 @@ constexpr int kMaxPairs = 256;  // CheckVecQ: used · tokens <= 256
     default:
       return false;
   }
+}
+constexpr __device__ bool ShortWarpPrefetch(ggml_type type) {
+  return type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
+         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
 }
 constexpr __device__ bool PrefetchesOnDevice(ggml_type type) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
@@ -329,6 +337,93 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
           sumi = ggml_cuda_dp4a(gh[l0 / 2], get_int_b4(b8->qs, l0 + 1), sumi);
         }
         sumi = ((ls * sumi) + (sumi / 2)) / 2;
+        const float d = dw * __low2float(b8->ds);
+        acc[j][i] += d * static_cast<float>(sumi);
+      }
+    }
+  } else if constexpr (type == GGML_TYPE_IQ2_S) {
+    const block_iq2_s* bq2 = static_cast<const block_iq2_s*>(vx) + kbx;
+    const int qs_packed = get_int_b2(bq2->qs, kqs / 2);
+    const auto* qs = reinterpret_cast<const std::uint8_t*>(&qs_packed);
+    const int qh = bq2->qh[kqs / 2];
+    const int signs_packed_32 = get_int_b2(bq2->qs, (QK_K / 32) + (kqs / 2));
+    const auto* signs_packed_8 = reinterpret_cast<const std::uint8_t*>(&signs_packed_32);
+    const int ls0 = bq2->scales[kqs / 2] & 0x0F;
+    const int ls1 = bq2->scales[kqs / 2] >> 4;
+    const float dw = __half2float(bq2->d);
+    int gl[4];
+    int gh[4];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const int* grid_pos =
+          reinterpret_cast<const int*>(iq2s_grid + (qs[l0 / 2] | (((qh >> l0) & 0x03) << 8)));
+      const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) |
+                                       ((signs_packed_8[l0 / 2] & 0x0C) << 21),
+                                   0x00000000);
+      const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) |
+                                       ((signs_packed_8[l0 / 2] & 0xC0) << 17),
+                                   0x00000000);
+      gl[l0 / 2] = __vsub4(grid_pos[0] ^ signs0, signs0);
+      gh[l0 / 2] = __vsub4(grid_pos[1] ^ signs1, signs1);
+    }
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      if (j < m) {
+        const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
+        int sumi0 = 0;
+        int sumi1 = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+          const int u0 = get_int_b4(b8->qs, l0 + 0);
+          const int u1 = get_int_b4(b8->qs, l0 + 1);
+          if (l0 < 4) {
+            sumi0 = ggml_cuda_dp4a(gl[l0 / 2], u0, sumi0);
+            sumi0 = ggml_cuda_dp4a(gh[l0 / 2], u1, sumi0);
+          } else {
+            sumi1 = ggml_cuda_dp4a(gl[l0 / 2], u0, sumi1);
+            sumi1 = ggml_cuda_dp4a(gh[l0 / 2], u1, sumi1);
+          }
+        }
+        const int sumi = ((sumi0 * ls0) + (sumi1 * ls1) + ((sumi0 + sumi1) / 2)) / 4;
+        const float d = dw * __low2float(b8->ds);
+        acc[j][i] += d * static_cast<float>(sumi);
+      }
+    }
+  } else if constexpr (type == GGML_TYPE_IQ3_S) {
+    const block_iq3_s* bq3 = static_cast<const block_iq3_s*>(vx) + kbx;
+    const int2 qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
+    const auto* qs = reinterpret_cast<const std::uint8_t*>(&qs_packed);
+    const int qh = bq3->qh[kqs / 2];
+    const int signs_packed_32 = get_int_b2(bq3->signs, kqs / 2);
+    const auto* signs_packed_8 = reinterpret_cast<const std::uint8_t*>(&signs_packed_32);
+    const int ls = 1 + (2 * ((bq3->scales[kqs / 4] >> ((kqs << 1) & 0x04)) & 0x0F));
+    const float dw = __half2float(bq3->d);
+    int gl[4];
+    int gh[4];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                      iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+      const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) |
+                                       ((signs_packed_8[l0 / 2] & 0x0C) << 21),
+                                   0x00000000);
+      const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) |
+                                       ((signs_packed_8[l0 / 2] & 0xC0) << 17),
+                                   0x00000000);
+      gl[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
+      gh[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      if (j < m) {
+        const block_q8_1* b8 = &y[j][kby] + (kqs / 2);
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+          sumi = ggml_cuda_dp4a(gl[l0 / 2], get_int_b4(b8->qs, l0 + 0), sumi);
+          sumi = ggml_cuda_dp4a(gh[l0 / 2], get_int_b4(b8->qs, l0 + 1), sumi);
+        }
+        sumi *= ls;
         const float d = dw * __low2float(b8->ds);
         acc[j][i] += d * static_cast<float>(sumi);
       }
@@ -939,9 +1034,7 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
       if (valid_expert && (!kWarpRows || row0 < nrows) && kbx0 < a.ncols_x / qk) {
         const int kqs0 = vdr * (stride_id % (qi / vdr));
         const std::size_t lane_off =
-            (kWarpRows && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS))
-                ? static_cast<std::size_t>(kqs0) * 4U
-                : 0U;
+            (kWarpRows && ShortWarpPrefetch(type)) ? static_cast<std::size_t>(kqs0) * 4U : 0U;
         const int base = (expert * a.stride_expert) + (row0 * a.stride_row);
 #pragma unroll
         for (int i = 0; i < R; ++i) {
@@ -1025,12 +1118,11 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (stride_id % (qi / vdr));
         if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
-          constexpr int kAheadIters = (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) ? 1 : 2;
+          constexpr int kAheadIters = ShortWarpPrefetch(type) ? 1 : 2;
           const int ahead = kbx + (kAheadIters * blocks_per_iter);
           if (ahead < blocks_per_row) {
-            const std::size_t lane_off = (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)
-                                             ? static_cast<std::size_t>(kqs) * 4U
-                                             : 0U;
+            const std::size_t lane_off =
+                ShortWarpPrefetch(type) ? static_cast<std::size_t>(kqs) * 4U : 0U;
 #pragma unroll
             for (int i = 0; i < R; ++i) {
               const std::size_t at =
@@ -1103,14 +1195,11 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
         // For short 2-bit warp-row loops (2-4 iters for Q2_K/IQ2_XXS), prefetch
         // 1 iteration ahead at the lane's byte offset so both cache sectors of
         // the 66/84-byte block are warmed before the next iteration.
-        constexpr int kAheadIters =
-            (kWarpRows && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)) ? 1 : 2;
+        constexpr int kAheadIters = (kWarpRows && ShortWarpPrefetch(type)) ? 1 : 2;
         const int ahead = kbx + (kAheadIters * blocks_per_iter);
         if (ahead < blocks_per_row) {
           const std::size_t lane_off =
-              (kWarpRows && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS))
-                  ? static_cast<std::size_t>(kqs) * 4U
-                  : 0U;
+              (kWarpRows && ShortWarpPrefetch(type)) ? static_cast<std::size_t>(kqs) * 4U : 0U;
 #pragma unroll
           for (int i = 0; i < R; ++i) {
             const std::size_t at =
@@ -2348,18 +2437,20 @@ constexpr Schedule kSchedules[] = {
     {.form = SchedForm::kRouted, .tokens_max = 1, .types = Types({GGML_TYPE_Q2_K}), .variant = 3},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types =
-         Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0,
-                GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL}) |
-         kKQuants,
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+                     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+                     GGML_TYPE_IQ4_NL}) |
+              kKQuants,
      .rows_multiple = 2,
      .variant = 8},
     {.form = SchedForm::kRouted,
      .tokens_min = 2,
-     .types =
-         Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0,
-                GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL}) |
-         kKQuants,
+     .types = Types({GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+                     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+                     GGML_TYPE_IQ4_NL}) |
+              kKQuants,
      .variant = 9},
     {.form = SchedForm::kRouted,
      .tokens_max = 1,
@@ -2637,6 +2728,8 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
       const bool routed_p4 =
           routed && a.tokens >= 2 && a.w_bias == nullptr && a.g_bias == nullptr &&
           (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_IQ2_XXS ||
+           w->type == GGML_TYPE_IQ2_XS || w->type == GGML_TYPE_IQ2_S ||
+           w->type == GGML_TYPE_IQ3_XXS || w->type == GGML_TYPE_IQ3_S ||
            w->type == GGML_TYPE_Q2_K || w->type == GGML_TYPE_Q3_K || w->type == GGML_TYPE_Q4_K ||
            w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0 ||
            w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_1 || w->type == GGML_TYPE_Q5_0 ||

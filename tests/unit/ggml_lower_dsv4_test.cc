@@ -3437,10 +3437,13 @@ TEST(GgmlLowerDsv4Test, Prefill4096LowersWithExpertFusions) {
   // which stands for the IR's selection in its own group only.
   int pair_glu_q8 = 0, prequant = 0;
   for (const auto& s : lowered->plan.steps) {
-    if (s.implementation == kg::kMulMatIdQPairGluQ8 || s.implementation == kg::kMulMatIdQPairGlu) {
+    const bool is_pair_glu_q8 = s.implementation == kg::kMulMatIdQPairGluQ8 ||
+                                s.implementation == kg::kMulMatIdQPairGluQ8D4 ||
+                                s.implementation == kg::kMulMatIdQPairGluQ8Ds4;
+    if (is_pair_glu_q8 || s.implementation == kg::kMulMatIdQPairGlu) {
       found_pair_glu = true;
     }
-    pair_glu_q8 += s.implementation == kg::kMulMatIdQPairGluQ8 ? 1 : 0;
+    pair_glu_q8 += is_pair_glu_q8 ? 1 : 0;
     prequant += s.implementation == kg::kMulMatIdQCompactPrequant ? 1 : 0;
     if (s.implementation == kg::kDsv4CombineName ||
         s.implementation == kg::kDsv4HcPostExpertsNormF16Name) {

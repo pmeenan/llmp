@@ -175,9 +175,7 @@ int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_
     return 0;
   }
   if (GluPair(launch, first, second, true)) {
-    return (first->src[0]->type == GGML_TYPE_IQ2_XXS || first->src[0]->type == GGML_TYPE_MXFP4)
-               ? 64
-               : 128;
+    return 64;
   }
   return Iq2Occ2Pair(launch, first, second, true) ? 64 : 0;
 }
@@ -1287,12 +1285,11 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQPair(const LaunchContex
 }
 
 namespace {
-std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml_tensor* first,
-                                                     ggml_tensor* second, bool compact_experts,
-                                                     ggml_tensor* glu = nullptr,
-                                                     bool glu_q8 = false,
-                                                     const ggml_tensor* prequantized = nullptr,
-                                                     ggml_tensor* relu2_q8 = nullptr) {
+std::expected<void, KernelFailure> RunExpertProducts(
+    LaunchContext& launch, ggml_tensor* first, ggml_tensor* second, bool compact_experts,
+    ggml_tensor* glu = nullptr, bool glu_q8 = false,
+    PairGluQ8Layout glu_q8_layout = PairGluQ8Layout::kD2S6,
+    const ggml_tensor* prequantized = nullptr, ggml_tensor* relu2_q8 = nullptr) {
   auto scratch = relu2_q8 != nullptr
                      ? PlanMulMatIdQCompactRelu2Q8(launch, first)
                      : (second != nullptr ? PlanMulMatIdQPair(launch, first, second, compact_experts)
@@ -1321,8 +1318,8 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
   if (!chosen) return std::unexpected(chosen.error());
   const int j_best = chosen->J;
   const auto src1_padding = static_cast<std::size_t>(Src1Padding(*chosen));
-  return launch.Run(base::Bytes(*scratch), [first, second, iq2_occ2, glu, glu_q8, prequantized,
-                                            relu2_q8, precision, j_best,
+  return launch.Run(base::Bytes(*scratch), [first, second, iq2_occ2, glu, glu_q8, glu_q8_layout,
+                                            prequantized, relu2_q8, precision, j_best,
                                             src1_padding](ggml_backend_cuda_context& context) {
     // Host preparation from GGML mmq.cu: the same inverse broadcast map
     // and scatter quantization feed two ordinary MMQ launches. This is
@@ -1447,10 +1444,11 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
                              {}};
       if (type == GGML_TYPE_IQ2_XXS && relu2_q8 != nullptr) {
         CUDA_CHECK(LaunchIq2CompactRelu2Q8(context, args, relu2_q8->data, stream));
-      } else if ((type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS) && activation) {
+      } else if (IsMulMatIdQPairGluQ8Type(type) && activation) {
         CUDA_CHECK(LaunchIq2PairGluUp(context, args, static_cast<const float*>(second->data),
-                                      MulMatIdQPairGluLimit(glu), glu_q8 ? glu->data : nullptr,
-                                      stream));
+                                      ggml_get_glu_op(glu), MulMatIdQPairGluLimit(glu),
+                                      glu_q8 ? glu->data : nullptr,
+                                      static_cast<int>(glu_q8_layout), stream));
       } else if (type == GGML_TYPE_MXFP4 && precision == GGML_PREC_F8 && activation) {
         CUDA_CHECK(LaunchMxfp4PairGluUp(context, args, static_cast<const float*>(second->data),
                                         ggml_get_glu_op(glu), MulMatIdQPairGluLimit(glu),
@@ -1599,11 +1597,12 @@ std::expected<void, KernelFailure> MulMatQPairDense(LaunchContext& launch, ggml_
 }
 
 std::expected<void, KernelFailure> MulMatIdQPairGluQ8(LaunchContext& launch, ggml_tensor* up,
-                                                      ggml_tensor* gate, ggml_tensor* glu) {
+                                                      ggml_tensor* gate, ggml_tensor* glu,
+                                                      PairGluQ8Layout layout) {
   if (auto checked = CheckMulMatIdQPairGlu(up, gate, glu); !checked) {
     return checked;
   }
-  // Each sorted column's D2S6 blocks (one per 128 values) and the down
+  // Each sorted column's Q8_1 blocks (one per 128 values) and the down
   // product's J guard (at most 128 columns) within the F32 activation's
   // bytes: the chunk's own columns, not a full 4,096-token chunk's.
   const auto columns = static_cast<std::size_t>(glu->ne[1] * glu->ne[2]);
@@ -1611,7 +1610,7 @@ std::expected<void, KernelFailure> MulMatIdQPairGluQ8(LaunchContext& launch, ggm
   if (ggml_nbytes(glu) < ((columns * blocks) + 128) * sizeof(block_q8_1_mmq)) {
     return Rejected("the pair activation cannot hold its quantized form");
   }
-  return RunExpertProducts(launch, up, gate, /*compact_experts=*/true, glu, true);
+  return RunExpertProducts(launch, up, gate, /*compact_experts=*/true, glu, true, layout);
 }
 
 bool MulMatIdQCompactRelu2Q8Supported(const LaunchContext& launch, const ggml_tensor* up) {
@@ -1628,8 +1627,8 @@ std::expected<void, KernelFailure> MulMatIdQCompactRelu2Q8(LaunchContext& launch
   if (ggml_nbytes(act) < ((columns * blocks) + 128) * sizeof(block_q8_1_mmq)) {
     return Rejected("the relu2 activation cannot hold its quantized form");
   }
-  return RunExpertProducts(launch, up, nullptr, /*compact_experts=*/true, nullptr, false, nullptr,
-                           act);
+  return RunExpertProducts(launch, up, nullptr, /*compact_experts=*/true, nullptr, false,
+                           PairGluQ8Layout::kD4, nullptr, act);
 }
 
 std::expected<void, KernelFailure> MulMatIdQCompactPrequant(LaunchContext& launch,
@@ -1642,13 +1641,18 @@ std::expected<void, KernelFailure> MulMatIdQCompactPrequant(LaunchContext& launc
   if (!mxfp4_f8) {
     const bool is_relu2 =
         down->src[1]->op == GGML_OP_CUSTOM && LlmpOpOf(down->src[1]) == LlmpOp::kRelu2;
-    const mmq_q8_1_ds_layout expected =
-        is_relu2 ? MMQ_Q8_1_DS_LAYOUT_D4 : MMQ_Q8_1_DS_LAYOUT_D2S6;
-    if (mmq_get_q8_1_ds_layout(down->src[0]->type) != expected) {
+    const mmq_q8_1_ds_layout down_layout = mmq_get_q8_1_ds_layout(down->src[0]->type);
+    if (is_relu2) {
+      if (down_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        return Rejected("the prequantized down input layout does not match the down weight type");
+      }
+    } else if (down_layout != MMQ_Q8_1_DS_LAYOUT_D2S6 && down_layout != MMQ_Q8_1_DS_LAYOUT_D4 &&
+               down_layout != MMQ_Q8_1_DS_LAYOUT_DS4) {
       return Rejected("the prequantized down input layout does not match the down weight type");
     }
   }
-  return RunExpertProducts(launch, down, nullptr, true, nullptr, false, down->src[1]);
+  return RunExpertProducts(launch, down, nullptr, true, nullptr, false, PairGluQ8Layout::kD2S6,
+                           down->src[1]);
 }
 
 }  // namespace llmp::kernels::ggml

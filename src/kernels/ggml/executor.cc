@@ -309,6 +309,14 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      [](const LaunchContext& launch, const PlanStep& step) {
        return PlanMulMatIdQPair(launch, step.nodes[0], step.nodes[1], true);
      }},
+    {kMulMatIdQPairGluQ8D4,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatIdQPair(launch, step.nodes[0], step.nodes[1], true);
+     }},
+    {kMulMatIdQPairGluQ8Ds4,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatIdQPair(launch, step.nodes[0], step.nodes[1], true);
+     }},
     {kMulMatIdQCompactRelu2Q8, &First<&PlanMulMatIdQCompactRelu2Q8>},
     {kMulMatIdQCompact, &First<&PlanMulMatIdQCompact>},
     {kMulMatIdQCompactPrequant, &First<&PlanMulMatIdQCompact>},

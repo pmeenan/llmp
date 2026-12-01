@@ -863,10 +863,28 @@ LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu", llmp::ir::Primitive(llmp::ir::O
 
 LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu_q8", llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
                  "the activation write-back pair, its activation stored as the down product's "
-                 "D2S6 Q8_1 MMQ input at sorted columns (experimental)",
+                 "D2S6 Q8_1 (or MXFP8) MMQ input at sorted columns (experimental)",
                  3, ([](ConstNodes n) { return CheckMulMatIdQPairGlu(n[0], n[1], n[2]); }),
                  ([](LaunchContext& launch, Nodes n) {
-                   return MulMatIdQPairGluQ8(launch, n[0], n[1], n[2]);
+                   return MulMatIdQPairGluQ8(launch, n[0], n[1], n[2], PairGluQ8Layout::kD2S6);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu_q8_d4",
+                 llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+                 "the activation write-back pair, its activation stored as the down product's "
+                 "D4 Q8_1 MMQ input at sorted columns",
+                 3, ([](ConstNodes n) { return CheckMulMatIdQPairGlu(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatIdQPairGluQ8(launch, n[0], n[1], n[2], PairGluQ8Layout::kD4);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_pair_glu_q8_ds4",
+                 llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+                 "the activation write-back pair, its activation stored as the down product's "
+                 "DS4 Q8_1 MMQ input at sorted columns",
+                 3, ([](ConstNodes n) { return CheckMulMatIdQPairGlu(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatIdQPairGluQ8(launch, n[0], n[1], n[2], PairGluQ8Layout::kDS4);
                  }))
 
 LLMP_GGML_RECIPE("llmp.mul_mat_id.mmq_compact_relu2_q8",

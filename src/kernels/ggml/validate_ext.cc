@@ -349,6 +349,50 @@ bool IsMulMatIdQPairIq2Occ2(const ggml_tensor* first, const ggml_tensor* second)
   return Dsv4ExpertPairOf(first, second, GGML_TYPE_IQ2_XXS);
 }
 
+bool IsMulMatIdQPairGluQ8Type(ggml_type type) {
+  switch (type) {
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_Q2_K:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q4_K:
+      return true;
+    default:
+      return false;
+  }
+}
+
+int MulMatIdQCompactPrequantLayout(ggml_type type) {
+  switch (type) {
+    case GGML_TYPE_Q2_K:
+      return 0;  // D2S6
+    case GGML_TYPE_Q2_0:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q8_0:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
+      return 1;  // D4
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+      return 2;  // DS4
+    default:
+      return -1;
+  }
+}
+
 bool IsMulMatIdQPairGluPair(const ggml_tensor* first, const ggml_tensor* second) {
   if (!CheckMulMatIdQPair(first, second)) {
     return false;
@@ -357,13 +401,13 @@ bool IsMulMatIdQPairGluPair(const ggml_tensor* first, const ggml_tensor* second)
   const auto* source = first->src[1];
   const auto* ids = first->src[2];
   const std::int64_t tokens = source->ne[2];
-  const bool is_iq2 = weights->type == GGML_TYPE_IQ2_XXS || weights->type == GGML_TYPE_IQ2_XS;
+  const bool is_q8_pair = IsMulMatIdQPairGluQ8Type(weights->type) && first->op_params[3] == 0;
   const bool is_mxfp4_f8 =
       weights->type == GGML_TYPE_MXFP4 && first->op_params[3] == GGML_PREC_F8;
   const std::int64_t min_experts = is_mxfp4_f8 ? 32 : 64;
-  return (is_iq2 || is_mxfp4_f8) && weights->ne[0] >= 256 && weights->ne[0] % 256 == 0 &&
+  return (is_q8_pair || is_mxfp4_f8) && weights->ne[0] >= 256 && weights->ne[0] % 256 == 0 &&
          weights->ne[1] >= 128 && weights->ne[1] % 128 == 0 && weights->ne[2] >= min_experts &&
-         weights->ne[2] <= 256 && weights->ne[3] == 1 && source->ne[0] == weights->ne[0] &&
+         weights->ne[2] <= 1024 && weights->ne[3] == 1 && source->ne[0] == weights->ne[0] &&
          source->ne[1] == 1 && tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows &&
          source->ne[3] == 1 && ids->ne[0] >= 1 && ids->ne[0] <= weights->ne[2] &&
          ids->ne[1] == tokens && ids->ne[2] == 1 && ids->ne[3] == 1 &&
@@ -464,13 +508,14 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
         glu->src[1]->src[0] == nullptr || !MulMatIdQPairGluFits(glu->src[1], glu->src[0], glu)) {
       return false;
     }
-    const bool iq2_q2k =
-        down->src[0]->type == GGML_TYPE_Q2_K && glu->src[1]->src[0]->type == GGML_TYPE_IQ2_XXS;
+    const bool q8_pair = IsMulMatIdQPairGluQ8Type(glu->src[1]->src[0]->type) &&
+                         glu->src[1]->op_params[3] == 0 && down->op_params[3] == 0 &&
+                         MulMatIdQCompactPrequantLayout(down->src[0]->type) >= 0;
     const bool mxfp4_f8 = down->src[0]->type == GGML_TYPE_MXFP4 &&
                           down->op_params[3] == GGML_PREC_F8 &&
                           glu->src[1]->src[0]->type == GGML_TYPE_MXFP4 &&
                           glu->src[1]->op_params[3] == GGML_PREC_F8;
-    if (!iq2_q2k && !mxfp4_f8) {
+    if (!q8_pair && !mxfp4_f8) {
       return false;
     }
     up = glu->src[1];
@@ -702,13 +747,12 @@ bool MulMatIdQPairGluFits(const ggml_tensor* up, const ggml_tensor* gate, const 
     return false;
   }
   const ggml_glu_op op = ggml_get_glu_op(glu);
-  const bool is_mxfp4 = up->src[0]->type == GGML_TYPE_MXFP4;
   if (op == GGML_GLU_OP_SWIGLU_CLAMP) {
     const float limit = MulMatIdQPairGluLimit(glu);
     if (!std::isfinite(limit) || limit <= 0) {
       return false;
     }
-  } else if (op != GGML_GLU_OP_SWIGLU || !is_mxfp4) {
+  } else if (op != GGML_GLU_OP_SWIGLU) {
     return false;
   }
   std::int32_t swapped = 0;

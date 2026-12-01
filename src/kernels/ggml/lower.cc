@@ -7191,10 +7191,18 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                                    MulMatIdQCompactPrequantFits(down, glu) &&
                                    CheckMulMatIdQCompact(down) && reads->OnlyReader(glu, down);
             const std::array origins{i, i + 1, i + 2};
-            if (auto e = emit(quantized ? kMulMatIdQPairGluQ8 : kMulMatIdQPairGlu,
-                              {second, node, glu}, origins);
-                !e)
-              return e;
+            std::string_view glu_step = kMulMatIdQPairGlu;
+            if (quantized) {
+              if (down->src[0]->type == GGML_TYPE_MXFP4 && down->op_params[3] == GGML_PREC_F8) {
+                glu_step = kMulMatIdQPairGluQ8;
+              } else {
+                const int layout = MulMatIdQCompactPrequantLayout(down->src[0]->type);
+                glu_step = layout == 1   ? kMulMatIdQPairGluQ8D4
+                           : layout == 2 ? kMulMatIdQPairGluQ8Ds4
+                                         : kMulMatIdQPairGluQ8;
+              }
+            }
+            if (auto e = emit(glu_step, {second, node, glu}, origins); !e) return e;
             if (quantized) {
               const std::array down_origin{i + 3};
               if (auto e = emit(kMulMatIdQCompactPrequant, {down}, down_origin); !e) return e;

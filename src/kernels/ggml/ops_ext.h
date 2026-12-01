@@ -237,10 +237,17 @@ std::expected<void, KernelFailure> MulMatIdQPairGlu(LaunchContext& launch, ggml_
 // DeviceChoices::pair_glu_fits), so that other devices keep the plain pair.
 bool MulMatIdQPairGluSupported(const LaunchContext& launch, const ggml_tensor* up,
                                const ggml_tensor* gate);
+// Q8_1 block DS layout emitted by MulMatIdQPairGluQ8 for MulMatIdQCompactPrequant.
+enum class PairGluQ8Layout : std::uint8_t {
+  kD2S6 = 0,  // Q2_K
+  kD4 = 1,    // Q3_K, Q6_K, Q8_0, Q5_0, IQ2_*, IQ3_*, IQ4_*
+  kDS4 = 2,   // Q4_K, Q5_K, Q4_0, Q4_1, Q5_1
+};
 // And its quantizing form: the activation's bytes then hold the down
-// product's D2S6 input, which MulMatIdQCompactPrequant reads unquantized.
-std::expected<void, KernelFailure> MulMatIdQPairGluQ8(LaunchContext& launch, ggml_tensor* up,
-                                                      ggml_tensor* gate, ggml_tensor* glu);
+// product's Q8_1 (or MXFP8) input, which MulMatIdQCompactPrequant reads unquantized.
+std::expected<void, KernelFailure> MulMatIdQPairGluQ8(
+    LaunchContext& launch, ggml_tensor* up, ggml_tensor* gate, ggml_tensor* glu,
+    PairGluQ8Layout layout = PairGluQ8Layout::kD2S6);
 // Ungated compact IQ2_XXS routed up-projection fused with llmp.relu2 and D4
 // Q8_1 quantization directly into `act`'s bytes for MulMatIdQCompactPrequant.
 std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQCompactRelu2Q8(const LaunchContext& launch,
