@@ -179,6 +179,10 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     std::span<const std::byte> step_bytes, const BatchAhead& ahead) {
   if (runner.batch_active_)
     return Refused(kn::ResourceError::kOwnership, "runner already has an owned complete batch");
+  if (runner.pipelined_) {
+    if (auto drained = runner.DrainPipelined(/*discard_if_ran=*/false); !drained)
+      return Refused(kn::ResourceError::kFault, drained.error());
+  }
   auto preview = PromptBatchInventory::Preview(runner, composer, pending);
   if (!preview) return std::unexpected(preview.error());
   const auto count = preview->shapes().size();

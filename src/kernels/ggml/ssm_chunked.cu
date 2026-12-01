@@ -1524,19 +1524,20 @@ __global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwner
   __shared__ float smem_d;
   __shared__ int smem_is_last;
 
-  // 1. Pre-load producer-independent B/C conv weights, bias and prior history
-  //    before waiting on PDL sync so they overlap the upstream projection tail.
+  // 1. Pre-load producer-independent B/C conv weights and bias before waiting
+  //    on PDL sync so they overlap the upstream projection tail.
   const int bc_ch = (tid < 128) ? (a.d_inner + (hq * 128) + tid)
                                 : (a.d_inner + (a.qk_heads * 128) + (hq * 128) + (tid - 128));
   const float4 bw = LoadConvW4(a.conv_w, static_cast<std::int64_t>(bc_ch));
   const float bbias = a.conv_bias != nullptr ? __ldg(a.conv_bias + bc_ch) : 0.0f;
+
+  // Wait for upstream producers (xbc / dt_raw and any prior owner history write)
+  // before reading mutable histories or xbc.
+  ggml_cuda_pdl_sync();
   float* bhist = a.histories[o] + (static_cast<std::int64_t>(bc_ch) * 3);
   const float bh0 = bhist[0];
   const float bh1 = bhist[1];
   const float bh2 = bhist[2];
-
-  // Wait for upstream projection (xbc / dt_raw) only right before reading it.
-  ggml_cuda_pdl_sync();
   const float bx = a.xbc[(static_cast<std::int64_t>(o) * a.xbc_stride) + bc_ch];
   const float br = fmaf(bw.w, bx, fmaf(bw.z, bh2, fmaf(bw.y, bh1, fmaf(bw.x, bh0, bbias))));
   smem_bc[tid] = SiluF32(br);

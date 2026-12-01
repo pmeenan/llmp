@@ -772,8 +772,8 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
           const auto* xp = reinterpret_cast<const float4*>(
               (in == 0U ? a.x : a.x2) + (static_cast<std::uint64_t>(t) * a.x_stride) +
               (cc * kAffineChunk) + (8U * wq));
-          v0 = __ldg(xp);
-          v1 = __ldg(xp + 1);
+          v0 = xp[0];
+          v1 = xp[1];
         }
         v[0] = v0.x;
         v[1] = v0.y;
@@ -1750,8 +1750,8 @@ __global__ void __launch_bounds__(kAffineWarps * 32, 2)
             const auto* xp = reinterpret_cast<const float4*>(
                 (in == 0U ? a.x : a.x2) + (static_cast<std::uint64_t>(t) * a.x_stride) +
                 (cc * kAffineChunk) + (8U * wq));
-            v0 = __ldg(xp);
-            v1 = __ldg(xp + 1);
+            v0 = xp[0];
+            v1 = xp[1];
           }
           v[0] = v0.x;
           v[1] = v0.y;
@@ -7211,6 +7211,7 @@ bool LaunchAffineDensePipeF16ZpInst(const Args& a, std::uint32_t group_shift,
                               cudaFuncAttributeMaxDynamicSharedMemorySize,
                               static_cast<int>(kSmem)) == cudaSuccess;
     if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
+    if (!ok) (void)cudaGetLastError();
   }
   if (!ok) return false;
   const dim3 grid(Blocks(a.outputs, kGlu ? (kBN / 2) : kBN), Blocks(a.rows, kBM));
@@ -7656,6 +7657,7 @@ bool LaunchAffineDensePipeInst(const Args& a, cudaStream_t s) {
              AffineDensePipeKernel<kBM, kBN, kStages, kBf16In, kBf16Scale, kBf16Out, kGlu>,
              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)) == cudaSuccess;
     if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
+    if (!ok) (void)cudaGetLastError();
   }
   if (!ok) return false;
   const dim3 grid(Blocks(a.outputs, kGlu ? (kBN / 2) : kBN), Blocks(a.rows, kBM));
@@ -7703,14 +7705,17 @@ bool LaunchAffineGroupedPipeKernelInst(const Args& a, dim3 grid, cudaStream_t s)
              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)) == cudaSuccess;
     if (device < 16) cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
   }
-  if (!ok) return false;
+  if (!ok) {
+    (void)cudaGetLastError();
+    return false;
+  }
   AffineGroupedPipeKernel<kBM, kStages, kGlu, kBf16In, kBf16Scale, kBf16Out>
       <<<grid, kAfPipeThreads, kSmem, s>>>(a);
   return true;
 }
 
 template <bool kGlu, bool kBf16In, bool kBf16Out>
-void LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
+bool LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
   constexpr std::uint32_t kOutTile = kGlu ? (kAfPipeBN / 2) : kAfPipeBN;
   const std::uint32_t tile_m = AffineGroupedPipeTileM(a.pairs, a.experts_count);
   const bool wide_m = (tile_m == kAffineGroupedPipeBMWide);
@@ -7728,34 +7733,39 @@ void LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
                   1U)
             : dim3(n_blocks, GroupedPipeSplitM(a.pairs, a.experts_count, kAfPipeBMWide),
                    a.experts_count);
-    if (grid.y == 0) return;
+    if (grid.y == 0) return true;
     if (bf16_scale) {
-      if (!LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 4, kGlu, kBf16In, true, kBf16Out>(
+      if (LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 4, kGlu, kBf16In, true, kBf16Out>(
               a, grid, s)) {
-        (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, true, kBf16Out>(
-            a, grid, s);
+        return true;
       }
-    } else {
-      (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, false, kBf16Out>(
+      return LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, true, kBf16Out>(
           a, grid, s);
     }
-  } else {
-    const dim3 grid =
-        use_tiles
-            ? dim3(n_blocks,
-                   static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                       MaxGroupedTiles(a.pairs, a.experts_count, kAffineGroupedPipeBM), 65535U)),
-                   1U)
-            : dim3(n_blocks, GroupedPipeSplit(a.pairs, a.experts_count), a.experts_count);
-    if (grid.y == 0) return;
-    if (bf16_scale) {
-      (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, true, kBf16Out>(a, grid,
-                                                                                           s);
-    } else {
-      (void)LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, false, kBf16Out>(a, grid,
-                                                                                            s);
-    }
+    return LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, false, kBf16Out>(
+        a, grid, s);
   }
+  const dim3 grid =
+      use_tiles
+          ? dim3(n_blocks,
+                 static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                     MaxGroupedTiles(a.pairs, a.experts_count, kAffineGroupedPipeBM), 65535U)),
+                 1U)
+          : dim3(n_blocks, GroupedPipeSplit(a.pairs, a.experts_count), a.experts_count);
+  if (grid.y == 0) return true;
+  if (bf16_scale) {
+    if (LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, true, kBf16Out>(a, grid,
+                                                                                       s)) {
+      return true;
+    }
+    return LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 2, kGlu, kBf16In, true, kBf16Out>(a, grid,
+                                                                                          s);
+  }
+  if (LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 3, kGlu, kBf16In, false, kBf16Out>(a, grid, s)) {
+    return true;
+  }
+  return LaunchAffineGroupedPipeKernelInst<kAfPipeBM, 2, kGlu, kBf16In, false, kBf16Out>(a, grid,
+                                                                                         s);
 }
 
 template <bool kGlu>
@@ -7790,12 +7800,16 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
           "grouped: BF16 input/output requires 4-bit bias-mode BF16 affine at 64-row tiles");
     }
     auto* const s = static_cast<cudaStream_t>(stream);
+    bool launched = false;
     if (bf16_in && bf16_out) {
-      LaunchAffineGroupedPipeInst<false, true, true>(a, s);
+      launched = LaunchAffineGroupedPipeInst<false, true, true>(a, s);
     } else if (bf16_in) {
-      LaunchAffineGroupedPipeInst<false, true, false>(a, s);
+      launched = LaunchAffineGroupedPipeInst<false, true, false>(a, s);
     } else {
-      LaunchAffineGroupedPipeInst<false, false, true>(a, s);
+      launched = LaunchAffineGroupedPipeInst<false, false, true>(a, s);
+    }
+    if (!launched) {
+      return std::unexpected("grouped: device lacks required shared memory for BF16 affine pipe");
     }
     return Launched("llmp.decode.grouped");
   }
@@ -7812,8 +7826,9 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
         (a.grouped_vector ||
          (a.rows <= GroupedVectorRowsOf<AffineSplit>(a.w.k) && VectorOutsDevice()))) &&
       PipeTaken(a.tile_form, true, VectorOutsDevice()) && AffineGroupedPipeFits(a.w)) {
-    LaunchAffineGroupedPipeInst<false, false, false>(a, static_cast<cudaStream_t>(stream));
-    return Launched("llmp.decode.grouped");
+    if (LaunchAffineGroupedPipeInst<false, false, false>(a, static_cast<cudaStream_t>(stream))) {
+      return Launched("llmp.decode.grouped");
+    }
   }
   return LaunchGrouped<AffineSplit>(a, stream);
 }
@@ -7828,12 +7843,17 @@ Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
           "tiles");
     }
     auto* const s = static_cast<cudaStream_t>(stream);
+    bool launched = false;
     if (bf16_in && bf16_out) {
-      LaunchAffineGroupedPipeInst<true, true, true>(a, s);
+      launched = LaunchAffineGroupedPipeInst<true, true, true>(a, s);
     } else if (bf16_in) {
-      LaunchAffineGroupedPipeInst<true, true, false>(a, s);
+      launched = LaunchAffineGroupedPipeInst<true, true, false>(a, s);
     } else {
-      LaunchAffineGroupedPipeInst<true, false, true>(a, s);
+      launched = LaunchAffineGroupedPipeInst<true, false, true>(a, s);
+    }
+    if (!launched) {
+      return std::unexpected(
+          "grouped glu: device lacks required shared memory for BF16 affine pipe");
     }
     return Launched("llmp.decode.grouped_glu");
   }
@@ -7852,8 +7872,9 @@ Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
   }
   if (a.tile_rows == 64 && a.experts2 != nullptr && a.glu == 0 && AffineGroupedPipeFits(a.w) &&
       AffineGroupedPipeFits(a.w2) && a.w2.group == a.w.group && a.w2.k == a.w.k) {
-    LaunchAffineGroupedPipeInst<true, false, false>(a, static_cast<cudaStream_t>(stream));
-    return Launched("llmp.decode.grouped_glu");
+    if (LaunchAffineGroupedPipeInst<true, false, false>(a, static_cast<cudaStream_t>(stream))) {
+      return Launched("llmp.decode.grouped_glu");
+    }
   }
   return LaunchGroupedGlu<AffineSplit>(a, stream);
 }

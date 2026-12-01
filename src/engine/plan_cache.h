@@ -104,6 +104,11 @@ class BasicPlanCache final : public PlanCacheBase {
     }
     return nullptr;
   }
+  void Touch(Entry& e) {
+    e.used = NextPlanUse();
+    e.stamp = memory::StampUse();
+    Settle(e);
+  }
   // Its plan's bytes charged first (required: the step under way needs
   // it), which may reclaim others not in use.
   Entry& Add(Key key, std::unique_ptr<Planned> planned, std::uint64_t host_bytes = 0,

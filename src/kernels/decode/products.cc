@@ -311,7 +311,15 @@ namespace {
 bool Apart(const void* a, std::uint64_t a_bytes, const void* b, std::uint64_t b_bytes) {
   const auto x = reinterpret_cast<std::uintptr_t>(a);
   const auto y = reinterpret_cast<std::uintptr_t>(b);
+  constexpr auto kMaxPtr = std::numeric_limits<std::uintptr_t>::max();
+  if (a_bytes > kMaxPtr - x || b_bytes > kMaxPtr - y) return false;
   return x + a_bytes <= y || y + b_bytes <= x;
+}
+// The bytes a strided operand of `rows` rows of `width` elements spans
+// (exact when rows == 1 even if stride == 0).
+constexpr std::uint64_t RowSpanBytes(std::uint64_t rows, std::uint64_t stride, std::uint64_t width,
+                                     std::uint64_t elem_bytes) {
+  return rows == 0 ? 0 : (((rows - 1) * stride) + width) * elem_bytes;
 }
 std::expected<void, std::string> CheckScratch(const void* scratch, std::uint64_t have,
                                               std::uint64_t need, const void* x,
@@ -338,20 +346,23 @@ Status GatherInput(const Operand& op, const float* x, std::uint64_t rows, std::u
 
 // The affine tensor-core form's prepared input (F11-2d) in the caller's
 // scratch after `at` bytes (an act-order product's gathered input), when
-// the scratch holds it apart from x and y; null otherwise (each block then
-// prepares the input itself, to the same values).
+// the scratch holds it apart from x, y (and optional residual c); null
+// otherwise (each block then prepares the input itself, to the same values).
 void* PreparedInput(const void* scratch, std::uint64_t have, std::uint64_t at, std::uint64_t k,
                     std::uint64_t rows, std::uint64_t inputs, const float* x, std::uint64_t x_bytes,
-                    const float* y, std::uint64_t y_bytes, std::uint64_t* bytes_out) {
+                    const float* y, std::uint64_t y_bytes, std::uint64_t* bytes_out,
+                    const float* c = nullptr, std::uint64_t c_bytes = 0) {
   *bytes_out = 0;
   const std::uint64_t need = AffinePreparedBytes(k, rows, inputs);
   if (scratch == nullptr || need == 0 || at > have || have - at < need) return nullptr;
   const std::uint64_t want = std::min(have - at, std::max(need, AffineStreamKBytes(rows)));
   auto* base = static_cast<std::byte*>(const_cast<void*>(scratch)) + at;
-  if (!Aligned(base, 16) || !Apart(base, want, x, x_bytes) || !Apart(base, want, y, y_bytes)) {
-    if (want == need || !Aligned(base, 16) || !Apart(base, need, x, x_bytes) ||
-        !Apart(base, need, y, y_bytes))
-      return nullptr;
+  const auto fits = [&](std::uint64_t bytes) {
+    return Aligned(base, 16) && Apart(base, bytes, x, x_bytes) && Apart(base, bytes, y, y_bytes) &&
+           (c == nullptr || Apart(base, bytes, c, c_bytes));
+  };
+  if (!fits(want)) {
+    if (want == need || !fits(need)) return nullptr;
     *bytes_out = need;
     return base;
   }
@@ -417,24 +428,7 @@ Status RunVector(const Product& p, Stream stream) {
   if (!decoded) return Refused("vector: unsupported decoder");
   DecoderId id = *decoded;
   const bool permuted = id == DecoderId::kAffinePermuted;
-  if (permuted) {
-    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, PermutedProductScratch(op->k, p.rows),
-                               p.x, p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
-        !ok)
-      return ok;
-    id = DecoderId::kAffineSplit;
-  }
-  Args a;
-  if (id == DecoderId::kAffineSplit) {
-    a.prepared = PreparedInput(p.scratch, p.scratch_bytes,
-                               permuted ? Align256(PermutedProductScratch(op->k, p.rows)) : 0,
-                               op->k, p.rows, 1, p.x, p.rows * p.x_stride * 4, p.y,
-                               p.rows * p.y_stride * 4, &a.prepared_bytes);
-    if (permuted) {
-      a.order = op->input_order;
-      a.gather_scratch = static_cast<float*>(p.scratch);
-    }
-  }
+  if (permuted) id = DecoderId::kAffineSplit;
   if (p.c != nullptr) {
     const bool supports_c = id == DecoderId::kFp8ScaledSplit || id == DecoderId::kMxfp8Split ||
                             id == DecoderId::kMxfp8Atoms || id == DecoderId::kNvfp4Split ||
@@ -444,6 +438,29 @@ Status RunVector(const Product& p, Stream stream) {
     }
     if (p.rows > 1 && p.c_stride < p.outputs) {
       return Refused("vector: residual row stride shorter than outputs");
+    }
+  }
+  const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, op->k, 4);
+  const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4);
+  const std::uint64_t c_bytes =
+      p.c != nullptr ? RowSpanBytes(p.rows, p.c_stride, p.outputs, 4) : 0U;
+  if (permuted) {
+    const std::uint64_t perm_need = PermutedProductScratch(op->k, p.rows);
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, perm_need, p.x, x_bytes, p.y, y_bytes);
+        !ok)
+      return ok;
+    if (p.c != nullptr && !Apart(p.scratch, perm_need, p.c, c_bytes)) {
+      return Refused("vector: permuted scratch overlaps residual");
+    }
+  }
+  Args a;
+  if (id == DecoderId::kAffineSplit) {
+    a.prepared = PreparedInput(
+        p.scratch, p.scratch_bytes, permuted ? Align256(PermutedProductScratch(op->k, p.rows)) : 0,
+        op->k, p.rows, 1, p.x, x_bytes, p.y, y_bytes, &a.prepared_bytes, p.c, c_bytes);
+    if (permuted) {
+      a.order = op->input_order;
+      a.gather_scratch = static_cast<float*>(p.scratch);
     }
   }
   a.w = *op;
@@ -513,11 +530,12 @@ Status RunVectorMulti(const MultiProduct& p, Stream stream) {
   const bool permuted = first_id == DecoderId::kAffinePermuted;
   std::uint64_t prep_off = 0;
   std::uint32_t num_orders = 1U;
+  const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, k, 4);
   if (permuted) {
     const std::uint64_t gather_need = PermutedProductScratch(k, p.rows);
     for (std::uint32_t i = 0U; i < p.num_projs; ++i) {
-      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, gather_need, p.x,
-                                 p.rows * p.x_stride * 4, p.y[i], p.rows * p.y_stride[i] * 4);
+      if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, gather_need, p.x, x_bytes, p.y[i],
+                                 RowSpanBytes(p.rows, p.y_stride[i], p.outputs[i], 4));
           !ok)
         return ok;
     }
@@ -545,9 +563,9 @@ Status RunVectorMulti(const MultiProduct& p, Stream stream) {
   const std::uint64_t need = avail >= need_all ? need_all : need_one;
   if (p.scratch != nullptr && avail >= need && Aligned(p.scratch, 16)) {
     auto* prep_base = static_cast<std::byte*>(p.scratch) + prep_off;
-    bool apart = Apart(prep_base, need, p.x, p.rows * p.x_stride * 4);
+    bool apart = Apart(prep_base, need, p.x, x_bytes);
     for (std::uint32_t i = 0U; apart && i < p.num_projs; ++i) {
-      apart = Apart(prep_base, need, p.y[i], p.rows * p.y_stride[i] * 4);
+      apart = Apart(prep_base, need, p.y[i], RowSpanBytes(p.rows, p.y_stride[i], p.outputs[i], 4));
     }
     if (apart) {
       a.prepared = prep_base;
@@ -581,8 +599,9 @@ Status RunVectorQ8(const Product& p, Stream stream) {
     return ok;
   }
   const std::uint64_t need = VectorQ8Scratch(op->k, p.rows);
-  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
-                             p.rows * p.y_stride * 4);
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x,
+                             RowSpanBytes(p.rows, p.x_stride, op->k, 4), p.y,
+                             RowSpanBytes(p.rows, p.y_stride, p.outputs, 4));
       !ok) {
     return ok;
   }
@@ -605,7 +624,7 @@ Status RunQ8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, 
   const std::uint64_t need = VectorQ8Scratch(k, rows);
   if (x == nullptr || out == nullptr || need == 0 || rows > kMaxVectorRows || k >= kMaxK ||
       !Aligned(x, 16) || x_stride % 4 != 0 || (rows > 1 && x_stride < k) || !Aligned(out, 16) ||
-      out_bytes < need || !Apart(out, need, x, rows * x_stride * 4)) {
+      out_bytes < need || !Apart(out, need, x, RowSpanBytes(rows, x_stride, k, 4))) {
     return Refused("q8 prepare: invalid input or output buffer");
   }
   if (layout == ir::Q8PrepareLayout::kQ1BitTransposed) {
@@ -635,8 +654,9 @@ Status RunPreparedVectorQ8(const Product& p, const void* prepared, std::uint64_t
     return ok;
   }
   const std::uint64_t need = VectorQ8Scratch(op->k, p.rows);
-  if (auto ok = CheckScratch(prepared, prepared_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
-                             p.rows * p.y_stride * 4);
+  if (auto ok = CheckScratch(prepared, prepared_bytes, need, p.x,
+                             RowSpanBytes(p.rows, p.x_stride, op->k, 4), p.y,
+                             RowSpanBytes(p.rows, p.y_stride, p.outputs, 4));
       !ok) {
     return ok;
   }
@@ -689,8 +709,9 @@ Status RunVectorGluQ8(const GluProduct& p, Stream stream) {
     return ok;
   }
   const std::uint64_t need = VectorQ8Scratch(gate->k, p.rows);
-  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
-                             p.rows * p.y_stride * 4);
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x,
+                             RowSpanBytes(p.rows, p.x_stride, gate->k, 4), p.y,
+                             RowSpanBytes(p.rows, p.y_stride, p.outputs, 4));
       !ok) {
     return ok;
   }
@@ -739,7 +760,8 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
   if (launch == nullptr) return Refused("matrix: decoder does not support this arithmetic");
   if (permuted) {
     if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, PermutedProductScratch(op->k, p.rows),
-                               p.x, p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
+                               p.x, RowSpanBytes(p.rows, p.x_stride, op->k, 4), p.y,
+                               RowSpanBytes(p.rows, p.y_stride, p.outputs, 4));
         !ok)
       return ok;
     auto* g = static_cast<float*>(p.scratch);
@@ -794,7 +816,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                                kMaxMatrixRows, p.first, p.first + p.outputs, op->rows));
   const bool f16 = p.weight.format.params.f16_activations;
   if (f16 && (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kNvfp4Split ||
-              id == DecoderId::kQ1_0Blocks || id == DecoderId::kPq2_0Blocks))
+              id == DecoderId::kNvfp4Atoms || id == DecoderId::kQ1_0Blocks ||
+              id == DecoderId::kPq2_0Blocks))
     return Refused("dequant gemm: NVFP4, Q1_0 and PQ2_0 decode to BF16 only");
   const bool bf16_input = p.x_bf16 != nullptr;
   const bool bf16_output = p.y_bf16 != nullptr;
@@ -836,10 +859,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {
       const std::uint64_t x_bf16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
       const std::uint64_t y_bytes =
-          p.rows * p.y_stride * (bf16_output ? std::uint64_t{2} : std::uint64_t{4});
+          RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
       const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
       if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
-          Apart(p.scratch, x_bf16_bytes, p.x, p.rows * p.x_stride * 4U) &&
+          Apart(p.scratch, x_bf16_bytes, p.x, RowSpanBytes(p.rows, p.x_stride, op->k, 4U)) &&
           Apart(p.scratch, x_bf16_bytes, y_span, y_bytes)) {
         if (auto ok = LaunchConvertInput({.x = p.x,
                                           .rows = static_cast<std::uint32_t>(p.rows),
@@ -882,10 +905,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {
       const std::uint64_t x_bf16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
       const std::uint64_t y_bytes =
-          p.rows * p.y_stride * (bf16_output ? std::uint64_t{2} : std::uint64_t{4});
+          RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
       const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
       if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
-          Apart(p.scratch, x_bf16_bytes, p.x, p.rows * p.x_stride * 4U) &&
+          Apart(p.scratch, x_bf16_bytes, p.x, RowSpanBytes(p.rows, p.x_stride, op->k, 4U)) &&
           Apart(p.scratch, x_bf16_bytes, y_span, y_bytes)) {
         if (auto ok = LaunchConvertInput({.x = p.x,
                                           .rows = static_cast<std::uint32_t>(p.rows),
@@ -923,8 +946,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       p.rows <= 1024U) {
     const std::uint64_t x_f16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
     if (p.scratch != nullptr && p.scratch_bytes >= x_f16_bytes && Aligned(p.scratch, 16) &&
-        Apart(p.scratch, x_f16_bytes, p.x, p.rows * p.x_stride * 4U) &&
-        Apart(p.scratch, x_f16_bytes, p.y, p.rows * p.y_stride * 4U)) {
+        Apart(p.scratch, x_f16_bytes, p.x, RowSpanBytes(p.rows, p.x_stride, op->k, 4U)) &&
+        Apart(p.scratch, x_f16_bytes, p.y, RowSpanBytes(p.rows, p.y_stride, p.outputs, 4U))) {
       if (auto ok = LaunchConvertInput({.x = p.x,
                                         .rows = static_cast<std::uint32_t>(p.rows),
                                         .x_stride = p.x_stride,
@@ -952,10 +975,11 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const bool skip_input_scratch = bf16_input && !permuted;
   const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows, bf16_input, permuted);
   const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
-  const std::uint64_t x_span_bytes = bf16_input ? (p.rows * op->k * 2) : (p.rows * p.x_stride * 4);
+  const std::uint64_t x_span_bytes =
+      bf16_input ? (p.rows * op->k * 2U) : RowSpanBytes(p.rows, p.x_stride, op->k, 4U);
   const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
   const std::uint64_t y_span_bytes =
-      p.rows * p.y_stride * (bf16_output ? std::uint64_t{2} : std::uint64_t{4});
+      RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_output ? 2U : 4U);
   if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_span, x_span_bytes, y_span,
                              y_span_bytes);
       !ok)
@@ -1120,8 +1144,8 @@ Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
   std::uint64_t pipe_x_stride = p.x_stride;
   if (!bf16_in) {
     const std::uint64_t need = p.rows * static_cast<std::uint64_t>(gop->k) * 2U;
-    const std::uint64_t x_bytes = p.rows * p.x_stride * 4U;
-    const std::uint64_t y_bytes = p.rows * p.y_stride * (bf16_out ? 2U : 4U);
+    const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, gop->k, 4U);
+    const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
     const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
     if (p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
         Apart(p.scratch, need, p.x, x_bytes) && Apart(p.scratch, need, y_span, y_bytes)) {
@@ -1283,6 +1307,7 @@ Status RunRmsNormFp8PrepareBf16Projs(const float* x, std::uint64_t rows, std::ui
                                      std::uint64_t payload_bytes, const void* w0, std::uint64_t n0,
                                      const void* w1, std::uint64_t n1, float* y0, float* y1,
                                      Stream stream) {
+  if (!fp8::Available()) return Refused("rms_norm fp8 prepare bf16 projs: needs sm_121a");
   if (rows == 0 || rows > kMaxMatrixRows || k == 0 || k % fp8::kGroup != 0 ||
       k > std::numeric_limits<std::uint32_t>::max() || !std::isfinite(eps) || eps < 0.0F)
     return Refused("rms_norm fp8 prepare bf16 projs: invalid shape or eps");
@@ -1390,9 +1415,9 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
                p.up_stride % (16 / x_elem) != 0) {
       return Refused("fp8 gemm: up must be 16-byte aligned with valid row stride");
     }
-    const bool glu_kind_ok =
-        static_cast<std::uint8_t>(p.glu.kind) <= static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
-        p.glu.kind == ir::GluKind::kSigmoidMul;
+    const bool glu_kind_ok = static_cast<std::uint8_t>(p.glu.kind) <=
+                                 static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
+                             p.glu.kind == ir::GluKind::kSigmoidMul;
     if (p.glu.swapped || !glu_kind_ok)
       return Refused("fp8 gemm: the GLU of two sources, of a known kind");
     if (!Apart(up_ptr, span(p.up_stride, op->k, x_elem), y_ptr, y_bytes))
@@ -1797,13 +1822,15 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
     return Refused(std::format("vector_glu: no instantiation for gate {} with up {}",
                                DecoderName(g), DecoderName(u)));
   }
+  const std::uint64_t x_bytes = RowSpanBytes(p.rows, p.x_stride, gate->k, 4);
+  const std::uint64_t y_bytes = RowSpanBytes(p.rows, p.y_stride, p.outputs, 4);
   const std::uint32_t* order = nullptr;
   const std::uint32_t* order2 = nullptr;
   if (gate_permuted || up_permuted) {
     if (!(gate_permuted && up_permuted))
       return Refused("vector_glu: an act-order weight pairs with another act-order weight");
     if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, PermutedGluScratch(gate->k, p.rows), p.x,
-                               p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
+                               x_bytes, p.y, y_bytes);
         !ok)
       return ok;
     order = gate->input_order;
@@ -1812,10 +1839,10 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   Args a;
   if (g == DecoderId::kAffineSplit && u == DecoderId::kAffineSplit) {
     const std::uint64_t inputs = order2 != nullptr ? 2 : 1;
-    a.prepared = PreparedInput(p.scratch, p.scratch_bytes,
-                               gate_permuted ? Align256(PermutedGluScratch(gate->k, p.rows)) : 0,
-                               gate->k, p.rows, inputs, p.x, p.rows * p.x_stride * 4, p.y,
-                               p.rows * p.y_stride * 4, &a.prepared_bytes);
+    a.prepared =
+        PreparedInput(p.scratch, p.scratch_bytes,
+                      gate_permuted ? Align256(PermutedGluScratch(gate->k, p.rows)) : 0, gate->k,
+                      p.rows, inputs, p.x, x_bytes, p.y, y_bytes, &a.prepared_bytes);
     if (gate_permuted) {
       a.order = order;
       a.order2 = order2;
@@ -1938,8 +1965,9 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     // split product over those rows (pair p reads gathered row p).
     const std::uint64_t rows_bytes = p.pairs * k * sizeof(float);
     const std::uint64_t need = PermutedGroupedScratch(k, p.pairs);
-    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.x_rows * p.x_stride * 4,
-                               p.y, p.y_rows * p.y_stride * 4);
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x,
+                               RowSpanBytes(p.x_rows, p.x_stride, k, 4), p.y,
+                               RowSpanBytes(p.y_rows, p.y_stride, p.outputs, 4));
         !ok)
       return ok;
     // Nor over the worklist and the expert table the gather and product read.
@@ -1981,9 +2009,9 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
     const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
     const std::uint64_t y_span_bytes =
-        p.y_rows * p.y_stride * (bf16_out ? std::uint64_t{2} : std::uint64_t{4});
+        RowSpanBytes(p.y_rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
     if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
-        Apart(p.scratch, x_bf16_bytes, p.x, p.x_rows * p.x_stride * 4U) &&
+        Apart(p.scratch, x_bf16_bytes, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
         Apart(p.scratch, x_bf16_bytes, y_span, y_span_bytes) &&
         Apart(p.scratch, x_bf16_bytes, p.experts, p.experts_count * sizeof(Operand)) &&
         Apart(p.scratch, x_bf16_bytes, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) &&
@@ -2140,9 +2168,9 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
     const std::uint64_t x_bf16_bytes = p.x_rows * k * 2U;
     const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
     const std::uint64_t y_span_bytes =
-        p.y_rows * p.y_stride * (bf16_out ? std::uint64_t{2} : std::uint64_t{4});
+        RowSpanBytes(p.y_rows, p.y_stride, p.outputs, bf16_out ? 2U : 4U);
     if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
-        Apart(p.scratch, x_bf16_bytes, p.x, p.x_rows * p.x_stride * 4U) &&
+        Apart(p.scratch, x_bf16_bytes, p.x, RowSpanBytes(p.x_rows, p.x_stride, k, 4U)) &&
         Apart(p.scratch, x_bf16_bytes, y_span, y_span_bytes) &&
         Apart(p.scratch, x_bf16_bytes, p.experts, p.experts_count * sizeof(Operand)) &&
         Apart(p.scratch, x_bf16_bytes, p.up_experts, p.experts_count * sizeof(Operand)) &&

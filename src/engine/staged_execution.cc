@@ -1155,6 +1155,7 @@ Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_
         if (request.ports[i].format != current.ports[i].format ||
             request.ports[i].owner != current.ports[i].owner ||
             request.ports[i].external != current.ports[i].external ||
+            request.ports[i].persistent != current.ports[i].persistent ||
             request.ports[i].view_of != current.ports[i].view_of ||
             request.ports[i].view_offset != current.ports[i].view_offset) {
           cached_states_.push_back(std::move(target));

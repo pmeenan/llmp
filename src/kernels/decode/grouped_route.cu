@@ -113,13 +113,15 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
       const auto cnt = static_cast<std::uint32_t>(count[e]);
       for (std::uint32_t off = 0; off < cnt; off += r.tile_m) {
         const std::uint32_t m_cnt = min(r.tile_m, cnt - off);
-        r.tile_descs[tile_idx++] = GroupedTileDesc{
-            .group = c, .m_start = static_cast<std::uint32_t>(at) + off, .m_count = m_cnt,
-            .pad = 0U};
+        r.tile_descs[tile_idx++] = GroupedTileDesc{.group = c,
+                                                   .m_start = static_cast<std::uint32_t>(at) + off,
+                                                   .m_count = m_cnt,
+                                                   .pad = 0U};
       }
       if (c + 1U == used_groups) *r.tile_count = tile_idx;
     }
     at += count[e];
+    if (c + 1U == used_groups) r.offsets[r.groups] = at;
     ++c;
   }
   for (std::uint32_t g = used_groups + threadIdx.x; g < r.groups; g += blockDim.x) {
@@ -128,9 +130,9 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
     if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
   }
-  if (threadIdx.x == 0) {
-    r.offsets[r.groups] = total;
-    if (emit_tiles && used_groups == 0U) *r.tile_count = 0U;
+  if (threadIdx.x == 0 && used_groups == 0U) {
+    r.offsets[r.groups] = 0;
+    if (emit_tiles) *r.tile_count = 0U;
   }
   __syncthreads();
   for (std::uint32_t p = threadIdx.x; p < pairs; p += blockDim.x) {
@@ -224,13 +226,15 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
       const auto ucnt = static_cast<std::uint32_t>(cnt);
       for (std::uint32_t off = 0; off < ucnt; off += r.tile_m) {
         const std::uint32_t m_cnt = min(r.tile_m, ucnt - off);
-        r.tile_descs[tile_idx++] = GroupedTileDesc{
-            .group = c, .m_start = static_cast<std::uint32_t>(at) + off, .m_count = m_cnt,
-            .pad = 0U};
+        r.tile_descs[tile_idx++] = GroupedTileDesc{.group = c,
+                                                   .m_start = static_cast<std::uint32_t>(at) + off,
+                                                   .m_count = m_cnt,
+                                                   .pad = 0U};
       }
       if (c + 1U == used_groups) *r.tile_count = tile_idx;
     }
     at += cnt;
+    if (c + 1U == used_groups) r.offsets[r.groups] = at;
     ++c;
   }
   for (std::uint32_t g = used_groups + threadIdx.x; g < r.groups; g += blockDim.x) {
@@ -239,9 +243,9 @@ __global__ void __launch_bounds__(kThreads) RouteCompactAndTilesKernel(const Res
     if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
     if (r.second_scales_out != nullptr) r.second_scales_out[g] = 0.0F;
   }
-  if (threadIdx.x == 0) {
-    r.offsets[r.groups] = total;
-    if (emit_tiles && used_groups == 0U) *r.tile_count = 0U;
+  if (threadIdx.x == 0 && used_groups == 0U) {
+    r.offsets[r.groups] = 0;
+    if (emit_tiles) *r.tile_count = 0U;
   }
 }
 
@@ -279,15 +283,14 @@ Status PrepareResidentRoute(const ResidentRoute& r, Stream stream) {
                                        r.experts, r.used, r.tokens, r.groups));
   auto* const s = static_cast<cudaStream_t>(stream);
   if (pairs > kMultiCtaRouteMinPairs && r.work_counts != nullptr) {
-    const cudaError_t memset_err =
-        cudaMemsetAsync(r.work_counts, 0, static_cast<std::size_t>(r.experts) * sizeof(std::int32_t),
-                        s);
+    const cudaError_t memset_err = cudaMemsetAsync(
+        r.work_counts, 0, static_cast<std::size_t>(r.experts) * sizeof(std::int32_t), s);
     if (memset_err != cudaSuccess)
       return std::unexpected(std::string("grouped route: ") + cudaGetErrorString(memset_err));
-    const std::uint64_t raw_blocks = (pairs + (kMultiThreads * 4ULL) - 1ULL) / (kMultiThreads * 4ULL);
-    const unsigned blocks =
-        static_cast<unsigned>(raw_blocks < 1ULL ? 1ULL
-                              : (raw_blocks > kMaxMultiBlocks ? kMaxMultiBlocks : raw_blocks));
+    const std::uint64_t raw_blocks =
+        (pairs + (kMultiThreads * 4ULL) - 1ULL) / (kMultiThreads * 4ULL);
+    const unsigned blocks = static_cast<unsigned>(
+        raw_blocks < 1ULL ? 1ULL : (raw_blocks > kMaxMultiBlocks ? kMaxMultiBlocks : raw_blocks));
     RouteHistogramKernel<<<blocks, kMultiThreads, 0, s>>>(r);
     RouteCompactAndTilesKernel<<<1, kThreads, 0, s>>>(r);
     RouteScatterKernel<<<blocks, kMultiThreads, 0, s>>>(r);

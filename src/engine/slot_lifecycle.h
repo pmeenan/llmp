@@ -98,6 +98,13 @@ struct SlotLifecycleOptions {
   // Position-to-cell metadata survives an ordinary spill/restore.
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::function<void(std::uint32_t slot)> content_changed = {};
+  // Invoked before slot state mutations, device copies, spills, restores, or
+  // closure changes so any in-flight pipelined GPU step drains first.
+  // `slot == UINT32_MAX` covers multi-slot operations; `preserve_state` is
+  // true when the caller expects `slot`'s device state to match its committed
+  // position (spill or checkpoint readback) rather than replacing it.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::function<Status(std::uint32_t slot, bool preserve_state)> before_content_change = {};
 };
 
 class SlotLifecycle;

@@ -289,9 +289,22 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
     return std::unexpected("sibling EXL3 plan arguments out of bounds");
   }
   const int count = static_cast<int>(ns.size());
+  constexpr auto kIntMax = static_cast<std::uint64_t>(INT32_MAX);
+  if (static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(k) *
+          static_cast<std::uint64_t>(count) >
+      kIntMax) {
+    return std::unexpected("sibling EXL3 input extent exceeds int32 index bounds");
+  }
+  const std::uint64_t trellis_stride =
+      (16ULL * static_cast<std::uint64_t>(bits)) + (half_bit ? 8ULL : 0ULL);
   for (const int n : ns) {
     if (n < kHadamardBlock || n > kMaxDimension || (n % kHadamardBlock) != 0) {
       return std::unexpected("sibling EXL3 output width out of bounds");
+    }
+    if (static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(n) > kIntMax ||
+        static_cast<std::uint64_t>(k / 16) * static_cast<std::uint64_t>(n / 16) * trellis_stride >
+            kIntMax) {
+      return std::unexpected("sibling EXL3 weight or output extent exceeds int32 index bounds");
     }
   }
   const auto& counts =
@@ -330,7 +343,8 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
       cand.shape = shape;
       int total_slices = 0;
       int max_slice_n = 0;
-      int min_kn_slices = std::numeric_limits<int>::max();
+      std::uint64_t min_kn_slices = kIntMax;
+      std::uint64_t max_kn_slices = 0;
       bool ok = true;
       for (int i = 0; i < count; ++i) {
         const int n = ns[static_cast<std::size_t>(i)];
@@ -344,16 +358,30 @@ std::expected<SiblingPlan, std::string> DefaultSiblingPlan(format::Codebook code
           sn = target_w;
           sc = n / target_w;
         }
+        const std::uint64_t kn_slices = static_cast<std::uint64_t>(k / kTileK[at]) *
+                                        static_cast<std::uint64_t>(sn / kTileN[at]);
+        if (kn_slices == 0 || kn_slices > kIntMax) {
+          ok = false;
+          break;
+        }
         cand.slice_n[static_cast<std::size_t>(i)] = sn;
         cand.slice_count[static_cast<std::size_t>(i)] = sc;
         total_slices += sc;
         max_slice_n = std::max(max_slice_n, sn);
-        min_kn_slices = std::min(min_kn_slices, (k / kTileK[at]) * (sn / kTileN[at]));
+        min_kn_slices = std::min(min_kn_slices, kn_slices);
+        max_kn_slices = std::max(max_kn_slices, kn_slices);
       }
       if (!ok || total_slices < 2 || total_slices > kMaxSiblingSlices || total_slices > resident) {
         continue;
       }
-      const int blocks = std::min(resident / total_slices, min_kn_slices);
+      if (static_cast<std::uint64_t>(total_slices) *
+              static_cast<std::uint64_t>(max_slice_n / kHadamardBlock) >
+          1024ULL * 1024ULL) {
+        continue;
+      }
+      const int max_blocks_by_slice = static_cast<int>(kIntMax / max_kn_slices);
+      const int blocks =
+          std::min({resident / total_slices, static_cast<int>(min_kn_slices), max_blocks_by_slice});
       if (blocks < 1) continue;
       // Minimize critical-path columns per block (max_slice_n / blocks), so
       // unequal-width siblings balance across SMs instead of leaving small

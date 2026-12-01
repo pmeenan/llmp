@@ -984,11 +984,14 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
   const auto ok_group = [](std::uint32_t g) {
     return g == 32U || g == 64U || (g >= 128U && (g % 128U) == 0U);
   };
+  const bool ok_scale = w0->params.scale == format::AffineScale::kBF16 ||
+                        w0->params.scale == format::AffineScale::kF16 ||
+                        w0->params.scale == format::AffineScale::kF32;
   if (w0->encoding != Encoding::kAffine ||
       (w0->layout != Layout::kSplit && w0->layout != Layout::kPermutedSplit) ||
-      w0->params.bits != 4 || !ok_group(w0->params.group) || (q.k % w0->params.group) != 0U ||
-      w0->ne[0] != q.k || w0->ne[1] == 0 || w0->ne[1] >= (1ULL << 31) || w0->ne[2] != 1 ||
-      w0->ne[3] != 1)
+      w0->params.bits != 4 || !ok_group(w0->params.group) || !ok_scale ||
+      (q.k % w0->params.group) != 0U || !WeightReadable(*w0) || w0->ne[0] != q.k ||
+      w0->ne[1] == 0 || w0->ne[1] >= (1ULL << 31) || w0->ne[2] != 1 || w0->ne[3] != 1)
     return false;
   ir::ProductArithmetic arith = ir::ProductArithmetic::kImplementation;
   if (q.params.size() >= sizeof(ir::ProductParams)) {
@@ -1012,15 +1015,15 @@ bool AcceptsVectorMulti(const execution::CapabilityQuery& q) {
         wi->params.bits != 4 || wi->params.group != w0->params.group ||
         wi->params.zero_point != w0->params.zero_point ||
         wi->params.f16_activations != w0->params.f16_activations ||
-        wi->params.scale != w0->params.scale || wi->ne[0] != q.k || wi->ne[1] == 0 ||
-        wi->ne[1] >= (1ULL << 31) || wi->ne[2] != 1 || wi->ne[3] != 1)
+        wi->params.scale != w0->params.scale || !WeightReadable(*wi) || wi->ne[0] != q.k ||
+        wi->ne[1] == 0 || wi->ne[1] >= (1ULL << 31) || wi->ne[2] != 1 || wi->ne[3] != 1)
       return false;
   }
   for (std::uint8_t i = 0; i < num_projs; ++i) {
     const auto* yi = Operand(q, static_cast<std::uint8_t>(execution::kOutputOperand + i));
     const auto* wi = Operand(q, i);
     if (yi != nullptr &&
-        (yi->encoding != Encoding::kF32 || yi->layout != Layout::kDense ||
+        (yi->encoding != Encoding::kF32 || yi->layout != Layout::kDense || !Packed(*yi, 4) ||
          (yi->ne[0] != 0 &&
           yi->ne != std::array{wi->ne[1], q.rows, std::uint64_t{1}, std::uint64_t{1}})))
       return false;
@@ -1150,8 +1153,8 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (!is_nvfp4 && (bf16_x || bf16_out) && !AffineGroupedPipeArch(*gate, q.arch)) return false;
   if (!gate->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
   if ((gate->memory && gate->memory->is_view) || (up->memory && up->memory->is_view)) return false;
-  if (up->encoding != gate->encoding || up->layout != gate->layout || up->ne != gate->ne ||
-      p.hidden != gate->ne[1])
+  if (up->encoding != gate->encoding || up->layout != gate->layout || up->params != gate->params ||
+      up->ne != gate->ne || p.hidden != gate->ne[1])
     return false;
   if (up_scale != nullptr && up_scale->ne[0] != 0) {
     const bool shape_e = up_scale->ne[0] == gate->ne[2] && up_scale->ne[1] == 1;
@@ -1159,11 +1162,7 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
     if ((!shape_e && !shape_1e) || up_scale->ne[2] != 1 || up_scale->ne[3] != 1) return false;
   }
   if (is_nvfp4 && ids->ne[1] < kGroupedGluMinRows) return false;
-  if (!is_nvfp4 && (bf16_x || bf16_out) &&
-      (ids->ne[1] < kGroupedGluMinRows || up->params.bits != gate->params.bits ||
-       up->params.group != gate->params.group || up->params.zero_point != gate->params.zero_point ||
-       up->params.symmetric != gate->params.symmetric))
-    return false;
+  if (!is_nvfp4 && (bf16_x || bf16_out) && ids->ne[1] < kGroupedGluMinRows) return false;
   const DecoderId gate_decoder =
       is_mxfp8
           ? (gate->layout == Layout::kScaleAtoms ? DecoderId::kMxfp8Atoms : DecoderId::kMxfp8Split)

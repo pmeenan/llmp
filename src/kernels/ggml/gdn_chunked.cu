@@ -556,10 +556,9 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
           const int tok = (8 * nt) + (2 * ti) + (e % 2);
           const int col = vb0 + vw + gi + ((e / 2) * 8);
           if constexpr (kOutBf16) {
-            vr[nt][e] = tok < n
-                            ? __ldcg(a.state_out + (static_cast<std::int64_t>(h) * kD * kD) +
-                                     (static_cast<std::int64_t>(tok) * kD) + col)
-                            : 0.f;
+            vr[nt][e] = tok < n ? __ldcg(a.state_out + (static_cast<std::int64_t>(h) * kD * kD) +
+                                         (static_cast<std::int64_t>(tok) * kD) + col)
+                                : 0.f;
           } else {
             vr[nt][e] =
                 tok < n ? __ldcg(dst + (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + col)
@@ -1054,10 +1053,8 @@ __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProduc
   const int warp = tid >> 5;
   const int k8 = a.k >> 3;
 
-  const W* __restrict__ wa_row =
-      static_cast<const W*>(a.wa) + (static_cast<std::int64_t>(h) * a.k);
-  const W* __restrict__ wb_row =
-      static_cast<const W*>(a.wb) + (static_cast<std::int64_t>(h) * a.k);
+  const W* __restrict__ wa_row = static_cast<const W*>(a.wa) + (static_cast<std::int64_t>(h) * a.k);
+  const W* __restrict__ wb_row = static_cast<const W*>(a.wb) + (static_cast<std::int64_t>(h) * a.k);
 
   ggml_cuda_pdl_sync();
 
@@ -1079,8 +1076,8 @@ __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProduc
       if (kFixedTokens == 0 && r >= tokens) break;
       const float4* xr =
           reinterpret_cast<const float4*>(a.x + (static_cast<std::int64_t>(r) * a.sx));
-      const float4 x0 = __ldg(xr + (col << 1));
-      const float4 x1 = __ldg(xr + (col << 1) + 1);
+      const float4 x0 = xr[col << 1];
+      const float4 x1 = xr[(col << 1) + 1];
       sa[r] = fmaf(x0.x, wa_f[0], sa[r]);
       sa[r] = fmaf(x0.y, wa_f[1], sa[r]);
       sa[r] = fmaf(x0.z, wa_f[2], sa[r]);
@@ -1140,8 +1137,8 @@ __global__ void __launch_bounds__(256) GdnGateProductsVecKernel(const GateProduc
 
 template <typename W, typename D>
 void LaunchGdnGateProductsVec(const GateProductArgs& args, cudaStream_t stream) {
-  const ggml_cuda_kernel_launch_params params(dim3(static_cast<unsigned>(args.heads)), dim3(256),
-                                              0, stream);
+  const ggml_cuda_kernel_launch_params params(dim3(static_cast<unsigned>(args.heads)), dim3(256), 0,
+                                              stream);
   if (args.tokens == 1) {
     ggml_cuda_kernel_launch(GdnGateProductsVecKernel<W, D, 1>, params, args);
   } else if (args.tokens == 2) {
@@ -1157,10 +1154,9 @@ constexpr int kWarps = 8;
 
 template <int kMode, int kGate = 0, bool kOutBf16 = false>
 bool Raised() {
-  static const bool raised =
-      cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode, kGate, kOutBf16>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(sizeof(Smem))) == cudaSuccess;
+  static const bool raised = cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode, kGate, kOutBf16>,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  static_cast<int>(sizeof(Smem))) == cudaSuccess;
   return raised;
 }
 
@@ -1230,12 +1226,14 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
   const std::int32_t gate = shape.gate;
   const int zg = gate == 0 ? 0 : (node->src[6]->type == GGML_TYPE_BF16 ? 2 : 1);
   const bool out_bf16 = shape.out_bf16 && zg != 0;
-  const bool raised =
-      out_bf16
-          ? (bf16 ? (zg == 1 ? Raised<2, 1, true>() : Raised<2, 2, true>())
-                  : (zg == 1 ? Raised<1, 1, true>() : Raised<1, 2, true>()))
-          : (bf16 ? (zg == 0 ? Raised<2>() : zg == 1 ? Raised<2, 1>() : Raised<2, 2>())
-                  : (zg == 0 ? Raised<1>() : zg == 1 ? Raised<1, 1>() : Raised<1, 2>()));
+  const bool raised = out_bf16 ? (bf16 ? (zg == 1 ? Raised<2, 1, true>() : Raised<2, 2, true>())
+                                       : (zg == 1 ? Raised<1, 1, true>() : Raised<1, 2, true>()))
+                               : (bf16 ? (zg == 0   ? Raised<2>()
+                                          : zg == 1 ? Raised<2, 1>()
+                                                    : Raised<2, 2>())
+                                       : (zg == 0   ? Raised<1>()
+                                          : zg == 1 ? Raised<1, 1>()
+                                                    : Raised<1, 2>()));
   if (!raised) return SharedRefused("llmp.gdn.chunk");
   return launch.Run(base::Bytes(0), [node, bf16, zg, out_bf16](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
@@ -1252,8 +1250,8 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
     args.beta = static_cast<const float*>(node->src[4]->data);
     args.state_in = static_cast<const float*>(node->src[5]->data);
     args.dst = dst;
-    args.state_out = dst + (static_cast<std::int64_t>(out_bf16 ? (kD / 2) : kD) * shape.v_heads *
-                            tokens);
+    args.state_out =
+        dst + (static_cast<std::int64_t>(out_bf16 ? (kD / 2) : kD) * shape.v_heads * tokens);
     args.heads = static_cast<int>(shape.v_heads);
     args.qk_heads = static_cast<int>(shape.k_heads);
     args.grouped = shape.grouped ? 1 : 0;
@@ -1280,7 +1278,9 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
         zg == 1 ? Launch<1, 1, true>(args, stream) : Launch<1, 2, true>(args, stream);
       }
     } else if (bf16) {
-      zg == 0 ? Launch<2>(args, stream) : zg == 1 ? Launch<2, 1>(args, stream) : Launch<2, 2>(args, stream);
+      zg == 0   ? Launch<2>(args, stream)
+      : zg == 1 ? Launch<2, 1>(args, stream)
+                : Launch<2, 2>(args, stream);
     } else {
       zg == 0   ? Launch<1>(args, stream)
       : zg == 1 ? Launch<1, 1>(args, stream)

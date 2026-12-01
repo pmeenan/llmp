@@ -515,80 +515,40 @@ constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
 // ExLlamaV3's prefill). Both are the same product (scores q_nope · W_kb^T c
 // = (W_kb q_nope) · c; outputs W_vb (p · c) = p · (W_vb c)), rounded
 // differently. The expansion costs the read cells times the heads' kv_b
-// columns per chunk, so it wins only from enough rows a chunk; the table
-// below is where it was measured to win, per device architecture and MLA
-// geometry, as rows and read-cell bands (never extrapolated: a shape outside
-// every band keeps the absorbed form).
-struct ExpandedPrefillBand {
-  std::uint32_t arch = 0;
-  std::uint64_t kv_lora_rank = 0, qk_rope_dim = 0, qk_nope_dim = 0, v_dim = 0, heads = 0;
-  std::uint32_t min_rows = 0;                // a segment's rows, at least
-  std::uint32_t min_read = 0, max_read = 0;  // its read cells, inclusive
-  std::uint32_t max_rows = 0;                // its rows, at most (0: no bound)
-};
-// GB10 (sm_121), 2026-11-18 (README.md section 3: the default 4,096-row
-// chunk, prompts of 512 to 7,680 tokens, Mistral Small 4 MXFP4 GGUF on
-// spark-b and EXL3 2.03 on spark, 6 runs an arm): every band holds rows of
-// at least half its largest read, as the measured cells did (rows = read up
-// to 4,096; 3,584 rows over 7,680 cells). 512 rows (1.04x) and depths past
-// 7,680 stay absorbed.
-// Mistral Small 4's geometry (latent 256, rotary 64, nope 64, V 128, 32
-// heads: expanded K 128 / V 128) on GB10, from `min_rows` rows over
-// [min_read, max_read] cells.
-constexpr ExpandedPrefillBand Mistral4Gb10(std::uint32_t min_rows, std::uint32_t min_read,
-                                           std::uint32_t max_read) {
-  return {.arch = 121,
-          .kv_lora_rank = 256,
-          .qk_rope_dim = 64,
-          .qk_nope_dim = 64,
-          .v_dim = 128,
-          .heads = 32,
-          .min_rows = min_rows,
-          .min_read = min_read,
-          .max_read = max_read};
+// columns per chunk, so it wins only from enough rows a chunk; the crossover
+// below gates it by device capability, head geometry, chunk size, and FLOP/memory
+// budget (a shape outside the crossover keeps the absorbed form).
+// General architectural and compute crossover for expanded MHA prefill:
+// - Device must support high-throughput expanded flash attention (sm_120+).
+// - Expanded per-head K/V dimensions must stay within flash-attention head
+//   bounds (<= 256) and be strictly narrower than the absorbed latent width
+//   (qk_nope_dim + v_dim < 2 * kv_lora_rank) so attention work actually drops.
+// - Prompt chunk must be large enough (>= 512 rows) to amortize kv_b expansion
+//   and fill MMA tiles, with read-to-rows ratio <= 8 so expansion bandwidth
+//   stays bounded, and extra kv_b FLOPs over cached (read - rows) cells must
+//   be strictly smaller than attention FLOPs saved.
+bool ExpandedPrefillEligible(const Dims& d, const StepContext& step, const SegmentRows& seg,
+                             std::uint64_t read) {
+  constexpr std::uint32_t kMinExpandedArch = 120;
+  constexpr std::uint64_t kMaxExpandedHeadDim = 256;
+  constexpr std::uint64_t kMinExpandedRows = 512;
+  constexpr std::uint64_t kMaxReadToRows = 8;
+  if (step.device_arch() < kMinExpandedArch) return false;
+  if (d.qk_dim() > kMaxExpandedHeadDim || d.v_dim > kMaxExpandedHeadDim) return false;
+  const std::uint64_t expanded_width = d.qk_nope_dim + d.v_dim;
+  const std::uint64_t absorbed_width = 2 * d.kv_lora_rank;
+  if (expanded_width >= absorbed_width) return false;
+  if (seg.rows < kMinExpandedRows || read > seg.rows * kMaxReadToRows) return false;
+  if (read > seg.rows) {
+    const std::uint64_t saved_width = absorbed_width - expanded_width;
+    const unsigned __int128 extra_flops =
+        static_cast<unsigned __int128>(read - seg.rows) * d.kv_lora_rank * expanded_width;
+    const unsigned __int128 saved_flops =
+        static_cast<unsigned __int128>(seg.rows) * read * saved_width;
+    if (extra_flops >= saved_flops) return false;
+  }
+  return true;
 }
-// GLM-4.7-Flash's geometry (latent 512, rotary 64, nope 192, V 256, 20
-// heads: expanded K 256 / V 256) on GB10 (MLA-MHA2, 2026-11-18, its Q8_0
-// GGUF on spark, 6 runs an arm; quality re-gated against an FP32 forward of
-// the same weights, docs/experiments/m35-mla-mha2): 512 to 2,048 rows from
-// the start (1.08-1.16x) and 4,096 (1.09x); 3,144 rows (1.04x, its last
-// 64-row tile partial: the 32-row MMA tile) and 8,192 (1.00x; per chunk: an 8,192-token prompt's
-// first 4,096-row chunk is expanded) stay absorbed. Read cells are 256-padded, so a 769-1,023-row
-// chunk reads 1,024 cells and stays absorbed (never extrapolated).
-constexpr ExpandedPrefillBand Glm47Gb10(std::uint32_t min_rows, std::uint32_t min_read,
-                                        std::uint32_t max_read) {
-  return {.arch = 121,
-          .kv_lora_rank = 512,
-          .qk_rope_dim = 64,
-          .qk_nope_dim = 192,
-          .v_dim = 256,
-          .heads = 20,
-          .min_rows = min_rows,
-          .min_read = min_read,
-          .max_read = max_read};
-}
-// GLM32K's band (below): exactly 4,096 rows reading 8,192 to 32,768 cells.
-constexpr ExpandedPrefillBand Glm47Gb10Deep() {
-  ExpandedPrefillBand band = Glm47Gb10(4096, 8192, 32768);
-  band.max_rows = 4096;
-  return band;
-}
-// MLA-MHA2 (2026-11-18, both Mistral formats again, 6 runs an arm): 768 rows
-// won too (1.063 GGUF, 1.078 EXL3); 512 still does not (1.04).
-// GLM32K (2026-11-21, GLM-4.7-Flash Q8_0 and MXFP4_MOE, 3 runs an arm, README.md
-// section 3): with the FA2 port taking the expanded form's attention (XM2), 4,096-row chunks
-// reading 8,192 to 32,768 cells win too (the absorbed D576 kernel's 8,192 measured 1.00x
-// before it); deeper reads are unmeasured and stay absorbed.
-// F8-EXL3-SPEED (2026-11-22, Mistral Small 4 EXL3 2.03/3.03/4.03 bpw on spark and
-// spark-b): extending the 4,097..7,680 band's upper read bound to 8,192 covers the
-// second 4,096-row chunk of an 8,192-token prompt (g = 16 within ExpandedBudget);
-// deeper reads remain absorbed until measured.
-inline constexpr std::array kExpandedPrefill{
-    Mistral4Gb10(768, 768, 1023),   Mistral4Gb10(1024, 1024, 2047),
-    Mistral4Gb10(2048, 2048, 4096), Mistral4Gb10(3584, 4097, 8192),
-    Glm47Gb10(512, 512, 1023),      Glm47Gb10(1024, 1024, 2048),
-    Glm47Gb10(4096, 4096, 4096),    Glm47Gb10Deep(),
-};
 
 // The transient bytes one head of the expanded form holds for `read` cells:
 // its kv_b columns (F32 nope + v; merged kv_b also copies K_nope and V out
@@ -666,7 +626,7 @@ std::uint64_t ExpandedBytes(const Dims& d, std::uint64_t rows, std::uint64_t rea
 // The head group a segment's expanded attention runs in (heads a group), or
 // 0 for the absorbed form. A prompt segment (prefill or score, not
 // row-invariant) takes the expanded form where the step's mode allows it
-// and, measured, where a band of kExpandedPrefill holds its shape. Its
+// and, in measured mode, where ExpandedPrefillEligible accepts its shape. Its
 // bytes (ExpandedBytes: the group's K/V transients, its whole query and
 // outputs, the step's kv_b copies) are bounded by those of the absorbed
 // form it replaces times 1.5 (ExpandedBudget; up to about 1.75x of that
@@ -682,16 +642,8 @@ std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const Segmen
     return p == planner::Phase::kPrefill || p == planner::Phase::kScore;
   };
   if (!prompt(step.phase()) || (seg.origin_phase && !prompt(*seg.origin_phase))) return 0;
-  if (step.mla_prefill() == MlaPrefill::kMeasured) {
-    const auto* const band =
-        std::ranges::find_if(kExpandedPrefill, [&](const ExpandedPrefillBand& e) {
-          return e.arch == step.device_arch() && e.kv_lora_rank == d.kv_lora_rank &&
-                 e.qk_rope_dim == d.qk_rope_dim && e.qk_nope_dim == d.qk_nope_dim &&
-                 e.v_dim == d.v_dim && e.heads == d.heads && seg.rows >= e.min_rows &&
-                 (e.max_rows == 0 || seg.rows <= e.max_rows) && read >= e.min_read &&
-                 read <= e.max_read;
-        });
-    if (band == kExpandedPrefill.end()) return 0;
+  if (step.mla_prefill() == MlaPrefill::kMeasured && !ExpandedPrefillEligible(d, step, seg, read)) {
+    return 0;
   }
   const std::uint64_t budget = ExpandedBudget(d, seg.rows);
   for (std::uint64_t g = d.heads; g >= 1; --g) {

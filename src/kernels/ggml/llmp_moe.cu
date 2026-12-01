@@ -929,7 +929,7 @@ __global__ void __launch_bounds__(256, 3) Gemv(GemvArgs a) {
         for (int sub = 0; sub < 4; ++sub) {
           int4 xq;
           float d;
-          QuantizeXBlock(x, (4 * g) + sub, xq, d);
+          QuantizeXBlock<false>(x, (4 * g) + sub, xq, d);
           const auto sb =
               static_cast<std::uint8_t>((s4 >> (8U * static_cast<std::uint32_t>(sub))) & 0xffU);
           acc = Nvfp4DotBlock(q.w[2 * sub], q.w[(2 * sub) + 1], sb, xq, d, acc);
@@ -1007,7 +1007,7 @@ __global__ void __launch_bounds__(256, 3) Gemv(GemvArgs a) {
       }
       int4 xq;
       float d;
-      QuantizeXBlock(x, b, xq, d);
+      QuantizeXBlock<false>(x, b, xq, d);
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
         const auto s =
@@ -2288,7 +2288,7 @@ std::expected<std::uint64_t, KernelFailure> PlanNvfp4Gemm(const LaunchContext& l
     return Refused("the NVFP4 W4A4 GEMM runs on a compute capability 12.1 device only");
   }
   return DenseRowsOf(node).bytes() + WeightAtomBytes(node) +
-         nvfp4::Scratch(DenseGemmOf(node, nullptr, nullptr), device.nsm);
+         nvfp4::Scratch(DenseGemmOf(node, nullptr, nullptr), device.nsm, launch.device());
 }
 
 std::expected<void, KernelFailure> RunNvfp4Gemm(LaunchContext& launch, ggml_tensor* node) {
@@ -2327,7 +2327,7 @@ std::expected<void, KernelFailure> RunNvfp4Gemm(LaunchContext& launch, ggml_tens
     }
     nvfp4::Gemm gemm = DenseGemmOf(node, rows, weight_atoms);
     gemm.scratch = workspace + WeightAtomBytes(node);
-    status = nvfp4::Run(gemm, sms, context.stream());
+    status = nvfp4::Run(gemm, sms, context.stream(), context.device);
     if (status < 0) {
       // Work was queued: recorded for LaunchContext::End, which faults.
       const std::string what =
@@ -2773,8 +2773,7 @@ __global__ void Mxfp8MoeUnsortKernel(const float4* __restrict__ d, Route r,
   const int slot = static_cast<int>(idx / n4);
   const int p = r.position[slot];
   const float nan = __uint_as_float(0x7fc00000u);
-  out[idx] =
-      p >= 0 ? d[(static_cast<std::int64_t>(p) * n4) + c] : make_float4(nan, nan, nan, nan);
+  out[idx] = p >= 0 ? d[(static_cast<std::int64_t>(p) * n4) + c] : make_float4(nan, nan, nan, nan);
 }
 
 }  // namespace
@@ -2832,7 +2831,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemm(const LaunchContext
   if (device.cc != GGML_CUDA_CC_DGX_SPARK || !mxfp8::GroupedGemmAvailable()) {
     return Refused("the MXFP8 grouped GEMM runs on a compute capability 12.1 device only");
   }
-  return static_cast<std::uint64_t>(mxfp8::GroupedGemmScratch(LlmpOpInt(node, 0), device.nsm));
+  return static_cast<std::uint64_t>(
+      mxfp8::GroupedGemmScratch(LlmpOpInt(node, 0), device.nsm, launch.device()));
 }
 
 std::expected<void, KernelFailure> RunMxfp8MoeGemm(LaunchContext& launch, ggml_tensor* node) {
@@ -2865,7 +2865,7 @@ std::expected<void, KernelFailure> RunMxfp8MoeGemm(LaunchContext& launch, ggml_t
                                   .b_scales_stride = scales->nb[1],
                                   .d = node->data,
                                   .scratch = pool.get()};
-    status = mxfp8::RunGroupedGemm(gemm, sms, context.stream());
+    status = mxfp8::RunGroupedGemm(gemm, sms, context.stream(), context.device);
     if (status < 0) {
       const std::string what = std::format(
           "the CUTLASS MXFP8 grouped GEMM failed after queuing (status {})", -status - 1);

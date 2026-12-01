@@ -376,10 +376,11 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     };
     if (glu) {
       g.glu = node.Params<ir::GluParams>();
-      const auto max_kind =
-          tmpl == Template::kFp8GluGemm ? ir::GluKind::kSigmoidMul : ir::GluKind::kSwiGluOai;
-      if (g.glu.swapped ||
-          static_cast<std::uint8_t>(g.glu.kind) > static_cast<std::uint8_t>(max_kind))
+      const bool kind_ok =
+          static_cast<std::uint8_t>(g.glu.kind) <=
+              static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai) ||
+          (tmpl == Template::kFp8GluGemm && g.glu.kind == ir::GluKind::kSigmoidMul);
+      if (g.glu.swapped || !kind_ok)
         return Reject("selected FP8 GLU GEMM requires a GLU of two sources");
       ir::TensorDesc up_like = x.desc;
       if (strided_head_x) {
@@ -1164,11 +1165,14 @@ class Call final : public SelectedCall {
                     !Nvfp4W4A8Fits(g.up.stored_format, 0, g.outputs) ||
                     g.gate.stored_format.layout != g.up.stored_format.layout))
         return Reject("NVFP4 integer GLU weight geometry unsupported");
-      if (g.tmpl == Template::kVectorGluQ8 || permuted() || affine_vector() || w4a8_) {
+      if (g.tmpl == Template::kVectorGluQ8 ||
+          (g.tmpl == Template::kDequantGemmGlu && scratch_bytes() != 0) || permuted() ||
+          affine_vector() || w4a8_) {
         const auto bytes = scratch_bytes();
         const auto glu_workspace_kind = [&]() {
           if (w4a8_) return "NVFP4 integer GLU workspace";
           if (g.tmpl == Template::kVectorGluQ8) return "Q8 vector GLU workspace";
+          if (g.tmpl == Template::kDequantGemmGlu) return "affine prefill GLU workspace";
           return "affine GLU workspace";
         };
         if (workspace.base == 0 || workspace.base % (w4a8_ ? 256U : 16U) ||

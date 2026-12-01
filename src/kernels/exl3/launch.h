@@ -135,7 +135,7 @@ class LaunchContext {
     std::string (*run)(const void* context, void* stream, bool* queued) = nullptr;
     const void* context = nullptr;
   };
-  static std::expected<void, KernelFailure> PrepareMoeFused(const MoeFusedOperands& operands);
+  std::expected<void, KernelFailure> PrepareMoeFused(const MoeFusedOperands& operands) const;
   std::expected<void, KernelFailure> MoeFused(const MoeFusedOperands& operands,
                                               const HeavyTier* tier = nullptr);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or

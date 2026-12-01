@@ -193,7 +193,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     # XM2: the FA2 port's measured bands name the measured devices' compute
     # capabilities (8.6, the RTX 3080 Ti; 12.1 is a hardware constant), and
     # FA2's retained traits header its upstream __CUDA_ARCH__ >= 750 guard.
-    "src/kernels/ggml/fa2_prefill.cu": {86: "CUDA compute capability 8.6 (sm_86), a measured band's device"},
+    "src/kernels/ggml/fa2_prefill.h": {86: "CUDA compute capability 8.6 (sm_86), a measured band's device"},
     "src/kernels/ggml/fa2_kernel_traits.h": {750: "upstream FA2's __CUDA_ARCH__ >= 750 ldmatrix guard"},
     "src/kernels/ggml/vecq.cu": {
         0x3F3F: "GGML Q4_K/Q5_K packed low-6-bit scale/min bitmask (vecdotq.cuh)",

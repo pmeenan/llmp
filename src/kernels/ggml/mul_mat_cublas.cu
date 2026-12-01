@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,6 +119,8 @@ constexpr std::array<cublasLtMatmulAlgoConfigAttributes_t, 9> kLtAttributes{
     CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID};
 
 struct LtCachedPin {
+  int device = -1;
+  cublasLtHandle_t lt_h = nullptr;
   int m = 0, n = 0, k = 0;
   cudaDataType_t d_type = CUDA_R_16BF;
   bool valid = false;
@@ -140,6 +143,11 @@ struct LtCachedPin {
   }
 };
 
+struct LtPinCache {
+  std::mutex mu;
+  std::vector<std::unique_ptr<LtCachedPin>> entries;
+};
+
 const LtPinShape* FindPin(int m, int n, int k) {
   for (const LtPinShape& cand : kGb10LtPins) {
     if (cand.n_cols == m && cand.m_rows == n && cand.k == k) return &cand;
@@ -151,8 +159,10 @@ const LtPinShape* FindPin(int m, int n, int k) {
 // process's cuBLASLt is the one the build compiled against, CUBLAS_VERSION,
 // and accepts the nine pinned attributes). The pins were chosen under that
 // cuBLASLt; another may refuse or reinterpret them.
-void BuildPin(cublasLtHandle_t lt_h, const LtPinShape& pin, int m, int n, int k,
+void BuildPin(int device, cublasLtHandle_t lt_h, const LtPinShape& pin, int m, int n, int k,
               cudaDataType_t d_type, LtCachedPin& entry) {
+  entry.device = device;
+  entry.lt_h = lt_h;
   entry.m = m;
   entry.n = n;
   entry.k = k;
@@ -198,9 +208,9 @@ void BuildPin(cublasLtHandle_t lt_h, const LtPinShape& pin, int m, int n, int k,
   }
 }
 
-bool TryLaunchPinnedLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc, int sm_count,
-                           std::uintptr_t ws_base, std::size_t ws_bytes, int m, int n, int k,
-                           int lda, int ldb, int ldc, const void* a_ptr, const void* b_ptr,
+bool TryLaunchPinnedLtGemm(int device, cublasHandle_t cublas_h, cudaStream_t stream, int cc,
+                           int sm_count, std::uintptr_t ws_base, std::size_t ws_bytes, int m, int n,
+                           int k, int lda, int ldb, int ldc, const void* a_ptr, const void* b_ptr,
                            void* d_ptr, cudaDataType_t d_type) {
   if (cc != 1210 || sm_count != 48 || lda != k || ldb != k || ldc != m) return false;
   if (reinterpret_cast<std::uintptr_t>(a_ptr) % 256 != 0 ||
@@ -211,20 +221,26 @@ bool TryLaunchPinnedLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc,
   const LtPinShape* pin = FindPin(m, n, k);
   if (pin == nullptr) return false;
 
-  thread_local std::vector<std::unique_ptr<LtCachedPin>> cache;
+  // Immortal heap-allocated cache: avoids calling cublasLt*Destroy inside
+  // thread_local/static destructors during process exit / CUDA teardown.
+  static auto* const cache = new LtPinCache();
   auto* lt_h = reinterpret_cast<cublasLtHandle_t>(cublas_h);
-  LtCachedPin* entry = nullptr;
-  for (const auto& item : cache) {
-    if (item->m == m && item->n == n && item->k == k && item->d_type == d_type) {
-      entry = item.get();
-      break;
+  const LtCachedPin* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(cache->mu);
+    for (const auto& item : cache->entries) {
+      if (item->device == device && item->lt_h == lt_h && item->m == m && item->n == n &&
+          item->k == k && item->d_type == d_type) {
+        entry = item.get();
+        break;
+      }
     }
-  }
-  if (entry == nullptr) {
-    auto created = std::make_unique<LtCachedPin>();
-    BuildPin(lt_h, *pin, m, n, k, d_type, *created);
-    cache.push_back(std::move(created));
-    entry = cache.back().get();
+    if (entry == nullptr) {
+      auto created = std::make_unique<LtCachedPin>();
+      BuildPin(device, lt_h, *pin, m, n, k, d_type, *created);
+      cache->entries.push_back(std::move(created));
+      entry = cache->entries.back().get();
+    }
   }
   if (!entry->valid || entry->workspace > ws_bytes) return false;
   const float alpha = 1.0f;
@@ -256,8 +272,10 @@ std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult
   return pick;
 }
 
-void BuildHeuristic(cublasLtHandle_t lt_h, int m, int n, int k, cudaDataType_t d_type,
+void BuildHeuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, cudaDataType_t d_type,
                     std::size_t max_ws, LtCachedPin& entry) {
+  entry.device = device;
+  entry.lt_h = lt_h;
   entry.m = m;
   entry.n = n;
   entry.k = k;
@@ -301,7 +319,7 @@ void BuildHeuristic(cublasLtHandle_t lt_h, int m, int n, int k, cudaDataType_t d
   entry.valid = true;
 }
 
-bool TryLaunchHeuristicLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc,
+bool TryLaunchHeuristicLtGemm(int device, cublasHandle_t cublas_h, cudaStream_t stream, int cc,
                               std::uintptr_t ws_base, std::size_t ws_bytes, int m, int n, int k,
                               const void* a_ptr, const void* b_ptr, void* d_ptr,
                               cudaDataType_t d_type) {
@@ -311,22 +329,25 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int 
       reinterpret_cast<std::uintptr_t>(d_ptr) % 16 != 0) {
     return false;
   }
-  thread_local std::vector<std::unique_ptr<LtCachedPin>> cache;
+  // Immortal heap-allocated cache (no count cap per D-055; avoids teardown race).
+  static auto* const cache = new LtPinCache();
   auto* lt_h = reinterpret_cast<cublasLtHandle_t>(cublas_h);
-  LtCachedPin* entry = nullptr;
-  for (const auto& item : cache) {
-    if (item->m == m && item->n == n && item->k == k && item->d_type == d_type &&
-        item->max_ws == ws_bytes) {
-      entry = item.get();
-      break;
+  const LtCachedPin* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(cache->mu);
+    for (const auto& item : cache->entries) {
+      if (item->device == device && item->lt_h == lt_h && item->m == m && item->n == n &&
+          item->k == k && item->d_type == d_type && item->max_ws == ws_bytes) {
+        entry = item.get();
+        break;
+      }
     }
-  }
-  if (entry == nullptr) {
-    if (cache.size() >= 256) cache.clear();
-    auto created = std::make_unique<LtCachedPin>();
-    BuildHeuristic(lt_h, m, n, k, d_type, ws_bytes, *created);
-    cache.push_back(std::move(created));
-    entry = cache.back().get();
+    if (entry == nullptr) {
+      auto created = std::make_unique<LtCachedPin>();
+      BuildHeuristic(device, lt_h, m, n, k, d_type, ws_bytes, *created);
+      cache->entries.push_back(std::move(created));
+      entry = cache->entries.back().get();
+    }
   }
   if (!entry->valid || entry->workspace > ws_bytes) return false;
   const float alpha = 1.0f;
@@ -689,16 +710,15 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
             dst->nb[0] == sizeof(float) &&
             src0->nb[1] == static_cast<std::size_t>(lda) * sizeof(float) &&
             src1->nb[1] == static_cast<std::size_t>(ldb) * sizeof(float) &&
-            dst->nb[1] == static_cast<std::size_t>(ldc) * sizeof(float) &&
-            aligned8(src0) && aligned8(src1) &&
-            src0->ne[2] == 1 && src0->ne[3] == 1 && ne12 == 1 && ne13 == 1) {
+            dst->nb[1] == static_cast<std::size_t>(ldc) * sizeof(float) && aligned8(src0) &&
+            aligned8(src1) && src0->ne[2] == 1 && src0->ne[3] == 1 && ne12 == 1 && ne13 == 1) {
           for (int col = 0; col < n; col += 8) {
             const int chunk = std::min(8, n - col);
             ggml_tensor x_chunk = *src1;
             x_chunk.ne[1] = chunk;
-            x_chunk.data = const_cast<float*>(
-                reinterpret_cast<const float*>(src1_ptr) +
-                (static_cast<std::size_t>(col) * static_cast<std::size_t>(ldb)));
+            x_chunk.data =
+                const_cast<float*>(reinterpret_cast<const float*>(src1_ptr) +
+                                   (static_cast<std::size_t>(col) * static_cast<std::size_t>(ldb)));
             ggml_tensor dst_chunk = *dst;
             dst_chunk.ne[1] = chunk;
             dst_chunk.data = reinterpret_cast<float*>(dst_ptr) +
@@ -822,8 +842,8 @@ bool internal::TryPinnedBf16Gemm(ggml_backend_cuda_context& context, std::uintpt
                                  std::size_t ws_bytes, int m, int n, int k, const void* weights,
                                  const void* x, void* out, bool bf16_out) {
   const auto& device = ggml_cuda_info().devices[context.device];
-  return TryLaunchPinnedLtGemm(context.cublas_handle(), context.stream(), device.cc, device.nsm,
-                               ws_base, ws_bytes, m, n, k, k, k, m, weights, x, out,
+  return TryLaunchPinnedLtGemm(context.device, context.cublas_handle(), context.stream(), device.cc,
+                               device.nsm, ws_base, ws_bytes, m, n, k, k, k, m, weights, x, out,
                                bf16_out ? CUDA_R_16BF : CUDA_R_32F);
 }
 
@@ -831,8 +851,8 @@ bool internal::TryHeuristicBf16Gemm(ggml_backend_cuda_context& context, std::uin
                                     std::size_t ws_bytes, int m, int n, int k, const void* weights,
                                     const void* x, void* out, bool bf16_out) {
   const auto& device = ggml_cuda_info().devices[context.device];
-  return TryLaunchHeuristicLtGemm(context.cublas_handle(), context.stream(), device.cc, ws_base,
-                                  ws_bytes, m, n, k, weights, x, out,
+  return TryLaunchHeuristicLtGemm(context.device, context.cublas_handle(), context.stream(),
+                                  device.cc, ws_base, ws_bytes, m, n, k, weights, x, out,
                                   bf16_out ? CUDA_R_16BF : CUDA_R_32F);
 }
 
@@ -856,13 +876,22 @@ struct LtCachedHalf {
   cublasLtMatmulAlgo_t algo{};
   std::size_t workspace = 0;
   bool valid = false;
+  std::mutex bias_mu;
 
+  LtCachedHalf() = default;
+  LtCachedHalf(const LtCachedHalf&) = delete;
+  LtCachedHalf& operator=(const LtCachedHalf&) = delete;
   ~LtCachedHalf() {
     if (d != nullptr) (void)cublasLtMatrixLayoutDestroy(d);
     if (b != nullptr) (void)cublasLtMatrixLayoutDestroy(b);
     if (a != nullptr) (void)cublasLtMatrixLayoutDestroy(a);
     if (op != nullptr) (void)cublasLtMatmulDescDestroy(op);
   }
+};
+
+struct LtHalfCache {
+  std::mutex mu;
+  std::vector<std::unique_ptr<LtCachedHalf>> entries;
 };
 
 void BuildHalfHeuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k,
@@ -942,37 +971,44 @@ bool LaunchHeuristicHalf(ggml_backend_cuda_context& context, std::uintptr_t ws_b
     return false;
   }
   const bool with_bias = bias_ptr != nullptr;
-  thread_local std::vector<std::unique_ptr<LtCachedHalf>> cache;
+  // Immortal heap-allocated cache (no count cap per D-055; avoids teardown race).
+  static auto* const cache = new LtHalfCache();
   auto* lt_h = reinterpret_cast<cublasLtHandle_t>(context.cublas_handle());
   LtCachedHalf* entry = nullptr;
-  for (const auto& item : cache) {
-    if (item->device == context.device && item->lt_h == lt_h && item->m == m && item->n == n &&
-        item->k == k && item->ab_type == ab_type && item->with_bias == with_bias &&
-        item->gelu_half_out == gelu_half_out && item->half_out == half_out &&
-        item->max_ws == ws_bytes) {
-      entry = item.get();
-      break;
+  {
+    std::lock_guard<std::mutex> lock(cache->mu);
+    for (const auto& item : cache->entries) {
+      if (item->device == context.device && item->lt_h == lt_h && item->m == m && item->n == n &&
+          item->k == k && item->ab_type == ab_type && item->with_bias == with_bias &&
+          item->gelu_half_out == gelu_half_out && item->half_out == half_out &&
+          item->max_ws == ws_bytes) {
+        entry = item.get();
+        break;
+      }
     }
-  }
-  if (entry == nullptr) {
-    if (cache.size() >= 256) cache.clear();
-    auto created = std::make_unique<LtCachedHalf>();
-    BuildHalfHeuristic(context.device, lt_h, m, n, k, ab_type, with_bias, gelu_half_out, half_out,
-                       ws_bytes, *created);
-    cache.push_back(std::move(created));
-    entry = cache.back().get();
+    if (entry == nullptr) {
+      auto created = std::make_unique<LtCachedHalf>();
+      BuildHalfHeuristic(context.device, lt_h, m, n, k, ab_type, with_bias, gelu_half_out, half_out,
+                         ws_bytes, *created);
+      cache->entries.push_back(std::move(created));
+      entry = cache->entries.back().get();
+    }
   }
   if (!entry->valid || entry->workspace > ws_bytes) return false;
-  if (with_bias) {
-    if (cublasLtMatmulDescSetAttribute(entry->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr,
-                                       sizeof(bias_ptr)) != CUBLAS_STATUS_SUCCESS) {
-      return false;
-    }
-  }
   const float alpha = 1.0f;
   const float beta = 0.0f;
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
   void* ws_ptr = entry->workspace > 0 ? reinterpret_cast<void*>(ws_base) : nullptr;
+  if (with_bias) {
+    std::lock_guard<std::mutex> bias_lock(entry->bias_mu);
+    if (cublasLtMatmulDescSetAttribute(entry->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr,
+                                       sizeof(bias_ptr)) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    return cublasLtMatmul(lt_h, entry->op, &alpha, weights, entry->a, x, entry->b, &beta, out,
+                          entry->d, out, entry->d, &entry->algo, ws_ptr, entry->workspace,
+                          context.stream()) == CUBLAS_STATUS_SUCCESS;
+  }
   return cublasLtMatmul(lt_h, entry->op, &alpha, weights, entry->a, x, entry->b, &beta, out,
                         entry->d, out, entry->d, &entry->algo, ws_ptr, entry->workspace,
                         context.stream()) == CUBLAS_STATUS_SUCCESS;
@@ -1037,7 +1073,8 @@ bool internal::PinnedBf16GemmAccepted(int columns, int outputs, int inputs, bool
   bool accepted = false;
   {
     LtCachedPin entry;
-    BuildPin(lt_h, *pin, outputs, columns, inputs, bf16_out ? CUDA_R_16BF : CUDA_R_32F, entry);
+    BuildPin(ggml_cuda_get_device(), lt_h, *pin, outputs, columns, inputs,
+             bf16_out ? CUDA_R_16BF : CUDA_R_32F, entry);
     accepted = entry.valid && entry.workspace <= ws_bytes;
   }
   (void)cublasLtDestroy(lt_h);

@@ -4054,8 +4054,24 @@ std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& laun
 
 namespace {
 
+// Matches fattn_mma.cu's sparse_eligible gate: keep nodes that fattn_mma actually
+// routes to its sparse gather kernel on fattn_mma, while letting dense sliding-window
+// or small-cell nodes with an n_kv_max hint use Split-K.
+bool IsSparseEligible(const ggml_tensor* node) {
+  const std::int32_t n_kv_max = node->op_params[4];
+  if (n_kv_max <= 0) return false;
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* mask = node->src[3];
+  if (q == nullptr || k == nullptr || mask == nullptr) return false;
+  const bool any = node->op_params[kFlashAttnSparseParam] == 1;
+  return mask->ne[0] == k->ne[1] && mask->ne[1] >= q->ne[1] &&
+         k->ne[1] >= std::max<std::int64_t>(any ? 0 : 4096, 2LL * n_kv_max);
+}
+
 std::optional<FlashAttnOwners> SingleD256Gqa2Inputs(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) return std::nullopt;
+  if (node->op_params[4] < 0 || IsSparseEligible(node)) return std::nullopt;
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
@@ -4065,12 +4081,17 @@ std::optional<FlashAttnOwners> SingleD256Gqa2Inputs(const ggml_tensor* node) {
   constexpr std::int64_t kMaxSplitKCells =
       static_cast<std::int64_t>(llmp_fattn_owner::kOwnerRangeMaxGranules) * kGroup4SplitBatch;
   if (q->ne[0] != 256 || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[0] != 256 || v->ne[0] != 256 ||
-      k->ne[2] <= 0 || q->ne[2] != 2 * k->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
-      mask->ne[3] != 1 || k->ne[1] != mask->ne[0] || v->ne[1] != mask->ne[0] || mask->ne[0] < 256 ||
+      k->ne[2] <= 0 || v->ne[2] != k->ne[2] || q->ne[2] != 2 * k->ne[2] || k->ne[3] != 1 ||
+      v->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[1] < 1 || mask->ne[3] != 1 ||
+      k->ne[1] != mask->ne[0] || v->ne[1] != mask->ne[0] || mask->ne[0] < 256 ||
       mask->ne[0] > kMaxSplitKCells || (mask->ne[0] % 256) != 0)
     return std::nullopt;
   if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
       mask->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32)
+    return std::nullopt;
+  if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) ||
+      v->nb[0] != sizeof(ggml_fp16_t) || mask->nb[0] != sizeof(ggml_fp16_t) ||
+      node->nb[0] != sizeof(float))
     return std::nullopt;
   float scale = 1.0F, max_bias = 0.0F, logit_softcap = 0.0F;
   std::memcpy(&scale, node->op_params + 0, sizeof(scale));
@@ -4109,21 +4130,6 @@ std::optional<ScopedKey> SingleGroupSplitKScopedKey(const FlashAttnOwners& in) {
                 cells, 1, 1, static_cast<std::int64_t>(in.q->ne[1]),
                 static_cast<std::int64_t>(kGroup4SplitBatch) << 1},
       .bytes = sizeof(int)};
-}
-
-// Matches fattn_mma.cu's sparse_eligible gate: keep nodes that fattn_mma actually
-// routes to its sparse gather kernel on fattn_mma, while letting dense sliding-window
-// or small-cell nodes with an n_kv_max hint use Split-K.
-bool IsSparseEligible(const ggml_tensor* node) {
-  const std::int32_t n_kv_max = node->op_params[4];
-  if (n_kv_max <= 0) return false;
-  const ggml_tensor* q = node->src[0];
-  const ggml_tensor* k = node->src[1];
-  const ggml_tensor* mask = node->src[3];
-  if (q == nullptr || k == nullptr || mask == nullptr) return false;
-  const bool any = node->op_params[kFlashAttnSparseParam] == 1;
-  return mask->ne[0] == k->ne[1] && mask->ne[1] >= q->ne[1] &&
-         k->ne[1] >= std::max<std::int64_t>(any ? 0 : 4096, 2LL * n_kv_max);
 }
 
 std::optional<FlashAttnOwners> SingleD512Gqa8Inputs(const ggml_tensor* node) {

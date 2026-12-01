@@ -728,8 +728,8 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
 }
 }  // namespace
 
-std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFusedOperands& o) {
-  if (auto checked = CheckMoeFused(o); !checked) return checked;
+std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFusedOperands& o) const {
+  if (auto checked = CheckMoeFused(o, locks_); !checked) return checked;
   const int gu = HalfBits(o.bits_gu, o.half_gu);
   const int d = HalfBits(o.bits_d, o.half_d);
   const int status =
@@ -744,7 +744,7 @@ std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFused
 
 std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperands& o,
                                                            const HeavyTier* tier) {
-  if (auto checked = CheckMoeFused(o); !checked) return checked;
+  if (auto checked = CheckMoeFused(o, locks_); !checked) return checked;
   // Experts above heavy_rows are the heavy tier's: without it they would be dropped.
   if (o.heavy_rows > 0 && (tier == nullptr || tier->run == nullptr))
     return Rejected("the fused prefill MoE's heavy experts have no tier to run them");

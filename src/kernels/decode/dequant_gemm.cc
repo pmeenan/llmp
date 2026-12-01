@@ -15,12 +15,13 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <limits>
-#include <memory>
-#include <vector>
+#include <map>
+#include <mutex>
 
 #include "kernels/decode/launch.h"
 
@@ -37,32 +38,79 @@ int DeviceComputeCapability(int device) {
   return (major * 10) + minor;
 }
 
-struct LtCachedDequant {
-  int device = -1;
-  cublasLtHandle_t lt_h = nullptr;
-  int m = 0;  // cuBLAS rows (a.n)
-  int n = 0;  // cuBLAS cols (a.m)
-  int k = 0;
-  int ldd = 0;
-  cudaDataType_t ab_type = CUDA_R_16BF;
-  cudaDataType_t d_type = CUDA_R_32F;
+struct Descriptors {
   cublasLtMatmulDesc_t op = nullptr;
   cublasLtMatrixLayout_t a = nullptr;
   cublasLtMatrixLayout_t b = nullptr;
   cublasLtMatrixLayout_t d = nullptr;
-  cublasLtMatmulAlgo_t algo{};
-  bool valid = false;
 
-  LtCachedDequant() = default;
-  LtCachedDequant(const LtCachedDequant&) = delete;
-  LtCachedDequant& operator=(const LtCachedDequant&) = delete;
-  ~LtCachedDequant() {
+  Descriptors() = default;
+  Descriptors(const Descriptors&) = delete;
+  Descriptors& operator=(const Descriptors&) = delete;
+  Descriptors(Descriptors&&) = delete;
+  Descriptors& operator=(Descriptors&&) = delete;
+  ~Descriptors() {
     if (d != nullptr) (void)cublasLtMatrixLayoutDestroy(d);
     if (b != nullptr) (void)cublasLtMatrixLayoutDestroy(b);
     if (a != nullptr) (void)cublasLtMatrixLayoutDestroy(a);
     if (op != nullptr) (void)cublasLtMatmulDescDestroy(op);
   }
 };
+
+struct HeuristicKey {
+  int device = -1;
+  std::uintptr_t lt_h = 0;
+  int m = 0;  // cuBLAS rows (a.n)
+  int n = 0;  // cuBLAS cols (a.m)
+  int k = 0;
+  int ldd = 0;
+  cudaDataType_t ab_type = CUDA_R_16BF;
+  cudaDataType_t d_type = CUDA_R_32F;
+  std::uint32_t alignment = 16;
+
+  auto operator<=>(const HeuristicKey&) const = default;
+};
+
+struct CachedAlgo {
+  cublasLtMatmulAlgo_t algo{};
+  bool valid = false;
+};
+
+// One entry per distinct (device, handle, m, n, k, ldd, types, alignment):
+// plain algorithm descriptors (no cuBLASLt handles to destroy at exit) and no
+// arbitrary count cap (D-055).
+struct HeuristicCache {
+  std::mutex mutex;
+  std::map<HeuristicKey, CachedAlgo> entries;
+};
+
+HeuristicCache& DequantHeuristics() {
+  static HeuristicCache cache;
+  return cache;
+}
+
+bool InitDescriptors(int m, int n, int k, int ldd, cudaDataType_t ab_type, cudaDataType_t d_type,
+                     Descriptors& desc) {
+  const cublasOperation_t transa = CUBLAS_OP_T;
+  cublasStatus_t s = cublasLtMatmulDescCreate(&desc.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulDescSetAttribute(desc.op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
+                                       sizeof(transa));
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&desc.a, ab_type, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(m), k);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&desc.b, ab_type, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(n), k);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&desc.d, d_type, static_cast<std::uint64_t>(m),
+                                   static_cast<std::uint64_t>(n), ldd);
+  }
+  return s == CUBLAS_STATUS_SUCCESS;
+}
 
 // Picks the top valid heuristic candidate, preferring Blackwell TMA (algo ID 67)
 // over Ampere cutlass_80 fallbacks without launching benchmark GEMMs on the
@@ -84,52 +132,38 @@ std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult
   return pick;
 }
 
-void BuildDequantHeuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, int ldd,
-                           cudaDataType_t ab_type, cudaDataType_t d_type, LtCachedDequant& entry) {
-  entry.device = device;
-  entry.lt_h = lt_h;
-  entry.m = m;
-  entry.n = n;
-  entry.k = k;
-  entry.ldd = ldd;
-  entry.ab_type = ab_type;
-  entry.d_type = d_type;
-  const cublasOperation_t transa = CUBLAS_OP_T;
-  cublasStatus_t s = cublasLtMatmulDescCreate(&entry.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-  if (s == CUBLAS_STATUS_SUCCESS) {
-    s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
-                                       sizeof(transa));
-  }
-  if (s == CUBLAS_STATUS_SUCCESS) {
-    s = cublasLtMatrixLayoutCreate(&entry.a, ab_type, static_cast<std::uint64_t>(k),
-                                   static_cast<std::uint64_t>(m), k);
-  }
-  if (s == CUBLAS_STATUS_SUCCESS) {
-    s = cublasLtMatrixLayoutCreate(&entry.b, ab_type, static_cast<std::uint64_t>(k),
-                                   static_cast<std::uint64_t>(n), k);
-  }
-  if (s == CUBLAS_STATUS_SUCCESS) {
-    s = cublasLtMatrixLayoutCreate(&entry.d, d_type, static_cast<std::uint64_t>(m),
-                                   static_cast<std::uint64_t>(n), ldd);
-  }
-  if (s != CUBLAS_STATUS_SUCCESS) return;
+CachedAlgo BuildDequantHeuristic(cublasLtHandle_t lt_h, const Descriptors& desc,
+                                 std::uint32_t alignment) {
+  CachedAlgo out{};
   cublasLtMatmulPreference_t pref = nullptr;
-  if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
+  if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return out;
   const std::size_t max_ws = 0;
-  (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                             &max_ws, sizeof(max_ws));
+  cublasStatus_t s = cublasLtMatmulPreferenceSetAttribute(
+      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+  // cuBLASLt assumes 256-byte operands unless told otherwise; pass the actual
+  // operand alignment (clamped to [16, 256]), matching kernels/exl3/recon_gemm.cc.
+  for (const cublasLtMatmulPreferenceAttributes_t attr :
+       {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
+    if (s == CUBLAS_STATUS_SUCCESS) {
+      s = cublasLtMatmulPreferenceSetAttribute(pref, attr, &alignment, sizeof(alignment));
+    }
+  }
   std::array<cublasLtMatmulHeuristicResult_t, 16> results{};
   int found = 0;
-  s = cublasLtMatmulAlgoGetHeuristic(lt_h, entry.op, entry.a, entry.b, entry.d, entry.d, pref,
-                                     static_cast<int>(results.size()), results.data(), &found);
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulAlgoGetHeuristic(lt_h, desc.op, desc.a, desc.b, desc.d, desc.d, pref,
+                                       static_cast<int>(results.size()), results.data(), &found);
+  }
   (void)cublasLtMatmulPreferenceDestroy(pref);
-  if (s != CUBLAS_STATUS_SUCCESS || found <= 0) return;
+  if (s != CUBLAS_STATUS_SUCCESS || found <= 0) return out;
 
   const auto count = std::min(static_cast<std::size_t>(found), results.size());
   const std::size_t pick = PickBestHeuristicAlgo(results, count);
-  if (pick == results.size()) return;
-  entry.algo = results[pick].algo;
-  entry.valid = true;
+  if (pick == results.size()) return out;
+  out.algo = results[pick].algo;
+  out.valid = true;
+  return out;
 }
 
 bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m, int n, int k,
@@ -137,9 +171,10 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m,
                               const void* a_ptr, const void* b_ptr, void* d_ptr) {
   if (n < 64) return false;
   const std::size_t out_elem_bytes = d_type == CUDA_R_32F ? 4U : 2U;
-  if (reinterpret_cast<std::uintptr_t>(a_ptr) % 16 != 0 ||
-      reinterpret_cast<std::uintptr_t>(b_ptr) % 16 != 0 ||
-      reinterpret_cast<std::uintptr_t>(d_ptr) % 16 != 0 ||
+  const auto a_addr = reinterpret_cast<std::uintptr_t>(a_ptr);
+  const auto b_addr = reinterpret_cast<std::uintptr_t>(b_ptr);
+  const auto d_addr = reinterpret_cast<std::uintptr_t>(d_ptr);
+  if (a_addr % 16 != 0 || b_addr % 16 != 0 || d_addr % 16 != 0 ||
       (static_cast<std::size_t>(ldd) * out_elem_bytes) % 16 != 0) {
     return false;
   }
@@ -153,29 +188,48 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m,
   }
   if (cached_cc != 121) return false;
 
-  thread_local std::vector<std::unique_ptr<LtCachedDequant>> cache;
+  const std::uint64_t address_bits = static_cast<std::uint64_t>(a_addr) |
+                                     static_cast<std::uint64_t>(b_addr) |
+                                     static_cast<std::uint64_t>(d_addr);
+  const auto alignment = static_cast<std::uint32_t>(
+      address_bits == 0
+          ? 256U
+          : std::clamp<std::uint64_t>(address_bits & (~address_bits + 1U), 16U, 256U));
+
   auto* lt_h = reinterpret_cast<cublasLtHandle_t>(handle);
-  LtCachedDequant* entry = nullptr;
-  for (const auto& item : cache) {
-    if (item->device == device && item->lt_h == lt_h && item->m == m && item->n == n &&
-        item->k == k && item->ldd == ldd && item->ab_type == ab_type && item->d_type == d_type) {
-      entry = item.get();
-      break;
+  const HeuristicKey key{.device = device,
+                         .lt_h = reinterpret_cast<std::uintptr_t>(lt_h),
+                         .m = m,
+                         .n = n,
+                         .k = k,
+                         .ldd = ldd,
+                         .ab_type = ab_type,
+                         .d_type = d_type,
+                         .alignment = alignment};
+  auto& cache = DequantHeuristics();
+  CachedAlgo entry{};
+  bool hit = false;
+  {
+    const std::scoped_lock lock(cache.mutex);
+    if (const auto found = cache.entries.find(key); found != cache.entries.end()) {
+      entry = found->second;
+      hit = true;
     }
   }
-  if (entry == nullptr) {
-    if (cache.size() >= 256) cache.clear();
-    auto created = std::make_unique<LtCachedDequant>();
-    BuildDequantHeuristic(device, lt_h, m, n, k, ldd, ab_type, d_type, *created);
-    cache.push_back(std::move(created));
-    entry = cache.back().get();
+  if (hit && !entry.valid) return false;
+
+  Descriptors desc;
+  if (!InitDescriptors(m, n, k, ldd, ab_type, d_type, desc)) return false;
+  if (!hit) {
+    entry = BuildDequantHeuristic(lt_h, desc, alignment);
+    const std::scoped_lock lock(cache.mutex);
+    cache.entries.emplace(key, entry);
   }
-  if (!entry->valid) return false;
+  if (!entry.valid) return false;
   const float alpha = 1.0F;
   const float beta = 0.0F;
-  return cublasLtMatmul(lt_h, entry->op, &alpha, a_ptr, entry->a, b_ptr, entry->b, &beta, d_ptr,
-                        entry->d, d_ptr, entry->d, &entry->algo, nullptr, 0,
-                        stream) == CUBLAS_STATUS_SUCCESS;
+  return cublasLtMatmul(lt_h, desc.op, &alpha, a_ptr, desc.a, b_ptr, desc.b, &beta, d_ptr, desc.d,
+                        d_ptr, desc.d, &entry.algo, nullptr, 0, stream) == CUBLAS_STATUS_SUCCESS;
 }
 
 }  // namespace

@@ -34,6 +34,7 @@ struct VecQDesc {
   int ids_stride = 0;     // ids between tokens
   int used = 1;
   int tokens = 1;
+  int n_experts = 0;  // weight experts (ne[2]); > 0 enables upper-bound expert ID check
   int dst_token = 0;  // floats
   int dst_slot = 0;
   int glu = 0;  // VecQGlu

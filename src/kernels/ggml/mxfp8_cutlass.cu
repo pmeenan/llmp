@@ -70,7 +70,8 @@ constexpr int kSwizzleRows = 4096;
 constexpr int kSwizzle = 8;
 
 template <typename ElementD, typename ElementC = void>
-typename Config<ElementD, ElementC>::Gemm::Arguments ArgumentsOf(const Gemm& gemm, int sms) {
+typename Config<ElementD, ElementC>::Gemm::Arguments ArgumentsOf(const Gemm& gemm, int sms,
+                                                                 int device) {
   using G = typename Config<ElementD, ElementC>::Gemm;
   using Kernel = typename G::GemmKernel;
   using ScaleConfig = typename Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
@@ -95,7 +96,7 @@ typename Config<ElementD, ElementC>::Gemm::Arguments ArgumentsOf(const Gemm& gem
        cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {m, n, 1}),
        static_cast<ElementD*>(gemm.d),
        cutlass::make_cute_packed_stride(typename Kernel::StrideD{}, {m, n, 1})}};
-  arguments.hw_info.device_id = 0;
+  arguments.hw_info.device_id = device;
   arguments.hw_info.sm_count = sms;
   if (m > kSwizzleRows) {
     arguments.scheduler.max_swizzle_size = kSwizzle;
@@ -105,15 +106,15 @@ typename Config<ElementD, ElementC>::Gemm::Arguments ArgumentsOf(const Gemm& gem
 }
 
 template <typename ElementD, typename ElementC = void>
-std::size_t ScratchOf(const Gemm& gemm, int sms) {
+std::size_t ScratchOf(const Gemm& gemm, int sms, int device) {
   using G = typename Config<ElementD, ElementC>::Gemm;
-  return G::get_workspace_size(ArgumentsOf<ElementD, ElementC>(gemm, sms));
+  return G::get_workspace_size(ArgumentsOf<ElementD, ElementC>(gemm, sms, device));
 }
 
 template <typename ElementD, typename ElementC = void>
-int RunOf(const Gemm& gemm, int sms, cudaStream_t stream) {
+int RunOf(const Gemm& gemm, int sms, cudaStream_t stream, int device) {
   using G = typename Config<ElementD, ElementC>::Gemm;
-  const auto arguments = ArgumentsOf<ElementD, ElementC>(gemm, sms);
+  const auto arguments = ArgumentsOf<ElementD, ElementC>(gemm, sms, device);
   G op;
   cutlass::Status status = op.can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
@@ -224,9 +225,10 @@ __global__ void SetupMxfp8Groups(GroupArrays arrays, GroupedGemm gemm) {
   arrays.layout_sfb[e] = GroupScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1));
 }
 
-typename GroupGemmOp::Arguments GroupArgumentsOf(const GroupArrays& arrays, int groups, int sms) {
+typename GroupGemmOp::Arguments GroupArgumentsOf(const GroupArrays& arrays, int groups, int sms,
+                                                 int device) {
   cutlass::KernelHardwareInfo hw;
-  hw.device_id = 0;
+  hw.device_id = device;
   hw.sm_count = sms;
   typename GroupGemmOp::Arguments arguments;
   decltype(arguments.epilogue.thread) fusion;
@@ -246,40 +248,41 @@ typename GroupGemmOp::Arguments GroupArgumentsOf(const GroupArrays& arrays, int 
 
 bool Available() { return true; }
 
-std::size_t Scratch(const Gemm& gemm, int sms) {
+std::size_t Scratch(const Gemm& gemm, int sms, int device) {
   if (gemm.c != nullptr) {
     if (gemm.bf16) return 0;
-    const std::size_t bytes = ScratchOf<float, float>(gemm, sms);
+    const std::size_t bytes = ScratchOf<float, float>(gemm, sms, device);
     return (bytes + 255) / 256 * 256;
   }
-  const std::size_t bytes =
-      gemm.bf16 ? ScratchOf<cutlass::bfloat16_t>(gemm, sms) : ScratchOf<float>(gemm, sms);
+  const std::size_t bytes = gemm.bf16 ? ScratchOf<cutlass::bfloat16_t>(gemm, sms, device)
+                                      : ScratchOf<float>(gemm, sms, device);
   return (bytes + 255) / 256 * 256;
 }
 
-int Run(const Gemm& gemm, int sms, void* stream) {
+int Run(const Gemm& gemm, int sms, void* stream, int device) {
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
   if (gemm.c != nullptr) {
     if (gemm.bf16) return static_cast<int>(cutlass::Status::kErrorInvalidProblem) + 1;
-    return RunOf<float, float>(gemm, sms, cuda_stream);
+    return RunOf<float, float>(gemm, sms, cuda_stream, device);
   }
-  return gemm.bf16 ? RunOf<cutlass::bfloat16_t>(gemm, sms, cuda_stream)
-                   : RunOf<float>(gemm, sms, cuda_stream);
+  return gemm.bf16 ? RunOf<cutlass::bfloat16_t>(gemm, sms, cuda_stream, device)
+                   : RunOf<float>(gemm, sms, cuda_stream, device);
 }
 
 bool GroupedGemmAvailable() { return true; }
 
-std::size_t GroupedGemmScratch(int groups, int sms) {
+std::size_t GroupedGemmScratch(int groups, int sms, int device) {
   const GroupArrays arrays = CarveGroupArrays(0, groups);
-  const typename GroupGemmOp::Arguments arguments = GroupArgumentsOf(arrays, groups, sms);
+  const typename GroupGemmOp::Arguments arguments = GroupArgumentsOf(arrays, groups, sms, device);
   return arrays.bytes + Round256(GroupGemmOp::get_workspace_size(arguments));
 }
 
-int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream) {
+int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream, int device) {
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
   const GroupArrays arrays =
       CarveGroupArrays(reinterpret_cast<std::uintptr_t>(gemm.scratch), gemm.groups);
-  const typename GroupGemmOp::Arguments arguments = GroupArgumentsOf(arrays, gemm.groups, sms);
+  const typename GroupGemmOp::Arguments arguments =
+      GroupArgumentsOf(arrays, gemm.groups, sms, device);
   GroupGemmOp op;
   cutlass::Status status = op.can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
@@ -302,11 +305,13 @@ int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream) {
 #else
 
 bool Available() { return false; }
-std::size_t Scratch(const Gemm& /*gemm*/, int /*sms*/) { return 0; }
-int Run(const Gemm& /*gemm*/, int /*sms*/, void* /*stream*/) { return 1; }
+std::size_t Scratch(const Gemm& /*gemm*/, int /*sms*/, int /*device*/) { return 0; }
+int Run(const Gemm& /*gemm*/, int /*sms*/, void* /*stream*/, int /*device*/) { return 1; }
 bool GroupedGemmAvailable() { return false; }
-std::size_t GroupedGemmScratch(int /*groups*/, int /*sms*/) { return 0; }
-int RunGroupedGemm(const GroupedGemm& /*gemm*/, int /*sms*/, void* /*stream*/) { return 1; }
+std::size_t GroupedGemmScratch(int /*groups*/, int /*sms*/, int /*device*/) { return 0; }
+int RunGroupedGemm(const GroupedGemm& /*gemm*/, int /*sms*/, void* /*stream*/, int /*device*/) {
+  return 1;
+}
 
 #endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
 

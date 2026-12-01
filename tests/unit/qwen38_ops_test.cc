@@ -522,15 +522,19 @@ TEST_F(Qwen38OpsTest, Nvfp4TableRowsDequantizeExactly) {
                                          .bad = static_cast<std::int32_t*>(bad->data)},
                                         launch().native_stream().handle);
   ASSERT_TRUE(gathered.has_value());
-  EXPECT_EQ(Download(other), got);
+  const std::vector<float> other_got = Download(other);
+  ASSERT_EQ(other_got.size(), got.size());
   EXPECT_EQ(Download<std::int32_t>(bad), std::vector<std::int32_t>{1});
   for (std::size_t i = 0; i < ids.size(); ++i) {
     for (std::size_t j = 0; j < static_cast<std::size_t>(kValues); ++j) {
-      const float v = got[(i * kValues) + j];
+      const std::size_t idx = (i * kValues) + j;
+      const float v = got[idx];
       if (ids[i] < 0 || ids[i] >= kRows) {
-        EXPECT_EQ(v, 0.0f) << j;
+        EXPECT_TRUE(std::isnan(v)) << j;
+        EXPECT_EQ(other_got[idx], 0.0f) << j;
         continue;
       }
+      EXPECT_EQ(other_got[idx], v) << "id " << ids[i] << " value " << j;
       const std::uint8_t* row = table.data() + (static_cast<std::size_t>(ids[i]) * kRowBytes);
       const std::uint8_t byte = row[j / 2];
       const std::uint8_t code = (j % 2 == 0) ? (byte & 15) : (byte >> 4);

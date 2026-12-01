@@ -377,15 +377,22 @@ struct GatedBf16 {
   }
   __device__ __forceinline__ float4 Load(int t, int i) const {
 #if defined(LLMP_FP4_DEVICE)
-    const auto* gp = reinterpret_cast<const __nv_bfloat162*>(
-        gate + (static_cast<std::int64_t>(t) * gate_stride) + i);
-    const auto* up_p = reinterpret_cast<const __nv_bfloat162*>(
-        up + (static_cast<std::int64_t>(t) * up_stride) + i);
-    const float2 g0 = __bfloat1622float2(gp[0]);
-    const float2 g1 = __bfloat1622float2(gp[1]);
-    const float2 u0 = __bfloat1622float2(up_p[0]);
-    const float2 u1 = __bfloat1622float2(up_p[1]);
-    return make_float4(One(g0.x, u0.x), One(g0.y, u0.y), One(g1.x, u1.x), One(g1.y, u1.y));
+    const __nv_bfloat16* gp = gate + (static_cast<std::int64_t>(t) * gate_stride) + i;
+    const __nv_bfloat16* up_p = up + (static_cast<std::int64_t>(t) * up_stride) + i;
+    if (((reinterpret_cast<std::uintptr_t>(gp) & 3U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(up_p) & 3U) == 0U)) {
+      const auto* g2 = reinterpret_cast<const __nv_bfloat162*>(gp);
+      const auto* u2 = reinterpret_cast<const __nv_bfloat162*>(up_p);
+      const float2 g0 = __bfloat1622float2(g2[0]);
+      const float2 g1 = __bfloat1622float2(g2[1]);
+      const float2 u0 = __bfloat1622float2(u2[0]);
+      const float2 u1 = __bfloat1622float2(u2[1]);
+      return make_float4(One(g0.x, u0.x), One(g0.y, u0.y), One(g1.x, u1.x), One(g1.y, u1.y));
+    }
+    return make_float4(One(__bfloat162float(gp[0]), __bfloat162float(up_p[0])),
+                       One(__bfloat162float(gp[1]), __bfloat162float(up_p[1])),
+                       One(__bfloat162float(gp[2]), __bfloat162float(up_p[2])),
+                       One(__bfloat162float(gp[3]), __bfloat162float(up_p[3])));
 #else
     return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
@@ -395,7 +402,10 @@ struct GatedBf16 {
 #if defined(LLMP_FP4_DEVICE)
     const __nv_bfloat16* gp = gate + (static_cast<std::int64_t>(t) * gate_stride) + col;
     const __nv_bfloat16* up_p = up + (static_cast<std::int64_t>(t) * up_stride) + col;
-    const bool aligned = ((gate_stride & 7U) == 0U) && ((up_stride & 7U) == 0U);
+    const auto g_addr = reinterpret_cast<std::uintptr_t>(gp);
+    const auto u_addr = reinterpret_cast<std::uintptr_t>(up_p);
+    const bool aligned16 = ((g_addr & 15U) == 0U) && ((u_addr & 15U) == 0U);
+    const bool aligned4 = ((g_addr & 3U) == 0U) && ((u_addr & 3U) == 0U);
     float amax = 0.0f;
     auto step2 = [&](std::uint32_t gw, std::uint32_t uw, int out_idx) {
       const float2 gf = UnpackBf16x2(gw);
@@ -406,23 +416,32 @@ struct GatedBf16 {
       vals[out_idx + 1] = v1;
       amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
     };
+    if (aligned16 || aligned4) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      uint4 gv{};
-      uint4 uv{};
-      if (aligned) {
-        gv = reinterpret_cast<const uint4*>(gp)[h];
-        uv = reinterpret_cast<const uint4*>(up_p)[h];
-      } else {
-        const auto* g2 = reinterpret_cast<const std::uint32_t*>(gp + (8 * h));
-        const auto* u2 = reinterpret_cast<const std::uint32_t*>(up_p + (8 * h));
-        gv = make_uint4(g2[0], g2[1], g2[2], g2[3]);
-        uv = make_uint4(u2[0], u2[1], u2[2], u2[3]);
+      for (int h = 0; h < 2; ++h) {
+        uint4 gv{};
+        uint4 uv{};
+        if (aligned16) {
+          gv = reinterpret_cast<const uint4*>(gp)[h];
+          uv = reinterpret_cast<const uint4*>(up_p)[h];
+        } else {
+          const auto* g2 = reinterpret_cast<const std::uint32_t*>(gp + (8 * h));
+          const auto* u2 = reinterpret_cast<const std::uint32_t*>(up_p + (8 * h));
+          gv = make_uint4(g2[0], g2[1], g2[2], g2[3]);
+          uv = make_uint4(u2[0], u2[1], u2[2], u2[3]);
+        }
+        step2(gv.x, uv.x, (8 * h) + 0);
+        step2(gv.y, uv.y, (8 * h) + 2);
+        step2(gv.z, uv.z, (8 * h) + 4);
+        step2(gv.w, uv.w, (8 * h) + 6);
       }
-      step2(gv.x, uv.x, (8 * h) + 0);
-      step2(gv.y, uv.y, (8 * h) + 2);
-      step2(gv.z, uv.z, (8 * h) + 4);
-      step2(gv.w, uv.w, (8 * h) + 6);
+    } else {
+#pragma unroll
+      for (int j = 0; j < kSub; ++j) {
+        const float v = One(__bfloat162float(gp[j]), __bfloat162float(up_p[j]));
+        vals[j] = v;
+        amax = fmaxf(amax, fabsf(v));
+      }
     }
     return amax;
 #else

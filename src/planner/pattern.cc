@@ -1615,11 +1615,23 @@ void SelectedMxfp8ProductRewrite(RewriteContext& c, const Match& m, std::size_t 
 // product/softmax decomposition, where its component, head size and device
 // are qualified (kF16AttentionOperands). Without a grant (or a candidate for
 // the rewritten attention and both conversions) the exact path stays.
+struct F16AttentionDetail final : MatchDetail {
+  TensorId q_src{};
+  TensorId k_src{};
+  TensorId v_src{};
+};
 ir::TensorDesc F16Operand(const ir::TensorDesc& source) {
   ir::TensorDesc rounded;
   rounded.format = ir::Dense(format::Encoding::kF16, source.shape());
   rounded.nb = ir::NaturalStrides(rounded.format);
   return rounded;
+}
+ir::TensorDesc PermuteHeadDesc(const ir::TensorDesc& src, TensorId view_of) {
+  ir::TensorDesc out = src;
+  out.format.shape.ne = {src.ne(0), src.ne(2), src.ne(1), src.ne(3)};
+  out.nb = {src.nb[0], src.nb[2], src.nb[1], src.nb[3]};
+  out.view_of = view_of;
+  return out;
 }
 std::optional<Match> F16AttentionMatchImpl(const MatchContext& c, NodeId anchor,
                                            NumericalChange change, std::uint64_t min_q_rows) {
@@ -1643,22 +1655,81 @@ std::optional<Match> F16AttentionMatchImpl(const MatchContext& c, NodeId anchor,
     return t.format.encoding == format::Encoding::kF32 && t.format.layout == format::Layout::kDense;
   };
   if (!f32(q) || !f32(k) || !f32(v) || !f32(y)) return std::nullopt;
-  const auto k16 = F16Operand(k);
-  const auto v16 = F16Operand(v);
-  for (const auto& [from, to] : {std::pair{&k, &k16}, std::pair{&v, &v16}}) {
-    const std::array<const ir::TensorDesc*, 1> src{from};
-    const std::array<const ir::TensorDesc*, 1> out{to};
-    if (!HasCandidateNoAllocation(c, Prim(Op::kConvert), src, out)) return std::nullopt;
-  }
   // The flash kernels accumulate in F32; the primitive's default leaves the
   // accumulation to its implementation, so F32 is the stricter contract.
   params.accumulate = ir::Accumulate::kF32;
-  const std::array<const ir::TensorDesc*, 3> src{&q, &k16, &v16};
-  const std::array<const ir::TensorDesc*, 1> out{&y};
-  if (!HasCandidateNoAllocation(c, a.key, src, out, std::as_bytes(std::span(&params, 1))))
-    return std::nullopt;
+
+  const bool allow_strided_fa2 =
+      q.ne(1) >= 128 && v.ne(0) == q.ne(0) &&
+      (q.ne(0) == 64 || q.ne(0) == 96 || q.ne(0) == 128 || q.ne(0) == 256);
+  // When FA2 prefill handles arbitrary 16-byte-aligned head/row strides
+  // natively, unwrap Cont(Permute(src, {0, 2, 1, 3})) on Q (eliminating the
+  // F32 permute copy) and hoist Convert(F32 -> F16) before Permute on K/V
+  // (turning strided 4D scatter-gather converts into flat contiguous F32->F16).
+  const auto unwrap_head_permute = [&](TensorId t, std::uint64_t min_dim_mult,
+                                       bool check_q_align) -> TensorId {
+    if (!allow_strided_fa2) return TensorId{};
+    const NodeId cn_id = c.graph().producer(t);
+    if (!cn_id.valid() || c.taken(cn_id)) return TensorId{};
+    const auto& cn = c.node(cn_id);
+    if (cn.key != Prim(Op::kCont) || cn.nsrc != 1) return TensorId{};
+    const NodeId pn_id = c.graph().producer(cn.src[0]);
+    if (!pn_id.valid() || c.taken(pn_id)) return TensorId{};
+    const auto& pn = c.node(pn_id);
+    if (pn.key != Prim(Op::kPermute) || pn.nsrc != 1 ||
+        pn.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{0, 2, 1, 3})
+      return TensorId{};
+    const TensorId src_id = pn.src[0];
+    const auto& sd = c.tensor(src_id);
+    if (!ir::IsContiguous(sd) || !f32(sd) || (sd.ne(0) % min_dim_mult) != 0) return TensorId{};
+    if (check_q_align && sd.is_view() && (sd.view_offset % 16) != 0) return TensorId{};
+    const TensorId root = c.graph().root(src_id);
+    for (std::uint32_t i = pn_id.v + 1; i < anchor.v; ++i) {
+      const auto& mid = c.node(NodeId{i});
+      if (!ir::WritesInPlace(mid)) continue;
+      for (std::size_t s = 0; s < mid.nsrc; ++s) {
+        if (mid.src[s].valid() && c.graph().root(mid.src[s]) == root) return TensorId{};
+      }
+    }
+    return src_id;
+  };
+  const auto check_variant = [&](TensorId q_u, TensorId k_u, TensorId v_u) -> bool {
+    const ir::TensorDesc* k_from = k_u.valid() ? &c.tensor(k_u) : &k;
+    const ir::TensorDesc* v_from = v_u.valid() ? &c.tensor(v_u) : &v;
+    const ir::TensorDesc k_conv = F16Operand(*k_from);
+    const ir::TensorDesc v_conv = F16Operand(*v_from);
+    for (const auto& [from, to] : {std::pair{k_from, &k_conv}, std::pair{v_from, &v_conv}}) {
+      const std::array<const ir::TensorDesc*, 1> src{from};
+      const std::array<const ir::TensorDesc*, 1> out{to};
+      if (!HasCandidateNoAllocation(c, Prim(Op::kConvert), src, out)) return false;
+    }
+    const ir::TensorDesc q_attn =
+        q_u.valid() ? PermuteHeadDesc(c.tensor(q_u), c.graph().root(q_u)) : q;
+    const ir::TensorDesc k_attn = k_u.valid() ? PermuteHeadDesc(k_conv, TensorId{0}) : k_conv;
+    const ir::TensorDesc v_attn = v_u.valid() ? PermuteHeadDesc(v_conv, TensorId{0}) : v_conv;
+    const std::array<const ir::TensorDesc*, 3> src{&q_attn, &k_attn, &v_attn};
+    const std::array<const ir::TensorDesc*, 1> out{&y};
+    return HasCandidateNoAllocation(c, a.key, src, out, std::as_bytes(std::span(&params, 1)));
+  };
+
+  TensorId q_src = unwrap_head_permute(a.src[0], 4, /*check_q_align=*/true);
+  TensorId k_src = unwrap_head_permute(a.src[1], 8, /*check_q_align=*/false);
+  TensorId v_src = unwrap_head_permute(a.src[2], 8, /*check_q_align=*/false);
+  const bool any_unwrapped = q_src.valid() || k_src.valid() || v_src.valid();
+  if (!any_unwrapped || !check_variant(q_src, k_src, v_src)) {
+    q_src = {};
+    k_src = {};
+    v_src = {};
+    if (!check_variant(q_src, k_src, v_src)) return std::nullopt;
+  }
+
+  auto detail = std::make_shared<F16AttentionDetail>();
+  detail->q_src = q_src;
+  detail->k_src = k_src;
+  detail->v_src = v_src;
   Match match;
   match.nodes.push_back(anchor);
+  match.detail = std::move(detail);
   return match;
 }
 std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anchor) {
@@ -1736,43 +1807,20 @@ void GeluTanhApproxRewrite(RewriteContext& c, const Match& m, std::size_t /*inde
 }
 void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
   const auto& a = c.original().node(m.nodes.front());
+  const auto& d = static_cast<const F16AttentionDetail&>(*m.detail);
   ContextOf(c, a);
   auto params = a.Params<ir::AttnParams>();
   params.accumulate = ir::Accumulate::kF32;
   auto& b = c.builder();
-  const auto& qd = c.original().tensor(a.src[0]);
-  const bool allow_strided_fa2 =
-      qd.ne(1) >= 128 && (qd.ne(0) == 64 || qd.ne(0) == 96 || qd.ne(0) == 128 || qd.ne(0) == 256);
-  // When FA2 prefill handles arbitrary 16-byte-aligned head/row strides
-  // natively, unwrap Cont(Permute(src, {0, 2, 1, 3})) on Q (eliminating the
-  // F32 permute copy) and hoist Convert(F32 -> F16) before Permute on K/V
-  // (turning strided 4D scatter-gather converts into flat contiguous F32->F16).
-  const auto unwrap_head_permute = [&](TensorId t, std::uint64_t min_dim_mult) -> TensorId {
-    if (!allow_strided_fa2) return TensorId{};
-    const auto& cn = c.original().node(c.original().producer(t));
-    if (cn.key != Prim(Op::kCont) || cn.nsrc != 1) return TensorId{};
-    const auto& pn = c.original().node(c.original().producer(cn.src[0]));
-    if (pn.key != Prim(Op::kPermute) || pn.nsrc != 1 ||
-        pn.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{0, 2, 1, 3})
-      return TensorId{};
-    const auto& sd = c.original().tensor(pn.src[0]);
-    if (!ir::IsContiguous(sd) || sd.format.encoding != format::Encoding::kF32 ||
-        (sd.ne(0) % min_dim_mult) != 0)
-      return TensorId{};
-    return pn.src[0];
-  };
-  TensorId q = c.Map(a.src[0]);
-  if (const TensorId q_src = unwrap_head_permute(a.src[0], 4); q_src.valid()) {
-    q = b.Permute(c.Map(q_src), {0, 2, 1, 3});
-  }
-  const auto convert_kv = [&](TensorId t) -> TensorId {
-    if (const TensorId src = unwrap_head_permute(t, 8); src.valid()) {
-      return b.Permute(b.Convert(c.Map(src), format::Encoding::kF16), {0, 2, 1, 3});
+  const TensorId q = d.q_src.valid() ? b.Permute(c.Map(d.q_src), {0, 2, 1, 3}) : c.Map(a.src[0]);
+  const auto convert_kv = [&](TensorId orig, TensorId unwrapped) -> TensorId {
+    if (unwrapped.valid()) {
+      return b.Permute(b.Convert(c.Map(unwrapped), format::Encoding::kF16), {0, 2, 1, 3});
     }
-    return b.Convert(c.Map(t), format::Encoding::kF16);
+    return b.Convert(c.Map(orig), format::Encoding::kF16);
   };
-  const auto k = convert_kv(a.src[1]);
-  const auto v = convert_kv(a.src[2]);
+  const auto k = convert_kv(a.src[1], d.k_src);
+  const auto v = convert_kv(a.src[2], d.v_src);
   c.Set(a.out[0], b.Attention(q, k, v, TensorId{}, TensorId{}, params));
 }
 
@@ -2079,8 +2127,8 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
       return std::nullopt;
     }
     const auto& yd = c.tensor(y);
-    if (!ir::IsContiguous(yd) || yd.format.encoding != od.format.encoding ||
-        elems(yd.shape()) != elems(od.shape()))
+    if (!ir::IsContiguous(yd) || (yd.is_view() && yd.view_offset != 0) ||
+        yd.format.encoding != od.format.encoding || elems(yd.shape()) != elems(od.shape()))
       return std::nullopt;
     return UnwrappedBranch{.y = y, .clamp = cl, .p1_id = p1_id};
   };
@@ -2145,6 +2193,17 @@ std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) 
   };
   if (!check_safe(b0)) return std::nullopt;
   if (b1 && !check_safe(*b1)) return std::nullopt;
+  if (!produces_new_tensor) {
+    const TensorId out_root = c.graph().root(c2.out[0]);
+    for (std::uint32_t i = anchor.v + 1; i < static_cast<std::uint32_t>(c.graph().nodes().size());
+         ++i) {
+      const auto& mid = c.node(NodeId{i});
+      if (!ir::WritesInPlace(mid)) continue;
+      for (std::size_t s = 0; s < mid.nsrc; ++s) {
+        if (mid.src[s].valid() && c.graph().root(mid.src[s]) == out_root) return std::nullopt;
+      }
+    }
+  }
 
   const auto check_clamp = [&](const std::optional<ir::ClampParams>& cl) {
     if (!cl) return true;

@@ -44,8 +44,9 @@ using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
 constexpr int kAlignAB = 32;  // FP4 elements: 16 bytes
 constexpr int kAlignD = 4;    // F32 elements: 16 bytes
 
-using Fusion = cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<
-    cutlass::epilogue::thread::Identity, ElementD, float, float, float, float>;
+using Fusion =
+    cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<cutlass::epilogue::thread::Identity,
+                                                             ElementD, float, float, float, float>;
 using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
     cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, Tile, Cluster,
     cutlass::epilogue::collective::EpilogueTileAuto, float, float, void, LayoutD, kAlignD, ElementD,
@@ -67,7 +68,7 @@ using ElementSF = typename Kernel::CollectiveMainloop::ElementSF;
 constexpr int kSwizzleRows = 4096;
 constexpr int kSwizzle = 8;
 
-typename Op::Arguments ArgumentsOf(const Gemm& gemm, int sms) {
+typename Op::Arguments ArgumentsOf(const Gemm& gemm, int sms, int device) {
   const int m = gemm.m;
   const int n = gemm.n;
   const int k = gemm.k;
@@ -91,7 +92,7 @@ typename Op::Arguments ArgumentsOf(const Gemm& gemm, int sms) {
   fusion.alpha_ptr = gemm.alpha;
   fusion.dAlpha = {bool(1), cute::_0{}, 0};  // a vector over m
   fusion.beta = 0.0f;
-  arguments.hw_info.device_id = 0;
+  arguments.hw_info.device_id = device;
   arguments.hw_info.sm_count = sms;
   if (m >= kSwizzleRows) {
     arguments.scheduler.max_swizzle_size = kSwizzle;
@@ -104,14 +105,14 @@ typename Op::Arguments ArgumentsOf(const Gemm& gemm, int sms) {
 
 bool Available() { return true; }
 
-std::size_t Scratch(const Gemm& gemm, int sms) {
-  const std::size_t bytes = Op::get_workspace_size(ArgumentsOf(gemm, sms));
+std::size_t Scratch(const Gemm& gemm, int sms, int device) {
+  const std::size_t bytes = Op::get_workspace_size(ArgumentsOf(gemm, sms, device));
   return (bytes + 255) / 256 * 256;
 }
 
-int Run(const Gemm& gemm, int sms, void* stream) {
+int Run(const Gemm& gemm, int sms, void* stream, int device) {
   auto* cuda_stream = static_cast<cudaStream_t>(stream);
-  const auto arguments = ArgumentsOf(gemm, sms);
+  const auto arguments = ArgumentsOf(gemm, sms, device);
   Op op;
   cutlass::Status status = op.can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
@@ -130,8 +131,8 @@ int Run(const Gemm& gemm, int sms, void* stream) {
 #else
 
 bool Available() { return false; }
-std::size_t Scratch(const Gemm& /*gemm*/, int /*sms*/) { return 0; }
-int Run(const Gemm& /*gemm*/, int /*sms*/, void* /*stream*/) { return 1; }
+std::size_t Scratch(const Gemm& /*gemm*/, int /*sms*/, int /*device*/) { return 0; }
+int Run(const Gemm& /*gemm*/, int /*sms*/, void* /*stream*/, int /*device*/) { return 1; }
 
 #endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
 

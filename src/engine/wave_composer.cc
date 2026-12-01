@@ -449,9 +449,11 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
                   std::expected<std::span<const std::byte>, std::string> logits) {
                 readback.take(indices[s], row, std::move(logits));
               }};
+      const HeadRowReadback* const step_readback =
+          readback.want && readback.take ? &readbacks : nullptr;
       StepRequest::PipelineHint step_pipeline{};
-      if (pipeline != nullptr && pipeline->enabled && composition.steps.size() == 1 &&
-          indices.size() == pending.size()) {
+      if (pipeline != nullptr && pipeline->enabled && step_readback == nullptr &&
+          composition.steps.size() == 1 && indices.size() == pending.size()) {
         step_pipeline = *pipeline;
         for (std::size_t s = 0; s < indices.size() && s < step_pipeline.next_sample.size(); ++s) {
           step_pipeline.next_sample[s] = pipeline->next_sample[indices[s]];
@@ -468,7 +470,7 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
                                     }(),
                                 .authorization = permits,
                                 .batch = batch,
-                                .readback = readback.want && readback.take ? &readbacks : nullptr,
+                                .readback = step_readback,
                                 .pipeline = step_pipeline};
       auto ran = runner.RunStep(request);
       if (ran) {

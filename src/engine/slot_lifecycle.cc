@@ -201,6 +201,12 @@ Status SlotLifecycle::Bind(std::vector<ExtentId> shared, std::vector<const Paged
 Status SlotLifecycle::TryExtendShared(std::span<const ExtentId> additional, bool* over_budget) {
   if (over_budget) *over_budget = false;
   if (!bound_ || released_ || cohort_.faulted()) return Refuse("shared growth needs usable slots");
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(std::numeric_limits<std::uint32_t>::max(), false);
+        !ok) {
+      return ok;
+    }
+  }
   if (!node_.InRequest(stream_) && std::popcount(cohort_.active()) > 1) {
     cohort_.Fault(AllStates());
     return Refuse("multiple active owners need a held request before shared growth");
@@ -647,6 +653,12 @@ Status SlotLifecycle::SelectSlots(std::span<const std::uint32_t> slots) {
   // An unchanged selection within an open request keeps its closure; state
   // growth, clears and restores still refresh it.
   if (*mask == cohort_.active() && node_.InRequest(stream_)) return {};
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(std::numeric_limits<std::uint32_t>::max(), false);
+        !ok) {
+      return ok;
+    }
+  }
   cohort_.Select(*mask);
   return RefreshClosures();
 }
@@ -660,6 +672,9 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
   }
   if (!bound_ || cohort_.faulted()) return Refuse("cohort requires retirement");
   if (auto active = cohort_.Check(node_, stream_, index); !active) return active;
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, false); !ok) return ok;
+  }
   if (options_.invalidate) options_.invalidate(index);
   if (options_.content_changed) options_.content_changed(index);
   // Zeroed in place, the discard keeps the resident backing for the next
@@ -707,6 +722,9 @@ Status SlotLifecycle::ClearIdle(std::uint32_t index) {
     return Refuse("state cannot clear while borrowed or while a verify awaits its Accept");
   }
   slot.state_refused = false;
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, false); !ok) return ok;
+  }
   if (options_.invalidate) options_.invalidate(index);
   if (options_.content_changed) options_.content_changed(index);
   // Outside the stream's lease, which keeps protecting every active state;
@@ -761,6 +779,9 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
   if (slot.restoring) return Refuse("restore must complete before spill");
   if (Borrowed(slot)) return Refuse("borrowed state cannot spill");
   if (slot.spilled) return {};
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, true); !ok) return ok;
+  }
   for (const Stage& stage : slot.stages) {
     if (auto usable = stage.live->Usable(); !usable) return usable;
     if (auto settled = stage.live->AwaitingAccept(); !settled) return settled;
@@ -832,6 +853,9 @@ Status SlotLifecycle::Restore(std::uint32_t index) {
   if (!Usable(slot)) return Refuse("quarantined state cannot restore");
   if (slot.restoring) return Refuse("restore must complete before a disk restore");
   if (!slot.spilled) return {};
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, false); !ok) return ok;
+  }
   // Stages spilled here: read back at the generations they were written at
   // (invariant 4), under the budget. Their spill files still hold them as
   // they are, if the spill completed (SpillTrack).
@@ -920,6 +944,9 @@ Status SlotLifecycle::ReserveStateThrough(std::uint32_t index, std::uint32_t pos
       }
     }
     if (already_reserved) return {};
+  }
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, false); !ok) return ok;
   }
   const std::vector<std::size_t> grown = GrownBy(stage);
   // The step's stage at its reads' alignment; any other stage it writes at
@@ -1131,6 +1158,9 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
   }
   if (auto active = CheckActive(index); !active) return active;
   if (slot.restoring) return Refuse("restore is already pending");
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, false); !ok) return ok;
+  }
   // Retain needs this destination unleased; every selected peer stays held.
   if (auto others = RefreshClosures(cohort_.active() & ~(SlotMask{1} << index)); !others) {
     return others;
@@ -1235,6 +1265,9 @@ Status SlotLifecycle::CopyState(std::uint32_t index, void* pinned, std::span<con
     return Refuse("a verify awaits its Accept or owes a restore or commit");
   }
   if (!to_host && Borrowed(slot)) return Refuse("borrowed state cannot be overwritten");
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(index, to_host); !ok) return ok;
+  }
   if (auto active = Ready(index, /*within_restore=*/!to_host); !active) return active;
   for (const Range& r : ranges) {
     if (r.region >= slot.stages.size()) return Refuse("a copied range names no stage");
@@ -1773,6 +1806,12 @@ Status SlotLifecycle::FlushOwed(std::span<const std::uint32_t> indices, std::str
     if (owed(index)) pending[pending_count++] = index;
   }
   if (pending_count == 0) return {};
+  if (options_.before_content_change) {
+    if (auto ok = options_.before_content_change(std::numeric_limits<std::uint32_t>::max(), false);
+        !ok) {
+      return ok;
+    }
+  }
   const PlanStep step;
   for (const auto index : std::span(pending).first(pending_count))
     if (auto prepared = PrepareOwed(index); !prepared) return prepared;

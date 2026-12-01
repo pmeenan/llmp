@@ -1051,7 +1051,12 @@ std::expected<std::uint64_t, KernelFailure> PlanAttentionF32(const LaunchContext
       cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
       cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
+      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true, float>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
+      cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true, float>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
+    (void)cudaGetLastError();
     return detail::Rejected("attention shared memory limit");
   }
   return plan->packing_bytes + flash->scratch;

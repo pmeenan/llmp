@@ -757,6 +757,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
                                             const StepRequest& cur_request,
                                             std::uint8_t next_slot) {
   if (!cur_request.pipeline.enabled || !cur_request.advance) return false;
+  if (cur_request.readback != nullptr) return false;
   if (cur_shape.stage != 0 || cur_shape.phase != pl::Phase::kDecode) return false;
   if (runner.pipe_dev_ctrl_.base == 0 || runner.pipe_host_ctrl_ == nullptr) return false;
   if (!entry.runs[0].conditional || !entry.runs[0].graph) return false;
@@ -780,8 +781,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
         !w.packed_lengths.empty()) {
       return false;
     }
-    if (seg.sampled &&
-        cur_request.pipeline.next_sample[i].size() != execution::kSampleRowWords) {
+    if (seg.sampled && cur_request.pipeline.next_sample[i].size() != execution::kSampleRowWords) {
       return false;
     }
     const std::uint32_t next_past = seg.past + 1;
@@ -1095,8 +1095,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
   // Fast path A: claim an already-completed pipelined step (drained earlier).
   if (runner_.completed_pipelined_) {
     const bool matches =
-        !batch_ &&
-        SameExactShape(runner_.completed_pipelined_->shape, request.shape) &&
+        !batch_ && SameExactShape(runner_.completed_pipelined_->shape, request.shape) &&
         runner_.completed_pipelined_->advance == request.advance &&
         MatchesPipelinedWork(request, runner_.completed_pipelined_->has_expected_tokens,
                              runner_.completed_pipelined_->expected_tokens,
@@ -1128,8 +1127,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
           completed.joined_output_bytes, &over_budget);
       if (!owned) {
         runner_.DiscardPipelinedShape(completed.shape);
-        return std::unexpected(
-            StepRefusal{.what = owned.error(), .capacity_refused = over_budget});
+        return std::unexpected(StepRefusal{.what = owned.error(), .capacity_refused = over_budget});
       }
       StepReport report;
       report.path = RunPath::kReplayed;
@@ -1182,13 +1180,11 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
   // Fast path B: claim an in-flight pipelined step that was pre-launched during
   // the previous step's GPU execution, and pre-launch step t+1 behind it!
   if (runner_.pipelined_) {
-    const bool matches =
-        !batch_ &&
-        SameExactShape(runner_.pipelined_->shape, request.shape) &&
-        runner_.pipelined_->advance == request.advance &&
-        MatchesPipelinedWork(request, runner_.pipelined_->has_expected_tokens,
-                             runner_.pipelined_->expected_tokens,
-                             runner_.pipelined_->staged_sample);
+    const bool matches = !batch_ && SameExactShape(runner_.pipelined_->shape, request.shape) &&
+                         runner_.pipelined_->advance == request.advance &&
+                         MatchesPipelinedWork(request, runner_.pipelined_->has_expected_tokens,
+                                              runner_.pipelined_->expected_tokens,
+                                              runner_.pipelined_->staged_sample);
     if (matches) {
       if (auto valid = Validate(request); !valid) {
         (void)runner_.DrainPipelined(/*discard_if_ran=*/false);
@@ -1208,13 +1204,13 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
         }
       }
       if (admission_ok && runner_.slots_.CheckPlaces()) {
+        runner_.plans_.Touch(*runner_.pipelined_->entry);
         auto cur = std::move(*runner_.pipelined_);
         runner_.pipelined_.reset();
         // Only pre-launch step t+1 if step t has not been cancelled!
-        const bool cur_cancelled =
-            runner_.pipe_host_ctrl_ != nullptr &&
-            runner_.pipe_host_ctrl_->cancel_flag[cur.staging_slot].load(
-                std::memory_order_acquire) != 0;
+        const bool cur_cancelled = runner_.pipe_host_ctrl_ != nullptr &&
+                                   runner_.pipe_host_ctrl_->cancel_flag[cur.staging_slot].load(
+                                       std::memory_order_acquire) != 0;
         if (!cur_cancelled) {
           (void)TryPrelaunchPipelined(runner_, *cur.entry, cur.shape, request,
                                       static_cast<std::uint8_t>(1U - cur.staging_slot));
@@ -1640,8 +1636,8 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         std::array<std::span<const InjectedRows>, Frame::kOwners> injected{};
         for (std::size_t i = 0; i < shape.segments.size(); ++i)
           injected[i] = request.work[i].injected;
-        return step_inputs::WriteLayerEmbeds(shape, std::span(injected).first(shape.segments.size()),
-                                             in.component, out);
+        return step_inputs::WriteLayerEmbeds(
+            shape, std::span(injected).first(shape.segments.size()), in.component, out);
       }
       case kn::InputKind::kSideRows: {
         const auto ids = std::span(side_rows[index]);
@@ -2354,9 +2350,10 @@ void StepTransaction::Queue(Frame& frame) {
   // the GPU, and then await step t's fence!
   const bool can_bootstrap_pipeline =
       !frame.batch && !program.routed() && frame.execution.graphs() && runs.conditional &&
-      runs.graph && request.pipeline.enabled && runner_.pipe_dev_ctrl_.base != 0 &&
-      runner_.pipe_host_ctrl_ != nullptr && row_reads.empty() && saving.empty() && taps->empty() &&
-      features->empty() && carries->empty() && upcoming == nullptr &&
+      runs.graph && request.pipeline.enabled && request.readback == nullptr &&
+      runner_.pipe_dev_ctrl_.base != 0 && runner_.pipe_host_ctrl_ != nullptr && row_reads.empty() &&
+      saving.empty() && taps->empty() && features->empty() && carries->empty() &&
+      upcoming == nullptr &&
       runner_.node_.CanSubmitDirect(runner_.stream_, runner_.slots_.execution());
   if (can_bootstrap_pipeline) {
     auto& params0 = runner_.pipe_host_ctrl_->params[0];
@@ -3216,31 +3213,14 @@ std::expected<ChainedDraftReport, ChainedDraftError> StepTransaction::RunChained
     req.shape = shape;
     req.work = passes[p].work;
     req.advance = false;
-    // For anchored drafters (where every pass shares the exact same StepShape,
-    // per-segment past/rows/read_cells, and program entry with no per-pass
-    // rotary or segment bytes), all non-token non-feature host inputs are
-    // identical to pass p-1 and already resident on device; skip redundant
-    // staging and H2D copies.
-    const bool reuse_prev_h2d = [&]() {
-      if (p == 0 || entries[p] != entries[p - 1] || passes[p].shape != passes[p - 1].shape) {
-        return false;
-      }
-      for (std::size_t s = 0; s < seg_count; ++s) {
-        const auto& cur_seg = passes[p].shape.segments[s];
-        const auto& prev_seg = passes[p - 1].shape.segments[s];
-        if (cur_seg.past != prev_seg.past || cur_seg.rows != prev_seg.rows ||
-            cur_seg.read_cells != prev_seg.read_cells || !passes[p].work[s].bytes.empty() ||
-            !passes[p - 1].work[s].bytes.empty() || !passes[p].work[s].rotary.empty() ||
-            !passes[p - 1].work[s].rotary.empty()) {
-          return false;
-        }
-      }
-      return true;
-    }();
+    // Stage all non-feature inputs for every pass (pass p >= 1 still skips
+    // kTokens, which are relayed from pass p - 1 on the stream right before
+    // pass p runs). Non-token inputs cannot be reused from pass p - 1 because
+    // activation placement gives staged inputs live range [-1, last_reader_step],
+    // allowing pass p - 1 to overwrite their addresses with later activations.
     for (const kn::InputSlot& in : program.inputs()) {
       if (in.kind == kn::InputKind::kFeatures) continue;
       if (p > 0 && in.kind == kn::InputKind::kTokens) continue;
-      if (reuse_prev_h2d) continue;
       if (staging_cursor > runner.inputs_staging_bytes_ ||
           in.bytes > runner.inputs_staging_bytes_ - staging_cursor) {
         return fallback();

@@ -1584,17 +1584,17 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_EQ(impl.capability->shape.max_rows, 8U);
     } else if (native_name == "exl3.device.moe.matmul_id.grouped") {
       // The grouped prefill product (D2f-2b): above the per-pair product where
-      // GroupedRouted puts it, not row-invariant, capturable.
+      // GroupedRouted puts it, not row-invariant, uncaptured (Runtime::capturable() == false).
       EXPECT_EQ(impl.capability->priority, 2);
       EXPECT_FALSE(impl.capability->row_invariant);
-      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_FALSE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.min_rows, ex::kGroupedMinRows);
     } else if (native_name == "exl3.device.moe.fused") {
       // The fused prefill MoE (F8b): from 9 tokens, above the decode MoE's 8;
-      // its row tiers follow the experts' row counts.
+      // its row tiers follow the experts' row counts, uncaptured.
       EXPECT_EQ(impl.capability->priority, 3);
       EXPECT_FALSE(impl.capability->row_invariant);
-      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_FALSE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.min_rows, 9U);
     } else if (native_name == "exl3.device.sibling2_linear.mgemm" ||
                native_name == "exl3.device.sibling3_linear.mgemm") {
@@ -1607,7 +1607,7 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_EQ(impl.capability->priority, 0);
     }
     if (native_name == "exl3.device.moe.matmul_id") {
-      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_FALSE(impl.capability->capturable);
     }
     if (native_name == "exl3.device.linear.gemv" || native_name == "exl3.device.linear.gemm" ||
         native_name == "exl3.device.linear.reconstruct" ||
@@ -2150,8 +2150,8 @@ TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDiffere
     auto call_a = source->Lower(*impl, node, inputs_a, outputs_a);
     ASSERT_TRUE(call_a) << llmp::test_support::Failed(call_a)->detail;
     const auto scratch_a = buffers.Take((*call_a)->scratch_bytes());
-    auto bound_a = (*call_a)->Bind(*impl, **launch,
-                                   {.base = scratch_a, .bytes = (*call_a)->scratch_bytes()});
+    auto bound_a =
+        (*call_a)->Bind(*impl, **launch, {.base = scratch_a, .bytes = (*call_a)->scratch_bytes()});
     ASSERT_TRUE(bound_a) << llmp::test_support::Failed(bound_a)->detail;
 
     // Capture graph A before destroying bound_a.
@@ -2177,8 +2177,8 @@ TEST(Exl3SelectedTest, CapturedPersistentTablesSurviveBoundDestructionAndDiffere
     auto call_b = source->Lower(*impl, node, inputs_b, outputs_b);
     ASSERT_TRUE(call_b) << llmp::test_support::Failed(call_b)->detail;
     const auto scratch_b = buffers.Take((*call_b)->scratch_bytes());
-    auto bound_b = (*call_b)->Bind(*impl, **launch,
-                                   {.base = scratch_b, .bytes = (*call_b)->scratch_bytes()});
+    auto bound_b =
+        (*call_b)->Bind(*impl, **launch, {.base = scratch_b, .bytes = (*call_b)->scratch_bytes()});
     ASSERT_TRUE(bound_b) << llmp::test_support::Failed(bound_b)->detail;
     ASSERT_TRUE((*bound_b)->Run(native));
     ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);

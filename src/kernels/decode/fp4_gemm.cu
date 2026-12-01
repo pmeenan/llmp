@@ -165,9 +165,33 @@ int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }
 
+bool DeviceIsSm121() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+  if (device < 64) {
+    static std::atomic<int> cc_cache[64]{};
+    const int cached = cc_cache[device].load(std::memory_order_relaxed);
+    if (cached != 0) return cached > 0;
+    int major = 0;
+    int minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+      return false;
+    }
+    const bool ok = (major == 12 && minor == 1);
+    cc_cache[device].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
+  }
+  int major = 0;
+  int minor = 0;
+  return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+         major == 12 && minor == 1;
+}
+
 }  // namespace
 
-bool Available() { return true; }
+bool Available() { return DeviceIsSm121(); }
 
 std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out) {
   if (residual && bf16_out) return 0;
@@ -188,6 +212,7 @@ std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out) {
 }
 
 int Run(const Gemm& gemm, void* stream) {
+  if (!Available()) return 1;
   const Device dev = DeviceOf();
   if (dev.sms <= 0) return 1;
   if (gemm.c != nullptr && gemm.bf16_out) return 1;

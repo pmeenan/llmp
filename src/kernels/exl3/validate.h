@@ -401,7 +401,8 @@ inline constexpr int kMoeFusedRows = 256;
 // At most this many assignments (tokens x top-k) a call: the gather's and
 // the slots' int32 indexing.
 inline constexpr int kMoeFusedMaxAssignments = 1 << 20;
-std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& operands);
+std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& operands,
+                                                 std::uint64_t locks);
 
 // Columns [column, column + columns) of the linear's weights, reconstructed
 // into w (k × columns F16, row-major): in the rotated basis

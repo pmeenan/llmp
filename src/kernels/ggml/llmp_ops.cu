@@ -3929,7 +3929,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMxfp8GemmImpl(const LaunchContex
         KernelFailure{.error = KernelError::kRejected,
                       .detail = "the MXFP8 product runs on a compute capability 12.1 device only"});
   }
-  return static_cast<std::uint64_t>(mxfp8::Scratch(Mxfp8GemmOf(node, with_residual), device.nsm));
+  return static_cast<std::uint64_t>(
+      mxfp8::Scratch(Mxfp8GemmOf(node, with_residual), device.nsm, launch.device()));
 }
 
 std::expected<void, KernelFailure> RunMxfp8GemmImpl(LaunchContext& launch, ggml_tensor* node,
@@ -3945,9 +3946,9 @@ std::expected<void, KernelFailure> RunMxfp8GemmImpl(LaunchContext& launch, ggml_
     if (*scratch > 0) {
       ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), *scratch);
       gemm.scratch = pool.get();
-      status = mxfp8::Run(gemm, sms, context.stream());
+      status = mxfp8::Run(gemm, sms, context.stream(), context.device);
     } else {
-      status = mxfp8::Run(gemm, sms, context.stream());
+      status = mxfp8::Run(gemm, sms, context.stream(), context.device);
     }
     if (status < 0) {
       // Work may be queued: recorded for LaunchContext::End, which faults.
@@ -4138,10 +4139,12 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-__global__ void __launch_bounds__(256) WriteSlotsInPlaceVec4Kernel2D(
-    float4* __restrict__ out, int w4, int streams, int s0, const float4* v0, int s1,
-    const float4* v1, int s2, const float4* v2, int s3, const float4* v3, int s4, const float4* v4,
-    int s5, const float4* v5, int s6, const float4* v6) {
+__global__ void __launch_bounds__(256)
+    WriteSlotsInPlaceVec4Kernel2D(float4* __restrict__ out, int w4, int streams, int s0,
+                                  const float4* v0, int s1, const float4* v1, int s2,
+                                  const float4* v2, int s3, const float4* v3, int s4,
+                                  const float4* v4, int s5, const float4* v5, int s6,
+                                  const float4* v6) {
   ggml_cuda_pdl_lc();
   const int k = static_cast<int>(blockIdx.x);
   const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
@@ -4174,10 +4177,12 @@ __global__ void __launch_bounds__(256) WriteSlotsInPlaceVec4Kernel2D(
   }
 }
 
-__global__ void __launch_bounds__(256) WriteSlotsInPlaceScalarKernel2D(
-    float* __restrict__ out, int w, int streams, int s0, const float* v0, int s1, const float* v1,
-    int s2, const float* v2, int s3, const float* v3, int s4, const float* v4, int s5,
-    const float* v5, int s6, const float* v6) {
+__global__ void __launch_bounds__(256)
+    WriteSlotsInPlaceScalarKernel2D(float* __restrict__ out, int w, int streams, int s0,
+                                    const float* v0, int s1, const float* v1, int s2,
+                                    const float* v2, int s3, const float* v3, int s4,
+                                    const float* v4, int s5, const float* v5, int s6,
+                                    const float* v6) {
   ggml_cuda_pdl_lc();
   const int k = static_cast<int>(blockIdx.x);
   const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
@@ -4258,8 +4263,8 @@ __global__ void __launch_bounds__(256)
   const float inv = rsqrtf(total * (1.0f / static_cast<float>(w)) + eps);
 
   if constexpr (kBf16Out) {
-    auto* ro2 = reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(out) + (r * (2 * w)) +
-                                         (side * w));
+    auto* ro2 =
+        reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(out) + (r * (2 * w)) + (side * w));
 #pragma unroll
     for (int i = 0; i < kVpt; ++i) {
       const int c = tid + (i * 256);
@@ -4294,9 +4299,8 @@ __global__ void __launch_bounds__(256)
   const std::int64_t r = blockIdx.x;
   const int side = static_cast<int>(blockIdx.y);
   const float* rs = (side == 0 ? a : b) + (r * w);
-  const bool vec4 =
-      ((w & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(rs) & 15U) == 0) &&
-      ((reinterpret_cast<std::uintptr_t>(out) & (kBf16Out ? 7U : 15U)) == 0);
+  const bool vec4 = ((w & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(rs) & 15U) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(out) & (kBf16Out ? 7U : 15U)) == 0);
   const int w4 = w >> 2;
 
   ggml_cuda_pdl_sync();
@@ -4330,8 +4334,8 @@ __global__ void __launch_bounds__(256)
   if (vec4) {
     const auto* rs4 = reinterpret_cast<const float4*>(rs);
     if constexpr (kBf16Out) {
-      auto* ro2 = reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(out) + (r * (2 * w)) +
-                                           (side * w));
+      auto* ro2 =
+          reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(out) + (r * (2 * w)) + (side * w));
       for (int c = tid; c < w4; c += 256) {
         const float4 x = rs4[c];
         ro2[c] = PackBf16x4(x.x * inv, x.y * inv, x.z * inv, x.w * inv);
@@ -5032,25 +5036,25 @@ std::expected<void, KernelFailure> RunWriteSlots(LaunchContext& launch, ggml_ten
       const dim3 grid(static_cast<unsigned>(uniq_count), static_cast<unsigned>(rows));
       const auto lp = ggml_cuda_kernel_launch_params(grid, dim3(256), 0, context.stream());
       if ((w & 3) == 0 && (align_mask & 15U) == 0) {
-        ggml_cuda_kernel_launch(
-            WriteSlotsInPlaceVec4Kernel2D, lp, static_cast<float4*>(node->data), w >> 2, streams,
-            uniq_slots[0], static_cast<const float4*>(uniq_vals[0]), uniq_slots[1],
-            static_cast<const float4*>(uniq_vals[1]), uniq_slots[2],
-            static_cast<const float4*>(uniq_vals[2]), uniq_slots[3],
-            static_cast<const float4*>(uniq_vals[3]), uniq_slots[4],
-            static_cast<const float4*>(uniq_vals[4]), uniq_slots[5],
-            static_cast<const float4*>(uniq_vals[5]), uniq_slots[6],
-            static_cast<const float4*>(uniq_vals[6]));
+        ggml_cuda_kernel_launch(WriteSlotsInPlaceVec4Kernel2D, lp, static_cast<float4*>(node->data),
+                                w >> 2, streams, uniq_slots[0],
+                                static_cast<const float4*>(uniq_vals[0]), uniq_slots[1],
+                                static_cast<const float4*>(uniq_vals[1]), uniq_slots[2],
+                                static_cast<const float4*>(uniq_vals[2]), uniq_slots[3],
+                                static_cast<const float4*>(uniq_vals[3]), uniq_slots[4],
+                                static_cast<const float4*>(uniq_vals[4]), uniq_slots[5],
+                                static_cast<const float4*>(uniq_vals[5]), uniq_slots[6],
+                                static_cast<const float4*>(uniq_vals[6]));
       } else {
-        ggml_cuda_kernel_launch(
-            WriteSlotsInPlaceScalarKernel2D, lp, static_cast<float*>(node->data), w, streams,
-            uniq_slots[0], static_cast<const float*>(uniq_vals[0]), uniq_slots[1],
-            static_cast<const float*>(uniq_vals[1]), uniq_slots[2],
-            static_cast<const float*>(uniq_vals[2]), uniq_slots[3],
-            static_cast<const float*>(uniq_vals[3]), uniq_slots[4],
-            static_cast<const float*>(uniq_vals[4]), uniq_slots[5],
-            static_cast<const float*>(uniq_vals[5]), uniq_slots[6],
-            static_cast<const float*>(uniq_vals[6]));
+        ggml_cuda_kernel_launch(WriteSlotsInPlaceScalarKernel2D, lp,
+                                static_cast<float*>(node->data), w, streams, uniq_slots[0],
+                                static_cast<const float*>(uniq_vals[0]), uniq_slots[1],
+                                static_cast<const float*>(uniq_vals[1]), uniq_slots[2],
+                                static_cast<const float*>(uniq_vals[2]), uniq_slots[3],
+                                static_cast<const float*>(uniq_vals[3]), uniq_slots[4],
+                                static_cast<const float*>(uniq_vals[4]), uniq_slots[5],
+                                static_cast<const float*>(uniq_vals[5]), uniq_slots[6],
+                                static_cast<const float*>(uniq_vals[6]));
       }
       return;
     }
@@ -5120,10 +5124,9 @@ std::expected<void, KernelFailure> RunDualRmsNormConcat(LaunchContext& launch, g
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* a = node->src[0];
     const ggml_tensor* b = node->src[1];
-    LaunchDualRmsNormConcat<false>(context, static_cast<const float*>(a->data),
-                                   static_cast<const float*>(b->data), node->data,
-                                   static_cast<int>(a->ne[0]), static_cast<int>(a->ne[1]),
-                                   LlmpOpFloat(node, 0));
+    LaunchDualRmsNormConcat<false>(
+        context, static_cast<const float*>(a->data), static_cast<const float*>(b->data), node->data,
+        static_cast<int>(a->ne[0]), static_cast<int>(a->ne[1]), LlmpOpFloat(node, 0));
   });
 }
 
@@ -5133,10 +5136,9 @@ std::expected<void, KernelFailure> RunDualRmsNormConcatBf16(LaunchContext& launc
   return launch.Run(base::Bytes(0), [dual, bf16](ggml_backend_cuda_context& context) {
     const ggml_tensor* a = dual->src[0];
     const ggml_tensor* b = dual->src[1];
-    LaunchDualRmsNormConcat<true>(context, static_cast<const float*>(a->data),
-                                  static_cast<const float*>(b->data), bf16->data,
-                                  static_cast<int>(a->ne[0]), static_cast<int>(a->ne[1]),
-                                  LlmpOpFloat(dual, 0));
+    LaunchDualRmsNormConcat<true>(
+        context, static_cast<const float*>(a->data), static_cast<const float*>(b->data), bf16->data,
+        static_cast<int>(a->ne[0]), static_cast<int>(a->ne[1]), LlmpOpFloat(dual, 0));
   });
 }
 
@@ -5900,6 +5902,7 @@ struct ShortConvPrepSideArgs {
   void* caches[kShortConvKvPrepMaxOwners] = {};
   const void* ids[kShortConvKvPrepMaxOwners] = {};
   std::int64_t cache_stride[kShortConvKvPrepMaxOwners] = {};
+  std::int64_t cache_rows[kShortConvKvPrepMaxOwners] = {};
   int width = 0;
   int n = 0;
   int owners = 0;
@@ -5968,10 +5971,8 @@ __global__ void __launch_bounds__(32)
   const std::int64_t base_t = static_cast<std::int64_t>(o) * s.n;
 
   const bool fast_128_k4 =
-      s.head_dim == 128 && s.kernel == 4 &&
-      ((reinterpret_cast<std::uintptr_t>(s.x) & 15U) == 0U) &&
-      ((reinterpret_cast<std::uintptr_t>(s.taps) & 15U) == 0U) &&
-      (s.cache_stride[o] % 4 == 0) &&
+      s.head_dim == 128 && s.kernel == 4 && ((reinterpret_cast<std::uintptr_t>(s.x) & 15U) == 0U) &&
+      ((reinterpret_cast<std::uintptr_t>(s.taps) & 15U) == 0U) && (s.cache_stride[o] % 4 == 0) &&
       ((reinterpret_cast<std::uintptr_t>(s.caches[o]) & (s.dst_f32 ? 15U : 7U)) == 0U);
 
   float4 w0{};
@@ -6035,8 +6036,7 @@ __global__ void __launch_bounds__(32)
 
     for (int t = 0; t < s.n; ++t) {
       const std::int64_t gt = base_t + t;
-      const float4 xv =
-          reinterpret_cast<const float4*>(s.x + (gt * s.width) + (h * 128))[lane];
+      const float4 xv = reinterpret_cast<const float4*>(s.x + (gt * s.width) + (h * 128))[lane];
       float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
       if (s.dynamic) {
         const float* crow = s.coeffs + (((gt * s.heads) + h) * 4);
@@ -6086,17 +6086,19 @@ __global__ void __launch_bounds__(32)
       const std::int64_t dst_row =
           s.ids_i32 ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(s.ids[o])[t])
                     : static_cast<const std::int64_t*>(s.ids[o])[t];
-      if (s.dst_f32) {
-        float* dst = static_cast<float*>(s.caches[o]) + (dst_row * s.cache_stride[o]) + (h * 128);
-        reinterpret_cast<float4*>(dst)[lane] = make_float4(y0, y1, y2, y3);
-      } else {
-        half* dst = static_cast<half*>(s.caches[o]) + (dst_row * s.cache_stride[o]) + (h * 128);
-        const half2 h01 = make_half2(ggml_cuda_cast<half>(y0), ggml_cuda_cast<half>(y1));
-        const half2 h23 = make_half2(ggml_cuda_cast<half>(y2), ggml_cuda_cast<half>(y3));
-        uint2 packed;
-        memcpy(&packed.x, &h01, 4);
-        memcpy(&packed.y, &h23, 4);
-        reinterpret_cast<uint2*>(dst)[lane] = packed;
+      if (dst_row >= 0 && dst_row < s.cache_rows[o]) {
+        if (s.dst_f32) {
+          float* dst = static_cast<float*>(s.caches[o]) + (dst_row * s.cache_stride[o]) + (h * 128);
+          reinterpret_cast<float4*>(dst)[lane] = make_float4(y0, y1, y2, y3);
+        } else {
+          half* dst = static_cast<half*>(s.caches[o]) + (dst_row * s.cache_stride[o]) + (h * 128);
+          const half2 h01 = make_half2(ggml_cuda_cast<half>(y0), ggml_cuda_cast<half>(y1));
+          const half2 h23 = make_half2(ggml_cuda_cast<half>(y2), ggml_cuda_cast<half>(y3));
+          uint2 packed;
+          memcpy(&packed.x, &h01, 4);
+          memcpy(&packed.y, &h23, 4);
+          reinterpret_cast<uint2*>(dst)[lane] = packed;
+        }
       }
     }
     if (hist_vec4) {
@@ -6159,14 +6161,16 @@ __global__ void __launch_bounds__(32)
     const std::int64_t dst_row =
         s.ids_i32 ? static_cast<std::int64_t>(static_cast<const std::int32_t*>(s.ids[o])[t])
                   : static_cast<const std::int64_t*>(s.ids[o])[t];
-    for (int d = lane; d < s.head_dim; d += 32) {
-      const float v = smem_y[d] * inv;
-      const int c = (h * s.head_dim) + d;
-      if (s.dst_f32) {
-        static_cast<float*>(s.caches[o])[(dst_row * s.cache_stride[o]) + c] = v;
-      } else {
-        static_cast<half*>(s.caches[o])[(dst_row * s.cache_stride[o]) + c] =
-            ggml_cuda_cast<half>(v);
+    if (dst_row >= 0 && dst_row < s.cache_rows[o]) {
+      for (int d = lane; d < s.head_dim; d += 32) {
+        const float v = smem_y[d] * inv;
+        const int c = (h * s.head_dim) + d;
+        if (s.dst_f32) {
+          static_cast<float*>(s.caches[o])[(dst_row * s.cache_stride[o]) + c] = v;
+        } else {
+          static_cast<half*>(s.caches[o])[(dst_row * s.cache_stride[o]) + c] =
+              ggml_cuda_cast<half>(v);
+        }
       }
     }
   }
@@ -6215,13 +6219,14 @@ std::expected<void, KernelFailure> RunShortConvKvPrep(LaunchContext& launch,
       dst.caches[oi] = src.caches[oi]->data;
       dst.ids[oi] = src.ids[oi]->data;
       dst.cache_stride[oi] = static_cast<std::int64_t>(src.caches[oi]->nb[1] / dst_elem);
+      dst.cache_rows[oi] = src.caches[oi]->ne[1];
     }
     max_blocks_x = std::max(max_blocks_x, static_cast<unsigned>(src.owners * src.heads));
   }
   const unsigned sides = static_cast<unsigned>(spec.sides);
   return launch.Run(base::Bytes(0), [args, max_blocks_x, sides](ggml_backend_cuda_context& ctx) {
-    const auto params = ggml_cuda_kernel_launch_params(dim3(max_blocks_x, sides), dim3(32), 0,
-                                                       ctx.stream());
+    const auto params =
+        ggml_cuda_kernel_launch_params(dim3(max_blocks_x, sides), dim3(32), 0, ctx.stream());
     ggml_cuda_kernel_launch(ShortConvKvPrepKernel, params, args);
   });
 }

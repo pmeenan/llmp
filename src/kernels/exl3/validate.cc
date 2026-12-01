@@ -1137,7 +1137,7 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
   return {};
 }
 
-std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o) {
+std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o, std::uint64_t locks) {
   if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
     return Rejected(
         std::format("{} experts; the fused MoE takes 1 to {}", o.experts, kMaxRoutedExperts));
@@ -1192,8 +1192,11 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o) {
   }
   if (need_x_half && o.x_half == 0)
     return Rejected("the fused MoE's F32/padded input has no F16 scratch");
+  const Range lock_area{"the lock area", locks, kLockBytes};
+  if (auto checked = CheckRange(lock_area, 16); !checked) return checked;
   std::vector<Range> written(scratch.begin(), scratch.end());
   written.push_back(y);
+  written.push_back(lock_area);
   for (std::size_t i = 0; i < written.size(); ++i) {
     for (std::size_t j = i + 1; j < written.size(); ++j)
       if (Overlap(written[i], written[j]))

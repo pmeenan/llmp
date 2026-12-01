@@ -80,7 +80,7 @@ struct GroupedGemm {
   std::uint64_t b_stride = 0;
   const void* b_scales = nullptr;  // swizzled E8M0, groups x b_scales_stride bytes
   std::uint64_t b_scales_stride = 0;
-  void* d = nullptr;               // F32, sorted slots x n
+  void* d = nullptr;  // F32, sorted slots x n
   void* scratch = nullptr;
 };
 
@@ -102,18 +102,18 @@ struct Gemm {
 
 // Whether the kernels are in this build (sm_121a code compiled).
 bool Available();
-// The scratch the product needs on a device of `sms` SMs.
-std::size_t Scratch(const Gemm& gemm, int sms);
-// Runs the product on `stream` (a cudaStream_t). Returns 0; a positive
-// CUTLASS status + 1 if CUTLASS refuses the problem, before anything is
-// queued; or a negative -(status + 1) if initializing or running it failed,
+// The scratch the product needs on `device` with `sms` SMs.
+std::size_t Scratch(const Gemm& gemm, int sms, int device = 0);
+// Runs the product on `stream` (a cudaStream_t) on `device`. Returns 0; a
+// positive CUTLASS status + 1 if CUTLASS refuses the problem, before anything
+// is queued; or a negative -(status + 1) if initializing or running it failed,
 // after work may have been queued, which faults the caller's launch context.
-int Run(const Gemm& gemm, int sms, void* stream);
+int Run(const Gemm& gemm, int sms, void* stream, int device = 0);
 
 // Routed-expert MXFP8 grouped GEMM (sm_121a only).
 bool GroupedGemmAvailable();
-std::size_t GroupedGemmScratch(int groups, int sms);
-int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream);
+std::size_t GroupedGemmScratch(int groups, int sms, int device = 0);
+int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream, int device = 0);
 
 }  // namespace llmp::kernels::ggml::mxfp8
 

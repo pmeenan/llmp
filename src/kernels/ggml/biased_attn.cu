@@ -249,9 +249,9 @@ __device__ __forceinline__ float WarpMax(float v) {
 template <typename T>
 __device__ __forceinline__ float LoadScalar(const T* p) {
   if constexpr (std::is_same_v<T, half>) {
-    return __half2float(__ldg(p));
+    return __half2float(*p);
   } else {
-    return __ldg(p);
+    return *p;
   }
 }
 
@@ -782,7 +782,7 @@ __device__ __forceinline__ void Decode128Loop(
         }
       } else {
         const int cp_lane =
-            lane < n ? __ldg(cell_pos + static_cast<std::int64_t>(c_lane) * cell_pos_stride) : -1;
+            lane < n ? cell_pos[static_cast<std::int64_t>(c_lane) * cell_pos_stride] : -1;
         const std::int64_t d_lane =
             static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp_lane);
         const unsigned warp_rel =
@@ -1055,19 +1055,19 @@ __device__ __forceinline__ void Combine128Core(const float* partials, const floa
   // (max, sum) entries without needing a block barrier.
   float lmax = -INFINITY;
   for (int s = lane; s < splits; s += 32) {
-    lmax = fmaxf(lmax, __ldg(partial_ms + base_slot + s).x);
+    lmax = fmaxf(lmax, partial_ms[base_slot + s].x);
   }
   const float gmax = WarpMax(lmax);
 
   float wsum = 0.0f;
   float4 wacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   for (int s = warp; s < splits; s += kCombineWarps) {
-    const float2 ms = __ldg(partial_ms + base_slot + s);
+    const float2 ms = partial_ms[base_slot + s];
     if (ms.x > -INFINITY) {
       const float f = exp2f(ms.x - gmax);
       wsum += ms.y * f;
       const float* src = partials + (base_slot + s) * kDecodeDim;
-      const float4 a = __ldg(reinterpret_cast<const float4*>(src) + lane);
+      const float4 a = reinterpret_cast<const float4*>(src)[lane];
       wacc.x = fmaf(a.x, f, wacc.x);
       wacc.y = fmaf(a.y, f, wacc.y);
       wacc.z = fmaf(a.z, f, wacc.z);

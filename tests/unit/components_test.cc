@@ -718,7 +718,9 @@ double Gap(std::span<const float> got, std::span<const double> want) {
   double worst = 0.0;
   double scale = 1.0;
   for (std::size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
-    worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+    const double d = std::fabs(static_cast<double>(got[i]) - want[i]);
+    if (!std::isfinite(d) || !std::isfinite(want[i])) return std::nan("");
+    worst = std::max(worst, d);
     scale = std::max(scale, std::fabs(want[i]));
   }
   return worst / scale;
@@ -5006,12 +5008,10 @@ TEST(ComponentsTest, MlaExpandedPrefillMatchesReference) {
   }
 }
 
-// MLA-MHA's measured table (components/mla.cc kExpandedPrefill): by default a prompt segment
-// takes the expanded form only on the measured device (arch 121) at a measured geometry
-// (Mistral Small 4's or GLM-4.7-Flash's) inside a band: Mistral's 768 and 2,048 rows from the
-// start expanded; 512 rows (1.04x, below 1.05x), 1,024 rows over 4,096 cells (outside every
-// band), another device and decode stay absorbed (one latent KV head). MLA-MHA2 added 768 rows
-// and GLM's bands.
+// MLA-MHA's general architectural/FLOP crossover (components/mla.cc ExpandedPrefillEligible):
+// by default a prompt segment takes the expanded form on arch >= 120 for any MLA geometry with
+// qk_dim <= 256, v_dim <= 256, qk_nope_dim + v_dim < 2 * kv_lora_rank, rows >= 512,
+// read <= 8 * rows, and lower expanded-than-absorbed FLOPs, within ExpandedBudget.
 TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   struct Geometry {
     std::int64_t heads, kv_lora, nope, rope, v;
@@ -5052,34 +5052,38 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   const auto from_start = [](std::uint32_t rows) {
     return planner::StepShape{.segments = {Seg(0, rows, 0, rows, rows)}};
   };
-  // Mistral Small 4's geometry (expanded K 128 / V 128).
+  // Mistral Small 4's geometry (expanded K 128 / V 128, kv_lora 256).
   const Geometry mistral{.heads = 32, .kv_lora = 256, .nope = 64, .rope = 64, .v = 128};
-  EXPECT_TRUE(expanded(mistral, from_start(2048), 121));
+  EXPECT_TRUE(expanded(mistral, from_start(512), 121));
   EXPECT_TRUE(expanded(mistral, from_start(768), 121));
+  EXPECT_TRUE(expanded(mistral, from_start(2048), 121));
   EXPECT_TRUE(expanded(mistral, {.segments = {Seg(0, 4096, 4096, 8192, 4096)}}, 121));
-  EXPECT_FALSE(expanded(mistral, {.segments = {Seg(0, 4096, 8192, 12288, 4096)}}, 121));
-  EXPECT_FALSE(expanded(mistral, from_start(2048), 86));
-  EXPECT_FALSE(expanded(mistral, from_start(512), 121));
-  EXPECT_FALSE(expanded(mistral, {.segments = {Seg(0, 1024, 3072, 4096, 1024)}}, 121));
+  EXPECT_TRUE(expanded(mistral, {.segments = {Seg(0, 4096, 8192, 12288, 4096)}}, 121));
+  EXPECT_FALSE(expanded(mistral, from_start(256), 121));  // below 512-row floor
+  EXPECT_FALSE(expanded(mistral, from_start(2048), 86));  // arch < 120
   EXPECT_FALSE(expanded(
       mistral, {.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 2048, 2049, 1)}}, 121));
-  // GLM-4.7-Flash's (expanded K 256 / V 256): 512 to 2,048 rows and 4,096 from the start;
-  // 3,072 rows (1.04x at 3,144) stay absorbed.
+  // GLM-4.7-Flash's geometry (expanded K 256 / V 256, kv_lora 512).
   const Geometry glm{.heads = 20, .kv_lora = 512, .nope = 192, .rope = 64, .v = 256};
   EXPECT_TRUE(expanded(glm, from_start(512), 121));
   EXPECT_TRUE(expanded(glm, from_start(2048), 121));
+  EXPECT_TRUE(expanded(glm, from_start(3072), 121));
   EXPECT_TRUE(expanded(glm, from_start(4096), 121));
-  EXPECT_FALSE(expanded(glm, from_start(3072), 121));
   EXPECT_FALSE(expanded(glm, from_start(256), 121));
   EXPECT_FALSE(expanded(glm, from_start(2048), 86));
-  // GLM32K: 4,096-row chunks reading 8,192 to 32,768 cells; shallower (after a cached prefix),
-  // deeper and wider ones stay absorbed.
   EXPECT_TRUE(expanded(glm, {.segments = {Seg(0, 4096, 4096, 8192, 4096)}}, 121));
-  EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 4096, 1024, 5120, 4096)}}, 121));
-  EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 8192, 8192, 16384, 8192)}}, 121));
   EXPECT_TRUE(expanded(glm, {.segments = {Seg(0, 4096, 28672, 32768, 4096)}}, 121));
+  // read > 8 * rows stays absorbed.
   EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 4096, 32768, 36864, 4096)}}, 121));
   EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 2048, 28672, 30720, 2048)}}, 121));
+  // Generalization (D-107): DeepSeek-V3-style geometry (heads 128, kv_lora 512, nope 128, v 128)
+  // is admitted on arch >= 120 without needing a model-specific table entry.
+  const Geometry dsv3{.heads = 128, .kv_lora = 512, .nope = 128, .rope = 64, .v = 128};
+  EXPECT_TRUE(expanded(dsv3, from_start(1024), 121));
+  // Geometry where expanded attention is wider than 2 * kv_lora stays absorbed
+  // (nope != kv_lora so absorbed key width kv_lora+rope != expanded nope+rope).
+  const Geometry wide_v{.heads = 16, .kv_lora = 128, .nope = 192, .rope = 64, .v = 128};
+  EXPECT_FALSE(expanded(wide_v, from_start(1024), 121));
 }
 
 TEST(ComponentsTest, MlaAbsorbedSplitKvBMatchesUnabsorbed) {
@@ -6168,10 +6172,10 @@ TEST(Components, ResidualDownsampleMatchesAvgDown3DReference) {
   ASSERT_NE(def->spatial, nullptr);
   // Case 1: factor_s=2, factor_t=2, C_in=2 -> C_out=4 (even channels 0, odd channels 2x2 mean).
   {
-    spec::ComponentRef ref{.kind = "residual.downsample",
-                           .version = 1,
-                           .params = {{"factor_s", std::int64_t{2}},
-                                      {"factor_t", std::int64_t{2}}}};
+    spec::ComponentRef ref{
+        .kind = "residual.downsample",
+        .version = 1,
+        .params = {{"factor_s", std::int64_t{2}}, {"factor_t", std::int64_t{2}}}};
     auto params = Params::Of(def->params, ref);
     ASSERT_TRUE(params.has_value()) << params.error();
     Instance inst{
@@ -6196,15 +6200,16 @@ TEST(Components, ResidualDownsampleMatchesAvgDown3DReference) {
       EXPECT_DOUBLE_EQ(io.output[p], 1.0);
       EXPECT_DOUBLE_EQ(io.output[8 + p], 1.0);
     }
-    // Odd output channel c=1 at (0,0): mean of aux ch=0 at (0,0),(1,0),(0,1),(1,1) = (1+2+5+6)/4 = 3.5 -> +1 = 4.5.
+    // Odd output channel c=1 at (0,0): mean of aux ch=0 at (0,0),(1,0),(0,1),(1,1) = (1+2+5+6)/4
+    // = 3.5 -> +1 = 4.5.
     EXPECT_DOUBLE_EQ(io.output[4], 4.5);
   }
   // Case 2: factor_s=2, factor_t=1, C_in=2 -> C_out=2.
   {
-    spec::ComponentRef ref{.kind = "residual.downsample",
-                           .version = 1,
-                           .params = {{"factor_s", std::int64_t{2}},
-                                      {"factor_t", std::int64_t{1}}}};
+    spec::ComponentRef ref{
+        .kind = "residual.downsample",
+        .version = 1,
+        .params = {{"factor_s", std::int64_t{2}}, {"factor_t", std::int64_t{1}}}};
     auto params = Params::Of(def->params, ref);
     ASSERT_TRUE(params.has_value()) << params.error();
     Instance inst{
@@ -6316,8 +6321,7 @@ TEST(Components, ConcatSpatialBroadcastsSingleImagePrefixAcrossBatch) {
   ASSERT_NE(def, nullptr);
   ASSERT_NE(def->spatial, nullptr);
   for (const std::int64_t axis : {1, 2}) {
-    spec::ComponentRef ref{
-        .kind = "concat.spatial", .version = 1, .params = {{"axis", axis}}};
+    spec::ComponentRef ref{.kind = "concat.spatial", .version = 1, .params = {{"axis", axis}}};
     auto params = Params::Of(def->params, ref);
     ASSERT_TRUE(params.has_value()) << params.error();
     Instance inst{
@@ -6347,12 +6351,12 @@ TEST(Components, ConcatSpatialBroadcastsSingleImagePrefixAcrossBatch) {
     const std::size_t out_per_img = io.output.size() / 3;
     const std::size_t rhs_per_img = rhs_vals.size() / 3;
     for (std::size_t n = 0; n < 3; ++n) {
-      SpatialRefIO solo{.instance = inst,
-                        .shape = lhs,
-                        .input = lhs_vals,
-                        .auxiliary = std::span<const double>(rhs_vals).subspan(
-                            n * rhs_per_img, rhs_per_img),
-                        .auxiliary_shape = SpatialShape{rhs.width, rhs.height, rhs.channels, 1}};
+      SpatialRefIO solo{
+          .instance = inst,
+          .shape = lhs,
+          .input = lhs_vals,
+          .auxiliary = std::span<const double>(rhs_vals).subspan(n * rhs_per_img, rhs_per_img),
+          .auxiliary_shape = SpatialShape{rhs.width, rhs.height, rhs.channels, 1}};
       ASSERT_TRUE(def->spatial->reference(solo).has_value());
       ASSERT_EQ(solo.output.size(), out_per_img);
       for (std::size_t k = 0; k < out_per_img; ++k) {
@@ -6397,8 +6401,7 @@ TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
     const std::size_t n = formats[r].shape.ne[0] * formats[r].shape.ne[1];
     weights[r].resize(n);
     for (std::size_t i = 0; i < n; ++i) {
-      weights[r][i] =
-          0.1F * std::sin(static_cast<float>((r + 1) * 131 + (i * 17)) * 0.037F);
+      weights[r][i] = 0.1F * std::sin(static_cast<float>((r + 1) * 131 + (i * 17)) * 0.037F);
     }
   }
 
@@ -6452,23 +6455,21 @@ TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
     StepContext ctx(b, seg_rows, true);
     std::vector<ir::TensorId> w_ids(formats.size());
     for (const std::uint16_t r : {r_weight, r_w1, r_rproj, r_rbias, r_hout, r_hbias}) {
-      w_ids[r] = b.Weight(
-          formats[r],
-          ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
-          head->def->roles[r].name);
+      w_ids[r] =
+          b.Weight(formats[r], ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
+                   head->def->roles[r].name);
     }
     const ir::TensorId stream_id =
         b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, total_rows})), "stream");
     const ir::TensorId frnn_id =
         b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, segs})), "f_rnn");
-    Fragment frag{.b = b,
-                  .instance = *head,
-                  .step = ctx,
-                  .stream = stream_id,
-                  .weight = [&](std::uint16_t role) { return w_ids.at(role); },
-                  .side = [&](std::string_view name) {
-                    return name == "f_rnn" ? frnn_id : ir::TensorId{};
-                  }};
+    Fragment frag{
+        .b = b,
+        .instance = *head,
+        .step = ctx,
+        .stream = stream_id,
+        .weight = [&](std::uint16_t role) { return w_ids.at(role); },
+        .side = [&](std::string_view name) { return name == "f_rnn" ? frnn_id : ir::TensorId{}; }};
     auto emitted = head->def->emit(frag);
     ASSERT_TRUE(emitted.has_value()) << emitted.error();
     ASSERT_TRUE(emitted->logits.valid());
@@ -6507,9 +6508,9 @@ TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
     // Folded path: fold_weight = lm_head[:vocab] @ hidden_out, fold_bias = lm_head[:vocab] @ bias.
     // Must match the unfolded logits and tokens identically.
     auto folded_head = MakeInstance(
-        C("head.linear", {P("gather", ParamValue(true)), P("markov_rnn", ParamValue(true)),
-                          P("markov_folded", ParamValue(true)),
-                          P("rows", I(static_cast<std::int64_t>(vocab)))}),
+        C("head.linear",
+          {P("gather", ParamValue(true)), P("markov_rnn", ParamValue(true)),
+           P("markov_folded", ParamValue(true)), P("rows", I(static_cast<std::int64_t>(vocab)))}),
         facts, Site::kOutput, 0, 1);
     ASSERT_TRUE(folded_head.has_value()) << folded_head.error();
     const std::uint16_t r_fw = *RoleIndex(*folded_head->def, "markov_fold_weight");
@@ -6526,7 +6527,8 @@ TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
         const double lm = weights[r_weight][(v * width) + k];
         b_acc += lm * weights[r_hbias][k];
         for (std::uint64_t r = 0; r < rank; ++r) {
-          f_weights[r_fw][(v * rank) + r] += static_cast<float>(lm * weights[r_hout][(k * rank) + r]);
+          f_weights[r_fw][(v * rank) + r] +=
+              static_cast<float>(lm * weights[r_hout][(k * rank) + r]);
         }
       }
       f_weights[r_fb][v] = static_cast<float>(b_acc);
@@ -6549,23 +6551,21 @@ TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
     StepContext fctx(fb, seg_rows, true);
     std::vector<ir::TensorId> fw_ids(f_formats.size());
     for (const std::uint16_t r : {r_weight, r_w1, r_rproj, r_rbias, r_fw, r_fb}) {
-      fw_ids[r] = fb.Weight(
-          f_formats[r],
-          ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
-          folded_head->def->roles[r].name);
+      fw_ids[r] =
+          fb.Weight(f_formats[r], ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
+                    folded_head->def->roles[r].name);
     }
     const ir::TensorId fstream_id =
         fb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, total_rows})), "stream");
     const ir::TensorId ffrnn_id =
         fb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, segs})), "f_rnn");
-    Fragment ffrag{.b = fb,
-                   .instance = *folded_head,
-                   .step = fctx,
-                   .stream = fstream_id,
-                   .weight = [&](std::uint16_t role) { return fw_ids.at(role); },
-                   .side = [&](std::string_view name) {
-                     return name == "f_rnn" ? ffrnn_id : ir::TensorId{};
-                   }};
+    Fragment ffrag{
+        .b = fb,
+        .instance = *folded_head,
+        .step = fctx,
+        .stream = fstream_id,
+        .weight = [&](std::uint16_t role) { return fw_ids.at(role); },
+        .side = [&](std::string_view name) { return name == "f_rnn" ? ffrnn_id : ir::TensorId{}; }};
     auto femitted = folded_head->def->emit(ffrag);
     ASSERT_TRUE(femitted.has_value()) << femitted.error();
     fb.Output(femitted->logits);
@@ -6606,22 +6606,20 @@ TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
     std::vector<ir::TensorId> bad_w(formats.size());
     for (const std::uint16_t r : {r_weight, r_w1, r_rproj, r_rbias, r_hout, r_hbias}) {
       const auto fmt = (r == r_w1) ? Matrix(Encoding::kF32, rank, vocab - 1) : formats[r];
-      bad_w[r] = bad_b.Weight(
-          fmt, ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
-          head->def->roles[r].name);
+      bad_w[r] = bad_b.Weight(fmt, ir::WeightRef{.stage = 0, .component = 0, .role = r, .layer = 0},
+                              head->def->roles[r].name);
     }
     const ir::TensorId bad_stream =
         bad_b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, 4})), "stream");
     const ir::TensorId bad_frnn =
         bad_b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, 1})), "f_rnn");
-    Fragment bad_frag{.b = bad_b,
-                      .instance = *head,
-                      .step = bad_ctx,
-                      .stream = bad_stream,
-                      .weight = [&](std::uint16_t role) { return bad_w.at(role); },
-                      .side = [&](std::string_view name) {
-                        return name == "f_rnn" ? bad_frnn : ir::TensorId{};
-                      }};
+    Fragment bad_frag{
+        .b = bad_b,
+        .instance = *head,
+        .step = bad_ctx,
+        .stream = bad_stream,
+        .weight = [&](std::uint16_t role) { return bad_w.at(role); },
+        .side = [&](std::string_view name) { return name == "f_rnn" ? bad_frnn : ir::TensorId{}; }};
     EXPECT_FALSE(head->def->emit(bad_frag).has_value());
   }
 }
@@ -6704,10 +6702,10 @@ TEST(ComponentsTest, DsparkMarkovMatchesReferenceAtSingleAndMultiSlot) {
   StageFacts facts{.width = width, .context = 256};
 
   for (const bool with_conf : {false, true}) {
-    auto head = MakeInstance(C("head.linear", {P("gather", ParamValue(false)),
-                                               P("markov", ParamValue(true)),
-                                               P("confidence", ParamValue(with_conf))}),
-                             facts, Site::kOutput, 0, 1);
+    auto head = MakeInstance(
+        C("head.linear", {P("gather", ParamValue(false)), P("markov", ParamValue(true)),
+                          P("confidence", ParamValue(with_conf))}),
+        facts, Site::kOutput, 0, 1);
     ASSERT_TRUE(head.has_value()) << head.error();
 
     const std::uint16_t r_weight = *RoleIndex(*head->def, "weight");

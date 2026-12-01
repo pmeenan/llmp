@@ -942,8 +942,11 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
   const TensorId residual = out_add.src[0];
   const TensorId inner_t = out_add.src[1];
   const ir::TensorDesc& rd = c.tensor(residual);
-  if (rd.format.encoding != Encoding::kF32 || rd.ne(0) == 0 || rd.ne(1) < 2 || rd.ne(2) == 0 ||
-      rd.ne(3) != 1)
+  const ir::TensorDesc& out_d = c.tensor(out_add.out[0]);
+  if (rd.format.encoding != Encoding::kF32 || rd.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(rd) || rd.ne(0) == 0 || rd.ne(1) < 2 || rd.ne(2) == 0 || rd.ne(3) != 1 ||
+      out_d.format.encoding != Encoding::kF32 || out_d.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(out_d) || out_d.shape() != rd.shape())
     return std::nullopt;
   const std::uint64_t width = rd.ne(0);
   const std::uint64_t hc = rd.ne(1);
@@ -961,13 +964,18 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
   const NodeId gated_n = Made(c, gated_t);
   if (!Is(c, gated_n, Op::kMul) || !b.Add(gated_n)) return std::nullopt;
   const NodeId v3_n = Made(c, c.node(gated_n).src[0]);
-  if (!Is(c, v3_n, Op::kRepeat) || !b.Add(v3_n)) return std::nullopt;
+  if (!Is(c, v3_n, Op::kRepeat) ||
+      c.tensor(c.node(v3_n).out[0]).shape() != ir::ShapeOf({width, hc, rows}) || !b.Add(v3_n))
+    return std::nullopt;
   const NodeId val_r_n = Made(c, c.node(v3_n).src[0]);
-  if (!Is(c, val_r_n, Op::kReshape) || !b.Add(val_r_n)) return std::nullopt;
+  if (!Is(c, val_r_n, Op::kReshape) ||
+      c.tensor(c.node(val_r_n).out[0]).shape() != ir::ShapeOf({width, 1, rows}) || !b.Add(val_r_n))
+    return std::nullopt;
   const TensorId value = c.node(val_r_n).src[0];
   const ir::TensorDesc& vd = c.tensor(value);
-  if (vd.format.encoding != Encoding::kF32 || vd.ne(0) != width || vd.ne(1) != rows ||
-      vd.ne(2) != 1 || vd.ne(3) != 1)
+  if (vd.format.encoding != Encoding::kF32 || vd.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(vd) || vd.ne(0) != width || vd.ne(1) != rows || vd.ne(2) != 1 ||
+      vd.ne(3) != 1)
     return std::nullopt;
 
   // gate = Sigmoid(Mul(Sgn(s), Sqrt(Clamp(Abs(s), 1e-6, +inf))))
@@ -1015,8 +1023,8 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
     if (!Is(c, mul_w, Op::kMul) || !b.Add(mul_w)) return false;
     norm_w = c.node(mul_w).src[1];
     const ir::TensorDesc& wd = c.tensor(norm_w);
-    if (wd.format.encoding != Encoding::kF32 || wd.ne(0) != hw || wd.ne(1) != 1 || wd.ne(2) != 1 ||
-        wd.ne(3) != 1)
+    if (wd.format.encoding != Encoding::kF32 || wd.format.layout != format::Layout::kDense ||
+        !ir::IsContiguous(wd) || wd.ne(0) != hw || wd.ne(1) != 1 || wd.ne(2) != 1 || wd.ne(3) != 1)
       return false;
     const NodeId r_rn = Made(c, c.node(mul_w).src[0]);
     if (!Is(c, r_rn, Op::kReshape) || !b.Add(r_rn)) return false;
@@ -1040,13 +1048,16 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
       eps_k != eps_q || !(eps_k > 0.0F))
     return std::nullopt;
   const ir::TensorDesc& kd = c.tensor(key_raw);
-  if (kd.format.encoding != Encoding::kF32 || kd.ne(0) != hw || kd.ne(1) != rows || kd.ne(2) != 1 ||
-      kd.ne(3) != 1)
+  if (kd.format.encoding != Encoding::kF32 || kd.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(kd) || kd.ne(0) != hw || kd.ne(1) != rows || kd.ne(2) != 1 || kd.ne(3) != 1)
     return std::nullopt;
 
   // conv = Reshape(Cont(SiLU(conv_joined)))
   const NodeId conv_r = Made(c, conv_r_t);
-  if (!Is(c, conv_r, Op::kReshape) || !b.Add(conv_r)) return std::nullopt;
+  if (!Is(c, conv_r, Op::kReshape) ||
+      c.tensor(conv_r_t).shape() != ir::ShapeOf({width, hc, rows}) ||
+      c.tensor(c.node(conv_r).src[0]).shape() != ir::ShapeOf({hw, rows}) || !b.Add(conv_r))
+    return std::nullopt;
   const NodeId conv_cont = Made(c, c.node(conv_r).src[0]);
   if (!Is(c, conv_cont, Op::kCont) || !b.Add(conv_cont)) return std::nullopt;
   const NodeId conv_silu = Made(c, c.node(conv_cont).src[0]);
@@ -1128,13 +1139,19 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
       }
       const ir::TensorDesc& ptd = c.tensor(padded_t);
       const ir::TensorDesc& vd_sh = c.tensor(c.node(sh_view).out[0]);
-      if (ptd.nb[0] == 0 || vd_sh.view_offset % ptd.nb[0] != 0 || vd_sh.ne(0) != n_rows ||
-          vd_sh.ne(1) != hw)
+      const std::uint64_t pt_base = ptd.is_view() ? ptd.view_offset : 0;
+      if (ptd.format.encoding != Encoding::kF32 || ptd.format.layout != format::Layout::kDense ||
+          !ir::IsContiguous(ptd) || ptd.nb[0] == 0 || vd_sh.ne(0) != n_rows || vd_sh.ne(1) != hw ||
+          vd_sh.ne(2) != 1 || vd_sh.ne(3) != 1 || vd_sh.nb[0] != ptd.nb[0] ||
+          vd_sh.nb[1] != ptd.nb[1] || vd_sh.view_offset < pt_base ||
+          (vd_sh.view_offset - pt_base) % ptd.nb[0] != 0)
         return std::nullopt;
-      starts.push_back(vd_sh.view_offset / ptd.nb[0]);
+      starts.push_back((vd_sh.view_offset - pt_base) / ptd.nb[0]);
 
       const NodeId wk_r = Made(c, c.node(mul_n).src[1]);
-      if (!Is(c, wk_r, Op::kReshape) || !b.Add(wk_r)) return std::nullopt;
+      if (!Is(c, wk_r, Op::kReshape) ||
+          c.tensor(c.node(wk_r).out[0]).shape() != ir::ShapeOf({hw}) || !b.Add(wk_r))
+        return std::nullopt;
       const NodeId wk_cont = Made(c, c.node(wk_r).src[0]);
       if (!Is(c, wk_cont, Op::kCont) || !b.Add(wk_cont)) return std::nullopt;
       const NodeId wk_view = Made(c, c.node(wk_cont).src[0]);
@@ -1146,8 +1163,13 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
         return std::nullopt;
       }
       const ir::TensorDesc& cwd = c.tensor(conv_w);
-      if (cwd.format.encoding != Encoding::kF32 || cwd.ne(0) != conv_taps || cwd.ne(1) != hw ||
-          c.tensor(c.node(wk_view).out[0]).view_offset != k * cwd.nb[0])
+      const ir::TensorDesc& wk_vd = c.tensor(c.node(wk_view).out[0]);
+      const std::uint64_t cw_base = cwd.is_view() ? cwd.view_offset : 0;
+      if (cwd.format.encoding != Encoding::kF32 || cwd.format.layout != format::Layout::kDense ||
+          !ir::IsContiguous(cwd) || cwd.ne(0) != conv_taps || cwd.ne(1) != hw || cwd.ne(2) != 1 ||
+          cwd.ne(3) != 1 || wk_vd.ne(0) != 1 || wk_vd.ne(1) != hw || wk_vd.ne(2) != 1 ||
+          wk_vd.ne(3) != 1 || wk_vd.nb[0] != cwd.nb[0] || wk_vd.nb[1] != cwd.nb[1] ||
+          wk_vd.view_offset != cw_base + (k * cwd.nb[0]))
         return std::nullopt;
     }
 
@@ -1158,7 +1180,12 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
     const NodeId hist_r = Made(c, c.node(padded_n).src[0]);
     if (!Is(c, hist_r, Op::kReshape) || !b.Add(hist_r)) return std::nullopt;
     const TensorId hist_state = c.node(hist_r).src[0];
-    const std::uint64_t hist = c.tensor(c.node(hist_r).out[0]).ne(0);
+    const ir::TensorDesc& hsd = c.tensor(hist_state);
+    const ir::TensorDesc& hrd = c.tensor(c.node(hist_r).out[0]);
+    const std::uint64_t hist = hrd.ne(0);
+    if (hsd.format.encoding != Encoding::kF32 || hsd.format.layout != format::Layout::kDense ||
+        !ir::IsContiguous(hsd) || hrd.ne(1) != hw || hrd.ne(2) != 1 || hrd.ne(3) != 1)
+      return std::nullopt;
     if (conv_taps == 1) {
       if (hist != 0 || starts[0] != 0) return std::nullopt;
       dil = 1;
@@ -1184,12 +1211,15 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
       if (!Is(c, r, Op::kView) || c.taken(r)) continue;
       const ir::TensorDesc& ptd = c.tensor(padded_t);
       const ir::TensorDesc& td = c.tensor(c.node(r).out[0]);
-      if (td.ne(0) != hist || td.ne(1) != hw || td.view_offset != (ptd.ne(0) - hist) * ptd.nb[0])
+      const std::uint64_t pt_base = ptd.is_view() ? ptd.view_offset : 0;
+      if (td.ne(0) != hist || td.ne(1) != hw || td.ne(2) != 1 || td.ne(3) != 1 ||
+          td.nb[0] != ptd.nb[0] || td.nb[1] != ptd.nb[1] ||
+          td.view_offset != pt_base + ((ptd.ne(0) - hist) * ptd.nb[0]))
         continue;
       const auto tc = OnlyOf(c, c.node(r).out[0], Op::kCont);
       if (!tc) continue;
       const auto tr = OnlyOf(c, c.node(*tc).out[0], Op::kReshape);
-      if (!tr) continue;
+      if (!tr || c.tensor(c.node(*tr).out[0]).shape() != ir::ShapeOf({hist * hw, 1})) continue;
       const auto st = OnlyOf(c, c.node(*tr).out[0], Op::kCacheStore);
       if (!st || c.node(*st).src[0] != hist_state) continue;
       if (!b.Add({r, *tc, *tr, *st})) return std::nullopt;
@@ -1221,21 +1251,32 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
         return std::nullopt;
       }
       const ir::TensorDesc& xtd = c.tensor(x_t);
-      if (c.tensor(mine_t).view_offset != o * n_rows * xtd.nb[1]) return std::nullopt;
+      const ir::TensorDesc& mine_d = c.tensor(mine_t);
+      const std::uint64_t x_base = xtd.is_view() ? xtd.view_offset : 0;
+      if (mine_d.ne(0) != hw || mine_d.ne(1) != n_rows || mine_d.ne(2) != 1 || mine_d.ne(3) != 1 ||
+          mine_d.nb[0] != xtd.nb[0] || mine_d.nb[1] != xtd.nb[1] ||
+          mine_d.view_offset != x_base + (o * n_rows * xtd.nb[1]))
+        return std::nullopt;
     }
   }
+  if (!ir::IsContiguous(c.tensor(idx_t))) return std::nullopt;
 
   // Unwind x_t -> Reshape(Reshape(grouped(Reshape(gated), norm_conv)))
   const NodeId xr3 = Made(c, x_t);
-  if (!Is(c, xr3, Op::kReshape) || !b.Add(xr3)) return std::nullopt;
+  if (!Is(c, xr3, Op::kReshape) || c.tensor(x_t).shape() != ir::ShapeOf({hw, rows, 1}) ||
+      !b.Add(xr3))
+    return std::nullopt;
   const NodeId xr2 = Made(c, c.node(xr3).src[0]);
-  if (!Is(c, xr2, Op::kReshape) || !b.Add(xr2)) return std::nullopt;
+  if (!Is(c, xr2, Op::kReshape) ||
+      c.tensor(c.node(xr2).out[0]).shape() != ir::ShapeOf({hw, rows}) || !b.Add(xr2))
+    return std::nullopt;
   TensorId gated_in{}, norm_conv{};
   float eps_c = 0.0F;
   if (!match_grouped(c.node(xr2).src[0], gated_in, norm_conv, eps_c) || eps_c != eps_k)
     return std::nullopt;
   const NodeId gated_r = Made(c, gated_in);
-  if (!Is(c, gated_r, Op::kReshape) || c.node(gated_r).src[0] != gated_t || !b.Add(gated_r))
+  if (!Is(c, gated_r, Op::kReshape) || c.tensor(gated_in).shape() != ir::ShapeOf({hw, rows}) ||
+      c.node(gated_r).src[0] != gated_t || !b.Add(gated_r))
     return std::nullopt;
 
   // Every owner must update a distinct history root.
@@ -1254,19 +1295,33 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
 
   // Chunk owners into groups of kPleOwnersMax (e.g. 3 + 1 for C4) so every
   // kPleMix node stays within kMaxSources without expanding GGML_MAX_SRC.
+  const auto slice_desc = [&](TensorId t, std::size_t dim, std::size_t first,
+                              std::size_t count) -> ir::TensorDesc {
+    ir::TensorDesc td = c.tensor(t);
+    if (count == owners) return td;
+    td.format.shape.ne.at(dim) = count * n_rows;
+    for (std::size_t d = dim + 1; d < td.nb.size(); ++d) {
+      td.nb.at(d) = td.nb.at(d - 1) * td.format.shape.ne.at(d - 1);
+    }
+    const std::uint64_t base = td.is_view() ? td.view_offset : 0;
+    td.view_of = c.graph().root(t);
+    td.view_offset = base + (first * n_rows * td.nb.at(dim));
+    return td;
+  };
   constexpr std::size_t kGroup = ir::kPleOwnersMax;
   for (std::size_t first = 0; first < owners; first += kGroup) {
     const std::size_t count = std::min(kGroup, owners - first);
     const std::uint64_t chunk_rows = count * n_rows;
-    const ir::TensorDesc res_chunk = DenseDesc(Encoding::kF32, {width, hc, chunk_rows});
-    const ir::TensorDesc key_chunk = DenseDesc(Encoding::kF32, {hw, chunk_rows});
-    const ir::TensorDesc val_chunk = DenseDesc(Encoding::kF32, {width, chunk_rows});
+    const ir::TensorDesc res_chunk = slice_desc(residual, 2, first, count);
+    const ir::TensorDesc key_chunk = slice_desc(key_raw, 1, first, count);
+    const ir::TensorDesc val_chunk = slice_desc(value, 1, first, count);
+    const ir::TensorDesc out_chunk = DenseDesc(Encoding::kF32, {width, hc, chunk_rows});
     const ir::PleMixParams params{
         .eps = eps_k, .conv = conv_taps, .dil = dil, .owners = static_cast<std::uint32_t>(count)};
     std::array<const ir::TensorDesc*, ir::kMaxSources> sd{};
-    sd[0] = count == owners ? &c.tensor(residual) : &res_chunk;
-    sd[1] = count == owners ? &c.tensor(key_raw) : &key_chunk;
-    sd[2] = count == owners ? &c.tensor(value) : &val_chunk;
+    sd[0] = &res_chunk;
+    sd[1] = &key_chunk;
+    sd[2] = &val_chunk;
     sd[3] = &c.tensor(norm_key);
     sd[4] = &c.tensor(norm_query);
     sd[5] = &c.tensor(norm_conv);
@@ -1274,7 +1329,7 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
     sd[7] = &c.tensor(idx_t);
     for (std::size_t o = 0; o < count; ++o) sd[8 + o] = &c.tensor(hist_states[first + o]);
     const std::array<const ir::TensorDesc*, 1> od = {count == owners ? &c.tensor(outs[0])
-                                                                     : &res_chunk};
+                                                                     : &out_chunk};
     if (!Has(c, ir::Fused(FusedKind::kPleMix), std::span(sd).first(8 + count), od,
              ir::ToBytes(params)))
       return std::nullopt;
@@ -6365,6 +6420,7 @@ std::optional<Match> ShortConvAddMatch(const MatchContext& c, NodeId anchor) {
   NodeId unwrap_vw{};
   TensorId view_root{};
   ir::TensorDesc addend_desc = c.tensor(other);
+  std::uint64_t relative_view_offset = 0;
   bool emit_strided_view = false;
 
   const NodeId rs = Made(c, other);
@@ -6377,10 +6433,13 @@ std::optional<Match> ShortConvAddMatch(const MatchContext& c, NodeId anchor) {
       if (Is(c, vw, Op::kView)) {
         const ir::TensorDesc& vd = c.tensor(vw_out);
         const TensorId candidate_root = c.node(vw).src[0];
+        const ir::TensorDesc& root_desc = c.tensor(candidate_root);
+        const std::uint64_t root_base = root_desc.is_view() ? root_desc.view_offset : 0;
         if (vd.format.encoding == Encoding::kF32 && vd.format.layout == format::Layout::kDense &&
             vd.ne(0) == width && vd.ne(1) == 1 && vd.ne(2) == total && vd.ne(3) == 1 &&
             vd.nb[0] == sizeof(float) && vd.nb[2] >= width * sizeof(float) &&
-            (vd.nb[2] % sizeof(float)) == 0 && Unwritten(c, ct, add_id, candidate_root)) {
+            (vd.nb[2] % sizeof(float)) == 0 && vd.view_offset >= root_base &&
+            Unwritten(c, ct, add_id, candidate_root)) {
           unwrap_rs = rs;
           unwrap_ct = ct;
           if (!c.taken(vw) && Only(c, vw_out) == ct) unwrap_vw = vw;
@@ -6388,6 +6447,7 @@ std::optional<Match> ShortConvAddMatch(const MatchContext& c, NodeId anchor) {
           addend_desc = vd;
           addend_desc.format.shape = out_d.format.shape;
           addend_desc.nb = {vd.nb[0], vd.nb[2], vd.nb[2] * total, vd.nb[2] * total};
+          relative_view_offset = vd.view_offset - root_base;
           emit_strided_view = true;
         }
       }
@@ -6427,7 +6487,7 @@ std::optional<Match> ShortConvAddMatch(const MatchContext& c, NodeId anchor) {
 
   const auto view_shape = addend_desc.format.shape;
   const auto view_nb = addend_desc.nb;
-  const std::uint64_t view_offset = addend_desc.view_offset;
+  const std::uint64_t view_offset = relative_view_offset;
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& gr = r.original();
     const ir::Node& orig_conv = gr.node(anchor);
@@ -7098,12 +7158,25 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   if (multi) {
     const NodeId gv0 = Made(c, seg0->gate_seg);
     const NodeId dv0 = Made(c, seg0->dt_seg);
-    if (!Is(c, gv0, Op::kView) || !Is(c, dv0, Op::kView) ||
-        c.tensor(seg0->gate_seg).view_offset != 0 || c.tensor(seg0->dt_seg).view_offset != 0) {
+    if (!Is(c, gv0, Op::kView) || !Is(c, dv0, Op::kView)) {
       return std::nullopt;
     }
     gate_root = c.node(gv0).src[0];
     dt_root = c.node(dv0).src[0];
+    const ir::TensorDesc& grd = c.tensor(gate_root);
+    const ir::TensorDesc& drd = c.tensor(dt_root);
+    const ir::TensorDesc& g0d = c.tensor(seg0->gate_seg);
+    const ir::TensorDesc& d0d = c.tensor(seg0->dt_seg);
+    const std::uint64_t g_base = grd.is_view() ? grd.view_offset : 0;
+    const std::uint64_t d_base = drd.is_view() ? drd.view_offset : 0;
+    if (grd.ne(2) != owners || drd.ne(2) != owners || grd.ne(3) != 1 || drd.ne(3) != 1 ||
+        g0d.ne(0) != grd.ne(0) || g0d.ne(1) != grd.ne(1) || g0d.ne(2) != 1 || g0d.ne(3) != 1 ||
+        d0d.ne(0) != drd.ne(0) || d0d.ne(1) != drd.ne(1) || d0d.ne(2) != 1 || d0d.ne(3) != 1 ||
+        g0d.nb[0] != grd.nb[0] || g0d.nb[1] != grd.nb[1] || g0d.nb[2] != grd.nb[2] ||
+        d0d.nb[0] != drd.nb[0] || d0d.nb[1] != drd.nb[1] || d0d.nb[2] != drd.nb[2] ||
+        g0d.view_offset != g_base || d0d.view_offset != d_base) {
+      return std::nullopt;
+    }
     if (!b.Add({xbc_view0, gv0, dv0})) return std::nullopt;
     // Find the remaining owners' xbc views in order o = 1..owners-1.
     std::vector<NodeId> xbc_views(owners);
@@ -7164,10 +7237,17 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
       const NodeId gvo = Made(c, seg_o->gate_seg);
       const NodeId dvo = Made(c, seg_o->dt_seg);
       if (!Is(c, gvo, Op::kView) || !Is(c, dvo, Op::kView) || c.node(gvo).src[0] != gate_root ||
-          c.node(dvo).src[0] != dt_root ||
-          c.tensor(seg_o->gate_seg).view_offset != o * c.tensor(gate_root).nb[2] ||
-          c.tensor(seg_o->dt_seg).view_offset != o * c.tensor(dt_root).nb[2] ||
-          !b.Add({gvo, dvo})) {
+          c.node(dvo).src[0] != dt_root) {
+        return std::nullopt;
+      }
+      const ir::TensorDesc& god = c.tensor(seg_o->gate_seg);
+      const ir::TensorDesc& dod = c.tensor(seg_o->dt_seg);
+      if (god.ne(0) != grd.ne(0) || god.ne(1) != grd.ne(1) || god.ne(2) != 1 || god.ne(3) != 1 ||
+          dod.ne(0) != drd.ne(0) || dod.ne(1) != drd.ne(1) || dod.ne(2) != 1 || dod.ne(3) != 1 ||
+          god.nb[0] != grd.nb[0] || god.nb[1] != grd.nb[1] || god.nb[2] != grd.nb[2] ||
+          dod.nb[0] != drd.nb[0] || dod.nb[1] != drd.nb[1] || dod.nb[2] != drd.nb[2] ||
+          god.view_offset != g_base + (o * grd.nb[2]) ||
+          dod.view_offset != d_base + (o * drd.nb[2]) || !b.Add({gvo, dvo})) {
         return std::nullopt;
       }
       segs.push_back(*seg_o);

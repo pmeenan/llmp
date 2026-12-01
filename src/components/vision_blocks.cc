@@ -499,7 +499,8 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
     if (!shape || f.weights.size() != 1 || f.carry)
       return std::unexpected("an indexed position table's operands differ");
     auto& b = f.builder;
-    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t hw = shape->width * shape->height;
+    const std::uint64_t pixels = hw * shape->images;
     const std::uint64_t c = shape->channels;
     const auto table = NormScale(b, f.weights[0]);
     const auto aux = b.Cont(f.auxiliary->tensor);
@@ -507,9 +508,11 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
                          ? b.Reshape(aux, ir::ShapeOf({pixels}))
                          : b.Cont(b.View(aux, ir::ShapeOf({pixels}),
                                          {4, pixels * 4, pixels * 4, pixels * 4}, 0));
-    const auto rows = b.GetRows(table, ids);  // [c, pixels]
-    const auto planes = b.Reshape(b.Cont(b.Transpose(rows)),
-                                  ir::ShapeOf({shape->width, shape->height, c, shape->images}));
+    const auto rows = b.GetRows(table, ids);  // [c, w*h*images]
+    const auto perm =
+        b.Cont(b.Permute(b.Reshape(rows, ir::ShapeOf({c, hw, shape->images})), {1, 0, 2, 3}));
+    const auto planes =
+        b.Reshape(perm, ir::ShapeOf({shape->width, shape->height, c, shape->images}));
     return SpatialValue{b.Add(b.Cont(f.input), planes), *shape};
   }
   if (!TwoAxes(f.instance) && ConstantFirst(f.instance)) {
@@ -544,18 +547,18 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
     if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
       return std::unexpected("a sliced position table's operands differ");
     auto& b = f.builder;
-    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t hw = shape->width * shape->height;
     const std::uint64_t c = shape->channels;
+    const std::uint64_t n = shape->images;
     const auto table = f.weights[0];
     const auto& fmt = b.tensor(table).format;
     const std::uint64_t e = format::Info(fmt.encoding).element_bits / 8;
     if (fmt.layout != format::Layout::kDense || format::Info(fmt.encoding).quantized || e == 0)
       return std::unexpected("a sliced position table is not dense");
     const auto view =
-        b.View(table, ir::ShapeOf({c, pixels}), {e, c * e, c * pixels * e, c * pixels * e}, 0);
-    const auto sliced = NormScale(b, b.Cont(b.Transpose(view)));  // [pixels, c]
-    const auto planes =
-        b.Reshape(sliced, ir::ShapeOf({shape->width, shape->height, c, shape->images}));
+        b.View(table, ir::ShapeOf({c, hw, n}), {e, c * e, c * hw * e, c * hw * n * e}, 0);
+    const auto sliced = NormScale(b, b.Cont(b.Permute(view, {1, 0, 2, 3})));  // [w*h, c, images]
+    const auto planes = b.Reshape(sliced, ir::ShapeOf({shape->width, shape->height, c, n}));
     return SpatialValue{b.Add(b.Cont(f.input), planes), *shape};
   }
   auto shape = PositionShape(f.instance, f.shape, std::nullopt);
@@ -625,19 +628,24 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
     if (!shape || !elems || !aux_elems || io.input.size() != *elems ||
         io.auxiliary.size() != *aux_elems || !io.carry.empty())
       return std::unexpected("an indexed position table reference's operands differ");
-    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t hw = shape->width * shape->height;
     const std::uint64_t c = shape->channels;
+    const std::uint64_t n = shape->images;
     const auto positions = static_cast<std::uint64_t>(io.instance.params.Int("positions"));
     if (table.size() != c * positions)
       return std::unexpected("an indexed position table reference's table differs");
     io.output.resize(io.input.size());
-    for (std::uint64_t p = 0; p < pixels; ++p) {
-      const auto idx = static_cast<std::int64_t>(io.auxiliary[p]);
-      if (idx < 0 || std::cmp_greater_equal(idx, positions))
-        return std::unexpected("indexed position out of bounds");
-      for (std::uint64_t ch = 0; ch < c; ++ch)
-        io.output[p + (pixels * ch)] =
-            io.input[p + (pixels * ch)] + table[ch + (c * static_cast<std::uint64_t>(idx))];
+    for (std::uint64_t img = 0; img < n; ++img) {
+      for (std::uint64_t p_in = 0; p_in < hw; ++p_in) {
+        const std::uint64_t p = p_in + (hw * img);
+        const auto idx = static_cast<std::int64_t>(io.auxiliary[p]);
+        if (idx < 0 || std::cmp_greater_equal(idx, positions))
+          return std::unexpected("indexed position out of bounds");
+        for (std::uint64_t ch = 0; ch < c; ++ch) {
+          const std::uint64_t at = p_in + (hw * (ch + (c * img)));
+          io.output[at] = io.input[at] + table[ch + (c * static_cast<std::uint64_t>(idx))];
+        }
+      }
     }
     return {};
   }
@@ -647,15 +655,19 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
     const auto elems = SpatialElements(io.shape);
     if (!shape || !elems || io.input.size() != *elems || !io.carry.empty() || !io.auxiliary.empty())
       return std::unexpected("a constant-first position table reference's operands differ");
-    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t hw = shape->width * shape->height;
     const std::uint64_t c = shape->channels;
+    const std::uint64_t n = shape->images;
     const auto positions = static_cast<std::uint64_t>(io.instance.params.Int("positions"));
     if (table.size() != c * positions)
       return std::unexpected("a constant-first position table reference's table differs");
     io.output.resize(io.input.size());
-    for (std::uint64_t ch = 0; ch < c; ++ch)
-      for (std::uint64_t p = 0; p < pixels; ++p)
-        io.output[p + (pixels * ch)] = io.input[p + (pixels * ch)] + table[ch];
+    for (std::uint64_t img = 0; img < n; ++img)
+      for (std::uint64_t ch = 0; ch < c; ++ch)
+        for (std::uint64_t p_in = 0; p_in < hw; ++p_in) {
+          const std::uint64_t at = p_in + (hw * (ch + (c * img)));
+          io.output[at] = io.input[at] + table[ch];
+        }
     return {};
   }
   if (!TwoAxes(io.instance) && !SliceTable(io.instance)) {
@@ -668,15 +680,20 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
     const auto elems = SpatialElements(io.shape);
     if (!shape || !elems || io.input.size() != *elems || !io.carry.empty() || !io.auxiliary.empty())
       return std::unexpected("a sliced position table reference's operands differ");
-    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t hw = shape->width * shape->height;
     const std::uint64_t c = shape->channels;
+    const std::uint64_t n = shape->images;
     const auto positions = static_cast<std::uint64_t>(io.instance.params.Int("positions"));
     if (table.size() != c * positions)
       return std::unexpected("a sliced position table reference's table differs");
     io.output.resize(io.input.size());
-    for (std::uint64_t ch = 0; ch < c; ++ch)
-      for (std::uint64_t p = 0; p < pixels; ++p)
-        io.output[p + (pixels * ch)] = io.input[p + (pixels * ch)] + table[ch + (c * p)];
+    for (std::uint64_t img = 0; img < n; ++img)
+      for (std::uint64_t ch = 0; ch < c; ++ch)
+        for (std::uint64_t p_in = 0; p_in < hw; ++p_in) {
+          const std::uint64_t p = p_in + (hw * img);
+          const std::uint64_t at = p_in + (hw * (ch + (c * img)));
+          io.output[at] = io.input[at] + table[ch + (c * p)];
+        }
     return {};
   }
   auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);

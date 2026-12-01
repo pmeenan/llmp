@@ -59,7 +59,8 @@ TRIGGER = "PREEXIT"
 # STS, ATOMS), local (LDL, STL) and constant (LDC) accesses are not: no other
 # kernel can write them.
 ACCESS = frozenset({
-    "LDG", "LDGSTS", "STG", "ATOMG", "ATOM", "REDG", "RED", "LD", "ST",
+    "LDG", "ULDG", "LDGSTS", "STG", "ATOMG", "ATOM", "REDG", "RED", "LD", "ST",
+    "LDGM", "STGM", "REDGM",
     "UTMALDG", "UTMASTG", "UTMAREDG", "UBLKCP", "UBLKRED",
     "TEX", "TLD", "TLD4", "TXD", "TMML", "SULD", "SUST", "SURED", "SUATOM",
 })

@@ -213,6 +213,7 @@ struct QsaOwnerPoolStoreEntry {
   const std::int32_t* positions;
   std::int64_t raw_row;
   int cells;
+  int cache_rows;
   int n_blocks;
   bool ids_i32;
 };
@@ -249,9 +250,11 @@ __global__ void __launch_bounds__(32)
         args.entries[owner].ids_i32
             ? static_cast<std::int64_t>(*static_cast<const std::int32_t*>(ids))
             : *static_cast<const std::int64_t*>(ids);
-    float* store_dst = raw_cache + (dst_row * raw_row);
-    for (int i = lane; i < d; i += 32) {
-      store_dst[i] = values[i];
+    if (dst_row >= 0 && dst_row < static_cast<std::int64_t>(args.entries[owner].cache_rows)) {
+      float* store_dst = raw_cache + (dst_row * raw_row);
+      for (int i = lane; i < d; i += 32) {
+        store_dst[i] = values[i];
+      }
     }
   }
 
@@ -1572,6 +1575,7 @@ std::expected<void, KernelFailure> RunQsaOwnersPoolStore(LaunchContext& launch,
     e.positions = static_cast<const std::int32_t*>(pl->src[3]->data);
     e.raw_row = static_cast<std::int64_t>(raw->nb[1] / sizeof(float));
     e.cells = static_cast<int>(raw->ne[1]);
+    e.cache_rows = static_cast<int>(st->ne[1]);
     e.n_blocks = static_cast<int>(blocks->ne[1]);
     e.ids_i32 = st->src[1]->type == GGML_TYPE_I32;
   }

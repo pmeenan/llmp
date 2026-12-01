@@ -78,10 +78,9 @@ __global__ void __launch_bounds__(32 * kRouteWarps) RouteKernel(const RouteArgs 
   for (int i = 0; i < kPerLane; ++i) {
     const int e = lane + (32 * i);
     const float v = e < a.experts ? a.logits[(t * a.logits_stride) + e] : 0.0f;
-    prob[i] = e < a.experts
-                  ? (a.sigmoid ? (1.0f / (1.0f + expf(-v)))
-                               : sqrtf(v > 20.0f ? v : logf(1.0f + expf(v))))
-                  : 0.0f;
+    prob[i] = e < a.experts ? (a.sigmoid ? (1.0f / (1.0f + expf(-v)))
+                                         : sqrtf(v > 20.0f ? v : logf(1.0f + expf(v))))
+                            : 0.0f;
     select[i] = e >= a.experts
                     ? -INFINITY
                     : (a.bias != nullptr ? prob[i] + a.bias[(t * a.bias_stride) + e] : prob[i]);
@@ -705,8 +704,8 @@ std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tens
     a.experts = static_cast<int>(logits->ne[0]);
     a.logits = static_cast<const float*>(logits->data);
     a.logits_stride = static_cast<int>(logits->nb[1] / sizeof(float));
-    a.bias = hashed || node->src[1] == nullptr ? nullptr
-                                               : static_cast<const float*>(node->src[1]->data);
+    a.bias =
+        hashed || node->src[1] == nullptr ? nullptr : static_cast<const float*>(node->src[1]->data);
     a.bias_stride = (a.bias != nullptr && node->src[1]->ne[1] > 1)
                         ? static_cast<int>(node->src[1]->nb[1] / sizeof(float))
                         : 0;
@@ -732,11 +731,12 @@ std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tens
   });
 }
 
-__global__ void VideoRopeKernel(const float* __restrict__ x, const std::int32_t* __restrict__ pos,
-                                float* __restrict__ out, int head_dim, int heads, int rows,
-                                int dims, int hw_pairs, int sect_pairs, float base, float scale) {
-  const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
-                  static_cast<int>(threadIdx.x);
+__global__ void VideoRopeKernel(const float* x, const std::int32_t* pos, float* __restrict__ out,
+                                int head_dim, int heads, int rows, int dims, int hw_pairs,
+                                int sect_pairs, float base, float scale) {
+  ggml_cuda_pdl_sync();
+  const int idx =
+      static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   const int total = head_dim * heads * rows;
   if (idx >= total) return;
   const int d = idx % head_dim;
@@ -751,7 +751,8 @@ __global__ void VideoRopeKernel(const float* __restrict__ x, const std::int32_t*
   const int sector = pair % sect_pairs;
   const int section = sector < hw_pairs ? ((sector & 1) == 0 ? 1 : 2) : 0;
   const float p = static_cast<float>(pos[(section * rows) + t]);
-  const float theta = p * scale * powf(base, -2.0f * static_cast<float>(pair) / static_cast<float>(dims));
+  const float theta =
+      p * scale * powf(base, -2.0f * static_cast<float>(pair) / static_cast<float>(dims));
   const float c = cosf(theta);
   const float s = sinf(theta);
   const int base_idx = hr * head_dim;

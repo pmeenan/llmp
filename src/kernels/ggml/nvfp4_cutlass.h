@@ -55,10 +55,10 @@ struct Gemm {
 };
 
 bool Available();
-std::size_t Scratch(const Gemm& gemm, int sms);
+std::size_t Scratch(const Gemm& gemm, int sms, int device = 0);
 // 0, or CUTLASS's refusal + 1 before anything was queued, or -(status +
 // 1) after work was queued.
-int Run(const Gemm& gemm, int sms, void* stream);
+int Run(const Gemm& gemm, int sms, void* stream, int device = 0);
 
 }  // namespace llmp::kernels::ggml::nvfp4
 

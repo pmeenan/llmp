@@ -897,8 +897,7 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   // Dense and grouped products name their matrix by grid row y (a
   // group's, at the group stride).
   const int dense_expert = static_cast<int>(blockIdx.y);
-  if (!kColdWeights && PrefetchesBeforeWait() && a.ids == nullptr &&
-      (!kWarpRows || row0 < nrows)) {
+  if (!kColdWeights && PrefetchesBeforeWait() && a.ids == nullptr && (!kWarpRows || row0 < nrows)) {
     const int kbx0 = stride_id / (qi / vdr);
     if (kbx0 < a.ncols_x / qk) {
       const int base = (dense_expert * a.stride_expert) + (row0 * a.stride_row);
@@ -931,12 +930,13 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
     // up to 128; one thread's serial scan of them cost more than the
     // short rows' products), keeping them in pair order.
     const int s = static_cast<int>(blockIdx.y);
-    expert = __ldg(&a.ids[((s / a.used) * a.ids_stride) + (s % a.used)]);
+    expert = a.ids[((s / a.used) * a.ids_stride) + (s % a.used)];
+    const bool valid_expert = expert >= 0 && (a.n_experts <= 0 || expert < a.n_experts);
     // Overlap the cold routed expert weight fetch into L2 with warp 0's slot
     // scan instead of leaving warps 1..W-1 idle until __syncthreads.
     if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
       const int kbx0 = stride_id / (qi / vdr);
-      if (expert >= 0 && (!kWarpRows || row0 < nrows) && kbx0 < a.ncols_x / qk) {
+      if (valid_expert && (!kWarpRows || row0 < nrows) && kbx0 < a.ncols_x / qk) {
         const int kqs0 = vdr * (stride_id % (qi / vdr));
         const std::size_t lane_off =
             (kWarpRows && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS))
@@ -992,6 +992,21 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   if (n == 0 || (kWarpRows && row0 >= nrows)) {
     return;  // no later barrier in the warp form
   }
+  if (expert < 0 || (a.n_experts > 0 && expert >= a.n_experts)) {
+    ggml_cuda_pdl_lc();
+    if (kWarpRows || threadIdx.y == 0) {
+      const float qnan = nanf("");
+      const int lane = static_cast<int>(threadIdx.x);
+      for (int idx = 0; idx < n; ++idx) {
+        const int pr = pairs[idx];
+        float* dst = dst_base + ((pr >> 8) * dst_token) + ((pr & 0xff) * a.dst_slot) + row0;
+        if (lane < R && row0 + lane < nrows) {
+          dst[lane] = qnan;
+        }
+      }
+    }
+    return;
+  }
   const int blocks_per_row = a.ncols_x / qk;
   const int kbx_offset = (expert * a.stride_expert) + (row0 * a.stride_row);
   const std::uint64_t l2_policy = kColdWeights ? MakeL2EvictFirstPolicy() : 0ULL;
@@ -1010,14 +1025,12 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (stride_id % (qi / vdr));
         if constexpr (!kColdWeights && PrefetchesOnDevice(type)) {
-          constexpr int kAheadIters =
-              (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) ? 1 : 2;
+          constexpr int kAheadIters = (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) ? 1 : 2;
           const int ahead = kbx + (kAheadIters * blocks_per_iter);
           if (ahead < blocks_per_row) {
-            const std::size_t lane_off =
-                (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)
-                    ? static_cast<std::size_t>(kqs) * 4U
-                    : 0U;
+            const std::size_t lane_off = (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)
+                                             ? static_cast<std::size_t>(kqs) * 4U
+                                             : 0U;
 #pragma unroll
             for (int i = 0; i < R; ++i) {
               const std::size_t at =
@@ -1922,16 +1935,15 @@ struct Variant {
 // The configurations built. The default picks among them by shape
 // (DefaultVariant), from measurements on the GB10 (benchmarks/vecq_bench.cc).
 constexpr Variant kVariants[] = {
-    {"block r1 w4 p1", 1, 4, 1, false},   {"block r1 w8 p1", 1, 8, 1, false},
-    {"block r2 w4 p1", 2, 4, 1, false},   {"warp r1 w4 p1", 1, 4, 1, true},
-    {"warp r2 w4 p1", 2, 4, 1, true},     {"warp r4 w2 p1", 4, 2, 1, true},
-    {"block r1 w4 p4", 1, 4, 4, false},   {"block r2 w4 p4", 2, 4, 4, false},
-    {"warp r2 w4 p4", 2, 4, 4, true},     {"warp r1 w4 p4", 1, 4, 4, true},
-    {"block r4 w4 p1", 4, 4, 1, false},   {"block r1 w8 p4", 1, 8, 4, false},
-    {"warp r4 w2 p4", 4, 2, 4, true},     {"block r4 w4 p4", 4, 4, 4, false},
-    {"block r2 w2 p4", 2, 2, 4, false},   {"block r1 w2 p4", 1, 2, 4, false},
-    {"mma m16n8 w4 p16", 16, 4, 16, false},
-    {"block r1 w4 p16", 1, 4, 16, false},
+    {"block r1 w4 p1", 1, 4, 1, false},     {"block r1 w8 p1", 1, 8, 1, false},
+    {"block r2 w4 p1", 2, 4, 1, false},     {"warp r1 w4 p1", 1, 4, 1, true},
+    {"warp r2 w4 p1", 2, 4, 1, true},       {"warp r4 w2 p1", 4, 2, 1, true},
+    {"block r1 w4 p4", 1, 4, 4, false},     {"block r2 w4 p4", 2, 4, 4, false},
+    {"warp r2 w4 p4", 2, 4, 4, true},       {"warp r1 w4 p4", 1, 4, 4, true},
+    {"block r4 w4 p1", 4, 4, 1, false},     {"block r1 w8 p4", 1, 8, 4, false},
+    {"warp r4 w2 p4", 4, 2, 4, true},       {"block r4 w4 p4", 4, 4, 4, false},
+    {"block r2 w2 p4", 2, 2, 4, false},     {"block r1 w2 p4", 1, 2, 4, false},
+    {"mma m16n8 w4 p16", 16, 4, 16, false}, {"block r1 w4 p16", 1, 4, 16, false},
 };
 
 // The four-token sibling of each one-token configuration: the same rows,
@@ -2599,6 +2611,7 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
     a.ids_stride = routed ? static_cast<int>(ids->nb[1] / sizeof(std::int32_t)) : 0;
     a.used = used;
     a.tokens = tokens;
+    a.n_experts = static_cast<int>(w->ne[2]);
     const bool slotted = routed || grouped;
     a.dst_token =
         static_cast<int>(slotted ? node->nb[2] / sizeof(float) : node->nb[1] / sizeof(float));

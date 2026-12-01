@@ -112,8 +112,8 @@ __global__ void __launch_bounds__(Warps * 32) Q8BlockRowKernel(const Args a) {
         if (ExactRows || static_cast<std::uint32_t>(t) < a.rows) {
           const auto* xp = reinterpret_cast<const float4*>(
               a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + x_off);
-          const float4 xv0 = __ldg(xp);
-          const float4 xv1 = __ldg(xp + 1);
+          const float4 xv0 = xp[0];
+          const float4 xv1 = xp[1];
           float s = fmaf(w0.x, xv0.x, 0.0f);
           s = fmaf(w0.y, xv0.y, s);
           s = fmaf(w0.z, xv0.z, s);
@@ -227,8 +227,8 @@ __global__ void __launch_bounds__(128) Q8BlockRow2Kernel(const Args a) {
       for (int t = 0; t < Cols; ++t) {
         const auto* xp = reinterpret_cast<const float4*>(
             a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + x_off);
-        const float4 xv0 = __ldg(xp);
-        const float4 xv1 = __ldg(xp + 1);
+        const float4 xv0 = xp[0];
+        const float4 xv1 = xp[1];
         float s0 = fmaf(w00.x, xv0.x, 0.0f);
         s0 = fmaf(w00.y, xv0.y, s0);
         s0 = fmaf(w00.z, xv0.z, s0);

@@ -1876,7 +1876,7 @@ Checked ValidateGdnChunk(const Ctx& c) {
     return Fail(GraphError::kParams, c, "a gate of none, sigmoid or SiLU and its finite norm eps");
   }
   if (!(p.conv.eps > 0.0f) || !Finite(p.conv.eps) || !Finite(p.conv.scale) || p.conv.head == 0 ||
-      p.conv.qk_channels == 0 || p.conv.qk_channels % (2 * p.conv.head) != 0) {
+      p.conv.qk_channels == 0 || p.conv.qk_channels % (std::uint64_t{2} * p.conv.head) != 0) {
     return Fail(GraphError::kParams, c,
                 "positive finite eps, finite scale and whole q and k heads of a positive size");
   }
@@ -2009,9 +2009,8 @@ Checked ValidateMatMulIdGlu(const Ctx& c) {
   if (p.glu.arithmetic != ProductArithmetic::kImplementation &&
       p.glu.arithmetic != ProductArithmetic::kBlock32Q8SumF32 &&
       p.glu.arithmetic != ProductArithmetic::kBf16F32) {
-    return Fail(
-        GraphError::kParams, c,
-        "mul_mat_id_glu arithmetic must be implementation, block32_q8_sum_f32 or bf16_f32");
+    return Fail(GraphError::kParams, c,
+                "mul_mat_id_glu arithmetic must be implementation, block32_q8_sum_f32 or bf16_f32");
   }
   return Zero(c, 16, 4);
 }

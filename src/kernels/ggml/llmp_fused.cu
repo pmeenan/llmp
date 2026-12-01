@@ -427,9 +427,9 @@ __global__ void __launch_bounds__(kNormThreads)
 
 template <bool kWriteMul, int kThreads, int kCastKind = 1>
 __global__ void __launch_bounds__(kThreads)
-    AddRmsNormMulBf16VecKernel(const float* a, const float* b, const float* __restrict__ weight,
-                               float* add_dst, float* mul_dst, void* __restrict__ cast_dst,
-                               int width, std::int64_t a_row, std::int64_t b_row, float eps,
+    AddRmsNormMulBf16VecKernel(const float* a, const float* b, const float* weight, float* add_dst,
+                               float* mul_dst, void* __restrict__ cast_dst, int width,
+                               std::int64_t a_row, std::int64_t b_row, float eps,
                                RmsNormOrder order) {
 #if __CUDA_ARCH__ >= 900
   if constexpr (kCastKind == 0) cudaGridDependencySynchronize();
@@ -452,8 +452,8 @@ __global__ void __launch_bounds__(kThreads)
   for (int k = 0; k < 4; ++k) {
     const int i = tid + (k * kThreads);
     if (k < order.vpt && i < n4) {
-      const float4 av = __ldg(a4 + i);
-      const float4 bv = __ldg(b4 + i);
+      const float4 av = a4[i];
+      const float4 bv = b4[i];
       hv[k] = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
       h4[i] = hv[k];
       tmp = RmsNormAdd4(tmp, hv[k]);
@@ -471,7 +471,7 @@ __global__ void __launch_bounds__(kThreads)
   for (int k = 0; k < 4; ++k) {
     const int i = tid + (k * kThreads);
     if (k < order.vpt && i < n4) {
-      const float4 w = __ldg(w4 + i);
+      const float4 w = w4[i];
       const float4 v = make_float4(scale * hv[k].x * w.x, scale * hv[k].y * w.y,
                                    scale * hv[k].z * w.z, scale * hv[k].w * w.w);
       if constexpr (kWriteMul) m4[i] = v;
@@ -1268,9 +1268,8 @@ __global__ void __launch_bounds__(128)
 // in-kernel (no cudaMemsetAsync).
 template <typename TState, typename TOut, bool kMxfp8>
 __global__ void __launch_bounds__(256)
-    GdnOwnersStepNormGateKernel(const float* __restrict__ conv, const float* __restrict__ g,
-                                const float* __restrict__ beta, GdnOwnerPointers<TState> states,
-                                const float* __restrict__ norm_w, const void* __restrict__ z,
+    GdnOwnersStepNormGateKernel(const float* conv, const float* g, const float* beta,
+                                GdnOwnerPointers<TState> states, const float* norm_w, const void* z,
                                 bool z_bf16, TOut* __restrict__ out,
                                 std::uint8_t* __restrict__ scales, int heads, int k_heads,
                                 int owners, int padded_owners, bool grouped, int channels,
@@ -1310,16 +1309,16 @@ __global__ void __launch_bounds__(256)
   const float* kt = base_conv + (static_cast<std::int64_t>(k_heads + hq) * kS);
   const float* vt = base_conv + (static_cast<std::int64_t>((2 * k_heads) + h) * kS);
   if (tid < kS) {
-    sh_q[tid] = __ldg(qt + tid);
+    sh_q[tid] = qt[tid];
   } else {
-    sh_k[tid - kS] = __ldg(kt + (tid - kS));
+    sh_k[tid - kS] = kt[tid - kS];
   }
   __syncthreads();
 
   const std::int64_t gb =
       (static_cast<std::int64_t>(o) * sb2) + (static_cast<std::int64_t>(h) * sb1);
-  const float beta_t = __ldg(beta + gb);
-  const float g_t = expf(__ldg(g + gb));
+  const float beta_t = beta[gb];
+  const float g_t = expf(g[gb]);
   TState* state = PickOwner(states, o);
 
 #pragma unroll 1
@@ -1352,7 +1351,7 @@ __global__ void __launch_bounds__(256)
       }
     }
 
-    const float vr = __ldg(vt + col);
+    const float vr = vt[col];
     float kv = fmaf(sh_k[lane_in_col], s[0], 0.0f);
 #pragma unroll
     for (int r = 1; r < kRows; ++r) {
@@ -1451,7 +1450,7 @@ __global__ void __launch_bounds__(256)
       for (int k = 0; k < 4; ++k) {
         const int d = (32 * k) + lane;
         const float zv = load_z(row_base + d);
-        const float y = s * v[k] * __ldg(norm_w + d) * (silu ? zv * Sigmoid(zv) : Sigmoid(zv));
+        const float y = s * v[k] * norm_w[d] * (silu ? zv * Sigmoid(zv) : Sigmoid(zv));
         float amax = fabsf(y);
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1507,8 +1506,7 @@ __global__ void __launch_bounds__(256)
       for (int k = 0; k < 4; ++k) {
         const int d = (32 * k) + lane;
         const float zv = load_z(row_base + d);
-        dst[d] =
-            Store<TOut>(s * v[k] * __ldg(norm_w + d) * (silu ? zv * Sigmoid(zv) : Sigmoid(zv)));
+        dst[d] = Store<TOut>(s * v[k] * norm_w[d] * (silu ? zv * Sigmoid(zv) : Sigmoid(zv)));
       }
     }
   }
@@ -3569,18 +3567,17 @@ std::expected<void, KernelFailure> RunRmsNormMulBf16(LaunchContext& launch, ggml
 }
 
 __global__ void __launch_bounds__(256)
-    AddSoftplusMulKernel(const float* a, const float* __restrict__ b, const float* __restrict__ c,
-                         float* dst, std::uint32_t ne0, bool b_bcast, bool c_bcast,
-                         std::uint32_t n) {
+    AddSoftplusMulKernel(const float* a, const float* b, const float* c, float* dst,
+                         std::uint32_t ne0, bool b_bcast, bool c_bcast, std::uint32_t n) {
 #if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
 #endif
   const std::uint32_t idx = (blockIdx.x * blockDim.x) + threadIdx.x;
   if (idx < n) {
     const std::uint32_t col = idx % ne0;
-    const float s = a[idx] + __ldg(b + (b_bcast ? col : idx));
+    const float s = a[idx] + b[b_bcast ? col : idx];
     const float sp = (s > 20.0f) ? s : log1pf(expf(s));
-    dst[idx] = sp * __ldg(c + (c_bcast ? col : idx));
+    dst[idx] = sp * c[c_bcast ? col : idx];
   }
 #if __CUDA_ARCH__ >= 900
   cudaTriggerProgrammaticLaunchCompletion();
@@ -4541,9 +4538,9 @@ __global__ void __launch_bounds__(256)
   const std::int64_t rem = flat / ne1;
   const std::int64_t i2 = rem % ne2;
   const std::int64_t i3 = rem / ne2;
-  const auto* x_row = reinterpret_cast<const float*>(x_bytes + static_cast<std::size_t>(i1) * x_nb1 +
-                                                     static_cast<std::size_t>(i2) * x_nb2 +
-                                                     static_cast<std::size_t>(i3) * x_nb3);
+  const auto* x_row = reinterpret_cast<const float*>(
+      x_bytes + static_cast<std::size_t>(i1) * x_nb1 + static_cast<std::size_t>(i2) * x_nb2 +
+      static_cast<std::size_t>(i3) * x_nb3);
   auto* dst_row = reinterpret_cast<float*>(dst_bytes + static_cast<std::size_t>(i1) * dst_nb1 +
                                            static_cast<std::size_t>(i2) * dst_nb2 +
                                            static_cast<std::size_t>(i3) * dst_nb3);

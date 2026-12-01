@@ -107,6 +107,20 @@ class Audit(unittest.TestCase):
     def test_reductions_and_generic_atomics_are_accesses(self):
         self.assertEqual(len(pdl_audit.audit(EARLY_REDUCTION)["_Z3sumPf"]), 2)
 
+    def test_uniform_and_multimem_global_accesses_before_wait_are_found(self):
+        sass = """\
+\t\tFunction : _Z8multimemPf
+        /*0010*/                   PREEXIT ;
+        /*0020*/                   ULDG.E UR4, [UR6.64] ;
+        /*0030*/                   LDGM.E.ADD.F32 R2, [R4.64] ;
+        /*0040*/                   STGM.E [R4.64], R2 ;
+        /*0050*/                   REDGM.E.ADD.F32 [R4.64], R2 ;
+        /*0060*/                   ACQBULK ;
+"""
+        found = pdl_audit.audit(sass)
+        self.assertEqual(list(found), ["_Z8multimemPf"])
+        self.assertEqual(len(found["_Z8multimemPf"]), 4)
+
     def test_an_access_before_the_last_wait_is_suspect_whatever_the_text_order(self):
         self.assertEqual(list(pdl_audit.audit(TWO_PATHS)), ["_Z5twoPathPf"])
 

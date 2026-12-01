@@ -1045,8 +1045,8 @@ bool AcceptsBf16Vec128(const ex::CapabilityQuery& q) {
       q.row_invariant ? static_cast<std::uint64_t>(kRowInvariantColumns) : 8ULL;
   if (!Built(q) || !p || q.arch < 80 || q.rows < 1 || q.rows > max_rows || q.k < 256 ||
       (q.k % 8) != 0 || q.n == 0 || q.params.size() > ir::kMaxParamBytes ||
-      !std::ranges::all_of(q.params.subspan(sizeof(*p)),
-                           [](std::byte value) { return value == std::byte{0}; }) ||
+      !std::ranges::all_of(
+          q.params.subspan(sizeof(*p)), [](std::byte value) { return value == std::byte{0}; }) ||
       (p->accumulate != ir::Accumulate::kDefault && p->accumulate != ir::Accumulate::kF32) ||
       p->hint != ir::ProductHint::kNone || p->arithmetic == ir::ProductArithmetic::kTf32F32 ||
       p->reserved[0] || p->reserved[1])
@@ -3547,7 +3547,7 @@ bool Mxfp8GemmExtentsOk(std::uint64_t k, std::uint64_t rows) {
   constexpr std::uint64_t kInt32 = 0x7fffffffU;
   if (k == 0 || k % 128 != 0 || k > (1U << 20U) || rows == 0) return false;
   const std::uint64_t padded = mxfp8::PaddedRows(rows);
-  return padded <= kInt32 && padded * k <= kInt32 * 32U;
+  return padded <= kInt32 && padded * (k / 32) <= kInt32;
 }
 // llmp.mxfp8.gemm.cutlass: past the vector product's columns, built for sm_121a.
 bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
@@ -3820,11 +3820,16 @@ bool AcceptsPleMix(const ex::CapabilityQuery& q) {
       !ShapedOperand(q, 3, {hw, 1, 1, 1}) || !ShapedOperand(q, 4, {hw, 1, 1, 1}) ||
       !ShapedOperand(q, 5, {hw, 1, 1, 1}) || !ShapedOperand(q, 6, {p->conv, hw, 1, 1}))
     return false;
+  for (std::uint8_t i = 0; i < 7; ++i) {
+    const auto* op = Operand(q, i);
+    if (!op || !NativePacked(*op, sizeof(float))) return false;
+  }
   for (std::uint32_t o = 0; o < p->owners; ++o) {
     const auto idx = static_cast<std::uint8_t>(8 + o);
     const auto* h = Operand(q, idx);
     if (!h || h->encoding != Encoding::kF32 || h->layout != Layout::kDense ||
-        !ShapedOperand(q, idx, {hist * hw, 1, 1, 1}))
+        !ShapedOperand(q, idx, {hist * hw, 1, 1, 1}) || !NativePacked(*h, sizeof(float)) ||
+        !KnownAligned(*h, sizeof(float)))
       return false;
   }
   return true;
@@ -6636,11 +6641,11 @@ constexpr ex::Capability Bf16VectorProduct() {
 }
 
 constexpr ex::Capability Bf16Vec128Product() {
-  auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, true, {},
-                 4, {.min_rows = 1,
-                     .max_rows = static_cast<std::uint32_t>(kRowInvariantColumns),
-                     .k_multiple = 8,
-                     .n_multiple = 1});
+  auto cap = Cap(ir::Primitive(Op::kMatMul), kFloat16VectorProduct, &AcceptsBf16Vec128, true, {}, 4,
+                 {.min_rows = 1,
+                  .max_rows = static_cast<std::uint32_t>(kRowInvariantColumns),
+                  .k_multiple = 8,
+                  .n_multiple = 1});
   cap.needs_tuning = false;
   return cap;
 }

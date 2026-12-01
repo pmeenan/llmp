@@ -118,23 +118,41 @@ class Runtime final : public SelectedLaunch {
   // SelectedLaunch outlives every Bound call and every Recorded CUDA graph, so
   // slots are never recycled while Runtime is live; identical Bind() payloads
   // deduplicate to the same device address with no extra table writes.
-  std::optional<std::uint64_t> AllocateMultiTable(const std::array<std::uint64_t, 6>& words) {
+  // Each slot is validated against CheckMultiGemm / CheckSiblingGemm before
+  // allocating a slot or enqueueing a PendingTableWrite, so a rejected Bind
+  // never leaves invalid writes pending.
+  std::expected<std::optional<std::uint64_t>, KernelFailure> ReserveMultiTable(
+      const MultiLinearOperands& operands, const MultiGemmPlan& plan, int coresident) {
     const std::scoped_lock lock(table_mutex_);
-    if (const auto found = multi_tables_.find(words); found != multi_tables_.end()) {
+    if (const auto found = multi_tables_.find(operands.written); found != multi_tables_.end()) {
+      MultiLinearOperands candidate = operands;
+      candidate.trellis_table = found->second;
+      candidate.suh_table = found->second + 16;
+      candidate.svh_table = found->second + 32;
+      if (auto checked = CheckMultiGemm(candidate, plan, coresident, locks_); !checked) {
+        return std::unexpected(checked.error());
+      }
       return found->second;
     }
     if (next_multi_slot_ >= kMultiTableSlots) {
       return std::nullopt;
     }
-    const std::uint32_t slot = next_multi_slot_++;
-    const std::uint64_t addr = locks_ + kLocksAligned + (slot * kMultiTableSlotBytes);
-    multi_tables_.emplace(words, addr);
+    const std::uint64_t addr = locks_ + kLocksAligned + (next_multi_slot_ * kMultiTableSlotBytes);
+    MultiLinearOperands candidate = operands;
+    candidate.trellis_table = addr;
+    candidate.suh_table = addr + 16;
+    candidate.svh_table = addr + 32;
+    if (auto checked = CheckMultiGemm(candidate, plan, coresident, locks_); !checked) {
+      return std::unexpected(checked.error());
+    }
+    ++next_multi_slot_;
+    multi_tables_.emplace(operands.written, addr);
     pending_writes_.push_back(
-        PendingTableWrite{.addr = addr, .is_sibling = false, .multi_words = words});
+        PendingTableWrite{.addr = addr, .is_sibling = false, .multi_words = operands.written});
     return addr;
   }
-  std::optional<std::uint64_t> AllocateSiblingTable(const SiblingLinearOperands& operands,
-                                                    const SiblingPlan& plan) {
+  std::expected<std::optional<std::uint64_t>, KernelFailure> ReserveSiblingTable(
+      const SiblingLinearOperands& operands, const SiblingPlan& plan, int coresident) {
     SiblingTableKey key{
         .count = operands.count,
         .bits = operands.weights[0].bits,
@@ -153,18 +171,27 @@ class Runtime final : public SelectedLaunch {
     }
     const std::scoped_lock lock(table_mutex_);
     if (const auto found = sibling_tables_.find(key); found != sibling_tables_.end()) {
+      SiblingLinearOperands candidate = operands;
+      candidate.tables = found->second;
+      if (auto checked = CheckSiblingGemm(candidate, plan, coresident, locks_); !checked) {
+        return std::unexpected(checked.error());
+      }
       return found->second;
     }
     if (next_sibling_slot_ >= kSiblingTableSlots) {
       return std::nullopt;
     }
-    const std::uint32_t slot = next_sibling_slot_++;
     const std::uint64_t base = locks_ + kLocksAligned + (kMultiTableSlots * kMultiTableSlotBytes);
-    const std::uint64_t addr = base + (slot * kSiblingTableSlotBytes);
+    const std::uint64_t addr = base + (next_sibling_slot_ * kSiblingTableSlotBytes);
+    SiblingLinearOperands candidate = operands;
+    candidate.tables = addr;
+    if (auto checked = CheckSiblingGemm(candidate, plan, coresident, locks_); !checked) {
+      return std::unexpected(checked.error());
+    }
+    ++next_sibling_slot_;
     sibling_tables_.emplace(key, addr);
     PendingTableWrite pending{
-        .addr = addr, .is_sibling = true, .sibling = operands, .sibling_plan = plan};
-    pending.sibling.tables = addr;
+        .addr = addr, .is_sibling = true, .sibling = candidate, .sibling_plan = plan};
     pending_writes_.push_back(std::move(pending));
     return addr;
   }
@@ -189,10 +216,10 @@ class Runtime final : public SelectedLaunch {
     if (const cudaError_t queried = cudaStreamIsCapturing(cuda_stream, &status);
         queried != cudaSuccess) {
       (void)cudaGetLastError();
-      return std::unexpected(Failure{
-          .error = kernels::KernelError::kUnknown,
-          .detail = std::string("reading the stream's capture state failed: ") +
-                    cudaGetErrorString(queried)});
+      return std::unexpected(
+          Failure{.error = kernels::KernelError::kUnknown,
+                  .detail = std::string("reading the stream's capture state failed: ") +
+                            cudaGetErrorString(queried)});
     }
     if (status != cudaStreamCaptureStatusNone) {
       if (require_not_capturing) {
@@ -719,7 +746,7 @@ class Call final : public SelectedCall {
         o.slots = scratch.base + l.slots;
         o.groups = groups;
         o.rows_max = kMoeFusedRows;
-        if (auto prepared = LaunchContext::PrepareMoeFused(o); !prepared)
+        if (auto prepared = runtime.launch->PrepareMoeFused(o); !prepared)
           return std::unexpected(Convert(prepared.error()));
         if (heavy_rows > 0) {
           // The GEMMs' shared-memory opt-in and occupancy, once a device runtime,
@@ -926,16 +953,18 @@ class Call final : public SelectedCall {
         bound->sibling.y[idx] = Address(sibling_y[idx]);
       }
       bound->sibling_plan = sibling_plan;
-      if (const auto slot = runtime.AllocateSiblingTable(bound->sibling, sibling_plan)) {
-        bound->sibling.tables = *slot;
-        bound->persistent_table_ = *slot;
-      }
       auto resident =
           runtime.launch->MultiGemmCoresident(codebook, bits, sibling_plan.shape, output, half_bit);
       if (!resident) return std::unexpected(Convert(resident.error()));
       auto checked =
           CheckSiblingGemm(bound->sibling, sibling_plan, *resident, runtime.launch->locks());
       if (!checked) return std::unexpected(Convert(checked.error()));
+      auto slot = runtime.ReserveSiblingTable(bound->sibling, sibling_plan, *resident);
+      if (!slot) return std::unexpected(Convert(slot.error()));
+      if (*slot) {
+        bound->sibling.tables = **slot;
+        bound->persistent_table_ = **slot;
+      }
       return bound;
     }
     if (kind == Kind::kBias) {
@@ -969,16 +998,11 @@ class Call final : public SelectedCall {
       if (Address(y) + one_output < Address(y) || Address(second_y) != Address(y) + one_output)
         return Reject("paired EXL3 results are not adjacent in their declared placement");
       const auto written = MultiGemmTables(weights, second);
-      std::uint64_t table_base = scratch.base;
-      if (const auto slot = runtime.AllocateMultiTable(written)) {
-        table_base = *slot;
-        bound->persistent_table_ = *slot;
-      }
       bound->multi = {.first = weights,
                       .second = second,
-                      .trellis_table = table_base,
-                      .suh_table = table_base + 16,
-                      .svh_table = table_base + 32,
+                      .trellis_table = scratch.base,
+                      .suh_table = scratch.base + 16,
+                      .svh_table = scratch.base + 32,
                       .written = written,
                       .x = Address(x),
                       .a_had = scratch.base + 256,
@@ -991,6 +1015,14 @@ class Call final : public SelectedCall {
       if (!resident) return std::unexpected(Convert(resident.error()));
       auto checked = CheckMultiGemm(bound->multi, multi_plan, *resident, runtime.launch->locks());
       if (!checked) return std::unexpected(Convert(checked.error()));
+      auto slot = runtime.ReserveMultiTable(bound->multi, multi_plan, *resident);
+      if (!slot) return std::unexpected(Convert(slot.error()));
+      if (*slot) {
+        bound->multi.trellis_table = **slot;
+        bound->multi.suh_table = **slot + 16;
+        bound->multi.svh_table = **slot + 32;
+        bound->persistent_table_ = **slot;
+      }
     } else if (kind == Kind::kGemm || kind == Kind::kGemv) {
       bound->linear = {.weights = weights,
                        .x = product_input,
@@ -1699,6 +1731,18 @@ std::uint16_t UnfusedAtDeviceCrossover(const execution::CapabilityQuery& q) {
   return std::cmp_greater_equal(q.rows, at.reconstruct) && std::cmp_less(q.rows, at.fused) ? 4 : 0;
 }
 
+// Generic reconstruction accepts only where DevicePath selects the same path
+// that Lower() enforces, so Candidates() never admits a shape Lower() rejects.
+std::atomic<bool (*)(const execution::CapabilityQuery&)> g_linear_accepts{nullptr};
+
+template <LinearPath Expected>
+bool AcceptsDeviceReconstruct(const execution::CapabilityQuery& q) {
+  auto* const broad = g_linear_accepts.load(std::memory_order_acquire);
+  if (broad == nullptr || !broad(q)) return false;
+  if (q.rows < 1 || q.rows > static_cast<std::uint64_t>(kMaxRows)) return false;
+  return DevicePath(q.arch, static_cast<int>(q.rows), q.k, q.n) == Expected;
+}
+
 // A pinned source's tuned unfused reconstruction (GB10 only) ranks above the
 // generic paths (5) only where the device's measured crossover keeps the
 // unfused path for the weight's size (DevicePath): where DevThresh measured
@@ -1902,6 +1946,10 @@ class Source final : public kernels::SelectedSource {
       for (auto& declaration : declarations_) {
         if (!declaration.capability) continue;
         if (declaration.name.ends_with(".linear.reconstruct")) {
+          if (declaration.capability->accepts != nullptr) {
+            g_linear_accepts.store(declaration.capability->accepts, std::memory_order_release);
+            declaration.capability->accepts = &AcceptsDeviceReconstruct<LinearPath::kReconstruct>;
+          }
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
           declaration.capability->shape.min_rows = static_cast<std::uint64_t>(at.reconstruct);
           declaration.capability->shape.max_rows = static_cast<std::uint64_t>(unfused_end - 1);
@@ -1909,6 +1957,11 @@ class Source final : public kernels::SelectedSource {
           declaration.capability->priority = 3;
           if (by_size) declaration.capability->priority_for = &UnfusedAtDeviceCrossover;
         } else if (declaration.name.ends_with(".linear.reconstruct_fused")) {
+          if (declaration.capability->accepts != nullptr) {
+            g_linear_accepts.store(declaration.capability->accepts, std::memory_order_release);
+            declaration.capability->accepts =
+                &AcceptsDeviceReconstruct<LinearPath::kReconstructFused>;
+          }
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
           declaration.capability->shape.min_rows = static_cast<std::uint64_t>(at.fused);
           // A crossover by weight size: preferred above the row tiles (3) from
@@ -1977,7 +2030,7 @@ class Source final : public kernels::SelectedSource {
               .rung = execution::Rung::kOnChipDecode,
               .expansion = execution::Expansion::kNone,
               .row_invariant = true,
-              .capturable = true,
+              .capturable = false,
               .priority = 0,
               .needs_tuning = false,
               .accepts = &AcceptsRouted};
@@ -2025,6 +2078,7 @@ class Source final : public kernels::SelectedSource {
               LLMP_EXL3_CUTLASS_TREE, kGroupedMinRows, kGroupedPairsPerExpert);
           grouped_decl.capability->shape.min_rows = kGroupedMinRows;
           grouped_decl.capability->row_invariant = false;
+          grouped_decl.capability->capturable = false;
           grouped_decl.capability->priority = 2;
           grouped_decl.capability->accepts = &AcceptsGrouped;
           const std::string routed_variant = routed_decl.variant;
@@ -2057,6 +2111,7 @@ class Source final : public kernels::SelectedSource {
               static_cast<std::uint64_t>(kMoeCoopMaxTokens) + 1U;
           fused_decl.capability->shape.max_rows =
               static_cast<std::uint64_t>(kMoeFusedMaxAssignments);
+          fused_decl.capability->capturable = false;
           fused_decl.capability->priority = 3;
           fused_decl.capability->accepts = &AcceptsMoeFused;
           canonical_.push_back(std::move(coop_canonical));
@@ -2171,8 +2226,7 @@ class Source final : public kernels::SelectedSource {
             is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
                       : std::span<const execution::OperandRule>(kF32LinearRules);
         // The conversion is one more kernel on the owned stream: the companion
-        // captures where its product does.
-        companion.capability->capturable = is_routed || companion.capability->capturable;
+        // captures where its product does (inherited from declarations_[i]).
       }
       canonical_.push_back(canonical_[i]);
       declarations_.push_back(std::move(companion));
@@ -2729,6 +2783,7 @@ class Source final : public kernels::SelectedSource {
       if (rows > 0 && std::cmp_greater(tokens, rows) &&
           heavy::MaxHeavy(call->experts, used * tokens, rows) > 0 &&
           width * hidden <= static_cast<std::uint64_t>(INT32_MAX) &&
+          used * tokens * width <= static_cast<std::uint64_t>(INT32_MAX) * 8ULL &&
           llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(call->codebook), call->bits,
                                            call->half_bit) != nullptr &&
           llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(call->codebook), call->bits_down,
@@ -2819,7 +2874,9 @@ class Source final : public kernels::SelectedSource {
     const auto& w0 = inputs[0];
     if (w0.desc.format.encoding != format::Encoding::kExl3Trellis ||
         w0.desc.format.layout != format::Layout::kExl3Tiles || !format::Validate(w0.desc.format) ||
-        w0.desc.ne(2) != 1 || w0.desc.ne(3) != 1 || w0.desc.ne(0) != x.desc.ne(0) ||
+        w0.desc.ne(0) < static_cast<std::uint64_t>(kHadamardBlock) ||
+        w0.desc.ne(0) > static_cast<std::uint64_t>(kMaxDimension) || w0.desc.ne(2) != 1 ||
+        w0.desc.ne(3) != 1 || w0.desc.ne(0) != x.desc.ne(0) ||
         !RateCompiled(w0.desc.format.params.codebook, w0.desc.format.params.k_bits,
                       w0.desc.format.params.half_bit)) {
       return Reject("sibling EXL3 weight 0 format is unsupported");
@@ -2832,8 +2889,10 @@ class Source final : public kernels::SelectedSource {
       if (!Dense(yi, out_enc) || wi.desc.format.encoding != format::Encoding::kExl3Trellis ||
           wi.desc.format.layout != format::Layout::kExl3Tiles ||
           wi.desc.format.params != w0.desc.format.params || !format::Validate(wi.desc.format) ||
-          wi.desc.ne(0) != w0.desc.ne(0) || wi.desc.ne(2) != 1 || wi.desc.ne(3) != 1 ||
-          yi.desc.ne(0) != wi.desc.ne(1) || yi.desc.ne(1) != x.desc.ne(1)) {
+          wi.desc.ne(0) != w0.desc.ne(0) ||
+          wi.desc.ne(1) < static_cast<std::uint64_t>(kHadamardBlock) ||
+          wi.desc.ne(1) > static_cast<std::uint64_t>(kMaxDimension) || wi.desc.ne(2) != 1 ||
+          wi.desc.ne(3) != 1 || yi.desc.ne(0) != wi.desc.ne(1) || yi.desc.ne(1) != x.desc.ne(1)) {
         return Reject("sibling EXL3 weight or output descriptor mismatch");
       }
       const auto parts = PhysicalParts(wi);

@@ -69,12 +69,39 @@ SlotLifecycleOptions ModelRunner::LifecycleOptions(ModelRunner* self,
   // Logical replacement invalidates carried features; an ordinary spill
   // preserves them in runtime memory for the drafter's next step.
   options.content_changed = [self, also = std::move(options.content_changed)](std::uint32_t slot) {
+    if (self->pipelined_) {
+      (void)self->DrainPipelined(/*discard_if_ran=*/false);
+    }
     self->ForgetCarry(slot);
     for (std::size_t stage = 0; stage < self->slots_.stages(); ++stage) {
       const std::size_t at = (std::size_t{slot} * self->slots_.stages()) + stage;
       self->tap_rows_[at] = self->previous_tap_rows_[at] = {};
     }
     if (also) also(slot);
+  };
+  options.before_content_change = [self, also = std::move(options.before_content_change)](
+                                      std::uint32_t slot, bool preserve_state) -> Status {
+    if (self->pipelined_) {
+      if (auto drained = self->DrainPipelined(/*discard_if_ran=*/false); !drained) {
+        return drained;
+      }
+    }
+    if (preserve_state && self->completed_pipelined_) {
+      const bool touches_slot =
+          slot == std::numeric_limits<std::uint32_t>::max() ||
+          std::ranges::any_of(self->completed_pipelined_->shape.segments,
+                              [slot](const pl::Segment& s) { return s.slot == slot; });
+      if (touches_slot) {
+        if (!self->closing_ && !self->released_) {
+          self->DiscardPipelinedShape(self->completed_pipelined_->shape);
+        }
+        self->completed_pipelined_.reset();
+      }
+    }
+    if (also) {
+      if (auto ok = also(slot, preserve_state); !ok) return ok;
+    }
+    return {};
   };
   return options;
 }
@@ -747,8 +774,8 @@ Status ModelRunner::Setup() {
     auto pipe_out = memory_.Pinned(pipe_out_bytes);
     auto pipe_ctrl = memory_.Pinned(ctrl_bytes);
     if (pipe_in && pipe_out && pipe_ctrl) {
-      auto dev_mapped =
-          memory_.Map(pipe_dev_ctrl_, "the model's pipeline guard", 1024, catalog::MemoryClass::kRuntime);
+      auto dev_mapped = memory_.Map(pipe_dev_ctrl_, "the model's pipeline guard", 1024,
+                                    catalog::MemoryClass::kRuntime);
       if (dev_mapped) {
         auto* ctrl = new (*pipe_ctrl) PipeHostControl{};
         auto cancel_dev0 = providers::PinnedDeviceAddress(&ctrl->cancel_flag[0]);
@@ -1530,7 +1557,8 @@ Status ModelRunner::DrainPipelined(bool discard_if_ran) {
   PipelinedStep cur = std::move(*pipelined_);
   pipelined_.reset();
   JobReport report;
-  Status awaited = node_.AwaitDirectJob(cur.pending, "draining a pipelined model step", {}, &report);
+  Status awaited =
+      node_.AwaitDirectJob(cur.pending, "draining a pipelined model step", {}, &report);
   if (pipe_host_ctrl_ != nullptr) {
     pipe_host_ctrl_->cancel_flag[cur.staging_slot].store(0, std::memory_order_release);
   }
@@ -1540,8 +1568,7 @@ Status ModelRunner::DrainPipelined(bool discard_if_ran) {
     }
     return awaited;
   }
-  const bool ran =
-      pipe_host_ctrl_ != nullptr && pipe_host_ctrl_->ran_flag[cur.staging_slot] != 0;
+  const bool ran = pipe_host_ctrl_ != nullptr && pipe_host_ctrl_->ran_flag[cur.staging_slot] != 0;
   if (!ran) {
     ++pipelined_skips_;
     return {};
@@ -1683,12 +1710,12 @@ Status ModelRunner::Release() {
 // --------------------------------------------------------------------- plans
 
 void ModelRunner::DropPlans() {
-  if (!batch_active_ && !flights_unproven()) {
-    (void)DrainPipelined(/*discard_if_ran=*/false);
-    ForgetCompletedRouting();
-    plans_.Clear();
-    shared_.clear();
-  }
+  if (batch_active_ || flights_unproven()) return;
+  if (pipelined_ && !DrainPipelined(/*discard_if_ran=*/false)) return;
+  if (flights_unproven()) return;
+  ForgetCompletedRouting();
+  plans_.Clear();
+  shared_.clear();
 }
 
 void ModelRunner::set_share_plans(bool on) {
@@ -1790,13 +1817,16 @@ ModelRunner::Plans::Entry* ModelRunner::Share(const pl::StepShape& shape) {
 
 void ModelRunner::ReclaimCandidates(std::uint32_t owner, bool running,
                                     std::vector<memory::ReclaimCandidate>& out) {
-  if (released_ || slots_.faulted() || batch_active_) return;
+  if (released_ || slots_.faulted() || batch_active_ || pipelined_.has_value()) return;
   std::array<PlanCacheBase*, 1> caches{&plans_};
   CollectPlans(caches, owner, running, out);
 }
 
 std::uint64_t ModelRunner::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
-  if (released_ || slots_.faulted() || batch_active_ || flights_unproven()) return 0;
+  if (released_ || slots_.faulted() || batch_active_ || flights_unproven() ||
+      pipelined_.has_value()) {
+    return 0;
+  }
   std::array<PlanCacheBase*, 1> caches{&plans_};
   ForgetCompletedRouting();
   return ReclaimPlan(caches, kind, id);
@@ -1925,6 +1955,9 @@ std::expected<Copies, std::string> ModelRunner::OutputCopies(const kn::StepProgr
 Status ModelRunner::PrepareStep(const pl::StepShape& shape) {
   if (!bound_ || released_ || slots_.faulted()) return Error("the model runner is not usable");
   if (auto checked = CheckShape(shape); !checked) return checked;
+  if (pipelined_) {
+    if (auto drained = DrainPipelined(/*discard_if_ran=*/false); !drained) return drained;
+  }
   auto prepared = Planned(shape);
   if (!prepared) return Error(prepared.error());
   return {};

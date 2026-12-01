@@ -189,13 +189,13 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
       for (int offset = 64 / 8; offset > 0; offset >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
       }
-      const float d_inv = 127.0f / amax;
+      const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
       char4 q;
       q.x = roundf(xi.x * d_inv);
       q.y = roundf(xi.y * d_inv);
       q.z = roundf(xi.z * d_inv);
       q.w = roundf(xi.w * d_inv);
-      const float d = 1.0f / d_inv;
+      const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
       // The correction sum from the quantized values, d * sum(q), as
       // upstream's quantizer builds it since llama.cpp v0.9.0 (8fc037672).
       int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
@@ -452,8 +452,7 @@ cudaError_t LaunchRelu2Q8(ggml_backend_cuda_context& ctx, const mmq_args& args, 
   const int nwarps = config.nthreads / warp_size;
   const size_t nbytes_shared = mmq_get_nbytes_shared(config, cc);
   const dim3 block_dims(static_cast<unsigned>(warp_size), static_cast<unsigned>(nwarps), 1);
-  const size_t staged =
-      static_cast<size_t>(kJ) * static_cast<size_t>(config.I + 4) * sizeof(float);
+  const size_t staged = static_cast<size_t>(kJ) * static_cast<size_t>(config.I + 4) * sizeof(float);
   if (staged > nbytes_shared) {
     return cudaErrorInvalidValue;
   }

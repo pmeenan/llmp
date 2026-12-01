@@ -342,8 +342,7 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
   [[maybe_unused]] float* s_rel = reinterpret_cast<float*>(s_cpos + kBlockN);
   __shared__ int s_cpos_wmax[KT::kNWarps];
   constexpr bool kHasRelSmem = (kRelMode != 0) && (RelSmemBytes<KT>() != 0);
-  const bool use_rel_smem =
-      kHasRelSmem && p.rel_dim > 0 && p.rel_dim <= kRelSmemMaxDim;
+  const bool use_rel_smem = kHasRelSmem && p.rel_dim > 0 && p.rel_dim <= kRelSmemMaxDim;
   if constexpr (kBiased) {
     if (p.rel_table != nullptr) {
       for (int i = tidx; i < kBlockM; i += kNThreads) {
@@ -451,7 +450,9 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
         const int col0 = n * kBlockN;
         int wmax = -1;
         for (int i = tidx; i < kBlockN; i += kNThreads) {
-          const int cp = p.cell_pos[static_cast<std::int64_t>(col0 + i) * p.cell_pos_stride];
+          const int col = col0 + i;
+          const int cp =
+              (col < p.cells) ? p.cell_pos[static_cast<std::int64_t>(col) * p.cell_pos_stride] : -1;
           s_cpos[i] = cp;
           wmax = max(wmax, cp);
         }
@@ -805,12 +806,15 @@ struct SplitD512Traits : public Flash_kernel_traits<512, 64, 32, 8, cutlass::hal
   static constexpr int kSwizzle = 3;
 
   using TiledMma = TiledMMA<MMA_Atom_Arch, Layout<Shape<_4, _1, _1>>, Tile<_64, _16, _16>>;
-  using SmemLayoutAtomQ = decltype(composition(
-      Swizzle<kSwizzle, 3, 3>{}, Layout<Shape<_8, Int<kBlockKSmem>>, Stride<Int<kBlockKSmem>, _1>>{}));
-  using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockM>, Int<kHeadDim>>{}));
+  using SmemLayoutAtomQ =
+      decltype(composition(Swizzle<kSwizzle, 3, 3>{},
+                           Layout<Shape<_8, Int<kBlockKSmem>>, Stride<Int<kBlockKSmem>, _1>>{}));
+  using SmemLayoutQ =
+      decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockM>, Int<kHeadDim>>{}));
   using SmemLayoutQHalf =
       decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockM>, Int<kHalfDim>>{}));
-  using SmemLayoutKV = decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockN>, Int<kHeadDim>>{}));
+  using SmemLayoutKV =
+      decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockN>, Int<kHeadDim>>{}));
   using SmemLayoutKVHalf =
       decltype(tile_to_shape(SmemLayoutAtomQ{}, Shape<Int<kBlockN>, Int<kHalfDim>>{}));
   using SmemLayoutVHalfTransposed = decltype(composition(
@@ -823,24 +827,23 @@ struct SplitD512Traits : public Flash_kernel_traits<512, 64, 32, 8, cutlass::hal
   static constexpr int kSmemSSize = kBlockM * kBlockN * static_cast<int>(sizeof(float));
   // Share_Q_K_smem: Q moves to registers in prologue (64 regs/thread), then sK
   // (32 KiB) + sV (32 KiB) + sS (8 KiB) = 72 KiB <= 99 KiB for full double-buffering.
-  static constexpr int kSmemSize =
-      kSmemQSize > (2 * kSmemKSize + kSmemSSize) ? kSmemQSize : (2 * kSmemKSize + kSmemSSize);
+  static constexpr int kSmemSize = kSmemQSize > (2 * kSmemKSize + kSmemSSize)
+                                       ? kSmemQSize
+                                       : (2 * kSmemKSize + kSmemSSize);
 
   static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);
   static constexpr int kGmemThreadsPerRow = kBlockKSmem / kGmemElemsPerLoad;  // 8
-  using GmemLayoutAtom =
-      Layout<Shape<Int<kNThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
-             Stride<Int<kGmemThreadsPerRow>, _1>>;
+  using GmemLayoutAtom = Layout<Shape<Int<kNThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
+                                Stride<Int<kGmemThreadsPerRow>, _1>>;
   using Gmem_copy_struct =
       std::conditional_t<Has_cp_async, SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>,
                          AutoVectorizingCopyWithAssumedAlignment<128>>;
-  using GmemTiledCopyQKV = decltype(make_tiled_copy(
-      Copy_Atom<Gmem_copy_struct, Element>{}, GmemLayoutAtom{}, Layout<Shape<_1, _8>>{}));
+  using GmemTiledCopyQKV = decltype(make_tiled_copy(Copy_Atom<Gmem_copy_struct, Element>{},
+                                                    GmemLayoutAtom{}, Layout<Shape<_1, _8>>{}));
 };
 
 template <typename KT, bool kMasked>
-__global__ void __launch_bounds__(KT::kNThreads, 1)
-    ForwardSplitD(const __grid_constant__ Args p) {
+__global__ void __launch_bounds__(KT::kNThreads, 1) ForwardSplitD(const __grid_constant__ Args p) {
   using Element = typename KT::Element;
   constexpr int kBlockM = KT::kBlockM;
   constexpr int kBlockN = KT::kBlockN;
@@ -850,7 +853,7 @@ __global__ void __launch_bounds__(KT::kNThreads, 1)
 
   extern __shared__ char smem_[];
   const int tidx = threadIdx.x;
-  const int warp_d = tidx >> 7;   // 0 for warps 0..3 (cols 0..255), 1 for warps 4..7 (cols 256..511)
+  const int warp_d = tidx >> 7;  // 0 for warps 0..3 (cols 0..255), 1 for warps 4..7 (cols 256..511)
   const int tidx_m = tidx & 127;  // 0..127 within each 4-warp M-group
   const int m_block = gridDim.x - 1 - blockIdx.x;
   const int bidh = blockIdx.y;
@@ -1022,8 +1025,8 @@ __global__ void __launch_bounds__(KT::kNThreads, 1)
     }
 
     FLASH_NAMESPACE::gemm</*A_in_regs=*/true>(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma,
-                                              smem_tiled_copy_Q, smem_tiled_copy_K,
-                                              smem_thr_copy_Q, smem_thr_copy_K);
+                                              smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q,
+                                              smem_thr_copy_K);
     // Split-K reduction across the two D-halves via dedicated sS (8 KiB).
     constexpr int kAccS4 = decltype(size(acc_s))::value / 4;  // 4 float4s per thread
     auto* acc_s4 = reinterpret_cast<float4*>(acc_s.data());
@@ -1036,8 +1039,8 @@ __global__ void __launch_bounds__(KT::kNThreads, 1)
 #pragma unroll
       for (int i = 0; i < kAccS4; ++i) {
         const float4 other = sS[tidx_m * kAccS4 + i];
-        acc_s4[i] = make_float4(acc_s4[i].x + other.x, acc_s4[i].y + other.y,
-                                acc_s4[i].z + other.z, acc_s4[i].w + other.w);
+        acc_s4[i] = make_float4(acc_s4[i].x + other.x, acc_s4[i].y + other.y, acc_s4[i].z + other.z,
+                                acc_s4[i].w + other.w);
         sS[tidx_m * kAccS4 + i] = acc_s4[i];
       }
     }
@@ -1187,19 +1190,19 @@ bool Raise() {
                            cudaFuncAttributeMaxDynamicSharedMemorySize, kBaseSmem) == cudaSuccess;
   if constexpr (kBiased) {
     constexpr int kProjSmem = kBaseSmem + RelSmemBytes<KT>();
-    ok = ok &&
-         cudaFuncSetAttribute(Forward<KT, true, true, 1>,
-                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
-             cudaSuccess &&
-         cudaFuncSetAttribute(Forward<KT, false, true, 1>,
-                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
-             cudaSuccess &&
-         cudaFuncSetAttribute(Forward<KT, true, true, 2>,
-                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
-             cudaSuccess &&
-         cudaFuncSetAttribute(Forward<KT, false, true, 2>,
-                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
-             cudaSuccess;
+    ok =
+        ok &&
+        cudaFuncSetAttribute(Forward<KT, true, true, 1>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             kProjSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(Forward<KT, false, true, 1>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             kProjSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(Forward<KT, true, true, 2>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             kProjSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(Forward<KT, false, true, 2>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) == cudaSuccess;
   }
   if (ok) return true;
   (void)cudaGetLastError();
@@ -1220,8 +1223,8 @@ void Queue(const Args& args, cudaStream_t stream) {
                   static_cast<unsigned>(args.images));
   if constexpr (kBiased) {
     if (args.rel_proj != nullptr) {
-      const bool has_smem = RelSmemBytes<KT>() != 0 && args.rel_dim > 0 &&
-                            args.rel_dim <= kRelSmemMaxDim;
+      const bool has_smem =
+          RelSmemBytes<KT>() != 0 && args.rel_dim > 0 && args.rel_dim <= kRelSmemMaxDim;
       const int smem = SmemBytes<KT, true>() + (has_smem ? RelSmemBytes<KT>() : 0);
       const bool fast16 = has_smem && args.rel_dim == 16 && args.rel_proj_dim == 1 &&
                           (args.rel_proj_extent & 3) == 0 &&
