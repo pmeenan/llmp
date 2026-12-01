@@ -30,6 +30,7 @@
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/implementations.h"
+#include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
@@ -354,6 +355,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kFlashAttnVec256Name, &Attention<&PlanFlashAttnVec256>},
     {kFlashAttnVecQ8Name, &Attention<&PlanFlashAttnVecQuant>},
     {kFlashAttnVecQ4Name, &Attention<&PlanFlashAttnVecQuant>},
+    {kFlashAttnVecFp8Name, &Attention<&PlanFlashAttnVecFp8>},
     {kAttentionF32, &First<&PlanAttentionF32>},
     {kAttentionF32D64, &First<&PlanAttentionF32D64>},
     {kAttentionF16KvD64, &First<&PlanAttentionF16KvD64>},

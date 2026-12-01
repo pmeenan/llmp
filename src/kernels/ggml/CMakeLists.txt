@@ -48,7 +48,7 @@ target_sources(llmp_ggml_tensors PRIVATE hc_norm.cc)
 target_sources(llmp_ggml_tensors PRIVATE outa.cc)
 target_sources(llmp_ggml_tensors PRIVATE norm_fused.cc set_rows_group.cc)
 target_sources(llmp_ggml_tensors PRIVATE fattn_owner.cc fattn_owner_common.cc)
-target_sources(llmp_ggml_tensors PRIVATE kv_quant.cc)
+target_sources(llmp_ggml_tensors PRIVATE kv_quant.cc kv_fp8.cc)
 # The module's capabilities (capabilities.h) and the lowering of planned IR
 # steps onto GGML graphs (lower.h).
 target_sources(llmp_ggml_tensors PRIVATE capabilities.cc lower.cc history_bounds.cc)
@@ -134,7 +134,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE fa2_prefill.cu biased_attn.cu stateless_attn.cu)
   # Block-quantized KV caches (kv_quant.h): the quantized vector attention
   # and the quantizing cache stores.
-  target_sources(llmp_ggml_objects PRIVATE fattn_vec_quant.cu kv_quant_store.cu kv_quant_rope.cu)
+  target_sources(llmp_ggml_objects PRIVATE fattn_vec_quant.cu kv_quant_store.cu kv_quant_rope.cu kv_fp8.cu)
   target_include_directories(llmp_ggml_objects SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   # CUTLASS's NVFP4 grouped GEMM for the routed experts (moe_cutlass.h) and
@@ -223,6 +223,7 @@ if(LLMP_CUDA)
                    norm_fused.h norm_fused.cc norm_fused.cu
                    set_rows_group.h set_rows_group.cc set_rows_group.cu
                    kv_quant.h kv_quant.cc kv_quant.cuh kv_quant_store.cu kv_quant_rope.cu
+                   kv_fp8.h kv_fp8.cc kv_fp8.cu
                    fattn_vec_plan.h fattn_vec_quant.cu
                    ds4_attention.h ds4_attention.cu
                    ds4_attention_core.cuh ds4_attention_core.json

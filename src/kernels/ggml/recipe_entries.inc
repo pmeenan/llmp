@@ -2139,6 +2139,24 @@ LLMP_GGML_RECIPE(kKvDecodeF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  1, ([](ConstNodes n) { return CheckKvDecodeF16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return KvDecodeF16(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFlashAttnVecFp8Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "FlashAttnVecFp8Kernel: direct OCP E4M3 KV decode attention with split-K "
+                 "parallelism for D 64/128/256/512, optional positive softcap and F32 sinks",
+                 1, ([](ConstNodes n) { return CheckFlashAttnVecFp8(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnVecFp8(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kSetRowsFp8Name, llmp::ir::Primitive(llmp::ir::Op::kCacheStore),
+                 "SetRowsFp8Kernel: F32 rows quantized to OCP E4M3 (__NV_SATFINITE) and stored at "
+                 "I32 or I64 row indices; 256 threads a block, no scratch",
+                 1, ([](ConstNodes n) { return CheckSetRowsFp8(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return SetRowsFp8(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kKvDecodeFp8F16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "KvDecodeFp8F16Kernel: contiguous OCP E4M3 decoded to packed F16 via hardware "
+                 "fp8x2-to-half2 conversion; 256 threads a block, no scratch",
+                 1, ([](ConstNodes n) { return CheckKvDecodeFp8F16(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return KvDecodeFp8F16(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(
     kRmsNormMulRopeScaledName, llmp::ir::Fused(llmp::ir::FusedKind::kRmsNormMulRope),
     "ScaledNormRopeKernel: F32 RMS norm times 1-D weight fused with scaled/proportional "

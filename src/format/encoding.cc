@@ -19,9 +19,10 @@ namespace {
 
 constexpr std::uint32_t kQk = 256;  // QK_K
 
-constexpr std::array kStateEncodings = {Encoding::kF32,  Encoding::kF16,  Encoding::kBF16,
-                                        Encoding::kQ4_0, Encoding::kQ4_1, Encoding::kQ5_0,
-                                        Encoding::kQ5_1, Encoding::kQ8_0, Encoding::kQ16_0};
+constexpr std::array kStateEncodings = {Encoding::kF32,    Encoding::kF16,  Encoding::kBF16,
+                                        Encoding::kF8E4M3, Encoding::kQ4_0, Encoding::kQ4_1,
+                                        Encoding::kQ5_0,   Encoding::kQ5_1, Encoding::kQ8_0,
+                                        Encoding::kQ16_0};
 
 constexpr std::array kNvfp4Parts = {
     PartSpec{.role = PartRole::kCodes, .element = Encoding::kU8, .required = true},

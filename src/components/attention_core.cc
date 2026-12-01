@@ -99,8 +99,9 @@ ir::TensorId EmitSigmoidOutputGate(ir::Builder& b, ir::TensorId attended, ir::Te
 
 ir::TensorId EmitKvCacheStore(ir::Builder& b, ir::TensorId state, ir::TensorId values,
                               ir::TensorId store_cells, Encoding kv_encoding) {
-  // GGML's quantizing set_rows takes F32 rows into Q8_0 or Q4_0 (kv_quant.h).
-  if ((kv_encoding == Encoding::kQ8_0 || kv_encoding == Encoding::kQ4_0) &&
+  // Quantizing set_rows takes F32 rows into Q8_0, Q4_0 (kv_quant.h), or FP8 E4M3 (kv_fp8.h).
+  if ((kv_encoding == Encoding::kQ8_0 || kv_encoding == Encoding::kQ4_0 ||
+       kv_encoding == Encoding::kF8E4M3) &&
       b.tensor(values).format.encoding != Encoding::kF32) {
     values = b.Convert(values, Encoding::kF32);
   }
@@ -113,7 +114,8 @@ ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t d
   // A cell is one row of the cache ([cell values, cells]).
   const std::uint64_t offset = first_cell * b.tensor(cache).nb[1];
   const auto cache_encoding = b.tensor(cache).format.encoding;
-  if (direct_3d_f16 && cache_encoding != Encoding::kQ8_0 && cache_encoding != Encoding::kQ4_0) {
+  if (direct_3d_f16 && cache_encoding != Encoding::kQ8_0 && cache_encoding != Encoding::kQ4_0 &&
+      cache_encoding != Encoding::kF8E4M3) {
     const std::uint64_t el = 2;
     const std::uint64_t kv = dim * kv_heads;
     return b.View(cache, Shape({dim, read_cells, kv_heads}),
@@ -123,7 +125,8 @@ ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t d
   auto format = b.tensor(cache).format;
   format.shape = shape;
   ir::TensorId cells = b.View(cache, shape, ir::NaturalStrides(format), offset);
-  if (decode_f16 && format.layout == format::Layout::kGgmlBlocks) {
+  if (decode_f16 &&
+      (format.layout == format::Layout::kGgmlBlocks || format.encoding == Encoding::kF8E4M3)) {
     cells = b.Convert(cells, Encoding::kF16);
   }
   return b.Permute(cells, {0, 2, 1, 3});

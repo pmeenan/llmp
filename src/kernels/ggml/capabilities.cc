@@ -33,6 +33,7 @@
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
 #include "kernels/ggml/hc_norm.h"
+#include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/measured_ranks.h"
@@ -77,6 +78,7 @@ constexpr std::array kFloats = {Encoding::kF32, Encoding::kF16, Encoding::kBF16}
 // an embedding.sum's ids, slice P6a-2).
 constexpr std::array kFloatsI32 = {Encoding::kF32, Encoding::kF16, Encoding::kBF16, Encoding::kI32};
 constexpr std::array kQ8 = {Encoding::kQ8_0};
+constexpr std::array kFp8 = {Encoding::kF8E4M3};
 constexpr std::array kQ4 = {Encoding::kQ4_0};
 constexpr std::array kBlocks = {Encoding::kQ8_0, Encoding::kQ4_0};
 // The quantized products' weight types (validate_ext.cc QuantizedWeightTypes,
@@ -272,6 +274,10 @@ constexpr std::array<Rule, 3> kQuantStore = {
     {{.operand = 0, .encodings = kBlocks, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kIds, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kFp8Store = {
+    {{.operand = 0, .encodings = kFp8, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kIds, .layouts = kDense}}};
 // kRopeStore's (x, pos, cache, idx, freq?).
 constexpr std::array<Rule, 4> kF16RopeStore = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -319,6 +325,11 @@ constexpr std::array<Rule, 4> kQ4Attention = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kQ4, .layouts = kGgml},
      {.operand = 2, .encodings = kQ4, .layouts = kGgml},
+     {.operand = 3, .encodings = kF16, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kFp8Attention = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kFp8, .layouts = kDense},
+     {.operand = 2, .encodings = kFp8, .layouts = kDense},
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
 // Products (w, x).
 constexpr std::array kCublasQWeights = {Encoding::kQ1_0,  Encoding::kIQ1_M, Encoding::kTQ1_0,
@@ -473,6 +484,9 @@ constexpr std::array<Rule, 2> kFloatConvert = {
 constexpr std::array kDecodeBlocks = {Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kMxfp4};
 constexpr std::array<Rule, 2> kKvDecode = {
     {{.operand = 0, .encodings = kDecodeBlocks, .layouts = kGgml},
+     {.operand = kOut, .encodings = kF16, .layouts = kDense}}};
+constexpr std::array<Rule, 2> kFp8KvDecode = {
+    {{.operand = 0, .encodings = kFp8, .layouts = kDense},
      {.operand = kOut, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array kQ16_0Enc = {Encoding::kQ16_0};
 constexpr std::array<Rule, 2> kQ16_0Decode = {
@@ -6325,6 +6339,47 @@ bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
 }
 bool AcceptsQuantAttention(const ex::CapabilityQuery& q) { return QuantAttention(q, true); }
 bool AcceptsQ4Attention(const ex::CapabilityQuery& q) { return QuantAttention(q, false); }
+bool AcceptsFp8Attention(const ex::CapabilityQuery& q) {
+  const auto* sinks = Operand(q, 4);
+  if (!Built(q) || (q.k != 64 && q.k != 128 && q.k != 256 && q.k != 512) || q.n != q.k) {
+    return false;
+  }
+  if (sinks && (sinks->encoding != Encoding::kF32 || sinks->layout != Layout::kDense)) {
+    return false;
+  }
+  if (const auto p = ParamsOf<ir::AttnParams>(q)) {
+    if (!std::isfinite(p->scale) || p->scale <= 0.0F || p->max_bias != 0.0F ||
+        p->accumulate != ir::Accumulate::kF32 || p->sparse_any || p->n_kv_max != 0 ||
+        !std::isfinite(p->softcap) ||
+        (p->softcap != 0.0F && (p->softcap <= 0.0F || !std::isfinite(p->scale / p->softcap)))) {
+      return false;
+    }
+  }
+  const auto* qo = Operand(q, 0);
+  const auto* ko = Operand(q, 1);
+  if (!qo || qo->ne[0] == 0) return true;
+  const auto* vo = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  const auto* out = Operand(q, kOut);
+  if (!ko || !vo || !mask || !out || qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
+      qo->ne[3] != 1 || ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 ||
+      ko->ne[2] == 0 || qo->ne[2] % ko->ne[2] != 0 || mask->ne[0] != ko->ne[1] ||
+      mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+      out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
+      out->ne != std::array<std::uint64_t, 4>{q.k, qo->ne[2], qo->ne[1], 1} ||
+      qo->ne[2] > 65535 || qo->ne[1] > 65535 || ko->ne[1] > INT32_MAX) {
+    return false;
+  }
+  return !sinks || sinks->ne == std::array<std::uint64_t, 4>{qo->ne[2], 1, 1, 1};
+}
+bool AcceptsFp8Store(const ex::CapabilityQuery& q) { return Built(q) && q.k > 0; }
+bool AcceptsFp8KvDecode(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto* src = Operand(q, 0);
+  if (!src || src->ne[0] == 0) return true;
+  const std::uint64_t n = src->ne[0] * src->ne[1] * src->ne[2] * src->ne[3];
+  return n > 0 && n % 2 == 0 && n <= INT32_MAX;
+}
 bool AcceptsQuantStore(const ex::CapabilityQuery& q) { return Built(q) && q.k >= 32; }
 bool AcceptsQuantRopeStore(const ex::CapabilityQuery& q) {
   const auto r = ParamsOf<ir::RopeParams>(q);
@@ -7462,6 +7517,15 @@ const std::array kEntries = {
           Cap(F(FusedKind::kRopeStore), kQuantRopeStore, &AcceptsQuantRopeStore, true, {}, 0,
               {.k_multiple = 32}),
           "; selectable for the build's SASS architectures, rows of whole 32-value blocks"},
+    // Opt-in OCP E4M3 FP8 KV caches (kv_fp8.h).
+    Entry{kFlashAttnVecFp8Name,
+          Cap(P(Op::kAttention), kFp8Attention, &AcceptsFp8Attention, false),
+          "; selectable for the build's SASS architectures at head size 64, 128, 256 or 512, "
+          "with optional softcap and F32 sinks"},
+    Entry{kSetRowsFp8Name, Cap(P(Op::kCacheStore), kFp8Store, &AcceptsFp8Store, true),
+          "; selectable for the build's SASS architectures, F32 rows into E4M3 KV cache"},
+    Entry{kKvDecodeFp8F16Name, Cap(P(Op::kConvert), kFp8KvDecode, &AcceptsFp8KvDecode, true),
+          "; selectable for the build's SASS architectures, contiguous E4M3 KV cache to F16"},
 };
 
 const std::array<CapabilityDeclaration, kEntries.size()> kDeclarations = [] {

@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "kernels/ggml/kv_fp8.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <expected>
+#include <limits>
+
+#include "ggml.h"
+#include "kernels/ggml/validate_util.h"
+
+namespace llmp::kernels::ggml {
+namespace {
+
+using detail::Aligned;
+using detail::AlignedEverywhere;
+using detail::AllCurrent;
+using detail::AllSane;
+using detail::AnyEmpty;
+using detail::Bound;
+using detail::Disjoint;
+using detail::ElementStrides;
+using detail::IsF32;
+using detail::kInt32Max;
+using detail::Overlap;
+using detail::Packed;
+using detail::ParamF32;
+using detail::Rejected;
+using detail::Span;
+
+}  // namespace
+
+std::expected<void, KernelFailure> CheckFlashAttnVecFp8(const ggml_tensor* node) {
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by FP8 vector flash attention");
+  }
+  if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node)) {
+    return Rejected("not a bound flash_attn_ext node");
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  const ggml_tensor* sinks = node->src[4];
+  if (!Bound(q) || !Bound(k) || !Bound(v) || !Bound(mask)) {
+    return Rejected("FP8 attention over bound Q, K, V and mask");
+  }
+  if (sinks != nullptr && (!Bound(sinks) || !IsF32(sinks))) {
+    return Rejected("FP8 attention with bound F32 sinks");
+  }
+  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_I8 || v->type != GGML_TYPE_I8 ||
+      mask->type != GGML_TYPE_F16) {
+    return Rejected("FP8 attention takes F32 Q, E4M3 (I8) K and V, F16 mask, and writes F32");
+  }
+  if (AnyEmpty({node, q, k, v, mask}) || !AllSane({node, q, k, v, mask}) ||
+      (sinks != nullptr && !AllSane({sinks}))) {
+    return Rejected("FP8 attention over an empty or unmeasurable tensor");
+  }
+  const std::int64_t head = q->ne[0];
+  if (head != 64 && head != 128 && head != 256 && head != 512) {
+    return Rejected("FP8 vector attention supports head sizes 64, 128, 256 and 512");
+  }
+  if (k->ne[0] != head || v->ne[0] != head || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+      !ggml_are_same_shape(k, v) || q->ne[2] % k->ne[2] != 0 || node->ne[0] != head ||
+      node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] || node->ne[3] != 1) {
+    return Rejected("FP8 vector attention shapes do not follow from its operands");
+  }
+  if (sinks != nullptr && (sinks->ne[0] != q->ne[2] || ggml_nelements(sinks) != q->ne[2] ||
+                           sinks->nb[0] != sizeof(float) || !Aligned(sinks, sizeof(float)))) {
+    return Rejected("one F32 sink per query head");
+  }
+  if (k->ne[1] <= 0 || mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
+      mask->ne[3] != 1 || !ggml_is_contiguous(mask)) {
+    return Rejected("FP8 attention requires contiguous F16 mask covering KV cells and query rows");
+  }
+  const float scale = ParamF32(node, 0);
+  const float softcap = ParamF32(node, 2);
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const bool cap_valid =
+      softcap == 0.0F || (softcap > 0.0F && softcap < kInf && scale / softcap < kInf);
+  if (!(scale > 0.0F) || !(scale < kInf) || ParamF32(node, 1) != 0.0F || !cap_valid ||
+      node->op_params[3] != GGML_PREC_F32) {
+    return Rejected(
+        "FP8 attention requires positive finite scale, valid softcap, no ALiBi, F32 precision");
+  }
+  if (q->nb[0] != sizeof(float) || k->nb[0] != 1 || v->nb[0] != 1 || !Packed(node) ||
+      !Aligned(q, 4) || !Aligned(k, 2) || !Aligned(v, 2) || !Aligned(mask, 2) ||
+      !Aligned(node, 4) || q->nb[1] % sizeof(float) != 0 || q->nb[2] % sizeof(float) != 0 ||
+      k->nb[1] % 2 != 0 || k->nb[2] % 2 != 0 || v->nb[1] % 2 != 0 || v->nb[2] % 2 != 0 ||
+      q->ne[2] > 65535 || q->ne[1] > 65535 || static_cast<std::uint64_t>(k->ne[1]) > kInt32Max) {
+    return Rejected("FP8 attention operand alignment, strides or extents unsupported");
+  }
+  if (!AllCurrent({node, q, k, v, mask}) || (sinks != nullptr && !AllCurrent({sinks}))) {
+    return Rejected("FP8 attention operand is stale");
+  }
+  if (Overlap(node, q) || Overlap(node, k) || Overlap(node, v) || Overlap(node, mask) ||
+      (sinks != nullptr && Overlap(node, sinks))) {
+    return Rejected("FP8 attention output overlaps an operand");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckSetRowsFp8(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_SET_ROWS || !Bound(node)) {
+    return Rejected("not a bound set_rows node");
+  }
+  const ggml_tensor* values = node->src[0];
+  const ggml_tensor* ids = node->src[1];
+  if (!Bound(values) || !Bound(ids) || !IsF32(values) ||
+      (ids->type != GGML_TYPE_I64 && ids->type != GGML_TYPE_I32) || node->type != GGML_TYPE_I8) {
+    return Rejected("FP8 set_rows takes F32 values, I32/I64 ids, and writes E4M3 (I8)");
+  }
+  if (AnyEmpty({node, values, ids}) || !AllSane({node, values, ids})) {
+    return Rejected("FP8 set_rows over an empty or unmeasurable tensor");
+  }
+  if (values->ne[0] != node->ne[0] || values->ne[2] != node->ne[2] ||
+      values->ne[3] != node->ne[3] || ids->ne[0] != values->ne[1] || ids->ne[3] != 1 ||
+      values->ne[2] % ids->ne[1] != 0 || values->ne[3] % ids->ne[2] != 0) {
+    return Rejected("FP8 set_rows shapes disagree");
+  }
+  if (values->nb[0] != sizeof(float) || !ElementStrides(values) || !ElementStrides(ids) ||
+      !Aligned(values, sizeof(float)) || !Aligned(ids, ggml_type_size(ids->type)) ||
+      node->nb[0] != 1 || !AllCurrent({node, values, ids})) {
+    return Rejected("FP8 set_rows strides, alignment or currency invalid");
+  }
+  if (Overlap(node, values) || Overlap(node, ids)) {
+    return Rejected("FP8 set_rows destination overlaps an operand");
+  }
+  const std::uint64_t total = static_cast<std::uint64_t>(ggml_nelements(values));
+  if (total == 0 || total > static_cast<std::uint64_t>(UINT32_MAX)) {
+    return Rejected("FP8 set_rows element count out of range");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckKvDecodeFp8F16(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_CPY || !Bound(node)) {
+    return Rejected("not a bound cpy node");
+  }
+  const ggml_tensor* src = node->src[0];
+  const ggml_tensor* dst = node->src[1];
+  if (!Bound(src) || !Bound(dst) || src->type != GGML_TYPE_I8 || dst->type != GGML_TYPE_F16 ||
+      node->type != GGML_TYPE_F16 || node->view_src != dst || node->view_offs != 0) {
+    return Rejected("FP8 KV decode expects E4M3 (I8) source into F16 destination");
+  }
+  if (AnyEmpty({src, dst, node}) || !AllSane({src, dst, node}) ||
+      !ggml_are_same_shape(src, dst) || !ggml_is_contiguous(src) || !Packed(dst)) {
+    return Rejected("FP8 KV decode requires contiguous matching source and packed F16 destination");
+  }
+  if (!AllCurrent({src, dst, node}) || Overlap(dst, src)) {
+    return Rejected("FP8 KV decode operand stale or overlapping");
+  }
+  const std::uint64_t elements = static_cast<std::uint64_t>(ggml_nelements(src));
+  if (elements == 0 || elements % 2 != 0 || elements > static_cast<std::uint64_t>(kInt32Max)) {
+    return Rejected("FP8 KV decode element count must be positive, even, and <= INT32_MAX");
+  }
+  if (!Aligned(src, 2) || !Aligned(dst, 4)) {
+    return Rejected("FP8 KV decode requires 2-byte aligned source and 4-byte aligned F16 output");
+  }
+  return {};
+}
+
+}  // namespace llmp::kernels::ggml

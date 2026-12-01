@@ -332,13 +332,17 @@ std::expected<FragmentOut, std::string> PleEmit(Fragment& f) {
     }
     const ir::TensorId padded = b.Concat(history[si], b.Cont(b.Transpose(mine)), 0);
     const ir::TensorDesc pt = Desc(b, padded);
+    const bool tag_conv_store = one && !seg_verify;
+    const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {
+      if (tag_conv_store) b.SetBranch(2);
       const ir::TensorId tail =
           b.View(padded, Shape({hist, hw, 1}), {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
                  (pt.ne(0) - hist) * pt.nb[0]);
       const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * hw, 1}));
       b.CacheStore(f.State(si, 0), kept, f.step.StateRow());
     }
+    if (tag_conv_store) b.SetBranch(1);
     ir::TensorId sum{};
     const ir::TensorDesc cw = Desc(b, parameters.Get(kConvW));
     for (std::uint64_t k = 0; k < d.conv; ++k) {
@@ -354,6 +358,7 @@ std::expected<FragmentOut, std::string> PleEmit(Fragment& f) {
     }
     outs.push_back(sum);
     b.SetJoined();
+    if (tag_conv_store) b.SetBranch(prev_branch);
   }
   ir::TensorId conv = outs.front();
   for (std::size_t si = 1; si < outs.size(); ++si) conv = b.Concat(conv, outs[si], 1);

@@ -681,7 +681,9 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
           continue;
         }
       }
-      if (allow_branch_lanes && node.batch == ir::Batch::kJoined && node.branch != 0) {
+      const bool branch_eligible =
+          node.batch == ir::Batch::kJoined || shape.segments.size() == 1;
+      if (allow_branch_lanes && branch_eligible && node.branch != 0) {
         if (!in_branch_region || node.component != last_branch_component) {
           ++region;
           in_branch_region = true;
@@ -693,7 +695,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
                 ? std::uint8_t{0}
                 : static_cast<std::uint8_t>(((node.branch - 2) % Backend().lanes.count) + 1);
         lane_tags.emplace_back(ir::NodeId{i}, planner::LaneTag{.lane = lane, .region = region});
-      } else if (!ir::IsLeaf(node.key.op) && node.batch == ir::Batch::kJoined && node.branch == 0) {
+      } else if (!ir::IsLeaf(node.key.op) && branch_eligible && node.branch == 0) {
         in_branch_region = false;
       }
     }

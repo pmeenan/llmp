@@ -468,10 +468,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::Outputs ran = b.GatedDeltaNet(grouped ? GroupedKeys(b, q, d, n) : q,
                                             grouped ? GroupedKeys(b, k, d, n) : k, v,
                                             rows_of(gate, s, 2), rows_of(beta, s, 2), state);
+    const bool tag_post_scan = one && f.stream_needed && !seg_verify;
+    const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {
+      if (tag_post_scan) b.SetBranch(2);
       const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.d * d.hv, 1}));
       b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
     }
+    if (tag_post_scan) b.SetBranch(1);
     if (per_owner_gate) {
       const ir::TensorId normed = b.Mul(b.RmsNorm(ran[0], d.eps), w(kNorm));
       const ir::TensorId gated = b.Mul(normed, b.Unary(rows_of(z, s, 2), gate_fn));
@@ -480,8 +484,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       outputs.push_back(ran[0]);
     }
     b.SetJoined();
+    if (!tag_post_scan) b.SetBranch(prev_branch);
   }
   if (!f.stream_needed) return FragmentOut{.stream = x};
+  const bool tagged_out = one && !verify && segments[0].origin_phase != planner::Phase::kVerify;
   ir::TensorId projected{};
   if (per_owner_gate) {
     projected = b.MatMul(w(kOutput), JoinSegmentOutputs(b, outputs));
@@ -494,6 +500,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId gated = b.Mul(normed, b.Unary(z, gate_fn));
     projected = b.MatMul(w(kOutput), b.Reshape(gated, Shape({d.d * d.hv, rows})));
   }
+  if (tagged_out) b.SetBranch(0);
   if (d.placement == "sandwich") {
     projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));
   }

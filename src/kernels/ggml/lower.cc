@@ -44,6 +44,7 @@
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/graph_read_index.h"
 #include "kernels/ggml/hc_norm.h"
+#include "kernels/ggml/kv_fp8.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/moe_layout.h"
@@ -442,6 +443,7 @@ std::optional<ggml_type> TypeOf(Encoding e) {
       return GGML_TYPE_F64;
     case Encoding::kU8:  // Opaque byte payloads have no signed arithmetic in GGML.
     case Encoding::kI8:
+    case Encoding::kF8E4M3:
       return GGML_TYPE_I8;
     case Encoding::kI16:
       return GGML_TYPE_I16;
@@ -4210,6 +4212,9 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (node->op == GGML_OP_MUL_MAT_ID) return product(node);
     if (node->op == GGML_OP_SET_ROWS) {
       if (KvQuantType(node->type)) return kSetRowsQuantName;
+      if (node->type == GGML_TYPE_I8 && node->src[0] && node->src[0]->type == GGML_TYPE_F32) {
+        return kSetRowsFp8Name;
+      }
       return node->type == GGML_TYPE_F16 && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
                      node->src[1] && node->src[1]->type == GGML_TYPE_I64
                  ? kSetRowsName
@@ -8167,7 +8172,7 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         Node(t, id);
         return {};
       }
-      if (impl == kKvDecodeF16Name) {
+      if (impl == kKvDecodeF16Name || impl == kKvDecodeFp8F16Name) {
         if (auto match = Matches(p_.tensor(n.src[0]), src(0), "a block decode source"); !match)
           return match;
         const auto& dims = out.shape().ne;
@@ -10879,12 +10884,17 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
     const auto producer = p_.producer(output);
     if (p_.node(producer).key != ir::Primitive(Op::kConvert)) continue;
     const auto selected = Selected(producer);
-    if (selected != "ggml.convert" && selected != kKvDecodeF16Name) continue;
+    if (selected != "ggml.convert" && selected != kKvDecodeF16Name &&
+        selected != kKvDecodeFp8F16Name)
+      continue;
     const auto placed = placed_root_.find(output.v);
     auto* copy = made_[i];
     const bool checked =
-        copy != nullptr && (selected == kKvDecodeF16Name ? CheckKvDecodeF16(copy).has_value()
-                                                         : CheckConvert(copy).has_value());
+        copy != nullptr &&
+        (selected == kKvDecodeF16Name
+             ? CheckKvDecodeF16(copy).has_value()
+             : (selected == kKvDecodeFp8F16Name ? CheckKvDecodeFp8F16(copy).has_value()
+                                                : CheckConvert(copy).has_value()));
     if (!copy || placed == placed_root_.end() || p_.root(output) != output || !checked ||
         copy->src[1] != placed->second || copy->view_src != copy->src[1] || copy->view_offs != 0 ||
         copy->type != copy->src[1]->type || !std::ranges::equal(copy->nb, copy->src[1]->nb))

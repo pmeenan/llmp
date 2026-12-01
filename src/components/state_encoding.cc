@@ -52,7 +52,8 @@ std::expected<void, std::string> Visit(const spec::Stage& stage, const F& f) {
 }
 
 bool Quantized(format::Encoding encoding) {
-  return encoding == format::Encoding::kQ8_0 || encoding == format::Encoding::kQ4_0;
+  return encoding == format::Encoding::kQ8_0 || encoding == format::Encoding::kQ4_0 ||
+         encoding == format::Encoding::kF8E4M3;
 }
 
 }  // namespace
@@ -61,6 +62,7 @@ std::optional<format::Encoding> KvCacheEncodingOf(std::string_view name) {
   if (name == "f16") return format::Encoding::kF16;
   if (name == "q8_0") return format::Encoding::kQ8_0;
   if (name == "q4_0") return format::Encoding::kQ4_0;
+  if (name == "fp8") return format::Encoding::kF8E4M3;
   return std::nullopt;
 }
 
@@ -72,6 +74,8 @@ std::string_view KvCacheEncodingName(format::Encoding encoding) {
       return "q8_0";
     case format::Encoding::kQ4_0:
       return "q4_0";
+    case format::Encoding::kF8E4M3:
+      return "fp8";
     default:
       return {};
   }
@@ -284,7 +288,8 @@ spec::ModelSpec WithoutKvCacheEncoding(const spec::ModelSpec& model) {
       std::erase_if(component.params, [](const spec::Param& p) {
         if (p.name == "state_encoding") return true;
         return p.name == "kv_encoding" && (p.value == spec::ParamValue(std::string("q8_0")) ||
-                                           p.value == spec::ParamValue(std::string("q4_0")));
+                                           p.value == spec::ParamValue(std::string("q4_0")) ||
+                                           p.value == spec::ParamValue(std::string("fp8")));
       });
     });
   return source;

@@ -1418,7 +1418,7 @@ class Validator {
 };
 
 constexpr std::array<std::string_view, 3> kWaveForms = {"auto", "speculative", "plain"};
-constexpr std::array<std::string_view, 3> kKvCacheEncodings = {"f16", "q8_0", "q4_0"};
+constexpr std::array<std::string_view, 4> kKvCacheEncodings = {"f16", "q8_0", "q4_0", "fp8"};
 constexpr std::array<std::string_view, 3> kRecurrentStateEncodings = {"f32", "f16", "q16_0"};
 constexpr std::array<std::string_view, 3> kFp4ActivationEncodings = {"q8_1", "fp4", "mxfp8"};
 constexpr std::array<std::string_view, 2> kFp8ActivationEncodings = {"fp8", "bf16"};
@@ -1468,8 +1468,9 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
     {.key = "kv_cache_encoding",
      .type = ModelKeyType::kChoice,
      .choices = kKvCacheEncodings,
-     .summary = "KV state encoding; Q8_0 is lossy and requires supported dense attention; "
-                "Q4_0 parses but refuses at model setup until its quality gate passes"},
+     .summary = "KV state encoding; Q8_0 and FP8 (OCP E4M3) are opt-in lossy encodings "
+                "requiring supported dense attention; Q4_0 parses but refuses at model setup until "
+                "its quality gate passes"},
     {.key = "recurrent_state_encoding",
      .type = ModelKeyType::kChoice,
      .choices = kRecurrentStateEncodings,

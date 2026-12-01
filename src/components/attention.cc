@@ -256,7 +256,7 @@ constexpr std::array<ParamSpec, kCommon + N> WithCommon(const std::array<ParamSp
   return out;
 }
 
-constexpr std::array<std::string_view, 3> kKvEncodings{"f16", "q8_0", "q4_0"};
+constexpr std::array<std::string_view, 4> kKvEncodings{"f16", "q8_0", "q4_0", "fp8"};
 // A block drafter's cache (DFlash2's): its target's steps write its K and V
 // from its injection (embedding.inject), a ring of `cells` cells by
 // position, and its own steps' rows see every row of their block. The
@@ -563,6 +563,8 @@ Dims DimsOf(const Instance& in) {
     kv_enc = Encoding::kQ8_0;
   } else if (enc_name == "q4_0") {
     kv_enc = Encoding::kQ4_0;
+  } else if (enc_name == "fp8") {
+    kv_enc = Encoding::kF8E4M3;
   }
   const bool parallel = !borrowed && p.Flag("parallel");
   const bool longrope = !borrowed && p.Flag("longrope");
@@ -714,6 +716,11 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.stateless && quantized_kv) {
     return std::unexpected("stateless attention does not use quantized KV state");
   }
+  if (d.kv_encoding == Encoding::kF8E4M3 &&
+      (d.kd != d.vd || (d.kd != 64 && d.kd != 128 && d.kd != 256 && d.kd != 512) ||
+       d.explicit_scores))
+    return std::unexpected(
+        "FP8 KV requires owned D64/D128/D256/D512 attention, equal K/V, and no explicit scores");
   if (d.kv_encoding == Encoding::kQ8_0 &&
       (d.kd != d.vd || (d.kd != 64 && d.kd != 128 && d.kd != 256 && d.kd != 512) ||
        d.explicit_scores || (d.kd != 128 && d.kd != 256 && d.softcap != 0.0F)))
@@ -1952,7 +1959,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // tensor-core and owner kernels, as llama.cpp's own selector does past
     // two rows); one row (decode, or a row-invariant verify's rows) reads
     // the blocks directly with the vector kernel (KVQ4, debugging round 2).
-    const bool decode_f16 = d.kv_encoding == Encoding::kQ4_0 && seg.rows > 1 && !row_by_row;
+    const bool decode_f16 = (d.kv_encoding == Encoding::kQ4_0 ||
+                             d.kv_encoding == Encoding::kF8E4M3) &&
+                            seg.rows > 1 && !row_by_row;
     const ir::TensorId keys =
         EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false, first, decode_f16);
     const ir::TensorId values =
@@ -2168,7 +2177,8 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
 std::expected<void, std::string> Reference(RefIO& io) {
   const Instance& in = *io.instance;
   const Dims d = DimsOf(in);
-  if (!d.stateless && d.kv_encoding != Encoding::kF16 && io.store_row == nullptr)
+  if (!d.stateless && (d.kv_encoding == Encoding::kQ8_0 || d.kv_encoding == Encoding::kQ4_0) &&
+      io.store_row == nullptr)
     return std::unexpected("quantized reference state requires the block row codec");
   const std::uint64_t width = d.width;
   const std::uint64_t rows = io.rows();

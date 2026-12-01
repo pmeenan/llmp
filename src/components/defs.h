@@ -359,10 +359,30 @@ inline double RoundF16(double x) {
   return s != 0 ? -v : v;
 }
 
+// An OCP FP8 E4M3 value nearest to `x` (ties to even; finite saturation to ±448).
+inline double RoundF8E4M3(double x) {
+  const auto f = static_cast<float>(x);
+  if (std::isnan(f)) return NAN;
+  const bool neg = std::signbit(f);
+  const double ax = std::fabs(static_cast<double>(f));
+  if (ax >= 448.0) return neg ? -448.0 : 448.0;
+  double v = 0.0;
+  if (ax < std::ldexp(1.0, -6)) {
+    v = std::ldexp(std::nearbyint(ax * 512.0), -9);
+  } else {
+    int exp = 0;
+    const double frac = std::frexp(ax, &exp);
+    v = std::ldexp(std::nearbyint(frac * 16.0), exp - 4);
+    if (v > 448.0) v = 448.0;
+  }
+  return neg ? -v : v;
+}
+
 // A value stored in a state encoding and read back.
 inline double Stored(format::Encoding e, double x) {
   if (e == format::Encoding::kF16) return RoundF16(x);
   if (e == format::Encoding::kF32) return static_cast<double>(static_cast<float>(x));
+  if (e == format::Encoding::kF8E4M3) return RoundF8E4M3(x);
   return x;
 }
 

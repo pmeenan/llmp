@@ -109,6 +109,17 @@ std::vector<Region> AssignLanes(std::vector<Selected>& steps, const LaneTags& ta
       regions.push_back(span);
     }
   }
+  // Prune degenerate regions with fewer than two distinct lanes (e.g. every
+  // secondary-lane step stayed on lane 0 via `on_stream`, or only one branch
+  // survived lowering): keeping them would emit empty fork/join events and
+  // extend activation lifetimes across the span with no concurrency.
+  std::erase_if(regions, [&](const Region& span) {
+    std::uint32_t lane_mask = 0;
+    for (std::uint32_t s = span.first; s <= span.last; ++s) {
+      lane_mask |= (std::uint32_t{1} << steps[s].lane);
+    }
+    return (lane_mask & (lane_mask - 1)) == 0;
+  });
   // A lane step outside every region would have no fork or join.
   std::size_t r = 0;
   for (std::size_t s = 0; s < steps.size(); ++s) {

@@ -346,20 +346,26 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::Outputs ran = b.Fused(
         ir::FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
                                             rows_of(gate, s, 2), rows_of(dt_heads, s, 2), state});
+    const bool tag_post_scan = one && f.stream_needed && !seg_verify;
+    const std::uint8_t prev_branch = b.branch();
     if (!seg_verify) {
+      if (tag_post_scan) b.SetBranch(2);
       const ir::TensorId recurrent =
           b.Reshape(ran[1], Shape({d.state_size * d.head_dim * d.heads, 1}));
       b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
     }
 
     // Skip connection: ran[0] + x_ssm * d
+    if (tag_post_scan) b.SetBranch(1);
     const ir::TensorId d_head = b.Reshape(w(kD), Shape({1, d.heads, 1, 1}));
     const ir::TensorId with_skip = b.Add(ran[0], b.Mul(x_ssm, d_head));
     outputs.push_back(with_skip);
     b.SetJoined();
+    if (!tag_post_scan) b.SetBranch(prev_branch);
   }
 
   if (!f.stream_needed) return FragmentOut{.stream = x};
+  const bool tagged_out = one && !verify && segments[0].origin_phase != planner::Phase::kVerify;
   ir::TensorId out = outputs.front();
   for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
 
@@ -375,6 +381,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   const ir::TensorId normed = b.Mul(normed_unscaled, w(kNorm));
   ir::TensorId projected = b.MatMul(w(kOutput), normed);
+  if (tagged_out) b.SetBranch(0);
 
   if (d.placement == "sandwich") {
     projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));

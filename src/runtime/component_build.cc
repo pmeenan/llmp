@@ -1093,6 +1093,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         std::ranges::any_of(hold->spec.stages, [](const spec::Stage& stage) {
           return std::ranges::any_of(stage.layers, [](const spec::Layer& layer) {
             return std::ranges::any_of(layer.components, [](const spec::ComponentRef& c) {
+              if (c.kind == "attention.mamba2" || c.kind == "attention.gdn" ||
+                  c.kind == "residual.ple") {
+                return true;
+              }
               if (c.kind != "ffn.moe") return false;
               const spec::Param* hidden = c.Find("hidden");
               return hidden != nullptr && std::holds_alternative<std::int64_t>(hidden->value) &&

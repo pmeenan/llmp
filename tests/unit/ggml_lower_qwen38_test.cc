@@ -4711,3 +4711,135 @@ TEST(GgmlLowerQwen38Test, MoeWithSharedExpertAssignsDualStreamRegionAtSmallRows)
     EXPECT_TRUE(saw_join_after_region);
   }
 }
+
+TEST(GgmlLowerQwen38Test, AssignLanesPrunesDegenerateSingleLaneRegions) {
+  const ex::Registry registry = PlanningRegistry();
+  const Import& im = ImportOf(fx::Form::kGguf);
+  const sp::ModelSpec& spec = *im.spec;
+  const std::vector<std::span<const co::BoundTensor>> tables{im.source.tensors};
+  const std::vector<const md::StateLayoutDerived*> stages{&im.layouts.front()};
+  const pl::StepShape shape{
+      .stage = 0,
+      .phase = pl::Phase::kDecode,
+      .segments = {{.slot = 0, .rows = 1, .past = 16, .read_cells = 256, .outputs = 1, .want_head = true}},
+  };
+  auto step = co::BuildStep(spec, 0, shape,
+                            {.tensors = tables.at(0),
+                             .state = &im.layouts.front(),
+                             .stages = stages,
+                             .artifacts = tables},
+                            {.narrow = !pl::Disabled(im.policy, "narrow_final")});
+  ASSERT_TRUE(step.has_value()) << step.error();
+
+  pl::LaneTags tags;
+  std::uint32_t region = 0;
+  bool in_branch = false;
+  std::uint16_t last_comp = co::kFrameworkComponent;
+  for (std::uint32_t i = 0; i < step->graph.nodes().size(); ++i) {
+    const auto& node = step->graph.nodes()[i];
+    if (node.component != co::kFrameworkComponent && node.batch == ir::Batch::kJoined &&
+        node.branch != 0) {
+      if (!in_branch || node.component != last_comp) {
+        ++region;
+        in_branch = true;
+        last_comp = node.component;
+      }
+      tags.emplace_back(ir::NodeId{i},
+                        pl::LaneTag{.lane = node.branch == 1 ? std::uint8_t{0} : std::uint8_t{1},
+                                    .region = region});
+    } else if (!ir::IsLeaf(node.key.op) && node.batch == ir::Batch::kJoined && node.branch == 0) {
+      in_branch = false;
+    }
+  }
+  ASSERT_FALSE(tags.empty());
+  std::vector<ir::TensorId> staged;
+  for (const co::StepInput& in : step->inputs) {
+    if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
+  }
+  // Force every implementation onto stream 0: AssignLanes must prune all
+  // degenerate single-lane regions instead of emitting empty fork/join spans.
+  pl::PlanOptions opts{.capturable = true,
+                       .staged = staged,
+                       .lanes = std::move(tags),
+                       .on_stream = [](std::string_view) { return true; },
+                       .written = &kg::WrittenBytes,
+                       .within = &kg::WithinRoot,
+                       .shape = &shape};
+  auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), im.policy, std::move(opts));
+  ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+  EXPECT_TRUE(plan->regions.empty());
+  for (const auto& s : plan->steps) {
+    EXPECT_EQ(s.lane, 0U);
+  }
+}
+
+// ComponentStepSource gates branch overlap to decode/verify/draft with rows <= 16
+// (kMaxBranchOverlapRows). This test verifies that AssignLanes + LaneSafe GEMM
+// templates can still form a dual-stream region when explicitly tagged at rows = 32.
+TEST(GgmlLowerQwen38Test, AssignLanesSupportsDualStreamRegionWhenExplicitlyTagged) {
+  const ex::Registry registry = PlanningRegistry();
+  const Import& im = ImportOf(fx::Form::kGguf);
+  const sp::ModelSpec& spec = *im.spec;
+  const std::vector<std::span<const co::BoundTensor>> tables{im.source.tensors};
+  const std::vector<const md::StateLayoutDerived*> stages{&im.layouts.front()};
+  const pl::StepShape shape{
+      .stage = 0,
+      .phase = pl::Phase::kPrefill,
+      .segments = {{.slot = 0, .rows = 32, .past = 0, .read_cells = 256, .outputs = 1, .want_head = true}},
+  };
+  auto step = co::BuildStep(spec, 0, shape,
+                            {.tensors = tables.at(0),
+                             .state = &im.layouts.front(),
+                             .stages = stages,
+                             .artifacts = tables},
+                            {.narrow = !pl::Disabled(im.policy, "narrow_final")});
+  ASSERT_TRUE(step.has_value()) << step.error();
+
+  pl::LaneTags tags;
+  std::uint32_t region = 0;
+  bool in_branch = false;
+  std::uint16_t last_comp = co::kFrameworkComponent;
+  for (std::uint32_t i = 0; i < step->graph.nodes().size(); ++i) {
+    const auto& node = step->graph.nodes()[i];
+    if (node.component != co::kFrameworkComponent &&
+        (node.batch == ir::Batch::kJoined || shape.segments.size() == 1) && node.branch != 0) {
+      if (!in_branch || node.component != last_comp) {
+        ++region;
+        in_branch = true;
+        last_comp = node.component;
+      }
+      tags.emplace_back(ir::NodeId{i},
+                        pl::LaneTag{.lane = node.branch == 1 ? std::uint8_t{0} : std::uint8_t{1},
+                                    .region = region});
+    } else if (!ir::IsLeaf(node.key.op) &&
+               (node.batch == ir::Batch::kJoined || shape.segments.size() == 1) &&
+               node.branch == 0) {
+      in_branch = false;
+    }
+  }
+  ASSERT_FALSE(tags.empty());
+  std::vector<ir::TensorId> staged;
+  for (const co::StepInput& in : step->inputs) {
+    if (in.kind != co::InputKind::kCellPositions) staged.push_back(in.tensor);
+  }
+  pl::PlanOptions opts{.capturable = true,
+                       .staged = staged,
+                       .lanes = std::move(tags),
+                       .written = &kg::WrittenBytes,
+                       .within = &kg::WithinRoot,
+                       .shape = &shape};
+  auto plan = pl::Plan(step->graph.Clone(), registry, Gb10(), im.policy, std::move(opts));
+  ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+  ASSERT_FALSE(plan->regions.empty());
+  bool saw_dual = false;
+  for (const pl::Region& r : plan->regions) {
+    bool has0 = false;
+    bool has1 = false;
+    for (std::uint32_t s = r.first; s <= r.last; ++s) {
+      if (plan->steps[s].lane == 0) has0 = true;
+      if (plan->steps[s].lane == 1) has1 = true;
+    }
+    if (has0 && has1) saw_dual = true;
+  }
+  EXPECT_TRUE(saw_dual);
+}

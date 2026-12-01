@@ -680,7 +680,7 @@ class Runtime final : public SelectedLaunch {
 
 bool StreamBound(const ProductGeometry& geometry) {
   if (const auto* g = std::get_if<SingleGeometry>(&geometry)) {
-    return g->tmpl == Template::kDequantGemm || GemmTemplate(g->tmpl);
+    return g->tmpl == Template::kDequantGemm;
   }
   return false;
 }
@@ -1243,7 +1243,7 @@ class Source final : public SelectedSource {
     if (at == implementations_.end()) return false;
     const auto bound = decode::Bind(*at);
     if (!bound) return false;
-    return bound->tmpl != Template::kDequantGemm && !GemmTemplate(bound->tmpl);
+    return bound->tmpl != Template::kDequantGemm;
   }
   std::uint64_t persistent_bytes() const override { return 0; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }
