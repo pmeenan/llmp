@@ -1761,10 +1761,6 @@ inline constexpr std::uint32_t kGroupedVecWarps = 8;
 template <class D, int Cols, int Outs = 2>
 __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorKernel(const Args a) {
   const std::uint32_t e = blockIdx.y;
-  const Operand w = a.experts[e];
-  if (w.k != a.w.k || w.rows != a.w.rows) {
-    return;  // not an operand of the product's format: its pairs are skipped
-  }
   const std::int32_t lo = __ldg(a.offsets + e);
   const std::int32_t hi = __ldg(a.offsets + e + 1);
   const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
@@ -1774,6 +1770,10 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorKernel(con
       ((blockIdx.x * kGroupedVecWarps) + (threadIdx.x >> 5U)) * static_cast<std::uint32_t>(Outs);
   if (begin >= end || n0 >= a.outputs) {
     return;
+  }
+  const Operand w = a.experts[e];
+  if (w.k != a.w.k || w.rows != a.w.rows) {
+    return;  // not an operand of the product's format: its pairs are skipped
   }
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t segs = w.k / kSegment;
@@ -1867,11 +1867,6 @@ constexpr bool SupportedGroupedGlu(std::uint8_t glu) {
 template <class D, int Cols, int kGluMode = -1>
 __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(const Args a) {
   const std::uint32_t e = blockIdx.y;
-  const Operand w = a.experts[e];
-  const Operand w2 = a.experts2[e];
-  if (w.k != a.w.k || w.rows != a.w.rows || w2.k != a.w2.k || w2.rows != a.w2.rows) {
-    return;
-  }
   const std::int32_t lo = __ldg(a.offsets + e);
   const std::int32_t hi = __ldg(a.offsets + e + 1);
   const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
@@ -1879,6 +1874,11 @@ __global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(
       hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
   const std::uint32_t n = (blockIdx.x * kGroupedVecWarps) + (threadIdx.x >> 5U);
   if (begin >= end || n >= a.outputs) {
+    return;
+  }
+  const Operand w = a.experts[e];
+  const Operand w2 = a.experts2[e];
+  if (w.k != a.w.k || w.rows != a.w.rows || w2.k != a.w2.k || w2.rows != a.w2.rows) {
     return;
   }
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -2326,6 +2326,14 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t n0 = blockIdx.x * (kGlu ? kPipeN / 2 : kPipeN);
   const std::uint32_t e = blockIdx.y;
+  const std::int32_t lo = __ldg(a.offsets + e);
+  const std::int32_t hi = __ldg(a.offsets + e + 1);
+  const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
+  const std::uint32_t end =
+      hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
+  if (begin + (blockIdx.z * BM) >= end) {
+    return;
+  }
   const Operand w = a.experts[e];
   if (w.k != a.w.k || w.rows != a.w.rows) {
     return;  // not an operand of the product's format: its pairs are skipped
@@ -2335,11 +2343,6 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
     w2 = a.experts2[e];
     if (w2.k != a.w2.k || w2.rows != a.w2.rows) return;
   }
-  const std::int32_t lo = __ldg(a.offsets + e);
-  const std::int32_t hi = __ldg(a.offsets + e + 1);
-  const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
-  const std::uint32_t end =
-      hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
   const std::uint32_t segs = w.k / kSegment;
   const std::uint32_t steps = (w.k + kTileK - 1) / kTileK;
 

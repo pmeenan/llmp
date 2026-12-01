@@ -96,6 +96,12 @@ constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
   // MXFP8 routed experts (both split and scale_atoms) at 1 to 4 decode tokens:
   // warp-per-row F32 vector kernel avoids 16-row BF16 MMA tile padding.
   if (decoder == DecoderId::kMxfp8Split || decoder == DecoderId::kMxfp8Atoms) return 4U;
+  // NVFP4 routed experts (both split and scale_atoms) at 1 to 4 decode tokens:
+  // dedicated Nvfp4GroupedVectorKernel avoids 16-row MMA padding and early-exits
+  // empty experts before touching the Operand table.
+  if ((decoder == DecoderId::kNvfp4Split || decoder == DecoderId::kNvfp4Atoms) && k >= 64U &&
+      (k % 64U) == 0U)
+    return 4U;
   return 0U;
 }
 

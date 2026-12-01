@@ -752,6 +752,182 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
 #endif
 }
 
+// High-bandwidth grouped vector decode for NVFP4 (split and scale_atoms) at
+// 1..4 decode tokens: early-exits empty experts before loading a.experts[e],
+// processes 4 output rows per warp (32 rows/CTA = 1 CUTLASS scale-atom tile),
+// hoists scale-row pointers out of the K loop, and double-buffers streaming
+// evict-first code loads (LoadStream64) with hardware E2M1/E4M3 decode.
+inline constexpr std::uint32_t kNvGVecWarps = 8;
+inline constexpr int kNvGVecOuts = 4;
+
+template <bool kAtoms, int Cols>
+__global__ void __launch_bounds__(kNvGVecWarps * 32, Cols <= 2 ? 3 : 2)
+    Nvfp4GroupedVectorKernel(const Args a) {
+  const std::uint32_t e = blockIdx.y;
+  const std::int32_t lo = __ldg(a.offsets + e);
+  const std::int32_t hi = __ldg(a.offsets + e + 1);
+  const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
+  const std::uint32_t end =
+      hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
+  const std::uint32_t n0 = ((blockIdx.x * kNvGVecWarps) + (threadIdx.x >> 5U)) *
+                           static_cast<std::uint32_t>(kNvGVecOuts);
+  if (begin >= end || n0 >= a.outputs) {
+    return;
+  }
+  const Operand w = a.experts[e];
+  if (w.k != a.w.k || w.rows != a.w.rows) {
+    return;
+  }
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t segs = w.k / kSegment;
+  const std::uint32_t k_blocks = w.k / kNvfp4Block;
+  constexpr std::uint64_t kScaleStep = kAtoms ? 4096ULL : 32ULL;
+
+  const std::uint8_t* wdata[kNvGVecOuts];
+  const std::uint8_t* wscale0[kNvGVecOuts];
+  float rscale[kNvGVecOuts];
+#pragma unroll
+  for (int o = 0; o < kNvGVecOuts; ++o) {
+    const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
+    const std::uint32_t r = a.first + (n < a.outputs ? n : (a.outputs - 1U));
+    wdata[o] = w.data + (static_cast<std::uint64_t>(r) * w.row_bytes);
+    wscale0[o] =
+        kAtoms ? (w.scales + AtomOffset(r, lane, k_blocks))
+               : (w.scales + (static_cast<std::uint64_t>(r) * k_blocks) + lane);
+    rscale[o] = RowScale(w, r);
+  }
+
+  for (std::uint32_t m0 = begin; m0 < end; m0 += static_cast<std::uint32_t>(Cols)) {
+    const float* xp[Cols];
+    bool live[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
+      const std::int32_t pr = m < end ? __ldg(a.pair_rows + m) : -1;
+      live[t] = pr >= 0 && static_cast<std::uint32_t>(pr) < a.x_rows;
+      xp[t] = live[t] ? a.x + (static_cast<std::uint64_t>(pr) * a.x_stride) : a.x;
+    }
+    float acc[kNvGVecOuts][Cols];
+#pragma unroll
+    for (int o = 0; o < kNvGVecOuts; ++o) {
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) acc[o][t] = 0.0f;
+    }
+
+    const std::uint8_t* ws[kNvGVecOuts];
+#pragma unroll
+    for (int o = 0; o < kNvGVecOuts; ++o) ws[o] = wscale0[o];
+
+    auto load_seg = [&](std::uint32_t seg, uint2 (&out_c)[kNvGVecOuts], std::uint32_t& out_sp) {
+      out_sp = 0U;
+#pragma unroll
+      for (int o = 0; o < kNvGVecOuts; ++o) {
+        out_c[o] = LoadStream64(wdata[o] + (seg * 8U));
+        const std::uint32_t sb = Byte(ws[o]);
+        ws[o] += kScaleStep;
+        out_sp |= sb << (8 * o);
+      }
+    };
+
+    if (lane < segs) {
+      uint2 cur_c[kNvGVecOuts];
+      std::uint32_t cur_sp = 0U;
+      load_seg(lane, cur_c, cur_sp);
+      for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
+        uint2 nxt_c[kNvGVecOuts];
+        std::uint32_t nxt_sp = 0U;
+        const std::uint32_t seg_next = seg + 32U;
+        if (seg_next < segs) {
+          load_seg(seg_next, nxt_c, nxt_sp);
+        }
+#if defined(LLMP_PRECISION_E2M1_CVT)
+        __half2 sc[kNvGVecOuts];
+#pragma unroll
+        for (int o = 0; o < kNvGVecOuts; ++o) {
+          sc[o] = Ue4m3Half2((cur_sp >> (8 * o)) & 0xFFU);
+        }
+#else
+        float sc[kNvGVecOuts];
+#pragma unroll
+        for (int o = 0; o < kNvGVecOuts; ++o) {
+          sc[o] = Ue4m3((cur_sp >> (8 * o)) & 0xFFU);
+        }
+#endif
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          float4 xv[Cols];
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (live[t]) {
+              xv[t] = __ldg(reinterpret_cast<const float4*>(xp[t] + (seg * kSegment)) + q);
+            }
+          }
+#pragma unroll
+          for (int o = 0; o < kNvGVecOuts; ++o) {
+            const std::uint32_t word = (q < 2) ? cur_c[o].x : cur_c[o].y;
+            const std::uint32_t b0 = (word >> (16 * (q & 1))) & 0xFFU;
+            const std::uint32_t b1 = (word >> ((16 * (q & 1)) + 8)) & 0xFFU;
+#if defined(LLMP_PRECISION_E2M1_CVT)
+            const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc[o]));
+            const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc[o]));
+            const float w0 = f0.x, w1 = f0.y, w2 = f1.x, w3 = f1.y;
+#else
+            const float w0 = E2m1(b0 & 15U) * sc[o];
+            const float w1 = E2m1(b0 >> 4U) * sc[o];
+            const float w2 = E2m1(b1 & 15U) * sc[o];
+            const float w3 = E2m1(b1 >> 4U) * sc[o];
+#endif
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (live[t]) {
+                float s = acc[o][t];
+                s = fmaf(w0, xv[t].x, s);
+                s = fmaf(w1, xv[t].y, s);
+                s = fmaf(w2, xv[t].z, s);
+                s = fmaf(w3, xv[t].w, s);
+                acc[o][t] = s;
+              }
+            }
+          }
+        }
+        if (seg_next < segs) {
+#pragma unroll
+          for (int o = 0; o < kNvGVecOuts; ++o) cur_c[o] = nxt_c[o];
+          cur_sp = nxt_sp;
+        }
+      }
+    }
+
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if (!live[t]) continue;
+      const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
+      std::uint32_t out = m;
+      if (a.pair_out != nullptr) {
+        const std::int32_t po = __ldg(a.pair_out + m);
+        if (po < 0) continue;
+        out = static_cast<std::uint32_t>(po);
+      }
+#pragma unroll
+      for (int o = 0; o < kNvGVecOuts; ++o) {
+        const float s = WarpSum(acc[o][t]);
+        const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
+        if (lane == 0 && out < a.y_rows && n < a.outputs) {
+          a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = s * rscale[o];
+        }
+      }
+    }
+  }
+}
+
+template <bool kAtoms, int Cols>
+Status LaunchNvfp4GroupedVectorForm(const Args& a, cudaStream_t s) {
+  const dim3 grid(Blocks(a.outputs, kNvGVecWarps * static_cast<std::uint32_t>(kNvGVecOuts)),
+                  a.experts_count);
+  Nvfp4GroupedVectorKernel<kAtoms, Cols><<<grid, kNvGVecWarps * 32, 0, s>>>(a);
+  return Launched("llmp.decode.grouped");
+}
+
 template <bool kAtoms, bool kBf16In, bool kBf16Out, Nvfp4Epilogue kEpilogue>
 void LaunchNvfp4GroupedPipeInst(const Args& a, cudaStream_t s) {
   const bool wide_m = a.pairs >= static_cast<std::uint64_t>(a.experts_count) * 64U;
@@ -803,6 +979,12 @@ Status LaunchNvfp4GroupedImpl(const Args& a, Stream stream) {
       LaunchNvfp4GroupedPipeInst<kAtoms, false, true, Nvfp4Epilogue::kPlain>(a, s);
     }
     return Launched("llmp.decode.grouped");
+  }
+  if (a.rows >= 1 && a.rows <= 4 && (a.w.k % kSegment) == 0 &&
+      (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()))) {
+    if (a.rows == 1) return LaunchNvfp4GroupedVectorForm<kAtoms, 1>(a, s);
+    if (a.rows == 2) return LaunchNvfp4GroupedVectorForm<kAtoms, 2>(a, s);
+    return LaunchNvfp4GroupedVectorForm<kAtoms, 4>(a, s);
   }
   if (a.tile_rows == 64 && (a.w.k % kNvPipeBK) == 0 &&
       !(a.rows >= 1 && a.rows <= 4 &&
