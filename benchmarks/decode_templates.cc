@@ -1051,7 +1051,8 @@ void Q1Pq2(Bench& b) {
         wparts.push_back({PartRole::kData, b.Upload(raw), raw.size()});
         if (sh.glu) uparts.push_back({PartRole::kData, b.Upload(raw), raw.size()});
       }
-      for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}}) {
+      for (const std::int64_t rows :
+           {std::int64_t{1}, std::int64_t{2}, std::int64_t{4}, std::int64_t{8}}) {
         if (!b.RowsEnabled(rows)) continue;
         float* x = b.Upload(Normal(static_cast<std::size_t>(sh.k * rows), 7));
         auto* y = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(sh.n * rows * 4)));

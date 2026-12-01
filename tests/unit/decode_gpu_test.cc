@@ -6421,11 +6421,10 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
       // Exercise outputs in (128, 2048] and > 2048, plus k >= 4096 for the coalesced uint4 smem
       // path + tail chunks in Cols == 1.
       {.k = 256, .n = 300, .first = 8, .outputs = 260, .rows_list = {1, 2, 4}},
-      {.k = 5120, .n = 160, .first = 8, .outputs = 140, .rows_list = {1, 2, 4}},
-      {.k = 256, .n = 2100, .first = 16, .outputs = 2060, .rows_list = {1, 3, 5, 9}},
-      // Exercise Q1_0VectorQ8Kernel<1, 4> (outputs >= 4096) and Q1_0VectorGluQ8Kernel<1, 2>
-      // (outputs >= 2048) with non-multiple-of-4 outputs and K=5120.
-      {.k = 5120, .n = 4112, .first = 8, .outputs = 4097, .rows_list = {1, 2}},
+      {.k = 5120, .n = 160, .first = 8, .outputs = 140, .rows_list = {1, 2, 4, 8}},
+      {.k = 256, .n = 2100, .first = 16, .outputs = 2060, .rows_list = {1, 2, 3, 4, 5, 8, 9}},
+      // Exercise wide outputs with non-multiple-of-32 outputs and K=5120.
+      {.k = 5120, .n = 4112, .first = 8, .outputs = 4097, .rows_list = {1, 2, 4, 8}},
   };
   for (const DecoderId id : {DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
     for (const auto& sc : cases) {
@@ -6435,10 +6434,13 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
       const auto up = Upload(MakeWeight(id, sc.k, sc.n, 1, rng_));
       const Inputs x16 = MakeInputs(16, sc.k, rng_);
       std::vector<float> row0_vec;
-      std::vector<float> row0_vec_batch;
+      std::vector<float> row0_vec_warp;
+      std::vector<float> row0_vec_mma;
       std::vector<float> row0_glu;
-      std::vector<float> row0_glu_batch;
+      std::vector<float> row0_glu_warp;
+      std::vector<float> row0_glu_mma;
       for (const std::uint64_t rows : sc.rows_list) {
+        const bool mma_regime = sc.outputs > 128 && rows >= 5;
         const Buffer y(rows * sc.outputs * sizeof(float));
         const std::uint64_t scratch_bytes = decode::VectorQ8Scratch(sc.k, rows);
         const Buffer scratch(scratch_bytes);
@@ -6459,9 +6461,9 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
         if (rows == 1) {
           row0_vec.assign(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
         } else {
-          if (row0_vec_batch.empty()) {
-            row0_vec_batch.assign(got.begin(),
-                                  got.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
+          auto& ref_batch = mma_regime ? row0_vec_mma : row0_vec_warp;
+          if (ref_batch.empty()) {
+            ref_batch.assign(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {
               const float tol = 1e-4f * std::max(1.0f, std::abs(row0_vec[j]));
               EXPECT_NEAR(got[j], row0_vec[j], tol)
@@ -6469,7 +6471,7 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
             }
           } else {
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {
-              EXPECT_EQ(got[j], row0_vec_batch[j])
+              EXPECT_EQ(got[j], ref_batch[j])
                   << "batch row-invariance vector rows=" << rows << " j=" << j;
             }
           }
@@ -6517,9 +6519,9 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
         if (rows == 1) {
           row0_glu.assign(gotg.begin(), gotg.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
         } else {
-          if (row0_glu_batch.empty()) {
-            row0_glu_batch.assign(gotg.begin(),
-                                  gotg.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
+          auto& ref_glu = mma_regime ? row0_glu_mma : row0_glu_warp;
+          if (ref_glu.empty()) {
+            ref_glu.assign(gotg.begin(), gotg.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {
               const float tol = 1e-3f * std::max(1.0f, std::abs(row0_glu[j]));
               EXPECT_NEAR(gotg[j], row0_glu[j], tol)
@@ -6527,7 +6529,7 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
             }
           } else {
             for (std::uint64_t j = 0; j < sc.outputs; ++j) {
-              EXPECT_EQ(gotg[j], row0_glu_batch[j])
+              EXPECT_EQ(gotg[j], ref_glu[j])
                   << "batch row-invariance glu rows=" << rows << " j=" << j;
             }
           }
