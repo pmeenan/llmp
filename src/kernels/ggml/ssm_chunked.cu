@@ -1524,16 +1524,28 @@ __global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwner
   __shared__ float smem_d;
   __shared__ int smem_is_last;
 
-  // 1. Pre-load producer-independent B/C conv weights and bias before waiting
-  //    on PDL sync so they overlap the upstream projection tail.
+  // 1. Prefetch producer-independent B/C conv weights and bias into L2 before
+  //    waiting on PDL sync so they overlap the upstream projection tail without
+  //    issuing LDG before ACQBULK (RE-069 / pdl_audit.py).
   const int bc_ch = (tid < 128) ? (a.d_inner + (hq * 128) + tid)
                                 : (a.d_inner + (a.qk_heads * 128) + (hq * 128) + (tid - 128));
-  const float4 bw = LoadConvW4(a.conv_w, static_cast<std::int64_t>(bc_ch));
-  const float bbias = a.conv_bias != nullptr ? __ldg(a.conv_bias + bc_ch) : 0.0f;
+  const float* const bw_ptr = a.conv_w + (static_cast<std::int64_t>(bc_ch) * 4);
+  if ((tid & 7) == 0) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(bw_ptr));
+  }
+  if (a.conv_bias != nullptr && (tid & 31) == 0) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(a.conv_bias + bc_ch));
+  }
 
   // Wait for upstream producers (xbc / dt_raw and any prior owner history write)
-  // before reading mutable histories or xbc.
+  // before reading mutable histories or xbc. Avoid __ldg() here so NVCC cannot
+  // hoist LDG.E.CONSTANT above ACQBULK (RE-069).
   ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
+  const float4 bw = ((reinterpret_cast<std::uintptr_t>(bw_ptr) & 15U) == 0U)
+                        ? *reinterpret_cast<const float4*>(bw_ptr)
+                        : make_float4(bw_ptr[0], bw_ptr[1], bw_ptr[2], bw_ptr[3]);
+  const float bbias = a.conv_bias != nullptr ? a.conv_bias[bc_ch] : 0.0f;
   float* bhist = a.histories[o] + (static_cast<std::int64_t>(bc_ch) * 3);
   const float bh0 = bhist[0];
   const float bh1 = bhist[1];

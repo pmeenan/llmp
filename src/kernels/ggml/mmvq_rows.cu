@@ -1615,15 +1615,23 @@ __global__ void __launch_bounds__(kBlockSize)
     for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
   }
 
-  Float16Vec256 u[kOutRows];
+  // Overlap pass-0 weight cache-line prefetch to L2 with predecessor tail
+  // without issuing LDG before PDL wait (RE-069 / pdl_audit.py).
   if (tid < ncols16) {
 #pragma unroll
-    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + tid);
+    for (int r = 0; r < kOutRows; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(x16[r] + tid));
+    }
   }
 #if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
   asm volatile("" : : : "memory");
 #endif
+  Float16Vec256 u[kOutRows];
+  if (tid < ncols16) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + tid);
+  }
 
   // Keep kRows==4 (4x4=16 accumulators + params) <= 128 regs (2+ CTAs/SM):
   // still overlaps pass-0 weight loads before PDL sync without u_nxt doubling.
@@ -1718,15 +1726,21 @@ __global__ void __launch_bounds__(kWarps * 32, (kRows <= 4 ? 4 : 1))
     for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
   }
 
-  Float16Vec256 u[kOutRows];
   if (lane < ncols16) {
 #pragma unroll
-    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + lane);
+    for (int r = 0; r < kOutRows; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(x16[r] + lane));
+    }
   }
 #if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
   asm volatile("" : : : "memory");
 #endif
+  Float16Vec256 u[kOutRows];
+  if (lane < ncols16) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + lane);
+  }
 
   if constexpr (kRows <= 4) {
     for (int col16 = lane; col16 < ncols16; col16 += 32) {
@@ -2018,6 +2032,16 @@ __global__ void __launch_bounds__(kBlockSize, kBlockSize == 256 ? 2 : 4)
     for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
   }
 
+  if (tid < ncols8) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(x8[r] + static_cast<std::int64_t>(tid) * 8));
+    }
+  }
+#if __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+  asm volatile("" : : : "memory");
+#endif
   Float16Vec256 u[kOutRows];
   if (tid < ncols8) {
 #pragma unroll
@@ -2025,10 +2049,6 @@ __global__ void __launch_bounds__(kBlockSize, kBlockSize == 256 ? 2 : 4)
       u[r] = LoadFloat32Vec256<kAligned32>(x8[r] + static_cast<std::int64_t>(tid) * 8);
     }
   }
-#if __CUDA_ARCH__ >= 900
-  cudaGridDependencySynchronize();
-  asm volatile("" : : : "memory");
-#endif
 
   if constexpr (kOutRows == 1 || (kOutRows == 2 && kRows <= 4 && kBlockSize <= 128)) {
     for (int col8 = tid; col8 < ncols8; col8 += kBlockSize) {
@@ -2259,15 +2279,23 @@ __global__ void __launch_bounds__(kBlockSize)
     for (int j = 0; j < kRows; ++j) sum[r][j] = 0.0F;
   }
 
-  Float16Vec256 u[kOutRows];
+  // Overlap pass-0 weight cache-line prefetch to L2 with predecessor tail
+  // without issuing LDG before PDL wait (RE-069 / pdl_audit.py).
   if (tid < ncols16) {
 #pragma unroll
-    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + tid);
+    for (int r = 0; r < kOutRows; ++r) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(x16[r] + tid));
+    }
   }
 #if __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
   asm volatile("" : : : "memory");
 #endif
+  Float16Vec256 u[kOutRows];
+  if (tid < ncols16) {
+#pragma unroll
+    for (int r = 0; r < kOutRows; ++r) u[r] = LoadFloat16Vec256(x16[r] + tid);
+  }
 
   // Keep kRows==4 (4x4=16 accumulators + params) <= 128 regs (2+ CTAs/SM):
   // still overlaps pass-0 weight loads before PDL sync without u_nxt doubling.

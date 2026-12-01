@@ -500,14 +500,13 @@ __global__ void __launch_bounds__(256)
   const auto* w4 = reinterpret_cast<const float4*>(weight);
   auto* dst4 = reinterpret_cast<float4*>(dst + (row * width));
 
-  float4 wv[kHasWeight ? kVpt : 1];
   if constexpr (kHasWeight) {
-    if (preload_weight) {
+    if (preload_weight && (tid & 7) == 0) {
 #pragma unroll
       for (int k = 0; k < kVpt; ++k) {
         const int i = tid + (k * 256);
         if (i < n4) {
-          wv[k] = w4[i];
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(w4 + i));
         }
       }
     }
@@ -517,6 +516,7 @@ __global__ void __launch_bounds__(256)
 
   ggml_cuda_pdl_sync();
 
+  float4 wv[kHasWeight ? kVpt : 1];
   float4 xv[kVpt];
   float ss = 0.0f;
 #pragma unroll
@@ -526,9 +526,7 @@ __global__ void __launch_bounds__(256)
       const float4 v = x4[i];
       xv[k] = v;
       if constexpr (kHasWeight) {
-        if (!preload_weight) {
-          wv[k] = w4[i];
-        }
+        wv[k] = w4[i];
       }
       ss = fmaf(v.x, v.x, ss);
       ss = fmaf(v.y, v.y, ss);
@@ -588,19 +586,19 @@ __global__ void __launch_bounds__(256)
   auto* h4 = reinterpret_cast<float4*>(add_dst + (row * width));
   auto* m4 = reinterpret_cast<float4*>(mul_dst + (row * width));
 
-  float4 wv[kVpt];
-  if (preload_weight) {
+  if (preload_weight && (tid & 7) == 0) {
 #pragma unroll
     for (int k = 0; k < kVpt; ++k) {
       const int i = tid + (k * 256);
       if (i < n4) {
-        wv[k] = w4[i];
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(w4 + i));
       }
     }
   }
 
   ggml_cuda_pdl_sync();
 
+  float4 wv[kVpt];
   float4 hv[kVpt];
   float ss = 0.0f;
 #pragma unroll
@@ -609,9 +607,7 @@ __global__ void __launch_bounds__(256)
     if (i < n4) {
       const float4 av = a4[i];
       const float4 bv = b4[i];
-      if (!preload_weight) {
-        wv[k] = w4[i];
-      }
+      wv[k] = w4[i];
       const float4 h = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
       hv[k] = h;
       h4[i] = h;
