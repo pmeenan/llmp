@@ -6745,8 +6745,8 @@ constexpr std::array<std::string_view, 2> kDsv4LidMaskSteps = {kDsv4LidTopKName,
 constexpr std::array<std::string_view, 3> kDsv4HcPreSteps = {kDsv4HcMixName, kDsv4HcPreName,
                                                              kContName};
 constexpr std::string_view kMulMatIdNvfp4Name = "ggml.mul_mat_id.nvfp4";
-constexpr std::array<std::string_view, 3> kMulMatIdSteps = {kMulMatIdVecQ, kMulMatIdQ,
-                                                            kMulMatIdVecQRows};
+constexpr std::array<std::string_view, 4> kMulMatIdSteps = {
+    kMulMatIdVecQ, kMulMatIdQ, kMulMatIdVecQRows, kMulMatIdQCompact};
 constexpr std::string_view kAttentionGroup = "ggml.flash_attn_ext";
 constexpr std::string_view kMulMatIdGroup = "ggml.mul_mat_id";
 constexpr std::string_view kBuilt = "; selectable for the build's SASS architectures";
