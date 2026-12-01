@@ -5660,11 +5660,25 @@ re-check and deferring `cross-asan`/`cross-tsan` and remaining minor items to
 M3.7/M4 so the ~1,000 unpushed commits can go through human review).
 
 ### Landed in M3.5 closeout
-- **D-142 LLM Performance Qualification (`3a4bc837`, `4e534768`, `f51d0b3d`):**
-  86/91 `kQualified`, 0 `kUnresolved`, 0 `kUnmeasured`, 5 `kSlower` with
-  explicit owner-pass closeout exceptions mapped to M3.7 W1/W3/W6
-  (`qwen3.8-flash-next-mlx`, `nemotron-3-super-120b-a12b-nvfp4`,
-  `nemotron-3.5-lightning-30b-a3b-nvfp4`, `qwen3.8-flash-next-modelopt` + MTP).
+- **D-142 Performance Qualification (`3a4bc837`, `4e534768`, `f51d0b3d`; reconciled in M3.5 review RV-4):**
+  **87/101 `kQualified`, 9 `kSlower`, 5 `kUnmeasured`** across all four approval
+  tables in `src/runtime/approvals.cc`:
+  - `kApprovals` (LLMs & `embeddinggemma-2`): **67/75 `kQualified`, 8 `kSlower`, 0 `kUnmeasured`**
+    (5 explicit owner-pass closeout exceptions mapped to M3.7 W1/W3/W6:
+    `qwen3.8-flash-next-mlx`, `nemotron-3-super-120b-a12b-nvfp4`,
+    `nemotron-3.5-lightning-30b-a3b-nvfp4`, `qwen3.8-flash-next-modelopt`,
+    `qwen3.8-flash-next-modelopt-mtp-mia47172`; plus 3 code-comment-only flips
+    reverted to `kSlower` in RV-4 pending recorded `n>=3` ABBA reports under
+    `docs/`: `mtp-gemma-4-26b-a4b-it`, `mtp-gemma-4-31b-it`,
+    `qwen2.5-0.5b-instruct-exl3-4.0bpw`).
+  - `kImageApprovals` (Image): **2/2 `kQualified`, 0 `kSlower`, 0 `kUnmeasured`**.
+  - `kEncoderApprovals` (Encoders): **11/16 `kQualified`, 0 `kSlower`, 5 `kUnmeasured`**
+    (`gemma-4-26b-a4b-it-qat-vision-bf16`, `gemma-4-26b-a4b-it-qat-google-vision`,
+    `gemma-4-31b-it-qat-vision-bf16`, `gemma-4-31b-it-qat-google-vision`,
+    `inkling2-mini-vision-bf16`).
+  - `kSpeechApprovals` (Speech): **7/8 `kQualified`, 1 `kSlower`, 0 `kUnmeasured`**
+    (`qwen3-tts-12hz-1.7b-base`, `c2_wall_s 0.9425×` due to missing speech HTTP
+    micro-batch coalesce for large base64 `reference_audio`).
 - **All 10 `C8` pipelines (`3480c8a0`–`33241dd0`):** 4 remaining Qwen3-TTS
   12Hz variants, `inkling2-mini-vision-bf16` VLM chat, `Ming-Image-0.1-Design`
   1..16-image batching + RGBA, Clef/Clef-Flash 44/44 GGUF vision+text cells,
@@ -5700,6 +5714,19 @@ M3.7/M4 so the ~1,000 unpushed commits can go through human review).
     Sparks.
 
 ### Carried to M3.7 / M4 (known, non-blocking)
+- **9 `kSlower` entries** in `src/runtime/approvals.cc`: the 5 owner-pass
+  closeout exceptions (`qwen3.8-flash-next-mlx`,
+  `nemotron-3-super-120b-a12b-nvfp4`, `nemotron-3.5-lightning-30b-a3b-nvfp4`,
+  `qwen3.8-flash-next-modelopt`, `qwen3.8-flash-next-modelopt-mtp-mia47172`),
+  `qwen3-tts-12hz-1.7b-base` (`c2_wall_s 0.9425×`), and the 3 RV-4 reverted
+  entries (`mtp-gemma-4-26b-a4b-it`, `mtp-gemma-4-31b-it`,
+  `qwen2.5-0.5b-instruct-exl3-4.0bpw`) awaiting recorded `n>=3` ABBA reports
+  under `docs/`.
+- **5 `kUnmeasured` encoder entries** (`gemma-4-26b-a4b-it-qat-vision-bf16`,
+  `gemma-4-26b-a4b-it-qat-google-vision`, `gemma-4-31b-it-qat-vision-bf16`,
+  `gemma-4-31b-it-qat-google-vision`, `inkling2-mini-vision-bf16`) and
+  **Humming screen Cases 2a, 2b, and 3** (no native baseline executed in
+  `benchmarks/humming_screen_kernels.cu`; formula baselines removed in RV-4).
 - `cross-asan@spark-b`, `cross-tsan@spark-b`, and `pdl-audit@spark-b` (deferred
   to M3.7/M4 per owner direction).
 - Two un-loosened tight numerical spreads (`DenseDecoderServingGpu` `Llama32_1B`
@@ -5710,3 +5737,5 @@ M3.7/M4 so the ~1,000 unpushed commits can go through human review).
 - Regenerating `~/.local/share/llmp/m35-p3b2-ref` on the Sparks for
   `PixtralTowerGpu` and `Llama4TowerGpu`.
 - Code-formatting (`format` 171 files) and pre-existing `tidy` warnings.
+- Additional M3.5 review carry-overs tracked under M3.7 (W7), M3.8, and M5 in
+  `docs/plan.md`.

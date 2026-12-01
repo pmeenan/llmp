@@ -35,9 +35,10 @@ struct BenchmarkResult {
   int top_k = 0;
   double humming_us = 0.0;
   double baseline_us = 0.0;
-  double ratio = 0.0;        // humming / baseline
+  bool baseline_measured = false;
+  double ratio = 0.0;        // humming / baseline (valid only when baseline_measured)
   double speedup_pct = 0.0;  // ((baseline - humming) / baseline) * 100.0
-  bool win_10_pct = false;   // humming_us <= 0.90 * baseline_us
+  bool win_10_pct = false;   // baseline_measured && humming_us <= 0.90 * baseline_us
   NumericalResult accuracy;
 };
 

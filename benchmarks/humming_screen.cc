@@ -212,10 +212,19 @@ int main(int argc, char** argv) {
   }
 
   bool any_adopt = false;
+  bool any_unmeasured = false;
   for (const auto& r : results) {
     char shape_buf[128];
     std::snprintf(shape_buf, sizeof(shape_buf), "M=%d, N=%d, K=%d, E=%d, top_%d", r.m, r.n, r.k,
                   r.experts, r.top_k);
+
+    if (!r.baseline_measured) {
+      any_unmeasured = true;
+      std::cout << "| " << r.name << " | " << shape_buf << " | " << std::fixed
+                << std::setprecision(1) << r.humming_us
+                << " | unmeasured | — | — | Unmeasured (no baseline run) |\n";
+      continue;
+    }
 
     std::string decision = FormatDecision(r.speedup_pct);
     if (r.speedup_pct >= 10.0) any_adopt = true;
@@ -229,13 +238,19 @@ int main(int argc, char** argv) {
   std::cout << "\n## 3. D-085 Screening Conclusion\n\n";
   if (any_adopt) {
     std::cout
-        << "**Result:** Humming met the >= 10.0% speedup threshold on at least one configuration. "
+        << "**Result:** Humming met the >= 10.0% speedup threshold on at least one measured "
+           "configuration. "
         << "Per D-085, this warrants follow-up model-level A/B qualification.\n";
+  } else if (any_unmeasured) {
+    std::cout
+        << "**Result:** Humming did not meet the >= 10.0% speedup threshold on any measured "
+           "comparison on GB10 (`sm_121a`). Cases without an executed native baseline remain "
+           "unmeasured and open for M3.7.\n";
   } else {
     std::cout
         << "**Result:** Humming did not meet the >= 10.0% speedup threshold on any screened "
            "operator "
-        << "on GB10 (`sm_121a`). Under D-085 and `docs/plan.md` line 1424, Humming is rejected "
+        << "on GB10 (`sm_121a`). Under D-085 and `docs/plan.md` line 1818, Humming is rejected "
         << "and will not be integrated into `src/kernels/`.\n";
   }
 

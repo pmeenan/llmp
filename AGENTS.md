@@ -406,28 +406,30 @@ review → commit loop, the heavy path, the ground rules in brief.
 
 ## Current status
 
-**M0–M3 and M3.6 are done; M3.5 (model families) is in progress.** M3.6 put
-every model on one engine of shared components, a compressed-weight format
-layer and a native importer, serving format-v1 only (D-107–D-118). M3.5's
-foundation (D-124–D-126, fixes F1–F20) is done ([record](docs/m35-record.md)).
+**M0–M3, M3.6, and M3.5 are done; M3.7 (hardware-roofline optimizations) is
+next, followed by M3.8 (universal modalities & 3D generation) before M4.**
+M3.6 put every model on one engine of shared components, a compressed-weight
+format layer and a native importer, serving format-v1 only (D-107–D-118).
 
-The 2026-11-12/15 run (checkpoints IC-1–IC-8 green; [schedule](docs/m35-schedule.md))
-landed the GGML/SDK refresh, attention and product kernels, slot-independent
-plans, Llama 3.3 70B AWQ/GPTQ, drafter schedules and device-verified sampled
-speculation, device sampling and logprobs, media, video and document intake,
-Qwen-VL tower and Qwen3-TTS stages, and cross builds via `tools/cross-run`.
+**M3.5 closed 2026-11-30** (`f24d44b5`; [record](docs/m35-record.md#ic6-closeout-record-2026-11-30)):
+all M3.5 model families, **87/101** approved entries D-142 `kQualified` across
+all four tables in `src/runtime/approvals.cc` (9 `kSlower`, 5 `kUnmeasured`
+carried to M3.7), all 10 `C8` multimodal/speech/image/video/decision pipelines,
+all 10 P1 + 28 P2 external-review fixes, and the IC6 closeout sweeps landed.
+Served (Chat, literal Completions, Messages, Embeddings, Images, Speech,
+Transcriptions, Videos, SystemOne): the families in
+[model-support.md](docs/model-support.md). The M3 swap table passes (worst LLM
+swap 9.853 s vs 20 s); shipment tiers are owed before a package.
 
-Served (Chat and literal Completions, loopback and tailnet): DeepSeek V4
-Flash, Qwen3.8 Flash Next, Qwen-Image-2.1 with paging and spill/restore, plus
-the families in [model-support.md](docs/model-support.md).
-The M3 swap table passes (worst LLM swap 9.853 s vs 20 s); M3 speed gaps wait
-for M9 (owner, 2026-10-04); shipment tiers are owed before a package.
-
-The 2026-11-20/21 run (hand-off state: [schedule](docs/m35-schedule.md#hand-off-state-2026-11-21))
-added Inkling 2 Mini through a quality gate, Gemma 4 E4B image+audio, F32 norm
-widening at import, and Gemma 4 31B / Qwen3.8-27B EXL3 approvals.
-
-Open ([plan.md](docs/plan.md)): U7, U9, the remaining families and formats
-with per-format speed parity, vision towers, TTS, image edits, video
-generation, GGML v0.10.0 MMQ, DeepInfer/Flare items, then the milestone closeout checks. M4
-follows on two Sparks ([references](docs/m4-references.md) re-pinned at entry).
+**Next ([plan.md](docs/plan.md)):**
+- **M3.7 (Hardware-roofline optimizations):** shared kernel, fusion, scheduling
+  and byte-reduction workstreams (W1–W6) pushing GB10 toward LPDDR5X and
+  Tensor-Core ceilings, plus W7 closing M3.5 review carry-overs (the 9
+  `kSlower` entries, 5 `kUnmeasured` encoders, Humming Cases 2a–3, fast-path
+  generalization, `q16_0`/ABBA audits, media batching, and `cross-asan`/`tsan`).
+- **M3.8 (Universal modalities & 3D generation):** 3D generation (SAM 3D
+  Objects/Body), dense vision, music/SFX, V2V/ControlNet/LTX-2.5 joint
+  audio+video, realtime duplex voice, multimodal embeddings/rerankers, extended
+  codecs, and specialized domains.
+- **M4 (Two-Spark fast swap):** sharded execution across both Sparks
+  ([references](docs/m4-references.md) re-pinned at entry).

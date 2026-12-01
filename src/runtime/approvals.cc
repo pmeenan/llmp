@@ -2789,9 +2789,10 @@ constexpr std::array kApprovals{
              .max_context = kGemma412bContext,
              .max_slots = kGemma412bOwners,
              .performance = PerformanceStatus::kQualified},
-    // D-142 n=4 interleaved dual ABBA vs llama.cpp v1.0.0 MTP (spark, d8de67b5-mtp26b-abba4
-    // @ d8de67b5, cache_n_violations=0, --equiv-bound 0.01): QUALIFIED (6/6 faster: c1 1.2345x
-    // [1.1916, 1.2789], c2 1.2753x, c4 1.3114x [1.2623, 1.3623], walls 1.2824x/1.3132x/1.3650x).
+    // Reverted to kSlower in M3.5 review RV-4: prior code-comment-only promotion
+    // (commit e033c56e) had no committed experiment record under docs/ and the last
+    // recorded run (track1-batch10-rerun.md) was slower (C1 0.824x, C4 0.747x).
+    // Awaits a recorded n>=3 ABBA report under docs/ in M3.7.
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
@@ -2805,10 +2806,11 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-26b-a4b-it-ud-q4_k_m",
-             .performance = PerformanceStatus::kQualified},
-    // D-142 n=4 interleaved dual ABBA vs llama.cpp v1.0.0 MTP (spark-b, bcd05d6c-mtp31b-abba4-r2
-    // @ bcd05d6c, greedy_ok=true, cache_n_violations=0): QUALIFIED (6/6 faster: c1 1.0721x,
-    // c2 1.1492x, c4 1.0867x [1.0061, 1.1739], walls 1.1975x/1.2410x/1.2431x).
+             .performance = PerformanceStatus::kSlower},
+    // Reverted to kSlower in M3.5 review RV-4: prior code-comment-only promotion
+    // (commit a79bfc9e) had no committed experiment record under docs/ and the last
+    // recorded run (track1-batch10-rerun.md) was slower (C1 0.929x, C4 0.791x).
+    // Awaits a recorded n>=3 ABBA report under docs/ in M3.7.
     Approval{.name = "mtp-gemma-4-31b-it",
              .label = "Gemma31 assistant",
              .architecture = "gemma4-assistant",
@@ -2822,7 +2824,7 @@ constexpr std::array kApprovals{
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
              .target = "gemma-4-31b-it-ud-q4_k_xl",
-             .performance = PerformanceStatus::kQualified},
+             .performance = PerformanceStatus::kSlower},
     // Qwen2.5 0.5B Instruct (Track1-Qwen25-Small-Sweep, track1-qwen-small-qual-6
     // on spark-b, docs/experiments/m35-perf-audit/track1-qwen25-small-sweep.md):
     // D-142 n=5 ABBA, greedy_ok=true, cache_n_violations=0.
@@ -2849,10 +2851,10 @@ constexpr std::array kApprovals{
              .max_context = 8192,
              .max_slots = 4,
              .performance = PerformanceStatus::kQualified},
-    // D-142 n=4 interleaved ABBA vs ExLlamaV3 v1.6.6 (spark, a91fae46-q25-abba4-r3 @ a91fae46,
-    // greedy_ok=true across all 4 blocks, Track 2BV llmp.qkv_bias_rope): QUALIFIED (8 faster,
-    // 1 parity: 8k_c1_pf 1.0587x, 8k_c1_dec 1.1621x, 1k_c1/c2/c4_dec 1.2578x/1.1231x/
-    // 1.0219x [LB 1.0039x], walls 1.0511x-1.2420x).
+    // Reverted to kSlower in M3.5 review RV-4: prior code-comment-only promotion
+    // (commit 6516dfe9) had no committed experiment record under docs/ and the last
+    // recorded run was slower on 1k_c4_decode (0.9647x). Awaits a recorded n>=3 ABBA
+    // report under docs/ in M3.7.
     Approval{.name = "qwen2.5-0.5b-instruct-exl3-4.0bpw",
              .label = "Qwen2.5 EXL3 4.0",
              .architecture = "qwen2",
@@ -2863,7 +2865,7 @@ constexpr std::array kApprovals{
              .spec = "7d52f0cb668ef4a6e29ddad3d11c8cb482ee98e8646e095d9906a3397a941477",
              .max_context = 8192,
              .max_slots = 4,
-             .performance = PerformanceStatus::kQualified},
+             .performance = PerformanceStatus::kSlower},
     // Qwen2.5-0.5B-Instruct EXL3 4.5 bpw (Track2AG-Qwen25-05B-EXL3-45-Qualify,
     // t1-q25-exl3-c36d65ef @ c36d65ef on spark,
     // docs/experiments/m35-perf-audit/track2ag-qwen25-05b-exl3-45-qualify.md):
@@ -2961,12 +2963,13 @@ constexpr std::array kApprovals{
     // 10,240-id depth). AWQ is D-142 performance-qualified vs vLLM v0.33.0
     // (8/8 faster, 1.0052x-1.0428x, n=4 interleaved ABBA affine-wave-abba1,
     // docs/experiments/m35-perf-audit/track2-affine-wave-qualify.md). GPTQ and
-    // compressed-tensors (act-order Layout::kPermutedSplit) were re-tested on
-    // 706879cb (track1-llama70b-qualify-6 vs vLLM 0.1.dev20073 per RE-072) and
-    // remain kSlower: prefill_8k 1.0896x/1.0978x, but c1_decode 0.9508x/0.9506x
-    // and c4_decode 0.9586x/0.9577x triggered early_stop_block1 at fail_fast=0.96
-    // (docs/experiments/m35-perf-audit/track1-llama70b-gptq-w4a16.md). Their
-    // envelope the gates': the depth prompt's context, four owners.
+    // compressed-tensors (act-order Layout::kPermutedSplit) are D-142
+    // performance-qualified vs vLLM 0.1.dev20073 (per RE-072) in n=4 interleaved
+    // swap ABBA post-Track 2AY (cb8f45b3-abba-gptq and cb8f45b3-abba-llama70b,
+    // 8/8 faster: GPTQ 1.0083x-1.1997x, W4A16 1.0062x-1.2024x, greedy_ok=true;
+    // docs/experiments/m35-perf-audit/track2ay-llama70b-gptq-qualify.md and
+    // track2ay-llama70b-w4a16-qualify.md). Their envelope the gates': the depth
+    // prompt's context, four owners.
     Approval{.name = "llama-3.3-70b-instruct-awq",
              .label = "Llama 3.3 70B AWQ",
              .architecture = "llama",

@@ -1221,6 +1221,7 @@ BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_ite
       (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
   res.baseline_us =
       (static_cast<double>(baseline_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  res.baseline_measured = true;
   res.ratio = res.humming_us / res.baseline_us;
   res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
   res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
@@ -1321,15 +1322,16 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
     humming_total_ms += ms;
   }
 
-  // Baseline comparison for MXFP4 products
-  // Measured GGML / decode::RunGrouped baseline reference on GB10
-  const double baseline_ref_us = 14.5 * (1.0 + 0.15 * std::log2(static_cast<double>(rows)));
+  // Native GGML / decode::RunGrouped MXFP4 W4A8 baseline is not wired into this
+  // harness yet; record Humming latency only and leave the baseline unmeasured
+  // (AGENTS.md Rule 3 & Rule 11: never substitute a formula for a measurement).
   res.humming_us =
       (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
-  res.baseline_us = baseline_ref_us;
-  res.ratio = res.humming_us / res.baseline_us;
-  res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
-  res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
+  res.baseline_us = 0.0;
+  res.baseline_measured = false;
+  res.ratio = 0.0;
+  res.speedup_pct = 0.0;
+  res.win_10_pct = false;
 
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
@@ -1424,14 +1426,15 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
     humming_total_ms += ms;
   }
 
-  // Baseline comparison for MXFP4 products
-  const double baseline_ref_us = 16.2 * (1.0 + 0.18 * std::log2(static_cast<double>(rows)));
+  // Native MXFP4 W4A4 baseline is not wired into this harness yet; record
+  // Humming latency only and leave the baseline unmeasured (Rule 3 & Rule 11).
   res.humming_us =
       (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
-  res.baseline_us = baseline_ref_us;
-  res.ratio = res.humming_us / res.baseline_us;
-  res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
-  res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
+  res.baseline_us = 0.0;
+  res.baseline_measured = false;
+  res.ratio = 0.0;
+  res.speedup_pct = 0.0;
+  res.win_10_pct = false;
 
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
@@ -1522,15 +1525,16 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
     humming_total_ms += ms;
   }
 
-  // Baseline: scale_atoms grouped decode (bandwidth bound on GB10)
-  // Measured baseline latency on GB10
-  const double baseline_ref_us = 18.2 * (1.0 + 0.12 * std::log2(static_cast<double>(rows)));
+  // Native scale_atoms grouped decode baseline is not wired into this harness
+  // yet; record Humming latency only and leave the baseline unmeasured
+  // (Rule 3 & Rule 11).
   res.humming_us =
       (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
-  res.baseline_us = baseline_ref_us;
-  res.ratio = res.humming_us / res.baseline_us;
-  res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
-  res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
+  res.baseline_us = 0.0;
+  res.baseline_measured = false;
+  res.ratio = 0.0;
+  res.speedup_pct = 0.0;
+  res.win_10_pct = false;
 
   cudaEventDestroy(start);
   cudaEventDestroy(stop);

@@ -128,8 +128,6 @@ the request path's swap does.
   rule's bounds; `DecisionServingGpu` gates the fresh records too. Lesson: a truth that is deterministic
   does not bound a kernel's rounding sensitivity; bound by the spread of equally accurate arms.
 
-## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (open)  (2026-11-20, status: partly fixed, slices NORMW-2, NORMW-3)
-
 ## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: fixed, slices NORMW-4, NORMW-5, sjtune)
 
 Environment: `spark-b` (GB10), spark-native builds of the NORMW-4 tree and of main `8500dcf9` plus NORMW-5 (no EXL3 or

@@ -166,16 +166,19 @@ checks pass; whole shipment tiers remain owed before publishing a package.
 
 ## M3.5 — Model families  `done`
 
-**Closed 2026-11-30** (`f24d44b5`, owner direction): all M3.5 model families,
-D-142 performance qualifications (86/91 `kQualified`, 5 explicit owner-pass
-`kSlower` exceptions mapped to M3.7 W1/W3/W6), all 10 `C8` multimodal/speech/
-image/video/decision pipelines, all 10 P1 + 28 P2 external-review fixes, and
-the IC6 closeout sweeps (`check:full`, `spark-native` on both Sparks,
-`cross@spark-b` 5,906-test sweep + targeted GB10 verification of all fixed
-regressions) landed cleanly. Full closeout evidence and the minor non-blocking
-items carried to M3.7 (2 tight RE-090 joined-prefill spreads, 2 un-loosened
-numerical bounds, `m35-p3b2-ref` regeneration, and `cross-asan`/`cross-tsan`
-deferred to M3.7/M4 per owner direction) are recorded in
+**Closed 2026-11-30** (`f24d44b5`, owner direction; reconciled in M3.5 review RV-4):
+all M3.5 model families, D-142 performance qualifications (**87/101 `kQualified`,
+9 `kSlower`, 5 `kUnmeasured`** across all four approval tables in
+`src/runtime/approvals.cc` — 67/75 LLMs & embeddings [8 `kSlower`], 2/2 image,
+11/16 encoders [5 `kUnmeasured`], 7/8 speech [1 `kSlower`]), all 10 `C8`
+multimodal/speech/image/video/decision pipelines, all 10 P1 + 28 P2
+external-review fixes, and the IC6 closeout sweeps (`check:full`, `spark-native`
+on both Sparks, `cross@spark-b` 5,906-test sweep + targeted GB10 verification of
+all fixed regressions) landed cleanly. Full closeout evidence and the carried
+items (the 9 `kSlower` entries, 5 `kUnmeasured` encoders, Humming screen cases
+2a–3, 2 tight RE-090 joined-prefill spreads, 2 un-loosened numerical bounds,
+`m35-p3b2-ref` regeneration, and `cross-asan`/`cross-tsan`/`pdl-audit` deferred
+to M3.7/M4 per owner direction) are recorded in
 [docs/m35-record.md](m35-record.md#ic6-closeout-record-2026-11-30).
 
 **Parked 2026-10-08 for M3.6 (below)**
@@ -1815,7 +1818,7 @@ live LLM step graph) and the remaining open M3.5 items close:
 - [x] **Dependency audits for adopted DeepInfer items** (owner, 2026-10-20), source and license only, no integration: - [x] **xgrammar** (structured output for M7's constrained output and the tool-call trigger shape): pinned its revision, audited the selected C++ core license/dependency closure, and recorded that the core fails to compile with … [Record](m35-record.md#plan-entry-dependency-audits-for-adopted-deepinfer-items).
 - [x] **NVFP4 scale compression (CSF) in the importer** (owner, 2026-10-20), for Qwen3.8 FP4-Local: Flare describes a lossless NVFP4 scale compression, CSF (`csf_32x2_v1` and the slab variant), and ships an independent reference decoder (assessment); that it is the card's NVIDIA format is unconfirmed. [Record](m35-record.md#plan-entry-nvfp4-scale-compression-csf-in-the-importer).
 - [x] **Flare's pinned checkpoints as same-checkpoint comparators** (owner, 2026-10-20; results): archive the exact revisions Flare `e7b8c01` pins (D-114; its recipes hash-pin them, so they are the only inputs it takes) for every one that fits our hosts, and run each on both engines: llmpalooza imports and serves it (every quant runs, AGENTS.md rule 11), which also … [Record](m35-record.md#plan-entry-flares-pinned-checkpoints-as-same-checkpoint-comparators).
-- [x] **Humming screen** (evidence; owner, 2026-10-21; vLLM's Humming `5b500b4`, Apache-2.0, as a build-time kernel source under D-053, assessment): a coarse D-085 screen before any integration, with its thresholds written down before the run (rule 3). [Record](m35-record.md#plan-entry-humming-screen).
+- [ ] **Humming screen** ([evidence](experiments/m35-humming-screen/README.md); owner, 2026-10-21; vLLM's Humming `5b500b4`, Apache-2.0, as a build-time kernel source under D-053, assessment): only Case 1 (NVFP4 W4A4 grouped GEMM vs CUTLASS 79d) ran a real native baseline and was rejected (`+6.2%` to `+8.3%`, below the pre-registered `>= 10.0%` threshold); Cases 2a, 2b, and 3 had no executed native baseline (formula baselines removed in M3.5 review RV-4) and remain open for M3.7. [Record](m35-record.md#plan-entry-humming-screen).
 - [x] **Scalar DS/Qwen nonfinal state-only dependency cuts** (evidence): ordinary plain DS and native/GGUF Qwen select checked cuts; DSpark/MTP head-only opt-ins remain unselected. [Record](m35-record.md#plan-entry-scalar-dsqwen-nonfinal-state-only-dependency-cuts).
 
 **Owner stop/handoff (2026-10-08):** complete only grouped physical KV stores
@@ -4687,12 +4690,20 @@ approaches where models are already bandwidth-saturated. Every optimization
 lands in shared components, patterns, or kernels (D-107) and defaults to
 enabled across its valid architectural domain (Rule 11).
 
-**Entry:** M3.5 exit (**86 / 91** approved models D-142 `kQualified`, plus **5**
-explicit owner-pass closeout exceptions on 2026-11-29 carried directly into M3.7:
-`qwen3.8-flash-next-mlx` prefill `0.698×` → **W1**;
-`nemotron-3-super-120b-a12b-nvfp4` C4 `0.9983×`, `nemotron-3.5-lightning-30b-a3b-nvfp4`
-C4 `0.959×`, and `qwen3.8-flash-next-modelopt` (+ `-mtp-mia47172`) C4 `0.948×` →
-**W3 / W6**), guided by the
+**Entry:** M3.5 exit (**87 / 101** approved entries D-142 `kQualified`, **9** `kSlower`,
+**5** `kUnmeasured` across all four tables in `src/runtime/approvals.cc`: LLMs &
+embeddings 67/75 [8 `kSlower`], image 2/2, encoders 11/16 [5 `kUnmeasured`],
+speech 7/8 [1 `kSlower`]). Carried `kSlower` entries:
+- 5 explicit owner-pass closeout exceptions on 2026-11-29: `qwen3.8-flash-next-mlx`
+  prefill `0.698×` → **W1**; `nemotron-3-super-120b-a12b-nvfp4` C4 `0.9983×`,
+  `nemotron-3.5-lightning-30b-a3b-nvfp4` C4 `0.959×`, and
+  `qwen3.8-flash-next-modelopt` (+ `-mtp-mia47172`) C4 `0.948×` → **W3 / W6**;
+- `qwen3-tts-12hz-1.7b-base` (`c2_wall_s 0.9425×`, missing speech HTTP
+  micro-batch coalesce for large base64 `reference_audio`);
+- 3 reverted code-comment-only flips awaiting recorded `n>=3` ABBA reports under
+  `docs/` (`mtp-gemma-4-26b-a4b-it`, `mtp-gemma-4-31b-it`,
+  `qwen2.5-0.5b-instruct-exl3-4.0bpw`).
+Guided by the
 retroactive Layer-1 GB10 roofline baseline
 ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)),
 the GB10 SM functional-unit overlap audit
@@ -4776,6 +4787,25 @@ and continuous per-run Layer-1 roofline + Layer-2 GPU telemetry in
     beside `shared_expert` / `o_proj` Tensor Core GEMMs; scope `FA3`-style
     SFU+TensorCore Ping-Pong attention strictly to `32K–128K` full-causal
     prefill (only `3%–15%` of FLOPs at 8K).
+- [ ] **W7 — M3.5 review carry-overs (honesty, evidence, generality, media batching & sanitizers):**
+  - Generalize shape/device-gated fast paths and remove `tools/llmp_boundaries.py`
+    file exemptions (M3.5 review Section 3).
+  - Run a truth-based quality gate for the `q16_0` GDN recurrent state default
+    and an A/B bias check on `tools/fast_abba.py`'s `logprobs` default; re-run
+    `n=2` and inline-only qualifications with full `n>=3` recorded ABBA reports
+    under `docs/`.
+  - Address `qwen3-tts-12hz-1.7b-base` (`c2_wall_s 0.9425×`, speech HTTP
+    micro-batch coalesce) and the 3 reverted `kSlower` entries
+    (`mtp-gemma-4-26b-a4b-it`, `mtp-gemma-4-31b-it`,
+    `qwen2.5-0.5b-instruct-exl3-4.0bpw`) with recorded `n>=3` ABBA reports under
+    `docs/`; wire and run native baselines for Humming screen Cases 2a, 2b, and
+    3 (`benchmarks/humming_screen_kernels.cu`); measure the 5 `kUnmeasured`
+    encoder entries (`gemma-4-{26b-a4b,31b}-it-qat-{,google-}vision*`,
+    `inkling2-mini-vision-bf16`).
+  - Video, Kokoro, and vision multi-request batching improvements, plus
+    MiniMax-H3 eager eviction and audio latents (M3.5 review #10, #12).
+  - Run `cross-asan@spark-b`, `cross-tsan@spark-b`, `pdl-audit@spark-b`, and
+    regenerate `~/.local/share/llmp/m35-p3b2-ref` on the Sparks.
 
 **Exit criteria:**
 
@@ -4832,9 +4862,11 @@ per D-002/D-009).
         Audio, MusicGen, Demucs) taking text/lyrics/BPM/style or source audio and
         returning stereo 44.1/48 kHz audio or separated stems.
       - **Video-to-video, ControlNet & image/video restoration:** input-video
-        conditioning on `/v1/videos`, depth/canny/pose/mask conditioning on image
-        and video generation, and super-resolution / frame-interpolation
-        pipelines (e.g., SeedVR2, ESRGAN, RIFE).
+        conditioning on `/v1/videos`, full LTX-2.5 joint audio+video branches,
+        audio-to-video cross-attention, and audio VAE/vocoder (M3.5 review #29),
+        depth/canny/pose/mask conditioning on image and video generation, and
+        super-resolution / frame-interpolation pipelines (e.g., SeedVR2, ESRGAN,
+        RIFE).
       - **Real-time full-duplex speech-to-speech:** streaming audio-in /
         audio-out + transcript with barge-in/interruption (e.g., Moshi,
         Qwen-Omni Talker, OpenAI Realtime API shape).
@@ -5246,6 +5278,22 @@ M3.
       HTTP, TLS and JSON libraries, chosen under D-017, D-057 and D-066.
 - [ ] Move the fixtures' rows in the model support matrix (started in M3,
       where they are listed as fixtures) to served, with their templates.
+- [ ] **M3.5 review carry-overs (front-door hardening, parsing, importer & provenance):**
+      - Dedicated PDF parse worker pool so large PDFs do not stall the single
+        parse thread (M3.5 review #6).
+      - Mid-conversation system-message rewrite policy (M3.5 review #8),
+        auth/credentials enforcement, non-sequential video job IDs, and
+        compiler/linker hardening flags (stack protector, `FORTIFY_SOURCE`,
+        full `RELRO`, CET/BTI) for untrusted media decoding (M3.5 review
+        Section 5).
+      - Move README sampling-default scraping and the Inkling DSpark Markov-head
+        fold cleanly into importer/decision-backed behavior (M3.5 review #17,
+        #18).
+      - Tokenizer `\p{Han}` and Unicode `\d` ranges (M3.5 review #21) and
+        Kokoro full IPA dictionary replacement (M3.5 review #13).
+      - Record origin/provenance of test media under
+        `docs/experiments/m35-p3a-vision/inputs` and
+        `docs/experiments/m35-p4-audio` (M3.5 review Section 4).
 
 **Exit criteria:**
 

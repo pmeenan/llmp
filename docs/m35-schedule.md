@@ -3,6 +3,13 @@
 
 # M3.5 remaining-work schedule (2026-11-12)
 
+> [!NOTE]
+> **Historical schedule — M3.5 closed 2026-11-30 (`f24d44b5`).** See the
+> authoritative closeout record, reconciled `src/runtime/approvals.cc` counts
+> (`87/101 kQualified`, `9 kSlower`, `5 kUnmeasured`), and M3.7/M3.8/M5 carry
+> list in [docs/m35-record.md](m35-record.md#ic6-closeout-record-2026-11-30) and
+> [docs/plan.md](plan.md#m37--hardware-roofline-optimizations--pending).
+
 ## Hand-off state (2026-11-26)
 
 The owner paused this orchestration run to hand M3.5 D-142 qualification to
