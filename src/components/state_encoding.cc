@@ -254,15 +254,22 @@ std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& mo
         result = std::unexpected(std::format("{} does not keep a {} state", component.kind, name));
         return;
       }
+      const auto* state_size = component.Find("state_size");
+      const auto* state_size_val =
+          state_size != nullptr ? std::get_if<std::int64_t>(&state_size->value) : nullptr;
       const auto* head_dim = component.Find("head_dim");
       const auto* head_dim_val =
           head_dim != nullptr ? std::get_if<std::int64_t>(&head_dim->value) : nullptr;
-      const bool head_dim_div128 = head_dim_val == nullptr || (*head_dim_val % 128 == 0);
-      if (encoding == format::Encoding::kQ16_0 && !head_dim_div128) {
-        result = std::unexpected("q16_0 state_encoding requires head_dim divisible by 128");
+      const bool q16_0_ok = state_size_val != nullptr
+                                ? (*state_size_val == 128)
+                                : (head_dim_val == nullptr || (*head_dim_val % 128 == 0));
+      if (encoding == format::Encoding::kQ16_0 && !q16_0_ok) {
+        result = std::unexpected(
+            state_size_val != nullptr ? "q16_0 state_encoding requires state_size == 128"
+                                      : "q16_0 state_encoding requires head_dim divisible by 128");
         return;
       }
-      const std::string_view default_name = (!head_dim_div128 && param->choices.front() == "q16_0")
+      const std::string_view default_name = (!q16_0_ok && param->choices.front() == "q16_0")
                                                 ? std::string_view("f32")
                                                 : param->choices.front();
       const auto at = std::ranges::lower_bound(component.params, std::string_view("state_encoding"),

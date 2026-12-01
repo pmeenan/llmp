@@ -29,6 +29,11 @@ namespace llmp::components::defs {
 namespace {
 
 constexpr std::array<std::string_view, 3> kPlacements{"none", "pre", "sandwich"};
+// The recurrent state's stored encoding (an alias's recurrent_state_encoding,
+// components/state_encoding.h): every kernel computes in F32 and rounds the
+// state once a pass. The first choice ("q16_0") is the default when
+// state_size == 128 (else "f32").
+constexpr std::array<std::string_view, 3> kStateEncodings{"q16_0", "f32", "f16"};
 
 constexpr ParamSpec Flag(std::string_view name) {
   return {.name = name,
@@ -63,6 +68,10 @@ constexpr std::array kParams{
               .fallback = 0.0},
     Flag("a_log"),
     Flag("conv_bias"),
+    ParamSpec{.name = "state_encoding",
+              .type = ParamType::kName,
+              .required = false,
+              .choices = kStateEncodings},
 };
 
 enum : std::uint16_t {
@@ -113,18 +122,34 @@ struct Dims {
   std::string_view placement;
   bool a_log = false;
   bool conv_bias = false;
+  format::Encoding state = format::Encoding::kF32;
   std::uint64_t d_inner() const { return heads * head_dim; }
   std::uint64_t conv_ch() const { return d_inner() + (2 * groups * state_size); }
   std::uint64_t total_in_proj() const { return d_inner() + conv_ch() + heads; }
+  std::uint64_t state_cell_bytes() const {
+    if (state == format::Encoding::kQ16_0) return (state_size * head_dim * heads / 128) * 260;
+    return state_size * head_dim * heads * (state == format::Encoding::kF16 ? 2 : 4);
+  }
 };
 
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
+  const std::uint64_t state_size = static_cast<std::uint64_t>(p.Int("state_size"));
+  const bool explicit_enc = p.Given("state_encoding");
+  const std::string_view enc = p.Name("state_encoding");
+  format::Encoding state = format::Encoding::kF32;
+  if (!explicit_enc) {
+    state = (state_size == 128) ? format::Encoding::kQ16_0 : format::Encoding::kF32;
+  } else if (enc == "f16") {
+    state = format::Encoding::kF16;
+  } else if (enc == "q16_0") {
+    state = format::Encoding::kQ16_0;
+  }
   return {
       .width = in.stage.width,
       .heads = static_cast<std::uint64_t>(p.Int("heads")),
       .head_dim = static_cast<std::uint64_t>(p.Int("head_dim")),
-      .state_size = static_cast<std::uint64_t>(p.Int("state_size")),
+      .state_size = state_size,
       .groups = static_cast<std::uint64_t>(p.Int("groups")),
       .conv = static_cast<std::uint64_t>(p.Int("conv")),
       .eps = F32(p.Real("eps")),
@@ -133,12 +158,21 @@ Dims DimsOf(const Instance& in) {
       .placement = p.Name("placement"),
       .a_log = p.Flag("a_log"),
       .conv_bias = p.Flag("conv_bias"),
+      .state = state,
   };
+}
+
+ir::TensorId Widened(ir::Builder& b, ir::TensorId state, const Dims& d) {
+  const ir::TensorId shaped = b.Reshape(state, Shape({d.state_size, d.head_dim, d.heads, 1}));
+  return d.state == format::Encoding::kF32 ? shaped : b.Convert(shaped, format::Encoding::kF32);
 }
 
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.heads % d.groups != 0) return std::unexpected("heads must be a multiple of groups");
+  if (d.state == format::Encoding::kQ16_0 && d.state_size != 128) {
+    return std::unexpected("q16_0 state_encoding requires state_size == 128");
+  }
   if (d.eps <= 0.0F) {
     return std::unexpected("attention.mamba2 requires eps > 0");
   }
@@ -175,10 +209,11 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   return out;
 }
 
-model::StateTensorContract Fixed(std::string name, model::StateKind kind, std::uint64_t bytes) {
+model::StateTensorContract Fixed(std::string name, model::StateKind kind, std::uint64_t bytes,
+                                 format::Encoding encoding = format::Encoding::kF32) {
   return {.name = std::move(name),
           .kind = kind,
-          .encoding = format::Encoding::kF32,
+          .encoding = encoding,
           .cell_bytes = bytes,
           .cells = model::CellRule::kFixed,
           .fixed_cells = 1,
@@ -191,8 +226,7 @@ model::StateContract State(const Instance& in) {
       .tensors =
           {
               Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.conv_ch() * 4),
-              Fixed("recurrent", model::StateKind::kRecurrent,
-                    d.state_size * d.head_dim * d.heads * 4),
+              Fixed("recurrent", model::StateKind::kRecurrent, d.state_cell_bytes(), d.state),
           },
   };
 }
@@ -341,8 +375,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                   static_cast<std::uint8_t>(s));
     }
 
-    const ir::TensorId state =
-        b.Reshape(f.State(s, 1), Shape({d.state_size, d.head_dim, d.heads, 1}));
+    const ir::TensorId state = Widened(b, f.State(s, 1), d);
     const ir::Outputs ran = b.Fused(
         ir::FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
                                             rows_of(gate, s, 2), rows_of(dt_heads, s, 2), state});
@@ -438,8 +471,7 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const ir::TensorId a_head = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
     const ir::TensorId gate = b.Mul(dt_heads, a_head);
 
-    const ir::TensorId state =
-        b.Reshape(f.State(s, 1), Shape({d.state_size, d.head_dim, d.heads, 1}));
+    const ir::TensorId state = Widened(b, f.State(s, 1), d);
     const ir::Outputs ran =
         b.Fused(ir::FusedKind::kSsmScan,
                 std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state});
@@ -581,7 +613,29 @@ std::expected<void, std::string> Reference(RefIO& io) {
         }
       }
     }
-    for (double& val : recurrent) val = Stored(format::Encoding::kF32, val);
+    if (d.state == format::Encoding::kQ16_0) {
+      for (std::size_t b = 0; b + 128 <= recurrent.size(); b += 128) {
+        float amax = 0.0F;
+        for (std::size_t i = 0; i < 128; ++i) {
+          amax = std::max(amax, std::fabs(static_cast<float>(recurrent[b + i])));
+        }
+        if (amax > 1e-30F && std::isfinite(amax)) {
+          const float sc = amax * (1.0F / 32767.0F);
+          const float inv = 32767.0F / amax;
+          for (std::size_t i = 0; i < 128; ++i) {
+            const float vf = static_cast<float>(recurrent[b + i]);
+            const float q = std::isfinite(vf)
+                                ? std::nearbyint(std::clamp(vf * inv, -32767.0F, 32767.0F))
+                                : 0.0F;
+            recurrent[b + i] = static_cast<double>(q * sc);
+          }
+        } else {
+          for (std::size_t i = 0; i < 128; ++i) recurrent[b + i] = 0.0;
+        }
+      }
+    } else {
+      for (double& val : recurrent) val = Stored(d.state, val);
+    }
     first += seg.rows;
   }
 

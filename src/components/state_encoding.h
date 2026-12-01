@@ -41,9 +41,9 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
 
 // The recurrent-state encodings an alias may select
 // (`recurrent_state_encoding`, Q35-C8): "f32", "f16", or "q16_0" for every
-// component declaring a state_encoding parameter (attention.gdn's recurrent
-// state, computed in F32 by every kernel and rounded to it once a pass). The
-// component's first choice is its default.
+// component declaring a state_encoding parameter (attention.gdn and
+// attention.mamba2 recurrent states, computed in F32 by every kernel and
+// rounded to it once a pass). The component's first choice is its default.
 std::optional<format::Encoding> RecurrentStateEncodingOf(std::string_view name);
 // The parameter bytes ApplyRecurrentStateEncoding may add (one parameter a
 // declaring component); zero when no component declares it.

@@ -9705,6 +9705,164 @@ TEST(PlannerPatternCoverageTest, SsmOwnersChunksCohortsPastMaxOwners) {
   }
 }
 
+TEST(PlannerPatternCoverageTest, SsmChunkAndOwnersFoldMamba2WithQ16_0State) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
+  implementations.push_back(Fake("test.ssm_chunk", Any(ir::Fused(FusedKind::kSsmChunk))));
+  implementations.push_back(
+      Fake("test.ssm_owners_conv", Any(ir::Fused(FusedKind::kSsmOwnersConv))));
+  implementations.push_back(
+      Fake("test.ssm_owners_scan", Any(ir::Fused(FusedKind::kSsmOwnersScan))));
+  const auto registry = Registry(std::move(implementations));
+
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHd = 64;
+  constexpr std::uint64_t kSk = 128;
+  constexpr std::uint64_t kGroups = 2;
+  constexpr std::uint64_t kInner = kHeads * kHd;
+  constexpr std::uint64_t kCh = kInner + (2 * kGroups * kSk);
+  constexpr std::uint64_t kEl = 4;
+  const Policy default_policy{};
+  const SelectionView view(registry, kDevice, default_policy, false, false);
+  const auto q16_state_fmt = format::TensorFormat{
+      .encoding = Encoding::kQ16_0,
+      .layout = format::Layout::kGgmlBlocks,
+      .shape = ir::ShapeOf({kSk * kHd * kHeads, 1}),
+  };
+
+  // 1. Prefill (rows == 64) with Q16_0 recurrent state folds into kSsmChunk and absorbs Convert.
+  {
+    constexpr std::uint64_t kRows = 64;
+    ir::Builder b;
+    const auto xbc = b.Input(F32({kCh, kRows, 1}));
+    const auto cw = b.Weight(F32({4, kCh}), W(0));
+    const auto dt_raw = b.Input(F32({kHeads, kRows, 1}));
+    const auto dt_bias = b.Weight(F32({kHeads}), W(1));
+    const auto a_w = b.Weight(F32({kHeads}), W(2));
+    const auto dw = b.Weight(F32({kHeads}), W(3));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const auto hist_s = b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = 0});
+    const auto rec_s = b.State(q16_state_fmt, ir::StateRef{.tensor = 1});
+
+    const auto dt = b.Unary(b.Add(dt_raw, dt_bias), ir::UnaryFn::kSoftplus);
+    const auto dt_heads = b.Reshape(dt, ir::ShapeOf({1, kHeads, kRows, 1}));
+    const auto gate = b.Mul(dt_heads, b.Reshape(a_w, ir::ShapeOf({1, kHeads, 1, 1})));
+
+    const auto inp = b.Concat(b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1})),
+                              b.Cont(b.Transpose(xbc)), 0);
+    const auto tail =
+        b.View(inp, ir::ShapeOf({3, kCh, 1}),
+               {kEl, (kRows + 3) * kEl, (kRows + 3) * kCh * kEl, (kRows + 3) * kCh * kEl},
+               kRows * kEl);
+    b.CacheStore(hist_s, b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
+
+    const auto conv = b.Unary(b.SsmConv(inp, cw), ir::UnaryFn::kSilu);
+    const auto x_ssm = b.View(conv, ir::ShapeOf({kHd, kHeads, kRows, 1}),
+                              {kEl, kHd * kEl, kCh * kEl, kCh * kRows * kEl}, 0);
+    const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
+                              {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, kInner * kEl);
+    const auto c_ssm =
+        b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
+               {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
+    const auto state =
+        b.Convert(b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1})), Encoding::kF32);
+    const auto ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                             b.Cont(x_ssm), gate, dt_heads, state});
+    b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
+    const auto out = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
+    b.Output(out);
+    auto graph = Finish(b);
+
+    auto planned = ApplyPatternTable(std::span(FindPattern("ssm_chunk"), 1), graph, view, nullptr);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    bool saw_chunk = false;
+    bool saw_convert = false;
+    for (const auto& node : planned->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSsmChunk)) {
+        saw_chunk = true;
+        EXPECT_EQ(planned->graph.tensor(node.src[5]).format.encoding, Encoding::kQ16_0);
+      }
+      if (node.key == ir::Primitive(Op::kConvert)) saw_convert = true;
+    }
+    EXPECT_TRUE(saw_chunk);
+    EXPECT_FALSE(saw_convert);
+  }
+
+  // 2. Decode (C4 owners, rows == 1) with Q16_0 recurrent state folds into kSsmOwnersScan.
+  {
+    constexpr std::uint64_t kOwners = 4;
+    ir::Builder b;
+    const auto xbc = b.Input(F32({kCh, kOwners, 1}));
+    const auto cw = b.Weight(F32({4, kCh}), W(0));
+    const auto dt_raw = b.Input(F32({kHeads, kOwners, 1}));
+    const auto dt_bias = b.Weight(F32({kHeads}), W(1));
+    const auto a_w = b.Weight(F32({kHeads}), W(2));
+    const auto dw = b.Weight(F32({kHeads}), W(3));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const auto dt = b.Unary(b.Add(dt_raw, dt_bias), ir::UnaryFn::kSoftplus);
+    const auto dt_heads = b.Reshape(dt, ir::ShapeOf({1, kHeads, kOwners, 1}));
+    const auto gate = b.Mul(dt_heads, b.Reshape(a_w, ir::ShapeOf({1, kHeads, 1, 1})));
+
+    std::array<ir::TensorId, kOwners> hist_s{};
+    std::array<ir::TensorId, kOwners> rec_s{};
+    std::array<ir::TensorId, kOwners> inps{};
+    std::array<ir::TensorId, kOwners> outs{};
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      hist_s[o] =
+          b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = static_cast<std::uint16_t>(2 * o)});
+      rec_s[o] =
+          b.State(q16_state_fmt, ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * o) + 1)});
+      const auto x_o = b.View(xbc, ir::ShapeOf({kCh, 1, 1}),
+                              {kEl, kCh * kEl, kCh * kEl, kCh * kEl}, o * kCh * kEl);
+      inps[o] = b.Concat(b.Reshape(hist_s[o], ir::ShapeOf({3, kCh, 1})),
+                         b.Cont(b.Transpose(x_o)), 0);
+      const auto tail = b.View(inps[o], ir::ShapeOf({3, kCh, 1}),
+                               {kEl, 4 * kEl, 4 * kCh * kEl, 4 * kCh * kEl}, kEl);
+      b.CacheStore(hist_s[o], b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
+    }
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      const auto conv = b.Unary(b.SsmConv(inps[o], cw), ir::UnaryFn::kSilu);
+      const auto x_ssm = b.View(conv, ir::ShapeOf({kHd, kHeads, 1, 1}),
+                                {kEl, kHd * kEl, kCh * kEl, kCh * kEl}, 0);
+      const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}),
+                                {kEl, kSk * kEl, kCh * kEl, kCh * kEl}, kInner * kEl);
+      const auto c_ssm =
+          b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}), {kEl, kSk * kEl, kCh * kEl, kCh * kEl},
+                 (kInner + (kGroups * kSk)) * kEl);
+      const auto g_o = b.View(gate, ir::ShapeOf({1, kHeads, 1, 1}),
+                              {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
+      const auto dt_o = b.View(dt_heads, ir::ShapeOf({1, kHeads, 1, 1}),
+                               {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
+      const auto state =
+          b.Convert(b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1})), Encoding::kF32);
+      const auto ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
+                                                               b.Cont(x_ssm), g_o, dt_o, state});
+      b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
+      outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
+    }
+    ir::TensorId joined = outs[0];
+    for (std::uint64_t o = 1; o < kOwners; ++o) joined = b.Concat(joined, outs[o], 2);
+    b.Output(joined);
+    auto graph = Finish(b);
+
+    auto planned = ApplyPatternTable(std::span(FindPattern("ssm_owners"), 1), graph, view, nullptr);
+    ASSERT_TRUE(planned) << planned.error().detail;
+    bool saw_scan = false;
+    bool saw_convert = false;
+    for (const auto& node : planned->graph.nodes()) {
+      if (node.key == ir::Fused(FusedKind::kSsmOwnersScan)) {
+        saw_scan = true;
+        for (std::uint64_t o = 0; o < kOwners; ++o) {
+          EXPECT_EQ(planned->graph.tensor(node.src[6 + o]).format.encoding, Encoding::kQ16_0);
+        }
+      }
+      if (node.key == ir::Primitive(Op::kConvert)) saw_convert = true;
+    }
+    EXPECT_TRUE(saw_scan);
+    EXPECT_FALSE(saw_convert);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalControls) {
   struct Coverage {
     std::string_view pattern;

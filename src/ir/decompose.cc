@@ -1766,8 +1766,14 @@ Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
     dt_t = b.Reshape(dt, S(1, p.heads, rows, 1));
     gate_t = b.Mul(dt_t, b.Reshape(d.s(8), S(1, p.heads, 1, 1)));
   }
+  TensorId state_in = d.s(5);
+  if (sd.format.encoding == format::Encoding::kF16 ||
+      sd.format.encoding == format::Encoding::kQ16_0) {
+    state_in = b.Convert(state_in, format::Encoding::kF32);
+  }
   const Outputs ran = b.Fused(FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm),
-                                                              b.Cont(x_ssm), gate_t, dt_t, d.s(5)});
+                                                              b.Cont(x_ssm), gate_t, dt_t,
+                                                              state_in});
   if (!b.ok()) {
     return {};
   }
@@ -1889,7 +1895,11 @@ Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
                Nb{el, p.state_size * el, conv_ch * el, conv_ch * n * el},
                base + ((d_inner + (std::uint64_t{p.groups} * p.state_size)) * el));
     const TensorId state_leaf = d.s(6 + o);
-    const TensorId state = b.Reshape(state_leaf, S(p.state_size, p.head_dim, p.heads, 1));
+    TensorId state = b.Reshape(state_leaf, S(p.state_size, p.head_dim, p.heads, 1));
+    if (d.t(state_leaf).format.encoding == format::Encoding::kF16 ||
+        d.t(state_leaf).format.encoding == format::Encoding::kQ16_0) {
+      state = b.Convert(state, format::Encoding::kF32);
+    }
     const Outputs ran = b.Fused(
         FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
                                         slice_gate(gate_root, o), slice_gate(dt_root, o), state});

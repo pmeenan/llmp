@@ -18,12 +18,14 @@
 // ~16 bits of mantissa (NMSE ~1e-10 vs FP64).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "base/bytes.h"
 #include "common.cuh"
@@ -526,6 +528,137 @@ __device__ __forceinline__ void StoreStateV4Streaming(float* p, float4 v) {
   StoreStateV4StreamingPolicy(p, v, CreateEvictFirstPolicy());
 }
 
+// Symmetric 16-bit 128-element block for Mamba2 recurrent state (Q16_0):
+// 1 FP32 scale (absmax / 32767) + 128 signed 16-bit codes (260 B/row, 4-byte
+// aligned on every row; never use 8/16-byte vector ops across odd rows).
+struct alignas(4) SsmBlockQ16_0 {
+  float scale;
+  std::int16_t qs[128];
+};
+static_assert(sizeof(SsmBlockQ16_0) == kQ16_0BlockBytes);
+
+__device__ __forceinline__ std::uint32_t LoadU32EvictFirstPolicy(const std::uint32_t* p,
+                                                                 std::uint64_t policy) {
+  std::uint32_t v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("ld.global.cs.L2::cache_hint.u32 %0, [%1], %2;\n"
+               : "=r"(v)
+               : "l"(p), "l"(policy));
+#else
+  (void)policy;
+  v = __ldcs(p);
+#endif
+  return v;
+}
+
+__device__ __forceinline__ void StoreU32StreamingPolicy(std::uint32_t* p, std::uint32_t v,
+                                                        std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("st.global.cs.L2::cache_hint.u32 [%0], %1, %2;\n"
+               :
+               : "l"(p), "r"(v), "l"(policy));
+#else
+  (void)policy;
+  __stcs(p, v);
+#endif
+}
+
+__device__ __forceinline__ float LoadF32EvictFirstPolicy(const float* p, std::uint64_t policy) {
+  float v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("ld.global.cs.L2::cache_hint.f32 %0, [%1], %2;\n"
+               : "=f"(v)
+               : "l"(p), "l"(policy));
+#else
+  (void)policy;
+  v = __ldcs(p);
+#endif
+  return v;
+}
+
+__device__ __forceinline__ void StoreF32StreamingPolicy(float* p, float v, std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("st.global.cs.L2::cache_hint.f32 [%0], %1, %2;\n"
+               :
+               : "l"(p), "f"(v), "l"(policy));
+#else
+  (void)policy;
+  __stcs(p, v);
+#endif
+}
+
+__device__ __forceinline__ float4 LoadQ16_0Lane4(const SsmBlockQ16_0* blk, int lane,
+                                                 std::uint64_t policy) {
+  float sc = (lane == 0) ? LoadF32EvictFirstPolicy(&blk->scale, policy) : 0.0f;
+  sc = __shfl_sync(0xffffffffu, sc, 0);
+  const auto* qs32 = reinterpret_cast<const std::uint32_t*>(blk->qs);
+  const std::uint32_t p0 = LoadU32EvictFirstPolicy(qs32 + (lane * 2), policy);
+  const std::uint32_t p1 = LoadU32EvictFirstPolicy(qs32 + (lane * 2) + 1, policy);
+  const auto q0 = static_cast<std::int16_t>(p0 & 0xffffu);
+  const auto q1 = static_cast<std::int16_t>(p0 >> 16);
+  const auto q2 = static_cast<std::int16_t>(p1 & 0xffffu);
+  const auto q3 = static_cast<std::int16_t>(p1 >> 16);
+  return make_float4(static_cast<float>(q0) * sc, static_cast<float>(q1) * sc,
+                     static_cast<float>(q2) * sc, static_cast<float>(q3) * sc);
+}
+
+__device__ __forceinline__ void StoreQ16_0Lane4(SsmBlockQ16_0* blk, float4 st, int lane,
+                                                std::uint64_t policy) {
+  float amax = fmaxf(fmaxf(fabsf(st.x), fabsf(st.y)), fmaxf(fabsf(st.z), fabsf(st.w)));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  }
+  const bool valid = amax > 1e-30f && isfinite(amax);
+  const float sc = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+  const float inv = valid ? __fdiv_rn(32767.0f, amax) : 0.0f;
+  if (lane == 0) {
+    StoreF32StreamingPolicy(&blk->scale, sc, policy);
+  }
+  const auto quant = [&](float v) -> std::uint16_t {
+    const std::int16_t q =
+        (valid && isfinite(v))
+            ? static_cast<std::int16_t>(__float2int_rn(fminf(fmaxf(v * inv, -32767.0f), 32767.0f)))
+            : static_cast<std::int16_t>(0);
+    return static_cast<std::uint16_t>(q);
+  };
+  const std::uint32_t p0 =
+      static_cast<std::uint32_t>(quant(st.x)) | (static_cast<std::uint32_t>(quant(st.y)) << 16);
+  const std::uint32_t p1 =
+      static_cast<std::uint32_t>(quant(st.z)) | (static_cast<std::uint32_t>(quant(st.w)) << 16);
+  auto* qs32 = reinterpret_cast<std::uint32_t*>(blk->qs);
+  StoreU32StreamingPolicy(qs32 + (lane * 2), p0, policy);
+  StoreU32StreamingPolicy(qs32 + (lane * 2) + 1, p1, policy);
+}
+
+__device__ __forceinline__ float4 LoadF16Lane4(const __half* p, std::uint64_t policy) {
+  if ((reinterpret_cast<std::uintptr_t>(p) & 3U) == 0U) {
+    const auto* u32 = reinterpret_cast<const std::uint32_t*>(p);
+    const std::uint32_t p0 = LoadU32EvictFirstPolicy(u32, policy);
+    const std::uint32_t p1 = LoadU32EvictFirstPolicy(u32 + 1, policy);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&p1));
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+  }
+  return make_float4(__half2float(p[0]), __half2float(p[1]), __half2float(p[2]),
+                     __half2float(p[3]));
+}
+
+__device__ __forceinline__ void StoreF16Lane4(__half* p, float4 st, std::uint64_t policy) {
+  if ((reinterpret_cast<std::uintptr_t>(p) & 3U) == 0U) {
+    const __half2 h0 = __floats2half2_rn(st.x, st.y);
+    const __half2 h1 = __floats2half2_rn(st.z, st.w);
+    auto* u32 = reinterpret_cast<std::uint32_t*>(p);
+    StoreU32StreamingPolicy(u32, *reinterpret_cast<const std::uint32_t*>(&h0), policy);
+    StoreU32StreamingPolicy(u32 + 1, *reinterpret_cast<const std::uint32_t*>(&h1), policy);
+    return;
+  }
+  p[0] = __float2half_rn(st.x);
+  p[1] = __float2half_rn(st.y);
+  p[2] = __float2half_rn(st.z);
+  p[3] = __float2half_rn(st.w);
+}
+
 __device__ __forceinline__ float4 LoadConvW4(const float* conv_w, std::int64_t ch) {
   const float* p = conv_w + (ch * 4);
   if ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U) {
@@ -756,7 +889,7 @@ struct SsmFusedChunkArgs {
   const float* gate;    // precomputed gate when !fused_dt; dt_raw when fused_dt
   const float* dt;      // precomputed dt when !fused_dt; dt_bias when fused_dt
   const float* a_head;  // A [heads] when fused_dt, else nullptr
-  const float* state_in;
+  const void* state_in;
   const float* d_head;
   float* dst;
   float* state_out;
@@ -775,6 +908,7 @@ struct SsmFusedChunkArgs {
   float dt_max;
 };
 
+template <typename TState>
 __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFusedChunkArgs a) {
   extern __shared__ __align__(16) unsigned char raw[];
   SsmFusedSmem& s = *reinterpret_cast<SsmFusedSmem*>(raw);
@@ -813,18 +947,57 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
   // Load state S^T [sv, 128] for this warp's 16 value rows into registers.
   float hs[16][4];
   {
-    const float* s0 = a.state_in + (static_cast<std::int64_t>(h) * kD * a.sv);
+    if constexpr (std::is_same_v<TState, SsmBlockQ16_0>) {
+      const SsmBlockQ16_0* s0 =
+          static_cast<const SsmBlockQ16_0*>(a.state_in) + (static_cast<std::int64_t>(h) * a.sv);
+      const SsmBlockQ16_0* blk_lo = s0 + vb0 + vw + gi;
+      const SsmBlockQ16_0* blk_hi = s0 + vb0 + vw + gi + 8;
+      const float sc_lo = blk_lo->scale;
+      const float sc_hi = blk_hi->scale;
+      const auto* qs_lo = reinterpret_cast<const std::uint32_t*>(blk_lo->qs);
+      const auto* qs_hi = reinterpret_cast<const std::uint32_t*>(blk_hi->qs);
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int kk = (8 * nt) + (2 * ti);
-      const float2 lo = *reinterpret_cast<const float2*>(
-          s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk);
-      const float2 hi = *reinterpret_cast<const float2*>(
-          s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk);
-      hs[nt][0] = lo.x;
-      hs[nt][1] = lo.y;
-      hs[nt][2] = hi.x;
-      hs[nt][3] = hi.y;
+      for (int nt = 0; nt < 16; ++nt) {
+        const int pair_idx = (4 * nt) + ti;
+        const std::uint32_t p_lo = qs_lo[pair_idx];
+        const std::uint32_t p_hi = qs_hi[pair_idx];
+        hs[nt][0] = static_cast<float>(static_cast<std::int16_t>(p_lo & 0xffffu)) * sc_lo;
+        hs[nt][1] = static_cast<float>(static_cast<std::int16_t>(p_lo >> 16)) * sc_lo;
+        hs[nt][2] = static_cast<float>(static_cast<std::int16_t>(p_hi & 0xffffu)) * sc_hi;
+        hs[nt][3] = static_cast<float>(static_cast<std::int16_t>(p_hi >> 16)) * sc_hi;
+      }
+    } else if constexpr (std::is_same_v<TState, __half>) {
+      const __half* s0 =
+          static_cast<const __half*>(a.state_in) + (static_cast<std::int64_t>(h) * kD * a.sv);
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        const int kk = (8 * nt) + (2 * ti);
+        const __half2 lo = *reinterpret_cast<const __half2*>(
+            s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk);
+        const __half2 hi = *reinterpret_cast<const __half2*>(
+            s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk);
+        const float2 lof = __half22float2(lo);
+        const float2 hif = __half22float2(hi);
+        hs[nt][0] = lof.x;
+        hs[nt][1] = lof.y;
+        hs[nt][2] = hif.x;
+        hs[nt][3] = hif.y;
+      }
+    } else {
+      const float* s0 =
+          static_cast<const float*>(a.state_in) + (static_cast<std::int64_t>(h) * kD * a.sv);
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        const int kk = (8 * nt) + (2 * ti);
+        const float2 lo = *reinterpret_cast<const float2*>(
+            s0 + (static_cast<std::int64_t>(vb0 + vw + gi) * kD) + kk);
+        const float2 hi = *reinterpret_cast<const float2*>(
+            s0 + (static_cast<std::int64_t>(vb0 + vw + gi + 8) * kD) + kk);
+        hs[nt][0] = lo.x;
+        hs[nt][1] = lo.y;
+        hs[nt][2] = hi.x;
+        hs[nt][3] = hi.y;
+      }
     }
   }
 
@@ -1282,9 +1455,11 @@ __global__ void __launch_bounds__(kThreads, 2) SsmChunkedFusedKernel(const SsmFu
   }
 }
 
+template <typename TState>
 bool RaisedSsmChunkedFused() {
   static const bool raised =
-      cudaFuncSetAttribute(SsmChunkedFusedKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+      cudaFuncSetAttribute(SsmChunkedFusedKernel<TState>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
                            static_cast<int>(sizeof(SsmFusedSmem))) == cudaSuccess;
   return raised;
 }
@@ -1345,7 +1520,7 @@ struct SsmOwnersScanArgs {
   const float* d_head;
   const float* a_head;  // A [heads] when fused_dt, else nullptr
   float* dst;
-  float* states[kSsmOwnersMax];
+  void* states[kSsmOwnersMax];
   int owners;
   int rows_per_owner;
   int heads;
@@ -1362,6 +1537,7 @@ struct SsmOwnersScanArgs {
   float dt_max;
 };
 
+template <typename TState>
 __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
   ggml_cuda_pdl_sync();
   const int h = static_cast<int>(blockIdx.x);
@@ -1374,21 +1550,25 @@ __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
     const float d_val = a.d_head[h];
     const float dt_bias_h = a.fused_dt ? a.dt[h] : 0.0f;
     const float a_h = a.fused_dt ? a.a_head[h] : 0.0f;
-    float* state_ptr = a.states[o] + ((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk;
     const int base_tok = o * a.rows_per_owner;
 
-    if (a.sk == 128 && (a.d_inner % 4) == 0 &&
-        ((reinterpret_cast<std::uintptr_t>(a.conv) | reinterpret_cast<std::uintptr_t>(state_ptr)) %
-         16) == 0) {
-      float4 st = LoadStateV4EvictFirst(state_ptr + (lane * 4));
+    if constexpr (std::is_same_v<TState, SsmBlockQ16_0>) {
+      auto* blk =
+          static_cast<SsmBlockQ16_0*>(a.states[o]) + (static_cast<std::int64_t>(h) * a.sv) + col;
+      const std::uint64_t evict_policy = CreateEvictFirstPolicy();
+      float4 st = LoadQ16_0Lane4(blk, lane, evict_policy);
+      const bool conv_aligned =
+          (a.d_inner % 4) == 0 && (reinterpret_cast<std::uintptr_t>(a.conv) % 16) == 0;
       for (int t = 0; t < a.rows_per_owner; ++t) {
         const int tok = base_tok + t;
         const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
         const float x_val = conv_row[(h * a.sv) + col];
-        const float4 bv =
-            *reinterpret_cast<const float4*>(conv_row + a.d_inner + (hq * 128) + (lane * 4));
-        const float4 cv = *reinterpret_cast<const float4*>(
-            conv_row + a.d_inner + (a.qk_heads * 128) + (hq * 128) + (lane * 4));
+        const float* bp = conv_row + a.d_inner + (hq * 128) + (lane * 4);
+        const float* cp = conv_row + a.d_inner + (a.qk_heads * 128) + (hq * 128) + (lane * 4);
+        const float4 bv = conv_aligned ? *reinterpret_cast<const float4*>(bp)
+                                       : make_float4(bp[0], bp[1], bp[2], bp[3]);
+        const float4 cv = conv_aligned ? *reinterpret_cast<const float4*>(cp)
+                                       : make_float4(cp[0], cp[1], cp[2], cp[3]);
         float dt_val = 0.0f;
         float decay = 0.0f;
         if (lane == 0) {
@@ -1419,43 +1599,183 @@ __global__ void SsmOwnersScanKernel(const SsmOwnersScanArgs a) {
               fmaf(x_val, d_val, acc);
         }
       }
-      StoreStateV4Streaming(state_ptr + (lane * 4), st);
-    } else {
-      for (int t = 0; t < a.rows_per_owner; ++t) {
-        const int tok = base_tok + t;
-        const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
-        const float x_val = conv_row[(h * a.sv) + col];
-        const float* b_row = conv_row + a.d_inner + (hq * a.sk);
-        const float* c_row = conv_row + a.d_inner + (a.qk_heads * a.sk) + (hq * a.sk);
-        float dt_val = 0.0f;
-        float decay = 0.0f;
-        if (lane == 0) {
-          if (a.fused_dt) {
-            float gate_val = 0.0f;
-            const float raw = a.gate[(static_cast<std::int64_t>(tok) * a.dt_raw_stride) + h];
-            EvalFusedDt(raw, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, dt_val, gate_val);
-            decay = expf(gate_val);
-          } else {
-            decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
-            dt_val = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)];
+      StoreQ16_0Lane4(blk, st, lane, evict_policy);
+    } else if constexpr (std::is_same_v<TState, __half>) {
+      __half* state_ptr =
+          static_cast<__half*>(a.states[o]) + (((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk);
+      if (a.sk == 128) {
+        const std::uint64_t evict_policy = CreateEvictFirstPolicy();
+        float4 st = LoadF16Lane4(state_ptr + (lane * 4), evict_policy);
+        const bool conv_aligned =
+            (a.d_inner % 4) == 0 && (reinterpret_cast<std::uintptr_t>(a.conv) % 16) == 0;
+        for (int t = 0; t < a.rows_per_owner; ++t) {
+          const int tok = base_tok + t;
+          const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
+          const float x_val = conv_row[(h * a.sv) + col];
+          const float* bp = conv_row + a.d_inner + (hq * 128) + (lane * 4);
+          const float* cp = conv_row + a.d_inner + (a.qk_heads * 128) + (hq * 128) + (lane * 4);
+          const float4 bv = conv_aligned ? *reinterpret_cast<const float4*>(bp)
+                                         : make_float4(bp[0], bp[1], bp[2], bp[3]);
+          const float4 cv = conv_aligned ? *reinterpret_cast<const float4*>(cp)
+                                         : make_float4(cp[0], cp[1], cp[2], cp[3]);
+          float dt_val = 0.0f;
+          float decay = 0.0f;
+          if (lane == 0) {
+            if (a.fused_dt) {
+              float gate_val = 0.0f;
+              const float raw = a.gate[(static_cast<std::int64_t>(tok) * a.dt_raw_stride) + h];
+              EvalFusedDt(raw, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, dt_val,
+                          gate_val);
+              decay = expf(gate_val);
+            } else {
+              decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
+              dt_val = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)];
+            }
+          }
+          dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
+          decay = __shfl_sync(0xffffffffu, decay, 0);
+          const float dtx = dt_val * x_val;
+          st.x = fmaf(bv.x, dtx, st.x * decay);
+          st.y = fmaf(bv.y, dtx, st.y * decay);
+          st.z = fmaf(bv.z, dtx, st.z * decay);
+          st.w = fmaf(bv.w, dtx, st.w * decay);
+          float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+          }
+          if (lane == 0) {
+            a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
+                fmaf(x_val, d_val, acc);
           }
         }
-        dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
-        decay = __shfl_sync(0xffffffffu, decay, 0);
-        const float dtx = dt_val * x_val;
-        float acc = 0.0f;
-        for (int i = lane; i < a.sk; i += 32) {
-          const float s_new = fmaf(b_row[i], dtx, state_ptr[i] * decay);
-          state_ptr[i] = s_new;
-          acc = fmaf(s_new, c_row[i], acc);
-        }
+        StoreF16Lane4(state_ptr + (lane * 4), st, evict_policy);
+      } else {
+        for (int t = 0; t < a.rows_per_owner; ++t) {
+          const int tok = base_tok + t;
+          const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
+          const float x_val = conv_row[(h * a.sv) + col];
+          const float* b_row = conv_row + a.d_inner + (hq * a.sk);
+          const float* c_row = conv_row + a.d_inner + (a.qk_heads * a.sk) + (hq * a.sk);
+          float dt_val = 0.0f;
+          float decay = 0.0f;
+          if (lane == 0) {
+            if (a.fused_dt) {
+              float gate_val = 0.0f;
+              const float raw = a.gate[(static_cast<std::int64_t>(tok) * a.dt_raw_stride) + h];
+              EvalFusedDt(raw, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, dt_val,
+                          gate_val);
+              decay = expf(gate_val);
+            } else {
+              decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
+              dt_val = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)];
+            }
+          }
+          dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
+          decay = __shfl_sync(0xffffffffu, decay, 0);
+          const float dtx = dt_val * x_val;
+          float acc = 0.0f;
+          for (int i = lane; i < a.sk; i += 32) {
+            const float s_new = fmaf(b_row[i], dtx, __half2float(state_ptr[i]) * decay);
+            state_ptr[i] = __float2half_rn(s_new);
+            acc = fmaf(s_new, c_row[i], acc);
+          }
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-          acc += __shfl_down_sync(0xffffffffu, acc, off);
+          for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+          }
+          if (lane == 0) {
+            a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
+                fmaf(x_val, d_val, acc);
+          }
         }
-        if (lane == 0) {
-          a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
-              fmaf(x_val, d_val, acc);
+      }
+    } else {
+      float* state_ptr =
+          static_cast<float*>(a.states[o]) + (((static_cast<std::int64_t>(h) * a.sv) + col) * a.sk);
+
+      if (a.sk == 128 && (a.d_inner % 4) == 0 &&
+          ((reinterpret_cast<std::uintptr_t>(a.conv) | reinterpret_cast<std::uintptr_t>(state_ptr)) %
+           16) == 0) {
+        float4 st = LoadStateV4EvictFirst(state_ptr + (lane * 4));
+        for (int t = 0; t < a.rows_per_owner; ++t) {
+          const int tok = base_tok + t;
+          const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
+          const float x_val = conv_row[(h * a.sv) + col];
+          const float4 bv =
+              *reinterpret_cast<const float4*>(conv_row + a.d_inner + (hq * 128) + (lane * 4));
+          const float4 cv = *reinterpret_cast<const float4*>(
+              conv_row + a.d_inner + (a.qk_heads * 128) + (hq * 128) + (lane * 4));
+          float dt_val = 0.0f;
+          float decay = 0.0f;
+          if (lane == 0) {
+            if (a.fused_dt) {
+              float gate_val = 0.0f;
+              const float raw = a.gate[(static_cast<std::int64_t>(tok) * a.dt_raw_stride) + h];
+              EvalFusedDt(raw, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, dt_val,
+                          gate_val);
+              decay = expf(gate_val);
+            } else {
+              decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
+              dt_val = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)];
+            }
+          }
+          dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
+          decay = __shfl_sync(0xffffffffu, decay, 0);
+          const float dtx = dt_val * x_val;
+          st.x = fmaf(bv.x, dtx, st.x * decay);
+          st.y = fmaf(bv.y, dtx, st.y * decay);
+          st.z = fmaf(bv.z, dtx, st.z * decay);
+          st.w = fmaf(bv.w, dtx, st.w * decay);
+          float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+          }
+          if (lane == 0) {
+            a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
+                fmaf(x_val, d_val, acc);
+          }
+        }
+        StoreStateV4Streaming(state_ptr + (lane * 4), st);
+      } else {
+        for (int t = 0; t < a.rows_per_owner; ++t) {
+          const int tok = base_tok + t;
+          const float* conv_row = a.conv + (static_cast<std::int64_t>(tok) * a.conv_ch);
+          const float x_val = conv_row[(h * a.sv) + col];
+          const float* b_row = conv_row + a.d_inner + (hq * a.sk);
+          const float* c_row = conv_row + a.d_inner + (a.qk_heads * a.sk) + (hq * a.sk);
+          float dt_val = 0.0f;
+          float decay = 0.0f;
+          if (lane == 0) {
+            if (a.fused_dt) {
+              float gate_val = 0.0f;
+              const float raw = a.gate[(static_cast<std::int64_t>(tok) * a.dt_raw_stride) + h];
+              EvalFusedDt(raw, dt_bias_h, a_h, a.has_dt_clamp, a.dt_min, a.dt_max, dt_val,
+                          gate_val);
+              decay = expf(gate_val);
+            } else {
+              decay = expf(a.gate[(static_cast<std::int64_t>(tok) * a.sg2) + (h * a.sg1)]);
+              dt_val = a.dt[(static_cast<std::int64_t>(tok) * a.sb2) + (h * a.sb1)];
+            }
+          }
+          dt_val = __shfl_sync(0xffffffffu, dt_val, 0);
+          decay = __shfl_sync(0xffffffffu, decay, 0);
+          const float dtx = dt_val * x_val;
+          float acc = 0.0f;
+          for (int i = lane; i < a.sk; i += 32) {
+            const float s_new = fmaf(b_row[i], dtx, state_ptr[i] * decay);
+            state_ptr[i] = s_new;
+            acc = fmaf(s_new, c_row[i], acc);
+          }
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+          }
+          if (lane == 0) {
+            a.dst[(static_cast<std::int64_t>(tok) * a.d_inner) + (h * a.sv) + col] =
+                fmaf(x_val, d_val, acc);
+          }
         }
       }
     }
@@ -1485,7 +1805,7 @@ struct SsmOwnersConvScanArgs {
   const float* a_head;  // A [heads] when fused_dt, else nullptr
   float* dst;
   float* histories[kSsmOwnersMax];
-  float* states[kSsmOwnersMax];
+  void* states[kSsmOwnersMax];
   unsigned int* arrival_counters;  // per-LaunchContext [kSsmOwnersMax * kSsmConvScanMaxGroups]
   int owners;
   int heads;
@@ -1503,6 +1823,7 @@ struct SsmOwnersConvScanArgs {
   float dt_max;
 };
 
+template <typename TState>
 __global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwnersConvScanArgs a) {
   const int h0 = static_cast<int>(blockIdx.x) * a.heads_per_cta;
   const int col0 = static_cast<int>(blockIdx.y) * a.sv_per_cta;
@@ -1586,7 +1907,7 @@ __global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwner
   // conflict-free loads) to keep register pressure <= 40 regs/thread with
   // 0 spills (6 CTAs/SM = 100% occupancy on sm_121).
   const std::uint64_t evict_policy = CreateEvictFirstPolicy();
-  float* const state_owner = a.states[o];
+  void* const state_owner = a.states[o];
   const bool state_aligned = (reinterpret_cast<std::uintptr_t>(state_owner) & 15U) == 0U;
 
   // 2. For each head owned by this CTA (all in the same B/C group hq),
@@ -1637,16 +1958,15 @@ __global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwner
 
     int col_local = warp;
     if (col_local < col_count) {
-      float* state_ptr = state_owner +
-                         (((static_cast<std::int64_t>(h) * a.sv) + col0 + col_local) * 128) +
-                         (lane * 4);
-      if (state_aligned) {
-        float4 st = LoadStateV4EvictFirstPolicy(state_ptr, evict_policy);
+      if constexpr (std::is_same_v<TState, SsmBlockQ16_0>) {
+        auto* blk_ptr = static_cast<SsmBlockQ16_0*>(state_owner) +
+                        (static_cast<std::int64_t>(h) * a.sv) + col0 + col_local;
+        float4 st = LoadQ16_0Lane4(blk_ptr, lane, evict_policy);
         while (col_local < col_count) {
           const int next_local = col_local + 8;
           float4 st_next{};
           if (next_local < col_count) {
-            st_next = LoadStateV4EvictFirstPolicy(state_ptr + 1024, evict_policy);
+            st_next = LoadQ16_0Lane4(blk_ptr + 8, lane, evict_policy);
           }
           const float dtx = dt_val * smem_x[col_local];
           const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
@@ -1660,7 +1980,38 @@ __global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwner
           for (int off = 16; off > 0; off >>= 1) {
             acc += __shfl_down_sync(0xffffffffu, acc, off);
           }
-          StoreStateV4StreamingPolicy(state_ptr, st, evict_policy);
+          StoreQ16_0Lane4(blk_ptr, st, lane, evict_policy);
+          if (lane == 0) {
+            smem_y[col_local] = acc;
+          }
+          col_local = next_local;
+          blk_ptr += 8;
+          st = st_next;
+        }
+      } else if constexpr (std::is_same_v<TState, __half>) {
+        __half* state_ptr = static_cast<__half*>(state_owner) +
+                            (((static_cast<std::int64_t>(h) * a.sv) + col0 + col_local) * 128) +
+                            (lane * 4);
+        float4 st = LoadF16Lane4(state_ptr, evict_policy);
+        while (col_local < col_count) {
+          const int next_local = col_local + 8;
+          float4 st_next{};
+          if (next_local < col_count) {
+            st_next = LoadF16Lane4(state_ptr + 1024, evict_policy);
+          }
+          const float dtx = dt_val * smem_x[col_local];
+          const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
+          st.x = fmaf(bv.x, dtx, st.x * decay);
+          st.y = fmaf(bv.y, dtx, st.y * decay);
+          st.z = fmaf(bv.z, dtx, st.z * decay);
+          st.w = fmaf(bv.w, dtx, st.w * decay);
+          const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
+          float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+          }
+          StoreF16Lane4(state_ptr, st, evict_policy);
           if (lane == 0) {
             smem_y[col_local] = acc;
           }
@@ -1669,29 +2020,62 @@ __global__ void __launch_bounds__(256, 6) SsmOwnersConvScanKernel(const SsmOwner
           st = st_next;
         }
       } else {
-        while (col_local < col_count) {
-          float4 st = make_float4(state_ptr[0], state_ptr[1], state_ptr[2], state_ptr[3]);
-          const float dtx = dt_val * smem_x[col_local];
-          const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
-          st.x = fmaf(bv.x, dtx, st.x * decay);
-          st.y = fmaf(bv.y, dtx, st.y * decay);
-          st.z = fmaf(bv.z, dtx, st.z * decay);
-          st.w = fmaf(bv.w, dtx, st.w * decay);
-          const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
-          float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+        float* state_ptr = static_cast<float*>(state_owner) +
+                           (((static_cast<std::int64_t>(h) * a.sv) + col0 + col_local) * 128) +
+                           (lane * 4);
+        if (state_aligned) {
+          float4 st = LoadStateV4EvictFirstPolicy(state_ptr, evict_policy);
+          while (col_local < col_count) {
+            const int next_local = col_local + 8;
+            float4 st_next{};
+            if (next_local < col_count) {
+              st_next = LoadStateV4EvictFirstPolicy(state_ptr + 1024, evict_policy);
+            }
+            const float dtx = dt_val * smem_x[col_local];
+            const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
+            st.x = fmaf(bv.x, dtx, st.x * decay);
+            st.y = fmaf(bv.y, dtx, st.y * decay);
+            st.z = fmaf(bv.z, dtx, st.z * decay);
+            st.w = fmaf(bv.w, dtx, st.w * decay);
+            const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
+            float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
 #pragma unroll
-          for (int off = 16; off > 0; off >>= 1) {
-            acc += __shfl_down_sync(0xffffffffu, acc, off);
+            for (int off = 16; off > 0; off >>= 1) {
+              acc += __shfl_down_sync(0xffffffffu, acc, off);
+            }
+            StoreStateV4StreamingPolicy(state_ptr, st, evict_policy);
+            if (lane == 0) {
+              smem_y[col_local] = acc;
+            }
+            col_local = next_local;
+            state_ptr += 1024;
+            st = st_next;
           }
-          state_ptr[0] = st.x;
-          state_ptr[1] = st.y;
-          state_ptr[2] = st.z;
-          state_ptr[3] = st.w;
-          if (lane == 0) {
-            smem_y[col_local] = acc;
+        } else {
+          while (col_local < col_count) {
+            float4 st = make_float4(state_ptr[0], state_ptr[1], state_ptr[2], state_ptr[3]);
+            const float dtx = dt_val * smem_x[col_local];
+            const float4 bv = *reinterpret_cast<const float4*>(&smem_bc[lane * 4]);
+            st.x = fmaf(bv.x, dtx, st.x * decay);
+            st.y = fmaf(bv.y, dtx, st.y * decay);
+            st.z = fmaf(bv.z, dtx, st.z * decay);
+            st.w = fmaf(bv.w, dtx, st.w * decay);
+            const float4 cv = *reinterpret_cast<const float4*>(&smem_bc[128 + (lane * 4)]);
+            float acc = fmaf(st.x, cv.x, fmaf(st.y, cv.y, fmaf(st.z, cv.z, st.w * cv.w)));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+              acc += __shfl_down_sync(0xffffffffu, acc, off);
+            }
+            state_ptr[0] = st.x;
+            state_ptr[1] = st.y;
+            state_ptr[2] = st.z;
+            state_ptr[3] = st.w;
+            if (lane == 0) {
+              smem_y[col_local] = acc;
+            }
+            col_local += 8;
+            state_ptr += 1024;
           }
-          col_local += 8;
-          state_ptr += 1024;
         }
       }
     }
@@ -1742,7 +2126,11 @@ std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tenso
   if (auto checked = CheckSsmChunk(node); !checked) {
     return checked;
   }
-  if (!RaisedSsmChunkedFused()) {
+  const ggml_type state_type = node->src[5]->type;
+  const bool raised = state_type == GGML_TYPE_I16   ? RaisedSsmChunkedFused<SsmBlockQ16_0>()
+                      : state_type == GGML_TYPE_F16 ? RaisedSsmChunkedFused<__half>()
+                                                    : RaisedSsmChunkedFused<float>();
+  if (!raised) {
     (void)cudaGetLastError();
     return std::unexpected(KernelFailure{
         .error = KernelError::kUnknown,
@@ -1783,7 +2171,7 @@ std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tenso
         .gate = static_cast<const float*>(s3->data),
         .dt = static_cast<const float*>(s4->data),
         .a_head = a_head != nullptr ? static_cast<const float*>(a_head->data) : nullptr,
-        .state_in = static_cast<const float*>(state->data),
+        .state_in = state->data,
         .d_head = static_cast<const float*>(d_head->data),
         .dst = dst,
         .state_out = dst + (static_cast<std::int64_t>(d_inner) * tokens),
@@ -1805,7 +2193,16 @@ std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tenso
         .dt_max = dt_max,
     };
     const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(head_dim / kBV));
-    SsmChunkedFusedKernel<<<grid, kThreads, sizeof(SsmFusedSmem), context.stream()>>>(args);
+    if (state->type == GGML_TYPE_I16) {
+      SsmChunkedFusedKernel<SsmBlockQ16_0>
+          <<<grid, kThreads, sizeof(SsmFusedSmem), context.stream()>>>(args);
+    } else if (state->type == GGML_TYPE_F16) {
+      SsmChunkedFusedKernel<__half>
+          <<<grid, kThreads, sizeof(SsmFusedSmem), context.stream()>>>(args);
+    } else {
+      SsmChunkedFusedKernel<float>
+          <<<grid, kThreads, sizeof(SsmFusedSmem), context.stream()>>>(args);
+    }
   });
 }
 
@@ -1870,7 +2267,7 @@ std::expected<void, KernelFailure> RunSsmOwnersScan(LaunchContext& launch, ggml_
     args.a_head = a_head != nullptr ? static_cast<const float*>(a_head->data) : nullptr;
     args.dst = static_cast<float*>(node->data);
     for (int o = 0; o < owners; ++o) {
-      args.states[o] = static_cast<float*>(node->src[4 + o]->data);
+      args.states[o] = node->src[4 + o]->data;
     }
     args.owners = owners;
     args.rows_per_owner = static_cast<int>(conv->ne[1]) / owners;
@@ -1892,7 +2289,14 @@ std::expected<void, KernelFailure> RunSsmOwnersScan(LaunchContext& launch, ggml_
     const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>((head_dim + 7) / 8),
                     static_cast<unsigned>(owners));
     const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, context.stream());
-    ggml_cuda_kernel_launch(SsmOwnersScanKernel, params, args);
+    const ggml_type state_type = node->src[4]->type;
+    if (state_type == GGML_TYPE_I16) {
+      ggml_cuda_kernel_launch(SsmOwnersScanKernel<SsmBlockQ16_0>, params, args);
+    } else if (state_type == GGML_TYPE_F16) {
+      ggml_cuda_kernel_launch(SsmOwnersScanKernel<__half>, params, args);
+    } else {
+      ggml_cuda_kernel_launch(SsmOwnersScanKernel<float>, params, args);
+    }
   });
 }
 
@@ -1942,7 +2346,7 @@ std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, g
     args.dst = static_cast<float*>(scan->data);
     for (int o = 0; o < owners; ++o) {
       args.histories[o] = static_cast<float*>(conv->src[2 + o]->data);
-      args.states[o] = static_cast<float*>(scan->src[4 + o]->data);
+      args.states[o] = scan->src[4 + o]->data;
     }
     const int heads_per_group = heads / groups;
     int heads_per_cta = 1;
@@ -1984,7 +2388,14 @@ std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, g
     const dim3 grid(static_cast<unsigned>(heads / heads_per_cta), static_cast<unsigned>(sv_tiles),
                     static_cast<unsigned>(owners));
     const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, context.stream());
-    ggml_cuda_kernel_launch(SsmOwnersConvScanKernel, params, args);
+    const ggml_type state_type = scan->src[4]->type;
+    if (state_type == GGML_TYPE_I16) {
+      ggml_cuda_kernel_launch(SsmOwnersConvScanKernel<SsmBlockQ16_0>, params, args);
+    } else if (state_type == GGML_TYPE_F16) {
+      ggml_cuda_kernel_launch(SsmOwnersConvScanKernel<__half>, params, args);
+    } else {
+      ggml_cuda_kernel_launch(SsmOwnersConvScanKernel<float>, params, args);
+    }
   });
 }
 

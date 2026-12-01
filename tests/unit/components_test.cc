@@ -4698,6 +4698,96 @@ TEST(ComponentsTest, Mamba2SSDRectangularMatchesReference) {
   Compare(*in, formats, fixed_cells, steps, 1e-4);
 }
 
+TEST(ComponentsTest, Mamba2Q16_0StateContractAndOverride) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHeadDim = 64;
+  constexpr std::uint64_t kStateSize = 128;
+  constexpr std::uint64_t kGroups = 2;
+  constexpr std::uint64_t kConv = 4;
+
+  // 1. state_size == 128 defaults to Q16_0 (260 B per 128-element row).
+  auto in_default = MakeInstance(
+      C("attention.mamba2",
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+         P("state_size", I(kStateSize)), P("groups", I(kGroups))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in_default.has_value()) << in_default.error();
+  const auto st_default = in_default->def->state(*in_default);
+  ASSERT_EQ(st_default.tensors.size(), 2U);
+  EXPECT_EQ(st_default.tensors[1].encoding, Encoding::kQ16_0);
+  EXPECT_EQ(st_default.tensors[1].cell_bytes, kHeads * kHeadDim * 260U);
+
+  // 2. state_size != 128 defaults to F32 and rejects explicit q16_0.
+  auto in_small = MakeInstance(
+      C("attention.mamba2",
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(16)), P("heads", I(kHeads)),
+         P("state_size", I(16)), P("groups", I(kGroups))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in_small.has_value()) << in_small.error();
+  EXPECT_EQ(in_small->def->state(*in_small).tensors[1].encoding, Encoding::kF32);
+
+  auto in_small_q16 = MakeInstance(
+      C("attention.mamba2", {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(16)),
+                             P("heads", I(kHeads)), P("state_size", I(16)), P("groups", I(kGroups)),
+                             P("state_encoding", ParamValue(std::string("q16_0")))}),
+      kFacts, Site::kLayer, 0, 1);
+  EXPECT_FALSE(in_small_q16.has_value());
+
+  // 3. ApplyRecurrentStateEncoding switches Mamba2 between f32, f16, and default q16_0
+  //    without leaving a state_encoding param when restored to default q16_0.
+  spec::ModelSpec model{};
+  model.stages.push_back(spec::Stage{});
+  model.stages[0].layers.push_back(spec::Layer{});
+  model.stages[0].layers[0].components.push_back(
+      C("attention.mamba2",
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+         P("state_size", I(kStateSize)), P("groups", I(kGroups))}));
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF32).has_value());
+  {
+    const auto* p = model.stages[0].layers[0].components[0].Find("state_encoding");
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->value, ParamValue(std::string("f32")));
+  }
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF16).has_value());
+  {
+    const auto* p = model.stages[0].layers[0].components[0].Find("state_encoding");
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->value, ParamValue(std::string("f16")));
+  }
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kQ16_0).has_value());
+  EXPECT_EQ(model.stages[0].layers[0].components[0].Find("state_encoding"), nullptr);
+
+  // 4. Explicit f32 and f16 state encodings match Reference.
+  const std::uint64_t d_inner = kHeads * kHeadDim;
+  const std::uint64_t conv_ch = d_inner + 2 * kGroups * kStateSize;
+  const std::uint64_t tot = d_inner + conv_ch + kHeads;
+  std::vector<format::TensorFormat> formats(10);
+  formats[0] = Matrix(Encoding::kF32, kWidth, tot);
+  formats[1] = Matrix(Encoding::kF32, kConv, conv_ch);
+  formats[2] = Vector(conv_ch);
+  formats[3] = Vector(kHeads);
+  formats[4] = Vector(kHeads);
+  formats[5] = Vector(kHeads);
+  formats[6] = Vector(d_inner);
+  formats[7] = Matrix(Encoding::kF32, d_inner, kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 2, 0, 0, 2)}}},
+      {.shape = {.segments = {Seg(0, 1, 2, 0, 1)}}},
+  };
+  const std::array<std::uint64_t, 2> fixed_cells{1, 1};
+  for (const std::string_view enc : {"f32", "f16"}) {
+    auto in = MakeInstance(
+        C("attention.mamba2",
+          {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+           P("heads", I(kHeads)), P("state_size", I(kStateSize)), P("groups", I(kGroups)),
+           P("conv_bias", ParamValue(true)),
+           P("state_encoding", ParamValue(std::string(enc)))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    Compare(*in, formats, fixed_cells, steps, 1e-3);
+  }
+}
+
 TEST(ComponentsTest, MlaSplitKvBMatchesReference) {
   constexpr std::uint64_t kHeads = 4;
   constexpr std::uint64_t kQLoraRank = 16;

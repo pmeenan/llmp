@@ -3903,9 +3903,13 @@ std::expected<void, KernelFailure> CheckSsmChunk(const ggml_tensor* node) {
   const std::int64_t d_inner = static_cast<std::int64_t>(heads) * head_dim;
   const std::int64_t conv_ch = d_inner + (2 * static_cast<std::int64_t>(groups) * state_size);
   const std::int64_t nt = xbc->ne[1];
+  const bool state_type_ok =
+      state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_F16 || state->type == GGML_TYPE_I16;
+  const std::int64_t expected_state_ne0 =
+      state->type == GGML_TYPE_I16 ? kQ16_0BlockI16 : state_size;
   if (nt < 64 || xbc->ne[0] != conv_ch || xbc->ne[2] != 1 || xbc->ne[3] != 1 ||
       conv_w->ne[0] != 4 || conv_w->ne[1] != conv_ch || conv_w->ne[2] != 1 || conv_w->ne[3] != 1 ||
-      ggml_nelements(hist) != 3 * conv_ch || state->ne[0] != state_size ||
+      ggml_nelements(hist) != 3 * conv_ch || state->ne[0] != expected_state_ne0 ||
       state->ne[1] != head_dim || state->ne[2] != heads || state->ne[3] != 1 ||
       d_head->ne[0] != heads || d_head->ne[1] != 1 ||
       (conv_bias != nullptr && (conv_bias->ne[0] != conv_ch || conv_bias->ne[1] != 1))) {
@@ -3923,12 +3927,12 @@ std::expected<void, KernelFailure> CheckSsmChunk(const ggml_tensor* node) {
     }
   }
   if (!IsF32(node) || !IsF32(xbc) || !IsF32(hist) || !IsF32(conv_w) || !IsF32(s3) || !IsF32(s4) ||
-      !IsF32(state) || !IsF32(d_head) ||
+      !state_type_ok || !IsF32(d_head) ||
       (a_head != nullptr && (!IsF32(a_head) || !Packed(a_head))) ||
       (conv_bias != nullptr && (!IsF32(conv_bias) || !Packed(conv_bias))) || !Packed(node) ||
       !Packed(hist) || !Packed(conv_w) || !Packed(state) || !Packed(d_head) ||
       (fused_dt && !Packed(s4))) {
-    return Rejected("llmp.ssm.chunk requires F32 operands");
+    return Rejected("llmp.ssm.chunk requires F32 operands (and F32/F16/Q16_0 state)");
   }
   if (xbc->nb[0] != sizeof(float) ||
       xbc->nb[1] < static_cast<std::size_t>(conv_ch) * sizeof(float) ||
@@ -3957,8 +3961,9 @@ std::expected<void, KernelFailure> CheckSsmChunk(const ggml_tensor* node) {
     }
   }
   if (!Bound(node)) return Rejected("llmp.ssm.chunk dst must be bound");
-  if (!Aligned(conv_w, 16) || !Aligned(state, 8) || !Aligned(node, 8)) {
-    return Rejected("llmp.ssm.chunk requires 16B-aligned conv_w and 8B-aligned state/dst");
+  const std::size_t state_align = state->type == GGML_TYPE_F32 ? 8 : 4;
+  if (!Aligned(conv_w, 16) || !Aligned(state, state_align) || !Aligned(node, 8)) {
+    return Rejected("llmp.ssm.chunk requires 16B-aligned conv_w and aligned state/dst");
   }
   return {};
 }
@@ -4089,10 +4094,22 @@ std::expected<void, KernelFailure> CheckSsmOwnersScan(const ggml_tensor* node) {
     return Rejected("llmp.ssm.owners_scan operands must be bound and disjoint");
   }
   const std::int64_t state_elems = static_cast<std::int64_t>(state_size) * d_inner;
+  const ggml_type lead_type = node->src[4]->type;
+  const bool lead_type_ok =
+      lead_type == GGML_TYPE_F32 || lead_type == GGML_TYPE_F16 ||
+      (state_size == kQ16_0BlockElements && lead_type == GGML_TYPE_I16);
+  if (!lead_type_ok) {
+    return Rejected("llmp.ssm.owners_scan invalid state type");
+  }
+  const std::int64_t expected_elems =
+      lead_type == GGML_TYPE_I16 ? (state_elems / kQ16_0BlockElements) * kQ16_0BlockI16
+                                 : state_elems;
+  const std::size_t state_align = lead_type == GGML_TYPE_F16 ? 2 : 4;
   for (int o = 0; o < owners; ++o) {
     const ggml_tensor* s = node->src[4 + o];
-    if (!IsF32(s) || !Packed(s) || !Bound(s) || ggml_nelements(s) != state_elems ||
-        !Disjoint(node, s, false) || !Disjoint(conv, s, false)) {
+    if (s->type != lead_type || !Packed(s) || !Bound(s) || !Aligned(s, state_align) ||
+        ggml_nelements(s) != expected_elems || !Disjoint(node, s, false) ||
+        !Disjoint(conv, s, false)) {
       return Rejected("llmp.ssm.owners_scan invalid state");
     }
     for (int p = 0; p < o; ++p) {

@@ -6730,7 +6730,7 @@ struct Mamba2Segment {
   NodeId silu{}, conv_add{}, conv_bias_r{}, ssm_conv{};
   NodeId concat{}, hist_r{}, cols_cont{}, xbc_tr{};
   NodeId hist_tail{}, hist_tail_cont{}, hist_kept{}, hist_store{};
-  NodeId state_r{}, rec_r{}, rec_store{};
+  NodeId state_r{}, state_widen{}, rec_r{}, rec_store{};
   NodeId d_r{}, mul_d{}, add_skip{};
   TensorId xbc_seg{}, hist_state{}, conv_w{}, conv_bias{};
   TensorId gate_seg{}, dt_seg{}, rec_state{}, d_w{}, idx{};
@@ -6871,11 +6871,23 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
     return std::nullopt;
   }
   m.idx = c.node(m.hist_store).src[2];
-  // Recurrent state reshape + CacheStore.
-  m.state_r = Made(c, sn.src[5]);
-  if (!Is(c, m.state_r, Op::kReshape) || only(sn.src[5]) != scan) return std::nullopt;
+  // Recurrent state reshape + optional widening conversion (F16/Q16_0 -> F32) + CacheStore.
+  const NodeId state_src = Made(c, sn.src[5]);
+  if (Is(c, state_src, Op::kConvert) && only(sn.src[5]) == scan) {
+    m.state_widen = state_src;
+    const TensorId shaped = c.node(m.state_widen).src[0];
+    m.state_r = Made(c, shaped);
+    if (!Is(c, m.state_r, Op::kReshape) || only(shaped) != m.state_widen) return std::nullopt;
+  } else {
+    m.state_r = state_src;
+    if (!Is(c, m.state_r, Op::kReshape) || only(sn.src[5]) != scan) return std::nullopt;
+  }
   m.rec_state = c.node(m.state_r).src[0];
-  if (c.producer(m.rec_state).key != Prim(Op::kState)) return std::nullopt;
+  const Encoding state_enc = c.tensor(m.rec_state).format.encoding;
+  const bool widened_ok = m.state_widen.valid()
+                              ? (state_enc == Encoding::kF16 || state_enc == Encoding::kQ16_0)
+                              : (state_enc == Encoding::kF32);
+  if (c.producer(m.rec_state).key != Prim(Op::kState) || !widened_ok) return std::nullopt;
   m.rec_r = only(sn.out[1]);
   m.rec_store = Is(c, m.rec_r, Op::kReshape) ? only(c.node(m.rec_r).out[0]) : NodeId{};
   if (!Is(c, m.rec_store, Op::kCacheStore) || c.node(m.rec_store).src[0] != m.rec_state ||
@@ -6906,6 +6918,9 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
               m.hist_kept, m.hist_store, m.ssm_conv, m.silu,   m.x_view,    m.b_view,
               m.c_view,    m.x_cont,     m.b_cont,   m.c_cont, m.state_r,   m.scan,
               m.rec_r,     m.rec_store,  m.d_r,      m.mul_d,  m.add_skip})) {
+    return std::nullopt;
+  }
+  if (m.state_widen.valid() && !b.Add(m.state_widen)) {
     return std::nullopt;
   }
   if (m.conv_add.valid() && !b.Add({m.conv_bias_r, m.conv_add})) {
@@ -7035,7 +7050,9 @@ std::optional<Match> SsmChunkMatch(const MatchContext& c, NodeId anchor) {
     dt_gate.reset();
   }
 
-  const ir::TensorDesc state_d = DenseDesc(Encoding::kF32, {m.state_size, m.head_dim, m.heads, 1});
+  const ir::TensorDesc& state_in_d = c.tensor(c.node(m.state_r).out[0]);
+  const ir::TensorDesc state_out_d =
+      DenseDesc(Encoding::kF32, {m.state_size, m.head_dim, m.heads, 1});
   const auto check_cap = [&](const ir::SsmChunkParams& p, TensorId s3, TensorId s4,
                              TensorId a_head) {
     std::array<const ir::TensorDesc*, 9> s = {
@@ -7044,11 +7061,12 @@ std::optional<Match> SsmChunkMatch(const MatchContext& c, NodeId anchor) {
         &c.tensor(m.conv_w),
         &c.tensor(s3),
         &c.tensor(s4),
-        &state_d,
+        &state_in_d,
         &c.tensor(m.d_w),
         m.conv_bias.valid() ? &c.tensor(m.conv_bias) : nullptr,
         a_head.valid() ? &c.tensor(a_head) : nullptr};
-    const std::array<const ir::TensorDesc*, 2> o = {&c.tensor(c.node(m.add_skip).out[0]), &state_d};
+    const std::array<const ir::TensorDesc*, 2> o = {&c.tensor(c.node(m.add_skip).out[0]),
+                                                    &state_out_d};
     const std::size_t nsrc = p.fused_dt ? 9 : (m.conv_bias.valid() ? 8 : 7);
     return Has(c, ir::Fused(FusedKind::kSsmChunk), std::span(s).first(nsrc), o, ir::ToBytes(p));
   };

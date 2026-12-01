@@ -665,7 +665,7 @@ constexpr std::array<Rule, 9> kSsmChunkRules = {
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = 4, .encodings = kF32, .layouts = kDense},
-     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32F16Q16_0, .layouts = kDenseOrGgml},
      {.operand = 6, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
@@ -4947,10 +4947,18 @@ bool AcceptsSsmChunk(const ex::CapabilityQuery& q) {
                       xbc->memory->nb[1] % 4 != 0)) {
     return false;
   }
-  for (const std::uint8_t at :
-       {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{5}, std::uint8_t{6}}) {
+  for (const std::uint8_t at : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{6}}) {
     const auto* op = Operand(q, at);
     if (op->memory && !PackedOf(op, 4)) return false;
+  }
+  if (state->encoding == Encoding::kQ16_0) {
+    if (state->layout != Layout::kGgmlBlocks || !PackedQ16_0(state)) return false;
+  } else if (state->encoding == Encoding::kF16) {
+    if (state->layout != Layout::kDense || (state->memory && !PackedOf(state, 2))) return false;
+  } else if (state->encoding == Encoding::kF32) {
+    if (state->layout != Layout::kDense || (state->memory && !PackedOf(state, 4))) return false;
+  } else {
+    return false;
   }
   return true;
 }
@@ -5054,11 +5062,24 @@ bool AcceptsSsmOwnersScan(const ex::CapabilityQuery& q) {
     }
   }
   const std::uint64_t state_elems = std::uint64_t{p->state_size} * d_inner;
+  const auto* lead = Operand(q, 6);
+  if (!lead) return false;
+  const bool lead_ok =
+      lead->encoding == Encoding::kF32 || lead->encoding == Encoding::kF16 ||
+      (p->state_size == 128 && lead->encoding == Encoding::kQ16_0);
+  if (!lead_ok) return false;
+  const Layout want_layout =
+      lead->encoding == Encoding::kQ16_0 ? Layout::kGgmlBlocks : Layout::kDense;
+  const std::uint64_t state_el = lead->encoding == Encoding::kF16 ? 2 : 4;
   for (std::uint32_t o = 0; o < p->owners; ++o) {
     const auto* s = Operand(q, static_cast<std::uint8_t>(6 + o));
-    if (!s || s->encoding != Encoding::kF32 || s->layout != Layout::kDense ||
-        s->ne[0] * s->ne[1] * s->ne[2] * s->ne[3] != state_elems ||
-        (s->memory && !PackedOf(s, 4))) {
+    if (!s || s->encoding != lead->encoding || s->layout != want_layout ||
+        s->ne[0] * s->ne[1] * s->ne[2] * s->ne[3] != state_elems) {
+      return false;
+    }
+    if (lead->encoding == Encoding::kQ16_0) {
+      if (!PackedQ16_0(s)) return false;
+    } else if (s->memory && !PackedOf(s, state_el)) {
       return false;
     }
   }
