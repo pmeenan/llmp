@@ -57,15 +57,17 @@ struct Gemm {
   void* d = nullptr;
   std::int64_t ldd = 0;
   void* workspace = nullptr;  // Workspace() bytes, or null when that is 0
-  const float* c = nullptr;   // the residual added in the epilogue, or none
+  const void* c = nullptr;    // the residual added in the epilogue (F32, or BF16 if bf16_c), or none
   std::int64_t ldc = 0;
-  bool bf16_out = false;  // when true, d is BF16 (n % 8 == 0, ldd % 8 == 0, c == nullptr)
+  bool bf16_out = false;  // when true, d is BF16 (n % 8 == 0, ldd % 8 == 0; c null or bf16_c)
+  bool bf16_c = false;    // when true, c is BF16 (n % 8 == 0, ldc % 8 == 0)
 };
 
 bool Available();
 // CUTLASS's workspace for a call of these sizes on the current device (0 or
 // a multiple of 256), with or without the residual operand c.
-std::size_t Workspace(int m, int n, int k, bool residual = false, bool bf16_out = false);
+std::size_t Workspace(int m, int n, int k, bool residual = false, bool bf16_out = false,
+                      bool bf16_c = false);
 // Queues the GEMM on `stream` (a cudaStream_t): 0 on success; > 0 refused
 // with nothing queued (can_implement); < 0 a failure after queueing began.
 int Run(const Gemm& gemm, void* stream);

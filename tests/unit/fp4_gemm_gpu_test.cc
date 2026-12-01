@@ -371,27 +371,33 @@ TEST_F(Fp4GemmTest, LongInputsFromRowsGiveWayToTheGgmlGemm) {
   EXPECT_FALSE(accepts(kGlu, 16320, 8192));  // the two-pass quantization's K
   EXPECT_TRUE(accepts(kGlu, 32768, 8192));
   EXPECT_FALSE(accepts(kGlu, 32832, 512));
-  // The residual form gives way alike (it declares from kFp4AddMinRows rows).
+  // The residual form matches the plain form's long-K rule (one-pass
+  // quantization wins from 512 rows through kOnePassMaxK) and excludes
+  // (64, 512) for F32 residuals where 128/256 rows dip on GB10.
   constexpr std::string_view kAdd = "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms";
+  EXPECT_TRUE(accepts(kAdd, 8192, 64));
+  EXPECT_FALSE(accepts(kAdd, 8192, 128));
+  EXPECT_FALSE(accepts(kAdd, 8192, 256));
+  EXPECT_TRUE(accepts(kAdd, 8192, 512));
   EXPECT_TRUE(accepts(kAdd, 8192, 8192));
-  EXPECT_FALSE(accepts(kAdd, 17408, 8192));
-  EXPECT_FALSE(accepts(kAdd, 28672, 8192));
+  EXPECT_TRUE(accepts(kAdd, 17408, 64));
+  EXPECT_FALSE(accepts(kAdd, 17408, 256));
+  EXPECT_TRUE(accepts(kAdd, 17408, 512));
+  EXPECT_TRUE(accepts(kAdd, 28672, 8192));
+  EXPECT_FALSE(accepts(kAdd, 32832, 8192));
 }
 
 // The exact boundary: K 16,320 (the largest multiple of 64 below 16,384) is
-// the FP4 GEMM's, 16,384 is handed off (the plain form from 256 to 511 rows,
-// the residual form from 256).
+// the FP4 GEMM's, 16,384 is handed off from 256 to 511 rows (and past
+// kOnePassMaxK from 256 rows).
 TEST_F(Fp4GemmTest, LongKBoundaryIsSixteenThousandThreeHundredEightyFour) {
   if (!fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
-  for (const std::string_view name :
-       {"llmp.decode.fp4_gemm.nvfp4.scale_atoms", "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"}) {
-    SCOPED_TRACE(name);
-    EXPECT_TRUE(Accepts(name, 16320, 300));
-    EXPECT_FALSE(Accepts(name, 16384, 300));
-  }
-  EXPECT_FALSE(Accepts("llmp.decode.fp4_gemm_add.nvfp4.scale_atoms", 16384, 8192));
-  EXPECT_TRUE(Accepts("llmp.decode.fp4_gemm.nvfp4.scale_atoms", 16384, 8192));
   constexpr std::string_view kPlain = "llmp.decode.fp4_gemm.nvfp4.scale_atoms";
+  constexpr std::string_view kAdd = "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms";
+  EXPECT_TRUE(Accepts(kPlain, 16320, 300));
+  EXPECT_FALSE(Accepts(kPlain, 16384, 300));
+  EXPECT_TRUE(Accepts(kAdd, 16384, 8192));
+  EXPECT_TRUE(Accepts(kPlain, 16384, 8192));
   EXPECT_TRUE(Accepts(kPlain, 16320, 256));
   EXPECT_FALSE(Accepts(kPlain, 16384, 256));
   EXPECT_TRUE(Accepts(kPlain, 16384, 255));  // below the rows, K does not matter
@@ -922,6 +928,105 @@ TEST_F(Fp4GemmTest, OnePassQuantizeAndGluBf16AreBitExactAtK16384AndK17408) {
                           fp4::PaddedRows(rows) * 4),
               0)
         << "row_scales mismatch";
+  }
+}
+
+TEST_F(Fp4GemmTest, Bf16ResidualMatchesF32Reference) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(149);
+  for (const Case cs :
+       {Case{1024, 256, 5, 1024}, Case{5120, 512, 65, 5184}, Case{16384, 256, 129, 16384}}) {
+    SCOPED_TRACE(std::format("k {} n {} rows {} stride {}", cs.k, cs.n, cs.rows, cs.x_stride));
+    const DeviceWeight w = Weight(cs.k, cs.n, 1, rng);
+    const float* x = Upload(Values(cs.x_stride * cs.rows, rng));
+    const std::size_t yn = cs.n * cs.rows;
+    const auto reference = Get<float>(GgmlGemm(w, 0, cs.n, x, cs.rows, cs.x_stride), yn);
+    const auto c_raw = Values(yn, rng);
+    std::vector<std::uint16_t> c_bf16_host(yn);
+    std::vector<float> added_f32(yn);
+    std::vector<std::uint16_t> added_bf16(yn);
+    for (std::size_t i = 0; i < yn; ++i) {
+      c_bf16_host[i] = FloatToBf16Rne(c_raw[i]);
+      added_f32[i] = reference[i] + Bf16ToFloat(c_bf16_host[i]);
+      added_bf16[i] = FloatToBf16Rne(added_f32[i]);
+    }
+    const std::uint16_t* c_bf16 = Upload(c_bf16_host);
+    const std::uint64_t need_f32 =
+        decode::Fp4GemmScratch(cs.k, cs.n, cs.rows, true, false, false, true);
+    const std::uint64_t need_bf16 =
+        decode::Fp4GemmScratch(cs.k, cs.n, cs.rows, true, false, true, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(std::max(need_f32, need_bf16)));
+    // 1. BF16 residual -> F32 output (ResidualBf16C)
+    {
+      float* y = reinterpret_cast<float*>(Allocate(yn * 4));
+      decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                        .outputs = cs.n,
+                        .x = x,
+                        .rows = cs.rows,
+                        .x_stride = cs.x_stride,
+                        .y = y,
+                        .y_stride = cs.n,
+                        .scratch = scratch,
+                        .scratch_bytes = need_f32};
+      p.c_bf16 = c_bf16;
+      p.c_stride = cs.n;
+      const auto ran = decode::RunFp4Gemm(p, nullptr);
+      ASSERT_TRUE(ran.has_value()) << ran.error();
+      EXPECT_TRUE(BitEqual(Get<float>(y, yn), added_f32)) << "bf16 residual -> f32 out";
+    }
+    // 2. BF16 residual -> BF16 output (ResidualBf16)
+    {
+      std::uint16_t* y = reinterpret_cast<std::uint16_t*>(Allocate(yn * 2));
+      decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                        .outputs = cs.n,
+                        .x = x,
+                        .rows = cs.rows,
+                        .x_stride = cs.x_stride,
+                        .y = nullptr,
+                        .y_stride = cs.n,
+                        .scratch = scratch,
+                        .scratch_bytes = need_bf16};
+      p.c_bf16 = c_bf16;
+      p.c_stride = cs.n;
+      p.y_bf16 = y;
+      const auto ran = decode::RunFp4Gemm(p, nullptr);
+      ASSERT_TRUE(ran.has_value()) << ran.error();
+      EXPECT_EQ(Get<std::uint16_t>(y, yn), added_bf16) << "bf16 residual -> bf16 out";
+    }
+  }
+  // 3. Refusals: both c and c_bf16, F32 c + BF16 y, misaligned c_bf16, overlap.
+  {
+    constexpr std::uint64_t k = 1024, n = 256, rows = 17;
+    const DeviceWeight w = Weight(k, n, 1, rng);
+    const float* x = Upload(Values(k * rows, rng));
+    const float* c_f32 = Upload(Values(n * rows, rng));
+    const std::uint16_t* c_b = Upload(std::vector<std::uint16_t>(n * rows, 0x3F80U));
+    const std::uint64_t need = decode::Fp4GemmScratch(k, n, rows, true, false, true, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(need));
+    float* y_f32 = reinterpret_cast<float*>(Allocate(n * rows * 4));
+    std::uint16_t* y_b = reinterpret_cast<std::uint16_t*>(Allocate(n * rows * 2));
+    decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                      .outputs = n,
+                      .x = x,
+                      .rows = rows,
+                      .x_stride = k,
+                      .y = y_f32,
+                      .y_stride = n,
+                      .scratch = scratch,
+                      .scratch_bytes = need};
+    p.c = c_f32;
+    p.c_bf16 = c_b;
+    p.c_stride = n;
+    EXPECT_FALSE(decode::RunFp4Gemm(p, nullptr).has_value()) << "both c and c_bf16";
+    p.c_bf16 = nullptr;
+    p.y = nullptr;
+    p.y_bf16 = y_b;
+    EXPECT_FALSE(decode::RunFp4Gemm(p, nullptr).has_value()) << "f32 c with bf16 y";
+    p.c = nullptr;
+    p.c_bf16 = y_b;
+    EXPECT_FALSE(decode::RunFp4Gemm(p, nullptr).has_value()) << "overlapping c_bf16 and y_bf16";
+    p.c_bf16 = c_b + 1;
+    EXPECT_FALSE(decode::RunFp4Gemm(p, nullptr).has_value()) << "misaligned c_bf16";
   }
 }
 

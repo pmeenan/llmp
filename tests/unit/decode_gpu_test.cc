@@ -4104,7 +4104,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                 bound->tmpl == decode::Template::kFp8Gemm ||
                         bound->tmpl == decode::Template::kPreparedFp8Gemm
                     ? decode::kFp8GemmMinRows
-                    : decode::kFp8FusedMinRows);
+                    : (bound->tmpl == decode::Template::kFp8GemmAdd ? decode::kFp8AddMinRows
+                                                                    : decode::kFp8FusedMinRows));
       EXPECT_EQ(impl.capability->device.min_arch, 121U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }

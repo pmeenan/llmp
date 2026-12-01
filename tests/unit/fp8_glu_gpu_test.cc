@@ -232,7 +232,9 @@ TEST_F(Fp8GluTest, DeclaredForSm121Only) {
     const auto& c = *at->capability;
     EXPECT_EQ(c.device.min_arch, 121U);
     EXPECT_EQ(c.device.max_arch, 121U);
-    EXPECT_EQ(c.shape.min_rows, decode::kFp8FusedMinRows);
+    EXPECT_EQ(c.shape.min_rows, name.find("add") != std::string_view::npos
+                                    ? decode::kFp8AddMinRows
+                                    : decode::kFp8FusedMinRows);
     EXPECT_FALSE(c.row_invariant);
     EXPECT_EQ(c.op, name.find("glu") != std::string_view::npos
                         ? ir::Fused(ir::FusedKind::kGluMatMul)

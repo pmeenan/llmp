@@ -143,6 +143,7 @@ struct Product {
   std::uint64_t x_head_stride = 0;
   ir::GluParams glu{};
   const float* c = nullptr;
+  const void* c_bf16 = nullptr;  // RunFp4Gemm: BF16 residual rows (16-byte aligned, outputs/stride % 8 == 0)
   std::uint64_t c_stride = 0;
   // RunFp8Gemm only (XM1): x's rows already quantized (RunFp8Prepare's
   // payload, ir::Fp8PreparedBytes), its codes and scales; the GEMM reads
@@ -258,14 +259,15 @@ Status RunDequantGemm(const Product& product, void* blas, Stream stream);
 // V3's); 16 rows and fewer stay with the vector kernels, so it starts at the
 // next measured count, 32.
 inline constexpr std::uint32_t kFp8GemmMinRows = 32;
-// The XM4 fused forms (GLU into the input quantization, residual in the
-// epilogue) run from here (measured, docs/experiments/m35-xm4 screen, GB10):
-// at 1024 rows and above each form is 1.08-1.76x the separate operations with
-// disjoint ranges on all six shapes (Qwen3.8-27B, MiMo-V2.6, DeepSeek V3
-// down and o_proj); below it some shapes are short of 1.05x or slower (MiMo
-// shared down 0.905x at 512, Qwen3.8 o_proj 0.900x at 256), so the separate
-// operations stay.
+// The XM4 GLU fused form (GLU into the input quantization) runs from here
+// (measured, docs/experiments/m35-xm4 screen, GB10): at 1024 rows and above
+// each form is 1.08-1.76x the separate operations with disjoint ranges on all
+// six shapes; below it MiMo shared down GLU is 0.905x at 512.
 inline constexpr std::uint32_t kFp8FusedMinRows = 1024;
+// The residual-only epilogue fusion (Template::kFp8GemmAdd) wins with disjoint
+// ranges on all three measured o_proj+add shapes from 512 rows on GB10
+// (dsv3 1.131x, mimo 1.048x, qwen27 1.103x at 512; 0.926-1.016x at 32-256).
+inline constexpr std::uint32_t kFp8AddMinRows = 512;
 // `prepared` (XM1): of a Product with prepared rows, only the workspace.
 // `tensor_scaled` (NV4P, Fp8TensorScaled): the weight's scale grid too.
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
@@ -321,12 +323,12 @@ Status RunRmsNormFp8PrepareBf16Projs(const float* x, std::uint64_t rows, std::ui
 // from the payload's row scales in the scratch. Refused, with nothing
 // queued, as RunFp8Gemm refuses.
 // The plain form runs from the rows of the GEMM it replaces (kernels/common/
-// nvfp4_gemm_band.h Nvfp4GemmMinRows); the residual form from here: the
-// lowest measured count from which fp4_gemm_add ran at least 1.05 times the
-// GEMM then ggml.add on every measured shape (1.13x to 1.43x, ranges
-// disjoint; Qwen3.8-27B's and Llama 3.3 70B's o_proj, GB10,
-// benchmarks/decode_templates --case fp4_fused, docs/experiments/m35-nv4p).
-inline constexpr std::uint32_t kFp4AddMinRows = 512;
+// nvfp4_gemm_band.h Nvfp4GemmMinRows); the residual form (fp4_gemm_add) wins
+// with disjoint ranges on GB10 from 4 to 64 rows (1.045x to 1.131x) and from
+// 512 to 8,192 rows (1.311x to 1.414x) on Qwen3.8-27B and Llama 3.3 70B o_proj
+// (benchmarks/decode_templates --case fp4_fused); AcceptsFp4GemmAdd excludes
+// (64, 512) for F32 residuals where 128/256 rows dip (0.910x-0.978x).
+inline constexpr std::uint32_t kFp4AddMinRows = 4;
 // The GLU form (fp4_glu_gemm, with its residual) from here, at an input row
 // of fp4::kOnePassMinK to kOnePassMaxK values (implementations.cc
 // AcceptsFp4GluGemm): where its quantization reads each GLU value once
@@ -340,7 +342,8 @@ inline constexpr std::uint32_t kFp4AddMinRows = 512;
 // not declared.
 inline constexpr std::uint32_t kFp4GluMinRows = 4;
 std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual = false, bool prepared = false, bool bf16_out = false);
+                             bool residual = false, bool prepared = false, bool bf16_out = false,
+                             bool bf16_c = false);
 // Whether a product of this weight, slice and output fits the GEMM.
 bool Fp4GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);
 Status RunFp4Gemm(const Product& product, Stream stream);

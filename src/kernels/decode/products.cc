@@ -1555,11 +1555,11 @@ bool Fp4GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
 }
 
 std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual, bool prepared, bool bf16_out) {
+                             bool residual, bool prepared, bool bf16_out, bool bf16_c) {
   if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return 0;
   const std::uint64_t workspace = fp4::Workspace(static_cast<int>(rows), static_cast<int>(outputs),
-                                                 static_cast<int>(k), residual, bf16_out);
+                                                 static_cast<int>(k), residual, bf16_out, bf16_c);
   if (prepared) return Round256(fp4::PaddedRows(rows) * 4) + workspace;
   return fp4::RowsLayout{.k = k, .rows = rows}.bytes() + workspace;
 }
@@ -1655,11 +1655,18 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
     return Refused(std::format("fp4 gemm: rows {} (1 to {})", p.rows, kMaxMatrixRows));
   const bool bf16_out = p.y_bf16 != nullptr;
   const bool bf16_glu = p.x_bf16 != nullptr || p.up_bf16 != nullptr;
+  const bool bf16_c = p.c_bf16 != nullptr;
+  if (bf16_c && p.c != nullptr)
+    return Refused("fp4 gemm: cannot specify both F32 and BF16 residuals");
+  const void* const c_ptr = bf16_c ? p.c_bf16 : static_cast<const void*>(p.c);
+  const std::uint64_t c_elem = bf16_c ? 2U : 4U;
   void* const y_ptr = bf16_out ? p.y_bf16 : static_cast<void*>(p.y);
   const std::uint64_t y_elem = bf16_out ? 2U : 4U;
-  if (bf16_out && (p.y != nullptr || p.c != nullptr || p.outputs % 8 != 0 || p.y_stride % 8 != 0))
+  if (bf16_out &&
+      (p.y != nullptr || (c_ptr != nullptr && !bf16_c) || p.outputs % 8 != 0 || p.y_stride % 8 != 0))
     return Refused(
-        "fp4 gemm: BF16 output requires y == null, no residual, and outputs/stride multiples of 8");
+        "fp4 gemm: BF16 output requires y == null, no F32 residual, and outputs/stride multiples "
+        "of 8");
   if (bf16_glu && (p.x_bf16 == nullptr || p.up_bf16 == nullptr || p.x != nullptr ||
                    p.up != nullptr || p.prepared_codes != nullptr || p.prepared_scales != nullptr))
     return Refused("fp4 gemm: BF16 GLU requires both x_bf16 and up_bf16 without F32/prepared");
@@ -1688,16 +1695,15 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
     if (!Apart(up_ptr, span(p.up_stride, op->k, x_elem), y_ptr, y_bytes))
       return Refused("fp4 gemm: the GLU's up overlaps the output");
   }
-  if (p.c != nullptr) {
-    if (reinterpret_cast<std::uintptr_t>(p.c) % 16 != 0 || p.c_stride % 4 != 0 ||
-        (p.rows > 1 && p.c_stride < p.outputs))
+  if (c_ptr != nullptr) {
+    if (reinterpret_cast<std::uintptr_t>(c_ptr) % 16 != 0 || p.c_stride % (16 / c_elem) != 0 ||
+        (bf16_c && p.outputs % 8 != 0) || (p.rows > 1 && p.c_stride < p.outputs))
       return Refused(
-          "fp4 gemm: the residual must be 16-byte aligned with rows of whole float4s, a row "
-          "apart");
-    if (!Apart(p.c, span(p.c_stride, p.outputs), y_ptr, y_bytes))
+          "fp4 gemm: the residual must be 16-byte aligned with valid row stride, a row apart");
+    if (!Apart(c_ptr, span(p.c_stride, p.outputs, c_elem), y_ptr, y_bytes))
       return Refused("fp4 gemm: the residual overlaps the output");
   }
-  const bool residual = p.c != nullptr;
+  const bool residual = c_ptr != nullptr;
   const bool prepared = p.prepared_codes != nullptr || p.prepared_scales != nullptr;
   const fp4::RowsLayout q{.k = op->k, .rows = p.rows};
   const auto* payload = static_cast<const std::byte*>(p.prepared_codes);
@@ -1708,17 +1714,18 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
     return Refused(
         "fp4 gemm: prepared rows are one 16-byte aligned payload of codes, atoms and row scales, "
         "with no GLU");
-  const std::uint64_t need = Fp4GemmScratch(op->k, p.outputs, p.rows, residual, prepared, bf16_out);
+  const std::uint64_t need =
+      Fp4GemmScratch(op->k, p.outputs, p.rows, residual, prepared, bf16_out, bf16_c);
   if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_ptr, x_bytes, y_ptr, y_bytes); !ok)
     return ok;
   if (up_ptr != nullptr && !Apart(p.scratch, need, up_ptr, span(p.up_stride, op->k, x_elem)))
     return Refused("fp4 gemm: the scratch overlaps the GLU's up");
-  if (residual && !Apart(p.scratch, need, p.c, span(p.c_stride, p.outputs)))
+  if (residual && !Apart(p.scratch, need, c_ptr, span(p.c_stride, p.outputs, c_elem)))
     return Refused("fp4 gemm: the scratch overlaps the residual");
   if (prepared) {
     const std::uint64_t bytes = ir::Fp4PreparedBytes(op->k, p.rows);
     if (bytes != q.bytes() || !Apart(payload, bytes, y_ptr, y_bytes) ||
-        (residual && !Apart(payload, bytes, p.c, span(p.c_stride, p.outputs))) ||
+        (residual && !Apart(payload, bytes, c_ptr, span(p.c_stride, p.outputs, c_elem))) ||
         !Apart(payload, bytes, p.scratch, need))
       return Refused("fp4 gemm: the prepared rows overlap the output, residual or scratch");
   }
@@ -1739,12 +1746,13 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
       .d = y_ptr,
       .ldd = static_cast<std::int64_t>(p.y_stride),
       .workspace = fp4::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
-                                  static_cast<int>(op->k), residual, bf16_out) != 0
+                                  static_cast<int>(op->k), residual, bf16_out, bf16_c) != 0
                        ? workspace
                        : nullptr,
-      .c = p.c,
+      .c = c_ptr,
       .ldc = static_cast<std::int64_t>(p.c_stride),
-      .bf16_out = bf16_out};
+      .bf16_out = bf16_out,
+      .bf16_c = bf16_c};
   const auto rows32 = static_cast<std::uint32_t>(p.rows);
   const auto k32 = static_cast<std::uint32_t>(op->k);
   int e = 0;

@@ -59,11 +59,14 @@ constexpr int kAlignAB = 32;  // FP4 elements: 16 bytes
 template <class ElementC, class Scheduler, class ElementD = float>
 struct Config {
   static constexpr int kAlignD = std::is_same_v<ElementD, cutlass::bfloat16_t> ? 8 : 4;
+  static constexpr int kAlignC =
+      std::is_same_v<ElementC, cutlass::bfloat16_t> ? 8 : (std::is_void_v<ElementC> ? kAlignD : 4);
+  using ElementSource = std::conditional_t<std::is_void_v<ElementC>, float, ElementC>;
   using Fusion = cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<
-      cutlass::epilogue::thread::Identity, ElementD, float, float, float, float>;
+      cutlass::epilogue::thread::Identity, ElementD, float, float, ElementSource, float>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, Tile, Cluster,
-      cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignD,
+      cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignC,
       ElementD, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
       Fusion>::CollectiveOp;
   using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
@@ -80,7 +83,10 @@ struct Config {
 };
 using Plain = Config<void, cutlass::gemm::PersistentScheduler, float>;
 using PlainBf16 = Config<void, cutlass::gemm::PersistentScheduler, cutlass::bfloat16_t>;
-using Residual = Config<float, void, float>;
+using Residual = Config<float, cutlass::gemm::PersistentScheduler, float>;
+using ResidualBf16C = Config<cutlass::bfloat16_t, cutlass::gemm::PersistentScheduler, float>;
+using ResidualBf16 =
+    Config<cutlass::bfloat16_t, cutlass::gemm::PersistentScheduler, cutlass::bfloat16_t>;
 
 // The rows from which the tiles are swizzled in groups along N, so that a
 // wave's tiles share A and B rows in L2 (M >= 1,024 gives >= 8 M-tiles).
@@ -193,8 +199,9 @@ bool DeviceIsSm121() {
 
 bool Available() { return DeviceIsSm121(); }
 
-std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out) {
-  if (residual && bf16_out) return 0;
+std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out, bool bf16_c) {
+  if (residual && bf16_out && !bf16_c) return 0;
+  if (!residual && bf16_c) return 0;
   const Device dev = DeviceOf();
   static const float kAny = 0.0F;
   const Gemm g{.m = m,
@@ -203,9 +210,15 @@ std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out) {
                .ldd = n,
                .c = residual ? &kAny : nullptr,
                .ldc = n,
-               .bf16_out = bf16_out};
+               .bf16_out = bf16_out,
+               .bf16_c = bf16_c};
   const std::size_t bytes =
-      residual   ? Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev))
+      residual
+          ? (bf16_c ? (bf16_out
+                           ? ResidualBf16::Op::get_workspace_size(ArgumentsOf<ResidualBf16>(g, dev))
+                           : ResidualBf16C::Op::get_workspace_size(
+                                 ArgumentsOf<ResidualBf16C>(g, dev)))
+                    : Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev)))
       : bf16_out ? PlainBf16::Op::get_workspace_size(ArgumentsOf<PlainBf16>(g, dev))
                  : Plain::Op::get_workspace_size(ArgumentsOf<Plain>(g, dev));
   return (bytes + 255) / 256 * 256;
@@ -215,17 +228,26 @@ int Run(const Gemm& gemm, void* stream) {
   if (!Available()) return 1;
   const Device dev = DeviceOf();
   if (dev.sms <= 0) return 1;
-  if (gemm.c != nullptr && gemm.bf16_out) return 1;
+  if (gemm.bf16_c && gemm.c == nullptr) return 1;
+  if (gemm.c != nullptr && gemm.bf16_out && !gemm.bf16_c) return 1;
   if (gemm.bf16_out && (gemm.n % 8 != 0 || gemm.ldd % 8 != 0)) return 1;
+  if (gemm.bf16_c && (gemm.n % 8 != 0 || gemm.ldc % 8 != 0)) return 1;
   auto* s = static_cast<cudaStream_t>(stream);
-  if (gemm.c != nullptr) return RunOf<Residual>(gemm, dev, s);
+  if (gemm.c != nullptr) {
+    if (gemm.bf16_c) {
+      return gemm.bf16_out ? RunOf<ResidualBf16>(gemm, dev, s)
+                           : RunOf<ResidualBf16C>(gemm, dev, s);
+    }
+    return RunOf<Residual>(gemm, dev, s);
+  }
   return gemm.bf16_out ? RunOf<PlainBf16>(gemm, dev, s) : RunOf<Plain>(gemm, dev, s);
 }
 
 #else
 
 bool Available() { return false; }
-std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/, bool /*bf16_out*/) {
+std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/, bool /*bf16_out*/,
+                      bool /*bf16_c*/) {
   return 0;
 }
 int Run(const Gemm& /*gemm*/, void* /*stream*/) { return 1; }

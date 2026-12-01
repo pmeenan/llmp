@@ -279,6 +279,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   }
 
   const bool bf16_y_cutlass = (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
+                               tmpl == Template::kFp4GemmAdd || tmpl == Template::kFp4GluGemm ||
                                tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
                               y.desc.format.encoding == format::Encoding::kBF16;
   const bool bf16_y_dequant = tmpl == Template::kDequantGemm &&
@@ -393,10 +394,19 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
         return Reject("selected FP4 GLU GEMM gate and up encodings must match");
     }
     if (add || inputs.size() == 4) {
-      if (auto ok = extra(inputs.back(), y.desc, false, GemmTemplate(tmpl), g.c); !ok)
+      const bool allow_bf16_c = tmpl == Template::kFp4GemmAdd || tmpl == Template::kFp4GluGemm;
+      if (auto ok = extra(inputs.back(), y.desc, allow_bf16_c, GemmTemplate(tmpl), g.c); !ok)
         return std::unexpected(ok.error());
-      if (g.c.nb[0] != sizeof(float) || (GemmTemplate(tmpl) && g.c.nb[1] % 16 != 0))
-        return Reject("selected product residual rows must be packed F32");
+      if (g.c.type == StorageType::kBF16) {
+        if (g.outputs % 8 != 0 || g.c.nb[0] != sizeof(std::uint16_t) ||
+            (GemmTemplate(tmpl) && g.c.nb[1] % 16 != 0))
+          return Reject("selected product BF16 residual rows must be packed BF16 multiples of 8");
+      } else {
+        if (bf16_y)
+          return Reject("selected product BF16 output does not accept an F32 residual");
+        if (g.c.nb[0] != sizeof(float) || (GemmTemplate(tmpl) && g.c.nb[1] % 16 != 0))
+          return Reject("selected product residual rows must be packed F32");
+      }
     }
   }
   if (fp8_rows) {
@@ -746,8 +756,13 @@ class BoundCall final : public BoundSelectedCall {
             p.up_stride = up_stride;
           }
           p.glu = g.glu;
-          p.c = static_cast<const float*>((*extras)[1]);
-          p.c_stride = g.c.ref ? g.c.nb[1] / sizeof(float) : 0;
+          if (g.c.ref && g.c.type == StorageType::kBF16) {
+            p.c_bf16 = (*extras)[1];
+            p.c_stride = g.c.nb[1] / sizeof(std::uint16_t);
+          } else {
+            p.c = static_cast<const float*>((*extras)[1]);
+            p.c_stride = g.c.ref ? g.c.nb[1] / sizeof(float) : 0;
+          }
           if (g.tmpl == Template::kPreparedFp8Gemm) {  // XM1: one batch (ShapeSingle)
             const auto* payload = static_cast<const std::byte*>(g.prepared.facts().data);
             p.prepared_codes = payload;
@@ -935,7 +950,8 @@ class Call final : public SelectedCall {
     // the alphas), then CUTLASS's workspace.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp4Template(g->tmpl))
       return Fp4GemmScratch(g->k, g->outputs, g->rows, static_cast<bool>(g->c.ref),
-                            g->tmpl == Template::kPreparedFp4Gemm, g->y_type == StorageType::kBF16);
+                            g->tmpl == Template::kPreparedFp4Gemm, g->y_type == StorageType::kBF16,
+                            g->c.ref && g->c.type == StorageType::kBF16);
     // Affine decode products: an act-order weight's input gathered by the
     // order (D-133), then the tensor-core form's prepared input (F11-2d),
     // reused by every batch in turn on the call's stream.

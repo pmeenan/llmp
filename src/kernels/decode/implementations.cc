@@ -426,7 +426,11 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
     if (!glu && residual == nullptr) return false;
     const auto* gate = Operand(q, 1);
     const auto* y = Operand(q, execution::kOutputOperand);
-    if ((residual || glu) && y && y->encoding == Encoding::kBF16) return false;
+    const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
+    const bool bf16_residual =
+        Plain == &AcceptsFp4Plain && residual != nullptr && residual->encoding == Encoding::kBF16;
+    if (bf16_y && !(Plain == &AcceptsFp4Plain && (residual == nullptr || bf16_residual)))
+      return false;
     const auto dense_f32 = [](const execution::OperandFormat& o) {
       return o.encoding == Encoding::kF32 && o.layout == Layout::kDense && Packed(o, 4);
     };
@@ -474,7 +478,8 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
         return false;
       }
     }
-    if (residual && (!dense_f32(*residual) || (y && y->ne[0] && residual->ne != y->ne)))
+    if (residual && (!(bf16_residual ? dense_bf16(*residual) : dense_f32(*residual)) ||
+                     (y && y->ne[0] && residual->ne != y->ne)))
       return false;
     if (Plain == &AcceptsFp8Plain) {
       if (const auto* w = Operand(q, 0);
@@ -522,7 +527,12 @@ bool AcceptsFp4Gemm(const execution::CapabilityQuery& q) {
 }
 bool AcceptsFp4GemmAdd(const execution::CapabilityQuery& q) {
   if (!AcceptsDeclaredGemm<&AcceptsFp4Plain>(q)) return false;
-  return Fp4QueryK(q) < kFp4LongK || q.rows < kFp4LongKRows;
+  const auto* residual = Operand(q, 2);
+  const bool bf16_c = residual != nullptr && residual->encoding == Encoding::kBF16;
+  if (!bf16_c && q.rows > 64 && q.rows < 512) return false;
+  const std::uint64_t k = Fp4QueryK(q);
+  return k < kFp4LongK || q.rows < kFp4LongKRows ||
+         (q.rows >= kFp4LongKUntil && k <= fp4::kOnePassMaxK);
 }
 bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
   // Measured only over the one-pass quantization; the two-pass GLU form ran
@@ -1453,8 +1463,12 @@ Declared Declare(const Bound& b) {
       d.rule_count = 3;
       break;
     case Template::kFp4GemmAdd:
+      // (w, x, b): AcceptsFp4GemmAdd checks the rest (F32 or BF16 residual).
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32OrBf16)};
+      d.rule_count = 3;
+      break;
     case Template::kVectorAdd:
-      // (w, x, b): AcceptsFp4Gemm / AcceptsVectorAdd checks the rest.
+      // (w, x, b): AcceptsVectorAdd checks the rest.
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32)};
       d.rule_count = 3;
       break;
@@ -1785,7 +1799,8 @@ Implementation Declaration(const Declared& d) {
                              ? ir::Fused(ir::FusedKind::kGluMatMul)
                              : ir::Fused(ir::FusedKind::kMatMulAdd);
       c.accepts = &AcceptsFp8Gemm;
-      c.shape.min_rows = kFp8FusedMinRows;
+      c.shape.min_rows =
+          d.bound.tmpl == Template::kFp8GemmAdd ? kFp8AddMinRows : kFp8FusedMinRows;
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp8::kGroup;
       c.shape.n_multiple = fp8::kGroup;

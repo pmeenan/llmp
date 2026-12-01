@@ -1055,13 +1055,18 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
     EXPECT_TRUE(fused(rows, true, true).empty());
   }
   // At decode rows (<= 16), the zero-SMEM register vector_add epilogue fuses
-  // the residual; in the GEMM band below kFp8FusedMinRows (32..512), the
-  // separate GLU, quantization, GEMM and add stay.
+  // the residual; in the GEMM band below kFp8AddMinRows (32..256), the
+  // separate GLU, quantization, GEMM and add stay; from kFp8AddMinRows (512)
+  // below kFp8FusedMinRows (1024), fp8_gemm_add takes the residual adds while
+  // the GLU stays separate.
   EXPECT_EQ(fused(16, true, false),
             (std::vector<std::string>{"mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split",
                                       "mul_mat_add/3 llmp.decode.vector_add.fp8_scaled.split"}));
-  for (const std::uint64_t rows : {std::uint64_t{32}, std::uint64_t{512}})
+  for (const std::uint64_t rows : {std::uint64_t{32}, std::uint64_t{256}})
     EXPECT_TRUE(fused(rows, true, false).empty()) << rows;
+  EXPECT_EQ(fused(512, true, false),
+            (std::vector<std::string>{"mul_mat_add/3 llmp.decode.fp8_gemm_add.fp8_scaled.split",
+                                      "mul_mat_add/3 llmp.decode.fp8_gemm_add.fp8_scaled.split"}));
 }
 
 // XM1: in a plan that takes the FP8 GEMM, the products of one input (a
@@ -1139,7 +1144,7 @@ TEST(DecodeSelectedProducts, Fp8SiblingProductsShareOneQuantization) {
     // five prepared products; o_proj its own (fused with the add from 1024).
     EXPECT_EQ(std::ranges::count(got, prepare), 2);
     EXPECT_EQ(std::ranges::count(got, prepared), 5);
-    const auto own = rows >= de::kFp8FusedMinRows
+    const auto own = rows >= de::kFp8AddMinRows
                          ? "fused.mul_mat_add llmp.decode.fp8_gemm_add.fp8_scaled.split"
                          : "mul_mat llmp.decode.fp8_gemm.fp8_scaled.split";
     EXPECT_EQ(std::ranges::count(got, std::string(own)), 1);
