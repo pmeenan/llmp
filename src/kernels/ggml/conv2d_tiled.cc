@@ -28,7 +28,7 @@ std::expected<Conv2dTilePlan, KernelFailure> CheckConv2dTiledF32(const ggml_tens
         !ggml_is_contiguous(node) || !detail::Bound(node) || !detail::Bound(w) ||
         !detail::Bound(x) || !detail::AllSane({node, w, x}) || detail::AnyEmpty({node, w, x}) ||
         !detail::AllCurrent({node, w, x}) || !detail::Aligned(w, ggml_type_size(w->type)) ||
-        !detail::Aligned(x, sizeof(float)) || !detail::Aligned(node, sizeof(float)) ||
+        !detail::Aligned(x, 8) || !detail::Aligned(node, 16) ||
         !detail::Disjoint(node, w, false) || !detail::Disjoint(node, x, false))
       return detail::Rejected("tiled BF16 convolution requires contiguous F32/BF16 operands");
     const auto* p = node->op_params;

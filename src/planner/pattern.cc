@@ -1054,7 +1054,7 @@ std::optional<Match> SplitModulateMatch(const MatchContext& c, NodeId anchor) {
         rows.view_of = {};
         rows.view_offset = 0;
       }
-    } else if (x.shape().rank > 2) {
+    } else if (x.shape().rank > 2 || side->period != x.ne(1)) {
       continue;
     }
     std::ranges::sort(nodes);
@@ -1139,7 +1139,7 @@ std::optional<Match> SplitGatedResidualMatch(const MatchContext& c, NodeId ancho
       if (!side ||
           (cd.shape().rank == 3 &&
            cd.shape().ne != ir::ShapeOf({cd.ne(0), side->period, side->images}).ne) ||
-          (cd.shape().rank <= 2 && side->images != 1))
+          (cd.shape().rank <= 2 && (side->images != 1 || side->period != cd.ne(1))))
         continue;
       std::vector<NodeId> nodes;
       nodes.push_back(anchor);

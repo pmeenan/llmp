@@ -1890,13 +1890,11 @@ std::expected<void, KernelFailure> RunSsmOwnersConvScan(LaunchContext& launch, g
   }
   static_assert(LaunchContext::kSsmArrivalCounters >=
                 static_cast<std::size_t>(kSsmOwnersMax * kSsmConvScanMaxGroups));
-  unsigned int* const arrival_counters = launch.ssm_arrival_counters();
-  if (arrival_counters == nullptr) {
-    return std::unexpected(KernelFailure{
-        .error = KernelError::kUnknown,
-        .detail = "llmp.ssm.owners_conv_scan missing per-context arrival counters",
-    });
+  auto counters = launch.EnsureSsmArrivalCounters();
+  if (!counters) {
+    return std::unexpected(counters.error());
   }
+  unsigned int* const arrival_counters = *counters;
   return launch.Run(base::Bytes(0), [conv, scan,
                                      arrival_counters](ggml_backend_cuda_context& context) {
     const int owners = static_cast<int>(LlmpOpInt(conv, 0));

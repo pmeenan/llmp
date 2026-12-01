@@ -61,66 +61,11 @@ std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* no
 // rows: the fewest rows from which every measured chunk was at least 1.05x in
 // both runs. 0 keeps GGML's kernel: an unmeasured ratio or device, or a cell
 // that never cleared 1.05x. Below 128 rows (unmeasured) GGML's kernels stay.
-std::int64_t Fa2BandMinRows(int cc, std::int64_t head, std::int64_t ratio) {
-  struct Cell {
-    std::int64_t head, ratio, gb10, sm86;  // the first in-band rows, 0 never
-  };
-  static constexpr Cell kCells[] = {
-      // D64: GB10 1.06-3.2x from 128 rows across GQA ratios 1..8 and 16; sm_86
-      // ratio 1 from 1,024 (1.6x), 8 only at 4,096 (1.10x; 1.03-1.05x below),
-      // 16 never (1.03-1.09x).
-      {64, 1, 128, 1024},
-      {64, 2, 128, 0},
-      {64, 3, 128, 0},
-      {64, 4, 128, 0},
-      {64, 5, 128, 0},
-      {64, 6, 128, 0},
-      {64, 7, 128, 0},
-      {64, 8, 128, 4096},
-      {64, 16, 128, 0},
-      // D96 (Phi-3.5): ratio 1 from 256 (GB10 1.26-3.3x) or 1,024 (sm_86 1.7-1.9x);
-      // ratio 4 from 128 (1.4-4.3x).
-      {96, 1, 256, 1024},
-      {96, 4, 128, 128},
-      // D128: ratios GGML runs group-one at (1, 2, 5-7) 1.16-4.0x on GB10 from
-      // 128 rows; sm_86 from 1,024 (1), 256 (2) or 128 (5-7). Ratio 3 (GGML's
-      // 4-column tile) 1.31-1.83x on GB10, from 1,024 on sm_86 (1.00x at 256).
-      // Grouped by 4 or 8: 1.10-1.17x on GB10 at 4,096 rows, 1.02-1.06x at
-      // 256-1,024; never on sm_86 (0.98-1.06x).
-      {128, 1, 128, 1024},
-      {128, 2, 128, 256},
-      {128, 3, 128, 1024},
-      {128, 4, 4096, 0},
-      {128, 5, 128, 128},
-      {128, 6, 128, 128},
-      {128, 7, 128, 128},
-      {128, 8, 4096, 0},
-      // D256: ratio 1 (GLM's expanded MLA) from 128 on GB10 (1.24-5.8x), 1,024
-      // on sm_86; ratios 2, 3, 4 and 6 from 256 (GB10 1.33-3.35x; sm_86 1.06-1.48x
-      // but ratio 4 1.03-1.12x, never).
-      {256, 1, 128, 1024},
-      {256, 2, 256, 256},
-      {256, 3, 256, 256},
-      {256, 4, 256, 0},
-      {256, 6, 256, 256},
-      {256, 8, 256, 0},
-      // D512: warp-split-D 64x32 tile (4 M-warps x 2 D-warps) on GB10.
-      {512, 1, 128, 0},
-      {512, 2, 128, 0},
-      {512, 4, 128, 0},
-      {512, 8, 128, 0},
-  };
-  const bool gb10 = cc == 121;
-  if (!gb10 && cc != 86) return 0;  // unmeasured devices keep GGML's kernels
-  for (const Cell& cell : kCells) {
-    if (cell.head == head && cell.ratio == ratio) return gb10 ? cell.gb10 : cell.sm86;
-  }
-  return 0;
-}
-
+// Table lives in fa2_prefill.h (fa2::BandMinRows) so capabilities and planning
+// share one source of truth.
 bool Fa2MeasuredBand(int cc, const ggml_tensor* node) {
   const std::int64_t first =
-      Fa2BandMinRows(cc, node->src[0]->ne[0], node->src[0]->ne[2] / node->src[1]->ne[2]);
+      fa2::BandMinRows(cc, node->src[0]->ne[0], node->src[0]->ne[2] / node->src[1]->ne[2]);
   return first != 0 && node->src[0]->ne[1] >= first;
 }
 

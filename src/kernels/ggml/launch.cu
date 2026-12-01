@@ -183,16 +183,6 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
       return Rejected("the scratch workspace overlaps the cuBLAS workspace");
     }
   }
-  unsigned int* ssm_arrival_counters = nullptr;
-  const std::size_t counter_bytes = kSsmArrivalCounters * kSsmArrivalStride * sizeof(unsigned int);
-  if (cudaMalloc(&ssm_arrival_counters, counter_bytes) != cudaSuccess ||
-      cudaMemset(ssm_arrival_counters, 0, counter_bytes) != cudaSuccess) {
-    if (ssm_arrival_counters != nullptr) (void)cudaFree(ssm_arrival_counters);
-    (void)cudaGetLastError();
-    return std::unexpected(
-        KernelFailure{.error = KernelError::kUnknown,
-                      .detail = "failed to allocate per-context SSM arrival counters"});
-  }
   auto context = std::make_unique<ggml_backend_cuda_context>(device);
   auto pool = std::make_unique<WorkspacePool>(workspace.base, workspace.size.value());
   context->streams[device][0] = static_cast<cudaStream_t>(native->handle);
@@ -203,9 +193,36 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     context->cublas_handles[device][0] = cublas->native();
     ++cublas->borrowers_;
   }
-  return std::unique_ptr<LaunchContext>(new LaunchContext(device, execution, stream, *native,
-                                                          std::move(context), std::move(pool),
-                                                          workspace, cublas, ssm_arrival_counters));
+  return std::unique_ptr<LaunchContext>(new LaunchContext(
+      device, execution, stream, *native, std::move(context), std::move(pool), workspace, cublas));
+}
+
+std::expected<unsigned int*, KernelFailure> LaunchContext::EnsureSsmArrivalCounters() {
+  if (ssm_arrival_counters_ != nullptr) {
+    return ssm_arrival_counters_;
+  }
+  if (capturing_) {
+    return Rejected("SSM arrival counters cannot be allocated during CUDA graph capture");
+  }
+  if (!providers::GuardBlockingDriverCall().ok()) {
+    return Rejected("SSM arrival counters cannot be allocated in submit region");
+  }
+  int current = -1;
+  if (cudaGetDevice(&current) != cudaSuccess || current != device_) {
+    return Rejected(std::format("device {} is not current on this thread", device_));
+  }
+  unsigned int* counters = nullptr;
+  const std::size_t counter_bytes = kSsmArrivalCounters * kSsmArrivalStride * sizeof(unsigned int);
+  if (cudaMalloc(&counters, counter_bytes) != cudaSuccess ||
+      cudaMemset(counters, 0, counter_bytes) != cudaSuccess) {
+    if (counters != nullptr) (void)cudaFree(counters);
+    (void)cudaGetLastError();
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kUnknown,
+                      .detail = "failed to allocate per-context SSM arrival counters"});
+  }
+  ssm_arrival_counters_ = counters;
+  return ssm_arrival_counters_;
 }
 
 std::expected<void, KernelFailure> LaunchContext::LendCublas(CublasHandle* cublas) {
@@ -257,7 +274,7 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
                              providers::StreamId stream, providers::NativeStream native,
                              std::unique_ptr<ggml_backend_cuda_context> context,
                              std::unique_ptr<WorkspacePool> pool, Workspace workspace,
-                             CublasHandle* cublas, unsigned int* ssm_arrival_counters)
+                             CublasHandle* cublas)
     : id_([] {
         static std::atomic<std::uint64_t> next{1};
         return next.fetch_add(1, std::memory_order_relaxed);
@@ -269,8 +286,7 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
       pool_(std::move(pool)),
       context_(std::move(context)),
       workspace_(workspace),
-      cublas_(cublas),
-      ssm_arrival_counters_(ssm_arrival_counters) {
+      cublas_(cublas) {
   if (const char* env = std::getenv("LLMP_LANE_DELAY_CYCLES"); env != nullptr) {
     lane_delay_cycles_ = std::strtoull(env, nullptr, 10);
   }

@@ -2772,8 +2772,9 @@ __global__ void Mxfp8MoeUnsortKernel(const float4* __restrict__ d, Route r,
   const int c = static_cast<int>(idx % n4);
   const int slot = static_cast<int>(idx / n4);
   const int p = r.position[slot];
+  const float nan = __uint_as_float(0x7fc00000u);
   out[idx] =
-      p >= 0 ? d[(static_cast<std::int64_t>(p) * n4) + c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      p >= 0 ? d[(static_cast<std::int64_t>(p) * n4) + c] : make_float4(nan, nan, nan, nan);
 }
 
 }  // namespace

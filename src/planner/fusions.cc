@@ -1008,6 +1008,9 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
   const auto match_grouped = [&](TensorId t, TensorId& in_t, TensorId& norm_w, float& eps) -> bool {
     const NodeId r_out = Made(c, t);
     if (!Is(c, r_out, Op::kReshape) || !b.Add(r_out)) return false;
+    const ir::TensorDesc& routd = c.tensor(t);
+    if (routd.ne(0) != width || routd.ne(1) != hc || routd.ne(2) != rows || routd.ne(3) != 1)
+      return false;
     const NodeId mul_w = Made(c, c.node(r_out).src[0]);
     if (!Is(c, mul_w, Op::kMul) || !b.Add(mul_w)) return false;
     norm_w = c.node(mul_w).src[1];
@@ -1017,8 +1020,12 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
       return false;
     const NodeId r_rn = Made(c, c.node(mul_w).src[0]);
     if (!Is(c, r_rn, Op::kReshape) || !b.Add(r_rn)) return false;
+    const ir::TensorDesc& rrnd = c.tensor(c.node(mul_w).src[0]);
+    if (rrnd.ne(0) != hw || rrnd.ne(1) != rows || rrnd.ne(2) != 1 || rrnd.ne(3) != 1) return false;
     const NodeId rn = Made(c, c.node(r_rn).src[0]);
     if (!Is(c, rn, Op::kRmsNorm) || !b.Add(rn)) return false;
+    const ir::TensorDesc& rnd = c.tensor(c.node(rn).src[0]);
+    if (rnd.ne(0) != width || rnd.ne(1) != hc || rnd.ne(2) != rows || rnd.ne(3) != 1) return false;
     eps = c.node(rn).Params<ir::NormParams>().eps;
     const NodeId r_in = Made(c, c.node(rn).src[0]);
     if (!Is(c, r_in, Op::kReshape) || !b.Add(r_in)) return false;
@@ -3969,6 +3976,17 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
     if (!Is(c, mi1, Op::kMatMulId) || c.node(mi1).src[2] != ids) {
       return std::nullopt;
     }
+    const ir::TensorDesc& pt = c.tensor(c.node(mi1).out[0]);
+    const ir::TensorDesc& gd_v = c.tensor(c.node(v1).out[0]);
+    const ir::TensorDesc& ud_v = c.tensor(c.node(v2).out[0]);
+    const std::uint64_t f = gd_v.ne(0);
+    if (f == 0 || pt.ne(0) != 2 * f ||
+        gd_v.shape().ne != std::array{f, pt.ne(1), pt.ne(2), pt.ne(3)} ||
+        ud_v.shape().ne != gd_v.shape().ne || gd_v.nb[0] != pt.nb[0] || gd_v.nb[1] != pt.nb[1] ||
+        gd_v.nb[2] != pt.nb[2] || ud_v.nb[0] != pt.nb[0] || ud_v.nb[1] != pt.nb[1] ||
+        ud_v.nb[2] != pt.nb[2] || gd_v.view_offset != 0 || ud_v.view_offset != f * pt.nb[0]) {
+      return std::nullopt;
+    }
   } else if (Is(c, act_node, Op::kMul) && c.node(act_node).src[0] == c.node(act_node).src[1]) {
     relu_node = Made(c, c.node(act_node).src[0]);
     if (!Is(c, relu_node, Op::kUnary) ||
@@ -5304,10 +5322,13 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
     return b.Finish({{anchor, 0}}, std::move(emit));
   }
   if (is_glu) {
+    auto params = n.Params<ir::GluParams>();
+    params.arithmetic = ir::ProductArithmetic::kBf16F32;
+    const auto param_bytes = ir::ToBytes(params);
     const std::array<const ir::TensorDesc*, 3> s = {&c.tensor(n.src[0]), &c.tensor(n.src[1]),
                                                     &c.tensor(rounded)};
     const std::array<const ir::TensorDesc*, 1> o = {&od};
-    if (!Has(c, n.key, s, o, n.params)) {
+    if (!Has(c, n.key, s, o, param_bytes)) {
       return std::nullopt;
     }
     Building b(c);
@@ -5318,17 +5339,20 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
       ContextOf(r, q);
       const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.Map(rounded)};
       const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
-      r.Set(q.out[0], r.builder().Emit(q.key, q.params, src, req)[0]);
+      r.Set(q.out[0], r.builder().Emit(q.key, param_bytes, src, req)[0]);
     };
     return b.Finish({{anchor, 0}}, std::move(emit));
   }
+  auto params = n.Params<ir::MoeExpertsParams>();
+  params.glu.arithmetic = ir::ProductArithmetic::kBf16F32;
+  const auto param_bytes = ir::ToBytes(params);
   std::vector<const ir::TensorDesc*> s;
   s.reserve(n.nsrc);
   for (std::size_t i = 0; i < n.nsrc; ++i) {
     s.push_back(i == 2 ? &c.tensor(rounded) : &c.tensor(n.src[i]));
   }
   const std::array<const ir::TensorDesc*, 1> o = {&od};
-  if (!Has(c, n.key, s, o, n.params)) {
+  if (!Has(c, n.key, s, o, param_bytes)) {
     return std::nullopt;
   }
   Building b(c);
@@ -5343,7 +5367,7 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
       src.push_back(i == 2 ? r.Map(rounded) : r.Map(q.src[i]));
     }
     const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
-    r.Set(q.out[0], r.builder().Emit(q.key, q.params, src, req)[0]);
+    r.Set(q.out[0], r.builder().Emit(q.key, param_bytes, src, req)[0]);
   };
   return b.Finish({{anchor, 0}}, std::move(emit));
 }
@@ -5410,16 +5434,20 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
       const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(q.src[0]), &rounded};
       if (c.view().HasCandidate(q.key, s, o, ir::ToBytes(params))) products.push_back(r);
     } else if (q.key == ir::Fused(FusedKind::kMatMulGlu)) {
+      auto params = q.Params<ir::GluParams>();
+      params.arithmetic = ir::ProductArithmetic::kBf16F32;
       const std::array<const ir::TensorDesc*, 3> s = {&c.tensor(q.src[0]), &c.tensor(q.src[1]),
                                                       &rounded};
-      if (c.view().HasCandidate(q.key, s, o, q.params)) products.push_back(r);
+      if (c.view().HasCandidate(q.key, s, o, ir::ToBytes(params))) products.push_back(r);
     } else {
+      auto params = q.Params<ir::MoeExpertsParams>();
+      params.glu.arithmetic = ir::ProductArithmetic::kBf16F32;
       std::vector<const ir::TensorDesc*> s;
       s.reserve(q.nsrc);
       for (std::size_t i = 0; i < q.nsrc; ++i) {
         s.push_back(i == 2 ? &rounded : &c.tensor(q.src[i]));
       }
-      if (c.view().HasCandidate(q.key, s, o, q.params)) products.push_back(r);
+      if (c.view().HasCandidate(q.key, s, o, ir::ToBytes(params))) products.push_back(r);
     }
   }
   if (products.empty() || products.front() != anchor) {
@@ -5473,15 +5501,19 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
       params.arithmetic = ir::ProductArithmetic::kBf16F32;
       r.Set(q.out[0], b.Emit(q.key, ir::ToBytes(params), src, req)[0]);
     } else if (q.key == ir::Fused(FusedKind::kMatMulGlu)) {
+      auto params = q.Params<ir::GluParams>();
+      params.arithmetic = ir::ProductArithmetic::kBf16F32;
       const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.local()[0]};
-      r.Set(q.out[0], b.Emit(q.key, q.params, src, req)[0]);
+      r.Set(q.out[0], b.Emit(q.key, ir::ToBytes(params), src, req)[0]);
     } else {
+      auto params = q.Params<ir::MoeExpertsParams>();
+      params.glu.arithmetic = ir::ProductArithmetic::kBf16F32;
       std::vector<TensorId> src;
       src.reserve(q.nsrc);
       for (std::size_t i = 0; i < q.nsrc; ++i) {
         src.push_back(i == 2 ? r.local()[0] : r.Map(q.src[i]));
       }
-      r.Set(q.out[0], b.Emit(q.key, q.params, src, req)[0]);
+      r.Set(q.out[0], b.Emit(q.key, ir::ToBytes(params), src, req)[0]);
     }
   };
   std::vector<std::pair<NodeId, int>> places;
@@ -6714,7 +6746,8 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
     m.conv_bias_r = Made(c, c.node(raw_prod).src[1]);
     if (!Is(c, m.ssm_conv, Op::kSsmConv) || !Is(c, m.conv_bias_r, Op::kReshape) ||
         only(c.node(m.ssm_conv).out[0]) != m.conv_add ||
-        only(c.node(m.conv_bias_r).out[0]) != m.conv_add) {
+        only(c.node(m.conv_bias_r).out[0]) != m.conv_add ||
+        c.tensor(c.node(m.conv_bias_r).out[0]).shape().ne != ir::ShapeOf({conv_ch, 1, 1, 1}).ne) {
       return std::nullopt;
     }
     m.conv_bias = c.node(m.conv_bias_r).src[0];
@@ -6800,7 +6833,8 @@ std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId sc
     return std::nullopt;
   }
   m.d_r = Made(c, c.node(m.mul_d).src[1]);
-  if (!Is(c, m.d_r, Op::kReshape) || only(c.node(m.d_r).out[0]) != m.mul_d) {
+  if (!Is(c, m.d_r, Op::kReshape) || only(c.node(m.d_r).out[0]) != m.mul_d ||
+      c.tensor(c.node(m.d_r).out[0]).shape().ne != ir::ShapeOf({1, m.heads, 1, 1}).ne) {
     return std::nullopt;
   }
   m.d_w = c.node(m.d_r).src[0];

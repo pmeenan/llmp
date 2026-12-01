@@ -456,13 +456,26 @@ __global__ void KrscFromBf16Kernel(const std::uint16_t* __restrict__ w,
 
 }  // namespace
 
-std::expected<std::uint64_t, KernelFailure> PlanConv2dTiledF32(const LaunchContext&,
+std::expected<std::uint64_t, KernelFailure> PlanConv2dTiledF32(const LaunchContext& launch,
                                                                const ggml_tensor* node) {
   const auto plan = CheckConv2dTiledF32(node);
   if (!plan) return std::unexpected(plan.error());
   const bool bf16_params = node->src[0]->type == GGML_TYPE_BF16 ||
                            (node->src[2] != nullptr && node->src[2]->type == GGML_TYPE_BF16);
-  if (!bf16_params) {
+  const auto& dev = ggml_cuda_info().devices[launch.device()];
+  const auto width = node->ne[0];
+  const auto co_count = node->ne[2];
+  const auto ci_count = node->src[0]->ne[2];
+  const std::uint64_t w_krsc_bytes = static_cast<std::uint64_t>(co_count) *
+                                     static_cast<std::uint64_t>(ci_count) * 9ULL *
+                                     sizeof(std::uint16_t);
+  const bool may_use_implicit = dev.cc >= 800 && ci_count >= kCk && ci_count % kCk == 0 &&
+                                width >= 2 && width % 2 == 0 && w_krsc_bytes <= plan->scratch;
+  if (bf16_params) {
+    if (!may_use_implicit) {
+      return Rejected("tiled BF16 convolution requires SM80+ aligned implicit kernel");
+    }
+  } else {
     // Descriptor-only planning: these disjoint addresses are never read. Actual
     // binding repeats the same checks with the lent pool and source addresses.
     auto original = *node;
@@ -482,7 +495,8 @@ std::expected<std::uint64_t, KernelFailure> PlanConv2dTiledF32(const LaunchConte
       if (auto checked = CheckTile(tile); !checked) return std::unexpected(checked.error());
     }
   }
-  if (cudaFuncSetAttribute(Conv3x3ImplicitF32Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+  if (may_use_implicit &&
+      cudaFuncSetAttribute(Conv3x3ImplicitF32Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            kConv3x3Smem) != cudaSuccess) {
     return Rejected("tiled convolution shared memory limit");
   }

@@ -89,6 +89,30 @@ std::size_t TileClassBytes(const Tile& tile, int rows, int cells, int images);
 bool Prepare(int d, int cc);
 bool PrepareBiased(int d, int cc);
 
+// Measured band for FA2 prefill (fa2_prefill.cu): fewest query rows from which
+// FA2 beats GGML's attention on device `cc` for `(head, ratio)`; 0 means never.
+inline constexpr std::int64_t BandMinRows(int cc, std::int64_t head, std::int64_t ratio) {
+  struct Cell {
+    std::int64_t head, ratio, gb10, sm86;
+  };
+  constexpr Cell kCells[] = {
+      {64, 1, 128, 1024},  {64, 2, 128, 0},     {64, 3, 128, 0},    {64, 4, 128, 0},
+      {64, 5, 128, 0},     {64, 6, 128, 0},     {64, 7, 128, 0},    {64, 8, 128, 4096},
+      {64, 16, 128, 0},    {96, 1, 256, 1024},  {96, 4, 128, 128},  {128, 1, 128, 1024},
+      {128, 2, 128, 256},  {128, 3, 128, 1024}, {128, 4, 4096, 0},  {128, 5, 128, 128},
+      {128, 6, 128, 128},  {128, 7, 128, 128},  {128, 8, 4096, 0},  {256, 1, 128, 1024},
+      {256, 2, 256, 256},  {256, 3, 256, 256},  {256, 4, 256, 0},   {256, 6, 256, 256},
+      {256, 8, 256, 0},    {512, 1, 128, 0},    {512, 2, 128, 0},   {512, 4, 128, 0},
+      {512, 8, 128, 0},
+  };
+  const bool gb10 = cc == 121;
+  if (!gb10 && cc != 86) return 0;
+  for (const Cell& cell : kCells) {
+    if (cell.head == head && cell.ratio == ratio) return gb10 ? cell.gb10 : cell.sm86;
+  }
+  return 0;
+}
+
 // Queues the classification (with a mask) and the attention on `stream`, at
 // TileFor(d, cc, sms, args.rows, args.heads, args.mask != nullptr). Returns false (queueing
 // nothing) for a head size or device with no tile.

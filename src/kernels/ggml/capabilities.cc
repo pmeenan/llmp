@@ -29,12 +29,14 @@
 #include "kernels/common/nvfp4_gemm_band.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
+#include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
 #include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/measured_ranks.h"
+#include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/nvfp4_cutlass.h"
 #include "kernels/ggml/outa.h"
@@ -1898,9 +1900,15 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
     const std::uint64_t columns = vector ? 2 : 32;
     if (mask->ne[1] / columns < ((query->ne[1] - 1) / columns) + 1) return false;
   }
+  const std::int64_t fa2_min_rows =
+      query->ne[2] > 0 && key->ne[2] > 0 && query->ne[2] % key->ne[2] == 0
+          ? fa2::BandMinRows(static_cast<int>(q.arch), static_cast<std::int64_t>(q.k),
+                             static_cast<std::int64_t>(query->ne[2] / key->ne[2]))
+          : 0;
   const bool fa2_batched =
-      !vector && q.arch >= 80 && query->ne[3] > 1 && query->ne[3] <= 65535 &&
-      key->ne[3] == query->ne[3] && query->ne[1] >= 128 &&
+      !vector && fa2_min_rows > 0 && query->ne[1] >= static_cast<std::uint64_t>(fa2_min_rows) &&
+      query->ne[3] > 1 && query->ne[3] <= 65535 && key->ne[3] == query->ne[3] &&
+      query->ne[2] <= 65535 && (query->ne[1] + 63) / 64 <= 65535 &&
       (q.k == 64 || q.k == 96 || q.k == 128 || q.k == 256) && q.n == q.k &&
       (!mask || (key->ne[1] % 128 == 0 && (mask->ne[3] == 1 || mask->ne[3] == query->ne[3])));
   return query->ne[0] == q.k && key->ne[0] == q.k && value->ne[0] == q.n &&
@@ -3533,29 +3541,44 @@ std::uint16_t Mxfp8SchedulePriority(const ex::CapabilityQuery& q) {
   }
   return 0;
 }
-// llmp.mxfp8.gemm.cutlass: past the vector product's columns, on Blackwell (sm_120+).
+// CheckMxfp8Gemm's extent domain: k a multiple of 128 up to 2^20, padded rows
+// and padded rows * k within the kernels' 32-bit grids.
+bool Mxfp8GemmExtentsOk(std::uint64_t k, std::uint64_t rows) {
+  constexpr std::uint64_t kInt32 = 0x7fffffffU;
+  if (k == 0 || k % 128 != 0 || k > (1U << 20U) || rows == 0) return false;
+  const std::uint64_t padded = mxfp8::PaddedRows(rows);
+  return padded <= kInt32 && padded * k <= kInt32 * 32U;
+}
+// llmp.mxfp8.gemm.cutlass: past the vector product's columns, built for sm_121a.
 bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
-  return Built(q) && q.arch >= 120 &&
-         (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) ==
-             (ex::kFp8Mma | ex::kBlockScaledMma) &&
-         q.rows > static_cast<std::uint64_t>(kMxfp8VecWaveColumns) && q.k % 128 == 0;
+  if (!Built(q) || q.arch != kCutlassArch ||
+      (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) != (ex::kFp8Mma | ex::kBlockScaledMma) ||
+      q.rows <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns) ||
+      !Mxfp8GemmExtentsOk(q.k, q.rows) || !Mxfp8GemmExtentsOk(q.k, q.n)) {
+    return false;
+  }
+  const auto* out = Operand(q, kOut);
+  const std::uint64_t elem_bytes =
+      (out != nullptr && out->encoding == Encoding::kBF16) ? sizeof(std::uint16_t) : sizeof(float);
+  return (q.n * elem_bytes) % 16 == 0;
 }
 // llmp.mxfp8.gemm_add.cutlass: MXFP8 GEMM with fused F32 residual epilogue.
 bool AcceptsMxfp8GemmAdd(const ex::CapabilityQuery& q) {
   if (!AcceptsMxfp8Gemm(q) || q.n == 0 || q.n % 4 != 0) return false;
   const auto* c = Operand(q, 2);
   return c != nullptr && c->encoding == Encoding::kF32 && c->layout == Layout::kDense &&
+         c->ne == std::array{q.n, q.rows, std::uint64_t{1}, std::uint64_t{1}} &&
          KnownAligned(*c, 16) && NativePacked(*c, sizeof(float));
 }
 // llmp.nvfp4.gemm.cutlass: only where the stage's policy names the
 // checkpoint's declared W4A4 (planner/policy.h ProductPolicy::
 // declared_fp4_inputs: its `input_scale` tensors, D-130's carve-out; never
 // a default) and the weight's own declaration (its format's fp4_inputs),
-// on Blackwell (sm_120+), from Nvfp4GemmMinRows (kernels/common/nvfp4_gemm_band.h: the
+// built for sm_121a, from Nvfp4GemmMinRows (kernels/common/nvfp4_gemm_band.h: the
 // measured rows by the weight's outputs below which the decode family is as fast), a whole matrix
 // with its tensor scale, K of whole 64-value atom columns, N of whole 16-byte rows.
 bool AcceptsNvfp4Gemm(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch < 120 ||
+  if (!Built(q) || q.arch != kCutlassArch ||
       (q.features & (ex::kFp4Mma | ex::kBlockScaledMma)) != (ex::kFp4Mma | ex::kBlockScaledMma) ||
       !q.policy.options || !std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs))
     return false;
@@ -3761,7 +3784,24 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
   return !p->rounded || p->prepared;
 }
 bool AcceptsHcCombine(const ex::CapabilityQuery& q) {
-  return Built(q) && Ne(q, 0, 0) % 4 == 0 && Ne(q, 0, 1) >= 2;
+  const auto* res = Operand(q, 0);
+  const auto* out = Operand(q, 1);
+  const auto* inject = Operand(q, 2);
+  if (!Built(q) || !res || !out || !inject) return false;
+  const std::uint64_t width = res->ne[0];
+  const std::uint64_t hc = res->ne[1];
+  const std::uint64_t t = res->ne[2];
+  if (width == 0 || width % 4 != 0 || hc < 2 || t == 0 || res->ne[3] != 1) return false;
+  const std::uint64_t width4 = width / 4;
+  if (width4 > static_cast<std::uint64_t>(INT32_MAX) / hc ||
+      t > static_cast<std::uint64_t>(INT32_MAX) / (width4 * hc)) {
+    return false;
+  }
+  return ShapedOperand(q, 1, {width, t, 1, 1}) && ShapedOperand(q, 2, {hc, t, 1, 1}) &&
+         res->layout == Layout::kDense && out->layout == Layout::kDense &&
+         inject->layout == Layout::kDense && NativePacked(*res, sizeof(float)) &&
+         NativePacked(*out, sizeof(float)) && NativePacked(*inject, sizeof(float)) &&
+         KnownAligned(*res, 16) && KnownAligned(*out, 16) && KnownAligned(*inject, sizeof(float));
 }
 bool AcceptsPleMix(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::PleMixParams>(q);
@@ -5117,7 +5157,10 @@ bool AcceptsSelectedRoute(const ex::CapabilityQuery& q) {
   };
   const auto rows = logits->ne[1];
   if (p->kind == ir::RouteKind::kSigmoidTopK) {
-    if (p->scale <= 0.0F || rows < 1 || rows > 65535 || p->n_group > 32 || Has(q, 2) || Has(q, 3))
+    if (p->scale <= 0.0F || rows < 1 || rows > 65535 || Has(q, 2) || Has(q, 3)) return false;
+    if (p->n_group > 1 &&
+        (p->n_group > 32 || p->experts % p->n_group != 0 || p->experts / p->n_group < 2 ||
+         p->topk_group < 1 || p->topk_group > p->n_group))
       return false;
     if (Has(q, 1)) {
       const auto* bias = Operand(q, 1);
@@ -5648,10 +5691,15 @@ bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
         (b->encoding != Encoding::kF32 && b->encoding != Encoding::kBF16))
       return false;
     // BF16 weights/bias run on the SM80+ implicit BF16-MMA 3x3 kernel directly.
+    if (q.arch < 80 || w->ne[2] < 16 || (w->ne[2] % 16) != 0 || x->ne[0] < 2 ||
+        (x->ne[0] % 2) != 0 || w->ne[3] == 0 || x->ne[1] == 0 || x->ne[3] == 0 ||
+        w->ne[2] > static_cast<std::uint64_t>(INT32_MAX) / 9 || w->ne[3] > INT32_MAX ||
+        x->ne[0] > INT32_MAX || x->ne[1] > INT32_MAX || !KnownAligned(*x, 8) ||
+        !KnownAligned(*o, 16))
+      return false;
     const auto round = [](std::uint64_t n) { return (n + 255) & ~std::uint64_t{255}; };
     const auto w_krsc_bytes = round(w->ne[3] * w->ne[2] * std::uint64_t{9} * sizeof(std::uint16_t));
-    return q.arch >= 80 && w->ne[2] >= 16 && (w->ne[2] % 16) == 0 && x->ne[0] >= 2 &&
-           (x->ne[0] % 2) == 0 && w->ne[3] >= 1 && w_krsc_bytes <= kConv2dTileBudget;
+    return w_krsc_bytes <= kConv2dTileBudget;
   }
   if (!AcceptsSpatialConv(q)) return false;
   // SpatialPackedF32 already bounded the complete packed source/output spans.

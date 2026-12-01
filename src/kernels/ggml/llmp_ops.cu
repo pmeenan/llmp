@@ -2177,7 +2177,7 @@ __global__ void Nvfp4RowsKernel(const std::uint8_t* __restrict__ table, std::int
   const std::int32_t id = ids[i];
   float* dst = out + i * values + j;
   if (id < 0 || id >= rows) {
-    *dst = 0.0f;
+    *dst = __uint_as_float(0x7fc00000u);
     return;
   }
   const int row_bytes = values / 2 + values / 16;

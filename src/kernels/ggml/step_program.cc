@@ -281,6 +281,13 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       if (auto given = bound->Scope(*scoped, context.workspace().base + scoped_base, scoped_base);
           !given)
         return std::unexpected(Failure(given.error()));
+    if (std::ranges::any_of(plan.steps, [](const PlanStep& step) {
+          return step.implementation == kSsmOwnersConvScanName;
+        })) {
+      if (auto counters = context.EnsureSsmArrivalCounters(); !counters) {
+        return std::unexpected(Failure(counters.error()));
+      }
+    }
     bound_.emplace(std::move(*bound));
     bound_generation_ = *generation_;
     return {};
