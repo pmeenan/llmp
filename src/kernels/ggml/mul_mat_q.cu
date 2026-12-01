@@ -70,10 +70,10 @@ const ggml_cuda_device_info::cuda_device_info& Device(const LaunchContext& launc
   return ggml_cuda_info().devices[launch.device()];
 }
 
-// mmq.cu's dispatch of one MMQ launch by weight type, over the types
-// CheckMulMatQ admits (the build's instance units).
-void MmqCase(ggml_type type, ggml_backend_cuda_context& context, const mmq_args& args,
-             cudaStream_t stream) {
+// mmq.cu's dispatch of one MMQ launch by weight type and activation packing,
+// over the types CheckMulMatQ admits (the build's instance units).
+void MmqCase(ggml_type type, ggml_prec precision, ggml_backend_cuda_context& context,
+             const mmq_args& args, cudaStream_t stream) {
   switch (type) {
     case GGML_TYPE_Q8_0:
       mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(context, args, stream);
@@ -132,6 +132,22 @@ void MmqCase(ggml_type type, ggml_backend_cuda_context& context, const mmq_args&
     case GGML_TYPE_IQ4_XS:
       mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(context, args, stream);
       break;
+    case GGML_TYPE_MXFP4:
+      if (precision == GGML_PREC_Q4) {
+        mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q4>(context, args, stream);
+      } else if (precision == GGML_PREC_F8) {
+        mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_F8>(context, args, stream);
+      } else {
+        mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(context, args, stream);
+      }
+      break;
+    case GGML_TYPE_NVFP4:
+      if (precision == GGML_PREC_Q4) {
+        mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q4>(context, args, stream);
+      } else {
+        mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q8>(context, args, stream);
+      }
+      break;
     default:
       GGML_ABORT("an MMQ type passed validation without its case");
   }
@@ -159,7 +175,9 @@ int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_
     return 0;
   }
   if (GluPair(launch, first, second, true)) {
-    return first->src[0]->type == GGML_TYPE_IQ2_XXS ? 64 : 128;
+    return (first->src[0]->type == GGML_TYPE_IQ2_XXS || first->src[0]->type == GGML_TYPE_MXFP4)
+               ? 64
+               : 128;
   }
   return Iq2Occ2Pair(launch, first, second, true) ? 64 : 0;
 }
@@ -921,25 +939,27 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
   }
   const bool iq2_occ2 = Iq2Occ2Pair(launch, first, second, compact_experts);
   if (glu != nullptr && !GluPair(launch, first, second, compact_experts)) {
-    return Rejected("the pair activation write-back takes the GB10 IQ2_XXS and IQ2_XS pairs only");
+    return Rejected(
+        "the pair activation write-back takes the GB10 IQ2_XXS, IQ2_XS and MXFP4 F8 pairs only");
   }
   if (relu2_q8 != nullptr && !MulMatIdQCompactRelu2Q8Supported(launch, first)) {
     return Rejected("the relu2 Q8 write-back takes Ampere+ compact IQ2_XXS expert products only");
   }
   // ggml_cuda_mul_mat_q's tile width for these products (J_best), or the
-  // pair's list width, and the padding it sizes; the activations are Q8_1.
+  // pair's list width, and the padding it sizes.
+  const ggml_prec precision = PackingPrecision(first, Device(launch).cc);
   const int list_j = relu2_q8 != nullptr ? 64 : (compact_experts ? PairListJ(launch, first, second) : 0);
   const auto chosen =
       list_j != 0
-          ? FixedTile(launch, first->src[0]->type, GGML_PREC_Q8, first->src[0]->ne[1], list_j)
-          : ChosenTile(launch, first->src[0]->type, GGML_PREC_Q8, first->src[0]->ne[1],
+          ? FixedTile(launch, first->src[0]->type, precision, first->src[0]->ne[1], list_j)
+          : ChosenTile(launch, first->src[0]->type, precision, first->src[0]->ne[1],
                        ExpertColumnsOpt(first->src[1]->ne[2] * first->src[2]->ne[0],
                                         first->src[0]->ne[2]));
   if (!chosen) return std::unexpected(chosen.error());
   const int j_best = chosen->J;
   const auto src1_padding = static_cast<std::size_t>(Src1Padding(*chosen));
   return launch.Run(base::Bytes(*scratch), [first, second, iq2_occ2, glu, glu_q8, prequantized,
-                                            relu2_q8, j_best,
+                                            relu2_q8, precision, j_best,
                                             src1_padding](ggml_backend_cuda_context& context) {
     // Host preparation from GGML mmq.cu: the same inverse broadcast map
     // and scatter quantization feed two ordinary MMQ launches. This is
@@ -953,6 +973,10 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
     const auto tokens = input->ne[2];
     const auto rows = tokens * used;
     const auto padded = GGML_PAD(input->ne[0], MATRIX_ROW_PADDING);
+    const bool native_fp4 = precision == GGML_PREC_Q4;
+    const bool row_scales = native_fp4 && type == GGML_TYPE_NVFP4;
+    const std::size_t y_block = native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
+    const auto y_values = static_cast<std::size_t>(native_fp4 ? QK_FP4_MMQ : QK8_1_MMQ);
     cudaStream_t stream = context.stream();
     ggml_cuda_pool_alloc<std::int32_t> ids_src(context.pool(), static_cast<std::size_t>(rows));
     ggml_cuda_pool_alloc<std::int32_t> ids_dst(context.pool(),
@@ -970,16 +994,39 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
     const auto bytes =
         prequantized != nullptr
             ? std::size_t{0}
-            : ((static_cast<std::size_t>(rows * padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ) +
-               src1_padding);
+            : ((static_cast<std::size_t>(rows * padded) * y_block / y_values) + src1_padding);
     ggml_cuda_pool_alloc<char> quantized(context.pool(), bytes);
+    ggml_cuda_pool_alloc<float> src1_scale(context.pool());
+    if (row_scales && prequantized == nullptr) {
+      src1_scale.alloc(static_cast<std::size_t>(rows + j_best));
+    }
     const auto* x = static_cast<const float*>(input->data);
     const auto s11 = static_cast<std::int64_t>(input->nb[1] / sizeof(float));
     const auto s12 = static_cast<std::int64_t>(input->nb[2] / sizeof(float));
     const auto s13 = static_cast<std::int64_t>(input->nb[3] / sizeof(float));
     if (prequantized != nullptr) {
-      // The pair's activation write-back already holds this D2S6 input at
+      // The pair's activation write-back already holds this input at
       // the same sorted columns (the same maps of the same routes).
+    } else if (native_fp4) {
+      static constexpr std::size_t kAlignFloat8 = 32;
+      const bool use_aligned_float8 = ggml_cuda_is_aligned(input, kAlignFloat8);
+      if (broadcast) {
+        quantize_scatter_mmq_fp4_cuda(x, ids_src.get(), quantized.get(), src1_scale.ptr, type,
+                                      use_aligned_float8, input->ne[0], s12, padded, tokens, rows,
+                                      static_cast<int>(used), stream);
+      } else {
+        quantize_mmq_fp4_cuda(x, ids_src.get(), quantized.get(), src1_scale.ptr, type,
+                              use_aligned_float8, input->ne[0], s11, s12, s13, padded, rows, 1, 1,
+                              stream);
+      }
+    } else if (precision == GGML_PREC_F8) {
+      if (broadcast) {
+        quantize_scatter_mmq_mxfp8_cuda(x, ids_src.get(), quantized.get(), input->ne[0], s12,
+                                        padded, tokens, rows, static_cast<int>(used), stream);
+      } else {
+        quantize_mmq_mxfp8_cuda(x, ids_src.get(), quantized.get(), input->ne[0], s11, s12, s13,
+                                padded, rows, 1, 1, stream);
+      }
     } else if (broadcast) {
       quantize_scatter_mmq_q8_1_cuda(x, ids_src.get(), quantized.get(), type, input->ne[0], s12,
                                      padded, tokens, rows, static_cast<int>(used), stream);
@@ -988,8 +1035,12 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
                              padded, rows, 1, 1, stream);
     }
     CUDA_CHECK(cudaGetLastError());
-    const auto sy2 = input->ne[1] * padded * static_cast<std::int64_t>(sizeof(block_q8_1)) /
-                     (QK8_1 * static_cast<std::int64_t>(sizeof(int)));
+    const auto sy2 =
+        native_fp4
+            ? input->ne[1] * padded * static_cast<std::int64_t>(sizeof(block_fp4_mmq)) /
+                  (QK_FP4_MMQ * static_cast<std::int64_t>(sizeof(int)))
+            : input->ne[1] * padded * static_cast<std::int64_t>(sizeof(block_q8_1)) /
+                  (QK8_1 * static_cast<std::int64_t>(sizeof(int)));
     const auto sy3 = tokens * sy2;
     // With the activation write-back, gate (second) is written first and
     // the up product (first) stores swiglu_clamp(gate, up) into `glu`.
@@ -1011,7 +1062,7 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
                              ids_dst.get(),
                              tile_spec.get(),
                              destination,
-                             nullptr,
+                             row_scales ? src1_scale.ptr : nullptr,
                              w->ne[0],
                              w->ne[1],
                              rows,
@@ -1031,83 +1082,20 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
                              ntj,
                              j_best,
                              {}};
-      switch (type) {
-        case GGML_TYPE_Q8_0:
-          mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q2_K:
-          mul_mat_q_case<GGML_TYPE_Q2_K, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q4_K:
-          mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q5_K:
-          mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q6_K:
-          mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_IQ2_XXS:
-          if (relu2_q8 != nullptr) {
-            CUDA_CHECK(LaunchIq2CompactRelu2Q8(context, args, relu2_q8->data, stream));
-          } else if (activation) {
-            CUDA_CHECK(LaunchIq2PairGluUp(context, args, static_cast<const float*>(second->data),
-                                          MulMatIdQPairGluLimit(glu), glu_q8 ? glu->data : nullptr,
-                                          stream));
-          } else if (iq2_occ2) {
-            CUDA_CHECK(ggml_cuda_mul_mat_iq2_occ2_pair_product(context, args, stream));
-          } else {
-            mul_mat_q_case<GGML_TYPE_IQ2_XXS, GGML_PREC_Q8>(context, args, stream);
-          }
-          break;
-        case GGML_TYPE_IQ2_XS:
-          if (activation) {
-            CUDA_CHECK(LaunchIq2PairGluUp(context, args, static_cast<const float*>(second->data),
-                                          MulMatIdQPairGluLimit(glu), glu_q8 ? glu->data : nullptr,
-                                          stream));
-          } else {
-            mul_mat_q_case<GGML_TYPE_IQ2_XS, GGML_PREC_Q8>(context, args, stream);
-          }
-          break;
-        case GGML_TYPE_IQ3_XXS:
-          mul_mat_q_case<GGML_TYPE_IQ3_XXS, GGML_PREC_Q8>(context, args, stream);
-          break;
-        // The other types Qwen3.8's GGUF quantizations mix.
-        case GGML_TYPE_Q4_1:
-          mul_mat_q_case<GGML_TYPE_Q4_1, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q5_0:
-          mul_mat_q_case<GGML_TYPE_Q5_0, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q5_1:
-          mul_mat_q_case<GGML_TYPE_Q5_1, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q4_0:
-          mul_mat_q_case<GGML_TYPE_Q4_0, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q2_0:
-          mul_mat_q_case<GGML_TYPE_Q2_0, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_Q3_K:
-          mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_IQ1_S:
-          mul_mat_q_case<GGML_TYPE_IQ1_S, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_IQ2_S:
-          mul_mat_q_case<GGML_TYPE_IQ2_S, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_IQ3_S:
-          mul_mat_q_case<GGML_TYPE_IQ3_S, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_IQ4_NL:
-          mul_mat_q_case<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(context, args, stream);
-          break;
-        case GGML_TYPE_IQ4_XS:
-          mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(context, args, stream);
-          break;
-        default:
-          GGML_ABORT("paired MMQ type passed validation without its case");
+      if (type == GGML_TYPE_IQ2_XXS && relu2_q8 != nullptr) {
+        CUDA_CHECK(LaunchIq2CompactRelu2Q8(context, args, relu2_q8->data, stream));
+      } else if ((type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS) && activation) {
+        CUDA_CHECK(LaunchIq2PairGluUp(context, args, static_cast<const float*>(second->data),
+                                      MulMatIdQPairGluLimit(glu), glu_q8 ? glu->data : nullptr,
+                                      stream));
+      } else if (type == GGML_TYPE_MXFP4 && precision == GGML_PREC_F8 && activation) {
+        CUDA_CHECK(LaunchMxfp4PairGluUp(context, args, static_cast<const float*>(second->data),
+                                        ggml_get_glu_op(glu), MulMatIdQPairGluLimit(glu),
+                                        glu_q8 ? glu->data : nullptr, stream));
+      } else if (type == GGML_TYPE_IQ2_XXS && iq2_occ2) {
+        CUDA_CHECK(ggml_cuda_mul_mat_iq2_occ2_pair_product(context, args, stream));
+      } else {
+        MmqCase(type, precision, context, args, stream);
       }
     }
   });
@@ -1162,45 +1150,68 @@ std::expected<void, KernelFailure> MulMatQPairDense(LaunchContext& launch, ggml_
     return std::unexpected(scratch.error());
   }
   // ggml_cuda_mul_mat_q's tile width (J_best) for the shared activation's
-  // columns and the padding it sizes; both products have one type.
+  // columns and the padding it sizes; both products have one type and precision.
+  const ggml_prec precision = PackingPrecision(a, Device(launch).cc);
   const auto chosen =
-      ChosenTile(launch, a->src[0]->type, GGML_PREC_Q8, a->src[0]->ne[1], a->src[1]->ne[1]);
+      ChosenTile(launch, a->src[0]->type, precision, a->src[0]->ne[1], a->src[1]->ne[1]);
   if (!chosen) return std::unexpected(chosen.error());
   const int j_best = chosen->J;
   const auto src1_padding = static_cast<std::size_t>(Src1Padding(*chosen));
-  return launch.Run(base::Bytes(*scratch), [a, b, j_best,
+  return launch.Run(base::Bytes(*scratch), [a, b, precision, j_best,
                                             src1_padding](ggml_backend_cuda_context& context) {
     // ggml_cuda_mul_mat_q's dense branch (mmq.cu), quantizing the shared
     // activation once for both products of the one type (whose rows are
     // whole 128-row tiles: no fallback configuration).
     const ggml_tensor* src1 = a->src[1];
     const ggml_type type = a->src[0]->type;
+    const bool native_fp4 = precision == GGML_PREC_Q4;
+    const bool row_scales = native_fp4 && type == GGML_TYPE_NVFP4;
+    const std::size_t y_block = native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
+    const auto y_values = static_cast<std::size_t>(native_fp4 ? QK_FP4_MMQ : QK8_1_MMQ);
     cudaStream_t stream = context.stream();
     const std::int64_t ne10 = src1->ne[0];
     const std::int64_t ne11 = src1->ne[1];
     const std::int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const auto nbytes =
-        (static_cast<std::size_t>(ne11 * ne10_padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ) +
-        src1_padding;
-    ggml_cuda_pool_alloc<char> q8(context.pool(), nbytes);
+        (static_cast<std::size_t>(ne11 * ne10_padded) * y_block / y_values) + src1_padding;
+    ggml_cuda_pool_alloc<char> quantized(context.pool(), nbytes);
+    ggml_cuda_pool_alloc<float> src1_scale(context.pool());
+    if (row_scales) {
+      src1_scale.alloc(static_cast<std::size_t>(ne11 + j_best));
+    }
     const auto s11 = static_cast<std::int64_t>(src1->nb[1] / sizeof(float));
     const auto s12 = static_cast<std::int64_t>(src1->nb[2] / sizeof(float));
     const auto s13 = static_cast<std::int64_t>(src1->nb[3] / sizeof(float));
-    quantize_mmq_q8_1_cuda(static_cast<const float*>(src1->data), nullptr, q8.get(), type, ne10,
-                           s11, s12, s13, ne10_padded, ne11, 1, 1, stream);
+    const auto* x = static_cast<const float*>(src1->data);
+    if (native_fp4) {
+      static constexpr std::size_t kAlignFloat8 = 32;
+      const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, kAlignFloat8);
+      quantize_mmq_fp4_cuda(x, nullptr, quantized.get(), src1_scale.ptr, type, use_aligned_float8,
+                            ne10, s11, s12, s13, ne10_padded, ne11, 1, 1, stream);
+    } else if (precision == GGML_PREC_F8) {
+      quantize_mmq_mxfp8_cuda(x, nullptr, quantized.get(), ne10, s11, s12, s13, ne10_padded, ne11,
+                              1, 1, stream);
+    } else {
+      quantize_mmq_q8_1_cuda(x, nullptr, quantized.get(), type, ne10, s11, s12, s13, ne10_padded,
+                             ne11, 1, 1, stream);
+    }
     CUDA_CHECK(cudaGetLastError());
-    const std::int64_t y12 = ne11 * ne10_padded * static_cast<std::int64_t>(sizeof(block_q8_1)) /
-                             (QK8_1 * static_cast<std::int64_t>(sizeof(int)));
+    const std::int64_t y12 =
+        native_fp4
+            ? ne11 * ne10_padded * static_cast<std::int64_t>(sizeof(block_fp4_mmq)) /
+                  (QK_FP4_MMQ * static_cast<std::int64_t>(sizeof(int)))
+            : ne11 * ne10_padded * static_cast<std::int64_t>(sizeof(block_q8_1)) /
+                  (QK8_1 * static_cast<std::int64_t>(sizeof(int)));
     for (ggml_tensor* node : {a, b}) {
       const ggml_tensor* src0 = node->src[0];
       const auto ts0 = static_cast<std::int64_t>(ggml_type_size(src0->type));
       const mmq_args args = {static_cast<const char*>(src0->data),
                              src0->type,
-                             reinterpret_cast<const int*>(q8.get()),
+                             reinterpret_cast<const int*>(quantized.get()),
                              nullptr,
                              nullptr,
                              static_cast<float*>(node->data),
-                             nullptr,
+                             row_scales ? src1_scale.ptr : nullptr,
                              src0->ne[0],
                              src0->ne[1],
                              node->ne[1],
@@ -1219,7 +1230,7 @@ std::expected<void, KernelFailure> MulMatQPairDense(LaunchContext& launch, ggml_
                              static_cast<std::int64_t>(node->nb[3] / sizeof(float)),
                              (node->ne[1] + j_best - 1) / j_best,
                              j_best};
-      MmqCase(type, context, args, stream);
+      MmqCase(type, precision, context, args, stream);
     }
   });
 }
@@ -1263,12 +1274,16 @@ std::expected<void, KernelFailure> MulMatIdQCompactPrequant(LaunchContext& launc
   if (auto checked = CheckMulMatIdQCompactPrequant(down); !checked) {
     return checked;
   }
-  const bool is_relu2 =
-      down->src[1]->op == GGML_OP_CUSTOM && LlmpOpOf(down->src[1]) == LlmpOp::kRelu2;
-  const mmq_q8_1_ds_layout expected =
-      is_relu2 ? MMQ_Q8_1_DS_LAYOUT_D4 : MMQ_Q8_1_DS_LAYOUT_D2S6;
-  if (mmq_get_q8_1_ds_layout(down->src[0]->type) != expected) {
-    return Rejected("the prequantized down input layout does not match the down weight type");
+  const bool mxfp4_f8 = down->src[0]->type == GGML_TYPE_MXFP4 &&
+                        PackingPrecision(down, Device(launch).cc) == GGML_PREC_F8;
+  if (!mxfp4_f8) {
+    const bool is_relu2 =
+        down->src[1]->op == GGML_OP_CUSTOM && LlmpOpOf(down->src[1]) == LlmpOp::kRelu2;
+    const mmq_q8_1_ds_layout expected =
+        is_relu2 ? MMQ_Q8_1_DS_LAYOUT_D4 : MMQ_Q8_1_DS_LAYOUT_D2S6;
+    if (mmq_get_q8_1_ds_layout(down->src[0]->type) != expected) {
+      return Rejected("the prequantized down input layout does not match the down weight type");
+    }
   }
   return RunExpertProducts(launch, down, nullptr, true, nullptr, false, down->src[1]);
 }

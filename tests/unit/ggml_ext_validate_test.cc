@@ -518,8 +518,22 @@ TEST_F(GgmlExtValidateTest, PairedExpertsRequireMatchingInputsAndDisjointOutputs
   for (const auto type : {GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {
     auto* x = Bound(ggml_mul_mat_id(c(), New(type, 512, 128, 16), input, ids));
     auto* y = Bound(ggml_mul_mat_id(c(), New(type, 512, 128, 16), input, ids));
+    Accepted(kg::CheckMulMatIdQPair(x, y));
+    Accepted(kg::CheckMulMatIdQCompact(x));
+    ASSERT_TRUE(ggml_prec_set_src(x, GGML_PREC_Q4, 1));
     Refused(kg::CheckMulMatIdQPair(x, y));
-    Refused(kg::CheckMulMatIdQCompact(x));
+    ASSERT_TRUE(ggml_prec_set_src(y, GGML_PREC_Q4, 1));
+    Accepted(kg::CheckMulMatIdQPair(x, y));
+    Accepted(kg::CheckMulMatIdQCompact(x));
+  }
+  {
+    auto* x = Bound(ggml_mul_mat_id(c(), New(GGML_TYPE_MXFP4, 512, 128, 64), input, ids));
+    auto* y = Bound(ggml_mul_mat_id(c(), New(GGML_TYPE_MXFP4, 512, 128, 64), input, ids));
+    ASSERT_TRUE(ggml_prec_set_src(x, GGML_PREC_F8, 1));
+    Refused(kg::CheckMulMatIdQPair(x, y));
+    ASSERT_TRUE(ggml_prec_set_src(y, GGML_PREC_F8, 1));
+    Accepted(kg::CheckMulMatIdQPair(x, y));
+    Accepted(kg::CheckMulMatIdQCompact(x));
   }
 }
 
@@ -608,6 +622,26 @@ TEST_F(GgmlExtValidateTest, PairWriteBacksArePlannedOnlyWhereNothingElseReadsWha
   ASSERT_TRUE(kg::MulMatIdQCompactPrequantFits(down, glu));
   Accepted(kg::CheckMulMatIdQPairGlu(up, gate, glu));
   Accepted(kg::CheckMulMatIdQCompactPrequant(down));
+  // MXFP4 gate/up/down with GGML_PREC_F8 and SwiGLU (GLM-4.7-Flash / Mistral Small 4).
+  {
+    auto* mx = New(GGML_TYPE_F32, 2048, 1, tokens);
+    auto* mroutes = New(GGML_TYPE_I32, 4, tokens);
+    auto* mgate = Bound(ggml_mul_mat_id(c(), New(GGML_TYPE_MXFP4, 2048, 1536, 64), mx, mroutes));
+    auto* mup = Bound(ggml_mul_mat_id(c(), New(GGML_TYPE_MXFP4, 2048, 1536, 64), mx, mroutes));
+    auto* mglu = Bound(ggml_swiglu_split(c(), mgate, mup));
+    auto* mdown = Bound(ggml_mul_mat_id(c(), New(GGML_TYPE_MXFP4, 1536, 2048, 64), mglu, mroutes));
+    // Without GGML_PREC_F8, MXFP4 does not enter the MXFP8 GluPair path.
+    EXPECT_FALSE(kg::IsMulMatIdQPairGluPair(mup, mgate));
+    EXPECT_FALSE(kg::MulMatIdQPairGluFits(mup, mgate, mglu));
+    ASSERT_TRUE(ggml_prec_set_src(mgate, GGML_PREC_F8, 1));
+    ASSERT_TRUE(ggml_prec_set_src(mup, GGML_PREC_F8, 1));
+    ASSERT_TRUE(ggml_prec_set_src(mdown, GGML_PREC_F8, 1));
+    EXPECT_TRUE(kg::IsMulMatIdQPairGluPair(mup, mgate));
+    EXPECT_TRUE(kg::MulMatIdQPairGluFits(mup, mgate, mglu));
+    EXPECT_TRUE(kg::MulMatIdQCompactPrequantFits(mdown, mglu));
+    Accepted(kg::CheckMulMatIdQPairGlu(mup, mgate, mglu));
+    Accepted(kg::CheckMulMatIdQCompactPrequant(mdown));
+  }
 }
 
 TEST_F(GgmlExtValidateTest, TheHadamardProductNeedsItsHintAndARowTheTransformTakes) {

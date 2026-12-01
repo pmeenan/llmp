@@ -1,0 +1,35 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index a1aa17e..d4e1f2a 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -255,6 +255,16 @@
+     if (blackwell_mma_available(cc)) {
+         // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
+         if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
++#if defined(GGML_LLMP)
++            // llmp: MXFP4 with MXFP8 activations (GGML_PREC_F8) fits <= 48 KiB SMEM
++            // and <= 128 regs at J <= 64 on Blackwell, enabling 2 CTAs/SM without
++            // capping J > 64 (which would double weight reads at large ncols_opt).
++            if (prec_src1 == GGML_PREC_F8 && type == GGML_TYPE_MXFP4 && J <= 64) {
++                const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config_ampere(type, J, fallback);
++                return cfg.type == GGML_TYPE_COUNT ? cfg
++                    : ggml_cuda_mmq_config(cfg.type, cfg.nthreads, 2, cfg.I, cfg.J, cfg.sram_layout, cfg.K_vram, cfg.stream_k, cfg.fallback);
++            }
++#endif
+             return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+         }
+         return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
+@@ -289,6 +299,13 @@
+ #ifdef BLACKWELL_MMA_AVAILABLE
+     // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
+     if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
++#if defined(GGML_LLMP)
++        if (prec_src1 == GGML_PREC_F8 && type == GGML_TYPE_MXFP4 && J <= 64) {
++            const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config_ampere(type, J, fallback);
++            return cfg.type == GGML_TYPE_COUNT ? cfg
++                : ggml_cuda_mmq_config(cfg.type, cfg.nthreads, 2, cfg.I, cfg.J, cfg.sram_layout, cfg.K_vram, cfg.stream_k, cfg.fallback);
++        }
++#endif
+         return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+     }
+     return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);

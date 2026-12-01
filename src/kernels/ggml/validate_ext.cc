@@ -298,13 +298,7 @@ std::expected<void, KernelFailure> CheckMulMatIdQ2D2r(const ggml_tensor* node) {
 }
 
 std::expected<void, KernelFailure> CheckMulMatIdQCompact(const ggml_tensor* node) {
-  if (auto checked = CheckMulMatIdQ(node); !checked) {
-    return checked;
-  }
-  if (node->src[0]->type == GGML_TYPE_MXFP4 || node->src[0]->type == GGML_TYPE_NVFP4) {
-    return Rejected("compact expert products take non-FP4 weights");
-  }
-  return {};
+  return CheckMulMatIdQ(node);
 }
 
 std::expected<void, KernelFailure> CheckMulMatIdQPair(const ggml_tensor* first,
@@ -317,10 +311,10 @@ std::expected<void, KernelFailure> CheckMulMatIdQPair(const ggml_tensor* first,
   }
   const ggml_tensor* a = first->src[0];
   const ggml_tensor* b = second->src[0];
-  if (a->type != b->type || a->type == GGML_TYPE_MXFP4 || a->type == GGML_TYPE_NVFP4 ||
+  if (a->type != b->type || first->op_params[3] != second->op_params[3] ||
       first->src[1] != second->src[1] || first->src[2] != second->src[2] ||
       !std::ranges::equal(a->ne, b->ne) || !std::ranges::equal(first->ne, second->ne)) {
-    return Rejected("paired expert products need one non-FP4 type, shapes, activation and ids");
+    return Rejected("paired expert products need one type, precision, shapes, activation and ids");
   }
   if (Overlap(first, second) || Overlap(first, b) || Overlap(second, a)) {
     return Rejected("paired expert outputs overlap each other or the other weights");
@@ -363,13 +357,17 @@ bool IsMulMatIdQPairGluPair(const ggml_tensor* first, const ggml_tensor* second)
   const auto* source = first->src[1];
   const auto* ids = first->src[2];
   const std::int64_t tokens = source->ne[2];
-  return (weights->type == GGML_TYPE_IQ2_XXS || weights->type == GGML_TYPE_IQ2_XS) &&
-         weights->ne[0] >= 256 && weights->ne[0] % 256 == 0 && weights->ne[1] >= 128 &&
-         weights->ne[1] % 128 == 0 && weights->ne[2] >= 64 && weights->ne[2] <= 256 &&
-         weights->ne[3] == 1 && source->ne[0] == weights->ne[0] && source->ne[1] == 1 &&
-         tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows && source->ne[3] == 1 &&
-         ids->ne[0] >= 1 && ids->ne[0] <= weights->ne[2] && ids->ne[1] == tokens &&
-         ids->ne[2] == 1 && ids->ne[3] == 1 && AllPacked({source, first, second});
+  const bool is_iq2 = weights->type == GGML_TYPE_IQ2_XXS || weights->type == GGML_TYPE_IQ2_XS;
+  const bool is_mxfp4_f8 =
+      weights->type == GGML_TYPE_MXFP4 && first->op_params[3] == GGML_PREC_F8;
+  const std::int64_t min_experts = is_mxfp4_f8 ? 32 : 64;
+  return (is_iq2 || is_mxfp4_f8) && weights->ne[0] >= 256 && weights->ne[0] % 256 == 0 &&
+         weights->ne[1] >= 128 && weights->ne[1] % 128 == 0 && weights->ne[2] >= min_experts &&
+         weights->ne[2] <= 256 && weights->ne[3] == 1 && source->ne[0] == weights->ne[0] &&
+         source->ne[1] == 1 && tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows &&
+         source->ne[3] == 1 && ids->ne[0] >= 1 && ids->ne[0] <= weights->ne[2] &&
+         ids->ne[1] == tokens && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+         AllPacked({source, first, second});
 }
 
 float MulMatIdQPairGluLimit(const ggml_tensor* glu) {
@@ -463,9 +461,16 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
   const ggml_tensor* up = nullptr;
   if (glu->op == GGML_OP_GLU) {
     if (glu->src[1] == nullptr || down->src[2] != glu->src[1]->src[2] ||
-        down->src[0]->type != GGML_TYPE_Q2_K || glu->src[1]->src[0] == nullptr ||
-        glu->src[1]->src[0]->type != GGML_TYPE_IQ2_XXS ||
-        !MulMatIdQPairGluFits(glu->src[1], glu->src[0], glu)) {
+        glu->src[1]->src[0] == nullptr || !MulMatIdQPairGluFits(glu->src[1], glu->src[0], glu)) {
+      return false;
+    }
+    const bool iq2_q2k =
+        down->src[0]->type == GGML_TYPE_Q2_K && glu->src[1]->src[0]->type == GGML_TYPE_IQ2_XXS;
+    const bool mxfp4_f8 = down->src[0]->type == GGML_TYPE_MXFP4 &&
+                          down->op_params[3] == GGML_PREC_F8 &&
+                          glu->src[1]->src[0]->type == GGML_TYPE_MXFP4 &&
+                          glu->src[1]->op_params[3] == GGML_PREC_F8;
+    if (!iq2_q2k && !mxfp4_f8) {
       return false;
     }
     up = glu->src[1];
@@ -491,10 +496,10 @@ bool MulMatQPairDenseFits(const ggml_tensor* a, const ggml_tensor* b) {
   if (a == nullptr || b == nullptr || a == b || a->op != GGML_OP_MUL_MAT ||
       b->op != GGML_OP_MUL_MAT || a->src[1] == nullptr || a->src[1] != b->src[1] ||
       a->src[0] == nullptr || b->src[0] == nullptr || a->src[0]->type != b->src[0]->type ||
-      !ggml_is_quantized(a->src[0]->type) || a->src[0]->type == GGML_TYPE_MXFP4 ||
-      a->src[0]->type == GGML_TYPE_NVFP4) {
-    // Two products of one block-quantized type (one Q8_1 activation layout);
-    // CheckMulMatQ admits only types with MMQ instances.
+      a->op_params[3] != b->op_params[3] || !ggml_is_quantized(a->src[0]->type)) {
+    // Two products of one block-quantized type and activation precision (one
+    // quantized activation layout); CheckMulMatQ admits only types with MMQ
+    // instances.
     return false;
   }
   const ggml_tensor* x = a->src[1];
@@ -529,18 +534,25 @@ std::expected<void, KernelFailure> CheckMulMatIdQCompactPrequant(const ggml_tens
 }
 
 bool MulMatIdQPairGluFits(const ggml_tensor* up, const ggml_tensor* gate, const ggml_tensor* glu) {
-  if (glu == nullptr || glu->op != GGML_OP_GLU ||
-      ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU_CLAMP || glu->src[0] != gate ||
-      glu->src[1] != up || glu->view_src != nullptr || !IsMulMatIdQPairGluPair(up, gate)) {
+  if (glu == nullptr || glu->op != GGML_OP_GLU || glu->src[0] != gate || glu->src[1] != up ||
+      glu->view_src != nullptr || !IsMulMatIdQPairGluPair(up, gate)) {
+    return false;
+  }
+  const ggml_glu_op op = ggml_get_glu_op(glu);
+  const bool is_mxfp4 = up->src[0]->type == GGML_TYPE_MXFP4;
+  if (op == GGML_GLU_OP_SWIGLU_CLAMP) {
+    const float limit = MulMatIdQPairGluLimit(glu);
+    if (!std::isfinite(limit) || limit <= 0) {
+      return false;
+    }
+  } else if (op != GGML_GLU_OP_SWIGLU || !is_mxfp4) {
     return false;
   }
   std::int32_t swapped = 0;
   std::memcpy(&swapped, reinterpret_cast<const char*>(glu->op_params) + sizeof(std::int32_t),
               sizeof(swapped));
-  const float limit = MulMatIdQPairGluLimit(glu);
-  return swapped == 0 && std::isfinite(limit) && limit > 0 && IsF32(glu) && IsF32(up) &&
-         IsF32(gate) && ggml_are_same_shape(glu, up) && ggml_are_same_shape(glu, gate) &&
-         AllPacked({glu, up, gate});
+  return swapped == 0 && IsF32(glu) && IsF32(up) && IsF32(gate) && ggml_are_same_shape(glu, up) &&
+         ggml_are_same_shape(glu, gate) && AllPacked({glu, up, gate});
 }
 
 std::expected<void, KernelFailure> CheckMulMatIdQPairGlu(const ggml_tensor* up,

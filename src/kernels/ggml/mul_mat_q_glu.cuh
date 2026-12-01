@@ -28,6 +28,15 @@ cudaError_t LaunchIq2PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& a
 cudaError_t LaunchIq2CompactRelu2Q8(ggml_backend_cuda_context& ctx, const mmq_args& args, void* q8,
                                     cudaStream_t stream);
 
+// The occupancy-two J64 compact MXFP4 (GGML_PREC_F8 / MXFP8 activations) up
+// product of `args`, whose write-back stores glu_op(gate[k], product[k], limit)
+// at args.dst[k]; with `mxfp8`, the activation is instead quantized directly
+// into `mxfp8` as the downstream MXFP4 expert product's MXFP8 (block_q8_1_mmq)
+// input at each sorted column.
+cudaError_t LaunchMxfp4PairGluUp(ggml_backend_cuda_context& ctx, const mmq_args& args,
+                                 const float* gate, ggml_glu_op glu_op, float limit, void* mxfp8,
+                                 cudaStream_t stream);
+
 }  // namespace llmp::kernels::ggml
 
 #endif  // LLMP_KERNELS_GGML_MUL_MAT_Q_GLU_CUH_

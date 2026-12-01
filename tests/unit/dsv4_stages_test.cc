@@ -966,13 +966,66 @@ TEST_F(Dsv4StagesTest, DenseQ8PairsShareOneQuantizationExactly) {
     auto* odd = ggml_new_tensor_2d(c(), typed.type, kWidth, 96);
     EXPECT_FALSE(kg::MulMatQPairDenseFits(ggml_mul_mat(c(), odd, x), ggml_mul_mat(c(), w2, x)));
   }
-  // Nor do float or FP4 weights.
+  // Float weights never pair.
   auto* x = ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, 64);
-  for (const ggml_type type : {GGML_TYPE_F16, GGML_TYPE_MXFP4}) {
-    auto* a = ggml_new_tensor_2d(c(), type, kWidth, 512);
-    auto* b = ggml_new_tensor_2d(c(), type, kWidth, 1024);
-    EXPECT_FALSE(kg::MulMatQPairDenseFits(ggml_mul_mat(c(), a, x), ggml_mul_mat(c(), b, x)))
-        << ggml_type_name(type);
+  {
+    auto* a = ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, 512);
+    auto* b = ggml_new_tensor_2d(c(), GGML_TYPE_F16, kWidth, 1024);
+    EXPECT_FALSE(kg::MulMatQPairDenseFits(ggml_mul_mat(c(), a, x), ggml_mul_mat(c(), b, x)));
+  }
+  // MXFP4 and NVFP4 dense pairs share one activation quantization across all
+  // supported activation precisions, refusing mismatched precisions.
+  const auto quantized_fp4 = [](ggml_type type, std::int64_t k, std::int64_t rows,
+                                std::uint64_t seed) {
+    const std::size_t row_bytes = ggml_row_size(type, k);
+    constexpr std::int64_t kDistinct = 16;
+    const auto vals = Normal(seed, N(k * kDistinct), 0.1f);
+    std::vector<std::uint8_t> block(row_bytes * N(kDistinct));
+    for (std::int64_t r = 0; r < kDistinct; ++r) {
+      ggml_quantize_chunk(type, vals.data() + (r * k), block.data() + (row_bytes * N(r)), 0, 1, k,
+                          nullptr);
+    }
+    std::vector<std::uint8_t> out(row_bytes * N(rows));
+    for (std::size_t i = 0; i < out.size(); i += block.size()) {
+      std::copy_n(block.begin(), std::min(block.size(), out.size() - i),
+                  out.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    return out;
+  };
+  for (const auto& [type, precs] :
+       {std::pair{GGML_TYPE_MXFP4,
+                  std::vector<ggml_prec>{GGML_PREC_UNDEFINED, GGML_PREC_F8, GGML_PREC_Q4}},
+        std::pair{GGML_TYPE_NVFP4, std::vector<ggml_prec>{GGML_PREC_UNDEFINED, GGML_PREC_Q4}}}) {
+    auto* w1 = Place(ggml_new_tensor_2d(c(), type, kWidth, 512), quantized_fp4(type, kWidth, 512, 424));
+    auto* w2 = Place(ggml_new_tensor_2d(c(), type, kWidth, 1024), quantized_fp4(type, kWidth, 1024, 425));
+    auto* xf = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, 64), Normal(426, N(kWidth * 64)));
+    for (const ggml_prec prec : precs) {
+      const std::string what =
+          std::format("{} prec={} 64 rows", ggml_type_name(type), static_cast<int>(prec));
+      auto* ref1 = Place(ggml_mul_mat(c(), w1, xf));
+      auto* ref2 = Place(ggml_mul_mat(c(), w2, xf));
+      ASSERT_TRUE(ggml_prec_set_src(ref1, prec, 1));
+      ASSERT_TRUE(ggml_prec_set_src(ref2, prec, 1));
+      Launched(kg::MulMatQ(launch(), ref1), what + " first alone");
+      Launched(kg::MulMatQ(launch(), ref2), what + " second alone");
+      auto* a = Place(ggml_mul_mat(c(), w1, xf));
+      auto* b = Place(ggml_mul_mat(c(), w2, xf));
+      ASSERT_TRUE(ggml_prec_set_src(a, prec, 1));
+      ASSERT_TRUE(ggml_prec_set_src(b, prec, 1));
+      ASSERT_TRUE(kg::MulMatQPairDenseFits(a, b)) << what;
+      ASSERT_TRUE(kg::CheckMulMatQPairDense(a, b).has_value()) << what;
+      const auto scratch = kg::PlanMulMatQPairDense(launch(), a, b);
+      ASSERT_TRUE(scratch.has_value()) << what;
+      launch().ResetScratchPeak();
+      Launched(kg::MulMatQPairDense(launch(), a, b), what + " pair");
+      EXPECT_LE(launch().scratch_peak().value(), *scratch) << what;
+      ExpectSameBytes(Download(a), Download(ref1), what + " first");
+      ExpectSameBytes(Download(b), Download(ref2), what + " second");
+    }
+    auto* a = ggml_mul_mat(c(), w1, xf);
+    auto* b = ggml_mul_mat(c(), w2, xf);
+    ASSERT_TRUE(ggml_prec_set_src(a, GGML_PREC_Q4, 1));
+    EXPECT_FALSE(kg::MulMatQPairDenseFits(a, b));
   }
 }
 
@@ -1167,6 +1220,149 @@ TEST_F(Dsv4StagesTest, Iq2CompactRelu2Q8MatchesSeparateRelu2AndCompactDown) {
     auto* q4k_w = ggml_new_tensor_3d(c(), GGML_TYPE_Q4_K, kHidden, kInner, kExperts);
     auto* q4k_down = ggml_mul_mat_id(c(), q4k_w, act, routes);
     EXPECT_FALSE(kg::MulMatIdQCompactPrequantFits(q4k_down, act));
+  }
+}
+
+TEST_F(Dsv4StagesTest, Mxfp4AndNvfp4ExpertPairAndGluWriteBackMatchSeparateProducts) {
+  if (ComputeCapability() != 1210) {
+    GTEST_SKIP() << "MXFP4/NVFP4 Blackwell MMA expert pair and GluPair require GB10";
+  }
+  const auto quantized_fp4 = [](ggml_type type, std::int64_t k, std::int64_t rows,
+                                std::uint64_t seed) {
+    const std::size_t row_bytes = ggml_row_size(type, k);
+    constexpr std::int64_t kDistinct = 16;
+    const auto vals = Normal(seed, N(k * kDistinct), 0.1f);
+    std::vector<std::uint8_t> block(row_bytes * N(kDistinct));
+    for (std::int64_t r = 0; r < kDistinct; ++r) {
+      ggml_quantize_chunk(type, vals.data() + (r * k), block.data() + (row_bytes * N(r)), 0, 1, k,
+                          nullptr);
+    }
+    std::vector<std::uint8_t> out(row_bytes * N(rows));
+    for (std::size_t i = 0; i < out.size(); i += block.size()) {
+      std::copy_n(block.begin(), std::min(block.size(), out.size() - i),
+                  out.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    return out;
+  };
+  // GLM-4.7-Flash MXFP4_MOE geometry: K=2048, N=1536, 64 experts, 4 active, SwiGLU.
+  constexpr std::int64_t kInner = 2048;
+  constexpr std::int64_t kMiddle = 1536;
+  constexpr std::int64_t kExperts = 64;
+  constexpr std::int64_t kUsed = 4;
+  constexpr std::int64_t kTokens = 512;
+
+  std::vector<std::int32_t> ids;
+  std::mt19937 random(451);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::vector<std::int32_t> experts(N(kExperts));
+  std::ranges::iota(experts, 0);
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    std::shuffle(experts.begin(), experts.end(), random);
+    if (t % 3 == 0) {
+      std::iter_swap(experts.begin(), std::ranges::find(experts, 5));
+    }
+    ids.insert(ids.end(), experts.begin(), experts.begin() + kUsed);
+  }
+  auto* routes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+  auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, 1, kTokens),
+                  Normal(452, N(kInner * kTokens)));
+
+  // 1. MXFP4 + GGML_PREC_F8: Pair, Compact, PairGlu (SwiGLU), PairGluQ8 + CompactPrequant.
+  {
+    auto* gate_w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_MXFP4, kInner, kMiddle, kExperts),
+                         quantized_fp4(GGML_TYPE_MXFP4, kInner, kMiddle * kExperts, 453));
+    auto* up_w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_MXFP4, kInner, kMiddle, kExperts),
+                       quantized_fp4(GGML_TYPE_MXFP4, kInner, kMiddle * kExperts, 454));
+    auto* down_w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_MXFP4, kMiddle, kInner, kExperts),
+                         quantized_fp4(GGML_TYPE_MXFP4, kMiddle, kInner * kExperts, 455));
+    auto* gate = Place(ggml_mul_mat_id(c(), gate_w, x, routes));
+    auto* up = Place(ggml_mul_mat_id(c(), up_w, x, routes));
+    auto* glu = Place(ggml_swiglu_split(c(), gate, up));
+    auto* down = Place(ggml_mul_mat_id(c(), down_w, glu, routes));
+    ASSERT_TRUE(ggml_prec_set_src(gate, GGML_PREC_F8, 1));
+    ASSERT_TRUE(ggml_prec_set_src(up, GGML_PREC_F8, 1));
+    ASSERT_TRUE(ggml_prec_set_src(down, GGML_PREC_F8, 1));
+
+    // Separate MulMatIdQ reference.
+    Launched(kg::MulMatQ(launch(), gate), "ref gate");
+    Launched(kg::MulMatQ(launch(), up), "ref up");
+    Launched(kg::SwiGlu(launch(), glu), "ref swiglu");
+    Launched(kg::MulMatQ(launch(), down), "ref down");
+    const auto want_gate = Download(gate);
+    const auto want_up = Download(up);
+    const auto want_glu = Download(glu);
+    const auto want_down = Download(down);
+    ASSERT_TRUE(std::ranges::all_of(want_down, [](float v) { return std::isfinite(v); }));
+    ASSERT_TRUE(std::ranges::any_of(want_down, [](float v) { return v != 0.0f; }));
+
+    // Paired gate+up and compact down (using non-compact pair first to check ordinary J).
+    Poison(gate);
+    Poison(up);
+    Poison(down);
+    Launched(kg::MulMatIdQPair(launch(), gate, up, false), "mxfp4 pair");
+    ExpectSameBytes(Download(gate), want_gate, "mxfp4 pair gate");
+    ExpectSameBytes(Download(up), want_up, "mxfp4 pair up");
+    Launched(kg::SwiGlu(launch(), glu), "swiglu after pair");
+    Launched(kg::MulMatIdQCompact(launch(), down), "mxfp4 compact down");
+    ExpectSameBytes(Download(down), want_down, "mxfp4 compact down");
+
+    // GluPair F32 write-back (uses J=64 for both gate and up).
+    ASSERT_TRUE(kg::IsMulMatIdQPairGluPair(up, gate));
+    ASSERT_TRUE(kg::MulMatIdQPairGluFits(up, gate, glu));
+    ASSERT_TRUE(kg::MulMatIdQCompactPrequantFits(down, glu));
+    const auto pair_scratch = kg::PlanMulMatIdQPair(launch(), up, gate, true);
+    ASSERT_TRUE(pair_scratch.has_value());
+    Poison(gate);
+    Poison(glu);
+    launch().ResetScratchPeak();
+    Launched(kg::MulMatIdQPairGlu(launch(), up, gate, glu), "mxfp4 pair glu");
+    EXPECT_LE(launch().scratch_peak().value(), *pair_scratch);
+    ExpectSameBytes(Download(gate), want_gate, "mxfp4 pair glu gate");
+    ExpectSameBytes(Download(glu), want_glu, "mxfp4 pair glu activation");
+
+    // GluPair MXFP8 prequant write-back + CompactPrequant down.
+    Poison(glu);
+    Poison(down);
+    launch().ResetScratchPeak();
+    Launched(kg::MulMatIdQPairGluQ8(launch(), up, gate, glu), "mxfp4 pair glu mxfp8");
+    EXPECT_LE(launch().scratch_peak().value(), *pair_scratch);
+    const auto down_scratch = kg::PlanMulMatIdQCompact(launch(), down);
+    ASSERT_TRUE(down_scratch.has_value());
+    launch().ResetScratchPeak();
+    Launched(kg::MulMatIdQCompactPrequant(launch(), down), "mxfp4 prequant down");
+    EXPECT_LE(launch().scratch_peak().value(), *down_scratch);
+    ExpectSameBytes(Download(down), want_down, "mxfp4 prequant down");
+  }
+
+  // 2. NVFP4 + Q8_1 and Q4: Pair and Compact match separate MulMatQ.
+  for (const ggml_prec prec : {GGML_PREC_UNDEFINED, GGML_PREC_Q4}) {
+    const std::string what = std::format("nvfp4 prec={}", static_cast<int>(prec));
+    auto* gate_w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_NVFP4, 512, 256, 32),
+                         quantized_fp4(GGML_TYPE_NVFP4, 512, 256 * 32, 461));
+    auto* up_w = Place(ggml_new_tensor_3d(c(), GGML_TYPE_NVFP4, 512, 256, 32),
+                       quantized_fp4(GGML_TYPE_NVFP4, 512, 256 * 32, 462));
+    auto* x_small = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 512, 1, 128),
+                          Normal(463, N(512 * 128)));
+    std::vector<std::int32_t> small_ids(128 * 2);
+    for (std::size_t i = 0; i < small_ids.size(); ++i) {
+      small_ids[i] = static_cast<std::int32_t>((i * 7U) % 32U);
+    }
+    auto* small_routes = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, 2, 128), small_ids);
+    auto* gate = Place(ggml_mul_mat_id(c(), gate_w, x_small, small_routes));
+    auto* up = Place(ggml_mul_mat_id(c(), up_w, x_small, small_routes));
+    ASSERT_TRUE(ggml_prec_set_src(gate, prec, 1));
+    ASSERT_TRUE(ggml_prec_set_src(up, prec, 1));
+    Launched(kg::MulMatQ(launch(), gate), what + " ref gate");
+    Launched(kg::MulMatQ(launch(), up), what + " ref up");
+    const auto want_gate = Download(gate);
+    const auto want_up = Download(up);
+    Poison(gate);
+    Poison(up);
+    Launched(kg::MulMatIdQPair(launch(), gate, up, true), what + " pair");
+    ExpectSameBytes(Download(gate), want_gate, what + " pair gate");
+    ExpectSameBytes(Download(up), want_up, what + " pair up");
+    Poison(gate);
+    Launched(kg::MulMatIdQCompact(launch(), gate), what + " compact");
+    ExpectSameBytes(Download(gate), want_gate, what + " compact gate");
   }
 }
 

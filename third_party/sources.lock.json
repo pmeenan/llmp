@@ -239,9 +239,13 @@
         {
           "path": "patches/ggml/0027-llmp-mmvq-gb10-invariance.patch",
           "sha256": "4fca7d3efae5fae6a241e35366d46f92c75cbe764328eda7e67b82cb1143ee02"
+        },
+        {
+          "path": "patches/ggml/0028-llmp-mxfp4-f8-occ2.patch",
+          "sha256": "71a938f36dd5b1c97d33739f532ec81f4f6b78941dbabd494ec21cf1bc3fa41a"
         }
       ],
-      "tree_sha256": "5619f54e369b3b67dd6a46319ffe920434ce7779e011c3e64d8a7de3c2eff572",
+      "tree_sha256": "5f6ad83e1238aa3fb2070505907058d3e0c2cb4e16cf3090be1714fedfbbb1bf",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
