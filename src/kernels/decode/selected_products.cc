@@ -475,7 +475,8 @@ std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node
   g.outputs = g.gate.format.shape.ne[1];
 
   if (g.glu.arithmetic == ir::ProductArithmetic::kBf16F32) {
-    if (tmpl != Template::kVectorGlu || DecoderOf(g.gate.format) != DecoderId::kAffineSplit ||
+    if ((tmpl != Template::kVectorGlu && tmpl != Template::kDequantGemmGlu) ||
+        DecoderOf(g.gate.format) != DecoderId::kAffineSplit ||
         DecoderOf(g.up.format) != DecoderId::kAffineSplit || g.gate.format.params.f16_activations ||
         g.up.format.params.f16_activations || g.gate.format.params.zero_point ||
         g.up.format.params.zero_point || g.gate.format.params.bits != 4 ||

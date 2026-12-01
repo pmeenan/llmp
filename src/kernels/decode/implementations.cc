@@ -322,6 +322,9 @@ bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
     ir::GluParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));
     if (p.kind != ir::GluKind::kSwiGlu || p.swapped) return false;
+    if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
+        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && is_bf16_pipe))
+      return false;
   }
   if (!x || x->ne[0] == 0 || gate->ne[0] == 0) return true;
   if (up->ne != gate->ne) return false;
