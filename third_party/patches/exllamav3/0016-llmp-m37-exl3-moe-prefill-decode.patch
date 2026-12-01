@@ -1,0 +1,360 @@
+M3.7 W1/W2 EXL3 MoE prefill and decode optimizations (D-107, shared across
+all EXL3 models and rates):
+
+1. Enable M_TILE=32 and M_TILE=64 fused prefill MoE instances for the MCG
+   codebook (cb=1) alongside mul1 (cb=2), amortizing trellis weight dequant
+   over 4x as many rows on MCG MoE models (e.g. Gemma 4 26B EXL3).
+2. Vectorize MoeFusedGather (GatherKernel) in llmp_exl3_moe_fused.cu with
+   float4 + __ldcs streaming loads when H and H_out are 4-aligned.
+3. Add Programmatic Dependent Launch (PDL) chaining across exl3_moe_coop
+   (rot -> A -> B -> downstream) and exl3_gemv_kernel exit on SM 9.0+.
+
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb1.cu
+index c1f537d..4c394e7 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb1.cu
+@@ -1,6 +1,8 @@
+ #include "exl3_moe_inst_common.cuh"
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k0_n128_cb1() { return exl3_moe_kernel<0, 128, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k0_n128_cb1_m32() { return exl3_moe_kernel<0, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k0_n128_cb1_m64() { return exl3_moe_kernel<0, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k0_n128_cb1_pipe() { return exl3_moe_kernel<0, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k1_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k1_cb1.cu
+index d99262e..bddfc2c 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k1_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k1_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k1_n128_cb1() { return exl3_moe_kernel<1, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k1_n256_cb1() { return exl3_moe_kernel<1, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k1_n128_cb1_m32() { return exl3_moe_kernel<1, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k1_n128_cb1_m64() { return exl3_moe_kernel<1, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k1_n128_cb1_pipe() { return exl3_moe_kernel<1, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k2_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k2_cb1.cu
+index 67a8fb0..8485a3d 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k2_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k2_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k2_n128_cb1() { return exl3_moe_kernel<2, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k2_n256_cb1() { return exl3_moe_kernel<2, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k2_n128_cb1_m32() { return exl3_moe_kernel<2, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k2_n128_cb1_m64() { return exl3_moe_kernel<2, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k2_n128_cb1_pipe() { return exl3_moe_kernel<2, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k3_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k3_cb1.cu
+index 0bc26c1..0d97206 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k3_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k3_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k3_n128_cb1() { return exl3_moe_kernel<3, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k3_n256_cb1() { return exl3_moe_kernel<3, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k3_n128_cb1_m32() { return exl3_moe_kernel<3, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k3_n128_cb1_m64() { return exl3_moe_kernel<3, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k3_n128_cb1_pipe() { return exl3_moe_kernel<3, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k4_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k4_cb1.cu
+index d6e2692..b5e5364 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k4_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k4_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k4_n128_cb1() { return exl3_moe_kernel<4, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k4_n256_cb1() { return exl3_moe_kernel<4, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k4_n128_cb1_m32() { return exl3_moe_kernel<4, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k4_n128_cb1_m64() { return exl3_moe_kernel<4, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k4_n128_cb1_pipe() { return exl3_moe_kernel<4, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k5_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k5_cb1.cu
+index 7b36c2e..4f695ee 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k5_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k5_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k5_n128_cb1() { return exl3_moe_kernel<5, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k5_n256_cb1() { return exl3_moe_kernel<5, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k5_n128_cb1_m32() { return exl3_moe_kernel<5, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k5_n128_cb1_m64() { return exl3_moe_kernel<5, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k5_n128_cb1_pipe() { return exl3_moe_kernel<5, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k6_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k6_cb1.cu
+index 21527cd..785948e 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k6_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k6_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k6_n128_cb1() { return exl3_moe_kernel<6, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k6_n256_cb1() { return exl3_moe_kernel<6, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k6_n128_cb1_m32() { return exl3_moe_kernel<6, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k6_n128_cb1_m64() { return exl3_moe_kernel<6, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k6_n128_cb1_pipe() { return exl3_moe_kernel<6, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k7_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k7_cb1.cu
+index b8a69ce..d93f187 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k7_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k7_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k7_n128_cb1() { return exl3_moe_kernel<7, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k7_n256_cb1() { return exl3_moe_kernel<7, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k7_n128_cb1_m32() { return exl3_moe_kernel<7, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k7_n128_cb1_m64() { return exl3_moe_kernel<7, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k7_n128_cb1_pipe() { return exl3_moe_kernel<7, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k8_cb1.cu b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k8_cb1.cu
+index 48e9f6f..e1488ac 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k8_cb1.cu
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k8_cb1.cu
+@@ -2,6 +2,8 @@
+ 
+ fp_exl3_moe_kernel exl3_moe_kernel_k8_n128_cb1() { return exl3_moe_kernel<8, 128, 1>; }
+ fp_exl3_moe_kernel exl3_moe_kernel_k8_n256_cb1() { return exl3_moe_kernel<8, 256, 1>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k8_n128_cb1_m32() { return exl3_moe_kernel<8, 128, 1, 32>; }
++fp_exl3_moe_kernel exl3_moe_kernel_k8_n128_cb1_m64() { return exl3_moe_kernel<8, 128, 1, 64>; }
+ 
+ #if defined(USE_ROCM)
+ fp_exl3_moe_kernel exl3_moe_kernel_k8_n128_cb1_pipe() { return exl3_moe_kernel<8, 128, 1, MOE_TILESIZE_M, false, true>; }
+diff --git a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_instances.cuh b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_instances.cuh
+index cb1a637..10fc657 100644
+--- a/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_instances.cuh
++++ b/exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_instances.cuh
+@@ -26,6 +26,8 @@ EXL3_MOE_DECLARE_GETTERS(8);
+ // scratch does not fit the N = 256 tile in shared memory, and the N = 256 32-row tile gains
+ // nothing on Ada / Ampere). Used for any dims that are multiples of 128
+ #define EXL3_MOE_DECLARE_MTILE_GETTERS(K) \
++    fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n128_cb1_m32(); \
++    fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n128_cb1_m64(); \
+     fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n128_cb2_m32(); \
+     fp_exl3_moe_kernel exl3_moe_kernel_k##K##_n128_cb2_m64(); \
+ 
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_kernel.cuh
+index ce7c374..7a7570e 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_kernel.cuh
+@@ -488,4 +488,7 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
+                 );
+         }
+     }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
+ }
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index e702b59..5403d39 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -683,9 +683,18 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+     const int nproj = p.gated ? 2 : 1;
+     const int chunks = p.Hi / 128;
+     const int slots = p.bsz * p.topk;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaGridDependencySynchronize();
++#endif
+     if (blockIdx.x == 0) build_runs(p, sh_order, sh_local, sh_scan, sh_res);
+     const int item = blockIdx.x * (THREADS / 32) + warp;
+-    if (item >= slots * chunks * nproj) return;
++    if (item >= slots * chunks * nproj)
++    {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++        cudaTriggerProgrammaticLaunchCompletion();
++#endif
++        return;
++    }
+     const int s = item / (chunks * nproj);
+     const int rem = item % (chunks * nproj);
+     const int c = rem / nproj;
+@@ -703,6 +712,9 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+     const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
+     half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
+     rotate_chunk(p, si.row, suh, c, dst, lane);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
+ }
+ #else
+ __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
+@@ -732,6 +744,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+     const int nproj = p.gated ? 2 : 1;
+     const int ng = p.I / TCOLS;
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaGridDependencySynchronize();
++#endif
+     // Reset the down stage's counters for this call (its previous use finished in stream order)
+     for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS)
+         p.ctr_b[i] = 0;
+@@ -850,6 +865,9 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+         if (r + 1 < nrows || j + 1 < CPB)
+             __syncthreads();
+     }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+@@ -877,6 +895,9 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+     const int lane = threadIdx.x % 32;
+     const int ng = p.Ho / TCOLS;
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaGridDependencySynchronize();
++#endif
+     // Reset the gate/up stage's counters for the next call
+     for (int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * THREADS)
+         p.ctr_a[i] = 0;
+@@ -998,6 +1019,9 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+         if (r + 1 < nrows || j + 1 < CPB)
+             __syncthreads();
+     }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_ROCM)
++    cudaTriggerProgrammaticLaunchCompletion();
++#endif
+ }
+ 
+ }  // namespace exl3_moe_coop_ns
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index 7ae2d20..8f5ca15 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -191,18 +191,32 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   const int grid_b = base_b * p.ksplit_b;
+ 
+   void* args[] = {static_cast<void*>(&p)};
++  auto launch_pdl = [&](const void* fn, int grid, int smem) -> cudaError_t {
++    if (blackwell) {
++      cudaLaunchConfig_t cfg{};
++      cfg.gridDim = dim3(static_cast<unsigned>(grid));
++      cfg.blockDim = dim3(MOE_COOP_THREADS);
++      cfg.dynamicSmemBytes = static_cast<size_t>(smem);
++      cfg.stream = stream;
++      cudaLaunchAttribute attr{};
++      attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
++      attr.val.programmaticStreamSerializationAllowed = 1;
++      cfg.attrs = &attr;
++      cfg.numAttrs = 1;
++      return cudaLaunchKernelExC(&cfg, fn, args);
++    }
++    return cudaLaunchKernel(fn, dim3(static_cast<unsigned>(grid)), dim3(MOE_COOP_THREADS), args,
++                            static_cast<size_t>(smem), stream);
++  };
+   if (p.a_global) {
+     const int rot_items = slots * (p.Hi / 128) * nproj;
+     const int rot_grid = (rot_items + MOE_COOP_THREADS / 32 - 1) / (MOE_COOP_THREADS / 32);
+-    exl3_moe_coop_ns::exl3_moe_coop_rot_kernel<<<rot_grid, MOE_COOP_THREADS, 0, stream>>>(p);
+-    if (cudaPeekAtLastError() != cudaSuccess) return 2;
++    if (launch_pdl(reinterpret_cast<const void*>(&exl3_moe_coop_ns::exl3_moe_coop_rot_kernel),
++                   rot_grid, 0) != cudaSuccess)
++      return 2;
+   }
+-  if (cudaLaunchKernel(ka.kernel, dim3(grid_a), dim3(MOE_COOP_THREADS), args, ka.smem, stream) !=
+-      cudaSuccess)
+-    return 2;
+-  if (cudaLaunchKernel(kb.kernel, dim3(grid_b), dim3(MOE_COOP_THREADS), args, kb.smem, stream) !=
+-      cudaSuccess)
+-    return 2;
++  if (launch_pdl(ka.kernel, grid_a, ka.smem) != cudaSuccess) return 2;
++  if (launch_pdl(kb.kernel, grid_b, kb.smem) != cudaSuccess) return 2;
+   return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
+ }
+ 
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index 7989292..eef5a89 100644
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -54,11 +54,13 @@ fp_exl3_moe_kernel Narrow(int k, int cb, bool n256) {
+   }
+ }
+ 
+-fp_exl3_moe_kernel Wide(int k, bool m64) {
+-  switch (k * 2 + (m64 ? 1 : 0)) {
++fp_exl3_moe_kernel Wide(int k, int cb, bool m64) {
++  switch (k * 4 + (cb - 1) * 2 + (m64 ? 1 : 0)) {
+ #define LLMP_MOE_CASES(K)                                       \
+-  case K * 2 + 0: return exl3_moe_kernel_k##K##_n128_cb2_m32(); \
+-  case K * 2 + 1: return exl3_moe_kernel_k##K##_n128_cb2_m64();
++  case K * 4 + 0: return exl3_moe_kernel_k##K##_n128_cb1_m32(); \
++  case K * 4 + 1: return exl3_moe_kernel_k##K##_n128_cb1_m64(); \
++  case K * 4 + 2: return exl3_moe_kernel_k##K##_n128_cb2_m32(); \
++  case K * 4 + 3: return exl3_moe_kernel_k##K##_n128_cb2_m64();
+     LLMP_MOE_CASES(0)
+     LLMP_MOE_CASES(1)
+     LLMP_MOE_CASES(2)
+@@ -102,9 +104,10 @@ fp_exl3_moe_kernel Pick(int k2_g, int k2_u, int k2_d, int cb, int H, int I, int
+   }
+   const bool n256 = H % 256 == 0 && I % 256 == 0;
+   if (m_tile <= 16) return half_k ? Half(k, 16, n256) : Narrow(k, cb, n256);
+-  // The wide row tiles exist as N = 128 mul1 instances only.
+-  if (cb != 2) return nullptr;
+-  return half_k ? Half(k, m_tile, false) : Wide(k, m_tile >= 64);
++  // The wide row tiles exist as N = 128 instances for MCG (cb 1) and mul1 (cb 2);
++  // half-integer rates exist for mul1 only.
++  if (half_k) return cb == 2 ? Half(k, m_tile, false) : nullptr;
++  return Wide(k, cb, m_tile >= 64);
+ }
+ 
+ // The tiers a launch takes: {m_tile, count_lo, count_hi}.
+@@ -112,7 +115,7 @@ struct Tier {
+   int m_tile, lo, hi;
+ };
+ int Tiers(int cb, Tier* out) {
+-  if (cb == 2) {
++  if (cb == 1 || cb == 2) {
+     out[0] = {64, 33, INT_MAX};
+     out[1] = {32, 17, 32};
+     out[2] = {16, 1, 16};
+@@ -140,10 +143,29 @@ __global__ void GatherKernel(float* __restrict__ out, const float* __restrict__
+   }
+   __syncthreads();
+   const int n = nslots;
+-  for (int col = threadIdx.x; col < H_out; col += blockDim.x) {
+-    float sum = 0.0f;
+-    for (int k = 0; k < n; ++k) sum += scratch[static_cast<long long>(slots[k]) * H + col];
+-    out[static_cast<long long>(token) * H_out + col] = sum;
++  if ((H & 3) == 0 && (H_out & 3) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
++      (reinterpret_cast<uintptr_t>(scratch) & 15) == 0) {
++    const int vecs = H_out >> 2;
++    const int h_vecs = H >> 2;
++    auto* out4 = reinterpret_cast<float4*>(out) + static_cast<long long>(token) * vecs;
++    const auto* scr4 = reinterpret_cast<const float4*>(scratch);
++    for (int v = threadIdx.x; v < vecs; v += blockDim.x) {
++      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++      for (int k = 0; k < n; ++k) {
++        const float4 x = __ldcs(scr4 + static_cast<long long>(slots[k]) * h_vecs + v);
++        s0 += x.x;
++        s1 += x.y;
++        s2 += x.z;
++        s3 += x.w;
++      }
++      out4[v] = make_float4(s0, s1, s2, s3);
++    }
++  } else {
++    for (int col = threadIdx.x; col < H_out; col += blockDim.x) {
++      float sum = 0.0f;
++      for (int k = 0; k < n; ++k) sum += __ldcs(scratch + static_cast<long long>(slots[k]) * H + col);
++      out[static_cast<long long>(token) * H_out + col] = sum;
++    }
+   }
+ }
+ 
+@@ -262,7 +284,7 @@ int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tok
+   if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1 ||
+       out_w < 1 || out_w > H)
+     return 1;
+-  const int threads = std::max(std::min(out_w, 1024), 32);
++  const int threads = ((H & 3) == 0 && (out_w & 3) == 0) ? 256 : std::max(std::min(out_w, 1024), 32);
+   GatherKernel<<<tokens, threads, 0, static_cast<cudaStream_t>(stream_handle)>>>(
+       out, scratch, slot_of, topk, H, out_w);
+   return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;

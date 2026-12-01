@@ -48,11 +48,10 @@ namespace llmp::kernels::exl3::heavy {
 
 inline constexpr std::uint64_t kAlign = 256;
 // A batch's reconstructed gate and up weights are bounded by this many bytes
-// (half upstream's EXL3_MOE_RECON_MB default of 256: the gate's 256 MiB form
-// raised Gemma 4 26B-A4B's serving peak 0.67 GiB, above its 0.5 GiB bound),
-// unless one expert alone is larger: then one expert a batch. Down reuses
-// gate's slab.
-inline constexpr std::uint64_t kWeightBatchBytes = 128ULL << 20;
+// (half the prior 128 MiB slab: cuts scratch and L2 thrash without multiplying
+// eager host launches), unless one expert alone is larger: then one expert a
+// batch. Down reuses gate's slab.
+inline constexpr std::uint64_t kWeightBatchBytes = 64ULL << 20;
 inline constexpr int kMaxBatch = 32;
 
 constexpr std::uint64_t AlignUp(std::uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }

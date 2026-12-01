@@ -22,13 +22,14 @@
 namespace llmp::kernels::exl3::grouped {
 namespace {
 
-// Three stages keep the GEMM's shared memory (36 KiB) under the 48 KiB that
-// needs an opt-in, so initialize() makes no attribute call during a capture.
+// Three stages (MmaMultistage cp.async) at 128x128x32 keep shared memory
+// <= 50 KiB (2 CTAs/SM on GB10's 101 KiB SMEM, 2x M reuse); Prepare() opts into
+// >48 KiB before capture.
 using Gemm = cutlass::gemm::device::GemmGrouped<typename cutlass::gemm::kernel::DefaultGemmGrouped<
     cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8,
     cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, float,
     cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-    cutlass::gemm::GemmShape<64, 128, 32>, cutlass::gemm::GemmShape<32, 64, 32>,
+    cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
     cutlass::gemm::GemmShape<16, 8, 16>,
     cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
     cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, 3,
@@ -228,7 +229,7 @@ int Prepare() {
   return Gemm::maximum_active_blocks();
 }
 
-static_assert(sizeof(typename Gemm::GemmKernel::SharedStorage) < (48U << 10U));
+static_assert(sizeof(typename Gemm::GemmKernel::SharedStorage) <= (50U << 10U));
 
 std::string Run(const Operands& o, int sms, int blocks_per_sm, void* stream_handle, bool* queued) {
   *queued = false;

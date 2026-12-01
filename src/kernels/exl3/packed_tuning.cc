@@ -447,6 +447,18 @@ std::optional<GemvPlan> DeviceGemvPlan(std::uint32_t arch, format::Codebook code
       return GemvPlan{.config = 1, .blocks = groups};
     }
   }
+  // On Blackwell (sm_120+), 2-bit and 3-bit decode products with k <= 4096
+  // (e.g. 4096x4096) that miss narrow GEMV (n/32 > narrow_coresident) or
+  // upstream's Ada-only 3-bit rule otherwise fall back to 93 KiB SMEM
+  // exl3_gemm_kernel with 30-43% barrier stalls (ncu GB10). Route them to wide
+  // GEMV (64 cols/CTA, 0 SMEM, 0 mainloop barriers) whenever the wide grid fits
+  // in one wave and fills at least half the device.
+  if (arch >= 120 && !half_bit && (bits == 2 || bits == 3) && k <= 4096 && wide_coresident > 0) {
+    const int groups = n / GemvColumns(1);
+    if (groups >= wide_coresident / 2 && groups <= wide_coresident) {
+      return GemvPlan{.config = 1, .blocks = groups};
+    }
+  }
   // On Blackwell (sm_120+), 4-bit mul1 large decode products with n in [5120, 10240] and
   // max(k, n) >= 10240 (e.g. 17408x5120, 5120x10240) run faster on wide GEMV
   // (80-96 co-resident blocks) than on 48-block shape-3 GEMM across rows 1..4.

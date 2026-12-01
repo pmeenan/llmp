@@ -57,7 +57,10 @@ inline constexpr std::uint64_t kGroupedPairsPerExpert = 4;
 // 1,024 rows): MCG, whose fused kernel runs every expert in 16-row tiles, gains most at 192-256
 // rows (Gemma 4 26B-A4B 4.10 bpw 1.04-1.22x); mul1, with 32- and 64-row tiles, gains at no bound
 // (Mistral Small 4 2.03 bpw 0.54-0.99x), so its tier is off. 0 keeps every expert fused.
-inline constexpr int kMoeHeavyRowsMcg = 256;
+// MCG now instantiates 32- and 64-row fused tiles alongside mul1 (patch 0016),
+// shifting its heavy-tier crossover from 256 to 512 rows (measured on GB10:
+// Gemma 4 26B-A4B 2.54/4.10 bpw +6-9% prefill over 256).
+inline constexpr int kMoeHeavyRowsMcg = 512;
 inline constexpr int kMoeHeavyRowsMul1 = 0;  // and 3INST: off, unmeasured
 // Overrides both bounds for the calls lowered after it (tests and
 // LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS): -1 the policy, 0 no heavy tier.

@@ -4,8 +4,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <span>
+#include <utility>
 
 #include "kernels/exl3/pointer_table.h"
 
@@ -142,9 +144,59 @@ __global__ void PrepareRoutedLinearKernel(RoutedLinearOperands o) {
   }
 }
 
+// Helper to launch a kernel with Programmatic Dependent Launch (PDL) on SM 9.0+.
+template <typename Kernel, typename... Args>
+cudaError_t LaunchWithPdl(Kernel kernel, dim3 grid, dim3 block, std::size_t smem,
+                          cudaStream_t stream, Args&&... args) {
+  static std::atomic<int> pdl_by_device[16]{};
+  bool use_pdl = false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+    int state = pdl_by_device[dev].load(std::memory_order_relaxed);
+    if (state == 0) {
+      int major = 0;
+      cudaFuncAttributes attrs{};
+      const bool ok =
+          cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+          major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+          attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+      state = ok ? 2 : 1;
+      pdl_by_device[dev].store(state, std::memory_order_relaxed);
+    }
+    use_pdl = state == 2;
+  } else {
+    int major = 0;
+    cudaFuncAttributes attrs{};
+    use_pdl = dev >= 0 &&
+              cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
+                  cudaSuccess &&
+              major >= 9 && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess &&
+              attrs.binaryVersion >= 90 && attrs.ptxVersion >= 90;
+  }
+  if (use_pdl) {
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = smem;
+    config.stream = stream;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+  }
+  kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+  return cudaGetLastError();
+}
+
 // The fused MoE's per-call preparation (MoeCoopOperands): grid-stride over
 // the pointer tables, the slots, the input and the counters.
 __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // Wait for preceding kernels before touching tables, counters, output, or inputs.
+  cudaGridDependencySynchronize();
+#endif
   const std::uint32_t stride = gridDim.x * blockDim.x;
   const std::uint32_t first = blockIdx.x * blockDim.x + threadIdx.x;
   auto* tables = reinterpret_cast<std::uint64_t*>(o.tables);
@@ -174,6 +226,21 @@ __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) 
           o.d_bias != 0 ? o.d_bias + static_cast<std::uint64_t>(e) * d_pitch : 0ULL;
     }
   }
+  auto* ctr = reinterpret_cast<std::int32_t*>(o.ctr);
+  for (std::uint32_t i = first; i < counters; i += stride) ctr[i] = 0;
+  // A token whose every slot is inactive (no valid id or zero weights) is
+  // never written by the down kernel: its sum is zero, as the
+  // decomposition's. The kernel stores its rows plainly, so this precedes it.
+  auto* y = reinterpret_cast<float*>(o.y);
+  const std::uint32_t outputs = lw * static_cast<std::uint32_t>(o.tokens);
+  if ((outputs % 4U) == 0U && (o.y % 16U) == 0U) {
+    const std::uint32_t vecs = outputs / 4U;
+    auto* y4 = reinterpret_cast<float4*>(y);
+    const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (std::uint32_t i = first; i < vecs; i += stride) y4[i] = z;
+  } else {
+    for (std::uint32_t i = first; i < outputs; i += stride) y[i] = 0.0f;
+  }
   const auto used = static_cast<std::uint32_t>(o.used);
   const std::uint32_t slots = used * static_cast<std::uint32_t>(o.tokens);
   for (std::uint32_t s = first; s < slots; s += stride) {
@@ -189,25 +256,33 @@ __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) 
     const std::uint32_t elements = lw * static_cast<std::uint32_t>(o.tokens);
     const auto* x = reinterpret_cast<const float*>(o.x);
     auto* h = reinterpret_cast<__half*>(o.x_half);
-    for (std::uint32_t i = first; i < elements; i += stride) h[i] = __float2half_rn(x[i]);
+    if ((lw % 4U) == 0U && (o.x % 16U) == 0U && (o.x_half % 8U) == 0U) {
+      const std::uint32_t vecs = elements / 4U;
+      const auto* x4 = reinterpret_cast<const float4*>(x);
+      auto* h4 = reinterpret_cast<uint2*>(h);
+      for (std::uint32_t i = first; i < vecs; i += stride) {
+        const float4 v = x4[i];
+        uint2 out;
+        *reinterpret_cast<__half2*>(&out.x) = __floats2half2_rn(v.x, v.y);
+        *reinterpret_cast<__half2*>(&out.y) = __floats2half2_rn(v.z, v.w);
+        h4[i] = out;
+      }
+    } else {
+      for (std::uint32_t i = first; i < elements; i += stride) h[i] = __float2half_rn(x[i]);
+    }
   }
-  auto* ctr = reinterpret_cast<std::int32_t*>(o.ctr);
-  for (std::uint32_t i = first; i < counters; i += stride) ctr[i] = 0;
-  // A token whose every slot is inactive (no valid id or zero weights) is
-  // never written by the down kernel: its sum is zero, as the
-  // decomposition's. The kernel stores its rows plainly, so this precedes it.
-  auto* y = reinterpret_cast<float*>(o.y);
-  const std::uint32_t outputs = lw * static_cast<std::uint32_t>(o.tokens);
-  for (std::uint32_t i = first; i < outputs; i += stride) y[i] = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 constexpr unsigned kFusedRouteThreads = 1024;
 
 // The fused prefill MoE's preparation (MoeFusedOperands). Block 0 routes:
-// it counts each expert's rows, writes the counts and first slots, then one
-// warp places the assignments in order, 32 at a time, so each expert's rows
-// keep assignment order (the slots do not depend on scheduling). The other
-// blocks write the pointer tables and the F16 input, grid-stride.
+// counts each expert's rows, computes exclusive prefix sums into count/slot_base,
+// and scatters all assignments in parallel across all 1024 threads using shared
+// atomic cursors (every row's GEMM output is independent of intra-expert row
+// order). The other blocks write the pointer tables and the F16 input, grid-stride.
 __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeFusedOperands o) {
   __shared__ std::int32_t cursor[kMaxRoutedExperts];
   __shared__ std::int32_t runs[kFusedRouteThreads];
@@ -238,10 +313,23 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
       const std::uint64_t elements = w * static_cast<std::uint64_t>(o.tokens);
       auto* h = reinterpret_cast<__half*>(o.x_half);
       if (o.x_is_f32) {
-        const auto* x = reinterpret_cast<const float*>(o.x);
-        for (std::uint64_t i = first; i < elements; i += stride) {
-          const std::uint64_t t = i / w, c = i % w;
-          h[i] = c < lw ? __float2half_rn(x[t * lw + c]) : __float2half_rn(0.0f);
+        if (lw == w && (w % 4U) == 0U && (o.x % 16U) == 0U && (o.x_half % 8U) == 0U) {
+          const std::uint64_t vecs = elements / 4U;
+          const auto* x4 = reinterpret_cast<const float4*>(o.x);
+          auto* h4 = reinterpret_cast<uint2*>(h);
+          for (std::uint64_t i = first; i < vecs; i += stride) {
+            const float4 v = x4[i];
+            uint2 out;
+            *reinterpret_cast<__half2*>(&out.x) = __floats2half2_rn(v.x, v.y);
+            *reinterpret_cast<__half2*>(&out.y) = __floats2half2_rn(v.z, v.w);
+            h4[i] = out;
+          }
+        } else {
+          const auto* x = reinterpret_cast<const float*>(o.x);
+          for (std::uint64_t i = first; i < elements; i += stride) {
+            const std::uint64_t t = i / w, c = i % w;
+            h[i] = c < lw ? __float2half_rn(x[t * lw + c]) : __float2half_rn(0.0f);
+          }
         }
       } else {
         const auto* x = reinterpret_cast<const __half*>(o.x);
@@ -251,6 +339,9 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
         }
       }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     return;
   }
   for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x))
@@ -288,31 +379,26 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
   }
   if (threadIdx.x == 0) count[experts] = 0;
   __syncthreads();
-  if (threadIdx.x >= 32) return;
-  const unsigned lane = threadIdx.x;
   auto* token_sorted = reinterpret_cast<std::int64_t*>(o.token_sorted);
   auto* weight_sorted = reinterpret_cast<__half*>(o.weight_sorted);
   auto* slot_of = reinterpret_cast<std::int32_t*>(o.slot_of);
-  for (std::uint32_t base = 0; base < assignments; base += 32U) {
-    const std::uint32_t a = base + lane;
-    const bool live = a < assignments;
-    const std::int32_t id = live ? id_of(a) : -1;
-    const bool valid = id >= 0 && id < experts;
-    const unsigned peers = __match_any_sync(0xffffffffU, valid ? id : -1);
-    const auto rank = static_cast<std::int32_t>(__popc(peers & ((1U << lane) - 1U)));
-    const std::int32_t pos = valid ? cursor[id] + rank : -1;
-    __syncwarp();
-    if (valid && rank == 0) cursor[id] += static_cast<std::int32_t>(__popc(peers));
-    __syncwarp();
-    if (!live) continue;
+  for (std::uint32_t a = threadIdx.x; a < assignments; a += blockDim.x) {
+    const std::int32_t id = id_of(a);
+    if (id < 0 || id >= experts) {
+      slot_of[a] = -1;
+      continue;
+    }
+    const std::int32_t pos = atomicAdd(&cursor[id], 1);
     slot_of[a] = pos;
-    if (!valid) continue;
     const std::uint32_t t = a / used, u = a % used;
     const float w = *reinterpret_cast<const float*>(o.weights + t * o.weights_stride + u * 4U);
     const float scale = o.scale != 0 ? reinterpret_cast<const float*>(o.scale)[id] : 1.0f;
     token_sorted[pos] = static_cast<std::int64_t>(t);
     weight_sorted[pos] = __float2half_rn(w * scale);
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 }  // namespace
@@ -397,8 +483,8 @@ std::expected<void, KernelFailure> LaunchPrepareMoeCoop(void* stream,
         KernelFailure{.error = KernelError::kRejected, .detail = "invalid fused MoE operands"});
   }
   auto cuda_stream = static_cast<cudaStream_t>(stream);
-  PrepareMoeCoopKernel<<<32U, 256U, 0, cuda_stream>>>(operands, counters);
-  const cudaError_t err = cudaGetLastError();
+  const cudaError_t err =
+      LaunchWithPdl(PrepareMoeCoopKernel, dim3(32U), dim3(256U), 0, cuda_stream, operands, counters);
   if (err != cudaSuccess) {
     return std::unexpected(
         KernelFailure{.error = KernelError::kUnknown, .detail = cudaGetErrorString(err)});

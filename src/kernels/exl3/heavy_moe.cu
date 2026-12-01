@@ -20,23 +20,25 @@
 namespace llmp::kernels::exl3::heavy {
 namespace {
 
-// D2f-2b's grouped GEMM (grouped_moe.cu): F16 row-major A and B, F32
-// accumulation; F16 out for gate/up, F32 out for down.
+// D2f-2b's grouped GEMM (grouped_moe.cu), tuned for GB10 (128x128x32, 3 stages
+// MmaMultistage cp.async = ~48 KiB SMEM -> 2 CTAs/SM on GB10's 101 KiB SMEM
+// with 2x M reuse): F16 row-major A and B, F32 accumulation; F16 out for
+// gate/up, F32 out for down.
 template <class Out, int kOutAlign>
 using GroupedGemm =
     cutlass::gemm::device::GemmGrouped<typename cutlass::gemm::kernel::DefaultGemmGrouped<
         cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8,
         cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, Out,
         cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-        cutlass::gemm::GemmShape<64, 128, 32>, cutlass::gemm::GemmShape<32, 64, 32>,
+        cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
         cutlass::gemm::GemmShape<16, 8, 16>,
         cutlass::epilogue::thread::LinearCombination<Out, kOutAlign, float, float>,
         cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, 3,
         cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel>;
 using GemmF16 = GroupedGemm<cutlass::half_t, 8>;
 using GemmF32 = GroupedGemm<float, 4>;
-static_assert(sizeof(typename GemmF16::GemmKernel::SharedStorage) < (48U << 10U));
-static_assert(sizeof(typename GemmF32::GemmKernel::SharedStorage) < (48U << 10U));
+static_assert(sizeof(typename GemmF16::GemmKernel::SharedStorage) <= (50U << 10U));
+static_assert(sizeof(typename GemmF32::GemmKernel::SharedStorage) <= (50U << 10U));
 
 constexpr unsigned kPlanThreads = 1024;
 
@@ -122,24 +124,24 @@ constexpr unsigned kWarps = 8;  // warps a block of the row kernels
 // loops over the rest, so entries the call did not fill cost little.
 constexpr int kSpread = 8;
 
-// Each heavy expert's input rows in its own F32 slot rows, as two F16
-// [count, width] slabs from its first slot row's address (gate's, then up's),
-// rotated into each projection's basis as the fused kernel rotates them:
-// H128(x . suh) / sqrt(128) per 128 columns. Its down product overwrites them
-// last.
+// Each heavy expert's input rows in [first, first + batch) into its own F32
+// slot rows as two F16 [count, width] slabs (gate's, then up's), rotated into
+// each projection's basis: H128(x . suh) / sqrt(128) per 128 columns. Running
+// per batch keeps a_g/a_u hot in L2 for the immediately following gate/up GEMMs.
 __global__ void __launch_bounds__(kWarps * 32)
     GatherKernel(const __half* x, const std::int64_t* count, const std::int64_t* slot_base,
                  const std::int64_t* token_sorted, const std::int32_t* list,
-                 const std::int32_t* live, const std::uint64_t* tables, int experts, int width,
-                 float* slots) {
-  const int n = *live;
-  for (int h = static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
+                 const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
+                 int batch, int width, float* slots) {
+  const int n = min(first + batch, *live);
+  if (first >= n) return;
+  for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
     const std::int32_t e = list[h];
-    const std::int64_t rows = count[e], first = slot_base[e];
+    const std::int64_t rows = count[e], base = slot_base[e];
     const auto e_count = static_cast<std::uint64_t>(experts);
     const auto* suh_g = reinterpret_cast<const __half*>(tables[(1U * e_count) + h]);
     const auto* suh_u = reinterpret_cast<const __half*>(tables[(4U * e_count) + h]);
-    auto* a_g = reinterpret_cast<__half*>(slots + (first * width));
+    auto* a_g = reinterpret_cast<__half*>(slots + (base * width));
     auto* a_u = a_g + (rows * width);
     const unsigned lane = threadIdx.x % 32U;
     const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
@@ -147,7 +149,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
          i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
       const std::uint64_t r = i / chunks, c = i % chunks;
-      const auto t = static_cast<std::uint64_t>(token_sorted[first + static_cast<std::int64_t>(r)]);
+      const auto t = static_cast<std::uint64_t>(token_sorted[base + static_cast<std::int64_t>(r)]);
       const std::uint64_t col = (c * 128U) + (4U * lane);
       float xv[4], sg[4], su[4], g[4], u[4];
       Load4(x + (t * static_cast<std::uint64_t>(width)) + col, xv);
@@ -259,6 +261,7 @@ __global__ void __launch_bounds__(kWarps * 32)
               int batch, int hidden, int logical_hidden, int act, float act_limit,
               const void* g_bias, const void* u_bias, bool bias_f32, __half* g, const __half* u) {
   const int n = min(first + batch, *live);
+  if (first >= n) return;
   const auto lf = static_cast<std::uint64_t>(logical_hidden > 0 ? logical_hidden : hidden);
   for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
     const std::int32_t e = list[h];
@@ -313,6 +316,7 @@ __global__ void __launch_bounds__(kWarps * 32)
               int batch, int width, int logical_width, const void* d_bias, bool bias_f32,
               const __half* weight_sorted, float* slots) {
   const int n = min(first + batch, *live);
+  if (first >= n) return;
   const auto lw = static_cast<std::uint64_t>(logical_width > 0 ? logical_width : width);
   for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
     const std::int32_t e = list[h];
@@ -341,7 +345,14 @@ __global__ void __launch_bounds__(kWarps * 32)
         if (d_bias != nullptr && cj < lw) val += LoadBiasElem(d_bias, bias_f32, bias_row + cj);
         out[j] = val * wt;
       }
+      // Streaming store to slots so final F32 writes do not evict the next batch's L2 working set.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};\n"
+                   :: "l"(row), "f"(out[0]), "f"(out[1]), "f"(out[2]), "f"(out[3])
+                   : "memory");
+#else
       *reinterpret_cast<float4*>(row) = make_float4(out[0], out[1], out[2], out[3]);
+#endif
     }
   }
 }
@@ -472,14 +483,14 @@ std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* s
         (static_cast<std::uint64_t>(o.rows) + 1U) * (static_cast<unsigned>(columns) / 128U);
     return static_cast<unsigned>(std::clamp<std::uint64_t>((warps + kWarps - 1) / kWarps, 1, 1024));
   };
-  GatherKernel<<<dim3(row_blocks(o.width), static_cast<unsigned>(std::min(most, kSpread))),
-                 kWarps * 32, 0, stream>>>(At<const __half>(o.x_half, 0), count, slot_base,
-                                           token_sorted, list, live, tables, o.experts, o.width,
-                                           slots);
-  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("gather", e);
+  const unsigned batch_y = static_cast<unsigned>(std::min(o.batch, kSpread));
   const std::uint64_t wf =
       static_cast<std::uint64_t>(o.width) * static_cast<std::uint64_t>(o.hidden);
   for (int first = 0; first < most; first += o.batch) {
+    GatherKernel<<<dim3(row_blocks(o.width), batch_y), kWarps * 32, 0, stream>>>(
+        At<const __half>(o.x_half, 0), count, slot_base, token_sorted, list, live, tables,
+        o.experts, first, o.batch, o.width, slots);
+    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("gather", e);
     if (cudaError_t e = Reconstruct(o.reconstruct_gu, w, tables, o.experts, 0, first, o.batch,
                                     o.width, o.hidden, live, stream);
         e != cudaSuccess)
@@ -496,8 +507,7 @@ std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* s
                                                         sms, blocks_gu, stream);
         !failed.empty())
       return failed;
-    GluKernel<<<dim3(row_blocks(o.hidden), static_cast<unsigned>(std::min(o.batch, kSpread))),
-                kWarps * 32, 0, stream>>>(
+    GluKernel<<<dim3(row_blocks(o.hidden), batch_y), kWarps * 32, 0, stream>>>(
         count, slot_base, list, live, tables, o.experts, first, o.batch, o.hidden,
         o.logical_hidden > 0 ? o.logical_hidden : o.hidden, o.act, o.act_limit,
         o.g_bias != 0 ? At<const void>(o.g_bias, 0) : nullptr,
@@ -514,8 +524,7 @@ std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* s
             RunGemm<GemmF32, float>(problems_d, o.batch, ptrs_d, lds_d, sms, blocks_d, stream);
         !failed.empty())
       return failed;
-    OutKernel<<<dim3(row_blocks(o.width), static_cast<unsigned>(std::min(o.batch, kSpread))),
-                kWarps * 32, 0, stream>>>(
+    OutKernel<<<dim3(row_blocks(o.width), batch_y), kWarps * 32, 0, stream>>>(
         count, slot_base, list, live, tables, o.experts, first, o.batch, o.width,
         o.logical_width > 0 ? o.logical_width : o.width,
         o.d_bias != 0 ? At<const void>(o.d_bias, 0) : nullptr, o.bias_f32, weight_sorted, slots);

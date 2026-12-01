@@ -591,12 +591,12 @@ class Call final : public SelectedCall {
   std::uint64_t launches() const override {
     if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
     if (kind == Kind::kMoeFused) {
-      // lazy zero, prepare, up to 3 row tiers, gather; the heavy tier's plan and
-      // gather, then 9 a batch (reconstruct gate and up, arguments, GEMM, GLU,
+      // lazy zero, prepare, up to 3 row tiers, gather; the heavy tier's plan,
+      // then 10 a batch (gather, reconstruct gate and up, arguments, GEMM, GLU,
       // reconstruct down, arguments, GEMM, output rotation).
       const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
-      return 6U + (heavy_rows > 0 ? 2U + (9U * static_cast<unsigned>(heavy::Batches(
-                                                   experts, a, heavy_rows, HeavyBatch())))
+      return 6U + (heavy_rows > 0 ? 1U + (10U * static_cast<unsigned>(heavy::Batches(
+                                                    experts, a, heavy_rows, HeavyBatch())))
                                   : 0U);
     }
     if (kind == Kind::kGrouped) {

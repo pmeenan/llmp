@@ -40,8 +40,9 @@ namespace llmp::kernels::exl3::grouped {
 
 inline constexpr std::uint64_t kAlign = 256;
 // The reconstructed weights of one batch are bounded by this many bytes
-// (unless one expert alone is larger: then one expert a batch).
-inline constexpr std::uint64_t kWeightBatchBytes = 512ULL << 20;
+// (L2-resident on GB10's 24 MiB L2; unless one expert alone is larger: then
+// one expert a batch).
+inline constexpr std::uint64_t kWeightBatchBytes = 16ULL << 20;
 inline constexpr int kMaxExperts = 4096;
 
 constexpr std::uint64_t AlignUp(std::uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }

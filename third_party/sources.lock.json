@@ -473,9 +473,13 @@
         {
           "path": "patches/exllamav3/0015-llmp-moe-coop-gb10-wide-l2-barrier.patch",
           "sha256": "ad64675e7c134e5860b52223da26b856520bcb5cdf8fa8906e42b9426f4703d2"
+        },
+        {
+          "path": "patches/exllamav3/0016-llmp-m37-exl3-moe-prefill-decode.patch",
+          "sha256": "4e5098516610bf0fa5ea2c2d9e5f6751faca0ed7dc253d9b68b8fbc692026f6b"
         }
       ],
-      "tree_sha256": "bb80da2a20f6408cbdad77d42ebe7eedd44a53d7725b0fe89544d2d0350d7f24",
+      "tree_sha256": "2b26bd1815f0df841fecc0d075708a1e3b55b677eecf186b7d638c63af5add97",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
