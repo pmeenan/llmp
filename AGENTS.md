@@ -146,9 +146,9 @@ review → commit loop, the heavy path, the ground rules in brief.
 | Doc | Read when the task needs |
 | --- | --- |
 | [workflow-reference.md](docs/workflow-reference.md) | When you run jobs: full ground rules, check cadence, cleanup, refbuilds, spark-job and long runs, model tests |
-| [plan.md](docs/plan.md) | What to work on: milestone scope, exit criteria, open items (done M3.5 entries are stubs) |
-| [m35-schedule.md](docs/m35-schedule.md) | M3.5's open items, lanes, conflict groups, integration checkpoints |
-| [m0](docs/m0-record.md), [m1](docs/m1-record.md), [m2](docs/m2-record.md), [m3](docs/m3-record.md), [m36](docs/m36-record.md), [m35](docs/m35-record.md) records | Milestone history: outcomes, evidence, exceptions; m35 (in progress) holds the completed plan entries verbatim |
+| [plan.md](docs/plan.md) | What to work on: milestone scope, exit criteria, open items (M0–M3.6 are frozen summaries) |
+| [m35-schedule.md](docs/m35-schedule.md) | M3.5's lanes and conflict groups (historical) |
+| [m0](docs/m0-record.md), [m1](docs/m1-record.md), [m2](docs/m2-record.md), [m3](docs/m3-record.md), [m36](docs/m36-record.md), [m35](docs/m35-record.md) records | Frozen milestone history: outcomes, evidence, exceptions, retained scope |
 | [vision.md](docs/vision.md) | Why, for whom, success criteria, non-goals |
 | [features.md](docs/features.md) | Feature matrix and open questions |
 | [architecture.md](docs/architecture.md) | Processes, layers, request path, residency, providers, pager invariants |
