@@ -4108,22 +4108,30 @@ constexpr std::array kEncoderApprovals{
                  "f936e7f247eeb77cbcfe7a46f1227475f1c02d2cc600d40b947a74f0a5e8534e",
                  "bbc2b94c43621eb9efb0fe1369fb0e834c0a5f057ec339d8a4f646863a4b2efe",
                  PerformanceStatus::kQualified),
+    // M3.7 W7 D-142 exclusive --gpu ABBA vs llama.cpp mtmd
+    // (llmp-llamacpp-reference:20261103, n=3,
+    // docs/experiments/m37-roofline/gemma4-qat-encoders-abba-qualify.md):
+    // all 4 QAT vision towers QUALIFIED (1.6355x-1.6503x faster, mean_cos >= 0.9988).
     Gemma4Vision("gemma-4-26b-a4b-it-qat-vision-bf16", kGemma26QatVisionSources,
                  "f936e7f247eeb77cbcfe7a46f1227475f1c02d2cc600d40b947a74f0a5e8534e",
-                 "bbc2b94c43621eb9efb0fe1369fb0e834c0a5f057ec339d8a4f646863a4b2efe"),
+                 "bbc2b94c43621eb9efb0fe1369fb0e834c0a5f057ec339d8a4f646863a4b2efe",
+                 PerformanceStatus::kQualified),
     Gemma4Vision("gemma-4-26b-a4b-it-qat-google-vision", kGemma26GoogleVisionSources,
                  "f936e7f247eeb77cbcfe7a46f1227475f1c02d2cc600d40b947a74f0a5e8534e",
-                 "bbc2b94c43621eb9efb0fe1369fb0e834c0a5f057ec339d8a4f646863a4b2efe"),
+                 "bbc2b94c43621eb9efb0fe1369fb0e834c0a5f057ec339d8a4f646863a4b2efe",
+                 PerformanceStatus::kQualified),
     Gemma4Vision("gemma-4-31b-it-vision-bf16", kGemma31VisionSources,
                  "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
                  "e063f4e58b2d8472fdf2bfbc1965452b4f3698edcccd1eaaee940e602b1854b0",
                  PerformanceStatus::kQualified),
     Gemma4Vision("gemma-4-31b-it-qat-vision-bf16", kGemma31QatVisionSources,
                  "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
-                 "e063f4e58b2d8472fdf2bfbc1965452b4f3698edcccd1eaaee940e602b1854b0"),
+                 "e063f4e58b2d8472fdf2bfbc1965452b4f3698edcccd1eaaee940e602b1854b0",
+                 PerformanceStatus::kQualified),
     Gemma4Vision("gemma-4-31b-it-qat-google-vision", kGemma31GoogleVisionSources,
                  "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
-                 "e063f4e58b2d8472fdf2bfbc1965452b4f3698edcccd1eaaee940e602b1854b0"),
+                 "e063f4e58b2d8472fdf2bfbc1965452b4f3698edcccd1eaaee940e602b1854b0",
+                 PerformanceStatus::kQualified),
     Approval{.name = "qwen3.8-27b-vision-bf16",
              .label = "Qwen3VLVision",
              .architecture = "clip",
@@ -4213,12 +4221,17 @@ constexpr std::array kEncoderApprovals{
              .spec = "deaafa2dedd073f0593e1cea2d5f6f3e33f4cdfb4625231cc9485967da1f6119",
              .policy = ApprovedPolicy::kNone,
              .performance = PerformanceStatus::kQualified},
-    // Inkling 2 Mini vision tower (INK-VISION + C8B): 23-layer inkling2_vision
-    // BF16 tower (artifact 8c1712e9…), 5/5 aspect-ratio images pass vs FP32
-    // truth (rel_rms <= 0.0105, min_cos >= 0.9993) and end-to-end multimodal
-    // chat Q-gate on GB10 (spark-b, c8b-ink-vlm-gate4 vs llmp-vllm-ink-reference:
-    // 32/32 exact greedy token match on photo.jpg & progressive.jpg with
-    // step0_kl <= 4.7e-11, multi-image step0_top1=True, batched C=2 matches solo).
+    // Inkling 2 Mini vision tower (INK-VISION + C8B + M3.7 W7): 23-layer
+    // inkling2_vision BF16 tower (artifact 8c1712e9…), 5/5 aspect-ratio images
+    // pass vs FP32 truth (rel_rms <= 0.0105, min_cos >= 0.9993), end-to-end
+    // multimodal chat Q-gate on GB10 (spark-b, c8b-ink-vlm-gate4 vs
+    // llmp-vllm-ink-reference: 32/32 exact greedy token match on photo.jpg &
+    // progressive.jpg with step0_kl <= 4.7e-11, multi-image step0_top1=True,
+    // batched C=2 matches solo), and M3.7 W7 D-142 exclusive --gpu ABBA @
+    // c6fad5d2 (spark-b, w7-vis-ink-abba-final, n=3,
+    // docs/experiments/m37-roofline/inkling2-mini-vision-abba-qualify.md):
+    // QUALIFIED (1.3700x faster vs ink_vision_ref.py, 1.076x vs unspiked
+    // 15.37 ms baseline, mean_cos=0.999305).
     Approval{.name = "inkling2-mini-vision-bf16",
              .label = "Inkling2Vision",
              .architecture = "inkling2_loop",
@@ -4228,7 +4241,7 @@ constexpr std::array kEncoderApprovals{
              .inventory = "241ab226124c2b9e941300d4f399059072d714f198f50256de4719dd0c4a915c",
              .spec = "37f746b79d4fb2cc0c08b8e69603ff764843b5f10ac09e95e230cdbdfbeff36a",
              .policy = ApprovedPolicy::kNone,
-             .performance = PerformanceStatus::kUnmeasured},
+             .performance = PerformanceStatus::kQualified},
 };
 // Approved kSpeech compositions (slices APPR-TTS, APPR-WH, P6c-TF32): Breeze-TTS-2 (P6b: 0.0% WER
 // vs upstream, exclusive --gpu speed gate appr-tts-speed2 on spark: 2.853x wall / 1.581x RTF
@@ -5025,19 +5038,18 @@ constexpr std::array kSpeechApprovals{
                    .spec = "d6071caedfa28b961b641662666e725dc88e49124966685e4941eca1811e76fa",
                    .components = kQwen3Tts06bBaseComponents,
                    .performance = PerformanceStatus::kQualified},
-    // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
-    // trackA-qwen3tts-abba17b, n=3,
-    // docs/experiments/m35-perf-audit/qwen3-tts-variants-abba-qualify.md):
-    // all 3 inv_rtf faster (1.8795x/1.0392x/1.4212x) and c1/c4 wall faster
-    // (1.7833x/1.3423x); c2_wall_s 0.9425x due to missing HTTP micro-batch
-    // coalesce window for large base64 reference_audio.
+    // M3.7 W7 D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103
+    // (spark-b, post-d2a3e3c2 speech HTTP micro-batch coalesce, n=3,
+    // docs/experiments/m37-roofline/qwen3-tts-17b-abba-qualify.md): QUALIFIED
+    // (6/6 faster: c1/c2/c4 inv_rtf 1.9151x/1.5591x/1.5307x, walls
+    // 1.9467x/1.4624x/1.4662x; c2_wall_s up from 0.9425x).
     SpeechApproval{.name = "qwen3-tts-12hz-1.7b-base",
                    .label = "Qwen3TTS17BBase",
                    .architecture = "Qwen3TTSSpeechPipeline",
                    .sources = {},
                    .spec = "8d7a280994653ebeda125c0d08f724868f7a0b8ac34b7165f1b98bbdb2d4124f",
                    .components = kQwen3Tts17bBaseComponents,
-                   .performance = PerformanceStatus::kSlower},
+                   .performance = PerformanceStatus::kQualified},
     // Track A D-142 exclusive --gpu ABBA vs llmp-tts-reference:20261103 (spark-b,
     // trackA-qwen3tts-abba17b + trackA-qwen3tts-abba4-cv-vd, n=7,
     // docs/experiments/m35-perf-audit/qwen3-tts-variants-abba-qualify.md): QUALIFIED
