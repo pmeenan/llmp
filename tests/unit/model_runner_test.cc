@@ -3388,6 +3388,57 @@ TEST_F(PrefillTest, AShapeTheNextChunkRepeatsIsCapturedOnItsFirstRun) {
   EXPECT_EQ(runner_->graph_stats().replayed, 3U);
 }
 
+class PrefillCaptureCapTest : public PrefillTest {
+ protected:
+  void Configure(en::RunnerConfig& config) override {
+    PrefillTest::Configure(config);
+    config.max_prefill_capture_rows = 32;
+  }
+};
+
+TEST_F(PrefillCaptureCapTest, LargePrefillChunksSkipAllGraphCaptureWhileSmallAndDecodeCapture) {
+  // 64-row chunks exceed max_prefill_capture_rows (32): neither repeat capture,
+  // capture-ahead nor automatic capture records a prefill graph.
+  const auto a = Tokens(256, 5);
+  const auto last = Prefill({{0, a}}, Caps(),
+                            {.chunk_rows = 64,
+                             .lookahead = 2,
+                             .capture_ahead = true,
+                             .prepare_ahead = false,
+                             .state_only = true});
+  ASSERT_EQ(last[0].size(), 1U);
+  EXPECT_EQ(last[0][0].hash, Hash(a));
+  ExpectPrompt(0, a);
+  EXPECT_EQ(runner_->plans().graphs(), 0U);
+  EXPECT_EQ(runner_->lookahead_stats().captured_first, 0U);
+  EXPECT_EQ(runner_->lookahead_stats().captured_ahead, 0U);
+  EXPECT_EQ(runner_->graph_stats().replayed, 0U);
+
+  // Decode steps remain unaffected by max_prefill_capture_rows and still capture/replay.
+  for (std::uint32_t step = 0; step < 3; ++step) {
+    auto ran = Run(Shape(pl::Phase::kDecode, {Seg(0, 256 + step, 1, 1)}),
+                   {{static_cast<std::int32_t>(500 + step)}});
+    ASSERT_TRUE(ran) << ran.error().what;
+    EXPECT_EQ(ran->path, step == 0   ? en::RunPath::kEager
+                         : step == 1 ? en::RunPath::kCaptured
+                                     : en::RunPath::kReplayed);
+  }
+
+  // Prefill chunks at or below max_prefill_capture_rows (32) still capture and replay.
+  const auto b = Tokens(128, 900);
+  const auto small = Prefill({{1, b}}, Caps(),
+                             {.chunk_rows = 32,
+                              .lookahead = 2,
+                              .capture_ahead = true,
+                              .prepare_ahead = false,
+                              .state_only = true});
+  ASSERT_EQ(small[1].size(), 1U);
+  EXPECT_EQ(small[1][0].hash, Hash(b));
+  ExpectPrompt(1, b);
+  EXPECT_GE(runner_->lookahead_stats().captured_first, 1U);
+  EXPECT_GE(runner_->graph_stats().replayed, 3U);
+}
+
 TEST_F(PrefillTest, RefusedRecordingsGiveTheirChargesBack) {
   // Every capture is refused (beside a run, on a first run, ahead): the
   // prompt runs launch by launch to the same state, and once no step holds

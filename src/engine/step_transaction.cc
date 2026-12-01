@@ -1885,19 +1885,25 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
     runs.DropGraph();
     ++runner_.lookahead_.dropped_ahead;
   }
+  auto capture_eligible = [&](const pl::StepShape& s) {
+    if ((runner_.config_.capture_phases & PhaseBit(s.phase)) == 0) return false;
+    if (s.phase == pl::Phase::kPrefill && runner_.config_.max_prefill_capture_rows != 0 &&
+        s.rows() > runner_.config_.max_prefill_capture_rows) {
+      return false;
+    }
+    return true;
+  };
+  const bool shape_capture_eligible = capture_eligible(shape);
   const bool repeats = slots && slots[0].keyed && slots[0].cached == &entry;
-  const bool first_capture = (runner_.config_.capture_first_phases &
-                              runner_.config_.capture_phases & PhaseBit(shape.phase)) != 0 &&
-                             runner_.programs_.runs().graphs() && runs.eager_runs == 0 &&
-                             !runs.has_graph() && !runs.uncapturable;
+  const bool first_capture = (runner_.config_.capture_first_phases & PhaseBit(shape.phase)) != 0 &&
+                             shape_capture_eligible && runner_.programs_.runs().graphs() &&
+                             runs.eager_runs == 0 && !runs.has_graph() && !runs.uncapturable;
   const bool requested_capture = (runs.capture_on_use || (ahead.capture_ahead && repeats)) &&
-                                 (runner_.config_.capture_phases & PhaseBit(shape.phase)) != 0 &&
-                                 runner_.programs_.runs().graphs() && !runs.has_graph() &&
-                                 !runs.uncapturable;
+                                 shape_capture_eligible && runner_.programs_.runs().graphs() &&
+                                 !runs.has_graph() && !runs.uncapturable;
   capture = first_capture ||
-            (runs.CaptureDue(runner_.programs_.runs().graphs()) &&
-             (runner_.config_.capture_phases & runner_.config_.automatic_capture_phases &
-              PhaseBit(shape.phase)) != 0) ||
+            (runs.CaptureDue(runner_.programs_.runs().graphs()) && shape_capture_eligible &&
+             (runner_.config_.automatic_capture_phases & PhaseBit(shape.phase)) != 0) ||
             requested_capture;
   if (capture && !runner_.plans_.ChargeGraph(entry)) capture = false;
   capture_first = capture && runs.eager_runs == 0;
@@ -1905,8 +1911,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
   // already planned.
   if (const pl::StepShape* next_shape = (!shapes.empty() && shapes[0]) ? &*shapes[0] : nullptr;
       ahead.capture_ahead && slots && next_shape != nullptr && !repeats &&
-      runner_.programs_.runs().graphs() &&
-      (runner_.config_.capture_phases & PhaseBit(next_shape->phase)) != 0 &&
+      runner_.programs_.runs().graphs() && capture_eligible(*next_shape) &&
       slots[0].cached != nullptr) {
     upcoming = slots[0].cached;
     const kn::StepProgram& next = *upcoming->planned->program;
@@ -2808,8 +2813,14 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
           [&](std::unique_ptr<StepPlanned> planned, double seconds, const auto& transfer) {
             auto installed = runner_.Install(*slot.build, std::move(planned), seconds, transfer);
             if (installed && i == 0 && request.ahead.capture_ahead &&
-                (*installed)->planned->program->routed())
-              (*installed)->runs[0].capture_on_use = true;
+                (*installed)->planned->program->routed()) {
+              const pl::StepShape& installed_shape = (*installed)->key.shape;
+              if (installed_shape.phase != pl::Phase::kPrefill ||
+                  runner_.config_.max_prefill_capture_rows == 0 ||
+                  installed_shape.rows() <= runner_.config_.max_prefill_capture_rows) {
+                (*installed)->runs[0].capture_on_use = true;
+              }
+            }
             return installed.has_value();
           });
       runner_.lookahead_.cached += cached;

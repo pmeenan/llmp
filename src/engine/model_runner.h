@@ -207,6 +207,12 @@ struct RunnerConfig {
   // run. Still subject to capture_phases, graph payment and program capability;
   // zero preserves D-090. This never records before the warm eager execution.
   std::uint32_t capture_first_phases = 0;
+  // Maximum total rows in a Phase::kPrefill step eligible for CUDA Graph
+  // capture (0 = no row limit). Large prefill chunks are compute/DRAM-bound
+  // (tens to hundreds of milliseconds per chunk), so CUDA Graph capture saves
+  // negligible launch overhead while paying hundreds of milliseconds of host
+  // cudaGraphInstantiate latency and extra device graph memory.
+  std::uint32_t max_prefill_capture_rows = 512;
   // Device memory the step source's kernels hold beside the node's
   // workspace (cuBLAS workspace and persistent selected-source state): each
   // mapped at Setup before any
