@@ -388,8 +388,8 @@ LLMP_FUSED(kHcCombine, "hc_combine", sizeof(HcParams), 3, 3, InferFused, Validat
 // hist_0 .. hist_{O-1} [hist · W · hc, 1]): PleMixParams: PLE grouped norms,
 // signed-sqrt sigmoid gate, causal depthwise conv (taps K, dilation dil) +
 // SiLU, residual add, and in-place history updates for each owner.
-LLMP_FUSED(kPleMix, "ple_mix", sizeof(PleMixParams), 9, 11, InferFused, ValidatePleMix, kFixed,
-           kWhole, true, DecomposePleMix, kDecomposition, 0x700, -1, -1)
+LLMP_FUSED(kPleMix, "ple_mix", sizeof(PleMixParams), 9, 12, InferFused, ValidatePleMix, kFixed,
+           kWhole, true, DecomposePleMix, kDecomposition, 0xF00, -1, -1)
 // (rows [C, T], history [(K - 1) · C], w [K, C]): GdnConvParams: the
 // causal depthwise convolution of the rows after the history (tap j of
 // channel c at c · (K - 1) + j) and SiLU, [C, T]; its first qk_channels

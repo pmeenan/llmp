@@ -446,13 +446,13 @@ class Gemma4EnvelopeServingGpu : public Gemma4ServingGpu {
 TEST_P(Gemma4EnvelopeServingGpu,
        FourOwnersInterleavedPromptsAndDeparturesKeepHeadsAndContinuations) {
   ASSERT_EQ(model->settings().context.value, 8192U);
-  ASSERT_EQ(model->settings().prefill_chunk.value, GetParam() == 26 ? 1024U : 256U);
+  ASSERT_EQ(model->settings().prefill_chunk.value, 4096U);
   ASSERT_EQ(model->settings().max_slots.value, 4U);
   ASSERT_EQ(model->branches(), 4U);
   ASSERT_EQ(model->generation_wave_capacity(), 4U);
-  // Prompts of different lengths, so the owners depart in turn at either
-  // profile's chunk (the 26B-A4B's 1,024 rows: 2, 3, 5 and 7 chunks; the
-  // 31B's 256: 6, 12, 18 and 25), the longest past the sliding layers' ring.
+  // Prompts of different lengths, so owners 0 and 1 depart after the first
+  // 4,096-row chunk while owners 2 and 3 continue into the second, with the
+  // longest past the sliding layers' ring.
   constexpr std::array<std::uint32_t, 4> lengths{1300, 2900, 4600, 6300};
   std::array<std::vector<std::int32_t>, 4> tokens;
   for (std::uint32_t id = 0; id < 4; ++id) {

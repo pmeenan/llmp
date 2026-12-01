@@ -2168,22 +2168,20 @@ TEST_F(Qwen38FusedTest, PleMixMatchesUnfusedBitForBit) {
     ExpectSame(got_hist, want_hist, "PleMix updated history");
   }
 
-  // Multi-owner (owners = 2, n = 2 rows per owner) bit-for-bit check.
-  {
+  // Multi-owner (owners = 2 and owners = 4 = kPleOwnersMax, n = 2 rows per owner) bit-for-bit check.
+  for (const std::int64_t owners : {std::int64_t{2}, std::int64_t{4}}) {
     constexpr std::int64_t width = 256;
-    constexpr std::int64_t owners = 2;
     constexpr std::int64_t n = 2;
-    constexpr std::int64_t rows = owners * n;
+    const std::int64_t rows = owners * n;
     constexpr std::int64_t hw = width * hc;
-    const auto res_host = Normal(501U, static_cast<std::size_t>(hw * rows));
-    const auto key_host = Normal(502U, static_cast<std::size_t>(hw * rows));
-    const auto val_host = Normal(503U, static_cast<std::size_t>(width * rows));
-    const auto nk_host = Normal(504U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
-    const auto nq_host = Normal(505U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
-    const auto nc_host = Normal(506U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
-    const auto cw_host = Normal(507U, static_cast<std::size_t>(conv * hw), 0.3f, 0.0f);
-    const auto h0_host = Normal(508U, static_cast<std::size_t>(hist * hw));
-    const auto h1_host = Normal(509U, static_cast<std::size_t>(hist * hw));
+    const auto seed_base = static_cast<unsigned>(500 + (owners * 20));
+    const auto res_host = Normal(seed_base + 1U, static_cast<std::size_t>(hw * rows));
+    const auto key_host = Normal(seed_base + 2U, static_cast<std::size_t>(hw * rows));
+    const auto val_host = Normal(seed_base + 3U, static_cast<std::size_t>(width * rows));
+    const auto nk_host = Normal(seed_base + 4U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nq_host = Normal(seed_base + 5U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto nc_host = Normal(seed_base + 6U, static_cast<std::size_t>(hw), 0.2f, 1.0f);
+    const auto cw_host = Normal(seed_base + 7U, static_cast<std::size_t>(conv * hw), 0.3f, 0.0f);
 
     ggml_tensor* res = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, rows), res_host);
     ggml_tensor* key_raw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hw, rows), key_host);
@@ -2192,12 +2190,16 @@ TEST_F(Qwen38FusedTest, PleMixMatchesUnfusedBitForBit) {
     ggml_tensor* nq = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nq_host);
     ggml_tensor* nc = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hw), nc_host);
     ggml_tensor* cw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, conv, hw), cw_host);
-    std::array<ggml_tensor*, owners> h_ref = {
-        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h0_host),
-        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h1_host)};
-    std::array<ggml_tensor*, owners> h_fused = {
-        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h0_host),
-        Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h1_host)};
+    std::vector<ggml_tensor*> h_ref(static_cast<std::size_t>(owners));
+    std::vector<ggml_tensor*> h_fused(static_cast<std::size_t>(owners));
+    for (std::int64_t o = 0; o < owners; ++o) {
+      const auto h_host =
+          Normal(seed_base + 8U + static_cast<unsigned>(o), static_cast<std::size_t>(hist * hw));
+      h_ref[static_cast<std::size_t>(o)] =
+          Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h_host);
+      h_fused[static_cast<std::size_t>(o)] =
+          Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist * hw, 1), h_host);
+    }
 
     const auto grouped = [&](ggml_tensor* x, ggml_tensor* w) {
       ggml_tensor* t = ggml_rms_norm(c(), ggml_reshape_3d(c(), x, width, hc, rows), kEps);
@@ -2219,7 +2221,7 @@ TEST_F(Qwen38FusedTest, PleMixMatchesUnfusedBitForBit) {
     ggml_tensor* norm_g =
         ggml_reshape_3d(c(), grouped(ggml_reshape_2d(c(), gated, hw, rows), nc), hw, rows, 1);
     ggml_tensor* joined = nullptr;
-    std::array<ggml_tensor*, owners> ref_hist_next{};
+    std::vector<ggml_tensor*> ref_hist_next(static_cast<std::size_t>(owners));
     for (std::int64_t o = 0; o < owners; ++o) {
       ggml_tensor* mine =
           ggml_view_3d(c(), norm_g, hw, n, 1, norm_g->nb[1], norm_g->nb[1] * n,
@@ -2253,16 +2255,18 @@ TEST_F(Qwen38FusedTest, PleMixMatchesUnfusedBitForBit) {
     ggml_tensor* fused_blob =
         kg::PleMix(c(), res, key_raw, val, nk, nq, nc, cw, h_fused, conv, dil, kEps);
     ASSERT_NE(fused_blob, nullptr);
-    Run({ref_out, ref_hist_next[0], ref_hist_next[1], fused_blob});
+    std::vector<ggml_tensor*> targets = {ref_out, fused_blob};
+    targets.insert(targets.end(), ref_hist_next.begin(), ref_hist_next.end());
+    Run(targets);
 
     const auto want_out = Download<float>(ref_out);
     const auto fused_bytes = Download<std::uint8_t>(fused_blob);
     std::vector<float> got_out(static_cast<std::size_t>(hw * rows));
     std::memcpy(got_out.data(), fused_bytes.data(), got_out.size() * sizeof(float));
-    ExpectSame(got_out, want_out, "PleMix 2-owner residual output");
-    for (std::size_t o = 0; o < owners; ++o) {
+    ExpectSame(got_out, want_out, "PleMix multi-owner residual output");
+    for (std::size_t o = 0; o < static_cast<std::size_t>(owners); ++o) {
       ExpectSame(Download<float>(h_fused[o]), Download<float>(ref_hist_next[o]),
-                 "PleMix 2-owner updated history");
+                 "PleMix multi-owner updated history");
     }
   }
 }

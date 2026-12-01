@@ -292,10 +292,11 @@ constexpr auto kParams = Concat(kBaseParams, GgufAttentionParams<false>("attenti
 // 20 `concat_cont` KV-padding launches adding +3.038 ms/wave across the five
 // global layers, outweighing the -1.897 ms/wave attention + grouped-stores
 // gain; consistent with docs/experiments/gemma4-bounded-owner-roots/README.md).
-// The bounded rules also name the prompt chunk the recipes were qualified at
-// (26B-A4B at stock's matched 1,024 rows, where its MoE arithmetic reproduces
-// stock's tokens, docs/experiments/gemma26-production; 31B at 256), which
-// serving takes unless a setting overrides it. On the MoE profile
+// The bounded rules inherit the engine's default prompt chunk (4,096 rows,
+// kDefaultServingRecipe.prefill_rows) for both 26B-A4B and 31B, matching their
+// unbounded rules (M3.7 lifted the stale M3.5 1,024 / 256 caps that streamed
+// 31B's weights 32x over an 8K prompt and missed fp4_gemm's m >= 1,024 AlongN
+// swizzle). On the MoE profile
 // (`kPolicyExperts`), `compact_expert_min_rows 64` activates compact expert
 // MMQ (`llmp.mul_mat_id.mmq_pair_compact` and `llmp.mul_mat_id.mmq_compact`)
 // from 64-row prefill chunks upward (-5.27% 8K TTFT, +4.38% wall throughput,
@@ -358,8 +359,7 @@ constexpr std::array kPolicies = {
                        "disable owner_padded_reads\n",
                .common_read = true,
                .prefill_lookahead = 1,
-               .capture_ahead = false,
-               .prefill_chunk = 1024},
+               .capture_ahead = false},
     PolicyRule{.gate = kPolicyExperts,
                .max_context = 8192,
                .max_slots = 4,
@@ -369,8 +369,7 @@ constexpr std::array kPolicies = {
                        "disable owner_padded_reads\n",
                .common_read = true,
                .prefill_lookahead = 1,
-               .capture_ahead = false,
-               .prefill_chunk = 1024},
+               .capture_ahead = false},
     PolicyRule{.gate = kPolicyExperts,
                .text = "max_decode_rows 16\n"
                        "compact_expert_min_rows 64\n"
@@ -388,8 +387,7 @@ constexpr std::array kPolicies = {
                        "disable owner_padded_reads\n",
                .common_read = true,
                .prefill_lookahead = 1,
-               .capture_ahead = false,
-               .prefill_chunk = 256},
+               .capture_ahead = false},
     PolicyRule{.gate = kPolicyExperts,
                .gate_absent = true,
                .max_context = 8192,
@@ -399,8 +397,7 @@ constexpr std::array kPolicies = {
                        "disable owner_padded_reads\n",
                .common_read = true,
                .prefill_lookahead = 1,
-               .capture_ahead = false,
-               .prefill_chunk = 256},
+               .capture_ahead = false},
     PolicyRule{.gate = kPolicyExperts,
                .gate_absent = true,
                .text = "max_decode_rows 16\n"

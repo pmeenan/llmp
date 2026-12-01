@@ -11242,7 +11242,7 @@ TEST(PlannerPatternTest, PleMixFusionMatchesSingleAndMultiOwner) {
   implementations.push_back(Fake("t.concat", Any(ir::Primitive(Op::kConcat))));
   const auto registry = Registry(std::move(implementations));
 
-  for (std::size_t owners : {std::size_t{1}, std::size_t{2}, std::size_t{4}}) {
+  for (std::size_t owners : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{5}}) {
     SCOPED_TRACE(owners);
     constexpr std::uint64_t width = 64;
     constexpr std::uint64_t hc = 4;
@@ -11329,6 +11329,19 @@ TEST(PlannerPatternTest, PleMixFusionMatchesSingleAndMultiOwner) {
     const std::size_t ple_nodes = static_cast<std::size_t>(
         std::ranges::count(planned.graph.nodes(), ir::Fused(FusedKind::kPleMix), &ir::Node::key));
     EXPECT_EQ(ple_nodes, expected_nodes);
+    std::size_t total_written_histories = 0;
+    for (const ir::Node& node : planned.graph.nodes()) {
+      if (node.key != ir::Fused(FusedKind::kPleMix)) continue;
+      std::vector<std::size_t> written;
+      ir::ForEachWrittenSource(node, [&](std::size_t s) { written.push_back(s); });
+      const std::size_t chunk_owners = node.nsrc - 8;
+      ASSERT_EQ(written.size(), chunk_owners);
+      for (std::size_t o = 0; o < chunk_owners; ++o) {
+        EXPECT_EQ(written[o], 8 + o);
+      }
+      total_written_histories += written.size();
+    }
+    EXPECT_EQ(total_written_histories, owners);
     EXPECT_TRUE(ir::Verify(planned.graph).has_value());
     if (owners <= ir::kPleOwnersMax) CheckMatcherRewrites("ple_mix", g, registry);
   }

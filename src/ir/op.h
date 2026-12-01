@@ -866,7 +866,7 @@ struct HcFoldParams {
   float eps = 0.0f;  // 3-source norm's eps
 };
 
-inline constexpr std::uint32_t kPleOwnersMax = 3;
+inline constexpr std::uint32_t kPleOwnersMax = 4;
 
 struct PleMixParams {
   float eps = 0.0f;

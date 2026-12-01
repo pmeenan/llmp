@@ -1495,7 +1495,7 @@ ggml_tensor* PleMix(ggml_context* context, ggml_tensor* residual, ggml_tensor* k
                     ggml_tensor* norm_conv, ggml_tensor* conv_w,
                     std::span<ggml_tensor* const> histories, std::int64_t conv, std::int64_t dil,
                     float eps) {
-  static_assert(7 + kPleOwnersMax <= GGML_MAX_SRC);
+  static_assert(7 + kPleOwnersMax < GGML_MAX_SRC);
   if (!residual || !key_raw || !value || !norm_key || !norm_query || !norm_conv || !conv_w ||
       histories.empty() || histories.size() > static_cast<std::size_t>(kPleOwnersMax) || conv < 2 ||
       dil < 1 || !std::isfinite(eps) || eps <= 0.0F)
@@ -1540,7 +1540,7 @@ std::expected<void, KernelFailure> CheckPleMix(const ggml_tensor* node) {
   const float eps = LlmpOpFloat(node, 6);
   if (owners < 1 || owners > kPleOwnersMax ||
       !CheckCustom(node, LlmpOp::kPleMix, static_cast<int>(7 + owners))) {
-    return Rejected("a bound PLE mix node with 1 to 3 owner histories");
+    return Rejected("a bound PLE mix node with 1 to 4 owner histories");
   }
   if (width <= 0 || width > INT32_MAX || hc < 2 || hc > INT32_MAX || rows <= 0 ||
       rows > INT32_MAX || rows % owners != 0 || conv < 2 || conv > 16 || dil < 1 || dil > 16 ||

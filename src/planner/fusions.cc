@@ -1293,8 +1293,8 @@ std::optional<Match> PleMixMatch(const MatchContext& c, NodeId anchor) {
   const std::array<TensorId, 1> outs = {out_add.out[0]};
   if (!b.Closed(outs)) return std::nullopt;
 
-  // Chunk owners into groups of kPleOwnersMax (e.g. 3 + 1 for C4) so every
-  // kPleMix node stays within kMaxSources without expanding GGML_MAX_SRC.
+  // Chunk owners into groups of kPleOwnersMax (4, so C4 fits in one node) so every
+  // kPleMix node stays within ggml_custom_4d's n_args < GGML_MAX_SRC (7 + 4 = 11 < 12).
   const auto slice_desc = [&](TensorId t, std::size_t dim, std::size_t first,
                               std::size_t count) -> ir::TensorDesc {
     ir::TensorDesc td = c.tensor(t);

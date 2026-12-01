@@ -1838,7 +1838,7 @@ TEST_P(NativeGemmaAdmissionTest, ChoosesExactProfileAndEnvelopeRecipeWithoutChec
   const auto rule =
       rt::ComponentAdmissionPolicy(model, source, origins, {.context = context, .slots = slots});
   ASSERT_TRUE(rule) << (rule ? "" : rule.error());
-  EXPECT_EQ(rule->prefill_chunk, gemma3 ? 0U : GetParam() == 26 ? 1024U : 256U);
+  EXPECT_EQ(rule->prefill_chunk, 0U);
   // Gemma 4's envelope rules join prompt chunks, with no joined-step cap
   // (slice J2).
   EXPECT_FALSE(rule->prompts_alone);

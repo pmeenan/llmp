@@ -1036,8 +1036,8 @@ TEST(ModelSettings, Gemma31ProductionDefaultIsBoundedAndProfileSpecific) {
 // too), and its recipe's qualified chunk follows.
 TEST(ModelSettings, Gemma4DefaultsResolveWithinTheirApprovals) {
   for (const auto& [target, assistant, chunk] :
-       {std::tuple{"gemma-4-26b-a4b-it-ud-q4_k_m", "mtp-gemma-4-26b-a4b-it", 1024U},
-        std::tuple{"gemma-4-31b-it-ud-q4_k_xl", "mtp-gemma-4-31b-it", 256U}}) {
+       {std::tuple{"gemma-4-26b-a4b-it-ud-q4_k_m", "mtp-gemma-4-26b-a4b-it", 4096U},
+        std::tuple{"gemma-4-31b-it-ud-q4_k_xl", "mtp-gemma-4-31b-it", 4096U}}) {
     SCOPED_TRACE(target);
     for (const bool drafted : {false, true}) {
       auto facts = drafted ? Facts("gemma4", "gemma4-assistant") : Facts("gemma4");
@@ -1070,15 +1070,16 @@ TEST(ModelSettings, Gemma4DefaultsResolveWithinTheirApprovals) {
   EXPECT_EQ(wide->context.value, 16384U);
 }
 
-TEST(ModelSettings, Gemma26ProductionUses1024WithinBoundsAndPreservesSmallerOverride) {
+TEST(ModelSettings, Gemma26ProductionUses4096WithinBoundsAndPreservesSmallerOverride) {
   auto entry = Model("gemma");
   auto facts = Facts("gemma4");
   facts.approval = llmp::runtime::FindApprovalNamed("gemma-4-26b-a4b-it-ud-q4_k_m");
-  // The default context is the approved envelope's: its qualified chunk.
+  // The default context is the approved envelope's; prompt chunk inherits the
+  // engine's 4,096-row default (M3.7 lifted the stale M3.5 1,024 cap).
   auto defaults = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(defaults);
   EXPECT_EQ(defaults->context.value, 8192U);
-  EXPECT_EQ(defaults->prefill_chunk.value, 1024U);
+  EXPECT_EQ(defaults->prefill_chunk.value, 4096U);
   // A wider context than the envelope: the engine's measured default.
   entry.overrides["context"] = std::int64_t{16384};
   auto unbounded = ResolveSettings(entry, facts, nullptr, true);
@@ -1087,7 +1088,7 @@ TEST(ModelSettings, Gemma26ProductionUses1024WithinBoundsAndPreservesSmallerOver
   entry.overrides["context"] = std::int64_t{8192};
   auto candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);
-  EXPECT_EQ(candidate->prefill_chunk.value, 1024U);
+  EXPECT_EQ(candidate->prefill_chunk.value, 4096U);
   entry.overrides["max_slots"] = std::int64_t{4};
   candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);
@@ -1110,14 +1111,14 @@ TEST(ModelSettings, Gemma26ProductionUses1024WithinBoundsAndPreservesSmallerOver
   EXPECT_EQ(candidate->prefill_chunk.value, 64U);
 }
 
-TEST(ModelSettings, Gemma31ProductionUses256WithinBoundsAndPreservesSmallerOverride) {
+TEST(ModelSettings, Gemma31ProductionUses4096WithinBoundsAndPreservesSmallerOverride) {
   auto entry = Model("gemma");
   auto facts = Facts("gemma4");
   facts.approval = llmp::runtime::FindApprovalNamed("gemma-4-31b-it-ud-q4_k_xl");
   auto candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);
   EXPECT_EQ(candidate->context.value, 8192U);  // the approved envelope's
-  EXPECT_EQ(candidate->prefill_chunk.value, 256U);
+  EXPECT_EQ(candidate->prefill_chunk.value, 4096U);
   EXPECT_EQ(candidate->max_slots.value, 4U);
   entry.overrides["context"] = std::int64_t{16384};
   candidate = ResolveSettings(entry, facts, nullptr, true);
@@ -1126,7 +1127,7 @@ TEST(ModelSettings, Gemma31ProductionUses256WithinBoundsAndPreservesSmallerOverr
   entry.overrides["context"] = std::int64_t{8192};
   candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);
-  EXPECT_EQ(candidate->prefill_chunk.value, 256U);
+  EXPECT_EQ(candidate->prefill_chunk.value, 4096U);
   entry.overrides["prefill_chunk"] = std::int64_t{16};
   candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);

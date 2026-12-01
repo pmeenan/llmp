@@ -684,7 +684,7 @@ std::expected<void, KernelFailure> CheckSampleRows(const ggml_tensor* node);
 // kernels write NaN for an id outside the scales rather than read out of
 // bounds. HC norms repeat GGML's 256/1024-thread RMS reduction according to
 // row width; positive dimensions must fit complete signed byte indexing.
-inline constexpr int kPleOwnersMax = 3;
+inline constexpr int kPleOwnersMax = 4;
 struct PleMixLayout {
   std::int64_t width = 0;
   std::int64_t hc = 0;

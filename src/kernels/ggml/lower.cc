@@ -8603,7 +8603,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::PleMixParams>();
       const std::size_t owners = n.nsrc - 8;
       std::array<ggml_tensor*, ir::kPleOwnersMax> histories{};
-      if (owners == 0 || owners > histories.size()) return Refused("a PLE cohort of 1 to 3");
+      if (owners == 0 || owners > histories.size()) return Refused("a PLE cohort of 1 to 4");
       for (std::size_t o = 0; o < owners; ++o) histories[o] = src(8 + o);
       ggml_tensor* blob = PleMix(c_, src(0), src(1), src(2), src(3), src(4), src(5), src(6),
                                  std::span(histories).first(owners), p.conv, p.dil, p.eps);
