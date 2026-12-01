@@ -37,6 +37,7 @@
 #include "kernels/ggml/imrope_section.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/mul_mat_cublas_internal.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
@@ -6399,13 +6400,14 @@ __global__ void LayerNormAffineVec4Kernel(const float* __restrict__ x, const flo
   }
 }
 
-template <bool kOutF16>
+template <int kOutMode, bool kHasScale = false, int kBlockThreads = kThreads>
 __global__ void AddLayerNormAffineVec4Kernel(const float* __restrict__ a,
                                              const float* __restrict__ b,
                                              const float* __restrict__ w,
                                              const float* __restrict__ bias,
                                              float* __restrict__ res, void* __restrict__ y,
-                                             int cols, float eps) {
+                                             int cols, float eps,
+                                             const float* __restrict__ scale = nullptr) {
   const int row = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int cols4 = cols >> 2;
@@ -6415,35 +6417,42 @@ __global__ void AddLayerNormAffineVec4Kernel(const float* __restrict__ a,
   auto* rr = reinterpret_cast<float4*>(res + row_off);
   const auto* w4 = reinterpret_cast<const float4*>(w);
   const auto* b4 = reinterpret_cast<const float4*>(bias);
+  const auto* s4 = reinterpret_cast<const float4*>(scale);
+
+  const auto combine = [&](int idx) -> float4 {
+    const float4 av = ar[idx];
+    const float4 bv = br[idx];
+    if constexpr (kHasScale) {
+      const float4 sv = __ldg(s4 + idx);
+      return make_float4(av.x * sv.x + bv.x, av.y * sv.y + bv.y, av.z * sv.z + bv.z,
+                         av.w * sv.w + bv.w);
+    } else {
+      return make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+    }
+  };
 
   float sum = 0.0f;
   float sum_sq = 0.0f;
   float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   float4 r1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  const bool cached = cols4 <= 2 * kThreads;
+  const bool cached = cols4 <= 2 * kBlockThreads;
   if (cached) {
     if (tid < cols4) {
-      const float4 av = ar[tid];
-      const float4 bv = br[tid];
-      r0 = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+      r0 = combine(tid);
       rr[tid] = r0;
       sum += r0.x + r0.y + r0.z + r0.w;
       sum_sq += r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
     }
-    if (tid + kThreads < cols4) {
-      const int idx = tid + kThreads;
-      const float4 av = ar[idx];
-      const float4 bv = br[idx];
-      r1 = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+    if (tid + kBlockThreads < cols4) {
+      const int idx = tid + kBlockThreads;
+      r1 = combine(idx);
       rr[idx] = r1;
       sum += r1.x + r1.y + r1.z + r1.w;
       sum_sq += r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
     }
   } else {
-    for (int i = tid; i < cols4; i += kThreads) {
-      const float4 av = ar[i];
-      const float4 bv = br[i];
-      const float4 v = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+    for (int i = tid; i < cols4; i += kBlockThreads) {
+      const float4 v = combine(i);
       rr[i] = v;
       sum += v.x + v.y + v.z + v.w;
       sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
@@ -6451,8 +6460,8 @@ __global__ void AddLayerNormAffineVec4Kernel(const float* __restrict__ a,
   }
   sum = WarpSum(sum);
   sum_sq = WarpSum(sum_sq);
-  __shared__ float s_sum[kThreads / 32];
-  __shared__ float s_sq[kThreads / 32];
+  __shared__ float s_sum[kBlockThreads / 32];
+  __shared__ float s_sq[kBlockThreads / 32];
   const int warp = tid >> 5;
   const int lane = tid & 31;
   if (lane == 0) {
@@ -6461,8 +6470,8 @@ __global__ void AddLayerNormAffineVec4Kernel(const float* __restrict__ a,
   }
   __syncthreads();
   if (warp == 0) {
-    float ts = lane < (kThreads / 32) ? s_sum[lane] : 0.0f;
-    float tq = lane < (kThreads / 32) ? s_sq[lane] : 0.0f;
+    float ts = lane < (kBlockThreads / 32) ? s_sum[lane] : 0.0f;
+    float tq = lane < (kBlockThreads / 32) ? s_sq[lane] : 0.0f;
     ts = WarpSum(ts);
     tq = WarpSum(tq);
     if (lane == 0) {
@@ -6476,16 +6485,23 @@ __global__ void AddLayerNormAffineVec4Kernel(const float* __restrict__ a,
   const float mean = s_sum[0];
   const float inv_std = s_sq[0];
   const auto store = [&](int idx, float4 rv) {
-    const float4 wv = w4[idx];
-    const float4 bv = b4[idx];
+    const float4 wv = __ldg(w4 + idx);
+    const float4 bv = __ldg(b4 + idx);
     const float y0 = (rv.x - mean) * inv_std * wv.x + bv.x;
     const float y1 = (rv.y - mean) * inv_std * wv.y + bv.y;
     const float y2 = (rv.z - mean) * inv_std * wv.z + bv.z;
     const float y3 = (rv.w - mean) * inv_std * wv.w + bv.w;
-    if constexpr (kOutF16) {
+    if constexpr (kOutMode == 1) {
       auto* yh = reinterpret_cast<half2*>(y) + (row_off >> 1);
       yh[idx * 2 + 0] = __float22half2_rn(make_float2(y0, y1));
       yh[idx * 2 + 1] = __float22half2_rn(make_float2(y2, y3));
+    } else if constexpr (kOutMode == 2) {
+      const nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(y0, y1));
+      const nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(y2, y3));
+      uint2 packed;
+      std::memcpy(&packed.x, &b0, sizeof(packed.x));
+      std::memcpy(&packed.y, &b1, sizeof(packed.y));
+      reinterpret_cast<uint2*>(y)[(row_off >> 2) + idx] = packed;
     } else {
       auto* yr = reinterpret_cast<float4*>(y) + (row_off >> 2);
       yr[idx] = make_float4(y0, y1, y2, y3);
@@ -6493,9 +6509,9 @@ __global__ void AddLayerNormAffineVec4Kernel(const float* __restrict__ a,
   };
   if (cached) {
     if (tid < cols4) store(tid, r0);
-    if (tid + kThreads < cols4) store(tid + kThreads, r1);
+    if (tid + kBlockThreads < cols4) store(tid + kBlockThreads, r1);
   } else {
-    for (int i = tid; i < cols4; i += kThreads) store(i, rr[i]);
+    for (int i = tid; i < cols4; i += kBlockThreads) store(i, rr[i]);
   }
 }
 
@@ -6635,13 +6651,24 @@ __global__ void AddBiasGeluErfToBf16Vec4Kernel(const float4* __restrict__ x,
                                                const float4* __restrict__ bias,
                                                nv_bfloat162* __restrict__ dst, std::int64_t n4,
                                                int cols4) {
+  auto* dst_u2 = reinterpret_cast<uint2*>(dst);
+  const bool pow2 = (cols4 & (cols4 - 1)) == 0;
+  const std::uint32_t mask = static_cast<std::uint32_t>(cols4 - 1);
+  const std::uint32_t ucols4 = static_cast<std::uint32_t>(cols4);
   const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
   for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
        i += stride) {
     const float4 v = x[i];
-    const float4 b = bias[i % cols4];
-    dst[i * 2 + 0] = __float22bfloat162_rn(make_float2(GeluErf(v.x + b.x), GeluErf(v.y + b.y)));
-    dst[i * 2 + 1] = __float22bfloat162_rn(make_float2(GeluErf(v.z + b.z), GeluErf(v.w + b.w)));
+    const std::uint32_t col =
+        pow2 ? (static_cast<std::uint32_t>(i) & mask)
+             : (static_cast<std::uint32_t>(static_cast<std::uint64_t>(i) % ucols4));
+    const float4 b = __ldg(bias + col);
+    const nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(GeluErf(v.x + b.x), GeluErf(v.y + b.y)));
+    const nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(GeluErf(v.z + b.z), GeluErf(v.w + b.w)));
+    uint2 packed;
+    std::memcpy(&packed.x, &b0, sizeof(packed.x));
+    std::memcpy(&packed.y, &b1, sizeof(packed.y));
+    dst_u2[i] = packed;
   }
 }
 
@@ -6749,23 +6776,73 @@ std::expected<void, KernelFailure> RunLayerNormAffine(LaunchContext& launch, ggm
 std::expected<void, KernelFailure> RunAddLayerNormAffine(LaunchContext& launch,
                                                          ggml_tensor* res_add, ggml_tensor* norm,
                                                          ggml_tensor* mul, ggml_tensor* add) {
-  if (auto checked = CheckAddLayerNormAffine(res_add, norm, mul, add); !checked) return checked;
-  return launch.Run(base::Bytes(0), [res_add, norm, mul, add](ggml_backend_cuda_context& context) {
-    const ggml_tensor* a = res_add->src[0];
-    const ggml_tensor* b = res_add->src[1];
-    const ggml_tensor* x = norm->src[0];
-    const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-    const ggml_tensor* bias = add->src[0] == mul ? add->src[1] : add->src[0];
-    float eps = 0.0f;
-    std::memcpy(&eps, norm->op_params, sizeof(float));
-    const int cols = static_cast<int>(x->ne[0]);
-    const unsigned rows = static_cast<unsigned>(x->ne[1]);
-    AddLayerNormAffineVec4Kernel<false><<<rows, kThreads, 0, context.stream()>>>(
-        static_cast<const float*>(a->data), static_cast<const float*>(b->data),
-        static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
-        static_cast<float*>(res_add->data), add->data, cols, eps);
-    CUDA_CHECK(cudaGetLastError());
-  });
+  return RunAddLayerNormAffine(launch, res_add, norm, mul, add, nullptr, nullptr);
+}
+
+std::expected<void, KernelFailure> RunAddLayerNormAffine(
+    LaunchContext& launch, ggml_tensor* res_add, ggml_tensor* norm, ggml_tensor* mul,
+    ggml_tensor* add, ggml_tensor* scale_mul, ggml_tensor* bf16_out) {
+  if (auto checked = CheckAddLayerNormAffine(res_add, norm, mul, add, scale_mul, bf16_out);
+      !checked)
+    return checked;
+  return launch.Run(
+      base::Bytes(0),
+      [res_add, norm, mul, add, scale_mul, bf16_out](ggml_backend_cuda_context& context) {
+        const ggml_tensor* a = res_add->src[0];
+        const ggml_tensor* b = res_add->src[1];
+        const float* scale_ptr = nullptr;
+        if (scale_mul != nullptr) {
+          const std::int64_t total = ggml_nelements(res_add);
+          const ggml_tensor* sx =
+              ggml_nelements(scale_mul->src[0]) == total ? scale_mul->src[0] : scale_mul->src[1];
+          const ggml_tensor* sg = sx == scale_mul->src[0] ? scale_mul->src[1] : scale_mul->src[0];
+          const ggml_tensor* other =
+              res_add->src[0] == scale_mul ? res_add->src[1] : res_add->src[0];
+          a = sx;
+          b = other;
+          scale_ptr = static_cast<const float*>(sg->data);
+        }
+        const ggml_tensor* x = norm->src[0];
+        const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+        const ggml_tensor* bias = add->src[0] == mul ? add->src[1] : add->src[0];
+        float eps = 0.0f;
+        std::memcpy(&eps, norm->op_params, sizeof(float));
+        const int cols = static_cast<int>(x->ne[0]);
+        const unsigned rows = static_cast<unsigned>(ggml_nelements(x) / cols);
+        void* y_ptr = bf16_out != nullptr ? bf16_out->data : add->data;
+        const bool use_128 = (cols / 4) <= 256;
+        if (bf16_out != nullptr) {
+          if (scale_ptr != nullptr) {
+            if (use_128) {
+              AddLayerNormAffineVec4Kernel<2, true, 128><<<rows, 128, 0, context.stream()>>>(
+                  static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+                  static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+                  static_cast<float*>(res_add->data), y_ptr, cols, eps, scale_ptr);
+            } else {
+              AddLayerNormAffineVec4Kernel<2, true><<<rows, kThreads, 0, context.stream()>>>(
+                  static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+                  static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+                  static_cast<float*>(res_add->data), y_ptr, cols, eps, scale_ptr);
+            }
+          } else {
+            AddLayerNormAffineVec4Kernel<2, false><<<rows, kThreads, 0, context.stream()>>>(
+                static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+                static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+                static_cast<float*>(res_add->data), y_ptr, cols, eps);
+          }
+        } else if (scale_ptr != nullptr) {
+          AddLayerNormAffineVec4Kernel<0, true><<<rows, kThreads, 0, context.stream()>>>(
+              static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+              static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+              static_cast<float*>(res_add->data), y_ptr, cols, eps, scale_ptr);
+        } else {
+          AddLayerNormAffineVec4Kernel<0, false><<<rows, kThreads, 0, context.stream()>>>(
+              static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+              static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
+              static_cast<float*>(res_add->data), y_ptr, cols, eps);
+        }
+        CUDA_CHECK(cudaGetLastError());
+      });
 }
 
 std::expected<void, KernelFailure> RunAddBiasGeluErf(LaunchContext& launch, ggml_tensor* add,
@@ -6942,7 +7019,7 @@ std::expected<void, KernelFailure> RunQkvCublasF16(LaunchContext& launch, ggml_t
       std::memcpy(&eps, ln_norm->op_params, sizeof(float));
       const int cols = static_cast<int>(ln_x->ne[0]);
       const unsigned rows = static_cast<unsigned>(ln_x->ne[1]);
-      AddLayerNormAffineVec4Kernel<true><<<rows, kThreads, 0, context.stream()>>>(
+      AddLayerNormAffineVec4Kernel<1><<<rows, kThreads, 0, context.stream()>>>(
           static_cast<const float*>(a->data), static_cast<const float*>(b->data),
           static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
           static_cast<float*>(ln_res->data), x_f16.get(), cols, eps);
@@ -7237,7 +7314,7 @@ std::expected<void, KernelFailure> RunMlpGeluF16(LaunchContext& launch, ggml_ten
         std::memcpy(&eps, ln_norm->op_params, sizeof(float));
         const int cols = static_cast<int>(ln_x->ne[0]);
         const unsigned rows = static_cast<unsigned>(ln_x->ne[1]);
-        AddLayerNormAffineVec4Kernel<true><<<rows, kThreads, 0, context.stream()>>>(
+        AddLayerNormAffineVec4Kernel<1><<<rows, kThreads, 0, context.stream()>>>(
             static_cast<const float*>(a->data), static_cast<const float*>(b->data),
             static_cast<const float*>(w->data), static_cast<const float*>(bias->data),
             static_cast<float*>(ln_res->data), reinterpret_cast<half*>(x_half.get()), cols, eps);
@@ -7542,7 +7619,7 @@ __global__ void __launch_bounds__(256)
       const int pair = static_cast<int>(idx % half);
       const int t = static_cast<int>(idx / half);
       const int axis = s_axis[pair];
-      const float theta = static_cast<float>(args.pos[axis][t]) * s_inv_freq[pair];
+      const float theta = static_cast<float>(__ldg(args.pos[axis] + t)) * s_inv_freq[pair];
       float s = 0.0f;
       float c = 0.0f;
       __sincosf(theta, &s, &c);
@@ -7561,12 +7638,12 @@ __global__ void __launch_bounds__(256)
             x0 = xv.x;
             x1 = xv.y;
           } else {
-            x0 = src[in_base + i0];
-            x1 = src[in_base + i1];
+            x0 = __ldg(src + in_base + i0);
+            x1 = __ldg(src + in_base + i1);
           }
         } else {
-          x0 = src[in_base + i0];
-          x1 = src[in_base + i1];
+          x0 = __ldg(src + in_base + i0);
+          x1 = __ldg(src + in_base + i1);
         }
         const float y0 = x0 * c - x1 * s;
         const float y1 = x0 * s + x1 * c;

@@ -194,9 +194,15 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      }},
     {kBiasGeluMulMatBiasName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
-       auto cublas = PlanMulMatCublas(launch, step.nodes[2]);
-       if (!cublas) return std::unexpected(cublas.error());
-       return cublas->scratch;
+       std::uint64_t c_scratch = 0;
+       if (LlmpOpOf(step.nodes[2]) != LlmpOp::kGemmBf16) {
+         auto cublas = PlanMulMatCublas(launch, step.nodes[2]);
+         if (!cublas) return std::unexpected(cublas.error());
+         c_scratch = cublas->scratch;
+       }
+       const std::uint64_t x_bytes =
+           static_cast<std::uint64_t>(ggml_nelements(step.nodes[0]->src[0])) * 2ULL;
+       return std::max<std::uint64_t>(c_scratch, ((x_bytes + 255ULL) / 256ULL) * 256ULL);
      }},
     {kMlpGeluF16Name,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {

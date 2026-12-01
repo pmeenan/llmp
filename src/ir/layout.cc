@@ -1267,6 +1267,280 @@ std::expected<Sunk, ir::VerifyError> Unchanged(const ir::Graph& g) {
       .graph = std::move(*graph), .tensors = std::move(map), .rewritten = 0, .declined = {}};
 }
 
+// Deduplicate identical pure constant-rooted subgraphs (e.g., 2D RoPE position
+// index tables built from kFill/kScale/kConcat/kRepeat/kConvert across layers).
+struct ConstOpKey {
+  std::uint16_t op = 0;
+  std::uint8_t batch = 0;
+  std::uint8_t segment = 0;
+  std::uint8_t encoding = 0;
+  std::uint8_t layout = 0;
+  std::uint8_t rank = 0;
+  std::array<std::uint64_t, 4> ne{};
+  std::array<std::uint64_t, 4> nb{};
+  std::uint64_t view_offset = 0;
+  std::vector<std::uint32_t> sources;
+  std::vector<std::uint8_t> params;
+  auto operator<=>(const ConstOpKey&) const = default;
+};
+
+bool IsPureConstOp(Op op) {
+  switch (op) {
+    case Op::kFill:
+    case Op::kScale:
+    case Op::kConcat:
+    case Op::kView:
+    case Op::kCont:
+    case Op::kReshape:
+    case Op::kPermute:
+    case Op::kRepeat:
+    case Op::kConvert:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::expected<void, ir::VerifyError> DeduplicateConstOps(Sunk& sunk) {
+  const ir::Graph& g = sunk.graph;
+  bool has_fill = false;
+  for (const ir::Node& n : g.nodes()) {
+    if (n.key == Prim(Op::kFill)) {
+      has_fill = true;
+      break;
+    }
+  }
+  if (!has_fill) return {};
+
+  std::vector<bool> pinned(g.tensor_count(), false);
+  for (const TensorId o : g.outputs()) pinned.at(o.v) = true;
+  for (const TensorId k : g.keep()) pinned.at(k.v) = true;
+  std::vector<bool> written_root(g.tensor_count(), false);
+  for (const ir::Node& n : g.nodes()) {
+    ir::ForEachWrite(g, n, [&](TensorId r) {
+      if (r.valid()) written_root.at(r.v) = true;
+    });
+  }
+
+  std::vector<bool> is_const(g.tensor_count(), false);
+  std::vector<TensorId> map(g.tensor_count(), TensorId{});
+  std::map<ConstOpKey, TensorId> seen;
+  std::size_t deduped = 0;
+  ir::Builder b;
+  for (std::uint32_t i = 0; i < g.nodes().size(); ++i) {
+    const ir::Node& n = g.nodes()[i];
+    std::vector<TensorId> sources;
+    sources.reserve(n.nsrc);
+    bool all_const = (n.key.fused == ir::FusedKind::kNone) && IsPureConstOp(n.key.op) &&
+                     (n.nout == 1) && !ir::WritesInPlace(n) && !pinned.at(n.out[0].v) &&
+                     !written_root.at(g.root(n.out[0]).v) &&
+                     (n.key.op == Op::kFill ? n.nsrc == 0 : n.nsrc > 0);
+    for (const TensorId s : n.sources()) {
+      const TensorId ms = s.valid() ? map.at(s.v) : TensorId{};
+      sources.push_back(ms);
+      if (!s.valid() || !is_const.at(s.v)) all_const = false;
+    }
+    if (all_const) {
+      const ir::TensorDesc& od = g.tensor(n.out[0]);
+      ConstOpKey key{
+          .op = static_cast<std::uint16_t>(n.key.op),
+          .batch = static_cast<std::uint8_t>(n.batch),
+          .segment = od.segment,
+          .encoding = static_cast<std::uint8_t>(od.format.encoding),
+          .layout = static_cast<std::uint8_t>(od.format.layout),
+          .rank = od.format.shape.rank,
+          .ne = NeOf(od),
+          .nb = od.nb,
+          .view_offset = od.view_offset,
+          .sources = {},
+          .params = {},
+      };
+      key.sources.reserve(sources.size());
+      for (const TensorId ms : sources) key.sources.push_back(ms.v);
+      key.params.resize(n.params.size());
+      for (std::size_t p = 0; p < n.params.size(); ++p)
+        key.params[p] = static_cast<std::uint8_t>(n.params[p]);
+      if (const auto it = seen.find(key); it != seen.end()) {
+        map.at(n.out[0].v) = it->second;
+        is_const.at(n.out[0].v) = true;
+        ++deduped;
+        continue;
+      }
+      b.SetComponent(n.component);
+      if (n.batch == ir::Batch::kPerOwner) {
+        b.SetOwner(od.segment);
+      } else {
+        b.SetJoined();
+      }
+      std::array<ir::TensorDesc, 1> requested{od};
+      const ir::Outputs outs = b.Emit(n.key, n.params, sources, requested, g.name(n.out[0]));
+      if (const auto& err = b.error()) {
+        ir::VerifyError e = *err;
+        e.node = i;
+        return std::unexpected(std::move(e));
+      }
+      map.at(n.out[0].v) = outs[0];
+      is_const.at(n.out[0].v) = true;
+      seen.emplace(std::move(key), outs[0]);
+      continue;
+    }
+    b.SetComponent(n.component);
+    if (n.batch == ir::Batch::kPerOwner && n.nout > 0) {
+      b.SetOwner(g.tensor(n.out[0]).segment);
+    } else {
+      b.SetJoined();
+    }
+    std::vector<ir::TensorDesc> requested;
+    requested.reserve(n.nout);
+    for (const TensorId o : n.outputs()) requested.push_back(g.tensor(o));
+    const ir::Outputs outs = b.Emit(n.key, n.params, sources, requested,
+                                    n.nout > 0 ? g.name(n.out[0]) : std::string_view());
+    if (const auto& err = b.error()) {
+      ir::VerifyError e = *err;
+      e.node = i;
+      return std::unexpected(std::move(e));
+    }
+    for (std::size_t k = 0; k < n.nout && k < outs.n; ++k) map.at(n.out.at(k).v) = outs[k];
+  }
+  if (deduped == 0) return {};
+  for (const TensorId o : g.outputs()) b.Output(map.at(o.v));
+  for (const TensorId k : g.keep()) b.Keep(map.at(k.v));
+  auto graph = std::move(b).Finish();
+  if (!graph) return std::unexpected(graph.error());
+  sunk.graph = std::move(*graph);
+  for (TensorId& t : sunk.tensors) {
+    if (t.valid()) t = map.at(t.v);
+  }
+  sunk.rewritten += deduped;
+  return {};
+}
+
+// Schedule Cont(Permute/View(Rope)) immediately after its producer Rope node
+// so lowering's RopeNd+Permute fusion sees no intervening buffer-reusing steps
+// and the Rope output's live range collapses to zero.
+std::expected<void, ir::VerifyError> HoistContAfterRope(Sunk& sunk) {
+  const ir::Graph& g = sunk.graph;
+  const std::uint32_t n_nodes = static_cast<std::uint32_t>(g.nodes().size());
+  if (n_nodes < 3) return {};
+
+  std::vector<std::uint32_t> use_count(g.tensor_count(), 0);
+  for (const ir::Node& n : g.nodes()) {
+    for (const TensorId s : n.sources()) {
+      if (s.valid()) ++use_count.at(s.v);
+    }
+  }
+  for (const TensorId o : g.outputs()) ++use_count.at(o.v);
+  for (const TensorId k : g.keep()) ++use_count.at(k.v);
+
+  std::vector<bool> hoisted(n_nodes, false);
+  std::map<std::uint32_t, std::vector<std::uint32_t>> attach_after;
+  bool any = false;
+  for (std::uint32_t ci = 0; ci < n_nodes; ++ci) {
+    const ir::Node& cn = g.nodes()[ci];
+    if (cn.key != Prim(Op::kCont) || cn.nsrc != 1 || cn.nout != 1 || ir::WritesInPlace(cn))
+      continue;
+    std::vector<std::uint32_t> chain{ci};
+    TensorId cur = cn.src[0];
+    std::uint32_t root_node = n_nodes;
+    bool ok = true;
+    while (cur.valid()) {
+      const NodeId pid = g.producer(cur);
+      if (!pid.valid()) {
+        ok = false;
+        break;
+      }
+      const ir::Node& pn = g.nodes()[pid.v];
+      if (pn.key == Prim(Op::kRope) && pn.nout == 1) {
+        root_node = pid.v;
+        break;
+      }
+      if ((pn.key == Prim(Op::kPermute) || pn.key == Prim(Op::kView) ||
+           pn.key == Prim(Op::kReshape)) &&
+          pn.nsrc == 1 && pn.nout == 1 && use_count.at(cur.v) == 1 && !hoisted.at(pid.v)) {
+        chain.push_back(pid.v);
+        cur = pn.src[0];
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    if (!ok || root_node >= n_nodes || chain.size() < 2) continue;
+    // Never hoist past an intervening in-place write to the RoPE output's backing root.
+    const TensorId rope_root = g.root(g.nodes()[root_node].out[0]);
+    bool written_between = false;
+    for (std::uint32_t mid = root_node + 1; mid < ci; ++mid) {
+      ir::ForEachWrite(g, g.nodes()[mid], [&](TensorId r) {
+        if (r == rope_root) written_between = true;
+      });
+      if (written_between) break;
+    }
+    if (written_between) continue;
+    // Only hoist when something actually separates root_node from the chain.
+    std::reverse(chain.begin(), chain.end());
+    if (chain.front() == root_node + 1 && chain.back() == root_node + chain.size()) continue;
+    // Check none of the nodes are already hoisted.
+    bool conflict = false;
+    for (const std::uint32_t id : chain) {
+      if (hoisted.at(id)) {
+        conflict = true;
+        break;
+      }
+    }
+    if (conflict) continue;
+    for (const std::uint32_t id : chain) hoisted.at(id) = true;
+    auto& dst = attach_after[root_node];
+    dst.insert(dst.end(), chain.begin(), chain.end());
+    any = true;
+  }
+  if (!any) return {};
+
+  ir::Builder b;
+  std::vector<TensorId> map(g.tensor_count(), TensorId{});
+  const auto emit_one = [&](std::uint32_t i) -> std::expected<void, ir::VerifyError> {
+    const ir::Node& n = g.nodes()[i];
+    b.SetComponent(n.component);
+    if (n.batch == ir::Batch::kPerOwner && n.nout > 0) {
+      b.SetOwner(g.tensor(n.out[0]).segment);
+    } else {
+      b.SetJoined();
+    }
+    std::vector<TensorId> sources;
+    sources.reserve(n.nsrc);
+    for (const TensorId s : n.sources()) sources.push_back(s.valid() ? map.at(s.v) : TensorId{});
+    std::vector<ir::TensorDesc> requested;
+    requested.reserve(n.nout);
+    for (const TensorId o : n.outputs()) requested.push_back(g.tensor(o));
+    const ir::Outputs outs = b.Emit(n.key, n.params, sources, requested,
+                                    n.nout > 0 ? g.name(n.out[0]) : std::string_view());
+    if (const auto& err = b.error()) {
+      ir::VerifyError e = *err;
+      e.node = i;
+      return std::unexpected(std::move(e));
+    }
+    for (std::size_t k = 0; k < n.nout && k < outs.n; ++k) map.at(n.out.at(k).v) = outs[k];
+    return {};
+  };
+
+  for (std::uint32_t i = 0; i < n_nodes; ++i) {
+    if (hoisted.at(i)) continue;
+    if (auto r = emit_one(i); !r) return r;
+    if (const auto it = attach_after.find(i); it != attach_after.end()) {
+      for (const std::uint32_t h_id : it->second) {
+        if (auto r = emit_one(h_id); !r) return r;
+      }
+    }
+  }
+  for (const TensorId o : g.outputs()) b.Output(map.at(o.v));
+  for (const TensorId k : g.keep()) b.Keep(map.at(k.v));
+  auto graph = std::move(b).Finish();
+  if (!graph) return std::unexpected(graph.error());
+  sunk.graph = std::move(*graph);
+  for (TensorId& t : sunk.tensors) {
+    if (t.valid()) t = map.at(t.v);
+  }
+  return {};
+}
+
 // The bytes a graph copies: its Cont and Concat results.
 std::uint64_t Copied(const ir::Graph& g) {
   std::uint64_t bytes = 0;
@@ -1300,7 +1574,16 @@ std::expected<Sunk, ir::VerifyError> SinkLayouts(const ir::Graph& graph) {
   }
   // The original where neither copies fewer bytes (its components' own
   // forms are the ones their patterns know: the decoder's channel norms).
-  if (Copied(best->graph) >= Copied(graph)) return Unchanged(graph);
+  if (Copied(best->graph) >= Copied(graph)) {
+    auto same = Unchanged(graph);
+    if (same) {
+      if (auto d = DeduplicateConstOps(*same); !d) return std::unexpected(d.error());
+      if (auto h = HoistContAfterRope(*same); !h) return std::unexpected(h.error());
+    }
+    return same;
+  }
+  if (auto d = DeduplicateConstOps(*best); !d) return std::unexpected(d.error());
+  if (auto h = HoistContAfterRope(*best); !h) return std::unexpected(h.error());
   return best;
 }
 

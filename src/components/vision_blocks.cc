@@ -1140,58 +1140,74 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
     py = GridPositions(b, iota, w, h, false);
   }
   const auto input = ir::IsContiguous(b.tensor(f.input)) ? f.input : b.Cont(f.input);
-  // The rotated channels' planes [n, rotated] as [d, heads, n] in one copy.
-  const auto head_view =
-      b.View(input, ir::ShapeOf({n, d, all_heads}), {4, n * 4, n * d * 4, n * rotated * 4}, 0);
-  auto x = b.Cont(b.Permute(head_view, {2, 0, 1, 3}));
   const auto base = static_cast<float>(f.instance.params.Real("base"));
+  const bool qkv = f.instance.params.Flag("qkv");
+  ir::TensorId seq_steps{};
+  ir::TensorId vis_positions{};
   if (SequenceLayout(f.instance)) {
-    // Blocked: row t's step t / F, the row index of an F-wide grid.
     const auto blocks = static_cast<std::uint64_t>(f.instance.params.Int("blocks"));
-    const auto steps = blocks == 0 ? px : GridPositions(b, iota, n / blocks, blocks, false);
-    x = b.Rope(
-        x, steps, {},
-        {.mode = ir::RopeMode::kNeox,
-         .llama3 = f.instance.params.Flag("llama3"),
-         .dims = static_cast<std::uint32_t>(d),
-         .offset = 0,
-         .original_context = static_cast<std::uint32_t>(f.instance.params.Int("original_context")),
-         .base = base,
-         .scale = static_cast<float>(f.instance.params.Real("scale")),
-         .beta_fast = static_cast<float>(f.instance.params.Real("high_freq_factor")),
-         .beta_slow = static_cast<float>(f.instance.params.Real("low_freq_factor"))});
+    seq_steps = blocks == 0 ? px : GridPositions(b, iota, n / blocks, blocks, false);
   } else if (VisionLayout(f.instance)) {
     // GGML's VISION over d / 2 pairs: positions (row, column, row, column).
-    const auto quarter = static_cast<std::uint32_t>(d / 4);
-    const auto positions = b.Concat(b.Concat(py, px, 0), b.Concat(py, px, 0), 0);
-    x = b.Rope(x, positions, {},
-               {.mode = ir::RopeMode::kVision,
-                .dims = static_cast<std::uint32_t>(d / 2),
-                .base = base,
-                .sections = {quarter, quarter, quarter, quarter}});
-  } else if (AxesNormalLayout(f.instance)) {
-    const auto half = static_cast<std::uint32_t>(d / 2);
-    const auto pos_a = AxesNormalYx(f.instance) ? py : px;
-    const auto pos_b = AxesNormalYx(f.instance) ? px : py;
-    const float scale_b = f.instance.params.Flag("interleave_freq")
-                              ? std::pow(base, -2.0F / static_cast<float>(d))
-                              : 1.0F;
-    x = b.Rope(
-        x, pos_a, {},
-        {.mode = ir::RopeMode::kNormal, .dims = half, .offset = 0, .base = base, .scale = 1.0F});
-    x = b.Rope(x, pos_b, {},
-               {.mode = ir::RopeMode::kNormal,
-                .dims = half,
-                .offset = half,
-                .base = base,
-                .scale = scale_b});
-  } else {
-    const auto half = static_cast<std::uint32_t>(d / 2);
-    x = b.Rope(x, px, {}, {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base});
-    x = b.Rope(x, py, {},
-               {.mode = ir::RopeMode::kNeox, .dims = half, .offset = half, .base = base});
+    vis_positions = b.Concat(b.Concat(py, px, 0), b.Concat(py, px, 0), 0);
   }
-  auto planes = b.Reshape(b.Cont(b.Permute(x, {1, 2, 0, 3})), ir::ShapeOf({n, rotated}));
+  const auto apply_rope = [&](std::uint64_t ch_offset, std::uint64_t slice_heads) -> ir::TensorId {
+    const std::uint64_t slice_ch = slice_heads * d;
+    // The rotated channels' planes [n, slice_ch] as [d, slice_heads, n] in one copy.
+    const auto head_view =
+        b.View(input, ir::ShapeOf({n, d, slice_heads}),
+               {4, n * 4, n * d * 4, n * slice_ch * 4}, n * ch_offset * 4);
+    auto x = b.Cont(b.Permute(head_view, {2, 0, 1, 3}));
+    if (SequenceLayout(f.instance)) {
+      x = b.Rope(
+          x, seq_steps, {},
+          {.mode = ir::RopeMode::kNeox,
+           .llama3 = f.instance.params.Flag("llama3"),
+           .dims = static_cast<std::uint32_t>(d),
+           .offset = 0,
+           .original_context =
+               static_cast<std::uint32_t>(f.instance.params.Int("original_context")),
+           .base = base,
+           .scale = static_cast<float>(f.instance.params.Real("scale")),
+           .beta_fast = static_cast<float>(f.instance.params.Real("high_freq_factor")),
+           .beta_slow = static_cast<float>(f.instance.params.Real("low_freq_factor"))});
+    } else if (VisionLayout(f.instance)) {
+      const auto quarter = static_cast<std::uint32_t>(d / 4);
+      x = b.Rope(x, vis_positions, {},
+                 {.mode = ir::RopeMode::kVision,
+                  .dims = static_cast<std::uint32_t>(d / 2),
+                  .base = base,
+                  .sections = {quarter, quarter, quarter, quarter}});
+    } else if (AxesNormalLayout(f.instance)) {
+      const auto half = static_cast<std::uint32_t>(d / 2);
+      const auto pos_a = AxesNormalYx(f.instance) ? py : px;
+      const auto pos_b = AxesNormalYx(f.instance) ? px : py;
+      const float scale_b = f.instance.params.Flag("interleave_freq")
+                                ? std::pow(base, -2.0F / static_cast<float>(d))
+                                : 1.0F;
+      x = b.Rope(
+          x, pos_a, {},
+          {.mode = ir::RopeMode::kNormal, .dims = half, .offset = 0, .base = base, .scale = 1.0F});
+      x = b.Rope(x, pos_b, {},
+                 {.mode = ir::RopeMode::kNormal,
+                  .dims = half,
+                  .offset = half,
+                  .base = base,
+                  .scale = scale_b});
+    } else {
+      const auto half = static_cast<std::uint32_t>(d / 2);
+      x = b.Rope(x, px, {},
+                 {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base});
+      x = b.Rope(x, py, {},
+                 {.mode = ir::RopeMode::kNeox, .dims = half, .offset = half, .base = base});
+    }
+    return b.Reshape(b.Cont(b.Permute(x, {1, 2, 0, 3})), ir::ShapeOf({n, slice_ch}));
+  };
+  // When qkv=true, rotate Q and K as separate slices so SinkLayouts can resolve
+  // each slice directly against separate Q/K/V projections (cancelling QKV
+  // concats) and lower each half's RopeNd with fused output permute.
+  ir::TensorId planes = qkv ? b.Concat(apply_rope(0, heads), apply_rope(heads * d, heads), 1)
+                            : apply_rope(0, all_heads);
   if (rotated != shape->channels) {
     // V's channels pass, after Q's and K's.
     const std::uint64_t rest = shape->channels - rotated;
@@ -1342,21 +1358,28 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
   return {};
 }
 std::uint16_t RopeMaxNodesRef(const spec::ComponentRef& ref) {
+  std::uint16_t extra = 0;
+  if (const spec::Param* p = ref.Find("qkv"); p != nullptr) {
+    if (const auto* b = std::get_if<bool>(&p->value); b != nullptr && *b) extra = 12;
+  }
   if (const spec::Param* p = ref.Find("layout"); p != nullptr) {
     if (const auto* s = std::get_if<std::string>(&p->value); s != nullptr && *s == "sequence")
-      return 52;
+      return static_cast<std::uint16_t>(52 + extra);
   }
   for (const std::string_view key : {"cls_grid", "prefix_tokens"}) {
     if (const spec::Param* p = ref.Find(key); p != nullptr) {
-      if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0) return 80;
+      if (const auto* v = std::get_if<std::int64_t>(&p->value); v != nullptr && *v > 0)
+        return static_cast<std::uint16_t>(80 + extra);
     }
   }
-  return 64;
+  return static_cast<std::uint16_t>(64 + extra);
 }
 std::uint16_t RopeMaxNodesInstance(const Instance& in) {
-  if (SequenceLayout(in)) return 52;
-  if (in.params.Int("cls_grid") > 0 || in.params.Int("prefix_tokens") > 0) return 80;
-  return 64;
+  const std::uint16_t extra = in.params.Flag("qkv") ? 12 : 0;
+  if (SequenceLayout(in)) return static_cast<std::uint16_t>(52 + extra);
+  if (in.params.Int("cls_grid") > 0 || in.params.Int("prefix_tokens") > 0)
+    return static_cast<std::uint16_t>(80 + extra);
+  return static_cast<std::uint16_t>(64 + extra);
 }
 // Cont, view, cont, reshape, permute, cont, two rotations (or three
 // concats and one rotation), permute, cont, reshape, and V's view, cont

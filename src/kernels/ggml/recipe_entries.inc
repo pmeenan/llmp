@@ -281,13 +281,28 @@ LLMP_GGML_RECIPE(kLayerNormAffineName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
                    return RunLayerNormAffine(launch, n[0], n[1], n[2]);
                  }))
 
-LLMP_GGML_RECIPE(kAddLayerNormAffineName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
-                 "AddLayerNormAffineVec4Kernel: residual ggml.add + ggml.norm + ggml.mul + "
-                 "ggml.add in one pass (keeps residual add live); paired by lowering",
-                 4, ([](ConstNodes n) { return CheckAddLayerNormAffine(n[0], n[1], n[2], n[3]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunAddLayerNormAffine(launch, n[0], n[1], n[2], n[3]);
-                 }))
+LLMP_GGML_RECIPE(
+    kAddLayerNormAffineName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+    "AddLayerNormAffineVec4Kernel: [1D scale ggml.mul +] residual ggml.add + ggml.norm + "
+    "ggml.mul + ggml.add [+ llmp.bf16] in one pass (keeps residual add live); paired by lowering",
+    0, ([](ConstNodes n) {
+      if (n.size() < 4 || n.size() > 6)
+        return CheckAddLayerNormAffine(nullptr, nullptr, nullptr, nullptr);
+      const bool has_scale = n[0] != nullptr && n[0]->op == GGML_OP_MUL;
+      const bool has_bf16 = n.back() != nullptr && LlmpOpOf(n.back()) == LlmpOp::kBf16;
+      const std::size_t expected = 4 + (has_scale ? 1 : 0) + (has_bf16 ? 1 : 0);
+      if (n.size() != expected) return CheckAddLayerNormAffine(nullptr, nullptr, nullptr, nullptr);
+      const std::size_t off = has_scale ? 1 : 0;
+      return CheckAddLayerNormAffine(n[off], n[off + 1], n[off + 2], n[off + 3],
+                                     has_scale ? n[0] : nullptr, has_bf16 ? n.back() : nullptr);
+    }),
+    ([](LaunchContext& launch, Nodes n) {
+      const bool has_scale = n[0] != nullptr && n[0]->op == GGML_OP_MUL;
+      const bool has_bf16 = n.back() != nullptr && LlmpOpOf(n.back()) == LlmpOp::kBf16;
+      const std::size_t off = has_scale ? 1 : 0;
+      return RunAddLayerNormAffine(launch, n[off], n[off + 1], n[off + 2], n[off + 3],
+                                   has_scale ? n[0] : nullptr, has_bf16 ? n.back() : nullptr);
+    }))
 
 LLMP_GGML_RECIPE(kAddBiasGeluErfName, llmp::ir::Primitive(llmp::ir::Op::kUnary),
                  "AddBiasGeluErfVec4Kernel: ggml.add(1D bias) + ggml.gelu_erf in one pass; "
@@ -1204,9 +1219,14 @@ LLMP_GGML_RECIPE(kAttentionF16KvD64, llmp::ir::Primitive(llmp::ir::Op::kAttentio
 
 LLMP_GGML_RECIPE(kAttentionTf32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "TF32 Tensor Core flash attention at D64/72/80/88/96/112/128, F32 online softmax "
-                 "and output, optional F32 mask, batched MHA/GQA",
-                 1, ([](ConstNodes n) { return CheckAttentionTf32(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return AttentionTf32(launch, n[0]); }))
+                 "and F32 or fused BF16 output, optional F32 mask, batched MHA/GQA",
+                 0, ([](ConstNodes n) {
+                   if (n.size() != 1 && n.size() != 2) return CheckAttentionTf32(nullptr);
+                   return CheckAttentionTf32(n[0], n.size() == 2 ? n[1] : nullptr);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return AttentionTf32(launch, n[0], n.size() == 2 ? n[1] : nullptr);
+                 }))
 
 LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "FlashAttention-2's forward (vLLM's build) at D64/96/128/256, any GQA, F32 Q "

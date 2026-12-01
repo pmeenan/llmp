@@ -1451,6 +1451,22 @@ Status EnginePipeline::InstallBatch(std::span<const PipelineOwner> owners) {
   const auto installed = typed_->request_layout();
   if (typed_->HasLayout(layout)) {
     const bool switched = !installed || *installed != layout;
+    if (!switched && !owners.empty() && codec_config_.empty() && !stages_.edges.empty() &&
+        stages_.edges.front().kind == spec::PipelineEdgeKind::kRequest) {
+      std::vector<std::span<const std::byte>> initials;
+      initials.reserve(owners.size() * per_owner_);
+      bool simple = true;
+      for (const auto& owner : owners) {
+        if (owner.segment != 0 || owner.port_bytes.size() != owner.ports.size() ||
+            !owner.persistent_ports.empty() || !owner.export_to_port.empty()) {
+          simple = false;
+          break;
+        }
+        initials.push_back(owner.staged);
+        for (const auto& pb : owner.port_bytes) initials.emplace_back(pb);
+      }
+      if (simple && typed_->TryUpdatePortInitials(initials)) return {};
+    }
     auto request = request_(owners, results_);
     if (!request) return Error(request.error());
     if (auto replaced = typed_->ReplaceRequest(std::move(*request)); !replaced) return replaced;

@@ -38,5 +38,16 @@ std::expected<void, KernelFailure> RunGemmaNormRope(LaunchContext& launch, ggml_
                                                     ggml_tensor* mul, ggml_tensor* rope);
 std::expected<void, KernelFailure> RunGemmaNormAdd(LaunchContext& launch, ggml_tensor* norm,
                                                    ggml_tensor* mul, ggml_tensor* add);
+// Extended AddLayerNormAffine overloads with optional 1D LayerScale multiply
+// before the residual add and/or optional BF16 output conversion.
+bool AddLayerNormAffinePairs(const ggml_tensor* res_add, const ggml_tensor* norm,
+                             const ggml_tensor* mul, const ggml_tensor* add,
+                             const ggml_tensor* scale_mul, const ggml_tensor* bf16_out);
+std::expected<void, KernelFailure> CheckAddLayerNormAffine(
+    const ggml_tensor* res_add, const ggml_tensor* norm, const ggml_tensor* mul,
+    const ggml_tensor* add, const ggml_tensor* scale_mul, const ggml_tensor* bf16_out);
+std::expected<void, KernelFailure> RunAddLayerNormAffine(
+    LaunchContext& launch, ggml_tensor* res_add, ggml_tensor* norm, ggml_tensor* mul,
+    ggml_tensor* add, ggml_tensor* scale_mul, ggml_tensor* bf16_out);
 }  // namespace llmp::kernels::ggml
 #endif  // LLMP_KERNELS_GGML_NORM_FUSED_H_

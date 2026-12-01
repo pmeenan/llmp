@@ -119,6 +119,11 @@ std::expected<void, KernelFailure> CheckAttentionF16KvD64(const ggml_tensor* nod
 }
 
 std::expected<void, KernelFailure> CheckAttentionTf32(const ggml_tensor* node) {
+  return CheckAttentionTf32(node, nullptr);
+}
+
+std::expected<void, KernelFailure> CheckAttentionTf32(const ggml_tensor* node,
+                                                      const ggml_tensor* bf16_out) {
   using namespace detail;
   if (!Bound(node) || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node->src[0]) ||
       !Bound(node->src[1]) || !Bound(node->src[2]) || node->src[4])
@@ -152,8 +157,19 @@ std::expected<void, KernelFailure> CheckAttentionTf32(const ggml_tensor* node) {
   if (!std::isfinite(scale) || scale <= 0.0F || ParamF32(node, 1) != 0 || ParamF32(node, 2) != 0 ||
       node->op_params[4] != 0)
     return Rejected("TF32 attention has no ALiBi, softcap or sparse bound");
+  const auto* out_t = bf16_out != nullptr ? bf16_out : node;
+  if (bf16_out != nullptr) {
+    if (!Bound(bf16_out) || bf16_out->type != GGML_TYPE_BF16 || !Packed(bf16_out) ||
+        !Aligned(bf16_out, 8) || !AllSane({bf16_out}) || !AllCurrent({bf16_out}) ||
+        ggml_nelements(bf16_out) != ggml_nelements(node))
+      return Rejected("TF32 attention fused BF16 output must be packed aligned BF16 of same size");
+    const ggml_tensor* b_in = bf16_out->src[0];
+    while (b_in != nullptr && b_in->op == GGML_OP_RESHAPE && b_in->view_src != nullptr)
+      b_in = b_in->view_src;
+    if (b_in != node) return Rejected("TF32 attention fused BF16 output must consume attention");
+  }
   for (const auto* t : {q, k, v, mask})
-    if (t && !Disjoint(node, t, false)) return Rejected("attention output overlaps an input");
+    if (t && !Disjoint(out_t, t, false)) return Rejected("attention output overlaps an input");
   return {};
 }
 }  // namespace llmp::kernels::ggml

@@ -126,6 +126,7 @@ struct StagedExecution::State {
   // Work this state queued whose end is unproven (unproven_work.h).
   UnprovenMark unproven;
   bool generation_complete = false;
+  bool initials_staged = false;
   // A pending job's source, captures, plan and storage survive a failed wait:
   // the job's own retirement releases it, or a fence of the stream does
   // (AcknowledgeFence, RetireAfterFence).
@@ -860,7 +861,7 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
       for (std::size_t i = 0; i < s.parts.request.ports.size(); ++i) {
         const auto& bytes = s.parts.request.ports[i].initial;
         if (bytes.empty()) continue;
-        std::memcpy(s.input + at, bytes.data(), bytes.size());
+        if (!s.initials_staged) std::memcpy(s.input + at, bytes.data(), bytes.size());
         pending_initial.push_back({s.ports[i]->base, bytes.size(), at});
         at += Round(bytes.size(), 256);
       }
@@ -1171,6 +1172,7 @@ Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_
       state_->programs.runs().SetStaging(state_->input, state_->input_bytes);
       state_->parts.request = std::move(request);
       state_->generation_complete = true;
+      state_->initials_staged = false;
       state_->next = state_->parts.request.sequence.size();
       return {};
     }
@@ -1194,8 +1196,53 @@ Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_
   // Old request-only owners retire here; graphs, addresses and recordings remain.
   s.parts.request = std::move(request);
   s.generation_complete = true;
+  s.initials_staged = false;
   s.next = s.parts.request.sequence.size();
   return {};
+}
+
+bool StagedExecution::TryUpdatePortInitials(std::span<const std::span<const std::byte>> initials,
+                                            bool under_caller_lease) {
+  if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
+      state_->flight.held() ||
+      (state_->next != 0 &&
+       (!state_->generation_complete || state_->next != state_->parts.request.sequence.size())) ||
+      (node_.InRequest(stream()) && !under_caller_lease))
+    return false;
+  auto& ports = state_->parts.request.ports;
+  if (initials.size() > ports.size()) return false;
+  std::uint64_t total_staged = 0;
+  for (std::size_t i = 0; i < initials.size(); ++i) {
+    if (ports[i].external || ports[i].persistent ||
+        (i == 0 && ports[i].format.encoding == format::Encoding::kI32) ||
+        ports[i].initial.size() != initials[i].size())
+      return false;
+    if (!initials[i].empty()) total_staged += Round(initials[i].size(), 256);
+  }
+  for (std::size_t i = initials.size(); i < ports.size(); ++i) {
+    if (!ports[i].initial.empty()) return false;
+  }
+  const bool any_host_fill = std::ranges::any_of(state_->parts.stages, [](const auto& st) {
+    return std::ranges::any_of(st.inputs, [](const auto& p) { return !p.has_value(); });
+  });
+  if (!any_host_fill && state_->input != nullptr && total_staged <= state_->input_bytes) {
+    std::uint64_t at = 0;
+    for (std::size_t i = 0; i < initials.size(); ++i) {
+      if (initials[i].empty()) continue;
+      std::memcpy(state_->input + at, initials[i].data(), initials[i].size());
+      at += Round(initials[i].size(), 256);
+    }
+    state_->initials_staged = true;
+  } else {
+    for (std::size_t i = 0; i < initials.size(); ++i) {
+      if (!initials[i].empty())
+        std::memcpy(ports[i].initial.data(), initials[i].data(), initials[i].size());
+    }
+    state_->initials_staged = false;
+  }
+  state_->generation_complete = true;
+  state_->next = state_->parts.request.sequence.size();
+  return true;
 }
 
 Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
@@ -1525,7 +1572,7 @@ Status StagedExecution::RunLoop(
       for (std::size_t i = 0; i < s.parts.request.ports.size(); ++i) {
         const auto& bytes = s.parts.request.ports[i].initial;
         if (bytes.empty()) continue;
-        std::memcpy(s.input + at, bytes.data(), bytes.size());
+        if (!s.initials_staged) std::memcpy(s.input + at, bytes.data(), bytes.size());
         pending_initial.push_back({s.ports[i]->base, bytes.size(), at});
         at += Round(bytes.size(), 256);
       }
@@ -1744,6 +1791,16 @@ Status StagedExecution::RunLoop(
     ran_loop_step = true;
 
     // Stage updated non-persistent ports directly into `s.input` in slot order.
+    // Preserve any directly-staged initial bytes before overwriting `s.input`.
+    if (s.initials_staged) {
+      std::uint64_t at = 0;
+      for (auto& port : s.parts.request.ports) {
+        if (port.initial.empty()) continue;
+        std::memcpy(port.initial.data(), s.input + at, port.initial.size());
+        at += Round(port.initial.size(), 256);
+      }
+      s.initials_staged = false;
+    }
     en::Copies step_inputs;
     std::uint64_t cursor = 0;
     for (std::size_t i = 0; i < loop_program.inputs().size(); ++i) {

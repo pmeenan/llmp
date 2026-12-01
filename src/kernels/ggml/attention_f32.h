@@ -32,7 +32,11 @@ std::expected<std::uint64_t, KernelFailure> PlanAttentionF16KvD64(const LaunchCo
                                                                   const ggml_tensor* node);
 std::expected<void, KernelFailure> AttentionF16KvD64(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> CheckAttentionTf32(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckAttentionTf32(const ggml_tensor* node,
+                                                      const ggml_tensor* bf16_out);
 std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_tensor* node,
+                                                 ggml_tensor* bf16_out);
 // llmp_ops.h AttentionMaskPack's and QkAttention's launchers.
 std::expected<void, KernelFailure> RunAttentionMaskPack(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunQkAttention(LaunchContext& launch, ggml_tensor* node);

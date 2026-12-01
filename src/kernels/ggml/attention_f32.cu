@@ -2183,25 +2183,32 @@ __device__ __forceinline__ void MmaTf32(float (&d)[4], const std::uint32_t (&a)[
 }
 
 template <int kD>
-__global__ void __launch_bounds__(256, 2)
+inline constexpr bool kFlashTf32FourBlocks = (kD < 96);
+
+template <int kD, bool kOutBf16 = false>
+__global__ void __launch_bounds__(kFlashTf32FourBlocks<kD> ? 128 : 256,
+                                  kFlashTf32FourBlocks<kD> ? 4 : 2)
     FlashForwardTf32Kernel(const float* __restrict__ q_all, const char* __restrict__ k_all,
                            const char* __restrict__ v_all, const char* __restrict__ mask_all,
-                           float* __restrict__ dst_all, int nq, int nk, int heads, int kv_heads,
+                           void* __restrict__ dst_raw, int nq, int nk, int heads, int kv_heads,
                            float scale, std::size_t k_nb0, std::size_t k_nb1, std::size_t k_nb2,
                            std::size_t k_nb3, std::size_t v_nb0, std::size_t v_nb1,
                            std::size_t v_nb2, std::size_t v_nb3, std::size_t m_nb0,
                            std::size_t m_nb1, std::size_t m_nb3, bool mask_batched, bool k_vec4,
                            bool k_transposed, bool v_vec4, bool v_transposed) {
-  constexpr int kBq = 128;
-  constexpr int kPadD = kD + 4;
+  constexpr int kWarps = kFlashTf32FourBlocks<kD> ? 4 : 8;
+  constexpr int kThreads = kWarps * 32;
+  constexpr int kBq = kWarps * 16;
+  constexpr int kPadK = (kD % 8 == 4) ? kD : (kD + 4);
+  constexpr int kPadV = (kD % 16 == 8) ? kD : (kD + 8);
   constexpr int kBk = 32;
   constexpr int kNt = kBk / 8;
   constexpr int kChunks = kD / 8;
   constexpr float kLog2e = 1.4426950408889634f;
   const float scale_log2 = scale * kLog2e;
 
-  alignas(16) __shared__ std::uint32_t s_k[kBk][kPadD];
-  alignas(16) __shared__ std::uint32_t s_v[kBk][kPadD];
+  alignas(16) __shared__ std::uint32_t s_k[kBk][kPadK];
+  alignas(16) __shared__ std::uint32_t s_v[kBk][kPadV];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -2267,28 +2274,44 @@ __global__ void __launch_bounds__(256, 2)
 
     // 1. Cooperative load of K[tile_len, kD] -> s_k (TF32).
     if (k_vec4) {
+      if (tile_len == kBk) {
 #pragma unroll
-      for (int idx = tid; idx < kTotalVec4; idx += 256) {
-        const int row = idx / kDVec4;
-        const int d4 = (idx % kDVec4) * 4;
-        uint4 packed{0U, 0U, 0U, 0U};
-        if (row < tile_len) {
+        for (int idx = tid; idx < kTotalVec4; idx += kThreads) {
+          const int row = idx / kDVec4;
+          const int d4 = (idx % kDVec4) * 4;
           const float4 kv4 = *reinterpret_cast<const float4*>(
               k_head + static_cast<std::size_t>(kv_base + row) * k_nb1 +
               static_cast<std::size_t>(d4) * sizeof(float));
-          packed = make_uint4(FloatToTf32(kv4.x), FloatToTf32(kv4.y), FloatToTf32(kv4.z),
-                              FloatToTf32(kv4.w));
+          *reinterpret_cast<uint4*>(&s_k[row][d4]) = make_uint4(
+              FloatToTf32(kv4.x), FloatToTf32(kv4.y), FloatToTf32(kv4.z), FloatToTf32(kv4.w));
         }
-        *reinterpret_cast<uint4*>(&s_k[row][d4]) = packed;
+      } else {
+#pragma unroll
+        for (int idx = tid; idx < kTotalVec4; idx += kThreads) {
+          const int row = idx / kDVec4;
+          const int d4 = (idx % kDVec4) * 4;
+          uint4 packed{0U, 0U, 0U, 0U};
+          if (row < tile_len) {
+            const float4 kv4 = *reinterpret_cast<const float4*>(
+                k_head + static_cast<std::size_t>(kv_base + row) * k_nb1 +
+                static_cast<std::size_t>(d4) * sizeof(float));
+            packed = make_uint4(FloatToTf32(kv4.x), FloatToTf32(kv4.y), FloatToTf32(kv4.z),
+                                FloatToTf32(kv4.w));
+          }
+          *reinterpret_cast<uint4*>(&s_k[row][d4]) = packed;
+        }
       }
     } else if (k_transposed) {
-      for (int d = warp; d < kD; d += 8) {
+      for (int d = warp; d < kD; d += kWarps) {
         const float* kp =
             reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(d) * k_nb0) + kv_base;
-        s_k[lane][d] = (lane < tile_len) ? FloatToTf32(kp[lane]) : 0U;
+#pragma unroll
+        for (int r = lane; r < kBk; r += 32) {
+          s_k[r][d] = (r < tile_len) ? FloatToTf32(kp[r]) : 0U;
+        }
       }
     } else {
-      for (int idx = tid; idx < kTotalElems; idx += 256) {
+      for (int idx = tid; idx < kTotalElems; idx += kThreads) {
         const int row = idx / kD;
         const int d = idx % kD;
         s_k[row][d] = (row < tile_len)
@@ -2299,28 +2322,44 @@ __global__ void __launch_bounds__(256, 2)
 
     // 2. Cooperative load of V[tile_len, kD] -> s_v (TF32).
     if (v_vec4) {
+      if (tile_len == kBk) {
 #pragma unroll
-      for (int idx = tid; idx < kTotalVec4; idx += 256) {
-        const int row = idx / kDVec4;
-        const int d4 = (idx % kDVec4) * 4;
-        uint4 packed{0U, 0U, 0U, 0U};
-        if (row < tile_len) {
+        for (int idx = tid; idx < kTotalVec4; idx += kThreads) {
+          const int row = idx / kDVec4;
+          const int d4 = (idx % kDVec4) * 4;
           const float4 vv4 = *reinterpret_cast<const float4*>(
               v_head + static_cast<std::size_t>(kv_base + row) * v_nb1 +
               static_cast<std::size_t>(d4) * sizeof(float));
-          packed = make_uint4(FloatToTf32(vv4.x), FloatToTf32(vv4.y), FloatToTf32(vv4.z),
-                              FloatToTf32(vv4.w));
+          *reinterpret_cast<uint4*>(&s_v[row][d4]) = make_uint4(
+              FloatToTf32(vv4.x), FloatToTf32(vv4.y), FloatToTf32(vv4.z), FloatToTf32(vv4.w));
         }
-        *reinterpret_cast<uint4*>(&s_v[row][d4]) = packed;
+      } else {
+#pragma unroll
+        for (int idx = tid; idx < kTotalVec4; idx += kThreads) {
+          const int row = idx / kDVec4;
+          const int d4 = (idx % kDVec4) * 4;
+          uint4 packed{0U, 0U, 0U, 0U};
+          if (row < tile_len) {
+            const float4 vv4 = *reinterpret_cast<const float4*>(
+                v_head + static_cast<std::size_t>(kv_base + row) * v_nb1 +
+                static_cast<std::size_t>(d4) * sizeof(float));
+            packed = make_uint4(FloatToTf32(vv4.x), FloatToTf32(vv4.y), FloatToTf32(vv4.z),
+                                FloatToTf32(vv4.w));
+          }
+          *reinterpret_cast<uint4*>(&s_v[row][d4]) = packed;
+        }
       }
     } else if (v_transposed) {
-      for (int d = warp; d < kD; d += 8) {
+      for (int d = warp; d < kD; d += kWarps) {
         const float* vp =
             reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d) * v_nb0) + kv_base;
-        s_v[lane][d] = (lane < tile_len) ? FloatToTf32(vp[lane]) : 0U;
+#pragma unroll
+        for (int r = lane; r < kBk; r += 32) {
+          s_v[r][d] = (r < tile_len) ? FloatToTf32(vp[r]) : 0U;
+        }
       }
     } else {
-      for (int idx = tid; idx < kTotalElems; idx += 256) {
+      for (int idx = tid; idx < kTotalElems; idx += kThreads) {
         const int row = idx / kD;
         const int d = idx % kD;
         s_v[row][d] = (row < tile_len)
@@ -2331,188 +2370,234 @@ __global__ void __launch_bounds__(256, 2)
     __syncthreads();
 
     // 3. S = Q @ K^T via TF32 m16n8k8 MMA (kNt n-tiles of 8 cols = kBk cols).
-    float s[kNt][4];
-#pragma unroll
-    for (int nt = 0; nt < kNt; ++nt) {
-      s[nt][0] = 0.0f;
-      s[nt][1] = 0.0f;
-      s[nt][2] = 0.0f;
-      s[nt][3] = 0.0f;
-    }
-#pragma unroll
-    for (int c = 0; c < kChunks; ++c) {
-      const int d0 = c * 8;
+    // Skip MMA + softmax compute for warps whose entire 16-row Q tile is out of bounds
+    // (e.g., tail CTA of CLS-token ViTs where nq = K*64 + 1); they still participate in
+    // cooperative K/V loads and __syncthreads() above/below.
+    if (m0 < nq) {
+      float s[kNt][4];
 #pragma unroll
       for (int nt = 0; nt < kNt; ++nt) {
-        const int col = nt * 8 + group_id;
-        const std::uint32_t b0 = s_k[col][d0 + tig];
-        const std::uint32_t b1 = s_k[col][d0 + tig + 4];
-        MmaTf32(s[nt], q_reg[c], b0, b1);
+        s[nt][0] = 0.0f;
+        s[nt][1] = 0.0f;
+        s[nt][2] = 0.0f;
+        s[nt][3] = 0.0f;
       }
-    }
-
-    // Apply boundary & optional additive mask, and find tile row maxima.
-    float rm0 = -INFINITY;
-    float rm1 = -INFINITY;
 #pragma unroll
-    for (int nt = 0; nt < kNt; ++nt) {
-      const int c0 = nt * 8 + tig * 2;
-      const int c1 = c0 + 1;
-      if (c0 >= tile_len) {
-        s[nt][0] = -INFINITY;
-        s[nt][2] = -INFINITY;
-      } else if (mask_batch) {
-        if (r0 < nq) {
-          s[nt][0] +=
-              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
-                                              static_cast<std::size_t>(kv_base + c0) * m_nb0) *
-              kLog2e;
-        }
-        if (r1 < nq) {
-          s[nt][2] +=
-              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
-                                              static_cast<std::size_t>(kv_base + c0) * m_nb0) *
-              kLog2e;
+      for (int c = 0; c < kChunks; ++c) {
+        const int d0 = c * 8;
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          const int col = nt * 8 + group_id;
+          const std::uint32_t b0 = s_k[col][d0 + tig];
+          const std::uint32_t b1 = s_k[col][d0 + tig + 4];
+          MmaTf32(s[nt], q_reg[c], b0, b1);
         }
       }
-      if (c1 >= tile_len) {
-        s[nt][1] = -INFINITY;
-        s[nt][3] = -INFINITY;
-      } else if (mask_batch) {
-        if (r0 < nq) {
-          s[nt][1] +=
-              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
-                                              static_cast<std::size_t>(kv_base + c1) * m_nb0) *
-              kLog2e;
+
+      // Apply boundary & optional additive mask, and find tile row maxima.
+      float rm0 = -INFINITY;
+      float rm1 = -INFINITY;
+      const bool interior_unmasked = (tile_len == kBk && mask_batch == nullptr);
+      if (interior_unmasked) {
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          rm0 = fmaxf(rm0, fmaxf(s[nt][0], s[nt][1]));
+          rm1 = fmaxf(rm1, fmaxf(s[nt][2], s[nt][3]));
         }
-        if (r1 < nq) {
-          s[nt][3] +=
-              *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
-                                              static_cast<std::size_t>(kv_base + c1) * m_nb0) *
-              kLog2e;
+      } else {
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          const int c0 = nt * 8 + tig * 2;
+          const int c1 = c0 + 1;
+          if (c0 >= tile_len) {
+            s[nt][0] = -INFINITY;
+            s[nt][2] = -INFINITY;
+          } else if (mask_batch) {
+            if (r0 < nq) {
+              s[nt][0] +=
+                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
+                                                  static_cast<std::size_t>(kv_base + c0) * m_nb0) *
+                  kLog2e;
+            }
+            if (r1 < nq) {
+              s[nt][2] +=
+                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
+                                                  static_cast<std::size_t>(kv_base + c0) * m_nb0) *
+                  kLog2e;
+            }
+          }
+          if (c1 >= tile_len) {
+            s[nt][1] = -INFINITY;
+            s[nt][3] = -INFINITY;
+          } else if (mask_batch) {
+            if (r0 < nq) {
+              s[nt][1] +=
+                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r0) * m_nb1 +
+                                                  static_cast<std::size_t>(kv_base + c1) * m_nb0) *
+                  kLog2e;
+            }
+            if (r1 < nq) {
+              s[nt][3] +=
+                  *reinterpret_cast<const float*>(mask_batch + static_cast<std::size_t>(r1) * m_nb1 +
+                                                  static_cast<std::size_t>(kv_base + c1) * m_nb0) *
+                  kLog2e;
+            }
+          }
+          rm0 = fmaxf(rm0, fmaxf(s[nt][0], s[nt][1]));
+          rm1 = fmaxf(rm1, fmaxf(s[nt][2], s[nt][3]));
         }
       }
-      rm0 = fmaxf(rm0, fmaxf(s[nt][0], s[nt][1]));
-      rm1 = fmaxf(rm1, fmaxf(s[nt][2], s[nt][3]));
-    }
-    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffU, rm0, 1));
-    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffU, rm0, 2));
-    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffU, rm1, 1));
-    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffU, rm1, 2));
+      rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffU, rm0, 1));
+      rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffU, rm0, 2));
+      rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffU, rm1, 1));
+      rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffU, rm1, 2));
 
-    const float m_new0 = fmaxf(m0_val, rm0);
-    const float m_new1 = fmaxf(m1_val, rm1);
-    const float alpha0 =
-        (m0_val == -INFINITY || m_new0 == -INFINITY) ? 0.0f : exp2f(m0_val - m_new0);
-    const float alpha1 =
-        (m1_val == -INFINITY || m_new1 == -INFINITY) ? 0.0f : exp2f(m1_val - m_new1);
+      const float m_new0 = fmaxf(m0_val, rm0);
+      const float m_new1 = fmaxf(m1_val, rm1);
+      const float alpha0 =
+          (m0_val == -INFINITY || m_new0 == -INFINITY) ? 0.0f : exp2f(m0_val - m_new0);
+      const float alpha1 =
+          (m1_val == -INFINITY || m_new1 == -INFINITY) ? 0.0f : exp2f(m1_val - m_new1);
 
 #pragma unroll
-    for (int c = 0; c < kChunks; ++c) {
-      o[c][0] *= alpha0;
-      o[c][1] *= alpha0;
-      o[c][2] *= alpha1;
-      o[c][3] *= alpha1;
-    }
+      for (int c = 0; c < kChunks; ++c) {
+        o[c][0] *= alpha0;
+        o[c][1] *= alpha0;
+        o[c][2] *= alpha1;
+        o[c][3] *= alpha1;
+      }
 
-    float rs0 = 0.0f;
-    float rs1 = 0.0f;
-    std::uint32_t p_tf32[kNt][4];
+      float rs0 = 0.0f;
+      float rs1 = 0.0f;
+      std::uint32_t p_tf32[kNt][4];
+      if (interior_unmasked) {
 #pragma unroll
-    for (int nt = 0; nt < kNt; ++nt) {
-      const int c0 = nt * 8 + tig * 2;
-      const int c1 = c0 + 1;
-      const float p0 = (c0 < tile_len && m_new0 != -INFINITY) ? exp2f(s[nt][0] - m_new0) : 0.0f;
-      const float p1 = (c1 < tile_len && m_new0 != -INFINITY) ? exp2f(s[nt][1] - m_new0) : 0.0f;
-      const float p2 = (c0 < tile_len && m_new1 != -INFINITY) ? exp2f(s[nt][2] - m_new1) : 0.0f;
-      const float p3 = (c1 < tile_len && m_new1 != -INFINITY) ? exp2f(s[nt][3] - m_new1) : 0.0f;
-      rs0 += p0 + p1;
-      rs1 += p2 + p3;
-      p_tf32[nt][0] = FloatToTf32(p0);
-      p_tf32[nt][1] = FloatToTf32(p1);
-      p_tf32[nt][2] = FloatToTf32(p2);
-      p_tf32[nt][3] = FloatToTf32(p3);
-    }
-    rs0 += __shfl_xor_sync(0xffffffffU, rs0, 1);
-    rs0 += __shfl_xor_sync(0xffffffffU, rs0, 2);
-    rs1 += __shfl_xor_sync(0xffffffffU, rs1, 1);
-    rs1 += __shfl_xor_sync(0xffffffffU, rs1, 2);
+        for (int nt = 0; nt < kNt; ++nt) {
+          const float p0 = exp2f(s[nt][0] - m_new0);
+          const float p1 = exp2f(s[nt][1] - m_new0);
+          const float p2 = exp2f(s[nt][2] - m_new1);
+          const float p3 = exp2f(s[nt][3] - m_new1);
+          rs0 += p0 + p1;
+          rs1 += p2 + p3;
+          p_tf32[nt][0] = FloatToTf32(p0);
+          p_tf32[nt][1] = FloatToTf32(p1);
+          p_tf32[nt][2] = FloatToTf32(p2);
+          p_tf32[nt][3] = FloatToTf32(p3);
+        }
+      } else {
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          const int c0 = nt * 8 + tig * 2;
+          const int c1 = c0 + 1;
+          const float p0 = (c0 < tile_len && m_new0 != -INFINITY) ? exp2f(s[nt][0] - m_new0) : 0.0f;
+          const float p1 = (c1 < tile_len && m_new0 != -INFINITY) ? exp2f(s[nt][1] - m_new0) : 0.0f;
+          const float p2 = (c0 < tile_len && m_new1 != -INFINITY) ? exp2f(s[nt][2] - m_new1) : 0.0f;
+          const float p3 = (c1 < tile_len && m_new1 != -INFINITY) ? exp2f(s[nt][3] - m_new1) : 0.0f;
+          rs0 += p0 + p1;
+          rs1 += p2 + p3;
+          p_tf32[nt][0] = FloatToTf32(p0);
+          p_tf32[nt][1] = FloatToTf32(p1);
+          p_tf32[nt][2] = FloatToTf32(p2);
+          p_tf32[nt][3] = FloatToTf32(p3);
+        }
+      }
+      rs0 += __shfl_xor_sync(0xffffffffU, rs0, 1);
+      rs0 += __shfl_xor_sync(0xffffffffU, rs0, 2);
+      rs1 += __shfl_xor_sync(0xffffffffU, rs1, 1);
+      rs1 += __shfl_xor_sync(0xffffffffU, rs1, 2);
 
-    l0_val = l0_val * alpha0 + rs0;
-    l1_val = l1_val * alpha1 + rs1;
-    m0_val = m_new0;
-    m1_val = m_new1;
+      l0_val = l0_val * alpha0 + rs0;
+      l1_val = l1_val * alpha1 + rs1;
+      m0_val = m_new0;
+      m1_val = m_new1;
 
-    // 4. O += P @ V via TF32 m16n8k8 MMA (kNt k-steps of 8).
-    const int base_lane = group_id * 4;
-    const int src_lo = base_lane + (tig >> 1);
-    const int src_hi = base_lane + (tig >> 1) + 2;
+      // 4. O += P @ V via TF32 m16n8k8 MMA (kNt k-steps of 8).
+      const int base_lane = group_id * 4;
+      const int src_lo = base_lane + (tig >> 1);
+      const int src_hi = base_lane + (tig >> 1) + 2;
 #pragma unroll
-    for (int ks = 0; ks < kNt; ++ks) {
-      const std::uint32_t r0_lo_0 = __shfl_sync(0xffffffffU, p_tf32[ks][0], src_lo);
-      const std::uint32_t r0_lo_1 = __shfl_sync(0xffffffffU, p_tf32[ks][1], src_lo);
-      const std::uint32_t r1_lo_0 = __shfl_sync(0xffffffffU, p_tf32[ks][2], src_lo);
-      const std::uint32_t r1_lo_1 = __shfl_sync(0xffffffffU, p_tf32[ks][3], src_lo);
-      const std::uint32_t r0_hi_0 = __shfl_sync(0xffffffffU, p_tf32[ks][0], src_hi);
-      const std::uint32_t r0_hi_1 = __shfl_sync(0xffffffffU, p_tf32[ks][1], src_hi);
-      const std::uint32_t r1_hi_0 = __shfl_sync(0xffffffffU, p_tf32[ks][2], src_hi);
-      const std::uint32_t r1_hi_1 = __shfl_sync(0xffffffffU, p_tf32[ks][3], src_hi);
-      const std::uint32_t a[4] = {(tig & 1) ? r0_lo_1 : r0_lo_0, (tig & 1) ? r1_lo_1 : r1_lo_0,
-                                  (tig & 1) ? r0_hi_1 : r0_hi_0, (tig & 1) ? r1_hi_1 : r1_hi_0};
-      const int k_row0 = ks * 8 + tig;
-      const int k_row1 = k_row0 + 4;
+      for (int ks = 0; ks < kNt; ++ks) {
+        const std::uint32_t r0_lo_0 = __shfl_sync(0xffffffffU, p_tf32[ks][0], src_lo);
+        const std::uint32_t r0_lo_1 = __shfl_sync(0xffffffffU, p_tf32[ks][1], src_lo);
+        const std::uint32_t r1_lo_0 = __shfl_sync(0xffffffffU, p_tf32[ks][2], src_lo);
+        const std::uint32_t r1_lo_1 = __shfl_sync(0xffffffffU, p_tf32[ks][3], src_lo);
+        const std::uint32_t r0_hi_0 = __shfl_sync(0xffffffffU, p_tf32[ks][0], src_hi);
+        const std::uint32_t r0_hi_1 = __shfl_sync(0xffffffffU, p_tf32[ks][1], src_hi);
+        const std::uint32_t r1_hi_0 = __shfl_sync(0xffffffffU, p_tf32[ks][2], src_hi);
+        const std::uint32_t r1_hi_1 = __shfl_sync(0xffffffffU, p_tf32[ks][3], src_hi);
+        const std::uint32_t a[4] = {(tig & 1) ? r0_lo_1 : r0_lo_0, (tig & 1) ? r1_lo_1 : r1_lo_0,
+                                    (tig & 1) ? r0_hi_1 : r0_hi_0, (tig & 1) ? r1_hi_1 : r1_hi_0};
+        const int k_row0 = ks * 8 + tig;
+        const int k_row1 = k_row0 + 4;
 #pragma unroll
-      for (int dt = 0; dt < kChunks; ++dt) {
-        const int d_col = dt * 8 + group_id;
-        const std::uint32_t b0 = s_v[k_row0][d_col];
-        const std::uint32_t b1 = s_v[k_row1][d_col];
-        MmaTf32(o[dt], a, b0, b1);
+        for (int dt = 0; dt < kChunks; ++dt) {
+          const int d_col = dt * 8 + group_id;
+          const std::uint32_t b0 = s_v[k_row0][d_col];
+          const std::uint32_t b1 = s_v[k_row1][d_col];
+          MmaTf32(o[dt], a, b0, b1);
+        }
       }
     }
     __syncthreads();
   }
 
-  // Final normalize and write dst_all[batch, q_row, head, kD].
+  // Final normalize and write dst_raw[batch, q_row, head, kD] in F32 or BF16.
   if (r0 < nq) {
     const float inv_l0 = l0_val > 0.0f ? (1.0f / l0_val) : 0.0f;
-    float* out0 = dst_all + ((static_cast<std::size_t>(batch) * static_cast<std::size_t>(nq) +
-                              static_cast<std::size_t>(r0)) *
-                                 static_cast<std::size_t>(heads) +
-                             static_cast<std::size_t>(head)) *
-                                kD;
+    const std::size_t off0 = ((static_cast<std::size_t>(batch) * static_cast<std::size_t>(nq) +
+                               static_cast<std::size_t>(r0)) *
+                                  static_cast<std::size_t>(heads) +
+                              static_cast<std::size_t>(head)) *
+                             kD;
 #pragma unroll
     for (int dt = 0; dt < kChunks; ++dt) {
       const int d0 = dt * 8 + tig * 2;
-      *reinterpret_cast<float2*>(out0 + d0) = float2{o[dt][0] * inv_l0, o[dt][1] * inv_l0};
+      const float v0 = o[dt][0] * inv_l0;
+      const float v1 = o[dt][1] * inv_l0;
+      if constexpr (kOutBf16) {
+        *reinterpret_cast<nv_bfloat162*>(static_cast<nv_bfloat16*>(dst_raw) + off0 + d0) =
+            __float22bfloat162_rn(make_float2(v0, v1));
+      } else {
+        *reinterpret_cast<float2*>(static_cast<float*>(dst_raw) + off0 + d0) = float2{v0, v1};
+      }
     }
   }
   if (r1 < nq) {
     const float inv_l1 = l1_val > 0.0f ? (1.0f / l1_val) : 0.0f;
-    float* out1 = dst_all + ((static_cast<std::size_t>(batch) * static_cast<std::size_t>(nq) +
-                              static_cast<std::size_t>(r1)) *
-                                 static_cast<std::size_t>(heads) +
-                             static_cast<std::size_t>(head)) *
-                                kD;
+    const std::size_t off1 = ((static_cast<std::size_t>(batch) * static_cast<std::size_t>(nq) +
+                               static_cast<std::size_t>(r1)) *
+                                  static_cast<std::size_t>(heads) +
+                              static_cast<std::size_t>(head)) *
+                             kD;
 #pragma unroll
     for (int dt = 0; dt < kChunks; ++dt) {
       const int d0 = dt * 8 + tig * 2;
-      *reinterpret_cast<float2*>(out1 + d0) = float2{o[dt][2] * inv_l1, o[dt][3] * inv_l1};
+      const float v0 = o[dt][2] * inv_l1;
+      const float v1 = o[dt][3] * inv_l1;
+      if constexpr (kOutBf16) {
+        *reinterpret_cast<nv_bfloat162*>(static_cast<nv_bfloat16*>(dst_raw) + off1 + d0) =
+            __float22bfloat162_rn(make_float2(v0, v1));
+      } else {
+        *reinterpret_cast<float2*>(static_cast<float*>(dst_raw) + off1 + d0) = float2{v0, v1};
+      }
     }
   }
 }
 
-template <int kD>
+template <int kD, bool kOutBf16>
 void LaunchFlashForwardTf32(cudaStream_t stream, const float* q_ptr, const char* k_ptr,
-                            const char* v_ptr, const char* m_ptr, float* dst_ptr, int nq, int nk,
+                            const char* v_ptr, const char* m_ptr, void* dst_ptr, int nq, int nk,
                             int heads, int kv_heads, int batch, float scale, std::size_t k_nb0,
                             std::size_t k_nb1, std::size_t k_nb2, std::size_t k_nb3,
                             std::size_t v_nb0, std::size_t v_nb1, std::size_t v_nb2,
                             std::size_t v_nb3, std::size_t m_nb0, std::size_t m_nb1,
                             std::size_t m_nb3, bool mask_batched, bool k_vec4, bool k_transposed,
                             bool v_vec4, bool v_transposed) {
-  const dim3 grid(static_cast<unsigned>((nq + 127) / 128), static_cast<unsigned>(heads),
+  constexpr int kBq = kFlashTf32FourBlocks<kD> ? 64 : 128;
+  constexpr int kThreads = kFlashTf32FourBlocks<kD> ? 128 : 256;
+  const dim3 grid(static_cast<unsigned>((nq + kBq - 1) / kBq), static_cast<unsigned>(heads),
                   static_cast<unsigned>(batch));
-  FlashForwardTf32Kernel<kD><<<grid, 256, 0, stream>>>(
+  FlashForwardTf32Kernel<kD, kOutBf16><<<grid, kThreads, 0, stream>>>(
       q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, scale, k_nb0, k_nb1, k_nb2,
       k_nb3, v_nb0, v_nb1, v_nb2, v_nb3, m_nb0, m_nb1, m_nb3, mask_batched, k_vec4, k_transposed,
       v_vec4, v_transposed);
@@ -2520,7 +2605,13 @@ void LaunchFlashForwardTf32(cudaStream_t stream, const float* q_ptr, const char*
 }  // namespace
 
 std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckAttentionTf32(node); !checked) return std::unexpected(checked.error());
+  return AttentionTf32(launch, node, nullptr);
+}
+
+std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_tensor* node,
+                                                 ggml_tensor* bf16_out) {
+  if (auto checked = CheckAttentionTf32(node, bf16_out); !checked)
+    return std::unexpected(checked.error());
   const auto* q = node->src[0];
   const auto* k = node->src[1];
   const auto* v = node->src[2];
@@ -2536,7 +2627,8 @@ std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_ten
   const auto* k_ptr = static_cast<const char*>(k->data);
   const auto* v_ptr = static_cast<const char*>(v->data);
   const auto* m_ptr = mask ? static_cast<const char*>(mask->data) : nullptr;
-  auto* dst_ptr = static_cast<float*>(node->data);
+  void* dst_ptr = bf16_out != nullptr ? bf16_out->data : node->data;
+  const bool out_bf16 = bf16_out != nullptr;
   const std::size_t m_nb0 = mask ? mask->nb[0] : 0;
   const std::size_t m_nb1 = mask ? mask->nb[1] : 0;
   const std::size_t m_nb3 = mask ? mask->nb[3] : 0;
@@ -2550,10 +2642,17 @@ std::expected<void, KernelFailure> AttentionTf32(LaunchContext& launch, ggml_ten
   return launch.Run(base::Bytes(0), [&](ggml_backend_cuda_context& context) {
     cudaStream_t stream = context.stream();
     const auto dispatch = [&]<int kChunks>() {
-      LaunchFlashForwardTf32<kChunks * 8>(
-          stream, q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, batch, scale,
-          k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3], m_nb0,
-          m_nb1, m_nb3, mask_batched, k_vec4, k_transposed, v_vec4, v_transposed);
+      if (out_bf16) {
+        LaunchFlashForwardTf32<kChunks * 8, true>(
+            stream, q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, batch, scale,
+            k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3], m_nb0,
+            m_nb1, m_nb3, mask_batched, k_vec4, k_transposed, v_vec4, v_transposed);
+      } else {
+        LaunchFlashForwardTf32<kChunks * 8, false>(
+            stream, q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, batch, scale,
+            k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3], m_nb0,
+            m_nb1, m_nb3, mask_batched, k_vec4, k_transposed, v_vec4, v_transposed);
+      }
     };
     switch (d / 8) {
       case 8:

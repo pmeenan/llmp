@@ -214,6 +214,12 @@ class StagedExecution final : public PagedModel {
   // LLM's cohort) holds the stream's request: the replacement changes no
   // extent, allocation or device work, only the request's content.
   Status ReplaceRequest(StagedRequest request, bool under_caller_lease = false);
+  // Fast path for same-layout request updates: overwrites existing non-external
+  // port initial buffers in place, reusing their heap allocations (no mmap/munmap
+  // page-fault churn on large image/audio inputs). Returns false if the active
+  // request cannot be updated in place (caller falls back to ReplaceRequest).
+  bool TryUpdatePortInitials(std::span<const std::span<const std::byte>> initials,
+                             bool under_caller_lease = false);
   Status ReplaceGeometry(StagedGeometry geometry);
   // The installed geometry's request layout (none before Setup). A
   // recovery may install a replacement whose ReplaceGeometry was refused
