@@ -759,10 +759,12 @@ en::Status SetupFixture(const std::shared_ptr<Lifetime>& life, int malformed = 0
              return Error("actual top-k IDs did not retain their source row pitch");
          }
          std::size_t selected = 0;
-         for (const auto& op : input.plan.steps)
-           if (held->kernel->kernels->registry().at(op.implementation).name ==
-               "llmp.decode.grouped.nvfp4.split")
+         for (const auto& op : input.plan.steps) {
+           const auto& name = held->kernel->kernels->registry().at(op.implementation).name;
+           if (name == "llmp.decode.grouped.nvfp4.split" ||
+               name == "llmp.decode.grouped.nvfp4.split.rows")
              ++selected;
+         }
          if (selected != 2 * held->route_groups)
            return Error("real plan did not select both native split products");
          std::size_t deferred = 0;
@@ -1305,9 +1307,14 @@ TEST(RoutedComponentGpu, OwnedBackendSealsAdapterIdentityAndRejectsLaterSubstitu
                               .arch = device.arch,
                               .features = device.features};
     const auto selected = ex::Candidates(life->kernel->kernels->registry(), query);
-    ASSERT_EQ(selected.size(), 1U);
-    EXPECT_EQ(life->kernel->kernels->registry().at(selected[0]).name,
-              "llmp.decode.grouped.nvfp4.split");
+    ASSERT_EQ(selected.size(), 2U);
+    std::vector<std::string> names;
+    names.reserve(selected.size());
+    for (const auto id : selected)
+      names.push_back(life->kernel->kernels->registry().at(id).name);
+    std::ranges::sort(names);
+    EXPECT_EQ(names, (std::vector<std::string>{"llmp.decode.grouped.nvfp4.split",
+                                               "llmp.decode.grouped.nvfp4.split.rows"}));
     query.features &= ~static_cast<std::uint32_t>(ex::kBf16Mma);
     EXPECT_TRUE(ex::Candidates(life->kernel->kernels->registry(), query).empty());
     query.features = device.features;

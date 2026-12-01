@@ -4979,7 +4979,11 @@ TEST_F(SelectedHcStepProgramTest, LaneScratchUsesTheReservedTailWithoutDuplicati
   const auto x = builder.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({4096, 1})));
   const auto counts = builder.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
   const auto out = builder.VisibleTopK(x, counts, 8);
+  // Second zero-scratch op on a distinct lane so region 1 has two active lanes
+  // and is not pruned by AssignLanes as a degenerate single-lane region.
+  const auto peer = builder.Unary(x, ir::UnaryFn::kSilu);
   builder.Output(out);
+  builder.Output(peer);
   auto graph = std::move(builder).Finish();
   ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
   co::StepGraph step{.graph = std::move(*graph),
@@ -5010,7 +5014,10 @@ TEST_F(SelectedHcStepProgramTest, LaneScratchUsesTheReservedTailWithoutDuplicati
   std::array<std::uint64_t, 2> ordinary{}, lane_need{};
   for (const bool lane : {false, true}) {
     pl::LaneTags tags;
-    if (lane) tags.push_back({step.graph.producer(out), {.lane = 1, .region = 1}});
+    if (lane) {
+      tags.push_back({step.graph.producer(out), {.lane = 1, .region = 1}});
+      tags.push_back({step.graph.producer(peer), {.lane = 2, .region = 1}});
+    }
     auto plan =
         pl::Plan(step.graph.Clone(), *native.registry, native.device, {},
                  {.staged = std::vector(step.graph.inputs().begin(), step.graph.inputs().end()),
@@ -5021,8 +5028,14 @@ TEST_F(SelectedHcStepProgramTest, LaneScratchUsesTheReservedTailWithoutDuplicati
                   .shape = &shape,
                   .activation_alignment = 256});
     ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
-    ASSERT_EQ(plan->steps.size(), 1U);
-    EXPECT_EQ(plan->steps.front().lane, lane ? 1U : 0U);
+    ASSERT_EQ(plan->steps.size(), 2U);
+    for (const auto& s : plan->steps) {
+      ASSERT_EQ(s.nodes.size(), 1U);
+      if (s.nodes.front() == step.graph.producer(out))
+        EXPECT_EQ(s.lane, lane ? 1U : 0U);
+      else if (s.nodes.front() == step.graph.producer(peer))
+        EXPECT_EQ(s.lane, lane ? 2U : 0U);
+    }
     auto program = e.backend->Lower({*plan, step, shape, addresses, 4096});
     ASSERT_TRUE(program) << (program ? "" : program.error());
     ordinary[lane ? 1 : 0] = (*program)->pool_bytes();

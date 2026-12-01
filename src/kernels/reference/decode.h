@@ -102,11 +102,11 @@ std::expected<std::vector<float>, DecodeError> DecodeLinearToF32(const format::T
                                                                  std::span<const PartView> parts);
 
 // The reverse into a single-part format's data (all its matrices' bytes):
-// rows.size() / ne[0] rows from `first` of matrix `matrix`. Dense F32, F16
-// and BF16 (round to nearest even), and GGML's block encodings through
-// GGML's reference quantization where it needs no importance matrix; for
-// tests and state, every one of format::StateEncodings() among them.
-// Everything else is kUnsupported.
+// rows.size() / ne[0] rows from `first` of matrix `matrix`. Dense F32, F16,
+// BF16 and OCP E4M3 (round to nearest even; E4M3 saturates finite to ±448),
+// and GGML's block encodings through GGML's reference quantization where it
+// needs no importance matrix; for tests and state, every one of
+// format::StateEncodings() among them. Everything else is kUnsupported.
 std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
                                             std::uint64_t matrix, std::uint64_t first,
                                             std::span<const float> rows, std::span<std::byte> data);
@@ -136,6 +136,7 @@ std::uint16_t F32ToF16(float value);  // round to nearest even
 float Bf16ToF32(std::uint16_t bits);
 std::uint16_t F32ToBf16(float value);  // round to nearest even; NaN stays NaN
 float E4m3ToF32(std::uint8_t bits);
+std::uint8_t F32ToE4m3(float value);  // round to nearest even; finite sat to ±448; NaN stays NaN
 float E5m2ToF32(std::uint8_t bits);
 float E8m0ToF32(std::uint8_t bits);
 // NVFP4's block scale (format::ScaleCode::kUe4m3): E4M3's value for

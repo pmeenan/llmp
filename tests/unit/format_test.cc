@@ -569,9 +569,10 @@ TEST(FormatTest, LosslessIsExactValueInclusion) {
 // Lossless from its own encoding: an F16 KV cache stores exactly as F16 or
 // F32, lossily as BF16 or any block; an F32 recurrent state only as F32.
 TEST(FormatTest, StateEncodingsAreGgmlsAttentionTypes) {
-  const std::vector<Encoding> want = {Encoding::kF32,  Encoding::kF16,  Encoding::kBF16,
-                                      Encoding::kQ4_0, Encoding::kQ4_1, Encoding::kQ5_0,
-                                      Encoding::kQ5_1, Encoding::kQ8_0, Encoding::kQ16_0};
+  const std::vector<Encoding> want = {Encoding::kF32,    Encoding::kF16,  Encoding::kBF16,
+                                      Encoding::kF8E4M3, Encoding::kQ4_0, Encoding::kQ4_1,
+                                      Encoding::kQ5_0,   Encoding::kQ5_1, Encoding::kQ8_0,
+                                      Encoding::kQ16_0};
   const auto states = format::StateEncodings();
   EXPECT_EQ(std::vector<Encoding>(states.begin(), states.end()), want);
   for (const format::EncodingInfo& info : format::Encodings()) {
@@ -580,9 +581,10 @@ TEST(FormatTest, StateEncodingsAreGgmlsAttentionTypes) {
     if (!state) {
       continue;
     }
-    // One part; every GGML state encoding has a GGML type, while native q16_0 does not.
+    // One part; every GGML state encoding has a GGML type, while native f8_e4m3 and q16_0 do not.
     EXPECT_TRUE(info.parts.empty()) << info.name;
-    EXPECT_EQ(info.ggml.has_value(), info.id != Encoding::kQ16_0) << info.name;
+    EXPECT_EQ(info.ggml.has_value(), info.id != Encoding::kQ16_0 && info.id != Encoding::kF8E4M3)
+        << info.name;
     const bool exact_for_f16 = info.id == Encoding::kF16 || info.id == Encoding::kF32;
     EXPECT_EQ(format::Lossless(Encoding::kF16, info.id), exact_for_f16) << info.name;
     EXPECT_EQ(format::Lossless(Encoding::kF32, info.id), info.id == Encoding::kF32) << info.name;

@@ -473,6 +473,35 @@ float E4m3ToF32(std::uint8_t bits) {
   return sign * std::ldexp(static_cast<float>(8U + mantissa), static_cast<int>(exponent) - 10);
 }
 
+std::uint8_t F32ToE4m3(float value) {
+  const auto x = std::bit_cast<std::uint32_t>(value);
+  const auto sign = static_cast<std::uint8_t>((x >> 24U) & 0x80U);
+  const std::uint32_t magnitude = x & 0x7FFFFFFFU;
+  if (magnitude > 0x7F800000U) {  // NaN
+    return static_cast<std::uint8_t>(sign | 0x7FU);
+  }
+  if (magnitude >= 0x43E00000U) {  // >= 448.0 (including infinity): saturate finite
+    return static_cast<std::uint8_t>(sign | 0x7EU);
+  }
+  if (magnitude < 0x3C800000U) {  // below 2^-6: E4M3 subnormal in units of 2^-9
+    const std::uint32_t exponent = magnitude >> 23U;
+    const std::uint32_t shift = 141U - exponent;
+    if (exponent == 0 || shift > 24) {
+      return sign;  // below 2^-10: zero
+    }
+    const std::uint32_t significand = (magnitude & 0x7FFFFFU) | 0x800000U;
+    std::uint32_t q = significand >> shift;
+    const std::uint32_t rest = significand & ((1U << shift) - 1U);
+    const std::uint32_t half = 1U << (shift - 1U);
+    if (rest > half || (rest == half && (q & 1U) != 0)) {
+      ++q;  // may carry into 0x08 (the least normal)
+    }
+    return static_cast<std::uint8_t>(sign | q);
+  }
+  const std::uint32_t rounded = magnitude + 0x7FFFFU + ((magnitude >> 20U) & 1U);
+  return static_cast<std::uint8_t>(sign | ((rounded - 0x3C000000U) >> 20U));
+}
+
 float Ue4m3ToF32(std::uint8_t bits) {
   return format::DefinedScale(format::ScaleCode::kUe4m3, bits)
              ? E4m3ToF32(bits)
@@ -691,6 +720,11 @@ std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
         const std::uint16_t v =
             format.encoding == Encoding::kF16 ? F32ToF16(rows[i]) : F32ToBf16(rows[i]);
         std::memcpy(out.data() + (2 * i), &v, 2);
+      }
+      return {};
+    case Encoding::kF8E4M3:
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        out[i] = static_cast<std::byte>(F32ToE4m3(rows[i]));
       }
       return {};
     case Encoding::kQ16_0: {

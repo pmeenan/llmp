@@ -675,9 +675,12 @@ std::expected<std::vector<WorkTerm>, std::string> WorkOf(const ir::Graph& graph,
       if (!bytes) return std::unexpected(bytes.error());
       term.bytes += static_cast<double>(*bytes);
     }
+    const bool mla_kv_prep = node.key == ir::Fused(ir::FusedKind::kMlaKvPrep);
     for (std::size_t si = 0; si < node.nsrc; ++si) {
       const auto id = node.src[si];
-      if (!id.valid() || (op == Op::kCacheStore && si == 0)) continue;
+      if (!id.valid() || (op == Op::kCacheStore && si == 0) ||
+          (mla_kv_prep && si >= 3 && (si % 2 == 1)))
+        continue;
       const auto& tensor = graph.tensor(id);
       auto bytes = FormatBytes(tensor.format);
       if (!bytes) return std::unexpected(bytes.error());
@@ -716,6 +719,15 @@ std::expected<std::vector<WorkTerm>, std::string> WorkOf(const ir::Graph& graph,
         term.bytes += static_cast<double>(*read);
       }
       term.units = static_cast<double>(ir::Elements(graph.tensor(node.src[1]).shape()));
+    }
+    if (mla_kv_prep) {
+      // Writes the prepared latent rows directly into each owner's cache.
+      auto written = graph.tensor(node.src[3]).format;
+      written.shape = graph.tensor(node.src[0]).format.shape;
+      auto bytes = FormatBytes(written);
+      if (!bytes) return std::unexpected(bytes.error());
+      term.bytes += static_cast<double>(*bytes);
+      term.units = static_cast<double>(ir::Elements(graph.tensor(node.src[0]).shape()));
     }
     if (product) term.units *= 2 * static_cast<double>(graph.tensor(node.src[0]).ne(0));
     if (op == Op::kAttention) {
@@ -2455,6 +2467,13 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
       return Refused(std::format("a store into a split cache its rows cannot follow ({})",
                                  g_.name(node.src[0])));
     }
+    if (node.key == ir::Fused(ir::FusedKind::kMlaKvPrep)) {
+      for (std::size_t i = 3; i < node.nsrc; i += 2) {
+        if (cur.at(i).kind == LayKind::kSplit) {
+          return Refused(std::format("mla_kv_prep into a split cache ({})", g_.name(node.src[i])));
+        }
+      }
+    }
   }
   const bool experts_ids =
       rule && rule->out.kind == LayKind::kExperts && node.key.op == Op::kMatMulId;
@@ -2556,7 +2575,8 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
 std::expected<Partitioned, std::string> Partitioner::Run() {
   for (const ir::Node& node : g_.nodes()) {
     const Op op = node.key.op;
-    if (op == Op::kFused && node.key.fused != ir::FusedKind::kSsmScan) {
+    if (op == Op::kFused && node.key.fused != ir::FusedKind::kSsmScan &&
+        node.key.fused != ir::FusedKind::kMlaKvPrep) {
       return Refused("a fused node: partition the primitive graph, before patterns");
     }
     if (IsCollective(op)) return Refused("a collective in the graph to partition");

@@ -1160,9 +1160,10 @@ TEST(ReferenceDecodeTest, StateEncodingsEncodeAndDecode) {
     const std::vector<float> back = Decode(f, {&view, 1}, 0, 0, kRows);
     if (!info.quantized) {
       for (std::size_t i = 0; i < rows.size(); ++i) {
-        const float want = e == Encoding::kF32   ? rows[i]
-                           : e == Encoding::kF16 ? ref::F16ToF32(ref::F32ToF16(rows[i]))
-                                                 : ref::Bf16ToF32(ref::F32ToBf16(rows[i]));
+        const float want = e == Encoding::kF32      ? rows[i]
+                           : e == Encoding::kF16    ? ref::F16ToF32(ref::F32ToF16(rows[i]))
+                           : e == Encoding::kF8E4M3 ? ref::E4m3ToF32(ref::F32ToE4m3(rows[i]))
+                                                    : ref::Bf16ToF32(ref::F32ToBf16(rows[i]));
         ASSERT_TRUE(SameBits(back[i], want)) << i;
       }
       continue;
