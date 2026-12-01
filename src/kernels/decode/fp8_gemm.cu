@@ -104,22 +104,25 @@ __global__ void QuantizeBf16Kernel(const __nv_bfloat16* __restrict__ x, std::uin
 
 __global__ void FillScaleGridKernel(const float* __restrict__ scales, std::uint64_t per,
                                     std::uint64_t first, std::uint32_t grid_rows,
-                                    std::uint32_t grid_cols, float* __restrict__ grid) {
+                                    std::uint32_t grid_cols, std::uint32_t scale_gran_n,
+                                    float* __restrict__ grid) {
   const std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
   if (i >= static_cast<std::uint64_t>(grid_rows) * grid_cols) return;
   const std::uint64_t g = i / grid_cols;
-  grid[i] = scales[(first + (g * kGroup)) / per];
+  grid[i] = scales[(first + (g * scale_gran_n)) / per];
 }
 
 }  // namespace
 
 int FillScaleGrid(const float* scales, std::uint64_t per, std::uint64_t first,
-                  std::uint32_t grid_rows, std::uint32_t grid_cols, float* grid, void* stream) {
+                  std::uint32_t grid_rows, std::uint32_t grid_cols, float* grid, void* stream,
+                  std::uint32_t scale_gran_n) {
   const std::uint64_t n = static_cast<std::uint64_t>(grid_rows) * grid_cols;
-  if (n == 0 || per == 0 || n > 0x7FFFFFFFULL) return static_cast<int>(cudaErrorInvalidValue);
+  if (n == 0 || per == 0 || scale_gran_n == 0 || n > 0x7FFFFFFFULL)
+    return static_cast<int>(cudaErrorInvalidValue);
   FillScaleGridKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0,
                         static_cast<cudaStream_t>(stream)>>>(scales, per, first, grid_rows,
-                                                             grid_cols, grid);
+                                                             grid_cols, scale_gran_n, grid);
   return static_cast<int>(cudaPeekAtLastError());
 }
 
@@ -164,14 +167,18 @@ using LayoutD = cutlass::layout::RowMajor;
 constexpr int kAlignAB = 16;
 using ScaleConfig = cutlass::detail::Sm120BlockwiseScaleConfig<1, 128, 128, cute::UMMA::Major::MN,
                                                                cute::UMMA::Major::K>;
-using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA());
-using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
+using ScaleConfig16 = cutlass::detail::Sm120BlockwiseScaleConfig<1, 16, 128, cute::UMMA::Major::MN,
+                                                                 cute::UMMA::Major::K>;
 
 // ElementC void: D = acc. ElementC float (XM4's residual): D = acc + C,
 // LinearCombination's alpha · acc + beta · C at alpha = beta = 1, one F32
 // rounding (1 · acc and 1 · C are exact), as the product then the add.
-template <class Tile, class Schedule, class ElementC = void, class ElementD = float>
+template <class Tile, class Schedule, class ElementC = void, class ElementD = float,
+          class ScaleCfg = ScaleConfig>
 struct Config {
+  using Scale = ScaleCfg;
+  using LayoutSFA = decltype(ScaleCfg::deduce_layoutSFA());
+  using LayoutSFB = decltype(ScaleCfg::deduce_layoutSFB());
   static constexpr int kAlignD = std::is_same_v<ElementD, cutlass::bfloat16_t> ? 8 : 4;
   using Cluster = Shape<_1, _1, _1>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
@@ -201,6 +208,24 @@ using NarrowBf16 =
 using WideC = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto, float>;
 using NarrowC = Config<Shape<_64, _128, _128>,
                        cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120, float>;
+
+// ScaleGranularityN = 16 instantiations for N % 128 != 0, N % 16 == 0
+// (uniform W8A8 FP8 without mixed tail; N % 128 == 0 stays on ScaleConfig).
+using Wide16 = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto, void,
+                      float, ScaleConfig16>;
+using Narrow16 =
+    Config<Shape<_64, _128, _128>, cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120,
+           void, float, ScaleConfig16>;
+using WideBf16N16 = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto,
+                           void, cutlass::bfloat16_t, ScaleConfig16>;
+using NarrowBf16N16 =
+    Config<Shape<_64, _128, _128>, cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120,
+           void, cutlass::bfloat16_t, ScaleConfig16>;
+using WideC16 = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto,
+                       float, float, ScaleConfig16>;
+using NarrowC16 =
+    Config<Shape<_64, _128, _128>, cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120,
+           float, float, ScaleConfig16>;
 
 // Tile and swizzle by measurement (slice XM5, docs/experiments/m35-xm5/:
 // benchmarks/decode_templates --case fp8_tiles on the GB10, 48 SMs, 14
@@ -266,9 +291,9 @@ typename C::Gemm::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
   mainloop.ptr_B = static_cast<const ElementAB*>(g.b);
   mainloop.dB = stride_b;
   mainloop.ptr_SFA = g.a_scales;
-  mainloop.layout_SFA = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(g.m, g.n, g.k, 1));
+  mainloop.layout_SFA = C::Scale::tile_atom_to_shape_SFA(cute::make_shape(g.m, g.n, g.k, 1));
   mainloop.ptr_SFB = g.b_scales;
-  mainloop.layout_SFB = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(g.m, g.n, g.k, 1));
+  mainloop.layout_SFB = C::Scale::tile_atom_to_shape_SFB(cute::make_shape(g.m, g.n, g.k, 1));
   auto stride_c = cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {g.m, g.n, 1});
   cute::get<0>(stride_c) = g.ldc;
   typename Kernel::EpilogueArguments epilogue{{1.0F, g.c != nullptr ? 1.0F : 0.0F},
@@ -365,8 +390,13 @@ std::size_t Workspace(int m, int n, int k, bool residual, int tile_m, bool bf16_
                .tile_m = tile_m,
                .bf16_out = bf16_out};
   const bool wide = WideOf(g, dev);
+  const bool n16 = (n % static_cast<int>(kGroup)) != 0;
   const std::size_t bytes =
-      residual   ? (wide ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
+      n16        ? (residual   ? (wide ? WorkspaceOf<WideC16>(g, dev) : WorkspaceOf<NarrowC16>(g, dev))
+                    : bf16_out ? (wide ? WorkspaceOf<WideBf16N16>(g, dev)
+                                       : WorkspaceOf<NarrowBf16N16>(g, dev))
+                               : (wide ? WorkspaceOf<Wide16>(g, dev) : WorkspaceOf<Narrow16>(g, dev)))
+      : residual ? (wide ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
       : bf16_out ? (wide ? WorkspaceOf<WideBf16>(g, dev) : WorkspaceOf<NarrowBf16>(g, dev))
                  : (wide ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev));
   return (bytes + 255) / 256 * 256;
@@ -384,6 +414,13 @@ int Run(const Gemm& gemm, void* stream) {
     return 1;
   auto* s = static_cast<cudaStream_t>(stream);
   const bool wide = WideOf(gemm, dev);
+  if ((gemm.n % static_cast<int>(kGroup)) != 0) {
+    if (gemm.c != nullptr)
+      return wide ? RunOf<WideC16>(gemm, dev, s) : RunOf<NarrowC16>(gemm, dev, s);
+    if (gemm.bf16_out)
+      return wide ? RunOf<WideBf16N16>(gemm, dev, s) : RunOf<NarrowBf16N16>(gemm, dev, s);
+    return wide ? RunOf<Wide16>(gemm, dev, s) : RunOf<Narrow16>(gemm, dev, s);
+  }
   if (gemm.c != nullptr) return wide ? RunOf<WideC>(gemm, dev, s) : RunOf<NarrowC>(gemm, dev, s);
   if (gemm.bf16_out) return wide ? RunOf<WideBf16>(gemm, dev, s) : RunOf<NarrowBf16>(gemm, dev, s);
   return wide ? RunOf<Wide>(gemm, dev, s) : RunOf<Narrow>(gemm, dev, s);

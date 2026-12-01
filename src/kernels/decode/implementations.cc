@@ -484,11 +484,6 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
     if (residual && (!(bf16_residual ? dense_bf16(*residual) : dense_f32(*residual)) ||
                      (y && y->ne[0] && residual->ne != y->ne)))
       return false;
-    if (Plain == &AcceptsFp8Plain) {
-      if (const auto* w = Operand(q, 0);
-          w != nullptr && w->ne[1] != 0 && w->ne[1] % fp8::kGroup != 0)
-        return false;
-    }
     return Plain(product);
   }
   return Plain(q);
@@ -576,7 +571,6 @@ bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
     return false;
   const auto* w = Operand(q, 0);
   if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
-  if (w->ne[1] % fp8::kGroup != 0) return false;
   format::TensorFormat f{.encoding = w->encoding, .params = w->params, .layout = w->layout};
   f.shape = ir::ShapeOf({w->ne[0], w->ne[1]});
   f.stacked = w->stacked;
@@ -1806,7 +1800,7 @@ Implementation Declaration(const Declared& d) {
           d.bound.tmpl == Template::kFp8GemmAdd ? kFp8AddMinRows : kFp8FusedMinRows;
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp8::kGroup;
-      c.shape.n_multiple = fp8::kGroup;
+      c.shape.n_multiple = 16;
       c.device.min_arch = 121;
       c.device.max_arch = 121;
       c.device.needs = execution::kFp8Mma;

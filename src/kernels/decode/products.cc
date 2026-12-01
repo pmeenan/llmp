@@ -1204,32 +1204,36 @@ bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
     return false;
   const std::uint64_t k = f.shape.ne[0];
   const std::uint64_t n = f.shape.ne[1];
-  // Require whole 128-row blocks so activation quantization is uniform across
-  // all output channels (no mixed E4M3/MMA tail).
-  if (k == 0 || k % kBlock != 0 || n % f.stacked != 0 || outputs < kBlock ||
-      outputs % kBlock != 0 || first > n || outputs > n - first ||
+  // An unstacked per-tensor-scaled weight shares one scale across all rows,
+  // so CUTLASS's ScaleGranularityN = 16 path computes all output channels
+  // uniformly in W8A8 FP8 for any 16-multiple output width.
+  const std::uint64_t n_align = (tensor_scaled && f.stacked == 1) ? 16U : kBlock;
+  if (k == 0 || k % kBlock != 0 || n % f.stacked != 0 || outputs < n_align ||
+      outputs % n_align != 0 || first > n || outputs > n - first ||
       k > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
       outputs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return false;
   // Each stacked projection whole block rows, so that row r's scales are
-  // grid row r / 128 throughout; the slice from a block row.
-  return (n / f.stacked) % kBlock == 0 && first % kBlock == 0;
+  // grid row r / scale_gran_n throughout; the slice from an aligned row.
+  return (n / f.stacked) % n_align == 0 && first % n_align == 0;
 }
 
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                              bool residual, bool prepared, bool tensor_scaled, bool bf16_out) {
-  if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+  if (k == 0 || outputs == 0 || rows == 0 ||
+      rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      outputs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return 0;
-  const std::uint64_t n_main = (outputs / fp8::kGroup) * fp8::kGroup;
-  if (n_main == 0) return 0;
+  const std::uint64_t scale_gran_n = outputs % fp8::kGroup == 0 ? fp8::kGroup : 16U;
+  if (outputs % scale_gran_n != 0) return 0;
   // Sized for either tile, so that a forced tile (Product::gemm_tile) fits.
   const auto workspace_of = [&](int tile) {
-    return fp8::Workspace(static_cast<int>(rows), static_cast<int>(n_main), static_cast<int>(k),
+    return fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs), static_cast<int>(k),
                           residual, tile, bf16_out);
   };
   const std::uint64_t workspace = Round256(std::max(workspace_of(64), workspace_of(128)));
   // A tensor-scaled weight's scale grid (FillScaleGrid) after the rest.
-  const std::uint64_t grid_rows = n_main / fp8::kGroup;
+  const std::uint64_t grid_rows = outputs / scale_gran_n;
   const std::uint64_t grid = tensor_scaled ? Round256(grid_rows * (k / fp8::kGroup) * 4) : 0;
   if (prepared) return workspace + grid;
   return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) + workspace + grid;
@@ -1365,8 +1369,8 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   const auto& f = p.weight.format;
   if (!Fp8GemmFits(f, p.first, p.outputs))
     return Refused(std::format(
-        "fp8 gemm: needs a declared-W8A8 fp8_scaled weight of 128 x 128 blocks on sm_121a, K, "
-        "outputs and each projection's rows multiples of 128 (outputs [{}, {}) of {})",
+        "fp8 gemm: needs a declared-W8A8 fp8_scaled weight of 128 x 128 blocks (or unstacked "
+        "per-tensor-scaled with 16-multiple outputs) on sm_121a (outputs [{}, {}) of {})",
         p.first, p.first + p.outputs, op->rows));
   if (p.rows == 0 || p.rows > kMaxMatrixRows)
     return Refused(std::format("fp8 gemm: rows {} (1 to {})", p.rows, kMaxMatrixRows));
@@ -1456,9 +1460,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   if (residual && !Apart(p.scratch, need, p.c, span(p.c_stride, p.outputs)))
     return Refused("fp8 gemm: the scratch overlaps the residual");
   // Projections of whole block rows (Fp8GemmFits): the grid's rows are the
-  // matrix's 128-row blocks in order, across stacked projections too.
+  // matrix's scale_gran_n-row blocks in order, across stacked projections too.
+  const std::uint64_t scale_gran_n = p.outputs % fp8::kGroup == 0 ? fp8::kGroup : 16U;
   const std::uint64_t grid_cols = op->k / fp8::kGroup;
-  const std::uint64_t grid_row = p.first / fp8::kGroup;
+  const std::uint64_t grid_row = p.first / scale_gran_n;
   auto* base = static_cast<std::byte*>(p.scratch);
   void* codes = base;
   auto* scales = reinterpret_cast<float*>(base + Round256(p.rows * op->k));
@@ -1474,7 +1479,7 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     scales = const_cast<float*>(p.prepared_scales);
   }
   // A tensor-scaled weight's grid, filled per call at the scratch's end.
-  const std::uint64_t grid_rows = p.outputs / fp8::kGroup;
+  const std::uint64_t grid_rows = p.outputs / scale_gran_n;
   float* grid = tensor_scaled
                     ? reinterpret_cast<float*>(base + need - Round256(grid_rows * grid_cols * 4))
                     : nullptr;
@@ -1523,10 +1528,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   if (const int e = quantized; e != 0)
     return std::unexpected(std::format("fp8 gemm: input quantization: CUDA error {}", e));
   if (tensor_scaled) {
-    if (const int e =
-            fp8::FillScaleGrid(reinterpret_cast<const float*>(op->scales), f.params.block_rows,
-                               p.first, static_cast<std::uint32_t>(grid_rows),
-                               static_cast<std::uint32_t>(grid_cols), grid, stream);
+    if (const int e = fp8::FillScaleGrid(
+            reinterpret_cast<const float*>(op->scales), f.params.block_rows, p.first,
+            static_cast<std::uint32_t>(grid_rows), static_cast<std::uint32_t>(grid_cols), grid,
+            stream, static_cast<std::uint32_t>(scale_gran_n));
         e != 0)
       return std::unexpected(std::format("fp8 gemm: scale grid: CUDA error {}", e));
   }

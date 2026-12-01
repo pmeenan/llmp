@@ -66,7 +66,9 @@ struct HeuristicKey {
   int ldd = 0;
   cudaDataType_t ab_type = CUDA_R_16BF;
   cudaDataType_t d_type = CUDA_R_32F;
-  std::uint32_t alignment = 16;
+  std::uint32_t align_a = 16;
+  std::uint32_t align_b = 16;
+  std::uint32_t align_d = 16;
 
   auto operator<=>(const HeuristicKey&) const = default;
 };
@@ -132,22 +134,39 @@ std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult
   return pick;
 }
 
+std::uint32_t PointerAlignment(std::uintptr_t addr) {
+  const auto bits = static_cast<std::uint64_t>(addr);
+  return static_cast<std::uint32_t>(
+      bits == 0 ? 256U : std::clamp<std::uint64_t>(bits & (~bits + 1U), 16U, 256U));
+}
+
 CachedAlgo BuildDequantHeuristic(cublasLtHandle_t lt_h, const Descriptors& desc,
-                                 std::uint32_t alignment) {
+                                 std::uint32_t align_a, std::uint32_t align_b,
+                                 std::uint32_t align_d) {
   CachedAlgo out{};
   cublasLtMatmulPreference_t pref = nullptr;
   if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return out;
   const std::size_t max_ws = 0;
   cublasStatus_t s = cublasLtMatmulPreferenceSetAttribute(
       pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
-  // cuBLASLt assumes 256-byte operands unless told otherwise; pass the actual
-  // operand alignment (clamped to [16, 256]), matching kernels/exl3/recon_gemm.cc.
-  for (const cublasLtMatmulPreferenceAttributes_t attr :
-       {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
-        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
-    if (s == CUBLAS_STATUS_SUCCESS) {
-      s = cublasLtMatmulPreferenceSetAttribute(pref, attr, &alignment, sizeof(alignment));
-    }
+  // cuBLASLt assumes 256-byte operands unless told otherwise; pass each
+  // operand's own alignment (clamped to [16, 256]) so 256B-aligned A/B in
+  // scratch are not downgraded when only D is 16B/64B-aligned.
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                                             &align_a, sizeof(align_a));
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                                             &align_b, sizeof(align_b));
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                                             &align_d, sizeof(align_d));
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+                                             &align_d, sizeof(align_d));
   }
   std::array<cublasLtMatmulHeuristicResult_t, 16> results{};
   int found = 0;
@@ -188,13 +207,9 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m,
   }
   if (cached_cc != 121) return false;
 
-  const std::uint64_t address_bits = static_cast<std::uint64_t>(a_addr) |
-                                     static_cast<std::uint64_t>(b_addr) |
-                                     static_cast<std::uint64_t>(d_addr);
-  const auto alignment = static_cast<std::uint32_t>(
-      address_bits == 0
-          ? 256U
-          : std::clamp<std::uint64_t>(address_bits & (~address_bits + 1U), 16U, 256U));
+  const std::uint32_t align_a = PointerAlignment(a_addr);
+  const std::uint32_t align_b = PointerAlignment(b_addr);
+  const std::uint32_t align_d = PointerAlignment(d_addr);
 
   auto* lt_h = reinterpret_cast<cublasLtHandle_t>(handle);
   const HeuristicKey key{.device = device,
@@ -205,7 +220,9 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m,
                          .ldd = ldd,
                          .ab_type = ab_type,
                          .d_type = d_type,
-                         .alignment = alignment};
+                         .align_a = align_a,
+                         .align_b = align_b,
+                         .align_d = align_d};
   auto& cache = DequantHeuristics();
   CachedAlgo entry{};
   bool hit = false;
@@ -221,7 +238,7 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m,
   Descriptors desc;
   if (!InitDescriptors(m, n, k, ldd, ab_type, d_type, desc)) return false;
   if (!hit) {
-    entry = BuildDequantHeuristic(lt_h, desc, alignment);
+    entry = BuildDequantHeuristic(lt_h, desc, align_a, align_b, align_d);
     const std::scoped_lock lock(cache.mutex);
     cache.entries.emplace(key, entry);
   }

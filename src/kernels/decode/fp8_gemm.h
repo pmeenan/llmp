@@ -23,12 +23,12 @@ namespace llmp::kernels::decode::fp8 {
 // The values a scale covers along K, and along N of the weight.
 inline constexpr std::uint32_t kGroup = 128;
 
-// d[t, j] = Σ_k (a[t, k] · sa[k / 128, t]) (b[j, k] · sb[j / 128, k / 128])
+// d[t, j] = Σ_k (a[t, k] · sa[k / 128, t]) (b[j, k] · sb[j / gn, k / 128])
 // [+ c[t, j], in the epilogue, one F32 rounding: XM4] for t < m, j < n: a row-major E4M3 [m, k], sa
-// F32 [k / 128, m] (m contiguous), b row-major E4M3 [n, k], sb F32 [n / 128, k / 128] (k / 128
-// contiguous), d F32 rows of pitch ldd (c, when given, F32 rows of pitch
-// ldc, apart from d). k and n are multiples of 128; every address is
-// 16-byte aligned and ldd and ldc multiples of 4.
+// F32 [k / 128, m] (m contiguous), b row-major E4M3 [n, k], sb F32 [n / gn, k / 128] (k / 128
+// contiguous, where gn = 128 when n % 128 == 0 else 16), d F32 or BF16 rows of pitch ldd (c, when
+// given, F32 rows of pitch ldc, apart from d). k is a multiple of 128 and n a multiple of 16; every
+// address is 16-byte aligned and ldd and ldc multiples of 4 (8 for BF16).
 struct Gemm {
   int m = 0, n = 0, k = 0;
   const void* a = nullptr;
@@ -78,12 +78,13 @@ int QuantizeBf16(const void* x, std::uint32_t rows, std::uint64_t x_stride, std:
 
 // NV4P: a per-tensor-scaled weight's block grid (ModelOpt FP8: one scale a
 // projection of `per` rows, the whole of K) as the GEMM reads one:
-// grid[g, c] = scales[(first + 128 g) / per] for g < grid_rows, c <
-// grid_cols (K / 128), the same value in every block of a projection, so
+// grid[g, c] = scales[(first + scale_gran_n * g) / per] for g < grid_rows,
+// c < grid_cols (K / 128), the same value in every block of a projection, so
 // the GEMM's sums are those of the block grid such a weight describes.
 // Returns a CUDA error code (0: queued).
 int FillScaleGrid(const float* scales, std::uint64_t per, std::uint64_t first,
-                  std::uint32_t grid_rows, std::uint32_t grid_cols, float* grid, void* stream);
+                  std::uint32_t grid_rows, std::uint32_t grid_cols, float* grid, void* stream,
+                  std::uint32_t scale_gran_n = kGroup);
 
 // XM4 (fp8_glu.cu): Quantize's codes and scales of x = glu(gate, up), each
 // value computed as GGML's CUDA GLU computes it (unary.cu/unary.cuh,

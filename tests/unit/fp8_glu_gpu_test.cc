@@ -1009,25 +1009,42 @@ TEST_F(Fp8GluTest, PlannerRejectsSwiGluSoftcapForFp8GluGemm) {
   EXPECT_FALSE(query_kind(ir::GluKind::kSwiGluSoftcap));
 }
 
-// Regression test: per-tensor-scaled W8A8 FP8 GEMM must reject non-128-multiple
-// output widths (e.g., N = 144) so activation quantization stays uniform across
-// every output channel instead of mixing E4M3 and unquantized MMA on the tail.
-TEST_F(Fp8GluTest, Fp8GemmRejectsNon128MultipleOutputsForUniformPrecision) {
+// Regression test: unstacked per-tensor-scaled W8A8 FP8 GEMM accepts any
+// 16-multiple output width (uniform ScaleGranularityN = 16 CUTLASS path), while
+// rejecting non-16-multiple widths, stacked non-128 widths, and block-scaled
+// non-128 widths.
+TEST_F(Fp8GluTest, Fp8GemmTensorScaledN16Acceptance) {
   if (!fp8::Available()) GTEST_SKIP() << "FP8 GEMM not compiled";
-  const auto make_format = [](std::uint64_t k, std::uint64_t n) {
+  const auto make_tensor_scaled = [](std::uint64_t k, std::uint64_t n, std::uint8_t stacked = 1) {
     format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
                            .layout = Layout::kSplit,
-                           .stacked = 1,
+                           .stacked = stacked,
                            .shape = ir::ShapeOf({k, n})};
     f.params = format::EncodingParams{
-        .block_rows = static_cast<std::uint32_t>(n),
+        .block_rows = static_cast<std::uint32_t>(n / stacked),
         .block_cols = static_cast<std::uint32_t>(k),
     };
     f.params.fp8_inputs = true;
     return f;
   };
-  EXPECT_FALSE(decode::Fp8GemmFits(make_format(256, 144), 0, 144));
-  EXPECT_TRUE(decode::Fp8GemmFits(make_format(256, 256), 0, 256));
+  const auto make_block_scaled = [](std::uint64_t k, std::uint64_t n) {
+    format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
+                           .layout = Layout::kSplit,
+                           .stacked = 1,
+                           .shape = ir::ShapeOf({k, n})};
+    f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+    f.params.fp8_inputs = true;
+    return f;
+  };
+
+  EXPECT_TRUE(decode::Fp8GemmFits(make_tensor_scaled(256, 144), 0, 144));
+  EXPECT_TRUE(decode::Fp8GemmFits(make_tensor_scaled(256, 192), 0, 192));
+  EXPECT_TRUE(decode::Fp8GemmFits(make_tensor_scaled(2688, 10304), 0, 10304));
+  EXPECT_TRUE(decode::Fp8GemmFits(make_tensor_scaled(256, 256), 0, 256));
+  EXPECT_FALSE(decode::Fp8GemmFits(make_tensor_scaled(256, 136), 0, 136));
+  EXPECT_FALSE(decode::Fp8GemmFits(make_tensor_scaled(256, 288, 2), 0, 288));
+  EXPECT_FALSE(decode::Fp8GemmFits(make_block_scaled(256, 144), 0, 144));
+  EXPECT_TRUE(decode::Fp8GemmFits(make_block_scaled(256, 256), 0, 256));
 
   const auto all = decode::Implementations();
   const auto at = std::ranges::find(all, std::string_view{"llmp.decode.fp8_gemm.fp8_scaled.split"},
@@ -1036,19 +1053,17 @@ TEST_F(Fp8GluTest, Fp8GemmRejectsNon128MultipleOutputsForUniformPrecision) {
   ASSERT_NE(at->capability->accepts, nullptr);
 
   const std::array<std::string_view, 1> policy_opts{llmp::execution::kDeclaredFp8Inputs};
-  const auto accepts_n = [&](std::uint64_t n) {
-    const auto f = make_format(256, n);
+  const auto accepts_format = [&](const format::TensorFormat& f) {
+    const std::uint64_t k = f.shape.ne[0];
+    const std::uint64_t n = f.shape.ne[1];
     const std::array<llmp::execution::OperandFormat, 3> operands{{
         {.operand = 0,
-         .stacked = 1,
+         .stacked = f.stacked,
          .encoding = f.encoding,
          .layout = f.layout,
          .params = f.params,
-         .ne = {256, n, 1, 1}},
-        {.operand = 1,
-         .encoding = Encoding::kF32,
-         .layout = Layout::kDense,
-         .ne = {256, 128, 1, 1}},
+         .ne = {k, n, 1, 1}},
+        {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {k, 128, 1, 1}},
         {.operand = llmp::execution::kOutputOperand,
          .encoding = Encoding::kF32,
          .layout = Layout::kDense,
@@ -1062,8 +1077,219 @@ TEST_F(Fp8GluTest, Fp8GemmRejectsNon128MultipleOutputsForUniformPrecision) {
     q.policy.options = policy_opts;
     return at->capability->accepts(q);
   };
-  EXPECT_FALSE(accepts_n(144));
-  EXPECT_TRUE(accepts_n(256));
+  EXPECT_TRUE(accepts_format(make_tensor_scaled(256, 144)));
+  EXPECT_TRUE(accepts_format(make_tensor_scaled(2688, 10304)));
+  EXPECT_TRUE(accepts_format(make_tensor_scaled(256, 256)));
+  EXPECT_FALSE(accepts_format(make_tensor_scaled(256, 136)));
+  EXPECT_FALSE(accepts_format(make_block_scaled(256, 144)));
+}
+
+// GPU accuracy test for ScaleGranularityN = 16 uniform W8A8 CUTLASS FP8 on
+// N % 128 == 64 (including Nemotron Mamba-2 in_proj width N = 10,304), covering
+// Narrow16 (64 rows), Wide16 (512 rows), prepared rows, residual, BF16 output,
+// and BF16 input against an FP64 reference over the exact E4M3 codes and scales.
+TEST_F(Fp8GluTest, Fp8GemmTensorScaledN16UniformAccuracy) {
+  if (Arch() != 121) GTEST_SKIP() << "fp8_gemm.cu is sm_121a's";
+  EXPECT_EQ(fp8::TileRows(64, 192, 256), 64);
+  EXPECT_EQ(fp8::TileRows(512, 192, 256), 128);
+  const auto decode_e4m3 = [](std::uint8_t b) -> double {
+    const double sign = (b & 0x80U) != 0 ? -1.0 : 1.0;
+    const int exp = (b >> 3U) & 0xFU;
+    const int mant = b & 0x7U;
+    if (exp == 0) return sign * std::ldexp(static_cast<double>(mant), -9);
+    return sign * std::ldexp(static_cast<double>(8 + mant), exp - 10);
+  };
+  const auto to_bf16 = [](float v) -> std::uint16_t {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    const std::uint32_t rounding = 0x7FFFU + ((u >> 16U) & 1U);
+    return static_cast<std::uint16_t>((u + rounding) >> 16U);
+  };
+  const auto from_bf16 = [](std::uint16_t b) -> float {
+    const std::uint32_t u = static_cast<std::uint32_t>(b) << 16U;
+    float v = 0.0F;
+    std::memcpy(&v, &u, 4);
+    return v;
+  };
+
+  std::mt19937 rng(1201);
+  struct Case {
+    std::uint64_t k, n, rows;
+    bool check_variants;
+  };
+  for (const Case cs :
+       {Case{256, 192, 64, true}, Case{256, 192, 512, true}, Case{256, 10304, 32, false}}) {
+    SCOPED_TRACE(std::format("k {} n {} rows {}", cs.k, cs.n, cs.rows));
+    format::TensorFormat wf{.encoding = Encoding::kFp8Scaled,
+                            .layout = Layout::kSplit,
+                            .stacked = 1,
+                            .shape = ir::ShapeOf({cs.k, cs.n})};
+    wf.params = format::EncodingParams{
+        .block_rows = static_cast<std::uint32_t>(cs.n),
+        .block_cols = static_cast<std::uint32_t>(cs.k),
+    };
+    wf.params.fp8_inputs = true;
+    ASSERT_TRUE(decode::Fp8TensorScaled(wf));
+    ASSERT_TRUE(decode::Fp8GemmFits(wf, 0, cs.n));
+
+    std::vector<std::uint8_t> w_codes(cs.n * cs.k);
+    for (auto& v : w_codes) {
+      v = static_cast<std::uint8_t>(rng());
+      if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);
+    }
+    const float w_scale = 0.0175F;
+    std::vector<float> w_scales{w_scale};
+    const auto parts_spec = format::PartsOf(wf).value();
+    std::vector<decode::DevicePart> parts;
+    for (const auto& e : parts_spec.parts()) {
+      if (e.role == format::PartRole::kBlockScales) {
+        ASSERT_EQ(e.bytes, sizeof(float));
+        parts.push_back({.role = e.role, .address = Upload(w_scales), .bytes = e.bytes});
+      } else {
+        ASSERT_EQ(e.bytes, w_codes.size());
+        parts.push_back({.role = e.role, .address = Upload(w_codes), .bytes = e.bytes});
+      }
+    }
+
+    const auto x_host = Values(cs.rows * cs.k, rng);
+    const float* dx = Upload(x_host);
+    const std::uint64_t need =
+        decode::Fp8GemmScratch(cs.k, cs.n, cs.rows, /*residual=*/true, /*prepared=*/false,
+                               /*tensor_scaled=*/true, /*bf16_out=*/false);
+    ASSERT_GT(need, 0U);
+    void* scratch = reinterpret_cast<void*>(Allocate(need));
+    const std::size_t yn = cs.rows * cs.n;
+    auto* dy = Upload(std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN()));
+
+    decode::Product p{.weight = {.format = wf, .parts = parts},
+                      .outputs = cs.n,
+                      .x = dx,
+                      .rows = cs.rows,
+                      .x_stride = cs.k,
+                      .y = dy,
+                      .y_stride = cs.n,
+                      .scratch = scratch,
+                      .scratch_bytes = need};
+    ASSERT_TRUE(decode::RunFp8Gemm(p, nullptr).has_value());
+    const auto y_got = Get<float>(dy, yn);
+
+    // Prepare the exact same E4M3 codes/scales to build an independent FP64 reference.
+    const std::uint64_t prep_bytes = ir::Fp8PreparedBytes(cs.k, cs.rows);
+    void* prep = reinterpret_cast<void*>(Allocate(prep_bytes));
+    ASSERT_TRUE(decode::RunFp8Prepare(dx, cs.rows, cs.k, cs.k, prep, prep_bytes, nullptr).has_value());
+    const std::uint64_t codes_padded = (cs.rows * cs.k + 255) / 256 * 256;
+    const auto a_codes = Get<std::uint8_t>(prep, cs.rows * cs.k);
+    const auto a_scales =
+        Get<float>(static_cast<const std::byte*>(prep) + codes_padded, (cs.k / fp8::kGroup) * cs.rows);
+
+    // Verify full output on smaller N, or representative slices including the N % 128 tail on 10304.
+    std::vector<std::uint64_t> check_cols;
+    if (cs.n <= 256) {
+      for (std::uint64_t j = 0; j < cs.n; ++j) check_cols.push_back(j);
+    } else {
+      for (std::uint64_t j = 0; j < 16; ++j) check_cols.push_back(j);
+      for (std::uint64_t j = 5120; j < 5136; ++j) check_cols.push_back(j);
+      for (std::uint64_t j = cs.n - 64; j < cs.n; ++j) check_cols.push_back(j);
+    }
+    const std::uint64_t check_rows = std::min<std::uint64_t>(cs.rows, 8);
+    double max_rel = 0.0;
+    for (std::uint64_t r = 0; r < check_rows; ++r) {
+      for (const std::uint64_t j : check_cols) {
+        double acc = 0.0;
+        for (std::uint64_t c = 0; c < cs.k; ++c) {
+          const double a_val = decode_e4m3(a_codes[(r * cs.k) + c]) *
+                               static_cast<double>(a_scales[((c / fp8::kGroup) * cs.rows) + r]);
+          const double b_val = decode_e4m3(w_codes[(j * cs.k) + c]) * static_cast<double>(w_scale);
+          acc += a_val * b_val;
+        }
+        const float got = y_got[(r * cs.n) + j];
+        ASSERT_TRUE(std::isfinite(got)) << "non-finite at r=" << r << " j=" << j;
+        const double rel = std::fabs(static_cast<double>(got) - acc) / std::max(1.0, std::fabs(acc));
+        max_rel = std::max(max_rel, rel);
+      }
+    }
+    EXPECT_LT(max_rel, 1e-4);
+
+    if (cs.check_variants) {
+      // 1. Prepared rows: bit-identical to plain RunFp8Gemm.
+      const std::uint64_t prep_need =
+          decode::Fp8GemmScratch(cs.k, cs.n, cs.rows, /*residual=*/false, /*prepared=*/true,
+                                 /*tensor_scaled=*/true, /*bf16_out=*/false);
+      void* prep_scratch = reinterpret_cast<void*>(Allocate(prep_need));
+      auto* dy_prep = Upload(std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN()));
+      decode::Product pp = p;
+      pp.y = dy_prep;
+      pp.scratch = prep_scratch;
+      pp.scratch_bytes = prep_need;
+      pp.prepared_codes = prep;
+      pp.prepared_scales =
+          reinterpret_cast<const float*>(static_cast<const std::byte*>(prep) + codes_padded);
+      ASSERT_TRUE(decode::RunFp8Gemm(pp, nullptr).has_value());
+      const auto y_prep = Get<float>(dy_prep, yn);
+      EXPECT_EQ(std::memcmp(y_got.data(), y_prep.data(), yn * sizeof(float)), 0);
+
+      // 2. Residual epilogue: bit-identical to y + c.
+      const auto c_host = Values(yn, rng);
+      const float* dc = Upload(c_host);
+      auto* dy_c = Upload(std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN()));
+      decode::Product pc = p;
+      pc.y = dy_c;
+      pc.c = dc;
+      pc.c_stride = cs.n;
+      ASSERT_TRUE(decode::RunFp8Gemm(pc, nullptr).has_value());
+      const auto y_c = Get<float>(dy_c, yn);
+      std::vector<float> want_c(yn);
+      for (std::size_t i = 0; i < yn; ++i) want_c[i] = y_got[i] + c_host[i];
+      EXPECT_EQ(std::memcmp(want_c.data(), y_c.data(), yn * sizeof(float)), 0);
+
+      // 3. BF16 output: matches F32 output within BF16 rounding.
+      const std::uint64_t bf16_need =
+          decode::Fp8GemmScratch(cs.k, cs.n, cs.rows, /*residual=*/false, /*prepared=*/false,
+                                 /*tensor_scaled=*/true, /*bf16_out=*/true);
+      void* bf16_scratch = reinterpret_cast<void*>(Allocate(bf16_need));
+      auto* dy_bf16 = reinterpret_cast<std::uint16_t*>(Allocate(yn * 2));
+      decode::Product pb = p;
+      pb.y = nullptr;
+      pb.y_bf16 = dy_bf16;
+      pb.scratch = bf16_scratch;
+      pb.scratch_bytes = bf16_need;
+      ASSERT_TRUE(decode::RunFp8Gemm(pb, nullptr).has_value());
+      const auto y_bf16 = Get<std::uint16_t>(dy_bf16, yn);
+      double max_bf16_rel = 0.0;
+      for (std::size_t i = 0; i < yn; ++i) {
+        const float got_f = from_bf16(y_bf16[i]);
+        const double rel =
+            std::fabs(static_cast<double>(got_f) - static_cast<double>(y_got[i])) /
+            std::max(1.0, std::fabs(static_cast<double>(y_got[i])));
+        max_bf16_rel = std::max(max_bf16_rel, rel);
+      }
+      EXPECT_LT(max_bf16_rel, 1e-2);
+
+      // 4. BF16 input: matches plain F32 over the BF16-rounded x.
+      std::vector<std::uint16_t> x_bf16_host(cs.rows * cs.k);
+      std::vector<float> x_bf16_as_f32(cs.rows * cs.k);
+      for (std::size_t i = 0; i < x_host.size(); ++i) {
+        x_bf16_host[i] = to_bf16(x_host[i]);
+        x_bf16_as_f32[i] = from_bf16(x_bf16_host[i]);
+      }
+      const auto* dx_bf16 = Upload(x_bf16_host);
+      const auto* dx_bf16_f32 = Upload(x_bf16_as_f32);
+      auto* dy_from_bf16 = Upload(std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN()));
+      auto* dy_from_f32 = Upload(std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN()));
+      decode::Product pxb = p;
+      pxb.x = nullptr;
+      pxb.x_bf16 = dx_bf16;
+      pxb.y = dy_from_bf16;
+      ASSERT_TRUE(decode::RunFp8Gemm(pxb, nullptr).has_value());
+      decode::Product pxf = p;
+      pxf.x = dx_bf16_f32;
+      pxf.y = dy_from_f32;
+      ASSERT_TRUE(decode::RunFp8Gemm(pxf, nullptr).has_value());
+      const auto got_bx = Get<float>(dy_from_bf16, yn);
+      const auto want_bx = Get<float>(dy_from_f32, yn);
+      EXPECT_EQ(std::memcmp(want_bx.data(), got_bx.data(), yn * sizeof(float)), 0);
+    }
+  }
 }
 
 }  // namespace
