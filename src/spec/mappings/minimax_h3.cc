@@ -669,6 +669,11 @@ const std::array kFlowExports{Link("joint.out")};
 const std::array kFlowOutputs{RecipeSpatialShape{
     .width = kOne, .height = kThree, .channels = kFlowJointOutCh, .images = kOne}};
 
+constexpr std::array<std::int64_t, 3> kFlowPatchSize{1, 2, 2};
+constexpr std::array kFlowChecks{
+    RecipeCheck{
+        .key = "patch_size", .kind = RecipeCheck::Kind::kInts, .ints = kFlowPatchSize},
+};
 const StageRecipe kFlowRecipe{.name = "denoiser",
                               .role = StageRole::kDenoiser,
                               .stream_width = kFlowWidth,
@@ -676,7 +681,8 @@ const StageRecipe kFlowRecipe{.name = "denoiser",
                               .host_ports = kFlowHostPorts,
                               .steps = kFlowSteps,
                               .exports = kFlowExports,
-                              .expected_outputs = kFlowOutputs};
+                              .expected_outputs = kFlowOutputs,
+                              .checks = kFlowChecks};
 
 // ============================================================================
 // 2. AutoencoderKLMiniMaxH3 ViT3D Decoder stage recipe
@@ -938,6 +944,15 @@ const std::array kVaeExports{Link("vae.proj_out")};
 const std::array kVaeOutputs{RecipeSpatialShape{
     .width = kOne, .height = kVaeCheckSeq, .channels = kVaePatchDim, .images = kOne}};
 
+constexpr std::array kVaeChecks{
+    RecipeCheck{.key = "in_channels", .kind = RecipeCheck::Kind::kInt, .integer = 3},
+    RecipeCheck{.key = "spatial_downsample_factors",
+                .kind = RecipeCheck::Kind::kIntProduct,
+                .integer = 16},
+    RecipeCheck{.key = "temporal_downsample_factors",
+                .kind = RecipeCheck::Kind::kIntProduct,
+                .integer = 4},
+};
 const StageRecipe kVaeRecipe{.name = "vae",
                              .role = StageRole::kVae,
                              .stream_width = kVaeZ,
@@ -945,7 +960,8 @@ const StageRecipe kVaeRecipe{.name = "vae",
                              .host_ports = kVaeHostPorts,
                              .steps = kVaeSteps,
                              .exports = kVaeExports,
-                             .expected_outputs = kVaeOutputs};
+                             .expected_outputs = kVaeOutputs,
+                             .checks = kVaeChecks};
 
 // ============================================================================
 // 2b. AutoencoderKLMiniMaxH3 Causal3D CNN Encoder stage recipe (single-frame)
@@ -1191,7 +1207,8 @@ const StageRecipe kVaeEncoderRecipe{.name = "vae_encoder",
                                     .primary_input = kVaeEncoderPrimary,
                                     .steps = kVaeEncoderSteps,
                                     .exports = kVaeEncoderExports,
-                                    .expected_outputs = kVaeEncoderOutputs};
+                                    .expected_outputs = kVaeEncoderOutputs,
+                                    .checks = kVaeChecks};
 
 constexpr std::array<std::string_view, 2> kVaeEncoderIgnoredPrefixes{
     "decoder.",

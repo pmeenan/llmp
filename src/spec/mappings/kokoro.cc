@@ -227,6 +227,42 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"istftnet.upsample_initial_channel", "istftnet initial channel"},
 };
 
+constexpr std::array<std::int64_t, 2> kIstftUpsampleRates{10, 6};
+constexpr std::array<std::int64_t, 2> kIstftUpsampleKernels{20, 12};
+constexpr std::array<std::int64_t, 3> kIstftResblockKernels{3, 7, 11};
+constexpr std::array kKokoroChecks{
+    RecipeCheck{.key = "dim_in", .kind = RecipeCheck::Kind::kInt, .integer = 64},
+    RecipeCheck{.key = "hidden_dim", .kind = RecipeCheck::Kind::kInt, .integer = 512},
+    RecipeCheck{.key = "max_dur", .kind = RecipeCheck::Kind::kInt, .integer = 50},
+    RecipeCheck{.key = "n_layer", .kind = RecipeCheck::Kind::kInt, .integer = 3},
+    RecipeCheck{.key = "n_token", .kind = RecipeCheck::Kind::kInt, .integer = 178},
+    RecipeCheck{.key = "style_dim", .kind = RecipeCheck::Kind::kInt, .integer = 128},
+    RecipeCheck{.key = "text_encoder_kernel_size", .kind = RecipeCheck::Kind::kInt, .integer = 5},
+    RecipeCheck{.key = "plbert.hidden_size", .kind = RecipeCheck::Kind::kInt, .integer = 768},
+    RecipeCheck{
+        .key = "plbert.num_attention_heads", .kind = RecipeCheck::Kind::kInt, .integer = 12},
+    RecipeCheck{
+        .key = "plbert.intermediate_size", .kind = RecipeCheck::Kind::kInt, .integer = 2048},
+    RecipeCheck{
+        .key = "plbert.max_position_embeddings", .kind = RecipeCheck::Kind::kInt, .integer = 512},
+    RecipeCheck{.key = "plbert.num_hidden_layers", .kind = RecipeCheck::Kind::kInt, .integer = 12},
+    RecipeCheck{
+        .key = "istftnet.gen_istft_hop_size", .kind = RecipeCheck::Kind::kInt, .integer = 5},
+    RecipeCheck{.key = "istftnet.gen_istft_n_fft", .kind = RecipeCheck::Kind::kInt, .integer = 20},
+    RecipeCheck{.key = "istftnet.upsample_initial_channel",
+                .kind = RecipeCheck::Kind::kInt,
+                .integer = 512},
+    RecipeCheck{.key = "istftnet.upsample_rates",
+                .kind = RecipeCheck::Kind::kInts,
+                .ints = kIstftUpsampleRates},
+    RecipeCheck{.key = "istftnet.upsample_kernel_sizes",
+                .kind = RecipeCheck::Kind::kInts,
+                .ints = kIstftUpsampleKernels},
+    RecipeCheck{.key = "istftnet.resblock_kernel_sizes",
+                .kind = RecipeCheck::Kind::kInts,
+                .ints = kIstftResblockKernels},
+};
+
 // ============================================================ Stage 0: Predictor
 
 const Mapping& BuildPredictor() {
@@ -423,7 +459,8 @@ const Mapping& BuildPredictor() {
                                    .primary_input = kPrimary,
                                    .host_ports = a.ports,
                                    .steps = a.steps,
-                                   .expected_outputs = a.outputs};
+                                   .expected_outputs = a.outputs,
+                                   .checks = kKokoroChecks};
   static constexpr std::array<std::string_view, 2> kIgnoredTensors{
       "bert.module.pooler.weight", "bert.module.pooler.bias"};
   static constexpr std::array<std::string_view, 7> kIgnoredPrefixes{
@@ -552,7 +589,8 @@ const Mapping& BuildAcoustic() {
                                    .primary_input = kPrimary,
                                    .host_ports = a.ports,
                                    .steps = a.steps,
-                                   .expected_outputs = a.outputs};
+                                   .expected_outputs = a.outputs,
+                                   .checks = kKokoroChecks};
   static constexpr std::array<std::string_view, 8> kIgnoredPrefixes{
       "bert.",
       "bert_encoder.",
@@ -599,7 +637,8 @@ const Mapping& BuildSource() {
                                    .stream_width = I(9),
                                    .primary_input = kPrimary,
                                    .steps = a.steps,
-                                   .expected_outputs = a.outputs};
+                                   .expected_outputs = a.outputs,
+                                   .checks = kKokoroChecks};
   static constexpr std::array<std::string_view, 14> kIgnoredPrefixes{
       "bert.",
       "bert_encoder.",
@@ -753,7 +792,8 @@ const Mapping& BuildGenerator() {
                                    .primary_input = kPrimary,
                                    .host_ports = a.ports,
                                    .steps = a.steps,
-                                   .expected_outputs = a.outputs};
+                                   .expected_outputs = a.outputs,
+                                   .checks = kKokoroChecks};
   static constexpr std::array<std::string_view, 11> kIgnoredPrefixes{
       "bert.",
       "bert_encoder.",

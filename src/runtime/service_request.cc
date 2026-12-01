@@ -396,7 +396,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   // The projection a structured conversation needs, charged at its bound and
   // checked against it (chat::ProjectContent).
   MemoryCharge projected;
-  if (structured || chat::HasStructuredContent(conversation)) {
+  if (structured || chat::HasStructuredContent(conversation, /*extract_gemma_native_calls=*/true)) {
     const std::uint64_t bound = chat::ProjectionStorageBytes(conversation);
     if (bound > std::numeric_limits<std::size_t>::max() || !projected.Add(memory, bound))
       return std::unexpected(api::MemoryRefusal(memory, bound, "projecting the conversation"));

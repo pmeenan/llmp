@@ -191,6 +191,13 @@ const std::array kConnHostPorts{
 const std::array kConnOutputs{RecipeSpatialShape{
     .width = kOne, .height = kConnQueryRows, .channels = kConnWidth, .images = kOne}};
 const std::array kConnExports{Link("conn.out")};
+constexpr std::array<std::string_view, 1> kConnLayerPattern{"full_attention"};
+constexpr std::array kConnChecks{
+    RecipeCheck{.key = "use_sliding_window", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "layer_types",
+                .kind = RecipeCheck::Kind::kRepeatingStrings,
+                .strings = kConnLayerPattern},
+};
 const StageRecipe kConnectorRecipe{.name = "connector",
                                    .role = StageRole::kTextEncoder,
                                    .stream_width = kConnWidth,
@@ -198,7 +205,8 @@ const StageRecipe kConnectorRecipe{.name = "connector",
                                    .host_ports = kConnHostPorts,
                                    .steps = kConnSteps,
                                    .exports = kConnExports,
-                                   .expected_outputs = kConnOutputs};
+                                   .expected_outputs = kConnOutputs,
+                                   .checks = kConnChecks};
 
 constexpr std::array<std::string_view, 1> kConnectorIgnored{"model.embed_tokens.weight"};
 constexpr std::array<std::string_view, 2> kConnectorNullKeys{"rope_scaling", "sliding_window"};
@@ -542,6 +550,12 @@ const std::array kMllmOutputs{
                        .images = kOne},
     RecipeSpatialShape{
         .width = kOne, .height = kConnQueryRows, .channels = kMllmWidth, .images = kOne}};
+constexpr std::array kMllmChecks{
+    RecipeCheck{
+        .key = "llm_config.num_shared_experts", .kind = RecipeCheck::Kind::kInt, .integer = 1},
+    RecipeCheck{
+        .key = "llm_config.score_function", .kind = RecipeCheck::Kind::kString, .text = "sigmoid"},
+};
 const StageRecipe kMllmRecipe{.name = "mllm",
                               .role = StageRole::kTextEncoder,
                               .stream_width = kMllmWidth,
@@ -549,7 +563,8 @@ const StageRecipe kMllmRecipe{.name = "mllm",
                               .host_ports = kMllmHostPorts,
                               .steps = kMllmSteps,
                               .exports = kMllmExports,
-                              .expected_outputs = kMllmOutputs};
+                              .expected_outputs = kMllmOutputs,
+                              .checks = kMllmChecks};
 
 constexpr std::array<std::string_view, 3> kMllmIgnored{
     "model.lm_head.weight", "model.model.layers.{layer}.mlp.audio_gate.weight",
@@ -637,6 +652,12 @@ const std::array kMlpOutputs{
         .width = kOne, .height = kConnQueryRows, .channels = kMlpConnWidth, .images = kOne},
     RecipeSpatialShape{
         .width = kOne, .height = kConnQueryRows, .channels = kMlpCapInDim, .images = kOne}};
+constexpr std::array<std::int64_t, 3> kMlpTapLayers{5, 12, 20};
+constexpr std::array kMlpChecks{
+    RecipeCheck{.key = "selected_hidden_states_layers",
+                .kind = RecipeCheck::Kind::kInts,
+                .ints = kMlpTapLayers},
+};
 const StageRecipe kMlpRecipe{.name = "mlp",
                              .role = StageRole::kTextEncoder,
                              .stream_width = kMlpMllmWidth,
@@ -644,7 +665,8 @@ const StageRecipe kMlpRecipe{.name = "mlp",
                              .host_ports = kMlpHostPorts,
                              .steps = kMlpSteps,
                              .exports = kMlpExports,
-                             .expected_outputs = kMlpOutputs};
+                             .expected_outputs = kMlpOutputs,
+                             .checks = kMlpChecks};
 
 constexpr std::array kMlpAuxiliary{
     AuxiliaryNamespace{"img_gen_scales", "16x16 query scale (256 queries), read via family"},

@@ -681,8 +681,9 @@ struct Gemma4Variant {
 
 std::expected<Rendered, Error> RenderGemma4Variant(const Conversation& c,
                                                    const Gemma4Variant& variant) {
-  if (HasStructuredContent(c)) {
-    auto projected = ProjectContent(c);
+  if (HasStructuredContent(c, /*extract_gemma_native_calls=*/true)) {
+    auto projected = ProjectContent(c, /*supports_tools=*/true, /*media=*/false, /*audio=*/false,
+                                    /*mixed=*/false, /*extract_gemma_native_calls=*/true);
     if (!projected) {
       return std::unexpected(projected.error());
     }
@@ -967,7 +968,8 @@ std::expected<Rendered, Error> RenderGemma4April(const Conversation& c) {
 }
 
 bool GemmaToolCallsHaveTypedResponses(const Conversation& c) {
-  auto projected = ProjectContent(c);
+  auto projected = ProjectContent(c, /*supports_tools=*/true, /*media=*/false, /*audio=*/false,
+                                  /*mixed=*/false, /*extract_gemma_native_calls=*/true);
   if (!projected) {
     return false;
   }

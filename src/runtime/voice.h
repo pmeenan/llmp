@@ -30,8 +30,8 @@
 //   or serializes itself). Two concurrent requests for the same reference
 //   each compute it; the first to finish is cached, the other returns the
 //   cached voice. The cache has no count cap (D-102): its entries' bytes
-//   are reported and Trim drops the least recently used for the reclaim
-//   order (P6a wires bytes() and Trim into it).
+//   are reported by bytes() and reclaimed via Trim() through
+//   EngineSpeech::ReclaimCandidates / EngineSpeech::Reclaim.
 
 #ifndef LLMP_RUNTIME_VOICE_H_
 #define LLMP_RUNTIME_VOICE_H_

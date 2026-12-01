@@ -1560,6 +1560,7 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
         return Bad("num_inference_steps must be between 1 and 200", "num_inference_steps");
       }
       request.num_inference_steps = static_cast<std::uint32_t>(*val);
+      request.num_inference_steps_set = true;
     } else if (key == "guidance_scale") {
       auto val = v.float64();
       if (!val || !std::isfinite(*val) || *val < 0.0) {

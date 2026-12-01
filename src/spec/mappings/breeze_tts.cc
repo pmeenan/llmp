@@ -971,13 +971,34 @@ const RecipeSpatialOperand kPrimary{
     .encoding = format::Encoding::kI32};
 const std::array kOutputs{RecipeSpatialShape{
     .width = kInitTokens, .height = kOne, .channels = kOutWidth, .images = kOne}};
+constexpr std::array<std::string_view, 6> kTeLayerPattern{
+    "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "sliding_attention", "full_attention",
+};
+constexpr std::array kTeChecks{
+    RecipeCheck{.key = "text_encoder_config.layer_types",
+                .kind = RecipeCheck::Kind::kRepeatingStrings,
+                .strings = kTeLayerPattern},
+    RecipeCheck{.key = "text_encoder_config.use_bidirectional_attention",
+                .kind = RecipeCheck::Kind::kBool,
+                .flag = true},
+    RecipeCheck{.key = "text_encoder_config.rope_parameters.full_attention.rope_type",
+                .kind = RecipeCheck::Kind::kString,
+                .text = "linear"},
+    RecipeCheck{.key = "text_encoder_config.rope_parameters.sliding_attention.rope_type",
+                .kind = RecipeCheck::Kind::kString,
+                .text = "default"},
+    RecipeCheck{
+        .key = "text_encoder_proj_type", .kind = RecipeCheck::Kind::kString, .text = "linear"},
+};
 const StageRecipe kRecipe{.name = "text_encoder",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
                           .stream_width = kOne,
                           .primary_input = kPrimary,
                           .steps = kSteps,
-                          .expected_outputs = kOutputs};
+                          .expected_outputs = kOutputs,
+                          .checks = kTeChecks};
 
 constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"architectures", kBookkeeping},

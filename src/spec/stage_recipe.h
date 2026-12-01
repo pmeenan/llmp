@@ -137,6 +137,31 @@ struct RecipeStep {
   const RecipeIf* branch = nullptr;
 };
 
+// An optional config-key constant check evaluated at stage-recipe preflight:
+// when `key` is present in source metadata, its value must match the recipe's
+// hard-coded constant; otherwise import refuses cleanly.
+struct RecipeCheck {
+  enum class Kind : std::uint8_t {
+    kInt,
+    kReal,
+    kBool,
+    kString,
+    kInts,
+    kStrings,
+    kRepeatingStrings,
+    kIntProduct,
+  };
+  std::string_view key{};
+  Kind kind = Kind::kInt;
+  std::int64_t integer = 0;
+  double real = 0.0;
+  bool flag = false;
+  std::string_view text{};
+  std::span<const std::int64_t> ints{};
+  std::span<const std::string_view> strings{};
+  bool optional = true;
+};
+
 struct StageRecipe {
   std::string_view name{};
   StageRole role = StageRole::kVae;
@@ -148,6 +173,7 @@ struct StageRecipe {
   std::span<const RecipeRef> exports{};
   // If exports are empty, this describes the final component output.
   std::span<const RecipeSpatialShape> expected_outputs{};
+  std::span<const RecipeCheck> checks{};
 };
 // NOLINTEND(readability-redundant-member-init)
 

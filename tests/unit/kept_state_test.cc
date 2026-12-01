@@ -1223,7 +1223,7 @@ std::string Sealed(std::string body) {
 TEST(KeptRecordStages, AStageRecordReadsBackAsWritten) {
   const kept::Record r = SampleStages();
   const std::string text = kept::Encode(r);
-  EXPECT_NE(text.find(R"("version":2,)"), std::string::npos);
+  EXPECT_NE(text.find(R"("version":3,)"), std::string::npos);
   EXPECT_NE(text.find(R"("stages":[{"file":"slot-2.state",)"), std::string::npos);
   EXPECT_NE(text.find(R"({"file":"slot-2.stage-2.state",)"), std::string::npos);
   EXPECT_EQ(text.find(R"("regions")"), std::string::npos);
@@ -1248,15 +1248,26 @@ TEST(KeptRecordStages, AnotherVersionIsRefused) {
   other.version = 1;
   auto refused = kept::Check(stages, other);
   ASSERT_FALSE(refused.has_value());
-  EXPECT_NE(refused.error().find("format version 2"), std::string::npos) << refused.error();
-  // A third version, sealed as a writer of it would: refused unread.
+  EXPECT_NE(refused.error().find("format version 3"), std::string::npos) << refused.error();
+  // A future version, sealed as a writer of it would: refused unread.
   std::string body = Unsealed(kept::Encode(stages));
-  const auto at = body.find(R"("version":2)");
+  const auto at = body.find(R"("version":3)");
   ASSERT_NE(at, std::string::npos);
-  body[at + 10] = '3';
-  auto third = kept::Decode(Sealed(body));
-  ASSERT_FALSE(third.has_value());
-  EXPECT_NE(third.error().find("version"), std::string::npos) << third.error();
+  body[at + 10] = '4';
+  auto fourth = kept::Decode(Sealed(body));
+  ASSERT_FALSE(fourth.has_value());
+  EXPECT_NE(fourth.error().find("version"), std::string::npos) << fourth.error();
+  // A pre-XXH3 version 2 record with a 64-hex SHA-256 digest suffix: refused
+  // cleanly with a version-mismatch error rather than a misleading digest error.
+  std::string v2_body = Unsealed(kept::Encode(stages));
+  const auto v2_at = v2_body.find(R"("version":3)");
+  ASSERT_NE(v2_at, std::string::npos);
+  v2_body[v2_at + 10] = '2';
+  v2_body.pop_back();
+  v2_body += R"(,"digest":")" + std::string(64, 'a') + R"("})";
+  auto v2_refused = kept::Decode(v2_body);
+  ASSERT_FALSE(v2_refused.has_value());
+  EXPECT_NE(v2_refused.error().find("version"), std::string::npos) << v2_refused.error();
 }
 
 // A stage record naming another slot's or stage's file, holding another
@@ -1561,7 +1572,7 @@ TEST(KeptRecord, VersionOneIsNoLongerRead) {
   ASSERT_FALSE(old.has_value());
   EXPECT_NE(old.error().find("version"), std::string::npos) << old.error();
   EXPECT_FALSE(kept::Decode(Forged(text, R"("regions":)", R"("stages":)")).has_value());
-  EXPECT_FALSE(kept::Decode(Forged(text, R"("version":1,)", R"("version":2,)")).has_value());
+  EXPECT_FALSE(kept::Decode(Forged(text, R"("version":1,)", R"("version":3,)")).has_value());
   EXPECT_EQ(kept::Record{}.version, kept::kVersion);
 }
 
@@ -1571,11 +1582,12 @@ TEST(KeptRecordStages, ACraftedStageRecordIsRefused) {
   // The reader: the version a number it reads, the stages an array of
   // exactly-shaped objects, no field of version 1's.
   for (const auto& [from, to] : std::vector<std::pair<std::string_view, std::string_view>>{
-           {R"("version":2,)", R"("version":"2",)"},
-           {R"("version":2,)", R"("version":2.0,)"},
-           {R"("version":2,)", R"("version":-2,)"},
-           {R"("version":2,)", R"("version":0,)"},
-           {R"("version":2,)", R"("version":4294967298,)"},
+           {R"("version":3,)", R"("version":"3",)"},
+           {R"("version":3,)", R"("version":3.0,)"},
+           {R"("version":3,)", R"("version":-3,)"},
+           {R"("version":3,)", R"("version":0,)"},
+           {R"("version":3,)", R"("version":2,)"},
+           {R"("version":3,)", R"("version":4294967299,)"},
            {R"("stages":[)", R"("regions":[8388608],"stages":[)"},
            {R"("stages":[)", R"("file":"slot-2.state","stages":[)"},
            {R"({"file":"slot-2.state","device":66306,)",

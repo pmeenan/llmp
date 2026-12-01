@@ -1410,6 +1410,31 @@ std::vector<SpatialInput> DecisionPortShapes(const DecisionGeometry& geometry, s
   return out;
 }
 
+std::expected<std::uint64_t, std::string> DecisionInputBytes(const DecisionGeometry& g) {
+  const std::uint64_t t = g.rows;
+  const std::uint64_t q = g.questions;
+  const std::uint64_t o = g.options;
+  const std::uint64_t l = g.tokens;
+  std::uint64_t s = 0;
+  if (__builtin_add_overflow(q, o, &s) || __builtin_add_overflow(s, std::uint64_t{1}, &s))
+    return std::unexpected("decision pool geometry overflows");
+  std::uint64_t total = 0;
+  const auto add_mul = [&](std::uint64_t a, std::uint64_t b, std::uint64_t elem) -> bool {
+    std::uint64_t prod = 0;
+    std::uint64_t bytes = 0;
+    if (__builtin_mul_overflow(a, b, &prod) || __builtin_mul_overflow(prod, elem, &bytes) ||
+        __builtin_add_overflow(total, bytes, &total))
+      return false;
+    return true;
+  };
+  if (!add_mul(t, s, sizeof(float)) || !add_mul(l, o, sizeof(float)) ||
+      !add_mul(t, 1, sizeof(float)) || !add_mul(q, 1, sizeof(float)) ||
+      !add_mul(o, q, sizeof(float)) || !add_mul(l, 1, sizeof(std::int32_t)) ||
+      !add_mul(o, 1, sizeof(std::int32_t)) || !add_mul(q, 1, sizeof(std::int32_t)))
+    return std::unexpected("decision pool byte size overflows");
+  return total;
+}
+
 std::expected<DecisionInputs, std::string> MakeDecisionInputs(
     std::span<const std::int32_t> prompt, std::span<const DecisionQuestion> questions,
     const DecisionGeometry& g, std::uint8_t owner) {
@@ -1417,6 +1442,7 @@ std::expected<DecisionInputs, std::string> MakeDecisionInputs(
   if (!need) return std::unexpected(need.error());
   if (prompt.size() > UINT32_MAX || !g.Holds(*need))
     return std::unexpected("a decision geometry smaller than its record");
+  if (auto bytes = DecisionInputBytes(g); !bytes) return std::unexpected(bytes.error());
   const std::uint64_t t = g.rows;
   const std::uint64_t q = g.questions;
   const std::uint64_t o = g.options;

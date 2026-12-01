@@ -52,6 +52,10 @@ struct DecisionGeometry {
 std::expected<DecisionGeometry, std::string> DecisionNeeds(
     std::uint32_t prompt_rows, std::span<const DecisionQuestion> questions);
 
+// Total host bytes of one owner's decision head input ports (including the
+// t*(q+o+1) and l*o pools), or an error if the byte count overflows.
+std::expected<std::uint64_t, std::string> DecisionInputBytes(const DecisionGeometry& geometry);
+
 // The ports of one owner (`owner`) of geometry `geometry` (which holds the
 // record's needs): their shapes and encodings in slot order, and each
 // port's exact bytes.

@@ -800,7 +800,7 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
   const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
   };
-  auto decided = decision->Decide(batch, records, go_on);
+  auto decided = decision->Decide(batch, records, go_on, &server_.request_memory());
   // The token stage's encoder refused for room (P1c: a record's images; its
   // page-in or a new geometry's install): the node's reclaim order frees
   // what it fell short and the batch runs again, as the chat route's
@@ -813,7 +813,7 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
          first = false) {
       const std::uint64_t needed = vision->encoder_bytes();
       if (server_.RelieveRefusedState(needed, kEncoderRefused) < needed) break;
-      decided = decision->Decide(batch, records, go_on);
+      decided = decision->Decide(batch, records, go_on, &server_.request_memory());
     }
   if (!decided) {
     std::optional<api::Error> hung;
@@ -2014,10 +2014,15 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     }
   } abandon{*video};
 
+  const bool explicit_steps =
+      request.num_inference_steps_set || request.num_inference_steps != 30U;
+  constexpr std::uint32_t kDefaultComponentVideoSteps = 8U;
+  const std::uint32_t effective_steps =
+      explicit_steps ? request.num_inference_steps : kDefaultComponentVideoSteps;
   ImageInput input{.prompt = request.prompt,
                    .width = request.adjusted_width,
                    .height = request.adjusted_height,
-                   .steps = request.num_inference_steps,
+                   .steps = explicit_steps ? request.num_inference_steps : 0U,
                    .num_frames = request.num_frames,
                    .fps = fps,
                    .seed = seed,
@@ -2046,8 +2051,7 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
   const auto step_scale = static_cast<std::uint32_t>(
       std::clamp<std::uint64_t>(video_pixels / (256ULL * 256ULL), 1ULL, UINT32_MAX));
   const auto step_total = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-      std::uint64_t{std::max<std::uint32_t>(1U, request.num_inference_steps)} * step_scale,
-      UINT32_MAX));
+      std::uint64_t{std::max<std::uint32_t>(1U, effective_steps)} * step_scale, UINT32_MAX));
   if (!exchange.Admit({.prompt_tokens = prompt_work,
                        .max_tokens = step_total,
                        .swap_bytes = swap_bytes,

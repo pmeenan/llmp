@@ -516,6 +516,18 @@ std::expected<Record, std::string> Decode(std::string_view text, RequestMemory* 
   if (text.size() < kSuffixBytes + 2 ||
       text.substr(text.size() - kSuffixBytes, kDigestKey.size()) != kDigestKey ||
       !text.ends_with("\"}")) {
+    // A pre-XXH3 record (e.g. version 2 with a 64-hex SHA-256 digest suffix)
+    // does not match the 32-hex XXH3-128 suffix; surface a version-mismatch
+    // refusal cleanly when the JSON parses and names another version.
+    json::Limits limits;
+    limits.max_bytes = kMostRecordBytes;
+    limits.max_depth = 8;
+    if (auto parsed = json::Parse(text, limits); parsed && parsed->root().is_object()) {
+      const auto version = Get<std::uint32_t>(At(parsed->root(), "version"), "its version");
+      if (!version || *version != kVersion) {
+        return Bad(std::format("its version is not {}, the one this build reads", kVersion));
+      }
+    }
     return Bad("it does not end with its digest");
   }
   const auto digest = ParseDigest(text.substr(text.size() - 34, 32));

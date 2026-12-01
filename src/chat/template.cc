@@ -464,7 +464,8 @@ Verdict Probe(const Template& native, const jinja::Template& program, const Toke
               const Conversation& c, jinja::Usage& spent) {
   // A conversation the native boundary cannot project says nothing of the
   // template: no evidence either way.
-  auto projected = ProjectContent(c, native.supports_tools);
+  auto projected = ProjectContent(c, native.supports_tools, /*media=*/false, /*audio=*/false,
+                                  /*mixed=*/false, native.tool_calls == &GemmaToolCalls());
   if (!projected) return Verdict::kSkip;
   const auto& resolved = *projected;
   const auto mine = native.render(resolved);
@@ -1273,11 +1274,13 @@ std::expected<Rendered, Error> ExpandStructuredMedia(Rendered in,
 std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversation,
                                                     const std::optional<jinja::CivilTime>& now,
                                                     const std::function<bool()>* cancelled) const {
-  if (HasStructuredContent(conversation)) {
+  const bool extract_gemma_native_calls = (tool_calls() == &GemmaToolCalls());
+  if (HasStructuredContent(conversation, extract_gemma_native_calls)) {
     auto projected = ProjectContent(conversation, native_ == nullptr || native_->supports_tools,
                                     conversation.media != nullptr,
                                     conversation.media != nullptr && conversation.media->audio,
-                                    conversation.media != nullptr && conversation.media->mixed);
+                                    conversation.media != nullptr && conversation.media->mixed,
+                                    extract_gemma_native_calls);
     if (!projected) {
       return std::unexpected(projected.error());
     }

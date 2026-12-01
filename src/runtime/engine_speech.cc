@@ -2155,4 +2155,31 @@ std::expected<std::vector<std::vector<float>>, std::string> EngineSpeech::Synthe
   return outputs;
 }
 
+namespace {
+constexpr std::uint64_t kVoiceCacheCandidate = std::uint64_t{1} << 61U;
+}  // namespace
+
+void EngineSpeech::ReclaimCandidates(std::uint32_t owner, bool running,
+                                     std::vector<memory::ReclaimCandidate>& out) {
+  const auto first = out.size();
+  EnginePipeline::ReclaimCandidates(owner, running, out);
+  std::size_t kept = first;
+  for (std::size_t i = first; i < out.size(); ++i) {
+    if (out[i].id != kVoiceCacheCandidate) out[kept++] = out[i];
+  }
+  out.resize(kept);
+  if (const std::uint64_t voice_bytes = voices_.bytes(); voice_bytes > 0) {
+    out.push_back({.kind = memory::ReclaimKind::kTokenHistory,
+                   .owner = owner,
+                   .id = kVoiceCacheCandidate,
+                   .bytes = voice_bytes,
+                   .running = running});
+  }
+}
+
+std::uint64_t EngineSpeech::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
+  if (id == kVoiceCacheCandidate) return voices_.Trim(0);
+  return EnginePipeline::Reclaim(kind, id);
+}
+
 }  // namespace llmp::runtime

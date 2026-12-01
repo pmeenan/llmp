@@ -455,6 +455,7 @@ struct VideoJobRequest {
   std::uint32_t num_frames = 81;
   std::uint32_t fps = 24;
   std::uint32_t num_inference_steps = 30;
+  bool num_inference_steps_set = false;
   float guidance_scale = 6.0f;
   std::optional<std::uint64_t> seed;
   std::vector<std::string> ignored;

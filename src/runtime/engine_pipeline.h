@@ -677,12 +677,13 @@ class EngineDecision final : public EnginePipeline {
   // `prepared[i]` is `requests[i]`'s.
   std::expected<std::vector<api::SystemOneResult>, api::Error> Decide(
       std::span<const api::SystemOneRequest* const> requests,
-      std::span<const Prepared* const> prepared, const std::function<bool()>& go_on = {});
+      std::span<const Prepared* const> prepared, const std::function<bool()>& go_on = {},
+      RequestMemory* memory = nullptr);
   // Every request prepared, then decided; any member's refusal is the
   // batch's (a single request's path, and the adapter's tests).
   std::expected<std::vector<api::SystemOneResult>, api::Error> Decide(
       std::span<const api::SystemOneRequest* const> requests,
-      const std::function<bool()>& go_on = {});
+      const std::function<bool()>& go_on = {}, RequestMemory* memory = nullptr);
   // The installed head geometry (for its tests).
   const std::vector<components::DecisionGeometry>& head_geometry() const { return geometry_; }
 
@@ -710,6 +711,9 @@ class EngineSpeech final : public EnginePipeline {
   VoiceCache& voices() { return voices_; }
   const VoiceCache& voices() const { return voices_; }
   Status Setup() override;
+  void ReclaimCandidates(std::uint32_t owner, bool running,
+                         std::vector<memory::ReclaimCandidate>& out) override;
+  std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id) override;
   // Whether the route is served (the talker's controls read and a codec
   // after its frame loop); `why_not` names what is missing otherwise.
   bool serves() const { return serves_; }

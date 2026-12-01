@@ -1288,11 +1288,95 @@ std::expected<StageRecipePreflight, std::string> Count(const StageRecipe& recipe
 
 }  // namespace
 
+Status VerifyChecks(const spec::StageRecipe& recipe, std::span<const MetaEntry> source_values) {
+  for (const auto& c : recipe.checks) {
+    const auto it = std::ranges::find(source_values, c.key, &MetaEntry::key);
+    if (it == source_values.end() || std::holds_alternative<std::monostate>(it->value) ||
+        std::holds_alternative<std::nullptr_t>(it->value)) {
+      if (c.optional) continue;
+      return Bad(std::format("missing required config key '{}'", c.key));
+    }
+    bool ok = false;
+    switch (c.kind) {
+      case spec::RecipeCheck::Kind::kInt: {
+        const auto* v = std::get_if<std::int64_t>(&it->value);
+        ok = v != nullptr && *v == c.integer;
+        break;
+      }
+      case spec::RecipeCheck::Kind::kReal: {
+        if (const auto* r = std::get_if<double>(&it->value)) {
+          ok = std::isfinite(*r) &&
+               std::abs(*r - c.real) <= 1e-12 * std::max(1.0, std::abs(c.real));
+        } else if (const auto* i = std::get_if<std::int64_t>(&it->value)) {
+          ok = std::abs(static_cast<double>(*i) - c.real) <=
+               1e-12 * std::max(1.0, std::abs(c.real));
+        }
+        break;
+      }
+      case spec::RecipeCheck::Kind::kBool: {
+        const auto* b = std::get_if<bool>(&it->value);
+        ok = b != nullptr && *b == c.flag;
+        break;
+      }
+      case spec::RecipeCheck::Kind::kString: {
+        const auto* s = std::get_if<std::string>(&it->value);
+        ok = s != nullptr && *s == c.text;
+        break;
+      }
+      case spec::RecipeCheck::Kind::kInts: {
+        const auto* arr = std::get_if<std::vector<std::int64_t>>(&it->value);
+        ok = arr != nullptr && std::ranges::equal(*arr, c.ints);
+        break;
+      }
+      case spec::RecipeCheck::Kind::kStrings: {
+        const auto* arr = std::get_if<std::vector<std::string>>(&it->value);
+        ok = arr != nullptr && arr->size() == c.strings.size() &&
+             std::ranges::equal(*arr, c.strings);
+        break;
+      }
+      case spec::RecipeCheck::Kind::kRepeatingStrings: {
+        const auto* arr = std::get_if<std::vector<std::string>>(&it->value);
+        if (arr != nullptr && !c.strings.empty()) {
+          ok = true;
+          for (std::size_t i = 0; i < arr->size(); ++i) {
+            if ((*arr)[i] != c.strings[i % c.strings.size()]) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        break;
+      }
+      case spec::RecipeCheck::Kind::kIntProduct: {
+        const auto* arr = std::get_if<std::vector<std::int64_t>>(&it->value);
+        if (arr != nullptr && !arr->empty()) {
+          std::int64_t prod = 1;
+          ok = true;
+          for (const std::int64_t v : *arr) {
+            if (v <= 0 || __builtin_mul_overflow(prod, v, &prod)) {
+              ok = false;
+              break;
+            }
+          }
+          ok = ok && prod == c.integer;
+        }
+        break;
+      }
+    }
+    if (!ok) {
+      return Bad(std::format("config key '{}' does not match recipe constant", c.key));
+    }
+  }
+  return {};
+}
+
 std::expected<StageRecipePreflight, std::string> PreflightStageRecipe(
     const spec::StageRecipe& recipe, const spec::ModelSpec& family, std::uint64_t metadata_bytes,
     std::span<const MetaEntry> source_values, std::span<const Tensor> source_tensors,
     std::string_view source_container) {
   if (metadata_bytes == 0) return Bad("stage recipe header or prepaid metadata bound is invalid");
+  if (auto checked = VerifyChecks(recipe, source_values); !checked)
+    return std::unexpected(checked.error());
   std::uint64_t index_bytes = 0;
   if (__builtin_mul_overflow(static_cast<std::uint64_t>(source_tensors.size()),
                              std::uint64_t{sizeof(const Tensor*)}, &index_bytes) ||

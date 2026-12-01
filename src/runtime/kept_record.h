@@ -5,12 +5,12 @@
 // across-a-restart): what lets a new process adopt a request slot's
 // conversation that the one before it spilled, instead of prefilling it
 // again. A durable on-disk format, refused whole unless every field
-// validates: version 2 (the shared runner's, D-112), one spill file a stage
-// (the target, then each drafter: a region each), `slot-<N>.state` for the
-// target and `slot-<N>.stage-<S>.state` for stage S. Version 1 (the
-// retired M3 runners' one spill file a slot) is no longer read: a record of
-// it is refused and discarded, never migrated (engine-components.md,
-// "Execution").
+// validates: version 3 (the shared runner's, D-112, with XXH3-128 checksums),
+// one spill file a stage (the target, then each drafter: a region each),
+// `slot-<N>.state` for the target and `slot-<N>.stage-<S>.state` for stage S.
+// Version 1 (the retired M3 runners' one spill file a slot) and version 2
+// (SHA-256 digests) are no longer read: a record of either is refused and
+// discarded, never migrated (engine-components.md, "Execution").
 //
 // One record a request slot, `slot-<N>.record` beside the slot's spill
 // files and its turn checkpoints' files (`slot-<N>.turn-<K>.state`), in
@@ -18,10 +18,11 @@
 // (`conversations/<artifact>/`, created 0700; every file created 0600,
 // D-014; ones found are used, D-105 as amended). It is
 // strict JSON, written whole and atomically (a temporary file renamed over
-// it), and ends with the XXH3-128 of everything before it, so a record cut
-// short or edited is refused:
+// it), and ends with the XXH3-128 checksum of everything before it (a fast
+// non-cryptographic corruption/consistency checksum, not a cryptographic MAC),
+// so a record cut short or corrupted is refused:
 //
-//   {"format":"llmp-kept-conversation","version":2,
+//   {"format":"llmp-kept-conversation","version":3,
 //    "build":B,"artifact":A,"drafter":D,"layout":L,"slot":N,
 //    "stages":[{"file":F,"device":N,"inode":N,"generation":N|null,
 //      "file_bytes":N},...],
@@ -80,10 +81,11 @@ class MemoryCharge;
 namespace llmp::runtime::kept {
 
 inline constexpr std::string_view kFormat = "llmp-kept-conversation";
-// One spill file a stage (the shared runner's, D-112): the version this
-// build writes and reads (version 1, one file a slot, retired with the M3
-// runners, is refused).
-inline constexpr std::uint32_t kStageFilesVersion = 2;
+// One spill file a stage (the shared runner's, D-112) with XXH3-128 checksums
+// (fast corruption/consistency checks, not a cryptographic MAC): the version
+// this build writes and reads (version 1, one file a slot, and version 2,
+// SHA-256 digests, are refused).
+inline constexpr std::uint32_t kStageFilesVersion = 3;
 inline constexpr std::uint32_t kVersion = kStageFilesVersion;
 // The most stages (spill files) a record names.
 inline constexpr std::size_t kMostStages = 16;

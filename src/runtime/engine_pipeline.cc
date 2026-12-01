@@ -812,7 +812,8 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
                        EnginePipelineTyped& out) {
   // Recent geometries' graphs (LRU), so switching between a multi-segment
   // pipeline's segments compiles nothing: only the request is made again.
-  constexpr std::size_t kCachedGeometries = 8;
+  // No count cap (Rule 11 / D-102): graphs are retained until the pipeline is
+  // released or reclaimed under memory pressure.
   struct Cache {
     std::vector<std::shared_ptr<TypedGeometryOwner>> held;
     std::shared_ptr<CombinedGeometryOwner> combined;
@@ -831,7 +832,6 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
     void Remember(const std::shared_ptr<TypedGeometryOwner>& owner) {
       if (!owner) return;
       if (Find(owner->layout)) return;
-      if (held.size() >= kCachedGeometries) held.erase(held.begin());
       held.push_back(owner);
     }
   };
@@ -2347,22 +2347,24 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
 }
 
 std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Decide(
-    std::span<const api::SystemOneRequest* const> requests, const std::function<bool()>& go_on) {
+    std::span<const api::SystemOneRequest* const> requests, const std::function<bool()>& go_on,
+    RequestMemory* memory) {
   std::vector<Prepared> prepared;
   for (const auto* request : requests) {
-    auto one = Prepare(*request);
+    auto one = Prepare(*request, memory);
     if (!one) return std::unexpected(one.error());
     prepared.push_back(std::move(*one));
   }
   std::vector<const Prepared*> views;
   views.reserve(prepared.size());
   for (const auto& one : prepared) views.push_back(&one);
-  return Decide(requests, views, go_on);
+  return Decide(requests, views, go_on, memory);
 }
 
 std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Decide(
     std::span<const api::SystemOneRequest* const> requests,
-    std::span<const Prepared* const> prepared, const std::function<bool()>& go_on) {
+    std::span<const Prepared* const> prepared, const std::function<bool()>& go_on,
+    RequestMemory* memory) {
   if (requests.empty() || requests.size() > batch_capacity() || prepared.size() != requests.size())
     return std::unexpected(DecisionFailure(500, "a decision batch exceeds the head's owners"));
   std::vector<components::DecisionGeometry> needs;
@@ -2375,24 +2377,48 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Dec
   for (std::size_t i = 0; holds && i < needs.size(); ++i)
     holds = geometry_[i].Holds(needs[i]) &&
             std::uint64_t{geometry_[i].rows} <= 4 * std::uint64_t{RoundUp(needs[i].rows, 256)};
+  std::vector<components::DecisionGeometry> target_geometry = geometry_;
   if (!holds) {
     // Grown from the batch alone when the installed one is too large.
     bool shrink = geometry_.size() == needs.size();
     for (std::size_t i = 0; shrink && i < needs.size(); ++i)
       shrink = std::uint64_t{geometry_[i].rows} > 4 * std::uint64_t{RoundUp(needs[i].rows, 256)};
-    if (shrink) geometry_.clear();
+    if (shrink) target_geometry.clear();
     std::vector<components::DecisionGeometry> grown(needs.size());
     for (std::size_t i = 0; i < needs.size(); ++i) {
-      const auto& before = i < geometry_.size() && geometry_.size() == needs.size()
-                               ? geometry_[i]
+      const auto& before = i < target_geometry.size() && target_geometry.size() == needs.size()
+                               ? target_geometry[i]
                                : components::DecisionGeometry{};
       grown[i] = {.rows = RoundUp(std::max(needs[i].rows, before.rows), 256),
                   .questions = RoundUp(std::max(needs[i].questions, before.questions), 4),
                   .options = RoundUp(std::max(needs[i].options, before.options), 16),
                   .tokens = RoundUp(std::max(needs[i].tokens, before.tokens), 64)};
     }
-    geometry_ = std::move(grown);
+    target_geometry = std::move(grown);
   }
+  // Check and charge the t*(q+o+1) and l*o decision input pools before
+  // allocating them in MakeDecisionInputs.
+  std::uint64_t held_pool_bytes = 0;
+  std::uint64_t max_member_pool_bytes = 0;
+  for (const auto& g : target_geometry) {
+    auto bytes = components::DecisionInputBytes(g);
+    if (!bytes) return std::unexpected(DecisionFailure(400, bytes.error(), "invalid_request"));
+    if (__builtin_add_overflow(held_pool_bytes, *bytes, &held_pool_bytes))
+      return std::unexpected(
+          DecisionFailure(400, "decision head input pools overflow", "invalid_request"));
+    max_member_pool_bytes = std::max(max_member_pool_bytes, *bytes);
+  }
+  std::uint64_t peak_pool_bytes = 0;
+  if (__builtin_add_overflow(held_pool_bytes, max_member_pool_bytes, &peak_pool_bytes))
+    return std::unexpected(
+        DecisionFailure(400, "decision head input pools overflow", "invalid_request"));
+  MemoryCharge pool_charge;
+  if (memory != nullptr && peak_pool_bytes > 0) {
+    if (!pool_charge.Add(*memory, peak_pool_bytes))
+      return std::unexpected(
+          api::MemoryRefusal(*memory, peak_pool_bytes, "decision head input pools"));
+  }
+  geometry_ = std::move(target_geometry);
   std::vector<PipelineInput> inputs(requests.size());
   for (std::size_t i = 0; i < requests.size(); ++i) {
     auto ports = components::MakeDecisionInputs(prepared[i]->record.tokens,

@@ -1949,6 +1949,13 @@ std::expected<ImageRequest, std::string> ComponentLtx25VideoRequest(
     const std::size_t expected_floats = std::size_t{g.width} * g.height * 3U * g.num_frames;
     if (bytes.size() != expected_floats * sizeof(float))
       return Error("LTX-2.5 final decoded video extent differs");
+    std::uint64_t finish_bytes = 0;
+    if (__builtin_add_overflow(static_cast<std::uint64_t>(bytes.size()), g.rgb_bytes,
+                               &finish_bytes))
+      return Error("LTX-2.5 decoded video finish buffer overflows");
+    Paid finish_paid(held->paid.allowance, 0, held->paid.node, held->paid.cap);
+    if (!finish_paid.Add(finish_bytes))
+      return Error("LTX-2.5 decoded video finish buffer exceeds available memory");
     std::vector<float> whcn(expected_floats);
     std::memcpy(whcn.data(), bytes.data(), bytes.size());
     for (float v : whcn) {
@@ -4070,12 +4077,22 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
     ModelSettings& settings) {
   const auto& profile = owner->family->profile;
   settings = owner->settings;
-  if (input.steps) settings.image_steps.value = input.steps;
+  const bool is_video = owner->family->mapping->video;
+  if (is_video) {
+    constexpr auto kLtx25Steps = static_cast<std::uint32_t>(md::kLtx25DistilledSigmas.size());
+    if (input.steps != 0 && input.steps != kLtx25Steps) {
+      return Error(std::format(
+          "LTX-2.5 distilled video pipeline only supports {} inference steps (got {})", kLtx25Steps,
+          input.steps));
+    }
+    settings.image_steps.value = kLtx25Steps;
+  } else if (input.steps) {
+    settings.image_steps.value = input.steps;
+  }
   if ((input.width == 0) != (input.height == 0))
     return Error("image request needs both dimensions or neither");
   const auto width = input.width ? input.width : settings.image_size.value;
   const auto height = input.height ? input.height : settings.image_size.value;
-  const bool is_video = owner->family->mapping->video;
   const std::uint32_t num_frames = (is_video && input.num_frames != 0) ? input.num_frames : 1U;
   const std::uint32_t fps = (is_video && input.fps != 0) ? input.fps : 24U;
   if (!width || !height || width % profile.vae.spatial_factor ||

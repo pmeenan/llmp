@@ -382,14 +382,18 @@ inline constexpr std::string_view kMediaMarker = "<__media__>";
 // Error results retain status and render with an explicit "[tool error] " prefix.
 // Images and unrepresentable content ordering fail before template rendering.
 // Projection is linear in the conversation's messages, parts and calls.
-bool HasStructuredContent(const Conversation& conversation);
+bool HasStructuredContent(const Conversation& conversation,
+                          bool extract_gemma_native_calls = false);
 // With `media`, an image part (or with `audio` an audio part instead, or
 // with `mixed` both) projects to kMediaMarker in its message's text (a
 // multimodal model's rendering); the other kind, and every media part
-// without `media`, is refused.
+// without `media`, is refused. With `extract_gemma_native_calls`, assistant
+// text containing native Gemma `<|tool_call>call:...<tool_call|>` blocks is
+// projected into structured tool calls (Gemma format only).
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
                                                   bool supports_tools = true, bool media = false,
-                                                  bool audio = false, bool mixed = false);
+                                                  bool audio = false, bool mixed = false,
+                                                  bool extract_gemma_native_calls = false);
 // At most what ProjectContent's copy of a conversation and its working
 // tables (parsed tool arguments, association indexes) hold: what a caller
 // funds before projecting, and the bound max_projection_bytes checks.

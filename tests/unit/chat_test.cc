@@ -1752,7 +1752,7 @@ TEST(ChatFixes, GemmaNativeToolCallTextAndReasoningEffortMax) {
       .content = std::vector<chat::MessagePart>{chat::ToolResultPart{
           .tool_use_id = "", .text = "Sunny, 22C", .is_error = false, .name = "get_weather"}},
   });
-  EXPECT_TRUE(chat::HasStructuredContent(conv));
+  EXPECT_TRUE(chat::HasStructuredContent(conv, /*extract_gemma_native_calls=*/true));
   EXPECT_TRUE(chat::GemmaToolCallsHaveTypedResponses(conv));
   auto rendered = chat::RenderGemma4(conv);
   ASSERT_TRUE(rendered.has_value()) << rendered.error().ToString();
@@ -1762,6 +1762,20 @@ TEST(ChatFixes, GemmaNativeToolCallTextAndReasoningEffortMax) {
       rendered->text.find(
           "<|tool_response>response:get_weather{value:<|\"|>Sunny, 22C<|\"|>}<tool_response|>"),
       std::string::npos);
+
+  // Non-Gemma projection must not blindly reparse Gemma native tool-call text in assistant history.
+  chat::Conversation plain;
+  plain.messages.push_back({.role = chat::Role::kUser, .content = "Quote the Gemma syntax"});
+  plain.messages.push_back({
+      .role = chat::Role::kAssistant,
+      .content = "Example: <|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+  });
+  EXPECT_FALSE(chat::HasStructuredContent(plain));
+  auto non_gemma = chat::ProjectContent(plain);
+  ASSERT_TRUE(non_gemma.has_value()) << non_gemma.error().ToString();
+  EXPECT_TRUE(non_gemma->messages[1].tool_calls.empty());
+  EXPECT_EQ(non_gemma->messages[1].content.text(),
+            "Example: <|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>");
 }
 
 }  // namespace

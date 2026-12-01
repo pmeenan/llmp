@@ -2965,6 +2965,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       GdnPerm perm;
     };
     std::map<ir::WeightRef, WeightMeta> weight_meta;
+    std::map<std::string_view, bool> bound_weights;
     for (const Instance* in : All(*instances)) {
       GdnPerm gdn_perm{};
       if (hd.gdn_v_grouped && in->def->kind == "attention.gdn") {
@@ -2986,6 +2987,19 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                                 .expert_array = w.experts};
         GdnPerm perm = (w.role == "output") ? gdn_perm : GdnPerm{};
         weight_meta.emplace(ref, WeightMeta{.name = w.tensor, .perm = perm});
+        bound_weights.emplace(w.tensor, true);
+      }
+    }
+    for (const std::string& w : hd.weights) {
+      if (!bound_weights.contains(w)) {
+        return Refused(
+            std::format("prism.hadamard: listed weight '{}' is not bound in this stage", w));
+      }
+    }
+    for (const std::string& w : hd.inverse) {
+      if (!bound_weights.contains(w)) {
+        return Refused(std::format(
+            "prism.hadamard: listed inverse weight '{}' is not bound in this stage", w));
       }
     }
     std::map<std::uint64_t, const spec::HadamardSigns*> sign_by_width;
@@ -2998,6 +3012,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     std::vector<ir::TensorId> tmap(orig.tensor_count());
     std::vector<std::string> base_weight(orig.tensor_count());
     std::vector<GdnPerm> base_perm(orig.tensor_count());
+    std::vector<std::uint32_t> root_weight_tensor(orig.tensor_count(), UINT32_MAX);
+    std::vector<bool> weight_rotated(orig.tensor_count(), false);
+    std::vector<std::pair<std::uint32_t, std::string>> emitted_hadamard_weights;
     std::map<std::uint64_t, ir::TensorId> sign_leaves;
     std::vector<StepInput> extra_inputs;
 
@@ -3085,6 +3102,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
             rot_cache.emplace(key, x_rot);
             srcs[1] = x_rot;
           }
+          if (const std::uint32_t root = root_weight_tensor[n.src[0].v]; root != UINT32_MAX) {
+            weight_rotated[root] = true;
+          }
         }
       }
 
@@ -3112,13 +3132,20 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       if (n.key == ir::Primitive(ir::Op::kWeight) && n.nout > 0) {
         if (const auto* wr = std::get_if<ir::WeightRef>(&orig.tensor(n.out[0]).binding)) {
           if (const auto it = weight_meta.find(*wr); it != weight_meta.end()) {
-            base_weight[n.out[0].v] = it->second.name;
-            base_perm[n.out[0].v] = it->second.perm;
+            const std::uint32_t tid = n.out[0].v;
+            base_weight[tid] = it->second.name;
+            base_perm[tid] = it->second.perm;
+            root_weight_tensor[tid] = tid;
+            if (std::ranges::binary_search(hd.weights, it->second.name) ||
+                std::ranges::binary_search(hd.inverse, it->second.name)) {
+              emitted_hadamard_weights.emplace_back(tid, it->second.name);
+            }
           }
         }
       } else if (n.key == ir::Primitive(ir::Op::kView) && n.nout > 0 && n.nsrc > 0) {
         base_weight[n.out[0].v] = base_weight[n.src[0].v];
         base_perm[n.out[0].v] = base_perm[n.src[0].v];
+        root_weight_tensor[n.out[0].v] = root_weight_tensor[n.src[0].v];
       } else if (n.key == ir::Primitive(ir::Op::kGetRows) && n.nout > 0 && n.nsrc > 0) {
         const std::string& w_name = base_weight[n.src[0].v];
         if (!w_name.empty() && std::ranges::binary_search(hd.inverse, w_name)) {
@@ -3132,7 +3159,16 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
           if (!signs_id) return std::unexpected(signs_id.error());
           tmap[n.out[0].v] = nb.Fwht(
               looked, *signs_id, ir::FwhtParams{.block_size = hd.block_size, .signs_after = true});
+          if (const std::uint32_t root = root_weight_tensor[n.src[0].v]; root != UINT32_MAX) {
+            weight_rotated[root] = true;
+          }
         }
+      }
+    }
+    for (const auto& [tid, name] : emitted_hadamard_weights) {
+      if (!weight_rotated[tid]) {
+        return Refused(std::format(
+            "prism.hadamard: listed weight '{}' was emitted in graph but not rotated", name));
       }
     }
 

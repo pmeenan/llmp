@@ -533,6 +533,43 @@ const std::array<RecipeSpatialOperand, 5> kTeHostPorts{{
     {.shape = {kOne, kOne, kOne, kOne}},
 }};
 const std::array<RecipeSpatialShape, 1> kTeExpectedOut{{{kOne, kOne, kTeAggOut, kOne}}};
+constexpr std::array<std::string_view, 6> kTeLayerPattern{
+    "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "sliding_attention", "full_attention",
+};
+constexpr std::array kTeChecks{
+    RecipeCheck{.key = "text_config.num_hidden_layers",
+                .kind = RecipeCheck::Kind::kInt,
+                .integer = 48},
+    RecipeCheck{.key = "text_config.hidden_size", .kind = RecipeCheck::Kind::kInt, .integer = 3840},
+    RecipeCheck{
+        .key = "text_config.num_attention_heads", .kind = RecipeCheck::Kind::kInt, .integer = 16},
+    RecipeCheck{
+        .key = "text_config.num_key_value_heads", .kind = RecipeCheck::Kind::kInt, .integer = 8},
+    RecipeCheck{.key = "text_config.head_dim", .kind = RecipeCheck::Kind::kInt, .integer = 256},
+    RecipeCheck{
+        .key = "text_config.intermediate_size", .kind = RecipeCheck::Kind::kInt, .integer = 15360},
+    RecipeCheck{
+        .key = "text_config.global_head_dim", .kind = RecipeCheck::Kind::kInt, .integer = 512},
+    RecipeCheck{.key = "text_config.num_global_key_value_heads",
+                .kind = RecipeCheck::Kind::kInt,
+                .integer = 1},
+    RecipeCheck{
+        .key = "text_config.use_double_wide_mlp", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "text_config.rms_norm_eps", .kind = RecipeCheck::Kind::kReal, .real = 1e-6},
+    RecipeCheck{.key = "text_config.rope_parameters.sliding_attention.rope_theta",
+                .kind = RecipeCheck::Kind::kReal,
+                .real = 10000.0},
+    RecipeCheck{.key = "text_config.rope_parameters.full_attention.rope_theta",
+                .kind = RecipeCheck::Kind::kReal,
+                .real = 1000000.0},
+    RecipeCheck{.key = "text_config.rope_parameters.full_attention.partial_rotary_factor",
+                .kind = RecipeCheck::Kind::kReal,
+                .real = 0.25},
+    RecipeCheck{.key = "text_config.layer_types",
+                .kind = RecipeCheck::Kind::kRepeatingStrings,
+                .strings = kTeLayerPattern},
+};
 const StageRecipe kTextRecipe{
     .name = "text_encoder",
     .role = StageRole::kTextEncoder,
@@ -542,6 +579,7 @@ const StageRecipe kTextRecipe{
     .host_ports = kTeHostPorts,
     .steps = kTeSteps,
     .expected_outputs = kTeExpectedOut,
+    .checks = kTeChecks,
 };
 
 // ============================================================================
@@ -1469,6 +1507,52 @@ const std::array<RecipeSpatialOperand, 6> kImpTransformerHostPorts{{
     {.shape = {kOne, I(127), kOne, kOne}, .encoding = format::Encoding::kI32},
     {.shape = {kOne, I(128), kDim, kOne}},
 }};
+constexpr std::array kTransformerChecks{
+    RecipeCheck{
+        .key = "activation_fn", .kind = RecipeCheck::Kind::kString, .text = "gelu-approximate"},
+    RecipeCheck{.key = "apply_gated_attention", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{.key = "attention_bias", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{
+        .key = "caption_proj_before_connector", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{.key = "caption_proj_input_norm", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{
+        .key = "caption_projection_first_linear", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{
+        .key = "caption_projection_second_linear", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{
+        .key = "causal_temporal_positioning", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{
+        .key = "connector_apply_gated_attention", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{
+        .key = "connector_attention_head_dim", .kind = RecipeCheck::Kind::kInt, .integer = 128},
+    RecipeCheck{.key = "connector_norm_output", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{
+        .key = "connector_num_attention_heads", .kind = RecipeCheck::Kind::kInt, .integer = 32},
+    RecipeCheck{.key = "connector_num_layers", .kind = RecipeCheck::Kind::kInt, .integer = 8},
+    RecipeCheck{.key = "connector_num_learnable_registers",
+                .kind = RecipeCheck::Kind::kInt,
+                .integer = 128},
+    RecipeCheck{.key = "cross_attention_adaln", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{.key = "cross_attention_norm", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{.key = "double_self_attention", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "ff_bias", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "norm_elementwise_affine", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "only_cross_attention", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{
+        .key = "positional_embedding_type", .kind = RecipeCheck::Kind::kString, .text = "rope"},
+    RecipeCheck{.key = "qk_norm", .kind = RecipeCheck::Kind::kString, .text = "rms_norm"},
+    RecipeCheck{.key = "rope_type", .kind = RecipeCheck::Kind::kString, .text = "split"},
+    RecipeCheck{.key = "share_ff", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{
+        .key = "standardization_norm", .kind = RecipeCheck::Kind::kString, .text = "rms_norm"},
+    RecipeCheck{.key = "text_encoder_norm_type",
+                .kind = RecipeCheck::Kind::kString,
+                .text = "PER_TOKEN_RMS"},
+    RecipeCheck{
+        .key = "timestep_scale_multiplier", .kind = RecipeCheck::Kind::kInt, .integer = 1000},
+    RecipeCheck{.key = "use_embeddings_connector", .kind = RecipeCheck::Kind::kBool, .flag = true},
+    RecipeCheck{.key = "use_middle_indices_grid", .kind = RecipeCheck::Kind::kBool, .flag = true},
+};
 const StageRecipe kTransformerImportRecipe{
     .name = "transformer",
     .role = StageRole::kDenoiser,
@@ -1478,6 +1562,7 @@ const StageRecipe kTransformerImportRecipe{
     .host_ports = kImpTransformerHostPorts,
     .steps = kImpTransformerSteps,
     .expected_outputs = kDitExpectedOut,
+    .checks = kTransformerChecks,
 };
 
 // ============================================================================
@@ -2018,6 +2103,22 @@ const std::array kVaeImportSteps{
     Node(kVaeConvOut),
     Node(kVaeOut),
 };
+constexpr std::array kVaeChecks{
+    RecipeCheck{.key = "causal_decoder", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "decoder_base_channels", .kind = RecipeCheck::Kind::kInt, .integer = 128},
+    RecipeCheck{.key = "dims", .kind = RecipeCheck::Kind::kInt, .integer = 3},
+    RecipeCheck{.key = "encoder_base_channels", .kind = RecipeCheck::Kind::kInt, .integer = 128},
+    RecipeCheck{.key = "in_channels", .kind = RecipeCheck::Kind::kInt, .integer = 3},
+    RecipeCheck{.key = "latent_log_var", .kind = RecipeCheck::Kind::kString, .text = "uniform"},
+    RecipeCheck{.key = "norm_layer", .kind = RecipeCheck::Kind::kString, .text = "pixel_norm"},
+    RecipeCheck{
+        .key = "normalize_latent_channels", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "scaling_factor", .kind = RecipeCheck::Kind::kReal, .real = 1.0},
+    RecipeCheck{
+        .key = "spatial_padding_mode", .kind = RecipeCheck::Kind::kString, .text = "zeros"},
+    RecipeCheck{.key = "timestep_conditioning", .kind = RecipeCheck::Kind::kBool, .flag = false},
+    RecipeCheck{.key = "use_quant_conv", .kind = RecipeCheck::Kind::kBool, .flag = false},
+};
 const StageRecipe kVaeImportRecipe{
     .name = "vae",
     .role = StageRole::kVae,
@@ -2026,6 +2127,7 @@ const StageRecipe kVaeImportRecipe{
     .primary_input = {.shape = {I(32), I(32), kThree, kOne}},
     .steps = kVaeImportSteps,
     .expected_outputs = kVaeExpectedOut,
+    .checks = kVaeChecks,
 };
 
 // ============================================================================

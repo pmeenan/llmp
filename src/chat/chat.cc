@@ -202,16 +202,16 @@ bool HasNativeGemmaToolCallText(const Message& m) {
 
 }  // namespace
 
-bool HasStructuredContent(const Conversation& conversation) {
-  return std::ranges::any_of(conversation.messages, [](const Message& m) {
+bool HasStructuredContent(const Conversation& conversation, bool extract_gemma_native_calls) {
+  return std::ranges::any_of(conversation.messages, [extract_gemma_native_calls](const Message& m) {
     return m.content.parts() != nullptr || (m.role == Role::kTool && !m.tool_result_normalized) ||
-           HasNativeGemmaToolCallText(m);
+           (extract_gemma_native_calls && HasNativeGemmaToolCallText(m));
   });
 }
 
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
                                                   bool supports_tools, bool media, bool audio,
-                                                  bool mixed) {
+                                                  bool mixed, bool extract_gemma_native_calls) {
   // Bound the projection before copying or parsing. Serving funds its storage
   // from request memory (max_projection_bytes); direct callers retain the
   // render bound.
@@ -236,7 +236,8 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
     Message& m = out.messages[i];
     const auto* parts = conversation.messages[i].content.parts();
     if (parts == nullptr) {
-      if (auto extracted = ExtractNativeGemmaToolCalls(m)) {
+      if (auto extracted =
+              extract_gemma_native_calls ? ExtractNativeGemmaToolCalls(m) : std::nullopt) {
         if (!supports_tools) {
           return std::unexpected(Error{.rule = Rule::kUnsupported,
                                        .reason = "this template does not render tool use",
