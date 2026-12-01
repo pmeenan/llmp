@@ -76,5 +76,29 @@ of the Independent JPEG Group. libjpeg-turbo is Copyright (C) 2009-2026
 D. R. Commander and others (The libjpeg-turbo Project), under the IJG
 License, the Modified (3-clause) BSD License and the zlib License.
 
+src/base/xxh3.h and src/base/xxh3.cc implement the XXH3 64-bit and 128-bit
+hashing algorithm (xxHash), Copyright (c) 2012-2026 Yann Collet, under the
+BSD 2-Clause License (LICENSES/BSD-2-Clause.txt; full notice in
+packaging/notices/xxHash-BSD-2-Clause.txt).
+
+The optional media module (shipped by default) dynamically links FFmpeg 9.0.2
+shared libraries (libavformat, libavcodec, libswresample, libswscale,
+libavutil) under the GNU Lesser General Public License, version 2.1 or later
+(LICENSES/LGPL-2.1-or-later.txt). Pursuant to LGPL-2.1 section 2(b), these
+libraries are modified from FFmpeg 9.0.2 by llmpalooza contributors on
+2026-11-14 (third_party/patches/ffmpeg/0001-llmp-build.patch):
+- libavformat/mov.c: hardened HEIF item parsing for untrusted input ('iloc'
+  and 'iinf' count bounds checked before allocation, 'ipma' property re-parse
+  bytes bounded by the 'iprp' box size, and ff_check_interrupt polled in box,
+  item and tile loops);
+- libavutil/aarch64/Makefile: removed aarch64/crc.o (whose source crc.S states
+  GPL-2.0-or-later terms) so the build remains LGPL-2.1-or-later.
+
+The optional pdf module (shipped by default, out-of-process llmp-pdf) links
+the ICU 79.1 common library (third_party/sources.lock.json), Copyright (c)
+1991-2026 Unicode, Inc., under the Unicode License V3 (Unicode-3.0), and
+Copyright (c) 1995-2016 International Business Machines Corporation and others,
+under the IBM ICU License (ICU 1.8.1 to ICU 57.1).
+
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

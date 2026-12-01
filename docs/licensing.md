@@ -47,8 +47,10 @@ Every file follows the [REUSE specification 3.3](https://reuse.software/spec-3.3
   `mise.lock`, which mise rewrites) has a `.license` sidecar with the same
   tags. There is no `REUSE.toml`: it could override a file's own header.
 - [LICENSES/](../LICENSES/) holds the text of every license a file declares:
-  Apache-2.0 (the same bytes as the root `LICENSE`), MIT (SPDX License
-  List 3.29.0) and Unicode-3.0 (the tokenizer's tables, below).
+  Apache-2.0 (the same bytes as the root `LICENSE`), BSD-2-Clause, BSD-3-Clause,
+  LGPL-2.1-or-later, MIT (SPDX License List 3.29.0), MIT-CMU, Unicode-3.0
+  (the tokenizer's tables, below), and AGPL-3.0-or-later (for the external Mia
+  fast-start recipe patch).
 - [NOTICE](../NOTICE) carries llmpalooza's attribution and names the
   third-party material in the repository.
 
@@ -129,6 +131,17 @@ packages carry Pillow's notice (`IN_TREE_UNITS` `pillow-resample`,
 provenance.toml's `pillow` notice, `packaging/notices/Pillow-MIT-CMU.txt`);
 NOTICE names the file. llama.cpp's own file omits Pillow's notice
 ([upstream](upstream/ggml.md#mtmd-pillows-notice-missing-from-the-ported-resize)).
+`tools/reference/vision_preprocess_golden.py` ports llama.cpp mtmd's
+`calc_size_preserved_ratio` into numpy float32 for the golden generator and
+carries the ggml authors' copyright and `MIT AND Apache-2.0`.
+`src/base/xxh3.h` and `src/base/xxh3.cc` implement the XXH3 64-bit and 128-bit
+hashing algorithm (xxHash, `Copyright (c) 2012-2026 Yann Collet`, `BSD-2-Clause`,
+permissive, core under D-091) for fast in-memory, checkpoint, and spill integrity
+hashing (D-054, M3.5); both files carry Yann Collet's copyright and `BSD-2-Clause
+AND Apache-2.0`, [LICENSES/BSD-2-Clause.txt](../LICENSES/BSD-2-Clause.txt) holds
+the license text, packages carry the notice (`IN_TREE_UNITS` `xxh3`,
+`provenance.toml`'s `xxhash` notice, `packaging/notices/xxHash-BSD-2-Clause.txt`),
+and [NOTICE](../NOTICE) names the files.
 `src/tokenizer/presets.cc` incorporates expression/alias data from the same
 locked llama.cpp `src/llama-vocab.cpp`, retaining the 2023–2026 ggml authors'
 copyright and `MIT AND Apache-2.0`. The source member's SHA-256 is
@@ -148,7 +161,8 @@ patch 0014's grouped MMQ stream-k tile order, patch 0016's one-expert
 column groups for expert MMQ products and patch 0017's PDL-ordered copy helper
 (their sidecars keep GGML's notice beside Apache-2.0),
 `fattn_owner_common.cu`'s owner-root launch and resource
-arithmetic using those shared tiles, `fattn_vec_plan.h`'s recorded copy of `launch_fattn`'s
+arithmetic using those shared tiles, `fattn_owner_range.cuh`'s mask pre-pass
+adapted from GGML's `flash_attn_mask_to_KV_max`, `fattn_vec_plan.h`'s recorded copy of `launch_fattn`'s
 host arithmetic, `fattn_vec_quant.cu`'s instances of GGML's quantized vector
 case, the lossy-KV units `kv_quant.cuh` (GGML's reference quantizers'
 arithmetic as intrinsics), `kv_quant_rope.cu` (rope.cu's NEOX RoPE copied
@@ -867,9 +881,10 @@ documentation.
 | `quant/comp_units/exl3_moe_inst_k{1..8}_{cb1,cb2,cb2_m32,cb2_m64}.cu` | `8a147f896a03c404`, `eaa36a1416e7e9da`, `2a4e8c0a3fe0b239`, `906559e25a0150c4`, `01ab747394e96e89`, `65bb1f585280edb4`, `7480bcfd356958bc`, `81cacf345b77e090`, `261e397d233eceb5`, `c9db5cf5274989f1`, `1feca4545093d27b`, `b4f09a8791ace7e7`, `aca48ab6aee3b554`, `cf68f7e210b956ad`, `7623cda191486ad8`, `bd0ed6b79ed5486f`, `d47280f18efdd046`, `39bb15967a3612a4`, `85842c7c608726ca`, `67cba878690c1fa2`, `de5afd852530d3a4`, `72f4509d53914df8`, `2f06d0a781493fd6`, `0e0876e3428f06fb`, `b01d9ea8e06d1e74`, `faf31a03ccc26305`, `e525bd7c77e45dfa`, `70328cb3ba106dbc`, `f8248025594eca2f`, `a71a43d27f557200`, `bf51c9f10716a818`, `2baf24a3a1c94407` | One instance each, rate-major, in that variant order (F8b) |
 | `quant/comp_units/exl3_moe_inst_h{1..3}_{cb2,cb2_m32,cb2_m64}.cu` | `fe2cbd41a8b8d1d3`, `d8a75d00661607ef`, `ef86479fb35ce4a8`, `e8f2fa45a70bacd5`, `88a9c08f0d00a3f8`, `56028a1b54bd79c1`, `13adbb630dc02c75`, `6dfecffb67230fb3`, `45e917f702b412cf` | One instance each, rate-major, in that variant order (F8b) |
 
-**Patches** (`third_party/patches/exllamav3/`, MIT AND Apache-2.0 for
-0001 and 0003, which carry upstream context; Apache-2.0 for 0002 and 0004 to
-0008, llmpalooza's own files):
+**Patches** (`third_party/patches/exllamav3/`, `MIT AND Apache-2.0` with
+Turboderp's copyright for `0001`, `0003`, `0009`, and `0011` to `0015`, which
+carry upstream context or port upstream host launchers/kernels; `Apache-2.0`
+for `0002`, `0004` to `0008`, and `0010`, llmpalooza's own files):
 - `0001` removes `util.cuh`'s `cuda_check`, `gpu_assert`,
   `cublas_check` and `cublas_assert`, which printed and called `exit()` at
   the earlier pin and at v1.6.6 raise a Torch error, with the
@@ -1198,8 +1213,10 @@ The audits are in the source lock (`license.scope`, `evidence`,
   static library inside libavcodec (aarch64 Neon, dotprod, i8mm and SVE
   assembly; no assembly on x86-64, so `src/ext/x86/x86inc.asm` (ISC) is never
   compiled). The package's notices carry `COPYING`; no source offer is owed.
-- **FFmpeg 9.0.2: LGPL-2.1-or-later.** Built from the unmodified release
-  archive (plus `third_party/patches/ffmpeg/`) as five shared libraries
+- **FFmpeg 9.0.2: LGPL-2.1-or-later.** Built from the pinned release archive
+  with `third_party/patches/ffmpeg/0001-llmp-build.patch` (sidecar tagged
+  `LGPL-2.1-or-later AND Apache-2.0`; [LICENSES/LGPL-2.1-or-later.txt](../LICENSES/LGPL-2.1-or-later.txt))
+  as five shared libraries
   (libavformat, libavcodec, libswresample, libswscale, libavutil), configured
   `--disable-gpl --disable-version3 --disable-nonfree --disable-everything`
   with an allowlist of decoders, demuxers and parsers, so no GPL or non-free
@@ -1217,10 +1234,21 @@ The audits are in the source lock (`license.scope`, `evidence`,
   `softfloat_tables.h`, `uuid.c`), BSD-2-Clause
   (`libavcodec/aom_film_grain_template.c`) and BSL-1.0 (the Boost-derived
   Bessel and erf functions in `libavutil/mathematics.c` and `libm.h`).
-- **LGPL obligations, met by dynamic linking.** The libraries ship unmodified
-  as separate files in `/usr/lib/llmp` (the runtime's private directory,
-  like cuBLAS) under their sonames, so a user can replace them with a build of
-  the same sonames; llmpalooza's code is not a derivative of them. The package
+- **LGPL obligations, met by dynamic linking and section 2(b) change notice.**
+  The libraries ship as modified shared libraries in `/usr/lib/llmp` (the
+  runtime's private directory, like cuBLAS) under their sonames, so a user can
+  replace them with a build of the same sonames; llmpalooza's code is not a
+  derivative of them. Pursuant to LGPL-2.1 section 2(b), FFmpeg 9.0.2 was
+  modified by llmpalooza contributors on **2026-11-14** in
+  `third_party/patches/ffmpeg/0001-llmp-build.patch`:
+  1. `libavformat/mov.c` hardens HEIF item parsing for untrusted input (`iloc`
+     and `iinf` count bounds checked before allocation, `ipma` property re-parse
+     bytes bounded by the `iprp` box size, and `ff_check_interrupt` polled in
+     box, item and tile loops; [upstream](upstream/ffmpeg.md));
+  2. `libavutil/aarch64/Makefile` removes `aarch64/crc.o` (whose source `crc.S`
+     states GPL-2.0-or-later terms) so the build stays strictly LGPL-2.1-or-later.
+  Both [NOTICE](../NOTICE) and the package's `THIRD-PARTY-NOTICES` carry this
+  prominent change notice with the date. The package also
   carries the LGPL text and LICENSE.md in its third-party notices, with a
   statement that the libraries are LGPL and where the corresponding source is:
   the pinned archive (URL and SHA-256 in the lock and SBOM), `third_party/
@@ -1275,7 +1303,12 @@ executable, the out-of-process extractor `llmp-pdf`, never into
   20260817.0 (Apache-2.0; its `tzfile.h` is public domain), dragonbox 1.1.3
   (BSL-1.0 of its Apache-2.0-with-LLVM-exception-or-BSL-1.0), fast_float
   8.3.3 (MIT of Apache-2.0, MIT or BSL-1.0), ICU 79.1 common library
-  (Unicode-3.0).** ICU's data package is neither kept nor linked: PDFium's
+  (`Unicode-3.0 AND ICU`: Unicode License v3, `Copyright (c) 1991-2026
+  Unicode, Inc.`, `LICENSE:1-42`, and the IBM ICU License — ICU 1.8.1 to ICU
+  57.1, `Copyright (c) 1995-2016 International Business Machines Corporation
+  and others`, `LICENSE:53-87`, carried by 337 compiled files in
+  `source/common`; both notices ship in `THIRD-PARTY-NOTICES` and are named in
+  [NOTICE](../NOTICE)).** ICU's data package is neither kept nor linked: PDFium's
   character-property and bidi calls use tables compiled into the library, so
   the dictionary and converter data with its other notices never ships.
 - **libjpeg-turbo** is the core component (IJG), reused for PDFium's JPEG

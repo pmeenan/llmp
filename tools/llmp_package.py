@@ -129,6 +129,17 @@ IN_TREE_UNITS = {
         "enters": "The chat image resize, src/chat/image_preprocess.cc (slice P3a), a port of llama.cpp's "
                   "resize_pillow, itself adapted from Pillow's ImagingResample",
     },
+    "xxh3": {
+        "files": ("src/base/xxh3.cc",),
+        "headers": ("src/base/xxh3.h",),
+        "name": "xxHash (XXH3)",
+        "version": "XXH3 64-bit / 128-bit algorithm",
+        "license": "BSD-2-Clause",
+        "copyright": "Copyright (c) 2012-2026 Yann Collet",
+        "download": "https://github.com/Cyan4973/xxHash",
+        "notice": "xxhash",
+        "enters": "Fast in-memory, checkpoint, and spill integrity hashing, src/base/xxh3.{h,cc} (D-054, M3.5)",
+    },
 }
 
 
@@ -352,6 +363,7 @@ def check_in_tree_units(root: pathlib.Path = REPO) -> None:
     that component's record must name the license; a license only an in-tree unit brings (Unicode-3.0 for the
     tokenizer's tables) has no such component, so its files always need their record."""
     listed = {path for unit in IN_TREE_UNITS.values() for path in unit["files"]}
+    listed_headers = {path for unit in IN_TREE_UNITS.values() for path in unit.get("headers", ())}
     # A core license admits a file; a record carries its notice. So beside Apache-2.0 an unlisted file may
     # declare only licenses that a source-lock component or a shipped platform unit declares too (a CUB-derived
     # file waits for provenance.toml's cccl unit to name BSD-3-Clause and BSL-1.0 and carry their notices).
@@ -370,11 +382,15 @@ def check_in_tree_units(root: pathlib.Path = REPO) -> None:
         if pathlib.PurePosixPath(path).suffix not in TRANSLATION_UNITS or not (root / path).is_file():
             raise PackageError(f"IN_TREE_UNITS lists {path}, which is not a translation unit in the repository, "
                                "so Ninja's inputs cannot show whether an executable is built from it")
+    for path in sorted(listed_headers):
+        if pathlib.PurePosixPath(path).suffix not in (".h", ".hh", ".hpp", ".hxx", ".cuh") or not (root / path).is_file():
+            raise PackageError(f"IN_TREE_UNITS lists header {path}, which is not an existing header in the repository")
+    allowed = listed | listed_headers
     for path in sorted(p for p in (root / "src").rglob("*") if p.is_file()):
         rel = path.relative_to(root).as_posix()
         declared = declared_license(path)
         ids = set(re.findall(r"[A-Za-z0-9.+-]+", declared or "")) - {"AND", "OR", "WITH"}
-        if (not ids or not ids <= unrecorded) and rel not in listed:
+        if (not ids or not ids <= unrecorded) and rel not in allowed:
             raise PackageError(f"{rel} declares {declared or 'no license'}, beyond the core's licenses (D-017, "
                                "D-091), recorded only in IN_TREE_UNITS or declared by no source-lock component "
                                "or shipped platform unit, and no IN_TREE_UNITS entry lists it (its license and "
@@ -469,7 +485,12 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
         parts += ["",
                   "FFmpeg's libraries (libavformat, libavcodec, libswresample, libswscale, libavutil) are under the",
                   "GNU LGPL 2.1 or later and ship as separate shared libraries in /usr/lib/llmp, which you may replace",
-                  "with your own build of the same sonames. Their corresponding source is the archive named under",
+                  "with your own build of the same sonames. Pursuant to LGPL-2.1 section 2(b), these libraries are",
+                  "modified from FFmpeg 9.0.2 by llmpalooza contributors (2026-11-14, third_party/patches/ffmpeg/",
+                  "0001-llmp-build.patch): libavformat/mov.c hardens HEIF item parsing ('iloc'/'iinf' count bounds",
+                  "before allocation, 'ipma' property re-parse bound by 'iprp' box size, and ff_check_interrupt",
+                  "polling in box, item and tile loops), and libavutil/aarch64/Makefile removes aarch64/crc.o (whose",
+                  "source states GPL-2.0-or-later terms). Their corresponding source is the archive named under",
                   "ffmpeg below (URL and SHA-256 in llmp.spdx.json) with the patches in third_party/patches/ffmpeg of",
                   "the llmpalooza source repository, which also holds the build files; the maintainers give it on request."]
     if any(c["id"] == "freetype" for c in products):

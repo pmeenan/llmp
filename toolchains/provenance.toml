@@ -273,6 +273,12 @@ source = "Pillow 12.3.0's LICENSE (pillow-12.3.0.dist-info/licenses/LICENSE in l
 when = "Whenever src/chat/image_preprocess.cc is linked (the chat image resize)"
 extract = { file = "repo:packaging/notices/Pillow-MIT-CMU.txt" }
 
+[notices.xxhash]
+text = "xxHash (XXH3) BSD-2-Clause copyright and permission notice"
+source = "xxHash BSD 2-Clause License (Copyright (c) 2012-2026 Yann Collet)"
+when = "Whenever src/base/xxh3.cc is linked (in-memory, checkpoint and spill XXH3 hashing)"
+extract = { file = "repo:packaging/notices/xxHash-BSD-2-Clause.txt" }
+
 [notices.fast-float]
 text = "fast_float's MIT copyright and permission notice"
 source = "libstdc++-v3/src/c++17/fast_float/fast_float.h, lines 11-38, in the GCC 16.2 source (not in the SDK)"

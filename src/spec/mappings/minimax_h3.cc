@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// Independent declarative StageRecipe and tensor-mapping specification for
+// MiniMax-H3 (architecture topology, shapes and tensor names as data;
+// incorporates no upstream code).
+
 #include "spec/mappings/minimax_h3.h"
 
 #include <array>

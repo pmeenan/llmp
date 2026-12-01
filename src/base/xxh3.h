@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2012-2026 Yann Collet
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-2-Clause AND Apache-2.0
 
 // XXH3 (BSD-2-Clause / Yann Collet), for fast in-memory, checkpoint, and spill
 // integrity hashing (D-054, M3.5), keeping SHA-256 on artifact manifests and shards.

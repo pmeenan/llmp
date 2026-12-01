@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2023-2026 The ggml authors
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT AND Apache-2.0
 """Slice P3a's preprocessing golden: Pillow's resampling of committed images.
 
 llama.cpp mtmd (the pinned reference processor) resizes an image with a

@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2012-2026 Yann Collet
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-2-Clause AND Apache-2.0
 
 #include "base/xxh3.h"
 

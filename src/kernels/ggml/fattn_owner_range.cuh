@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT AND Apache-2.0
 
 // The owner roots' mask pre-pass: for each query tile of each owner, the
 // first and last KV granule (the kernel's KV batch, 64 cells for D256 and

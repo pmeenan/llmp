@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Kokoro-82M declarative stage recipes (slice P6c; written from kokoro 0.9.4's
-// KModel / CustomAlbert / ProsodyPredictor / TextEncoder / Decoder / Generator
-// and hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987).
+// Independent declarative StageRecipe and tensor-mapping specification for
+// Kokoro-82M (slice P6c; architecture topology, shapes and tensor names as
+// data targeting hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987;
+// incorporates no upstream code).
 
 #include "spec/mappings/kokoro.h"
 
