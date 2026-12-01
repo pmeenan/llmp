@@ -517,6 +517,25 @@ quantized drafters matched to EXL3 targets (M3.5's EXL3 work).
    hyper-connections as an HC variant, Engram as a token-keyed row-table
    component, a per-modality routing bias, and DSpark stored as `mtp.*`
    through the existing drafter mapping.
+   *Owner update, 2026-12-01:* archived the 1-Spark and 2-Spark `1017` lineup
+   onto the NAS (`/mnt/llm/checkpoints/hf/`): `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF@65d53bc8`
+   (`IQ2_XS` 155.2 GB + `IQ2_XXS` 138.2 GB + `Engram-IQ4_NL` 110.6 GB + `mmproj`),
+   `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF@54229d38` (1-Spark
+   192E pruned, 72.1 GB backbone), `unsloth/DeepSeek-V4.1-Flash-1017-GGUF@dfcee0ec`
+   (`dspark` Q8_0 7.98 GB), and `Plus-Ten/DeepSeek-V4.1-Flash-1017-TensorFold-EXL3-2.9bpw@3273823e`
+   (210.8 GB) + `deepseek-ai/DeepSeek-V4.1-Flash-1017@08c8657f` Engram shards 47–48.
+3. **Amazon Ergo** (`Amazon-FMR/Ergo@5700ec7d`, *owner addition 2026-12-01*,
+   candidate to evaluate at M4 entry once Spark-fitting quants appear): a
+   ~1.1T-total / 55B-active coding MoE (`ErgoForCausalLM`, `model_type: "ergo"`,
+   64 layers, `hidden_size: 8192`, 1 dense block + 63 MoE layers with
+   `num_experts: 256`, `top_k: 8`, `moe_intermediate_size: 4096`,
+   `shared_intermediate_size: 8192`, `sigmoid_topk` routing with
+   `moe_routed_scaling_factor: 2.8284`, `moe_expert_output_rms_norm: true`,
+   GQA 64Q/8KV `head_dim: 128`, 3:1 local `window: 512` / global attention
+   every 4th layer, 1M context, `vocab_size: 262144`). The released base
+   checkpoint is `mxfp4` (~550–600 GB, too large for two Sparks); watch for
+   ~1.5–2 bpw community quants (EXL3 / GGUF IQ2 / GSQ-RCO) that fit two Sparks
+   (~200–220 GB) and audit its `license: other` terms at M4 entry (D-002).
 
 *Owner addition, 2026-10-16:* a second GLM-5.3 Flash quant,
 [`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local)
