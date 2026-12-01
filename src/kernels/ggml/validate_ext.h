@@ -146,6 +146,21 @@ std::expected<void, KernelFailure> CheckMulMatIdQCompactRelu2(const ggml_tensor*
 bool MulMatQPairDenseFits(const ggml_tensor* a, const ggml_tensor* b);
 std::expected<void, KernelFailure> CheckMulMatQPairDense(const ggml_tensor* a,
                                                          const ggml_tensor* b);
+// Dense MMQ residual add epilogue: product + same-shape F32 residual.
+std::expected<void, KernelFailure> CheckMulMatQAdd(const ggml_tensor* product,
+                                                   const ggml_tensor* add);
+// Dense MMQ with fused GLU + quantize_mmq_q8_1 input (and optional residual add).
+std::expected<void, KernelFailure> CheckGluMulMatQ(const ggml_tensor* glu,
+                                                   const ggml_tensor* product,
+                                                   const ggml_tensor* add = nullptr);
+// Dense fused gate/up/GLU writing block_q8_1_mmq directly into glu's buffer
+// for an immediately following dense MMQ down product (returns ds_layout 0=D4,
+// 1=DS4, 2=D2S6, or -1 if incompatible).
+int MulMatQGluQ8Layout(const ggml_tensor* down);
+bool MulMatQGluQ8Fits(const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* glu,
+                      const ggml_tensor* down);
+std::expected<void, KernelFailure> CheckMulMatQPrequant(const ggml_tensor* product,
+                                                        const ggml_tensor* add = nullptr);
 std::expected<void, KernelFailure> CheckMulMatIdQCompactPrequant(const ggml_tensor* down);
 
 // A ggml_mul_mat node carrying GGML_HINT_SRC0_IS_HADAMARD, which upstream

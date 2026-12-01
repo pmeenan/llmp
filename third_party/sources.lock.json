@@ -243,9 +243,13 @@
         {
           "path": "patches/ggml/0028-llmp-mxfp4-f8-occ2.patch",
           "sha256": "71a938f36dd5b1c97d33739f532ec81f4f6b78941dbabd494ec21cf1bc3fa41a"
+        },
+        {
+          "path": "patches/ggml/0029-llmp-mmq-add-glu-q8.patch",
+          "sha256": "09f0ef6c0b7e5e374f1f64b6986f6f7b9c36b679f3e452b4a90a97314bc9a12a"
         }
       ],
-      "tree_sha256": "5f6ad83e1238aa3fb2070505907058d3e0c2cb4e16cf3090be1714fedfbbb1bf",
+      "tree_sha256": "408a00d1ced7948741f08bc28fb1b810409f4d0ac2cbdb13a3bd584f5fd2b630",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

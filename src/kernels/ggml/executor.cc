@@ -256,6 +256,38 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
      [](const LaunchContext& launch, const PlanStep& step) {
        return PlanMulMatQGlu(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
      }},
+    {kMulMatAddMmq,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQAdd(launch, step.nodes[0], step.nodes[1]);
+     }},
+    {kGluMulMatMmq,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanGluMulMatQ(launch, step.nodes[0], step.nodes[1]);
+     }},
+    {kGluMulMatAddMmq,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanGluMulMatQ(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
+     }},
+    {kMulMatGluMmqFusedQ8D4,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQGlu(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
+     }},
+    {kMulMatGluMmqFusedQ8Ds4,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQGlu(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
+     }},
+    {kMulMatGluMmqFusedQ8D2s6,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQGlu(launch, step.nodes[0], step.nodes[1], step.nodes[2]);
+     }},
+    {kMulMatQPrequant,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQPrequant(launch, step.nodes[0]);
+     }},
+    {kMulMatAddMmqPrequant,
+     [](const LaunchContext& launch, const PlanStep& step) {
+       return PlanMulMatQPrequant(launch, step.nodes[0], step.nodes[1]);
+     }},
     {kMulMatVecQRows, &First<&PlanMulMatVecQRows>},
     {kMulMatIdVecQRows, &First<&PlanMulMatVecQRows>},
     {kMulMatQ, &First<&PlanMulMatQ>},

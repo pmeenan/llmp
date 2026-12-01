@@ -172,6 +172,28 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQGlu(const LaunchContext& 
                                                            const ggml_tensor* glu);
 std::expected<void, KernelFailure> MulMatQGlu(LaunchContext& launch, ggml_tensor* gate,
                                               ggml_tensor* up, ggml_tensor* glu);
+// Dense MMQ residual add epilogue: writes product + residual directly into `add`.
+std::expected<std::uint64_t, KernelFailure> PlanMulMatQAdd(const LaunchContext& launch,
+                                                           const ggml_tensor* product,
+                                                           const ggml_tensor* add);
+std::expected<void, KernelFailure> MulMatQAdd(LaunchContext& launch, ggml_tensor* product,
+                                              ggml_tensor* add);
+// Dense MMQ with fused GLU(gate, up) + quantize_mmq_q8_1 input (and optional residual add).
+std::expected<std::uint64_t, KernelFailure> PlanGluMulMatQ(const LaunchContext& launch,
+                                                           const ggml_tensor* glu,
+                                                           const ggml_tensor* product,
+                                                           const ggml_tensor* add = nullptr);
+std::expected<void, KernelFailure> GluMulMatQ(LaunchContext& launch, ggml_tensor* glu,
+                                              ggml_tensor* product, ggml_tensor* add = nullptr);
+// Dense fused gate/up/GLU writing block_q8_1_mmq directly into `glu`'s buffer
+// for an immediately following prequantized dense MMQ down product.
+std::expected<void, KernelFailure> MulMatQGluQ8(LaunchContext& launch, ggml_tensor* gate,
+                                                ggml_tensor* up, ggml_tensor* glu, int ds_layout);
+std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrequant(const LaunchContext& launch,
+                                                                const ggml_tensor* product,
+                                                                const ggml_tensor* add = nullptr);
+std::expected<void, KernelFailure> MulMatQPrequant(LaunchContext& launch, ggml_tensor* product,
+                                                   ggml_tensor* add = nullptr);
 
 // The same raw MMQ inner product and preparation, with device-built
 // expert-major tiles for sufficiently large non-FP4 expert products.

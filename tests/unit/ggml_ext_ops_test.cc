@@ -1841,6 +1841,150 @@ TEST_F(GgmlExtOpsTest, FusedMulMatQGluMatchesSeparateMmqAndGlu) {
   EXPECT_FALSE(launch().faulted());
 }
 
+TEST_F(GgmlExtOpsTest, FusedMulMatQAddMatchesSeparateMmqAndAdd) {
+  constexpr std::int64_t kK = 512;
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) {
+    for (const std::int64_t out : {256, 192}) {  // aligned and fallback
+      const Quantized w_q = Quantize(type, kK, out, 41);
+      for (const std::int64_t cols : {16, 64, 160}) {  // stream-k + fixup + multi-tile
+        for (const bool swapped : {false, true}) {
+          const std::string what = std::string(ggml_type_name(type)) + " N=" + std::to_string(out) +
+                                   " M=" + std::to_string(cols) + (swapped ? " rev" : "");
+          ggml_tensor* w = Place(ggml_new_tensor_2d(c(), type, kK, out), w_q.bytes);
+          ggml_tensor* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, cols),
+                                 Normal(42, static_cast<std::size_t>(kK * cols)));
+          ggml_tensor* res = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, out, cols),
+                                   Normal(43, static_cast<std::size_t>(out * cols)));
+          ggml_tensor* prod = Place(ggml_mul_mat(c(), w, x));
+          ggml_tensor* add = Place(swapped ? ggml_add(c(), res, prod) : ggml_add(c(), prod, res));
+          ASSERT_TRUE(kg::CheckMulMatQAdd(prod, add).has_value()) << what;
+          Launched(kg::MulMatQ(launch(), prod), what + " mmq");
+          Launched(kg::Add(launch(), add), what + " add");
+          const auto separate = Download(add);
+          Launched(kg::MulMatQAdd(launch(), prod, add), what + " fused");
+          const auto fused = Download(add);
+          ASSERT_EQ(fused.size(), separate.size());
+          float max_abs = 0.0F;
+          for (std::size_t i = 0; i < fused.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(fused[i]) && std::isfinite(separate[i])) << what;
+            max_abs = std::max(max_abs, std::abs(fused[i] - separate[i]));
+          }
+          EXPECT_LE(max_abs, 1e-4F) << what;
+        }
+      }
+    }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
+TEST_F(GgmlExtOpsTest, FusedGluMulMatQMatchesSeparateGluAndMmq) {
+  constexpr std::int64_t kK = 512;
+  constexpr std::int64_t kOut = 256;
+  constexpr std::int64_t kCols = 64;
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) {
+    const Quantized w_q = Quantize(type, kK, kOut, 51);
+    for (const bool geglu : {false, true}) {
+      for (const bool with_add : {false, true}) {
+        const std::string what = std::string(ggml_type_name(type)) +
+                                 (geglu ? " GeGLU" : " SwiGLU") + (with_add ? " +Add" : "");
+        ggml_tensor* w = Place(ggml_new_tensor_2d(c(), type, kK, kOut), w_q.bytes);
+        ggml_tensor* gate = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kCols),
+                                  Normal(52, static_cast<std::size_t>(kK * kCols)));
+        ggml_tensor* up = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kCols),
+                                Normal(53, static_cast<std::size_t>(kK * kCols)));
+        ggml_tensor* glu =
+            Place(geglu ? ggml_geglu_split(c(), gate, up) : ggml_swiglu_split(c(), gate, up));
+        ggml_tensor* prod = Place(ggml_mul_mat(c(), w, glu));
+        ggml_tensor* res =
+            with_add ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kOut, kCols),
+                             Normal(54, static_cast<std::size_t>(kOut * kCols)))
+                     : nullptr;
+        ggml_tensor* add = with_add ? Place(ggml_add(c(), prod, res)) : nullptr;
+        ASSERT_TRUE(kg::CheckGluMulMatQ(glu, prod, add).has_value()) << what;
+        Launched(geglu ? kg::GeGlu(launch(), glu) : kg::SwiGlu(launch(), glu), what + " glu");
+        Launched(kg::MulMatQ(launch(), prod), what + " mmq");
+        if (with_add) {
+          Launched(kg::Add(launch(), add), what + " add");
+        }
+        const auto separate = Download(with_add ? add : prod);
+        Launched(kg::GluMulMatQ(launch(), glu, prod, add), what + " fused");
+        const auto fused = Download(with_add ? add : prod);
+        ASSERT_EQ(fused.size(), separate.size());
+        float max_abs = 0.0F;
+        for (std::size_t i = 0; i < fused.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(fused[i]) && std::isfinite(separate[i])) << what;
+          max_abs = std::max(max_abs, std::abs(fused[i] - separate[i]));
+        }
+        // SwiGLU matches within 1e-4F; GeGLU uses fast-math tanhf whose 1-ULP
+        // rounding difference before Q8_1 quantization can flip an isolated
+        // roundf(x * d_inv) boundary (~1/127 * scale, ~2.5e-3F).
+        EXPECT_LE(max_abs, geglu ? 1e-2F : 1e-4F) << what;
+      }
+    }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
+TEST_F(GgmlExtOpsTest, FusedMulMatQGluQ8AndPrequantMatchesSeparate) {
+  if (ComputeCapability() < 750) {
+    GTEST_SKIP() << "fused MMQ GLU Q8_1 epilogue requires Turing+ MMA";
+  }
+  constexpr std::int64_t kK = 512;
+  constexpr std::int64_t kInter = 512;
+  constexpr std::int64_t kOut = 256;
+  for (const ggml_type down_type :
+       {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K}) {
+    const ggml_type up_type = down_type == GGML_TYPE_Q2_K ? GGML_TYPE_Q4_K : down_type;
+    const Quantized wg_q = Quantize(up_type, kK, kInter, 61);
+    const Quantized wu_q = Quantize(up_type, kK, kInter, 62);
+    const Quantized wd_q = Quantize(down_type, kInter, kOut, 63);
+    for (const std::int64_t cols : {64, 160}) {
+      for (const bool geglu : {false, true}) {
+        for (const bool with_add : {false, true}) {
+          const std::string what = std::string(ggml_type_name(down_type)) +
+                                   " M=" + std::to_string(cols) + (geglu ? " GeGLU" : " SwiGLU") +
+                                   (with_add ? " +Add" : "");
+          ggml_tensor* wg = Place(ggml_new_tensor_2d(c(), up_type, kK, kInter), wg_q.bytes);
+          ggml_tensor* wu = Place(ggml_new_tensor_2d(c(), up_type, kK, kInter), wu_q.bytes);
+          ggml_tensor* wd = Place(ggml_new_tensor_2d(c(), down_type, kInter, kOut), wd_q.bytes);
+          ggml_tensor* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, cols),
+                                 Normal(64, static_cast<std::size_t>(kK * cols)));
+          ggml_tensor* gate = Place(ggml_mul_mat(c(), wg, x));
+          ggml_tensor* up = Place(ggml_mul_mat(c(), wu, x));
+          ggml_tensor* glu =
+              Place(geglu ? ggml_geglu_split(c(), gate, up) : ggml_swiglu_split(c(), gate, up));
+          ggml_tensor* down = Place(ggml_mul_mat(c(), wd, glu));
+          ggml_tensor* res =
+              with_add ? Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kOut, cols),
+                               Normal(65, static_cast<std::size_t>(kOut * cols)))
+                       : nullptr;
+          ggml_tensor* add = with_add ? Place(ggml_add(c(), down, res)) : nullptr;
+          ASSERT_TRUE(kg::MulMatQGluQ8Fits(gate, up, glu, down)) << what;
+          const int layout = kg::MulMatQGluQ8Layout(down);
+          ASSERT_GE(layout, 0) << what;
+          Launched(kg::MulMatQGlu(launch(), gate, up, glu), what + " sep_glu");
+          Launched(kg::MulMatQ(launch(), down), what + " sep_down");
+          if (with_add) {
+            Launched(kg::Add(launch(), add), what + " sep_add");
+          }
+          const auto separate = Download(with_add ? add : down);
+          Launched(kg::MulMatQGluQ8(launch(), gate, up, glu, layout), what + " fused_q8");
+          Launched(kg::MulMatQPrequant(launch(), down, add), what + " prequant");
+          const auto fused = Download(with_add ? add : down);
+          ASSERT_EQ(fused.size(), separate.size());
+          float max_abs = 0.0F;
+          for (std::size_t i = 0; i < fused.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(fused[i]) && std::isfinite(separate[i])) << what;
+            max_abs = std::max(max_abs, std::abs(fused[i] - separate[i]));
+          }
+          EXPECT_LE(max_abs, 1e-4F) << what;
+        }
+      }
+    }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
 TEST_F(GgmlExtOpsTest, ExpertProductsMatchTheReferenceAsUpstreamRoutesThem) {
   const int cc = ComputeCapability();
   // DeepSeek V4's MoE at small scale: 16 experts of 64 rows, 6 selected per

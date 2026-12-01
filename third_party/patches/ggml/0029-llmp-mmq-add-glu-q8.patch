@@ -1,0 +1,488 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -17,7 +17,12 @@
+ typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
+ typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ ids_dst,
+     float * __restrict__ dst, const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
+-    const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale);
++    const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale
++#if defined(GGML_LLMP)
++    , const float * __restrict__ add, const int stride_add, void * __restrict__ q8_dst, const int q8_dst_layout,
++    int * __restrict__ tile_y, const int it, const int col_low, const int ncols_dst
++#endif // defined(GGML_LLMP)
++    );
+ 
+ enum mmq_q8_1_ds_layout {
+     MMQ_Q8_1_DS_LAYOUT_D4,
+@@ -481,8 +486,16 @@
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_write_back_dp4a(
+         const float * __restrict__ sum, const int32_t * __restrict__ ids_dst, float * __restrict__ dst,
+         const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
+-        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale) {
++        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale
++#if defined(GGML_LLMP)
++        , const float * __restrict__ add, const int stride_add, void * __restrict__ q8_dst, const int q8_dst_layout,
++        int * __restrict__ tile_y, const int it, const int col_low, const int ncols_dst
++#endif // defined(GGML_LLMP)
++        ) {
+     GGML_UNUSED_VARS(glu_op, glu_limit, x_scale, gate_scale);
++#if defined(GGML_LLMP)
++    GGML_UNUSED_VARS(q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst);
++#endif // defined(GGML_LLMP)
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
+     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+@@ -506,11 +519,16 @@
+                 continue;
+             }
+ 
++            float val = sum[(j0/nwarps) * (I/warp_size) + i0/warp_size];
+             if (y_scale_used) {
+-                dst[ids_dst[j]*stride + i] = y_scale[j] * sum[(j0/nwarps) * (I/warp_size) + i0/warp_size];
+-            } else {
+-                dst[ids_dst[j]*stride + i] = sum[(j0/nwarps) * (I/warp_size) + i0/warp_size];
++                val *= y_scale[j];
++            }
++#if defined(GGML_LLMP)
++            if (add != nullptr) {
++                val += add[ids_dst[j]*stride_add + i];
+             }
++#endif // defined(GGML_LLMP)
++            dst[ids_dst[j]*stride + i] = val;
+         }
+     }
+ }
+@@ -521,7 +539,12 @@
+ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
+             const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
+             const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
+-            const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale) {
++            const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale
++#if defined(GGML_LLMP)
++            , const float * __restrict__ add, const int stride_add, void * __restrict__ q8_dst, const int q8_dst_layout,
++            int * __restrict__ tile_y, const int it, const int col_low, const int ncols_dst
++#endif // defined(GGML_LLMP)
++            ) {
+ 
+ #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+     typedef tile<16, 16, int, DATA_LAYOUT_J_MAJOR> tile_C;
+@@ -532,6 +555,12 @@
+ 
+     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1);
+     constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
++#if defined(GGML_LLMP)
++    constexpr int I_tile        = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
++    constexpr int I_dst         = has_fusion ? I_tile / 2 : I_tile;
++    constexpr int stage_ld      = I_dst + 4;
++    float * stage               = reinterpret_cast<float *>(tile_y);
++#endif // defined(GGML_LLMP)
+ 
+     const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
+ 
+@@ -572,16 +601,114 @@
+                         up   *= scale_up;
+                         gate *= scale_gate;
+                     }
+-                    dst[ids_dst[j]*stride + i] = ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit);
+-                } else if (y_scale_used) {
+-                    dst[ids_dst[j]*stride + i] = y_scale[j] * sum[(j0/tile_C::J + n)*tile_C::ne + l];
++                    const float act = ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit);
++#if defined(GGML_LLMP)
++                    if (q8_dst != nullptr) {
++                        stage[j * stage_ld + i] = act;
++                    } else
++#endif // defined(GGML_LLMP)
++                    {
++                        dst[ids_dst[j]*stride + i] = act;
++                    }
+                 } else {
+-                    dst[ids_dst[j]*stride + i] = sum[(j0/tile_C::J + n)*tile_C::ne + l];
++                    float val = sum[(j0/tile_C::J + n)*tile_C::ne + l];
++                    if (y_scale_used) {
++                        val *= y_scale[j];
++                    }
++#if defined(GGML_LLMP)
++                    if (add != nullptr) {
++                        val += add[ids_dst[j]*stride_add + i];
++                    }
++#endif // defined(GGML_LLMP)
++                    dst[ids_dst[j]*stride + i] = val;
+                 }
+             }
+         }
+     }
+ 
++#if defined(GGML_LLMP)
++    if constexpr (has_fusion && I_tile == 128) {
++        if (q8_dst != nullptr) {
++            __syncthreads();
++            constexpr int warp_size  = ggml_cuda_get_physical_warp_size();
++            constexpr int nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
++            constexpr int half_warps = nwarps * 2;
++            block_q8_1_mmq * q8_blocks = static_cast<block_q8_1_mmq *>(q8_dst);
++            const int lane         = static_cast<int>(threadIdx.x);
++            const int half         = lane / 16;
++            const int lane_in_half = lane % 16;
++            const int hw_id        = static_cast<int>(threadIdx.y) * 2 + half;
++            const int i            = lane_in_half * 4;
++            const int feature      = it * I_dst + i;
++            const int k_block      = feature / QK8_1_MMQ;
++            const int iqs          = feature % QK8_1_MMQ;
++            for (int j0 = 0; j0 < J; j0 += half_warps) {
++                const int j = j0 + hw_id;
++                const bool active = j < j_sup;
++                const float4 xi = active ? *reinterpret_cast<const float4 *>(stage + j * stage_ld + i)
++                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                float amax = fabsf(xi.x);
++                amax = fmaxf(amax, fabsf(xi.y));
++                amax = fmaxf(amax, fabsf(xi.z));
++                amax = fmaxf(amax, fabsf(xi.w));
++                if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
++#pragma unroll
++                    for (int offset = 8; offset > 0; offset >>= 1) {
++                        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
++                    }
++                } else {
++#pragma unroll
++                    for (int offset = 4; offset > 0; offset >>= 1) {
++                        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
++                    }
++                }
++                const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
++                char4 q;
++                q.x = roundf(xi.x * d_inv);
++                q.y = roundf(xi.y * d_inv);
++                q.z = roundf(xi.z * d_inv);
++                q.w = roundf(xi.w * d_inv);
++                const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
++                float s = 0.0f;
++                if (q8_dst_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
++                    int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++                    if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
++#pragma unroll
++                        for (int offset = 2; offset > 0; offset >>= 1) {
++                            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
++                        }
++                    } else {
++#pragma unroll
++                        for (int offset = 4; offset > 0; offset >>= 1) {
++                            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
++                        }
++                    }
++                    s = d * float(sum_q);
++                }
++                if (active) {
++                    const int64_t ib = static_cast<int64_t>(k_block) * ncols_dst + col_low + j;
++                    char4 * yqs4 = reinterpret_cast<char4 *>(q8_blocks[ib].qs);
++                    yqs4[iqs / 4] = q;
++                    if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
++                        if (iqs % 16 == 0 && iqs < 96) {
++                            q8_blocks[ib].d2s6[2 + iqs / 16] = s;
++                            if (iqs % 64 == 0) {
++                                q8_blocks[ib].d2s6[iqs / 64] = d;
++                            }
++                        }
++                    } else if (iqs % 32 == 0) {
++                        if (q8_dst_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
++                            q8_blocks[ib].ds4[iqs / 32] = make_half2(d, s);
++                        } else {
++                            q8_blocks[ib].d4[iqs / 32] = d;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    GGML_UNUSED_VARS(add, stride_add, q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst, stage, stage_ld);
++#endif // defined(GGML_LLMP)
+     GGML_UNUSED_VARS(y_scale_used, glu_op, glu_limit, x_scale, gate_scale, scale_up, scale_gate);
+ }
+ 
+@@ -953,7 +1080,13 @@
+         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
+         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+         const int stride_row_x, const int ncols_y, const int stride_col_dst,
+-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
++        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop
++#if defined(GGML_LLMP)
++        , const float * __restrict__ add = nullptr, const int stride_col_add = 0,
++        void * __restrict__ q8_dst = nullptr, const int q8_dst_layout = -1,
++        const int it = 0, const int col_low = 0, const int ncols_dst = 0
++#endif // defined(GGML_LLMP)
++        ) {
+     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
+     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
+ 
+@@ -1021,9 +1154,17 @@
+     }
+ 
+     if (fixup) {
+-        write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
++        write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale
++#if defined(GGML_LLMP)
++                   , nullptr, 0, nullptr, -1, tile_y, 0, 0, 0
++#endif // defined(GGML_LLMP)
++                   );
+     } else {
+-        write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale);
++        write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale
++#if defined(GGML_LLMP)
++                   , add, stride_col_add, q8_dst, q8_dst_layout, tile_y, it, col_low, ncols_dst
++#endif // defined(GGML_LLMP)
++                   );
+     }
+ }
+ 
+@@ -1074,7 +1215,10 @@
+         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+         const uint3 ntj
+ #if defined(GGML_LLMP)
+-        , const int column_group = 0
++        , const int column_group = 0,
++        const float * __restrict__ add = nullptr, const int stride_col_add = 0,
++        const int stride_channel_add = 0, const int stride_sample_add = 0,
++        void * __restrict__ q8_dst = nullptr, const int q8_dst_layout = -1
+ #endif // defined(GGML_LLMP)
+         ) {
+ 
+@@ -1182,10 +1326,17 @@
+         const float * gate_scale_tile = gate_scale && ids_dst ? gate_scale + zt : gate_scale;
+ 
+         constexpr bool fixup = false;
++#if defined(GGML_LLMP)
++        const float * add_tile = (!ids_dst && add) ? (add + wt*stride_sample_add + zt*stride_channel_add + jt*J*stride_col_add + it*I_dst) : nullptr;
++#endif // defined(GGML_LLMP)
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
+             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
+-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
++             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z
++#if defined(GGML_LLMP)
++             , add_tile, stride_col_add, (!ids_dst ? q8_dst : nullptr), q8_dst_layout, it, col_low, ncols_dst
++#endif // defined(GGML_LLMP)
++             );
+         return;
+     }
+ 
+@@ -1271,10 +1422,17 @@
+         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+ 
+         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
++#if defined(GGML_LLMP)
++        const float * add_tile = (!ids_dst && add) ? (add + wt*stride_sample_add + zt*stride_channel_add + jt*J*stride_col_add + it*I) : nullptr;
++#endif // defined(GGML_LLMP)
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+              glu_op, glu_limit, x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst,
+-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
++             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop
++#if defined(GGML_LLMP)
++             , add_tile, stride_col_add
++#endif // defined(GGML_LLMP)
++             );
+ 
+         kbc += blocks_per_ne00.z;
+         kbc -= fastmodulo(kbc, blocks_per_ne00);
+@@ -1517,6 +1675,14 @@
+     int64_t ntj;
+     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
+     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
++#if defined(GGML_LLMP)
++    const float * add = nullptr;
++    int64_t stride_col_add = 0;
++    int64_t stride_channel_add = 0;
++    int64_t stride_sample_add = 0;
++    void * q8_dst = nullptr;
++    int q8_dst_layout = -1;
++#endif // defined(GGML_LLMP)
+ };
+ 
+ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
+@@ -1685,7 +1851,12 @@
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+-             ntj_fd);
++             ntj_fd
++#if defined(GGML_LLMP)
++             , 0, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
++             args.q8_dst, args.q8_dst_layout
++#endif // defined(GGML_LLMP)
++             );
+         return;
+     }
+ 
+@@ -1726,7 +1897,8 @@
+          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+          ntj_fd
+ #if defined(GGML_LLMP)
+-         , column_group
++         , column_group, args.add, args.stride_col_add, args.stride_channel_add, args.stride_sample_add,
++         args.q8_dst, args.q8_dst_layout
+ #endif // defined(GGML_LLMP)
+          );
+ 
+diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
+--- a/ggml/src/ggml-cuda/quantize.cuh
++++ b/ggml/src/ggml-cuda/quantize.cuh
+@@ -71,6 +71,16 @@
+                                      int64_t         nrows_dst,
+                                      int             n_expert_used,
+                                      cudaStream_t    stream);
++
++// llmp: fused GLU(gate, up) + quantize_mmq_q8_1_cuda, writing block_q8_1_mmq
++// directly without materializing the intermediate F32 GLU activation in DRAM.
++void quantize_mmq_q8_1_glu_cuda(
++        const float * gate, const float * up, void * vy,
++        ggml_type type_src0, ggml_glu_op glu_op, float glu_limit,
++        int64_t ne00,
++        int64_t sg1, int64_t sg2, int64_t sg3,
++        int64_t su1, int64_t su2, int64_t su3,
++        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+ #endif // defined(GGML_LLMP)
+ 
+ void quantize_scatter_mmq_q8_1_cuda(const float *   x,
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -1,4 +1,7 @@
+ #include "quantize.cuh"
++#if defined(GGML_LLMP)
++#include "unary.cuh"
++#endif // defined(GGML_LLMP)
+ #include <cstdint>
+ 
+ #if defined(BLACKWELL_MMA_AVAILABLE)
+@@ -557,6 +560,131 @@
+ }
+ 
+ #if defined(GGML_LLMP)
++template <mmq_q8_1_ds_layout ds_layout>
++static __global__ void quantize_mmq_q8_1_glu(
++        const float * __restrict__ gate, const float * __restrict__ up, void * __restrict__ vy,
++        const ggml_glu_op glu_op, const float glu_limit,
++        const int64_t ne00,
++        const int64_t sg1, const int64_t sg2, const int64_t sg3,
++        const int64_t su1, const int64_t su2, const int64_t su3,
++        const int64_t ne0, const int ne1, const int ne2) {
++    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
++    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
++
++    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
++
++    if (i0 >= ne0) {
++        return;
++    }
++
++    ggml_cuda_pdl_sync();
++
++    const int64_t i2 = blockIdx.z % ne2;
++    const int64_t i3 = blockIdx.z / ne2;
++    const int64_t i1 = blockIdx.x;
++    const int64_t base_g = i3*sg3 + i2*sg2 + i1*sg1;
++    const int64_t base_u = i3*su3 + i2*su2 + i1*su1;
++
++    const float4 * g4 = (const float4 *) gate;
++    const float4 * u4 = (const float4 *) up;
++    block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
++
++    const int64_t k_block = i0 / QK8_1_MMQ;
++    const int64_t iqs     = i0 % QK8_1_MMQ;
++
++    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if (i0 < ne00) {
++        const float4 gv = g4[(base_g + i0)/4];
++        const float4 uv = u4[(base_u + i0)/4];
++        xi.x = ggml_cuda_op_glu_single(glu_op, gv.x, uv.x, glu_limit);
++        xi.y = ggml_cuda_op_glu_single(glu_op, gv.y, uv.y, glu_limit);
++        xi.z = ggml_cuda_op_glu_single(glu_op, gv.z, uv.z, glu_limit);
++        xi.w = ggml_cuda_op_glu_single(glu_op, gv.w, uv.w, glu_limit);
++    }
++
++    float amax = fabsf(xi.x);
++    amax = fmaxf(amax, fabsf(xi.y));
++    amax = fmaxf(amax, fabsf(xi.z));
++    amax = fmaxf(amax, fabsf(xi.w));
++
++#pragma unroll
++    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
++    }
++
++    const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
++    char4 q;
++    q.x = roundf(xi.x*d_inv);
++    q.y = roundf(xi.y*d_inv);
++    q.z = roundf(xi.z*d_inv);
++    q.w = roundf(xi.w*d_inv);
++    const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
++
++    float sum = 0.0f;
++    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
++        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++#pragma unroll
++        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
++            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
++        }
++        sum = d * float(sum_q);
++    }
++
++    const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1);
++    const int64_t ib  = ib0 + k_block*ne1 + blockIdx.x;
++
++    char4 * yqs4 = (char4 *) y[ib].qs;
++    yqs4[iqs/4] = q;
++
++    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
++        if (iqs % 16 == 0 && iqs < 96) {
++            y[ib].d2s6[2 + iqs/16] = sum;
++            if (iqs % 64 == 0) {
++                y[ib].d2s6[iqs/64] = d;
++            }
++        }
++    } else if (iqs % 32 == 0) {
++        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
++            y[ib].ds4[iqs/32] = make_half2(d, sum);
++        } else {
++            y[ib].d4[iqs/32]  = d;
++        }
++    }
++}
++
++void quantize_mmq_q8_1_glu_cuda(
++        const float * gate, const float * up, void * vy,
++        const ggml_type type_src0, const ggml_glu_op glu_op, const float glu_limit,
++        const int64_t ne00,
++        const int64_t sg1, const int64_t sg2, const int64_t sg3,
++        const int64_t su1, const int64_t su2, const int64_t su3,
++        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
++    GGML_ASSERT(ne00 % 4 == 0);
++    GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
++
++    const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
++    const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
++    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
++    switch (mmq_get_q8_1_ds_layout(type_src0)) {
++        case MMQ_Q8_1_DS_LAYOUT_D4:
++            quantize_mmq_q8_1_glu<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, 0, stream>>>(
++                gate, up, vy, glu_op, glu_limit, ne00, sg1, sg2, sg3, su1, su2, su3, ne0, ne1, ne2);
++            break;
++        case MMQ_Q8_1_DS_LAYOUT_DS4:
++            quantize_mmq_q8_1_glu<MMQ_Q8_1_DS_LAYOUT_DS4><<<num_blocks, block_size, 0, stream>>>(
++                gate, up, vy, glu_op, glu_limit, ne00, sg1, sg2, sg3, su1, su2, su3, ne0, ne1, ne2);
++            break;
++        case MMQ_Q8_1_DS_LAYOUT_D2S6:
++            quantize_mmq_q8_1_glu<MMQ_Q8_1_DS_LAYOUT_D2S6><<<num_blocks, block_size, 0, stream>>>(
++                gate, up, vy, glu_op, glu_limit, ne00, sg1, sg2, sg3, su1, su2, su3, ne0, ne1, ne2);
++            break;
++        default:
++            GGML_ABORT("fatal error");
++    }
++}
++#endif // defined(GGML_LLMP)
++
++#if defined(GGML_LLMP)
+ // llmp: MXFP8 src1 (GGML_PREC_F8), quantize_mmq_q8_1's grid and block
+ // layout. A 32-value block's E8M0 scale is 2^ceil(log2(amax / 448)), so no
+ // value exceeds E4M3's largest finite 448 (the rule of llmpalooza's MXFP8

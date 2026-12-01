@@ -725,6 +725,68 @@ LLMP_GGML_RECIPE("ggml.mul_mat_geglu.mmq_fused", llmp::ir::Fused(llmp::ir::Fused
                    return MulMatQGlu(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE("ggml.mul_mat_add.mmq", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
+                 "dense MMQ product with fused F32 residual add in write-back",
+                 2, ([](ConstNodes n) { return CheckMulMatQAdd(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) { return MulMatQAdd(launch, n[0], n[1]); }))
+
+LLMP_GGML_RECIPE("ggml.glu_mul_mat.mmq", llmp::ir::Fused(llmp::ir::FusedKind::kGluMatMul),
+                 "dense MMQ product with GLU fused into quantize_mmq_q8_1",
+                 2, ([](ConstNodes n) { return CheckGluMulMatQ(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) { return GluMulMatQ(launch, n[0], n[1]); }))
+
+LLMP_GGML_RECIPE("ggml.glu_mul_mat_add.mmq", llmp::ir::Fused(llmp::ir::FusedKind::kGluMatMul),
+                 "dense MMQ product with GLU fused into quantize_mmq_q8_1 and residual add",
+                 3, ([](ConstNodes n) { return CheckGluMulMatQ(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return GluMulMatQ(launch, n[0], n[1], n[2]);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat_glu.mmq_fused_q8_d4",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+                 "dense fused gate/up/GLU writing D4 block_q8_1_mmq directly into glu",
+                 3, ([](ConstNodes n) {
+                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+                   return CheckMulMatQ(n[1]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatQGluQ8(launch, n[0], n[1], n[2], 0);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat_glu.mmq_fused_q8_ds4",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+                 "dense fused gate/up/GLU writing DS4 block_q8_1_mmq directly into glu",
+                 3, ([](ConstNodes n) {
+                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+                   return CheckMulMatQ(n[1]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatQGluQ8(launch, n[0], n[1], n[2], 1);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat_glu.mmq_fused_q8_d2s6",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+                 "dense fused gate/up/GLU writing D2S6 block_q8_1_mmq directly into glu",
+                 3, ([](ConstNodes n) {
+                   if (auto gate = CheckMulMatQ(n[0]); !gate) return gate;
+                   return CheckMulMatQ(n[1]);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatQGluQ8(launch, n[0], n[1], n[2], 2);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat.mmq_prequant", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "dense MMQ product consuming prequantized block_q8_1_mmq activation",
+                 1, ([](ConstNodes n) { return CheckMulMatQPrequant(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return MulMatQPrequant(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.mul_mat_add.mmq_prequant", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulAdd),
+                 "dense MMQ product consuming prequantized block_q8_1_mmq activation + residual add",
+                 2, ([](ConstNodes n) { return CheckMulMatQPrequant(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return MulMatQPrequant(launch, n[0], n[1]);
+                 }))
+
 LLMP_GGML_RECIPE("ggml.mul_mat.mmvq", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "ggml_cuda_mul_mat_vec_q: quantize_row_q8_1_cuda, then mul_mat_vec_q<type, "
                  "ncols_dst> as upstream selects; upstream launch configuration",

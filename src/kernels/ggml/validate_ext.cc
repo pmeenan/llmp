@@ -525,6 +525,169 @@ std::expected<void, KernelFailure> CheckMulMatQPairDense(const ggml_tensor* a,
   return {};
 }
 
+std::expected<void, KernelFailure> CheckMulMatQAdd(const ggml_tensor* product,
+                                                   const ggml_tensor* add) {
+  if (product == nullptr || add == nullptr || product->op != GGML_OP_MUL_MAT ||
+      add->op != GGML_OP_ADD || add->src[0] == nullptr || add->src[1] == nullptr ||
+      add->src[0] == add->src[1] || (add->src[0] != product && add->src[1] != product)) {
+    return Rejected("not a dense MMQ product followed by an elementwise add");
+  }
+  if (auto checked = CheckMulMatQ(product); !checked) {
+    return checked;
+  }
+  const ggml_tensor* residual = add->src[0] == product ? add->src[1] : add->src[0];
+  if (!Bound(residual) || !Bound(add) || !AllSane({residual, add}) || !AllCurrent({residual, add}) ||
+      !IsF32(residual) || !IsF32(add) || !ggml_are_same_shape(product, residual) ||
+      !ggml_are_same_shape(product, add) || !Aligned(residual, sizeof(float)) ||
+      !Aligned(add, sizeof(float)) || !StridesFitInt(residual) || !StridesFitInt(add) ||
+      residual->nb[0] != sizeof(float) || add->nb[0] != sizeof(float) ||
+      residual->nb[1] % sizeof(float) != 0 || residual->nb[2] % sizeof(float) != 0 ||
+      residual->nb[3] % sizeof(float) != 0 || add->nb[1] % sizeof(float) != 0 ||
+      add->nb[2] % sizeof(float) != 0 || add->nb[3] % sizeof(float) != 0) {
+    return Rejected("MMQ residual add requires same-shape F32 residual and destination");
+  }
+  if (Overlap(add, product->src[0]) || Overlap(add, product->src[1]) ||
+      (Overlap(add, residual) &&
+       (add->data != residual->data || !std::ranges::equal(add->nb, residual->nb)))) {
+    return Rejected("MMQ residual add destination overlaps weights, input, or shifted residual");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckGluMulMatQ(const ggml_tensor* glu,
+                                                   const ggml_tensor* product,
+                                                   const ggml_tensor* add) {
+  if (glu == nullptr || product == nullptr || glu->op != GGML_OP_GLU ||
+      product->op != GGML_OP_MUL_MAT || product->src[1] != glu || glu->src[0] == nullptr ||
+      glu->src[1] == nullptr || glu->src[0] == glu->src[1] || glu->op_params[1] != 0) {
+    return Rejected("not an unswapped split GLU feeding a dense MMQ product");
+  }
+  switch (ggml_get_glu_op(glu)) {
+    case GGML_GLU_OP_SWIGLU:
+    case GGML_GLU_OP_GEGLU:
+    case GGML_GLU_OP_SWIGLU_CLAMP:
+      break;
+    case GGML_GLU_OP_SWIGLU_OAI: {
+      float alpha = 0.0F;
+      float limit = 0.0F;
+      std::memcpy(&alpha, &glu->op_params[2], sizeof(alpha));
+      std::memcpy(&limit, &glu->op_params[3], sizeof(limit));
+      if (alpha != 1.702F || limit != 7.0F) {
+        return Rejected("unsupported SwiGLU-OAI parameters for MMQ GLU quantization");
+      }
+      break;
+    }
+    default:
+      return Rejected("unsupported GLU op for MMQ GLU quantization");
+  }
+  if (product->op_params[3] == GGML_PREC_Q4 || product->op_params[3] == GGML_PREC_F8) {
+    return Rejected("fused GLU+Q8_1 quantization requires Q8_1 MMQ activation precision");
+  }
+  if (auto checked = CheckMulMatQ(product); !checked) {
+    return checked;
+  }
+  const ggml_tensor* gate = glu->src[0];
+  const ggml_tensor* up = glu->src[1];
+  if (!Bound(gate) || !Bound(up) || !AllSane({gate, up}) || !AllCurrent({gate, up}) ||
+      !IsF32(gate) || !IsF32(up) || !ggml_are_same_shape(gate, up) ||
+      !ggml_are_same_shape(gate, glu) || !Aligned(gate, 4 * sizeof(float)) ||
+      !Aligned(up, 4 * sizeof(float)) || gate->ne[0] % 4 != 0 || gate->nb[0] != sizeof(float) ||
+      up->nb[0] != sizeof(float) || gate->nb[1] % (4 * sizeof(float)) != 0 ||
+      up->nb[1] % (4 * sizeof(float)) != 0 || gate->nb[2] % (4 * sizeof(float)) != 0 ||
+      up->nb[2] % (4 * sizeof(float)) != 0 || gate->nb[3] % (4 * sizeof(float)) != 0 ||
+      up->nb[3] % (4 * sizeof(float)) != 0) {
+    return Rejected("MMQ GLU quantization requires 16-byte aligned F32 gate and up tensors");
+  }
+  const ggml_tensor* dst = add != nullptr ? add : product;
+  if (Overlap(dst, gate) || Overlap(dst, up)) {
+    return Rejected("MMQ GLU product destination overlaps gate or up");
+  }
+  if (add != nullptr) {
+    return CheckMulMatQAdd(product, add);
+  }
+  return {};
+}
+
+int MulMatQGluQ8Layout(const ggml_tensor* down) {
+  if (down == nullptr || down->src[0] == nullptr || down->op_params[3] == GGML_PREC_Q4 ||
+      down->op_params[3] == GGML_PREC_F8) {
+    return -1;
+  }
+  switch (down->src[0]->type) {
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_IQ1_S:
+      return 1;  // MMQ_Q8_1_DS_LAYOUT_DS4
+    case GGML_TYPE_Q2_K:
+      return 2;  // MMQ_Q8_1_DS_LAYOUT_D2S6
+    case GGML_TYPE_Q1_0:
+    case GGML_TYPE_Q2_0:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q8_0:
+    case GGML_TYPE_MXFP4:
+    case GGML_TYPE_NVFP4:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
+      return 0;  // MMQ_Q8_1_DS_LAYOUT_D4
+    default:
+      return -1;
+  }
+}
+
+bool MulMatQGluQ8Fits(const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* glu,
+                      const ggml_tensor* down) {
+  if (gate == nullptr || up == nullptr || glu == nullptr || down == nullptr ||
+      gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
+      down->op != GGML_OP_MUL_MAT || glu->src[0] != gate || glu->src[1] != up ||
+      down->src[1] != glu || glu->view_src != nullptr || MulMatQGluQ8Layout(down) < 0) {
+    return false;
+  }
+  if (!IsF32(glu) || !Packed(glu) || glu->ne[2] != 1 || glu->ne[3] != 1 ||
+      down->src[0]->ne[2] != 1 || down->src[0]->ne[3] != 1 || gate->src[0]->ne[2] != 1 ||
+      gate->src[0]->ne[3] != 1 || glu->ne[0] <= 0 || glu->ne[0] % 512 != 0 || glu->ne[1] <= 1) {
+    return false;
+  }
+  // block_q8_1_mmq is 144 bytes per 128 values, plus at most 128 * 144 + 1024
+  // bytes of trailing tile-load guard padding.
+  constexpr std::uint64_t kBlockBytes = 144;
+  constexpr std::uint64_t kMaxPadding = (128 * kBlockBytes) + 1024;
+  const auto blocks = static_cast<std::uint64_t>(glu->ne[0] / 128);
+  const auto cols = static_cast<std::uint64_t>(glu->ne[1]);
+  const std::uint64_t needed = (blocks * cols * kBlockBytes) + kMaxPadding;
+  return ggml_nbytes(glu) >= needed;
+}
+
+std::expected<void, KernelFailure> CheckMulMatQPrequant(const ggml_tensor* product,
+                                                        const ggml_tensor* add) {
+  if (product == nullptr || product->op != GGML_OP_MUL_MAT || product->src[1] == nullptr ||
+      MulMatQGluQ8Layout(product) < 0 || product->src[1]->ne[0] % 512 != 0 ||
+      product->src[1]->ne[2] != 1 || product->src[1]->ne[3] != 1 ||
+      product->src[0]->ne[2] != 1 || product->src[0]->ne[3] != 1 || !Packed(product->src[1])) {
+    return Rejected("not a dense prequantized Q8_1 MMQ product");
+  }
+  constexpr std::uint64_t kBlockBytes = 144;
+  constexpr std::uint64_t kMaxPadding = (128 * kBlockBytes) + 1024;
+  const auto blocks = static_cast<std::uint64_t>(product->src[1]->ne[0] / 128);
+  const auto cols = static_cast<std::uint64_t>(product->src[1]->ne[1]);
+  if (ggml_nbytes(product->src[1]) < (blocks * cols * kBlockBytes) + kMaxPadding) {
+    return Rejected("prequantized Q8_1 input buffer is smaller than blocks + guard padding");
+  }
+  if (add != nullptr) {
+    return CheckMulMatQAdd(product, add);
+  }
+  return CheckMulMatQ(product);
+}
+
 std::expected<void, KernelFailure> CheckMulMatIdQCompactPrequant(const ggml_tensor* down) {
   if (down == nullptr || down->src[1] == nullptr ||
       !MulMatIdQCompactPrequantFits(down, down->src[1])) {

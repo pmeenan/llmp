@@ -363,6 +363,22 @@ constexpr std::array<Rule, 4> kQuantMmqGlu = {
      {.operand = 1, .encodings = kQuantMmqGluWeights, .layouts = kGgml},
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kQuantProductAdd = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kQuantGluProduct = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kQuantGluProductAdd = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kF16ProductAdd = {
     {{.operand = 0, .encodings = kF16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -1272,6 +1288,30 @@ bool AcceptsQuantMmqGeGlu(const ex::CapabilityQuery& q) {
 bool AcceptsQuantMmqSwiGlu(const ex::CapabilityQuery& q) {
   return QuantMmqGlu(q, ir::GluKind::kSwiGlu);
 }
+bool AcceptsMmqAdd(const ex::CapabilityQuery& q) {
+  return Built(q) && !q.row_invariant && !MmvqPreparedExtended(q) && q.rows > 1 && !Routed(q);
+}
+bool MmqGluProduct(const ex::CapabilityQuery& q, bool with_add) {
+  const auto g = ParamsOf<ir::GluParams>(q);
+  const auto* w = Operand(q, 0);
+  if (!Built(q) || q.row_invariant || MmvqPreparedExtended(q) || q.rows <= 1 || Routed(q) || !g ||
+      g->swapped || q.operands.size() != (with_add ? 4U : 3U) || q.k == 0 || q.k % 4 != 0 ||
+      w == nullptr || w->encoding == Encoding::kMxfp4 || w->encoding == Encoding::kNvfp4) {
+    return false;
+  }
+  switch (g->kind) {
+    case ir::GluKind::kSwiGlu:
+    case ir::GluKind::kGeGluTanh:
+    case ir::GluKind::kSwiGluClamp:
+      return true;
+    case ir::GluKind::kSwiGluOai:
+      return g->limit == 7.0F;
+    default:
+      return false;
+  }
+}
+bool AcceptsMmqGluProduct(const ex::CapabilityQuery& q) { return MmqGluProduct(q, false); }
+bool AcceptsMmqGluProductAdd(const ex::CapabilityQuery& q) { return MmqGluProduct(q, true); }
 
 bool ExpertBiasValid(const ex::OperandFormat* bias, std::uint64_t n, std::uint64_t experts) {
   if (bias == nullptr) return true;
@@ -7013,6 +7053,15 @@ const std::array kEntries = {
           Cap(F(FusedKind::kMatMulGlu), kQuantMmqGlu, &AcceptsQuantMmqSwiGlu, false),
           "; selectable from compute capability 7.5: SwiGLU fused into MMQ over gate and up "
           "weights of one supported quantized type with whole-tile rows (n % 128 == 0)"},
+    Entry{"ggml.mul_mat_add.mmq",
+          Cap(F(FusedKind::kMatMulAdd), kQuantProductAdd, &AcceptsMmqAdd, false),
+          "; dense MMQ product with fused F32 residual add in write-back"},
+    Entry{"ggml.glu_mul_mat.mmq",
+          Cap(F(FusedKind::kGluMatMul), kQuantGluProduct, &AcceptsMmqGluProduct, false),
+          "; dense MMQ product with GLU fused into quantize_mmq_q8_1"},
+    Entry{"ggml.glu_mul_mat_add.mmq",
+          Cap(F(FusedKind::kGluMatMul), kQuantGluProductAdd, &AcceptsMmqGluProductAdd, false),
+          "; dense MMQ product with GLU fused into quantize_mmq_q8_1 and residual add"},
     Entry{"ggml.geglu", Cap(P(Op::kGlu), kF32Glu, &AcceptsGeGlu, true),
           "; selectable for the build's SASS architectures: split GELU-tanh, not swapped"},
     Entry{kAttentionMaskPackName,

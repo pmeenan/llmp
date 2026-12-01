@@ -7103,6 +7103,51 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
             !ggml_is_contiguous(weight) || !ggml_is_contiguous(input) || !ggml_is_contiguous(node))
           return Refused("a selected BF16 vector product left its physical parameter domain");
       }
+      if ((impl.name == kMulMatGluMmqFused || impl.name == kMulMatGeGluMmqFused) &&
+          want.size() == 3 && !device_.row_invariant && !plan_.owner_row_invariant) {
+        const auto next = next_real(i);
+        if (next && !consumed[*next] && plan_.steps[*next].lane == s.lane) {
+          const auto& next_step = plan_.steps[*next];
+          const auto& next_want = wanted[*next];
+          ggml_tensor* down = nullptr;
+          ggml_tensor* down_add = nullptr;
+          if (next_step.group == kMulMatGroupName && next_want.size() == 1) {
+            auto down_name = product(next_want[0]);
+            if (down_name && *down_name == kMulMatQ) {
+              down = next_want[0];
+            }
+          } else if (next_step.group.empty() && next_want.size() == 2 &&
+                     registry_.at(next_step.implementation).name == kMulMatAddMmq) {
+            down = next_want[0];
+            down_add = next_want[1];
+          }
+          if (down != nullptr && MulMatQGluQ8Fits(want[0], want[1], want[2], down) &&
+              CheckMulMatQPrequant(down, down_add)) {
+            if (!reads) {
+              const auto index_bytes = detail::GraphReadIndex::ScratchBytes(out_.nodes, out_.keep);
+              if (index_bytes && *index_bytes <= options_.index_scratch_limit) {
+                reads.emplace(out_.nodes, out_.keep);
+              }
+            }
+          }
+          if (down != nullptr && reads && reads->OnlyReader(want[2], down) &&
+              MulMatQGluQ8Fits(want[0], want[1], want[2], down) &&
+              CheckMulMatQPrequant(down, down_add)) {
+            const int layout = MulMatQGluQ8Layout(down);
+            const std::string_view q8_recipe =
+                layout == 2 ? kMulMatGluMmqFusedQ8D2s6
+                            : (layout == 1 ? kMulMatGluMmqFusedQ8Ds4 : kMulMatGluMmqFusedQ8D4);
+            if (auto e = emit(q8_recipe, std::move(want), one); !e) return e;
+            const std::array next_origin{*next};
+            if (down_add != nullptr) {
+              if (auto e = emit(kMulMatAddMmqPrequant, {down, down_add}, next_origin); !e) return e;
+            } else {
+              if (auto e = emit(kMulMatQPrequant, {down}, next_origin); !e) return e;
+            }
+            continue;
+          }
+        }
+      }
       if (auto e = emit(impl.name, std::move(want), one); !e) return e;
       continue;
     }
@@ -10595,7 +10640,11 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kMatMulAdd) || n.key == ir::Fused(FusedKind::kGluMatMul)) {
         const auto selected = planned_implementation(graph, n);
         if (n.key == ir::Fused(FusedKind::kMatMulAdd) &&
-            (selected == kMulMatAddFused || selected == kMxfp8GemmAddName))
+            (selected == kMulMatAddFused || selected == kMulMatAddMmq ||
+             selected == kMxfp8GemmAddName))
+          return true;
+        if (n.key == ir::Fused(FusedKind::kGluMatMul) &&
+            (selected == kGluMulMatMmq || selected == kGluMulMatAddMmq))
           return true;
         return !selected.empty() && options_.selected_source != nullptr &&
                options_.selected_source->Owns(selected);
