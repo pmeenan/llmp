@@ -198,6 +198,23 @@ TEST(MediaDecode, StillBoundsRefuseBeforeDecoding) {
   }
 }
 
+TEST(MediaDecode, StillPeakBytesSaturatesOnOverflowInsteadOfWrapping) {
+  if (!media::Available()) GTEST_SKIP();
+  // Previously wrapped uint64_t modulo 2^64 to ~9.4 GB.
+  EXPECT_EQ(media::StillPeakBytes(780902972U, 2147483647U),
+            std::numeric_limits<std::uint64_t>::max());
+  EXPECT_EQ(media::StillPeakBytes(UINT32_MAX, UINT32_MAX),
+            std::numeric_limits<std::uint64_t>::max());
+  // DecodeStill refuses dimensions that overflow RGB bytes or exceed bounds.
+  auto refused = media::DecodeStill(
+      {}, {.format = "heif",
+           .width = 780902972U,
+           .height = 2147483647U,
+           .max_pixels = 1U << 24U,
+           .max_decode_bytes = 1U << 30U});
+  ASSERT_FALSE(refused.has_value());
+}
+
 // ISO-BMFF item tables FFmpeg's demuxer would allocate or scan
 // quadratically (the review's inputs): refused before it reads them.
 std::vector<std::uint8_t> Box(const char* type, std::vector<std::uint8_t> body) {

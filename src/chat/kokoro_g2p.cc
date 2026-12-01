@@ -468,8 +468,8 @@ constexpr auto kUsLexicon = std::to_array<LexEntry>({
     {"system", "sˈɪstəm"},
     {"take", "tˈAk"},
     {"talk", "tˈɔk"},
-    {"tell", "tˈɛl"},
     {"television", "tˈɛləvˌɪʒən"},
+    {"tell", "tˈɛl"},
     {"ten", "tˈɛn"},
     {"test", "tˈɛst"},
     {"testing", "tˈɛstɪŋ"},
@@ -577,6 +577,9 @@ constexpr auto kUsLexicon = std::to_array<LexEntry>({
     {"your", "jˈɔɹ"},
     {"zero", "zˈɪɹO"},
 });
+
+static_assert(std::ranges::is_sorted(kUsLexicon, {}, &LexEntry::word),
+              "kUsLexicon must remain sorted for std::lower_bound");
 
 const LexEntry* LookupLexicon(std::string_view word) {
   auto it = std::lower_bound(kUsLexicon.begin(), kUsLexicon.end(), word,
@@ -966,12 +969,22 @@ std::string NumberToWords(std::uint64_t n) {
     if (n % 100 != 0) s += " " + NumberToWords(n % 100);
     return s;
   }
-  if (n < 1000000) {
-    std::string s = NumberToWords(n / 1000) + " thousand";
-    if (n % 1000 != 0) s += " " + NumberToWords(n % 1000);
-    return s;
+  static constexpr std::array<std::pair<std::uint64_t, std::string_view>, 6> kScales{{
+      {1000000000000000000ULL, "quintillion"},
+      {1000000000000000ULL, "quadrillion"},
+      {1000000000000ULL, "trillion"},
+      {1000000000ULL, "billion"},
+      {1000000ULL, "million"},
+      {1000ULL, "thousand"},
+  }};
+  for (const auto& [scale, name] : kScales) {
+    if (n >= scale) {
+      std::string s = NumberToWords(n / scale) + " " + std::string(name);
+      if (n % scale != 0) s += " " + NumberToWords(n % scale);
+      return s;
+    }
   }
-  return std::to_string(n);
+  return std::string(kOnes[n]);
 }
 
 std::uint16_t ReadLe16(const unsigned char* p) {

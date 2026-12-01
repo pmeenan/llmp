@@ -121,22 +121,38 @@ __device__ __forceinline__ std::uint32_t LoadStream8(const std::uint8_t* ptr) {
 }
 
 // Eight E2M1 codes, two a byte (value 2i in byte i's low nibble), times s.
+// F16Scale=true is exact for UE4M3 (NVFP4) block scales; E8M0 (MXFP4) scales
+// span 2^-127..2^+127 and must multiply in F32 (F16Scale=false) to avoid F16
+// overflow (>= 2^14 -> Inf) and underflow (< 2^-22 -> 0).
+template <bool F16Scale = true>
 __device__ __forceinline__ void Fp4Pairs(std::uint32_t lo, std::uint32_t hi, float s, Values& v) {
 #if defined(LLMP_PRECISION_E2M1_CVT)
-  // s is a UE4M3 block scale: exact in F16, and its product with an E2M1
-  // value has at most 6 significant bits between 2^-10 and 2,880, so the
-  // F16 products are exact and widen to the same F32 bits as E2m1(code) * s
-  // (a NaN scale stays NaN). Three instructions an element with the FMA.
-  const __half2 s2 = __float2half2_rn(s);
-  const auto two = [&](std::uint32_t word, int i, float& first, float& second) {
-    const float2 f = __half22float2(__hmul2(precision::E2m1x2((word >> (8 * i)) & 0xFFU), s2));
-    first = f.x;
-    second = f.y;
-  };
+  if constexpr (F16Scale) {
+    // s is a UE4M3 block scale: exact in F16, and its product with an E2M1
+    // value has at most 6 significant bits between 2^-10 and 2,880, so the
+    // F16 products are exact and widen to the same F32 bits as E2m1(code) * s
+    // (a NaN scale stays NaN). Three instructions an element with the FMA.
+    const __half2 s2 = __float2half2_rn(s);
+    const auto two = [&](std::uint32_t word, int i, float& first, float& second) {
+      const float2 f = __half22float2(__hmul2(precision::E2m1x2((word >> (8 * i)) & 0xFFU), s2));
+      first = f.x;
+      second = f.y;
+    };
 #pragma unroll
-  for (int i = 0; i < 4; ++i) two(lo, i, v[2 * i], v[(2 * i) + 1]);
+    for (int i = 0; i < 4; ++i) two(lo, i, v[2 * i], v[(2 * i) + 1]);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) two(hi, i, v[8 + (2 * i)], v[8 + (2 * i) + 1]);
+    for (int i = 0; i < 4; ++i) two(hi, i, v[8 + (2 * i)], v[8 + (2 * i) + 1]);
+  } else {
+    const auto two = [&](std::uint32_t word, int i, float& first, float& second) {
+      const float2 f = __half22float2(precision::E2m1x2((word >> (8 * i)) & 0xFFU));
+      first = f.x * s;
+      second = f.y * s;
+    };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) two(lo, i, v[2 * i], v[(2 * i) + 1]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) two(hi, i, v[8 + (2 * i)], v[8 + (2 * i) + 1]);
+  }
 #else
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -290,10 +306,11 @@ struct Q8_KBlocks {
 
 // NVFP4 codes as rows of K / 2 bytes (kSplit's and the atoms' codes part):
 // segment `seg` is 8 bytes, its scale block `seg`.
+template <bool F16Scale = true>
 __device__ __forceinline__ void Nvfp4Codes(const Operand& p, std::uint32_t row, std::uint32_t seg,
                                            float s, Values& v) {
   const uint2 c = __ldg(reinterpret_cast<const uint2*>(p.data + (row * p.row_bytes) + (seg * 8U)));
-  Fp4Pairs(c.x, c.y, s, v);
+  Fp4Pairs<F16Scale>(c.x, c.y, s, v);
 }
 
 struct Nvfp4Split {
@@ -497,7 +514,7 @@ struct Mxfp4Split {
   using Mma = __nv_bfloat16;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
     const float s = E8m0(Byte(p.scales + row * static_cast<std::uint64_t>(p.k / 32U) + seg / 2U));
-    Nvfp4Codes(p, row, seg, s, v);
+    Nvfp4Codes<false>(p, row, seg, s, v);
   }
 };
 struct Mxfp4Atoms {
@@ -505,7 +522,7 @@ struct Mxfp4Atoms {
   using Mma = __nv_bfloat16;
   __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
     const float s = E8m0(Byte(p.scales + AtomOffset(row, seg / 2U, p.k / 32U)));
-    Nvfp4Codes(p, row, seg, s, v);
+    Nvfp4Codes<false>(p, row, seg, s, v);
   }
 };
 

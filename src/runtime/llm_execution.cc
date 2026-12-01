@@ -1292,6 +1292,7 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
         tok_size != 0 ? std::min<std::uint64_t>(logit_width_, tok_size) : logit_width_;
     return bound <= UINT32_MAX ? static_cast<std::uint32_t>(bound) : 0U;
   }();
+  const bool has_in_place_state = runner_ && runner_->StageHasInPlaceState(0);
   for (std::size_t i = 0; i < units.size(); ++i) {
     PreparedGeneration& unit = units[i];
     unit.chosen.reset();
@@ -1313,6 +1314,7 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
           unit.step.device_top);
     }
     bool can_pipe = owner_device && unit.session != nullptr && !unit.session->pipeline_disabled() &&
+                    (!has_in_place_state || units.size() == 1) &&
                     unit.step.left > 1 && std::uint64_t{unit.step.position} + 2 <= context_ &&
                     !unit.step.forced && !unit.step.need_logits && unit.step.device_top == 0 &&
                     unit.branch->tool_sampling_ == nullptr && !PaddedHead() &&

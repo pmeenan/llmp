@@ -4809,4 +4809,118 @@ TEST_F(EngineLlmTest, ConditionalDecodePrelaunchFiresThroughLlmOnNormalGreedySer
   EXPECT_GT(llm_->runner().pipelined_hits(), hits_before);
   Close();
 }
+
+// High #1: On an attention-only layout, cancelling/disconnecting one peer of a
+// pipelined C2 decode wave must drop the unclaimed pipelined step cleanly
+// without quarantining the healthy peer's slot.
+TEST_F(EngineLlmTest, PipelinedDecodeConcurrentPeerCancelPreservesHealthyPeer) {
+  native_outputs_ = true;
+  slot_count_ = 2;
+  Start(/*drafters=*/false, /*speculate=*/false);
+  Open({&BranchAt(0), &BranchAt(1)});
+  const std::vector<std::int32_t> prompt0{1, 2, 3, 4};
+  const std::vector<std::int32_t> prompt1{5, 6, 7, 8};
+
+  // Reference tokens for prompt1 (single-branch, keep_logits=true so no pipelining).
+  rt::Generation ref_out;
+  {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt1, 0, head, reused));
+    rt::GenerateOptions opts;
+    opts.max_tokens = 10;
+    opts.stop = false;
+    opts.keep_logits = true;
+    auto session = BranchAt(1).BeginGeneration(head, opts, ref_out);
+    ASSERT_TRUE(session) << Failed(session).value_or("");
+    while (!(*session)->done()) {
+      std::array<rt::Llm::GenerationSession*, 1> active{session->get()};
+      ASSERT_TRUE(llm_->RunGenerationWave(active));
+    }
+    ASSERT_TRUE((*session)->Finish());
+  }
+
+  // Now run C2 concurrent decode on branches 0 and 1.
+  std::vector<float> head0;
+  std::vector<float> head1;
+  std::uint32_t reused0 = 0;
+  std::uint32_t reused1 = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt0, 0, head0, reused0));
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt1, 0, head1, reused1));
+  rt::GenerateOptions opts;
+  opts.max_tokens = 10;
+  opts.stop = false;
+  rt::Generation out0;
+  rt::Generation out1;
+  auto s0 = BranchAt(0).BeginGeneration(head0, opts, out0);
+  auto s1 = BranchAt(1).BeginGeneration(head1, opts, out1);
+  ASSERT_TRUE(s0) << Failed(s0).value_or("");
+  ASSERT_TRUE(s1) << Failed(s1).value_or("");
+
+  const std::uint64_t hits_before = llm_->runner().pipelined_hits();
+  for (int step = 0; step < 5; ++step) {
+    std::array<rt::Llm::GenerationSession*, 2> wave{s0->get(), s1->get()};
+    ASSERT_TRUE(llm_->RunGenerationWave(wave));
+  }
+  EXPECT_GT(llm_->runner().pipelined_hits(), hits_before);
+  EXPECT_TRUE(llm_->runner().HasPendingPipeline());
+
+  // Peer 0 disconnects mid-wave.
+  (*s0)->Cancel();
+  ASSERT_TRUE((*s0)->Finish());
+  EXPECT_FALSE(llm_->runner().slots().live(0, 0).quarantined());
+  EXPECT_FALSE(llm_->runner().slots().live(1, 0).quarantined());
+
+  // Peer 1 must finish cleanly without quarantine or 500.
+  while (!(*s1)->done()) {
+    std::array<rt::Llm::GenerationSession*, 1> wave{s1->get()};
+    ASSERT_TRUE(llm_->RunGenerationWave(wave));
+  }
+  ASSERT_TRUE((*s1)->Finish());
+  EXPECT_EQ(out1.tokens, ref_out.tokens);
+  EXPECT_FALSE(llm_->runner().slots().live(1, 0).quarantined());
+  Close();
+}
+
+// High #1: Cancelling a single pipelined request on an attention-only layout
+// drops the unclaimed step cleanly without quarantining the slot, preserving
+// prefix reuse.
+TEST_F(EngineLlmTest, PipelinedDecodeSingleCancelPreservesPrefix) {
+  native_outputs_ = true;
+  slot_count_ = 1;
+  Start(/*drafters=*/false, /*speculate=*/false);
+  Open({&BranchAt(0)});
+  const std::vector<std::int32_t> prompt{1, 2, 3, 4};
+
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+  rt::GenerateOptions opts;
+  opts.max_tokens = 10;
+  opts.stop = false;
+  rt::Generation out;
+  auto session = BranchAt(0).BeginGeneration(head, opts, out);
+  ASSERT_TRUE(session) << Failed(session).value_or("");
+
+  const std::uint64_t hits_before = llm_->runner().pipelined_hits();
+  for (int step = 0; step < 5; ++step) {
+    std::array<rt::Llm::GenerationSession*, 1> wave{session->get()};
+    ASSERT_TRUE(llm_->RunGenerationWave(wave));
+  }
+  EXPECT_GT(llm_->runner().pipelined_hits(), hits_before);
+  EXPECT_TRUE(llm_->runner().HasPendingPipeline());
+
+  (*session)->Cancel();
+  ASSERT_TRUE((*session)->Finish());
+  EXPECT_FALSE(llm_->runner().slots().live(0, 0).quarantined());
+
+  // Committed prefix (prompt + generated tokens already fed into KV) must still be reusable.
+  std::vector<std::int32_t> next_prompt = prompt;
+  next_prompt.insert(next_prompt.end(), out.tokens.begin(), out.tokens.end());
+  next_prompt.push_back(42);
+  std::uint32_t reused_after = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(next_prompt, 0, head, reused_after));
+  EXPECT_EQ(reused_after, static_cast<std::uint32_t>(prompt.size() + out.tokens.size() - 1));
+  Close();
+}
 }  // namespace

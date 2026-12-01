@@ -272,11 +272,21 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
               ? std::move(results[i])
               : std::expected<EmbeddingResult, Error>(std::unexpected(server_detail::Refusal(
                     500, "the embedding batch returned no result", "server_error")));
-      const int status = result ? 200 : result.error().status;
-      std::string body =
-          result ? EmbeddingJson(result->model.empty() ? member.embedding->model : result->model,
-                                 *member.embedding, *result)
-                 : ErrorJson(result.error());
+      int status = result ? 200 : result.error().status;
+      std::string body;
+      if (result) {
+        auto serialized =
+            EmbeddingJson(result->model.empty() ? member.embedding->model : result->model,
+                          *member.embedding, *result);
+        if (serialized) {
+          body = std::move(*serialized);
+        } else {
+          status = serialized.error().status;
+          body = ErrorJson(serialized.error());
+        }
+      } else {
+        body = ErrorJson(result.error());
+      }
       Respond(member, status, server_detail::kJson, std::move(body));
       Log(std::format("request {}: {} {} (embeddings, a batch of {}), {} vectors, {:.3f} s",
                       member.channel->id, member.embedding->model, status, members.size(),

@@ -62,6 +62,8 @@ struct StillRequest {
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string_view format = {};                      // as InspectImageHeader names it
   std::uint32_t width = 0, height = 0;               // the header's, as stored (before orientation)
+  std::uint64_t max_pixels = 0;                      // 0: unchecked here
+  std::uint64_t max_decode_bytes = 0;                // 0: unchecked here
   const std::function<bool()>* cancelled = nullptr;  // polled between packets and tiles
 };
 

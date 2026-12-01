@@ -729,13 +729,24 @@ std::expected<ImageDecodePlan, std::string> PlanImageDecode(std::span<const std:
     const std::uint32_t turn = base::ImageOrientation(bytes, header->format);
     const bool swapped = turn >= 5 && turn <= 8;
     // The transposition's copy (Upright) beside the decode's peak.
-    const std::uint64_t copy =
-        turn >= 2 && turn <= 8 ? std::uint64_t{header->width} * header->height * 3 : 0;
+    std::uint64_t copy = 0;
+    if (turn >= 2 && turn <= 8) {
+      std::uint64_t copy_pixels = 0;
+      if (__builtin_mul_overflow(std::uint64_t{header->width}, std::uint64_t{header->height},
+                                 &copy_pixels) ||
+          __builtin_mul_overflow(copy_pixels, std::uint64_t{3}, &copy)) {
+        return Refused("the image's dimensions overflow the decode memory calculation");
+      }
+    }
     // A HEIF clean aperture's decode holds the coded image it crops.
     const auto crop = base::HeifCrop(bytes);
-    const std::uint64_t need = media::StillPeakBytes(crop ? crop->coded_width : header->width,
-                                                     crop ? crop->coded_height : header->height) +
-                               copy;
+    const std::uint64_t peak = media::StillPeakBytes(crop ? crop->coded_width : header->width,
+                                                     crop ? crop->coded_height : header->height);
+    std::uint64_t need = 0;
+    if (peak == std::numeric_limits<std::uint64_t>::max() ||
+        __builtin_add_overflow(peak, copy, &need)) {
+      return Refused("the image's dimensions overflow the decode memory calculation");
+    }
     if (need > bounds.max_decode_bytes)
       return Refused(std::format("decoding the image needs {} bytes, more than its bound of {}",
                                  need, bounds.max_decode_bytes));
@@ -899,6 +910,8 @@ std::expected<RgbImage, std::string> DecodeImage(std::span<const std::uint8_t> b
     auto decoded = media::DecodeStill(bytes, {.format = plan->format,
                                               .width = swaps ? plan->height : plan->width,
                                               .height = swaps ? plan->width : plan->height,
+                                              .max_pixels = bounds.max_pixels,
+                                              .max_decode_bytes = bounds.max_decode_bytes,
                                               .cancelled = options.cancelled});
     if (!decoded) return decoded;
     return Upright(std::move(*decoded), plan->orientation);

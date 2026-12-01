@@ -634,6 +634,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::expected<StepReport, StepRefusal> RunStep(const StepRequest& request);
   void CancelPipelined();
   Status DrainPipelined(bool discard_if_ran = false);
+  bool StageHasInPlaceState(std::size_t stage = 0) const noexcept;
   bool HasPendingPipeline() const {
     return pipelined_.has_value() || completed_pipelined_.has_value();
   }
@@ -946,6 +947,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     std::array<std::vector<std::int32_t>, 16> staged_sample{};
   };
   void QuarantinePipelineShape(const planner::StepShape& shape);
+  void DiscardPipelinedShape(const planner::StepShape& shape);
   std::optional<PipelinedStep> pipelined_;
   std::optional<CompletedPipelinedStep> completed_pipelined_;
   std::uint64_t pipelined_hits_ = 0;

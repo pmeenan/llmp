@@ -1479,12 +1479,36 @@ bool ModelRunner::SettleRowReads(RowTableState& table) {
   return true;
 }
 
+bool ModelRunner::StageHasInPlaceState(std::size_t stage) const noexcept {
+  if (stage >= slots_.stages()) return true;
+  const model::StateLayoutDerived& layout = slots_.layout(stage);
+  for (const auto& item : layout.items) {
+    const auto& c = item.contract;
+    if (c.kind == model::StateKind::kRecurrent || c.kind == model::StateKind::kConvolution ||
+        c.cells == model::CellRule::kFixed || c.partial_blocks || c.ring_reads_whole ||
+        c.rollback != model::Rollback::kTruncate) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ModelRunner::QuarantinePipelineShape(const pl::StepShape& shape) {
   if (shape.segments.empty()) return;
   std::array<std::uint32_t, 16> owners{};
   const std::size_t n = std::min(shape.segments.size(), owners.size());
   for (std::size_t i = 0; i < n; ++i) owners[i] = shape.segments[i].slot;
   slots_.QuarantineOwners(std::span(owners).first(n));
+}
+
+void ModelRunner::DiscardPipelinedShape(const pl::StepShape& shape) {
+  // Attention-only layouts only wrote KV past the committed token position;
+  // dropping the unclaimed step leaves committed prefixes intact without
+  // quarantining slots. Layouts with in-place mutable state (SSM/GDN/conv1d)
+  // must quarantine so owners are never double-stepped or reused stale.
+  if (StageHasInPlaceState(shape.stage)) {
+    QuarantinePipelineShape(shape);
+  }
 }
 
 void ModelRunner::CancelPipelined() {
@@ -1497,7 +1521,7 @@ void ModelRunner::CancelPipelined() {
 Status ModelRunner::DrainPipelined(bool discard_if_ran) {
   if (discard_if_ran && completed_pipelined_) {
     if (!closing_ && !released_) {
-      QuarantinePipelineShape(completed_pipelined_->shape);
+      DiscardPipelinedShape(completed_pipelined_->shape);
     }
     completed_pipelined_.reset();
   }
@@ -1523,11 +1547,8 @@ Status ModelRunner::DrainPipelined(bool discard_if_ran) {
     return {};
   }
   if (discard_if_ran) {
-    // The guarded step already mutated device state (e.g. SSM/GDN/conv1d/KV)
-    // and its output is being discarded: quarantine owners so they can never
-    // be double-stepped or reused with stale cursor state.
     if (!closing_ && !released_) {
-      QuarantinePipelineShape(cur.shape);
+      DiscardPipelinedShape(cur.shape);
     }
     return {};
   }

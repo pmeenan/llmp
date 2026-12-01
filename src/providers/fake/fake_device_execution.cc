@@ -19,6 +19,7 @@
 #include "base/bytes.h"
 #include "base/check.h"
 #include "providers/device_execution.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::providers::fake {
 namespace {
@@ -68,6 +69,10 @@ FakeDeviceExecution::~FakeDeviceExecution() {
 }
 
 std::expected<StreamId, Failure> FakeDeviceExecution::CreateStream(StreamPriority priority) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "CreateStream in submit region"});
+  }
   const std::uint64_t token = NextToken();
   StreamId id;
   {
@@ -90,6 +95,10 @@ std::expected<StreamId, Failure> FakeDeviceExecution::CreateStream(StreamPriorit
 }
 
 std::expected<void, Failure> FakeDeviceExecution::DestroyStream(StreamId stream) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DestroyStream in submit region"});
+  }
   std::uint64_t token = 0;
   {
     const std::scoped_lock lock(mutex_);

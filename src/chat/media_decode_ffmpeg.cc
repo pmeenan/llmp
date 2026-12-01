@@ -614,15 +614,29 @@ std::expected<std::vector<PacketPtr>, std::string> FirstPackets(
 
 std::expected<RgbImage, std::string> DecodeIsobmff(std::span<const std::uint8_t> bytes,
                                                    const StillRequest& request) {
+  std::uint64_t pixels = 0;
+  std::uint64_t rgb_bytes = 0;
+  if (__builtin_mul_overflow(std::uint64_t{request.width}, std::uint64_t{request.height},
+                             &pixels) ||
+      __builtin_mul_overflow(pixels, std::uint64_t{3}, &rgb_bytes) ||
+      rgb_bytes > std::numeric_limits<std::size_t>::max()) {
+    return Refused("the image's dimensions overflow the RGB output buffer size");
+  }
+  if (request.max_pixels != 0 && pixels > request.max_pixels) {
+    return Refused("the image's pixels exceed the decode pixel bound");
+  }
+  if (request.max_decode_bytes != 0 &&
+      (rgb_bytes > request.max_decode_bytes ||
+       StillPeakBytes(request.width, request.height) > request.max_decode_bytes)) {
+    return Refused("the image's decode size exceeds the decode memory bound");
+  }
   Demux demux;
-  const std::uint64_t most_items =
-      (std::uint64_t{request.width} * request.height / (kItemTile * kItemTile)) + kMostExtraItems;
+  const std::uint64_t most_items = (pixels / (kItemTile * kItemTile)) + kMostExtraItems;
   if (auto opened = demux.Open(bytes, "mov", request.cancelled, most_items); !opened)
     return std::unexpected(opened.error());
   AVFormatContext* fmt = demux.get();
-  const std::uint64_t pixels = std::uint64_t{request.width} * request.height;
   RgbImage out{.width = request.width, .height = request.height};
-  out.rgb.assign(static_cast<std::size_t>(pixels) * 3, 0);
+  out.rgb.assign(static_cast<std::size_t>(rgb_bytes), 0);
 
   // A HEIF item's clean aperture, as libheif crops it (base::HeifCrop; the
   // decoders' own cropping is off): the shown image within the coded one,
@@ -874,9 +888,25 @@ std::uint64_t StillPeakBytes(std::uint32_t width, std::uint32_t height) noexcept
   // past the image's, its rows aligned) and the state.
   // (A grid's tile may exceed the image by a coding unit, and its frame
   // the tile by another.)
-  const std::uint64_t coded = (std::uint64_t{width} + (2 * kCodedSlack) + kStrideSlack) *
-                              (std::uint64_t{height} + (2 * kCodedSlack));
-  return (std::uint64_t{width} * height * 3) + (coded * kMostFrameBytesAPixel) + kStillStateBytes;
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t w_pad = 0;
+  std::uint64_t h_pad = 0;
+  std::uint64_t coded = 0;
+  std::uint64_t pixels = 0;
+  std::uint64_t rgb_bytes = 0;
+  std::uint64_t frame_bytes = 0;
+  std::uint64_t sum = 0;
+  if (__builtin_add_overflow(std::uint64_t{width}, (2 * kCodedSlack) + kStrideSlack, &w_pad) ||
+      __builtin_add_overflow(std::uint64_t{height}, 2 * kCodedSlack, &h_pad) ||
+      __builtin_mul_overflow(w_pad, h_pad, &coded) ||
+      __builtin_mul_overflow(std::uint64_t{width}, std::uint64_t{height}, &pixels) ||
+      __builtin_mul_overflow(pixels, std::uint64_t{3}, &rgb_bytes) ||
+      __builtin_mul_overflow(coded, kMostFrameBytesAPixel, &frame_bytes) ||
+      __builtin_add_overflow(rgb_bytes, frame_bytes, &sum) ||
+      __builtin_add_overflow(sum, kStillStateBytes, &sum)) {
+    return kMax;
+  }
+  return sum;
 }
 
 std::expected<RgbImage, std::string> DecodeStill(std::span<const std::uint8_t> bytes,

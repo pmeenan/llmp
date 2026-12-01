@@ -19,6 +19,7 @@
 #include "base/check.h"
 #include "platform/files.h"
 #include "providers/device_memory.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::providers::fake {
 namespace {
@@ -84,6 +85,10 @@ std::optional<FakeDeviceMemory::Scripted> FakeDeviceMemory::Take(Operation opera
 }
 
 std::expected<std::uint64_t, Failure> FakeDeviceMemory::DoReserve(Bytes size) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoReserve in submit region"});
+  }
   const std::optional<Scripted> script = Take(Operation::kReserve);
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});
@@ -118,6 +123,10 @@ std::expected<std::uint64_t, Failure> FakeDeviceMemory::DoReserve(Bytes size) {
 }
 
 std::expected<void, Failure> FakeDeviceMemory::DoFree(std::uint64_t base, Bytes size) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoFree in submit region"});
+  }
   const std::optional<Scripted> script = Take(Operation::kFree);
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});
@@ -144,6 +153,10 @@ void FakeDeviceMemory::RunHook(Operation operation) {
 
 std::expected<FakeDeviceMemory::Handle, Failure> FakeDeviceMemory::DoCreate(
     const AllocationClass& /*allocation_class*/, Bytes size) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoCreate in submit region"});
+  }
   RunHook(Operation::kCreate);
   const std::optional<Scripted> script = Take(Operation::kCreate);
   if (script && !script->applied) {
@@ -185,6 +198,10 @@ std::expected<FakeDeviceMemory::Handle, Failure> FakeDeviceMemory::DoCreate(
 }
 
 std::expected<void, Failure> FakeDeviceMemory::DoRelease(Handle handle, Bytes size) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoRelease in submit region"});
+  }
   RunHook(Operation::kRelease);
   const std::optional<Scripted> script = Take(Operation::kRelease);
   if (script && !script->applied) {
@@ -206,6 +223,10 @@ std::expected<void, Failure> FakeDeviceMemory::DoRelease(Handle handle, Bytes si
 
 std::expected<void, Failure> FakeDeviceMemory::DoMap(std::uint64_t address, Bytes size,
                                                      Handle handle) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoMap in submit region"});
+  }
   const std::optional<Scripted> script = Take(Operation::kMap);
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});
@@ -226,6 +247,10 @@ std::expected<void, Failure> FakeDeviceMemory::DoMap(std::uint64_t address, Byte
 
 std::expected<void, Failure> FakeDeviceMemory::DoSetAccess(std::uint64_t address, Bytes size,
                                                            Access access, bool /*host*/) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoSetAccess in submit region"});
+  }
   const std::optional<Scripted> script = Take(Operation::kSetAccess);
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});
@@ -247,6 +272,10 @@ std::expected<void, Failure> FakeDeviceMemory::DoSetAccess(std::uint64_t address
 }
 
 std::expected<void, Failure> FakeDeviceMemory::DoUnmap(std::uint64_t address, Bytes size) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoUnmap in submit region"});
+  }
   const std::optional<Scripted> script = Take(Operation::kUnmap);
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});
@@ -267,8 +296,15 @@ std::expected<void, Failure> FakeDeviceMemory::DoUnmap(std::uint64_t address, By
 }
 
 std::expected<void, Failure> FakeDeviceMemory::DoPoison(std::uint64_t address, Bytes size,
-                                                        bool /*host*/) {
-  if (contents_ == Contents::kPoisoned && size != Bytes()) {
+                                                        bool host) {
+  if (size == Bytes()) {
+    return {};
+  }
+  if (!host && !GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "DoPoison in submit region"});
+  }
+  if (contents_ == Contents::kPoisoned) {
     std::memset(At(address), 0xa5, size.value());
   }
   return {};

@@ -175,8 +175,20 @@ std::uint64_t RequestBytes(const EmbeddingRequest& request) {
   return bytes;
 }
 
-std::string EmbeddingJson(std::string_view model, const EmbeddingRequest& request,
-                          const EmbeddingResult& result) {
+std::expected<std::string, Error> EmbeddingJson(std::string_view model,
+                                                const EmbeddingRequest& request,
+                                                const EmbeddingResult& result) {
+  for (const auto& vec : result.embeddings) {
+    for (const float v : vec) {
+      if (!std::isfinite(v)) {
+        return std::unexpected(Error{.status = 500,
+                                     .type = "server_error",
+                                     .message = "embedding output contains non-finite values",
+                                     .param = {},
+                                     .code = "server_error"});
+      }
+    }
+  }
   std::string out;
   out.reserve(128 + (result.embeddings.size() * 256));
   out += R"({"object":"list","data":[)";
@@ -191,8 +203,7 @@ std::string EmbeddingJson(std::string_view model, const EmbeddingRequest& reques
       out += '[';
       for (std::size_t j = 0; j < result.embeddings[i].size(); ++j) {
         if (j > 0) out += ',';
-        const float v = result.embeddings[i][j];
-        out += std::isfinite(v) ? std::format("{:.8g}", v) : "0";
+        out += std::format("{:.8g}", result.embeddings[i][j]);
       }
       out += ']';
     }

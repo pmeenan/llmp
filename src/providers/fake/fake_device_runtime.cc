@@ -144,6 +144,9 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
 }
 
 std::expected<DeviceMemoryInfo, DeviceStatus> QueryDeviceMemory() {
+  if (const DeviceStatus guard = GuardBlockingDriverCall(); !guard.ok()) {
+    return std::unexpected(guard);
+  }
   const auto capacity = static_cast<std::size_t>(Settings().capacity.value());
   const auto free = static_cast<std::size_t>(Settings().free.value_or(Settings().capacity).value());
   return DeviceMemoryInfo{.free = std::min(free, capacity), .total = capacity};
@@ -182,6 +185,9 @@ DeviceStatus TakeLastError() { return DeviceStatus(std::exchange(last_error, 0))
 DeviceStatus PeekLastError() { return DeviceStatus(last_error); }
 
 std::expected<TimingMark, DeviceStatus> CreateTimingMark() {
+  if (const DeviceStatus guard = GuardBlockingDriverCall(); !guard.ok()) {
+    return std::unexpected(guard);
+  }
   return TimingMark{.handle = new Mark()};  // NOLINT(cppcoreguidelines-owning-memory)
 }
 
@@ -211,14 +217,23 @@ std::expected<float, DeviceStatus> ElapsedMilliseconds(TimingMark begin, TimingM
 }
 
 void DestroyTimingMark(TimingMark mark) {
-  delete static_cast<Mark*>(mark.handle);  // NOLINT(cppcoreguidelines-owning-memory)
+  if (mark.handle != nullptr) {
+    (void)GuardBlockingDriverCall();
+    delete static_cast<Mark*>(mark.handle);  // NOLINT(cppcoreguidelines-owning-memory)
+  }
 }
 
 void RecordedWork::Reset() {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-  delete static_cast<FakeDeviceExecution::Recording*>(executable_);
-  executable_ = nullptr;
-  recording_ = nullptr;
+  if (executable_ != nullptr) {
+    (void)GuardBlockingDriverCall();
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+    delete static_cast<FakeDeviceExecution::Recording*>(executable_);
+    executable_ = nullptr;
+  }
+  if (recording_ != nullptr) {
+    (void)GuardBlockingDriverCall();
+    recording_ = nullptr;
+  }
 }
 
 DeviceStatus BeginRecording(NativeStream stream) {

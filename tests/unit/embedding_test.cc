@@ -102,9 +102,10 @@ TEST(EmbeddingApiTest, FormatsFloatAndBase64Json) {
   res.embeddings = {{0.5F, -0.25F, 1.0F}};
   res.prompt_tokens = 4;
 
-  const std::string float_json = EmbeddingJson("emb-gemma2", req, res);
-  auto doc = base::json::Parse(float_json);
-  ASSERT_TRUE(doc.has_value()) << float_json;
+  const auto float_json = EmbeddingJson("emb-gemma2", req, res);
+  ASSERT_TRUE(float_json.has_value()) << float_json.error().message;
+  auto doc = base::json::Parse(*float_json);
+  ASSERT_TRUE(doc.has_value()) << *float_json;
   EXPECT_EQ(doc->root().find("object")->string(), "list");
   EXPECT_EQ(doc->root().find("model")->string(), "emb-gemma2");
   EXPECT_EQ(doc->root().find("usage")->find("prompt_tokens")->int64(), 4);
@@ -115,9 +116,10 @@ TEST(EmbeddingApiTest, FormatsFloatAndBase64Json) {
   EXPECT_EQ(data.at(0).find("embedding")->size(), 3U);
 
   req.encoding_format = EmbeddingFormat::kBase64;
-  const std::string b64_json = EmbeddingJson("emb-gemma2", req, res);
-  auto b64_doc = base::json::Parse(b64_json);
-  ASSERT_TRUE(b64_doc.has_value()) << b64_json;
+  const auto b64_json = EmbeddingJson("emb-gemma2", req, res);
+  ASSERT_TRUE(b64_json.has_value()) << b64_json.error().message;
+  auto b64_doc = base::json::Parse(*b64_json);
+  ASSERT_TRUE(b64_doc.has_value()) << *b64_json;
   const auto b64_str = b64_doc->root().find("data")->at(0).find("embedding")->string();
   // 3 floats = 12 bytes = 16 base64 chars.
   EXPECT_EQ(b64_str.size(), 16U);
@@ -125,6 +127,17 @@ TEST(EmbeddingApiTest, FormatsFloatAndBase64Json) {
   // -0.25f = 0xbe800000 -> LE bytes 00 00 80 be
   // 1.0f = 0x3f800000 -> LE bytes 00 00 80 3f
   EXPECT_EQ(b64_str, "AAAAPwAAgL4AAIA/");
+
+  // Non-finite embedding values must return a 500 error rather than silently serializing 0.
+  res.embeddings = {{0.5F, std::numeric_limits<float>::quiet_NaN(), 1.0F}};
+  req.encoding_format = EmbeddingFormat::kFloat;
+  auto nan_res = EmbeddingJson("emb-gemma2", req, res);
+  ASSERT_FALSE(nan_res.has_value());
+  EXPECT_EQ(nan_res.error().status, 500);
+  res.embeddings = {{0.5F, std::numeric_limits<float>::infinity(), 1.0F}};
+  auto inf_res = EmbeddingJson("emb-gemma2", req, res);
+  ASSERT_FALSE(inf_res.has_value());
+  EXPECT_EQ(inf_res.error().status, 500);
 }
 
 TEST(EmbeddingPoolTest, MeanPoolMatryoshkaAndNormalize) {

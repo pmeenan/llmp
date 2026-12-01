@@ -70,6 +70,20 @@ TEST(KokoroG2pTest, DialectSelectionAndHonestLanguageRefusal) {
   EXPECT_FALSE(ja_voice.has_value());
 }
 
+TEST(KokoroG2pTest, LargeNumbersAndSortedLexiconLookup) {
+  // 7+ digit numbers must convert to English words instead of recursing infinitely.
+  const std::string million = KokoroEnglishG2p("1000000");
+  EXPECT_FALSE(million.empty());
+  const std::string billion = KokoroEnglishG2p("1234567890");
+  EXPECT_FALSE(billion.empty());
+  const std::string phone = KokoroEnglishG2p("Call 5551234567 today.");
+  EXPECT_FALSE(phone.empty());
+
+  // "television" must be found in the sorted lexicon (previously after "tell").
+  EXPECT_EQ(KokoroEnglishG2p("television"), "tˈɛləvˌɪʒən");
+  EXPECT_EQ(KokoroEnglishG2p("tell"), "tˈɛl");
+}
+
 std::string MakeStoredZip(const std::vector<std::pair<std::string, std::string>>& files) {
   std::string out;
   std::vector<std::uint32_t> offsets;

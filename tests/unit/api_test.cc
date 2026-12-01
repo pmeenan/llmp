@@ -1032,6 +1032,29 @@ TEST(LiteralJson, RefusesOversizedOrNonfiniteScoresBeforeSerialization) {
   EXPECT_TRUE(
       api::LiteralCompletionJson("c", 0, request, "", result, api::Finish::kStop, {}, 8 * kResponse)
           .has_value());
+
+  // Tiny positive logprob rounding (<= 1e-5) clamps to 0.0 instead of failing with 413.
+  api::LiteralResult tiny_pos;
+  tiny_pos.logprobs.push_back({.id = 1,
+                               .token = "x",
+                               .logprob = 1e-7,
+                               .top = {{.id = 1, .token = "x", .logprob = 1e-7, .rank = 1}},
+                               .text_offset = 0});
+  auto clamped =
+      api::LiteralCompletionJson("c", 0, request, "x", tiny_pos, api::Finish::kStop, {}, kResponse);
+  ASSERT_TRUE(clamped.has_value()) << clamped.error().message;
+  auto doc = json::Parse(*clamped);
+  ASSERT_TRUE(doc.has_value()) << *clamped;
+  const auto lp =
+      doc->root().find("choices")->at(0).find("logprobs")->find("token_logprobs")->at(0).float64();
+  ASSERT_TRUE(lp.has_value());
+  EXPECT_EQ(*lp, 0.0);
+
+  // Larger positive logprobs (> 1e-5) are still refused.
+  tiny_pos.logprobs.front().logprob = 0.01;
+  EXPECT_FALSE(
+      api::LiteralCompletionJson("c", 0, request, "x", tiny_pos, api::Finish::kStop, {}, kResponse)
+          .has_value());
 }
 
 llmp::tokenizer::TokenizerSpec LiteralVocabulary(bool add_bos) {
@@ -8032,6 +8055,49 @@ TEST(DecisionRecord, RendersJsonAsPythonJsonDumps) {
   EXPECT_EQ(llmp::runtime::RenderPythonJson(doc->root()),
             "{\"A\":{\"y\":[],\"z\":{}},\"a\":[1.5,1e+20,0.0001,1e-05,1.2345678901234568e+17,-0.0,"
             "2.5e-07,true,null,\"\xc3\xa9\\n\\\"\\\\\\u0001\"],\"b\":1,\"n\":0}");
+
+  // Overflowing float literal must not abort in PythonFloat.
+  auto inf_doc = json::Parse(R"({"x": 1e999, "y": -1e999})");
+  ASSERT_TRUE(inf_doc);
+  EXPECT_EQ(llmp::runtime::RenderPythonJson(inf_doc->root()),
+            R"({"x":Infinity,"y":-Infinity})");
+}
+
+TEST(DecisionRecord, RejectsNonFiniteSystemOneNumbersAndHandlesSingleChoiceConfidence) {
+  // Non-finite numbers in state, instructions, or criteria return 400 instead of aborting.
+  auto bad_state = api::ParseSystemOneRequest(
+      R"({"model":"m","state":{"x":1e999},"questions":{"q":{"type":"noul"}}})");
+  ASSERT_FALSE(bad_state.has_value());
+  EXPECT_EQ(bad_state.error().status, 400);
+  EXPECT_EQ(bad_state.error().param, "state");
+
+  auto bad_inst = api::ParseSystemOneRequest(
+      R"({"model":"m","state":"ok","questions":{"q":{"type":"noul","instructions":{"k":1e999}}}})");
+  ASSERT_FALSE(bad_inst.has_value());
+  EXPECT_EQ(bad_inst.error().status, 400);
+  EXPECT_EQ(bad_inst.error().param, "instructions");
+
+  auto bad_crit = api::ParseSystemOneRequest(
+      R"({"model":"m","state":"ok","questions":{"q":{"type":"choice","criteria":{"a":{"v":1e999}}}}})");
+  ASSERT_FALSE(bad_crit.has_value());
+  EXPECT_EQ(bad_crit.error().status, 400);
+  EXPECT_EQ(bad_crit.error().param, "criteria");
+
+  // 1-option choice question must produce finite confidence (1.0) and valid JSON.
+  auto single_choice = api::ParseSystemOneRequest(
+      R"({"model":"m","state":"ok","questions":[{"id":"c1","type":"choice","options":["only"]}]})");
+  ASSERT_TRUE(single_choice.has_value()) << single_choice.error().message;
+  llmp::runtime::DecisionRecord record;
+  record.tokens = {1, 2, 3};
+  record.option_ids = {{"only"}};
+  const std::array<double, 1> logits{2.5};
+  const api::SystemOneResult res = llmp::runtime::DecisionAnswers(*single_choice, record, logits);
+  ASSERT_EQ(res.answers.size(), 1U);
+  EXPECT_TRUE(std::isfinite(res.answers[0].confidence));
+  EXPECT_DOUBLE_EQ(res.answers[0].confidence, 1.0);
+  const std::string json_out = llmp::runtime::DecisionJson("m", *single_choice, res);
+  auto parsed_out = json::Parse(json_out);
+  ASSERT_TRUE(parsed_out.has_value()) << json_out;
 }
 
 // A decision record's options as upstream's question_options makes them:

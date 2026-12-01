@@ -343,8 +343,9 @@ struct EmbeddingResult {
 std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view body,
                                                              RequestMemory* memory = nullptr);
 std::uint64_t RequestBytes(const EmbeddingRequest& request);
-std::string EmbeddingJson(std::string_view model, const EmbeddingRequest& request,
-                          const EmbeddingResult& result);
+std::expected<std::string, Error> EmbeddingJson(std::string_view model,
+                                                const EmbeddingRequest& request,
+                                                const EmbeddingResult& result);
 
 struct SystemOneRenderedPrompt {
   std::string text;

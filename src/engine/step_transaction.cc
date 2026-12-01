@@ -764,6 +764,7 @@ bool StepTransaction::TryPrelaunchPipelined(ModelRunner& runner, ModelRunner::Pl
   if (cur_request.batch) return false;
   const std::size_t seg_count = cur_shape.segments.size();
   if (seg_count == 0 || seg_count > providers::ConditionalRelayParams::kMaxSegments) return false;
+  if (seg_count > 1 && runner.StageHasInPlaceState(cur_shape.stage)) return false;
   if (cur_request.pipeline.stop_tokens.size() > providers::ConditionalRelayParams::kMaxStopTokens) {
     return false;
   }
@@ -1112,12 +1113,12 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
         if (auto allowed = runner_.CheckAdmission(request.shape.segments[i], request.shape.stage,
                                                   request.advance, permit);
             !allowed) {
-          runner_.QuarantinePipelineShape(completed.shape);
+          runner_.DiscardPipelinedShape(completed.shape);
           return std::unexpected(allowed.error());
         }
       }
       if (auto places = runner_.slots_.CheckPlaces(); !places) {
-        runner_.QuarantinePipelineShape(completed.shape);
+        runner_.DiscardPipelinedShape(completed.shape);
         return Refused(places.error());
       }
       bool over_budget = false;
@@ -1126,7 +1127,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
           std::span(completed.segment_output_bytes).first(request.shape.segments.size()),
           completed.joined_output_bytes, &over_budget);
       if (!owned) {
-        runner_.QuarantinePipelineShape(completed.shape);
+        runner_.DiscardPipelinedShape(completed.shape);
         return std::unexpected(
             StepRefusal{.what = owned.error(), .capacity_refused = over_budget});
       }
@@ -1149,7 +1150,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
         src_off += static_cast<std::size_t>(bytes);
       }
       if (PipelinedReadbackWanted(request, report)) {
-        runner_.QuarantinePipelineShape(completed.shape);
+        runner_.DiscardPipelinedShape(completed.shape);
         return Refused("a pipelined step unexpectedly requested head-row readback");
       }
       if (request.advance) {
@@ -1161,7 +1162,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
         if (auto published = runner_.slots_.SetPositions(
                 std::span(positions).first(request.shape.segments.size()));
             !published) {
-          runner_.QuarantinePipelineShape(completed.shape);
+          runner_.DiscardPipelinedShape(completed.shape);
           return Refused(published.error(), false);
         }
       }
@@ -1173,7 +1174,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
     // device state was already stepped by completed_pipelined_. Disjoint slots
     // (e.g. a new request's prefill on slot 1) leave slot 0's result intact.
     if (ShapesOverlapSlots(runner_.completed_pipelined_->shape, request.shape)) {
-      runner_.QuarantinePipelineShape(runner_.completed_pipelined_->shape);
+      runner_.DiscardPipelinedShape(runner_.completed_pipelined_->shape);
       runner_.completed_pipelined_.reset();
     }
   }
@@ -1239,7 +1240,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
               cur.joined_output_bytes, &over_budget);
           if (!owned) {
             (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
-            runner_.QuarantinePipelineShape(cur.shape);
+            runner_.DiscardPipelinedShape(cur.shape);
             return std::unexpected(
                 StepRefusal{.what = owned.error(), .capacity_refused = over_budget});
           }
@@ -1262,7 +1263,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
           }
           if (PipelinedReadbackWanted(request, report)) {
             (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
-            runner_.QuarantinePipelineShape(cur.shape);
+            runner_.DiscardPipelinedShape(cur.shape);
             return Refused("a pipelined step unexpectedly requested head-row readback");
           }
           if (request.advance) {
@@ -1275,7 +1276,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
                     std::span(positions).first(request.shape.segments.size()));
                 !published) {
               (void)runner_.DrainPipelined(/*discard_if_ran=*/true);
-              runner_.QuarantinePipelineShape(cur.shape);
+              runner_.DiscardPipelinedShape(cur.shape);
               return Refused(published.error(), false);
             }
           }
@@ -1293,7 +1294,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
         }
         if (runner_.completed_pipelined_ &&
             ShapesOverlapSlots(runner_.completed_pipelined_->shape, request.shape)) {
-          runner_.QuarantinePipelineShape(runner_.completed_pipelined_->shape);
+          runner_.DiscardPipelinedShape(runner_.completed_pipelined_->shape);
           runner_.completed_pipelined_.reset();
         }
       }
@@ -1303,7 +1304,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Run(const StepRequest& r
       }
       if (runner_.completed_pipelined_ &&
           ShapesOverlapSlots(runner_.completed_pipelined_->shape, request.shape)) {
-        runner_.QuarantinePipelineShape(runner_.completed_pipelined_->shape);
+        runner_.DiscardPipelinedShape(runner_.completed_pipelined_->shape);
         runner_.completed_pipelined_.reset();
       }
     }

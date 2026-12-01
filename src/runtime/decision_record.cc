@@ -71,17 +71,28 @@ void AppendPythonString(std::string_view s, std::string& out) {
 // decimal exponents in [-4, 16), else d.ddde+XX (at least two exponent
 // digits), always with a '.' or an exponent.
 std::string PythonFloat(double v) {
+  if (std::isnan(v)) return "NaN";
+  if (std::isinf(v)) return std::signbit(v) ? "-Infinity" : "Infinity";
   if (v == 0.0) return std::signbit(v) ? "-0.0" : "0.0";
   std::array<char, 64> buf{};
   auto [end, ec] =
       std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::scientific);
+  if (ec != std::errc()) return "0.0";
   std::string sci(buf.data(), end);  // [-]d[.ddd]e[+-]XX
   const bool negative = sci.front() == '-';
   if (negative) sci.erase(0, 1);
   const auto e = sci.find('e');
+  if (e == std::string::npos) return negative ? "-" + sci : sci;
   std::string digits = sci.substr(0, e);
   std::erase(digits, '.');
-  const int exponent = std::stoi(sci.substr(e + 1));
+  int exponent = 0;
+  std::string_view exp_sv(sci.data() + e + 1, sci.size() - e - 1);
+  if (exp_sv.starts_with('+')) exp_sv.remove_prefix(1);
+  const auto [exp_end, exp_ec] =
+      std::from_chars(exp_sv.data(), exp_sv.data() + exp_sv.size(), exponent);
+  if (exp_ec != std::errc() || exp_end != exp_sv.data() + exp_sv.size()) {
+    return negative ? "-" + sci : sci;
+  }
   std::string out = negative ? "-" : "";
   if (exponent >= -4 && exponent < 16) {
     if (exponent < 0) {
@@ -421,7 +432,8 @@ api::SystemOneResult DecisionAnswers(const api::SystemOneRequest& request,
         break;
       case api::SystemOneQuestionType::kChoice:
         a.choice_answer = record.option_ids[q][static_cast<std::size_t>(top)];
-        a.confidence = std::clamp((a.top_probability - uniform) / (1.0 - uniform), 0.0, 1.0);
+        a.confidence =
+            n > 1 ? std::clamp((a.top_probability - uniform) / (1.0 - uniform), 0.0, 1.0) : 1.0;
         break;
       case api::SystemOneQuestionType::kScore: {
         // TypeSafe's published score confidence (docs.typesafe.ai

@@ -29,6 +29,26 @@ using detail::Bad;
 using detail::ChargeParser;
 using detail::Ignored;
 
+bool HasNonFiniteNumber(json::Value v) {
+  if (v.is_number() && !v.is_integer()) {
+    const auto d = v.float64();
+    return !d || !std::isfinite(*d);
+  }
+  if (v.is_array()) {
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (HasNonFiniteNumber(v.at(i))) return true;
+    }
+    return false;
+  }
+  if (v.is_object()) {
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (HasNonFiniteNumber(v.member(i))) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view body,
@@ -70,6 +90,9 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
       request.model = std::string(v.string());
       has_model = true;
     } else if (key == "state") {
+      if (HasNonFiniteNumber(v)) {
+        return Bad("state must not contain non-finite numbers", "state");
+      }
       has_state = true;
       if (v.is_string()) {
         request.state = std::string(v.string());
@@ -226,6 +249,9 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           q.prompt = std::string(val.string());
         }
       } else if (key == "instructions") {
+        if (HasNonFiniteNumber(val)) {
+          return Bad("question instructions must not contain non-finite numbers", "instructions");
+        }
         if (val.is_string()) {
           q.instructions = std::string(val.string());
         } else if (val.is_object() || val.is_array()) {
@@ -235,10 +261,16 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           return Bad("question instructions must be a string, an object or an array", "questions");
         }
       } else if (key == "criteria") {
+        if (HasNonFiniteNumber(val)) {
+          return Bad("question criteria must not contain non-finite numbers", "criteria");
+        }
         if (!val.is_null()) {
           criteria_node = val;
         }
       } else if (key == "options") {
+        if (HasNonFiniteNumber(val)) {
+          return Bad("question options must not contain non-finite numbers", "options");
+        }
         options_node = val;
       } else if (key == "legend") {
         legend_node = val;

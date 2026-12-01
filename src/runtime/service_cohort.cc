@@ -845,13 +845,19 @@ std::expected<void, std::string> NodeBackend::Advance(
       drain_all_deferred();
     }
   }
+  const bool cohort_blocks_pipeline = std::ranges::any_of(cohort_, [](const ChatWork* other) {
+    if (other == nullptr || other->terminal()) return false;
+    return other->stage == ChatWork::Stage::kPrompt || other->stage == ChatWork::Stage::kMedia ||
+           other->exchange.Paused() || other->wait != CapacityWait::kNone;
+  });
   for (ChatWork* frame : stepped) {
     const bool defer = can_overlap && frame->literal == nullptr &&
                        frame->request.stop == nullptr && !frame->output.has_logprobs() &&
                        !(frame->rendered.tools && frame->rendered.tools->sampling) &&
                        !frame->exchange.Paused() && !frame->exchange.Yielding();
     frame->output.SetDeferDrain(defer);
-    frame->generation_session->SetDisablePipeline(frame->request.stop != nullptr);
+    frame->generation_session->SetDisablePipeline(frame->request.stop != nullptr ||
+                                                  cohort_blocks_pipeline);
   }
   const auto wave_start = Clock::now();
   auto advanced = cohort_model_->RunGenerationWave(sessions, true);

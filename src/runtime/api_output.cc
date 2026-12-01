@@ -342,15 +342,22 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
       std::size_t{std::max(
           {request.logprobs.value_or(0), request.prompt_logprobs.value_or(0), std::uint32_t{1}})} +
       1;
+  constexpr double kLogprobEpsilon = 1e-5;
+  const auto clamp_logprob = [](double lp) -> std::optional<double> {
+    if (!std::isfinite(lp) || lp > kLogprobEpsilon) {
+      return std::nullopt;
+    }
+    return lp > 0.0 ? 0.0 : lp;
+  };
   const auto charge_rows = [&](std::span<const TokenLogprob> rows) {
     for (const auto& row : rows) {
       if (!charge(kScoreRowBytes) || !charge_text(row.token) || row.top.size() > most_top ||
-          (row.logprob && (!std::isfinite(*row.logprob) || *row.logprob > 0))) {
+          (row.logprob && !clamp_logprob(*row.logprob))) {
         return false;
       }
       for (const auto& score : row.top) {
-        if (!charge(kTopScoreBytes) || !charge_text(score.token) || !std::isfinite(score.logprob) ||
-            score.logprob > 0 || score.rank == 0) {
+        if (!charge(kTopScoreBytes) || !charge_text(score.token) || !clamp_logprob(score.logprob) ||
+            score.rank == 0) {
           return false;
         }
       }
@@ -380,7 +387,7 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
         offsets += ',';
       }
       tokens += Quoted(row.token);
-      scores += row.logprob ? std::format("{:.17g}", *row.logprob) : "null";
+      scores += row.logprob ? std::format("{:.17g}", *clamp_logprob(*row.logprob)) : "null";
       offsets += std::to_string(row.text_offset);
       if (!row.logprob) {
         top += "null";
@@ -392,9 +399,10 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
           if (j >= *request.logprobs && score.id != row.id) {
             continue;
           }
-          const auto [at, inserted] = unique.try_emplace(score.token, score.logprob);
+          const double clamped = *clamp_logprob(score.logprob);
+          const auto [at, inserted] = unique.try_emplace(score.token, clamped);
           if (!inserted) {
-            at->second = std::max(at->second, score.logprob);
+            at->second = std::max(at->second, clamped);
           }
         }
         bool first = true;
@@ -436,7 +444,8 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
           }
           first = false;
           prompt_scores += std::format(R"({}:{{"logprob":{:.17g},"rank":{},"decoded_token":{}}})",
-                                       Quoted(std::to_string(score.id)), score.logprob, score.rank,
+                                       Quoted(std::to_string(score.id)),
+                                       *clamp_logprob(score.logprob), score.rank,
                                        Quoted(score.token));
         }
         prompt_scores += '}';
