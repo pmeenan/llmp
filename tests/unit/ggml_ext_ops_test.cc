@@ -15375,23 +15375,26 @@ TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact
     }
   }
 
-  // 2. DualGateProjTanhMix: BF16, F16, F32 weights, width=2304 k=64 and width=37 k=16, rows=1..4.
+  // 2. DualGateProjTanhMix: BF16, F16, F32 weights, width=2304 k=64, width=37 k=16, and
+  // width=37 k=8, across decode (rows=1..4) and tiled prefill (rows=5, 64, 131).
   struct GateCase {
     ggml_type type;
     std::int64_t width;
     std::int64_t k;
   };
+  constexpr std::int64_t kMaxGateRows = 131;
   for (const GateCase gc : {GateCase{GGML_TYPE_BF16, 2304, 64}, GateCase{GGML_TYPE_F16, 2304, 64},
-                            GateCase{GGML_TYPE_F32, 2304, 64}, GateCase{GGML_TYPE_BF16, 37, 16}}) {
+                            GateCase{GGML_TYPE_F32, 2304, 64}, GateCase{GGML_TYPE_BF16, 37, 16},
+                            GateCase{GGML_TYPE_F32, 37, 8}}) {
     const std::size_t w_elems = static_cast<std::size_t>(gc.k * gc.width);
     const std::vector<float> fw_f32 = Normal(22000U + w_elems, w_elems, 0.2f);
     const std::vector<float> gw_f32 = Normal(22100U + w_elems, w_elems, 0.2f);
     const std::vector<float> x_all =
-        Normal(22200U + w_elems, static_cast<std::size_t>(gc.width * 4), 1.0f);
+        Normal(22200U + w_elems, static_cast<std::size_t>(gc.width * kMaxGateRows), 1.0f);
     const std::vector<float> m_all =
-        Normal(22300U + w_elems, static_cast<std::size_t>(gc.width * 4), 1.0f);
+        Normal(22300U + w_elems, static_cast<std::size_t>(gc.width * kMaxGateRows), 1.0f);
     const std::vector<float> d_all =
-        Normal(22400U + w_elems, static_cast<std::size_t>(gc.k * 4), 0.5f);
+        Normal(22400U + w_elems, static_cast<std::size_t>(gc.k * kMaxGateRows), 0.5f);
 
     std::vector<float> fw_ref(w_elems);
     std::vector<float> gw_ref(w_elems);
@@ -15427,7 +15430,7 @@ TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact
     }
 
     std::vector<float> row0_ref;
-    for (const std::int64_t rows : {1, 2, 3, 4}) {
+    for (const std::int64_t rows : {1, 2, 3, 4, 5, 64, 131}) {
       std::vector<float> xr(x_all.begin(), x_all.begin() + (gc.width * rows));
       std::vector<float> mr(m_all.begin(), m_all.begin() + (gc.width * rows));
       std::vector<float> dr(d_all.begin(), d_all.begin() + (gc.k * rows));
@@ -15457,7 +15460,7 @@ TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact
       ExpectNmse(got, want, 1e-11, "dual_gate_proj_tanh_mix");
       if (rows == 1) {
         row0_ref = got;
-      } else {
+      } else if (rows <= 4) {
         EXPECT_EQ(std::memcmp(got.data(), row0_ref.data(),
                               static_cast<std::size_t>(gc.width) * sizeof(float)),
                   0)

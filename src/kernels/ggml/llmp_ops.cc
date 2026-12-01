@@ -6764,10 +6764,10 @@ std::expected<void, KernelFailure> CheckDualGateProjTanhMix(const ggml_tensor* n
   if (!IsF32(node) || !IsF32(x) || !IsF32(m) || !IsF32(down) || !weight_type_ok ||
       gain_w->type != forget_w->type || !Shaped(node, width, rows, 1) ||
       !Shaped(x, width, rows, 1) || !Shaped(m, width, rows, 1) || !Shaped(down, k, rows, 1) ||
-      !Shaped(forget_w, k, width, 1) || !Shaped(gain_w, k, width, 1) || rows < 1 || rows > 4 ||
+      !Shaped(forget_w, k, width, 1) || !Shaped(gain_w, k, width, 1) || rows < 1 || rows > 65535 ||
       k < 8 || k > 512 || (k % 8) != 0 || std::cmp_greater(width, kInt32Max)) {
     return Rejected(
-        "dual_gate_proj_tanh_mix requires F32 x/m [W, R], down [K, R] (R in 1..4, K%8==0, "
+        "dual_gate_proj_tanh_mix requires F32 x/m [W, R], down [K, R] (R in 1..65535, K%8==0, "
         "8<=K<=512), and matching BF16/F16/F32 forget/gain [K, W]");
   }
   if (!Packed(node) || !Packed(x) || !Packed(m) || !Packed(down) || !Packed(forget_w) ||

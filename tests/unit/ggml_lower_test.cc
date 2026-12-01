@@ -4964,10 +4964,11 @@ TEST(GgmlLowerTest, Track2CCRouterBf16VecDualGateAndShortConvAddLowering) {
         << "router_f32 F32 rows=" << rows;
   }
 
-  // Fix 3: DualGateProjTanhMix selects llmp.dual_gate_proj_tanh_mix at rows=1..4 (BF16 & F32)
-  // and leaves rows=8 unfused for prefill GEMMs.
+  // Fix 3: DualGateProjTanhMix selects llmp.dual_gate_proj_tanh_mix for both
+  // decode (rows=1..4) and tiled prefill (rows > 4) with BF16 & F32 weights.
   for (const Encoding w_enc : {Encoding::kBF16, Encoding::kF32}) {
-    for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{8}}) {
+    for (const std::uint64_t rows :
+         {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{8}, std::uint64_t{64}}) {
       ir::Builder b;
       const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, rows})));
       const auto m = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2304, rows})));
@@ -4986,7 +4987,7 @@ TEST(GgmlLowerTest, Track2CCRouterBf16VecDualGateAndShortConvAddLowering) {
       const bool fused = std::ranges::any_of(plan->steps, [&](const auto& s) {
         return registry.at(s.implementation).name == kg::kDualGateProjTanhMixName;
       });
-      EXPECT_EQ(fused, rows <= 4) << "rows=" << rows;
+      EXPECT_TRUE(fused) << "rows=" << rows;
     }
   }
 

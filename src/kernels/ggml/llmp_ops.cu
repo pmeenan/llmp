@@ -4633,6 +4633,160 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// Tiled prefill kernel (rows > 4) for DualGateProjTanhMix: eliminates
+// materializing [width, rows] F32 forget_raw / gain_raw intermediates in DRAM
+// by fusing forget_w @ down, gain_w @ down, and (1 - tanh(f)) * x + tanh(g) * m
+// into a single 64x64 tiled pass.
+template <typename WeightT>
+__global__ void __launch_bounds__(256)
+    DualGateProjTanhMixTiledKernel(const float* x, const float* m, const float* down,
+                                   const WeightT* forget_w, const WeightT* gain_w,
+                                   float* __restrict__ out, int width, int rows, int k) {
+  ggml_cuda_pdl_lc();
+  ggml_cuda_pdl_sync();
+  asm volatile("" : : : "memory");
+
+  // Transposed tiles [BK=16][64 + 4] (stride 68 = multiple of 4 floats = 16B) so
+  // the inner loop issues 128-bit LDS.128 loads with zero bank conflicts.
+  constexpr int kTileStride = 64 + 4;
+  __shared__ float s_down[16][kTileStride];
+  __shared__ float s_fw[16][kTileStride];
+  __shared__ float s_gw[16][kTileStride];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int w_base = static_cast<int>(blockIdx.x) * 64;
+  const int r_base = static_cast<int>(blockIdx.y) * 64;
+  const int ty = tid >> 4;  // 0..15 -> 4 rows
+  const int tx = tid & 15;  // 0..15 -> 4 contiguous width elements
+
+  const int load_row = tid >> 2;      // 0..63
+  const int load_c = (tid & 3) << 2;  // 0, 4, 8, 12
+  const bool down_vec4 = (reinterpret_cast<std::uintptr_t>(down) & 15U) == 0;
+
+  float f_acc[4][4];
+  float g_acc[4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      f_acc[i][j] = 0.0f;
+      g_acc[i][j] = 0.0f;
+    }
+  }
+
+  for (int k0 = 0; k0 < k; k0 += 16) {
+    const int c_abs = k0 + load_c;
+    const bool c_in = c_abs < k;  // k % 8 == 0 guarantees c_abs + 3 < k when c_in
+
+    const int r = r_base + load_row;
+    float4 dv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (r < rows && c_in) {
+      const float* dp = down + (static_cast<std::int64_t>(r) * k) + c_abs;
+      if (down_vec4) {
+        dv = *reinterpret_cast<const float4*>(dp);
+      } else {
+        dv = make_float4(dp[0], dp[1], dp[2], dp[3]);
+      }
+    }
+    s_down[load_c + 0][load_row] = dv.x;
+    s_down[load_c + 1][load_row] = dv.y;
+    s_down[load_c + 2][load_row] = dv.z;
+    s_down[load_c + 3][load_row] = dv.w;
+
+    const int w = w_base + load_row;
+    float4 fv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 gv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (w < width && c_in) {
+      const std::int64_t w_off = (static_cast<std::int64_t>(w) * k) + c_abs;
+      if constexpr (std::is_same_v<WeightT, float>) {
+        fv = *reinterpret_cast<const float4*>(forget_w + w_off);
+        gv = *reinterpret_cast<const float4*>(gain_w + w_off);
+      } else if constexpr (std::is_same_v<WeightT, nv_bfloat16>) {
+        const uint2 fu = *reinterpret_cast<const uint2*>(forget_w + w_off);
+        const uint2 gu = *reinterpret_cast<const uint2*>(gain_w + w_off);
+        const float2 f01 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&fu.x));
+        const float2 f23 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&fu.y));
+        const float2 g01 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&gu.x));
+        const float2 g23 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&gu.y));
+        fv = make_float4(f01.x, f01.y, f23.x, f23.y);
+        gv = make_float4(g01.x, g01.y, g23.x, g23.y);
+      } else {
+        const uint2 fu = *reinterpret_cast<const uint2*>(forget_w + w_off);
+        const uint2 gu = *reinterpret_cast<const uint2*>(gain_w + w_off);
+        const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&fu.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&fu.y));
+        const float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&gu.x));
+        const float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&gu.y));
+        fv = make_float4(f01.x, f01.y, f23.x, f23.y);
+        gv = make_float4(g01.x, g01.y, g23.x, g23.y);
+      }
+    }
+    s_fw[load_c + 0][load_row] = fv.x;
+    s_fw[load_c + 1][load_row] = fv.y;
+    s_fw[load_c + 2][load_row] = fv.z;
+    s_fw[load_c + 3][load_row] = fv.w;
+    s_gw[load_c + 0][load_row] = gv.x;
+    s_gw[load_c + 1][load_row] = gv.y;
+    s_gw[load_c + 2][load_row] = gv.z;
+    s_gw[load_c + 3][load_row] = gv.w;
+
+    __syncthreads();
+
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+      const float4 dr = *reinterpret_cast<const float4*>(&s_down[kk][ty << 2]);
+      const float4 fr = *reinterpret_cast<const float4*>(&s_fw[kk][tx << 2]);
+      const float4 gr = *reinterpret_cast<const float4*>(&s_gw[kk][tx << 2]);
+      const float d_arr[4] = {dr.x, dr.y, dr.z, dr.w};
+      const float f_arr[4] = {fr.x, fr.y, fr.z, fr.w};
+      const float g_arr[4] = {gr.x, gr.y, gr.z, gr.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          f_acc[i][j] = fmaf(d_arr[i], f_arr[j], f_acc[i][j]);
+          g_acc[i][j] = fmaf(d_arr[i], g_arr[j], g_acc[i][j]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const int w0 = w_base + (tx << 2);
+  const bool vec4_ok = ((width & 3) == 0) && ((w0 + 3) < width) &&
+                       (((reinterpret_cast<std::uintptr_t>(x) |
+                          reinterpret_cast<std::uintptr_t>(m) |
+                          reinterpret_cast<std::uintptr_t>(out)) &
+                         15U) == 0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r_base + (ty << 2) + i;
+    if (r >= rows) continue;
+    const std::int64_t row_off = static_cast<std::int64_t>(r) * width;
+    if (vec4_ok) {
+      const std::int64_t idx = row_off + w0;
+      const float4 xv = *reinterpret_cast<const float4*>(x + idx);
+      const float4 mv = *reinterpret_cast<const float4*>(m + idx);
+      const float4 ov = make_float4((xv.x - tanhf(f_acc[i][0]) * xv.x) + tanhf(g_acc[i][0]) * mv.x,
+                                    (xv.y - tanhf(f_acc[i][1]) * xv.y) + tanhf(g_acc[i][1]) * mv.y,
+                                    (xv.z - tanhf(f_acc[i][2]) * xv.z) + tanhf(g_acc[i][2]) * mv.z,
+                                    (xv.w - tanhf(f_acc[i][3]) * xv.w) + tanhf(g_acc[i][3]) * mv.w);
+      *reinterpret_cast<float4*>(out + idx) = ov;
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int w = w0 + j;
+        if (w < width) {
+          const std::int64_t idx = row_off + w;
+          const float xv = x[idx];
+          const float mv = m[idx];
+          out[idx] = (xv - tanhf(f_acc[i][j]) * xv) + tanhf(g_acc[i][j]) * mv;
+        }
+      }
+    }
+  }
+}
+
 namespace {
 
 bool BlockMixOptInSmem(int device, std::size_t need_smem) {
@@ -5188,12 +5342,32 @@ std::expected<void, KernelFailure> RunDualGateProjTanhMix(LaunchContext& launch,
     const int width = static_cast<int>(x->ne[0]);
     const int rows = static_cast<int>(x->ne[1]);
     const int k = static_cast<int>(down->ne[0]);
-    const dim3 grid(static_cast<unsigned>((width + 31) / 32));
-    const dim3 block(256);
     const auto* xp = static_cast<const float*>(x->data);
     const auto* mp = static_cast<const float*>(m->data);
     const auto* dp = static_cast<const float*>(down->data);
     auto* op = static_cast<float*>(node->data);
+    if (rows > 4) {
+      const dim3 grid(static_cast<unsigned>((width + 63) / 64),
+                      static_cast<unsigned>((rows + 63) / 64));
+      const auto params =
+          ggml_cuda_kernel_launch_params(grid, dim3(256), std::size_t{0}, context.stream());
+      if (forget_w->type == GGML_TYPE_BF16) {
+        ggml_cuda_kernel_launch(DualGateProjTanhMixTiledKernel<nv_bfloat16>, params, xp, mp, dp,
+                                static_cast<const nv_bfloat16*>(forget_w->data),
+                                static_cast<const nv_bfloat16*>(gain_w->data), op, width, rows, k);
+      } else if (forget_w->type == GGML_TYPE_F16) {
+        ggml_cuda_kernel_launch(DualGateProjTanhMixTiledKernel<half>, params, xp, mp, dp,
+                                static_cast<const half*>(forget_w->data),
+                                static_cast<const half*>(gain_w->data), op, width, rows, k);
+      } else {
+        ggml_cuda_kernel_launch(DualGateProjTanhMixTiledKernel<float>, params, xp, mp, dp,
+                                static_cast<const float*>(forget_w->data),
+                                static_cast<const float*>(gain_w->data), op, width, rows, k);
+      }
+      return;
+    }
+    const dim3 grid(static_cast<unsigned>((width + 31) / 32));
+    const dim3 block(256);
     const auto is_static_weight = [](const ggml_tensor* t) {
       return t != nullptr && t->op == GGML_OP_NONE && t->view_src == nullptr &&
              (t->flags & GGML_TENSOR_FLAG_INPUT) == 0;

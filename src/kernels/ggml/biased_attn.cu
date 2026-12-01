@@ -182,9 +182,9 @@ int DecodeSplits(int device, const ggml_tensor* node, int owner_count = 1) {
   const int nsm = ggml_cuda_info().devices[device].nsm;
   const std::int64_t total_groups = rows * (heads / gqa) * owner_count;
   // Long contexts (cells >= 4096) with low-register F16 GQA <= 3 fit 5 CTAs/SM
-  // on sm_121a; targeting 5 * nsm puts 20 warps/SM in flight in one full wave.
-  const bool fit_5x =
-      owner_count == 1 && cells >= 4096 && gqa <= 3 && node->src[1]->type == GGML_TYPE_F16;
+  // on sm_121a for both solo and multi-owner decode; targeting 5 * nsm puts
+  // 20 warps/SM in flight in one full wave.
+  const bool fit_5x = cells >= 4096 && gqa <= 3 && node->src[1]->type == GGML_TYPE_F16;
   const std::int64_t target_hi = std::int64_t{fit_5x ? 5 : 4} * nsm;
   if (total_groups >= target_hi) return 1;
   const int want_hi = static_cast<int>((target_hi + total_groups - 1) / total_groups);
@@ -1351,11 +1351,12 @@ struct OwnerKernelArgs {
   float scale = 1.0f;
 };
 
-template <typename KvT, int kRelMode>
-constexpr int kOwnerDecodeMinBlocks = (kRelMode == 2 || std::is_same_v<KvT, float>) ? 2 : 4;
+template <typename KvT, int kGqa, int kRelMode>
+constexpr int kOwnerDecodeMinBlocks =
+    (kRelMode == 2 || std::is_same_v<KvT, float>) ? 2 : (kGqa <= 3 ? 5 : 4);
 
 template <typename KvT, typename MaskT, int kGqa, int kRelMode>
-__global__ void __launch_bounds__(kDecodeWarps * 32, kOwnerDecodeMinBlocks<KvT, kRelMode>)
+__global__ void __launch_bounds__(kDecodeWarps * 32, kOwnerDecodeMinBlocks<KvT, kGqa, kRelMode>)
     BiasedAttnOwnerDecode128Kernel(const __grid_constant__ OwnerKernelArgs p) {
   ggml_cuda_pdl_sync();
   const int split = static_cast<int>(blockIdx.x);

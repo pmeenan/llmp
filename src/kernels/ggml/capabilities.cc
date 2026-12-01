@@ -2495,7 +2495,7 @@ bool AcceptsDualGateProjTanhMix(const ex::CapabilityQuery& q) {
   const std::uint64_t width = x->ne[0];
   const std::uint64_t rows = x->ne[1];
   const std::uint64_t k = down->ne[0];
-  if (width == 0 || width > static_cast<std::uint64_t>(INT32_MAX) || rows < 1 || rows > 4 ||
+  if (width == 0 || width > static_cast<std::uint64_t>(INT32_MAX) || rows < 1 || rows > 65535 ||
       k < 8 || k > 512 || (k % 8) != 0 || x->ne[2] != 1 || x->ne[3] != 1 || m->ne != x->ne ||
       out->ne != x->ne || down->ne != std::array<std::uint64_t, 4>{k, rows, 1, 1} ||
       forget_w->ne != std::array<std::uint64_t, 4>{k, width, 1, 1} || gain_w->ne != forget_w->ne ||
