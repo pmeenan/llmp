@@ -1527,11 +1527,14 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
         double truth_sum = 0, absolute_sum = 0, maximum = 0;
         for (std::size_t i = 0; i < reference_nll.size(); ++i) {
           const auto actual = life->corpus_scores[i].nll;
+          if (!std::isfinite(actual) || !std::isfinite(reference_nll[i]))
+            return std::unexpected("non-finite corpus NLL score");
           const auto delta = std::abs(actual - reference_nll[i]);
           truth_sum += reference_nll[i];
           absolute_sum += delta;
           maximum = std::max(maximum, delta);
         }
+        EXPECT_TRUE(std::isfinite(maximum));
         const auto targets = static_cast<double>(reference_nll.size());
         EXPECT_LE(std::abs(result.total_nll - truth_sum) / targets, 0.01);
         // Conservative floor of D2's predeclared per-rate bounds (0.00563/0.00561),
@@ -1979,8 +1982,8 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                       selected_count != 241)
                     return std::unexpected("EXL3 O lifecycle reconstruction inventory differs");
                 } else if (record.rows == 1) {
-                  const auto sib3_count = std::ranges::count(
-                      record.implementations, "exl3.device.sibling3_linear.mgemm");
+                  const auto sib3_count = std::ranges::count(record.implementations,
+                                                             "exl3.device.sibling3_linear.mgemm");
                   if (count("linear.gemv") != (mixed_rate ? 14 : 48) ||
                       count("linear.gemm") != (mixed_rate ? 35 : 1) ||
                       count("multi_linear.mgemm") != 24 || sib3_count != 24 ||
@@ -3339,8 +3342,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
                            mgemm_tables.size() * sizeof(std::uint64_t), cudaMemcpyHostToDevice),
                 cudaSuccess);
       ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
-      std::vector<std::vector<float>> mgemm_solo_y(
-          solo_y.size(), std::vector<float>(kRowInvN, 0.0f));
+      std::vector<std::vector<float>> mgemm_solo_y(solo_y.size(),
+                                                   std::vector<float>(kRowInvN, 0.0f));
       {
         const auto mplan1 =
             ex::DefaultMultiGemmPlan(var.codebook, *packed_cap, 1, kRowInvK, kRowInvN, var.bits,

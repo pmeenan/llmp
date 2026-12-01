@@ -110,7 +110,18 @@ constexpr std::uint32_t kContext = 512;
 constexpr std::uint32_t kRows = 64;
 
 std::int32_t Top(std::span<const float> row) {
-  return static_cast<std::int32_t>(std::ranges::max_element(row) - row.begin());
+  EXPECT_FALSE(row.empty());
+  bool all_finite = !row.empty();
+  std::size_t best = 0;
+  for (std::size_t i = 0; i < row.size(); ++i) {
+    if (!std::isfinite(row[i])) {
+      all_finite = false;
+      break;
+    }
+    if (row[i] > row[best]) best = i;
+  }
+  EXPECT_TRUE(all_finite) << "non-finite logit in Top()";
+  return static_cast<std::int32_t>(best);
 }
 
 // ---------------------------------------------------------------- production
@@ -335,6 +346,8 @@ void ExpectClose(std::string_view what, std::span<const float> reference,
   double worst = 0.0;
   double sum = 0.0;
   for (std::size_t j = 0; j < reference.size(); ++j) {
+    ASSERT_TRUE(std::isfinite(reference[j])) << what << " non-finite reference at " << j;
+    ASSERT_TRUE(std::isfinite(production[j])) << what << " non-finite production at " << j;
     const double d = std::fabs(static_cast<double>(reference[j]) - production[j]);
     worst = std::max(worst, d);
     sum += d;
@@ -350,6 +363,7 @@ void ExpectClose(std::string_view what, std::span<const float> reference,
       worst, sum / static_cast<double>(reference.size()));
   EXPECT_TRUE(top == chosen || (reference_margin <= kTieMargin && production_margin <= kTieMargin))
       << what;
+  EXPECT_TRUE(std::isfinite(worst)) << what;
   EXPECT_LE(worst, tolerance) << what;
 }
 
@@ -370,6 +384,7 @@ std::pair<double, double> Distance(std::span<const double> a, std::span<const do
   double sum = 0.0;
   for (std::size_t j = 0; j < a.size(); ++j) {
     const double d = std::fabs(a[j] - b[j]);
+    if (!std::isfinite(d)) return {std::nan(""), std::nan("")};
     worst = std::max(worst, d);
     sum += d;
   }
@@ -383,14 +398,21 @@ void ExpectWithinReferenceSpread(std::string_view what, std::span<const float> r
                                  std::span<const float> production,
                                  const std::vector<std::span<const float>>& llama) {
   ASSERT_EQ(reference.size(), production.size()) << what;
+  for (std::size_t j = 0; j < reference.size(); ++j) {
+    ASSERT_TRUE(std::isfinite(reference[j])) << what << " non-finite reference at " << j;
+    ASSERT_TRUE(std::isfinite(production[j])) << what << " non-finite production at " << j;
+  }
   const auto exact = LogSoftmax(reference);
   const auto served = Distance(LogSoftmax(production), exact);
+  ASSERT_TRUE(std::isfinite(served.first) && std::isfinite(served.second)) << what;
   double spread_max = 0.0;
   double spread_mean = 0.0;
   for (std::size_t g = 0; g < llama.size(); ++g) {
     ASSERT_EQ(llama[g].size(), reference.size()) << what;
     std::vector<double> lp(llama[g].begin(), llama[g].end());
     const auto d = Distance(lp, exact);
+    ASSERT_TRUE(std::isfinite(d.first) && std::isfinite(d.second))
+        << what << " llama geometry " << g;
     std::printf(
         "%.*s: llama.cpp geometry %zu against the reference: max |logprob difference| "
         "%.4f, mean %.5f\n",

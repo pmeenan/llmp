@@ -389,8 +389,10 @@ TEST(GgmlOpsRelativeBiasGpu, LogScalingMatchesTheReference) {
     const double truth =
         1.0 + 0.1 * std::log(std::max((static_cast<double>(p[i]) + 1.0) / 8192.0, 1.0));
     EXPECT_NEAR(ran->reference[i], truth, 1e-6) << i;
-    worst = std::max(worst, std::fabs(static_cast<double>(FromBits(ran->device[i])) -
-                                      static_cast<double>(ran->reference[i])));
+    const float dv = FromBits(ran->device[i]);
+    ASSERT_TRUE(std::isfinite(dv) && std::isfinite(ran->reference[i])) << "non-finite at i=" << i;
+    worst = std::max(worst,
+                     std::fabs(static_cast<double>(dv) - static_cast<double>(ran->reference[i])));
   }
   EXPECT_LE(worst, 1e-6);
 }

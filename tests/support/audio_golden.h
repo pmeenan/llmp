@@ -140,9 +140,26 @@ inline Spread Compare(std::span<const float> a, std::span<const float> b, std::s
       dot += x * y;
       na += x * x;
       nb += y * y;
-      s.max_abs = std::max(s.max_abs, std::abs(x - y));
+      const double diff = std::abs(x - y);
+      if (!std::isfinite(diff)) {
+        s.max_abs = std::nan("");
+      } else if (std::isfinite(s.max_abs)) {
+        s.max_abs = std::max(s.max_abs, diff);
+      }
     }
-    s.min_cosine = std::min(s.min_cosine, dot / std::sqrt(na * nb));
+    double cos = 1.0;
+    if (!std::isfinite(dot) || !std::isfinite(na) || !std::isfinite(nb)) {
+      cos = std::nan("");
+    } else if (na > 0.0 && nb > 0.0) {
+      cos = dot / std::sqrt(na * nb);
+    } else if (na > 0.0 || nb > 0.0) {
+      cos = std::nan("");
+    }
+    if (!std::isfinite(cos)) {
+      s.min_cosine = std::nan("");
+    } else if (std::isfinite(s.min_cosine)) {
+      s.min_cosine = std::min(s.min_cosine, cos);
+    }
   }
   s.rel_rms = std::sqrt(num / den);
   return s;

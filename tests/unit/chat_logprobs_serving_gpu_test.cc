@@ -124,15 +124,25 @@ class ChatLogprobsServingGpu : public ::testing::TestWithParam<const char*> {
       ASSERT_GE(common, 1U);
       const auto far = [&](const Arm& a, const Arm& b) {
         double most = 0;
-        for (std::size_t i = 0; i < common; ++i)
-          most = std::max(most, std::abs(a.values[i] - b.values[i]));
+        for (std::size_t i = 0; i < common; ++i) {
+          const double d = std::abs(a.values[i] - b.values[i]);
+          if (!std::isfinite(d)) return std::nan("");
+          most = std::max(most, d);
+        }
         return most;
       };
       for (std::size_t a = 0; a < sample.literal.size(); ++a)
-        for (std::size_t b = a + 1; b < sample.literal.size(); ++b)
-          spread = std::max(spread, far(sample.literal[a], sample.literal[b]));
+        for (std::size_t b = a + 1; b < sample.literal.size(); ++b) {
+          const double d = far(sample.literal[a], sample.literal[b]);
+          ASSERT_TRUE(std::isfinite(d));
+          spread = std::max(spread, d);
+        }
       for (const auto& mine : sample.chat)
-        for (const auto& theirs : sample.literal) distance = std::max(distance, far(mine, theirs));
+        for (const auto& theirs : sample.literal) {
+          const double d = far(mine, theirs);
+          ASSERT_TRUE(std::isfinite(d));
+          distance = std::max(distance, d);
+        }
     }
     std::printf("[%s] literal spread %.3g, chat distance %.3g, allowed %.3g\n", name, spread,
                 distance, (2 * spread) + kBound);

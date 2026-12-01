@@ -1242,10 +1242,7 @@ class Admission:
         short_fn, short_why = short_functional_candidate(all_infos)
         if short_fn is not None:
             if short_fn["name"] == self.me["name"]:
-                if self._functional():
-                    return True
-                self.no_backfill = short_why
-                return False
+                return self._admit_short_functional()
             if self.cls == "exclusive":
                 self.drop_gate()
                 self.no_backfill = short_why
@@ -1275,6 +1272,32 @@ class Admission:
                            if window else {"start": round(at, 3), "count": 1, "jumped": []})
             return True
         return self._shared() if self.cls == "shared" else self._functional()
+
+    def _admit_short_functional(self) -> bool:
+        """Admits a short --gpu-functional candidate under .backfill.lock with gate=False.
+
+        Serializing under .backfill.lock matches _backfill so memory accounting and
+        concurrent admissions cannot race; _functional(gate=False) acquires .gpu.lock
+        shared, which atomically refuses admission if any exclusive job holds .gpu.lock.
+        """
+        fd = os.open(backfill_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
+        for _ in range(20):
+            if try_flock(fd, fcntl.LOCK_EX):
+                break
+            time.sleep(0.05)
+        else:
+            os.close(fd)
+            self.no_backfill = "another job is being backfilled"
+            return False
+        infos = [i for i in scan_jobs(self.root, unfinished=True) if i["name"] != self.me["name"]]
+        all_infos = infos + [dict(self.me, state="running", dir="")]
+        short_fn, short_why = short_functional_candidate(all_infos)
+        if short_fn is None or short_fn["name"] != self.me["name"] or not self._functional(gate=False):
+            os.close(fd)
+            self.no_backfill = short_why
+            return False
+        self.fill_fd = fd
+        return True
 
     def _backfill(self, infos: list[dict]) -> bool:
         """Admits the job ahead of the waiting jobs if backfill_decision allows it.

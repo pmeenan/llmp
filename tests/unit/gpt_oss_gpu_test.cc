@@ -1072,6 +1072,7 @@ TEST(GptOssSwiGluOaiGpuTest, OneGluNodeMatchesTheReferenceOnTheDevice) {
   EXPECT_TRUE(ran->implementations.contains("ggml.swiglu_oai"));
   double worst = 0.0;
   for (std::size_t i = 0; i < want.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(ran->values[i]) && std::isfinite(want[i])) << "non-finite at i=" << i;
     worst = std::max(worst, std::fabs(static_cast<double>(ran->values[i]) - want[i]) /
                                 std::max(1.0, std::fabs(want[i])));
   }
@@ -1129,6 +1130,8 @@ TEST(GptOssAddIdGpuTest, ExpertBiasRowsMatchTheReferenceOnTheDevice) {
   EXPECT_TRUE(ran->implementations.contains("ggml.add_id"));
   double worst = 0.0;
   for (std::size_t i = 0; i < want->size(); ++i) {
+    ASSERT_TRUE(std::isfinite(ran->values[i]) && std::isfinite((*want)[i]))
+        << "non-finite at i=" << i;
     worst = std::max(worst, std::fabs(static_cast<double>(ran->values[i]) - (*want)[i]) /
                                 std::max(1.0, std::fabs(static_cast<double>((*want)[i]))));
   }

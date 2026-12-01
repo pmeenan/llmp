@@ -556,7 +556,10 @@ TEST_F(Qwen38MoeTest, ThePrefillPathMatchesMmqAndTheReference) {
         }
         const double gotv = static_cast<double>(std::bit_cast<float>(
             std::uint32_t{d1_bits[static_cast<std::size_t>((r * 2 * kFfn) + n)]} << 16U));
+        ASSERT_TRUE(std::isfinite(gotv) && std::isfinite(sum))
+            << what << " non-finite at r=" << r << " n=" << n;
         const double error = std::abs(gotv - sum) / ((std::abs(sum) * 0x1p-8) + (magnitude * 1e-6));
+        ASSERT_TRUE(std::isfinite(error)) << what << " non-finite error at r=" << r << " n=" << n;
         worst = std::max(worst, error);
       }
     }

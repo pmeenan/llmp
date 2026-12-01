@@ -790,8 +790,11 @@ TEST(BiasedAttnGpuTest, OwnerBiasedGroupedMatchesSolo) {
     // solo decode by a few FP32 ULPs.
     float max_abs = 0.0F;
     for (std::size_t i = 0; i < grouped->device.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(grouped->device[i]) && std::isfinite(solo->device[i]))
+          << "non-finite output at i=" << i << " seed=" << tc.seed << " owners=" << tc.owners;
       max_abs = std::max(max_abs, std::fabs(grouped->device[i] - solo->device[i]));
     }
+    EXPECT_TRUE(std::isfinite(max_abs));
     EXPECT_LE(max_abs, 1e-4F) << "seed=" << tc.seed << " owners=" << tc.owners;
   }
 }

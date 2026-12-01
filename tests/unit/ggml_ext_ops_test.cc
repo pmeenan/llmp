@@ -1811,6 +1811,8 @@ TEST_F(GgmlExtOpsTest, FusedMulMatQGluMatchesSeparateMmqAndGlu) {
       ASSERT_EQ(fused.size(), separate.size());
       float max_abs = 0.0F;
       for (std::size_t i = 0; i < fused.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(fused[i]) && std::isfinite(separate[i]))
+            << what << " non-finite at i=" << i;
         max_abs = std::max(max_abs, std::abs(fused[i] - separate[i]));
       }
       EXPECT_LE(max_abs, 1e-4F) << what;
@@ -5786,9 +5788,9 @@ TEST_F(GgmlExtOpsTest, EightStreamMmaMatchesTwoFourRootCohortPartitionsExactly) 
           const auto actual = Download(quads[quad].output);
           const auto offset = quad * actual.size();
           if (d512_splitk) {
-            std::vector<double> ref(expected.begin() + static_cast<std::ptrdiff_t>(offset),
-                                    expected.begin() +
-                                        static_cast<std::ptrdiff_t>(offset + actual.size()));
+            std::vector<double> ref(
+                expected.begin() + static_cast<std::ptrdiff_t>(offset),
+                expected.begin() + static_cast<std::ptrdiff_t>(offset + actual.size()));
             ExpectNmse(actual, ref, 1e-6, "owner C8 D512 Split-K");
           } else {
             EXPECT_EQ(
@@ -5964,9 +5966,9 @@ TEST_F(GgmlExtOpsTest, TwelveStreamMmaMatchesThreeFourRootCohortPartitionsExactl
             const auto actual = Download(quads[quad].output);
             const auto offset = quad * actual.size();
             if (d512_splitk) {
-              std::vector<double> ref(expected.begin() + static_cast<std::ptrdiff_t>(offset),
-                                      expected.begin() +
-                                          static_cast<std::ptrdiff_t>(offset + actual.size()));
+              std::vector<double> ref(
+                  expected.begin() + static_cast<std::ptrdiff_t>(offset),
+                  expected.begin() + static_cast<std::ptrdiff_t>(offset + actual.size()));
               ExpectNmse(actual, ref, 1e-6, "owner C12 D512 Split-K");
             } else {
               EXPECT_EQ(std::memcmp(actual.data(), expected.data() + offset,
@@ -6591,8 +6593,7 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
       const bool single_mqa_splitk = !q16 && test.n_kv_max == 0 && test.head == 512 &&
                                      test.heads == 64 && test.kv_heads == 1 && test.rows >= 1 &&
                                      test.rows <= 4;
-      EXPECT_EQ(original->group,
-                single_mqa_splitk ? (test.rows > 1 ? 8 : 16) : (group4 ? 4 : 8))
+      EXPECT_EQ(original->group, single_mqa_splitk ? (test.rows > 1 ? 8 : 16) : (group4 ? 4 : 8))
           << test.name;
       EXPECT_EQ(original->sparse, !group4 && test.n_kv_max > 0 && test.head == 512) << test.name;
       if (original->sparse) {
@@ -8785,7 +8786,8 @@ void GgmlExtOpsTest::SmallOwnerControl(std::uint32_t cap, std::uint32_t small_ow
               EXPECT_EQ(plan->original.mask_prepass, full_plan->mask_prepass);
               EXPECT_GT(plan->original_blocks_per_sm, 0);
               if (d == 256) {
-                auto actual_shape = kg::detail::FlashAttnMmaShapeGqa2(4, launch().device(), cap != 0);
+                auto actual_shape =
+                    kg::detail::FlashAttnMmaShapeGqa2(4, launch().device(), cap != 0);
                 ASSERT_TRUE(actual_shape);
                 EXPECT_EQ(plan->original_blocks_per_sm, actual_shape->blocks_per_sm);
               }
@@ -8882,9 +8884,9 @@ void GgmlExtOpsTest::SmallOwnerControl(std::uint32_t cap, std::uint32_t small_ow
             for (std::size_t quad = 0; quad < quads.size(); ++quad) {
               const auto actual = Download(quads[quad].output);
               const auto offset = quad * actual.size();
-              std::vector<double> ref(expected.begin() + static_cast<std::ptrdiff_t>(offset),
-                                      expected.begin() +
-                                          static_cast<std::ptrdiff_t>(offset + actual.size()));
+              std::vector<double> ref(
+                  expected.begin() + static_cast<std::ptrdiff_t>(offset),
+                  expected.begin() + static_cast<std::ptrdiff_t>(offset + actual.size()));
               ExpectNmse(actual, ref, 1e-6, "small owner cohort");
             }
           };
@@ -11537,7 +11539,10 @@ TEST_F(GgmlExtOpsTest, D128SoftcapCommonAttentionMatchesFp64) {
           double want = 0.0;
           for (std::size_t cell = 0; cell < cells; ++cell)
             want += p[cell] / sum * ggml_fp16_to_fp32(vdata[(kvh * cells + cell) * d + i]);
-          worst = std::max(worst, std::abs(got[(r * heads + h) * d + i] - want));
+          const float gv = got[(r * heads + h) * d + i];
+          ASSERT_TRUE(std::isfinite(gv) && std::isfinite(want))
+              << "non-finite at r=" << r << " h=" << h << " i=" << i;
+          worst = std::max(worst, std::abs(gv - want));
         }
       }
     }
@@ -12180,6 +12185,8 @@ TEST_F(GgmlExtOpsTest, FlashAttnCausalMaskHintMatchesReferenceForCausalAndNonCau
           const std::size_t base = (row * sc.hq + head) * sc.dv;
           double max_err = 0.0;
           for (std::size_t i = 0; i < sc.dv; ++i) {
+            ASSERT_TRUE(std::isfinite(got[base + i]) && std::isfinite(want[i]))
+                << "non-finite at row=" << row << " head=" << head << " i=" << i;
             max_err = std::max(max_err, std::abs(static_cast<double>(got[base + i]) - want[i]));
           }
           EXPECT_LT(max_err, 5e-3) << "row=" << row << " head=" << head;
@@ -12484,11 +12491,11 @@ TEST_F(GgmlExtOpsTest, FlashAttnFa2SoftcapMatchesFp64) {
   std::vector<ggml_fp16_t> k_host(d * cells * hkv);
   std::vector<ggml_fp16_t> v_host(d * cells * hkv);
   for (std::size_t i = 0; i < q_host.size(); ++i)
-    q_host[i] = static_cast<float>((i * 17) % 23 - 11) * 0.15f;
+    q_host[i] = static_cast<float>(static_cast<int>((i * 17) % 23) - 11) * 0.15f;
   for (std::size_t i = 0; i < k_host.size(); ++i)
-    k_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 13) % 19 - 9) * 0.15f);
+    k_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 13) % 19) - 9) * 0.15f);
   for (std::size_t i = 0; i < v_host.size(); ++i)
-    v_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 11) % 17 - 8) * 0.12f);
+    v_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 11) % 17) - 8) * 0.12f);
 
   const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
   const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
@@ -12544,6 +12551,8 @@ TEST_F(GgmlExtOpsTest, FlashAttnFa2SoftcapMatchesFp64) {
           acc += (scores[col] / sum) * ggml_fp16_to_fp32(v_host[(kv_head * cells + col) * d + i]);
         }
         const float gv = got[(row * hq + head) * d + i];
+        ASSERT_TRUE(std::isfinite(gv) && std::isfinite(acc))
+            << "non-finite at row=" << row << " head=" << head << " i=" << i;
         max_err = std::max(max_err, std::abs(static_cast<double>(gv) - acc));
       }
       EXPECT_LT(max_err, 5e-3) << "row=" << row << " head=" << head;
@@ -12563,11 +12572,11 @@ TEST_F(GgmlExtOpsTest, FlashAttnFa2SplitD512MatchesFp64) {
   std::vector<ggml_fp16_t> k_host(d * cells * hkv);
   std::vector<ggml_fp16_t> v_host(d * cells * hkv);
   for (std::size_t i = 0; i < q_host.size(); ++i)
-    q_host[i] = static_cast<float>((i * 17) % 23 - 11) * 0.08f;
+    q_host[i] = static_cast<float>(static_cast<int>((i * 17) % 23) - 11) * 0.08f;
   for (std::size_t i = 0; i < k_host.size(); ++i)
-    k_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 13) % 19 - 9) * 0.08f);
+    k_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 13) % 19) - 9) * 0.08f);
   for (std::size_t i = 0; i < v_host.size(); ++i)
-    v_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 11) % 17 - 8) * 0.10f);
+    v_host[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 11) % 17) - 8) * 0.10f);
 
   const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
   const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
@@ -12617,6 +12626,8 @@ TEST_F(GgmlExtOpsTest, FlashAttnFa2SplitD512MatchesFp64) {
           acc += (scores[col] / sum) * ggml_fp16_to_fp32(v_host[(kv_head * cells + col) * d + i]);
         }
         const float gv = got[(row * hq + head) * d + i];
+        ASSERT_TRUE(std::isfinite(gv) && std::isfinite(acc))
+            << "non-finite at row=" << row << " head=" << head << " i=" << i;
         max_err = std::max(max_err, std::abs(static_cast<double>(gv) - acc));
       }
       EXPECT_LT(max_err, 5e-3) << "row=" << row << " head=" << head;
@@ -12633,7 +12644,7 @@ TEST_F(GgmlExtOpsTest, ConcatRowsAndConcatBf16MatchReference) {
   for (std::size_t s = 0; s < 4; ++s) {
     seg_host[s].resize(static_cast<std::size_t>(width * seg_rows[s]));
     for (std::size_t i = 0; i < seg_host[s].size(); ++i) {
-      seg_host[s][i] = static_cast<float>((i * 7 + s * 31) % 29 - 14) * 0.25f;
+      seg_host[s][i] = static_cast<float>(static_cast<int>((i * 7 + s * 31) % 29) - 14) * 0.25f;
     }
     expected.insert(expected.end(), seg_host[s].begin(), seg_host[s].end());
     segs[s] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, seg_rows[s]), seg_host[s]);
@@ -12666,7 +12677,8 @@ TEST_F(GgmlExtOpsTest, ConcatRowsAndConcatBf16MatchReference) {
     for (std::size_t s = 0; s < 4; ++s) {
       std::vector<ggml_bf16_t> host(static_cast<std::size_t>(bw * seg_rows[s]));
       for (std::size_t i = 0; i < host.size(); ++i) {
-        host[i] = ggml_fp32_to_bf16(static_cast<float>((i * 5 + s * 17) % 23 - 11) * 0.25f);
+        host[i] = ggml_fp32_to_bf16(
+            static_cast<float>(static_cast<int>((i * 5 + s * 17) % 23) - 11) * 0.25f);
       }
       bexpected.insert(bexpected.end(), host.begin(), host.end());
       bsegs[s] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, bw, seg_rows[s]), host);
@@ -15203,6 +15215,8 @@ TEST_F(GgmlExtOpsTest, Track2CCBf16VecDualGateProjTanhMixAndShortConvAddBitExact
       ExpectNmse(got, want, 1e-11, "f32_vec");
       double max_abs = 0.0;
       for (std::size_t i = 0; i < got.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i]) && std::isfinite(want[i]))
+            << "f32_vec non-finite at i=" << i << " k=" << s.k << " n=" << s.n << " rows=" << rows;
         max_abs = std::max(max_abs, std::abs(static_cast<double>(got[i]) - want[i]));
       }
       EXPECT_LE(max_abs, 1e-5) << "f32_vec max_abs k=" << s.k << " n=" << s.n << " rows=" << rows;

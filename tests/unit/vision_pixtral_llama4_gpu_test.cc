@@ -131,22 +131,38 @@ Spread CompareRows(std::span<const float> native, std::span<const float> ref, st
       const double a = planes ? native[r + (rows * c)] : native[(r * width) + c];
       const double b = ref[(r * width) + c];
       const double d = a - b;
-      s.max_abs = std::max(s.max_abs, std::abs(d));
+      if (!std::isfinite(d)) {
+        s.max_abs = std::nan("");
+      } else if (std::isfinite(s.max_abs)) {
+        s.max_abs = std::max(s.max_abs, std::abs(d));
+      }
       diff2 += d * d;
       ref2 += b * b;
       dot += a * b;
       nn += a * a;
       nr += b * b;
     }
-    if (nn > 0.0 && nr > 0.0) {
-      const double cos = dot / std::sqrt(nn * nr);
-      s.min_cosine = std::min(s.min_cosine, cos);
-      cos_sum += cos;
-      ++cos_n;
+    double cos = 1.0;
+    if (!std::isfinite(dot) || !std::isfinite(nn) || !std::isfinite(nr)) {
+      cos = std::nan("");
+    } else if (nn > 0.0 && nr > 0.0) {
+      cos = dot / std::sqrt(nn * nr);
+    } else if (nn > 0.0 || nr > 0.0) {
+      cos = std::nan("");
     }
+    if (!std::isfinite(cos)) {
+      s.min_cosine = std::nan("");
+      cos_sum = std::nan("");
+    } else {
+      if (std::isfinite(s.min_cosine)) s.min_cosine = std::min(s.min_cosine, cos);
+      if (std::isfinite(cos_sum)) cos_sum += cos;
+    }
+    ++cos_n;
   }
-  s.rel_rms = ref2 > 0.0 ? std::sqrt(diff2 / ref2) : 0.0;
-  s.mean_cosine = cos_n > 0 ? cos_sum / static_cast<double>(cos_n) : 1.0;
+  s.rel_rms = (!std::isfinite(diff2) || !std::isfinite(ref2))
+                  ? std::nan("")
+                  : (ref2 > 0.0 ? std::sqrt(diff2 / ref2) : (diff2 == 0.0 ? 0.0 : std::nan("")));
+  s.mean_cosine = cos_n > 0 ? cos_sum / static_cast<double>(cos_n) : std::nan("");
   return s;
 }
 
@@ -242,7 +258,8 @@ struct TowerHarness {
     const fs::path published = llmp::test_support::V1Store();
     std::error_code ec;
     if (!fs::is_directory(published / artifact_id, ec))
-      return std::unexpected(std::format("artifact {} missing in {}", artifact_id, published.string()));
+      return std::unexpected(
+          std::format("artifact {} missing in {}", artifact_id, published.string()));
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
     fs::create_directories(root, ec);
@@ -300,8 +317,8 @@ struct TowerHarness {
 
 TEST(PixtralTowerGpu, MatchesMtmdEncoderRowsAcrossAspectRatios) {
   const char* env_id = std::getenv("LLMP_TEST_PIXTRAL_VISION_ARTIFACT");
-  const std::string id = (env_id != nullptr && *env_id != '\0') ? env_id
-                                                                : std::string(kDefaultPixtralArtifact);
+  const std::string id =
+      (env_id != nullptr && *env_id != '\0') ? env_id : std::string(kDefaultPixtralArtifact);
   TowerHarness h;
   auto init = h.Init(id);
   ASSERT_TRUE(init) << init.error();
@@ -325,10 +342,9 @@ TEST(PixtralTowerGpu, MatchesMtmdEncoderRowsAcrossAspectRatios) {
     const std::string raw = ReadBytes(InputImagePath(files[i]));
     ASSERT_FALSE(raw.empty()) << files[i];
     auto decoded = chat::DecodeImage(
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()),
-        {.max_bytes = raw.size(),
-         .max_pixels = 64ULL << 20U,
-         .max_decode_bytes = 256ULL << 20U});
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(raw.data()),
+                                      raw.size()),
+        {.max_bytes = raw.size(), .max_pixels = 64ULL << 20U, .max_decode_bytes = 256ULL << 20U});
     ASSERT_TRUE(decoded) << decoded.error();
     auto fitted = chat::FitImage(*decoded, *spec);
     ASSERT_TRUE(fitted) << fitted.error();
@@ -368,8 +384,8 @@ TEST(PixtralTowerGpu, MatchesMtmdEncoderRowsAcrossAspectRatios) {
 
 TEST(Llama4TowerGpu, MatchesMtmdEncoderRowsSingleAndMultiTile) {
   const char* env_id = std::getenv("LLMP_TEST_LLAMA4_VISION_ARTIFACT");
-  const std::string id = (env_id != nullptr && *env_id != '\0') ? env_id
-                                                                : std::string(kDefaultLlama4Artifact);
+  const std::string id =
+      (env_id != nullptr && *env_id != '\0') ? env_id : std::string(kDefaultLlama4Artifact);
   TowerHarness h;
   auto init = h.Init(id);
   ASSERT_TRUE(init) << init.error();
@@ -394,10 +410,9 @@ TEST(Llama4TowerGpu, MatchesMtmdEncoderRowsSingleAndMultiTile) {
     const std::string raw = ReadBytes(InputImagePath(files[i]));
     ASSERT_FALSE(raw.empty()) << files[i];
     auto decoded = chat::DecodeImage(
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()),
-        {.max_bytes = raw.size(),
-         .max_pixels = 64ULL << 20U,
-         .max_decode_bytes = 256ULL << 20U});
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(raw.data()),
+                                      raw.size()),
+        {.max_bytes = raw.size(), .max_pixels = 64ULL << 20U, .max_decode_bytes = 256ULL << 20U});
     ASSERT_TRUE(decoded) << decoded.error();
     auto tiles = chat::TileImage(*decoded, *spec);
     ASSERT_TRUE(tiles) << tiles.error();
@@ -429,6 +444,9 @@ TEST(Llama4TowerGpu, MatchesMtmdEncoderRowsSingleAndMultiTile) {
       std::printf("  llama4 %-10s tile %zu: rel_rms=%.6g mean_cos=%.6f min_cos=%.6f max_abs=%.4g\n",
                   std::string(files[i]).c_str(), t, spread.rel_rms, spread.mean_cosine,
                   spread.min_cosine, spread.max_abs);
+      ASSERT_TRUE(std::isfinite(spread.rel_rms) && std::isfinite(spread.max_abs) &&
+                  std::isfinite(spread.min_cosine) && std::isfinite(spread.mean_cosine))
+          << "non-finite tile spread at tile=" << t;
       worst_rms = std::max(worst_rms, spread.rel_rms);
       worst_cos = std::min(worst_cos, spread.min_cosine);
       worst_mean_cos = std::min(worst_mean_cos, spread.mean_cosine);
@@ -436,6 +454,7 @@ TEST(Llama4TowerGpu, MatchesMtmdEncoderRowsSingleAndMultiTile) {
       const auto ref2 = ReadF32(ref_off / std::format("embd.{}.f32", chunk_idx));
       if (ref2.size() == ref.size()) {
         const auto mv = CompareRows(ref2, ref, 144U, 5120U, false);
+        ASSERT_TRUE(std::isfinite(mv.rel_rms) && std::isfinite(mv.min_cosine));
         mtmd_worst_rms = std::max(mtmd_worst_rms, mv.rel_rms);
         mtmd_worst_cos = std::min(mtmd_worst_cos, mv.min_cosine);
       }
@@ -578,14 +597,13 @@ void RunEndToEndVisionChat(std::string_view model_name, std::string_view llm_v1_
     // Unsupported audio part on image-only vision model.
     rt::api::ChatRequest audio_req;
     audio_req.model = std::string(model_name);
-    audio_req.messages.push_back(
-        {.role = rt::api::Role::kUser,
-         .content = chat::Content(std::vector<chat::MessagePart>{
-             chat::AudioPart{.media_type = "audio/wav",
-                             .source = "data:audio/wav;base64,UklGRg==",
-                             .format = "wav"},
-             chat::TextPart{"Transcribe."}}),
-         .reasoning = std::nullopt});
+    audio_req.messages.push_back({.role = rt::api::Role::kUser,
+                                  .content = chat::Content(std::vector<chat::MessagePart>{
+                                      chat::AudioPart{.media_type = "audio/wav",
+                                                      .source = "data:audio/wav;base64,UklGRg==",
+                                                      .format = "wav"},
+                                      chat::TextPart{"Transcribe."}}),
+                                  .reasoning = std::nullopt});
     audio_req.max_tokens = 8;
     TestExchange ex;
     std::vector<CohortMember> m;
@@ -605,15 +623,15 @@ void RunEndToEndVisionChat(std::string_view model_name, std::string_view llm_v1_
 
 TEST(VisionPixtralChatGpu, EndToEndChatC2NoLeakAndRefusals) {
   const char* env_id = std::getenv("LLMP_TEST_PIXTRAL_VISION_ARTIFACT");
-  const std::string id = (env_id != nullptr && *env_id != '\0') ? env_id
-                                                                : std::string(kDefaultPixtralArtifact);
+  const std::string id =
+      (env_id != nullptr && *env_id != '\0') ? env_id : std::string(kDefaultPixtralArtifact);
   RunEndToEndVisionChat("mistral4-vision", "mistral4-ud-q4_k_xl", id);
 }
 
 TEST(VisionLlama4ChatGpu, EndToEndChatC2NoLeakAndRefusals) {
   const char* env_id = std::getenv("LLMP_TEST_LLAMA4_VISION_ARTIFACT");
-  const std::string id = (env_id != nullptr && *env_id != '\0') ? env_id
-                                                                : std::string(kDefaultLlama4Artifact);
+  const std::string id =
+      (env_id != nullptr && *env_id != '\0') ? env_id : std::string(kDefaultLlama4Artifact);
   RunEndToEndVisionChat("llama4-scout-vision", "llama4-scout-ud-q4_k_xl", id);
 }
 

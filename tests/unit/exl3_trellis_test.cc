@@ -551,8 +551,11 @@ class Exl3TrellisTest : public ::testing::Test {
         }
         const double rms = Rms(want);
         const double l2 = Rms(diff) / rms;
+        ASSERT_TRUE(std::isfinite(rms) && rms > 0.0 && std::isfinite(l2))
+            << "block " << kb << ", " << nb;
         double largest = 0;
         for (const double d : diff) {
+          ASSERT_TRUE(std::isfinite(d)) << "non-finite diff in block " << kb << ", " << nb;
           largest = std::max(largest, std::abs(d) / rms);
         }
         worst_l2 = std::max(worst_l2, l2);
@@ -602,8 +605,10 @@ class Exl3TrellisTest : public ::testing::Test {
       }
       const double rms = Rms(want);
       const double l2 = Rms(diff) / rms;
+      ASSERT_TRUE(std::isfinite(rms) && rms > 0.0 && std::isfinite(l2)) << what << " row " << r;
       double largest = 0;
       for (const double d : diff) {
+        ASSERT_TRUE(std::isfinite(d)) << "non-finite diff in " << what << " row " << r;
         largest = std::max(largest, std::abs(d) / rms);
       }
       worst = std::max(worst, l2);

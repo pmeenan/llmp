@@ -350,6 +350,7 @@ TEST(AudioPipelineTest, WhisperMelConfigAppliesCenterPadAndDynamicRangeNormaliza
   float min_val = (*spec)[0];
   float max_val = (*spec)[0];
   for (float v : *spec) {
+    ASSERT_TRUE(std::isfinite(v));
     min_val = std::min(min_val, v);
     max_val = std::max(max_val, v);
   }

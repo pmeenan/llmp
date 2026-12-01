@@ -189,9 +189,8 @@ std::optional<std::string> FindComposition(const fs::path& store, std::string_vi
     const auto id = entry.path().filename().string();
     if (id.size() != 64) continue;
     auto opened = llmp::artifact::OpenComposition(entry.path(), id);
-    if (!opened ||
-        (opened->architecture() != llmp::spec::mappings::kClefDecisionArchitecture &&
-         opened->architecture() != llmp::spec::mappings::kClefOmniDecisionArchitecture))
+    if (!opened || (opened->architecture() != llmp::spec::mappings::kClefDecisionArchitecture &&
+                    opened->architecture() != llmp::spec::mappings::kClefOmniDecisionArchitecture))
       continue;
     for (const auto& component : opened->components())
       if (component.role == "backbone" && component.artifact == backbone) return id;
@@ -499,9 +498,11 @@ class DecisionServingGpu : public ::testing::Test {
   static double Worst(const rt::api::SystemOneResult& a, const rt::api::SystemOneResult& b) {
     double worst = 0;
     for (std::size_t q = 0; q < a.answers.size(); ++q)
-      for (std::size_t o = 0; o < a.answers[q].probabilities.size(); ++o)
-        worst = std::max(worst,
-                         std::abs(a.answers[q].probabilities[o] - b.answers[q].probabilities[o]));
+      for (std::size_t o = 0; o < a.answers[q].probabilities.size(); ++o) {
+        const double d = std::abs(a.answers[q].probabilities[o] - b.answers[q].probabilities[o]);
+        if (!std::isfinite(d)) return std::nan("");
+        worst = std::max(worst, d);
+      }
     return worst;
   }
 
@@ -511,8 +512,11 @@ class DecisionServingGpu : public ::testing::Test {
                         const std::vector<std::vector<double>>& truth) {
     double worst = 0;
     for (std::size_t q = 0; q < a.answers.size() && q < truth.size(); ++q)
-      for (std::size_t o = 0; o < a.answers[q].probabilities.size() && o < truth[q].size(); ++o)
-        worst = std::max(worst, std::abs(a.answers[q].probabilities[o] - truth[q][o]));
+      for (std::size_t o = 0; o < a.answers[q].probabilities.size() && o < truth[q].size(); ++o) {
+        const double d = std::abs(a.answers[q].probabilities[o] - truth[q][o]);
+        if (!std::isfinite(d)) return std::nan("");
+        worst = std::max(worst, d);
+      }
     return worst;
   }
 
@@ -521,8 +525,11 @@ class DecisionServingGpu : public ::testing::Test {
                              const std::vector<std::vector<double>>& b) {
     double worst = 0;
     for (std::size_t q = 0; q < a.size() && q < b.size(); ++q)
-      for (std::size_t o = 0; o < a[q].size() && o < b[q].size(); ++o)
-        worst = std::max(worst, std::abs(a[q][o] - b[q][o]));
+      for (std::size_t o = 0; o < a[q].size() && o < b[q].size(); ++o) {
+        const double d = std::abs(a[q][o] - b[q][o]);
+        if (!std::isfinite(d)) return std::nan("");
+        worst = std::max(worst, d);
+      }
     return worst;
   }
   // Slice DSF-3 (RE-090): one cell's answers in full, for the implementation-spread
@@ -1328,7 +1335,7 @@ class DecisionServingGpu : public ::testing::Test {
   bool twin_ = false;
   // RunImages's bounds-f32.json (PassesQuality's F32-truth arm).
   std::string f32_experiment_, f32_key_;
-  std::string encoder_;  // P1c: the token stage's encoder (a v1 name)
+  std::string encoder_;                  // P1c: the token stage's encoder (a v1 name)
   std::optional<std::int64_t> context_;  // explicit context override when set
   std::uint64_t execution_cap_ = kExecutionCap;
   fs::path scratch_;

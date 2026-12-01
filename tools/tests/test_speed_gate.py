@@ -1088,9 +1088,19 @@ class Sample(unittest.TestCase):
         by_seed = sorted(bodies, key=lambda b: b.get("seed", -1))
         self.assertEqual([b["temperature"] for b in by_seed], [0, 0, 1, 1])
         self.assertEqual([b["seed"] for b in by_seed[2:]], [11, 13])
-        # A mixed run is another workload: its spec differs from an unmixed one's.
+        # Like sample_seed, sample_mix is an arm/comparison option (not a fixed family constant):
+        # all runs of a comparison may use --sample-mix, and mixing sample_mix=True/False is refused.
         spec = gate.dataclasses.asdict(gate.FAMILIES["llama32"])
-        self.assertNotEqual(gate.run_spec(dict(spec, sample_mix=True)), gate.run_spec(spec))
+        self.assertEqual(gate.run_spec(dict(spec, sample_mix=True)), gate.run_spec(spec))
+        self.assertIn("sample_mix", gate.ARM_KEYS)
+        prime = dict(prime_record("llama32"), sample_seed=7, sample_mix=True)
+        blocks = [{p: dict(record("llama32", 1, p, {"C1.prefill_s": 1.0}), sample_seed=7,
+                           sample_mix=True, family_spec=dict(spec, sample_seed=7, sample_mix=True))
+                   for p in range(4)}]
+        self.assertEqual(gate.validity(gate.FAMILIES["llama32"], blocks, {"llama32-s1": prime}), [])
+        blocks[0][1]["sample_mix"] = False
+        reasons = gate.validity(gate.FAMILIES["llama32"], blocks, {"llama32-s1": prime})
+        self.assertTrue(any("sampling mix modes" in reason for reason in reasons), reasons)
 
     def test_a_sampled_run_keeps_its_family_constants_and_one_seed(self):
         spec = gate.dataclasses.asdict(gate.FAMILIES["llama32"])
@@ -1339,6 +1349,20 @@ class EarlyStop(unittest.TestCase):
             r["problems"] = ["capacity admission failed"]
             f.write_text(json.dumps(r))
             self.assertFalse(gate.early_stop(out, "qwen38-gguf")["stop"])
+
+    def test_sample_mix_in_arm_keys_run_spec_and_validity(self):
+        self.assertIn("sample_mix", gate.ARM_KEYS)
+        self.assertNotIn("sample_mix", gate.run_spec({"sample_mix": True, "sample_seed": 7, "x": 1}))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp)
+            write_blocks(out, "qwen38-gguf", self.slow(1.0, 2))
+            f = out / "runs" / "qwen38-gguf-b01-p1-new.json"
+            r = json.loads(f.read_text())
+            r["sample_mix"] = True
+            f.write_text(json.dumps(r))
+            rep = gate.verdicts(out, "qwen38-gguf")["qwen38-gguf"]
+            self.assertEqual(rep["verdict"], "INVALID")
+            self.assertTrue(any("sampling mix" in msg for msg in rep["invalid"]), rep)
 
 
 if __name__ == "__main__":

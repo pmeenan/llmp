@@ -112,7 +112,9 @@ double Gap(std::span<const float> got, std::span<const double> want) {
   double worst = 0.0;
   double scale = 1.0;
   for (std::size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
-    worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+    const double d = std::fabs(static_cast<double>(got[i]) - want[i]);
+    if (!std::isfinite(d) || !std::isfinite(want[i])) return std::nan("");
+    worst = std::max(worst, d);
     scale = std::max(scale, std::fabs(want[i]));
   }
   return worst / scale;
@@ -3025,8 +3027,8 @@ TEST(ComponentsQwen38Test, MultiOwnerGdnPrefillAndJoinSegmentOutputsMatchReferen
     Step step;
     step.shape.segments.reserve(owners);
     for (std::size_t s = 0; s < owners; ++s) {
-      step.shape.segments.push_back(Seg(static_cast<std::uint8_t>(s),
-                                        static_cast<std::uint32_t>(2 + (s % 3)), 0, 256, 1));
+      step.shape.segments.push_back(
+          Seg(static_cast<std::uint8_t>(s), static_cast<std::uint32_t>(2 + (s % 3)), 0, 256, 1));
     }
     const std::vector<Step> steps{std::move(step)};
     Compare(*in, GdnFormats(Encoding::kF32), cells, steps, kTolerance, kTolerance, {}, kGdnRanges);

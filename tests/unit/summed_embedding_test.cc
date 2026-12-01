@@ -138,7 +138,9 @@ double Gap(std::span<const float> got, std::span<const double> want) {
   EXPECT_EQ(got.size(), want.size());
   double worst = 0.0;
   for (std::size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
-    worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+    const double d = std::fabs(static_cast<double>(got[i]) - want[i]);
+    if (!std::isfinite(d)) return std::nan("");
+    worst = std::max(worst, d);
   }
   return worst;
 }

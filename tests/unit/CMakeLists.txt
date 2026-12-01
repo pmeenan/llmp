@@ -1557,7 +1557,10 @@ gtest_discover_tests(drafter_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX u
 add_executable(qwen_image_test qwen_image_test.cc)
 target_link_libraries(qwen_image_test PRIVATE llmp_model llmp_spec llmp_artifact
                                               llmp_test_artifact_writer llmp_test_v1_frozen)
-llmp_gtest(qwen_image_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(qwen_image_test TEST_PREFIX unit. TEST_FILTER "-QwenImage.InstalledComponentsBind"
+           PROPERTIES LABELS unit)
+gtest_discover_tests(qwen_image_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "QwenImage.InstalledComponentsBind" PROPERTIES LABELS "unit\;models")
 
 # Image pipeline mappings and family specs (spec/image_family.h): the
 # mapping's own rules, synthesis from source values, the profile a stored

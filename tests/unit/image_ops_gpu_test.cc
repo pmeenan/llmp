@@ -217,6 +217,7 @@ class ImageOpsGpu : public ::testing::Test {
     ASSERT_EQ(got.size(), want->size());
     double err = 0, norm = 0, worst = 0;
     for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(got[i]) && std::isfinite((*want)[i])) << "non-finite at i=" << i;
       const double d = static_cast<double>(got[i]) - (*want)[i];
       err += d * d;
       norm += static_cast<double>((*want)[i]) * (*want)[i];
@@ -380,8 +381,10 @@ TEST_F(ImageOpsGpu, RopeTableIsTheRotationOfOneZero) {
   const std::vector<float> got = Read(node);
   ASSERT_EQ(got.size(), want->size());
   double worst = 0;
-  for (std::size_t i = 0; i < got.size(); ++i)
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(got[i]) && std::isfinite((*want)[i])) << "non-finite at i=" << i;
     worst = std::max(worst, std::abs(static_cast<double>(got[i]) - (*want)[i]));
+  }
   // Angles of positions under 40: powf and sincosf against the reference's
   // F32 formation.
   EXPECT_LE(worst, 2e-4);

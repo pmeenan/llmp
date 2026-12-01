@@ -152,6 +152,7 @@ import pathlib
 import random
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -470,7 +471,7 @@ def arm_env(runtime_env: dict[str, str]) -> dict[str, str]:
 
 # What makes an arm: its binary, its configuration and its diagnostic switches
 # (a record before switches had none).
-ARM_KEYS = ("runtime_sha256", "config_sha256", "runtime_env", "image_pixels_sha256", "sample_seed")
+ARM_KEYS = ("runtime_sha256", "config_sha256", "runtime_env", "image_pixels_sha256", "sample_seed", "sample_mix")
 
 
 def arm_identity(record: dict, key: str) -> str:
@@ -478,6 +479,8 @@ def arm_identity(record: dict, key: str) -> str:
         return json.dumps(record.get(key) or {}, sort_keys=True)
     if key == "image_pixels_sha256":
         return str(record.get(key, IMAGE_PIXELS_SHA256 if record.get("family") == "image" else None))
+    if key == "sample_mix":
+        return str(bool(record.get(key, False)))
     return str(record.get(key))
 
 
@@ -1211,15 +1214,27 @@ def cmd_plan(args: argparse.Namespace) -> int:
                 check_runtime_env(pathlib.Path(runtime), env)
             except ValueError as e:
                 raise SystemExit(str(e)) from None
-        return (f"python3 -B {me} run --family {family.name} --runtime {runtime} "
-                f"--label {label} --out {args.out} {which}"
-                + (f" --corpus {args.corpus}" if family.kind == "llm" else "")
-                + (f" --config-template {template}" if template else "")
-                + (f" --image-pixels-sha256 {pins[label]}" if given[label] is not None else "")
-                + "".join(f" --runtime-env {k}={v}" for k, v in env.items())
-                + (f" --sample {args.sample}" if getattr(args, "sample", None) is not None
-                   else "")
-                + (" --sample-mix" if getattr(args, "sample_mix", False) else ""))
+        cmd = [
+            "python3", "-B", str(me), "run",
+            "--family", family.name,
+            "--runtime", str(runtime),
+            "--label", label,
+            "--out", str(args.out),
+            *shlex.split(which),
+        ]
+        if family.kind == "llm":
+            cmd += ["--corpus", str(args.corpus)]
+        if template:
+            cmd += ["--config-template", str(template)]
+        if given[label] is not None:
+            cmd += ["--image-pixels-sha256", str(pins[label])]
+        for k, v in env.items():
+            cmd += ["--runtime-env", f"{k}={v}"]
+        if getattr(args, "sample", None) is not None:
+            cmd += ["--sample", str(args.sample)]
+        if getattr(args, "sample_mix", False):
+            cmd += ["--sample-mix"]
+        return shlex.join(cmd)
 
     texts = []
     for mine in sessions:
@@ -1306,7 +1321,7 @@ def run_spec(spec: dict) -> dict:
     # must share (checked as an arm key in validity).
     return {k: v for k, v in json.loads(json.dumps(spec)).items()
             if k not in ("min_blocks", "max_blocks", "cells", "template_prefix_tokens",
-                         "sample_seed")}
+                         "sample_seed", "sample_mix")}
 
 
 def workload_identity(record: dict) -> dict:
@@ -1423,15 +1438,18 @@ def validity(family: Family, mine: list[dict], primes: dict) -> list[str]:
     for label in ("old", "new"):
         runs = [r for b in mine for r in b.values() if r["label"] == label]
         for key, what in zip(ARM_KEYS, ("runtimes", "configurations", "diagnostic switch sets",
-                                      "image output pins", "sampling seeds")):
+                                      "image output pins", "sampling seeds", "sampling mix modes")):
             seen = sorted({arm_identity(r, key) for r in runs})
             if len(seen) > 1:
                 reasons.append(f"{label} runs used {len(seen)} {what}: "
                                + ", ".join(x[:12] for x in seen))
-    # Both arms' requests must be the same requests: greedy in both, or sampled with one seed.
+    # Both arms' requests must be the same requests: greedy in both, or sampled with one seed and mix mode.
     seeds = sorted({arm_identity(r, "sample_seed") for b in mine for r in b.values()})
     if len(seeds) > 1:
         reasons.append(f"the runs used {len(seeds)} sampling seeds: " + ", ".join(seeds))
+    mixes = sorted({arm_identity(r, "sample_mix") for b in mine for r in b.values()})
+    if len(mixes) > 1:
+        reasons.append(f"the runs used {len(mixes)} sampling mix modes: " + ", ".join(mixes))
     return reasons
 
 

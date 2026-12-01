@@ -204,8 +204,14 @@ Scored Score(const LogitsGolden& g, const std::vector<std::vector<float>>& logit
     };
     nll.push_back(std::abs(lp(want.target) - want.target_logprob));
     double worst = 0;
-    for (std::size_t j = 0; j < want.top_ids.size(); ++j)
-      worst = std::max(worst, std::abs(lp(want.top_ids[j]) - want.top_logprob[j]));
+    for (std::size_t j = 0; j < want.top_ids.size(); ++j) {
+      const double d = std::abs(lp(want.top_ids[j]) - want.top_logprob[j]);
+      if (!std::isfinite(d)) {
+        worst = std::nan("");
+        break;
+      }
+      worst = std::max(worst, d);
+    }
     topk.push_back(worst);
     const std::int32_t ref = want.top_ids.front();
     if (argmax == ref) {

@@ -880,7 +880,9 @@ TEST_P(GemmaEngineNativeV1Gpu, MixedCausalAndMixedOutputsMatchSeparateBaselineAn
   const auto max_abs_diff = [](std::span<const float> a, std::span<const float> b) {
     float d = 0.0F;
     for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
-      d = std::max(d, std::abs(a[i] - b[i]));
+      const float diff = std::abs(a[i] - b[i]);
+      if (!std::isfinite(diff)) return std::nanf("");
+      d = std::max(d, diff);
     }
     return d;
   };

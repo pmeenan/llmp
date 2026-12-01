@@ -179,8 +179,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (store_dir.empty() || artifact_id.empty() || scratch_dir.empty() ||
-      out_dir.empty()) {
+  if (store_dir.empty() || artifact_id.empty() || scratch_dir.empty() || out_dir.empty()) {
     std::println(stderr,
                  "usage: {} --store <dir> --artifact <id> [--assets <dir>] --scratch <dir> "
                  "--out <dir> [--inputs <dir>] [--frontier-prompt <path>] [--chunk <int>] "
@@ -191,13 +190,20 @@ int main(int argc, char** argv) {
 
   if (inputs_dir.empty()) {
     const char* home = std::getenv("HOME");
-    inputs_dir = std::string(home ? home : "/home/pmeenan") +
-                 "/.local/share/llmp/references/qwen-device-masks/inputs";
+    if (home == nullptr || *home == '\0') {
+      std::println(stderr, "error: --inputs not specified and HOME is unset");
+      return 2;
+    }
+    inputs_dir = std::string(home) + "/.local/share/llmp/references/qwen-device-masks/inputs";
   }
   if (frontier_prompt_path.empty()) {
     const char* home = std::getenv("HOME");
-    frontier_prompt_path = std::string(home ? home : "/home/pmeenan") +
-                           "/scratch/m35-qwen-frontier-quality/frontier1/frontier-prompts.json";
+    if (home == nullptr || *home == '\0') {
+      std::println(stderr, "error: --frontier-prompt not specified and HOME is unset");
+      return 2;
+    }
+    frontier_prompt_path =
+        std::string(home) + "/scratch/m35-qwen-frontier-quality/frontier1/frontier-prompts.json";
   }
 
   std::println("=== Qwen3.8 Quality Diagnostic Benchmark ===");

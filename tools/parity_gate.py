@@ -15,7 +15,7 @@ depth, concurrency) against the fastest applicable reference engine:
       slower     : n >= 2 and 95% two-sided CI upper bound < 1.000
                    (any reproducible loss < 1.000x is an open gap, however small)
       parity     : ONLY when a positive --equiv-bound is explicitly predeclared,
-                   n >= 2, not reproducibly slower (ci_high >= 1.000), and the
+                   n >= 3, not reproducibly slower (ci_high >= 1.000), and the
                    95% one-sided lower bound >= 1.0 - equiv_bound. Overlapping
                    raw ranges alone NEVER establish parity.
       unresolved : n == 1, or n >= 2 inconclusive near 1.000x without a
@@ -236,8 +236,16 @@ def parse_blocks(raw_cell: dict[str, Any]) -> list[BlockSample]:
         return parsed
 
     if "llmp" in raw_cell or "ref" in raw_cell:
-        llmp_list = raw_cell.get("llmp") or []
-        ref_list = raw_cell.get("ref") or []
+        llmp_list = raw_cell.get("llmp")
+        ref_list = raw_cell.get("ref")
+        if llmp_list is None:
+            llmp_list = []
+        if ref_list is None:
+            ref_list = []
+        if not isinstance(llmp_list, list) or not isinstance(ref_list, list):
+            raise ValueError(
+                f"cell {raw_cell.get('name')!r}: 'llmp' and 'ref' must be lists"
+            )
         if len(llmp_list) != len(ref_list):
             raise ValueError(
                 f"cell {raw_cell.get('name')!r}: llmp ({len(llmp_list)}) and ref ({len(ref_list)}) must have equal length"

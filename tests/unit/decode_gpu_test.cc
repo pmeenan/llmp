@@ -6750,6 +6750,9 @@ TEST_F(DecodeGpuTest, AffineVectorMultiMatchesSeparate) {
         double max_diff = 0.0;
         double max_mag = 1.0;
         for (std::size_t j = 0; j < a.size(); ++j) {
+          ASSERT_TRUE(std::isfinite(a[j]) && std::isfinite(b[j]))
+              << "non-finite output at j=" << j << " projs=" << num_projs << " bias=" << bias_mode
+              << " proj=" << i << " rows=" << rows;
           max_diff = std::max(max_diff, std::abs(static_cast<double>(a[j]) - b[j]));
           max_mag = std::max(max_mag, std::abs(static_cast<double>(a[j])));
         }
@@ -6839,6 +6842,8 @@ TEST_F(DecodeGpuTest, AffineClusterMultiGroup64Bf16MatchesSeparate) {
           double max_diff = 0.0;
           double max_mag = 1.0;
           for (std::size_t j = 0; j < a.size(); ++j) {
+            ASSERT_TRUE(std::isfinite(a[j]) && std::isfinite(b[j]))
+                << "non-finite output at j=" << j << " proj=" << i;
             max_diff = std::max(max_diff, std::abs(static_cast<double>(a[j]) - b[j]));
             max_mag = std::max(max_mag, std::abs(static_cast<double>(a[j])));
           }
@@ -7082,6 +7087,7 @@ TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
         double max_diff = 0.0;
         double max_mag = 1.0;
         for (std::size_t i = 0; i < a.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(a[i]) && std::isfinite(b[i])) << "non-finite output at i=" << i;
           max_diff = std::max(max_diff, std::abs(static_cast<double>(a[i]) - b[i]));
           max_mag = std::max(max_mag, std::abs(static_cast<double>(a[i])));
         }
@@ -7126,6 +7132,8 @@ TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
         double max_diff = 0.0;
         double max_mag = 1.0;
         for (std::size_t i = 0; i < a.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(a[i]) && std::isfinite(b[i]))
+              << "non-finite output at i=" << i << " glu shared=" << shared;
           max_diff = std::max(max_diff, std::abs(static_cast<double>(a[i]) - b[i]));
           max_mag = std::max(max_mag, std::abs(static_cast<double>(a[i])));
         }
@@ -7175,6 +7183,8 @@ TEST_F(DecodeGpuTest, AffinePermutedDecodeMatchesF32Reference) {
           double max_diff = 0.0;
           double max_mag = 1.0;
           for (std::size_t j = 0; j < a.size(); ++j) {
+            ASSERT_TRUE(std::isfinite(a[j]) && std::isfinite(b[j]))
+                << "non-finite output at j=" << j << " multi mode=" << mode << " proj=" << i;
             max_diff = std::max(max_diff, std::abs(static_cast<double>(a[j]) - b[j]));
             max_mag = std::max(max_mag, std::abs(static_cast<double>(a[j])));
           }

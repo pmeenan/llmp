@@ -1051,6 +1051,9 @@ TEST(DrafterPipelineTest, Eagle3YarnUnroundedRopeParity) {
     const double x1 = x[i + kDims / 2];
     const double e0 = x0 * c - x1 * s;
     const double e1 = x0 * s + x1 * c;
+    ASSERT_TRUE(std::isfinite(unrounded[i]) && std::isfinite(unrounded[i + kDims / 2]) &&
+                std::isfinite(rounded[i]))
+        << "non-finite at i=" << i;
     max_err = std::max(max_err, std::abs(static_cast<double>(unrounded[i]) - e0));
     max_err = std::max(max_err, std::abs(static_cast<double>(unrounded[i + kDims / 2]) - e1));
     max_diff_from_rounded =

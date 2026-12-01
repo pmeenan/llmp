@@ -937,8 +937,9 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
                  static_cast<double>(from_bf16(w0_b[(j * kK) + c]));
         }
         const double denom = std::max(1.0, std::fabs(acc));
-        max_rel0 =
-            std::max(max_rel0, std::fabs(static_cast<double>(y0_got[(r * kN0) + j]) - acc) / denom);
+        const float y0v = y0_got[(r * kN0) + j];
+        ASSERT_TRUE(std::isfinite(y0v)) << "non-finite y0 at r=" << r << " j=" << j;
+        max_rel0 = std::max(max_rel0, std::fabs(static_cast<double>(y0v) - acc) / denom);
       }
       for (std::uint32_t j = 0; j < kN1; ++j) {
         double acc = 0.0;
@@ -947,8 +948,9 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
                  static_cast<double>(from_bf16(w1_b[(j * kK) + c]));
         }
         const double denom = std::max(1.0, std::fabs(acc));
-        max_rel1 =
-            std::max(max_rel1, std::fabs(static_cast<double>(y1_got[(r * kN1) + j]) - acc) / denom);
+        const float y1v = y1_got[(r * kN1) + j];
+        ASSERT_TRUE(std::isfinite(y1v)) << "non-finite y1 at r=" << r << " j=" << j;
+        max_rel1 = std::max(max_rel1, std::fabs(static_cast<double>(y1v) - acc) / denom);
       }
     }
     EXPECT_LT(max_rel0, 5e-3);
@@ -962,8 +964,9 @@ TEST_F(Fp8GluTest, StridedHeadGateAndRmsNormBf16Projs) {
 TEST_F(Fp8GluTest, PlannerRejectsSwiGluSoftcapForFp8GluGemm) {
   if (!fp8::Available()) GTEST_SKIP() << "FP8 GEMM not compiled";
   const auto all = decode::Implementations();
-  const auto at = std::ranges::find(all, std::string_view{"llmp.decode.fp8_glu_gemm.fp8_scaled.split"},
-                                    &llmp::execution::Implementation::name);
+  const auto at =
+      std::ranges::find(all, std::string_view{"llmp.decode.fp8_glu_gemm.fp8_scaled.split"},
+                        &llmp::execution::Implementation::name);
   ASSERT_NE(at, all.end());
   ASSERT_NE(at->capability->accepts, nullptr);
 
@@ -976,14 +979,8 @@ TEST_F(Fp8GluTest, PlannerRejectsSwiGluSoftcapForFp8GluGemm) {
        .layout = Layout::kSplit,
        .params = w_params,
        .ne = {256, 256, 1, 1}},
-      {.operand = 1,
-       .encoding = Encoding::kF32,
-       .layout = Layout::kDense,
-       .ne = {256, 128, 1, 1}},
-      {.operand = 2,
-       .encoding = Encoding::kF32,
-       .layout = Layout::kDense,
-       .ne = {256, 128, 1, 1}},
+      {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {256, 128, 1, 1}},
+      {.operand = 2, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {256, 128, 1, 1}},
       {.operand = llmp::execution::kOutputOperand,
        .encoding = Encoding::kF32,
        .layout = Layout::kDense,

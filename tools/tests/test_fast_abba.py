@@ -978,16 +978,16 @@ class FastAbbaExecutionTests(unittest.TestCase):
             api="llmp",
             model="test-model",
             tracker=tracker,
-            prefill_s=0.006,
-            tok_s=300.0,
+            prefill_s=0.008,
+            tok_s=150.0,
         )
         vllm_ref = _MockEngineServer(
             engine_key="ref",
             api="llmp",
             model="test-model",
             tracker=tracker,
-            prefill_s=0.024,
-            tok_s=80.0,
+            prefill_s=0.030,
+            tok_s=50.0,
         )
         cfg = self._small_cfg(mode="dual", reference="vLLM v0.33.0", blocks=2)
         with tempfile.TemporaryDirectory() as tmp:
@@ -1866,10 +1866,10 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
         tracker: _OverlapTracker,
         *,
         ref_api: str = "llama",
-        llmp_prefill_s: float = 0.005,
-        llmp_tok_s: float = 400.0,
-        ref_prefill_s: float = 0.025,
-        ref_tok_s: float = 70.0,
+        llmp_prefill_s: float = 0.008,
+        llmp_tok_s: float = 150.0,
+        ref_prefill_s: float = 0.030,
+        ref_tok_s: float = 50.0,
     ) -> tuple[_MockEngineServer, _MockEngineServer]:
         return (
             _MockEngineServer(
@@ -2409,6 +2409,300 @@ class ResumeAndBlockTimeoutTests(unittest.TestCase):
                 rc_art_mismatch = fa.main(base_argv + ["--resume"])
             self.assertEqual(rc_art_mismatch, 2)
             self.assertEqual(llmp3.start_count, 0)
+
+    def test_build_gate_payload_rejects_none_unbalanced_and_token_mismatch(self) -> None:
+        cfg = fa.BenchConfig(
+            model="validity-test",
+            reference="ref",
+            depths=(64,),
+            cells=(2,),
+            prompt=32,
+            gen=16,
+            gen_long=32,
+            repeats=1,
+            telemetry=False,
+        )
+
+        def make_arm(
+            label: str,
+            *,
+            slope: float | None = 100.0,
+            tokens: int = 16,
+            tokens_long: int = 32,
+            batch_dec: float | None = 180.0,
+            batch_tokens: int = 30,
+            batch_total: int = 32,
+        ) -> dict[str, Any]:
+            return {
+                "arm_label": label,
+                "speed": [
+                    {
+                        "depth": 64,
+                        "repeat": 0,
+                        "prefill_tok_s": 500.0,
+                        "decode_tok_s": 95.0,
+                        "decode_slope_tok_s": slope,
+                        "tokens": tokens,
+                        "tokens_long": tokens_long,
+                    }
+                ],
+                "batch": [
+                    {
+                        "cell": 2,
+                        "decode_tok_s": batch_dec,
+                        "wall_tok_s": 150.0,
+                        "tokens": batch_tokens,
+                        "total_tokens": batch_total,
+                    }
+                ],
+            }
+
+        # Valid balanced block succeeds.
+        good_blk = {
+            "block": 1,
+            "llmp_arms": [make_arm("a1"), make_arm("a2")],
+            "ref_arms": [make_arm("b1"), make_arm("b2")],
+        }
+        payload, _ = fa._build_gate_payload(cfg=cfg, depths=(64,), completed_blocks=[good_blk], cells=(2,))
+        self.assertEqual(len(payload["cells"][1]["blocks"]), 1)
+
+        # Single None sample in one arm must fail (never emit unbalanced [A1] vs [B1, B2]).
+        unbalanced_blk = {
+            "block": 1,
+            "llmp_arms": [make_arm("a1"), make_arm("a2", slope=None)],
+            "ref_arms": [make_arm("b1"), make_arm("b2")],
+        }
+        with self.assertRaises(fa.MeasurementValidityError):
+            fa._build_gate_payload(cfg=cfg, depths=(64,), completed_blocks=[unbalanced_blk], cells=(2,))
+
+        # All None samples in a block must fail (never silently drop failed blocks).
+        failed_blk = {
+            "block": 1,
+            "llmp_arms": [make_arm("a1", slope=None), make_arm("a2", slope=None)],
+            "ref_arms": [make_arm("b1", slope=None), make_arm("b2", slope=None)],
+        }
+        with self.assertRaises(fa.MeasurementValidityError):
+            fa._build_gate_payload(cfg=cfg, depths=(64,), completed_blocks=[failed_blk], cells=(2,))
+
+        # Token count mismatch in speed decode cell must fail.
+        tok_mismatch_speed = {
+            "block": 1,
+            "llmp_arms": [make_arm("a1", tokens_long=20), make_arm("a2", tokens_long=20)],
+            "ref_arms": [make_arm("b1", tokens_long=32), make_arm("b2", tokens_long=32)],
+        }
+        with self.assertRaisesRegex(fa.MeasurementValidityError, "token count mismatch"):
+            fa._build_gate_payload(cfg=cfg, depths=(64,), completed_blocks=[tok_mismatch_speed], cells=(2,))
+
+        # Token count mismatch in batch cell must fail.
+        tok_mismatch_batch = {
+            "block": 1,
+            "llmp_arms": [make_arm("a1", batch_tokens=10, batch_total=12), make_arm("a2", batch_tokens=10, batch_total=12)],
+            "ref_arms": [make_arm("b1", batch_tokens=30, batch_total=32), make_arm("b2", batch_tokens=30, batch_total=32)],
+        }
+        with self.assertRaisesRegex(fa.MeasurementValidityError, "token count mismatch"):
+            fa._build_gate_payload(cfg=cfg, depths=(64,), completed_blocks=[tok_mismatch_batch], cells=(2,))
+
+    def test_llama_batch_cells_never_request_n_probs_only_solo_does(self) -> None:
+        llama_payloads: list[dict[str, Any]] = []
+        llmp_payloads: list[dict[str, Any]] = []
+
+        def fake_post(base: str, path: str, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            if path == "/completion":
+                llama_payloads.append(dict(body))
+                gen = int(body["n_predict"])
+                resp: dict[str, Any] = {
+                    "tokens_predicted": gen,
+                    "tokens": list(range(1, gen + 1)),
+                    "stop_type": "limit",
+                    "timings": {"cache_n": 0},
+                }
+                if body.get("n_probs"):
+                    resp["completion_probabilities"] = [
+                        {"top_logprobs": [{"logprob": -0.1}, {"logprob": -2.0}]}
+                        for _ in range(gen)
+                    ]
+                return resp
+            llmp_payloads.append(dict(body))
+            gen = int(body["max_tokens"])
+            choice: dict[str, Any] = {"text": "", "finish_reason": "length"}
+            if body.get("logprobs"):
+                choice["logprobs"] = {
+                    "tokens": [f"token_id:{k}" for k in range(1, gen + 1)],
+                    "top_logprobs": [
+                        {f"token_id:{k}": -0.1, f"token_id:{k + 1}": -2.0}
+                        for k in range(1, gen + 1)
+                    ],
+                }
+            return {
+                "choices": [choice],
+                "usage": {"prompt_tokens": len(body["prompt"]), "completion_tokens": gen},
+            }
+
+        cfg = fa.BenchConfig(
+            model="probs-test",
+            reference="ref",
+            depths=(),
+            cells=(2,),
+            prompt=16,
+            gen=4,
+            gen_long=0,
+            repeats=1,
+            no_solo=False,
+            telemetry=False,
+        )
+        ids = _make_ids(2048)
+        with unittest.mock.patch.object(fa, "post_json", side_effect=fake_post):
+            fa.run_arm_workload(
+                api="llama",
+                base="http://127.0.0.1:18081",
+                model="probs-test",
+                ids=ids,
+                cfg=cfg,
+                depths=(),
+                arm_label="ref_b1",
+                run_speed=False,
+                run_batch=True,
+            )
+            fa.run_arm_workload(
+                api="llmp",
+                base="http://127.0.0.1:18080",
+                model="probs-test",
+                ids=ids,
+                cfg=cfg,
+                depths=(),
+                arm_label="llmp_b1",
+                run_speed=False,
+                run_batch=True,
+            )
+        # llama: 2 solo requests have n_probs=2; 2 gen=1 + 2 timed batch gen=4 have NO n_probs!
+        solo_llama = [p for p in llama_payloads if p.get("n_probs")]
+        timed_llama_gen = [p for p in llama_payloads if not p.get("n_probs") and p["n_predict"] == 4]
+        self.assertEqual(len(solo_llama), 2)
+        self.assertEqual(len(timed_llama_gen), 2)
+        # llmp: 2 solo requests have logprobs=2; 2 timed batch gen=4 have logprobs=1.
+        self.assertEqual(sum(1 for p in llmp_payloads if p.get("logprobs") == 2), 2)
+        self.assertEqual(sum(1 for p in llmp_payloads if p.get("logprobs") == 1), 2)
+
+    def test_kv_encoding_propagation_and_mismatch_refusal(self) -> None:
+        ckpt = pathlib.Path("/tmp/model.gguf")
+        llama_q8 = fa.DockerLlamaServer(
+            image="llama:test",
+            checkpoint=ckpt,
+            model="m",
+            port=18928,
+            context=4096,
+            slots=2,
+            kv_encoding="q8_0",
+        )
+        cmd_q8 = llama_q8.build_docker_cmd("c-q8")
+        self.assertEqual(cmd_q8[cmd_q8.index("-ctk") + 1], "q8_0")
+        self.assertEqual(cmd_q8[cmd_q8.index("-ctv") + 1], "q8_0")
+
+        # Unsupported encoding on llama (fp8) is refused by default, allowed with opt-in.
+        with self.assertRaisesRegex(ValueError, "allow-kv-mismatch"):
+            fa.DockerLlamaServer(
+                image="llama:test",
+                checkpoint=ckpt,
+                model="m",
+                port=18928,
+                context=4096,
+                slots=2,
+                kv_encoding="fp8",
+            )
+        llama_opt = fa.DockerLlamaServer(
+            image="llama:test",
+            checkpoint=ckpt,
+            model="m",
+            port=18928,
+            context=4096,
+            slots=2,
+            kv_encoding="fp8",
+            allow_kv_mismatch=True,
+        )
+        cmd_opt = llama_opt.build_docker_cmd("c-opt")
+        self.assertEqual(cmd_opt[cmd_opt.index("-ctk") + 1], "f16")
+
+        # vLLM propagates fp8 to --kv-cache-dtype fp8, refuses q8_0 unless opted in.
+        vllm_fp8 = fa.DockerVllmServer(
+            image="vllm:test",
+            checkpoint_dir=pathlib.Path("/tmp/ckpt"),
+            model="m",
+            port=18928,
+            context=4096,
+            slots=2,
+            kv_encoding="fp8",
+        )
+        vcmd = vllm_fp8.build_docker_cmd("v-fp8")
+        self.assertEqual(vcmd[vcmd.index("--kv-cache-dtype") + 1], "fp8")
+
+        with self.assertRaisesRegex(ValueError, "allow-kv-mismatch"):
+            fa.DockerVllmServer(
+                image="vllm:test",
+                checkpoint_dir=pathlib.Path("/tmp/ckpt"),
+                model="m",
+                port=18928,
+                context=4096,
+                slots=2,
+                kv_encoding="q8_0",
+            )
+
+    def test_resolve_llama_kv_types_empty_and_partial_overrides(self) -> None:
+        ckpt = pathlib.Path("/tmp/model.gguf")
+        # Empty override values must be refused as mismatches, never skipped as falsy.
+        for bad_args in (
+            ["-ctk", ""],
+            ["--cache-type-k="],
+            ["-ctv", ""],
+            ["--cache-type-v=   "],
+        ):
+            with self.assertRaisesRegex(ValueError, "allow-kv-mismatch"):
+                fa.resolve_llama_kv_types("q8_0", bad_args)
+
+        # Partial matching override emits only the missing side from mapped.
+        self.assertEqual(fa.resolve_llama_kv_types("q8_0", ["-ctk", "q8_0"]), (None, "q8_0"))
+        self.assertEqual(
+            fa.resolve_llama_kv_types("q8_0", ["--cache-type-v=Q8_0"]), ("q8_0", None)
+        )
+        self.assertEqual(
+            fa.resolve_llama_kv_types("q8_0", ["-ctk", "q8_0", "-ctv", "q8_0"]), (None, None)
+        )
+
+        # build_docker_cmd emits only the missing side when a partial override is given.
+        llama_partial_k = fa.DockerLlamaServer(
+            image="llama:test",
+            checkpoint=ckpt,
+            model="m",
+            port=18928,
+            context=4096,
+            slots=2,
+            kv_encoding="q8_0",
+            extra_args=["-ctk", "q8_0"],
+        )
+        cmd_pk = llama_partial_k.build_docker_cmd("c-pk")
+        self.assertEqual(cmd_pk.count("-ctk"), 1)
+        self.assertEqual(cmd_pk.count("-ctv"), 1)
+        self.assertEqual(cmd_pk[cmd_pk.index("-ctv") + 1], "q8_0")
+
+        llama_partial_v = fa.DockerLlamaServer(
+            image="llama:test",
+            checkpoint=ckpt,
+            model="m",
+            port=18928,
+            context=4096,
+            slots=2,
+            kv_encoding="q8_0",
+            extra_args=["--cache-type-v=q8_0"],
+        )
+        cmd_pv = llama_partial_v.build_docker_cmd("c-pv")
+        self.assertEqual(cmd_pv.count("-ctk"), 1)
+        self.assertEqual(cmd_pv[cmd_pv.index("-ctk") + 1], "q8_0")
+        self.assertNotIn("-ctv", cmd_pv)
+        self.assertIn("--cache-type-v=q8_0", cmd_pv)
+
+        # With allow_mismatch=True, explicit overrides suppress auto-emission.
+        self.assertIsNone(
+            fa.resolve_llama_kv_types("q8_0", ["-ctk", "f16"], allow_mismatch=True)
+        )
 
 
 if __name__ == "__main__":

@@ -430,8 +430,7 @@ class Gemma4EnvelopeServingGpu : public Gemma4ServingGpu {
       if (shape.phase != llmp::planner::Phase::kDecode || shape.segments.size() != 4) return;
       bool matching = true;
       for (std::size_t owner = 0; owner < tokens.size(); ++owner) {
-        const auto cells =
-            common_read ? widest : (((tokens[owner].size() + 1 + 255) / 256) * 256);
+        const auto cells = common_read ? widest : (((tokens[owner].size() + 1 + 255) / 256) * 256);
         matching &=
             shape.segments[owner].slot == owner && shape.segments[owner].read_cells == cells;
       }
@@ -620,8 +619,14 @@ struct JoinedScore {
     };
     nll.push_back(std::abs(lp(want.target) - want.target_logprob));
     double worst = 0;
-    for (std::size_t j = 0; j < truth.topk; ++j)
-      worst = std::max(worst, std::abs(lp(want.top[j].first) - want.top[j].second));
+    for (std::size_t j = 0; j < truth.topk; ++j) {
+      const double d = std::abs(lp(want.top[j].first) - want.top[j].second);
+      if (!std::isfinite(d)) {
+        worst = std::nan("");
+        break;
+      }
+      worst = std::max(worst, d);
+    }
     topk.push_back(worst);
     const std::int32_t ref = want.top.front().first;
     if (argmax != ref) {

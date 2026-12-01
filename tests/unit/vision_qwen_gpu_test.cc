@@ -220,14 +220,31 @@ Spread Compare(std::span<const float> native, const Rows& reference, bool planes
     for (std::uint64_t c = 0; c < reference.width; ++c) {
       const double a = planes ? native[r + reference.rows * c] : native[r * reference.width + c];
       const double b = reference.values[r * reference.width + c];
-      s.max_abs = std::max(s.max_abs, std::abs(a - b));
+      const double diff = std::abs(a - b);
+      if (!std::isfinite(diff)) {
+        s.max_abs = std::nan("");
+      } else if (std::isfinite(s.max_abs)) {
+        s.max_abs = std::max(s.max_abs, diff);
+      }
       diff2 += (a - b) * (a - b);
       ref2 += b * b;
       dot += a * b;
       nn += a * a;
       nr += b * b;
     }
-    s.min_cosine = std::min(s.min_cosine, dot / std::sqrt(nn * nr));
+    double cos = 1.0;
+    if (!std::isfinite(dot) || !std::isfinite(nn) || !std::isfinite(nr)) {
+      cos = std::nan("");
+    } else if (nn > 0.0 && nr > 0.0) {
+      cos = dot / std::sqrt(nn * nr);
+    } else if (nn > 0.0 || nr > 0.0) {
+      cos = std::nan("");
+    }
+    if (!std::isfinite(cos)) {
+      s.min_cosine = std::nan("");
+    } else if (std::isfinite(s.min_cosine)) {
+      s.min_cosine = std::min(s.min_cosine, cos);
+    }
   }
   s.rel_rms = std::sqrt(diff2 / ref2);
   return s;
@@ -251,8 +268,7 @@ class QwenTowerGpu : public ::testing::Test {
     } else {
       const auto id = llmp::test_support::V1IdNamed(Named());
       if (!id)
-        GTEST_FAIL() << "no published v1 " << Named() << " in "
-                     << llmp::test_support::V1IdsPath();
+        GTEST_FAIL() << "no published v1 " << Named() << " in " << llmp::test_support::V1IdsPath();
       published = llmp::test_support::V1Store();
       id_ = *id;
     }
@@ -610,8 +626,8 @@ TEST_F(ClefTowerGpu, TowerStagesMatchTransformersFp32) {
   std::vector<rt::PipelineInput> fed(names.size());
   std::vector<std::pair<std::uint32_t, std::uint32_t>> patches;  // (columns, rows)
   for (std::size_t i = 0; i < names.size(); ++i) {
-    auto pixels = GoldenTensor(kClefTower, "qwen_tower_hf.safetensors", "pixels." + names[i],
-                               "m35-p1c");
+    auto pixels =
+        GoldenTensor(kClefTower, "qwen_tower_hf.safetensors", "pixels." + names[i], "m35-p1c");
     ASSERT_TRUE(pixels) << pixels.error();
     ASSERT_EQ(pixels->shape.size(), 3U);
     ASSERT_EQ(pixels->shape[0], 3U);
@@ -687,8 +703,8 @@ TEST_F(ClefTowerGpu, TowerStagesMatchTransformersFp32) {
     if (names[i] == "square") continue;
     auto mtmd = GoldenRows(kTower, "qwen38_tower.safetensors", "embd." + names[i], true);
     ASSERT_TRUE(mtmd) << mtmd.error();
-    auto truth = GoldenRows(kClefTower, "qwen_tower_hf.safetensors", "merged." + names[i], true,
-                            "m35-p1c");
+    auto truth =
+        GoldenRows(kClefTower, "qwen_tower_hf.safetensors", "merged." + names[i], true, "m35-p1c");
     ASSERT_TRUE(truth) << truth.error();
     const auto theirs = Compare(mtmd->values, *truth, false);
     const auto against = Compare(native["merged"][i], *mtmd, true);
@@ -1269,11 +1285,11 @@ TEST_F(QwenVisionLlmGpu, AVideoPromptRendersAsTheProcessors) {
   if (!was_qualified) {
     const auto first_entry = files.at(0);
     const std::string name(first_entry.find("file")->string());
-    const std::string body = std::format(
-        R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
-        R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
-        R"({{"type":"text","text":"Describe this."}}]}}]}})",
-        Base64(ReadText(refs / "inputs" / "video" / name)));
+    const std::string body =
+        std::format(R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
+                    R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
+                    R"({{"type":"text","text":"Describe this."}}]}}]}})",
+                    Base64(ReadText(refs / "inputs" / "video" / name)));
     auto parsed = rt::api::ParseChatRequest(body, memory_.get());
     ASSERT_TRUE(parsed) << parsed.error().message;
     TestExchange exchange;
@@ -1295,15 +1311,15 @@ TEST_F(QwenVisionLlmGpu, AVideoPromptRendersAsTheProcessors) {
     std::memcpy(want.data(), ids_bytes.data(), ids_bytes.size());
     const auto grid = *e.find("grid_thw");
     const auto spans = static_cast<std::size_t>(*grid.at(0).int64());
-    const auto rows = static_cast<std::uint32_t>((*grid.at(1).int64() / 2) *
-                                                 (*grid.at(2).int64() / 2));
+    const auto rows =
+        static_cast<std::uint32_t>((*grid.at(1).int64() / 2) * (*grid.at(2).int64() / 2));
     std::string prompt_json;
     json::AppendQuoted(prompt_text, prompt_json);
-    const std::string body = std::format(
-        R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
-        R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
-        R"({{"type":"text","text":{}}}]}}]}})",
-        Base64(ReadText(refs / "inputs" / "video" / name)), prompt_json);
+    const std::string body =
+        std::format(R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
+                    R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
+                    R"({{"type":"text","text":{}}}]}}]}})",
+                    Base64(ReadText(refs / "inputs" / "video" / name)), prompt_json);
     auto parsed = rt::api::ParseChatRequest(body, memory_.get());
     ASSERT_TRUE(parsed) << parsed.error().message;
     parsed->enable_thinking = false;
@@ -1387,19 +1403,18 @@ TEST_F(QwenVisionLlmGpu, AVideoPromptScoresWithinTheBounds) {
       golden.ids.push_back(static_cast<std::int32_t>(*ids.at(i).int64()));
     const auto frames = *root.find("frames");
     for (std::size_t i = 0; i < frames.size(); ++i)
-      golden.images.push_back(
-          {.first = static_cast<std::uint32_t>(*frames.at(i).at(0).int64()),
-           .rows = static_cast<std::uint32_t>(*frames.at(i).at(1).int64()),
-           .nx = 0,
-           .ny = 0});
+      golden.images.push_back({.first = static_cast<std::uint32_t>(*frames.at(i).at(0).int64()),
+                               .rows = static_cast<std::uint32_t>(*frames.at(i).at(1).int64()),
+                               .nx = 0,
+                               .ny = 0});
     const auto rows_json = *root.find("rows");
     for (std::size_t i = 0; i < rows_json.size(); ++i) {
       const auto r = rows_json.at(i);
       Golden::Row row{.position = static_cast<std::uint32_t>(*r.find("position")->int64()),
-                            .target = static_cast<std::int32_t>(*r.find("target")->int64()),
-                            .target_logprob = *r.find("target_logprob")->float64(),
-                            .top_ids = {},
-                            .top_logprob = {}};
+                      .target = static_cast<std::int32_t>(*r.find("target")->int64()),
+                      .target_logprob = *r.find("target_logprob")->float64(),
+                      .top_ids = {},
+                      .top_logprob = {}};
       const auto top = *r.find("top");
       for (std::size_t t = 0; t < top.size(); ++t) {
         row.top_ids.push_back(static_cast<std::int32_t>(*top.at(t).at(0).int64()));
@@ -1416,11 +1431,11 @@ TEST_F(QwenVisionLlmGpu, AVideoPromptScoresWithinTheBounds) {
 
     std::string prompt_json;
     json::AppendQuoted(prompt_text, prompt_json);
-    const std::string body = std::format(
-        R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
-        R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
-        R"({{"type":"text","text":{}}}]}}]}})",
-        Base64(clip_bytes), prompt_json);
+    const std::string body =
+        std::format(R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
+                    R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
+                    R"({{"type":"text","text":{}}}]}}]}})",
+                    Base64(clip_bytes), prompt_json);
     auto parsed = rt::api::ParseChatRequest(body, memory_.get());
     ASSERT_TRUE(parsed) << parsed.error().message;
     parsed->enable_thinking = false;
@@ -1452,8 +1467,8 @@ TEST_F(QwenVisionLlmGpu, AVideoPromptScoresWithinTheBounds) {
     }
 
     const auto head = std::span(prompt->tokens());
-    const std::vector<std::int32_t> teacher(golden.ids.begin() + static_cast<std::ptrdiff_t>(prompt_len),
-                                            golden.ids.end());
+    const std::vector<std::int32_t> teacher(
+        golden.ids.begin() + static_cast<std::ptrdiff_t>(prompt_len), golden.ids.end());
     const auto run_arm = [&](std::span<const rt::Llm::PromptMedia> media) {
       std::vector<std::vector<float>> scored(golden.rows.size());
       auto branch = vision_->branch(0);
@@ -1514,7 +1529,8 @@ TEST_F(QwenVisionLlmGpu, AVideoPromptScoresWithinTheBounds) {
       for (const auto& img : imgs) views.push_back(&img);
       auto encoded = vision_->Encode(views);
       EXPECT_TRUE(encoded) << (encoded ? "" : encoded.error());
-      std::vector<std::vector<float>> r = encoded ? std::move(*encoded) : std::vector<std::vector<float>>{};
+      std::vector<std::vector<float>> r =
+          encoded ? std::move(*encoded) : std::vector<std::vector<float>>{};
       std::vector<rt::Llm::PromptMedia> sp_out = ours_spans;
       for (std::size_t m = 0; m < sp_out.size() && m < r.size(); ++m) {
         sp_out[m].values = r[m];
@@ -1604,10 +1620,9 @@ TEST_F(QwenVisionLlmGpu, AVideoPromptScoresWithinTheBounds) {
       check(s_rev.mean_nll - s_ref.mean_nll > b_mean, clip + " reversed control");
   }
   for (const auto& f : failed) std::printf("[ P5c G4 ] FAILED: %s\n", f.c_str());
-  EXPECT_EQ(failed.empty(), qualified)
-      << "G4 verdict (" << (failed.empty() ? "PASS" : "FAIL")
-      << ") disagrees with kVideoQualifiedWidths (" << (qualified ? "qualified" : "unqualified")
-      << ")";
+  EXPECT_EQ(failed.empty(), qualified) << "G4 verdict (" << (failed.empty() ? "PASS" : "FAIL")
+                                       << ") disagrees with kVideoQualifiedWidths ("
+                                       << (qualified ? "qualified" : "unqualified") << ")";
 }
 
 }  // namespace

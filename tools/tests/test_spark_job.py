@@ -2410,6 +2410,51 @@ class BackfillSimulationTest(unittest.TestCase):
         short_ex = self.job("micro", "exclusive", 2, 600.0)
         self.assertIsNone(pick([short_ex, short_fn])[0])
 
+    def test_short_functional_admission_uses_backfill_lock_and_bypasses_gate(self):
+        Admission = self.tool["Admission"]
+        gate_lock_path = self.tool["gate_lock_path"]
+        gpu_lock_path = self.tool["gpu_lock_path"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # Record a waiting long exclusive job at ticket 1 holding .gate.lock exclusively.
+            ex_dir = root / "abba"
+            ex_dir.mkdir()
+            (ex_dir / "job.json").write_text(json.dumps({
+                "name": "abba", "class": "exclusive", "gpu": True, "ticket": 1,
+                "start": time.time(), "timeout": 3600.0, "protocol": self.tool["PROTOCOL"],
+                "host": socket.gethostname(),
+                "supervisor": {"pid": os.getpid(), "start_ticks": self.tool["proc_stat"](os.getpid())[1]},
+            }))
+            gate_fd = os.open(gate_lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(gate_fd, fcntl.LOCK_EX)
+            try:
+                # While an exclusive job ALSO holds .gpu.lock, short_fn must be refused.
+                gpu_fd = os.open(gpu_lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
+                fcntl.flock(gpu_fd, fcntl.LOCK_EX)
+                try:
+                    adm_blocked = Admission(root, "functional", 4, ticket=2, name="verify",
+                                            mem=1 << 30, timeout=300.0)
+                    try:
+                        self.assertFalse(adm_blocked.try_admit())
+                        self.assertIsNone(adm_blocked.fill_fd)
+                    finally:
+                        os.close(adm_blocked.gpu_fd)
+                finally:
+                    os.close(gpu_fd)
+                # Once .gpu.lock is free (even while .gate.lock is still held by the exclusive head),
+                # short_fn is admitted under .backfill.lock with gate=False.
+                adm = Admission(root, "functional", 4, ticket=2, name="verify",
+                                mem=1 << 30, timeout=300.0)
+                try:
+                    self.assertTrue(adm.try_admit())
+                    self.assertIsNotNone(adm.fill_fd)
+                    adm.recorded()
+                    self.assertIsNone(adm.fill_fd)
+                finally:
+                    os.close(adm.gpu_fd)
+            finally:
+                os.close(gate_fd)
+
 
 if __name__ == "__main__":
     unittest.main()

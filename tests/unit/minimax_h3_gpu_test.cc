@@ -357,8 +357,10 @@ TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
     std::vector<std::uint64_t> sh;
     for (std::size_t d = 0; d < f->format.shape.rank; ++d)
       sh.push_back(f->format.shape.ne[f->format.shape.rank - 1 - d]);
-    src_tensors.push_back(
-        {.name = name, .dtype = format::Info(f->format.encoding).name, .shape = sh, .part = f->part});
+    src_tensors.push_back({.name = name,
+                           .dtype = format::Info(f->format.encoding).name,
+                           .shape = sh,
+                           .part = f->part});
     const auto rf = std::ranges::find_if(art.resources(), [&](const auto& r) {
       return r.format && r.part == format::PartRole::kData &&
              std::ranges::contains(r.roles, std::string_view(name));
@@ -459,9 +461,9 @@ TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
   req.whole = true;
   req.identity = id;
   req.layout = id;
-  req.ports = {engine::StagedPort{
-      .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({256, 256, 3, 1})),
-      .initial = pack_tile(0)}};
+  req.ports = {
+      engine::StagedPort{.format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({256, 256, 3, 1})),
+                         .initial = pack_tile(0)}};
   req.sequence = {{.stage = 0, .iteration = 0}};
 
   engine::StagedExecutionParts parts;
@@ -473,16 +475,19 @@ TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
   parts.backend = std::make_shared<kernels::StepBackend>(keep->backend->Backend());
   parts.stages.push_back(std::move(prog));
   parts.request = std::move(req);
-  parts.weights.push_back(
-      {.weights = std::move(pw), .places = std::move(slabs->places), .slabs = std::move(slabs->slabs)});
+  parts.weights.push_back({.weights = std::move(pw),
+                           .places = std::move(slabs->places),
+                           .slabs = std::move(slabs->slabs)});
   parts.kernel_memory = engine::BackendKernelMemory(*keep->backend, "vae_enc");
   auto* b_ptr = keep->backend.get();
-  parts.prepare = [b_ptr](std::span<const std::uint64_t> bases) -> std::expected<void, std::string> {
+  parts.prepare =
+      [b_ptr](std::span<const std::uint64_t> bases) -> std::expected<void, std::string> {
     if (auto ok = b_ptr->BindWorkspaces(bases); !ok) return std::unexpected(ok.error());
     return {};
   };
   parts.retire = [b_ptr]() { b_ptr->ReleaseWorkspaces(); };
-  parts.launch = [&node, b_ptr]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+  parts.launch = [&node,
+                  b_ptr]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
     return b_ptr->Launch(
         {.base = node.pool().base, .size = base::Bytes(node.pool().capacity_bytes)},
         /*allow_lanes=*/false);
@@ -563,17 +568,19 @@ TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
   const double cos_256 = CosineSim(tile_out[0], ref_moments_256);
   double mse_256 = 0.0, max_abs_256 = 0.0;
   for (std::size_t i = 0; i < tile_out[0].size(); ++i) {
+    ASSERT_TRUE(std::isfinite(tile_out[0][i])) << "non-finite tile_out[0] at i=" << i;
     const double d = std::abs(static_cast<double>(tile_out[0][i]) - ref_moments_256[i]);
     mse_256 += d * d;
     max_abs_256 = std::max(max_abs_256, d);
   }
   const double rms_256 = std::sqrt(mse_256 / static_cast<double>(tile_out[0].size()));
-  std::cout << "[MiniMax-H3 VAE Encoder] 256x256 single tile: cos=" << cos_256
-            << " rms=" << rms_256 << " max_abs=" << max_abs_256 << "\n";
+  std::cout << "[MiniMax-H3 VAE Encoder] 256x256 single tile: cos=" << cos_256 << " rms=" << rms_256
+            << " max_abs=" << max_abs_256 << "\n";
   EXPECT_GT(cos_256, 0.9999);
   EXPECT_LT(rms_256, 1e-3);
 
-  // 2. Stitch 2x1 tiles in latent space (overlap = 128/16 = 8 cols) and compare against diffusers tiled _encode.
+  // 2. Stitch 2x1 tiles in latent space (overlap = 128/16 = 8 cols) and compare against diffusers
+  // tiled _encode.
   const auto blended_right = model::MiniMaxH3BlendCTHW(tile_out[0], 48, 1, 16, 16, tile_out[1], 1,
                                                        16, 16, /*blend_extent=*/8, /*dim=*/3);
   std::vector<float> stitched(48ULL * 16ULL * 24ULL, 0.0f);
@@ -589,13 +596,14 @@ TEST(MiniMaxH3GpuTest, VaeEncoder3dMatchesDiffusersReference) {
   const double cos_tiled = CosineSim(stitched, ref_moments_tiled);
   double mse_tiled = 0.0, max_abs_tiled = 0.0;
   for (std::size_t i = 0; i < stitched.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(stitched[i])) << "non-finite stitched at i=" << i;
     const double d = std::abs(static_cast<double>(stitched[i]) - ref_moments_tiled[i]);
     mse_tiled += d * d;
     max_abs_tiled = std::max(max_abs_tiled, d);
   }
   const double rms_tiled = std::sqrt(mse_tiled / static_cast<double>(stitched.size()));
-  std::cout << "[MiniMax-H3 VAE Encoder] 384x256 tiled: cos=" << cos_tiled
-            << " rms=" << rms_tiled << " max_abs=" << max_abs_tiled << "\n";
+  std::cout << "[MiniMax-H3 VAE Encoder] 384x256 tiled: cos=" << cos_tiled << " rms=" << rms_tiled
+            << " max_abs=" << max_abs_tiled << "\n";
   EXPECT_GT(cos_tiled, 0.9999);
   EXPECT_LT(rms_tiled, 1e-3);
 }

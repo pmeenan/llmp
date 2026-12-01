@@ -103,7 +103,7 @@ class SetupError(Exception):
 
 
 def ssh(host: str, script: str, check: bool = True) -> subprocess.CompletedProcess:
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", host, script], capture_output=True, text=True)
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", "--", host, script], capture_output=True, text=True)
     if check and result.returncode:
         raise SetupError(f"{host}: {script!r} failed: {(result.stderr or result.stdout).strip()}")
     return result
@@ -248,8 +248,8 @@ def skipped_cases(text: str) -> list[str]:
 def wait_job(host: str, name: str) -> subprocess.CompletedProcess:
     """`spark-job wait` for a job, reattempted after an ssh drop (255 is ssh's own failure)."""
     for attempt in range(WAIT_RETRIES + 1):
-        waited = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", host,
-                                 f"~/.local/bin/spark-job wait {name}"], capture_output=True, text=True)
+        waited = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "--", host,
+                                 f"~/.local/bin/spark-job wait {shlex.quote(name)}"], capture_output=True, text=True)
         if waited.returncode != 255:
             break
         time.sleep(min(60, 5 * (attempt + 1)))
@@ -258,7 +258,7 @@ def wait_job(host: str, name: str) -> subprocess.CompletedProcess:
 
 def job_status(host: str, name: str) -> dict:
     try:
-        return json.loads(ssh(host, f"~/.local/bin/spark-job status {name} --json", check=False).stdout)
+        return json.loads(ssh(host, f"~/.local/bin/spark-job status {shlex.quote(name)} --json", check=False).stdout)
     except ValueError:
         return {}
 
@@ -298,7 +298,7 @@ def summary(job: Job, tree: str) -> tuple[str, str]:
     if "log" not in info:
         return "failed", waited.stdout + waited.stderr
     text = ssh(job.host, f"cat {shlex.quote(info['log'])}", check=False).stdout
-    xml = ssh(job.host, f'cat "$HOME"/{junit_path(job.name)}', check=False).stdout
+    xml = ssh(job.host, f'cat "$HOME"/{shlex.quote(junit_path(job.name))}', check=False).stdout
     keep = []
     for line in text.splitlines():
         if (re.search(r"tests passed|tests failed|Total Test time|\*\*\*(Failed|Skipped|Not Run|Timeout)", line)
@@ -334,17 +334,21 @@ def summary(job: Job, tree: str) -> tuple[str, str]:
 def start_job(job: Job, args, ctest_args: list[str]) -> None:
     """Writes the job's test list and starts it. Raises SetupError when either fails."""
     listing = f".cache/llmp/models-split/{job.name}.txt"
-    ssh(job.host, f'mkdir -p "$HOME"/.cache/llmp/models-split && rm -f "$HOME"/{junit_path(job.name)} && '
-                  f'cat > "$HOME"/{listing} <<\'EOF\'\n' + "\n".join(job.tests) + "\nEOF")
+    q_listing = shlex.quote(listing)
+    q_junit = shlex.quote(junit_path(job.name))
+    q_name = shlex.quote(job.name)
+    q_flags = " ".join(shlex.quote(f) for f in job.flags)
+    ssh(job.host, f'mkdir -p "$HOME"/.cache/llmp/models-split && rm -f "$HOME"/{q_junit} && '
+                  f'cat > "$HOME"/{q_listing} <<\'EOF\'\n' + "\n".join(job.tests) + "\nEOF")
     # Each CTest test here is one `models` suite, which loads its checkpoint: a longer per-test
     # timeout than spark-job's default 900 s (RE-089), still far below the job's.
-    test = (f"LLMP_CTEST_TIMEOUT=2400 ~/.local/bin/mise run test -- {PRESET} --locked -- --tests-from-file \"$HOME\"/{listing} "
-            f"--output-junit \"$HOME\"/{junit_path(job.name)} {shlex.join(ctest_args)}").strip()
+    test = (f"LLMP_CTEST_TIMEOUT=2400 ~/.local/bin/mise run test -- {shlex.quote(PRESET)} --locked -- --tests-from-file \"$HOME\"/{q_listing} "
+            f"--output-junit \"$HOME\"/{q_junit} {shlex.join(ctest_args)}").strip()
     timeout = args.timeout or share_timeout(job.expected)
     # -C names the tree; each job is its own owner under it (spark-job admits one waiting ticket per owner,
     # and a split sweep's jobs are meant to wait side by side).
-    start = (f"cd {remote_dir(args.tree)} && ~/.local/bin/spark-job start {' '.join(job.flags)} "
-             f'-C "$PWD" --owner "$PWD"/{shlex.quote(job.name)} --name {job.name} --timeout {timeout} '
+    start = (f"cd {remote_dir(args.tree)} && ~/.local/bin/spark-job start {q_flags} "
+             f'-C "$PWD" --owner "$PWD"/{q_name} --name {q_name} --timeout {int(timeout)} '
              f'-- bash -c {shlex.quote(test)}')
     started = ssh(job.host, start, check=False)
     if started.returncode:
@@ -367,7 +371,7 @@ def start_or_kill(jobs: list[Job], args, ctest_args: list[str]) -> bool:
     except SetupError as e:
         print(f"models-split: {e}", file=sys.stderr)
         for job in started:  # never leave a started share running unwatched
-            ssh(job.host, f"~/.local/bin/spark-job kill {job.name}", check=False)
+            ssh(job.host, f"~/.local/bin/spark-job kill {shlex.quote(job.name)}", check=False)
             print(f"{job.host}: killed {job.name}", file=sys.stderr)
         return False
     return True
@@ -412,7 +416,7 @@ def measure(shares: dict[str, list[tuple]], args, ctest_args: list[str]) -> int:
             peak = job_status(host, job.name).get("host_peak_used")
             # A failing test still measures the group's peak; only a job that never finished its ctest
             # run (no JUnit file: killed, timed out) has no peak worth writing.
-            ran = ssh(host, f'test -s "$HOME"/{junit_path(job.name)}', check=False).returncode == 0
+            ran = ssh(host, f'test -s "$HOME"/{shlex.quote(junit_path(job.name))}', check=False).returncode == 0
             state = ("ok" if not waited.returncode else
                      f"tests failed (exit {waited.returncode}), peak kept" if ran else
                      f"job failed (exit {waited.returncode}), no JUnit")

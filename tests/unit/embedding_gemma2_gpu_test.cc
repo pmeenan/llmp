@@ -46,7 +46,9 @@ double CosineSimilarity(std::span<const float> a, std::span<const float> b) {
 double MaxAbsDiff(std::span<const float> a, std::span<const float> b) {
   double m = 0.0;
   for (std::size_t i = 0; i < a.size(); ++i) {
-    m = std::max(m, std::abs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
+    const double d = std::abs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+    if (!std::isfinite(d)) return std::nan("");
+    m = std::max(m, d);
   }
   return m;
 }
@@ -196,8 +198,8 @@ TEST(EmbeddingGemma2GpuTest, ImportSoloBatchedAndMatryoshka) {
     auto out20 = emb->EmbedTokens(wave20);
     ASSERT_TRUE(out20.has_value()) << out20.error().message;
     ASSERT_EQ(out20->size(), 20U);
-    for (const std::size_t idx : {std::size_t{0}, std::size_t{15}, std::size_t{16},
-                                  std::size_t{19}}) {
+    for (const std::size_t idx :
+         {std::size_t{0}, std::size_t{15}, std::size_t{16}, std::size_t{19}}) {
       const double cos = CosineSimilarity((*out20)[idx], (*batched)[idx % seqs.size()]);
       EXPECT_GT(cos, 0.9999) << "packed wave20 prompt " << idx << " cosine=" << cos;
     }

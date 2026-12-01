@@ -63,12 +63,14 @@ def main():
     sdk = re.search(r"^LLMP_SDK:PATH=.*/sdk/x86_64-([0-9a-f]+)$", cache, re.M)
     if not sdk:
         sys.exit("cross-run: build/cross has no SDK identity; configure the cross preset first")
-    lib = f"$HOME/.local/share/llmp/sdk/aarch64-{sdk.group(1)}/cuda/targets/sbsa-linux/lib"
+    lib = f'"$HOME"/.local/share/llmp/sdk/aarch64-{sdk.group(1)}/cuda/targets/sbsa-linux/lib'
     host = args.host
     if not args.no_sync:
         run(["rsync", "-rlpc", "--delete", "--exclude=/build", "--exclude=/.env",
              "--exclude=.git", f"{ROOT}/", f"{host}:{tree}/"])
-    run(["ssh", host, f"mkdir -p {tree}/build/cross/cublas"])
+    q_tree = shlex.quote(tree)
+    q_cublas = shlex.quote(f"{tree}/build/cross/cublas")
+    run(["ssh", "--", host, f"mkdir -p {q_cublas}"])
     data = "build/cross/tests/unit/data"
     # The media module's shared libraries (FFmpeg) sit beside the binaries' RUNPATH
     # ($ORIGIN/../../lib/llmp) when the build made them.
@@ -76,9 +78,10 @@ def main():
     if (ROOT / "build/cross/lib/llmp").is_dir():
         # The build's links point at its install tree: send the files themselves.
         run(["rsync", "-rLpcR", "--delete", "build/cross/lib/llmp", f"{host}:{tree}/"], cwd=ROOT)
-    run(["ssh", host, f"for l in libcublas.so.13 libcublasLt.so.13; do test -e {lib}/$l || "
-         f"{{ echo 'the Spark lacks the SDK {sdk.group(1)}: run mise run setup there' >&2; exit 1; }}; "
-         f"ln -sfn {lib}/$l {tree}/build/cross/cublas/$l; done"])
+    missing_msg = shlex.quote(f"the Spark lacks the SDK {sdk.group(1)}: run mise run setup there")
+    run(["ssh", "--", host, f'for l in libcublas.so.13 libcublasLt.so.13; do test -e {lib}/"$l" || '
+         f"{{ echo {missing_msg} >&2; exit 1; }}; "
+         f'ln -sfn {lib}/"$l" {q_cublas}/"$l"; done'])
     # As ctest runs them: from the binary's directory, with its data and scratch.
     # The source tree's test data, as ctest sets it (tests/unit/CMakeLists.txt); the build's
     # copy lacks the media inputs.
@@ -90,13 +93,14 @@ def main():
         f"{' '.join(map(shlex.quote, gtest_args))}) || rc=1;" for b in binaries) + " exit $rc"
     flag = {"gpu-functional": ["--gpu-functional", "--mem", args.mem],
             "shared": ["--shared", "--mem", args.mem], "gpu": ["--gpu"]}[args.klass]
-    start = ["~/.local/bin/spark-job", "start", "--name", args.name, "--timeout", str(args.timeout),
-             *flag, "--", "sh", "-c", shlex.quote(script)]
-    run(["ssh", host, f"cd {tree} && " + " ".join(start)])
+    start = ["~/.local/bin/spark-job", "start", "--name", shlex.quote(args.name), "--timeout", str(args.timeout),
+             *(shlex.quote(f) for f in flag), "--", "sh", "-c", shlex.quote(script)]
+    run(["ssh", "--", host, f"cd {q_tree} && " + " ".join(start)])
     if args.no_wait:
         return
-    done = subprocess.run(["ssh", host, f"~/.local/bin/spark-job wait {args.name}"]).returncode
-    subprocess.run(["ssh", host, f"~/.local/bin/spark-job tail {args.name} | grep -v 'waiting for' | tail -40"])
+    q_name = shlex.quote(args.name)
+    done = subprocess.run(["ssh", "--", host, f"~/.local/bin/spark-job wait {q_name}"]).returncode
+    subprocess.run(["ssh", "--", host, f"~/.local/bin/spark-job tail {q_name} | grep -v 'waiting for' | tail -40"])
     sys.exit(done)
 
 

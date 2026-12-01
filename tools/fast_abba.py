@@ -115,6 +115,10 @@ class ResumeProvenanceError(ValueError):
     """Raised when `--resume` finds mismatched or missing provenance/workload metadata."""
 
 
+class MeasurementValidityError(RuntimeError):
+    """Raised when an ABBA block has missing/invalid samples, unbalanced arms, or token count mismatches."""
+
+
 class EngineServer(Protocol):
     """Lifecycle handle for one serving engine instance."""
 
@@ -1141,11 +1145,20 @@ def complete(
     gen: int,
     *,
     probs: bool = False,
+    need_tokens: bool = False,
+    need_margins: bool = False,
     ignore_eos: bool = False,
     timeout_s: float = 3600.0,
     context_label: str = "",
 ) -> dict[str, Any]:
-    """Send one greedy completion request and return wall time, count, tokens, margins."""
+    """Send one greedy completion request and return wall time, count, tokens, margins.
+
+    `need_tokens` requests generated token IDs without requiring top-2 logprob margins;
+    `need_margins` (or legacy `probs=True`) additionally requests top-2 logprobs for
+    near-tie margin checks (used only in untimed solo passes, never timed llama batch cells).
+    """
+    want_margins = bool(probs or need_margins)
+    want_tokens = bool(probs or need_tokens or want_margins)
     started = time.monotonic()
     if api == "llmp":
         req_id = uuid.uuid4().hex
@@ -1158,8 +1171,10 @@ def complete(
         }
         if ignore_eos:
             body["ignore_eos"] = True
-        if probs:
+        if want_margins:
             body["logprobs"] = 2
+        elif want_tokens:
+            body["logprobs"] = 1
         reply = post_json(
             base,
             "/v1/completions",
@@ -1171,13 +1186,14 @@ def complete(
         choice = reply["choices"][0]
         tokens: list[int] | None = None
         margins: list[float] | None = None
-        if probs:
+        if want_tokens:
             lp = choice["logprobs"]
             tokens = [int(str(t).removeprefix("token_id:")) for t in lp["tokens"]]
-            margins = []
-            for top in lp["top_logprobs"]:
-                values = sorted(top.values(), reverse=True)
-                margins.append(values[0] - values[1] if len(values) > 1 else float("inf"))
+            if want_margins:
+                margins = []
+                for top in lp["top_logprobs"]:
+                    values = sorted(top.values(), reverse=True)
+                    margins.append(values[0] - values[1] if len(values) > 1 else float("inf"))
         count = int(reply["usage"]["completion_tokens"])
         return {
             "wall": wall,
@@ -1199,14 +1215,14 @@ def complete(
         }
         if ignore_eos:
             body["ignore_eos"] = True
-        if probs:
+        if want_margins:
             body["n_probs"] = 2
         reply = post_json(base, "/completion", body, timeout_s=timeout_s)
         wall = time.monotonic() - started
         verify_llama_cache_n(reply, context=context_label or f"gen={gen}")
         tokens = reply.get("tokens")
         margins = None
-        if probs:
+        if want_margins:
             margins = []
             for step in reply["completion_probabilities"]:
                 values = sorted((t["logprob"] for t in step["top_logprobs"]), reverse=True)
@@ -1231,6 +1247,8 @@ def together(
     gen: int,
     *,
     probs: bool = False,
+    need_tokens: bool = False,
+    need_margins: bool = False,
     ignore_eos: bool = False,
     timeout_s: float = 3600.0,
     context_label: str = "",
@@ -1250,6 +1268,8 @@ def together(
                 prompts[idx],
                 gen,
                 probs=probs,
+                need_tokens=need_tokens,
+                need_margins=need_margins,
                 ignore_eos=ignore_eos,
                 timeout_s=timeout_s,
                 context_label=f"{context_label}[{idx}]",
@@ -1389,6 +1409,8 @@ def run_arm_workload(
         gen_n: int,
         *,
         probs: bool = False,
+        need_tokens: bool = False,
+        need_margins: bool = False,
         context_label: str,
     ) -> dict[str, Any]:
         req_timeout = _budget(context_label)
@@ -1400,6 +1422,8 @@ def run_arm_workload(
                 prompt_ids,
                 gen_n,
                 probs=probs,
+                need_tokens=need_tokens,
+                need_margins=need_margins,
                 ignore_eos=cfg.ignore_eos,
                 timeout_s=req_timeout,
                 context_label=context_label,
@@ -1427,7 +1451,9 @@ def run_arm_workload(
         prompt_list: list[list[int]],
         gen_n: int,
         *,
-        probs: bool,
+        probs: bool = False,
+        need_tokens: bool = False,
+        need_margins: bool = False,
         context_label: str,
     ) -> tuple[float, list[dict[str, Any]]]:
         req_timeout = _budget(context_label)
@@ -1439,6 +1465,8 @@ def run_arm_workload(
                 prompt_list,
                 gen_n,
                 probs=probs,
+                need_tokens=need_tokens,
+                need_margins=need_margins,
                 ignore_eos=cfg.ignore_eos,
                 timeout_s=req_timeout,
                 context_label=context_label,
@@ -1539,7 +1567,8 @@ def run_arm_workload(
                     _call_complete(
                         p,
                         cfg.gen,
-                        probs=True,
+                        need_tokens=True,
+                        need_margins=True,
                         context_label=f"{arm_label}:batch_solo_{i}",
                     )
                     for i, p in enumerate(prompts)
@@ -1549,14 +1578,16 @@ def run_arm_workload(
                 wall1, _ = _call_together(
                     prompts[:cell],
                     1,
-                    probs=False,
+                    need_tokens=False,
+                    need_margins=False,
                     context_label=f"{arm_label}:batch_c{cell}_1",
                 )
                 t_c0 = time.monotonic()
                 wall, results = _call_together(
                     prompts[:cell],
                     cfg.gen,
-                    probs=not cfg.no_solo,
+                    need_tokens=not cfg.no_solo,
+                    need_margins=False,
                     context_label=f"{arm_label}:batch_c{cell}_gen{cfg.gen}",
                 )
                 t_c1 = time.monotonic()
@@ -1668,6 +1699,86 @@ def _cell_specs(depths: Sequence[int], cells: Sequence[int]) -> list[tuple[str, 
     return specs
 
 
+def _is_speed_cell(name: str) -> bool:
+    return name.startswith("prefill_") or name.startswith("decode_")
+
+
+def _extract_arm_cell_strict(
+    arm: dict[str, Any],
+    name: str,
+    use_slope: bool,
+    *,
+    block_label: str,
+) -> tuple[list[float], list[tuple[int, ...]]]:
+    """Strictly extract metric values and token-count tuples for `name` from one arm.
+
+    Never silently drops `None` or non-finite samples: raises `MeasurementValidityError`
+    when an arm that ran the cell's phase is missing a valid measurement.
+    """
+    arm_lbl = str(arm.get("arm_label") or arm.get("engine") or "?")
+    vals: list[float] = []
+    tok_counts: list[tuple[int, ...]] = []
+    if _is_speed_cell(name):
+        is_prefill = name.startswith("prefill_")
+        want_lbl = name.split("_", 1)[1]
+        matched = [row for row in arm.get("speed") or [] if depth_label(int(row["depth"])) == want_lbl]
+        if not matched:
+            raise MeasurementValidityError(
+                f"{block_label} {arm_lbl} cell {name}: missing speed row(s)"
+            )
+        for row in matched:
+            if is_prefill:
+                raw_val = row.get("prefill_tok_s")
+                reason = f"prefill_tok_s={raw_val!r}"
+            else:
+                dec_key = "decode_slope_tok_s" if (use_slope and "decode_slope_tok_s" in row) else "decode_tok_s"
+                raw_val = row.get(dec_key)
+                reason = str(row.get("decode_slope_invalid_reason") or f"{dec_key}={raw_val!r}")
+                if "tokens" in row:
+                    if use_slope and "tokens_long" in row:
+                        tok_counts.append((int(row["tokens"]), int(row["tokens_long"])))
+                    else:
+                        tok_counts.append((int(row["tokens"]),))
+            if raw_val is None:
+                raise MeasurementValidityError(
+                    f"{block_label} {arm_lbl} cell {name}: invalid/missing sample ({reason})"
+                )
+            fval = float(raw_val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                raise MeasurementValidityError(
+                    f"{block_label} {arm_lbl} cell {name}: non-positive/non-finite sample ({fval!r})"
+                )
+            vals.append(fval)
+        return vals, tok_counts
+
+    # Batch cell: c<N>_decode or c<N>_wall_tok_s
+    is_wall = name.endswith("_wall_tok_s")
+    cell_num = int(name[1:].split("_", 1)[0])
+    matched_b = [row for row in arm.get("batch") or [] if int(row["cell"]) == cell_num]
+    if not matched_b:
+        raise MeasurementValidityError(
+            f"{block_label} {arm_lbl} cell {name}: missing batch row"
+        )
+    key = "wall_tok_s" if is_wall else "decode_tok_s"
+    for row in matched_b:
+        raw_val = row.get(key)
+        if raw_val is None:
+            raise MeasurementValidityError(
+                f"{block_label} {arm_lbl} cell {name}: invalid/missing sample ({key}=None)"
+            )
+        fval = float(raw_val)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise MeasurementValidityError(
+                f"{block_label} {arm_lbl} cell {name}: non-positive/non-finite sample ({fval!r})"
+            )
+        vals.append(fval)
+        if "tokens" in row and "total_tokens" in row:
+            tok_counts.append((int(row["tokens"]), int(row["total_tokens"])))
+        elif "tokens" in row:
+            tok_counts.append((int(row["tokens"]),))
+    return vals, tok_counts
+
+
 def _build_gate_payload(
     *,
     cfg: BenchConfig,
@@ -1675,7 +1786,13 @@ def _build_gate_payload(
     completed_blocks: Sequence[dict[str, Any]],
     cells: Sequence[int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, tuple[list[float], list[float]]]]:
-    """Build parity_gate.py payload and raw value lists per cell."""
+    """Build parity_gate.py payload and raw value lists per cell.
+
+    Enforces strict ABBA measurement validity:
+    - Never silently omits `None`/invalid samples or drops a failed block.
+    - Refuses unbalanced arm/sample counts within any block (e.g., `[A1]` vs `[B1, B2]`).
+    - Verifies matching generated token counts between `llmp` and `ref` in every cell.
+    """
     use_slope = bool(cfg.gen_long and cfg.gen_long > cfg.gen)
     effective_cells = cfg.cells if cells is None else cells
     specs = _cell_specs(depths, effective_cells)
@@ -1684,18 +1801,45 @@ def _build_gate_payload(
     }
     payload_cells: list[dict[str, Any]] = []
     for name, phase, metric, required in specs:
+        phase_key = "speed" if _is_speed_cell(name) else "batch"
         blocks_json: list[dict[str, Any]] = []
-        for blk in completed_blocks:
+        for idx, blk in enumerate(completed_blocks, start=1):
+            blk_lbl = f"block {blk.get('block', idx)}"
+            llmp_phase_arms = [a for a in blk.get("llmp_arms") or [] if a.get(phase_key)]
+            ref_phase_arms = [a for a in blk.get("ref_arms") or [] if a.get(phase_key)]
+            if not llmp_phase_arms and not ref_phase_arms:
+                # Split-phase checkpointing: this phase has not run yet in this block.
+                continue
+            if not llmp_phase_arms or not ref_phase_arms or len(llmp_phase_arms) != len(ref_phase_arms):
+                raise MeasurementValidityError(
+                    f"{blk_lbl} cell {name}: unbalanced ABBA arms "
+                    f"(llmp={len(llmp_phase_arms)}, ref={len(ref_phase_arms)})"
+                )
             llmp_vals: list[float] = []
             ref_vals: list[float] = []
-            for arm in blk["llmp_arms"]:
-                llmp_vals.extend(_extract_arm_metrics(arm, use_slope).get(name, ()))
-            for arm in blk["ref_arms"]:
-                ref_vals.extend(_extract_arm_metrics(arm, use_slope).get(name, ()))
-            if llmp_vals and ref_vals:
-                blocks_json.append({"llmp": llmp_vals, "ref": ref_vals})
-                raw_by_cell[name][0].extend(llmp_vals)
-                raw_by_cell[name][1].extend(ref_vals)
+            llmp_toks: list[tuple[int, ...]] = []
+            ref_toks: list[tuple[int, ...]] = []
+            for arm in llmp_phase_arms:
+                v, t = _extract_arm_cell_strict(arm, name, use_slope, block_label=blk_lbl)
+                llmp_vals.extend(v)
+                llmp_toks.extend(t)
+            for arm in ref_phase_arms:
+                v, t = _extract_arm_cell_strict(arm, name, use_slope, block_label=blk_lbl)
+                ref_vals.extend(v)
+                ref_toks.extend(t)
+            if len(llmp_vals) != len(ref_vals) or not llmp_vals:
+                raise MeasurementValidityError(
+                    f"{blk_lbl} cell {name}: unbalanced sample counts "
+                    f"(llmp={len(llmp_vals)}, ref={len(ref_vals)})"
+                )
+            if llmp_toks and ref_toks and llmp_toks != ref_toks:
+                raise MeasurementValidityError(
+                    f"{blk_lbl} cell {name}: generated token count mismatch between "
+                    f"llmp ({llmp_toks}) and ref ({ref_toks}); pass --ignore-eos or resolve divergence"
+                )
+            blocks_json.append({"llmp": llmp_vals, "ref": ref_vals})
+            raw_by_cell[name][0].extend(llmp_vals)
+            raw_by_cell[name][1].extend(ref_vals)
         payload_cells.append(
             {
                 "name": name,
@@ -3169,6 +3313,131 @@ class LlmpRuntimeServer:
             self._log = None
 
 
+_LLAMA_KV_MAP: dict[str, tuple[str, str]] = {
+    "f16": ("f16", "f16"),
+    "fp16": ("f16", "f16"),
+    "bf16": ("bf16", "bf16"),
+    "f32": ("f32", "f32"),
+    "fp32": ("f32", "f32"),
+    "q8_0": ("q8_0", "q8_0"),
+    "q8": ("q8_0", "q8_0"),
+    "q4_0": ("q4_0", "q4_0"),
+    "q4": ("q4_0", "q4_0"),
+    "q4_1": ("q4_1", "q4_1"),
+    "q5_0": ("q5_0", "q5_0"),
+    "q5_1": ("q5_1", "q5_1"),
+}
+
+_VLLM_KV_MAP: dict[str, str] = {
+    "f16": "bfloat16",
+    "fp16": "bfloat16",
+    "bf16": "bfloat16",
+    "fp8": "fp8",
+    "f8_e4m3": "fp8_e4m3",
+    "fp8_e4m3": "fp8_e4m3",
+    "f8_e5m2": "fp8_e5m2",
+    "fp8_e5m2": "fp8_e5m2",
+}
+
+
+def _extract_flag_value(args: Sequence[str], flags: Sequence[str]) -> str | None:
+    """Return the last value passed for any flag in `flags` (handling `--flag=val` and `--flag val`)."""
+    found: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        matched = False
+        for flag in flags:
+            if arg == flag:
+                if i + 1 < len(args):
+                    found = args[i + 1]
+                    i += 1
+                matched = True
+                break
+            if arg.startswith(flag + "="):
+                found = arg.split("=", 1)[1]
+                matched = True
+                break
+        i += 1
+        if matched:
+            continue
+    return found
+
+
+def resolve_llama_kv_types(
+    kv_encoding: str,
+    extra_args: Sequence[str],
+    *,
+    allow_mismatch: bool = False,
+) -> tuple[str | None, str | None] | None:
+    """Resolve `-ctk`/`-ctv` for `DockerLlamaServer` from `--kv-encoding`.
+
+    Returns `(ctk, ctv)` where each side is the value to emit or `None` when
+    `extra_args` already specifies it, or `None` when neither side should be emitted.
+    Refuses unsupported or mismatched KV encodings unless `allow_mismatch=True`.
+    """
+    enc = (kv_encoding or "f16").strip().lower()
+    mapped = _LLAMA_KV_MAP.get(enc)
+    override_k = _extract_flag_value(extra_args, ("-ctk", "--cache-type-k"))
+    override_v = _extract_flag_value(extra_args, ("-ctv", "--cache-type-v"))
+    if override_k is not None or override_v is not None:
+        if not allow_mismatch:
+            if (
+                mapped is None
+                or (override_k is not None and override_k.strip().lower() != mapped[0])
+                or (override_v is not None and override_v.strip().lower() != mapped[1])
+            ):
+                raise ValueError(
+                    f"llama-server extra_args KV cache override (-ctk={override_k!r}, -ctv={override_v!r}) "
+                    f"mismatches --kv-encoding={kv_encoding!r}; pass --allow-kv-mismatch to opt in"
+                )
+            return (
+                None if override_k is not None else mapped[0],
+                None if override_v is not None else mapped[1],
+            )
+        return None
+    if mapped is None:
+        if allow_mismatch:
+            return ("f16", "f16")
+        raise ValueError(
+            f"cannot propagate --kv-encoding={kv_encoding!r} to llama-server (-ctk/-ctv); "
+            "pass --allow-kv-mismatch to compare mismatched KV encodings"
+        )
+    return mapped
+
+
+def resolve_vllm_kv_dtype(
+    kv_encoding: str,
+    extra_args: Sequence[str],
+    *,
+    allow_mismatch: bool = False,
+) -> str | None:
+    """Resolve `--kv-cache-dtype` for `DockerVllmServer` from `--kv-encoding`.
+
+    Returns the dtype string to emit, or `None` when `extra_args` already specifies it.
+    Refuses unsupported or mismatched KV encodings unless `allow_mismatch=True`.
+    """
+    enc = (kv_encoding or "f16").strip().lower()
+    mapped = _VLLM_KV_MAP.get(enc)
+    override = _extract_flag_value(extra_args, ("--kv-cache-dtype",))
+    if override is not None:
+        if not allow_mismatch:
+            if mapped is None or override.strip().lower() != mapped:
+                raise ValueError(
+                    f"vLLM extra_args --kv-cache-dtype={override!r} mismatches "
+                    f"--kv-encoding={kv_encoding!r}; pass --allow-kv-mismatch to opt in"
+                )
+        return None
+    if mapped is None:
+        if allow_mismatch:
+            return "bfloat16"
+        raise ValueError(
+            f"cannot propagate --kv-encoding={kv_encoding!r} to vLLM (--kv-cache-dtype); "
+            "pass --allow-kv-mismatch to compare mismatched KV encodings"
+        )
+    return mapped
+
+
 class DockerLlamaServer:
     """Manages one containerized `llama-server` on loopback."""
 
@@ -3184,6 +3453,8 @@ class DockerLlamaServer:
         port: int,
         context: int,
         slots: int,
+        kv_encoding: str = "f16",
+        allow_kv_mismatch: bool = False,
         extra_args: Sequence[str] = (),
         ready_timeout_s: float = 600.0,
     ) -> None:
@@ -3193,17 +3464,18 @@ class DockerLlamaServer:
         self.port = port
         self.context = context
         self.slots = slots
+        self.kv_encoding = kv_encoding
+        self.allow_kv_mismatch = allow_kv_mismatch
         self.extra_args = list(extra_args)
         self.ready_timeout_s = ready_timeout_s
+        self._kv_types = resolve_llama_kv_types(
+            kv_encoding, self.extra_args, allow_mismatch=allow_kv_mismatch
+        )
         self._container_name: str | None = None
         self._run_dir: pathlib.Path | None = None
 
-    def start(self, run_dir: pathlib.Path) -> str:
-        if _port_open(self.port):
-            raise RuntimeError(f"port {self.port} is already in use")
-        self._run_dir = run_dir
-        name = f"llmp-fast-abba-llama-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        self._container_name = name
+    def build_docker_cmd(self, name: str) -> list[str]:
+        """Construct the `docker run` command for `llama-server`."""
         ckpt_dir = self.checkpoint.parent
         ckpt_file = self.checkpoint.name
         has_load_mode = any(
@@ -3211,7 +3483,13 @@ class DockerLlamaServer:
             for a in self.extra_args
         )
         load_mode_args = [] if has_load_mode else ["--load-mode", "dio"]
-        cmd = [
+        kv_args: list[str] = []
+        if self._kv_types is not None:
+            if self._kv_types[0] is not None:
+                kv_args.extend(["-ctk", self._kv_types[0]])
+            if self._kv_types[1] is not None:
+                kv_args.extend(["-ctv", self._kv_types[1]])
+        return [
             "sudo",
             "-n",
             "docker",
@@ -3245,10 +3523,7 @@ class DockerLlamaServer:
             "999",
             "-fa",
             "on",
-            "-ctk",
-            "f16",
-            "-ctv",
-            "f16",
+            *kv_args,
             "-c",
             str(self.context),
             "-np",
@@ -3256,6 +3531,14 @@ class DockerLlamaServer:
             *load_mode_args,
             *self.extra_args,
         ]
+
+    def start(self, run_dir: pathlib.Path) -> str:
+        if _port_open(self.port):
+            raise RuntimeError(f"port {self.port} is already in use")
+        self._run_dir = run_dir
+        name = f"llmp-fast-abba-llama-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._container_name = name
+        cmd = self.build_docker_cmd(name)
         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         base = f"http://127.0.0.1:{self.port}"
         try:
@@ -3310,6 +3593,8 @@ class DockerVllmServer:
         gpu_memory_utilization: float = 0.45,
         load_format: str = "",
         cache_dir: pathlib.Path | None = None,
+        kv_encoding: str = "f16",
+        allow_kv_mismatch: bool = False,
         extra_args: Sequence[str] = (),
         ready_timeout_s: float = 900.0,
     ) -> None:
@@ -3322,8 +3607,13 @@ class DockerVllmServer:
         self.gpu_memory_utilization = gpu_memory_utilization
         self.load_format = load_format
         self.cache_dir = cache_dir
+        self.kv_encoding = kv_encoding
+        self.allow_kv_mismatch = allow_kv_mismatch
         self.extra_args = list(extra_args)
         self.ready_timeout_s = ready_timeout_s
+        self._kv_dtype = resolve_vllm_kv_dtype(
+            kv_encoding, self.extra_args, allow_mismatch=allow_kv_mismatch
+        )
         self._container_name: str | None = None
         self._run_dir: pathlib.Path | None = None
 
@@ -3342,6 +3632,8 @@ class DockerVllmServer:
                 "FLASHINFER_WORKSPACE_BASE=/tmp/vllm/flashinfer",
             ])
         vllm_args: list[str] = []
+        if self._kv_dtype is not None:
+            vllm_args.extend(["--kv-cache-dtype", self._kv_dtype])
         if self.load_format:
             vllm_args.extend(["--load-format", self.load_format])
         return [
@@ -3388,8 +3680,6 @@ class DockerVllmServer:
             "--port",
             str(self.port),
             "--dtype",
-            "bfloat16",
-            "--kv-cache-dtype",
             "bfloat16",
             "--gpu-memory-utilization",
             str(self.gpu_memory_utilization),
@@ -3496,7 +3786,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Per-slot context for llmp-runtime in Phase 2 (batch) when split (default: 4096).")
     parser.add_argument("--slots", type=int, default=4, help="Concurrent slots (max_slots / -np / --max-num-seqs).")
     parser.add_argument("--chunk", type=int, default=0, help="Prefill chunk size (0 = default).")
-    parser.add_argument("--kv-encoding", default="f16", help="llmp kv_cache_encoding (default: f16).")
+    parser.add_argument("--kv-encoding", default="f16", help="KV cache encoding propagated to llmp and reference (default: f16).")
+    parser.add_argument(
+        "--allow-kv-mismatch",
+        action="store_true",
+        help="Allow comparing llmp and reference with different KV cache encodings (default: refuse).",
+    )
     parser.add_argument("--runtime-env", action="append", default=[], help="Extra NAME=VALUE env for llmp-runtime.")
 
     # Reference server
@@ -3644,6 +3939,7 @@ def build_servers_from_args(
         return _make_llmp_server_from_args(args, context=context, slots=slots)
 
     def _make_ref(context: int, slots: int) -> EngineServer:
+        allow_kv_mismatch = bool(getattr(args, "allow_kv_mismatch", False))
         if args.ref_engine == "llama":
             return DockerLlamaServer(
                 image=args.ref_image or DEFAULT_LLAMA_IMAGE,
@@ -3652,6 +3948,8 @@ def build_servers_from_args(
                 port=args.ref_port,
                 context=context,
                 slots=slots,
+                kv_encoding=args.kv_encoding,
+                allow_kv_mismatch=allow_kv_mismatch,
                 extra_args=args.ref_extra_arg,
             )
         return DockerVllmServer(
@@ -3664,6 +3962,8 @@ def build_servers_from_args(
             gpu_memory_utilization=vllm_util,
             load_format=args.vllm_load_format,
             cache_dir=args.vllm_cache_dir.resolve() if args.vllm_cache_dir is not None else None,
+            kv_encoding=args.kv_encoding,
+            allow_kv_mismatch=allow_kv_mismatch,
             extra_args=args.ref_extra_arg,
         )
 
@@ -3881,13 +4181,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         cli_provenance = build_cli_provenance(
             args, resolved_mode=resolved_mode, split_phases=split_phases
         )
-    except ResumeProvenanceError as exc:
+        llmp_srv, ref_srv, llmp_batch_srv, ref_batch_srv = build_servers_from_args(
+            args, resolved_mode=resolved_mode, split_phases=split_phases
+        )
+    except (ResumeProvenanceError, ValueError) as exc:
         print(f"[fast_abba] ERROR: {exc}", file=sys.stderr)
         return 2
-
-    llmp_srv, ref_srv, llmp_batch_srv, ref_batch_srv = build_servers_from_args(
-        args, resolved_mode=resolved_mode, split_phases=split_phases
-    )
 
     drop_fn = (
         None
@@ -3910,7 +4209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=args.resume,
             provenance=cli_provenance,
         )
-    except ResumeProvenanceError as exc:
+    except (ResumeProvenanceError, MeasurementValidityError) as exc:
         print(f"[fast_abba] ERROR: {exc}", file=sys.stderr)
         return 2
     except BlockTimeoutError as exc:

@@ -1766,6 +1766,8 @@ TEST_F(GgmlCublasTest, Tf32ProductsRunTf32OnlyWhereAsked) {
   double f32_worst = 0.0, tf32_excess = 0.0;
   std::size_t differ = 0;
   for (std::size_t i = 0; i < exact.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(f32[i]) && std::isfinite(tf32[i]) && std::isfinite(exact[i]))
+        << "non-finite at i=" << i;
     f32_worst = std::max(f32_worst, std::fabs(f32[i] - exact[i]));
     // Each product term's relative error is at most about 2 * 2^-11 (both
     // operands rounded to nearest at 10 stored bits); accumulation adds F32's.
@@ -1855,7 +1857,9 @@ TEST_F(GgmlCublasTest, SmallF32GemmWithFourByteAlignedViewsFallsBackToCublas) {
         acc += static_cast<double>(wv[(o * static_cast<std::size_t>(kInner)) + i]) *
                static_cast<double>(xv[(c * static_cast<std::size_t>(kInner)) + i]);
       }
-      worst = std::max(worst, std::fabs(static_cast<double>(got[(c * static_cast<std::size_t>(kOut)) + o]) - acc));
+      const float gv = got[(c * static_cast<std::size_t>(kOut)) + o];
+      ASSERT_TRUE(std::isfinite(gv)) << "non-finite at c=" << c << " o=" << o;
+      worst = std::max(worst, std::fabs(static_cast<double>(gv) - acc));
     }
   }
   EXPECT_LT(worst, 1e-4);

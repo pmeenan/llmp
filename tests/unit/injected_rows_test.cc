@@ -484,8 +484,11 @@ TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
     // Transformers forms its angles in float32 (positions to 25 here):
     // the rotations agree to float32 rounding.
     double worst = 0;
-    for (std::size_t i = 0; i < got->size(); ++i)
+    for (std::size_t i = 0; i < got->size(); ++i) {
+      ASSERT_TRUE(std::isfinite((*got)[i]) && std::isfinite(*y->at(i).float64()))
+          << "non-finite at i=" << i;
       worst = std::max(worst, std::abs(double{(*got)[i]} - *y->at(i).float64()));
+    }
     EXPECT_LE(worst, 1e-5);
     std::printf("%s: worst |reference executor - transformers| %.3g\n",
                 std::string(c.find("name")->string()).c_str(), worst);
@@ -505,8 +508,9 @@ TEST(InjectedRowsTest, MidLayerDeepStackInjectionBuildsInputsStagesAndSplitsAcro
   const co::Bindings bindings{.tensors = source.tensors, .state = &*layout};
 
   pl::StepShape shape{
-      .segments = {{.slot = 0, .rows = 8, .past = 0, .read_cells = 512, .outputs = 1, .embeds = true},
-                   {.slot = 1, .rows = 4, .past = 0, .read_cells = 512, .outputs = 1}}};
+      .segments = {
+          {.slot = 0, .rows = 8, .past = 0, .read_cells = 512, .outputs = 1, .embeds = true},
+          {.slot = 1, .rows = 4, .past = 0, .read_cells = 512, .outputs = 1}}};
   auto step = co::BuildStep(*spec, 0, shape, bindings);
   ASSERT_TRUE(step.has_value()) << step.error();
   EXPECT_EQ(Inputs(*step, co::InputKind::kLayerEmbeds), 3U);
@@ -556,8 +560,8 @@ TEST(InjectedRowsTest, MidLayerDeepStackInjectionBuildsInputsStagesAndSplitsAcro
   const std::array<std::span<const en::InjectedRows>, 2> per_seg{
       std::span<const en::InjectedRows>(&span, 1), {}};
   std::vector<float> staged(12 * kWidth, -1.0F);
-  ASSERT_TRUE(en::step_inputs::WriteLayerEmbeds(
-      shape, per_seg, 1, std::as_writable_bytes(std::span(staged))));
+  ASSERT_TRUE(en::step_inputs::WriteLayerEmbeds(shape, per_seg, 1,
+                                                std::as_writable_bytes(std::span(staged))));
   for (std::size_t r = 0; r < 12; ++r) {
     for (std::size_t c = 0; c < kWidth; ++c) {
       const float expected = (r >= 2 && r < 5) ? ds1[((r - 2) * kWidth) + c] : 0.0F;

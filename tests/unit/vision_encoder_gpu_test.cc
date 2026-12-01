@@ -123,14 +123,31 @@ Spread Compare(std::span<const float> native, const Rows& reference) {
     for (std::uint64_t c = 0; c < reference.width; ++c) {
       const double a = native[r + reference.rows * c];
       const double b = reference.values[r * reference.width + c];
-      s.max_abs = std::max(s.max_abs, std::abs(a - b));
+      const double diff = std::abs(a - b);
+      if (!std::isfinite(diff)) {
+        s.max_abs = std::nan("");
+      } else if (std::isfinite(s.max_abs)) {
+        s.max_abs = std::max(s.max_abs, diff);
+      }
       diff2 += (a - b) * (a - b);
       ref2 += b * b;
       dot += a * b;
       nn += a * a;
       nr += b * b;
     }
-    s.min_cosine = std::min(s.min_cosine, dot / std::sqrt(nn * nr));
+    double cos = 1.0;
+    if (!std::isfinite(dot) || !std::isfinite(nn) || !std::isfinite(nr)) {
+      cos = std::nan("");
+    } else if (nn > 0.0 && nr > 0.0) {
+      cos = dot / std::sqrt(nn * nr);
+    } else if (nn > 0.0 || nr > 0.0) {
+      cos = std::nan("");
+    }
+    if (!std::isfinite(cos)) {
+      s.min_cosine = std::nan("");
+    } else if (std::isfinite(s.min_cosine)) {
+      s.min_cosine = std::min(s.min_cosine, cos);
+    }
   }
   s.rel_rms = std::sqrt(diff2 / ref2);
   return s;
@@ -840,8 +857,14 @@ Scored Score(const LogitsGolden& g, const std::vector<std::vector<float>>& logit
     };
     nll.push_back(std::abs(lp(want.target) - want.target_logprob));
     double worst = 0;
-    for (std::size_t j = 0; j < want.top_ids.size(); ++j)
-      worst = std::max(worst, std::abs(lp(want.top_ids[j]) - want.top_logprob[j]));
+    for (std::size_t j = 0; j < want.top_ids.size(); ++j) {
+      const double d = std::abs(lp(want.top_ids[j]) - want.top_logprob[j]);
+      if (!std::isfinite(d)) {
+        worst = std::nan("");
+        break;
+      }
+      worst = std::max(worst, d);
+    }
     topk.push_back(worst);
     const std::int32_t ref = want.top_ids.front();
     if (argmax == ref) {

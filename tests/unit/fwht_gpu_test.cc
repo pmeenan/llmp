@@ -261,8 +261,7 @@ TEST(GgmlOpsFwhtGpu, MatchesExactSylvesterAcrossBlockSizesAndSignModes) {
         s_id = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width})), "signs");
         bind.emplace_back(s_id, signs);
       }
-      b.Output(b.Fwht(x_id, s_id,
-                      ir::FwhtParams{.block_size = block, .signs_after = (mode == 2)}));
+      b.Output(b.Fwht(x_id, s_id, ir::FwhtParams{.block_size = block, .signs_after = (mode == 2)}));
       auto graph = std::move(b).Finish();
       ASSERT_TRUE(graph.has_value()) << graph.error().detail;
 
@@ -273,6 +272,8 @@ TEST(GgmlOpsFwhtGpu, MatchesExactSylvesterAcrossBlockSizesAndSignModes) {
 
       double max_ref_err = 0.0;
       for (std::size_t i = 0; i < ran->device.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(ran->device[i]) && std::isfinite(ran->reference[i]))
+            << "non-finite output at i=" << i << " block=" << block << " mode=" << mode;
         max_ref_err = std::max(max_ref_err, std::abs(static_cast<double>(ran->device[i]) -
                                                      static_cast<double>(ran->reference[i])));
       }
@@ -285,6 +286,8 @@ TEST(GgmlOpsFwhtGpu, MatchesExactSylvesterAcrossBlockSizesAndSignModes) {
             mode == 2);
         double max_exact_err = 0.0;
         for (std::size_t i = 0; i < exact.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(ran->device[i]) && std::isfinite(exact[i]))
+              << "non-finite output at i=" << i;
           max_exact_err =
               std::max(max_exact_err, std::abs(static_cast<double>(ran->device[i]) - exact[i]));
         }
@@ -323,8 +326,10 @@ TEST(GgmlOpsFwhtGpu, Bonsai2WidthsInvolutionAndF16Input) {
 
     double max_err = 0.0;
     for (std::size_t i = 0; i < x.size(); ++i) {
-      max_err = std::max(max_err, std::abs(static_cast<double>(ran->device[i]) -
-                                           static_cast<double>(x[i])));
+      ASSERT_TRUE(std::isfinite(ran->device[i]))
+          << "non-finite output at i=" << i << " width=" << width;
+      max_err = std::max(max_err,
+                         std::abs(static_cast<double>(ran->device[i]) - static_cast<double>(x[i])));
     }
     EXPECT_LT(max_err, 2e-5) << "width=" << width;
   }
@@ -350,6 +355,8 @@ TEST(GgmlOpsFwhtGpu, Bonsai2WidthsInvolutionAndF16Input) {
     EXPECT_TRUE(ran->implementations.contains("llmp.fwht"));
     double max_err = 0.0;
     for (std::size_t i = 0; i < ran->device.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(ran->device[i]) && std::isfinite(ran->reference[i]))
+          << "non-finite output at i=" << i;
       max_err = std::max(max_err, std::abs(static_cast<double>(ran->device[i]) -
                                            static_cast<double>(ran->reference[i])));
     }

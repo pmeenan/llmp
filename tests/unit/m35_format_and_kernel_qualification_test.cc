@@ -3891,8 +3891,13 @@ TEST(M35GpuTest, ActOrderDeviceDecodeMatchesGptqModelOnRealWeights) {
           ss += sum * sum;
         }
       const double rms = std::sqrt(ss / static_cast<double>(want.size()));
-      for (std::size_t i = 0; i < y.size(); ++i)
+      for (std::size_t i = 0; i < y.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(y[i]) && std::isfinite(want[i]))
+            << name << " tokens " << tokens << " non-finite at i=" << i;
         worst = std::max(worst, std::fabs(static_cast<double>(y[i]) - want[i]));
+      }
+      ASSERT_TRUE(std::isfinite(worst) && std::isfinite(rms) && rms > 0.0)
+          << name << " tokens " << tokens;
       std::printf("[compare] %-16s %s rows %2zu max/rms %.3e (bound 1e-4)\n", name.c_str(),
                   tokens <= 16 ? "vector" : "matrix", static_cast<std::size_t>(tokens),
                   worst / rms);

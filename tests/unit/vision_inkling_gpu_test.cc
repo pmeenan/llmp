@@ -91,22 +91,38 @@ Spread ComparePlanesToRows(std::span<const float> native, std::span<const float>
       const double a = native[r + (rows * c)];
       const double b = ref[(r * width) + c];
       const double d = a - b;
-      s.max_abs = std::max(s.max_abs, std::abs(d));
+      if (!std::isfinite(d)) {
+        s.max_abs = std::nan("");
+      } else if (std::isfinite(s.max_abs)) {
+        s.max_abs = std::max(s.max_abs, std::abs(d));
+      }
       diff2 += d * d;
       ref2 += b * b;
       dot += a * b;
       nn += a * a;
       nr += b * b;
     }
-    if (nn > 0.0 && nr > 0.0) {
-      const double cos = dot / std::sqrt(nn * nr);
-      s.min_cosine = std::min(s.min_cosine, cos);
-      cos_sum += cos;
-      ++cos_n;
+    double cos = 1.0;
+    if (!std::isfinite(dot) || !std::isfinite(nn) || !std::isfinite(nr)) {
+      cos = std::nan("");
+    } else if (nn > 0.0 && nr > 0.0) {
+      cos = dot / std::sqrt(nn * nr);
+    } else if (nn > 0.0 || nr > 0.0) {
+      cos = std::nan("");
     }
+    if (!std::isfinite(cos)) {
+      s.min_cosine = std::nan("");
+      cos_sum = std::nan("");
+    } else {
+      if (std::isfinite(s.min_cosine)) s.min_cosine = std::min(s.min_cosine, cos);
+      if (std::isfinite(cos_sum)) cos_sum += cos;
+    }
+    ++cos_n;
   }
-  s.rel_rms = ref2 > 0.0 ? std::sqrt(diff2 / ref2) : 0.0;
-  s.mean_cosine = cos_n > 0 ? cos_sum / static_cast<double>(cos_n) : 1.0;
+  s.rel_rms = (!std::isfinite(diff2) || !std::isfinite(ref2))
+                  ? std::nan("")
+                  : (ref2 > 0.0 ? std::sqrt(diff2 / ref2) : (diff2 == 0.0 ? 0.0 : std::nan("")));
+  s.mean_cosine = cos_n > 0 ? cos_sum / static_cast<double>(cos_n) : std::nan("");
   return s;
 }
 
@@ -258,16 +274,17 @@ TEST(InklingVisionTowerGpu, MatchesHfPyTorchReferenceAcrossAspectRatios) {
         "vs_sdpa rel_rms=%.6f min_cos=%.6f mean_cos=%.6f | "
         "vs_eager rel_rms=%.6f min_cos=%.6f mean_cos=%.6f\n",
         std::string(c.stem).c_str(), c.width, c.height, static_cast<unsigned long>(rows),
-        vs_fp32.rel_rms, vs_fp32.min_cosine, vs_fp32.mean_cosine, vs_fp32.max_abs,
-        vs_sdpa.rel_rms, vs_sdpa.min_cosine, vs_sdpa.mean_cosine, vs_eager.rel_rms,
-        vs_eager.min_cosine, vs_eager.mean_cosine);
+        vs_fp32.rel_rms, vs_fp32.min_cosine, vs_fp32.mean_cosine, vs_fp32.max_abs, vs_sdpa.rel_rms,
+        vs_sdpa.min_cosine, vs_sdpa.mean_cosine, vs_eager.rel_rms, vs_eager.min_cosine,
+        vs_eager.mean_cosine);
     std::fflush(stdout);
 
     // Pre-registered bounds derived from 2x PyTorch BF16 SDPA-vs-eager self-variance on the
     // same 5 images (`ink-vis-ref`, ticket 3917: worst rel_rms = 0.040208 -> 0.081,
     // worst 1 - min_cos = 0.017758 -> min_cos > 0.964, worst 1 - mean_cos = 0.000965 ->
     // mean_cos > 0.998). Gate against exact FP32 truth (same real BF16 weights promoted to F32)
-    // and PyTorch BF16 SDPA (AGENTS.md rule 11: quality vs independent truth, not BF16 eager drift).
+    // and PyTorch BF16 SDPA (AGENTS.md rule 11: quality vs independent truth, not BF16 eager
+    // drift).
     EXPECT_LT(vs_fp32.rel_rms, 0.081) << c.stem;
     EXPECT_GT(vs_fp32.min_cosine, 0.964) << c.stem;
     EXPECT_GT(vs_fp32.mean_cosine, 0.998) << c.stem;

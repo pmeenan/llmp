@@ -93,22 +93,38 @@ Spread CompareSlicePlanesToRows(std::span<const float> native, std::span<const f
       const double a = native[r + (rows * (chan_base + c))];
       const double b = ref[(r * width) + c];
       const double d = a - b;
-      s.max_abs = std::max(s.max_abs, std::abs(d));
+      if (!std::isfinite(d)) {
+        s.max_abs = std::nan("");
+      } else if (std::isfinite(s.max_abs)) {
+        s.max_abs = std::max(s.max_abs, std::abs(d));
+      }
       diff2 += d * d;
       ref2 += b * b;
       dot += a * b;
       nn += a * a;
       nr += b * b;
     }
-    if (nn > 0.0 && nr > 0.0) {
-      const double cos = dot / std::sqrt(nn * nr);
-      s.min_cosine = std::min(s.min_cosine, cos);
-      cos_sum += cos;
-      ++cos_n;
+    double cos = 1.0;
+    if (!std::isfinite(dot) || !std::isfinite(nn) || !std::isfinite(nr)) {
+      cos = std::nan("");
+    } else if (nn > 0.0 && nr > 0.0) {
+      cos = dot / std::sqrt(nn * nr);
+    } else if (nn > 0.0 || nr > 0.0) {
+      cos = std::nan("");
     }
+    if (!std::isfinite(cos)) {
+      s.min_cosine = std::nan("");
+      cos_sum = std::nan("");
+    } else {
+      if (std::isfinite(s.min_cosine)) s.min_cosine = std::min(s.min_cosine, cos);
+      if (std::isfinite(cos_sum)) cos_sum += cos;
+    }
+    ++cos_n;
   }
-  s.rel_rms = ref2 > 0.0 ? std::sqrt(diff2 / ref2) : 0.0;
-  s.mean_cosine = cos_n > 0 ? cos_sum / static_cast<double>(cos_n) : 1.0;
+  s.rel_rms = (!std::isfinite(diff2) || !std::isfinite(ref2))
+                  ? std::nan("")
+                  : (ref2 > 0.0 ? std::sqrt(diff2 / ref2) : (diff2 == 0.0 ? 0.0 : std::nan("")));
+  s.mean_cosine = cos_n > 0 ? cos_sum / static_cast<double>(cos_n) : std::nan("");
   return s;
 }
 
@@ -374,8 +390,14 @@ TEST(Qwen3OmniVisionTowerGpu, EndToEndThinkerWithDeepStackMatchesPyTorch) {
     dot += double{got_logits[i]} * ref_logits[i];
     nn += double{got_logits[i]} * got_logits[i];
     nr += double{ref_logits[i]} * ref_logits[i];
-    if (got_logits[i] > max_got) { max_got = got_logits[i]; top_got = i; }
-    if (ref_logits[i] > max_ref) { max_ref = ref_logits[i]; top_ref = i; }
+    if (got_logits[i] > max_got) {
+      max_got = got_logits[i];
+      top_got = i;
+    }
+    if (ref_logits[i] > max_ref) {
+      max_ref = ref_logits[i];
+      top_ref = i;
+    }
   }
   const double cos = dot / std::sqrt(nn * nr);
   double sum_got = 0.0, sum_ref = 0.0;
@@ -387,6 +409,7 @@ TEST(Qwen3OmniVisionTowerGpu, EndToEndThinkerWithDeepStackMatchesPyTorch) {
   for (std::size_t i = 0; i < got_logits.size(); ++i) {
     const double pg = std::exp(double{got_logits[i]} - max_got) / sum_got;
     const double pr = std::exp(double{ref_logits[i]} - max_ref) / sum_ref;
+    ASSERT_TRUE(std::isfinite(pg) && std::isfinite(pr)) << "non-finite prob at i=" << i;
     tv += 0.5 * std::abs(pg - pr);
     max_pdiff = std::max(max_pdiff, std::abs(pg - pr));
   }

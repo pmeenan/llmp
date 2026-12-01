@@ -86,7 +86,18 @@ constexpr std::array<std::int32_t, 6> kPrompt{2, 818, 5279, 529, 7001, 563};
 constexpr std::uint32_t kDecodes = 3;
 
 std::size_t Top(std::span<const float> row) {
-  return static_cast<std::size_t>(std::ranges::max_element(row) - row.begin());
+  EXPECT_FALSE(row.empty());
+  bool all_finite = !row.empty();
+  std::size_t best = 0;
+  for (std::size_t i = 0; i < row.size(); ++i) {
+    if (!std::isfinite(row[i])) {
+      all_finite = false;
+      break;
+    }
+    if (row[i] > row[best]) best = i;
+  }
+  EXPECT_TRUE(all_finite) << "non-finite logit in Top()";
+  return best;
 }
 
 // The served model (the runtime's server over the shared engine, one owner
@@ -271,6 +282,10 @@ TEST_P(ComponentsModelsGpu, StepsMatchTheServedModel) {
     double worst = 0.0;
     double sum = 0.0;
     for (std::size_t j = 0; j < reference[i].size(); ++j) {
+      ASSERT_TRUE(std::isfinite(reference[i][j]))
+          << "step " << i << " non-finite reference at " << j;
+      ASSERT_TRUE(std::isfinite(production[i][j]))
+          << "step " << i << " non-finite production at " << j;
       const double d = std::fabs(static_cast<double>(reference[i][j]) - production[i][j]);
       worst = std::max(worst, d);
       sum += d;

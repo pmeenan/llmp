@@ -368,6 +368,14 @@ class GateNoOffsettingTests(unittest.TestCase):
             self.assertEqual(out["verdict"], "QUALIFIED")
             self.assertEqual(out["cells"][0]["status"], "faster")
 
+    def test_parse_blocks_rejects_non_list_llmp_or_ref(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must be lists"):
+            pg.parse_blocks({"name": "bad1", "llmp": 100.0, "ref": [100.0]})
+        with self.assertRaisesRegex(ValueError, "must be lists"):
+            pg.parse_blocks({"name": "bad2", "llmp": [100.0], "ref": "100.0"})
+        with self.assertRaisesRegex(ValueError, "must be lists"):
+            pg.parse_blocks({"name": "bad3", "llmp": {"a": 1}, "ref": [1.0]})
+
 
 if __name__ == "__main__":
     unittest.main()
