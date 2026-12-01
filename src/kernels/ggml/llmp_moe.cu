@@ -322,20 +322,40 @@ __device__ __forceinline__ void PutBlock(const Quantized& out, const Route& r, i
 
 // One token a block: its row scale, then each block quantized once and
 // written to the token's sorted rows.
-__global__ void QuantizeRows(const float* __restrict__ x, Route r, Quantized out) {
+__global__ void __launch_bounds__(128)
+    QuantizeRows(const float* __restrict__ x, Route r, Quantized out) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
-  __shared__ float warp_amax[32];
+  __shared__ float warp_amax[4];
   const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const float* row = x + (static_cast<std::int64_t>(t) * out.k);
-  const float row_scale = BlockAmax(row, out.k, warp_amax);
+  const auto* row4 = reinterpret_cast<const float4*>(row);
+  const int n4 = out.k >> 2;
+  float amax = 0.0f;
+  for (int i = tid; i < n4; i += 128) {
+    const float4 v = row4[i];
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
+  }
+  if (lane == 0) {
+    warp_amax[warp] = amax;
+  }
+  __syncthreads();
+  const float bmax = fmaxf(fmaxf(warp_amax[0], warp_amax[1]), fmaxf(warp_amax[2], warp_amax[3]));
+  const float row_scale = bmax / (6.0f * 448.0f);
   const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
-  if (threadIdx.x < static_cast<unsigned>(r.used)) {
-    const int p = r.position[(t * r.used) + static_cast<int>(threadIdx.x)];
+  for (int j = tid; j < r.used; j += 128) {
+    const int p = r.position[(t * r.used) + j];
     if (p >= 0) {
       out.row_scales[p] = row_scale;
     }
   }
-  for (int b = static_cast<int>(threadIdx.x); b < out.k / kSub; b += blockDim.x) {
+  for (int b = tid; b < out.k / kSub; b += 128) {
     float vals[kSub];
 #pragma unroll
     for (int i = 0; i < kSub; i += 4) {
@@ -441,80 +461,136 @@ __device__ __forceinline__ float GeluTanh(float x) {
   return 0.5f * x * (1.0f + tanhf(kAlpha * x * (1.0f + (kBeta * x * x))));
 }
 
+__device__ __forceinline__ float4 LoadBf16x4(const __nv_bfloat16* p) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+  const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+  return make_float4(__low2float(lo), __high2float(lo), __low2float(hi), __high2float(hi));
+}
+
 // One sorted row a block: silu/gelu_tanh(gate · g · s_gate[e]) · (up · g ·
 // s_up[e]), then quantized as its row. With slot weights (input-scaled
 // routing), g is times the row's slot's weight: its input's quantization is
 // the token's (scale-invariant per row), so this is the product of w · x up
 // to rounding.
-__global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float* __restrict__ g_in,
-                                const float* __restrict__ gate_scale,
-                                const float* __restrict__ up_scale,
-                                const float* __restrict__ slot_weights, float gate_cap,
-                                float up_cap, int glu_kind, Route r, Quantized out) {
+__global__ void __launch_bounds__(128)
+    GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float* __restrict__ g_in,
+                    const float* __restrict__ gate_scale, const float* __restrict__ up_scale,
+                    const float* __restrict__ slot_weights, float gate_cap, float up_cap,
+                    int glu_kind, Route r, Quantized out) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
   extern __shared__ float act[];
-  __shared__ float warp_amax[32];
+  __shared__ float warp_amax[4];
+  __shared__ float s_g;
   const int row = static_cast<int>(blockIdx.x);
   if (row >= r.offsets[r.experts]) {
     return;
   }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int f = out.k;
+  const int n4 = f >> 2;
   const int e = r.expert[row];
   float g = g_in[row];
   if (slot_weights != nullptr) {
-    // The slot that placed this row (RouteAssign: position[slot] == row).
-    const int t = r.token[row];
-    float w = __uint_as_float(0x7fc00000u);
-    for (int j = 0; j < r.used; ++j) {
-      if (r.position[(t * r.used) + j] == row) {
-        w = slot_weights[(t * r.used) + j];
-        break;
+    if (tid == 0) {
+      // The slot that placed this row (RouteAssign: position[slot] == row).
+      const int t = r.token[row];
+      float w = __uint_as_float(0x7fc00000u);
+      for (int j = 0; j < r.used; ++j) {
+        if (r.position[(t * r.used) + j] == row) {
+          w = slot_weights[(t * r.used) + j];
+          break;
+        }
       }
+      s_g = g * w;
     }
-    g *= w;
+    __syncthreads();
+    g = s_g;
   }
   const float gs = gate_scale[e];
   const float us = up_scale[e];
-  const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
+  auto* act4 = reinterpret_cast<float4*>(act);
+  float amax = 0.0f;
   if (glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
     const __nv_bfloat16* dr_u = d + (static_cast<std::int64_t>(row) * f);
-    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
-      const float u = (__bfloat162float(dr_u[i]) * g) * us;
-      const float rv = fmaxf(u, 0.0f);
-      act[i] = rv * rv;
+    for (int i4 = tid; i4 < n4; i4 += 128) {
+      const float4 raw = LoadBf16x4(dr_u + (i4 * 4));
+      const float r0 = fmaxf((raw.x * g) * us, 0.0f);
+      const float r1 = fmaxf((raw.y * g) * us, 0.0f);
+      const float r2 = fmaxf((raw.z * g) * us, 0.0f);
+      const float r3 = fmaxf((raw.w * g) * us, 0.0f);
+      const float4 y = make_float4(r0 * r0, r1 * r1, r2 * r2, r3 * r3);
+      act4[i4] = y;
+      amax = fmaxf(amax, fmaxf(fmaxf(y.x, y.y), fmaxf(y.z, y.w)));
     }
   } else if (glu_kind == static_cast<int>(MoeGluKind::kGeGluTanh)) {
-    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
-      const float gate = (__bfloat162float(dr[i]) * g) * gs;
-      const float up = (__bfloat162float(dr[f + i]) * g) * us;
-      act[i] = GeluTanh(gate) * up;
+    const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
+    for (int i4 = tid; i4 < n4; i4 += 128) {
+      const float4 gv = LoadBf16x4(dr + (i4 * 4));
+      const float4 uv = LoadBf16x4(dr + f + (i4 * 4));
+      const float4 y = make_float4(GeluTanh((gv.x * g) * gs) * ((uv.x * g) * us),
+                                   GeluTanh((gv.y * g) * gs) * ((uv.y * g) * us),
+                                   GeluTanh((gv.z * g) * gs) * ((uv.z * g) * us),
+                                   GeluTanh((gv.w * g) * gs) * ((uv.w * g) * us));
+      act4[i4] = y;
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
     }
   } else if (gate_cap > 0.0f) {
+    const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
     const float inv_gc = 1.0f / gate_cap;
     const float inv_uc = 1.0f / up_cap;
-    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
-      const float gate = (__bfloat162float(dr[i]) * g) * gs;
-      const float up = (__bfloat162float(dr[f + i]) * g) * us;
-      act[i] = (gate_cap * tanhf(gate * inv_gc) * Sigmoid(gate)) * (up_cap * tanhf(up * inv_uc));
+    for (int i4 = tid; i4 < n4; i4 += 128) {
+      const float4 gv = LoadBf16x4(dr + (i4 * 4));
+      const float4 uv = LoadBf16x4(dr + f + (i4 * 4));
+      const auto cap_glu = [&](float gr, float ur) {
+        const float gate = (gr * g) * gs;
+        const float up = (ur * g) * us;
+        return (gate_cap * tanhf(gate * inv_gc) * Sigmoid(gate)) *
+               (up_cap * tanhf(up * inv_uc));
+      };
+      const float4 y = make_float4(cap_glu(gv.x, uv.x), cap_glu(gv.y, uv.y), cap_glu(gv.z, uv.z),
+                                   cap_glu(gv.w, uv.w));
+      act4[i4] = y;
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
     }
   } else {
-    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
-      const float gate = (__bfloat162float(dr[i]) * g) * gs;
-      const float up = (__bfloat162float(dr[f + i]) * g) * us;
-      act[i] = Silu(gate) * up;
+    const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
+    for (int i4 = tid; i4 < n4; i4 += 128) {
+      const float4 gv = LoadBf16x4(dr + (i4 * 4));
+      const float4 uv = LoadBf16x4(dr + f + (i4 * 4));
+      const float4 y = make_float4(Silu((gv.x * g) * gs) * ((uv.x * g) * us),
+                                   Silu((gv.y * g) * gs) * ((uv.y * g) * us),
+                                   Silu((gv.z * g) * gs) * ((uv.z * g) * us),
+                                   Silu((gv.w * g) * gs) * ((uv.w * g) * us));
+      act4[i4] = y;
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
     }
   }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
+  }
+  if (lane == 0) {
+    warp_amax[warp] = amax;
+  }
   __syncthreads();
-  const float row_scale = BlockAmax(act, f, warp_amax);
+  const float bmax = fmaxf(fmaxf(warp_amax[0], warp_amax[1]), fmaxf(warp_amax[2], warp_amax[3]));
+  const float row_scale = bmax / (6.0f * 448.0f);
   const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
-  if (threadIdx.x == 0) {
+  if (tid == 0) {
     out.row_scales[row] = row_scale;
   }
-  for (int b = static_cast<int>(threadIdx.x); b < f / kSub; b += blockDim.x) {
+  for (int b = tid; b < f / kSub; b += 128) {
     float vals[kSub];
 #pragma unroll
-    for (int i = 0; i < kSub; ++i) {
-      vals[i] = act[(b * kSub) + i];
+    for (int i = 0; i < kSub; i += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(act + (b * kSub) + i);
+      vals[i] = v.x;
+      vals[i + 1] = v.y;
+      vals[i + 2] = v.z;
+      vals[i + 3] = v.w;
     }
     uint2 codes;
     const std::uint8_t scale = QuantizeBlock(vals, inv, codes);
