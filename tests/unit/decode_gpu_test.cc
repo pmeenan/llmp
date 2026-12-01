@@ -7690,13 +7690,16 @@ TEST_F(DecodeGpuTest, MultiCtaResidentRouteMatchesSingleCtaAndBuildsExactTileLis
   constexpr std::uint32_t kTokens = 4096;
   constexpr std::uint32_t kPairs = kUsed * kTokens;  // 40,960
   constexpr std::uint32_t kGroups = kExperts;
-  constexpr std::uint32_t kTileM = 64;
+  constexpr std::uint32_t kTileM = 128;
   constexpr std::uint32_t kYOut = 16;
   const std::uint64_t max_tiles = decode::MaxGroupedTiles(kPairs, kGroups, kTileM);
   ASSERT_EQ(decode::AffineGroupedPipeTileM(kPairs, kGroups), kTileM);
   ASSERT_EQ(decode::AffineGroupedPipeTileM(kGroups * decode::kAffineGroupedPipeWideMean, kGroups),
             decode::kAffineGroupedPipeBMWide);
-  ASSERT_EQ(max_tiles, 1144U);
+  ASSERT_EQ(
+      decode::AffineGroupedPipeTileM((kGroups * decode::kAffineGroupedPipeWideMean) - 1U, kGroups),
+      decode::kAffineGroupedPipeBM);
+  ASSERT_EQ(max_tiles, 828U);
 
   for (const int mode : {0, 1, 2}) {
     SCOPED_TRACE(mode);

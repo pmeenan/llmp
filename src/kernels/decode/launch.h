@@ -150,11 +150,12 @@ constexpr std::uint64_t MaxGroupedTiles(std::uint64_t pairs, std::uint64_t group
 }
 
 // AffineGroupedPipeKernel tile heights and wide-M (BM=128) selection threshold:
-// use BM=128 (2x4 warps) once mean pairs per group reaches 96 (keeping BM=64
-// at 2 CTAs/SM for 512 experts x 40,960 pairs = 80 mean pairs/expert).
+// use BM=128 (2x4 warps, 2-stage 42-44 KiB SMEM, 2 CTAs/SM) once mean pairs per
+// group reaches 48, halving weight reads for experts with 65..128 tokens
+// (e.g. 512 experts x 40,960 pairs = 80 mean pairs/expert).
 inline constexpr std::uint32_t kAffineGroupedPipeBM = 64;
 inline constexpr std::uint32_t kAffineGroupedPipeBMWide = 128;
-inline constexpr std::uint32_t kAffineGroupedPipeWideMean = 96;
+inline constexpr std::uint32_t kAffineGroupedPipeWideMean = 48;
 
 constexpr std::uint32_t AffineGroupedPipeTileM(std::uint64_t pairs, std::uint64_t groups) {
   return (groups != 0 && pairs >= groups * kAffineGroupedPipeWideMean) ? kAffineGroupedPipeBMWide

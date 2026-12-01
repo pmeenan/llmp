@@ -6033,9 +6033,10 @@ bool TryLaunchAffinePersistentMulti(const MultiArgs& a, int sms, cudaStream_t s,
 }
 
 // Q35-MLX-PF2 / Track2-MLX: 4-bit affine grouped pipe at 64x128x64 (3-stage,
-// 42 KiB) and 128x128x64 (2-stage, 44 KiB, 2x weight reuse when mean pairs per
-// expert >= 96) with 2x4 warp tiling, XOR-swizzled conflict-free A & B codes,
-// uint4 8-group scale/bias register cache, and direct-to-MMA-register decode.
+// 39-42 KiB, 2 CTAs/SM) and 128x128x64 (2-stage, 42-44 KiB, 2 CTAs/SM, 2x
+// weight reuse when mean pairs per expert >= 48) with 2x4 warp tiling,
+// XOR-swizzled conflict-free A & B codes, uint4 8-group scale/bias register
+// cache, and direct-to-MMA-register decode.
 // Bit-identical to GroupedPipeKernel<AffineSplit, kGlu> and
 // TileKernel<AffineSplit, 64, true, true>: same BF16 rounding of inputs and of
 // fmaf(s, q, b), same m16n8k16 MMAs in ascending k order, same row scale and
@@ -6093,7 +6094,7 @@ constexpr std::uint32_t AffineGroupedPipeSharedBytes() {
 
 template <int kBM, int kStages, bool kGlu, bool kBf16In = false, bool kBf16Scale = true,
           bool kBf16Out = false>
-__global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128) ? 1 : 2)
+__global__ void __launch_bounds__(kAfPipeThreads, (kBM == 128 && kStages > 2) ? 1 : 2)
     AffineGroupedPipeKernel(const Args a) {
   constexpr int kMt = (kBM / 2) / 16;  // 4 (64 M-rows/warp) for BM=128, 2 (32 M-rows/warp) for 64
   constexpr int kNt = 4;               // 32 N-cols/warp (4 warps along N)
@@ -6616,7 +6617,8 @@ constexpr std::uint32_t AffineDensePipeSharedBytes() {
 
 template <int kBM, int kBN, int kStages, bool kBf16In, bool kBf16Scale, bool kBf16Out,
           bool kGlu = false>
-__global__ void __launch_bounds__(kAfDenseThreads, 1) AffineDensePipeKernel(const Args a) {
+__global__ void __launch_bounds__(kAfDenseThreads, (kBM == 128 && kStages == 2) ? 2 : 1)
+    AffineDensePipeKernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kMt = (kBM / 2) / 16;  // 8 (128 rows/warp) or 4 (64 rows/warp)
   constexpr int kNt = (kBN / 4) / 8;   // 4 (32 cols/warp)
@@ -7810,9 +7812,6 @@ Status LaunchAffineDensePipeKind(const Args& a, bool wide_m, cudaStream_t s) {
       LaunchAffineDensePipeInst<kAfDenseBMWide, kAfDenseBN, 2, kIn, kScale, kOut, kGlu>(a, s)) {
     return Launched(name);
   }
-  if (LaunchAffineDensePipeInst<kAfDenseBM, kAfDenseBN, 4, kIn, kScale, kOut, kGlu>(a, s)) {
-    return Launched(name);
-  }
   if (LaunchAffineDensePipeInst<kAfDenseBM, kAfDenseBN, 2, kIn, kScale, kOut, kGlu>(a, s)) {
     return Launched(name);
   }
@@ -7871,10 +7870,6 @@ bool LaunchAffineGroupedPipeInst(const Args& a, cudaStream_t s) {
                    a.experts_count);
     if (grid.y == 0) return true;
     if (bf16_scale) {
-      if (LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 4, kGlu, kBf16In, true, kBf16Out>(
-              a, grid, s)) {
-        return true;
-      }
       return LaunchAffineGroupedPipeKernelInst<kAfPipeBMWide, 2, kGlu, kBf16In, true, kBf16Out>(
           a, grid, s);
     }
