@@ -3219,10 +3219,12 @@ constexpr std::array kApprovals{
     // 4-slot contamination clean (greedy_ok: true C1/C2/C4), and every D-085 speed cell passes
     // (8K prefill 1.011x, 8K decode 1.038x, 1K C1/C2/C4 decode 1.052x/0.969x/0.934x, wall
     // 1.038x/0.952x/0.949x, peak 75.26 GiB vs 108.60 GiB); envelope C4 at 8,192 context.
-    // D-142 swap ABBA vs vLLM v0.33.0 (spark-b, f90556cc-super120b-abba4 @ f90556cc, n=4,
-    // --equiv-bound 0.01, greedy_ok=true): 6/8 faster (prefill_8k 1.0467x, decode_8k 1.0855x,
-    // c1 1.0836x, c2 1.0620x), only c4_decode 0.9983x (41.08 vs 41.16, 1sLB 0.9882x) and
-    // c4_wall 0.9900x. Owner-pass M3.5 closeout exception (2026-11-29): deferred to M3.7 W3.
+    // Post-d26015f3 (27d32518 FP8 N=16 + d26015f3 Mamba-2 q16_0 ssm_state) D-142 swap ABBA vs
+    // vLLM v0.33.0 (m37-nem-super-qual2 / m37-nem-super-qual2-r @ d26015f3, n=3,
+    // --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0,
+    // docs/experiments/m37-roofline/nemotron-nvfp4-requal.md): QUALIFIED (6 faster, 2 parity,
+    // 0 failing: prefill_8k 1.0689x, decode_8k 1.0977x, c1 1.1025x, c2 1.0704x,
+    // c4_decode 1.0399x [1.0167, 1.0636] 1sLB 1.0241x, walls 1.0867x/1.0460x/1.0319x).
     Approval{.name = "nemotron-3-super-120b-a12b-nvfp4",
              .label = "Nemotron 3 Super 120B NVFP4",
              .architecture = "nemotron_h",
@@ -3237,7 +3239,7 @@ constexpr std::array kApprovals{
              .max_context = kNemotron3SuperNvfp4Context,
              .max_slots = kNemotron3SuperNvfp4Owners,
              .mapping = &spec::mappings::NemotronHMapping,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Nemotron 3.5 Bolt 74B-A9B-24GB (NB-Bolt-74B + NB-Bolt-74B-SPEED + APPR-NB-BOLT,
     // docs/experiments/m35-nb-bolt/README.md): quality against vLLM v0.33.0
     // (b512/b1024/b2048) passes 6/6 short & depth, 4-slot contamination clean
@@ -3276,9 +3278,12 @@ constexpr std::array kApprovals{
     // clean (greedy_ok: true C1/C2/C4), and 5/5 D-085 speed cells pass (8K prefill 0.913x,
     // 8K decode 1.013x, 1K C1/C2/C4 decode 1.051x/0.961x/0.928x, peak 20.51 GiB vs 107.09 GiB);
     // envelope C4 at 8,192 context.
-    // Latest screen (spark, 33d7ea1a-light30b-scr @ 33d7ea1a, greedy_ok=true): prefill_8k 7140.02,
-    // decode_8k 84.16, c1 84.30, c2 129.87, c4 170.15 (vs vLLM 177.41, 0.959x; 173.51 with kVec4).
-    // Owner-pass M3.5 closeout exception (2026-11-29): deferred to M3.7 W3.
+    // Post-d26015f3 (27d32518 FP8 N=16 + d26015f3 Mamba-2 q16_0 ssm_state) D-142 dual ABBA vs
+    // vLLM v0.33.0 (@ d26015f3, n=3, --equiv-bound 0.01, greedy_ok=true, cache_n_violations=0,
+    // docs/experiments/m37-roofline/nemotron-nvfp4-requal.md): NOT_QUALIFIED — all 5 prefill &
+    // decode phase cells pass (prefill_8k 1.0498x, decode_8k 1.0603x, c1 1.0757x, c2 1.0113x,
+    // c4_decode 1.0016x parity 1sLB 0.9913x, c1_wall 1.0311x), but c2_wall_tok_s (0.9823x) and
+    // c4_wall_tok_s (0.9924x) remain slower; retained as kSlower for M3.7 W1/W3 follow-up.
     Approval{.name = "nemotron-3.5-lightning-30b-a3b-nvfp4",
              .label = "Nemotron 3.5 Lightning 30B-A3B NVFP4",
              .architecture = "nemotron_h",

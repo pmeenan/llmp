@@ -2255,7 +2255,7 @@ assignments allow (empty ones cost a few launches). Details: [D2f-2e](experiment
 
 ## M3.7 Hardware-Roofline Optimizations (2026-12-01)
 
-Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)), the SM functional-unit overlap audit ([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)), and the `ncu` SM pipe-overlap audit ([ncu-sm-pipe-overlap-audit.md](experiments/m37-roofline/ncu-sm-pipe-overlap-audit.md)), 19 implementation commits landed across shared components, IR passes, kernels, and runtime scheduling (`d2a3e3c2` through `569a9b8a`).
+Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](experiments/m35-perf-audit/gb10-roofline-baseline-2026-11-28.md)), the SM functional-unit overlap audit ([gb10-sm-unit-overlap-m37-2026-11-29.md](experiments/m35-perf-audit/gb10-sm-unit-overlap-m37-2026-11-29.md)), and the `ncu` SM pipe-overlap audit ([ncu-sm-pipe-overlap-audit.md](experiments/m37-roofline/ncu-sm-pipe-overlap-audit.md)), 22 implementation commits landed across shared components, IR passes, kernels, and runtime scheduling (`d2a3e3c2` through `3931d4a6`).
 
 ### Measured GB10 Wins
 
@@ -2279,6 +2279,9 @@ Guided by the GB10 roofline baseline ([gb10-roofline-baseline-2026-11-28.md](exp
 | `a38d7df8` | W1/W5 | Remove `kStages=4` (84 KiB, 1 CTA/SM) shadowing `kStages=2` (42–44 KiB, 2 CTAs/SM) in `decode_affine.cu` | `qwen3.8-flash-next-mlx` `prefill_8k` **`+1.4%`** (`2065->2094 tok/s`, narrow dense launches halved `66.8->34.3 ms/chunk`) |
 | `7205c0db` | W4/W3 | Fuse multi-owner `llmp.mla.kv_prep` (1–4 owners) + Tensor-Core warp-grouped split-KV absorbed MLA decode (`2 CTAs/SM`, 1× KV reads for up to 32 heads) | `glm-4.7-flash-mxfp4_moe`: C1 **`+7.92%`** (`64.75->69.87`, `81.1%` sust BW), C2 **`+8.02%`** (`97.00->104.78`), C4 **`+8.37%`** (`133.42->144.59`, `80.5%` sust BW), `decode_8k` `+1.65%`, `prefill_8k` `+1.47%` |
 | `569a9b8a` | W1 | Cap prefill CUDA Graph capture at `max_prefill_capture_rows = 512` | `qwen3.8-flash-next-mlx`: prefill graphs `4 -> 0` (**`-2.435 s`** `cudaGraphInstantiate`, **`-180.7 MiB`** `graph_bytes`), `prefill_8k` `1.0015×` |
+| `27d32518` | W1/W4 | Uniform W8A8 CUTLASS FP8 `ScaleGranularityN=16` (`ScaleConfig16` for `n % 128 != 0`, RE-085 safe) + per-pointer cuBLASLt alignment | `nemotron-3.5-lightning-30b-a3b-nvfp4`: `prefill_8k` **`+48.85%`** (`4842.4 -> 7208.0 tok/s`, `1.0625×` vs vLLM), `c1/c2/c4_wall` `+4.05%`/`+5.12%`/`+8.01%` |
+| `d26015f3` | W3 | Shared Mamba-2 `q16_0` `ssm_state` (`state_size == 128`, 260 B/row, 0 extra SMEM, 0 re-import, 0 `pdl_audit` violations) | Matched `q16_0` vs `f32`: Lightning-30B decode **`+1.65%–3.00%`** (`c4 174.67->179.06`), Super-120B C4 **`+2.37%`** (`41.61->42.60`); flips `nemotron-3-super-120b-a12b-nvfp4` to **`QUALIFIED`** (`6 faster`, `2 parity`, `c4_decode 1.0399×`, [requal](experiments/m37-roofline/nemotron-nvfp4-requal.md)) and brings Lightning-30B to `5/5` prefill/decode phase pass |
+| `3931d4a6` | IC2 | Fix all 8 IC2 failures: OCP FP8 E4M3 `ref::EncodeRows`, replicated `kMlaKvPrep` in `planner/partition.cc`, and 2-lane/routed unit tests | `138/138` PASS across `format_test`, `reference_decode_test`, `planner_partition_test`, `qwen38_fast_test`, `routed_component_gpu_test`, `glm_mla_gpu_test` (0 skipped) |
 
 ### Measured Negative Findings & Rejected Directions (M3.7)
 

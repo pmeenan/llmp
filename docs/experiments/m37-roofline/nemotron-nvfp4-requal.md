@@ -1,14 +1,58 @@
 <!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# M3.7 W3/W6 Re-Qualification Screen: Nemotron NVFP4 (`Super-120B` & `Lightning-30B`)
+# M3.7 Re-Qualification: Nemotron NVFP4 (`Super-120B` & `Lightning-30B`)
 
 - **Date:** 2026-12-01
-- **Reference:** `vLLM v0.33.0`
+- **Reference:** `vLLM v0.33.0` (`llmp-vllm-reference:20261103`)
 - **Protocol:** `tools/fast_abba.py`, `n=3` interleaved blocks (`repeats=1`, `gen=128`, `gen_long=256`), `tools/parity_gate.py --equiv-bound 0.01`, `greedy_ok=true`, `cache_n_violations=0`
-- **Status:** Both models remain **`NOT_QUALIFIED`** (`PerformanceStatus::kSlower` retained in `src/runtime/approvals.cc` per Rule 11)
+- **Latest Status (post-`d26015f3`):**
+  - `nemotron-3-super-120b-a12b-nvfp4`: **`QUALIFIED`** (`PerformanceStatus::kQualified` in `src/runtime/approvals.cc`; `6 faster`, `2 parity`, `0 failing`)
+  - `nemotron-3.5-lightning-30b-a3b-nvfp4`: **`NOT_QUALIFIED`** (`PerformanceStatus::kSlower` retained; all 5 prefill/decode phase cells pass, only `c2_wall_tok_s` and `c4_wall_tok_s` cross-checks remain `slower`)
 
-## 1. `nemotron-3-super-120b-a12b-nvfp4` (`swap` mode, `74.85 GiB`)
+---
+
+## Post-`d26015f3` Re-Qualification (`27d32518` FP8 `ScaleGranularityN=16` + `d26015f3` Mamba-2 `q16_0`)
+
+- **Jobs:** `m37-nem-super-qual2` / `m37-nem-super-qual2-r` (`nemotron-3-super-120b-a12b-nvfp4`), `nemotron-requal-v2/lightning` (`nemotron-3.5-lightning-30b-a3b-nvfp4`) @ `d26015f3` (`runtime_sha256: 726a2fadfb5add664b103543410b05c6aa419b25b036aaccdec13f2d9291d50e`)
+
+### 1. `nemotron-3-super-120b-a12b-nvfp4` (`swap` mode, `74.85 GiB`) — **`QUALIFIED`**
+
+With `d26015f3` (shared Mamba-2 `q16_0` `ssm_state`, zero re-import), `c4_decode` climbs from `41.47` to `42.53 tok/s` (**`1.0399×`**, 95% CI `[1.0167, 1.0636]`, one-sided 95% LB `1.0241×`, `214.5 GB/s` / `88.7%` sustained LPDDR5X) and `c2_decode` climbs to **`1.0704×`** (`faster`). All 8 cells pass (`6 faster`, `2 parity`, `0 failing`, `greedy_ok=true`, `cache_n_violations=0`).
+
+| Cell | Phase | `llmp` mean ± std | `vLLM v0.33.0` mean ± std | Ratio (`llmp/ref`) | 95% CI | 1sLB | Spread | Eff. BW / Compute (`llmp`) | Status |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| `prefill_8k` | prefill | 2421.23 ± 7.62 | 2265.27 ± 11.37 | **1.0689×** | [1.0506, 1.0874] | 1.0564× | 0.0148 | 60.5 TFLOPS (15.1% FP4) | `faster` |
+| `decode_8k` | decode | 17.37 ± 0.04 | 15.83 ± 0.01 | **1.0977×** | [1.0918, 1.1036] | 1.0937× | 0.0047 | 220.9 GB/s (91.3% sust) | `faster` |
+| `c1_decode` | decode | 17.46 ± 0.02 | 15.84 ± 0.01 | **1.1025×** | [1.0989, 1.1060] | 1.1001× | 0.0027 | 221.0 GB/s (91.3% sust) | `faster` |
+| `c2_decode` | decode | 28.41 ± 0.03 | 26.56 ± 1.05 | **1.0704×** | [1.0050, 1.1400] | 1.0256× | 0.0534 | 217.0 GB/s (89.7% sust) | `faster` |
+| `c4_decode` | decode | 42.53 ± 0.09 | 40.91 ± 0.96 | **1.0399×** | [1.0167, 1.0636] | 1.0241× | 0.0182 | 214.5 GB/s (88.7% sust) | `faster` |
+| `c1_wall_tok_s` | wall | 16.15 ± 0.02 | 14.86 ± 0.01 | **1.0867×** | [1.0839, 1.0896] | 1.0848× | 0.0023 | — | `faster` |
+| `c2_wall_tok_s` | wall | 25.59 ± 0.05 | 24.48 ± 0.88 | **1.0460×** | [0.9901, 1.1052] | 1.0077× | 0.0451 | — | `parity` |
+| `c4_wall_tok_s` | wall | 36.97 ± 0.08 | 35.84 ± 0.87 | **1.0319×** | [0.9831, 1.0832] | 0.9986× | 0.0395 | — | `parity` |
+
+### 2. `nemotron-3.5-lightning-30b-a3b-nvfp4` (`dual` mode, `20.10 GiB`) — **`NOT_QUALIFIED`**
+
+`27d32518` (`ScaleGranularityN=16`) lifts `prefill_8k` from `4864.25` (`0.7170×`) to **`7150.84 tok/s`** (**`1.0498×`** `faster`), and `d26015f3` (`q16_0` `ssm_state`) lifts `c4_decode` from `172.35` (`0.9681×`) to **`178.66 tok/s`** (**`1.0016×`** `parity`, 1sLB `0.9913× >= 0.9900×`). All 5 prefill/decode phase cells now pass (`4 faster`, `1 parity`), and `c1_wall_tok_s` flips to `faster` (`1.0311×`); only the `c2_wall_tok_s` (`0.9823×`) and `c4_wall_tok_s` (`0.9924×`) wall cross-checks remain `slower` (short 1K-prompt prefill overhead in batched cells), so `nemotron-3.5-lightning-30b-a3b-nvfp4` is retained as `PerformanceStatus::kSlower`.
+
+| Cell | Phase | `llmp` mean ± std | `vLLM v0.33.0` mean ± std | Ratio (`llmp/ref`) | 95% CI | 1sLB | Spread | Eff. BW / Compute (`llmp`) | Status |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| `prefill_8k` | prefill | 7150.84 ± 24.93 | 6811.63 ± 22.99 | **1.0498×** | [1.0448, 1.0548] | 1.0464× | 0.0038 | 49.0 TFLOPS (49.0% BF16) | `faster` |
+| `decode_8k` | decode | 83.14 ± 0.59 | 78.41 ± 0.20 | **1.0603×** | [1.0402, 1.0808] | 1.0466× | 0.0161 | 206.7 GB/s (85.4% sust) | `faster` |
+| `c1_decode` | decode | 84.55 ± 0.34 | 78.60 ± 0.08 | **1.0757×** | [1.0671, 1.0842] | 1.0699× | 0.0064 | 206.5 GB/s (85.3% sust) | `faster` |
+| `c2_decode` | decode | 126.43 ± 0.14 | 125.03 ± 0.31 | **1.0113×** | [1.0090, 1.0135] | 1.0098× | 0.0017 | 201.5 GB/s (83.3% sust) | `faster` |
+| `c4_decode` | decode | 178.66 ± 0.29 | 178.37 ± 1.53 | **1.0016×** | [0.9865, 1.0171] | 0.9913× | 0.0119 | 204.4 GB/s (84.4% sust) | `parity` |
+| `c1_wall_tok_s` | wall | 73.52 ± 0.23 | 71.31 ± 0.09 | **1.0311×** | [1.0234, 1.0389] | 1.0259× | 0.0057 | — | `faster` |
+| `c2_wall_tok_s` | wall | 107.98 ± 0.26 | 109.92 ± 0.17 | **0.9823×** | [0.9763, 0.9883] | 0.9782× | 0.0048 | — | `slower` |
+| `c4_wall_tok_s` | wall | 147.62 ± 0.32 | 148.75 ± 0.39 | **0.9924×** | [0.9869, 0.9979] | 0.9887× | 0.0044 | — | `slower` |
+
+- **Blocking findings (D-142):** `c2_wall_tok_s (wall cross-check): slower — reproducible loss: 95% CI [0.9763x, 0.9883x] < 1.0000x`; `c4_wall_tok_s (wall cross-check): slower — reproducible loss: 95% CI [0.9869x, 0.9979x] < 1.0000x`.
+
+---
+
+## Prior Screen: Post-W3/W6 (`75de59bf` + `606e41e8`, before `27d32518`/`d26015f3`)
+
+### 1. `nemotron-3-super-120b-a12b-nvfp4` (`swap` mode, `74.85 GiB`)
 
 Post-W3 (`75de59bf`) and W6 (`606e41e8`) re-qualification eliminates all `slower` cells (0 `slower` across all 8 cells). `c4_decode` improved to `1.0094×` (`209.2 GB/s`, `86.4%` sustained LPDDR5X), but its one-sided 95% lower bound (`0.9877×`) fell `0.0023×` short of the `0.9900×` parity floor at `n=3` (`unresolved`), so it stays `kSlower` until closed by a wider `n>=5` run or further C4 optimization.
 
@@ -25,7 +69,7 @@ Post-W3 (`75de59bf`) and W6 (`606e41e8`) re-qualification eliminates all `slower
 
 - **Blocking finding (D-142):** `c4_decode (decode): unresolved — inconclusive: one-sided 95% lower bound 0.9877x < 0.9900x (equiv_bound=0.0100)`.
 
-## 2. `nemotron-3.5-lightning-30b-a3b-nvfp4` (`dual` mode, `20.10 GiB`)
+### 2. `nemotron-3.5-lightning-30b-a3b-nvfp4` (`dual` mode, `20.10 GiB`)
 
 `c2_decode` reached `parity` (`1.0046×`), and `decode_8k`/`c1_decode` remain `faster` (`1.0553×`/`1.0724×`), but `c4_decode` remains `slower` at `0.9681×`, and the matched run surfaced a pre-M3.7 `prefill_8k` regression (`4864.25` vs `6784.30 tok/s`, **`0.7170×`** `slower`) that also drags all three wall cross-checks.
 
