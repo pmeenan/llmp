@@ -511,6 +511,19 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
     return {};
   };
 
+  auto PutMemo = [&](std::uint32_t idx, const PickleValuePtr& v) -> std::expected<void, Error> {
+    if (auto it = memo.find(idx); it != memo.end()) {
+      it->second = v;
+      return {};
+    }
+    if (memo.size() >= kMaxPickleStackItems) {
+      return Fail(Rule::kBounds, "pickle memo exceeds maximum entry cap", file_index);
+    }
+    if (auto ok = ChargeItems(1); !ok) return std::unexpected(ok.error());
+    memo.emplace(idx, v);
+    return {};
+  };
+
   auto Pop = [&]() -> std::expected<PickleValuePtr, Error> {
     if (stack.empty()) {
       return Fail(Rule::kContainer, "pickle stack underflow", file_index);
@@ -831,7 +844,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (stack.empty()) {
           return Fail(Rule::kContainer, "BINPUT with empty stack", file_index);
         }
-        memo[idx] = stack.back();
+        if (auto ok = PutMemo(idx, stack.back()); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'r': {  // LONG_BINPUT
@@ -843,14 +856,16 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (stack.empty()) {
           return Fail(Rule::kContainer, "LONG_BINPUT with empty stack", file_index);
         }
-        memo[idx] = stack.back();
+        if (auto ok = PutMemo(idx, stack.back()); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x94: {  // MEMOIZE
         if (stack.empty()) {
           return Fail(Rule::kContainer, "MEMOIZE with empty stack", file_index);
         }
-        memo[static_cast<std::uint32_t>(memo.size())] = stack.back();
+        if (auto ok = PutMemo(static_cast<std::uint32_t>(memo.size()), stack.back()); !ok) {
+          return std::unexpected(ok.error());
+        }
         break;
       }
       case 'h': {  // BINGET

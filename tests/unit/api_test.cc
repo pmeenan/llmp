@@ -8986,15 +8986,61 @@ TEST(ApiMediaRoutes, Unsigned64BitSeedsRoundTripAboveInt64Max) {
   }
 }
 
-TEST(MessagesRequest, ToolResultImageReturns400NotSilentlyDropped) {
+TEST(MessagesRequest, ToolResultImageDecodedAndUnknownBlockReturns400) {
   auto img_res = api::ParseMessagesRequest(
+      R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"q"},
+      {"role":"assistant","content":[
+        {"type":"tool_use","id":"c1","name":"read","input":{}},
+        {"type":"tool_use","id":"c2","name":"stat","input":{}}]},
+      {"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"c1","content":[
+          {"type":"text","text":"caption"},
+          {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},
+        {"type":"tool_result","tool_use_id":"c2","content":"ok"},
+        {"type":"text","text":"describe it"}]}]})");
+  ASSERT_TRUE(img_res.has_value()) << img_res.error().message;
+  // User("q"), Assistant(2 tool_use), Tool(c1), Tool(c2), User(ImagePart + TextPart).
+  // Both Tool messages stay contiguous before the deferred image + user text turn.
+  ASSERT_EQ(img_res->messages.size(), 5U);
+  EXPECT_EQ(img_res->messages[2].role, api::Role::kTool);
+  EXPECT_EQ(img_res->messages[3].role, api::Role::kTool);
+  EXPECT_EQ(img_res->messages[4].role, api::Role::kUser);
+  const auto* t1_parts = img_res->messages[2].content.parts();
+  ASSERT_NE(t1_parts, nullptr);
+  ASSERT_EQ(t1_parts->size(), 1U);
+  EXPECT_EQ(std::get<llmp::chat::ToolResultPart>((*t1_parts)[0]).tool_use_id, "c1");
+  EXPECT_EQ(std::get<llmp::chat::ToolResultPart>((*t1_parts)[0]).text, "caption");
+  const auto* u_parts = img_res->messages[4].content.parts();
+  ASSERT_NE(u_parts, nullptr);
+  ASSERT_EQ(u_parts->size(), 2U);
+  ASSERT_TRUE(std::holds_alternative<llmp::chat::ImagePart>((*u_parts)[0]));
+  const auto& img = std::get<llmp::chat::ImagePart>((*u_parts)[0]);
+  EXPECT_EQ(img.media_type, "image/png");
+  EXPECT_EQ(img.source, "iVBORw0KGgo=");
+  ASSERT_TRUE(std::holds_alternative<llmp::chat::TextPart>((*u_parts)[1]));
+  EXPECT_EQ(std::get<llmp::chat::TextPart>((*u_parts)[1]).text, "describe it");
+
+  // Invalid base64 source inside tool_result returns 400.
+  auto bad_img = api::ParseMessagesRequest(
       R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"q"},
       {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}}]},
       {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[
-        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}]})");
-  ASSERT_FALSE(img_res.has_value());
-  EXPECT_EQ(img_res.error().status, 400);
-  EXPECT_THAT(img_res.error().message, HasSubstr("image content in tool_result is not supported"));
+        {"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]}]}]})");
+  ASSERT_FALSE(bad_img.has_value());
+  EXPECT_EQ(bad_img.error().status, 400);
+
+  // Image inside tool_result is charged against request memory identically to user images.
+  const std::string big_b64(4096, 'A');
+  const std::string big_body =
+      R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"q"},)"
+      R"({"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}}]},)"
+      R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[)"
+      R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" +
+      big_b64 + R"("}}]}]}]})";
+  llmp::runtime::RequestMemory tight(1024);
+  auto oom = api::ParseMessagesRequest(big_body, &tight);
+  ASSERT_FALSE(oom.has_value());
+  EXPECT_EQ(oom.error().status, 413);
 
   auto unknown_res = api::ParseMessagesRequest(
       R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"q"},

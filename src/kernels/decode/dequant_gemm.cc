@@ -64,10 +64,28 @@ struct LtCachedDequant {
   }
 };
 
-void BuildDequantHeuristic(int device, cublasLtHandle_t lt_h, cudaStream_t stream, int m, int n,
-                           int k, int ldd, cudaDataType_t ab_type, cudaDataType_t d_type,
-                           const void* a_ptr, const void* b_ptr, void* d_ptr,
-                           LtCachedDequant& entry) {
+// Picks the top valid heuristic candidate, preferring Blackwell TMA (algo ID 67)
+// over Ampere cutlass_80 fallbacks without launching benchmark GEMMs on the
+// serving thread.
+std::size_t PickBestHeuristicAlgo(const std::array<cublasLtMatmulHeuristicResult_t, 16>& results,
+                                  std::size_t count) {
+  std::size_t pick = results.size();
+  for (std::size_t i = 0; i < count; ++i) {
+    if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize != 0) continue;
+    int algo_id = 0;
+    std::size_t sz = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
+                                             sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
+        algo_id == 67) {
+      return i;
+    }
+    if (pick == results.size()) pick = i;
+  }
+  return pick;
+}
+
+void BuildDequantHeuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, int ldd,
+                           cudaDataType_t ab_type, cudaDataType_t d_type, LtCachedDequant& entry) {
   entry.device = device;
   entry.lt_h = lt_h;
   entry.m = m;
@@ -108,98 +126,7 @@ void BuildDequantHeuristic(int device, cublasLtHandle_t lt_h, cudaStream_t strea
   if (s != CUBLAS_STATUS_SUCCESS || found <= 0) return;
 
   const auto count = std::min(static_cast<std::size_t>(found), results.size());
-  std::size_t pick = results.size();
-
-  // Outside CUDA graph capture, autotune Blackwell TMA (algo ID 67) candidates
-  // once per unique (device, lt_h, m, n, k, ldd, ab_type, d_type) shape.
-  // Restricting to algo ID 67 avoids Ampere cutlass_80 fallbacks on GB10.
-  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusActive;
-  if (a_ptr != nullptr && b_ptr != nullptr && d_ptr != nullptr &&
-      cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
-      capture == cudaStreamCaptureStatusNone) {
-    cudaEvent_t e0 = nullptr;
-    cudaEvent_t e1 = nullptr;
-    if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
-      const float alpha = 1.0F;
-      const float beta = 0.0F;
-      float best_ms = 1e30F;
-      bool gpu_warmed = false;
-      bool has_tma = false;
-      for (std::size_t i = 0; i < count; ++i) {
-        if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize != 0) continue;
-        int algo_id = 0;
-        std::size_t sz = 0;
-        if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID,
-                                                 &algo_id, sizeof(algo_id),
-                                                 &sz) == CUBLAS_STATUS_SUCCESS &&
-            algo_id == 67) {
-          has_tma = true;
-          break;
-        }
-      }
-      for (std::size_t i = 0; i < count; ++i) {
-        if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize != 0) continue;
-        if (has_tma) {
-          int algo_id = 0;
-          std::size_t sz = 0;
-          if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID,
-                                                   &algo_id, sizeof(algo_id),
-                                                   &sz) != CUBLAS_STATUS_SUCCESS ||
-              algo_id != 67) {
-            continue;
-          }
-        }
-        const int warm_reps = gpu_warmed ? 1 : 8;
-        bool warm_ok = true;
-        for (int w = 0; w < warm_reps; ++w) {
-          if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
-                             entry.d, d_ptr, entry.d, &results[i].algo, nullptr, 0,
-                             stream) != CUBLAS_STATUS_SUCCESS) {
-            warm_ok = false;
-            break;
-          }
-        }
-        if (!warm_ok) continue;
-        gpu_warmed = true;
-        if (cudaEventRecord(e0, stream) != cudaSuccess) continue;
-        bool ok = true;
-        for (int rep = 0; rep < 6; ++rep) {
-          if (cublasLtMatmul(lt_h, entry.op, &alpha, a_ptr, entry.a, b_ptr, entry.b, &beta, d_ptr,
-                             entry.d, d_ptr, entry.d, &results[i].algo, nullptr, 0,
-                             stream) != CUBLAS_STATUS_SUCCESS) {
-            ok = false;
-            break;
-          }
-        }
-        if (!ok) continue;
-        if (cudaEventRecord(e1, stream) != cudaSuccess || cudaEventSynchronize(e1) != cudaSuccess) {
-          continue;
-        }
-        float ms = 0.0F;
-        if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0.0F && ms < best_ms) {
-          best_ms = ms;
-          pick = i;
-        }
-      }
-    }
-    if (e1 != nullptr) (void)cudaEventDestroy(e1);
-    if (e0 != nullptr) (void)cudaEventDestroy(e0);
-  }
-
-  if (pick == results.size()) {
-    for (std::size_t i = 0; i < count; ++i) {
-      if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize != 0) continue;
-      int algo_id = 0;
-      std::size_t sz = 0;
-      if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
-                                               sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
-          algo_id == 67) {
-        pick = i;
-        break;
-      }
-      if (pick == results.size()) pick = i;
-    }
-  }
+  const std::size_t pick = PickBestHeuristicAlgo(results, count);
   if (pick == results.size()) return;
   entry.algo = results[pick].algo;
   entry.valid = true;
@@ -239,8 +166,7 @@ bool TryLaunchHeuristicLtGemm(cublasHandle_t handle, cudaStream_t stream, int m,
   if (entry == nullptr) {
     if (cache.size() >= 256) cache.clear();
     auto created = std::make_unique<LtCachedDequant>();
-    BuildDequantHeuristic(device, lt_h, stream, m, n, k, ldd, ab_type, d_type, a_ptr, b_ptr, d_ptr,
-                          *created);
+    BuildDequantHeuristic(device, lt_h, m, n, k, ldd, ab_type, d_type, *created);
     cache.push_back(std::move(created));
     entry = cache.back().get();
   }

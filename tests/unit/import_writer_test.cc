@@ -3880,6 +3880,22 @@ TEST_F(ImportWriterTest, ResealRewritesCompositionsAndIsSafeToRerunAfterAnInterr
   ASSERT_TRUE(artifact::Artifact::Open(store / written->id));
   EXPECT_FALSE(std::filesystem::exists(store / old_comp));
 
+  // Interrupted after the component artifact published, before the composition
+  // published (the actual publication order): the component is already valid at
+  // its stable ID, no dangling composition exists, and the rerun with the saved
+  // map's known pairs finishes publishing the composition.
+  std::filesystem::remove_all(store / comp->id);
+  restore(old_comp);
+  auto after_component = Reseal({.store = store, .known = first->artifacts});
+  ASSERT_TRUE(after_component)
+      << test_support::Failed(after_component, &Error::ToString).value_or("");
+  EXPECT_EQ(after_component->artifacts.at(old), written->id);
+  EXPECT_EQ(after_component->artifacts.at(old_comp), comp->id);
+  EXPECT_EQ(after_component->resealed, 1U);
+  EXPECT_TRUE(artifact::Artifact::Open(store / written->id));
+  EXPECT_TRUE(artifact::OpenComposition(store / comp->id));
+  EXPECT_TRUE(NoResealJobs(store));
+
   // Interrupted after the composition published, before the artifact's
   // rename (with a staged copy left behind): the rerun finishes it.
   std::filesystem::remove_all(store / written->id);
@@ -3988,6 +4004,38 @@ TEST_F(ImportWriterTest, ResealCliWritesTheMap) {
   EXPECT_EQ(artifacts->find(old)->string(), written->id);
   ASSERT_TRUE(doc->root().find("complete"));
   EXPECT_EQ(doc->root().find("complete")->kind(), artifact::json::Kind::kTrue);
+}
+
+TEST_F(ImportWriterTest, ResealCliRejectsDryRunMapInRealRun) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  auto written = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(written);
+  const auto old = MakeLegacy(written->path, StripMapping);
+  const auto map = dir_ / "dry_map.json";
+  const std::string store = (dir_ / "store").string();
+  const std::string map_arg = map.string();
+  {
+    const std::array<std::string_view, 7> dry_args{"store", "reseal", "--store",  store,
+                                                   "--map", map_arg,  "--dry-run"};
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    EXPECT_EQ(cli::Run(dry_args, out, err), cli::kExitOk);
+    std::fclose(out);
+    std::fclose(err);
+  }
+  {
+    const std::array<std::string_view, 6> real_args{"store", "reseal", "--store",
+                                                    store,   "--map",  map_arg};
+    std::FILE* out = std::tmpfile();
+    std::FILE* err = std::tmpfile();
+    EXPECT_EQ(cli::Run(real_args, out, err), cli::kExitFailure);
+    std::fclose(out);
+    std::fclose(err);
+  }
+  // Store was not modified because the dry-run map was rejected before resealing.
+  EXPECT_TRUE(std::filesystem::exists(dir_ / "store" / old / "manifest.json"));
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "store" / written->id));
 }
 
 TEST_F(ImportWriterTest, ResealKeepsDisplacedArtifactOpenUntilReleased) {

@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for tools/pdl_audit.py over SASS text shaped as cuobjdump prints it."""
 
+import io
 import pathlib
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 TOOLS = pathlib.Path(__file__).resolve().parent.parent
@@ -113,6 +116,26 @@ class Audit(unittest.TestCase):
 
     def test_shared_local_and_constant_accesses_are_not_suspect(self):
         self.assertEqual(pdl_audit.audit(PRIVATE), {})
+
+    def test_main_fails_when_zero_functions_are_audited(self):
+        empty = subprocess.CompletedProcess(["cuobjdump"], 0, stdout="", stderr="")
+        with (
+            mock.patch.object(sys, "argv", ["pdl_audit.py", "empty.o"]),
+            mock.patch.object(pdl_audit.subprocess, "run", return_value=empty),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertEqual(pdl_audit.main(), 1)
+            self.assertIn("0 functions audited", err.getvalue())
+
+    def test_main_passes_when_at_least_one_clean_function_is_audited(self):
+        clean = subprocess.CompletedProcess(["cuobjdump"], 0, stdout=LATE, stderr="")
+        with (
+            mock.patch.object(sys, "argv", ["pdl_audit.py", "ok.o"]),
+            mock.patch.object(pdl_audit.subprocess, "run", return_value=clean),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(pdl_audit.main(), 0)
+            self.assertIn("functions audited: 1", out.getvalue())
 
 
 if __name__ == "__main__":

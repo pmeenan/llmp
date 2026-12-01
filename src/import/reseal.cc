@@ -877,15 +877,17 @@ std::expected<ResealReport, Error> Reseal(const ResealOptions& options) {
   for (const auto& item : plan.artifacts)
     if (item.derived) report.derived.push_back(item.old);
 
-  // Group by stable ID and decide; compositions publish first (reseal.h).
-  std::map<std::string, std::vector<Legacy*>> composition_groups;
+  // Group by stable ID and decide; component artifacts publish before
+  // compositions so an interrupted run never leaves a published composition
+  // pointing at an unrenamed component ID (reseal.h).
   std::map<std::string, std::vector<Legacy*>> artifact_groups;
-  for (auto& item : plan.composed) composition_groups[item.id].push_back(&item);
+  std::map<std::string, std::vector<Legacy*>> composition_groups;
   for (auto& item : plan.artifacts) artifact_groups[item.id].push_back(&item);
+  for (auto& item : plan.composed) composition_groups[item.id].push_back(&item);
   std::vector<Decision> decisions;
-  decisions.reserve(composition_groups.size() + artifact_groups.size());
-  for (auto& [id, group] : composition_groups) decisions.push_back(Decide(plan, id, group));
+  decisions.reserve(artifact_groups.size() + composition_groups.size());
   for (auto& [id, group] : artifact_groups) decisions.push_back(Decide(plan, id, group));
+  for (auto& [id, group] : composition_groups) decisions.push_back(Decide(plan, id, group));
   if (options.dry_run) return report;
   if (options.before_renames && !options.before_renames(report))
     return Bad("the caller stopped the reseal before any rename");

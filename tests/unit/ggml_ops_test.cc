@@ -154,8 +154,12 @@ void ExpectClose(const std::vector<float>& got, const std::vector<double>& want,
   ASSERT_EQ(got.size(), want.size()) << what;
   double worst = 0.0;
   for (std::size_t i = 0; i < got.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(got[i])) << what << " at index " << i << " got non-finite " << got[i];
+    ASSERT_TRUE(std::isfinite(want[i]))
+        << what << " at index " << i << " expected non-finite " << want[i];
     worst = std::max(worst, std::abs(got[i] - want[i]) / (1.0 + std::abs(want[i])));
   }
+  EXPECT_TRUE(std::isfinite(worst)) << what;
   EXPECT_LT(worst, tolerance) << what;
   std::cout << what << ": largest relative difference from the reference " << worst << "\n";
 }

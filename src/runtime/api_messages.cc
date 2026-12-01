@@ -55,6 +55,41 @@ bool IsStandaloneAttributionHeader(std::string_view text) {
   return true;
 }
 
+// Parses an Anthropic `image` content block (base64 source) with the same
+// budget accounting and media validation for both user turns and tool_result.
+std::expected<chat::ImagePart, Error> ParseImageBlock(const json::Value& block,
+                                                      const std::string& at, RequestMemory* memory,
+                                                      MemoryCharge& charge,
+                                                      std::string_view charge_label) {
+  auto source = block.find("source");
+  if (!source || !source->is_object()) {
+    return Bad(at + ".source must be an object", "messages");
+  }
+  auto stype = source->find("type");
+  auto sdata = source->find("data");
+  if (!stype || !stype->is_string() || stype->string() != "base64" || !sdata ||
+      !sdata->is_string() || sdata->string().empty()) {
+    return Bad(at + ".source requires type 'base64' and nonempty data", "messages");
+  }
+  std::string default_mime = "image/png";
+  if (auto smime = source->find("media_type");
+      smime && smime->is_string() && !smime->string().empty()) {
+    default_mime = std::string(smime->string());
+  }
+  const std::uint64_t b64_bound = ((sdata->string().size() * 3) / 4) + 64;
+  if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
+    return std::unexpected(MemoryRefusal(*memory, b64_bound, charge_label));
+  }
+  auto parsed = chat::ParseMediaSource(sdata->string(), default_mime, 64ULL * 1024 * 1024, false);
+  if (!parsed) {
+    return Bad(std::format("{}.source: {}", at, parsed.error()), "messages");
+  }
+  std::string media_type = std::move(parsed->media_type);
+  parsed = std::expected<chat::ParsedMediaSource, std::string>();
+  return chat::ImagePart{.media_type = std::move(media_type),
+                         .source = std::string(sdata->string())};
+}
+
 // An Anthropic `document` block (DocIn-1): its text, framed. Sources `text`,
 // `base64` and `content` (text blocks) carry plain text; `url` and `file`
 // sources, citations and every other type refuse (rule 11); a PDF (a `base64`
@@ -537,6 +572,15 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
           } else {
             // role == "user"
             std::vector<chat::MessagePart> user_text_parts;
+            std::vector<chat::MessagePart> deferred_tool_images;
+            const auto attach_deferred_tool_images = [&] {
+              if (!deferred_tool_images.empty()) {
+                user_text_parts.insert(user_text_parts.end(),
+                                       std::make_move_iterator(deferred_tool_images.begin()),
+                                       std::make_move_iterator(deferred_tool_images.end()));
+                deferred_tool_images.clear();
+              }
+            };
             const auto flush_user_texts = [&] {
               if (!user_text_parts.empty()) {
                 conv_messages.push_back(
@@ -558,42 +602,19 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
               }
               const std::string_view btype = type->string();
               if (btype == "text") {
+                attach_deferred_tool_images();
                 auto text = block.find("text");
                 if (!text || !text->is_string()) {
                   return Bad(bat + ".text must be a string", "messages");
                 }
                 user_text_parts.emplace_back(chat::TextPart{.text = std::string(text->string())});
               } else if (btype == "image") {
-                auto source = block.find("source");
-                if (!source || !source->is_object()) {
-                  return Bad(bat + ".source must be an object", "messages");
-                }
-                auto stype = source->find("type");
-                auto sdata = source->find("data");
-                if (!stype || !stype->is_string() || stype->string() != "base64" || !sdata ||
-                    !sdata->is_string() || sdata->string().empty()) {
-                  return Bad(bat + ".source requires type 'base64' and nonempty data", "messages");
-                }
-                std::string default_mime = "image/png";
-                if (auto smime = source->find("media_type");
-                    smime && smime->is_string() && !smime->string().empty()) {
-                  default_mime = std::string(smime->string());
-                }
-                const std::uint64_t b64_bound = ((sdata->string().size() * 3) / 4) + 64;
-                if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
-                  return std::unexpected(
-                      MemoryRefusal(*memory, b64_bound, "user image content block"));
-                }
-                auto parsed = chat::ParseMediaSource(sdata->string(), default_mime,
-                                                     64ULL * 1024 * 1024, false);
-                if (!parsed) {
-                  return Bad(std::format("{}.source: {}", bat, parsed.error()), "messages");
-                }
-                std::string media_type = std::move(parsed->media_type);
-                parsed = std::expected<chat::ParsedMediaSource, std::string>();
-                user_text_parts.emplace_back(chat::ImagePart{
-                    .media_type = std::move(media_type), .source = std::string(sdata->string())});
+                attach_deferred_tool_images();
+                auto img = ParseImageBlock(block, bat, memory, charge, "user image content block");
+                if (!img) return std::unexpected(std::move(img.error()));
+                user_text_parts.emplace_back(std::move(*img));
               } else if (btype == "document") {
+                attach_deferred_tool_images();
                 // DocIn-1: a plain-text document is framed text of this turn
                 // (chat/document_intake.h); PDF and the rest refuse.
                 // A PDF's pages are also images for a model that takes them
@@ -653,11 +674,11 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                         }
                         res_text += rtext->string();
                       } else if (rt == "image") {
-                        return Bad(
-                            std::format("{}.content[{}]: image content in tool_result is not "
-                                        "supported",
-                                        bat, k3),
-                            "messages");
+                        auto img =
+                            ParseImageBlock(rblock, std::format("{}.content[{}]", bat, k3), memory,
+                                            charge, "tool_result image content block");
+                        if (!img) return std::unexpected(std::move(img.error()));
+                        deferred_tool_images.emplace_back(std::move(*img));
                       } else {
                         return Bad(
                             std::format("{}.content[{}]: unsupported content block type '{}' in "
@@ -694,6 +715,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 }
               }
             }
+            attach_deferred_tool_images();
             flush_user_texts();
           }
         } else {

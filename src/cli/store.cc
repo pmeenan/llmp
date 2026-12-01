@@ -56,8 +56,10 @@ bool Save(const fs::path& path, std::string_view text) {
   return dir.valid() && ::fsync(dir.get()) == 0;
 }
 
-// An earlier run's pairs, from the map it wrote (absent: none).
-std::expected<std::map<std::string, std::string>, std::string> Known(const fs::path& path) {
+// An earlier run's pairs, from the map it wrote (absent: none). A dry-run map
+// never recorded any actual renames, so real runs refuse it as known pairs.
+std::expected<std::map<std::string, std::string>, std::string> Known(const fs::path& path,
+                                                                     bool dry_run) {
   std::map<std::string, std::string> out;
   std::error_code error;
   if (!fs::exists(path, error)) return out;
@@ -68,6 +70,13 @@ std::expected<std::map<std::string, std::string>, std::string> Known(const fs::p
       doc && doc->root().is_object() ? doc->root().find("artifacts") : std::nullopt;
   if (!artifacts || !artifacts->is_object())
     return std::unexpected("--map names a file that is not a reseal map");
+  if (const auto dry = doc->root().find("dry_run");
+      dry && dry->kind() == artifact::json::Kind::kTrue) {
+    if (!dry_run) {
+      return std::unexpected("--map names a dry-run reseal map");
+    }
+    return out;
+  }
   for (std::size_t i = 0; i < artifacts->size(); ++i) {
     const auto value = artifacts->member(i);
     if (!artifact::schema::IsHex(artifacts->key(i)) || !artifact::schema::IsHex(value.string()))
@@ -104,7 +113,7 @@ int Store(std::span<const std::string_view> args, std::FILE* out, std::FILE* err
     }
   }
   if (options.store.empty() || map.empty()) return usage();
-  auto known = Known(map);
+  auto known = Known(map, options.dry_run);
   if (!known) {
     Write(err, std::format("llmp store reseal: {}\n", known.error()));
     return kExitFailure;

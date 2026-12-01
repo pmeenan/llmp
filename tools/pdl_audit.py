@@ -127,6 +127,7 @@ def main() -> int:
     early: dict[str, tuple[str, list[str]]] = {}
     triggering: dict[str, str] = {}
     no_wait: dict[str, str] = {}
+    audited: set[str] = set()
     for path in args.objects:
         run = subprocess.run([args.cuobjdump, "-sass", path], capture_output=True, text=True,
                              check=False)
@@ -137,6 +138,7 @@ def main() -> int:
             print(f"{path}: cuobjdump failed: {run.stderr.strip()}", file=sys.stderr)
             return 2
         for f in parse(run.stdout):
+            audited.add(f.name)
             found, waits, triggers = f.findings()
             if found:
                 early.setdefault(f.name, (path, found))
@@ -144,6 +146,9 @@ def main() -> int:
                 triggering.setdefault(f.name, path)
             elif not waits:
                 no_wait.setdefault(f.name, path)
+    if not audited:
+        print("pdl_audit: 0 functions audited (no device functions found)", file=sys.stderr)
+        return 1
     for name, (path, found) in early.items():
         print(f"{path}: {name}: {len(found)} access(es) before its last PDL wait")
         for line in found[:4]:
@@ -154,7 +159,8 @@ def main() -> int:
     if args.list_no_wait:
         for name, path in no_wait.items():
             print(f"{path}: {name}: no PDL instruction (not judged)")
-    print(f"functions with accesses before their PDL wait: {len(early)}; "
+    print(f"functions audited: {len(audited)}; "
+          f"with accesses before their PDL wait: {len(early)}; "
           f"triggering without a wait (warnings): {len(triggering)}; "
           f"without PDL instructions (not judged): {len(no_wait)}")
     return 1 if early else 0

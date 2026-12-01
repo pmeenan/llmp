@@ -92,6 +92,8 @@ std::expected<QuantScheme, Error> LayerScheme(std::string_view algorithm,
   return scheme->first;
 }
 
+constexpr std::size_t kMaxRegexAtoms = 64;
+
 bool ValidExclusionPattern(std::string_view p) {
   if (p.empty() || p.size() > kMaxPatternBytes) return false;
   if (p.starts_with("re:")) {
@@ -100,9 +102,12 @@ bool ValidExclusionPattern(std::string_view p) {
     bool in_class = false;
     bool escaped = false;
     int paren_depth = 0;
-    for (char c : re) {
+    std::size_t atoms = 0;
+    for (std::size_t i = 0; i < re.size(); ++i) {
+      const char c = re[i];
       if (escaped) {
         escaped = false;
+        if (!in_class && ++atoms > kMaxRegexAtoms) return false;
         continue;
       }
       if (c == '\\') {
@@ -110,15 +115,25 @@ bool ValidExclusionPattern(std::string_view p) {
         continue;
       }
       if (in_class) {
-        if (c == ']') in_class = false;
+        if (c == ']') {
+          in_class = false;
+          if (++atoms > kMaxRegexAtoms) return false;
+        }
         continue;
       }
       if (c == '[') {
         in_class = true;
       } else if (c == '(') {
         ++paren_depth;
+        if (i + 2 < re.size() && re[i + 1] == '?' && re[i + 2] == ':') {
+          i += 2;
+        }
       } else if (c == ')') {
         if (--paren_depth < 0) return false;
+      } else if (c == '^' || c == '$' || c == '|' || c == '*' || c == '+' || c == '?') {
+        continue;
+      } else {
+        if (++atoms > kMaxRegexAtoms) return false;
       }
     }
     return !escaped && !in_class && paren_depth == 0;
@@ -694,8 +709,8 @@ bool MatchCharClass(std::string_view cls, char c) {
 std::optional<bool> MatchesRegexHere(std::string_view pat, std::string_view text, std::size_t pos,
                                      std::uint64_t& budget, unsigned depth = 0,
                                      bool exact_end = false) {
-  if (depth > 64) return false;
-  if (!Charge(budget, 1)) return std::nullopt;
+  if (depth > kMaxRegexAtoms) return std::nullopt;
+  if (!Charge(budget, pat.size() + 1)) return std::nullopt;
 
   // Handle top-level alternation `a|b`.
   {

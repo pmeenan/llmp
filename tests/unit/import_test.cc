@@ -3520,6 +3520,20 @@ TEST(PytorchZipTest, RefusesExcessiveDictionaryNestingAndCorruptedZip64Offsets) 
     ASSERT_FALSE(cyc_res.has_value());
     EXPECT_EQ(cyc_res.error().rule, Rule::kContainer);
     EXPECT_TRUE(cyc_res.error().reason.contains("cyclic")) << cyc_res.error().reason;
+
+    // MEMOIZE flood: over 1M MEMOIZE opcodes on a 1-element stack must hit Rule::kBounds
+    // instead of growing the memo map unboundedly.
+    std::vector<std::byte> memo_flood;
+    constexpr std::size_t kFloodCount = (std::size_t{1} << 20U) + 1;
+    memo_flood.reserve(kFloodCount + 8);
+    AppendText(memo_flood, "\x80\x04N");
+    memo_flood.insert(memo_flood.end(), kFloodCount, std::byte{0x94});
+    AppendText(memo_flood, ".");
+    const auto memo_zip = MakeSyntheticZip({{"archive/data.pkl", memo_flood}});
+    const auto memo_res = ParsePytorchZip(memo_zip);
+    ASSERT_FALSE(memo_res.has_value());
+    EXPECT_EQ(memo_res.error().rule, Rule::kBounds);
+    EXPECT_TRUE(memo_res.error().reason.contains("memo")) << memo_res.error().reason;
   }
 }
 

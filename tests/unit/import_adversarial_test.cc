@@ -993,6 +993,28 @@ TEST_F(ImportAdversarialTest, HfQuantLiteralExclusionsChargeTheirComparisons) {
   EXPECT_EQ(RuleOf(ParseSafetensors(Shard(weights(1100)), config)), Rule::kBounds);
 }
 
+TEST_F(ImportAdversarialTest, HfQuantRegexOverAtomOrDepthLimitIsRefusedExplicitly) {
+  // A regex pattern exceeding the 64-atom limit must be refused explicitly
+  // rather than silently returning no-match.
+  const std::string over_atoms = "re:^" + std::string(65, 'a') + "$";
+  const std::string cfg_atoms = std::format(
+      R"({{"model_type":"t","quantization_config":{{"quant_method":"modelopt","quant_algo":"NVFP4","exclude_modules":["{}"]}}}})",
+      over_atoms);
+  const auto one_weight = Shard({E(std::string(65, 'a') + ".weight", "U8", {1, 8}),
+                                 E(std::string(65, 'a') + ".weight_scale", "F8_E4M3", {1, 1})});
+  EXPECT_EQ(RuleOf(ParseSafetensors(one_weight, cfg_atoms)), Rule::kConfig);
+
+  // A short regex whose runtime recursion exceeds the depth limit (e.g.
+  // repeated group matching a 70-char name) must also refuse with Rule::kBounds
+  // instead of silently returning no-match.
+  const std::string cfg_depth =
+      R"({"model_type":"t","quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4","exclude_modules":["re:^(a)+$"]}})";
+  const std::string long_a(70, 'a');
+  const auto depth_weight =
+      Shard({E(long_a + ".weight", "U8", {1, 8}), E(long_a + ".weight_scale", "F8_E4M3", {1, 1})});
+  EXPECT_EQ(RuleOf(ParseSafetensors(depth_weight, cfg_depth)), Rule::kBounds);
+}
+
 constexpr std::string_view kMlxAffine =
     R"({"model_type":"qwen3","quantization":{"group_size":32,"bits":4}})";
 

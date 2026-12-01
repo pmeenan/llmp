@@ -24,10 +24,11 @@
 // manifest.json and content.sha256, verified by the ordinary reader at its
 // new ID and content, and renamed into place without replacing anything
 // (or exchanged with an older one of its ID); only then is the old directory
-// moved into staging and removed. Compositions publish before artifacts, so
-// an interrupted run leaves every unfinished artifact in its pre-D-138 form
-// and a rerun recomputes the same IDs (a leftover old directory whose ID
-// now exists with the same content is dropped as a duplicate).
+// moved into staging and removed. Component artifacts publish before
+// compositions, so an interrupted run never leaves a published composition
+// pointing at an unrenamed component ID, and a rerun with the saved map's
+// known pairs finishes publishing the compositions (a leftover old directory
+// whose ID now exists with the same content is dropped as a duplicate).
 //
 // Several directories of one stable ID (re-imports by different importer
 // versions): the same content is a duplicate and dropped; different content
